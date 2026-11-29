@@ -1,0 +1,244 @@
+//! Host tests. FAT images are made by dosfstools (`mkfs.fat`) and filled by
+//! mtools, read and changed by Aurora's driver, then checked again by
+//! `fsck.fat` and mtools, so the driver is judged by independent tools.
+use super::*;
+extern crate std;
+use crate::fat::Fat;
+use std::process::Command;
+use std::string::String;
+use std::vec::Vec;
+
+fn tool(name: &str) -> bool { Command::new("sh").arg("-c").arg(format!("command -v {} >/dev/null", name)).status().map(|s| s.success()).unwrap_or(false) }
+fn have_tools() -> bool { ["mkfs.fat", "mcopy", "mmd", "fsck.fat", "mtype", "sfdisk"].iter().all(|t| tool(t)) }
+
+fn tmp(name: &str) -> String { format!("{}/aurora-vfs-{}-{}", std::env::temp_dir().display(), std::process::id(), name) }
+
+fn sh(cmd: &str) -> String {
+    let o = Command::new("sh").arg("-c").arg(cmd).env("MTOOLS_SKIP_CHECK", "1").output().unwrap();
+    assert!(o.status.success(), "{} failed: {}{}", cmd, String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+/// Makes a FAT image with mkfs.fat (`bits` = 12, 16 or 32) and seeds it.
+fn image(name: &str, mib: u32, bits: u32) -> String {
+    let p = tmp(name);
+    let _ = std::fs::remove_file(&p);
+    sh(&format!("truncate -s {}M {} && mkfs.fat -F {} -n TESTVOL {} >/dev/null", mib, p, bits, p));
+    std::fs::write(tmp("seed.txt"), b"hello from mtools\n").unwrap();
+    sh(&format!("mmd -i {p} ::/Photos && mcopy -i {p} {s} ::/README.TXT && mcopy -i {p} {s} '::/Photos/Holiday in Harare 2026.txt'", p = p, s = tmp("seed.txt")));
+    p
+}
+
+fn exercise(path: &str) {
+    let bytes = std::fs::read(path).unwrap();
+    let mut fs = Fat::mount(MemDisk(bytes), false).unwrap();
+    assert_eq!(fs.label(), "TESTVOL");
+    let root: Vec<String> = fs.list("/").unwrap().into_iter().map(|e| e.name).collect();
+    assert!(root.contains(&"README.TXT".into()) && root.contains(&"Photos".into()), "{:?}", root);
+    // Long names written by mtools are read back exactly; lookups ignore case.
+    assert_eq!(fs.read("/photos/holiday in harare 2026.txt").unwrap(), b"hello from mtools\n");
+    assert_eq!(fs.list("/Photos").unwrap()[0].name, "Holiday in Harare 2026.txt");
+    // Write, append, a multi-cluster file, a folder, rename across folders, delete.
+    fs.set_clock(1_795_000_000);
+    fs.write("/notes.md", b"# Notes\n", false).unwrap();
+    fs.write("/notes.md", b"more\n", true).unwrap();
+    assert_eq!(fs.read("/notes.md").unwrap(), b"# Notes\nmore\n");
+    let big: Vec<u8> = (0..70_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    fs.write("/Photos/big.bin", &big, false).unwrap();
+    assert_eq!(fs.read("/Photos/big.bin").unwrap(), big);
+    fs.make_dir("/Aurora Projects").unwrap();
+    fs.write("/Aurora Projects/a rather long file name.txt", "unicode ok: Zürich, 東京\n".as_bytes(), false).unwrap();
+    fs.rename("/notes.md", "/Aurora Projects/Notes.md").unwrap();
+    fs.make_dir("/Aurora Projects/Old").unwrap();
+    fs.rename("/Aurora Projects/Old", "/Photos/Old").unwrap();
+    assert_eq!(fs.rename("/Photos", "/Photos/Old/Inside"), Err(FsError::Busy));
+    fs.write("/delete-me.txt", b"x", false).unwrap();
+    fs.remove("/delete-me.txt").unwrap();
+    assert_eq!(fs.remove("/Photos"), Err(FsError::NotEmpty));
+    assert_eq!(fs.write("/bad:name", b"", false), Err(FsError::InvalidName));
+    // Many entries force the folder to grow past one cluster.
+    for i in 0..40 { fs.write(&format!("/Photos/Old/picture number {:02}.txt", i), b"p", false).unwrap(); }
+    // Case-only rename of the same entry.
+    fs.rename("/README.TXT", "/readme.txt").unwrap();
+    assert!(fs.verify().unwrap().is_empty(), "{:?}", fs.verify().unwrap());
+    fs.sync().unwrap();
+    std::fs::write(path, fs.into_device().0).unwrap();
+
+    // Independent checks.
+    sh(&format!("fsck.fat -n {} >/dev/null", path));
+    assert_eq!(sh(&format!("mtype -i {} '::/Aurora Projects/Notes.md'", path)), "# Notes\nmore\n");
+    assert_eq!(sh(&format!("mtype -i {} '::/Aurora Projects/a rather long file name.txt'", path)), "unicode ok: Zürich, 東京\n");
+    let dir = sh(&format!("mdir -i {} -b ::/Photos/Old", path));
+    assert_eq!(dir.lines().count(), 40, "{}", dir);
+    sh(&format!("mcopy -n -i {} ::/Photos/big.bin {}", path, tmp("big.out")));
+    assert_eq!(std::fs::read(tmp("big.out")).unwrap(), big);
+    assert!(sh(&format!("mdir -i {} -b ::/", path)).contains("readme.txt"));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn fat12_with_mtools_and_fsck() { if !have_tools() { return; } exercise(&image("f12.img", 2, 12)); }
+#[test]
+fn fat16_with_mtools_and_fsck() { if !have_tools() { return; } exercise(&image("f16.img", 32, 16)); }
+#[test]
+fn fat32_with_mtools_and_fsck() { if !have_tools() { return; } exercise(&image("f32.img", 40, 32)); }
+
+#[test]
+fn partitions_mbr_and_gpt() {
+    if !have_tools() { return; }
+    for (label, table) in [("mbr", "dos"), ("gpt", "gpt")] {
+        let p = tmp(&format!("{}.img", label));
+        let _ = std::fs::remove_file(&p);
+        let ty = if table == "gpt" { "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7" } else { "c" };
+        sh(&format!("truncate -s 48M {p} && printf 'label: {t}\\nstart=2048, size=40960, type={ty}\\nstart=43008, type={ty}\\n' | sfdisk -q {p}", p = p, t = table, ty = ty));
+        let mut d = MemDisk(std::fs::read(&p).unwrap());
+        let parts = part::scan(&mut d);
+        assert_eq!(parts.len(), 2, "{:?}", parts);
+        assert_eq!((parts[0].start, parts[0].count, parts[0].table), (2048, 40960, label));
+        // Format the second partition as FAT16 inside the image and mount it.
+        sh(&format!("mkfs.fat -F 16 -n SECOND --offset 43008 {} {} >/dev/null", p, parts[1].count / 2));
+        let mut d = MemDisk(std::fs::read(&p).unwrap());
+        assert_eq!(part::identify(&mut d, 43008), "FAT16");
+        assert_eq!(part::identify(&mut d, 2048), "blank");
+        let pp = Partition { disk: d, start: parts[1].start, count: parts[1].count };
+        let fs = Fat::mount(pp, true).unwrap();
+        assert_eq!(fs.label(), "SECOND");
+        let _ = std::fs::remove_file(&p);
+    }
+}
+
+#[test]
+fn whole_disk_fat_and_other_file_systems_are_named() {
+    if !have_tools() { return; }
+    let p = image("whole.img", 4, 12);
+    let mut d = MemDisk(std::fs::read(&p).unwrap());
+    let parts = part::scan(&mut d);
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].table, "whole disk");
+    assert_eq!(part::identify(&mut d, 0), "FAT12");
+    let _ = std::fs::remove_file(&p);
+    // An ext4 superblock magic is recognised (not mounted).
+    let mut b = std::vec![0u8; 1 << 20];
+    b[1024 + 56] = 0x53; b[1024 + 57] = 0xEF; b[1024 + 96] = 0x40;
+    assert_eq!(part::identify(&mut MemDisk(b), 0), "ext4");
+}
+
+// ---- the layer: one tree, isolation per mount
+
+const ALICE: Cred = Cred { uid: 1000, admin: false };
+const BOB: Cred = Cred { uid: 1001, admin: false };
+const ADMIN: Cred = Cred { uid: 0, admin: true };
+
+fn vfs_with_stick() -> Vfs<aurafs::RamDisk> {
+    let mut root = AuraFs::format(aurafs::RamDisk::new(2048), "Aurora Disk", 1, 1).unwrap();
+    root.provision_dir("/etc", ADMIN_UID, Sphere::System).unwrap();
+    root.provision_dir("/etc/aura", ADMIN_UID, Sphere::System).unwrap();
+    root.provision_dir("/home", ADMIN_UID, Sphere::System).unwrap();
+    root.provision_dir("/home/alice", 1000, Sphere::Private).unwrap();
+    root.provision_file("/home/alice/diary.txt", 1000, Sphere::Private, NodeKind::File, b"secret").unwrap();
+    let mut v = Vfs::new(root);
+    let img = fat_in_memory();
+    let name = v.mount(Box::new(Fat::mount(MemDisk(img), false).unwrap()), "usb0", false, Access::Admin);
+    assert_eq!(name, "stick");
+    v
+}
+
+/// A small FAT12 volume built without external tools (boot sector by hand).
+fn fat_in_memory() -> Vec<u8> {
+    let secs = 2880u32;
+    let mut img = std::vec![0u8; secs as usize * 512];
+    let b = &mut img[0..512];
+    b[0] = 0xEB; b[1] = 0x3C; b[2] = 0x90;
+    b[3..11].copy_from_slice(b"AURORA  ");
+    b[11..13].copy_from_slice(&512u16.to_le_bytes());
+    b[13] = 1; b[14] = 1; b[16] = 2;
+    b[17..19].copy_from_slice(&224u16.to_le_bytes());
+    b[19..21].copy_from_slice(&(secs as u16).to_le_bytes());
+    b[21] = 0xF0;
+    b[22..24].copy_from_slice(&9u16.to_le_bytes());
+    b[38] = 0x29;
+    b[39..43].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+    b[43..54].copy_from_slice(b"STICK      ");
+    b[54..62].copy_from_slice(b"FAT12   ");
+    b[510] = 0x55; b[511] = 0xAA;
+    for f in 0..2 { let o = (1 + f * 9) * 512; img[o] = 0xF0; img[o + 1] = 0xFF; img[o + 2] = 0xFF; }
+    img
+}
+
+#[test]
+fn media_follows_access_rules() {
+    let mut v = vfs_with_stick();
+    // New disks are admin-only: invisible to users, in listings and walks.
+    assert!(v.list(&ALICE, "/media").unwrap().is_empty());
+    assert_eq!(v.list(&ALICE, "/media/stick").err(), Some(FsError::NotFound));
+    assert_eq!(v.write_file(&ALICE, "/media/stick/x.txt", b"x", false), Err(FsError::NotFound));
+    v.write_file(&ADMIN, "/media/stick/plan.txt", b"admin plan", false).unwrap();
+    assert_eq!(v.list(&ADMIN, "/media").unwrap()[0].name, "stick");
+    // Users cannot change the rule.
+    assert_eq!(v.set_access(&ALICE, "stick", Access::Everyone), Err(FsError::Denied));
+    // Shared with alice only: alice reads and writes, bob still sees nothing.
+    v.set_access(&ADMIN, "stick", Access::User(1000)).unwrap();
+    assert_eq!(v.read_file(&ALICE, "/media/stick/plan.txt").unwrap(), b"admin plan");
+    v.write_file(&ALICE, "/media/stick/alice.txt", b"mine", false).unwrap();
+    assert_eq!(v.list(&BOB, "/media/stick").err(), Some(FsError::NotFound));
+    let mut seen = Vec::new();
+    v.walk(&BOB, "/", &mut |p, _| seen.push(String::from(p))).unwrap();
+    assert!(!seen.iter().any(|p| p.starts_with("/media/stick")), "{:?}", seen);
+    // Everyone: listed as Public, and the rule is remembered for this volume.
+    v.set_access(&ADMIN, "stick", Access::Everyone).unwrap();
+    let l = v.list(&BOB, "/media/stick").unwrap();
+    assert!(l.iter().all(|e| e.sphere == Sphere::Public) && l.len() == 2);
+    let saved = String::from_utf8(v.root.read_file(&Cred::KERNEL, VOLUMES_FILE).unwrap()).unwrap();
+    assert_eq!(saved, "fat12-12345678 everyone\n");
+    let m = v.eject(&ADMIN, "stick").unwrap();
+    let name = v.mount(m.vol, "usb0", false, Access::Admin);
+    assert_eq!(v.mounts[v.find_mount(&name).unwrap()].access, Access::Everyone);
+}
+
+#[test]
+fn copy_and_move_across_volumes() {
+    let mut v = vfs_with_stick();
+    v.set_access(&ADMIN, "stick", Access::User(1000)).unwrap();
+    // AuraFS -> FAT: the private file is decrypted by its owner and copied.
+    v.copy(&ALICE, "/home/alice/diary.txt", "/media/stick/diary copy.txt").unwrap();
+    assert_eq!(v.read_file(&ALICE, "/media/stick/diary copy.txt").unwrap(), b"secret");
+    // FAT -> AuraFS move: lands in alice's home as hers.
+    v.rename(&ALICE, "/media/stick/diary copy.txt", "/home/alice/back.txt").unwrap();
+    assert!(!v.exists(&ALICE, "/media/stick/diary copy.txt"));
+    assert_eq!(v.stat(&ALICE, "/home/alice/back.txt").unwrap().owner, 1000);
+    assert_eq!(v.rename(&ALICE, "/media/stick", "/home/alice/stick"), Err(FsError::Busy));
+    assert_eq!(v.set_sphere(&ALICE, "/media/stick/x", Sphere::Public), Err(FsError::Unsupported));
+}
+
+#[test]
+fn read_only_mounts_refuse_changes() {
+    let mut root = AuraFs::format(aurafs::RamDisk::new(1024), "Aurora Disk", 1, 1).unwrap();
+    root.provision_dir("/etc", 0, Sphere::System).unwrap();
+    let mut v = Vfs::new(root);
+    let name = v.mount(Box::new(Fat::mount(MemDisk(fat_in_memory()), false).unwrap()), "sata0p1", true, Access::Everyone);
+    assert_eq!(v.write_file(&ADMIN, &format!("/media/{}/a", name), b"x", false), Err(FsError::ReadOnly));
+    assert!(v.list(&ALICE, &format!("/media/{}", name)).unwrap().is_empty());
+}
+
+#[test]
+fn hand_made_fat12_round_trip() {
+    let mut fs = Fat::mount(MemDisk(fat_in_memory()), false).unwrap();
+    assert_eq!((fs.label().as_str(), fs.fs_name()), ("STICK", "FAT12"));
+    for i in 0..300 { fs.write(&format!("/f{}.txt", i % 30), &std::vec![b'a'; i * 13], false).unwrap(); }
+    assert!(fs.verify().unwrap().is_empty(), "{:?}", fs.verify().unwrap());
+    assert_eq!(fs.read("/f29.txt").unwrap().len(), 299 * 13);
+    // The fixed FAT12 root holds 224 entries; long names fill it sooner.
+    let mut n = 0;
+    loop { match fs.write(&format!("/a long file name number {}", n), b"", false) { Ok(()) => n += 1, Err(e) => { assert_eq!(e, FsError::NoSpace); break; } } }
+    assert!(n > 40 && n < 224, "{}", n);
+}
+
+#[test]
+fn dates_round_trip() {
+    let t = 1_795_000_000u64; // 2026-11-18
+    let (tm, dt) = fat::fat_time(t);
+    assert_eq!(fat::epoch_of(tm, dt), t - t % 2);
+    assert_eq!(slug("AURORA-DATA", "fat32"), "aurora-data");
+    assert_eq!(slug("  My Stick ", "fat"), "my-stick");
+    assert_eq!(slug("", "FAT32"), "fat32");
+}

@@ -1,0 +1,475 @@
+//! The AuroraOS virtual file system layer (1.0).
+//!
+//! One tree, many disks. AuraFS is always `/`; every other volume the kernel
+//! can read is mounted under `/media/<name>`. Files, Find (UDSP), the Aura
+//! Shell and the HTTP server all go through [`Vfs`], so they treat every disk
+//! the same way.
+//!
+//! * [`Volume`] is the interface each foreign file system implements (FAT is
+//!   the first: [`fat::Fat`]). Volumes know nothing about users.
+//! * [`Vfs`] owns the AuraFS root plus a mount table and routes each path.
+//!   It derefs to [`AuraFs`] for AuraFS-only features (keys, journal, check).
+//! * Isolation still holds: foreign file systems have no Aurora owners, so
+//!   each mount carries an [`Access`] rule enforced here. New disks are
+//!   **admin-only** until the admin shares them with one user or everyone.
+//!   Mounts a user may not see are absent from listings and from search,
+//!   exactly like another user's private folder.
+//! * [`part`] reads MBR and GPT partition tables and names the file systems
+//!   it finds, including ones Aurora cannot open yet.
+#![no_std]
+extern crate alloc;
+
+pub mod fat;
+pub mod part;
+
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+use core::ops::{Deref, DerefMut};
+
+pub use aurafs::{normalize, AuraFs, BlockDevice, Cred, FsError, Listing, NodeKind, Result, Sphere, Stat, ADMIN_UID, SYSTEM_UID};
+
+/// Where foreign volumes appear.
+pub const MEDIA: &str = "/media";
+/// Saved access rules, one line per volume: `<key> everyone|admin|user:<uid>`.
+pub const VOLUMES_FILE: &str = "/etc/aura/volumes";
+
+// ------------------------------------------------------------------ devices
+
+/// Size of one addressable sector for foreign file systems.
+pub const SECTOR: usize = 512;
+
+/// A disk (or a slice of one) addressed in 512-byte sectors.
+pub trait Sectors {
+    fn sector_count(&self) -> u64;
+    /// `buf.len()` is a multiple of 512.
+    fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<()>;
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<()>;
+    fn flush(&mut self) -> Result<()> { Ok(()) }
+    /// Re-initialises the controller after sleep; false if it did not return.
+    fn restart(&mut self) -> bool { true }
+}
+
+/// 512-byte sector view of a 4 KiB [`BlockDevice`], with a one-block cache.
+pub struct Blocks<B: BlockDevice> { pub inner: B, cached: Option<u64>, buf: Vec<u8> }
+
+impl<B: BlockDevice> Blocks<B> {
+    pub fn new(inner: B) -> Self { Self { inner, cached: None, buf: vec![0; aurafs::BLOCK] } }
+    fn load(&mut self, b: u64) -> Result<()> {
+        if self.cached != Some(b) { self.cached = None; self.inner.read_block(b, &mut self.buf)?; self.cached = Some(b); }
+        Ok(())
+    }
+}
+
+const PER: u64 = (aurafs::BLOCK / SECTOR) as u64;
+
+impl<B: BlockDevice> Sectors for Blocks<B> {
+    fn sector_count(&self) -> u64 { self.inner.block_count() * PER }
+    fn read_sectors(&mut self, lba: u64, out: &mut [u8]) -> Result<()> {
+        if out.len() % SECTOR != 0 || lba + (out.len() / SECTOR) as u64 > self.sector_count() { return Err(FsError::Io); }
+        let mut done = 0;
+        while done < out.len() {
+            let s = lba + (done / SECTOR) as u64;
+            let (b, o) = (s / PER, (s % PER) as usize * SECTOR);
+            let n = (aurafs::BLOCK - o).min(out.len() - done);
+            self.load(b)?;
+            out[done..done + n].copy_from_slice(&self.buf[o..o + n]);
+            done += n;
+        }
+        Ok(())
+    }
+    fn write_sectors(&mut self, lba: u64, data: &[u8]) -> Result<()> {
+        if data.len() % SECTOR != 0 || lba + (data.len() / SECTOR) as u64 > self.sector_count() { return Err(FsError::Io); }
+        let mut done = 0;
+        while done < data.len() {
+            let s = lba + (done / SECTOR) as u64;
+            let (b, o) = (s / PER, (s % PER) as usize * SECTOR);
+            let n = (aurafs::BLOCK - o).min(data.len() - done);
+            if n < aurafs::BLOCK { self.load(b)?; } else { self.cached = Some(b); }
+            self.buf[o..o + n].copy_from_slice(&data[done..done + n]);
+            if let Err(e) = self.inner.write_block(b, &self.buf) { self.cached = None; return Err(e); }
+            done += n;
+        }
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<()> { self.inner.flush() }
+}
+
+/// A disk shared by several partitions (each mount holds a clone).
+pub struct Shared<S: Sectors>(pub Rc<RefCell<S>>);
+impl<S: Sectors> Clone for Shared<S> { fn clone(&self) -> Self { Shared(self.0.clone()) } }
+impl<S: Sectors> Shared<S> { pub fn new(s: S) -> Self { Shared(Rc::new(RefCell::new(s))) } }
+impl<S: Sectors> Sectors for Shared<S> {
+    fn sector_count(&self) -> u64 { self.0.borrow().sector_count() }
+    fn read_sectors(&mut self, lba: u64, b: &mut [u8]) -> Result<()> { self.0.borrow_mut().read_sectors(lba, b) }
+    fn write_sectors(&mut self, lba: u64, b: &[u8]) -> Result<()> { self.0.borrow_mut().write_sectors(lba, b) }
+    fn flush(&mut self) -> Result<()> { self.0.borrow_mut().flush() }
+    fn restart(&mut self) -> bool { self.0.borrow_mut().restart() }
+}
+
+/// A partition: sectors `start..start + count` of the disk below.
+pub struct Partition<S: Sectors> { pub disk: S, pub start: u64, pub count: u64 }
+impl<S: Sectors> Sectors for Partition<S> {
+    fn sector_count(&self) -> u64 { self.count }
+    fn read_sectors(&mut self, lba: u64, b: &mut [u8]) -> Result<()> {
+        if lba + (b.len() / SECTOR) as u64 > self.count { return Err(FsError::Io); }
+        self.disk.read_sectors(self.start + lba, b)
+    }
+    fn write_sectors(&mut self, lba: u64, b: &[u8]) -> Result<()> {
+        if lba + (b.len() / SECTOR) as u64 > self.count { return Err(FsError::Io); }
+        self.disk.write_sectors(self.start + lba, b)
+    }
+    fn flush(&mut self) -> Result<()> { self.disk.flush() }
+    fn restart(&mut self) -> bool { self.disk.restart() }
+}
+
+/// In-memory sectors (tests, host tools).
+pub struct MemDisk(pub Vec<u8>);
+impl Sectors for MemDisk {
+    fn sector_count(&self) -> u64 { (self.0.len() / SECTOR) as u64 }
+    fn read_sectors(&mut self, lba: u64, b: &mut [u8]) -> Result<()> {
+        let o = lba as usize * SECTOR;
+        if o + b.len() > self.0.len() { return Err(FsError::Io); }
+        b.copy_from_slice(&self.0[o..o + b.len()]); Ok(())
+    }
+    fn write_sectors(&mut self, lba: u64, b: &[u8]) -> Result<()> {
+        let o = lba as usize * SECTOR;
+        if o + b.len() > self.0.len() { return Err(FsError::Io); }
+        self.0[o..o + b.len()].copy_from_slice(b); Ok(())
+    }
+}
+
+// ------------------------------------------------------------------ volumes
+
+/// One entry of a foreign volume.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry { pub name: String, pub dir: bool, pub size: u64, pub mtime: u64 }
+
+/// A mounted file system other than the AuraFS root. Paths are absolute
+/// within the volume (`/`, `/Photos/trip.txt`). Volumes do no access
+/// control; [`Vfs`] does it per mount.
+pub trait Volume {
+    /// "FAT12", "FAT16", "FAT32", ...
+    fn fs_name(&self) -> &'static str;
+    fn label(&self) -> String;
+    /// Volume serial number (used to remember its access rule).
+    fn serial(&self) -> u32;
+    /// (total bytes, free bytes).
+    fn capacity(&self) -> (u64, u64);
+    fn read_only(&self) -> bool { false }
+    fn set_clock(&mut self, _epoch: u64) {}
+    fn list(&mut self, path: &str) -> Result<Vec<Entry>>;
+    fn stat(&mut self, path: &str) -> Result<Entry>;
+    fn read(&mut self, path: &str) -> Result<Vec<u8>>;
+    /// Creates the file if needed; replaces or appends.
+    fn write(&mut self, path: &str, data: &[u8], append: bool) -> Result<()>;
+    fn make_dir(&mut self, path: &str) -> Result<()>;
+    /// Removes a file or an empty folder.
+    fn remove(&mut self, path: &str) -> Result<()>;
+    fn rename(&mut self, from: &str, to: &str) -> Result<()>;
+    fn sync(&mut self) -> Result<()>;
+    fn restart(&mut self) -> bool { true }
+    /// Consistency check; returns problems found (empty = clean).
+    fn check(&mut self) -> Result<Vec<String>> { Ok(Vec::new()) }
+}
+
+/// Who may use a foreign volume. The admin always may.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access { Admin, User(u32), Everyone }
+
+impl Access {
+    pub fn parse(s: &str) -> Option<Access> {
+        match s {
+            "admin" => Some(Access::Admin),
+            "everyone" => Some(Access::Everyone),
+            _ => s.strip_prefix("user:").and_then(|u| u.parse().ok()).map(Access::User),
+        }
+    }
+    pub fn key(&self) -> String {
+        match self { Access::Admin => "admin".into(), Access::Everyone => "everyone".into(), Access::User(u) => format!("user:{}", u) }
+    }
+    fn sphere(&self) -> Sphere { if *self == Access::Everyone { Sphere::Public } else { Sphere::Private } }
+    fn owner(&self) -> u32 { match self { Access::User(u) => *u, Access::Admin => ADMIN_UID, Access::Everyone => SYSTEM_UID } }
+    pub fn allows(&self, c: &Cred) -> bool {
+        c.admin || match self { Access::Everyone => true, Access::User(u) => *u == c.uid, Access::Admin => false }
+    }
+}
+
+pub struct Mount {
+    /// Folder name under /media.
+    pub name: String,
+    /// Where it came from, e.g. "nvme0n1p1".
+    pub source: String,
+    pub access: Access,
+    /// Mounted read-only by policy (the volume may also be read-only itself).
+    pub ro: bool,
+    pub vol: Box<dyn Volume>,
+}
+
+impl Mount {
+    pub fn point(&self) -> String { format!("{}/{}", MEDIA, self.name) }
+    pub fn read_only(&self) -> bool { self.ro || self.vol.read_only() }
+    /// Key used in VOLUMES_FILE.
+    pub fn key(&self) -> String { format!("{}-{:08x}", self.vol.fs_name().to_ascii_lowercase(), self.vol.serial()) }
+}
+
+/// Folder name for a volume label: lower case, spaces to dashes.
+pub fn slug(label: &str, fallback: &str) -> String {
+    let mut s = String::new();
+    for ch in label.trim().chars() {
+        if ch.is_ascii_alphanumeric() { s.push(ch.to_ascii_lowercase()); }
+        else if (ch == ' ' || ch == '-' || ch == '_' || ch == '.') && !s.ends_with('-') && !s.is_empty() { s.push('-'); }
+    }
+    while s.ends_with('-') { s.pop(); }
+    if s.is_empty() { fallback.to_ascii_lowercase() } else { s }
+}
+
+enum At { Root, Media, Vol(usize, String) }
+
+/// The single tree every app uses.
+pub struct Vfs<D: BlockDevice> {
+    pub root: AuraFs<D>,
+    pub mounts: Vec<Mount>,
+}
+
+impl<D: BlockDevice> Deref for Vfs<D> { type Target = AuraFs<D>; fn deref(&self) -> &AuraFs<D> { &self.root } }
+impl<D: BlockDevice> DerefMut for Vfs<D> { fn deref_mut(&mut self) -> &mut AuraFs<D> { &mut self.root } }
+
+fn dir_listing(name: &str, a: Access) -> Listing {
+    Listing { name: name.to_string(), ino: 0, kind: NodeKind::Dir, sphere: a.sphere(), owner: a.owner(), size: 0, mtime: 0 }
+}
+
+impl<D: BlockDevice> Vfs<D> {
+    pub fn new(root: AuraFs<D>) -> Self { Self { root, mounts: Vec::new() } }
+
+    fn at(&self, p: &str) -> At {
+        if p == MEDIA { return At::Media; }
+        if let Some(rest) = p.strip_prefix("/media/") {
+            let (name, tail) = match rest.split_once('/') { Some((n, t)) => (n, t), None => (rest, "") };
+            if let Some(i) = self.mounts.iter().position(|m| m.name == name) {
+                return At::Vol(i, format!("/{}", tail));
+            }
+        }
+        At::Root
+    }
+
+    /// The mount holding absolute path `p`, if any.
+    pub fn mount_of(&self, p: &str) -> Option<&Mount> {
+        match self.at(&normalize("/", p)) { At::Vol(i, _) => Some(&self.mounts[i]), _ => None }
+    }
+    pub fn find_mount(&self, name: &str) -> Option<usize> {
+        let n = name.trim_start_matches("/media/").trim_end_matches('/');
+        self.mounts.iter().position(|m| m.name == n)
+    }
+
+    fn vol_for(&mut self, c: &Cred, i: usize, write: bool) -> Result<&mut Mount> {
+        let m = &mut self.mounts[i];
+        if !m.access.allows(c) { return Err(FsError::NotFound); }
+        if write && m.read_only() { return Err(FsError::ReadOnly); }
+        Ok(m)
+    }
+
+    /// Adds a volume under /media. A saved rule for this volume wins over
+    /// `access`. Returns the mount's folder name.
+    pub fn mount(&mut self, vol: Box<dyn Volume>, source: &str, ro: bool, access: Access) -> String {
+        if !self.root.exists(&Cred::KERNEL, MEDIA) { let _ = self.root.provision_dir(MEDIA, SYSTEM_UID, Sphere::System); }
+        let base = slug(&vol.label(), vol.fs_name());
+        let mut name = base.clone();
+        let mut n = 2;
+        while self.mounts.iter().any(|m| m.name == name) || (self.root.exists(&Cred::KERNEL, &format!("{}/{}", MEDIA, name))) {
+            name = format!("{}-{}", base, n); n += 1;
+        }
+        let mut m = Mount { name: name.clone(), source: source.to_string(), access, ro, vol };
+        if let Some(a) = self.saved_access(&m.key()) { m.access = a; }
+        self.mounts.push(m);
+        name
+    }
+
+    /// Syncs and detaches a volume.
+    pub fn eject(&mut self, c: &Cred, name: &str) -> Result<Mount> {
+        let i = self.find_mount(name).ok_or(FsError::NotFound)?;
+        if !self.mounts[i].access.allows(c) { return Err(FsError::NotFound); }
+        if !c.admin && self.mounts[i].access == Access::Everyone { return Err(FsError::Denied); }
+        let _ = self.mounts[i].vol.sync();
+        Ok(self.mounts.remove(i))
+    }
+
+    fn saved_access(&mut self, key: &str) -> Option<Access> {
+        let b = self.root.read_file(&Cred::KERNEL, VOLUMES_FILE).ok()?;
+        let t = String::from_utf8_lossy(&b).into_owned();
+        t.lines().filter_map(|l| l.split_once(' ')).find(|(k, _)| *k == key).and_then(|(_, a)| Access::parse(a.trim()))
+    }
+
+    /// Admin only: who may use mount `name`. Remembered for this volume.
+    pub fn set_access(&mut self, c: &Cred, name: &str, a: Access) -> Result<()> {
+        if !c.admin { return Err(FsError::Denied); }
+        let i = self.find_mount(name).ok_or(FsError::NotFound)?;
+        self.mounts[i].access = a;
+        let key = self.mounts[i].key();
+        let old = self.root.read_file(&Cred::KERNEL, VOLUMES_FILE).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let mut body: String = old.lines().filter(|l| !l.starts_with(&format!("{} ", key))).map(|l| format!("{}\n", l)).collect();
+        body.push_str(&format!("{} {}\n", key, a.key()));
+        if self.root.exists(&Cred::KERNEL, VOLUMES_FILE) { self.root.write_file(&Cred::KERNEL, VOLUMES_FILE, body.as_bytes(), false) }
+        else { self.root.provision_file(VOLUMES_FILE, SYSTEM_UID, Sphere::System, NodeKind::File, body.as_bytes()) }
+    }
+
+    pub fn set_clock_all(&mut self, epoch: u64) { for m in &mut self.mounts { m.vol.set_clock(epoch); } }
+
+    /// Flushes the root and every writable mount.
+    pub fn sync_all(&mut self) -> Result<()> {
+        let mut first = Ok(());
+        for m in &mut self.mounts { if let Err(e) = m.vol.sync() { if first.is_ok() { first = Err(e); } } }
+        self.root.sync()?;
+        first
+    }
+
+    /// After S3: restarts the controllers below every mount.
+    pub fn restart_mounts(&mut self) -> Vec<(String, bool)> {
+        self.mounts.iter_mut().map(|m| (m.name.clone(), m.vol.restart())).collect()
+    }
+
+    /// The mounts `c` may see.
+    pub fn visible(&self, c: &Cred) -> Vec<&Mount> { self.mounts.iter().filter(|m| m.access.allows(c)).collect() }
+
+    fn to_listing(e: Entry, m: &Mount) -> Listing {
+        Listing { name: e.name, ino: 0, kind: if e.dir { NodeKind::Dir } else { NodeKind::File }, sphere: m.access.sphere(), owner: m.access.owner(), size: e.size, mtime: e.mtime }
+    }
+
+    // ---- the same calls as AuraFS, for every volume
+
+    pub fn list(&mut self, c: &Cred, path: &str) -> Result<Vec<Listing>> {
+        let p = normalize("/", path);
+        match self.at(&p) {
+            At::Root => self.root.list(c, &p),
+            At::Media => {
+                let mut v: Vec<Listing> = self.root.list(c, MEDIA).unwrap_or_default();
+                for m in self.mounts.iter().filter(|m| m.access.allows(c)) { v.push(dir_listing(&m.name, m.access)); }
+                v.sort_by(|a, b| a.name.cmp(&b.name));
+                Ok(v)
+            }
+            At::Vol(i, rel) => {
+                let m = self.vol_for(c, i, false)?;
+                let mut v: Vec<Listing> = m.vol.list(&rel)?.into_iter().map(|e| Self::to_listing(e, m)).collect();
+                v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                Ok(v)
+            }
+        }
+    }
+
+    pub fn stat(&mut self, c: &Cred, path: &str) -> Result<Stat> {
+        let p = normalize("/", path);
+        match self.at(&p) {
+            At::Root => self.root.stat(c, &p),
+            At::Media => self.root.stat(c, MEDIA).or(Ok(Stat { ino: 0, kind: NodeKind::Dir, sphere: Sphere::System, owner: SYSTEM_UID, size: 0, blocks: 0, extents: 0, ctime: 0, mtime: 0 })),
+            At::Vol(i, rel) => {
+                let m = self.vol_for(c, i, false)?;
+                let e = m.vol.stat(&rel)?;
+                Ok(Stat { ino: 0, kind: if e.dir { NodeKind::Dir } else { NodeKind::File }, sphere: m.access.sphere(), owner: m.access.owner(),
+                    size: e.size, blocks: (e.size + 4095) / 4096, extents: 0, ctime: e.mtime, mtime: e.mtime })
+            }
+        }
+    }
+
+    pub fn exists(&mut self, c: &Cred, path: &str) -> bool { self.stat(c, path).is_ok() }
+
+    pub fn read_file(&mut self, c: &Cred, path: &str) -> Result<Vec<u8>> {
+        let p = normalize("/", path);
+        match self.at(&p) {
+            At::Root => self.root.read_file(c, &p),
+            At::Media => Err(FsError::IsDir),
+            At::Vol(i, rel) => self.vol_for(c, i, false)?.vol.read(&rel),
+        }
+    }
+
+    pub fn write_file(&mut self, c: &Cred, path: &str, data: &[u8], append: bool) -> Result<()> {
+        let p = normalize("/", path);
+        match self.at(&p) {
+            At::Root => self.root.write_file(c, &p, data, append),
+            At::Media => Err(FsError::IsDir),
+            At::Vol(i, rel) => { if rel == "/" { return Err(FsError::IsDir); } let m = self.vol_for(c, i, true)?; m.vol.write(&rel, data, append)?; m.vol.sync() }
+        }
+    }
+
+    pub fn touch(&mut self, c: &Cred, path: &str) -> Result<()> {
+        let p = normalize("/", path);
+        match self.at(&p) {
+            At::Vol(i, rel) => {
+                let m = self.vol_for(c, i, true)?;
+                match m.vol.stat(&rel) { Ok(_) => Ok(()), Err(FsError::NotFound) => { m.vol.write(&rel, &[], false)?; m.vol.sync() } Err(e) => Err(e) }
+            }
+            At::Media => Err(FsError::Exists),
+            At::Root => self.root.touch(c, &p),
+        }
+    }
+
+    pub fn make_dir(&mut self, c: &Cred, path: &str) -> Result<()> {
+        let p = normalize("/", path);
+        match self.at(&p) {
+            At::Root => self.root.make_dir(c, &p),
+            At::Media => Err(FsError::Exists),
+            At::Vol(i, rel) => { if rel == "/" { return Err(FsError::Exists); } let m = self.vol_for(c, i, true)?; m.vol.make_dir(&rel)?; m.vol.sync() }
+        }
+    }
+
+    pub fn remove(&mut self, c: &Cred, path: &str) -> Result<()> {
+        let p = normalize("/", path);
+        match self.at(&p) {
+            At::Root => self.root.remove(c, &p),
+            At::Media => Err(FsError::Denied),
+            At::Vol(i, rel) => { if rel == "/" { return Err(FsError::Busy); } let m = self.vol_for(c, i, true)?; m.vol.remove(&rel)?; m.vol.sync() }
+        }
+    }
+
+    pub fn rename(&mut self, c: &Cred, from: &str, to: &str) -> Result<()> {
+        let (f, t) = (normalize("/", from), normalize("/", to));
+        match (self.at(&f), self.at(&t)) {
+            (At::Root, At::Root) => self.root.rename(c, &f, &t),
+            (At::Vol(i, a), At::Vol(j, b)) if i == j => {
+                if a == "/" || b == "/" { return Err(FsError::Busy); }
+                let m = self.vol_for(c, i, true)?; m.vol.rename(&a, &b)?; m.vol.sync()
+            }
+            (At::Media, _) | (_, At::Media) => Err(FsError::Denied),
+            (At::Vol(_, a), _) if a == "/" => Err(FsError::Busy),
+            (_, At::Vol(_, b)) if b == "/" => Err(FsError::Busy),
+            _ => {
+                // Across volumes: copy, then remove the original (files only).
+                if self.stat(c, &f)?.kind == NodeKind::Dir { return Err(FsError::Unsupported); }
+                self.copy(c, &f, &t)?;
+                self.remove(c, &f)
+            }
+        }
+    }
+
+    pub fn copy(&mut self, c: &Cred, from: &str, to: &str) -> Result<()> {
+        let (f, t) = (normalize("/", from), normalize("/", to));
+        if let (At::Root, At::Root) = (self.at(&f), self.at(&t)) { return self.root.copy(c, &f, &t); }
+        if self.stat(c, &f)?.kind == NodeKind::Dir { return Err(FsError::IsDir); }
+        if self.exists(c, &t) { return Err(FsError::Exists); }
+        let data = self.read_file(c, &f)?;
+        self.write_file(c, &t, &data, false)
+    }
+
+    pub fn set_sphere(&mut self, c: &Cred, path: &str, s: Sphere) -> Result<()> {
+        let p = normalize("/", path);
+        match self.at(&p) { At::Root => self.root.set_sphere(c, &p, s), _ => Err(FsError::Unsupported) }
+    }
+
+    /// Depth-first walk of everything `c` may see under `path`, across volumes.
+    pub fn walk(&mut self, c: &Cred, path: &str, f: &mut dyn FnMut(&str, &Listing)) -> Result<()> {
+        let base = normalize("/", path);
+        let items = self.list(c, &base)?;
+        for it in items {
+            let p = normalize(&base, &it.name);
+            f(&p, &it);
+            if it.kind == NodeKind::Dir { let _ = self.walk(c, &p, f); }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

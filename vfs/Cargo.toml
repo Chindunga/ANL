@@ -1,0 +1,11 @@
+[package]
+name = "aurora-vfs"
+version = "0.9.0"
+edition = "2021"
+description = "AuroraOS virtual file system layer: one interface for AuraFS and foreign volumes (FAT12/16/32), mount table, per-volume access"
+
+[lib]
+name = "vfs"
+
+[dependencies]
+aurafs = { path = "../aurafs" }

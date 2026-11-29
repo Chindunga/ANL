@@ -111,6 +111,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aurora-vfs"
+version = "0.9.0"
+dependencies = [
+ "aurafs",
+]
+
+[[package]]
 name = "aush"
 version = "0.9.0"
 dependencies = [

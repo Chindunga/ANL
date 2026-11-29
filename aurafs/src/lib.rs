@@ -57,6 +57,10 @@ pub const NAME_MAX: usize = 255;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FsError {
     Io, BadMagic, Corrupt, NotFound, Exists, NotDir, IsDir, NotEmpty, NoSpace, Denied, InvalidName, TooLarge, Busy, Locked,
+    /// The volume is mounted read-only.
+    ReadOnly,
+    /// The operation is not supported on this file system (or across volumes).
+    Unsupported,
 }
 
 impl FsError {
@@ -76,6 +80,8 @@ impl FsError {
             FsError::TooLarge => "file too large",
             FsError::Busy => "cannot move a folder into itself",
             FsError::Locked => "encrypted and locked: its owner must sign in (or unlock) first",
+            FsError::ReadOnly => "the volume is mounted read-only",
+            FsError::Unsupported => "not supported on this file system",
         }
     }
 }
