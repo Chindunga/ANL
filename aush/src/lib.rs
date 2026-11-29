@@ -60,7 +60,7 @@ pub const PIN_TRIES: u32 = 5;
 pub const PIN_HOLD_MS: u64 = 30_000;
 
 pub const SEARCH_ROOTS: [&str; 6] = ["/home", "/root", "/public", "/tmp", "/apps", "/media"];
-pub const APPS: [&str; 5] = ["Files", "Terminal", "Find", "Settings", "Notes"];
+pub const APPS: [&str; 6] = ["Files", "Terminal", "Find", "Settings", "Notes", "Task Manager"];
 
 pub struct Session<D: BlockDevice, H: Host> {
     /// One tree: the AuraFS root plus every disk under /media.
@@ -119,6 +119,13 @@ pub fn tokenize(line: &str) -> Vec<String> {
     }
     if any { out.push(cur); }
     out
+}
+
+pub fn private_command(line: &str) -> Option<&'static str> {
+    match resolve(tokenize(line).first()?)? {
+        id @ (BECOME | ENROL | REPIN | UNLOCK) => def(id).map(|c| c.name),
+        _ => None,
+    }
 }
 
 fn err(cmd: &str, e: impl AsRef<str>) -> String { format!("{}{}: {}", style::ERR, cmd, e.as_ref()) }
@@ -194,6 +201,8 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             };
             idx.add(&name, &path, kind, vis);
         }
+        // A compiled-in app stays discoverable on already formatted disks.
+        idx.add("Task Manager", "/apps/Task Manager.app", Kind::App, Visibility::System);
         for s in ["Display", "Keyboard", "Users & Privacy", "Network", "Reports & Diagnostics"] {
             idx.add(s, &format!("settings://{}", s), Kind::Setting, Visibility::System);
         }
@@ -753,7 +762,8 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             SHUT => {
                 if !self.need(a, 1, name, r) { return; }
                 let out = &mut r.lines;
-                match APPS.iter().find(|x| x.eq_ignore_ascii_case(a[0])) {
+                let app = a.join(" ");
+                match APPS.iter().find(|x| x.eq_ignore_ascii_case(&app)) {
                     Some(app) => r.effects.push(Effect::Close(app.to_string())),
                     None => out.push(err(name, "no such app")),
                 }
@@ -887,6 +897,7 @@ pub fn fmt_uptime(ms: u64) -> String {
 }
 
 impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
+    fn private_command(&self, line: &str) -> Option<&'static str> { private_command(line) }
     fn user_name(&self) -> String { self.me.name.clone() }
     fn is_admin(&self) -> bool { self.me.admin }
     fn home(&self) -> String { self.me.home.clone() }

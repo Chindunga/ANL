@@ -12,6 +12,7 @@ use crate::canvas::{sd_rrect, Canvas, Color};
 use crate::chrome::{self, BarInfo, FindView, ShelfItem, Sprite};
 use crate::lock::{self, LockState, Toast};
 use crate::provider::{Effect, Found, MediaCtl, Provider};
+use crate::task_manager::{self, Layout as TaskLayout};
 use crate::text::Fonts;
 use crate::theme::*;
 use alloc::format;
@@ -21,20 +22,20 @@ use alloc::vec::Vec;
 use udsp::Kind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Key { Char(char), Backspace, Enter, Escape, Up, Down, Left, Right, Tab, PageUp, PageDown, ToggleFind, Lock }
+pub enum Key { Char(char), Backspace, Enter, Escape, Up, Down, Left, Right, Tab, PageUp, PageDown, ToggleFind, Lock, TaskManager }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event { Key(Key), Pointer { x: i32, y: i32 }, Button(bool) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum App { Terminal, Files, Notes, Settings, Player }
+pub enum App { Terminal, Files, Notes, Settings, Player, TaskManager }
 
 impl App {
     pub fn name(&self) -> &'static str {
-        match self { App::Terminal => "Terminal", App::Files => "Files", App::Notes => "Notes", App::Settings => "Settings", App::Player => "Player" }
+        match self { App::Terminal => "Terminal", App::Files => "Files", App::Notes => "Notes", App::Settings => "Settings", App::Player => "Player", App::TaskManager => "Task Manager" }
     }
     pub fn from_name(s: &str) -> Option<App> {
-        [App::Terminal, App::Files, App::Notes, App::Settings, App::Player].into_iter().find(|a| a.name().eq_ignore_ascii_case(s))
+        [App::Terminal, App::Files, App::Notes, App::Settings, App::Player, App::TaskManager].into_iter().find(|a| a.name().eq_ignore_ascii_case(s))
     }
 }
 
@@ -161,6 +162,7 @@ pub struct Desktop {
     pub notes: NotesState,
     pub settings: SettingsState,
     pub player: PlayerState,
+    tasks: task_manager::State,
     /// Player buttons pressed since the kernel last looked.
     pub media_requests: Vec<MediaCtl>,
     pub find_open: bool,
@@ -208,7 +210,7 @@ impl Desktop {
             files: FilesState { path: home.clone(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new() },
             notes: NotesState { path: String::new(), text: String::new(), note: String::new(), scroll: 0 },
             settings: SettingsState { rows: Vec::new() },
-            player: PlayerState::default(), media_requests: Vec::new(),
+            player: PlayerState::default(), tasks: task_manager::State::default(), media_requests: Vec::new(),
             find_open: false, query: String::new(), sel: 0, hits: Vec::new(),
             user: p.user_name(), admin: p.is_admin(), home,
             cursor: (w as i32 / 2, h as i32 / 2), sprite, saved, saved_at: None, drag: None, resize: None, button: false,
@@ -230,6 +232,11 @@ impl Desktop {
             App::Notes => Rect::new(330.0, 96.0, 560.0, 480.0),
             App::Settings => Rect::new(420.0, 104.0, 520.0, 500.0),
             App::Player => Rect::new(300.0, 70.0, 680.0, 540.0),
+            App::TaskManager => {
+                let w = 836.0_f32.min(self.w as f32 - 2.0 * WINDOW_MARGIN);
+                let h = 580.0_f32.min(self.h as f32 - BAR_H - SHELF_H - 48.0);
+                Rect::new((self.w as f32 - w) * 0.5, BAR_H + 23.0, w, h).snap()
+            }
         }
     }
 
@@ -273,6 +280,11 @@ impl Desktop {
 
     pub fn ensure_open(&mut self, app: App, p: &mut dyn Provider) {
         if app == App::Settings { self.settings.rows = p.about(); self.mark(App::Settings); }
+        if app == App::TaskManager {
+            if self.locked.is_some() { return; }
+            if self.now >= self.tasks.next_sample { self.tasks.sample(p.task_snapshot(), self.now); }
+            self.mark(App::TaskManager);
+        }
         match self.idx(app) {
             Some(i) => { self.wins[i].min = false; self.raise(i); }
             None => {
@@ -286,6 +298,7 @@ impl Desktop {
 
     pub fn close(&mut self, app: App) {
         if app == App::Player && self.idx(app).is_some() { self.media_requests.push(MediaCtl::Stop); self.player.playing = false; }
+        if app == App::TaskManager { self.tasks = task_manager::State::default(); }
         if let Some(i) = self.idx(app) {
             self.wins.remove(i);
             self.trace.push(format!("wm: close {}", app.name()));
@@ -377,7 +390,8 @@ impl Desktop {
             || pl.dropped != t.dropped || pl.audio_failed != t.audio_failed;
         pl.audio_failed = t.audio_failed;
         pl.pos_ms = t.pos_ms; pl.playing = t.playing; pl.ended = t.ended; pl.presented = t.presented; pl.dropped = t.dropped;
-        if !(pic || ctl) || self.wins[i].min { return MediaDraw::None; }
+        if !(pic || ctl) { return MediaDraw::None; }
+        if self.wins[i].min { self.wins[i].dirty = true; return MediaDraw::None; }
         let top = i + 1 == self.wins.len();
         if !top || self.find_open || self.locked.is_some() || self.under_dirty || self.drag.is_some() || self.resize.is_some() {
             self.mark(App::Player);
@@ -510,6 +524,21 @@ impl Desktop {
         let home = self.home.clone();
         self.navigate(&home, p);
         if !same {
+            self.close(App::TaskManager);
+            self.close(App::Player);
+            self.player = PlayerState::default();
+            self.term.lines.clear();
+            self.term.input.clear();
+            self.term.history.clear();
+            self.term.hist_pos = 0;
+            self.term.scroll = 0;
+            self.find_open = false;
+            self.query.clear();
+            self.hits.clear();
+            self.sel = 0;
+            self.toast = None;
+            self.backdrop = None;
+            for win in &mut self.wins { win.body = None; }
             self.notes = NotesState { path: String::new(), text: String::new(), note: String::new(), scroll: 0 };
             self.close(App::Notes);
         } else if !self.notes.path.is_empty() {
@@ -544,6 +573,7 @@ impl Desktop {
         let people = p.accounts();
         let me = p.user_name();
         let sel = people.iter().position(|x| x.name == me).unwrap_or(0);
+        self.close(App::TaskManager);
         self.find_open = false;
         self.drag = None;
         self.resize = None;
@@ -582,6 +612,18 @@ impl Desktop {
         if self.locked.is_none() && self.idle_ms > 0 && now_ms.saturating_sub(self.last_input) >= self.idle_ms {
             self.lock("idle", p);
             r = Redraw::Full;
+        }
+        if self.locked.is_none() && self.idx(App::TaskManager).is_some_and(|i| !self.wins[i].min) {
+            if now_ms >= self.tasks.next_sample {
+                self.tasks.sample(p.task_snapshot(), now_ms);
+                self.mark(App::TaskManager);
+                r = Redraw::Full;
+            }
+            if !self.tasks.processes && now_ms >= self.tasks.next_preview {
+                self.tasks.next_preview = now_ms.saturating_add(task_manager::PREVIEW_MS);
+                self.mark(App::TaskManager);
+                r = Redraw::Full;
+            }
         }
         r
     }
@@ -631,9 +673,11 @@ impl Desktop {
 
     fn run_command(&mut self, p: &mut dyn Provider) {
         let line = core::mem::take(&mut self.term.input);
-        let shown = format!("{}{}{}", PROMPT, self.term.prompt, line);
+        let private = p.private_command(&line);
+        let shown = if let Some(command) = private { format!("{}{}{} [arguments hidden]", PROMPT, self.term.prompt, command) }
+            else { format!("{}{}{}", PROMPT, self.term.prompt, line) };
         self.term.push(shown);
-        if !line.trim().is_empty() && self.term.history.last() != Some(&line) { self.term.history.push(line.clone()); }
+        if private.is_none() && !line.trim().is_empty() && self.term.history.last() != Some(&line) { self.term.history.push(line.clone()); }
         self.term.hist_pos = self.term.history.len();
         let r = p.run(&line);
         for l in r.lines { self.term.push(l); }
@@ -793,6 +837,7 @@ impl Desktop {
                 return Redraw::Full;
             }
             if app == App::Files { self.files_click(lx, ly, r.w, r.h, p); }
+            if app == App::TaskManager { self.task_click(lx, ly, r, p); }
             if app == App::Player {
                 let (bx, by) = apps::player_button(r.w, r.h);
                 if (lx - bx) * (lx - bx) + (ly - by) * (ly - by) <= 24.0 * 24.0 { self.media_requests.push(MediaCtl::Toggle); self.trace.push(String::from("player: toggle")); }
@@ -838,6 +883,11 @@ impl Desktop {
 
     fn key(&mut self, k: Key, p: &mut dyn Provider) -> Redraw {
         if k == Key::Lock { self.lock("Super+L", p); return Redraw::Full; }
+        if k == Key::TaskManager {
+            if self.find_open { self.set_find(false, p); }
+            self.ensure_open(App::TaskManager, p);
+            return Redraw::Full;
+        }
         if k == Key::ToggleFind { let o = !self.find_open; self.set_find(o, p); return Redraw::Full; }
         if self.find_open {
             match k {
@@ -852,6 +902,7 @@ impl Desktop {
             return Redraw::Full;
         }
         match self.focused() {
+            Some(App::TaskManager) => self.task_key(k, p),
             Some(App::Terminal) => {
                 let t = &mut self.term;
                 match k {
@@ -913,6 +964,114 @@ impl Desktop {
         }
     }
 
+    // Keep ordering independent of focus so a periodic repaint cannot move a target under the pointer.
+    fn task_windows(&self) -> Vec<App> {
+        [App::Files, App::Terminal, App::Notes, App::Settings, App::Player].into_iter()
+            .filter(|&app| self.idx(app).is_some()).collect()
+    }
+
+    fn task_page(&mut self, layout: &TaskLayout, count: usize, next: bool) {
+        let page = layout.page(self.tasks.page, count);
+        self.tasks.page = layout.page(if next { page + 1 } else { page.saturating_sub(1) }, count);
+        self.tasks.window = self.tasks.page * layout.capacity;
+        self.tasks.selected = None;
+        self.tasks.confirm = None;
+        self.tasks.message.clear();
+    }
+
+    fn task_end(&mut self, p: &mut dyn Provider) {
+        let Some(pid) = self.tasks.selected else { return; };
+        if !self.tasks.snapshot.processes.iter().any(|r| r.pid == pid && r.can_end) { return; }
+        if self.tasks.confirm != Some(pid) {
+            self.tasks.confirm = Some(pid);
+            self.tasks.message = format!("End PID {}? Confirm to proceed.", pid);
+            self.trace.push(format!("tasks: confirm pid {}", pid));
+        } else {
+            self.tasks.confirm = None;
+            self.tasks.message = match p.task_end(pid) {
+                Ok(()) => { self.trace.push(format!("tasks: ended pid {}", pid)); format!("Ended process {}", pid) }
+                Err(e) => e,
+            };
+            self.tasks.snapshot = p.task_snapshot();
+            self.tasks.selected = None;
+        }
+    }
+
+    fn task_select_window(&mut self, app: App, p: &mut dyn Provider) {
+        let restored = self.idx(app).is_some_and(|i| self.wins[i].min);
+        self.trace.push(format!("tasks: {} {}", if restored { "restore" } else { "switch" }, app.name()));
+        self.ensure_open(app, p);
+    }
+
+    fn task_tab(&mut self, processes: bool, p: &mut dyn Provider) {
+        self.tasks.tab(processes);
+        if processes {
+            self.tasks.snapshot = p.task_snapshot();
+            self.trace.push(format!("tasks: processes ({} visible)", self.tasks.snapshot.processes.len()));
+        } else { self.trace.push(String::from("tasks: windows")); }
+    }
+
+    fn task_click(&mut self, x: f32, y: f32, r: Rect, p: &mut dyn Provider) {
+        let l = TaskLayout::new(r.w, r.h, self.tasks.processes);
+        if let Some(tab) = [false, true].into_iter().find(|&tab| l.tabs(tab).contains(x, y)) {
+            self.task_tab(tab, p);
+        } else {
+            let apps = self.task_windows();
+            let count = if self.tasks.processes { self.tasks.snapshot.processes.len() } else { apps.len() };
+            let start = l.page(self.tasks.page, count) * l.capacity;
+            if count > l.capacity && (l.page_button(false).contains(x, y) || l.page_button(true).contains(x, y)) {
+                self.task_page(&l, count, l.page_button(true).contains(x, y));
+            } else if self.tasks.processes {
+                if l.end().contains(x, y) { self.task_end(p); }
+                else if let Some(i) = (0..l.capacity).find(|&i| l.row(i).contains(x, y)) {
+                    self.tasks.selected = self.tasks.snapshot.processes.get(start + i).map(|r| r.pid);
+                    self.tasks.confirm = None;
+                    self.tasks.message.clear();
+                }
+            } else if let Some(app) = apps.into_iter().skip(start).take(l.capacity).enumerate()
+                .find_map(|(i, app)| l.card(i).contains(x, y).then_some(app)) {
+                self.task_select_window(app, p);
+            }
+        }
+        self.mark(App::TaskManager);
+    }
+
+    fn task_key(&mut self, k: Key, p: &mut dyn Provider) -> Redraw {
+        let Some(i) = self.idx(App::TaskManager) else { return Redraw::None; };
+        let r = self.wins[i].r;
+        let l = TaskLayout::new(r.w, r.h, self.tasks.processes);
+        let apps = self.task_windows();
+        let s = &self.tasks;
+        let count = if s.processes { s.snapshot.processes.len() } else { apps.len() };
+        let start = l.page(s.page, count) * l.capacity;
+        match k {
+            Key::Tab => self.task_tab(!s.processes, p),
+            Key::PageUp | Key::PageDown => self.task_page(&l, count, k == Key::PageDown),
+            Key::Escape if s.confirm.is_some() => { self.tasks.confirm = None; self.tasks.message.clear(); }
+            Key::Escape => self.close(App::TaskManager),
+            Key::Enter if s.processes => self.task_end(p),
+            Key::Enter => {
+                if let Some(&app) = apps.get(s.window.max(start).min(start + l.capacity - 1)) { self.task_select_window(app, p); }
+            }
+            Key::Left | Key::Right | Key::Up | Key::Down if count > 0 => {
+                let offset = if !s.processes && matches!(k, Key::Up | Key::Down) { l.cols } else { 1 };
+                let cur = if s.processes { s.snapshot.processes.iter().position(|r| Some(r.pid) == s.selected) }
+                    else { Some(s.window.max(start).min(count - 1)) };
+                let next = cur.map_or(start, |n| if matches!(k, Key::Left | Key::Up) { n.saturating_sub(offset) }
+                    else { (n + offset).min(count - 1) });
+                self.tasks.page = next / l.capacity;
+                if self.tasks.processes {
+                    self.tasks.selected = Some(self.tasks.snapshot.processes[next].pid);
+                    self.tasks.confirm = None;
+                    self.tasks.message.clear();
+                } else { self.tasks.window = next; }
+            }
+            _ => return Redraw::None,
+        }
+        self.mark(App::TaskManager);
+        Redraw::Full
+    }
+
     // ------------------------------------------------------------ render
 
     pub fn status(&self) -> String {
@@ -924,6 +1083,25 @@ impl Desktop {
 
     fn render_body(&mut self, i: usize) {
         let pal = if self.dark { DARK } else { LIGHT };
+        if self.wins[i].app == App::TaskManager {
+            let apps = self.task_windows();
+            let Desktop { wins, fonts, term, tasks, accent, .. } = self;
+            let (low, rest) = wins.split_at_mut(i);
+            let (win, high) = rest.split_first_mut().unwrap();
+            let (bw, bh) = (win.r.w as usize, win.r.h as usize);
+            if win.body.as_ref().map(|b| (b.w, b.h)) != Some((bw, bh)) {
+                win.body = Some(Canvas::new(bw, bh, 0));
+                win.mask = corner_mask(bw, bh);
+            }
+            let previews: Vec<_> = apps.into_iter().filter_map(|app| {
+                let w = low.iter().chain(high.iter()).find(|w| w.app == app)?;
+                let input_hidden = app == App::Terminal && !term.input.is_empty();
+                Some(task_manager::Preview { app, pixels: if input_hidden { None } else { w.body.as_ref() }, minimized: w.min, input_hidden })
+            }).collect();
+            task_manager::render(win.body.as_mut().unwrap(), fonts, tasks, &previews, &pal, *accent);
+            win.dirty = false;
+            return;
+        }
         let Desktop { wins, fonts, term, files, notes, settings, player, user, admin, home, accent, .. } = self;
         let win = &mut wins[i];
         let (bw, bh) = (win.r.w as usize, win.r.h as usize);
@@ -938,6 +1116,7 @@ impl Desktop {
             App::Notes => apps::notes(cv, fonts, notes, user, *accent, &pal),
             App::Settings => apps::settings(cv, fonts, settings, *accent, &pal),
             App::Player => apps::player(cv, fonts, player, *accent),
+            App::TaskManager => unreachable!("separate compositor pass"),
         }
         win.dirty = false;
     }
@@ -945,9 +1124,19 @@ impl Desktop {
     fn compose_under(&mut self) {
         self.under.blit_from(&self.wall);
         let top = self.wins.iter().rposition(|w| !w.min);
+        let tm = self.idx(App::TaskManager).filter(|&i| !self.wins[i].min);
+        let previews = tm.is_some_and(|i| self.wins[i].dirty) && !self.tasks.processes;
+        for i in 0..self.wins.len() {
+            let w = &self.wins[i];
+            if w.app != App::TaskManager && (!w.min || previews) && (w.dirty || w.body.is_none()) {
+                self.render_body(i);
+            }
+        }
+        if let Some(i) = tm {
+            if self.wins[i].dirty || self.wins[i].body.is_none() { self.render_body(i); }
+        }
         for i in 0..self.wins.len() {
             if self.wins[i].min { continue; }
-            if self.wins[i].dirty || self.wins[i].body.is_none() { self.render_body(i); }
             let focused = Some(i) == top;
             let win = &mut self.wins[i];
             let (bw, bh) = (win.r.w as usize, win.r.h as usize);

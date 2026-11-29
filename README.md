@@ -22,6 +22,11 @@ Player synchronizes AVI and MP4 with supported sound tracks to the sound
 card's clock. See [Audio and video](#audio-and-video)
 and the tutorial [Playing media files in the Player](docs/PLAYER.md).
 
+Task Manager shows live previews of open and minimized windows, worker CPU
+history, kernel heap usage, and scheduler processes you can inspect or end.
+Open it with `Ctrl+Shift+Esc` or Find. See [Task Manager](docs/TASK-MANAGER.md)
+for controls, permissions, and the QEMU test.
+
 1.0 also starts moving drivers out of the kernel: `virtio-gpu`, a display
 driver for the virtio GPU of QEMU/KVM and most cloud VMs, runs as a signed
 ring-3 program. Drivers are not bundled with the kernel; they ship on the
@@ -61,11 +66,15 @@ tampered programs, and NX/SMEP/SMAP), and
 `cargo test` passes (75 tests: 22 for the file system layer, 6 for the media
 decoders, and an Argon2id known-answer test against the argon2-cffi reference).
 
-## Open-source components
-Everything else (kernel, scheduler, drivers, AuraFS, the other file system
-drivers, the HD Audio driver, AVI/WAV parsing, A/V sync, window manager,
-shell, UDSP) is written for AuroraOS. These crates are pulled in from crates.io, all
-`no_std`, with default features off:
+## First-party apps and third-party components
+
+AuroraOS first-party system apps are closed source and ship in compiled form.
+Development source stays in private repositories. See the
+[system app source policy](docs/SYSTEM-APP-SOURCE-POLICY.md) for the scope and
+how third-party licenses are handled.
+
+AuroraOS uses third-party components where appropriate. The table lists
+selected `no_std` crates used with default features off:
 
 | Crate | Version | License | Used for |
 |---|---|---|---|

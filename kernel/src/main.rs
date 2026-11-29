@@ -278,6 +278,15 @@ pub(crate) type Sess = Session<Disk, Kernel>;
 struct Console { s: Sess, queue: VecDeque<String>, shell: u32, fresh_cwd: bool, player: Option<player::Playback> }
 
 impl Provider for Console {
+    fn task_snapshot(&mut self) -> aurora_gfx::provider::TaskSnapshot {
+        let c = self.s.cred();
+        proc::task_snapshot(c.uid, c.admin, self.shell)
+    }
+    fn task_end(&mut self, pid: u32) -> Result<(), String> {
+        let c = self.s.cred();
+        proc::end_from_desktop(pid, c.uid, c.admin, self.shell)
+    }
+    fn private_command(&self, line: &str) -> Option<&'static str> { aush::private_command(line) }
     fn user_name(&self) -> String { self.s.user_name() }
     fn is_admin(&self) -> bool { self.s.is_admin() }
     fn home(&self) -> String { Provider::home(&self.s) }
@@ -309,6 +318,7 @@ impl Provider for Console {
         let before = self.s.me.uid;
         Provider::sign_in(&mut self.s, user, pin)?;
         let (uid, name) = (self.s.me.uid, self.s.me.name.clone());
+        if uid != before { self.queue.clear(); }
         if self.shell != u32::MAX { proc::set_user(self.shell, uid, &name); }
         // The shell's next call starts in the new user's home.
         if uid != before { self.fresh_cwd = true; }
@@ -373,7 +383,10 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
     let r = if id == 0xFF { Run::default() } else { con.s.call(id, &args) };
     let mut body = format!("{}\n{}\n{}\n{}\0", con.s.cwd, con.s.me.name, con.s.me.home, if con.s.me.admin { 1 } else { 0 });
     for l in &r.lines { body.push_str(l); body.push('\n'); }
-    if con.s.me.uid != req.uid { proc::set_user(req.pid, con.s.me.uid, &con.s.me.name.clone()); }
+    if con.s.me.uid != req.uid {
+        if is_shell { con.queue.clear(); }
+        proc::set_user(req.pid, con.s.me.uid, &con.s.me.name.clone());
+    }
     proc::reply(req.pid, body.as_bytes());
     if is_shell { r.effects } else { con.s.me = saved.0; con.s.cwd = saved.1; Vec::new() }
 }
@@ -971,7 +984,7 @@ fn efi_main() -> Status {
                 bump(r, &mut redraw);
             }
         }
-        if !session.queue.is_empty() && proc::waiting_input(session.shell) {
+        if desktop.locked.is_none() && !session.queue.is_empty() && proc::waiting_input(session.shell) {
             let l = session.queue.pop_front().unwrap();
             proc::deliver_line(session.shell, &l);
         }
@@ -992,12 +1005,15 @@ fn efi_main() -> Status {
         session.s.host.drivers.watch(&mut |l| klog!("{}", l));
         let out = proc::collect();
         if !out.is_empty() {
-            for (pid, l) in &out {
+            for (pid, _, l) in &out {
                 let c: String = l.chars().filter(|c| *c as u32 >= 0x20).collect();
                 if session.s.host.drivers.is_driver(*pid) { klog!("{}", c); continue; }
                 serial::write_line(&format!("{}: {}", if *pid == session.shell { "out" } else { "proc" }, c));
             }
-            let lines: Vec<String> = out.into_iter().filter(|(p, _)| !session.s.host.drivers.is_driver(*p)).map(|(_, l)| l).collect();
+            let c = session.s.cred();
+            let lines: Vec<String> = out.into_iter()
+                .filter(|(pid, uid, _)| !session.s.host.drivers.is_driver(*pid) && (c.admin || c.uid == *uid))
+                .map(|(_, _, l)| l).collect();
             let r = desktop.print(&lines);
             bump(r, &mut redraw);
         }

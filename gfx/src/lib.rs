@@ -10,6 +10,7 @@ pub mod lock;
 pub mod provider;
 pub mod text;
 pub mod theme;
+mod task_manager;
 
 pub use canvas::{mix, rgb, Canvas, Color};
 pub use desktop::{is_media, App, Desktop, Event, Key, MediaDraw, MediaTick, Redraw};

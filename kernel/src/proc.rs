@@ -608,16 +608,23 @@ pub fn reply(pid: u32, data: &[u8]) {
 
 /// Changes the credentials of a task (after the kernel verified `become`).
 pub fn set_user(pid: u32, uid: u32, user: &str) {
-    without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, pid) { t.uid = uid; t.user = fixed(user); } })
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        if let Some(t) = find(&mut s, pid) {
+            if t.uid != uid { t.tail = t.head; }
+            t.uid = uid;
+            t.user = fixed(user);
+        }
+    })
 }
 
 pub fn alive(pid: u32) -> bool {
     without_interrupts(|| { let mut s = SCHED.lock(); find(&mut s, pid).map(|t| t.state != State::Dead).unwrap_or(false) })
 }
 
-/// Output lines `(pid, line)` from processes, plus exit notices for finished
+/// Output lines `(pid, uid, line)` from processes, plus exit notices for finished
 /// ones (which are then freed once no CPU can still be on their stack).
-pub fn collect() -> Vec<(u32, String)> {
+pub fn collect() -> Vec<(u32, u32, String)> {
     let mut lines = Vec::new();
     let mut dead: Vec<Task> = Vec::new();
     let now = TICKS.load(Ordering::Relaxed);
@@ -629,7 +636,7 @@ pub fn collect() -> Vec<(u32, String)> {
             if t.head != t.tail {
                 let mut buf = Vec::new();
                 while t.tail != t.head { buf.push(t.out[t.tail]); t.tail = (t.tail + 1) % OUT; }
-                for l in String::from_utf8_lossy(&buf).split('\n').filter(|l| !l.is_empty()) { lines.push((t.pid, String::from(l))); }
+                for l in String::from_utf8_lossy(&buf).split('\n').filter(|l| !l.is_empty()) { lines.push((t.pid, t.uid, String::from(l))); }
             }
             if t.state == State::Dead && t.died == 0 { t.died = now; }
             if t.state == State::Dead && t.on == NONE && now >= t.died + 2 { dead.push(s.tasks[i].take().unwrap()); }
@@ -648,7 +655,7 @@ pub fn collect() -> Vec<(u32, String)> {
         } else {
             format!("\u{2}{} (pid {}) exited with code {} after {} ms, {} ms on CPU {}", name, t.pid, t.code, ms, t.ticks * 10, t.last)
         };
-        lines.push((t.pid, l));
+        lines.push((t.pid, t.uid, l));
         drop(t); // frees its address space and kernel stack
     }
     lines
@@ -679,12 +686,52 @@ pub fn list() -> Vec<String> {
     })
 }
 
-pub fn end(pid: u32, uid: u32, admin: bool) -> Result<String, String> {
+fn task_control(t: &Task, shell: u32) -> bool {
+    t.pid != 0 && t.pid != shell && t.uid != crate::udrv::DRIVER_UID && !crate::udrv::granted(t.pid)
+}
+
+/// No desktop buffers, arguments, or other users' process rows cross this interface.
+pub fn task_snapshot(uid: u32, admin: bool, shell: u32) -> aurora_gfx::provider::TaskSnapshot {
+    use aurora_gfx::provider::{TaskRow, TaskSnapshot};
+    let (worker_cpu, workers, processes) = without_interrupts(|| {
+        let s = SCHED.lock();
+        let workers = smp::online().saturating_sub(1);
+        let cpu = if workers != 0 && TICKS.load(Ordering::Relaxed) >= 100 {
+            Some((s.load[1..=workers].iter().map(|&x| u32::from(x)).sum::<u32>() / workers as u32) as u8)
+        } else { None };
+        let rows = s.tasks.iter().flatten()
+            .filter(|t| !t.idle && t.state != State::Dead && (admin || t.pid == 0 || t.uid == uid))
+            .map(|t| TaskRow {
+                pid: t.pid, name: text(&t.name), owner: text(&t.user),
+                state: match t.state {
+                    State::Ready if t.on != NONE => "Running", State::Ready => "Ready", State::Sleeping(_) => "Sleeping",
+                    State::Input => "Input", State::Call => "In call", State::Driver => "Setup", State::Dead => "Ending",
+                },
+                cpu_ms: t.ticks.saturating_mul(10), pages: t.space.as_ref().map(|p| p.pages() as u64).unwrap_or(0),
+                can_end: task_control(t, shell),
+            }).collect();
+        (cpu, workers, rows)
+    });
+    let (used, total) = crate::heap::stats();
+    TaskSnapshot { worker_cpu, workers, heap_used: used as u64, heap_total: total as u64, processes }
+}
+
+pub fn end_from_desktop(pid: u32, uid: u32, admin: bool, shell: u32) -> Result<(), String> {
+    end_checked(pid, uid, admin, Some(shell)).map(|_| ())
+}
+
+pub fn end(pid: u32, uid: u32, admin: bool) -> Result<String, String> { end_checked(pid, uid, admin, None) }
+
+fn end_checked(pid: u32, uid: u32, admin: bool, shell: Option<u32>) -> Result<String, String> {
     if pid == 0 { return Err(String::from("the kernel cannot be ended")); }
     without_interrupts(|| {
         let mut s = SCHED.lock();
         let t = s.tasks.iter_mut().flatten().find(|t| t.pid == pid && !t.idle && t.state != State::Dead).ok_or_else(|| String::from("no such process"))?;
-        if t.uid != uid && !admin { return Err(format!("pid {} belongs to {}; only its owner or the admin may end it", pid, text(&t.user))); }
+        if t.uid != uid && !admin {
+            return Err(if shell.is_some() { String::from("Process is not visible to this account") }
+                else { format!("pid {} belongs to {}; only its owner or the admin may end it", pid, text(&t.user)) });
+        }
+        if shell.is_some_and(|s| !task_control(t, s)) { return Err(String::from("This system process is protected")); }
         t.state = State::Dead;
         t.code = -9;
         t.died = TICKS.load(Ordering::Relaxed);

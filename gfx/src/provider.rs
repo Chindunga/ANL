@@ -61,6 +61,26 @@ pub struct MediaInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaCtl { Toggle, Stop }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskRow {
+    pub pid: u32,
+    pub name: String,
+    pub owner: String,
+    pub state: &'static str,
+    pub cpu_ms: u64,
+    pub pages: u64,
+    pub can_end: bool,
+}
+
+#[derive(Default)]
+pub struct TaskSnapshot {
+    pub worker_cpu: Option<u8>,
+    pub workers: usize,
+    pub heap_used: u64,
+    pub heap_total: u64,
+    pub processes: Vec<TaskRow>,
+}
+
 pub trait Provider {
     fn user_name(&self) -> String;
     fn is_admin(&self) -> bool;
@@ -71,6 +91,7 @@ pub trait Provider {
     fn is_dir(&mut self, path: &str) -> Option<bool>;
     fn search(&mut self, q: &str, limit: usize) -> Vec<Found>;
     fn run(&mut self, line: &str) -> Run;
+    fn private_command(&self, _line: &str) -> Option<&'static str> { None }
     /// e.g. "27.4 MiB free on Aurora Disk"
     fn free_text(&mut self) -> String;
     /// Free space on the disk holding `path` (defaults to the root disk).
@@ -93,6 +114,9 @@ pub trait Provider {
     fn power(&mut self, _a: Power) -> Result<(), String> { Err(String::from("not available here")) }
     /// Opens a WAV, MP3 or AVI file and starts playing it.
     fn media_open(&mut self, _path: &str) -> Result<MediaInfo, String> { Err(String::from("media playback is not available here")) }
+    /// Uses the current session's credentials, never an identity supplied by the UI.
+    fn task_snapshot(&mut self) -> TaskSnapshot { TaskSnapshot::default() }
+    fn task_end(&mut self, _pid: u32) -> Result<(), String> { Err(String::from("Ending processes is not available here")) }
 }
 
 /// Terminal line styles, encoded as a leading control character so plain

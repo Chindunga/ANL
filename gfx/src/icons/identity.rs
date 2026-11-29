@@ -3,12 +3,13 @@ use super::{folder, magnifier, people, sliders};
 use crate::canvas::{mix, sd_rrect, Canvas, Color};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AppIcon { Files, Terminal, Find, Settings, Notes, Player, Public, Program }
+pub enum AppIcon { Files, Terminal, Find, Settings, Notes, Player, Public, Program, TaskManager }
 
 impl AppIcon {
     pub fn builtin(name: &str) -> Option<Self> {
         [(Self::Files, "Files"), (Self::Terminal, "Terminal"), (Self::Find, "Find"),
-         (Self::Settings, "Settings"), (Self::Notes, "Notes"), (Self::Player, "Player"), (Self::Public, "Public")]
+         (Self::Settings, "Settings"), (Self::Notes, "Notes"), (Self::Player, "Player"),
+         (Self::Public, "Public"), (Self::TaskManager, "Task Manager")]
             .into_iter().find_map(|(icon, label)| name.eq_ignore_ascii_case(label).then_some(icon))
     }
 
@@ -37,6 +38,7 @@ pub fn app(cv: &mut Canvas, which: AppIcon, cx: f32, cy: f32, d: f32) {
         AppIcon::Player => (0xFFAF97, 0xAC356D),
         AppIcon::Public => (0xA6ECA9, 0x2F7F61),
         AppIcon::Program => (0x91BEFB, 0x435DA7),
+        AppIcon::TaskManager => (0x9399FF, 0x5041A4),
     };
     tile(cv, cx, cy, d, top, bot);
     let s = d * 0.58;
@@ -65,6 +67,12 @@ pub fn app(cv: &mut Canvas, which: AppIcon, cx: f32, cy: f32, d: f32) {
         }
         AppIcon::Public => people(cv, cx, cy, s, c),
         AppIcon::Program => mark(cv, FileIcon::Program, cx, cy, s, c),
+        AppIcon::TaskManager => {
+            for (x0, y0, x1, y1) in [(-0.46, 0.07, -0.23, 0.07), (-0.23, 0.07, -0.09, -0.31),
+                (-0.09, -0.31, 0.12, 0.34), (0.12, 0.34, 0.26, -0.04), (0.26, -0.04, 0.46, -0.04)] {
+                cv.line(cx+x0*s, cy+y0*s, cx+x1*s, cy+y1*s, (0.12*s).max(0.9), c, 1.0);
+            }
+        }
     }
 }
 
@@ -211,7 +219,7 @@ mod tests {
         for size in [18.0, 44.0] {
             let mut renders = alloc::vec::Vec::new();
             for which in [AppIcon::Files, AppIcon::Terminal, AppIcon::Find, AppIcon::Settings,
-                AppIcon::Notes, AppIcon::Player, AppIcon::Public, AppIcon::Program] {
+                AppIcon::Notes, AppIcon::Player, AppIcon::Public, AppIcon::Program, AppIcon::TaskManager] {
                 let mut cv = Canvas::new(64, 64, 0x191A20);
                 app(&mut cv, which, 32.0, 32.0, size);
                 assert_eq!(cv.px[0], 0x191A20);

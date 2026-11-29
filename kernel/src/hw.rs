@@ -452,6 +452,7 @@ pub fn usb_key(usage: u8, mods: u8) -> Option<aurora_gfx::Key> {
     let shift = mods & 0x22 != 0;
     let ctrl_or_super = mods & 0x99 != 0;
     Some(match usage {
+        0x29 if shift && mods & 0x11 != 0 => Key::TaskManager,
         0x28 | 0x58 => Key::Enter, 0x29 => Key::Escape, 0x2A => Key::Backspace, 0x2B => Key::Tab,
         0x2C if ctrl_or_super => Key::ToggleFind,
         0x0F if mods & 0x88 != 0 => Key::Lock, // Super+L

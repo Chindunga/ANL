@@ -782,6 +782,94 @@ def native_probe_smoke():
     if before != digest():
         failures.append("live GPU probe changed attached disk")
 
+def task_manager_smoke():
+    """Exercise real compositor pixels, desktop input and process ownership."""
+    def require(pat, after=0):
+        m = wait_for(pat, after, 45)
+        if not m:
+            raise RuntimeError("Task Manager smoke did not reach the expected state")
+        return m
+
+    def terminal_thumbnail(name):
+        # QEMU PPM, inside the default Terminal card (no graph, title, cursor,
+        # background window or other changing desktop pixels in this region).
+        with open(f"target/shots/{name}.ppm", "rb") as f:
+            assert f.readline().strip() == b"P6"
+            w, h = map(int, f.readline().split())
+            assert (w, h) == (1280, 800) and f.readline().strip() == b"255"
+            pixels = f.read()
+        return b"".join(pixels[(y*w+554)*3:(y*w+721)*3] for y in range(289, 393))
+
+    disk = "target/task-manager-smoke-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    q = Qemu("task-manager", DISK=disk)
+    try:
+        require(r"frame: [^\n]*locked=true")
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 230); require(r"wm: focus Terminal", n)
+        q.run("open Task Manager")
+        require(r"wm: open Task Manager", n)
+        q.shot("task-manager-before")
+        n = q.mark(); q.click(628, 335); require(r"tasks: switch Terminal", n)
+        q.run("say Live preview updated from Aurora Terminal", r"out: Live preview updated")
+        n = q.mark(); q.click(560, 87); require(r"wm: minimise Terminal", n)
+        n = q.mark(); q.mon("sendkey ctrl-shift-esc"); require(r"wm: focus Task Manager", n)
+        require(r"frame: [^\n]*focus=Task Manager", n)
+        q.shot("task-manager-windows")
+        before = terminal_thumbnail("task-manager-before")
+        after = terminal_thumbnail("task-manager-windows")
+        if sum(a != b for a, b in zip(before, after)) < 60:
+            raise RuntimeError("minimized Terminal thumbnail did not show new window pixels")
+        n = q.mark(); q.click(628, 335); require(r"tasks: restore Terminal", n)
+        require(r"frame: [^\n]*focus=Terminal", n)
+        n = q.mark(); q.run("run spin", r"started spin as pid")
+        spin = require(r"proc: spawned spin pid (\d+) uid \d+", n).group(1)
+        n = q.mark(); q.mon("sendkey meta_l-spc"); require(r"find: open", n)
+        q.type("task manager")
+        require(r"event: open /apps/Task Manager\.app", n)
+        n = q.mark(); q.click(406, 250); require(r"tasks: processes \(3 visible\)", n)
+        # Kernel and shell must not offer End, even when activated by keyboard.
+        for key in ["down", "ret", "down", "ret"]:
+            q.mon("sendkey " + key, 0.25)
+        if re.search(r"tasks: confirm pid", log()[n:]):
+            raise RuntimeError("a protected process offered confirmation")
+        n = q.mark(); q.mon("sendkey meta_l-l")
+        require(r"wm: close Task Manager", n)
+        require(r"frame: [^\n]*locked=true", n)
+        n = q.mark(); q.mon("sendkey ctrl-shift-esc")
+        q.mon("sendkey right"); require(r"lock: user bob", n)
+        signin(q, "2222", "bob")
+        if re.search(r"wm: open Task Manager", log()[n:]):
+            raise RuntimeError("Task Manager opened while locked")
+        n = q.mark(); q.mon("sendkey ctrl-shift-esc"); require(r"wm: open Task Manager", n)
+        n = q.mark(); q.mon("sendkey tab"); require(r"tasks: processes \(2 visible\)", n)
+        n = q.mark(); q.mon("sendkey meta_l-l"); require(r"frame: [^\n]*locked=true", n)
+        n = q.mark(); q.mon("sendkey left"); require(r"lock: user alice", n)
+        signin(q)
+        q.click(1190, 80)  # Dismiss the welcome toast before capturing the UI.
+        n = q.mark(); q.mon("sendkey ctrl-shift-esc"); require(r"wm: open Task Manager", n)
+        n = q.mark(); q.mon("sendkey tab"); require(r"tasks: processes \(3 visible\)", n)
+        n = q.mark(); q.click(480, 376); q.click(970, 610)
+        require(rf"tasks: confirm pid {spin}\b", n)
+        require(r"frame: [^\n]*focus=Task Manager", n)
+        q.move(1000, 700)
+        q.shot("task-manager-processes")
+        if re.search(rf"spin \(pid {spin}\) ended", log()[n:]):
+            raise RuntimeError("process ended on the first activation")
+        n = q.mark(); q.click(970, 610)
+        require(rf"tasks: ended pid {spin}\b", n)
+        require(rf"proc: spin \(pid {spin}\) ended by request", n)
+    finally:
+        q.quit()
+
+
+if os.environ.get("ONLY") == "task-manager":
+    task_manager_smoke()
+    print("FAILURES:", failures) if failures else print("TASK MANAGER SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
 if os.environ.get("ONLY") == "native-probe":
     native_probe_smoke()
     print("FAILURES:", failures) if failures else print("NATIVE PROBE SMOKE PASSED")
