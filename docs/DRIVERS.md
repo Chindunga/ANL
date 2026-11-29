@@ -4,6 +4,7 @@ AuroraOS 1.0 starts moving drivers out of the kernel. A user-mode driver is an
 ordinary signed ring-3 program with its own address space. The kernel gives it
 one PCI device and nothing else. The first one is `virtio-gpu`, the display
 driver for the virtio GPU that QEMU, KVM, crosvm and most cloud VMs offer.
+A second package targets QEMU's emulated ATI Radeon RV100.
 
 Drivers do not ship inside the kernel image. They are files on the
 installation media, installed onto the system disk at boot.
@@ -15,33 +16,53 @@ installation media, installed onto the system disk at boot.
 labelled `AURORA-BOOT` (FAT32):
 
     EFI/BOOT/BOOTX64.EFI        the kernel
-    aurora/drivers/drivers.conf which driver goes with which device
-    aurora/drivers/virtio-gpu   the signed driver program
-    aurora/MANIFEST.txt         SHA-256 of each file
+    aurora/drivers/virtio-gpu-1.adp  signed driver package (manifest and ELF)
+    aurora/drivers/radeon-rv100-1.adp  signed QEMU Radeon RV100 driver
+    aurora/MANIFEST.txt         SHA-256 of each file (informational)
 
 To use it, write it to a USB stick (`dd if=target/aurora-install.img of=/dev/sdX bs=4M`)
 or attach it to a VM. In QEMU, `BOOT=media VGA=virtio ./scripts/run.sh` boots
 from it with a virtio GPU and no VGA card.
 
-At boot the kernel mounts every disk under `/media` as usual (this one as
-`/media/aurora-boot`), looks for `aurora/drivers` on each, and copies any file
-that is new or changed into `/system/drivers` on the AuraFS root disk.
-`/system` belongs to the System sphere, so only the kernel and the admin can
-change it. Later boots log "N already up to date". If the media is missing,
-the installed copies in `/system/drivers` are used.
+## Driver store and selection
 
-## drivers.conf
+AuroraOS borrows the separation of staging and binding from the
+[Windows Driver Store](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/driver-store)
+and the exact-before-compatible rule from
+[Windows driver package selection](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/step-2--a-driver-for-the-device-is-selected).
+It does not use Windows binaries or Microsoft's INF format.
 
-One driver per line; `#` starts a comment:
+- At boot, the kernel searches `aurora/drivers` on volumes mounted under
+  the read-only boot media policy.
+  It verifies each Ed25519 signature and checks the package format before
+  admitting it to `/system/drivers/store` on AuraFS. A staging file is renamed
+  into place only after the complete package is written. An identical
+  package is a no-op; different bytes under the same name and version are
+  refused. Builders must bump the version for changed releases.
+- Binding is a separate pass that reads and re-verifies the local store,
+  including when no package media is present. A matching PCI vendor/device
+  and subsystem pair outranks a plain vendor/device match, which outranks a
+  compatible display class/subclass. For the same match
+  type, the higher numeric version wins, then filename and PCI enumeration
+  order break ties. Older versions remain staged; there is no manual rollback
+  command or automatic rollback for a driver that crashes after launch.
+- Only one display package can bind at present. It starts in ring 3 under
+  user `driver` (uid 900) only when there is no linear firmware framebuffer.
+  If GOP is entirely absent, the normal installer boots with a 1280×800
+  RAM screen buffer; without a matching driver, output is serial-only.
+  `drivers` shows both staged packages and the source of the active driver.
 
-    # name        vendor:device  class    description
-    virtio-gpu    1af4:1050      display  Virtio GPU (2D scanout, virtio 1.0)
-
-For each line the kernel looks for a PCI device with that vendor and device ID
-(hex). If one is present, it checks the program's Ed25519 signature (the same
-check as every program in `/bin`), then starts it as user `driver` (uid 900)
-with that device granted to it. A `display` driver is started only when the
-firmware gave no linear framebuffer (see below).
+An `.adp` contains `AURDRV1` and an LF, then an ID, a space, a human-readable
+description, and an LF, followed by the x86-64 ELF and the Ed25519 trailer.
+The signature covers the complete body and the filename `<name>-<version>.adp`,
+so renaming a package or editing its match ID invalidates it. Use `1af4:1050`
+for exact PCI vendor/device matching, `1002:5159/1af4:1100` to additionally
+require a subsystem vendor/device pair, or `class:0380` for a compatible
+class/subclass. `userland/drivers/*.adp.meta` contains the header and is
+combined with the ELF by `scripts/build-media.sh`. The media's SHA-256 list
+is for inspection; it does not authorize a driver. The older unsigned
+`drivers.conf` is no longer used for binding. The separate Haswell probe
+image retains its dedicated read-only path.
 
 ## What a driver may do
 
@@ -84,6 +105,21 @@ RAM screen buffer and leaves showing it to the driver. With an ordinary VGA
 card or a real PC's firmware framebuffer, the kernel draws straight to the
 framebuffer and the virtio driver is not started.
 
+## Radeon RV100
+
+The `radeon-rv100-1.adp` package targets QEMU's
+[emulated RV100](https://raw.githubusercontent.com/qemu/qemu/v10.2.1/hw/display/ati.c),
+PCI `1002:5159`, and requires QEMU's subsystem `1af4:1100`. It does not claim a
+matching physical PCI device without that subsystem. The driver writes the
+emulated CRTC registers for a fixed 1280×800 BGRX mode, then copies changed
+rectangles into VRAM on the CPU. It does not use GPU DMA, shaders, or a 3D API,
+and is not a driver for modern AMD GPUs or a physical RV100 card.
+
+Use `BOOT=media VGA=rv100 ./scripts/run.sh` to boot it in a VM, or
+`ONLY=radeon ./scripts/qemu-test.sh` to verify it. The test stages both
+packages, checks that only Radeon binds, and checks QEMU screendumps before
+and after a real sign-in.
+
 ## How it is checked
 
 Boot 10 of `scripts/qemu-test.py` boots from `target/aurora-install.img` with
@@ -95,9 +131,10 @@ Boot 10 of `scripts/qemu-test.py` boots from `target/aurora-install.img` with
 - `drivers` and `tasks` show it running as user `driver`;
 - `end <pid>` gets it restarted with the screen back;
 - after sleep and wake (ACPI S3) the device is set up again;
-- a second boot reports "already up to date";
-- a copy of the media with one bit changed in the driver is refused
-  (`[deny] exec virtio-gpu: signature invalid`) and nothing runs.
+- a second boot reports "already staged";
+- a change to the package's matching ID invalidates the signature. The
+  altered package cannot replace the stored one and cannot start a driver
+  on a blank root disk.
 
 Real captures: [sign-in](screenshots/qemu-36-virtio-signin.png),
 [drivers](screenshots/qemu-37-virtio-drivers.png),
@@ -106,8 +143,10 @@ Real captures: [sign-in](screenshots/qemu-36-virtio-signin.png),
 
 ## Limits, plainly
 
-- Only `virtio-gpu` is a user-mode driver so far. AHCI, NVMe, USB, e1000 and
+- Only the two virtual display drivers are in user mode. AHCI, NVMe, USB, e1000 and
   HD Audio are still in the kernel and still ship inside the kernel image.
+- Selection is boot-time PCI only. No live Plug and Play rebinding, driver
+  update service, Windows `.sys` loading, or WDDM/KMDF/UMDF ABI compatibility.
 - The driver polls; there are no interrupts for user-mode drivers yet.
 - 2D only: no 3D (virgl or Venus), no hardware cursor, one scanout, fixed
   1280x800 (the size the firmware set).
@@ -115,4 +154,6 @@ Real captures: [sign-in](screenshots/qemu-36-virtio-signin.png),
   anywhere. Signing limits which programs may be drivers, and the kernel
   limits what they can map, but the device itself is not confined.
 - It has only been tested on QEMU. Native drivers for Intel, AMD or NVIDIA
-  GPUs do not exist yet.
+  GPUs do not drive the desktop yet. The separate
+  [Intel Haswell native bring-up image](NATIVE-GPU.md) probes firmware display
+  state without taking over scanout.

@@ -50,6 +50,7 @@ pub const SYS_PHYS: u64 = 0x84;
 /// screen(op, buf): 0 maps the screen buffer and writes its size (served by the kernel task),
 /// 1 takes the area drawn since the last call, 2 reports the screen shown.
 pub const SYS_SCREEN: u64 = 0x85;
+pub const SYS_PROBE_READ: u64 = 0x86;
 pub const DEV_BASE: u64 = USER_BASE + 0x20_0000_0000;
 pub const DMA_BASE: u64 = USER_BASE + 0x30_0000_0000;
 pub const SCREEN_BASE: u64 = USER_BASE + 0x38_0000_0000;
@@ -331,7 +332,7 @@ extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
             f.rax = 0;
             switch(&mut s, cpu, rsp)
         }
-        SYS_DEV | SYS_MAP | SYS_DMA | SYS_SCREEN if !(f.rax == SYS_SCREEN && f.rdi != 0) => {
+        SYS_DEV | SYS_MAP | SYS_DMA | SYS_SCREEN | SYS_PROBE_READ if !(f.rax == SYS_SCREEN && f.rdi != 0) => {
             // Setup work allocates, so the kernel task does it (it owns the heap).
             let t = s.tasks[cur].as_mut().unwrap();
             if t.pid == 0 || !crate::udrv::granted(t.pid) { f.rax = u64::MAX; return rsp; }
@@ -346,7 +347,7 @@ extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
             f.rax = match f.rax {
                 SYS_CFG => crate::udrv::cfg(t.pid, f.rdi, f.rsi),
                 SYS_SCREEN => crate::udrv::screen(t.pid, f.rdi),
-                _ => if crate::udrv::granted(t.pid) {
+                _ => if crate::udrv::dma_granted(t.pid) {
                     let va = f.rdi;
                     if va >= DMA_BASE && va < USER_BASE + 0x40_0000_0000 { t.space.as_ref().and_then(|sp| sp.translate(va)).unwrap_or(0) } else { 0 }
                 } else { u64::MAX },

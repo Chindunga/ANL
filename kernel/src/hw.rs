@@ -2,7 +2,7 @@
 //! the reports behind the shell's hardware calls (0x70..0x75).
 pub type Shared<T> = alloc::rc::Rc<core::cell::RefCell<T>>;
 pub fn shared<T>(t: T) -> Shared<T> { alloc::rc::Rc::new(core::cell::RefCell::new(t)) }
-use crate::drivers::{acpi::Acpi, ahci, e1000::{self, E1000}, ehci::Ehci, hda::Hda, stack::Net, nvme::Nvme, pci, uhci::Uhci, usb::Bus, xhci::{self, Xhci}};
+use crate::drivers::{acpi::Acpi, ahci, e1000::{self, E1000}, ehci::Ehci, hda::Hda, stack::Net, nvme::Nvme, pci, pci_caps, uhci::Uhci, usb::Bus, xhci::{self, Xhci}};
 use crate::paging;
 use alloc::format;
 use alloc::string::String;
@@ -34,13 +34,14 @@ fn bind(d: &mut pci::Dev, name: &'static str) { d.driver = name; d.enable(); }
 
 /// Scans PCI and starts every driver we have. Returns the hardware state and
 /// the block devices that may hold the root volume.
-pub fn bring_up(acpi: Option<Acpi>, log: &mut dyn FnMut(String)) -> (Hw, Vec<Probe>) {
+pub fn bring_up(acpi: Option<Acpi>, probe_only: bool, log: &mut dyn FnMut(String)) -> (Hw, Vec<Probe>) {
     let mut devs = pci::scan();
     log(format!("[ ok ] PCI: {} functions on {} buses", devs.len(), {
         let mut b: Vec<u8> = devs.iter().map(|d| d.bus).collect(); b.dedup(); b.len() }));
     let mut hw = Hw { pci: Vec::new(), acpi, xhci: None, ehci: Vec::new(), uhci: Vec::new(), nic: None, net_log: Vec::new(), drives: Vec::new(), audio: Vec::new(), hda: None, gpu: Vec::new() };
     let mut disks = Vec::new();
     for d in devs.iter_mut() {
+        if probe_only && d.class != 0x03 { continue; }
         match (d.class, d.subclass, d.prog_if) {
             (0x01, 0x06, 0x01) => {
                 bind(d, "ahci");
@@ -152,7 +153,12 @@ pub fn bring_up(acpi: Option<Acpi>, log: &mut dyn FnMut(String)) -> (Hw, Vec<Pro
     (hw, disks)
 }
 
+fn external_host(d: &pci::Dev) -> Option<&'static str> {
+    pci_caps::external_host(d.vendor, d.device, (d.class as u32) << 16 | (d.subclass as u32) << 8 | d.prog_if as u32)
+}
+
 pub fn pci_label(d: &pci::Dev) -> String {
+    if let Some(label) = external_host(d) { return String::from(label); }
     let n = d.name();
     if !n.is_empty() { return String::from(n); }
     let v = pci::vendor_name(d.vendor);
@@ -228,11 +234,33 @@ impl Hw {
         let mut v = alloc::vec![format!("{}PCI devices  -  {} functions", aush_head(), self.pci.len())];
         for d in &self.pci {
             v.push(format!("  {}  {:04x}:{:04x}  {:<25}{}", d.slot(), d.vendor, d.device, trunc(&pci_label(d), 24),
-                if d.driver.is_empty() { "-" } else { d.driver }));
+                if external_host(d).is_some() { "detected only" } else if d.driver.is_empty() { "-" } else { d.driver }));
         }
         if let Some(a) = &self.acpi {
             v.push(format!("{}ACPI {} rev {}: {}", aush_dim(), a.oem, a.revision, a.tables.join(" ")));
         }
+        v
+    }
+
+    pub fn links(&self) -> Vec<String> {
+        let mut v = alloc::vec![format!("{}PCI Express links (read-only inventory)", aush_head())];
+        for d in &self.pci {
+            // A function may have disappeared since boot. Check the immutable
+            // ID before reading its current config-space link status.
+            let id = d.read(0);
+            if id != (u32::from(d.vendor) | (u32::from(d.device) << 16)) { continue; }
+            if let Some(link) = pci_caps::link(|at| d.read(at)) {
+                let state = if link.training { String::from("training") }
+                    else if link.width == 0 { String::from("no negotiated width") }
+                    else if let Some(rate) = link.rate() { format!("x{} at {} GT/s", link.width, rate) }
+                    else { format!("x{} at unknown speed (code {})", link.width, link.speed) };
+                v.push(format!("  {} {}  {}", d.slot(), link.port, state));
+            }
+            if let Some(label) = external_host(d) {
+                v.push(format!("  {} {} (detected only; no tunnel management)", d.slot(), label));
+            }
+        }
+        if v.len() == 1 { v.push(String::from("  no reported PCIe links or USB4 hosts")); }
         v
     }
 

@@ -4,27 +4,20 @@
 #   HEADLESS=1 ./scripts/run.sh no window; use MONITOR=unix:... for screendumps
 set -euo pipefail
 cd "$(dirname "$0")/.."
-# User-mode programs first: the kernel embeds them and installs them in /bin.
-(cd userland && cargo build --release)
-# Sign them with the Ed25519 build key; the kernel refuses unsigned programs.
-U=userland/target/x86_64-unknown-none/release
-cargo run -q --release -p aurora-sign -- target/keys target/signed $U/aush $U/hello $U/primes $U/ticker $U/spin $U/crash $U/virtio-gpu
-# Custom target = x86_64-unknown-uefi with hardware SSE floats (UEFI enables
-# SSE on x64), so core/alloc are rebuilt for it.
-cargo build --release -p aurora-kernel --target kernel/x86_64-aurora-uefi.json \
-  -Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec
-mkdir -p target/esp/EFI/BOOT target/esp/aurora/drivers
-cp target/x86_64-aurora-uefi/release/aurora.efi target/esp/EFI/BOOT/BOOTX64.EFI
-# User-mode drivers ship on the boot media, not inside the kernel.
-cp userland/drivers/drivers.conf target/signed/virtio-gpu target/esp/aurora/drivers/
-# The same kernel and drivers as an installation image (GPT + EFI System Partition).
-./scripts/make-media.sh target/aurora-install.img >/dev/null
+bash ./scripts/build-media.sh
+if [[ "${NATIVE_PROBE:-0}" == 1 ]]; then
+  BOOT=media
+  BOOTIMG=${BOOTIMG:-target/aurora-native-probe.img}
+fi
 # BOOT=media boots from that image instead of the host folder target/esp.
 if [[ "${BOOT:-esp}" == "media" ]]; then BOOT_ARGS=(-drive if=ide,index=0,format=raw,file="${BOOTIMG:-target/aurora-install.img}")
 else BOOT_ARGS=(-drive if=ide,index=0,format=raw,file=fat:rw:target/esp); fi
-# VGA=virtio: no VGA, a virtio-gpu (shown by the user-mode driver from the boot media).
+# Select a display powered by a staged user-mode driver rather than linear GOP.
 VGA_ARGS=()
-[[ "${VGA:-std}" == "virtio" ]] && VGA_ARGS=(-vga none -device virtio-gpu-pci)
+case "${VGA:-std}" in
+  virtio) VGA_ARGS=(-vga none -device virtio-gpu-pci) ;;
+  rv100) VGA_ARGS=(-vga none -device ati-vga,model=rv100,romfile=) ;;
+esac
 OVMF_CODE=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
 cp "${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}" target/OVMF_VARS.fd
 # Persistent AuraFS disk: created blank once; the kernel formats it on first boot.

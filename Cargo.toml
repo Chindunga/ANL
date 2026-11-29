@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
 exclude = ["userland"]
-members = ["crypto", "udsp", "aurafs", "vfs", "media", "aush", "gfx", "kernel", "tools/preview", "tools/aurafs-tool", "tools/sign"]
+members = ["crypto", "udsp", "aurafs", "vfs", "media", "aush", "gfx", "kernel", "drvpack", "tools/preview", "tools/aurafs-tool", "tools/sign"]
 # Host-buildable crates; the kernel is built separately for x86_64-unknown-uefi.
-default-members = ["crypto", "udsp", "aurafs", "vfs", "media", "aush", "gfx", "tools/preview", "tools/aurafs-tool", "tools/sign"]
+default-members = ["crypto", "udsp", "aurafs", "vfs", "media", "aush", "gfx", "drvpack", "tools/preview", "tools/aurafs-tool", "tools/sign"]
 
 [profile.release]
 panic = "abort"

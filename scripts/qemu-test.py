@@ -558,7 +558,9 @@ def boot10():
     if os.path.exists(ROOT10): os.remove(ROOT10)
     q = Qemu("boot10", BOOT="media", VGA="virtio", DISK=ROOT10)
     wait_for(r"UEFI GOP 1280x800 Blt only \(no framebuffer\)")
-    wait_for(r"drivers: installation media /media/aurora-boot/aurora/drivers: 1 driver\(s\) listed, 2 file\(s\) installed into /system/drivers")
+    wait_for(r"drivers: staged radeon-rv100-1\.adp from /media/aurora-boot/aurora/drivers")
+    wait_for(r"drivers: staged virtio-gpu-1\.adp from /media/aurora-boot/aurora/drivers")
+    wait_for(r"drivers: selected virtio-gpu-1\.adp \(exact PCI ID, version 1\)")
     m = wait_for(r"drivers: started virtio-gpu for (\S+) Virtio GPU[^\n]* as pid (\d+) \(ring 3")
     wait_for(r"virtio-gpu: scanout 0 shows resource 1 \(1280x800 B8G8R8X8\) backed by the kernel screen buffer")
     wait_for("First frame presented")
@@ -569,6 +571,7 @@ def boot10():
     q.run("wipe")
     q.run("become admin 0000", r"admin")
     q.run("drivers", r"virtio-gpu\s+\S+\s+" + pid + r"\s+running")
+    wait_for(r"out: \s*staged: virtio-gpu-1\.adp", timeout=20)
     q.run("tasks", r"driver\s+\S+[^\n]*virtio-gpu")
     time.sleep(1.0); q.shot("37-virtio-drivers"); check_lit("37-virtio-drivers")
     # A driver that ends is started again; the screen comes back.
@@ -587,23 +590,115 @@ def boot10():
     q.quit()
     # Second boot from the same media: the installed drivers are current.
     q = Qemu("boot10b", BOOT="media", VGA="virtio", DISK=ROOT10)
-    wait_for(r"drivers: installation media /media/aurora-boot/aurora/drivers: 1 driver\(s\) listed, 0 file\(s\) installed into /system/drivers, 2 already up to date")
+    wait_for(r"drivers: virtio-gpu-1\.adp already staged")
     wait_for(r"virtio-gpu: scanout 0 shows resource 1")
     q.quit()
-    # Altered driver on the media: refused, nothing runs.
+    # Altered hardware ID in the package: refuse before staging and preserve
+    # the previously installed copy. A clean disk must not start the driver.
     bad = "target/b10-bad.img"
     import shutil; shutil.copy(INSTALL, bad)
-    body = bytearray(open("target/signed/virtio-gpu", "rb").read()); body[len(body) // 2] ^= 0x01
-    open("target/b10-virtio-gpu", "wb").write(body)
-    subprocess.run(["mcopy", "-o", "-i", bad + "@@1M", "target/b10-virtio-gpu", "::/aurora/drivers/virtio-gpu"], env=dict(os.environ, MTOOLS_SKIP_CHECK="1"), check=True)
+    package = "virtio-gpu-1.adp"
+    with open("target/signed/" + package, "rb") as f: body = bytearray(f.read())
+    body[len(b"AURDRV1\n")] ^= 0x01
+    with open("target/b10-" + package, "wb") as f: f.write(body)
+    subprocess.run(["mcopy", "-o", "-i", bad + "@@1M", "target/b10-" + package, "::/aurora/drivers/" + package], env=dict(os.environ, MTOOLS_SKIP_CHECK="1"), check=True)
     q = Qemu("boot10c", BOOT="media", BOOTIMG=bad, VGA="virtio", DISK=ROOT10)
-    wait_for(r"\[deny\] exec virtio-gpu: signature invalid")
-    wait_for(r"\[fail\] drivers: virtio-gpu: virtio-gpu: signature invalid")
+    wait_for(r"\[deny\] exec virtio-gpu-1\.adp: signature invalid")
+    wait_for(r"\[deny\] drivers: rejected virtio-gpu-1\.adp before staging")
+    wait_for(r"virtio-gpu: scanout 0 shows resource 1")
+    q.quit()
+    clean = "target/b10-bad-root.img"
+    if os.path.exists(clean): os.remove(clean)
+    q = Qemu("boot10d", BOOT="media", BOOTIMG=bad, VGA="virtio", DISK=clean)
+    wait_for(r"\[deny\] drivers: rejected virtio-gpu-1\.adp before staging")
+    wait_for(r"drivers: no usable staged display package")
     wait_for("First frame presented")
     time.sleep(1)
     if re.search(r"virtio-gpu: scanout 0", log()): failures.append("altered driver ran")
     q.quit()
     os.remove(bad)
+
+def boot_radeon():
+    """Boot with only QEMU's RV100, no GOP, and both display packages present."""
+    root = "target/radeon-test-root.img"
+    if os.path.exists(root): os.remove(root)
+    q = Qemu("radeon", BOOT="media", VGA="rv100", DISK=root)
+    try:
+        wait_for(r"no UEFI GOP; using 1280x800 RAM screen buffer", timeout=90)
+        for p in ("radeon-rv100", "virtio-gpu"):
+            wait_for(rf"drivers: staged {p}-1\.adp from /media/aurora-boot/aurora/drivers", timeout=20)
+        wait_for(r"drivers: selected radeon-rv100-1\.adp \(exact PCI and subsystem ID, version 1\)", timeout=20)
+        wait_for(r"drivers: started radeon-rv100 [^\n]* as pid (\d+) \(ring 3", timeout=20)
+        wait_for(r"radeon-rv100: 1280x800 BGRX scanout on QEMU RV100", timeout=20)
+        wait_for("First frame presented", timeout=20)
+        q.home()
+        q.shot("40-radeon-signin"); check_lit("40-radeon-signin")
+        signin(q, "1111")
+        n = q.mark(); q.click(300, 300); wait_for(r"wm: focus Terminal", n, 20)
+        q.run("drivers", r"radeon-rv100\s+\S+\s+\d+\s+running")
+        q.shot("41-radeon-desktop"); check_lit("41-radeon-desktop")
+        from PIL import Image, ImageChops
+        with Image.open("target/shots/40-radeon-signin.ppm") as before, Image.open("target/shots/41-radeon-desktop.ppm") as after:
+            if before.size != (1280, 800) or after.size != (1280, 800):
+                failures.append("Radeon scanout is not 1280x800")
+            elif not ImageChops.difference(before, after).getbbox():
+                failures.append("Radeon scanout did not change after sign-in")
+        if "drivers: started virtio-gpu" in log():
+            failures.append("virtio-gpu bound on the Radeon-only VM")
+        if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()):
+            failures.append("[fail] in Radeon serial log")
+    finally:
+        q.quit()
+
+def boot_pcie_links():
+    """Read a real emulated PCIe root port through the user-mode shell."""
+    root = "target/pcie-test-root.img"
+    if os.path.exists(root): os.remove(root)
+    q = Qemu("pcie-links", args=["-device", "pcie-root-port,id=rp1,bus=pcie.0,addr=0x1c,chassis=1,slot=1",
+                            "-device", "virtio-balloon-pci,bus=rp1"], DISK=root)
+    try:
+        wait_for("First frame presented", timeout=90)
+        q.home()
+        signin(q, "1111")
+        n = q.mark(); q.click(300, 300); wait_for(r"wm: focus Terminal", n, 20)
+        q.run("devices links", r"00:1c\.0 root port\s+x\d+ at (2\.5|5|8|16|32|64|128) GT/s")
+        q.run("devices what", r"usage: devices \[links\]")
+    finally:
+        q.quit()
+
+def native_probe_smoke():
+    """Verify the live image and the unsupported-GPU path, not Intel MMIO."""
+    import hashlib
+    disk = "target/native-probe-sentinel.img"
+    with open(disk, "wb") as f:
+        f.truncate(32 * 1024 * 1024)  # Looks blank; normal boot would format it.
+    def digest():
+        with open(disk, "rb") as f:
+            return hashlib.file_digest(f, "sha256").digest()
+    before = digest()
+    q = Qemu("native-probe", NATIVE_PROBE="1", VGA="std", DISK=disk)
+    try:
+        wait_for(r"native GPU live probe: RAM root, storage controllers disabled")
+        wait_for(r"native GPU live probe: signed Intel Haswell driver verified")
+        wait_for(r"native GPU live probe: no supported GPU \(8086:0412\); retaining GOP")
+        wait_for(r"First frame presented")
+        if re.search(r"aurafs: formatted blank|drivers: staged|\[ ok \] (AHCI|NVMe|EHCI|UHCI)", log()):
+            failures.append("live GPU probe initialized storage")
+    finally:
+        q.quit()
+    if before != digest():
+        failures.append("live GPU probe changed attached disk")
+
+if os.environ.get("ONLY") == "native-probe":
+    native_probe_smoke()
+    print("FAILURES:", failures) if failures else print("NATIVE PROBE SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
+if os.environ.get("ONLY") == "radeon":
+    boot_radeon(); print("FAILURES:", failures) if failures else print("RADEON RV100 PASSED"); sys.exit(1 if failures else 0)
+
+if os.environ.get("ONLY") == "pcie-links":
+    boot_pcie_links(); print("FAILURES:", failures) if failures else print("PCIE LINKS PASSED"); sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "boot10":
     boot10(); print("FAILURES:", failures) if failures else print("BOOT10 PASSED"); sys.exit(1 if failures else 0)

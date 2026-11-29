@@ -25,7 +25,7 @@ and the tutorial [Playing media files in the Player](docs/PLAYER.md).
 driver for the virtio GPU of QEMU/KVM and most cloud VMs, runs as a signed
 ring-3 program. Drivers are not bundled with the kernel; they ship on the
 installation media (`target/aurora-install.img`) and are installed into
-`/system/drivers` at boot. See [User-mode drivers](#user-mode-drivers).
+`/system/drivers/store` at boot. See [User-mode drivers](#user-mode-drivers).
 
 0.9 "Lumen" adds a sign-in screen (blurred wallpaper, clock, account avatars,
 PIN pill, Sleep / Restart / Shut Down), Super+L and a 5-minute idle lock, a
@@ -110,7 +110,7 @@ that sign-in.
 |---|---|
 | `kernel/` | UEFI entry, own page tables, GDT/TSS with ring 3 segments, IDT, PIC + PIT (100 Hz), scheduler and syscalls (`proc.rs`), ELF loader, ACPI, PCI, drivers (`drivers/`: AHCI, NVMe, xHCI, EHCI, UHCI, e1000, HD Audio; ATA PIO fallback), media playback (`player.rs`), smoltcp glue and HTTP server (`drivers/stack.rs`), PS/2 input, CMOS RTC, COM1, event loop |
 | `userland/` | `aurora_rt` runtime (with `drv`, the user-mode driver interface) and the user programs installed in `/bin` (`hello`, `primes`, `ticker`, `spin`, `crash`) |
-| `userland/src/bin/virtio-gpu.rs`, `userland/drivers/` | The user-mode virtio-gpu display driver and `drivers.conf`, both shipped on the installation media |
+| `userland/src/bin/virtio-gpu.rs`, `userland/drivers/`, `drvpack/` | The user-mode virtio-gpu driver, package metadata, and the package parser and ranking rules |
 | `kernel/src/udrv.rs` | User-mode driver host: installing from the media, device grants, the driver system calls, restarts |
 | `scripts/make-media.sh` | Builds the installation media: GPT + EFI System Partition with the kernel and the drivers |
 | `aurafs/` | AuraFS: `no_std` extent-based file system with ownership "spheres" (Private / Public / System), CRC-checked metadata, write-ahead journal and `check` (fsck). See `docs/AURAFS.md` |
@@ -437,27 +437,40 @@ Limits, plainly:
   family (most PCs since 2004) is supported.
 
 ## User-mode drivers
-Drivers are moving out of the kernel into signed ring-3 programs, and out of
-the kernel image onto the installation media. The first is `virtio-gpu`.
+
+For USB4 and Thunderbolt controller detection, PCIe link inventory, and
+physical GPU bring-up limits, see [Hardware bring-up](docs/HARDWARE-BRINGUP.md).
+
+Display drivers ship on the installation media as signed ring-3 programs.
+The store includes `virtio-gpu` and QEMU's emulated ATI Radeon `radeon-rv100`.
 
 - `scripts/make-media.sh` builds `target/aurora-install.img`: a GPT disk with
   an EFI System Partition (`AURORA-BOOT`) holding `EFI/BOOT/BOOTX64.EFI`,
-  `aurora/drivers/drivers.conf`, the signed drivers and a SHA-256 manifest.
-- At boot the kernel finds `aurora/drivers` on any mounted disk, copies new or
-  changed files into `/system/drivers` (System sphere), checks each driver's
-  Ed25519 signature, and starts it as user `driver` with only its PCI device
-  granted: its own config registers (BARs locked), its own BARs, up to 16 MiB
-  of DMA memory, and for display drivers the kernel's screen buffer.
+  signed `.adp` packages under `aurora/drivers`, and a SHA-256 media manifest.
+- At boot the kernel verifies each package before staging it in the System
+  sphere driver store. It selects from the store, preferring exact PCI
+  subsystem matches over plain PCI IDs and display classes, then higher
+  versions within the same rank.
+- The selected driver runs as user `driver` with access to its own PCI
+  function, up to 16 MiB of DMA memory, and the screen buffer.
 - A driver that ends is restarted (three times at most); bus mastering is
   turned off before its memory is freed. `drivers` lists them.
 - `virtio-gpu` creates a 2D resource backed by the screen buffer, sets it as
   scanout 0, and sends only the changed rectangles. It is used when the
   firmware has no framebuffer (OVMF on a virtio GPU is "Blt only").
+- `radeon-rv100` provides 1280×800 2D scanout for QEMU's emulated RV100
+  (`BOOT=media VGA=rv100 ./scripts/run.sh`). Its subsystem match excludes
+  physical Radeon cards; this is not physical AMD GPU support.
 
-Limits: only the display driver is in user mode so far (storage, USB,
+Limits: only the display drivers are in user mode so far (storage, USB,
 network and audio are still in the kernel); polled, no interrupts; 2D only, no
 3D/virgl, no hardware cursor; no IOMMU, so the device itself is not confined.
 Details and the test: [docs/DRIVERS.md](docs/DRIVERS.md).
+
+Physical GPU support is separate from virtio-gpu. The first native bring-up
+target is Intel Haswell desktop `8086:0412`. Its signed, read-only display
+probe ships on a separate RAM-only image; it does not replace firmware
+scanout. See [Native GPU bring-up](docs/NATIVE-GPU.md) before testing a PC.
 
 ## Isolation model
 - Every node has an owner and a sphere. Private nodes are readable only by

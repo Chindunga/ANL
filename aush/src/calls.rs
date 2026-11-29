@@ -107,7 +107,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: CALLS_,  name: "calls",   args: "[command]",       about: "list every call, or explain one",         alias: "help" },
     CallDef { id: CHECK,   name: "check",   args: "",                about: "verify the volume and its journal",       alias: "fsck" },
     CallDef { id: CPU,     name: "cpu",     args: "",                about: "processor model, features and cores",     alias: "lscpu" },
-    CallDef { id: DEVICES, name: "devices", args: "",                about: "PCI devices and their drivers",           alias: "lspci" },
+    CallDef { id: DEVICES, name: "devices", args: "[links]",         about: "PCI devices, drivers and link inventory",  alias: "lspci" },
     CallDef { id: DISK,    name: "disk",    args: "",                about: "volume usage and AuraFS details",         alias: "df" },
     CallDef { id: DRIVERS, name: "drivers", args: "",                about: "user-mode drivers, their devices and media", alias: "lsmod" },
     CallDef { id: DRIVES,  name: "drives",  args: "",                about: "every disk: SATA, NVMe, IDE, USB",        alias: "lsblk" },

@@ -98,46 +98,98 @@ macro_rules! klog {
 
 fn verify_owned(name: &str, image: &[u8]) -> Result<Vec<u8>, String> { verified(name, image).map(|b| b.to_vec()) }
 
-/// Copies the drivers on the installation media (any mounted volume with
-/// /aurora/drivers/drivers.conf, normally the read-only boot partition) into
-/// /system/drivers, then starts the driver of every matching device.
+const NATIVE_PROBE: bool = cfg!(feature = "native-gpu-probe");
+
+/// Read only from the volume that supplied this EFI executable. No storage
+/// controller is started by AuroraOS in this build, even if this read fails.
+fn read_native_probe() -> Option<Vec<u8>> {
+    use uefi::proto::media::file::{File, FileAttribute, FileMode};
+    let mut fs = boot::get_image_file_system(boot::image_handle()).ok()?;
+    let mut file = fs.open_volume().ok()?
+        .open(uefi::cstr16!("\\aurora\\drivers\\intel-hsw-probe"), FileMode::Read, FileAttribute::empty()).ok()?
+        .into_regular_file()?;
+    const MAX: usize = 64 * 1024;
+    let mut bytes = alloc::vec![0; MAX + 1];
+    let n = file.read(&mut bytes).ok()?;
+    if n == 0 || n > MAX { return None; }
+    bytes.truncate(n);
+    Some(bytes)
+}
+
+fn driver_files(fs: &mut vfs::Vfs<Disk>, dir: &str) -> Vec<aurafs::Listing> {
+    fs.list(&Cred::KERNEL, dir).unwrap_or_default().into_iter()
+        .filter(|f| f.kind == aurafs::NodeKind::File && f.size <= aurora_drvpack::MAX_PACKAGE
+            && aurora_drvpack::package_name(&f.name).is_some()).collect()
+}
+
+fn checked_package<'a>(name: &'a str, image: &'a [u8]) -> Option<aurora_drvpack::Manifest<'a>> {
+    if image.len() as u64 > aurora_drvpack::MAX_PACKAGE { return None; }
+    let body = verified(name, image).ok()?;
+    let p = aurora_drvpack::parse(name, body);
+    if p.is_none() { klog!("[deny] drivers: {} has an invalid package manifest or payload", name); }
+    p
+}
+
+/// Stage trusted packages first, then select only from the local store.
 fn start_drivers(s: &mut Sess, shadow: bool) {
     let k = &Cred::KERNEL;
-    let points: Vec<String> = s.fs.visible(k).iter().map(|m| m.point()).collect();
-    let mut media = None;
-    for p in points {
-        let conf_path = format!("{}{}/drivers.conf", p, udrv::MEDIA_DIR);
-        let Ok(conf) = s.fs.read_file(k, &conf_path) else { continue };
-        media = Some(p.clone());
-        let _ = s.fs.make_dir(k, "/system");
-        let _ = s.fs.make_dir(k, udrv::SYSTEM_DIR);
-        let _ = s.fs.set_sphere(k, "/system", aurafs::Sphere::System);
-        let _ = s.fs.set_sphere(k, udrv::SYSTEM_DIR, aurafs::Sphere::System);
-        let entries = udrv::parse_conf(&String::from_utf8_lossy(&conf));
-        let (mut new, mut same) = (0, 0);
-        let mut files: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
-        files.push(String::from("drivers.conf"));
-        for f in files {
-            let Ok(img) = s.fs.read_file(k, &format!("{}{}/{}", p, udrv::MEDIA_DIR, f)) else { klog!("[fail] drivers: {}{}/{} listed but missing", p, udrv::MEDIA_DIR, f); continue };
-            let dst = format!("{}/{}", udrv::SYSTEM_DIR, f);
-            if s.fs.read_file(k, &dst).map(|old| old == img).unwrap_or(false) { same += 1; continue; }
-            if s.fs.write_file(k, &dst, &img, false).is_ok() { new += 1; s.host.drivers.installed.push(f); }
+    for dir in ["/system", "/system/drivers", udrv::SYSTEM_DIR] {
+        match s.fs.stat(k, dir) {
+            Ok(n) if n.kind == aurafs::NodeKind::Dir && n.sphere == aurafs::Sphere::System => continue,
+            Ok(n) if n.kind == aurafs::NodeKind::Dir => (),
+            Err(aurafs::FsError::NotFound) if s.fs.make_dir(k, dir).is_ok() => (),
+            _ => { klog!("[fail] drivers: cannot prepare store directory {}", dir); return; }
         }
-        let _ = s.fs.sync_all();
-        klog!("[ ok ] drivers: installation media {}{}: {} driver(s) listed, {} file(s) installed into {}, {} already up to date",
-            p, udrv::MEDIA_DIR, entries.len(), new, udrv::SYSTEM_DIR, same);
-        break;
+        if s.fs.set_sphere(k, dir, aurafs::Sphere::System).is_err() {
+            klog!("[fail] drivers: cannot protect store directory {}", dir);
+            return;
+        }
     }
-    if media.is_none() { klog!("[info] drivers: no installation media with {} mounted; using {}", udrv::MEDIA_DIR, udrv::SYSTEM_DIR); }
-    s.host.drivers.media = media;
-    let conf = match s.fs.read_file(k, &format!("{}/drivers.conf", udrv::SYSTEM_DIR)) {
-        Ok(c) => udrv::parse_conf(&String::from_utf8_lossy(&c)),
-        Err(_) => { klog!("[info] drivers: no user-mode drivers installed"); return; }
-    };
-    let mut images: Vec<(String, Vec<u8>)> = Vec::new();
-    for e in &conf { if let Ok(b) = s.fs.read_file(k, &format!("{}/{}", udrv::SYSTEM_DIR, e.name)) { images.push((e.name.clone(), b)); } }
+    let points: Vec<String> = s.fs.visible(k).iter().filter(|m| m.ro).map(|m| m.point()).collect();
+    for p in points {
+        let dir = format!("{}{}", p, udrv::MEDIA_DIR);
+        let files = driver_files(&mut s.fs, &dir);
+        if files.is_empty() { continue; }
+        if s.host.drivers.media.is_none() { s.host.drivers.media = Some(p); }
+        for f in files {
+            let name = &f.name;
+            let Ok(img) = s.fs.read_file(k, &format!("{}/{}", dir, name)) else {
+                klog!("[warn] drivers: could not read {}/{}", dir, name); continue;
+            };
+            if checked_package(name, &img).is_none() {
+                klog!("[deny] drivers: rejected {} before staging", name); continue;
+            }
+            let dst = format!("{}/{}", udrv::SYSTEM_DIR, name);
+            match s.fs.stat(k, &dst) {
+                Ok(n) => {
+                    if n.size == img.len() as u64 && s.fs.read_file(k, &dst).is_ok_and(|old| old == img) {
+                        klog!("[info] drivers: {} already staged", name);
+                    } else { klog!("[warn] drivers: {} version conflict; retaining stored package", name); }
+                    continue;
+                }
+                Err(aurafs::FsError::NotFound) => (),
+                Err(e) => { klog!("[warn] drivers: could not check {}: {:?}", dst, e); continue; }
+            }
+            let tmp = format!("{}/.pending", udrv::SYSTEM_DIR);
+            let _ = s.fs.remove(k, &tmp);
+            match s.fs.write_file(k, &tmp, &img, false)
+                .and_then(|_| s.fs.set_sphere(k, &tmp, aurafs::Sphere::System))
+                .and_then(|_| s.fs.rename(k, &tmp, &dst)) {
+                Ok(()) => klog!("[ ok ] drivers: staged {} from {}", name, dir),
+                Err(e) => { let _ = s.fs.remove(k, &tmp); klog!("[fail] drivers: staging {}: {:?}", name, e); }
+            }
+        }
+    }
+    let mut packages = Vec::new();
+    for f in driver_files(&mut s.fs, udrv::SYSTEM_DIR) {
+        let Ok(img) = s.fs.read_file(k, &format!("{}/{}", udrv::SYSTEM_DIR, f.name)) else { continue };
+        let Some(p) = checked_package(&f.name, &img) else { continue };
+        packages.push((udrv::Entry { name: p.name.into(), file: f.name.clone(), id: p.id,
+            version: p.version, probe: false, desc: p.description.into() }, p.elf.to_vec()));
+        s.host.drivers.installed.push(f.name);
+    }
     let mut pci = core::mem::take(&mut s.host.hw.pci);
-    s.host.drivers.start(&conf, &mut |n| images.iter().find(|i| i.0 == n).map(|i| i.1.clone()), &mut pci, shadow, &verify_owned, &mut |l| klog!("{}", l));
+    s.host.drivers.start(&packages, &mut pci, shadow, &mut |l| klog!("{}", l));
     s.host.hw.pci = pci;
 }
 
@@ -173,7 +225,11 @@ impl Host for Kernel {
     fn trace(&mut self, line: &str) { serial::write_line(line); }
     fn hardware(&mut self, call: u8, args: &[&str]) -> Vec<String> {
         match call {
-            aush::calls::DEVICES => self.hw.devices(),
+            aush::calls::DEVICES => match args {
+                [] => self.hw.devices(),
+                ["links"] => self.hw.links(),
+                _ => alloc::vec![String::from("usage: devices [links]")],
+            },
             aush::calls::DRIVES => {
                 let mut v = alloc::vec![format!("{}Drives", aurora_gfx::provider::style::HEAD)];
                 v.extend(self.hw.drives.iter().map(|d| format!("  {}", d)));
@@ -467,11 +523,16 @@ fn mount_root(now: u64, probes: Vec<hw::Probe>, drives: &mut Vec<String>) -> (Au
     } else {
         klog!("[warn] no AuraFS or blank disk found; other disks are left untouched");
     }
+    let (fs, label) = ram_root(now, drives);
+    (fs, label, cands.into_iter().map(|c| (c.0, c.2)).collect())
+}
+
+fn ram_root(now: u64, drives: &mut Vec<String>) -> (AuraFs<Disk>, String) {
     let mut fs = AuraFs::format(Disk::Ram(Volatile(aurafs::RamDisk::new(4096))), "Aurora RAM", now, 1).expect("ramfs");
     let _ = aush::seed::populate(&mut fs);
     klog!("[warn] aurafs: using a 16 MiB RAM volume (changes are lost at power off)");
     drives.push(String::from("ram0  16 MiB RAM volume  root /"));
-    (fs, String::from("RAM volume (no disk)"), cands.into_iter().map(|c| (c.0, c.2)).collect())
+    (fs, String::from("RAM volume (no disk)"))
 }
 
 /// A non-root disk in 512-byte sectors for the file system layer.
@@ -569,21 +630,29 @@ fn mount_usb_sticks(session: &mut Sess, epoch: u64) {
     }
 }
 
+fn ram_framebuffer(w: usize, h: usize) -> video::Framebuffer {
+    let pages = (w * h * 4).div_ceil(4096);
+    let p = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages).expect("screen buffer");
+    unsafe { core::ptr::write_bytes(p.as_ptr(), 0, pages * 4096) };
+    video::Framebuffer { ptr: p.as_ptr() as *mut u32, w, h, stride: w, rgb: false, shadow: true }
+}
+
 #[entry]
 fn efi_main() -> Status {
     serial::init();
     serial::write_line("");
 
     // 1. Framebuffer from the firmware's Graphics Output Protocol.
-    let fb = {
-        let handle = match boot::get_handle_for_protocol::<GraphicsOutput>() {
-            Ok(h) => h,
-            Err(_) => { serial::write_line("[fail] no GOP framebuffer"); return Status::UNSUPPORTED; }
-        };
+    let gop_handle = boot::get_handle_for_protocol::<GraphicsOutput>().ok();
+    let fb = if let Some(handle) = gop_handle {
         let mut gop = boot::open_protocol_exclusive::<GraphicsOutput>(handle).expect("open GOP");
         // virtio-gpu (and other Blt-only adapters) give no framebuffer: the
         // desktop draws into RAM and a user-mode driver shows it. Prefer 1280x800.
         let blt_only = matches!(gop.current_mode_info().pixel_format(), PixelFormat::BltOnly);
+        if NATIVE_PROBE && blt_only {
+            serial::write_line("[warn] native GPU live probe requires a linear GOP framebuffer; leaving firmware in control");
+            return Status::UNSUPPORTED;
+        }
         if blt_only {
             let want = gop.modes().find(|m| m.info().resolution() == (1280, 800));
             if let Some(m) = want { let _ = gop.set_mode(&m); }
@@ -591,15 +660,20 @@ fn efi_main() -> Status {
         let mi = gop.current_mode_info();
         let (w, h) = mi.resolution();
         if blt_only {
-            let pages = (w * h * 4).div_ceil(4096);
-            let p = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages).expect("screen buffer");
-            unsafe { core::ptr::write_bytes(p.as_ptr(), 0, pages * 4096) };
-            video::Framebuffer { ptr: p.as_ptr() as *mut u32, w, h, stride: w, rgb: false, shadow: true }
+            ram_framebuffer(w, h)
         } else {
             let rgb = matches!(mi.pixel_format(), PixelFormat::Rgb);
             let ptr = gop.frame_buffer().as_mut_ptr() as *mut u32;
             video::Framebuffer { ptr, w, h, stride: mi.stride(), rgb, shadow: false }
         }
+    } else {
+        if NATIVE_PROBE {
+            serial::write_line("[warn] native GPU live probe requires a linear GOP framebuffer");
+            return Status::UNSUPPORTED;
+        }
+        // An adapter without a GOP ROM can be initialized by a staged display
+        // driver after boot services exit. Without a match, output is serial-only.
+        ram_framebuffer(1280, 800)
     };
     if fb.shadow {
         let mut s = video::SCREEN.lock();
@@ -613,7 +687,14 @@ fn efi_main() -> Status {
     unsafe { heap::init(heap.as_ptr(), pages * 4096) };
 
     klog!("{}", VERSION);
-    if fb.shadow { klog!("[ ok ] UEFI GOP {}x{} Blt only (no framebuffer): desktop draws into a {} KiB RAM screen buffer at {:#x} for the display driver", fb.w, fb.h, fb.w * fb.h * 4 / 1024, fb.ptr as usize); }
+    let native_probe = if NATIVE_PROBE {
+        klog!("[info] native GPU live probe: RAM root, storage controllers disabled");
+        let probe = read_native_probe();
+        if probe.is_none() { klog!("[warn] native GPU live probe: could not read driver from EFI boot volume"); }
+        probe
+    } else { None };
+    if gop_handle.is_none() { klog!("[info] no UEFI GOP; using {}x{} RAM screen buffer for a staged display driver", fb.w, fb.h); }
+    else if fb.shadow { klog!("[ ok ] UEFI GOP {}x{} Blt only (no framebuffer): desktop draws into a {} KiB RAM screen buffer at {:#x} for the display driver", fb.w, fb.h, fb.w * fb.h * 4 / 1024, fb.ptr as usize); }
     else { klog!("[ ok ] UEFI GOP {}x{} {}", fb.w, fb.h, if fb.rgb { "RGB" } else { "BGR" }); }
     klog!("[ ok ] Heap {} MiB at {:#x}", HEAP_MIB, heap.as_ptr() as usize);
 
@@ -671,6 +752,7 @@ fn efi_main() -> Status {
     if let Some(a) = &acpi {
         smp::init(a.lapic, &a.apic_ids);
         match a.slp_typ_s3 {
+            Some(_) if NATIVE_PROBE => klog!("[info] power: S3 disabled during native GPU bring-up"),
             Some(t) if a.facs != 0 => klog!("[ ok ] power: ACPI S3 sleep available (SLP_TYP {}, FACS {:#x}), wake by RTC alarm", t, a.facs),
             _ => klog!("[warn] power: firmware offers no ACPI S3 (sleep disabled)"),
         }
@@ -709,13 +791,17 @@ fn efi_main() -> Status {
     klog!("[ ok ] crypto: Argon2id PINs, XChaCha20-Poly1305 files, X25519 escrow, Ed25519 programs (key {})", aurora_crypto::sign::fingerprint(SIGNING_PUB));
 
     // 5. Devices, then the root volume.
-    let (mut hw, probes) = hw::bring_up(acpi, &mut |l| klog!("{}", l));
+    let acpi = acpi.map(|mut a| { if NATIVE_PROBE { a.slp_typ_s3 = None; } a });
+    let (mut hw, probes) = hw::bring_up(acpi, NATIVE_PROBE, &mut |l| klog!("{}", l));
     if let Some(n) = hw.nic.as_mut() {
         if n.dhcp(6000) { for l in n.events.drain(..) { klog!("[ ok ] {}", l); } }
         else { klog!("[warn] dhcp: no lease within 6 s (smoltcp keeps trying in the background)"); }
     }
     let mut drives = Vec::new();
-    let (mut fs, disk, others) = mount_root(now.epoch(), probes, &mut drives);
+    let (mut fs, disk, others) = if NATIVE_PROBE {
+        let (fs, label) = ram_root(now.epoch(), &mut drives);
+        (fs, label, Vec::new())
+    } else { mount_root(now.epoch(), probes, &mut drives) };
     hw.drives = drives;
     let rec = format!("{} mount #{} {}\n", now.iso(), fs.mounts(), VERSION);
     let _ = fs.write_file(&Cred::KERNEL, "/var/log/boot.log", rec.as_bytes(), true);
@@ -743,7 +829,11 @@ fn efi_main() -> Status {
         mount_usb_sticks(&mut session, now.epoch());
         session.mounts_changed();
     }
-    start_drivers(&mut session, fb.shadow);
+    if NATIVE_PROBE {
+        session.host.drivers.start_native_probe(native_probe, &mut session.host.hw.pci, &verify_owned, &mut |l| klog!("{}", l));
+    } else {
+        start_drivers(&mut session, fb.shadow);
+    }
     let mut session = Console { s: session, queue: VecDeque::new(), shell: u32::MAX, fresh_cwd: false, player: None };
     match start_shell(&mut session) {
         Some(pid) => klog!("[ ok ] Aura Shell ready in user mode (/bin/aush pid {}, ring 3), session alice  -  type `calls` in Terminal", pid),
@@ -888,7 +978,7 @@ fn efi_main() -> Status {
             redraw = Redraw::Full;
         }
         udrv::serve(&mut |l| klog!("{}", l));
-        session.s.host.drivers.watch(&verify_owned, &mut |l| klog!("{}", l));
+        session.s.host.drivers.watch(&mut |l| klog!("{}", l));
         let out = proc::collect();
         if !out.is_empty() {
             for (pid, l) in &out {

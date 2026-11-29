@@ -9,6 +9,7 @@ pub mod hda;
 pub mod mmio;
 pub mod nvme;
 pub mod pci;
+pub mod pci_caps;
 pub mod stack;
 pub mod uhci;
 pub mod usb;

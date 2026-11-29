@@ -9,6 +9,9 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[features]
+native-gpu-probe = []
+
 [dependencies]
 uefi = { version = "0.35", default-features = false }
 x86_64 = { version = "0.15", default-features = false, features = ["instructions", "abi_x86_interrupt"] }
@@ -24,3 +27,4 @@ aurora-media = { path = "../media" }
 libm = "0.2"
 aush = { path = "../aush" }
 aurora-crypto = { path = "../crypto" }
+aurora-drvpack = { path = "../drvpack" }
