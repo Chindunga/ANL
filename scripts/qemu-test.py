@@ -32,7 +32,7 @@ class Qemu:
         for f in (SER, SOCK):
             if os.path.exists(f): os.remove(f)
         env = dict(os.environ, HEADLESS="1", SERIAL="file:" + SER, MONITOR=f"unix:{SOCK},server,nowait", **extra)
-        self.p = subprocess.Popen(["timeout", "600", "./scripts/run.sh"], env=env,
+        self.p = subprocess.Popen(["timeout", "1500", "./scripts/run.sh"], env=env,
                                   stdout=open(f"target/qemu-{tag}.out", "w"), stderr=subprocess.STDOUT)
         while not os.path.exists(SOCK): time.sleep(0.2)
         time.sleep(0.5)
@@ -84,6 +84,12 @@ class Qemu:
         self.mon("quit", 0.5); self.p.wait(30)
         import shutil; shutil.copy(SER, f"target/serial-{self.tag}.log")
 
+ALICE_PIN = "1111"
+def signin(q, pin=None, who="alice"):
+    """Type a PIN at the sign-in screen and wait until the desktop is back."""
+    n = q.mark(); q.type(pin or ALICE_PIN)
+    wait_for(r"lock: signed in as " + who, n, 90); wait_for(r"frame: [^\n]*locked=false", n, 30)
+
 # Host-side peers for the network test (the guest reaches the host as 10.0.2.2).
 os.makedirs("target/www", exist_ok=True)
 open("target/www/hello.txt", "w").write("Hello from the host web server\n")
@@ -101,12 +107,24 @@ def boot3():
     wait_for(r"usb: uhci port 1\.1 addr \d+: [^\n]*HID boot keyboard")
     wait_for(r"usb: ehci port 1 addr \d+: [^\n]*HID boot mouse")
     q.home()
+    signin(q)
     n = q.mark(); q.click(300, 300); wait_for(r"wm: focus Terminal", n)
     q.run("usb", r"out: [^\n]*UHCI")
-    wait_for(r"usb: first keyboard report received through uhci", n)
+    wait_for(r"usb: first keyboard report received through uhci")   # may come from the PIN typed at sign-in
     wait_for(r"usb: first mouse report received through ehci")
     time.sleep(0.5); q.shot("15-legacy-usb")
-    q.quit()
+    # Shut Down from the sign-in screen (no admin needed there): QEMU must exit.
+    n = q.mark(); q.run("away"); wait_for(r"lock: screen locked \(away\)", n)
+    n = q.mark()
+    try: q.click(750, 708)
+    except (BrokenPipeError, ConnectionResetError): pass   # QEMU may already be gone
+    # The desktop's own trace line is not flushed before S5, so check the kernel's.
+    wait_for(r"power off requested", n)
+    try:
+        q.p.wait(60); print("qemu exited after Shut Down on the sign-in screen")
+    except subprocess.TimeoutExpired:
+        failures.append("lock screen Shut Down: QEMU did not exit"); q.mon("quit", 0.5); q.p.wait(30)
+    import shutil; shutil.copy(SER, f"target/serial-{q.tag}.log")
 
 # ---------------- boot 4: ACPI S3 sleep with an RTC alarm wake, then a schedule
 def boot4():
@@ -114,6 +132,7 @@ def boot4():
     wait_for("First frame presented")
     wait_for(r"power: ACPI S3 sleep available")
     q.home()
+    signin(q)
     n = q.mark(); q.click(300, 300); wait_for(r"wm: focus Terminal", n)
     q.run("unlock 1111", r"out: [^\n]*unlocked")
     q.run("power status", r"out: [^\n]*ACPI S3 suspend to RAM")
@@ -132,6 +151,8 @@ def boot4():
     wait_for(r"resume: e1000 back, DHCP lease", n, 30)
     wait_for(r"smp: cpu1 \(APIC 1\) online", n, 30)
     wait_for(r"\npower: awake after about \d+ s asleep", n, 30)
+    wait_for(r"lock: screen locked \(wake\)", n, 30)
+    signin(q)
     time.sleep(1)
     # After wake: keyboard, disk, user-mode shell on cpu1 and the network all still work.
     q.run("put ~/after-sleep.txt still here after S3")
@@ -153,8 +174,19 @@ def boot4():
     wait_for(r"power: going to sleep \(ACPI S3\) for \d+ s, reason: schedule \(wake " + wk + r"\)", n, 90)
     wait_for(r"power: resumed from S3 after about \d+ s \(woken by RTC alarm\)", n, 150)
     wait_for(r"\npower: awake after about", n, 30)
+    wait_for(r"lock: screen locked \(wake\)", n, 30)
+    signin(q, "0000", "admin")
     q.run("power status", r"out: [^\n]*slept    2 time")
     q.run("power schedule off", r"out: [^\n]*removed")
+    # Sleep from the sign-in screen, woken by the (virtual) power button.
+    n = q.mark(); q.run("away"); wait_for(r"lock: screen locked \(away\)", n)
+    n = q.mark(); q.click(530, 708); wait_for(r"lock: power Sleep", n)
+    wait_for(r"power: going to sleep \(ACPI S3\) for 3600 s", n, 30)
+    time.sleep(4); q.mon("system_wakeup", 1.0)
+    wait_for(r"power: resumed from S3 after about \d+ s", n, 60)
+    wait_for(r"lock: screen locked \(wake\)", n, 60)
+    signin(q, "0000", "admin")
+    q.run("power status", r"out: [^\n]*slept    3 time")
     if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("[fail] in boot4 serial log")
     q.quit()
 
@@ -168,6 +200,7 @@ def boot5():
     wait_for(r"net: smoltcp 0\.12")
     wait_for(r"dhcp: lease 10\.0\.2\.15")
     q.home()
+    signin(q)
     n = q.mark(); q.click(300, 300); wait_for(r"wm: focus Terminal", n)
     q.run("unlock 1111", r"out: [^\n]*unlocked")
     q.run("wipe")
@@ -223,7 +256,6 @@ def boot5():
     except Exception as e: failures.append(f"host gzip: {e}")
 
 # ---------------- boot 6: security (encryption at rest, Argon2id, signed programs, NX/SMEP/SMAP)
-ALICE_PIN = "1111"
 def boot6():
     q = Qemu("boot6")
     wait_for("First frame presented")
@@ -232,8 +264,11 @@ def boot6():
     wait_for(r"crypto: Argon2id PINs, XChaCha20-Poly1305 files, X25519 escrow, Ed25519 programs")
     wait_for(r"Aura Shell ready in user mode")  # /bin/aush itself passed the signature check
     q.home()
+    signin(q)
     n = q.mark(); q.click(300, 300); wait_for(r"wm: focus Terminal", n)
     q.run("wipe")
+    q.run("read ~/notes.md", r"out: # Notes")   # signing in unlocked them
+    q.run("lock", r"out: [^\n]*locked")
     q.run("read ~/notes.md", r"out: [^\n]*encrypted and locked")
     q.run("unlock 9999", r"out: [^\n]*wrong PIN")
     t0 = time.time(); q.run("unlock " + ALICE_PIN, r"out: [^\n]*unlocked"); print(f"unlock (Argon2id under TCG) took about {time.time() - t0:.1f} s")
@@ -251,6 +286,8 @@ def boot6():
     q.run("dup /bin/hello ~/evil")
     q.run("run ~/evil", r"out: [^\n]*signature invalid")
     wait_for(r"\[deny\] exec evil: signature invalid", n)
+    wait_for(r"toast: Untrusted program blocked", n)
+    q.shot("25-toast")
     q.run("lock", r"out: [^\n]*locked")
     q.run("read ~/notes.md", r"out: [^\n]*encrypted and locked")
     q.run("read /public/welcome.txt", r"out: Welcome")
@@ -305,12 +342,19 @@ wait_for(r"usb: [^\n]*Mass storage")
 wait_for(r"dhcp: lease 10\.0\.2\.15")
 wait_for(r"NVMe [^\n]*AURORA01")
 wait_for(r"Installed 6 user programs")
+wait_for(r"lock: screen locked \(boot\)")
 q.home()
-q.shot("01-desktop")
+time.sleep(1.0); q.shot("22-signin")
+# A wrong PIN is refused on the sign-in screen; the right one opens the desktop.
+n = q.mark(); q.type("9999"); wait_for(r"lock: sign-in failed: wrong PIN", n, 60); wait_for("frame: ", n)
+time.sleep(0.5); q.shot("23-signin-wrong")
+signin(q)
+time.sleep(0.5); q.shot("01-desktop")
 
 # Focus Terminal with a real mouse click.
 n = q.mark(); q.click(300, 300); wait_for(r"wm: focus Terminal", n)
-# Private files are encrypted at rest and start locked; the PIN unlocks them.
+# Private files are encrypted at rest; `lock` erases the keys, the PIN unlocks them.
+q.run("lock", r"out: [^\n]*locked")
 q.run("read ~/notes.md", r"out: [^\n]*locked")
 q.run("unlock 1111", r"out: [^\n]*unlocked")
 q.run("calls", r"out: [^\n]*0x10")
@@ -385,6 +429,30 @@ n = q.mark(); q.mon("sendkey ret"); wait_for(r"wm: open Notes", n); wait_for("fr
 time.sleep(1.0); q.shot("05-notes")
 # Window controls on Notes (focused, top-most) - read its position from status.
 st = re.findall(r"frame: ([^\n]*)", log())[-1]; print("status:", st)
+# Appearance, Super+L and switching account on the sign-in screen.
+n = q.mark(); q.click(300, 300); wait_for(r"wm: focus Terminal", n)
+q.run("wipe")
+q.run("open ~", r"files: /home/alice")
+n = q.mark(); q.click(300, 300); wait_for(r"wm: focus Terminal", n)
+q.run("theme dark", r"theme: dark")
+n = q.mark(); q.click(900, 233); wait_for(r"wm: focus Files", n)
+time.sleep(1.0); q.shot("24-files-dark")
+n = q.mark(); q.click(300, 300); wait_for(r"wm: focus Terminal", n)
+q.run("theme light", r"theme: light")
+n = q.mark(); q.click(900, 233); wait_for(r"wm: focus Files", n)
+time.sleep(1.0); q.shot("26-files-light")
+n = q.mark(); q.click(300, 300); wait_for(r"wm: focus Terminal", n)
+n = q.mark(); q.mon("sendkey meta_l-l"); wait_for(r"lock: screen locked \(Super\+L\)", n)
+n = q.mark(); q.mon("sendkey right"); wait_for(r"lock: user bob", n); wait_for("frame: ", n)
+time.sleep(0.5); q.shot("27-signin-bob")
+signin(q, "2222", "bob")
+q.click(300, 300); time.sleep(0.5)   # Terminal keeps focus across the lock
+q.run("me", r"out: [^\n]*bob")
+q.run("read diary.txt", r"out: Dear diary")          # the shell now starts in /home/bob
+q.run("read /home/alice/notes.md", r"out: read: access denied")
+n = q.mark(); q.run("away"); wait_for(r"lock: screen locked \(away\)", n)
+n = q.mark(); q.mon("sendkey left"); wait_for(r"lock: user alice", n)
+signin(q)
 q.quit()
 
 # ---------------- boot 2: same disk -> mount, data survives
@@ -393,6 +461,7 @@ wait_for("First frame presented")
 m = wait_for(r"aurafs: mounted \"Aurora Disk\" v2 serial \w+, mount #(\d+)")
 if m and int(m.group(1)) < 2: failures.append("mount count did not increase")
 q.home()
+signin(q)
 n = q.mark(); q.click(300, 300); wait_for(r"wm: focus Terminal", n)
 q.run("unlock 1111", r"out: [^\n]*unlocked")
 q.run("read ~/hello.txt", r"out: persisted across reboots")

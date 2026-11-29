@@ -1,6 +1,6 @@
 [package]
 name = "aush"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 description = "Aura Shell: AuroraOS command interpreter and numbered system call list"
 

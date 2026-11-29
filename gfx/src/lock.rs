@@ -1,0 +1,181 @@
+//! Sign-in screen and notification toasts.
+//!
+//! The sign-in screen sits over a heavily blurred, darkened copy of the
+//! wallpaper: a letterspaced greeting, a large clock, a row of account
+//! avatars, a PIN pill and three power buttons. Toasts are small glass cards
+//! that drop in under the bar on the right.
+use crate::canvas::{mix, Canvas, Color};
+use crate::icons;
+use crate::provider::{Person, Power};
+use crate::text::{Face, Fonts};
+use crate::theme::*;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+pub struct LockState {
+    pub people: Vec<Person>,
+    pub sel: usize,
+    pub pin: String,
+    pub msg: String,
+    pub err: bool,
+    /// Enter was pressed; the check runs after the "Checking" frame is shown.
+    pub pending: bool,
+    pub shown: bool,
+}
+
+pub struct Toast { pub title: String, pub body: String, pub warn: bool, pub until: u64 }
+
+pub const TOAST_W: f32 = 340.0;
+pub const TOAST_H: f32 = 72.0;
+pub const TOAST_MS: u64 = 6_000;
+
+pub fn toast_rect(w: f32) -> (f32, f32, f32, f32) {
+    (w - BAR_INSET - TOAST_W, BAR_INSET + BAR_H + 10.0, TOAST_W, TOAST_H)
+}
+
+/// Blurred, darkened wallpaper for the sign-in screen.
+pub fn backdrop(wall: &Canvas) -> Canvas {
+    let mut out = Canvas::new(wall.w, wall.h, 0);
+    out.px = wall.blur_region(0, 0, wall.w, wall.h, 22);
+    for p in out.px.iter_mut() { *p = mix(*p, NIGHT, 0.38); }
+    out
+}
+
+pub struct LockGeo {
+    pub avatars: Vec<(f32, f32, f32)>,
+    pub pill: (f32, f32, f32, f32),
+    pub arrow: (f32, f32, f32),
+    pub power: [(f32, f32, Power); 3],
+}
+
+pub fn layout(w: f32, h: f32, n: usize, sel: usize) -> LockGeo {
+    let cx = w * 0.5;
+    let ay = h * 0.5 - 4.0;
+    let gap = 96.0;
+    let x0 = cx - (n.max(1) - 1) as f32 * gap * 0.5;
+    let avatars = (0..n).map(|i| (x0 + i as f32 * gap, ay, if i == sel { 38.0 } else { 28.0 })).collect();
+    let pill = (cx - 140.0, ay + 118.0, 280.0, 42.0);
+    let arrow = (pill.0 + pill.2 - 21.0, pill.1 + 21.0, 15.0);
+    let py = h - 92.0;
+    let power = [(cx - 110.0, py, Power::Sleep), (cx, py, Power::Restart), (cx + 110.0, py, Power::ShutDown)];
+    LockGeo { avatars, pill, arrow, power }
+}
+
+const DAYS: [(&str, &str); 7] = [("Mon", "Monday"), ("Tue", "Tuesday"), ("Wed", "Wednesday"), ("Thu", "Thursday"), ("Fri", "Friday"), ("Sat", "Saturday"), ("Sun", "Sunday")];
+const MONTHS: [(&str, &str); 12] = [("Jan", "January"), ("Feb", "February"), ("Mar", "March"), ("Apr", "April"), ("May", "May"), ("Jun", "June"),
+    ("Jul", "July"), ("Aug", "August"), ("Sep", "September"), ("Oct", "October"), ("Nov", "November"), ("Dec", "December")];
+
+/// "Sun 29 Nov  12:50" -> ("12:50", "Sunday, 29 November").
+pub fn split_clock(bar: &str) -> (String, String) {
+    let parts: Vec<&str> = bar.split_whitespace().collect();
+    if parts.len() < 4 { return (String::from(bar), String::new()); }
+    let day = DAYS.iter().find(|d| d.0 == parts[0]).map(|d| d.1).unwrap_or(parts[0]);
+    let mon = MONTHS.iter().find(|m| m.0 == parts[2]).map(|m| m.1).unwrap_or(parts[2]);
+    (String::from(parts[3]), format!("{}, {} {}", day, parts[1], mon))
+}
+
+fn tracked_centered(cv: &mut Canvas, f: &mut Fonts, face: Face, size: f32, cx: f32, base: f32, s: &str, c: Color, a: f32, tr: f32) {
+    let w = f.measure(face, size, s, tr);
+    f.draw(cv, face, size, cx - w * 0.5, base, s, c, a, tr);
+}
+
+pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock: &str, accent: Color) {
+    cv.blit_from(bg);
+    let (w, h) = (cv.w as f32, cv.h as f32);
+    let cx = w * 0.5;
+
+    // Corners: brand top-left, status top-right.
+    icons::aurora_mark(cv, 30.0, 30.0, 10.0);
+    f.draw(cv, Face::Semibold, T_BODY, 48.0, 34.5, "AuroraOS", ON_GLASS, 0.9, 0.0);
+    icons::battery(cv, w - 50.0, 24.0, 22.0, 12.0, 0.82, ON_GLASS, 0.9);
+    icons::signal(cv, w - 84.0, 23.0, 14.0, ON_GLASS, 0.9);
+
+    let (time, date) = split_clock(clock);
+    tracked_centered(cv, f, Face::Semibold, 11.5, cx, h * 0.5 - 226.0, "WELCOME BACK", ON_GLASS_DIM, 1.0, 3.2);
+    f.draw_centered(cv, Face::Semibold, T_HERO, cx, h * 0.5 - 140.0, &time, WHITE, 0.96);
+    f.draw_centered(cv, Face::Regular, T_SECTION, cx, h * 0.5 - 106.0, &date, ON_GLASS, 0.85);
+
+    let g = layout(w, h, l.people.len(), l.sel);
+    for (i, (ax, ay, r)) in g.avatars.iter().enumerate() {
+        let p = &l.people[i];
+        if i == l.sel {
+            cv.shadow(ax - r, ay - r + 6.0, r * 2.0, r * 2.0, *r, 14.0, BLACK, 0.45);
+            cv.stroke_circle(*ax, *ay, r + 5.0, 2.0, accent, 0.95);
+        }
+        icons::avatar(cv, f, *ax, *ay, *r, &p.name, p.admin);
+        if i != l.sel {
+            cv.fill_circle(*ax, *ay, *r, NIGHT, 0.28);
+            f.draw_centered(cv, Face::Regular, T_SMALL, *ax, ay + r + 18.0, &p.name, ON_GLASS_DIM, 1.0);
+        }
+    }
+    if let Some(p) = l.people.get(l.sel) {
+        let ay = g.avatars[l.sel].1;
+        let mut name = String::from(&p.name[..1]).to_uppercase();
+        name.push_str(&p.name[1..]);
+        f.draw_centered(cv, Face::Semibold, 20.0, cx, ay + 82.0, &name, WHITE, 1.0);
+        f.draw_centered(cv, Face::Regular, T_SMALL, cx, ay + 101.0, if p.admin { "Administrator" } else { "Standard user" }, ON_GLASS_DIM, 1.0);
+    }
+
+    // PIN pill.
+    let (px, py, pw, ph) = g.pill;
+    cv.fill_rrect(px, py, pw, ph, ph * 0.5, WHITE, 0.13);
+    cv.stroke_rrect(px, py, pw, ph, ph * 0.5, 1.0, WHITE, if l.err { 0.0 } else { 0.24 });
+    if l.err { cv.stroke_rrect(px, py, pw, ph, ph * 0.5, 1.4, ROSE, 0.85); }
+    let midy = py + ph * 0.5;
+    if l.pending {
+        f.draw(cv, Face::Regular, T_BODY, px + 20.0, midy + 4.5, "Checking PIN…", ON_GLASS, 0.9, 0.0);
+    } else if l.pin.is_empty() {
+        f.draw(cv, Face::Regular, T_BODY, px + 20.0, midy + 4.5, "Enter PIN", ON_GLASS_DIM, 1.0, 0.0);
+    } else {
+        for i in 0..l.pin.chars().count().min(14) {
+            cv.fill_circle(px + 24.0 + i as f32 * 15.0, midy, 4.2, WHITE, 0.95);
+        }
+    }
+    let (ax, ay, ar) = g.arrow;
+    let ready = !l.pin.is_empty() && !l.pending;
+    cv.fill_circle(ax, ay, ar, if ready { accent } else { WHITE }, if ready { 1.0 } else { 0.16 });
+    icons::arrow_right(cv, ax, ay, 16.0, if ready { INK } else { ON_GLASS }, if ready { 1.0 } else { 0.7 });
+
+    let cap: String = l.msg.chars().take(1).flat_map(|c| c.to_uppercase()).chain(l.msg.chars().skip(1)).collect();
+    let (msg, col) = if !l.msg.is_empty() { (cap.as_str(), if l.err { mix(ROSE, WHITE, 0.25) } else { ON_GLASS }) }
+        else { ("Type your PIN and press Enter  ·  Left and Right switch account", ON_GLASS_DIM) };
+    f.draw_centered(cv, Face::Regular, T_SMALL + 0.5, cx, py + ph + 28.0, msg, col, 1.0);
+
+    // Power buttons.
+    for (bx, by, a) in g.power.iter() {
+        cv.fill_circle(*bx, *by, 24.0, WHITE, 0.12);
+        cv.stroke_circle(*bx, *by, 23.5, 1.0, WHITE, 0.22);
+        match a {
+            Power::Sleep => icons::moon(cv, *bx, *by, 22.0, ON_GLASS, 1.0),
+            Power::Restart => icons::restart(cv, *bx, *by, 22.0, ON_GLASS, 1.0),
+            Power::ShutDown => icons::power(cv, *bx, *by, 22.0, ON_GLASS, 1.0),
+        }
+        let label = match a { Power::Sleep => "Sleep", Power::Restart => "Restart", Power::ShutDown => "Shut Down" };
+        f.draw_centered(cv, Face::Regular, T_SMALL, *bx, by + 46.0, label, ON_GLASS, 0.85);
+    }
+}
+
+/// Glass toast card under the bar on the right. `blurred` covers toast_rect.
+pub fn toast(cv: &mut Canvas, f: &mut Fonts, t: &Toast, accent: Color) {
+    let (x, y, w, h) = toast_rect(cv.w as f32);
+    cv.shadow(x, y + 4.0, w, h, 16.0, 14.0, BLACK, 0.40);
+    cv.glass(x, y, w, h, 16.0, 14, GLASS_TINT, 0.62);
+    cv.stroke_rrect(x, y, w, h, 16.0, 1.0, WHITE, 0.12);
+    let (ix, iy) = (x + 34.0, y + h * 0.5);
+    let c = if t.warn { ROSE } else { accent };
+    cv.fill_circle_grad(ix, iy, 19.0, mix(c, WHITE, 0.25), mix(c, BLACK, 0.25), 1.0);
+    icons::shield(cv, ix, iy, 20.0, WHITE, 0.95);
+    if t.warn {
+        cv.line(ix, iy - 5.0, ix, iy + 1.5, 2.2, c, 1.0);
+        cv.fill_circle(ix, iy + 5.0, 1.4, c, 1.0);
+    } else {
+        icons::tick(cv, ix, iy, 10.0, c, 1.0);
+    }
+    f.draw(cv, Face::Semibold, T_BODY, x + 64.0, y + 29.0, &t.title, ON_GLASS, 1.0, 0.0);
+    let mut body = t.body.clone();
+    while f.measure(Face::Regular, T_SMALL, &body, 0.0) > w - 84.0 && body.len() > 4 { body.pop(); }
+    if body != t.body { body.pop(); body.push('…'); }
+    f.draw(cv, Face::Regular, T_SMALL, x + 64.0, y + 48.0, &body, ON_GLASS_DIM, 1.0, 0.0);
+    f.draw_right(cv, Face::Regular, 10.5, x + w - 14.0, y + 22.0, "now", ON_GLASS_DIM, 1.0);
+}

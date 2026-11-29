@@ -10,6 +10,7 @@
 use crate::apps::{self, FilesState, NotesState, SettingsState, TermState, PROMPT};
 use crate::canvas::{sd_rrect, Canvas, Color};
 use crate::chrome::{self, BarInfo, FindView, ShelfItem, Sprite};
+use crate::lock::{self, LockState, Toast};
 use crate::provider::{Effect, Found, Provider};
 use crate::text::Fonts;
 use crate::theme::*;
@@ -20,7 +21,7 @@ use alloc::vec::Vec;
 use udsp::Kind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Key { Char(char), Backspace, Enter, Escape, Up, Down, Left, Right, Tab, PageUp, PageDown, ToggleFind }
+pub enum Key { Char(char), Backspace, Enter, Escape, Up, Down, Left, Right, Tab, PageUp, PageDown, ToggleFind, Lock }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event { Key(Key), Pointer { x: i32, y: i32 }, Button(bool) }
@@ -149,7 +150,18 @@ pub struct Desktop {
     backdrop: Option<(Vec<u32>, usize, usize, usize)>,
     /// Human-readable events for the kernel's serial log.
     pub trace: Vec<String>,
+    /// Sign-in screen (Some while the screen is locked).
+    pub locked: Option<LockState>,
+    lock_bg: Option<Canvas>,
+    pub toast: Option<Toast>,
+    pub dark: bool,
+    now: u64,
+    last_input: u64,
+    /// Lock after this long without input (0 = never).
+    pub idle_ms: u64,
 }
+
+pub const IDLE_LOCK_MS: u64 = 5 * 60 * 1000;
 
 impl Desktop {
     pub fn new(w: usize, h: usize, fonts: Fonts, p: &mut dyn Provider, boot_log: Vec<String>, clock: String) -> Self {
@@ -161,13 +173,14 @@ impl Desktop {
         let mut d = Self {
             w, h, fonts, under: Canvas::new(w, h, 0), back: Canvas::new(w, h, 0), wall, wins: Vec::new(), accent, clock,
             term: TermState { lines: boot_log, input: String::new(), history: Vec::new(), hist_pos: 0, prompt: p.prompt(), scroll: 0 },
-            files: FilesState { path: home.clone(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new() },
+            files: FilesState { path: home.clone(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new() },
             notes: NotesState { path: String::new(), text: String::new(), note: String::new(), scroll: 0 },
             settings: SettingsState { rows: Vec::new() },
             find_open: false, query: String::new(), sel: 0, hits: Vec::new(),
             user: p.user_name(), admin: p.is_admin(), home,
             cursor: (w as i32 / 2, h as i32 / 2), sprite, saved, saved_at: None, drag: None, resize: None, button: false,
             under_dirty: true, backdrop: None, trace: Vec::new(),
+            locked: None, lock_bg: None, toast: None, dark: false, now: 0, last_input: 0, idle_ms: IDLE_LOCK_MS,
         };
         d.term.push(format!("{}Aura Shell ready. Type `calls` to list every command.", crate::provider::style::DIM));
         let home = d.home.clone();
@@ -266,6 +279,10 @@ impl Desktop {
             Err(e) => { self.files.items.clear(); self.files.error = Some(e); }
         }
         self.files.sel = None;
+        let base = self.files.path.clone();
+        self.files.sub = self.files.items.iter().map(|it| if it.folder { p.list(&Self::join(&base, &it.name)).ok().map(|v| v.len()) } else { None }).collect();
+        let home = self.home.clone();
+        self.files.rail_counts = apps::rail_rows().iter().map(|(rp, _)| p.list(&apps::expand(rp, &home)).ok().map(|v| v.len())).collect();
         self.files.free = p.free_text();
         self.files.note = p.sphere_note(path);
         self.trace.push(format!("files: {} ({} items{})", path, self.files.items.len(),
@@ -341,19 +358,138 @@ impl Desktop {
                 self.term.push(format!("{}{} windows (top first)", crate::provider::style::DIM, rows.len()));
                 for r in rows { self.term.push(r); }
             }
-            Effect::UserChanged => {
-                self.user = p.user_name();
-                self.admin = p.is_admin();
-                self.home = p.home();
-                let home = self.home.clone();
-                self.navigate(&home, p);
-                self.notes = NotesState { path: String::new(), text: String::new(), note: String::new(), scroll: 0 };
-                self.close(App::Notes);
-                self.settings.rows = p.about();
-                for w in &mut self.wins { w.dirty = true; }
-                self.trace.push(format!("session: user {}", self.user));
+            Effect::UserChanged => self.user_changed(p),
+            Effect::Lock => self.lock("away", p),
+            Effect::Notify(t, b, warn) => self.notify(&t, &b, warn),
+            Effect::Theme(d) => self.set_theme(d),
+        }
+    }
+
+    fn user_changed(&mut self, p: &mut dyn Provider) {
+        let same = self.user == p.user_name();
+        self.user = p.user_name();
+        self.admin = p.is_admin();
+        self.home = p.home();
+        let home = self.home.clone();
+        self.navigate(&home, p);
+        if !same {
+            self.notes = NotesState { path: String::new(), text: String::new(), note: String::new(), scroll: 0 };
+            self.close(App::Notes);
+        } else if !self.notes.path.is_empty() {
+            let np = self.notes.path.clone();
+            self.notes.text = match p.read_text(&np) { Ok(t) => t, Err(e) => format!("Cannot open this document: {}", e) };
+        }
+        self.settings.rows = p.about();
+        self.term.prompt = p.prompt();
+        for w in &mut self.wins { w.dirty = true; }
+        self.under_dirty = true;
+        self.trace.push(format!("session: user {}", self.user));
+    }
+
+    /// Shows a toast for a few seconds.
+    pub fn notify(&mut self, title: &str, body: &str, warn: bool) {
+        self.toast = Some(Toast { title: title.to_string(), body: body.to_string(), warn, until: self.now + lock::TOAST_MS });
+        self.trace.push(format!("toast: {}: {}", title, body));
+    }
+
+    pub fn set_theme(&mut self, dark: bool) {
+        self.dark = dark;
+        for w in &mut self.wins { w.dirty = true; }
+        self.under_dirty = true;
+        self.trace.push(format!("theme: {}", if dark { "dark" } else { "light" }));
+    }
+
+    pub fn pal(&self) -> Pal { if self.dark { DARK } else { LIGHT } }
+
+    /// Shows the sign-in screen. File keys are kept; signing in checks the
+    /// PIN again (and re-derives the keys).
+    pub fn lock(&mut self, why: &str, p: &mut dyn Provider) {
+        let people = p.accounts();
+        let me = p.user_name();
+        let sel = people.iter().position(|x| x.name == me).unwrap_or(0);
+        self.find_open = false;
+        self.drag = None;
+        self.resize = None;
+        self.locked = Some(LockState { people, sel, pin: String::new(), msg: String::new(), err: false, pending: false, shown: false });
+        if self.lock_bg.is_none() { self.lock_bg = Some(lock::backdrop(&self.wall)); }
+        self.trace.push(format!("lock: screen locked ({})", why));
+    }
+
+    /// Time passes: runs a pending sign-in, expires toasts, locks when idle.
+    pub fn tick(&mut self, now_ms: u64, p: &mut dyn Provider) -> Redraw {
+        self.now = now_ms;
+        let mut r = Redraw::None;
+        if self.locked.as_ref().map_or(false, |l| l.pending && l.shown) {
+            let l = self.locked.as_mut().unwrap();
+            let pin = core::mem::take(&mut l.pin);
+            let name = l.people.get(l.sel).map(|x| x.name.clone()).unwrap_or_default();
+            l.pending = false;
+            match p.sign_in(&name, &pin) {
+                Ok(()) => {
+                    self.locked = None;
+                    self.trace.push(format!("lock: signed in as {}", name));
+                    self.user_changed(p);
+                    self.notify(&format!("Welcome back, {}", name), "Signed in  ·  your private files are unlocked", false);
+                    self.last_input = now_ms;
+                }
+                Err(e) => {
+                    let l = self.locked.as_mut().unwrap();
+                    l.msg = e.clone();
+                    l.err = true;
+                    self.trace.push(format!("lock: sign-in failed: {}", e));
+                }
+            }
+            r = Redraw::Full;
+        }
+        if self.toast.as_ref().map_or(false, |t| now_ms >= t.until) { self.toast = None; r = Redraw::Full; }
+        if self.locked.is_none() && self.idle_ms > 0 && now_ms.saturating_sub(self.last_input) >= self.idle_ms {
+            self.lock("idle", p);
+            r = Redraw::Full;
+        }
+        r
+    }
+
+    fn lock_press(&mut self, p: &mut dyn Provider) -> Redraw {
+        let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
+        let Some(l) = self.locked.as_mut() else { return Redraw::None };
+        if l.pending { return Redraw::None; }
+        let g = lock::layout(self.w as f32, self.h as f32, l.people.len(), l.sel);
+        let near = |cx: f32, cy: f32, r: f32| (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r;
+        for (i, (ax, ay, r)) in g.avatars.iter().enumerate() {
+            if near(*ax, *ay, r + 6.0) {
+                if i != l.sel { l.sel = i; l.pin.clear(); l.msg.clear(); l.err = false; self.trace.push(format!("lock: user {}", l.people[i].name)); }
+                return Redraw::Full;
             }
         }
+        if near(g.arrow.0, g.arrow.1, g.arrow.2 + 4.0) && !l.pin.is_empty() { l.pending = true; l.shown = false; return Redraw::Full; }
+        for (bx, by, a) in g.power {
+            if near(bx, by, 26.0) {
+                self.trace.push(format!("lock: power {:?}", a));
+                if let Err(e) = p.power(a) { let l = self.locked.as_mut().unwrap(); l.msg = e; l.err = true; }
+                return Redraw::Full;
+            }
+        }
+        Redraw::None
+    }
+
+    fn lock_key(&mut self, k: Key) -> Redraw {
+        let Some(l) = self.locked.as_mut() else { return Redraw::None };
+        if l.pending { return Redraw::None; }
+        match k {
+            Key::Char(c) if !c.is_control() => { if l.pin.len() < 32 { l.pin.push(c); } l.err = false; }
+            Key::Backspace => { l.pin.pop(); }
+            Key::Escape => { l.pin.clear(); l.msg.clear(); l.err = false; }
+            Key::Enter => { if !l.pin.is_empty() { l.pending = true; l.shown = false; } }
+            Key::Left | Key::Right => {
+                let n = l.people.len().max(1);
+                l.sel = if k == Key::Left { (l.sel + n - 1) % n } else { (l.sel + 1) % n };
+                l.pin.clear(); l.msg.clear(); l.err = false;
+                let who = l.people.get(l.sel).map(|x| x.name.clone()).unwrap_or_default();
+                self.trace.push(format!("lock: user {}", who));
+            }
+            _ => return Redraw::None,
+        }
+        Redraw::Full
     }
 
     fn run_command(&mut self, p: &mut dyn Provider) {
@@ -384,6 +520,18 @@ impl Desktop {
     // ------------------------------------------------------------ events
 
     pub fn handle(&mut self, ev: Event, p: &mut dyn Provider) -> Redraw {
+        self.last_input = self.now;
+        if self.locked.is_some() {
+            return match ev {
+                Event::Pointer { x, y } => { self.cursor = (x.clamp(0, self.w as i32 - 1), y.clamp(0, self.h as i32 - 1)); Redraw::Cursor }
+                Event::Button(down) => {
+                    if down == self.button { return Redraw::None; }
+                    self.button = down;
+                    if down { self.lock_press(p) } else { Redraw::None }
+                }
+                Event::Key(k) => self.lock_key(k),
+            };
+        }
         match ev {
             Event::Pointer { x, y } => {
                 self.cursor = (x.clamp(0, self.w as i32 - 1), y.clamp(0, self.h as i32 - 1));
@@ -449,8 +597,10 @@ impl Desktop {
             }
             if !inside(chrome::bar_find_pill(wf)) { self.set_find(false, p); return Redraw::Full; }
         }
+        if self.toast.is_some() && inside(lock::toast_rect(wf)) { self.toast = None; return Redraw::Full; }
         // Bar.
         if y < BAR_INSET + BAR_H + 2.0 {
+            if inside(chrome::bar_avatar(wf)) { self.lock("bar", p); return Redraw::Full; }
             if inside(chrome::bar_find_pill(wf)) { let o = !self.find_open; self.set_find(o, p); return Redraw::Full; }
             if inside(chrome::bar_mark(wf)) { self.ensure_open(App::Settings, p); return Redraw::Full; }
             return Redraw::None;
@@ -493,30 +643,39 @@ impl Desktop {
                     self.navigate(&up, p);
                     return Redraw::Full;
                 }
+                if app == App::Files {
+                    let spans = apps::crumb_spans(&mut self.fonts, &self.files.path, &self.home);
+                    let last = spans.len().saturating_sub(1);
+                    if let Some((_, _, path)) = spans.iter().enumerate().find(|(i, (a, b, _))| *i < last && lx >= *a - 4.0 && lx < *b + 4.0).map(|(_, s)| s.clone()) {
+                        self.navigate(&path, p);
+                        return Redraw::Full;
+                    }
+                }
                 self.drag = Some((app, lx, ly));
                 self.trace.push(format!("wm: drag {}", app.name()));
                 return Redraw::Full;
             }
-            if app == App::Files { self.files_click(lx, ly, r.w, p); }
+            if app == App::Files { self.files_click(lx, ly, r.w, r.h, p); }
             return Redraw::Full;
         }
         Redraw::None
     }
 
-    fn files_click(&mut self, lx: f32, ly: f32, w: f32, p: &mut dyn Provider) {
+    fn files_click(&mut self, lx: f32, ly: f32, w: f32, h: f32, p: &mut dyn Provider) {
         if lx < RAIL_W {
+            let (sx, sy, sw, sh) = apps::RAIL_SEARCH;
+            if lx >= sx && ly >= sy && lx < sx + sw && ly < sy + sh { self.set_find(true, p); self.under_dirty = true; return; }
             for (path, ry) in apps::rail_rows() {
                 if ly >= ry && ly < ry + 30.0 { let t = apps::expand(path, &self.home); self.navigate(&t, p); return; }
             }
             return;
         }
-        for i in 0..self.files.items.len() {
-            let (tx, ty) = apps::tile_origin(i, w);
-            if lx >= tx + 4.0 && lx < tx + apps::TILE_W - 4.0 && ly >= ty && ly < ty + apps::TILE_H - 8.0 {
-                if self.files.sel == Some(i) { self.open_item(i, p); }
-                else { self.files.sel = Some(i); self.trace.push(format!("files: select {}", self.files.items[i].name)); self.mark(App::Files); }
-                return;
-            }
+        let g = apps::files_layout(&self.files.items, w, h);
+        if let Some(sl) = g.slots.iter().find(|s| s.contains(lx, ly)) {
+            let i = sl.item;
+            if self.files.sel == Some(i) { self.open_item(i, p); }
+            else { self.files.sel = Some(i); self.trace.push(format!("files: select {}", self.files.items[i].name)); self.mark(App::Files); }
+            return;
         }
         if self.files.sel.take().is_some() { self.mark(App::Files); }
     }
@@ -537,6 +696,7 @@ impl Desktop {
     }
 
     fn key(&mut self, k: Key, p: &mut dyn Provider) -> Redraw {
+        if k == Key::Lock { self.lock("Super+L", p); return Redraw::Full; }
         if k == Key::ToggleFind { let o = !self.find_open; self.set_find(o, p); return Redraw::Full; }
         if self.find_open {
             match k {
@@ -572,20 +732,22 @@ impl Desktop {
                 Redraw::Full
             }
             Some(App::Files) => {
-                let n = self.files.items.len();
-                let cols = (((self.wins.last().map(|w| w.r.w).unwrap_or(770.0) - RAIL_W - 40.0) / apps::TILE_W) as usize).max(1);
-                let cur = self.files.sel;
-                let next = match (k, cur) {
+                let r = self.wins.last().map(|w| w.r).unwrap_or(Rect::new(0.0, 0.0, 770.0, 486.0));
+                let g = apps::files_layout(&self.files.items, r.w, r.h);
+                let n = g.slots.len();
+                let pos = self.files.sel.and_then(|i| g.slots.iter().position(|s| s.item == i));
+                let cols = g.cols;
+                let next = match (k, pos) {
                     (Key::Right | Key::Down | Key::Left | Key::Up, None) if n > 0 => Some(0),
                     (Key::Right, Some(i)) => Some((i + 1).min(n.saturating_sub(1))),
                     (Key::Left, Some(i)) => Some(i.saturating_sub(1)),
-                    (Key::Down, Some(i)) => Some(if i + cols < n { i + cols } else { i }),
-                    (Key::Up, Some(i)) => Some(if i >= cols { i - cols } else { i }),
-                    (Key::Enter, Some(i)) => { self.open_item(i, p); return Redraw::Full; }
+                    (Key::Down, Some(i)) => Some(if i < g.cards { if i + cols < g.cards { i + cols } else if g.cards < n { g.cards } else { i } } else { (i + 1).min(n - 1) }),
+                    (Key::Up, Some(i)) => Some(if i < g.cards { if i >= cols { i - cols } else { i } } else if i == g.cards && g.cards > 0 { ((g.cards - 1) / cols) * cols } else { i.saturating_sub(1) }),
+                    (Key::Enter, Some(i)) => { let it = g.slots[i].item; self.open_item(it, p); return Redraw::Full; }
                     (Key::Backspace, _) => { let up = aurafs_parent(&self.files.path); self.navigate(&up, p); return Redraw::Full; }
                     _ => return Redraw::None,
                 };
-                self.files.sel = next;
+                self.files.sel = next.map(|i| g.slots[i].item);
                 self.mark(App::Files);
                 Redraw::Full
             }
@@ -606,12 +768,13 @@ impl Desktop {
 
     pub fn status(&self) -> String {
         let wins: Vec<&str> = self.wins.iter().filter(|w| !w.min).map(|w| w.app.name()).collect();
-        format!("find={} query=\"{}\" sel={} focus={} wins={} user={} cursor={},{}",
+        format!("find={} query=\"{}\" sel={} focus={} wins={} user={} cursor={},{} locked={} theme={}",
             self.find_open, self.query, self.sel, self.focused().map(|a| a.name()).unwrap_or("-"),
-            wins.join(","), self.user, self.cursor.0, self.cursor.1)
+            wins.join(","), self.user, self.cursor.0, self.cursor.1, self.locked.is_some(), if self.dark { "dark" } else { "light" })
     }
 
     fn render_body(&mut self, i: usize) {
+        let pal = if self.dark { DARK } else { LIGHT };
         let Desktop { wins, fonts, term, files, notes, settings, user, admin, home, accent, .. } = self;
         let win = &mut wins[i];
         let (bw, bh) = (win.r.w as usize, win.r.h as usize);
@@ -622,9 +785,9 @@ impl Desktop {
         let cv = win.body.as_mut().unwrap();
         match win.app {
             App::Terminal => apps::terminal(cv, fonts, term, user, *accent),
-            App::Files => apps::files(cv, fonts, files, user, *admin, home, *accent),
-            App::Notes => apps::notes(cv, fonts, notes, user, *accent),
-            App::Settings => apps::settings(cv, fonts, settings, *accent),
+            App::Files => apps::files(cv, fonts, files, user, *admin, home, *accent, &pal),
+            App::Notes => apps::notes(cv, fonts, notes, user, *accent, &pal),
+            App::Settings => apps::settings(cv, fonts, settings, *accent, &pal),
         }
         win.dirty = false;
     }
@@ -671,6 +834,15 @@ impl Desktop {
 
     /// Full frame into `back` (pointer included).
     pub fn render(&mut self) -> &Canvas {
+        if let Some(l) = self.locked.as_mut() {
+            if l.pending { l.shown = true; }
+            if self.lock_bg.is_none() { self.lock_bg = Some(lock::backdrop(&self.wall)); }
+            lock::render(&mut self.back, &mut self.fonts, self.lock_bg.as_ref().unwrap(), self.locked.as_ref().unwrap(), &self.clock, self.accent);
+            if let Some(t) = &self.toast { lock::toast(&mut self.back, &mut self.fonts, t, self.accent); }
+            self.saved_at = None;
+            self.draw_cursor();
+            return &self.back;
+        }
         if self.under_dirty { self.compose_under(); }
         self.back.blit_from(&self.under);
         if self.find_open {
@@ -685,6 +857,7 @@ impl Desktop {
             let v = FindView { query: &self.query, sel: self.sel, hits: &self.hits, user: &self.user, admin: self.admin, accent: self.accent };
             chrome::find_panel(&mut self.back, &mut self.fonts, &v, self.backdrop.as_ref().unwrap(), wf);
         }
+        if let Some(t) = &self.toast { lock::toast(&mut self.back, &mut self.fonts, t, self.accent); }
         self.saved_at = None;
         self.draw_cursor();
         &self.back

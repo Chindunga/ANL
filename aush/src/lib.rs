@@ -17,7 +17,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use aurafs::{normalize, AuraFs, BlockDevice, Cred, FsError, NodeKind, Sphere};
-use aurora_gfx::provider::{style, Effect, Found, Item, Provider, Run};
+use aurora_gfx::provider::{style, Effect, Found, Item, Person, Power, Provider, Run};
 use calls::*;
 use udsp::{Index, Kind, User, Visibility};
 use users::{format_users, parse_users, Account};
@@ -496,6 +496,16 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 out.push(format!("{}locked: file keys erased from memory; `unlock <pin>` to open them again", style::OK));
                 r.effects.push(Effect::UserChanged);
             }
+            AWAY => {
+                out.push(format!("{}screen locked; your files stay unlocked until you sign out or `lock`", style::OK));
+                r.effects.push(Effect::Lock);
+            }
+            THEME => match a.first().copied() {
+                None => out.push(String::from("usage: theme light|dark")),
+                Some("light") => { out.push(format!("{}appearance: light", style::OK)); r.effects.push(Effect::Theme(false)); }
+                Some("dark") => { out.push(format!("{}appearance: dark", style::OK)); r.effects.push(Effect::Theme(true)); }
+                Some(_) => out.push(err(name, "use light or dark")),
+            },
             VAULT => {
                 let st = self.fs.crypto_stats();
                 let c = users::cost();
@@ -691,7 +701,13 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 let prog = path.rsplit('/').next().unwrap_or("?").to_string();
                 match self.host.spawn(&prog, &image, self.me.uid, &self.me.name) {
                     Ok(pid) => out.push(format!("{}started {} as pid {} ({} bytes, user mode, private address space)", style::OK, prog, pid, image.len())),
-                    Err(e) => out.push(err(name, e)),
+                    Err(e) => {
+                        if e.contains("refused") {
+                            r.effects.push(Effect::Notify(String::from("Untrusted program blocked"),
+                                format!("{} is not signed by the AuroraOS build key", prog), true));
+                        }
+                        r.lines.push(err(name, e));
+                    }
                 }
             }
             TASKS => {
@@ -801,8 +817,37 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
         let c = self.cred();
         let p = self.abs(path);
         self.fs.list(&c, &p).map_err(|e| e.as_str().to_string()).map(|v| v.into_iter().map(|l| Item {
-            name: l.name, folder: l.kind == NodeKind::Dir, public: l.sphere == Sphere::Public,
+            folder: l.kind == NodeKind::Dir, public: l.sphere == Sphere::Public,
+            encrypted: l.sphere == Sphere::Private && l.kind != NodeKind::Dir, system: l.sphere == Sphere::System,
+            size: l.size, name: l.name,
         }).collect())
+    }
+
+    fn accounts(&self) -> Vec<Person> {
+        // Standard users first (in uid order), the admin last, as on the sign-in screen.
+        let mut v: Vec<&Account> = self.accounts.iter().filter(|a| a.uid != aurafs::SYSTEM_UID).collect();
+        v.sort_by_key(|a| (a.admin, a.uid));
+        v.into_iter().map(|a| Person { name: a.name.clone(), admin: a.admin }).collect()
+    }
+
+    fn sign_in(&mut self, user: &str, pin: &str) -> Result<(), String> {
+        let Some(acc) = self.accounts.iter().find(|a| a.name == user).cloned() else { return Err(String::from("no such account")) };
+        let notes = self.sign_in(acc.uid, pin)?;
+        for n in notes { self.host.trace(&format!("lock: {}", n)); }
+        self.me = self.accounts.iter().find(|a| a.uid == acc.uid).cloned().unwrap_or(acc);
+        self.cwd = self.me.home.clone();
+        self.index_dirty = true;
+        Ok(())
+    }
+
+    fn power(&mut self, a: Power) -> Result<(), String> {
+        let _ = self.fs.sync();
+        match a {
+            // Sleep from the sign-in screen: the RTC alarm wakes the machine after an hour at most.
+            Power::Sleep => self.host.sleep(3600).map(|_| ()),
+            Power::Restart => { self.host.reboot(); Ok(()) }
+            Power::ShutDown => { self.host.power_off(); Ok(()) }
+        }
     }
 
     fn read_text(&mut self, path: &str) -> Result<String, String> {

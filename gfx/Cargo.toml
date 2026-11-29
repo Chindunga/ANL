@@ -1,6 +1,6 @@
 [package]
 name = "aurora-gfx"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 description = "Aurora design language: software renderer, text, icons and desktop compositor"
 

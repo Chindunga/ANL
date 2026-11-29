@@ -12,7 +12,7 @@ impl Host for Sim {
     fn clock_text(&self) -> String { "Sunday 29 November 2026, 08:30 (UTC+2)".into() }
     fn mem(&self) -> MemInfo { MemInfo { heap_used: 31 << 20, heap_total: 64 << 20, phys: 953 << 20 } }
     fn sys(&self) -> Vec<(String, String)> {
-        vec![("Kernel".into(), "AuroraOS 0.3.0 \"Corona\" (host preview)".into()), ("Display".into(), "1280x800".into())]
+        vec![("Kernel".into(), "AuroraOS 0.9.0 \"Lumen\" (host preview)".into()), ("Display".into(), "1280x800".into())]
     }
     fn boot_log(&self) -> Vec<String> { vec!["[ ok ] host preview".into()] }
 }
@@ -35,9 +35,11 @@ fn main() {
     let mut fs = AuraFs::format(RamDisk::new(8192), "Aurora Disk", 1, 0xA0A0).unwrap();
     seed::populate(&mut fs).unwrap();
     let mut s = Session::new(fs, Sim(Instant::now()), "alice");
-    let log = vec!["AuroraOS 0.3.0 \"Corona\" (host preview)".to_string(), "[ ok ] AuraFS mounted".to_string()];
+    let log = vec!["AuroraOS 0.9.0 \"Lumen\" (host preview)".to_string(), "[ ok ] AuraFS mounted".to_string()];
     let mut d = Desktop::new(1280, 800, fonts, &mut s, log, "Sun 29 Nov  08:30".into());
     std::fs::create_dir_all("target/preview").unwrap();
+    let only = std::env::args().nth(1).unwrap_or_default();
+    if only == "lumen" { lumen(&mut d, &mut s); return; }
     let t = Instant::now();
     d.render();
     println!("first frame {:?}", t.elapsed());
@@ -101,4 +103,38 @@ fn main() {
     let t = Instant::now();
     for i in 0..20 { d.handle(Event::Pointer { x: 300 + i * 3, y: 300 }, &mut s); d.update_cursor(); }
     println!("20 cursor moves {:?}", t.elapsed());
+}
+
+/// 0.9 scenes: sign-in screen, Files (light and dark), toast.
+fn lumen(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
+    let key = |d: &mut Desktop, s: &mut Session<RamDisk, Sim>, k: Key| { d.handle(Event::Key(k), s); };
+    let typ = |d: &mut Desktop, s: &mut Session<RamDisk, Sim>, t: &str| { for c in t.chars() { d.handle(Event::Key(Key::Char(c)), s); } };
+    let flush = |d: &mut Desktop| { for l in d.trace.drain(..) { println!("  {l}"); } };
+    let start = Instant::now();
+    let now = |st: &Instant| st.elapsed().as_millis() as u64;
+    d.lock("boot", s);
+    let t = Instant::now(); d.render(); println!("lock frame {:?}", t.elapsed());
+    save(&d.back, "lock");
+    typ(d, s, "99");
+    d.render(); save(&d.back, "lock-typing");
+    key(d, s, Key::Enter); d.render(); d.tick(now(&start), s); d.render(); save(&d.back, "lock-wrong");
+    flush(d);
+    typ(d, s, "1111"); key(d, s, Key::Enter); d.render(); save(&d.back, "lock-checking");
+    d.tick(now(&start), s); d.render(); save(&d.back, "signed-in");
+    flush(d);
+    // Files home, light.
+    let r = d.wins.iter().find(|w| w.app == aurora_gfx::App::Files).unwrap().r;
+    d.handle(Event::Pointer { x: (r.x + 300.0) as i32, y: (r.y + 150.0) as i32 }, s);
+    d.handle(Event::Button(true), s); d.handle(Event::Button(false), s);
+    d.render(); save(&d.back, "files-light");
+    flush(d);
+    d.set_theme(true); d.render(); save(&d.back, "files-dark");
+    d.set_theme(false);
+    d.navigate("/public", s); d.render(); save(&d.back, "files-public");
+    d.navigate("/home", s); d.render(); save(&d.back, "files-home");
+    d.navigate("/bin", s); d.render(); save(&d.back, "files-bin");
+    d.notify("Untrusted program blocked", "evil is not signed by the AuroraOS build key", true);
+    d.render(); save(&d.back, "toast");
+    d.set_theme(true); d.navigate("/home/alice/Documents", s); d.render(); save(&d.back, "files-dark-docs");
+    flush(d);
 }

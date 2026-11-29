@@ -294,7 +294,7 @@ impl Net {
                         else if method != "GET" && method != "HEAD" { (405, "text/plain; charset=utf-8", b"only GET and HEAD\n".to_vec()) }
                         else { fetch(path) };
                     let reason = match status { 200 => "OK", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 431 => "Request Header Fields Too Large", _ => "Error" };
-                    c.out = format!("HTTP/1.0 {} {}\r\nServer: AuroraOS/0.8 (smoltcp)\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", status, reason, ctype, body.len()).into_bytes();
+                    c.out = format!("HTTP/1.0 {} {}\r\nServer: AuroraOS/0.9 (smoltcp)\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", status, reason, ctype, body.len()).into_bytes();
                     if method != "HEAD" { c.out.extend_from_slice(&body); }
                     srv.hits += 1;
                     srv.log.push(format!("http: {} {} {} -> {} ({} bytes)", c.peer, method, path, status, body.len()));

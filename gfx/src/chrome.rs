@@ -121,6 +121,11 @@ pub fn bar_find_pill(w: f32) -> (f32, f32, f32, f32) {
     let right = BAR_INSET + (w - 2.0 * BAR_INSET) - 14.0 - 36.0 - 36.0 - 30.0;
     (right - 74.0, BAR_INSET + BAR_H * 0.5 - 11.0, 74.0, 22.0)
 }
+/// The account avatar at the right end of the bar (click to lock the screen).
+pub fn bar_avatar(w: f32) -> (f32, f32, f32, f32) {
+    let rx = BAR_INSET + (w - 2.0 * BAR_INSET) - 14.0;
+    (rx - 22.0, BAR_INSET, 24.0, BAR_H)
+}
 pub fn bar_mark(_w: f32) -> (f32, f32, f32, f32) { (BAR_INSET, BAR_INSET, 32.0, BAR_H) }
 
 pub fn bar(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32) {

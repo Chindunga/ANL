@@ -6,7 +6,18 @@ use alloc::vec::Vec;
 use udsp::{Kind, Visibility};
 
 #[derive(Clone, Debug)]
-pub struct Item { pub name: String, pub folder: bool, pub public: bool }
+pub struct Item {
+    pub name: String, pub folder: bool, pub public: bool,
+    /// Plaintext size in bytes (files) and whether it is encrypted at rest.
+    pub size: u64, pub encrypted: bool, pub system: bool,
+}
+
+/// An account offered on the sign-in screen.
+#[derive(Clone, Debug)]
+pub struct Person { pub name: String, pub admin: bool }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Power { Sleep, Restart, ShutDown }
 
 #[derive(Clone, Debug)]
 pub struct Found { pub name: String, pub path: String, pub kind: Kind, pub vis: Visibility }
@@ -21,6 +32,12 @@ pub enum Effect {
     Clear,
     Windows,
     UserChanged,
+    /// Show the sign-in screen.
+    Lock,
+    /// A toast: (title, body, warning?).
+    Notify(String, String, bool),
+    /// Appearance: true = dark.
+    Theme(bool),
 }
 
 #[derive(Default)]
@@ -44,6 +61,12 @@ pub trait Provider {
     fn about(&mut self) -> Vec<(String, String)>;
     /// Command names starting with `prefix` (Tab completion).
     fn complete(&self, prefix: &str) -> Vec<String>;
+    /// Accounts for the sign-in screen.
+    fn accounts(&self) -> Vec<Person> { Vec::new() }
+    /// Checks a PIN and makes `user` the session user (unlocking their files).
+    fn sign_in(&mut self, _user: &str, _pin: &str) -> Result<(), String> { Err(String::from("sign-in is not available")) }
+    /// Sleep, restart or shut down from the sign-in screen.
+    fn power(&mut self, _a: Power) -> Result<(), String> { Err(String::from("not available here")) }
 }
 
 /// Terminal line styles, encoded as a leading control character so plain

@@ -40,7 +40,7 @@ use uefi::proto::console::gop::{GraphicsOutput, PixelFormat};
 const HEAP_MIB: usize = 128;
 /// Local time offset from the RTC's UTC (Africa/Harare, UTC+2).
 const TZ_OFFSET_MIN: i64 = 120;
-const VERSION: &str = "AuroraOS 0.8.0 \"Vega\"";
+const VERSION: &str = "AuroraOS 0.9.0 \"Lumen\"";
 
 static FONT_REGULAR: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular-sub.ttf");
 static FONT_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/Inter-SemiBold-sub.ttf");
@@ -166,7 +166,7 @@ pub(crate) type Sess = Session<Disk, Kernel>;
 /// The desktop's view of the shell. Commands typed in Terminal go to the
 /// user-mode Aura Shell process (`/bin/aush`); everything else the desktop
 /// needs (Files, Find, Settings) is answered by the kernel session.
-struct Console { s: Sess, queue: VecDeque<String>, shell: u32 }
+struct Console { s: Sess, queue: VecDeque<String>, shell: u32, fresh_cwd: bool }
 
 impl Provider for Console {
     fn user_name(&self) -> String { self.s.user_name() }
@@ -193,6 +193,17 @@ impl Provider for Console {
     fn sphere_note(&mut self, p: &str) -> String { self.s.sphere_note(p) }
     fn about(&mut self) -> Vec<(String, String)> { self.s.about() }
     fn complete(&self, pre: &str) -> Vec<String> { self.s.complete(pre) }
+    fn accounts(&self) -> Vec<aurora_gfx::provider::Person> { self.s.accounts() }
+    fn sign_in(&mut self, user: &str, pin: &str) -> Result<(), String> {
+        let before = self.s.me.uid;
+        Provider::sign_in(&mut self.s, user, pin)?;
+        let (uid, name) = (self.s.me.uid, self.s.me.name.clone());
+        if self.shell != u32::MAX { proc::set_user(self.shell, uid, &name); }
+        // The shell's next call starts in the new user's home.
+        if uid != before { self.fresh_cwd = true; }
+        Ok(())
+    }
+    fn power(&mut self, a: aurora_gfx::provider::Power) -> Result<(), String> { Provider::power(&mut self.s, a) }
 }
 
 fn start_shell(con: &mut Console) -> Option<u32> {
@@ -220,7 +231,8 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
     let is_shell = req.pid == con.shell;
     let saved = (con.s.me.clone(), con.s.cwd.clone());
     con.s.me = acc;
-    if !cwd.is_empty() { con.s.cwd = cwd; }
+    if is_shell && con.fresh_cwd { con.fresh_cwd = false; con.s.cwd = con.s.me.home.clone(); }
+    else if !cwd.is_empty() { con.s.cwd = cwd; }
     let r = if id == 0xFF { Run::default() } else { con.s.call(id, &args) };
     let mut body = format!("{}\n{}\n{}\n{}\0", con.s.cwd, con.s.me.name, con.s.me.home, if con.s.me.admin { 1 } else { 0 });
     for l in &r.lines { body.push_str(l); body.push('\n'); }
@@ -533,15 +545,17 @@ fn efi_main() -> Status {
     // 6. Session + desktop.
     let host = Kernel { phys: usable, cpu: hw::cpu_brand(), display: format!("{}x{} UEFI GOP", fb.w, fb.h), disk, hw };
     let session = Session::new(fs, host, "alice");
-    let mut session = Console { s: session, queue: VecDeque::new(), shell: u32::MAX };
+    let mut session = Console { s: session, queue: VecDeque::new(), shell: u32::MAX, fresh_cwd: false };
     match start_shell(&mut session) {
         Some(pid) => klog!("[ ok ] Aura Shell ready in user mode (/bin/aush pid {}, ring 3), session alice  -  type `calls` in Terminal", pid),
         None => klog!("[warn] Aura Shell running in the kernel (user-mode shell failed to start)"),
     }
-    klog!("[ ok ] Desktop ready  -  Super+Space opens Find");
+    klog!("[ ok ] Desktop ready  -  Super+Space opens Find, Super+L locks the screen (also after 5 min idle)");
     let fonts = Fonts::new(FONT_REGULAR, FONT_SEMIBOLD, FONT_MONO);
     let term = LOG.lock().clone();
     let mut desktop = Desktop::new(fb.w, fb.h, fonts, &mut session, term, now.bar());
+    // Boot ends at the sign-in screen; the PIN unlocks that account's files.
+    desktop.lock("boot", &mut session);
     fb.present(desktop.render());
     serial::write_line("[ ok ] First frame presented");
     for l in desktop.trace.drain(..) { serial::write_line(&l); }
@@ -640,6 +654,8 @@ fn efi_main() -> Status {
             let fx = serve(&mut session, req);
             if shell { let r = desktop.shell_effects(fx, &mut session); bump(r, &mut redraw); }
         }
+        let r = desktop.tick(arch::idt::TICKS.load(Ordering::Relaxed) * 10, &mut session);
+        bump(r, &mut redraw);
         if let Some(pw) = power::due(&mut session.s) { power::sleep_now(&mut session.s, pw, &mut desktop, &fb); redraw = Redraw::Full; }
         let out = proc::collect();
         if !out.is_empty() {

@@ -1,4 +1,4 @@
-# AuroraOS 0.8.0 "Vega"
+# AuroraOS 0.9.0 "Lumen"
 
 A Rust operating system that boots on UEFI, takes over the machine and runs its
 own desktop. It has its own microkernel-style core with paging, a preemptive
@@ -9,7 +9,14 @@ AHCI SATA, NVMe, USB (xHCI, EHCI and UHCI controllers, hubs) and Intel e1000
 networking. It can sleep (ACPI S3, suspend to RAM) and wake on an RTC alarm,
 on request or on a daily schedule.
 
-0.8 brings security up to current practice: Private files are encrypted at
+0.9 "Lumen" adds a sign-in screen (blurred wallpaper, clock, account avatars,
+PIN pill, Sleep / Restart / Shut Down), Super+L and a 5-minute idle lock, a
+redesigned Files app (colour-coded layered folder cards, Quick Access, a
+breadcrumb, a Name / Kind / Access / Size table), corner notifications, and
+light and dark appearances. See [Sign-in and appearance](#sign-in-and-appearance)
+and [docs/DESIGN.md](docs/DESIGN.md).
+
+0.8 brought security up to current practice: Private files are encrypted at
 rest with XChaCha20-Poly1305 under per-account keys, PINs are stored with
 Argon2id, every user program (including the shell) must carry a valid Ed25519
 signature before the kernel loads it, randomness comes from a ChaCha20 DRBG
@@ -18,13 +25,13 @@ in smoltcp (TCP/IP and a small HTTP server for `/public`) and miniz_oxide +
 crc32fast for gzip. See [Security](#security).
 
 Verified on 2026-11-29 with rustc nightly 1.100, QEMU 10.2.1 and OVMF:
-`./scripts/qemu-test.sh` passes (six boots on a q35 machine with SATA, NVMe,
+`./scripts/qemu-test.sh` passes for 0.9.0 (six boots on a q35 machine with SATA, NVMe,
 xHCI/EHCI/UHCI USB with hubs, keyboard, mouse and sticks, e1000 and HD Audio
 attached; the fourth boot sleeps and wakes twice; the fifth checks the
 open-source components, including HTTP requests from the host; the sixth checks
 encryption at rest, Argon2id unlock, admin escrow, PIN lockout, signed and
 tampered programs, and NX/SMEP/SMAP), and
-`cargo test -p aurora-crypto -p aurafs -p aush -p udsp` passes (42 tests,
+`cargo test -p aurora-crypto -p aurafs -p aush -p udsp` passes (45 tests,
 including an Argon2id known-answer test against the argon2-cffi reference).
 
 ## Open-source components
@@ -123,6 +130,21 @@ administrator). The desktop opens as alice with her files locked: type
 - Terminal: Tab completes call names, Up/Down recalls history, PageUp/PageDown
   scrolls.
 
+## Sign-in and appearance
+- The desktop starts on the sign-in screen. Pick an account with the mouse or
+  Left/Right, type the PIN, press Enter (or the arrow). Signing in switches the
+  session and the user-mode shell to that account (shell starts in its home)
+  and unlocks its encrypted files. A wrong PIN shows an error and counts
+  toward the 0.8 lockout.
+- Super+L, clicking your avatar in the bar, `away` (alias `xlock`), waking from
+  sleep, and 5 minutes without input all return to the sign-in screen.
+- Sleep, Restart and Shut Down are available on the sign-in screen without
+  signing in, as on most desktops (anyone at the machine can pull the plug).
+- `theme dark` / `theme light` (alias `appearance`) switch Files, Notes and
+  Settings between the two palettes.
+- Notifications appear as toasts under the bar on the right for 6 s (sign-in,
+  blocked untrusted programs); click to dismiss.
+
 ## Aura Shell call list
 Every system command has a fixed call number. You can type the name, the
 classic alias, or the number itself (`0x44` is the same as `disk`). Names are
@@ -157,6 +179,7 @@ held in a sorted table and resolved by binary search; dispatch is a single
 | `0x35` | `unlock` | `login` | `<pin>` | unlock your encrypted files |
 | `0x36` | `lock` | - | - | erase all file keys from memory |
 | `0x37` | `vault` | `fscrypt` | - | encryption status: cipher, KDF, counts, escrow key |
+| `0x38` | `away` | `xlock` | - | lock the screen (sign in to return) |
 | `0x40` | `sys` | `uname` | - | kernel, CPU, display and disk |
 | `0x41` | `mem` | `free` | - | memory in use and available |
 | `0x42` | `up` | `uptime` | - | time since boot |
@@ -170,6 +193,7 @@ held in a sorted table and resolved by binary search; dispatch is a single
 | `0x50` | `open` | `xdg-open` | `<app\|path>` | open an app, folder or document |
 | `0x51` | `shut` | `xkill` | `<app>` | close an app window |
 | `0x52` | `wins` | `wmctrl` | - | list open windows |
+| `0x53` | `theme [light\|dark]` | `appearance` | - | switch the light or dark appearance |
 | `0x60` | `run` | `exec` | `<program>` | start a user-mode program from /bin |
 | `0x61` | `tasks` | `ps` | - | running processes |
 | `0x62` | `end` | `kill` | `<pid>` | stop a process you own |
@@ -248,6 +272,13 @@ interrupt-driven I/O (drivers are polled).
   users' files are not even visible by name.
 
 ## Honest status
+- 0.9 sign-in screen, Super+L, account switching, lock-screen Sleep and Shut
+  Down, toasts and both themes are exercised in QEMU by `qemu-test.py`; the
+  5-minute idle lock is only covered by code review, not by an automated
+  run. Restart from the sign-in screen is not automated either.
+- The sign-in screen is a desktop lock, not a separate login process: the
+  kernel, the shell process and other users' running programs keep running
+  behind it.
 - Verified in QEMU (q35, OVMF, no KVM): everything in the hardware table marked
   verified; user programs in ring 3 with private address spaces; preemption
   between two compute-bound programs and a sleeping one; a crashing program

@@ -33,7 +33,7 @@ pub fn populate<D: BlockDevice>(fs: &mut AuraFs<D>) -> Result<()> {
     }
     let files: &[(&str, u32, Sphere, &str)] = &[
         ("/etc/hostname", 0, System, "aurora\n"),
-        ("/etc/os-release", 0, System, "NAME=AuroraOS\nVERSION=0.8.0 (Vega)\nID=aurora\nFS=aurafs\n"),
+        ("/etc/os-release", 0, System, "NAME=AuroraOS\nVERSION=0.9.0 (Lumen)\nID=aurora\nFS=aurafs\n"),
         ("/etc/motd", 0, System, "Welcome to AuroraOS. Type `calls` to list every command.\n"),
         ("/home/alice/notes.md", A, Private, "# Notes\n\n- Ship AuraFS persistence test\n- Window manager: drag, focus, close\n- Shell: numbered call list\n\nRemember: Public files are readable by everyone; your home is yours alone.\n"),
         ("/home/alice/todo.txt", A, Private, "1. review Q3 report draft\n2. share roadmap with the team\n3. back up Pictures\n"),

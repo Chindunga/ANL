@@ -61,6 +61,7 @@ pub const BECOME: u8 = 0x32;
 pub const UNLOCK: u8 = 0x35;
 pub const LOCK: u8 = 0x36;
 pub const VAULT: u8 = 0x37;
+pub const AWAY: u8 = 0x38;
 pub const TRUST: u8 = 0x64;
 pub const RANDOM: u8 = 0x83;
 pub const ENROL: u8 = 0x33;
@@ -78,6 +79,7 @@ pub const SAY: u8 = 0x49;
 pub const OPEN: u8 = 0x50;
 pub const SHUT: u8 = 0x51;
 pub const WINS: u8 = 0x52;
+pub const THEME: u8 = 0x53;
 pub const RUN: u8 = 0x60;
 pub const TASKS: u8 = 0x61;
 pub const END: u8 = 0x62;
@@ -96,6 +98,7 @@ pub const SUM: u8 = 0x82;
 /// Sorted by `name` (checked by tests) for binary search.
 pub const CALLS: &[CallDef] = &[
     CallDef { id: ADD,     name: "add",     args: "<file> <text>",   about: "append a line of text to a file",         alias: "" },
+    CallDef { id: AWAY,    name: "away",    args: "",                about: "lock the screen (sign in to return)",     alias: "xlock" },
     CallDef { id: BECOME,  name: "become",  args: "<user> <pin>",    about: "switch to another account",               alias: "su" },
     CallDef { id: CALLS_,  name: "calls",   args: "[command]",       about: "list every call, or explain one",         alias: "help" },
     CallDef { id: CHECK,   name: "check",   args: "",                about: "verify the volume and its journal",       alias: "fsck" },
@@ -140,6 +143,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: SYNC,    name: "sync",    args: "",                about: "flush the volume to disk",                alias: "" },
     CallDef { id: SYS,     name: "sys",     args: "",                about: "kernel, CPU, display and disk",           alias: "uname" },
     CallDef { id: TASKS,   name: "tasks",   args: "",                about: "running processes",                       alias: "ps" },
+    CallDef { id: THEME,   name: "theme",   args: "[light|dark]",    about: "window appearance, light or dark",        alias: "appearance" },
     CallDef { id: TIME,    name: "time",    args: "",                about: "local date and time",                     alias: "date" },
     CallDef { id: TREE,    name: "tree",    args: "[folder]",        about: "folder tree",                             alias: "" },
     CallDef { id: TRUST,   name: "trust",   args: "[program]",       about: "check Ed25519 program signatures",        alias: "codesign" },
@@ -154,12 +158,12 @@ pub const CALLS: &[CallDef] = &[
 
 /// Sorted alias table: (alias, call number).
 pub const ALIASES: &[(&str, u8)] = &[
-    ("cat", READ), ("cd", GO), ("clear", WIPE), ("codesign", TRUST), ("cp", DUP), ("date", TIME), ("df", DISK), ("dmesg", LOG),
+    ("appearance", THEME), ("cat", READ), ("cd", GO), ("clear", WIPE), ("codesign", TRUST), ("cp", DUP), ("date", TIME), ("df", DISK), ("dmesg", LOG),
     ("echo", SAY), ("exec", RUN), ("find", SEEK), ("free", MEM), ("fsck", CHECK), ("fscrypt", VAULT), ("gunzip", UNPACK), ("gzip", PACK),
     ("help", CALLS_), ("ip", NET), ("kill", END), ("login", UNLOCK), ("ls", LOOK), ("lsblk", DRIVES), ("lscpu", CPU), ("lspci", DEVICES),
     ("lsusb", USB), ("mkdir", NEST), ("mv", MOVE), ("passwd", REPIN), ("poweroff", POWER), ("ps", TASKS), ("pwd", HERE), ("reboot", RESTART),
     ("rm", DROP), ("sha256sum", SUM), ("stat", INFO), ("su", BECOME), ("touch", NEW), ("uname", SYS), ("updatedb", INDEX), ("uptime", UP),
-    ("urandom", RANDOM), ("useradd", ENROL), ("users", PEOPLE), ("whoami", ME), ("wmctrl", WINS), ("xdg-open", OPEN), ("xkill", SHUT),
+    ("urandom", RANDOM), ("useradd", ENROL), ("users", PEOPLE), ("whoami", ME), ("wmctrl", WINS), ("xdg-open", OPEN), ("xkill", SHUT), ("xlock", AWAY),
 ];
 
 /// Resolves a typed command word to its call number.

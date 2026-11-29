@@ -283,7 +283,7 @@ impl Hw {
                 let port = args.get(2).and_then(|p| p.parse::<u16>().ok()).unwrap_or(80);
                 let path = args.get(3).copied().unwrap_or("/");
                 let ip = match n.resolve(host) { Ok(d) => d.addrs[0], Err(e) => return alloc::vec![format!("{}net get: {}", aurora_gfx::provider::style::ERR, e)] };
-                let req = format!("GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: AuroraOS/0.8\r\nConnection: close\r\n\r\n", path, host);
+                let req = format!("GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: AuroraOS/0.9\r\nConnection: close\r\n\r\n", path, host);
                 return match n.tcp_exchange(ip, port, req.as_bytes(), 5000) {
                     Ok((data, hs, total)) => {
                         let text = String::from_utf8_lossy(&data);
@@ -364,6 +364,7 @@ pub fn usb_key(usage: u8, mods: u8) -> Option<aurora_gfx::Key> {
     Some(match usage {
         0x28 | 0x58 => Key::Enter, 0x29 => Key::Escape, 0x2A => Key::Backspace, 0x2B => Key::Tab,
         0x2C if ctrl_or_super => Key::ToggleFind,
+        0x0F if mods & 0x88 != 0 => Key::Lock, // Super+L
         0x4F => Key::Right, 0x50 => Key::Left, 0x51 => Key::Down, 0x52 => Key::Up, 0x4B => Key::PageUp, 0x4E => Key::PageDown,
         u => { let (lo, hi) = xhci::usage_char(u)?; Key::Char(if shift { hi } else { lo }) }
     })

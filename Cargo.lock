@@ -38,14 +38,14 @@ dependencies = [
 
 [[package]]
 name = "aurafs"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "aurora-crypto",
 ]
 
 [[package]]
 name = "aurafs-tool"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "aurafs",
  "aurora-crypto",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "aurora-crypto"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "argon2",
  "chacha20",
@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "aurora-gfx"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "fontdue",
  "libm",
@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "aurora-kernel"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "aurafs",
  "aurora-crypto",
@@ -95,7 +95,7 @@ dependencies = [
 
 [[package]]
 name = "aurora-preview"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "aurafs",
  "aurora-gfx",
@@ -105,14 +105,14 @@ dependencies = [
 
 [[package]]
 name = "aurora-sign"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "aurora-crypto",
 ]
 
 [[package]]
 name = "aush"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "aurafs",
  "aurora-crypto",
@@ -750,7 +750,7 @@ dependencies = [
 
 [[package]]
 name = "udsp"
-version = "0.8.0"
+version = "0.9.0"
 
 [[package]]
 name = "uefi"

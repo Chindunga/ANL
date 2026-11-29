@@ -167,3 +167,38 @@ fn random_and_users_file_owner() {
     let st = s.fs.stat(&aurafs::Cred::KERNEL, "/etc/aura/users").unwrap();
     assert_eq!(st.owner, aurafs::SYSTEM_UID);
 }
+
+#[test]
+fn sign_in_screen_switches_user_and_unlocks() {
+    let mut s = session("alice");
+    let people = Provider::accounts(&s);
+    let names: Vec<&str> = people.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["alice", "bob", "admin"]);
+    assert!(people[2].admin);
+    assert!(Provider::sign_in(&mut s, "bob", "9999").unwrap_err().contains("wrong PIN"));
+    assert_eq!(s.me.name, "alice");
+    Provider::sign_in(&mut s, "bob", "2222").unwrap();
+    assert_eq!((s.me.name.as_str(), s.cwd.as_str()), ("bob", "/home/bob"));
+    assert!(text(&s.exec("read ~/diary.txt")).contains("Dear diary"));
+    assert!(text(&s.exec("read /home/alice/notes.md")).contains("access denied"));
+}
+
+#[test]
+fn away_and_theme_emit_effects() {
+    let mut s = session("alice");
+    assert!(s.exec("away").effects.contains(&Effect::Lock));
+    assert!(s.exec("xlock").effects.contains(&Effect::Lock));
+    assert!(s.exec("theme dark").effects.contains(&Effect::Theme(true)));
+    assert!(s.exec("appearance light").effects.contains(&Effect::Theme(false)));
+    assert!(text(&s.exec("theme blue")).contains("light or dark"));
+}
+
+#[test]
+fn listing_carries_size_and_access() {
+    let mut s = session("alice");
+    let items = Provider::list(&mut s, "~").unwrap();
+    let n = items.iter().find(|i| i.name == "notes.md").unwrap();
+    assert!(n.encrypted && !n.public && n.size > 0);
+    let p = Provider::list(&mut s, "/public").unwrap();
+    assert!(p.iter().all(|i| i.public && !i.encrypted));
+}

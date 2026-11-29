@@ -33,3 +33,19 @@ Aurora takes cues from three desktops and combines them into something of its ow
 - Notes: a path line, a sphere badge ("Private to alice", "Public", "System"), a hairline divider, then the text.
 - Resizing (0.4.0): the left, right and bottom edges have 6 px grips and the bottom corners 16 px grips; the header stays reserved for dragging. Windows keep a 380 x 260 minimum and stay inside the screen. The pointer does not change shape yet.
 - Hardware views (0.4.0): `devices`, `drives`, `usb`, `net` and `cpu` print aligned columns in the terminal: a bright heading, then two-space indented rows, with hints and the ACPI summary dimmed.
+
+## 0.9 "Lumen" additions
+
+Reference images supplied for this release (a knowledge-base app with 3D folder
+cards, a dashboard greeting, a macOS-style login, a security toast and a Files
+app in light and dark) were used as inspiration, not copied:
+
+| Idea | Aurora's take |
+|---|---|
+| Sign-in over the wallpaper | The wallpaper is blurred (radius 22) and dimmed toward Night; large 76 px clock with the long date below; avatars are coloured circles with initials, the selected one grows from 28 to 38 px with a ring; the PIN sits in a 280 px frosted pill with an arrow; Sleep / Restart / Shut Down are labelled glass circles along the bottom |
+| 3D folder cards | `folder_rich`: a back plate, two paper sheets peeking out, and a translucent front pocket (alpha 0.9) tinted per folder: Documents blue, Downloads green, Pictures rose, Projects violet, Public/Team amber, tmp grey |
+| Quick Access / Favorites | Files has a rail with a search pill (Ctrl Space keycap), places with counts or a lock, then a hero breadcrumb, folder cards in a grid (about 118 px wide, 128 px tall) and a file table with Name / Kind / Access / Size and access chips |
+| Corner notifications | 340 x 72 toasts under the bar on the right, 6 s, rose accent for warnings |
+| Light and dark | One `Pal` struct (ink, ink2, ink3, surface, surface2, rail, card, hairline, hover) with LIGHT and DARK values; Files, Notes and Settings draw from it |
+
+Type stays Inter (17 px section heads, 76 px hero clock) and JetBrains Mono.

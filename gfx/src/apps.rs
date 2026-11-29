@@ -1,6 +1,6 @@
 //! Window bodies for the built-in apps. Each renders into its own cached
 //! surface at the origin; the window manager composites the surfaces.
-use crate::canvas::{mix, rgb, Canvas, Color};
+use crate::canvas::{mix, Canvas, Color};
 use crate::chrome::controls;
 use crate::icons;
 use crate::provider::{style, Item};
@@ -134,6 +134,10 @@ pub struct FilesState {
     pub error: Option<String>,
     pub free: String,
     pub note: String,
+    /// Entries inside each folder item (None: a file, or not readable).
+    pub sub: Vec<Option<usize>>,
+    /// Entries in each sidebar place, in `rail_rows()` order.
+    pub rail_counts: Vec<Option<usize>>,
 }
 
 /// Sidebar rows: (label, path, icon kind). Paths starting with `~` are home-relative.
@@ -143,10 +147,14 @@ pub const RAIL_ITEMS: [(&str, &[(&str, &str, u8)]); 3] = [
     ("DEVICES", &[("Aurora Disk", "/", 3)]),
 ];
 
-/// (path, y, h) for every rail row in window-local coordinates.
+pub const RAIL_TOP: f32 = 98.0;
+/// Search pill in the sidebar (opens Find).
+pub const RAIL_SEARCH: (f32, f32, f32, f32) = (12.0, 54.0, RAIL_W - 24.0, 30.0);
+
+/// (path, y) for every rail row in window-local coordinates (rows are 30 high).
 pub fn rail_rows() -> Vec<(&'static str, f32)> {
     let mut out = Vec::new();
-    let mut ry = 66.0;
+    let mut ry = RAIL_TOP;
     for (_, items) in RAIL_ITEMS.iter() {
         ry += 20.0;
         for (_, p, _) in items.iter() { out.push((*p, ry)); ry += 32.0; }
@@ -155,13 +163,65 @@ pub fn rail_rows() -> Vec<(&'static str, f32)> {
     out
 }
 
-pub const TILE_W: f32 = 106.0;
-pub const TILE_H: f32 = 112.0;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Slot { pub item: usize, pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub card: bool }
 
-pub fn tile_origin(i: usize, w: f32) -> (f32, f32) {
-    let cols = (((w - RAIL_W - 40.0) / TILE_W) as usize).max(1);
-    let (c, r) = (i % cols, i / cols);
-    (RAIL_W + 22.0 + c as f32 * TILE_W, TITLE_H + 18.0 + r as f32 * TILE_H)
+impl Slot { pub fn contains(&self, x: f32, y: f32) -> bool { x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h } }
+
+/// Geometry of the Files body, shared by rendering, clicks and the keyboard.
+pub struct FilesGeo {
+    pub slots: Vec<Slot>,
+    pub cards: usize,
+    pub cols: usize,
+    pub folders_y: Option<f32>,
+    pub files_y: Option<f32>,
+    pub more_folders: usize,
+    pub more_files: usize,
+}
+
+pub const CARD_H: f32 = 128.0;
+pub const CARD_GAP: f32 = 12.0;
+pub const ROW_H: f32 = 32.0;
+
+pub fn files_layout(items: &[Item], w: f32, h: f32) -> FilesGeo {
+    let x0 = RAIL_W + 20.0;
+    let cw = w - RAIL_W - 40.0;
+    let foot = h - 34.0;
+    let folders: Vec<usize> = (0..items.len()).filter(|&i| items[i].folder).collect();
+    let files: Vec<usize> = (0..items.len()).filter(|&i| !items[i].folder).collect();
+    let cols = (((cw + CARD_GAP) / (118.0 + CARD_GAP)) as usize).max(1);
+    let card_w = (cw - (cols - 1) as f32 * CARD_GAP) / cols as f32;
+    let mut g = FilesGeo { slots: Vec::new(), cards: 0, cols, folders_y: None, files_y: None, more_folders: 0, more_files: 0 };
+    let mut y = TITLE_H + 16.0;
+    if !folders.is_empty() {
+        g.folders_y = Some(y);
+        y += 30.0;
+        let need_rows = (folders.len() + cols - 1) / cols;
+        // Leave room for at least three file rows when there are files.
+        let reserve = if files.is_empty() { 0.0 } else { 34.0 + 26.0 + 3.0f32.min(files.len() as f32) * ROW_H };
+        let mut rows = 0;
+        while rows < need_rows && y + (rows + 1) as f32 * (CARD_H + CARD_GAP) - CARD_GAP + reserve <= foot { rows += 1; }
+        let rows = rows.max(1);
+        let shown = (rows * cols).min(folders.len());
+        for (k, &i) in folders.iter().take(shown).enumerate() {
+            let (c, r) = (k % cols, k / cols);
+            g.slots.push(Slot { item: i, x: x0 + c as f32 * (card_w + CARD_GAP), y: y + r as f32 * (CARD_H + CARD_GAP), w: card_w, h: CARD_H, card: true });
+        }
+        g.cards = shown;
+        g.more_folders = folders.len() - shown;
+        y += rows as f32 * (CARD_H + CARD_GAP) + 4.0;
+    }
+    if !files.is_empty() {
+        g.files_y = Some(y);
+        y += 30.0 + 22.0;
+        let fit = (((foot - 6.0 - y) / ROW_H).max(0.0)) as usize;
+        let shown = if files.len() > fit { fit.saturating_sub(1) } else { files.len() };
+        for (k, &i) in files.iter().take(shown).enumerate() {
+            g.slots.push(Slot { item: i, x: x0, y: y + k as f32 * ROW_H, w: cw, h: ROW_H, card: false });
+        }
+        g.more_files = files.len() - shown;
+    }
+    g
 }
 
 pub fn expand(p: &str, home: &str) -> String {
@@ -169,107 +229,240 @@ pub fn expand(p: &str, home: &str) -> String {
     match p.strip_prefix("~/") { Some(r) => format!("{}/{}", home, r), None => p.to_string() }
 }
 
-pub fn files_title(path: &str, home: &str) -> String {
-    if path == home { return String::from("Home"); }
-    if path == "/" { return String::from("Aurora Disk"); }
-    let last = path.rsplit('/').next().unwrap_or(path);
-    let mut c = last.chars();
+fn cap(s: &str) -> String {
+    let mut c = s.chars();
     match c.next() { Some(f) => f.to_uppercase().chain(c).collect(), None => String::new() }
 }
 
-pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: bool, home: &str, acc: Color) {
+pub fn files_title(path: &str, home: &str) -> String {
+    if path == home { return String::from("Home"); }
+    if path == "/" { return String::from("Aurora Disk"); }
+    cap(path.rsplit('/').next().unwrap_or(path))
+}
+
+/// Breadcrumb segments: (label, path). Home-relative paths start at Home.
+pub fn crumbs(path: &str, home: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let (mut cur, rest) = if path == home || path.starts_with(&format!("{}/", home)) {
+        out.push((String::from("Home"), home.to_string()));
+        (home.to_string(), &path[home.len()..])
+    } else {
+        out.push((String::from("Aurora Disk"), String::from("/")));
+        (String::new(), path)
+    };
+    for seg in rest.split('/').filter(|s| !s.is_empty()) {
+        cur = format!("{}/{}", cur, seg);
+        out.push((cap(seg), cur.clone()));
+    }
+    out
+}
+
+pub const CRUMB_X: f32 = RAIL_W + 92.0;
+pub const CRUMB_GAP: f32 = 26.0;
+
+/// x ranges of the breadcrumb segments (window-local).
+pub fn crumb_spans(f: &mut Fonts, path: &str, home: &str) -> Vec<(f32, f32, String)> {
+    let mut x = CRUMB_X;
+    let cs = crumbs(path, home);
+    let n = cs.len();
+    let mut out = Vec::new();
+    for (i, (label, p)) in cs.into_iter().enumerate() {
+        let face = if i + 1 == n { Face::Semibold } else { Face::Regular };
+        let size = if i + 1 == n { T_TITLE } else { T_BODY + 0.5 };
+        let wd = f.measure(face, size, &label, 0.0);
+        out.push((x, x + wd, p));
+        x += wd + CRUMB_GAP;
+    }
+    out
+}
+
+fn kind_of(it: &Item) -> &'static str {
+    if it.folder { return "Folder"; }
+    match it.name.rsplit_once('.').map(|(_, e)| e) {
+        Some("md") => "Markdown", Some("txt") => "Text", Some("log") => "Log", Some("gz") => "Gzip archive",
+        Some("csv") => "Spreadsheet", Some("json") => "JSON", Some("app") => "Application", Some("png" | "jpg") => "Image",
+        Some("conf" | "cfg") => "Settings", _ => if it.system { "Program" } else { "Document" },
+    }
+}
+
+fn size_text(n: u64) -> String {
+    if n < 1024 { format!("{} B", n) } else if n < 1024 * 1024 { format!("{}.{} KB", n / 1024, (n % 1024) * 10 / 1024) }
+    else { format!("{}.{} MB", n >> 20, ((n >> 10) & 1023) * 10 / 1024) }
+}
+
+fn rail_icon(cv: &mut Canvas, icon: u8, x: f32, y: f32, c: Color) {
+    match icon {
+        0 => icons::home(cv, x, y, 14.0, c, 1.0),
+        1 => icons::folder(cv, x - 7.5, y - 8.5, 15.0, mix(c, WHITE, 0.15), c),
+        2 => icons::people(cv, x, y, 15.0, c),
+        _ => icons::disk(cv, x, y, 15.0, c, 1.0),
+    }
+}
+
+fn chevron(cv: &mut Canvas, x: f32, y: f32, c: Color, right: bool) {
+    let d = if right { 1.0 } else { -1.0 };
+    cv.line(x - 2.5 * d, y - 4.0, x + 1.5 * d, y, 1.5, c, 1.0);
+    cv.line(x + 1.5 * d, y, x - 2.5 * d, y + 4.0, 1.5, c, 1.0);
+}
+
+pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: bool, home: &str, acc: Color, pal: &Pal) {
     let (w, h) = (cv.w as f32, cv.h as f32);
-    cv.fill_rrect(0.0, 0.0, w, h, WIN_R, RAIL, 1.0);
+    cv.fill_rrect(0.0, 0.0, w, h, WIN_R, pal.rail, 1.0);
     let cx0 = RAIL_W;
-    cv.fill_rrect(cx0, 0.0, w - RAIL_W, h, WIN_R, SURFACE, 1.0);
-    cv.fill_rect(cx0 as i32, 0, 20, h as i32, SURFACE, 1.0);
-    cv.fill_rect(cx0 as i32, 0, 1, h as i32, HAIRLINE, 1.0);
-    cv.stroke_rrect(0.0, 0.0, w, h, WIN_R, 1.0, BLACK, 0.10);
+    cv.fill_rrect(cx0, 0.0, w - RAIL_W, h, WIN_R, pal.surface, 1.0);
+    cv.fill_rect(cx0 as i32, 0, 20, h as i32, pal.surface, 1.0);
+    cv.fill_rect(cx0 as i32, 0, 1, h as i32, pal.hairline, 1.0);
+    cv.stroke_rrect(0.0, 0.0, w, h, WIN_R, 1.0, if pal.dark { WHITE } else { BLACK }, if pal.dark { 0.08 } else { 0.10 });
 
     // Signed-in user chip.
-    cv.fill_circle(30.0, 24.0, 13.0, if admin { AMBER } else { acc }, 1.0);
-    let ini: String = user.chars().next().map(|c| c.to_ascii_uppercase()).into_iter().collect();
-    f.draw_centered(cv, Face::Semibold, 12.0, 30.0, 28.5, &ini, INK, 1.0);
-    f.draw(cv, Face::Semibold, T_BODY, 52.0, 21.0, user, INK, 1.0, 0.0);
-    f.draw(cv, Face::Regular, T_SMALL, 52.0, 36.0, if admin { "Administrator" } else { "Standard user" }, INK_3, 1.0, 0.0);
+    icons::avatar(cv, f, 30.0, 25.0, 13.0, user, admin);
+    f.draw(cv, Face::Semibold, T_BODY, 52.0, 22.0, user, pal.ink, 1.0, 0.0);
+    f.draw(cv, Face::Regular, T_SMALL, 52.0, 37.0, if admin { "Administrator" } else { "Standard user" }, pal.ink3, 1.0, 0.0);
 
-    let mut ry = 66.0;
+    // Search pill with its shortcut keycap.
+    let (sx, sy, sw, sh) = RAIL_SEARCH;
+    cv.fill_rrect(sx, sy, sw, sh, 10.0, pal.card, 1.0);
+    cv.stroke_rrect(sx, sy, sw, sh, 10.0, 1.0, pal.hairline, 1.0);
+    icons::magnifier(cv, sx + 16.0, sy + sh * 0.5, 12.0, pal.ink3, 1.0);
+    f.draw(cv, Face::Regular, T_BODY, sx + 30.0, sy + 19.5, "Search", pal.ink3, 1.0, 0.0);
+    let kw = f.measure(Face::Semibold, 10.0, "Ctrl Space", 0.0) + 10.0;
+    cv.fill_rrect(sx + sw - kw - 6.0, sy + 7.0, kw, 16.0, 5.0, pal.surface2, 1.0);
+    cv.stroke_rrect(sx + sw - kw - 6.0, sy + 7.0, kw, 16.0, 5.0, 1.0, pal.hairline, 1.0);
+    f.draw(cv, Face::Semibold, 10.0, sx + sw - kw - 1.0, sy + 18.5, "Ctrl Space", pal.ink3, 1.0, 0.0);
+
+    let mut ry = RAIL_TOP;
+    let mut k = 0;
     for (title, items) in RAIL_ITEMS.iter() {
-        f.draw(cv, Face::Semibold, T_LABEL, 20.0, ry + 10.0, title, INK_3, 1.0, 0.8);
+        f.draw(cv, Face::Semibold, T_LABEL, 20.0, ry + 10.0, title, pal.ink3, 1.0, 0.8);
         ry += 20.0;
         for (name, p, icon) in items.iter() {
             let sel = expand(p, home) == s.path;
-            if sel { cv.fill_rrect(10.0, ry, RAIL_W - 20.0, 30.0, 15.0, acc, 0.22); }
-            let ic = if sel { mix(acc, INK, 0.45) } else { INK_2 };
-            let (ix, iy) = (30.0, ry + 15.0);
-            match icon {
-                0 => icons::home(cv, ix, iy, 14.0, ic, 1.0),
-                1 => icons::glyph_dot(cv, ix, iy, 14.0, ic, 0.85),
-                2 => icons::people(cv, ix, iy, 15.0, ic),
-                _ => icons::disk(cv, ix, iy, 15.0, ic, 1.0),
+            if sel { cv.fill_rrect(10.0, ry, RAIL_W - 20.0, 30.0, 10.0, acc, if pal.dark { 0.20 } else { 0.18 }); }
+            let ic = if sel { if pal.dark { mix(acc, WHITE, 0.2) } else { mix(acc, INK, 0.45) } } else { pal.ink2 };
+            rail_icon(cv, *icon, 30.0, ry + 15.0, ic);
+            f.draw(cv, if sel { Face::Semibold } else { Face::Regular }, T_BODY, 46.0, ry + 19.5, name, if sel { pal.ink } else { pal.ink2 }, 1.0, 0.0);
+            match s.rail_counts.get(k).copied().flatten() {
+                Some(n) => { f.draw_right(cv, Face::Regular, T_SMALL, RAIL_W - 22.0, ry + 19.0, &format!("{}", n), pal.ink3, 1.0); }
+                None => icons::lock(cv, RAIL_W - 32.0, ry + 9.0, 10.0, pal.ink3, 0.8),
             }
-            f.draw(cv, if sel { Face::Semibold } else { Face::Regular }, T_BODY, 46.0, ry + 19.5,
-                   name, if sel { INK } else { INK_2 }, 1.0, 0.0);
             ry += 32.0;
+            k += 1;
         }
         ry += 10.0;
     }
 
-    // Header bar.
+    // Header: back/forward and the breadcrumb.
     let hy = TITLE_H * 0.5;
     let can_up = s.path != "/";
-    cv.fill_rrect(cx0 + 16.0, hy - 14.0, 60.0, 28.0, 14.0, INK, 0.05);
-    let bc = if can_up { INK_2 } else { INK_3 };
-    cv.line(cx0 + 35.0, hy - 4.0, cx0 + 31.0, hy, 1.6, bc, 1.0);
-    cv.line(cx0 + 31.0, hy, cx0 + 35.0, hy + 4.0, 1.6, bc, 1.0);
-    cv.line(cx0 + 57.0, hy - 4.0, cx0 + 61.0, hy, 1.6, INK_3, 1.0);
-    cv.line(cx0 + 61.0, hy, cx0 + 57.0, hy + 4.0, 1.6, INK_3, 1.0);
-    let title = files_title(&s.path, home);
-    f.draw(cv, Face::Semibold, T_TITLE, cx0 + 92.0, hy + 5.5, &title, INK, 1.0, 0.0);
-
-    let right = w - 8.0;
-    controls(cv, right, hy, false);
-    let sx = right - 96.0 - 190.0;
-    if sx > cx0 + 240.0 {
-        cv.fill_rrect(sx, hy - 14.0, 180.0, 28.0, 14.0, INK, 0.05);
-        icons::magnifier(cv, sx + 18.0, hy, 13.0, INK_3, 1.0);
-        let ph = format!("Search {}", title);
-        f.draw(cv, Face::Regular, T_BODY, sx + 32.0, hy + 4.5, &ph, INK_3, 1.0, 0.0);
+    cv.fill_rrect(cx0 + 16.0, hy - 14.0, 60.0, 28.0, 14.0, pal.ink, 0.06);
+    chevron(cv, cx0 + 33.0, hy, if can_up { pal.ink2 } else { pal.ink3 }, false);
+    chevron(cv, cx0 + 59.0, hy, pal.ink3, true);
+    let spans = crumb_spans(f, &s.path, home);
+    let cs = crumbs(&s.path, home);
+    let n = cs.len();
+    for (i, ((x, x1, _), (label, _))) in spans.iter().zip(cs.iter()).enumerate() {
+        if *x1 > w - 120.0 { break; }
+        if i + 1 == n { f.draw(cv, Face::Semibold, T_TITLE, *x, hy + 5.5, label, pal.ink, 1.0, 0.0); }
+        else {
+            f.draw(cv, Face::Regular, T_BODY + 0.5, *x, hy + 5.0, label, pal.ink3, 1.0, 0.0);
+            chevron(cv, x1 + CRUMB_GAP * 0.5, hy + 0.5, pal.ink3, true);
+        }
     }
+    controls(cv, w - 8.0, hy, pal.dark);
+    cv.fill_rect(cx0 as i32, TITLE_H as i32, (w - RAIL_W) as i32, 1, pal.hairline, 1.0);
 
-    // Grid.
+    let mid = cx0 + (w - cx0) * 0.5;
     if let Some(e) = &s.error {
-        icons::lock(cv, cx0 + (w - cx0) * 0.5 - 10.0, 150.0, 20.0, INK_3, 1.0);
-        f.draw_centered(cv, Face::Semibold, T_TITLE, cx0 + (w - cx0) * 0.5, 200.0, "You can't open this folder", INK, 1.0);
-        f.draw_centered(cv, Face::Regular, T_BODY, cx0 + (w - cx0) * 0.5, 222.0, e, INK_3, 1.0);
+        icons::lock(cv, mid - 10.0, 150.0, 20.0, pal.ink3, 1.0);
+        f.draw_centered(cv, Face::Semibold, T_TITLE, mid, 200.0, "You can't open this folder", pal.ink, 1.0);
+        f.draw_centered(cv, Face::Regular, T_BODY, mid, 222.0, e, pal.ink3, 1.0);
     } else if s.items.is_empty() {
-        f.draw_centered(cv, Face::Regular, T_BODY, cx0 + (w - cx0) * 0.5, 200.0, "This folder is empty", INK_3, 1.0);
+        f.draw_centered(cv, Face::Regular, T_BODY, mid, 200.0, "This folder is empty", pal.ink3, 1.0);
     }
-    let max_y = h - 40.0;
-    for (i, t) in s.items.iter().enumerate() {
-        let (tx, ty) = tile_origin(i, w);
-        if ty + TILE_H > max_y + 8.0 { break; }
-        let sel = s.sel == Some(i);
-        if sel { cv.fill_rrect(tx + 4.0, ty, TILE_W - 8.0, TILE_H - 8.0, 16.0, acc, 0.16); }
-        if t.folder {
-            icons::folder(cv, tx + 25.0, ty + 10.0, 56.0, mix(acc, WHITE, 0.25), mix(acc, rgb(0x0E, 0x74, 0x90), 0.55));
+
+    let g = files_layout(&s.items, w, h);
+    let x0 = RAIL_W + 20.0;
+    let cw = w - RAIL_W - 40.0;
+    if let Some(y) = g.folders_y {
+        f.draw(cv, Face::Semibold, T_SECTION, x0, y + 16.0, "Folders", pal.ink, 1.0, 0.0);
+        let nf = s.items.iter().filter(|i| i.folder).count();
+        let noun = if nf == 1 { "folder" } else { "folders" };
+        let t = if g.more_folders > 0 { format!("{} {}  ·  {} not shown", nf, noun, g.more_folders) } else { format!("{} {}", nf, noun) };
+        f.draw_right(cv, Face::Regular, T_SMALL, x0 + cw, y + 15.0, &t, pal.ink3, 1.0);
+    }
+    if let Some(y) = g.files_y {
+        f.draw(cv, Face::Semibold, T_SECTION, x0, y + 16.0, "Files", pal.ink, 1.0, 0.0);
+        let hy2 = y + 44.0;
+        for (label, cx, right) in [("NAME", x0 + 36.0, false), ("KIND", x0 + cw * 0.46, false), ("ACCESS", x0 + cw * 0.64, false), ("SIZE", x0 + cw - 12.0, true)] {
+            if right { f.draw_right(cv, Face::Semibold, T_LABEL, cx, hy2, label, pal.ink3, 1.0); }
+            else { f.draw(cv, Face::Semibold, T_LABEL, cx, hy2, label, pal.ink3, 1.0, 0.8); }
+        }
+        cv.fill_rect(x0 as i32, (hy2 + 7.0) as i32, cw as i32, 1, pal.hairline, 1.0);
+    }
+    let in_public = s.path.starts_with("/public") || s.path == "/tmp";
+    for sl in &g.slots {
+        let it = &s.items[sl.item];
+        let sel = s.sel == Some(sl.item);
+        if sl.card {
+            if !pal.dark { cv.shadow(sl.x, sl.y + 2.0, sl.w, sl.h, 14.0, 6.0, BLACK, 0.06); }
+            cv.fill_rrect(sl.x, sl.y, sl.w, sl.h, 14.0, pal.card, 1.0);
+            if sel {
+                cv.fill_rrect(sl.x, sl.y, sl.w, sl.h, 14.0, acc, 0.12);
+                cv.stroke_rrect(sl.x, sl.y, sl.w, sl.h, 14.0, 1.6, acc, 0.9);
+            } else {
+                cv.stroke_rrect(sl.x, sl.y, sl.w, sl.h, 14.0, 1.0, pal.hairline, 1.0);
+            }
+            let hue = icons::folder_hue(&it.name, acc);
+            let papers = s.sub.get(sl.item).copied().flatten().unwrap_or(0);
+            icons::folder_rich(cv, sl.x + 14.0, sl.y + 14.0, 66.0, 52.0, hue, papers);
+            // Badge: Public pill, or a lock for folders you cannot open.
+            let readable = s.sub.get(sl.item).copied().flatten().is_some();
+            if it.public && !in_public {
+                let bw = f.measure(Face::Semibold, 10.0, "Public", 0.0) + 14.0;
+                cv.fill_rrect(sl.x + sl.w - bw - 10.0, sl.y + 12.0, bw, 18.0, 9.0, AMBER, 0.18);
+                f.draw(cv, Face::Semibold, 10.0, sl.x + sl.w - bw - 3.0, sl.y + 24.5, "Public", mix(AMBER, if pal.dark { WHITE } else { INK }, 0.45), 1.0, 0.0);
+            } else if !readable {
+                cv.fill_circle(sl.x + sl.w - 20.0, sl.y + 21.0, 10.0, pal.surface2, 1.0);
+                icons::lock(cv, sl.x + sl.w - 25.0, sl.y + 15.5, 10.0, pal.ink3, 1.0);
+            }
+            let mut label = it.name.clone();
+            while f.measure(Face::Semibold, T_BODY, &label, 0.0) > sl.w - 24.0 && label.chars().count() > 3 { label.pop(); }
+            if label != it.name { label.pop(); label.push('…'); }
+            f.draw(cv, Face::Semibold, T_BODY, sl.x + 14.0, sl.y + 92.0, &label, pal.ink, 1.0, 0.0);
+            let sub = match s.sub.get(sl.item).copied().flatten() {
+                Some(0) => String::from("Empty"), Some(1) => String::from("1 item"), Some(n) => format!("{} items", n), None => String::from("Private"),
+            };
+            f.draw(cv, Face::Regular, T_SMALL, sl.x + 14.0, sl.y + 110.0, &sub, pal.ink3, 1.0, 0.0);
         } else {
-            icons::document(cv, tx + 25.0, ty + 10.0, 56.0, acc);
+            let cy = sl.y + sl.h * 0.5;
+            if sel { cv.fill_rrect(sl.x, sl.y + 1.0, sl.w, sl.h - 2.0, 9.0, acc, if pal.dark { 0.22 } else { 0.14 }); }
+            else { cv.fill_rect(sl.x as i32 + 8, (sl.y + sl.h) as i32 - 1, sl.w as i32 - 16, 1, pal.hairline, 0.7); }
+            let (dc, _) = icons::folder_hue(match kind_of(it) { "Markdown" | "Text" => "Documents", "Gzip archive" => "Downloads", "Program" | "Application" => "Projects", _ => "tmp" }, acc);
+            icons::doc_small(cv, sl.x + 12.0, cy - 8.0, 16.0, mix(dc, if pal.dark { WHITE } else { INK }, 0.25), 1.0);
+            let mut label = it.name.clone();
+            while f.measure(Face::Regular, T_BODY, &label, 0.0) > cw * 0.44 - 40.0 && label.chars().count() > 3 { label.pop(); }
+            if label != it.name { label.pop(); label.push('…'); }
+            f.draw(cv, if sel { Face::Semibold } else { Face::Regular }, T_BODY, sl.x + 36.0, cy + 4.5, &label, pal.ink, 1.0, 0.0);
+            f.draw(cv, Face::Regular, T_SMALL, x0 + cw * 0.46, cy + 4.0, kind_of(it), pal.ink3, 1.0, 0.0);
+            let (chip, cc) = if it.system { ("System", pal.ink3) } else if it.public { ("Public", AMBER) } else { ("Private · encrypted", acc) };
+            let bw = f.measure(Face::Semibold, 10.0, chip, 0.0) + 14.0;
+            let bx = x0 + cw * 0.64;
+            cv.fill_rrect(bx, cy - 9.0, bw, 18.0, 9.0, cc, if pal.dark { 0.22 } else { 0.15 });
+            f.draw(cv, Face::Semibold, 10.0, bx + 7.0, cy + 3.5, chip, mix(cc, if pal.dark { WHITE } else { INK }, 0.45), 1.0, 0.0);
+            f.draw_right(cv, Face::Regular, T_SMALL, x0 + cw - 12.0, cy + 4.0, &size_text(it.size), pal.ink2, 1.0);
         }
-        if t.public && !s.path.starts_with("/public") && s.path != "/tmp" {
-            cv.fill_circle(tx + 80.0, ty + 14.0, 7.0, AMBER, 1.0);
-        }
-        let label = if t.name.chars().count() > 13 { let mut l: String = t.name.chars().take(12).collect(); l.push('…'); l } else { t.name.clone() };
-        f.draw_centered(cv, if sel { Face::Semibold } else { Face::Regular }, 12.5, tx + TILE_W * 0.5, ty + 90.0,
-                        &label, if sel { INK } else { INK_2 }, 1.0);
+    }
+    if g.more_files > 0 {
+        let y = g.slots.last().map(|s| s.y + s.h).unwrap_or(0.0);
+        f.draw(cv, Face::Regular, T_SMALL, x0 + 36.0, y + 20.0, &format!("+{} more", g.more_files), pal.ink3, 1.0, 0.0);
     }
 
     let fy = h - 34.0;
-    cv.fill_rect(cx0 as i32, fy as i32, (w - RAIL_W) as i32, 1, HAIRLINE, 1.0);
+    cv.fill_rect(cx0 as i32, fy as i32, (w - RAIL_W) as i32, 1, pal.hairline, 1.0);
     let status = format!("{} items  ·  {}", s.items.len(), s.free);
-    f.draw(cv, Face::Regular, T_SMALL, cx0 + 22.0, fy + 21.5, &status, INK_3, 1.0, 0.0);
-    let nw = f.draw_right(cv, Face::Regular, T_SMALL, w - 20.0, fy + 21.5, &s.note, INK_3, 1.0);
-    icons::lock(cv, w - 38.0 - nw, fy + 11.0, 12.0, INK_3, 1.0);
+    f.draw(cv, Face::Regular, T_SMALL, cx0 + 22.0, fy + 21.5, &status, pal.ink3, 1.0, 0.0);
+    let nw = f.draw_right(cv, Face::Regular, T_SMALL, w - 20.0, fy + 21.5, &s.note, pal.ink3, 1.0);
+    icons::lock(cv, w - 38.0 - nw, fy + 11.0, 12.0, pal.ink3, 1.0);
 }
 
 // ---------------------------------------------------------------- Notes
@@ -292,27 +485,27 @@ fn wrap_words(f: &mut Fonts, face: Face, size: f32, text: &str, maxw: f32) -> Ve
     out
 }
 
-pub fn notes(cv: &mut Canvas, f: &mut Fonts, s: &NotesState, user: &str, acc: Color) {
+pub fn notes(cv: &mut Canvas, f: &mut Fonts, s: &NotesState, user: &str, acc: Color, pal: &Pal) {
     let (w, h) = (cv.w as f32, cv.h as f32);
-    cv.fill_rrect(0.0, 0.0, w, h, WIN_R, SURFACE, 1.0);
-    cv.fill_rect(0, TITLE_H as i32, w as i32, 1, HAIRLINE, 1.0);
-    cv.stroke_rrect(0.0, 0.0, w, h, WIN_R, 1.0, BLACK, 0.10);
+    cv.fill_rrect(0.0, 0.0, w, h, WIN_R, pal.surface, 1.0);
+    cv.fill_rect(0, TITLE_H as i32, w as i32, 1, pal.hairline, 1.0);
+    cv.stroke_rrect(0.0, 0.0, w, h, WIN_R, 1.0, if pal.dark { WHITE } else { BLACK }, 0.10);
     let hy = TITLE_H * 0.5;
     icons::app(cv, f, icons::AppIcon::Notes, 30.0, hy, 26.0);
     let name = if s.path.is_empty() { String::from("Notes") } else { s.path.rsplit('/').next().unwrap_or("").to_string() };
-    f.draw(cv, Face::Semibold, T_TITLE, 52.0, hy + 5.5, &name, INK, 1.0, 0.0);
-    controls(cv, w - 8.0, hy, false);
+    f.draw(cv, Face::Semibold, T_TITLE, 52.0, hy + 5.5, &name, pal.ink, 1.0, 0.0);
+    controls(cv, w - 8.0, hy, pal.dark);
 
     let mut y = TITLE_H + 26.0;
     if !s.path.is_empty() {
         let sub = crate::chrome::tilde(&s.path, user);
-        f.draw(cv, Face::Regular, T_SMALL, 24.0, y, &sub, INK_3, 1.0, 0.0);
-        let bc = if s.note.starts_with("Public") { AMBER } else if s.note.starts_with("Private") { acc } else { INK_3 };
+        f.draw(cv, Face::Regular, T_SMALL, 24.0, y, &sub, pal.ink3, 1.0, 0.0);
+        let bc = if s.note.starts_with("Public") { AMBER } else if s.note.starts_with("Private") { acc } else { pal.ink3 };
         let bw = f.measure(Face::Semibold, 11.0, &s.note, 0.0) + 18.0;
         cv.fill_rrect(w - 24.0 - bw, y - 15.0, bw, 22.0, 11.0, bc, 0.16);
-        f.draw(cv, Face::Semibold, 11.0, w - 24.0 - bw + 9.0, y, &s.note, mix(bc, INK, 0.45), 1.0, 0.0);
+        f.draw(cv, Face::Semibold, 11.0, w - 24.0 - bw + 9.0, y, &s.note, mix(bc, pal.ink, 0.45), 1.0, 0.0);
         y += 18.0;
-        cv.fill_rect(24, y as i32, (w - 48.0) as i32, 1, HAIRLINE, 1.0);
+        cv.fill_rect(24, y as i32, (w - 48.0) as i32, 1, pal.hairline, 1.0);
         y += 28.0;
     }
     let lines = wrap_words(f, Face::Regular, 14.0, &s.text, w - 56.0);
@@ -320,14 +513,14 @@ pub fn notes(cv: &mut Canvas, f: &mut Fonts, s: &NotesState, user: &str, acc: Co
         if y > h - 20.0 { break; }
         if let Some(hd) = l.strip_prefix("# ") {
             y += 6.0;
-            f.draw(cv, Face::Semibold, 19.0, 24.0, y + 4.0, hd, INK, 1.0, 0.0);
+            f.draw(cv, Face::Semibold, 19.0, 24.0, y + 4.0, hd, pal.ink, 1.0, 0.0);
             y += 30.0;
         } else if let Some(item) = l.strip_prefix("- ") {
             cv.fill_circle(30.0, y - 4.5, 2.6, acc, 1.0);
-            f.draw(cv, Face::Regular, 14.0, 42.0, y, item, INK_2, 1.0, 0.0);
+            f.draw(cv, Face::Regular, 14.0, 42.0, y, item, pal.ink2, 1.0, 0.0);
             y += 22.0;
         } else {
-            f.draw(cv, Face::Regular, 14.0, 24.0, y, l, INK_2, 1.0, 0.0);
+            f.draw(cv, Face::Regular, 14.0, 24.0, y, l, pal.ink2, 1.0, 0.0);
             y += 22.0;
         }
     }
@@ -337,31 +530,31 @@ pub fn notes(cv: &mut Canvas, f: &mut Fonts, s: &NotesState, user: &str, acc: Co
 
 pub struct SettingsState { pub rows: Vec<(String, String)> }
 
-pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, acc: Color) {
+pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, acc: Color, pal: &Pal) {
     let (w, h) = (cv.w as f32, cv.h as f32);
-    cv.fill_rrect(0.0, 0.0, w, h, WIN_R, SURFACE_2, 1.0);
-    cv.stroke_rrect(0.0, 0.0, w, h, WIN_R, 1.0, BLACK, 0.10);
+    cv.fill_rrect(0.0, 0.0, w, h, WIN_R, pal.surface2, 1.0);
+    cv.stroke_rrect(0.0, 0.0, w, h, WIN_R, 1.0, if pal.dark { WHITE } else { BLACK }, 0.10);
     let hy = TITLE_H * 0.5;
-    f.draw(cv, Face::Semibold, T_TITLE, 24.0, hy + 5.5, "About this computer", INK, 1.0, 0.0);
-    controls(cv, w - 8.0, hy, false);
+    f.draw(cv, Face::Semibold, T_TITLE, 24.0, hy + 5.5, "About this computer", pal.ink, 1.0, 0.0);
+    controls(cv, w - 8.0, hy, pal.dark);
 
     // Hero card.
     cv.fill_rrect(16.0, TITLE_H + 4.0, w - 32.0, 96.0, 18.0, NIGHT, 1.0);
     cv.fill_rrect_vgrad(16.0, TITLE_H + 4.0, w - 32.0, 96.0, 18.0, mix(NIGHT, acc, 0.10), mix(NIGHT, VIOLET, 0.18), 1.0);
     icons::aurora_mark(cv, 62.0, TITLE_H + 52.0, 22.0);
     f.draw(cv, Face::Semibold, 22.0, 100.0, TITLE_H + 48.0, "AuroraOS", WHITE, 1.0, 0.0);
-    f.draw(cv, Face::Regular, T_BODY, 100.0, TITLE_H + 70.0, "0.3.0 \"Corona\"  ·  Rust microkernel", ON_GLASS_DIM, 1.0, 0.0);
+    f.draw(cv, Face::Regular, T_BODY, 100.0, TITLE_H + 70.0, &format!("{}  ·  Rust microkernel", RELEASE), ON_GLASS_DIM, 1.0, 0.0);
 
     let mut y = TITLE_H + 118.0;
-    cv.fill_rrect(16.0, y, w - 32.0, s.rows.len() as f32 * 34.0 + 8.0, 16.0, WHITE, 1.0);
+    cv.fill_rrect(16.0, y, w - 32.0, s.rows.len() as f32 * 34.0 + 8.0, 16.0, pal.card, 1.0);
     y += 4.0;
     for (i, (k, v)) in s.rows.iter().enumerate() {
         if y + 30.0 > h - 8.0 { break; }
-        if i > 0 { cv.fill_rect(32, y as i32, (w - 64.0) as i32, 1, HAIRLINE, 1.0); }
-        f.draw(cv, Face::Regular, T_BODY, 32.0, y + 21.5, k, INK_3, 1.0, 0.0);
+        if i > 0 { cv.fill_rect(32, y as i32, (w - 64.0) as i32, 1, pal.hairline, 1.0); }
+        f.draw(cv, Face::Regular, T_BODY, 32.0, y + 21.5, k, pal.ink3, 1.0, 0.0);
         let mut val = v.clone();
         while f.measure(Face::Semibold, T_BODY, &val, 0.0) > w - 190.0 && val.len() > 4 { val.pop(); }
-        f.draw_right(cv, Face::Semibold, T_BODY, w - 32.0, y + 21.5, &val, INK, 1.0);
+        f.draw_right(cv, Face::Semibold, T_BODY, w - 32.0, y + 21.5, &val, pal.ink, 1.0);
         y += 34.0;
     }
 }

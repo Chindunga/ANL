@@ -269,4 +269,5 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, desktop: &mut aurora_gfx::Desktop, fb
     let n = SLEEPS.fetch_add(1, Ordering::Relaxed) + 1;
     *LAST.lock() = format!("{} s asleep, woken by {} ({})", slept, reason, plan.why);
     say(desktop, format!("power: awake after about {} s asleep (woken by {}); sleep #{} since boot", slept, reason, n));
+    desktop.lock("wake", s);
 }

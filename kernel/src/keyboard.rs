@@ -68,6 +68,7 @@ pub fn pop_key() -> Option<Key> {
         if release { continue; }
         let key = match (ext, code) {
             (false, 0x39) if s.1 || s.2 => Key::ToggleFind,
+            (false, 0x26) if s.1 => Key::Lock, // Super+L
             (false, 0x39) => Key::Char(' '),
             (false, 0x01) => Key::Escape,
             (false, 0x0E) => Key::Backspace,

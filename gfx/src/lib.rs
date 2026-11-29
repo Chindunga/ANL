@@ -6,6 +6,7 @@ pub mod canvas;
 pub mod chrome;
 pub mod desktop;
 pub mod icons;
+pub mod lock;
 pub mod provider;
 pub mod text;
 pub mod theme;

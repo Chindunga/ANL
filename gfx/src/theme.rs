@@ -52,3 +52,26 @@ pub const T_LABEL: f32 = 10.5;
 pub const T_TITLE: f32 = 15.0;
 pub const T_FIND: f32 = 20.0;
 pub const T_MONO: f32 = 12.5;
+pub const T_HERO: f32 = 76.0;
+pub const T_SECTION: f32 = 17.0;
+
+/// Release shown in Settings and on the sign-in screen.
+pub const RELEASE: &str = "0.9.0 \"Lumen\"";
+
+/// Surface palette for light and dark appearance (Files, Notes, Settings).
+#[derive(Clone, Copy, PartialEq)]
+pub struct Pal {
+    pub dark: bool,
+    pub ink: Color, pub ink2: Color, pub ink3: Color,
+    pub surface: Color, pub surface2: Color, pub rail: Color, pub card: Color, pub hairline: Color,
+    pub hover: Color,
+}
+pub const LIGHT: Pal = Pal {
+    dark: false, ink: INK, ink2: INK_2, ink3: INK_3,
+    surface: SURFACE, surface2: SURFACE_2, rail: RAIL, card: WHITE, hairline: HAIRLINE, hover: rgb(0xE6, 0xEB, 0xF2),
+};
+pub const DARK: Pal = Pal {
+    dark: true, ink: rgb(0xEE, 0xF2, 0xF8), ink2: rgb(0xC4, 0xCC, 0xD8), ink3: rgb(0x7D, 0x89, 0x9C),
+    surface: rgb(0x10, 0x14, 0x1E), surface2: rgb(0x0B, 0x0E, 0x16), rail: rgb(0x0C, 0x10, 0x18), card: rgb(0x17, 0x1C, 0x28),
+    hairline: rgb(0x23, 0x2A, 0x38), hover: rgb(0x1E, 0x25, 0x33),
+};
