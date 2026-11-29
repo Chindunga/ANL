@@ -43,6 +43,10 @@ pub enum Effect {
 #[derive(Default)]
 pub struct Run { pub lines: Vec<String>, pub effects: Vec<Effect> }
 
+/// A disk shown in the Files sidebar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Vol { pub name: String, pub path: String, pub fs: String, pub read_only: bool, pub shared: bool }
+
 pub trait Provider {
     fn user_name(&self) -> String;
     fn is_admin(&self) -> bool;
@@ -55,6 +59,12 @@ pub trait Provider {
     fn run(&mut self, line: &str) -> Run;
     /// e.g. "27.4 MiB free on Aurora Disk"
     fn free_text(&mut self) -> String;
+    /// Free space on the disk holding `path` (defaults to the root disk).
+    fn free_text_at(&mut self, _path: &str) -> String { self.free_text() }
+    /// Every disk the signed-in user may open; the root disk comes first.
+    fn volumes(&mut self) -> Vec<Vol> {
+        alloc::vec![Vol { name: String::from("Aurora Disk"), path: String::from("/"), fs: String::from("AuraFS"), read_only: false, shared: false }]
+    }
     /// e.g. "Private to alice", "Public folder"
     fn sphere_note(&mut self, path: &str) -> String;
     /// Rows for the Settings window: (label, value).

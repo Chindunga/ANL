@@ -59,6 +59,8 @@ pub struct Blocks<B: BlockDevice> { pub inner: B, cached: Option<u64>, buf: Vec<
 
 impl<B: BlockDevice> Blocks<B> {
     pub fn new(inner: B) -> Self { Self { inner, cached: None, buf: vec![0; aurafs::BLOCK] } }
+    /// Drops the cached block (after a controller reset).
+    pub fn invalidate(&mut self) { self.cached = None; }
     fn load(&mut self, b: u64) -> Result<()> {
         if self.cached != Some(b) { self.cached = None; self.inner.read_block(b, &mut self.buf)?; self.cached = Some(b); }
         Ok(())
@@ -245,6 +247,8 @@ fn dir_listing(name: &str, a: Access) -> Listing {
 
 impl<D: BlockDevice> Vfs<D> {
     pub fn new(root: AuraFs<D>) -> Self { Self { root, mounts: Vec::new() } }
+    /// Syncs every mount and returns the root's device.
+    pub fn into_device(mut self) -> D { let _ = self.sync_all(); self.root.into_device() }
 
     fn at(&self, p: &str) -> At {
         if p == MEDIA { return At::Media; }

@@ -17,6 +17,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use aurafs::{normalize, AuraFs, BlockDevice, Cred, FsError, NodeKind, Sphere};
+use vfs::{Access, Vfs};
 use aurora_gfx::provider::{style, Effect, Found, Item, Person, Power, Provider, Run};
 use calls::*;
 use udsp::{Index, Kind, User, Visibility};
@@ -57,11 +58,12 @@ pub trait Host {
 pub const PIN_TRIES: u32 = 5;
 pub const PIN_HOLD_MS: u64 = 30_000;
 
-pub const SEARCH_ROOTS: [&str; 5] = ["/home", "/root", "/public", "/tmp", "/apps"];
+pub const SEARCH_ROOTS: [&str; 6] = ["/home", "/root", "/public", "/tmp", "/apps", "/media"];
 pub const APPS: [&str; 5] = ["Files", "Terminal", "Find", "Settings", "Notes"];
 
 pub struct Session<D: BlockDevice, H: Host> {
-    pub fs: AuraFs<D>,
+    /// One tree: the AuraFS root plus every disk under /media.
+    pub fs: Vfs<D>,
     pub host: H,
     pub accounts: Vec<Account>,
     pub me: Account,
@@ -133,10 +135,17 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         for a in &accounts { if a.vault.is_some() { fs.require_encryption(a.uid); } }
         let me = accounts.iter().find(|a| a.name == user).cloned().unwrap_or_else(|| accounts[0].clone());
         let cwd = me.home.clone();
-        Self { fs, host, accounts, me, cwd, index: Index::new(), index_dirty: true, fails: 0, hold_until: 0 }
+        Self { fs: Vfs::new(fs), host, accounts, me, cwd, index: Index::new(), index_dirty: true, fails: 0, hold_until: 0 }
     }
 
     pub fn cred(&self) -> Cred { Cred { uid: self.me.uid, admin: self.me.admin } }
+
+    /// Call after mounting or ejecting a disk so Find sees the change.
+    pub fn mounts_changed(&mut self) { self.index_dirty = true; }
+
+    fn access_text(&self, a: Access) -> String {
+        match a { Access::Admin => String::from("admin only"), Access::Everyone => String::from("everyone"), Access::User(u) => format!("{} and admin", self.owner_name(u)) }
+    }
     pub fn udsp_user(&self) -> User { User::new(&self.me.name, self.me.admin) }
 
     fn owner_name(&self, uid: u32) -> String {
@@ -654,11 +663,68 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 out.push(format!("  free     {}", human(u.free_blocks * bs)));
                 out.push(format!("  inodes   {} of {} free", u.free_inodes, u.inodes));
                 out.push(format!("  mounts   {}", self.fs.mounts()));
+                for m in self.fs.visible(&c) {
+                    let (t, f) = m.vol.capacity();
+                    out.push(format!("{}{}  ({}, {})", style::HEAD, m.vol.label(), m.vol.fs_name(), m.point()));
+                    out.push(format!("  size     {}", human(t)));
+                    out.push(format!("  used     {}", human(t - f)));
+                    out.push(format!("  free     {}", human(f)));
+                }
             }
             LOG => out.extend(self.host.boot_log()),
-            SYNC => match self.fs.sync() { Ok(()) => out.push(format!("{}volume synced", style::OK)), Err(e) => out.push(err(name, e.as_str())) },
+            SYNC => match self.fs.sync_all() {
+                Ok(()) => out.push(format!("{}{} synced", style::OK, match self.fs.visible(&c).len() { 0 => String::from("volume"), n => format!("{} volumes", 1 + n) })),
+                Err(e) => out.push(err(name, e.as_str())),
+            },
+            VOLUMES => {
+                let u = self.fs.usage();
+                let bs = aurafs::BLOCK as u64;
+                out.push(format!("{}{:<22}{:<16}{:<8}{:>10}{:>10}  {}", style::HEAD, "mount point", "label", "type", "size", "free", "access"));
+                out.push(format!("  {:<20}{:<16}{:<8}{:>10}{:>10}  {}", "/", self.fs.label(), "AuraFS", human(u.blocks * bs), human(u.free_blocks * bs), "per-file spheres"));
+                let rows: Vec<(String, String, &'static str, u64, u64, Access, bool, String)> = self.fs.visible(&c).iter()
+                    .map(|m| { let (t, f) = m.vol.capacity(); (m.point(), m.vol.label(), m.vol.fs_name(), t, f, m.access, m.read_only(), m.source.clone()) }).collect();
+                for (pt, label, fsn, t, f, acc, ro, src) in rows {
+                    out.push(format!("  {:<20}{:<16}{:<8}{:>10}{:>10}  {}{}  ({})", pt, label, fsn, human(t), human(f), self.access_text(acc), if ro { ", read-only" } else { "" }, src));
+                }
+                if self.fs.visible(&c).is_empty() { out.push(String::from("  no other disks mounted  -  see `drives` for what was found")); }
+            }
+            EJECT => {
+                if !self.need(a, 1, name, r) { return; }
+                let out = &mut r.lines;
+                match self.fs.eject(&c, a[0]) {
+                    Ok(m) => {
+                        if self.cwd.starts_with(&m.point()) { self.cwd = self.me.home.clone(); }
+                        out.push(format!("{}{} synced and detached from {}  -  safe to remove", style::OK, m.vol.label(), m.point()));
+                        self.index_dirty = true;
+                    }
+                    Err(e) => out.push(err(name, e.as_str())),
+                }
+            }
+            GRANT => {
+                if !self.need(a, 2, name, r) { return; }
+                let out = &mut r.lines;
+                let acc = match a[1] {
+                    "everyone" | "public" => Access::Everyone,
+                    "admin" => Access::Admin,
+                    u => match self.accounts.iter().find(|x| x.name == u) {
+                        Some(x) if x.admin => Access::Admin,
+                        Some(x) => Access::User(x.uid),
+                        None => { out.push(err(name, format!("no account named {}", u))); return; }
+                    },
+                };
+                match self.fs.set_access(&c, a[0], acc) {
+                    Ok(()) => {
+                        let i = self.fs.find_mount(a[0]).unwrap_or(0);
+                        let pt = self.fs.mounts[i].point();
+                        out.push(format!("{}{} is now open to {} (remembered for this disk)", style::OK, pt, self.access_text(acc)));
+                        self.index_dirty = true;
+                    }
+                    Err(FsError::Denied) => out.push(err(name, "only the admin can share disks")),
+                    Err(e) => out.push(err(name, e.as_str())),
+                }
+            }
             RESTART => {
-                let _ = self.fs.sync();
+                let _ = self.fs.sync_all();
                 out.push(format!("{}synced, restarting...", style::OK));
                 self.host.reboot();
             }
@@ -796,6 +862,16 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 }
                 if rep.errors.is_empty() { out.push(format!("{}clean: no errors", style::OK)); }
                 for e in rep.errors.iter().take(12) { out.push(err(name, e.as_str())); }
+                for i in 0..self.fs.mounts.len() {
+                    if !self.fs.mounts[i].access.allows(&c) { continue; }
+                    let m = &mut self.fs.mounts[i];
+                    out.push(format!("{}{}  {} check ({})", style::HEAD, m.vol.label(), m.vol.fs_name(), m.point()));
+                    match m.vol.check() {
+                        Ok(p) if p.is_empty() => out.push(format!("{}clean: no errors", style::OK)),
+                        Ok(p) => for e in p.iter().take(12) { out.push(err(name, e.as_str())); },
+                        Err(e) => out.push(err(name, e.as_str())),
+                    }
+                }
             }
             _ => out.push(err(name, "call has no handler")),
         }
@@ -881,6 +957,23 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
         r
     }
 
+    fn free_text_at(&mut self, path: &str) -> String {
+        let p = self.abs(path);
+        match self.fs.mount_of(&p) {
+            Some(m) => { let (_, f) = m.vol.capacity(); format!("{} free on {}", human(f), m.vol.label()) }
+            None => self.free_text(),
+        }
+    }
+
+    fn volumes(&mut self) -> Vec<aurora_gfx::provider::Vol> {
+        let c = self.cred();
+        let mut v = alloc::vec![aurora_gfx::provider::Vol { name: self.fs.label(), path: String::from("/"), fs: String::from("AuraFS"), read_only: false, shared: false }];
+        for m in self.fs.visible(&c) {
+            v.push(aurora_gfx::provider::Vol { name: m.vol.label(), path: m.point(), fs: String::from(m.vol.fs_name()), read_only: m.read_only(), shared: m.access == Access::Everyone });
+        }
+        v
+    }
+
     fn free_text(&mut self) -> String {
         let u = self.fs.usage();
         format!("{} free on {}", human(u.free_blocks * aurafs::BLOCK as u64), self.fs.label())
@@ -889,6 +982,11 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
     fn sphere_note(&mut self, path: &str) -> String {
         let c = self.cred();
         let p = self.abs(path);
+        if let Some(m) = self.fs.mount_of(&p) {
+            let ro = if m.read_only() { ", read-only" } else { "" };
+            let who = match m.access { Access::Everyone => String::from("Public"), Access::User(u) => format!("Private to {}", self.owner_name(u)), Access::Admin => String::from("Private to admin") };
+            return format!("{}  ·  {} disk{}", who, m.vol.fs_name(), ro);
+        }
         match self.fs.stat(&c, &p) {
             Ok(s) => match s.sphere {
                 Sphere::Private => format!("Private to {}", self.owner_name(s.owner)),

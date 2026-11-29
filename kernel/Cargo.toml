@@ -19,5 +19,6 @@ smoltcp = { version = "0.12", default-features = false, features = ["alloc", "me
 aurora-gfx = { path = "../gfx" }
 udsp = { path = "../udsp" }
 aurafs = { path = "../aurafs" }
+aurora-vfs = { path = "../vfs" }
 aush = { path = "../aush" }
 aurora-crypto = { path = "../crypto" }

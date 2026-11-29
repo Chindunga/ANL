@@ -83,6 +83,7 @@ dependencies = [
  "aurafs",
  "aurora-crypto",
  "aurora-gfx",
+ "aurora-vfs",
  "aush",
  "linked_list_allocator",
  "pic8259",
@@ -99,6 +100,7 @@ version = "0.9.0"
 dependencies = [
  "aurafs",
  "aurora-gfx",
+ "aurora-vfs",
  "aush",
  "udsp",
 ]
@@ -124,6 +126,7 @@ dependencies = [
  "aurafs",
  "aurora-crypto",
  "aurora-gfx",
+ "aurora-vfs",
  "crc32fast",
  "hmac",
  "miniz_oxide",

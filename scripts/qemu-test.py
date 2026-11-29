@@ -9,7 +9,7 @@ print = functools.partial(print, flush=True)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.chdir(ROOT)
 os.makedirs("target/shots", exist_ok=True)
-SER, SOCK, DISK, NVME, USB = "target/serial.log", "target/mon.sock", "target/aurora-disk.img", "target/nvme.img", "target/usb-stick.img"
+SER, SOCK, DISK, NVME, USB = "target/serial.log", "target/mon.sock", "target/aurora-disk.img", "target/nvme-fat.img", "target/usb-stick.img"
 KEYS = {' ': 'spc', '/': 'slash', '-': 'minus', '.': 'dot', '~': 'shift-grave_accent', '_': 'shift-minus',
         '"': 'shift-apostrophe', '>': 'shift-dot', ':': 'shift-semicolon', ',': 'comma', '=': 'equal'}
 failures = []
@@ -309,6 +309,78 @@ def boot6():
     print("host aurafs cat (no key):", (cat.stdout + cat.stderr).strip()[:120])
     if "Notes" in cat.stdout: failures.append("host tool read plaintext without a key")
 
+# ---------------- boot 7: the 1.0 file system layer on a FAT32 disk made by mtools
+def fat_host(*args):
+    return subprocess.run(list(args), capture_output=True, text=True, env=dict(os.environ, MTOOLS_SKIP_CHECK="1"))
+
+def fsck_nvme(when):
+    subprocess.run(["dd", "if=" + NVME, "of=target/nvme-part.img", "bs=1M", "skip=1", "count=61", "status=none"])
+    r = fat_host("fsck.fat", "-n", "target/nvme-part.img")
+    print(f"host fsck.fat -n ({when}):", r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr.strip())
+    if r.returncode != 0: failures.append(f"fsck.fat ({when}): {r.stdout}{r.stderr}")
+
+def boot7():
+    if os.path.exists(NVME): fsck_nvme("after six boots")
+    q = Qemu("boot7")
+    wait_for("First frame presented")
+    wait_for(r'vfs: mounted FAT32 "AURORA-DATA" nvme0n1p1 at /media/aurora-data \(admin\)')
+    wait_for(r"vfs: mounted FAT16 [^\n]*read-only boot partition")
+    q.home()
+    signin(q)
+    n = q.mark(); q.click(300, 300); wait_for(r"wm: focus Terminal", n)
+    q.run("wipe")
+    # New disks belong to the admin: alice cannot see or change them.
+    q.run('read "/media/aurora-data/Read me first.txt"', r"out: [^\n]*no such file")
+    q.run("volumes", r"out: [^\n]*no other disks")
+    n = q.mark(); q.run("seek budget"); time.sleep(1.0)
+    if "/media/" in log()[n:]: failures.append("seek showed an admin-only disk to alice")
+    q.run("grant aurora-data everyone", r"out: [^\n]*only the admin")
+    q.run("become admin 0000", r"admin")
+    q.run("volumes", r"out: [^\n]*/media/aurora-data[^\n]*FAT32[^\n]*admin only")
+    q.run("grant aurora-data everyone", r"out: [^\n]*now open to everyone")
+    q.run("become alice " + ALICE_PIN, r"alice")
+    q.run("wipe")
+    # Read what mtools wrote, then write, append, copy, move, make and remove.
+    q.run('read "/media/aurora-data/Read me first.txt"', r"out: Written on the host by mtools")
+    q.run('put "/media/aurora-data/Projects/Notes from Aurora.md" First line from AuroraOS')
+    q.run('add "/media/aurora-data/Projects/Notes from Aurora.md" Second line')
+    q.run('read "/media/aurora-data/Projects/Notes from Aurora.md"', r"out: Second line")
+    q.run('dup ~/notes.md "/media/aurora-data/notes copy.md"')
+    q.run('read "/media/aurora-data/notes copy.md"', r"out: # Notes")
+    q.run('move /media/aurora-data/budget.csv "/media/aurora-data/Projects/Budget 2027.csv"')
+    q.run('nest "/media/aurora-data/Trip photos"')
+    q.run("drop /media/aurora-data/Photos")
+    q.run("look /media/aurora-data", r"out: [^\n]*Trip photos")
+    q.run("seek holiday", r"out: [^\n]*Holiday plan 2027")
+    q.run("seek budget", r"out: [^\n]*Budget 2027")
+    q.run('put /media/qemu-vvfat/x.txt hi', r"out: [^\n]*no such file")   # the boot partition stays admin-only
+    q.run("check", r"out: [^\n]*FAT32 check")
+    q.run("disk", r"out: [^\n]*AURORA-DATA")
+    time.sleep(0.5); q.shot("29-volumes")
+    n = q.mark(); q.run("open /media/aurora-data/Projects"); wait_for(r"files: /media/aurora-data/Projects", n)
+    time.sleep(1.0); q.shot("30-files-disks")
+    n = q.mark(); q.mon("sendkey meta_l-spc"); wait_for(r"find: open", n)
+    q.type("holiday", enter=False); wait_for(r'frame: find=true query="holiday"', n)
+    time.sleep(1.0); q.shot("31-find-disk")
+    q.mon("sendkey esc"); time.sleep(0.5)
+    if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("[fail] in boot7 serial log")
+    q.quit()
+    # Independent checks with dosfstools and mtools on the host.
+    fsck_nvme("after AuroraOS edits")
+    t = fat_host("mtype", "-i", NVME + "@@1M", "::/Projects/Notes from Aurora.md").stdout
+    print("host mtype:", t.strip().replace("\n", " | "))
+    if "First line from AuroraOS" not in t or "Second line" not in t: failures.append("host mtype: edited file content")
+    d = fat_host("mdir", "-i", NVME + "@@1M", "-b", "-/", "::/").stdout
+    print("host mdir:", ", ".join(l.rstrip("/").split("/")[-1] for l in d.splitlines()) if d else "(empty)")
+    for want in ("Budget 2027.csv", "Trip photos", "notes copy.md", "Holiday plan 2027.md"):
+        if want not in d: failures.append(f"host mdir: {want} missing")
+    if "::/budget.csv" in d or "::/Photos" in d: failures.append("host mdir: moved or removed entries still present")
+
+if os.environ.get("ONLY") == "boot7":
+    for f in (DISK, NVME, USB):
+        if os.path.exists(f): os.remove(f)
+    boot7(); print("FAILURES:", failures) if failures else print("BOOT7 PASSED"); sys.exit(1 if failures else 0)
+
 if os.environ.get("ONLY") == "boot6":
     for f in (DISK, NVME, USB):
         if os.path.exists(f): os.remove(f)
@@ -492,6 +564,7 @@ boot3()
 boot4()
 boot5()
 boot6()
+boot7()
 
 
 # ---------------- host side: read the image with the aurafs tool

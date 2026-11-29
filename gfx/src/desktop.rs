@@ -173,7 +173,7 @@ impl Desktop {
         let mut d = Self {
             w, h, fonts, under: Canvas::new(w, h, 0), back: Canvas::new(w, h, 0), wall, wins: Vec::new(), accent, clock,
             term: TermState { lines: boot_log, input: String::new(), history: Vec::new(), hist_pos: 0, prompt: p.prompt(), scroll: 0 },
-            files: FilesState { path: home.clone(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new() },
+            files: FilesState { path: home.clone(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new() },
             notes: NotesState { path: String::new(), text: String::new(), note: String::new(), scroll: 0 },
             settings: SettingsState { rows: Vec::new() },
             find_open: false, query: String::new(), sel: 0, hits: Vec::new(),
@@ -282,8 +282,10 @@ impl Desktop {
         let base = self.files.path.clone();
         self.files.sub = self.files.items.iter().map(|it| if it.folder { p.list(&Self::join(&base, &it.name)).ok().map(|v| v.len()) } else { None }).collect();
         let home = self.home.clone();
-        self.files.rail_counts = apps::rail_rows().iter().map(|(rp, _)| p.list(&apps::expand(rp, &home)).ok().map(|v| v.len())).collect();
-        self.files.free = p.free_text();
+        self.files.devices = p.volumes();
+        let rh = self.wins.iter().find(|w| w.app == App::Files).map(|w| w.r.h).unwrap_or(486.0);
+        self.files.rail_counts = apps::rail_rows(&self.files.devices, rh).iter().map(|r| p.list(&apps::expand(&r.path, &home)).ok().map(|v| v.len())).collect();
+        self.files.free = p.free_text_at(path);
         self.files.note = p.sphere_note(path);
         self.trace.push(format!("files: {} ({} items{})", path, self.files.items.len(),
             if self.files.error.is_some() { ", denied" } else { "" }));
@@ -644,7 +646,7 @@ impl Desktop {
                     return Redraw::Full;
                 }
                 if app == App::Files {
-                    let spans = apps::crumb_spans(&mut self.fonts, &self.files.path, &self.home);
+                    let spans = apps::crumb_spans(&mut self.fonts, &self.files.path, &self.home, &self.files.devices);
                     let last = spans.len().saturating_sub(1);
                     if let Some((_, _, path)) = spans.iter().enumerate().find(|(i, (a, b, _))| *i < last && lx >= *a - 4.0 && lx < *b + 4.0).map(|(_, s)| s.clone()) {
                         self.navigate(&path, p);
@@ -665,8 +667,8 @@ impl Desktop {
         if lx < RAIL_W {
             let (sx, sy, sw, sh) = apps::RAIL_SEARCH;
             if lx >= sx && ly >= sy && lx < sx + sw && ly < sy + sh { self.set_find(true, p); self.under_dirty = true; return; }
-            for (path, ry) in apps::rail_rows() {
-                if ly >= ry && ly < ry + 30.0 { let t = apps::expand(path, &self.home); self.navigate(&t, p); return; }
+            for r in apps::rail_rows(&self.files.devices, h) {
+                if ly >= r.y && ly < r.y + r.h - 2.0 { let t = apps::expand(&r.path, &self.home); self.navigate(&t, p); return; }
             }
             return;
         }

@@ -3,7 +3,7 @@
 use crate::canvas::{mix, Canvas, Color};
 use crate::chrome::controls;
 use crate::icons;
-use crate::provider::{style, Item};
+use crate::provider::{style, Item, Vol};
 use crate::text::{Face, Fonts};
 use crate::theme::*;
 use alloc::format;
@@ -138,27 +138,48 @@ pub struct FilesState {
     pub sub: Vec<Option<usize>>,
     /// Entries in each sidebar place, in `rail_rows()` order.
     pub rail_counts: Vec<Option<usize>>,
+    /// Disks the user may open (root first), from the provider.
+    pub devices: Vec<Vol>,
 }
 
 /// Sidebar rows: (label, path, icon kind). Paths starting with `~` are home-relative.
-pub const RAIL_ITEMS: [(&str, &[(&str, &str, u8)]); 3] = [
+/// The DEVICES section is built from [`Provider::volumes`] at run time.
+pub const RAIL_ITEMS: [(&str, &[(&str, &str, u8)]); 2] = [
     ("PLACES", &[("Home", "~", 0), ("Documents", "~/Documents", 1), ("Downloads", "~/Downloads", 1), ("Projects", "~/Projects", 1)]),
     ("SHARED", &[("Public", "/public", 2), ("Team", "/public/Team", 2), ("Temporary", "/tmp", 2)]),
-    ("DEVICES", &[("Aurora Disk", "/", 3)]),
 ];
 
 pub const RAIL_TOP: f32 = 98.0;
 /// Search pill in the sidebar (opens Find).
 pub const RAIL_SEARCH: (f32, f32, f32, f32) = (12.0, 54.0, RAIL_W - 24.0, 30.0);
 
-/// (path, y) for every rail row in window-local coordinates (rows are 30 high).
-pub fn rail_rows() -> Vec<(&'static str, f32)> {
+/// One sidebar row in window-local coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RailRow { pub section: Option<&'static str>, pub name: String, pub path: String, pub icon: u8, pub y: f32, pub h: f32 }
+
+/// Every rail row for a window `h` high. Devices share what room is left
+/// below SHARED (rows shrink to 24 px, then the rest are left out).
+pub fn rail_rows(devices: &[Vol], h: f32) -> Vec<RailRow> {
     let mut out = Vec::new();
     let mut ry = RAIL_TOP;
-    for (_, items) in RAIL_ITEMS.iter() {
+    for (title, items) in RAIL_ITEMS.iter() {
+        let mut first = true;
         ry += 20.0;
-        for (_, p, _) in items.iter() { out.push((*p, ry)); ry += 32.0; }
+        for (n, p, ic) in items.iter() {
+            out.push(RailRow { section: if first { Some(*title) } else { None }, name: String::from(*n), path: String::from(*p), icon: *ic, y: ry, h: 32.0 });
+            first = false;
+            ry += 32.0;
+        }
         ry += 10.0;
+    }
+    ry += 20.0;
+    let room = (h - 8.0 - ry).max(0.0);
+    let n = devices.len().max(1) as f32;
+    let pitch = (room / n).clamp(24.0, 32.0);
+    for (i, d) in devices.iter().enumerate() {
+        if ry + pitch > h - 4.0 { break; }
+        out.push(RailRow { section: if i == 0 { Some("DEVICES") } else { None }, name: d.name.clone(), path: d.path.clone(), icon: if d.path == "/" { 3 } else { 4 }, y: ry, h: pitch });
+        ry += pitch;
     }
     out
 }
@@ -234,20 +255,30 @@ fn cap(s: &str) -> String {
     match c.next() { Some(f) => f.to_uppercase().chain(c).collect(), None => String::new() }
 }
 
-pub fn files_title(path: &str, home: &str) -> String {
+/// The disk under /media holding `path`: (label, mount point).
+fn device_of<'a>(path: &str, devs: &'a [Vol]) -> Option<&'a Vol> {
+    devs.iter().filter(|d| d.path != "/").find(|d| path == d.path || path.starts_with(&format!("{}/", d.path)))
+}
+
+pub fn files_title(path: &str, home: &str, devs: &[Vol]) -> String {
     if path == home { return String::from("Home"); }
-    if path == "/" { return String::from("Aurora Disk"); }
+    if path == "/" { return devs.first().map(|d| d.name.clone()).unwrap_or_else(|| String::from("Aurora Disk")); }
+    if let Some(d) = device_of(path, devs) { if d.path == path { return d.name.clone(); } }
     cap(path.rsplit('/').next().unwrap_or(path))
 }
 
 /// Breadcrumb segments: (label, path). Home-relative paths start at Home.
-pub fn crumbs(path: &str, home: &str) -> Vec<(String, String)> {
+pub fn crumbs(path: &str, home: &str, devs: &[Vol]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let (mut cur, rest) = if path == home || path.starts_with(&format!("{}/", home)) {
         out.push((String::from("Home"), home.to_string()));
         (home.to_string(), &path[home.len()..])
+    } else if let Some(d) = device_of(path, devs) {
+        // A disk under /media starts its own trail, named by its label.
+        out.push((d.name.clone(), d.path.clone()));
+        (d.path.clone(), &path[d.path.len()..])
     } else {
-        out.push((String::from("Aurora Disk"), String::from("/")));
+        out.push((devs.first().map(|d| d.name.clone()).unwrap_or_else(|| String::from("Aurora Disk")), String::from("/")));
         (String::new(), path)
     };
     for seg in rest.split('/').filter(|s| !s.is_empty()) {
@@ -261,9 +292,9 @@ pub const CRUMB_X: f32 = RAIL_W + 92.0;
 pub const CRUMB_GAP: f32 = 26.0;
 
 /// x ranges of the breadcrumb segments (window-local).
-pub fn crumb_spans(f: &mut Fonts, path: &str, home: &str) -> Vec<(f32, f32, String)> {
+pub fn crumb_spans(f: &mut Fonts, path: &str, home: &str, devs: &[Vol]) -> Vec<(f32, f32, String)> {
     let mut x = CRUMB_X;
-    let cs = crumbs(path, home);
+    let cs = crumbs(path, home, devs);
     let n = cs.len();
     let mut out = Vec::new();
     for (i, (label, p)) in cs.into_iter().enumerate() {
@@ -295,8 +326,25 @@ fn rail_icon(cv: &mut Canvas, icon: u8, x: f32, y: f32, c: Color) {
         0 => icons::home(cv, x, y, 14.0, c, 1.0),
         1 => icons::folder(cv, x - 7.5, y - 8.5, 15.0, mix(c, WHITE, 0.15), c),
         2 => icons::people(cv, x, y, 15.0, c),
-        _ => icons::disk(cv, x, y, 15.0, c, 1.0),
+        3 => icons::disk(cv, x, y, 15.0, c, 1.0),
+        _ => removable(cv, x, y, c),
     }
+}
+
+/// `s` shortened with an ellipsis to fit `maxw`.
+fn fit(f: &mut Fonts, face: Face, size: f32, s: &str, maxw: f32) -> String {
+    if f.measure(face, size, s, 0.0) <= maxw { return s.to_string(); }
+    let mut t: String = s.to_string();
+    while !t.is_empty() { t.pop(); let c = format!("{}...", t.trim_end()); if f.measure(face, size, &c, 0.0) <= maxw { return c; } }
+    String::new()
+}
+
+/// A removable disk: a drive body with an eject mark.
+fn removable(cv: &mut Canvas, x: f32, y: f32, c: Color) {
+    cv.stroke_rrect(x - 7.0, y - 3.0, 14.0, 9.0, 2.5, 1.4, c, 1.0);
+    cv.fill_rrect(x + 2.5, y + 0.5, 2.5, 2.0, 1.0, c, 1.0);
+    cv.line(x - 4.0, y - 5.5, x, y - 9.0, 1.4, c, 1.0);
+    cv.line(x, y - 9.0, x + 4.0, y - 5.5, 1.4, c, 1.0);
 }
 
 fn chevron(cv: &mut Canvas, x: f32, y: f32, c: Color, right: bool) {
@@ -330,25 +378,22 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
     cv.stroke_rrect(sx + sw - kw - 6.0, sy + 7.0, kw, 16.0, 5.0, 1.0, pal.hairline, 1.0);
     f.draw(cv, Face::Semibold, 10.0, sx + sw - kw - 1.0, sy + 18.5, "Ctrl Space", pal.ink3, 1.0, 0.0);
 
-    let mut ry = RAIL_TOP;
-    let mut k = 0;
-    for (title, items) in RAIL_ITEMS.iter() {
-        f.draw(cv, Face::Semibold, T_LABEL, 20.0, ry + 10.0, title, pal.ink3, 1.0, 0.8);
-        ry += 20.0;
-        for (name, p, icon) in items.iter() {
-            let sel = expand(p, home) == s.path;
-            if sel { cv.fill_rrect(10.0, ry, RAIL_W - 20.0, 30.0, 10.0, acc, if pal.dark { 0.20 } else { 0.18 }); }
-            let ic = if sel { if pal.dark { mix(acc, WHITE, 0.2) } else { mix(acc, INK, 0.45) } } else { pal.ink2 };
-            rail_icon(cv, *icon, 30.0, ry + 15.0, ic);
-            f.draw(cv, if sel { Face::Semibold } else { Face::Regular }, T_BODY, 46.0, ry + 19.5, name, if sel { pal.ink } else { pal.ink2 }, 1.0, 0.0);
-            match s.rail_counts.get(k).copied().flatten() {
-                Some(n) => { f.draw_right(cv, Face::Regular, T_SMALL, RAIL_W - 22.0, ry + 19.0, &format!("{}", n), pal.ink3, 1.0); }
-                None => icons::lock(cv, RAIL_W - 32.0, ry + 9.0, 10.0, pal.ink3, 0.8),
-            }
-            ry += 32.0;
-            k += 1;
+    for (k, row) in rail_rows(&s.devices, h).iter().enumerate() {
+        let ry = row.y;
+        if let Some(t) = row.section { f.draw(cv, Face::Semibold, T_LABEL, 20.0, ry - 10.0, t, pal.ink3, 1.0, 0.8); }
+        let rh = row.h - 2.0;
+        let mid = ry + rh * 0.5;
+        let sel = expand(&row.path, home) == s.path;
+        if sel { cv.fill_rrect(10.0, ry, RAIL_W - 20.0, rh, 10.0, acc, if pal.dark { 0.20 } else { 0.18 }); }
+        let ic = if sel { if pal.dark { mix(acc, WHITE, 0.2) } else { mix(acc, INK, 0.45) } } else { pal.ink2 };
+        rail_icon(cv, row.icon, 30.0, mid, ic);
+        let maxw = RAIL_W - 46.0 - 40.0;
+        let name = fit(f, Face::Regular, T_BODY, &row.name, maxw);
+        f.draw(cv, if sel { Face::Semibold } else { Face::Regular }, T_BODY, 46.0, mid + 4.5, &name, if sel { pal.ink } else { pal.ink2 }, 1.0, 0.0);
+        match s.rail_counts.get(k).copied().flatten() {
+            Some(n) => { f.draw_right(cv, Face::Regular, T_SMALL, RAIL_W - 22.0, mid + 4.0, &format!("{}", n), pal.ink3, 1.0); }
+            None => icons::lock(cv, RAIL_W - 32.0, mid - 6.0, 10.0, pal.ink3, 0.8),
         }
-        ry += 10.0;
     }
 
     // Header: back/forward and the breadcrumb.
@@ -357,8 +402,8 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
     cv.fill_rrect(cx0 + 16.0, hy - 14.0, 60.0, 28.0, 14.0, pal.ink, 0.06);
     chevron(cv, cx0 + 33.0, hy, if can_up { pal.ink2 } else { pal.ink3 }, false);
     chevron(cv, cx0 + 59.0, hy, pal.ink3, true);
-    let spans = crumb_spans(f, &s.path, home);
-    let cs = crumbs(&s.path, home);
+    let spans = crumb_spans(f, &s.path, home, &s.devices);
+    let cs = crumbs(&s.path, home, &s.devices);
     let n = cs.len();
     for (i, ((x, x1, _), (label, _))) in spans.iter().zip(cs.iter()).enumerate() {
         if *x1 > w - 120.0 { break; }
@@ -399,7 +444,8 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
         }
         cv.fill_rect(x0 as i32, (hy2 + 7.0) as i32, cw as i32, 1, pal.hairline, 1.0);
     }
-    let in_public = s.path.starts_with("/public") || s.path == "/tmp";
+    let in_public = s.path.starts_with("/public") || s.path == "/tmp"
+        || device_of(&s.path, &s.devices).map(|d| d.shared).unwrap_or(false);
     for sl in &g.slots {
         let it = &s.items[sl.item];
         let sel = s.sel == Some(sl.item);

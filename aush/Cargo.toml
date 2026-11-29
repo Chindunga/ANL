@@ -6,6 +6,7 @@ description = "Aura Shell: AuroraOS command interpreter and numbered system call
 
 [dependencies]
 aurafs = { path = "../aurafs" }
+aurora-vfs = { path = "../vfs" }
 aurora-crypto = { path = "../crypto" }
 udsp = { path = "../udsp" }
 aurora-gfx = { path = "../gfx" }

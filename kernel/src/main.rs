@@ -190,6 +190,8 @@ impl Provider for Console {
         }
     }
     fn free_text(&mut self) -> String { self.s.free_text() }
+    fn free_text_at(&mut self, p: &str) -> String { self.s.free_text_at(p) }
+    fn volumes(&mut self) -> Vec<aurora_gfx::provider::Vol> { self.s.volumes() }
     fn sphere_note(&mut self, p: &str) -> String { self.s.sphere_note(p) }
     fn about(&mut self) -> Vec<(String, String)> { self.s.about() }
     fn complete(&self, pre: &str) -> Vec<String> { self.s.complete(pre) }
@@ -359,7 +361,7 @@ fn try_root(d: Disk, b0: &[u8], desc: &str, now: u64) -> Option<AuraFs<Disk>> {
 
 /// Picks the root volume: the first AuraFS disk (SATA, then NVMe, then IDE),
 /// else the first blank one (formatted), else a RAM volume.
-fn mount_root(now: u64, probes: Vec<hw::Probe>, drives: &mut Vec<String>) -> (AuraFs<Disk>, String) {
+fn mount_root(now: u64, probes: Vec<hw::Probe>, drives: &mut Vec<String>) -> (AuraFs<Disk>, String, Vec<(Disk, String)>) {
     let mut cands: Vec<(Disk, Vec<u8>, String)> = Vec::new();
     for mut p in probes {
         let desc = p.describe();
@@ -386,7 +388,7 @@ fn mount_root(now: u64, probes: Vec<hw::Probe>, drives: &mut Vec<String>) -> (Au
         let (d, b0, desc) = cands.swap_remove(i);
         if let Some(fs) = try_root(d, &b0, &desc, now) {
             for l in drives.iter_mut() { if l.starts_with(&desc) { *l = format!("{}  [AuraFS]  root /", desc); } }
-            return (fs, desc);
+            return (fs, desc, cands.into_iter().map(|c| (c.0, c.2)).collect());
         }
     } else {
         klog!("[warn] no AuraFS or blank disk found; other disks are left untouched");
@@ -395,7 +397,59 @@ fn mount_root(now: u64, probes: Vec<hw::Probe>, drives: &mut Vec<String>) -> (Au
     let _ = aush::seed::populate(&mut fs);
     klog!("[warn] aurafs: using a 16 MiB RAM volume (changes are lost at power off)");
     drives.push(String::from("ram0  16 MiB RAM volume  root /"));
-    (fs, String::from("RAM volume (no disk)"))
+    (fs, String::from("RAM volume (no disk)"), cands.into_iter().map(|c| (c.0, c.2)).collect())
+}
+
+/// A non-root disk in 512-byte sectors for the file system layer.
+struct Raw(vfs::Blocks<Disk>);
+impl vfs::Sectors for Raw {
+    fn sector_count(&self) -> u64 { self.0.sector_count() }
+    fn read_sectors(&mut self, lba: u64, b: &mut [u8]) -> aurafs::Result<()> { self.0.read_sectors(lba, b) }
+    fn write_sectors(&mut self, lba: u64, b: &[u8]) -> aurafs::Result<()> { self.0.write_sectors(lba, b) }
+    fn flush(&mut self) -> aurafs::Result<()> { vfs::Sectors::flush(&mut self.0) }
+    fn restart(&mut self) -> bool { self.0.invalidate(); self.0.inner.restart() }
+}
+
+/// Mounts every readable partition on the other disks under /media. New
+/// disks are admin-only until the admin shares them (`grant`); the boot
+/// partition (an ESP, or any FAT volume holding /EFI/BOOT) is read-only.
+fn mount_others(v: &mut vfs::Vfs<Disk>, others: Vec<(Disk, String)>, drives: &mut Vec<String>, epoch: u64) {
+    use vfs::{fat::Fat, part, Access, Partition, Shared, Volume};
+    for (d, desc) in others {
+        let dev = String::from(desc.split_whitespace().next().unwrap_or("disk"));
+        let mut sh = Shared::new(Raw(vfs::Blocks::new(d)));
+        let parts = part::scan(&mut sh);
+        let mut notes: Vec<String> = Vec::new();
+        for p in parts {
+            let kind = part::identify(&mut sh, p.start);
+            let src = if p.index == 0 { dev.clone() } else { format!("{}p{}", dev, p.index) };
+            if !kind.starts_with("FAT") {
+                if kind != "blank" {
+                    klog!("[info] vfs: {} holds {} ({} table{}) - found, not yet readable", src, kind, p.table, if p.kind.is_empty() { String::new() } else { format!(", {}", p.kind) });
+                    notes.push(format!("{} {} (not yet readable)", src, kind));
+                }
+                continue;
+            }
+            let pd = Partition { disk: sh.clone(), start: p.start, count: p.count };
+            match Fat::mount(pd, false) {
+                Ok(mut f) => {
+                    let boot = p.kind == "ESP" || f.stat("/EFI/BOOT").map(|e| e.dir).unwrap_or(false);
+                    f.set_clock(epoch);
+                    let label = f.label();
+                    let fsn = f.fs_name();
+                    let name = v.mount(alloc::boxed::Box::new(f), &src, boot, Access::Admin);
+                    let i = v.find_mount(&name).unwrap_or(0);
+                    let acc = v.mounts[i].access.key();
+                    klog!("[ ok ] vfs: mounted {} \"{}\" {} at /media/{} ({}{})", fsn, label, src, name, acc, if boot { ", read-only boot partition" } else { "" });
+                    notes.push(format!("{} {} -> /media/{}", src, fsn, name));
+                }
+                Err(e) => { klog!("[warn] vfs: {} looks like {} but did not mount: {:?}", src, kind, e); notes.push(format!("{} {} (mount failed)", src, kind)); }
+            }
+        }
+        if !notes.is_empty() {
+            for l in drives.iter_mut() { if l.starts_with(&desc) { *l = format!("{}  {}", l, notes.join(", ")); } }
+        }
+    }
 }
 
 #[entry]
@@ -525,7 +579,7 @@ fn efi_main() -> Status {
         else { klog!("[warn] dhcp: no lease within 6 s (smoltcp keeps trying in the background)"); }
     }
     let mut drives = Vec::new();
-    let (mut fs, disk) = mount_root(now.epoch(), probes, &mut drives);
+    let (mut fs, disk, others) = mount_root(now.epoch(), probes, &mut drives);
     hw.drives = drives;
     let rec = format!("{} mount #{} {}\n", now.iso(), fs.mounts(), VERSION);
     let _ = fs.write_file(&Cred::KERNEL, "/var/log/boot.log", rec.as_bytes(), true);
@@ -544,7 +598,13 @@ fn efi_main() -> Status {
 
     // 6. Session + desktop.
     let host = Kernel { phys: usable, cpu: hw::cpu_brand(), display: format!("{}x{} UEFI GOP", fb.w, fb.h), disk, hw };
-    let session = Session::new(fs, host, "alice");
+    let mut session = Session::new(fs, host, "alice");
+    {
+        let mut drives = core::mem::take(&mut session.host.hw.drives);
+        mount_others(&mut session.fs, others, &mut drives, now.epoch());
+        session.host.hw.drives = drives;
+        session.mounts_changed();
+    }
     let mut session = Console { s: session, queue: VecDeque::new(), shell: u32::MAX, fresh_cwd: false };
     match start_shell(&mut session) {
         Some(pid) => klog!("[ ok ] Aura Shell ready in user mode (/bin/aush pid {}, ring 3), session alice  -  type `calls` in Terminal", pid),
@@ -602,7 +662,7 @@ fn efi_main() -> Status {
         }
         if let Some(n) = session.s.host.hw.nic.as_mut() {
             n.poll();
-            let fs = &mut session.s.fs;
+            let fs = &mut session.s.fs.root;
             n.serve_step(&mut |path| http_public(fs, path));
             n.poll();
             for l in n.events.drain(..) { serial::write_line(&format!("[ ok ] {}", l)); }
@@ -635,7 +695,7 @@ fn efi_main() -> Status {
         }
         if arch::idt::TICKS.load(Ordering::Relaxed) % 100 == 0 {
             let now = rtc::read().with_offset(TZ_OFFSET_MIN);
-            if now.minute != last_min { last_min = now.minute; desktop.set_clock(now.bar()); redraw = Redraw::Full; }
+            if now.minute != last_min { last_min = now.minute; desktop.set_clock(now.bar()); session.s.fs.set_clock_all(now.epoch()); redraw = Redraw::Full; }
         }
         // User-mode shell: hand it typed lines and serve its calls.
         if session.shell != u32::MAX && !proc::alive(session.shell) {

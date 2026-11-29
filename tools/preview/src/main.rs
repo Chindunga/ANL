@@ -40,6 +40,7 @@ fn main() {
     std::fs::create_dir_all("target/preview").unwrap();
     let only = std::env::args().nth(1).unwrap_or_default();
     if only == "lumen" { lumen(&mut d, &mut s); return; }
+    if only == "disks" { disks(&mut d, &mut s); return; }
     let t = Instant::now();
     d.render();
     println!("first frame {:?}", t.elapsed());
@@ -137,4 +138,21 @@ fn lumen(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     d.render(); save(&d.back, "toast");
     d.set_theme(true); d.navigate("/home/alice/Documents", s); d.render(); save(&d.back, "files-dark-docs");
     flush(d);
+}
+
+/// 1.0 layer: two FAT disks under /media in the Files sidebar (host check only).
+fn disks(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
+    use vfs::{fat::Fat, Access, MemDisk, Volume};
+    let mut a = Fat::mount(MemDisk(vfs::fat::floppy_image("AURORA-DATA", 0xD15C_0001)), false).unwrap();
+    a.make_dir("/Photos").unwrap();
+    a.write("/Holiday plan for Victoria Falls.md", b"# Plan\n", false).unwrap();
+    a.write("/budget 2027.csv", b"a,b\n", false).unwrap();
+    s.fs.mount(Box::new(a), "nvme0n1p1", false, Access::Everyone);
+    let b = Fat::mount(MemDisk(vfs::fat::floppy_image("BACKUP", 0xD15C_0002)), true).unwrap();
+    s.fs.mount(Box::new(b), "usb0", true, Access::Everyone);
+    s.mounts_changed();
+    d.navigate("/media/aurora-data", s);
+    d.render();
+    save(&d.back, "disks");
+    for l in d.trace.drain(..) { println!("  {l}"); }
 }

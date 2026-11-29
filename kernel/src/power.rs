@@ -195,7 +195,7 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, desktop: &mut aurora_gfx::Desktop, fb
     };
     let wake = smp::WAKE_PAGE.load(Ordering::SeqCst);
     if cnt == 0 || wake == 0 || evt == 0 { say(desktop, String::from("[fail] power: ACPI S3 is not available on this machine")); return; }
-    let _ = s.fs.sync();
+    let _ = s.fs.sync_all();
     let _ = aurafs::BlockDevice::flush(s.fs.device());
     serial::write_line(&format!("[ ok ] power: going to sleep (ACPI S3) for {} s, reason: {}", plan.secs, plan.why));
     let parked = crate::proc::park_aps();
@@ -260,6 +260,9 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, desktop: &mut aurora_gfx::Desktop, fb
     let mut log: Vec<String> = Vec::new();
     log.push(String::from(if vga { "[ ok ] resume: display mode restored (Bochs DISPI)" } else { "[warn] resume: unknown display adapter, framebuffer mode not restored" }));
     match s.fs.device().restart() { true => log.push(String::from("[ ok ] resume: root disk restarted")), false => log.push(String::from("[fail] resume: root disk did not come back")) }
+    for (name, ok) in s.fs.restart_mounts() {
+        log.push(if ok { format!("[ ok ] resume: /media/{} disk restarted", name) } else { format!("[fail] resume: /media/{} disk did not come back", name) });
+    }
     s.host.hw.resume(&mut |l| log.push(l));
     smp::forget_aps();
     crate::proc::unpark();

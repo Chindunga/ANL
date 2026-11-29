@@ -53,6 +53,7 @@ pub const INFO: u8 = 0x1B;
 pub const TREE: u8 = 0x1C;
 pub const SHARE: u8 = 0x1D;
 pub const SEAL: u8 = 0x1E;
+pub const VOLUMES: u8 = 0x1F;
 pub const SEEK: u8 = 0x20;
 pub const INDEX: u8 = 0x21;
 pub const ME: u8 = 0x30;
@@ -91,6 +92,8 @@ pub const NET: u8 = 0x73;
 pub const POWER: u8 = 0x74;
 pub const CPU: u8 = 0x75;
 pub const CHECK: u8 = 0x76;
+pub const EJECT: u8 = 0x77;
+pub const GRANT: u8 = 0x78;
 pub const PACK: u8 = 0x80;
 pub const UNPACK: u8 = 0x81;
 pub const SUM: u8 = 0x82;
@@ -108,9 +111,11 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: DRIVES,  name: "drives",  args: "",                about: "every disk: SATA, NVMe, IDE, USB",        alias: "lsblk" },
     CallDef { id: DROP,    name: "drop",    args: "<path>",          about: "delete a file or an empty folder",        alias: "rm" },
     CallDef { id: DUP,     name: "dup",     args: "<from> <to>",     about: "duplicate a file",                        alias: "cp" },
+    CallDef { id: EJECT,   name: "eject",   args: "<volume>",        about: "sync and detach a disk under /media",     alias: "umount" },
     CallDef { id: END,     name: "end",     args: "<pid>",           about: "stop a process you own",                  alias: "kill" },
     CallDef { id: ENROL,   name: "enrol",   args: "<user> <pin>",    about: "create a new account (admin only)",       alias: "useradd" },
     CallDef { id: GO,      name: "go",      args: "[folder]",        about: "change the current folder",               alias: "cd" },
+    CallDef { id: GRANT,   name: "grant",   args: "<volume> everyone|admin|<user>", about: "admin: who may use a disk under /media", alias: "" },
     CallDef { id: HERE,    name: "here",    args: "",                about: "print the current folder",                alias: "pwd" },
     CallDef { id: INDEX,   name: "index",   args: "",                about: "rebuild the universal search index",      alias: "updatedb" },
     CallDef { id: INFO,    name: "info",    args: "<path>",          about: "sphere, owner, size, extents, times",     alias: "stat" },
@@ -152,6 +157,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: UP,      name: "up",      args: "",                about: "time since boot",                         alias: "uptime" },
     CallDef { id: USB,     name: "usb",     args: "",                about: "USB controllers and attached devices",    alias: "lsusb" },
     CallDef { id: VAULT,   name: "vault",   args: "",                about: "encryption at rest, keys and escrow",     alias: "fscrypt" },
+    CallDef { id: VOLUMES, name: "volumes", args: "",                about: "every mounted file system: AuraFS and /media", alias: "mount" },
     CallDef { id: WINS,    name: "wins",    args: "",                about: "list open windows",                       alias: "wmctrl" },
     CallDef { id: WIPE,    name: "wipe",    args: "",                about: "clear the terminal",                      alias: "clear" },
 ];
@@ -161,8 +167,8 @@ pub const ALIASES: &[(&str, u8)] = &[
     ("appearance", THEME), ("cat", READ), ("cd", GO), ("clear", WIPE), ("codesign", TRUST), ("cp", DUP), ("date", TIME), ("df", DISK), ("dmesg", LOG),
     ("echo", SAY), ("exec", RUN), ("find", SEEK), ("free", MEM), ("fsck", CHECK), ("fscrypt", VAULT), ("gunzip", UNPACK), ("gzip", PACK),
     ("help", CALLS_), ("ip", NET), ("kill", END), ("login", UNLOCK), ("ls", LOOK), ("lsblk", DRIVES), ("lscpu", CPU), ("lspci", DEVICES),
-    ("lsusb", USB), ("mkdir", NEST), ("mv", MOVE), ("passwd", REPIN), ("poweroff", POWER), ("ps", TASKS), ("pwd", HERE), ("reboot", RESTART),
-    ("rm", DROP), ("sha256sum", SUM), ("stat", INFO), ("su", BECOME), ("touch", NEW), ("uname", SYS), ("updatedb", INDEX), ("uptime", UP),
+    ("lsusb", USB), ("mkdir", NEST), ("mount", VOLUMES), ("mv", MOVE), ("passwd", REPIN), ("poweroff", POWER), ("ps", TASKS), ("pwd", HERE), ("reboot", RESTART),
+    ("rm", DROP), ("sha256sum", SUM), ("stat", INFO), ("su", BECOME), ("touch", NEW), ("umount", EJECT), ("uname", SYS), ("updatedb", INDEX), ("uptime", UP),
     ("urandom", RANDOM), ("useradd", ENROL), ("users", PEOPLE), ("whoami", ME), ("wmctrl", WINS), ("xdg-open", OPEN), ("xkill", SHUT), ("xlock", AWAY),
 ];
 

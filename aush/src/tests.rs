@@ -202,3 +202,55 @@ fn listing_carries_size_and_access() {
     let p = Provider::list(&mut s, "/public").unwrap();
     assert!(p.iter().all(|i| i.public && !i.encrypted));
 }
+
+#[test]
+fn foreign_disks_are_isolated_until_granted() {
+    use vfs::{fat::Fat, Access, MemDisk};
+    let mut s = session("admin");
+    let stick = Fat::mount(MemDisk(vfs::fat::floppy_image("TRAVEL", 0xCAFE_0001)), false).unwrap();
+    let name = s.fs.mount(std::boxed::Box::new(stick), "usb0", false, Access::Admin);
+    assert_eq!(name, "travel");
+    s.mounts_changed();
+    let t = text(&s.exec("volumes"));
+    assert!(t.contains("/media/travel") && t.contains("FAT12") && t.contains("admin only"), "{}", t);
+    s.exec("put \"/media/travel/Harare trip plan.txt\" day one");
+    s.exec("add \"/media/travel/Harare trip plan.txt\" day two");
+    assert_eq!(text(&s.exec("read \"/media/travel/Harare trip plan.txt\"")), "day one\nday two");
+    assert!(text(&s.exec("seek harare")).contains("/media/travel/Harare trip plan.txt"));
+    // alice signs in on the same machine: the disk does not exist for her.
+    let dev = s.fs.into_device();
+    let stick = Fat::mount(MemDisk(vfs::fat::floppy_image("X", 1)), false).unwrap();
+    let _ = stick;
+    let mut a = Session::new(AuraFs::mount(dev, 9).unwrap(), MockHost, "alice");
+    let travel = s_stick_again();
+    a.fs.mount(std::boxed::Box::new(travel), "usb0", false, Access::Admin);
+    assert!(text(&a.exec("look /media")).trim().is_empty() || !text(&a.exec("look /media")).contains("travel"));
+    { let t = text(&a.exec("read \"/media/travel/Harare trip plan.txt\"")); assert!(t.contains("read:") && !t.contains("day one"), "{}", t); }
+    assert!(!text(&a.exec("seek harare")).contains("/media/travel"));
+    assert!(text(&a.exec("grant travel everyone")).contains("only the admin"));
+    assert!(text(&a.exec("volumes")).contains("no other disks") );
+}
+
+fn s_stick_again() -> vfs::fat::Fat<vfs::MemDisk> {
+    let mut f = vfs::fat::Fat::mount(vfs::MemDisk(vfs::fat::floppy_image("TRAVEL", 0xCAFE_0001)), false).unwrap();
+    vfs::Volume::write(&mut f, "/Harare trip plan.txt", b"day one\nday two", false).unwrap();
+    f
+}
+
+#[test]
+fn granted_disk_is_shared_and_searchable() {
+    use vfs::{fat::Fat, Access, MemDisk};
+    let mut s = session("admin");
+    s.fs.mount(std::boxed::Box::new(s_stick_again()), "usb0", false, Access::Admin);
+    assert!(text(&s.exec("grant travel everyone")).contains("now open to everyone"));
+    let dev = s.fs.into_device();
+    let mut b = Session::new(AuraFs::mount(dev, 9).unwrap(), MockHost, "bob");
+    // The rule was saved under the disk's serial, so it applies on the next mount.
+    b.fs.mount(std::boxed::Box::new(s_stick_again()), "usb0", false, Access::Admin);
+    assert!(text(&b.exec("look /media/travel")).contains("Harare trip plan.txt"));
+    assert!(text(&b.exec("seek harare")).contains("/media/travel/Harare trip plan.txt"));
+    b.exec("move \"/media/travel/Harare trip plan.txt\" \"/media/travel/Plan.txt\"");
+    assert!(text(&b.exec("look /media/travel")).contains("Plan.txt"));
+    assert!(text(&b.exec("check")).contains("FAT12 check"));
+    let _ = Fat::mount(MemDisk(std::vec![0u8; 512]), true).is_err();
+}

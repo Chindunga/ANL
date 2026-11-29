@@ -7,4 +7,5 @@ edition = "2021"
 aurora-gfx = { path = "../../gfx" }
 aurafs = { path = "../../aurafs" }
 aush = { path = "../../aush" }
+aurora-vfs = { path = "../../vfs" }
 udsp = { path = "../../udsp" }

@@ -781,3 +781,28 @@ impl<S: Sectors> Volume for Fat<S> {
     fn restart(&mut self) -> bool { self.dev.restart() }
     fn check(&mut self) -> Result<Vec<String>> { self.verify() }
 }
+
+/// A blank 1.44 MB FAT12 image (no external tools needed; used by tests and
+/// the host preview).
+pub fn floppy_image(label: &str, serial: u32) -> Vec<u8> {
+    let secs = 2880u32;
+    let mut img = alloc::vec![0u8; secs as usize * 512];
+    let b = &mut img[0..512];
+    b[0] = 0xEB; b[1] = 0x3C; b[2] = 0x90;
+    b[3..11].copy_from_slice(b"AURORA  ");
+    b[11..13].copy_from_slice(&512u16.to_le_bytes());
+    b[13] = 1; b[14] = 1; b[16] = 2;
+    b[17..19].copy_from_slice(&224u16.to_le_bytes());
+    b[19..21].copy_from_slice(&(secs as u16).to_le_bytes());
+    b[21] = 0xF0;
+    b[22..24].copy_from_slice(&9u16.to_le_bytes());
+    b[38] = 0x29;
+    b[39..43].copy_from_slice(&serial.to_le_bytes());
+    let mut l = [b' '; 11];
+    for (d, s) in l.iter_mut().zip(label.bytes()) { *d = s.to_ascii_uppercase(); }
+    b[43..54].copy_from_slice(&l);
+    b[54..62].copy_from_slice(b"FAT12   ");
+    b[510] = 0x55; b[511] = 0xAA;
+    for f in 0..2 { let o = (1 + f * 9) * 512; img[o] = 0xF0; img[o + 1] = 0xFF; img[o + 2] = 0xFF; }
+    img
+}

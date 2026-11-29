@@ -49,3 +49,13 @@ app in light and dark) were used as inspiration, not copied:
 | Light and dark | One `Pal` struct (ink, ink2, ink3, surface, surface2, rail, card, hairline, hover) with LIGHT and DARK values; Files, Notes and Settings draw from it |
 
 Type stays Inter (17 px section heads, 76 px hero clock) and JetBrains Mono.
+
+## 1.0 file system layer in Files
+- DEVICES is built at run time from the disks the signed-in user may open:
+  the AuraFS root first, then each disk under `/media`. The root keeps the
+  solid drive icon; other disks use a drive with an eject mark.
+- When several disks are listed, rows shrink from 32 to 24 px so the section
+  fits the window; long labels end in "...".
+- Inside a disk the breadcrumb starts at the disk's label, the footer shows
+  that disk's free space, and the access badge reads "Public · FAT32 disk" or
+  "Private to <user> · FAT32 disk", with the same colours as AuraFS spheres.

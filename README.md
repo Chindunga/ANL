@@ -9,6 +9,13 @@ AHCI SATA, NVMe, USB (xHCI, EHCI and UHCI controllers, hubs) and Intel e1000
 networking. It can sleep (ACPI S3, suspend to RAM) and wake on an RTC alarm,
 on request or on a daily schedule.
 
+The 1.0 file system layer has begun (in development on top of 0.9.0): one tree
+for every disk. AuraFS stays the root `/`; other disks appear under
+`/media/<label>`, and Files, Find and the shell use them the same way. FAT12,
+FAT16 and FAT32 (with long names) can be read and written today; other file
+systems are recognised but not yet readable. See
+[File system layer (1.0 preview)](#file-system-layer-10-preview).
+
 0.9 "Lumen" adds a sign-in screen (blurred wallpaper, clock, account avatars,
 PIN pill, Sleep / Restart / Shut Down), Super+L and a 5-minute idle lock, a
 redesigned Files app (colour-coded layered folder cards, Quick Access, a
@@ -25,13 +32,15 @@ in smoltcp (TCP/IP and a small HTTP server for `/public`) and miniz_oxide +
 crc32fast for gzip. See [Security](#security).
 
 Verified on 2026-11-29 with rustc nightly 1.100, QEMU 10.2.1 and OVMF:
-`./scripts/qemu-test.sh` passes for 0.9.0 (six boots on a q35 machine with SATA, NVMe,
+`./scripts/qemu-test.sh` passes (seven boots; the seventh, added with the 1.0
+file system layer, mounts, shares and edits a FAT32 disk and checks it on the
+host with `fsck.fat` and mtools; the first six, unchanged from 0.9.0, run on a q35 machine with SATA, NVMe,
 xHCI/EHCI/UHCI USB with hubs, keyboard, mouse and sticks, e1000 and HD Audio
 attached; the fourth boot sleeps and wakes twice; the fifth checks the
 open-source components, including HTTP requests from the host; the sixth checks
 encryption at rest, Argon2id unlock, admin escrow, PIN lockout, signed and
 tampered programs, and NX/SMEP/SMAP), and
-`cargo test -p aurora-crypto -p aurafs -p aush -p udsp` passes (45 tests,
+`cargo test` passes (57 tests, 10 of them for the file system layer,
 including an Argon2id known-answer test against the argon2-cffi reference).
 
 ## Open-source components
@@ -82,6 +91,7 @@ that sign-in.
 | `kernel/` | UEFI entry, own page tables, GDT/TSS with ring 3 segments, IDT, PIC + PIT (100 Hz), scheduler and syscalls (`proc.rs`), ELF loader, ACPI, PCI, drivers (`drivers/`: AHCI, NVMe, xHCI, EHCI, UHCI, e1000; ATA PIO fallback), smoltcp glue and HTTP server (`drivers/stack.rs`), PS/2 input, CMOS RTC, COM1, event loop |
 | `userland/` | `aurora_rt` runtime and the user programs installed in `/bin` (`hello`, `primes`, `ticker`, `spin`, `crash`) |
 | `aurafs/` | AuraFS: `no_std` extent-based file system with ownership "spheres" (Private / Public / System), CRC-checked metadata, write-ahead journal and `check` (fsck). See `docs/AURAFS.md` |
+| `vfs/` | File system layer: one tree over AuraFS and the disks under `/media`, per-disk access rules, MBR/GPT partition scanning, file system detection, and the FAT12/16/32 driver with long names (`vfs/src/fat.rs`) |
 | `aush/` | Aura Shell: the call list, accounts (`/etc/aura/users`), the first-boot FHS seed, and the session that runs commands |
 | `gfx/` | `no_std` renderer and window manager: SDF shapes, blur/glass, shadows, text, icons, windows (drag, edge resize, focus, minimise, maximise, close), Terminal, Files, Notes, Settings, Find |
 | `udsp/` | Universal Directory Search Protocol: per-user index; authorisation happens before matching |
@@ -169,6 +179,7 @@ held in a sorted table and resolved by binary search; dispatch is a single
 | `0x1C` | `tree` | - | `[folder]` | folder tree |
 | `0x1D` | `share` | - | `<path>` | make public (everyone may read) |
 | `0x1E` | `seal` | - | `<path>` | make private (owner only) |
+| `0x1F` | `volumes` | `mount` | - | every mounted file system: AuraFS and the disks under /media, with size, free space and who may use them |
 | `0x20` | `seek` | `find` | `<query>` | universal search: your files + public |
 | `0x21` | `index` | `updatedb` | - | rebuild the universal search index |
 | `0x30` | `me` | `whoami` | - | who you are signed in as |
@@ -184,9 +195,9 @@ held in a sorted table and resolved by binary search; dispatch is a single
 | `0x41` | `mem` | `free` | - | memory in use and available |
 | `0x42` | `up` | `uptime` | - | time since boot |
 | `0x43` | `time` | `date` | - | local date and time |
-| `0x44` | `disk` | `df` | - | volume usage and AuraFS details |
+| `0x44` | `disk` | `df` | - | usage of AuraFS and of every disk under /media you may use |
 | `0x45` | `log` | `dmesg` | - | kernel boot log |
-| `0x46` | `sync` | - | - | flush the volume to disk |
+| `0x46` | `sync` | - | - | flush every volume to disk |
 | `0x47` | `restart` | `reboot` | - | sync disks and reboot |
 | `0x48` | `wipe` | `clear` | - | clear the terminal |
 | `0x49` | `say` | `echo` | `<text>` | print text |
@@ -205,7 +216,9 @@ held in a sorted table and resolved by binary search; dispatch is a single
 | `0x73` | `net` | `ip` | `[ping\|dns\|udp\|get\|serve ...]` | interface and DHCP lease; `net ping <ip>`, `net dns <name>`, `net udp <ip> <port> <text>`, `net get <ip> <port> <path>`; `net serve [port\|stop]` serves `/public` read-only over HTTP (admin only) |
 | `0x74` | `power` | `poweroff` | `[off\|sleep [s]\|schedule\|status]` | `power` / `power off`: sync and power off (S5, admin only). `power sleep 30`: suspend to RAM (S3) and wake on the RTC alarm 30 s later (any user). `power schedule sleep 23:00 wake 07:00`: daily schedule in `/etc/aura/power` (admin only; `power schedule off` removes it). `power status`: S3 support and sleep history |
 | `0x75` | `cpu` | `lscpu` | - | processor model, features and cores |
-| `0x76` | `check` | `fsck` | - | verify the volume and its journal |
+| `0x76` | `check` | `fsck` | - | verify the volume and its journal, and every disk under /media you may use |
+| `0x77` | `eject` | `umount` | `<volume>` | sync and detach a disk under /media |
+| `0x78` | `grant` | - | `<volume> everyone\|admin\|<user>` | admin only: who may use a disk under /media (remembered per disk) |
 | `0x80` | `pack` | `gzip` | `<file>` | gzip-compress a file to `<file>.gz` |
 | `0x81` | `unpack` | `gunzip` | `<file.gz> [to]` | expand a gzip file (CRC-32 and size checked) |
 | `0x82` | `sum` | `sha256sum` | `<file>` | SHA-256 digest of a file |
@@ -263,6 +276,61 @@ sockets for user programs (networking is a kernel service reached through
 shell commands), audio output, native GPU drivers, and
 interrupt-driven I/O (drivers are polled).
 
+## File system layer (1.0 preview)
+Files, Find and the shell see one tree. AuraFS is the root `/`. Every other
+disk is scanned at boot (MBR or GPT, or a file system on the whole disk), each
+partition's file system is identified, and readable ones are mounted under
+`/media/<label>` (for example `/media/aurora-data`). The Files sidebar lists
+them under DEVICES and the breadcrumb starts at the disk's label.
+
+| File system | Detect | Read | Write |
+|---|---|---|---|
+| AuraFS | yes | yes | yes (root `/`) |
+| FAT12 / FAT16 / FAT32 with long names (VFAT) | yes | yes | yes: create, replace, append, folders, rename and move, delete |
+| exFAT, NTFS, ext2/3/4, XFS, Btrfs, APFS, HFS+, ISO 9660 | yes | not yet | not yet |
+
+Access works the same way as the rest of the system:
+- A newly found disk is admin-only. Other users cannot list it, open it or
+  find its files (it does not appear in `/media` for them).
+- The admin shares it with `grant <disk> everyone` or with one user
+  (`grant <disk> alice`). The rule is saved in `/etc/aura/volumes` by the
+  disk's file system and serial number, so it applies the next time the disk
+  is found. Shared disks show as Public in Files.
+- FAT has no owners or permissions, so a disk is shared or private as a whole.
+  `share`/`seal` on single files under `/media` are refused.
+- The boot partition (an EFI system partition, or any FAT volume with
+  `/EFI/BOOT`) is mounted read-only.
+- Changes are written through to the disk at once (FAT copies and FSInfo
+  included), so a disk can be removed after any command; `eject` also syncs.
+- Copying between AuraFS and a FAT disk works in both directions (a Private
+  AuraFS file is decrypted by its owner on the way out, and files that arrive
+  in a home folder become the user's). Moving folders between disks is not
+  supported yet; files are fine.
+
+How it was checked:
+- `cargo test -p aurora-vfs` (10 tests): images are made by `mkfs.fat`
+  (FAT12, FAT16, FAT32) and filled by mtools, then changed by AuroraOS's
+  driver (long and Unicode names, multi-cluster files, appends, folders that
+  outgrow one cluster, renames across folders, deletes), and then checked by
+  `fsck.fat -n` and read back with `mtype`/`mdir`/`mcopy`. MBR and GPT disks
+  made by `sfdisk` are scanned, and the per-disk access rules are tested.
+- Boot 7 of `qemu-test.py`: the NVMe drive is a GPT disk with a FAT32
+  partition made by `mkfs.fat` and filled by mtools on the host. AuroraOS
+  mounts it at `/media/aurora-data` (admin-only); alice cannot see it until
+  the admin runs `grant aurora-data everyone`; then she reads, writes,
+  appends, copies, moves, makes and removes on it, Find and `seek` find its
+  files, and `check` is clean. Afterwards, on the host, `fsck.fat -n` passes
+  and `mtype`/`mdir` show the edits.
+
+Real QEMU captures from boot 7:
+[Files on the FAT32 disk](docs/screenshots/qemu-30-files-disks.png),
+[Find hitting a file on it](docs/screenshots/qemu-31-find-disk.png),
+[`check` and `disk` covering both volumes](docs/screenshots/qemu-29-volumes.png).
+
+Not yet: USB sticks are detected but not mounted (the USB storage driver only
+reads so far), exFAT/NTFS/ext4/ISO 9660/APFS reading, ext4 writing, hot plug
+(disks are scanned at boot), and moving folders between disks.
+
 ## Isolation model
 - Every node has an owner and a sphere. Private nodes are readable only by
   their owner and the administrator; Public nodes by everyone; System nodes
@@ -270,6 +338,8 @@ interrupt-driven I/O (drivers are polled).
 - Users can create files only in their own home or in Public folders.
 - Listings and Find silently skip anything the caller cannot read, so other
   users' files are not even visible by name.
+- Disks under `/media` are admin-only until the admin shares them with
+  everyone or with one user (see the file system layer above).
 
 ## Honest status
 - 0.9 sign-in screen, Super+L, account switching, lock-screen Sleep and Shut

@@ -21,8 +21,25 @@ cp "${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}" target/OVMF_VARS.fd
 DISK=${DISK:-target/aurora-disk.img}
 [[ -f "$DISK" ]] || { truncate -s 32M "$DISK"; echo "created blank $DISK (32 MiB)"; }
 # Second drive on NVMe and a USB flash drive (FAT, made once) for the hardware tests.
-NVME=${NVME:-target/nvme.img}
-[[ -f "$NVME" ]] || truncate -s 64M "$NVME"
+# The NVMe drive is a GPT disk with one FAT32 partition ("AURORA-DATA"),
+# filled by mtools, so the file system layer is tested against volumes made
+# by other systems' tools. It mounts at /media/aurora-data.
+NVME=${NVME:-target/nvme-fat.img}
+if [[ ! -f "$NVME" ]]; then
+  truncate -s 64M "$NVME"
+  printf 'label: gpt\nstart=2048, size=124928, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name="Aurora Data"\n' | sfdisk -q "$NVME"
+  mkfs.fat -F 32 -s 1 -n AURORA-DATA --offset 2048 "$NVME" 62464 >/dev/null 2>&1
+  T=$(mktemp -d)
+  printf 'Written on the host by mtools. AuroraOS reads and edits this FAT32 volume.\n' > "$T/Read me first.txt"
+  printf 'Victoria Falls, Hwange, Kariba\n' > "$T/Holiday plan 2027.md"
+  printf 'month,amount\nJan,120\nFeb,95\n' > "$T/budget.csv"
+  export MTOOLS_SKIP_CHECK=1
+  mmd -i "$NVME@@1M" ::/Photos ::/Projects
+  mcopy -i "$NVME@@1M" "$T/Read me first.txt" "$T/budget.csv" ::/
+  mcopy -i "$NVME@@1M" "$T/Holiday plan 2027.md" ::/Projects/
+  rm -rf "$T"
+  echo "created $NVME (GPT, FAT32 AURORA-DATA)"
+fi
 USBIMG=${USBIMG:-target/usb-stick.img}
 if [[ ! -f "$USBIMG" ]]; then
   truncate -s 16M "$USBIMG"
