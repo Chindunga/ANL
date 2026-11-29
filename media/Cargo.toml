@@ -1,0 +1,13 @@
+[package]
+name = "aurora-media"
+version = "1.0.0"
+edition = "2021"
+description = "AuroraOS media: WAV, MP3 and MJPEG-in-AVI decoding, resampling and audio-clocked A/V sync (no_std)"
+
+[lib]
+name = "media"
+
+[dependencies]
+nanomp3 = { version = "0.2", default-features = false, features = ["alloc", "layer12"] }
+zune-jpeg = { version = "0.4", default-features = false }
+zune-core = { version = "0.4", default-features = false }

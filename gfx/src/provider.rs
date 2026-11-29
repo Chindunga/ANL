@@ -47,6 +47,20 @@ pub struct Run { pub lines: Vec<String>, pub effects: Vec<Effect> }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Vol { pub name: String, pub path: String, pub fs: String, pub read_only: bool, pub shared: bool }
 
+/// What the Player shows about an opened media file.
+#[derive(Clone, Debug, Default)]
+pub struct MediaInfo {
+    pub title: String,
+    pub video: String,
+    pub audio: String,
+    pub output: String,
+    pub dur_ms: u64,
+}
+
+/// Player buttons and keys, handed to the kernel (see `Desktop::media_requests`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaCtl { Toggle, Stop }
+
 pub trait Provider {
     fn user_name(&self) -> String;
     fn is_admin(&self) -> bool;
@@ -77,6 +91,8 @@ pub trait Provider {
     fn sign_in(&mut self, _user: &str, _pin: &str) -> Result<(), String> { Err(String::from("sign-in is not available")) }
     /// Sleep, restart or shut down from the sign-in screen.
     fn power(&mut self, _a: Power) -> Result<(), String> { Err(String::from("not available here")) }
+    /// Opens a WAV, MP3 or AVI file and starts playing it.
+    fn media_open(&mut self, _path: &str) -> Result<MediaInfo, String> { Err(String::from("media playback is not available here")) }
 }
 
 /// Terminal line styles, encoded as a leading control character so plain

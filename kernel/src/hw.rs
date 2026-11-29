@@ -1,6 +1,8 @@
 //! Hardware bring-up: PCI enumeration, driver binding, drive inventory and
 //! the reports behind the shell's hardware calls (0x70..0x75).
-use crate::drivers::{acpi::Acpi, ahci, e1000::{self, E1000}, ehci::Ehci, stack::Net, nvme::Nvme, pci, uhci::Uhci, usb::Bus, xhci::{self, Xhci}};
+pub type Shared<T> = alloc::rc::Rc<core::cell::RefCell<T>>;
+pub fn shared<T>(t: T) -> Shared<T> { alloc::rc::Rc::new(core::cell::RefCell::new(t)) }
+use crate::drivers::{acpi::Acpi, ahci, e1000::{self, E1000}, ehci::Ehci, hda::Hda, stack::Net, nvme::Nvme, pci, uhci::Uhci, usb::Bus, xhci::{self, Xhci}};
 use crate::paging;
 use alloc::format;
 use alloc::string::String;
@@ -10,18 +12,23 @@ use aurafs::BlockDevice;
 pub struct Hw {
     pub pci: Vec<pci::Dev>,
     pub acpi: Option<Acpi>,
-    pub xhci: Option<Xhci>,
-    pub ehci: Vec<Bus<Ehci>>,
-    pub uhci: Vec<Bus<Uhci>>,
+    /// Shared with mounted USB sticks (see `usb::UsbDisk`).
+    pub xhci: Option<Shared<Xhci>>,
+    pub ehci: Vec<Shared<Bus<Ehci>>>,
+    pub uhci: Vec<Shared<Bus<Uhci>>>,
     pub nic: Option<Net>,
     pub net_log: Vec<String>,
     pub drives: Vec<String>,
     pub audio: Vec<String>,
+    /// The first HD Audio controller with a usable output path.
+    pub hda: Option<Hda>,
     pub gpu: Vec<String>,
 }
 
 /// A disk candidate for the root volume.
 pub enum Probe { Ahci(ahci::Disk), Nvme(Nvme) }
+
+fn drivers_hda_kib() -> usize { crate::drivers::hda::BUF_BYTES / 1024 }
 
 fn bind(d: &mut pci::Dev, name: &'static str) { d.driver = name; d.enable(); }
 
@@ -31,7 +38,7 @@ pub fn bring_up(acpi: Option<Acpi>, log: &mut dyn FnMut(String)) -> (Hw, Vec<Pro
     let mut devs = pci::scan();
     log(format!("[ ok ] PCI: {} functions on {} buses", devs.len(), {
         let mut b: Vec<u8> = devs.iter().map(|d| d.bus).collect(); b.dedup(); b.len() }));
-    let mut hw = Hw { pci: Vec::new(), acpi, xhci: None, ehci: Vec::new(), uhci: Vec::new(), nic: None, net_log: Vec::new(), drives: Vec::new(), audio: Vec::new(), gpu: Vec::new() };
+    let mut hw = Hw { pci: Vec::new(), acpi, xhci: None, ehci: Vec::new(), uhci: Vec::new(), nic: None, net_log: Vec::new(), drives: Vec::new(), audio: Vec::new(), hda: None, gpu: Vec::new() };
     let mut disks = Vec::new();
     for d in devs.iter_mut() {
         match (d.class, d.subclass, d.prog_if) {
@@ -68,7 +75,7 @@ pub fn bring_up(acpi: Option<Acpi>, log: &mut dyn FnMut(String)) -> (Hw, Vec<Pro
                     Some(mut x) => {
                         x.enumerate();
                         for l in x.log.drain(..) { log(format!("[ ok ] usb: {}", l)); }
-                        hw.xhci = Some(x);
+                        hw.xhci = Some(shared(x));
                     }
                     None => log(String::from("[fail] xHCI controller reset failed")),
                 }
@@ -83,7 +90,7 @@ pub fn bring_up(acpi: Option<Acpi>, log: &mut dyn FnMut(String)) -> (Hw, Vec<Pro
                         b.enumerate();
                         log(format!("[ ok ] EHCI {} at {:#x}: {} ports, {} device(s)", d.slot(), bar, b.hc_ports(), b.devices.len()));
                         for l in b.log.drain(..) { log(format!("[ ok ] usb: {}", l)); }
-                        hw.ehci.push(b);
+                        hw.ehci.push(shared(b));
                     }
                     None => log(String::from("[fail] EHCI controller reset failed")),
                 }
@@ -101,7 +108,7 @@ pub fn bring_up(acpi: Option<Acpi>, log: &mut dyn FnMut(String)) -> (Hw, Vec<Pro
                         b.enumerate();
                         log(format!("[ ok ] UHCI {} at io {:#x}: {} ports, {} device(s)", d.slot(), io, b.hc_ports(), b.devices.len()));
                         for l in b.log.drain(..) { log(format!("[ ok ] usb: {}", l)); }
-                        hw.uhci.push(b);
+                        hw.uhci.push(shared(b));
                     }
                     None => log(String::from("[fail] UHCI controller reset failed")),
                 }
@@ -120,7 +127,21 @@ pub fn bring_up(acpi: Option<Acpi>, log: &mut dyn FnMut(String)) -> (Hw, Vec<Pro
                     None => log(String::from("[fail] e1000: EEPROM read failed")),
                 }
             }
-            (0x04, 0x03, _) => { d.driver = "hda (detected)"; hw.audio.push(format!("{} {}", d.slot(), pci_label(d))); }
+            (0x04, 0x03, _) => {
+                hw.audio.push(format!("{} {}", d.slot(), pci_label(d)));
+                if hw.hda.is_some() { d.driver = "hda (second controller, unused)"; continue; }
+                bind(d, "hda");
+                let bar = d.bar(0);
+                paging::map_mmio(bar, 0x4000);
+                match Hda::init(bar) {
+                    Some(mut h) => {
+                        for l in h.log.drain(..) { log(format!("[ ok ] audio: {}", l)); }
+                        if h.ready() { log(format!("[ ok ] audio: 48 kHz 16-bit stereo output stream ready on {} (DMA ring {} KiB, LPIB clock)", h.pin_kind, drivers_hda_kib())); }
+                        hw.hda = Some(h);
+                    }
+                    None => log(String::from("[fail] HDA controller reset failed")),
+                }
+            }
             (0x03, _, _) => { d.driver = "uefi-gop"; hw.gpu.push(format!("{} {}", d.slot(), pci_label(d))); }
             (0x06, _, _) => { d.driver = "bridge"; }
             _ => {}
@@ -218,14 +239,17 @@ impl Hw {
     pub fn usb(&self) -> Vec<String> {
         let mut v = Vec::new();
         if let Some(x) = &self.xhci {
+            let x = x.borrow();
             v.push(format!("{}xHCI {}.{:x} (USB 3)  -  {} ports, {} devices", aush_head(), x.version >> 8, x.version & 0xFF, x.ports, x.devices.len()));
             v.extend(x.describe().into_iter().map(|l| format!("  {}", l)));
         }
         for b in &self.ehci {
+            let b = b.borrow();
             v.push(format!("{}EHCI (USB 2.0)  -  {} ports, {} devices", aush_head(), b.hc_ports(), b.devices.len()));
             v.extend(b.describe().into_iter().map(|l| format!("  {}", l)));
         }
         for b in &self.uhci {
+            let b = b.borrow();
             v.push(format!("{}UHCI (USB 1.1)  -  {} ports, {} devices", aush_head(), b.hc_ports(), b.devices.len()));
             v.extend(b.describe().into_iter().map(|l| format!("  {}", l)));
         }
@@ -234,17 +258,17 @@ impl Hw {
     }
 
     pub fn usb_count(&self) -> usize {
-        self.xhci.as_ref().map(|x| x.devices.len()).unwrap_or(0) + self.ehci.iter().map(|b| b.devices.len()).sum::<usize>()
-            + self.uhci.iter().map(|b| b.devices.len()).sum::<usize>()
+        self.xhci.as_ref().map(|x| x.borrow().devices.len()).unwrap_or(0) + self.ehci.iter().map(|b| b.borrow().devices.len()).sum::<usize>()
+            + self.uhci.iter().map(|b| b.borrow().devices.len()).sum::<usize>()
     }
 
     /// Storage lines of every USB bus (for `drives`).
     pub fn usb_storage(&self) -> Vec<String> {
         let mut v: Vec<String> = Vec::new();
         let mut add = |kind: &str, lines: Vec<String>| for l in lines.iter().filter(|l| l.contains(" B = ")) { v.push(format!("usb  {}  {}", kind, l.trim())); };
-        if let Some(x) = &self.xhci { add("xhci", x.describe()); }
-        for b in &self.ehci { add("ehci", b.describe()); }
-        for b in &self.uhci { add("uhci", b.describe()); }
+        if let Some(x) = &self.xhci { add("xhci", x.borrow().describe()); }
+        for b in &self.ehci { add("ehci", b.borrow().describe()); }
+        for b in &self.uhci { add("uhci", b.borrow().describe()); }
         v
     }
 
@@ -381,14 +405,18 @@ impl Hw {
                 (0x0C, 0x03, 0x30) if self.xhci.is_some() => {
                     d.enable();
                     match Xhci::init(d.bar(0)) {
-                        Some(mut x) => { x.enumerate(); log(format!("[ ok ] resume: xHCI back, {} device(s)", x.devices.len())); x.log.clear(); self.xhci = Some(x); }
+                        Some(mut x) => {
+                            x.enumerate(); log(format!("[ ok ] resume: xHCI back, {} device(s)", x.devices.len())); x.log.clear();
+                            // Replace in place so mounted sticks keep their handle.
+                            match &self.xhci { Some(old) => *old.borrow_mut() = x, None => self.xhci = Some(shared(x)) }
+                        }
                         None => { log(String::from("[fail] resume: xHCI reset failed")); self.xhci = None; }
                     }
                 }
                 (0x0C, 0x03, 0x20) => {
                     d.enable();
                     if let Some(e) = Ehci::init(d.bar(0), d) {
-                        let mut b = Bus::new(e, "ehci"); b.enumerate(); b.log.clear();
+                        let mut b = Bus::new(e, "ehci"); b.enumerate(); for l in b.log.drain(..).filter(|l| l.contains("failed")) { log(format!("[warn] resume: {}", l)); }
                         log(format!("[ ok ] resume: EHCI {} back, {} device(s)", d.slot(), b.devices.len()));
                         ehci.push(b);
                     } else { log(format!("[fail] resume: EHCI {} reset failed", d.slot())); }
@@ -399,10 +427,16 @@ impl Hw {
                     let leg = d.read(0xC0);
                     d.write(0xC0, (leg & 0xFFFF_0000) | 0x8F00);
                     if let Some(u) = Uhci::init((d.read(0x20) & 0xFFE0) as u16) {
-                        let mut b = Bus::new(u, "uhci"); b.enumerate(); b.log.clear();
+                        let mut b = Bus::new(u, "uhci"); b.enumerate(); for l in b.log.drain(..).filter(|l| l.contains("failed")) { log(format!("[warn] resume: {}", l)); }
                         log(format!("[ ok ] resume: UHCI {} back, {} device(s)", d.slot(), b.devices.len()));
                         uhci.push(b);
                     } else { log(format!("[fail] resume: UHCI {} reset failed", d.slot())); }
+                }
+                (0x04, 0x03, _) if self.hda.is_some() => {
+                    d.enable();
+                    let h = self.hda.as_mut().unwrap();
+                    if h.resume() { log(format!("[ ok ] resume: HD Audio back ({})", h.pin_kind)); }
+                    else { log(String::from("[warn] resume: HD Audio did not come back")); }
                 }
                 (0x02, 0x00, _) if d.driver == "e1000" => {
                     d.enable();
@@ -422,7 +456,8 @@ impl Hw {
                 _ => {}
             }
         }
-        self.ehci = ehci;
-        self.uhci = uhci;
+        // Replace in place so mounted sticks keep their handle.
+        for (i, b) in ehci.into_iter().enumerate() { match self.ehci.get(i) { Some(old) => *old.borrow_mut() = b, None => self.ehci.push(shared(b)) } }
+        for (i, b) in uhci.into_iter().enumerate() { match self.uhci.get(i) { Some(old) => *old.borrow_mut() = b, None => self.uhci.push(shared(b)) } }
     }
 }

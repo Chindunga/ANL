@@ -41,9 +41,12 @@ fn bpb(s: &[u8]) -> Option<Bpb> {
     Some(Bpb { bps, spc, reserved, nfats, root_entries, total, fat_sz })
 }
 
-/// FAT type by cluster count, as the specification defines it.
+/// FAT type by cluster count, as the specification defines it, except that
+/// a volume with no 16-bit FAT size and no fixed root directory is FAT32
+/// whatever its size (mkfs.fat -F 32 makes small ones; Linux reads them so).
 pub fn kind_of(s0: &[u8]) -> Option<FatKind> {
     let b = bpb(s0)?;
+    if le16(s0, 22) == 0 && b.root_entries == 0 { return Some(FatKind::Fat32); }
     let root_secs = (b.root_entries * 32 + b.bps - 1) / b.bps;
     let meta = b.reserved + b.nfats * b.fat_sz + root_secs;
     if b.total <= meta { return None; }
@@ -97,7 +100,7 @@ pub fn checksum(short: &[u8; 11]) -> u8 {
 
 // ---- dates (FAT stores local time; Aurora treats it as UTC)
 
-fn civil(days: i64) -> (i64, u32, u32) {
+pub fn civil(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -109,7 +112,7 @@ fn civil(days: i64) -> (i64, u32, u32) {
     (yoe + era * 400 + (m <= 2) as i64, m, d)
 }
 
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);

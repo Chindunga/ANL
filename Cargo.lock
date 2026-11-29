@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "aurora-gfx"
-version = "0.9.0"
+version = "1.0.0-pre"
 dependencies = [
  "fontdue",
  "libm",
@@ -78,13 +78,15 @@ dependencies = [
 
 [[package]]
 name = "aurora-kernel"
-version = "0.9.0"
+version = "1.0.0-pre"
 dependencies = [
  "aurafs",
  "aurora-crypto",
  "aurora-gfx",
+ "aurora-media",
  "aurora-vfs",
  "aush",
+ "libm",
  "linked_list_allocator",
  "pic8259",
  "smoltcp",
@@ -92,6 +94,15 @@ dependencies = [
  "udsp",
  "uefi",
  "x86_64",
+]
+
+[[package]]
+name = "aurora-media"
+version = "1.0.0"
+dependencies = [
+ "nanomp3",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -114,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "aurora-vfs"
-version = "0.9.0"
+version = "1.0.0-pre"
 dependencies = [
  "aurafs",
 ]
@@ -514,6 +525,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanomp3"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "acd9a8d0592a17ee5211aae2f976e6dc2f6846135d1f49665b3f19a7afd23435"
+dependencies = [
+ "nanomp3-core",
+]
+
+[[package]]
+name = "nanomp3-core"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63fa2238e662d3d3c1a71168b3278f23422cf9bf76f6943ee6b1c2581d74eb5c"
+
+[[package]]
 name = "opaque-debug"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -875,4 +901,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "zune-core"
+version = "0.4.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f423a2c17029964870cfaabb1f13dfab7d092a62a29a89264f4d36990ca414a"
+
+[[package]]
+name = "zune-jpeg"
+version = "0.4.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29ce2c8a9384ad323cf564b67da86e21d3cfdff87908bc1223ed5c99bc792713"
+dependencies = [
+ "zune-core",
 ]

@@ -1,0 +1,334 @@
+//! Host tests for ext2/3/4, exFAT, NTFS, ISO 9660 and APFS. Images are made
+//! by the reference tools (e2fsprogs, exfatprogs, ntfs-3g, xorriso) or come
+//! from dfVFS (made by macOS, Windows and Linux); results are judged by
+//! independent readers (e2fsck, debugfs, fsck.exfat, dump.exfat, ntfscat,
+//! 7-Zip). Each test is skipped when its tools are missing.
+use super::*;
+extern crate std;
+use std::process::Command;
+use std::string::String;
+use std::vec::Vec;
+
+fn tool(name: &str) -> bool { Command::new("sh").arg("-c").arg(format!("command -v {} >/dev/null", name)).status().map(|s| s.success()).unwrap_or(false) }
+fn tools(t: &[&str]) -> bool { t.iter().all(|t| tool(t)) }
+fn tmp(name: &str) -> String { format!("{}/aurora-fs-{}-{}", std::env::temp_dir().display(), std::process::id(), name) }
+fn run(cmd: &str) -> (bool, String) {
+    let o = Command::new("sh").arg("-c").arg(cmd).output().unwrap();
+    (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+}
+fn sh(cmd: &str) -> String { let (ok, out) = run(cmd); assert!(ok, "{} failed: {}", cmd, out); out }
+fn names(v: &mut dyn Volume, p: &str) -> Vec<String> { let mut n: Vec<String> = v.list(p).unwrap().into_iter().map(|e| e.name).collect(); n.sort(); n }
+fn disk(path: &str) -> Shared<MemDisk> { Shared::new(MemDisk(std::fs::read(path).unwrap())) }
+fn save(d: &Shared<MemDisk>, path: &str) { std::fs::write(path, &d.0.borrow().0).unwrap(); }
+fn pattern(n: usize, k: u32) -> Vec<u8> { (0..n as u32).map(|i| (i.wrapping_mul(k) % 251) as u8).collect() }
+fn testdata(name: &str) -> String {
+    let out = tmp(name);
+    sh(&format!("gunzip -c {}/testdata/{}.raw.gz > {}", env!("CARGO_MANIFEST_DIR"), name, out));
+    out
+}
+const PASSWORDS: &[u8] = b"place,user,password\nbank,joesmith,superrich\nalarm system,-,1234\ntreasure chest,-,1111\nuber secret laire,admin,admin\n";
+const A_FILE: &[u8] = b"This is a text file.\n\nWe should be able to parse it.\n";
+
+/// The dfVFS images all hold the same files; check them through `kind`.
+fn dfvfs(name: &str, kind: &str) -> Vec<Box<dyn Volume>> {
+    let p = testdata(name);
+    let d = disk(&p);
+    let parts = part::scan(&mut d.clone());
+    let (start, count) = parts.first().map(|p| (p.start, p.count)).unwrap_or((0, d.sector_count()));
+    let mut dev = Partition { disk: d.clone(), start, count };
+    assert_eq!(part::identify(&mut dev, 0), kind);
+    let mut notes = Vec::new();
+    let vols = open_volumes(dev, kind, true, &mut notes).unwrap();
+    assert!(!vols.is_empty(), "{:?}", notes);
+    vols
+}
+fn check_dfvfs(v: &mut dyn Volume, upper: bool) {
+    let (pw, dir, af, other) = if upper { ("/PASSWORDS.TXT", "/A_DIRECTORY", "/A_DIRECTORY/A_FILE", "/A_DIRECTORY/ANOTHER_FILE") }
+        else { ("/passwords.txt", "/a_directory", "/a_directory/a_file", "/a_directory/another_file") };
+    assert_eq!(v.read(pw).unwrap(), PASSWORDS);
+    assert_eq!(v.read(af).unwrap(), A_FILE);
+    assert_eq!(v.read(other).unwrap(), b"This is another file.\n");
+    assert_eq!(v.stat(pw).unwrap().size, 116);
+    assert!(v.stat(dir).unwrap().dir);
+    assert!(v.write("/x", b"x", false).is_err() || !v.read_only());
+}
+
+// ---------------------------------------------------------------- ISO 9660
+
+#[test]
+fn iso9660_from_dfvfs() {
+    if !tools(&["gunzip"]) { return; }
+    let mut v = dfvfs("iso9660", "ISO 9660");
+    let n = names(&mut *v[0], "/");
+    assert!(n.contains(&"PASSWORDS.TXT".into()) || n.contains(&"passwords.txt".into()), "{:?}", n);
+    let upper = n.contains(&"PASSWORDS.TXT".into());
+    check_dfvfs(&mut *v[0], upper);
+    assert!(v[0].read_only());
+}
+
+#[test]
+fn iso9660_rock_ridge_and_joliet_from_xorriso() {
+    if !tools(&["xorriso"]) { return; }
+    let src = tmp("isosrc");
+    let _ = std::fs::remove_dir_all(&src);
+    std::fs::create_dir_all(format!("{}/Deep/Folder Two", src)).unwrap();
+    std::fs::write(format!("{}/A rather long name, with Unicode Zürich.txt", src), "hello iso\n").unwrap();
+    let big = pattern(300_000, 13);
+    std::fs::write(format!("{}/Deep/Folder Two/big.bin", src), &big).unwrap();
+    for (flags, name) in [("-J -R", "rr"), ("-J", "joliet"), ("", "plain")] {
+        let img = tmp(&format!("{}.iso", name));
+        sh(&format!("xorriso -as mkisofs {} -V AURORA_CD -o {} {} 2>/dev/null", flags, img, src));
+        let mut dev = MemDisk(std::fs::read(&img).unwrap());
+        assert_eq!(part::identify(&mut dev, 0), "ISO 9660");
+        let mut v = iso::Iso::mount(dev).unwrap();
+        assert_eq!(v.label(), "AURORA_CD");
+        if name == "plain" {
+            // 8.3 names only: still readable.
+            let n = names(&mut v, "/DEEP");
+            assert_eq!(n.len(), 1, "{:?}", n);
+            let inner = format!("/DEEP/{}", n[0]);
+            let f = names(&mut v, &inner);
+            assert_eq!(v.read(&format!("{}/{}", inner, f[0])).unwrap(), big);
+        } else {
+            assert!(names(&mut v, "/").contains(&"A rather long name, with Unicode Zürich.txt".into()), "{}: {:?}", name, names(&mut v, "/"));
+            assert_eq!(v.read("/A rather long name, with Unicode Zürich.txt").unwrap(), b"hello iso\n");
+            assert_eq!(v.read("/deep/folder two/BIG.bin").unwrap(), big);
+            assert_eq!(v.stat("/Deep/Folder Two/big.bin").unwrap().size, big.len() as u64);
+        }
+        assert_eq!(v.write("/new", b"x", false), Err(FsError::ReadOnly));
+        let _ = std::fs::remove_file(&img);
+    }
+}
+
+// ---------------------------------------------------------------- ext2/3/4
+
+fn ext_seed(tag: &str) -> String {
+    let src = tmp(&format!("extsrc-{}", tag));
+    let _ = std::fs::remove_dir_all(&src);
+    std::fs::create_dir_all(format!("{}/Photos/2026", src)).unwrap();
+    std::fs::create_dir_all(format!("{}/many", src)).unwrap();
+    std::fs::write(format!("{}/hello.txt", src), "hello from mkfs\n").unwrap();
+    std::fs::write(format!("{}/tiny", src), "ab").unwrap();
+    std::fs::write(format!("{}/Photos/2026/big.bin", src), pattern(200_000, 7)).unwrap();
+    // Enough names to make mkfs build an indexed (htree) folder.
+    for i in 0..400 { std::fs::write(format!("{}/many/file with a long name number {:04}.txt", src, i), format!("{}\n", i)).unwrap(); }
+    std::os::unix::fs::symlink("hello.txt", format!("{}/link", src)).unwrap();
+    src
+}
+
+fn ext_exercise(kind: &str, opts: &str) {
+    let src = ext_seed(&format!("{}{}", kind, opts.len()));
+    let img = tmp(&format!("{}-{}.img", kind, opts.len()));
+    let _ = std::fs::remove_file(&img);
+    sh(&format!("truncate -s 64M {i} && mkfs.{k} -q -F {o} -L AuroraExt -d {s} {i}", i = img, k = kind, o = opts, s = src));
+    let d = disk(&img);
+    let mut dev = d.clone();
+    assert_eq!(part::identify(&mut dev, 0), kind);
+    let mut v = ext::Ext::mount(d.clone(), false).unwrap();
+    assert_eq!(v.label(), "AuroraExt");
+    assert_eq!(v.read("/hello.txt").unwrap(), b"hello from mkfs\n");
+    assert_eq!(v.read("/tiny").unwrap(), b"ab");
+    assert_eq!(v.read("/link").unwrap(), b"hello from mkfs\n");
+    assert_eq!(v.read("/Photos/2026/big.bin").unwrap(), pattern(200_000, 7));
+    assert_eq!(names(&mut v, "/many").len(), 400);
+    assert_eq!(v.read("/many/file with a long name number 0399.txt").unwrap(), b"399\n");
+    if kind != "ext4" {
+        // ext2/ext3 (block maps) are read-only.
+        assert!(v.read_only(), "{}", kind);
+        assert!(!v.read_only_reason().is_empty());
+        return;
+    }
+    assert!(!v.read_only(), "{}", v.read_only_reason());
+    v.set_clock(1_795_000_000);
+    // Writes: new files, append, folders, a name in the indexed folder,
+    // rename across folders, a folder move, delete, and a fragmented file
+    // that needs more than four extents.
+    v.write("/notes.md", b"# Notes\n", false).unwrap();
+    v.write("/notes.md", b"more\n", true).unwrap();
+    v.make_dir("/Aurora Projects").unwrap();
+    v.write("/Aurora Projects/unicode Zürich 東京.txt", "ok\n".as_bytes(), false).unwrap();
+    v.write("/many/added by aurora.txt", b"added\n", false).unwrap();
+    v.rename("/notes.md", "/Aurora Projects/Notes.md").unwrap();
+    v.rename("/Photos/2026", "/Aurora Projects/2026").unwrap();
+    assert_eq!(v.rename("/Aurora Projects", "/Aurora Projects/2026/x"), Err(FsError::Busy));
+    for i in 0..60 { v.write(&format!("/Aurora Projects/frag{:02}", i), &pattern(9000, i + 1), false).unwrap(); }
+    for i in (0..60).step_by(2) { v.remove(&format!("/Aurora Projects/frag{:02}", i)).unwrap(); }
+    let big = pattern(400_000, 31);
+    v.write("/Aurora Projects/fragmented.bin", &big, false).unwrap();
+    v.write("/replace.txt", &pattern(50_000, 3), false).unwrap();
+    v.write("/replace.txt", b"short now\n", false).unwrap();
+    v.remove("/tiny").unwrap();
+    assert_eq!(v.remove("/Aurora Projects"), Err(FsError::NotEmpty));
+    assert_eq!(v.read("/Aurora Projects/fragmented.bin").unwrap(), big);
+    assert!(v.verify().unwrap().is_empty(), "{:?}", v.verify().unwrap());
+    v.sync().unwrap();
+    save(&d, &img);
+
+    // Independent checks: e2fsck finds nothing, debugfs reads our files.
+    let (ok, out) = run(&format!("e2fsck -fn {}", img));
+    assert!(ok, "e2fsck: {}", out);
+    let cat = |p: &str| sh(&format!("debugfs -R 'cat \"{}\"' {} 2>/dev/null", p, img));
+    assert_eq!(cat("/Aurora Projects/Notes.md"), "# Notes\nmore\n");
+    assert_eq!(cat("/Aurora Projects/unicode Zürich 東京.txt"), "ok\n");
+    assert_eq!(cat("/many/added by aurora.txt"), "added\n");
+    assert_eq!(cat("/replace.txt"), "short now\n");
+    let out = tmp("ext.out");
+    sh(&format!("debugfs -R 'dump \"/Aurora Projects/fragmented.bin\" {}' {} 2>/dev/null", out, img));
+    assert_eq!(std::fs::read(&out).unwrap(), big);
+    sh(&format!("debugfs -R 'dump \"/Aurora Projects/2026/big.bin\" {}' {} 2>/dev/null", out, img));
+    assert_eq!(std::fs::read(&out).unwrap(), pattern(200_000, 7));
+    assert!(!sh(&format!("debugfs -R 'ls -l /' {} 2>/dev/null", img)).contains("tiny"));
+    // And Aurora reads its own result again from scratch.
+    let mut v = ext::Ext::mount(disk(&img), true).unwrap();
+    assert_eq!(names(&mut v, "/many").len(), 401);
+    assert_eq!(v.read("/Aurora Projects/frag59").unwrap(), pattern(9000, 60));
+    let _ = std::fs::remove_file(&img);
+}
+
+#[test]
+fn ext4_written_by_aurora_passes_e2fsck() { if !tools(&["mkfs.ext4", "e2fsck", "debugfs"]) { return; } ext_exercise("ext4", ""); }
+#[test]
+fn ext4_small_blocks_no_csum_passes_e2fsck() { if !tools(&["mkfs.ext4", "e2fsck", "debugfs"]) { return; } ext_exercise("ext4", "-b 1024 -O ^metadata_csum,^orphan_file"); }
+#[test]
+fn ext2_and_ext3_are_read() { if !tools(&["mkfs.ext2", "mkfs.ext3"]) { return; } ext_exercise("ext2", ""); ext_exercise("ext3", ""); }
+#[test]
+fn ext4_from_dfvfs() { if !tools(&["gunzip"]) { return; } let mut v = dfvfs("ext4", "ext4"); check_dfvfs(&mut *v[0], false); assert_eq!(v[0].read("/a_link").unwrap(), b"This is another file.\n"); }
+
+// ------------------------------------------------------------------- exFAT
+
+#[test]
+fn exfat_written_by_aurora_passes_fsck() {
+    if !tools(&["mkfs.exfat", "fsck.exfat", "dump.exfat"]) { return; }
+    let img = tmp("exfat.img");
+    let _ = std::fs::remove_file(&img);
+    sh(&format!("truncate -s 48M {i} && mkfs.exfat -L AuroraX {i} >/dev/null", i = img));
+    let d = disk(&img);
+    assert_eq!(part::identify(&mut d.clone(), 0), "exFAT");
+    let mut v = exfat::ExFat::mount(d.clone(), false).unwrap();
+    assert_eq!(v.label(), "AuroraX");
+    v.set_clock(1_795_000_000);
+    v.write("/notes.md", b"# Notes\n", false).unwrap();
+    v.write("/notes.md", b"more\n", true).unwrap();
+    v.make_dir("/Aurora Projects").unwrap();
+    v.make_dir("/Aurora Projects/Deep").unwrap();
+    v.write("/Aurora Projects/A rather long name, Zürich 東京.txt", "unicode ok\n".as_bytes(), false).unwrap();
+    let big = pattern(1_000_000, 17);
+    v.write("/Aurora Projects/Deep/big.bin", &big, false).unwrap();
+    for i in 0..300 { v.write(&format!("/Aurora Projects/many files with long names {:03}.txt", i), format!("{}\n", i).as_bytes(), false).unwrap(); }
+    // Fragment free space, then grow a file into it (becomes a FAT chain).
+    for i in 0..20 { v.write(&format!("/f{:02}", i), &pattern(40_000, i + 2), false).unwrap(); }
+    for i in (0..20).step_by(2) { v.remove(&format!("/f{:02}", i)).unwrap(); }
+    v.write("/f01", &pattern(300_000, 5), true).unwrap();
+    v.rename("/notes.md", "/Aurora Projects/Notes.md").unwrap();
+    v.rename("/Aurora Projects/Deep", "/Deep moved").unwrap();
+    assert_eq!(v.rename("/Deep moved", "/Deep moved/x"), Err(FsError::Busy));
+    assert_eq!(v.write("/bad:name", b"", false), Err(FsError::InvalidName));
+    assert_eq!(v.read("/aurora projects/notes.MD").unwrap(), b"# Notes\nmore\n");
+    assert!(v.verify().unwrap().is_empty(), "{:?}", v.verify().unwrap());
+    v.sync().unwrap();
+    save(&d, &img);
+    let (ok, out) = run(&format!("fsck.exfat -n {}", img));
+    assert!(ok, "fsck.exfat: {}", out);
+    let dump = sh(&format!("dump.exfat -r -s / {} 2>&1", img));
+    assert!(dump.contains("Notes.md") && dump.contains("big.bin") && dump.contains("many files with long names 299.txt"), "{}", &dump[..dump.len().min(3000)]);
+    let mut v = exfat::ExFat::mount(disk(&img), true).unwrap();
+    assert_eq!(v.read("/Deep moved/big.bin").unwrap(), big);
+    let mut f01 = pattern(40_000, 3); f01.extend(pattern(300_000, 5));
+    assert_eq!(v.read("/f01").unwrap(), f01);
+    assert_eq!(names(&mut v, "/Aurora Projects").len(), 302);
+    assert_eq!(v.read("/Aurora Projects/A rather long name, Zürich 東京.txt").unwrap(), "unicode ok\n".as_bytes());
+    let _ = std::fs::remove_file(&img);
+}
+
+// -------------------------------------------------------------------- NTFS
+
+#[test]
+fn ntfs_from_dfvfs() { if !tools(&["gunzip"]) { return; } let mut v = dfvfs("ntfs", "NTFS"); check_dfvfs(&mut *v[0], false); assert!(v[0].read_only()); }
+
+#[test]
+fn ntfs_made_by_ntfs3g_is_read() {
+    if !tools(&["mkntfs", "ntfscp", "ntfscat", "gunzip"]) { return; }
+    // Start from the dfVFS image (it has a folder) and let ntfs-3g add many
+    // files, so the folder index spills into $INDEX_ALLOCATION, plus a large
+    // non-resident file.
+    let img = testdata("ntfs");
+    let src = tmp("ntfssrc");
+    std::fs::write(&src, b"small\n").unwrap();
+    let big = pattern(600_000, 11);
+    std::fs::write(tmp("ntfsbig"), &big).unwrap();
+    sh(&format!("ntfscp -q {} {} /a_directory/big.bin", img, tmp("ntfsbig")));
+    for i in 0..80 { sh(&format!("ntfscp -q {} {} '/a_directory/long file name number {:03}.txt'", img, src, i)); }
+    let mut v = ntfs::Ntfs::mount(disk(&img)).unwrap();
+    let n = names(&mut v, "/a_directory");
+    assert_eq!(n.len(), 83, "{:?}", n);
+    assert_eq!(v.read("/a_directory/big.bin").unwrap(), big);
+    assert_eq!(v.read("/A_DIRECTORY/long file name number 079.txt").unwrap(), b"small\n");
+    assert_eq!(sh(&format!("ntfscat {} /a_directory/a_file", img)).as_bytes(), v.read("/a_directory/a_file").unwrap());
+    assert!(!names(&mut v, "/").iter().any(|n| n.starts_with('$')));
+    let (total, free) = v.capacity();
+    assert!(total > 0 && free > 0 && free < total);
+}
+
+// -------------------------------------------------------------------- APFS
+
+#[test]
+fn apfs_from_dfvfs() {
+    if !tools(&["gunzip"]) { return; }
+    let mut v = dfvfs("apfs", "APFS");
+    check_dfvfs(&mut *v[0], false);
+    assert_eq!(v[0].read("/a_link").unwrap(), b"This is another file.\n");
+    let n = names(&mut *v[0], "/a_directory");
+    assert!(n.contains(&"a_file".into()) && n.contains(&"another_file".into()), "{:?}", n);
+    assert!(v[0].read_only());
+    // 7-Zip, an independent reader, agrees.
+    if tool("7z") {
+        let p = testdata("apfs");
+        let out = tmp("apfs7z");
+        sh(&format!("7z x -y -o{} {} >/dev/null", out, p));
+        assert_eq!(std::fs::read(format!("{}/passwords.txt", out)).unwrap(), v[0].read("/passwords.txt").unwrap());
+    }
+}
+
+#[test]
+fn apfs_empty_container_from_mkapfs() {
+    if !tools(&["mkapfs"]) { return; }
+    let img = tmp("apfs.img");
+    let _ = std::fs::remove_file(&img);
+    sh(&format!("truncate -s 64M {i} && mkapfs -L AuroraMac {i} >/dev/null 2>&1", i = img));
+    let mut dev = MemDisk(std::fs::read(&img).unwrap());
+    assert_eq!(part::identify(&mut dev, 0), "APFS");
+    let (mut vols, skipped) = apfs::open(Shared::new(dev)).unwrap();
+    assert!(skipped.is_empty());
+    assert_eq!(vols.len(), 1);
+    assert_eq!(vols[0].label(), "AuroraMac");
+    assert!(vols[0].list("/").unwrap().is_empty());
+}
+
+// --------------------------------------------------------- the layer, again
+
+#[test]
+fn folders_move_between_volumes() {
+    let mut root = AuraFs::format(aurafs::RamDisk::new(4096), "Aurora Disk", 1, 1).unwrap();
+    root.provision_dir("/etc", ADMIN_UID, Sphere::System).unwrap();
+    root.provision_dir("/etc/aura", ADMIN_UID, Sphere::System).unwrap();
+    root.provision_dir("/home", ADMIN_UID, Sphere::System).unwrap();
+    root.provision_dir("/home/alice", 1000, Sphere::Private).unwrap();
+    let alice = Cred { uid: 1000, admin: false };
+    let admin = Cred { uid: 0, admin: true };
+    let mut v = Vfs::new(root);
+    let name = v.mount(Box::new(fat::Fat::mount(MemDisk(fat::floppy_image("STICK", 7)), false).unwrap()), "usb0", false, Access::Admin);
+    v.set_access(&admin, &name, Access::User(1000)).unwrap();
+    v.make_dir(&alice, "/home/alice/Trip").unwrap();
+    v.make_dir(&alice, "/home/alice/Trip/Day 1").unwrap();
+    v.write_file(&alice, "/home/alice/Trip/notes.txt", b"notes", false).unwrap();
+    v.write_file(&alice, "/home/alice/Trip/Day 1/photo.raw", &pattern(20_000, 9), false).unwrap();
+    let m = format!("/media/{}", name);
+    v.rename(&alice, "/home/alice/Trip", &format!("{}/Trip", m)).unwrap();
+    assert!(!v.exists(&alice, "/home/alice/Trip"));
+    assert_eq!(v.read_file(&alice, &format!("{}/Trip/Day 1/photo.raw", m)).unwrap(), pattern(20_000, 9));
+    // And back again.
+    v.rename(&alice, &format!("{}/Trip", m), "/home/alice/Trip back").unwrap();
+    assert_eq!(v.read_file(&alice, "/home/alice/Trip back/notes.txt").unwrap(), b"notes");
+    assert_eq!(v.stat(&alice, "/home/alice/Trip back/Day 1").unwrap().owner, 1000);
+    assert!(v.list(&alice, &m).unwrap().is_empty());
+}

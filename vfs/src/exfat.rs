@@ -1,0 +1,553 @@
+//! exFAT: read and write. Written for AuroraOS from Microsoft's published
+//! "exFAT file system specification" (2019).
+//!
+//! * The allocation bitmap is cached in memory and written back on sync.
+//! * Files are allocated contiguously when possible (`NoFatChain`, as
+//!   Windows does); otherwise a FAT chain is written.
+//! * Every entry set gets its SetChecksum and NameHash (using the volume's
+//!   own up-case table), so `fsck.exfat` and other systems accept them.
+//! * As with FAT, new data goes to new clusters before the directory entry
+//!   points at it; the old clusters are freed afterwards.
+use crate::fat::{epoch_of, fat_time};
+use crate::util::{le16, le32, le64, parts, put16, put32, put64, read_at, same_name, split, utf16le, valid_name, write_at};
+use crate::{Entry, FsError, Result, Sectors, Volume};
+use alloc::collections::BTreeSet;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+const EOC: u32 = 0xFFFF_FFFF;
+const ATTR_DIR: u16 = 0x10;
+const ATTR_ARCHIVE: u16 = 0x20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Chain { first: u32, len: u64, nofat: bool }
+
+#[derive(Clone, Debug)]
+struct Node { name: String, attr: u16, chain: Chain, valid: u64, mtime: u64, slot: usize, count: usize }
+impl Node { fn dir(&self) -> bool { self.attr & ATTR_DIR != 0 } }
+
+pub struct ExFat<S: Sectors> {
+    dev: S,
+    bps: u64,
+    spc: u64,
+    fat_off: u64,
+    heap: u64,
+    clusters: u32,
+    root: u32,
+    serial: u32,
+    label: String,
+    bitmap: Vec<u8>,
+    bitmap_chain: Chain,
+    dirty: BTreeSet<usize>,
+    upcase: Vec<u16>,
+    free: u32,
+    clock: u64,
+    ro: bool,
+}
+
+/// Rotating checksum used for entry sets (skipping bytes 2-3) and names.
+fn set_checksum(set: &[u8]) -> u16 {
+    let mut c: u16 = 0;
+    for (i, &b) in set.iter().enumerate() {
+        if i == 2 || i == 3 { continue; }
+        c = ((if c & 1 != 0 { 0x8000u16 } else { 0 }) + (c >> 1)).wrapping_add(b as u16);
+    }
+    c
+}
+
+impl<S: Sectors> ExFat<S> {
+    pub fn mount(mut dev: S, ro: bool) -> Result<Self> {
+        let b = read_at(&mut dev, 0, 512)?;
+        if &b[3..11] != b"EXFAT   " { return Err(FsError::BadMagic); }
+        let (bs_shift, spc_shift) = (b[108] as u32, b[109] as u32);
+        if !(9..=12).contains(&bs_shift) || bs_shift + spc_shift > 25 { return Err(FsError::Corrupt); }
+        let bps = 1u64 << bs_shift;
+        let spc = 1u64 << spc_shift;
+        let mut fs = ExFat {
+            dev, bps, spc, fat_off: le32(&b, 80) as u64 * bps, heap: le32(&b, 88) as u64 * bps, clusters: le32(&b, 92), root: le32(&b, 96),
+            serial: le32(&b, 100), label: String::new(), bitmap: Vec::new(), bitmap_chain: Chain { first: 0, len: 0, nofat: false },
+            dirty: BTreeSet::new(), upcase: Vec::new(), free: 0, clock: 0, ro,
+        };
+        if fs.root < 2 || fs.root >= fs.clusters + 2 { return Err(FsError::Corrupt); }
+        // Boot region checksum (sectors 0-10, sector 11 holds it).
+        let region = read_at(&mut fs.dev, 0, (bps * 12) as usize)?;
+        let mut c: u32 = 0;
+        for (i, &x) in region[..(bps * 11) as usize].iter().enumerate() {
+            if i == 106 || i == 107 || i == 112 { continue; }
+            c = ((if c & 1 != 0 { 0x8000_0000u32 } else { 0 }) + (c >> 1)).wrapping_add(x as u32);
+        }
+        if le32(&region, (bps * 11) as usize) != c { return Err(FsError::Corrupt); }
+        let root = Chain { first: fs.root, len: 0, nofat: false };
+        let data = fs.read_chain(root)?;
+        let mut upcase: Option<Chain> = None;
+        for e in data.chunks_exact(32) {
+            match e[0] {
+                0x00 => break,
+                0x81 if e[1] & 1 == 0 => fs.bitmap_chain = Chain { first: le32(e, 20), len: le64(e, 24), nofat: false },
+                0x82 => upcase = Some(Chain { first: le32(e, 20), len: le64(e, 24), nofat: false }),
+                0x83 => { let n = (e[1] as usize).min(11); fs.label = utf16le(&e[2..2 + n * 2]); }
+                _ => {}
+            }
+        }
+        if fs.bitmap_chain.first == 0 { return Err(FsError::Corrupt); }
+        let mut bm = fs.read_chain(fs.bitmap_chain)?;
+        bm.truncate(((fs.clusters + 7) / 8) as usize);
+        fs.bitmap = bm;
+        fs.free = (0..fs.clusters).filter(|&i| fs.bitmap[(i / 8) as usize] & (1 << (i % 8)) == 0).count() as u32;
+        // Up-case table (compressed: 0xFFFF n = n identity mappings).
+        let mut map: Vec<u16> = (0..=0xFFFFu32).map(|c| c as u16).collect();
+        if let Some(uc) = upcase {
+            let raw = fs.read_chain(uc)?;
+            let mut i = 0usize;
+            let mut ch = 0usize;
+            while i + 1 < raw.len() && ch < 0x10000 {
+                let v = le16(&raw, i);
+                i += 2;
+                if v == 0xFFFF && i + 1 < raw.len() { ch += le16(&raw, i) as usize; i += 2; continue; }
+                map[ch] = v;
+                ch += 1;
+            }
+        }
+        fs.upcase = map;
+        Ok(fs)
+    }
+
+    fn csize(&self) -> u64 { self.bps * self.spc }
+    fn coff(&self, c: u32) -> u64 { self.heap + (c as u64 - 2) * self.csize() }
+    fn valid(&self, c: u32) -> bool { c >= 2 && c < self.clusters + 2 }
+
+    fn fat_get(&mut self, c: u32) -> Result<u32> { Ok(le32(&read_at(&mut self.dev, self.fat_off + c as u64 * 4, 4)?, 0)) }
+    fn fat_set(&mut self, c: u32, v: u32) -> Result<()> {
+        if self.ro { return Err(FsError::ReadOnly); }
+        write_at(&mut self.dev, self.fat_off + c as u64 * 4, &v.to_le_bytes())
+    }
+
+    fn clusters_of(&mut self, ch: Chain) -> Result<Vec<u32>> {
+        if ch.first == 0 { return Ok(Vec::new()); }
+        if !self.valid(ch.first) { return Err(FsError::Corrupt); }
+        if ch.nofat {
+            let n = ((ch.len + self.csize() - 1) / self.csize()) as u32;
+            if ch.first as u64 + n as u64 > self.clusters as u64 + 2 { return Err(FsError::Corrupt); }
+            return Ok((ch.first..ch.first + n).collect());
+        }
+        let mut v = Vec::new();
+        let mut c = ch.first;
+        while self.valid(c) {
+            v.push(c);
+            if v.len() > self.clusters as usize { return Err(FsError::Corrupt); }
+            c = self.fat_get(c)?;
+        }
+        Ok(v)
+    }
+
+    fn read_chain(&mut self, ch: Chain) -> Result<Vec<u8>> {
+        let cl = self.clusters_of(ch)?;
+        let cs = self.csize();
+        let mut out = Vec::with_capacity(cl.len() * cs as usize);
+        // Read runs of consecutive clusters in one go.
+        let mut i = 0;
+        while i < cl.len() {
+            let mut j = i + 1;
+            while j < cl.len() && cl[j] == cl[j - 1] + 1 && j - i < 256 { j += 1; }
+            let off = self.coff(cl[i]);
+            out.extend(read_at(&mut self.dev, off, ((j - i) as u64 * cs) as usize)?);
+            i = j;
+        }
+        if ch.len > 0 { out.truncate(ch.len as usize); }
+        Ok(out)
+    }
+
+    fn hash(&self, name: &[u16]) -> u16 {
+        let mut h: u16 = 0;
+        for &c in name {
+            let u = self.upcase[c as usize];
+            for b in [u as u8, (u >> 8) as u8] { h = ((if h & 1 != 0 { 0x8000u16 } else { 0 }) + (h >> 1)).wrapping_add(b as u16); }
+        }
+        h
+    }
+
+    fn parse(&self, data: &[u8]) -> Vec<Node> {
+        let n = data.len() / 32;
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < n {
+            let e = &data[i * 32..i * 32 + 32];
+            if e[0] == 0 { break; }
+            if e[0] != 0x85 { i += 1; continue; }
+            let sc = e[1] as usize;
+            if sc < 2 || i + sc >= n { i += 1; continue; }
+            let s = &data[(i + 1) * 32..(i + 2) * 32];
+            if s[0] != 0xC0 { i += 1; continue; }
+            let nl = s[3] as usize;
+            let mut units: Vec<u16> = Vec::new();
+            for k in 0..sc - 1 {
+                let f = &data[(i + 2 + k) * 32..(i + 3 + k) * 32];
+                if f[0] != 0xC1 { continue; }
+                for j in 0..15 { units.push(le16(f, 2 + j * 2)); }
+            }
+            units.truncate(nl);
+            let name: String = char::decode_utf16(units).map(|r| r.unwrap_or('\u{FFFD}')).collect();
+            let ts = le32(e, 12);
+            out.push(Node {
+                name, attr: le16(e, 4), valid: le64(s, 8), mtime: epoch_of(ts as u16, (ts >> 16) as u16),
+                chain: Chain { first: le32(s, 20), len: le64(s, 24), nofat: s[1] & 2 != 0 },
+                slot: i, count: sc + 1,
+            });
+            i += sc + 1;
+        }
+        out
+    }
+
+    /// (chain of the folder, its entries). Root has no length.
+    fn open_dir(&mut self, path: &str) -> Result<(Chain, Vec<u8>, Vec<Node>)> {
+        let mut ch = Chain { first: self.root, len: 0, nofat: false };
+        for p in parts(path) {
+            let data = self.read_chain(ch)?;
+            let nodes = self.parse(&data);
+            let n = nodes.into_iter().find(|n| same_name(&n.name, p)).ok_or(FsError::NotFound)?;
+            if !n.dir() { return Err(FsError::NotDir); }
+            ch = n.chain;
+        }
+        let data = self.read_chain(ch)?;
+        let nodes = self.parse(&data);
+        Ok((ch, data, nodes))
+    }
+
+    fn locate(&mut self, path: &str) -> Result<(Chain, Node)> {
+        let (parent, leaf) = split(path);
+        let (ch, _, nodes) = self.open_dir(&parent)?;
+        let n = nodes.into_iter().find(|n| same_name(&n.name, &leaf)).ok_or(FsError::NotFound)?;
+        Ok((ch, n))
+    }
+
+    // ---- allocation
+    fn bit(&self, c: u32) -> bool { let i = c - 2; self.bitmap[(i / 8) as usize] & (1 << (i % 8)) != 0 }
+    fn set_bit(&mut self, c: u32, on: bool) {
+        let i = c - 2;
+        let (byte, m) = ((i / 8) as usize, 1u8 << (i % 8));
+        let was = self.bitmap[byte] & m != 0;
+        if on { self.bitmap[byte] |= m; } else { self.bitmap[byte] &= !m; }
+        if was != on { if on { self.free -= 1; } else { self.free += 1; } }
+        self.dirty.insert(byte / self.bps as usize);
+    }
+
+    /// Allocates `n` clusters: contiguous if possible (Chain.nofat), else
+    /// a FAT chain. The clusters are zeroed only if `zero`.
+    fn alloc(&mut self, n: u32, zero: bool) -> Result<Chain> {
+        if n == 0 { return Ok(Chain { first: 0, len: 0, nofat: false }); }
+        if n > self.free { return Err(FsError::NoSpace); }
+        let mut run_start = 0u32;
+        let mut run = 0u32;
+        let mut found = None;
+        for c in 2..self.clusters + 2 {
+            if self.bit(c) { run = 0; continue; }
+            if run == 0 { run_start = c; }
+            run += 1;
+            if run == n { found = Some(run_start); break; }
+        }
+        let ch = if let Some(s) = found {
+            for c in s..s + n { self.set_bit(c, true); }
+            Chain { first: s, len: 0, nofat: true }
+        } else {
+            let mut got = Vec::new();
+            for c in 2..self.clusters + 2 { if !self.bit(c) { got.push(c); if got.len() == n as usize { break; } } }
+            for &c in &got { self.set_bit(c, true); }
+            for w in got.windows(2) { self.fat_set(w[0], w[1])?; }
+            self.fat_set(*got.last().unwrap(), EOC)?;
+            Chain { first: got[0], len: 0, nofat: false }
+        };
+        if zero {
+            let z = vec![0u8; self.csize() as usize];
+            for c in self.clusters_of(Chain { len: n as u64 * self.csize(), ..ch })? { let off = self.coff(c); write_at(&mut self.dev, off, &z)?; }
+        }
+        Ok(ch)
+    }
+
+    fn free_chain(&mut self, ch: Chain) -> Result<()> {
+        if ch.first == 0 { return Ok(()); }
+        let cl = self.clusters_of(ch)?;
+        for c in cl { if self.valid(c) { self.set_bit(c, false); if !ch.nofat { self.fat_set(c, 0)?; } } }
+        Ok(())
+    }
+
+    fn write_data(&mut self, data: &[u8]) -> Result<Chain> {
+        let cs = self.csize();
+        let n = ((data.len() as u64 + cs - 1) / cs) as u32;
+        let mut ch = self.alloc(n, false)?;
+        ch.len = data.len() as u64;
+        let cl = self.clusters_of(Chain { len: n as u64 * cs, ..ch })?;
+        let mut i = 0usize;
+        while i < cl.len() {
+            let mut j = i + 1;
+            while j < cl.len() && cl[j] == cl[j - 1] + 1 && j - i < 256 { j += 1; }
+            let s = i * cs as usize;
+            let e = (j * cs as usize).min(data.len());
+            let mut chunk = data[s..e].to_vec();
+            chunk.resize((j - i) * cs as usize, 0);
+            let off = self.coff(cl[i]);
+            if let Err(er) = write_at(&mut self.dev, off, &chunk) { let _ = self.free_chain(ch); return Err(er); }
+            i = j;
+        }
+        Ok(ch)
+    }
+
+    // ---- entry sets
+    fn entry_set(&self, name: &str, attr: u16, ch: Chain, valid: u64, created: Option<[u8; 4]>) -> Result<Vec<u8>> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        if units.is_empty() || units.len() > 255 { return Err(FsError::InvalidName); }
+        if name.chars().any(|c| (c as u32) < 0x20 || "\"*/:<>?\\|".contains(c)) { return Err(FsError::InvalidName); }
+        let names = (units.len() + 14) / 15;
+        let mut set = vec![0u8; 32 * (2 + names)];
+        let (t, d) = fat_time(self.clock);
+        let ts = (d as u32) << 16 | t as u32;
+        set[0] = 0x85;
+        set[1] = (1 + names) as u8;
+        put16(&mut set, 4, attr);
+        match created { Some(c) => set[8..12].copy_from_slice(&c), None => put32(&mut set, 8, ts) }
+        put32(&mut set, 12, ts);
+        put32(&mut set, 16, ts);
+        set[22] = 0x80; set[23] = 0x80; set[24] = 0x80;
+        let s = &mut set[32..64];
+        s[0] = 0xC0;
+        s[1] = 1 | if ch.nofat && ch.first != 0 { 2 } else { 0 };
+        s[3] = units.len() as u8;
+        put16(s, 4, self.hash(&units));
+        put64(s, 8, valid);
+        put32(s, 20, ch.first);
+        put64(s, 24, ch.len);
+        for k in 0..names {
+            let f = &mut set[64 + k * 32..96 + k * 32];
+            f[0] = 0xC1;
+            for j in 0..15 { if let Some(&u) = units.get(k * 15 + j) { put16(f, 2 + j * 2, u); } }
+        }
+        let c = set_checksum(&set);
+        put16(&mut set, 2, c);
+        Ok(set)
+    }
+
+    /// Byte offset on disk of entry slot `i` of a folder.
+    fn slot_off(&mut self, dir: Chain, i: usize) -> Result<u64> {
+        let cl = self.clusters_of(dir)?;
+        let per = (self.csize() / 32) as usize;
+        let c = *cl.get(i / per).ok_or(FsError::Corrupt)?;
+        Ok(self.coff(c) + (i % per) as u64 * 32)
+    }
+    fn put_entries(&mut self, dir: Chain, slot: usize, set: &[u8]) -> Result<()> {
+        if self.ro { return Err(FsError::ReadOnly); }
+        let per = (self.csize() / 32) as usize;
+        let mut k = 0;
+        while k < set.len() / 32 {
+            // Entries in one cluster are contiguous on disk.
+            let i = slot + k;
+            let n = (per - i % per).min(set.len() / 32 - k);
+            let off = self.slot_off(dir, i)?;
+            write_at(&mut self.dev, off, &set[k * 32..(k + n) * 32])?;
+            k += n;
+        }
+        Ok(())
+    }
+
+    /// Adds an entry set to folder `path`, growing it if needed.
+    fn insert(&mut self, path: &str, set: &[u8]) -> Result<()> {
+        let need = set.len() / 32;
+        let (ch, data, _) = self.open_dir(path)?;
+        let n = data.len() / 32;
+        let mut run = 0;
+        let mut at = None;
+        for i in 0..n {
+            let t = data[i * 32];
+            if t & 0x80 == 0 { run += 1; if run == need { at = Some(i + 1 - need); break; } } else { run = 0; }
+        }
+        let ch = match at {
+            Some(_) => ch,
+            None => self.grow_dir(path, ch, data.len() as u64)?,
+        };
+        let slot = match at { Some(s) => s, None => n - run };
+        self.put_entries(ch, slot, set)
+    }
+
+    /// Adds one zeroed cluster to a folder; returns its new chain.
+    fn grow_dir(&mut self, path: &str, ch: Chain, len: u64) -> Result<Chain> {
+        let cs = self.csize();
+        let mut cl = self.clusters_of(Chain { len: len.max(cs), ..ch })?;
+        let last = *cl.last().ok_or(FsError::Corrupt)?;
+        let z = vec![0u8; cs as usize];
+        let mut new = ch;
+        if ch.nofat && self.valid(last + 1) && !self.bit(last + 1) {
+            self.set_bit(last + 1, true);
+            let off = self.coff(last + 1);
+            write_at(&mut self.dev, off, &z)?;
+        } else {
+            let c = self.alloc(1, true)?.first;
+            if ch.nofat { for w in cl.windows(2) { self.fat_set(w[0], w[1])?; } }
+            self.fat_set(last, c)?;
+            self.fat_set(c, EOC)?;
+            cl.push(c);
+            new.nofat = false;
+        }
+        new.len = len + cs;
+        if parts(path).is_empty() { return Ok(Chain { first: self.root, len: 0, nofat: false }); }
+        // Update the folder's own stream entry in its parent.
+        let (pch, node) = self.locate(path)?;
+        let pdata = self.read_chain(pch)?;
+        let mut set = pdata[node.slot * 32..(node.slot + node.count) * 32].to_vec();
+        set[32 + 1] = 1 | if new.nofat { 2 } else { 0 };
+        put64(&mut set, 32 + 8, new.len);
+        put64(&mut set, 32 + 24, new.len);
+        let c = set_checksum(&set);
+        put16(&mut set, 2, c);
+        self.put_entries(pch, node.slot, &set)?;
+        Ok(new)
+    }
+
+    fn delete_set(&mut self, dir: Chain, n: &Node) -> Result<()> {
+        let data = self.read_chain(dir)?;
+        let mut set = data[n.slot * 32..(n.slot + n.count) * 32].to_vec();
+        for k in 0..n.count { set[k * 32] &= 0x7F; }
+        self.put_entries(dir, n.slot, &set)
+    }
+
+    /// Consistency check: bitmap against every chain reachable from root.
+    pub fn verify(&mut self) -> Result<Vec<String>> {
+        let mut used = vec![false; self.clusters as usize + 2];
+        let mut bad = Vec::new();
+        let mut mark = |fs: &mut Self, ch: Chain, what: &str, bad: &mut Vec<String>| -> Result<()> {
+            for c in fs.clusters_of(ch)? { if used[c as usize] { bad.push(alloc::format!("cluster {} used twice ({})", c, what)); } used[c as usize] = true; }
+            Ok(())
+        };
+        let root = Chain { first: self.root, len: 0, nofat: false };
+        mark(self, root, "root", &mut bad)?;
+        let bc = self.bitmap_chain;
+        mark(self, bc, "bitmap", &mut bad)?;
+        let rd = self.read_chain(root)?;
+        for e in rd.chunks_exact(32) { if e[0] == 0x82 { mark(self, Chain { first: le32(e, 20), len: le64(e, 24), nofat: false }, "up-case", &mut bad)?; } }
+        let mut stack = alloc::vec![root];
+        while let Some(d) = stack.pop() {
+            let data = self.read_chain(d)?;
+            for n in self.parse(&data) {
+                let set = &data[n.slot * 32..(n.slot + n.count) * 32];
+                if set_checksum(set) != le16(set, 2) { bad.push(alloc::format!("{}: entry set checksum", n.name)); }
+                if n.chain.first != 0 { mark(self, n.chain, &n.name, &mut bad)?; }
+                if n.dir() && n.chain.first != 0 { stack.push(n.chain); }
+            }
+        }
+        for c in 2..self.clusters + 2 { if self.bit(c) != used[c as usize] { bad.push(alloc::format!("cluster {}: bitmap says {}", c, if self.bit(c) { "used" } else { "free" })); if bad.len() > 20 { break; } } }
+        Ok(bad)
+    }
+}
+
+impl<S: Sectors> Volume for ExFat<S> {
+    fn fs_name(&self) -> &'static str { "exFAT" }
+    fn label(&self) -> String { self.label.clone() }
+    fn serial(&self) -> u32 { self.serial }
+    fn capacity(&self) -> (u64, u64) { (self.clusters as u64 * self.csize(), self.free as u64 * self.csize()) }
+    fn read_only(&self) -> bool { self.ro }
+    fn set_clock(&mut self, epoch: u64) { self.clock = epoch; }
+    fn list(&mut self, path: &str) -> Result<Vec<Entry>> {
+        let (_, _, nodes) = self.open_dir(path)?;
+        Ok(nodes.into_iter().map(|n| Entry { dir: n.dir(), size: if n.dir() { 0 } else { n.chain.len }, mtime: n.mtime, name: n.name }).collect())
+    }
+    fn stat(&mut self, path: &str) -> Result<Entry> {
+        if parts(path).is_empty() { return Ok(Entry { name: String::new(), dir: true, size: 0, mtime: 0 }); }
+        let (_, n) = self.locate(path)?;
+        Ok(Entry { dir: n.dir(), size: if n.dir() { 0 } else { n.chain.len }, mtime: n.mtime, name: n.name })
+    }
+    fn read(&mut self, path: &str) -> Result<Vec<u8>> {
+        let (_, n) = self.locate(path)?;
+        if n.dir() { return Err(FsError::IsDir); }
+        let mut d = self.read_chain(n.chain)?;
+        d.resize(n.chain.len as usize, 0);
+        for x in &mut d[(n.valid.min(n.chain.len)) as usize..] { *x = 0; }
+        Ok(d)
+    }
+    fn write(&mut self, path: &str, data: &[u8], append: bool) -> Result<()> {
+        if self.ro { return Err(FsError::ReadOnly); }
+        let (parent, leaf) = split(path);
+        valid_name(&leaf)?;
+        let (dch, _, nodes) = self.open_dir(&parent)?;
+        let old = nodes.into_iter().find(|n| same_name(&n.name, &leaf));
+        if old.as_ref().map(|n| n.dir()).unwrap_or(false) { return Err(FsError::IsDir); }
+        let body = match (&old, append) { (Some(_), true) => { let mut v = self.read(path)?; v.extend_from_slice(data); v } _ => data.to_vec() };
+        let ch = self.write_data(&body)?;
+        let r = match &old {
+            Some(o) => {
+                let raw = self.read_chain(dch)?;
+                let created: [u8; 4] = raw[o.slot * 32 + 8..o.slot * 32 + 12].try_into().unwrap();
+                let set = self.entry_set(&o.name, o.attr | ATTR_ARCHIVE, ch, ch.len, Some(created))?;
+                if set.len() / 32 != o.count { return Err(FsError::Corrupt); }
+                self.put_entries(dch, o.slot, &set).and_then(|_| self.free_chain(o.chain))
+            }
+            None => { let set = self.entry_set(&leaf, ATTR_ARCHIVE, ch, ch.len, None)?; self.insert(&parent, &set) }
+        };
+        if r.is_err() { let _ = self.free_chain(ch); }
+        r
+    }
+    fn make_dir(&mut self, path: &str) -> Result<()> {
+        if self.ro { return Err(FsError::ReadOnly); }
+        let (parent, leaf) = split(path);
+        valid_name(&leaf)?;
+        let (_, _, nodes) = self.open_dir(&parent)?;
+        if nodes.iter().any(|n| same_name(&n.name, &leaf)) { return Err(FsError::Exists); }
+        let mut ch = self.alloc(1, true)?;
+        ch.len = self.csize();
+        let set = self.entry_set(&leaf, ATTR_DIR, ch, ch.len, None)?;
+        let r = self.insert(&parent, &set);
+        if r.is_err() { let _ = self.free_chain(ch); }
+        r
+    }
+    fn remove(&mut self, path: &str) -> Result<()> {
+        if self.ro { return Err(FsError::ReadOnly); }
+        let (dch, n) = self.locate(path)?;
+        if n.dir() { let d = self.read_chain(n.chain)?; if !self.parse(&d).is_empty() { return Err(FsError::NotEmpty); } }
+        self.delete_set(dch, &n)?;
+        self.free_chain(n.chain)
+    }
+    fn rename(&mut self, from: &str, to: &str) -> Result<()> {
+        if self.ro { return Err(FsError::ReadOnly); }
+        let (tp, tl) = split(to);
+        valid_name(&tl)?;
+        let (sch, n) = self.locate(from)?;
+        let (_, _, tnodes) = self.open_dir(&tp)?;
+        let fnorm = crate::normalize("/", from);
+        let tnorm = crate::normalize("/", to);
+        if n.dir() && (tnorm.to_lowercase() + "/").starts_with(&(fnorm.to_lowercase() + "/")) && fnorm.to_lowercase() != tnorm.to_lowercase() { return Err(FsError::Busy); }
+        if let Some(x) = tnodes.iter().find(|x| same_name(&x.name, &tl)) { if !(fnorm.to_lowercase() == tnorm.to_lowercase() && x.slot == n.slot) { return Err(FsError::Exists); } }
+        let raw = self.read_chain(sch)?;
+        let created: [u8; 4] = raw[n.slot * 32 + 8..n.slot * 32 + 12].try_into().unwrap();
+        let set = self.entry_set(&tl, n.attr, n.chain, n.valid, Some(created))?;
+        // Delete first (so a same-folder rename can reuse the slots), then add.
+        self.delete_set(sch, &n)?;
+        if let Err(e) = self.insert(&tp, &set) {
+            let mut back = raw[n.slot * 32..(n.slot + n.count) * 32].to_vec();
+            for k in 0..n.count { back[k * 32] |= 0x80; }
+            let _ = self.put_entries(sch, n.slot, &back);
+            return Err(e);
+        }
+        Ok(())
+    }
+    fn sync(&mut self) -> Result<()> {
+        if self.ro { return Ok(()); }
+        let secs: Vec<usize> = core::mem::take(&mut self.dirty).into_iter().collect();
+        let cl = self.clusters_of(Chain { len: self.bitmap_chain.len, ..self.bitmap_chain })?;
+        let per = (self.csize() / self.bps) as usize;
+        for s in secs {
+            let start = s * self.bps as usize;
+            if start >= self.bitmap.len() { continue; }
+            let mut chunk = self.bitmap[start..(start + self.bps as usize).min(self.bitmap.len())].to_vec();
+            chunk.resize(self.bps as usize, 0);
+            let c = *cl.get(s / per).ok_or(FsError::Corrupt)?;
+            let off = self.coff(c) + (s % per) as u64 * self.bps;
+            // Keep padding bits beyond the last cluster as they were.
+            if start + self.bps as usize > self.bitmap.len() {
+                let old = read_at(&mut self.dev, off, self.bps as usize)?;
+                let tail = self.bitmap.len() - start;
+                chunk[tail..].copy_from_slice(&old[tail..]);
+            }
+            write_at(&mut self.dev, off, &chunk)?;
+        }
+        self.dev.flush()
+    }
+    fn restart(&mut self) -> bool { self.dev.restart() }
+    fn check(&mut self) -> Result<Vec<String>> { self.verify() }
+}

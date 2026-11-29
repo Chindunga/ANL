@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless AuroraOS test: six boots against a fresh AuraFS disk image on a
+"""Headless AuroraOS test: nine boots against a fresh AuraFS disk image on a
 q35 machine (SATA root disk, NVMe, xHCI USB keyboard/mouse/flash drive, e1000).
 Drives input through the QEMU monitor (QEMU routes it to the USB HID devices),
 waits on the kernel's serial trace, and captures screendumps into target/shots/."""
@@ -27,12 +27,12 @@ def wait_for(pat, after=0, timeout=240):
     failures.append("timeout: " + pat); print("TIMEOUT waiting for", pat); return None
 
 class Qemu:
-    def __init__(self, tag, **extra):
+    def __init__(self, tag, args=(), **extra):
         self.tag = tag
         for f in (SER, SOCK):
             if os.path.exists(f): os.remove(f)
         env = dict(os.environ, HEADLESS="1", SERIAL="file:" + SER, MONITOR=f"unix:{SOCK},server,nowait", **extra)
-        self.p = subprocess.Popen(["timeout", "1500", "./scripts/run.sh"], env=env,
+        self.p = subprocess.Popen(["timeout", "1500", "./scripts/run.sh", *args], env=env,
                                   stdout=open(f"target/qemu-{tag}.out", "w"), stderr=subprocess.STDOUT)
         while not os.path.exists(SOCK): time.sleep(0.2)
         time.sleep(0.5)
@@ -40,8 +40,8 @@ class Qemu:
         self.pos = None
     def mon(self, cmd, pause=0.05):
         self.s.send((cmd + "\n").encode()); time.sleep(pause)
-        try: self.s.recv(65536)
-        except socket.timeout: pass
+        try: return self.s.recv(65536).decode(errors="replace")
+        except socket.timeout: return ""
     def shot(self, name):
         if self.pos and self.pos[0] < 700: self.move(1000, 700); time.sleep(0.6)
         n = len(log()); self.mon(f"screendump target/shots/{name}.ppm", 1.0); print("shot", name)
@@ -376,6 +376,174 @@ def boot7():
         if want not in d: failures.append(f"host mdir: {want} missing")
     if "::/budget.csv" in d or "::/Photos" in d: failures.append("host mdir: moved or removed entries still present")
 
+
+# ---------------- boot 8: ext4, NTFS, exFAT over USB, ISO 9660 hot plug
+EXT4, NTFS, EXFAT, ISO = "target/linux-ext4.img", "target/windows-ntfs.img", "target/usb-exfat.img", "target/hotplug.iso"
+def sh(cmd): return subprocess.run(cmd, shell=True, capture_output=True, text=True)
+
+def make_boot8_disks():
+    for f in (EXT4, NTFS, EXFAT, ISO):
+        if os.path.exists(f): os.remove(f)
+    t = "target/b8src"; subprocess.run(["rm", "-rf", t]); os.makedirs(t + "/Documents/Recipes")
+    open(t + "/Read me.txt", "w").write("Made on Linux by mkfs.ext4. AuroraOS reads and writes this ext4 volume.\n")
+    open(t + "/Documents/Recipes/sadza.md", "w").write("# Sadza\nWhite maize meal, water, patience.\n")
+    for i in range(300): open(f"{t}/Documents/note {i:03}.txt", "w").write(f"note {i}\n")   # indexed (htree) folder
+    sh(f"truncate -s 64M {EXT4} && mkfs.ext4 -q -F -L 'Linux Home' -d {t} {EXT4}")
+    sh(f"truncate -s 16M {NTFS} && mkntfs -q -F -Q -L 'Windows Data' {NTFS}")
+    open("target/b8-win.txt", "w").write("Written on the host by ntfs-3g. AuroraOS reads NTFS.\n")
+    sh(f"ntfscp -q {NTFS} target/b8-win.txt 'From Windows.txt'")
+    sh(f"truncate -s 32M {EXFAT} && mkfs.exfat -L Camera {EXFAT}")
+    i = "target/b8iso"; subprocess.run(["rm", "-rf", i]); os.makedirs(i + "/Music")
+    open(i + "/Music/Track list.txt", "w").write("1. Chimurenga\n2. Mbira dreams\n")
+    sh(f"xorriso -as mkisofs -J -R -V AURORA_DISC -o {ISO} {i}")
+
+def boot8():
+    make_boot8_disks()
+    q = Qemu("boot8", args=["-drive", f"if=ide,index=3,format=raw,file={EXT4}", "-drive", f"if=ide,index=4,format=raw,file={NTFS}"],
+             USBIMG=EXFAT)
+    wait_for("First frame presented")
+    wait_for(r'vfs: mounted ext4 "Linux Home" sata3 at /media/linux-home \(admin\)')
+    wait_for(r'vfs: mounted NTFS "Windows Data" sata4 at /media/windows-data \(admin, read-only\)')
+    wait_for(r'vfs: mounted exFAT "Camera" usb\d+ at /media/camera \(admin\)')
+    q.home()
+    signin(q)
+    n = q.mark(); q.click(300, 300); wait_for(r"wm: focus Terminal", n)
+    q.run("wipe")
+    q.run("become admin 0000", r"admin")
+    q.run("volumes", r"out: [^\n]*/media/linux-home[^\n]*ext4")
+    q.run('read "/media/linux-home/Read me.txt"', r"out: Made on Linux by mkfs.ext4")
+    q.run('read "/media/windows-data/From Windows.txt"', r"out: Written on the host by ntfs-3g")
+    q.run('put "/media/windows-data/x.txt" no', r"out: [^\n]*read-only")
+    # ext4 writes, including a name in the indexed folder.
+    q.run('put "/media/linux-home/Documents/From Aurora.txt" Written by AuroraOS on ext4')
+    q.run('put "/media/linux-home/Documents/note 999.txt" added to an indexed folder')
+    q.run('move "/media/linux-home/Documents/note 000.txt" "/media/linux-home/first note.txt"')
+    # exFAT on the USB stick: write, then move a whole folder from ext4 to the stick.
+    q.run('put "/media/camera/Hello from Aurora.txt" Written over USB to exFAT')
+    q.run('move /media/linux-home/Documents/Recipes /media/camera/Recipes')
+    q.run('read /media/camera/Recipes/sadza.md', r"out: [^\n]*White maize meal")
+    q.run("look /media/linux-home/Documents", r"out: [^\n]*From Aurora")
+    q.run("check", r"out: [^\n]*")
+    # Hot plug: a USB stick holding an ISO 9660 image arrives, is read, then leaves.
+    n = q.mark()
+    q.mon(f"drive_add 0 if=none,id=hp0,file={ISO},format=raw,readonly=on", 0.5)
+    q.mon("device_add usb-storage,bus=xhci.0,port=6,drive=hp0,id=hpstick", 1.0)
+    wait_for(r"usb: usb\d+ plugged in", n, 60)
+    wait_for(r'vfs: mounted ISO 9660 "AURORA_DISC" usb\d+ at /media/aurora-disc \(admin, read-only\)', n, 60)
+    q.run('read "/media/aurora-disc/Music/Track list.txt"', r"out: 1. Chimurenga")
+    q.run("disk", r"out: [^\n]*")
+    time.sleep(0.5); q.shot("32-disks-terminal")
+    n = q.mark(); q.run("open /media"); wait_for(r"files: /media", n)
+    time.sleep(1.0); q.shot("33-files-media")
+    n = q.mark(); q.click(200, 300); wait_for(r"wm: focus Terminal", n)
+    n = q.mark(); q.mon("device_del hpstick", 1.0)
+    wait_for(r"vfs: usb\d+ unplugged, /media/aurora-disc removed", n, 60)
+    q.run('read "/media/aurora-disc/Music/Track list.txt"', r"out: [^\n]*no such file")
+    if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("[fail] in boot8 serial log")
+    q.quit()
+    # Independent checks on the host.
+    r = sh(f"e2fsck -fn {EXT4}"); print("host e2fsck -fn:", r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr.strip())
+    if r.returncode != 0: failures.append("e2fsck after AuroraOS edits: " + r.stdout + r.stderr)
+    c = sh(f"debugfs -R 'cat \"/Documents/From Aurora.txt\"' {EXT4}").stdout; print("host debugfs cat:", c.strip())
+    if "Written by AuroraOS on ext4" not in c: failures.append("debugfs: From Aurora.txt")
+    if "Recipes" in sh(f"debugfs -R 'ls /Documents' {EXT4}").stdout: failures.append("debugfs: Recipes still on ext4 after the move")
+    if "first note.txt" not in sh(f"debugfs -R 'ls /' {EXT4}").stdout: failures.append("debugfs: renamed note missing")
+    r = sh(f"fsck.exfat -n {EXFAT}"); print("host fsck.exfat -n:", (r.stdout + r.stderr).strip().splitlines()[-1])
+    if r.returncode != 0: failures.append("fsck.exfat after AuroraOS edits: " + r.stdout + r.stderr)
+    d = sh(f"dump.exfat -r -s / {EXFAT}").stdout
+    for want in ("Hello from Aurora.txt", "Recipes", "sadza.md"):
+        if want not in d: failures.append(f"dump.exfat: {want} missing")
+
+MEDIA, WAVOUT = "target/media-fat.img", "target/hda-out.wav"
+
+def make_boot9_disk():
+    t = "target/b9src"; subprocess.run(["rm", "-rf", t]); os.makedirs(t)
+    # Video: test pattern with a frame counter, a white flash and a 1 kHz beep
+    # at the start of every second, so picture and sound can be lined up.
+    sh(f"ffmpeg -v error -y -f lavfi -i testsrc=size=320x240:rate=25:duration=4 "
+       f"-f lavfi -i \"aevalsrc='if(lt(mod(t,1),0.1),0.6*sin(2*PI*1000*t),0)':s=44100:d=4\" "
+       f"-vf \"drawbox=w=iw:h=ih:color=white:t=fill:enable='lt(mod(t,1),0.1)'\" "
+       f"-c:v mjpeg -q:v 4 -c:a pcm_s16le -ac 2 {t}/clip.avi")
+    # Song: two voices with a decaying beat every half second (so the level meter moves).
+    sh(f"ffmpeg -v error -y -f lavfi -i \"aevalsrc='0.7*exp(-5*mod(t,0.5))*sin(2*PI*220*t)+0.2*sin(2*PI*330*t)|"
+       f"0.7*exp(-5*mod(t+0.25,0.5))*sin(2*PI*277*t)+0.2*sin(2*PI*440*t)':s=44100:d=5\" "
+       f"-c:a libmp3lame -b:a 160k {t}/song.mp3")
+    if os.path.exists(MEDIA): os.remove(MEDIA)
+    sh(f"truncate -s 32M {MEDIA} && mkfs.fat -F 32 -n MEDIA {MEDIA} && MTOOLS_SKIP_CHECK=1 mcopy -i {MEDIA} {t}/clip.avi {t}/song.mp3 ::/")
+
+def wav_samples(path):
+    import struct
+    b = open(path, "rb").read(); i = 12; fmt = None
+    while i + 8 <= len(b):
+        cid, n = b[i:i+4], struct.unpack("<I", b[i+4:i+8])[0]
+        if cid == b"fmt ": fmt = struct.unpack("<HHII", b[i+8:i+20])
+        if cid == b"data": return fmt, struct.unpack(f"<{min(n, len(b)-i-8)//2}h", b[i+8:i+8+min(n, len(b)-i-8)//2*2])
+        i += 8 + n + (n & 1)
+    return fmt, ()
+
+def boot9():
+    make_boot9_disk()
+    if os.path.exists(WAVOUT): os.remove(WAVOUT)
+    q = Qemu("boot9", args=["-drive", f"if=ide,index=3,format=raw,file={MEDIA}"],
+             AUDIODEV=f"wav,id=snd0,path={WAVOUT},out.frequency=48000,out.channels=2,out.format=s16", HDA_OPTS=",use-timer=off")
+    wait_for("First frame presented")
+    wait_for(r"audio: codec [^\n]*DAC")
+    wait_for(r"audio: 48 kHz 16-bit stereo output stream ready")
+    wait_for(r'vfs: mounted FAT32 "MEDIA" sata3 at /media/media')
+    q.home()
+    signin(q)
+    n = q.mark(); q.click(300, 300); wait_for(r"wm: focus Terminal", n)
+    q.run("wipe")
+    q.run("become admin 0000", r"admin")
+    n = q.mark(); q.type("open /media/media/clip.avi")
+    wait_for(r"player: open /media/media/clip.avi [^\n]*Motion JPEG 320x240, 25 fps[^\n]*HD Audio", n, 60)
+    time.sleep(1.6); q.shot("34-player-video")
+    m = wait_for(r"player: finished /media/media/clip.avi: (\d+) frames presented, (\d+) dropped, max A/V skew (\d+) ms, clock (\d+) ms \(HD Audio stream position, (\d+) underruns", n, 60)
+    if m:
+        pres, drop, skew, under = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(5))
+        print(f"host: video {pres} presented, {drop} dropped, max skew {skew} ms, {under} audio underruns")
+        if under: failures.append(f"player: {under} audio underruns")
+        if pres < 50: failures.append(f"player: only {pres} of 100 frames presented")
+        if pres + drop != 100: failures.append(f"player: {pres}+{drop} frames, expected 100")
+        if skew > 40: failures.append(f"player: A/V skew {skew} ms is more than one frame")
+    n = q.mark(); q.mon("sendkey esc", 0.5); wait_for(r"player: closed", n, 30)
+    n = q.mark(); q.type("open /media/media/song.mp3")
+    wait_for(r"player: open /media/media/song.mp3 [^\n]*MP3 44.1 kHz stereo", n, 60)
+    time.sleep(2.0); q.shot("35-player-audio")
+    wait_for(r"player: finished /media/media/song.mp3", n, 60)
+    if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("[fail] in boot9 serial log")
+    q.quit()
+    # Host check: what the emulated sound card played, against the decoder's own output.
+    fmt, pcm = wav_samples(WAVOUT)
+    print("host: wav", fmt, len(pcm) // 2, "frames")
+    exp = subprocess.run(["cargo", "run", "-q", "-p", "aurora-media", "--example", "decode", "--", "target/b9src/clip.avi"], capture_output=True).stdout
+    import struct
+    e = struct.unpack(f"<{len(exp)//2}h", exp[:len(exp)//2*2])
+    # The first beep marks where the clip started on the card.
+    def first_loud(x):
+        for i in range(0, len(x), 2):
+            if abs(x[i]) > 4000: return i
+        return -1
+    a, b = first_loud(pcm), first_loud(e)
+    if a < 0 or b < 0 or len(e) < 48000 * 2 * 3: failures.append("audio: no beep found in the card's output"); return
+    off = a - b
+    seg = slice(b, b + 48000 * 2 * 3)
+    num = sum(v * v for v in e[seg]); den = sum((e[i] - pcm[i + off]) ** 2 for i in range(seg.start, seg.stop)) or 1
+    import math
+    snr = 10 * math.log10(num / den)
+    print(f"host: audio out matches decoded track, SNR {snr:.1f} dB over 3 s")
+    if snr < 40: failures.append(f"audio: card output SNR {snr:.1f} dB")
+
+if os.environ.get("ONLY") == "boot9":
+    for f in (DISK, NVME, USB):
+        if os.path.exists(f): os.remove(f)
+    boot9(); print("FAILURES:", failures) if failures else print("BOOT9 PASSED"); sys.exit(1 if failures else 0)
+
+if os.environ.get("ONLY") == "boot8":
+    for f in (DISK, NVME, USB):
+        if os.path.exists(f): os.remove(f)
+    boot8(); print("FAILURES:", failures) if failures else print("BOOT8 PASSED"); sys.exit(1 if failures else 0)
+
 if os.environ.get("ONLY") == "boot7":
     for f in (DISK, NVME, USB):
         if os.path.exists(f): os.remove(f)
@@ -455,7 +623,7 @@ q.run("wipe")
 n = q.mark(); q.run("run crash", r"out: started crash")
 wait_for(r"proc: crash \(pid \d+\) was stopped: page fault", n)
 q.run("up", r"out: up")  # kernel still alive
-n = q.mark(); q.run("run spin"); m = re.search(r"started spin as pid (\d+)", log()[n:])
+n = q.mark(); q.run("run spin", r"started spin as pid"); m = re.search(r"started spin as pid (\d+)", log()[n:])
 spin = m.group(1) if m else "0"
 q.run("become bob 2222", r"bob")
 q.run(f"end {spin}", r"only its owner or the admin")
@@ -565,6 +733,8 @@ boot4()
 boot5()
 boot6()
 boot7()
+boot8()
+boot9()
 
 
 # ---------------- host side: read the image with the aurafs tool

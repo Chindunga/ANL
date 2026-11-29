@@ -18,6 +18,8 @@ const TRB_LINK: u32 = 6;
 const TRB_ENABLE_SLOT: u32 = 9;
 const TRB_ADDRESS: u32 = 11;
 const TRB_CONFIG_EP: u32 = 12;
+const TRB_DISABLE_SLOT: u32 = 10;
+const EV_PORT: u32 = 34;
 const EV_TRANSFER: u32 = 32;
 const EV_CMD: u32 = 33;
 const RING: usize = 256;
@@ -67,6 +69,8 @@ pub struct Xhci {
     backlog: Vec<Event>,
     tag: u32,
     pub log: Vec<String>,
+    arrived: Vec<u8>,
+    left: Vec<u8>,
 }
 
 fn speed_name(s: u8) -> &'static str { match s { 1 => "full speed (12 Mb/s)", 2 => "low speed (1.5 Mb/s)", 3 => "high speed (480 Mb/s)", 4 => "SuperSpeed (5 Gb/s)", 5 => "SuperSpeed+ (10 Gb/s)", _ => "unknown speed" } }
@@ -122,7 +126,7 @@ impl Xhci {
         w32(op, r32(op) | 1); // run
         if !wait(10_000_000, || r32(op + 4) & 1 == 0) { return None; }
         let mut h = Xhci { base, op, rt, db, csz: if hcc1 & 4 != 0 { 64 } else { 32 }, dcbaa, cmd, ev, ev_idx: 0, ev_cycle: 1,
-            ports, slots, version, devices: Vec::new(), backlog: Vec::new(), tag: 1, log: Vec::new() };
+            ports, slots, version, devices: Vec::new(), backlog: Vec::new(), tag: 1, log: Vec::new(), arrived: Vec::new(), left: Vec::new() };
         h.log.push(format!("xHCI {}.{:x}: {} ports, {} slots, {}-byte contexts, {} scratchpad pages",
             version >> 8, version & 0xFF, ports, slots, h.csz, sp));
         let _ = h.base;
@@ -188,24 +192,64 @@ impl Xhci {
 
     // ------------------------------------------------------------ enumeration
     pub fn enumerate(&mut self) {
-        for p in 1..=self.ports {
+        for p in 1..=self.ports { self.plug(p); }
+    }
+
+    /// Resets root port `p` and attaches whatever is connected (and, for a
+    /// hub, what is behind it).
+    fn plug(&mut self, p: u32) {
+        let pr = self.op + 0x400 + (p as u64 - 1) * 0x10;
+        let sc = r32(pr);
+        if sc & 1 == 0 { return; }
+        // Port reset (USB2 needs it; harmless on USB3). Don't write 1 to PED or W1C bits.
+        let keep = sc & !(1 << 1) & !(0x7F << 17);
+        w32(pr, keep | 1 << 4 | 1 << 9);
+        wait(20_000_000, || r32(pr) & (1 << 21) != 0);
+        let sc = r32(pr);
+        w32(pr, (sc & !(1 << 1) & !(0x7F << 17)) | 0x7F << 17);
+        if sc & 2 == 0 { self.log.push(format!("port {}: device present but not enabled", p)); return; }
+        let speed = ((sc >> 10) & 0xF) as u8;
+        match self.attach(p as u8, 0, 0, speed, format!("{}", p)) {
+            Ok(di) => self.hub(di, 1),
+            Err(why) => self.log.push(format!("port {}: {}", p, why)),
+        }
+    }
+
+    /// Root port status changes (hot plug): attaches new devices and drops
+    /// unplugged ones. Returns (storage slots that arrived, slots that left).
+    fn port_changes(&mut self, ports: Vec<u8>) {
+        for p in ports {
+            if p == 0 || p as u32 > self.ports { continue; }
             let pr = self.op + 0x400 + (p as u64 - 1) * 0x10;
             let sc = r32(pr);
-            if sc & 1 == 0 { continue; }
-            // Port reset (USB2 needs it; harmless on USB3). Don't write 1 to PED or W1C bits.
-            let keep = sc & !(1 << 1) & !(0x7F << 17);
-            w32(pr, keep | 1 << 4 | 1 << 9);
-            wait(20_000_000, || r32(pr) & (1 << 21) != 0);
-            let sc = r32(pr);
-            w32(pr, (sc & !(1 << 1) & !(0x7F << 17)) | 0x7F << 17);
-            if sc & 2 == 0 { self.log.push(format!("port {}: device present but not enabled", p)); continue; }
-            let speed = ((sc >> 10) & 0xF) as u8;
-            match self.attach(p as u8, 0, 0, speed, format!("{}", p)) {
-                Ok(di) => self.hub(di, 1),
-                Err(why) => self.log.push(format!("port {}: {}", p, why)),
+            // Acknowledge the change bits (write 1 to clear), keep power on.
+            w32(pr, (sc & !(1 << 1) & !(0x7F << 17)) | (sc & (0x7F << 17)));
+            let present = sc & 1 != 0;
+            let known = self.devices.iter().any(|d| d.port == p);
+            if present && !known {
+                let before: Vec<u8> = self.devices.iter().map(|d| d.slot).collect();
+                self.plug(p as u32);
+                for d in self.devices.iter().filter(|d| !before.contains(&d.slot)) {
+                    if d.role == Role::Storage && d.capacity.is_some() { self.arrived.push(d.slot); }
+                }
+                self.log.push(format!("hot plug: device connected on port {}", p));
+            } else if !present && known {
+                let gone: Vec<u8> = self.devices.iter().filter(|d| d.port == p).map(|d| d.slot).collect();
+                for slot in gone {
+                    let _ = self.command(0, 0, TRB_DISABLE_SLOT << 10 | (slot as u32) << 24);
+                    w64(self.dcbaa + slot as u64 * 8, 0);
+                    if let Some(i) = self.devices.iter().position(|d| d.slot == slot) {
+                        if self.devices[i].role == Role::Storage { self.left.push(slot); }
+                        self.devices.remove(i);
+                    }
+                }
+                self.log.push(format!("hot plug: device removed from port {}", p));
             }
         }
     }
+
+    /// Storage slots attached / detached since the last call.
+    pub fn take_changes(&mut self) -> (Vec<u8>, Vec<u8>) { (core::mem::take(&mut self.arrived), core::mem::take(&mut self.left)) }
 
     /// If device `di` is a hub, powers and resets its ports and attaches what
     /// is behind them, addressing each child by its route string.
@@ -381,7 +425,7 @@ impl Xhci {
         Some(len - e.len)
     }
 
-    fn scsi(&mut self, di: usize, cb: &[u8], data_len: u32, buf: u64) -> Option<u32> {
+    fn scsi(&mut self, di: usize, cb: &[u8], data_len: u32, buf: u64, out: bool) -> Option<u32> {
         let (bi, bo) = (self.devices[di].bulk_in, self.devices[di].bulk_out);
         let cbw = frame();
         self.tag += 1;
@@ -390,12 +434,12 @@ impl Xhci {
             core::ptr::write_unaligned(p as *mut u32, 0x4342_5355);
             core::ptr::write_unaligned(p.add(4) as *mut u32, self.tag);
             core::ptr::write_unaligned(p.add(8) as *mut u32, data_len);
-            *p.add(12) = 0x80; *p.add(13) = 0; *p.add(14) = cb.len() as u8;
+            *p.add(12) = if out { 0x00 } else { 0x80 }; *p.add(13) = 0; *p.add(14) = cb.len() as u8;
             for (i, b) in cb.iter().enumerate() { *p.add(15 + i) = *b; }
         }
         let r = (|| {
             self.bulk(di, bo, cbw, 31)?;
-            let got = if data_len > 0 { self.bulk(di, bi, buf, data_len)? } else { 0 };
+            let got = if data_len > 0 { self.bulk(di, if out { bo } else { bi }, buf, data_len)? } else { 0 };
             self.bulk(di, bi, cbw + 512, 13)?;
             let status = unsafe { *((cbw + 512 + 12) as *const u8) };
             if status != 0 { return None; }
@@ -407,17 +451,25 @@ impl Xhci {
 
     fn storage_probe(&mut self, di: usize) {
         let buf = frame();
-        if self.scsi(di, &[0x12, 0, 0, 0, 36, 0], 36, buf).is_some() {
+        if self.scsi(di, &[0x12, 0, 0, 0, 36, 0], 36, buf, false).is_some() {
             let b = unsafe { core::slice::from_raw_parts(buf as *const u8, 36) };
             self.devices[di].scsi = format!("{} {}", super::mmio::ascii(&b[8..16]), super::mmio::ascii(&b[16..32]));
         }
-        if self.scsi(di, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8, buf).is_some() {
-            let b = unsafe { core::slice::from_raw_parts(buf as *const u8, 8) };
-            let last = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as u64;
-            let bs = u32::from_be_bytes([b[4], b[5], b[6], b[7]]);
-            self.devices[di].capacity = Some((last + 1, bs));
+        // A freshly plugged stick answers its first media command with
+        // CHECK CONDITION (unit attention); read the sense data and retry.
+        for _ in 0..4 {
+            if self.scsi(di, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8, buf, false).is_some() {
+                let b = unsafe { core::slice::from_raw_parts(buf as *const u8, 8) };
+                let last = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as u64;
+                let bs = u32::from_be_bytes([b[4], b[5], b[6], b[7]]);
+                self.devices[di].capacity = Some((last + 1, bs));
+                break;
+            }
+            let _ = self.scsi(di, &[0x03, 0, 0, 0, 18, 0], 18, buf, false);
+            let _ = self.scsi(di, &[0x00, 0, 0, 0, 0, 0], 0, buf, false);
         }
-        if self.scsi(di, &[0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0], 512, buf).is_some() {
+        if self.devices[di].capacity.is_none() { self.log.push(format!("slot {}: READ CAPACITY failed", self.devices[di].slot)); }
+        if self.scsi(di, &[0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0], 512, buf, false).is_some() {
             let b = unsafe { core::slice::from_raw_parts(buf as *const u8, 512) };
             self.devices[di].sector0 = Some([b[510], b[511]]);
             let _ = b;
@@ -425,12 +477,18 @@ impl Xhci {
         crate::paging::free_frame(buf);
     }
 
+    /// SCSI READ(10)/WRITE(10) of up to 8 blocks for the file system layer.
+    fn rw_blocks(&mut self, slot: u8, lba: u32, n: u16, page: u64, write: bool) -> bool {
+        let Some(di) = self.devices.iter().position(|d| d.slot == slot && d.role == Role::Storage) else { return false };
+        self.scsi(di, &super::usb::rw10(lba, n, write), n as u32 * 512, page, write).is_some()
+    }
+
     /// Reads one sector from a USB storage device (used by `drives`).
     pub fn read_sector(&mut self, slot: u8, lba: u32, out: &mut [u8; 512]) -> bool {
         let Some(di) = self.devices.iter().position(|d| d.slot == slot && d.role == Role::Storage) else { return false };
         let buf = frame();
         let l = lba.to_be_bytes();
-        let ok = self.scsi(di, &[0x28, 0, l[0], l[1], l[2], l[3], 0, 0, 1, 0], 512, buf).is_some();
+        let ok = self.scsi(di, &[0x28, 0, l[0], l[1], l[2], l[3], 0, 0, 1, 0], 512, buf, false).is_some();
         if ok { unsafe { core::ptr::copy_nonoverlapping(buf as *const u8, out.as_mut_ptr(), 512) }; }
         crate::paging::free_frame(buf);
         ok
@@ -442,7 +500,9 @@ impl Xhci {
         let mut evs = core::mem::take(&mut self.backlog);
         while let Some(e) = self.next_event() { evs.push(e); }
         let mut out = Vec::new();
+        let mut ports: Vec<u8> = Vec::new();
         for e in evs {
+            if e.kind == EV_PORT { let p = (e.param >> 24) as u8; if !ports.contains(&p) { ports.push(p); } continue; }
             if e.kind != EV_TRANSFER { continue; }
             let Some(di) = self.devices.iter().position(|d| d.slot == e.slot && d.int_ep == e.ep && d.int_ep != 0) else { continue };
             let Some(qi) = self.devices[di].int_q.iter().position(|q| q.0 == e.param) else { continue };
@@ -455,6 +515,7 @@ impl Xhci {
             }
             self.queue_int(di, buf);
         }
+        if !ports.is_empty() { self.port_changes(ports); }
         out
     }
 
@@ -492,4 +553,12 @@ pub fn usage_char(u: u8) -> Option<(char, char)> {
         0x36 => (',', '<'), 0x37 => ('.', '>'), 0x38 => ('/', '?'),
         _ => return None,
     })
+}
+
+impl super::usb::Storage for Xhci {
+    fn sticks(&self) -> Vec<(u8, u64, u32, String)> {
+        self.devices.iter().filter(|d| d.role == Role::Storage)
+            .filter_map(|d| d.capacity.map(|(b, bs)| (d.slot, b, bs, String::from(format!("{} {}", d.maker, d.name).trim())))).collect()
+    }
+    fn rw(&mut self, id: u8, lba: u32, n: u16, page: u64, write: bool) -> bool { self.rw_blocks(id, lba, n, page, write) }
 }

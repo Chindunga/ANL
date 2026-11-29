@@ -1,4 +1,4 @@
-# AuroraOS 0.9.0 "Lumen"
+# AuroraOS 1.0 preview (on 0.9.0 "Lumen")
 
 A Rust operating system that boots on UEFI, takes over the machine and runs its
 own desktop. It has its own microkernel-style core with paging, a preemptive
@@ -9,12 +9,16 @@ AHCI SATA, NVMe, USB (xHCI, EHCI and UHCI controllers, hubs) and Intel e1000
 networking. It can sleep (ACPI S3, suspend to RAM) and wake on an RTC alarm,
 on request or on a daily schedule.
 
-The 1.0 file system layer has begun (in development on top of 0.9.0): one tree
-for every disk. AuraFS stays the root `/`; other disks appear under
-`/media/<label>`, and Files, Find and the shell use them the same way. FAT12,
-FAT16 and FAT32 (with long names) can be read and written today; other file
-systems are recognised but not yet readable. See
-[File system layer (1.0 preview)](#file-system-layer-10-preview).
+The 1.0 file system layer (in development on top of 0.9.0) gives one tree for
+every disk. AuraFS stays the root `/`; other disks appear under
+`/media/<label>`, and Files, Find and the shell use them the same way. FAT,
+exFAT and ext4 can be read and written; ext2/ext3, NTFS, ISO 9660 and APFS can
+be read. USB sticks are mounted too, including ones plugged in while the
+system runs. See [File system layer (1.0 preview)](#file-system-layer-10-preview).
+
+1.0 also adds sound and video: an Intel HD Audio driver in the kernel, WAV,
+MP3 and AVI (Motion JPEG) decoding, and a Player app that keeps pictures in
+step with the sound card's own clock. See [Audio and video](#audio-and-video).
 
 0.9 "Lumen" adds a sign-in screen (blurred wallpaper, clock, account avatars,
 PIN pill, Sleep / Restart / Shut Down), Super+L and a 5-minute idle lock, a
@@ -32,20 +36,24 @@ in smoltcp (TCP/IP and a small HTTP server for `/public`) and miniz_oxide +
 crc32fast for gzip. See [Security](#security).
 
 Verified on 2026-11-29 with rustc nightly 1.100, QEMU 10.2.1 and OVMF:
-`./scripts/qemu-test.sh` passes (seven boots; the seventh, added with the 1.0
-file system layer, mounts, shares and edits a FAT32 disk and checks it on the
+`./scripts/qemu-test.sh` passes (nine boots; the ninth plays a video and an MP3
+through HD Audio and compares what the emulated sound card output with the
+decoder's samples; the eighth reads and writes ext4, reads NTFS, writes exFAT
+over USB, moves a folder from ext4 to the stick, and hot-plugs a USB stick
+holding an ISO 9660 image; the seventh mounts, shares and edits a FAT32 disk and checks it on the
 host with `fsck.fat` and mtools; the first six, unchanged from 0.9.0, run on a q35 machine with SATA, NVMe,
 xHCI/EHCI/UHCI USB with hubs, keyboard, mouse and sticks, e1000 and HD Audio
-attached; the fourth boot sleeps and wakes twice; the fifth checks the
+attached; the fourth boot sleeps and wakes twice, and every disk, including the USB sticks on xHCI, EHCI and UHCI, plus HD Audio, comes back after wake; the fifth checks the
 open-source components, including HTTP requests from the host; the sixth checks
 encryption at rest, Argon2id unlock, admin escrow, PIN lockout, signed and
 tampered programs, and NX/SMEP/SMAP), and
-`cargo test` passes (57 tests, 10 of them for the file system layer,
-including an Argon2id known-answer test against the argon2-cffi reference).
+`cargo test` passes (75 tests: 22 for the file system layer, 6 for the media
+decoders, and an Argon2id known-answer test against the argon2-cffi reference).
 
 ## Open-source components
-Everything else (kernel, scheduler, drivers, AuraFS, window manager, shell,
-UDSP) is written for AuroraOS. These crates are pulled in from crates.io, all
+Everything else (kernel, scheduler, drivers, AuraFS, the other file system
+drivers, the HD Audio driver, AVI/WAV parsing, A/V sync, window manager,
+shell, UDSP) is written for AuroraOS. These crates are pulled in from crates.io, all
 `no_std`, with default features off:
 
 | Crate | Version | License | Used for |
@@ -67,6 +75,8 @@ UDSP) is written for AuroraOS. These crates are pulled in from crates.io, all
 | [hmac](https://crates.io/crates/hmac), [pbkdf2](https://crates.io/crates/pbkdf2) (RustCrypto) | 0.12 / 0.12 | MIT OR Apache-2.0 | reading PINs saved by 0.7 (PBKDF2), upgraded at first sign-in |
 | [miniz_oxide](https://crates.io/crates/miniz_oxide) | 0.8 | MIT OR Zlib OR Apache-2.0 | DEFLATE for `pack` / `unpack` |
 | [crc32fast](https://crates.io/crates/crc32fast) | 1 | MIT OR Apache-2.0 | gzip CRC-32 |
+| [nanomp3](https://crates.io/crates/nanomp3) | 0.2 | MIT OR Apache-2.0 | MP3 decoding (pure Rust, based on minimp3) |
+| [zune-jpeg](https://crates.io/crates/zune-jpeg), [zune-core](https://crates.io/crates/zune-core) | 0.4 / 0.4 | MIT OR Apache-2.0 OR Zlib | JPEG decoding for Motion JPEG video |
 
 `scripts/run.sh` starts QEMU with `-cpu max` (override with `CPU=`), which
 gives RDRAND, NX, SMEP, SMAP and UMIP under TCG. PINs saved by 0.6 (FNV-1a) or
@@ -88,12 +98,13 @@ that sign-in.
 ## Layout
 | Path | What |
 |---|---|
-| `kernel/` | UEFI entry, own page tables, GDT/TSS with ring 3 segments, IDT, PIC + PIT (100 Hz), scheduler and syscalls (`proc.rs`), ELF loader, ACPI, PCI, drivers (`drivers/`: AHCI, NVMe, xHCI, EHCI, UHCI, e1000; ATA PIO fallback), smoltcp glue and HTTP server (`drivers/stack.rs`), PS/2 input, CMOS RTC, COM1, event loop |
+| `kernel/` | UEFI entry, own page tables, GDT/TSS with ring 3 segments, IDT, PIC + PIT (100 Hz), scheduler and syscalls (`proc.rs`), ELF loader, ACPI, PCI, drivers (`drivers/`: AHCI, NVMe, xHCI, EHCI, UHCI, e1000, HD Audio; ATA PIO fallback), media playback (`player.rs`), smoltcp glue and HTTP server (`drivers/stack.rs`), PS/2 input, CMOS RTC, COM1, event loop |
 | `userland/` | `aurora_rt` runtime and the user programs installed in `/bin` (`hello`, `primes`, `ticker`, `spin`, `crash`) |
 | `aurafs/` | AuraFS: `no_std` extent-based file system with ownership "spheres" (Private / Public / System), CRC-checked metadata, write-ahead journal and `check` (fsck). See `docs/AURAFS.md` |
-| `vfs/` | File system layer: one tree over AuraFS and the disks under `/media`, per-disk access rules, MBR/GPT partition scanning, file system detection, and the FAT12/16/32 driver with long names (`vfs/src/fat.rs`) |
+| `vfs/` | File system layer: one tree over AuraFS and the disks under `/media`, per-disk access rules, MBR/GPT partition scanning, file system detection, and drivers for FAT12/16/32 with long names, exFAT, ext2/3/4, NTFS, ISO 9660 and APFS (`vfs/src/`) |
+| `media/` | `aurora-media`: `no_std` WAV, MP3 and AVI/MJPEG decoding, 48 kHz stereo conversion, and the A/V sync clock |
 | `aush/` | Aura Shell: the call list, accounts (`/etc/aura/users`), the first-boot FHS seed, and the session that runs commands |
-| `gfx/` | `no_std` renderer and window manager: SDF shapes, blur/glass, shadows, text, icons, windows (drag, edge resize, focus, minimise, maximise, close), Terminal, Files, Notes, Settings, Find |
+| `gfx/` | `no_std` renderer and window manager: SDF shapes, blur/glass, shadows, text, icons, windows (drag, edge resize, focus, minimise, maximise, close), Terminal, Files, Notes, Settings, Player, Find |
 | `udsp/` | Universal Directory Search Protocol: per-user index; authorisation happens before matching |
 | `tools/preview/` | Runs the real desktop + shell + AuraFS on the host (RAM disk) and writes `target/preview/*.ppm` |
 | `crypto/` | `aurora-crypto`: CSPRNG, AEAD, Argon2id/HKDF, sealed boxes, program signatures (thin wrappers over the crates above) |
@@ -261,10 +272,11 @@ Drivers are bound by PCI class at boot. "Verified" means exercised by
 | USB | xHCI (USB 2 and 3 ports), EHCI (USB 2 high speed), UHCI (USB 1.1), enumeration, descriptors | verified (all three controllers in one machine) |
 | USB hubs | hub class: power, reset and enumerate downstream ports, nested hubs; xHCI route strings | verified (hubs on xHCI and UHCI with storage behind them; a keyboard behind a UHCI hub drives the desktop) |
 | USB input | HID boot keyboard and mouse | verified on xHCI, EHCI (mouse) and UHCI (keyboard behind a hub); the test drives the desktop through them |
-| USB storage | Mass storage, bulk-only, SCSI INQUIRY / READ CAPACITY / READ(10) | verified (read) on all three controllers |
+| USB storage | Mass storage, bulk-only, SCSI INQUIRY / READ CAPACITY / READ(10) / WRITE(10), unit-attention retry | verified: read on all three controllers, write on xHCI (exFAT stick checked by `fsck.exfat` afterwards) |
+| USB hot plug | xHCI port status change events: a stick plugged in is enumerated and mounted, a stick pulled out is unmounted | verified on an xHCI root port (QEMU `device_add` / `device_del`); not behind hubs, not on EHCI/UHCI |
 | Network | Intel e1000 (82540EM) driver, with smoltcp 0.12 on top: DHCP, ARP, ICMP echo, UDP, DNS (A records), TCP client (HTTP GET) and a TCP server (HTTP/1.0, 6 connections, `/public` only) | verified (`net ping`, `net dns example.com`, `net udp` to a host echo server, `net get` from a host web server; the host fetched files, a folder listing and 4 parallel requests from `net serve`, and `..` escapes were refused with 403) |
 | PS/2 | keyboard and mouse | verified |
-| Audio | Intel HD Audio | detected only, no driver |
+| Audio | Intel HD Audio: CORB/RIRB codec verbs, codec walk (output pin, DAC, optional mixer, amps, EAPD), 48 kHz 16-bit stereo output stream with a 512 KiB cyclic DMA ring, LPIB position as the playback clock | verified in QEMU (`intel-hda` + `hda-duplex`): the card's output, recorded by QEMU's wav backend, matches the decoded track at 124 dB SNR |
 | Graphics | any GPU through the UEFI framebuffer | no native GPU driver |
 | CPU | CPUID, ACPI MADT, local APIC timer, AP start-up (INIT/SIPI) | verified with 2 CPUs: cpu0 runs the kernel and desktop, user programs run on cpu1+ |
 
@@ -273,7 +285,7 @@ speed devices behind a USB 2 hub on EHCI; QEMU and most PCs route those to a
 UHCI/xHCI companion instead), USB isochronous transfers, hibernation (S4),
 Wi-Fi, other network cards (Realtek, virtio), IPv6, TLS/HTTPS,
 sockets for user programs (networking is a kernel service reached through
-shell commands), audio output, native GPU drivers, and
+shell commands), audio input, native GPU drivers, and
 interrupt-driven I/O (drivers are polled).
 
 ## File system layer (1.0 preview)
@@ -287,7 +299,13 @@ them under DEVICES and the breadcrumb starts at the disk's label.
 |---|---|---|---|
 | AuraFS | yes | yes | yes (root `/`) |
 | FAT12 / FAT16 / FAT32 with long names (VFAT) | yes | yes | yes: create, replace, append, folders, rename and move, delete |
-| exFAT, NTFS, ext2/3/4, XFS, Btrfs, APFS, HFS+, ISO 9660 | yes | not yet | not yet |
+| exFAT | yes | yes | yes: create, replace, append, folders, rename and move, delete (checksums and name hashes kept) |
+| ext4 | yes | yes: extents, block maps, htree folders, symlinks, inline data | yes, on ext4 with extents: create, replace, append, folders, rename and move, delete; every `metadata_csum` checksum kept |
+| ext2 / ext3 | yes | yes | no (mounted read-only) |
+| NTFS | yes | yes: resident and non-resident data, sparse runs, attribute lists, $I30 indexes | no (read-only); compressed and encrypted files are refused |
+| ISO 9660 with Joliet and Rock Ridge | yes | yes | no (the format is read-only) |
+| APFS | yes | yes: checkpoints, object maps, B-trees, extents, every volume in the container | no (read-only); FileVault volumes and macOS-compressed files are skipped |
+| XFS, Btrfs, HFS+ | yes | not yet | not yet |
 
 Access works the same way as the rest of the system:
 - A newly found disk is admin-only. Other users cannot list it, open it or
@@ -304,8 +322,11 @@ Access works the same way as the rest of the system:
   included), so a disk can be removed after any command; `eject` also syncs.
 - Copying between AuraFS and a FAT disk works in both directions (a Private
   AuraFS file is decrypted by its owner on the way out, and files that arrive
-  in a home folder become the user's). Moving folders between disks is not
-  supported yet; files are fine.
+  in a home folder become the user's). `move` also takes whole folders across
+  disks: the whole tree is copied, then removed from the source.
+- USB sticks are mounted like any other disk. On xHCI root ports they can be
+  plugged in and pulled out while the system runs: a new stick is mounted
+  at once, and a removed one disappears from `/media`, Files and Find.
 
 How it was checked:
 - `cargo test -p aurora-vfs` (10 tests): images are made by `mkfs.fat`
@@ -327,9 +348,71 @@ Real QEMU captures from boot 7:
 [Find hitting a file on it](docs/screenshots/qemu-31-find-disk.png),
 [`check` and `disk` covering both volumes](docs/screenshots/qemu-29-volumes.png).
 
-Not yet: USB sticks are detected but not mounted (the USB storage driver only
-reads so far), exFAT/NTFS/ext4/ISO 9660/APFS reading, ext4 writing, hot plug
-(disks are scanned at boot), and moving folders between disks.
+More checks, added with the readers and writers above:
+- `cargo test -p aurora-vfs` (22 tests): ext4 images made by `mkfs.ext4`
+  (default and 1 KiB blocks without checksums) are edited by AuroraOS and
+  then pass `e2fsck -fn`, with `debugfs` reading the changes; exFAT images
+  made by `mkfs.exfat` pass `fsck.exfat` after edits; NTFS images made by
+  `mkntfs`/`ntfscp`, ISO images made by `xorriso`, and APFS containers made
+  by `mkapfs` are read; and images made on other systems (the dfVFS test set:
+  APFS from macOS, ext4, NTFS, ISO 9660) are read file for file.
+- Boot 8 of `qemu-test.py`: ext4 (SATA), NTFS (SATA) and exFAT (USB stick)
+  volumes made on the host are mounted; ext4 and exFAT are written, a folder
+  moves from ext4 to the stick, then a USB stick holding an ISO 9660 image is
+  hot-plugged, read and pulled out. On the host afterwards, `e2fsck -fn` and
+  `fsck.exfat -n` pass, and `debugfs` and `dump.exfat` show the edits.
+
+Real QEMU captures from boot 8:
+[`disk` with every volume](docs/screenshots/qemu-32-disks-terminal.png),
+[Files on `/media`](docs/screenshots/qemu-33-files-media.png).
+
+Still not done: XFS, Btrfs and HFS+ contents, writing NTFS or APFS, hot plug
+behind USB hubs and on EHCI/UHCI, and journal replay for ext3/ext4 volumes
+that were not cleanly unmounted (they are mounted read-only instead).
+
+## Audio and video
+Media playback is part of the kernel. Opening a `.wav`, `.mp3` or `.avi` file
+(double-click in Files, or `open <file>` in the shell) starts the Player.
+
+| Part | What it does |
+|---|---|
+| HD Audio driver (`kernel/src/drivers/hda.rs`) | Ours. Resets the controller, talks to the codec over CORB/RIRB, picks an output pin (speaker, then headphones, then line out) and its DAC, powers and unmutes the path, and runs one 48 kHz 16-bit stereo output stream from a 512 KiB cyclic DMA ring. The ring's position register (LPIB) is the playback clock. |
+| `aurora-media` crate | WAV (8/16/24/32-bit PCM, 32-bit float, WAVE_FORMAT_EXTENSIBLE), MP3 (MPEG-1/2 layer III through `nanomp3`, a Rust port of minimp3), AVI (RIFF and OpenDML) with Motion JPEG video through `zune-jpeg` (missing Huffman tables are filled in, as MJPEG cameras expect) and PCM or MP3 sound; any rate and channel count is converted to 48 kHz stereo. `no_std`, so the kernel uses it as is. |
+| A/V sync (`media/src/sync.rs`, `kernel/src/player.rs`) | Sound is the master clock. Each pass of the event loop reads how many sample frames the card has played, and shows the newest picture whose time has come; pictures that are late are skipped, never sound. Without a sound card, the 100 Hz system timer is the clock. |
+| Player app | Our design: a dark stage that fits the picture, a level meter for sound-only files, seek bar, play/pause (Space), the format, the output device, and a live "In sync" count of skipped pictures. Only the picture and controls are redrawn while it plays. |
+
+How it was checked:
+- `cargo test -p aurora-media` (6 tests): every WAV format against ffmpeg's
+  conversion (SNR over 80 dB for 16/24/32-bit, over 35 dB for 8-bit), the
+  resampler against ffmpeg's (over 30 dB), MP3 against ffmpeg's decoder at
+  three rate and channel combinations (over 40 dB), AVI pictures against
+  ffmpeg's decode (about 57 dB PSNR) with PCM and MP3 sound, and the sync logic.
+- Boot 9 of `qemu-test.py`: a 4-second 25 fps MJPEG clip with a beep and a
+  white flash at every second, and a 5-second MP3, both made by ffmpeg on a
+  FAT32 disk. The kernel plays them through QEMU's HD Audio. QEMU records the
+  card's output to a WAV file; on the host it matches the decoder's samples
+  at 124 dB SNR, with every beep at the right time. The Player reports its
+  largest picture-to-sound gap (under one frame, 40 ms, is required; runs give
+  34 to 40 ms) and how many pictures it skipped.
+
+Real QEMU captures from boot 9:
+[a video playing](docs/screenshots/qemu-34-player-video.png),
+[an MP3 playing](docs/screenshots/qemu-35-player-audio.png).
+
+Limits, plainly:
+- Under QEMU without KVM, about 70 to 75 of the clip's 100 pictures are shown
+  (the rest are skipped to keep sync); each picture is decoded and scaled on
+  the CPU in emulation. Sound is never skipped.
+- Video is Motion JPEG only. H.264, HEVC, VP9 and AV1 need far larger decoders
+  (and ideally the GPU's video engine, which needs a native GPU driver); none
+  is included yet. No seeking yet (the bar shows position).
+- QEMU's `hda-duplex` must run with `use-timer=off` for the recorded output
+  to be sample-exact; with its default timer mode QEMU itself drops a block
+  of 2048 frames to stay on its own clock (seen in testing and checked by
+  the 124 dB result with the option off).
+- Only one stream, output only, 48 kHz 16-bit. No mixing of several sounds,
+  no volume control yet, no USB audio, and only the HD Audio controller
+  family (most PCs since 2004) is supported.
 
 ## Isolation model
 - Every node has an owner and a sphere. Private nodes are readable only by
@@ -388,7 +471,15 @@ reads so far), exFAT/NTFS/ext4/ISO 9660/APFS reading, ext4 writing, hot plug
 - No TLS yet: `net get` and the HTTP server are plain HTTP.
 - The crypto crates are well-reviewed implementations, but this composition of
   them has not had an independent security review.
+- Drivers, file systems and media decoding all run inside the kernel
+  (ring 0), as requested for 1.0. That is faster and simpler, but it is not
+  a pure microkernel: a bug in a decoder or file system driver can take the
+  whole system down. Moving them into user-mode servers is future work.
+- Linux's GPL drivers, Mesa and FFmpeg are not part of AuroraOS. They are
+  written in C against Linux's (or a full libc's) internal interfaces and
+  cannot be dropped into a `no_std` Rust kernel; the drivers here are our
+  own, plus the small `no_std` Rust crates listed above.
 - No physical hardware testing yet. "All hardware" is not realistic for any
   OS this young; the table above is the real list.
-- Performance under QEMU without KVM: full frames take roughly 80-330 ms;
+- Performance under QEMU without KVM: full frames take roughly 80-420 ms;
   pointer moves only redraw the cursor rectangle.

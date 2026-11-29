@@ -19,8 +19,14 @@
 #![no_std]
 extern crate alloc;
 
+pub mod apfs;
+pub mod exfat;
+pub mod ext;
 pub mod fat;
+pub mod iso;
+pub mod ntfs;
 pub mod part;
+pub mod util;
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -114,6 +120,7 @@ impl<S: Sectors> Sectors for Shared<S> {
 }
 
 /// A partition: sectors `start..start + count` of the disk below.
+#[derive(Clone)]
 pub struct Partition<S: Sectors> { pub disk: S, pub start: u64, pub count: u64 }
 impl<S: Sectors> Sectors for Partition<S> {
     fn sector_count(&self) -> u64 { self.count }
@@ -230,6 +237,35 @@ pub fn slug(label: &str, fallback: &str) -> String {
     if s.is_empty() { fallback.to_ascii_lowercase() } else { s }
 }
 
+/// File systems AuroraOS can open, as named by [`part::identify`].
+pub fn readable(kind: &str) -> bool {
+    matches!(kind, "FAT12" | "FAT16" | "FAT32" | "exFAT" | "ext2" | "ext3" | "ext4" | "NTFS" | "APFS" | "ISO 9660")
+}
+
+/// Opens the file system `kind` on `dev`. An APFS container gives one
+/// volume per APFS volume. `notes` collects volumes that were found but
+/// cannot be opened (encrypted APFS, for example).
+pub fn open_volumes<S: Sectors + Clone + 'static>(dev: S, kind: &str, ro: bool, notes: &mut Vec<String>) -> Result<Vec<Box<dyn Volume>>> {
+    let one = |v: Box<dyn Volume>| Ok(vec![v]);
+    match kind {
+        "FAT12" | "FAT16" | "FAT32" => one(Box::new(fat::Fat::mount(dev, ro)?)),
+        "exFAT" => one(Box::new(exfat::ExFat::mount(dev, ro)?)),
+        "ext2" | "ext3" | "ext4" => {
+            let e = ext::Ext::mount(dev, ro)?;
+            if !ro && !e.read_only_reason().is_empty() { notes.push(format!("{} read-only: {}", kind, e.read_only_reason())); }
+            one(Box::new(e))
+        }
+        "NTFS" => one(Box::new(ntfs::Ntfs::mount(dev)?)),
+        "ISO 9660" => one(Box::new(iso::Iso::mount(dev)?)),
+        "APFS" => {
+            let (vols, skipped) = apfs::open(dev)?;
+            for s in skipped { notes.push(format!("APFS volume \"{}\" is encrypted or sealed (not readable)", s)); }
+            Ok(vols.into_iter().map(|v| Box::new(v) as Box<dyn Volume>).collect())
+        }
+        _ => Err(FsError::Unsupported),
+    }
+}
+
 enum At { Root, Media, Vol(usize, String) }
 
 /// The single tree every app uses.
@@ -300,6 +336,19 @@ impl<D: BlockDevice> Vfs<D> {
         if !c.admin && self.mounts[i].access == Access::Everyone { return Err(FsError::Denied); }
         let _ = self.mounts[i].vol.sync();
         Ok(self.mounts.remove(i))
+    }
+
+    /// A disk went away (unplugged): drops every mount from `source` or its
+    /// partitions (`source`p1, ...) without syncing. Returns their names.
+    pub fn unplug(&mut self, source: &str) -> Vec<String> {
+        let part = format!("{}p", source);
+        let mut gone = Vec::new();
+        self.mounts.retain(|m| {
+            let hit = m.source == source || (m.source.starts_with(&part) && m.source[part.len()..].bytes().all(|b| b.is_ascii_digit()));
+            if hit { gone.push(m.name.clone()); }
+            !hit
+        });
+        gone
     }
 
     fn saved_access(&mut self, key: &str) -> Option<Access> {
@@ -440,8 +489,12 @@ impl<D: BlockDevice> Vfs<D> {
             (At::Vol(_, a), _) if a == "/" => Err(FsError::Busy),
             (_, At::Vol(_, b)) if b == "/" => Err(FsError::Busy),
             _ => {
-                // Across volumes: copy, then remove the original (files only).
-                if self.stat(c, &f)?.kind == NodeKind::Dir { return Err(FsError::Unsupported); }
+                // Across volumes: copy everything, then remove the original.
+                if self.stat(c, &f)?.kind == NodeKind::Dir {
+                    if (t.clone() + "/").starts_with(&(f.clone() + "/")) { return Err(FsError::Busy); }
+                    self.copy_tree(c, &f, &t)?;
+                    return self.remove_tree(c, &f);
+                }
                 self.copy(c, &f, &t)?;
                 self.remove(c, &f)
             }
@@ -455,6 +508,34 @@ impl<D: BlockDevice> Vfs<D> {
         if self.exists(c, &t) { return Err(FsError::Exists); }
         let data = self.read_file(c, &f)?;
         self.write_file(c, &t, &data, false)
+    }
+
+    /// Copies a folder and everything in it (any volumes). If anything
+    /// fails, the partial copy is removed and the error returned.
+    pub fn copy_tree(&mut self, c: &Cred, from: &str, to: &str) -> Result<()> {
+        let (f, t) = (normalize("/", from), normalize("/", to));
+        if self.stat(c, &f)?.kind != NodeKind::Dir { return self.copy(c, &f, &t); }
+        if self.exists(c, &t) { return Err(FsError::Exists); }
+        if (t.clone() + "/").starts_with(&(f.clone() + "/")) { return Err(FsError::Busy); }
+        self.make_dir(c, &t)?;
+        let r = (|| {
+            for it in self.list(c, &f)? {
+                let (a, b) = (normalize(&f, &it.name), normalize(&t, &it.name));
+                if it.kind == NodeKind::Dir { self.copy_tree(c, &a, &b)?; } else { self.copy(c, &a, &b)?; }
+            }
+            Ok(())
+        })();
+        if r.is_err() { let _ = self.remove_tree(c, &t); }
+        r
+    }
+
+    /// Removes a folder and everything in it.
+    pub fn remove_tree(&mut self, c: &Cred, path: &str) -> Result<()> {
+        let p = normalize("/", path);
+        if self.stat(c, &p)?.kind == NodeKind::Dir {
+            for it in self.list(c, &p)? { self.remove_tree(c, &normalize(&p, &it.name))?; }
+        }
+        self.remove(c, &p)
     }
 
     pub fn set_sphere(&mut self, c: &Cred, path: &str, s: Sphere) -> Result<()> {
@@ -477,3 +558,5 @@ impl<D: BlockDevice> Vfs<D> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_fs;

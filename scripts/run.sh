@@ -56,7 +56,7 @@ if [[ "${USBSET:-full}" == "legacy" ]]; then
   USB_ARGS=(-device piix3-usb-uhci,id=uhci -device usb-hub,bus=uhci.0,port=1 -device usb-kbd,bus=uhci.0,port=1.1
             -device usb-ehci,id=ehci -device usb-mouse,bus=ehci.0)
 else
-  USB_ARGS=(-device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0
+  USB_ARGS=(-device qemu-xhci,id=xhci,p2=8,p3=8 -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0
             -drive file="$USBIMG",if=none,id=us0,format=raw -device usb-storage,bus=xhci.0,drive=us0
             -device usb-hub,bus=xhci.0,port=4 -drive file=target/usb-hub.img,if=none,id=us1,format=raw -device usb-storage,bus=xhci.0,port=4.2,drive=us1
             -device usb-ehci,id=ehci -drive file=target/usb-ehci.img,if=none,id=us2,format=raw -device usb-storage,bus=ehci.0,drive=us2
@@ -75,6 +75,6 @@ exec qemu-system-x86_64 -machine q35 -cpu ${CPU:-max} -m 1G -smp 2 \
   -drive file="$NVME",if=none,id=nv0,format=raw -device nvme,drive=nv0,serial=AURORA01 \
   "${USB_ARGS[@]}" \
   -netdev user,id=n0,hostfwd=tcp::8081-:80 -device e1000,netdev=n0 ${NETDUMP:+-object filter-dump,id=fd0,netdev=n0,file=$NETDUMP} \
-  -audiodev none,id=snd0 -device intel-hda -device hda-duplex,audiodev=snd0 \
+  -audiodev "${AUDIODEV:-none,id=snd0}" -device intel-hda -device hda-duplex,audiodev=snd0${HDA_OPTS:-} \
   -serial "${SERIAL:-stdio}" -monitor "${MONITOR:-none}" \
   "${DISPLAY_ARGS[@]}" "$@"

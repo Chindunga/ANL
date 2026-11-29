@@ -12,5 +12,5 @@ pub mod text;
 pub mod theme;
 
 pub use canvas::{mix, rgb, Canvas, Color};
-pub use desktop::{App, Desktop, Event, Key, Redraw};
+pub use desktop::{is_media, App, Desktop, Event, Key, MediaDraw, MediaTick, Redraw};
 pub use text::{Face, Fonts};

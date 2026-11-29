@@ -59,3 +59,22 @@ Type stays Inter (17 px section heads, 76 px hero clock) and JetBrains Mono.
 - Inside a disk the breadcrumb starts at the disk's label, the footer shows
   that disk's free space, and the access badge reads "Public · FAT32 disk" or
   "Private to <user> · FAT32 disk", with the same colours as AuraFS spheres.
+
+## 1.0 Player
+- The Player is the one dark-only window: body rgb(0C,10,1A) in both
+  appearances, so pictures are judged against black rather than a pale
+  surface. The title bar keeps the window controls and shows a small
+  accent-to-violet disc with a play glyph before the file name.
+- The stage is black with 12 px corners and fills the window above the
+  controls. Pictures keep their shape (letterboxed or pillarboxed) and are
+  scaled smoothly; the stage corners clip them.
+- Sound-only files show a level meter instead of a picture: 32 rounded bars,
+  coloured from the accent to violet, each the loudness of 1/30 s of the
+  sound that has just played, so it moves with what is heard.
+- Controls: a thin seek bar (accent fill, white knob) with elapsed and total
+  time under it, a 44 px accent play/pause circle in the centre, the format
+  on the left (codec, size, rate) and the sound path below it, and a status
+  chip on the right: "In sync · N dropped" for video, "Playing", "Paused",
+  then "Finished". Space or Enter toggles, Esc closes.
+- While playing, only the stage and, once a second, the controls are redrawn,
+  so the rest of the desktop does not repaint.

@@ -22,6 +22,7 @@ mod serial;
 mod smp;
 mod power;
 mod video;
+mod player;
 
 use alloc::format;
 use alloc::string::String;
@@ -166,7 +167,7 @@ pub(crate) type Sess = Session<Disk, Kernel>;
 /// The desktop's view of the shell. Commands typed in Terminal go to the
 /// user-mode Aura Shell process (`/bin/aush`); everything else the desktop
 /// needs (Files, Find, Settings) is answered by the kernel session.
-struct Console { s: Sess, queue: VecDeque<String>, shell: u32, fresh_cwd: bool }
+struct Console { s: Sess, queue: VecDeque<String>, shell: u32, fresh_cwd: bool, player: Option<player::Playback> }
 
 impl Provider for Console {
     fn user_name(&self) -> String { self.s.user_name() }
@@ -206,6 +207,22 @@ impl Provider for Console {
         Ok(())
     }
     fn power(&mut self, a: aurora_gfx::provider::Power) -> Result<(), String> { Provider::power(&mut self.s, a) }
+    fn media_open(&mut self, path: &str) -> Result<aurora_gfx::provider::MediaInfo, String> {
+        if let Some(mut old) = self.player.take() { old.stop(self.s.host.hw.hda.as_mut()); }
+        let c = self.s.cred();
+        let abs = self.s.abs(path);
+        let bytes = self.s.fs.read_file(&c, &abs).map_err(|e| String::from(e.as_str()))?;
+        let size = bytes.len();
+        let mut pb = player::Playback::open(&abs, bytes)?;
+        let hda = self.s.host.hw.hda.as_mut().filter(|h| h.ready());
+        let output = match &hda { Some(h) => format!("HD Audio, {}", h.pin_kind), None => String::from("No sound card, timer clock") };
+        let info = aurora_gfx::provider::MediaInfo { title: String::from(abs.rsplit('/').next().unwrap_or("")), video: pb.video_text(), audio: pb.audio_text(), output, dur_ms: pb.duration_ms() };
+        serial::write_line(&format!("[ ok ] player: open {} ({} KiB): video [{}] audio [{}] -> {} , {} ms", abs, size / 1024, info.video, info.audio, info.output, info.dur_ms));
+        if let Some(h) = hda { h.stop(); }
+        pb.armed = true;
+        self.player = Some(pb);
+        Ok(info)
+    }
 }
 
 fn start_shell(con: &mut Console) -> Option<u32> {
@@ -383,7 +400,13 @@ fn mount_root(now: u64, probes: Vec<hw::Probe>, drives: &mut Vec<String>) -> (Au
             }
         }
     }
-    let pick = cands.iter().position(|c| aurafs::probe(&c.1)).or_else(|| cands.iter().position(|c| c.1.iter().all(|&x| x == 0)));
+    // "Blank" also means no ISO 9660 descriptor at 32 KiB and no Btrfs
+    // superblock at 64 KiB, whose first 4 KiB are zero too.
+    let blank = |d: &mut Disk, b0: &[u8]| b0.iter().all(|&x| x == 0) && [8u64, 16].iter().all(|&n| {
+        let mut b = alloc::vec![0u8; aurafs::BLOCK];
+        n >= d.block_count() || (d.read_block(n, &mut b).is_ok() && b.iter().all(|&x| x == 0))
+    });
+    let pick = cands.iter().position(|c| aurafs::probe(&c.1)).or_else(|| cands.iter_mut().position(|c| blank(&mut c.0, &c.1)));
     if let Some(i) = pick {
         let (d, b0, desc) = cands.swap_remove(i);
         if let Some(fs) = try_root(d, &b0, &desc, now) {
@@ -414,41 +437,84 @@ impl vfs::Sectors for Raw {
 /// disks are admin-only until the admin shares them (`grant`); the boot
 /// partition (an ESP, or any FAT volume holding /EFI/BOOT) is read-only.
 fn mount_others(v: &mut vfs::Vfs<Disk>, others: Vec<(Disk, String)>, drives: &mut Vec<String>, epoch: u64) {
-    use vfs::{fat::Fat, part, Access, Partition, Shared, Volume};
+    use vfs::Shared;
     for (d, desc) in others {
         let dev = String::from(desc.split_whitespace().next().unwrap_or("disk"));
-        let mut sh = Shared::new(Raw(vfs::Blocks::new(d)));
-        let parts = part::scan(&mut sh);
-        let mut notes: Vec<String> = Vec::new();
-        for p in parts {
-            let kind = part::identify(&mut sh, p.start);
-            let src = if p.index == 0 { dev.clone() } else { format!("{}p{}", dev, p.index) };
-            if !kind.starts_with("FAT") {
-                if kind != "blank" {
-                    klog!("[info] vfs: {} holds {} ({} table{}) - found, not yet readable", src, kind, p.table, if p.kind.is_empty() { String::new() } else { format!(", {}", p.kind) });
-                    notes.push(format!("{} {} (not yet readable)", src, kind));
-                }
-                continue;
-            }
-            let pd = Partition { disk: sh.clone(), start: p.start, count: p.count };
-            match Fat::mount(pd, false) {
-                Ok(mut f) => {
-                    let boot = p.kind == "ESP" || f.stat("/EFI/BOOT").map(|e| e.dir).unwrap_or(false);
-                    f.set_clock(epoch);
-                    let label = f.label();
-                    let fsn = f.fs_name();
-                    let name = v.mount(alloc::boxed::Box::new(f), &src, boot, Access::Admin);
-                    let i = v.find_mount(&name).unwrap_or(0);
-                    let acc = v.mounts[i].access.key();
-                    klog!("[ ok ] vfs: mounted {} \"{}\" {} at /media/{} ({}{})", fsn, label, src, name, acc, if boot { ", read-only boot partition" } else { "" });
-                    notes.push(format!("{} {} -> /media/{}", src, fsn, name));
-                }
-                Err(e) => { klog!("[warn] vfs: {} looks like {} but did not mount: {:?}", src, kind, e); notes.push(format!("{} {} (mount failed)", src, kind)); }
-            }
-        }
+        let sh = Shared::new(Raw(vfs::Blocks::new(d)));
+        let notes = mount_disk(v, sh, &dev, epoch);
         if !notes.is_empty() {
             for l in drives.iter_mut() { if l.starts_with(&desc) { *l = format!("{}  {}", l, notes.join(", ")); } }
         }
+    }
+}
+
+/// Scans one disk's partitions and mounts every file system Aurora reads
+/// (FAT, exFAT, ext2/3/4, NTFS, APFS, ISO 9660). New disks are admin-only
+/// until the admin shares them. Returns one note per partition.
+fn mount_disk<S: vfs::Sectors + Clone + 'static>(v: &mut vfs::Vfs<Disk>, mut sh: S, dev: &str, epoch: u64) -> Vec<String> {
+    use vfs::{part, Access, Partition};
+    let mut notes: Vec<String> = Vec::new();
+    for p in part::scan(&mut sh) {
+        let kind = part::identify(&mut sh, p.start);
+        let src = if p.index == 0 { String::from(dev) } else { format!("{}p{}", dev, p.index) };
+        if !vfs::readable(kind) {
+            if kind != "blank" {
+                klog!("[info] vfs: {} holds {} ({} table{}) - found, not readable", src, kind, p.table, if p.kind.is_empty() { String::new() } else { format!(", {}", p.kind) });
+                notes.push(format!("{} {} (not readable)", src, kind));
+            }
+            continue;
+        }
+        let pd = Partition { disk: sh.clone(), start: p.start, count: p.count };
+        let mut why = Vec::new();
+        match vfs::open_volumes(pd, kind, false, &mut why) {
+            Ok(vols) => {
+                for w in why { klog!("[info] vfs: {}: {}", src, w); }
+                for mut f in vols {
+                    let boot = p.kind == "EFI System" || (kind.starts_with("FAT") && f.stat("/EFI/BOOT").map(|e| e.dir).unwrap_or(false));
+                    f.set_clock(epoch);
+                    let (label, fsn, ro) = (f.label(), f.fs_name(), f.read_only());
+                    let name = v.mount(f, &src, boot, Access::Admin);
+                    let i = v.find_mount(&name).unwrap_or(0);
+                    let acc = v.mounts[i].access.key();
+                    klog!("[ ok ] vfs: mounted {} \"{}\" {} at /media/{} ({}{})", fsn, label, src, name, acc,
+                        if boot { ", read-only boot partition" } else if ro { ", read-only" } else { "" });
+                    notes.push(format!("{} {} -> /media/{}", src, fsn, name));
+                }
+            }
+            Err(e) => { klog!("[warn] vfs: {} looks like {} but did not mount: {:?}", src, kind, e); notes.push(format!("{} {} (mount failed)", src, kind)); }
+        }
+    }
+    notes
+}
+
+/// Source name of a USB stick: xHCI by slot, EHCI/UHCI by bus and address.
+fn stick_source(bus: &str, i: usize, id: u8) -> String {
+    match bus { "xhci" => format!("usb{}", id), b => format!("usb-{}{}-{}", &b[..1], i, id) }
+}
+
+/// Mounts one USB stick through the file system layer (any readable
+/// partition, admin-only until shared, like every new disk).
+fn mount_stick<T: drivers::usb::Storage + 'static>(session: &mut Sess, ctl: &hw::Shared<T>, src: &str, id: u8, blocks: u64, bs: u32, epoch: u64) {
+    if bs != 512 { klog!("[info] vfs: {} has {}-byte blocks (only 512 is supported)", src, bs); return; }
+    let disk = drivers::usb::UsbDisk { ctl: ctl.clone(), id, blocks };
+    let notes = mount_disk(&mut session.fs, disk, src, epoch);
+    if notes.is_empty() { klog!("[info] vfs: {} holds no readable file system", src); }
+    session.mounts_changed();
+}
+
+/// Mounts the sticks found at boot on every USB controller.
+fn mount_usb_sticks(session: &mut Sess, epoch: u64) {
+    if let Some(x) = session.host.hw.xhci.clone() {
+        let sticks = drivers::usb::Storage::sticks(&*x.borrow());
+        for (id, blocks, bs, _) in sticks { mount_stick(session, &x, &stick_source("xhci", 0, id), id, blocks, bs, epoch); }
+    }
+    for (i, b) in session.host.hw.ehci.clone().into_iter().enumerate() {
+        let sticks = drivers::usb::Storage::sticks(&*b.borrow());
+        for (id, blocks, bs, _) in sticks { mount_stick(session, &b, &stick_source("ehci", i, id), id, blocks, bs, epoch); }
+    }
+    for (i, b) in session.host.hw.uhci.clone().into_iter().enumerate() {
+        let sticks = drivers::usb::Storage::sticks(&*b.borrow());
+        for (id, blocks, bs, _) in sticks { mount_stick(session, &b, &stick_source("uhci", i, id), id, blocks, bs, epoch); }
     }
 }
 
@@ -603,9 +669,10 @@ fn efi_main() -> Status {
         let mut drives = core::mem::take(&mut session.host.hw.drives);
         mount_others(&mut session.fs, others, &mut drives, now.epoch());
         session.host.hw.drives = drives;
+        mount_usb_sticks(&mut session, now.epoch());
         session.mounts_changed();
     }
-    let mut session = Console { s: session, queue: VecDeque::new(), shell: u32::MAX, fresh_cwd: false };
+    let mut session = Console { s: session, queue: VecDeque::new(), shell: u32::MAX, fresh_cwd: false, player: None };
     match start_shell(&mut session) {
         Some(pid) => klog!("[ ok ] Aura Shell ready in user mode (/bin/aush pid {}, ring 3), session alice  -  type `calls` in Terminal", pid),
         None => klog!("[warn] Aura Shell running in the kernel (user-mode shell failed to start)"),
@@ -624,9 +691,10 @@ fn efi_main() -> Status {
     let (mut px, mut py) = ((fb.w / 2) as i32, (fb.h / 2) as i32);
     let mut button = false;
     let mut last_min = now.minute;
+    let mut media_full = false;
     loop {
         x86_64::instructions::interrupts::enable_and_hlt();
-        let mut redraw = Redraw::None;
+        let mut redraw = if core::mem::take(&mut media_full) { Redraw::Full } else { Redraw::None };
         let bump = |r: Redraw, acc: &mut Redraw| {
             *acc = match (*acc, r) { (Redraw::Full, _) | (_, Redraw::Full) => Redraw::Full, (Redraw::Cursor, _) | (_, Redraw::Cursor) => Redraw::Cursor, _ => Redraw::None };
         };
@@ -637,7 +705,9 @@ fn efi_main() -> Status {
         // USB HID: keyboard reports become keys, mouse reports join the PS/2 stream.
         let mut usb_motion: Vec<(i32, i32, bool)> = Vec::new();
         let mut usb_keys: Vec<aurora_gfx::Key> = Vec::new();
-        if let Some(x) = session.s.host.hw.xhci.as_mut() {
+        let mut plugged: (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
+        if let Some(xr) = session.s.host.hw.xhci.clone() {
+            let mut x = xr.borrow_mut();
             for (role, rep) in x.poll() {
                 match role {
                     drivers::xhci::Role::Keyboard => {
@@ -649,6 +719,29 @@ fn efi_main() -> Status {
                     _ => {}
                 }
             }
+            plugged = x.take_changes();
+            for l in x.log.drain(..) { klog!("[ ok ] usb: {}", l); }
+        }
+        // Hot plug: mount sticks that arrived, drop the ones pulled out.
+        if let Some(xr) = session.s.host.hw.xhci.clone() {
+            let epoch = rtc::read().epoch();
+            for slot in plugged.1 {
+                let src = stick_source("xhci", 0, slot);
+                for name in session.s.fs.unplug(&src) { klog!("[ ok ] vfs: {} unplugged, /media/{} removed", src, name); }
+                session.s.mounts_changed();
+                redraw = Redraw::Full;
+            }
+            for slot in plugged.0 {
+                let info = drivers::usb::Storage::sticks(&*xr.borrow()).into_iter().find(|s| s.0 == slot);
+                if let Some((id, blocks, bs, what)) = info {
+                    let src = stick_source("xhci", 0, id);
+                    let bytes = blocks * bs as u64;
+                    let size = if bytes >= 1 << 20 { format!("{} MiB", bytes >> 20) } else { format!("{} KiB", bytes >> 10) };
+                    klog!("[ ok ] usb: {} plugged in: {} ({})", src, what, size);
+                    mount_stick(&mut session.s, &xr, &src, id, blocks, bs, epoch);
+                    redraw = Redraw::Full;
+                }
+            }
         }
         {
             let hw = &mut session.s.host.hw;
@@ -657,8 +750,8 @@ fn efi_main() -> Status {
                 drivers::xhci::Role::Mouse => usb_motion.push((rep[1] as i8 as i32, rep[2] as i8 as i32, rep[0] & 1 != 0)),
                 _ => {}
             };
-            for b in hw.ehci.iter_mut() { for (role, rep) in b.poll() { first_report("ehci", role); let k = if role == drivers::xhci::Role::Keyboard { b.new_keys(&rep) } else { Vec::new() }; take(role, rep, k); } }
-            for b in hw.uhci.iter_mut() { for (role, rep) in b.poll() { first_report("uhci", role); let k = if role == drivers::xhci::Role::Keyboard { b.new_keys(&rep) } else { Vec::new() }; take(role, rep, k); } }
+            for b in hw.ehci.iter() { let mut b = b.borrow_mut(); for (role, rep) in b.poll() { first_report("ehci", role); let k = if role == drivers::xhci::Role::Keyboard { b.new_keys(&rep) } else { Vec::new() }; take(role, rep, k); } }
+            for b in hw.uhci.iter() { let mut b = b.borrow_mut(); for (role, rep) in b.poll() { first_report("uhci", role); let k = if role == drivers::xhci::Role::Keyboard { b.new_keys(&rep) } else { Vec::new() }; take(role, rep, k); } }
         }
         if let Some(n) = session.s.host.hw.nic.as_mut() {
             n.poll();
@@ -716,7 +809,12 @@ fn efi_main() -> Status {
         }
         let r = desktop.tick(arch::idt::TICKS.load(Ordering::Relaxed) * 10, &mut session);
         bump(r, &mut redraw);
-        if let Some(pw) = power::due(&mut session.s) { power::sleep_now(&mut session.s, pw, &mut desktop, &fb); redraw = Redraw::Full; }
+        if let Some(pw) = power::due(&mut session.s) {
+            power::sleep_now(&mut session.s, pw, &mut desktop, &fb);
+            // The sound card was reset while asleep: a clip starts over from the beginning.
+            if let Some(pb) = session.player.as_mut() { pb.stop(None); pb.ended = true; }
+            redraw = Redraw::Full;
+        }
         let out = proc::collect();
         if !out.is_empty() {
             for (pid, l) in &out {
@@ -739,6 +837,33 @@ fn efi_main() -> Status {
                 fb.present(desktop.render());
                 let ms = (arch::idt::TICKS.load(Ordering::Relaxed) - t0) * 10;
                 serial::write_line(&format!("frame: {} ({} ms)", desktop.status(), ms));
+            }
+        }
+        // Media (after this pass's frame, so the pointer is already settled):
+        // control requests from the Player, then one playback step.
+        {
+            let now_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
+            for req in desktop.media_requests.drain(..) {
+                let hda = session.s.host.hw.hda.as_mut();
+                match (req, session.player.as_mut()) {
+                    (aurora_gfx::provider::MediaCtl::Toggle, Some(pb)) => { pb.toggle(hda, now_ms); serial::write_line(&format!("player: {}", if pb.playing { "play" } else { "pause" })); }
+                    (aurora_gfx::provider::MediaCtl::Stop, Some(pb)) => { pb.stop(hda); serial::write_line(&format!("player: closed {}", pb.path)); session.player = None; }
+                    _ => {}
+                }
+            }
+            if let Some(pb) = session.player.as_mut() {
+                let st = pb.step(session.s.host.hw.hda.as_mut(), now_ms);
+                for l in pb.log.drain(..) { serial::write_line(&format!("[ ok ] {}", l)); }
+                let (presented, dropped) = pb.stats();
+                if st.frame.is_some() && presented % 25 == 1 { serial::write_line(&format!("av: frame {} at clock {} ms, {} dropped", presented - 1, st.pos_ms, dropped)); }
+                let tick = aurora_gfx::MediaTick { frame: st.frame.as_ref().map(|(p, w, h)| (&p[..], *w, *h)), pos_ms: st.pos_ms, playing: pb.playing, ended: pb.ended, presented, dropped, levels: st.levels.as_ref().map(|l| &l[..]) };
+                let draw = desktop.media_tick(tick);
+                if let Some((p, _, _)) = st.frame { pb.recycle(p); }
+                match draw {
+                    aurora_gfx::MediaDraw::None => {}
+                    aurora_gfx::MediaDraw::Rect(x0, y0, x1, y1) => fb.present_rect(&desktop.back, x0, y0, x1, y1),
+                    aurora_gfx::MediaDraw::Full => media_full = true,
+                }
             }
         }
     }

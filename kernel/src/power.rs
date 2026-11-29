@@ -260,10 +260,11 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, desktop: &mut aurora_gfx::Desktop, fb
     let mut log: Vec<String> = Vec::new();
     log.push(String::from(if vga { "[ ok ] resume: display mode restored (Bochs DISPI)" } else { "[warn] resume: unknown display adapter, framebuffer mode not restored" }));
     match s.fs.device().restart() { true => log.push(String::from("[ ok ] resume: root disk restarted")), false => log.push(String::from("[fail] resume: root disk did not come back")) }
+    // Controllers first (USB sticks need their bus back), then the disks on them.
+    s.host.hw.resume(&mut |l| log.push(l));
     for (name, ok) in s.fs.restart_mounts() {
         log.push(if ok { format!("[ ok ] resume: /media/{} disk restarted", name) } else { format!("[fail] resume: /media/{} disk did not come back", name) });
     }
-    s.host.hw.resume(&mut |l| log.push(l));
     smp::forget_aps();
     crate::proc::unpark();
     for l in smp::start_aps() { log.push(l); }

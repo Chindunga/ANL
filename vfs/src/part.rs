@@ -49,9 +49,12 @@ fn mbr_kind(t: u8) -> &'static str {
 pub fn scan(d: &mut dyn Sectors) -> Vec<Part> {
     let mut s0 = vec![0u8; SECTOR];
     if d.read_sectors(0, &mut s0).is_err() { return Vec::new(); }
-    let whole = || Part { index: 0, start: 0, count: d.sector_count(), table: "whole disk", kind: "", name: String::new() };
+    let count = d.sector_count();
+    let whole = || Part { index: 0, start: 0, count, table: "whole disk", kind: "", name: String::new() };
     if s0[510] != 0x55 || s0[511] != 0xAA {
-        return if identify_boot(&s0).is_some() { alloc::vec![whole()] } else { Vec::new() };
+        // No partition table: the whole disk may hold ext4, APFS, ISO 9660, ...
+        let k = identify(d, 0);
+        return if k != "blank" && k != "unknown" && k != "unreadable" { alloc::vec![whole()] } else { Vec::new() };
     }
     // A FAT/NTFS/exFAT boot sector at LBA 0 has a jump instruction and a
     // BPB; an MBR has neither.

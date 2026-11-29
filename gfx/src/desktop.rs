@@ -7,11 +7,11 @@
 //! * `back`  = `under` + Find panel (blurred backdrop cached) + pointer.
 //! Moving the pointer only restores and redraws the pixels under the sprite,
 //! so the kernel can present a tiny dirty rectangle.
-use crate::apps::{self, FilesState, NotesState, SettingsState, TermState, PROMPT};
+use crate::apps::{self, FilesState, NotesState, PlayerState, SettingsState, TermState, PROMPT};
 use crate::canvas::{sd_rrect, Canvas, Color};
 use crate::chrome::{self, BarInfo, FindView, ShelfItem, Sprite};
 use crate::lock::{self, LockState, Toast};
-use crate::provider::{Effect, Found, Provider};
+use crate::provider::{Effect, Found, MediaCtl, Provider};
 use crate::text::Fonts;
 use crate::theme::*;
 use alloc::format;
@@ -27,14 +27,14 @@ pub enum Key { Char(char), Backspace, Enter, Escape, Up, Down, Left, Right, Tab,
 pub enum Event { Key(Key), Pointer { x: i32, y: i32 }, Button(bool) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum App { Terminal, Files, Notes, Settings }
+pub enum App { Terminal, Files, Notes, Settings, Player }
 
 impl App {
     pub fn name(&self) -> &'static str {
-        match self { App::Terminal => "Terminal", App::Files => "Files", App::Notes => "Notes", App::Settings => "Settings" }
+        match self { App::Terminal => "Terminal", App::Files => "Files", App::Notes => "Notes", App::Settings => "Settings", App::Player => "Player" }
     }
     pub fn from_name(s: &str) -> Option<App> {
-        [App::Terminal, App::Files, App::Notes, App::Settings].into_iter().find(|a| a.name().eq_ignore_ascii_case(s))
+        [App::Terminal, App::Files, App::Notes, App::Settings, App::Player].into_iter().find(|a| a.name().eq_ignore_ascii_case(s))
     }
 }
 
@@ -70,6 +70,28 @@ impl Win {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Redraw { None, Cursor, Full }
+
+/// One step of playback, from the kernel to the Player window.
+pub struct MediaTick<'a> {
+    /// A new picture (pixels, width, height), if one became due.
+    pub frame: Option<(&'a [u32], usize, usize)>,
+    pub pos_ms: u64,
+    pub playing: bool,
+    pub ended: bool,
+    pub presented: u64,
+    pub dropped: u64,
+    pub levels: Option<&'a [f32]>,
+}
+
+/// How the kernel should present a Player update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaDraw { None, Rect(usize, usize, usize, usize), Full }
+
+/// File types the Player opens.
+pub fn is_media(path: &str) -> bool {
+    let l = path.to_ascii_lowercase();
+    l.ends_with(".wav") || l.ends_with(".mp3") || l.ends_with(".avi")
+}
 
 fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
@@ -131,6 +153,9 @@ pub struct Desktop {
     pub files: FilesState,
     pub notes: NotesState,
     pub settings: SettingsState,
+    pub player: PlayerState,
+    /// Player buttons pressed since the kernel last looked.
+    pub media_requests: Vec<MediaCtl>,
     pub find_open: bool,
     pub query: String,
     pub sel: usize,
@@ -176,6 +201,7 @@ impl Desktop {
             files: FilesState { path: home.clone(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new() },
             notes: NotesState { path: String::new(), text: String::new(), note: String::new(), scroll: 0 },
             settings: SettingsState { rows: Vec::new() },
+            player: PlayerState::default(), media_requests: Vec::new(),
             find_open: false, query: String::new(), sel: 0, hits: Vec::new(),
             user: p.user_name(), admin: p.is_admin(), home,
             cursor: (w as i32 / 2, h as i32 / 2), sprite, saved, saved_at: None, drag: None, resize: None, button: false,
@@ -196,6 +222,7 @@ impl Desktop {
             App::Files => Rect::new(470.0, 150.0, 770.0, 486.0),
             App::Notes => Rect::new(330.0, 96.0, 560.0, 480.0),
             App::Settings => Rect::new(420.0, 104.0, 520.0, 500.0),
+            App::Player => Rect::new(300.0, 70.0, 680.0, 540.0),
         }
     }
 
@@ -251,6 +278,7 @@ impl Desktop {
     }
 
     pub fn close(&mut self, app: App) {
+        if app == App::Player && self.idx(app).is_some() { self.media_requests.push(MediaCtl::Stop); self.player.playing = false; }
         if let Some(i) = self.idx(app) {
             self.wins.remove(i);
             self.trace.push(format!("wm: close {}", app.name()));
@@ -293,6 +321,7 @@ impl Desktop {
     }
 
     pub fn open_file(&mut self, path: &str, p: &mut dyn Provider) {
+        if is_media(path) { self.open_media(path, p); return; }
         self.notes.path = path.to_string();
         self.notes.text = match p.read_text(path) { Ok(t) => t, Err(e) => format!("Cannot open this document: {}", e) };
         self.notes.note = p.sphere_note(path);
@@ -300,6 +329,94 @@ impl Desktop {
         self.trace.push(format!("event: open {}", path));
         self.mark(App::Notes);
         self.ensure_open(App::Notes, p);
+    }
+
+    /// Opens a sound or video file in the Player (the kernel starts playback).
+    pub fn open_media(&mut self, path: &str, p: &mut dyn Provider) {
+        let title = path.rsplit('/').next().unwrap_or(path).to_string();
+        self.player = PlayerState { path: path.to_string(), title, ..PlayerState::default() };
+        match p.media_open(path) {
+            Ok(m) => {
+                self.player.video_info = m.video; self.player.audio_info = m.audio;
+                self.player.output = m.output; self.player.dur_ms = m.dur_ms; self.player.playing = true;
+                self.trace.push(format!("player: open {} ({} ms)", path, m.dur_ms));
+            }
+            Err(e) => { self.trace.push(format!("player: cannot open {}: {}", path, e)); self.player.error = Some(e); }
+        }
+        self.mark(App::Player);
+        self.ensure_open(App::Player, p);
+    }
+
+    /// Applies a playback step. Draws only the Player window when it is on
+    /// top and nothing covers it; otherwise asks for a full frame.
+    pub fn media_tick(&mut self, t: MediaTick) -> MediaDraw {
+        let Some(i) = self.idx(App::Player) else { return MediaDraw::None };
+        let pl = &mut self.player;
+        let mut pic = false;
+        if let Some((px, w, h)) = t.frame {
+            pl.frame.clear(); pl.frame.extend_from_slice(px); pl.fw = w; pl.fh = h; pic = true;
+        }
+        if let Some(l) = t.levels { pl.levels.clear(); pl.levels.extend_from_slice(l); pic = true; }
+        let ctl = pl.pos_ms / 1000 != t.pos_ms / 1000 || pl.playing != t.playing || pl.ended != t.ended || pl.dropped != t.dropped;
+        pl.pos_ms = t.pos_ms; pl.playing = t.playing; pl.ended = t.ended; pl.presented = t.presented; pl.dropped = t.dropped;
+        if !(pic || ctl) || self.wins[i].min { return MediaDraw::None; }
+        let top = i + 1 == self.wins.len();
+        if !top || self.find_open || self.locked.is_some() || self.under_dirty || self.drag.is_some() || self.resize.is_some() {
+            self.mark(App::Player);
+            return MediaDraw::Full;
+        }
+        // Draw only what changed into the window's body: the stage when a
+        // picture is due, the controls when the time or state changed.
+        let (bw, bh) = (self.wins[i].r.w as usize, self.wins[i].r.h as usize);
+        let fresh = self.wins[i].body.as_ref().map(|b| (b.w, b.h)) == Some((bw, bh)) && !self.wins[i].dirty;
+        let (mut r0, mut r1) = (f32::MAX, 0f32);
+        if !fresh {
+            self.render_body(i);
+            r0 = TITLE_H; r1 = bh as f32 - WIN_R - 1.0;
+        } else {
+            let Desktop { wins, fonts, player, accent, .. } = self;
+            let cv = wins[i].body.as_mut().unwrap();
+            if pic {
+                apps::player_picture(cv, fonts, player, *accent);
+                let (_, sy, _, sh) = apps::player_stage(bw as f32, bh as f32);
+                r0 = r0.min(sy); r1 = r1.max(sy + sh);
+            }
+            if ctl {
+                apps::player_controls(cv, fonts, player, *accent);
+                let (c0, c1) = apps::player_controls_rows(bh as f32);
+                r0 = r0.min(c0); r1 = r1.max(c1);
+            }
+        }
+        let win = &self.wins[i];
+        let body = win.body.as_ref().unwrap();
+        let (wx, wy) = (win.r.x as i32, win.r.y as i32);
+        let bw = body.w as i32;
+        let (r0, r1) = (r0 as i32, r1 as i32);
+        let x0 = (wx + 1).max(0); let x1 = (wx + bw - 1).min(self.w as i32);
+        let y0 = (wy + r0).max(0); let y1 = (wy + r1).min(self.h as i32);
+        if x0 >= x1 || y0 >= y1 { return MediaDraw::None; }
+        for y in y0..y1 {
+            let src = ((y - wy) * bw + (x0 - wx)) as usize;
+            let dst = y as usize * self.w + x0 as usize;
+            let n = (x1 - x0) as usize;
+            self.under.px[dst..dst + n].copy_from_slice(&body.px[src..src + n]);
+        }
+        self.restore_cursor();
+        let (mut x0, mut y0, mut x1, mut y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
+        self.back.copy_rect_from(&self.under, x0, y0, x1, y1);
+        // A toast over the picture is drawn again on top (from a clean background).
+        if let Some(t) = &self.toast {
+            let (tx, ty, tw, th) = lock::toast_rect(self.w as f32);
+            let (ax0, ay0) = ((tx - 24.0).max(0.0) as usize, (ty - 24.0).max(0.0) as usize);
+            let (ax1, ay1) = (((tx + tw + 24.0) as usize).min(self.w), ((ty + th + 24.0) as usize).min(self.h));
+            if ax0 < x1 && x0 < ax1 && ay0 < y1 && y0 < ay1 {
+                self.back.copy_rect_from(&self.under, ax0, ay0, ax1, ay1);
+                lock::toast(&mut self.back, &mut self.fonts, t, self.accent);
+                x0 = x0.min(ax0); y0 = y0.min(ay0); x1 = x1.max(ax1); y1 = y1.max(ay1);
+            }
+        }
+        self.draw_cursor();
+        MediaDraw::Rect(x0, y0, x1, y1)
     }
 
     fn join(dir: &str, name: &str) -> String {
@@ -658,6 +775,10 @@ impl Desktop {
                 return Redraw::Full;
             }
             if app == App::Files { self.files_click(lx, ly, r.w, r.h, p); }
+            if app == App::Player {
+                let (bx, by) = apps::player_button(r.w, r.h);
+                if (lx - bx) * (lx - bx) + (ly - by) * (ly - by) <= 24.0 * 24.0 { self.media_requests.push(MediaCtl::Toggle); self.trace.push(String::from("player: toggle")); }
+            }
             return Redraw::Full;
         }
         Redraw::None
@@ -753,6 +874,14 @@ impl Desktop {
                 self.mark(App::Files);
                 Redraw::Full
             }
+            Some(App::Player) => {
+                match k {
+                    Key::Char(' ') | Key::Enter => { self.media_requests.push(MediaCtl::Toggle); self.trace.push(String::from("player: toggle")); }
+                    Key::Escape => self.close(App::Player),
+                    _ => return Redraw::None,
+                }
+                Redraw::Full
+            }
             Some(App::Notes) => {
                 match k {
                     Key::Down | Key::PageDown => self.notes.scroll += if k == Key::Down { 1 } else { 10 },
@@ -777,7 +906,7 @@ impl Desktop {
 
     fn render_body(&mut self, i: usize) {
         let pal = if self.dark { DARK } else { LIGHT };
-        let Desktop { wins, fonts, term, files, notes, settings, user, admin, home, accent, .. } = self;
+        let Desktop { wins, fonts, term, files, notes, settings, player, user, admin, home, accent, .. } = self;
         let win = &mut wins[i];
         let (bw, bh) = (win.r.w as usize, win.r.h as usize);
         if win.body.as_ref().map(|b| (b.w, b.h)) != Some((bw, bh)) {
@@ -790,6 +919,7 @@ impl Desktop {
             App::Files => apps::files(cv, fonts, files, user, *admin, home, *accent, &pal),
             App::Notes => apps::notes(cv, fonts, notes, user, *accent, &pal),
             App::Settings => apps::settings(cv, fonts, settings, *accent, &pal),
+            App::Player => apps::player(cv, fonts, player, *accent),
         }
         win.dirty = false;
     }

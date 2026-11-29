@@ -294,7 +294,7 @@ impl<H: Hc> Bus<H> {
     }
 
     // ------------------------------------------------------------ storage
-    fn scsi(&mut self, di: usize, cb: &[u8], data_len: u32, buf: u64) -> Option<u32> {
+    fn scsi(&mut self, di: usize, cb: &[u8], data_len: u32, buf: u64, out: bool) -> Option<u32> {
         let tag = 0xA0A0_0000 | self.devices[di].addr as u32;
         let cbw = frame();
         unsafe {
@@ -302,7 +302,7 @@ impl<H: Hc> Bus<H> {
             core::ptr::copy_nonoverlapping(b"USBC".as_ptr(), p, 4);
             core::ptr::write_unaligned((cbw + 4) as *mut u32, tag);
             core::ptr::write_unaligned((cbw + 8) as *mut u32, data_len);
-            *p.add(12) = 0x80; // data in
+            *p.add(12) = if out { 0x00 } else { 0x80 }; // data direction
             *p.add(14) = cb.len() as u8;
             core::ptr::copy_nonoverlapping(cb.as_ptr(), p.add(15), cb.len());
         }
@@ -310,7 +310,7 @@ impl<H: Hc> Bus<H> {
         let (bi, bo) = (d.bulk_in, d.bulk_out);
         let mut ok = self.hc.bulk(&mut d, bo, cbw, 31).is_some();
         let mut got = 0;
-        if ok && data_len > 0 { match self.hc.bulk(&mut d, bi, buf, data_len) { Some(n) => got = n, None => ok = false } }
+        if ok && data_len > 0 { match self.hc.bulk(&mut d, if out { bo } else { bi }, buf, data_len) { Some(n) => got = n, None => ok = false } }
         if ok { ok = self.hc.bulk(&mut d, bi, cbw, 13).is_some() && unsafe { *((cbw + 12) as *const u8) } == 0; }
         self.devices[di] = d;
         free_frame(cbw);
@@ -318,16 +318,24 @@ impl<H: Hc> Bus<H> {
     }
 
     fn storage_probe(&mut self, di: usize, buf: u64) {
-        if self.scsi(di, &[0x12, 0, 0, 0, 36, 0], 36, buf).is_some() {
+        if self.scsi(di, &[0x12, 0, 0, 0, 36, 0], 36, buf, false).is_some() {
             let b = bytes(buf, 36);
             self.devices[di].scsi = format!("{} {}", super::mmio::ascii(&b[8..16]), super::mmio::ascii(&b[16..32]));
         }
-        if self.scsi(di, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8, buf).is_some() {
-            let b = bytes(buf, 8);
-            let last = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as u64;
-            self.devices[di].capacity = Some((last + 1, u32::from_be_bytes([b[4], b[5], b[6], b[7]])));
+        // After a reset (plug-in or S3 wake) the first media command gets
+        // CHECK CONDITION (unit attention): read the sense data and retry.
+        for _ in 0..4 {
+            if self.scsi(di, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8, buf, false).is_some() {
+                let b = bytes(buf, 8);
+                let last = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as u64;
+                self.devices[di].capacity = Some((last + 1, u32::from_be_bytes([b[4], b[5], b[6], b[7]])));
+                break;
+            }
+            let _ = self.scsi(di, &[0x03, 0, 0, 0, 18, 0], 18, buf, false);
+            let _ = self.scsi(di, &[0x00, 0, 0, 0, 0, 0], 0, buf, false);
         }
-        if self.scsi(di, &[0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0], 512, buf).is_some() {
+        if self.devices[di].capacity.is_none() { self.log.push(format!("{} address {}: READ CAPACITY failed", self.kind, self.devices[di].addr)); }
+        if self.scsi(di, &[0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0], 512, buf, false).is_some() {
             let b = bytes(buf, 512);
             self.devices[di].sector0 = Some([b[510], b[511]]);
         }
@@ -369,4 +377,70 @@ impl<H: Hc> Bus<H> {
         }
         v
     }
+}
+
+// ------------------------------------------------------------ storage for the file system layer
+
+/// USB mass storage as seen by the file system layer, implemented by the
+/// xHCI driver and by the UHCI/EHCI bus. `id` is the xHCI slot or the USB
+/// device address.
+pub trait Storage {
+    /// (id, blocks, block size, description) of each storage device.
+    fn sticks(&self) -> Vec<(u8, u64, u32, String)>;
+    /// One SCSI READ(10) or WRITE(10) of `n` 512-byte blocks to or from
+    /// `page` (at most 8 blocks, one 4 KiB frame).
+    fn rw(&mut self, id: u8, lba: u32, n: u16, page: u64, write: bool) -> bool;
+}
+
+/// The SCSI command block for READ(10) / WRITE(10).
+pub fn rw10(lba: u32, n: u16, write: bool) -> [u8; 10] {
+    let (l, c) = (lba.to_be_bytes(), n.to_be_bytes());
+    [if write { 0x2A } else { 0x28 }, 0, l[0], l[1], l[2], l[3], 0, c[0], c[1], 0]
+}
+
+impl<H: Hc> Storage for Bus<H> {
+    fn sticks(&self) -> Vec<(u8, u64, u32, String)> {
+        self.devices.iter().filter(|d| d.role == Role::Storage)
+            .filter_map(|d| d.capacity.map(|(b, bs)| (d.addr, b, bs, format!("{} {}", d.maker, d.name).trim().into()))).collect()
+    }
+    fn rw(&mut self, id: u8, lba: u32, n: u16, page: u64, write: bool) -> bool {
+        let Some(di) = self.devices.iter().position(|d| d.addr == id && d.role == Role::Storage) else { return false };
+        self.scsi(di, &rw10(lba, n, write), n as u32 * 512, page, write).is_some()
+    }
+}
+
+/// A USB stick in 512-byte sectors, shared with its controller.
+pub struct UsbDisk<T: Storage> { pub ctl: alloc::rc::Rc<core::cell::RefCell<T>>, pub id: u8, pub blocks: u64 }
+impl<T: Storage> Clone for UsbDisk<T> { fn clone(&self) -> Self { UsbDisk { ctl: self.ctl.clone(), id: self.id, blocks: self.blocks } } }
+
+impl<T: Storage> vfs::Sectors for UsbDisk<T> {
+    fn sector_count(&self) -> u64 { self.blocks }
+    fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> aurafs::Result<()> {
+        if lba + (buf.len() / 512) as u64 > self.blocks { return Err(aurafs::FsError::Io); }
+        let page = frame();
+        let mut r = Ok(());
+        for (k, chunk) in buf.chunks_mut(4096).enumerate() {
+            let at = (lba + k as u64 * 8) as u32;
+            let n = (chunk.len() / 512) as u16;
+            // One retry: a stick may fail the first command after idling.
+            if !(0..2).any(|_| self.ctl.borrow_mut().rw(self.id, at, n, page, false)) { r = Err(aurafs::FsError::Io); break; }
+            unsafe { core::ptr::copy_nonoverlapping(page as *const u8, chunk.as_mut_ptr(), chunk.len()) };
+        }
+        free_frame(page);
+        r
+    }
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> aurafs::Result<()> {
+        if lba + (buf.len() / 512) as u64 > self.blocks { return Err(aurafs::FsError::Io); }
+        let page = frame();
+        let mut r = Ok(());
+        for (k, chunk) in buf.chunks(4096).enumerate() {
+            unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), page as *mut u8, chunk.len()) };
+            let at = (lba + k as u64 * 8) as u32;
+            let n = (chunk.len() / 512) as u16;
+            if !(0..2).any(|_| self.ctl.borrow_mut().rw(self.id, at, n, page, true)) { r = Err(aurafs::FsError::Io); break; }
+        }
+        free_frame(page);
+        r
+    }
+    fn restart(&mut self) -> bool { self.ctl.borrow().sticks().iter().any(|s| s.0 == self.id) }
 }

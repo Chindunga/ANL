@@ -1,6 +1,6 @@
 //! Window bodies for the built-in apps. Each renders into its own cached
 //! surface at the origin; the window manager composites the surfaces.
-use crate::canvas::{mix, Canvas, Color};
+use crate::canvas::{mix, rgb, sd_rrect, Canvas, Color};
 use crate::chrome::controls;
 use crate::icons;
 use crate::provider::{style, Item, Vol};
@@ -602,5 +602,177 @@ pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, acc: Color, p
         while f.measure(Face::Semibold, T_BODY, &val, 0.0) > w - 190.0 && val.len() > 4 { val.pop(); }
         f.draw_right(cv, Face::Semibold, T_BODY, w - 32.0, y + 21.5, &val, pal.ink, 1.0);
         y += 34.0;
+    }
+}
+
+// ---------------------------------------------------------------- Player
+
+/// Media player state. The kernel decodes; the desktop only draws.
+#[derive(Default)]
+pub struct PlayerState {
+    pub path: String,
+    pub title: String,
+    /// e.g. "Motion JPEG 320x240, 25 fps"; empty for audio files.
+    pub video_info: String,
+    /// e.g. "MP3 44.1 kHz stereo, played at 48 kHz"
+    pub audio_info: String,
+    /// e.g. "HD Audio, line out"
+    pub output: String,
+    /// Current picture (0x00RRGGBB) and its size.
+    pub frame: Vec<u32>, pub fw: usize, pub fh: usize,
+    /// Recent loudness, oldest first, 0..1 (audio-only files).
+    pub levels: Vec<f32>,
+    pub pos_ms: u64, pub dur_ms: u64,
+    pub playing: bool, pub ended: bool,
+    pub presented: u64, pub dropped: u64,
+    pub error: Option<String>,
+}
+
+pub fn fmt_time(ms: u64) -> String { let s = ms / 1000; format!("{}:{:02}", s / 60, s % 60) }
+
+/// Where the picture goes inside the Player window.
+pub fn player_stage(w: f32, h: f32) -> (f32, f32, f32, f32) { (14.0, TITLE_H, w - 28.0, h - TITLE_H - 104.0) }
+/// Centre of the play / pause button.
+pub fn player_button(w: f32, h: f32) -> (f32, f32) { (w * 0.5, h - 38.0) }
+/// The seek track: (x, y, width).
+pub fn player_track(w: f32, h: f32) -> (f32, f32, f32) { (24.0, h - 86.0, w - 48.0) }
+
+fn play_glyph(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color) {
+    // Rounded-feel triangle by scanlines with edge coverage.
+    let (x0, y0, y1) = (cx - s * 0.38, cy - s * 0.5, cy + s * 0.5);
+    let mut y = libm::floorf(y0);
+    while y < y1 {
+        let t = ((y + 0.5 - y0) / (y1 - y0)).clamp(0.0, 1.0);
+        let half = if t < 0.5 { t } else { 1.0 - t };
+        let len = half * 2.0 * s * 0.95;
+        let full = libm::floorf(len);
+        cv.fill_rect(x0 as i32, y as i32, full as i32, 1, c, 1.0);
+        cv.blend((x0 + full) as i32, y as i32, c, len - full);
+        y += 1.0;
+    }
+}
+
+pub fn player(cv: &mut Canvas, f: &mut Fonts, s: &PlayerState, acc: Color) {
+    let (w, h) = (cv.w as f32, cv.h as f32);
+    let bg = rgb(0x0C, 0x10, 0x1A);
+    cv.fill_rrect(0.0, 0.0, w, h, WIN_R, bg, 1.0);
+    cv.stroke_rrect(0.0, 0.0, w, h, WIN_R, 1.0, WHITE, 0.08);
+    let hy = TITLE_H * 0.5;
+    // Title: a small accent disc with the play glyph, then the file name.
+    cv.fill_circle_grad(28.0, hy, 12.0, acc, VIOLET, 1.0);
+    play_glyph(cv, 29.5, hy, 10.0, WHITE);
+    let title = if s.title.is_empty() { "Player" } else { s.title.as_str() };
+    f.draw(cv, Face::Semibold, T_TITLE, 50.0, hy + 5.5, title, ON_GLASS, 1.0, 0.0);
+    controls(cv, w - 8.0, hy, true);
+
+    player_picture(cv, f, s, acc);
+    player_controls(cv, f, s, acc);
+}
+
+/// Redraws only the stage (the picture, or the level meter).
+pub fn player_picture(cv: &mut Canvas, f: &mut Fonts, s: &PlayerState, acc: Color) {
+    let (w, h) = (cv.w as f32, cv.h as f32);
+    let (sx, sy, sw, sh) = player_stage(w, h);
+    if let Some(e) = &s.error {
+        cv.fill_rrect(sx, sy, sw, sh, 12.0, BLACK, 1.0);
+        f.draw_centered(cv, Face::Semibold, T_SECTION, sx + sw * 0.5, sy + sh * 0.5 - 4.0, "Cannot play this file", ON_GLASS, 1.0);
+        f.draw_centered(cv, Face::Regular, T_BODY, sx + sw * 0.5, sy + sh * 0.5 + 20.0, e, ON_GLASS_DIM, 1.0);
+    } else if s.fw > 0 && s.fh > 0 && s.frame.len() >= s.fw * s.fh {
+        // Fit the picture inside the stage, keeping its shape. Bilinear in
+        // 8-bit fixed point with per-column tables: this runs every frame.
+        let scale = (sw / s.fw as f32).min(sh / s.fh as f32);
+        let (dw, dh) = ((s.fw as f32 * scale) as usize, (s.fh as f32 * scale) as usize);
+        let (dx, dy) = ((sx + (sw - dw as f32) * 0.5) as usize, (sy + (sh - dh as f32) * 0.5) as usize);
+        if dw < sw as usize - 1 || dh < sh as usize - 1 { cv.fill_rrect(sx, sy, sw, sh, 12.0, BLACK, 1.0); }
+        let inv = 1.0 / scale;
+        let tab = |i: usize, n: usize| -> (usize, usize, u32) {
+            let v = ((i as f32 + 0.5) * inv - 0.5).clamp(0.0, (n - 1) as f32);
+            let i0 = v as usize;
+            (i0, (i0 + 1).min(n - 1), ((v - i0 as f32) * 256.0) as u32)
+        };
+        let cols: Vec<(usize, usize, u32)> = (0..dw).map(|x| tab(x, s.fw)).collect();
+        let lerp = |a: u32, b: u32, t: u32| -> u32 {
+            let rb = ((a & 0xFF00FF) * (256 - t) + (b & 0xFF00FF) * t) >> 8 & 0xFF00FF;
+            let g = ((a & 0x00FF00) * (256 - t) + (b & 0x00FF00) * t) >> 8 & 0x00FF00;
+            rb | g
+        };
+        let (cx0, cx1) = (sx + 12.0, sx + sw - 12.0);
+        let (cy0, cy1) = (sy + 12.0, sy + sh - 12.0);
+        for y in 0..dh {
+            let (y0, y1, ty) = tab(y, s.fh);
+            let (r0, r1) = (&s.frame[y0 * s.fw..y0 * s.fw + s.fw], &s.frame[y1 * s.fw..y1 * s.fw + s.fw]);
+            let py = (dy + y) as f32 + 0.5;
+            let edge = py < cy0 || py > cy1;
+            let row = (dy + y) * cv.w;
+            for (x, &(x0, x1, tx)) in cols.iter().enumerate() {
+                if dx + x >= cv.w { break; }
+                if edge {
+                    let px = (dx + x) as f32 + 0.5;
+                    if (px < cx0 || px > cx1) && sd_rrect(px, py, sx, sy, sw, sh, 12.0) > 0.0 { continue; }
+                }
+                cv.px[row + dx + x] = lerp(lerp(r0[x0], r0[x1], tx), lerp(r1[x0], r1[x1], tx), ty);
+            }
+        }
+    } else {
+        cv.fill_rrect(sx, sy, sw, sh, 12.0, BLACK, 1.0);
+        // Audio only: a level meter that scrolls with the sound.
+        let n = s.levels.len().max(1);
+        let gap = 4.0;
+        let bw = ((sw - 80.0) / n as f32 - gap).max(2.0);
+        let base = sy + sh * 0.5;
+        for (i, &l) in s.levels.iter().enumerate() {
+            let x = sx + 40.0 + i as f32 * (bw + gap);
+            let bh = (l.clamp(0.0, 1.0) * (sh * 0.62)).max(3.0);
+            let c = mix(acc, VIOLET, i as f32 / n as f32);
+            cv.fill_rrect(x, base - bh * 0.5, bw, bh, bw.min(6.0) * 0.5, c, 0.9);
+        }
+        if s.levels.is_empty() {
+            f.draw_centered(cv, Face::Regular, T_BODY, sx + sw * 0.5, base + 5.0, "Audio", ON_GLASS_DIM, 1.0);
+        }
+    }
+}
+
+/// Rows the controls occupy: (top, bottom) in body pixels.
+pub fn player_controls_rows(h: f32) -> (f32, f32) { let (_, sy, _, sh) = player_stage(0.0, h); (sy + sh + 1.0, h - WIN_R - 1.0) }
+
+/// Redraws only the controls under the stage (time, seek track, button, chips).
+pub fn player_controls(cv: &mut Canvas, f: &mut Fonts, s: &PlayerState, acc: Color) {
+    let (w, h) = (cv.w as f32, cv.h as f32);
+    let bg = rgb(0x0C, 0x10, 0x1A);
+    let (r0, r1) = player_controls_rows(h);
+    cv.fill_rect(1, r0 as i32, cv.w as i32 - 2, (r1 - r0) as i32, bg, 1.0);
+    // Seek track.
+    let (tx, ty, tw) = player_track(w, h);
+    let frac = if s.dur_ms > 0 { (s.pos_ms as f32 / s.dur_ms as f32).clamp(0.0, 1.0) } else { 0.0 };
+    cv.fill_rrect(tx, ty - 2.0, tw, 4.0, 2.0, WHITE, 0.14);
+    if frac > 0.0 { cv.fill_rrect(tx, ty - 2.0, (tw * frac).max(4.0), 4.0, 2.0, acc, 1.0); }
+    cv.fill_circle(tx + tw * frac, ty, 6.0, WHITE, 1.0);
+    f.draw(cv, Face::Regular, T_SMALL, tx, ty + 22.0, &fmt_time(s.pos_ms), ON_GLASS_DIM, 1.0, 0.0);
+    f.draw_right(cv, Face::Regular, T_SMALL, tx + tw, ty + 22.0, &fmt_time(s.dur_ms), ON_GLASS_DIM, 1.0);
+
+    // Play / pause.
+    let (bx, by) = player_button(w, h);
+    cv.fill_circle(bx, by, 22.0, acc, 1.0);
+    if s.playing {
+        cv.fill_rrect(bx - 7.0, by - 8.0, 5.0, 16.0, 1.5, NIGHT, 1.0);
+        cv.fill_rrect(bx + 2.0, by - 8.0, 5.0, 16.0, 1.5, NIGHT, 1.0);
+    } else {
+        play_glyph(cv, bx + 2.0, by, 16.0, NIGHT);
+    }
+
+    // Format on the left, sync on the right.
+    let fmt = if s.video_info.is_empty() { s.audio_info.clone() } else { s.video_info.clone() };
+    f.draw(cv, Face::Regular, T_SMALL, 24.0, by - 4.0, &fmt, ON_GLASS, 1.0, 0.0);
+    let sub = if s.video_info.is_empty() { s.output.clone() } else { s.audio_info.clone() };
+    f.draw(cv, Face::Regular, T_LABEL, 24.0, by + 12.0, &sub, ON_GLASS_DIM, 1.0, 0.0);
+    let chip = if s.ended { String::from("Finished") }
+        else if s.video_info.is_empty() { if s.playing { String::from("Playing") } else { String::from("Paused") } }
+        else { format!("In sync · {} dropped", s.dropped) };
+    let cw = f.measure(Face::Semibold, 11.0, &chip, 0.0) + 20.0;
+    let cc = if s.ended { ON_GLASS_DIM } else { GREEN };
+    cv.fill_rrect(w - 24.0 - cw, by - 15.0, cw, 22.0, 11.0, cc, 0.16);
+    f.draw(cv, Face::Semibold, 11.0, w - 24.0 - cw + 10.0, by, &chip, mix(cc, WHITE, 0.35), 1.0, 0.0);
+    if !s.video_info.is_empty() {
+        f.draw_right(cv, Face::Regular, T_LABEL, w - 24.0, by + 16.0, &s.output, ON_GLASS_DIM, 1.0);
     }
 }
