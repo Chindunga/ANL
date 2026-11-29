@@ -74,6 +74,16 @@ fn become_requires_pin_and_admin_sees_all() {
 }
 
 #[test]
+fn usb4_authorize_uses_current_account_even_through_numeric_call() {
+    let mut s = session("alice");
+    let args = ["authorize", "00:01.0", "11223344-5566-7788-99aa-bbccddeeff00"];
+    assert!(text(&s.call(calls::USB4, &args)).contains("only the admin"));
+    assert!(text(&s.exec("usb4 status")).contains("connection manager unavailable"));
+    assert!(text(&s.exec("become admin 0000")).contains("signed in as admin"));
+    assert!(text(&s.call(calls::USB4, &args)).contains("connection manager unavailable"));
+}
+
+#[test]
 fn enrol_is_admin_only_and_persists() {
     let mut s = session("alice");
     assert!(text(&s.exec("enrol carol 4444")).contains("only the admin"));

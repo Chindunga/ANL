@@ -95,6 +95,7 @@ pub const CHECK: u8 = 0x76;
 pub const EJECT: u8 = 0x77;
 pub const GRANT: u8 = 0x78;
 pub const DRIVERS: u8 = 0x79;
+pub const USB4: u8 = 0x7a;
 pub const PACK: u8 = 0x80;
 pub const UNPACK: u8 = 0x81;
 pub const SUM: u8 = 0x82;
@@ -158,6 +159,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: UNPACK,  name: "unpack",  args: "<file.gz> [to]",  about: "expand a gzip file (CRC-32 checked)",     alias: "gunzip" },
     CallDef { id: UP,      name: "up",      args: "",                about: "time since boot",                         alias: "uptime" },
     CallDef { id: USB,     name: "usb",     args: "",                about: "USB controllers and attached devices",    alias: "lsusb" },
+    CallDef { id: USB4,    name: "usb4",    args: "[status | authorize <PCI slot> <router UUID>]", about: "USB4 PCIe tunnel authorization", alias: "" },
     CallDef { id: VAULT,   name: "vault",   args: "",                about: "encryption at rest, keys and escrow",     alias: "fscrypt" },
     CallDef { id: VOLUMES, name: "volumes", args: "",                about: "every mounted file system: AuraFS and /media", alias: "mount" },
     CallDef { id: WINS,    name: "wins",    args: "",                about: "list open windows",                       alias: "wmctrl" },

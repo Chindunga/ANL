@@ -7,7 +7,7 @@ use crate::paging;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use aurafs::BlockDevice;
+use aurafs::{BlockDevice, Cred};
 
 pub struct Hw {
     pub pci: Vec<pci::Dev>,
@@ -200,6 +200,44 @@ pub fn cpu_brand() -> String {
 }
 
 impl Hw {
+    pub fn usb4(&self, caller: &Cred, args: &[&str]) -> Vec<String> {
+        use crate::drivers::usb4_auth::{self, RouterId};
+        let live_hosts = || self.pci.iter().filter_map(|d| {
+            let label = external_host(d)?;
+            let live_id = d.read(0);
+            (live_id == (u32::from(d.vendor) | (u32::from(d.device) << 16))).then_some((d, label))
+        });
+        match args {
+            [] | ["status"] => {
+                let mut lines = alloc::vec![
+                    format!("{}USB4 PCIe tunnel authorization", aush_head()),
+                    String::from("  OS-created PCIe tunnels: blocked (no connection manager or DMA isolation backend)"),
+                    String::from("  Firmware-created tunnels: not controlled by AuroraOS"),
+                ];
+                let mut hosts = live_hosts().peekable();
+                if hosts.peek().is_none() { lines.push(String::from("  no USB4 host detected")); }
+                for (host, label) in hosts {
+                    lines.push(format!("  {} {} (detected only)", host.slot(), label));
+                }
+                lines
+            }
+            ["authorize", slot, uuid] => {
+                if !caller.admin { return alloc::vec![String::from(usb4_auth::Denied::AdminOnly.reason())]; }
+                let Some(id) = RouterId::parse(uuid) else {
+                    return alloc::vec![String::from("USB4 authorization denied: expected a nonzero router UUID")];
+                };
+                let host = live_hosts().any(|(host, _)| host.slot() == *slot);
+                // With no USB4 connection manager there is no hardware
+                // authorization path; never infer isolation from PCI or ACPI.
+                match usb4_auth::authorize(caller.admin, host, None, id) {
+                    Ok(()) => alloc::vec![String::from("USB4 PCIe tunnel authorized")],
+                    Err(denied) => alloc::vec![format!("USB4 authorization denied: {}", denied.reason())],
+                }
+            }
+            _ => alloc::vec![String::from("usage: usb4 [status | authorize <PCI slot> <router UUID>]")],
+        }
+    }
+
     pub fn cpu(&self) -> Vec<String> {
         let r1 = cpuid(1, 0);
         let r7 = cpuid(7, 0);

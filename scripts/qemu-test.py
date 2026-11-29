@@ -663,6 +663,12 @@ def boot_pcie_links():
         n = q.mark(); q.click(300, 300); wait_for(r"wm: focus Terminal", n, 20)
         q.run("devices links", r"00:1c\.0 root port\s+x\d+ at (2\.5|5|8|16|32|64|128) GT/s")
         q.run("devices what", r"usage: devices \[links\]")
+        q.run("usb4 status", r"OS-created PCIe tunnels: blocked")
+        authorize = "usb4 authorize 00:1c.0 11223344-5566-7788-99aa-bbccddeeff00"
+        q.run(authorize, r"only the admin can authorize")
+        q.run("become admin 0000", r"signed in as admin")
+        q.run("usb4 authorize 00:1c.0 invalid", r"expected a nonzero router UUID")
+        q.run(authorize, r"USB4 authorization denied: USB4 host not detected")
     finally:
         q.quit()
 

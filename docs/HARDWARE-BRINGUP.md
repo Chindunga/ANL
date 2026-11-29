@@ -8,15 +8,31 @@ PCIe device's current Link Status, including negotiated width and speed.
 Identification uses the [Linux Thunderbolt NHI IDs and USB4 class](https://raw.githubusercontent.com/torvalds/linux/master/drivers/thunderbolt/nhi.h).
 Config-space register definitions are cross-checked against the
 [PCI register definitions](https://raw.githubusercontent.com/torvalds/linux/master/include/uapi/linux/pci_regs.h).
-The command does not enumerate hot-plugged PCI devices, manage a USB4 fabric,
-authorize devices, or configure USB, DisplayPort or PCIe tunnels. External
-PCIe tunneling needs a connection manager and a DMA isolation/authorization
-policy; see the [Linux USB4 and Thunderbolt documentation](https://docs.kernel.org/admin-guide/thunderbolt.html).
+The inventory does not enumerate hot-plugged PCI devices, manage a USB4 fabric,
+or configure USB, DisplayPort or PCIe tunnels.
 
 OCuLink is a [PCIe cable and connector specification](https://pcisig.com/PCIExpress/Specs/Cable/OCuLink_1.1).
 The OS can report the link for a PCIe device that firmware has already
 enumerated, but cannot infer from Link Status alone whether the link crosses
 an OCuLink cable. This is not OCuLink hot-plug or eGPU support.
+
+## USB4 PCIe tunnel authorization
+
+- `usb4 status` lists detected hosts and shows whether AuroraOS can
+  authorize an OS-created PCIe tunnel.
+- `usb4 authorize <PCI-slot> <router-UUID>` is admin-only. The host is chosen
+  from live controllers enumerated at boot. The UUID selects a connected
+  router; knowing it is not proof of identity. The kernel policy requires
+  verified identity and active DMA isolation before asking a trusted
+  connection manager to activate the same connection. Activation must
+  recheck these facts against the live connection and keep DMA isolation
+  active for its lifetime.
+- All requests are denied in this build because there is no hardware
+  backend for the connection manager or DMA isolation. There is no saved
+  approval and no firmware or controller state change. Firmware-created
+  tunnels are outside this policy. See the [Linux USB4 and Thunderbolt
+  documentation](https://docs.kernel.org/admin-guide/thunderbolt.html)
+  for the distinction between firmware and OS connection managers.
 
 ## Physical graphics
 
@@ -48,9 +64,14 @@ QEMU RV100 package.
 mkdir -p target
 rustc --edition=2021 --test kernel/src/drivers/pci_caps.rs -o target/pci-caps-test
 target/pci-caps-test
+rustc --edition=2021 --test kernel/src/drivers/usb4_auth.rs -o target/usb4-auth-test
+target/usb4-auth-test
 ONLY=pcie-links ./scripts/qemu-test.sh
 ```
 
 The unit tests exercise host-interface detection and malformed PCI capability
 lists, while QEMU exercises the PCIe inventory command against an emulated
-root port. Neither test verifies a physical USB4, Thunderbolt, or OCuLink link.
+root port. The authorization tests use a mock backend to check that only a
+verified, isolated and unchanged router can be activated; QEMU checks the
+booted shell's admin gate and missing-host rejection. Neither test verifies a
+physical USB4, Thunderbolt, or OCuLink link or opens a hardware tunnel.

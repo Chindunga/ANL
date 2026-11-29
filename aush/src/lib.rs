@@ -38,6 +38,7 @@ pub trait Host {
     fn trace(&mut self, _line: &str) {}
     /// Hardware report for calls 0x70..0x75 (`devices`, `drives`, `usb`, `net`, `cpu`).
     fn hardware(&mut self, _call: u8, _args: &[&str]) -> Vec<String> { alloc::vec![String::from("no hardware access on this host")] }
+    fn usb4(&mut self, _caller: &Cred, _args: &[&str]) -> Vec<String> { alloc::vec![String::from("USB4 connection manager unavailable")] }
     fn power_off(&mut self) {}
     /// Requests ACPI S3 sleep with an RTC wake alarm `secs` seconds later.
     fn sleep(&mut self, _secs: u64) -> Result<String, String> { Err(String::from("sleep is not supported on this host")) }
@@ -797,6 +798,8 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 for x in l { out.push(format!("  {:<12}{}", x.name, human(self.fs.stat(&c, &format!("/bin/{}", x.name)).map(|s| s.size).unwrap_or(0)))); }
             }
             NET if a.first() == Some(&"serve") && !self.me.admin => out.push(err(name, "only the admin can open a server port")),
+            USB4 if a.first() == Some(&"authorize") && !c.admin => out.push(err(name, "only the admin can authorize a USB4 PCIe tunnel")),
+            USB4 => out.extend(self.host.usb4(&c, a)),
             DEVICES | DRIVERS | DRIVES | USB | NET | CPU => out.extend(self.host.hardware(id, a)),
             POWER => match a.first().copied() {
                 None | Some("off") => {

@@ -13,4 +13,5 @@ pub mod pci_caps;
 pub mod stack;
 pub mod uhci;
 pub mod usb;
+pub mod usb4_auth;
 pub mod xhci;

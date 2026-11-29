@@ -223,6 +223,7 @@ impl Host for Kernel {
         loop { x86_64::instructions::hlt(); }
     }
     fn trace(&mut self, line: &str) { serial::write_line(line); }
+    fn usb4(&mut self, caller: &Cred, args: &[&str]) -> Vec<String> { self.hw.usb4(caller, args) }
     fn hardware(&mut self, call: u8, args: &[&str]) -> Vec<String> {
         match call {
             aush::calls::DEVICES => match args {
