@@ -1,0 +1,16 @@
+[package]
+name = "aush"
+version = "0.8.0"
+edition = "2021"
+description = "Aura Shell: AuroraOS command interpreter and numbered system call list"
+
+[dependencies]
+aurafs = { path = "../aurafs" }
+aurora-crypto = { path = "../crypto" }
+udsp = { path = "../udsp" }
+aurora-gfx = { path = "../gfx" }
+sha2 = { version = "0.10", default-features = false }
+hmac = { version = "0.12", default-features = false }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+crc32fast = { version = "1", default-features = false }

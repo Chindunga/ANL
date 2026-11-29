@@ -1,0 +1,694 @@
+//! AuroraOS kernel entry. Boots via UEFI, takes ownership of the machine
+//! (exits boot services), installs its own GDT/IDT, drives the PIC, PIT,
+//! PS/2 keyboard + mouse, CMOS clock, ATA disk (AuraFS) and COM1, and runs
+//! the Aurora desktop with its window manager and Aura Shell.
+#![no_std]
+#![no_main]
+#![feature(abi_x86_interrupt)]
+
+extern crate alloc;
+
+mod arch;
+mod ata;
+mod drivers;
+mod heap;
+mod hw;
+mod paging;
+mod proc;
+mod keyboard;
+mod mouse;
+mod rtc;
+mod serial;
+mod smp;
+mod power;
+mod video;
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use aurafs::{AuraFs, BlockDevice, Cred};
+use aurora_gfx::{Desktop, Event, Fonts, Redraw};
+use aush::{Host, MemInfo, Session};
+use aurora_gfx::provider::{Effect, Found, Item, Provider, Run};
+use alloc::collections::VecDeque;
+use core::sync::atomic::Ordering;
+use uefi::boot::{self, AllocateType, MemoryType};
+use uefi::mem::memory_map::MemoryMap;
+use uefi::prelude::*;
+use uefi::proto::console::gop::{GraphicsOutput, PixelFormat};
+
+const HEAP_MIB: usize = 128;
+/// Local time offset from the RTC's UTC (Africa/Harare, UTC+2).
+const TZ_OFFSET_MIN: i64 = 120;
+const VERSION: &str = "AuroraOS 0.8.0 \"Vega\"";
+
+static FONT_REGULAR: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular-sub.ttf");
+static FONT_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/Inter-SemiBold-sub.ttf");
+static FONT_MONO: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regular-sub.ttf");
+
+/// Ed25519 public key of the build key that signed the programs below
+/// (made by `tools/sign`, see scripts/run.sh).
+static SIGNING_PUB: &[u8; 32] = include_bytes!("../../target/keys/signing.pub");
+
+/// Checks a program's signature and returns the ELF inside it. Unsigned or
+/// altered programs never reach the loader.
+fn verified<'a>(name: &str, image: &'a [u8]) -> Result<&'a [u8], String> {
+    use aurora_crypto::sign::{verify_program, Check};
+    match verify_program(SIGNING_PUB, name, image) {
+        (Check::Valid, body) => Ok(body),
+        (Check::Invalid, _) => { serial::write_line(&format!("[deny] exec {}: signature invalid (altered or renamed)", name)); Err(format!("{}: signature invalid (program altered or renamed); refused", name)) }
+        (Check::Unsigned, _) => { serial::write_line(&format!("[deny] exec {}: unsigned", name)); Err(format!("{}: not signed by the AuroraOS build key; refused", name)) }
+    }
+}
+
+/// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
+static PROGRAMS: [(&str, &[u8]); 6] = [
+    ("aush", include_bytes!("../../target/signed/aush")),
+    ("hello", include_bytes!("../../target/signed/hello")),
+    ("primes", include_bytes!("../../target/signed/primes")),
+    ("ticker", include_bytes!("../../target/signed/ticker")),
+    ("spin", include_bytes!("../../target/signed/spin")),
+    ("crash", include_bytes!("../../target/signed/crash")),
+];
+
+/// Logs the first HID report each legacy controller delivers per device role.
+fn first_report(bus: &str, role: drivers::xhci::Role) {
+    use core::sync::atomic::AtomicBool;
+    static SEEN: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+    let i = (bus == "uhci") as usize * 2 + (role == drivers::xhci::Role::Mouse) as usize;
+    if !SEEN[i].swap(true, Ordering::Relaxed) {
+        serial::write_line(&format!("[ ok ] usb: first {} report received through {}", if i % 2 == 1 { "mouse" } else { "keyboard" }, bus));
+    }
+}
+static USB_KEYS_SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Boot log shown in Terminal and mirrored to COM1.
+static LOG: spin::Mutex<Vec<String>> = spin::Mutex::new(Vec::new());
+
+macro_rules! klog {
+    ($($t:tt)*) => {{
+        let line = alloc::format!($($t)*);
+        crate::serial::write_line(&line);
+        LOG.lock().push(line);
+    }};
+}
+
+
+/// Kernel services exposed to Aura Shell.
+struct Kernel { phys: u64, cpu: String, display: String, disk: String, hw: hw::Hw }
+
+impl Host for Kernel {
+    fn uptime_ms(&self) -> u64 { arch::idt::TICKS.load(Ordering::Relaxed) * 10 }
+    fn epoch(&self) -> u64 { rtc::read().epoch() }
+    fn clock_text(&self) -> String { rtc::read().with_offset(TZ_OFFSET_MIN).iso() + " (UTC+2)" }
+    fn mem(&self) -> MemInfo {
+        let (u, t) = heap::stats();
+        MemInfo { heap_used: u as u64, heap_total: t as u64, phys: self.phys }
+    }
+    fn sys(&self) -> Vec<(String, String)> {
+        alloc::vec![
+            ("Kernel".into(), String::from(VERSION) + " x86_64"),
+            ("Firmware".into(), "UEFI (boot services exited)".into()),
+            ("Processor".into(), self.cpu.clone()),
+            ("Display".into(), self.display.clone()),
+            ("Disk".into(), self.disk.clone()),
+            ("Devices".into(), format!("{} PCI, {} USB, {}", self.hw.pci.len(), self.hw.usb_count(),
+                self.hw.nic.as_ref().map(|n| if n.ip != [0; 4] { format!("eth0 {}", drivers::e1000::ip_str(&n.ip)) } else { String::from("eth0 no lease") }).unwrap_or_else(|| String::from("no network")))),
+        ]
+    }
+    fn boot_log(&self) -> Vec<String> { LOG.lock().clone() }
+    fn reboot(&mut self) {
+        serial::write_line("[ ok ] restart requested");
+        if let Some(a) = &self.hw.acpi { a.reset(); }
+        unsafe { x86_64::instructions::port::Port::<u8>::new(0x64).write(0xFE) };
+        loop { x86_64::instructions::hlt(); }
+    }
+    fn trace(&mut self, line: &str) { serial::write_line(line); }
+    fn hardware(&mut self, call: u8, args: &[&str]) -> Vec<String> {
+        match call {
+            aush::calls::DEVICES => self.hw.devices(),
+            aush::calls::DRIVES => {
+                let mut v = alloc::vec![format!("{}Drives", aurora_gfx::provider::style::HEAD)];
+                v.extend(self.hw.drives.iter().map(|d| format!("  {}", d)));
+                for l in self.hw.usb_storage() { v.push(format!("  {}", l)); }
+                v
+            }
+            aush::calls::USB => self.hw.usb(),
+            aush::calls::NET => self.hw.net(args),
+            aush::calls::CPU => self.hw.cpu(),
+            _ => alloc::vec![String::from("unknown hardware call")],
+        }
+    }
+    fn spawn(&mut self, name: &str, image: &[u8], uid: u32, user: &str) -> Result<u32, String> {
+        let pid = proc::spawn(name, verified(name, image)?, uid, user)?;
+        serial::write_line(&format!("proc: spawned {} pid {} uid {}", name, pid, uid));
+        Ok(pid)
+    }
+    fn tasks(&self) -> Vec<String> { proc::list() }
+    fn end(&mut self, pid: u32, uid: u32, admin: bool) -> Result<String, String> { proc::end(pid, uid, admin) }
+    fn power_off(&mut self) {
+        serial::write_line("[ ok ] power off requested (ACPI S5)");
+        if let Some(a) = &self.hw.acpi { a.power_off(); }
+    }
+    fn sleep(&mut self, secs: u64) -> Result<String, String> {
+        let ok = self.hw.acpi.as_ref().map_or(false, |a| a.slp_typ_s3.is_some() && a.facs != 0);
+        if !ok { return Err(String::from("ACPI S3 is not available (no \\_S3 package or FACS)")); }
+        power::request(secs);
+        Ok(format!("synced; sleeping (ACPI S3) for {} s, the RTC alarm wakes the machine", secs))
+    }
+    fn power_status(&self) -> Vec<String> { power::status(self.hw.acpi.as_ref()) }
+    fn signing_key(&self) -> Option<[u8; 32]> { Some(*SIGNING_PUB) }
+    fn entropy_source(&self) -> String { String::from(if has_rdrand() { "RDRAND (CPU)" } else { "TSC jitter (no RDRAND)" }) }
+}
+
+pub(crate) type Sess = Session<Disk, Kernel>;
+
+/// The desktop's view of the shell. Commands typed in Terminal go to the
+/// user-mode Aura Shell process (`/bin/aush`); everything else the desktop
+/// needs (Files, Find, Settings) is answered by the kernel session.
+struct Console { s: Sess, queue: VecDeque<String>, shell: u32 }
+
+impl Provider for Console {
+    fn user_name(&self) -> String { self.s.user_name() }
+    fn is_admin(&self) -> bool { self.s.is_admin() }
+    fn home(&self) -> String { Provider::home(&self.s) }
+    fn prompt(&self) -> String { self.s.prompt() }
+    fn list(&mut self, p: &str) -> Result<Vec<Item>, String> { self.s.list(p) }
+    fn read_text(&mut self, p: &str) -> Result<String, String> { self.s.read_text(p) }
+    fn is_dir(&mut self, p: &str) -> Option<bool> { self.s.is_dir(p) }
+    fn search(&mut self, q: &str, n: usize) -> Vec<Found> { self.s.search(q, n) }
+    fn run(&mut self, line: &str) -> Run {
+        let p = self.s.prompt();
+        serial::write_line(&format!("cmd: {}{}", p, line));
+        if line.trim().is_empty() { return Run::default(); }
+        if proc::alive(self.shell) {
+            self.queue.push_back(String::from(line));
+            Run::default()
+        } else {
+            // The user-mode shell is being restarted: fall back to the kernel interpreter.
+            self.s.run(line)
+        }
+    }
+    fn free_text(&mut self) -> String { self.s.free_text() }
+    fn sphere_note(&mut self, p: &str) -> String { self.s.sphere_note(p) }
+    fn about(&mut self) -> Vec<(String, String)> { self.s.about() }
+    fn complete(&self, pre: &str) -> Vec<String> { self.s.complete(pre) }
+}
+
+fn start_shell(con: &mut Console) -> Option<u32> {
+    let img = PROGRAMS[0].1;
+    let (uid, name) = (con.s.me.uid, con.s.me.name.clone());
+    match verified("aush", img).and_then(|elf| proc::spawn("aush", elf, uid, &name)) {
+        Ok(pid) => { serial::write_line(&format!("proc: spawned aush pid {} uid {} (user-mode shell)", pid, uid)); con.shell = pid; Some(pid) }
+        Err(e) => { serial::write_line(&format!("[fail] aush: {}", e)); None }
+    }
+}
+
+/// Serves one `call` from a user process: runs the Aura call with the
+/// process's own credentials and sends back the folder/user header + output.
+fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
+    let d = &req.data;
+    if d.is_empty() { proc::reply(req.pid, b"\0\x03call: empty request"); return Vec::new(); }
+    let id = d[0];
+    let text = String::from_utf8_lossy(&d[1..]).into_owned();
+    let mut parts = text.split('\0');
+    let cwd = String::from(parts.next().unwrap_or(""));
+    let args: Vec<&str> = parts.collect();
+    let Some(acc) = con.s.accounts.iter().find(|a| a.uid == req.uid).cloned() else {
+        proc::reply(req.pid, b"\0\x03call: unknown account"); return Vec::new();
+    };
+    let is_shell = req.pid == con.shell;
+    let saved = (con.s.me.clone(), con.s.cwd.clone());
+    con.s.me = acc;
+    if !cwd.is_empty() { con.s.cwd = cwd; }
+    let r = if id == 0xFF { Run::default() } else { con.s.call(id, &args) };
+    let mut body = format!("{}\n{}\n{}\n{}\0", con.s.cwd, con.s.me.name, con.s.me.home, if con.s.me.admin { 1 } else { 0 });
+    for l in &r.lines { body.push_str(l); body.push('\n'); }
+    if con.s.me.uid != req.uid { proc::set_user(req.pid, con.s.me.uid, &con.s.me.name.clone()); }
+    proc::reply(req.pid, body.as_bytes());
+    if is_shell { r.effects } else { con.s.me = saved.0; con.s.cwd = saved.1; Vec::new() }
+}
+
+pub fn cpu_vendor() -> String {
+    let r = core::arch::x86_64::__cpuid(0);
+    let mut s = String::new();
+    for w in [r.ebx, r.edx, r.ecx] { for b in w.to_le_bytes() { s.push(b as char); } }
+    s
+}
+
+/// A disk the kernel could not find: AuraFS lives in RAM for this boot.
+struct Volatile(aurafs::RamDisk);
+impl BlockDevice for Volatile {
+    fn block_count(&self) -> u64 { self.0.block_count() }
+    fn read_block(&mut self, n: u64, b: &mut [u8]) -> Result<(), aurafs::FsError> { self.0.read_block(n, b) }
+    fn write_block(&mut self, n: u64, b: &[u8]) -> Result<(), aurafs::FsError> { self.0.write_block(n, b) }
+    fn flush(&mut self) -> Result<(), aurafs::FsError> { Ok(()) }
+}
+enum Disk { Ata(ata::Ata), Ahci(drivers::ahci::Disk), Nvme(drivers::nvme::Nvme), Ram(Volatile) }
+macro_rules! each { ($s:expr, $d:ident => $e:expr) => { match $s { Disk::Ata($d) => $e, Disk::Ahci($d) => $e, Disk::Nvme($d) => $e, Disk::Ram($d) => $e } }; }
+fn onoff(b: bool) -> &'static str { if b { "on" } else { "off (CPU lacks it)" } }
+fn has_rdrand() -> bool { unsafe { core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0 } }
+
+/// 64 random bits from RDRAND (retried, as Intel recommends), else TSC jitter.
+fn random_u64() -> u64 {
+    if has_rdrand() {
+        for _ in 0..10 {
+            let (v, ok): (u64, u8);
+            unsafe { core::arch::asm!("rdrand {0}", "setc {1}", out(reg) v, out(reg_byte) ok) };
+            if ok == 1 { return v; }
+        }
+    }
+    let mut x = 0u64;
+    for _ in 0..64 { let t = unsafe { core::arch::x86_64::_rdtsc() }; x = x.rotate_left(1) ^ t; for _ in 0..(t & 0xFF) { core::hint::spin_loop(); } }
+    x
+}
+
+/// Requests to the HTTP server, answered from `/public` as an anonymous
+/// user: AuraFS itself refuses anything Private, and paths are confined to
+/// `/public` after normalisation, so `..` cannot climb out.
+fn http_public(fs: &mut aurafs::AuraFs<Disk>, raw: &str) -> drivers::stack::Reply {
+    const TXT: &str = "text/plain; charset=utf-8";
+    let anon = Cred { uid: 65534, admin: false };
+    let path = raw.split(['?', '#']).next().unwrap_or("/");
+    let mut dec = Vec::new();
+    let b = path.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 3 <= b.len() {
+            if let Some(v) = core::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) { dec.push(v); i += 3; continue; }
+        }
+        dec.push(b[i]); i += 1;
+    }
+    let rel = String::from_utf8_lossy(&dec).into_owned();
+    let full = aurafs::normalize("/public", rel.trim_start_matches('/'));
+    if full != "/public" && !full.starts_with("/public/") { return (403, TXT, b"outside /public\n".to_vec()); }
+    let st = match fs.stat(&anon, &full) { Ok(s) => s, Err(_) => return (404, TXT, b"not found\n".to_vec()) };
+    if st.kind == aurafs::NodeKind::Dir {
+        let Ok(list) = fs.list(&anon, &full) else { return (403, TXT, b"not readable\n".to_vec()) };
+        let shown = if full == "/public" { "/" } else { &full["/public".len()..] };
+        let mut h = format!("<!doctype html><meta charset=utf-8><title>AuroraOS {}</title><h1>Index of {}</h1><ul>", shown, shown);
+        let base = if shown.ends_with('/') { String::from(shown) } else { format!("{}/", shown) };
+        for e in &list {
+            let d = if e.kind == aurafs::NodeKind::Dir { "/" } else { "" };
+            let esc = e.name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+            h.push_str(&format!("<li><a href=\"{}{}{}\">{}{}</a></li>", base, esc.replace(' ', "%20"), d, esc, d));
+        }
+        h.push_str("</ul><p>Served by AuroraOS with smoltcp</p>\n");
+        return (200, "text/html; charset=utf-8", h.into_bytes());
+    }
+    match fs.read_file(&anon, &full) {
+        Ok(d) => {
+            let ext = full.rsplit('.').next().unwrap_or("");
+            let ct = match ext { "txt" | "md" | "log" => TXT, "html" | "htm" => "text/html; charset=utf-8", "csv" => "text/csv", "json" => "application/json", "gz" => "application/gzip", "png" => "image/png", _ => "application/octet-stream" };
+            (200, ct, d)
+        }
+        Err(_) => (403, TXT, b"not readable\n".to_vec()),
+    }
+}
+
+impl Disk {
+    /// Re-initializes the controller after S3 (QEMU and real boards reset it).
+    pub fn restart(&mut self) -> bool {
+        match self { Disk::Ahci(d) => d.restart(), Disk::Nvme(d) => d.restart(), Disk::Ata(_) | Disk::Ram(_) => true }
+    }
+}
+impl BlockDevice for Disk {
+    fn block_count(&self) -> u64 { each!(self, d => d.block_count()) }
+    fn read_block(&mut self, n: u64, b: &mut [u8]) -> Result<(), aurafs::FsError> { each!(self, d => d.read_block(n, b)) }
+    fn write_block(&mut self, n: u64, b: &[u8]) -> Result<(), aurafs::FsError> { each!(self, d => d.write_block(n, b)) }
+    fn flush(&mut self) -> Result<(), aurafs::FsError> { each!(self, d => d.flush()) }
+}
+
+/// Mounts AuraFS on `d`, or formats it if blank.
+fn try_root(d: Disk, b0: &[u8], desc: &str, now: u64) -> Option<AuraFs<Disk>> {
+    if aurafs::probe(b0) {
+        match AuraFs::mount(d, now) {
+            Ok(fs) => {
+                klog!("[ ok ] aurafs: mounted \"{}\" v{} serial {:08x}, mount #{}, journal {} blocks{}", fs.label(), fs.version(), fs.serial() as u32, fs.mounts(),
+                    fs.journal_blocks(), if fs.replays() > 0 { format!(", {} replays", fs.replays()) } else { String::new() });
+                Some(fs)
+            }
+            Err(e) => { klog!("[fail] aurafs: mount of {} failed: {:?}", desc, e); None }
+        }
+    } else {
+        let serial = now ^ (arch::idt::TICKS.load(Ordering::Relaxed) << 20) ^ 0xA0A0_5EED;
+        match AuraFs::format(d, "Aurora Disk", now, serial) {
+            Ok(mut fs) => {
+                let _ = aush::seed::populate(&mut fs);
+                let _ = fs.sync();
+                let u = fs.usage();
+                klog!("[ ok ] aurafs: formatted blank {}, {} KiB free, journal {} blocks, seeded FHS tree", desc, u.free_blocks * 4, fs.journal_blocks());
+                Some(fs)
+            }
+            Err(e) => { klog!("[fail] aurafs: format failed: {:?}", e); None }
+        }
+    }
+}
+
+/// Picks the root volume: the first AuraFS disk (SATA, then NVMe, then IDE),
+/// else the first blank one (formatted), else a RAM volume.
+fn mount_root(now: u64, probes: Vec<hw::Probe>, drives: &mut Vec<String>) -> (AuraFs<Disk>, String) {
+    let mut cands: Vec<(Disk, Vec<u8>, String)> = Vec::new();
+    for mut p in probes {
+        let desc = p.describe();
+        let b0 = p.first_block();
+        let what = b0.as_deref().map(hw::content_of).unwrap_or("unreadable");
+        drives.push(format!("{}  [{}]", desc, what));
+        if let Some(b0) = b0 {
+            let d = match p { hw::Probe::Ahci(x) => Disk::Ahci(x), hw::Probe::Nvme(x) => Disk::Nvme(x) };
+            cands.push((d, b0, desc));
+        }
+    }
+    if cands.is_empty() {
+        if let Some(mut d) = ata::Ata::probe(0x170, 0x376) {
+            let desc = format!("hdc  {}  {} MiB  ATA PIO", d.model, d.mib());
+            let mut b0 = alloc::vec![0u8; aurafs::BLOCK];
+            if d.read_block(0, &mut b0).is_ok() {
+                drives.push(format!("{}  [{}]", desc, hw::content_of(&b0)));
+                cands.push((Disk::Ata(d), b0, desc));
+            }
+        }
+    }
+    let pick = cands.iter().position(|c| aurafs::probe(&c.1)).or_else(|| cands.iter().position(|c| c.1.iter().all(|&x| x == 0)));
+    if let Some(i) = pick {
+        let (d, b0, desc) = cands.swap_remove(i);
+        if let Some(fs) = try_root(d, &b0, &desc, now) {
+            for l in drives.iter_mut() { if l.starts_with(&desc) { *l = format!("{}  [AuraFS]  root /", desc); } }
+            return (fs, desc);
+        }
+    } else {
+        klog!("[warn] no AuraFS or blank disk found; other disks are left untouched");
+    }
+    let mut fs = AuraFs::format(Disk::Ram(Volatile(aurafs::RamDisk::new(4096))), "Aurora RAM", now, 1).expect("ramfs");
+    let _ = aush::seed::populate(&mut fs);
+    klog!("[warn] aurafs: using a 16 MiB RAM volume (changes are lost at power off)");
+    drives.push(String::from("ram0  16 MiB RAM volume  root /"));
+    (fs, String::from("RAM volume (no disk)"))
+}
+
+#[entry]
+fn efi_main() -> Status {
+    serial::init();
+    serial::write_line("");
+
+    // 1. Framebuffer from the firmware's Graphics Output Protocol.
+    let fb = {
+        let handle = match boot::get_handle_for_protocol::<GraphicsOutput>() {
+            Ok(h) => h,
+            Err(_) => { serial::write_line("[fail] no GOP framebuffer"); return Status::UNSUPPORTED; }
+        };
+        let mut gop = boot::open_protocol_exclusive::<GraphicsOutput>(handle).expect("open GOP");
+        let mi = gop.current_mode_info();
+        let (w, h) = mi.resolution();
+        let rgb = matches!(mi.pixel_format(), PixelFormat::Rgb);
+        let ptr = gop.frame_buffer().as_mut_ptr() as *mut u32;
+        video::Framebuffer { ptr, w, h, stride: mi.stride(), rgb }
+    };
+
+    // 2. Kernel heap carved out of loader memory before we own the machine.
+    let pages = HEAP_MIB * 1024 * 1024 / 4096;
+    let heap = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages)
+        .expect("heap pages");
+    unsafe { heap::init(heap.as_ptr(), pages * 4096) };
+
+    klog!("{}", VERSION);
+    klog!("[ ok ] UEFI GOP {}x{} {}", fb.w, fb.h, if fb.rgb { "RGB" } else { "BGR" });
+    klog!("[ ok ] Heap {} MiB at {:#x}", HEAP_MIB, heap.as_ptr() as usize);
+
+    // ACPI root pointer from the firmware configuration table.
+    let rsdp = uefi::system::with_config_table(|t| {
+        t.iter().find(|e| e.guid == uefi::table::cfg::ACPI2_GUID)
+            .or_else(|| t.iter().find(|e| e.guid == uefi::table::cfg::ACPI_GUID))
+            .map(|e| e.address as u64)
+    });
+
+    // 3. Leave firmware boot services: from here the kernel owns the hardware.
+    let mmap = unsafe { boot::exit_boot_services(None) };
+    let usable: u64 = mmap.entries()
+        .filter(|d| matches!(d.ty, MemoryType::CONVENTIONAL | MemoryType::BOOT_SERVICES_CODE | MemoryType::BOOT_SERVICES_DATA))
+        .map(|d| d.page_count * 4096)
+        .sum();
+    let ram: Vec<(u64, u64)> = mmap.entries()
+        .filter(|d| matches!(d.ty, MemoryType::CONVENTIONAL | MemoryType::LOADER_CODE | MemoryType::LOADER_DATA | MemoryType::BOOT_SERVICES_CODE
+            | MemoryType::BOOT_SERVICES_DATA | MemoryType::RUNTIME_SERVICES_CODE | MemoryType::RUNTIME_SERVICES_DATA | MemoryType::ACPI_RECLAIM | MemoryType::ACPI_NON_VOLATILE))
+        .map(|d| (d.phys_start, d.phys_start + d.page_count * 4096)).collect();
+    let top = mmap.entries().map(|d| d.phys_start + d.page_count * 4096).max().unwrap_or(4 << 30);
+    // Two free pages below 1 MiB: the AP start-up trampoline and the S3 wake vector.
+    let mut low: Vec<u64> = Vec::new();
+    for d in mmap.entries().filter(|d| d.ty == MemoryType::CONVENTIONAL) {
+        for i in 0..d.page_count {
+            let a = d.phys_start + i * 4096;
+            if a >= 0x8000 && a + 4096 <= 0x9F000 && low.len() < 2 { low.push(a); }
+        }
+    }
+    if let Some(&a) = low.first() { smp::TRAMPOLINE.store(a, Ordering::SeqCst); }
+    if let Some(&a) = low.get(1) { smp::WAKE_PAGE.store(a, Ordering::SeqCst); }
+    klog!("[ ok ] Exited boot services, {} MiB usable", usable / (1024 * 1024));
+    klog!("[ ok ] Serial COM1 115200 8N1");
+
+    // 4. CPU tables, interrupts, timer, keyboard, mouse.
+    arch::gdt::init();
+    klog!("[ ok ] GDT + TSS loaded (double-fault stack)");
+    let hard = arch::harden_cpu(false);
+    let image = arch::image_range();
+    paging::set_nx(hard.nx);
+    let gib = paging::init(ram, top, image);
+    let hard = arch::harden_cpu(true);
+    klog!("[ ok ] Paging: own PML4, {} GiB identity-mapped (2 MiB pages, device memory uncached)", gib);
+    klog!("{} NX: {}; heap, stacks, MMIO and user data are no-execute ({} of {} 2 MiB pages executable: low memory + kernel image {:#x}..{:#x})",
+        if hard.nx { "[ ok ]" } else { "[warn]" }, if hard.nx { "EFER.NXE on" } else { "not supported by this CPU" },
+        paging::EXEC_PAGES.load(Ordering::Relaxed), gib * 512, image.0, image.1);
+    klog!("{} SMEP {}, SMAP {}, UMIP {}: the kernel cannot run or touch user pages directly",
+        if hard.smep && hard.smap { "[ ok ]" } else { "[warn]" }, onoff(hard.smep), onoff(hard.smap), onoff(hard.umip));
+    paging::map_mmio(fb.ptr as u64, (fb.stride * fb.h * 4) as u64);
+    let acpi = rsdp.and_then(drivers::acpi::parse);
+    match &acpi {
+        Some(a) => klog!("[ ok ] ACPI {} rev {}: {} CPU(s), {} I/O APIC, tables {}", a.oem, a.revision, a.cpus, a.ioapics, a.tables.join(" ")),
+        None => klog!("[warn] ACPI tables not found"),
+    }
+    if let Some(a) = &acpi {
+        smp::init(a.lapic, &a.apic_ids);
+        match a.slp_typ_s3 {
+            Some(t) if a.facs != 0 => klog!("[ ok ] power: ACPI S3 sleep available (SLP_TYP {}, FACS {:#x}), wake by RTC alarm", t, a.facs),
+            _ => klog!("[warn] power: firmware offers no ACPI S3 (sleep disabled)"),
+        }
+    }
+    proc::init();
+    arch::idt::init();
+    x86_64::instructions::interrupts::int3();
+    let bp = arch::idt::BREAKPOINTS.load(Ordering::SeqCst);
+    klog!("{} IDT loaded, int3 handled ({})", if bp == 1 { "[ ok ]" } else { "[fail]" }, bp);
+    arch::pic::init(100);
+    keyboard::init();
+    let mouse_ok = mouse::init();
+    x86_64::instructions::interrupts::enable();
+    let t0 = arch::idt::TICKS.load(Ordering::SeqCst);
+    let mut spins = 0u64;
+    while arch::idt::TICKS.load(Ordering::SeqCst) < t0 + 10 && spins < 2_000_000_000 {
+        core::hint::spin_loop();
+        spins += 1;
+    }
+    let ticks = arch::idt::TICKS.load(Ordering::SeqCst) - t0;
+    klog!("{} PIC remapped, PIT timer {} Hz ({} ticks)", if ticks >= 10 { "[ ok ]" } else { "[fail]" }, 100, ticks);
+    if acpi.is_some() {
+        let per = smp::calibrate();
+        smp::lapic_enable(false);
+        klog!("[ ok ] smp: local APIC timer calibrated, {} counts per 10 ms", per);
+        for l in smp::start_aps() { klog!("{}", l); }
+        klog!("[ ok ] smp: {} CPU(s) online; user processes run on cpu1+, desktop on cpu0", smp::online());
+    }
+    klog!("[ ok ] PS/2 keyboard on IRQ1");
+    klog!("{} PS/2 mouse on IRQ12", if mouse_ok { "[ ok ]" } else { "[warn]" });
+
+    let now = rtc::read().with_offset(TZ_OFFSET_MIN);
+    klog!("[ ok ] RTC {} (UTC+2)", now.iso());
+    aush::users::set_entropy(random_u64);
+    klog!("[ ok ] random: ChaCha20 DRBG seeded from {}, fast key erasure, reseeds every 64 KiB", if has_rdrand() { "RDRAND" } else { "TSC jitter (no RDRAND on this CPU)" });
+    klog!("[ ok ] crypto: Argon2id PINs, XChaCha20-Poly1305 files, X25519 escrow, Ed25519 programs (key {})", aurora_crypto::sign::fingerprint(SIGNING_PUB));
+
+    // 5. Devices, then the root volume.
+    let (mut hw, probes) = hw::bring_up(acpi, &mut |l| klog!("{}", l));
+    if let Some(n) = hw.nic.as_mut() {
+        if n.dhcp(6000) { for l in n.events.drain(..) { klog!("[ ok ] {}", l); } }
+        else { klog!("[warn] dhcp: no lease within 6 s (smoltcp keeps trying in the background)"); }
+    }
+    let mut drives = Vec::new();
+    let (mut fs, disk) = mount_root(now.epoch(), probes, &mut drives);
+    hw.drives = drives;
+    let rec = format!("{} mount #{} {}\n", now.iso(), fs.mounts(), VERSION);
+    let _ = fs.write_file(&Cred::KERNEL, "/var/log/boot.log", rec.as_bytes(), true);
+    let _ = fs.sync();
+    let mut installed = 0;
+    for (name, img) in PROGRAMS {
+        let path = format!("/bin/{}", name);
+        let r = if fs.stat(&Cred::KERNEL, &path).is_ok() { fs.write_file(&Cred::KERNEL, &path, img, false) }
+                else { fs.provision_file(&path, 0, aurafs::Sphere::System, aurafs::NodeKind::File, img) };
+        if r.is_ok() { installed += 1; }
+    }
+    let _ = fs.sync();
+    klog!("[ ok ] Installed {} user programs in /bin (ring 3, own address space each)", installed);
+    let u = fs.usage();
+    klog!("[ ok ] AuraFS: {} of {} KiB free, {} inodes free", u.free_blocks * 4, u.blocks * 4, u.free_inodes);
+
+    // 6. Session + desktop.
+    let host = Kernel { phys: usable, cpu: hw::cpu_brand(), display: format!("{}x{} UEFI GOP", fb.w, fb.h), disk, hw };
+    let session = Session::new(fs, host, "alice");
+    let mut session = Console { s: session, queue: VecDeque::new(), shell: u32::MAX };
+    match start_shell(&mut session) {
+        Some(pid) => klog!("[ ok ] Aura Shell ready in user mode (/bin/aush pid {}, ring 3), session alice  -  type `calls` in Terminal", pid),
+        None => klog!("[warn] Aura Shell running in the kernel (user-mode shell failed to start)"),
+    }
+    klog!("[ ok ] Desktop ready  -  Super+Space opens Find");
+    let fonts = Fonts::new(FONT_REGULAR, FONT_SEMIBOLD, FONT_MONO);
+    let term = LOG.lock().clone();
+    let mut desktop = Desktop::new(fb.w, fb.h, fonts, &mut session, term, now.bar());
+    fb.present(desktop.render());
+    serial::write_line("[ ok ] First frame presented");
+    for l in desktop.trace.drain(..) { serial::write_line(&l); }
+
+    // 7. Event loop: sleep until an interrupt, then route input.
+    let (mut px, mut py) = ((fb.w / 2) as i32, (fb.h / 2) as i32);
+    let mut button = false;
+    let mut last_min = now.minute;
+    loop {
+        x86_64::instructions::interrupts::enable_and_hlt();
+        let mut redraw = Redraw::None;
+        let bump = |r: Redraw, acc: &mut Redraw| {
+            *acc = match (*acc, r) { (Redraw::Full, _) | (_, Redraw::Full) => Redraw::Full, (Redraw::Cursor, _) | (_, Redraw::Cursor) => Redraw::Cursor, _ => Redraw::None };
+        };
+        while let Some(k) = keyboard::pop_key() {
+            let r = desktop.handle(Event::Key(k), &mut session);
+            bump(r, &mut redraw);
+        }
+        // USB HID: keyboard reports become keys, mouse reports join the PS/2 stream.
+        let mut usb_motion: Vec<(i32, i32, bool)> = Vec::new();
+        let mut usb_keys: Vec<aurora_gfx::Key> = Vec::new();
+        if let Some(x) = session.s.host.hw.xhci.as_mut() {
+            for (role, rep) in x.poll() {
+                match role {
+                    drivers::xhci::Role::Keyboard => {
+                        for (u, m) in x.new_keys(&rep) {
+                            if let Some(k) = hw::usb_key(u, m) { usb_keys.push(k); }
+                        }
+                    }
+                    drivers::xhci::Role::Mouse => usb_motion.push((rep[1] as i8 as i32, rep[2] as i8 as i32, rep[0] & 1 != 0)),
+                    _ => {}
+                }
+            }
+        }
+        {
+            let hw = &mut session.s.host.hw;
+            let mut take = |role: drivers::xhci::Role, rep: [u8; 8], keys: Vec<(u8, u8)>| match role {
+                drivers::xhci::Role::Keyboard => { for (u, m) in keys { if let Some(k) = hw::usb_key(u, m) { usb_keys.push(k); } } }
+                drivers::xhci::Role::Mouse => usb_motion.push((rep[1] as i8 as i32, rep[2] as i8 as i32, rep[0] & 1 != 0)),
+                _ => {}
+            };
+            for b in hw.ehci.iter_mut() { for (role, rep) in b.poll() { first_report("ehci", role); let k = if role == drivers::xhci::Role::Keyboard { b.new_keys(&rep) } else { Vec::new() }; take(role, rep, k); } }
+            for b in hw.uhci.iter_mut() { for (role, rep) in b.poll() { first_report("uhci", role); let k = if role == drivers::xhci::Role::Keyboard { b.new_keys(&rep) } else { Vec::new() }; take(role, rep, k); } }
+        }
+        if let Some(n) = session.s.host.hw.nic.as_mut() {
+            n.poll();
+            let fs = &mut session.s.fs;
+            n.serve_step(&mut |path| http_public(fs, path));
+            n.poll();
+            for l in n.events.drain(..) { serial::write_line(&format!("[ ok ] {}", l)); }
+            if let Some(sv) = n.serve.as_mut() { for l in sv.log.drain(..) { serial::write_line(&l); } }
+        }
+        if !usb_keys.is_empty() && !USB_KEYS_SEEN.swap(true, Ordering::Relaxed) { serial::write_line("[ ok ] usb: first keystroke received from the USB keyboard"); }
+        for k in usb_keys {
+            let r = desktop.handle(Event::Key(k), &mut session);
+            bump(r, &mut redraw);
+        }
+        // Coalesce motion; deliver button edges at the position they happened.
+        let mut moved = false;
+        let mut packets = usb_motion.into_iter();
+        while let Some((dx, dy, b)) = mouse::pop_packet().or_else(|| packets.next()) {
+            px = (px + dx).clamp(0, fb.w as i32 - 1);
+            py = (py + dy).clamp(0, fb.h as i32 - 1);
+            moved |= dx != 0 || dy != 0;
+            if b != button {
+                let r = desktop.handle(Event::Pointer { x: px, y: py }, &mut session);
+                bump(r, &mut redraw);
+                button = b;
+                let r = desktop.handle(Event::Button(b), &mut session);
+                bump(r, &mut redraw);
+                moved = false;
+            }
+        }
+        if moved {
+            let r = desktop.handle(Event::Pointer { x: px, y: py }, &mut session);
+            bump(r, &mut redraw);
+        }
+        if arch::idt::TICKS.load(Ordering::Relaxed) % 100 == 0 {
+            let now = rtc::read().with_offset(TZ_OFFSET_MIN);
+            if now.minute != last_min { last_min = now.minute; desktop.set_clock(now.bar()); redraw = Redraw::Full; }
+        }
+        // User-mode shell: hand it typed lines and serve its calls.
+        if session.shell != u32::MAX && !proc::alive(session.shell) {
+            session.shell = u32::MAX;
+            if start_shell(&mut session).is_some() {
+                let r = desktop.print(&[format!("{}Aura Shell restarted", aurora_gfx::provider::style::DIM)]);
+                bump(r, &mut redraw);
+            }
+        }
+        if !session.queue.is_empty() && proc::waiting_input(session.shell) {
+            let l = session.queue.pop_front().unwrap();
+            proc::deliver_line(session.shell, &l);
+        }
+        for req in proc::take_calls() {
+            let shell = req.pid == session.shell;
+            let fx = serve(&mut session, req);
+            if shell { let r = desktop.shell_effects(fx, &mut session); bump(r, &mut redraw); }
+        }
+        if let Some(pw) = power::due(&mut session.s) { power::sleep_now(&mut session.s, pw, &mut desktop, &fb); redraw = Redraw::Full; }
+        let out = proc::collect();
+        if !out.is_empty() {
+            for (pid, l) in &out {
+                let c: String = l.chars().filter(|c| *c as u32 >= 0x20).collect();
+                serial::write_line(&format!("{}: {}", if *pid == session.shell { "out" } else { "proc" }, c));
+            }
+            let lines: Vec<String> = out.into_iter().map(|(_, l)| l).collect();
+            let r = desktop.print(&lines);
+            bump(r, &mut redraw);
+        }
+        for l in desktop.trace.drain(..) { serial::write_line(&l); }
+        match redraw {
+            Redraw::None => {}
+            Redraw::Cursor => {
+                let (x0, y0, x1, y1) = desktop.update_cursor();
+                fb.present_rect(&desktop.back, x0, y0, x1, y1);
+            }
+            Redraw::Full => {
+                let t0 = arch::idt::TICKS.load(Ordering::Relaxed);
+                fb.present(desktop.render());
+                let ms = (arch::idt::TICKS.load(Ordering::Relaxed) - t0) * 10;
+                serial::write_line(&format!("frame: {} ({} ms)", desktop.status(), ms));
+            }
+        }
+    }
+}
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    x86_64::instructions::interrupts::disable();
+    serial::write_line("[fail] KERNEL PANIC");
+    let mut s = heapless_fmt::Buf::new();
+    let _ = core::fmt::write(&mut s, format_args!("{}", info));
+    serial::write_line(s.as_str());
+    loop { x86_64::instructions::hlt(); }
+}
+
+/// Allocation-free formatting for the panic path.
+mod heapless_fmt {
+    pub struct Buf { b: [u8; 512], n: usize }
+    impl Buf {
+        pub fn new() -> Self { Self { b: [0; 512], n: 0 } }
+        pub fn as_str(&self) -> &str { core::str::from_utf8(&self.b[..self.n]).unwrap_or("?") }
+    }
+    impl core::fmt::Write for Buf {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            for &c in s.as_bytes() { if self.n < self.b.len() { self.b[self.n] = c; self.n += 1; } }
+            Ok(())
+        }
+    }
+}

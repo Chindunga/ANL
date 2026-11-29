@@ -1,0 +1,7 @@
+[build]
+target = "x86_64-unknown-none"
+
+[target.x86_64-unknown-none]
+# Static PIE: the kernel's ELF loader applies R_X86_64_RELATIVE relocations
+# and places the image in the user half (PML4 slot 128, 0x4000_0000_0000).
+rustflags = ["-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--no-dynamic-linker"]

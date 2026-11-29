@@ -1,0 +1,359 @@
+//! Desktop chrome in the Aurora design language: wallpaper, floating bar,
+//! shelf, Find panel, window controls and the pointer.
+use crate::canvas::{mix, rgb, screen, Canvas, Color};
+use crate::icons::{self, AppIcon};
+use crate::provider::Found;
+use crate::text::{Face, Fonts};
+use crate::theme::*;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use libm::{expf, sinf, sqrtf};
+use udsp::{Kind, Visibility};
+
+// ---------------------------------------------------------------- wallpaper
+
+/// "Borealis": night sky, aurora curtains, stars, a mountain ridge.
+pub fn wallpaper(w: usize, h: usize) -> Canvas {
+    let (sw, sh) = (w / 2 + 1, h / 2 + 1);
+    let mut small = Canvas::new(sw, sh, 0);
+    let (wf, hf) = (w as f32, h as f32);
+    // (base y, amplitude, frequency, phase, thickness, colour, strength, centre x)
+    let ribbons: [(f32, f32, f32, f32, f32, Color, f32, f32); 3] = [
+        (0.66, 34.0, 0.0046, 0.6, 26.0, rgb(0x3B, 0xF7, 0xB4), 1.00, 0.22),
+        (0.17, 30.0, 0.0034, 2.3, 22.0, rgb(0x2E, 0xE6, 0xC8), 0.85, 0.80),
+        (0.10, 22.0, 0.0058, 4.1, 18.0, rgb(0xA7, 0x8B, 0xFA), 0.70, 0.48),
+    ];
+    for y in 0..sh {
+        for x in 0..sw {
+            let (fx, fy) = (x as f32 * 2.0, y as f32 * 2.0);
+            let t = fy / hf;
+            let mut c = mix(rgb(0x04, 0x07, 0x13), rgb(0x12, 0x1A, 0x38), t * t);
+            let hash = (x as u32).wrapping_mul(73_856_093) ^ (y as u32).wrapping_mul(19_349_663);
+            if hash % 1009 == 0 && t < 0.7 {
+                c = screen(c, WHITE, 0.35 + (hash % 7) as f32 * 0.09);
+            }
+            for (i, r) in ribbons.iter().enumerate() {
+                let yc = r.0 * hf + r.1 * sinf(fx * r.2 + r.3) + r.1 * 0.35 * sinf(fx * r.2 * 2.7 + r.3 * 1.9);
+                let d = fy - yc;
+                let rays = 0.70 + 0.30 * sinf(fx * 0.05 + i as f32 * 1.7) * sinf(fx * 0.011 + r.3);
+                let inten = rays * if d > 0.0 { expf(-(d / r.4) * (d / r.4)) } else { expf(d / (r.4 * 4.5)) };
+                let dx = fx / wf - r.7;
+                let fade = 0.25 + 0.75 * expf(-(dx * dx) / 0.09);
+                c = screen(c, r.5, inten * r.6 * fade);
+            }
+            let ridge = hf * 0.84 + 26.0 * sinf(fx * 0.0055 + 1.0) + 13.0 * sinf(fx * 0.017 + 0.3) + 5.0 * sinf(fx * 0.06);
+            if fy > ridge - 1.5 {
+                let k = ((fy - ridge + 1.5) / 3.0).clamp(0.0, 1.0);
+                c = mix(c, mix(rgb(0x05, 0x08, 0x12), rgb(0x02, 0x03, 0x08), t), k);
+            }
+            small.px[y * sw + x] = c;
+        }
+    }
+    // Bilinear upscale.
+    let mut out = Canvas::new(w, h, 0);
+    for y in 0..h {
+        let sy = y as f32 * 0.5;
+        let (y0, ty) = (sy as usize, sy - (sy as usize) as f32);
+        let y1 = (y0 + 1).min(sh - 1);
+        for x in 0..w {
+            let sx = x as f32 * 0.5;
+            let (x0, tx) = (sx as usize, sx - (sx as usize) as f32);
+            let x1 = (x0 + 1).min(sw - 1);
+            let a = mix(small.px[y0 * sw + x0], small.px[y0 * sw + x1], tx);
+            let b = mix(small.px[y1 * sw + x0], small.px[y1 * sw + x1], tx);
+            out.px[y * w + x] = mix(a, b, ty);
+        }
+    }
+    out
+}
+
+/// Accent colour sampled from the wallpaper (saturation-weighted).
+pub fn accent_from(wall: &Canvas) -> Color {
+    let (mut r, mut g, mut b, mut wsum) = (0f32, 0f32, 0f32, 0f32);
+    for y in (0..wall.h).step_by(6) {
+        for x in (0..wall.w).step_by(6) {
+            let c = wall.px[y * wall.w + x];
+            let (cr, cg, cb) = (((c >> 16) & 255) as f32, ((c >> 8) & 255) as f32, (c & 255) as f32);
+            let mx = cr.max(cg).max(cb);
+            let mn = cr.min(cg).min(cb);
+            if mx < 40.0 { continue; }
+            let sat = (mx - mn) / mx;
+            let wt = sat * sat * sat * mx;
+            r += cr * wt; g += cg * wt; b += cb * wt; wsum += wt;
+        }
+    }
+    if wsum <= 0.0 { return ACCENT; }
+    let (r, g, b) = (r / wsum, g / wsum, b / wsum);
+    let mx = r.max(g).max(b).max(1.0);
+    let k = 225.0 / mx; // normalise brightness
+    rgb((r * k) as u8, (g * k) as u8, (b * k) as u8)
+}
+
+// ---------------------------------------------------------------- controls
+
+/// Monochrome window controls on the right: minimise, maximise, close.
+/// Centres are at right-16, right-44, right-72.
+pub fn controls(cv: &mut Canvas, right: f32, cy: f32, dark: bool) {
+    let fg = if dark { ON_GLASS } else { INK_2 };
+    let bg = if dark { WHITE } else { INK };
+    let mut cx = right - 16.0;
+    // close
+    cv.fill_circle(cx, cy, 11.0, bg, if dark { 0.10 } else { 0.07 });
+    cv.line(cx - 3.5, cy - 3.5, cx + 3.5, cy + 3.5, 1.6, fg, 1.0);
+    cv.line(cx - 3.5, cy + 3.5, cx + 3.5, cy - 3.5, 1.6, fg, 1.0);
+    cx -= 28.0;
+    cv.fill_circle(cx, cy, 11.0, bg, if dark { 0.06 } else { 0.04 });
+    cv.stroke_rrect(cx - 4.0, cy - 4.0, 8.0, 8.0, 2.0, 1.5, fg, 1.0);
+    cx -= 28.0;
+    cv.fill_circle(cx, cy, 11.0, bg, if dark { 0.06 } else { 0.04 });
+    cv.line(cx - 4.0, cy + 0.5, cx + 4.0, cy + 0.5, 1.6, fg, 1.0);
+}
+
+
+// ---------------------------------------------------------------- bar
+
+pub struct BarInfo<'a> { pub app: &'a str, pub clock: &'a str, pub find_open: bool, pub accent: Color, pub initial: char, pub admin: bool }
+
+/// Hit regions on the bar (for the window manager).
+pub fn bar_find_pill(w: f32) -> (f32, f32, f32, f32) {
+    let right = BAR_INSET + (w - 2.0 * BAR_INSET) - 14.0 - 36.0 - 36.0 - 30.0;
+    (right - 74.0, BAR_INSET + BAR_H * 0.5 - 11.0, 74.0, 22.0)
+}
+pub fn bar_mark(_w: f32) -> (f32, f32, f32, f32) { (BAR_INSET, BAR_INSET, 32.0, BAR_H) }
+
+pub fn bar(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32) {
+    let (x, y, bw) = (BAR_INSET, BAR_INSET, w - 2.0 * BAR_INSET);
+    cv.shadow(x, y + 3.0, bw, BAR_H, BAR_R, 10.0, BLACK, 0.35);
+    cv.glass(x, y, bw, BAR_H, BAR_R, 10, GLASS_TINT, 0.58);
+    cv.stroke_rrect(x, y, bw, BAR_H, BAR_R, 1.0, WHITE, 0.10);
+    let cy = y + BAR_H * 0.5;
+    let base = cy + 4.5;
+    icons::aurora_mark(cv, x + 20.0, cy, 9.0);
+    let mut tx = x + 40.0;
+    tx += f.draw(cv, Face::Semibold, T_BODY, tx, base, b.app, ON_GLASS, 1.0, 0.0) + 20.0;
+    for m in ["File", "Edit", "View", "Go", "Window", "Help"] {
+        tx += f.draw(cv, Face::Regular, T_BODY, tx, base, m, ON_GLASS, 0.82, 0.0) + 18.0;
+    }
+    f.draw_centered(cv, Face::Semibold, T_BODY, w * 0.5, base, b.clock, ON_GLASS, 1.0);
+
+    let mut rx = x + bw - 14.0;
+    cv.fill_circle(rx - 10.0, cy, 10.5, if b.admin { AMBER } else { b.accent }, 1.0);
+    let mut ini = [0u8; 4];
+    f.draw_centered(cv, Face::Semibold, 11.0, rx - 10.0, cy + 4.0, b.initial.encode_utf8(&mut ini), INK, 1.0);
+    rx -= 36.0;
+    icons::battery(cv, rx - 22.0, cy - 6.0, 22.0, 12.0, 0.82, ON_GLASS, 0.95);
+    rx -= 36.0;
+    icons::signal(cv, rx - 16.0, cy - 7.0, 14.0, ON_GLASS, 0.95);
+    let (px, py, pw, ph) = bar_find_pill(w);
+    let (pa, pc) = if b.find_open { (0.30, b.accent) } else { (0.10, WHITE) };
+    cv.fill_rrect(px, py, pw, ph, 11.0, pc, pa);
+    icons::magnifier(cv, px + 15.0, cy, 12.0, ON_GLASS, 1.0);
+    f.draw(cv, Face::Semibold, 12.0, px + 27.0, cy + 4.2, "Find", ON_GLASS, 1.0, 0.0);
+}
+
+// ---------------------------------------------------------------- shelf
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ShelfItem { Files, Terminal, Find, Settings, Notes, Public }
+
+pub const SHELF_ITEMS: [ShelfItem; 6] = [ShelfItem::Files, ShelfItem::Terminal, ShelfItem::Find, ShelfItem::Settings, ShelfItem::Notes, ShelfItem::Public];
+
+/// (shelf x, y, width, [(item, icon centre x)])
+pub fn shelf_layout(w: f32, h: f32) -> (f32, f32, f32, [(ShelfItem, f32); 6]) {
+    let n = 6.0;
+    let sw = 2.0 * 14.0 + n * SHELF_ICON + (n - 1.0) * SHELF_GAP + 18.0;
+    let (sx, sy) = ((w - sw) * 0.5, h - 12.0 - SHELF_H);
+    let mut out = [(ShelfItem::Files, 0.0); 6];
+    let mut ix = sx + 14.0 + SHELF_ICON * 0.5;
+    for (i, it) in SHELF_ITEMS.iter().enumerate() {
+        if *it == ShelfItem::Public { ix += 18.0; }
+        out[i] = (*it, ix);
+        ix += SHELF_ICON + SHELF_GAP;
+    }
+    (sx, sy, sw, out)
+}
+
+pub fn shelf(cv: &mut Canvas, f: &mut Fonts, running: &dyn Fn(ShelfItem) -> bool, accent: Color, w: f32, h: f32) {
+    let (sx, sy, sw, items) = shelf_layout(w, h);
+    cv.shadow(sx, sy + 6.0, sw, SHELF_H, SHELF_R, 18.0, BLACK, 0.45);
+    cv.glass(sx, sy, sw, SHELF_H, SHELF_R, 12, GLASS_TINT, 0.50);
+    cv.stroke_rrect(sx, sy, sw, SHELF_H, SHELF_R, 1.0, WHITE, 0.12);
+    let icy = sy + 29.0;
+    for (it, ix) in items.iter() {
+        let icon = match it {
+            ShelfItem::Files => AppIcon::Files, ShelfItem::Terminal => AppIcon::Terminal, ShelfItem::Find => AppIcon::Find,
+            ShelfItem::Settings => AppIcon::Settings, ShelfItem::Notes => AppIcon::Notes, ShelfItem::Public => AppIcon::Public,
+        };
+        if *it == ShelfItem::Public {
+            cv.fill_rect((ix - SHELF_ICON * 0.5 - 15.0) as i32, (sy + 14.0) as i32, 1, 36, WHITE, 0.18);
+        }
+        icons::app(cv, f, icon, *ix, icy, SHELF_ICON);
+        if running(*it) { cv.fill_rrect(ix - 7.0, sy + SHELF_H - 8.0, 14.0, 3.0, 1.5, accent, 1.0); }
+    }
+}
+
+// ---------------------------------------------------------------- Find
+
+pub const FIND_ROWS: usize = 6;
+
+pub fn find_rect(w: f32, rows: usize) -> (f32, f32, f32, f32) {
+    let rows = rows.max(1) as f32;
+    let (pw, px, py) = (FIND_W, (w - FIND_W) * 0.5, BAR_INSET + BAR_H + 10.0);
+    (px, py, pw, 60.0 + 46.0 + 24.0 + rows * 52.0 + 44.0)
+}
+pub fn find_row_y(w: f32, i: usize) -> f32 { find_rect(w, 1).1 + 130.0 + i as f32 * 52.0 }
+
+pub struct FindView<'a> { pub query: &'a str, pub sel: usize, pub hits: &'a [Found], pub user: &'a str, pub admin: bool, pub accent: Color }
+
+/// `backdrop` is the pre-blurred region covering the largest panel.
+pub fn find_panel(cv: &mut Canvas, f: &mut Fonts, v: &FindView, backdrop: &(Vec<u32>, usize, usize, usize), w: f32) {
+    let (px, py, pw, ph) = find_rect(w, v.hits.len());
+    let acc = v.accent;
+    cv.shadow(px, py + 18.0, pw, ph, 22.0, 40.0, BLACK, 0.55);
+    cv.glass_pre(px, py, pw, ph, 22.0, &backdrop.0, backdrop.1, backdrop.2, backdrop.3, GLASS_TINT, 0.80);
+    cv.stroke_rrect(px, py, pw, ph, 22.0, 1.0, WHITE, 0.14);
+
+    icons::magnifier(cv, px + 30.0, py + 30.0, 22.0, ON_GLASS, 1.0);
+    let qx = px + 56.0;
+    let qa = if v.query.is_empty() {
+        f.draw(cv, Face::Regular, T_FIND, qx, py + 37.0, "Find files, apps and settings", ON_GLASS_DIM, 0.8, 0.0);
+        0.0
+    } else {
+        f.draw(cv, Face::Regular, T_FIND, qx, py + 37.0, v.query, WHITE, 1.0, 0.0)
+    };
+    cv.fill_rrect(qx + qa + 2.0, py + 18.0, 2.0, 24.0, 1.0, acc, 1.0);
+    let mut kx = px + pw - 20.0;
+    for k in ["Space", "Super"] {
+        let kw = f.measure(Face::Semibold, 11.0, k, 0.0) + 16.0;
+        kx -= kw;
+        cv.stroke_rrect(kx, py + 19.0, kw, 22.0, 7.0, 1.0, WHITE, 0.22);
+        f.draw(cv, Face::Semibold, 11.0, kx + 8.0, py + 34.0, k, ON_GLASS_DIM, 1.0, 0.0);
+        kx -= 6.0;
+    }
+    cv.fill_rect((px + 16.0) as i32, (py + 60.0) as i32, (pw - 32.0) as i32, 1, WHITE, 0.09);
+
+    let mut cx = px + 20.0;
+    for (i, chip) in ["All", "Home", "Public", "Apps", "Settings"].iter().enumerate() {
+        let cw = f.measure(Face::Semibold, 12.0, chip, 0.0) + 26.0;
+        if i == 0 {
+            cv.fill_rrect(cx, py + 72.0, cw, 28.0, 14.0, acc, 0.26);
+            f.draw(cv, Face::Semibold, 12.0, cx + 13.0, py + 90.5, chip, mix(acc, WHITE, 0.55), 1.0, 0.0);
+        } else {
+            cv.stroke_rrect(cx, py + 72.0, cw, 28.0, 14.0, 1.0, WHITE, 0.16);
+            f.draw(cv, Face::Semibold, 12.0, cx + 13.0, py + 90.5, chip, ON_GLASS_DIM, 1.0, 0.0);
+        }
+        cx += cw + 8.0;
+    }
+
+    let mut ry = py + 106.0;
+    f.draw(cv, Face::Semibold, T_LABEL, px + 24.0, ry + 14.0, "TOP RESULTS", ON_GLASS_DIM, 1.0, 0.8);
+    ry += 24.0;
+    if v.hits.is_empty() {
+        let msg = if v.query.is_empty() { String::from("Type to search your Home, Public folders, apps and settings") }
+                  else { format!("No results for \"{}\" in places you can access", v.query) };
+        f.draw(cv, Face::Regular, T_BODY, px + 24.0, ry + 30.0, &msg, ON_GLASS_DIM, 1.0, 0.0);
+    }
+    for (i, e) in v.hits.iter().enumerate() {
+        if i == v.sel {
+            cv.fill_rrect(px + 10.0, ry, pw - 20.0, 48.0, 14.0, WHITE, 0.09);
+            cv.fill_rrect(px + 10.0, ry + 14.0, 3.0, 20.0, 1.5, acc, 1.0);
+        }
+        let (icx, icy) = (px + 42.0, ry + 24.0);
+        match e.kind {
+            Kind::Folder => icons::folder(cv, icx - 15.0, icy - 15.0, 30.0, mix(acc, WHITE, 0.25), mix(acc, rgb(0x0E, 0x74, 0x90), 0.55)),
+            Kind::Document => icons::document(cv, icx - 15.0, icy - 15.0, 30.0, acc),
+            Kind::App => icons::app(cv, f, app_icon(&e.name), icx, icy, 30.0),
+            Kind::Setting => icons::app(cv, f, AppIcon::Settings, icx, icy, 30.0),
+        }
+        f.draw(cv, Face::Semibold, 14.0, px + 68.0, ry + 21.0, &e.name, WHITE, 1.0, 0.0);
+        let sub = match e.kind {
+            Kind::App => String::from("Application"),
+            Kind::Setting => String::from("Settings"),
+            _ => tilde(&e.path, v.user),
+        };
+        f.draw(cv, Face::Regular, 12.0, px + 68.0, ry + 38.0, &sub, ON_GLASS_DIM, 1.0, 0.0);
+        let (badge, bc) = match &e.vis {
+            Visibility::Private(_) => ("Private", acc),
+            Visibility::Public => ("Public", AMBER),
+            Visibility::System => if e.kind == Kind::App { ("App", rgb(0xA7, 0x8B, 0xFA)) } else { ("System", ON_GLASS_DIM) },
+        };
+        let bw = f.measure(Face::Semibold, 11.0, badge, 0.0) + 18.0;
+        let bx = px + pw - 24.0 - bw;
+        cv.fill_rrect(bx, ry + 13.0, bw, 22.0, 11.0, bc, 0.20);
+        f.draw(cv, Face::Semibold, 11.0, bx + 9.0, ry + 28.0, badge, mix(bc, WHITE, 0.45), 1.0, 0.0);
+        ry += 52.0;
+    }
+    let fy = py + ph - 32.0;
+    cv.fill_rect((px + 16.0) as i32, (fy - 8.0) as i32, (pw - 32.0) as i32, 1, WHITE, 0.08);
+    icons::lock(cv, px + 24.0, fy + 1.0, 12.0, ON_GLASS_DIM, 1.0);
+    let scope = if v.admin { String::from("Admin: searching every account and public folder") }
+                else { format!("Searching {}'s files and public folders only", v.user) };
+    f.draw(cv, Face::Regular, T_SMALL, px + 44.0, fy + 11.5, &scope, ON_GLASS_DIM, 1.0, 0.0);
+    f.draw_right(cv, Face::Regular, T_SMALL, px + pw - 24.0, fy + 11.5, "↑↓ select   Enter open   Esc close", ON_GLASS_DIM, 0.8);
+}
+
+pub fn app_icon(name: &str) -> AppIcon {
+    match name {
+        "Files" => AppIcon::Files, "Terminal" => AppIcon::Terminal, "Find" => AppIcon::Find,
+        "Notes" => AppIcon::Notes, _ => AppIcon::Settings,
+    }
+}
+
+pub fn tilde(path: &str, user: &str) -> String {
+    let home = format!("/home/{}", user);
+    match path.strip_prefix(home.as_str()) {
+        Some(rest) => format!("~{}", rest),
+        None => path.to_string(),
+    }
+}
+
+// ---------------------------------------------------------------- cursor
+
+/// Premultiplied sprite with an alpha map.
+pub struct Sprite { pub w: usize, pub h: usize, pub px: Vec<u32>, pub alpha: Vec<u8>, pub hot: (i32, i32) }
+
+fn sd_tri(px: f32, py: f32, a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
+    // Signed distance to a triangle (negative inside).
+    let edge = |p0: (f32, f32), p1: (f32, f32)| {
+        let (ex, ey) = (p1.0 - p0.0, p1.1 - p0.1);
+        let (vx, vy) = (px - p0.0, py - p0.1);
+        let t = ((vx * ex + vy * ey) / (ex * ex + ey * ey)).clamp(0.0, 1.0);
+        let (dx, dy) = (vx - ex * t, vy - ey * t);
+        (dx * dx + dy * dy, ex * vy - ey * vx)
+    };
+    let (d0, s0) = edge(a, b);
+    let (d1, s1) = edge(b, c);
+    let (d2, s2) = edge(c, a);
+    let d = sqrtf(d0.min(d1).min(d2));
+    let inside = (s0 >= 0.0 && s1 >= 0.0 && s2 >= 0.0) || (s0 <= 0.0 && s1 <= 0.0 && s2 <= 0.0);
+    if inside { -d } else { d }
+}
+
+/// Aurora's pointer: a soft, rounded dart with a teal core line. Rendered
+/// once against black and white to recover exact coverage (alpha matting).
+pub fn cursor_sprite(accent: Color) -> Sprite {
+    let (w, h) = (26usize, 28usize);
+    let draw = |bg: Color| {
+        let mut cv = Canvas::new(w, h, bg);
+        let (a, b, c) = ((4.0, 3.0), (6.5, 22.5), (19.0, 15.0));
+        // shadow
+        cv.shape((0.0, 0.0, w as f32, h as f32), |x, y| sd_tri(x, y - 1.5, a, b, c) - 2.5, |_, _| BLACK, 0.28);
+        // white rim, dark body
+        cv.shape((0.0, 0.0, w as f32, h as f32), |x, y| sd_tri(x, y, a, b, c) - 2.2, |_, _| WHITE, 1.0);
+        cv.shape((0.0, 0.0, w as f32, h as f32), |x, y| sd_tri(x, y, a, b, c) - 0.6, |_, _| rgb(0x11, 0x18, 0x27), 1.0);
+        cv.line(5.4, 5.0, 10.5, 15.5, 1.6, accent, 1.0);
+        cv
+    };
+    let (k, wt) = (draw(BLACK), draw(WHITE));
+    let mut px = vec![0u32; w * h];
+    let mut alpha = vec![0u8; w * h];
+    for i in 0..w * h {
+        let g0 = ((k.px[i] >> 8) & 255) as i32;
+        let g1 = ((wt.px[i] >> 8) & 255) as i32;
+        alpha[i] = (255 - (g1 - g0)).clamp(0, 255) as u8;
+        px[i] = k.px[i];
+    }
+    Sprite { w, h, px, alpha, hot: (4, 3) }
+}

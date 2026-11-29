@@ -1,0 +1,10 @@
+[package]
+name = "aurora-gfx"
+version = "0.8.0"
+edition = "2021"
+description = "Aurora design language: software renderer, text, icons and desktop compositor"
+
+[dependencies]
+libm = "0.2"
+fontdue = { version = "0.9", default-features = false, features = ["hashbrown"] }
+udsp = { path = "../udsp" }

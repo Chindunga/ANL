@@ -1,0 +1,16 @@
+[package]
+name = "aurora-crypto"
+version = "0.8.0"
+edition = "2021"
+description = "AuroraOS cryptography: CSPRNG, XChaCha20-Poly1305, Argon2id, HKDF, X25519 sealed boxes, Ed25519 (RustCrypto + dalek)"
+
+[dependencies]
+spin = "0.9"
+sha2 = { version = "0.10", default-features = false }
+hkdf = { version = "0.12", default-features = false }
+chacha20 = { version = "0.9", default-features = false }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"] }
+zeroize = { version = "1", default-features = false }

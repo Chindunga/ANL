@@ -1,0 +1,8 @@
+[package]
+name = "aurora-sign"
+version = "0.8.0"
+edition = "2021"
+description = "Signs AuroraOS user programs with the Ed25519 build key"
+
+[dependencies]
+aurora-crypto = { path = "../../crypto" }

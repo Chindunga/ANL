@@ -1,0 +1,169 @@
+use super::*;
+extern crate std;
+use aurafs::RamDisk;
+use std::string::String;
+use std::vec::Vec;
+
+pub struct MockHost;
+impl Host for MockHost {
+    fn uptime_ms(&self) -> u64 { 61_000 }
+    fn clock_text(&self) -> String { "Sunday 29 November 2026, 14:05".into() }
+    fn mem(&self) -> MemInfo { MemInfo { heap_used: 1 << 20, heap_total: 64 << 20, phys: 900 << 20 } }
+    fn sys(&self) -> Vec<(String, String)> { std::vec![("kernel".into(), "test".into())] }
+    fn boot_log(&self) -> Vec<String> { std::vec!["[ ok ] boot".into()] }
+}
+
+fn session(user: &str) -> Session<RamDisk, MockHost> {
+    users::set_cost(aurora_crypto::kdf::Cost { m_kib: 64, t: 1, p: 1 });
+    let mut fs = AuraFs::format(RamDisk::new(4096), "Aurora Disk", 1, 1).unwrap();
+    seed::populate(&mut fs).unwrap();
+    Session::new(fs, MockHost, user)
+}
+
+fn text(r: &Run) -> String { r.lines.join("\n") }
+
+#[test]
+fn look_shows_only_permitted() {
+    let mut s = session("bob");
+    let t = text(&s.exec("look /home"));
+    assert!(t.contains("bob/") && !t.contains("alice"), "{}", t);
+    assert!(text(&s.exec("read /home/alice/notes.md")).contains("access denied"));
+    assert!(text(&s.exec("ls ~")).contains("diary.txt"));
+}
+
+#[test]
+fn every_call_has_a_handler() {
+    let mut s = session("alice");
+    for c in calls::CALLS {
+        if c.id == calls::RESTART { continue; }
+        let t = text(&s.exec(c.name));
+        assert!(!t.contains("no handler"), "{} -> {}", c.name, t);
+    }
+}
+
+#[test]
+fn files_roundtrip_through_shell() {
+    let mut s = session("alice");
+    assert!(text(&s.exec("unlock 1111")).contains("unlocked"));
+    s.exec("nest ~/Work");
+    s.exec("go Work");
+    assert_eq!(text(&s.exec("here")), "/home/alice/Work");
+    s.exec("put plan.txt first line");
+    s.exec("add plan.txt second line");
+    assert_eq!(text(&s.exec("cat plan.txt")), "first line\nsecond line");
+    s.exec("dup plan.txt copy.txt");
+    s.exec("move copy.txt /public/plan-copy.txt");
+    let b = text(&s.exec("seek plan"));
+    assert!(b.contains("~/Work/plan.txt") && b.contains("/public/plan-copy.txt"), "{}", b);
+    let mut bob = Session::new(AuraFs::mount(s.fs.into_device(), 2).unwrap(), MockHost, "bob");
+    let t = text(&bob.exec("seek plan"));
+    assert!(t.contains("/public/plan-copy.txt") && !t.contains("Work"), "{}", t);
+    assert!(text(&bob.exec("drop /public/plan-copy.txt")).contains("denied"));
+}
+
+#[test]
+fn become_requires_pin_and_admin_sees_all() {
+    let mut s = session("alice");
+    assert!(text(&s.exec("become bob 9999")).contains("wrong PIN"));
+    assert!(text(&s.exec("su bob 2222")).contains("signed in as bob"));
+    assert_eq!(s.me.name, "bob");
+    s.exec("become admin 0000");
+    assert!(s.me.admin);
+    let t = text(&s.exec("seek report"));
+    assert!(t.contains("/home/alice") && t.contains("/home/bob") && t.contains("~/audit report.txt"), "{}", t);
+}
+
+#[test]
+fn enrol_is_admin_only_and_persists() {
+    let mut s = session("alice");
+    assert!(text(&s.exec("enrol carol 4444")).contains("only the admin"));
+    s.exec("become admin 0000");
+    assert!(text(&s.exec("enrol carol 4444")).contains("uid 1002"));
+    let mut s2 = Session::new(AuraFs::mount(s.fs.into_device(), 3).unwrap(), MockHost, "carol");
+    assert_eq!(s2.me.uid, 1002);
+    assert_eq!(text(&s2.exec("here")), "/home/carol");
+    assert!(text(&s2.exec("look /home")).contains("carol/"));
+    assert!(!text(&s2.exec("look /home")).contains("alice"));
+}
+
+#[test]
+fn hex_call_numbers_and_unknowns() {
+    let mut s = session("alice");
+    assert_eq!(text(&s.exec("0x12")), "/home/alice");
+    assert!(text(&s.exec("lok")).contains("did you mean: lock, log, look"));
+    let t = text(&s.exec("calls"));
+    assert!(t.contains("0x10  look") && t.contains("0x52  wins"), "{}", t);
+}
+
+#[test]
+fn open_produces_effects() {
+    let mut s = session("alice");
+    assert_eq!(s.exec("open terminal").effects, std::vec![Effect::OpenApp("Terminal".into())]);
+    assert_eq!(s.exec("open ~/notes.md").effects, std::vec![Effect::OpenFile("/home/alice/notes.md".into())]);
+    assert_eq!(s.exec("open /public").effects, std::vec![Effect::OpenFolder("/public".into())]);
+}
+
+
+#[test]
+fn private_files_are_locked_until_unlock() {
+    let mut s = session("alice");
+    assert!(text(&s.exec("read ~/notes.md")).contains("locked"));
+    assert!(text(&s.exec("unlock 9999")).contains("wrong PIN"));
+    assert!(text(&s.exec("unlock 1111")).contains("unlocked"));
+    assert!(text(&s.exec("read ~/notes.md")).contains("# Notes"));
+    // Public files never need a key.
+    s.exec("lock");
+    assert!(text(&s.exec("read /public/welcome.txt")).contains("Welcome"));
+    assert!(text(&s.exec("read ~/notes.md")).contains("locked"));
+    let v = text(&s.exec("vault"));
+    assert!(v.contains("XChaCha20-Poly1305") && v.contains("Argon2id") && v.contains("escrow"), "{}", v);
+    // The ciphertext on disk contains no plaintext.
+    let (enc, raw) = s.fs.read_raw(&aurafs::Cred::KERNEL, "/home/alice/notes.md").unwrap();
+    assert!(enc && !String::from_utf8_lossy(&raw).contains("Notes"));
+}
+
+#[test]
+fn pin_lockout_after_repeated_failures() {
+    let mut s = session("alice");
+    for _ in 0..4 { assert!(text(&s.exec("unlock 0001")).contains("wrong PIN")); }
+    assert!(text(&s.exec("unlock 0001")).contains("paused"));
+    assert!(text(&s.exec("unlock 1111")).contains("try again"));
+}
+
+#[test]
+fn admin_escrow_reads_every_home_and_switches_without_pin() {
+    let mut s = session("alice");
+    assert!(text(&s.exec("become admin 0000")).contains("escrow"));
+    assert!(text(&s.exec("read /home/bob/diary.txt")).contains("Dear diary"));
+    assert!(text(&s.exec("become bob")).contains("signed in as bob (files unlocked)"));
+    assert!(text(&s.exec("read ~/diary.txt")).contains("Dear diary"));
+    // bob now holds only his own key.
+    assert!(!s.fs.is_unlocked(1000));
+}
+
+#[test]
+fn repin_rewraps_keys_and_enrol_escrows() {
+    let mut s = session("bob");
+    assert!(text(&s.exec("repin 2222 7777")).contains("Argon2id"));
+    let mut s2 = Session::new(AuraFs::mount(s.fs.into_device(), 4).unwrap(), MockHost, "bob");
+    assert!(text(&s2.exec("unlock 2222")).contains("wrong PIN"));
+    s2.exec("unlock 7777");
+    assert!(text(&s2.exec("read ~/diary.txt")).contains("Dear diary"));
+    s2.exec("become admin 0000");
+    assert!(text(&s2.exec("read /home/bob/diary.txt")).contains("Dear diary"));
+    s2.exec("enrol carol 4444");
+    s2.exec("become carol");
+    s2.exec("put ~/c.txt secret carol");
+    s2.exec("become admin 0000");
+    assert!(text(&s2.exec("read /home/carol/c.txt")).contains("secret carol"));
+}
+
+#[test]
+fn random_and_users_file_owner() {
+    let mut s = session("alice");
+    let t = text(&s.exec("random 16"));
+    assert_eq!(t.lines().next().unwrap().len(), 32, "{}", t);
+    s.exec("become admin 0000");
+    let st = s.fs.stat(&aurafs::Cred::KERNEL, "/etc/aura/users").unwrap();
+    assert_eq!(st.owner, aurafs::SYSTEM_UID);
+}

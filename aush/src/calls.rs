@@ -1,0 +1,200 @@
+//! The Aura Call List: every system command has a fixed one-byte call number.
+//!
+//! The number is the stable identity of a command. The shell resolves a typed
+//! word to a call number with a binary search over two sorted, compile-time
+//! tables (names, then familiar POSIX aliases), then dispatches on the number
+//! with a single `match`, which compiles to a jump table. The same numbers are
+//! reserved as the future user-mode syscall ABI.
+//!
+//! Call number layout: high nibble = group, low nibble = command.
+//! `0x0_` help · `0x1_` files · `0x2_` search · `0x3_` people · `0x4_` system · `0x5_` windows
+//! · `0x6_` tasks (user processes, signatures) · `0x7_` hardware · `0x8_` data (compression, digests)
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Group { Help, Files, Search, People, System, Windows, Tasks, Hardware, Data }
+
+impl Group {
+    pub fn of(id: u8) -> Group {
+        match id >> 4 { 1 => Group::Files, 2 => Group::Search, 3 => Group::People, 4 => Group::System, 5 => Group::Windows, 6 => Group::Tasks, 7 => Group::Hardware, 8 => Group::Data, _ => Group::Help }
+    }
+    pub fn title(&self) -> &'static str {
+        match self {
+            Group::Help => "HELP", Group::Files => "FILES", Group::Search => "SEARCH",
+            Group::People => "PEOPLE", Group::System => "SYSTEM", Group::Windows => "WINDOWS",
+            Group::Tasks => "TASKS", Group::Hardware => "HARDWARE", Group::Data => "DATA",
+        }
+    }
+    pub const ALL: [Group; 9] = [Group::Help, Group::Files, Group::Search, Group::People, Group::System, Group::Windows, Group::Tasks, Group::Hardware, Group::Data];
+}
+
+pub struct CallDef {
+    pub id: u8,
+    pub name: &'static str,
+    pub args: &'static str,
+    pub about: &'static str,
+    /// Familiar Unix name accepted for the same call ("" if none).
+    pub alias: &'static str,
+}
+
+// Call numbers.
+pub const CALLS_: u8 = 0x00;
+pub const LOOK: u8 = 0x10;
+pub const GO: u8 = 0x11;
+pub const HERE: u8 = 0x12;
+pub const READ: u8 = 0x13;
+pub const NEW: u8 = 0x14;
+pub const NEST: u8 = 0x15;
+pub const PUT: u8 = 0x16;
+pub const ADD: u8 = 0x17;
+pub const DROP: u8 = 0x18;
+pub const MOVE: u8 = 0x19;
+pub const DUP: u8 = 0x1A;
+pub const INFO: u8 = 0x1B;
+pub const TREE: u8 = 0x1C;
+pub const SHARE: u8 = 0x1D;
+pub const SEAL: u8 = 0x1E;
+pub const SEEK: u8 = 0x20;
+pub const INDEX: u8 = 0x21;
+pub const ME: u8 = 0x30;
+pub const PEOPLE: u8 = 0x31;
+pub const BECOME: u8 = 0x32;
+pub const UNLOCK: u8 = 0x35;
+pub const LOCK: u8 = 0x36;
+pub const VAULT: u8 = 0x37;
+pub const TRUST: u8 = 0x64;
+pub const RANDOM: u8 = 0x83;
+pub const ENROL: u8 = 0x33;
+pub const REPIN: u8 = 0x34;
+pub const SYS: u8 = 0x40;
+pub const MEM: u8 = 0x41;
+pub const UP: u8 = 0x42;
+pub const TIME: u8 = 0x43;
+pub const DISK: u8 = 0x44;
+pub const LOG: u8 = 0x45;
+pub const SYNC: u8 = 0x46;
+pub const RESTART: u8 = 0x47;
+pub const WIPE: u8 = 0x48;
+pub const SAY: u8 = 0x49;
+pub const OPEN: u8 = 0x50;
+pub const SHUT: u8 = 0x51;
+pub const WINS: u8 = 0x52;
+pub const RUN: u8 = 0x60;
+pub const TASKS: u8 = 0x61;
+pub const END: u8 = 0x62;
+pub const PROGS: u8 = 0x63;
+pub const DEVICES: u8 = 0x70;
+pub const DRIVES: u8 = 0x71;
+pub const USB: u8 = 0x72;
+pub const NET: u8 = 0x73;
+pub const POWER: u8 = 0x74;
+pub const CPU: u8 = 0x75;
+pub const CHECK: u8 = 0x76;
+pub const PACK: u8 = 0x80;
+pub const UNPACK: u8 = 0x81;
+pub const SUM: u8 = 0x82;
+
+/// Sorted by `name` (checked by tests) for binary search.
+pub const CALLS: &[CallDef] = &[
+    CallDef { id: ADD,     name: "add",     args: "<file> <text>",   about: "append a line of text to a file",         alias: "" },
+    CallDef { id: BECOME,  name: "become",  args: "<user> <pin>",    about: "switch to another account",               alias: "su" },
+    CallDef { id: CALLS_,  name: "calls",   args: "[command]",       about: "list every call, or explain one",         alias: "help" },
+    CallDef { id: CHECK,   name: "check",   args: "",                about: "verify the volume and its journal",       alias: "fsck" },
+    CallDef { id: CPU,     name: "cpu",     args: "",                about: "processor model, features and cores",     alias: "lscpu" },
+    CallDef { id: DEVICES, name: "devices", args: "",                about: "PCI devices and their drivers",           alias: "lspci" },
+    CallDef { id: DISK,    name: "disk",    args: "",                about: "volume usage and AuraFS details",         alias: "df" },
+    CallDef { id: DRIVES,  name: "drives",  args: "",                about: "every disk: SATA, NVMe, IDE, USB",        alias: "lsblk" },
+    CallDef { id: DROP,    name: "drop",    args: "<path>",          about: "delete a file or an empty folder",        alias: "rm" },
+    CallDef { id: DUP,     name: "dup",     args: "<from> <to>",     about: "duplicate a file",                        alias: "cp" },
+    CallDef { id: END,     name: "end",     args: "<pid>",           about: "stop a process you own",                  alias: "kill" },
+    CallDef { id: ENROL,   name: "enrol",   args: "<user> <pin>",    about: "create a new account (admin only)",       alias: "useradd" },
+    CallDef { id: GO,      name: "go",      args: "[folder]",        about: "change the current folder",               alias: "cd" },
+    CallDef { id: HERE,    name: "here",    args: "",                about: "print the current folder",                alias: "pwd" },
+    CallDef { id: INDEX,   name: "index",   args: "",                about: "rebuild the universal search index",      alias: "updatedb" },
+    CallDef { id: INFO,    name: "info",    args: "<path>",          about: "sphere, owner, size, extents, times",     alias: "stat" },
+    CallDef { id: LOCK,    name: "lock",    args: "",                about: "lock encrypted files (keys erased from memory)", alias: "" },
+    CallDef { id: LOG,     name: "log",     args: "",                about: "kernel boot log",                         alias: "dmesg" },
+    CallDef { id: LOOK,    name: "look",    args: "[folder]",        about: "list a folder (only what you may see)",   alias: "ls" },
+    CallDef { id: ME,      name: "me",      args: "",                about: "who you are signed in as",                alias: "whoami" },
+    CallDef { id: MEM,     name: "mem",     args: "",                about: "memory in use and available",             alias: "free" },
+    CallDef { id: MOVE,    name: "move",    args: "<from> <to>",     about: "move or rename",                          alias: "mv" },
+    CallDef { id: NEST,    name: "nest",    args: "<folder>",        about: "create a folder",                         alias: "mkdir" },
+    CallDef { id: NET,     name: "net",     args: "[ping|dns|udp|get|serve ...]", about: "network (smoltcp): lease, ping, DNS, UDP, HTTP GET, HTTP server for /public", alias: "ip" },
+    CallDef { id: NEW,     name: "new",     args: "<file>",          about: "create an empty file",                    alias: "touch" },
+    CallDef { id: OPEN,    name: "open",    args: "<app|path>",      about: "open an app, folder or document",         alias: "xdg-open" },
+    CallDef { id: PACK,    name: "pack",    args: "<file>",          about: "gzip-compress a file to <file>.gz",       alias: "gzip" },
+    CallDef { id: PEOPLE,  name: "people",  args: "",                about: "list accounts",                           alias: "users" },
+    CallDef { id: POWER,   name: "power",   args: "[off|sleep [s]|schedule|status]", about: "power off (S5), sleep with RTC wake (S3), daily sleep schedule", alias: "poweroff" },
+    CallDef { id: PROGS,   name: "progs",   args: "",                about: "programs installed in /bin",              alias: "" },
+    CallDef { id: PUT,     name: "put",     args: "<file> <text>",   about: "write text to a file (replaces it)",      alias: "" },
+    CallDef { id: RANDOM,  name: "random",  args: "[bytes]",         about: "random bytes from the kernel CSPRNG",     alias: "urandom" },
+    CallDef { id: READ,    name: "read",    args: "<file>",          about: "print a file",                            alias: "cat" },
+    CallDef { id: REPIN,   name: "repin",   args: "<old pin> <new pin>", about: "change your PIN (Argon2id; keys re-wrapped)", alias: "passwd" },
+    CallDef { id: RESTART, name: "restart", args: "",                about: "sync disks and reboot",                   alias: "reboot" },
+    CallDef { id: RUN,     name: "run",     args: "<program>",       about: "start a user-mode program from /bin",     alias: "exec" },
+    CallDef { id: SAY,     name: "say",     args: "<text>",          about: "print text",                              alias: "echo" },
+    CallDef { id: SEAL,    name: "seal",    args: "<path>",          about: "make private (owner only)",               alias: "" },
+    CallDef { id: SEEK,    name: "seek",    args: "<query>",         about: "universal search: your files + public",   alias: "find" },
+    CallDef { id: SHARE,   name: "share",   args: "<path>",          about: "make public (everyone may read)",         alias: "" },
+    CallDef { id: SHUT,    name: "shut",    args: "<app>",           about: "close an app window",                     alias: "xkill" },
+    CallDef { id: SUM,     name: "sum",     args: "<file>",          about: "SHA-256 digest of a file",                alias: "sha256sum" },
+    CallDef { id: SYNC,    name: "sync",    args: "",                about: "flush the volume to disk",                alias: "" },
+    CallDef { id: SYS,     name: "sys",     args: "",                about: "kernel, CPU, display and disk",           alias: "uname" },
+    CallDef { id: TASKS,   name: "tasks",   args: "",                about: "running processes",                       alias: "ps" },
+    CallDef { id: TIME,    name: "time",    args: "",                about: "local date and time",                     alias: "date" },
+    CallDef { id: TREE,    name: "tree",    args: "[folder]",        about: "folder tree",                             alias: "" },
+    CallDef { id: TRUST,   name: "trust",   args: "[program]",       about: "check Ed25519 program signatures",        alias: "codesign" },
+    CallDef { id: UNLOCK,  name: "unlock",  args: "<pin>",           about: "unlock your encrypted files (Argon2id)",  alias: "login" },
+    CallDef { id: UNPACK,  name: "unpack",  args: "<file.gz> [to]",  about: "expand a gzip file (CRC-32 checked)",     alias: "gunzip" },
+    CallDef { id: UP,      name: "up",      args: "",                about: "time since boot",                         alias: "uptime" },
+    CallDef { id: USB,     name: "usb",     args: "",                about: "USB controllers and attached devices",    alias: "lsusb" },
+    CallDef { id: VAULT,   name: "vault",   args: "",                about: "encryption at rest, keys and escrow",     alias: "fscrypt" },
+    CallDef { id: WINS,    name: "wins",    args: "",                about: "list open windows",                       alias: "wmctrl" },
+    CallDef { id: WIPE,    name: "wipe",    args: "",                about: "clear the terminal",                      alias: "clear" },
+];
+
+/// Sorted alias table: (alias, call number).
+pub const ALIASES: &[(&str, u8)] = &[
+    ("cat", READ), ("cd", GO), ("clear", WIPE), ("codesign", TRUST), ("cp", DUP), ("date", TIME), ("df", DISK), ("dmesg", LOG),
+    ("echo", SAY), ("exec", RUN), ("find", SEEK), ("free", MEM), ("fsck", CHECK), ("fscrypt", VAULT), ("gunzip", UNPACK), ("gzip", PACK),
+    ("help", CALLS_), ("ip", NET), ("kill", END), ("login", UNLOCK), ("ls", LOOK), ("lsblk", DRIVES), ("lscpu", CPU), ("lspci", DEVICES),
+    ("lsusb", USB), ("mkdir", NEST), ("mv", MOVE), ("passwd", REPIN), ("poweroff", POWER), ("ps", TASKS), ("pwd", HERE), ("reboot", RESTART),
+    ("rm", DROP), ("sha256sum", SUM), ("stat", INFO), ("su", BECOME), ("touch", NEW), ("uname", SYS), ("updatedb", INDEX), ("uptime", UP),
+    ("urandom", RANDOM), ("useradd", ENROL), ("users", PEOPLE), ("whoami", ME), ("wmctrl", WINS), ("xdg-open", OPEN), ("xkill", SHUT),
+];
+
+/// Resolves a typed command word to its call number.
+pub fn resolve(word: &str) -> Option<u8> {
+    if let Ok(i) = CALLS.binary_search_by(|c| c.name.cmp(word)) { return Some(CALLS[i].id); }
+    if let Ok(i) = ALIASES.binary_search_by(|a| a.0.cmp(word)) { return Some(ALIASES[i].1); }
+    // Hex call numbers are accepted directly, e.g. `0x10` == `look`.
+    let h = word.strip_prefix("0x")?;
+    let id = u8::from_str_radix(h, 16).ok()?;
+    def(id).map(|d| d.id)
+}
+
+pub fn def(id: u8) -> Option<&'static CallDef> { CALLS.iter().find(|c| c.id == id) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate std;
+    #[test]
+    fn tables_sorted_and_unique() {
+        for w in CALLS.windows(2) { assert!(w[0].name < w[1].name, "{} !< {}", w[0].name, w[1].name); }
+        for w in ALIASES.windows(2) { assert!(w[0].0 < w[1].0, "{} !< {}", w[0].0, w[1].0); }
+        let mut ids: std::vec::Vec<u8> = CALLS.iter().map(|c| c.id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), CALLS.len(), "duplicate call numbers");
+        for (a, id) in ALIASES { assert_eq!(def(*id).unwrap().alias, *a); assert!(CALLS.binary_search_by(|c| c.name.cmp(a)).is_err()); }
+        for c in CALLS { if !c.alias.is_empty() { assert_eq!(resolve(c.alias), Some(c.id)); } }
+    }
+    #[test]
+    fn resolve_words_aliases_and_numbers() {
+        assert_eq!(resolve("look"), Some(LOOK));
+        assert_eq!(resolve("ls"), Some(LOOK));
+        assert_eq!(resolve("0x10"), Some(LOOK));
+        assert_eq!(resolve("0x5f"), None);
+        assert_eq!(resolve("bogus"), None);
+    }
+}

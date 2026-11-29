@@ -1,0 +1,742 @@
+//! The Aurora desktop and window manager.
+//!
+//! Compositing model:
+//! * every window renders its body once into a private surface (re-rendered
+//!   only when its content changes) plus a cached shadow alpha map;
+//! * `under` = wallpaper + windows (z-order) + shelf + bar;
+//! * `back`  = `under` + Find panel (blurred backdrop cached) + pointer.
+//! Moving the pointer only restores and redraws the pixels under the sprite,
+//! so the kernel can present a tiny dirty rectangle.
+use crate::apps::{self, FilesState, NotesState, SettingsState, TermState, PROMPT};
+use crate::canvas::{sd_rrect, Canvas, Color};
+use crate::chrome::{self, BarInfo, FindView, ShelfItem, Sprite};
+use crate::provider::{Effect, Found, Provider};
+use crate::text::Fonts;
+use crate::theme::*;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use udsp::Kind;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key { Char(char), Backspace, Enter, Escape, Up, Down, Left, Right, Tab, PageUp, PageDown, ToggleFind }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event { Key(Key), Pointer { x: i32, y: i32 }, Button(bool) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum App { Terminal, Files, Notes, Settings }
+
+impl App {
+    pub fn name(&self) -> &'static str {
+        match self { App::Terminal => "Terminal", App::Files => "Files", App::Notes => "Notes", App::Settings => "Settings" }
+    }
+    pub fn from_name(s: &str) -> Option<App> {
+        [App::Terminal, App::Files, App::Notes, App::Settings].into_iter().find(|a| a.name().eq_ignore_ascii_case(s))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+impl Rect {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self { Self { x, y, w, h } }
+    pub fn contains(&self, x: f32, y: f32) -> bool { x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h }
+    pub fn snap(self) -> Self { let r = |v: f32| (v + 0.5) as i32 as f32; Self { x: r(self.x), y: r(self.y), w: r(self.w), h: r(self.h) } }
+}
+
+const SH_M: usize = 52; // shadow margin
+const SH_OFF: usize = 14; // shadow vertical offset
+
+pub struct Win {
+    pub app: App,
+    pub r: Rect,
+    pub restore: Option<Rect>,
+    pub min: bool,
+    body: Option<Canvas>,
+    mask: Vec<u8>,
+    shadow: Vec<u8>,
+    shadow_key: (usize, usize, bool),
+    dirty: bool,
+}
+
+impl Win {
+    fn new(app: App, r: Rect) -> Self {
+        Self { app, r, restore: None, min: false, body: None, mask: Vec::new(), shadow: Vec::new(), shadow_key: (0, 0, false), dirty: true }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Redraw { None, Cursor, Full }
+
+fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Two-layer soft shadow (ambient + contact) as an alpha map.
+fn shadow_map(w: usize, h: usize, focused: bool) -> Vec<u8> {
+    let (aw, ah) = (w + 2 * SH_M, h + 2 * SH_M + SH_OFF);
+    let mut out = vec![0u8; aw * ah];
+    let (fw, fh) = (w as f32, h as f32);
+    let big = if focused { 0.55 } else { 0.36 };
+    let r = WIN_R as usize;
+    for y in 0..ah {
+        for x in 0..aw {
+            if x >= SH_M + r && x < SH_M + w - r && y >= SH_M + r && y < SH_M + h - r { continue; }
+            let (px, py) = (x as f32 - SH_M as f32 + 0.5, y as f32 - SH_M as f32 + 0.5);
+            let d1 = sd_rrect(px, py, 0.0, SH_OFF as f32, fw, fh, WIN_R);
+            let t1 = 1.0 - smooth(-34.0 * 0.4, 34.0 * 1.5, d1);
+            let d2 = sd_rrect(px, py, 0.0, 2.0, fw, fh, WIN_R);
+            let t2 = 1.0 - smooth(-4.0 * 0.4, 4.0 * 1.5, d2);
+            let a = 1.0 - (1.0 - big * t1 * t1) * (1.0 - 0.25 * t2 * t2);
+            out[y * aw + x] = (a * 255.0) as u8;
+        }
+    }
+    out
+}
+
+fn corner_mask(w: usize, h: usize) -> Vec<u8> {
+    let mut m = vec![255u8; w * h];
+    let r = WIN_R as usize + 1;
+    for y in 0..h {
+        if y >= r && y + r < h { continue; }
+        for x in 0..w {
+            if x >= r && x + r < w { continue; }
+            let cov = (0.5 - sd_rrect(x as f32 + 0.5, y as f32 + 0.5, 0.0, 0.0, w as f32, h as f32, WIN_R)).clamp(0.0, 1.0);
+            m[y * w + x] = (cov * 255.0) as u8;
+        }
+    }
+    m
+}
+
+const EDGE: f32 = 6.0;
+const CORNER: f32 = 16.0;
+const MIN_W: f32 = 380.0;
+const MIN_H: f32 = 260.0;
+
+pub struct Desktop {
+    pub w: usize,
+    pub h: usize,
+    pub fonts: Fonts,
+    wall: Canvas,
+    under: Canvas,
+    pub back: Canvas,
+    pub wins: Vec<Win>,
+    pub accent: Color,
+    pub clock: String,
+    pub term: TermState,
+    pub files: FilesState,
+    pub notes: NotesState,
+    pub settings: SettingsState,
+    pub find_open: bool,
+    pub query: String,
+    pub sel: usize,
+    pub hits: Vec<Found>,
+    pub user: String,
+    pub admin: bool,
+    pub home: String,
+    pub cursor: (i32, i32),
+    sprite: Sprite,
+    saved: Vec<u32>,
+    saved_at: Option<(i32, i32)>,
+    drag: Option<(App, f32, f32)>,
+    /// (app, edges bitmask L=1 R=2 B=4, rect at press, press x, press y)
+    resize: Option<(App, u8, Rect, f32, f32)>,
+    button: bool,
+    under_dirty: bool,
+    backdrop: Option<(Vec<u32>, usize, usize, usize)>,
+    /// Human-readable events for the kernel's serial log.
+    pub trace: Vec<String>,
+}
+
+impl Desktop {
+    pub fn new(w: usize, h: usize, fonts: Fonts, p: &mut dyn Provider, boot_log: Vec<String>, clock: String) -> Self {
+        let wall = chrome::wallpaper(w, h);
+        let accent = chrome::accent_from(&wall);
+        let sprite = chrome::cursor_sprite(accent);
+        let saved = vec![0u32; sprite.w * sprite.h];
+        let home = p.home();
+        let mut d = Self {
+            w, h, fonts, under: Canvas::new(w, h, 0), back: Canvas::new(w, h, 0), wall, wins: Vec::new(), accent, clock,
+            term: TermState { lines: boot_log, input: String::new(), history: Vec::new(), hist_pos: 0, prompt: p.prompt(), scroll: 0 },
+            files: FilesState { path: home.clone(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new() },
+            notes: NotesState { path: String::new(), text: String::new(), note: String::new(), scroll: 0 },
+            settings: SettingsState { rows: Vec::new() },
+            find_open: false, query: String::new(), sel: 0, hits: Vec::new(),
+            user: p.user_name(), admin: p.is_admin(), home,
+            cursor: (w as i32 / 2, h as i32 / 2), sprite, saved, saved_at: None, drag: None, resize: None, button: false,
+            under_dirty: true, backdrop: None, trace: Vec::new(),
+        };
+        d.term.push(format!("{}Aura Shell ready. Type `calls` to list every command.", crate::provider::style::DIM));
+        let home = d.home.clone();
+        d.navigate(&home, p);
+        d.wins.push(Win::new(App::Terminal, Rect::new(40.0, 64.0, 600.0, 430.0)));
+        d.wins.push(Win::new(App::Files, Rect::new(470.0, 150.0, 770.0, 486.0)));
+        d
+    }
+
+    fn default_rect(&self, app: App) -> Rect {
+        match app {
+            App::Terminal => Rect::new(40.0, 64.0, 600.0, 430.0),
+            App::Files => Rect::new(470.0, 150.0, 770.0, 486.0),
+            App::Notes => Rect::new(330.0, 96.0, 560.0, 480.0),
+            App::Settings => Rect::new(420.0, 104.0, 520.0, 500.0),
+        }
+    }
+
+    /// Prints lines from outside the shell (process output) into Terminal.
+    pub fn print(&mut self, lines: &[String]) -> Redraw {
+        if lines.is_empty() { return Redraw::None; }
+        for l in lines { self.term.push(l.clone()); }
+        self.term.scroll = 0;
+        self.mark(App::Terminal);
+        Redraw::Full
+    }
+
+    /// Applies what a call made by the user-mode shell asked the desktop to do,
+    /// and refreshes the Terminal prompt (folder or user may have changed).
+    pub fn shell_effects(&mut self, effects: Vec<Effect>, p: &mut dyn Provider) -> Redraw {
+        let changed = !effects.is_empty() || self.term.prompt != p.prompt();
+        for e in effects { self.apply(e, p); }
+        self.term.prompt = p.prompt();
+        if !changed { return Redraw::None; }
+        self.mark(App::Terminal);
+        Redraw::Full
+    }
+
+    pub fn set_clock(&mut self, c: String) { self.clock = c; self.under_dirty = true; }
+
+    pub fn focused(&self) -> Option<App> { self.wins.iter().rev().find(|w| !w.min).map(|w| w.app) }
+
+    fn idx(&self, app: App) -> Option<usize> { self.wins.iter().position(|w| w.app == app) }
+
+    fn mark(&mut self, app: App) {
+        if let Some(i) = self.idx(app) { self.wins[i].dirty = true; }
+        self.under_dirty = true;
+    }
+
+    fn raise(&mut self, i: usize) {
+        let w = self.wins.remove(i);
+        self.trace.push(format!("wm: focus {}", w.app.name()));
+        self.wins.push(w);
+        self.under_dirty = true;
+    }
+
+    pub fn ensure_open(&mut self, app: App, p: &mut dyn Provider) {
+        if app == App::Settings { self.settings.rows = p.about(); self.mark(App::Settings); }
+        match self.idx(app) {
+            Some(i) => { self.wins[i].min = false; self.raise(i); }
+            None => {
+                let r = self.default_rect(app);
+                self.wins.push(Win::new(app, r));
+                self.trace.push(format!("wm: open {}", app.name()));
+            }
+        }
+        self.under_dirty = true;
+    }
+
+    pub fn close(&mut self, app: App) {
+        if let Some(i) = self.idx(app) {
+            self.wins.remove(i);
+            self.trace.push(format!("wm: close {}", app.name()));
+            self.under_dirty = true;
+        }
+    }
+
+    fn toggle_max(&mut self, i: usize) {
+        let full = Rect::new(BAR_INSET, BAR_INSET + BAR_H + 8.0, self.w as f32 - 2.0 * BAR_INSET,
+                             self.h as f32 - (BAR_INSET + BAR_H + 8.0) - SHELF_H - 24.0);
+        let w = &mut self.wins[i];
+        match w.restore.take() {
+            Some(r) => w.r = r,
+            None => { w.restore = Some(w.r); w.r = full; }
+        }
+        w.dirty = true;
+        let msg = format!("wm: {} {} {}x{}", if w.restore.is_some() { "maximise" } else { "restore" }, w.app.name(), w.r.w, w.r.h);
+        self.trace.push(msg);
+        self.under_dirty = true;
+    }
+
+    pub fn navigate(&mut self, path: &str, p: &mut dyn Provider) {
+        self.files.path = path.to_string();
+        match p.list(path) {
+            Ok(items) => { self.files.items = items; self.files.error = None; }
+            Err(e) => { self.files.items.clear(); self.files.error = Some(e); }
+        }
+        self.files.sel = None;
+        self.files.free = p.free_text();
+        self.files.note = p.sphere_note(path);
+        self.trace.push(format!("files: {} ({} items{})", path, self.files.items.len(),
+            if self.files.error.is_some() { ", denied" } else { "" }));
+        self.mark(App::Files);
+    }
+
+    pub fn open_file(&mut self, path: &str, p: &mut dyn Provider) {
+        self.notes.path = path.to_string();
+        self.notes.text = match p.read_text(path) { Ok(t) => t, Err(e) => format!("Cannot open this document: {}", e) };
+        self.notes.note = p.sphere_note(path);
+        self.notes.scroll = 0;
+        self.trace.push(format!("event: open {}", path));
+        self.mark(App::Notes);
+        self.ensure_open(App::Notes, p);
+    }
+
+    fn join(dir: &str, name: &str) -> String {
+        if dir == "/" { format!("/{}", name) } else { format!("{}/{}", dir, name) }
+    }
+
+    fn open_item(&mut self, i: usize, p: &mut dyn Provider) {
+        let Some(it) = self.files.items.get(i).cloned() else { return };
+        let path = Self::join(&self.files.path, &it.name);
+        if it.folder { self.navigate(&path, p); } else { self.open_file(&path, p); }
+    }
+
+    fn set_find(&mut self, open: bool, p: &mut dyn Provider) {
+        self.find_open = open;
+        self.query.clear();
+        self.sel = 0;
+        self.hits = p.search("", chrome::FIND_ROWS);
+        self.trace.push(format!("find: {}", if open { "open" } else { "closed" }));
+    }
+
+    fn refresh_hits(&mut self, p: &mut dyn Provider) {
+        self.hits = p.search(&self.query, chrome::FIND_ROWS);
+        self.sel = 0;
+    }
+
+    fn activate_find(&mut self, p: &mut dyn Provider) {
+        let Some(h) = self.hits.get(self.sel).cloned() else { return };
+        self.find_open = false;
+        match h.kind {
+            Kind::App => match App::from_name(&h.name) {
+                Some(a) => { self.trace.push(format!("event: open {}", h.path)); self.ensure_open(a, p) }
+                None => self.set_find(true, p),
+            },
+            Kind::Folder => { self.trace.push(format!("event: open {}", h.path)); self.navigate(&h.path, p); self.ensure_open(App::Files, p); }
+            Kind::Document => self.open_file(&h.path, p),
+            Kind::Setting => { self.trace.push(format!("event: open {}", h.path)); self.ensure_open(App::Settings, p) }
+        }
+        self.under_dirty = true;
+    }
+
+    fn apply(&mut self, e: Effect, p: &mut dyn Provider) {
+        match e {
+            Effect::OpenApp(n) => {
+                if n == "Find" { self.set_find(true, p); }
+                else if let Some(a) = App::from_name(&n) {
+                    if a == App::Notes && self.notes.path.is_empty() { let path = Self::join(&self.home, "notes.md"); self.open_file(&path, p); }
+                    else { self.ensure_open(a, p); }
+                }
+            }
+            Effect::OpenFolder(path) => { self.navigate(&path, p); self.ensure_open(App::Files, p); }
+            Effect::OpenFile(path) => self.open_file(&path, p),
+            Effect::Close(n) => { if let Some(a) = App::from_name(&n) { self.close(a); } else if n == "Find" { self.find_open = false; } }
+            Effect::Clear => self.term.lines.clear(),
+            Effect::Windows => {
+                let rows: Vec<String> = self.wins.iter().rev().enumerate().map(|(z, w)| format!("  {:<9} {:>4}x{:<4} at {:>4},{:<4} {}",
+                    w.app.name(), w.r.w as i32, w.r.h as i32, w.r.x as i32, w.r.y as i32,
+                    if w.min { "minimised" } else if z == 0 { "focused" } else { "" })).collect();
+                self.term.push(format!("{}{} windows (top first)", crate::provider::style::DIM, rows.len()));
+                for r in rows { self.term.push(r); }
+            }
+            Effect::UserChanged => {
+                self.user = p.user_name();
+                self.admin = p.is_admin();
+                self.home = p.home();
+                let home = self.home.clone();
+                self.navigate(&home, p);
+                self.notes = NotesState { path: String::new(), text: String::new(), note: String::new(), scroll: 0 };
+                self.close(App::Notes);
+                self.settings.rows = p.about();
+                for w in &mut self.wins { w.dirty = true; }
+                self.trace.push(format!("session: user {}", self.user));
+            }
+        }
+    }
+
+    fn run_command(&mut self, p: &mut dyn Provider) {
+        let line = core::mem::take(&mut self.term.input);
+        let shown = format!("{}{}{}", PROMPT, self.term.prompt, line);
+        self.term.push(shown);
+        if !line.trim().is_empty() && self.term.history.last() != Some(&line) { self.term.history.push(line.clone()); }
+        self.term.hist_pos = self.term.history.len();
+        let r = p.run(&line);
+        for l in r.lines { self.term.push(l); }
+        for e in r.effects { self.apply(e, p); }
+        self.term.prompt = p.prompt();
+        self.term.scroll = 0;
+        self.mark(App::Terminal);
+    }
+
+    fn complete(&mut self, p: &mut dyn Provider) {
+        if self.term.input.contains(' ') { return; }
+        let pre = self.term.input.clone();
+        let m = p.complete(&pre);
+        if m.len() == 1 { self.term.input = format!("{} ", m[0]); }
+        else if m.len() > 1 {
+            self.term.push(format!("{}{}{}", PROMPT, self.term.prompt, pre));
+            self.term.push(format!("{}{}", crate::provider::style::DIM, m.join("  ")));
+        }
+    }
+
+    // ------------------------------------------------------------ events
+
+    pub fn handle(&mut self, ev: Event, p: &mut dyn Provider) -> Redraw {
+        match ev {
+            Event::Pointer { x, y } => {
+                self.cursor = (x.clamp(0, self.w as i32 - 1), y.clamp(0, self.h as i32 - 1));
+                if let Some((app, edges, r0, px, py)) = self.resize {
+                    if let Some(i) = self.idx(app) {
+                        let (dx, dy) = (self.cursor.0 as f32 - px, self.cursor.1 as f32 - py);
+                        let mut r = r0;
+                        if edges & 2 != 0 { r.w = (r0.w + dx).clamp(MIN_W, self.w as f32 - r0.x); }
+                        if edges & 1 != 0 { let w = (r0.w - dx).clamp(MIN_W, r0.x + r0.w); r.x = r0.x + r0.w - w; r.w = w; }
+                        if edges & 4 != 0 { r.h = (r0.h + dy).clamp(MIN_H, self.h as f32 - r0.y); }
+                        let (r, cur) = (r.snap(), self.wins[i].r);
+                        if (r.x, r.y, r.w, r.h) != (cur.x, cur.y, cur.w, cur.h) {
+                            self.wins[i].r = r; self.wins[i].restore = None; self.wins[i].dirty = true; self.under_dirty = true; return Redraw::Full;
+                        }
+                    }
+                    return Redraw::Cursor;
+                }
+                if let Some((app, ox, oy)) = self.drag {
+                    if let Some(i) = self.idx(app) {
+                        let top = BAR_INSET + BAR_H + 4.0;
+                        let wr = &mut self.wins[i].r;
+                        let nx = (self.cursor.0 as f32 - ox).clamp(80.0 - wr.w, self.w as f32 - 80.0);
+                        let ny = (self.cursor.1 as f32 - oy).clamp(top, self.h as f32 - 60.0);
+                        if nx != wr.x || ny != wr.y { wr.x = nx; wr.y = ny; self.wins[i].restore = None; self.under_dirty = true; return Redraw::Full; }
+                    }
+                }
+                Redraw::Cursor
+            }
+            Event::Button(down) => {
+                if down == self.button { return Redraw::None; }
+                self.button = down;
+                if down { return self.press(p); }
+                if let Some((app, _, _, _, _)) = self.resize.take() {
+                    if let Some(i) = self.idx(app) {
+                        let r = self.wins[i].r;
+                        self.trace.push(format!("wm: resized {} to {}x{}", app.name(), r.w as i32, r.h as i32));
+                    }
+                }
+                if let Some((app, _, _)) = self.drag.take() {
+                    if let Some(i) = self.idx(app) {
+                        let r = self.wins[i].r;
+                        self.trace.push(format!("wm: moved {} to {},{}", app.name(), r.x as i32, r.y as i32));
+                    }
+                }
+                Redraw::None
+            }
+            Event::Key(k) => self.key(k, p),
+        }
+    }
+
+    fn press(&mut self, p: &mut dyn Provider) -> Redraw {
+        let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
+        let wf = self.w as f32;
+        let inside = |r: (f32, f32, f32, f32)| x >= r.0 && y >= r.1 && x < r.0 + r.2 && y < r.1 + r.3;
+        if self.find_open {
+            let fr = chrome::find_rect(wf, self.hits.len());
+            if inside(fr) {
+                for i in 0..self.hits.len() {
+                    let ry = chrome::find_row_y(wf, i);
+                    if y >= ry && y < ry + 48.0 { self.sel = i; self.activate_find(p); return Redraw::Full; }
+                }
+                return Redraw::None;
+            }
+            if !inside(chrome::bar_find_pill(wf)) { self.set_find(false, p); return Redraw::Full; }
+        }
+        // Bar.
+        if y < BAR_INSET + BAR_H + 2.0 {
+            if inside(chrome::bar_find_pill(wf)) { let o = !self.find_open; self.set_find(o, p); return Redraw::Full; }
+            if inside(chrome::bar_mark(wf)) { self.ensure_open(App::Settings, p); return Redraw::Full; }
+            return Redraw::None;
+        }
+        // Shelf.
+        let (sx, sy, sw, items) = chrome::shelf_layout(wf, self.h as f32);
+        if y >= sy && y < sy + SHELF_H && x >= sx && x < sx + sw {
+            for (it, cx) in items {
+                if (x - cx).abs() <= SHELF_ICON * 0.5 + 5.0 { self.shelf_click(it, p); return Redraw::Full; }
+            }
+            return Redraw::None;
+        }
+        // Windows, top-most first.
+        for i in (0..self.wins.len()).rev() {
+            if self.wins[i].min || !self.wins[i].r.contains(x, y) { continue; }
+            let top = self.wins.len() - 1;
+            if i != top { self.raise(i); }
+            let (app, r) = (self.wins[top].app, self.wins[top].r);
+            let (lx, ly) = (x - r.x, y - r.y);
+            // Resize grips: left/right/bottom edges and the bottom corners.
+            let mut edges = 0u8;
+            if lx < EDGE { edges |= 1; }
+            if lx >= r.w - EDGE { edges |= 2; }
+            if ly >= r.h - EDGE { edges |= 4; }
+            if ly >= r.h - CORNER && lx < CORNER { edges |= 1 | 4; }
+            if ly >= r.h - CORNER && lx >= r.w - CORNER { edges |= 2 | 4; }
+            if edges != 0 && ly >= TITLE_H {
+                self.resize = Some((app, edges, r, x, y));
+                self.trace.push(format!("wm: resize {}", app.name()));
+                return Redraw::Full;
+            }
+            if ly < TITLE_H {
+                let right = r.w - 8.0;
+                let hit = |cx: f32| (lx - cx).abs() <= 12.0 && (ly - TITLE_H * 0.5).abs() <= 12.0;
+                if hit(right - 16.0) { self.close(app); return Redraw::Full; }
+                if hit(right - 44.0) { self.toggle_max(top); return Redraw::Full; }
+                if hit(right - 72.0) { self.wins[top].min = true; self.trace.push(format!("wm: minimise {}", app.name())); self.under_dirty = true; return Redraw::Full; }
+                if app == App::Files && lx >= RAIL_W + 16.0 && lx < RAIL_W + 46.0 && self.files.path != "/" {
+                    let up = aurafs_parent(&self.files.path);
+                    self.navigate(&up, p);
+                    return Redraw::Full;
+                }
+                self.drag = Some((app, lx, ly));
+                self.trace.push(format!("wm: drag {}", app.name()));
+                return Redraw::Full;
+            }
+            if app == App::Files { self.files_click(lx, ly, r.w, p); }
+            return Redraw::Full;
+        }
+        Redraw::None
+    }
+
+    fn files_click(&mut self, lx: f32, ly: f32, w: f32, p: &mut dyn Provider) {
+        if lx < RAIL_W {
+            for (path, ry) in apps::rail_rows() {
+                if ly >= ry && ly < ry + 30.0 { let t = apps::expand(path, &self.home); self.navigate(&t, p); return; }
+            }
+            return;
+        }
+        for i in 0..self.files.items.len() {
+            let (tx, ty) = apps::tile_origin(i, w);
+            if lx >= tx + 4.0 && lx < tx + apps::TILE_W - 4.0 && ly >= ty && ly < ty + apps::TILE_H - 8.0 {
+                if self.files.sel == Some(i) { self.open_item(i, p); }
+                else { self.files.sel = Some(i); self.trace.push(format!("files: select {}", self.files.items[i].name)); self.mark(App::Files); }
+                return;
+            }
+        }
+        if self.files.sel.take().is_some() { self.mark(App::Files); }
+    }
+
+    fn shelf_click(&mut self, it: ShelfItem, p: &mut dyn Provider) {
+        self.trace.push(format!("shelf: {:?}", it));
+        match it {
+            ShelfItem::Files => self.ensure_open(App::Files, p),
+            ShelfItem::Terminal => self.ensure_open(App::Terminal, p),
+            ShelfItem::Find => { let o = !self.find_open; self.set_find(o, p); }
+            ShelfItem::Settings => self.ensure_open(App::Settings, p),
+            ShelfItem::Notes => {
+                if self.notes.path.is_empty() { let path = Self::join(&self.home, "notes.md"); self.open_file(&path, p); }
+                else { self.ensure_open(App::Notes, p); }
+            }
+            ShelfItem::Public => { self.navigate("/public", p); self.ensure_open(App::Files, p); }
+        }
+    }
+
+    fn key(&mut self, k: Key, p: &mut dyn Provider) -> Redraw {
+        if k == Key::ToggleFind { let o = !self.find_open; self.set_find(o, p); return Redraw::Full; }
+        if self.find_open {
+            match k {
+                Key::Escape => self.set_find(false, p),
+                Key::Char(c) => { if self.query.len() < 36 { self.query.push(c); self.refresh_hits(p); } }
+                Key::Backspace => { self.query.pop(); self.refresh_hits(p); }
+                Key::Up => self.sel = self.sel.saturating_sub(1),
+                Key::Down => { if self.sel + 1 < self.hits.len() { self.sel += 1; } }
+                Key::Enter => self.activate_find(p),
+                _ => return Redraw::None,
+            }
+            return Redraw::Full;
+        }
+        match self.focused() {
+            Some(App::Terminal) => {
+                let t = &mut self.term;
+                match k {
+                    Key::Char(c) => { if t.input.len() < 240 { t.input.push(c); } t.scroll = 0; }
+                    Key::Backspace => { t.input.pop(); }
+                    Key::Escape => t.input.clear(),
+                    Key::Enter => { self.run_command(p); return Redraw::Full; }
+                    Key::Up => { if t.hist_pos > 0 { t.hist_pos -= 1; t.input = t.history[t.hist_pos].clone(); } }
+                    Key::Down => {
+                        if t.hist_pos + 1 < t.history.len() { t.hist_pos += 1; t.input = t.history[t.hist_pos].clone(); }
+                        else { t.hist_pos = t.history.len(); t.input.clear(); }
+                    }
+                    Key::PageUp => t.scroll = (t.scroll + 10).min(t.lines.len()),
+                    Key::PageDown => t.scroll = t.scroll.saturating_sub(10),
+                    Key::Tab => self.complete(p),
+                    _ => return Redraw::None,
+                }
+                self.mark(App::Terminal);
+                Redraw::Full
+            }
+            Some(App::Files) => {
+                let n = self.files.items.len();
+                let cols = (((self.wins.last().map(|w| w.r.w).unwrap_or(770.0) - RAIL_W - 40.0) / apps::TILE_W) as usize).max(1);
+                let cur = self.files.sel;
+                let next = match (k, cur) {
+                    (Key::Right | Key::Down | Key::Left | Key::Up, None) if n > 0 => Some(0),
+                    (Key::Right, Some(i)) => Some((i + 1).min(n.saturating_sub(1))),
+                    (Key::Left, Some(i)) => Some(i.saturating_sub(1)),
+                    (Key::Down, Some(i)) => Some(if i + cols < n { i + cols } else { i }),
+                    (Key::Up, Some(i)) => Some(if i >= cols { i - cols } else { i }),
+                    (Key::Enter, Some(i)) => { self.open_item(i, p); return Redraw::Full; }
+                    (Key::Backspace, _) => { let up = aurafs_parent(&self.files.path); self.navigate(&up, p); return Redraw::Full; }
+                    _ => return Redraw::None,
+                };
+                self.files.sel = next;
+                self.mark(App::Files);
+                Redraw::Full
+            }
+            Some(App::Notes) => {
+                match k {
+                    Key::Down | Key::PageDown => self.notes.scroll += if k == Key::Down { 1 } else { 10 },
+                    Key::Up | Key::PageUp => self.notes.scroll = self.notes.scroll.saturating_sub(if k == Key::Up { 1 } else { 10 }),
+                    _ => return Redraw::None,
+                }
+                self.mark(App::Notes);
+                Redraw::Full
+            }
+            _ => Redraw::None,
+        }
+    }
+
+    // ------------------------------------------------------------ render
+
+    pub fn status(&self) -> String {
+        let wins: Vec<&str> = self.wins.iter().filter(|w| !w.min).map(|w| w.app.name()).collect();
+        format!("find={} query=\"{}\" sel={} focus={} wins={} user={} cursor={},{}",
+            self.find_open, self.query, self.sel, self.focused().map(|a| a.name()).unwrap_or("-"),
+            wins.join(","), self.user, self.cursor.0, self.cursor.1)
+    }
+
+    fn render_body(&mut self, i: usize) {
+        let Desktop { wins, fonts, term, files, notes, settings, user, admin, home, accent, .. } = self;
+        let win = &mut wins[i];
+        let (bw, bh) = (win.r.w as usize, win.r.h as usize);
+        if win.body.as_ref().map(|b| (b.w, b.h)) != Some((bw, bh)) {
+            win.body = Some(Canvas::new(bw, bh, 0));
+            win.mask = corner_mask(bw, bh);
+        }
+        let cv = win.body.as_mut().unwrap();
+        match win.app {
+            App::Terminal => apps::terminal(cv, fonts, term, user, *accent),
+            App::Files => apps::files(cv, fonts, files, user, *admin, home, *accent),
+            App::Notes => apps::notes(cv, fonts, notes, user, *accent),
+            App::Settings => apps::settings(cv, fonts, settings, *accent),
+        }
+        win.dirty = false;
+    }
+
+    fn compose_under(&mut self) {
+        self.under.blit_from(&self.wall);
+        let top = self.wins.iter().rposition(|w| !w.min);
+        for i in 0..self.wins.len() {
+            if self.wins[i].min { continue; }
+            if self.wins[i].dirty || self.wins[i].body.is_none() { self.render_body(i); }
+            let focused = Some(i) == top;
+            let win = &mut self.wins[i];
+            let (bw, bh) = (win.r.w as usize, win.r.h as usize);
+            if win.shadow_key != (bw, bh, focused) {
+                win.shadow = shadow_map(bw, bh, focused);
+                win.shadow_key = (bw, bh, focused);
+            }
+            let (x, y) = (win.r.x as i32, win.r.y as i32);
+            let r = WIN_R as usize;
+            self.under.shade(&win.shadow, bw + 2 * SH_M, x - SH_M as i32, y - SH_M as i32,
+                             (SH_M + r, SH_M + r, SH_M + bw - r, SH_M + bh - r));
+            self.under.blit_masked(win.body.as_ref().unwrap(), &win.mask, x, y);
+        }
+        let (wf, hf) = (self.w as f32, self.h as f32);
+        let running = |it: ShelfItem| -> bool {
+            let has = |a: App| self.wins.iter().any(|w| w.app == a);
+            match it {
+                ShelfItem::Files => has(App::Files),
+                ShelfItem::Terminal => has(App::Terminal),
+                ShelfItem::Find => self.find_open,
+                ShelfItem::Settings => has(App::Settings),
+                ShelfItem::Notes => has(App::Notes),
+                ShelfItem::Public => has(App::Files) && self.files.path.starts_with("/public"),
+            }
+        };
+        chrome::shelf(&mut self.under, &mut self.fonts, &running, self.accent, wf, hf);
+        let app = self.focused().map(|a| a.name()).unwrap_or("Aurora");
+        let initial = self.user.chars().next().map(|c| c.to_ascii_uppercase()).unwrap_or('?');
+        let info = BarInfo { app, clock: &self.clock, find_open: self.find_open, accent: self.accent, initial, admin: self.admin };
+        chrome::bar(&mut self.under, &mut self.fonts, &info, wf);
+        self.under_dirty = false;
+        self.backdrop = None;
+    }
+
+    /// Full frame into `back` (pointer included).
+    pub fn render(&mut self) -> &Canvas {
+        if self.under_dirty { self.compose_under(); }
+        self.back.blit_from(&self.under);
+        if self.find_open {
+            let wf = self.w as f32;
+            if self.backdrop.is_none() {
+                let (px, py, pw, ph) = chrome::find_rect(wf, chrome::FIND_ROWS);
+                let (x0, y0) = (px as usize, py as usize);
+                let (x1, y1) = ((px + pw) as usize + 1, (py + ph) as usize + 1);
+                let b = self.under.blur_region(x0, y0, x1, y1, 16);
+                self.backdrop = Some((b, x0, y0, x1.min(self.w) - x0));
+            }
+            let v = FindView { query: &self.query, sel: self.sel, hits: &self.hits, user: &self.user, admin: self.admin, accent: self.accent };
+            chrome::find_panel(&mut self.back, &mut self.fonts, &v, self.backdrop.as_ref().unwrap(), wf);
+        }
+        self.saved_at = None;
+        self.draw_cursor();
+        &self.back
+    }
+
+    fn sprite_origin(&self) -> (i32, i32) { (self.cursor.0 - self.sprite.hot.0, self.cursor.1 - self.sprite.hot.1) }
+
+    fn draw_cursor(&mut self) {
+        let (ox, oy) = self.sprite_origin();
+        let (sw, sh) = (self.sprite.w, self.sprite.h);
+        for y in 0..sh {
+            for x in 0..sw {
+                let (tx, ty) = (ox + x as i32, oy + y as i32);
+                if tx >= 0 && ty >= 0 && (tx as usize) < self.w && (ty as usize) < self.h {
+                    self.saved[y * sw + x] = self.back.px[ty as usize * self.w + tx as usize];
+                }
+            }
+        }
+        self.saved_at = Some((ox, oy));
+        self.back.draw_sprite(&self.sprite.px, &self.sprite.alpha, sw, ox, oy);
+    }
+
+    fn restore_cursor(&mut self) {
+        let Some((ox, oy)) = self.saved_at.take() else { return };
+        let (sw, sh) = (self.sprite.w, self.sprite.h);
+        for y in 0..sh {
+            for x in 0..sw {
+                let (tx, ty) = (ox + x as i32, oy + y as i32);
+                if tx >= 0 && ty >= 0 && (tx as usize) < self.w && (ty as usize) < self.h {
+                    self.back.px[ty as usize * self.w + tx as usize] = self.saved[y * sw + x];
+                }
+            }
+        }
+    }
+
+    /// Moves the pointer without recompositing. Returns the dirty rectangle
+    /// (x0, y0, x1, y1) that must be presented.
+    pub fn update_cursor(&mut self) -> (usize, usize, usize, usize) {
+        let old = self.saved_at;
+        self.restore_cursor();
+        self.draw_cursor();
+        let new = self.saved_at.unwrap();
+        let (sw, sh) = (self.sprite.w as i32, self.sprite.h as i32);
+        let (a, b) = (old.unwrap_or(new), new);
+        let x0 = a.0.min(b.0).max(0) as usize;
+        let y0 = a.1.min(b.1).max(0) as usize;
+        let x1 = ((a.0.max(b.0) + sw).max(0) as usize).min(self.w);
+        let y1 = ((a.1.max(b.1) + sh).max(0) as usize).min(self.h);
+        (x0, y0, x1, y1)
+    }
+}
+
+fn aurafs_parent(p: &str) -> String {
+    match p.rfind('/') { Some(0) | None => String::from("/"), Some(i) => p[..i].to_string() }
+}

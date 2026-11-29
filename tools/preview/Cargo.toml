@@ -1,0 +1,10 @@
+[package]
+name = "aurora-preview"
+version = "0.8.0"
+edition = "2021"
+
+[dependencies]
+aurora-gfx = { path = "../../gfx" }
+aurafs = { path = "../../aurafs" }
+aush = { path = "../../aush" }
+udsp = { path = "../../udsp" }

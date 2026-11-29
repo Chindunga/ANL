@@ -1,0 +1,64 @@
+[2J[001;001H[=3h[2J[001;001H[2J[001;001H[8;042;160t[2J[001;001H[2J[001;001H[8;056;240t[2J[001;001HBdsDxe: failed to load Boot0002 "UEFI QEMU NVMe Ctrl AURORA01 1" from PciRoot(0x0)/Pci(0x2,0x0)/NVMe(0x1,00-00-00-00-00-00-00-00): Not Found
+
+AuroraOS 0.4.0 "Equinox"
+[ ok ] UEFI GOP 1280x800 BGR
+[ ok ] Heap 128 MiB at 0x33b5c000
+[ ok ] Exited boot services, 888 MiB usable
+[ ok ] Serial COM1 115200 8N1
+[ ok ] GDT + TSS loaded (double-fault stack)
+[ ok ] Paging: own PML4, 512 GiB identity-mapped (2 MiB pages, device memory uncached)
+[ ok ] ACPI BOCHS rev 2: 2 CPU(s), 1 I/O APIC, tables DSDT FACP APIC HPET MCFG WAET BGRT
+[ ok ] IDT loaded, int3 handled (1)
+[ ok ] PIC remapped, PIT timer 100 Hz (10 ticks)
+[ ok ] PS/2 keyboard on IRQ1
+[ ok ] PS/2 mouse on IRQ12
+[ ok ] RTC 2026-11-29 10:07 (UTC+2)
+[ ok ] PCI: 9 functions on 1 buses
+[ ok ] NVMe 1.4: QEMU NVMe Ctrl "AURORA01" fw 10.2.1, 64 MiB (512 B LBAs)
+[ ok ] usb: xHCI 1.0: 8 ports, 16 slots, 32-byte contexts, 0 scratchpad pages
+[ ok ] usb: port 3 slot 1: 46f4:0001 QEMU QEMU USB HARDDRIVE - Mass storage (SCSI, bulk-only), SuperSpeed (5 Gb/s)
+[ ok ] usb: port 5 slot 2: 0627:0001 QEMU QEMU USB Keyboard - HID boot keyboard, high speed (480 Mb/s)
+[ ok ] usb: port 6 slot 3: 0627:0001 QEMU QEMU USB Mouse - HID boot mouse, high speed (480 Mb/s)
+[ ok ] e1000: MAC 52:54:00:12:34:56, link up
+[ ok ] AHCI 1.0 at 0x810a4000: 2 SATA disk(s)
+[ ok ]   sata0: QEMU HARDDISK "QM00001" 504 MiB
+[ ok ]   sata2: QEMU HARDDISK "QM00005" 32 MiB
+[ ok ] dhcp: DISCOVER sent
+[ ok ] dhcp: OFFER 10.0.2.15 from 10.0.2.2
+[ ok ] dhcp: ACK 10.0.2.15 mask 255.255.255.0 router 10.0.2.2 dns 10.0.2.3 lease 86400 s
+[ ok ] arp: router 10.0.2.2 is at 52:55:0a:00:02:02
+[ ok ] aurafs: mounted "Aurora Disk" v2 serial ccbba7e5, mount #2, journal 256 blocks
+[ ok ] Installed 5 user programs in /bin (ring 3, own address space each)
+[ ok ] AuraFS: 31420 of 32768 KiB free, 969 inodes free
+[ ok ] Aura Shell ready, session alice  -  type `calls` in Terminal
+[ ok ] Desktop ready  -  Super+Space opens Find
+[ ok ] First frame presented
+files: /home/alice (9 items)
+wm: focus Terminal
+[ ok ] usb: first keystroke received from the USB keyboard
+cmd: alice@aurora ~ $ read ~/hello.txt
+out: persisted across reboots
+cmd: alice@aurora ~ $ read /var/log/boot.log
+out: 2026-11-29 10:06 mount #1 AuroraOS 0.4.0 "Equinox"
+out: 2026-11-29 10:07 mount #2 AuroraOS 0.4.0 "Equinox"
+cmd: alice@aurora ~ $ check
+out: Aurora Disk  AuraFS v2 check
+out:   folders  25   files 29   blocks in use 337
+out:   journal  256 blocks, sequence 68, 0 replays on mount
+out:   session  9 transactions, 27 blocks journaled
+out: clean: no errors
+wm: focus Files
+wm: close Files
+wm: resize Terminal
+wm: resized Terminal to 726x550
+wm: minimise Terminal
+shelf: Terminal
+wm: focus Terminal
+cmd: alice@aurora ~ $ power
+out: power: only the admin can power off
+cmd: alice@aurora ~ $ become admin 0000
+out: signed in as admin
+files: /root (1 items)
+session: user admin
+cmd: admin@aurora ~ $ power
+[ ok ] power off requested (ACPI S5)

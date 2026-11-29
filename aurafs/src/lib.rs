@@ -1,0 +1,1412 @@
+//! AuraFS — the native file system of AuroraOS.
+//!
+//! On-disk format (little endian, 4 KiB blocks):
+//!
+//! ```text
+//! block 0            superblock  (magic "AURAFS\0\x01", geometry, counters, CRC-32)
+//! block 1..          allocation bitmap (1 bit per block)
+//! block b..          inode table (128-byte inodes, 32 per block, each CRC-32 protected)
+//! block j..          journal (v2): header block + up to 504 staged blocks
+//! block d..          data blocks (file contents and directory records)
+//! ```
+//!
+//! What makes it Aurora's own:
+//! * **Spheres instead of rwx bits.** Every inode carries an access sphere:
+//!   `Private` (owner only), `Public` (every user may read; the owner edits),
+//!   or `System` (read-only for users, writable by the admin). Isolation is
+//!   enforced *inside* the file system: listings silently omit what a user
+//!   may not see, and path walks stop at private directories of other users.
+//! * **Extent-based files.** Six direct extents in the inode plus one
+//!   overflow block of 511 extents; the allocator prefers contiguous runs.
+//! * **Checksummed metadata.** The superblock and every inode are CRC-32
+//!   protected and verified on load.
+//! * **Hashed directory records.** Each entry stores an FNV-1a name hash, so
+//!   lookups compare one integer before touching the name.
+//! * **Write-ahead journal (v2).** Every operation is staged in memory and
+//!   committed as one transaction: blocks go to the journal, a CRC-sealed
+//!   header marks it committed, then blocks are written home. A power cut at
+//!   any point leaves either the old or the new state after replay.
+//! * **Search-native.** [`AuraFs::walk`] streams exactly the entries a user
+//!   may see, which is what feeds the Universal Directory Search Protocol.
+#![no_std]
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
+pub const BLOCK: usize = 4096;
+pub const MAGIC: [u8; 8] = *b"AURAFS\0\x01";
+pub const VERSION: u32 = 2;
+pub const JOURNAL_MAGIC: [u8; 8] = *b"AURAJNL1";
+/// Max blocks in one journal transaction (header holds 504 targets).
+pub const JOURNAL_TX_MAX: usize = 504;
+pub const INODE_SIZE: usize = 128;
+pub const INODES_PER_BLOCK: usize = BLOCK / INODE_SIZE;
+pub const DIRECT: usize = 6;
+pub const OVERFLOW_MAX: usize = (BLOCK - 4) / 8;
+pub const ROOT: u32 = 1;
+pub const ADMIN_UID: u32 = 0;
+/// Owner of kernel-held secrets such as the accounts file: never encrypted
+/// with a user key (the kernel must read it before anyone signs in).
+pub const SYSTEM_UID: u32 = 0xFFFF_FFF0;
+pub const NAME_MAX: usize = 255;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsError {
+    Io, BadMagic, Corrupt, NotFound, Exists, NotDir, IsDir, NotEmpty, NoSpace, Denied, InvalidName, TooLarge, Busy, Locked,
+}
+
+impl FsError {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FsError::Io => "device error",
+            FsError::BadMagic => "not an AuraFS volume",
+            FsError::Corrupt => "checksum mismatch (corrupt metadata)",
+            FsError::NotFound => "no such file or folder",
+            FsError::Exists => "already exists",
+            FsError::NotDir => "not a folder",
+            FsError::IsDir => "is a folder",
+            FsError::NotEmpty => "folder is not empty",
+            FsError::NoSpace => "volume is full",
+            FsError::Denied => "access denied by sphere",
+            FsError::InvalidName => "invalid name",
+            FsError::TooLarge => "file too large",
+            FsError::Busy => "cannot move a folder into itself",
+            FsError::Locked => "encrypted and locked: its owner must sign in (or unlock) first",
+        }
+    }
+}
+
+pub type Result<T> = core::result::Result<T, FsError>;
+
+/// Anything that stores 4 KiB blocks: RAM, an ATA disk, a virtio disk...
+pub trait BlockDevice {
+    fn block_count(&self) -> u64;
+    fn read_block(&mut self, n: u64, buf: &mut [u8]) -> Result<()>;
+    fn write_block(&mut self, n: u64, buf: &[u8]) -> Result<()>;
+    fn flush(&mut self) -> Result<()> { Ok(()) }
+}
+
+/// In-memory block device (tests, host tools, previews).
+pub struct RamDisk { pub data: Vec<u8> }
+
+impl RamDisk {
+    pub fn new(blocks: usize) -> Self { Self { data: vec![0; blocks * BLOCK] } }
+    pub fn from_bytes(data: Vec<u8>) -> Self { Self { data } }
+    pub fn into_bytes(self) -> Vec<u8> { self.data }
+}
+
+impl BlockDevice for RamDisk {
+    fn block_count(&self) -> u64 { (self.data.len() / BLOCK) as u64 }
+    fn read_block(&mut self, n: u64, buf: &mut [u8]) -> Result<()> {
+        let o = n as usize * BLOCK;
+        if o + BLOCK > self.data.len() { return Err(FsError::Io); }
+        buf[..BLOCK].copy_from_slice(&self.data[o..o + BLOCK]);
+        Ok(())
+    }
+    fn write_block(&mut self, n: u64, buf: &[u8]) -> Result<()> {
+        let o = n as usize * BLOCK;
+        if o + BLOCK > self.data.len() { return Err(FsError::Io); }
+        self.data[o..o + BLOCK].copy_from_slice(&buf[..BLOCK]);
+        Ok(())
+    }
+}
+
+// ------------------------------------------------------------------ helpers
+
+const fn crc_table() -> [u32; 256] {
+    let mut t = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 { c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 }; k += 1; }
+        t[i] = c;
+        i += 1;
+    }
+    t
+}
+static CRC: [u32; 256] = crc_table();
+
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut c = 0xFFFF_FFFFu32;
+    for &b in data { c = CRC[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8); }
+    !c
+}
+
+/// Streaming CRC-32 (same polynomial as [`crc32`]).
+pub struct Crc(u32);
+impl Crc {
+    pub fn new() -> Self { Crc(0xFFFF_FFFF) }
+    pub fn update(&mut self, data: &[u8]) { for &b in data { self.0 = CRC[((self.0 ^ b as u32) & 0xFF) as usize] ^ (self.0 >> 8); } }
+    pub fn finish(&self) -> u32 { !self.0 }
+}
+
+/// FNV-1a, used for directory record hashes.
+pub fn name_hash(s: &str) -> u32 {
+    let mut h = 0x811C_9DC5u32;
+    for b in s.bytes() { h ^= b as u32; h = h.wrapping_mul(0x0100_0193); }
+    h
+}
+
+fn rd16(b: &[u8], o: usize) -> u16 { u16::from_le_bytes([b[o], b[o + 1]]) }
+fn rd32(b: &[u8], o: usize) -> u32 { u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) }
+fn rd64(b: &[u8], o: usize) -> u64 { (rd32(b, o) as u64) | ((rd32(b, o + 4) as u64) << 32) }
+fn wr16(b: &mut [u8], o: usize, v: u16) { b[o..o + 2].copy_from_slice(&v.to_le_bytes()); }
+fn wr32(b: &mut [u8], o: usize, v: u32) { b[o..o + 4].copy_from_slice(&v.to_le_bytes()); }
+fn wr64(b: &mut [u8], o: usize, v: u64) { b[o..o + 8].copy_from_slice(&v.to_le_bytes()); }
+
+// ------------------------------------------------------------------ types
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NodeKind { Free = 0, File = 1, Dir = 2, App = 3 }
+
+impl NodeKind {
+    fn from(v: u8) -> Self { match v { 1 => Self::File, 2 => Self::Dir, 3 => Self::App, _ => Self::Free } }
+}
+
+/// Access sphere: Aurora's replacement for permission bits.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sphere { Private = 0, Public = 1, System = 2 }
+
+impl Sphere {
+    fn from(v: u8) -> Self { match v { 1 => Self::Public, 2 => Self::System, _ => Self::Private } }
+    pub fn as_str(&self) -> &'static str {
+        match self { Sphere::Private => "private", Sphere::Public => "public", Sphere::System => "system" }
+    }
+}
+
+/// Who is asking. Exactly one account (uid 0) is the admin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cred { pub uid: u32, pub admin: bool }
+
+impl Cred {
+    pub const KERNEL: Cred = Cred { uid: ADMIN_UID, admin: true };
+    pub fn user(uid: u32) -> Self { Self { uid, admin: uid == ADMIN_UID } }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Extent { pub start: u32, pub len: u32 }
+
+#[derive(Clone, Debug)]
+pub struct Inode {
+    pub kind: NodeKind,
+    pub sphere: Sphere,
+    pub flags: u16,
+    pub owner: u32,
+    pub size: u64,
+    pub ctime: u64,
+    pub mtime: u64,
+    pub parent: u32,
+    pub extents: Vec<Extent>,
+    pub overflow: u32,
+}
+
+impl Inode {
+    fn blank(kind: NodeKind, sphere: Sphere, owner: u32, parent: u32, now: u64) -> Self {
+        Self { kind, sphere, flags: 0, owner, size: 0, ctime: now, mtime: now, parent, extents: Vec::new(), overflow: 0 }
+    }
+    pub fn blocks(&self) -> u64 { self.extents.iter().map(|e| e.len as u64).sum::<u64>() + (self.overflow != 0) as u64 }
+}
+
+#[derive(Clone, Debug)]
+pub struct DirEntry { pub ino: u32, pub kind: NodeKind, pub name: String }
+
+/// One row of a listing, already filtered for the caller.
+#[derive(Clone, Debug)]
+pub struct Listing {
+    pub name: String,
+    pub ino: u32,
+    pub kind: NodeKind,
+    pub sphere: Sphere,
+    pub owner: u32,
+    pub size: u64,
+    pub mtime: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Stat {
+    pub ino: u32,
+    pub kind: NodeKind,
+    pub sphere: Sphere,
+    pub owner: u32,
+    pub size: u64,
+    pub blocks: u64,
+    pub extents: usize,
+    pub ctime: u64,
+    pub mtime: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Usage { pub blocks: u64, pub free_blocks: u64, pub inodes: u32, pub free_inodes: u32 }
+
+#[derive(Clone, Debug)]
+struct Super {
+    total: u64,
+    inode_count: u32,
+    bitmap_start: u32,
+    bitmap_blocks: u32,
+    itable_start: u32,
+    itable_blocks: u32,
+    data_start: u32,
+    root: u32,
+    free_blocks: u32,
+    free_inodes: u32,
+    mounts: u32,
+    created: u64,
+    label: [u8; 32],
+    serial: u64,
+    state: u32,
+    journal_start: u32,
+    journal_blocks: u32,
+    journal_seq: u64,
+    replays: u32,
+    version: u32,
+}
+
+impl Super {
+    fn encode(&self) -> Vec<u8> {
+        let mut b = vec![0u8; BLOCK];
+        b[0..8].copy_from_slice(&MAGIC);
+        wr32(&mut b, 8, self.version);
+        wr32(&mut b, 12, BLOCK as u32);
+        wr64(&mut b, 16, self.total);
+        wr32(&mut b, 24, self.inode_count);
+        wr32(&mut b, 28, self.bitmap_start);
+        wr32(&mut b, 32, self.bitmap_blocks);
+        wr32(&mut b, 36, self.itable_start);
+        wr32(&mut b, 40, self.itable_blocks);
+        wr32(&mut b, 44, self.data_start);
+        wr32(&mut b, 48, self.root);
+        wr32(&mut b, 52, self.free_blocks);
+        wr32(&mut b, 56, self.free_inodes);
+        wr32(&mut b, 60, self.mounts);
+        wr64(&mut b, 64, self.created);
+        b[72..104].copy_from_slice(&self.label);
+        wr64(&mut b, 104, self.serial);
+        wr32(&mut b, 112, self.state);
+        wr32(&mut b, 116, self.journal_start);
+        wr32(&mut b, 120, self.journal_blocks);
+        wr64(&mut b, 124, self.journal_seq);
+        wr32(&mut b, 132, self.replays);
+        let c = crc32(&b[..508]);
+        wr32(&mut b, 508, c);
+        b
+    }
+    fn decode(b: &[u8]) -> Result<Self> {
+        if b[0..8] != MAGIC { return Err(FsError::BadMagic); }
+        if rd32(b, 508) != crc32(&b[..508]) { return Err(FsError::Corrupt); }
+        let version = rd32(b, 8);
+        if !(version == 1 || version == 2) || rd32(b, 12) != BLOCK as u32 { return Err(FsError::BadMagic); }
+        let v2 = version == 2;
+        let mut label = [0u8; 32];
+        label.copy_from_slice(&b[72..104]);
+        Ok(Self {
+            total: rd64(b, 16), inode_count: rd32(b, 24), bitmap_start: rd32(b, 28), bitmap_blocks: rd32(b, 32),
+            itable_start: rd32(b, 36), itable_blocks: rd32(b, 40), data_start: rd32(b, 44), root: rd32(b, 48),
+            free_blocks: rd32(b, 52), free_inodes: rd32(b, 56), mounts: rd32(b, 60), created: rd64(b, 64),
+            label, serial: rd64(b, 104), state: rd32(b, 112),
+            journal_start: if v2 { rd32(b, 116) } else { 0 }, journal_blocks: if v2 { rd32(b, 120) } else { 0 },
+            journal_seq: if v2 { rd64(b, 124) } else { 0 }, replays: if v2 { rd32(b, 132) } else { 0 }, version,
+        })
+    }
+}
+
+/// Replays a committed journal transaction. Returns true if one was applied.
+fn replay<D: BlockDevice>(dev: &mut D, js: u64) -> Result<bool> {
+    let mut h = vec![0u8; BLOCK];
+    dev.read_block(js, &mut h)?;
+    if h[0..8] != JOURNAL_MAGIC || rd32(&h, 4092) != crc32(&h[..4092]) || rd32(&h, 20) != 1 { return Ok(false); }
+    let count = rd32(&h, 16) as usize;
+    if count > JOURNAL_TX_MAX { return Ok(false); }
+    let mut blocks = Vec::with_capacity(count);
+    let mut crc = Crc::new();
+    for i in 0..count {
+        let mut d = vec![0u8; BLOCK];
+        dev.read_block(js + 1 + i as u64, &mut d)?;
+        crc.update(&d);
+        blocks.push(d);
+    }
+    if crc.finish() != rd32(&h, 24) { return Ok(false); } // torn journal write: old state stands
+    for (i, d) in blocks.iter().enumerate() { dev.write_block(rd64(&h, 32 + i * 8), d)?; }
+    dev.flush()?;
+    wr32(&mut h, 20, 0);
+    let c = crc32(&h[..4092]);
+    wr32(&mut h, 4092, c);
+    dev.write_block(js, &h)?;
+    dev.flush()?;
+    Ok(true)
+}
+
+/// True if a block looks like an AuraFS superblock.
+pub fn probe(block0: &[u8]) -> bool { block0.len() >= 8 && block0[0..8] == MAGIC }
+
+// ------------------------------------------------------------------ paths
+
+/// Joins `path` onto `cwd` and resolves `.` and `..`. Always absolute.
+/// Size of the plaintext (encrypted files carry a nonce and a tag).
+fn plain_size(n: &Inode) -> u64 { if n.flags & F_ENCRYPTED != 0 { n.size.saturating_sub(aurora_crypto::aead::OVERHEAD as u64) } else { n.size } }
+
+pub fn normalize(cwd: &str, path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let full: String = if path.starts_with('/') { path.to_string() } else {
+        let mut s = cwd.to_string(); s.push('/'); s.push_str(path); s
+    };
+    for p in full.split('/') {
+        match p {
+            "" | "." => {}
+            ".." => { parts.pop(); }
+            x => parts.push(x),
+        }
+    }
+    if parts.is_empty() { return String::from("/"); }
+    let mut out = String::new();
+    for p in parts { out.push('/'); out.push_str(p); }
+    out
+}
+
+/// Splits an absolute path into (parent, name).
+pub fn split(path: &str) -> (String, String) {
+    let p = normalize("/", path);
+    match p.rfind('/') {
+        Some(0) => (String::from("/"), p[1..].to_string()),
+        Some(i) => (p[..i].to_string(), p[i + 1..].to_string()),
+        None => (String::from("/"), p),
+    }
+}
+
+fn valid_name(n: &str) -> bool {
+    !n.is_empty() && n.len() <= NAME_MAX && n != "." && n != ".." && !n.contains('/') && !n.contains('\0')
+}
+
+// ------------------------------------------------------------------ volume
+
+pub struct AuraFs<D: BlockDevice> {
+    dev: D,
+    sb: Super,
+    bitmap: Vec<u8>,
+    bitmap_dirty: Vec<bool>,
+    itable: Vec<u8>,
+    ovf: BTreeMap<u32, Vec<Extent>>,
+    clock: u64,
+    /// Blocks written by the current operation, not yet on disk.
+    pending: BTreeMap<u64, Vec<u8>>,
+    stats: JournalStats,
+    /// Unlocked file keys, by owner uid (cleared on sign-out).
+    keys: BTreeMap<u32, [u8; 32]>,
+    /// Owners whose Private files must be stored encrypted.
+    sealed: alloc::collections::BTreeSet<u32>,
+}
+
+/// Inode flag: the content is `XChaCha20-Poly1305(owner key, aad = ino, owner)`.
+pub const F_ENCRYPTED: u16 = 1;
+
+/// Encryption-at-rest summary for `disk` / `vault`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CryptoStats { pub encrypted: u32, pub private_plain: u32, pub unlocked: usize, pub owners: usize }
+
+/// Journal counters since mount.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct JournalStats { pub transactions: u64, pub blocks: u64, pub unjournaled: u64, pub replayed: u32 }
+
+/// Result of [`AuraFs::check`].
+#[derive(Clone, Debug, Default)]
+pub struct CheckReport { pub dirs: u32, pub files: u32, pub blocks_used: u64, pub errors: Vec<String> }
+
+impl<D: BlockDevice> AuraFs<D> {
+    /// Writes a fresh, empty AuraFS volume onto `dev`.
+    pub fn format(mut dev: D, label: &str, now: u64, serial: u64) -> Result<Self> {
+        let total = dev.block_count();
+        if total < 64 { return Err(FsError::NoSpace); }
+        let inode_count = (((total / 8).clamp(256, 65_536) as u32) + 31) / 32 * 32;
+        let bitmap_blocks = ((total as usize + BLOCK * 8 - 1) / (BLOCK * 8)) as u32;
+        let itable_blocks = inode_count / INODES_PER_BLOCK as u32;
+        let bitmap_start = 1;
+        let itable_start = bitmap_start + bitmap_blocks;
+        let journal_start = itable_start + itable_blocks;
+        let journal_blocks = ((total / 32).clamp(16, JOURNAL_TX_MAX as u64 + 1)) as u32;
+        let data_start = journal_start + journal_blocks;
+        let mut lb = [0u8; 32];
+        for (i, b) in label.bytes().take(32).enumerate() { lb[i] = b; }
+        let sb = Super {
+            total, inode_count, bitmap_start, bitmap_blocks, itable_start, itable_blocks, data_start, root: ROOT,
+            free_blocks: 0, free_inodes: 0, mounts: 1, created: now, label: lb, serial, state: 1,
+            journal_start, journal_blocks, journal_seq: 0, replays: 0, version: VERSION,
+        };
+        let zero = vec![0u8; BLOCK];
+        for b in 0..data_start as u64 { dev.write_block(b, &zero)?; }
+        let mut fs = Self {
+            dev, bitmap: vec![0u8; bitmap_blocks as usize * BLOCK], bitmap_dirty: vec![true; bitmap_blocks as usize],
+            itable: vec![0u8; itable_blocks as usize * BLOCK], ovf: BTreeMap::new(), sb, clock: now,
+            pending: BTreeMap::new(), stats: JournalStats::default(), keys: BTreeMap::new(), sealed: Default::default(),
+        };
+        for b in 0..data_start { fs.set_bit(b, true); }
+        // Blocks past the end of the device are never allocatable.
+        for b in total as u32..(bitmap_blocks * BLOCK as u32 * 8) { fs.set_bit(b, true); }
+        let root = Inode::blank(NodeKind::Dir, Sphere::System, ADMIN_UID, ROOT, now);
+        fs.put_inode(ROOT, &root)?;
+        fs.commit()?;
+        Ok(fs)
+    }
+
+    /// Mounts an existing volume, verifying checksums.
+    pub fn mount(mut dev: D, now: u64) -> Result<Self> {
+        let mut b = vec![0u8; BLOCK];
+        dev.read_block(0, &mut b)?;
+        let first = Super::decode(&b)?;
+        let replayed = if first.journal_blocks > 0 { replay(&mut dev, first.journal_start as u64)? } else { false };
+        if replayed { dev.read_block(0, &mut b)?; }
+        let mut sb = Super::decode(&b)?;
+        if replayed { sb.replays += 1; }
+        let mut bitmap = vec![0u8; sb.bitmap_blocks as usize * BLOCK];
+        for i in 0..sb.bitmap_blocks as usize {
+            dev.read_block(sb.bitmap_start as u64 + i as u64, &mut bitmap[i * BLOCK..(i + 1) * BLOCK])?;
+        }
+        let mut itable = vec![0u8; sb.itable_blocks as usize * BLOCK];
+        for i in 0..sb.itable_blocks as usize {
+            dev.read_block(sb.itable_start as u64 + i as u64, &mut itable[i * BLOCK..(i + 1) * BLOCK])?;
+        }
+        sb.mounts += 1;
+        let n = sb.bitmap_blocks as usize;
+        let mut fs = Self { dev, sb, bitmap, bitmap_dirty: vec![false; n], itable, ovf: BTreeMap::new(), clock: now,
+                            pending: BTreeMap::new(), stats: JournalStats { replayed: replayed as u32, ..Default::default() },
+                            keys: BTreeMap::new(), sealed: Default::default() };
+        fs.load_overflow()?;
+        fs.inode(ROOT)?; // root must verify
+        fs.commit()?;
+        Ok(fs)
+    }
+
+    pub fn into_device(self) -> D { self.dev }
+    pub fn device(&mut self) -> &mut D { &mut self.dev }
+    pub fn set_clock(&mut self, now: u64) { self.clock = now; }
+    pub fn mounts(&self) -> u32 { self.sb.mounts }
+    pub fn created(&self) -> u64 { self.sb.created }
+    pub fn serial(&self) -> u64 { self.sb.serial }
+    pub fn label(&self) -> String {
+        let n = self.sb.label.iter().position(|&b| b == 0).unwrap_or(32);
+        String::from_utf8_lossy(&self.sb.label[..n]).into_owned()
+    }
+    pub fn usage(&self) -> Usage {
+        Usage { blocks: self.sb.total, free_blocks: self.count_free_blocks() as u64, inodes: self.sb.inode_count, free_inodes: self.count_free_inodes() }
+    }
+
+    // ---- bitmap
+    fn bit(&self, b: u32) -> bool { self.bitmap[b as usize / 8] & (1 << (b % 8)) != 0 }
+    fn set_bit(&mut self, b: u32, v: bool) {
+        let i = b as usize / 8;
+        if v { self.bitmap[i] |= 1 << (b % 8); } else { self.bitmap[i] &= !(1 << (b % 8)); }
+        self.bitmap_dirty[i / BLOCK] = true;
+    }
+    fn count_free_blocks(&self) -> u32 {
+        (self.sb.data_start..self.sb.total as u32).filter(|&b| !self.bit(b)).count() as u32
+    }
+    fn count_free_inodes(&self) -> u32 {
+        (2..self.sb.inode_count).filter(|&i| self.itable[i as usize * INODE_SIZE] == 0).count() as u32
+    }
+
+    /// Allocates `n` blocks, preferring the longest contiguous runs.
+    fn alloc_blocks(&mut self, n: u32) -> Result<Vec<Extent>> {
+        if n == 0 { return Ok(Vec::new()); }
+        let mut runs: Vec<Extent> = Vec::new();
+        let mut b = self.sb.data_start;
+        let end = self.sb.total as u32;
+        while b < end {
+            if self.bit(b) { b += 1; continue; }
+            let s = b;
+            while b < end && !self.bit(b) { b += 1; }
+            runs.push(Extent { start: s, len: b - s });
+        }
+        if runs.iter().map(|r| r.len as u64).sum::<u64>() < n as u64 { return Err(FsError::NoSpace); }
+        // A single run that fits wins (best fit); otherwise take largest first.
+        let mut out = Vec::new();
+        if let Some(r) = runs.iter().filter(|r| r.len >= n).min_by_key(|r| r.len) {
+            out.push(Extent { start: r.start, len: n });
+        } else {
+            runs.sort_by(|a, b| b.len.cmp(&a.len));
+            let mut left = n;
+            for r in runs {
+                if left == 0 { break; }
+                let take = r.len.min(left);
+                out.push(Extent { start: r.start, len: take });
+                left -= take;
+            }
+        }
+        for e in &out { for b in e.start..e.start + e.len { self.set_bit(b, true); } }
+        Ok(out)
+    }
+
+    fn free_extents(&mut self, ex: &[Extent]) {
+        for e in ex { for b in e.start..e.start + e.len { self.set_bit(b, false); } }
+    }
+
+    /// Persists dirty bitmap blocks and the superblock.
+    pub fn commit(&mut self) -> Result<()> {
+        for i in 0..self.bitmap_dirty.len() {
+            if self.bitmap_dirty[i] {
+                let blk = self.sb.bitmap_start as u64 + i as u64;
+                let data = self.bitmap[i * BLOCK..(i + 1) * BLOCK].to_vec();
+                self.stage(blk, data);
+                self.bitmap_dirty[i] = false;
+            }
+        }
+        self.sb.free_blocks = self.count_free_blocks();
+        self.sb.free_inodes = self.count_free_inodes();
+        self.sb.journal_seq += 1;
+        let b = self.sb.encode();
+        self.stage(0, b);
+        self.apply()
+    }
+
+    fn stage(&mut self, blk: u64, data: Vec<u8>) { self.pending.insert(blk, data); }
+
+    fn fetch(&mut self, blk: u64, buf: &mut [u8]) -> Result<()> {
+        if let Some(d) = self.pending.get(&blk) { buf[..BLOCK].copy_from_slice(d); return Ok(()); }
+        self.dev.read_block(blk, buf)
+    }
+
+    /// Writes the staged transaction: journal, seal, home locations, clear.
+    fn apply(&mut self) -> Result<()> {
+        if self.pending.is_empty() { return Ok(()); }
+        let tx = core::mem::take(&mut self.pending);
+        let cap = (self.sb.journal_blocks as usize).saturating_sub(1).min(JOURNAL_TX_MAX);
+        if cap == 0 || tx.len() > cap {
+            // v1 volume or an oversized transaction: write in place.
+            self.stats.unjournaled += 1;
+            for (b, d) in &tx { self.dev.write_block(*b, d)?; }
+            return self.dev.flush();
+        }
+        let js = self.sb.journal_start as u64;
+        let mut crc = Crc::new();
+        for (i, (_, d)) in tx.iter().enumerate() {
+            self.dev.write_block(js + 1 + i as u64, d)?;
+            crc.update(d);
+        }
+        self.dev.flush()?;
+        let mut h = vec![0u8; BLOCK];
+        h[0..8].copy_from_slice(&JOURNAL_MAGIC);
+        wr64(&mut h, 8, self.sb.journal_seq);
+        wr32(&mut h, 16, tx.len() as u32);
+        wr32(&mut h, 20, 1);
+        wr32(&mut h, 24, crc.finish());
+        for (i, b) in tx.keys().enumerate() { wr64(&mut h, 32 + i * 8, *b); }
+        let hc = crc32(&h[..4092]);
+        wr32(&mut h, 4092, hc);
+        self.dev.write_block(js, &h)?;
+        self.dev.flush()?;
+        for (b, d) in &tx { self.dev.write_block(*b, d)?; }
+        self.dev.flush()?;
+        wr32(&mut h, 20, 0);
+        let hc = crc32(&h[..4092]);
+        wr32(&mut h, 4092, hc);
+        self.dev.write_block(js, &h)?;
+        self.stats.transactions += 1;
+        self.stats.blocks += tx.len() as u64;
+        Ok(())
+    }
+
+    pub fn journal_stats(&self) -> JournalStats { self.stats }
+    pub fn version(&self) -> u32 { self.sb.version }
+    pub fn journal_blocks(&self) -> u32 { self.sb.journal_blocks }
+    pub fn journal_seq(&self) -> u64 { self.sb.journal_seq }
+    pub fn replays(&self) -> u32 { self.sb.replays }
+
+    /// Consistency check (fsck): inode CRCs, directory links, extents vs bitmap.
+    pub fn check(&mut self) -> Result<CheckReport> {
+        let mut r = CheckReport::default();
+        let mut used = vec![false; self.sb.total as usize];
+        for b in 0..self.sb.data_start as usize { used[b] = true; }
+        let mut seen = vec![false; self.sb.inode_count as usize];
+        let mut stack = vec![ROOT];
+        seen[ROOT as usize] = true;
+        while let Some(ino) = stack.pop() {
+            let n = match self.inode(ino) { Ok(n) => n, Err(_) => { r.errors.push(format!("inode {} unreadable", ino)); continue; } };
+            let mut mark = |b: u32, r: &mut CheckReport| {
+                if b as u64 >= self.sb.total { r.errors.push(format!("inode {} block {} out of range", ino, b)); return; }
+                if used[b as usize] { r.errors.push(format!("block {} used twice (inode {})", b, ino)); }
+                used[b as usize] = true;
+            };
+            for e in &n.extents { for b in e.start..e.start + e.len { mark(b, &mut r); } }
+            if n.overflow != 0 { mark(n.overflow, &mut r); }
+            if n.kind == NodeKind::Dir {
+                r.dirs += 1;
+                for e in self.read_dir(ino)? {
+                    if e.ino == 0 || e.ino >= self.sb.inode_count { r.errors.push(format!("{}: bad inode {}", e.name, e.ino)); continue; }
+                    if seen[e.ino as usize] { r.errors.push(format!("{}: inode {} linked twice", e.name, e.ino)); continue; }
+                    seen[e.ino as usize] = true;
+                    stack.push(e.ino);
+                }
+            } else { r.files += 1; }
+        }
+        for i in 2..self.sb.inode_count as usize {
+            if self.itable[i * INODE_SIZE] != 0 && !seen[i] { r.errors.push(format!("inode {} allocated but not linked", i)); }
+        }
+        for b in 0..self.sb.total as usize {
+            if used[b] != self.bit(b as u32) {
+                r.errors.push(format!("block {} bitmap={} actual={}", b, self.bit(b as u32), used[b]));
+                if r.errors.len() > 20 { break; }
+            }
+        }
+        r.blocks_used = used.iter().filter(|u| **u).count() as u64;
+        Ok(r)
+    }
+
+    pub fn sync(&mut self) -> Result<()> { self.commit()?; self.dev.flush() }
+
+    // ---- inodes
+    pub fn inode(&self, ino: u32) -> Result<Inode> {
+        if ino == 0 || ino >= self.sb.inode_count { return Err(FsError::NotFound); }
+        let b = &self.itable[ino as usize * INODE_SIZE..(ino as usize + 1) * INODE_SIZE];
+        if b[0] == 0 { return Err(FsError::NotFound); }
+        if rd32(b, 124) != crc32(&b[..124]) { return Err(FsError::Corrupt); }
+        let count = rd32(b, 36) as usize;
+        let mut extents = Vec::with_capacity(count);
+        for i in 0..count.min(DIRECT) {
+            extents.push(Extent { start: rd32(b, 40 + i * 8), len: rd32(b, 44 + i * 8) });
+        }
+        let overflow = rd32(b, 88);
+        let mut ino_v = Inode {
+            kind: NodeKind::from(b[0]), sphere: Sphere::from(b[1]), flags: rd16(b, 2), owner: rd32(b, 4),
+            size: rd64(b, 8), ctime: rd64(b, 16), mtime: rd64(b, 24), parent: rd32(b, 92), extents, overflow,
+        };
+        if count > DIRECT {
+            // Overflow extent blocks are loaded into RAM at mount time.
+            let v = self.ovf.get(&overflow).ok_or(FsError::Corrupt)?;
+            ino_v.extents.extend_from_slice(&v[..(count - DIRECT).min(v.len())]);
+        }
+        Ok(ino_v)
+    }
+
+    fn put_inode(&mut self, ino: u32, n: &Inode) -> Result<()> {
+        if ino == 0 || ino >= self.sb.inode_count { return Err(FsError::NotFound); }
+        let mut b = [0u8; INODE_SIZE];
+        b[0] = n.kind as u8;
+        b[1] = n.sphere as u8;
+        wr16(&mut b, 2, n.flags);
+        wr32(&mut b, 4, n.owner);
+        wr64(&mut b, 8, n.size);
+        wr64(&mut b, 16, n.ctime);
+        wr64(&mut b, 24, n.mtime);
+        wr32(&mut b, 32, 1);
+        wr32(&mut b, 36, n.extents.len() as u32);
+        for (i, e) in n.extents.iter().take(DIRECT).enumerate() {
+            wr32(&mut b, 40 + i * 8, e.start);
+            wr32(&mut b, 44 + i * 8, e.len);
+        }
+        wr32(&mut b, 88, n.overflow);
+        wr32(&mut b, 92, n.parent);
+        let c = crc32(&b[..124]);
+        wr32(&mut b, 124, c);
+        let o = ino as usize * INODE_SIZE;
+        self.itable[o..o + INODE_SIZE].copy_from_slice(&b);
+        let blk = ino as usize / INODES_PER_BLOCK;
+        let data = self.itable[blk * BLOCK..(blk + 1) * BLOCK].to_vec();
+        self.stage(self.sb.itable_start as u64 + blk as u64, data);
+        Ok(())
+    }
+
+    fn free_inode(&mut self, ino: u32) -> Result<()> {
+        let o = ino as usize * INODE_SIZE;
+        for b in &mut self.itable[o..o + INODE_SIZE] { *b = 0; }
+        let blk = ino as usize / INODES_PER_BLOCK;
+        let data = self.itable[blk * BLOCK..(blk + 1) * BLOCK].to_vec();
+        self.stage(self.sb.itable_start as u64 + blk as u64, data);
+        Ok(())
+    }
+
+    fn alloc_inode(&self) -> Result<u32> {
+        (2..self.sb.inode_count).find(|&i| self.itable[i as usize * INODE_SIZE] == 0).ok_or(FsError::NoSpace)
+    }
+
+    // ---- data
+    fn read_data(&mut self, n: &Inode) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(n.size as usize);
+        let mut buf = vec![0u8; BLOCK];
+        'outer: for e in &n.extents {
+            for b in e.start..e.start + e.len {
+                if out.len() as u64 >= n.size { break 'outer; }
+                self.fetch(b as u64, &mut buf)?;
+                let take = (n.size as usize - out.len()).min(BLOCK);
+                out.extend_from_slice(&buf[..take]);
+            }
+        }
+        Ok(out)
+    }
+
+    fn write_data(&mut self, ino: u32, n: &mut Inode, data: &[u8]) -> Result<()> {
+        let old = core::mem::take(&mut n.extents);
+        self.free_extents(&old);
+        if n.overflow != 0 { self.set_bit(n.overflow, false); self.ovf.remove(&n.overflow); n.overflow = 0; }
+        let need = ((data.len() + BLOCK - 1) / BLOCK) as u32;
+        let ex = match self.alloc_blocks(need) {
+            Ok(ex) => ex,
+            Err(e) => {
+                // Roll back: the old contents stay intact.
+                for x in &old { for b in x.start..x.start + x.len { self.set_bit(b, true); } }
+                n.extents = old;
+                return Err(e);
+            }
+        };
+        if ex.len() > DIRECT + OVERFLOW_MAX { self.free_extents(&ex); return Err(FsError::TooLarge); }
+        let mut buf = vec![0u8; BLOCK];
+        let mut off = 0usize;
+        for e in &ex {
+            for b in e.start..e.start + e.len {
+                let take = (data.len() - off).min(BLOCK);
+                buf[..take].copy_from_slice(&data[off..off + take]);
+                for x in &mut buf[take..] { *x = 0; }
+                self.stage(b as u64, buf.clone());
+                off += take;
+            }
+        }
+        if ex.len() > DIRECT {
+            let ob = self.alloc_blocks(1)?[0].start;
+            let mut blk = vec![0u8; BLOCK];
+            let rest = &ex[DIRECT..];
+            wr32(&mut blk, 0, rest.len() as u32);
+            for (i, e) in rest.iter().enumerate() { wr32(&mut blk, 4 + i * 8, e.start); wr32(&mut blk, 8 + i * 8, e.len); }
+            self.stage(ob as u64, blk);
+            self.ovf.insert(ob, rest.to_vec());
+            n.overflow = ob;
+        }
+        n.extents = ex;
+        n.size = data.len() as u64;
+        n.mtime = self.clock;
+        self.put_inode(ino, n)
+    }
+
+    /// Loads overflow extent blocks into RAM after mount.
+    fn load_overflow(&mut self) -> Result<()> {
+        let mut buf = vec![0u8; BLOCK];
+        for i in 1..self.sb.inode_count {
+            let o = i as usize * INODE_SIZE;
+            if self.itable[o] == 0 { continue; }
+            let ovf = rd32(&self.itable[o..o + INODE_SIZE], 88);
+            if ovf == 0 { continue; }
+            self.dev.read_block(ovf as u64, &mut buf)?;
+            let n = (rd32(&buf, 0) as usize).min(OVERFLOW_MAX);
+            let v = (0..n).map(|k| Extent { start: rd32(&buf, 4 + k * 8), len: rd32(&buf, 8 + k * 8) }).collect();
+            self.ovf.insert(ovf, v);
+        }
+        Ok(())
+    }
+
+    // ---- directories
+    fn read_dir(&mut self, ino: u32) -> Result<Vec<DirEntry>> {
+        let n = self.inode(ino)?;
+        if n.kind != NodeKind::Dir { return Err(FsError::NotDir); }
+        let raw = self.read_data(&n)?;
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + 10 <= raw.len() {
+            let e_ino = rd32(&raw, i);
+            let kind = NodeKind::from(raw[i + 8]);
+            let len = raw[i + 9] as usize;
+            if i + 10 + len > raw.len() { return Err(FsError::Corrupt); }
+            let name = String::from_utf8_lossy(&raw[i + 10..i + 10 + len]).into_owned();
+            out.push(DirEntry { ino: e_ino, kind, name });
+            i += 10 + len;
+        }
+        Ok(out)
+    }
+
+    fn write_dir(&mut self, ino: u32, entries: &[DirEntry]) -> Result<()> {
+        let mut raw = Vec::new();
+        for e in entries {
+            raw.extend_from_slice(&e.ino.to_le_bytes());
+            raw.extend_from_slice(&name_hash(&e.name).to_le_bytes());
+            raw.push(e.kind as u8);
+            raw.push(e.name.len() as u8);
+            raw.extend_from_slice(e.name.as_bytes());
+        }
+        let mut n = self.inode(ino)?;
+        self.write_data(ino, &mut n, &raw)
+    }
+
+    fn lookup(&mut self, dir: u32, name: &str) -> Result<Option<u32>> {
+        let n = self.inode(dir)?;
+        if n.kind != NodeKind::Dir { return Err(FsError::NotDir); }
+        let raw = self.read_data(&n)?;
+        let h = name_hash(name);
+        let mut i = 0;
+        while i + 10 <= raw.len() {
+            let len = raw[i + 9] as usize;
+            if rd32(&raw, i + 4) == h && &raw[i + 10..i + 10 + len] == name.as_bytes() {
+                return Ok(Some(rd32(&raw, i)));
+            }
+            i += 10 + len;
+        }
+        Ok(None)
+    }
+
+    // ---- access model
+    pub fn can_read(c: &Cred, n: &Inode) -> bool {
+        c.admin || n.sphere != Sphere::Private || n.owner == c.uid
+    }
+    pub fn can_write(c: &Cred, n: &Inode) -> bool {
+        c.admin || (n.sphere != Sphere::System && n.owner == c.uid)
+    }
+    /// May `c` add entries to directory `d`? Own folders, and Public folders
+    /// (shared drop-boxes where each user still only edits their own files).
+    pub fn can_create_in(c: &Cred, d: &Inode) -> bool {
+        c.admin || (d.sphere == Sphere::Private && d.owner == c.uid) || d.sphere == Sphere::Public
+    }
+    fn can_remove(c: &Cred, d: &Inode, n: &Inode) -> bool {
+        c.admin || (n.owner == c.uid && n.sphere != Sphere::System && Self::can_create_in(c, d))
+    }
+
+    /// Resolves a path, enforcing read access on every folder walked through.
+    pub fn resolve(&mut self, c: &Cred, path: &str) -> Result<u32> {
+        let p = normalize("/", path);
+        let mut cur = ROOT;
+        for part in p.split('/').filter(|s| !s.is_empty()) {
+            let n = self.inode(cur)?;
+            if n.kind != NodeKind::Dir { return Err(FsError::NotDir); }
+            if !Self::can_read(c, &n) { return Err(FsError::Denied); }
+            cur = self.lookup(cur, part)?.ok_or(FsError::NotFound)?;
+        }
+        let n = self.inode(cur)?;
+        if !Self::can_read(c, &n) { return Err(FsError::Denied); }
+        Ok(cur)
+    }
+
+    pub fn exists(&mut self, c: &Cred, path: &str) -> bool { self.resolve(c, path).is_ok() }
+
+    pub fn stat(&mut self, c: &Cred, path: &str) -> Result<Stat> {
+        let ino = self.resolve(c, path)?;
+        let n = self.inode(ino)?;
+        Ok(Stat { ino, kind: n.kind, sphere: n.sphere, owner: n.owner, size: plain_size(&n), blocks: n.blocks(),
+                  extents: n.extents.len(), ctime: n.ctime, mtime: n.mtime })
+    }
+
+    /// Directory listing, filtered to what `c` may see. Folders first.
+    pub fn list(&mut self, c: &Cred, path: &str) -> Result<Vec<Listing>> {
+        let ino = self.resolve(c, path)?;
+        let mut out = Vec::new();
+        for e in self.read_dir(ino)? {
+            let n = self.inode(e.ino)?;
+            if !Self::can_read(c, &n) { continue; }
+            out.push(Listing { name: e.name, ino: e.ino, kind: n.kind, sphere: n.sphere, owner: n.owner, size: plain_size(&n), mtime: n.mtime });
+        }
+        out.sort_by(|a, b| (b.kind == NodeKind::Dir).cmp(&(a.kind == NodeKind::Dir)).then(a.name.cmp(&b.name)));
+        Ok(out)
+    }
+
+    pub fn read_file(&mut self, c: &Cred, path: &str) -> Result<Vec<u8>> {
+        let ino = self.resolve(c, path)?;
+        let n = self.inode(ino)?;
+        if n.kind == NodeKind::Dir { return Err(FsError::IsDir); }
+        self.read_plain(ino, &n)
+    }
+
+    // ---- encryption at rest
+    /// Registers that `uid`'s Private files are stored encrypted.
+    pub fn require_encryption(&mut self, uid: u32) { self.sealed.insert(uid); }
+    pub fn unlock(&mut self, uid: u32, key: [u8; 32]) { self.sealed.insert(uid); self.keys.insert(uid, key); }
+    pub fn lock(&mut self, uid: u32) { if let Some(mut k) = self.keys.remove(&uid) { k.iter_mut().for_each(|b| *b = 0); } }
+    pub fn lock_all(&mut self) { let u: Vec<u32> = self.keys.keys().copied().collect(); for x in u { self.lock(x); } }
+    pub fn key_of(&self, uid: u32) -> Option<[u8; 32]> { self.keys.get(&uid).copied() }
+    /// Changes a node's owner (admin only).
+    pub fn chown(&mut self, c: &Cred, path: &str, owner: u32) -> Result<()> {
+        if !c.admin { return Err(FsError::Denied); }
+        let ino = self.resolve(c, path)?;
+        let mut n = self.inode(ino)?;
+        if n.flags & F_ENCRYPTED != 0 { return Err(FsError::Busy); }
+        n.owner = owner;
+        self.put_inode(ino, &n)?;
+        self.commit()
+    }
+    pub fn is_unlocked(&self, uid: u32) -> bool { self.keys.contains_key(&uid) }
+    pub fn is_sealed(&self, uid: u32) -> bool { self.sealed.contains(&uid) }
+
+    fn wants_encryption(&self, n: &Inode) -> bool {
+        n.kind == NodeKind::File && n.sphere == Sphere::Private && self.sealed.contains(&n.owner)
+    }
+    fn aad(ino: u32, owner: u32) -> [u8; 16] {
+        let mut a = [0u8; 16];
+        a[..8].copy_from_slice(b"aurafs-e");
+        a[8..12].copy_from_slice(&ino.to_le_bytes());
+        a[12..].copy_from_slice(&owner.to_le_bytes());
+        a
+    }
+    fn read_plain(&mut self, ino: u32, n: &Inode) -> Result<Vec<u8>> {
+        let raw = self.read_data(n)?;
+        if n.flags & F_ENCRYPTED == 0 { return Ok(raw); }
+        let key = self.keys.get(&n.owner).ok_or(FsError::Locked)?;
+        aurora_crypto::aead::open(key, &Self::aad(ino, n.owner), &raw).ok_or(FsError::Corrupt)
+    }
+    fn write_plain(&mut self, ino: u32, n: &mut Inode, body: &[u8]) -> Result<()> {
+        if self.wants_encryption(n) {
+            let key = *self.keys.get(&n.owner).ok_or(FsError::Locked)?;
+            let blob = aurora_crypto::aead::seal(&key, &Self::aad(ino, n.owner), body);
+            n.flags |= F_ENCRYPTED;
+            self.write_data(ino, n, &blob)
+        } else {
+            n.flags &= !F_ENCRYPTED;
+            self.write_data(ino, n, body)
+        }
+    }
+    /// Re-encodes a file whose sphere changed (Private <-> Public). Call with
+    /// the old inode (to decrypt) and the new one (to decide).
+    fn recode(&mut self, ino: u32, old: &Inode, new: &mut Inode) -> Result<()> {
+        if new.kind != NodeKind::File || (old.flags & F_ENCRYPTED != 0) == self.wants_encryption(new) { return Ok(()); }
+        let body = self.read_plain(ino, old)?;
+        self.write_plain(ino, new, &body)
+    }
+    /// Can the sphere change go ahead? (Needs the key when content must be re-encoded.)
+    fn recode_possible(&self, old: &Inode, new: &Inode) -> bool {
+        new.kind != NodeKind::File || (old.flags & F_ENCRYPTED != 0) == self.wants_encryption(new) || self.keys.contains_key(&old.owner)
+    }
+    /// Encrypts every plaintext Private file of `uid` (first unlock, or a disk
+    /// written before 0.8). The key must be unlocked. Returns the count.
+    pub fn encrypt_owned(&mut self, uid: u32) -> Result<u32> {
+        if !self.keys.contains_key(&uid) { return Err(FsError::Locked); }
+        let mut done = 0;
+        for ino in 2..self.sb.inode_count {
+            if self.itable[ino as usize * INODE_SIZE] == 0 { continue; }
+            let Ok(n) = self.inode(ino) else { continue };
+            if n.owner != uid || n.flags & F_ENCRYPTED != 0 || !self.wants_encryption(&n) { continue; }
+            let body = self.read_data(&n)?;
+            let mut m = n.clone();
+            self.write_plain(ino, &mut m, &body)?;
+            done += 1;
+        }
+        if done > 0 { self.commit()?; }
+        Ok(done)
+    }
+    pub fn crypto_stats(&self) -> CryptoStats {
+        let mut s = CryptoStats { unlocked: self.keys.len(), owners: self.sealed.len(), ..Default::default() };
+        for ino in 2..self.sb.inode_count {
+            if self.itable[ino as usize * INODE_SIZE] == 0 { continue; }
+            let Ok(n) = self.inode(ino) else { continue };
+            if n.flags & F_ENCRYPTED != 0 { s.encrypted += 1; }
+            else if n.kind == NodeKind::File && n.sphere == Sphere::Private && n.owner != SYSTEM_UID { s.private_plain += 1; }
+        }
+        s
+    }
+    /// Raw stored bytes of a file (ciphertext if encrypted): admin tools only.
+    pub fn read_raw(&mut self, c: &Cred, path: &str) -> Result<(bool, Vec<u8>)> {
+        let ino = self.resolve(c, path)?;
+        let n = self.inode(ino)?;
+        Ok((n.flags & F_ENCRYPTED != 0, self.read_data(&n)?))
+    }
+
+    fn create(&mut self, c: &Cred, path: &str, kind: NodeKind, owner: u32, sphere: Option<Sphere>) -> Result<u32> {
+        let (parent, name) = split(path);
+        if !valid_name(&name) { return Err(FsError::InvalidName); }
+        let pino = self.resolve(c, &parent)?;
+        let pn = self.inode(pino)?;
+        if pn.kind != NodeKind::Dir { return Err(FsError::NotDir); }
+        if !Self::can_create_in(c, &pn) { return Err(FsError::Denied); }
+        if self.lookup(pino, &name)?.is_some() { return Err(FsError::Exists); }
+        let sphere = sphere.unwrap_or(match pn.sphere {
+            Sphere::Public => Sphere::Public,
+            Sphere::System if c.admin => Sphere::System,
+            _ => Sphere::Private,
+        });
+        let ino = self.alloc_inode()?;
+        let n = Inode::blank(kind, sphere, owner, pino, self.clock);
+        self.put_inode(ino, &n)?;
+        let mut ents = self.read_dir(pino)?;
+        ents.push(DirEntry { ino, kind, name });
+        self.write_dir(pino, &ents)?;
+        Ok(ino)
+    }
+
+    pub fn make_dir(&mut self, c: &Cred, path: &str) -> Result<()> {
+        self.create(c, path, NodeKind::Dir, c.uid, None)?;
+        self.commit()
+    }
+
+    /// Creates an empty file if missing; refreshes mtime otherwise.
+    pub fn touch(&mut self, c: &Cred, path: &str) -> Result<()> {
+        match self.resolve(c, path) {
+            Ok(ino) => {
+                let mut n = self.inode(ino)?;
+                if !Self::can_write(c, &n) { return Err(FsError::Denied); }
+                n.mtime = self.clock;
+                self.put_inode(ino, &n)
+            }
+            Err(FsError::NotFound) => { self.create(c, path, NodeKind::File, c.uid, None)?; self.commit() }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn write_file(&mut self, c: &Cred, path: &str, data: &[u8], append: bool) -> Result<()> {
+        let ino = match self.resolve(c, path) {
+            Ok(i) => i,
+            Err(FsError::NotFound) => self.create(c, path, NodeKind::File, c.uid, None)?,
+            Err(e) => return Err(e),
+        };
+        let mut n = self.inode(ino)?;
+        if n.kind == NodeKind::Dir { return Err(FsError::IsDir); }
+        if !Self::can_write(c, &n) { return Err(FsError::Denied); }
+        if self.wants_encryption(&n) && !self.keys.contains_key(&n.owner) { return Err(FsError::Locked); }
+        let body = if append { let mut v = self.read_plain(ino, &n)?; v.extend_from_slice(data); v } else { data.to_vec() };
+        self.write_plain(ino, &mut n, &body)?;
+        self.commit()
+    }
+
+    pub fn remove(&mut self, c: &Cred, path: &str) -> Result<()> {
+        let (parent, name) = split(path);
+        if name.is_empty() { return Err(FsError::Denied); }
+        let pino = self.resolve(c, &parent)?;
+        let pn = self.inode(pino)?;
+        let ino = self.lookup(pino, &name)?.ok_or(FsError::NotFound)?;
+        let n = self.inode(ino)?;
+        if !Self::can_read(c, &n) { return Err(FsError::NotFound); }
+        if !Self::can_remove(c, &pn, &n) { return Err(FsError::Denied); }
+        if n.kind == NodeKind::Dir && !self.read_dir(ino)?.is_empty() { return Err(FsError::NotEmpty); }
+        self.free_extents(&n.extents);
+        if n.overflow != 0 { self.set_bit(n.overflow, false); self.ovf.remove(&n.overflow); }
+        self.free_inode(ino)?;
+        let ents: Vec<DirEntry> = self.read_dir(pino)?.into_iter().filter(|e| e.ino != ino).collect();
+        self.write_dir(pino, &ents)?;
+        self.commit()
+    }
+
+    /// Moves or renames. If `to` is an existing folder, moves inside it.
+    pub fn rename(&mut self, c: &Cred, from: &str, to: &str) -> Result<()> {
+        let from = normalize("/", from);
+        let mut to = normalize("/", to);
+        if let Ok(t) = self.resolve(c, &to) {
+            if self.inode(t)?.kind == NodeKind::Dir {
+                let (_, name) = split(&from);
+                to = normalize(&to, &name);
+            } else { return Err(FsError::Exists); }
+        }
+        if to == from { return Ok(()); }
+        if to.starts_with(&from) && to.as_bytes().get(from.len()) == Some(&b'/') { return Err(FsError::Busy); }
+        let (fp, fname) = split(&from);
+        let (tp, tname) = split(&to);
+        if !valid_name(&tname) { return Err(FsError::InvalidName); }
+        let fpi = self.resolve(c, &fp)?;
+        let fpn = self.inode(fpi)?;
+        let ino = self.lookup(fpi, &fname)?.ok_or(FsError::NotFound)?;
+        let mut n = self.inode(ino)?;
+        let before = n.clone();
+        if !Self::can_read(c, &n) { return Err(FsError::NotFound); }
+        if !Self::can_remove(c, &fpn, &n) { return Err(FsError::Denied); }
+        let tpi = self.resolve(c, &tp)?;
+        let tpn = self.inode(tpi)?;
+        if tpn.kind != NodeKind::Dir { return Err(FsError::NotDir); }
+        if !Self::can_create_in(c, &tpn) { return Err(FsError::Denied); }
+        if self.lookup(tpi, &tname)?.is_some() { return Err(FsError::Exists); }
+        {
+            let mut probe = n.clone();
+            if probe.sphere != Sphere::System {
+                probe.sphere = if tpn.sphere == Sphere::Public { Sphere::Public } else if tpn.sphere == Sphere::Private { Sphere::Private } else { probe.sphere };
+            }
+            if !self.recode_possible(&n, &probe) { return Err(FsError::Locked); }
+        }
+        let ents: Vec<DirEntry> = self.read_dir(fpi)?.into_iter().filter(|e| e.ino != ino).collect();
+        self.write_dir(fpi, &ents)?;
+        let mut tents = self.read_dir(tpi)?;
+        tents.push(DirEntry { ino, kind: n.kind, name: tname });
+        self.write_dir(tpi, &tents)?;
+        n.parent = tpi;
+        // Moving into a Public folder publishes; moving home makes it private.
+        if n.sphere != Sphere::System {
+            n.sphere = if tpn.sphere == Sphere::Public { Sphere::Public } else if tpn.sphere == Sphere::Private { Sphere::Private } else { n.sphere };
+        }
+        self.recode(ino, &before, &mut n)?;
+        self.put_inode(ino, &n)?;
+        self.commit()
+    }
+
+    pub fn copy(&mut self, c: &Cred, from: &str, to: &str) -> Result<()> {
+        let data = self.read_file(c, from)?;
+        let mut to = normalize("/", to);
+        if let Ok(t) = self.resolve(c, &to) {
+            if self.inode(t)?.kind == NodeKind::Dir { let (_, name) = split(from); to = normalize(&to, &name); }
+        }
+        if self.exists(c, &to) { return Err(FsError::Exists); }
+        self.write_file(c, &to, &data, false)
+    }
+
+    pub fn set_sphere(&mut self, c: &Cred, path: &str, s: Sphere) -> Result<()> {
+        let ino = self.resolve(c, path)?;
+        if ino == ROOT { return Err(FsError::Denied); }
+        let mut n = self.inode(ino)?;
+        if !(c.admin || n.owner == c.uid) || (s == Sphere::System && !c.admin) || (n.sphere == Sphere::System && !c.admin) {
+            return Err(FsError::Denied);
+        }
+        let before = n.clone();
+        n.sphere = s;
+        if !self.recode_possible(&before, &n) { return Err(FsError::Locked); }
+        self.recode(ino, &before, &mut n)?;
+        self.put_inode(ino, &n)?;
+        self.commit()
+    }
+
+    /// Kernel-only helpers for provisioning (owner and sphere chosen explicitly).
+    pub fn provision_dir(&mut self, path: &str, owner: u32, s: Sphere) -> Result<()> {
+        self.create(&Cred::KERNEL, path, NodeKind::Dir, owner, Some(s))?;
+        self.commit()
+    }
+    pub fn provision_file(&mut self, path: &str, owner: u32, s: Sphere, kind: NodeKind, data: &[u8]) -> Result<()> {
+        let ino = self.create(&Cred::KERNEL, path, kind, owner, Some(s))?;
+        let mut n = self.inode(ino)?;
+        self.write_plain(ino, &mut n, data)?;
+        self.commit()
+    }
+
+    /// Depth-first walk of everything `c` may see under `path`.
+    pub fn walk(&mut self, c: &Cred, path: &str, f: &mut dyn FnMut(&str, &Listing)) -> Result<()> {
+        let base = normalize("/", path);
+        let items = self.list(c, &base)?;
+        for it in items {
+            let p = normalize(&base, &it.name);
+            f(&p, &it);
+            if it.kind == NodeKind::Dir { let _ = self.walk(c, &p, f); }
+        }
+        Ok(())
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate std;
+
+    const ALICE: Cred = Cred { uid: 1000, admin: false };
+    const BOB: Cred = Cred { uid: 1001, admin: false };
+
+    fn vol() -> AuraFs<RamDisk> {
+        let mut fs = AuraFs::format(RamDisk::new(2048), "test", 1, 7).unwrap();
+        fs.provision_dir("/home", 0, Sphere::System).unwrap();
+        fs.provision_dir("/home/alice", 1000, Sphere::Private).unwrap();
+        fs.provision_dir("/home/bob", 1001, Sphere::Private).unwrap();
+        fs.provision_dir("/public", 0, Sphere::Public).unwrap();
+        fs.provision_file("/home/alice/notes.md", 1000, Sphere::Private, NodeKind::File, b"hello").unwrap();
+        fs.commit().unwrap();
+        fs
+    }
+
+    #[test]
+    fn encryption_at_rest() {
+        let mut fs = vol();
+        let k = [7u8; 32];
+        fs.unlock(1000, k);
+        assert_eq!(fs.encrypt_owned(1000).unwrap(), 1, "seeded notes.md migrated");
+        fs.write_file(&ALICE, "/home/alice/secret.txt", b"the quick brown fox", false).unwrap();
+        let (enc, raw) = fs.read_raw(&Cred::KERNEL, "/home/alice/secret.txt").unwrap();
+        assert!(enc && raw.len() == 19 + 40);
+        assert!(!raw.windows(5).any(|w| w == b"quick"), "no plaintext on disk");
+        assert_eq!(fs.stat(&ALICE, "/home/alice/secret.txt").unwrap().size, 19);
+        fs.write_file(&ALICE, "/home/alice/secret.txt", b" jumps", true).unwrap();
+        assert_eq!(fs.read_file(&ALICE, "/home/alice/secret.txt").unwrap(), b"the quick brown fox jumps");
+        // Raw disk image never contains the plaintext.
+        let dev = fs.into_device();
+        assert!(!dev.data.windows(5).any(|w| w == b"quick"));
+        let mut fs = AuraFs::mount(dev, 3).unwrap();
+        fs.require_encryption(1000);
+        // Locked: even the admin credential cannot read without the key.
+        assert_eq!(fs.read_file(&Cred::KERNEL, "/home/alice/secret.txt"), Err(FsError::Locked));
+        assert_eq!(fs.write_file(&ALICE, "/home/alice/new.txt", b"x", false), Err(FsError::Locked));
+        assert_eq!(fs.set_sphere(&ALICE, "/home/alice/secret.txt", Sphere::Public), Err(FsError::Locked));
+        fs.unlock(1000, [8u8; 32]);
+        assert_eq!(fs.read_file(&ALICE, "/home/alice/secret.txt"), Err(FsError::Corrupt), "wrong key fails authentication");
+        fs.unlock(1000, k);
+        assert_eq!(fs.read_file(&ALICE, "/home/alice/notes.md").unwrap(), b"hello");
+        // Sharing decrypts into Public; moving back home re-encrypts.
+        fs.rename(&ALICE, "/home/alice/secret.txt", "/public/fox.txt").unwrap();
+        assert_eq!(fs.read_raw(&Cred::KERNEL, "/public/fox.txt").unwrap(), (false, b"the quick brown fox jumps".to_vec()));
+        assert_eq!(fs.read_file(&BOB, "/public/fox.txt").unwrap(), b"the quick brown fox jumps");
+        fs.rename(&ALICE, "/public/fox.txt", "/home/alice/fox.txt").unwrap();
+        assert!(fs.read_raw(&Cred::KERNEL, "/home/alice/fox.txt").unwrap().0);
+        fs.lock_all();
+        assert_eq!(fs.read_file(&ALICE, "/home/alice/fox.txt"), Err(FsError::Locked));
+        assert!(fs.check().unwrap().errors.is_empty());
+    }
+
+    #[test]
+    fn format_mount_roundtrip_persists() {
+        let mut fs = vol();
+        fs.write_file(&ALICE, "/home/alice/a.txt", b"persist me", false).unwrap();
+        let dev = fs.into_device();
+        let mut fs = AuraFs::mount(dev, 2).unwrap();
+        assert_eq!(fs.mounts(), 2); // format counts as mount #1
+        assert_eq!(fs.read_file(&ALICE, "/home/alice/a.txt").unwrap(), b"persist me");
+        assert_eq!(fs.label(), "test");
+    }
+
+    #[test]
+    fn isolation_between_users() {
+        let mut fs = vol();
+        assert_eq!(fs.read_file(&BOB, "/home/alice/notes.md").unwrap_err(), FsError::Denied);
+        assert_eq!(fs.list(&BOB, "/home/alice").unwrap_err(), FsError::Denied);
+        assert_eq!(fs.write_file(&BOB, "/home/alice/x", b"x", false).unwrap_err(), FsError::Denied);
+        let names: std::vec::Vec<_> = fs.list(&BOB, "/home").unwrap().into_iter().map(|l| l.name).collect();
+        assert_eq!(names, ["bob"]);
+        let all = fs.list(&Cred::KERNEL, "/home").unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(fs.read_file(&Cred::KERNEL, "/home/alice/notes.md").unwrap(), b"hello");
+    }
+
+    #[test]
+    fn public_is_shared_but_owned() {
+        let mut fs = vol();
+        fs.write_file(&ALICE, "/public/plan.txt", b"v1", false).unwrap();
+        assert_eq!(fs.read_file(&BOB, "/public/plan.txt").unwrap(), b"v1");
+        assert_eq!(fs.write_file(&BOB, "/public/plan.txt", b"v2", false).unwrap_err(), FsError::Denied);
+        assert_eq!(fs.remove(&BOB, "/public/plan.txt").unwrap_err(), FsError::Denied);
+        assert_eq!(fs.stat(&ALICE, "/public/plan.txt").unwrap().sphere, Sphere::Public);
+        fs.remove(&ALICE, "/public/plan.txt").unwrap();
+    }
+
+    #[test]
+    fn system_is_read_only_for_users() {
+        let mut fs = vol();
+        assert_eq!(fs.make_dir(&ALICE, "/home/carol").unwrap_err(), FsError::Denied);
+        assert_eq!(fs.remove(&ALICE, "/home/bob").unwrap_err(), FsError::NotFound);
+        fs.make_dir(&Cred::KERNEL, "/home/carol").unwrap();
+    }
+
+    #[test]
+    fn share_and_seal() {
+        let mut fs = vol();
+        fs.set_sphere(&ALICE, "/home/alice/notes.md", Sphere::Public).unwrap();
+        // Bob still cannot walk through alice's private home folder.
+        assert_eq!(fs.read_file(&BOB, "/home/alice/notes.md").unwrap_err(), FsError::Denied);
+        assert_eq!(fs.set_sphere(&BOB, "/home/alice/notes.md", Sphere::Private).unwrap_err(), FsError::Denied);
+        assert_eq!(fs.set_sphere(&ALICE, "/home/alice/notes.md", Sphere::System).unwrap_err(), FsError::Denied);
+    }
+
+    #[test]
+    fn rename_copy_remove() {
+        let mut fs = vol();
+        fs.make_dir(&ALICE, "/home/alice/Docs").unwrap();
+        fs.rename(&ALICE, "/home/alice/notes.md", "/home/alice/Docs").unwrap();
+        assert!(fs.exists(&ALICE, "/home/alice/Docs/notes.md"));
+        fs.copy(&ALICE, "/home/alice/Docs/notes.md", "/home/alice/n2.md").unwrap();
+        assert_eq!(fs.read_file(&ALICE, "/home/alice/n2.md").unwrap(), b"hello");
+        assert_eq!(fs.remove(&ALICE, "/home/alice/Docs").unwrap_err(), FsError::NotEmpty);
+        assert_eq!(fs.rename(&ALICE, "/home/alice/Docs", "/home/alice/Docs/inner").unwrap_err(), FsError::Busy);
+        fs.remove(&ALICE, "/home/alice/Docs/notes.md").unwrap();
+        fs.remove(&ALICE, "/home/alice/Docs").unwrap();
+        fs.rename(&ALICE, "/home/alice/n2.md", "/public/n2.md").unwrap();
+        assert_eq!(fs.stat(&BOB, "/public/n2.md").unwrap().sphere, Sphere::Public);
+    }
+
+    #[test]
+    fn space_is_reclaimed() {
+        let mut fs = vol();
+        let before = fs.usage().free_blocks;
+        let big = std::vec![7u8; BLOCK * 40 + 3];
+        fs.write_file(&ALICE, "/home/alice/big", &big, false).unwrap();
+        assert_eq!(fs.usage().free_blocks, before - 41);
+        assert_eq!(fs.read_file(&ALICE, "/home/alice/big").unwrap(), big);
+        fs.remove(&ALICE, "/home/alice/big").unwrap();
+        assert_eq!(fs.usage().free_blocks, before);
+    }
+
+    #[test]
+    fn fragmented_file_uses_overflow_and_survives_remount() {
+        let mut fs = vol();
+        // Create a checkerboard of 1-block holes so a large file needs many extents.
+        for i in 0..20 { fs.write_file(&ALICE, &std::format!("/home/alice/f{}", i), b"x", false).unwrap(); }
+        for i in (0..20).step_by(2) { fs.remove(&ALICE, &std::format!("/home/alice/f{}", i)).unwrap(); }
+        let free = fs.usage().free_blocks as usize;
+        let data: std::vec::Vec<u8> = (0..(free - 2) * BLOCK).map(|i| (i % 251) as u8).collect();
+        fs.write_file(&ALICE, "/home/alice/frag", &data, false).unwrap();
+        let st = fs.stat(&ALICE, "/home/alice/frag").unwrap();
+        assert!(st.extents > DIRECT, "extents={}", st.extents);
+        let mut fs = AuraFs::mount(fs.into_device(), 3).unwrap();
+        assert_eq!(fs.read_file(&ALICE, "/home/alice/frag").unwrap(), data);
+        assert_eq!(fs.write_file(&ALICE, "/home/alice/more", &std::vec![1u8; BLOCK * 8], false).unwrap_err(), FsError::NoSpace);
+        assert_eq!(fs.read_file(&ALICE, "/home/alice/frag").unwrap().len(), data.len());
+    }
+
+    #[test]
+    fn corruption_is_detected() {
+        let fs = vol();
+        let mut dev = fs.into_device();
+        // Flip a byte inside the inode table (root inode lives in the first itable block).
+        let itable = 2usize; // bitmap is 1 block for this size
+        dev.data[itable * BLOCK + INODE_SIZE + 9] ^= 0xFF;
+        assert_eq!(AuraFs::mount(dev, 4).err(), Some(FsError::Corrupt));
+        let mut blank = RamDisk::new(64);
+        let mut b = std::vec![0u8; BLOCK];
+        blank.read_block(0, &mut b).unwrap();
+        assert!(!probe(&b));
+    }
+
+    /// Drops every write after `budget` writes: a power cut mid-operation.
+    struct PowerCut { disk: RamDisk, budget: usize }
+    impl BlockDevice for PowerCut {
+        fn block_count(&self) -> u64 { self.disk.block_count() }
+        fn read_block(&mut self, n: u64, b: &mut [u8]) -> Result<()> { self.disk.read_block(n, b) }
+        fn write_block(&mut self, n: u64, b: &[u8]) -> Result<()> {
+            if self.budget == 0 { return Ok(()); }
+            self.budget -= 1;
+            self.disk.write_block(n, b)
+        }
+    }
+
+    #[test]
+    fn journal_survives_power_cut_at_every_write() {
+        let base = vol().into_device().data;
+        // Count how many device writes one operation takes.
+        let mut probe_fs = AuraFs::mount(PowerCut { disk: RamDisk::from_bytes(base.clone()), budget: usize::MAX }, 5).unwrap();
+        let before = probe_fs.device().budget;
+        let new = std::vec![9u8; BLOCK * 3 + 17];
+        probe_fs.write_file(&ALICE, "/home/alice/new.bin", &new, false).unwrap();
+        probe_fs.write_file(&ALICE, "/home/alice/notes.md", b"edited", false).unwrap();
+        let writes = before - probe_fs.device().budget;
+        assert!(writes > 10, "writes={}", writes);
+        let mut outcomes = [0usize; 3];
+        for cut in 0..=writes {
+            let dev = PowerCut { disk: RamDisk::from_bytes(base.clone()), budget: usize::MAX };
+            let mut fs = AuraFs::mount(dev, 5).unwrap();
+            fs.device().budget = cut;
+            let _ = fs.write_file(&ALICE, "/home/alice/new.bin", &new, false);
+            let _ = fs.write_file(&ALICE, "/home/alice/notes.md", b"edited", false);
+            // Power returns: remount the surviving bytes.
+            let disk = fs.into_device().disk;
+            let mut fs = AuraFs::mount(disk, 6).unwrap_or_else(|e| panic!("cut {}: mount {:?}", cut, e));
+            let rep = fs.check().unwrap();
+            assert!(rep.errors.is_empty(), "cut {}: {:?}", cut, rep.errors);
+            let a = fs.read_file(&ALICE, "/home/alice/new.bin");
+            match a { Ok(d) => assert_eq!(d, new, "cut {}", cut), Err(e) => assert_eq!(e, FsError::NotFound, "cut {}", cut) }
+            let n = fs.read_file(&ALICE, "/home/alice/notes.md").unwrap();
+            assert!(n == b"hello" || n == b"edited", "cut {}: {:?}", cut, n);
+            outcomes[(fs.exists(&ALICE, "/home/alice/new.bin") as usize) + (n == b"edited") as usize] += 1;
+        }
+        assert!(outcomes[0] > 0 && outcomes[2] > 0, "{:?}", outcomes);
+    }
+
+    #[test]
+    fn check_is_clean_and_v1_volumes_still_mount() {
+        let mut fs = vol();
+        let r = fs.check().unwrap();
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!((r.dirs, r.files), (5, 1));
+        assert_eq!(fs.version(), 2);
+        assert!(fs.journal_stats().transactions > 0);
+        // Downgrade the superblock to v1 (no journal fields): it still mounts, unjournaled.
+        let mut dev = fs.into_device();
+        let mut b = std::vec![0u8; BLOCK];
+        dev.read_block(0, &mut b).unwrap();
+        wr32(&mut b, 8, 1);
+        for x in &mut b[116..136] { *x = 0; }
+        let c = crc32(&b[..508]); wr32(&mut b, 508, c);
+        dev.write_block(0, &b).unwrap();
+        let mut fs = AuraFs::mount(dev, 9).unwrap();
+        assert_eq!(fs.version(), 1);
+        fs.write_file(&ALICE, "/home/alice/v1.txt", b"ok", false).unwrap();
+        assert_eq!(fs.journal_stats().unjournaled, 2); // mount + write, both in place
+    }
+
+    #[test]
+    fn paths_normalize() {
+        assert_eq!(normalize("/home/alice", "../bob/./x"), "/home/bob/x");
+        assert_eq!(normalize("/", ".."), "/");
+        assert_eq!(split("/home/alice/a.txt"), ("/home/alice".into(), "a.txt".into()));
+        assert_eq!(split("/top"), ("/".into(), "top".into()));
+    }
+}

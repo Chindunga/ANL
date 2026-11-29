@@ -1,0 +1,252 @@
+//! Multi-processor support: local APIC, timer calibration, and application
+//! processor (AP) start-up with INIT-SIPI-SIPI.
+//!
+//! A 4 KiB trampoline below 1 MiB takes a CPU from 16-bit real mode straight
+//! into 64-bit long mode on the kernel's own page tables, then jumps to Rust.
+//! The same trampoline is reused as the ACPI S3 waking vector (see `power.rs`).
+//!
+//! Scheduling policy (in `proc.rs`): CPU 0 runs the kernel task (desktop,
+//! drivers, system calls served by the kernel) and every other CPU runs user
+//! programs, so user work is offloaded from the core that draws the desktop.
+use crate::arch::gdt::MAXCPU;
+use crate::arch::idt::TICKS;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+pub const TIMER_VECTOR: u8 = 0x40;
+pub const SPURIOUS_VECTOR: u8 = 0xFF;
+
+static LAPIC: AtomicU64 = AtomicU64::new(0xFEE0_0000);
+static READY: AtomicBool = AtomicBool::new(false);
+/// APIC ID of each logical CPU index (index 0 = bootstrap processor).
+static APIC_IDS: [AtomicU32; MAXCPU] = [const { AtomicU32::new(u32::MAX) }; MAXCPU];
+static ONLINE: AtomicUsize = AtomicUsize::new(1);
+static STARTED: [AtomicBool; MAXCPU] = [const { AtomicBool::new(false) }; MAXCPU];
+/// LAPIC timer count for one 10 ms slice (divide-by-16).
+pub static TIMER_COUNT: AtomicU32 = AtomicU32::new(0);
+/// Trampoline page (physical, below 1 MiB) for APs and for the S3 waking vector.
+pub static TRAMPOLINE: AtomicU64 = AtomicU64::new(0);
+pub static WAKE_PAGE: AtomicU64 = AtomicU64::new(0);
+
+fn reg(off: u64) -> *mut u32 { (LAPIC.load(Ordering::Relaxed) + off) as *mut u32 }
+pub fn lapic_read(off: u64) -> u32 { unsafe { core::ptr::read_volatile(reg(off)) } }
+pub fn lapic_write(off: u64, v: u32) { unsafe { core::ptr::write_volatile(reg(off), v) } }
+pub fn lapic_id() -> u32 { lapic_read(0x20) >> 24 }
+pub fn eoi() { lapic_write(0xB0, 0); }
+
+/// Index of the CPU executing this code (0 before SMP start-up).
+pub fn cpu() -> usize {
+    if !READY.load(Ordering::Relaxed) { return 0; }
+    let id = lapic_id();
+    (0..MAXCPU).find(|&i| APIC_IDS[i].load(Ordering::Relaxed) == id).unwrap_or(0)
+}
+pub fn online() -> usize { ONLINE.load(Ordering::SeqCst) }
+pub fn apic_id_of(cpu: usize) -> u32 { APIC_IDS[cpu].load(Ordering::Relaxed) }
+
+// ------------------------------------------------------------ trampoline
+core::arch::global_asm!(r#"
+.global aurora_tramp_start
+.global aurora_tramp_end
+.global aurora_tramp_jmp
+.global aurora_tramp_gdtr
+.global aurora_tramp_gdt
+.global aurora_tramp_data
+.balign 4096
+aurora_tramp_start:
+.code16
+    cli
+    cld
+    mov ax, cs
+    mov ds, ax
+    .att_syntax
+    lgdtl (aurora_tramp_gdtr - aurora_tramp_start)
+    .intel_syntax noprefix
+    mov eax, cr4
+    or eax, 0x620
+    mov cr4, eax
+    .att_syntax
+    movl (aurora_tramp_data - aurora_tramp_start), %eax
+    .intel_syntax noprefix
+    mov cr3, eax
+    mov ecx, 0xC0000080
+    rdmsr
+    or eax, 0x900
+    wrmsr
+    mov eax, cr0
+    or eax, 0x80000003
+    and eax, 0xFFFFFFFB
+    mov cr0, eax
+    .byte 0x66, 0xEA
+aurora_tramp_jmp:
+    .long 0
+    .word 0x08
+.code64
+tramp_long:
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    xor eax, eax
+    mov fs, ax
+    mov gs, ax
+    mov rsp, qword ptr [rip + aurora_tramp_data + 8]
+    mov rdi, qword ptr [rip + aurora_tramp_data + 16]
+    mov rax, qword ptr [rip + aurora_tramp_data + 24]
+    push 0
+    jmp rax
+.balign 8
+aurora_tramp_gdtr:
+    .word 23
+    .long 0
+.balign 8
+aurora_tramp_gdt:
+    .quad 0
+    .quad 0x00AF9A000000FFFF
+    .quad 0x00CF92000000FFFF
+aurora_tramp_data:
+    .quad 0
+    .quad 0
+    .quad 0
+    .quad 0
+aurora_tramp_end:
+.text
+"#);
+
+unsafe extern "C" {
+    static aurora_tramp_start: u8;
+    static aurora_tramp_end: u8;
+    static aurora_tramp_jmp: u8;
+    static aurora_tramp_gdtr: u8;
+    static aurora_tramp_gdt: u8;
+    static aurora_tramp_data: u8;
+}
+
+fn off(sym: *const u8) -> u64 { sym as u64 - unsafe { &aurora_tramp_start as *const u8 as u64 } }
+
+/// Copies the trampoline to `page` and fills in its parameters.
+/// `cr3` must be below 4 GiB (true for the identity-mapped kernel tables).
+pub fn install_trampoline(page: u64, cr3: u64, stack: u64, arg: u64, entry: u64) {
+    unsafe {
+        let src = &aurora_tramp_start as *const u8;
+        let len = &aurora_tramp_end as *const u8 as u64 - src as u64;
+        core::ptr::copy_nonoverlapping(src, page as *mut u8, len as usize);
+        let w32 = |o: u64, v: u32| core::ptr::write_unaligned((page + o) as *mut u32, v);
+        let w64 = |o: u64, v: u64| core::ptr::write_unaligned((page + o) as *mut u64, v);
+        // Far jump target: the 64-bit label right after the jump.
+        w32(off(&aurora_tramp_jmp), (page + off(&aurora_tramp_jmp) + 6) as u32);
+        w32(off(&aurora_tramp_gdtr) + 2, (page + off(&aurora_tramp_gdt)) as u32);
+        let d = off(&aurora_tramp_data);
+        w64(d, cr3);
+        w64(d + 8, stack);
+        w64(d + 16, arg);
+        w64(d + 24, entry);
+    }
+}
+
+// ------------------------------------------------------------ local APIC
+/// Enables this CPU's local APIC (spurious vector 0xFF) and, if calibrated,
+/// its periodic 10 ms timer on `TIMER_VECTOR`.
+pub fn lapic_enable(timer: bool) {
+    lapic_write(0xF0, 0x100 | SPURIOUS_VECTOR as u32);
+    lapic_write(0x80, 0); // task priority: accept everything
+    if timer && TIMER_COUNT.load(Ordering::Relaxed) != 0 {
+        lapic_write(0x3E0, 0x3); // divide by 16
+        lapic_write(0x320, 0x20000 | TIMER_VECTOR as u32);
+        lapic_write(0x380, TIMER_COUNT.load(Ordering::Relaxed));
+    }
+}
+
+/// Measures the LAPIC timer against the PIT (interrupts must be enabled).
+pub fn calibrate() -> u32 {
+    lapic_write(0xF0, 0x100 | SPURIOUS_VECTOR as u32);
+    lapic_write(0x3E0, 0x3);
+    lapic_write(0x320, 0x10000); // masked, one-shot
+    let t0 = TICKS.load(Ordering::SeqCst);
+    while TICKS.load(Ordering::SeqCst) == t0 { core::hint::spin_loop(); }
+    lapic_write(0x380, u32::MAX);
+    let t1 = TICKS.load(Ordering::SeqCst);
+    while TICKS.load(Ordering::SeqCst) < t1 + 10 { core::hint::spin_loop(); }
+    let used = u32::MAX - lapic_read(0x390);
+    lapic_write(0x380, 0);
+    let per = (used / 10).max(1000);
+    TIMER_COUNT.store(per, Ordering::SeqCst);
+    per
+}
+
+fn wait_ticks(n: u64) {
+    let t = TICKS.load(Ordering::SeqCst);
+    while TICKS.load(Ordering::SeqCst) < t + n { core::hint::spin_loop(); }
+}
+fn spin(n: u64) { for _ in 0..n { core::hint::spin_loop(); } }
+
+fn send_ipi(apic: u32, low: u32) {
+    lapic_write(0x310, apic << 24);
+    lapic_write(0x300, low);
+    for _ in 0..1_000_000 { if lapic_read(0x300) & (1 << 12) == 0 { break; } core::hint::spin_loop(); }
+}
+
+/// Records the MADT processor list and the LAPIC base.
+pub fn init(lapic: u64, ids: &[u32]) {
+    if lapic != 0 { LAPIC.store(lapic, Ordering::SeqCst); crate::paging::map_mmio(lapic, 4096); }
+    let me = lapic_id();
+    APIC_IDS[0].store(me, Ordering::SeqCst);
+    let mut n = 1;
+    for &id in ids {
+        if id == me || n >= MAXCPU { continue; }
+        APIC_IDS[n].store(id, Ordering::SeqCst);
+        n += 1;
+    }
+    READY.store(true, Ordering::SeqCst);
+}
+
+/// Starts every application processor. Returns log lines.
+pub fn start_aps() -> Vec<alloc::string::String> {
+    let mut log = Vec::new();
+    let page = TRAMPOLINE.load(Ordering::SeqCst);
+    if page == 0 { log.push("[warn] smp: no free page below 1 MiB for the AP trampoline".into()); return log; }
+    let cr3 = crate::paging::kernel_root();
+    for cpu in 1..MAXCPU {
+        let id = APIC_IDS[cpu].load(Ordering::SeqCst);
+        if id == u32::MAX { break; }
+        if STARTED[cpu].load(Ordering::SeqCst) { continue; }
+        let stack = alloc::boxed::Box::leak(alloc::vec![0u8; 64 * 1024].into_boxed_slice());
+        let top = (stack.as_ptr() as u64 + stack.len() as u64) & !0xF;
+        install_trampoline(page, cr3, top, cpu as u64, ap_entry as usize as u64);
+        send_ipi(id, 0x4500);           // INIT
+        wait_ticks(1);
+        let vec = (page >> 12) as u32;
+        send_ipi(id, 0x4600 | vec);     // STARTUP
+        spin(200_000);
+        if !STARTED[cpu].load(Ordering::SeqCst) { send_ipi(id, 0x4600 | vec); }
+        let t = TICKS.load(Ordering::SeqCst);
+        while !STARTED[cpu].load(Ordering::SeqCst) && TICKS.load(Ordering::SeqCst) < t + 50 { core::hint::spin_loop(); }
+        if STARTED[cpu].load(Ordering::SeqCst) {
+            log.push(alloc::format!("[ ok ] smp: cpu{} (APIC {}) online in long mode, LAPIC timer 100 Hz", cpu, id));
+        } else {
+            log.push(alloc::format!("[warn] smp: cpu{} (APIC {}) did not answer INIT-SIPI-SIPI", cpu, id));
+        }
+    }
+    log
+}
+
+/// Parks every AP (used before S3 sleep); they restart with `start_aps` after wake.
+pub fn forget_aps() {
+    for cpu in 1..MAXCPU { STARTED[cpu].store(false, Ordering::SeqCst); }
+    ONLINE.store(1, Ordering::SeqCst);
+}
+
+/// First Rust code on an application processor.
+extern "sysv64" fn ap_entry(cpu: u64) -> ! {
+    let cpu = cpu as usize;
+    crate::arch::harden_cpu(true);
+    crate::arch::gdt::init_cpu(cpu);
+    crate::arch::idt::load();
+    lapic_enable(true);
+    crate::proc::register_idle(cpu);
+    STARTED[cpu].store(true, Ordering::SeqCst);
+    ONLINE.fetch_add(1, Ordering::SeqCst);
+    loop {
+        if crate::proc::parking() { x86_64::instructions::interrupts::disable(); crate::proc::parked(cpu); loop { x86_64::instructions::hlt(); } }
+        x86_64::instructions::interrupts::enable_and_hlt();
+    }
+}

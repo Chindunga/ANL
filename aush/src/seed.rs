@@ -1,0 +1,67 @@
+//! First-boot provisioning: a Linux-style hierarchy (FHS) with Aurora's
+//! additions (`/public`, `/apps`) and three accounts.
+use crate::users::{format_users, Account};
+use alloc::string::String;
+use alloc::vec;
+use aurafs::{AuraFs, BlockDevice, NodeKind, Result, Sphere};
+
+/// The three demo accounts, each with a fresh file key; users' keys are
+/// escrowed to the admin. Returns the accounts and (uid, file key) pairs.
+pub fn default_accounts() -> (alloc::vec::Vec<Account>, alloc::vec::Vec<(u32, [u8; 32])>) {
+    let (admin, ak) = Account::create(0, "admin", true, "0000", "/root", None);
+    let to = admin.vault.as_ref().and_then(|v| v.admin_public);
+    let (alice, a) = Account::create(1000, "alice", false, "1111", "/home/alice", to);
+    let (bob, b) = Account::create(1001, "bob", false, "2222", "/home/bob", to);
+    (vec![admin, alice, bob], vec![(0, ak), (1000, a), (1001, b)])
+}
+
+pub fn populate<D: BlockDevice>(fs: &mut AuraFs<D>) -> Result<()> {
+    use NodeKind::*;
+    use Sphere::*;
+    const A: u32 = 1000;
+    const B: u32 = 1001;
+    for (p, o, s) in [
+        ("/bin", 0, System), ("/boot", 0, System), ("/dev", 0, System), ("/etc", 0, System), ("/etc/aura", 0, System),
+        ("/usr", 0, System), ("/usr/share", 0, System), ("/var", 0, System), ("/var/log", 0, System),
+        ("/apps", 0, System), ("/home", 0, System), ("/root", 0, Private), ("/tmp", 0, Public),
+        ("/public", 0, Public), ("/public/Reports", 0, Public), ("/public/Team", 0, Public),
+        ("/home/alice", A, Private), ("/home/alice/Documents", A, Private), ("/home/alice/Downloads", A, Private),
+        ("/home/alice/Pictures", A, Private), ("/home/alice/Projects", A, Private), ("/home/alice/Projects/aurora-os", A, Private),
+        ("/home/bob", B, Private), ("/home/bob/Pictures", B, Private),
+    ] {
+        fs.provision_dir(p, o, s)?;
+    }
+    let files: &[(&str, u32, Sphere, &str)] = &[
+        ("/etc/hostname", 0, System, "aurora\n"),
+        ("/etc/os-release", 0, System, "NAME=AuroraOS\nVERSION=0.8.0 (Vega)\nID=aurora\nFS=aurafs\n"),
+        ("/etc/motd", 0, System, "Welcome to AuroraOS. Type `calls` to list every command.\n"),
+        ("/home/alice/notes.md", A, Private, "# Notes\n\n- Ship AuraFS persistence test\n- Window manager: drag, focus, close\n- Shell: numbered call list\n\nRemember: Public files are readable by everyone; your home is yours alone.\n"),
+        ("/home/alice/todo.txt", A, Private, "1. review Q3 report draft\n2. share roadmap with the team\n3. back up Pictures\n"),
+        ("/home/alice/budget.csv", A, Private, "item,amount\nhardware,1200\nhosting,90\ncoffee,45\n"),
+        ("/home/alice/private.txt", A, Private, "Only alice (and the admin) can read this.\n"),
+        ("/home/alice/Documents/report.txt", A, Private, "Quarterly report\n\nRevenue grew in every region. Details in the Q3 draft.\n"),
+        ("/home/alice/Documents/Q3 report draft.md", A, Private, "# Q3 report (draft)\n\nSummary, numbers and next steps.\n"),
+        ("/home/alice/Projects/aurora-os/README.md", A, Private, "AuroraOS: Rust microkernel desktop.\n"),
+        ("/home/bob/report-final.txt", B, Private, "Bob's final report. Private to bob.\n"),
+        ("/home/bob/diary.txt", B, Private, "Dear diary, nobody else can read this.\n"),
+        ("/root/audit report.txt", 0, Private, "Admin audit: all homes isolated, one admin account.\n"),
+        ("/public/welcome.txt", 0, Public, "Welcome to the Public folder.\nEveryone can read files here; each person edits only their own.\n"),
+        ("/public/Reports/Annual report 2026.md", 0, Public, "# Annual report 2026\n\nPublished for every account on this machine.\n"),
+        ("/public/Team/roadmap.md", 0, Public, "# Roadmap\n\n1. AuraFS on disk  (done)\n2. Mouse + windows  (done)\n3. Scheduler and user mode\n4. Networking\n"),
+    ];
+    for (p, o, s, body) in files { fs.provision_file(p, *o, *s, File, body.as_bytes())?; }
+    for app in ["Files", "Terminal", "Find", "Settings", "Notes"] {
+        let mut p = String::from("/apps/"); p.push_str(app); p.push_str(".app");
+        let mut body = String::from("name="); body.push_str(app); body.push_str("\nkind=builtin\n");
+        fs.provision_file(&p, 0, System, App, body.as_bytes())?;
+    }
+    let (accounts, keys) = default_accounts();
+    fs.provision_file("/etc/aura/users", aurafs::SYSTEM_UID, Private, File, format_users(&accounts).as_bytes())?;
+    fs.provision_file("/var/log/boot.log", 0, System, File, b"")?;
+    fs.commit()?;
+    // Encrypt every Private file with its owner's key, then forget the keys:
+    // from here on only the right PIN (or the admin's escrow key) opens them.
+    for (uid, k) in keys { fs.unlock(uid, k); fs.encrypt_owned(uid)?; }
+    fs.lock_all();
+    Ok(())
+}

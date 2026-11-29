@@ -1,0 +1,14 @@
+//! Device drivers written in Rust: PCI enumeration, ACPI, AHCI (SATA),
+//! NVMe, USB (xHCI, EHCI and UHCI host controllers, hubs, HID + mass storage)
+//! and Intel e1000 Ethernet. The TCP/IP stack is smoltcp (`stack.rs`).
+pub mod acpi;
+pub mod ahci;
+pub mod e1000;
+pub mod ehci;
+pub mod mmio;
+pub mod nvme;
+pub mod pci;
+pub mod stack;
+pub mod uhci;
+pub mod usb;
+pub mod xhci;

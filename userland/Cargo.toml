@@ -1,0 +1,20 @@
+[package]
+name = "aurora-userland"
+version = "0.8.0"
+edition = "2021"
+description = "AuroraOS user-mode programs (ring 3, one private address space each)"
+
+[lib]
+path = "src/lib.rs"
+test = false
+
+[dependencies]
+linked_list_allocator = { version = "0.10", default-features = false, features = ["const_mut_refs"] }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+
+[profile.dev]
+panic = "abort"

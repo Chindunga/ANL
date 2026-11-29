@@ -1,0 +1,877 @@
+//! Aura Shell (`aush`): the AuroraOS command interpreter.
+//!
+//! A `Session` binds one signed-in account to an AuraFS volume and a `Host`
+//! (kernel services such as clock and memory). Commands are resolved through
+//! the numbered [Aura Call List](calls) and every file operation goes through
+//! AuraFS with the caller's credentials, so isolation is never the shell's
+//! job alone.
+#![no_std]
+extern crate alloc;
+
+pub mod calls;
+pub mod data;
+pub mod seed;
+pub mod users;
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use aurafs::{normalize, AuraFs, BlockDevice, Cred, FsError, NodeKind, Sphere};
+use aurora_gfx::provider::{style, Effect, Found, Item, Provider, Run};
+use calls::*;
+use udsp::{Index, Kind, User, Visibility};
+use users::{format_users, parse_users, Account};
+
+pub struct MemInfo { pub heap_used: u64, pub heap_total: u64, pub phys: u64 }
+
+/// Kernel services the shell may call.
+pub trait Host {
+    fn uptime_ms(&self) -> u64;
+    /// Seconds since 1970 (wall clock), 0 if unknown.
+    fn epoch(&self) -> u64 { 0 }
+    fn clock_text(&self) -> String;
+    fn mem(&self) -> MemInfo;
+    fn sys(&self) -> Vec<(String, String)>;
+    fn boot_log(&self) -> Vec<String>;
+    fn reboot(&mut self) {}
+    fn trace(&mut self, _line: &str) {}
+    /// Hardware report for calls 0x70..0x75 (`devices`, `drives`, `usb`, `net`, `cpu`).
+    fn hardware(&mut self, _call: u8, _args: &[&str]) -> Vec<String> { alloc::vec![String::from("no hardware access on this host")] }
+    fn power_off(&mut self) {}
+    /// Requests ACPI S3 sleep with an RTC wake alarm `secs` seconds later.
+    fn sleep(&mut self, _secs: u64) -> Result<String, String> { Err(String::from("sleep is not supported on this host")) }
+    /// Sleep support and history, for `power status`.
+    fn power_status(&self) -> Vec<String> { Vec::new() }
+    /// Starts a user-mode program image; returns its pid.
+    fn spawn(&mut self, _name: &str, _image: &[u8], _uid: u32, _user: &str) -> Result<u32, String> { Err(String::from("this host cannot run programs")) }
+    fn tasks(&self) -> Vec<String> { Vec::new() }
+    /// Ends `pid` if `uid` owns it (or `admin`).
+    fn end(&mut self, _pid: u32, _uid: u32, _admin: bool) -> Result<String, String> { Err(String::from("no such process")) }
+    /// Ed25519 public key that signs the programs in /bin (build key).
+    fn signing_key(&self) -> Option<[u8; 32]> { None }
+    /// Where the CSPRNG gets its entropy, for `random`.
+    fn entropy_source(&self) -> String { String::from("host counter (not a hardware source)") }
+}
+
+/// Wrong PINs allowed before sign-in pauses, and how long it pauses.
+pub const PIN_TRIES: u32 = 5;
+pub const PIN_HOLD_MS: u64 = 30_000;
+
+pub const SEARCH_ROOTS: [&str; 5] = ["/home", "/root", "/public", "/tmp", "/apps"];
+pub const APPS: [&str; 5] = ["Files", "Terminal", "Find", "Settings", "Notes"];
+
+pub struct Session<D: BlockDevice, H: Host> {
+    pub fs: AuraFs<D>,
+    pub host: H,
+    pub accounts: Vec<Account>,
+    pub me: Account,
+    pub cwd: String,
+    index: Index,
+    index_dirty: bool,
+    fails: u32,
+    hold_until: u64,
+}
+
+/// Daily sleep/wake schedule (`sleep=HH:MM`, `wake=HH:MM`).
+pub const POWER_FILE: &str = "/etc/aura/power";
+
+/// "HH:MM" -> minutes after midnight.
+pub fn hhmm(s: &str) -> Option<u32> {
+    let (h, m) = s.split_once(':')?;
+    let (h, m) = (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?);
+    if h < 24 && m < 60 { Some(h * 60 + m) } else { None }
+}
+
+/// The saved schedule as (sleep, wake) minutes after midnight.
+pub fn read_schedule<D: BlockDevice>(fs: &mut AuraFs<D>) -> Option<(u32, u32)> {
+    let b = fs.read_file(&Cred::KERNEL, POWER_FILE).ok()?;
+    let t = core::str::from_utf8(&b).ok()?;
+    let (mut sl, mut wk) = (None, None);
+    for l in t.lines() {
+        if let Some(v) = l.strip_prefix("sleep=") { sl = hhmm(v.trim()); }
+        if let Some(v) = l.strip_prefix("wake=") { wk = hhmm(v.trim()); }
+    }
+    Some((sl?, wk?))
+}
+
+pub fn human(bytes: u64) -> String {
+    if bytes < 1024 { return format!("{} B", bytes); }
+    let units = ["KiB", "MiB", "GiB", "TiB"];
+    let mut v = bytes as f64 / 1024.0;
+    let mut u = 0;
+    while v >= 1024.0 && u < units.len() - 1 { v /= 1024.0; u += 1; }
+    format!("{}.{} {}", v as u64, ((v - (v as u64) as f64) * 10.0) as u64, units[u])
+}
+
+pub fn tokenize(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let (mut quoted, mut any) = (false, false);
+    for ch in line.chars() {
+        match ch {
+            '"' => { quoted = !quoted; any = true; }
+            c if c.is_whitespace() && !quoted => { if any { out.push(core::mem::take(&mut cur)); any = false; } }
+            c => { cur.push(c); any = true; }
+        }
+    }
+    if any { out.push(cur); }
+    out
+}
+
+fn err(cmd: &str, e: impl AsRef<str>) -> String { format!("{}{}: {}", style::ERR, cmd, e.as_ref()) }
+
+impl<D: BlockDevice, H: Host> Session<D, H> {
+    pub fn new(mut fs: AuraFs<D>, host: H, user: &str) -> Self {
+        let accounts = fs.read_file(&Cred::KERNEL, "/etc/aura/users").ok()
+            .map(|b| parse_users(&String::from_utf8_lossy(&b))).filter(|v| !v.is_empty())
+            .unwrap_or_else(|| seed::default_accounts().0);
+        // 0.7 disks: the accounts file belonged to the admin; it moves to the
+        // system owner so it is never encrypted with a user key.
+        if fs.stat(&Cred::KERNEL, "/etc/aura/users").map(|s| s.owner == aurafs::ADMIN_UID).unwrap_or(false) {
+            let _ = fs.chown(&Cred::KERNEL, "/etc/aura/users", aurafs::SYSTEM_UID);
+        }
+        for a in &accounts { if a.vault.is_some() { fs.require_encryption(a.uid); } }
+        let me = accounts.iter().find(|a| a.name == user).cloned().unwrap_or_else(|| accounts[0].clone());
+        let cwd = me.home.clone();
+        Self { fs, host, accounts, me, cwd, index: Index::new(), index_dirty: true, fails: 0, hold_until: 0 }
+    }
+
+    pub fn cred(&self) -> Cred { Cred { uid: self.me.uid, admin: self.me.admin } }
+    pub fn udsp_user(&self) -> User { User::new(&self.me.name, self.me.admin) }
+
+    fn owner_name(&self, uid: u32) -> String {
+        if uid == aurafs::SYSTEM_UID { return String::from("system"); }
+        self.accounts.iter().find(|a| a.uid == uid).map(|a| a.name.clone()).unwrap_or_else(|| format!("#{}", uid))
+    }
+
+    /// Expands `~` and resolves relative paths against the current folder.
+    pub fn abs(&self, p: &str) -> String {
+        if p == "~" { return self.me.home.clone(); }
+        if let Some(rest) = p.strip_prefix("~/") { return normalize(&self.me.home, rest); }
+        normalize(&self.cwd, p)
+    }
+
+    /// Shows home-relative paths as `~/...`.
+    pub fn pretty(&self, p: &str) -> String {
+        if p == self.me.home { return String::from("~"); }
+        match p.strip_prefix(self.me.home.as_str()) {
+            Some(r) if r.starts_with('/') => format!("~{}", r),
+            _ => p.to_string(),
+        }
+    }
+
+    pub fn index_len(&mut self) -> usize { self.ensure_index(); self.index.len() }
+
+    fn ensure_index(&mut self) {
+        if !self.index_dirty { return; }
+        let mut rows: Vec<(String, String, NodeKind, Sphere, u32)> = Vec::new();
+        for root in SEARCH_ROOTS {
+            let _ = self.fs.walk(&Cred::KERNEL, root, &mut |path, it| {
+                rows.push((it.name.clone(), path.to_string(), it.kind, it.sphere, it.owner));
+            });
+        }
+        let mut idx = Index::new();
+        for (name, path, kind, sphere, owner) in rows {
+            let vis = match sphere {
+                Sphere::Private => Visibility::Private(self.owner_name(owner)),
+                Sphere::Public => Visibility::Public,
+                Sphere::System => Visibility::System,
+            };
+            let (name, kind) = match kind {
+                NodeKind::Dir => (name, Kind::Folder),
+                NodeKind::App => (name.trim_end_matches(".app").to_string(), Kind::App),
+                _ => (name, Kind::Document),
+            };
+            idx.add(&name, &path, kind, vis);
+        }
+        for s in ["Display", "Keyboard", "Users & Privacy", "Network", "Reports & Diagnostics"] {
+            idx.add(s, &format!("settings://{}", s), Kind::Setting, Visibility::System);
+        }
+        self.index = idx;
+        self.index_dirty = false;
+    }
+
+    fn admin_public(&self) -> Option<[u8; 32]> {
+        self.accounts.iter().find(|a| a.admin).and_then(|a| a.vault.as_ref()?.admin_public)
+    }
+
+    /// Checks `pin` for account `uid`, upgrades old records, and unlocks that
+    /// account's files (and, for the admin, every escrowed key). Other keys
+    /// are erased first. Returns status lines.
+    pub fn sign_in(&mut self, uid: u32, pin: &str) -> Result<Vec<String>, String> {
+        let now = self.host.uptime_ms();
+        if now < self.hold_until { return Err(format!("too many wrong PINs; try again in {} s", (self.hold_until - now + 999) / 1000)); }
+        let Some(i) = self.accounts.iter().position(|a| a.uid == uid) else { return Err(String::from("no such account")) };
+        let acc = self.accounts[i].clone();
+        let Some(u) = users::check(&acc, pin) else {
+            self.fails += 1;
+            if self.fails >= PIN_TRIES { self.fails = 0; self.hold_until = now + PIN_HOLD_MS; return Err(format!("wrong PIN; sign-in paused for {} s", PIN_HOLD_MS / 1000)); }
+            return Err(String::from("wrong PIN"));
+        };
+        self.fails = 0;
+        let mut notes = Vec::new();
+        let apub = self.admin_public();
+        let mut dirty = false;
+        let (fk, xs) = match (u.kek, acc.vault.is_some()) {
+            (Some(kek), true) => {
+                let fk = acc.file_key(&kek).ok_or_else(|| String::from("key vault damaged: the file key failed authentication"))?;
+                let xs = if acc.admin { Some(acc.escrow_secret(&kek).ok_or_else(|| String::from("key vault damaged: escrow key failed authentication"))?) } else { None };
+                if !acc.admin && acc.vault.as_ref().map(|v| v.escrow.is_none()).unwrap_or(false) {
+                    if let Some(p) = apub { self.accounts[i].set_escrow(&p, &fk); dirty = true; notes.push(String::from("file key escrowed to the admin")); }
+                }
+                (fk, xs)
+            }
+            _ => {
+                let (fk, xs) = self.accounts[i].rekey(pin, None, None, apub);
+                dirty = true;
+                notes.push(format!("PIN storage upgraded to {} and a file encryption key created", users::scheme(&self.accounts[i])));
+                (fk, xs)
+            }
+        };
+        if dirty { self.save_accounts().map_err(|e| String::from(e.as_str()))?; }
+        self.fs.lock_all();
+        self.fs.unlock(uid, fk);
+        let mut moved = self.fs.encrypt_owned(uid).unwrap_or(0);
+        if let Some(xs) = xs {
+            let others: Vec<Account> = self.accounts.iter().filter(|a| a.uid != uid).cloned().collect();
+            let mut n = 0;
+            for o in others {
+                if let Some(k) = o.escrowed_key(&xs) { self.fs.unlock(o.uid, k); moved += self.fs.encrypt_owned(o.uid).unwrap_or(0); n += 1; }
+            }
+            notes.push(format!("admin escrow: unlocked {} other account(s)", n));
+        }
+        if moved > 0 { notes.push(format!("encrypted {} file(s) that were still stored as plaintext", moved)); }
+        Ok(notes)
+    }
+
+    fn save_accounts(&mut self) -> Result<(), FsError> {
+        let body = format_users(&self.accounts);
+        self.fs.write_file(&Cred::KERNEL, "/etc/aura/users", body.as_bytes(), false)
+    }
+
+    /// Runs one command line.
+    pub fn exec(&mut self, line: &str) -> Run {
+        let mut r = Run::default();
+        let argv = tokenize(line);
+        let Some(word) = argv.first() else { return r };
+        let Some(id) = resolve(word) else {
+            r.lines.push(err(word, "unknown call. Type `calls` to list them."));
+            let common = |n: &str| n.bytes().zip(word.bytes()).take_while(|(a, b)| a == b).count();
+            let best = CALLS.iter().map(|c| common(c.name)).max().unwrap_or(0);
+            let near: Vec<&str> = if best == 0 { Vec::new() } else {
+                CALLS.iter().filter(|c| common(c.name) == best).map(|c| c.name).take(3).collect()
+            };
+            if !near.is_empty() { r.lines.push(format!("{}  did you mean: {}", style::DIM, near.join(", "))); }
+            return r;
+        };
+        let name = def(id).map(|d| d.name).unwrap_or("?");
+        let args: Vec<&str> = argv[1..].iter().map(|s| s.as_str()).collect();
+        self.dispatch(id, name, &args, &mut r);
+        r
+    }
+
+    /// Runs one already-resolved call for the system-call path: the user-mode
+    /// shell sends the call number and its arguments, the kernel runs it here
+    /// with the credentials of the calling process (set in `me` by the kernel).
+    pub fn call(&mut self, id: u8, args: &[&str]) -> Run {
+        let mut r = Run::default();
+        match def(id) {
+            Some(d) => self.dispatch(id, d.name, args, &mut r),
+            None => r.lines.push(err("call", format!("{:#04x} is not in the call list", id))),
+        }
+        r
+    }
+
+    fn need(&self, args: &[&str], n: usize, name: &str, r: &mut Run) -> bool {
+        if args.len() >= n { return true; }
+        let usage = CALLS.iter().find(|c| c.name == name).map(|c| c.args).unwrap_or("");
+        r.lines.push(err(name, format!("usage: {} {}", name, usage)));
+        false
+    }
+
+    fn dispatch(&mut self, id: u8, name: &str, a: &[&str], r: &mut Run) {
+        let c = self.cred();
+        let out = &mut r.lines;
+        macro_rules! fs_try { ($e:expr) => { match $e { Ok(v) => v, Err(e) => { out.push(err(name, e.as_str())); return; } } }; }
+        match id {
+            CALLS_ => {
+                if let Some(w) = a.first() {
+                    match resolve(w).and_then(def) {
+                        Some(d) => {
+                            out.push(format!("{}{:#04x}  {} {}", style::HEAD, d.id, d.name, d.args));
+                            out.push(format!("      {}", d.about));
+                            if !d.alias.is_empty() { out.push(format!("{}      also answers to `{}`", style::DIM, d.alias)); }
+                        }
+                        None => out.push(err(name, "no such call")),
+                    }
+                    return;
+                }
+                out.push(format!("{}Aura Call List  -  {} calls", style::HEAD, CALLS.len()));
+                for g in Group::ALL {
+                    out.push(format!("{}{}", style::DIM, g.title()));
+                    let mut v: Vec<&CallDef> = CALLS.iter().filter(|d| Group::of(d.id) == g).collect();
+                    v.sort_by_key(|d| d.id);
+                    for d in v {
+                        let alias = if d.alias.is_empty() { String::from("-") } else { d.alias.to_string() };
+                        out.push(format!("  {:#04x}  {:<8}{:<9}{}", d.id, d.name, alias, d.about));
+                    }
+                }
+            }
+            LOOK => {
+                let p = self.abs(a.first().copied().unwrap_or("."));
+                let items = fs_try!(self.fs.list(&c, &p));
+                if items.is_empty() { out.push(format!("{}  (empty)", style::DIM)); }
+                for it in items {
+                    let dir = it.kind == NodeKind::Dir;
+                    let size = if dir { String::from("-") } else { human(it.size) };
+                    let owner = self.owner_name(it.owner);
+                    let st = if dir { style::ACCENT.to_string() } else if it.kind == NodeKind::App { style::OK.to_string() } else { String::new() };
+                    let nm = if dir { format!("{}/", it.name) } else { it.name };
+                    out.push(format!("{}{:<8} {:<6} {:>9}  {}", st, it.sphere.as_str(), owner, size, nm));
+                }
+            }
+            GO => {
+                let p = self.abs(a.first().copied().unwrap_or("~"));
+                let st = fs_try!(self.fs.stat(&c, &p));
+                if st.kind != NodeKind::Dir { out.push(err(name, FsError::NotDir.as_str())); return; }
+                self.cwd = p;
+            }
+            HERE => out.push(self.cwd.clone()),
+            READ => {
+                if !self.need(a, 1, name, r) { return; }
+                let out = &mut r.lines;
+                let p = self.abs(a[0]);
+                let data = match self.fs.read_file(&c, &p) { Ok(d) => d, Err(e) => { out.push(err(name, e.as_str())); return; } };
+                let text = String::from_utf8_lossy(&data);
+                for l in text.lines() { out.push(l.to_string()); }
+            }
+            NEW => {
+                if !self.need(a, 1, name, r) { return; }
+                let out = &mut r.lines;
+                let p = self.abs(a[0]);
+                match self.fs.touch(&c, &p) { Ok(()) => self.index_dirty = true, Err(e) => out.push(err(name, e.as_str())) }
+            }
+            NEST => {
+                if !self.need(a, 1, name, r) { return; }
+                let out = &mut r.lines;
+                let p = self.abs(a[0]);
+                match self.fs.make_dir(&c, &p) { Ok(()) => self.index_dirty = true, Err(e) => out.push(err(name, e.as_str())) }
+            }
+            PUT | ADD => {
+                if !self.need(a, 2, name, r) { return; }
+                let out = &mut r.lines;
+                let p = self.abs(a[0]);
+                let mut text = a[1..].join(" ");
+                text.push('\n');
+                match self.fs.write_file(&c, &p, text.as_bytes(), id == ADD) {
+                    Ok(()) => { self.index_dirty = true; out.push(format!("{}wrote {} to {}", style::OK, human(text.len() as u64), self.pretty(&p))); }
+                    Err(e) => out.push(err(name, e.as_str())),
+                }
+            }
+            DROP => {
+                if !self.need(a, 1, name, r) { return; }
+                let out = &mut r.lines;
+                let p = self.abs(a[0]);
+                match self.fs.remove(&c, &p) { Ok(()) => self.index_dirty = true, Err(e) => out.push(err(name, e.as_str())) }
+            }
+            MOVE | DUP => {
+                if !self.need(a, 2, name, r) { return; }
+                let out = &mut r.lines;
+                let (f, t) = (self.abs(a[0]), self.abs(a[1]));
+                let res = if id == MOVE { self.fs.rename(&c, &f, &t) } else { self.fs.copy(&c, &f, &t) };
+                match res { Ok(()) => self.index_dirty = true, Err(e) => out.push(err(name, e.as_str())) }
+            }
+            INFO => {
+                if !self.need(a, 1, name, r) { return; }
+                let out = &mut r.lines;
+                let p = self.abs(a[0]);
+                let st = match self.fs.stat(&c, &p) { Ok(s) => s, Err(e) => { out.push(err(name, e.as_str())); return; } };
+                let kind = match st.kind { NodeKind::Dir => "folder", NodeKind::App => "app", _ => "file" };
+                out.push(format!("{}{}", style::HEAD, self.pretty(&p)));
+                out.push(format!("  kind      {}", kind));
+                out.push(format!("  sphere    {}", st.sphere.as_str()));
+                out.push(format!("  owner     {} (uid {})", self.owner_name(st.owner), st.owner));
+                out.push(format!("  size      {}  ({} blocks, {} extents)", human(st.size), st.blocks, st.extents));
+                out.push(format!("  inode     {}", st.ino));
+                out.push(format!("  modified  {}", st.mtime));
+            }
+            TREE => {
+                let p = self.abs(a.first().copied().unwrap_or("."));
+                let mut rows: Vec<(usize, String, bool)> = Vec::new();
+                let depth0 = p.matches('/').count() - (p == "/") as usize;
+                let res = self.fs.walk(&c, &p, &mut |path, it| {
+                    let d = path.matches('/').count() - depth0 - 1;
+                    rows.push((d, it.name.clone(), it.kind == NodeKind::Dir));
+                });
+                let out = &mut r.lines;
+                if let Err(e) = res { out.push(err(name, e.as_str())); return; }
+                out.push(format!("{}{}", style::ACCENT, self.pretty(&p)));
+                for (d, n, dir) in rows.iter().take(200) {
+                    let pad: String = core::iter::repeat("  ").take(*d + 1).collect();
+                    out.push(format!("{}{}{}{}", if *dir { style::ACCENT.to_string() } else { String::new() }, pad, n, if *dir { "/" } else { "" }));
+                }
+            }
+            SHARE | SEAL => {
+                if !self.need(a, 1, name, r) { return; }
+                let out = &mut r.lines;
+                let p = self.abs(a[0]);
+                let s = if id == SHARE { Sphere::Public } else { Sphere::Private };
+                match self.fs.set_sphere(&c, &p, s) {
+                    Ok(()) => { self.index_dirty = true; out.push(format!("{}{} is now {}", style::OK, self.pretty(&p), s.as_str())); }
+                    Err(e) => out.push(err(name, e.as_str())),
+                }
+            }
+            SEEK => {
+                if !self.need(a, 1, name, r) { return; }
+                let q = a.join(" ");
+                self.ensure_index();
+                let user = self.udsp_user();
+                let hits = self.index.query(&user, &q, 12);
+                let lines: Vec<String> = hits.iter().map(|h| {
+                    let badge = match &h.entry.vis { Visibility::Private(_) => "private", Visibility::Public => "public", Visibility::System => if h.entry.kind == Kind::App { "app" } else { "system" } };
+                    let st = if matches!(h.entry.vis, Visibility::Private(_)) { style::ACCENT.to_string() } else { String::new() };
+                    format!("{}{:<8} {}", st, badge, self.pretty(&h.entry.path))
+                }).collect();
+                let out = &mut r.lines;
+                if lines.is_empty() { out.push(format!("{}no results for \"{}\" in places you can access", style::DIM, q)); }
+                else { out.push(format!("{}{} results for \"{}\" (your files + public)", style::DIM, lines.len(), q)); out.extend(lines); }
+            }
+            INDEX => {
+                self.index_dirty = true;
+                let n = self.index_len();
+                r.lines.push(format!("{}search index rebuilt: {} entries across {}", style::OK, n, SEARCH_ROOTS.join(" ")));
+            }
+            ME => {
+                out.push(format!("{}{}", style::HEAD, self.me.name));
+                out.push(format!("  uid {}  -  {}  -  home {}", self.me.uid, if self.me.admin { "admin (full access)" } else { "standard (own files + public)" }, self.me.home));
+            }
+            PEOPLE => {
+                for acc in &self.accounts {
+                    let me = if acc.uid == self.me.uid { "  <- you" } else { "" };
+                    out.push(format!("{}{:>5}  {:<8} {:<6} {}{}", if acc.admin { style::ACCENT.to_string() } else { String::new() }, acc.uid, acc.name, if acc.admin { "admin" } else { "user" }, acc.home, me));
+                    if self.me.admin { out.push(format!("{}         PIN: {}", style::DIM, users::scheme(acc))); }
+                }
+            }
+            BECOME => {
+                if !self.need(a, 1, name, r) { return; }
+                let out = &mut r.lines;
+                let Some(acc) = self.accounts.iter().find(|x| x.name == a[0]).cloned() else { out.push(err(name, "no such account")); return; };
+                match a.get(1) {
+                    Some(pin) => match self.sign_in(acc.uid, pin) {
+                        Ok(notes) => { for n in notes { out.push(format!("{}  {}", style::DIM, n)); } }
+                        Err(e) if !self.me.admin => { out.push(err(name, e)); return; }
+                        Err(_) => { let k = self.fs.key_of(acc.uid); self.fs.lock_all(); if let Some(k) = k { self.fs.unlock(acc.uid, k); } }
+                    },
+                    None if self.me.admin => {
+                        // The admin may switch without a PIN, carrying only that
+                        // account's escrowed key.
+                        let k = self.fs.key_of(acc.uid);
+                        self.fs.lock_all();
+                        if let Some(k) = k { self.fs.unlock(acc.uid, k); }
+                    }
+                    None => { out.push(err(name, "a PIN is required")); return; }
+                }
+                let acc = self.accounts.iter().find(|x| x.uid == acc.uid).cloned().unwrap_or(acc);
+                self.me = acc;
+                self.cwd = self.me.home.clone();
+                let lock = if self.fs.is_unlocked(self.me.uid) { "files unlocked" } else { "files locked" };
+                out.push(format!("{}signed in as {} ({})", style::OK, self.me.name, lock));
+                r.effects.push(Effect::UserChanged);
+                self.index_dirty = true;
+            }
+            UNLOCK => {
+                if !self.need(a, 1, name, r) { return; }
+                let out = &mut r.lines;
+                match self.sign_in(self.me.uid, a[0]) {
+                    Ok(notes) => {
+                        for n in notes { out.push(format!("{}  {}", style::DIM, n)); }
+                        out.push(format!("{}unlocked: {}'s files are decrypted on read with XChaCha20-Poly1305", style::OK, self.me.name));
+                        r.effects.push(Effect::UserChanged);
+                    }
+                    Err(e) => out.push(err(name, e)),
+                }
+            }
+            LOCK => {
+                self.fs.lock_all();
+                out.push(format!("{}locked: file keys erased from memory; `unlock <pin>` to open them again", style::OK));
+                r.effects.push(Effect::UserChanged);
+            }
+            VAULT => {
+                let st = self.fs.crypto_stats();
+                let c = users::cost();
+                out.push(format!("{}Encryption at rest", style::HEAD));
+                out.push(format!("  cipher    XChaCha20-Poly1305, 256-bit key per account, random 192-bit nonce per write"));
+                out.push(format!("  binding   each file is authenticated with its inode and owner"));
+                out.push(format!("  PINs      Argon2id v1.3, {} MiB, {} passes; HKDF-SHA256 splits verifier and key-encryption key", c.m_kib / 1024, c.t));
+                out.push(format!("  files     {} encrypted, {} private still plaintext (encrypted at their owner's next sign-in)", st.encrypted, st.private_plain));
+                out.push(format!("  you       {} ({})", self.me.name, if self.fs.is_unlocked(self.me.uid) { "unlocked" } else { "locked: `unlock <pin>`" }));
+                match self.admin_public() {
+                    Some(p) => out.push(format!("  escrow    X25519 sealed boxes to the admin key {}", aurora_crypto::sign::fingerprint(&p))),
+                    None => out.push(String::from("  escrow    admin key not created yet (admin signs in once)")),
+                }
+                out.push(format!("  unlocked  {} of {} account key(s) in memory", st.unlocked, st.owners));
+                out.push(format!("{}  names, sizes and folder structure are not encrypted", style::DIM));
+            }
+            RANDOM => {
+                let n = a.first().and_then(|x| x.parse::<usize>().ok()).unwrap_or(32).clamp(1, 256);
+                let mut b = alloc::vec![0u8; n];
+                aurora_crypto::rng::fill(&mut b);
+                out.push(aurora_crypto::hex(&b));
+                let (total, reseeds) = aurora_crypto::rng::stats();
+                out.push(format!("{}  ChaCha20 DRBG with fast key erasure; entropy {}; {} bytes served, {} reseeds", style::DIM, self.host.entropy_source(), total, reseeds));
+            }
+            TRUST => {
+                let Some(pk) = self.host.signing_key() else { out.push(err(name, "no signing key on this host")); return; };
+                out.push(format!("{}Program signatures  -  Ed25519, AuroraOS build key {}", style::HEAD, aurora_crypto::sign::fingerprint(&pk)));
+                let names: Vec<String> = match a.first() {
+                    Some(p) => alloc::vec![p.to_string()],
+                    None => fs_try!(self.fs.list(&c, "/bin")).into_iter().map(|l| l.name).collect(),
+                };
+                for n in names {
+                    let path = if n.contains('/') { self.abs(&n) } else { format!("/bin/{}", n) };
+                    let prog = path.rsplit('/').next().unwrap_or("").to_string();
+                    match self.fs.read_file(&c, &path) {
+                        Ok(img) => {
+                            let (v, body) = aurora_crypto::sign::verify_program(&pk, &prog, &img);
+                            let t = match v {
+                                aurora_crypto::sign::Check::Valid => format!("{}  {:<10} valid    {} bytes, SHA-256 {}", style::OK, prog, body.len(), &data::sha256_hex(body)[..16]),
+                                aurora_crypto::sign::Check::Invalid => format!("{}  {:<10} INVALID  signature does not match: will not run", style::ERR, prog),
+                                aurora_crypto::sign::Check::Unsigned => format!("{}  {:<10} unsigned  will not run", style::ERR, prog),
+                            };
+                            out.push(t);
+                        }
+                        Err(e) => out.push(err(name, format!("{}: {}", n, e.as_str()))),
+                    }
+                }
+            }
+            ENROL => {
+                if !self.need(a, 2, name, r) { return; }
+                let out = &mut r.lines;
+                if !self.me.admin { out.push(err(name, "only the admin can create accounts")); return; }
+                let n = a[0];
+                if self.accounts.iter().any(|x| x.name == n) { out.push(err(name, FsError::Exists.as_str())); return; }
+                if n.is_empty() || !n.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit()) { out.push(err(name, "names are lowercase letters and digits")); return; }
+                let uid = self.accounts.iter().map(|x| x.uid).max().unwrap_or(999).max(999) + 1;
+                let home = format!("/home/{}", n);
+                if let Err(e) = self.fs.provision_dir(&home, uid, Sphere::Private) { out.push(err(name, e.as_str())); return; }
+                let (acc, fk) = Account::create(uid, n, false, a[1], &home, self.admin_public());
+                self.accounts.push(acc);
+                self.fs.unlock(uid, fk);
+                match self.save_accounts() {
+                    Ok(()) => out.push(format!("{}created {} (uid {}) with private home {}; file key wrapped with Argon2id and escrowed to the admin", style::OK, n, uid, home)),
+                    Err(e) => out.push(err(name, e.as_str())),
+                }
+                self.index_dirty = true;
+            }
+            REPIN => {
+                if !self.need(a, 2, name, r) { return; }
+                let out = &mut r.lines;
+                if a[1].len() < 4 || a[1].len() > 64 { out.push(err(name, "a PIN is 4 to 64 characters")); return; }
+                let uid = self.me.uid;
+                // Signing in again verifies the old PIN and loads the keys to re-wrap.
+                if let Err(e) = self.sign_in(uid, a[0]) { out.push(err(name, e)); return; }
+                let fk = self.fs.key_of(uid);
+                let kek = self.accounts.iter().find(|x| x.uid == uid).and_then(|x| users::check(x, a[0])).and_then(|u| u.kek);
+                let xs = if self.me.admin { kek.and_then(|k| self.accounts.iter().find(|x| x.uid == uid)?.escrow_secret(&k)) } else { None };
+                let apub = self.admin_public();
+                if let Some(x) = self.accounts.iter_mut().find(|x| x.uid == uid) { x.rekey(a[1], fk, xs, apub); self.me = x.clone(); }
+                match self.save_accounts() {
+                    Ok(()) => out.push(format!("{}PIN changed; stored as {}", style::OK, users::scheme(&self.me))),
+                    Err(e) => out.push(err(name, e.as_str())),
+                }
+            }
+            PACK => {
+                if !self.need(a, 1, name, r) { return; }
+                let out = &mut r.lines;
+                macro_rules! t { ($e:expr) => { match $e { Ok(v) => v, Err(e) => { out.push(err(name, e.as_str())); return; } } }; }
+                let p = self.abs(a[0]);
+                let data = t!(self.fs.read_file(&c, &p));
+                let base = p.rsplit('/').next().unwrap_or("");
+                let gz = data::gzip(&data, base, self.host.epoch() as u32);
+                let dst = format!("{}.gz", p);
+                if self.fs.stat(&c, &dst).is_err() { t!(self.fs.touch(&c, &dst)); }
+                t!(self.fs.write_file(&c, &dst, &gz, false));
+                let pct = if data.is_empty() { 100 } else { gz.len() * 100 / data.len() };
+                out.push(format!("{}{} -> {}  {} -> {} ({}%), DEFLATE by miniz_oxide, CRC-32 {:08x}", style::OK, base, dst.rsplit('/').next().unwrap_or(""), human(data.len() as u64), human(gz.len() as u64), pct, crc32fast::hash(&data)));
+                self.index_dirty = true;
+            }
+            UNPACK => {
+                if !self.need(a, 1, name, r) { return; }
+                let out = &mut r.lines;
+                macro_rules! t { ($e:expr) => { match $e { Ok(v) => v, Err(e) => { out.push(err(name, e.as_str())); return; } } }; }
+                let p = self.abs(a[0]);
+                let gz = t!(self.fs.read_file(&c, &p));
+                let (data, stored) = match data::gunzip(&gz) { Ok(v) => v, Err(e) => { out.push(err(name, e)); return; } };
+                let dst = match a.get(1) {
+                    Some(t) => self.abs(t),
+                    None => match p.strip_suffix(".gz") { Some(s) => String::from(s), None => format!("{}.out", p) },
+                };
+                if self.fs.stat(&c, &dst).is_err() { t!(self.fs.touch(&c, &dst)); }
+                t!(self.fs.write_file(&c, &dst, &data, false));
+                out.push(format!("{}{} -> {}  {} (CRC-32 ok{})", style::OK, a[0], dst, human(data.len() as u64),
+                    stored.map(|n| format!(", stored name {}", n)).unwrap_or_default()));
+                self.index_dirty = true;
+            }
+            SUM => {
+                if !self.need(a, 1, name, r) { return; }
+                let out = &mut r.lines;
+                for f in a {
+                    let p = self.abs(f);
+                    match self.fs.read_file(&c, &p) {
+                        Ok(d) => out.push(format!("{}  {}", data::sha256_hex(&d), f)),
+                        Err(e) => out.push(err(name, format!("{}: {}", f, e.as_str()))),
+                    }
+                }
+            }
+            SYS => {
+                for (k, v) in self.host.sys() { out.push(format!("  {:<10}{}", k, v)); }
+                out.push(format!("  {:<10}AuraFS v{} \"{}\", mount #{}", "volume", aurafs::VERSION, self.fs.label(), self.fs.mounts()));
+                out.push(format!("  {:<10}{}", "uptime", fmt_uptime(self.host.uptime_ms())));
+            }
+            MEM => {
+                let m = self.host.mem();
+                out.push(format!("  heap      {} used of {}", human(m.heap_used), human(m.heap_total)));
+                out.push(format!("  physical  {} usable", human(m.phys)));
+            }
+            UP => out.push(format!("up {}", fmt_uptime(self.host.uptime_ms()))),
+            TIME => out.push(self.host.clock_text()),
+            DISK => {
+                let u = self.fs.usage();
+                let bs = aurafs::BLOCK as u64;
+                out.push(format!("{}{}  (AuraFS v{}, serial {:08x})", style::HEAD, self.fs.label(), aurafs::VERSION, self.fs.serial()));
+                out.push(format!("  size     {}", human(u.blocks * bs)));
+                out.push(format!("  used     {}", human((u.blocks - u.free_blocks) * bs)));
+                out.push(format!("  free     {}", human(u.free_blocks * bs)));
+                out.push(format!("  inodes   {} of {} free", u.free_inodes, u.inodes));
+                out.push(format!("  mounts   {}", self.fs.mounts()));
+            }
+            LOG => out.extend(self.host.boot_log()),
+            SYNC => match self.fs.sync() { Ok(()) => out.push(format!("{}volume synced", style::OK)), Err(e) => out.push(err(name, e.as_str())) },
+            RESTART => {
+                let _ = self.fs.sync();
+                out.push(format!("{}synced, restarting...", style::OK));
+                self.host.reboot();
+            }
+            WIPE => r.effects.push(Effect::Clear),
+            SAY => out.push(a.join(" ")),
+            OPEN => {
+                if !self.need(a, 1, name, r) { return; }
+                let out = &mut r.lines;
+                let t = a.join(" ");
+                if let Some(app) = APPS.iter().find(|x| x.eq_ignore_ascii_case(&t)) {
+                    r.effects.push(Effect::OpenApp(app.to_string()));
+                    return;
+                }
+                let p = self.abs(&t);
+                match self.fs.stat(&c, &p) {
+                    Ok(st) if st.kind == NodeKind::Dir => r.effects.push(Effect::OpenFolder(p)),
+                    Ok(st) if st.kind == NodeKind::App => {
+                        let n = p.rsplit('/').next().unwrap_or("").trim_end_matches(".app").to_string();
+                        r.effects.push(Effect::OpenApp(n));
+                    }
+                    Ok(_) => r.effects.push(Effect::OpenFile(p)),
+                    Err(e) => out.push(err(name, e.as_str())),
+                }
+            }
+            SHUT => {
+                if !self.need(a, 1, name, r) { return; }
+                let out = &mut r.lines;
+                match APPS.iter().find(|x| x.eq_ignore_ascii_case(a[0])) {
+                    Some(app) => r.effects.push(Effect::Close(app.to_string())),
+                    None => out.push(err(name, "no such app")),
+                }
+            }
+            WINS => r.effects.push(Effect::Windows),
+            RUN => {
+                if !self.need(a, 1, name, r) { return; }
+                let out = &mut r.lines;
+                let path = if a[0].contains('/') { self.abs(a[0]) } else { format!("/bin/{}", a[0]) };
+                // Read with the caller's credentials: you can only run what you may read.
+                let image = match self.fs.read_file(&c, &path) { Ok(v) => v, Err(e) => { out.push(err(name, e.as_str())); return; } };
+                let prog = path.rsplit('/').next().unwrap_or("?").to_string();
+                match self.host.spawn(&prog, &image, self.me.uid, &self.me.name) {
+                    Ok(pid) => out.push(format!("{}started {} as pid {} ({} bytes, user mode, private address space)", style::OK, prog, pid, image.len())),
+                    Err(e) => out.push(err(name, e)),
+                }
+            }
+            TASKS => {
+                let t = self.host.tasks();
+                if t.is_empty() { out.push(err(name, "no scheduler on this host")); } else { out.extend(t); }
+            }
+            END => {
+                if !self.need(a, 1, name, r) { return; }
+                let out = &mut r.lines;
+                match a[0].parse::<u32>() {
+                    Ok(pid) => match self.host.end(pid, self.me.uid, self.me.admin) {
+                        Ok(m) => out.push(format!("{}{}", style::OK, m)),
+                        Err(e) => out.push(err(name, e)),
+                    },
+                    Err(_) => out.push(err(name, "pid must be a number")),
+                }
+            }
+            PROGS => {
+                let l = fs_try!(self.fs.list(&c, "/bin"));
+                out.push(format!("{}Programs in /bin  -  start one with `run <name>`", style::HEAD));
+                for x in l { out.push(format!("  {:<12}{}", x.name, human(self.fs.stat(&c, &format!("/bin/{}", x.name)).map(|s| s.size).unwrap_or(0)))); }
+            }
+            NET if a.first() == Some(&"serve") && !self.me.admin => out.push(err(name, "only the admin can open a server port")),
+            DEVICES | DRIVES | USB | NET | CPU => out.extend(self.host.hardware(id, a)),
+            POWER => match a.first().copied() {
+                None | Some("off") => {
+                    let _ = self.fs.sync();
+                    if !self.me.admin { out.push(err(name, "only the admin can power off")); return; }
+                    out.push(format!("{}synced, powering off...", style::OK));
+                    self.host.power_off();
+                }
+                Some("sleep") => {
+                    let secs = match a.get(1).map(|v| v.parse::<u64>()) {
+                        None => 30, Some(Ok(v)) if (5..=86_400).contains(&v) => v,
+                        _ => { out.push(err(name, "usage: power sleep [seconds 5..86400]  (default 30)")); return; }
+                    };
+                    let _ = self.fs.sync();
+                    match self.host.sleep(secs) {
+                        Ok(m) => out.push(format!("{}{}", style::OK, m)),
+                        Err(e) => out.push(err(name, e)),
+                    }
+                }
+                Some("schedule") => {
+                    match a.get(1).copied() {
+                        None => {}
+                        Some("off") => {
+                            if !self.me.admin { out.push(err(name, "only the admin can change the power schedule")); return; }
+                            fs_try!(self.fs.write_file(&Cred::KERNEL, POWER_FILE, b"", false));
+                            out.push(format!("{}sleep schedule removed", style::OK));
+                            return;
+                        }
+                        Some("sleep") if a.len() == 5 && a[3] == "wake" => {
+                            if !self.me.admin { out.push(err(name, "only the admin can change the power schedule")); return; }
+                            let (Some(sl), Some(wk)) = (hhmm(a[2]), hhmm(a[4])) else { out.push(err(name, "times are HH:MM (24 hour)")); return; };
+                            if sl == wk { out.push(err(name, "sleep and wake times must differ")); return; }
+                            let body = format!("sleep={:02}:{:02}\nwake={:02}:{:02}\n", sl / 60, sl % 60, wk / 60, wk % 60);
+                            let r = if self.fs.stat(&Cred::KERNEL, POWER_FILE).is_ok() { self.fs.write_file(&Cred::KERNEL, POWER_FILE, body.as_bytes(), false) }
+                                    else { self.fs.provision_file(POWER_FILE, 0, aurafs::Sphere::System, aurafs::NodeKind::File, body.as_bytes()).map(|_| ()) };
+                            fs_try!(r);
+                            let _ = self.fs.sync();
+                        }
+                        Some(_) => { out.push(err(name, "usage: power schedule [sleep HH:MM wake HH:MM | off]")); return; }
+                    }
+                    match read_schedule(&mut self.fs) {
+                        Some((sl, wk)) => {
+                            out.push(format!("{}Sleep schedule  -  {}", style::HEAD, POWER_FILE));
+                            out.push(format!("  sleep  {:02}:{:02} every day", sl / 60, sl % 60));
+                            out.push(format!("  wake   {:02}:{:02} (RTC alarm)", wk / 60, wk % 60));
+                        }
+                        None => out.push(String::from("no sleep schedule  -  set one with `power schedule sleep HH:MM wake HH:MM`")),
+                    }
+                }
+                Some("status") => out.extend(self.host.power_status()),
+                Some(_) => out.push(err(name, "usage: power [off | sleep [s] | schedule ... | status]")),
+            },
+            CHECK => {
+                let rep = fs_try!(self.fs.check());
+                let j = self.fs.journal_stats();
+                out.push(format!("{}{}  AuraFS v{} check", style::HEAD, self.fs.label(), self.fs.version()));
+                out.push(format!("  folders  {}   files {}   blocks in use {}", rep.dirs, rep.files, rep.blocks_used));
+                if self.fs.journal_blocks() > 0 {
+                    out.push(format!("  journal  {} blocks, sequence {}, {} replays on mount", self.fs.journal_blocks(), self.fs.journal_seq(), self.fs.replays()));
+                    out.push(format!("  session  {} transactions, {} blocks journaled", j.transactions, j.blocks));
+                } else {
+                    out.push(String::from("  journal  none (v1 volume)"));
+                }
+                if rep.errors.is_empty() { out.push(format!("{}clean: no errors", style::OK)); }
+                for e in rep.errors.iter().take(12) { out.push(err(name, e.as_str())); }
+            }
+            _ => out.push(err(name, "call has no handler")),
+        }
+    }
+}
+
+pub fn fmt_uptime(ms: u64) -> String {
+    let s = ms / 1000;
+    if s < 60 { format!("{}.{}s", s, (ms % 1000) / 100) } else if s < 3600 { format!("{}m {}s", s / 60, s % 60) } else { format!("{}h {}m", s / 3600, (s / 60) % 60) }
+}
+
+impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
+    fn user_name(&self) -> String { self.me.name.clone() }
+    fn is_admin(&self) -> bool { self.me.admin }
+    fn home(&self) -> String { self.me.home.clone() }
+    fn prompt(&self) -> String { format!("{}@aurora {} $ ", self.me.name, self.pretty(&self.cwd)) }
+
+    fn list(&mut self, path: &str) -> Result<Vec<Item>, String> {
+        let c = self.cred();
+        let p = self.abs(path);
+        self.fs.list(&c, &p).map_err(|e| e.as_str().to_string()).map(|v| v.into_iter().map(|l| Item {
+            name: l.name, folder: l.kind == NodeKind::Dir, public: l.sphere == Sphere::Public,
+        }).collect())
+    }
+
+    fn read_text(&mut self, path: &str) -> Result<String, String> {
+        let c = self.cred();
+        let p = self.abs(path);
+        self.fs.read_file(&c, &p).map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| e.as_str().to_string())
+    }
+
+    fn is_dir(&mut self, path: &str) -> Option<bool> {
+        let c = self.cred();
+        let p = self.abs(path);
+        self.fs.stat(&c, &p).ok().map(|s| s.kind == NodeKind::Dir)
+    }
+
+    fn search(&mut self, q: &str, limit: usize) -> Vec<Found> {
+        self.ensure_index();
+        let u = self.udsp_user();
+        self.index.query(&u, q, limit).into_iter().map(|h| Found {
+            name: h.entry.name.clone(), path: h.entry.path.clone(), kind: h.entry.kind, vis: h.entry.vis.clone(),
+        }).collect()
+    }
+
+    fn run(&mut self, line: &str) -> Run {
+        let p = self.prompt();
+        self.host.trace(&format!("cmd: {}{}", p, line));
+        let r = self.exec(line);
+        for l in &r.lines {
+            let clean: String = l.chars().filter(|c| *c as u32 >= 0x20).collect();
+            self.host.trace(&format!("out: {}", clean));
+        }
+        r
+    }
+
+    fn free_text(&mut self) -> String {
+        let u = self.fs.usage();
+        format!("{} free on {}", human(u.free_blocks * aurafs::BLOCK as u64), self.fs.label())
+    }
+
+    fn sphere_note(&mut self, path: &str) -> String {
+        let c = self.cred();
+        let p = self.abs(path);
+        match self.fs.stat(&c, &p) {
+            Ok(s) => match s.sphere {
+                Sphere::Private => format!("Private to {}", self.owner_name(s.owner)),
+                Sphere::Public => String::from("Public  ·  readable by everyone"),
+                Sphere::System => String::from("System  ·  read-only"),
+            },
+            Err(e) => e.as_str().to_string(),
+        }
+    }
+
+    fn about(&mut self) -> Vec<(String, String)> {
+        let mut v = self.host.sys();
+        let u = self.fs.usage();
+        let bs = aurafs::BLOCK as u64;
+        v.push((String::from("Volume"), format!("{} (AuraFS v{}), mount #{}", self.fs.label(), aurafs::VERSION, self.fs.mounts())));
+        v.push((String::from("Storage"), format!("{} free of {}", human(u.free_blocks * bs), human(u.blocks * bs))));
+        let m = self.host.mem();
+        v.push((String::from("Memory"), format!("{} heap in use, {} usable", human(m.heap_used), human(m.phys))));
+        v.push((String::from("Signed in"), format!("{} ({})", self.me.name, if self.me.admin { "admin" } else { "standard" })));
+        v.push((String::from("Accounts"), format!("{} on this machine, 1 admin", self.accounts.len())));
+        v.push((String::from("Uptime"), fmt_uptime(self.host.uptime_ms())));
+        v
+    }
+
+    fn complete(&self, prefix: &str) -> Vec<String> {
+        CALLS.iter().filter(|c| c.name.starts_with(prefix)).map(|c| c.name.to_string()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests;

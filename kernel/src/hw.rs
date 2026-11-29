@@ -1,0 +1,427 @@
+//! Hardware bring-up: PCI enumeration, driver binding, drive inventory and
+//! the reports behind the shell's hardware calls (0x70..0x75).
+use crate::drivers::{acpi::Acpi, ahci, e1000::{self, E1000}, ehci::Ehci, stack::Net, nvme::Nvme, pci, uhci::Uhci, usb::Bus, xhci::{self, Xhci}};
+use crate::paging;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use aurafs::BlockDevice;
+
+pub struct Hw {
+    pub pci: Vec<pci::Dev>,
+    pub acpi: Option<Acpi>,
+    pub xhci: Option<Xhci>,
+    pub ehci: Vec<Bus<Ehci>>,
+    pub uhci: Vec<Bus<Uhci>>,
+    pub nic: Option<Net>,
+    pub net_log: Vec<String>,
+    pub drives: Vec<String>,
+    pub audio: Vec<String>,
+    pub gpu: Vec<String>,
+}
+
+/// A disk candidate for the root volume.
+pub enum Probe { Ahci(ahci::Disk), Nvme(Nvme) }
+
+fn bind(d: &mut pci::Dev, name: &'static str) { d.driver = name; d.enable(); }
+
+/// Scans PCI and starts every driver we have. Returns the hardware state and
+/// the block devices that may hold the root volume.
+pub fn bring_up(acpi: Option<Acpi>, log: &mut dyn FnMut(String)) -> (Hw, Vec<Probe>) {
+    let mut devs = pci::scan();
+    log(format!("[ ok ] PCI: {} functions on {} buses", devs.len(), {
+        let mut b: Vec<u8> = devs.iter().map(|d| d.bus).collect(); b.dedup(); b.len() }));
+    let mut hw = Hw { pci: Vec::new(), acpi, xhci: None, ehci: Vec::new(), uhci: Vec::new(), nic: None, net_log: Vec::new(), drives: Vec::new(), audio: Vec::new(), gpu: Vec::new() };
+    let mut disks = Vec::new();
+    for d in devs.iter_mut() {
+        match (d.class, d.subclass, d.prog_if) {
+            (0x01, 0x06, 0x01) => {
+                bind(d, "ahci");
+                let abar = d.bar(5);
+                paging::map_mmio(abar, 0x2000);
+                let (vs, found) = ahci::init(abar);
+                log(format!("[ ok ] AHCI {}.{} at {:#x}: {} SATA disk(s)", vs >> 16, (vs >> 8) & 0xFF, abar, found.len()));
+                for k in found {
+                    log(format!("[ ok ]   sata{}: {} \"{}\" {} MiB", k.port, k.model, k.serial, k.mib()));
+                    disks.push(Probe::Ahci(k));
+                }
+            }
+            (0x01, 0x08, 0x02) => {
+                bind(d, "nvme");
+                let bar = d.bar(0);
+                paging::map_mmio(bar, 0x4000);
+                match Nvme::init(bar) {
+                    Some(n) => {
+                        log(format!("[ ok ] NVMe {}.{}: {} \"{}\" fw {}, {} MiB ({} B LBAs)", n.version >> 16, (n.version >> 8) & 0xFF,
+                            n.model, n.serial, n.firmware, n.mib(), n.lba_size));
+                        disks.push(Probe::Nvme(n));
+                    }
+                    None => log(String::from("[fail] NVMe controller did not become ready")),
+                }
+            }
+            (0x01, 0x01, _) => { d.driver = "ata-pio"; }
+            (0x0C, 0x03, 0x30) => {
+                bind(d, "xhci");
+                let bar = d.bar(0);
+                paging::map_mmio(bar, 0x10000);
+                match Xhci::init(bar) {
+                    Some(mut x) => {
+                        x.enumerate();
+                        for l in x.log.drain(..) { log(format!("[ ok ] usb: {}", l)); }
+                        hw.xhci = Some(x);
+                    }
+                    None => log(String::from("[fail] xHCI controller reset failed")),
+                }
+            }
+            (0x0C, 0x03, 0x20) => {
+                bind(d, "ehci");
+                let bar = d.bar(0);
+                paging::map_mmio(bar, 0x1000);
+                match Ehci::init(bar, d) {
+                    Some(e) => {
+                        let mut b = Bus::new(e, "ehci");
+                        b.enumerate();
+                        log(format!("[ ok ] EHCI {} at {:#x}: {} ports, {} device(s)", d.slot(), bar, b.hc_ports(), b.devices.len()));
+                        for l in b.log.drain(..) { log(format!("[ ok ] usb: {}", l)); }
+                        hw.ehci.push(b);
+                    }
+                    None => log(String::from("[fail] EHCI controller reset failed")),
+                }
+            }
+            (0x0C, 0x03, 0x00) => {
+                bind(d, "uhci");
+                let c = d.read(0x04);
+                d.write(0x04, (c & 0xFFFF) | 0x01 | 0x04 | 0x400); // I/O space + bus master
+                let leg = d.read(0xC0);
+                d.write(0xC0, (leg & 0xFFFF_0000) | 0x8F00); // BIOS legacy support off, clear its status
+                let io = (d.read(0x20) & 0xFFE0) as u16;
+                match Uhci::init(io) {
+                    Some(u) => {
+                        let mut b = Bus::new(u, "uhci");
+                        b.enumerate();
+                        log(format!("[ ok ] UHCI {} at io {:#x}: {} ports, {} device(s)", d.slot(), io, b.hc_ports(), b.devices.len()));
+                        for l in b.log.drain(..) { log(format!("[ ok ] usb: {}", l)); }
+                        hw.uhci.push(b);
+                    }
+                    None => log(String::from("[fail] UHCI controller reset failed")),
+                }
+            }
+            (0x0C, 0x03, p) => { d.driver = match p { 0x10 => "ohci (not supported)", _ => "usb (unknown interface)" }; }
+            (0x02, 0x00, _) if d.vendor == 0x8086 && matches!(d.device, 0x100E | 0x100F | 0x10D3 | 0x153A | 0x10EA) => {
+                bind(d, "e1000");
+                let bar = d.bar(0);
+                paging::map_mmio(bar, 0x20000);
+                match E1000::init(bar) {
+                    Some(n) => {
+                        log(format!("[ ok ] e1000: MAC {}, link {}", e1000::mac_str(&n.mac), if n.link_up() { "up" } else { "down" }));
+                        log(String::from("[ ok ] net: smoltcp 0.12 TCP/IP stack on eth0 (ARP, IPv4, DHCP, ICMP, UDP, DNS, TCP)"));
+                        hw.nic = Some(Net::new(n));
+                    }
+                    None => log(String::from("[fail] e1000: EEPROM read failed")),
+                }
+            }
+            (0x04, 0x03, _) => { d.driver = "hda (detected)"; hw.audio.push(format!("{} {}", d.slot(), pci_label(d))); }
+            (0x03, _, _) => { d.driver = "uefi-gop"; hw.gpu.push(format!("{} {}", d.slot(), pci_label(d))); }
+            (0x06, _, _) => { d.driver = "bridge"; }
+            _ => {}
+        }
+    }
+    hw.pci = devs;
+    disks.sort_by_key(|p| matches!(p, Probe::Nvme(_)));
+    (hw, disks)
+}
+
+pub fn pci_label(d: &pci::Dev) -> String {
+    let n = d.name();
+    if !n.is_empty() { return String::from(n); }
+    let v = pci::vendor_name(d.vendor);
+    format!("{} {}", if v.is_empty() { "Unknown vendor" } else { v }, d.class_name())
+}
+
+impl Probe {
+    pub fn describe(&self) -> String {
+        match self {
+            Probe::Ahci(d) => format!("sata{}  {}  {} MiB  AHCI DMA", d.port, d.model, d.mib()),
+            Probe::Nvme(n) => format!("nvme0n1  {}  {} MiB  NVMe", n.model, n.mib()),
+        }
+    }
+    pub fn first_block(&mut self) -> Option<Vec<u8>> {
+        let mut b = alloc::vec![0u8; aurafs::BLOCK];
+        let ok = match self { Probe::Ahci(d) => d.read_block(0, &mut b).is_ok(), Probe::Nvme(n) => n.read_block(0, &mut b).is_ok() };
+        if ok { Some(b) } else { None }
+    }
+}
+
+pub fn content_of(b: &[u8]) -> &'static str {
+    if aurafs::probe(b) { "AuraFS" }
+    else if b.iter().all(|&x| x == 0) { "blank" }
+    else if b.len() >= 512 && b[510] == 0x55 && b[511] == 0xAA {
+        if b[0x1C2] == 0xEE { "GPT" } else if &b[0x52..0x57] == b"FAT32" || &b[0x36..0x39] == b"FAT" { "FAT (EFI system)" } else { "MBR" }
+    } else { "unknown data" }
+}
+
+fn cpuid(l: u32, s: u32) -> core::arch::x86_64::CpuidResult { core::arch::x86_64::__cpuid_count(l, s) }
+
+pub fn cpu_brand() -> String {
+    if cpuid(0x8000_0000, 0).eax < 0x8000_0004 { return crate::cpu_vendor(); }
+    let mut s = String::new();
+    for l in 0x8000_0002u32..=0x8000_0004 {
+        let r = cpuid(l, 0);
+        for w in [r.eax, r.ebx, r.ecx, r.edx] { for b in w.to_le_bytes() { if b != 0 { s.push(b as char); } } }
+    }
+    String::from(s.trim())
+}
+
+impl Hw {
+    pub fn cpu(&self) -> Vec<String> {
+        let r1 = cpuid(1, 0);
+        let r7 = cpuid(7, 0);
+        let ex = cpuid(0x8000_0001, 0);
+        let fam = ((r1.eax >> 8) & 0xF) + if (r1.eax >> 8) & 0xF == 0xF { (r1.eax >> 20) & 0xFF } else { 0 };
+        let model = ((r1.eax >> 4) & 0xF) | ((r1.eax >> 12) & 0xF0);
+        let feats: [(&str, bool); 16] = [
+            ("fpu", r1.edx & 1 != 0), ("sse2", r1.edx & (1 << 26) != 0), ("sse3", r1.ecx & 1 != 0), ("ssse3", r1.ecx & (1 << 9) != 0),
+            ("sse4.1", r1.ecx & (1 << 19) != 0), ("sse4.2", r1.ecx & (1 << 20) != 0), ("popcnt", r1.ecx & (1 << 23) != 0),
+            ("aes", r1.ecx & (1 << 25) != 0), ("xsave", r1.ecx & (1 << 26) != 0), ("avx", r1.ecx & (1 << 28) != 0),
+            ("rdrand", r1.ecx & (1 << 30) != 0), ("avx2", r7.ebx & (1 << 5) != 0), ("bmi2", r7.ebx & (1 << 8) != 0),
+            ("nx", ex.edx & (1 << 20) != 0), ("lm", ex.edx & (1 << 29) != 0), ("x2apic", r1.ecx & (1 << 21) != 0),
+        ];
+        let on: Vec<&str> = feats.iter().filter(|f| f.1).map(|f| f.0).collect();
+        let mut v = alloc::vec![
+            format!("  model     {}", cpu_brand()),
+            format!("  vendor    {}  family {:#x} model {:#x} stepping {}", crate::cpu_vendor(), fam, model, r1.eax & 0xF),
+            format!("  cores     {} enabled in ACPI MADT ({} I/O APIC)", self.acpi.as_ref().map(|a| a.cpus).unwrap_or(1), self.acpi.as_ref().map(|a| a.ioapics).unwrap_or(0)),
+            format!("  features  {}", on.join(" ")),
+        ];
+        if r1.ecx & (1 << 31) != 0 {
+            let h = cpuid(0x4000_0000, 0);
+            let mut s = String::new();
+            for w in [h.ebx, h.ecx, h.edx] { for b in w.to_le_bytes() { if b != 0 { s.push(b as char); } } }
+            v.push(format!("  hypervisor {}", s.trim()));
+        }
+        v.push(String::from("  scheduler 1 CPU in use (application processors stay parked)"));
+        v
+    }
+
+    pub fn devices(&self) -> Vec<String> {
+        let mut v = alloc::vec![format!("{}PCI devices  -  {} functions", aush_head(), self.pci.len())];
+        for d in &self.pci {
+            v.push(format!("  {}  {:04x}:{:04x}  {:<25}{}", d.slot(), d.vendor, d.device, trunc(&pci_label(d), 24),
+                if d.driver.is_empty() { "-" } else { d.driver }));
+        }
+        if let Some(a) = &self.acpi {
+            v.push(format!("{}ACPI {} rev {}: {}", aush_dim(), a.oem, a.revision, a.tables.join(" ")));
+        }
+        v
+    }
+
+    pub fn usb(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        if let Some(x) = &self.xhci {
+            v.push(format!("{}xHCI {}.{:x} (USB 3)  -  {} ports, {} devices", aush_head(), x.version >> 8, x.version & 0xFF, x.ports, x.devices.len()));
+            v.extend(x.describe().into_iter().map(|l| format!("  {}", l)));
+        }
+        for b in &self.ehci {
+            v.push(format!("{}EHCI (USB 2.0)  -  {} ports, {} devices", aush_head(), b.hc_ports(), b.devices.len()));
+            v.extend(b.describe().into_iter().map(|l| format!("  {}", l)));
+        }
+        for b in &self.uhci {
+            v.push(format!("{}UHCI (USB 1.1)  -  {} ports, {} devices", aush_head(), b.hc_ports(), b.devices.len()));
+            v.extend(b.describe().into_iter().map(|l| format!("  {}", l)));
+        }
+        if v.is_empty() { v.push(String::from("no USB host controller found")); }
+        v
+    }
+
+    pub fn usb_count(&self) -> usize {
+        self.xhci.as_ref().map(|x| x.devices.len()).unwrap_or(0) + self.ehci.iter().map(|b| b.devices.len()).sum::<usize>()
+            + self.uhci.iter().map(|b| b.devices.len()).sum::<usize>()
+    }
+
+    /// Storage lines of every USB bus (for `drives`).
+    pub fn usb_storage(&self) -> Vec<String> {
+        let mut v: Vec<String> = Vec::new();
+        let mut add = |kind: &str, lines: Vec<String>| for l in lines.iter().filter(|l| l.contains(" B = ")) { v.push(format!("usb  {}  {}", kind, l.trim())); };
+        if let Some(x) = &self.xhci { add("xhci", x.describe()); }
+        for b in &self.ehci { add("ehci", b.describe()); }
+        for b in &self.uhci { add("uhci", b.describe()); }
+        v
+    }
+
+    pub fn net(&mut self, args: &[&str]) -> Vec<String> {
+        let Some(n) = self.nic.as_mut() else { return alloc::vec![String::from("no supported network adapter")] };
+        match args.first().copied() {
+            Some("dns") => {
+                let Some(name) = args.get(1) else { return alloc::vec![String::from("usage: net dns <name>")] };
+                return match n.resolve(name) {
+                    Ok(d) => {
+                        let mut v = alloc::vec![format!("{}{}", aush_head(), name)];
+                        for a in &d.addrs { v.push(format!("  address  {}", e1000::ip_str(a))); }
+                        v.push(format!("{}  {} record(s), answered by {} in {} ms (smoltcp dns)", aush_dim(), d.addrs.len(), e1000::ip_str(&n.dns_server), d.ms));
+                        v
+                    }
+                    Err(e) => alloc::vec![format!("{}net dns: {}", aurora_gfx::provider::style::ERR, e)],
+                };
+            }
+            Some("udp") => {
+                let (Some(host), Some(port), true) = (args.get(1), args.get(2).and_then(|p| p.parse::<u16>().ok()), args.len() > 3) else {
+                    return alloc::vec![String::from("usage: net udp <host> <port> <text>")];
+                };
+                let text = args[3..].join(" ");
+                let ip = match n.resolve(host) { Ok(d) => d.addrs[0], Err(e) => return alloc::vec![format!("{}net udp: {}", aurora_gfx::provider::style::ERR, e)] };
+                let t0 = arch_ticks();
+                return match n.udp_ask(ip, port, text.as_bytes(), 2000) {
+                    Ok(r) => alloc::vec![
+                        format!("  sent {} bytes to {}:{}", text.len(), e1000::ip_str(&ip), port),
+                        format!("  reply {} bytes in {} ms: {}", r.len(), (arch_ticks() - t0) * 10, trunc(&String::from_utf8_lossy(&r), 200)),
+                    ],
+                    Err(e) => alloc::vec![format!("{}net udp: {}", aurora_gfx::provider::style::ERR, e)],
+                };
+            }
+            Some("get") => {
+                let Some(host) = args.get(1) else { return alloc::vec![String::from("usage: net get <host> [port] [path]")] };
+                let port = args.get(2).and_then(|p| p.parse::<u16>().ok()).unwrap_or(80);
+                let path = args.get(3).copied().unwrap_or("/");
+                let ip = match n.resolve(host) { Ok(d) => d.addrs[0], Err(e) => return alloc::vec![format!("{}net get: {}", aurora_gfx::provider::style::ERR, e)] };
+                let req = format!("GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: AuroraOS/0.8\r\nConnection: close\r\n\r\n", path, host);
+                return match n.tcp_exchange(ip, port, req.as_bytes(), 5000) {
+                    Ok((data, hs, total)) => {
+                        let text = String::from_utf8_lossy(&data);
+                        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+                        let mut v = alloc::vec![format!("{}http://{}:{}{}  ({})", aush_head(), host, port, path, e1000::ip_str(&ip))];
+                        v.push(format!("  {}", head.lines().next().unwrap_or("(no status line)")));
+                        v.push(format!("{}  tcp: handshake {} ms, {} bytes in {} ms, {} header lines", aush_dim(), hs, data.len(), total, head.lines().count().saturating_sub(1)));
+                        for l in body.lines().filter(|l| !l.trim().is_empty()).take(12) { v.push(format!("  | {}", trunc(l.trim_end(), 90))); }
+                        v
+                    }
+                    Err(e) => alloc::vec![format!("{}net get: {}", aurora_gfx::provider::style::ERR, e)],
+                };
+            }
+            _ => {}
+        }
+        if args.first() == Some(&"serve") {
+            return match args.get(1).copied() {
+                Some("stop") => { n.stop_server(); alloc::vec![String::from("http server stopped")] }
+                p => {
+                    let Some(port) = p.map(|x| x.parse::<u16>().ok()).unwrap_or(Some(80)).filter(|p| *p != 0) else { return alloc::vec![String::from("usage: net serve [port | stop]")] };
+                    match n.start_server(port) {
+                        Ok(()) => alloc::vec![
+                            format!("{}http server listening on {}:{}", aush_head(), e1000::ip_str(&n.ip), port),
+                            String::from("  serves /public read-only, as an anonymous user: Private files and homes are never reachable"),
+                            String::from("  6 connection slots (smoltcp tcp sockets); `net serve stop` closes them"),
+                        ],
+                        Err(e) => alloc::vec![format!("{}net serve: {}", aurora_gfx::provider::style::ERR, e)],
+                    }
+                }
+            };
+        }
+        if args.first() == Some(&"ping") {
+            let Some(host) = args.get(1) else { return alloc::vec![String::from("usage: net ping <host>")] };
+            let ip = match n.resolve(host) { Ok(d) => d.addrs[0], Err(e) => return alloc::vec![format!("{}net ping: {}", aurora_gfx::provider::style::ERR, e)] };
+            let mut v = Vec::new();
+            for seq in 1..=3u16 {
+                match n.ping(ip, seq) {
+                    Some(ms) => v.push(format!("  reply from {}: seq {} time {}", e1000::ip_str(&ip), seq, if ms == 0 { String::from("<10 ms") } else { format!("{} ms", ms) })),
+                    None => v.push(format!("  no reply from {} (seq {})", e1000::ip_str(&ip), seq)),
+                }
+            }
+            return v;
+        }
+        let mut v = alloc::vec![
+            format!("{}eth0  Intel e1000  link {} {} Mb/s  -  smoltcp 0.12", aush_head(), if n.nic.link_up() { "up" } else { "down" }, n.nic.speed()),
+            format!("  mac      {}", e1000::mac_str(&n.nic.mac)),
+        ];
+        if n.ip != [0; 4] {
+            v.push(format!("  inet     {}/{}  DHCP from {}{}", e1000::ip_str(&n.ip), n.prefix, e1000::ip_str(&n.server), n.lease.map(|l| format!(", lease {} h", l / 3600)).unwrap_or_default()));
+            v.push(format!("  router   {}", e1000::ip_str(&n.router)));
+            v.push(format!("  dns      {}", e1000::ip_str(&n.dns_server)));
+        } else {
+            v.push(String::from("  inet     none (DHCP failed)"));
+        }
+        match &n.serve {
+            Some(s) => v.push(format!("  http     serving /public on port {} (read-only, {} request(s))", s.port, s.hits)),
+            None => v.push(String::from("  http     off  (admin: `net serve [port]`)")),
+        }
+        v.push(format!("  packets  {} received, {} sent", n.nic.rx_packets, n.nic.tx_packets));
+        v
+    }
+}
+
+fn parse_ip(s: &str) -> Option<[u8; 4]> {
+    let p: Vec<u8> = s.split('.').filter_map(|x| x.parse().ok()).collect();
+    if p.len() == 4 { Some([p[0], p[1], p[2], p[3]]) } else { None }
+}
+fn arch_ticks() -> u64 { crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed) }
+fn trunc(s: &str, n: usize) -> String { s.chars().take(n).collect() }
+fn aush_head() -> char { aurora_gfx::provider::style::HEAD }
+fn aush_dim() -> char { aurora_gfx::provider::style::DIM }
+
+/// USB HID usage -> desktop key.
+pub fn usb_key(usage: u8, mods: u8) -> Option<aurora_gfx::Key> {
+    use aurora_gfx::Key;
+    let shift = mods & 0x22 != 0;
+    let ctrl_or_super = mods & 0x99 != 0;
+    Some(match usage {
+        0x28 | 0x58 => Key::Enter, 0x29 => Key::Escape, 0x2A => Key::Backspace, 0x2B => Key::Tab,
+        0x2C if ctrl_or_super => Key::ToggleFind,
+        0x4F => Key::Right, 0x50 => Key::Left, 0x51 => Key::Down, 0x52 => Key::Up, 0x4B => Key::PageUp, 0x4E => Key::PageDown,
+        u => { let (lo, hi) = xhci::usage_char(u)?; Key::Char(if shift { hi } else { lo }) }
+    })
+}
+
+impl Hw {
+    /// After S3 wake every controller has been reset by the platform:
+    /// initialize them again and enumerate their buses from scratch.
+    pub fn resume(&mut self, log: &mut dyn FnMut(String)) {
+        let devs = self.pci.clone();
+        let (mut ehci, mut uhci) = (Vec::new(), Vec::new());
+        for d in &devs {
+            match (d.class, d.subclass, d.prog_if) {
+                (0x0C, 0x03, 0x30) if self.xhci.is_some() => {
+                    d.enable();
+                    match Xhci::init(d.bar(0)) {
+                        Some(mut x) => { x.enumerate(); log(format!("[ ok ] resume: xHCI back, {} device(s)", x.devices.len())); x.log.clear(); self.xhci = Some(x); }
+                        None => { log(String::from("[fail] resume: xHCI reset failed")); self.xhci = None; }
+                    }
+                }
+                (0x0C, 0x03, 0x20) => {
+                    d.enable();
+                    if let Some(e) = Ehci::init(d.bar(0), d) {
+                        let mut b = Bus::new(e, "ehci"); b.enumerate(); b.log.clear();
+                        log(format!("[ ok ] resume: EHCI {} back, {} device(s)", d.slot(), b.devices.len()));
+                        ehci.push(b);
+                    } else { log(format!("[fail] resume: EHCI {} reset failed", d.slot())); }
+                }
+                (0x0C, 0x03, 0x00) => {
+                    let c = d.read(0x04);
+                    d.write(0x04, (c & 0xFFFF) | 0x01 | 0x04 | 0x400);
+                    let leg = d.read(0xC0);
+                    d.write(0xC0, (leg & 0xFFFF_0000) | 0x8F00);
+                    if let Some(u) = Uhci::init((d.read(0x20) & 0xFFE0) as u16) {
+                        let mut b = Bus::new(u, "uhci"); b.enumerate(); b.log.clear();
+                        log(format!("[ ok ] resume: UHCI {} back, {} device(s)", d.slot(), b.devices.len()));
+                        uhci.push(b);
+                    } else { log(format!("[fail] resume: UHCI {} reset failed", d.slot())); }
+                }
+                (0x02, 0x00, _) if d.driver == "e1000" => {
+                    d.enable();
+                    let port = self.nic.as_ref().and_then(|n| n.serve.as_ref().map(|s| s.port));
+                    match E1000::init(d.bar(0)) {
+                        Some(e) => {
+                            let mut n = Net::new(e);
+                            let ok = n.dhcp(5000);
+                            n.events.clear();
+                            log(if ok { format!("[ ok ] resume: e1000 back, DHCP lease {}", e1000::ip_str(&n.ip)) } else { String::from("[warn] resume: e1000 back, no DHCP lease") });
+                            if let Some(p) = port { if n.start_server(p).is_ok() { log(format!("[ ok ] resume: HTTP server listening again on port {}", p)); } }
+                            self.nic = Some(n);
+                        }
+                        None => { log(String::from("[fail] resume: e1000 did not come back")); self.nic = None; }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.ehci = ehci;
+        self.uhci = uhci;
+    }
+}

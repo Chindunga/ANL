@@ -1,0 +1,71 @@
+use core::sync::atomic::{AtomicU64, Ordering};
+use spin::Once;
+use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
+
+pub static TICKS: AtomicU64 = AtomicU64::new(0);
+pub static BREAKPOINTS: AtomicU64 = AtomicU64::new(0);
+static IDT: Once<InterruptDescriptorTable> = Once::new();
+
+pub fn init() {
+    IDT.call_once(|| {
+        let mut idt = InterruptDescriptorTable::new();
+        idt.breakpoint.set_handler_fn(breakpoint);
+        unsafe { idt.double_fault.set_handler_fn(double_fault).set_stack_index(super::gdt::DOUBLE_FAULT_IST); }
+        idt.page_fault.set_handler_fn(page_fault);
+        idt.general_protection_fault.set_handler_fn(gp_fault);
+        idt.invalid_opcode.set_handler_fn(invalid_opcode);
+        idt.divide_error.set_handler_fn(divide_error);
+        // Timer and syscall gate use assembly stubs that can switch tasks.
+        unsafe {
+            idt[super::pic::OFFSET].set_handler_addr(x86_64::VirtAddr::new(crate::proc::timer_entry()));
+            idt[0x80].set_handler_addr(x86_64::VirtAddr::new(crate::proc::syscall_entry()))
+                .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
+        }
+        idt[super::pic::OFFSET + 1].set_handler_fn(keyboard);
+        for v in (super::pic::OFFSET + 2)..(super::pic::OFFSET + 16) { idt[v].set_handler_fn(spurious); }
+        idt[super::pic::OFFSET + 12].set_handler_fn(mouse);
+        // Local APIC: per-CPU scheduler timer on the APs, and the spurious vector.
+        unsafe { idt[crate::smp::TIMER_VECTOR].set_handler_addr(x86_64::VirtAddr::new(crate::proc::apic_timer_entry())); }
+        idt[crate::smp::SPURIOUS_VECTOR].set_handler_fn(apic_spurious);
+        idt
+    }).load();
+}
+
+/// Loads the (shared) IDT on another CPU.
+pub fn load() { IDT.get().expect("idt").load(); }
+
+extern "x86-interrupt" fn apic_spurious(_f: InterruptStackFrame) {}
+
+extern "x86-interrupt" fn breakpoint(_f: InterruptStackFrame) { BREAKPOINTS.fetch_add(1, Ordering::SeqCst); }
+
+extern "x86-interrupt" fn double_fault(f: InterruptStackFrame, _e: u64) -> ! {
+    panic!("double fault at {:#x}", f.instruction_pointer.as_u64());
+}
+extern "x86-interrupt" fn page_fault(mut f: InterruptStackFrame, e: PageFaultErrorCode) {
+    let addr = x86_64::registers::control::Cr2::read_raw();
+    if crate::proc::user_fault(&mut f, 14, addr) { return; }
+    panic!("page fault at {:#x} addr {:#x} {:?}", f.instruction_pointer.as_u64(), addr, e);
+}
+extern "x86-interrupt" fn gp_fault(mut f: InterruptStackFrame, e: u64) {
+    if crate::proc::user_fault(&mut f, 13, e) { return; }
+    panic!("general protection fault at {:#x} code {:#x}", f.instruction_pointer.as_u64(), e);
+}
+extern "x86-interrupt" fn divide_error(mut f: InterruptStackFrame) {
+    if crate::proc::user_fault(&mut f, 0, 0) { return; }
+    panic!("divide error at {:#x}", f.instruction_pointer.as_u64());
+}
+extern "x86-interrupt" fn invalid_opcode(mut f: InterruptStackFrame) {
+    if crate::proc::user_fault(&mut f, 6, 0) { return; }
+    panic!("invalid opcode at {:#x}", f.instruction_pointer.as_u64());
+}
+extern "x86-interrupt" fn keyboard(_f: InterruptStackFrame) {
+    crate::keyboard::irq();
+    super::pic::eoi(1);
+}
+extern "x86-interrupt" fn mouse(_f: InterruptStackFrame) {
+    crate::mouse::irq();
+    super::pic::eoi(12);
+}
+extern "x86-interrupt" fn spurious(_f: InterruptStackFrame) {
+    super::pic::eoi(7);
+}

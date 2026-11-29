@@ -1,0 +1,636 @@
+//! Processes: ring-3 programs in private address spaces, a preemptive
+//! round-robin scheduler that runs on every CPU, and the `int 0x80` gate.
+//!
+//! Task 0 is the kernel itself (desktop, drivers and the system service that
+//! answers `call` requests); it is pinned to CPU 0. When application
+//! processors are online, user programs run only on them, so heavy user work
+//! never slows the core that draws the desktop. Each AP has an idle task that
+//! halts until its LAPIC timer fires.
+//!
+//! Interrupt paths (timers, syscalls, faults) never allocate and only take
+//! the scheduler lock. Blocking system calls (`read`, `call`) park the task;
+//! the kernel task fills in the reply from its own context and wakes it.
+use crate::arch::{gdt, idt::TICKS};
+use crate::paging::{self, Space, USER_BASE};
+use crate::smp;
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use gdt::MAXCPU;
+use x86_64::instructions::interrupts::without_interrupts;
+
+pub const SYS_SAY: u64 = 0x49;
+pub const SYS_UP: u64 = 0x42;
+pub const SYS_END: u64 = 0x62;
+pub const SYS_PID: u64 = 0x64;
+pub const SYS_YIELD: u64 = 0x65;
+pub const SYS_SLEEP: u64 = 0x66;
+/// read(buf, cap): blocks until the console delivers a line.
+pub const SYS_READ: u64 = 0x67;
+/// call(req, len, reply, cap): asks the kernel system service to run one
+/// Aura call (the call-list number is the first request byte); blocks.
+pub const SYS_CALL: u64 = 0x68;
+/// Index of the CPU the caller is running on.
+pub const SYS_CPU: u64 = 0x69;
+
+const MAX: usize = 32;
+const NONE: u8 = 0xFF;
+const KSTACK: usize = 64 * 1024;
+const USTACK_PAGES: u64 = 16;
+const STACK_TOP: u64 = USER_BASE + 0x7F_0000_0000;
+const LOAD_BIAS: u64 = USER_BASE + 0x40_0000;
+const OUT: usize = 8192;
+
+/// Register image saved by the assembly entry stubs (lowest address first).
+#[repr(C)]
+pub struct Frame {
+    fx: [u8; 512],
+    r15: u64, r14: u64, r13: u64, r12: u64, r11: u64, r10: u64, r9: u64, r8: u64,
+    rbp: u64, rdi: u64, rsi: u64, rdx: u64, rcx: u64, rbx: u64, rax: u64,
+    rip: u64, cs: u64, rflags: u64, rsp: u64, ss: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State { Ready, Sleeping(u64), Input, Call, Dead }
+
+struct Task {
+    pid: u32, uid: u32, name: [u8; 16], user: [u8; 16],
+    state: State, rsp: u64, cr3: u64, kstack_top: u64,
+    kstack: Option<Box<[u8]>>, space: Option<Space>,
+    out: [u8; OUT], head: usize, tail: usize,
+    ticks: u64, started: u64, code: i64, fault: (u64, u64, u64),
+    /// CPU it is running on now, CPU it may run on (NONE = any user CPU), last CPU.
+    on: u8, pin: u8, last: u8, idle: bool,
+    /// Blocking request: (ptr, len, reply ptr, reply cap) and whether the kernel took it.
+    req: (u64, u64, u64, u64), taken: bool, died: u64,
+}
+
+struct Sched {
+    tasks: [Option<Task>; MAX], cur: [usize; MAXCPU], idle: [usize; MAXCPU],
+    next_pid: u32, switches: u64, busy: [u64; MAXCPU], quiet: [u64; MAXCPU],
+    /// Busy percentage per CPU over the last full second (100 ticks).
+    load: [u8; MAXCPU],
+}
+static SCHED: spin::Mutex<Sched> = spin::Mutex::new(Sched {
+    tasks: [const { None }; MAX], cur: [0; MAXCPU], idle: [usize::MAX; MAXCPU],
+    next_pid: 1, switches: 0, busy: [0; MAXCPU], quiet: [0; MAXCPU], load: [0; MAXCPU],
+});
+static PARKING: AtomicBool = AtomicBool::new(false);
+static PARKED: AtomicUsize = AtomicUsize::new(0);
+
+fn fixed(s: &str) -> [u8; 16] { let mut b = [0u8; 16]; for (i, c) in s.bytes().take(16).enumerate() { b[i] = c; } b }
+fn text(b: &[u8; 16]) -> String { String::from_utf8_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(16)]).into_owned() }
+
+fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
+    Task { pid, uid, name: fixed(name), user: fixed(user), state: State::Ready, rsp: 0, cr3: paging::kernel_root(), kstack_top: 0,
+        kstack: None, space: None, out: [0; OUT], head: 0, tail: 0, ticks: 0, started: TICKS.load(Ordering::Relaxed), code: 0,
+        fault: (0, 0, 0), on: NONE, pin: NONE, last: NONE, idle: false, req: (0, 0, 0, 0), taken: false, died: 0 }
+}
+
+/// Registers the running kernel as task 0 (pid 0), pinned to CPU 0.
+pub fn init() {
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        let mut t = blank(0, 0, "kernel", "system");
+        t.on = 0; t.pin = 0; t.last = 0;
+        s.tasks[0] = Some(t);
+        s.cur[0] = 0;
+        s.idle[0] = 0;
+    });
+}
+
+/// Called on an AP before it enables interrupts: its boot stack becomes its idle task.
+pub fn register_idle(cpu: usize) {
+    let mut s = SCHED.lock();
+    let slot = (1..MAX).rev().find(|&i| s.tasks[i].is_none()).expect("task slot for idle");
+    let mut t = blank(0, 0, "idle", "system");
+    t.idle = true; t.on = cpu as u8; t.pin = cpu as u8; t.last = cpu as u8;
+    s.tasks[slot] = Some(t);
+    s.cur[cpu] = slot;
+    s.idle[cpu] = slot;
+}
+
+// ---------------------------------------------------------------- entry stubs
+core::arch::global_asm!(r#"
+.global aurora_timer_entry
+.global aurora_apic_timer_entry
+.global aurora_syscall_entry
+.macro SAVE
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 512
+    fxsave [rsp]
+    mov rdi, rsp
+.endm
+.macro RESTORE
+    mov rsp, rax
+    fxrstor [rsp]
+    add rsp, 512
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    iretq
+.endm
+aurora_timer_entry:
+    SAVE
+    call {timer}
+    RESTORE
+aurora_apic_timer_entry:
+    SAVE
+    call {apic_timer}
+    RESTORE
+aurora_syscall_entry:
+    SAVE
+    call {syscall}
+    RESTORE
+"#, timer = sym timer_rust, apic_timer = sym apic_timer_rust, syscall = sym syscall_rust);
+
+unsafe extern "C" {
+    fn aurora_timer_entry();
+    fn aurora_apic_timer_entry();
+    fn aurora_syscall_entry();
+}
+pub fn timer_entry() -> u64 { aurora_timer_entry as usize as u64 }
+pub fn apic_timer_entry() -> u64 { aurora_apic_timer_entry as usize as u64 }
+pub fn syscall_entry() -> u64 { aurora_syscall_entry as usize as u64 }
+
+/// PIT tick on CPU 0: advances the clock and schedules CPU 0.
+extern "sysv64" fn timer_rust(rsp: u64) -> u64 {
+    TICKS.fetch_add(1, Ordering::Relaxed);
+    crate::arch::pic::eoi(0);
+    tick(0, rsp)
+}
+
+/// LAPIC timer tick on an application processor.
+extern "sysv64" fn apic_timer_rust(rsp: u64) -> u64 {
+    smp::eoi();
+    tick(smp::cpu(), rsp)
+}
+
+fn tick(cpu: usize, rsp: u64) -> u64 {
+    let Some(mut s) = SCHED.try_lock() else { return rsp };
+    let c = s.cur[cpu];
+    let idle = match s.tasks[c].as_mut() { Some(t) => { t.ticks += 1; t.idle } None => true };
+    if idle { s.quiet[cpu] += 1 } else { s.busy[cpu] += 1 }
+    // busy/quiet form a one-second window: publish it, then start the next one.
+    if s.busy[cpu] + s.quiet[cpu] >= 100 {
+        s.load[cpu] = (s.busy[cpu] * 100 / (s.busy[cpu] + s.quiet[cpu])) as u8;
+        s.busy[cpu] = 0; s.quiet[cpu] = 0;
+    }
+    if cpu != 0 && PARKING.load(Ordering::Relaxed) {
+        // Sleep is pending: hand the current task back and fall into the idle loop.
+        let i = s.idle[cpu];
+        return park_switch(&mut s, cpu, rsp, i);
+    }
+    switch(&mut s, cpu, rsp)
+}
+
+fn eligible(t: &Task, cpu: usize, user_cpus: bool) -> bool {
+    if t.state != State::Ready || t.idle || (t.on != NONE && t.on as usize != cpu) { return false; }
+    if t.pin != NONE { return t.pin as usize == cpu; }
+    if PARKING.load(Ordering::Relaxed) { return cpu == 0 && !user_cpus; }
+    // User programs go to the application processors when there are any.
+    !user_cpus || cpu != 0
+}
+
+fn park_switch(s: &mut Sched, cpu: usize, rsp: u64, next: usize) -> u64 {
+    let cur = s.cur[cpu];
+    if let Some(t) = s.tasks[cur].as_mut() { t.rsp = rsp; t.on = NONE; }
+    run(s, cpu, next)
+}
+
+/// Saves `rsp` for the task on `cpu` and picks the next runnable one.
+fn switch(s: &mut Sched, cpu: usize, rsp: u64) -> u64 {
+    let now = TICKS.load(Ordering::Relaxed);
+    let cur = s.cur[cpu];
+    if let Some(t) = s.tasks[cur].as_mut() { t.rsp = rsp; t.on = NONE; }
+    for t in s.tasks.iter_mut().flatten() {
+        if let State::Sleeping(until) = t.state { if now >= until { t.state = State::Ready; } }
+    }
+    let user_cpus = smp::online() > 1;
+    let mut next = usize::MAX;
+    for k in 1..=MAX {
+        let i = (cur + k) % MAX;
+        if let Some(t) = &s.tasks[i] { if eligible(t, cpu, user_cpus) { next = i; break; } }
+    }
+    if next == usize::MAX { next = s.idle[cpu]; }
+    if next == usize::MAX { next = cur; }
+    run(s, cpu, next)
+}
+
+fn run(s: &mut Sched, cpu: usize, next: usize) -> u64 {
+    let prev = s.cur[cpu];
+    let t = s.tasks[next].as_mut().unwrap();
+    t.on = cpu as u8;
+    t.last = cpu as u8;
+    if t.kstack_top != 0 { gdt::set_rsp0(cpu, t.kstack_top); }
+    let (cr3, nrsp) = (t.cr3, t.rsp);
+    if x86_64::registers::control::Cr3::read_raw().0.start_address().as_u64() != cr3 {
+        unsafe { core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack)) };
+    }
+    if next != prev { s.switches += 1; }
+    s.cur[cpu] = next;
+    nrsp
+}
+
+fn user_bytes(t: &Task, ptr: u64, len: u64, out: &mut dyn FnMut(u8) -> bool) -> u64 {
+    let Some(sp) = &t.space else { return 0 };
+    let mut n = 0;
+    for i in 0..len {
+        match sp.translate(ptr.wrapping_add(i)) { Some(a) => { if !out(unsafe { *(a as *const u8) }) { break; } } None => break }
+        n += 1;
+    }
+    n
+}
+
+extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
+    let f = unsafe { &mut *(rsp as *mut Frame) };
+    let cpu = smp::cpu();
+    let mut s = SCHED.lock();
+    let cur = s.cur[cpu];
+    match f.rax {
+        SYS_SAY => {
+            let (ptr, len) = (f.rdi, f.rsi.min(4096));
+            let t = s.tasks[cur].as_mut().unwrap();
+            let (mut head, tail) = (t.head, t.tail);
+            let out = &mut t.out as *mut [u8; OUT];
+            let n = user_bytes(t, ptr, len, &mut |b| {
+                let nh = (head + 1) % OUT;
+                if nh == tail { return false; }
+                unsafe { (*out)[head] = b; }
+                head = nh; true
+            });
+            t.head = head;
+            f.rax = n;
+            rsp
+        }
+        SYS_UP => { f.rax = TICKS.load(Ordering::Relaxed) * 10; rsp }
+        SYS_PID => { f.rax = s.tasks[cur].as_ref().unwrap().pid as u64; rsp }
+        SYS_CPU => { f.rax = cpu as u64; rsp }
+        SYS_YIELD => { f.rax = 0; switch(&mut s, cpu, rsp) }
+        SYS_SLEEP => {
+            f.rax = 0;
+            let until = TICKS.load(Ordering::Relaxed) + f.rdi.div_ceil(10).max(1);
+            let t = s.tasks[cur].as_mut().unwrap();
+            if t.pid != 0 && !t.idle { t.state = State::Sleeping(until); }
+            switch(&mut s, cpu, rsp)
+        }
+        SYS_READ | SYS_CALL => {
+            let t = s.tasks[cur].as_mut().unwrap();
+            if t.pid == 0 { f.rax = u64::MAX; return rsp; }
+            t.req = (f.rdi, f.rsi, f.rdx, f.r10);
+            t.taken = false;
+            t.state = if f.rax == SYS_READ { State::Input } else { State::Call };
+            f.rax = 0;
+            switch(&mut s, cpu, rsp)
+        }
+        SYS_END => {
+            let t = s.tasks[cur].as_mut().unwrap();
+            if t.pid == 0 || t.idle { f.rax = u64::MAX; return rsp; }
+            t.state = State::Dead;
+            t.died = TICKS.load(Ordering::Relaxed);
+            if t.fault.0 == 0 { t.code = f.rdi as i32 as i64; }
+            switch(&mut s, cpu, rsp)
+        }
+        _ => { f.rax = u64::MAX; rsp }
+    }
+}
+
+/// Kernel-mode landing pad for a faulting user task: ends it via the gate.
+extern "sysv64" fn fault_exit() -> ! {
+    loop { unsafe { core::arch::asm!("int 0x80", in("rax") SYS_END, in("rdi") -11i64 as u64) }; }
+}
+
+/// Called by the fault handlers. If the fault came from ring 3, the task is
+/// marked faulted and the interrupt frame is redirected so that `iretq`
+/// lands in `fault_exit`; returns false for kernel faults (which panic).
+pub fn user_fault(f: &mut x86_64::structures::idt::InterruptStackFrame, kind: u64, addr: u64) -> bool {
+    if f.code_segment.0 & 3 != 3 { return false; }
+    let cpu = smp::cpu();
+    let top = {
+        let mut s = SCHED.lock();
+        let cur = s.cur[cpu];
+        let t = s.tasks[cur].as_mut().unwrap();
+        t.fault = (kind, addr, f.instruction_pointer.as_u64());
+        t.code = -11;
+        t.kstack_top
+    };
+    let sel = gdt::selectors();
+    unsafe {
+        f.as_mut().update(|v| {
+            v.instruction_pointer = x86_64::VirtAddr::new(fault_exit as usize as u64);
+            v.code_segment = sel.kcode;
+            v.stack_segment = sel.kdata;
+            v.stack_pointer = x86_64::VirtAddr::new(top - 256 - 8);
+            v.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_truncate(0x2);
+        });
+    }
+    true
+}
+
+// ---------------------------------------------------------------- ELF loader
+fn rd<T: Copy>(b: &[u8], o: usize) -> Option<T> {
+    if o + core::mem::size_of::<T>() > b.len() { return None; }
+    Some(unsafe { core::ptr::read_unaligned(b.as_ptr().add(o) as *const T) })
+}
+
+fn copy_in(sp: &Space, va: u64, data: &[u8]) -> Result<(), &'static str> {
+    let mut i = 0;
+    while i < data.len() {
+        let a = sp.translate(va + i as u64).ok_or("segment not mapped")?;
+        let room = (4096 - ((va + i as u64) & 0xFFF)) as usize;
+        let n = room.min(data.len() - i);
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr().add(i), a as *mut u8, n) };
+        i += n;
+    }
+    Ok(())
+}
+
+/// Loads an ELF64 x86-64 executable (static or static-PIE). Returns the entry point.
+fn load(elf: &[u8], sp: &mut Space) -> Result<u64, &'static str> {
+    if elf.len() < 64 || &elf[0..4] != b"\x7FELF" || elf[4] != 2 || elf[5] != 1 { return Err("not an ELF64 little-endian file"); }
+    let ty: u16 = rd(elf, 16).unwrap();
+    let machine: u16 = rd(elf, 18).unwrap();
+    if machine != 0x3E { return Err("not an x86-64 program"); }
+    let bias = match ty { 3 => LOAD_BIAS, 2 => 0, _ => return Err("not an executable") };
+    let entry: u64 = rd(elf, 24).unwrap();
+    let (phoff, phent, phnum) = (rd::<u64>(elf, 32).unwrap() as usize, rd::<u16>(elf, 54).unwrap() as usize, rd::<u16>(elf, 56).unwrap() as usize);
+    let mut segs: Vec<(u64, u64, u64)> = Vec::new(); // (vaddr, offset, filesz)
+    let mut dynamic = None;
+    for i in 0..phnum {
+        let o = phoff + i * phent;
+        let pt: u32 = rd(elf, o).ok_or("bad program header")?;
+        let flags: u32 = rd(elf, o + 4).unwrap();
+        let (off, va, fsz, msz) = (rd::<u64>(elf, o + 8).unwrap(), rd::<u64>(elf, o + 16).unwrap(), rd::<u64>(elf, o + 32).unwrap(), rd::<u64>(elf, o + 40).unwrap());
+        if pt == 2 { dynamic = Some((off, fsz)); }
+        if pt != 1 || msz == 0 { continue; }
+        let start = va + bias;
+        if start < USER_BASE || start + msz > STACK_TOP - USTACK_PAGES * 4096 { return Err("segment outside the user half"); }
+        if off + fsz > elf.len() as u64 || fsz > msz { return Err("truncated segment"); }
+        let mut p = start & !0xFFF;
+        while p < start + msz { sp.map_user(p, flags & 2 != 0, flags & 1 != 0); p += 4096; }
+        copy_in(sp, start, &elf[off as usize..(off + fsz) as usize])?;
+        segs.push((va, off, fsz));
+    }
+    if segs.is_empty() { return Err("no loadable segments"); }
+    // Static PIE: apply R_X86_64_RELATIVE relocations.
+    if let (Some((doff, dsz)), true) = (dynamic, bias != 0) {
+        let (mut rela, mut relasz) = (0u64, 0u64);
+        let mut o = doff as usize;
+        while o + 16 <= (doff + dsz) as usize {
+            let (tag, val) = (rd::<i64>(elf, o).unwrap(), rd::<u64>(elf, o + 8).unwrap());
+            match tag { 0 => break, 7 => rela = val, 8 => relasz = val, _ => {} }
+            o += 16;
+        }
+        if rela != 0 {
+            let file_off = segs.iter().find(|s| rela >= s.0 && rela < s.0 + s.2).map(|s| s.1 + (rela - s.0)).ok_or("relocations not in file")?;
+            for k in 0..relasz / 24 {
+                let r = file_off as usize + k as usize * 24;
+                let (roff, info, add) = (rd::<u64>(elf, r).ok_or("bad rela")?, rd::<u64>(elf, r + 8).unwrap(), rd::<i64>(elf, r + 16).unwrap());
+                if info & 0xFFFF_FFFF != 8 { return Err("unsupported relocation"); }
+                copy_in(sp, bias + roff, &(bias.wrapping_add(add as u64)).to_le_bytes())?;
+            }
+        }
+    }
+    Ok(entry + bias)
+}
+
+/// Creates a user process from an ELF image.
+pub fn spawn(name: &str, elf: &[u8], uid: u32, user: &str) -> Result<u32, String> {
+    let mut sp = Space::new();
+    let entry = load(elf, &mut sp).map_err(String::from)?;
+    for i in 1..=USTACK_PAGES { sp.map_user(STACK_TOP - i * 4096, true, false); }
+    let mut kstack = alloc::vec![0u8; KSTACK].into_boxed_slice();
+    let top = (kstack.as_mut_ptr() as u64 + KSTACK as u64) & !0xF;
+    let fp = top - core::mem::size_of::<Frame>() as u64;
+    let sel = gdt::selectors();
+    unsafe {
+        core::ptr::write_bytes(fp as *mut u8, 0, core::mem::size_of::<Frame>());
+        let f = &mut *(fp as *mut Frame);
+        f.fx[0] = 0x7F; f.fx[1] = 0x03;                 // FCW 0x037F
+        f.fx[24..28].copy_from_slice(&0x1F80u32.to_le_bytes()); // MXCSR
+        f.rip = entry;
+        f.cs = sel.ucode.0 as u64;
+        f.rflags = 0x202;
+        f.rsp = STACK_TOP - 8;
+        f.ss = sel.udata.0 as u64;
+    }
+    let root = sp.root;
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        let slot = s.tasks.iter().position(|t| t.is_none()).ok_or_else(|| format!("process table full ({})", MAX))?;
+        let pid = s.next_pid;
+        s.next_pid += 1;
+        let mut t = blank(pid, uid, name, user);
+        t.rsp = fp; t.cr3 = root; t.kstack_top = top; t.kstack = Some(kstack); t.space = Some(sp);
+        s.tasks[slot] = Some(t);
+        Ok(pid)
+    })
+}
+
+fn find(s: &mut Sched, pid: u32) -> Option<&mut Task> { s.tasks.iter_mut().flatten().find(|t| t.pid == pid && !t.idle && pid != 0) }
+
+/// Writes `data` into a blocked task's user buffer and wakes it with `ret` in rax.
+fn complete(t: &mut Task, ptr: u64, cap: u64, data: &[u8], ret: u64) {
+    if let Some(sp) = &t.space {
+        for (i, &b) in data.iter().take(cap as usize).enumerate() {
+            match sp.translate(ptr + i as u64) { Some(a) => unsafe { *(a as *mut u8) = b }, None => break }
+        }
+    }
+    unsafe { (*(t.rsp as *mut Frame)).rax = ret; }
+    t.state = State::Ready;
+}
+
+/// True if `pid` is blocked in `read` waiting for a console line.
+pub fn waiting_input(pid: u32) -> bool {
+    without_interrupts(|| { let mut s = SCHED.lock(); find(&mut s, pid).map(|t| t.state == State::Input && t.on == NONE).unwrap_or(false) })
+}
+
+/// Hands a console line to a task blocked in `read`. Returns false if it is not waiting.
+pub fn deliver_line(pid: u32, line: &str) -> bool {
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        let Some(t) = find(&mut s, pid) else { return false };
+        if t.state != State::Input || t.on != NONE { return false; }
+        let (ptr, cap) = (t.req.0, t.req.1);
+        let n = line.len().min(cap as usize);
+        complete(t, ptr, cap, &line.as_bytes()[..n], n as u64);
+        true
+    })
+}
+
+/// A request a user task made with `call`, copied out of its address space.
+pub struct CallReq { pub pid: u32, pub uid: u32, pub data: Vec<u8> }
+
+/// Collects new `call` requests (each is taken once).
+pub fn take_calls() -> Vec<CallReq> {
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        let mut v = Vec::new();
+        for t in s.tasks.iter_mut().flatten() {
+            if t.state != State::Call || t.taken || t.on != NONE { continue; }
+            let mut data = Vec::new();
+            let (ptr, len) = (t.req.0, t.req.1.min(8192));
+            if let Some(sp) = &t.space {
+                for i in 0..len { match sp.translate(ptr + i) { Some(a) => data.push(unsafe { *(a as *const u8) }), None => break } }
+            }
+            t.taken = true;
+            v.push(CallReq { pid: t.pid, uid: t.uid, data });
+        }
+        v
+    })
+}
+
+/// Answers a `call`: copies `data` into the reply buffer; rax = bytes copied.
+pub fn reply(pid: u32, data: &[u8]) {
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        let Some(t) = find(&mut s, pid) else { return };
+        if t.state != State::Call { return; }
+        let (ptr, cap) = (t.req.2, t.req.3);
+        let n = data.len().min(cap as usize);
+        complete(t, ptr, cap, data, n as u64);
+    })
+}
+
+/// Changes the credentials of a task (after the kernel verified `become`).
+pub fn set_user(pid: u32, uid: u32, user: &str) {
+    without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, pid) { t.uid = uid; t.user = fixed(user); } })
+}
+
+pub fn alive(pid: u32) -> bool {
+    without_interrupts(|| { let mut s = SCHED.lock(); find(&mut s, pid).map(|t| t.state != State::Dead).unwrap_or(false) })
+}
+
+/// Output lines `(pid, line)` from processes, plus exit notices for finished
+/// ones (which are then freed once no CPU can still be on their stack).
+pub fn collect() -> Vec<(u32, String)> {
+    let mut lines = Vec::new();
+    let mut dead: Vec<Task> = Vec::new();
+    let now = TICKS.load(Ordering::Relaxed);
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        for i in 1..MAX {
+            let Some(t) = s.tasks[i].as_mut() else { continue };
+            if t.idle { continue; }
+            if t.head != t.tail {
+                let mut buf = Vec::new();
+                while t.tail != t.head { buf.push(t.out[t.tail]); t.tail = (t.tail + 1) % OUT; }
+                for l in String::from_utf8_lossy(&buf).split('\n').filter(|l| !l.is_empty()) { lines.push((t.pid, String::from(l))); }
+            }
+            if t.state == State::Dead && t.died == 0 { t.died = now; }
+            if t.state == State::Dead && t.on == NONE && now >= t.died + 2 { dead.push(s.tasks[i].take().unwrap()); }
+        }
+    });
+    for t in dead {
+        let ms = (now - t.started) * 10;
+        let name = text(&t.name);
+        let l = if t.fault.0 != 0 {
+            let what = match t.fault.0 { 14 => "page fault", 13 => "general protection fault", 6 => "invalid opcode", 0 => "divide error", _ => "fault" };
+            format!("\u{3}{} (pid {}) was stopped: {} at {:#x} touching {:#x}; nothing else was affected", name, t.pid, what, t.fault.2, t.fault.1)
+        } else if t.code == -9 {
+            format!("\u{2}{} (pid {}) ended by request after {} ms", name, t.pid, ms)
+        } else {
+            format!("\u{2}{} (pid {}) exited with code {} after {} ms, {} ms on CPU {}", name, t.pid, t.code, ms, t.ticks * 10, t.last)
+        };
+        lines.push((t.pid, l));
+        drop(t); // frees its address space and kernel stack
+    }
+    lines
+}
+
+pub fn list() -> Vec<String> {
+    without_interrupts(|| {
+        let s = SCHED.lock();
+        let now = TICKS.load(Ordering::Relaxed);
+        let mut v = alloc::vec![format!("\u{5}  PID  USER      STATE     CPU  CPU ms  PAGES  NAME"),];
+        for t in s.tasks.iter().flatten() {
+            if t.idle { continue; }
+            let st = match t.state { State::Ready if t.on != NONE => "running", State::Ready => "ready", State::Sleeping(_) => "sleeping",
+                State::Input => "input", State::Call => "in call", State::Dead => "ending" };
+            let pages = t.space.as_ref().map(|p| p.pages()).unwrap_or(0);
+            let cpu = if t.on != NONE { t.on } else { t.last };
+            let cpu = if cpu == NONE { String::from("-") } else { format!("{}", cpu) };
+            v.push(format!("  {:>3}  {:<9} {:<9} {:>3} {:>7}  {:>5}  {}{}", t.pid, text(&t.user), st, cpu, t.ticks * 10, pages, text(&t.name),
+                if t.pid == 0 { "  (ring 0)" } else { "" }));
+        }
+        let n = smp::online();
+        let loads: Vec<String> = (0..n).map(|c| {
+            if c == 0 { String::from("cpu0 kernel+desktop") } else { format!("cpu{} {}% busy (last second)", c, s.load[c]) }
+        }).collect();
+        v.push(format!("\u{2}  {} CPU{}: {}", n, if n == 1 { "" } else { "s" }, loads.join(", ")));
+        v.push(format!("\u{2}  {} context switches, 10 ms time slice, uptime {} s", s.switches, now / 100));
+        v
+    })
+}
+
+pub fn end(pid: u32, uid: u32, admin: bool) -> Result<String, String> {
+    if pid == 0 { return Err(String::from("the kernel cannot be ended")); }
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        let t = s.tasks.iter_mut().flatten().find(|t| t.pid == pid && !t.idle && t.state != State::Dead).ok_or_else(|| String::from("no such process"))?;
+        if t.uid != uid && !admin { return Err(format!("pid {} belongs to {}; only its owner or the admin may end it", pid, text(&t.user))); }
+        t.state = State::Dead;
+        t.code = -9;
+        t.died = TICKS.load(Ordering::Relaxed);
+        Ok(format!("ended pid {} ({})", pid, text(&t.name)))
+    })
+}
+
+pub fn running() -> usize { without_interrupts(|| SCHED.lock().tasks.iter().flatten().filter(|t| t.pid != 0 && !t.idle && t.state != State::Dead).count()) }
+
+// ---------------------------------------------------------------- sleep support
+pub fn parking() -> bool { PARKING.load(Ordering::SeqCst) }
+pub fn parked(_cpu: usize) { PARKED.fetch_add(1, Ordering::SeqCst); }
+
+/// Asks every AP to put its task back in the table and halt. Returns true
+/// once all of them are parked.
+pub fn park_aps() -> bool {
+    let want = smp::online() - 1;
+    PARKED.store(0, Ordering::SeqCst);
+    PARKING.store(true, Ordering::SeqCst);
+    let t = TICKS.load(Ordering::SeqCst);
+    while PARKED.load(Ordering::SeqCst) < want && TICKS.load(Ordering::SeqCst) < t + 100 { core::hint::spin_loop(); }
+    PARKED.load(Ordering::SeqCst) >= want
+}
+
+/// After wake: drop the old idle tasks (the APs restart with fresh stacks).
+pub fn unpark() {
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        for c in 1..MAXCPU {
+            let i = s.idle[c];
+            if i != usize::MAX && i < MAX { s.tasks[i] = None; }
+            s.idle[c] = usize::MAX;
+        }
+        for t in s.tasks.iter_mut().flatten() { if t.pid != 0 { t.on = NONE; } }
+    });
+    PARKING.store(false, Ordering::SeqCst);
+}

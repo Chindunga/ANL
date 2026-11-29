@@ -1,0 +1,272 @@
+//! Sleep and wake (ACPI S3, suspend to RAM) with an RTC wake alarm, and the
+//! daily sleep schedule kept in `/etc/aura/power`.
+//!
+//! Going to sleep:
+//!   1. sync the disk, park the application processors, save PCI config space;
+//!   2. arm the CMOS RTC alarm and the ACPI RTC wake enable (PM1 RTC_EN);
+//!   3. point the FACS firmware waking vector at the real-mode trampoline
+//!      (the same one the APs use) whose 64-bit entry is `aurora_s3_resume`;
+//!   4. save the callee-saved registers and stack pointer, then write
+//!      SLP_TYP(S3) | SLP_EN to PM1a_CNT.
+//! Waking: the firmware runs its S3 resume path and jumps to the waking
+//! vector; the trampoline enters long mode on the kernel's page tables and
+//! `aurora_s3_resume` returns into `sleep_now` as if the sleep call returned.
+//! Everything that lost power is then brought back: CPU tables, PIC/PIT,
+//! local APIC, PS/2, PCI BARs, the display mode, the SATA disk, the USB
+//! controllers, the network card (with a fresh DHCP lease) and the APs.
+use crate::{serial, smp, Sess};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+use x86_64::instructions::port::Port;
+
+/// Seconds requested by `power sleep` (0 = none pending).
+static PENDING: AtomicU64 = AtomicU64::new(0);
+static PENDING_AT: AtomicU64 = AtomicU64::new(0);
+/// Stack pointer saved by `aurora_s3_sleep`.
+#[unsafe(no_mangle)]
+static AURORA_S3_RSP: AtomicU64 = AtomicU64::new(0);
+/// Minute stamp (day * 1440 + minute) when the schedule last fired.
+static FIRED: AtomicU64 = AtomicU64::new(u64::MAX);
+static LAST_CHECK: AtomicU64 = AtomicU64::new(0);
+static SLEEPS: AtomicU64 = AtomicU64::new(0);
+static LAST: spin::Mutex<String> = spin::Mutex::new(String::new());
+
+#[repr(C, align(16))]
+struct WakeStack([u8; 8192]);
+static mut WAKE_STACK: WakeStack = WakeStack([0; 8192]);
+
+core::arch::global_asm!(r#"
+.global aurora_s3_sleep
+.global aurora_s3_resume
+// sysv64: rdi = PM1a_CNT port, rsi = SLP_TYP | SLP_EN. Returns 1 after a
+// wake, 0 if the machine was still running 3 s after the write.
+aurora_s3_sleep:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    mov qword ptr [rip + AURORA_S3_RSP], rsp
+    mov rdx, rdi
+    mov rax, rsi
+    wbinvd
+    out dx, ax
+    mov rcx, qword ptr [rip + {ticks}]
+    add rcx, 300
+    sti
+2:
+    hlt
+    cmp qword ptr [rip + {ticks}], rcx
+    jb 2b
+    cli
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    xor eax, eax
+    ret
+aurora_s3_resume:
+    mov rsp, qword ptr [rip + AURORA_S3_RSP]
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    mov eax, 1
+    ret
+"#, ticks = sym crate::arch::idt::TICKS);
+
+unsafe extern "sysv64" {
+    fn aurora_s3_sleep(port: u64, value: u64) -> u64;
+    fn aurora_s3_resume();
+}
+
+pub struct Plan { pub secs: u64, pub why: String }
+
+/// Queues a sleep for the main loop (after the shell has its reply).
+pub fn request(secs: u64) {
+    PENDING_AT.store(crate::arch::idt::TICKS.load(Ordering::SeqCst), Ordering::SeqCst);
+    PENDING.store(secs, Ordering::SeqCst);
+}
+
+fn local_now() -> crate::rtc::Time { crate::rtc::read().with_offset(crate::TZ_OFFSET_MIN) }
+
+/// A pending `power sleep`, or the daily schedule reaching its sleep minute.
+pub fn due(s: &mut Sess) -> Option<Plan> {
+    let t = crate::arch::idt::TICKS.load(Ordering::Relaxed);
+    // Half a second's grace so the shell's reply reaches the screen first.
+    if PENDING.load(Ordering::SeqCst) != 0 && t >= PENDING_AT.load(Ordering::SeqCst) + 50 {
+        let p = PENDING.swap(0, Ordering::SeqCst);
+        return Some(Plan { secs: p, why: String::from("requested") });
+    }
+    if t < LAST_CHECK.load(Ordering::Relaxed) + 100 { return None; }
+    LAST_CHECK.store(t, Ordering::Relaxed);
+    let (sl, wk) = aush::read_schedule(&mut s.fs)?;
+    let now = local_now();
+    let minute = (now.hour * 60 + now.minute) as u32;
+    let stamp = now.epoch() / 60;
+    if minute != sl || FIRED.load(Ordering::Relaxed) == stamp { return None; }
+    FIRED.store(stamp, Ordering::Relaxed);
+    let secs = ((wk + 1440 - minute) % 1440) as u64 * 60;
+    Some(Plan { secs, why: format!("schedule (wake {:02}:{:02})", wk / 60, wk % 60) })
+}
+
+fn cmos(r: u8) -> u8 { unsafe { Port::<u8>::new(0x70).write(r); Port::<u8>::new(0x71).read() } }
+fn cmos_w(r: u8, v: u8) { unsafe { Port::<u8>::new(0x70).write(r); Port::<u8>::new(0x71).write(v) } }
+
+/// Arms the RTC alarm `secs` from now (hours:minutes:seconds match).
+fn arm_alarm(secs: u64) -> (u8, u8, u8) {
+    while cmos(0x0A) & 0x80 != 0 { core::hint::spin_loop(); }
+    let b = cmos(0x0B);
+    let bin = b & 0x04 != 0;
+    let dec = |v: u8| if bin { v } else { (v >> 4) * 10 + (v & 0xF) };
+    let enc = |v: u8| if bin { v } else { (v / 10) << 4 | (v % 10) };
+    let now = dec(cmos(0x04) & 0x7F) as u64 * 3600 + dec(cmos(0x02)) as u64 * 60 + dec(cmos(0x00)) as u64;
+    let at = (now + secs) % 86_400;
+    let (h, m, s) = ((at / 3600) as u8, (at / 60 % 60) as u8, (at % 60) as u8);
+    cmos_w(0x01, enc(s)); cmos_w(0x03, enc(m)); cmos_w(0x05, enc(h));
+    cmos_w(0x0B, b | 0x20 | 0x02); // alarm interrupt on, 24-hour mode
+    let _ = cmos(0x0C); // clear pending flags
+    (h, m, s)
+}
+
+/// Bochs/QEMU standard VGA (PCI 1234:1111): restores the linear framebuffer
+/// mode. Uses the DISPI registers in BAR2 (MMIO at +0x500) when present, the
+/// legacy 0x1CE/0x1CF ports otherwise, then turns the attribute controller's
+/// palette source back on so the screen is not blanked.
+fn restore_display(pci: &[crate::drivers::pci::Dev], w: usize, h: usize, stride: usize) -> bool {
+    let Some(d) = pci.iter().find(|d| d.vendor == 0x1234 && d.device == 0x1111) else { return false };
+    let mmio = { let b = d.bar(2); if b != 0 && d.read(0x18) & 1 == 0 { crate::paging::map_mmio(b, 0x1000); Some(b + 0x500) } else { None } };
+    let wr = |i: u16, v: u16| unsafe {
+        match mmio {
+            Some(m) => core::ptr::write_volatile((m + i as u64 * 2) as *mut u16, v),
+            None => { Port::<u16>::new(0x1CE).write(i); Port::<u16>::new(0x1CF).write(v) }
+        }
+    };
+    wr(4, 0); wr(1, w as u16); wr(2, h as u16); wr(3, 32); wr(6, stride as u16); wr(7, h as u16); wr(8, 0); wr(9, 0); wr(4, 0x41);
+    unsafe {
+        Port::<u8>::new(0x3C2).write(0xC3);   // misc output: colour, RAM enabled
+        let _ = Port::<u8>::new(0x3DA).read(); // reset the attribute flip-flop
+        Port::<u8>::new(0x3C0).write(0x20);   // palette address source: display on
+    }
+    true
+}
+
+/// Seconds since midnight from the CMOS clock (second resolution).
+fn cmos_secs() -> u64 {
+    while cmos(0x0A) & 0x80 != 0 { core::hint::spin_loop(); }
+    let bin = cmos(0x0B) & 0x04 != 0;
+    let dec = |v: u8| (if bin { v } else { (v >> 4) * 10 + (v & 0xF) }) as u64;
+    dec(cmos(0x04) & 0x7F) * 3600 + dec(cmos(0x02)) * 60 + dec(cmos(0x00))
+}
+
+fn rdmsr(m: u32) -> u64 { unsafe { x86_64::registers::model_specific::Msr::new(m).read() } }
+fn wrmsr(m: u32, v: u64) { unsafe { x86_64::registers::model_specific::Msr::new(m).write(v) } }
+
+pub fn status(acpi: Option<&crate::drivers::acpi::Acpi>) -> Vec<String> {
+    let mut v = alloc::vec![format!("{}Power", aurora_gfx::provider::style::HEAD)];
+    match acpi {
+        Some(a) => {
+            v.push(format!("  off      ACPI S5 (SLP_TYP {})", a.slp_typ_a));
+            match a.slp_typ_s3 {
+                Some(t) => v.push(format!("  sleep    ACPI S3 suspend to RAM (SLP_TYP {}), FACS at {:#x}, RTC alarm wake", t, a.facs)),
+                None => v.push(String::from("  sleep    not available: the firmware's DSDT has no \\_S3 package")),
+            }
+        }
+        None => v.push(String::from("  no ACPI tables")),
+    }
+    v.push(format!("  slept    {} time(s) since boot{}", SLEEPS.load(Ordering::Relaxed),
+        { let l = LAST.lock(); if l.is_empty() { String::new() } else { format!("; last: {}", l) } }));
+    v
+}
+
+/// Puts the machine to sleep and brings everything back after the wake.
+pub fn sleep_now(s: &mut Sess, plan: Plan, desktop: &mut aurora_gfx::Desktop, fb: &crate::video::Framebuffer) {
+    let say = |desktop: &mut aurora_gfx::Desktop, l: String| { serial::write_line(&l); desktop.print(&[l]); };
+    let (cnt, typ, facs, evt, evt_len) = match &s.host.hw.acpi {
+        Some(a) => match a.slp_typ_s3 { Some(t) if a.facs != 0 => (a.pm1a_cnt, t, a.facs, a.pm1a_evt, a.pm1_evt_len), _ => (0, 0, 0, 0, 0) },
+        None => (0, 0, 0, 0, 0),
+    };
+    let wake = smp::WAKE_PAGE.load(Ordering::SeqCst);
+    if cnt == 0 || wake == 0 || evt == 0 { say(desktop, String::from("[fail] power: ACPI S3 is not available on this machine")); return; }
+    let _ = s.fs.sync();
+    let _ = aurafs::BlockDevice::flush(s.fs.device());
+    serial::write_line(&format!("[ ok ] power: going to sleep (ACPI S3) for {} s, reason: {}", plan.secs, plan.why));
+    let parked = crate::proc::park_aps();
+    if !parked { serial::write_line("[warn] power: not every CPU parked; sleeping anyway"); }
+
+    x86_64::instructions::interrupts::disable();
+    // PCI config space (header type 0 registers) loses its values in S3.
+    let saved: Vec<[u32; 16]> = s.host.hw.pci.iter().map(|d| core::array::from_fn(|i| d.read(i as u8 * 4))).collect();
+    let (cr0, cr4, efer) = unsafe {
+        let (c0, c4): (u64, u64);
+        core::arch::asm!("mov {}, cr0", out(reg) c0); core::arch::asm!("mov {}, cr4", out(reg) c4);
+        (c0, c4, rdmsr(0xC000_0080))
+    };
+    let (ah, am, asec) = arm_alarm(plan.secs);
+    unsafe {
+        let st = evt; let en = evt + evt_len as u16 / 2;
+        Port::<u16>::new(st).write(0xFFFF);           // clear every PM1 status bit (write 1 to clear)
+        Port::<u16>::new(en).write(1 << 10 | 1 << 8); // wake on RTC alarm or power button
+        core::ptr::write_volatile((facs + 12) as *mut u32, wake as u32);
+        if core::ptr::read_volatile((facs + 4) as *const u32) >= 32 { core::ptr::write_volatile((facs + 24) as *mut u64, 0); }
+    }
+    let top = (core::ptr::addr_of!(WAKE_STACK) as u64 + 8192) & !0xF;
+    smp::install_trampoline(wake, crate::paging::kernel_root(), top, 0, aurora_s3_resume as usize as u64);
+    serial::write_line(&format!("[ ok ] power: RTC alarm at {:02}:{:02}:{:02} (CMOS time), waking vector {:#x}", ah, am, asec, wake));
+    let t_sleep = cmos_secs();
+    let woke = unsafe { aurora_s3_sleep(cnt as u64, ((typ as u64) << 10) | 1 << 13) };
+
+    // ---- back from the firmware (or the sleep never happened)
+    unsafe {
+        core::arch::asm!("mov cr4, {}", in(reg) cr4);
+        wrmsr(0xC000_0080, efer);
+        core::arch::asm!("mov cr0, {}", in(reg) cr0);
+    }
+    crate::arch::gdt::init_cpu(0);
+    crate::arch::idt::load();
+    if woke == 0 {
+        x86_64::instructions::interrupts::enable();
+        smp::forget_aps();
+        crate::proc::unpark();
+        for l in smp::start_aps() { serial::write_line(&l); }
+        say(desktop, String::from("[fail] power: the machine did not enter S3 (still running 3 s after SLP_EN)"));
+        return;
+    }
+    for (d, regs) in s.host.hw.pci.iter().zip(saved.iter()) {
+        for i in 4..10u8 { d.write(0x10 + (i - 4) * 4, regs[i as usize]); }
+        d.write(0x3C, regs[15]);
+        d.write(0x04, regs[1] & 0xFFFF);
+    }
+    let sts = unsafe { Port::<u16>::new(evt).read() };
+    unsafe { Port::<u16>::new(evt).write(0xFFFF); }
+    let _ = cmos(0x0C);
+    crate::arch::pic::init(100);
+    smp::lapic_enable(false);
+    crate::keyboard::init();
+    crate::mouse::init();
+    x86_64::instructions::interrupts::enable();
+    let vga = restore_display(&s.host.hw.pci, fb.w, fb.h, fb.stride);
+    let slept = (cmos_secs() + 86_400 - t_sleep) % 86_400;
+    let reason = if sts & (1 << 10) != 0 { "RTC alarm" } else if sts & (1 << 8) != 0 { "power button" } else { "wake event" };
+    serial::write_line(&format!("[ ok ] power: resumed from S3 after about {} s (woken by {})", slept, reason));
+    // Devices lost power: bring them back.
+    let mut log: Vec<String> = Vec::new();
+    log.push(String::from(if vga { "[ ok ] resume: display mode restored (Bochs DISPI)" } else { "[warn] resume: unknown display adapter, framebuffer mode not restored" }));
+    match s.fs.device().restart() { true => log.push(String::from("[ ok ] resume: root disk restarted")), false => log.push(String::from("[fail] resume: root disk did not come back")) }
+    s.host.hw.resume(&mut |l| log.push(l));
+    smp::forget_aps();
+    crate::proc::unpark();
+    for l in smp::start_aps() { log.push(l); }
+    log.push(format!("[ ok ] resume: {} CPU(s) online", smp::online()));
+    for l in &log { serial::write_line(l); }
+    let n = SLEEPS.fetch_add(1, Ordering::Relaxed) + 1;
+    *LAST.lock() = format!("{} s asleep, woken by {} ({})", slept, reason, plan.why);
+    say(desktop, format!("power: awake after about {} s asleep (woken by {}); sleep #{} since boot", slept, reason, n));
+}

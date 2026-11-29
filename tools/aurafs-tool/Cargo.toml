@@ -1,0 +1,13 @@
+[package]
+name = "aurafs-tool"
+version = "0.8.0"
+edition = "2021"
+
+[[bin]]
+name = "aurafs"
+path = "src/main.rs"
+
+[dependencies]
+aurafs = { path = "../../aurafs" }
+aush = { path = "../../aush" }
+aurora-crypto = { path = "../../crypto" }
