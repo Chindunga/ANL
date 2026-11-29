@@ -100,12 +100,12 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock:
     for (i, (ax, ay, r)) in g.avatars.iter().enumerate() {
         let p = &l.people[i];
         if i == l.sel {
-            cv.shadow(ax - r, ay - r + 6.0, r * 2.0, r * 2.0, *r, 14.0, BLACK, 0.45);
-            cv.stroke_circle(*ax, *ay, r + 5.0, 2.0, accent, 0.95);
+            cv.shadow(ax - r, ay - r + 6.0, r * 2.0, r * 2.0, r * 0.62, 14.0, BLACK, 0.45);
+            cv.stroke_rrect(ax - r - 4.0, ay - r - 4.0, r * 2.0 + 8.0, r * 2.0 + 8.0, r * 0.66, 1.8, accent, 0.92);
         }
         icons::avatar(cv, f, *ax, *ay, *r, &p.name, p.admin);
         if i != l.sel {
-            cv.fill_circle(*ax, *ay, *r, NIGHT, 0.28);
+            cv.fill_rrect(ax - r*0.91, ay - r*0.91, r * 1.82, r * 1.82, r * 0.51, NIGHT, 0.20);
             f.draw_centered(cv, Face::Regular, T_SMALL, *ax, ay + r + 18.0, &p.name, ON_GLASS_DIM, 1.0);
         }
     }

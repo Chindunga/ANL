@@ -4,7 +4,7 @@
 #   HEADLESS=1 ./scripts/run.sh no window; use MONITOR=unix:... for screendumps
 set -euo pipefail
 cd "$(dirname "$0")/.."
-bash ./scripts/build-media.sh
+if [[ "${RUN_BUILD:-1}" == 1 ]]; then bash ./scripts/build-media.sh; fi
 if [[ "${NATIVE_PROBE:-0}" == 1 ]]; then
   BOOT=media
   BOOTIMG=${BOOTIMG:-target/aurora-native-probe.img}

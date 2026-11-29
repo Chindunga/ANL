@@ -100,21 +100,21 @@ pub fn controls(cv: &mut Canvas, right: f32, cy: f32, dark: bool) {
     let bg = if dark { WHITE } else { INK };
     let mut cx = right - 16.0;
     // close
-    cv.fill_circle(cx, cy, 11.0, bg, if dark { 0.10 } else { 0.07 });
+    cv.fill_rrect(cx - 10.5, cy - 10.5, 21.0, 21.0, 7.0, bg, if dark { 0.15 } else { 0.09 });
     cv.line(cx - 3.5, cy - 3.5, cx + 3.5, cy + 3.5, 1.6, fg, 1.0);
     cv.line(cx - 3.5, cy + 3.5, cx + 3.5, cy - 3.5, 1.6, fg, 1.0);
     cx -= 28.0;
-    cv.fill_circle(cx, cy, 11.0, bg, if dark { 0.06 } else { 0.04 });
+    cv.fill_rrect(cx - 10.5, cy - 10.5, 21.0, 21.0, 7.0, bg, if dark { 0.08 } else { 0.05 });
     cv.stroke_rrect(cx - 4.0, cy - 4.0, 8.0, 8.0, 2.0, 1.5, fg, 1.0);
     cx -= 28.0;
-    cv.fill_circle(cx, cy, 11.0, bg, if dark { 0.06 } else { 0.04 });
+    cv.fill_rrect(cx - 10.5, cy - 10.5, 21.0, 21.0, 7.0, bg, if dark { 0.08 } else { 0.05 });
     cv.line(cx - 4.0, cy + 0.5, cx + 4.0, cy + 0.5, 1.6, fg, 1.0);
 }
 
 
 // ---------------------------------------------------------------- bar
 
-pub struct BarInfo<'a> { pub app: &'a str, pub clock: &'a str, pub find_open: bool, pub accent: Color, pub initial: char, pub admin: bool }
+pub struct BarInfo<'a> { pub app: &'a str, pub clock: &'a str, pub find_open: bool, pub accent: Color, pub user: &'a str, pub admin: bool }
 
 /// Hit regions on the bar (for the window manager).
 pub fn bar_find_pill(w: f32) -> (f32, f32, f32, f32) {
@@ -144,9 +144,7 @@ pub fn bar(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32) {
     f.draw_centered(cv, Face::Semibold, T_BODY, w * 0.5, base, b.clock, ON_GLASS, 1.0);
 
     let mut rx = x + bw - 14.0;
-    cv.fill_circle(rx - 10.0, cy, 10.5, if b.admin { AMBER } else { b.accent }, 1.0);
-    let mut ini = [0u8; 4];
-    f.draw_centered(cv, Face::Semibold, 11.0, rx - 10.0, cy + 4.0, b.initial.encode_utf8(&mut ini), INK, 1.0);
+    icons::avatar(cv, f, rx - 10.0, cy, 10.5, b.user, b.admin);
     rx -= 36.0;
     icons::battery(cv, rx - 22.0, cy - 6.0, 22.0, 12.0, 0.82, ON_GLASS, 0.95);
     rx -= 36.0;
@@ -180,7 +178,7 @@ pub fn shelf_layout(w: f32, h: f32) -> (f32, f32, f32, [(ShelfItem, f32); 6]) {
     (sx, sy, sw, out)
 }
 
-pub fn shelf(cv: &mut Canvas, f: &mut Fonts, running: &dyn Fn(ShelfItem) -> bool, accent: Color, w: f32, h: f32) {
+pub fn shelf(cv: &mut Canvas, running: &dyn Fn(ShelfItem) -> bool, accent: Color, w: f32, h: f32) {
     let (sx, sy, sw, items) = shelf_layout(w, h);
     cv.shadow(sx, sy + 6.0, sw, SHELF_H, SHELF_R, 18.0, BLACK, 0.45);
     cv.glass(sx, sy, sw, SHELF_H, SHELF_R, 12, GLASS_TINT, 0.50);
@@ -194,7 +192,7 @@ pub fn shelf(cv: &mut Canvas, f: &mut Fonts, running: &dyn Fn(ShelfItem) -> bool
         if *it == ShelfItem::Public {
             cv.fill_rect((ix - SHELF_ICON * 0.5 - 15.0) as i32, (sy + 14.0) as i32, 1, 36, WHITE, 0.18);
         }
-        icons::app(cv, f, icon, *ix, icy, SHELF_ICON);
+        icons::app(cv, icon, *ix, icy, SHELF_ICON);
         if running(*it) { cv.fill_rrect(ix - 7.0, sy + SHELF_H - 8.0, 14.0, 3.0, 1.5, accent, 1.0); }
     }
 }
@@ -267,10 +265,10 @@ pub fn find_panel(cv: &mut Canvas, f: &mut Fonts, v: &FindView, backdrop: &(Vec<
         }
         let (icx, icy) = (px + 42.0, ry + 24.0);
         match e.kind {
-            Kind::Folder => icons::folder(cv, icx - 15.0, icy - 15.0, 30.0, mix(acc, WHITE, 0.25), mix(acc, rgb(0x0E, 0x74, 0x90), 0.55)),
-            Kind::Document => icons::document(cv, icx - 15.0, icy - 15.0, 30.0, acc),
-            Kind::App => icons::app(cv, f, app_icon(&e.name), icx, icy, 30.0),
-            Kind::Setting => icons::app(cv, f, AppIcon::Settings, icx, icy, 30.0),
+            Kind::Folder => icons::folder_rich(cv, icx - 15.0, icy - 11.0, 30.0, 22.0, &e.name, acc, 0),
+            Kind::Document => icons::file(cv, icons::FileIcon::for_name(&e.name, e.path.strip_prefix("/bin/").is_some_and(|p| !p.contains('/'))).0, icx, icy, 29.0),
+            Kind::App => icons::app(cv, AppIcon::builtin(&e.name).or_else(|| AppIcon::launcher(&e.name)).unwrap_or(AppIcon::Program), icx, icy, 30.0),
+            Kind::Setting => icons::app(cv, AppIcon::Settings, icx, icy, 30.0),
         }
         f.draw(cv, Face::Semibold, 14.0, px + 68.0, ry + 21.0, &e.name, WHITE, 1.0, 0.0);
         let sub = match e.kind {
@@ -297,13 +295,6 @@ pub fn find_panel(cv: &mut Canvas, f: &mut Fonts, v: &FindView, backdrop: &(Vec<
                 else { format!("Searching {}'s files and public folders only", v.user) };
     f.draw(cv, Face::Regular, T_SMALL, px + 44.0, fy + 11.5, &scope, ON_GLASS_DIM, 1.0, 0.0);
     f.draw_right(cv, Face::Regular, T_SMALL, px + pw - 24.0, fy + 11.5, "↑↓ select   Enter open   Esc close", ON_GLASS_DIM, 0.8);
-}
-
-pub fn app_icon(name: &str) -> AppIcon {
-    match name {
-        "Files" => AppIcon::Files, "Terminal" => AppIcon::Terminal, "Find" => AppIcon::Find,
-        "Notes" => AppIcon::Notes, _ => AppIcon::Settings,
-    }
 }
 
 pub fn tilde(path: &str, user: &str) -> String {

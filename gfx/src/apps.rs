@@ -46,7 +46,7 @@ pub fn terminal(cv: &mut Canvas, f: &mut Fonts, t: &TermState, user: &str, accen
     let title = format!("{}@aurora", user);
     let tw = f.measure(Face::Semibold, T_BODY, &title, 0.0);
     cv.fill_rrect(14.0, 9.0, tw + 44.0, 28.0, 14.0, WHITE, 0.07);
-    cv.fill_circle(30.0, 23.0, 4.0, accent, 1.0);
+    icons::app(cv, icons::AppIcon::Terminal, 28.0, 23.0, 18.0);
     f.draw(cv, Face::Semibold, T_BODY, 42.0, 27.5, &title, ON_GLASS, 1.0, 0.0);
     f.draw(cv, Face::Regular, T_SMALL, tw + 72.0, 27.0, "Aura Shell", ON_GLASS_DIM, 1.0, 0.0);
     controls(cv, w - 8.0, TITLE_H * 0.5, true);
@@ -307,15 +307,6 @@ pub fn crumb_spans(f: &mut Fonts, path: &str, home: &str, devs: &[Vol]) -> Vec<(
     out
 }
 
-fn kind_of(it: &Item) -> &'static str {
-    if it.folder { return "Folder"; }
-    match it.name.rsplit_once('.').map(|(_, e)| e) {
-        Some("md") => "Markdown", Some("txt") => "Text", Some("log") => "Log", Some("gz") => "Gzip archive",
-        Some("csv") => "Spreadsheet", Some("json") => "JSON", Some("app") => "Application", Some("png" | "jpg") => "Image",
-        Some("conf" | "cfg") => "Settings", _ => if it.system { "Program" } else { "Document" },
-    }
-}
-
 fn size_text(n: u64) -> String {
     if n < 1024 { format!("{} B", n) } else if n < 1024 * 1024 { format!("{}.{} KB", n / 1024, (n % 1024) * 10 / 1024) }
     else { format!("{}.{} MB", n >> 20, ((n >> 10) & 1023) * 10 / 1024) }
@@ -341,10 +332,9 @@ fn fit(f: &mut Fonts, face: Face, size: f32, s: &str, maxw: f32) -> String {
 
 /// A removable disk: a drive body with an eject mark.
 fn removable(cv: &mut Canvas, x: f32, y: f32, c: Color) {
-    cv.stroke_rrect(x - 7.0, y - 3.0, 14.0, 9.0, 2.5, 1.4, c, 1.0);
-    cv.fill_rrect(x + 2.5, y + 0.5, 2.5, 2.0, 1.0, c, 1.0);
-    cv.line(x - 4.0, y - 5.5, x, y - 9.0, 1.4, c, 1.0);
-    cv.line(x, y - 9.0, x + 4.0, y - 5.5, 1.4, c, 1.0);
+    icons::disk(cv, x, y + 2.1, 14.0, c, 1.0);
+    cv.line(x - 3.0, y - 4.4, x, y - 7.8, 1.4, c, 1.0);
+    cv.line(x, y - 7.8, x + 3.0, y - 4.4, 1.4, c, 1.0);
 }
 
 fn chevron(cv: &mut Canvas, x: f32, y: f32, c: Color, right: bool) {
@@ -458,9 +448,8 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
             } else {
                 cv.stroke_rrect(sl.x, sl.y, sl.w, sl.h, 14.0, 1.0, pal.hairline, 1.0);
             }
-            let hue = icons::folder_hue(&it.name, acc);
             let papers = s.sub.get(sl.item).copied().flatten().unwrap_or(0);
-            icons::folder_rich(cv, sl.x + 14.0, sl.y + 14.0, 66.0, 52.0, hue, papers);
+            icons::folder_rich(cv, sl.x + 14.0, sl.y + 14.0, 66.0, 52.0, &it.name, acc, papers);
             // Badge: Public pill, or a lock for folders you cannot open.
             let readable = s.sub.get(sl.item).copied().flatten().is_some();
             if it.public && !in_public {
@@ -483,13 +472,17 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
             let cy = sl.y + sl.h * 0.5;
             if sel { cv.fill_rrect(sl.x, sl.y + 1.0, sl.w, sl.h - 2.0, 9.0, acc, if pal.dark { 0.22 } else { 0.14 }); }
             else { cv.fill_rect(sl.x as i32 + 8, (sl.y + sl.h) as i32 - 1, sl.w as i32 - 16, 1, pal.hairline, 0.7); }
-            let (dc, _) = icons::folder_hue(match kind_of(it) { "Markdown" | "Text" => "Documents", "Gzip archive" => "Downloads", "Program" | "Application" => "Projects", _ => "tmp" }, acc);
-            icons::doc_small(cv, sl.x + 12.0, cy - 8.0, 16.0, mix(dc, if pal.dark { WHITE } else { INK }, 0.25), 1.0);
+            let (file_icon, label_kind) = icons::FileIcon::for_name(&it.name, s.path == "/bin");
+            if let Some(icon) = icons::AppIcon::launcher(&it.name).filter(|_| s.path == "/apps") {
+                icons::app(cv, icon, sl.x + 21.0, cy, 19.0);
+            } else {
+                icons::file(cv, file_icon, sl.x + 21.0, cy, 20.0);
+            }
             let mut label = it.name.clone();
             while f.measure(Face::Regular, T_BODY, &label, 0.0) > cw * 0.44 - 40.0 && label.chars().count() > 3 { label.pop(); }
             if label != it.name { label.pop(); label.push('…'); }
             f.draw(cv, if sel { Face::Semibold } else { Face::Regular }, T_BODY, sl.x + 36.0, cy + 4.5, &label, pal.ink, 1.0, 0.0);
-            f.draw(cv, Face::Regular, T_SMALL, x0 + cw * 0.46, cy + 4.0, kind_of(it), pal.ink3, 1.0, 0.0);
+            f.draw(cv, Face::Regular, T_SMALL, x0 + cw * 0.46, cy + 4.0, label_kind, pal.ink3, 1.0, 0.0);
             let (chip, cc) = if it.system { ("System", pal.ink3) } else if it.public { ("Public", AMBER) } else { ("Private · encrypted", acc) };
             let bw = f.measure(Face::Semibold, 10.0, chip, 0.0) + 14.0;
             let bx = x0 + cw * 0.64;
@@ -537,7 +530,7 @@ pub fn notes(cv: &mut Canvas, f: &mut Fonts, s: &NotesState, user: &str, acc: Co
     cv.fill_rect(0, TITLE_H as i32, w as i32, 1, pal.hairline, 1.0);
     cv.stroke_rrect(0.0, 0.0, w, h, WIN_R, 1.0, if pal.dark { WHITE } else { BLACK }, 0.10);
     let hy = TITLE_H * 0.5;
-    icons::app(cv, f, icons::AppIcon::Notes, 30.0, hy, 26.0);
+    icons::app(cv, icons::AppIcon::Notes, 30.0, hy, 26.0);
     let name = if s.path.is_empty() { String::from("Notes") } else { s.path.rsplit('/').next().unwrap_or("").to_string() };
     f.draw(cv, Face::Semibold, T_TITLE, 52.0, hy + 5.5, &name, pal.ink, 1.0, 0.0);
     controls(cv, w - 8.0, hy, pal.dark);
@@ -581,7 +574,8 @@ pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, acc: Color, p
     cv.fill_rrect(0.0, 0.0, w, h, WIN_R, pal.surface2, 1.0);
     cv.stroke_rrect(0.0, 0.0, w, h, WIN_R, 1.0, if pal.dark { WHITE } else { BLACK }, 0.10);
     let hy = TITLE_H * 0.5;
-    f.draw(cv, Face::Semibold, T_TITLE, 24.0, hy + 5.5, "About this computer", pal.ink, 1.0, 0.0);
+    icons::app(cv, icons::AppIcon::Settings, 30.0, hy, 25.0);
+    f.draw(cv, Face::Semibold, T_TITLE, 51.0, hy + 5.5, "About this computer", pal.ink, 1.0, 0.0);
     controls(cv, w - 8.0, hy, pal.dark);
 
     // Hero card.
@@ -616,6 +610,7 @@ pub struct PlayerState {
     pub video_info: String,
     /// e.g. "MP3 44.1 kHz stereo, played at 48 kHz"
     pub audio_info: String,
+    pub audio_failed: bool,
     /// e.g. "HD Audio, line out"
     pub output: String,
     /// Current picture (0x00RRGGBB) and its size.
@@ -637,30 +632,13 @@ pub fn player_button(w: f32, h: f32) -> (f32, f32) { (w * 0.5, h - 38.0) }
 /// The seek track: (x, y, width).
 pub fn player_track(w: f32, h: f32) -> (f32, f32, f32) { (24.0, h - 86.0, w - 48.0) }
 
-fn play_glyph(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color) {
-    // Rounded-feel triangle by scanlines with edge coverage.
-    let (x0, y0, y1) = (cx - s * 0.38, cy - s * 0.5, cy + s * 0.5);
-    let mut y = libm::floorf(y0);
-    while y < y1 {
-        let t = ((y + 0.5 - y0) / (y1 - y0)).clamp(0.0, 1.0);
-        let half = if t < 0.5 { t } else { 1.0 - t };
-        let len = half * 2.0 * s * 0.95;
-        let full = libm::floorf(len);
-        cv.fill_rect(x0 as i32, y as i32, full as i32, 1, c, 1.0);
-        cv.blend((x0 + full) as i32, y as i32, c, len - full);
-        y += 1.0;
-    }
-}
-
 pub fn player(cv: &mut Canvas, f: &mut Fonts, s: &PlayerState, acc: Color) {
     let (w, h) = (cv.w as f32, cv.h as f32);
     let bg = rgb(0x0C, 0x10, 0x1A);
     cv.fill_rrect(0.0, 0.0, w, h, WIN_R, bg, 1.0);
     cv.stroke_rrect(0.0, 0.0, w, h, WIN_R, 1.0, WHITE, 0.08);
     let hy = TITLE_H * 0.5;
-    // Title: a small accent disc with the play glyph, then the file name.
-    cv.fill_circle_grad(28.0, hy, 12.0, acc, VIOLET, 1.0);
-    play_glyph(cv, 29.5, hy, 10.0, WHITE);
+    icons::app(cv, icons::AppIcon::Player, 28.0, hy, 25.0);
     let title = if s.title.is_empty() { "Player" } else { s.title.as_str() };
     f.draw(cv, Face::Semibold, T_TITLE, 50.0, hy + 5.5, title, ON_GLASS, 1.0, 0.0);
     controls(cv, w - 8.0, hy, true);
@@ -757,13 +735,14 @@ pub fn player_controls(cv: &mut Canvas, f: &mut Fonts, s: &PlayerState, acc: Col
         cv.fill_rrect(bx - 7.0, by - 8.0, 5.0, 16.0, 1.5, NIGHT, 1.0);
         cv.fill_rrect(bx + 2.0, by - 8.0, 5.0, 16.0, 1.5, NIGHT, 1.0);
     } else {
-        play_glyph(cv, bx + 2.0, by, 16.0, NIGHT);
+        icons::play(cv, bx + 1.0, by, 20.0, NIGHT);
     }
 
     // Format on the left, sync on the right.
     let fmt = if s.video_info.is_empty() { s.audio_info.clone() } else { s.video_info.clone() };
     f.draw(cv, Face::Regular, T_SMALL, 24.0, by - 4.0, &fmt, ON_GLASS, 1.0, 0.0);
-    let sub = if s.video_info.is_empty() { s.output.clone() } else { s.audio_info.clone() };
+    let sub = if s.audio_failed { String::from("AAC decode failed; playing silently") }
+        else if s.video_info.is_empty() { s.output.clone() } else { s.audio_info.clone() };
     f.draw(cv, Face::Regular, T_LABEL, 24.0, by + 12.0, &sub, ON_GLASS_DIM, 1.0, 0.0);
     let chip = if s.ended { String::from("Finished") }
         else if s.video_info.is_empty() { if s.playing { String::from("Playing") } else { String::from("Paused") } }

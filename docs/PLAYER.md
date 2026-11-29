@@ -1,6 +1,6 @@
 # Tutorial: playing media files in the Player
 
-The Player is AuroraOS's built-in app for sound and video. Decoding and
+The Player is AuroraOS's built-in app for sound, video and still pictures. Decoding and
 playback run in the kernel (`kernel/src/player.rs` with the `aurora-media`
 crate), and sound goes out through the Intel HD Audio driver. This page shows
 how to make a file the Player can open, get it onto the machine, play it and
@@ -17,17 +17,43 @@ Screenshots from a real QEMU run:
 | `.wav` | PCM 8, 16, 24 or 32-bit, 32-bit float, WAVE_FORMAT_EXTENSIBLE | any sample rate and channel count |
 | `.mp3` | MPEG-1 or MPEG-2 layer III | decoded by `nanomp3` (a Rust port of minimp3) |
 | `.avi` | Motion JPEG video, with PCM or MP3 sound (or no sound) | RIFF and OpenDML (large) AVI |
+| `.mp4` | H.264/AVC or H.265/HEVC video, optionally with AAC-LC | Flat MP4; mono/stereo AAC-LC at 44.1 or 48 kHz |
+| `.h264` | H.264/AVC elementary stream | Annex B, video only |
+| `.h265`, `.hevc` | H.265/HEVC elementary stream | Annex B, video only; 8-bit and Main 10 |
+| `.jpg`, `.jpeg` | Baseline or progressive JPEG | Still picture |
+| `.bmp` | Uncompressed 24-bit BGR or 32-bit BGRX | Still picture |
 
-Everything is converted to 48 kHz 16-bit stereo for the sound card. The
-Player picks a file by its extension, so a renamed file of the wrong type is
-refused with a message in the Player window.
+Audio is converted to 48 kHz 16-bit stereo. Files uses the extension to
+route a file to Player; Player then checks its contents. Like [VLC's core
+design](https://wiki.videolan.org/Hacker_Guide/Core/), format probing,
+decoding and presentation are distinct. A recognized container is not a
+promise that its tracks can be decoded.
 
-H.264, HEVC, VP9, AV1, AAC, FLAC, Ogg and MP4/MKV containers are not supported
-yet. Convert them first (step 2).
+Player decodes AVC and HEVC in Rust on the CPU without FFmpeg in the guest.
+Native playback accepts progressive 4:2:0 input up to 1280 × 736 coded pixels
+and 24 MiB per file. MP4 video follows its composition timestamps. Raw AVC
+and HEVC use the timing in the stream header when available, otherwise 25 fps.
+`x265` encodes HEVC; it is not a separate playback format. Matroska/WebM,
+AV1, VP9, Opus, and FLAC are not supported for native playback here.
+Standalone AAC and other MP4 audio profiles (including HE-AAC and ALAC)
+are not supported.
 
 ## 2. Make a file the Player can play
 
-On any computer with ffmpeg:
+Open an existing compatible MP4 or elementary stream directly. On a computer
+with FFmpeg, use these commands for other formats:
+
+    bash scripts/media-import.sh video source.mp4 clip.avi
+    bash scripts/media-import.sh audio source.opus song.wav
+    bash scripts/media-import.sh image source.png picture.jpg
+
+This is host-side conversion, not an AuroraOS codec plugin. Video and image
+imports use the first matching track; video uses the first audio track if
+present. Keep the original if you need its quality, metadata, subtitles,
+animation, or additional tracks. You can also use FFmpeg directly:
+
+    # Keep compatible AVC/HEVC video and convert its soundtrack to AAC-LC
+    ffmpeg -i input.mp4 -map 0:v:0 -map 0:a:0 -c:v copy -c:a aac -profile:a aac_low -ac 2 -ar 48000 output.mp4
 
     # Video: Motion JPEG in AVI, with MP3 sound
     ffmpeg -i input.mp4 -c:v mjpeg -q:v 4 -vf scale=640:-2 -c:a libmp3lame -b:a 192k clip.avi
@@ -68,7 +94,7 @@ The simplest way is a USB stick or a second disk:
 You can also copy a file into your home folder in Terminal (`dup` is the
 Aura Shell's copy call; `cp` works too):
 
-    dup /media/media/clip.avi ~/clip.avi
+    dup /media/media/clip.mp4 ~/clip.mp4
 
 In QEMU, attach a FAT32 image as a USB stick, or use the test's own disk:
 
@@ -78,8 +104,8 @@ In QEMU, attach a FAT32 image as a USB stick, or use the test's own disk:
 
 Either:
 - In Files, open the disk under Devices, click the file to select it, then
-  click it again (or double-click) to open it; or
-- In Terminal, type `open /media/media/clip.avi`.
+   click it again (or double-click) to open it; or
+- In Terminal, type `open /media/media/clip.mp4` (use your file's actual name).
 
 The Player window opens and starts playing straight away.
 
@@ -101,24 +127,25 @@ not seek yet.
   sound format. For a sound-only file, the format and the output device
   (for example "HD Audio, speaker").
 - Right: a status badge.
-  - Video: "In sync · N dropped". Sound is the master clock: the Player reads
-    how many samples the sound card has played and shows the newest picture
-    whose time has come. N counts pictures skipped to stay in step.
+  - With playable AVI or MP4 sound, the sound card is the master clock.
+    With silent video the system timer takes over. Native AVC and HEVC
+    still decode reference pictures when a picture is skipped for display.
   - Sound only: "Playing" or "Paused", with a level meter in the stage.
   - At the end: "Finished".
 - With no sound card, the 100 Hz system timer is the clock, and video still
   plays in time, without sound.
 
-The serial log records each step (`player: open ...`, `player: play`,
-`player: pause`, `player: closed ...`), and when a video ends, the largest
-picture-to-sound gap and the number of pictures shown and skipped.
+The diagnostic serial log records playback actions and a summary at the end
+of a video: the number of pictures shown and skipped, and either the largest
+picture-to-sound gap (AVI with audio) or presentation delay (native video).
 
 ## 7. Troubleshooting
 
 | You see | Why / what to do |
 |---|---|
 | "not supported: ..." in the Player window | The codec or container is not one of those in step 1. Convert it with ffmpeg. |
-| Video plays, no sound | No HD Audio controller was found (check `devices`), or the file has no audio track. |
+| MP4 video plays, no sound | Check that the MP4 contains supported AAC-LC and the machine has HD Audio. For other audio encodings, use the AAC conversion command above. |
+| AVI video plays, no sound | No HD Audio controller was found (check `devices`), or the file has no audio track. |
 | Many dropped pictures | The picture is too large for the CPU (common under QEMU without KVM). Scale it down to 640 or 320 pixels wide. |
 | File not visible under /media | The disk's file system is not recognised, or the admin has not granted access; run `drives` to list every disk and `volumes` to see what is mounted. |
 
@@ -126,6 +153,13 @@ picture-to-sound gap and the number of pictures shown and skipped.
 
 - One stream at a time, output only, 48 kHz 16-bit. No mixing, no volume
   control yet, no USB audio, no seeking.
-- Motion JPEG is the only video codec.
-- Tested in QEMU (`intel-hda` + `hda-duplex`), where the recorded output
-  matched the decoder at 124 dB SNR; not yet on a physical PC.
+- No GPU video decoding, fragmented MP4, general edit-list support, subtitles,
+  DRM, or HDR tone mapping. MP4 AAC supports simple priming/start-delay edits;
+  arbitrary video edits are not applied. On x86-64 SSE2 accelerates conversion
+  to 8-bit RGB. The size limit does not guarantee smooth playback at its upper end.
+- The decoders currently run in the kernel. Treat native AVC/HEVC/AAC as a preview
+  for trusted local media, not an isolated or hardened decoder for untrusted files.
+- `cargo test -p aurora-media` compares the native output in display order
+  against FFmpeg reference frames. `ONLY=player BOOT=media ./scripts/qemu-test.sh`
+  exercises the desktop Player in QEMU. Native video is not verified on a
+  physical PC.

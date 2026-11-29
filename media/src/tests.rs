@@ -166,3 +166,37 @@ fn sync_follows_the_audio_clock() {
     assert_eq!((s.presented, s.dropped), (50, 0));
     assert!(s.max_skew_us < 16_667);
 }
+#[test]
+fn distinguishes_container_and_codec_without_trusting_the_suffix() {
+    use super::{probe, Error, Kind, Media};
+    assert_eq!(probe(b"not media", "fake.mp3"), None);
+    assert_eq!(probe(b"\0\0\0\x18ftypisom\0\0\0\0isomavc1", "demo.mp4"), Some(Kind::IsoBmff));
+    assert_eq!(probe(b"\0\0\0\x18ftypmif1\0\0\0\0mif1avif", "no-extension"), Some(Kind::Avif));
+    assert_eq!(probe(b"\0\0\0\x01\x67\x42", "raw.h264"), Some(Kind::H264));
+    assert_eq!(probe(b"\0\0\0\x01\x40\x01", "raw.h265"), Some(Kind::Hevc));
+    assert_eq!(probe(b"DKIF\0\0\x20\0AV01", "raw.ivf"), Some(Kind::Av1));
+    let mut ogg = [0; 47];
+    ogg[..4].copy_from_slice(b"OggS");
+    ogg[5] = 2;
+    ogg[26] = 1;
+    ogg[27] = 19;
+    ogg[28..36].copy_from_slice(b"OpusHead");
+    assert_eq!(probe(&ogg, "demo.ogg"), Some(Kind::Opus));
+    assert!(matches!(Media::open(&ogg, "demo.ogg"), Err(Error::Unsupported(s)) if s.contains("Ogg Opus")));
+    assert_eq!(probe(b"\x89PNG\r\n\x1a\n", "picture.png"), Some(Kind::Png));
+}
+
+#[test]
+fn bmp_is_decoded_with_little_endian_pixels_and_padded_bottom_up_rows() {
+    use super::{Error, Media};
+    let mut bmp = [0u8; 62];
+    bmp[..2].copy_from_slice(b"BM");
+    for (offset, value) in [(10, 54u32), (14, 40), (18, 1), (22, 2), (26, 0x0018_0001)] {
+        bmp[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    bmp[54..62].copy_from_slice(&[255, 0, 0, 222, 0, 0, 255, 222]);
+    let img = Media::open(&bmp, "picture.bmp").unwrap().still.unwrap();
+    assert_eq!((img.w, img.h), (1, 2));
+    assert_eq!(img.px, [0xff0000, 0x0000ff]);
+    assert!(matches!(Media::open(&bmp[..61], "picture.bmp"), Err(Error::Truncated)));
+}

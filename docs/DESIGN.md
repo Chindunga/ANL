@@ -15,20 +15,20 @@ Aurora takes cues from three desktops and combines them into something of its ow
 - Supporting colours: violet `#8B5CF6`, amber `#F59E0B` (public), rose `#F43F5E` (errors), green `#34D399` (ok).
 - Surfaces: light windows `#FBFCFD`, sidebar `#ECF0F5`, dark glass tint `#0E1322` with background blur.
 - Radii: bar 12, windows 14, shelf 22, Find panel 22, pills fully rounded.
-- Metrics: bar 32 px with an 8 px inset, header bar 46 px, shelf 64 px, shelf icons 44 px **circles**.
+- Metrics: bar 32 px with an 8 px inset, header bar 46 px, shelf 64 px, rounded shelf tiles 44 px.
 - Type: **Inter** for the interface (13 px body, 15 px titles, 10.5 px tracked section labels, 20 px search field) and **JetBrains Mono** for the terminal. Both are open-licensed (OFL); licences are in `assets/fonts/`.
 
 ## Rules
 
 1. Everything is drawn by Aurora's own renderer: anti-aliased SDF shapes, soft shadows and frosted glass.
-2. Icons are original: circular, gradient-filled, with simple white glyphs.
+2. Aurora draws its own icons as vectors. Apps have softly rounded gradient tiles and distinct glyphs; folders have tabbed pockets and file types have folded sheets. Shape distinguishes the families without relying on color alone.
 3. Apple, GNOME and Android assets (fonts, icons, wallpapers) are never shipped.
 4. Privacy is visible: Find shows a lock with its search scope, Files shows "Private to <user>", and every result has a badge.
 
 ## Windows and pointer (0.3.0)
 
 - Pointer: an original rounded dart in deep ink with a soft white rim and a teal spine; the hot spot is the tip. Only the cursor rectangle is redrawn when it moves.
-- Windows: 14 px radius, a soft two-layer shadow, a focused window raised and its shelf dot lit. Drag by the header; controls are monochrome circles on the right (minimise, maximise, close), so they never compete with the accent colour.
+- Windows: 14 px radius, a soft two-layer shadow, a focused window raised and its shelf dot lit. Drag by the header; controls use monochrome rounded backplates on the right (minimise, maximise, close), so they never compete with the accent colour.
 - Terminal: dark glass header with a pill showing `user@aurora`, mono text with colour roles (accent for folders and your private items, green for success, rose for errors, dim for hints).
 - Notes: a path line, a sphere badge ("Private to alice", "Public", "System"), a hairline divider, then the text.
 - Resizing (0.4.0): the left, right and bottom edges have 6 px grips and the bottom corners 16 px grips; the header stays reserved for dragging. Windows keep a 380 x 260 minimum and stay inside the screen. The pointer does not change shape yet.
@@ -42,9 +42,16 @@ app in light and dark) were used as inspiration, not copied:
 
 | Idea | Aurora's take |
 |---|---|
-| Sign-in over the wallpaper | The wallpaper is blurred (radius 22) and dimmed toward Night; large 76 px clock with the long date below; avatars are coloured circles with initials, the selected one grows from 28 to 38 px with a ring; the PIN sits in a 280 px frosted pill with an arrow; Sleep / Restart / Shut Down are labelled glass circles along the bottom |
-| 3D folder cards | `folder_rich`: a back plate, two paper sheets peeking out, and a translucent front pocket (alpha 0.9) tinted per folder: Documents blue, Downloads green, Pictures rose, Projects violet, Public/Team amber, tmp grey |
-| Quick Access / Favorites | Files has a rail with a search pill (Ctrl Space keycap), places with counts or a lock, then a hero breadcrumb, folder cards in a grid (about 118 px wide, 128 px tall) and a file table with Name / Kind / Access / Size and access chips |
+| Sign-in over the wallpaper | Blurred wallpaper with a large clock and date, rounded account tiles with initials and an administrator shield, with a focus outline on the selected tile; the PIN and labelled power controls keep their existing positions |
+| Folder cards and search results | `folder_rich`: a tabbed back plate and tinted front pocket. Files adds paper cues when it knows a folder's contents; Find uses the same family without inferring contents or permissions |
+| Quick Access / Favorites | Files has a rail with a search pill (Ctrl Space keycap), places with counts or a lock, then a hero breadcrumb, folder cards in a grid (about 118 px wide, 128 px tall) and a file table with Name / Kind / Access / Size and access chips. Files and Find share the same file-type icons; those icons describe a suffix and are not a compatibility or playback guarantee |
+
+QEMU captures: [diagnostic sign-in](screenshots/qemu-icons-signin.png),
+[Files in light mode](screenshots/qemu-icons-files-light.png),
+[Files in dark mode](screenshots/qemu-icons-files-dark.png), and
+[Find](screenshots/qemu-icons-find.png). Build the development installer with
+`bash scripts/build-media.sh`, then capture those screens with
+`ONLY=icons RUN_BUILD=0 BOOT=media ./scripts/qemu-test.sh`.
 | Corner notifications | 340 x 72 toasts under the bar on the right, 6 s, rose accent for warnings |
 | Light and dark | One `Pal` struct (ink, ink2, ink3, surface, surface2, rail, card, hairline, hover) with LIGHT and DARK values; Files, Notes and Settings draw from it |
 
@@ -64,7 +71,7 @@ Type stays Inter (17 px section heads, 76 px hero clock) and JetBrains Mono.
 - The Player is the one dark-only window: body rgb(0C,10,1A) in both
   appearances, so pictures are judged against black rather than a pale
   surface. The title bar keeps the window controls and shows a small
-  accent-to-violet disc with a play glyph before the file name.
+  rounded Player tile before the file name.
 - The stage is black with 12 px corners and fills the window above the
   controls. Pictures keep their shape (letterboxed or pillarboxed) and are
   scaled smoothly; the stage corners clip them.

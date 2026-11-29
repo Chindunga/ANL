@@ -1,0 +1,17 @@
+[package]
+name = "aurora-aac"
+version = "2.1.6"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/Remade-With-Rust/remade_ffmpeg_rs"
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+libm = "0.2"
+spin = { version = "0.9", default-features = false, features = ["once"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("simd", "simd-avx512", "profile"))'] }

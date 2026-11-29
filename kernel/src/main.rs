@@ -319,11 +319,21 @@ impl Provider for Console {
         if let Some(mut old) = self.player.take() { old.stop(self.s.host.hw.hda.as_mut()); }
         let c = self.s.cred();
         let abs = self.s.abs(path);
+        let lower = abs.to_ascii_lowercase();
+        if [".mp4", ".mov", ".h264", ".h265", ".hevc"].iter().any(|ext| lower.ends_with(ext)) {
+            let st = self.s.fs.stat(&c, &abs).map_err(|e| String::from(e.as_str()))?;
+            if st.size > media::native::MAX_FILE as u64 { return Err(String::from("native video input exceeds 24 MiB")); }
+        }
         let bytes = self.s.fs.read_file(&c, &abs).map_err(|e| String::from(e.as_str()))?;
         let size = bytes.len();
         let mut pb = player::Playback::open(&abs, bytes)?;
         let hda = self.s.host.hw.hda.as_mut().filter(|h| h.ready());
-        let output = match &hda { Some(h) => format!("HD Audio, {}", h.pin_kind), None => String::from("No sound card, timer clock") };
+        let output = if pb.native_video() {
+            if hda.is_some() && pb.native_audio() { String::from("Native software video, HD Audio clock") }
+            else if pb.native_audio() { String::from("Native software video, no sound card, timer clock") }
+            else { String::from("Native software video, timer clock") }
+        }
+            else { match &hda { Some(h) => format!("HD Audio, {}", h.pin_kind), None => String::from("No sound card, timer clock") } };
         let info = aurora_gfx::provider::MediaInfo { title: String::from(abs.rsplit('/').next().unwrap_or("")), video: pb.video_text(), audio: pb.audio_text(), output, dur_ms: pb.duration_ms() };
         serial::write_line(&format!("[ ok ] player: open {} ({} KiB): video [{}] audio [{}] -> {} , {} ms", abs, size / 1024, info.video, info.audio, info.output, info.dur_ms));
         if let Some(h) = hda { h.stop(); }
@@ -1022,7 +1032,7 @@ fn efi_main() -> Status {
                 for l in pb.log.drain(..) { serial::write_line(&format!("[ ok ] {}", l)); }
                 let (presented, dropped) = pb.stats();
                 if st.frame.is_some() && presented % 25 == 1 { serial::write_line(&format!("av: frame {} at clock {} ms, {} dropped", presented - 1, st.pos_ms, dropped)); }
-                let tick = aurora_gfx::MediaTick { frame: st.frame.as_ref().map(|(p, w, h)| (&p[..], *w, *h)), pos_ms: st.pos_ms, playing: pb.playing, ended: pb.ended, presented, dropped, levels: st.levels.as_ref().map(|l| &l[..]) };
+                let tick = aurora_gfx::MediaTick { frame: st.frame.as_ref().map(|(p, w, h)| (&p[..], *w, *h)), pos_ms: st.pos_ms, playing: pb.playing, ended: pb.ended, presented, dropped, levels: st.levels.as_ref().map(|l| &l[..]), error: pb.error.as_deref(), audio_failed: pb.audio_failed };
                 let draw = desktop.media_tick(tick);
                 if let Some((p, _, _)) = st.frame { pb.recycle(p); }
                 match draw {

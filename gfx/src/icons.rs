@@ -1,6 +1,9 @@
 //! Aurora's own icon set, drawn as vectors.
 use crate::canvas::{mix, Canvas, Color};
 use crate::theme::*;
+#[path = "icons/identity.rs"]
+mod identity;
+pub use identity::{app, file, play, AppIcon, FileIcon};
 
 pub fn magnifier(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
     let r = s * 0.32;
@@ -10,18 +13,19 @@ pub fn magnifier(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
 
 /// Signal bars (network).
 pub fn signal(cv: &mut Canvas, x: f32, y: f32, s: f32, c: Color, a: f32) {
-    let bw = s * 0.16;
-    for i in 0..4 {
-        let h = s * (0.3 + 0.23 * i as f32);
-        let bx = x + i as f32 * (bw + s * 0.1);
-        cv.fill_rrect(bx, y + s - h, bw, h, bw * 0.5, c, if i < 3 { a } else { a * 0.45 });
+    let bw = s * 0.20;
+    cv.fill_rrect(x - s * 0.14, y - s * 0.07, s * 1.23, s * 1.14, s * 0.26, c, a * 0.10);
+    for i in 0..3 {
+        let h = s * (0.29 + 0.22 * i as f32);
+        let bx = x + s * 0.12 + i as f32 * s * 0.26;
+        cv.fill_rrect(bx, y + s * 0.85 - h, bw, h, bw * 0.5, c, if i < 2 { a } else { a * 0.62 });
     }
 }
 
 pub fn battery(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, level: f32, c: Color, a: f32) {
     cv.stroke_rrect(x, y, w, h, h * 0.35, 1.3, c, a * 0.9);
     cv.fill_rrect(x + w + 1.0, y + h * 0.3, 2.0, h * 0.4, 1.0, c, a * 0.7);
-    cv.fill_rrect(x + 2.5, y + 2.5, (w - 5.0) * level, h - 5.0, (h - 5.0) * 0.3, c, a);
+    cv.fill_rrect(x + 2.5, y + 2.5, (w - 5.0) * level.clamp(0.0, 1.0), h - 5.0, (h - 5.0) * 0.40, c, a * 0.90);
 }
 
 /// Aurora mark: a split ring, teal to violet.
@@ -37,26 +41,12 @@ pub fn aurora_mark(cv: &mut Canvas, cx: f32, cy: f32, r: f32) {
 
 /// Folder: rounded body with a tab, two-tone.
 pub fn folder(cv: &mut Canvas, x: f32, y: f32, s: f32, top: Color, bot: Color) {
-    let (w, h) = (s, s * 0.78);
-    let y = y + s * 0.12;
-    cv.fill_rrect(x, y, w * 0.45, h * 0.3, s * 0.06, mix(top, crate::theme::BLACK, 0.12), 1.0);
-    cv.fill_rrect_vgrad(x, y + h * 0.12, w, h * 0.88, s * 0.1, top, bot, 1.0);
-    cv.fill_rrect(x, y + h * 0.12, w, s * 0.05, s * 0.02, WHITE, 0.25);
-}
-
-/// Document: page with folded corner and text lines.
-pub fn document(cv: &mut Canvas, x: f32, y: f32, s: f32, accent: Color) {
-    let w = s * 0.74;
-    let x = x + (s - w) * 0.5;
-    cv.shadow(x, y + 1.0, w, s, s * 0.08, 4.0, BLACK, 0.12);
-    cv.fill_rrect(x, y, w, s, s * 0.08, WHITE, 1.0);
-    cv.stroke_rrect(x, y, w, s, s * 0.08, 1.0, HAIRLINE, 1.0);
-    cv.fill_rrect(x + w - s * 0.24, y, s * 0.24, s * 0.24, s * 0.06, SURFACE_2, 1.0);
-    for i in 0..4 {
-        let lw = if i == 3 { w * 0.4 } else { w * 0.62 };
-        cv.fill_rrect(x + w * 0.18, y + s * (0.36 + 0.13 * i as f32), lw, s * 0.05, s * 0.025,
-            if i == 0 { accent } else { INK_3 }, if i == 0 { 0.9 } else { 0.5 });
-    }
+    let y = y + s * 0.14;
+    let back = mix(bot, BLACK, 0.15);
+    cv.fill_rrect(x + s * 0.025, y, s * 0.47, s * 0.36, s * 0.13, back, 1.0);
+    cv.fill_rrect(x + s * 0.025, y + s * 0.15, s * 0.95, s * 0.59, s * 0.13, back, 1.0);
+    cv.fill_rrect_vgrad(x, y + s * 0.24, s, s * 0.51, s * 0.13, top, bot, 1.0);
+    cv.line(x + s * 0.13, y + s * 0.29, x + s * 0.87, y + s * 0.29, (s * 0.04).max(0.65), WHITE, 0.47);
 }
 
 pub fn lock(cv: &mut Canvas, x: f32, y: f32, s: f32, c: Color, a: f32) {
@@ -86,50 +76,11 @@ pub fn home(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
 }
 
 pub fn disk(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
-    cv.stroke_rrect(cx - s * 0.45, cy - s * 0.3, s * 0.9, s * 0.6, s * 0.14, s * 0.11, c, a);
-    cv.fill_circle(cx + s * 0.22, cy, s * 0.07, c, a);
-}
-
-pub fn glyph_dot(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
-    cv.fill_rrect(cx - s * 0.36, cy - s * 0.3, s * 0.72, s * 0.6, s * 0.12, c, a);
-}
-
-#[derive(Clone, Copy)]
-pub enum AppIcon { Files, Terminal, Find, Settings, Notes, Public }
-
-/// Circular app icon with a diagonal gradient (shelf + Find results).
-pub fn app(cv: &mut Canvas, fonts: &mut crate::text::Fonts, which: AppIcon, cx: f32, cy: f32, d: f32) {
-    let r = d * 0.5;
-    let (c0, c1) = match which {
-        AppIcon::Files => (crate::canvas::rgb(0x5E, 0xEA, 0xD4), crate::canvas::rgb(0x0E, 0x74, 0x90)),
-        AppIcon::Terminal => (crate::canvas::rgb(0x33, 0x3B, 0x4C), crate::canvas::rgb(0x0B, 0x0F, 0x17)),
-        AppIcon::Find => (crate::canvas::rgb(0xA7, 0x8B, 0xFA), INDIGO),
-        AppIcon::Settings => (crate::canvas::rgb(0xCB, 0xD5, 0xE1), crate::canvas::rgb(0x47, 0x55, 0x69)),
-        AppIcon::Notes => (crate::canvas::rgb(0xFD, 0xE6, 0x8A), crate::canvas::rgb(0xEA, 0x58, 0x0C)),
-        AppIcon::Public => (crate::canvas::rgb(0x86, 0xEF, 0xAC), crate::canvas::rgb(0x15, 0x80, 0x3D)),
-    };
-    cv.shadow(cx - r, cy - r + 2.0, d, d, r, 6.0, BLACK, 0.35);
-    cv.fill_circle_grad(cx, cy, r, c0, c1, 1.0);
-    cv.stroke_circle(cx, cy, r - 0.6, 1.2, WHITE, 0.18);
-    let s = d * 0.5;
-    match which {
-        AppIcon::Files => {
-            cv.fill_rrect(cx - s * 0.5, cy - s * 0.36, s * 0.42, s * 0.2, s * 0.06, WHITE, 0.75);
-            cv.fill_rrect(cx - s * 0.5, cy - s * 0.24, s, s * 0.66, s * 0.12, WHITE, 0.95);
-        }
-        AppIcon::Terminal => {
-            fonts.draw_centered(cv, crate::text::Face::Mono, d * 0.36, cx, cy + d * 0.13, ">_", ACCENT, 1.0);
-        }
-        AppIcon::Find => magnifier(cv, cx, cy, s * 1.05, WHITE, 1.0),
-        AppIcon::Settings => sliders(cv, cx, cy, s, WHITE),
-        AppIcon::Notes => {
-            for i in 0..3 {
-                let w = if i == 2 { s * 0.5 } else { s * 0.85 };
-                cv.fill_rrect(cx - s * 0.42, cy - s * 0.3 + i as f32 * s * 0.3, w, s * 0.13, s * 0.06, WHITE, 0.95);
-            }
-        }
-        AppIcon::Public => people(cv, cx, cy, s * 1.1, WHITE),
-    }
+    let (x, y) = (cx - s * 0.46, cy - s * 0.36);
+    cv.fill_rrect(x, y, s * 0.92, s * 0.72, s * 0.17, c, a * 0.24);
+    cv.stroke_rrect(x, y, s * 0.92, s * 0.72, s * 0.17, (s * 0.087).max(0.7), c, a);
+    cv.line(x + s * 0.14, cy, x + s * 0.78, cy, (s * 0.07).max(0.65), c, a);
+    cv.fill_circle(cx + s * 0.23, cy + s * 0.16, s * 0.064, c, a);
 }
 
 // ---------------------------------------------------------------- 0.9 set
@@ -141,7 +92,9 @@ pub fn folder_hue(name: &str, accent: Color) -> (Color, Color) {
     match name {
         "Documents" | "Reports" => (rgb(0x8F, 0xB4, 0xFF), rgb(0x4F, 0x7C, 0xF7)),
         "Downloads" => (rgb(0x86, 0xEF, 0xC4), rgb(0x10, 0xA3, 0x7F)),
-        "Pictures" => (rgb(0xFF, 0xB4, 0x9A), rgb(0xF0, 0x5D, 0x5E)),
+        "Pictures" | "Photos" => (rgb(0xFF, 0xB4, 0x9A), rgb(0xDF, 0x59, 0x69)),
+        "Music" => (0xF1ABD6, 0xA34AA6),
+        "Videos" => (0xA7B9FB, 0x5365BF),
         "Projects" | "aurora-os" => (rgb(0xC4, 0xB5, 0xFD), rgb(0x7C, 0x5C, 0xF0)),
         "Public" | "public" | "Team" => (rgb(0xFD, 0xE0, 0x7A), rgb(0xF5, 0xA5, 0x0B)),
         "tmp" | "Temporary" | "var" | "log" => (rgb(0xD5, 0xDB, 0xE5), rgb(0x8E, 0x9A, 0xAE)),
@@ -151,21 +104,21 @@ pub fn folder_hue(name: &str, accent: Color) -> (Color, Color) {
 
 /// Layered folder: back plate with a tab, two paper sheets peeking out, and
 /// a frosted front pocket. `w` x `h` is the art box (about 4:3).
-pub fn folder_rich(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, hue: (Color, Color), papers: usize) {
-    let (top, bot) = hue;
+pub fn folder_rich(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, name: &str, accent: Color, papers: usize) {
+    let (top, bot) = folder_hue(name, accent);
     let back = mix(bot, BLACK, 0.22);
-    let r = w * 0.09;
-    cv.shadow(x + w * 0.04, y + h * 0.2, w * 0.92, h * 0.8, r, 8.0, mix(bot, BLACK, 0.4), 0.30);
+    let r = w * 0.135;
+    cv.shadow(x + w * 0.04, y + h * 0.24, w * 0.92, h * 0.8, r, w * 0.09, mix(bot, BLACK, 0.4), 0.38);
     // Back plate with tab.
-    cv.fill_rrect(x, y + h * 0.04, w * 0.42, h * 0.24, r * 0.8, back, 1.0);
-    cv.fill_rrect(x, y + h * 0.12, w, h * 0.86, r, back, 1.0);
+    cv.fill_rrect_vgrad(x, y + h * 0.04, w * 0.47, h * 0.35, r, mix(top, bot, 0.58), back, 1.0);
+    cv.fill_rrect_vgrad(x, y + h * 0.16, w, h * 0.80, r, mix(top, bot, 0.70), back, 1.0);
     // Paper sheets.
     let sheets = papers.min(2);
     for i in 0..sheets {
         let (sx, sy) = if i == 0 { (x + w * 0.14, y + h * 0.02) } else { (x + w * 0.44, y + h * 0.08) };
         let (sw, sh) = (w * 0.42, h * 0.62);
-        cv.shadow(sx, sy, sw, sh, w * 0.04, 3.0, BLACK, 0.12);
-        cv.fill_rrect(sx, sy, sw, sh, w * 0.04, WHITE, 1.0);
+        if w > 40.0 { cv.shadow(sx, sy, sw, sh, w * 0.05, w * 0.045, BLACK, 0.15); }
+        cv.fill_rrect_vgrad(sx, sy, sw, sh, w * 0.05, WHITE, mix(WHITE, bot, 0.16), 1.0);
         for k in 0..3 {
             let lw = if k == 2 { sw * 0.4 } else { sw * 0.68 };
             cv.fill_rrect(sx + sw * 0.14, sy + sh * (0.18 + 0.13 * k as f32), lw, h * 0.035, h * 0.02, INK_3, 0.45);
@@ -173,32 +126,44 @@ pub fn folder_rich(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, hue: (Color,
     }
     // Front pocket: frosted gradient with a highlight edge.
     let fy = y + h * 0.36;
-    cv.fill_rrect_vgrad(x, fy, w, h - (fy - y), r, top, bot, 0.9);
-    cv.fill_rrect(x + r, fy + 1.0, w - 2.0 * r, 1.4, 0.7, WHITE, 0.55);
-    cv.fill_rrect(x + w * 0.12, y + h * 0.86, w * 0.76, 1.2, 0.6, WHITE, 0.22);
+    cv.fill_rrect_vgrad(x, fy, w, h - (fy - y), r, mix(top, WHITE, 0.13), bot, 0.97);
+    cv.stroke_rrect(x, fy, w, h - (fy - y), r, (w * 0.019).max(0.65), WHITE, 0.39);
+    let (gx, gy, gs) = (x + w * 0.5, y + h * 0.69, w * 0.30);
+    match name {
+        "Public" | "public" | "Team" => people(cv, gx, gy, gs, WHITE),
+        "Documents" | "Reports" | "Projects" | "Pictures" | "Photos" | "Music" | "Videos" => {
+            identity::folder_mark(cv, name, gx, gy, gs);
+        }
+        "Downloads" => {
+            cv.line(gx, gy - gs * 0.35, gx, gy + gs * 0.18, gs * 0.095, WHITE, 0.93);
+            cv.line(gx, gy + gs * 0.18, gx + gs * 0.2, gy - gs * 0.02, gs * 0.095, WHITE, 0.93);
+            cv.line(gx, gy + gs * 0.18, gx - gs * 0.2, gy - gs * 0.02, gs * 0.095, WHITE, 0.93);
+        }
+        _ if w > 40.0 => cv.fill_rrect(gx - gs * 0.30, gy, gs * 0.60, gs * 0.13, gs * 0.065, WHITE, 0.46),
+        _ => {}
+    }
 }
 
-/// Small file-type glyph for list rows.
-pub fn doc_small(cv: &mut Canvas, x: f32, y: f32, s: f32, c: Color, a: f32) {
-    let w = s * 0.76;
-    cv.stroke_rrect(x + (s - w) * 0.5, y, w, s, s * 0.14, s * 0.1, c, a);
-    cv.fill_rrect(x + s * 0.32, y + s * 0.42, s * 0.36, s * 0.08, s * 0.04, c, a);
-    cv.fill_rrect(x + s * 0.32, y + s * 0.62, s * 0.26, s * 0.08, s * 0.04, c, a);
-}
-
-/// Round avatar with a gradient seeded by the name and its initial.
+/// Account tile with a stable name palette, initial and administrator shield.
 pub fn avatar(cv: &mut Canvas, f: &mut crate::text::Fonts, cx: f32, cy: f32, r: f32, name: &str, admin: bool) {
     use crate::canvas::rgb;
-    let h = name.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+    let h = name.bytes().fold(0x811c9dc5u32, |a, b| (a ^ u32::from(b)).wrapping_mul(0x01000193));
     let pairs = [
         (rgb(0x5E, 0xEA, 0xD4), rgb(0x0E, 0x74, 0x90)), (rgb(0xA7, 0x8B, 0xFA), rgb(0x43, 0x38, 0xCA)),
         (rgb(0xFD, 0xA4, 0xAF), rgb(0xBE, 0x18, 0x5D)), (rgb(0x93, 0xC5, 0xFD), rgb(0x1D, 0x4E, 0xD8)),
+        (0xBFE78F, 0x4D8037), (0xFFA292, 0xA84A42), (0xA7CDFE, 0x3E58A4), (0xEFACE4, 0x903F87),
     ];
-    let (c0, c1) = if admin { (rgb(0xFD, 0xE6, 0x8A), rgb(0xD9, 0x77, 0x06)) } else { pairs[(h % 4) as usize] };
-    cv.fill_circle_grad(cx, cy, r, c0, c1, 1.0);
-    cv.stroke_circle(cx, cy, r - 0.6, 1.2, WHITE, 0.25);
-    let ini: alloc::string::String = name.chars().next().map(|c| c.to_ascii_uppercase()).into_iter().collect();
-    f.draw_centered(cv, crate::text::Face::Semibold, r * 0.9, cx, cy + r * 0.32, &ini, WHITE, 1.0);
+    let (c0, c1) = if admin { (0xFFE4A3, 0xBA713C) } else { pairs[((h >> 16) as usize) % pairs.len()] };
+    identity::tile(cv, cx, cy, r * 1.83, c0, c1);
+    cv.fill_circle(cx, cy, r * 0.61, BLACK, 0.16);
+    let mut ini = [0; 4];
+    let initial = name.chars().next().unwrap_or('?').to_ascii_uppercase().encode_utf8(&mut ini);
+    f.draw_centered(cv, crate::text::Face::Semibold, r * 1.04, cx, cy + r * 0.35, initial, WHITE, 1.0);
+    if admin {
+        let (bx, by) = (cx + r * 0.68, cy + r * 0.65);
+        cv.fill_circle(bx, by, r * 0.36, 0x472C33, 1.0);
+        shield(cv, bx, by, r * 0.46, 0xFFE5A8, 1.0);
+    }
 }
 
 /// Crescent moon (sleep).

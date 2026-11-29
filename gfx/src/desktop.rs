@@ -81,6 +81,8 @@ pub struct MediaTick<'a> {
     pub presented: u64,
     pub dropped: u64,
     pub levels: Option<&'a [f32]>,
+    pub error: Option<&'a str>,
+    pub audio_failed: bool,
 }
 
 /// How the kernel should present a Player update.
@@ -90,7 +92,12 @@ pub enum MediaDraw { None, Rect(usize, usize, usize, usize), Full }
 /// File types the Player opens.
 pub fn is_media(path: &str) -> bool {
     let l = path.to_ascii_lowercase();
-    l.ends_with(".wav") || l.ends_with(".mp3") || l.ends_with(".avi")
+    matches!(l.rsplit_once('.').map(|(_, ext)| ext),
+        Some("wav" | "mp3" | "mp2" | "avi" | "jpg" | "jpeg" | "bmp" | "png" | "gif" |
+            "webp" | "tif" | "tiff" | "mp4" | "m4v" | "m4a" | "mov" | "avif" |
+            "heif" | "heic" | "mkv" | "webm" | "ogg" | "ogv" | "oga" | "opus" |
+            "flac" | "aac" | "aiff" | "aif" | "asf" | "wmv" | "wma" | "mpg" |
+            "mpeg" | "h264" | "h265" | "hevc" | "ivf"))
 }
 
 fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
@@ -352,12 +359,22 @@ impl Desktop {
     pub fn media_tick(&mut self, t: MediaTick) -> MediaDraw {
         let Some(i) = self.idx(App::Player) else { return MediaDraw::None };
         let pl = &mut self.player;
+        if let Some(error) = t.error {
+            if pl.error.as_deref() != Some(error) {
+                pl.error = Some(error.to_string());
+                pl.playing = false;
+                self.mark(App::Player);
+                return MediaDraw::Full;
+            }
+        }
         let mut pic = false;
         if let Some((px, w, h)) = t.frame {
             pl.frame.clear(); pl.frame.extend_from_slice(px); pl.fw = w; pl.fh = h; pic = true;
         }
         if let Some(l) = t.levels { pl.levels.clear(); pl.levels.extend_from_slice(l); pic = true; }
-        let ctl = pl.pos_ms / 1000 != t.pos_ms / 1000 || pl.playing != t.playing || pl.ended != t.ended || pl.dropped != t.dropped;
+        let ctl = pl.pos_ms / 1000 != t.pos_ms / 1000 || pl.playing != t.playing || pl.ended != t.ended
+            || pl.dropped != t.dropped || pl.audio_failed != t.audio_failed;
+        pl.audio_failed = t.audio_failed;
         pl.pos_ms = t.pos_ms; pl.playing = t.playing; pl.ended = t.ended; pl.presented = t.presented; pl.dropped = t.dropped;
         if !(pic || ctl) || self.wins[i].min { return MediaDraw::None; }
         let top = i + 1 == self.wins.len();
@@ -955,10 +972,9 @@ impl Desktop {
                 ShelfItem::Public => has(App::Files) && self.files.path.starts_with("/public"),
             }
         };
-        chrome::shelf(&mut self.under, &mut self.fonts, &running, self.accent, wf, hf);
+        chrome::shelf(&mut self.under, &running, self.accent, wf, hf);
         let app = self.focused().map(|a| a.name()).unwrap_or("Aurora");
-        let initial = self.user.chars().next().map(|c| c.to_ascii_uppercase()).unwrap_or('?');
-        let info = BarInfo { app, clock: &self.clock, find_open: self.find_open, accent: self.accent, initial, admin: self.admin };
+        let info = BarInfo { app, clock: &self.clock, find_open: self.find_open, accent: self.accent, user: &self.user, admin: self.admin };
         chrome::bar(&mut self.under, &mut self.fonts, &info, wf);
         self.under_dirty = false;
         self.backdrop = None;

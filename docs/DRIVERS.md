@@ -157,3 +157,7 @@ Real captures: [sign-in](screenshots/qemu-36-virtio-signin.png),
   GPUs do not drive the desktop yet. The separate
   [Intel Haswell native bring-up image](NATIVE-GPU.md) probes firmware display
   state without taking over scanout.
+- Neither display package exposes a codec engine to Player. GPU decoding
+  needs a separate device backend with supported codec profiles, confined
+  bitstream and surface DMA, and completion reporting. The current Player
+  decodes on the CPU; SSE2 color conversion is not GPU decoding.

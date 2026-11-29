@@ -34,7 +34,12 @@ class Qemu:
         env = dict(os.environ, HEADLESS="1", SERIAL="file:" + SER, MONITOR=f"unix:{SOCK},server,nowait", **extra)
         self.p = subprocess.Popen(["timeout", "1500", "./scripts/run.sh", *args], env=env,
                                   stdout=open(f"target/qemu-{tag}.out", "w"), stderr=subprocess.STDOUT)
-        while not os.path.exists(SOCK): time.sleep(0.2)
+        deadline = time.monotonic() + 240
+        while not os.path.exists(SOCK):
+            if self.p.poll() is not None or time.monotonic() >= deadline:
+                self.p.terminate()
+                raise RuntimeError(f"QEMU monitor did not start; check target/qemu-{tag}.out")
+            time.sleep(0.2)
         time.sleep(0.5)
         self.s = socket.socket(socket.AF_UNIX); self.s.connect(SOCK); self.s.settimeout(0.2)
         self.pos = None
@@ -468,8 +473,11 @@ def make_boot9_disk():
     sh(f"ffmpeg -v error -y -f lavfi -i \"aevalsrc='0.7*exp(-5*mod(t,0.5))*sin(2*PI*220*t)+0.2*sin(2*PI*330*t)|"
        f"0.7*exp(-5*mod(t+0.25,0.5))*sin(2*PI*277*t)+0.2*sin(2*PI*440*t)':s=44100:d=5\" "
        f"-c:a libmp3lame -b:a 160k {t}/song.mp3")
+    for ext in ("jpg", "bmp"):
+        sh(f"ffmpeg -v error -y -f lavfi -i color=blue:size=160x120 -frames:v 1 -threads 1 {t}/still.{ext}")
+    subprocess.run(["bash", "scripts/native-video-fixtures.sh", t], check=True)
     if os.path.exists(MEDIA): os.remove(MEDIA)
-    sh(f"truncate -s 32M {MEDIA} && mkfs.fat -F 32 -n MEDIA {MEDIA} && MTOOLS_SKIP_CHECK=1 mcopy -i {MEDIA} {t}/clip.avi {t}/song.mp3 ::/")
+    sh(f"truncate -s 32M {MEDIA} && mkfs.fat -F 32 -n MEDIA {MEDIA} && MTOOLS_SKIP_CHECK=1 mcopy -i {MEDIA} {t}/* ::/")
 
 def wav_samples(path):
     import struct
@@ -511,6 +519,55 @@ def boot9():
     wait_for(r"player: open /media/media/song.mp3 [^\n]*MP3 44.1 kHz stereo", n, 60)
     time.sleep(2.0); q.shot("35-player-audio")
     wait_for(r"player: finished /media/media/song.mp3", n, 60)
+    for ext, label in (("jpg", "JPEG"), ("bmp", "BMP")):
+        n = q.mark()
+        q.mon("sendkey esc", 0.5)
+        wait_for(r"player: closed", n, 30)
+        n = q.mark()
+        q.type(f"open /media/media/still.{ext}")
+        wait_for(r"player: open /media/media/still\." + ext + r" [^\n]*" + label + r" 160x120", n, 30)
+        wait_for(r"av: frame 0 at clock 0 ms, 0 dropped", n, 30)
+    for name, codec, depth in (("avc.mp4", "H.264 / AVC", 8), ("hevc.mp4", "H.265 / HEVC", 8),
+                               ("hevc-aac.mp4", "H.265 / HEVC", 8),
+                               ("avc.h264", "H.264 / AVC", 8), ("hevc.hevc", "H.265 / HEVC", 8),
+                               ("main10.mp4", "H.265 / HEVC", 10)):
+        n = q.mark()
+        q.mon("sendkey esc", 0.5)
+        wait_for(r"player: closed", n, 30)
+        n = q.mark()
+        path = f"/media/media/{name}"
+        q.type(f"open {path}")
+        aac = name in ("avc.mp4", "hevc-aac.mp4")
+        label = ("AAC-LC 44.1 kHz mono" if name == "avc.mp4" else "AAC-LC 48 kHz stereo") if aac else "No sound track"
+        clock = "HD Audio clock" if aac else "timer clock"
+        wait_for(r"player: open " + re.escape(path) + r" [^\n]*" + re.escape(codec) +
+                 rf" 96x64, {depth}-bit[^\n]*{re.escape(label)}[^\n]*Native software video, {clock} , 900 ms", n, 30)
+        master = r"HD Audio stream position, (\d+) underruns" if aac else "system timer"
+        done = (r"player: finished " + re.escape(path) +
+                rf": (\d+) frames presented, (\d+) dropped, max presentation delay (\d+) ms, clock \d+ ms \({master}\)")
+        m = wait_for(done, n, 30)
+        if m:
+            presented, dropped, skew = map(int, m.groups()[:3])
+            if presented < 12 or presented + dropped != 18:
+                failures.append(f"player: {name} presented {presented}, dropped {dropped}, expected 18 pictures")
+            if aac and (int(m.group(4)) or skew > 50):
+                failures.append(f"player: {name} had {m.group(4)} underruns or excessive skew ({skew} ms)")
+        if name in ("main10.mp4", "hevc-aac.mp4") and m:
+            n = q.mark()
+            q.mon("sendkey spc", 0.15 if aac else 0.5)
+            if aac and wait_for(r"av: frame 0 at clock \d+ ms", n, 5):
+                pn = q.mark()
+                q.mon("sendkey spc", 0.15)
+                if wait_for(r"player: pause", pn, 5):
+                    # A paused clip must not finish while its clock is stopped.
+                    q.mon("info status", 1.0)
+                    if re.search(done, log()[n:]):
+                        failures.append(f"player: {name} finished while paused")
+                    q.mon("sendkey spc", 0.15)
+                    wait_for(r"player: play", pn, 5)
+            replay = wait_for(done, n, 30)
+            if replay and (sum(map(int, replay.groups()[:2])) != 18 or (aac and int(replay.group(4)))):
+                failures.append(f"player: {name} replay did not process all pictures or had an underrun")
     if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("[fail] in boot9 serial log")
     q.quit()
     # Host check: what the emulated sound card played, against the decoder's own output.
@@ -533,6 +590,36 @@ def boot9():
     snr = 10 * math.log10(num / den)
     print(f"host: audio out matches decoded track, SNR {snr:.1f} dB over 3 s")
     if snr < 40: failures.append(f"audio: card output SNR {snr:.1f} dB")
+    for name, mono in (("avc.mp4", True), ("hevc-aac.mp4", False)):
+        cmd = ["ffmpeg", "-nostdin", "-v", "error", "-i", f"target/b9src/{name}", "-map", "0:a:0"]
+        if mono: cmd += ["-af", "pan=stereo|c0=c0|c1=c0"]
+        ref = subprocess.check_output(cmd + ["-ar", "48000", "-c:a", "pcm_s16le", "-f", "s16le", "-"])
+        expected = struct.unpack(f"<{len(ref)//2}h", ref)
+        # Match a sparse fingerprint from the chirp against the recording, then
+        # refine to a sample-aligned offset and score half a second in stereo.
+        from heapq import nlargest
+        start, end = 4800, 28800
+        taps = [(i * 2, expected[i * 2] // 256) for i in range(start, end, 313)]
+        def score(i):
+            return sum(pcm[i * 2 + j] * x for j, x in taps)
+        candidates = range(max(0, a // 2 + 48000 * 3), len(pcm) // 2 - end, 8)
+        coarse = nlargest(16, candidates, key=score)
+        if not coarse:
+            failures.append(f"audio: no recorded span for {name}")
+            continue
+        window = expected[start * 2:end * 2]
+        # A sparse dot product can favor a louder one-sample shift. Refine
+        # with a stereo error metric before judging waveform fidelity.
+        def align_error(i):
+            return sum((x-y)**2 for x, y in zip(window[::37], pcm[(i + start) * 2:(i + end) * 2:37]))
+        lag = min((i + d for i in coarse for d in range(-7, 8)
+                   if 0 <= i + d < len(pcm) // 2 - end), key=align_error)
+        heard = pcm[(lag + start) * 2:(lag + end) * 2]
+        pwr = sum(x*x for x in window)
+        err = sum((x-y)**2 for x, y in zip(window, heard))
+        snr = 10 * math.log10(pwr / max(err, 1))
+        print(f"host: HDA {name} waveform {snr:.1f} dB against FFmpeg")
+        if snr < 30: failures.append(f"audio: HDA {name} waveform SNR {snr:.1f} dB")
 
 # ---------------- boot 10: install media + virtio-gpu shown by the user-mode driver
 INSTALL, ROOT10 = "target/aurora-install.img", "target/b10-root.img"
@@ -698,6 +785,47 @@ def native_probe_smoke():
 if os.environ.get("ONLY") == "native-probe":
     native_probe_smoke()
     print("FAILURES:", failures) if failures else print("NATIVE PROBE SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
+if os.environ.get("ONLY") == "icons":
+    disk = "target/icons-smoke-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    q = Qemu("icons", DISK=disk)
+    try:
+        def require(pat, after=0):
+            if not wait_for(pat, after, 45):
+                raise RuntimeError("icon smoke did not reach the expected screen")
+
+        require(r"lock: screen locked \(boot\)")
+        require(r"frame: [^\n]*locked=true")
+        q.home()
+        q.move(1000, 700)
+        q.shot("icons-signin")
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("open ~", r"files: /home/alice")
+        q.shot("icons-files-light")
+        n = q.mark(); q.mon("sendkey ctrl-spc"); require(r"find: open", n)
+        q.type("report", enter=False); require(r'query="report"', n)
+        q.shot("icons-find")
+        n = q.mark(); q.mon("sendkey esc"); require(r"find: closed", n)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("theme dark", r"theme: dark")
+        n = q.mark(); q.click(900, 233); require(r"wm: focus Files", n)
+        q.shot("icons-files-dark")
+    finally:
+        q.quit()
+    print("FAILURES:", failures) if failures else print("ICONS SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
+if os.environ.get("ONLY") == "player":
+    disk = "target/player-smoke-root.img"
+    os.environ["DISK"] = disk
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    boot9()
+    print("FAILURES:", failures) if failures else print("PLAYER SMOKE PASSED")
     sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "radeon":

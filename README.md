@@ -16,9 +16,10 @@ exFAT and ext4 can be read and written; ext2/ext3, NTFS, ISO 9660 and APFS can
 be read. USB sticks are mounted too, including ones plugged in while the
 system runs. See [File system layer (1.0 preview)](#file-system-layer-10-preview).
 
-1.0 also adds sound and video: an Intel HD Audio driver in the kernel, WAV,
-MP3 and AVI (Motion JPEG) decoding, and a Player app that keeps pictures in
-step with the sound card's own clock. See [Audio and video](#audio-and-video)
+1.0 also adds sound and video: Intel HD Audio, WAV, MP3 and AVI (Motion JPEG),
+JPEG and BMP stills, and native H.264/HEVC video in MP4 or Annex B. The
+Player synchronizes AVI and MP4 with supported sound tracks to the sound
+card's clock. See [Audio and video](#audio-and-video)
 and the tutorial [Playing media files in the Player](docs/PLAYER.md).
 
 1.0 also starts moving drivers out of the kernel: `virtio-gpu`, a display
@@ -115,7 +116,7 @@ that sign-in.
 | `scripts/make-media.sh` | Builds the installation media: GPT + EFI System Partition with the kernel and the drivers |
 | `aurafs/` | AuraFS: `no_std` extent-based file system with ownership "spheres" (Private / Public / System), CRC-checked metadata, write-ahead journal and `check` (fsck). See `docs/AURAFS.md` |
 | `vfs/` | File system layer: one tree over AuraFS and the disks under `/media`, per-disk access rules, MBR/GPT partition scanning, file system detection, and drivers for FAT12/16/32 with long names, exFAT, ext2/3/4, NTFS, ISO 9660 and APFS (`vfs/src/`) |
-| `media/` | `aurora-media`: `no_std` WAV, MP3 and AVI/MJPEG decoding, 48 kHz stereo conversion, and the A/V sync clock |
+| `media/` | `aurora-media`: freestanding WAV, MP3, AVI/MJPEG, H.264/AVC and H.265/HEVC decoding, plus stereo conversion and presentation timing |
 | `aush/` | Aura Shell: the call list, accounts (`/etc/aura/users`), the first-boot FHS seed, and the session that runs commands |
 | `gfx/` | `no_std` renderer and window manager: SDF shapes, blur/glass, shadows, text, icons, windows (drag, edge resize, focus, minimise, maximise, close), Terminal, Files, Notes, Settings, Player, Find |
 | `udsp/` | Universal Directory Search Protocol: per-user index; authorisation happens before matching |
@@ -391,22 +392,32 @@ behind USB hubs and on EHCI/UHCI, and journal replay for ext3/ext4 volumes
 that were not cleanly unmounted (they are mounted read-only instead).
 
 ## Audio and video
-Media playback is part of the kernel. Opening a `.wav`, `.mp3` or `.avi` file
-(double-click in Files, or `open <file>` in the shell) starts the Player.
+Media playback is part of the kernel. Open a supported file in Files or run
+`open <file>` in the shell. Playback and still images available in this
+build are listed in the [Player tutorial](docs/PLAYER.md), along with the host
+import helper for formats the Player cannot yet decode.
 
 | Part | What it does |
 |---|---|
 | HD Audio driver (`kernel/src/drivers/hda.rs`) | Ours. Resets the controller, talks to the codec over CORB/RIRB, picks an output pin (speaker, then headphones, then line out) and its DAC, powers and unmutes the path, and runs one 48 kHz 16-bit stereo output stream from a 512 KiB cyclic DMA ring. The ring's position register (LPIB) is the playback clock. |
 | `aurora-media` crate | WAV (8/16/24/32-bit PCM, 32-bit float, WAVE_FORMAT_EXTENSIBLE), MP3 (MPEG-1/2 layer III through `nanomp3`, a Rust port of minimp3), AVI (RIFF and OpenDML) with Motion JPEG video through `zune-jpeg` (missing Huffman tables are filled in, as MJPEG cameras expect) and PCM or MP3 sound; any rate and channel count is converted to 48 kHz stereo. `no_std`, so the kernel uses it as is. |
+| Native AVC / HEVC | Rust software decoding of progressive 4:2:0 AVC and HEVC from regular MP4 or Annex B, including HEVC Main 10. MP4 composition timestamps control presentation. SSE2 accelerates conversion to display RGB on x86-64, not compressed video decoding. The preview is for trusted files up to 24 MiB and 1280 × 736 coded pixels. |
+| MP4 sound | Native AAC-LC at 44.1 or 48 kHz, mono or stereo, decoded on demand using the [freestanding `rusty_aac` port](media/vendor/rusty_aac/README.md). The Player applies common AAC priming and leading-silence edits and sends 48 kHz stereo to HD Audio. |
 | A/V sync (`media/src/sync.rs`, `kernel/src/player.rs`) | Sound is the master clock. Each pass of the event loop reads how many sample frames the card has played, and shows the newest picture whose time has come; pictures that are late are skipped, never sound. Without a sound card, the 100 Hz system timer is the clock. |
 | Player app | Our design: a dark stage that fits the picture, a level meter for sound-only files, seek bar, play/pause (Space), the format, the output device, and a live "In sync" count of skipped pictures. Only the picture and controls are redrawn while it plays. |
 
 How it was checked:
-- `cargo test -p aurora-media` (6 tests): every WAV format against ffmpeg's
+- `cargo test -p aurora-media`: every WAV format against ffmpeg's
   conversion (SNR over 80 dB for 16/24/32-bit, over 35 dB for 8-bit), the
   resampler against ffmpeg's (over 30 dB), MP3 against ffmpeg's decoder at
   three rate and channel combinations (over 40 dB), AVI pictures against
   ffmpeg's decode (about 57 dB PSNR) with PCM and MP3 sound, and the sync logic.
+- Native video tests compare AVC and HEVC RGB frames to FFmpeg references
+  in display order, including B-frames, 10-bit HEVC, and variable-frame-rate
+  AVC MP4. The QEMU Player smoke test also opens these codec families from
+  FAT32 media and checks presentation through the last frame. Host tests
+  compare the AAC PCM with FFmpeg, and the QEMU test checks the actual HDA
+  recording for both AVC+AAC and HEVC+AAC, along with pause and replay.
 - Boot 9 of `qemu-test.py`: a 4-second 25 fps MJPEG clip with a beep and a
   white flash at every second, and a 5-second MP3, both made by ffmpeg on a
   FAT32 disk. The kernel plays them through QEMU's HD Audio. QEMU records the
@@ -425,9 +436,9 @@ Limits, plainly:
   the CPU in emulation. Sound is never skipped.
 - Step-by-step use (making files with ffmpeg, putting them on a stick,
   controls, the sync badge): [docs/PLAYER.md](docs/PLAYER.md).
-- Video is Motion JPEG only. H.264, HEVC, VP9 and AV1 need far larger decoders
-  (and ideally the GPU's video engine, which needs a native GPU driver); none
-  is included yet. No seeking yet (the bar shows position).
+- No native VP9, AV1, GPU video decoding, or seeking yet (the bar shows
+  position). The native AVC/HEVC/AAC decoders run in the kernel and
+  are not hardened for untrusted media.
 - QEMU's `hda-duplex` must run with `use-timer=off` for the recorded output
   to be sample-exact; with its default timer mode QEMU itself drops a block
   of 2048 frames to stay on its own clock (seen in testing and checked by

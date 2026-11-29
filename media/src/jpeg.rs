@@ -58,10 +58,14 @@ pub fn decode(b: &[u8]) -> Result<Image> {
         v.extend_from_slice(&b[..2]); v.extend_from_slice(DHT); v.extend_from_slice(&b[2..]);
         fixed = v; &fixed
     };
-    let opts = DecoderOptions::new_fast().jpeg_set_out_colorspace(ColorSpace::RGB).set_max_width(8192).set_max_height(8192);
+    let opts = DecoderOptions::new_fast().jpeg_set_out_colorspace(ColorSpace::RGB).set_max_width(4096).set_max_height(4096);
     let mut d = zune_jpeg::JpegDecoder::new_with_options(data, opts);
-    let rgb = d.decode().map_err(|e| Error::Unsupported(format!("JPEG: {:?}", e)))?;
+    d.decode_headers().map_err(|e| Error::Unsupported(format!("JPEG: {:?}", e)))?;
     let info = d.info().ok_or(Error::Format("JPEG without a frame header"))?;
+    if usize::from(info.width) * usize::from(info.height) > 12_000_000 {
+        return Err(Error::Format("JPEG dimensions exceed the Player limit"));
+    }
+    let rgb = d.decode().map_err(|e| Error::Unsupported(format!("JPEG: {:?}", e)))?;
     let (w, h) = (info.width as u32, info.height as u32);
     if rgb.len() < (w * h * 3) as usize { return Err(Error::Truncated); }
     let px = rgb.chunks_exact(3).take((w * h) as usize).map(|c| (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32).collect();

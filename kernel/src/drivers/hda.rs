@@ -288,11 +288,13 @@ impl Hda {
 
     fn lpib(&self) -> u32 { r32(self.sd + 0x04) % BUF_BYTES as u32 }
 
-    /// Advances the monotonic device position from LPIB (call at least every
-    /// half buffer, i.e. every 340 ms).
+    /// Advances the monotonic device position from LPIB. Poll at least once
+    /// per half ring (~1.36 s at 48 kHz stereo) to distinguish wrap from a
+    /// stale/backward register read, which can occur around stream restart.
     fn track(&mut self) {
         let l = self.lpib();
         let d = (l + BUF_BYTES as u32 - self.last_lpib) % BUF_BYTES as u32;
+        if d >= BUF_BYTES as u32 / 2 { return; }
         self.last_lpib = l;
         self.played_bytes += d as u64;
         // Underrun: the card read past what was written. Skip the write
@@ -311,9 +313,14 @@ impl Hda {
     /// Fills free buffer space from `src` (interleaved stereo i16; returns how
     /// many samples it wrote, 0 = silence from here on).
     pub fn feed(&mut self, src: &mut dyn FnMut(&mut [i16]) -> usize) {
+        self.feed_pages(PAGES - 1, src);
+    }
+
+    /// Limit queued pages for sources that decode on demand in the desktop loop.
+    pub fn feed_pages(&mut self, pages: usize, src: &mut dyn FnMut(&mut [i16]) -> usize) {
         if self.running { self.track(); }
         // Keep one page of headroom between the write and the read position.
-        let free = (BUF_BYTES as u64 - 4096).saturating_sub(self.written - self.played_bytes);
+        let free = (pages.min(PAGES - 1) as u64 * 4096).saturating_sub(self.written - self.played_bytes);
         let mut left = (free / 4096) as usize;
         let mut tmp = [0i16; 2048];
         while self.skip > 0 {
@@ -334,7 +341,9 @@ impl Hda {
 
     pub fn start(&mut self) {
         if self.running { return; }
-        self.last_lpib = self.lpib();
+        // The new stream starts at descriptor zero. In particular QEMU can
+        // retain the previous LPIB until RUN reloads the descriptor list.
+        self.last_lpib = 0;
         w8(self.sd, r8(self.sd) | 2);
         self.running = true;
     }
