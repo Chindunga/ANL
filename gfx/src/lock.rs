@@ -31,7 +31,7 @@ pub const TOAST_H: f32 = 72.0;
 pub const TOAST_MS: u64 = 6_000;
 
 pub fn toast_rect(w: f32) -> (f32, f32, f32, f32) {
-    (w - BAR_INSET - TOAST_W, BAR_INSET + BAR_H + 10.0, TOAST_W, TOAST_H)
+    (w - WINDOW_MARGIN - TOAST_W, BAR_H + 10.0, TOAST_W, TOAST_H)
 }
 
 /// Blurred, darkened wallpaper for the sign-in screen.

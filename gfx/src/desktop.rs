@@ -294,8 +294,9 @@ impl Desktop {
     }
 
     fn toggle_max(&mut self, i: usize) {
-        let full = Rect::new(BAR_INSET, BAR_INSET + BAR_H + 8.0, self.w as f32 - 2.0 * BAR_INSET,
-                             self.h as f32 - (BAR_INSET + BAR_H + 8.0) - SHELF_H - 24.0);
+        let top = BAR_H + WINDOW_MARGIN;
+        let full = Rect::new(WINDOW_MARGIN, top, self.w as f32 - 2.0 * WINDOW_MARGIN,
+                             self.h as f32 - top - SHELF_H - 24.0);
         let w = &mut self.wins[i];
         match w.restore.take() {
             Some(r) => w.r = r,
@@ -687,7 +688,7 @@ impl Desktop {
                 }
                 if let Some((app, ox, oy)) = self.drag {
                     if let Some(i) = self.idx(app) {
-                        let top = BAR_INSET + BAR_H + 4.0;
+                        let top = BAR_H + 4.0;
                         let wr = &mut self.wins[i].r;
                         let nx = (self.cursor.0 as f32 - ox).clamp(80.0 - wr.w, self.w as f32 - 80.0);
                         let ny = (self.cursor.1 as f32 - oy).clamp(top, self.h as f32 - 60.0);
@@ -735,10 +736,10 @@ impl Desktop {
         }
         if self.toast.is_some() && inside(lock::toast_rect(wf)) { self.toast = None; return Redraw::Full; }
         // Bar.
-        if y < BAR_INSET + BAR_H + 2.0 {
+        if y < BAR_H {
             if inside(chrome::bar_avatar(wf)) { self.lock("bar", p); return Redraw::Full; }
             if inside(chrome::bar_find_pill(wf)) { let o = !self.find_open; self.set_find(o, p); return Redraw::Full; }
-            if inside(chrome::bar_mark(wf)) { self.ensure_open(App::Settings, p); return Redraw::Full; }
+            if inside(chrome::bar_mark()) { self.ensure_open(App::Settings, p); return Redraw::Full; }
             return Redraw::None;
         }
         // Shelf.

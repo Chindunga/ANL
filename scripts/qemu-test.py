@@ -806,7 +806,7 @@ if os.environ.get("ONLY") == "icons":
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
         q.run("open ~", r"files: /home/alice")
         q.shot("icons-files-light")
-        n = q.mark(); q.mon("sendkey ctrl-spc"); require(r"find: open", n)
+        n = q.mark(); q.click(1120, 16); require(r"find: open", n)
         q.type("report", enter=False); require(r'query="report"', n)
         q.shot("icons-find")
         n = q.mark(); q.mon("sendkey esc"); require(r"find: closed", n)
@@ -814,6 +814,9 @@ if os.environ.get("ONLY") == "icons":
         q.run("theme dark", r"theme: dark")
         n = q.mark(); q.click(900, 233); require(r"wm: focus Files", n)
         q.shot("icons-files-dark")
+        n = q.mark(); q.click(1188, 172); require(r"wm: maximise Files 1264x672", n)
+        n = q.mark(); q.click(20, 16); require(r"wm: open Settings", n)
+        n = q.mark(); q.click(1248, 16); require(r"lock: screen locked \(bar\)", n)
     finally:
         q.quit()
     print("FAILURES:", failures) if failures else print("ICONS SMOKE PASSED")

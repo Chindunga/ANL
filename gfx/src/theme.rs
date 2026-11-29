@@ -1,6 +1,6 @@
 //! Aurora design language tokens. Inspired by the clarity of desktop Unix and
-//! macOS, but deliberately its own: floating rounded bar, right-side
-//! monochrome window controls, circular app icons on a floating shelf,
+//! macOS, but deliberately its own: pinned top bar, right-side
+//! monochrome window controls, rounded app tiles on a floating shelf,
 //! search that drops from the bar, and an aurora-teal accent.
 use crate::canvas::{rgb, Color};
 
@@ -33,9 +33,9 @@ pub const WHITE: Color = rgb(0xFF, 0xFF, 0xFF);
 pub const BLACK: Color = rgb(0, 0, 0);
 
 // Metrics (pixels at 1x)
-pub const BAR_INSET: f32 = 8.0;
 pub const BAR_H: f32 = 32.0;
-pub const BAR_R: f32 = 12.0;
+pub const BAR_PAD_X: f32 = 8.0;
+pub const WINDOW_MARGIN: f32 = 8.0;
 pub const WIN_R: f32 = 14.0;
 pub const TITLE_H: f32 = 46.0;
 pub const SHELF_H: f32 = 64.0;

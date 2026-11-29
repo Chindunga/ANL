@@ -4,7 +4,7 @@ Aurora takes cues from three desktops and combines them into something of its ow
 
 | Borrowed idea | Source of inspiration | Aurora's own take |
 |---|---|---|
-| A calm, content-first desktop with a top bar and an app shelf | macOS | The bar **floats** with rounded corners and an inset; the app name and menus sit beside the Aurora mark; the clock is **centred** |
+| A calm, content-first desktop with a top bar and an app shelf | macOS and GNOME | The bar is pinned edge-to-edge above windows, with the Aurora mark and app menus on the left, the clock centred, and Find and status controls on the right. The shelf still floats |
 | Header bars: window tools live in the title bar | GNOME | Nav pills, title, view switch and search sit in one 46 px header; **monochrome controls on the right** (minimise, maximise, close) |
 | Pills, filter chips, large radii, colour from wallpaper | Android / Material | Pill selection in the sidebar, **filter chips** in Find, and an **accent sampled from the wallpaper** at boot |
 | Universal search | Spotlight / GNOME search | **Find** drops down from the bar, shows scope chips and a Private/Public/App badge on every result, and states its scope in the footer |
@@ -14,8 +14,8 @@ Aurora takes cues from three desktops and combines them into something of its ow
 - Accent: Aurora Teal `#2DD4BF` (default), replaced at boot by a saturation-weighted sample of the wallpaper.
 - Supporting colours: violet `#8B5CF6`, amber `#F59E0B` (public), rose `#F43F5E` (errors), green `#34D399` (ok).
 - Surfaces: light windows `#FBFCFD`, sidebar `#ECF0F5`, dark glass tint `#0E1322` with background blur.
-- Radii: bar 12, windows 14, shelf 22, Find panel 22, pills fully rounded.
-- Metrics: bar 32 px with an 8 px inset, header bar 46 px, shelf 64 px, rounded shelf tiles 44 px.
+- Radii: main bar square, windows 14, shelf 22, Find panel 22, pills fully rounded.
+- Metrics: bar 32 px high with no screen-edge inset, header bar 46 px, shelf 64 px, rounded shelf tiles 44 px. Find, toasts, and window bounds start below the bar.
 - Type: **Inter** for the interface (13 px body, 15 px titles, 10.5 px tracked section labels, 20 px search field) and **JetBrains Mono** for the terminal. Both are open-licensed (OFL); licences are in `assets/fonts/`.
 
 ## Rules
@@ -45,6 +45,8 @@ app in light and dark) were used as inspiration, not copied:
 | Sign-in over the wallpaper | Blurred wallpaper with a large clock and date, rounded account tiles with initials and an administrator shield, with a focus outline on the selected tile; the PIN and labelled power controls keep their existing positions |
 | Folder cards and search results | `folder_rich`: a tabbed back plate and tinted front pocket. Files adds paper cues when it knows a folder's contents; Find uses the same family without inferring contents or permissions |
 | Quick Access / Favorites | Files has a rail with a search pill (Ctrl Space keycap), places with counts or a lock, then a hero breadcrumb, folder cards in a grid (about 118 px wide, 128 px tall) and a file table with Name / Kind / Access / Size and access chips. Files and Find share the same file-type icons; those icons describe a suffix and are not a compatibility or playback guarantee |
+| Corner notifications | 340 x 72 toasts under the bar on the right, 6 s, rose accent for warnings |
+| Light and dark | One `Pal` struct (ink, ink2, ink3, surface, surface2, rail, card, hairline, hover) with LIGHT and DARK values; Files, Notes and Settings draw from it |
 
 QEMU captures: [diagnostic sign-in](screenshots/qemu-icons-signin.png),
 [Files in light mode](screenshots/qemu-icons-files-light.png),
@@ -52,8 +54,6 @@ QEMU captures: [diagnostic sign-in](screenshots/qemu-icons-signin.png),
 [Find](screenshots/qemu-icons-find.png). Build the development installer with
 `bash scripts/build-media.sh`, then capture those screens with
 `ONLY=icons RUN_BUILD=0 BOOT=media ./scripts/qemu-test.sh`.
-| Corner notifications | 340 x 72 toasts under the bar on the right, 6 s, rose accent for warnings |
-| Light and dark | One `Pal` struct (ink, ink2, ink3, surface, surface2, rail, card, hairline, hover) with LIGHT and DARK values; Files, Notes and Settings draw from it |
 
 Type stays Inter (17 px section heads, 76 px hero clock) and JetBrains Mono.
 

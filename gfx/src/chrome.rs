@@ -1,4 +1,4 @@
-//! Desktop chrome in the Aurora design language: wallpaper, floating bar,
+//! Desktop chrome in the Aurora design language: wallpaper, pinned bar,
 //! shelf, Find panel, window controls and the pointer.
 use crate::canvas::{mix, rgb, screen, Canvas, Color};
 use crate::icons::{self, AppIcon};
@@ -118,22 +118,25 @@ pub struct BarInfo<'a> { pub app: &'a str, pub clock: &'a str, pub find_open: bo
 
 /// Hit regions on the bar (for the window manager).
 pub fn bar_find_pill(w: f32) -> (f32, f32, f32, f32) {
-    let right = BAR_INSET + (w - 2.0 * BAR_INSET) - 14.0 - 36.0 - 36.0 - 30.0;
-    (right - 74.0, BAR_INSET + BAR_H * 0.5 - 11.0, 74.0, 22.0)
+    let right = bar_status_right(w) - 36.0 - 36.0 - 30.0;
+    (right - 74.0, BAR_H * 0.5 - 11.0, 74.0, 22.0)
 }
 /// The account avatar at the right end of the bar (click to lock the screen).
 pub fn bar_avatar(w: f32) -> (f32, f32, f32, f32) {
-    let rx = BAR_INSET + (w - 2.0 * BAR_INSET) - 14.0;
-    (rx - 22.0, BAR_INSET, 24.0, BAR_H)
+    (bar_status_right(w) - 22.0, 0.0, 24.0, BAR_H)
 }
-pub fn bar_mark(_w: f32) -> (f32, f32, f32, f32) { (BAR_INSET, BAR_INSET, 32.0, BAR_H) }
+pub fn bar_mark() -> (f32, f32, f32, f32) { (0.0, 0.0, BAR_PAD_X + 32.0, BAR_H) }
+fn bar_status_right(w: f32) -> f32 { w - BAR_PAD_X - 14.0 }
+
+fn bar_surface(cv: &mut Canvas) {
+    cv.fill_rect(0, 0, cv.w as i32, BAR_H as i32, GLASS_TINT, 0.94);
+    cv.fill_rect(0, BAR_H as i32 - 1, cv.w as i32, 1, WHITE, 0.13);
+}
 
 pub fn bar(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32) {
-    let (x, y, bw) = (BAR_INSET, BAR_INSET, w - 2.0 * BAR_INSET);
-    cv.shadow(x, y + 3.0, bw, BAR_H, BAR_R, 10.0, BLACK, 0.35);
-    cv.glass(x, y, bw, BAR_H, BAR_R, 10, GLASS_TINT, 0.58);
-    cv.stroke_rrect(x, y, bw, BAR_H, BAR_R, 1.0, WHITE, 0.10);
-    let cy = y + BAR_H * 0.5;
+    bar_surface(cv);
+    let x = BAR_PAD_X;
+    let cy = BAR_H * 0.5;
     let base = cy + 4.5;
     icons::aurora_mark(cv, x + 20.0, cy, 9.0);
     let mut tx = x + 40.0;
@@ -143,7 +146,7 @@ pub fn bar(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32) {
     }
     f.draw_centered(cv, Face::Semibold, T_BODY, w * 0.5, base, b.clock, ON_GLASS, 1.0);
 
-    let mut rx = x + bw - 14.0;
+    let mut rx = bar_status_right(w);
     icons::avatar(cv, f, rx - 10.0, cy, 10.5, b.user, b.admin);
     rx -= 36.0;
     icons::battery(cv, rx - 22.0, cy - 6.0, 22.0, 12.0, 0.82, ON_GLASS, 0.95);
@@ -154,6 +157,29 @@ pub fn bar(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32) {
     cv.fill_rrect(px, py, pw, ph, 11.0, pc, pa);
     icons::magnifier(cv, px + 15.0, cy, 12.0, ON_GLASS, 1.0);
     f.draw(cv, Face::Semibold, 12.0, px + 27.0, cy + 4.2, "Find", ON_GLASS, 1.0, 0.0);
+}
+
+#[cfg(test)]
+mod bar_tests {
+    use super::*;
+
+    #[test]
+    fn bar_paints_top_edge_and_reserves_exactly_its_height() {
+        for w in [800, 1280] {
+            let wallpaper = 0x506070;
+            let mut cv = Canvas::new(w, 64, wallpaper);
+            bar_surface(&mut cv);
+            for row in cv.px.chunks_exact(w).take(BAR_H as usize) {
+                assert!(row.iter().all(|pixel| *pixel != wallpaper));
+            }
+            assert!(cv.px[BAR_H as usize * w..].iter().all(|pixel| *pixel == wallpaper));
+            assert_eq!(bar_mark().1, 0.0);
+            assert_eq!(bar_avatar(w as f32).1, 0.0);
+            let (_, y, _, h) = bar_find_pill(w as f32);
+            assert!(y >= 0.0 && y + h <= BAR_H);
+            assert!(find_rect(w as f32, 1).1 > BAR_H);
+        }
+    }
 }
 
 // ---------------------------------------------------------------- shelf
@@ -203,7 +229,7 @@ pub const FIND_ROWS: usize = 6;
 
 pub fn find_rect(w: f32, rows: usize) -> (f32, f32, f32, f32) {
     let rows = rows.max(1) as f32;
-    let (pw, px, py) = (FIND_W, (w - FIND_W) * 0.5, BAR_INSET + BAR_H + 10.0);
+    let (pw, px, py) = (FIND_W, (w - FIND_W) * 0.5, BAR_H + 10.0);
     (px, py, pw, 60.0 + 46.0 + 24.0 + rows * 52.0 + 44.0)
 }
 pub fn find_row_y(w: f32, i: usize) -> f32 { find_rect(w, 1).1 + 130.0 + i as f32 * 52.0 }
