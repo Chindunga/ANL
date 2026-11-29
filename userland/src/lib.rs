@@ -114,3 +114,70 @@ unsafe impl core::alloc::GlobalAlloc for UserHeap {
         if let Some(p) = core::ptr::NonNull::new(p) { (*self.0.get()).deallocate(p, l) }
     }
 }
+
+/// Calls for user-mode drivers. The kernel answers them only for a process
+/// it started as the driver of one PCI device; anyone else gets nothing.
+pub mod drv {
+    use super::{syscall, syscall4};
+    pub const SYS_DEV: u64 = 0x80;
+    pub const SYS_CFG: u64 = 0x81;
+    pub const SYS_MAP: u64 = 0x82;
+    pub const SYS_DMA: u64 = 0x83;
+    pub const SYS_PHYS: u64 = 0x84;
+    pub const SYS_SCREEN: u64 = 0x85;
+
+    #[derive(Clone, Copy, Default)]
+    pub struct Bar { pub base: u64, pub len: u64, pub mem: bool }
+    #[derive(Clone, Copy, Default)]
+    pub struct Dev { pub vendor: u16, pub device: u16, pub bus: u8, pub dev: u8, pub func: u8, pub irq: u8, pub bars: [Bar; 6] }
+
+    fn u64_at(b: &[u8], o: usize) -> u64 { let mut a = [0u8; 8]; a.copy_from_slice(&b[o..o + 8]); u64::from_le_bytes(a) }
+
+    /// The device this driver was started for.
+    pub fn dev() -> Option<Dev> {
+        let mut b = [0u8; 8 + 6 * 16];
+        let n = syscall4(SYS_DEV, b.as_mut_ptr() as u64, b.len() as u64, 0, 0);
+        if n != b.len() as u64 { return None; }
+        let mut d = Dev { vendor: u16::from_le_bytes([b[0], b[1]]), device: u16::from_le_bytes([b[2], b[3]]), bus: b[4], dev: b[5], func: b[6], irq: b[7], bars: [Bar::default(); 6] };
+        for i in 0..6 {
+            let (base, l) = (u64_at(&b, 8 + i * 16), u64_at(&b, 16 + i * 16));
+            d.bars[i] = Bar { base, len: l & !(1 << 63), mem: l >> 63 == 0 && l != 0 };
+        }
+        Some(d)
+    }
+    pub fn cfg_read(off: u8) -> u32 { syscall(SYS_CFG, off as u64, u64::MAX) as u32 }
+    pub fn cfg_write(off: u8, v: u32) -> bool { syscall(SYS_CFG, off as u64, v as u64) == 0 }
+    /// Maps memory BAR `i` (uncached); returns its address in this process.
+    pub fn map_bar(i: usize) -> Option<u64> { match syscall(SYS_MAP, i as u64, 0) { 0 | u64::MAX => None, a => Some(a) } }
+    /// Zeroed, physically contiguous memory: (address here, physical address for the device).
+    pub fn dma(pages: usize) -> Option<(u64, u64)> {
+        match syscall(SYS_DMA, pages as u64, 0) { 0 | u64::MAX => None, va => Some((va, phys(va))) }
+    }
+    pub fn phys(va: u64) -> u64 { syscall(SYS_PHYS, va, 0) }
+    /// Maps the desktop's screen buffer: (address, width, height); 32-bit BGRX pixels, rows packed.
+    pub fn screen() -> Option<(u64, u32, u32)> {
+        let mut b = [0u8; 16];
+        if syscall(SYS_SCREEN, 0, b.as_mut_ptr() as u64) != 0 { return None; }
+        Some((u64_at(&b, 0), u32::from_le_bytes([b[8], b[9], b[10], b[11]]), u32::from_le_bytes([b[12], b[13], b[14], b[15]])))
+    }
+    pub enum Damage { Nothing, Rect(u32, u32, u32, u32), Reset }
+    /// The area the desktop drew since the last call (or Reset after wake from sleep).
+    pub fn damage() -> Damage {
+        match syscall(SYS_SCREEN, 1, 0) {
+            0 => Damage::Nothing,
+            u64::MAX => Damage::Nothing,
+            r if r >> 63 == 1 => Damage::Reset,
+            r => Damage::Rect(r as u32 & 0xFFFF, (r >> 16) as u32 & 0xFFFF, (r >> 32) as u32 & 0xFFFF, (r >> 48) as u32 & 0xFFFF),
+        }
+    }
+    /// Tells the kernel the screen is now on the display.
+    pub fn shown() { syscall(SYS_SCREEN, 2, 0); }
+
+    #[inline(always)] pub fn rd8(a: u64) -> u8 { unsafe { core::ptr::read_volatile(a as *const u8) } }
+    #[inline(always)] pub fn rd16(a: u64) -> u16 { unsafe { core::ptr::read_volatile(a as *const u16) } }
+    #[inline(always)] pub fn rd32(a: u64) -> u32 { unsafe { core::ptr::read_volatile(a as *const u32) } }
+    #[inline(always)] pub fn wr8(a: u64, v: u8) { unsafe { core::ptr::write_volatile(a as *mut u8, v) } }
+    #[inline(always)] pub fn wr16(a: u64, v: u16) { unsafe { core::ptr::write_volatile(a as *mut u16, v) } }
+    #[inline(always)] pub fn wr32(a: u64, v: u32) { unsafe { core::ptr::write_volatile(a as *mut u32, v) } }
+    #[inline(always)] pub fn wr64(a: u64, v: u64) { wr32(a, v as u32); wr32(a + 4, (v >> 32) as u32); }
+}

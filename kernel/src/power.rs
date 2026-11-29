@@ -252,13 +252,18 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, desktop: &mut aurora_gfx::Desktop, fb
     crate::keyboard::init();
     crate::mouse::init();
     x86_64::instructions::interrupts::enable();
-    let vga = restore_display(&s.host.hw.pci, fb.w, fb.h, fb.stride);
+    let vga = !fb.shadow && restore_display(&s.host.hw.pci, fb.w, fb.h, fb.stride);
     let slept = (cmos_secs() + 86_400 - t_sleep) % 86_400;
     let reason = if sts & (1 << 10) != 0 { "RTC alarm" } else if sts & (1 << 8) != 0 { "power button" } else { "wake event" };
     serial::write_line(&format!("[ ok ] power: resumed from S3 after about {} s (woken by {})", slept, reason));
     // Devices lost power: bring them back.
     let mut log: Vec<String> = Vec::new();
-    log.push(String::from(if vga { "[ ok ] resume: display mode restored (Bochs DISPI)" } else { "[warn] resume: unknown display adapter, framebuffer mode not restored" }));
+    if fb.shadow {
+        crate::udrv::resume();
+        log.push(String::from("[ ok ] resume: screen buffer kept; display driver asked to set its device up again"));
+    } else {
+        log.push(String::from(if vga { "[ ok ] resume: display mode restored (Bochs DISPI)" } else { "[warn] resume: unknown display adapter, framebuffer mode not restored" }));
+    }
     match s.fs.device().restart() { true => log.push(String::from("[ ok ] resume: root disk restarted")), false => log.push(String::from("[fail] resume: root disk did not come back")) }
     // Controllers first (USB sticks need their bus back), then the disks on them.
     s.host.hw.resume(&mut |l| log.push(l));

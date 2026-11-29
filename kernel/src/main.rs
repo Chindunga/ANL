@@ -23,6 +23,7 @@ mod smp;
 mod power;
 mod video;
 mod player;
+mod udrv;
 
 use alloc::format;
 use alloc::string::String;
@@ -95,8 +96,53 @@ macro_rules! klog {
 }
 
 
+fn verify_owned(name: &str, image: &[u8]) -> Result<Vec<u8>, String> { verified(name, image).map(|b| b.to_vec()) }
+
+/// Copies the drivers on the installation media (any mounted volume with
+/// /aurora/drivers/drivers.conf, normally the read-only boot partition) into
+/// /system/drivers, then starts the driver of every matching device.
+fn start_drivers(s: &mut Sess, shadow: bool) {
+    let k = &Cred::KERNEL;
+    let points: Vec<String> = s.fs.visible(k).iter().map(|m| m.point()).collect();
+    let mut media = None;
+    for p in points {
+        let conf_path = format!("{}{}/drivers.conf", p, udrv::MEDIA_DIR);
+        let Ok(conf) = s.fs.read_file(k, &conf_path) else { continue };
+        media = Some(p.clone());
+        let _ = s.fs.make_dir(k, "/system");
+        let _ = s.fs.make_dir(k, udrv::SYSTEM_DIR);
+        let _ = s.fs.set_sphere(k, "/system", aurafs::Sphere::System);
+        let _ = s.fs.set_sphere(k, udrv::SYSTEM_DIR, aurafs::Sphere::System);
+        let entries = udrv::parse_conf(&String::from_utf8_lossy(&conf));
+        let (mut new, mut same) = (0, 0);
+        let mut files: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
+        files.push(String::from("drivers.conf"));
+        for f in files {
+            let Ok(img) = s.fs.read_file(k, &format!("{}{}/{}", p, udrv::MEDIA_DIR, f)) else { klog!("[fail] drivers: {}{}/{} listed but missing", p, udrv::MEDIA_DIR, f); continue };
+            let dst = format!("{}/{}", udrv::SYSTEM_DIR, f);
+            if s.fs.read_file(k, &dst).map(|old| old == img).unwrap_or(false) { same += 1; continue; }
+            if s.fs.write_file(k, &dst, &img, false).is_ok() { new += 1; s.host.drivers.installed.push(f); }
+        }
+        let _ = s.fs.sync_all();
+        klog!("[ ok ] drivers: installation media {}{}: {} driver(s) listed, {} file(s) installed into {}, {} already up to date",
+            p, udrv::MEDIA_DIR, entries.len(), new, udrv::SYSTEM_DIR, same);
+        break;
+    }
+    if media.is_none() { klog!("[info] drivers: no installation media with {} mounted; using {}", udrv::MEDIA_DIR, udrv::SYSTEM_DIR); }
+    s.host.drivers.media = media;
+    let conf = match s.fs.read_file(k, &format!("{}/drivers.conf", udrv::SYSTEM_DIR)) {
+        Ok(c) => udrv::parse_conf(&String::from_utf8_lossy(&c)),
+        Err(_) => { klog!("[info] drivers: no user-mode drivers installed"); return; }
+    };
+    let mut images: Vec<(String, Vec<u8>)> = Vec::new();
+    for e in &conf { if let Ok(b) = s.fs.read_file(k, &format!("{}/{}", udrv::SYSTEM_DIR, e.name)) { images.push((e.name.clone(), b)); } }
+    let mut pci = core::mem::take(&mut s.host.hw.pci);
+    s.host.drivers.start(&conf, &mut |n| images.iter().find(|i| i.0 == n).map(|i| i.1.clone()), &mut pci, shadow, &verify_owned, &mut |l| klog!("{}", l));
+    s.host.hw.pci = pci;
+}
+
 /// Kernel services exposed to Aura Shell.
-struct Kernel { phys: u64, cpu: String, display: String, disk: String, hw: hw::Hw }
+struct Kernel { phys: u64, cpu: String, display: String, disk: String, hw: hw::Hw, drivers: udrv::Drivers }
 
 impl Host for Kernel {
     fn uptime_ms(&self) -> u64 { arch::idt::TICKS.load(Ordering::Relaxed) * 10 }
@@ -137,6 +183,11 @@ impl Host for Kernel {
             aush::calls::USB => self.hw.usb(),
             aush::calls::NET => self.hw.net(args),
             aush::calls::CPU => self.hw.cpu(),
+            aush::calls::DRIVERS => {
+                let mut v = alloc::vec![format!("{}User-mode drivers", aurora_gfx::provider::style::HEAD)];
+                v.extend(self.drivers.report());
+                v
+            }
             _ => alloc::vec![String::from("unknown hardware call")],
         }
     }
@@ -530,12 +581,30 @@ fn efi_main() -> Status {
             Err(_) => { serial::write_line("[fail] no GOP framebuffer"); return Status::UNSUPPORTED; }
         };
         let mut gop = boot::open_protocol_exclusive::<GraphicsOutput>(handle).expect("open GOP");
+        // virtio-gpu (and other Blt-only adapters) give no framebuffer: the
+        // desktop draws into RAM and a user-mode driver shows it. Prefer 1280x800.
+        let blt_only = matches!(gop.current_mode_info().pixel_format(), PixelFormat::BltOnly);
+        if blt_only {
+            let want = gop.modes().find(|m| m.info().resolution() == (1280, 800));
+            if let Some(m) = want { let _ = gop.set_mode(&m); }
+        }
         let mi = gop.current_mode_info();
         let (w, h) = mi.resolution();
-        let rgb = matches!(mi.pixel_format(), PixelFormat::Rgb);
-        let ptr = gop.frame_buffer().as_mut_ptr() as *mut u32;
-        video::Framebuffer { ptr, w, h, stride: mi.stride(), rgb }
+        if blt_only {
+            let pages = (w * h * 4).div_ceil(4096);
+            let p = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages).expect("screen buffer");
+            unsafe { core::ptr::write_bytes(p.as_ptr(), 0, pages * 4096) };
+            video::Framebuffer { ptr: p.as_ptr() as *mut u32, w, h, stride: w, rgb: false, shadow: true }
+        } else {
+            let rgb = matches!(mi.pixel_format(), PixelFormat::Rgb);
+            let ptr = gop.frame_buffer().as_mut_ptr() as *mut u32;
+            video::Framebuffer { ptr, w, h, stride: mi.stride(), rgb, shadow: false }
+        }
     };
+    if fb.shadow {
+        let mut s = video::SCREEN.lock();
+        s.phys = fb.ptr as u64; s.w = fb.w as u32; s.h = fb.h as u32;
+    }
 
     // 2. Kernel heap carved out of loader memory before we own the machine.
     let pages = HEAP_MIB * 1024 * 1024 / 4096;
@@ -544,7 +613,8 @@ fn efi_main() -> Status {
     unsafe { heap::init(heap.as_ptr(), pages * 4096) };
 
     klog!("{}", VERSION);
-    klog!("[ ok ] UEFI GOP {}x{} {}", fb.w, fb.h, if fb.rgb { "RGB" } else { "BGR" });
+    if fb.shadow { klog!("[ ok ] UEFI GOP {}x{} Blt only (no framebuffer): desktop draws into a {} KiB RAM screen buffer at {:#x} for the display driver", fb.w, fb.h, fb.w * fb.h * 4 / 1024, fb.ptr as usize); }
+    else { klog!("[ ok ] UEFI GOP {}x{} {}", fb.w, fb.h, if fb.rgb { "RGB" } else { "BGR" }); }
     klog!("[ ok ] Heap {} MiB at {:#x}", HEAP_MIB, heap.as_ptr() as usize);
 
     // ACPI root pointer from the firmware configuration table.
@@ -592,7 +662,7 @@ fn efi_main() -> Status {
         paging::EXEC_PAGES.load(Ordering::Relaxed), gib * 512, image.0, image.1);
     klog!("{} SMEP {}, SMAP {}, UMIP {}: the kernel cannot run or touch user pages directly",
         if hard.smep && hard.smap { "[ ok ]" } else { "[warn]" }, onoff(hard.smep), onoff(hard.smap), onoff(hard.umip));
-    paging::map_mmio(fb.ptr as u64, (fb.stride * fb.h * 4) as u64);
+    if !fb.shadow { paging::map_mmio(fb.ptr as u64, (fb.stride * fb.h * 4) as u64); }
     let acpi = rsdp.and_then(drivers::acpi::parse);
     match &acpi {
         Some(a) => klog!("[ ok ] ACPI {} rev {}: {} CPU(s), {} I/O APIC, tables {}", a.oem, a.revision, a.cpus, a.ioapics, a.tables.join(" ")),
@@ -663,7 +733,8 @@ fn efi_main() -> Status {
     klog!("[ ok ] AuraFS: {} of {} KiB free, {} inodes free", u.free_blocks * 4, u.blocks * 4, u.free_inodes);
 
     // 6. Session + desktop.
-    let host = Kernel { phys: usable, cpu: hw::cpu_brand(), display: format!("{}x{} UEFI GOP", fb.w, fb.h), disk, hw };
+    let display = if fb.shadow { format!("{}x{} RAM screen buffer (user-mode display driver)", fb.w, fb.h) } else { format!("{}x{} UEFI GOP", fb.w, fb.h) };
+    let host = Kernel { phys: usable, cpu: hw::cpu_brand(), display, disk, hw, drivers: udrv::Drivers::new() };
     let mut session = Session::new(fs, host, "alice");
     {
         let mut drives = core::mem::take(&mut session.host.hw.drives);
@@ -672,6 +743,7 @@ fn efi_main() -> Status {
         mount_usb_sticks(&mut session, now.epoch());
         session.mounts_changed();
     }
+    start_drivers(&mut session, fb.shadow);
     let mut session = Console { s: session, queue: VecDeque::new(), shell: u32::MAX, fresh_cwd: false, player: None };
     match start_shell(&mut session) {
         Some(pid) => klog!("[ ok ] Aura Shell ready in user mode (/bin/aush pid {}, ring 3), session alice  -  type `calls` in Terminal", pid),
@@ -815,13 +887,16 @@ fn efi_main() -> Status {
             if let Some(pb) = session.player.as_mut() { pb.stop(None); pb.ended = true; }
             redraw = Redraw::Full;
         }
+        udrv::serve(&mut |l| klog!("{}", l));
+        session.s.host.drivers.watch(&verify_owned, &mut |l| klog!("{}", l));
         let out = proc::collect();
         if !out.is_empty() {
             for (pid, l) in &out {
                 let c: String = l.chars().filter(|c| *c as u32 >= 0x20).collect();
+                if session.s.host.drivers.is_driver(*pid) { klog!("{}", c); continue; }
                 serial::write_line(&format!("{}: {}", if *pid == session.shell { "out" } else { "proc" }, c));
             }
-            let lines: Vec<String> = out.into_iter().map(|(_, l)| l).collect();
+            let lines: Vec<String> = out.into_iter().filter(|(p, _)| !session.s.host.drivers.is_driver(*p)).map(|(_, l)| l).collect();
             let r = desktop.print(&lines);
             bump(r, &mut redraw);
         }

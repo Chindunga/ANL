@@ -16,11 +16,20 @@ pub struct Dev {
 fn addr(b: u8, d: u8, f: u8, off: u8) -> u32 {
     0x8000_0000 | (b as u32) << 16 | (d as u32) << 11 | (f as u32) << 8 | (off as u32 & 0xFC)
 }
+/// The address/data port pair is shared by every CPU: user-mode drivers on
+/// other cores reach configuration space through the kernel too.
+static CFG: spin::Mutex<()> = spin::Mutex::new(());
 pub fn read32(b: u8, d: u8, f: u8, off: u8) -> u32 {
-    unsafe { Port::<u32>::new(0xCF8).write(addr(b, d, f, off)); Port::<u32>::new(0xCFC).read() }
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let _g = CFG.lock();
+        unsafe { Port::<u32>::new(0xCF8).write(addr(b, d, f, off)); Port::<u32>::new(0xCFC).read() }
+    })
 }
 pub fn write32(b: u8, d: u8, f: u8, off: u8, v: u32) {
-    unsafe { Port::<u32>::new(0xCF8).write(addr(b, d, f, off)); Port::<u32>::new(0xCFC).write(v) }
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let _g = CFG.lock();
+        unsafe { Port::<u32>::new(0xCF8).write(addr(b, d, f, off)); Port::<u32>::new(0xCFC).write(v) }
+    })
 }
 
 impl Dev {
@@ -38,6 +47,38 @@ impl Dev {
         let mut a = (lo & !0xF) as u64;
         if (lo >> 1) & 3 == 2 { a |= (self.read(0x14 + i * 4) as u64) << 32; }
         a
+    }
+    /// (base, length, is_memory) of every BAR; length found by the all-ones
+    /// probe with decoding off. The upper half of a 64-bit BAR reads as empty.
+    pub fn bars(&self) -> [(u64, u64, bool); 6] {
+        let mut out = [(0u64, 0u64, false); 6];
+        let cmd = self.read(0x04);
+        self.write(0x04, cmd & !0x3);
+        let mut i = 0u8;
+        while i < 6 {
+            let o = 0x10 + i * 4;
+            let lo = self.read(o);
+            let io = lo & 1 != 0;
+            let wide = !io && (lo >> 1) & 3 == 2 && i < 5;
+            self.write(o, 0xFFFF_FFFF);
+            let m = self.read(o);
+            self.write(o, lo);
+            let mut size_mask = if io { (m & !3) as u64 | 0xFFFF_FFFF_0000_0000 } else { (m & !0xF) as u64 };
+            let mut base = if io { (lo & !3) as u64 } else { (lo & !0xF) as u64 };
+            if wide {
+                let hi = self.read(o + 4);
+                self.write(o + 4, 0xFFFF_FFFF);
+                let mh = self.read(o + 4);
+                self.write(o + 4, hi);
+                size_mask |= (mh as u64) << 32;
+                base |= (hi as u64) << 32;
+            } else if !io { size_mask |= 0xFFFF_FFFF_0000_0000; }
+            let len = if m == 0 || m == 0xFFFF_FFFF && lo == 0 { 0 } else { (!size_mask).wrapping_add(1) };
+            if base != 0 && len != 0 { out[i as usize] = (base, len, !io); }
+            i += if wide { 2 } else { 1 };
+        }
+        self.write(0x04, cmd);
+        out
     }
     pub fn slot(&self) -> String { format!("{:02x}:{:02x}.{}", self.bus, self.dev, self.func) }
     pub fn class_name(&self) -> &'static str { class_name(self.class, self.subclass, self.prog_if) }

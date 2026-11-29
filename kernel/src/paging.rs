@@ -89,7 +89,7 @@ pub fn map_mmio(phys: u64, len: u64) {
 }
 
 /// A process address space: kernel half shared (supervisor-only), user slot private.
-pub struct Space { pub root: u64, pages: Vec<u64>, tables: Vec<u64> }
+pub struct Space { pub root: u64, pages: Vec<u64>, tables: Vec<u64>, dma: Vec<(u64, usize)>, pub dma_bytes: usize }
 
 impl Space {
     pub fn new() -> Space {
@@ -97,7 +97,7 @@ impl Space {
         let k = table(kernel_root());
         let r = table(root);
         for i in 0..512 { if i != USER_SLOT { r[i] = k[i] & !US; } }
-        Space { root, pages: Vec::new(), tables: Vec::new() }
+        Space { root, pages: Vec::new(), tables: Vec::new(), dma: Vec::new(), dma_bytes: 0 }
     }
     /// Maps a fresh zeroed user page at `va`, returning its kernel-visible
     /// address. Pages are no-execute unless `exec`; a page shared by two
@@ -121,6 +121,55 @@ impl Space {
         t[i] = f | P | US | if writable { RW } else { 0 } | if exec { 0 } else { NX() };
         f
     }
+    fn leaf(&mut self, va: u64) -> &'static mut u64 {
+        let mut t = table(self.root);
+        for shift in [39u64, 30, 21] {
+            let i = ((va >> shift) & 511) as usize;
+            if t[i] & P == 0 { let f = frame(); self.tables.push(f); t[i] = f | P | RW | US; }
+            t = table(t[i]);
+        }
+        &mut t[((va >> 12) & 511) as usize]
+    }
+    /// Maps device memory (a PCI BAR granted to a user-mode driver) at `va`:
+    /// user, writable, uncached, never executable. The frames are not owned.
+    pub fn map_device(&mut self, va: u64, phys: u64, len: u64) {
+        let mut o = 0;
+        while o < len {
+            *self.leaf(va + o) = ((phys + o) & ADDR) | P | RW | US | PCD | PWT | NX();
+            o += 4096;
+        }
+    }
+    /// Maps memory the kernel shares with a driver (the screen buffer):
+    /// user, writable, cached, never executable, not owned.
+    pub fn map_shared(&mut self, va: u64, phys: u64, len: u64) {
+        let mut o = 0;
+        while o < len {
+            *self.leaf(va + o) = ((phys + o) & ADDR) | P | RW | US | NX();
+            o += 4096;
+        }
+    }
+    /// Physically contiguous zeroed memory for device DMA, mapped at `va`.
+    /// Returns its physical address; freed with the address space.
+    pub fn map_dma(&mut self, va: u64, pages: usize) -> Option<u64> {
+        let size = pages * 4096;
+        let p = unsafe { alloc_zeroed(Layout::from_size_align(size, 4096).ok()?) } as u64;
+        if p == 0 { return None; }
+        self.dma.push((p, size));
+        self.dma_bytes += size;
+        self.map_shared(va, p, size as u64);
+        Some(p)
+    }
+    /// Kernel address of a mapped, user-writable byte.
+    pub fn translate_w(&self, va: u64) -> Option<u64> {
+        let mut t = table(self.root);
+        for shift in [39u64, 30, 21, 12] {
+            let e = t[((va >> shift) & 511) as usize];
+            if e & P == 0 || e & US == 0 || e & RW == 0 { return None; }
+            if shift == 12 { return Some((e & ADDR) | (va & 0xFFF)); }
+            t = table(e);
+        }
+        None
+    }
     /// Kernel address of a mapped user byte, if mapped and user-accessible.
     pub fn translate(&self, va: u64) -> Option<u64> {
         let mut t = table(self.root);
@@ -138,6 +187,7 @@ impl Space {
 impl Drop for Space {
     fn drop(&mut self) {
         for f in self.pages.drain(..).chain(self.tables.drain(..)) { free_frame(f); }
+        for (p, size) in self.dma.drain(..) { unsafe { alloc::alloc::dealloc(p as *mut u8, Layout::from_size_align(size, 4096).unwrap()) } }
         free_frame(self.root);
     }
 }

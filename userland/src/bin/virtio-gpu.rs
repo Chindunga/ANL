@@ -1,0 +1,238 @@
+//! virtio-gpu display driver (virtio 1.0 over PCI, 2D), running in ring 3.
+//!
+//! The kernel starts it for PCI 1af4:1050 when the firmware gave no
+//! framebuffer. It gets only that device: its configuration registers, its
+//! memory BARs, some DMA memory and the desktop's RAM screen buffer. It
+//! makes one 2D resource backed directly by the screen buffer, shows it on
+//! scanout 0, and from then on copies each drawn area to the host
+//! (TRANSFER_TO_HOST_2D) and flushes it (RESOURCE_FLUSH). The control queue
+//! is polled; no interrupts. After wake from sleep it sets the device up again.
+#![no_std]
+#![no_main]
+use aurora_userland::drv::{self, rd16, rd32, rd8, wr16, wr32, wr64, wr8, Damage};
+use aurora_userland::*;
+entry!(main);
+
+// virtio PCI capability types and device status bits.
+const CAP_COMMON: u32 = 1;
+const CAP_NOTIFY: u32 = 2;
+const CAP_DEVICE: u32 = 4;
+const ACK: u8 = 1;
+const DRIVER: u8 = 2;
+const DRIVER_OK: u8 = 4;
+const FEATURES_OK: u8 = 8;
+// virtio-gpu commands and responses.
+const GET_DISPLAY_INFO: u32 = 0x0100;
+const RESOURCE_CREATE_2D: u32 = 0x0101;
+const SET_SCANOUT: u32 = 0x0103;
+const RESOURCE_FLUSH: u32 = 0x0104;
+const TRANSFER_TO_HOST_2D: u32 = 0x0105;
+const RESOURCE_ATTACH_BACKING: u32 = 0x0106;
+const OK_NODATA: u32 = 0x1100;
+const OK_DISPLAY_INFO: u32 = 0x1101;
+const B8G8R8X8_UNORM: u32 = 2;
+const RESOURCE: u32 = 1;
+const QSIZE: u16 = 64;
+
+struct Gpu {
+    common: u64, notify: u64,
+    desc: u64, avail: u64, used: u64, qphys: u64, size: u16, next: u16, seen: u16,
+    req: u64, req_phys: u64, resp: u64, resp_phys: u64,
+    screen: u64, w: u32, h: u32,
+}
+
+fn fail(what: &str) -> i32 { Line::new().s("[fail] virtio-gpu: ").s(what).say(); 1 }
+
+/// Walks the PCI capability list for the virtio structures.
+fn find(bars: &mut [Option<u64>; 6]) -> Option<(u64, u64, u32, u64)> {
+    if (drv::cfg_read(0x04) >> 16) & 0x10 == 0 { return None; }
+    let (mut common, mut notify, mut mul, mut device) = (0, 0, 0, 0);
+    let mut p = (drv::cfg_read(0x34) & 0xFC) as u8;
+    let mut guard = 0;
+    while p != 0 && guard < 48 {
+        guard += 1;
+        let h = drv::cfg_read(p);
+        if h & 0xFF == 0x09 {
+            let ty = h >> 24;
+            let bar = (drv::cfg_read(p + 4) & 0xFF) as usize;
+            let off = drv::cfg_read(p + 8) as u64;
+            if bar < 6 && matches!(ty, CAP_COMMON | CAP_NOTIFY | CAP_DEVICE) {
+                if bars[bar].is_none() { bars[bar] = drv::map_bar(bar); }
+                if let Some(va) = bars[bar] {
+                    match ty {
+                        CAP_COMMON => common = va + off,
+                        CAP_NOTIFY => { notify = va + off; mul = drv::cfg_read(p + 16); }
+                        _ => device = va + off,
+                    }
+                }
+            }
+        }
+        p = ((h >> 8) & 0xFC) as u8;
+    }
+    if common == 0 || notify == 0 { None } else { Some((common, notify, mul, device)) }
+}
+
+impl Gpu {
+    fn status(&self) -> u8 { rd8(self.common + 0x14) }
+    fn set_status(&self, v: u8) { wr8(self.common + 0x14, v) }
+
+    /// Reset, feature negotiation (VERSION_1 only) and the control queue.
+    fn setup(&mut self, mul: u32) -> Result<(), &'static str> {
+        let c = self.common;
+        self.set_status(0);
+        let mut n = 0;
+        while self.status() != 0 { n += 1; if n > 1_000_000 { return Err("device did not reset"); } core::hint::spin_loop(); }
+        self.set_status(ACK);
+        self.set_status(ACK | DRIVER);
+        wr32(c, 1);
+        if rd32(c + 4) & 1 == 0 { return Err("not a virtio 1.0 device (no VERSION_1)"); }
+        wr32(c + 8, 0); wr32(c + 0xC, 0);
+        wr32(c + 8, 1); wr32(c + 0xC, 1);
+        self.set_status(ACK | DRIVER | FEATURES_OK);
+        if self.status() & FEATURES_OK == 0 { return Err("device refused the features"); }
+        wr16(c + 0x16, 0);
+        let max = rd16(c + 0x18);
+        if max == 0 { return Err("no control queue"); }
+        self.size = max.min(QSIZE);
+        wr16(c + 0x18, self.size);
+        wr16(c + 0x1A, 0xFFFF);
+        // One page each: descriptors, available ring, used ring.
+        unsafe { core::ptr::write_bytes(self.desc as *mut u8, 0, 3 * 4096) };
+        wr64(c + 0x20, self.qphys);
+        wr64(c + 0x28, self.qphys + 4096);
+        wr64(c + 0x30, self.qphys + 8192);
+        let off = rd16(c + 0x1E) as u64;
+        self.notify += off * mul as u64;
+        wr16(c + 0x1C, 1);
+        wr16(self.avail, 1); // no interrupts: we poll the used ring
+        self.next = 0; self.seen = 0;
+        self.set_status(ACK | DRIVER | FEATURES_OK | DRIVER_OK);
+        Ok(())
+    }
+
+    /// Sends the request in `req` and waits for the response in `resp`.
+    fn cmd(&mut self, len: u32, resp_len: u32) -> u32 {
+        let d = self.desc;
+        wr64(d, self.req_phys); wr32(d + 8, len); wr16(d + 12, 1); wr16(d + 14, 1);
+        wr64(d + 16, self.resp_phys); wr32(d + 24, resp_len); wr16(d + 28, 2); wr16(d + 30, 0);
+        wr32(self.resp, 0);
+        wr16(self.avail + 4 + 2 * (self.next % self.size) as u64, 0);
+        self.next = self.next.wrapping_add(1);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        wr16(self.avail + 2, self.next);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        wr16(self.notify, 0);
+        let t0 = uptime_ms();
+        let mut spins = 0u32;
+        while rd16(self.used + 2) == self.seen {
+            spins += 1;
+            if spins % 256 == 0 { yield_now(); }
+            if uptime_ms() > t0 + 2000 { return 0; }
+            core::hint::spin_loop();
+        }
+        self.seen = self.seen.wrapping_add(1);
+        rd32(self.resp)
+    }
+
+    fn hdr(&self, ty: u32) {
+        unsafe { core::ptr::write_bytes(self.req as *mut u8, 0, 128) };
+        wr32(self.req, ty);
+    }
+    fn put(&self, at: u64, v: u32) { wr32(self.req + at, v) }
+
+    fn rect(&self, at: u64, x: u32, y: u32, w: u32, h: u32) { self.put(at, x); self.put(at + 4, y); self.put(at + 8, w); self.put(at + 12, h); }
+
+    /// Display 0's preferred size, if the host reports one.
+    fn display_info(&mut self) -> Option<(u32, u32, bool)> {
+        self.hdr(GET_DISPLAY_INFO);
+        if self.cmd(24, 24 + 16 * 24) != OK_DISPLAY_INFO { return None; }
+        Some((rd32(self.resp + 24 + 8), rd32(self.resp + 24 + 12), rd32(self.resp + 24 + 16) != 0))
+    }
+
+    /// Resource 1 = the screen buffer itself (no copy in this process).
+    fn scanout(&mut self) -> Result<(), &'static str> {
+        self.hdr(RESOURCE_CREATE_2D);
+        self.put(24, RESOURCE); self.put(28, B8G8R8X8_UNORM); self.put(32, self.w); self.put(36, self.h);
+        if self.cmd(40, 24) != OK_NODATA { return Err("RESOURCE_CREATE_2D refused"); }
+        let phys = drv::phys(self.screen);
+        if phys == 0 { return Err("no physical address for the screen buffer"); }
+        self.hdr(RESOURCE_ATTACH_BACKING);
+        self.put(24, RESOURCE); self.put(28, 1);
+        wr64(self.req + 32, phys); self.put(40, self.w * self.h * 4); self.put(44, 0);
+        if self.cmd(48, 24) != OK_NODATA { return Err("RESOURCE_ATTACH_BACKING refused"); }
+        self.hdr(SET_SCANOUT);
+        self.rect(24, 0, 0, self.w, self.h); self.put(40, 0); self.put(44, RESOURCE);
+        if self.cmd(48, 24) != OK_NODATA { return Err("SET_SCANOUT refused"); }
+        Ok(())
+    }
+
+    /// Copies one area of the screen buffer to the host and shows it.
+    fn update(&mut self, x0: u32, y0: u32, x1: u32, y1: u32) -> bool {
+        let (x1, y1) = (x1.min(self.w), y1.min(self.h));
+        if x0 >= x1 || y0 >= y1 { return true; }
+        let (w, h) = (x1 - x0, y1 - y0);
+        self.hdr(TRANSFER_TO_HOST_2D);
+        self.rect(24, x0, y0, w, h);
+        wr64(self.req + 40, (y0 as u64 * self.w as u64 + x0 as u64) * 4);
+        self.put(48, RESOURCE);
+        if self.cmd(56, 24) != OK_NODATA { return false; }
+        self.hdr(RESOURCE_FLUSH);
+        self.rect(24, x0, y0, w, h); self.put(40, RESOURCE);
+        self.cmd(48, 24) == OK_NODATA
+    }
+}
+
+fn bring_up(g: &mut Gpu, notify0: u64, mul: u32, first: bool) -> Result<(), &'static str> {
+    g.notify = notify0;
+    let t0 = uptime_ms();
+    g.setup(mul)?;
+    let shown = g.display_info();
+    g.scanout()?;
+    if !g.update(0, 0, g.w, g.h) { return Err("first frame not accepted"); }
+    drv::shown();
+    let mut l = Line::new();
+    l.s("[ ok ] virtio-gpu: ");
+    if !first { l.s("set up again after wake: "); }
+    l.s("scanout 0 shows resource 1 (").u(g.w as u64).s("x").u(g.h as u64).s(" B8G8R8X8) backed by the kernel screen buffer");
+    if let Some((w, h, on)) = shown { l.s("; host display 0 ").u(w as u64).s("x").u(h as u64).s(if on { " enabled" } else { " off" }); }
+    l.s("; first frame in ").u(uptime_ms() - t0).s(" ms").say();
+    Ok(())
+}
+
+fn main() -> i32 {
+    let Some(dev) = drv::dev() else { return fail("started without a device grant") };
+    if (dev.vendor, dev.device) != (0x1AF4, 0x1050) { return fail("granted device is not a virtio GPU"); }
+    // Memory decoding and bus mastering; INTx off (polled).
+    drv::cfg_write(0x04, (drv::cfg_read(0x04) & 0xFFFF) | 0x2 | 0x4 | 0x400);
+    let mut bars = [None; 6];
+    let Some((common, notify, mul, _device)) = find(&mut bars) else { return fail("no virtio 1.0 PCI capabilities") };
+    let Some((qva, qphys)) = drv::dma(3) else { return fail("no DMA memory for the queue") };
+    let Some((rva, rphys)) = drv::dma(2) else { return fail("no DMA memory for commands") };
+    let Some((screen, w, h)) = drv::screen() else { return fail("no screen buffer (the firmware framebuffer is in use)") };
+    let mut nbars = 0;
+    for b in bars.iter() { if b.is_some() { nbars += 1; } }
+    Line::new().s("[ ok ] virtio-gpu: pid ").u(pid()).s(", device bus ").u(dev.bus as u64).s(" slot ").u(dev.dev as u64).s(" fn ").u(dev.func as u64)
+        .s(", virtio 1.0 capabilities in ").u(nbars).s(" BAR(s), control queue polled, cpu").u(cpu()).say();
+    let mut g = Gpu { common, notify, desc: qva, avail: qva + 4096, used: qva + 8192, qphys, size: QSIZE, next: 0, seen: 0,
+        req: rva, req_phys: rphys, resp: rva + 4096, resp_phys: rphys + 4096, screen, w, h };
+    if let Err(e) = bring_up(&mut g, notify, mul, true) { return fail(e); }
+    let (mut updates, mut pixels) = (0u64, 0u64);
+    let mut reported = false;
+    loop {
+        match drv::damage() {
+            Damage::Nothing => sleep(10),
+            Damage::Reset => {
+                if let Err(e) = bring_up(&mut g, notify, mul, false) { return fail(e); }
+            }
+            Damage::Rect(x0, y0, x1, y1) => {
+                if !g.update(x0, y0, x1, y1) { return fail("update not accepted (device stopped answering)"); }
+                updates += 1;
+                pixels += (x1.saturating_sub(x0) as u64) * (y1.saturating_sub(y0) as u64);
+                if updates == 200 && !reported {
+                    reported = true;
+                    Line::new().s("[ ok ] virtio-gpu: 200 screen updates sent (").u(pixels / 1000).s(" kpixels)").say();
+                }
+            }
+        }
+    }
+}

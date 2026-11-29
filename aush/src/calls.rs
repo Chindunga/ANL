@@ -94,6 +94,7 @@ pub const CPU: u8 = 0x75;
 pub const CHECK: u8 = 0x76;
 pub const EJECT: u8 = 0x77;
 pub const GRANT: u8 = 0x78;
+pub const DRIVERS: u8 = 0x79;
 pub const PACK: u8 = 0x80;
 pub const UNPACK: u8 = 0x81;
 pub const SUM: u8 = 0x82;
@@ -108,6 +109,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: CPU,     name: "cpu",     args: "",                about: "processor model, features and cores",     alias: "lscpu" },
     CallDef { id: DEVICES, name: "devices", args: "",                about: "PCI devices and their drivers",           alias: "lspci" },
     CallDef { id: DISK,    name: "disk",    args: "",                about: "volume usage and AuraFS details",         alias: "df" },
+    CallDef { id: DRIVERS, name: "drivers", args: "",                about: "user-mode drivers, their devices and media", alias: "lsmod" },
     CallDef { id: DRIVES,  name: "drives",  args: "",                about: "every disk: SATA, NVMe, IDE, USB",        alias: "lsblk" },
     CallDef { id: DROP,    name: "drop",    args: "<path>",          about: "delete a file or an empty folder",        alias: "rm" },
     CallDef { id: DUP,     name: "dup",     args: "<from> <to>",     about: "duplicate a file",                        alias: "cp" },
@@ -166,7 +168,7 @@ pub const CALLS: &[CallDef] = &[
 pub const ALIASES: &[(&str, u8)] = &[
     ("appearance", THEME), ("cat", READ), ("cd", GO), ("clear", WIPE), ("codesign", TRUST), ("cp", DUP), ("date", TIME), ("df", DISK), ("dmesg", LOG),
     ("echo", SAY), ("exec", RUN), ("find", SEEK), ("free", MEM), ("fsck", CHECK), ("fscrypt", VAULT), ("gunzip", UNPACK), ("gzip", PACK),
-    ("help", CALLS_), ("ip", NET), ("kill", END), ("login", UNLOCK), ("ls", LOOK), ("lsblk", DRIVES), ("lscpu", CPU), ("lspci", DEVICES),
+    ("help", CALLS_), ("ip", NET), ("kill", END), ("login", UNLOCK), ("ls", LOOK), ("lsblk", DRIVES), ("lscpu", CPU), ("lsmod", DRIVERS), ("lspci", DEVICES),
     ("lsusb", USB), ("mkdir", NEST), ("mount", VOLUMES), ("mv", MOVE), ("passwd", REPIN), ("poweroff", POWER), ("ps", TASKS), ("pwd", HERE), ("reboot", RESTART),
     ("rm", DROP), ("sha256sum", SUM), ("stat", INFO), ("su", BECOME), ("touch", NEW), ("umount", EJECT), ("uname", SYS), ("updatedb", INDEX), ("uptime", UP),
     ("urandom", RANDOM), ("useradd", ENROL), ("users", PEOPLE), ("whoami", ME), ("wmctrl", WINS), ("xdg-open", OPEN), ("xkill", SHUT), ("xlock", AWAY),

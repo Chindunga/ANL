@@ -1,0 +1,131 @@
+# Tutorial: playing media files in the Player
+
+The Player is AuroraOS's built-in app for sound and video. Decoding and
+playback run in the kernel (`kernel/src/player.rs` with the `aurora-media`
+crate), and sound goes out through the Intel HD Audio driver. This page shows
+how to make a file the Player can open, get it onto the machine, play it and
+read what the Player tells you.
+
+Screenshots from a real QEMU run:
+[a video playing](screenshots/qemu-34-player-video.png),
+[an MP3 playing](screenshots/qemu-35-player-audio.png).
+
+## 1. What the Player opens
+
+| File | Inside | Notes |
+|---|---|---|
+| `.wav` | PCM 8, 16, 24 or 32-bit, 32-bit float, WAVE_FORMAT_EXTENSIBLE | any sample rate and channel count |
+| `.mp3` | MPEG-1 or MPEG-2 layer III | decoded by `nanomp3` (a Rust port of minimp3) |
+| `.avi` | Motion JPEG video, with PCM or MP3 sound (or no sound) | RIFF and OpenDML (large) AVI |
+
+Everything is converted to 48 kHz 16-bit stereo for the sound card. The
+Player picks a file by its extension, so a renamed file of the wrong type is
+refused with a message in the Player window.
+
+H.264, HEVC, VP9, AV1, AAC, FLAC, Ogg and MP4/MKV containers are not supported
+yet. Convert them first (step 2).
+
+## 2. Make a file the Player can play
+
+On any computer with ffmpeg:
+
+    # Video: Motion JPEG in AVI, with MP3 sound
+    ffmpeg -i input.mp4 -c:v mjpeg -q:v 4 -vf scale=640:-2 -c:a libmp3lame -b:a 192k clip.avi
+
+    # Video with PCM sound (larger file, simplest to decode)
+    ffmpeg -i input.mp4 -c:v mjpeg -q:v 4 -vf scale=640:-2 -c:a pcm_s16le clip.avi
+
+    # Sound only
+    ffmpeg -i song.flac -c:a libmp3lame -b:a 192k song.mp3
+    ffmpeg -i song.flac -c:a pcm_s16le song.wav
+
+Tips:
+- Keep video at 640 pixels wide or less. Pictures are decoded and scaled on
+  the CPU; large frames mean more skipped pictures (sound is never skipped).
+- `-q:v` runs from 2 (best, largest) to 31 (smallest). 3 to 5 is a good range.
+- The file is read into memory before it plays, so very long videos need a lot
+  of RAM. Short clips (a few minutes at 640 pixels) are the comfortable case.
+
+Test files, the same kind the automated test uses:
+
+    ffmpeg -f lavfi -i testsrc=size=320x240:rate=25:duration=4 \
+           -f lavfi -i sine=frequency=880:duration=4 \
+           -c:v mjpeg -q:v 5 -c:a pcm_s16le test.avi
+    ffmpeg -f lavfi -i sine=frequency=440:duration=5 -c:a libmp3lame test.mp3
+
+## 3. Put the file on the machine
+
+The simplest way is a USB stick or a second disk:
+
+1. Format the stick as FAT32, exFAT or ext4 on any computer and copy the files
+   onto it. (NTFS, ISO 9660 and APFS work too, but read-only.)
+2. Plug it in. AuroraOS mounts it at `/media/<label>` (for example a stick
+   named `MEDIA` appears as `/media/media`), including when it is plugged in
+   while the system runs. It also appears under Devices in the Files sidebar.
+3. Ordinary users can use a disk under `/media` once the admin has allowed it
+   (`grant <volume> everyone`); the admin can always use it.
+
+You can also copy a file into your home folder in Terminal (`dup` is the
+Aura Shell's copy call; `cp` works too):
+
+    dup /media/media/clip.avi ~/clip.avi
+
+In QEMU, attach a FAT32 image as a USB stick, or use the test's own disk:
+
+    mkfs.fat -C -n MEDIA media.img 65536 && mcopy -i media.img clip.avi ::
+
+## 4. Open it
+
+Either:
+- In Files, open the disk under Devices, click the file to select it, then
+  click it again (or double-click) to open it; or
+- In Terminal, type `open /media/media/clip.avi`.
+
+The Player window opens and starts playing straight away.
+
+## 5. Controls
+
+| Action | How |
+|---|---|
+| Pause / play | the round button under the picture, or Space or Enter while the Player is focused |
+| Play again after it finished | the same button, or Space; it starts from the beginning |
+| Close (stops playback) | Esc, or the window's close button |
+| Move, resize, minimise | like any window: drag the header, drag an edge or corner, the header buttons |
+
+The bar under the picture shows the position and the length. Clicking it does
+not seek yet.
+
+## 6. What the Player shows
+
+- Left, under the picture: the video format (size, frame rate, codec) and the
+  sound format. For a sound-only file, the format and the output device
+  (for example "HD Audio, speaker").
+- Right: a status badge.
+  - Video: "In sync · N dropped". Sound is the master clock: the Player reads
+    how many samples the sound card has played and shows the newest picture
+    whose time has come. N counts pictures skipped to stay in step.
+  - Sound only: "Playing" or "Paused", with a level meter in the stage.
+  - At the end: "Finished".
+- With no sound card, the 100 Hz system timer is the clock, and video still
+  plays in time, without sound.
+
+The serial log records each step (`player: open ...`, `player: play`,
+`player: pause`, `player: closed ...`), and when a video ends, the largest
+picture-to-sound gap and the number of pictures shown and skipped.
+
+## 7. Troubleshooting
+
+| You see | Why / what to do |
+|---|---|
+| "not supported: ..." in the Player window | The codec or container is not one of those in step 1. Convert it with ffmpeg. |
+| Video plays, no sound | No HD Audio controller was found (check `devices`), or the file has no audio track. |
+| Many dropped pictures | The picture is too large for the CPU (common under QEMU without KVM). Scale it down to 640 or 320 pixels wide. |
+| File not visible under /media | The disk's file system is not recognised, or the admin has not granted access; run `drives` to list every disk and `volumes` to see what is mounted. |
+
+## 8. Limits
+
+- One stream at a time, output only, 48 kHz 16-bit. No mixing, no volume
+  control yet, no USB audio, no seeking.
+- Motion JPEG is the only video codec.
+- Tested in QEMU (`intel-hda` + `hda-duplex`), where the recorded output
+  matched the decoder at 124 dB SNR; not yet on a physical PC.

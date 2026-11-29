@@ -35,6 +35,25 @@ pub const SYS_CALL: u64 = 0x68;
 /// Index of the CPU the caller is running on.
 pub const SYS_CPU: u64 = 0x69;
 
+// Driver system calls: only for a process the kernel started as the user-mode
+// driver of one PCI device (see `udrv`). Anyone else gets u64::MAX.
+/// dev(buf, cap): the granted device's ids and BARs. Served by the kernel task.
+pub const SYS_DEV: u64 = 0x80;
+/// cfg(offset, value): read (value = u64::MAX) or write one 32-bit config register; BARs are read-only.
+pub const SYS_CFG: u64 = 0x81;
+/// map(bar) -> address of that memory BAR in the caller (uncached). Served by the kernel task.
+pub const SYS_MAP: u64 = 0x82;
+/// dma(pages) -> address of zeroed, physically contiguous memory. Served by the kernel task.
+pub const SYS_DMA: u64 = 0x83;
+/// phys(address) -> physical address of the caller's DMA or screen memory (for the device).
+pub const SYS_PHYS: u64 = 0x84;
+/// screen(op, buf): 0 maps the screen buffer and writes its size (served by the kernel task),
+/// 1 takes the area drawn since the last call, 2 reports the screen shown.
+pub const SYS_SCREEN: u64 = 0x85;
+pub const DEV_BASE: u64 = USER_BASE + 0x20_0000_0000;
+pub const DMA_BASE: u64 = USER_BASE + 0x30_0000_0000;
+pub const SCREEN_BASE: u64 = USER_BASE + 0x38_0000_0000;
+
 const MAX: usize = 32;
 const NONE: u8 = 0xFF;
 const KSTACK: usize = 64 * 1024;
@@ -53,7 +72,7 @@ pub struct Frame {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum State { Ready, Sleeping(u64), Input, Call, Dead }
+enum State { Ready, Sleeping(u64), Input, Call, Driver, Dead }
 
 struct Task {
     pid: u32, uid: u32, name: [u8; 16], user: [u8; 16],
@@ -304,12 +323,35 @@ extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
         }
         SYS_READ | SYS_CALL => {
             let t = s.tasks[cur].as_mut().unwrap();
-            if t.pid == 0 { f.rax = u64::MAX; return rsp; }
+            // Drivers get no console and no file system: only their device.
+            if t.pid == 0 || crate::udrv::granted(t.pid) { f.rax = u64::MAX; return rsp; }
             t.req = (f.rdi, f.rsi, f.rdx, f.r10);
             t.taken = false;
             t.state = if f.rax == SYS_READ { State::Input } else { State::Call };
             f.rax = 0;
             switch(&mut s, cpu, rsp)
+        }
+        SYS_DEV | SYS_MAP | SYS_DMA | SYS_SCREEN if !(f.rax == SYS_SCREEN && f.rdi != 0) => {
+            // Setup work allocates, so the kernel task does it (it owns the heap).
+            let t = s.tasks[cur].as_mut().unwrap();
+            if t.pid == 0 || !crate::udrv::granted(t.pid) { f.rax = u64::MAX; return rsp; }
+            t.req = (f.rax, f.rdi, f.rsi, f.rdx);
+            t.taken = false;
+            t.state = State::Driver;
+            f.rax = 0;
+            switch(&mut s, cpu, rsp)
+        }
+        SYS_CFG | SYS_PHYS | SYS_SCREEN => {
+            let t = s.tasks[cur].as_ref().unwrap();
+            f.rax = match f.rax {
+                SYS_CFG => crate::udrv::cfg(t.pid, f.rdi, f.rsi),
+                SYS_SCREEN => crate::udrv::screen(t.pid, f.rdi),
+                _ => if crate::udrv::granted(t.pid) {
+                    let va = f.rdi;
+                    if va >= DMA_BASE && va < USER_BASE + 0x40_0000_0000 { t.space.as_ref().and_then(|sp| sp.translate(va)).unwrap_or(0) } else { 0 }
+                } else { u64::MAX },
+            };
+            rsp
         }
         SYS_END => {
             let t = s.tasks[cur].as_mut().unwrap();
@@ -423,7 +465,49 @@ fn load(elf: &[u8], sp: &mut Space) -> Result<u64, &'static str> {
 }
 
 /// Creates a user process from an ELF image.
-pub fn spawn(name: &str, elf: &[u8], uid: u32, user: &str) -> Result<u32, String> {
+pub fn spawn(name: &str, elf: &[u8], uid: u32, user: &str) -> Result<u32, String> { spawn_as(name, elf, uid, user, false) }
+
+/// Like `spawn`, but the process waits until `release` (so the kernel can
+/// grant it a device before its first instruction).
+pub fn spawn_held(name: &str, elf: &[u8], uid: u32, user: &str) -> Result<u32, String> { spawn_as(name, elf, uid, user, true) }
+
+pub fn release(pid: u32) {
+    without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, pid) { if t.state == State::Sleeping(u64::MAX) { t.state = State::Ready; } } })
+}
+
+/// A setup request from a user-mode driver: (syscall, three arguments).
+pub struct DrvReq { pub pid: u32, pub op: u64, pub a: u64, pub b: u64, pub c: u64 }
+
+pub fn take_driver() -> Vec<DrvReq> {
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        let mut v = Vec::new();
+        for t in s.tasks.iter_mut().flatten() {
+            if t.state != State::Driver || t.taken || t.on != NONE { continue; }
+            t.taken = true;
+            v.push(DrvReq { pid: t.pid, op: t.req.0, a: t.req.1, b: t.req.2, c: t.req.3 });
+        }
+        v
+    })
+}
+
+/// Answers a driver request: `f` works on the driver's address space and
+/// returns rax plus optional bytes to copy to a user buffer.
+pub fn answer(pid: u32, f: impl FnOnce(&mut Space) -> (u64, Option<(u64, Vec<u8>)>)) {
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        let Some(t) = find(&mut s, pid) else { return };
+        if t.state != State::Driver { return; }
+        let Some(sp) = t.space.as_mut() else { return };
+        let (ret, out) = f(sp);
+        match out {
+            Some((ptr, data)) => complete(t, ptr, data.len() as u64, &data, ret),
+            None => complete(t, 0, 0, &[], ret),
+        }
+    })
+}
+
+fn spawn_as(name: &str, elf: &[u8], uid: u32, user: &str, held: bool) -> Result<u32, String> {
     let mut sp = Space::new();
     let entry = load(elf, &mut sp).map_err(String::from)?;
     for i in 1..=USTACK_PAGES { sp.map_user(STACK_TOP - i * 4096, true, false); }
@@ -449,6 +533,7 @@ pub fn spawn(name: &str, elf: &[u8], uid: u32, user: &str) -> Result<u32, String
         let pid = s.next_pid;
         s.next_pid += 1;
         let mut t = blank(pid, uid, name, user);
+        if held { t.state = State::Sleeping(u64::MAX); }
         t.rsp = fp; t.cr3 = root; t.kstack_top = top; t.kstack = Some(kstack); t.space = Some(sp);
         s.tasks[slot] = Some(t);
         Ok(pid)
@@ -461,7 +546,7 @@ fn find(s: &mut Sched, pid: u32) -> Option<&mut Task> { s.tasks.iter_mut().flatt
 fn complete(t: &mut Task, ptr: u64, cap: u64, data: &[u8], ret: u64) {
     if let Some(sp) = &t.space {
         for (i, &b) in data.iter().take(cap as usize).enumerate() {
-            match sp.translate(ptr + i as u64) { Some(a) => unsafe { *(a as *mut u8) = b }, None => break }
+            match sp.translate_w(ptr + i as u64) { Some(a) => unsafe { *(a as *mut u8) = b }, None => break }
         }
     }
     unsafe { (*(t.rsp as *mut Frame)).rax = ret; }
@@ -550,6 +635,8 @@ pub fn collect() -> Vec<(u32, String)> {
         }
     });
     for t in dead {
+        // A driver's device must stop DMA before its memory goes back to the heap.
+        crate::udrv::ended(t.pid);
         let ms = (now - t.started) * 10;
         let name = text(&t.name);
         let l = if t.fault.0 != 0 {
@@ -574,7 +661,7 @@ pub fn list() -> Vec<String> {
         for t in s.tasks.iter().flatten() {
             if t.idle { continue; }
             let st = match t.state { State::Ready if t.on != NONE => "running", State::Ready => "ready", State::Sleeping(_) => "sleeping",
-                State::Input => "input", State::Call => "in call", State::Dead => "ending" };
+                State::Input => "input", State::Call => "in call", State::Driver => "setup", State::Dead => "ending" };
             let pages = t.space.as_ref().map(|p| p.pages()).unwrap_or(0);
             let cpu = if t.on != NONE { t.on } else { t.last };
             let cpu = if cpu == NONE { String::from("-") } else { format!("{}", cpu) };

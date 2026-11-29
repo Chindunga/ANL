@@ -797,7 +797,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 for x in l { out.push(format!("  {:<12}{}", x.name, human(self.fs.stat(&c, &format!("/bin/{}", x.name)).map(|s| s.size).unwrap_or(0)))); }
             }
             NET if a.first() == Some(&"serve") && !self.me.admin => out.push(err(name, "only the admin can open a server port")),
-            DEVICES | DRIVES | USB | NET | CPU => out.extend(self.host.hardware(id, a)),
+            DEVICES | DRIVERS | DRIVES | USB | NET | CPU => out.extend(self.host.hardware(id, a)),
             POWER => match a.first().copied() {
                 None | Some("off") => {
                     let _ = self.fs.sync();

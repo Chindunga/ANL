@@ -78,3 +78,11 @@ Type stays Inter (17 px section heads, 76 px hero clock) and JetBrains Mono.
   then "Finished". Space or Enter toggles, Esc closes.
 - While playing, only the stage and, once a second, the controls are redrawn,
   so the rest of the desktop does not repaint.
+
+## 1.0 display path
+- The desktop looks the same whichever way it reaches the screen: drawn
+  straight into the firmware framebuffer, or drawn into a RAM screen buffer
+  that the user-mode `virtio-gpu` driver shows. Only changed rectangles are
+  sent to the device, so the redraw rules above (damage only, the Player's
+  stage only while playing) also keep the virtio traffic small.
+- A user guide for the Player is in [PLAYER.md](PLAYER.md).

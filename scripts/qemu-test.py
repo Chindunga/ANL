@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless AuroraOS test: nine boots against a fresh AuraFS disk image on a
+"""Headless AuroraOS test: ten boots against a fresh AuraFS disk image on a
 q35 machine (SATA root disk, NVMe, xHCI USB keyboard/mouse/flash drive, e1000).
 Drives input through the QEMU monitor (QEMU routes it to the USB HID devices),
 waits on the kernel's serial trace, and captures screendumps into target/shots/."""
@@ -534,6 +534,80 @@ def boot9():
     print(f"host: audio out matches decoded track, SNR {snr:.1f} dB over 3 s")
     if snr < 40: failures.append(f"audio: card output SNR {snr:.1f} dB")
 
+# ---------------- boot 10: install media + virtio-gpu shown by the user-mode driver
+INSTALL, ROOT10 = "target/aurora-install.img", "target/b10-root.img"
+
+def lit(path):
+    """Share of pixels in a screendump that are not near-black."""
+    from PIL import Image
+    im = Image.open(path).convert("L").resize((160, 100))
+    px = im.get_flattened_data() if hasattr(im, "get_flattened_data") else im.getdata()
+    return sum(1 for v in px if v > 24) / (160 * 100)
+
+def check_lit(name, least=0.2):
+    f = f"target/shots/{name}.ppm"
+    for _ in range(20):
+        if os.path.exists(f) and os.path.getsize(f) > 1000: break
+        time.sleep(0.3)
+    try: v = lit(f)
+    except Exception as e: failures.append(f"{name}: unreadable screendump ({e})"); return
+    print(f"host: {name}: {v:.0%} of the screen lit")
+    if v < least: failures.append(f"{name}: screen is dark ({v:.0%} lit); the display driver showed nothing")
+
+def boot10():
+    if os.path.exists(ROOT10): os.remove(ROOT10)
+    q = Qemu("boot10", BOOT="media", VGA="virtio", DISK=ROOT10)
+    wait_for(r"UEFI GOP 1280x800 Blt only \(no framebuffer\)")
+    wait_for(r"drivers: installation media /media/aurora-boot/aurora/drivers: 1 driver\(s\) listed, 2 file\(s\) installed into /system/drivers")
+    m = wait_for(r"drivers: started virtio-gpu for (\S+) Virtio GPU[^\n]* as pid (\d+) \(ring 3")
+    wait_for(r"virtio-gpu: scanout 0 shows resource 1 \(1280x800 B8G8R8X8\) backed by the kernel screen buffer")
+    wait_for("First frame presented")
+    pid = m.group(2) if m else "0"
+    q.home(); time.sleep(1.0); q.shot("36-virtio-signin"); check_lit("36-virtio-signin")
+    signin(q, "1111")   # fresh root disk: default PIN, whatever boot 6 changed
+    n = q.mark(); q.click(300, 300); wait_for(r"wm: focus Terminal", n)
+    q.run("wipe")
+    q.run("become admin 0000", r"admin")
+    q.run("drivers", r"virtio-gpu\s+\S+\s+" + pid + r"\s+running")
+    q.run("tasks", r"driver\s+\S+[^\n]*virtio-gpu")
+    time.sleep(1.0); q.shot("37-virtio-drivers"); check_lit("37-virtio-drivers")
+    # A driver that ends is started again; the screen comes back.
+    n = q.mark(); q.run(f"end {pid}", r"ended pid " + pid)
+    m2 = wait_for(r"drivers: virtio-gpu \(pid " + pid + r"\) ended; restarted as pid (\d+) \(restart 1 of 3\)", n, 30)
+    wait_for(r"virtio-gpu: scanout 0 shows resource 1", n, 30)
+    if m2: q.run("drivers", r"virtio-gpu\s+\S+\s+" + m2.group(1) + r"\s+running\s+1")
+    time.sleep(1.0); q.shot("38-virtio-restarted"); check_lit("38-virtio-restarted")
+    # Sleep and wake: the driver sets the device up again.
+    n = q.mark(); q.type("power sleep 6")
+    wait_for(r"power: resumed from S3", n, 90)
+    wait_for(r"resume: screen buffer kept; display driver asked to set its device up again", n, 30)
+    wait_for(r"virtio-gpu: set up again after wake: scanout 0 shows resource 1", n, 30)
+    time.sleep(2.0); q.shot("39-virtio-after-sleep"); check_lit("39-virtio-after-sleep")
+    if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("[fail] in boot10 serial log")
+    q.quit()
+    # Second boot from the same media: the installed drivers are current.
+    q = Qemu("boot10b", BOOT="media", VGA="virtio", DISK=ROOT10)
+    wait_for(r"drivers: installation media /media/aurora-boot/aurora/drivers: 1 driver\(s\) listed, 0 file\(s\) installed into /system/drivers, 2 already up to date")
+    wait_for(r"virtio-gpu: scanout 0 shows resource 1")
+    q.quit()
+    # Altered driver on the media: refused, nothing runs.
+    bad = "target/b10-bad.img"
+    import shutil; shutil.copy(INSTALL, bad)
+    body = bytearray(open("target/signed/virtio-gpu", "rb").read()); body[len(body) // 2] ^= 0x01
+    open("target/b10-virtio-gpu", "wb").write(body)
+    subprocess.run(["mcopy", "-o", "-i", bad + "@@1M", "target/b10-virtio-gpu", "::/aurora/drivers/virtio-gpu"], env=dict(os.environ, MTOOLS_SKIP_CHECK="1"), check=True)
+    q = Qemu("boot10c", BOOT="media", BOOTIMG=bad, VGA="virtio", DISK=ROOT10)
+    wait_for(r"\[deny\] exec virtio-gpu: signature invalid")
+    wait_for(r"\[fail\] drivers: virtio-gpu: virtio-gpu: signature invalid")
+    wait_for("First frame presented")
+    time.sleep(1)
+    if re.search(r"virtio-gpu: scanout 0", log()): failures.append("altered driver ran")
+    q.quit()
+    os.remove(bad)
+
+if os.environ.get("ONLY") == "boot10":
+    boot10(); print("FAILURES:", failures) if failures else print("BOOT10 PASSED"); sys.exit(1 if failures else 0)
+
 if os.environ.get("ONLY") == "boot9":
     for f in (DISK, NVME, USB):
         if os.path.exists(f): os.remove(f)
@@ -735,6 +809,7 @@ boot6()
 boot7()
 boot8()
 boot9()
+boot10()
 
 
 # ---------------- host side: read the image with the aurafs tool

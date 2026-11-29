@@ -18,7 +18,14 @@ system runs. See [File system layer (1.0 preview)](#file-system-layer-10-preview
 
 1.0 also adds sound and video: an Intel HD Audio driver in the kernel, WAV,
 MP3 and AVI (Motion JPEG) decoding, and a Player app that keeps pictures in
-step with the sound card's own clock. See [Audio and video](#audio-and-video).
+step with the sound card's own clock. See [Audio and video](#audio-and-video)
+and the tutorial [Playing media files in the Player](docs/PLAYER.md).
+
+1.0 also starts moving drivers out of the kernel: `virtio-gpu`, a display
+driver for the virtio GPU of QEMU/KVM and most cloud VMs, runs as a signed
+ring-3 program. Drivers are not bundled with the kernel; they ship on the
+installation media (`target/aurora-install.img`) and are installed into
+`/system/drivers` at boot. See [User-mode drivers](#user-mode-drivers).
 
 0.9 "Lumen" adds a sign-in screen (blurred wallpaper, clock, account avatars,
 PIN pill, Sleep / Restart / Shut Down), Super+L and a 5-minute idle lock, a
@@ -36,7 +43,10 @@ in smoltcp (TCP/IP and a small HTTP server for `/public`) and miniz_oxide +
 crc32fast for gzip. See [Security](#security).
 
 Verified on 2026-11-29 with rustc nightly 1.100, QEMU 10.2.1 and OVMF:
-`./scripts/qemu-test.sh` passes (nine boots; the ninth plays a video and an MP3
+`./scripts/qemu-test.sh` passes (ten boots; the tenth boots from the
+installation media with a virtio GPU and no VGA card, so everything on screen
+is shown by the user-mode `virtio-gpu` driver, which is also ended, restarted,
+taken through sleep and wake, and refused when altered; the ninth plays a video and an MP3
 through HD Audio and compares what the emulated sound card output with the
 decoder's samples; the eighth reads and writes ext4, reads NTFS, writes exFAT
 over USB, moves a folder from ext4 to the stick, and hot-plugs a USB stick
@@ -99,7 +109,10 @@ that sign-in.
 | Path | What |
 |---|---|
 | `kernel/` | UEFI entry, own page tables, GDT/TSS with ring 3 segments, IDT, PIC + PIT (100 Hz), scheduler and syscalls (`proc.rs`), ELF loader, ACPI, PCI, drivers (`drivers/`: AHCI, NVMe, xHCI, EHCI, UHCI, e1000, HD Audio; ATA PIO fallback), media playback (`player.rs`), smoltcp glue and HTTP server (`drivers/stack.rs`), PS/2 input, CMOS RTC, COM1, event loop |
-| `userland/` | `aurora_rt` runtime and the user programs installed in `/bin` (`hello`, `primes`, `ticker`, `spin`, `crash`) |
+| `userland/` | `aurora_rt` runtime (with `drv`, the user-mode driver interface) and the user programs installed in `/bin` (`hello`, `primes`, `ticker`, `spin`, `crash`) |
+| `userland/src/bin/virtio-gpu.rs`, `userland/drivers/` | The user-mode virtio-gpu display driver and `drivers.conf`, both shipped on the installation media |
+| `kernel/src/udrv.rs` | User-mode driver host: installing from the media, device grants, the driver system calls, restarts |
+| `scripts/make-media.sh` | Builds the installation media: GPT + EFI System Partition with the kernel and the drivers |
 | `aurafs/` | AuraFS: `no_std` extent-based file system with ownership "spheres" (Private / Public / System), CRC-checked metadata, write-ahead journal and `check` (fsck). See `docs/AURAFS.md` |
 | `vfs/` | File system layer: one tree over AuraFS and the disks under `/media`, per-disk access rules, MBR/GPT partition scanning, file system detection, and drivers for FAT12/16/32 with long names, exFAT, ext2/3/4, NTFS, ISO 9660 and APFS (`vfs/src/`) |
 | `media/` | `aurora-media`: `no_std` WAV, MP3 and AVI/MJPEG decoding, 48 kHz stereo conversion, and the A/V sync clock |
@@ -110,7 +123,7 @@ that sign-in.
 | `crypto/` | `aurora-crypto`: CSPRNG, AEAD, Argon2id/HKDF, sealed boxes, program signatures (thin wrappers over the crates above) |
 | `tools/aurafs-tool/` | `aurafs` host CLI: `mkfs`, `ls`, `cat`, `get`, `raw` (stored bytes, ciphertext for encrypted files), `tree`, `df` on disk images |
 | `tools/sign/` | `aurora-sign`: signs the user programs with the build key |
-| `docs/` | `DESIGN.md` (Aurora design language), `AURAFS.md` (on-disk format), `screenshots/` (real QEMU captures) |
+| `docs/` | `DESIGN.md` (Aurora design language), `AURAFS.md` (on-disk format), `PLAYER.md` (Player tutorial), `DRIVERS.md` (user-mode drivers and the installation media), `screenshots/` (real QEMU captures) |
 
 ## Setup
     curl -sSf https://sh.rustup.rs | sh -s -- -y
@@ -122,12 +135,14 @@ that sign-in.
     cargo test -p aurafs -p aush -p udsp       # file system, shell and isolation tests
     cargo run --release -p aurora-preview      # host render
     ./scripts/run.sh                           # boot in a QEMU window
-    ./scripts/qemu-test.sh                     # headless five-boot test with mouse + keyboard + screenshots
+    ./scripts/qemu-test.sh                     # headless ten-boot test with mouse + keyboard + screenshots
+    BOOT=media VGA=virtio ./scripts/run.sh     # boot the installation media on a virtio GPU
     cargo run -p aurafs-tool -- ls target/aurora-disk.img /home/alice
 
 `run.sh` builds and signs the user programs, then creates `target/aurora-disk.img`
 (32 MiB SATA root), `target/nvme.img` (64 MiB) and `target/usb-stick.img`
-(16 MiB FAT) once. QEMU forwards host port 8081 to guest port 80, so after
+(16 MiB FAT) once, and rebuilds the installation media
+`target/aurora-install.img` every time. QEMU forwards host port 8081 to guest port 80, so after
 `become admin 0000` and `net serve`, `curl http://127.0.0.1:8081/welcome.txt`
 on the host reads the guest's Public folder. Set `NETDUMP=file.pcap` to
 capture the guest's network traffic.
@@ -135,7 +150,7 @@ capture the guest's network traffic.
 On first boot the kernel formats the root image as AuraFS and seeds the tree;
 later boots mount it, so files you write in Terminal survive restarts. Delete
 the image to start fresh. Screenshots from the test are in `docs/screenshots/`
-(qemu-01 to qemu-21; 19 to 21 show the security checks).
+(qemu-01 to qemu-39; 19 to 21 show the security checks, 34 and 35 the Player, 36 to 39 the user-mode virtio-gpu driver).
 
 Accounts: `alice` (PIN 1111), `bob` (2222) and `admin` (0000, the only
 administrator). The desktop opens as alice with her files locked: type
@@ -230,6 +245,7 @@ held in a sorted table and resolved by binary search; dispatch is a single
 | `0x76` | `check` | `fsck` | - | verify the volume and its journal, and every disk under /media you may use |
 | `0x77` | `eject` | `umount` | `<volume>` | sync and detach a disk under /media |
 | `0x78` | `grant` | - | `<volume> everyone\|admin\|<user>` | admin only: who may use a disk under /media (remembered per disk) |
+| `0x79` | `drivers` | `lsmod` | - | user-mode drivers: device, pid, state, restarts, and where they were installed from |
 | `0x80` | `pack` | `gzip` | `<file>` | gzip-compress a file to `<file>.gz` |
 | `0x81` | `unpack` | `gunzip` | `<file.gz> [to]` | expand a gzip file (CRC-32 and size checked) |
 | `0x82` | `sum` | `sha256sum` | `<file>` | SHA-256 digest of a file |
@@ -256,6 +272,10 @@ held in a sorted table and resolved by binary search; dispatch is a single
 | `0x64` | pid | returns the caller's pid |
 | `0x65` | yield | give up the rest of the time slice |
 | `0x66` | sleep | milliseconds |
+| `0x67` | read | buffer, capacity: wait for a console line |
+| `0x68` | call | request, reply: run one Aura call (the shell uses this) |
+| `0x69` | cpu | returns the CPU the caller runs on |
+| `0x80`-`0x85` | dev, cfg, map, dma, phys, screen | user-mode drivers only; see [docs/DRIVERS.md](docs/DRIVERS.md) |
 
 ## Hardware support
 Drivers are bound by PCI class at boot. "Verified" means exercised by
@@ -277,7 +297,7 @@ Drivers are bound by PCI class at boot. "Verified" means exercised by
 | Network | Intel e1000 (82540EM) driver, with smoltcp 0.12 on top: DHCP, ARP, ICMP echo, UDP, DNS (A records), TCP client (HTTP GET) and a TCP server (HTTP/1.0, 6 connections, `/public` only) | verified (`net ping`, `net dns example.com`, `net udp` to a host echo server, `net get` from a host web server; the host fetched files, a folder listing and 4 parallel requests from `net serve`, and `..` escapes were refused with 403) |
 | PS/2 | keyboard and mouse | verified |
 | Audio | Intel HD Audio: CORB/RIRB codec verbs, codec walk (output pin, DAC, optional mixer, amps, EAPD), 48 kHz 16-bit stereo output stream with a 512 KiB cyclic DMA ring, LPIB position as the playback clock | verified in QEMU (`intel-hda` + `hda-duplex`): the card's output, recorded by QEMU's wav backend, matches the decoded track at 124 dB SNR |
-| Graphics | any GPU through the UEFI framebuffer | no native GPU driver |
+| Graphics | any GPU through the UEFI framebuffer; virtio GPU (virtio 1.0, 2D scanout) through the user-mode `virtio-gpu` driver when the firmware gives no framebuffer | framebuffer verified; virtio-gpu verified in QEMU (`-vga none -device virtio-gpu-pci`), including restart and sleep/wake; no native Intel/AMD/NVIDIA driver |
 | CPU | CPUID, ACPI MADT, local APIC timer, AP start-up (INIT/SIPI) | verified with 2 CPUs: cpu0 runs the kernel and desktop, user programs run on cpu1+ |
 
 Not supported yet: OHCI USB controllers, EHCI split transactions (low/full
@@ -285,7 +305,7 @@ speed devices behind a USB 2 hub on EHCI; QEMU and most PCs route those to a
 UHCI/xHCI companion instead), USB isochronous transfers, hibernation (S4),
 Wi-Fi, other network cards (Realtek, virtio), IPv6, TLS/HTTPS,
 sockets for user programs (networking is a kernel service reached through
-shell commands), audio input, native GPU drivers, and
+shell commands), audio input, native GPU drivers (beyond 2D virtio-gpu), and
 interrupt-driven I/O (drivers are polled).
 
 ## File system layer (1.0 preview)
@@ -403,6 +423,8 @@ Limits, plainly:
 - Under QEMU without KVM, about 70 to 75 of the clip's 100 pictures are shown
   (the rest are skipped to keep sync); each picture is decoded and scaled on
   the CPU in emulation. Sound is never skipped.
+- Step-by-step use (making files with ffmpeg, putting them on a stick,
+  controls, the sync badge): [docs/PLAYER.md](docs/PLAYER.md).
 - Video is Motion JPEG only. H.264, HEVC, VP9 and AV1 need far larger decoders
   (and ideally the GPU's video engine, which needs a native GPU driver); none
   is included yet. No seeking yet (the bar shows position).
@@ -413,6 +435,29 @@ Limits, plainly:
 - Only one stream, output only, 48 kHz 16-bit. No mixing of several sounds,
   no volume control yet, no USB audio, and only the HD Audio controller
   family (most PCs since 2004) is supported.
+
+## User-mode drivers
+Drivers are moving out of the kernel into signed ring-3 programs, and out of
+the kernel image onto the installation media. The first is `virtio-gpu`.
+
+- `scripts/make-media.sh` builds `target/aurora-install.img`: a GPT disk with
+  an EFI System Partition (`AURORA-BOOT`) holding `EFI/BOOT/BOOTX64.EFI`,
+  `aurora/drivers/drivers.conf`, the signed drivers and a SHA-256 manifest.
+- At boot the kernel finds `aurora/drivers` on any mounted disk, copies new or
+  changed files into `/system/drivers` (System sphere), checks each driver's
+  Ed25519 signature, and starts it as user `driver` with only its PCI device
+  granted: its own config registers (BARs locked), its own BARs, up to 16 MiB
+  of DMA memory, and for display drivers the kernel's screen buffer.
+- A driver that ends is restarted (three times at most); bus mastering is
+  turned off before its memory is freed. `drivers` lists them.
+- `virtio-gpu` creates a 2D resource backed by the screen buffer, sets it as
+  scanout 0, and sends only the changed rectangles. It is used when the
+  firmware has no framebuffer (OVMF on a virtio GPU is "Blt only").
+
+Limits: only the display driver is in user mode so far (storage, USB,
+network and audio are still in the kernel); polled, no interrupts; 2D only, no
+3D/virgl, no hardware cursor; no IOMMU, so the device itself is not confined.
+Details and the test: [docs/DRIVERS.md](docs/DRIVERS.md).
 
 ## Isolation model
 - Every node has an owner and a sphere. Private nodes are readable only by
