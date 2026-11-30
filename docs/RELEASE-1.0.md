@@ -14,6 +14,26 @@ of a physical boot or as approval to tag a stable 1.0 release.
 | Supported 1.0 scope | Defined below as a candidate only. The preview suite is a regression gate, not release approval or evidence for unsupported configurations. |
 | Physical hardware and independent verification | Open. Boot independent x86-64 UEFI systems and capture firmware, CPU, storage, USB and display evidence. GPU busy counters need a verified hardware provider. Obtain independent security review. |
 
+## AuraFS v4 snapshot and reflink milestone
+
+The full preview regression gate passed on 2026-11-30 for
+[the AuraFS v4 code revision](https://github.com/storm-trooper21/auroraos/commit/45421b24dc363c31bf27b83f304c8a8bf567ca29).
+The run used a clean checkout with offline Rust dependencies and no host
+network access.
+
+- **Host:** 121 workspace tests passed, including 27 AuraFS tests, plus two
+  PE loader tests. Offline recovery preserved the original disk image, and
+  signed update verification rejected a modified payload.
+- **QEMU:** The kernel mounted a v4 root volume and recorded a live write.
+  Offline checks then confirmed that the snapshot and reflink retained their
+  data and that snapshot reclamation left the clone readable. The security
+  smoke, authenticated enrollment and setup-code reset, and OVMF Secure Boot
+  checks also passed.
+- **Release limits:** v4 remains opt-in, and the default installer still
+  creates v3 volumes. In-place migration, encrypted reflinks, snapshot
+  restore, and physical boot and power-loss durability are not verified or
+  delivered by this gate.
+
 ## Copy-on-write and signed update milestone
 
 - **AuraFS:** Host tests replace a file larger than the journal, interrupt
