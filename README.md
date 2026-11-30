@@ -22,8 +22,11 @@ Player synchronizes AVI and MP4 with supported sound tracks to the sound
 card's clock. See [Audio and video](#audio-and-video)
 and the tutorial [Playing media files in the Player](docs/PLAYER.md).
 
-Task Manager shows live previews of open and minimized windows, worker CPU
-history, kernel heap usage, and scheduler processes you can inspect or end.
+Task Manager shows live previews of open and minimized windows, scheduler
+processes you can inspect or end, and 60 seconds of CPU, RAM, disk activity,
+and disk read/write throughput.
+GPU utilization requires driver-reported engine counters; current drivers do
+not supply them, so the GPU panel reports **Unavailable**.
 Open it with `Ctrl+Shift+Esc` or Find. See [Task Manager](docs/TASK-MANAGER.md)
 for controls, permissions, and the QEMU test.
 
@@ -99,20 +102,26 @@ selected `no_std` crates used with default features off:
 | [zune-jpeg](https://crates.io/crates/zune-jpeg), [zune-core](https://crates.io/crates/zune-core) | 0.4 / 0.4 | MIT OR Apache-2.0 OR Zlib | JPEG decoding for Motion JPEG video |
 
 `scripts/run.sh` starts QEMU with `-cpu max` (override with `CPU=`), which
-gives RDRAND, NX, SMEP, SMAP and UMIP under TCG. PINs saved by 0.6 (FNV-1a) or
+gives hardware randomness, NX, SMEP, SMAP and UMIP under TCG. PINs saved by 0.6 (FNV-1a) or
 0.7 (PBKDF2) are accepted once and upgraded to Argon2id with a new file key at
 that sign-in.
 
 ## Security
-| Area | What 0.8 does |
+**Development media only.** AuroraOS still provisions known demo credentials.
+Do not use this image for sensitive data or production systems. See
+[the security baseline and release gates](docs/SECURITY-BASELINE.md)
+and the [1.0 release checklist](docs/RELEASE-1.0.md).
+
+| Area | Current design |
 |---|---|
 | Files at rest | Each account has a random 256-bit file key. Every Private file is stored as XChaCha20-Poly1305 ciphertext (random 192-bit nonce per write), authenticated together with its inode number and owner so blocks cannot be swapped between files. Sharing a file to Public decrypts it; making it private again re-encrypts it. |
 | PINs | Argon2id v1.3 (19 MiB, 2 passes, 128-bit salt; about 1.4 s per sign-in under QEMU TCG, far less with KVM). HKDF-SHA256 splits the result into a PIN verifier and a key-encryption key that wraps the file key. 5 wrong PINs pause sign-in for 30 s. |
-| Locking | The desktop opens as alice with her files locked. `unlock <pin>` loads her key; `lock` erases every key from memory. Locked files cannot be read or written by anyone, the kernel included. |
+| Locking | The sign-in screen gates the desktop. `unlock <pin>` loads the account key after a file lock; `lock` discards loaded file keys. |
 | Admin access | Each user's file key is also sealed (X25519 + XChaCha20-Poly1305) to the admin's public key, so the single admin can still open every home after signing in with the admin PIN, without knowing user PINs. |
 | Accounts file | `/etc/aura/users` belongs to a system owner and is never encrypted with a user key; it holds only verifiers and wrapped keys. |
-| Programs | `tools/sign` signs every program in `/bin` with an Ed25519 build key (`target/keys/`, created once from `/dev/urandom`). The kernel embeds the public key and refuses unsigned, altered or renamed programs before parsing the ELF. `trust` lists the signatures. |
-| Randomness | ChaCha20 DRBG with fast key erasure, reseeded from RDRAND (TSC jitter if absent) every 64 KiB or 256 requests. `random [n]` prints bytes from it. |
+| Programs | `tools/sign` signs programs with a local Ed25519 build key (`target/keys/`). On Unix it creates new keys with mode `0600` and rejects existing keys accessible to group or others. The kernel embeds the public key and checks program signatures before parsing the ELF. This does not authenticate the UEFI image. |
+| Randomness | ChaCha20 generator with fast key erasure, requiring successful CPU RNG samples (`RDSEED` or `RDRAND`) before PCI device or account initialization. Reseeds before exceeding 64 KiB or 256 generation steps and stops rather than falling back to timestamps or deterministic bytes. |
+| Identifier privacy | The e1000 driver uses a new locally administered MAC on each boot. Normal media omits interactive terminal input and output from serial tracing, and storage bring-up no longer logs disk or AuraFS serials. |
 | Kernel | EFER.NXE: heap, stacks, MMIO, the framebuffer and user data/stack pages are no-execute; user code pages are read-only. CR4.SMEP, SMAP and UMIP on every CPU (the kernel reaches user memory only through its identity map). |
 
 ## Layout
@@ -144,16 +153,20 @@ that sign-in.
 ## Run
     cargo test -p aurafs -p aush -p udsp       # file system, shell and isolation tests
     cargo run --release -p aurora-preview      # host render
+    bash scripts/build-media.sh                # build signed userland, UEFI kernel and installer
     ./scripts/run.sh                           # boot in a QEMU window
+    ONLY=accounts ./scripts/qemu-test.sh        # verify normal media with one administrator
+    ONLY=player ./scripts/qemu-test.sh          # verify video, audio and still pictures
+    ONLY=security-smoke ./scripts/qemu-test.sh  # normal boot, no entropy, and on-wire MAC rotation
     ./scripts/qemu-test.sh                     # headless ten-boot test with mouse + keyboard + screenshots
     BOOT=media VGA=virtio ./scripts/run.sh     # boot the installation media on a virtio GPU
-    cargo run -p aurafs-tool -- ls target/aurora-disk.img /home/alice
+    cargo run -p aurafs-tool -- ls target/aurora-disk.img /home
 
 `run.sh` builds and signs the user programs, then creates `target/aurora-disk.img`
 (32 MiB SATA root), `target/nvme.img` (64 MiB) and `target/usb-stick.img`
 (16 MiB FAT) once, and rebuilds the installation media
-`target/aurora-install.img` every time. QEMU forwards host port 8081 to guest port 80, so after
-`become admin 0000` and `net serve`, `curl http://127.0.0.1:8081/welcome.txt`
+`target/aurora-install.img` every time. QEMU forwards host loopback port 8081 to guest port 80, so after
+signing in as `admin` and running `net serve`, `curl http://127.0.0.1:8081/welcome.txt`
 on the host reads the guest's Public folder. Set `NETDUMP=file.pcap` to
 capture the guest's network traffic.
 
@@ -162,9 +175,15 @@ later boots mount it, so files you write in Terminal survive restarts. Delete
 the image to start fresh. Screenshots from the test are in `docs/screenshots/`
 (qemu-01 to qemu-39; 19 to 21 show the security checks, 34 and 35 the Player, 36 to 39 the user-mode virtio-gpu driver).
 
-Accounts: `alice` (PIN 1111), `bob` (2222) and `admin` (0000, the only
-administrator). The desktop opens as alice with her files locked: type
-`unlock 1111` in Terminal first. Switch with `become <user> <pin>`.
+Fresh normal installs start with one account, `admin`, and the initial
+password `admin`. Change it immediately in a private setting with
+`repin admin <new-password>`, then use `enrol <name> <password>` to add
+standard users with private homes. Passwords typed in these commands are
+visible while typing, but are not retained in the desktop command history
+or its command echo. Existing installations retain their accounts and keys;
+there is no automatic account removal or password reset. Diagnostic media
+still uses disposable demo fixtures. Never enter real credentials or data
+when running the serial-traced integration tests.
 
 ## Using the desktop
 - Mouse (PS/2 or USB): click to focus, drag a window by its header, drag its
@@ -313,10 +332,13 @@ Drivers are bound by PCI class at boot. "Verified" means exercised by
 Not supported yet: OHCI USB controllers, EHCI split transactions (low/full
 speed devices behind a USB 2 hub on EHCI; QEMU and most PCs route those to a
 UHCI/xHCI companion instead), USB isochronous transfers, hibernation (S4),
-Wi-Fi, other network cards (Realtek, virtio), IPv6, TLS/HTTPS,
+Wi-Fi or mobile broadband connectivity, other network cards (Realtek, virtio), IPv6, TLS/HTTPS,
 sockets for user programs (networking is a kernel service reached through
 shell commands), audio input, native GPU drivers (beyond 2D virtio-gpu), and
 interrupt-driven I/O (drivers are polled).
+
+PCI Wi-Fi candidates and USB CDC MBIM interfaces can be inventoried without
+attaching radio drivers. See [Wireless bring-up](docs/WIRELESS.md).
 
 ## File system layer (1.0 preview)
 Files, Find and the shell see one tree. AuraFS is the root `/`. Every other
@@ -491,6 +513,12 @@ Physical GPU support is separate from virtio-gpu. The first native bring-up
 target is Intel Haswell desktop `8086:0412`. Its signed, read-only display
 probe ships on a separate RAM-only image; it does not replace firmware
 scanout. See [Native GPU bring-up](docs/NATIVE-GPU.md) before testing a PC.
+The [Intel AVC bring-up test](docs/INTEL-AVC.md) verifies H.264 hardware
+decode on a Linux host with a supported Intel render node; it is not a
+native Aurora decoder and does not change Player's CPU playback.
+The [Aurora VCS broker](docs/INTEL-VCS.md) builds a fixed completion request
+and a restricted DMA table image. GPU submission stays disabled until a
+live VT-d context and engine ownership can be established and verified.
 
 ## Isolation model
 - Every node has an owner and a sphere. Private nodes are readable only by

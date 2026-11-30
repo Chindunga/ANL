@@ -145,6 +145,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "aurora-usb4-linux"
+version = "0.1.0"
+
+[[package]]
 name = "aurora-vfs"
 version = "1.0.0-pre"
 dependencies = [

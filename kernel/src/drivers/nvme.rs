@@ -11,7 +11,7 @@ struct Queue { sq: u64, cq: u64, tail: u32, head: u32, phase: u32, id: u32 }
 
 pub struct Nvme {
     base: u64, stride: u64, admin: Queue, io: Queue, buf: u64, cid: u16,
-    pub model: String, pub serial: String, pub firmware: String,
+    pub model: String, pub firmware: String,
     pub lba_size: u64, pub lbas: u64, pub version: u32,
 }
 
@@ -29,11 +29,10 @@ impl Nvme {
         w32(base + 0x14, 1 | 6 << 16 | 4 << 20);
         if !wait(to, || r32(base + 0x1C) & 1 == 1) { return None; }
         let mut n = Nvme { base, stride, admin, io: Queue { sq: frame(), cq: frame(), tail: 0, head: 0, phase: 1, id: 1 },
-            buf: frame(), cid: 0, model: String::new(), serial: String::new(), firmware: String::new(),
+            buf: frame(), cid: 0, model: String::new(), firmware: String::new(),
             lba_size: 512, lbas: 0, version: r32(base + 0x08) };
         n.admin_cmd(0x06, 0, [1, 0, 0, 0, 0, 0], n.buf).ok()?;
         let id = unsafe { core::slice::from_raw_parts(n.buf as *const u8, 4096) };
-        n.serial = ascii(&id[4..24]);
         n.model = ascii(&id[24..64]);
         n.firmware = ascii(&id[64..72]);
         n.admin_cmd(0x06, 1, [0, 0, 0, 0, 0, 0], n.buf).ok()?;

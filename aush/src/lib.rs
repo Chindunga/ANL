@@ -132,9 +132,15 @@ fn err(cmd: &str, e: impl AsRef<str>) -> String { format!("{}{}: {}", style::ERR
 
 impl<D: BlockDevice, H: Host> Session<D, H> {
     pub fn new(mut fs: AuraFs<D>, host: H, user: &str) -> Self {
-        let accounts = fs.read_file(&Cred::KERNEL, "/etc/aura/users").ok()
-            .map(|b| parse_users(&String::from_utf8_lossy(&b))).filter(|v| !v.is_empty())
-            .unwrap_or_else(|| seed::default_accounts().0);
+        let body = fs.read_file(&Cred::KERNEL, "/etc/aura/users").expect("account database unavailable");
+        let body = core::str::from_utf8(&body).expect("invalid account database encoding");
+        let accounts = parse_users(body);
+        // Never recreate known credentials on a damaged or missing database.
+        assert!(accounts.iter().any(|a| a.uid == 0 && a.admin && a.name == "admin" && a.home == "/root")
+            && accounts.len() == body.lines().count()
+            && accounts.iter().enumerate().all(|(i, a)| {
+                (a.uid != 0 || a.admin) && !accounts[..i].iter().any(|b| a.uid == b.uid || a.name == b.name)
+            }), "invalid account database; refusing to start a session");
         // 0.7 disks: the accounts file belonged to the admin; it moves to the
         // system owner so it is never encrypted with a user key.
         if fs.stat(&Cred::KERNEL, "/etc/aura/users").map(|s| s.owner == aurafs::ADMIN_UID).unwrap_or(false) {
@@ -579,8 +585,13 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 if !self.me.admin { out.push(err(name, "only the admin can create accounts")); return; }
                 let n = a[0];
                 if self.accounts.iter().any(|x| x.name == n) { out.push(err(name, FsError::Exists.as_str())); return; }
-                if n.is_empty() || !n.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit()) { out.push(err(name, "names are lowercase letters and digits")); return; }
-                let uid = self.accounts.iter().map(|x| x.uid).max().unwrap_or(999).max(999) + 1;
+                if n.is_empty() || n.len() > 32 || !n.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit()) { out.push(err(name, "names are 1 to 32 lowercase letters or digits")); return; }
+                let minimum = if cfg!(any(test, feature = "test-accounts")) { 4 } else { 8 };
+                if !(minimum..=32).contains(&a[1].len()) {
+                    out.push(err(name, format!("new passwords must be {} to 32 bytes", minimum))); return;
+                }
+                let Some(uid) = self.accounts.iter().map(|x| x.uid).max().unwrap_or(999).max(999).checked_add(1)
+                    .filter(|v| *v < 65534) else { out.push(err(name, "no available user ID")); return; };
                 let home = format!("/home/{}", n);
                 if let Err(e) = self.fs.provision_dir(&home, uid, Sphere::Private) { out.push(err(name, e.as_str())); return; }
                 let (acc, fk) = Account::create(uid, n, false, a[1], &home, self.admin_public());
@@ -595,7 +606,8 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             REPIN => {
                 if !self.need(a, 2, name, r) { return; }
                 let out = &mut r.lines;
-                if a[1].len() < 4 || a[1].len() > 64 { out.push(err(name, "a PIN is 4 to 64 characters")); return; }
+                let minimum = if cfg!(any(test, feature = "test-accounts")) { 4 } else { 8 };
+                if !(minimum..=32).contains(&a[1].len()) { out.push(err(name, format!("new password must be {} to 32 bytes", minimum))); return; }
                 let uid = self.me.uid;
                 // Signing in again verifies the old PIN and loads the keys to re-wrap.
                 if let Err(e) = self.sign_in(uid, a[0]) { out.push(err(name, e)); return; }

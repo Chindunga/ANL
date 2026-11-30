@@ -126,11 +126,15 @@ pub mod drv {
     pub const SYS_PHYS: u64 = 0x84;
     pub const SYS_SCREEN: u64 = 0x85;
     const SYS_PROBE_READ: u64 = 0x86;
+    const SYS_VCS_PROBE: u64 = 0x87;
 
     /// Native probe only: read one kernel-allowlisted display register.
     pub fn probe_read32(offset: u64) -> Option<u32> {
         u32::try_from(syscall(SYS_PROBE_READ, offset, 0)).ok()
     }
+
+    /// Signed Haswell live probe only; no arguments or DMA addresses.
+    pub fn vcs_probe() -> u64 { syscall4(SYS_VCS_PROBE, 0, 0, 0, 0) }
 
     #[derive(Clone, Copy, Default)]
     pub struct Bar { pub base: u64, pub len: u64, pub mem: bool }

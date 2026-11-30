@@ -12,7 +12,7 @@ use crate::canvas::{sd_rrect, Canvas, Color};
 use crate::chrome::{self, BarInfo, FindView, ShelfItem, Sprite};
 use crate::lock::{self, LockState, Toast};
 use crate::provider::{Effect, Found, MediaCtl, Provider};
-use crate::task_manager::{self, Layout as TaskLayout};
+use crate::task_manager::{self, Layout as TaskLayout, View as TaskView};
 use crate::text::Fonts;
 use crate::theme::*;
 use alloc::format;
@@ -619,7 +619,7 @@ impl Desktop {
                 self.mark(App::TaskManager);
                 r = Redraw::Full;
             }
-            if !self.tasks.processes && now_ms >= self.tasks.next_preview {
+            if self.tasks.view == TaskView::Windows && now_ms >= self.tasks.next_preview {
                 self.tasks.next_preview = now_ms.saturating_add(task_manager::PREVIEW_MS);
                 self.mark(App::TaskManager);
                 r = Redraw::Full;
@@ -655,7 +655,7 @@ impl Desktop {
         let Some(l) = self.locked.as_mut() else { return Redraw::None };
         if l.pending { return Redraw::None; }
         match k {
-            Key::Char(c) if !c.is_control() => { if l.pin.len() < 32 { l.pin.push(c); } l.err = false; }
+            Key::Char(c) if !c.is_control() => { if l.pin.len() + c.len_utf8() <= 64 { l.pin.push(c); } l.err = false; }
             Key::Backspace => { l.pin.pop(); }
             Key::Escape => { l.pin.clear(); l.msg.clear(); l.err = false; }
             Key::Enter => { if !l.pin.is_empty() { l.pending = true; l.shown = false; } }
@@ -1003,25 +1003,29 @@ impl Desktop {
         self.ensure_open(app, p);
     }
 
-    fn task_tab(&mut self, processes: bool, p: &mut dyn Provider) {
-        self.tasks.tab(processes);
-        if processes {
+    fn task_tab(&mut self, view: TaskView, p: &mut dyn Provider) {
+        self.tasks.tab(view);
+        if view == TaskView::Processes {
             self.tasks.snapshot = p.task_snapshot();
             self.trace.push(format!("tasks: processes ({} visible)", self.tasks.snapshot.processes.len()));
-        } else { self.trace.push(String::from("tasks: windows")); }
+        } else {
+            self.trace.push(String::from(if view == TaskView::Windows { "tasks: windows" } else { "tasks: performance" }));
+        }
     }
 
     fn task_click(&mut self, x: f32, y: f32, r: Rect, p: &mut dyn Provider) {
-        let l = TaskLayout::new(r.w, r.h, self.tasks.processes);
-        if let Some(tab) = [false, true].into_iter().find(|&tab| l.tabs(tab).contains(x, y)) {
+        let view = self.tasks.view;
+        let processes = view == TaskView::Processes;
+        let l = TaskLayout::new(r.w, r.h, processes);
+        if let Some(tab) = TaskView::ALL.into_iter().find(|&tab| l.tabs(tab).contains(x, y)) {
             self.task_tab(tab, p);
-        } else {
+        } else if view != TaskView::Performance {
             let apps = self.task_windows();
-            let count = if self.tasks.processes { self.tasks.snapshot.processes.len() } else { apps.len() };
+            let count = if processes { self.tasks.snapshot.processes.len() } else { apps.len() };
             let start = l.page(self.tasks.page, count) * l.capacity;
             if count > l.capacity && (l.page_button(false).contains(x, y) || l.page_button(true).contains(x, y)) {
                 self.task_page(&l, count, l.page_button(true).contains(x, y));
-            } else if self.tasks.processes {
+            } else if processes {
                 if l.end().contains(x, y) { self.task_end(p); }
                 else if let Some(i) = (0..l.capacity).find(|&i| l.row(i).contains(x, y)) {
                     self.tasks.selected = self.tasks.snapshot.processes.get(start + i).map(|r| r.pid);
@@ -1039,28 +1043,31 @@ impl Desktop {
     fn task_key(&mut self, k: Key, p: &mut dyn Provider) -> Redraw {
         let Some(i) = self.idx(App::TaskManager) else { return Redraw::None; };
         let r = self.wins[i].r;
-        let l = TaskLayout::new(r.w, r.h, self.tasks.processes);
+        let view = self.tasks.view;
+        let processes = view == TaskView::Processes;
+        let l = TaskLayout::new(r.w, r.h, processes);
         let apps = self.task_windows();
         let s = &self.tasks;
-        let count = if s.processes { s.snapshot.processes.len() } else { apps.len() };
+        let count = if processes { s.snapshot.processes.len() } else { apps.len() };
         let start = l.page(s.page, count) * l.capacity;
         match k {
-            Key::Tab => self.task_tab(!s.processes, p),
-            Key::PageUp | Key::PageDown => self.task_page(&l, count, k == Key::PageDown),
+            Key::Tab => self.task_tab(view.next(), p),
             Key::Escape if s.confirm.is_some() => { self.tasks.confirm = None; self.tasks.message.clear(); }
             Key::Escape => self.close(App::TaskManager),
-            Key::Enter if s.processes => self.task_end(p),
+            _ if view == TaskView::Performance => return Redraw::None,
+            Key::PageUp | Key::PageDown => self.task_page(&l, count, k == Key::PageDown),
+            Key::Enter if processes => self.task_end(p),
             Key::Enter => {
                 if let Some(&app) = apps.get(s.window.max(start).min(start + l.capacity - 1)) { self.task_select_window(app, p); }
             }
             Key::Left | Key::Right | Key::Up | Key::Down if count > 0 => {
-                let offset = if !s.processes && matches!(k, Key::Up | Key::Down) { l.cols } else { 1 };
-                let cur = if s.processes { s.snapshot.processes.iter().position(|r| Some(r.pid) == s.selected) }
+                let offset = if !processes && matches!(k, Key::Up | Key::Down) { l.cols } else { 1 };
+                let cur = if processes { s.snapshot.processes.iter().position(|r| Some(r.pid) == s.selected) }
                     else { Some(s.window.max(start).min(count - 1)) };
                 let next = cur.map_or(start, |n| if matches!(k, Key::Left | Key::Up) { n.saturating_sub(offset) }
                     else { (n + offset).min(count - 1) });
                 self.tasks.page = next / l.capacity;
-                if self.tasks.processes {
+                if processes {
                     self.tasks.selected = Some(self.tasks.snapshot.processes[next].pid);
                     self.tasks.confirm = None;
                     self.tasks.message.clear();
@@ -1093,7 +1100,7 @@ impl Desktop {
                 win.body = Some(Canvas::new(bw, bh, 0));
                 win.mask = corner_mask(bw, bh);
             }
-            let previews: Vec<_> = apps.into_iter().filter_map(|app| {
+            let previews: Vec<_> = apps.into_iter().filter(|_| tasks.view == TaskView::Windows).filter_map(|app| {
                 let w = low.iter().chain(high.iter()).find(|w| w.app == app)?;
                 let input_hidden = app == App::Terminal && !term.input.is_empty();
                 Some(task_manager::Preview { app, pixels: if input_hidden { None } else { w.body.as_ref() }, minimized: w.min, input_hidden })
@@ -1125,7 +1132,7 @@ impl Desktop {
         self.under.blit_from(&self.wall);
         let top = self.wins.iter().rposition(|w| !w.min);
         let tm = self.idx(App::TaskManager).filter(|&i| !self.wins[i].min);
-        let previews = tm.is_some_and(|i| self.wins[i].dirty) && !self.tasks.processes;
+        let previews = tm.is_some_and(|i| self.wins[i].dirty) && self.tasks.view == TaskView::Windows;
         for i in 0..self.wins.len() {
             let w = &self.wins[i];
             if w.app != App::TaskManager && (!w.min || previews) && (w.dirty || w.body.is_none()) {

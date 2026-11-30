@@ -16,11 +16,34 @@ impl Host for MockHost {
 fn session(user: &str) -> Session<RamDisk, MockHost> {
     users::set_cost(aurora_crypto::kdf::Cost { m_kib: 64, t: 1, p: 1 });
     let mut fs = AuraFs::format(RamDisk::new(4096), "Aurora Disk", 1, 1).unwrap();
-    seed::populate(&mut fs).unwrap();
+    seed::populate_fixture(&mut fs).unwrap();
     Session::new(fs, MockHost, user)
 }
 
 fn text(r: &Run) -> String { r.lines.join("\n") }
+
+#[test]
+fn release_seed_only_has_admin_and_can_enroll_a_standard_user() {
+    users::set_cost(aurora_crypto::kdf::Cost { m_kib: 64, t: 1, p: 1 });
+    let mut fs = AuraFs::format(RamDisk::new(4096), "Fresh Aurora", 1, 1).unwrap();
+    seed::populate(&mut fs).unwrap();
+    assert!(fs.stat(&Cred::KERNEL, "/home/alice").is_err());
+    assert!(fs.stat(&Cred::KERNEL, "/home/bob").is_err());
+    let mut s = Session::new(fs, MockHost, "admin");
+    assert_eq!(s.accounts.len(), 1);
+    assert!(s.sign_in(0, "0000").is_err());
+    assert!(s.sign_in(0, "admin").is_ok());
+    assert!(text(&s.exec("repin admin Test-Admin-47")).contains("PIN changed"));
+    assert!(s.sign_in(0, "admin").is_err());
+    assert!(s.sign_in(0, "Test-Admin-47").is_ok());
+    assert!(text(&s.exec("enrol carol Running-Cloud-42")).contains("created carol"));
+    let mut s = Session::new(AuraFs::mount(s.fs.into_device(), 2).unwrap(), MockHost, "carol");
+    assert!(!s.cred().admin);
+    assert!(s.sign_in(s.cred().uid, "Running-Cloud-42").is_ok());
+    assert!(text(&s.exec("read /root/audit report.txt")).contains("denied"));
+    assert_eq!(private_command("0x34 old new"), Some("repin"));
+    assert_eq!(private_command("  \"useradd\" carol secret"), Some("enrol"));
+}
 
 #[test]
 fn look_shows_only_permitted() {

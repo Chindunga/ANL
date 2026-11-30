@@ -24,6 +24,12 @@ The desktop still uses the UEFI framebuffer. This does not set a mode,
 program a display plane, initialize rendering, support DisplayPort/HDMI link
 training, or handle suspend/resume. The register snapshot is evidence for
 implementing native scanout, not proof that scanout already works.
+For the separate Linux H.264 reference test and its pass criteria, see
+[Intel AVC hardware decode bring-up](INTEL-AVC.md). A pass there does not
+validate media engine access from Aurora.
+The same signed probe can request the kernel's fixed
+[Intel VCS completion test](INTEL-VCS.md); the shipping backend still
+blocks DMA and does not program media registers.
 
 ## Build and boot
 
@@ -66,5 +72,6 @@ ONLY=native-probe ./scripts/qemu-test.sh
 ```
 
 This checks EFI-volume loading, signature verification, the unsupported-GPU
-fallback, and byte-for-byte preservation of an attached blank-looking SATA
-disk. It does not emulate Haswell or test its register reads.
+fallback, DMA remaining disabled with and without an emulated Intel IOMMU,
+and byte-for-byte preservation of an attached blank-looking SATA disk.
+It does not emulate Haswell or test its register reads.

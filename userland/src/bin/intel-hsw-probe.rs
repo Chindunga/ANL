@@ -36,6 +36,17 @@ fn main() -> i32 {
     if (dev.vendor, dev.device) != (0x8086, 0x0412) { return 1; }
     let a = snapshot(0);
     let b = snapshot(1);
+    let vcs = drv::vcs_probe();
+    Line::new().s("[info] intel-hsw-probe: VCS ")
+        .s(match vcs {
+            0 => "completion observed (not video decode)",
+            1 => "blocked: no eligible DMAR route",
+            2 => "blocked: no isolated VT-d context",
+            3 => "fault",
+            4 => "timeout",
+            5 => "quarantined",
+            _ => "request denied",
+        }).say();
     Line::new().s("[info] intel-hsw-probe: snapshot complete; firmware scanout unchanged").say();
     if a.is_some() && b.is_some() { 0 } else { 1 }
 }

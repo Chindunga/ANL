@@ -319,15 +319,41 @@ impl Super {
             journal_seq: if v2 { rd64(b, 124) } else { 0 }, replays: if v2 { rd32(b, 132) } else { 0 }, version,
         })
     }
+
+    fn validate_layout(&self, device_blocks: u64) -> Result<()> {
+        let bitmap_end = u64::from(self.bitmap_start) + u64::from(self.bitmap_blocks);
+        let itable_end = u64::from(self.itable_start) + u64::from(self.itable_blocks);
+        let journal_end = u64::from(self.journal_start) + u64::from(self.journal_blocks);
+        if self.total < 64 || self.total > device_blocks || self.root != ROOT
+            || self.inode_count <= ROOT || self.inode_count > 65_536
+            || self.bitmap_start == 0 || bitmap_end > u64::from(self.itable_start)
+            || self.total.div_ceil((BLOCK * 8) as u64) != u64::from(self.bitmap_blocks)
+            || self.bitmap_blocks > u32::MAX / (BLOCK as u32 * 8)
+            || self.inode_count.div_ceil(INODES_PER_BLOCK as u32) != self.itable_blocks
+            || itable_end > u64::from(self.data_start) || u64::from(self.data_start) >= self.total
+            || (self.version == 2 && (self.journal_blocks < 2 || self.journal_blocks as usize > JOURNAL_TX_MAX + 1
+                || u64::from(self.journal_start) < itable_end || journal_end > u64::from(self.data_start)))
+        { return Err(FsError::Corrupt); }
+        Ok(())
+    }
+
+    fn same_layout(&self, other: &Self) -> bool {
+        self.total == other.total && self.inode_count == other.inode_count
+            && self.bitmap_start == other.bitmap_start && self.bitmap_blocks == other.bitmap_blocks
+            && self.itable_start == other.itable_start && self.itable_blocks == other.itable_blocks
+            && self.journal_start == other.journal_start && self.journal_blocks == other.journal_blocks
+            && self.data_start == other.data_start && self.version == other.version && self.root == other.root
+    }
 }
 
 /// Replays a committed journal transaction. Returns true if one was applied.
-fn replay<D: BlockDevice>(dev: &mut D, js: u64) -> Result<bool> {
+fn replay<D: BlockDevice>(dev: &mut D, layout: &Super) -> Result<bool> {
+    let js = u64::from(layout.journal_start);
     let mut h = vec![0u8; BLOCK];
     dev.read_block(js, &mut h)?;
     if h[0..8] != JOURNAL_MAGIC || rd32(&h, 4092) != crc32(&h[..4092]) || rd32(&h, 20) != 1 { return Ok(false); }
     let count = rd32(&h, 16) as usize;
-    if count > JOURNAL_TX_MAX { return Ok(false); }
+    if count == 0 || count >= layout.journal_blocks as usize { return Err(FsError::Corrupt); }
     let mut blocks = Vec::with_capacity(count);
     let mut crc = Crc::new();
     for i in 0..count {
@@ -337,6 +363,14 @@ fn replay<D: BlockDevice>(dev: &mut D, js: u64) -> Result<bool> {
         blocks.push(d);
     }
     if crc.finish() != rd32(&h, 24) { return Ok(false); } // torn journal write: old state stands
+    let mut destinations = alloc::collections::BTreeSet::new();
+    for (i, d) in blocks.iter().enumerate() {
+        let dst = rd64(&h, 32 + i * 8);
+        if dst >= layout.total || (js..js + u64::from(layout.journal_blocks)).contains(&dst)
+            || !destinations.insert(dst)
+            || (dst == 0 && !layout.same_layout(&Super::decode(d)?))
+        { return Err(FsError::Corrupt); }
+    }
     for (i, d) in blocks.iter().enumerate() { dev.write_block(rd64(&h, 32 + i * 8), d)?; }
     dev.flush()?;
     wr32(&mut h, 20, 0);
@@ -427,6 +461,9 @@ impl<D: BlockDevice> AuraFs<D> {
     pub fn format(mut dev: D, label: &str, now: u64, serial: u64) -> Result<Self> {
         let total = dev.block_count();
         if total < 64 { return Err(FsError::NoSpace); }
+        if total.div_ceil((BLOCK * 8) as u64) > u64::from(u32::MAX / (BLOCK as u32 * 8)) {
+            return Err(FsError::NoSpace);
+        }
         let inode_count = (((total / 8).clamp(256, 65_536) as u32) + 31) / 32 * 32;
         let bitmap_blocks = ((total as usize + BLOCK * 8 - 1) / (BLOCK * 8)) as u32;
         let itable_blocks = inode_count / INODES_PER_BLOCK as u32;
@@ -442,6 +479,7 @@ impl<D: BlockDevice> AuraFs<D> {
             free_blocks: 0, free_inodes: 0, mounts: 1, created: now, label: lb, serial, state: 1,
             journal_start, journal_blocks, journal_seq: 0, replays: 0, version: VERSION,
         };
+        sb.validate_layout(total)?;
         let zero = vec![0u8; BLOCK];
         for b in 0..data_start as u64 { dev.write_block(b, &zero)?; }
         let mut fs = Self {
@@ -463,7 +501,8 @@ impl<D: BlockDevice> AuraFs<D> {
         let mut b = vec![0u8; BLOCK];
         dev.read_block(0, &mut b)?;
         let first = Super::decode(&b)?;
-        let replayed = if first.journal_blocks > 0 { replay(&mut dev, first.journal_start as u64)? } else { false };
+        first.validate_layout(dev.block_count())?;
+        let replayed = if first.journal_blocks > 0 { replay(&mut dev, &first)? } else { false };
         if replayed { dev.read_block(0, &mut b)?; }
         let mut sb = Super::decode(&b)?;
         if replayed { sb.replays += 1; }
@@ -1340,6 +1379,30 @@ mod tests {
         let mut b = std::vec![0u8; BLOCK];
         blank.read_block(0, &mut b).unwrap();
         assert!(!probe(&b));
+    }
+
+    #[test]
+    fn invalid_journal_never_writes_a_home_block() {
+        let fs = vol();
+        let layout = fs.sb.clone();
+        let mut dev = fs.into_device();
+        let js = u64::from(layout.journal_start);
+        let data = vec![0x5a; BLOCK];
+        dev.write_block(js + 1, &data).unwrap();
+        let mut h = vec![0; BLOCK];
+        h[..8].copy_from_slice(&JOURNAL_MAGIC);
+        wr32(&mut h, 16, 1);
+        wr32(&mut h, 20, 1);
+        wr32(&mut h, 24, crc32(&data));
+        for target in [js, layout.total, 0] {
+            wr64(&mut h, 32, target);
+            let checksum = crc32(&h[..4092]);
+            wr32(&mut h, 4092, checksum);
+            dev.write_block(js, &h).unwrap();
+            let before = dev.data.clone();
+            assert!(replay(&mut dev, &layout).is_err());
+            assert_eq!(before, dev.data);
+        }
     }
 
     /// Drops every write after `budget` writes: a power cut mid-operation.

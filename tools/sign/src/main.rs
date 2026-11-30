@@ -7,7 +7,43 @@
 //! `<key-dir>/signing.pub` for the kernel to embed. Each program is written
 //! to `<out-dir>/<name>` with the `AURASIG1` trailer appended.
 use aurora_crypto::sign;
-use std::{fs, io::Read, path::Path, process::exit};
+use std::{fs, io::{self, Read, Write}, path::Path, process::exit};
+
+fn load_or_create_key(path: &Path) -> io::Result<[u8; 32]> {
+    let mut seed = [0u8; 32];
+    match fs::File::open(path) {
+        Ok(mut key) => {
+            let meta = key.metadata()?;
+            if !meta.is_file() || meta.len() != 32 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "expected a 32-byte regular signing key"));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o077 != 0 {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "signing key is accessible to group or others"));
+                }
+            }
+            key.read_exact(&mut seed)?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::File::open("/dev/urandom")?.read_exact(&mut seed)?;
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut key = options.open(path)?;
+            key.write_all(&seed)?;
+            key.sync_all()?;
+            eprintln!("aurora-sign: created a new build key {}", path.display());
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(seed)
+}
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
@@ -15,18 +51,10 @@ fn main() {
     let (kd, od) = (Path::new(&a[1]), Path::new(&a[2]));
     fs::create_dir_all(kd).and_then(|_| fs::create_dir_all(od)).unwrap_or_else(|e| { eprintln!("aurora-sign: {}", e); exit(1) });
     let kp = kd.join("signing.key");
-    let seed: [u8; 32] = match fs::read(&kp) {
-        Ok(b) if b.len() == 32 => b.try_into().unwrap(),
-        Ok(_) => { eprintln!("aurora-sign: {} is not a 32-byte key", kp.display()); exit(1) }
-        Err(_) => {
-            let mut s = [0u8; 32];
-            fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut s)).expect("read /dev/urandom");
-            fs::write(&kp, s).expect("write key");
-            #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&kp, fs::Permissions::from_mode(0o600)); }
-            eprintln!("aurora-sign: created a new build key {}", kp.display());
-            s
-        }
-    };
+    let seed = load_or_create_key(&kp).unwrap_or_else(|err| {
+        eprintln!("aurora-sign: {}: {err}", kp.display());
+        exit(1)
+    });
     let pk = sign::public_of(&seed);
     fs::write(kd.join("signing.pub"), pk).expect("write public key");
     for p in &a[3..] {

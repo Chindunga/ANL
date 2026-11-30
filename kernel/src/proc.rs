@@ -51,6 +51,8 @@ pub const SYS_PHYS: u64 = 0x84;
 /// 1 takes the area drawn since the last call, 2 reports the screen shown.
 pub const SYS_SCREEN: u64 = 0x85;
 pub const SYS_PROBE_READ: u64 = 0x86;
+/// Request one kernel-generated Intel VCS completion probe, with no arguments.
+pub const SYS_VCS_PROBE: u64 = 0x87;
 pub const DEV_BASE: u64 = USER_BASE + 0x20_0000_0000;
 pub const DMA_BASE: u64 = USER_BASE + 0x30_0000_0000;
 pub const SCREEN_BASE: u64 = USER_BASE + 0x38_0000_0000;
@@ -92,10 +94,11 @@ struct Sched {
     next_pid: u32, switches: u64, busy: [u64; MAXCPU], quiet: [u64; MAXCPU],
     /// Busy percentage per CPU over the last full second (100 ticks).
     load: [u8; MAXCPU],
+    load_ready: [bool; MAXCPU],
 }
 static SCHED: spin::Mutex<Sched> = spin::Mutex::new(Sched {
     tasks: [const { None }; MAX], cur: [0; MAXCPU], idle: [usize::MAX; MAXCPU],
-    next_pid: 1, switches: 0, busy: [0; MAXCPU], quiet: [0; MAXCPU], load: [0; MAXCPU],
+    next_pid: 1, switches: 0, busy: [0; MAXCPU], quiet: [0; MAXCPU], load: [0; MAXCPU], load_ready: [false; MAXCPU],
 });
 static PARKING: AtomicBool = AtomicBool::new(false);
 static PARKED: AtomicUsize = AtomicUsize::new(0);
@@ -130,6 +133,9 @@ pub fn register_idle(cpu: usize) {
     s.tasks[slot] = Some(t);
     s.cur[cpu] = slot;
     s.idle[cpu] = slot;
+    s.busy[cpu] = 0;
+    s.quiet[cpu] = 0;
+    s.load_ready[cpu] = false;
 }
 
 // ---------------------------------------------------------------- entry stubs
@@ -203,6 +209,7 @@ pub fn syscall_entry() -> u64 { aurora_syscall_entry as usize as u64 }
 
 /// PIT tick on CPU 0: advances the clock and schedules CPU 0.
 extern "sysv64" fn timer_rust(rsp: u64) -> u64 {
+    crate::telemetry::wake();
     TICKS.fetch_add(1, Ordering::Relaxed);
     crate::arch::pic::eoi(0);
     tick(0, rsp)
@@ -222,6 +229,7 @@ fn tick(cpu: usize, rsp: u64) -> u64 {
     // busy/quiet form a one-second window: publish it, then start the next one.
     if s.busy[cpu] + s.quiet[cpu] >= 100 {
         s.load[cpu] = (s.busy[cpu] * 100 / (s.busy[cpu] + s.quiet[cpu])) as u8;
+        s.load_ready[cpu] = true;
         s.busy[cpu] = 0; s.quiet[cpu] = 0;
     }
     if cpu != 0 && PARKING.load(Ordering::Relaxed) {
@@ -332,7 +340,7 @@ extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
             f.rax = 0;
             switch(&mut s, cpu, rsp)
         }
-        SYS_DEV | SYS_MAP | SYS_DMA | SYS_SCREEN | SYS_PROBE_READ if !(f.rax == SYS_SCREEN && f.rdi != 0) => {
+        SYS_DEV | SYS_MAP | SYS_DMA | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE if !(f.rax == SYS_SCREEN && f.rdi != 0) => {
             // Setup work allocates, so the kernel task does it (it owns the heap).
             let t = s.tasks[cur].as_mut().unwrap();
             if t.pid == 0 || !crate::udrv::granted(t.pid) { f.rax = u64::MAX; return rsp; }
@@ -695,10 +703,13 @@ pub fn task_snapshot(uid: u32, admin: bool, shell: u32) -> aurora_gfx::provider:
     use aurora_gfx::provider::{TaskRow, TaskSnapshot};
     let (worker_cpu, workers, processes) = without_interrupts(|| {
         let s = SCHED.lock();
-        let workers = smp::online().saturating_sub(1);
-        let cpu = if workers != 0 && TICKS.load(Ordering::Relaxed) >= 100 {
-            Some((s.load[1..=workers].iter().map(|&x| u32::from(x)).sum::<u32>() / workers as u32) as u8)
-        } else { None };
+        let (mut workers, mut sum, mut ready) = (0, 0u32, true);
+        for cpu in (1..MAXCPU).filter(|&cpu| smp::ap_online(cpu)) {
+            workers += 1;
+            sum += u32::from(s.load[cpu]);
+            ready &= s.load_ready[cpu];
+        }
+        let cpu = (workers != 0 && ready).then(|| (sum / workers as u32) as u8);
         let rows = s.tasks.iter().flatten()
             .filter(|t| !t.idle && t.state != State::Dead && (admin || t.pid == 0 || t.uid == uid))
             .map(|t| TaskRow {
@@ -713,7 +724,7 @@ pub fn task_snapshot(uid: u32, admin: bool, shell: u32) -> aurora_gfx::provider:
         (cpu, workers, rows)
     });
     let (used, total) = crate::heap::stats();
-    TaskSnapshot { worker_cpu, workers, heap_used: used as u64, heap_total: total as u64, processes }
+    TaskSnapshot { worker_cpu, workers, heap_used: used as u64, heap_total: total as u64, processes, ..TaskSnapshot::default() }
 }
 
 pub fn end_from_desktop(pid: u32, uid: u32, admin: bool, shell: u32) -> Result<(), String> {

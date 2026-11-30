@@ -76,7 +76,7 @@ pub struct Net {
 impl Net {
     pub fn new(mut nic: E1000) -> Net {
         let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(nic.mac)));
-        cfg.random_seed = unsafe { core::arch::x86_64::_rdtsc() };
+        cfg.random_seed = aurora_crypto::rng::u64();
         let iface = Interface::new(cfg, &mut Phy(&mut nic), now());
         let mut sockets = SocketSet::new(Vec::new());
         let dhcp = sockets.add(dhcpv4::Socket::new());

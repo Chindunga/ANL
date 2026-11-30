@@ -41,6 +41,7 @@ pub fn cpu() -> usize {
     (0..MAXCPU).find(|&i| APIC_IDS[i].load(Ordering::Relaxed) == id).unwrap_or(0)
 }
 pub fn online() -> usize { ONLINE.load(Ordering::SeqCst) }
+pub fn ap_online(cpu: usize) -> bool { STARTED[cpu].load(Ordering::SeqCst) }
 pub fn apic_id_of(cpu: usize) -> u32 { APIC_IDS[cpu].load(Ordering::Relaxed) }
 
 // ------------------------------------------------------------ trampoline

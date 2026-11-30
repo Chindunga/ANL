@@ -33,7 +33,7 @@ fn main() {
         include_bytes!("../../../assets/fonts/JetBrainsMono-Regular-sub.ttf"),
     );
     let mut fs = AuraFs::format(RamDisk::new(8192), "Aurora Disk", 1, 0xA0A0).unwrap();
-    seed::populate(&mut fs).unwrap();
+    seed::populate_fixture(&mut fs).unwrap();
     let mut s = Session::new(fs, Sim(Instant::now()), "alice");
     let log = vec!["AuroraOS 0.9.0 \"Lumen\" (host preview)".to_string(), "[ ok ] AuraFS mounted".to_string()];
     let mut d = Desktop::new(1280, 800, fonts, &mut s, log, "Sun 29 Nov  08:30".into());

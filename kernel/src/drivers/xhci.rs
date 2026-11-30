@@ -308,21 +308,24 @@ impl Xhci {
         // Configuration descriptor.
         self.control(di, 0x80, 6, 0x0200, 0, 9, buf).ok_or("config descriptor failed")?;
         let total = unsafe { core::ptr::read_unaligned((buf + 2) as *const u16) }.min(4096);
+        if total < 9 { return Err("invalid configuration length"); }
+        // A short USB transfer must not reuse bytes from a previous descriptor.
+        unsafe { core::ptr::write_bytes(buf as *mut u8, 0, total as usize); }
         self.control(di, 0x80, 6, 0x0200, 0, total, buf).ok_or("config descriptor failed")?;
         let c = unsafe { core::slice::from_raw_parts(buf as *const u8, total as usize) }.to_vec();
+        if c[0] != 9 || c[1] != 2 { return Err("invalid configuration descriptor"); }
+        let mbim = super::usb_config::mbim(&c);
         let config_value = c[5];
         let (mut cls, mut sub, mut proto, mut ifnum) = (0u8, 0u8, 0u8, 0u8);
         let mut eps: Vec<(u8, u8, u16, u8)> = Vec::new(); // (address, attributes, max packet, interval)
-        let mut i = 0usize;
         let mut chosen = false;
-        while i + 2 <= c.len() && c[i] >= 2 {
-            match c[i + 1] {
-                4 if !chosen => { ifnum = c[i + 2]; cls = c[i + 5]; sub = c[i + 6]; proto = c[i + 7]; chosen = true; }
+        for d in super::usb_config::descriptors(&c) {
+            match d[1] {
+                4 if !chosen && d.len() >= 9 => { ifnum = d[2]; cls = d[5]; sub = d[6]; proto = d[7]; chosen = true; }
                 4 => break,
-                5 => eps.push((c[i + 2], c[i + 3], u16::from_le_bytes([c[i + 4], c[i + 5]]) & 0x7FF, c[i + 6])),
+                5 if chosen && d.len() >= 7 => eps.push((d[2], d[3], u16::from_le_bytes([d[4], d[5]]) & 0x7FF, d[6])),
                 _ => {}
             }
-            i += c[i] as usize;
         }
         self.control(di, 0x00, 9, config_value as u16, 0, 0, 0).ok_or("Set Configuration failed")?;
         let role = match (cls, sub, proto) {
@@ -333,12 +336,8 @@ impl Xhci {
             _ => Role::Other,
         };
         self.devices[di].role = role;
-        self.devices[di].iface = String::from(match (cls, sub, proto) {
-            (3, 1, 1) => "HID boot keyboard", (3, 1, 2) => "HID boot mouse", (3, _, _) => "HID",
-            (8, 6, 0x50) => "Mass storage (SCSI, bulk-only)", (8, _, _) => "Mass storage",
-            (9, _, _) => "Hub", (1, _, _) => "Audio", (0xE0, _, _) => "Wireless", (2, _, _) | (0x0A, _, _) => "Communications",
-            (0x0E, _, _) => "Video", (7, _, _) => "Printer", (0x0B, _, _) => "Smart card", _ => "Vendor specific",
-        });
+        let label = super::usb::class_name(cls, sub, proto);
+        self.devices[di].iface = if mbim { format!("{} / CDC MBIM modem (detected only)", label) } else { label.into() };
         match role {
             Role::Keyboard | Role::Mouse => {
                 self.control(di, 0x21, 0x0B, 0, ifnum as u16, 0, 0); // SET_PROTOCOL boot

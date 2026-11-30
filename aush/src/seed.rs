@@ -1,13 +1,12 @@
 //! First-boot provisioning: a Linux-style hierarchy (FHS) with Aurora's
-//! additions (`/public`, `/apps`) and three accounts.
+//! additions (`/public`, `/apps`) and one administrator on normal media.
 use crate::users::{format_users, Account};
 use alloc::string::String;
 use alloc::vec;
 use aurafs::{AuraFs, BlockDevice, NodeKind, Result, Sphere};
 
-/// The three demo accounts, each with a fresh file key; users' keys are
-/// escrowed to the admin. Returns the accounts and (uid, file key) pairs.
-pub fn default_accounts() -> (alloc::vec::Vec<Account>, alloc::vec::Vec<(u32, [u8; 32])>) {
+#[cfg(any(test, feature = "test-accounts"))]
+fn fixture_accounts() -> (alloc::vec::Vec<Account>, alloc::vec::Vec<(u32, [u8; 32])>) {
     let (admin, ak) = Account::create(0, "admin", true, "0000", "/root", None);
     let to = admin.vault.as_ref().and_then(|v| v.admin_public);
     let (alice, a) = Account::create(1000, "alice", false, "1111", "/home/alice", to);
@@ -16,6 +15,16 @@ pub fn default_accounts() -> (alloc::vec::Vec<Account>, alloc::vec::Vec<(u32, [u
 }
 
 pub fn populate<D: BlockDevice>(fs: &mut AuraFs<D>) -> Result<()> {
+    populate_with(fs, false)
+}
+
+/// Deliberately weak disposable fixtures for multi-user regression testing.
+#[cfg(any(test, feature = "test-accounts"))]
+pub fn populate_fixture<D: BlockDevice>(fs: &mut AuraFs<D>) -> Result<()> {
+    populate_with(fs, true)
+}
+
+fn populate_with<D: BlockDevice>(fs: &mut AuraFs<D>, fixtures: bool) -> Result<()> {
     use NodeKind::*;
     use Sphere::*;
     const A: u32 = 1000;
@@ -29,7 +38,7 @@ pub fn populate<D: BlockDevice>(fs: &mut AuraFs<D>) -> Result<()> {
         ("/home/alice/Pictures", A, Private), ("/home/alice/Projects", A, Private), ("/home/alice/Projects/aurora-os", A, Private),
         ("/home/bob", B, Private), ("/home/bob/Pictures", B, Private),
     ] {
-        fs.provision_dir(p, o, s)?;
+        if o == 0 || fixtures { fs.provision_dir(p, o, s)?; }
     }
     let files: &[(&str, u32, Sphere, &str)] = &[
         ("/etc/hostname", 0, System, "aurora\n"),
@@ -49,13 +58,18 @@ pub fn populate<D: BlockDevice>(fs: &mut AuraFs<D>) -> Result<()> {
         ("/public/Reports/Annual report 2026.md", 0, Public, "# Annual report 2026\n\nPublished for every account on this machine.\n"),
         ("/public/Team/roadmap.md", 0, Public, "# Roadmap\n\n1. AuraFS on disk  (done)\n2. Mouse + windows  (done)\n3. Scheduler and user mode\n4. Networking\n"),
     ];
-    for (p, o, s, body) in files { fs.provision_file(p, *o, *s, File, body.as_bytes())?; }
+    for (p, o, s, body) in files {
+        if *o == 0 || fixtures { fs.provision_file(p, *o, *s, File, body.as_bytes())?; }
+    }
     for app in ["Files", "Terminal", "Find", "Settings", "Notes"] {
         let mut p = String::from("/apps/"); p.push_str(app); p.push_str(".app");
         let mut body = String::from("name="); body.push_str(app); body.push_str("\nkind=builtin\n");
         fs.provision_file(&p, 0, System, App, body.as_bytes())?;
     }
-    let (accounts, keys) = default_accounts();
+    let (admin, key) = Account::create(0, "admin", true, "admin", "/root", None);
+    let (accounts, keys) = (vec![admin], vec![(0, key)]);
+    #[cfg(any(test, feature = "test-accounts"))]
+    let (accounts, keys) = if fixtures { fixture_accounts() } else { (accounts, keys) };
     fs.provision_file("/etc/aura/users", aurafs::SYSTEM_UID, Private, File, format_users(&accounts).as_bytes())?;
     fs.provision_file("/var/log/boot.log", 0, System, File, b"")?;
     fs.commit()?;

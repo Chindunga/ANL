@@ -21,6 +21,7 @@ pub mod native;
 pub mod resample;
 pub mod sync;
 pub mod mp4audio;
+pub mod avc_feed;
 pub mod wav;
 
 use alloc::{format, string::String};

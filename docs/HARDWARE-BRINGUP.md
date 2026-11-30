@@ -27,12 +27,49 @@ an OCuLink cable. This is not OCuLink hot-plug or eGPU support.
   connection manager to activate the same connection. Activation must
   recheck these facts against the live connection and keep DMA isolation
   active for its lifetime.
-- All requests are denied in this build because there is no hardware
+- All bare-metal requests are denied in this build because there is no hardware
   backend for the connection manager or DMA isolation. There is no saved
   approval and no firmware or controller state change. Firmware-created
   tunnels are outside this policy. See the [Linux USB4 and Thunderbolt
   documentation](https://docs.kernel.org/admin-guide/thunderbolt.html)
   for the distinction between firmware and OS connection managers.
+
+### Linux host backend
+
+`aurora-usb4-linux` uses the Linux kernel's native Thunderbolt connection
+manager. It is a stand-alone Linux tool, not a driver loaded into the
+AuroraOS kernel or a bridge from an AuroraOS VM into the host.
+
+```sh
+cargo build --release -p aurora-usb4-linux
+target/release/aurora-usb4-linux status
+# Replace ROUTER_NAME and ROUTER_UUID with values from status.
+sudo target/release/aurora-usb4-linux authorize "$ROUTER_NAME" "$ROUTER_UUID"
+```
+
+The write path requires native Linux sysfs write permissions, a domain
+with `security=secure` and `iommu_dma_protection=1`, and a matching,
+currently unauthorized router in that domain. Linux must already have the
+router's enrolled key loaded for the current connection through the host's
+trusted key-management process. The tool does not read or manage keys.
+It requests the [Linux secure challenge](https://docs.kernel.org/admin-guide/thunderbolt.html)
+by writing `2` to `authorized`, never `1`. Linux's software connection
+manager exposes `user` mode rather than `secure`, so the tool will inspect
+those domains but deliberately not approve routers on them
+([Linux USB4 connection managers](https://docs.kernel.org/admin-guide/thunderbolt.html)).
+
+The tool keeps the selected sysfs objects open, rechecks them and the DMA
+protection flag before the request, and checks again afterward. Sysfs
+does not let userspace combine all of those checks with the write into a
+single transaction. If the kernel accepts the write but the post-check
+fails, the tool reports an unconfirmed result rather than retrying or
+claiming to have revoked it. This does not inspect pre-existing firmware
+tunnels or promise that DMA protection was newly enabled. Run it only in
+the trusted Linux host's own mount namespace.
+
+Run `cargo test -p aurora-usb4-linux` to exercise the backend against sysfs
+fixtures. A successful fixture write is not a physical secure-challenge
+test.
 
 ## Physical graphics
 

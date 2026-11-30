@@ -47,6 +47,7 @@ pub struct Grant {
     probe_base: Option<u64>,
 }
 static GRANTS: spin::Mutex<Vec<Grant>> = spin::Mutex::new(Vec::new());
+static VCS: spin::Mutex<crate::intel_media::Broker> = spin::Mutex::new(crate::intel_media::Broker::new());
 
 /// Called from the syscall gate (scheduler lock held, interrupts off).
 pub fn granted(pid: u32) -> bool { GRANTS.lock().iter().any(|g| g.pid == pid) }
@@ -97,10 +98,25 @@ pub fn ended(pid: u32) {
 }
 
 /// Serves the setup requests (`dev`, `map`, `dma`, `screen` op 0).
-pub fn serve(log: &mut dyn FnMut(String)) {
+pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(String)) {
     for r in proc::take_driver() {
         let info = without_interrupts(|| GRANTS.lock().iter().find(|g| g.pid == r.pid).map(|g| (g.bus, g.dev, g.func, g.vendor, g.device, g.irq, g.bars, g.display, g.probe_base)));
         let Some((bus, dev, func, vendor, device, irq, bars, display, probe_base)) = info else { proc::answer(r.pid, |_| (u64::MAX, None)); continue };
+        if r.op == proc::SYS_VCS_PROBE {
+            // Only the signed live probe may ask, only for the root IGD, and
+            // no user buffer, register, GPU address or batch enters this path.
+            let value = if cfg!(feature = "native-gpu-probe") && probe_base.is_some()
+                && (bus, dev, func, vendor, device) == (0, 2, 0, 0x8086, 0x0412)
+                && (r.a, r.b, r.c) == (0, 0, 0) {
+                use crate::arch::idt::TICKS;
+                use core::sync::atomic::Ordering::Relaxed;
+                let start = TICKS.load(Relaxed);
+                VCS.lock().run(media_topology, &mut crate::intel_media::DisabledVcs,
+                    || TICKS.load(Relaxed).saturating_sub(start) < 10) as u64
+            } else { u64::MAX };
+            proc::answer(r.pid, |_| (value, None));
+            continue;
+        }
         if r.op == proc::SYS_PROBE_READ {
             // Intel Haswell pipe A/B source size and primary plane control,
             // stride, programmed/live surface, and offset. No arbitrary MMIO.

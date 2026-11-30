@@ -51,8 +51,8 @@ app in light and dark) were used as inspiration, not copied:
 QEMU captures: [diagnostic sign-in](screenshots/qemu-icons-signin.png),
 [Files in light mode](screenshots/qemu-icons-files-light.png),
 [Files in dark mode](screenshots/qemu-icons-files-dark.png), and
-[Find](screenshots/qemu-icons-find.png). Build the development installer with
-`bash scripts/build-media.sh`, then capture those screens with
+[Find](screenshots/qemu-icons-find.png). Build the diagnostic installer with
+`TEST_SERIAL=1 bash scripts/build-media.sh`, then capture those screens with
 `ONLY=icons RUN_BUILD=0 BOOT=media ./scripts/qemu-test.sh`.
 
 Type stays Inter (17 px section heads, 76 px hero clock) and JetBrains Mono.

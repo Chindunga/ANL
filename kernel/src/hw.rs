@@ -50,7 +50,7 @@ pub fn bring_up(acpi: Option<Acpi>, probe_only: bool, log: &mut dyn FnMut(String
                 let (vs, found) = ahci::init(abar);
                 log(format!("[ ok ] AHCI {}.{} at {:#x}: {} SATA disk(s)", vs >> 16, (vs >> 8) & 0xFF, abar, found.len()));
                 for k in found {
-                    log(format!("[ ok ]   sata{}: {} \"{}\" {} MiB", k.port, k.model, k.serial, k.mib()));
+                    log(format!("[ ok ]   sata{}: {} {} MiB", k.port, k.model, k.mib()));
                     disks.push(Probe::Ahci(k));
                 }
             }
@@ -60,8 +60,8 @@ pub fn bring_up(acpi: Option<Acpi>, probe_only: bool, log: &mut dyn FnMut(String
                 paging::map_mmio(bar, 0x4000);
                 match Nvme::init(bar) {
                     Some(n) => {
-                        log(format!("[ ok ] NVMe {}.{}: {} \"{}\" fw {}, {} MiB ({} B LBAs)", n.version >> 16, (n.version >> 8) & 0xFF,
-                            n.model, n.serial, n.firmware, n.mib(), n.lba_size));
+                        log(format!("[ ok ] NVMe {}.{}: {} fw {}, {} MiB ({} B LBAs)", n.version >> 16, (n.version >> 8) & 0xFF,
+                            n.model, n.firmware, n.mib(), n.lba_size));
                         disks.push(Probe::Nvme(n));
                     }
                     None => log(String::from("[fail] NVMe controller did not become ready")),
@@ -121,11 +121,11 @@ pub fn bring_up(acpi: Option<Acpi>, probe_only: bool, log: &mut dyn FnMut(String
                 paging::map_mmio(bar, 0x20000);
                 match E1000::init(bar) {
                     Some(n) => {
-                        log(format!("[ ok ] e1000: MAC {}, link {}", e1000::mac_str(&n.mac), if n.link_up() { "up" } else { "down" }));
+                        log(format!("[ ok ] e1000: per-boot local MAC, link {}", if n.link_up() { "up" } else { "down" }));
                         log(String::from("[ ok ] net: smoltcp 0.12 TCP/IP stack on eth0 (ARP, IPv4, DHCP, ICMP, UDP, DNS, TCP)"));
                         hw.nic = Some(Net::new(n));
                     }
-                    None => log(String::from("[fail] e1000: EEPROM read failed")),
+                    None => log(String::from("[fail] e1000: could not program the per-boot MAC")),
                 }
             }
             (0x04, 0x03, _) => {
@@ -159,6 +159,13 @@ fn external_host(d: &pci::Dev) -> Option<&'static str> {
 
 pub fn pci_label(d: &pci::Dev) -> String {
     if let Some(label) = external_host(d) { return String::from(label); }
+    let wireless = match (d.class, d.subclass) {
+        (0x0d, 0x20 | 0x21) => Some("PCI 802.11 controller"),
+        (0x02, 0x80) if matches!(d.vendor, 0x8086 | 0x168c | 0x14e4 | 0x10ec | 0x14c3 | 0x17cb) =>
+            Some("Other network (Wi-Fi candidate)"),
+        _ => None,
+    };
+    if let Some(label) = wireless { return format!("{}; no driver", label); }
     let n = d.name();
     if !n.is_empty() { return String::from(n); }
     let v = pci::vendor_name(d.vendor);
@@ -506,9 +513,10 @@ impl Hw {
                     else { log(String::from("[warn] resume: HD Audio did not come back")); }
                 }
                 (0x02, 0x00, _) if d.driver == "e1000" => {
+                    let Some(previous) = self.nic.as_ref().filter(|n| n.nic.at(d.bar(0))) else { continue };
                     d.enable();
-                    let port = self.nic.as_ref().and_then(|n| n.serve.as_ref().map(|s| s.port));
-                    match E1000::init(d.bar(0)) {
+                    let port = previous.serve.as_ref().map(|s| s.port);
+                    match previous.nic.restart() {
                         Some(e) => {
                             let mut n = Net::new(e);
                             let ok = n.dhcp(5000);

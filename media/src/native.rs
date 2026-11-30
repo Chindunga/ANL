@@ -33,7 +33,7 @@ fn annex_b(file: &[u8]) -> Result<Vec<Range<usize>>> {
     Ok(nals)
 }
 
-fn avc_nal(bytes: &[u8]) -> Result<NalUnit<'_>> {
+pub(crate) fn avc_nal(bytes: &[u8]) -> Result<NalUnit<'_>> {
     let h = bytes[0];
     if h & 0x80 != 0 { return Err(bad("invalid AVC NAL header")); }
     if matches!(h & 31, 7 | 8) && bytes.len() > 4096 { return Err(bad("oversized AVC parameter set")); }
@@ -73,6 +73,12 @@ fn dimensions(w: u32, h: u32) -> Result<()> {
         return Err(unsupported("video exceeds the 1280 × 736 coded limit or has invalid dimensions"));
     }
     Ok(())
+}
+
+pub(crate) fn avc_dimensions_8bit(n: &NalUnit<'_>) -> Result<(u32, u32)> {
+    let s = avc_shape(n)?;
+    if s.depth != 8 { return Err(unsupported("Intel AVC bring-up requires 8-bit 4:2:0")); }
+    Ok((s.w, s.h))
 }
 
 fn avc_shape(n: &NalUnit<'_>) -> Result<Shape> {

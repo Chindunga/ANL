@@ -4,14 +4,17 @@
 #   HEADLESS=1 ./scripts/run.sh no window; use MONITOR=unix:... for screendumps
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Regression runs may reuse an explicitly prebuilt matching image.
 if [[ "${RUN_BUILD:-1}" == 1 ]]; then bash ./scripts/build-media.sh; fi
+SUFFIX=
+[[ "${TEST_SERIAL:-0}" != 1 ]] || SUFFIX=-test-serial
 if [[ "${NATIVE_PROBE:-0}" == 1 ]]; then
   BOOT=media
-  BOOTIMG=${BOOTIMG:-target/aurora-native-probe.img}
+  BOOTIMG=${BOOTIMG:-target/aurora-native-probe${SUFFIX}.img}
 fi
 # BOOT=media boots from that image instead of the host folder target/esp.
-if [[ "${BOOT:-esp}" == "media" ]]; then BOOT_ARGS=(-drive if=ide,index=0,format=raw,file="${BOOTIMG:-target/aurora-install.img}")
-else BOOT_ARGS=(-drive if=ide,index=0,format=raw,file=fat:rw:target/esp); fi
+if [[ "${BOOT:-esp}" == "media" ]]; then BOOT_ARGS=(-drive if=ide,index=0,format=raw,file="${BOOTIMG:-target/aurora-install${SUFFIX}.img}")
+else BOOT_ARGS=(-drive if=ide,index=0,format=raw,file="fat:rw:target/esp${SUFFIX}"); fi
 # Select a display powered by a staged user-mode driver rather than linear GOP.
 VGA_ARGS=()
 case "${VGA:-std}" in
@@ -77,7 +80,7 @@ exec qemu-system-x86_64 -machine q35 -cpu ${CPU:-max} -m 1G -smp 2 \
   -drive if=ide,index=2,format=raw,file="$DISK" \
   -drive file="$NVME",if=none,id=nv0,format=raw -device nvme,drive=nv0,serial=AURORA01 \
   "${USB_ARGS[@]}" \
-  -netdev user,id=n0,hostfwd=tcp::8081-:80 -device e1000,netdev=n0 ${NETDUMP:+-object filter-dump,id=fd0,netdev=n0,file=$NETDUMP} \
+  -netdev user,id=n0,hostfwd=tcp:127.0.0.1:8081-:80 -device e1000,netdev=n0 ${NETDUMP:+-object filter-dump,id=fd0,netdev=n0,file=$NETDUMP} \
   -audiodev "${AUDIODEV:-none,id=snd0}" -device intel-hda -device hda-duplex,audiodev=snd0${HDA_OPTS:-} \
   -serial "${SERIAL:-stdio}" -monitor "${MONITOR:-none}" \
   "${DISPLAY_ARGS[@]}" "$@"

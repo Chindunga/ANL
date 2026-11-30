@@ -33,7 +33,6 @@ pub fn set_cost(c: kdf::Cost) { COST_M.store(c.m_kib, Ordering::SeqCst); COST_T.
 pub fn cost() -> kdf::Cost { kdf::Cost { m_kib: COST_M.load(Ordering::SeqCst), t: COST_T.load(Ordering::SeqCst), p: 1 } }
 
 /// Installs the hardware entropy source for the kernel CSPRNG.
-pub fn set_entropy(f: fn() -> u64) { aurora_crypto::rng::set_entropy(f); }
 pub fn salt() -> [u8; 16] { aurora_crypto::rng::bytes::<16>() }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

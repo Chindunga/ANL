@@ -225,19 +225,19 @@ impl<H: Hc> Bus<H> {
         let s = self.string(di, d[15], buf); self.devices[di].name = s;
         self.ctl(di, setup(0x80, 6, 0x0200, 0, 9), buf).ok_or("config descriptor failed")?;
         let total = u16::from_le_bytes([unsafe { *((buf + 2) as *const u8) }, unsafe { *((buf + 3) as *const u8) }]).clamp(9, 4096);
-        self.ctl(di, setup(0x80, 6, 0x0200, 0, total), buf).ok_or("config descriptor failed")?;
-        let c = bytes(buf, total as usize);
+        let got = self.ctl(di, setup(0x80, 6, 0x0200, 0, total), buf).ok_or("config descriptor failed")?;
+        let c = bytes(buf, got.min(total as u32) as usize);
+        if c.len() < 9 || c[0] != 9 || c[1] != 2 { return Err("invalid configuration descriptor"); }
+        let mbim = super::usb_config::mbim(&c);
         let (mut cls, mut sub, mut proto, mut chosen) = (0u8, 0u8, 0u8, false);
         let mut eps: Vec<(u8, u8, u16, u8)> = Vec::new();
-        let mut i = 0;
-        while i + 2 <= c.len() && c[i] >= 2 {
-            match c[i + 1] {
-                4 if !chosen => { self.devices[di].ifnum = c[i + 2]; cls = c[i + 5]; sub = c[i + 6]; proto = c[i + 7]; chosen = true; }
+        for d in super::usb_config::descriptors(&c) {
+            match d[1] {
+                4 if !chosen && d.len() >= 9 => { self.devices[di].ifnum = d[2]; cls = d[5]; sub = d[6]; proto = d[7]; chosen = true; }
                 4 => break,
-                5 if i + 7 <= c.len() => eps.push((c[i + 2], c[i + 3], u16::from_le_bytes([c[i + 4], c[i + 5]]) & 0x7FF, c[i + 6])),
+                5 if chosen && d.len() >= 7 => eps.push((d[2], d[3], u16::from_le_bytes([d[4], d[5]]) & 0x7FF, d[6])),
                 _ => {}
             }
-            i += c[i] as usize;
         }
         self.ctl(di, setup(0x00, 9, c[5] as u16, 0, 0), 0).ok_or("SET_CONFIGURATION failed")?;
         if self.devices[di].class == 0 { self.devices[di].class = cls; }
@@ -245,7 +245,8 @@ impl<H: Hc> Bus<H> {
             (3, 1, 1) => Role::Keyboard, (3, _, _) => Role::Mouse, (8, 6, 0x50) => Role::Storage, _ => Role::Other,
         };
         self.devices[di].role = role;
-        self.devices[di].iface = class_name(cls, sub, proto).into();
+        let label = class_name(cls, sub, proto);
+        self.devices[di].iface = if mbim { format!("{} / CDC MBIM modem (detected only)", label) } else { label.into() };
         match role {
             Role::Keyboard | Role::Mouse => {
                 let ifn = self.devices[di].ifnum as u16;
@@ -416,7 +417,9 @@ impl<T: Storage> Clone for UsbDisk<T> { fn clone(&self) -> Self { UsbDisk { ctl:
 impl<T: Storage> vfs::Sectors for UsbDisk<T> {
     fn sector_count(&self) -> u64 { self.blocks }
     fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> aurafs::Result<()> {
-        if lba + (buf.len() / 512) as u64 > self.blocks { return Err(aurafs::FsError::Io); }
+        check_io(self.blocks, lba, buf.len())?;
+        if buf.is_empty() { return Ok(()); }
+        let io = crate::telemetry::BlockIo::begin(true);
         let page = frame();
         let mut r = Ok(());
         for (k, chunk) in buf.chunks_mut(4096).enumerate() {
@@ -424,13 +427,16 @@ impl<T: Storage> vfs::Sectors for UsbDisk<T> {
             let n = (chunk.len() / 512) as u16;
             // One retry: a stick may fail the first command after idling.
             if !(0..2).any(|_| self.ctl.borrow_mut().rw(self.id, at, n, page, false)) { r = Err(aurafs::FsError::Io); break; }
+            io.complete(chunk.len(), false);
             unsafe { core::ptr::copy_nonoverlapping(page as *const u8, chunk.as_mut_ptr(), chunk.len()) };
         }
         free_frame(page);
         r
     }
     fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> aurafs::Result<()> {
-        if lba + (buf.len() / 512) as u64 > self.blocks { return Err(aurafs::FsError::Io); }
+        check_io(self.blocks, lba, buf.len())?;
+        if buf.is_empty() { return Ok(()); }
+        let io = crate::telemetry::BlockIo::begin(true);
         let page = frame();
         let mut r = Ok(());
         for (k, chunk) in buf.chunks(4096).enumerate() {
@@ -438,9 +444,18 @@ impl<T: Storage> vfs::Sectors for UsbDisk<T> {
             let at = (lba + k as u64 * 8) as u32;
             let n = (chunk.len() / 512) as u16;
             if !(0..2).any(|_| self.ctl.borrow_mut().rw(self.id, at, n, page, true)) { r = Err(aurafs::FsError::Io); break; }
+            io.complete(chunk.len(), true);
         }
         free_frame(page);
         r
     }
     fn restart(&mut self) -> bool { self.ctl.borrow().sticks().iter().any(|s| s.0 == self.id) }
+}
+
+fn check_io(blocks: u64, lba: u64, bytes: usize) -> aurafs::Result<()> {
+    if bytes % 512 != 0 || lba.checked_add((bytes / 512) as u64)
+        .is_none_or(|end| end > blocks.min(u32::MAX as u64 + 1)) {
+        return Err(aurafs::FsError::Io);
+    }
+    Ok(())
 }

@@ -11,6 +11,9 @@ bench = false
 
 [features]
 native-gpu-probe = []
+performance-live = []
+test-serial = []
+test-accounts = ["aush/test-accounts"]
 
 [dependencies]
 uefi = { version = "0.35", default-features = false }

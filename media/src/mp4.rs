@@ -61,6 +61,9 @@ pub struct Track {
     pub duration_us: u64,
     pub silent_track: bool,
     pub audio: Option<Audio>,
+    /// Optional packet boundaries for the AVC hardware bring-up feed.
+    pub access_units: Vec<Range<usize>>,
+    pub config_nals: usize,
 }
 
 pub struct Audio {
@@ -303,7 +306,11 @@ fn samples(file: Span<'_>, st: Span<'_>, permitted: &[Range<usize>],
     Ok(count)
 }
 
-pub fn parse(b: &[u8]) -> Result<Track> {
+pub fn parse(b: &[u8]) -> Result<Track> { parse_inner(b, false) }
+
+pub(crate) fn avc_feed(b: &[u8]) -> Result<Track> { parse_inner(b, true) }
+
+fn parse_inner(b: &[u8], avc_feed: bool) -> Result<Track> {
     let file = Span { at: 0, b };
     let mut moov = None;
     let mut mdat = Vec::new();
@@ -328,7 +335,7 @@ pub fn parse(b: &[u8]) -> Result<Track> {
         match hdlr.b.get(8..12) {
             Some(b"soun") => {
                 silent_track = true;
-                if sound.is_none() { sound = audio(file, moov, trak, md, &mdat).ok(); }
+                if !avc_feed && sound.is_none() { sound = audio(file, moov, trak, md, &mdat).ok(); }
             }
             Some(b"vide") if selected.is_none() => {
                 let st = md.child(b"minf")?.child(b"stbl")?;
@@ -338,15 +345,18 @@ pub fn parse(b: &[u8]) -> Result<Track> {
                 let (tag, entry) = entry?;
                 let (kind, cfg) = match &tag {
                     b"avc1" | b"avc3" => (Kind::H264, b"avcC"),
-                    b"hvc1" | b"hev1" => (Kind::Hevc, b"hvcC"),
+                    b"hvc1" | b"hev1" if !avc_feed => (Kind::Hevc, b"hvcC"),
                     _ => continue,
                 };
                 let c = entry.from(78)?.child(cfg)?;
                 let timescale = timescale(md.child(b"mdhd")?.b)?;
                 let mut nals = Vec::new();
                 let width = config(c, kind, &mut nals)?;
+                let config_nals = nals.len();
+                let mut access_units = Vec::new();
                 let count = samples(file, st, &mdat, |s| {
                     let mut at = 0;
+                    let first = nals.len();
                     if s.b.len() <= width { return Err(invalid()); }
                     while at < s.b.len() {
                         let bytes = s.b.get(at..at + width).ok_or_else(invalid)?;
@@ -356,15 +366,18 @@ pub fn parse(b: &[u8]) -> Result<Track> {
                         push_nal(&mut nals, s.sub(at, next)?)?;
                         at = next;
                     }
+                    if avc_feed { access_units.push(first..nals.len()); }
                     Ok(())
                 })?;
                 let (pts, duration_us) = times(st, u64::from(timescale), count)?;
-                selected = Some(Track { kind, nals, pts, duration_us, silent_track: false, audio: None });
+                selected = Some(Track { kind, nals, pts, duration_us, silent_track: false, audio: None,
+                    config_nals, access_units });
             }
             _ => {}
         }
     }
-    let mut track = selected.ok_or_else(|| unsupported("MP4 video must contain an AVC or HEVC track"))?;
+    let mut track = selected.ok_or_else(|| unsupported(if avc_feed { "expected a flat AVC MP4" }
+        else { "MP4 video must contain an AVC or HEVC track" }))?;
     track.silent_track = silent_track && sound.is_none();
     track.audio = sound;
     Ok(track)

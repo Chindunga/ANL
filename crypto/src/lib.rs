@@ -4,7 +4,7 @@
 //!
 //! | Need | Primitive |
 //! |---|---|
-//! | random numbers | ChaCha20 DRBG with fast key erasure, seeded and reseeded from RDRAND / TSC jitter |
+//! | random numbers | ChaCha20 generator with fast key erasure and mandatory trusted entropy |
 //! | file and key encryption | XChaCha20-Poly1305 (192-bit random nonces, 128-bit tags) |
 //! | PIN stretching | Argon2id v1.3, m = 19 MiB, t = 2, p = 1 (OWASP 2023 minimum) |
 //! | key separation | HKDF-SHA256 |
@@ -12,7 +12,7 @@
 //! | program signatures | Ed25519 |
 #![no_std]
 extern crate alloc;
-#[cfg(test)] extern crate std;
+#[cfg(any(test, unix))] extern crate std;
 
 use alloc::string::String;
 use alloc::vec::Vec;

@@ -15,6 +15,9 @@ if [[ "${NATIVE_PROBE:-0}" == 1 ]]; then
   [[ -n "${AURORA_EFI:-}" ]] || { echo "use NATIVE_PROBE=1 bash scripts/build-media.sh" >&2; exit 1; }
   DRV=userland/drivers/native-probe.conf
   NAMES=(intel-hsw-probe)
+elif [[ "${PERFORMANCE_LIVE:-0}" == 1 ]]; then
+  [[ -n "${AURORA_EFI:-}" ]] || { echo "use PERFORMANCE_LIVE=1 bash scripts/build-media.sh" >&2; exit 1; }
+  NAMES=()
 else
   NAMES=()
   for meta in userland/drivers/*.adp.meta; do NAMES+=("$(basename "$meta" .meta)"); done

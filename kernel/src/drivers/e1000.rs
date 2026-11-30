@@ -11,6 +11,7 @@ const N: usize = 32;
 
 pub struct E1000 {
     base: u64, rx: u64, tx: u64, rx_i: usize, tx_i: usize,
+    rx_discard: bool,
     pub mac: [u8; 6],
     pub rx_packets: u64, pub tx_packets: u64,
 }
@@ -20,23 +21,32 @@ pub fn mac_str(m: &[u8; 6]) -> String { format!("{:02x}:{:02x}:{:02x}:{:02x}:{:0
 
 impl E1000 {
     pub fn init(base: u64) -> Option<E1000> {
+        // A fresh locally administered unicast address each boot. Do not
+        // read or transmit the factory EEPROM address.
+        let mut mac = aurora_crypto::rng::bytes::<6>();
+        mac[0] = (mac[0] & 0xfc) | 0x02;
+        Self::with_address(base, mac)
+    }
+
+    pub fn at(&self, base: u64) -> bool { self.base == base }
+
+    /// Restore the active NIC after S3 without changing its boot-scoped MAC.
+    pub fn restart(&self) -> Option<Self> { Self::with_address(self.base, self.mac) }
+
+    fn with_address(base: u64, mac: [u8; 6]) -> Option<Self> {
         w32(base + 0xD8, 0xFFFF_FFFF);           // mask all interrupts (polled)
         w32(base, r32(base) | 1 << 26);          // reset
         wait(1_000_000, || r32(base) & (1 << 26) == 0);
         w32(base + 0xD8, 0xFFFF_FFFF);
         w32(base, (r32(base) | 1 << 6 | 1 << 5) & !(1 << 3 | 1 << 31)); // SLU + ASDE
-        let mut mac = [0u8; 6];
-        for i in 0..3u32 {
-            w32(base + 0x14, (i << 8) | 1);
-            if !wait(1_000_000, || r32(base + 0x14) & 0x10 != 0) { return None; }
-            let v = (r32(base + 0x14) >> 16) as u16;
-            mac[i as usize * 2] = v as u8; mac[i as usize * 2 + 1] = (v >> 8) as u8;
-        }
         w32(base + 0x5400, u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]));
         w32(base + 0x5404, u16::from_le_bytes([mac[4], mac[5]]) as u32 | 1 << 31);
+        if r32(base + 0x5400) != u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]])
+            || r32(base + 0x5404) & 0x8000_ffff != u16::from_le_bytes([mac[4], mac[5]]) as u32 | 1 << 31
+        { return None; }
         for i in 0..128 { w32(base + 0x5200 + i * 4, 0); }
         let (rx, tx) = (frame(), frame());
-        let mut e = E1000 { base, rx, tx, rx_i: 0, tx_i: 0, mac, rx_packets: 0, tx_packets: 0 };
+        let mut e = E1000 { base, rx, tx, rx_i: 0, tx_i: 0, rx_discard: false, mac, rx_packets: 0, tx_packets: 0 };
         for i in 0..N as u64 {
             let b = frame();
             unsafe { *((rx + i * 16) as *mut u64) = b; *((rx + i * 16 + 12) as *mut u8) = 0; }
@@ -79,13 +89,19 @@ impl E1000 {
         let st = unsafe { core::ptr::read_volatile((d + 12) as *const u8) };
         if st & 1 == 0 { return None; }
         let len = unsafe { *((d + 8) as *const u16) } as usize;
-        let buf = unsafe { *(d as *const u64) };
-        let v = unsafe { core::slice::from_raw_parts(buf as *const u8, len) }.to_vec();
+        let errors = unsafe { core::ptr::read_volatile((d + 13) as *const u8) };
+        let end = st & 2 != 0;
+        let valid = end && !self.rx_discard && errors == 0 && (14..=1518).contains(&len);
+        self.rx_discard = !end;
+        let packet = valid.then(|| {
+            let buf = unsafe { *(d as *const u64) };
+            unsafe { core::slice::from_raw_parts(buf as *const u8, len) }.to_vec()
+        });
         unsafe { core::ptr::write_volatile((d + 12) as *mut u8, 0) };
         w32(self.base + 0x2818, self.rx_i as u32);
         self.rx_i = (self.rx_i + 1) % N;
-        self.rx_packets += 1;
-        Some(v)
+        if packet.is_some() { self.rx_packets += 1; }
+        packet
     }
 
 }

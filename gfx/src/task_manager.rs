@@ -14,25 +14,52 @@ const ROW: f32 = 29.0;
 pub const PREVIEW_MS: u64 = 400;
 pub const SAMPLE_MS: u64 = 1000;
 const HISTORY: usize = 60;
+const WINDOW_MS: u64 = HISTORY as u64 * SAMPLE_MS;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum View { #[default] Windows, Processes, Performance }
+
+impl View {
+    pub const ALL: [Self; 3] = [Self::Windows, Self::Processes, Self::Performance];
+    pub fn label(self) -> &'static str {
+        match self { Self::Windows => "Windows", Self::Processes => "Processes", Self::Performance => "Performance" }
+    }
+    pub fn next(self) -> Self { Self::ALL[(self as usize + 1) % Self::ALL.len()] }
+}
+
+#[derive(Clone, Copy)]
+struct Sample { at: u64, values: [Option<f32>; 6] }
+
+fn used_percent(used: u64, total: u64) -> Option<f32> {
+    (total != 0).then(|| used.min(total) as f32 * 100.0 / total as f32)
+}
+
+fn link_samples(previous: u64, current: u64) -> bool {
+    current.saturating_sub(previous) <= SAMPLE_MS * 2
+}
 
 #[derive(Default)]
 pub struct State {
-    pub processes: bool,
+    pub view: View,
     pub page: usize,
     pub window: usize,
     pub selected: Option<u32>,
     pub confirm: Option<u32>,
     pub message: String,
     pub snapshot: TaskSnapshot,
-    pub history: Vec<Option<u8>>,
+    history: Vec<Sample>,
     pub next_preview: u64,
     pub next_sample: u64,
 }
 
 impl State {
     pub fn sample(&mut self, snapshot: TaskSnapshot, now: u64) {
+        self.history.retain(|sample| now.saturating_sub(sample.at) < WINDOW_MS);
         if self.history.len() == HISTORY { self.history.remove(0); }
-        self.history.push(snapshot.worker_cpu);
+        let rates = snapshot.disk_rates;
+        self.history.push(Sample { at: now, values: [snapshot.system_cpu,
+            used_percent(snapshot.ram_used, snapshot.ram_total), snapshot.disk_busy, snapshot.gpu_busy,
+            rates.map(|r| r.0 as f32), rates.map(|r| r.1 as f32)] });
         self.snapshot = snapshot;
         self.next_sample = now.saturating_add(SAMPLE_MS);
         if self.selected.is_some_and(|id| !self.snapshot.processes.iter().any(|p| p.pid == id)) {
@@ -41,8 +68,8 @@ impl State {
         }
     }
 
-    pub fn tab(&mut self, processes: bool) {
-        self.processes = processes;
+    pub fn tab(&mut self, view: View) {
+        self.view = view;
         self.page = 0;
         self.window = 0;
         self.selected = None;
@@ -73,8 +100,8 @@ impl Layout {
             else { (((space + GAP) / (card_h + GAP)) as usize).max(1) * cols };
         Self { w, h, cols, capacity, start, card_h, graph }
     }
-    pub fn tabs(&self, processes: bool) -> Rect {
-        Rect::new(PAD + if processes { 111.0 } else { 0.0 }, self.start - 45.0, 106.0, 33.0)
+    pub fn tabs(&self, view: View) -> Rect {
+        Rect::new(PAD + view as usize as f32 * 111.0, self.start - 45.0, 106.0, 33.0)
     }
     pub fn card(&self, i: usize) -> Rect {
         let cw = (self.w - PAD * 2.0 - (self.cols - 1) as f32 * GAP) / self.cols as f32;
@@ -100,40 +127,170 @@ fn chip(cv: &mut Canvas, f: &mut Fonts, r: Rect, label: &str, bg: Color, fg: Col
     f.draw_centered(cv, Face::Semibold, T_SMALL, r.x + r.w * 0.5, r.y + r.h * 0.5 + 4.0, label, fg, 1.0);
 }
 
-fn activity(cv: &mut Canvas, f: &mut Fonts, layout: &Layout, s: &State, pal: &Pal, accent: Color) {
+fn activity(cv: &mut Canvas, f: &mut Fonts, layout: &Layout, s: &State, pal: &Pal) {
     let w = layout.w;
+    if s.view == View::Performance {
+        f.draw(cv, Face::Semibold, 25.0, PAD, 88.0, "Resource utilization", pal.ink, 1.0, 0.0);
+        if w >= 450.0 {
+            text(f, cv, PAD, 112.0, "Live kernel measurements for CPU, RAM, storage, and connected hardware", pal.ink2);
+        }
+        text(f, cv, PAD, 151.0, "LAST 60 SECONDS  ·  SYSTEM TOTALS", pal.ink2);
+        return;
+    }
     let cw = (w - PAD * 2.0 - GAP * 2.0) / 3.0;
     let snap = &s.snapshot;
-    let cpu = snap.worker_cpu.map_or_else(|| String::from("Unavailable"), |v| format!("{}%", v));
+    let cpu = snap.system_cpu.map_or_else(|| String::from("Waiting for sample"), |v| format!("{:.0}%", v));
     let heap = if snap.heap_total == 0 { String::from("Unavailable") }
         else { format!("{}/{} MiB", snap.heap_used / 1048576, snap.heap_total / 1048576) };
     let count = format!("{}", snap.processes.len());
-    for (i, (label, value)) in [("Worker CPU", cpu), ("Kernel heap", heap), ("Visible processes", count)].into_iter().enumerate() {
+    for (i, (label, value)) in [("System CPU", cpu), ("Kernel heap", heap), ("Visible processes", count)].into_iter().enumerate() {
         let x = PAD + i as f32 * (cw + GAP);
         cv.fill_rrect(x, 53.0, cw, 46.0, 10.0, pal.card, 1.0);
         cv.stroke_rrect(x, 53.0, cw, 46.0, 10.0, 1.0, pal.hairline, 1.0);
         text(f, cv, x + 10.0, 70.0, label, pal.ink2);
         f.draw(cv, Face::Semibold, T_BODY, x + 10.0, 89.0, &value, pal.ink, 1.0, 0.0);
     }
-    let label = if snap.workers == 0 { "Worker CPU history · no worker cores" } else { "Worker CPU history · excludes the desktop core" };
-    text(f, cv, PAD + 3.0, 118.0, label, pal.ink2);
+    text(f, cv, PAD + 3.0, 118.0, "System CPU history · all online cores", pal.ink2);
     let (x0, x1, y0, y1) = (PAD + 3.0, w - PAD - 34.0, 127.0, 168.0);
-    let ink = mix(accent, if pal.dark { WHITE } else { 0x2D3973 }, 0.43);
     for (label, y) in [("100%", y0), ("50%", (y0+y1)*0.5), ("0%", y1)] {
         cv.line(x0, y, x1, y, 1.0, pal.hairline, 1.0);
         text(f, cv, x1 + 5.0, y + 4.0, label, pal.ink2);
     }
-    let dx = (x1-x0) / HISTORY as f32;
+    plot(cv, &s.history, Rect::new(x0, y0, x1-x0, y1-y0), 0, 100.0, cpu_ink(pal), false);
+}
+
+fn cpu_ink(pal: &Pal) -> Color { if pal.dark { 0x59E3D2 } else { 0x117C80 } }
+fn ram_ink(pal: &Pal) -> Color { if pal.dark { 0xBEA6FA } else { 0x7754BD } }
+fn disk_ink(pal: &Pal) -> Color { if pal.dark { 0xF5C779 } else { 0xA85B14 } }
+
+fn plot(cv: &mut Canvas, history: &[Sample], area: Rect, metric: usize, scale: f32, ink: Color, endpoints: bool) {
+    let Some(now) = history.last().map(|s| s.at) else { return; };
     let mut last = None;
-    for (i, v) in s.history.iter().enumerate() {
-        let Some(v) = v else { last = None; continue; };
-        let x = x1 - (s.history.len() - 1 - i) as f32 * dx;
-        let y = y1 - (y1-y0) * f32::from(*v) / 100.0;
-        cv.fill_rect((x-dx).max(x0) as i32, y as i32, dx as i32 + 1, (y1-y) as i32, ink, 0.22);
-        if let Some((px, py)) = last { cv.line(px, py, x, y, 1.8, ink, 1.0); }
-        else { cv.fill_circle(x, y, 2.0, ink, 1.0); }
-        last = Some((x, y));
+    for sample in history {
+        let Some(v) = sample.values[metric].filter(|v| v.is_finite()) else { last = None; continue; };
+        let age = now.saturating_sub(sample.at);
+        if age > WINDOW_MS { last = None; continue; }
+        let x = area.x + area.w * (1.0 - age as f32 / WINDOW_MS as f32);
+        let y = area.y + area.h * (1.0 - v.clamp(0.0, scale) / scale);
+        if let Some((_, px, py)) = last.filter(|&(at, _, _)| link_samples(at, sample.at)) {
+            cv.line(px, py, x, y, if endpoints { 2.4 } else { 1.8 }, ink, 1.0);
+        } else { cv.fill_circle(x, y, 1.7, ink, 1.0); }
+        last = Some((sample.at, x, y));
     }
+    if endpoints {
+        if let Some((_, x, y)) = last { cv.fill_circle(x, y, 3.2, ink, 1.0); }
+    }
+}
+
+fn rate_label(value: u64) -> String {
+    if value >= 1024 * 1024 * 1024 { format!("{:.1} GiB/s", value as f32 / 1073741824.0) }
+    else if value >= 1024 * 1024 { format!("{:.1} MiB/s", value as f32 / 1048576.0) }
+    else if value >= 1024 { format!("{:.1} KiB/s", value as f32 / 1024.0) }
+    else { format!("{} B/s", value) }
+}
+
+fn rate_scale(history: &[Sample]) -> f32 {
+    let max = history.iter().flat_map(|p| [p.values[4], p.values[5]]).flatten().fold(0.0f32, f32::max);
+    let mut ceiling = 16.0 * 1024.0;
+    while ceiling < max { ceiling *= 2.0; }
+    ceiling
+}
+
+fn performance(cv: &mut Canvas, f: &mut Fonts, l: &Layout, s: &State, pal: &Pal) {
+    let snap = &s.snapshot;
+    let ram = used_percent(snap.ram_used, snap.ram_total);
+    let pct = |num: Option<f32>| num.map_or_else(|| String::from("Unavailable"),
+        |v| if v > 0.0 && v < 0.05 { String::from("<0.1%") } else { format!("{:.1}%", v) });
+    let cols = if l.w >= 755.0 || l.h < 405.0 { 3 } else { 2 };
+    let rows = 6 / cols;
+    let cw = (l.w - PAD * 2.0 - (cols - 1) as f32 * GAP) / cols as f32;
+    let ch = (l.h - 35.0 - l.start - (rows - 1) as f32 * GAP) / rows as f32;
+    let tall = ch >= 115.0;
+    let ram_label = if ram.is_some() { format!("{} / {} MiB", snap.ram_used / 1048576, snap.ram_total / 1048576) }
+        else { String::from("Memory telemetry unavailable") };
+    let cpu_label = format!("{} online cores · includes desktop", snap.workers + 1);
+    let read_ink = if pal.dark { 0x83BFFF } else { 0x1E63C4 };
+    let write_ink = if pal.dark { 0xF2A6C5 } else { 0xAB3466 };
+    for (cell, (i, label, value, detail, ink, available)) in [
+        (0, "CPU", pct(snap.system_cpu), cpu_label.as_str(), cpu_ink(pal), snap.system_cpu.is_some()),
+        (1, "RAM", pct(ram), ram_label.as_str(), ram_ink(pal), ram.is_some()),
+        (2, "Disk activity", pct(snap.disk_busy), "Time servicing block I/O", disk_ink(pal), snap.disk_busy.is_some()),
+        (4, "Disk throughput", String::new(), "", read_ink, snap.disk_rates.is_some()),
+        (3, "GPU", pct(snap.gpu_busy), "No engine counters from driver", pal.ink2, snap.gpu_busy.is_some()),
+        (6, "Hardware", String::new(), "", pal.ink2, snap.hardware.is_some()),
+    ].into_iter().enumerate() {
+        let x = PAD + (cell % cols) as f32 * (cw + GAP);
+        let y = l.start + (cell / cols) as f32 * (ch + GAP);
+        cv.fill_rrect(x, y, cw, ch, 12.0, pal.card, 1.0);
+        cv.stroke_rrect(x, y, cw, ch, 12.0, 1.0, pal.hairline, 1.0);
+        cv.fill_circle(x + 14.0, y + 16.0, 3.2, ink, 1.0);
+        f.draw(cv, Face::Semibold, T_BODY, x + 24.0, y + 20.0, label, pal.ink, 1.0, 0.0);
+        f.draw_right(cv, Face::Semibold, T_BODY, x + cw - 12.0, y + 20.0, &value, if available { ink } else { pal.ink2 }, 1.0);
+        if i == 6 {
+            if let Some(hw) = &snap.hardware {
+                let inventory = format!("{} PCI functions · {} USB devices", hw.pci_functions, hw.usb_devices);
+                let audio = if hw.audio_ready { "Audio output ready" } else { "No active audio output" };
+                let link = match hw.ethernet {
+                    Some((Some(mbps), _, _)) => format!("Ethernet: {} Mb/s", mbps),
+                    Some((None, _, _)) => String::from("Ethernet: link down"),
+                    None => String::from("No Ethernet telemetry"),
+                };
+                let cpu: String = hw.cpu_model.trim().chars().take(((cw - 24.0) / 7.0) as usize).collect();
+                for (n, line) in [cpu.as_str(), inventory.as_str(), audio, link.as_str()].into_iter().enumerate() {
+                    if 39.0 + n as f32 * 16.0 < ch - 4.0 {
+                        text(f, cv, x+12.0, y+39.0+n as f32*16.0, line, pal.ink2);
+                    }
+                }
+                if let Some((_, rx, tx)) = hw.ethernet.filter(|_| ch >= 122.0) {
+                    text(f, cv, x+12.0, y+103.0, &format!("RX {} / TX {} packets", rx, tx), pal.ink2);
+                }
+            } else { text(f, cv, x+12.0, y+39.0, "No hardware telemetry", pal.ink2); }
+            continue;
+        }
+        let throughput = i == 4;
+        if throughput {
+            if let Some((read, write)) = snap.disk_rates {
+                text(f, cv, x+12.0, y+38.0, &format!("Read {}", rate_label(read)), read_ink);
+                f.draw_right(cv, Face::Regular, T_SMALL, x+cw-12.0, y+38.0, &format!("Write {}", rate_label(write)), write_ink, 1.0);
+            }
+        } else if tall && cw >= 205.0 {
+            text(f, cv, x+12.0, y+39.0, if i == 3 && available { "GPU-engine busy time" } else { detail }, pal.ink2);
+        }
+        if !available && !s.history.iter().any(|p| p.values[i].is_some()) {
+            let reason = match i { 0 => "Waiting for sample", 3 => "No engine telemetry", 4 => "No physical storage data", _ => "No data" };
+            f.draw_centered(cv, Face::Regular, T_SMALL, x + cw * 0.5, y + ch * (if tall { 0.64 } else { 0.72 }),
+                reason, pal.ink2, 1.0);
+            continue;
+        }
+        let scale = if throughput { rate_scale(&s.history) } else { 100.0 };
+        let inset = if throughput && cw >= 205.0 { 72.0 } else if tall { 45.0 } else { 13.0 };
+        let top = if tall || throughput { 49.0 } else { 27.0 };
+        let area = Rect::new(x+inset, y+top, cw-inset-14.0, ch-top-if tall { 26.0 } else { 9.0 });
+        if area.h < 7.0 || area.w < 8.0 { continue; }
+        for (label, fraction) in [("100%", 0.0), ("50%", 0.5), ("0%", 1.0)] {
+            let gy = area.y + area.h * fraction;
+            cv.line(area.x, gy, area.x + area.w, gy, 1.0, pal.hairline, 1.0);
+            if tall || (throughput && cw >= 205.0) {
+                let rate;
+                let label = if throughput { rate = rate_label((scale * (1.0 - fraction)) as u64); &rate } else { label };
+                f.draw_right(cv, Face::Regular, T_LABEL, area.x-5.0, gy+3.0, label, pal.ink2, 1.0);
+            }
+        }
+        for j in 0..=6 {
+            let gx = area.x + area.w * j as f32 / 6.0;
+            cv.line(gx, area.y, gx, area.y + area.h, 1.0, pal.hairline, 1.0);
+        }
+        plot(cv, &s.history, area, i, scale, ink, true);
+        if throughput { plot(cv, &s.history, area, 5, scale, write_ink, true); }
+        if tall {
+            let axis = y + ch - 8.0;
+            text(f, cv, area.x, axis, "60s ago", pal.ink2);
+            f.draw_right(cv, Face::Regular, T_SMALL, area.x + area.w, axis, "Now", pal.ink2, 1.0);
+        }
+    }
+    text(f, cv, PAD, l.h - 19.0, if l.w >= 640.0 {
+        "Throughput counts completed transfers. Unavailable counters are never plotted as zero."
+    } else { "Graphs cover the last 60 seconds." }, pal.ink2);
 }
 
 /// Fit the entire live surface into the card with letterboxing, no allocation.
@@ -152,7 +309,8 @@ fn preview(cv: &mut Canvas, src: &Canvas, r: Rect) {
 }
 
 pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>], pal: &Pal, accent: Color) {
-    let l = Layout::new(cv.w as f32, cv.h as f32, s.processes);
+    let processes = s.view == View::Processes;
+    let l = Layout::new(cv.w as f32, cv.h as f32, processes);
     let tint = mix(accent, pal.surface2, if pal.dark { 0.72 } else { 0.78 });
     cv.fill_rect(0, 0, cv.w as i32, cv.h as i32, pal.surface, 1.0);
     cv.fill_rect(0, 0, cv.w as i32, TITLE_H as i32, pal.surface2, 1.0);
@@ -160,19 +318,24 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
     icons::app(cv, AppIcon::TaskManager, 31.0, 23.0, 25.0);
     f.draw(cv, Face::Semibold, T_TITLE, 51.0, 28.0, "Task Manager", pal.ink, 1.0, 0.0);
     crate::chrome::controls(cv, l.w - 8.0, 23.0, pal.dark);
-    if l.graph { activity(cv, f, &l, s, pal, accent); }
-    for (tab, label) in [(false, "Windows"), (true, "Processes")] {
-        chip(cv, f, l.tabs(tab), label, if s.processes == tab { tint } else { pal.surface2 }, pal.ink);
+    if l.graph { activity(cv, f, &l, s, pal); }
+    for tab in View::ALL {
+        chip(cv, f, l.tabs(tab), tab.label(), if s.view == tab { tint } else { pal.surface2 }, pal.ink);
     }
-    if l.w >= 610.0 {
+    if l.w >= 690.0 {
         f.draw_right(cv, Face::Regular, T_SMALL, l.w - PAD, l.start - 24.0,
-            if s.processes { "Scheduler data · refreshed once a second" } else { "Live previews · select to switch or restore" },
+            match s.view {
+                View::Processes => "Scheduler data · refreshed once a second",
+                View::Windows => "Live previews · select to switch or restore",
+                View::Performance => "Live history · sampled about once a second",
+            },
             pal.ink2, 1.0);
     }
-    let count = if s.processes { s.snapshot.processes.len() } else { windows.len() };
+    if s.view == View::Performance { performance(cv, f, &l, s, pal); return; }
+    let count = if processes { s.snapshot.processes.len() } else { windows.len() };
     let page = l.page(s.page, count);
     let start = page * l.capacity;
-    if s.processes {
+    if processes {
         let wide = l.w >= 650.0;
         let cols = if wide { [0.0, 0.31, 0.44, 0.63, 0.80, 0.93] } else { [0.0, 0.37, 0.0, 0.54, 0.77, 0.0] };
         for (i, label) in ["PROCESS", "PID", "OWNER", "STATE", "CPU MS", "PAGES"].into_iter().enumerate() {
@@ -217,7 +380,7 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
         }
     }
     if count == 0 {
-        text(f, cv, PAD + 5.0, l.start + 39.0, if s.processes { "No visible processes" } else { "No other open windows" }, pal.ink2);
+        text(f, cv, PAD + 5.0, l.start + 39.0, if processes { "No visible processes" } else { "No other open windows" }, pal.ink2);
     }
     let pages = count.div_ceil(l.capacity).max(1);
     if pages > 1 {
@@ -229,7 +392,7 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
     let summary = if !s.message.is_empty() && l.w >= 620.0 { s.message.clone() }
         else if s.confirm.is_some() { String::from("Confirm to end the process") }
         else if pages > 1 { format!("Page {} of {}", page + 1, pages) }
-        else { format!("{} {}", count, if s.processes { "visible" } else { "open" }) };
+        else { format!("{} {}", count, if processes { "visible" } else { "open" }) };
     text(f, cv, if pages > 1 { PAD + 163.0 } else { PAD }, l.h - 19.0, &summary, pal.ink2);
 }
 
@@ -263,5 +426,45 @@ mod tests {
         for i in 1..=80 { s.sample(TaskSnapshot::default(), i * 1000); }
         assert_eq!(s.history.len(), HISTORY);
         assert!(s.confirm.is_none() && s.selected.is_none());
+    }
+
+    #[test]
+    fn resource_history_preserves_measured_zero_and_expires_stale_samples() {
+        let mut s = State::default();
+        s.sample(TaskSnapshot { system_cpu: Some(0.0), ram_used: 3, ram_total: 12,
+            disk_busy: Some(7.5),
+            ..TaskSnapshot::default() }, 0);
+        assert_eq!(s.history[0].values, [Some(0.0), Some(25.0), Some(7.5), None, None, None]);
+        s.tab(View::Performance);
+        s.sample(TaskSnapshot::default(), WINDOW_MS);
+        assert_eq!(s.history.len(), 1);
+        assert_eq!(s.history[0].values, [None; 6]);
+        assert_eq!(used_percent(8, 4), Some(100.0));
+    }
+
+    #[test]
+    fn throughput_uses_shared_binary_units_and_preserves_zero() {
+        let mut s = State::default();
+        s.sample(TaskSnapshot { disk_rates: Some((0, 32_769)), ..TaskSnapshot::default() }, 0);
+        assert_eq!(s.history[0].values[4..], [Some(0.0), Some(32_769.0)]);
+        assert_eq!(rate_scale(&s.history), 65_536.0);
+        assert_eq!(rate_label(1 << 20), "1.0 MiB/s");
+        s.sample(TaskSnapshot::default(), WINDOW_MS);
+        assert_eq!(rate_scale(&s.history), 16_384.0);
+    }
+
+    #[test]
+    fn chart_uses_elapsed_time_and_does_not_connect_stale_samples() {
+        let mut cv = Canvas::new(76, 24, WHITE);
+        let area = Rect::new(6.0, 2.0, 60.0, 20.0);
+        let history = [
+            Sample { at: 0, values: [Some(50.0), None, None, None, None, None] },
+            Sample { at: 2000, values: [Some(50.0), None, None, None, None, None] },
+            Sample { at: 30_000, values: [Some(50.0), None, None, None, None, None] },
+        ];
+        plot(&mut cv, &history, area, 0, 100.0, BLACK, true);
+        assert_ne!(cv.px[11 * 76 + 37], WHITE);
+        assert_eq!(cv.px[11 * 76 + 54], WHITE);
+        assert_eq!(cv.px[11 * 76 + 66], BLACK);
     }
 }

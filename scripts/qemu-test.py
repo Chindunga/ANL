@@ -13,6 +13,8 @@ SER, SOCK, DISK, NVME, USB = "target/serial.log", "target/mon.sock", "target/aur
 KEYS = {' ': 'spc', '/': 'slash', '-': 'minus', '.': 'dot', '~': 'shift-grave_accent', '_': 'shift-minus',
         '"': 'shift-apostrophe', '>': 'shift-dot', ':': 'shift-semicolon', ',': 'comma', '=': 'equal'}
 failures = []
+LOCAL_DNS = os.environ.get("LOCAL_DNS") == "1"
+LOCAL_DNS_NAME = "qemu-test.aurora.invalid"
 
 def log():
     try: return open(SER, errors="replace").read().replace("\r", "")
@@ -27,11 +29,14 @@ def wait_for(pat, after=0, timeout=240):
     failures.append("timeout: " + pat); print("TIMEOUT waiting for", pat); return None
 
 class Qemu:
+    key_delay = 0.04
+
     def __init__(self, tag, args=(), **extra):
         self.tag = tag
         for f in (SER, SOCK):
             if os.path.exists(f): os.remove(f)
-        env = dict(os.environ, HEADLESS="1", SERIAL="file:" + SER, MONITOR=f"unix:{SOCK},server,nowait", **extra)
+        env = dict(os.environ, HEADLESS="1", TEST_SERIAL="1", SERIAL="file:" + SER, MONITOR=f"unix:{SOCK},server,nowait")
+        env.update(extra)
         self.p = subprocess.Popen(["timeout", "1500", "./scripts/run.sh", *args], env=env,
                                   stdout=open(f"target/qemu-{tag}.out", "w"), stderr=subprocess.STDOUT)
         deadline = time.monotonic() + 240
@@ -74,7 +79,7 @@ class Qemu:
     def type(self, text, enter=True):
         for c in text:
             k = KEYS.get(c) or (f"shift-{c.lower()}" if c.isupper() else c)
-            self.mon("sendkey " + k, 0.04)
+            self.mon("sendkey " + k, self.key_delay)
         if enter: self.mon("sendkey ret", 0.04)
     def run(self, line, expect=None):
         n = self.mark(); self.type(line)
@@ -95,6 +100,103 @@ def signin(q, pin=None, who="alice"):
     n = q.mark(); q.type(pin or ALICE_PIN)
     wait_for(r"lock: signed in as " + who, n, 90); wait_for(r"frame: [^\n]*locked=false", n, 30)
 
+
+def dhcp_macs(path):
+    import struct
+    addresses = []
+    with open(path, "rb") as capture:
+        h = capture.read(24)
+        order = {b"\xd4\xc3\xb2\xa1": "<", b"\xa1\xb2\xc3\xd4": ">"}.get(h[:4])
+        if len(h) != 24 or order is None or struct.unpack(order + "I", h[20:24])[0] != 1:
+            raise ValueError("expected a classic Ethernet pcap")
+        while record := capture.read(16):
+            if len(record) != 16:
+                raise ValueError("truncated pcap record")
+            length = struct.unpack(order + "IIII", record)[2]
+            if length > 65536:
+                raise ValueError("oversized pcap record")
+            pkt = capture.read(length)
+            if len(pkt) != length:
+                raise ValueError("truncated pcap frame")
+            # Untagged IPv4, UDP, DHCP client -> server.
+            off = 14 + 4 * (pkt[14] & 15) if len(pkt) >= 34 else 0
+            if off >= 34 and pkt[12:14] == b"\x08\x00" and pkt[23] == 17 \
+                    and pkt[off:off+4] == b"\x00D\x00C":
+                addresses.append(pkt[6:12])
+    return addresses
+
+
+def security_smoke():
+    """Boot normal media with and without a trusted CPU entropy source."""
+    import hashlib
+    root = "target/security-smoke-root.img"
+    with open(root, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    def digest():
+        with open(root, "rb") as image:
+            return hashlib.file_digest(image, "sha256").digest()
+    before = digest()
+    q = Qemu("no-entropy", TEST_SERIAL="0", CPU="max,-rdrand,-rdseed", BOOT="media", DISK=root)
+    try:
+        wait_for(r"trusted CPU entropy unavailable", timeout=60)
+        if re.search(r"First frame presented|aurafs: formatted|\[ ok \] (AHCI|NVMe)", log()):
+            failures.append("unseeded kernel continued into device initialization")
+    finally:
+        q.quit()
+    if digest() != before:
+        failures.append("unseeded kernel altered the root disk")
+
+    addresses = []
+    for i in range(2):
+        capture = f"target/security-boot{i}.pcap"
+        q = Qemu(f"private-media-{i}", TEST_SERIAL="0", BOOT="media", DISK=root, NETDUMP=capture)
+        try:
+            wait_for(r"ChaCha20 DRBG seeded from CPU hardware RNG", timeout=90)
+            wait_for(r"dhcp: lease 10\.0\.2\.15", timeout=90)
+            wait_for(r"First frame presented", timeout=90)
+            # Firmware may print device identification before AuroraOS starts.
+            _, banner, os_trace = log().partition("\nAuroraOS ")
+            leak = re.search(r"test serial tracing enabled|^(cmd|out|frame|lock):|AURORA01", os_trace, re.M)
+            if not banner or leak:
+                failures.append(f"normal AuroraOS trace check failed: {leak.group(0) if leak else 'boot banner missing'}")
+        finally:
+            q.quit()
+        macs = set(dhcp_macs(capture))
+        if len(macs) != 1 or next(iter(macs))[0] & 3 != 2:
+            failures.append("DHCP did not use one locally administered unicast MAC")
+        addresses.append(macs)
+    if addresses[0] & addresses[1]:
+        failures.append("DHCP MAC did not rotate across boots")
+
+def account_smoke():
+    root = "target/admin-only-root.img"
+    with open(root, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    for i in range(2):
+        q = Qemu(f"admin-only-{i}", TEST_SERIAL="0", BOOT="media", DISK=root)
+        try:
+            wait_for(r"First frame presented", timeout=90)
+            shell = r"proc: spawned aush pid \d+ uid 0"
+            if re.search(shell, log()):
+                failures.append("administrator shell started before authentication")
+            mark = q.mark()
+            q.type("admin")
+            wait_for(shell, mark, 60)
+        finally:
+            q.quit()
+    tool = ["cargo", "run", "-q", "-p", "aurafs-tool", "--"]
+    data = subprocess.check_output(tool + ["cat", root, "/etc/aura/users"], text=True)
+    homes = subprocess.check_output(tool + ["ls", root, "/home"], text=True)
+    if len(data.splitlines()) != 1 or not data.startswith("0:admin:admin:") or homes.strip():
+        failures.append("installer did not create an admin-only root")
+
+def dns_check(q):
+    if LOCAL_DNS:
+        q.run("net dns " + LOCAL_DNS_NAME, r"out: [^\n]*address  192\.0\.2\.123")
+    else:
+        q.run("net dns example.com", r"out: [^\n]*address  \d+\.\d+\.\d+\.\d+")
+
+
 # Host-side peers for the network test (the guest reaches the host as 10.0.2.2).
 os.makedirs("target/www", exist_ok=True)
 open("target/www/hello.txt", "w").write("Hello from the host web server\n")
@@ -102,6 +204,24 @@ www = subprocess.Popen([sys.executable, "-m", "http.server", "8080", "-d", "targ
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 echo = subprocess.Popen([sys.executable, "-c", "import socket\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\ns.bind(('0.0.0.0',7777))\nwhile True:\n d,a=s.recvfrom(2048); s.sendto(b'echo: '+d,a)"])
 import atexit; atexit.register(lambda: (www.kill(), echo.kill()))
+
+if LOCAL_DNS:
+    # Opt-in for an isolated network namespace whose resolv.conf lists
+    # 127.0.0.1. QEMU forwards the guest's 10.0.2.3 DNS requests to it.
+    import threading
+    dns_fixture = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    dns_fixture.bind(("127.0.0.1", 53))
+
+    def answer_fixture_queries():
+        question = b"\x09qemu-test\x06aurora\x07invalid\x00\x00\x01\x00\x01"
+        header = b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00"
+        answer = b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\xc0\x00\x02\x7b"
+        while True:
+            data, sender = dns_fixture.recvfrom(512)
+            if data[4:6] == b"\x00\x01" and data[12:12+len(question)] == question:
+                dns_fixture.sendto(data[:2] + header + question + answer, sender)
+
+    threading.Thread(target=answer_fixture_queries, daemon=True).start()
 
 
 # ---------------- boot 3: legacy USB only (keyboard behind a hub on UHCI, mouse on EHCI)
@@ -163,7 +283,7 @@ def boot4():
     q.run("put ~/after-sleep.txt still here after S3")
     q.run("read ~/after-sleep.txt", r"out: still here after S3")
     q.run("tasks", r"out: [^\n]*cpu1")
-    q.run("net dns example.com", r"out: [^\n]*address")
+    dns_check(q)
     q.run("power status", r"out: [^\n]*slept    1 time")
     time.sleep(0.5); q.shot("16-after-sleep")
     time.sleep(0.5)
@@ -622,7 +742,7 @@ def boot9():
         if snr < 30: failures.append(f"audio: HDA {name} waveform SNR {snr:.1f} dB")
 
 # ---------------- boot 10: install media + virtio-gpu shown by the user-mode driver
-INSTALL, ROOT10 = "target/aurora-install.img", "target/b10-root.img"
+INSTALL, ROOT10 = "target/aurora-install-test-serial.img", "target/b10-root.img"
 
 def lit(path):
     """Share of pixels in a screendump that are not near-black."""
@@ -769,41 +889,65 @@ def native_probe_smoke():
         with open(disk, "rb") as f:
             return hashlib.file_digest(f, "sha256").digest()
     before = digest()
-    q = Qemu("native-probe", NATIVE_PROBE="1", VGA="std", DISK=disk)
-    try:
-        wait_for(r"native GPU live probe: RAM root, storage controllers disabled")
-        wait_for(r"native GPU live probe: signed Intel Haswell driver verified")
-        wait_for(r"native GPU live probe: no supported GPU \(8086:0412\); retaining GOP")
-        wait_for(r"First frame presented")
-        if re.search(r"aurafs: formatted blank|drivers: staged|\[ ok \] (AHCI|NVMe|EHCI|UHCI)", log()):
-            failures.append("live GPU probe initialized storage")
-    finally:
-        q.quit()
-    if before != digest():
-        failures.append("live GPU probe changed attached disk")
+    cases = [
+        ("native-probe", (), "no DMAR table"),
+        ("native-probe-dmar", ("-device", "intel-iommu"), "DMAR route candidate only; no isolated domain installed"),
+    ]
+    for tag, args, topology in cases:
+        q = Qemu(tag, args, NATIVE_PROBE="1", VGA="std", DISK=disk)
+        try:
+            wait_for(r"native GPU live probe: RAM root, storage controllers disabled", timeout=45)
+            wait_for(r"native GPU live probe: signed Intel Haswell driver verified", timeout=10)
+            wait_for(r"native GPU live probe: no supported GPU \(8086:0412\); retaining GOP", timeout=10)
+            wait_for(r"Intel VCS: " + re.escape(topology) + r"; DMA submission disabled", timeout=10)
+            wait_for(r"First frame presented", timeout=15)
+            if re.search(r"aurafs: formatted blank|drivers: staged|\[ ok \] (AHCI|NVMe|EHCI|UHCI)|intel-hsw-probe: VCS completion observed", log()):
+                failures.append(tag + ": live probe unexpectedly initialized storage or completed VCS")
+        finally:
+            q.quit()
+        if before != digest():
+            failures.append(tag + ": live GPU probe changed attached disk")
 
 def task_manager_smoke():
-    """Exercise real compositor pixels, desktop input and process ownership."""
+    """Exercise resource graphs, live previews, and process ownership."""
     def require(pat, after=0):
         m = wait_for(pat, after, 45)
         if not m:
             raise RuntimeError("Task Manager smoke did not reach the expected state")
         return m
 
-    def terminal_thumbnail(name):
-        # QEMU PPM, inside the default Terminal card (no graph, title, cursor,
-        # background window or other changing desktop pixels in this region).
+    def screen_pixels(name):
         with open(f"target/shots/{name}.ppm", "rb") as f:
             assert f.readline().strip() == b"P6"
             w, h = map(int, f.readline().split())
             assert (w, h) == (1280, 800) and f.readline().strip() == b"255"
-            pixels = f.read()
+            return w, f.read()
+
+    def terminal_thumbnail(name):
+        # Inside the default Terminal card, away from surrounding chrome.
+        w, pixels = screen_pixels(name)
         return b"".join(pixels[(y*w+554)*3:(y*w+721)*3] for y in range(289, 393))
+
+    def resource_lines(name):
+        # Inspect plot interiors, not labels or legend. Saturating one of the
+        # guest's two vCPUs makes a mid-height CPU plateau, then End drops it.
+        w, pixels = screen_pixels(name)
+        def contains(color, x0, x1, y0, y1):
+            ink = bytes.fromhex(color)
+            return any(pixels[(y*w+x)*3:(y*w+x+1)*3] == ink
+                       for y in range(y0, y1) for x in range(x0, x1))
+        return (contains("117c80", 420, 487, 327, 374)
+                and contains("117c80", 420, 487, 382, 412)
+                and contains("7754bd", 680, 757, 370, 412)
+                and contains("a85b14", 950, 1025, 380, 412)
+                and contains("1e63c4", 420, 487, 493, 574)
+                and contains("ab3466", 420, 487, 493, 574))
 
     disk = "target/task-manager-smoke-root.img"
     with open(disk, "wb") as image:
         image.truncate(32 * 1024 * 1024)
     q = Qemu("task-manager", DISK=disk)
+    q.key_delay = 0.17  # Allow key release and redraw on slow TCG hosts.
     try:
         require(r"frame: [^\n]*locked=true")
         q.home()
@@ -813,7 +957,7 @@ def task_manager_smoke():
         require(r"wm: open Task Manager", n)
         q.shot("task-manager-before")
         n = q.mark(); q.click(628, 335); require(r"tasks: switch Terminal", n)
-        q.run("say Live preview updated from Aurora Terminal", r"out: Live preview updated")
+        q.run("say Live preview updated", r"out: Live preview updated")
         n = q.mark(); q.click(560, 87); require(r"wm: minimise Terminal", n)
         n = q.mark(); q.mon("sendkey ctrl-shift-esc"); require(r"wm: focus Task Manager", n)
         require(r"frame: [^\n]*focus=Task Manager", n)
@@ -851,6 +995,7 @@ def task_manager_smoke():
         q.click(1190, 80)  # Dismiss the welcome toast before capturing the UI.
         n = q.mark(); q.mon("sendkey ctrl-shift-esc"); require(r"wm: open Task Manager", n)
         n = q.mark(); q.mon("sendkey tab"); require(r"tasks: processes \(3 visible\)", n)
+        require(r"resources: cpu=Some\((?:[4-9]\d|100)\.\d+\)", n)
         n = q.mark(); q.click(480, 376); q.click(970, 610)
         require(rf"tasks: confirm pid {spin}\b", n)
         require(r"frame: [^\n]*focus=Task Manager", n)
@@ -861,6 +1006,26 @@ def task_manager_smoke():
         n = q.mark(); q.click(970, 610)
         require(rf"tasks: ended pid {spin}\b", n)
         require(rf"proc: spin \(pid {spin}\) ended by request", n)
+        n = q.mark(); q.mon("sendkey tab"); require(r"tasks: performance", n)
+        require(r"frame: [^\n]*focus=Task Manager", n)
+        require(r"resources: cpu=Some\((?:\d|[1-3]\d)\.\d+\) ram=[1-9]\d*/[1-9]\d* disk=Some\([^\n]+\) gpu=None", n)
+        n = q.mark(); q.click(135, 240); require(r"wm: focus Terminal", n)
+        n = q.mark()
+        q.run("put ~/perf.txt disk telemetry", r"out: wrote")
+        positive = r"(?:[1-9]\d*(?:\.\d+)?|0\.\d*[1-9]\d*)(?:e[+-]?\d+)?"
+        require(rf"resources: [^\n]+ disk=Some\({positive}\) gpu=None rates=Some\(\(\d+, [1-9]\d*\)\) writes=[1-9]\d*", n)
+        n = q.mark()
+        q.run("read ~/perf.txt", r"out: disk telemetry")
+        require(r"resources: [^\n]+ rates=Some\(\([1-9]\d*, \d+\)\)", n)
+        n = q.mark(); q.mon("sendkey ctrl-shift-esc"); require(r"wm: focus Task Manager", n)
+        q.move(1000, 700)
+        for _ in range(8):
+            q.shot("task-manager-performance")
+            if resource_lines("task-manager-performance"):
+                break
+        else:
+            raise RuntimeError("Performance did not render CPU, RAM, disk activity, and both rate traces")
+        n = q.mark(); q.click(290, 250); require(r"tasks: windows", n)
     finally:
         q.quit()
 
@@ -870,9 +1035,45 @@ if os.environ.get("ONLY") == "task-manager":
     print("FAILURES:", failures) if failures else print("TASK MANAGER SMOKE PASSED")
     sys.exit(1 if failures else 0)
 
+if os.environ.get("ONLY") == "performance-live":
+    import hashlib
+    disk = "target/performance-live-unmounted.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    def digest():
+        with open(disk, "rb") as image:
+            return hashlib.file_digest(image, "sha256").digest()
+    before = digest()
+    q = Qemu("performance-live", DISK=disk, RUN_BUILD="0", BOOT="media", TEST_SERIAL="0",
+             BOOTIMG=os.environ.get("BOOTIMG", "target/aurora-performance-live.img"))
+    try:
+        wait_for(r"performance-live: RAM-only diagnostic", timeout=60)
+        m = wait_for(r"performance-live: cpu=Some\(([\d.]+)\) ram_used_bytes=(\d+) ram_total_bytes=(\d+) online_cpus=(\d+)", timeout=60)
+        if not m or not (0 <= float(m[1]) <= 100 and 0 < int(m[2]) <= int(m[3]) and int(m[4]) == 2):
+            failures.append("invalid live telemetry")
+        if "[ ok ] First frame presented" not in log() or re.search(r"\[ ok \] (AHCI|nvme|usb:|dhcp:)", log()):
+            failures.append("live diagnostics did not meet RAM-only presentation requirements")
+        q.shot("task-manager-performance-live")
+    finally:
+        q.quit()
+    if digest() != before:
+        failures.append("RAM-only boot modified the attached blank disk")
+    print("FAILURES:", failures) if failures else print("RAM-ONLY PERFORMANCE SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
 if os.environ.get("ONLY") == "native-probe":
     native_probe_smoke()
     print("FAILURES:", failures) if failures else print("NATIVE PROBE SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
+if os.environ.get("ONLY") == "security-smoke":
+    security_smoke()
+    print("FAILURES:", failures) if failures else print("SECURITY SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
+if os.environ.get("ONLY") == "accounts":
+    account_smoke()
+    print("FAILURES:", failures) if failures else print("ADMIN-ONLY INSTALLER PASSED")
     sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "icons":
@@ -911,12 +1112,40 @@ if os.environ.get("ONLY") == "icons":
     sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "player":
-    disk = "target/player-smoke-root.img"
-    os.environ["DISK"] = disk
-    with open(disk, "wb") as image:
+    DISK = "target/player-smoke-root.img"
+    os.environ["DISK"] = DISK
+    with open(DISK, "wb") as image:
         image.truncate(32 * 1024 * 1024)
     boot9()
     print("FAILURES:", failures) if failures else print("PLAYER SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
+if os.environ.get("ONLY") == "local-dns":
+    if not LOCAL_DNS:
+        sys.exit("local-dns requires LOCAL_DNS=1 in an isolated test namespace")
+    root = "target/local-dns-root.img"
+    with open(root, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    capture = "target/local-dns.pcap"
+    q = Qemu("local-dns", DISK=root, NETDUMP=capture)
+    try:
+        wait_for("First frame presented", timeout=90)
+        q.home()
+        signin(q)
+        n = q.mark()
+        q.click(300, 300)
+        wait_for(r"wm: focus Terminal", n, 30)
+        dns_check(q)
+        n = q.mark()
+        q.type("power sleep 8")
+        wait_for(r"power: going to sleep \(ACPI S3\) for 8 s", n, 30)
+        wait_for(r"resume: e1000 back, DHCP lease 10\.0\.2\.15", n, 45)
+    finally:
+        q.quit()
+    macs = dhcp_macs(capture)
+    if len(macs) < 4 or len(set(macs)) != 1:
+        failures.append("DHCP did not retain the same e1000 address across S3")
+    print("FAILURES:", failures) if failures else print("LOCAL DNS AND S3 MAC PASSED")
     sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "radeon":
@@ -974,7 +1203,7 @@ wait_for(r"usb: [^\n]*HID boot keyboard")
 wait_for(r"usb: [^\n]*HID boot mouse")
 wait_for(r"usb: [^\n]*Mass storage")
 wait_for(r"dhcp: lease 10\.0\.2\.15")
-wait_for(r"NVMe [^\n]*AURORA01")
+wait_for(r"NVMe [^\n]*LBAs")
 wait_for(r"Installed 6 user programs")
 wait_for(r"lock: screen locked \(boot\)")
 q.home()
@@ -1039,7 +1268,7 @@ q.run("net ping 10.0.2.2", r"out: [^\n]*reply from 10\.0\.2\.2")
 q.run("check", r"out: [^\n]*clean")
 time.sleep(0.5); q.shot("11-usb-net")
 q.run("wipe")
-q.run("net dns example.com", r"out: [^\n]*address  \d+\.\d+\.\d+\.\d+")
+dns_check(q)
 q.run("net udp 10.0.2.2 7777 aurora", r"out: [^\n]*echo: aurora")
 q.run("net get 10.0.2.2 8080 /hello.txt", r"out: [^\n]*Hello from the host web server")
 time.sleep(0.5); q.shot("13-network")
@@ -1092,7 +1321,7 @@ q.quit()
 # ---------------- boot 2: same disk -> mount, data survives
 q = Qemu("boot2")
 wait_for("First frame presented")
-m = wait_for(r"aurafs: mounted \"Aurora Disk\" v2 serial \w+, mount #(\d+)")
+m = wait_for(r"aurafs: mounted \"Aurora Disk\" v2, mount #(\d+)")
 if m and int(m.group(1)) < 2: failures.append("mount count did not increase")
 q.home()
 signin(q)

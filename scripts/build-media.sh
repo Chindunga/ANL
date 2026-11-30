@@ -22,13 +22,30 @@ if [[ "${NATIVE_PROBE:-0}" == 1 ]]; then
   FLAGS=(--features native-gpu-probe)
   OUT=target/aurora-native-probe.img
 fi
+if [[ "${PERFORMANCE_LIVE:-0}" == 1 ]]; then
+  if [[ "${NATIVE_PROBE:-0}" == 1 || "${TEST_SERIAL:-0}" == 1 ]]; then
+    echo "PERFORMANCE_LIVE must be built separately from other diagnostics" >&2
+    exit 2
+  fi
+  K=target/performance-live
+  FLAGS=(--features performance-live)
+  OUT=target/aurora-performance-live.img
+fi
+if [[ "${TEST_SERIAL:-0}" == 1 ]]; then
+  # Keep support tooling and diagnostic images separate from normal media.
+  K="$K/test-serial"
+  FLAGS+=(--features test-serial,test-accounts)
+  OUT="${OUT%.img}-test-serial.img"
+fi
 cargo build --release -p aurora-kernel --target kernel/x86_64-aurora-uefi.json --target-dir "$K" \
   -Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec "${FLAGS[@]}"
 EFI="$K/x86_64-aurora-uefi/release/aurora.efi"
-if [[ "${NATIVE_PROBE:-0}" != 1 ]]; then
-  mkdir -p target/esp/EFI/BOOT target/esp/aurora/drivers
-  cp "$EFI" target/esp/EFI/BOOT/BOOTX64.EFI
-  rm -f target/esp/aurora/drivers/{drivers.conf,virtio-gpu,*.adp}
-  for p in "${PACKAGES[@]}"; do cp "target/signed/${p##*/}" target/esp/aurora/drivers/; done
+if [[ "${NATIVE_PROBE:-0}" != 1 && "${PERFORMANCE_LIVE:-0}" != 1 ]]; then
+  ESP=target/esp
+  [[ "${TEST_SERIAL:-0}" != 1 ]] || ESP=target/esp-test-serial
+  mkdir -p "$ESP"/EFI/BOOT "$ESP"/aurora/drivers
+  cp "$EFI" "$ESP"/EFI/BOOT/BOOTX64.EFI
+  rm -f "$ESP"/aurora/drivers/{drivers.conf,virtio-gpu,*.adp}
+  for p in "${PACKAGES[@]}"; do cp "target/signed/${p##*/}" "$ESP/aurora/drivers/"; done
 fi
 AURORA_EFI="$EFI" ./scripts/make-media.sh "${1:-$OUT}"

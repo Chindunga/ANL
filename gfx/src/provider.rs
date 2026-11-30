@@ -73,7 +73,26 @@ pub struct TaskRow {
 }
 
 #[derive(Default)]
+pub struct HardwareSnapshot {
+    pub cpu_model: String,
+    pub pci_functions: usize,
+    pub usb_devices: usize,
+    pub audio_ready: bool,
+    pub ethernet: Option<(Option<u32>, u64, u64)>,
+}
+
+#[derive(Default)]
 pub struct TaskSnapshot {
+    pub system_cpu: Option<f32>,
+    pub ram_used: u64,
+    pub ram_total: u64,
+    /// Percentage of elapsed time spent servicing physical block requests.
+    pub disk_busy: Option<f32>,
+    /// Successfully transferred physical block bytes per second (read, write).
+    pub disk_rates: Option<(u64, u64)>,
+    /// GPU-engine busy time only, never compositor or scanout activity.
+    pub gpu_busy: Option<f32>,
+    pub hardware: Option<HardwareSnapshot>,
     pub worker_cpu: Option<u8>,
     pub workers: usize,
     pub heap_used: u64,
@@ -91,6 +110,7 @@ pub trait Provider {
     fn is_dir(&mut self, path: &str) -> Option<bool>;
     fn search(&mut self, q: &str, limit: usize) -> Vec<Found>;
     fn run(&mut self, line: &str) -> Run;
+    /// Whether the arguments must be excluded from terminal echo and history.
     fn private_command(&self, _line: &str) -> Option<&'static str> { None }
     /// e.g. "27.4 MiB free on Aurora Disk"
     fn free_text(&mut self) -> String;

@@ -1,0 +1,115 @@
+//! System resource accounting. Block requests are issued synchronously on CPU 0.
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use x86_64::instructions::interrupts;
+
+static IDLE_START: AtomicU64 = AtomicU64::new(0);
+static IDLE_TSC: AtomicU64 = AtomicU64::new(0);
+static DISK_TSC: AtomicU64 = AtomicU64::new(0);
+static DISK_SEEN: AtomicBool = AtomicBool::new(false);
+static DISK_READ_BYTES: AtomicU64 = AtomicU64::new(0);
+static DISK_WRITE_BYTES: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "test-serial")]
+static DISK_WRITES: AtomicU64 = AtomicU64::new(0);
+
+fn stamp() -> u64 {
+    unsafe { core::arch::x86_64::_mm_lfence(); core::arch::x86_64::_rdtsc() }
+}
+
+/// The first interrupt ends CPU 0's idle interval before it can switch tasks.
+pub fn halt() {
+    interrupts::disable();
+    IDLE_START.store(stamp(), Relaxed);
+    interrupts::enable_and_hlt();
+    wake();
+}
+
+pub fn wake() {
+    let start = IDLE_START.swap(0, Relaxed);
+    if start != 0 { IDLE_TSC.fetch_add(stamp().saturating_sub(start), Relaxed); }
+}
+
+pub struct BlockIo(Option<u64>);
+impl BlockIo {
+    pub fn begin(physical: bool) -> Self {
+        if physical { DISK_SEEN.store(true, Relaxed); }
+        Self(physical.then(stamp))
+    }
+    pub fn complete(&self, bytes: usize, write: bool) {
+        if self.0.is_none() { return; }
+        if write {
+            DISK_WRITE_BYTES.fetch_add(bytes as u64, Relaxed);
+            #[cfg(feature = "test-serial")]
+            DISK_WRITES.fetch_add(1, Relaxed);
+        } else {
+            DISK_READ_BYTES.fetch_add(bytes as u64, Relaxed);
+        }
+    }
+}
+impl Drop for BlockIo {
+    fn drop(&mut self) {
+        if let Some(start) = self.0 { DISK_TSC.fetch_add(stamp().saturating_sub(start), Relaxed); }
+    }
+}
+
+#[derive(Default)]
+pub struct Recorder {
+    last: Option<Counters>,
+    cpu: Option<f32>,
+    disk: Option<f32>,
+    rates: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Copy)]
+struct Counters { ms: u64, tsc: u64, idle: u64, disk: u64, read: u64, written: u64 }
+impl Counters {
+    fn now(ms: u64) -> Self {
+        Self { ms, tsc: stamp(), idle: IDLE_TSC.load(Relaxed), disk: DISK_TSC.load(Relaxed),
+            read: DISK_READ_BYTES.load(Relaxed), written: DISK_WRITE_BYTES.load(Relaxed) }
+    }
+}
+impl Recorder {
+    pub fn update(&mut self, data: &mut aurora_gfx::provider::TaskSnapshot) {
+        let ms = crate::arch::idt::TICKS.load(Relaxed).saturating_mul(10);
+        let prev = *self.last.get_or_insert_with(|| Counters::now(ms));
+        let interval = ms.saturating_sub(prev.ms);
+        if interval > 2000 {
+            // A closed, locked, or minimized view can leave a long sampling gap.
+            *self = Self { last: Some(Counters::now(ms)), ..Self::default() };
+        } else if interval >= 1000 {
+            let now = Counters::now(ms);
+            let elapsed = now.tsc.saturating_sub(prev.tsc);
+            self.cpu = percent(now.idle.saturating_sub(prev.idle), elapsed).and_then(|idle_pct| {
+                let primary = 100.0 - idle_pct;
+                if data.workers == 0 { Some(primary) }
+                else { data.worker_cpu.map(|workers|
+                    (primary + f32::from(workers) * data.workers as f32) / (1 + data.workers) as f32) }
+            });
+            let disk_seen = DISK_SEEN.load(Relaxed);
+            self.disk = disk_seen.then(|| percent(now.disk.saturating_sub(prev.disk), elapsed)).flatten();
+            let per_second = |delta: u64| delta.saturating_mul(1000) / interval;
+            self.rates = disk_seen.then(|| (per_second(now.read.saturating_sub(prev.read)),
+                per_second(now.written.saturating_sub(prev.written))));
+            self.last = Some(now);
+            #[cfg(feature = "test-serial")]
+            {
+                crate::serial::write_line(&alloc::format!(
+                    "resources: cpu={:?} ram={}/{} disk={:?} gpu={:?} rates={:?} writes={}",
+                    self.cpu, data.ram_used, data.ram_total, self.disk, data.gpu_busy,
+                    self.rates, DISK_WRITES.swap(0, Relaxed)));
+            }
+            if cfg!(feature = "performance-live") {
+                crate::serial::write_line(&alloc::format!(
+                    "performance-live: cpu={:?} ram_used_bytes={} ram_total_bytes={} online_cpus={}",
+                    self.cpu, data.ram_used, data.ram_total, data.workers + 1));
+            }
+        }
+        data.system_cpu = self.cpu;
+        data.disk_busy = self.disk;
+        data.disk_rates = self.rates;
+        // Scanout and framebuffer updates do not measure GPU-engine busy time.
+    }
+}
+
+fn percent(count: u64, total: u64) -> Option<f32> {
+    (total > 0).then(|| count.min(total) as f32 * 100.0 / total as f32)
+}

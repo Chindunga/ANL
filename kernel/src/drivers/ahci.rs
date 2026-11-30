@@ -13,7 +13,6 @@ pub struct Disk {
     buf: u64,    // 4 KiB DMA bounce buffer
     pub sectors: u64,
     pub model: String,
-    pub serial: String,
 }
 
 const CMD_ST: u32 = 1;
@@ -34,12 +33,11 @@ pub fn init(abar: u64) -> (u32, Vec<Disk>) {
         if ssts & 0xF != 3 || r32(base + 0x24) != 0x0000_0101 { continue; } // present + ATA signature
         let mem = frame();
         start_port(base, mem);
-        let mut d = Disk { port: p, base, mem, buf: frame(), sectors: 0, model: String::new(), serial: String::new() };
+        let mut d = Disk { port: p, base, mem, buf: frame(), sectors: 0, model: String::new() };
         if d.command(0xEC, 0, 1, false).is_ok() {
             let id = unsafe { core::slice::from_raw_parts(d.buf as *const u16, 256) };
             let swap = |w: &[u16]| -> Vec<u8> { w.iter().flat_map(|x| [(x >> 8) as u8, *x as u8]).collect() };
             d.model = ascii(&swap(&id[27..47]));
-            d.serial = ascii(&swap(&id[10..20]));
             d.sectors = id[100] as u64 | (id[101] as u64) << 16 | (id[102] as u64) << 32 | (id[103] as u64) << 48;
             if d.sectors == 0 { d.sectors = id[60] as u64 | (id[61] as u64) << 16; }
             out.push(d);

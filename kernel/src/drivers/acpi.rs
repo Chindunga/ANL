@@ -4,6 +4,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use x86_64::instructions::port::Port;
+use crate::intel_media::{self, Topology};
 
 #[derive(Default, Clone)]
 pub struct Acpi {
@@ -25,25 +26,39 @@ pub struct Acpi {
     pub slp_typ_s3: Option<u16>,
     pub facs: u64,
     pub century: u8,
+    pub intel_media: Topology,
 }
 
 unsafe fn rd<T: Copy>(a: u64) -> T { unsafe { core::ptr::read_unaligned(a as *const T) } }
 fn sig(a: u64) -> String { (0..4).map(|i| unsafe { rd::<u8>(a + i) } as char).collect() }
 
-pub fn parse(rsdp: u64) -> Option<Acpi> {
+pub fn parse(rsdp: u64, phys_limit: u64) -> Option<Acpi> {
+    let mapped = |start: u64, len: u64| start != 0 && start.checked_add(len).is_some_and(|end| end <= phys_limit);
     unsafe {
+        if !mapped(rsdp, 20) { return None; }
         if (0..8).map(|i| rd::<u8>(rsdp + i)).collect::<Vec<_>>() != b"RSD PTR " { return None; }
         let mut a = Acpi { revision: rd(rsdp + 15), ..Default::default() };
         a.oem = (0..6).map(|i| rd::<u8>(rsdp + 9 + i) as char).collect::<String>().trim().into();
+        if a.revision >= 2 && !mapped(rsdp, 36) { return None; }
         let (root, wide) = if a.revision >= 2 { (rd::<u64>(rsdp + 24), true) } else { (rd::<u32>(rsdp + 16) as u64, false) };
+        if !mapped(root, 36) { return None; }
         let len: u32 = rd(root + 4);
+        if !(36..=1 << 20).contains(&len) || !mapped(root, u64::from(len)) { return None; }
         let n = (len as u64 - 36) / if wide { 8 } else { 4 };
         for i in 0..n {
             let t = if wide { rd::<u64>(root + 36 + i * 8) } else { rd::<u32>(root + 36 + i * 4) as u64 };
+            if !mapped(t, 36) { continue; }
             let s = sig(t);
             match s.as_str() {
                 "FACP" => fadt(&mut a, t),
                 "APIC" => madt(&mut a, t),
+                "DMAR" => {
+                    let size = rd::<u32>(t + 4) as usize;
+                    a.intel_media = if a.intel_media == Topology::Absent
+                        && (48..=intel_media::MAX_DMAR).contains(&size) && mapped(t, size as u64) {
+                        intel_media::discover(core::slice::from_raw_parts(t as *const u8, size))
+                    } else { Topology::Invalid };
+                }
                 _ => {}
             }
             a.tables.push(s);
