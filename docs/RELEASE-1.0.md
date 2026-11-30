@@ -7,12 +7,28 @@ of a physical boot or as approval to tag a stable 1.0 release.
 | --- | --- |
 | Kernel and storage input validation | Physical block wrappers reject out-of-range requests and short or misaligned buffers. AuraFS validates volume layout and journal destinations before replay. Ethernet rejects erroneous, oversized, or incomplete receive frames. These changes do not constitute an independent audit. |
 | Account provisioning | [One-time enrollment and setup-code reset](ENROLLMENT.md) passed host and QEMU regression checks. The public password is retired; previously changed passwords are preserved. Enrolled-account recovery, secure migration of old keys, and physical validation remain open. |
-| Boot and updates | Preview A/B selector verifies signed manifests and EFI bytes at boot, persists the selected and attempted slots in UEFI NVRAM, and supports manual confirmation and fallback. TPM-backed rollback protection, production keys and revocation, unattended health confirmation, an on-device slot writer, and physical verification remain open. See [Boot and recovery](BOOT-RECOVERY.md). |
+| Boot and updates | The A/B selector requires Secure Boot and a provisioned TPM 2.0 NV counter. It verifies the signed EFI payload and refuses generations below the TPM floor even if UEFI variables are replayed. Physical provisioning and boot, production keys and revocation, unattended health confirmation, and an on-device slot writer remain open. See [Boot and recovery](BOOT-RECOVERY.md). |
 | Kernel and DMA isolation | Started. Boot validates 4 KiB PE image permissions with supervisor write protection; the second CPU checks its own NX and write protection at entry. The AP and S3 trampoline pages are explicit exceptions. User program aliases, native DMA containment, and moving Player's decoder out of ring 0 remain open. |
 | Power loss and data protection | AuraFS v2/v3 writes and flushes replacement extents before journaling metadata. New v3 volumes have an immutable recovery superblock and optional LZ4/Zstd compression. Physical power-loss durability, whole-volume protection, enrolled-admin recovery, and old-key migration remain open. |
 | Advanced storage | Opt-in [AuraFS v4](AURAFS.md) supports read-only snapshots and whole-file reflinks with a journaled extent reference-count B+ tree. The preview gate checks v4 on a QEMU root disk. No in-place migration, encrypted reflinks, or physical crash-consistency evidence. Zoned hot/cold placement is not enabled: the driver and the journal require conventional random writes. |
 | Supported 1.0 scope | Defined below as a candidate only. The preview suite is a regression gate, not release approval or evidence for unsupported configurations. |
 | Physical hardware and independent verification | Open. Boot independent x86-64 UEFI systems and capture firmware, CPU, storage, USB and display evidence. GPU busy counters need a verified hardware provider. Obtain independent security review. |
+
+## TPM-backed A/B rollback milestone
+
+The [TPM rollback revision](https://github.com/storm-trooper21/auroraos/commit/0297a1f376627b133644fddaf66fd413b699f0be)
+passed `AURORA_GATE_DISPOSABLE=1 bash scripts/test-ab.sh` in QEMU with
+OVMF Secure Boot and `swtpm`. An unconfirmed trial left the floor at
+generation 1 and fell back to the confirmed slot. Manual confirmation
+advanced it to generation 2. Replaying generation-1 UEFI variables
+recovered the signed generation-2 slot when present and refused boot
+when only generation 1 remained. The test also refused a missing or
+unprovisioned TPM and rejected a modified payload.
+
+This is a software-TPM result, not physical TPM or firmware validation.
+Deployment needs a provisioned counter, consecutive signed generations,
+and a Secure Boot policy that blocks older selectors and direct boot
+bypasses. TPM measurement and key sealing are separate work.
 
 ## AuraFS v4 snapshot and reflink milestone
 
