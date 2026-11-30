@@ -18,7 +18,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use aurafs::{normalize, AuraFs, BlockDevice, Cred, FsError, NodeKind, Sphere};
 use vfs::{Access, Vfs};
-use aurora_gfx::provider::{style, Effect, Found, Item, Person, Power, Provider, Run};
+use aurora_gfx::provider::{style, Effect, Found, Item, Person, Power, Provider, Run, SignInMode};
 use calls::*;
 use udsp::{Index, Kind, User, Visibility};
 use users::{format_users, parse_users, Account};
@@ -73,6 +73,8 @@ pub struct Session<D: BlockDevice, H: Host> {
     index_dirty: bool,
     fails: u32,
     hold_until: u64,
+    enrollment: Option<[u8; 32]>,
+    fixtures: bool,
 }
 
 /// Daily sleep/wake schedule (`sleep=HH:MM`, `wake=HH:MM`).
@@ -131,25 +133,101 @@ pub fn private_command(line: &str) -> Option<&'static str> {
 fn err(cmd: &str, e: impl AsRef<str>) -> String { format!("{}{}: {}", style::ERR, cmd, e.as_ref()) }
 
 impl<D: BlockDevice, H: Host> Session<D, H> {
-    pub fn new(mut fs: AuraFs<D>, host: H, user: &str) -> Self {
-        let body = fs.read_file(&Cred::KERNEL, "/etc/aura/users").expect("account database unavailable");
-        let body = core::str::from_utf8(&body).expect("invalid account database encoding");
-        let accounts = parse_users(body);
-        // Never recreate known credentials on a damaged or missing database.
-        assert!(accounts.iter().any(|a| a.uid == 0 && a.admin && a.name == "admin" && a.home == "/root")
-            && accounts.len() == body.lines().count()
-            && accounts.iter().enumerate().all(|(i, a)| {
-                (a.uid != 0 || a.admin) && !accounts[..i].iter().any(|b| a.uid == b.uid || a.name == b.name)
-            }), "invalid account database; refusing to start a session");
-        // 0.7 disks: the accounts file belonged to the admin; it moves to the
-        // system owner so it is never encrypted with a user key.
-        if fs.stat(&Cred::KERNEL, "/etc/aura/users").map(|s| s.owner == aurafs::ADMIN_UID).unwrap_or(false) {
-            let _ = fs.chown(&Cred::KERNEL, "/etc/aura/users", aurafs::SYSTEM_UID);
+    #[cfg(any(test, feature = "test-accounts"))]
+    pub fn new(fs: AuraFs<D>, host: H, user: &str) -> Self {
+        let mut s = Self::new_locked(fs, host);
+        s.fixtures = true;
+        if let Some(me) = s.accounts.iter().find(|a| a.name == user).cloned() {
+            s.cwd = me.home.clone();
+            s.me = me;
+        }
+        s
+    }
+
+    pub fn new_locked(mut fs: AuraFs<D>, host: H) -> Self {
+        let mut accounts = Vec::new();
+        let mut enrollment = None;
+        if let (Ok(st), Ok(bytes)) = (fs.stat(&Cred::KERNEL, seed::USERS), fs.read_file(&Cred::KERNEL, seed::USERS)) {
+            if let Ok(body) = core::str::from_utf8(&bytes) {
+                if let Some(hex) = body.strip_prefix(seed::PENDING).and_then(|p| p.strip_suffix('\n')) {
+                    if st.owner == aurafs::SYSTEM_UID && st.sphere == Sphere::Private && st.kind == NodeKind::File {
+                        enrollment = aurora_crypto::unhex_n::<32>(hex);
+                    }
+                } else {
+                    let parsed = parse_users(body);
+                    let valid = parsed.iter().any(|a| a.uid == 0 && a.admin && a.name == "admin" && a.home == "/root")
+                        && parsed.len() == body.lines().count()
+                        && parsed.iter().enumerate().all(|(i, a)| {
+                            a.uid < 65534 && (a.uid == 0 || a.name != "admin")
+                                && !a.name.is_empty() && a.name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                                && !parsed[..i].iter().any(|b| a.uid == b.uid || a.name == b.name)
+                        });
+                    if valid && st.kind == NodeKind::File && st.sphere == Sphere::Private
+                        && (st.owner == aurafs::SYSTEM_UID || (st.owner == aurafs::ADMIN_UID
+                            && fs.chown(&Cred::KERNEL, seed::USERS, aurafs::SYSTEM_UID).is_ok())) {
+                        accounts = parsed;
+                    }
+                }
+            }
         }
         for a in &accounts { if a.vault.is_some() { fs.require_encryption(a.uid); } }
-        let me = accounts.iter().find(|a| a.name == user).cloned().unwrap_or_else(|| accounts[0].clone());
-        let cwd = me.home.clone();
-        Self { fs: Vfs::new(fs), host, accounts, me, cwd, index: Index::new(), index_dirty: true, fails: 0, hold_until: 0 }
+        let me = Account { uid: 65534, name: "guest".into(), admin: false, pin: String::new(), home: "/public".into(), vault: None };
+        Self { fs: Vfs::new(fs), host, accounts, cwd: me.home.clone(), me, index: Index::new(), index_dirty: true,
+            fails: 0, hold_until: 0, enrollment, fixtures: false }
+    }
+
+    fn check_hold(&self) -> Result<(), String> {
+        let now = self.host.uptime_ms();
+        if now < self.hold_until {
+            return Err(format!("Too many attempts; try again in {} s", (self.hold_until - now).div_ceil(1000)));
+        }
+        Ok(())
+    }
+
+    fn failed_attempt(&mut self, reason: &str) -> String {
+        self.fails += 1;
+        if self.fails >= PIN_TRIES {
+            self.fails = 0;
+            self.hold_until = self.host.uptime_ms().saturating_add(PIN_HOLD_MS);
+            return format!("{}; paused for {} s", reason, PIN_HOLD_MS / 1000);
+        }
+        reason.into()
+    }
+
+    fn strong_admin_password(pin: &str) -> bool {
+        (15..=64).contains(&pin.len()) && pin.bytes().all(|b| (32..=126).contains(&b))
+            && pin.trim() == pin && !pin.bytes().all(|b| b == pin.as_bytes()[0])
+    }
+
+    pub fn enroll_admin(&mut self, code: &str, password: &str, confirmation: &str) -> Result<(), String> {
+        use sha2::{Digest, Sha256};
+        let Some(verifier) = self.enrollment.filter(|_| self.accounts.is_empty()) else {
+            return Err("Administrator enrollment is not available".into());
+        };
+        self.check_hold()?;
+        if code.len() != 32 || !code.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !aurora_crypto::ct_eq(&Sha256::digest(code.as_bytes()), &verifier) {
+            return Err(self.failed_attempt("Incorrect setup code"));
+        }
+        if !Self::strong_admin_password(password) || password == code {
+            return Err("Use a different password of 15 to 64 printable characters".into());
+        }
+        if password != confirmation { return Err("Passwords do not match".into()); }
+        let (admin, mut file_key) = Account::create(0, "admin", true, password, "/root", None);
+        zeroize::Zeroize::zeroize(&mut file_key);
+        // Replacing the pending record consumes the code in the same journal
+        // transaction that writes the only admin account. On ambiguous I/O
+        // failure stay locked; only a remount can decide which state survived.
+        self.enrollment = None;
+        let body = format_users(core::slice::from_ref(&admin));
+        self.fs.write_file(&Cred::KERNEL, seed::USERS, body.as_bytes(), false)
+            .and_then(|_| self.fs.sync())
+            .map_err(|_| String::from("Could not save setup; restart and check the disk"))?;
+        self.fs.require_encryption(0);
+        self.accounts.push(admin);
+        self.fails = 0;
+        self.index_dirty = true;
+        Ok(())
     }
 
     pub fn cred(&self) -> Cred { Cred { uid: self.me.uid, admin: self.me.admin } }
@@ -224,15 +302,15 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     /// account's files (and, for the admin, every escrowed key). Other keys
     /// are erased first. Returns status lines.
     pub fn sign_in(&mut self, uid: u32, pin: &str) -> Result<Vec<String>, String> {
-        let now = self.host.uptime_ms();
-        if now < self.hold_until { return Err(format!("too many wrong PINs; try again in {} s", (self.hold_until - now + 999) / 1000)); }
+        self.check_hold()?;
         let Some(i) = self.accounts.iter().position(|a| a.uid == uid) else { return Err(String::from("no such account")) };
         let acc = self.accounts[i].clone();
         let Some(u) = users::check(&acc, pin) else {
-            self.fails += 1;
-            if self.fails >= PIN_TRIES { self.fails = 0; self.hold_until = now + PIN_HOLD_MS; return Err(format!("wrong PIN; sign-in paused for {} s", PIN_HOLD_MS / 1000)); }
-            return Err(String::from("wrong PIN"));
+            return Err(self.failed_attempt("wrong PIN"));
         };
+        if acc.admin && !self.fixtures && (pin == "admin" || pin == "0000") {
+            return Err(self.failed_attempt("Public admin password retired; restore on a fresh install"));
+        }
         self.fails = 0;
         let mut notes = Vec::new();
         let apub = self.admin_public();
@@ -271,7 +349,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
 
     fn save_accounts(&mut self) -> Result<(), FsError> {
         let body = format_users(&self.accounts);
-        self.fs.write_file(&Cred::KERNEL, "/etc/aura/users", body.as_bytes(), false)
+        self.fs.write_file(&Cred::KERNEL, seed::USERS, body.as_bytes(), false)
     }
 
     /// Runs one command line.
@@ -607,7 +685,11 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 if !self.need(a, 2, name, r) { return; }
                 let out = &mut r.lines;
                 let minimum = if cfg!(any(test, feature = "test-accounts")) { 4 } else { 8 };
-                if !(minimum..=32).contains(&a[1].len()) { out.push(err(name, format!("new password must be {} to 32 bytes", minimum))); return; }
+                if self.me.admin && !self.fixtures {
+                    if !Self::strong_admin_password(a[1]) { out.push(err(name, "administrator password must be 15 to 64 printable characters")); return; }
+                } else if !(minimum..=32).contains(&a[1].len()) {
+                    out.push(err(name, format!("new password must be {} to 32 bytes", minimum))); return;
+                }
                 let uid = self.me.uid;
                 // Signing in again verifies the old PIN and loads the keys to re-wrap.
                 if let Err(e) = self.sign_in(uid, a[0]) { out.push(err(name, e)); return; }
@@ -930,6 +1012,16 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
         let mut v: Vec<&Account> = self.accounts.iter().filter(|a| a.uid != aurafs::SYSTEM_UID).collect();
         v.sort_by_key(|a| (a.admin, a.uid));
         v.into_iter().map(|a| Person { name: a.name.clone(), admin: a.admin }).collect()
+    }
+
+    fn sign_in_mode(&self) -> SignInMode {
+        if self.enrollment.is_some() { SignInMode::EnrollAdmin }
+        else if self.accounts.is_empty() { SignInMode::Blocked }
+        else { SignInMode::SignIn }
+    }
+
+    fn enroll_admin(&mut self, code: &str, password: &str, confirmation: &str) -> Result<(), String> {
+        Session::enroll_admin(self, code, password, confirmation)
     }
 
     fn sign_in(&mut self, user: &str, pin: &str) -> Result<(), String> {

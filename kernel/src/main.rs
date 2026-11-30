@@ -106,11 +106,24 @@ const RAM_ONLY: bool = NATIVE_PROBE || PERFORMANCE_LIVE;
 #[cfg(all(feature = "performance-live", any(feature = "native-gpu-probe", feature = "test-accounts", feature = "test-serial")))]
 compile_error!("performance-live must be built separately from other diagnostic modes");
 const TEST_SERIAL: bool = cfg!(feature = "test-serial");
-fn populate_accounts<D: BlockDevice>(fs: &mut AuraFs<D>) -> aurafs::Result<()> {
+fn populate_accounts<D: BlockDevice>(fs: &mut AuraFs<D>, verifier: Option<[u8; 32]>) -> aurafs::Result<()> {
     #[cfg(feature = "test-accounts")]
-    { aush::seed::populate_fixture(fs) }
+    { let _ = verifier; aush::seed::populate_fixture(fs) }
     #[cfg(not(feature = "test-accounts"))]
-    { aush::seed::populate(fs) }
+    { aush::seed::populate(fs, verifier) }
+}
+
+/// Only accept a verifier from the volume that booted this EFI executable.
+/// The verifier can authorize provisioning a blank disk, never an existing root.
+fn read_enrollment_verifier() -> Option<[u8; 32]> {
+    use uefi::proto::media::file::{File, FileAttribute, FileMode};
+    let mut fs = boot::get_image_file_system(boot::image_handle()).ok()?;
+    let mut file = fs.open_volume().ok()?
+        .open(uefi::cstr16!("\\aurora\\enrollment.sha256"), FileMode::Read, FileAttribute::empty()).ok()?
+        .into_regular_file()?;
+    let mut bytes = [0; 33];
+    (file.read(&mut bytes).ok()? == 32 && bytes[..32].iter().any(|&b| b != 0))
+        .then(|| bytes[..32].try_into().unwrap())
 }
 
 /// Read only from the volume that supplied this EFI executable. No storage
@@ -340,6 +353,10 @@ impl Provider for Console {
     fn about(&mut self) -> Vec<(String, String)> { self.s.about() }
     fn complete(&self, pre: &str) -> Vec<String> { self.s.complete(pre) }
     fn accounts(&self) -> Vec<aurora_gfx::provider::Person> { self.s.accounts() }
+    fn sign_in_mode(&self) -> aurora_gfx::provider::SignInMode { self.s.sign_in_mode() }
+    fn enroll_admin(&mut self, code: &str, password: &str, confirmation: &str) -> Result<(), String> {
+        self.s.enroll_admin(code, password, confirmation)
+    }
     fn sign_in(&mut self, user: &str, pin: &str) -> Result<(), String> {
         let before = self.s.me.uid;
         Provider::sign_in(&mut self.s, user, pin)?;
@@ -381,6 +398,7 @@ impl Provider for Console {
 }
 
 fn start_shell(con: &mut Console) -> Option<u32> {
+    if con.s.me.uid == 65534 { return None; }
     let img = PROGRAMS[0].1;
     let (uid, name) = (con.s.me.uid, con.s.me.name.clone());
     match verified("aush", img).and_then(|elf| proc::spawn("aush", elf, uid, &name)) {
@@ -533,7 +551,7 @@ impl BlockDevice for Disk {
 }
 
 /// Mounts AuraFS on `d`, or formats it if blank.
-fn try_root(d: Disk, b0: &[u8], desc: &str, now: u64) -> Option<AuraFs<Disk>> {
+fn try_root(d: Disk, b0: &[u8], desc: &str, now: u64, verifier: Option<[u8; 32]>) -> Option<AuraFs<Disk>> {
     if aurafs::probe(b0) {
         match AuraFs::mount(d, now) {
             Ok(fs) => {
@@ -547,7 +565,7 @@ fn try_root(d: Disk, b0: &[u8], desc: &str, now: u64) -> Option<AuraFs<Disk>> {
         let serial = aurora_crypto::rng::u64();
         match AuraFs::format(d, "Aurora Disk", now, serial) {
             Ok(mut fs) => {
-                populate_accounts(&mut fs).expect("failed to provision the root disk");
+                populate_accounts(&mut fs, verifier).expect("failed to provision the root disk");
                 fs.sync().expect("failed to sync the newly provisioned root disk");
                 let u = fs.usage();
                 klog!("[ ok ] aurafs: formatted blank {}, {} KiB free, journal {} blocks, seeded FHS tree", desc, u.free_blocks * 4, fs.journal_blocks());
@@ -560,7 +578,7 @@ fn try_root(d: Disk, b0: &[u8], desc: &str, now: u64) -> Option<AuraFs<Disk>> {
 
 /// Picks the root volume: the first AuraFS disk (SATA, then NVMe, then IDE),
 /// else the first blank one (formatted), else a RAM volume.
-fn mount_root(now: u64, probes: Vec<hw::Probe>, drives: &mut Vec<String>) -> (AuraFs<Disk>, String, Vec<(Disk, String)>) {
+fn mount_root(now: u64, probes: Vec<hw::Probe>, drives: &mut Vec<String>, verifier: Option<[u8; 32]>) -> (AuraFs<Disk>, String, Vec<(Disk, String)>) {
     let mut cands: Vec<(Disk, Vec<u8>, String)> = Vec::new();
     for mut p in probes {
         let desc = p.describe();
@@ -588,15 +606,18 @@ fn mount_root(now: u64, probes: Vec<hw::Probe>, drives: &mut Vec<String>) -> (Au
         let mut b = alloc::vec![0u8; aurafs::BLOCK];
         n >= d.block_count() || (d.read_block(n, &mut b).is_ok() && b.iter().all(|&x| x == 0))
     });
-    let pick = cands.iter().position(|c| aurafs::probe(&c.1)).or_else(|| cands.iter_mut().position(|c| blank(&mut c.0, &c.1)));
+    let pick = cands.iter().position(|c| aurafs::probe(&c.1)).or_else(|| {
+        if verifier.is_some() || cfg!(feature = "test-accounts") { cands.iter_mut().position(|c| blank(&mut c.0, &c.1)) }
+        else { None }
+    });
     if let Some(i) = pick {
         let (d, b0, desc) = cands.swap_remove(i);
-        if let Some(fs) = try_root(d, &b0, &desc, now) {
+        if let Some(fs) = try_root(d, &b0, &desc, now, verifier) {
             for l in drives.iter_mut() { if l.starts_with(&desc) { *l = format!("{}  [AuraFS]  root /", desc); } }
             return (fs, desc, cands.into_iter().map(|c| (c.0, c.2)).collect());
         }
     } else {
-        klog!("[warn] no AuraFS or blank disk found; other disks are left untouched");
+        klog!("[warn] no AuraFS root or authorized blank install target; other disks are left untouched");
     }
     let (fs, label) = ram_root(now, drives);
     (fs, label, cands.into_iter().map(|c| (c.0, c.2)).collect())
@@ -604,7 +625,7 @@ fn mount_root(now: u64, probes: Vec<hw::Probe>, drives: &mut Vec<String>) -> (Au
 
 fn ram_root(now: u64, drives: &mut Vec<String>) -> (AuraFs<Disk>, String) {
     let mut fs = AuraFs::format(Disk::Ram(Volatile(aurafs::RamDisk::new(4096))), "Aurora RAM", now, 1).expect("ramfs");
-    populate_accounts(&mut fs).expect("failed to provision RAM root");
+    populate_accounts(&mut fs, None).expect("failed to provision RAM root");
     klog!("[warn] aurafs: using a 16 MiB RAM volume (changes are lost at power off)");
     drives.push(String::from("ram0  16 MiB RAM volume  root /"));
     (fs, String::from("RAM volume (no disk)"))
@@ -769,6 +790,7 @@ fn efi_main() -> Status {
         if probe.is_none() { klog!("[warn] native GPU live probe: could not read driver from EFI boot volume"); }
         probe
     } else { None };
+    let enrollment_verifier = if RAM_ONLY || cfg!(feature = "test-accounts") { None } else { read_enrollment_verifier() };
     if gop_handle.is_none() { klog!("[info] no UEFI GOP; using {}x{} RAM screen buffer for a staged display driver", fb.w, fb.h); }
     else if fb.shadow { klog!("[ ok ] UEFI GOP {}x{} Blt only (no framebuffer): desktop draws into a {} KiB RAM screen buffer at {:#x} for the display driver", fb.w, fb.h, fb.w * fb.h * 4 / 1024, fb.ptr as usize); }
     else { klog!("[ ok ] UEFI GOP {}x{} {}", fb.w, fb.h, if fb.rgb { "RGB" } else { "BGR" }); }
@@ -897,7 +919,7 @@ fn efi_main() -> Status {
     let (mut fs, disk, others) = if RAM_ONLY {
         let (fs, label) = ram_root(now.epoch(), &mut drives);
         (fs, label, Vec::new())
-    } else { mount_root(now.epoch(), probes, &mut drives) };
+    } else { mount_root(now.epoch(), probes, &mut drives, enrollment_verifier) };
     hw.drives = drives;
     let rec = format!("{} mount #{} {}\n", now.iso(), fs.mounts(), VERSION);
     let _ = fs.write_file(&Cred::KERNEL, "/var/log/boot.log", rec.as_bytes(), true);
@@ -917,8 +939,11 @@ fn efi_main() -> Status {
     // 6. Session + desktop.
     let display = if fb.shadow { format!("{}x{} RAM screen buffer (user-mode display driver)", fb.w, fb.h) } else { format!("{}x{} UEFI GOP", fb.w, fb.h) };
     let host = Kernel { phys: usable, cpu: hw::cpu_brand(), display, disk, hw, drivers: udrv::Drivers::new() };
-    let user = if cfg!(feature = "test-accounts") { "alice" } else { "admin" };
+    let user = "alice";
+    #[cfg(feature = "test-accounts")]
     let mut session = Session::new(fs, host, user);
+    #[cfg(not(feature = "test-accounts"))]
+    let mut session = Session::new_locked(fs, host);
     {
         let mut drives = core::mem::take(&mut session.host.hw.drives);
         mount_others(&mut session.fs, others, &mut drives, now.epoch());

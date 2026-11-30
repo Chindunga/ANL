@@ -169,26 +169,80 @@ def security_smoke():
         failures.append("DHCP MAC did not rotate across boots")
 
 def account_smoke():
-    root = "target/admin-only-root.img"
+    import glob, hashlib, pathlib, stat
+    if os.environ.get("RUN_BUILD", "1") == "1":
+        subprocess.run(["bash", "./scripts/build-media.sh"], check=True, env=dict(os.environ, TEST_SERIAL="0"))
+    media = os.environ.get("BOOTIMG", "target/aurora-install.img")
+    verifier = subprocess.check_output(["mtype", "-i", media + "@@1M", "::/aurora/enrollment.sha256"],
+                                       env=dict(os.environ, MTOOLS_SKIP_CHECK="1"))
+    candidates = []
+    for name in glob.glob(media + ".setup-code.*"):
+        c = pathlib.Path(name).read_bytes().strip()
+        if hashlib.sha256(c).digest() == verifier:
+            candidates.append((name, c))
+    if len(candidates) != 1:
+        raise RuntimeError("expected exactly one matching private code file")
+    name, code_bytes = candidates[0]
+    assert stat.S_IMODE(os.stat(name).st_mode) == 0o600
+    assert len(verifier) == 32 and code_bytes not in pathlib.Path(media).read_bytes()
+    code = code_bytes.decode("ascii")
+    password = "dummy aurora admin 67"
+    root = "target/enrollment-root.img"
     with open(root, "wb") as image:
         image.truncate(32 * 1024 * 1024)
-    for i in range(2):
-        q = Qemu(f"admin-only-{i}", TEST_SERIAL="0", BOOT="media", DISK=root)
-        try:
-            wait_for(r"First frame presented", timeout=90)
-            shell = r"proc: spawned aush pid \d+ uid 0"
-            if re.search(shell, log()):
-                failures.append("administrator shell started before authentication")
-            mark = q.mark()
-            q.type("admin")
-            wait_for(shell, mark, 60)
-        finally:
-            q.quit()
     tool = ["cargo", "run", "-q", "-p", "aurafs-tool", "--"]
+    shell = r"proc: spawned aush pid \d+ uid 0"
+
+    def no_shell():
+        time.sleep(2.0)
+        if re.search(shell, log()):
+            failures.append("administrator shell started before sign-in")
+
+    def setup(q, c, p, repeated):
+        for field in (c, p, repeated):
+            q.type(field)
+            time.sleep(0.5)
+
+    def boot(tag):
+        return Qemu(tag, TEST_SERIAL="0", RUN_BUILD="0", BOOT="media", BOOTIMG=media, DISK=root)
+
+    q = boot("enrollment-rejected")
+    try:
+        wait_for(r"First frame presented", timeout=90)
+        q.shot("enrollment-first-boot")
+        setup(q, ("1" if code[0] == "0" else "0") + code[1:], password, password)
+        setup(q, code, password, "different dummy password")
+        no_shell()
+    finally:
+        q.quit()
+    pending = subprocess.check_output(tool + ["cat", root, "/etc/aura/users"], text=True)
+    assert pending == "aurora-enrollment-v1 " + verifier.hex() + "\n", "rejected input modified the pending record"
+
+    q = boot("enrollment-created")
+    try:
+        wait_for(r"First frame presented", timeout=90)
+        setup(q, code, password, password)
+        no_shell()
+        q.type("admin")
+        no_shell()
+    finally:
+        q.quit()
     data = subprocess.check_output(tool + ["cat", root, "/etc/aura/users"], text=True)
     homes = subprocess.check_output(tool + ["ls", root, "/home"], text=True)
-    if len(data.splitlines()) != 1 or not data.startswith("0:admin:admin:") or homes.strip():
-        failures.append("installer did not create an admin-only root")
+    assert len(data.splitlines()) == 1 and data.startswith("0:admin:admin:argon2id$") and not homes.strip()
+    assert code not in data and password not in data
+    q = boot("enrollment-persisted")
+    try:
+        wait_for(r"First frame presented", timeout=90)
+        q.type(code)
+        no_shell()
+        q.type(password)
+        wait_for(shell, timeout=60)
+    finally:
+        q.quit()
+    for tag in ("rejected", "created", "persisted"):
+        trace = pathlib.Path(f"target/serial-enrollment-{tag}.log").read_text(errors="replace")
+        assert code not in trace and password not in trace, "interactive credential leaked to serial"
 
 def dns_check(q):
     if LOCAL_DNS:
@@ -1073,7 +1127,7 @@ if os.environ.get("ONLY") == "security-smoke":
 
 if os.environ.get("ONLY") == "accounts":
     account_smoke()
-    print("FAILURES:", failures) if failures else print("ADMIN-ONLY INSTALLER PASSED")
+    print("FAILURES:", failures) if failures else print("AUTHENTICATED FIRST-BOOT ENROLLMENT PASSED")
     sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "icons":

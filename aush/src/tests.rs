@@ -23,26 +23,74 @@ fn session(user: &str) -> Session<RamDisk, MockHost> {
 fn text(r: &Run) -> String { r.lines.join("\n") }
 
 #[test]
-fn release_seed_only_has_admin_and_can_enroll_a_standard_user() {
+fn first_boot_authenticates_once_and_persists_only_the_admin() {
+    use sha2::{Digest, Sha256};
+    const CODE: &str = "0123456789abcdef0123456789abcdef";
+    const PASS: &str = "test-admin-password-47";
     users::set_cost(aurora_crypto::kdf::Cost { m_kib: 64, t: 1, p: 1 });
     let mut fs = AuraFs::format(RamDisk::new(4096), "Fresh Aurora", 1, 1).unwrap();
-    seed::populate(&mut fs).unwrap();
+    seed::populate(&mut fs, Some(Sha256::digest(CODE).into())).unwrap();
     assert!(fs.stat(&Cred::KERNEL, "/home/alice").is_err());
     assert!(fs.stat(&Cred::KERNEL, "/home/bob").is_err());
-    let mut s = Session::new(fs, MockHost, "admin");
-    assert_eq!(s.accounts.len(), 1);
-    assert!(s.sign_in(0, "0000").is_err());
-    assert!(s.sign_in(0, "admin").is_ok());
-    assert!(text(&s.exec("repin admin Test-Admin-47")).contains("PIN changed"));
+    let mut s = Session::new_locked(fs, MockHost);
+    assert!(!s.cred().admin && Provider::accounts(&s).is_empty());
+    assert_eq!(s.sign_in_mode(), SignInMode::EnrollAdmin);
     assert!(s.sign_in(0, "admin").is_err());
-    assert!(s.sign_in(0, "Test-Admin-47").is_ok());
+    assert!(s.enroll_admin("11111111111111111111111111111111", PASS, PASS).is_err());
+    assert!(s.enroll_admin(CODE, "admin", "admin").is_err());
+    assert!(s.enroll_admin(CODE, PASS, "not the same password").is_err());
+    assert!(s.enroll_admin(CODE, CODE, CODE).is_err());
+    assert!(s.fs.read_file(&s.cred(), seed::USERS).is_err());
+    assert!(s.accounts.is_empty());
+    for _ in 0..4 { assert!(s.enroll_admin("bad", PASS, PASS).is_err()); }
+    assert!(s.enroll_admin(CODE, PASS, PASS).unwrap_err().contains("Too many attempts"));
+    let mut s = Session::new_locked(AuraFs::mount(s.fs.into_device(), 2).unwrap(), MockHost);
+    s.enroll_admin(CODE, PASS, PASS).unwrap();
+    assert_eq!(s.accounts.len(), 1);
+    assert!(!s.cred().admin && s.fs.key_of(0).is_none());
+    assert!(s.enroll_admin(CODE, PASS, PASS).is_err());
+    let db = s.fs.read_file(&Cred::KERNEL, seed::USERS).unwrap();
+    assert!(!db.windows(CODE.len()).any(|part| part == CODE.as_bytes()));
+    assert!(!db.windows(PASS.len()).any(|part| part == PASS.as_bytes()));
+    let mut s = Session::new_locked(AuraFs::mount(s.fs.into_device(), 3).unwrap(), MockHost);
+    assert_eq!(s.sign_in_mode(), SignInMode::SignIn);
+    assert!(s.enroll_admin(CODE, PASS, PASS).is_err());
+    assert!(s.sign_in(0, "admin").is_err());
+    Provider::sign_in(&mut s, "admin", PASS).unwrap();
+    assert!(s.cred().admin);
     assert!(text(&s.exec("enrol carol Running-Cloud-42")).contains("created carol"));
-    let mut s = Session::new(AuraFs::mount(s.fs.into_device(), 2).unwrap(), MockHost, "carol");
+    let mut s = Session::new_locked(AuraFs::mount(s.fs.into_device(), 4).unwrap(), MockHost);
+    Provider::sign_in(&mut s, "carol", "Running-Cloud-42").unwrap();
     assert!(!s.cred().admin);
-    assert!(s.sign_in(s.cred().uid, "Running-Cloud-42").is_ok());
     assert!(text(&s.exec("read /root/audit report.txt")).contains("denied"));
     assert_eq!(private_command("0x34 old new"), Some("repin"));
     assert_eq!(private_command("  \"useradd\" carol secret"), Some("enrol"));
+}
+
+#[test]
+fn existing_and_unusable_databases_never_open_enrollment() {
+    users::set_cost(aurora_crypto::kdf::Cost { m_kib: 64, t: 1, p: 1 });
+    for stored in [Some("admin"), Some("already-private-67"), Some("corrupt"), None] {
+        let mut fs = AuraFs::format(RamDisk::new(4096), "Existing", 1, 1).unwrap();
+        seed::populate(&mut fs, None).unwrap();
+        if let Some(pw) = stored {
+            let body = if pw == "corrupt" { seed::PENDING.to_string() } else {
+                format_users(&[Account::create(0, "admin", true, pw, "/root", None).0])
+            };
+            fs.provision_file(seed::USERS, aurafs::SYSTEM_UID, Sphere::Private, NodeKind::File, body.as_bytes()).unwrap();
+        }
+        let mut s = Session::new_locked(fs, MockHost);
+        assert!(!s.cred().admin);
+        assert!(s.enroll_admin("00000000000000000000000000000000", "new password test", "new password test").is_err());
+        match stored {
+            Some("admin") => {
+                assert!(Provider::sign_in(&mut s, "admin", "admin").unwrap_err().contains("retired"));
+                assert!(!s.cred().admin && s.fs.key_of(0).is_none());
+            }
+            Some("already-private-67") => assert!(Provider::sign_in(&mut s, "admin", "already-private-67").is_ok()),
+            _ => assert_eq!(s.sign_in_mode(), SignInMode::Blocked),
+        }
+    }
 }
 
 #[test]

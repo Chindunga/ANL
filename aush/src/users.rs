@@ -24,6 +24,7 @@ use aurora_crypto::{aead, ct_eq, kdf, sealbox, unhex_n};
 pub use aurora_crypto::{hex, unhex};
 use core::sync::atomic::{AtomicU32, Ordering};
 use sha2::Sha256;
+use zeroize::Zeroizing;
 
 static COST_M: AtomicU32 = AtomicU32::new(kdf::DEFAULT.m_kib);
 static COST_T: AtomicU32 = AtomicU32::new(kdf::DEFAULT.t);
@@ -49,7 +50,7 @@ pub struct Account { pub uid: u32, pub name: String, pub admin: bool, pub pin: S
 /// Result of a successful PIN check.
 pub struct Unlocked { pub legacy: bool, pub kek: Option<[u8; 32]> }
 
-fn secret(name: &str, pin: &str) -> String { format!("aurora:{}:{}", name, pin) }
+fn secret(name: &str, pin: &str) -> Zeroizing<String> { Zeroizing::new(format!("aurora:{}:{}", name, pin)) }
 
 /// New Argon2id record and its key-encryption key.
 pub fn record(name: &str, pin: &str) -> (String, [u8; 32]) {

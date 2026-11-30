@@ -17,6 +17,9 @@ pub struct Item {
 pub struct Person { pub name: String, pub admin: bool }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignInMode { SignIn, EnrollAdmin, Blocked }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Power { Sleep, Restart, ShutDown }
 
 #[derive(Clone, Debug)]
@@ -128,6 +131,11 @@ pub trait Provider {
     fn complete(&self, prefix: &str) -> Vec<String>;
     /// Accounts for the sign-in screen.
     fn accounts(&self) -> Vec<Person> { Vec::new() }
+    fn sign_in_mode(&self) -> SignInMode { SignInMode::SignIn }
+    /// Trusted local setup only. No shell, network, or user-mode service calls this.
+    fn enroll_admin(&mut self, _code: &str, _password: &str, _confirmation: &str) -> Result<(), String> {
+        Err(String::from("Administrator enrollment is not available"))
+    }
     /// Checks a PIN and makes `user` the session user (unlocking their files).
     fn sign_in(&mut self, _user: &str, _pin: &str) -> Result<(), String> { Err(String::from("sign-in is not available")) }
     /// Sleep, restart or shut down from the sign-in screen.

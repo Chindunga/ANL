@@ -1,9 +1,14 @@
 //! First-boot provisioning: a Linux-style hierarchy (FHS) with Aurora's
 //! additions (`/public`, `/apps`) and one administrator on normal media.
-use crate::users::{format_users, Account};
 use alloc::string::String;
+#[cfg(any(test, feature = "test-accounts"))]
+use crate::users::{format_users, Account};
+#[cfg(any(test, feature = "test-accounts"))]
 use alloc::vec;
 use aurafs::{AuraFs, BlockDevice, NodeKind, Result, Sphere};
+
+pub const USERS: &str = "/etc/aura/users";
+pub const PENDING: &str = "aurora-enrollment-v1 ";
 
 #[cfg(any(test, feature = "test-accounts"))]
 fn fixture_accounts() -> (alloc::vec::Vec<Account>, alloc::vec::Vec<(u32, [u8; 32])>) {
@@ -14,14 +19,26 @@ fn fixture_accounts() -> (alloc::vec::Vec<Account>, alloc::vec::Vec<(u32, [u8; 3
     (vec![admin, alice, bob], vec![(0, ak), (1000, a), (1001, b)])
 }
 
-pub fn populate<D: BlockDevice>(fs: &mut AuraFs<D>) -> Result<()> {
-    populate_with(fs, false)
+pub fn populate<D: BlockDevice>(fs: &mut AuraFs<D>, verifier: Option<[u8; 32]>) -> Result<()> {
+    populate_with(fs, false)?;
+    if let Some(v) = verifier {
+        let pending = alloc::format!("{}{}\n", PENDING, aurora_crypto::hex(&v));
+        fs.provision_file(USERS, aurafs::SYSTEM_UID, Sphere::Private, NodeKind::File, pending.as_bytes())?;
+        fs.sync()?;
+    }
+    Ok(())
 }
 
 /// Deliberately weak disposable fixtures for multi-user regression testing.
 #[cfg(any(test, feature = "test-accounts"))]
 pub fn populate_fixture<D: BlockDevice>(fs: &mut AuraFs<D>) -> Result<()> {
-    populate_with(fs, true)
+    populate_with(fs, true)?;
+    let (accounts, keys) = fixture_accounts();
+    fs.provision_file(USERS, aurafs::SYSTEM_UID, Sphere::Private, NodeKind::File, format_users(&accounts).as_bytes())?;
+    fs.commit()?;
+    for (uid, k) in keys { fs.unlock(uid, k); fs.encrypt_owned(uid)?; }
+    fs.lock_all();
+    Ok(())
 }
 
 fn populate_with<D: BlockDevice>(fs: &mut AuraFs<D>, fixtures: bool) -> Result<()> {
@@ -59,23 +76,13 @@ fn populate_with<D: BlockDevice>(fs: &mut AuraFs<D>, fixtures: bool) -> Result<(
         ("/public/Team/roadmap.md", 0, Public, "# Roadmap\n\n1. AuraFS on disk  (done)\n2. Mouse + windows  (done)\n3. Scheduler and user mode\n4. Networking\n"),
     ];
     for (p, o, s, body) in files {
-        if *o == 0 || fixtures { fs.provision_file(p, *o, *s, File, body.as_bytes())?; }
+        if fixtures || (*o == 0 && *s != Private) { fs.provision_file(p, *o, *s, File, body.as_bytes())?; }
     }
     for app in ["Files", "Terminal", "Find", "Settings", "Notes"] {
         let mut p = String::from("/apps/"); p.push_str(app); p.push_str(".app");
         let mut body = String::from("name="); body.push_str(app); body.push_str("\nkind=builtin\n");
         fs.provision_file(&p, 0, System, App, body.as_bytes())?;
     }
-    let (admin, key) = Account::create(0, "admin", true, "admin", "/root", None);
-    let (accounts, keys) = (vec![admin], vec![(0, key)]);
-    #[cfg(any(test, feature = "test-accounts"))]
-    let (accounts, keys) = if fixtures { fixture_accounts() } else { (accounts, keys) };
-    fs.provision_file("/etc/aura/users", aurafs::SYSTEM_UID, Private, File, format_users(&accounts).as_bytes())?;
     fs.provision_file("/var/log/boot.log", 0, System, File, b"")?;
-    fs.commit()?;
-    // Encrypt every Private file with its owner's key, then forget the keys:
-    // from here on only the right PIN (or the admin's escrow key) opens them.
-    for (uid, k) in keys { fs.unlock(uid, k); fs.encrypt_owned(uid)?; }
-    fs.lock_all();
-    Ok(())
+    fs.commit()
 }

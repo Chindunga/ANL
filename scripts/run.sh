@@ -12,8 +12,10 @@ if [[ "${NATIVE_PROBE:-0}" == 1 ]]; then
   BOOT=media
   BOOTIMG=${BOOTIMG:-target/aurora-native-probe${SUFFIX}.img}
 fi
-# BOOT=media boots from that image instead of the host folder target/esp.
-if [[ "${BOOT:-esp}" == "media" ]]; then BOOT_ARGS=(-drive if=ide,index=0,format=raw,file="${BOOTIMG:-target/aurora-install${SUFFIX}.img}")
+# Production enrollment requires packaged media. Keep the fixture ESP available for development.
+DEFAULT_BOOT=media
+[[ -z "$SUFFIX" ]] || DEFAULT_BOOT=esp
+if [[ "${BOOT:-$DEFAULT_BOOT}" == "media" ]]; then BOOT_ARGS=(-drive if=ide,index=0,format=raw,file="${BOOTIMG:-target/aurora-install${SUFFIX}.img}")
 else BOOT_ARGS=(-drive if=ide,index=0,format=raw,file="fat:rw:target/esp${SUFFIX}"); fi
 # Select a display powered by a staged user-mode driver rather than linear GOP.
 VGA_ARGS=()

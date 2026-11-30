@@ -18,3 +18,4 @@ hmac = { version = "0.12", default-features = false }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 crc32fast = { version = "1", default-features = false }
+zeroize = { version = "1", default-features = false, features = ["alloc"] }

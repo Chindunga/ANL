@@ -32,8 +32,27 @@ I="$OUT@@1M"
 mmd -i "$I" ::/EFI ::/EFI/BOOT ::/aurora ::/aurora/drivers
 mcopy -i "$I" "$EFI" ::/EFI/BOOT/BOOTX64.EFI
 T=$(mktemp)
-trap 'rm -f "$T"' EXIT
+V=
+CODE=
+KEEP_CODE=0
+trap 'rm -f "$T"; if [[ -n "$V" ]]; then rm -f "$V"; fi; if [[ -n "$CODE" && "$KEEP_CODE" == 0 ]]; then rm -f "$CODE"; fi' EXIT
 { echo "AuroraOS installation media"; echo; sha256sum "$EFI" | awk '{print $1"  EFI/BOOT/BOOTX64.EFI"}'; } > "$T"
+if [[ "${TEST_SERIAL:-0}" != 1 && "${NATIVE_PROBE:-0}" != 1 && "${PERFORMANCE_LIVE:-0}" != 1 ]]; then
+  CODE=$(mktemp "${OUT}.setup-code.XXXXXXXX")
+  V=$(mktemp)
+  python3 - "$CODE" "$V" <<'PY'
+import hashlib
+import pathlib
+import secrets
+import sys
+
+code = secrets.token_hex(16).encode("ascii")
+pathlib.Path(sys.argv[1]).write_bytes(code + b"\n")
+pathlib.Path(sys.argv[2]).write_bytes(hashlib.sha256(code).digest())
+PY
+  mcopy -i "$I" "$V" ::/aurora/enrollment.sha256
+  sha256sum "$V" | awk '{print $1"  aurora/enrollment.sha256"}' >> "$T"
+fi
 if [[ -n "$DRV" ]]; then
   mcopy -i "$I" "$DRV" ::/aurora/drivers/drivers.conf
   sha256sum "$DRV" | awk '{print $1"  aurora/drivers/drivers.conf"}' >> "$T"
@@ -45,4 +64,8 @@ for n in "${NAMES[@]}"; do
   sha256sum "$f" | awk -v n="$n" '{print $1"  aurora/drivers/"n}' >> "$T"
 done
 mcopy -i "$I" "$T" ::/aurora/MANIFEST.txt
+KEEP_CODE=1
 echo "make-media: $OUT (kernel + ${#NAMES[@]} driver(s): ${NAMES[*]})"
+if [[ -n "$CODE" ]]; then
+  echo "Private one-time setup code file (keep off the boot media): $CODE"
+fi

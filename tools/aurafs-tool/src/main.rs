@@ -27,7 +27,7 @@ fn main() {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
             let mut fs = AuraFs::format(RamDisk::new(mib * 1024 * 1024 / BLOCK), "Aurora Disk", now, now ^ 0xA0A0_5EED)
                 .unwrap_or_else(|e| die(format!("format: {e:?}")));
-            aush::seed::populate(&mut fs).unwrap_or_else(|e| die(format!("seed: {e:?}")));
+            aush::seed::populate(&mut fs, None).unwrap_or_else(|e| die(format!("seed: {e:?}")));
             fs.sync().unwrap();
             let u = fs.usage();
             std::fs::write(img, fs.into_device().into_bytes()).unwrap_or_else(|e| die(e));

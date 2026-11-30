@@ -1,13 +1,19 @@
 # AuroraOS security baseline
 
 AuroraOS is a development OS, not an assessed or certified platform. Treat
-installer images and generated signing keys as development material. The
-normal image seeds only `admin`, with the intentionally public initial
-password `admin`. Change it before storing sensitive data; there is no
-authenticated first-boot enrollment. Existing disks are not migrated.
+installer images and generated signing keys as development material. Normal
+media requires authenticated first-boot enrollment. An existing private
+administrator credential remains valid, while the retired public credential
+cannot sign in. Enrollment cannot reset an existing installation.
 
 ## Implemented controls
 
+- **Enrollment:** The trusted installer supplies a verifier for a randomly
+  generated setup code kept separately by the owner. A blank local root
+  receives a pending record, not an account. The local setup screen replaces
+  that record with one Argon2id administrator account; a separate sign-in is
+  required. See [the enrollment guide](ENROLLMENT.md) for the trust boundary,
+  upgrade precautions, and recovery limitations.
 - **Entropy:** The kernel refuses to begin PCI device bring-up, mount or
   format storage, or provision accounts without a successful CPU-backed seed.
   Reseeding also requires successful hardware samples. Hosts building for
@@ -34,9 +40,9 @@ authenticated first-boot enrollment. Existing disks are not migrated.
 
 ## Release gates
 
-- **Provisioning:** Replace the public initial credential with authenticated first-boot
-  enrollment, a high-entropy recovery mechanism, and a credentials migration
-  path for existing volumes. Replace inline credential arguments with
+- **Provisioning follow-up:** Add a high-entropy recovery mechanism and a
+  migration tool for volumes whose original keys were protected by the old
+  public password. Replace inline terminal credential arguments with
   secret prompts. Credential arguments are omitted from desktop history and
   echo, but visible while being typed; diagnostic serial still captures them.
   Administrator escrow is intentional and must be clearly disclosed.

@@ -86,6 +86,7 @@ dependencies = [
  "fontdue",
  "libm",
  "udsp",
+ "zeroize",
 ]
 
 [[package]]
@@ -169,6 +170,7 @@ dependencies = [
  "pbkdf2",
  "sha2",
  "udsp",
+ "zeroize",
 ]
 
 [[package]]

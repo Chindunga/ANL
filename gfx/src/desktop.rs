@@ -11,6 +11,7 @@ use crate::apps::{self, FilesState, NotesState, PlayerState, SettingsState, Term
 use crate::canvas::{sd_rrect, Canvas, Color};
 use crate::chrome::{self, BarInfo, FindView, ShelfItem, Sprite};
 use crate::lock::{self, LockState, Toast};
+use crate::provider::SignInMode;
 use crate::provider::{Effect, Found, MediaCtl, Provider};
 use crate::task_manager::{self, Layout as TaskLayout, View as TaskView};
 use crate::text::Fonts;
@@ -577,7 +578,8 @@ impl Desktop {
         self.find_open = false;
         self.drag = None;
         self.resize = None;
-        self.locked = Some(LockState { people, sel, pin: String::new(), msg: String::new(), err: false, pending: false, shown: false });
+        self.locked = Some(LockState { mode: p.sign_in_mode(), step: 0, code: lock::secret_field(), password: lock::secret_field(),
+            people, sel, pin: lock::secret_field(), msg: String::new(), err: false, pending: false, shown: false });
         if self.lock_bg.is_none() { self.lock_bg = Some(lock::backdrop(&self.wall)); }
         self.trace.push(format!("lock: screen locked ({})", why));
     }
@@ -588,7 +590,24 @@ impl Desktop {
         let mut r = Redraw::None;
         if self.locked.as_ref().map_or(false, |l| l.pending && l.shown) {
             let l = self.locked.as_mut().unwrap();
-            let pin = core::mem::take(&mut l.pin);
+            if l.mode == SignInMode::EnrollAdmin {
+                let result = p.enroll_admin(&l.code, &l.password, &l.pin);
+                l.reset_fields();
+                l.pending = false;
+                l.shown = false;
+                l.mode = p.sign_in_mode();
+                match result {
+                    Ok(()) => {
+                        l.people = p.accounts();
+                        l.sel = 0;
+                        l.msg = String::from("Administrator created. Sign in with your new password.");
+                        l.err = false;
+                    }
+                    Err(e) => { l.msg = e; l.err = true; }
+                }
+                return Redraw::Full;
+            }
+            let pin = core::mem::replace(&mut l.pin, lock::secret_field());
             let name = l.people.get(l.sel).map(|x| x.name.clone()).unwrap_or_default();
             l.pending = false;
             match p.sign_in(&name, &pin) {
@@ -636,11 +655,11 @@ impl Desktop {
         let near = |cx: f32, cy: f32, r: f32| (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r;
         for (i, (ax, ay, r)) in g.avatars.iter().enumerate() {
             if near(*ax, *ay, r + 6.0) {
-                if i != l.sel { l.sel = i; l.pin.clear(); l.msg.clear(); l.err = false; self.trace.push(format!("lock: user {}", l.people[i].name)); }
+                if i != l.sel { l.sel = i; l.reset_fields(); l.msg.clear(); l.err = false; self.trace.push(format!("lock: user {}", l.people[i].name)); }
                 return Redraw::Full;
             }
         }
-        if near(g.arrow.0, g.arrow.1, g.arrow.2 + 4.0) && !l.pin.is_empty() { l.pending = true; l.shown = false; return Redraw::Full; }
+        if near(g.arrow.0, g.arrow.1, g.arrow.2 + 4.0) && !l.pin.is_empty() { l.submit(); return Redraw::Full; }
         for (bx, by, a) in g.power {
             if near(bx, by, 26.0) {
                 self.trace.push(format!("lock: power {:?}", a));
@@ -653,16 +672,16 @@ impl Desktop {
 
     fn lock_key(&mut self, k: Key) -> Redraw {
         let Some(l) = self.locked.as_mut() else { return Redraw::None };
-        if l.pending { return Redraw::None; }
+        if l.pending || l.mode == SignInMode::Blocked { return Redraw::None; }
         match k {
             Key::Char(c) if !c.is_control() => { if l.pin.len() + c.len_utf8() <= 64 { l.pin.push(c); } l.err = false; }
             Key::Backspace => { l.pin.pop(); }
-            Key::Escape => { l.pin.clear(); l.msg.clear(); l.err = false; }
-            Key::Enter => { if !l.pin.is_empty() { l.pending = true; l.shown = false; } }
-            Key::Left | Key::Right => {
+            Key::Escape => { l.reset_fields(); l.msg.clear(); l.err = false; }
+            Key::Enter => l.submit(),
+            Key::Left | Key::Right if l.mode == SignInMode::SignIn => {
                 let n = l.people.len().max(1);
                 l.sel = if k == Key::Left { (l.sel + n - 1) % n } else { (l.sel + 1) % n };
-                l.pin.clear(); l.msg.clear(); l.err = false;
+                l.reset_fields(); l.msg.clear(); l.err = false;
                 let who = l.people.get(l.sel).map(|x| x.name.clone()).unwrap_or_default();
                 self.trace.push(format!("lock: user {}", who));
             }

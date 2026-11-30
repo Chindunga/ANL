@@ -6,22 +6,52 @@
 //! that drop in under the bar on the right.
 use crate::canvas::{mix, Canvas, Color};
 use crate::icons;
-use crate::provider::{Person, Power};
+use crate::provider::{Person, Power, SignInMode};
 use crate::text::{Face, Fonts};
 use crate::theme::*;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use zeroize::{Zeroize, Zeroizing};
+
+pub fn secret_field() -> Zeroizing<String> { Zeroizing::new(String::with_capacity(64)) }
 
 pub struct LockState {
+    pub mode: SignInMode,
+    pub step: u8,
+    pub code: Zeroizing<String>,
+    pub password: Zeroizing<String>,
     pub people: Vec<Person>,
     pub sel: usize,
-    pub pin: String,
+    pub pin: Zeroizing<String>,
     pub msg: String,
     pub err: bool,
     /// Enter was pressed; the check runs after the "Checking" frame is shown.
     pub pending: bool,
     pub shown: bool,
+}
+
+impl LockState {
+    pub fn reset_fields(&mut self) {
+        self.step = 0;
+        self.pin.zeroize();
+        self.code.zeroize();
+        self.password.zeroize();
+    }
+
+    pub fn submit(&mut self) {
+        if self.pin.is_empty() || self.mode == SignInMode::Blocked { return; }
+        if self.mode == SignInMode::EnrollAdmin && self.step < 2 {
+            let field = core::mem::replace(&mut self.pin, secret_field());
+            if self.step == 0 { self.code = field; } else { self.password = field; }
+            self.step += 1;
+            self.msg.clear();
+            self.err = false;
+        } else {
+            self.pending = true;
+            self.shown = false;
+        }
+    }
 }
 
 pub struct Toast { pub title: String, pub body: String, pub warn: bool, pub until: u64 }
@@ -92,11 +122,27 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock:
     icons::signal(cv, w - 84.0, 23.0, 14.0, ON_GLASS, 0.9);
 
     let (time, date) = split_clock(clock);
-    tracked_centered(cv, f, Face::Semibold, 11.5, cx, h * 0.5 - 226.0, "WELCOME BACK", ON_GLASS_DIM, 1.0, 3.2);
+    let heading = match l.mode {
+        SignInMode::EnrollAdmin => "FIRST-BOOT SETUP",
+        SignInMode::Blocked => "SIGN-IN UNAVAILABLE",
+        SignInMode::SignIn => "WELCOME BACK",
+    };
+    tracked_centered(cv, f, Face::Semibold, 11.5, cx, (h * 0.5 - 226.0).max(58.0), heading, ON_GLASS_DIM, 1.0, 3.2);
     f.draw_centered(cv, Face::Semibold, T_HERO, cx, h * 0.5 - 140.0, &time, WHITE, 0.96);
     f.draw_centered(cv, Face::Regular, T_SECTION, cx, h * 0.5 - 106.0, &date, ON_GLASS, 0.85);
 
     let g = layout(w, h, l.people.len(), l.sel);
+    let (field, help) = match (l.mode, l.step) {
+        (SignInMode::EnrollAdmin, 0) => ("One-time setup code", "Type the 32-character code from the installer builder, then press Enter."),
+        (SignInMode::EnrollAdmin, 1) => ("New administrator password", "Use a unique password, 15 to 64 printable characters."),
+        (SignInMode::EnrollAdmin, _) => ("Confirm administrator password", "Retype the password and press Enter to create the administrator."),
+        (SignInMode::Blocked, _) => ("", "No usable account data or setup record. Check the disk and installation media."),
+        _ => ("Enter password", "Type your password and press Enter  ·  Left and Right switch account"),
+    };
+    if l.mode == SignInMode::EnrollAdmin {
+        f.draw_centered(cv, Face::Semibold, 24.0, cx, h * 0.5 + 40.0, "Create the administrator", WHITE, 1.0);
+        f.draw_centered(cv, Face::Regular, T_SMALL, cx, h * 0.5 + 74.0, &format!("Step {} of 3  ·  Esc starts over", l.step + 1), ON_GLASS_DIM, 1.0);
+    }
     for (i, (ax, ay, r)) in g.avatars.iter().enumerate() {
         let p = &l.people[i];
         if i == l.sel {
@@ -119,14 +165,16 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock:
 
     // PIN pill.
     let (px, py, pw, ph) = g.pill;
+    if l.mode != SignInMode::Blocked {
     cv.fill_rrect(px, py, pw, ph, ph * 0.5, WHITE, 0.13);
     cv.stroke_rrect(px, py, pw, ph, ph * 0.5, 1.0, WHITE, if l.err { 0.0 } else { 0.24 });
     if l.err { cv.stroke_rrect(px, py, pw, ph, ph * 0.5, 1.4, ROSE, 0.85); }
     let midy = py + ph * 0.5;
     if l.pending {
-        f.draw(cv, Face::Regular, T_BODY, px + 20.0, midy + 4.5, "Checking PIN…", ON_GLASS, 0.9, 0.0);
+        let label = if l.mode == SignInMode::EnrollAdmin { "Creating administrator…" } else { "Checking password…" };
+        f.draw(cv, Face::Regular, T_BODY, px + 20.0, midy + 4.5, label, ON_GLASS, 0.9, 0.0);
     } else if l.pin.is_empty() {
-        f.draw(cv, Face::Regular, T_BODY, px + 20.0, midy + 4.5, "Enter PIN", ON_GLASS_DIM, 1.0, 0.0);
+        f.draw(cv, Face::Regular, T_BODY, px + 20.0, midy + 4.5, field, ON_GLASS_DIM, 1.0, 0.0);
     } else {
         for i in 0..l.pin.chars().count().min(14) {
             cv.fill_circle(px + 24.0 + i as f32 * 15.0, midy, 4.2, WHITE, 0.95);
@@ -136,10 +184,11 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock:
     let ready = !l.pin.is_empty() && !l.pending;
     cv.fill_circle(ax, ay, ar, if ready { accent } else { WHITE }, if ready { 1.0 } else { 0.16 });
     icons::arrow_right(cv, ax, ay, 16.0, if ready { INK } else { ON_GLASS }, if ready { 1.0 } else { 0.7 });
+    }
 
     let cap: String = l.msg.chars().take(1).flat_map(|c| c.to_uppercase()).chain(l.msg.chars().skip(1)).collect();
     let (msg, col) = if !l.msg.is_empty() { (cap.as_str(), if l.err { mix(ROSE, WHITE, 0.25) } else { ON_GLASS }) }
-        else { ("Type your PIN and press Enter  ·  Left and Right switch account", ON_GLASS_DIM) };
+        else { (help, ON_GLASS_DIM) };
     f.draw_centered(cv, Face::Regular, T_SMALL + 0.5, cx, py + ph + 28.0, msg, col, 1.0);
 
     // Power buttons.

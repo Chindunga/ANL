@@ -127,7 +127,9 @@ records are stored in the clear.
 `/bin /boot /dev /etc /etc/aura /usr /usr/share /var /var/log /apps /home
 /root /tmp /public` (FHS-style). `/home/<user>` and `/root` are Private to their
 owners. `/public` and `/tmp` are Public, and system folders are System.
-`/etc/aura/users` holds accounts as `uid:name:role:pinhash:home`.
+`/etc/aura/users` holds either the first-boot pending verifier or enrolled
+accounts as `uid:name:role:pinhash:home:vault` (older accounts may lack a
+vault). See [administrator enrollment](ENROLLMENT.md) for provisioning.
 `/var/log/boot.log` gets one line appended on every boot.
 
 ## Tools
@@ -136,3 +138,6 @@ owners. `/public` and `/tmp` are Public, and system folders are System.
     cargo run -p aurafs-tool -- tree disk.img /home
     cargo run -p aurafs-tool -- cat  disk.img /var/log/boot.log
     cargo run -p aurafs-tool -- df   disk.img
+
+`mkfs` creates a filesystem fixture, not a bootable enrolled installation.
+For a fresh install, boot the normal installer with a blank target disk.

@@ -155,7 +155,7 @@ and the [1.0 release checklist](docs/RELEASE-1.0.md).
     cargo run --release -p aurora-preview      # host render
     bash scripts/build-media.sh                # build signed userland, UEFI kernel and installer
     ./scripts/run.sh                           # boot in a QEMU window
-    ONLY=accounts ./scripts/qemu-test.sh        # verify normal media with one administrator
+    ONLY=accounts ./scripts/qemu-test.sh        # verify one-time administrator setup and reboot
     ONLY=player ./scripts/qemu-test.sh          # verify video, audio and still pictures
     ONLY=security-smoke ./scripts/qemu-test.sh  # normal boot, no entropy, and on-wire MAC rotation
     ./scripts/qemu-test.sh                     # headless ten-boot test with mouse + keyboard + screenshots
@@ -175,15 +175,21 @@ later boots mount it, so files you write in Terminal survive restarts. Delete
 the image to start fresh. Screenshots from the test are in `docs/screenshots/`
 (qemu-01 to qemu-39; 19 to 21 show the security checks, 34 and 35 the Player, 36 to 39 the user-mode virtio-gpu driver).
 
-Fresh normal installs start with one account, `admin`, and the initial
-password `admin`. Change it immediately in a private setting with
-`repin admin <new-password>`, then use `enrol <name> <password>` to add
-standard users with private homes. Passwords typed in these commands are
-visible while typing, but are not retained in the desktop command history
-or its command echo. Existing installations retain their accounts and keys;
-there is no automatic account removal or password reset. Diagnostic media
-still uses disposable demo fixtures. Never enter real credentials or data
-when running the serial-traced integration tests.
+Fresh normal installs have no default password or administrator session.
+The media builder prints the path to a private `*.setup-code.*` file. Keep
+that file off the boot media. At First-Boot Setup, enter its 32-character
+code, choose and confirm a unique administrator password of 15 to 64
+printable characters, then sign in as `admin` with that password. The code
+cannot be reused on the enrolled disk. For multiple installations, build
+separate media and code pairs for each.
+
+Existing private administrator passwords continue to work; the old public
+password does not. See [First-boot administrator enrollment](docs/ENROLLMENT.md)
+for the upgrade procedure and what to do if setup cannot continue.
+After sign-in, `enrol <name> <password>` adds standard users with private
+homes. Terminal credential arguments are visible while typing, although
+desktop history and echo omit them. Never enter real credentials or attach
+real volumes when running serial-traced diagnostic media.
 
 ## Using the desktop
 - Mouse (PS/2 or USB): click to focus, drag a window by its header, drag its
