@@ -33,8 +33,9 @@
 extern crate alloc;
 mod compression;
 pub use compression::Compression;
+mod sharing;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -42,7 +43,10 @@ use alloc::vec::Vec;
 
 pub const BLOCK: usize = 4096;
 pub const MAGIC: [u8; 8] = *b"AURAFS\0\x01";
+/// Default installer format, also supported by pre-sharing AuraFS readers.
 pub const VERSION: u32 = 3;
+/// Opt-in copy-on-write inode trees and persistent extent sharing.
+pub const SHARED_VERSION: u32 = 4;
 const RECOVERY_BLOCK: u64 = 1;
 pub const JOURNAL_MAGIC: [u8; 8] = *b"AURAJNL1";
 /// Max blocks in one journal transaction (header holds 504 targets).
@@ -214,13 +218,14 @@ pub struct Inode {
     pub parent: u32,
     pub extents: Vec<Extent>,
     pub overflow: u32,
+    map: u32,
 }
 
 impl Inode {
     fn blank(kind: NodeKind, sphere: Sphere, owner: u32, parent: u32, now: u64) -> Self {
-        Self { kind, sphere, flags: 0, owner, size: 0, logical_size: 0, ctime: now, mtime: now, parent, extents: Vec::new(), overflow: 0 }
+        Self { kind, sphere, flags: 0, owner, size: 0, logical_size: 0, ctime: now, mtime: now, parent, extents: Vec::new(), overflow: 0, map: 0 }
     }
-    pub fn blocks(&self) -> u64 { self.extents.iter().map(|e| e.len as u64).sum::<u64>() + (self.overflow != 0) as u64 }
+    pub fn blocks(&self) -> u64 { self.extents.iter().map(|e| e.len as u64).sum::<u64>() + (self.overflow != 0 || self.map != 0) as u64 }
 }
 
 #[derive(Clone, Debug)]
@@ -313,7 +318,7 @@ impl Super {
         if b[0..8] != MAGIC { return Err(FsError::BadMagic); }
         if rd32(b, 508) != crc32(&b[..508]) { return Err(FsError::Corrupt); }
         let version = rd32(b, 8);
-        if !(1..=VERSION).contains(&version) || rd32(b, 12) != BLOCK as u32 { return Err(FsError::BadMagic); }
+        if !(1..=SHARED_VERSION).contains(&version) || rd32(b, 12) != BLOCK as u32 { return Err(FsError::BadMagic); }
         let v2 = version >= 2;
         let mut label = [0u8; 32];
         label.copy_from_slice(&b[72..104]);
@@ -330,7 +335,7 @@ impl Super {
 
     fn validate_layout(&self, device_blocks: u64) -> Result<()> {
         let bitmap_end = u64::from(self.bitmap_start) + u64::from(self.bitmap_blocks);
-        let itable_end = u64::from(self.itable_start) + u64::from(self.itable_blocks);
+        let itable_end = u64::from(self.itable_start) + if self.version == SHARED_VERSION { 0 } else { u64::from(self.itable_blocks) };
         let journal_end = u64::from(self.journal_start) + u64::from(self.journal_blocks);
         if self.total < 64 || self.total > device_blocks || self.root != ROOT
             || self.inode_count <= ROOT || self.inode_count > 65_536
@@ -343,6 +348,10 @@ impl Super {
             || (self.version >= 2 && (self.journal_blocks < 2 || self.journal_blocks as usize > JOURNAL_TX_MAX + 1
                 || u64::from(self.journal_start) < itable_end || journal_end > u64::from(self.data_start)))
         { return Err(FsError::Corrupt); }
+        if self.version == SHARED_VERSION && (itable_end != journal_end - u64::from(self.journal_blocks)
+            || sharing::Geometry::new(journal_end as u32, self.total)?.end != self.data_start) {
+            return Err(FsError::Corrupt);
+        }
         Ok(())
     }
 
@@ -374,12 +383,18 @@ fn replay<D: BlockDevice>(dev: &mut D, layout: &Super) -> Result<bool> {
     }
     if crc.finish() != rd32(&h, 24) { return Ok(false); } // torn journal write: old state stands
     let mut destinations = alloc::collections::BTreeSet::new();
+    let shared = if layout.version == SHARED_VERSION {
+        Some(sharing::Geometry::new(layout.journal_start + layout.journal_blocks, layout.total)?)
+    } else { None };
     for (i, d) in blocks.iter().enumerate() {
         let dst = rd64(&h, 32 + i * 8);
         if dst >= layout.total || (js..js + u64::from(layout.journal_blocks)).contains(&dst)
             || (layout.version >= 3 && dst == RECOVERY_BLOCK)
             || !destinations.insert(dst)
             || (dst == 0 && !layout.same_layout(&Super::decode(d)?))
+            || shared.as_ref().is_some_and(|g| dst != 0
+                && !(u64::from(layout.bitmap_start)..u64::from(layout.bitmap_start) + u64::from(layout.bitmap_blocks)).contains(&dst)
+                && !g.journal_target(dst))
         { return Err(FsError::Corrupt); }
     }
     for (i, d) in blocks.iter().enumerate() { dev.write_block(rd64(&h, 32 + i * 8), d)?; }
@@ -395,7 +410,7 @@ fn replay<D: BlockDevice>(dev: &mut D, layout: &Super) -> Result<bool> {
 /// True if a block looks like an AuraFS superblock.
 pub fn probe(block0: &[u8]) -> bool { block0.len() >= 8 && block0[0..8] == MAGIC }
 
-/// Checks whether block 1 contains a valid v3 recovery superblock.
+/// Checks whether block 1 contains a valid recovery superblock (v3 or newer).
 pub fn probe_recovery(block1: &[u8], device_blocks: u64) -> bool {
     block1.len() >= BLOCK && Super::decode(block1)
         .is_ok_and(|s| s.version >= 3 && s.validate_layout(device_blocks).is_ok())
@@ -452,9 +467,10 @@ pub struct AuraFs<D: BlockDevice> {
     /// The allocation map last published on disk. A block retired by the
     /// current edit is not available until the metadata switch commits.
     committed_bitmap: Vec<u8>,
-    bitmap_dirty: Vec<bool>,
+    bitmap_dirty: BTreeSet<usize>,
     itable: Vec<u8>,
     ovf: BTreeMap<u32, Vec<Extent>>,
+    sharing: Option<sharing::State>,
     clock: u64,
     /// Blocks written by the current operation, not yet on disk.
     pending: BTreeMap<u64, Vec<u8>>,
@@ -490,7 +506,16 @@ impl<D: BlockDevice> AuraFs<D> {
         Self::format_with_compression(dev, label, now, serial, Compression::None)
     }
 
-    pub fn format_with_compression(mut dev: D, label: &str, now: u64, serial: u64, compression: Compression) -> Result<Self> {
+    pub fn format_with_compression(dev: D, label: &str, now: u64, serial: u64, compression: Compression) -> Result<Self> {
+        Self::format_version(dev, label, now, serial, compression, VERSION)
+    }
+
+    /// Formats an opt-in v4 volume with snapshots and whole-file reflinks.
+    pub fn format_shared(dev: D, label: &str, now: u64, serial: u64, compression: Compression) -> Result<Self> {
+        Self::format_version(dev, label, now, serial, compression, SHARED_VERSION)
+    }
+
+    fn format_version(mut dev: D, label: &str, now: u64, serial: u64, compression: Compression, version: u32) -> Result<Self> {
         let total = dev.block_count();
         if total < 64 { return Err(FsError::NoSpace); }
         if total.div_ceil((BLOCK * 8) as u64) > u64::from(u32::MAX / (BLOCK as u32 * 8)) {
@@ -501,22 +526,28 @@ impl<D: BlockDevice> AuraFs<D> {
         let itable_blocks = inode_count / INODES_PER_BLOCK as u32;
         let bitmap_start = RECOVERY_BLOCK as u32 + 1;
         let itable_start = bitmap_start + bitmap_blocks;
-        let journal_start = itable_start + itable_blocks;
+        let journal_start = itable_start + if version == SHARED_VERSION { 0 } else { itable_blocks };
         let journal_blocks = ((total / 32).clamp(16, JOURNAL_TX_MAX as u64 + 1)) as u32;
-        let data_start = journal_start + journal_blocks;
+        let after_journal = journal_start + journal_blocks;
+        let sharing = if version == SHARED_VERSION {
+            Some(sharing::State::new(sharing::Geometry::new(after_journal, total)?))
+        } else { None };
+        let data_start = sharing.as_ref().map_or(after_journal, |s| s.geometry.end);
         let mut lb = [0u8; 32];
         for (i, b) in label.bytes().take(32).enumerate() { lb[i] = b; }
         let sb = Super {
             total, inode_count, bitmap_start, bitmap_blocks, itable_start, itable_blocks, data_start, root: ROOT,
-            free_blocks: 0, free_inodes: 0, mounts: 1, created: now, label: lb, serial, state: 1,
-            journal_start, journal_blocks, journal_seq: 0, replays: 0, version: VERSION, compression,
+            free_blocks: (total as u32).saturating_sub(data_start), free_inodes: inode_count - 2,
+            mounts: 1, created: now, label: lb, serial, state: 1,
+            journal_start, journal_blocks, journal_seq: 0, replays: 0, version, compression,
         };
         sb.validate_layout(total)?;
         let zero = vec![0u8; BLOCK];
-        for b in 0..data_start as u64 { dev.write_block(b, &zero)?; }
+        for b in 0..u64::from(after_journal) { dev.write_block(b, &zero)?; }
+        if let Some(s) = &sharing { s.geometry.initialize(&mut dev)?; }
         let mut fs = Self {
-            dev, bitmap: vec![0u8; bitmap_blocks as usize * BLOCK], committed_bitmap: vec![0u8; bitmap_blocks as usize * BLOCK], bitmap_dirty: vec![true; bitmap_blocks as usize],
-            itable: vec![0u8; itable_blocks as usize * BLOCK], ovf: BTreeMap::new(), sb, clock: now,
+            dev, bitmap: vec![0u8; bitmap_blocks as usize * BLOCK], committed_bitmap: vec![0u8; bitmap_blocks as usize * BLOCK], bitmap_dirty: BTreeSet::new(),
+            itable: vec![0u8; itable_blocks as usize * BLOCK], ovf: BTreeMap::new(), sb, clock: now, sharing,
             pending: BTreeMap::new(), io_failed: false, stats: JournalStats::default(), keys: BTreeMap::new(), sealed: Default::default(),
         };
         for b in 0..data_start { fs.set_bit(b, true); }
@@ -552,17 +583,28 @@ impl<D: BlockDevice> AuraFs<D> {
             dev.read_block(sb.bitmap_start as u64 + i as u64, &mut bitmap[i * BLOCK..(i + 1) * BLOCK])?;
         }
         let mut itable = vec![0u8; sb.itable_blocks as usize * BLOCK];
-        for i in 0..sb.itable_blocks as usize {
-            dev.read_block(sb.itable_start as u64 + i as u64, &mut itable[i * BLOCK..(i + 1) * BLOCK])?;
-        }
+        let sharing = if sb.version == SHARED_VERSION {
+            Some(sharing::State::new(sharing::Geometry::new(sb.journal_start + sb.journal_blocks, sb.total)?))
+        } else {
+            for i in 0..sb.itable_blocks as usize {
+                dev.read_block(sb.itable_start as u64 + i as u64, &mut itable[i * BLOCK..(i + 1) * BLOCK])?;
+            }
+            None
+        };
         sb.mounts += 1;
-        let n = sb.bitmap_blocks as usize;
-        let mut fs = Self { dev, sb, committed_bitmap: bitmap.clone(), bitmap, bitmap_dirty: vec![false; n], itable, ovf: BTreeMap::new(), clock: now,
+        let mut fs = Self { dev, sb, committed_bitmap: bitmap.clone(), bitmap, bitmap_dirty: BTreeSet::new(), itable, ovf: BTreeMap::new(), clock: now, sharing,
                             pending: BTreeMap::new(), io_failed: false, stats: JournalStats { replayed: replayed as u32, ..Default::default() },
                             keys: BTreeMap::new(), sealed: Default::default() };
-        fs.load_overflow()?;
-        fs.inode(ROOT)?; // root must verify
-        fs.validate_allocations()?;
+        if fs.sharing.is_some() {
+            fs.load_shared()?;
+            fs.validate_shared()?;
+            fs.sb.free_blocks = fs.count_free_blocks();
+            fs.sb.free_inodes = fs.count_free_inodes();
+        } else {
+            fs.load_overflow()?;
+            fs.validate_allocations()?;
+        }
+        if fs.inode(ROOT)?.kind != NodeKind::Dir { return Err(FsError::Corrupt); }
         fs.commit()?;
         Ok(fs)
     }
@@ -586,9 +628,13 @@ impl<D: BlockDevice> AuraFs<D> {
     fn committed_bit(&self, b: u32) -> bool { self.committed_bitmap[b as usize / 8] & (1 << (b % 8)) != 0 }
     fn available(&self, b: u32) -> bool { !self.bit(b) && !self.committed_bit(b) }
     fn set_bit(&mut self, b: u32, v: bool) {
+        if self.bit(b) == v { return; }
+        if self.sharing.is_some() && b >= self.sb.data_start && u64::from(b) < self.sb.total {
+            if v { self.sb.free_blocks -= 1; } else { self.sb.free_blocks += 1; }
+        }
         let i = b as usize / 8;
         if v { self.bitmap[i] |= 1 << (b % 8); } else { self.bitmap[i] &= !(1 << (b % 8)); }
-        self.bitmap_dirty[i / BLOCK] = true;
+        self.bitmap_dirty.insert(i / BLOCK);
     }
     fn count_free_blocks(&self) -> u32 {
         (self.sb.data_start..self.sb.total as u32).filter(|&b| !self.bit(b)).count() as u32
@@ -641,12 +687,13 @@ impl<D: BlockDevice> AuraFs<D> {
     fn edit<T>(&mut self, op: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         if self.io_failed { return Err(FsError::Io); }
         match op(self).and_then(|v| {
-            if !self.pending.is_empty() { self.commit()?; }
+            if !self.pending.is_empty() || self.sharing.as_ref().is_some_and(|s| !s.dirty_inodes.is_empty()) { self.commit()?; }
             Ok(v)
         }) {
             Ok(v) => Ok(v),
             Err(e) => {
-                if !self.io_failed && (self.bitmap_dirty.iter().any(|&b| b) || !self.pending.is_empty()) {
+                if !self.io_failed && (!self.bitmap_dirty.is_empty() || !self.pending.is_empty()
+                    || self.sharing.as_ref().is_some_and(|s| !s.dirty_inodes.is_empty())) {
                     let restored = self.discard_edit();
                     if restored.is_err() { self.io_failed = true; return Err(FsError::Io); }
                 }
@@ -656,6 +703,17 @@ impl<D: BlockDevice> AuraFs<D> {
     }
 
     fn discard_edit(&mut self) -> Result<()> {
+        if self.sharing.is_some() {
+            self.pending.clear();
+            for i in core::mem::take(&mut self.bitmap_dirty) {
+                let r = i * BLOCK..(i + 1) * BLOCK;
+                self.bitmap[r.clone()].copy_from_slice(&self.committed_bitmap[r]);
+            }
+            self.load_shared()?;
+            self.sb.free_blocks = self.count_free_blocks();
+            self.sb.free_inodes = self.count_free_inodes();
+            return Ok(());
+        }
         let start = u64::from(self.sb.itable_start);
         let end = start + u64::from(self.sb.itable_blocks);
         for &blk in self.pending.range(start..end).map(|(blk, _)| blk) {
@@ -664,7 +722,7 @@ impl<D: BlockDevice> AuraFs<D> {
         }
         self.pending.clear();
         self.bitmap.copy_from_slice(&self.committed_bitmap);
-        self.bitmap_dirty.fill(false);
+        self.bitmap_dirty.clear();
         self.ovf.clear();
         self.load_overflow()
     }
@@ -672,26 +730,32 @@ impl<D: BlockDevice> AuraFs<D> {
     /// Persists dirty bitmap blocks and the superblock.
     pub fn commit(&mut self) -> Result<()> {
         if self.io_failed { return Err(FsError::Io); }
+        if self.sharing.is_some() { self.publish_inode_pages()?; }
         let cap = (self.sb.journal_blocks as usize).saturating_sub(1).min(JOURNAL_TX_MAX);
         let metadata = self.pending.range(1..u64::from(self.sb.data_start)).count()
-            + self.bitmap_dirty.iter().filter(|&&b| b).count() + 1;
+            + self.bitmap_dirty.len() + 1;
         if cap != 0 && metadata > cap { return Err(FsError::TooLarge); }
-        for i in 0..self.bitmap_dirty.len() {
-            if self.bitmap_dirty[i] {
-                let blk = self.sb.bitmap_start as u64 + i as u64;
-                let data = self.bitmap[i * BLOCK..(i + 1) * BLOCK].to_vec();
-                self.stage(blk, data);
-                self.bitmap_dirty[i] = false;
-            }
+        let dirty = core::mem::take(&mut self.bitmap_dirty);
+        for &i in &dirty {
+            let blk = self.sb.bitmap_start as u64 + i as u64;
+            let data = self.bitmap[i * BLOCK..(i + 1) * BLOCK].to_vec();
+            self.stage(blk, data);
         }
-        self.sb.free_blocks = self.count_free_blocks();
-        self.sb.free_inodes = self.count_free_inodes();
+        if self.sharing.is_none() {
+            self.sb.free_blocks = self.count_free_blocks();
+            self.sb.free_inodes = self.count_free_inodes();
+        }
         self.sb.journal_seq += 1;
         let b = self.sb.encode();
         self.stage(0, b);
         let result = self.apply();
         if result.is_err() { self.io_failed = true; }
-        else { self.committed_bitmap.copy_from_slice(&self.bitmap); }
+        else {
+            for i in dirty {
+                let r = i * BLOCK..(i + 1) * BLOCK;
+                self.committed_bitmap[r.clone()].copy_from_slice(&self.bitmap[r]);
+            }
+        }
         result
     }
 
@@ -763,6 +827,7 @@ impl<D: BlockDevice> AuraFs<D> {
 
     /// Consistency check (fsck): inode CRCs, directory links, extents vs bitmap.
     pub fn check(&mut self) -> Result<CheckReport> {
+        if self.sharing.is_some() { return self.check_shared(); }
         let mut r = CheckReport::default();
         let mut used = vec![false; self.sb.total as usize];
         for b in 0..self.sb.data_start as usize { used[b] = true; }
@@ -809,9 +874,19 @@ impl<D: BlockDevice> AuraFs<D> {
     pub fn sync(&mut self) -> Result<()> { self.commit() }
 
     // ---- inodes
-    pub fn inode(&self, ino: u32) -> Result<Inode> {
+    pub fn inode(&mut self, ino: u32) -> Result<Inode> {
+        let mut n = self.inode_header(ino)?;
+        if n.map != 0 { n.extents = self.map_extents(n.map, n.size)?; }
+        Ok(n)
+    }
+
+    fn inode_header(&self, ino: u32) -> Result<Inode> {
         if ino == 0 || ino >= self.sb.inode_count { return Err(FsError::NotFound); }
         let b = &self.itable[ino as usize * INODE_SIZE..(ino as usize + 1) * INODE_SIZE];
+        self.decode_inode(b)
+    }
+
+    fn decode_inode(&self, b: &[u8]) -> Result<Inode> {
         if b[0] == 0 { return Err(FsError::NotFound); }
         if rd32(b, 124) != crc32(&b[..124]) { return Err(FsError::Corrupt); }
         let count = rd32(b, 36) as usize;
@@ -825,12 +900,23 @@ impl<D: BlockDevice> AuraFs<D> {
             kind: NodeKind::from(b[0]), sphere: Sphere::from(b[1]), flags: rd16(b, 2), owner: rd32(b, 4),
             size: rd64(b, 8), logical_size: if self.sb.version >= 3 { rd64(b, 96) } else { 0 },
             ctime: rd64(b, 16), mtime: rd64(b, 24), parent: rd32(b, 92), extents, overflow,
+            map: if self.sharing.is_some() { rd32(b, 104) } else { 0 },
         };
         if ino_v.flags & F_COMPRESSED != 0 && (self.sb.compression == Compression::None
             || ino_v.kind != NodeKind::File || ino_v.sphere == Sphere::Private || ino_v.flags & F_ENCRYPTED != 0
             || !(BLOCK as u64 + 1..=compression::MAX_LOGICAL as u64).contains(&ino_v.logical_size)
             || ino_v.size == 0 || ino_v.size.div_ceil(BLOCK as u64) >= ino_v.logical_size.div_ceil(BLOCK as u64)) {
             return Err(FsError::Corrupt);
+        }
+        if self.sharing.is_some() {
+            if count != 0 || overflow != 0 || (ino_v.size == 0) != (ino_v.map == 0)
+                || ino_v.kind == NodeKind::Free || b[1] > Sphere::System as u8
+                || ino_v.flags & !(F_ENCRYPTED | F_COMPRESSED) != 0
+                || (ino_v.flags & F_ENCRYPTED != 0 && (ino_v.sphere != Sphere::Private
+                    || ino_v.kind != NodeKind::File || ino_v.size < aurora_crypto::aead::OVERHEAD as u64)) {
+                return Err(FsError::Corrupt);
+            }
+            return Ok(ino_v);
         }
         if count > DIRECT {
             // Overflow extent blocks are loaded into RAM at mount time.
@@ -852,10 +938,14 @@ impl<D: BlockDevice> AuraFs<D> {
         wr64(&mut b, 16, n.ctime);
         wr64(&mut b, 24, n.mtime);
         wr32(&mut b, 32, 1);
-        wr32(&mut b, 36, n.extents.len() as u32);
-        for (i, e) in n.extents.iter().take(DIRECT).enumerate() {
-            wr32(&mut b, 40 + i * 8, e.start);
-            wr32(&mut b, 44 + i * 8, e.len);
+        if self.sharing.is_some() {
+            wr32(&mut b, 104, n.map);
+        } else {
+            wr32(&mut b, 36, n.extents.len() as u32);
+            for (i, e) in n.extents.iter().take(DIRECT).enumerate() {
+                wr32(&mut b, 40 + i * 8, e.start);
+                wr32(&mut b, 44 + i * 8, e.len);
+            }
         }
         wr32(&mut b, 88, n.overflow);
         wr32(&mut b, 92, n.parent);
@@ -863,19 +953,27 @@ impl<D: BlockDevice> AuraFs<D> {
         let c = crc32(&b[..124]);
         wr32(&mut b, 124, c);
         let o = ino as usize * INODE_SIZE;
+        if self.sharing.is_some() && ino != ROOT && self.itable[o] == 0 { self.sb.free_inodes -= 1; }
         self.itable[o..o + INODE_SIZE].copy_from_slice(&b);
+        self.dirty_inode_page(ino);
+        Ok(())
+    }
+
+    fn dirty_inode_page(&mut self, ino: u32) {
         let blk = ino as usize / INODES_PER_BLOCK;
+        if let Some(s) = &mut self.sharing {
+            s.dirty_inodes.insert(blk);
+            return;
+        }
         let data = self.itable[blk * BLOCK..(blk + 1) * BLOCK].to_vec();
         self.stage(self.sb.itable_start as u64 + blk as u64, data);
-        Ok(())
     }
 
     fn free_inode(&mut self, ino: u32) -> Result<()> {
         let o = ino as usize * INODE_SIZE;
+        if self.sharing.is_some() && ino != ROOT && self.itable[o] != 0 { self.sb.free_inodes += 1; }
         for b in &mut self.itable[o..o + INODE_SIZE] { *b = 0; }
-        let blk = ino as usize / INODES_PER_BLOCK;
-        let data = self.itable[blk * BLOCK..(blk + 1) * BLOCK].to_vec();
-        self.stage(self.sb.itable_start as u64 + blk as u64, data);
+        self.dirty_inode_page(ino);
         Ok(())
     }
 
@@ -901,13 +999,19 @@ impl<D: BlockDevice> AuraFs<D> {
     fn write_data(&mut self, ino: u32, n: &mut Inode, data: &[u8]) -> Result<()> {
         let need = u32::try_from(data.len().div_ceil(BLOCK)).map_err(|_| FsError::TooLarge)?;
         let ex = self.alloc_blocks(need)?;
-        if ex.len() > DIRECT + OVERFLOW_MAX { return Err(FsError::TooLarge); }
-        let overflow = if ex.len() > DIRECT { self.alloc_blocks(1)?[0].start } else { 0 };
-        self.free_extents(&n.extents);
-        if n.overflow != 0 {
-            self.free_extents(&[Extent { start: n.overflow, len: 1 }]);
-            self.ovf.remove(&n.overflow);
-        }
+        let overflow = if self.sharing.is_some() {
+            n.map = self.stage_extent_map(&ex)?;
+            0
+        } else {
+            if ex.len() > DIRECT + OVERFLOW_MAX { return Err(FsError::TooLarge); }
+            let overflow = if ex.len() > DIRECT { self.alloc_blocks(1)?[0].start } else { 0 };
+            self.free_extents(&n.extents);
+            if n.overflow != 0 {
+                self.free_extents(&[Extent { start: n.overflow, len: 1 }]);
+                self.ovf.remove(&n.overflow);
+            }
+            overflow
+        };
         let mut buf = vec![0u8; BLOCK];
         let mut off = 0usize;
         for e in &ex {
@@ -957,7 +1061,7 @@ impl<D: BlockDevice> AuraFs<D> {
         let mut seen = vec![0u8; self.bitmap.len()];
         for ino in 1..self.sb.inode_count {
             if self.itable[ino as usize * INODE_SIZE] == 0 { continue; }
-            let n = self.inode(ino)?;
+            let n = self.inode_header(ino)?;
             let mut mark = |start: u32, len: u32| -> Result<()> {
                 let end = start.checked_add(len).ok_or(FsError::Corrupt)?;
                 if len == 0 || start < self.sb.data_start || u64::from(end) > self.sb.total { return Err(FsError::Corrupt); }
@@ -983,10 +1087,14 @@ impl<D: BlockDevice> AuraFs<D> {
         let n = self.inode(ino)?;
         if n.kind != NodeKind::Dir { return Err(FsError::NotDir); }
         let raw = self.read_data(&n)?;
+        Self::decode_dir(&raw)
+    }
+
+    fn decode_dir(raw: &[u8]) -> Result<Vec<DirEntry>> {
         let mut out = Vec::new();
         let mut i = 0;
         while i + 10 <= raw.len() {
-            let e_ino = rd32(&raw, i);
+            let e_ino = rd32(raw, i);
             let kind = NodeKind::from(raw[i + 8]);
             let len = raw[i + 9] as usize;
             if i + 10 + len > raw.len() { return Err(FsError::Corrupt); }
@@ -994,6 +1102,7 @@ impl<D: BlockDevice> AuraFs<D> {
             out.push(DirEntry { ino: e_ino, kind, name });
             i += 10 + len;
         }
+        if i != raw.len() { return Err(FsError::Corrupt); }
         Ok(out)
     }
 
@@ -1018,6 +1127,7 @@ impl<D: BlockDevice> AuraFs<D> {
         let mut i = 0;
         while i + 10 <= raw.len() {
             let len = raw[i + 9] as usize;
+            if i + 10 + len > raw.len() { return Err(FsError::Corrupt); }
             if rd32(&raw, i + 4) == h && &raw[i + 10..i + 10 + len] == name.as_bytes() {
                 return Ok(Some(rd32(&raw, i)));
             }
@@ -1047,12 +1157,12 @@ impl<D: BlockDevice> AuraFs<D> {
         let p = normalize("/", path);
         let mut cur = ROOT;
         for part in p.split('/').filter(|s| !s.is_empty()) {
-            let n = self.inode(cur)?;
+            let n = self.inode_header(cur)?;
             if n.kind != NodeKind::Dir { return Err(FsError::NotDir); }
             if !Self::can_read(c, &n) { return Err(FsError::Denied); }
             cur = self.lookup(cur, part)?.ok_or(FsError::NotFound)?;
         }
-        let n = self.inode(cur)?;
+        let n = self.inode_header(cur)?;
         if !Self::can_read(c, &n) { return Err(FsError::Denied); }
         Ok(cur)
     }
@@ -1179,7 +1289,7 @@ impl<D: BlockDevice> AuraFs<D> {
         let mut s = CryptoStats { unlocked: self.keys.len(), owners: self.sealed.len(), ..Default::default() };
         for ino in 2..self.sb.inode_count {
             if self.itable[ino as usize * INODE_SIZE] == 0 { continue; }
-            let Ok(n) = self.inode(ino) else { continue };
+            let Ok(n) = self.inode_header(ino) else { continue };
             if n.flags & F_ENCRYPTED != 0 { s.encrypted += 1; }
             else if n.kind == NodeKind::File && n.sphere == Sphere::Private && n.owner != SYSTEM_UID { s.private_plain += 1; }
         }
@@ -1265,10 +1375,12 @@ impl<D: BlockDevice> AuraFs<D> {
         if !Self::can_read(c, &n) { return Err(FsError::NotFound); }
         if !Self::can_remove(c, &pn, &n) { return Err(FsError::Denied); }
         if n.kind == NodeKind::Dir && !self.read_dir(ino)?.is_empty() { return Err(FsError::NotEmpty); }
-        self.free_extents(&n.extents);
-        if n.overflow != 0 {
-            self.free_extents(&[Extent { start: n.overflow, len: 1 }]);
-            self.ovf.remove(&n.overflow);
+        if self.sharing.is_none() {
+            self.free_extents(&n.extents);
+            if n.overflow != 0 {
+                self.free_extents(&[Extent { start: n.overflow, len: 1 }]);
+                self.ovf.remove(&n.overflow);
+            }
         }
         self.free_inode(ino)?;
         let ents: Vec<DirEntry> = self.read_dir(pino)?.into_iter().filter(|e| e.ino != ino).collect();

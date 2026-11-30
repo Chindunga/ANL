@@ -1,4 +1,4 @@
-# AuraFS on-disk format (version 3)
+# AuraFS on-disk format
 
 AuraFS is AuroraOS's own file system. It is not ext4 or APFS. It is a
 simple extent-based design whose key idea is that ownership and visibility are
@@ -6,12 +6,12 @@ part of every inode: each node lives in a sphere (Private, Public or System),
 and access checks happen in the file system itself, not in a layer above it.
 All integers are little-endian. The block size is 4096 bytes.
 
-## Volume layout
+## Volume layout (v1 to v3)
 
 | Blocks | Content |
 |---|---|
 | 0 | Superblock |
-| 1 | Recovery superblock (v3 only) |
+| 1 | Recovery superblock (v3 and newer) |
 | 2 .. 1+B | Allocation bitmap (1 bit per block, B = ceil(total / 32768)); v1/v2 start at block 1 |
 | next .. +I | Inode table (128-byte inodes, 32 per block) |
 | next .. +J | Journal (v2): one header block + staging blocks, J = total/32 clamped to 16..505 |
@@ -25,7 +25,7 @@ is the root directory `/`.
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | magic `AURAFS\0\x01` |
-| 8 | 4 | version (3; v2 still mounts with a journal, v1 without one) |
+| 8 | 4 | version (3 by default, 4 opt-in; v2 has a journal, v1 does not) |
 | 12 | 4 | block size (4096) |
 | 16 | 8 | total blocks |
 | 24 | 4 | inode count |
@@ -150,16 +150,71 @@ decodes compressed files to check their chunk checksums. The current file
 API still processes a whole file per read or mutation; chunks do not yet
 give the caller random or streaming access.
 
+## Snapshots and reflinks (opt-in v4)
+
+Version 4 retains the bitmap, immutable recovery superblock, compression
+setting, and redo journal. Instead of a fixed inode table it stores an
+immutable inode tree. Superblock `itable_start` equals `journal_start`;
+`itable_blocks` still describes the number of logical inode pages. After
+the journal sit the catalog and the extent reference-count B+ tree, then
+the allocatable region.
+
+- **Catalog:** One checksummed block stores the live root, next snapshot
+  ID, 64 snapshot slots, and a resumable reclamation cursor. Creating a
+  read-only snapshot adds a slot and increments one inode-root reference.
+  It does not read any inode, directory, or file blocks.
+- **Inode tree:** Two 64-way index levels reach immutable 32-inode pages.
+  Mutations replace only changed pages and their index paths. Inode offset
+  104 points to a checksummed extent map with up to 510 runs. An empty file
+  needs no map. A reflink creates a new inode and references the source
+  map; neither the source payload nor its extent list is read. Source and
+  destination can then diverge by copy-on-write. The shared-pointer work
+  is O(1) in the size and fragmentation of the source file; path lookup,
+  directory rewrite, free-space search and metadata I/O still cost work.
+- **Reference B+ tree:** Fixed fence keys route by physical start block.
+  Each reserved leaf page has 340 slots for 12-byte `(count, length, type)`
+  records; internal index pages are immutable, and inserts do not split
+  pages. Records count incoming edges to inode roots, index pages, inode
+  pages, extent-map pages, and data extents. Linking an already referenced
+  node never visits its descendants. Mount independently reconstructs
+  counts, checks for overlapping allocations, and verifies the bitmap and
+  tree against the reachable graph. `check` also traverses snapshot
+  directories and validates compressed files.
+- **Transactions and reclaim:** Replacement pages and data are flushed
+  before publication; catalog, reference leaves and bitmap changes commit
+  together through the journal. Deleting an exclusive snapshot removes it
+  from listing immediately and puts its root on a retirement queue.
+  `snapshot_collect` frees its last references in bounded journal steps that
+  resume after remount. Retired snapshots occupy slots until collected.
+  An ordinary edit that cannot fit in the existing journal fails atomically
+  rather than silently splitting the operation. Rewrites still need free
+  space for their new data and metadata.
+- **Access:** Snapshot operations are administrator-only and do not bypass
+  encryption keys. Snapshots preserve the original inode number and owner.
+  Encrypted files cannot be reflinked because their ciphertext is bound to
+  that identity. A destination that would require encryption or removal of
+  compression also requires a normal copy, not a reflink. Snapshots retain
+  historical data even after live deletion or a change in visibility; they
+  are not secure erase, backups, or boot rollback.
+
+Create a new v4 volume explicitly. No in-place migration or snapshot
+restore is provided. The standard installer still formats v3, and the
+current kernel can mount an existing v4 volume. The v4 APIs are in AuraFS;
+the offline tool exposes them without adding desktop or shell controls.
+Offline mutations make a new image rather than overwriting their input:
+
+```sh
+cargo run --locked -p aurafs-tool -- mkfs base.img 32 lz4 v4
+cargo run --locked -p aurafs-tool -- snapshot-create base.img with-snapshot.img
+cargo run --locked -p aurafs-tool -- reflink with-snapshot.img cloned.img /public/welcome.txt /public/clone.txt
+cargo run --locked -p aurafs-tool -- snapshot-ls cloned.img 1 /public
+cargo run --locked -p aurafs-tool -- snapshot-delete cloned.img retired.img 1
+cargo run --locked -p aurafs-tool -- snapshot-gc retired.img collected.img 1000
+cargo run --locked -p aurafs-tool -- check collected.img
+```
+
 ## Storage features not enabled
 
-- **Snapshots and reflinks:** Version 3 still updates the fixed inode table
-  and rejects multiply referenced extents. A future incompatible format
-  needs copy-on-write metadata roots and an extent reference-count B-tree
-  committed transactionally with root changes. Snapshot and whole-file
-  clone creation should share a root without walking all files or extents.
-  Updating the reference tree may still require logarithmic metadata I/O.
-  Encrypted extents currently bind authentication to their inode and owner,
-  so sharing ciphertext as-is across inodes is not supported.
 - **NVMe zones:** The current driver and allocator require conventional
   random writes, including journal reuse and fixed home-block writes.
   [Zoned namespaces](https://zonedstorage.io/docs/introduction/zns) require

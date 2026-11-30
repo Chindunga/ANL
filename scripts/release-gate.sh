@@ -32,6 +32,7 @@ fi
 sha256sum -c "$work/sha256"
 
 bash scripts/build-media.sh
+python3 scripts/qemu-aurafs-v4.py target/aurora-install.img
 
 # Dedicated public test seed, never a production update signing key.
 update() { cargo run --quiet --locked --offline -p aurora-sign --bin aurora-update -- "$@"; }
