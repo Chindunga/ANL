@@ -160,6 +160,7 @@ def security_smoke():
         q = Qemu(f"private-media-{i}", TEST_SERIAL="0", BOOT="media", DISK=root, NETDUMP=capture)
         try:
             wait_for(r"NX: EFER\.NXE on; kernel image W\^X, supervisor write protection", timeout=60)
+            wait_for(r"User paging policy: W\^X and complete syscall buffer validation", timeout=60)
             wait_for(r"smp: cpu1 \(APIC 1\) online", timeout=60)
             wait_for(r"ChaCha20 DRBG seeded from CPU hardware RNG", timeout=90)
             wait_for(r"dhcp: lease 10\.0\.2\.15", timeout=90)
@@ -1180,6 +1181,211 @@ def task_manager_smoke():
     finally:
         q.quit()
 
+
+def accessibility_smoke():
+    """Use real guest input and screenshots; do not inject desktop events."""
+    def require(pat, after=0):
+        if not wait_for(pat, after, 30):
+            raise RuntimeError(f"keyboard workflow did not reach {pat!r}")
+
+    def shelf_top(name):
+        with open(f"target/shots/{name}.ppm", "rb") as f:
+            assert f.readline().strip() == b"P6"
+            assert f.readline().split() == [b"1280", b"800"]
+            assert f.readline().strip() == b"255"
+            pixels = f.read()
+        # First icon, just below the top edge of the keyboard-only outline.
+        return pixels[(728 * 1280 + 477) * 3:(728 * 1280 + 505) * 3]
+
+    for transport in ("full", "ps2"):
+        tag = f"keyboard-{transport}"
+        disk = f"target/{tag}-root.img"
+        with open(disk, "wb") as image:
+            image.truncate(32 * 1024 * 1024)
+        q = Qemu(tag, DISK=disk, USBSET=transport)
+        q.key_delay = 0.17
+        try:
+            require(r"frame: [^\n]*locked=true")
+            n = q.mark()
+            for chord in ("meta_l-f6", "alt-tab", "alt-f4", "meta_l-up", "meta_l-spc"):
+                q.mon(f"sendkey {chord} 160", 0.40)
+            signin(q)
+            locked = re.split(r"lock: signed in", log()[n:], maxsplit=1)[0]
+            assert not re.search(r"keyboard:|shelf:|wm:|find: open", locked), locked
+            assert ("first keystroke received from the USB keyboard" in log()) == (transport == "full")
+
+            def key(chord, expect):
+                n = q.mark()
+                q.mon(f"sendkey {chord} 160", 0.40)
+                require(expect, n)
+                require(r"frame: [^\n]*locked=false", n)
+
+            key("meta_l-f6", r"keyboard: shelf focus Files")
+            q.shot(tag + "-focus")
+            key("shift-tab", r"keyboard: shelf focus Public folder")
+            key("home", r"keyboard: shelf focus Files")
+            key("end", r"keyboard: shelf focus Public folder")
+            key("esc", r"keyboard: shelf focus cleared")
+            q.shot(tag + "-clear")
+            if shelf_top(tag + "-focus").count(b"\xff\xff\xff") < 20 or shelf_top(tag + "-clear").count(b"\xff\xff\xff") >= 20:
+                raise RuntimeError("shelf outline missing or still visible after Escape")
+
+            key("meta_l-f6", r"keyboard: shelf focus Files")
+            key("tab", r"keyboard: shelf focus Terminal")
+            key("right", r"keyboard: shelf focus Find")
+            key("spc", r"find: open")
+            key("esc", r"find: closed")
+            key("meta_l-f6", r"keyboard: shelf focus Files")
+            key("right", r"keyboard: shelf focus Terminal")
+            key("right", r"keyboard: shelf focus Find")
+            key("right", r"keyboard: shelf focus Settings")
+            key("ret", r"wm: open Settings")
+            key("alt-tab", r"wm: focus Terminal")
+            key("alt-tab", r"wm: focus Files")
+            key("alt-tab", r"wm: focus Settings")
+            key("alt-shift-tab", r"wm: focus Files")
+            key("meta_l-up", r"wm: maximise Files")
+            key("meta_l-up", r"wm: restore Files")
+            key("alt-f4", r"wm: close Files")
+            key("alt-shift-tab", r"wm: focus Terminal")
+            n = q.mark()
+            q.run("run hello", r"proc: hello from user mode: pid \d+, ring 3")
+            require(r"proc: console ABI 1\.0", n)
+            require(r"proc: hello \(pid \d+\) exited with code 0", n)
+            n = q.mark()
+            q.run("run ticker")
+            require(r"proc: ticker\[\d+\]: tick 3", n)
+        finally:
+            q.quit()
+
+
+if os.environ.get("ONLY") == "accessibility":
+    accessibility_smoke()
+    print("FAILURES:", failures) if failures else print("KEYBOARD ACCESSIBILITY AND CONSOLE ABI SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
+def app_permissions_smoke():
+    """App bundles, the package manager, SIP, and the graphical permission prompt, settings page and Software app."""
+    def require(pat, after=0):
+        if not wait_for(pat, after, 40):
+            raise RuntimeError(f"app workflow did not reach {pat!r}")
+
+    # Dialog buttons (1280x800 screen, centred card from gfx::sysui::prompt_layout).
+    DENY, ONCE, ALWAYS = (476, 448), (629, 448), (793, 448)
+
+    def focus_term():
+        q.click(300, 300); time.sleep(0.6)
+
+    def start_app():
+        n = q.mark()
+        q.run("run appdemo", r"out: [^\n]*started appdemo")
+        return n
+
+    def finish_app(n):
+        require(r"proc: appdemo \(pid \d+\) exited with code 0", n)
+        return log()[n:]
+
+    def answer(n, perm, button, word):
+        require(rf"prompt: show appdemo {re.escape(perm)}", n)
+        time.sleep(0.5)
+        q.click(*button)
+        require(rf"prompt: answered appdemo {re.escape(perm)} {word}", n)
+
+    disk = "target/apps-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    q = Qemu("apps", DISK=disk)
+    try:
+        require(r"frame: [^\n]*locked=true")
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        cat = "/System/Library/Packages"
+        q.run("look /System/Applications", r"out: [^\n]*Task Manager\.app")
+        q.run(f"install {cat}/appdemo.aap --system", r"out: [^\n]*only the admin")
+        q.run("become admin 0000", r"admin")
+        q.run("put /System/Applications/x.txt hi", r"out: [^\n]*sealed by System Integrity")
+        q.run("pkg list", r"out: [^\n]*appdemo[^\n]*not installed")
+        q.run("pkg install hello-tool --system", r"out: [^\n]*installed appdemo[^\n]*hello-tool")
+        q.run("look /Applications", r"out: [^\n]*appdemo\.app")
+        q.run("look /opt/aura", r"out: [^\n]*hello-tool\.app")
+        q.run("become alice 1111", r"alice")
+        time.sleep(2)
+        focus_term()
+        # Run 1: ask each time, refuse both.
+        n = start_app()
+        answer(n, "files.read", DENY, "deny")
+        answer(n, "files.write", DENY, "deny")
+        t = finish_app(n)
+        for pat in (r"appdemo say: allowed", r"appdemo read: DENIED[^\n]*was refused files\.read", r"appdemo write: DENIED[^\n]*was refused files\.write",
+                    r"appdemo network: DENIED[^\n]*may not make call 0x73", r"appdemo become: DENIED[^\n]*may not make call 0x32"):
+            assert re.search(pat, t), (pat, t)
+        q.run("apps", r"out: [^\n]*allowed: none")
+        # Run 2: this time for read, always for write; the screen shows the dialog first.
+        n = start_app()
+        require(r"prompt: show appdemo files\.read", n); time.sleep(1.0); q.shot("app-permission-prompt")
+        q.click(*ONCE); require(r"prompt: answered appdemo files\.read once", n)
+        answer(n, "files.write", ALWAYS, "always")
+        t = finish_app(n)
+        assert re.search(r"appdemo read: allowed", t) and re.search(r"appdemo write: allowed", t), t
+        assert re.search(r"appdemo system folder: DENIED[^\n]*may not touch system folders", t), t
+        assert not re.search(r"appdemo (network|become): allowed", t), t
+        # Run 3: read asks again (once ends with the process); write is remembered.
+        n = start_app()
+        answer(n, "files.read", ALWAYS, "always")
+        t = finish_app(n)
+        assert "prompt: show appdemo files.write" not in t and re.search(r"appdemo write: allowed", t), t
+        q.run("apps", r"out: [^\n]*allowed: files\.read,files\.write")
+        # Settings > Permissions.
+        n = q.mark(); q.click(20, 16); require(r"wm: open Settings", n)
+        n = q.mark(); q.click(570, 148); require(r"settings: page Permissions", n)
+        n = q.mark(); q.click(500, 515); require(r"settings: permissions of appdemo", n)
+        time.sleep(0.5); q.shot("settings-permissions")
+        n = q.mark(); q.click(1007, 342); require(r"permission: appdemo files\.read off", n)
+        time.sleep(0.5); q.shot("settings-permission-off")
+        # The next run asks again, because the setting was switched off.
+        focus_term()
+        n = start_app()
+        answer(n, "files.read", DENY, "deny")
+        finish_app(n)
+        # Software: installed list and the details sheet.
+        n = q.mark(); q.run("open Software"); require(r"wm: open Software", n)
+        n = q.mark(); q.click(500, 154); time.sleep(0.5)
+        n = q.mark(); q.click(630, 205); require(r"software: details appdemo", n)
+        time.sleep(0.5); q.shot("software-details")
+        q.click(370, 156); q.click(395, 154); time.sleep(0.5)
+        # Grants are per user: bob has none, and is asked for himself.
+        focus_term()
+        q.run("become bob 2222", r"bob"); time.sleep(2)
+        focus_term()
+        n = start_app()
+        answer(n, "files.read", DENY, "deny")
+        answer(n, "files.write", DENY, "deny")
+        finish_app(n)
+        q.run("become admin 0000", r"admin"); time.sleep(2)
+        focus_term()
+        q.run("pkg remove appdemo", r"out: [^\n]*needed by hello-tool|out: [^\n]*hello-tool")
+        q.run("pkg remove hello-tool", r"out: [^\n]*removed hello-tool")
+        q.run("pkg remove appdemo", r"out: [^\n]*removed appdemo")
+        q.run("apps", r"out: [^\n]*none installed")
+        q.run("services", r"out: [^\n]*aush[^\n]*running")
+        # A person installs for themselves from the Software app.
+        q.run("become alice 1111", r"alice"); time.sleep(2)
+        focus_term()
+        n = q.mark(); q.run("open Software"); require(r"wm: focus Software|wm: open Software", n)
+        n = q.mark(); q.click(630, 205); require(r"software: details appdemo", n)
+        n = q.mark(); q.click(850, 576); require(r"software: installed appdemo", n)
+        time.sleep(0.5); q.shot("software-installed")
+        focus_term()
+        q.run("look ~/Applications", r"out: [^\n]*appdemo\.app")
+    finally:
+        q.quit()
+
+
+if os.environ.get("ONLY") == "app-permissions":
+    app_permissions_smoke()
+    print("FAILURES:", failures) if failures else print("APP PACKAGE AND PERMISSION SMOKE PASSED")
+    sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "task-manager":
     task_manager_smoke()

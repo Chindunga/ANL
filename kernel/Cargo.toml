@@ -30,4 +30,5 @@ aurora-media = { path = "../media" }
 libm = "0.2"
 aush = { path = "../aush" }
 aurora-crypto = { path = "../crypto" }
+apppkg = { path = "../apppkg" }
 aurora-drvpack = { path = "../drvpack" }

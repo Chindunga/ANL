@@ -1,0 +1,340 @@
+//! Permission and software surfaces: Settings > Permissions, the Software app
+//! (package manager and installer) and the graphical permission prompt.
+//! Layout functions are public so tests can click exactly where the pixels are.
+use crate::apps::wrap_words;
+use crate::canvas::{mix, Canvas, Color};
+use crate::chrome::controls;
+use crate::desktop::Rect;
+use crate::icons::{self, AppIcon};
+use crate::provider::{PermGroup, PermRow, PkgRow, PromptReq};
+use crate::text::{Face, Fonts};
+use crate::theme::*;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use apppkg::Perms;
+
+pub const PERMS: [Perms; 8] = [Perms::FILES_READ, Perms::FILES_WRITE, Perms::FILES_SHARE, Perms::SEARCH, Perms::SYSTEM_INFO, Perms::PROCESSES, Perms::NETWORK, Perms::DESKTOP];
+
+fn declared(mask: u16) -> Vec<Perms> { PERMS.iter().copied().filter(|p| mask & p.0 != 0).collect() }
+
+fn button(cv: &mut Canvas, f: &mut Fonts, r: Rect, label: &str, primary: bool, focus: bool, acc: Color, pal: &Pal) {
+    if primary {
+        cv.fill_rrect(r.x, r.y, r.w, r.h, 9.0, mix(acc, BLACK, 0.38), 1.0);
+        f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + r.h * 0.5 + 4.5, label, WHITE, 1.0);
+    } else {
+        cv.fill_rrect(r.x, r.y, r.w, r.h, 9.0, pal.card, 1.0);
+        cv.stroke_rrect(r.x, r.y, r.w, r.h, 9.0, 1.0, pal.ink3, 0.55);
+        f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + r.h * 0.5 + 4.5, label, pal.ink, 1.0);
+    }
+    if focus { cv.stroke_rrect(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0, 11.0, 2.0, acc, 1.0); }
+}
+
+fn toggle(cv: &mut Canvas, r: Rect, on: bool, dim: bool, acc: Color, pal: &Pal) {
+    let a = if dim { 0.45 } else { 1.0 };
+    cv.fill_rrect(r.x, r.y, r.w, r.h, r.h * 0.5, if on { mix(acc, BLACK, 0.25) } else { pal.ink3 }, if on { a } else { 0.45 * a });
+    let kx = if on { r.x + r.w - r.h * 0.5 } else { r.x + r.h * 0.5 };
+    cv.fill_circle(kx, r.y + r.h * 0.5, r.h * 0.5 - 3.0, WHITE, a);
+}
+
+fn pill(cv: &mut Canvas, f: &mut Fonts, x: f32, y: f32, text: &str, c: Color, pal: &Pal) -> f32 {
+    let w = f.measure(Face::Semibold, 11.0, text, 0.0) + 18.0;
+    cv.fill_rrect(x, y, w, 20.0, 10.0, c, 0.16);
+    f.draw(cv, Face::Semibold, 11.0, x + 9.0, y + 14.0, text, mix(c, pal.ink, 0.45), 1.0, 0.0);
+    w
+}
+
+// ---------------------------------------------------------------- Settings tabs
+
+pub const SETTINGS_PAGES: [&str; 2] = ["About", "Permissions"];
+pub fn settings_tab(i: usize) -> Rect { Rect::new(16.0 + i as f32 * 118.0, TITLE_H + 4.0, 110.0, 28.0) }
+
+pub fn settings_tabs(cv: &mut Canvas, f: &mut Fonts, page: usize, acc: Color, pal: &Pal) {
+    for (i, name) in SETTINGS_PAGES.iter().enumerate() {
+        let r = settings_tab(i);
+        if i == page {
+            cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, mix(acc, BLACK, 0.38), 1.0);
+            f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + 18.5, name, WHITE, 1.0);
+        } else {
+            cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, pal.card, 1.0);
+            f.draw_centered(cv, Face::Regular, T_BODY, r.x + r.w * 0.5, r.y + 18.5, name, pal.ink2, 1.0);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Settings > Permissions
+
+#[derive(Default)]
+pub struct PermsState { pub rows: Vec<PermRow>, pub sel: usize, pub top: usize, pub msg: String }
+
+pub const PERM_ROW_H: f32 = 40.0;
+
+/// (list area, detail area) in window coordinates.
+pub fn perm_areas(w: f32, h: f32) -> (Rect, Rect) {
+    let y = TITLE_H + 42.0;
+    (Rect::new(16.0, y, 236.0, h - y - 14.0), Rect::new(264.0, y, w - 264.0 - 16.0, h - y - 14.0))
+}
+pub fn perm_capacity(h: f32) -> usize { (((h - TITLE_H - 42.0 - 14.0) - 8.0) / PERM_ROW_H).max(1.0) as usize }
+pub fn perm_row_rect(w: f32, h: f32, slot: usize) -> Rect {
+    let (l, _) = perm_areas(w, h);
+    Rect::new(l.x + 4.0, l.y + 4.0 + slot as f32 * PERM_ROW_H, l.w - 8.0, PERM_ROW_H - 2.0)
+}
+/// Toggle for "you" in the detail pane, for the k-th declared permission.
+pub fn perm_toggle_rect(w: f32, h: f32, k: usize) -> Rect {
+    let (_, d) = perm_areas(w, h);
+    Rect::new(d.x + d.w - 16.0 - 42.0, d.y + 150.0 + k as f32 * 44.0 + 8.0, 42.0, 24.0)
+}
+/// The "everyone" chip (admin), left of the toggle.
+pub fn perm_chip_rect(w: f32, h: f32, k: usize) -> Rect {
+    let t = perm_toggle_rect(w, h, k);
+    Rect::new(t.x - 12.0 - 84.0, t.y, 84.0, 24.0)
+}
+
+pub fn perm_summary(r: &PermRow) -> String {
+    match r.group {
+        PermGroup::Installed => {
+            let d = declared(r.declared);
+            let on = d.iter().filter(|p| (r.user | r.allow) & p.0 != 0 && r.deny & p.0 == 0).count();
+            if d.is_empty() { String::from("no access asked") } else { format!("{} of {} allowed", on, d.len()) }
+        }
+        _ => String::from("fixed"),
+    }
+}
+
+pub fn permissions(cv: &mut Canvas, f: &mut Fonts, s: &PermsState, admin: bool, acc: Color, pal: &Pal) {
+    let (w, h) = (cv.w as f32, cv.h as f32);
+    let (list, det) = perm_areas(w, h);
+    cv.fill_rrect(list.x, list.y, list.w, list.h, 16.0, pal.card, 1.0);
+    let cap = perm_capacity(h);
+    for slot in 0..cap {
+        let i = s.top + slot;
+        let Some(r) = s.rows.get(i) else { break };
+        let rr = perm_row_rect(w, h, slot);
+        if i == s.sel { cv.fill_rrect(rr.x, rr.y, rr.w, rr.h, 10.0, acc, 0.20); }
+        let (cx, cy) = (rr.x + 20.0, rr.y + rr.h * 0.5);
+        match r.group {
+            PermGroup::BuiltIn => icons::app(cv, AppIcon::builtin(&r.name).unwrap_or(AppIcon::Program), cx, cy, 24.0),
+            PermGroup::Installed => icons::app(cv, AppIcon::Program, cx, cy, 24.0),
+            PermGroup::Process => { cv.fill_circle(cx, cy, 11.0, pal.ink3, 0.28); cv.fill_circle(cx, cy, 3.5, pal.ink2, 0.9); }
+        }
+        let mut t = r.title.clone();
+        while f.measure(Face::Semibold, T_BODY, &t, 0.0) > rr.w - 120.0 && t.len() > 3 { t.pop(); }
+        f.draw(cv, Face::Semibold, T_BODY, rr.x + 40.0, cy - 2.0, &t, pal.ink, 1.0, 0.0);
+        let sub = match r.group { PermGroup::Installed => perm_summary(r), PermGroup::BuiltIn => String::from("built in"), PermGroup::Process => format!("process{}", if r.running > 1 { format!(" x{}", r.running) } else { String::new() }) };
+        f.draw(cv, Face::Regular, T_LABEL, rr.x + 40.0, cy + 12.0, &sub, pal.ink3, 1.0, 0.0);
+        if r.running > 0 && r.group != PermGroup::Process { cv.fill_circle(rr.x + rr.w - 12.0, cy, 4.0, GREEN, 1.0); }
+    }
+    if s.top > 0 { f.draw_right(cv, Face::Regular, T_LABEL, list.x + list.w - 12.0, list.y + 3.0, "more above", pal.ink3, 1.0); }
+    if s.top + cap < s.rows.len() { f.draw_right(cv, Face::Regular, T_LABEL, list.x + list.w - 12.0, list.y + list.h - 4.0, "more below", pal.ink3, 1.0); }
+
+    cv.fill_rrect(det.x, det.y, det.w, det.h, 16.0, pal.card, 1.0);
+    let Some(r) = s.rows.get(s.sel) else {
+        f.draw(cv, Face::Regular, T_BODY, det.x + 20.0, det.y + 36.0, "Nothing to show.", pal.ink3, 1.0, 0.0);
+        return;
+    };
+    let x = det.x + 20.0;
+    let icon = match r.group { PermGroup::BuiltIn => AppIcon::builtin(&r.name).unwrap_or(AppIcon::Program), _ => AppIcon::Program };
+    icons::app(cv, icon, x + 20.0, det.y + 38.0, 40.0);
+    f.draw(cv, Face::Semibold, T_SECTION, x + 52.0, det.y + 34.0, &r.title, pal.ink, 1.0, 0.0);
+    let mut line = r.note.clone();
+    if !r.version.is_empty() { line = format!("{}  ·  version {}", line, r.version); }
+    f.draw(cv, Face::Regular, T_SMALL, x + 52.0, det.y + 52.0, &line, pal.ink3, 1.0, 0.0);
+    let run = if r.running > 0 { format!("Running now: {}", r.running) } else { String::from("Not running") };
+    f.draw(cv, Face::Regular, T_SMALL, x, det.y + 84.0, &run, pal.ink2, 1.0, 0.0);
+    cv.fill_rect(det.x as i32 + 16, det.y as i32 + 98, det.w as i32 - 32, 1, pal.hairline, 1.0);
+    if r.locked {
+        let text = match r.group {
+            PermGroup::BuiltIn => "Built-in apps ship sealed in /System/Applications. System Integrity keeps even the administrator from changing them, and they use fixed rights set by the system, so there is nothing to switch here.",
+            _ => "System services and running programs use fixed rights set by the system and the signed program. To stop one, use the Task Manager.",
+        };
+        let mut y = det.y + 128.0;
+        for l in wrap_words(f, Face::Regular, T_BODY, text, det.w - 40.0) { f.draw(cv, Face::Regular, T_BODY, x, y, &l, pal.ink2, 1.0, 0.0); y += 20.0; }
+    } else {
+        let d = declared(r.declared);
+        if d.is_empty() {
+            f.draw(cv, Face::Regular, T_BODY, x, det.y + 128.0, "This app asks for no access beyond its own folders.", pal.ink2, 1.0, 0.0);
+        } else {
+            f.draw(cv, Face::Semibold, T_SMALL, x, det.y + 122.0, "Allow this app to", pal.ink2, 1.0, 0.0);
+            if admin { let c = perm_chip_rect(det.w + 264.0, cv.h as f32, 0); f.draw_centered(cv, Face::Semibold, T_LABEL, c.x + c.w * 0.5, det.y + 122.0, "Everyone", pal.ink3, 1.0); }
+            let t = perm_toggle_rect(w, h, 0);
+            f.draw_centered(cv, Face::Semibold, T_LABEL, t.x + t.w * 0.5, det.y + 122.0, "You", pal.ink3, 1.0);
+        }
+        for (k, p) in d.iter().enumerate() {
+            let ty = det.y + 150.0 + k as f32 * 44.0;
+            if ty + 40.0 > det.y + det.h - 24.0 { break; }
+            f.draw(cv, Face::Semibold, T_BODY, x, ty + 16.0, p.title(), pal.ink, 1.0, 0.0);
+            f.draw(cv, Face::Regular, T_SMALL, x, ty + 33.0, p.describe(), pal.ink3, 1.0, 0.0);
+            let (blocked, forced) = (r.deny & p.0 != 0, r.allow & p.0 != 0);
+            let on = !blocked && (forced || r.user & p.0 != 0);
+            toggle(cv, perm_toggle_rect(w, h, k), on, blocked || forced, acc, pal);
+            let (label, c) = if blocked { ("Blocked", ROSE) } else if forced { ("Allowed", GREEN) } else { ("Ask", pal.ink3) };
+            let cr = perm_chip_rect(w, h, k);
+            if admin {
+                cv.fill_rrect(cr.x, cr.y, cr.w, cr.h, 12.0, c, 0.16);
+                cv.stroke_rrect(cr.x, cr.y, cr.w, cr.h, 12.0, 1.0, c, 0.5);
+                f.draw_centered(cv, Face::Semibold, T_SMALL, cr.x + cr.w * 0.5, cr.y + 16.0, label, mix(c, pal.ink, 0.35), 1.0);
+            } else if blocked || forced {
+                f.draw_right(cv, Face::Semibold, T_SMALL, cr.x + cr.w, cr.y + 16.0, if blocked { "Blocked by admin" } else { "Allowed by admin" }, c, 1.0);
+            }
+        }
+    }
+    if !s.msg.is_empty() { f.draw(cv, Face::Regular, T_SMALL, x, det.y + det.h - 12.0, &s.msg, pal.ink2, 1.0, 0.0); }
+}
+
+// ---------------------------------------------------------------- Software
+
+#[derive(Default)]
+pub struct SoftState {
+    pub rows: Vec<PkgRow>, pub tab: usize, pub top: usize,
+    /// Package open in the detail sheet (by name), or a file being installed.
+    pub sel: Option<String>, pub file: Option<(String, PkgRow)>,
+    pub system: bool, pub msg: String, pub ok: bool,
+}
+
+pub const SOFT_TABS: [&str; 2] = ["Browse", "Installed"];
+pub const SOFT_ROW_H: f32 = 60.0;
+pub fn soft_tab(i: usize) -> Rect { Rect::new(16.0 + i as f32 * 106.0, TITLE_H + 4.0, 98.0, 28.0) }
+pub fn soft_capacity(h: f32) -> usize { ((h - TITLE_H - 44.0 - 16.0) / SOFT_ROW_H).max(1.0) as usize }
+pub fn soft_row_rect(w: f32, slot: usize) -> Rect { Rect::new(16.0, TITLE_H + 44.0 + slot as f32 * SOFT_ROW_H, w - 32.0, SOFT_ROW_H - 6.0) }
+pub fn soft_row_button(w: f32, slot: usize) -> Rect { let r = soft_row_rect(w, slot); Rect::new(r.x + r.w - 104.0, r.y + (r.h - 28.0) * 0.5, 92.0, 28.0) }
+pub fn soft_back(_w: f32) -> Rect { Rect::new(16.0, TITLE_H + 6.0, 74.0, 28.0) }
+pub fn soft_cancel(w: f32, h: f32) -> Rect { Rect::new(w - 16.0 - 100.0 - 10.0 - 120.0, h - 52.0, 100.0, 36.0) }
+pub fn soft_go(w: f32, h: f32) -> Rect { Rect::new(w - 16.0 - 120.0, h - 52.0, 120.0, 36.0) }
+pub fn soft_scope_y(h: f32) -> f32 { h - 104.0 }
+pub fn soft_scope(i: usize, h: f32) -> Rect { Rect::new(24.0 + i as f32 * 140.0, soft_scope_y(h), 132.0, 28.0) }
+pub fn soft_open(h: f32) -> Rect { Rect::new(16.0, h - 52.0, 100.0, 36.0) }
+
+impl SoftState {
+    pub fn visible(&self) -> Vec<&PkgRow> { self.rows.iter().filter(|r| self.tab == 0 || r.installed.is_some()).collect() }
+    pub fn detail(&self) -> Option<&PkgRow> {
+        if let Some((_, r)) = &self.file { return Some(r); }
+        let n = self.sel.as_ref()?;
+        self.rows.iter().find(|r| &r.name == n)
+    }
+}
+
+pub fn row_action(r: &PkgRow) -> &'static str {
+    match &r.installed { None => "Install", Some(_) if r.update => "Update", Some(_) => "Details" }
+}
+
+pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc: Color, pal: &Pal) {
+    let (w, h) = (cv.w as f32, cv.h as f32);
+    cv.fill_rrect(0.0, 0.0, w, h, WIN_R, pal.surface2, 1.0);
+    cv.stroke_rrect(0.0, 0.0, w, h, WIN_R, 1.0, if pal.dark { WHITE } else { BLACK }, 0.10);
+    let hy = TITLE_H * 0.5;
+    icons::app(cv, AppIcon::Software, 30.0, hy, 25.0);
+    f.draw(cv, Face::Semibold, T_TITLE, 51.0, hy + 5.5, "Software", pal.ink, 1.0, 0.0);
+    controls(cv, w - 8.0, hy, pal.dark);
+    if let Some(d) = s.detail() { sheet(cv, f, s, d, admin, acc, pal); return; }
+    for (i, name) in SOFT_TABS.iter().enumerate() {
+        let r = soft_tab(i);
+        if i == s.tab { cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, mix(acc, BLACK, 0.38), 1.0); f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + 18.5, name, WHITE, 1.0); }
+        else { cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, pal.card, 1.0); f.draw_centered(cv, Face::Regular, T_BODY, r.x + r.w * 0.5, r.y + 18.5, name, pal.ink2, 1.0); }
+    }
+    let vis = s.visible();
+    let cap = soft_capacity(h);
+    if vis.is_empty() {
+        f.draw(cv, Face::Regular, T_BODY, 24.0, TITLE_H + 80.0, if s.tab == 0 { "No packages in the catalogs." } else { "Nothing installed yet. Open Browse to install an app." }, pal.ink3, 1.0, 0.0);
+    }
+    for slot in 0..cap {
+        let Some(r) = vis.get(s.top + slot) else { break };
+        let rr = soft_row_rect(w, slot);
+        cv.fill_rrect(rr.x, rr.y, rr.w, rr.h, 14.0, pal.card, 1.0);
+        icons::app(cv, if r.tool { AppIcon::Terminal } else { AppIcon::Program }, rr.x + 30.0, rr.y + rr.h * 0.5, 36.0);
+        f.draw(cv, Face::Semibold, T_TITLE, rr.x + 60.0, rr.y + 24.0, &r.title, pal.ink, 1.0, 0.0);
+        let mut sm = r.summary.clone();
+        while f.measure(Face::Regular, T_SMALL, &sm, 0.0) > rr.w - 60.0 - 130.0 && sm.len() > 4 { sm.pop(); }
+        f.draw(cv, Face::Regular, T_SMALL, rr.x + 60.0, rr.y + 42.0, &sm, pal.ink3, 1.0, 0.0);
+        let b = soft_row_button(w, slot);
+        match (&r.installed, r.update) {
+            (None, _) => button(cv, f, b, "Install", true, false, acc, pal),
+            (Some(_), true) => button(cv, f, b, "Update", true, false, acc, pal),
+            (Some((_, sys)), false) => {
+                f.draw_right(cv, Face::Regular, T_SMALL, b.x + b.w, b.y + 10.0, if *sys { "Everyone" } else { "Only you" }, pal.ink3, 1.0);
+                f.draw_right(cv, Face::Semibold, T_SMALL, b.x + b.w, b.y + 26.0, "Installed", GREEN, 1.0);
+            }
+        }
+    }
+    if !s.msg.is_empty() { f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 14.0, &s.msg, if s.ok { pal.ink2 } else { ROSE }, 1.0, 0.0); }
+}
+
+fn sheet(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, d: &PkgRow, admin: bool, acc: Color, pal: &Pal) {
+    let (w, h) = (cv.w as f32, cv.h as f32);
+    let b = soft_back(w);
+    button(cv, f, b, "Back", false, false, acc, pal);
+    let y0 = TITLE_H + 52.0;
+    icons::app(cv, if d.tool { AppIcon::Terminal } else { AppIcon::Program }, 52.0, y0 + 28.0, 56.0);
+    f.draw(cv, Face::Semibold, 20.0, 94.0, y0 + 24.0, &d.title, pal.ink, 1.0, 0.0);
+    f.draw(cv, Face::Regular, T_BODY, 94.0, y0 + 44.0, &format!("{}  ·  version {}", if d.tool { "Command-line tool" } else { "App" }, d.version), pal.ink3, 1.0, 0.0);
+    let mut y = y0 + 80.0;
+    for l in wrap_words(f, Face::Regular, T_BODY, &d.summary, w - 48.0) { f.draw(cv, Face::Regular, T_BODY, 24.0, y, &l, pal.ink2, 1.0, 0.0); y += 20.0; }
+    y += 10.0;
+    f.draw(cv, Face::Semibold, T_BODY, 24.0, y, "This software asks for access to", pal.ink, 1.0, 0.0);
+    y += 8.0;
+    let ps = declared(d.perms);
+    if ps.is_empty() { y += 20.0; f.draw(cv, Face::Regular, T_BODY, 24.0, y, "Nothing beyond its own folders.", pal.ink2, 1.0, 0.0); }
+    for p in &ps {
+        y += 20.0;
+        cv.fill_circle(30.0, y - 4.5, 2.6, acc, 1.0);
+        f.draw(cv, Face::Regular, T_BODY, 42.0, y, &format!("{}: {}", p.title(), p.describe()), pal.ink2, 1.0, 0.0);
+    }
+    y += 12.0;
+    f.draw(cv, Face::Regular, T_SMALL, 24.0, y + 8.0, "You are asked again when it first needs each one, and you can change this in Settings, Permissions.", pal.ink3, 1.0, 0.0);
+    y += 28.0;
+    if !d.requires.is_empty() { f.draw(cv, Face::Regular, T_BODY, 24.0, y + 8.0, &format!("Also installs what it needs: {}", d.requires.join(", ")), pal.ink2, 1.0, 0.0); y += 24.0; }
+    f.draw(cv, Face::Regular, T_SMALL, 24.0, y + 8.0, &format!("Signed with the AuroraOS build key. From {}", d.source), pal.ink3, 1.0, 0.0);
+    let y = soft_scope_y(h);
+    if d.installed.is_none() || d.update {
+        if d.tool { f.draw(cv, Face::Regular, T_BODY, 24.0, y + 14.0, "Tools install for everyone (administrator only).", pal.ink2, 1.0, 0.0); }
+        else if admin {
+            for (i, label) in ["Only for me", "For everyone"].iter().enumerate() {
+                let r = soft_scope(i, h);
+                let on = (i == 1) == s.system;
+                cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, if on { mix(acc, BLACK, 0.38) } else { pal.card }, 1.0);
+                f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + 18.5, label, if on { WHITE } else { pal.ink2 }, 1.0);
+            }
+        } else { f.draw(cv, Face::Regular, T_BODY, 24.0, y + 14.0, "Installs for you only, in ~/Applications.", pal.ink2, 1.0, 0.0); }
+    } else if let Some((v, sys)) = &d.installed {
+        f.draw(cv, Face::Regular, T_BODY, 24.0, y + 14.0, &format!("Installed: version {} {}", v, if *sys { "for everyone" } else { "for you" }), pal.ink2, 1.0, 0.0);
+    }
+    if d.installed.is_some() && !d.tool { button(cv, f, soft_open(h), "Open", false, false, acc, pal); }
+    button(cv, f, soft_cancel(w, h), "Cancel", false, false, acc, pal);
+    let go = match (&d.installed, d.update) { (None, _) => "Install", (Some(_), true) => "Update", (Some(_), false) => "Remove" };
+    button(cv, f, soft_go(w, h), go, go != "Remove", false, acc, pal);
+    if !s.msg.is_empty() { f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 60.0, &s.msg, if s.ok { pal.ink2 } else { ROSE }, 1.0, 0.0); }
+}
+
+// ---------------------------------------------------------------- Permission prompt
+
+pub struct PromptLayout { pub card: Rect, pub deny: Rect, pub once: Rect, pub always: Rect }
+
+pub fn prompt_layout(w: f32, h: f32) -> PromptLayout {
+    let (cw, ch) = (500.0, 262.0);
+    let card = Rect::new(((w - cw) * 0.5) as i32 as f32, ((h - ch) * 0.42) as i32 as f32, cw, ch);
+    let y = card.y + ch - 58.0;
+    PromptLayout { card, deny: Rect::new(card.x + 20.0, y, 132.0, 38.0), once: Rect::new(card.x + 164.0, y, 150.0, 38.0), always: Rect::new(card.x + 326.0, y, 154.0, 38.0) }
+}
+
+pub const PROMPT_BUTTONS: [&str; 3] = ["Don't allow", "Allow this time", "Always allow"];
+
+pub fn permission_prompt(cv: &mut Canvas, f: &mut Fonts, req: &PromptReq, focus: usize, acc: Color, pal: &Pal) {
+    let (w, h) = (cv.w as f32, cv.h as f32);
+    cv.fill_rect(0, 0, w as i32, h as i32, BLACK, 0.42);
+    let l = prompt_layout(w, h);
+    let c = l.card;
+    cv.shadow(c.x, c.y, c.w, c.h, 18.0, 40.0, BLACK, 0.5);
+    cv.fill_rrect(c.x, c.y, c.w, c.h, 18.0, pal.surface, 1.0);
+    cv.stroke_rrect(c.x, c.y, c.w, c.h, 18.0, 1.0, pal.ink3, 0.45);
+    icons::app(cv, AppIcon::Program, c.x + 52.0, c.y + 56.0, 56.0);
+    let head = format!("Allow {} to {}?", req.app, req.what);
+    let mut y = c.y + 44.0;
+    for ln in wrap_words(f, Face::Semibold, 18.0, &head, c.w - 128.0) { f.draw(cv, Face::Semibold, 18.0, c.x + 96.0, y, &ln, pal.ink, 1.0, 0.0); y += 24.0; }
+    y = y.max(c.y + 92.0);
+    let name = Perms(req.perm).title();
+    let body = format!("{} is an installed app asking for this permission ({}). Always allow remembers your choice for your account; you can change it later in Settings, Permissions.", req.app, name);
+    for ln in wrap_words(f, Face::Regular, T_BODY, &body, c.w - 128.0) { f.draw(cv, Face::Regular, T_BODY, c.x + 96.0, y, &ln, pal.ink2, 1.0, 0.0); y += 19.0; }
+    button(cv, f, l.deny, PROMPT_BUTTONS[0], false, focus == 0, acc, pal);
+    button(cv, f, l.once, PROMPT_BUTTONS[1], false, focus == 1, acc, pal);
+    button(cv, f, l.always, PROMPT_BUTTONS[2], true, focus == 2, acc, pal);
+    let _ = pill;
+}

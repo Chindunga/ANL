@@ -380,3 +380,136 @@ fn granted_disk_is_shared_and_searchable() {
     assert!(text(&b.exec("check")).contains("FAT12 check"));
     let _ = Fat::mount(MemDisk(std::vec![0u8; 512]), true).is_err();
 }
+
+const SEED: [u8; 32] = [9; 32];
+struct KeyHost;
+impl Host for KeyHost {
+    fn uptime_ms(&self) -> u64 { 0 }
+    fn clock_text(&self) -> String { String::new() }
+    fn mem(&self) -> MemInfo { MemInfo { heap_used: 0, heap_total: 0, phys: 0 } }
+    fn sys(&self) -> Vec<(String, String)> { Vec::new() }
+    fn boot_log(&self) -> Vec<String> { Vec::new() }
+    fn signing_key(&self) -> Option<[u8; 32]> { Some(aurora_crypto::sign::public_of(&SEED)) }
+    fn services(&self) -> Vec<String> { std::vec![String::from("  shell      running")] }
+}
+
+fn package_named(name: &str, version: &str, perms: &str, extra: &str) -> Vec<u8> {
+    let m = std::format!("name={name}\nversion={version}\nabi=1\npermissions={perms}\n{extra}");
+    aurora_crypto::sign::sign_program(&SEED, name, &apppkg::build(&m, b"\x7fELFbody").unwrap())
+}
+fn package(version: &str, perms: &str) -> Vec<u8> { package_named("demo", version, perms, "") }
+
+fn fresh() -> Session<RamDisk, KeyHost> {
+    users::set_cost(aurora_crypto::kdf::Cost { m_kib: 64, t: 1, p: 1 });
+    let mut fs = AuraFs::format(RamDisk::new(4096), "Aurora Disk", 1, 1).unwrap();
+    seed::populate_fixture(&mut fs).unwrap();
+    Session::new(fs, KeyHost, "alice")
+}
+fn put(s: &mut Session<RamDisk, KeyHost>, name: &str, data: &[u8]) { s.fs.write_file(&Cred::KERNEL, name, data, false).unwrap(); }
+
+#[test]
+fn bundles_scopes_and_upgrade_rules() {
+    let mut s = fresh();
+    put(&mut s, "/tmp/demo.aap", &package("1.0.0", "files.read,network"));
+    // Anyone can install for themselves; the bundle is a folder in ~/Applications.
+    s.exec("become alice 1111");
+    assert!(text(&s.exec("install /tmp/demo.aap --system")).contains("only the admin"));
+    let t = text(&s.exec("install /tmp/demo.aap"));
+    assert!(t.contains("installed demo 1.0.0 as demo.app for you"), "{t}");
+    for f in ["manifest", "package", "receipt"] { assert!(s.fs.stat(&Cred { uid: 1000, admin: false }, &std::format!("/home/alice/Applications/demo.app/Contents/{f}")).is_ok(), "{f}"); }
+    assert!(s.fs.stat(&Cred::KERNEL, "/home/alice/Applications/demo.app/Contents/Resources").is_ok());
+    s.exec("become bob 2222");
+    assert!(s.app_manifest("demo").is_none(), "another user cannot see or run it");
+    assert!(text(&s.exec("apps")).contains("none installed"));
+    s.exec("become admin 0000");
+    assert!(s.app_manifest("demo").is_none(), "an admin install is separate from alice's");
+    // Unsigned and altered packages are refused.
+    put(&mut s, "/tmp/bad.aap", &apppkg::build("name=demo\nversion=1.0.0\nabi=1\npermissions=network\n", b"x").unwrap());
+    assert!(text(&s.exec("install /tmp/bad.aap")).contains("not signed"));
+    let mut forged = package("1.0.0", "files.read,network");
+    let at = forged.windows(4).position(|w| w == b"body").unwrap();
+    forged[at] = b'N';
+    put(&mut s, "/tmp/bad.aap", &forged);
+    assert!(text(&s.exec("install /tmp/bad.aap --system")).contains("signature invalid"));
+    let t = text(&s.exec("install /tmp/demo.aap --system"));
+    assert!(t.contains("as demo.app for everyone (/Applications)"), "{t}");
+    assert!(s.fs.stat(&Cred::KERNEL, "/Applications/demo.app/Contents/package").is_ok());
+    assert_eq!(s.app_effective(0, "demo", 65), apppkg::Perms::NONE, "nothing is allowed by default");
+    s.exec("permit demo files.read");
+    assert_eq!(s.app_grants(0, "demo"), apppkg::Perms::FILES_READ);
+    assert!(text(&s.exec("permit demo files.write")).contains("does not ask for"));
+    assert!(text(&s.exec("permit demo bogus")).contains("unknown permission"));
+    assert!(text(&s.exec("permit nothing all")).contains("no such installed app"));
+    // Grants are per user; the system app is visible to alice as well, behind her own copy.
+    s.exec("become alice 1111");
+    assert_eq!(s.app_grants(1000, "demo"), apppkg::Perms::NONE);
+    s.exec("permit demo all");
+    assert_eq!(s.app_grants(1000, "demo").0, 65);
+    assert!(text(&s.exec("apps")).contains("allowed: files.read,network"));
+    s.exec("revoke demo network");
+    assert_eq!(s.app_grants(1000, "demo"), apppkg::Perms::FILES_READ);
+    assert!(text(&s.exec("services")).contains("shell      running"));
+    // Upgrades: older refused; a narrower manifest drops stale grants; new permissions start denied.
+    s.exec("become admin 0000");
+    put(&mut s, "/tmp/old.aap", &package("0.9.0", "files.read"));
+    assert!(text(&s.exec("install /tmp/old.aap --system")).contains("older version"));
+    put(&mut s, "/tmp/new.aap", &package("2.0.0", "search"));
+    assert!(text(&s.exec("install /tmp/new.aap --system")).contains("installed demo 2.0.0"));
+    assert_eq!((s.app_grants(0, "demo"), s.app_grants(1000, "demo")), (apppkg::Perms::NONE, apppkg::Perms::NONE));
+    s.exec("become alice 1111");
+    assert!(text(&s.exec("uninstall demo")).contains("removed demo"), "alice removes her own copy");
+    s.exec("become bob 2222");
+    assert!(text(&s.exec("uninstall demo")).contains("only the admin"), "the system copy needs the admin");
+    s.exec("become admin 0000");
+    assert!(text(&s.exec("uninstall demo")).contains("removed demo"));
+    assert!(s.fs.stat(&Cred::KERNEL, "/Applications/demo.app").is_err());
+    assert!(text(&s.exec("apps")).contains("none installed"));
+}
+
+#[test]
+fn system_folder_is_sealed_even_for_the_admin() {
+    let mut s = fresh();
+    assert!(s.fs.stat(&Cred::KERNEL, "/System/Applications/Files.app/Contents/manifest").is_ok());
+    s.exec("become admin 0000");
+    for cmd in ["put /System/Applications/Files.app/Contents/manifest x", "drop /System/Applications/Files.app", "nest /System/Applications/Evil.app", "move /System/Applications/Files.app /tmp/x", "dup /tmp/nothing /System/Library/Packages/x.aap", "add /System/Library/Packages/x y"] {
+        assert!(text(&s.exec(cmd)).contains("System Integrity"), "{cmd}");
+    }
+    assert!(s.fs.stat(&Cred::KERNEL, "/System/Applications/Files.app/Contents/manifest").is_ok());
+    // Reading is fine.
+    assert!(!text(&s.exec("look /System/Applications")).contains("System Integrity"));
+}
+
+#[test]
+fn package_manager_resolves_dependencies_and_policy_overrides_users() {
+    let mut s = fresh();
+    for (n, req) in [("viewer", "requires=codec-lib,fmt-tool\ntitle=Viewer\nsummary=Shows pictures\n"), ("codec-lib", ""), ("fmt-tool", "kind=tool\n")] {
+        let bytes = package_named(n, "1.0.0", "files.read,network", req);
+        put(&mut s, &std::format!("/System/Library/Packages/{n}.aap"), &bytes);
+    }
+    s.exec("become alice 1111");
+    let t = text(&s.exec("pkg list"));
+    assert!(t.contains("viewer") && t.contains("not installed"), "{t}");
+    assert!(text(&s.exec("pkg search pictures")).contains("viewer"));
+    let t = text(&s.exec("pkg install viewer"));
+    assert!(t.contains("only the admin can install command-line tools"), "a tool needs the admin: {t}");
+    assert!(s.app_manifest("codec-lib").is_some(), "dependencies that could be installed stay installed");
+    s.exec("become admin 0000");
+    let t = text(&s.exec("pkg install viewer --system"));
+    assert!(t.contains("installed fmt-tool 1.0.0, viewer 1.0.0") || t.contains("fmt-tool"), "{t}");
+    assert!(s.fs.stat(&Cred::KERNEL, "/opt/aura/fmt-tool.app/Contents/package").is_ok());
+    assert!(text(&s.exec("pkg remove codec-lib")).contains("needed by viewer"));
+    assert!(text(&s.exec("pkg info viewer")).contains("codec-lib, fmt-tool"));
+    // System policy: a block beats what a user allows, an allow reaches users who never asked.
+    s.exec("become alice 1111");
+    assert!(text(&s.exec("policy viewer block network")).contains("only the admin"));
+    s.exec("permit viewer network");
+    s.exec("become admin 0000");
+    assert!(text(&s.exec("policy viewer block network")).contains("blocked for everyone: network"));
+    assert_eq!(s.app_access(1000, "viewer", 65), (apppkg::Perms::NONE, apppkg::Perms::NETWORK));
+    s.exec("policy viewer allow files.read");
+    assert_eq!(s.app_access(1000, "viewer", 65).0, apppkg::Perms::FILES_READ);
+    s.exec("policy viewer ask all");
+    assert_eq!(s.app_access(1000, "viewer", 65), (apppkg::Perms::NETWORK, apppkg::Perms::NONE));
+    assert!(text(&s.exec("pkg remove viewer")).contains("removed viewer"));
+    assert!(text(&s.exec("pkg remove codec-lib")).contains("removed codec-lib"));
+}

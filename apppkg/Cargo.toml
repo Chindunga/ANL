@@ -1,0 +1,8 @@
+[package]
+name = "apppkg"
+version = "0.9.0"
+edition = "2021"
+description = "AuroraOS app packages, per-app permissions and the service restart policy"
+
+[dependencies]
+aurora-crypto = { path = "../crypto" }

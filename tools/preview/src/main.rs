@@ -40,6 +40,7 @@ fn main() {
     std::fs::create_dir_all("target/preview").unwrap();
     let only = std::env::args().nth(1).unwrap_or_default();
     if only == "lumen" { lumen(&mut d, &mut s); return; }
+    if only == "perms" { perms(&mut d, &mut s); return; }
     if only == "disks" { disks(&mut d, &mut s); return; }
     let t = Instant::now();
     d.render();
@@ -155,4 +156,28 @@ fn disks(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     d.render();
     save(&d.back, "disks");
     for l in d.trace.drain(..) { println!("  {l}"); }
+}
+
+/// Permissions page, Software and the prompt with made-up rows (layout check only).
+fn perms(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
+    use aurora_gfx::provider::{PermGroup, PermRow, PkgRow, PromptReq};
+    d.ensure_open(aurora_gfx::App::Settings, s);
+    let click = |d: &mut Desktop, s: &mut Session<RamDisk, Sim>, x: i32, y: i32| {
+        d.handle(Event::Pointer { x, y }, s); d.handle(Event::Button(true), s); d.handle(Event::Button(false), s);
+    };
+    click(d, s, 380 + 190, 84 + 46 + 18);
+    d.settings.perms.rows.push(PermRow { name: "appdemo".into(), title: "App Demo".into(), group: PermGroup::Installed, note: "Only you".into(), version: "1.0".into(), declared: 0b1011, user: 1, allow: 8, deny: 2, running: 1, locked: false });
+    d.settings.perms.sel = d.settings.perms.rows.len() - 1;
+    d.render(); save(&d.back, "perms-installed");
+    d.settings.perms.sel = 0;
+    d.render(); save(&d.back, "perms-builtin");
+    d.ensure_open(aurora_gfx::App::Software, s);
+    d.soft.rows.push(PkgRow { name: "appdemo".into(), title: "App Demo".into(), summary: "A small sample app that reads and writes its own notes.".into(), version: "1.0".into(), tool: false, perms: 0b1011, requires: vec![], installed: None, update: false, source: "/System/Library/Packages".into() });
+    d.soft.rows.push(PkgRow { name: "hello-tool".into(), title: "Hello Tool".into(), summary: "Command-line greeter.".into(), version: "1.0".into(), tool: true, perms: 0, requires: vec!["appdemo".into()], installed: Some(("1.0".into(), true)), update: false, source: "/System/Library/Packages".into() });
+    d.render(); save(&d.back, "software-list");
+    d.soft.sel = Some("appdemo".into()); d.set_theme(false);
+    d.render(); save(&d.back, "software-sheet");
+    d.soft.sel = None;
+    d.prompt = Some((PromptReq { app: "appdemo".into(), perm: 2, what: "change your files".into() }, 0));
+    d.render(); save(&d.back, "prompt");
 }

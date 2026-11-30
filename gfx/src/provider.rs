@@ -104,7 +104,51 @@ pub struct TaskSnapshot {
     pub processes: Vec<TaskRow>,
 }
 
+/// Where a row in Settings > Permissions comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PermGroup { BuiltIn, Installed, Process }
+
+/// One app, tool or process in Settings > Permissions. Masks use the `apppkg::Perms` bits.
+#[derive(Clone, Debug)]
+pub struct PermRow {
+    pub name: String, pub title: String, pub group: PermGroup,
+    /// "Only you", "Everyone", "Tool", "Built in", "System service", "Running as <user>".
+    pub note: String, pub version: String,
+    pub declared: u16, pub user: u16, pub allow: u16, pub deny: u16, pub running: u32, pub locked: bool,
+}
+
+/// A package in the Software app: from a catalog, installed, or both.
+#[derive(Clone, Debug, Default)]
+pub struct PkgRow {
+    pub name: String, pub title: String, pub summary: String, pub version: String, pub tool: bool, pub perms: u16,
+    pub requires: Vec<String>,
+    /// Installed version and whether it is installed for everyone.
+    pub installed: Option<(String, bool)>,
+    pub update: bool, pub source: String,
+}
+
+/// A held app request waiting for the person at the screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptReq { pub app: String, pub perm: u16, pub what: String }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer { Deny, Once, Always }
+
 pub trait Provider {
+    fn perm_rows(&mut self) -> Vec<PermRow> { Vec::new() }
+    /// Allow or take back a permission for the signed-in user.
+    fn set_user_perm(&mut self, _app: &str, _perm: u16, _on: bool) -> Result<(), String> { Err(String::from("not supported")) }
+    /// Admin: system-wide policy for every user: 0 ask each user, 1 allow for everyone, 2 block for everyone.
+    fn set_system_perm(&mut self, _app: &str, _perm: u16, _state: u8) -> Result<(), String> { Err(String::from("not supported")) }
+    fn pkg_rows(&mut self) -> Vec<PkgRow> { Vec::new() }
+    fn pkg_install(&mut self, _name: &str, _system: bool) -> Result<String, String> { Err(String::from("not supported")) }
+    fn pkg_install_file(&mut self, _path: &str, _system: bool) -> Result<String, String> { Err(String::from("not supported")) }
+    fn pkg_remove(&mut self, _name: &str) -> Result<String, String> { Err(String::from("not supported")) }
+    /// Reads a package file for the install sheet (signature is checked again at install).
+    fn package_at(&mut self, _path: &str) -> Result<PkgRow, String> { Err(String::from("not a package")) }
+    fn pending_prompt(&mut self) -> Option<PromptReq> { None }
+    fn answer_prompt(&mut self, _a: Answer) {}
+
     fn user_name(&self) -> String;
     fn is_admin(&self) -> bool;
     fn home(&self) -> String;

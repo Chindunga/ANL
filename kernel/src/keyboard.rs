@@ -6,7 +6,9 @@ use x86_64::instructions::port::Port;
 const CAP: usize = 1024;
 struct Ring { buf: [u8; CAP], head: usize, tail: usize }
 static RAW: Mutex<Ring> = Mutex::new(Ring { buf: [0; CAP], head: 0, tail: 0 });
-static STATE: Mutex<(bool, bool, bool, bool)> = Mutex::new((false, false, false, false)); // (e0, super, ctrl, shift)
+// Keep each modifier side independent so releasing one does not clear both.
+struct Modifiers { e0: bool, bits: u8 }
+static STATE: Mutex<Modifiers> = Mutex::new(Modifiers { e0: false, bits: 0 });
 
 fn wait_write() { let mut n = 0; while unsafe { Port::<u8>::new(0x64).read() } & 2 != 0 && n < 100_000 { n += 1; } }
 fn wait_read() -> bool { let mut n = 0; while unsafe { Port::<u8>::new(0x64).read() } & 1 == 0 { n += 1; if n > 100_000 { return false; } } true }
@@ -58,19 +60,32 @@ const KEYS: [(u8, char, char); 47] = [
 pub fn pop_key() -> Option<Key> {
     while let Some(sc) = pop_raw() {
         let mut s = STATE.lock();
-        if sc == 0xE0 { s.0 = true; continue; }
-        let ext = core::mem::replace(&mut s.0, false);
+        if sc == 0xE0 { s.e0 = true; continue; }
+        let ext = core::mem::replace(&mut s.e0, false);
         let release = sc & 0x80 != 0;
         let code = sc & 0x7F;
-        if ext && (code == 0x5B || code == 0x5C) { s.1 = !release; continue; }
-        if code == 0x1D { s.2 = !release; continue; }
-        if !ext && (code == 0x2A || code == 0x36) { s.3 = !release; continue; }
+        let bit = match (ext, code) {
+            (false, 0x1D) => 0x01, (true, 0x1D) => 0x10,
+            (false, 0x2A) => 0x02, (false, 0x36) => 0x20,
+            (false, 0x38) => 0x04, (true, 0x38) => 0x40,
+            (true, 0x5B) => 0x08, (true, 0x5C) => 0x80,
+            _ => 0,
+        };
+        if bit != 0 {
+            if release { s.bits &= !bit; } else { s.bits |= bit; }
+            continue;
+        }
         if release { continue; }
+        let (super_key, ctrl, shift, alt) = (s.bits & 0x88 != 0, s.bits & 0x11 != 0, s.bits & 0x22 != 0, s.bits & 0x44 != 0);
         let key = match (ext, code) {
-            (false, 0x39) if s.1 || s.2 => Key::ToggleFind,
-            (false, 0x26) if s.1 => Key::Lock, // Super+L
+            (false, 0x39) if super_key || ctrl => Key::ToggleFind,
+            (false, 0x26) if super_key => Key::Lock,
+            (false, 0x40) if super_key => Key::FocusShelf,
+            (false, 0x0F) if alt => Key::CycleWindow(shift),
+            (false, 0x3E) if alt => Key::CloseWindow,
+            (true, 0x48) if super_key => Key::MaximizeWindow,
             (false, 0x39) => Key::Char(' '),
-            (false, 0x01) if s.2 && s.3 => Key::TaskManager,
+            (false, 0x01) if ctrl && shift => Key::TaskManager,
             (false, 0x01) => Key::Escape,
             (false, 0x0E) => Key::Backspace,
             (_, 0x1C) => Key::Enter,
@@ -78,12 +93,14 @@ pub fn pop_key() -> Option<Key> {
             (true, 0x50) => Key::Down,
             (true, 0x4B) => Key::Left,
             (true, 0x4D) => Key::Right,
+            (true, 0x47) => Key::Home,
+            (true, 0x4F) => Key::End,
             (true, 0x49) => Key::PageUp,
             (true, 0x51) => Key::PageDown,
             (true, 0x35) => Key::Char('/'),
-            (false, 0x0F) => Key::Tab,
+            (false, 0x0F) => if shift { Key::BackTab } else { Key::Tab },
             (false, c) => match KEYS.iter().find(|(k, _, _)| *k == c) {
-                Some((_, lo, hi)) => Key::Char(if s.3 { *hi } else { *lo }),
+                Some((_, lo, hi)) => Key::Char(if shift { *hi } else { *lo }),
                 None => continue,
             },
             _ => continue,

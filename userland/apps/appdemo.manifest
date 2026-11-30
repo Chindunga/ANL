@@ -1,0 +1,6 @@
+name=appdemo
+version=1.0.0
+abi=1
+title=App Demo
+summary=Sample app that reads and writes files, to show permission prompts
+permissions=files.read,files.write

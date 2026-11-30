@@ -187,6 +187,15 @@ mod bar_tests {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ShelfItem { Files, Terminal, Find, Settings, Notes, Public }
 
+impl ShelfItem {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Files => "Files", Self::Terminal => "Terminal", Self::Find => "Find",
+            Self::Settings => "Settings", Self::Notes => "Notes", Self::Public => "Public folder",
+        }
+    }
+}
+
 pub const SHELF_ITEMS: [ShelfItem; 6] = [ShelfItem::Files, ShelfItem::Terminal, ShelfItem::Find, ShelfItem::Settings, ShelfItem::Notes, ShelfItem::Public];
 
 /// (shelf x, y, width, [(item, icon centre x)])

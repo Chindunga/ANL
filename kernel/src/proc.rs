@@ -21,19 +21,10 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use gdt::MAXCPU;
 use x86_64::instructions::interrupts::without_interrupts;
 
-pub const SYS_SAY: u64 = 0x49;
-pub const SYS_UP: u64 = 0x42;
-pub const SYS_END: u64 = 0x62;
-pub const SYS_PID: u64 = 0x64;
-pub const SYS_YIELD: u64 = 0x65;
-pub const SYS_SLEEP: u64 = 0x66;
-/// read(buf, cap): blocks until the console delivers a line.
-pub const SYS_READ: u64 = 0x67;
-/// call(req, len, reply, cap): asks the kernel system service to run one
-/// Aura call (the call-list number is the first request byte); blocks.
-pub const SYS_CALL: u64 = 0x68;
-/// Index of the CPU the caller is running on.
-pub const SYS_CPU: u64 = 0x69;
+#[allow(dead_code)]
+#[path = "../../abi/console.rs"]
+mod console_abi;
+use console_abi::*;
 
 // Driver system calls: only for a process the kernel started as the user-mode
 // driver of one PCI device (see `udrv`). Anyone else gets u64::MAX.
@@ -64,6 +55,8 @@ const USTACK_PAGES: u64 = 16;
 const STACK_TOP: u64 = USER_BASE + 0x7F_0000_0000;
 const LOAD_BIAS: u64 = USER_BASE + 0x40_0000;
 const OUT: usize = 8192;
+const REQUEST_MAX: u64 = 8192;
+const REPLY_MAX: u64 = 64 * 1024;
 
 /// Register image saved by the assembly entry stubs (lowest address first).
 #[repr(C)]
@@ -87,6 +80,8 @@ struct Task {
     on: u8, pin: u8, last: u8, idle: bool,
     /// Blocking request: (ptr, len, reply ptr, reply cap) and whether the kernel took it.
     req: (u64, u64, u64, u64), taken: bool, died: u64,
+    /// Permissions the app's signed manifest declares (0 for built-in programs).
+    declared: u16,
 }
 
 struct Sched {
@@ -109,7 +104,7 @@ fn text(b: &[u8; 16]) -> String { String::from_utf8_lossy(&b[..b.iter().position
 fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
     Task { pid, uid, name: fixed(name), user: fixed(user), state: State::Ready, rsp: 0, cr3: paging::kernel_root(), kstack_top: 0,
         kstack: None, space: None, out: [0; OUT], head: 0, tail: 0, ticks: 0, started: TICKS.load(Ordering::Relaxed), code: 0,
-        fault: (0, 0, 0), on: NONE, pin: NONE, last: NONE, idle: false, req: (0, 0, 0, 0), taken: false, died: 0 }
+        fault: (0, 0, 0), on: NONE, pin: NONE, last: NONE, idle: false, req: (0, 0, 0, 0), taken: false, died: 0, declared: 0 }
 }
 
 /// Registers the running kernel as task 0 (pid 0), pinned to CPU 0.
@@ -288,16 +283,6 @@ fn run(s: &mut Sched, cpu: usize, next: usize) -> u64 {
     nrsp
 }
 
-fn user_bytes(t: &Task, ptr: u64, len: u64, out: &mut dyn FnMut(u8) -> bool) -> u64 {
-    let Some(sp) = &t.space else { return 0 };
-    let mut n = 0;
-    for i in 0..len {
-        match sp.translate(ptr.wrapping_add(i)) { Some(a) => { if !out(unsafe { *(a as *const u8) }) { break; } } None => break }
-        n += 1;
-    }
-    n
-}
-
 extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
     let f = unsafe { &mut *(rsp as *mut Frame) };
     let cpu = smp::cpu();
@@ -307,25 +292,28 @@ extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
         SYS_SAY => {
             let (ptr, len) = (f.rdi, f.rsi.min(4096));
             let t = s.tasks[cur].as_mut().unwrap();
-            let (mut head, tail) = (t.head, t.tail);
-            let out = &mut t.out as *mut [u8; OUT];
-            let n = user_bytes(t, ptr, len, &mut |b| {
-                let nh = (head + 1) % OUT;
-                if nh == tail { return false; }
-                unsafe { (*out)[head] = b; }
-                head = nh; true
-            });
-            t.head = head;
+            let Some(sp) = &t.space else { f.rax = u64::MAX; return rsp; };
+            if !sp.user_buffer(ptr, len, false) { f.rax = u64::MAX; return rsp; }
+            let mut n = 0;
+            while n < len {
+                let next = (t.head + 1) % OUT;
+                if next == t.tail { break; }
+                let Some(address) = sp.translate(ptr + n) else { break; };
+                t.out[t.head] = unsafe { *(address as *const u8) };
+                t.head = next;
+                n += 1;
+            }
             f.rax = n;
             rsp
         }
         SYS_UP => { f.rax = TICKS.load(Ordering::Relaxed) * 10; rsp }
         SYS_PID => { f.rax = s.tasks[cur].as_ref().unwrap().pid as u64; rsp }
         SYS_CPU => { f.rax = cpu as u64; rsp }
+        SYS_CONSOLE_ABI => { f.rax = CONSOLE_ABI.encode(); rsp }
         SYS_YIELD => { f.rax = 0; switch(&mut s, cpu, rsp) }
         SYS_SLEEP => {
             f.rax = 0;
-            let until = TICKS.load(Ordering::Relaxed) + f.rdi.div_ceil(10).max(1);
+            let until = TICKS.load(Ordering::Relaxed).saturating_add(f.rdi.div_ceil(10).max(1));
             let t = s.tasks[cur].as_mut().unwrap();
             if t.pid != 0 && !t.idle { t.state = State::Sleeping(until); }
             switch(&mut s, cpu, rsp)
@@ -334,6 +322,16 @@ extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
             let t = s.tasks[cur].as_mut().unwrap();
             // Drivers get no console and no file system: only their device.
             if t.pid == 0 || crate::udrv::granted(t.pid) { f.rax = u64::MAX; return rsp; }
+            let valid = t.space.as_ref().is_some_and(|sp| {
+                if f.rax == SYS_READ {
+                    f.rsi != 0 && f.rsi <= REPLY_MAX && sp.user_buffer(f.rdi, f.rsi, true)
+                } else {
+                    f.rsi != 0 && f.rsi <= REQUEST_MAX && f.r10 <= REPLY_MAX
+                        && sp.user_buffer(f.rdi, f.rsi, false)
+                        && sp.user_buffer(f.rdx, f.r10, true)
+                }
+            });
+            if !valid { f.rax = u64::MAX; return rsp; }
             t.req = (f.rdi, f.rsi, f.rdx, f.r10);
             t.taken = false;
             t.state = if f.rax == SYS_READ { State::Input } else { State::Call };
@@ -408,15 +406,16 @@ pub fn user_fault(f: &mut x86_64::structures::idt::InterruptStackFrame, kind: u6
 
 // ---------------------------------------------------------------- ELF loader
 fn rd<T: Copy>(b: &[u8], o: usize) -> Option<T> {
-    if o + core::mem::size_of::<T>() > b.len() { return None; }
+    if o.checked_add(core::mem::size_of::<T>())? > b.len() { return None; }
     Some(unsafe { core::ptr::read_unaligned(b.as_ptr().add(o) as *const T) })
 }
 
 fn copy_in(sp: &Space, va: u64, data: &[u8]) -> Result<(), &'static str> {
     let mut i = 0;
     while i < data.len() {
-        let a = sp.translate(va + i as u64).ok_or("segment not mapped")?;
-        let room = (4096 - ((va + i as u64) & 0xFFF)) as usize;
+        let pos = va.checked_add(i as u64).ok_or("segment address overflow")?;
+        let a = sp.translate(pos).ok_or("segment not mapped")?;
+        let room = (4096 - (pos & 0xFFF)) as usize;
         let n = room.min(data.len() - i);
         unsafe { core::ptr::copy_nonoverlapping(data.as_ptr().add(i), a as *mut u8, n) };
         i += n;
@@ -433,6 +432,11 @@ fn load(elf: &[u8], sp: &mut Space) -> Result<u64, &'static str> {
     let bias = match ty { 3 => LOAD_BIAS, 2 => 0, _ => return Err("not an executable") };
     let entry: u64 = rd(elf, 24).unwrap();
     let (phoff, phent, phnum) = (rd::<u64>(elf, 32).unwrap() as usize, rd::<u16>(elf, 54).unwrap() as usize, rd::<u16>(elf, 56).unwrap() as usize);
+    if phent < 56 || !(1..=128).contains(&phnum) || phoff.checked_add(phent * phnum).is_none_or(|end| end > elf.len()) {
+        return Err("bad program header table");
+    }
+    let entry = entry.checked_add(bias).ok_or("entry address overflow")?;
+    let mut executable_entry = false;
     let mut segs: Vec<(u64, u64, u64)> = Vec::new(); // (vaddr, offset, filesz)
     let mut dynamic = None;
     for i in 0..phnum {
@@ -440,37 +444,46 @@ fn load(elf: &[u8], sp: &mut Space) -> Result<u64, &'static str> {
         let pt: u32 = rd(elf, o).ok_or("bad program header")?;
         let flags: u32 = rd(elf, o + 4).unwrap();
         let (off, va, fsz, msz) = (rd::<u64>(elf, o + 8).unwrap(), rd::<u64>(elf, o + 16).unwrap(), rd::<u64>(elf, o + 32).unwrap(), rd::<u64>(elf, o + 40).unwrap());
-        if pt == 2 { dynamic = Some((off, fsz)); }
+        if pt == 2 {
+            let end = off.checked_add(fsz).filter(|&end| end <= elf.len() as u64).ok_or("truncated dynamic table")?;
+            if dynamic.replace((off, end)).is_some() { return Err("duplicate dynamic table"); }
+        }
         if pt != 1 || msz == 0 { continue; }
-        let start = va + bias;
-        if start < USER_BASE || start + msz > STACK_TOP - USTACK_PAGES * 4096 { return Err("segment outside the user half"); }
-        if off + fsz > elf.len() as u64 || fsz > msz { return Err("truncated segment"); }
+        let start = va.checked_add(bias).ok_or("segment address overflow")?;
+        let end = start.checked_add(msz).ok_or("segment address overflow")?;
+        if start < USER_BASE || end > DEV_BASE { return Err("segment outside the program range"); }
+        let file_end = off.checked_add(fsz).filter(|&end| end <= elf.len() as u64 && fsz <= msz).ok_or("truncated segment")?;
+        executable_entry |= flags & 1 != 0 && (start..start + fsz).contains(&entry);
         let mut p = start & !0xFFF;
-        while p < start + msz { sp.map_user(p, flags & 2 != 0, flags & 1 != 0); p += 4096; }
-        copy_in(sp, start, &elf[off as usize..(off + fsz) as usize])?;
+        while p < end { sp.map_user(p, flags & 2 != 0, flags & 1 != 0)?; p += 4096; }
+        copy_in(sp, start, &elf[off as usize..file_end as usize])?;
         segs.push((va, off, fsz));
     }
-    if segs.is_empty() { return Err("no loadable segments"); }
+    if !executable_entry { return Err("entry is not in executable file data"); }
     // Static PIE: apply R_X86_64_RELATIVE relocations.
-    if let (Some((doff, dsz)), true) = (dynamic, bias != 0) {
+    if let (Some((doff, dend)), true) = (dynamic, bias != 0) {
         let (mut rela, mut relasz) = (0u64, 0u64);
         let mut o = doff as usize;
-        while o + 16 <= (doff + dsz) as usize {
+        while o + 16 <= dend as usize {
             let (tag, val) = (rd::<i64>(elf, o).unwrap(), rd::<u64>(elf, o + 8).unwrap());
             match tag { 0 => break, 7 => rela = val, 8 => relasz = val, _ => {} }
             o += 16;
         }
         if rela != 0 {
-            let file_off = segs.iter().find(|s| rela >= s.0 && rela < s.0 + s.2).map(|s| s.1 + (rela - s.0)).ok_or("relocations not in file")?;
+            if relasz % 24 != 0 || relasz > 24 * 8192 { return Err("invalid relocation table size"); }
+            let end = rela.checked_add(relasz).ok_or("relocation address overflow")?;
+            let file_off = segs.iter().find(|s| rela >= s.0 && end <= s.0 + s.2).map(|s| s.1 + (rela - s.0)).ok_or("relocations not in file")?;
             for k in 0..relasz / 24 {
                 let r = file_off as usize + k as usize * 24;
                 let (roff, info, add) = (rd::<u64>(elf, r).ok_or("bad rela")?, rd::<u64>(elf, r + 8).unwrap(), rd::<i64>(elf, r + 16).unwrap());
                 if info & 0xFFFF_FFFF != 8 { return Err("unsupported relocation"); }
-                copy_in(sp, bias + roff, &(bias.wrapping_add(add as u64)).to_le_bytes())?;
+                let dest = bias.checked_add(roff).ok_or("relocation destination overflow")?;
+                if !sp.user_buffer(dest, 8, true) { return Err("relocation target is not writable"); }
+                copy_in(sp, dest, &(bias.wrapping_add(add as u64)).to_le_bytes())?;
             }
         }
     }
-    Ok(entry + bias)
+    Ok(entry)
 }
 
 /// Creates a user process from an ELF image.
@@ -517,10 +530,13 @@ pub fn answer(pid: u32, f: impl FnOnce(&mut Space) -> (u64, Option<(u64, Vec<u8>
 }
 
 fn spawn_as(name: &str, elf: &[u8], uid: u32, user: &str, held: bool) -> Result<u32, String> {
-    let mut sp = Space::new();
+    let mut sp = Space::new().ok_or_else(|| String::from("address space allocation failed"))?;
     let entry = load(elf, &mut sp).map_err(String::from)?;
-    for i in 1..=USTACK_PAGES { sp.map_user(STACK_TOP - i * 4096, true, false); }
-    let mut kstack = alloc::vec![0u8; KSTACK].into_boxed_slice();
+    for i in 1..=USTACK_PAGES { sp.map_user(STACK_TOP - i * 4096, true, false).map_err(String::from)?; }
+    let mut stack = Vec::new();
+    stack.try_reserve_exact(KSTACK).map_err(|_| String::from("kernel stack allocation failed"))?;
+    stack.resize(KSTACK, 0u8);
+    let mut kstack = stack.into_boxed_slice();
     let top = (kstack.as_mut_ptr() as u64 + KSTACK as u64) & !0xF;
     let fp = top - core::mem::size_of::<Frame>() as u64;
     let sel = gdt::selectors();
@@ -624,6 +640,16 @@ pub fn set_user(pid: u32, uid: u32, user: &str) {
             t.user = fixed(user);
         }
     })
+}
+
+/// Records the permissions an app package declared; call right after `spawn`.
+pub fn set_declared(pid: u32, declared: u16) {
+    without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, pid) { t.declared = declared; } })
+}
+
+/// Declared permissions and name of `pid`.
+pub fn app_of(pid: u32) -> Option<(String, u16)> {
+    without_interrupts(|| { let mut s = SCHED.lock(); find(&mut s, pid).map(|t| (text(&t.name), t.declared)) })
 }
 
 pub fn alive(pid: u32) -> bool {

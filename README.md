@@ -200,8 +200,16 @@ real volumes when running serial-traced diagnostic media.
   to select and click again to open.
 - Super+Space (or Ctrl+Space), or the Find pill in the bar, opens Find. Type to
   search, arrows to select, Enter to open, Esc to close.
+- Super+F6 focuses the shelf. Use Left/Right or Tab/Shift+Tab to move,
+  Home/End to jump, Enter/Space to open, and Esc to return to the desktop.
+  A high-contrast outline and label identify the focused item.
+- Alt+Tab and Alt+Shift+Tab cycle through visible windows in a fixed order.
+  Super+Up maximizes or restores the focused window, and Alt+F4 closes it.
+  Use the shelf or Task Manager to restore minimized windows.
 - Terminal: Tab completes call names, Up/Down recalls history, PageUp/PageDown
   scrolls.
+
+For native console programs, see the [versioned console ABI](docs/NATIVE-CONSOLE-ABI.md). Apps are self-contained `.app` bundles installed with the Software app or `pkg`, with per-app, per-user permissions managed in Settings and asked for in a dialog; see [App bundles and packages](docs/APP-PACKAGES.md).
 
 ## Sign-in and appearance
 - The desktop starts on the sign-in screen. Pick an account with the mouse or

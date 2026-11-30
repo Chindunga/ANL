@@ -7,3 +7,4 @@ description = "Signs AuroraOS user programs with the Ed25519 build key"
 
 [dependencies]
 aurora-crypto = { path = "../../crypto" }
+apppkg = { path = "../../apppkg" }

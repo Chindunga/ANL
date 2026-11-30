@@ -35,7 +35,7 @@ use aurora_gfx::{Desktop, Event, Fonts, Redraw};
 use aush::{Host, MemInfo, Session};
 use aurora_gfx::provider::{Effect, Found, Item, Provider, Run};
 use alloc::collections::VecDeque;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use uefi::boot::{self, AllocateType, MemoryType};
 use uefi::mem::memory_map::MemoryMap;
 use uefi::prelude::*;
@@ -64,6 +64,20 @@ fn verified<'a>(name: &str, image: &'a [u8]) -> Result<&'a [u8], String> {
         (Check::Unsigned, _) => { serial::write_line(&format!("[deny] exec {}: unsigned", name)); Err(format!("{}: not signed by the AuroraOS build key; refused", name)) }
     }
 }
+
+/// Sample packages (signed with the build key) in the system catalog,
+/// `/System/Library/Packages`. They are offered, not installed: `pkg install appdemo`
+/// or the Software app installs them as bundles.
+static SAMPLE_APP: &[u8] = include_bytes!("../../target/signed/appdemo.aap");
+static SAMPLE_TOOL: &[u8] = include_bytes!("../../target/signed/hello-tool.aap");
+
+static SHELL_PID: AtomicU32 = AtomicU32::new(0);
+static SHELL_RESTARTS: AtomicU32 = AtomicU32::new(0);
+static SHELL_GAVE_UP: AtomicBool = AtomicBool::new(false);
+static APP_DENIALS: AtomicU32 = AtomicU32::new(0);
+/// A crash-looping shell is restarted at most this often, then left stopped.
+const SHELL_RESTART_LIMIT: usize = 5;
+const SHELL_RESTART_WINDOW_MS: u64 = 60_000;
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
 static PROGRAMS: [(&str, &[u8]); 6] = [
@@ -281,11 +295,31 @@ impl Host for Kernel {
         }
     }
     fn spawn(&mut self, name: &str, image: &[u8], uid: u32, user: &str) -> Result<u32, String> {
+        if apppkg::is_package(image) {
+            let pkg = apppkg::open(SIGNING_PUB, image).map_err(|e| {
+                serial::write_line(&format!("[deny] exec {}: {}", name, e));
+                format!("{}: {}; refused", name, e)
+            })?;
+            let pid = proc::spawn(&pkg.manifest.name, pkg.elf, uid, user)?;
+            proc::set_declared(pid, pkg.manifest.perms.0);
+            serial::write_line(&format!("proc: spawned app {} {} pid {} uid {} declares {}", pkg.manifest.name, pkg.manifest.version_text(), pid, uid, pkg.manifest.perms.list()));
+            return Ok(pid);
+        }
         let pid = proc::spawn(name, verified(name, image)?, uid, user)?;
         serial::write_line(&format!("proc: spawned {} pid {} uid {}", name, pid, uid));
         Ok(pid)
     }
     fn tasks(&self) -> Vec<String> { proc::list() }
+    fn services(&self) -> Vec<String> {
+        let mut v = alloc::vec![];
+        let (pid, n) = (SHELL_PID.load(Ordering::Relaxed), SHELL_RESTARTS.load(Ordering::Relaxed));
+        let state = if SHELL_GAVE_UP.load(Ordering::Relaxed) { "stopped (restart limit reached)" } else if proc::alive(pid) { "running" } else { "not started" };
+        v.push(format!("  aush            {:<8} pid {}, {} restart(s), at most {} per {} s", state, pid, n, SHELL_RESTART_LIMIT, SHELL_RESTART_WINDOW_MS / 1000));
+        v.push(format!("  display         running  {}", self.display));
+        v.push(format!("  app permissions running  {} app call(s) denied since boot", APP_DENIALS.load(Ordering::Relaxed)));
+        v.extend(self.drivers.report());
+        v
+    }
     fn end(&mut self, pid: u32, uid: u32, admin: bool) -> Result<String, String> { proc::end(pid, uid, admin) }
     fn power_off(&mut self) {
         serial::write_line("[ ok ] power off requested (ACPI S5)");
@@ -308,7 +342,14 @@ pub(crate) type Sess = Session<Disk, Kernel>;
 /// user-mode Aura Shell process (`/bin/aush`); everything else the desktop
 /// needs (Files, Find, Settings) is answered by the kernel session.
 struct Console { s: Sess, queue: VecDeque<String>, shell: u32, fresh_cwd: bool, player: Option<player::Playback>,
-    resource: telemetry::Recorder, ram_total: u64, ram_fixed: u64 }
+    resource: telemetry::Recorder, ram_total: u64, ram_fixed: u64, shell_restarts: apppkg::Restarts,
+    /// App calls held while the person at the screen decides (the app waits in its call).
+    pending: VecDeque<Pending>,
+    /// Per-process answers: allowed until the process ends, and refused.
+    once: Vec<(u32, u16)>, refused: Vec<(u32, u16)> }
+
+struct Pending { req: proc::CallReq, perm: apppkg::Perms, app: String, at: u64 }
+const PROMPT_TIMEOUT_MS: u64 = 120_000;
 
 impl Provider for Console {
     fn task_snapshot(&mut self) -> aurora_gfx::provider::TaskSnapshot {
@@ -333,6 +374,45 @@ impl Provider for Console {
         proc::end_from_desktop(pid, c.uid, c.admin, self.shell)
     }
     fn private_command(&self, line: &str) -> Option<&'static str> { aush::private_command(line) }
+    fn perm_rows(&mut self) -> Vec<aurora_gfx::provider::PermRow> {
+        use aurora_gfx::provider::{PermGroup, PermRow};
+        let mut rows = self.s.perm_rows();
+        let c = self.s.cred();
+        let snap = proc::task_snapshot(c.uid, c.admin, self.shell);
+        for t in &snap.processes {
+            if let Some(r) = rows.iter_mut().find(|r| r.group == PermGroup::Installed && r.name == t.name) { r.running += 1; continue; }
+            if let Some(r) = rows.iter_mut().find(|r| r.group == PermGroup::BuiltIn && r.name.eq_ignore_ascii_case(&t.name)) { r.running += 1; continue; }
+            if rows.iter().any(|r| r.group == PermGroup::Process && r.name == t.name) {
+                if let Some(r) = rows.iter_mut().find(|r| r.group == PermGroup::Process && r.name == t.name) { r.running += 1; }
+                continue;
+            }
+            let note = if t.name == "aush" || t.owner == "system" { String::from("System service, fixed rights") } else { format!("Program run by {}, signed by the build key", t.owner) };
+            rows.push(PermRow { name: t.name.clone(), title: t.name.clone(), group: PermGroup::Process, note, version: String::new(), declared: 0, user: 0, allow: 0, deny: 0, running: 1, locked: true });
+        }
+        rows
+    }
+    fn set_user_perm(&mut self, app: &str, perm: u16, on: bool) -> Result<(), String> { self.s.set_user_permission(app, perm, on) }
+    fn set_system_perm(&mut self, app: &str, perm: u16, state: u8) -> Result<(), String> { self.s.set_system_permission(app, perm, state) }
+    fn pkg_rows(&mut self) -> Vec<aurora_gfx::provider::PkgRow> { self.s.software_rows() }
+    fn pkg_install(&mut self, name: &str, system: bool) -> Result<String, String> { Provider::pkg_install(&mut self.s, name, system) }
+    fn pkg_install_file(&mut self, path: &str, system: bool) -> Result<String, String> { Provider::pkg_install_file(&mut self.s, path, system) }
+    fn pkg_remove(&mut self, name: &str) -> Result<String, String> { self.s.remove_app(name) }
+    fn package_at(&mut self, path: &str) -> Result<aurora_gfx::provider::PkgRow, String> { self.s.package_info(path) }
+    fn pending_prompt(&mut self) -> Option<aurora_gfx::provider::PromptReq> {
+        let p = self.pending.front()?;
+        Some(aurora_gfx::provider::PromptReq { app: p.app.clone(), perm: p.perm.0, what: String::from(p.perm.describe()) })
+    }
+    fn answer_prompt(&mut self, a: aurora_gfx::provider::Answer) {
+        use aurora_gfx::provider::Answer;
+        let Some(p) = self.pending.pop_front() else { return };
+        let pid = p.req.pid;
+        match a {
+            Answer::Always => { if let Err(e) = self.s.set_user_permission(&p.app, p.perm.0, true) { serial::write_line(&format!("[fail] prompt: {}", e)); } else { serial::write_line(&format!("[ ok ] prompt: {} may always {}", p.app, p.perm.name())); } }
+            Answer::Once => { self.once.push((pid, p.perm.0)); serial::write_line(&format!("[ ok ] prompt: {} may {} until it exits", p.app, p.perm.name())); }
+            Answer::Deny => { self.refused.push((pid, p.perm.0)); serial::write_line(&format!("[ ok ] prompt: {} refused {}", p.app, p.perm.name())); }
+        }
+        self.replay_pending(p.req);
+    }
     fn user_name(&self) -> String { self.s.user_name() }
     fn is_admin(&self) -> bool { self.s.is_admin() }
     fn home(&self) -> String { Provider::home(&self.s) }
@@ -371,9 +451,9 @@ impl Provider for Console {
         let before = self.s.me.uid;
         Provider::sign_in(&mut self.s, user, pin)?;
         let (uid, name) = (self.s.me.uid, self.s.me.name.clone());
-        if uid != before { self.queue.clear(); }
+        if uid != before { self.queue.clear(); self.drop_prompts(); }
         if self.shell != u32::MAX { proc::set_user(self.shell, uid, &name); }
-        else { start_shell(self); }
+        else { self.shell_restarts = apppkg::Restarts::new(SHELL_RESTART_LIMIT, SHELL_RESTART_WINDOW_MS); SHELL_GAVE_UP.store(false, Ordering::Relaxed); start_shell(self); }
         // The shell's next call starts in the new user's home.
         if uid != before { self.fresh_cwd = true; }
         Ok(())
@@ -412,8 +492,37 @@ fn start_shell(con: &mut Console) -> Option<u32> {
     let img = PROGRAMS[0].1;
     let (uid, name) = (con.s.me.uid, con.s.me.name.clone());
     match verified("aush", img).and_then(|elf| proc::spawn("aush", elf, uid, &name)) {
-        Ok(pid) => { serial::write_line(&format!("proc: spawned aush pid {} uid {} (user-mode shell)", pid, uid)); con.shell = pid; Some(pid) }
+        Ok(pid) => { serial::write_line(&format!("proc: spawned aush pid {} uid {} (user-mode shell)", pid, uid)); con.shell = pid; SHELL_PID.store(pid, Ordering::Relaxed); Some(pid) }
         Err(e) => { serial::write_line(&format!("[fail] aush: {}", e)); None }
+    }
+}
+
+impl Console {
+    /// Re-serves held requests after an answer (or when the person at the screen changes).
+    fn replay_pending(&mut self, first: proc::CallReq) {
+        let mut all = alloc::vec![first];
+        all.extend(self.pending.drain(..).map(|p| p.req));
+        for r in all { if proc::alive(r.pid) { let _ = serve(self, r); } }
+    }
+
+    /// Drops prompts for processes that ended, and refuses prompts nobody answered.
+    fn prompt_housekeeping(&mut self, now_ms: u64) {
+        self.pending.retain(|p| proc::alive(p.req.pid));
+        self.once.retain(|(pid, _)| proc::alive(*pid));
+        self.refused.retain(|(pid, _)| proc::alive(*pid));
+        if self.pending.front().is_some_and(|p| now_ms.saturating_sub(p.at) > PROMPT_TIMEOUT_MS) {
+            serial::write_line("[warn] prompt: no answer within 120 s, refused");
+            Provider::answer_prompt(self, aurora_gfx::provider::Answer::Deny);
+        }
+    }
+
+    /// The signed-in person changed: nobody may answer for the previous user.
+    fn drop_prompts(&mut self) {
+        if let Some(first) = self.pending.pop_front() {
+            self.refused.extend(self.pending.iter().map(|p| (p.req.pid, p.perm.0)));
+            self.refused.push((first.req.pid, first.perm.0));
+            self.replay_pending(first.req);
+        }
     }
 }
 
@@ -435,7 +544,37 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
     con.s.me = acc;
     if is_shell && con.fresh_cwd { con.fresh_cwd = false; con.s.cwd = con.s.me.home.clone(); }
     else if !cwd.is_empty() { con.s.cwd = cwd; }
-    let r = if id == 0xFF { Run::default() } else { con.s.call(id, &args) };
+    let mut deny = None;
+    if !is_shell {
+        let (app, declared) = proc::app_of(req.pid).unwrap_or_default();
+        let (mut effective, blocked) = con.s.app_access(req.uid, &app, declared);
+        for (p, m) in con.once.iter() { if *p == req.pid { effective = effective.or(apppkg::Perms(*m)); } }
+        let home = con.s.me.home.clone();
+        let caller = apppkg::Caller { app: &app, home: &home, declared: apppkg::Perms(declared), effective, blocked };
+        let resolve = |p: &str| con.s.abs(p);
+        let verdict = apppkg::check(&caller, id, &args, &resolve);
+        deny = match verdict {
+            apppkg::Verdict::Allow => None,
+            apppkg::Verdict::NeedsPermission(p) => {
+                let declined = con.refused.iter().any(|(pid, m)| *pid == req.pid && *m == p.0);
+                // Ask the person at the screen. Only the signed-in user's own apps can ask, and only once per process and permission.
+                if !declined && req.uid == saved.0.uid && saved.0.uid != 65534 {
+                    serial::write_line(&format!("[ ok ] prompt: {} asks to {} (pid {})", app, p.describe(), req.pid));
+                    con.pending.push_back(Pending { req, perm: p, app, at: arch::idt::TICKS.load(Ordering::Relaxed) * 10 });
+                    con.s.me = saved.0; con.s.cwd = saved.1;
+                    return Vec::new();
+                }
+                serial::write_line(&format!("[deny] app {} pid {}: call {:#04x} needs {}", app, req.pid, id, p.name()));
+                Some(if declined { format!("app {} was refused {}; run it again to be asked", app, p.name()) } else { format!("app {} needs {}; the user can allow it with `permit {} {}`", app, p.name(), app, p.name()) })
+            }
+            apppkg::Verdict::Blocked(p) => { serial::write_line(&format!("[deny] app {} pid {}: call {:#04x} blocked by system policy: {}", app, req.pid, id, p.name())); Some(format!("app {} is blocked from using {} by the administrator", app, p.name())) }
+            apppkg::Verdict::Forbidden => { serial::write_line(&format!("[deny] app {} pid {}: call {:#04x} is not available to apps", app, req.pid, id)); Some(format!("app {} may not make call {:#04x}", app, id)) }
+            apppkg::Verdict::ProtectedPath => { serial::write_line(&format!("[deny] app {} pid {}: call {:#04x} touches a protected folder", app, req.pid, id)); Some(format!("app {} may not touch system folders or other apps' data", app)) }
+        };
+        if deny.is_some() { APP_DENIALS.fetch_add(1, Ordering::Relaxed); }
+    }
+    let r = if let Some(m) = deny { Run { lines: alloc::vec![format!("{}call: {}", aurora_gfx::provider::style::ERR, m)], ..Run::default() } }
+        else if id == 0xFF { Run::default() } else { con.s.call(id, &args) };
     let mut body = format!("{}\n{}\n{}\n{}\0", con.s.cwd, con.s.me.name, con.s.me.home, if con.s.me.admin { 1 } else { 0 });
     for l in &r.lines { body.push_str(l); body.push('\n'); }
     if con.s.me.uid != req.uid {
@@ -914,6 +1053,8 @@ fn efi_main() -> Status {
         };
         klog!("[info] Intel VCS: {}; DMA submission disabled", disposition);
     }
+    assert!(paging::user_policy_self_check(), "user paging policy failed");
+    klog!("[ ok ] User paging policy: W^X and complete syscall buffer validation");
     proc::init();
     arch::idt::init();
     x86_64::instructions::interrupts::int3();
@@ -967,6 +1108,14 @@ fn efi_main() -> Status {
     let _ = fs.write_file(&Cred::KERNEL, "/var/log/boot.log", rec.as_bytes(), true);
     let _ = fs.sync();
     let mut installed = 0;
+    {
+        let _ = aush::seed::ensure_layout(&mut fs);
+        for (n, img) in [("appdemo", SAMPLE_APP), ("hello-tool", SAMPLE_TOOL)] {
+            let path = format!("/System/Library/Packages/{}.aap", n);
+            if fs.stat(&Cred::KERNEL, &path).is_ok() { let _ = fs.write_file(&Cred::KERNEL, &path, img, false); }
+            else { let _ = fs.provision_file(&path, 0, aurafs::Sphere::System, aurafs::NodeKind::File, img); }
+        }
+    }
     for (name, img) in PROGRAMS {
         let path = format!("/bin/{}", name);
         let r = if fs.stat(&Cred::KERNEL, &path).is_ok() { fs.write_file(&Cred::KERNEL, &path, img, false) }
@@ -999,7 +1148,9 @@ fn efi_main() -> Status {
         start_drivers(&mut session, fb.shadow);
     }
     let mut session = Console { s: session, queue: VecDeque::new(), shell: u32::MAX, fresh_cwd: false, player: None,
-        resource: telemetry::Recorder::default(), ram_total, ram_fixed };
+        resource: telemetry::Recorder::default(), ram_total, ram_fixed,
+        shell_restarts: apppkg::Restarts::new(SHELL_RESTART_LIMIT, SHELL_RESTART_WINDOW_MS),
+        pending: VecDeque::new(), once: Vec::new(), refused: Vec::new() };
     if cfg!(feature = "test-accounts") {
         match start_shell(&mut session) {
             Some(pid) => klog!("[ ok ] Aura Shell ready in user mode (/bin/aush pid {}, ring 3), session {}  -  type `calls` in Terminal", pid, user),
@@ -1132,8 +1283,16 @@ fn efi_main() -> Status {
         // User-mode shell: hand it typed lines and serve its calls.
         if session.shell != u32::MAX && !proc::alive(session.shell) {
             session.shell = u32::MAX;
-            if start_shell(&mut session).is_some() {
-                let r = desktop.print(&[format!("{}Aura Shell restarted", aurora_gfx::provider::style::DIM)]);
+            let now_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
+            if session.shell_restarts.allow(now_ms) {
+                SHELL_RESTARTS.fetch_add(1, Ordering::Relaxed);
+                if start_shell(&mut session).is_some() {
+                    let r = desktop.print(&[format!("{}Aura Shell restarted", aurora_gfx::provider::style::DIM)]);
+                    bump(r, &mut redraw);
+                }
+            } else if !SHELL_GAVE_UP.swap(true, Ordering::Relaxed) {
+                serial::write_line("[fail] aush: restart limit reached, shell left stopped until the next sign-in");
+                let r = desktop.print(&[format!("{}Aura Shell stopped: it failed {} times in a minute", aurora_gfx::provider::style::ERR, SHELL_RESTART_LIMIT)]);
                 bump(r, &mut redraw);
             }
         }
@@ -1146,6 +1305,7 @@ fn efi_main() -> Status {
             let fx = serve(&mut session, req);
             if shell { let r = desktop.shell_effects(fx, &mut session); bump(r, &mut redraw); }
         }
+        session.prompt_housekeeping(arch::idt::TICKS.load(Ordering::Relaxed) * 10);
         let r = desktop.tick(arch::idt::TICKS.load(Ordering::Relaxed) * 10, &mut session);
         bump(r, &mut redraw);
         if let Some(pw) = power::due(&mut session.s) {

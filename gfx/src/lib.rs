@@ -8,6 +8,7 @@ pub mod desktop;
 pub mod icons;
 pub mod lock;
 pub mod provider;
+pub mod sysui;
 pub mod text;
 pub mod theme;
 mod task_manager;

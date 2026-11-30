@@ -1,0 +1,7 @@
+name=hello-tool
+version=1.0.0
+abi=1
+kind=tool
+title=Hello Tool
+summary=Sample command-line tool that needs App Demo
+requires=appdemo

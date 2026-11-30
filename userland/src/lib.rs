@@ -1,20 +1,18 @@
 //! `aurora_rt`: the user-mode runtime for AuroraOS programs.
 //!
 //! Programs run in ring 3 inside their own address space and talk to the
-//! kernel only through `int 0x80`. The syscall numbers reuse the Aura Call
-//! List where a call already exists (`say` 0x49 writes text, `up` 0x42 reads
-//! the uptime, `end` 0x62 ends the caller), plus three process-only numbers.
+//! kernel only through `int 0x80`. Call [`console_abi`] before relying on
+//! versioned console facilities. Legacy programs can keep their syscall numbers.
 #![no_std]
 
-pub const SYS_SAY: u64 = 0x49;   // write(ptr, len) -> bytes written
-pub const SYS_UP: u64 = 0x42;    // uptime in ms
-pub const SYS_END: u64 = 0x62;   // exit(code) -> never returns
-pub const SYS_PID: u64 = 0x64;   // own pid
-pub const SYS_YIELD: u64 = 0x65; // give up the rest of this time slice
-pub const SYS_SLEEP: u64 = 0x66; // sleep(ms)
-pub const SYS_READ: u64 = 0x67;  // read(buf, cap) -> bytes; blocks for a console line
-pub const SYS_CALL: u64 = 0x68;  // call(req, len, reply, cap) -> reply bytes; kernel runs one Aura call
-pub const SYS_CPU: u64 = 0x69;   // index of the CPU running the caller
+#[path = "../../abi/console.rs"]
+mod abi;
+pub use abi::*;
+
+/// Returns `None` on kernels that do not implement the ABI query.
+pub fn console_abi() -> Option<ConsoleAbi> {
+    ConsoleAbi::decode(syscall(SYS_CONSOLE_ABI, 0, 0))
+}
 
 pub use linked_list_allocator;
 

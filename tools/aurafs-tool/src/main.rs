@@ -7,17 +7,27 @@
 //!   aurafs check <img>           check after replaying only in memory
 //!   aurafs recover <img> <new>   write a checked copy, never replace a file
 //!   aurafs snapshot-create|snapshot-delete|snapshot-gc <img> <new> [id|budget]
+//!   aurafs snapshot-restore <img> <new> <id> --include-historical-accounts
 //!   aurafs snapshots <img>
 //!   aurafs snapshot-ls|snapshot-get <img> <id> <path> [output]
 //!   aurafs reflink <img> <new> <source-path> <destination-path>
+//!   aurafs backup-keygen <new-key>
+//!   aurafs backup-seal|backup-open <source> <new-output> <key-file>
 //! Read commands never write the image back (mount count stays unchanged).
 use aurafs::{AuraFs, Compression, Cred, NodeKind, RamDisk, Sphere, BLOCK};
-use std::{fs::OpenOptions, io::Write, process::exit};
+use std::{fs::{File, OpenOptions}, io::{Read, Write}, process::exit};
+
+const BACKUP_MAGIC: &[u8] = b"Aurora AuraFS backup v1\0";
+const MAX_BACKUP_IMAGE: usize = 256 * 1024 * 1024;
 
 fn die(m: impl std::fmt::Display) -> ! { eprintln!("aurafs: {m}"); exit(1) }
 
 fn open(img: &str) -> AuraFs<RamDisk> {
     let data = std::fs::read(img).unwrap_or_else(|e| die(format!("{img}: {e}")));
+    open_bytes(data, img)
+}
+
+fn open_bytes(data: Vec<u8>, img: &str) -> AuraFs<RamDisk> {
     if data.len() % BLOCK != 0 { die(format!("{img}: incomplete block at end of image")); }
     if data.len() < BLOCK { die(format!("{img}: not an AuraFS volume")); }
     AuraFs::mount(RamDisk::from_bytes(data), 0).unwrap_or_else(|e| die(format!("mount: {e:?}")))
@@ -31,6 +41,28 @@ fn save_new(out: &str, bytes: &[u8]) {
         .open(out).unwrap_or_else(|e| die(format!("{out}: {e}")));
     file.write_all(bytes).and_then(|_| file.sync_all())
         .unwrap_or_else(|e| die(format!("{out}: incomplete output, discard it: {e}")));
+}
+
+fn read_regular(path: &str, max: usize) -> Vec<u8> {
+    let file = File::open(path).unwrap_or_else(|e| die(format!("{path}: {e}")));
+    let meta = file.metadata().unwrap_or_else(|e| die(format!("{path}: {e}")));
+    if !meta.is_file() || meta.len() > max as u64 { die(format!("{path}: not a regular file within the size limit")); }
+    let mut bytes = Vec::new();
+    file.take(max as u64 + 1).read_to_end(&mut bytes).unwrap_or_else(|e| die(format!("{path}: {e}")));
+    if bytes.len() as u64 != meta.len() || bytes.len() > max { die(format!("{path}: input length changed")); }
+    bytes
+}
+
+fn seal_backup(key: &[u8; 32], volume: &[u8]) -> Vec<u8> {
+    let mut out = BACKUP_MAGIC.to_vec();
+    out.extend(aurora_crypto::aead::seal(key, BACKUP_MAGIC, volume));
+    out
+}
+
+fn open_backup(key: &[u8; 32], backup: &[u8]) -> Option<Vec<u8>> {
+    let body = backup.strip_prefix(BACKUP_MAGIC)?;
+    if body.len() > MAX_BACKUP_IMAGE + aurora_crypto::aead::OVERHEAD { return None; }
+    aurora_crypto::aead::open(key, BACKUP_MAGIC, body)
 }
 
 fn need(a: &[String], i: usize, label: &str) -> String {
@@ -50,12 +82,16 @@ fn show_listing(entries: Vec<aurafs::Listing>) {
 
 fn checked(img: &str) -> AuraFs<RamDisk> {
     let mut fs = open(img);
+    check(&mut fs, img);
+    fs
+}
+
+fn check(fs: &mut AuraFs<RamDisk>, img: &str) {
     let r = fs.check().unwrap_or_else(|e| die(format!("check: {e:?}")));
     for err in &r.errors { eprintln!("aurafs: {err}"); }
     if !r.errors.is_empty() { die("consistency check failed"); }
     println!("{img}: clean after in-memory replay ({} replayed, {} directories, {} files, {} blocks used)",
              fs.journal_stats().replayed, r.dirs, r.files, r.blocks_used);
-    fs
 }
 
 fn main() {
@@ -141,6 +177,19 @@ fn main() {
             let out = need(&a, 5, "new output file");
             save_new(&out, &fs.snapshot_read_file(k, id, &path).unwrap_or_else(|e| die(e.as_str())));
         }
+        (Some("snapshot-restore"), Some(img)) => {
+            if a.len() != 6 || a[5] != "--include-historical-accounts" {
+                die("restores the entire volume, including historical accounts and key wrappers; specify --include-historical-accounts to proceed");
+            }
+            let out = need(&a, 3, "new image path");
+            let id = number(&a, 4, "snapshot ID");
+            let mut fs = checked(img);
+            let preserved = fs.snapshot_restore_offline(k, id).unwrap_or_else(|e| die(e.as_str()));
+            let mut remounted = open_bytes(fs.into_device().into_bytes(), "restore candidate");
+            check(&mut remounted, "restore candidate");
+            save_new(&out, &remounted.into_device().into_bytes());
+            println!("restored snapshot {id} to {out}; pre-restore state is snapshot {preserved}");
+        }
         (Some(cmd @ ("snapshot-create" | "snapshot-delete" | "snapshot-gc" | "reflink")), Some(img)) => {
             let out = need(&a, 3, "new image path");
             let mut fs = open(img);
@@ -167,9 +216,52 @@ fn main() {
             save_new(out, &fs.into_device().into_bytes());
             println!("recovered copy: {out}");
         }
+        (Some("backup-keygen"), Some(out)) if a.len() == 3 => {
+            save_new(out, &aurora_crypto::rng::bytes::<32>());
+        }
+        (Some(cmd @ ("backup-seal" | "backup-open")), Some(source)) if a.len() == 5 => {
+            let out = &a[3];
+            let key: [u8; 32] = read_regular(&a[4], 32).try_into()
+                .unwrap_or_else(|_| die("backup key must contain exactly 32 bytes; use backup-keygen"));
+            if cmd == "backup-seal" {
+                let mut fs = open_bytes(read_regular(source, MAX_BACKUP_IMAGE), source);
+                check(&mut fs, source);
+                save_new(out, &seal_backup(&key, &fs.into_device().into_bytes()));
+            } else {
+                let bytes = read_regular(source, MAX_BACKUP_IMAGE + BACKUP_MAGIC.len() + aurora_crypto::aead::OVERHEAD);
+                let image = open_backup(&key, &bytes).unwrap_or_else(|| die("backup authentication failed"));
+                let mut restored = open_bytes(image, "backup restore candidate");
+                check(&mut restored, "backup restore candidate");
+                save_new(out, &restored.into_device().into_bytes());
+            }
+        }
         _ => {
-            eprintln!("usage: aurafs <command> <img> [arguments]\n  mkfs|ls|cat|get|raw|tree|df|check|recover\n  snapshots|snapshot-create|snapshot-delete|snapshot-ls|snapshot-get|snapshot-gc|reflink");
+            eprintln!("usage: aurafs <command> <img> [arguments]\n  mkfs|ls|cat|get|raw|tree|df|check|recover\n  snapshots|snapshot-create|snapshot-delete|snapshot-ls|snapshot-get|snapshot-gc|snapshot-restore|reflink\n  backup-keygen <new-key>\n  backup-seal|backup-open <source> <new-output> <key-file>");
             exit(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_rejects_tampering_truncation_trailing_data_and_wrong_key() {
+        let key = [7; 32];
+        let plaintext = [1; 4096];
+        let mut backup = seal_backup(&key, &plaintext);
+        assert_eq!(open_backup(&key, &backup).as_deref(), Some(plaintext.as_slice()));
+        assert_ne!(backup, seal_backup(&key, &plaintext));
+        assert!(open_backup(&[8; 32], &backup).is_none());
+        assert!(open_backup(&key, &backup[..backup.len() - 1]).is_none());
+        backup.push(0);
+        assert!(open_backup(&key, &backup).is_none());
+        backup.pop();
+        for i in [0, BACKUP_MAGIC.len(), BACKUP_MAGIC.len() + aurora_crypto::aead::NONCE, backup.len() - 1] {
+            backup[i] ^= 1;
+            assert!(open_backup(&key, &backup).is_none());
+            backup[i] ^= 1;
         }
     }
 }

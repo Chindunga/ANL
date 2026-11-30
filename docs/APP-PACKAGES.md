@@ -1,0 +1,154 @@
+# App bundles, package manager and permissions
+
+Status: development preview. Verified in QEMU emulation only. This is call
+gating for console apps, not a sandbox.
+
+## Folder layout
+
+Every app is one self-contained folder, `<Name>.app`, as on macOS:
+
+```
+Name.app/Contents/manifest     signed manifest text
+Name.app/Contents/package      the signed .aap (program included)
+Name.app/Contents/receipt      who installed it, when, from where
+Name.app/Contents/Resources/   bundle resources
+```
+
+| Location | What lives there | Who can change it |
+|---|---|---|
+| `/System/Applications` | Built-in apps: Files, Terminal, Find, Settings, Notes, Task Manager, Player, Software | Nobody while the system runs (System Integrity) |
+| `/System/Library/Packages` | Signed catalog shipped with the system (sample app and tool) | Nobody (sealed) |
+| `/Applications` | Apps installed for everyone | Admin |
+| `~/Applications` | Apps installed for one user | That user |
+| `~/Library/Application Support/<app>` and `~/Library/Preferences/<app>` | An app's data and settings | The user; only that app's bundle may reach its own folders |
+| `/opt/aura` | Command-line tools and their dependencies | Admin |
+| `/Library/Packages` | Extra catalogs added by the admin | Admin |
+
+AuroraOS uses `/opt/aura` where macOS package managers use `/opt/homebrew` or
+`/usr/local`. Uninstalling removes the bundle and its grants but keeps the
+app's data in `~/Library`.
+
+Find and Files treat `*.app` folders as apps and launch them; they do not
+show bundle internals.
+
+## System Integrity
+
+Any shell call that would change something under `/System` is refused for
+everybody, including the admin: "sealed by System Integrity". This is enforced
+at the call layer of the running system. It does not protect against someone
+writing the disk image offline or against physical access.
+
+## Package format
+
+A package is `AAP1`, a 16-bit little-endian manifest length, the manifest and a
+static ELF program, signed as one program (Ed25519, `AURASIG1` trailer). The
+requested permissions, version and program cannot be changed independently.
+
+```
+name=appdemo
+version=1.0.0
+abi=1
+title=App Demo
+summary=Sample app that reads and writes files
+kind=app            (app or tool; default app)
+requires=other,names
+permissions=files.read,files.write
+```
+
+`name` is 1 to 15 characters of `a-z`, `0-9` and `-`. `abi` must be `1`. The
+manifest is at most 1 KiB, with no duplicate or unknown keys.
+`aurora-sign <key-dir> <out-dir> app:<manifest>:<elf>` builds a package.
+
+## Package manager
+
+Apps are installed from the Software app, from a double-clicked `.aap`, or from
+Aura Shell.
+
+| Call | Effect |
+|---|---|
+| `pkg list`, `pkg search <text>`, `pkg info <name>` | Browse the catalogs and what is installed. |
+| `pkg install <name> [--system]` | Installs the package and what it requires, dependencies first. |
+| `pkg remove <name>` | Removes it; refuses while another installed package needs it. |
+| `install <file.aap> [--system]` | Installs one package file. |
+| `uninstall <app>` | Same as `pkg remove`. |
+| `apps` | Installed bundles, what they ask for, what you allowed. |
+
+Any user installs apps for themselves. `--system` (everyone) and tools need the
+admin. An older version is refused. A newer version keeps only the grants it
+still declares, and new permissions start denied.
+
+## Permissions
+
+An app's effective permissions are what its signed manifest declares, what the
+administrator allows for everyone, and what the signed-in user has allowed,
+minus anything the administrator has blocked.
+
+- Per user: `permit` / `revoke`, or the switches in Settings, Permissions.
+- Whole system, admin only: `policy <app> <allow|block|ask> <permission|all>`,
+  or the Everyone chip in Settings, Permissions. Blocking wins over a user grant.
+
+| Permission | Shell calls |
+|---|---|
+| none (always allowed) | `calls`, `say`, `here`, `me`, `up`, `time`, `random` |
+| `files.read` | `look`, `go`, `read`, `info`, `tree`, `volumes`, `disk`, `sum` |
+| `files.write` | `new`, `nest`, `put`, `add`, `drop`, `move`, `dup`, `sync`, `pack`, `unpack` |
+| `files.share` | `share`, `seal` |
+| `search` | `seek`, `index` |
+| `system.info` | `sys`, `mem`, `log`, `cpu`, `devices`, `drives`, `usb`, `drivers`, `trust`, `progs` |
+| `processes` | `run`, `tasks`, `end` |
+| `network` | `net` |
+| `desktop` | `open`, `shut`, `wins`, `theme` |
+
+Never available to apps, even if declared: accounts and PINs, power and
+restart, volume management, and the apps and package calls. Apps cannot touch
+`/System`, `/bin`, `/boot`, `/dev`, `/etc`, `/usr`, `/var`, another app's
+bundle, or another app's `~/Library` folders. Grants are stored per user in
+`/etc/aura/grants/<uid>`; system policy in `/etc/aura/policy`.
+
+## Graphical prompts
+
+When an installed app of the signed-in user needs a permission it has declared
+but nobody has allowed, the kernel holds the call and the desktop shows a
+modal dialog: Don't allow, Allow this time, Always allow. Escape means Don't
+allow. Always allow stores a per-user grant. Allow this time lasts until the
+process exits. Don't allow is remembered for that process. A prompt that
+nobody answers is refused after 120 seconds, and prompts for a user are
+dropped on sign-out. Calls an app never declared, and calls blocked by the
+admin, are refused without a prompt.
+
+## Settings, Permissions
+
+Settings has About and Permissions tabs. The list shows built-in apps (fixed,
+sealed), installed apps and tools, and running processes. Selecting an installed
+app shows one switch per declared permission for the current user and, for the
+admin, an Ask / Allowed / Blocked chip per permission for everyone. Built-in
+apps and processes use fixed rights and are shown read-only.
+
+## Software
+
+The Software app has Browse and Installed lists and a detail sheet that shows
+the permissions an app asks for, what it needs, and where it comes from, with
+Install, Update, Remove and Open. The admin chooses Only for me or For
+everyone. Opening an `.aap` file shows the same sheet.
+
+## What this does not do
+
+- Only the AuroraOS build key signs packages. There is no third-party
+  developer enrollment, store or revocation list.
+- Gating covers the shell call interface. Syscalls other than `call` (memory,
+  timers, console output, exit) are not filtered. There is no network, file or
+  memory sandbox beyond per-process address spaces.
+- System Integrity is enforced by the running system's call layer only.
+- Software is not on the shelf; open it from Find or `open Software`.
+- Screen reader support is not claimed.
+- Not verified on physical hardware.
+
+## Tests
+
+`cargo test` covers manifest limits, signature binding, tampering, downgrade,
+grant and policy storage, bundle scopes, dependency order, System Integrity and
+the call policy. `ONLY=app-permissions RUN_BUILD=0 bash scripts/qemu-test.sh`
+boots QEMU, installs the sample app and tool through the package manager,
+answers the permission dialog by clicking each button, flips a switch in
+Settings, Permissions, installs from the Software app, and checks that a second
+user is asked for himself.

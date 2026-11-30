@@ -197,8 +197,8 @@ the allocatable region.
   historical data even after live deletion or a change in visibility; they
   are not secure erase, backups, or boot rollback.
 
-Create a new v4 volume explicitly. No in-place migration or snapshot
-restore is provided. The standard installer still formats v3, and the
+Create a new v4 volume explicitly. No in-place migration is provided.
+The standard installer still formats v3, and the
 current kernel can mount an existing v4 volume. The v4 APIs are in AuraFS;
 the offline tool exposes them without adding desktop or shell controls.
 Offline mutations make a new image rather than overwriting their input:
@@ -208,10 +208,43 @@ cargo run --locked -p aurafs-tool -- mkfs base.img 32 lz4 v4
 cargo run --locked -p aurafs-tool -- snapshot-create base.img with-snapshot.img
 cargo run --locked -p aurafs-tool -- reflink with-snapshot.img cloned.img /public/welcome.txt /public/clone.txt
 cargo run --locked -p aurafs-tool -- snapshot-ls cloned.img 1 /public
+cargo run --locked -p aurafs-tool -- snapshot-restore cloned.img restored.img 1 --include-historical-accounts
 cargo run --locked -p aurafs-tool -- snapshot-delete cloned.img retired.img 1
 cargo run --locked -p aurafs-tool -- snapshot-gc retired.img collected.img 1000
 cargo run --locked -p aurafs-tool -- check collected.img
 ```
+
+Snapshot restore is available only through the offline image tool. It swaps
+the live inode root in one journal transaction and keeps both the source
+snapshot and a new snapshot of the previous live root. The command checks
+the input and remounts and checks the result before writing a new file.
+It needs a free snapshot slot and does not change the input. The restored
+namespace includes historical accounts, old key wrappers, system files, and
+permissions. Do not boot or reconnect a restored system image before
+reviewing and securing the restored accounts and credentials. This is not
+an enrolled-administrator reset or a rollback of UEFI state.
+
+### Authenticated offline image backups
+
+Use an unmounted, quiescent regular image file, at most 256 MiB. The tool
+checks the image, then uses XChaCha20-Poly1305 over the full checked image,
+including filesystem metadata, public files, and snapshots. Keep the raw
+random 32-byte key separate from the backup. No passphrase or TPM interface
+is provided. Losing the key makes the backup unrecoverable. Opening a
+backup verifies its authentication and filesystem consistency before
+creating a new plaintext image; store that output on trusted media.
+
+```sh
+cargo run --locked -p aurafs-tool -- backup-keygen backup.key
+cargo run --locked -p aurafs-tool -- backup-seal cloned.img cloned.aab backup.key
+cargo run --locked -p aurafs-tool -- backup-open cloned.aab reopened.img backup.key
+```
+
+Outputs are exclusive-create, owner-only files. If writing is interrupted,
+discard any incomplete output; an incomplete encrypted backup cannot pass
+authentication. This protects the backup, not the live AuraFS volume, and
+does not detect replay of an older intact backup. A backup retains old
+inodes and ciphertext; it does not rotate accounts or keys.
 
 ## Storage features not enabled
 

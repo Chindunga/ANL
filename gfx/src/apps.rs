@@ -473,7 +473,7 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
             if sel { cv.fill_rrect(sl.x, sl.y + 1.0, sl.w, sl.h - 2.0, 9.0, acc, if pal.dark { 0.22 } else { 0.14 }); }
             else { cv.fill_rect(sl.x as i32 + 8, (sl.y + sl.h) as i32 - 1, sl.w as i32 - 16, 1, pal.hairline, 0.7); }
             let (file_icon, label_kind) = icons::FileIcon::for_name(&it.name, s.path == "/bin");
-            if let Some(icon) = icons::AppIcon::launcher(&it.name).filter(|_| s.path == "/apps") {
+            if let Some(icon) = icons::AppIcon::launcher(&it.name).filter(|_| s.path.ends_with("/Applications")) {
                 icons::app(cv, icon, sl.x + 21.0, cy, 19.0);
             } else {
                 icons::file(cv, file_icon, sl.x + 21.0, cy, 20.0);
@@ -508,7 +508,7 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
 
 pub struct NotesState { pub path: String, pub text: String, pub note: String, pub scroll: usize }
 
-fn wrap_words(f: &mut Fonts, face: Face, size: f32, text: &str, maxw: f32) -> Vec<String> {
+pub(crate) fn wrap_words(f: &mut Fonts, face: Face, size: f32, text: &str, maxw: f32) -> Vec<String> {
     let mut out = Vec::new();
     for para in text.split('\n') {
         let mut cur = String::new();
@@ -567,25 +567,29 @@ pub fn notes(cv: &mut Canvas, f: &mut Fonts, s: &NotesState, user: &str, acc: Co
 
 // ---------------------------------------------------------------- Settings
 
-pub struct SettingsState { pub rows: Vec<(String, String)> }
+#[derive(Default)]
+pub struct SettingsState { pub rows: Vec<(String, String)>, pub page: usize, pub perms: crate::sysui::PermsState }
 
-pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, acc: Color, pal: &Pal) {
+pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, admin: bool, acc: Color, pal: &Pal) {
     let (w, h) = (cv.w as f32, cv.h as f32);
     cv.fill_rrect(0.0, 0.0, w, h, WIN_R, pal.surface2, 1.0);
     cv.stroke_rrect(0.0, 0.0, w, h, WIN_R, 1.0, if pal.dark { WHITE } else { BLACK }, 0.10);
     let hy = TITLE_H * 0.5;
     icons::app(cv, icons::AppIcon::Settings, 30.0, hy, 25.0);
-    f.draw(cv, Face::Semibold, T_TITLE, 51.0, hy + 5.5, "About this computer", pal.ink, 1.0, 0.0);
+    f.draw(cv, Face::Semibold, T_TITLE, 51.0, hy + 5.5, "Settings", pal.ink, 1.0, 0.0);
     controls(cv, w - 8.0, hy, pal.dark);
+    crate::sysui::settings_tabs(cv, f, s.page, acc, pal);
+    if s.page == 1 { crate::sysui::permissions(cv, f, &s.perms, admin, acc, pal); return; }
+    let top = TITLE_H + 38.0;
 
     // Hero card.
-    cv.fill_rrect(16.0, TITLE_H + 4.0, w - 32.0, 96.0, 18.0, NIGHT, 1.0);
-    cv.fill_rrect_vgrad(16.0, TITLE_H + 4.0, w - 32.0, 96.0, 18.0, mix(NIGHT, acc, 0.10), mix(NIGHT, VIOLET, 0.18), 1.0);
-    icons::aurora_mark(cv, 62.0, TITLE_H + 52.0, 22.0);
-    f.draw(cv, Face::Semibold, 22.0, 100.0, TITLE_H + 48.0, "AuroraOS", WHITE, 1.0, 0.0);
-    f.draw(cv, Face::Regular, T_BODY, 100.0, TITLE_H + 70.0, &format!("{}  ·  Rust microkernel", RELEASE), ON_GLASS_DIM, 1.0, 0.0);
+    cv.fill_rrect(16.0, top, w - 32.0, 96.0, 18.0, NIGHT, 1.0);
+    cv.fill_rrect_vgrad(16.0, top, w - 32.0, 96.0, 18.0, mix(NIGHT, acc, 0.10), mix(NIGHT, VIOLET, 0.18), 1.0);
+    icons::aurora_mark(cv, 62.0, top + 48.0, 22.0);
+    f.draw(cv, Face::Semibold, 22.0, 100.0, top + 44.0, "AuroraOS", WHITE, 1.0, 0.0);
+    f.draw(cv, Face::Regular, T_BODY, 100.0, top + 66.0, &format!("{}  ·  Rust microkernel", RELEASE), ON_GLASS_DIM, 1.0, 0.0);
 
-    let mut y = TITLE_H + 118.0;
+    let mut y = top + 114.0;
     cv.fill_rrect(16.0, y, w - 32.0, s.rows.len() as f32 * 34.0 + 8.0, 16.0, pal.card, 1.0);
     y += 4.0;
     for (i, (k, v)) in s.rows.iter().enumerate() {

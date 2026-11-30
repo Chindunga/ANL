@@ -18,6 +18,8 @@ trap 'rm -rf -- "$work"' EXIT
 cargo test --locked --offline
 rustc --edition=2024 --test kernel/src/arch/pe.rs -o "$work/pe-tests"
 "$work/pe-tests"
+rustc --edition=2024 --test abi/console.rs -o "$work/console-abi-tests"
+"$work/console-abi-tests"
 
 tool() { cargo run --quiet --locked --offline -p aurafs-tool --bin aurafs -- "$@"; }
 tool mkfs "$work/original.img" 8
@@ -50,6 +52,9 @@ fi
 
 ONLY=security-smoke RUN_BUILD=0 bash scripts/qemu-test.sh
 ONLY=accounts RUN_BUILD=0 bash scripts/qemu-test.sh
+TEST_SERIAL=1 bash scripts/build-media.sh
+ONLY=accessibility RUN_BUILD=0 bash scripts/qemu-test.sh
+ONLY=app-permissions RUN_BUILD=0 bash scripts/qemu-test.sh
 
 # This public OVMF fixture and its public passphrase are for local VMs only.
 # Never use them for a real install or enroll the certificate in firmware.

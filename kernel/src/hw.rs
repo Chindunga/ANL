@@ -458,11 +458,19 @@ pub fn usb_key(usage: u8, mods: u8) -> Option<aurora_gfx::Key> {
     use aurora_gfx::Key;
     let shift = mods & 0x22 != 0;
     let ctrl_or_super = mods & 0x99 != 0;
+    let alt = mods & 0x44 != 0;
+    let super_key = mods & 0x88 != 0;
     Some(match usage {
         0x29 if shift && mods & 0x11 != 0 => Key::TaskManager,
-        0x28 | 0x58 => Key::Enter, 0x29 => Key::Escape, 0x2A => Key::Backspace, 0x2B => Key::Tab,
+        0x2B if alt => Key::CycleWindow(shift),
+        0x3D if alt => Key::CloseWindow,
+        0x3F if super_key => Key::FocusShelf,
+        0x52 if super_key => Key::MaximizeWindow,
+        0x28 | 0x58 => Key::Enter, 0x29 => Key::Escape, 0x2A => Key::Backspace,
+        0x2B => if shift { Key::BackTab } else { Key::Tab },
         0x2C if ctrl_or_super => Key::ToggleFind,
-        0x0F if mods & 0x88 != 0 => Key::Lock, // Super+L
+        0x0F if super_key => Key::Lock,
+        0x4A => Key::Home, 0x4D => Key::End,
         0x4F => Key::Right, 0x50 => Key::Left, 0x51 => Key::Down, 0x52 => Key::Up, 0x4B => Key::PageUp, 0x4E => Key::PageDown,
         u => { let (lo, hi) = xhci::usage_char(u)?; Key::Char(if shift { hi } else { lo }) }
     })

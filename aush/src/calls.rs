@@ -8,23 +8,23 @@
 //!
 //! Call number layout: high nibble = group, low nibble = command.
 //! `0x0_` help · `0x1_` files · `0x2_` search · `0x3_` people · `0x4_` system · `0x5_` windows
-//! · `0x6_` tasks (user processes, signatures) · `0x7_` hardware · `0x8_` data (compression, digests)
+//! · `0x6_` tasks (user processes, signatures) · `0x7_` hardware · `0x8_` data (compression, digests) · `0x9_` apps (packages, permissions, services)
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Group { Help, Files, Search, People, System, Windows, Tasks, Hardware, Data }
+pub enum Group { Help, Files, Search, People, System, Windows, Tasks, Hardware, Data, Apps }
 
 impl Group {
     pub fn of(id: u8) -> Group {
-        match id >> 4 { 1 => Group::Files, 2 => Group::Search, 3 => Group::People, 4 => Group::System, 5 => Group::Windows, 6 => Group::Tasks, 7 => Group::Hardware, 8 => Group::Data, _ => Group::Help }
+        match id >> 4 { 1 => Group::Files, 2 => Group::Search, 3 => Group::People, 4 => Group::System, 5 => Group::Windows, 6 => Group::Tasks, 7 => Group::Hardware, 8 => Group::Data, 9 => Group::Apps, _ => Group::Help }
     }
     pub fn title(&self) -> &'static str {
         match self {
             Group::Help => "HELP", Group::Files => "FILES", Group::Search => "SEARCH",
             Group::People => "PEOPLE", Group::System => "SYSTEM", Group::Windows => "WINDOWS",
-            Group::Tasks => "TASKS", Group::Hardware => "HARDWARE", Group::Data => "DATA",
+            Group::Tasks => "TASKS", Group::Hardware => "HARDWARE", Group::Data => "DATA", Group::Apps => "APPS",
         }
     }
-    pub const ALL: [Group; 9] = [Group::Help, Group::Files, Group::Search, Group::People, Group::System, Group::Windows, Group::Tasks, Group::Hardware, Group::Data];
+    pub const ALL: [Group; 10] = [Group::Help, Group::Files, Group::Search, Group::People, Group::System, Group::Windows, Group::Tasks, Group::Hardware, Group::Data, Group::Apps];
 }
 
 pub struct CallDef {
@@ -99,10 +99,19 @@ pub const USB4: u8 = 0x7a;
 pub const PACK: u8 = 0x80;
 pub const UNPACK: u8 = 0x81;
 pub const SUM: u8 = 0x82;
+pub const INSTALL: u8 = 0x90;
+pub const APPS_: u8 = 0x91;
+pub const PERMIT: u8 = 0x92;
+pub const REVOKE: u8 = 0x93;
+pub const UNINSTALL: u8 = 0x94;
+pub const SERVICES: u8 = 0x95;
+pub const PKG: u8 = 0x96;
+pub const POLICY_: u8 = 0x97;
 
 /// Sorted by `name` (checked by tests) for binary search.
 pub const CALLS: &[CallDef] = &[
     CallDef { id: ADD,     name: "add",     args: "<file> <text>",   about: "append a line of text to a file",         alias: "" },
+    CallDef { id: APPS_, name: "apps", args: "", about: "installed app bundles, their permissions and your grants", alias: "" },
     CallDef { id: AWAY,    name: "away",    args: "",                about: "lock the screen (sign in to return)",     alias: "xlock" },
     CallDef { id: BECOME,  name: "become",  args: "<user> <pin>",    about: "switch to another account",               alias: "su" },
     CallDef { id: CALLS_,  name: "calls",   args: "[command]",       about: "list every call, or explain one",         alias: "help" },
@@ -122,6 +131,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: HERE,    name: "here",    args: "",                about: "print the current folder",                alias: "pwd" },
     CallDef { id: INDEX,   name: "index",   args: "",                about: "rebuild the universal search index",      alias: "updatedb" },
     CallDef { id: INFO,    name: "info",    args: "<path>",          about: "sphere, owner, size, extents, times",     alias: "stat" },
+    CallDef { id: INSTALL, name: "install", args: "<package.aap> [--system]", about: "install a signed app package as a bundle (for you, or --system as admin)", alias: "" },
     CallDef { id: LOCK,    name: "lock",    args: "",                about: "lock encrypted files (keys erased from memory)", alias: "" },
     CallDef { id: LOG,     name: "log",     args: "",                about: "kernel boot log",                         alias: "dmesg" },
     CallDef { id: LOOK,    name: "look",    args: "[folder]",        about: "list a folder (only what you may see)",   alias: "ls" },
@@ -134,6 +144,9 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: OPEN,    name: "open",    args: "<app|path>",      about: "open an app, folder or document",         alias: "xdg-open" },
     CallDef { id: PACK,    name: "pack",    args: "<file>",          about: "gzip-compress a file to <file>.gz",       alias: "gzip" },
     CallDef { id: PEOPLE,  name: "people",  args: "",                about: "list accounts",                           alias: "users" },
+    CallDef { id: PERMIT, name: "permit", args: "<app> <permission|all>", about: "allow an app a permission it asked for", alias: "" },
+    CallDef { id: PKG, name: "pkg", args: "<list|search|info|install|remove> [name] [--system]", about: "package manager: signed catalogs, dependencies, bundles", alias: "" },
+    CallDef { id: POLICY_, name: "policy", args: "<app> <allow|block|ask> <permission|all>", about: "admin: system-wide permission policy for an app", alias: "" },
     CallDef { id: POWER,   name: "power",   args: "[off|sleep [s]|schedule|status]", about: "power off (S5), sleep with RTC wake (S3), daily sleep schedule", alias: "poweroff" },
     CallDef { id: PROGS,   name: "progs",   args: "",                about: "programs installed in /bin",              alias: "" },
     CallDef { id: PUT,     name: "put",     args: "<file> <text>",   about: "write text to a file (replaces it)",      alias: "" },
@@ -141,10 +154,12 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: READ,    name: "read",    args: "<file>",          about: "print a file",                            alias: "cat" },
     CallDef { id: REPIN,   name: "repin",   args: "<old pin> <new pin>", about: "change your PIN (Argon2id; keys re-wrapped)", alias: "passwd" },
     CallDef { id: RESTART, name: "restart", args: "",                about: "sync disks and reboot",                   alias: "reboot" },
+    CallDef { id: REVOKE, name: "revoke", args: "<app> <permission|all>", about: "take back a permission you gave an app", alias: "" },
     CallDef { id: RUN,     name: "run",     args: "<program>",       about: "start a user-mode program from /bin",     alias: "exec" },
     CallDef { id: SAY,     name: "say",     args: "<text>",          about: "print text",                              alias: "echo" },
     CallDef { id: SEAL,    name: "seal",    args: "<path>",          about: "make private (owner only)",               alias: "" },
     CallDef { id: SEEK,    name: "seek",    args: "<query>",         about: "universal search: your files + public",   alias: "find" },
+    CallDef { id: SERVICES, name: "services", args: "", about: "system services and their state", alias: "" },
     CallDef { id: SHARE,   name: "share",   args: "<path>",          about: "make public (everyone may read)",         alias: "" },
     CallDef { id: SHUT,    name: "shut",    args: "<app>",           about: "close an app window",                     alias: "xkill" },
     CallDef { id: SUM,     name: "sum",     args: "<file>",          about: "SHA-256 digest of a file",                alias: "sha256sum" },
@@ -155,6 +170,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: TIME,    name: "time",    args: "",                about: "local date and time",                     alias: "date" },
     CallDef { id: TREE,    name: "tree",    args: "[folder]",        about: "folder tree",                             alias: "" },
     CallDef { id: TRUST,   name: "trust",   args: "[program]",       about: "check Ed25519 program signatures",        alias: "codesign" },
+    CallDef { id: UNINSTALL, name: "uninstall", args: "<app>", about: "remove an installed app bundle and its grants", alias: "" },
     CallDef { id: UNLOCK,  name: "unlock",  args: "<pin>",           about: "unlock your encrypted files (Argon2id)",  alias: "login" },
     CallDef { id: UNPACK,  name: "unpack",  args: "<file.gz> [to]",  about: "expand a gzip file (CRC-32 checked)",     alias: "gunzip" },
     CallDef { id: UP,      name: "up",      args: "",                about: "time since boot",                         alias: "uptime" },

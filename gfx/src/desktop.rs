@@ -7,12 +7,13 @@
 //! * `back`  = `under` + Find panel (blurred backdrop cached) + pointer.
 //! Moving the pointer only restores and redraws the pixels under the sprite,
 //! so the kernel can present a tiny dirty rectangle.
+use crate::sysui::{self, SoftState};
 use crate::apps::{self, FilesState, NotesState, PlayerState, SettingsState, TermState, PROMPT};
 use crate::canvas::{sd_rrect, Canvas, Color};
 use crate::chrome::{self, BarInfo, FindView, ShelfItem, Sprite};
 use crate::lock::{self, LockState, Toast};
 use crate::provider::SignInMode;
-use crate::provider::{Effect, Found, MediaCtl, Provider};
+use crate::provider::{PermGroup, PromptReq, Answer, Effect, Found, MediaCtl, Provider};
 use crate::task_manager::{self, Layout as TaskLayout, View as TaskView};
 use crate::text::Fonts;
 use crate::theme::*;
@@ -23,20 +24,24 @@ use alloc::vec::Vec;
 use udsp::Kind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Key { Char(char), Backspace, Enter, Escape, Up, Down, Left, Right, Tab, PageUp, PageDown, ToggleFind, Lock, TaskManager }
+pub enum Key {
+    Char(char), Backspace, Enter, Escape, Up, Down, Left, Right, Tab, BackTab, Home, End, PageUp, PageDown,
+    ToggleFind, Lock, TaskManager, FocusShelf, CycleWindow(bool), CloseWindow, MaximizeWindow,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event { Key(Key), Pointer { x: i32, y: i32 }, Button(bool) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum App { Terminal, Files, Notes, Settings, Player, TaskManager }
+pub enum App { Terminal, Files, Notes, Settings, Player, TaskManager, Software }
 
 impl App {
+    const ALL: [App; 7] = [App::Terminal, App::Files, App::Notes, App::Settings, App::Player, App::TaskManager, App::Software];
     pub fn name(&self) -> &'static str {
-        match self { App::Terminal => "Terminal", App::Files => "Files", App::Notes => "Notes", App::Settings => "Settings", App::Player => "Player", App::TaskManager => "Task Manager" }
+        match self { App::Terminal => "Terminal", App::Files => "Files", App::Notes => "Notes", App::Settings => "Settings", App::Player => "Player", App::TaskManager => "Task Manager", App::Software => "Software" }
     }
     pub fn from_name(s: &str) -> Option<App> {
-        [App::Terminal, App::Files, App::Notes, App::Settings, App::Player, App::TaskManager].into_iter().find(|a| a.name().eq_ignore_ascii_case(s))
+        Self::ALL.into_iter().find(|a| a.name().eq_ignore_ascii_case(s))
     }
 }
 
@@ -162,6 +167,9 @@ pub struct Desktop {
     pub files: FilesState,
     pub notes: NotesState,
     pub settings: SettingsState,
+    pub soft: SoftState,
+    /// Held app request being asked about, and which button has keyboard focus.
+    pub prompt: Option<(PromptReq, usize)>,
     pub player: PlayerState,
     tasks: task_manager::State,
     /// Player buttons pressed since the kernel last looked.
@@ -181,6 +189,8 @@ pub struct Desktop {
     /// (app, edges bitmask L=1 R=2 B=4, rect at press, press x, press y)
     resize: Option<(App, u8, Rect, f32, f32)>,
     button: bool,
+    shelf_focus: Option<usize>,
+    keyboard_window: bool,
     under_dirty: bool,
     backdrop: Option<(Vec<u32>, usize, usize, usize)>,
     /// Human-readable events for the kernel's serial log.
@@ -210,12 +220,12 @@ impl Desktop {
             term: TermState { lines: boot_log, input: String::new(), history: Vec::new(), hist_pos: 0, prompt: p.prompt(), scroll: 0 },
             files: FilesState { path: home.clone(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new() },
             notes: NotesState { path: String::new(), text: String::new(), note: String::new(), scroll: 0 },
-            settings: SettingsState { rows: Vec::new() },
+            settings: SettingsState::default(), soft: SoftState::default(), prompt: None,
             player: PlayerState::default(), tasks: task_manager::State::default(), media_requests: Vec::new(),
             find_open: false, query: String::new(), sel: 0, hits: Vec::new(),
             user: p.user_name(), admin: p.is_admin(), home,
             cursor: (w as i32 / 2, h as i32 / 2), sprite, saved, saved_at: None, drag: None, resize: None, button: false,
-            under_dirty: true, backdrop: None, trace: Vec::new(),
+            under_dirty: true, backdrop: None, trace: Vec::new(), shelf_focus: None, keyboard_window: false,
             locked: None, lock_bg: None, toast: None, dark: false, now: 0, last_input: 0, idle_ms: IDLE_LOCK_MS,
         };
         d.term.push(format!("{}Aura Shell ready. Type `calls` to list every command.", crate::provider::style::DIM));
@@ -231,7 +241,8 @@ impl Desktop {
             App::Terminal => Rect::new(40.0, 64.0, 600.0, 430.0),
             App::Files => Rect::new(470.0, 150.0, 770.0, 486.0),
             App::Notes => Rect::new(330.0, 96.0, 560.0, 480.0),
-            App::Settings => Rect::new(420.0, 104.0, 520.0, 500.0),
+            App::Settings => Rect::new(380.0, 84.0, 680.0, 560.0),
+            App::Software => Rect::new(330.0, 90.0, 640.0, 520.0),
             App::Player => Rect::new(300.0, 70.0, 680.0, 540.0),
             App::TaskManager => {
                 let w = 836.0_f32.min(self.w as f32 - 2.0 * WINDOW_MARGIN);
@@ -280,7 +291,12 @@ impl Desktop {
     }
 
     pub fn ensure_open(&mut self, app: App, p: &mut dyn Provider) {
-        if app == App::Settings { self.settings.rows = p.about(); self.mark(App::Settings); }
+        if app == App::Settings { self.settings.rows = p.about(); self.refresh_perms(p, None); self.mark(App::Settings); }
+        if app == App::Software {
+            if self.idx(app).is_none() { self.soft = SoftState::default(); }
+            self.soft.rows = p.pkg_rows();
+            self.mark(App::Software);
+        }
         if app == App::TaskManager {
             if self.locked.is_some() { return; }
             if self.now >= self.tasks.next_sample { self.tasks.sample(p.task_snapshot(), self.now); }
@@ -300,6 +316,7 @@ impl Desktop {
     pub fn close(&mut self, app: App) {
         if app == App::Player && self.idx(app).is_some() { self.media_requests.push(MediaCtl::Stop); self.player.playing = false; }
         if app == App::TaskManager { self.tasks = task_manager::State::default(); }
+        if app == App::Software { self.soft.sel = None; self.soft.file = None; }
         if let Some(i) = self.idx(app) {
             self.wins.remove(i);
             self.trace.push(format!("wm: close {}", app.name()));
@@ -343,6 +360,7 @@ impl Desktop {
     }
 
     pub fn open_file(&mut self, path: &str, p: &mut dyn Provider) {
+        if path.ends_with(".aap") { self.open_package(path, p); return; }
         if is_media(path) { self.open_media(path, p); return; }
         self.notes.path = path.to_string();
         self.notes.text = match p.read_text(path) { Ok(t) => t, Err(e) => format!("Cannot open this document: {}", e) };
@@ -459,11 +477,43 @@ impl Desktop {
     fn open_item(&mut self, i: usize, p: &mut dyn Provider) {
         let Some(it) = self.files.items.get(i).cloned() else { return };
         let path = Self::join(&self.files.path, &it.name);
-        if it.folder { self.navigate(&path, p); } else { self.open_file(&path, p); }
+        if it.folder && it.name.ends_with(".app") { self.launch_bundle(&path, p); }
+        else if it.folder { self.navigate(&path, p); } else { self.open_file(&path, p); }
+    }
+
+    /// Starts an app bundle: a built-in window, or an installed program run through the shell.
+    fn launch_bundle(&mut self, path: &str, p: &mut dyn Provider) {
+        let file = path.rsplit('/').next().unwrap_or(path);
+        let name = file.strip_suffix(".app").unwrap_or(file).to_string();
+        self.trace.push(format!("event: open {}", path));
+        if let Some(a) = App::from_name(&name) { self.ensure_open(a, p); return; }
+        self.term.input = format!("run {}", name);
+        self.ensure_open(App::Terminal, p);
+        self.run_command(p);
+    }
+
+    /// Reads a package file and shows the install sheet in Software.
+    fn open_package(&mut self, path: &str, p: &mut dyn Provider) {
+        self.trace.push(format!("event: open {}", path));
+        self.ensure_open(App::Software, p);
+        match p.package_at(path) {
+            Ok(row) => { self.soft.file = Some((path.to_string(), row)); self.soft.sel = None; self.soft.msg.clear(); }
+            Err(e) => { self.soft.msg = e; self.soft.ok = false; }
+        }
+        self.mark(App::Software);
+    }
+
+    fn refresh_perms(&mut self, p: &mut dyn Provider, keep: Option<String>) {
+        let name = keep.or_else(|| self.settings.perms.rows.get(self.settings.perms.sel).map(|r| r.name.clone()));
+        let rows = p.perm_rows();
+        let ps = &mut self.settings.perms;
+        ps.sel = name.and_then(|n| rows.iter().position(|r| r.name == n)).unwrap_or(0);
+        ps.rows = rows;
     }
 
     fn set_find(&mut self, open: bool, p: &mut dyn Provider) {
         self.find_open = open;
+        self.under_dirty = true;
         self.query.clear();
         self.sel = 0;
         self.hits = p.search("", chrome::FIND_ROWS);
@@ -478,9 +528,11 @@ impl Desktop {
     fn activate_find(&mut self, p: &mut dyn Provider) {
         let Some(h) = self.hits.get(self.sel).cloned() else { return };
         self.find_open = false;
+        self.under_dirty = true;
         match h.kind {
             Kind::App => match App::from_name(&h.name) {
                 Some(a) => { self.trace.push(format!("event: open {}", h.path)); self.ensure_open(a, p) }
+                None if h.path.ends_with(".app") => self.launch_bundle(&h.path, p),
                 None => self.set_find(true, p),
             },
             Kind::Folder => { self.trace.push(format!("event: open {}", h.path)); self.navigate(&h.path, p); self.ensure_open(App::Files, p); }
@@ -518,6 +570,8 @@ impl Desktop {
     }
 
     fn user_changed(&mut self, p: &mut dyn Provider) {
+        self.shelf_focus = None;
+        self.keyboard_window = false;
         let same = self.user == p.user_name();
         self.user = p.user_name();
         self.admin = p.is_admin();
@@ -527,6 +581,8 @@ impl Desktop {
         if !same {
             self.close(App::TaskManager);
             self.close(App::Player);
+            self.close(App::Software);
+            self.prompt = None;
             self.player = PlayerState::default();
             self.term.lines.clear();
             self.term.input.clear();
@@ -547,6 +603,7 @@ impl Desktop {
             self.notes.text = match p.read_text(&np) { Ok(t) => t, Err(e) => format!("Cannot open this document: {}", e) };
         }
         self.settings.rows = p.about();
+        self.refresh_perms(p, None);
         self.term.prompt = p.prompt();
         for w in &mut self.wins { w.dirty = true; }
         self.under_dirty = true;
@@ -571,6 +628,8 @@ impl Desktop {
     /// Shows the sign-in screen. File keys are kept; signing in checks the
     /// PIN again (and re-derives the keys).
     pub fn lock(&mut self, why: &str, p: &mut dyn Provider) {
+        self.shelf_focus = None;
+        self.keyboard_window = false;
         let people = p.accounts();
         let me = p.user_name();
         let sel = people.iter().position(|x| x.name == me).unwrap_or(0);
@@ -654,6 +713,14 @@ impl Desktop {
             }
             r = Redraw::Full;
         }
+        if self.locked.is_none() && self.prompt.is_none() {
+            if let Some(req) = p.pending_prompt() {
+                self.trace.push(format!("prompt: show {} {}", req.app, Self::perm_name(req.perm)));
+                self.prompt = Some((req, 0));
+                self.under_dirty = true;
+                r = Redraw::Full;
+            }
+        }
         if self.toast.as_ref().map_or(false, |t| now_ms >= t.until) { self.toast = None; r = Redraw::Full; }
         if self.locked.is_none() && self.idle_ms > 0 && now_ms.saturating_sub(self.last_input) >= self.idle_ms {
             self.lock("idle", p);
@@ -717,7 +784,7 @@ impl Desktop {
             Key::Backspace => { l.pin.pop(); }
             Key::Escape if l.resetting => l.toggle_reset(),
             Key::Escape => { l.reset_fields(); l.msg.clear(); l.err = false; }
-            Key::Tab if l.mode == SignInMode::EnrollAdmin && l.reset_link().is_some() => l.toggle_reset(),
+            Key::Tab | Key::BackTab if l.mode == SignInMode::EnrollAdmin && l.reset_link().is_some() => l.toggle_reset(),
             Key::Enter => l.submit(),
             Key::Left | Key::Right if l.mode == SignInMode::SignIn => {
                 let n = l.people.len().max(1);
@@ -773,6 +840,7 @@ impl Desktop {
                 Event::Key(k) => self.lock_key(k),
             };
         }
+        if self.prompt.is_some() { return self.prompt_event(ev, p); }
         match ev {
             Event::Pointer { x, y } => {
                 self.cursor = (x.clamp(0, self.w as i32 - 1), y.clamp(0, self.h as i32 - 1));
@@ -804,7 +872,13 @@ impl Desktop {
             Event::Button(down) => {
                 if down == self.button { return Redraw::None; }
                 self.button = down;
-                if down { return self.press(p); }
+                if down {
+                    let had_keyboard_focus = self.shelf_focus.take().is_some() || self.keyboard_window;
+                    self.keyboard_window = false;
+                    let result = self.press(p);
+                    if had_keyboard_focus { self.under_dirty = true; return Redraw::Full; }
+                    return result;
+                }
                 if let Some((app, _, _, _, _)) = self.resize.take() {
                     if let Some(i) = self.idx(app) {
                         let r = self.wins[i].r;
@@ -898,6 +972,8 @@ impl Desktop {
             }
             if app == App::Files { self.files_click(lx, ly, r.w, r.h, p); }
             if app == App::TaskManager { self.task_click(lx, ly, r, p); }
+            if app == App::Settings { self.settings_click(lx, ly, r, p); }
+            if app == App::Software { self.soft_click(lx, ly, r, p); }
             if app == App::Player {
                 let (bx, by) = apps::player_button(r.w, r.h);
                 if (lx - bx) * (lx - bx) + (ly - by) * (ly - by) <= 24.0 * 24.0 { self.media_requests.push(MediaCtl::Toggle); self.trace.push(String::from("player: toggle")); }
@@ -943,12 +1019,59 @@ impl Desktop {
 
     fn key(&mut self, k: Key, p: &mut dyn Provider) -> Redraw {
         if k == Key::Lock { self.lock("Super+L", p); return Redraw::Full; }
+        if k == Key::FocusShelf {
+            if self.find_open { self.set_find(false, p); }
+            let slot = self.shelf_focus.is_none().then_some(0);
+            self.set_shelf_focus(slot);
+            return Redraw::Full;
+        }
         if k == Key::TaskManager {
+            if self.shelf_focus.is_some() { self.set_shelf_focus(None); }
             if self.find_open { self.set_find(false, p); }
             self.ensure_open(App::TaskManager, p);
             return Redraw::Full;
         }
-        if k == Key::ToggleFind { let o = !self.find_open; self.set_find(o, p); return Redraw::Full; }
+        if k == Key::ToggleFind {
+            if self.shelf_focus.is_some() { self.set_shelf_focus(None); }
+            let o = !self.find_open;
+            self.set_find(o, p);
+            return Redraw::Full;
+        }
+        if let Key::CycleWindow(reverse) = k {
+            if self.find_open { self.set_find(false, p); }
+            if self.shelf_focus.is_some() { self.set_shelf_focus(None); }
+            let active = self.focused().and_then(|app| App::ALL.iter().position(|&a| a == app));
+            let len = App::ALL.len();
+            let start = active.unwrap_or(if reverse { 0 } else { len - 1 });
+            for step in 1..=len {
+                let slot = if reverse { (start + len - step) % len } else { (start + step) % len };
+                if let Some(i) = self.idx(App::ALL[slot]).filter(|&i| !self.wins[i].min) {
+                    self.keyboard_window = true;
+                    self.raise(i);
+                    break;
+                }
+            }
+            return Redraw::Full;
+        }
+        if let Some(slot) = self.shelf_focus {
+            let len = chrome::SHELF_ITEMS.len();
+            let next = match k {
+                Key::Left | Key::BackTab => Some((slot + len - 1) % len),
+                Key::Right | Key::Tab => Some((slot + 1) % len),
+                Key::Home => Some(0),
+                Key::End => Some(len - 1),
+                Key::Escape => None,
+                Key::Enter | Key::Char(' ') => {
+                    self.set_shelf_focus(None);
+                    self.shelf_click(chrome::SHELF_ITEMS[slot], p);
+                    self.keyboard_window = !self.find_open;
+                    return Redraw::Full;
+                }
+                _ => return Redraw::None,
+            };
+            self.set_shelf_focus(next);
+            return Redraw::Full;
+        }
         if self.find_open {
             match k {
                 Key::Escape => self.set_find(false, p),
@@ -961,8 +1084,17 @@ impl Desktop {
             }
             return Redraw::Full;
         }
+        if matches!(k, Key::CloseWindow | Key::MaximizeWindow) {
+            let Some(app) = self.focused() else { return Redraw::None; };
+            self.keyboard_window = true;
+            if k == Key::CloseWindow { self.close(app); }
+            else if let Some(i) = self.idx(app) { self.toggle_max(i); }
+            return Redraw::Full;
+        }
         match self.focused() {
             Some(App::TaskManager) => self.task_key(k, p),
+            Some(App::Settings) => self.settings_key(k, p),
+            Some(App::Software) => self.soft_key(k, p),
             Some(App::Terminal) => {
                 let t = &mut self.term;
                 match k {
@@ -977,7 +1109,7 @@ impl Desktop {
                     }
                     Key::PageUp => t.scroll = (t.scroll + 10).min(t.lines.len()),
                     Key::PageDown => t.scroll = t.scroll.saturating_sub(10),
-                    Key::Tab => self.complete(p),
+                    Key::Tab | Key::BackTab => self.complete(p),
                     _ => return Redraw::None,
                 }
                 self.mark(App::Terminal);
@@ -1024,9 +1156,218 @@ impl Desktop {
         }
     }
 
+    // ------------------------------------------------------------ permissions and software
+
+    fn perm_name(bits: u16) -> &'static str {
+        apppkg::Perms::NAMES.iter().find(|(_, p)| p.0 == bits).map(|(n, _)| *n).unwrap_or("access")
+    }
+
+    fn prompt_answer(&mut self, a: Answer, p: &mut dyn Provider) -> Redraw {
+        let Some((req, _)) = self.prompt.take() else { return Redraw::None };
+        let word = match a { Answer::Deny => "deny", Answer::Once => "once", Answer::Always => "always" };
+        self.trace.push(format!("prompt: answered {} {} {}", req.app, Self::perm_name(req.perm), word));
+        p.answer_prompt(a);
+        if a == Answer::Always { self.refresh_perms(p, None); self.mark(App::Settings); }
+        for w in &mut self.wins { w.dirty = true; }
+        self.under_dirty = true;
+        Redraw::Full
+    }
+
+    /// While a prompt is up it takes every event; nothing reaches the windows behind it.
+    fn prompt_event(&mut self, ev: Event, p: &mut dyn Provider) -> Redraw {
+        match ev {
+            Event::Pointer { x, y } => { self.cursor = (x.clamp(0, self.w as i32 - 1), y.clamp(0, self.h as i32 - 1)); Redraw::Cursor }
+            Event::Button(down) => {
+                if down == self.button { return Redraw::None; }
+                self.button = down;
+                if !down { return Redraw::None; }
+                let l = sysui::prompt_layout(self.w as f32, self.h as f32);
+                let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
+                if l.deny.contains(x, y) { self.prompt_answer(Answer::Deny, p) }
+                else if l.once.contains(x, y) { self.prompt_answer(Answer::Once, p) }
+                else if l.always.contains(x, y) { self.prompt_answer(Answer::Always, p) }
+                else { Redraw::None }
+            }
+            Event::Key(k) => {
+                let Some((_, f)) = self.prompt.as_mut() else { return Redraw::None };
+                match k {
+                    Key::Escape => return self.prompt_answer(Answer::Deny, p),
+                    Key::Left | Key::Up | Key::BackTab => *f = (*f + 2) % 3,
+                    Key::Right | Key::Down | Key::Tab => *f = (*f + 1) % 3,
+                    Key::Enter | Key::Char(' ') => {
+                        let a = [Answer::Deny, Answer::Once, Answer::Always][*f];
+                        return self.prompt_answer(a, p);
+                    }
+                    _ => return Redraw::None,
+                }
+                Redraw::Full
+            }
+        }
+    }
+
+    fn settings_click(&mut self, lx: f32, ly: f32, r: Rect, p: &mut dyn Provider) {
+        for i in 0..sysui::SETTINGS_PAGES.len() {
+            if sysui::settings_tab(i).contains(lx, ly) {
+                self.settings.page = i;
+                if i == 1 { self.refresh_perms(p, None); }
+                self.trace.push(format!("settings: page {}", sysui::SETTINGS_PAGES[i]));
+                self.mark(App::Settings);
+                return;
+            }
+        }
+        if self.settings.page != 1 { return; }
+        let (w, h) = (r.w, r.h);
+        for slot in 0..sysui::perm_capacity(h) {
+            if sysui::perm_row_rect(w, h, slot).contains(lx, ly) {
+                let i = self.settings.perms.top + slot;
+                if i < self.settings.perms.rows.len() {
+                    self.settings.perms.sel = i;
+                    self.settings.perms.msg.clear();
+                    self.trace.push(format!("settings: permissions of {}", self.settings.perms.rows[i].name));
+                    self.mark(App::Settings);
+                }
+                return;
+            }
+        }
+        let Some(row) = self.settings.perms.rows.get(self.settings.perms.sel).cloned() else { return };
+        if row.locked || row.group != PermGroup::Installed { return; }
+        for (k, perm) in sysui::PERMS.iter().filter(|q| row.declared & q.0 != 0).enumerate() {
+            let result = if sysui::perm_toggle_rect(w, h, k).contains(lx, ly) {
+                let on = row.user & perm.0 == 0;
+                self.trace.push(format!("permission: {} {} {}", row.name, Self::perm_name(perm.0), if on { "on" } else { "off" }));
+                p.set_user_perm(&row.name, perm.0, on)
+            } else if self.admin && sysui::perm_chip_rect(w, h, k).contains(lx, ly) {
+                let cur = if row.deny & perm.0 != 0 { 2 } else if row.allow & perm.0 != 0 { 1 } else { 0 };
+                let next = (cur + 1) % 3;
+                self.trace.push(format!("permission: {} {} everyone {}", row.name, Self::perm_name(perm.0), ["ask", "allow", "block"][next as usize]));
+                p.set_system_perm(&row.name, perm.0, next)
+            } else { continue };
+            self.refresh_perms(p, Some(row.name.clone()));
+            self.settings.perms.msg = match result { Ok(()) => String::new(), Err(e) => e };
+            self.mark(App::Settings);
+            return;
+        }
+    }
+
+    fn settings_key(&mut self, k: Key, p: &mut dyn Provider) -> Redraw {
+        if k == Key::Tab || k == Key::BackTab {
+            self.settings.page = 1 - self.settings.page;
+            if self.settings.page == 1 { self.refresh_perms(p, None); }
+            self.mark(App::Settings);
+            return Redraw::Full;
+        }
+        if self.settings.page != 1 { return Redraw::None; }
+        let h = self.idx(App::Settings).map(|i| self.wins[i].r.h).unwrap_or(560.0);
+        let cap = sysui::perm_capacity(h);
+        let ps = &mut self.settings.perms;
+        let n = ps.rows.len();
+        if n == 0 { return Redraw::None; }
+        ps.sel = match k {
+            Key::Up => ps.sel.saturating_sub(1),
+            Key::Down => (ps.sel + 1).min(n - 1),
+            Key::PageUp => ps.sel.saturating_sub(cap),
+            Key::PageDown => (ps.sel + cap).min(n - 1),
+            Key::Home => 0,
+            Key::End => n - 1,
+            _ => return Redraw::None,
+        };
+        if ps.sel < ps.top { ps.top = ps.sel; }
+        if ps.sel >= ps.top + cap { ps.top = ps.sel + 1 - cap; }
+        ps.msg.clear();
+        self.mark(App::Settings);
+        Redraw::Full
+    }
+
+    fn soft_done(&mut self, result: Result<String, String>, p: &mut dyn Provider) {
+        match result {
+            Ok(m) => { self.trace.push(format!("software: {}", m)); self.soft.msg = m; self.soft.ok = true; }
+            Err(e) => { self.trace.push(format!("software: failed: {}", e)); self.soft.msg = e; self.soft.ok = false; }
+        }
+        self.soft.sel = None;
+        self.soft.file = None;
+        self.soft.rows = p.pkg_rows();
+        self.refresh_perms(p, None);
+        self.mark(App::Software);
+        self.mark(App::Settings);
+        self.under_dirty = true;
+    }
+
+    fn soft_go(&mut self, p: &mut dyn Provider) {
+        let Some(d) = self.soft.detail().cloned() else { return };
+        let file = self.soft.file.as_ref().map(|(path, _)| path.clone());
+        let system = d.tool || (self.admin && self.soft.system) || d.installed.as_ref().is_some_and(|(_, s)| *s);
+        let result = match (&d.installed, d.update) {
+            (Some(_), false) => p.pkg_remove(&d.name),
+            _ => match file { Some(path) => p.pkg_install_file(&path, system), None => p.pkg_install(&d.name, system) },
+        };
+        self.soft_done(result, p);
+    }
+
+    fn soft_click(&mut self, lx: f32, ly: f32, r: Rect, p: &mut dyn Provider) {
+        let (w, h) = (r.w, r.h);
+        if let Some(d) = self.soft.detail().cloned() {
+            if sysui::soft_back(w).contains(lx, ly) || sysui::soft_cancel(w, h).contains(lx, ly) {
+                self.soft.sel = None; self.soft.file = None; self.soft.msg.clear();
+                self.mark(App::Software);
+            } else if sysui::soft_go(w, h).contains(lx, ly) { self.soft_go(p); }
+            else if d.installed.is_some() && !d.tool && sysui::soft_open(h).contains(lx, ly) {
+                let path = format!("{}/{}.app", if d.installed.as_ref().is_some_and(|(_, s)| *s) { String::from("/Applications") } else { format!("{}/Applications", self.home) }, d.title);
+                self.launch_bundle(&path, p);
+            } else if self.admin && !d.tool && (d.installed.is_none() || d.update) {
+                for i in 0..2 {
+                    if sysui::soft_scope(i, h).contains(lx, ly) { self.soft.system = i == 1; self.mark(App::Software); }
+                }
+            }
+            return;
+        }
+        for i in 0..sysui::SOFT_TABS.len() {
+            if sysui::soft_tab(i).contains(lx, ly) { self.soft.tab = i; self.soft.top = 0; self.soft.msg.clear(); self.mark(App::Software); return; }
+        }
+        let names: Vec<String> = self.soft.visible().iter().map(|r| r.name.clone()).collect();
+        for slot in 0..sysui::soft_capacity(h) {
+            if sysui::soft_row_rect(w, slot).contains(lx, ly) {
+                if let Some(n) = names.get(self.soft.top + slot) {
+                    self.trace.push(format!("software: details {}", n));
+                    self.soft.sel = Some(n.clone());
+                    self.soft.msg.clear();
+                    self.mark(App::Software);
+                }
+                return;
+            }
+        }
+    }
+
+    fn soft_key(&mut self, k: Key, p: &mut dyn Provider) -> Redraw {
+        if self.soft.detail().is_some() {
+            match k {
+                Key::Escape => { self.soft.sel = None; self.soft.file = None; }
+                Key::Enter => self.soft_go(p),
+                _ => return Redraw::None,
+            }
+        } else {
+            match k {
+                Key::Tab | Key::BackTab => { self.soft.tab = 1 - self.soft.tab; self.soft.top = 0; }
+                Key::Escape => self.close(App::Software),
+                _ => return Redraw::None,
+            }
+        }
+        self.mark(App::Software);
+        Redraw::Full
+    }
+
+    fn set_shelf_focus(&mut self, slot: Option<usize>) {
+        self.shelf_focus = slot;
+        self.under_dirty = true;
+        if let Some(i) = slot {
+            self.trace.push(format!("keyboard: shelf focus {}", chrome::SHELF_ITEMS[i].label()));
+        } else {
+            self.trace.push(String::from("keyboard: shelf focus cleared"));
+        }
+    }
+
     // Keep ordering independent of focus so a periodic repaint cannot move a target under the pointer.
     fn task_windows(&self) -> Vec<App> {
-        [App::Files, App::Terminal, App::Notes, App::Settings, App::Player].into_iter()
+        [App::Files, App::Terminal, App::Notes, App::Settings, App::Player, App::Software].into_iter()
             .filter(|&app| self.idx(app).is_some()).collect()
     }
 
@@ -1112,6 +1453,7 @@ impl Desktop {
         let start = l.page(s.page, count) * l.capacity;
         match k {
             Key::Tab => self.task_tab(view.next(), p),
+            Key::BackTab => self.task_tab(view.previous(), p),
             Key::Escape if s.confirm.is_some() => { self.tasks.confirm = None; self.tasks.message.clear(); }
             Key::Escape => self.close(App::TaskManager),
             _ if view == TaskView::Performance => return Redraw::None,
@@ -1169,7 +1511,7 @@ impl Desktop {
             win.dirty = false;
             return;
         }
-        let Desktop { wins, fonts, term, files, notes, settings, player, user, admin, home, accent, .. } = self;
+        let Desktop { wins, fonts, term, files, notes, settings, soft, player, user, admin, home, accent, .. } = self;
         let win = &mut wins[i];
         let (bw, bh) = (win.r.w as usize, win.r.h as usize);
         if win.body.as_ref().map(|b| (b.w, b.h)) != Some((bw, bh)) {
@@ -1181,7 +1523,8 @@ impl Desktop {
             App::Terminal => apps::terminal(cv, fonts, term, user, *accent),
             App::Files => apps::files(cv, fonts, files, user, *admin, home, *accent, &pal),
             App::Notes => apps::notes(cv, fonts, notes, user, *accent, &pal),
-            App::Settings => apps::settings(cv, fonts, settings, *accent, &pal),
+            App::Settings => apps::settings(cv, fonts, settings, *admin, *accent, &pal),
+            App::Software => sysui::software(cv, fonts, soft, *admin, *accent, &pal),
             App::Player => apps::player(cv, fonts, player, *accent),
             App::TaskManager => unreachable!("separate compositor pass"),
         }
@@ -1216,6 +1559,9 @@ impl Desktop {
             self.under.shade(&win.shadow, bw + 2 * SH_M, x - SH_M as i32, y - SH_M as i32,
                              (SH_M + r, SH_M + r, SH_M + bw - r, SH_M + bh - r));
             self.under.blit_masked(win.body.as_ref().unwrap(), &win.mask, x, y);
+            if focused && self.keyboard_window && self.shelf_focus.is_none() && !self.find_open {
+                Self::focus_outline(&mut self.under, win.r, WIN_R);
+            }
         }
         let (wf, hf) = (self.w as f32, self.h as f32);
         let running = |it: ShelfItem| -> bool {
@@ -1230,11 +1576,27 @@ impl Desktop {
             }
         };
         chrome::shelf(&mut self.under, &running, self.accent, wf, hf);
+        if let Some(i) = self.shelf_focus {
+            let (_, sy, _, items) = chrome::shelf_layout(wf, hf);
+            let (item, x) = items[i];
+            let side = SHELF_ICON + 8.0;
+            Self::focus_outline(&mut self.under, Rect::new(x - side / 2.0, sy + 29.0 - side / 2.0, side, side), 10.0);
+            let label = item.label();
+            let face = crate::text::Face::Semibold;
+            let width = self.fonts.measure(face, 15.0, label, 0.0) + 20.0;
+            self.under.fill_rrect(x - width / 2.0, sy - 31.0, width, 26.0, 6.0, BLACK, 1.0);
+            self.fonts.draw_centered(&mut self.under, face, 15.0, x, sy - 13.0, label, WHITE, 1.0);
+        }
         let app = self.focused().map(|a| a.name()).unwrap_or("Aurora");
         let info = BarInfo { app, clock: &self.clock, find_open: self.find_open, accent: self.accent, user: &self.user, admin: self.admin };
         chrome::bar(&mut self.under, &mut self.fonts, &info, wf);
         self.under_dirty = false;
         self.backdrop = None;
+    }
+
+    fn focus_outline(cv: &mut Canvas, r: Rect, radius: f32) {
+        cv.stroke_rrect(r.x, r.y, r.w, r.h, radius, 5.0, BLACK, 1.0);
+        cv.stroke_rrect(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0, (radius - 1.0).max(0.0), 2.0, WHITE, 1.0);
     }
 
     /// Full frame into `back` (pointer included).
@@ -1262,6 +1624,8 @@ impl Desktop {
             let v = FindView { query: &self.query, sel: self.sel, hits: &self.hits, user: &self.user, admin: self.admin, accent: self.accent };
             chrome::find_panel(&mut self.back, &mut self.fonts, &v, self.backdrop.as_ref().unwrap(), wf);
         }
+        let pal = self.pal();
+        if let Some((req, focus)) = &self.prompt { sysui::permission_prompt(&mut self.back, &mut self.fonts, req, *focus, self.accent, &pal); }
         if let Some(t) = &self.toast { lock::toast(&mut self.back, &mut self.fonts, t, self.accent); }
         self.saved_at = None;
         self.draw_cursor();

@@ -534,6 +534,34 @@ impl<D: BlockDevice> AuraFs<D> {
         Ok(ids)
     }
 
+    /// Restore a snapshot on an offline image. Preserve the previous live
+    /// namespace in a new snapshot, and leave the source snapshot intact.
+    /// This also restores system files (including historical account state).
+    pub fn snapshot_restore_offline(&mut self, c: &Cred, id: u64) -> Result<u64> {
+        let root = self.snap_root(c, id)?;
+        // Never change namespaces while holding the old namespace's keys.
+        if !self.keys.is_empty() || !self.sealed.is_empty() { return Err(FsError::Denied); }
+        if self.sharing.as_ref().is_some_and(|s| !s.dirty_inodes.is_empty())
+            || !self.pending.is_empty() || !self.bitmap_dirty.is_empty() {
+            return Err(FsError::Denied);
+        }
+        self.edit(|fs| {
+            let mut cat = fs.state().catalog.clone();
+            let preserved = cat.next;
+            let slot = cat.snaps.iter_mut().find(|s| s.id == 0).ok_or(FsError::NoSpace)?;
+            cat.next = preserved.checked_add(1).ok_or(FsError::TooLarge)?;
+            *slot = Snapshot { id: preserved, root: cat.live, retired: false };
+            // The original live reference now belongs to the new snapshot.
+            // The new live reference is additional to the selected snapshot.
+            fs.link(Object::page(root, Kind::Root))?;
+            cat.live = root;
+            fs.put_catalog(cat);
+            fs.load_shared()?;
+            fs.sb.free_inodes = fs.count_free_inodes();
+            Ok(preserved)
+        })
+    }
+
     /// Hide a snapshot atomically. Shared roots are released immediately;
     /// exclusive roots are reclaimed over bounded, resumable transactions.
     pub fn snapshot_delete(&mut self, c: &Cred, id: u64) -> Result<()> {
@@ -849,6 +877,35 @@ mod tests {
     }
 
     #[test]
+    fn restore_preserves_current_data_and_rejects_unsafe_states() {
+        let mut fs = setup(1024, Compression::Lz4);
+        fs.write_file(&ADMIN, "/public/version", b"old", false).unwrap();
+        let original = fs.snapshot_create(&ADMIN).unwrap();
+        fs.write_file(&ADMIN, "/public/version", b"new", false).unwrap();
+        fs.write_file(&ADMIN, "/public/added", b"added", false).unwrap();
+        assert_eq!(fs.snapshot_restore_offline(&ALICE, original), Err(FsError::Denied));
+        assert_eq!(fs.snapshot_restore_offline(&ADMIN, 0), Err(FsError::NotFound));
+        fs.unlock(ALICE.uid, [2; 32]);
+        assert_eq!(fs.snapshot_restore_offline(&ADMIN, original), Err(FsError::Denied));
+        let mut fs = AuraFs::mount(fs.into_device(), 8).unwrap();
+        let preserved = fs.snapshot_restore_offline(&ADMIN, original).unwrap();
+        clean(&mut fs);
+        let mut fs = AuraFs::mount(fs.into_device(), 9).unwrap();
+        assert_eq!(fs.read_file(&ADMIN, "/public/version").unwrap(), b"old");
+        assert!(!fs.exists(&ADMIN, "/public/added"));
+        assert_eq!(fs.snapshot_read_file(&ADMIN, preserved, "/public/added").unwrap(), b"added");
+        assert_eq!(fs.snapshot_read_file(&ADMIN, original, "/public/version").unwrap(), b"old");
+        fs.snapshot_delete(&ADMIN, original).unwrap();
+        fs.snapshot_collect(&ADMIN, 100).unwrap();
+        clean(&mut fs);
+        while fs.snapshot_create(&ADMIN).is_ok() {}
+        let before = fs.snapshots(&ADMIN).unwrap();
+        assert_eq!(fs.snapshot_restore_offline(&ADMIN, preserved), Err(FsError::NoSpace));
+        assert_eq!(fs.snapshots(&ADMIN).unwrap(), before);
+        clean(&mut fs);
+    }
+
+    #[test]
     fn clone_does_not_read_source_map_or_any_fragment() {
         let mut fs = setup(32_768, Compression::None);
         fs.edit(|fs| {
@@ -1001,6 +1058,20 @@ mod tests {
             if has_clone { assert_eq!(f.read_file(&ADMIN, "/public/clone").unwrap(), vec![2; BLOCK * 2]); }
         });
         assert_eq!(results, BTreeSet::from([false, true]));
+        let mut fs = AuraFs::mount(base.clone(), 12).unwrap();
+        fs.write_file(&ADMIN, "/public/src", b"after", false).unwrap();
+        let mut outcomes = BTreeSet::new();
+        cut(&fs.into_device(), |f| { assert_eq!(f.snapshot_restore_offline(&ADMIN, id), Ok(id + 1)); }, |f| {
+            let restored = f.read_file(&ADMIN, "/public/src").unwrap() != b"after";
+            outcomes.insert(restored);
+            if restored {
+                assert_eq!(f.read_file(&ADMIN, "/public/src").unwrap(), vec![2; BLOCK * 2]);
+                assert_eq!(f.snapshot_read_file(&ADMIN, id + 1, "/public/src").unwrap(), b"after");
+            } else {
+                assert_eq!(f.snapshots(&ADMIN).unwrap(), vec![id]);
+            }
+        });
+        assert_eq!(outcomes, BTreeSet::from([false, true]));
         let mut fs = AuraFs::mount(base, 12).unwrap();
         fs.remove(&ADMIN, "/public/src").unwrap();
         fs.snapshot_delete(&ADMIN, id).unwrap();

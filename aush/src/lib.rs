@@ -8,6 +8,7 @@
 #![no_std]
 extern crate alloc;
 
+pub mod apps;
 pub mod calls;
 pub mod data;
 pub mod seed;
@@ -50,6 +51,8 @@ pub trait Host {
     /// Starts a user-mode program image; returns its pid.
     fn spawn(&mut self, _name: &str, _image: &[u8], _uid: u32, _user: &str) -> Result<u32, String> { Err(String::from("this host cannot run programs")) }
     fn tasks(&self) -> Vec<String> { Vec::new() }
+    /// Supervised system services and their state, for `services`.
+    fn services(&self) -> Vec<String> { Vec::new() }
     /// Ends `pid` if `uid` owns it (or `admin`).
     fn end(&mut self, _pid: u32, _uid: u32, _admin: bool) -> Result<String, String> { Err(String::from("no such process")) }
     /// Ed25519 public key that signs the programs in /bin (build key).
@@ -62,8 +65,8 @@ pub trait Host {
 pub const PIN_TRIES: u32 = 5;
 pub const PIN_HOLD_MS: u64 = 30_000;
 
-pub const SEARCH_ROOTS: [&str; 6] = ["/home", "/root", "/public", "/tmp", "/apps", "/media"];
-pub const APPS: [&str; 6] = ["Files", "Terminal", "Find", "Settings", "Notes", "Task Manager"];
+pub const SEARCH_ROOTS: [&str; 8] = ["/home", "/root", "/public", "/tmp", "/System/Applications", "/Applications", "/opt/aura", "/media"];
+pub const APPS: [&str; 7] = ["Files", "Terminal", "Find", "Settings", "Notes", "Task Manager", "Software"];
 
 pub struct Session<D: BlockDevice, H: Host> {
     /// One tree: the AuraFS root plus every disk under /media.
@@ -317,15 +320,16 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 Sphere::Public => Visibility::Public,
                 Sphere::System => Visibility::System,
             };
+            // Anything inside a bundle is part of the app, not a file of its own.
+            if path.contains(".app/") { continue; }
             let (name, kind) = match kind {
+                NodeKind::Dir if name.ends_with(".app") => (name.trim_end_matches(".app").to_string(), Kind::App),
                 NodeKind::Dir => (name, Kind::Folder),
                 NodeKind::App => (name.trim_end_matches(".app").to_string(), Kind::App),
                 _ => (name, Kind::Document),
             };
             idx.add(&name, &path, kind, vis);
         }
-        // A compiled-in app stays discoverable on already formatted disks.
-        idx.add("Task Manager", "/apps/Task Manager.app", Kind::App, Visibility::System);
         for s in ["Display", "Keyboard", "Users & Privacy", "Network", "Reports & Diagnostics"] {
             idx.add(s, &format!("settings://{}", s), Kind::Setting, Visibility::System);
         }
@@ -435,6 +439,13 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let c = self.cred();
         let out = &mut r.lines;
         macro_rules! fs_try { ($e:expr) => { match $e { Ok(v) => v, Err(e) => { out.push(err(name, e.as_str())); return; } } }; }
+        // System Integrity: the built-in apps folder is sealed, whoever asks, admin included.
+        for p in a.iter().take(apppkg::mutated_paths(id)) {
+            if apppkg::system_integrity(&self.abs(p)) {
+                out.push(err(name, "/System is sealed by System Integrity; nothing can change it while the system runs"));
+                return;
+            }
+        }
         match id {
             CALLS_ => {
                 if let Some(w) = a.first() {
@@ -883,7 +894,13 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 }
                 let p = self.abs(&t);
                 match self.fs.stat(&c, &p) {
+                    Ok(st) if st.kind == NodeKind::Dir && p.ends_with(".app") => {
+                        let n = p.rsplit('/').next().unwrap_or("").trim_end_matches(".app").to_string();
+                        if APPS.iter().any(|x| *x == n) || apps::BUILT_IN.contains(&n.as_str()) { r.effects.push(Effect::OpenApp(n)); }
+                        else { self.dispatch(RUN, "run", &[&n], r); }
+                    }
                     Ok(st) if st.kind == NodeKind::Dir => r.effects.push(Effect::OpenFolder(p)),
+                    Ok(_) if p.ends_with(".aap") => r.effects.push(Effect::OpenFile(p)),
                     Ok(st) if st.kind == NodeKind::App => {
                         let n = p.rsplit('/').next().unwrap_or("").trim_end_matches(".app").to_string();
                         r.effects.push(Effect::OpenApp(n));
@@ -902,13 +919,33 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 }
             }
             WINS => r.effects.push(Effect::Windows),
+            INSTALL | UNINSTALL | PERMIT | REVOKE | POLICY_ if a.len() < match id { PERMIT | REVOKE => 2, POLICY_ => 3, _ => 1 } => { self.need(a, match id { PERMIT | REVOKE => 2, POLICY_ => 3, _ => 1 }, name, r); }
+            PKG => self.pkg_call(name, a, r),
+            POLICY_ => self.app_policy_call(name, a, r),
+            INSTALL => self.app_install(name, a, r),
+            PERMIT | REVOKE => self.app_permit(id, name, a, r),
+            UNINSTALL => self.app_uninstall(name, a, r),
+            APPS_ => self.app_list(r),
+            SERVICES => self.services_report(r),
             RUN => {
                 if !self.need(a, 1, name, r) { return; }
                 let out = &mut r.lines;
-                let path = if a[0].contains('/') { self.abs(a[0]) } else { format!("/bin/{}", a[0]) };
+                // An installed app runs from its bundle; anything else from /bin or a path.
+                let bundle = self.find_bundle(a[0]);
+                let path = match &bundle {
+                    Some(b) => format!("{}/Contents/package", b.path),
+                    None if a[0].contains('/') => self.abs(a[0]),
+                    None => format!("/bin/{}", a[0]),
+                };
                 // Read with the caller's credentials: you can only run what you may read.
                 let image = match self.fs.read_file(&c, &path) { Ok(v) => v, Err(e) => { out.push(err(name, e.as_str())); return; } };
-                let prog = path.rsplit('/').next().unwrap_or("?").to_string();
+                let mut prog = path.rsplit('/').next().unwrap_or("?").to_string();
+                if apppkg::is_package(&image) {
+                    // Packages run only from their bundle, where install checked them (and the kernel checks again).
+                    let Some(b) = bundle else { out.push(err(name, "app packages must be installed first: install <file>")); return; };
+                    prog = b.m.name.clone();
+                    self.ensure_app_data(&prog);
+                }
                 match self.host.spawn(&prog, &image, self.me.uid, &self.me.name) {
                     Ok(pid) => out.push(format!("{}started {} as pid {} ({} bytes, user mode, private address space)", style::OK, prog, pid, image.len())),
                     Err(e) => {
@@ -1031,6 +1068,18 @@ pub fn fmt_uptime(ms: u64) -> String {
 
 impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
     fn private_command(&self, line: &str) -> Option<&'static str> { private_command(line) }
+    fn perm_rows(&mut self) -> Vec<aurora_gfx::provider::PermRow> { self.permission_rows() }
+    fn set_user_perm(&mut self, app: &str, perm: u16, on: bool) -> Result<(), String> { self.set_user_permission(app, perm, on) }
+    fn set_system_perm(&mut self, app: &str, perm: u16, state: u8) -> Result<(), String> { self.set_system_permission(app, perm, state) }
+    fn pkg_rows(&mut self) -> Vec<aurora_gfx::provider::PkgRow> { self.software_rows() }
+    fn pkg_install(&mut self, name: &str, system: bool) -> Result<String, String> { self.install_from_catalog(name, system) }
+    fn pkg_install_file(&mut self, path: &str, system: bool) -> Result<String, String> {
+        let p = self.abs(path);
+        let file = self.fs.read_file(&self.cred(), &p).map_err(|e| e.as_str().to_string())?;
+        self.install_package(&file, system, &p).map(|(m, _)| format!("installed {} {}", m.name, m.version_text()))
+    }
+    fn pkg_remove(&mut self, name: &str) -> Result<String, String> { self.remove_app(name) }
+    fn package_at(&mut self, path: &str) -> Result<aurora_gfx::provider::PkgRow, String> { self.package_info(path) }
     fn user_name(&self) -> String { self.me.name.clone() }
     fn is_admin(&self) -> bool { self.me.admin }
     fn home(&self) -> String { self.me.home.clone() }

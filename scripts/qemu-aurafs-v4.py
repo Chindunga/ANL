@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Boot a prebuilt normal installer with a throwaway AuraFS v4 root."""
 import argparse
+import hashlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -64,6 +65,34 @@ with tempfile.TemporaryDirectory(prefix="aurora-v4-") as tmp:
     assert output.read_bytes() == before
     assert b"welcome-clone" not in fs("snapshot-ls", root, "1", "/public")
     fs("check", root)
+    original_digest = hashlib.sha256(root.read_bytes()).digest()
+    restored = work / "restored.img"
+    restore_ack = "--include-historical-accounts"
+    def refused(*args):
+        return subprocess.run([*tool, *args], cwd=repo, capture_output=True).returncode != 0
+    assert refused("snapshot-restore", root, restored, "1") and not restored.exists()
+    fs("snapshot-restore", root, restored, "1", restore_ack)
+    assert fs("cat", restored, "/var/log/boot.log") == before_boot_log
+    assert fs("snapshots", restored).splitlines() == [b"1", b"2"]
+    assert b"welcome-clone" not in fs("ls", restored, "/public")
+    preserved = work / "preserved.txt"
+    fs("snapshot-get", restored, "2", clone, preserved)
+    assert preserved.read_bytes() == before
+    assert refused("snapshot-restore", root, root, "1", restore_ack)
+    key, backup, reopened = (work / x for x in ("backup.key", "backup.aab", "reopened.img"))
+    fs("backup-keygen", key)
+    assert key.stat().st_mode & 0o777 == 0o600
+    fs("backup-seal", root, backup, key)
+    fs("backup-open", backup, reopened, key)
+    assert fs("cat", reopened, clone) == before
+    assert fs("cat", reopened, "/var/log/boot.log") == boot_log
+    tampered = work / "tampered.aab"
+    invalid = bytearray(backup.read_bytes())
+    invalid[-1] ^= 1
+    tampered.write_bytes(invalid)
+    refused_output = work / "should-not-exist.img"
+    assert refused("backup-open", tampered, refused_output, key) and not refused_output.exists()
+    assert hashlib.sha256(root.read_bytes()).digest() == original_digest
     retired, reclaimed = work / "retired.img", work / "reclaimed.img"
     fs("snapshot-delete", root, retired, "1")
     fs("snapshot-gc", retired, reclaimed, "1000")
@@ -71,3 +100,4 @@ with tempfile.TemporaryDirectory(prefix="aurora-v4-") as tmp:
     assert fs("cat", reclaimed, clone) == before
     fs("check", reclaimed)
     print("AuraFS v4 QEMU root mount, live write, snapshot and reflink preservation passed")
+    print("AuraFS v4 offline snapshot restore and authenticated image backup passed")

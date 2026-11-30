@@ -60,7 +60,10 @@ for n in hub ehci uhci; do
 done
 # USBSET=full (default): xHCI with keyboard, mouse, stick and a hub; EHCI and UHCI with storage.
 # USBSET=legacy: no xHCI; the keyboard sits behind a hub on UHCI and the mouse on EHCI.
-if [[ "${USBSET:-full}" == "legacy" ]]; then
+# USBSET=ps2: omit USB devices to exercise the emulated i8042 input path.
+if [[ "${USBSET:-full}" == "ps2" ]]; then
+  USB_ARGS=()
+elif [[ "${USBSET:-full}" == "legacy" ]]; then
   USB_ARGS=(-device piix3-usb-uhci,id=uhci -device usb-hub,bus=uhci.0,port=1 -device usb-kbd,bus=uhci.0,port=1.1
             -device usb-ehci,id=ehci -device usb-mouse,bus=ehci.0)
 else

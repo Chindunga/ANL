@@ -7,12 +7,40 @@ of a physical boot or as approval to tag a stable 1.0 release.
 | --- | --- |
 | Kernel and storage input validation | Physical block wrappers reject out-of-range requests and short or misaligned buffers. AuraFS validates volume layout and journal destinations before replay. Ethernet rejects erroneous, oversized, or incomplete receive frames. These changes do not constitute an independent audit. |
 | Account provisioning | [One-time enrollment and setup-code reset](ENROLLMENT.md) passed host and QEMU regression checks. The public password is retired; previously changed passwords are preserved. Enrolled-account recovery, secure migration of old keys, and physical validation remain open. |
-| Boot and updates | The A/B selector requires Secure Boot and a provisioned TPM 2.0 NV counter. It verifies the signed EFI payload and refuses generations below the TPM floor even if UEFI variables are replayed. Physical provisioning and boot, production keys and revocation, unattended health confirmation, and an on-device slot writer remain open. See [Boot and recovery](BOOT-RECOVERY.md). |
-| Kernel and DMA isolation | Started. Boot validates 4 KiB PE image permissions with supervisor write protection; the second CPU checks its own NX and write protection at entry. The AP and S3 trampoline pages are explicit exceptions. User program aliases, native DMA containment, and moving Player's decoder out of ring 0 remain open. |
-| Power loss and data protection | AuraFS v2/v3 writes and flushes replacement extents before journaling metadata. New v3 volumes have an immutable recovery superblock and optional LZ4/Zstd compression. Physical power-loss durability, whole-volume protection, enrolled-admin recovery, and old-key migration remain open. |
-| Advanced storage | Opt-in [AuraFS v4](AURAFS.md) supports read-only snapshots and whole-file reflinks with a journaled extent reference-count B+ tree. The preview gate checks v4 on a QEMU root disk. No in-place migration, encrypted reflinks, or physical crash-consistency evidence. Zoned hot/cold placement is not enabled: the driver and the journal require conventional random writes. |
+| Boot and updates | Preview A/B selector requires Secure Boot and a provisioned TPM 2.0 NV counter. It verifies signed EFI bytes and prevents rollback below the counter even if UEFI variables are replayed. Verified in QEMU/OVMF with `swtpm`. Physical provisioning and boot, production keys and revocation, unattended health confirmation, and an on-device slot writer remain open. See [Boot and recovery](BOOT-RECOVERY.md). |
+| Kernel and DMA isolation | Boot validates 4 KiB PE image permissions with supervisor write protection; the second CPU checks its own NX and write protection at entry. The ELF loader enforces user virtual W^X and limits program pages and page tables. Console and service syscalls validate complete user buffers before dispatch. The AP and S3 trampoline pages are explicit exceptions. Supervisor aliases of user code, native DMA containment, and moving Player's decoder out of ring 0 remain open. |
+| Power loss and data protection | AuraFS v2/v3 writes and flushes replacement extents before journaling metadata. New v3 volumes have an immutable recovery superblock and optional LZ4/Zstd compression. Offline tools support checked v4 snapshot restore and authenticated encrypted image backups. Physical power-loss durability, live volume encryption, enrolled-admin recovery, and old-key migration remain open. |
+| Advanced storage | Opt-in [AuraFS v4](AURAFS.md) supports read-only snapshots and whole-file reflinks with a journaled extent reference-count B+ tree. The preview gate checks v4 on a QEMU root disk and the offline tools on the resulting image. No in-place migration, encrypted reflinks, or physical crash-consistency evidence. Zoned hot/cold placement is not enabled: the driver and the journal require conventional random writes. |
+| Desktop accessibility | Shelf navigation and window switching, maximizing, restoring and closing are keyboard-accessible. Screen-reader semantics, magnification, and keyboard coverage for every control remain open. |
+| App compatibility | [Native console ABI 1.0](NATIVE-CONSOLE-ABI.md) adds version discovery without renumbering existing syscalls. Retained signed binaries across releases, a third-party signing workflow, a graphical app SDK, and foreign app compatibility remain open. |
+| App bundles, package manager and permissions | [Apps are `.app` folders](APP-PACKAGES.md) in `/Applications`, `~/Applications`, sealed `/System/Applications` and `/opt/aura`, with data in `~/Library`. A package manager (`pkg`, Software app) resolves dependencies from signed catalogs. Permissions are per app, per user, with admin system policy, managed in Settings, Permissions, and asked for in a graphical dialog. /System is sealed at the call layer for everyone including the admin. Only the build key signs packages; syscalls other than `call` are not filtered; no sandbox beyond address spaces; emulation only. |
 | Supported 1.0 scope | Defined below as a candidate only. The preview suite is a regression gate, not release approval or evidence for unsupported configurations. |
 | Physical hardware and independent verification | Open. Boot independent x86-64 UEFI systems and capture firmware, CPU, storage, USB and display evidence. GPU busy counters need a verified hardware provider. Obtain independent security review. |
+
+## App packages and permissions milestone
+
+Host tests cover manifest limits, signature binding, tampering, downgrade
+refusal, per-user grants, the call policy, the shell restart window and the
+install workflow. A QEMU boot installed the signed sample package as admin,
+refused installation by a normal user, and refused to run an uninstalled
+package. The app made six calls under four grant states; the kernel allowed or
+refused each as expected, kept bob's grants separate from alice's, applied a
+revoke at the app's next call, and refused writes to `/etc` even with file-write
+permission. This is an emulated, targeted run. It is not a full release-gate
+run, a sandbox escape review, or physical hardware evidence.
+
+## Keyboard accessibility and native console ABI milestone
+
+The focused regression passed 123 host workspace tests and three standalone
+console ABI tests. In separate QEMU boots, emulated USB HID and PS/2 keyboards
+both navigated the shelf, opened Find and Settings, cycled forward through
+three windows, switched backward, and maximized, restored, and closed a window.
+Guest framebuffer captures confirmed that the shelf outline appeared on
+focus and disappeared after Escape. Desktop shortcuts had no effect before
+sign-in. On both boots, the signed `hello` program ran in ring 3, reported ABI
+1.0, and exited cleanly; signed `ticker` used existing calls without a version
+query. This was a targeted test, not a full release-gate run, physical keyboard
+validation, or a cross-release binary compatibility test.
 
 ## TPM-backed A/B rollback milestone
 
@@ -49,6 +77,28 @@ network access.
   creates v3 volumes. In-place migration, encrypted reflinks, snapshot
   restore, and physical boot and power-loss durability are not verified or
   delivered by this gate.
+
+## Kernel and data protection milestone
+
+The full preview gate passed on 2026-11-30: 123 workspace tests (28
+AuraFS), two PE loader tests, and the QEMU security, enrollment/reset,
+and OVMF Secure Boot checks. The boot smoke checked user virtual W^X and
+complete user-buffer validation. AuraFS host tests checked interrupted
+snapshot restore and both possible committed states. The offline tools
+restored a snapshot from the QEMU-written v4 image, preserved its
+pre-restore state, and authenticated a backup before reopening it.
+Tampered input was refused without emitting plaintext. The source image
+remained unchanged. This run does not establish physical durability.
+
+## Remaining kernel and data protection work
+
+| Area | Preview capability and remaining gap |
+| --- | --- |
+| Trusted boot and recovery | The A/B selector uses a TPM NV generation floor; only a software TPM has been verified. TPM measurements and sealing, production key rotation and revocation, a verified independent recovery environment, and an on-device update writer remain open. |
+| Memory isolation | User virtual W^X is not physical-alias W^X. Supervisor direct-map aliases and the AP/S3 trampoline lifecycle still need work. The boot smoke is not a syscall concurrency or scheduler stress test. |
+| DMA and drivers | Do not enable native USB4 tunnels or Intel media submission without installed and validated hardware DMA domains. Safe reset, invalidation, revocation, and live rebinding need a complete device lifecycle, not just signed packages. |
+| Storage and keys | The offline envelope is not live volume protection; snapshot restore includes historical credentials. Full-volume encryption, old-key rotation, full filesystem repair, and power-cut validation remain open. Foreign format write/repair coverage was not expanded. |
+| Resource pressure | Per-program image/stack and page-table limits are not per-account or per-service quotas. Fair-share scheduling, system-wide reclaim and OOM policy, mixed-load stress, and a verified GPU busy provider remain open. |
 
 ## Copy-on-write and signed update milestone
 
@@ -102,6 +152,13 @@ Verified at [private GitHub commit `b3f3a4a`](https://github.com/storm-trooper21
 
 ## Reproduce the regression checks
 
+For the A/B rollback gate, also run `AURORA_GATE_DISPOSABLE=1 bash scripts/test-ab.sh`
+with `swtpm` in an isolated disposable checkout. The QEMU test boots a
+trial without moving the floor, advances it only on manual confirmation,
+recovers generation 2 from replayed generation-1 firmware variables, and
+refuses to boot when only generation 1 remains. It also checks missing or
+unprovisioned TPM refusal and altered payload rejection.
+
 ### Candidate scope and gate
 
 Target a narrow x86-64 UEFI release: one AuraFS system volume on a documented
@@ -134,6 +191,8 @@ rollback/restore cycle, documented hardware coverage, and an independent review.
 ```sh
 cargo test --locked --offline
 TEST_SERIAL=1 bash scripts/build-media.sh
+ONLY=accessibility RUN_BUILD=0 bash scripts/qemu-test.sh
+ONLY=app-permissions RUN_BUILD=0 bash scripts/qemu-test.sh
 ONLY=task-manager RUN_BUILD=0 BOOT=media bash scripts/qemu-test.sh
 PERFORMANCE_LIVE=1 bash scripts/build-media.sh
 ONLY=performance-live RUN_BUILD=0 bash scripts/qemu-test.sh

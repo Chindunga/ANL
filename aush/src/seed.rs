@@ -71,6 +71,27 @@ pub fn populate_fixture<D: BlockDevice>(fs: &mut AuraFs<D>) -> Result<()> {
     Ok(())
 }
 
+/// The app folders (idempotent, so disks formatted by older builds gain them at boot):
+/// `/System/Applications` holds sealed built-in bundles, `/Applications` and `/opt/aura`
+/// the installed ones, `/System/Library/Packages` the catalog shipped with the system.
+pub fn ensure_layout<D: BlockDevice>(fs: &mut AuraFs<D>) -> Result<()> {
+    let k = aurafs::Cred::KERNEL;
+    for p in ["/System", "/System/Applications", "/System/Library", "/System/Library/Packages", "/Library", "/Library/Packages",
+              "/Applications", "/opt", "/opt/aura"] {
+        if fs.stat(&k, p).is_err() { fs.provision_dir(p, 0, Sphere::System)?; }
+    }
+    for app in crate::apps::BUILT_IN {
+        let mut b = String::from("/System/Applications/"); b.push_str(app); b.push_str(".app");
+        for d in [b.clone(), b.clone() + "/Contents"] { if fs.stat(&k, &d).is_err() { fs.provision_dir(&d, 0, Sphere::System)?; } }
+        let m = b + "/Contents/manifest";
+        if fs.stat(&k, &m).is_err() {
+            let mut body = String::from("name="); body.push_str(app); body.push_str("\nkind=builtin\n");
+            fs.provision_file(&m, 0, Sphere::System, NodeKind::File, body.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
 fn populate_with<D: BlockDevice>(fs: &mut AuraFs<D>, fixtures: bool) -> Result<()> {
     use NodeKind::*;
     use Sphere::*;
@@ -79,7 +100,7 @@ fn populate_with<D: BlockDevice>(fs: &mut AuraFs<D>, fixtures: bool) -> Result<(
     for (p, o, s) in [
         ("/bin", 0, System), ("/boot", 0, System), ("/dev", 0, System), ("/etc", 0, System), ("/etc/aura", 0, System),
         ("/usr", 0, System), ("/usr/share", 0, System), ("/var", 0, System), ("/var/log", 0, System),
-        ("/apps", 0, System), ("/home", 0, System), ("/root", 0, Private), ("/tmp", 0, Public),
+        ("/home", 0, System), ("/root", 0, Private), ("/tmp", 0, Public),
         ("/public", 0, Public), ("/public/Reports", 0, Public), ("/public/Team", 0, Public),
         ("/home/alice", A, Private), ("/home/alice/Documents", A, Private), ("/home/alice/Downloads", A, Private),
         ("/home/alice/Pictures", A, Private), ("/home/alice/Projects", A, Private), ("/home/alice/Projects/aurora-os", A, Private),
@@ -108,11 +129,7 @@ fn populate_with<D: BlockDevice>(fs: &mut AuraFs<D>, fixtures: bool) -> Result<(
     for (p, o, s, body) in files {
         if fixtures || (*o == 0 && *s != Private) { fs.provision_file(p, *o, *s, File, body.as_bytes())?; }
     }
-    for app in ["Files", "Terminal", "Find", "Settings", "Notes"] {
-        let mut p = String::from("/apps/"); p.push_str(app); p.push_str(".app");
-        let mut body = String::from("name="); body.push_str(app); body.push_str("\nkind=builtin\n");
-        fs.provision_file(&p, 0, System, App, body.as_bytes())?;
-    }
+    ensure_layout(fs)?;
     fs.provision_file("/var/log/boot.log", 0, System, File, b"")?;
     fs.commit()
 }

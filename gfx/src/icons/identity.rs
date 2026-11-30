@@ -3,13 +3,13 @@ use super::{folder, magnifier, people, sliders};
 use crate::canvas::{mix, sd_rrect, Canvas, Color};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AppIcon { Files, Terminal, Find, Settings, Notes, Player, Public, Program, TaskManager }
+pub enum AppIcon { Files, Terminal, Find, Settings, Notes, Player, Public, Program, TaskManager, Software }
 
 impl AppIcon {
     pub fn builtin(name: &str) -> Option<Self> {
         [(Self::Files, "Files"), (Self::Terminal, "Terminal"), (Self::Find, "Find"),
          (Self::Settings, "Settings"), (Self::Notes, "Notes"), (Self::Player, "Player"),
-         (Self::Public, "Public"), (Self::TaskManager, "Task Manager")]
+         (Self::Public, "Public"), (Self::TaskManager, "Task Manager"), (Self::Software, "Software")]
             .into_iter().find_map(|(icon, label)| name.eq_ignore_ascii_case(label).then_some(icon))
     }
 
@@ -39,6 +39,7 @@ pub fn app(cv: &mut Canvas, which: AppIcon, cx: f32, cy: f32, d: f32) {
         AppIcon::Public => (0xA6ECA9, 0x2F7F61),
         AppIcon::Program => (0x91BEFB, 0x435DA7),
         AppIcon::TaskManager => (0x9399FF, 0x5041A4),
+        AppIcon::Software => (0x86EFAC, 0x0F766E),
     };
     tile(cv, cx, cy, d, top, bot);
     let s = d * 0.58;
@@ -67,6 +68,14 @@ pub fn app(cv: &mut Canvas, which: AppIcon, cx: f32, cy: f32, d: f32) {
         }
         AppIcon::Public => people(cv, cx, cy, s, c),
         AppIcon::Program => mark(cv, FileIcon::Program, cx, cy, s, c),
+        AppIcon::Software => {
+            // An open box with an arrow dropping in.
+            cv.fill_rrect(cx - s * 0.5, cy - s * 0.02, s * 1.0, s * 0.5, s * 0.12, c, 1.0);
+            cv.fill_rect((cx - s * 0.14) as i32, (cy + s * 0.12) as i32, (s * 0.28).max(1.0) as i32, (s * 0.07).max(1.0) as i32, 0x0F766E, 0.55);
+            cv.line(cx, cy - s * 0.52, cx, cy - s * 0.04, (0.12 * s).max(0.9), c, 1.0);
+            cv.line(cx - s * 0.2, cy - s * 0.22, cx, cy - s * 0.02, (0.12 * s).max(0.9), c, 1.0);
+            cv.line(cx + s * 0.2, cy - s * 0.22, cx, cy - s * 0.02, (0.12 * s).max(0.9), c, 1.0);
+        }
         AppIcon::TaskManager => {
             for (x0, y0, x1, y1) in [(-0.46, 0.07, -0.23, 0.07), (-0.23, 0.07, -0.09, -0.31),
                 (-0.09, -0.31, 0.12, 0.34), (0.12, 0.34, 0.26, -0.04), (0.26, -0.04, 0.46, -0.04)] {

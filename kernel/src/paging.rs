@@ -24,6 +24,9 @@ fn NX() -> u64 { NXBIT.load(Ordering::Relaxed) }
 const ADDR: u64 = 0x000F_FFFF_FFFF_F000 & !(1 << 63);
 pub const USER_SLOT: usize = 128;
 pub const USER_BASE: u64 = (USER_SLOT as u64) << 39;
+const USER_END: u64 = USER_BASE + (1 << 39);
+const MAX_PROGRAM_PAGES: usize = 512;
+const MAX_PROGRAM_TABLES: usize = 64;
 
 static KPML4: AtomicU64 = AtomicU64::new(0);
 static RAM: spin::Mutex<Vec<(u64, u64)>> = spin::Mutex::new(Vec::new());
@@ -31,8 +34,13 @@ pub static TABLE_PAGES: AtomicU64 = AtomicU64::new(0);
 
 /// A zeroed 4 KiB frame. The heap is identity mapped, so virt == phys.
 pub fn frame() -> u64 {
+    try_frame().expect("kernel page-table allocation")
+}
+fn try_frame() -> Option<u64> {
+    let address = unsafe { alloc_zeroed(Layout::from_size_align(4096, 4096).unwrap()) as u64 };
+    if address == 0 { return None; }
     TABLE_PAGES.fetch_add(1, Ordering::Relaxed);
-    unsafe { alloc_zeroed(Layout::from_size_align(4096, 4096).unwrap()) as u64 }
+    Some(address)
 }
 pub fn free_frame(f: u64) {
     unsafe { alloc::alloc::dealloc(f as *mut u8, Layout::from_size_align(4096, 4096).unwrap()) }
@@ -127,34 +135,47 @@ pub fn map_mmio(phys: u64, len: u64) {
 pub struct Space { pub root: u64, pages: Vec<u64>, tables: Vec<u64>, dma: Vec<(u64, usize)>, pub dma_bytes: usize }
 
 impl Space {
-    pub fn new() -> Space {
-        let root = frame();
+    pub fn new() -> Option<Space> {
+        let root = try_frame()?;
         let k = table(kernel_root());
         let r = table(root);
         for i in 0..512 { if i != USER_SLOT { r[i] = k[i] & !US; } }
-        Space { root, pages: Vec::new(), tables: Vec::new(), dma: Vec::new(), dma_bytes: 0 }
+        Some(Space { root, pages: Vec::new(), tables: Vec::new(), dma: Vec::new(), dma_bytes: 0 })
     }
     /// Maps a fresh zeroed user page at `va`, returning its kernel-visible
     /// address. Pages are no-execute unless `exec`; a page shared by two
     /// segments gets the union of their permissions.
-    pub fn map_user(&mut self, va: u64, writable: bool, exec: bool) -> u64 {
+    pub fn map_user(&mut self, va: u64, writable: bool, exec: bool) -> Result<(), &'static str> {
+        if !(USER_BASE..USER_END).contains(&va) || va & 0xFFF != 0 { return Err("invalid program page"); }
+        if writable && exec { return Err("writable executable program page"); }
         let r = table(self.root);
         let mut t = r;
         for shift in [39u64, 30, 21] {
             let i = ((va >> shift) & 511) as usize;
-            if t[i] & P == 0 { let f = frame(); self.tables.push(f); t[i] = f | P | RW | US; }
+            if t[i] & P == 0 {
+                if self.tables.len() >= MAX_PROGRAM_TABLES { return Err("program page-table quota exceeded"); }
+                self.tables.try_reserve(1).map_err(|_| "program table allocation failed")?;
+                let f = try_frame().ok_or("program table allocation failed")?;
+                self.tables.push(f);
+                t[i] = f | P | RW | US;
+            }
             t = table(t[i]);
         }
         let i = ((va >> 12) & 511) as usize;
         if t[i] & P != 0 {
+            if (writable || t[i] & RW != 0) && (exec || t[i] & NX() == 0) {
+                return Err("overlapping segments would create a writable executable page");
+            }
             if writable { t[i] |= RW; }
             if exec { t[i] &= !NX(); }
-            return t[i] & ADDR;
+            return Ok(());
         }
-        let f = frame();
+        if self.pages.len() >= MAX_PROGRAM_PAGES { return Err("program memory quota exceeded"); }
+        self.pages.try_reserve(1).map_err(|_| "program memory allocation failed")?;
+        let f = try_frame().ok_or("program memory allocation failed")?;
         self.pages.push(f);
         t[i] = f | P | US | if writable { RW } else { 0 } | if exec { 0 } else { NX() };
-        f
+        Ok(())
     }
     fn leaf(&mut self, va: u64) -> &'static mut u64 {
         let mut t = table(self.root);
@@ -196,6 +217,7 @@ impl Space {
     }
     /// Kernel address of a mapped, user-writable byte.
     pub fn translate_w(&self, va: u64) -> Option<u64> {
+        if !(USER_BASE..USER_END).contains(&va) { return None; }
         let mut t = table(self.root);
         for shift in [39u64, 30, 21, 12] {
             let e = t[((va >> shift) & 511) as usize];
@@ -207,6 +229,7 @@ impl Space {
     }
     /// Kernel address of a mapped user byte, if mapped and user-accessible.
     pub fn translate(&self, va: u64) -> Option<u64> {
+        if !(USER_BASE..USER_END).contains(&va) { return None; }
         let mut t = table(self.root);
         for shift in [39u64, 30, 21, 12] {
             let e = t[((va >> shift) & 511) as usize];
@@ -215,6 +238,14 @@ impl Space {
             t = table(e);
         }
         None
+    }
+    pub fn user_buffer(&self, ptr: u64, len: u64, write: bool) -> bool {
+        if len == 0 { return true; }
+        let Some(last) = ptr.checked_add(len - 1) else { return false; };
+        if ptr < USER_BASE || last >= USER_END { return false; }
+        let translate = |p| if write { self.translate_w(p) } else { self.translate(p) };
+        if translate(ptr).is_none() { return false; }
+        ((ptr & !0xFFF) + 4096..=last).step_by(4096).all(|page| translate(page).is_some())
     }
     pub fn pages(&self) -> usize { self.pages.len() }
 }
@@ -225,4 +256,24 @@ impl Drop for Space {
         for (p, size) in self.dma.drain(..) { unsafe { alloc::alloc::dealloc(p as *mut u8, Layout::from_size_align(size, 4096).unwrap()) } }
         free_frame(self.root);
     }
+}
+
+/// Verify the live paging policy in a disposable address space before
+/// admitting a user program. The test space is never activated.
+pub fn user_policy_self_check() -> bool {
+    let Some(mut space) = Space::new() else { return false; };
+    let code = USER_BASE + 4096;
+    let data = code + 4096;
+    let end = data + 4096;
+    space.map_user(code, false, true).is_ok()
+        && space.map_user(data, true, false).is_ok()
+        && space.map_user(code, true, false).is_err()
+        && space.map_user(data, false, true).is_err()
+        && space.map_user(end, true, true).is_err()
+        && space.user_buffer(code, 8192, false)
+        && !space.user_buffer(code, 8192, true)
+        && space.user_buffer(data, 4096, true)
+        && !space.user_buffer(end - 1, 2, true)
+        && !space.user_buffer(u64::MAX - 1, 4, false)
+        && !space.user_buffer(data | (1 << 48), 1, false)
 }

@@ -25,6 +25,7 @@ impl View {
         match self { Self::Windows => "Windows", Self::Processes => "Processes", Self::Performance => "Performance" }
     }
     pub fn next(self) -> Self { Self::ALL[(self as usize + 1) % Self::ALL.len()] }
+    pub fn previous(self) -> Self { Self::ALL[(self as usize + Self::ALL.len() - 1) % Self::ALL.len()] }
 }
 
 #[derive(Clone, Copy)]

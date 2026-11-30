@@ -25,6 +25,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
+name = "apppkg"
+version = "0.9.0"
+dependencies = [
+ "aurora-crypto",
+]
+
+[[package]]
 name = "argon2"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -93,6 +100,7 @@ version = "0.1.0"
 name = "aurora-gfx"
 version = "1.0.0-pre"
 dependencies = [
+ "apppkg",
  "fontdue",
  "libm",
  "udsp",
@@ -107,6 +115,7 @@ version = "0.3.0"
 name = "aurora-kernel"
 version = "1.0.0-pre"
 dependencies = [
+ "apppkg",
  "aurafs",
  "aurora-crypto",
  "aurora-drvpack",
@@ -152,6 +161,7 @@ dependencies = [
 name = "aurora-sign"
 version = "0.9.0"
 dependencies = [
+ "apppkg",
  "aurora-crypto",
 ]
 
@@ -170,6 +180,7 @@ dependencies = [
 name = "aush"
 version = "0.9.0"
 dependencies = [
+ "apppkg",
  "aurafs",
  "aurora-crypto",
  "aurora-gfx",
