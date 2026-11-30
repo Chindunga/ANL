@@ -24,8 +24,9 @@
 //!   lookups compare one integer before touching the name.
 //! * **Write-ahead journal (v2).** Every operation is staged in memory and
 //!   committed as one transaction: blocks go to the journal, a CRC-sealed
-//!   header marks it committed, then blocks are written home. A power cut at
-//!   any point leaves either the old or the new state after replay.
+//!   header marks it committed, then blocks are written home. For transactions
+//!   that fit the journal, the four durability barriers allow replay to
+//!   recover either the old or new state.
 //! * **Search-native.** [`AuraFs::walk`] streams exactly the entries a user
 //!   may see, which is what feeds the Universal Directory Search Protocol.
 #![no_std]
@@ -434,6 +435,9 @@ pub struct AuraFs<D: BlockDevice> {
     clock: u64,
     /// Blocks written by the current operation, not yet on disk.
     pending: BTreeMap<u64, Vec<u8>>,
+    /// A failed write or barrier may leave a live journal. Never reuse it
+    /// until a fresh mount has recovered the on-disk state.
+    io_failed: bool,
     stats: JournalStats,
     /// Unlocked file keys, by owner uid (cleared on sign-out).
     keys: BTreeMap<u32, [u8; 32]>,
@@ -485,7 +489,7 @@ impl<D: BlockDevice> AuraFs<D> {
         let mut fs = Self {
             dev, bitmap: vec![0u8; bitmap_blocks as usize * BLOCK], bitmap_dirty: vec![true; bitmap_blocks as usize],
             itable: vec![0u8; itable_blocks as usize * BLOCK], ovf: BTreeMap::new(), sb, clock: now,
-            pending: BTreeMap::new(), stats: JournalStats::default(), keys: BTreeMap::new(), sealed: Default::default(),
+            pending: BTreeMap::new(), io_failed: false, stats: JournalStats::default(), keys: BTreeMap::new(), sealed: Default::default(),
         };
         for b in 0..data_start { fs.set_bit(b, true); }
         // Blocks past the end of the device are never allocatable.
@@ -517,7 +521,7 @@ impl<D: BlockDevice> AuraFs<D> {
         sb.mounts += 1;
         let n = sb.bitmap_blocks as usize;
         let mut fs = Self { dev, sb, bitmap, bitmap_dirty: vec![false; n], itable, ovf: BTreeMap::new(), clock: now,
-                            pending: BTreeMap::new(), stats: JournalStats { replayed: replayed as u32, ..Default::default() },
+                            pending: BTreeMap::new(), io_failed: false, stats: JournalStats { replayed: replayed as u32, ..Default::default() },
                             keys: BTreeMap::new(), sealed: Default::default() };
         fs.load_overflow()?;
         fs.inode(ROOT)?; // root must verify
@@ -590,6 +594,7 @@ impl<D: BlockDevice> AuraFs<D> {
 
     /// Persists dirty bitmap blocks and the superblock.
     pub fn commit(&mut self) -> Result<()> {
+        if self.io_failed { return Err(FsError::Io); }
         for i in 0..self.bitmap_dirty.len() {
             if self.bitmap_dirty[i] {
                 let blk = self.sb.bitmap_start as u64 + i as u64;
@@ -603,7 +608,9 @@ impl<D: BlockDevice> AuraFs<D> {
         self.sb.journal_seq += 1;
         let b = self.sb.encode();
         self.stage(0, b);
-        self.apply()
+        let result = self.apply();
+        if result.is_err() { self.io_failed = true; }
+        result
     }
 
     fn stage(&mut self, blk: u64, data: Vec<u8>) { self.pending.insert(blk, data); }
@@ -648,6 +655,7 @@ impl<D: BlockDevice> AuraFs<D> {
         let hc = crc32(&h[..4092]);
         wr32(&mut h, 4092, hc);
         self.dev.write_block(js, &h)?;
+        self.dev.flush()?;
         self.stats.transactions += 1;
         self.stats.blocks += tx.len() as u64;
         Ok(())
@@ -699,7 +707,7 @@ impl<D: BlockDevice> AuraFs<D> {
         Ok(r)
     }
 
-    pub fn sync(&mut self) -> Result<()> { self.commit()?; self.dev.flush() }
+    pub fn sync(&mut self) -> Result<()> { self.commit() }
 
     // ---- inodes
     pub fn inode(&self, ino: u32) -> Result<Inode> {
@@ -1447,6 +1455,63 @@ mod tests {
             outcomes[(fs.exists(&ALICE, "/home/alice/new.bin") as usize) + (n == b"edited") as usize] += 1;
         }
         assert!(outcomes[0] > 0 && outcomes[2] > 0, "{:?}", outcomes);
+    }
+
+    /// Models a write-back cache: only a successful flush persists writes.
+    struct WriteBack {
+        stable: RamDisk,
+        cached: BTreeMap<u64, Vec<u8>>,
+        flushes: usize,
+        fail_on: Option<usize>,
+        writes: usize,
+    }
+    impl BlockDevice for WriteBack {
+        fn block_count(&self) -> u64 { self.stable.block_count() }
+        fn read_block(&mut self, n: u64, b: &mut [u8]) -> Result<()> {
+            if let Some(d) = self.cached.get(&n) { b.copy_from_slice(d); Ok(()) }
+            else { self.stable.read_block(n, b) }
+        }
+        fn write_block(&mut self, n: u64, b: &[u8]) -> Result<()> {
+            self.writes += 1;
+            self.cached.insert(n, b.to_vec());
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<()> {
+            self.flushes += 1;
+            if self.fail_on == Some(self.flushes) { return Err(FsError::Io); }
+            for (n, data) in core::mem::take(&mut self.cached) {
+                self.stable.write_block(n, &data)?;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn failed_barriers_fence_the_journal_until_remount() {
+        let base = vol().into_device().data;
+        for stop in 1..=5 {
+            let dev = WriteBack { stable: RamDisk::from_bytes(base.clone()), cached: BTreeMap::new(),
+                flushes: 0, fail_on: None, writes: 0 };
+            let mut fs = AuraFs::mount(dev, 5).unwrap();
+            fs.device().fail_on = Some(fs.device().flushes + stop);
+            let result = fs.write_file(&ALICE, "/home/alice/notes.md", b"durable", false);
+            if stop <= 4 {
+                assert_eq!(result, Err(FsError::Io), "barrier {stop}");
+                let writes = fs.device().writes;
+                fs.device().fail_on = None;
+                assert_eq!(fs.sync(), Err(FsError::Io));
+                assert_eq!(fs.device().writes, writes);
+            } else {
+                assert_eq!(result, Ok(()));
+                assert!(fs.device().cached.is_empty());
+            }
+            let disk = fs.into_device().stable;
+            let mut fs = AuraFs::mount(disk, 6).unwrap();
+            assert!(fs.check().unwrap().errors.is_empty());
+            assert_eq!(fs.replays(), u32::from((3..=4).contains(&stop)));
+            let want: &[u8] = if stop <= 2 { b"hello" } else { b"durable" };
+            assert_eq!(fs.read_file(&ALICE, "/home/alice/notes.md").unwrap(), want);
+        }
     }
 
     #[test]

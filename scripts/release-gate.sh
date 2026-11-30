@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Narrow preview regression gate. Run in a disposable checkout, with cached
+# dependencies and QEMU isolated from the host network. Not a stable tag gate.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ "${AURORA_GATE_DISPOSABLE:-0}" != 1 ]]; then
+  echo "Use a disposable checkout and set AURORA_GATE_DISPOSABLE=1. This writes test media under target/." >&2
+  exit 2
+fi
+unset UEFI_SIGN_KEY UEFI_SIGN_CERT TEST_SERIAL NATIVE_PROBE PERFORMANCE_LIVE BOOTIMG OVMF_CODE OVMF_VARS OVMF_SECURE_CODE OVMF_SECURE_VARS
+unset CPU DISK NVME USBIMG USBSET VGA QEMU_MACHINE NETDUMP AUDIODEV HDA_OPTS LOCAL_DNS
+export CARGO_NET_OFFLINE=true
+umask 077
+mkdir -p target
+work=$(mktemp -d target/release-gate.XXXXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+
+cargo test --locked --offline
+rustc --edition=2024 --test kernel/src/arch/pe.rs -o "$work/pe-tests"
+"$work/pe-tests"
+
+tool() { cargo run --quiet --locked --offline -p aurafs-tool --bin aurafs -- "$@"; }
+tool mkfs "$work/original.img" 8
+sha256sum "$work/original.img" > "$work/sha256"
+tool check "$work/original.img"
+tool recover "$work/original.img" "$work/recovered.img"
+tool check "$work/recovered.img"
+if tool recover "$work/original.img" "$work/original.img"; then
+  echo "Recovery unexpectedly accepted an existing path" >&2
+  exit 1
+fi
+sha256sum -c "$work/sha256"
+
+bash scripts/build-media.sh
+ONLY=security-smoke RUN_BUILD=0 bash scripts/qemu-test.sh
+ONLY=accounts RUN_BUILD=0 bash scripts/qemu-test.sh
+
+# This public OVMF fixture and its public passphrase are for local VMs only.
+# Never use them for a real install or enroll the certificate in firmware.
+openssl pkey -in /usr/share/ovmf/PkKek-1-snakeoil.key -passin pass:snakeoil -out "$work/ovmf-test.key"
+UEFI_SIGN_CERT=/usr/share/ovmf/PkKek-1-snakeoil.pem \
+UEFI_SIGN_KEY="$work/ovmf-test.key" bash scripts/build-media.sh
+ONLY=secure-boot RUN_BUILD=0 bash scripts/qemu-test.sh
+
+echo "AuroraOS preview regression gate passed (host tests and QEMU only)."

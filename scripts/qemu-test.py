@@ -136,6 +136,14 @@ def security_smoke():
         with open(root, "rb") as image:
             return hashlib.file_digest(image, "sha256").digest()
     before = digest()
+    q = Qemu("no-nx", TEST_SERIAL="0", CPU="max,-nx", BOOT="media", DISK=root)
+    try:
+        wait_for(r"AuroraOS requires CPU NX support", timeout=60)
+    finally:
+        q.quit()
+    if digest() != before:
+        failures.append("CPU without NX altered the root disk")
+
     q = Qemu("no-entropy", TEST_SERIAL="0", CPU="max,-rdrand,-rdseed", BOOT="media", DISK=root)
     try:
         wait_for(r"trusted CPU entropy unavailable", timeout=60)
@@ -151,6 +159,8 @@ def security_smoke():
         capture = f"target/security-boot{i}.pcap"
         q = Qemu(f"private-media-{i}", TEST_SERIAL="0", BOOT="media", DISK=root, NETDUMP=capture)
         try:
+            wait_for(r"NX: EFER\.NXE on; kernel image W\^X, supervisor write protection", timeout=60)
+            wait_for(r"smp: cpu1 \(APIC 1\) online", timeout=60)
             wait_for(r"ChaCha20 DRBG seeded from CPU hardware RNG", timeout=90)
             wait_for(r"dhcp: lease 10\.0\.2\.15", timeout=90)
             wait_for(r"First frame presented", timeout=90)
@@ -167,6 +177,32 @@ def security_smoke():
         addresses.append(macs)
     if addresses[0] & addresses[1]:
         failures.append("DHCP MAC did not rotate across boots")
+
+
+def secure_boot_smoke():
+    """Firmware must reject the unsigned build and start the signed one."""
+    root = "target/secure-boot-root.img"
+    with open(root, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    for signed in (False, True):
+        media = "target/aurora-install" + ("-uefi-signed" if signed else "") + ".img"
+        q = Qemu(f"secure-boot-{signed}", args=("-global", "driver=cfi.pflash01,property=secure,value=on"),
+                 RUN_BUILD="0", TEST_SERIAL="0", BOOT="media", BOOTIMG=media, DISK=root,
+                 QEMU_MACHINE="q35,smm=on",
+                 OVMF_CODE=os.environ.get("OVMF_SECURE_CODE", "/usr/share/OVMF/OVMF_CODE_4M.snakeoil.fd"),
+                 OVMF_VARS=os.environ.get("OVMF_SECURE_VARS", "/usr/share/OVMF/OVMF_VARS_4M.snakeoil.fd"))
+        try:
+            if signed:
+                wait_for(r"UEFI Secure Boot reported enabled \(user mode\)", timeout=60)
+                wait_for("First frame presented", timeout=90)
+            else:
+                wait_for(r'failed to load Boot[0-9A-F]+ "UEFI QEMU HARDDISK .*: '
+                         r'(?:Security Violation|Access Denied -- rejected probably by Secure Boot)', timeout=60)
+                if re.search(r"UEFI Secure Boot reported|First frame presented", log()):
+                    failures.append("AuroraOS executed from unsigned media under Secure Boot")
+        finally:
+            q.quit()
+
 
 def account_smoke():
     import glob, hashlib, pathlib, stat, tempfile
@@ -1184,6 +1220,11 @@ if os.environ.get("ONLY") == "native-probe":
 if os.environ.get("ONLY") == "security-smoke":
     security_smoke()
     print("FAILURES:", failures) if failures else print("SECURITY SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
+if os.environ.get("ONLY") == "secure-boot":
+    secure_boot_smoke()
+    print("FAILURES:", failures) if failures else print("OVMF SECURE BOOT SMOKE PASSED")
     sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "accounts":

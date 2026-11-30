@@ -89,17 +89,24 @@ as a set of whole blocks and committed as one transaction:
    committed flag 1 (at 20), CRC-32 of the staged data (at 24), the n home
    block numbers (8 bytes each from 32), and a CRC-32 of the header (at 4092).
 3. The blocks are written to their home locations and flushed.
-4. The header is rewritten with the committed flag 0.
+4. The header is rewritten with the committed flag 0 and flushed before
+   the journal can be reused.
 
 On mount, a header with a valid CRC and committed flag 1 is replayed (step 3
 and 4 repeated). A header or data CRC mismatch means the crash happened
 before the commit point, so the old state stands. Either way the volume holds
 the complete old state or the complete new state. A transaction larger than
 the journal (up to 504 blocks) is written in place and counted as unjournaled.
+A device write or flush error during commit blocks later disk commits on the
+same mount. Stop using that mount and remount the volume so journal recovery
+can run. An error can occur after the commit point: it does not prove the
+operation was rolled back.
 
 `check` (call `0x76`, alias `fsck`) verifies every inode CRC, every directory
 link, that each extent is in range and used once, and that the allocation
 bitmap matches, then prints the journal statistics.
+See [offline check and recovery](BOOT-RECOVERY.md#check-or-recover-an-aurafs-image-offline)
+for working on a copy without rewriting the source.
 
 ## Encryption at rest (0.8)
 Inode flag bit 0 (`F_ENCRYPTED`) marks a file whose extent data is

@@ -1,10 +1,22 @@
 pub mod gdt;
 pub mod idt;
 pub mod pic;
+pub mod pe;
 
 /// CPU protection features found and switched on by [`harden_cpu`].
 #[derive(Clone, Copy, Default)]
 pub struct Hardening { pub nx: bool, pub smep: bool, pub smap: bool, pub umip: bool }
+
+pub fn supports_nx() -> bool {
+    use core::arch::x86_64::__cpuid;
+    __cpuid(0x8000_0000).eax >= 0x8000_0001 && __cpuid(0x8000_0001).edx & (1 << 20) != 0
+}
+
+pub fn supervisor_write_protected() -> bool {
+    let cr0: u64;
+    unsafe { core::arch::asm!("mov {}, cr0", out(reg) cr0); }
+    cr0 & (1 << 16) != 0
+}
 
 /// Turns on EFER.NXE (no-execute pages) and, where the CPU has them, CR4
 /// SMEP (the kernel never runs user pages), SMAP (the kernel never touches
@@ -13,10 +25,9 @@ pub struct Hardening { pub nx: bool, pub smep: bool, pub smap: bool, pub umip: b
 /// `cr4` = false sets only NXE (before the kernel's own tables are loaded:
 /// firmware tables may mark kernel memory user-accessible).
 pub fn harden_cpu(cr4_too: bool) -> Hardening {
-    use core::arch::x86_64::{__cpuid, __cpuid_count};
-    let ext = unsafe { __cpuid(0x8000_0001) };
-    let l7 = unsafe { __cpuid_count(7, 0) };
-    let h = Hardening { nx: ext.edx & (1 << 20) != 0, smep: l7.ebx & (1 << 7) != 0, smap: l7.ebx & (1 << 20) != 0, umip: l7.ecx & (1 << 2) != 0 };
+    use core::arch::x86_64::__cpuid_count;
+    let l7 = __cpuid_count(7, 0);
+    let h = Hardening { nx: supports_nx(), smep: l7.ebx & (1 << 7) != 0, smap: l7.ebx & (1 << 20) != 0, umip: l7.ecx & (1 << 2) != 0 };
     unsafe {
         if h.nx {
             let (lo, hi): (u32, u32);
@@ -24,6 +35,9 @@ pub fn harden_cpu(cr4_too: bool) -> Hardening {
             core::arch::asm!("wrmsr", in("ecx") 0xC000_0080u32, in("eax") lo | 1 << 11, in("edx") hi);
         }
         if !cr4_too { return h; }
+        let mut cr0: u64;
+        core::arch::asm!("mov {}, cr0", out(reg) cr0);
+        core::arch::asm!("mov cr0, {}", in(reg) cr0 | (1 << 16)); // supervisor write protection
         let mut cr4: u64;
         core::arch::asm!("mov {}, cr4", out(reg) cr4);
         if h.smep { cr4 |= 1 << 20; }
@@ -32,13 +46,4 @@ pub fn harden_cpu(cr4_too: bool) -> Hardening {
         core::arch::asm!("mov cr4, {}", in(reg) cr4);
     }
     h
-}
-
-/// Physical range of the loaded kernel image (UEFI loads it identity mapped).
-pub fn image_range() -> (u64, u64) {
-    extern "C" { static __ImageBase: u8; }
-    let base = unsafe { core::ptr::addr_of!(__ImageBase) as u64 };
-    let pe = base + unsafe { core::ptr::read_unaligned((base + 0x3C) as *const u32) } as u64;
-    let size = unsafe { core::ptr::read_unaligned((pe + 24 + 56) as *const u32) } as u64;
-    (base, base + size)
 }

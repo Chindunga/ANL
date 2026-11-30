@@ -75,7 +75,7 @@ DISPLAY_ARGS=()
 # q35: ICH9 AHCI (SATA) for the ESP and root disk, NVMe, xHCI USB 3 with a
 # keyboard, mouse and flash drive, Intel e1000 on QEMU user networking (DHCP),
 # and Intel HD Audio (detected only).
-exec qemu-system-x86_64 -machine q35 -cpu ${CPU:-max} -m 1G -smp 2 \
+exec qemu-system-x86_64 -machine "${QEMU_MACHINE:-q35}" -cpu ${CPU:-max} -m 1G -smp 2 \
   -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
   -drive if=pflash,format=raw,file=target/OVMF_VARS.fd \
   "${BOOT_ARGS[@]}" "${VGA_ARGS[@]}" \

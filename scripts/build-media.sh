@@ -2,7 +2,16 @@
 # Build and sign drivers, build the kernel, and make an image without launching QEMU.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-(cd userland && cargo build --release)
+SIGN=0
+if [[ -n "${UEFI_SIGN_KEY:-}${UEFI_SIGN_CERT:-}" ]]; then
+  if [[ ! -f "${UEFI_SIGN_KEY:-}" || ! -f "${UEFI_SIGN_CERT:-}" ||
+        "${TEST_SERIAL:-0}" == 1 || "${NATIVE_PROBE:-0}" == 1 || "${PERFORMANCE_LIVE:-0}" == 1 ]]; then
+    echo "UEFI signing requires both external key/certificate files and a normal (non-diagnostic) build" >&2
+    exit 2
+  fi
+  SIGN=1
+fi
+(cd userland && cargo build --release --locked)
 U=userland/target/x86_64-unknown-none/release
 mkdir -p target/packages
 PACKAGES=()
@@ -12,7 +21,7 @@ for meta in userland/drivers/*.adp.meta; do
   cat "$meta" "$U/${stem%-*}" > "target/packages/$package"
   PACKAGES+=("target/packages/$package")
 done
-cargo run -q --release -p aurora-sign -- target/keys target/signed \
+cargo run -q --release --locked -p aurora-sign -- target/keys target/signed \
   "$U/aush" "$U/hello" "$U/primes" "$U/ticker" "$U/spin" "$U/crash" "$U/intel-hsw-probe" "${PACKAGES[@]}"
 K=target
 FLAGS=()
@@ -37,10 +46,18 @@ if [[ "${TEST_SERIAL:-0}" == 1 ]]; then
   FLAGS+=(--features test-serial,test-accounts)
   OUT="${OUT%.img}-test-serial.img"
 fi
-cargo build --release -p aurora-kernel --target kernel/x86_64-aurora-uefi.json --target-dir "$K" \
+cargo build --release --locked -p aurora-kernel --target kernel/x86_64-aurora-uefi.json --target-dir "$K" \
   -Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec "${FLAGS[@]}"
 EFI="$K/x86_64-aurora-uefi/release/aurora.efi"
-if [[ "${NATIVE_PROBE:-0}" != 1 && "${PERFORMANCE_LIVE:-0}" != 1 ]]; then
+if [[ "$SIGN" == 1 ]]; then
+  signed=$(mktemp "$K/uefi-signed.XXXXXXXX.EFI")
+  trap 'rm -f -- "$signed"' EXIT
+  sbsign --key "$UEFI_SIGN_KEY" --cert "$UEFI_SIGN_CERT" --output "$signed" "$EFI"
+  sbverify --cert "$UEFI_SIGN_CERT" "$signed"
+  EFI="$signed"
+  OUT=target/aurora-install-uefi-signed.img
+fi
+if [[ "$SIGN" == 0 && "${NATIVE_PROBE:-0}" != 1 && "${PERFORMANCE_LIVE:-0}" != 1 ]]; then
   ESP=target/esp
   [[ "${TEST_SERIAL:-0}" != 1 ]] || ESP=target/esp-test-serial
   mkdir -p "$ESP"/EFI/BOOT "$ESP"/aurora/drivers

@@ -4,19 +4,32 @@
 //!   aurafs cat  <img> <path>
 //!   aurafs tree <img> [path]
 //!   aurafs df   <img>
+//!   aurafs check <img>           check after replaying only in memory
+//!   aurafs recover <img> <new>   write a checked copy, never replace a file
 //! Read commands never write the image back (mount count stays unchanged).
 use aurafs::{AuraFs, Cred, NodeKind, RamDisk, Sphere, BLOCK};
-use std::process::exit;
+use std::{fs::OpenOptions, io::Write, process::exit};
 
 fn die(m: impl std::fmt::Display) -> ! { eprintln!("aurafs: {m}"); exit(1) }
 
 fn open(img: &str) -> AuraFs<RamDisk> {
     let data = std::fs::read(img).unwrap_or_else(|e| die(format!("{img}: {e}")));
+    if data.len() % BLOCK != 0 { die(format!("{img}: incomplete block at end of image")); }
     if !aurafs::probe(&data[..data.len().min(BLOCK)]) { die(format!("{img}: not an AuraFS volume")); }
     AuraFs::mount(RamDisk::from_bytes(data), 0).unwrap_or_else(|e| die(format!("mount: {e:?}")))
 }
 
 fn sphere(s: Sphere) -> &'static str { match s { Sphere::Private => "private", Sphere::Public => "public", Sphere::System => "system" } }
+
+fn checked(img: &str) -> AuraFs<RamDisk> {
+    let mut fs = open(img);
+    let r = fs.check().unwrap_or_else(|e| die(format!("check: {e:?}")));
+    for err in &r.errors { eprintln!("aurafs: {err}"); }
+    if !r.errors.is_empty() { die("consistency check failed"); }
+    println!("{img}: clean after in-memory replay ({} replayed, {} directories, {} files, {} blocks used)",
+             fs.journal_stats().replayed, r.dirs, r.files, r.blocks_used);
+    fs
+}
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
@@ -74,6 +87,18 @@ fn main() {
             println!("blocks  {} total, {} free ({} KiB free)", u.blocks, u.free_blocks, u.free_blocks * 4);
             println!("inodes  {} total, {} free", u.inodes, u.free_inodes);
         }
-        _ => { eprintln!("usage: aurafs mkfs|ls|cat|get|raw|tree|df <img> [path|MiB]"); exit(2) }
+        (Some("check"), Some(img)) => { checked(img); }
+        (Some("recover"), Some(img)) => {
+            let out = a.get(3).unwrap_or_else(|| die("recover: new image path required"));
+            let fs = checked(img);
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true).mode(0o600);
+            let mut file = options.open(out).unwrap_or_else(|e| die(format!("{out}: {e}")));
+            file.write_all(&fs.into_device().into_bytes()).and_then(|_| file.sync_all())
+                .unwrap_or_else(|e| die(format!("{out}: incomplete output, discard it: {e}")));
+            println!("recovered copy: {out}");
+        }
+        _ => { eprintln!("usage: aurafs mkfs|ls|cat|get|raw|tree|df|check|recover <img> [path|MiB|new-image]"); exit(2) }
     }
 }

@@ -239,7 +239,7 @@ pub fn forget_aps() {
 /// First Rust code on an application processor.
 extern "sysv64" fn ap_entry(cpu: u64) -> ! {
     let cpu = cpu as usize;
-    crate::arch::harden_cpu(true);
+    assert!(crate::arch::harden_cpu(true).nx && crate::arch::supervisor_write_protected());
     crate::arch::gdt::init_cpu(cpu);
     crate::arch::idt::load();
     lapic_enable(true);

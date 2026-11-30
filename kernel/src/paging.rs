@@ -1,5 +1,5 @@
 //! Aurora's own page tables. Replaces the firmware's tables after boot:
-//! identity-maps physical memory with 2 MiB pages (cacheable for RAM,
+//! identity-maps physical memory with mostly 2 MiB pages (cacheable for RAM,
 //! uncached for device memory), maps MMIO on demand, and builds per-process
 //! address spaces whose user half (PML4 slot 128, 0x4000_0000_0000) is private.
 use alloc::alloc::{alloc_zeroed, Layout};
@@ -8,6 +8,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use x86_64::registers::control::{Cr3, Cr3Flags};
 use x86_64::structures::paging::PhysFrame;
 use x86_64::PhysAddr;
+use crate::arch::pe::{Image, Page};
 
 pub const P: u64 = 1;
 pub const RW: u64 = 2;
@@ -25,8 +26,6 @@ pub const USER_SLOT: usize = 128;
 pub const USER_BASE: u64 = (USER_SLOT as u64) << 39;
 
 static KPML4: AtomicU64 = AtomicU64::new(0);
-/// 2 MiB identity pages left executable (low memory + kernel image).
-pub static EXEC_PAGES: AtomicU64 = AtomicU64::new(0);
 static RAM: spin::Mutex<Vec<(u64, u64)>> = spin::Mutex::new(Vec::new());
 pub static TABLE_PAGES: AtomicU64 = AtomicU64::new(0);
 
@@ -48,12 +47,11 @@ fn next(t: &mut [u64; 512], i: usize, flags: u64) -> &'static mut [u64; 512] {
 }
 
 /// Builds the kernel tables and switches CR3. `ram` = usable/loaded ranges
-/// from the UEFI memory map; `top` = highest physical address to map;
-/// `image` = the kernel image's physical range. Every 2 MiB page is mapped
-/// no-execute except the first (real-mode trampolines for APs and S3 wake)
-/// and those holding the kernel image, so heap, stacks, MMIO and the
-/// framebuffer can never run code.
-pub fn init(ram: Vec<(u64, u64)>, top: u64, image: (u64, u64)) -> u64 {
+/// from the UEFI memory map; `top` = highest physical address to map.
+/// Split the image and trampoline regions into 4 KiB pages. Only the
+/// explicitly reserved AP and S3 trampoline pages retain temporary-code
+/// permissions (writable and executable until their lifecycle is redesigned).
+pub fn init(ram: Vec<(u64, u64)>, top: u64, image: &Image<'_>, trampolines: &[u64]) -> u64 {
     *RAM.lock() = ram;
     let pml4 = frame();
     let gib = ((top.max(4 << 30) + (1 << 30) - 1) >> 30).min(512);
@@ -62,9 +60,24 @@ pub fn init(ram: Vec<(u64, u64)>, top: u64, image: (u64, u64)) -> u64 {
         let pd = next(pdpt, g as usize, 0);
         for i in 0..512u64 {
             let a = (g << 30) | (i << 21);
-            let exec = a == 0 || (a < image.1 && a + (2 << 20) > image.0);
-            if exec { EXEC_PAGES.fetch_add(1, Ordering::Relaxed); }
-            pd[i as usize] = a | P | RW | PS | if is_ram(a) { 0 } else { PCD | PWT } | if exec { 0 } else { NX() };
+            let end = a + (2 << 20);
+            if (a < image.end && end > image.base) || trampolines.iter().any(|&p| (a..end).contains(&p)) {
+                let pt = next(pd, i as usize, 0);
+                for (j, pte) in pt.iter_mut().enumerate() {
+                    let p = a + (j as u64) * 4096;
+                    let flags = if (image.base..image.end).contains(&p) {
+                        match image.page(p) {
+                            Page::Executable => 0,
+                            Page::ReadOnly => NX(),
+                            Page::Writable => RW | NX(),
+                        }
+                    } else if trampolines.contains(&p) { RW } else { RW | NX() };
+                    let cache = if RAM.lock().iter().any(|&(s, e)| (s..e).contains(&p)) { 0 } else { PCD | PWT };
+                    *pte = p | P | flags | cache;
+                }
+            } else {
+                pd[i as usize] = a | P | RW | PS | NX() | if is_ram(a) { 0 } else { PCD | PWT };
+            }
         }
     }
     KPML4.store(pml4, Ordering::SeqCst);
@@ -74,6 +87,27 @@ pub fn init(ram: Vec<(u64, u64)>, top: u64, image: (u64, u64)) -> u64 {
 
 pub fn kernel_root() -> u64 { KPML4.load(Ordering::SeqCst) }
 
+/// Check the active CR3 mapping, not just the PE header, before device init.
+pub fn image_permissions_match(image: &Image<'_>) -> bool {
+    let (root, _) = Cr3::read();
+    if root.start_address().as_u64() != kernel_root() { return false; }
+    (image.base..image.end).step_by(4096).all(|addr| {
+        let mut t = table(kernel_root());
+        for shift in [39u64, 30, 21] {
+            let entry = t[((addr >> shift) & 511) as usize];
+            if entry & (P | US | PS | NX() | RW) != (P | RW) { return false; }
+            t = table(entry);
+        }
+        let entry = t[((addr >> 12) & 511) as usize];
+        let perm = match image.page(addr) {
+            Page::Executable => 0,
+            Page::ReadOnly => NX(),
+            Page::Writable => RW | NX(),
+        };
+        entry & (ADDR | P | US | RW | NX()) == addr | P | perm
+    })
+}
+
 /// Identity-maps device memory (uncached), e.g. 64-bit PCI BARs.
 pub fn map_mmio(phys: u64, len: u64) {
     let root = kernel_root();
@@ -82,7 +116,8 @@ pub fn map_mmio(phys: u64, len: u64) {
         let pdpt = next(table(root), ((a >> 39) & 511) as usize, 0);
         let pd = next(pdpt, ((a >> 30) & 511) as usize, 0);
         let i = ((a >> 21) & 511) as usize;
-        if pd[i] & P == 0 || pd[i] & PS == 0 || pd[i] & ADDR != a & ADDR { pd[i] = a | P | RW | PS | PCD | PWT | NX(); }
+        // Never replace a present split page table with a writable large page.
+        if pd[i] & P == 0 { pd[i] = a | P | RW | PS | PCD | PWT | NX(); }
         x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(a));
         a += 2 << 20;
     }

@@ -747,6 +747,35 @@ fn ram_framebuffer(w: usize, h: usize) -> video::Framebuffer {
 fn efi_main() -> Status {
     serial::init();
     serial::write_line("");
+    let fw_flag = |name| {
+        let mut byte = [0u8; 1];
+        uefi::runtime::get_variable(name, &uefi::runtime::VariableVendor::GLOBAL_VARIABLE, &mut byte)
+            .ok().and_then(|(data, _)| data.first().copied())
+    };
+    match (fw_flag(uefi::cstr16!("SecureBoot")), fw_flag(uefi::cstr16!("SetupMode"))) {
+        (Some(1), Some(0)) => serial::write_line("[ ok ] UEFI Secure Boot reported enabled (user mode)"),
+        (Some(0), _) => serial::write_line("[info] UEFI Secure Boot reported disabled"),
+        _ => serial::write_line("[info] UEFI Secure Boot state unavailable or inconsistent"),
+    }
+    if !arch::supports_nx() {
+        serial::write_line("[fail] AuroraOS requires CPU NX support");
+        return Status::UNSUPPORTED;
+    }
+    let image = {
+        use uefi::proto::loaded_image::LoadedImage;
+        let Ok(loaded) = boot::open_protocol_exclusive::<LoadedImage>(boot::image_handle()) else {
+            return Status::LOAD_ERROR;
+        };
+        let (base, size) = loaded.info();
+        if base.is_null() || base as u64 % 4096 != 0 || size < 4096 { return Status::LOAD_ERROR; }
+        // Only borrow the header, not sections containing mutable statics.
+        let header = unsafe { core::slice::from_raw_parts(base.cast::<u8>(), 4096) };
+        let Some(image) = arch::pe::Image::parse(base as u64, header, size) else {
+            serial::write_line("[fail] unsupported kernel PE page layout");
+            return Status::LOAD_ERROR;
+        };
+        image
+    };
 
     // 1. Framebuffer from the firmware's Graphics Output Protocol.
     let gop_handle = boot::get_handle_for_protocol::<GraphicsOutput>().ok();
@@ -845,15 +874,12 @@ fn efi_main() -> Status {
     // 4. CPU tables, interrupts, timer, keyboard, mouse.
     arch::gdt::init();
     klog!("[ ok ] GDT + TSS loaded (double-fault stack)");
-    let hard = arch::harden_cpu(false);
-    let image = arch::image_range();
-    paging::set_nx(hard.nx);
-    let gib = paging::init(ram, top, image);
+    paging::set_nx(arch::harden_cpu(false).nx);
+    let gib = paging::init(ram, top, &image, &low);
     let hard = arch::harden_cpu(true);
-    klog!("[ ok ] Paging: own PML4, {} GiB identity-mapped (2 MiB pages, device memory uncached)", gib);
-    klog!("{} NX: {}; heap, stacks, MMIO and user data are no-execute ({} of {} 2 MiB pages executable: low memory + kernel image {:#x}..{:#x})",
-        if hard.nx { "[ ok ]" } else { "[warn]" }, if hard.nx { "EFER.NXE on" } else { "not supported by this CPU" },
-        paging::EXEC_PAGES.load(Ordering::Relaxed), gib * 512, image.0, image.1);
+    assert!(hard.nx && arch::supervisor_write_protected() && paging::image_permissions_match(&image));
+    klog!("[ ok ] Paging: own PML4, {} GiB identity-mapped", gib);
+    klog!("[ ok ] NX: EFER.NXE on; kernel image W^X, supervisor write protection; {} AP/S3 trampoline exceptions", low.len());
     klog!("{} SMEP {}, SMAP {}, UMIP {}: the kernel cannot run or touch user pages directly",
         if hard.smep && hard.smap { "[ ok ]" } else { "[warn]" }, onoff(hard.smep), onoff(hard.smap), onoff(hard.umip));
     if !fb.shadow { paging::map_mmio(fb.ptr as u64, (fb.stride * fb.h * 4) as u64); }

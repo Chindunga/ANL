@@ -7,10 +7,30 @@ of a physical boot or as approval to tag a stable 1.0 release.
 | --- | --- |
 | Kernel and storage input validation | Physical block wrappers reject out-of-range requests and short or misaligned buffers. AuraFS validates volume layout and journal destinations before replay. Ethernet rejects erroneous, oversized, or incomplete receive frames. These changes do not constitute an independent audit. |
 | Account provisioning | [One-time enrollment and setup-code reset](ENROLLMENT.md) passed host and QEMU regression checks. The public password is retired; previously changed passwords are preserved. Enrolled-account recovery, secure migration of old keys, and physical validation remain open. |
-| Boot and updates | Open. Build and verify the UEFI signing chain, measured boot and key sealing, signed updates, rollback protection, and recovery. No private signing keys belong in a repository. |
-| Kernel and DMA isolation | Open. Verify effective physical aliases and page permissions, isolation on secondary CPUs, and native DMA isolation on actual controllers before enabling more bus mastering. |
-| Power loss and data protection | Open. Unit tests cover journal replay and simulated write interruptions. Oversized transactions can still fall back to in-place writes. Whole-volume protection, crash durability on physical devices and recovery/migration still require implementation or verification. |
+| Boot and updates | Started. Optional Authenticode signing verifies the EFI kernel before packaging. The preview gate checks signed acceptance and unsigned rejection using disposable OVMF lab keys. TPM measurement, key sealing, authentication of enrollment metadata, production keys and revocation, signed atomic updates, and authorized rollback remain open. See [Boot and recovery](BOOT-RECOVERY.md). |
+| Kernel and DMA isolation | Started. Boot validates 4 KiB PE image permissions with supervisor write protection; the second CPU checks its own NX and write protection at entry. The AP and S3 trampoline pages are explicit exceptions. User program aliases, native DMA containment, and moving Player's decoder out of ring 0 remain open. |
+| Power loss and data protection | Started. A journal commit now flushes its cleared header and fences further writes after commit I/O errors until remount. Host tests model failed barriers, and the offline tool can recover to a new checked image. Oversized transactions still fall back to in-place writes. Physical durability, whole-volume protection, enrolled-admin recovery, and old-key migration remain open. |
+| Supported 1.0 scope | Defined below as a candidate only. The preview suite is a regression gate, not release approval or evidence for unsupported configurations. |
 | Physical hardware and independent verification | Open. Boot independent x86-64 UEFI systems and capture firmware, CPU, storage, USB and display evidence. GPU busy counters need a verified hardware provider. Obtain independent security review. |
+
+## First 1.0 hardening milestone
+
+- **Host:** 106 workspace tests and two PE-layout tests passed. The
+  write-back storage test failed each journal barrier in turn, verified
+  that later commits were refused until remount, and confirmed recovery
+  to the expected old or new state.
+- **Offline recovery:** A scratch volume passed `check`, its recovered
+  copy passed the same check, and a recovery attempt to the original path
+  was refused. The original image's SHA-256 stayed unchanged.
+- **QEMU:** The normal boot checked the kernel-image page protections and
+  brought a second CPU online. The no-NX and no-entropy cases did not
+  modify the root disk. With Secure Boot enforced in OVMF, the unsigned
+  kernel was refused and the lab-signed kernel presented its first frame.
+  The rebuilt normal installer also passed setup-code reset, enrollment,
+  and separate sign-in.
+- **Not established:** Physical-device durability, removing the AP and
+  wake trampoline exceptions, production release keys, update and rollback,
+  and authenticated recovery for an enrolled administrator.
 
 ## Setup-code reset verification
 
@@ -33,6 +53,32 @@ Verified at [private GitHub commit `b3f3a4a`](https://github.com/storm-trooper21
   never provisioned with a recovery code.
 
 ## Reproduce the regression checks
+
+### Candidate scope and gate
+
+Target a narrow x86-64 UEFI release: one AuraFS system volume on a documented
+storage configuration, one display and keyboard/mouse, local accounts and
+private/public file isolation, Files and Find, supported wired networking,
+and a boot/update/recovery path that preserves user data. Define the supported
+physical devices once validated. Treat accelerated/native GPUs, native USB4,
+Wi-Fi, heterogeneous storage repair, and unverified external filesystem write
+paths as experimental rather than claiming them as part of 1.0.
+
+In a disposable checkout with cached Rust dependencies, QEMU/OVMF (including
+the lab signing fixture), OpenSSL, `sbsign`, `sbverify`, and the account
+smoke-test tools:
+
+```sh
+AURORA_GATE_DISPOSABLE=1 bash scripts/release-gate.sh
+```
+
+Isolate the process from the host network. This command writes test media and
+dummy credentials under that checkout's `target/`; do not distribute them.
+Passing it does not approve updates, crash safety on physical storage, or a
+stable release. The stable gate additionally needs a verified install/update/
+rollback/restore cycle, documented hardware coverage, and an independent review.
+
+### Targeted regressions
 
 ```sh
 cargo test --locked --offline
