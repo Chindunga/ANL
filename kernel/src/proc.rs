@@ -25,6 +25,10 @@ use x86_64::instructions::interrupts::without_interrupts;
 #[path = "../../abi/console.rs"]
 mod console_abi;
 use console_abi::*;
+#[allow(dead_code)]
+#[path = "../../abi/syscall.rs"]
+mod sysabi;
+use sysabi::Errno;
 
 // Driver system calls: only for a process the kernel started as the user-mode
 // driver of one PCI device (see `udrv`). Anyone else gets u64::MAX.
@@ -68,7 +72,7 @@ pub struct Frame {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum State { Ready, Sleeping(u64), Input, Call, Driver, Dead }
+enum State { Ready, Sleeping(u64), Input, Call, Driver, Grow, Dead }
 
 struct Task {
     pid: u32, uid: u32, name: [u8; 16], user: [u8; 16],
@@ -82,6 +86,8 @@ struct Task {
     req: (u64, u64, u64, u64), taken: bool, died: u64,
     /// Permissions the app's signed manifest declares (0 for built-in programs).
     declared: u16,
+    /// Anonymous pages this task has grown (`SYS_MEM_GROW`) and its message queue.
+    heap: u64, mbox: [[u8; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [u8; sysabi::MSG_DEPTH], mhead: u8, mcount: u8,
 }
 
 struct Sched {
@@ -104,7 +110,8 @@ fn text(b: &[u8; 16]) -> String { String::from_utf8_lossy(&b[..b.iter().position
 fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
     Task { pid, uid, name: fixed(name), user: fixed(user), state: State::Ready, rsp: 0, cr3: paging::kernel_root(), kstack_top: 0,
         kstack: None, space: None, out: [0; OUT], head: 0, tail: 0, ticks: 0, started: TICKS.load(Ordering::Relaxed), code: 0,
-        fault: (0, 0, 0), on: NONE, pin: NONE, last: NONE, idle: false, req: (0, 0, 0, 0), taken: false, died: 0, declared: 0 }
+        fault: (0, 0, 0), on: NONE, pin: NONE, last: NONE, idle: false, req: (0, 0, 0, 0), taken: false, died: 0, declared: 0,
+        heap: 0, mbox: [[0; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [0; sysabi::MSG_DEPTH], mhead: 0, mcount: 0 }
 }
 
 /// Registers the running kernel as task 0 (pid 0), pinned to CPU 0.
@@ -360,6 +367,83 @@ extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
             };
             rsp
         }
+        sysabi::SYS_GETID => {
+            let t = s.tasks[cur].as_ref().unwrap();
+            f.rax = match f.rdi {
+                sysabi::ID_PID => t.pid as u64,
+                sysabi::ID_UID => t.uid as u64,
+                sysabi::ID_DECLARED => t.declared as u64,
+                _ => Errno::Inval.ret(),
+            };
+            rsp
+        }
+        sysabi::SYS_CLOCK => {
+            let ticks = TICKS.load(Ordering::Relaxed);
+            f.rax = match f.rdi {
+                sysabi::CLOCK_MONOTONIC_MS => ticks * 10,
+                sysabi::CLOCK_UNIX_S => BOOT_UNIX.load(Ordering::Relaxed) + ticks / 100,
+                _ => Errno::Inval.ret(),
+            };
+            rsp
+        }
+        sysabi::SYS_MEM_GROW => {
+            // Mapping pages allocates, so the kernel task does it (see `serve_memory`).
+            let t = s.tasks[cur].as_mut().unwrap();
+            if t.pid == 0 || t.idle || crate::udrv::granted(t.pid) { f.rax = Errno::Perm.ret(); return rsp; }
+            if f.rdi == 0 || f.rdi > 256 || t.heap + f.rdi > sysabi::HEAP_MAX_PAGES { f.rax = Errno::NoMem.ret(); return rsp; }
+            t.req = (f.rdi, 0, 0, 0);
+            t.taken = false;
+            t.state = State::Grow;
+            f.rax = 0;
+            switch(&mut s, cpu, rsp)
+        }
+        sysabi::SYS_MEM_INFO => {
+            let t = s.tasks[cur].as_ref().unwrap();
+            f.rax = (t.heap << 32) | t.space.as_ref().map(|p| p.pages() as u64).unwrap_or(0);
+            rsp
+        }
+        sysabi::SYS_MSG_SEND => {
+            let (to, ptr, len) = (f.rdi as u32, f.rsi, f.rdx);
+            let (from, uid, ok) = {
+                let t = s.tasks[cur].as_ref().unwrap();
+                (t.pid, t.uid, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid))
+            };
+            if !ok { f.rax = Errno::Perm.ret(); return rsp; }
+            if len == 0 || len > sysabi::MSG_MAX as u64 { f.rax = Errno::MsgSize.ret(); return rsp; }
+            let mut buf = [0u8; sysabi::MSG_MAX];
+            {
+                let sp = s.tasks[cur].as_ref().unwrap().space.as_ref().unwrap();
+                if !sp.user_buffer(ptr, len, false) { f.rax = Errno::Fault.ret(); return rsp; }
+                for i in 0..len as usize { buf[i] = unsafe { *(sp.translate(ptr + i as u64).unwrap() as *const u8) }; }
+            }
+            let Some(dst) = s.tasks.iter_mut().flatten().find(|t| t.pid == to && !t.idle && t.pid != 0) else { f.rax = Errno::Srch.ret(); return rsp; };
+            if dst.state == State::Dead { f.rax = Errno::Srch.ret(); return rsp; }
+            // A process may message its own user's processes; the admin may message anyone.
+            if uid != 0 && dst.uid != uid { f.rax = Errno::Perm.ret(); return rsp; }
+            if dst.mcount as usize >= sysabi::MSG_DEPTH { f.rax = Errno::Again.ret(); return rsp; }
+            let slot = (dst.mhead as usize + dst.mcount as usize) % sysabi::MSG_DEPTH;
+            dst.mbox[slot][..4].copy_from_slice(&from.to_le_bytes());
+            dst.mbox[slot][4..4 + len as usize].copy_from_slice(&buf[..len as usize]);
+            dst.mlen[slot] = len as u8;
+            dst.mcount += 1;
+            f.rax = 0;
+            rsp
+        }
+        sysabi::SYS_MSG_RECV => {
+            let t = s.tasks[cur].as_mut().unwrap();
+            if t.pid == 0 || t.idle || crate::udrv::granted(t.pid) { f.rax = Errno::Perm.ret(); return rsp; }
+            if t.mcount == 0 { f.rax = Errno::Again.ret(); return rsp; }
+            let slot = t.mhead as usize;
+            let n = t.mlen[slot] as usize + 4;
+            let Some(sp) = &t.space else { f.rax = Errno::Fault.ret(); return rsp; };
+            if !sp.user_buffer(f.rdi, f.rsi.max(1), true) { f.rax = Errno::Fault.ret(); return rsp; }
+            if (f.rsi as usize) < n { f.rax = Errno::MsgSize.ret(); return rsp; }
+            for i in 0..n { unsafe { *(sp.translate_w(f.rdi + i as u64).unwrap() as *mut u8) = t.mbox[slot][i]; } }
+            t.mhead = ((slot + 1) % sysabi::MSG_DEPTH) as u8;
+            t.mcount -= 1;
+            f.rax = n as u64;
+            rsp
+        }
         SYS_END => {
             let t = s.tasks[cur].as_mut().unwrap();
             if t.pid == 0 || t.idle { f.rax = u64::MAX; return rsp; }
@@ -499,6 +583,31 @@ pub fn release(pid: u32) {
 
 /// A setup request from a user-mode driver: (syscall, three arguments).
 pub struct DrvReq { pub pid: u32, pub op: u64, pub a: u64, pub b: u64, pub c: u64 }
+
+/// Unix time at boot (seconds), set once by the kernel from the real-time clock.
+static BOOT_UNIX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub fn set_boot_unix(now: u64) { BOOT_UNIX.store(now.saturating_sub(TICKS.load(Ordering::Relaxed) / 100), Ordering::Relaxed); }
+
+/// Serves `SYS_MEM_GROW` for the kernel task (it owns the heap): maps zeroed
+/// anonymous pages in the caller's private address space, within its quota.
+pub fn serve_memory() {
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        for t in s.tasks.iter_mut().flatten() {
+            if t.state != State::Grow || t.taken || t.on != NONE { continue; }
+            t.taken = true;
+            let pages = t.req.0;
+            let base = USER_BASE + sysabi::HEAP_OFFSET + t.heap * 4096;
+            let mut done = 0;
+            if let Some(sp) = t.space.as_mut() {
+                while done < pages && sp.map_user(base + done * 4096, true, false).is_ok() { done += 1; }
+            }
+            t.heap += done;
+            let ret = if done == pages { base } else { Errno::NoMem.ret() };
+            complete(t, 0, 0, &[], ret);
+        }
+    })
+}
 
 pub fn take_driver() -> Vec<DrvReq> {
     without_interrupts(|| {
@@ -703,7 +812,7 @@ pub fn list() -> Vec<String> {
         for t in s.tasks.iter().flatten() {
             if t.idle { continue; }
             let st = match t.state { State::Ready if t.on != NONE => "running", State::Ready => "ready", State::Sleeping(_) => "sleeping",
-                State::Input => "input", State::Call => "in call", State::Driver => "setup", State::Dead => "ending" };
+                State::Input => "input", State::Call => "in call", State::Driver | State::Grow => "setup", State::Dead => "ending" };
             let pages = t.space.as_ref().map(|p| p.pages()).unwrap_or(0);
             let cpu = if t.on != NONE { t.on } else { t.last };
             let cpu = if cpu == NONE { String::from("-") } else { format!("{}", cpu) };
@@ -742,7 +851,7 @@ pub fn task_snapshot(uid: u32, admin: bool, shell: u32) -> aurora_gfx::provider:
                 pid: t.pid, name: text(&t.name), owner: text(&t.user),
                 state: match t.state {
                     State::Ready if t.on != NONE => "Running", State::Ready => "Ready", State::Sleeping(_) => "Sleeping",
-                    State::Input => "Input", State::Call => "In call", State::Driver => "Setup", State::Dead => "Ending",
+                    State::Input => "Input", State::Call => "In call", State::Driver | State::Grow => "Setup", State::Dead => "Ending",
                 },
                 cpu_ms: t.ticks.saturating_mul(10), pages: t.space.as_ref().map(|p| p.pages() as u64).unwrap_or(0),
                 can_end: task_control(t, shell),

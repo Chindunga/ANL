@@ -3,7 +3,7 @@ use crate::canvas::{mix, Canvas, Color};
 use crate::theme::*;
 #[path = "icons/identity.rs"]
 mod identity;
-pub use identity::{app, file, play, AppIcon, FileIcon};
+pub use identity::{app, file, hue, play, AppIcon, FileIcon};
 
 pub fn magnifier(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
     let r = s * 0.32;

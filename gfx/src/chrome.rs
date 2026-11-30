@@ -14,6 +14,11 @@ use udsp::{Kind, Visibility};
 
 // ---------------------------------------------------------------- wallpaper
 
+/// Wallpaper by index (`WALLPAPERS`): 0 Borealis, 1 Bloom, 2 Dusk.
+pub fn wallpaper_kind(kind: usize, w: usize, h: usize) -> Canvas {
+    match kind { 1 => bloom(w, h), 2 => dusk(w, h), _ => wallpaper(w, h) }
+}
+
 /// "Borealis": night sky, aurora curtains, stars, a mountain ridge.
 pub fn wallpaper(w: usize, h: usize) -> Canvas {
     let (sw, sh) = (w / 2 + 1, h / 2 + 1);
@@ -51,7 +56,12 @@ pub fn wallpaper(w: usize, h: usize) -> Canvas {
             small.px[y * sw + x] = c;
         }
     }
-    // Bilinear upscale.
+    upscale2(&small, w, h)
+}
+
+/// Bilinear 2x upscale of a half-resolution render.
+fn upscale2(small: &Canvas, w: usize, h: usize) -> Canvas {
+    let (sw, sh) = (small.w, small.h);
     let mut out = Canvas::new(w, h, 0);
     for y in 0..h {
         let sy = y as f32 * 0.5;
@@ -67,6 +77,114 @@ pub fn wallpaper(w: usize, h: usize) -> Canvas {
         }
     }
     out
+}
+
+fn smooth(e0: f32, e1: f32, x: f32) -> f32 { let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) }
+
+/// "Bloom": a pale sky with layered silk ribbons in blue, violet and cyan.
+pub fn bloom(w: usize, h: usize) -> Canvas {
+    let (sw, sh) = (w / 2 + 1, h / 2 + 1);
+    let mut small = Canvas::new(sw, sh, 0);
+    let (wf, hf) = (w as f32, h as f32);
+    // (centre y, amplitude, frequency, phase, half thickness, deep, light)
+    let ribbons: [(f32, f32, f32, f32, f32, Color, Color); 4] = [
+        (0.78, 0.10, 0.0036, 0.4, 0.150, rgb(0x1E, 0x3A, 0xBA), rgb(0x7D, 0xB4, 0xFF)),
+        (0.60, 0.13, 0.0030, 2.1, 0.120, rgb(0x6D, 0x3B, 0xE0), rgb(0xC0, 0xA2, 0xFF)),
+        (0.42, 0.11, 0.0042, 4.0, 0.085, rgb(0x0E, 0x8F, 0xC9), rgb(0x8A, 0xF0, 0xF6)),
+        (0.24, 0.09, 0.0034, 1.2, 0.060, rgb(0xE2, 0x5F, 0xB8), rgb(0xFF, 0xC4, 0xE6)),
+    ];
+    for y in 0..sh {
+        for x in 0..sw {
+            let (fx, fy) = (x as f32 * 2.0, y as f32 * 2.0);
+            let (u, v) = (fx / wf, fy / hf);
+            let glow = expf(-(((u - 0.28) * (u - 0.28)) * 5.0 + ((v - 0.18) * (v - 0.18)) * 9.0));
+            let mut c = mix(rgb(0xB9, 0xD6, 0xFF), rgb(0xEA, 0xF3, 0xFF), v * 0.4 + glow * 0.6);
+            for r in ribbons.iter() {
+                let yc = (r.0 + r.1 * sinf(fx * r.2 + r.3) + r.1 * 0.4 * sinf(fx * r.2 * 2.3 + r.3 * 1.7)) * hf;
+                let half = r.4 * hf * (0.75 + 0.25 * sinf(fx * r.2 * 1.3 + r.3 * 2.0));
+                let d = (fy - yc) / half; // -1 top edge .. +1 bottom edge
+                let edge = 1.0 - smooth(0.92, 1.0, d.abs());
+                if edge <= 0.0 { continue; }
+                // Silk shading: light along the top fold, deep in the lower body, a crisp highlight line.
+                let body = mix(r.6, r.5, smooth(-0.9, 0.9, d));
+                let fold = 0.5 + 0.5 * sinf(fx * r.2 * 3.1 + d * 2.2 + r.3);
+                let mut col = mix(body, r.6, fold * 0.28);
+                col = screen(col, WHITE, expf(-((d + 0.62) * (d + 0.62)) * 40.0) * 0.55);
+                c = mix(c, col, edge);
+            }
+            small.px[y * sw + x] = c;
+        }
+    }
+    upscale2(&small, w, h)
+}
+
+/// "Dusk": a warm gradient sky, a low sun and three ridges fading into haze.
+pub fn dusk(w: usize, h: usize) -> Canvas {
+    let (sw, sh) = (w / 2 + 1, h / 2 + 1);
+    let mut small = Canvas::new(sw, sh, 0);
+    let (wf, hf) = (w as f32, h as f32);
+    let stops = [(0.00, rgb(0x1B, 0x14, 0x4F)), (0.32, rgb(0x6A, 0x2C, 0x91)), (0.52, rgb(0xD0, 0x3F, 0x84)),
+                 (0.68, rgb(0xFF, 0x7A, 0x59)), (0.80, rgb(0xFF, 0xC2, 0x6B))];
+    for y in 0..sh {
+        for x in 0..sw {
+            let (fx, fy) = (x as f32 * 2.0, y as f32 * 2.0);
+            let (u, v) = (fx / wf, fy / hf);
+            let mut c = stops[stops.len() - 1].1;
+            for k in 1..stops.len() {
+                if v <= stops[k].0 { c = mix(stops[k - 1].1, stops[k].1, smooth(stops[k - 1].0, stops[k].0, v)); break; }
+            }
+            let hash = (x as u32).wrapping_mul(73_856_093) ^ (y as u32).wrapping_mul(19_349_663);
+            if hash % 1171 == 0 && v < 0.4 { c = screen(c, WHITE, 0.25 + (hash % 5) as f32 * 0.08); }
+            let (dx, dy) = ((u - 0.66) * wf / hf, v - 0.70);
+            let dist = sqrtf(dx * dx + dy * dy);
+            c = screen(c, rgb(0xFF, 0xE3, 0xA0), expf(-dist * dist * 55.0) * 0.85);
+            c = screen(c, rgb(0xFF, 0x9A, 0x70), expf(-dist * 5.5) * 0.28);
+            if dist < 0.045 { c = mix(c, rgb(0xFF, 0xF4, 0xD6), smooth(0.045, 0.036, dist)); }
+            // Three ridges, near ones darker; haze lifts the far ones toward the sky.
+            for (i, (base, amp, fq, ph)) in [(0.80f32, 0.030f32, 0.0042f32, 0.5f32), (0.87, 0.040, 0.0030, 2.4), (0.94, 0.030, 0.0050, 4.2)].iter().enumerate() {
+                let ridge = (base + amp * sinf(fx * fq + ph) + amp * 0.5 * sinf(fx * fq * 2.7 + ph * 1.3)) * hf;
+                let cov = smooth(ridge - 1.6, ridge + 1.6, fy);
+                if cov > 0.0 {
+                    let deep = [rgb(0x7A, 0x2F, 0x6E), rgb(0x45, 0x1B, 0x55), rgb(0x1E, 0x0E, 0x3A)][i];
+                    c = mix(c, mix(deep, rgb(0xFF, 0x8F, 0x6A), (1.0 - smooth(ridge, ridge + 90.0, fy)) * 0.20), cov);
+                }
+            }
+            small.px[y * sw + x] = c;
+        }
+    }
+    upscale2(&small, w, h)
+}
+
+/// Area-averaged thumbnail of a wallpaper.
+pub fn thumbnail(src: &Canvas, tw: usize, th: usize) -> Canvas {
+    let mut out = Canvas::new(tw, th, 0);
+    for y in 0..th {
+        for x in 0..tw {
+            let (x0, y0) = (x * src.w / tw, y * src.h / th);
+            let (x1, y1) = (((x + 1) * src.w / tw).max(x0 + 1).min(src.w), ((y + 1) * src.h / th).max(y0 + 1).min(src.h));
+            let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
+            for sy in (y0..y1).step_by(2) { for sx in (x0..x1).step_by(2) {
+                let c = src.px[sy * src.w + sx];
+                r += (c >> 16) & 255; g += (c >> 8) & 255; b += c & 255; n += 1;
+            } }
+            let n = n.max(1);
+            out.px[y * tw + x] = ((r / n) << 16) | ((g / n) << 8) | (b / n);
+        }
+    }
+    out
+}
+
+/// Soft colour wash over the top of a window body in the app's own hue, so
+/// every app has its own colour at a glance. Corners follow the window radius.
+pub fn wash(cv: &mut Canvas, hue: Color, dark: bool) {
+    let (w, rows) = (cv.w as i32, 78.min(cv.h as i32));
+    let peak = if dark { 0.26 } else { 0.20 };
+    let r = WIN_R;
+    for y in 0..rows {
+        let a = peak * { let t = 1.0 - y as f32 / rows as f32; t * t };
+        let inset = if (y as f32) < r { libm::ceilf(r - sqrtf((r * r - (r - y as f32) * (r - y as f32)).max(0.0))) as i32 } else { 0 };
+        cv.fill_rect(inset, y, (w - 2 * inset).max(0), 1, hue, a);
+    }
 }
 
 /// Accent colour sampled from the wallpaper (saturation-weighted).

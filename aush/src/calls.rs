@@ -77,6 +77,7 @@ pub const SYNC: u8 = 0x46;
 pub const RESTART: u8 = 0x47;
 pub const WIPE: u8 = 0x48;
 pub const SAY: u8 = 0x49;
+pub const SYSCALLS: u8 = 0x4A;
 pub const OPEN: u8 = 0x50;
 pub const SHUT: u8 = 0x51;
 pub const WINS: u8 = 0x52;
@@ -165,6 +166,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: SUM,     name: "sum",     args: "<file>",          about: "SHA-256 digest of a file",                alias: "sha256sum" },
     CallDef { id: SYNC,    name: "sync",    args: "",                about: "flush the volume to disk",                alias: "" },
     CallDef { id: SYS,     name: "sys",     args: "",                about: "kernel, CPU, display and disk",           alias: "uname" },
+    CallDef { id: SYSCALLS, name: "syscalls", args: "[class]",        about: "kernel system-call table: numbers, arguments, errors", alias: "" },
     CallDef { id: TASKS,   name: "tasks",   args: "",                about: "running processes",                       alias: "ps" },
     CallDef { id: THEME,   name: "theme",   args: "[light|dark]",    about: "window appearance, light or dark",        alias: "appearance" },
     CallDef { id: TIME,    name: "time",    args: "",                about: "local date and time",                     alias: "date" },
@@ -191,6 +193,20 @@ pub const ALIASES: &[(&str, u8)] = &[
     ("rm", DROP), ("sha256sum", SUM), ("stat", INFO), ("su", BECOME), ("touch", NEW), ("umount", EJECT), ("uname", SYS), ("updatedb", INDEX), ("uptime", UP),
     ("urandom", RANDOM), ("useradd", ENROL), ("users", PEOPLE), ("whoami", ME), ("wmctrl", WINS), ("xdg-open", OPEN), ("xkill", SHUT), ("xlock", AWAY),
 ];
+
+/// Calls that drive the graphical desktop (windows, appearance, lock). The
+/// Terminal handles text commands; the desktop owns these.
+pub const fn graphical(id: u8) -> bool { matches!(id, OPEN | SHUT | THEME | AWAY) }
+
+/// Where a graphical call is done on the desktop.
+pub fn desktop_hint(id: u8) -> &'static str {
+    match id {
+        OPEN => "windows open from the desktop: use the shelf, Find or Files",
+        SHUT => "close windows with their controls, or end a task in Task Manager",
+        THEME => "appearance is set in Settings, under Appearance",
+        _ => "lock the screen from the bar menu or press Super+L",
+    }
+}
 
 /// Resolves a typed command word to its call number.
 pub fn resolve(word: &str) -> Option<u8> {

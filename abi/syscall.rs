@@ -1,0 +1,149 @@
+//! AuroraOS system-call table and error codes, shared by the kernel, the
+//! user-mode runtime and the shell's `syscalls` listing.
+//!
+//! Calling convention: `int 0x80`, number in rax, arguments in rdi, rsi, rdx,
+//! r10, result in rax. Older calls (0x42..0x6a and the 0x80 driver range)
+//! keep their historic `u64::MAX` failure value. Calls added in ABI 1.1 return
+//! a negative errno (two's complement) on failure: see [`is_error`].
+#![allow(dead_code)]
+
+/// Minor version of the console ABI that this table describes (ABI 1.x).
+pub const ABI_MINOR: u32 = 1;
+
+/// Who may issue a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Who { Any, Driver, Kernel }
+
+/// Subsystem a call belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class { Process, Time, Memory, Ipc, Console, Service, Driver }
+
+impl Class {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Class::Process => "process", Class::Time => "time", Class::Memory => "memory", Class::Ipc => "ipc",
+            Class::Console => "console", Class::Service => "service", Class::Driver => "driver",
+        }
+    }
+}
+
+pub struct Sys { pub nr: u64, pub name: &'static str, pub args: &'static str, pub class: Class, pub who: Who, pub about: &'static str }
+
+// Historic calls.
+pub const SYS_UP: u64 = 0x42;
+pub const SYS_SAY: u64 = 0x49;
+pub const SYS_END: u64 = 0x62;
+pub const SYS_PID: u64 = 0x64;
+pub const SYS_YIELD: u64 = 0x65;
+pub const SYS_SLEEP: u64 = 0x66;
+pub const SYS_READ: u64 = 0x67;
+pub const SYS_CALL: u64 = 0x68;
+pub const SYS_CPU: u64 = 0x69;
+pub const SYS_CONSOLE_ABI: u64 = 0x6a;
+// ABI 1.1: process identity, clocks, anonymous memory and messages.
+pub const SYS_GETID: u64 = 0x70;
+pub const SYS_CLOCK: u64 = 0x71;
+pub const SYS_MEM_GROW: u64 = 0x72;
+pub const SYS_MEM_INFO: u64 = 0x73;
+pub const SYS_MSG_SEND: u64 = 0x74;
+pub const SYS_MSG_RECV: u64 = 0x75;
+// Driver calls (only for a process the kernel started as a device driver).
+pub const SYS_DEV: u64 = 0x80;
+pub const SYS_CFG: u64 = 0x81;
+pub const SYS_MAP: u64 = 0x82;
+pub const SYS_DMA: u64 = 0x83;
+pub const SYS_PHYS: u64 = 0x84;
+pub const SYS_SCREEN: u64 = 0x85;
+pub const SYS_PROBE_READ: u64 = 0x86;
+pub const SYS_VCS_PROBE: u64 = 0x87;
+
+/// Selectors for `SYS_GETID`.
+pub const ID_PID: u64 = 0;
+pub const ID_UID: u64 = 1;
+pub const ID_DECLARED: u64 = 2;
+/// Selectors for `SYS_CLOCK`.
+pub const CLOCK_MONOTONIC_MS: u64 = 0;
+pub const CLOCK_UNIX_S: u64 = 1;
+
+/// Anonymous memory a process may grow to, in pages (4 MiB), beyond its image and stack.
+pub const HEAP_MAX_PAGES: u64 = 1024;
+/// Start of the per-process anonymous region (inside the user range).
+pub const HEAP_OFFSET: u64 = 0x10_0000_0000;
+/// Messages: queue depth per process and largest payload in bytes.
+pub const MSG_DEPTH: usize = 4;
+pub const MSG_MAX: usize = 120;
+
+/// Error numbers (returned negated).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Errno { Perm = 1, Srch = 3, Again = 11, NoMem = 12, Fault = 14, Inval = 22, NoSys = 38, MsgSize = 90 }
+
+impl Errno {
+    pub const fn ret(self) -> u64 { (-(self as i64)) as u64 }
+    pub const fn text(self) -> &'static str {
+        match self {
+            Errno::Perm => "not permitted", Errno::Srch => "no such process", Errno::Again => "try again",
+            Errno::NoMem => "out of memory", Errno::Fault => "bad address", Errno::Inval => "invalid argument",
+            Errno::NoSys => "call not implemented", Errno::MsgSize => "message too long",
+        }
+    }
+    pub const fn from_ret(r: u64) -> Option<Errno> {
+        match (r as i64).wrapping_neg() {
+            1 => Some(Errno::Perm), 3 => Some(Errno::Srch), 11 => Some(Errno::Again), 12 => Some(Errno::NoMem),
+            14 => Some(Errno::Fault), 22 => Some(Errno::Inval), 38 => Some(Errno::NoSys), 90 => Some(Errno::MsgSize),
+            _ => None,
+        }
+    }
+}
+
+/// True when an ABI 1.1 result is an error (the last 4095 values).
+pub const fn is_error(r: u64) -> bool { r >= (-4095i64) as u64 }
+
+pub const TABLE: &[Sys] = &[
+    Sys { nr: SYS_UP, name: "up", args: "", class: Class::Time, who: Who::Any, about: "milliseconds since boot" },
+    Sys { nr: SYS_SAY, name: "say", args: "ptr, len", class: Class::Console, who: Who::Any, about: "write text to the process console" },
+    Sys { nr: SYS_END, name: "end", args: "code", class: Class::Process, who: Who::Any, about: "end the process" },
+    Sys { nr: SYS_PID, name: "pid", args: "", class: Class::Process, who: Who::Any, about: "process id" },
+    Sys { nr: SYS_YIELD, name: "yield", args: "", class: Class::Process, who: Who::Any, about: "give up the rest of the time slice" },
+    Sys { nr: SYS_SLEEP, name: "sleep", args: "ms", class: Class::Time, who: Who::Any, about: "sleep for at least ms milliseconds" },
+    Sys { nr: SYS_READ, name: "read", args: "buf, cap", class: Class::Console, who: Who::Any, about: "read one console line" },
+    Sys { nr: SYS_CALL, name: "call", args: "req, len, reply, cap", class: Class::Service, who: Who::Any, about: "ask the system service (files, users, packages)" },
+    Sys { nr: SYS_CPU, name: "cpu", args: "", class: Class::Process, who: Who::Any, about: "CPU the caller is running on" },
+    Sys { nr: SYS_CONSOLE_ABI, name: "abi", args: "", class: Class::Process, who: Who::Any, about: "ABI version, major in the high 32 bits" },
+    Sys { nr: SYS_GETID, name: "getid", args: "which", class: Class::Process, who: Who::Any, about: "0 pid, 1 uid, 2 declared permission bits" },
+    Sys { nr: SYS_CLOCK, name: "clock", args: "which", class: Class::Time, who: Who::Any, about: "0 monotonic ms, 1 Unix seconds" },
+    Sys { nr: SYS_MEM_GROW, name: "mem_grow", args: "pages", class: Class::Memory, who: Who::Any, about: "map zeroed anonymous pages; returns their address" },
+    Sys { nr: SYS_MEM_INFO, name: "mem_info", args: "", class: Class::Memory, who: Who::Any, about: "pages mapped to the caller, and the anonymous quota" },
+    Sys { nr: SYS_MSG_SEND, name: "msg_send", args: "pid, ptr, len", class: Class::Ipc, who: Who::Any, about: "queue a message for a process of the same user (or from the admin)" },
+    Sys { nr: SYS_MSG_RECV, name: "msg_recv", args: "buf, cap", class: Class::Ipc, who: Who::Any, about: "take the oldest message; sender pid first (4 bytes)" },
+    Sys { nr: SYS_DEV, name: "dev", args: "buf, cap", class: Class::Driver, who: Who::Driver, about: "granted device ids and BARs" },
+    Sys { nr: SYS_CFG, name: "cfg", args: "offset, value", class: Class::Driver, who: Who::Driver, about: "PCI config register" },
+    Sys { nr: SYS_MAP, name: "map", args: "bar", class: Class::Driver, who: Who::Driver, about: "map a memory BAR" },
+    Sys { nr: SYS_DMA, name: "dma", args: "pages", class: Class::Driver, who: Who::Driver, about: "contiguous DMA memory" },
+    Sys { nr: SYS_PHYS, name: "phys", args: "address", class: Class::Driver, who: Who::Driver, about: "physical address of DMA or screen memory" },
+    Sys { nr: SYS_SCREEN, name: "screen", args: "op, buf", class: Class::Driver, who: Who::Driver, about: "screen buffer handoff to a display driver" },
+    Sys { nr: SYS_PROBE_READ, name: "probe_read", args: "offset", class: Class::Driver, who: Who::Driver, about: "diagnostic GPU register read (probe image only)" },
+    Sys { nr: SYS_VCS_PROBE, name: "vcs_probe", args: "", class: Class::Driver, who: Who::Driver, about: "diagnostic video-engine probe (probe image only)" },
+];
+
+pub fn lookup(nr: u64) -> Option<&'static Sys> { TABLE.iter().find(|s| s.nr == nr) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn numbers_and_names_are_unique() {
+        for (i, a) in TABLE.iter().enumerate() {
+            for b in &TABLE[i + 1..] { assert_ne!(a.nr, b.nr); assert_ne!(a.name, b.name); }
+        }
+    }
+    #[test]
+    fn errno_round_trips() {
+        for e in [Errno::Perm, Errno::Srch, Errno::Again, Errno::NoMem, Errno::Fault, Errno::Inval, Errno::NoSys, Errno::MsgSize] {
+            assert!(is_error(e.ret())); assert_eq!(Errno::from_ret(e.ret()), Some(e));
+        }
+        assert!(!is_error(0) && !is_error(4096) && !is_error(1 << 40));
+    }
+    #[test]
+    fn lookup_finds_calls() { assert_eq!(lookup(SYS_MEM_GROW).unwrap().name, "mem_grow"); assert!(lookup(0x01).is_none()); }
+}

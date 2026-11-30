@@ -28,6 +28,27 @@ pub(super) fn tile(cv: &mut Canvas, cx: f32, cy: f32, d: f32, top: Color, bottom
     cv.fill_rrect(x + d * 0.24, y + d * 0.075, d * 0.52, (d * 0.034).max(0.7), 1.0, 0xFFFFFF, 0.29);
 }
 
+/// The app's own hue: the mid-point of its tile gradient.
+pub fn hue(which: AppIcon) -> Color {
+    let (top, bot) = tile_colors(which);
+    mix(top, bot, 0.45)
+}
+
+fn tile_colors(which: AppIcon) -> (Color, Color) {
+    match which {
+        AppIcon::Files => (0x69E8D5, 0x147680),
+        AppIcon::Terminal => (0x486076, 0x1B2537),
+        AppIcon::Find => (0xBEA9FC, 0x5540BA),
+        AppIcon::Settings => (0xADC5DC, 0x4B607D),
+        AppIcon::Notes => (0xFFDC96, 0xCF7C33),
+        AppIcon::Player => (0xFFAF97, 0xAC356D),
+        AppIcon::Public => (0xA6ECA9, 0x2F7F61),
+        AppIcon::Program => (0x91BEFB, 0x435DA7),
+        AppIcon::TaskManager => (0x9399FF, 0x5041A4),
+        AppIcon::Software => (0x86EFAC, 0x0F766E),
+    }
+}
+
 pub fn app(cv: &mut Canvas, which: AppIcon, cx: f32, cy: f32, d: f32) {
     let (top, bot) = match which {
         AppIcon::Files => (0x69E8D5, 0x147680),

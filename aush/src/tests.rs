@@ -17,7 +17,9 @@ fn session(user: &str) -> Session<RamDisk, MockHost> {
     users::set_cost(aurora_crypto::kdf::Cost { m_kib: 64, t: 1, p: 1 });
     let mut fs = AuraFs::format(RamDisk::new(4096), "Aurora Disk", 1, 1).unwrap();
     seed::populate_fixture(&mut fs).unwrap();
-    Session::new(fs, MockHost, user)
+    let mut s = Session::new(fs, MockHost, user);
+    s.strict_surface = false;
+    s
 }
 
 fn text(r: &Run) -> String { r.lines.join("\n") }
@@ -512,4 +514,32 @@ fn package_manager_resolves_dependencies_and_policy_overrides_users() {
     assert_eq!(s.app_access(1000, "viewer", 65), (apppkg::Perms::NETWORK, apppkg::Perms::NONE));
     assert!(text(&s.exec("pkg remove viewer")).contains("removed viewer"));
     assert!(text(&s.exec("pkg remove codec-lib")).contains("removed codec-lib"));
+}
+
+#[test]
+fn terminal_is_text_only_and_the_desktop_owns_graphical_calls() {
+    let mut s = session("alice");
+    s.strict_surface = true;
+    for line in ["open terminal", "xdg-open /public", "theme dark", "away", "xlock", "shut Notes"] {
+        let r = s.exec(line);
+        assert!(r.effects.is_empty(), "{line}: {:?}", r.effects);
+        assert!(text(&r).contains("desktop action"), "{line}: {}", text(&r));
+    }
+    assert!(text(&s.exec("open terminal")).contains("shelf, Find or Files"));
+    assert!(text(&s.exec("theme dark")).contains("Settings"));
+    // Text commands, including the window listing, keep working.
+    assert!(!text(&s.exec("look")).contains("desktop action"));
+    assert!(!text(&s.exec("wins")).contains("desktop action"));
+    s.strict_surface = false;
+    assert!(s.exec("theme dark").effects.contains(&Effect::Theme(true)));
+}
+
+#[test]
+fn syscalls_lists_the_kernel_table() {
+    let mut s = session("alice");
+    let t = text(&s.exec("syscalls"));
+    assert!(t.contains("0x72  mem_grow") && t.contains("0x74  msg_send") && t.contains("0x80  dev"), "{}", t);
+    let m = text(&s.exec("syscalls memory"));
+    assert!(m.contains("mem_info") && !m.contains("msg_send"));
+    assert!(text(&s.exec("syscalls bogus")).contains("classes"));
 }

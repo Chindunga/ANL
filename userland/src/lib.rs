@@ -9,6 +9,32 @@
 mod abi;
 pub use abi::*;
 
+/// System-call table, error numbers and limits (ABI 1.1).
+#[path = "../../abi/syscall.rs"]
+pub mod sysabi;
+use sysabi::Errno;
+
+fn checked(r: u64) -> Result<u64, Errno> {
+    if sysabi::is_error(r) { Err(Errno::from_ret(r).unwrap_or(Errno::Inval)) } else { Ok(r) }
+}
+/// User id of the caller (0 is the administrator).
+pub fn uid() -> u64 { syscall(sysabi::SYS_GETID, sysabi::ID_UID, 0) }
+/// Seconds since 1970 from the real-time clock, advanced by the kernel timer.
+pub fn unix_time() -> u64 { syscall(sysabi::SYS_CLOCK, sysabi::CLOCK_UNIX_S, 0) }
+/// Maps `pages` zeroed 4 KiB pages and returns their address.
+pub fn mem_grow(pages: u64) -> Result<*mut u8, Errno> { checked(syscall(sysabi::SYS_MEM_GROW, pages, 0)).map(|a| a as *mut u8) }
+/// (anonymous pages, all mapped pages).
+pub fn mem_info() -> (u64, u64) { let r = syscall(sysabi::SYS_MEM_INFO, 0, 0); (r >> 32, r & 0xFFFF_FFFF) }
+/// Queues a message of up to `sysabi::MSG_MAX` bytes for process `to`.
+pub fn msg_send(to: u32, data: &[u8]) -> Result<(), Errno> {
+    checked(syscall4(sysabi::SYS_MSG_SEND, to as u64, data.as_ptr() as u64, data.len() as u64, 0)).map(|_| ())
+}
+/// Takes the oldest queued message into `buf`: (sender pid, payload length).
+pub fn msg_recv(buf: &mut [u8]) -> Result<(u32, usize), Errno> {
+    let n = checked(syscall(sysabi::SYS_MSG_RECV, buf.as_mut_ptr() as u64, buf.len() as u64))? as usize;
+    Ok((u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]), n - 4))
+}
+
 /// Returns `None` on kernels that do not implement the ABI query.
 pub fn console_abi() -> Option<ConsoleAbi> {
     ConsoleAbi::decode(syscall(SYS_CONSOLE_ABI, 0, 0))

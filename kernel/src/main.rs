@@ -80,13 +80,14 @@ const SHELL_RESTART_LIMIT: usize = 5;
 const SHELL_RESTART_WINDOW_MS: u64 = 60_000;
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 6] = [
+static PROGRAMS: [(&str, &[u8]); 7] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
     ("ticker", include_bytes!("../../target/signed/ticker")),
     ("spin", include_bytes!("../../target/signed/spin")),
     ("crash", include_bytes!("../../target/signed/crash")),
+    ("sysprobe", include_bytes!("../../target/signed/sysprobe")),
 ];
 
 /// Logs the first HID report each legacy controller delivers per device role.
@@ -1056,6 +1057,7 @@ fn efi_main() -> Status {
     assert!(paging::user_policy_self_check(), "user paging policy failed");
     klog!("[ ok ] User paging policy: W^X and complete syscall buffer validation");
     proc::init();
+    proc::set_boot_unix(rtc::read().epoch());
     arch::idt::init();
     x86_64::instructions::interrupts::int3();
     let bp = arch::idt::BREAKPOINTS.load(Ordering::SeqCst);
@@ -1135,6 +1137,8 @@ fn efi_main() -> Status {
     let mut session = Session::new(fs, host, user);
     #[cfg(not(feature = "test-accounts"))]
     let mut session = Session::new_locked(fs, host);
+    // The Terminal is text-only on every image except the scripted diagnostic one.
+    session.strict_surface = !TEST_SERIAL;
     {
         let mut drives = core::mem::take(&mut session.host.hw.drives);
         mount_others(&mut session.fs, others, &mut drives, now.epoch());
@@ -1316,6 +1320,7 @@ fn efi_main() -> Status {
             redraw = Redraw::Full;
         }
         udrv::serve(media_topology, &mut |l| klog!("{}", l));
+        proc::serve_memory();
         session.s.host.drivers.watch(&mut |l| klog!("{}", l));
         let out = proc::collect();
         if !out.is_empty() {

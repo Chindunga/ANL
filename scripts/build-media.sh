@@ -22,7 +22,7 @@ for meta in userland/drivers/*.adp.meta; do
   PACKAGES+=("target/packages/$package")
 done
 cargo run -q --release --locked -p aurora-sign -- target/keys target/signed \
-  "$U/aush" "$U/hello" "$U/primes" "$U/ticker" "$U/spin" "$U/crash" "$U/intel-hsw-probe" "app:userland/apps/appdemo.manifest:$U/appdemo" "app:userland/apps/hello-tool.manifest:$U/hello" "${PACKAGES[@]}"
+  "$U/aush" "$U/hello" "$U/primes" "$U/ticker" "$U/spin" "$U/crash" "$U/sysprobe" "$U/intel-hsw-probe" "app:userland/apps/appdemo.manifest:$U/appdemo" "app:userland/apps/hello-tool.manifest:$U/hello" "${PACKAGES[@]}"
 K=target
 FLAGS=()
 OUT=target/aurora-install.img

@@ -56,7 +56,7 @@ pub const T_HERO: f32 = 76.0;
 pub const T_SECTION: f32 = 17.0;
 
 /// Release shown in Settings and on the sign-in screen.
-pub const RELEASE: &str = "0.9.0 \"Lumen\"";
+pub const RELEASE: &str = "0.11.0 \"Prism\"";
 
 /// Surface palette for light and dark appearance (Files, Notes, Settings).
 #[derive(Clone, Copy, PartialEq)]
@@ -75,3 +75,11 @@ pub const DARK: Pal = Pal {
     surface: rgb(0x10, 0x14, 0x1E), surface2: rgb(0x0B, 0x0E, 0x16), rail: rgb(0x0C, 0x10, 0x18), card: rgb(0x17, 0x1C, 0x28),
     hairline: rgb(0x23, 0x2A, 0x38), hover: rgb(0x1E, 0x25, 0x33),
 };
+
+/// Prism accent swatches offered in Settings > Appearance.
+pub const PRISM: [(&str, Color); 8] = [
+    ("Coral", rgb(0xFF, 0x6B, 0x5B)), ("Amber", rgb(0xFF, 0xB0, 0x20)), ("Lime", rgb(0x8B, 0xD4, 0x50)), ("Teal", rgb(0x2D, 0xD4, 0xBF)),
+    ("Sky", rgb(0x38, 0xB6, 0xFF)), ("Indigo", rgb(0x63, 0x66, 0xF1)), ("Violet", rgb(0xA8, 0x55, 0xF7)), ("Magenta", rgb(0xEC, 0x48, 0x99)),
+];
+/// Wallpapers drawn by the desktop itself (`chrome::wallpaper_kind`).
+pub const WALLPAPERS: [&str; 3] = ["Borealis", "Bloom", "Dusk"];

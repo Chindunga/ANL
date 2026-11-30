@@ -58,3 +58,6 @@ for the keyboard-driven smoke test. It checks a signed `hello` reading the
 new version at runtime and a signed `ticker` using existing calls without
 negotiation. Cross-release testing with retained signed binaries remains
 open.
+
+## Version 1.1
+Console ABI 1.1 (`0x0000_0001_0000_0001`) adds the calls 0x70 to 0x75 described in `docs/KERNEL.md`. Version 1.0 callers keep working.

@@ -40,6 +40,7 @@ fn main() {
     std::fs::create_dir_all("target/preview").unwrap();
     let only = std::env::args().nth(1).unwrap_or_default();
     if only == "lumen" { lumen(&mut d, &mut s); return; }
+    if only == "look" { look(&mut d, &mut s); return; }
     if only == "perms" { perms(&mut d, &mut s); return; }
     if only == "disks" { disks(&mut d, &mut s); return; }
     let t = Instant::now();
@@ -180,4 +181,19 @@ fn perms(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     d.soft.sel = None;
     d.prompt = Some((PromptReq { app: "appdemo".into(), perm: 2, what: "change your files".into() }, 0));
     d.render(); save(&d.back, "prompt");
+}
+
+fn look(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
+    let click = |d: &mut Desktop, s: &mut Session<RamDisk, Sim>, x: i32, y: i32| {
+        d.handle(Event::Pointer { x, y }, s); d.handle(Event::Button(true), s); d.handle(Event::Button(false), s);
+    };
+    d.ensure_open(aurora_gfx::App::Settings, s);
+    click(d, s, 380 + 16 + 2 * 118 + 50, 84 + 46 + 18);
+    d.render(); save(&d.back, "look-borealis");
+    for (i, name) in ["bloom", "dusk"].iter().enumerate() {
+        d.set_look(i + 1, Some(i * 4));
+        d.render(); save(&d.back, &format!("look-{name}"));
+    }
+    d.set_look(1, None); d.set_theme(true);
+    d.render(); save(&d.back, "look-bloom-dark");
 }

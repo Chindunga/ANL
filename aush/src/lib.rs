@@ -68,6 +68,10 @@ pub const PIN_HOLD_MS: u64 = 30_000;
 pub const SEARCH_ROOTS: [&str; 8] = ["/home", "/root", "/public", "/tmp", "/System/Applications", "/Applications", "/opt/aura", "/media"];
 pub const APPS: [&str; 7] = ["Files", "Terminal", "Find", "Settings", "Notes", "Task Manager", "Software"];
 
+#[allow(dead_code)]
+#[path = "../../abi/syscall.rs"]
+pub mod sysabi;
+
 pub struct Session<D: BlockDevice, H: Host> {
     /// One tree: the AuraFS root plus every disk under /media.
     pub fs: Vfs<D>,
@@ -81,6 +85,9 @@ pub struct Session<D: BlockDevice, H: Host> {
     hold_until: u64,
     enrollment: Option<PendingEnrollment>,
     fixtures: bool,
+    /// The Terminal runs text commands only. Graphical calls (open, theme, away,
+    /// shut) belong to the desktop; diagnostic builds turn this off to script it.
+    pub strict_surface: bool,
 }
 
 /// Daily sleep/wake schedule (`sleep=HH:MM`, `wake=HH:MM`).
@@ -179,7 +186,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         for a in &accounts { if a.vault.is_some() { fs.require_encryption(a.uid); } }
         let me = Account { uid: 65534, name: "guest".into(), admin: false, pin: String::new(), home: "/public".into(), vault: None };
         Self { fs: Vfs::new(fs), host, accounts, cwd: me.home.clone(), me, index: Index::new(), index_dirty: true,
-            fails: 0, hold_until: 0, enrollment, fixtures: false }
+            fails: 0, hold_until: 0, enrollment, fixtures: false, strict_surface: true }
     }
 
     fn check_hold(&self) -> Result<(), String> {
@@ -446,7 +453,24 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 return;
             }
         }
+        if self.strict_surface && graphical(id) {
+            out.push(err(name, format!("this is a desktop action: {}", desktop_hint(id))));
+            return;
+        }
         match id {
+            SYSCALLS => {
+                let want = a.first().copied();
+                out.push(format!("{}Kernel system calls  -  ABI 1.{}  (int 0x80, number in rax, arguments in rdi rsi rdx r10)", style::HEAD, sysabi::ABI_MINOR));
+                out.push(format!("{}  No.   Name        Arguments              Class    Who     What", style::DIM));
+                let mut n = 0;
+                for c in sysabi::TABLE.iter().filter(|c| want.is_none_or(|w| c.class.label() == w)) {
+                    let who = match c.who { sysabi::Who::Any => "any", sysabi::Who::Driver => "driver", sysabi::Who::Kernel => "kernel" };
+                    out.push(format!("  {:#04x}  {:<11} {:<22} {:<8} {:<7} {}", c.nr, c.name, c.args, c.class.label(), who, c.about));
+                    n += 1;
+                }
+                if n == 0 { out.push(err(name, "classes: process, time, memory, ipc, console, service, driver")); return; }
+                out.push(format!("{}  Calls added in ABI 1.1 return a negative errno on failure (up to -4095); older calls return -1.", style::DIM));
+            }
             CALLS_ => {
                 if let Some(w) = a.first() {
                     match resolve(w).and_then(def) {

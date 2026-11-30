@@ -93,3 +93,9 @@ Type stays Inter (17 px section heads, 76 px hero clock) and JetBrains Mono.
   sent to the device, so the redraw rules above (damage only, the Player's
   stage only while playing) also keep the virtio traffic small.
 - A user guide for the Player is in [PLAYER.md](PLAYER.md).
+
+## Prism (0.11.0): colour system
+- Accent palette of eight swatches (Coral, Amber, Lime, Teal, Sky, Indigo, Violet, Magenta) plus Auto, which follows the wallpaper.
+- Wallpapers: Borealis (dark aurora), Bloom (light silk ribbons), Dusk (sunset ridges). Chosen in Settings > Appearance with light and dark modes.
+- Each app has its own hue, used for its dock icon and a soft tint at the top of its window.
+- Inspiration came from the eight images uploaded by the project owner (activity monitor, folder cards, dashboards, sign-in, toast, Files on silk ribbons). The Pinterest boards themselves were not provided, and nothing was copied.

@@ -16,6 +16,7 @@ use crate::provider::SignInMode;
 use crate::provider::{PermGroup, PromptReq, Answer, Effect, Found, MediaCtl, Provider};
 use crate::task_manager::{self, Layout as TaskLayout, View as TaskView};
 use crate::text::Fonts;
+use crate::icons;
 use crate::theme::*;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -37,6 +38,13 @@ pub enum App { Terminal, Files, Notes, Settings, Player, TaskManager, Software }
 
 impl App {
     const ALL: [App; 7] = [App::Terminal, App::Files, App::Notes, App::Settings, App::Player, App::TaskManager, App::Software];
+    pub fn icon(&self) -> icons::AppIcon {
+        match self {
+            App::Terminal => icons::AppIcon::Terminal, App::Files => icons::AppIcon::Files, App::Notes => icons::AppIcon::Notes,
+            App::Settings => icons::AppIcon::Settings, App::Player => icons::AppIcon::Player,
+            App::TaskManager => icons::AppIcon::TaskManager, App::Software => icons::AppIcon::Software,
+        }
+    }
     pub fn name(&self) -> &'static str {
         match self { App::Terminal => "Terminal", App::Files => "Files", App::Notes => "Notes", App::Settings => "Settings", App::Player => "Player", App::TaskManager => "Task Manager", App::Software => "Software" }
     }
@@ -158,6 +166,7 @@ pub struct Desktop {
     pub h: usize,
     pub fonts: Fonts,
     wall: Canvas,
+    wall_kind: usize,
     under: Canvas,
     pub back: Canvas,
     pub wins: Vec<Win>,
@@ -216,7 +225,7 @@ impl Desktop {
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            w, h, fonts, under: Canvas::new(w, h, 0), back: Canvas::new(w, h, 0), wall, wins: Vec::new(), accent, clock,
+            w, h, fonts, under: Canvas::new(w, h, 0), back: Canvas::new(w, h, 0), wall, wins: Vec::new(), wall_kind: 0, accent, clock,
             term: TermState { lines: boot_log, input: String::new(), history: Vec::new(), hist_pos: 0, prompt: p.prompt(), scroll: 0 },
             files: FilesState { path: home.clone(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new() },
             notes: NotesState { path: String::new(), text: String::new(), note: String::new(), scroll: 0 },
@@ -1210,11 +1219,13 @@ impl Desktop {
             if sysui::settings_tab(i).contains(lx, ly) {
                 self.settings.page = i;
                 if i == 1 { self.refresh_perms(p, None); }
+                if i == 2 { self.ensure_thumbs(); }
                 self.trace.push(format!("settings: page {}", sysui::SETTINGS_PAGES[i]));
                 self.mark(App::Settings);
                 return;
             }
         }
+        if self.settings.page == 2 { self.look_click(lx, ly); return; }
         if self.settings.page != 1 { return; }
         let (w, h) = (r.w, r.h);
         for slot in 0..sysui::perm_capacity(h) {
@@ -1249,10 +1260,58 @@ impl Desktop {
         }
     }
 
+    /// Mode, wallpaper and accent choices on the Appearance page.
+    fn look_click(&mut self, lx: f32, ly: f32) {
+        for i in 0..2 {
+            if sysui::mode_rect(i).contains(lx, ly) { self.set_theme(i == 1); self.mark(App::Settings); return; }
+        }
+        for i in 0..WALLPAPERS.len() {
+            if sysui::wall_rect(i).contains(lx, ly) { self.set_look(i, self.settings.look.accent); return; }
+        }
+        for i in 0..=PRISM.len() {
+            if sysui::swatch_rect(i).contains(lx, ly) { self.set_look(self.settings.look.wall, i.checked_sub(1)); return; }
+        }
+    }
+
+    /// Applies a wallpaper and accent (None follows the wallpaper) and redraws everything.
+    pub fn set_look(&mut self, wall: usize, accent: Option<usize>) {
+        let wall = wall.min(WALLPAPERS.len() - 1);
+        if self.settings.look.wall != wall || self.wall_kind != wall {
+            self.wall = chrome::wallpaper_kind(wall, self.w, self.h);
+            self.wall_kind = wall;
+            self.lock_bg = None;
+        }
+        self.settings.look.wall = wall;
+        self.settings.look.accent = accent.filter(|&a| a < PRISM.len());
+        self.accent = match self.settings.look.accent { Some(a) => PRISM[a].1, None => chrome::accent_from(&self.wall) };
+        self.restyle_sprite();
+        for w in &mut self.wins { w.dirty = true; }
+        self.under_dirty = true;
+        self.mark(App::Settings);
+        self.trace.push(format!("look: {} wallpaper, accent {}", WALLPAPERS[wall], accent.and_then(|a| PRISM.get(a)).map(|c| c.0).unwrap_or("auto")));
+    }
+
+    fn restyle_sprite(&mut self) {
+        self.sprite = chrome::cursor_sprite(self.accent);
+    }
+
+    /// Builds the wallpaper thumbnails the first time Appearance is shown.
+    fn ensure_thumbs(&mut self) {
+        if self.settings.look.thumbs.len() == WALLPAPERS.len() { return; }
+        let mut v = Vec::new();
+        for k in 0..WALLPAPERS.len() {
+            let full = if k == self.wall_kind { None } else { Some(chrome::wallpaper_kind(k, self.w, self.h)) };
+            v.push(chrome::thumbnail(full.as_ref().unwrap_or(&self.wall), sysui::THUMB_W as usize, sysui::THUMB_H as usize));
+        }
+        self.settings.look.thumbs = v;
+    }
+
     fn settings_key(&mut self, k: Key, p: &mut dyn Provider) -> Redraw {
         if k == Key::Tab || k == Key::BackTab {
-            self.settings.page = 1 - self.settings.page;
+            let n = sysui::SETTINGS_PAGES.len();
+            self.settings.page = if k == Key::Tab { (self.settings.page + 1) % n } else { (self.settings.page + n - 1) % n };
             if self.settings.page == 1 { self.refresh_perms(p, None); }
+            if self.settings.page == 2 { self.ensure_thumbs(); }
             self.mark(App::Settings);
             return Redraw::Full;
         }
@@ -1528,6 +1587,7 @@ impl Desktop {
             App::Player => apps::player(cv, fonts, player, *accent),
             App::TaskManager => unreachable!("separate compositor pass"),
         }
+        chrome::wash(cv, icons::hue(win.app.icon()), pal.dark);
         win.dirty = false;
     }
 

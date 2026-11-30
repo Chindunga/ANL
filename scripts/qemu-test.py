@@ -1387,6 +1387,43 @@ if os.environ.get("ONLY") == "app-permissions":
     print("FAILURES:", failures) if failures else print("APP PACKAGE AND PERMISSION SMOKE PASSED")
     sys.exit(1 if failures else 0)
 
+def prism_smoke():
+    """Kernel ABI 1.1 probe and the Prism Appearance settings page."""
+    def require(pat, after=0):
+        if not wait_for(pat, after, 40):
+            raise RuntimeError(f"prism workflow did not reach {pat!r}")
+    disk = "target/prism-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    q = Qemu("prism", DISK=disk)
+    try:
+        require(r"frame: [^\n]*locked=true")
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        n = q.mark()
+        q.run("run sysprobe", r"sysprobe: done")
+        for pat in [r"mem_grow ok", r"oversized[^\n]*refused", r"queued 4", r"full queue refused",
+                    r"first message from \d+ is m0", r"unknown process refused", r"short buffer refused"]:
+            require(pat, n)
+        q.run("syscalls memory", r"out: [^\n]*mem_grow")
+        n = q.mark(); q.click(20, 16); require(r"wm: open Settings", n)
+        n = q.mark(); q.click(687, 148); require(r"settings: page Appearance", n)
+        time.sleep(0.5); q.shot("settings-appearance")
+        n = q.mark(); q.click(710, 326); require(r"look: Bloom wallpaper", n)
+        n = q.mark(); q.click(721, 455); require(r"accent Violet", n)
+        time.sleep(0.5); q.shot("look-bloom")
+        n = q.mark(); q.click(924, 326); require(r"look: Dusk wallpaper", n)
+        time.sleep(0.5); q.shot("look-dusk")
+    finally:
+        q.quit()
+
+
+if os.environ.get("ONLY") == "prism":
+    prism_smoke()
+    print("FAILURES:", failures) if failures else print("PRISM KERNEL ABI AND APPEARANCE SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
 if os.environ.get("ONLY") == "task-manager":
     task_manager_smoke()
     print("FAILURES:", failures) if failures else print("TASK MANAGER SMOKE PASSED")

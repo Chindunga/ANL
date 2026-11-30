@@ -46,7 +46,7 @@ fn pill(cv: &mut Canvas, f: &mut Fonts, x: f32, y: f32, text: &str, c: Color, pa
 
 // ---------------------------------------------------------------- Settings tabs
 
-pub const SETTINGS_PAGES: [&str; 2] = ["About", "Permissions"];
+pub const SETTINGS_PAGES: [&str; 3] = ["About", "Permissions", "Appearance"];
 pub fn settings_tab(i: usize) -> Rect { Rect::new(16.0 + i as f32 * 118.0, TITLE_H + 4.0, 110.0, 28.0) }
 
 pub fn settings_tabs(cv: &mut Canvas, f: &mut Fonts, page: usize, acc: Color, pal: &Pal) {
@@ -337,4 +337,82 @@ pub fn permission_prompt(cv: &mut Canvas, f: &mut Fonts, req: &PromptReq, focus:
     button(cv, f, l.once, PROMPT_BUTTONS[1], false, focus == 1, acc, pal);
     button(cv, f, l.always, PROMPT_BUTTONS[2], true, focus == 2, acc, pal);
     let _ = pill;
+}
+
+// ---------------------------------------------------------------- Settings > Appearance
+
+/// The desktop's look: wallpaper, accent (None follows the wallpaper) and cached thumbnails.
+#[derive(Default)]
+pub struct LookState { pub wall: usize, pub accent: Option<usize>, pub thumbs: Vec<Canvas> }
+
+pub const THUMB_W: f32 = 200.0;
+pub const THUMB_H: f32 = 112.0;
+fn look_top() -> f32 { TITLE_H + 44.0 }
+pub fn mode_rect(i: usize) -> Rect { Rect::new(16.0 + i as f32 * 136.0, look_top() + 22.0, 128.0, 34.0) }
+pub fn wall_rect(i: usize) -> Rect { Rect::new(16.0 + i as f32 * (THUMB_W + 14.0), look_top() + 96.0, THUMB_W, THUMB_H) }
+/// Index 0 is Auto (from the wallpaper); 1..=8 are the Prism swatches.
+pub fn swatch_rect(i: usize) -> Rect { Rect::new(16.0 + i as f32 * 44.0, look_top() + 264.0, 34.0, 34.0) }
+
+fn section(cv: &mut Canvas, f: &mut Fonts, y: f32, label: &str, pal: &Pal) {
+    f.draw(cv, Face::Semibold, T_LABEL, 18.0, y, label, pal.ink3, 1.0, 1.2);
+}
+
+pub fn appearance(cv: &mut Canvas, f: &mut Fonts, look: &LookState, dark: bool, acc: Color, pal: &Pal) {
+    let t = look_top();
+    section(cv, f, t + 12.0, "MODE", pal);
+    for (i, name) in ["Light", "Dark"].iter().enumerate() {
+        let r = mode_rect(i);
+        let on = dark == (i == 1);
+        if on {
+            cv.fill_rrect(r.x, r.y, r.w, r.h, 17.0, mix(acc, BLACK, 0.38), 1.0);
+            f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + 22.0, name, WHITE, 1.0);
+        } else {
+            cv.fill_rrect(r.x, r.y, r.w, r.h, 17.0, pal.card, 1.0);
+            f.draw_centered(cv, Face::Regular, T_BODY, r.x + r.w * 0.5, r.y + 22.0, name, pal.ink2, 1.0);
+        }
+    }
+    section(cv, f, t + 84.0, "WALLPAPER", pal);
+    for (i, name) in WALLPAPERS.iter().enumerate() {
+        let r = wall_rect(i);
+        if let Some(th) = look.thumbs.get(i) {
+            cv.shadow(r.x, r.y + 2.0, r.w, r.h, 14.0, 8.0, 0x101426, 0.18);
+            cv.shape((r.x, r.y, r.x + r.w, r.y + r.h), |px, py| crate::canvas::sd_rrect(px, py, r.x, r.y, r.w, r.h, 14.0),
+                |px, py| { let (x, y) = (((px - r.x) as usize).min(th.w - 1), ((py - r.y) as usize).min(th.h - 1)); th.px[y * th.w + x] }, 1.0);
+        }
+        if look.wall == i { cv.stroke_rrect(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0, 17.0, 3.0, acc, 1.0); }
+        f.draw(cv, if look.wall == i { Face::Semibold } else { Face::Regular }, T_BODY, r.x + 4.0, r.y + r.h + 22.0, name, if look.wall == i { pal.ink } else { pal.ink2 }, 1.0, 0.0);
+    }
+    section(cv, f, t + 252.0, "ACCENT", pal);
+    for i in 0..=PRISM.len() {
+        let r = swatch_rect(i);
+        let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+        if i == 0 {
+            // Auto: the whole Prism in one disc.
+            cv.shape((cx - 15.0, cy - 15.0, cx + 15.0, cy + 15.0),
+                |px, py| libm::sqrtf((px - cx) * (px - cx) + (py - cy) * (py - cy)) - 15.0,
+                |px, py| sector_color(px - cx, py - cy), 1.0);
+            cv.fill_circle(cx, cy, 6.5, pal.card, 1.0);
+        } else {
+            cv.fill_circle_grad(cx, cy, 15.0, mix(PRISM[i - 1].1, WHITE, 0.30), PRISM[i - 1].1, 1.0);
+        }
+        let sel = if look.accent.map(|a| a + 1) == Some(i) || (look.accent.is_none() && i == 0) { true } else { false };
+        if sel { cv.stroke_circle(cx, cy, 19.0, 2.5, pal.ink, 1.0); }
+    }
+    let name = match look.accent { Some(a) => PRISM[a].0, None => "Auto (from wallpaper)" };
+    f.draw(cv, Face::Regular, T_BODY, 16.0 + 9.0 * 44.0 + 6.0, swatch_rect(0).y + 22.0, name, pal.ink2, 1.0, 0.0);
+
+    // Live preview in the chosen accent.
+    let y = t + 322.0;
+    cv.fill_rrect(16.0, y, cv.w as f32 - 32.0, 70.0, 16.0, pal.card, 1.0);
+    cv.fill_rrect(32.0, y + 18.0, 108.0, 34.0, 11.0, mix(acc, BLACK, 0.38), 1.0);
+    f.draw_centered(cv, Face::Semibold, T_BODY, 86.0, y + 40.0, "Preview", WHITE, 1.0);
+    toggle(cv, Rect::new(158.0, y + 23.0, 46.0, 24.0), true, false, acc, pal);
+    pill(cv, f, 224.0, y + 25.0, "Selected", acc, pal);
+    cv.fill_rrect(316.0, y + 31.0, cv.w as f32 - 316.0 - 40.0, 8.0, 4.0, pal.hairline, 1.0);
+    cv.fill_rrect(316.0, y + 31.0, (cv.w as f32 - 316.0 - 40.0) * 0.62, 8.0, 4.0, acc, 1.0);
+}
+
+fn sector_color(dx: f32, dy: f32) -> Color {
+    let ang = { let v = libm::atan2f(dy, dx) / (2.0 * core::f32::consts::PI) + 0.5; v - libm::floorf(v) };
+    PRISM[((ang * 8.0) as usize) % 8].1
 }
