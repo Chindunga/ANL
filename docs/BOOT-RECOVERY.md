@@ -24,7 +24,31 @@ The signature authenticates the EFI executable, not the disk image as a whole.
 In particular, the enrollment verifier is separate and the SHA-256 media
 manifest is not authenticated. The installer does not require Secure Boot to
 be enabled; it reports the mode returned by firmware. Measured boot, TPM-backed
-key protection, signed atomic updates, and anti-rollback remain separate work.
+key protection and boot-time update enforcement remain separate work.
+
+## Sign and verify an EFI update manifest offline
+
+`aurora-update` takes an operator-managed, raw 32-byte Ed25519 signing seed.
+Keep it offline and use a dedicated update key, separate from UEFI signing
+keys. On Unix the seed must not be readable by group or others. Supply the
+trusted public key independently of the package being checked.
+
+```sh
+cargo run -p aurora-sign --bin aurora-update -- pub update.seed trusted.pub
+cargo run -p aurora-sign --bin aurora-update -- sign update.seed 42 aurora.efi aurora.manifest
+cargo run -p aurora-sign --bin aurora-update -- verify trusted.pub aurora.efi aurora.manifest
+```
+
+Sign the exact EFI bytes to distribute, after Authenticode signing if used.
+The detached manifest binds the generation, payload size, and SHA-256
+digest. The tool does not install an update or change firmware state.
+
+The A/B policy library models staging a newer verified image in the inactive
+slot, allowing one trial, falling back to the last confirmed slot if not
+acknowledged, and advancing the version floor only on confirmation. It is
+not wired into boot. Durable slot writes and trial state, boot-time payload
+reverification, a protected version floor, production key enrollment and
+revocation, and authenticated recovery must be implemented before deployment.
 
 ## Check or recover an AuraFS image offline
 

@@ -63,8 +63,9 @@ size, then increments the mount count.
 | 92 | 4 | parent directory inode |
 | 124 | 4 | CRC-32 of bytes 0..124 |
 
-Files are allocated as runs of contiguous blocks (extents) using first-fit, so
-a typical file needs a single extent.
+Files are allocated as runs of contiguous blocks (extents). The allocator
+prefers the smallest single run that fits, otherwise it takes larger runs
+first to limit fragmentation.
 
 ## Directory records
 
@@ -78,25 +79,35 @@ A directory's data is a packed list of records:
 | 1 | name length (1..255) |
 | n | name (UTF-8, no `/`) |
 
-## Journal (version 2)
+## Copy-on-write and journal (version 2)
 
-Every operation (create, write, move, delete, share, ...) is staged in memory
-as a set of whole blocks and committed as one transaction:
+A file or directory replacement writes fresh extents, including any overflow
+extent block. The allocator does not reuse blocks referenced by the committed
+version until a later transaction. Mount validates that live extents are
+allocated, in range, and not shared between inodes.
 
-1. The staged blocks are written to journal blocks 1..n, then flushed.
-2. The journal header (block 0 of the journal) is written and flushed:
+1. Replacement data blocks are written to free space and flushed.
+2. The new inode, bitmap, and superblock blocks are written to journal blocks
+   1..n, then flushed.
+3. The journal header (block 0 of the journal) is written and flushed:
    magic `AURAJNL1`, sequence (8 bytes at 8), block count n (at 16),
    committed flag 1 (at 20), CRC-32 of the staged data (at 24), the n home
    block numbers (8 bytes each from 32), and a CRC-32 of the header (at 4092).
-3. The blocks are written to their home locations and flushed.
-4. The header is rewritten with the committed flag 0 and flushed before
+4. The metadata blocks are written to their home locations and flushed.
+5. The header is rewritten with the committed flag 0 and flushed before
    the journal can be reused.
 
-On mount, a header with a valid CRC and committed flag 1 is replayed (step 3
-and 4 repeated). A header or data CRC mismatch means the crash happened
-before the commit point, so the old state stands. Either way the volume holds
-the complete old state or the complete new state. A transaction larger than
-the journal (up to 504 blocks) is written in place and counted as unjournaled.
+On mount, a valid committed journal can be replayed (steps 4 and 5). This
+preserves the old or new file under the tested whole-block and flush model.
+A checksum mismatch is not proof that the crash happened before commit.
+File contents do not consume journal slots; if the metadata alone will not
+fit, the operation fails before writing. Whole-extent replacement needs
+enough free space for the new data while retaining the old data. Renaming
+or deleting can also need workspace to replace a directory's contents.
+This is not snapshotting, reflinking, or secure erasure. The v1 format still lacks
+atomic metadata updates, and a torn primary superblock or a device that
+does not honor flushes is outside the tested guarantees.
+
 A device write or flush error during commit blocks later disk commits on the
 same mount. Stop using that mount and remount the volume so journal recovery
 can run. An error can occur after the commit point: it does not prove the

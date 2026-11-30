@@ -22,6 +22,7 @@ pub mod aead;
 pub mod kdf;
 pub mod sealbox;
 pub mod sign;
+pub mod update;
 
 pub fn hex(b: &[u8]) -> String {
     const H: &[u8; 16] = b"0123456789abcdef";

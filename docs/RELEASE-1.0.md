@@ -7,11 +7,22 @@ of a physical boot or as approval to tag a stable 1.0 release.
 | --- | --- |
 | Kernel and storage input validation | Physical block wrappers reject out-of-range requests and short or misaligned buffers. AuraFS validates volume layout and journal destinations before replay. Ethernet rejects erroneous, oversized, or incomplete receive frames. These changes do not constitute an independent audit. |
 | Account provisioning | [One-time enrollment and setup-code reset](ENROLLMENT.md) passed host and QEMU regression checks. The public password is retired; previously changed passwords are preserved. Enrolled-account recovery, secure migration of old keys, and physical validation remain open. |
-| Boot and updates | Started. Optional Authenticode signing verifies the EFI kernel before packaging. The preview gate checks signed acceptance and unsigned rejection using disposable OVMF lab keys. TPM measurement, key sealing, authentication of enrollment metadata, production keys and revocation, signed atomic updates, and authorized rollback remain open. See [Boot and recovery](BOOT-RECOVERY.md). |
+| Boot and updates | Started. Optional Authenticode signing verifies the EFI kernel before packaging. The preview gate checks signed acceptance and unsigned rejection using disposable OVMF lab keys. An offline signed EFI manifest and host-tested A/B policy are implemented. Durable boot-slot selection, on-device activation and rollback enforcement, TPM measurement and key sealing, authentication of enrollment metadata, and production keys and revocation remain open. See [Boot and recovery](BOOT-RECOVERY.md). |
 | Kernel and DMA isolation | Started. Boot validates 4 KiB PE image permissions with supervisor write protection; the second CPU checks its own NX and write protection at entry. The AP and S3 trampoline pages are explicit exceptions. User program aliases, native DMA containment, and moving Player's decoder out of ring 0 remain open. |
-| Power loss and data protection | Started. A journal commit now flushes its cleared header and fences further writes after commit I/O errors until remount. Host tests model failed barriers, and the offline tool can recover to a new checked image. Oversized transactions still fall back to in-place writes. Physical durability, whole-volume protection, enrolled-admin recovery, and old-key migration remain open. |
+| Power loss and data protection | Started. AuraFS v2 writes replacement extents to free blocks and flushes them before journaling metadata. It rejects oversized metadata rather than falling back to in-place writes, and fences further writes after commit I/O errors until remount. Host tests model failed barriers and exhausted space; the offline tool can recover to a new checked image. Physical durability, torn-superblock recovery, whole-volume protection, enrolled-admin recovery, and old-key migration remain open. |
 | Supported 1.0 scope | Defined below as a candidate only. The preview suite is a regression gate, not release approval or evidence for unsupported configurations. |
 | Physical hardware and independent verification | Open. Boot independent x86-64 UEFI systems and capture firmware, CPU, storage, USB and display evidence. GPU busy counters need a verified hardware provider. Obtain independent security review. |
+
+## Copy-on-write and signed update milestone
+
+- **AuraFS:** Host tests replace a file larger than the journal, interrupt
+  each of the five flush phases in turn, and check both the visible data after
+  remount and that the former extents were not overwritten. Further tests
+  cover space exhaustion, oversized metadata, and an inconsistent bitmap.
+- **Update policy:** Host tests cover signature and payload binding, fallback
+  when a trial is not confirmed, and version-floor advancement only after
+  confirmation. Reboot is modeled in the host test; the policy does not yet
+  control the boot loader.
 
 ## First 1.0 hardening milestone
 
@@ -74,6 +85,9 @@ AURORA_GATE_DISPOSABLE=1 bash scripts/release-gate.sh
 
 Isolate the process from the host network. This command writes test media and
 dummy credentials under that checkout's `target/`; do not distribute them.
+It also signs the built EFI payload with a public test seed, verifies the
+manifest with a separate public key file, and checks rejection of a modified
+payload. This is an offline manifest check, not a boot-slot integration test.
 Passing it does not approve updates, crash safety on physical storage, or a
 stable release. The stable gate additionally needs a verified install/update/
 rollback/restore cycle, documented hardware coverage, and an independent review.

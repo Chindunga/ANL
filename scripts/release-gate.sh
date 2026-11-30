@@ -32,6 +32,21 @@ fi
 sha256sum -c "$work/sha256"
 
 bash scripts/build-media.sh
+
+# Dedicated public test seed, never a production update signing key.
+update() { cargo run --quiet --locked --offline -p aurora-sign --bin aurora-update -- "$@"; }
+head -c 32 /dev/zero > "$work/update.seed"
+efi=target/x86_64-aurora-uefi/release/aurora.efi
+update pub "$work/update.seed" "$work/update.pub"
+update sign "$work/update.seed" 1 "$efi" "$work/update.manifest"
+update verify "$work/update.pub" "$efi" "$work/update.manifest"
+cp "$efi" "$work/modified.efi"
+truncate -s +1 "$work/modified.efi"
+if update verify "$work/update.pub" "$work/modified.efi" "$work/update.manifest"; then
+  echo "The update verifier unexpectedly accepted a modified payload" >&2
+  exit 1
+fi
+
 ONLY=security-smoke RUN_BUILD=0 bash scripts/qemu-test.sh
 ONLY=accounts RUN_BUILD=0 bash scripts/qemu-test.sh
 

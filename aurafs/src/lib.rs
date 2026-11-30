@@ -22,11 +22,10 @@
 //!   protected and verified on load.
 //! * **Hashed directory records.** Each entry stores an FNV-1a name hash, so
 //!   lookups compare one integer before touching the name.
-//! * **Write-ahead journal (v2).** Every operation is staged in memory and
-//!   committed as one transaction: blocks go to the journal, a CRC-sealed
-//!   header marks it committed, then blocks are written home. For transactions
-//!   that fit the journal, the four durability barriers allow replay to
-//!   recover either the old or new state.
+//! * **Copy-on-write data, journaled metadata (v2).** Replacement file,
+//!   directory and overflow blocks are written to previously free space and
+//!   flushed before the journal publishes their metadata. Metadata that
+//!   cannot fit the journal is rejected before writing; v1 has no journal.
 //! * **Search-native.** [`AuraFs::walk`] streams exactly the entries a user
 //!   may see, which is what feeds the Universal Directory Search Protocol.
 #![no_std]
@@ -429,6 +428,9 @@ pub struct AuraFs<D: BlockDevice> {
     dev: D,
     sb: Super,
     bitmap: Vec<u8>,
+    /// The allocation map last published on disk. A block retired by the
+    /// current edit is not available until the metadata switch commits.
+    committed_bitmap: Vec<u8>,
     bitmap_dirty: Vec<bool>,
     itable: Vec<u8>,
     ovf: BTreeMap<u32, Vec<Extent>>,
@@ -487,7 +489,7 @@ impl<D: BlockDevice> AuraFs<D> {
         let zero = vec![0u8; BLOCK];
         for b in 0..data_start as u64 { dev.write_block(b, &zero)?; }
         let mut fs = Self {
-            dev, bitmap: vec![0u8; bitmap_blocks as usize * BLOCK], bitmap_dirty: vec![true; bitmap_blocks as usize],
+            dev, bitmap: vec![0u8; bitmap_blocks as usize * BLOCK], committed_bitmap: vec![0u8; bitmap_blocks as usize * BLOCK], bitmap_dirty: vec![true; bitmap_blocks as usize],
             itable: vec![0u8; itable_blocks as usize * BLOCK], ovf: BTreeMap::new(), sb, clock: now,
             pending: BTreeMap::new(), io_failed: false, stats: JournalStats::default(), keys: BTreeMap::new(), sealed: Default::default(),
         };
@@ -520,11 +522,12 @@ impl<D: BlockDevice> AuraFs<D> {
         }
         sb.mounts += 1;
         let n = sb.bitmap_blocks as usize;
-        let mut fs = Self { dev, sb, bitmap, bitmap_dirty: vec![false; n], itable, ovf: BTreeMap::new(), clock: now,
+        let mut fs = Self { dev, sb, committed_bitmap: bitmap.clone(), bitmap, bitmap_dirty: vec![false; n], itable, ovf: BTreeMap::new(), clock: now,
                             pending: BTreeMap::new(), io_failed: false, stats: JournalStats { replayed: replayed as u32, ..Default::default() },
                             keys: BTreeMap::new(), sealed: Default::default() };
         fs.load_overflow()?;
         fs.inode(ROOT)?; // root must verify
+        fs.validate_allocations()?;
         fs.commit()?;
         Ok(fs)
     }
@@ -545,6 +548,8 @@ impl<D: BlockDevice> AuraFs<D> {
 
     // ---- bitmap
     fn bit(&self, b: u32) -> bool { self.bitmap[b as usize / 8] & (1 << (b % 8)) != 0 }
+    fn committed_bit(&self, b: u32) -> bool { self.committed_bitmap[b as usize / 8] & (1 << (b % 8)) != 0 }
+    fn available(&self, b: u32) -> bool { !self.bit(b) && !self.committed_bit(b) }
     fn set_bit(&mut self, b: u32, v: bool) {
         let i = b as usize / 8;
         if v { self.bitmap[i] |= 1 << (b % 8); } else { self.bitmap[i] &= !(1 << (b % 8)); }
@@ -564,9 +569,9 @@ impl<D: BlockDevice> AuraFs<D> {
         let mut b = self.sb.data_start;
         let end = self.sb.total as u32;
         while b < end {
-            if self.bit(b) { b += 1; continue; }
+            if !self.available(b) { b += 1; continue; }
             let s = b;
-            while b < end && !self.bit(b) { b += 1; }
+            while b < end && self.available(b) { b += 1; }
             runs.push(Extent { start: s, len: b - s });
         }
         if runs.iter().map(|r| r.len as u64).sum::<u64>() < n as u64 { return Err(FsError::NoSpace); }
@@ -589,12 +594,53 @@ impl<D: BlockDevice> AuraFs<D> {
     }
 
     fn free_extents(&mut self, ex: &[Extent]) {
-        for e in ex { for b in e.start..e.start + e.len { self.set_bit(b, false); } }
+        for e in ex { for b in e.start..e.start + e.len {
+            self.set_bit(b, false);
+            self.pending.remove(&u64::from(b));
+        } }
+    }
+
+    /// A pre-commit error must not leave unpublished directory/inode changes
+    /// that a later sync could accidentally publish. Device failures during
+    /// commit are different: the outcome may be uncertain, so require remount.
+    fn edit<T>(&mut self, op: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.io_failed { return Err(FsError::Io); }
+        match op(self).and_then(|v| {
+            if !self.pending.is_empty() { self.commit()?; }
+            Ok(v)
+        }) {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                if !self.io_failed && (self.bitmap_dirty.iter().any(|&b| b) || !self.pending.is_empty()) {
+                    let restored = self.discard_edit();
+                    if restored.is_err() { self.io_failed = true; return Err(FsError::Io); }
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn discard_edit(&mut self) -> Result<()> {
+        let start = u64::from(self.sb.itable_start);
+        let end = start + u64::from(self.sb.itable_blocks);
+        for &blk in self.pending.range(start..end).map(|(blk, _)| blk) {
+            let off = (blk - start) as usize * BLOCK;
+            self.dev.read_block(blk, &mut self.itable[off..off + BLOCK])?;
+        }
+        self.pending.clear();
+        self.bitmap.copy_from_slice(&self.committed_bitmap);
+        self.bitmap_dirty.fill(false);
+        self.ovf.clear();
+        self.load_overflow()
     }
 
     /// Persists dirty bitmap blocks and the superblock.
     pub fn commit(&mut self) -> Result<()> {
         if self.io_failed { return Err(FsError::Io); }
+        let cap = (self.sb.journal_blocks as usize).saturating_sub(1).min(JOURNAL_TX_MAX);
+        let metadata = self.pending.range(1..u64::from(self.sb.data_start)).count()
+            + self.bitmap_dirty.iter().filter(|&&b| b).count() + 1;
+        if cap != 0 && metadata > cap { return Err(FsError::TooLarge); }
         for i in 0..self.bitmap_dirty.len() {
             if self.bitmap_dirty[i] {
                 let blk = self.sb.bitmap_start as u64 + i as u64;
@@ -610,6 +656,7 @@ impl<D: BlockDevice> AuraFs<D> {
         self.stage(0, b);
         let result = self.apply();
         if result.is_err() { self.io_failed = true; }
+        else { self.committed_bitmap.copy_from_slice(&self.bitmap); }
         result
     }
 
@@ -620,17 +667,29 @@ impl<D: BlockDevice> AuraFs<D> {
         self.dev.read_block(blk, buf)
     }
 
-    /// Writes the staged transaction: journal, seal, home locations, clear.
+    /// Flush unpublished extents, then publish their pointers and allocation
+    /// metadata through the journal. File size does not consume journal slots.
     fn apply(&mut self) -> Result<()> {
         if self.pending.is_empty() { return Ok(()); }
+        let data = self.pending.split_off(&u64::from(self.sb.data_start));
         let tx = core::mem::take(&mut self.pending);
+        for &b in data.keys() {
+            if b >= self.sb.total || self.committed_bit(b as u32) || !self.bit(b as u32) {
+                return Err(FsError::Corrupt);
+            }
+        }
+        if !data.is_empty() {
+            for (b, d) in &data { self.dev.write_block(*b, d)?; }
+            self.dev.flush()?;
+        }
         let cap = (self.sb.journal_blocks as usize).saturating_sub(1).min(JOURNAL_TX_MAX);
-        if cap == 0 || tx.len() > cap {
-            // v1 volume or an oversized transaction: write in place.
+        if cap == 0 {
+            // v1 is legacy and has no atomic metadata journal.
             self.stats.unjournaled += 1;
             for (b, d) in &tx { self.dev.write_block(*b, d)?; }
             return self.dev.flush();
         }
+        debug_assert!(tx.len() <= cap);
         let js = self.sb.journal_start as u64;
         let mut crc = Crc::new();
         for (i, (_, d)) in tx.iter().enumerate() {
@@ -716,6 +775,7 @@ impl<D: BlockDevice> AuraFs<D> {
         if b[0] == 0 { return Err(FsError::NotFound); }
         if rd32(b, 124) != crc32(&b[..124]) { return Err(FsError::Corrupt); }
         let count = rd32(b, 36) as usize;
+        if count > DIRECT + OVERFLOW_MAX { return Err(FsError::Corrupt); }
         let mut extents = Vec::with_capacity(count);
         for i in 0..count.min(DIRECT) {
             extents.push(Extent { start: rd32(b, 40 + i * 8), len: rd32(b, 44 + i * 8) });
@@ -728,8 +788,9 @@ impl<D: BlockDevice> AuraFs<D> {
         if count > DIRECT {
             // Overflow extent blocks are loaded into RAM at mount time.
             let v = self.ovf.get(&overflow).ok_or(FsError::Corrupt)?;
-            ino_v.extents.extend_from_slice(&v[..(count - DIRECT).min(v.len())]);
-        }
+            if v.len() != count - DIRECT { return Err(FsError::Corrupt); }
+            ino_v.extents.extend_from_slice(v);
+        } else if overflow != 0 { return Err(FsError::Corrupt); }
         Ok(ino_v)
     }
 
@@ -790,20 +851,15 @@ impl<D: BlockDevice> AuraFs<D> {
     }
 
     fn write_data(&mut self, ino: u32, n: &mut Inode, data: &[u8]) -> Result<()> {
-        let old = core::mem::take(&mut n.extents);
-        self.free_extents(&old);
-        if n.overflow != 0 { self.set_bit(n.overflow, false); self.ovf.remove(&n.overflow); n.overflow = 0; }
-        let need = ((data.len() + BLOCK - 1) / BLOCK) as u32;
-        let ex = match self.alloc_blocks(need) {
-            Ok(ex) => ex,
-            Err(e) => {
-                // Roll back: the old contents stay intact.
-                for x in &old { for b in x.start..x.start + x.len { self.set_bit(b, true); } }
-                n.extents = old;
-                return Err(e);
-            }
-        };
-        if ex.len() > DIRECT + OVERFLOW_MAX { self.free_extents(&ex); return Err(FsError::TooLarge); }
+        let need = u32::try_from(data.len().div_ceil(BLOCK)).map_err(|_| FsError::TooLarge)?;
+        let ex = self.alloc_blocks(need)?;
+        if ex.len() > DIRECT + OVERFLOW_MAX { return Err(FsError::TooLarge); }
+        let overflow = if ex.len() > DIRECT { self.alloc_blocks(1)?[0].start } else { 0 };
+        self.free_extents(&n.extents);
+        if n.overflow != 0 {
+            self.free_extents(&[Extent { start: n.overflow, len: 1 }]);
+            self.ovf.remove(&n.overflow);
+        }
         let mut buf = vec![0u8; BLOCK];
         let mut off = 0usize;
         for e in &ex {
@@ -815,16 +871,15 @@ impl<D: BlockDevice> AuraFs<D> {
                 off += take;
             }
         }
-        if ex.len() > DIRECT {
-            let ob = self.alloc_blocks(1)?[0].start;
+        if overflow != 0 {
             let mut blk = vec![0u8; BLOCK];
             let rest = &ex[DIRECT..];
             wr32(&mut blk, 0, rest.len() as u32);
             for (i, e) in rest.iter().enumerate() { wr32(&mut blk, 4 + i * 8, e.start); wr32(&mut blk, 8 + i * 8, e.len); }
-            self.stage(ob as u64, blk);
-            self.ovf.insert(ob, rest.to_vec());
-            n.overflow = ob;
+            self.stage(u64::from(overflow), blk);
+            self.ovf.insert(overflow, rest.to_vec());
         }
+        n.overflow = overflow;
         n.extents = ex;
         n.size = data.len() as u64;
         n.mtime = self.clock;
@@ -839,10 +894,38 @@ impl<D: BlockDevice> AuraFs<D> {
             if self.itable[o] == 0 { continue; }
             let ovf = rd32(&self.itable[o..o + INODE_SIZE], 88);
             if ovf == 0 { continue; }
+            if ovf < self.sb.data_start || u64::from(ovf) >= self.sb.total || !self.bit(ovf) { return Err(FsError::Corrupt); }
             self.dev.read_block(ovf as u64, &mut buf)?;
-            let n = (rd32(&buf, 0) as usize).min(OVERFLOW_MAX);
+            let n = rd32(&buf, 0) as usize;
+            if n > OVERFLOW_MAX { return Err(FsError::Corrupt); }
             let v = (0..n).map(|k| Extent { start: rd32(&buf, 4 + k * 8), len: rd32(&buf, 8 + k * 8) }).collect();
             self.ovf.insert(ovf, v);
+        }
+        Ok(())
+    }
+
+    /// The allocator must not trust a free bit for a live data extent.
+    fn validate_allocations(&self) -> Result<()> {
+        let mut seen = vec![0u8; self.bitmap.len()];
+        for ino in 1..self.sb.inode_count {
+            if self.itable[ino as usize * INODE_SIZE] == 0 { continue; }
+            let n = self.inode(ino)?;
+            let mut mark = |start: u32, len: u32| -> Result<()> {
+                let end = start.checked_add(len).ok_or(FsError::Corrupt)?;
+                if len == 0 || start < self.sb.data_start || u64::from(end) > self.sb.total { return Err(FsError::Corrupt); }
+                for b in start..end {
+                    let byte = &mut seen[b as usize / 8];
+                    let bit = 1 << (b % 8);
+                    if *byte & bit != 0 || !self.bit(b) { return Err(FsError::Corrupt); }
+                    *byte |= bit;
+                }
+                Ok(())
+            };
+            for e in &n.extents { mark(e.start, e.len)?; }
+            if n.overflow != 0 { mark(n.overflow, 1)?; }
+            if n.extents.iter().map(|e| u64::from(e.len)).sum::<u64>() != n.size.div_ceil(BLOCK as u64) {
+                return Err(FsError::Corrupt);
+            }
         }
         Ok(())
     }
@@ -964,13 +1047,15 @@ impl<D: BlockDevice> AuraFs<D> {
     pub fn key_of(&self, uid: u32) -> Option<[u8; 32]> { self.keys.get(&uid).copied() }
     /// Changes a node's owner (admin only).
     pub fn chown(&mut self, c: &Cred, path: &str, owner: u32) -> Result<()> {
+        self.edit(|fs| fs.chown_inner(c, path, owner))
+    }
+    fn chown_inner(&mut self, c: &Cred, path: &str, owner: u32) -> Result<()> {
         if !c.admin { return Err(FsError::Denied); }
         let ino = self.resolve(c, path)?;
         let mut n = self.inode(ino)?;
         if n.flags & F_ENCRYPTED != 0 { return Err(FsError::Busy); }
         n.owner = owner;
-        self.put_inode(ino, &n)?;
-        self.commit()
+        self.put_inode(ino, &n)
     }
     pub fn is_unlocked(&self, uid: u32) -> bool { self.keys.contains_key(&uid) }
     pub fn is_sealed(&self, uid: u32) -> bool { self.sealed.contains(&uid) }
@@ -1024,10 +1109,9 @@ impl<D: BlockDevice> AuraFs<D> {
             if n.owner != uid || n.flags & F_ENCRYPTED != 0 || !self.wants_encryption(&n) { continue; }
             let body = self.read_data(&n)?;
             let mut m = n.clone();
-            self.write_plain(ino, &mut m, &body)?;
+            self.edit(|fs| fs.write_plain(ino, &mut m, &body))?;
             done += 1;
         }
-        if done > 0 { self.commit()?; }
         Ok(done)
     }
     pub fn crypto_stats(&self) -> CryptoStats {
@@ -1070,12 +1154,14 @@ impl<D: BlockDevice> AuraFs<D> {
     }
 
     pub fn make_dir(&mut self, c: &Cred, path: &str) -> Result<()> {
-        self.create(c, path, NodeKind::Dir, c.uid, None)?;
-        self.commit()
+        self.edit(|fs| fs.create(c, path, NodeKind::Dir, c.uid, None).map(|_| ()))
     }
 
     /// Creates an empty file if missing; refreshes mtime otherwise.
     pub fn touch(&mut self, c: &Cred, path: &str) -> Result<()> {
+        self.edit(|fs| fs.touch_inner(c, path))
+    }
+    fn touch_inner(&mut self, c: &Cred, path: &str) -> Result<()> {
         match self.resolve(c, path) {
             Ok(ino) => {
                 let mut n = self.inode(ino)?;
@@ -1083,12 +1169,15 @@ impl<D: BlockDevice> AuraFs<D> {
                 n.mtime = self.clock;
                 self.put_inode(ino, &n)
             }
-            Err(FsError::NotFound) => { self.create(c, path, NodeKind::File, c.uid, None)?; self.commit() }
+            Err(FsError::NotFound) => self.create(c, path, NodeKind::File, c.uid, None).map(|_| ()),
             Err(e) => Err(e),
         }
     }
 
     pub fn write_file(&mut self, c: &Cred, path: &str, data: &[u8], append: bool) -> Result<()> {
+        self.edit(|fs| fs.write_file_inner(c, path, data, append))
+    }
+    fn write_file_inner(&mut self, c: &Cred, path: &str, data: &[u8], append: bool) -> Result<()> {
         let ino = match self.resolve(c, path) {
             Ok(i) => i,
             Err(FsError::NotFound) => self.create(c, path, NodeKind::File, c.uid, None)?,
@@ -1099,11 +1188,13 @@ impl<D: BlockDevice> AuraFs<D> {
         if !Self::can_write(c, &n) { return Err(FsError::Denied); }
         if self.wants_encryption(&n) && !self.keys.contains_key(&n.owner) { return Err(FsError::Locked); }
         let body = if append { let mut v = self.read_plain(ino, &n)?; v.extend_from_slice(data); v } else { data.to_vec() };
-        self.write_plain(ino, &mut n, &body)?;
-        self.commit()
+        self.write_plain(ino, &mut n, &body)
     }
 
     pub fn remove(&mut self, c: &Cred, path: &str) -> Result<()> {
+        self.edit(|fs| fs.remove_inner(c, path))
+    }
+    fn remove_inner(&mut self, c: &Cred, path: &str) -> Result<()> {
         let (parent, name) = split(path);
         if name.is_empty() { return Err(FsError::Denied); }
         let pino = self.resolve(c, &parent)?;
@@ -1114,15 +1205,20 @@ impl<D: BlockDevice> AuraFs<D> {
         if !Self::can_remove(c, &pn, &n) { return Err(FsError::Denied); }
         if n.kind == NodeKind::Dir && !self.read_dir(ino)?.is_empty() { return Err(FsError::NotEmpty); }
         self.free_extents(&n.extents);
-        if n.overflow != 0 { self.set_bit(n.overflow, false); self.ovf.remove(&n.overflow); }
+        if n.overflow != 0 {
+            self.free_extents(&[Extent { start: n.overflow, len: 1 }]);
+            self.ovf.remove(&n.overflow);
+        }
         self.free_inode(ino)?;
         let ents: Vec<DirEntry> = self.read_dir(pino)?.into_iter().filter(|e| e.ino != ino).collect();
-        self.write_dir(pino, &ents)?;
-        self.commit()
+        self.write_dir(pino, &ents)
     }
 
     /// Moves or renames. If `to` is an existing folder, moves inside it.
     pub fn rename(&mut self, c: &Cred, from: &str, to: &str) -> Result<()> {
+        self.edit(|fs| fs.rename_inner(c, from, to))
+    }
+    fn rename_inner(&mut self, c: &Cred, from: &str, to: &str) -> Result<()> {
         let from = normalize("/", from);
         let mut to = normalize("/", to);
         if let Ok(t) = self.resolve(c, &to) {
@@ -1166,8 +1262,7 @@ impl<D: BlockDevice> AuraFs<D> {
             n.sphere = if tpn.sphere == Sphere::Public { Sphere::Public } else if tpn.sphere == Sphere::Private { Sphere::Private } else { n.sphere };
         }
         self.recode(ino, &before, &mut n)?;
-        self.put_inode(ino, &n)?;
-        self.commit()
+        self.put_inode(ino, &n)
     }
 
     pub fn copy(&mut self, c: &Cred, from: &str, to: &str) -> Result<()> {
@@ -1181,6 +1276,9 @@ impl<D: BlockDevice> AuraFs<D> {
     }
 
     pub fn set_sphere(&mut self, c: &Cred, path: &str, s: Sphere) -> Result<()> {
+        self.edit(|fs| fs.set_sphere_inner(c, path, s))
+    }
+    fn set_sphere_inner(&mut self, c: &Cred, path: &str, s: Sphere) -> Result<()> {
         let ino = self.resolve(c, path)?;
         if ino == ROOT { return Err(FsError::Denied); }
         let mut n = self.inode(ino)?;
@@ -1191,20 +1289,19 @@ impl<D: BlockDevice> AuraFs<D> {
         n.sphere = s;
         if !self.recode_possible(&before, &n) { return Err(FsError::Locked); }
         self.recode(ino, &before, &mut n)?;
-        self.put_inode(ino, &n)?;
-        self.commit()
+        self.put_inode(ino, &n)
     }
 
     /// Kernel-only helpers for provisioning (owner and sphere chosen explicitly).
     pub fn provision_dir(&mut self, path: &str, owner: u32, s: Sphere) -> Result<()> {
-        self.create(&Cred::KERNEL, path, NodeKind::Dir, owner, Some(s))?;
-        self.commit()
+        self.edit(|fs| fs.create(&Cred::KERNEL, path, NodeKind::Dir, owner, Some(s)).map(|_| ()))
     }
     pub fn provision_file(&mut self, path: &str, owner: u32, s: Sphere, kind: NodeKind, data: &[u8]) -> Result<()> {
-        let ino = self.create(&Cred::KERNEL, path, kind, owner, Some(s))?;
-        let mut n = self.inode(ino)?;
-        self.write_plain(ino, &mut n, data)?;
-        self.commit()
+        self.edit(|fs| {
+            let ino = fs.create(&Cred::KERNEL, path, kind, owner, Some(s))?;
+            let mut n = fs.inode(ino)?;
+            fs.write_plain(ino, &mut n, data)
+        })
     }
 
     /// Depth-first walk of everything `c` may see under `path`.
@@ -1487,15 +1584,25 @@ mod tests {
     }
 
     #[test]
-    fn failed_barriers_fence_the_journal_until_remount() {
+    fn large_cow_write_survives_each_failed_barrier() {
         let base = vol().into_device().data;
-        for stop in 1..=5 {
+        let old = vec![0x33; BLOCK * 80 + 3];
+        let new = vec![0x99; BLOCK * 84 + 19];
+        let path = "/home/alice/big";
+        let mut base = AuraFs::mount(RamDisk::from_bytes(base), 5).unwrap();
+        assert!(old.len() > base.journal_blocks() as usize * BLOCK);
+        base.write_file(&ALICE, path, &old, false).unwrap();
+        assert_eq!(base.journal_stats().unjournaled, 0);
+        let ino = base.resolve(&ALICE, path).unwrap();
+        let old_extents = base.inode(ino).unwrap().extents;
+        let base = base.into_device().into_bytes();
+        for stop in 1..=6 {
             let dev = WriteBack { stable: RamDisk::from_bytes(base.clone()), cached: BTreeMap::new(),
                 flushes: 0, fail_on: None, writes: 0 };
             let mut fs = AuraFs::mount(dev, 5).unwrap();
             fs.device().fail_on = Some(fs.device().flushes + stop);
-            let result = fs.write_file(&ALICE, "/home/alice/notes.md", b"durable", false);
-            if stop <= 4 {
+            let result = fs.write_file(&ALICE, path, &new, false);
+            if stop <= 5 {
                 assert_eq!(result, Err(FsError::Io), "barrier {stop}");
                 let writes = fs.device().writes;
                 fs.device().fail_on = None;
@@ -1504,14 +1611,63 @@ mod tests {
             } else {
                 assert_eq!(result, Ok(()));
                 assert!(fs.device().cached.is_empty());
+                assert_eq!(fs.journal_stats().unjournaled, 0);
             }
             let disk = fs.into_device().stable;
+            for e in &old_extents {
+                let range = e.start as usize * BLOCK..(e.start + e.len) as usize * BLOCK;
+                assert_eq!(&disk.data[range.clone()], &base[range], "old extent overwritten at barrier {stop}");
+            }
             let mut fs = AuraFs::mount(disk, 6).unwrap();
             assert!(fs.check().unwrap().errors.is_empty());
-            assert_eq!(fs.replays(), u32::from((3..=4).contains(&stop)));
-            let want: &[u8] = if stop <= 2 { b"hello" } else { b"durable" };
-            assert_eq!(fs.read_file(&ALICE, "/home/alice/notes.md").unwrap(), want);
+            assert_eq!(fs.replays(), u32::from((4..=5).contains(&stop)));
+            let want = if stop <= 3 { &old } else { &new };
+            assert_eq!(&fs.read_file(&ALICE, path).unwrap(), want);
         }
+    }
+
+    #[test]
+    fn failed_cow_edit_leaves_no_inode_or_allocation_changes() {
+        let mut fs = vol();
+        let n = fs.usage().free_blocks;
+        let full = vec![0x55; (n as usize - 3) * BLOCK];
+        fs.write_file(&ALICE, "/home/alice/full", &full, false).unwrap();
+        let before = fs.usage().free_blocks;
+        let disk = fs.device().data.clone();
+        assert_eq!(fs.write_file(&ALICE, "/home/alice/full", &full, false), Err(FsError::NoSpace));
+        assert_eq!(fs.write_file(&ALICE, "/home/alice/missing", &full, false), Err(FsError::NoSpace));
+        assert!(!fs.exists(&ALICE, "/home/alice/missing"));
+        assert_eq!(fs.usage().free_blocks, before);
+        assert_eq!(fs.device().data, disk);
+        fs.sync().unwrap();
+        let mut fs = AuraFs::mount(fs.into_device(), 9).unwrap();
+        assert!(!fs.exists(&ALICE, "/home/alice/missing"));
+        assert!(fs.read_file(&ALICE, "/home/alice/full").unwrap() == full);
+        assert!(fs.check().unwrap().errors.is_empty());
+    }
+
+    #[test]
+    fn oversized_metadata_is_rejected_before_writing() {
+        let mut fs = vol();
+        let before = fs.device().data.clone();
+        let cap = fs.sb.journal_blocks;
+        fs.sb.journal_blocks = 2; // one metadata slot: a file update needs more
+        assert_eq!(fs.write_file(&ALICE, "/home/alice/notes.md", b"no", false), Err(FsError::TooLarge));
+        assert_eq!(fs.device().data, before);
+        fs.sb.journal_blocks = cap;
+        assert_eq!(fs.read_file(&ALICE, "/home/alice/notes.md").unwrap(), b"hello");
+        assert!(fs.check().unwrap().errors.is_empty());
+    }
+
+    #[test]
+    fn mount_rejects_a_free_bit_for_a_live_extent() {
+        let mut fs = vol();
+        let ino = fs.resolve(&ALICE, "/home/alice/notes.md").unwrap();
+        let block = fs.inode(ino).unwrap().extents[0].start as usize;
+        let bitmap = fs.sb.bitmap_start as usize * BLOCK;
+        let mut disk = fs.into_device();
+        disk.data[bitmap + block / 8] &= !(1 << (block % 8));
+        assert_eq!(AuraFs::mount(disk, 9).err(), Some(FsError::Corrupt));
     }
 
     #[test]

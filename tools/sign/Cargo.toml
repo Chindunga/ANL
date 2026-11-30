@@ -1,5 +1,6 @@
 [package]
 name = "aurora-sign"
+default-run = "aurora-sign"
 version = "0.9.0"
 edition = "2021"
 description = "Signs AuroraOS user programs with the Ed25519 build key"
