@@ -6,3 +6,5 @@ fn main() {}
 
 #[cfg(target_os = "uefi")]
 mod efi;
+#[cfg(target_os = "uefi")]
+mod tpm;

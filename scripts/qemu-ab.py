@@ -5,9 +5,11 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import struct
 import subprocess
 import tempfile
 import time
+from contextlib import contextmanager
 
 p = argparse.ArgumentParser()
 p.add_argument("image", type=Path)
@@ -26,7 +28,71 @@ with tempfile.TemporaryDirectory(prefix="aurora-ab-") as tmp:
     with root.open("wb") as f:
         f.truncate(32 * 1024 * 1024)
 
-    def boot(want, prompt=False):
+    tpm_state = work / "tpm"
+    tpm_state.mkdir()
+    tpm_ctrl, tpm_data = work / "tpm.ctrl", work / "tpm.data"
+
+    @contextmanager
+    def emulator(state, provision=False):
+        for path in (tpm_ctrl, tpm_data):
+            path.unlink(missing_ok=True)
+        cmd = [
+            "swtpm", "socket", "--tpm2", "--tpmstate", f"dir={state}",
+            "--ctrl", f"type=unixio,path={tpm_ctrl}", "--flags", "not-need-init",
+        ]
+        if provision:
+            cmd += ["--server", f"type=unixio,path={tpm_data}"]
+        # In VM mode QEMU passes the data file descriptor over the control
+        # socket; a dedicated raw data listener is only for provisioning.
+        with subprocess.Popen(cmd) as proc:
+            try:
+                for _ in range(100):
+                    if tpm_ctrl.exists() and (not provision or tpm_data.exists()):
+                        break
+                    if proc.poll() is not None:
+                        raise RuntimeError("swtpm exited")
+                    time.sleep(0.01)
+                else:
+                    raise RuntimeError("swtpm did not open its sockets")
+                yield
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        # Some swtpm versions spin on SIGTERM after raw
+                        # provisioning disconnects. Never leave a live child
+                        # for Popen.__exit__ to wait on indefinitely.
+                        proc.kill()
+                        proc.wait(timeout=5)
+
+    def tpm_cmd(code, body, sessions=False):
+        with socket.socket(socket.AF_UNIX) as conn:
+            conn.settimeout(5)
+            conn.connect(str(tpm_data))
+            conn.sendall(struct.pack(">HII", 0x8002 if sessions else 0x8001, 10 + len(body), code) + body)
+            with conn.makefile("rb") as f:
+                _, size, status = struct.unpack(">HII", f.read(10))
+                assert 10 <= size <= 128 and status == 0, (hex(code), hex(status))
+                return f.read(size - 10)
+
+    if not args.secure:
+        p.error("the TPM-backed selector requires --secure")
+    with emulator(tpm_state, provision=True):
+        pw = struct.pack(">IIHBH", 9, 0x40000009, 0, 0, 0)
+        index = 0x01804A55
+        public = struct.pack(">IHIHH", index, 11, 0x42044014, 0, 8)
+        tpm_cmd(0x144, b"\0\0")  # TPM2_Startup(CLEAR)
+        # Only the factory fixture provisions using empty platform auth.
+        tpm_cmd(0x12A, struct.pack(">I", 0x4000000C) + pw + struct.pack(">HH", 0, len(public)) + public, True)
+        handles = struct.pack(">II", index, index) + pw
+        tpm_cmd(0x134, handles, True)
+        data = tpm_cmd(0x14E, handles + struct.pack(">HH", 8, 0), True)
+        assert data[4:14] == struct.pack(">HQ", 8, 1), data.hex()
+        tpm_cmd(0x145, b"\0\0")  # TPM2_Shutdown(CLEAR)
+
+    def vm(want, prompt=False, with_tpm=True, refuses=False):
         serial = work / "serial.log"
         debug = work / "selector.log"
         monitor = work / "monitor"
@@ -46,6 +112,9 @@ with tempfile.TemporaryDirectory(prefix="aurora-ab-") as tmp:
         ]
         if args.secure:
             cmd += ["-global", "driver=cfi.pflash01,property=secure,value=on"]
+        if with_tpm:
+            cmd += ["-chardev", f"socket,id=tpmch,path={tpm_ctrl}", "-tpmdev", "emulator,id=tpm0,chardev=tpmch",
+                    "-device", "tpm-tis,tpmdev=tpm0"]
         proc = subprocess.Popen(cmd)
         try:
             deadline = time.monotonic() + 90
@@ -59,6 +128,10 @@ with tempfile.TemporaryDirectory(prefix="aurora-ab-") as tmp:
                         mon.sendall(b"sendkey c\n")
                         mon.recv(8192)
                     prompt = False
+                if want in d and refuses:
+                    assert "booting confirmed" not in d and "trial " not in d and "First frame presented" not in s
+                    print(want, flush=True)
+                    return d, s
                 if want in d and "First frame presented" in s:
                     if args.secure:
                         assert "UEFI Secure Boot reported enabled (user mode)" in s
@@ -68,11 +141,25 @@ with tempfile.TemporaryDirectory(prefix="aurora-ab-") as tmp:
                 time.sleep(0.05)
             raise RuntimeError(f"{want!r} not observed\nselector:\n{d}\nserial tail:\n{s[-2200:]}")
         finally:
-            proc.terminate()
-            proc.wait(timeout=10)
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=10)
 
+    def boot(want, prompt=False, state=tpm_state, refuses=False):
+        if state is None:
+            return vm(want, prompt, False, refuses)
+        with emulator(state):
+            return vm(want, prompt, True, refuses)
+
+    boot("TPM floor unavailable", state=None, refuses=True)
+    empty = work / "empty-tpm"
+    empty.mkdir()
+    boot("TPM floor unavailable", state=empty, refuses=True)
     boot("booting confirmed A generation 1")
-    boot("trial B generation 2")
+    stale_vars = work / "stale-vars.fd"
+    shutil.copyfile(work / "vars.fd", stale_vars)
+    d, _ = boot("trial B generation 2")
+    assert "TPM floor 1" in d
     with root.open("r+b") as f:
         assert f.read(8) == b"AURAFS\0\1"
         assert int.from_bytes(f.read(4), "little") == 3
@@ -87,7 +174,22 @@ with tempfile.TemporaryDirectory(prefix="aurora-ab-") as tmp:
     assert "trial B generation 2" not in d
     boot("confirmed B generation 2", prompt=True)
     d, _ = boot("booting confirmed B generation 2")
-    assert "trial A" not in d
+    assert "trial A" not in d and "TPM floor 2" in d
+
+    # Replay firmware vars, then an ESP with only the lower-generation slot.
+    shutil.copyfile(stale_vars, work / "vars.fd")
+    d, _ = boot("booting confirmed B generation 2")
+    assert "recovered confirmed B at TPM floor 2" in d
+    env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
+    esp = f"{media}@@1M"
+    saved = work / "slot-b.efi"
+    subprocess.run(["mcopy", "-i", esp, "::/aurora/slots/b.efi", saved], check=True, env=env)
+    subprocess.run(["mdel", "-i", esp, "::/aurora/slots/b.efi"], check=True, env=env)
+    shutil.copyfile(stale_vars, work / "vars.fd")
+    d, _ = boot("boot refused: SECURITY_VIOLATION", refuses=True)
+    assert "TPM floor 2" in d
+    subprocess.run(["mcopy", "-i", esp, saved, "::/aurora/slots/b.efi"], check=True, env=env)
+    boot("booting confirmed B generation 2")
 
     # Place a generation-3 manifest beside the wrong same-size image.
     a = work / "a.efi"
@@ -108,4 +210,4 @@ with tempfile.TemporaryDirectory(prefix="aurora-ab-") as tmp:
         subprocess.run(["mcopy", "-o", "-i", esp, src, f"::/aurora/slots/{dst}"], check=True, env=env)
     d, _ = boot("booting confirmed B generation 2")
     assert "inactive A rejected: SECURITY_VIOLATION" in d, d
-    print("Persistent A/B and boot verification passed in QEMU")
+    print("TPM-backed A/B rollback protection passed in QEMU/OVMF with swtpm")

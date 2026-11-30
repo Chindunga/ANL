@@ -47,9 +47,10 @@ digest. The tool does not install an update or change firmware state.
 
 The preview selector is a separate EFI executable with a build-time trusted
 Ed25519 public key. It verifies both the signed detached manifest and the
-exact image bytes passed to firmware. For trusted deployment, Authenticode
-sign the selector and both kernels and boot with Secure Boot enforced. Never
-use the public lab keys outside a disposable VM.
+exact image bytes passed to firmware. It requires Secure Boot in user mode
+and a provisioned TPM 2.0 counter exposed by firmware over TCG2. Authenticode
+sign the selector and both kernels. Never use the public lab keys outside a
+disposable VM.
 
 From the source root, build the selector with the raw public key created
 above. Use a dedicated lab certificate for packaging and re-signing:
@@ -72,29 +73,75 @@ EFI and manifest files in the *inactive* slot only, while the ESP is offline.
 Keep the confirmed pair intact. A mismatch or incomplete pair is not booted.
 There is no in-OS update writer or asynchronous health service yet.
 
-On the first boot, verified A establishes the baseline. If a higher
-generation is available on the next boot, the selector records the exact
-trial before launching it. At the next startup, press `C` when prompted
-only if the last trial worked. With no confirmation, the previous slot boots;
-the same generation will not be tried again automatically. If the confirmed
-slot fails verification, the selector refuses it rather than silently
-booting an older generation. Data partition changes made by a trial kernel
-are not rolled back by a boot-slot change.
+The TPM counter is the minimum bootable release generation. With no
+matching firmware state, the selector first boots an image at **exactly**
+that generation. It only offers generation `floor + 1` as a trial, so
+release engineers must assign consecutive generations and must never
+sign different payloads at the same generation under the same update key.
+The selector records the trial before launching it without advancing the
+counter. At the next startup, press `C` when prompted only if the trial
+worked. Without confirmation, the previous confirmed slot boots.
 
-The confirmed slot, version and trial record use one nonvolatile,
-boot-services-only UEFI variable per machine. This survives tested QEMU
-restarts but is not TPM-backed anti-rollback: firmware reset, privileged
-pre-boot changes, and restoring NVRAM can defeat the stored version floor.
-There is no multi-installation namespace, automatic health confirmation,
-release-key revocation, or authenticated re-enrollment recovery yet.
+On confirmation, firmware must first accept the verified EFI bytes. The
+selector then increments the TPM counter, locks it against writes until
+TPM restart, reads it back, and saves the confirmed slot to UEFI NVRAM.
+It also locks and verifies the counter before starting a trial or launching
+the confirmed slot. If power is interrupted after the TPM advances but
+before state is saved, the selector can reconstruct the confirmed state
+from the unique signed image at the TPM floor. A missing or unprovisioned
+TPM, a malformed index, a newer UEFI record than the TPM, or missing images
+at the recovered floor do not trigger a legacy fallback. A slot change
+does not revert changes to user data.
 
-In a network-isolated, disposable checkout, test real EFI startup with
+### Provisioning and trust boundary
+
+The selector never provisions, clears, or replaces its NV index. An
+authorized platform provisioning workflow must reserve index `0x01804A55`
+before installing the new selector. Check for existing use and do not
+redefine an occupied index. The required index is an 8-byte SHA-256-named
+[TPM 2.0 NV counter](https://trustedcomputinggroup.org/resource/tpm-library-specification/)
+with attributes `0x42044014` (platform-created, counter, index-auth read
+and write, no dictionary-attack accounting, write-lock until restart).
+The index auth value is empty; ordinary owner authorization cannot delete
+this platform-created index. Boot stays blocked until it is initialized.
+
+For an authorized provisioning environment with TPM platform-hierarchy
+access, the [tpm2-tools NV provisioning commands](https://tpm2-tools.readthedocs.io/en/latest/man/tpm2_nvdefine.1/)
+are:
+
+```sh
+tpm2_nvdefine 0x01804A55 -C p -g sha256 -s 8 -a 0x42044014
+tpm2_nvincrement 0x01804A55 -C 0x01804A55
+tpm2_nvread 0x01804A55 -C 0x01804A55 -s 8 | xxd -p
+```
+
+Supply platform authorization through the platform's approved procedure;
+many firmwares do not expose it to the running OS. Use the read-back value
+(big-endian) as the provisioned baseline; do not assume the first increment
+always returns 1 on a reused TPM. For migration, establish a baseline **at
+least as high as** the independently verified currently trusted generation
+before switching boot paths, and install a matching signed image. Never use
+only editable UEFI variables to decide that minimum.
+
+This protects against restoring the ESP and UEFI variables while the
+provisioned TPM's NV state is retained. Use a Secure Boot policy that
+prevents booting old selectors or kernels directly, including through
+alternate boot paths. The selector cannot enforce that platform policy
+itself. A party able to replace the TPM, re-provision the platform index, or
+roll back the entire VM including vTPM state is outside this guarantee.
+Code with TPM access before the lock can raise the counter and prevent
+boot, but cannot lower it through the counter API. This is one index per
+platform; there is no multi-installation namespace, measured boot or key
+sealing, automatic health confirmation, or release-key revocation here.
+
+In a network-isolated, disposable checkout with `swtpm`, test EFI startup with
 `AURORA_GATE_DISPOSABLE=1 bash scripts/test-ab.sh`. The smoke uses two signed
-manifests and fresh QEMU processes with the same OVMF variable store, tests
-fallback and manual confirmation, and checks rejection of a same-length
-modified kernel. It also damages and then checks the AuraFS primary header
-on the scratch root disk. Nothing here establishes physical firmware or
-storage durability.
+manifests, OVMF Secure Boot, and a persistent software TPM. The smoke
+tests fallback, manual confirmation, firmware-variable replay, a lower-only
+ESP, and refusal without a usable TPM. It also checks rejection of a
+same-length modified kernel and verifies recovery of the AuraFS primary
+header on the scratch root disk. This does not establish physical TPM,
+firmware, or storage behavior.
 
 ## Check or recover an AuraFS image offline
 

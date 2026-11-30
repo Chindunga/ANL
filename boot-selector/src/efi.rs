@@ -1,8 +1,9 @@
 extern crate alloc;
 
 use alloc::{vec, vec::Vec};
+use crate::tpm::Floor;
 use aurora_crypto::update::{verify_manifest, Verified, MANIFEST_LEN};
-use uefi::{boot, cstr16, entry, guid, runtime, system, CStr16, Status};
+use uefi::{boot, cstr16, entry, guid, runtime, system, CStr16, Handle, Status};
 use uefi::proto::{
     console::text::Key,
     device_path::DevicePath,
@@ -128,16 +129,16 @@ fn verified(slot: Slot, key: &[u8; 32]) -> EfiResult<(Identity, Vec<u8>)> {
     Ok((identity.into(), bytes))
 }
 
-fn dispatch(bytes: Vec<u8>) -> EfiResult<()> {
+fn prepare(bytes: Vec<u8>) -> EfiResult<Handle> {
     let parent = boot::image_handle();
-    let child = {
-        let loaded = boot::open_protocol_exclusive::<LoadedImage>(parent).map_err(|e| e.status())?;
-        let device = loaded.device().ok_or(Status::NOT_FOUND)?;
-        let path = boot::open_protocol_exclusive::<DevicePath>(device).map_err(|e| e.status())?;
-        boot::load_image(parent, boot::LoadImageSource::FromBuffer { buffer: &bytes, file_path: Some(&path) })
-            .map_err(|e| e.status())?
-    };
-    drop(bytes);
+    let loaded = boot::open_protocol_exclusive::<LoadedImage>(parent).map_err(|e| e.status())?;
+    let device = loaded.device().ok_or(Status::NOT_FOUND)?;
+    let path = boot::open_protocol_exclusive::<DevicePath>(device).map_err(|e| e.status())?;
+    boot::load_image(parent, boot::LoadImageSource::FromBuffer { buffer: &bytes, file_path: Some(&path) })
+        .map_err(|e| e.status())
+}
+
+fn start(child: Handle) -> EfiResult<()> {
     boot::start_image(child).map_err(|e| e.status())
 }
 
@@ -152,45 +153,97 @@ fn confirmation_requested() -> bool {
 }
 
 fn select(key: &[u8; 32]) -> EfiResult<()> {
+    let mut tpm = Floor;
+    let floor = tpm.current().inspect_err(|e| {
+        say(format_args!("Aurora A/B: TPM floor unavailable: {e:?}"));
+    })?;
+    say(format_args!("Aurora A/B: TPM floor {floor}"));
     let mut state = match State::load()? {
-        Some(s) => s,
-        None => {
-            let (confirmed, _) = verified(Slot::A, key)?;
-            let s = State { active: Slot::A, confirmed, attempted: None };
-            s.save()?;
-            say(format_args!("Aurora A/B: initialized confirmed A generation {}", confirmed.generation));
-            // Give the factory image a boot before offering an upgrade.
-            return boot_confirmed(s, key);
-        }
+        Some(s) if s.confirmed.generation == floor => s,
+        Some(s) if s.confirmed.generation > floor => return Err(Status::SECURITY_VIOLATION),
+        _ => return recover_at_floor(floor, &mut tpm, key),
     };
     let other = state.active.other();
     match verified(other, key) {
-        Ok((id, bytes)) if id.generation > state.confirmed.generation => {
+        Ok((id, bytes)) if floor.checked_add(1) == Some(id.generation) => {
             if state.attempted == Some(id) && confirmation_requested() {
-                state = State { active: other, confirmed: id, attempted: None };
-                state.save()?;
+                // Firmware must authenticate the PE image before the floor moves.
+                let child = prepare(bytes)?;
+                let result = tpm.advance(floor, id.generation).and_then(|_| {
+                    State { active: other, confirmed: id, attempted: None }.save()
+                });
+                if let Err(e) = result {
+                    let _ = boot::unload_image(child);
+                    return Err(e);
+                }
                 say(format_args!("Aurora A/B: confirmed {other:?} generation {}", id.generation));
-                return dispatch(bytes);
+                return start(child);
             }
             if state.attempted.is_none_or(|old| id.generation > old.generation) {
-                state.attempted = Some(id);
-                state.save()?;
-                say(format_args!("Aurora A/B: trial {other:?} generation {}", id.generation));
-                let result = dispatch(bytes);
-                say(format_args!("Aurora A/B: trial returned {result:?}, trying confirmed slot"));
+                match prepare(bytes) {
+                    Ok(child) => {
+                        state.attempted = Some(id);
+                        if let Err(e) = tpm.lock(floor).and_then(|_| state.save()) {
+                            let _ = boot::unload_image(child);
+                            return Err(e);
+                        }
+                        say(format_args!("Aurora A/B: trial {other:?} generation {}", id.generation));
+                        let result = start(child);
+                        say(format_args!("Aurora A/B: trial returned {result:?}, trying confirmed slot"));
+                    }
+                    Err(e) => say(format_args!("Aurora A/B: inactive {other:?} rejected by firmware: {e:?}")),
+                }
             }
         }
+        Ok((id, _)) if id.generation > floor => say(format_args!("Aurora A/B: inactive {other:?} skips the next TPM generation")),
         Err(e) if e != Status::NOT_FOUND => say(format_args!("Aurora A/B: inactive {other:?} rejected: {e:?}")),
         _ => {}
     }
-    boot_confirmed(state, key)
+    boot_confirmed(state, &mut tpm, key)
 }
 
-fn boot_confirmed(state: State, key: &[u8; 32]) -> EfiResult<()> {
+fn recover_at_floor(floor: u64, tpm: &mut Floor, key: &[u8; 32]) -> EfiResult<()> {
+    // Missing or stale variables may be the result of a power cut after NV
+    // increment. Recover only the exact TPM generation, never a lower one.
+    let mut found = None;
+    for active in [Slot::A, Slot::B] {
+        let Ok((confirmed, bytes)) = verified(active, key) else { continue };
+        if confirmed.generation != floor { continue; }
+        if let Some((s, _)) = &found {
+            let s: &State = s;
+            if s.confirmed != confirmed { return Err(Status::SECURITY_VIOLATION); }
+        } else { found = Some((State { active, confirmed, attempted: None }, bytes)); }
+    }
+    let (state, bytes) = found.ok_or(Status::SECURITY_VIOLATION)?;
+    tpm.lock(floor)?;
+    let child = prepare(bytes)?;
+    if let Err(e) = state.save() {
+        let _ = boot::unload_image(child);
+        return Err(e);
+    }
+    say(format_args!("Aurora A/B: recovered confirmed {:?} at TPM floor {floor}", state.active));
+    launch_confirmed(state, child)
+}
+
+fn boot_confirmed(state: State, tpm: &mut Floor, key: &[u8; 32]) -> EfiResult<()> {
     let (id, bytes) = verified(state.active, key)?;
     if id != state.confirmed { return Err(Status::SECURITY_VIOLATION); }
-    say(format_args!("Aurora A/B: booting confirmed {:?} generation {}", state.active, id.generation));
-    dispatch(bytes)
+    tpm.lock(id.generation)?;
+    launch_confirmed(state, prepare(bytes)?)
+}
+
+fn launch_confirmed(state: State, child: Handle) -> EfiResult<()> {
+    say(format_args!("Aurora A/B: booting confirmed {:?} generation {}", state.active, state.confirmed.generation));
+    start(child)
+}
+
+fn secure_boot() -> bool {
+    let matches = |name: &CStr16, expected| {
+        let mut byte = [0; 1];
+        runtime::get_variable(name, &runtime::VariableVendor::GLOBAL_VARIABLE, &mut byte)
+            .is_ok_and(|(value, _)| value == [expected])
+    };
+    matches(cstr16!("SecureBoot"), 1) && matches(cstr16!("SetupMode"), 0)
 }
 
 fn trusted_key() -> Option<[u8; 32]> {
@@ -206,6 +259,10 @@ fn trusted_key() -> Option<[u8; 32]> {
 
 #[entry]
 fn main() -> Status {
+    if !secure_boot() {
+        say(format_args!("Aurora A/B: Secure Boot in user mode is required"));
+        return Status::SECURITY_VIOLATION;
+    }
     let Some(key) = trusted_key() else {
         say(format_args!("Aurora A/B: no trusted update key built into selector"));
         return Status::SECURITY_VIOLATION;
