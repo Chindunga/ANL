@@ -22,6 +22,9 @@ use aurora_gfx::provider::{style, Effect, Found, Item, Person, Power, Provider, 
 use calls::*;
 use udsp::{Index, Kind, User, Visibility};
 use users::{format_users, parse_users, Account};
+use seed::PendingEnrollment;
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 pub struct MemInfo { pub heap_used: u64, pub heap_total: u64, pub phys: u64 }
 
@@ -73,7 +76,7 @@ pub struct Session<D: BlockDevice, H: Host> {
     index_dirty: bool,
     fails: u32,
     hold_until: u64,
-    enrollment: Option<[u8; 32]>,
+    enrollment: Option<PendingEnrollment>,
     fixtures: bool,
 }
 
@@ -149,9 +152,9 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let mut enrollment = None;
         if let (Ok(st), Ok(bytes)) = (fs.stat(&Cred::KERNEL, seed::USERS), fs.read_file(&Cred::KERNEL, seed::USERS)) {
             if let Ok(body) = core::str::from_utf8(&bytes) {
-                if let Some(hex) = body.strip_prefix(seed::PENDING).and_then(|p| p.strip_suffix('\n')) {
+                if let Some(pending) = PendingEnrollment::parse(body) {
                     if st.owner == aurafs::SYSTEM_UID && st.sphere == Sphere::Private && st.kind == NodeKind::File {
-                        enrollment = aurora_crypto::unhex_n::<32>(hex);
+                        enrollment = Some(pending);
                     }
                 } else {
                     let parsed = parse_users(body);
@@ -199,17 +202,53 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             && pin.trim() == pin && !pin.bytes().all(|b| b == pin.as_bytes()[0])
     }
 
+    fn code_matches(code: &str, verifier: &[u8; 32]) -> bool {
+        code.len() == 32 && code.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && aurora_crypto::ct_eq(&Sha256::digest(code.as_bytes()), verifier)
+    }
+
+    pub fn can_reset_setup_code(&self) -> bool {
+        self.accounts.is_empty() && self.enrollment.is_some_and(|p| p.recovery.is_some())
+    }
+
+    pub fn reset_setup_code(&mut self, recovery_code: &str) -> Result<Zeroizing<String>, String> {
+        let Some(pending) = self.enrollment.filter(|_| self.accounts.is_empty()) else {
+            return Err("Setup code reset is not available".into());
+        };
+        let Some(recovery) = pending.recovery else { return Err("Setup code reset is not available".into()); };
+        self.check_hold()?;
+        if !Self::code_matches(recovery_code, &recovery) {
+            return Err(self.failed_attempt("Incorrect recovery code"));
+        }
+        let (replacement, next) = loop {
+            let entropy = Zeroizing::new(aurora_crypto::rng::bytes::<16>());
+            let code = Zeroizing::new(aurora_crypto::hex(entropy.as_ref()));
+            let verifier = Sha256::digest(code.as_bytes()).into();
+            if verifier != pending.setup {
+                if let Some(next) = PendingEnrollment::from_verifiers(verifier, Some(recovery)) { break (code, next); }
+            }
+        };
+        // Never reveal a replacement unless the verifier has been committed.
+        // If the write outcome is ambiguous, only remount can re-enable setup.
+        self.enrollment = None;
+        self.fs.write_file(&Cred::KERNEL, seed::USERS, next.encode().as_bytes(), false)
+            .and_then(|_| self.fs.sync())
+            .map_err(|_| String::from("Could not save reset; restart and check the disk"))?;
+        self.enrollment = Some(next);
+        self.fails = 0;
+        Ok(replacement)
+    }
+
     pub fn enroll_admin(&mut self, code: &str, password: &str, confirmation: &str) -> Result<(), String> {
-        use sha2::{Digest, Sha256};
-        let Some(verifier) = self.enrollment.filter(|_| self.accounts.is_empty()) else {
+        let Some(pending) = self.enrollment.filter(|_| self.accounts.is_empty()) else {
             return Err("Administrator enrollment is not available".into());
         };
         self.check_hold()?;
-        if code.len() != 32 || !code.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            || !aurora_crypto::ct_eq(&Sha256::digest(code.as_bytes()), &verifier) {
+        if !Self::code_matches(code, &pending.setup) {
             return Err(self.failed_attempt("Incorrect setup code"));
         }
-        if !Self::strong_admin_password(password) || password == code {
+        if !Self::strong_admin_password(password) || password == code
+            || pending.recovery.is_some_and(|r| Self::code_matches(password, &r)) {
             return Err("Use a different password of 15 to 64 printable characters".into());
         }
         if password != confirmation { return Err("Passwords do not match".into()); }
@@ -1022,6 +1061,10 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
 
     fn enroll_admin(&mut self, code: &str, password: &str, confirmation: &str) -> Result<(), String> {
         Session::enroll_admin(self, code, password, confirmation)
+    }
+    fn can_reset_setup_code(&self) -> bool { Session::can_reset_setup_code(self) }
+    fn reset_setup_code(&mut self, recovery_code: &str) -> Result<Zeroizing<String>, String> {
+        Session::reset_setup_code(self, recovery_code)
     }
 
     fn sign_in(&mut self, user: &str, pin: &str) -> Result<(), String> {

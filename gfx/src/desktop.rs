@@ -579,6 +579,7 @@ impl Desktop {
         self.drag = None;
         self.resize = None;
         self.locked = Some(LockState { mode: p.sign_in_mode(), step: 0, code: lock::secret_field(), password: lock::secret_field(),
+            may_reset: p.can_reset_setup_code(), resetting: false, issued: None, issued_until: 0,
             people, sel, pin: lock::secret_field(), msg: String::new(), err: false, pending: false, shown: false });
         if self.lock_bg.is_none() { self.lock_bg = Some(lock::backdrop(&self.wall)); }
         self.trace.push(format!("lock: screen locked ({})", why));
@@ -588,14 +589,40 @@ impl Desktop {
     pub fn tick(&mut self, now_ms: u64, p: &mut dyn Provider) -> Redraw {
         self.now = now_ms;
         let mut r = Redraw::None;
+        if let Some(l) = self.locked.as_mut() {
+            if l.issued.is_some() && now_ms >= l.issued_until {
+                l.toggle_reset();
+                r = Redraw::Full;
+            }
+        }
         if self.locked.as_ref().map_or(false, |l| l.pending && l.shown) {
             let l = self.locked.as_mut().unwrap();
             if l.mode == SignInMode::EnrollAdmin {
+                if l.resetting {
+                    let result = p.reset_setup_code(&l.pin);
+                    l.reset_fields();
+                    l.pending = false;
+                    l.shown = false;
+                    l.mode = p.sign_in_mode();
+                    l.may_reset = p.can_reset_setup_code();
+                    l.resetting = l.may_reset && result.is_err();
+                    match result {
+                        Ok(code) => {
+                            l.issued = Some(code);
+                            l.issued_until = now_ms.saturating_add(60_000);
+                            l.msg.clear();
+                            l.err = false;
+                        }
+                        Err(e) => { l.msg = e; l.err = true; }
+                    }
+                    return Redraw::Full;
+                }
                 let result = p.enroll_admin(&l.code, &l.password, &l.pin);
                 l.reset_fields();
                 l.pending = false;
                 l.shown = false;
                 l.mode = p.sign_in_mode();
+                l.may_reset = p.can_reset_setup_code();
                 match result {
                     Ok(()) => {
                         l.people = p.accounts();
@@ -651,6 +678,11 @@ impl Desktop {
         let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
         let Some(l) = self.locked.as_mut() else { return Redraw::None };
         if l.pending { return Redraw::None; }
+        if l.reset_link().is_some() && (x - self.w as f32 * 0.5).abs() <= 125.0
+            && (y - (self.h as f32 * 0.5 + 69.0)).abs() <= 13.0 {
+            l.toggle_reset();
+            return Redraw::Full;
+        }
         let g = lock::layout(self.w as f32, self.h as f32, l.people.len(), l.sel);
         let near = |cx: f32, cy: f32, r: f32| (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r;
         for (i, (ax, ay, r)) in g.avatars.iter().enumerate() {
@@ -662,6 +694,7 @@ impl Desktop {
         if near(g.arrow.0, g.arrow.1, g.arrow.2 + 4.0) && !l.pin.is_empty() { l.submit(); return Redraw::Full; }
         for (bx, by, a) in g.power {
             if near(bx, by, 26.0) {
+                if l.issued.is_some() { l.toggle_reset(); }
                 self.trace.push(format!("lock: power {:?}", a));
                 if let Err(e) = p.power(a) { let l = self.locked.as_mut().unwrap(); l.msg = e; l.err = true; }
                 return Redraw::Full;
@@ -673,10 +706,18 @@ impl Desktop {
     fn lock_key(&mut self, k: Key) -> Redraw {
         let Some(l) = self.locked.as_mut() else { return Redraw::None };
         if l.pending || l.mode == SignInMode::Blocked { return Redraw::None; }
+        if l.issued.is_some() {
+            return match k {
+                Key::Enter | Key::Escape => { l.toggle_reset(); Redraw::Full }
+                _ => Redraw::None,
+            };
+        }
         match k {
             Key::Char(c) if !c.is_control() => { if l.pin.len() + c.len_utf8() <= 64 { l.pin.push(c); } l.err = false; }
             Key::Backspace => { l.pin.pop(); }
+            Key::Escape if l.resetting => l.toggle_reset(),
             Key::Escape => { l.reset_fields(); l.msg.clear(); l.err = false; }
+            Key::Tab if l.mode == SignInMode::EnrollAdmin && l.reset_link().is_some() => l.toggle_reset(),
             Key::Enter => l.submit(),
             Key::Left | Key::Right if l.mode == SignInMode::SignIn => {
                 let n = l.people.len().max(1);

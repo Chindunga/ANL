@@ -29,12 +29,13 @@ fn first_boot_authenticates_once_and_persists_only_the_admin() {
     const PASS: &str = "test-admin-password-47";
     users::set_cost(aurora_crypto::kdf::Cost { m_kib: 64, t: 1, p: 1 });
     let mut fs = AuraFs::format(RamDisk::new(4096), "Fresh Aurora", 1, 1).unwrap();
-    seed::populate(&mut fs, Some(Sha256::digest(CODE).into())).unwrap();
+    seed::populate(&mut fs, PendingEnrollment::from_verifiers(Sha256::digest(CODE).into(), None)).unwrap();
     assert!(fs.stat(&Cred::KERNEL, "/home/alice").is_err());
     assert!(fs.stat(&Cred::KERNEL, "/home/bob").is_err());
     let mut s = Session::new_locked(fs, MockHost);
     assert!(!s.cred().admin && Provider::accounts(&s).is_empty());
     assert_eq!(s.sign_in_mode(), SignInMode::EnrollAdmin);
+    assert!(!s.can_reset_setup_code() && s.reset_setup_code(CODE).is_err(), "older pending disk");
     assert!(s.sign_in(0, "admin").is_err());
     assert!(s.enroll_admin("11111111111111111111111111111111", PASS, PASS).is_err());
     assert!(s.enroll_admin(CODE, "admin", "admin").is_err());
@@ -68,6 +69,49 @@ fn first_boot_authenticates_once_and_persists_only_the_admin() {
 }
 
 #[test]
+fn recovery_rotates_setup_code_only_while_pending() {
+    const SETUP: &str = "0123456789abcdef0123456789abcdef";
+    const RECOVERY: &str = "9876543210fedcba9876543210fedcba";
+    const PASS: &str = "test-unique-admin-password-87";
+    users::set_cost(aurora_crypto::kdf::Cost { m_kib: 64, t: 1, p: 1 });
+    let mut fs = AuraFs::format(RamDisk::new(4096), "Fresh Aurora", 1, 1).unwrap();
+    let vr: [u8; 32] = Sha256::digest(RECOVERY).into();
+    let orig = PendingEnrollment::from_verifiers(Sha256::digest(SETUP).into(), Some(vr)).unwrap();
+    assert!(PendingEnrollment::from_verifiers(vr, Some(vr)).is_none());
+    seed::populate(&mut fs, Some(orig)).unwrap();
+    let mut s = Session::new_locked(fs, MockHost);
+    assert!(s.can_reset_setup_code());
+    assert!(s.reset_setup_code(SETUP).is_err(), "setup code cannot authorize a reset");
+    assert!(s.enroll_admin(RECOVERY, PASS, PASS).is_err(), "recovery is not a setup code");
+    for _ in 0..3 { assert!(s.reset_setup_code("wrong").is_err()); }
+    assert!(s.reset_setup_code(RECOVERY).err().unwrap().contains("Too many attempts"));
+    let db = s.fs.read_file(&Cred::KERNEL, seed::USERS).unwrap();
+    assert_eq!(db, orig.encode().as_bytes());
+
+    let mut s = Session::new_locked(AuraFs::mount(s.fs.into_device(), 2).unwrap(), MockHost);
+    let first = s.reset_setup_code(RECOVERY).unwrap();
+    assert_ne!(first.as_str(), SETUP);
+    assert!(!s.cred().admin && s.accounts.is_empty());
+    let db = s.fs.read_file(&Cred::KERNEL, seed::USERS).unwrap();
+    let next = PendingEnrollment::parse(core::str::from_utf8(&db).unwrap()).unwrap();
+    assert_eq!(next.recovery, Some(vr));
+    assert!(Session::<RamDisk, MockHost>::code_matches(&first, &next.setup));
+    assert!(!db.windows(32).any(|w| w == first.as_bytes() || w == RECOVERY.as_bytes()));
+
+    let mut s = Session::new_locked(AuraFs::mount(s.fs.into_device(), 3).unwrap(), MockHost);
+    assert!(s.enroll_admin(SETUP, PASS, PASS).is_err());
+    let second = s.reset_setup_code(RECOVERY).unwrap();
+    assert_ne!(first.as_str(), second.as_str());
+    assert!(s.enroll_admin(&first, PASS, PASS).is_err());
+    assert!(s.enroll_admin(&second, RECOVERY, RECOVERY).is_err());
+    s.enroll_admin(&second, PASS, PASS).unwrap();
+    assert!(!s.can_reset_setup_code() && s.reset_setup_code(RECOVERY).is_err());
+    let mut s = Session::new_locked(AuraFs::mount(s.fs.into_device(), 4).unwrap(), MockHost);
+    assert!(!s.can_reset_setup_code() && s.reset_setup_code(RECOVERY).is_err());
+    Provider::sign_in(&mut s, "admin", PASS).unwrap();
+}
+
+#[test]
 fn existing_and_unusable_databases_never_open_enrollment() {
     users::set_cost(aurora_crypto::kdf::Cost { m_kib: 64, t: 1, p: 1 });
     for stored in [Some("admin"), Some("already-private-67"), Some("corrupt"), None] {
@@ -81,6 +125,7 @@ fn existing_and_unusable_databases_never_open_enrollment() {
         }
         let mut s = Session::new_locked(fs, MockHost);
         assert!(!s.cred().admin);
+        assert!(!s.can_reset_setup_code() && s.reset_setup_code("00000000000000000000000000000000").is_err());
         assert!(s.enroll_admin("00000000000000000000000000000000", "new password test", "new password test").is_err());
         match stored {
             Some("admin") => {

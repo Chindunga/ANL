@@ -18,6 +18,7 @@ pub struct Person { pub name: String, pub admin: bool }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignInMode { SignIn, EnrollAdmin, Blocked }
+pub type SetupCode = zeroize::Zeroizing<String>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Power { Sleep, Restart, ShutDown }
@@ -132,6 +133,10 @@ pub trait Provider {
     /// Accounts for the sign-in screen.
     fn accounts(&self) -> Vec<Person> { Vec::new() }
     fn sign_in_mode(&self) -> SignInMode { SignInMode::SignIn }
+    fn can_reset_setup_code(&self) -> bool { false }
+    fn reset_setup_code(&mut self, _recovery_code: &str) -> Result<SetupCode, String> {
+        Err(String::from("Setup code reset is not available"))
+    }
     /// Trusted local setup only. No shell, network, or user-mode service calls this.
     fn enroll_admin(&mut self, _code: &str, _password: &str, _confirmation: &str) -> Result<(), String> {
         Err(String::from("Administrator enrollment is not available"))

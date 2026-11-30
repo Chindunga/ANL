@@ -106,7 +106,8 @@ const RAM_ONLY: bool = NATIVE_PROBE || PERFORMANCE_LIVE;
 #[cfg(all(feature = "performance-live", any(feature = "native-gpu-probe", feature = "test-accounts", feature = "test-serial")))]
 compile_error!("performance-live must be built separately from other diagnostic modes");
 const TEST_SERIAL: bool = cfg!(feature = "test-serial");
-fn populate_accounts<D: BlockDevice>(fs: &mut AuraFs<D>, verifier: Option<[u8; 32]>) -> aurafs::Result<()> {
+use aush::seed::PendingEnrollment;
+fn populate_accounts<D: BlockDevice>(fs: &mut AuraFs<D>, verifier: Option<PendingEnrollment>) -> aurafs::Result<()> {
     #[cfg(feature = "test-accounts")]
     { let _ = verifier; aush::seed::populate_fixture(fs) }
     #[cfg(not(feature = "test-accounts"))]
@@ -115,15 +116,20 @@ fn populate_accounts<D: BlockDevice>(fs: &mut AuraFs<D>, verifier: Option<[u8; 3
 
 /// Only accept a verifier from the volume that booted this EFI executable.
 /// The verifier can authorize provisioning a blank disk, never an existing root.
-fn read_enrollment_verifier() -> Option<[u8; 32]> {
+fn read_enrollment_verifier() -> Option<PendingEnrollment> {
     use uefi::proto::media::file::{File, FileAttribute, FileMode};
     let mut fs = boot::get_image_file_system(boot::image_handle()).ok()?;
     let mut file = fs.open_volume().ok()?
         .open(uefi::cstr16!("\\aurora\\enrollment.sha256"), FileMode::Read, FileAttribute::empty()).ok()?
         .into_regular_file()?;
-    let mut bytes = [0; 33];
-    (file.read(&mut bytes).ok()? == 32 && bytes[..32].iter().any(|&b| b != 0))
-        .then(|| bytes[..32].try_into().unwrap())
+    let mut bytes = [0; 65];
+    let n = file.read(&mut bytes).ok()?;
+    let recovery = match n {
+        32 => None,
+        64 => Some(bytes[32..64].try_into().ok()?),
+        _ => return None,
+    };
+    PendingEnrollment::from_verifiers(bytes[..32].try_into().ok()?, recovery)
 }
 
 /// Read only from the volume that supplied this EFI executable. No storage
@@ -354,6 +360,10 @@ impl Provider for Console {
     fn complete(&self, pre: &str) -> Vec<String> { self.s.complete(pre) }
     fn accounts(&self) -> Vec<aurora_gfx::provider::Person> { self.s.accounts() }
     fn sign_in_mode(&self) -> aurora_gfx::provider::SignInMode { self.s.sign_in_mode() }
+    fn can_reset_setup_code(&self) -> bool { self.s.can_reset_setup_code() }
+    fn reset_setup_code(&mut self, recovery_code: &str) -> Result<aurora_gfx::provider::SetupCode, String> {
+        self.s.reset_setup_code(recovery_code)
+    }
     fn enroll_admin(&mut self, code: &str, password: &str, confirmation: &str) -> Result<(), String> {
         self.s.enroll_admin(code, password, confirmation)
     }
@@ -551,7 +561,7 @@ impl BlockDevice for Disk {
 }
 
 /// Mounts AuraFS on `d`, or formats it if blank.
-fn try_root(d: Disk, b0: &[u8], desc: &str, now: u64, verifier: Option<[u8; 32]>) -> Option<AuraFs<Disk>> {
+fn try_root(d: Disk, b0: &[u8], desc: &str, now: u64, verifier: Option<PendingEnrollment>) -> Option<AuraFs<Disk>> {
     if aurafs::probe(b0) {
         match AuraFs::mount(d, now) {
             Ok(fs) => {
@@ -578,7 +588,7 @@ fn try_root(d: Disk, b0: &[u8], desc: &str, now: u64, verifier: Option<[u8; 32]>
 
 /// Picks the root volume: the first AuraFS disk (SATA, then NVMe, then IDE),
 /// else the first blank one (formatted), else a RAM volume.
-fn mount_root(now: u64, probes: Vec<hw::Probe>, drives: &mut Vec<String>, verifier: Option<[u8; 32]>) -> (AuraFs<Disk>, String, Vec<(Disk, String)>) {
+fn mount_root(now: u64, probes: Vec<hw::Probe>, drives: &mut Vec<String>, verifier: Option<PendingEnrollment>) -> (AuraFs<Disk>, String, Vec<(Disk, String)>) {
     let mut cands: Vec<(Disk, Vec<u8>, String)> = Vec::new();
     for mut p in probes {
         let desc = p.describe();

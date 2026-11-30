@@ -6,7 +6,7 @@
 //! that drop in under the bar on the right.
 use crate::canvas::{mix, Canvas, Color};
 use crate::icons;
-use crate::provider::{Person, Power, SignInMode};
+use crate::provider::{Person, Power, SetupCode, SignInMode};
 use crate::text::{Face, Fonts};
 use crate::theme::*;
 use alloc::format;
@@ -18,6 +18,10 @@ pub fn secret_field() -> Zeroizing<String> { Zeroizing::new(String::with_capacit
 
 pub struct LockState {
     pub mode: SignInMode,
+    pub may_reset: bool,
+    pub resetting: bool,
+    pub issued: Option<SetupCode>,
+    pub issued_until: u64,
     pub step: u8,
     pub code: Zeroizing<String>,
     pub password: Zeroizing<String>,
@@ -41,7 +45,7 @@ impl LockState {
 
     pub fn submit(&mut self) {
         if self.pin.is_empty() || self.mode == SignInMode::Blocked { return; }
-        if self.mode == SignInMode::EnrollAdmin && self.step < 2 {
+        if self.mode == SignInMode::EnrollAdmin && !self.resetting && self.step < 2 {
             let field = core::mem::replace(&mut self.pin, secret_field());
             if self.step == 0 { self.code = field; } else { self.password = field; }
             self.step += 1;
@@ -51,6 +55,23 @@ impl LockState {
             self.pending = true;
             self.shown = false;
         }
+    }
+
+    pub fn reset_link(&self) -> Option<&'static str> {
+        if self.issued.is_some() { Some("Hide code and return to setup  ·  Enter") }
+        else if self.resetting { Some("Return to setup  ·  Esc") }
+        else if self.may_reset && self.step == 0 { Some("Reset Setup Code  ·  Tab") }
+        else { None }
+    }
+
+    pub fn toggle_reset(&mut self) {
+        if self.reset_link().is_none() { return; }
+        let enter_reset = self.issued.is_none() && !self.resetting;
+        self.issued = None;
+        self.resetting = enter_reset;
+        self.reset_fields();
+        self.msg.clear();
+        self.err = false;
     }
 }
 
@@ -132,16 +153,25 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock:
     f.draw_centered(cv, Face::Regular, T_SECTION, cx, h * 0.5 - 106.0, &date, ON_GLASS, 0.85);
 
     let g = layout(w, h, l.people.len(), l.sel);
-    let (field, help) = match (l.mode, l.step) {
+    let (field, help) = if l.issued.is_some() {
+        ("", "Save this code privately. It will be hidden after 60 seconds.")
+    } else if l.resetting {
+        ("Enter recovery code", "Use the separate recovery-code file that came with your installer.")
+    } else { match (l.mode, l.step) {
         (SignInMode::EnrollAdmin, 0) => ("One-time setup code", "Type the 32-character code from the installer builder, then press Enter."),
         (SignInMode::EnrollAdmin, 1) => ("New administrator password", "Use a unique password, 15 to 64 printable characters."),
         (SignInMode::EnrollAdmin, _) => ("Confirm administrator password", "Retype the password and press Enter to create the administrator."),
         (SignInMode::Blocked, _) => ("", "No usable account data or setup record. Check the disk and installation media."),
         _ => ("Enter password", "Type your password and press Enter  ·  Left and Right switch account"),
-    };
+    } };
     if l.mode == SignInMode::EnrollAdmin {
-        f.draw_centered(cv, Face::Semibold, 24.0, cx, h * 0.5 + 40.0, "Create the administrator", WHITE, 1.0);
-        f.draw_centered(cv, Face::Regular, T_SMALL, cx, h * 0.5 + 74.0, &format!("Step {} of 3  ·  Esc starts over", l.step + 1), ON_GLASS_DIM, 1.0);
+        let title = if l.issued.is_some() { "Your new setup code" } else if l.resetting { "Reset Setup Code" } else { "Create the administrator" };
+        f.draw_centered(cv, Face::Semibold, 24.0, cx, h * 0.5 + 40.0, title, WHITE, 1.0);
+        if let Some(link) = l.reset_link() {
+            f.draw_centered(cv, Face::Semibold, T_SMALL + 1.0, cx, h * 0.5 + 74.0, link, mix(accent, WHITE, 0.28), 1.0);
+        } else {
+            f.draw_centered(cv, Face::Regular, T_SMALL, cx, h * 0.5 + 74.0, &format!("Step {} of 3  ·  Esc starts over", l.step + 1), ON_GLASS_DIM, 1.0);
+        }
     }
     for (i, (ax, ay, r)) in g.avatars.iter().enumerate() {
         let p = &l.people[i];
@@ -165,13 +195,18 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock:
 
     // PIN pill.
     let (px, py, pw, ph) = g.pill;
-    if l.mode != SignInMode::Blocked {
+    if let Some(code) = &l.issued {
+        let width = 550.0f32.min(w - 32.0);
+        cv.fill_rrect(cx - width * 0.5, py, width, ph, 12.0, NIGHT, 0.98);
+        f.draw_centered(cv, Face::Mono, 24.0, cx, py + 29.0, code.as_str(), WHITE, 1.0);
+    } else if l.mode != SignInMode::Blocked {
     cv.fill_rrect(px, py, pw, ph, ph * 0.5, WHITE, 0.13);
     cv.stroke_rrect(px, py, pw, ph, ph * 0.5, 1.0, WHITE, if l.err { 0.0 } else { 0.24 });
     if l.err { cv.stroke_rrect(px, py, pw, ph, ph * 0.5, 1.4, ROSE, 0.85); }
     let midy = py + ph * 0.5;
     if l.pending {
-        let label = if l.mode == SignInMode::EnrollAdmin { "Creating administrator…" } else { "Checking password…" };
+        let label = if l.resetting { "Checking recovery code…" }
+            else if l.mode == SignInMode::EnrollAdmin { "Creating administrator…" } else { "Checking password…" };
         f.draw(cv, Face::Regular, T_BODY, px + 20.0, midy + 4.5, label, ON_GLASS, 0.9, 0.0);
     } else if l.pin.is_empty() {
         f.draw(cv, Face::Regular, T_BODY, px + 20.0, midy + 4.5, field, ON_GLASS_DIM, 1.0, 0.0);

@@ -1,2 +1,3 @@
 target/
 *.setup-code.*
+*.recovery-code.*

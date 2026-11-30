@@ -155,7 +155,7 @@ and the [1.0 release checklist](docs/RELEASE-1.0.md).
     cargo run --release -p aurora-preview      # host render
     bash scripts/build-media.sh                # build signed userland, UEFI kernel and installer
     ./scripts/run.sh                           # boot in a QEMU window
-    ONLY=accounts ./scripts/qemu-test.sh        # verify one-time administrator setup and reboot
+    ONLY=accounts ./scripts/qemu-test.sh        # verify setup, code reset and reboot (needs ImageMagick and Tesseract)
     ONLY=player ./scripts/qemu-test.sh          # verify video, audio and still pictures
     ONLY=security-smoke ./scripts/qemu-test.sh  # normal boot, no entropy, and on-wire MAC rotation
     ./scripts/qemu-test.sh                     # headless ten-boot test with mouse + keyboard + screenshots
@@ -176,12 +176,14 @@ the image to start fresh. Screenshots from the test are in `docs/screenshots/`
 (qemu-01 to qemu-39; 19 to 21 show the security checks, 34 and 35 the Player, 36 to 39 the user-mode virtio-gpu driver).
 
 Fresh normal installs have no default password or administrator session.
-The media builder prints the path to a private `*.setup-code.*` file. Keep
-that file off the boot media. At First-Boot Setup, enter its 32-character
+The media builder prints paths to private `*.setup-code.*` and
+`*.recovery-code.*` files. Store them separately, off the boot media.
+At First-Boot Setup, enter the 32-character setup
 code, choose and confirm a unique administrator password of 15 to 64
 printable characters, then sign in as `admin` with that password. The code
-cannot be reused on the enrolled disk. For multiple installations, build
-separate media and code pairs for each.
+cannot be reused on the enrolled disk. If lost before enrollment, select
+**Reset Setup Code** and use the separate recovery code. For multiple
+installations, build separate media and codes for each.
 
 Existing private administrator passwords continue to work; the old public
 password does not. See [First-boot administrator enrollment](docs/ENROLLMENT.md)

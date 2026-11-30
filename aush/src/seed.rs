@@ -9,6 +9,37 @@ use aurafs::{AuraFs, BlockDevice, NodeKind, Result, Sphere};
 
 pub const USERS: &str = "/etc/aura/users";
 pub const PENDING: &str = "aurora-enrollment-v1 ";
+const PENDING_RECOVERY: &str = "aurora-enrollment-v2 ";
+
+#[derive(Clone, Copy)]
+pub struct PendingEnrollment {
+    pub(crate) setup: [u8; 32],
+    pub(crate) recovery: Option<[u8; 32]>,
+}
+
+impl PendingEnrollment {
+    pub fn from_verifiers(setup: [u8; 32], recovery: Option<[u8; 32]>) -> Option<Self> {
+        if setup == [0; 32] || recovery.is_some_and(|r| r == [0; 32] || r == setup) { return None; }
+        Some(Self { setup, recovery })
+    }
+
+    pub(crate) fn parse(body: &str) -> Option<Self> {
+        let body = body.strip_suffix('\n')?;
+        if let Some(v) = body.strip_prefix(PENDING) {
+            return Self::from_verifiers(aurora_crypto::unhex_n::<32>(v)?, None);
+        }
+        let (s, r) = body.strip_prefix(PENDING_RECOVERY)?.split_once(' ')?;
+        Self::from_verifiers(aurora_crypto::unhex_n::<32>(s)?, Some(aurora_crypto::unhex_n::<32>(r)?))
+    }
+
+    pub(crate) fn encode(&self) -> String {
+        let s = aurora_crypto::hex(&self.setup);
+        match self.recovery {
+            None => alloc::format!("{}{}\n", PENDING, s),
+            Some(r) => alloc::format!("{}{} {}\n", PENDING_RECOVERY, s, aurora_crypto::hex(&r)),
+        }
+    }
+}
 
 #[cfg(any(test, feature = "test-accounts"))]
 fn fixture_accounts() -> (alloc::vec::Vec<Account>, alloc::vec::Vec<(u32, [u8; 32])>) {
@@ -19,11 +50,10 @@ fn fixture_accounts() -> (alloc::vec::Vec<Account>, alloc::vec::Vec<(u32, [u8; 3
     (vec![admin, alice, bob], vec![(0, ak), (1000, a), (1001, b)])
 }
 
-pub fn populate<D: BlockDevice>(fs: &mut AuraFs<D>, verifier: Option<[u8; 32]>) -> Result<()> {
+pub fn populate<D: BlockDevice>(fs: &mut AuraFs<D>, pending: Option<PendingEnrollment>) -> Result<()> {
     populate_with(fs, false)?;
-    if let Some(v) = verifier {
-        let pending = alloc::format!("{}{}\n", PENDING, aurora_crypto::hex(&v));
-        fs.provision_file(USERS, aurafs::SYSTEM_UID, Sphere::Private, NodeKind::File, pending.as_bytes())?;
+    if let Some(p) = pending {
+        fs.provision_file(USERS, aurafs::SYSTEM_UID, Sphere::Private, NodeKind::File, p.encode().as_bytes())?;
         fs.sync()?;
     }
     Ok(())

@@ -169,23 +169,30 @@ def security_smoke():
         failures.append("DHCP MAC did not rotate across boots")
 
 def account_smoke():
-    import glob, hashlib, pathlib, stat
+    import glob, hashlib, pathlib, stat, tempfile
     if os.environ.get("RUN_BUILD", "1") == "1":
         subprocess.run(["bash", "./scripts/build-media.sh"], check=True, env=dict(os.environ, TEST_SERIAL="0"))
     media = os.environ.get("BOOTIMG", "target/aurora-install.img")
-    verifier = subprocess.check_output(["mtype", "-i", media + "@@1M", "::/aurora/enrollment.sha256"],
-                                       env=dict(os.environ, MTOOLS_SKIP_CHECK="1"))
-    candidates = []
-    for name in glob.glob(media + ".setup-code.*"):
-        c = pathlib.Path(name).read_bytes().strip()
-        if hashlib.sha256(c).digest() == verifier:
-            candidates.append((name, c))
-    if len(candidates) != 1:
-        raise RuntimeError("expected exactly one matching private code file")
-    name, code_bytes = candidates[0]
-    assert stat.S_IMODE(os.stat(name).st_mode) == 0o600
-    assert len(verifier) == 32 and code_bytes not in pathlib.Path(media).read_bytes()
-    code = code_bytes.decode("ascii")
+    verifiers = subprocess.check_output(["mtype", "-i", media + "@@1M", "::/aurora/enrollment.sha256"],
+                                        env=dict(os.environ, MTOOLS_SKIP_CHECK="1"))
+    assert len(verifiers) == 64
+    verifier, recovery_verifier = verifiers[:32], verifiers[32:]
+
+    def matching_code(kind, expected):
+        candidates = []
+        for name in glob.glob(media + f".{kind}-code.*"):
+            c = pathlib.Path(name).read_bytes().strip()
+            if hashlib.sha256(c).digest() == expected:
+                candidates.append((name, c))
+        if len(candidates) != 1:
+            raise RuntimeError(f"expected exactly one matching private {kind} code file")
+        name, c = candidates[0]
+        assert stat.S_IMODE(os.stat(name).st_mode) == 0o600
+        assert c not in pathlib.Path(media).read_bytes()
+        return c.decode("ascii")
+
+    code = matching_code("setup", verifier)
+    recovery = matching_code("recovery", recovery_verifier)
     password = "dummy aurora admin 67"
     root = "target/enrollment-root.img"
     with open(root, "wb") as image:
@@ -206,43 +213,97 @@ def account_smoke():
     def boot(tag):
         return Qemu(tag, TEST_SERIAL="0", RUN_BUILD="0", BOOT="media", BOOTIMG=media, DISK=root)
 
+    def read_db():
+        return subprocess.check_output(tool + ["cat", root, "/etc/aura/users"], text=True)
+
+    def pending_db(v):
+        return f"aurora-enrollment-v2 {v.hex()} {recovery_verifier.hex()}\n"
+
     q = boot("enrollment-rejected")
     try:
         wait_for(r"First frame presented", timeout=90)
         q.shot("enrollment-first-boot")
+        q.mon("sendkey tab")
+        q.type(code)  # setup code is not a recovery credential
+        time.sleep(1)
+        q.mon("sendkey esc")
         setup(q, ("1" if code[0] == "0" else "0") + code[1:], password, password)
         setup(q, code, password, "different dummy password")
         no_shell()
     finally:
         q.quit()
-    pending = subprocess.check_output(tool + ["cat", root, "/etc/aura/users"], text=True)
-    assert pending == "aurora-enrollment-v1 " + verifier.hex() + "\n", "rejected input modified the pending record"
+    assert read_db() == pending_db(verifier), "rejected input modified the pending record"
+
+    # Read the replacement only from the genuine framebuffer, never serial,
+    # an injected entropy source, or a kernel debug endpoint.
+    with tempfile.TemporaryDirectory(prefix="aurora-recovery-") as temp:
+        shot = os.path.join(temp, "private.ppm")
+        q = boot("enrollment-reset")
+        try:
+            wait_for(r"First frame presented", timeout=90)
+            q.mon("sendkey tab")
+            q.type(recovery)
+            no_shell()
+            q.mon(f"screendump {shot}", 1.0)
+            q.mon("sendkey ret")
+        finally:
+            q.quit()
+        record = read_db().split()
+        assert len(record) == 3 and record[0] == "aurora-enrollment-v2"
+        assert record[1] != verifier.hex() and record[2] == recovery_verifier.hex()
+        width, height = map(int, subprocess.check_output(["identify", "-format", "%w %h", shot]).split())
+        replacement = None
+        for threshold in ("38%", "53%", "65%"):
+            crop = subprocess.check_output(["convert", shot, "-crop", f"510x36+{width // 2 - 255}+{height // 2 + 116}",
+                                            "+repage", "-colorspace", "gray", "-negate", "-resize", "300%",
+                                            "-threshold", threshold, "png:-"])
+            for psm in ("7", "8", "13"):
+                guess = subprocess.check_output(["tesseract", "stdin", "stdout", "--psm", psm,
+                                                 "-c", "tessedit_char_whitelist=0123456789abcdef"],
+                                                input=crop, stderr=subprocess.DEVNULL).strip()
+                if len(guess) == 32 and hashlib.sha256(guess).hexdigest() == record[1]:
+                    replacement = guess.decode("ascii")
+                    break
+            if replacement is not None:
+                break
+        assert replacement is not None, "the replacement could not be verified from the framebuffer"
+    print("Setup reset persisted a replacement verified from the QEMU display")
+
+    q = boot("enrollment-old-code")
+    try:
+        wait_for(r"First frame presented", timeout=90)
+        setup(q, code, password, password)
+        no_shell()
+    finally:
+        q.quit()
+    assert read_db().split() == record, "retired setup code unexpectedly changed the record"
 
     q = boot("enrollment-created")
     try:
         wait_for(r"First frame presented", timeout=90)
-        setup(q, code, password, password)
+        setup(q, replacement, password, password)
         no_shell()
         q.type("admin")
         no_shell()
     finally:
         q.quit()
-    data = subprocess.check_output(tool + ["cat", root, "/etc/aura/users"], text=True)
+    data = read_db()
     homes = subprocess.check_output(tool + ["ls", root, "/home"], text=True)
     assert len(data.splitlines()) == 1 and data.startswith("0:admin:admin:argon2id$") and not homes.strip()
-    assert code not in data and password not in data
+    assert all(secret not in data for secret in (code, recovery, replacement, password))
     q = boot("enrollment-persisted")
     try:
         wait_for(r"First frame presented", timeout=90)
-        q.type(code)
+        q.mon("sendkey tab")  # reset is not available once enrolled
+        q.type(recovery)
         no_shell()
         q.type(password)
         wait_for(shell, timeout=60)
     finally:
         q.quit()
-    for tag in ("rejected", "created", "persisted"):
+    for tag in ("rejected", "reset", "old-code", "created", "persisted"):
         trace = pathlib.Path(f"target/serial-enrollment-{tag}.log").read_text(errors="replace")
-        assert code not in trace and password not in trace, "interactive credential leaked to serial"
+        assert all(secret not in trace for secret in (code, recovery, replacement, password)), "interactive credential leaked to serial"
 
 def dns_check(q):
     if LOCAL_DNS:

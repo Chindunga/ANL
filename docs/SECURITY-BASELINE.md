@@ -12,8 +12,9 @@ cannot sign in. Enrollment cannot reset an existing installation.
   generated setup code kept separately by the owner. A blank local root
   receives a pending record, not an account. The local setup screen replaces
   that record with one Argon2id administrator account; a separate sign-in is
-  required. See [the enrollment guide](ENROLLMENT.md) for the trust boundary,
-  upgrade precautions, and recovery limitations.
+  required. A separate recovery code can replace a lost setup code before
+  enrollment, but cannot take over an existing account. See
+  [the enrollment guide](ENROLLMENT.md) for the trust boundary and limitations.
 - **Entropy:** The kernel refuses to begin PCI device bring-up, mount or
   format storage, or provision accounts without a successful CPU-backed seed.
   Reseeding also requires successful hardware samples. Hosts building for
@@ -40,7 +41,7 @@ cannot sign in. Enrollment cannot reset an existing installation.
 
 ## Release gates
 
-- **Provisioning follow-up:** Add a high-entropy recovery mechanism and a
+- **Provisioning follow-up:** Add enrolled-account recovery and a
   migration tool for volumes whose original keys were protected by the old
   public password. Replace inline terminal credential arguments with
   secret prompts. Credential arguments are omitted from desktop history and

@@ -34,21 +34,30 @@ mcopy -i "$I" "$EFI" ::/EFI/BOOT/BOOTX64.EFI
 T=$(mktemp)
 V=
 CODE=
+RECOVERY=
 KEEP_CODE=0
-trap 'rm -f "$T"; if [[ -n "$V" ]]; then rm -f "$V"; fi; if [[ -n "$CODE" && "$KEEP_CODE" == 0 ]]; then rm -f "$CODE"; fi' EXIT
+trap 'rm -f "$T"; if [[ -n "$V" ]]; then rm -f "$V"; fi; if [[ "$KEEP_CODE" == 0 ]]; then
+  if [[ -n "$CODE" ]]; then rm -f "$CODE"; fi
+  if [[ -n "$RECOVERY" ]]; then rm -f "$RECOVERY"; fi
+fi' EXIT
 { echo "AuroraOS installation media"; echo; sha256sum "$EFI" | awk '{print $1"  EFI/BOOT/BOOTX64.EFI"}'; } > "$T"
 if [[ "${TEST_SERIAL:-0}" != 1 && "${NATIVE_PROBE:-0}" != 1 && "${PERFORMANCE_LIVE:-0}" != 1 ]]; then
   CODE=$(mktemp "${OUT}.setup-code.XXXXXXXX")
+  RECOVERY=$(mktemp "${OUT}.recovery-code.XXXXXXXX")
   V=$(mktemp)
-  python3 - "$CODE" "$V" <<'PY'
+  python3 - "$CODE" "$RECOVERY" "$V" <<'PY'
 import hashlib
 import pathlib
 import secrets
 import sys
 
 code = secrets.token_hex(16).encode("ascii")
+recovery = secrets.token_hex(16).encode("ascii")
+while recovery == code:
+    recovery = secrets.token_hex(16).encode("ascii")
 pathlib.Path(sys.argv[1]).write_bytes(code + b"\n")
-pathlib.Path(sys.argv[2]).write_bytes(hashlib.sha256(code).digest())
+pathlib.Path(sys.argv[2]).write_bytes(recovery + b"\n")
+pathlib.Path(sys.argv[3]).write_bytes(hashlib.sha256(code).digest() + hashlib.sha256(recovery).digest())
 PY
   mcopy -i "$I" "$V" ::/aurora/enrollment.sha256
   sha256sum "$V" | awk '{print $1"  aurora/enrollment.sha256"}' >> "$T"
@@ -68,4 +77,5 @@ KEEP_CODE=1
 echo "make-media: $OUT (kernel + ${#NAMES[@]} driver(s): ${NAMES[*]})"
 if [[ -n "$CODE" ]]; then
   echo "Private one-time setup code file (keep off the boot media): $CODE"
+  echo "Private setup recovery code file (store separately): $RECOVERY"
 fi
