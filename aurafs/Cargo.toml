@@ -6,3 +6,5 @@ description = "AuraFS: AuroraOS native file system with extents, checksummed ino
 
 [dependencies]
 aurora-crypto = { path = "../crypto" }
+lz4_flex = { version = "0.11.6", default-features = false, features = ["safe-encode", "safe-decode", "checked-decode"] }
+ruzstd = { version = "0.9.1", default-features = false }

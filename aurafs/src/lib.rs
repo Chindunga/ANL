@@ -4,7 +4,8 @@
 //!
 //! ```text
 //! block 0            superblock  (magic "AURAFS\0\x01", geometry, counters, CRC-32)
-//! block 1..          allocation bitmap (1 bit per block)
+//! block 1            immutable recovery superblock (v3)
+//! block 2..          allocation bitmap (1 bit per block; starts at 1 on v1/v2)
 //! block b..          inode table (128-byte inodes, 32 per block, each CRC-32 protected)
 //! block j..          journal (v2): header block + up to 504 staged blocks
 //! block d..          data blocks (file contents and directory records)
@@ -22,7 +23,7 @@
 //!   protected and verified on load.
 //! * **Hashed directory records.** Each entry stores an FNV-1a name hash, so
 //!   lookups compare one integer before touching the name.
-//! * **Copy-on-write data, journaled metadata (v2).** Replacement file,
+//! * **Copy-on-write data, journaled metadata (v2/v3).** Replacement file,
 //!   directory and overflow blocks are written to previously free space and
 //!   flushed before the journal publishes their metadata. Metadata that
 //!   cannot fit the journal is rejected before writing; v1 has no journal.
@@ -30,6 +31,8 @@
 //!   may see, which is what feeds the Universal Directory Search Protocol.
 #![no_std]
 extern crate alloc;
+mod compression;
+pub use compression::Compression;
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -39,7 +42,8 @@ use alloc::vec::Vec;
 
 pub const BLOCK: usize = 4096;
 pub const MAGIC: [u8; 8] = *b"AURAFS\0\x01";
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
+const RECOVERY_BLOCK: u64 = 1;
 pub const JOURNAL_MAGIC: [u8; 8] = *b"AURAJNL1";
 /// Max blocks in one journal transaction (header holds 504 targets).
 pub const JOURNAL_TX_MAX: usize = 504;
@@ -204,6 +208,7 @@ pub struct Inode {
     pub flags: u16,
     pub owner: u32,
     pub size: u64,
+    logical_size: u64,
     pub ctime: u64,
     pub mtime: u64,
     pub parent: u32,
@@ -213,7 +218,7 @@ pub struct Inode {
 
 impl Inode {
     fn blank(kind: NodeKind, sphere: Sphere, owner: u32, parent: u32, now: u64) -> Self {
-        Self { kind, sphere, flags: 0, owner, size: 0, ctime: now, mtime: now, parent, extents: Vec::new(), overflow: 0 }
+        Self { kind, sphere, flags: 0, owner, size: 0, logical_size: 0, ctime: now, mtime: now, parent, extents: Vec::new(), overflow: 0 }
     }
     pub fn blocks(&self) -> u64 { self.extents.iter().map(|e| e.len as u64).sum::<u64>() + (self.overflow != 0) as u64 }
 }
@@ -271,6 +276,7 @@ struct Super {
     journal_seq: u64,
     replays: u32,
     version: u32,
+    compression: Compression,
 }
 
 impl Super {
@@ -298,6 +304,7 @@ impl Super {
         wr32(&mut b, 120, self.journal_blocks);
         wr64(&mut b, 124, self.journal_seq);
         wr32(&mut b, 132, self.replays);
+        b[136] = self.compression as u8;
         let c = crc32(&b[..508]);
         wr32(&mut b, 508, c);
         b
@@ -306,8 +313,8 @@ impl Super {
         if b[0..8] != MAGIC { return Err(FsError::BadMagic); }
         if rd32(b, 508) != crc32(&b[..508]) { return Err(FsError::Corrupt); }
         let version = rd32(b, 8);
-        if !(version == 1 || version == 2) || rd32(b, 12) != BLOCK as u32 { return Err(FsError::BadMagic); }
-        let v2 = version == 2;
+        if !(1..=VERSION).contains(&version) || rd32(b, 12) != BLOCK as u32 { return Err(FsError::BadMagic); }
+        let v2 = version >= 2;
         let mut label = [0u8; 32];
         label.copy_from_slice(&b[72..104]);
         Ok(Self {
@@ -317,6 +324,7 @@ impl Super {
             label, serial: rd64(b, 104), state: rd32(b, 112),
             journal_start: if v2 { rd32(b, 116) } else { 0 }, journal_blocks: if v2 { rd32(b, 120) } else { 0 },
             journal_seq: if v2 { rd64(b, 124) } else { 0 }, replays: if v2 { rd32(b, 132) } else { 0 }, version,
+            compression: if version >= 3 { Compression::from_byte(b[136])? } else { Compression::None },
         })
     }
 
@@ -331,7 +339,8 @@ impl Super {
             || self.bitmap_blocks > u32::MAX / (BLOCK as u32 * 8)
             || self.inode_count.div_ceil(INODES_PER_BLOCK as u32) != self.itable_blocks
             || itable_end > u64::from(self.data_start) || u64::from(self.data_start) >= self.total
-            || (self.version == 2 && (self.journal_blocks < 2 || self.journal_blocks as usize > JOURNAL_TX_MAX + 1
+            || (self.version >= 3 && self.bitmap_start <= RECOVERY_BLOCK as u32)
+            || (self.version >= 2 && (self.journal_blocks < 2 || self.journal_blocks as usize > JOURNAL_TX_MAX + 1
                 || u64::from(self.journal_start) < itable_end || journal_end > u64::from(self.data_start)))
         { return Err(FsError::Corrupt); }
         Ok(())
@@ -343,6 +352,7 @@ impl Super {
             && self.itable_start == other.itable_start && self.itable_blocks == other.itable_blocks
             && self.journal_start == other.journal_start && self.journal_blocks == other.journal_blocks
             && self.data_start == other.data_start && self.version == other.version && self.root == other.root
+            && self.compression == other.compression
     }
 }
 
@@ -367,6 +377,7 @@ fn replay<D: BlockDevice>(dev: &mut D, layout: &Super) -> Result<bool> {
     for (i, d) in blocks.iter().enumerate() {
         let dst = rd64(&h, 32 + i * 8);
         if dst >= layout.total || (js..js + u64::from(layout.journal_blocks)).contains(&dst)
+            || (layout.version >= 3 && dst == RECOVERY_BLOCK)
             || !destinations.insert(dst)
             || (dst == 0 && !layout.same_layout(&Super::decode(d)?))
         { return Err(FsError::Corrupt); }
@@ -384,11 +395,21 @@ fn replay<D: BlockDevice>(dev: &mut D, layout: &Super) -> Result<bool> {
 /// True if a block looks like an AuraFS superblock.
 pub fn probe(block0: &[u8]) -> bool { block0.len() >= 8 && block0[0..8] == MAGIC }
 
+/// Checks whether block 1 contains a valid v3 recovery superblock.
+pub fn probe_recovery(block1: &[u8], device_blocks: u64) -> bool {
+    block1.len() >= BLOCK && Super::decode(block1)
+        .is_ok_and(|s| s.version >= 3 && s.validate_layout(device_blocks).is_ok())
+}
+
 // ------------------------------------------------------------------ paths
 
 /// Joins `path` onto `cwd` and resolves `.` and `..`. Always absolute.
 /// Size of the plaintext (encrypted files carry a nonce and a tag).
-fn plain_size(n: &Inode) -> u64 { if n.flags & F_ENCRYPTED != 0 { n.size.saturating_sub(aurora_crypto::aead::OVERHEAD as u64) } else { n.size } }
+fn plain_size(n: &Inode) -> u64 {
+    if n.flags & F_COMPRESSED != 0 { n.logical_size }
+    else if n.flags & F_ENCRYPTED != 0 { n.size.saturating_sub(aurora_crypto::aead::OVERHEAD as u64) }
+    else { n.size }
+}
 
 pub fn normalize(cwd: &str, path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
@@ -449,6 +470,7 @@ pub struct AuraFs<D: BlockDevice> {
 
 /// Inode flag: the content is `XChaCha20-Poly1305(owner key, aad = ino, owner)`.
 pub const F_ENCRYPTED: u16 = 1;
+const F_COMPRESSED: u16 = 2;
 
 /// Encryption-at-rest summary for `disk` / `vault`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -464,7 +486,11 @@ pub struct CheckReport { pub dirs: u32, pub files: u32, pub blocks_used: u64, pu
 
 impl<D: BlockDevice> AuraFs<D> {
     /// Writes a fresh, empty AuraFS volume onto `dev`.
-    pub fn format(mut dev: D, label: &str, now: u64, serial: u64) -> Result<Self> {
+    pub fn format(dev: D, label: &str, now: u64, serial: u64) -> Result<Self> {
+        Self::format_with_compression(dev, label, now, serial, Compression::None)
+    }
+
+    pub fn format_with_compression(mut dev: D, label: &str, now: u64, serial: u64, compression: Compression) -> Result<Self> {
         let total = dev.block_count();
         if total < 64 { return Err(FsError::NoSpace); }
         if total.div_ceil((BLOCK * 8) as u64) > u64::from(u32::MAX / (BLOCK as u32 * 8)) {
@@ -473,7 +499,7 @@ impl<D: BlockDevice> AuraFs<D> {
         let inode_count = (((total / 8).clamp(256, 65_536) as u32) + 31) / 32 * 32;
         let bitmap_blocks = ((total as usize + BLOCK * 8 - 1) / (BLOCK * 8)) as u32;
         let itable_blocks = inode_count / INODES_PER_BLOCK as u32;
-        let bitmap_start = 1;
+        let bitmap_start = RECOVERY_BLOCK as u32 + 1;
         let itable_start = bitmap_start + bitmap_blocks;
         let journal_start = itable_start + itable_blocks;
         let journal_blocks = ((total / 32).clamp(16, JOURNAL_TX_MAX as u64 + 1)) as u32;
@@ -483,7 +509,7 @@ impl<D: BlockDevice> AuraFs<D> {
         let sb = Super {
             total, inode_count, bitmap_start, bitmap_blocks, itable_start, itable_blocks, data_start, root: ROOT,
             free_blocks: 0, free_inodes: 0, mounts: 1, created: now, label: lb, serial, state: 1,
-            journal_start, journal_blocks, journal_seq: 0, replays: 0, version: VERSION,
+            journal_start, journal_blocks, journal_seq: 0, replays: 0, version: VERSION, compression,
         };
         sb.validate_layout(total)?;
         let zero = vec![0u8; BLOCK];
@@ -499,15 +525,24 @@ impl<D: BlockDevice> AuraFs<D> {
         let root = Inode::blank(NodeKind::Dir, Sphere::System, ADMIN_UID, ROOT, now);
         fs.put_inode(ROOT, &root)?;
         fs.commit()?;
+        fs.dev.write_block(RECOVERY_BLOCK, &fs.sb.encode())?;
+        fs.dev.flush()?;
         Ok(fs)
     }
 
     /// Mounts an existing volume, verifying checksums.
     pub fn mount(mut dev: D, now: u64) -> Result<Self> {
         let mut b = vec![0u8; BLOCK];
-        dev.read_block(0, &mut b)?;
-        let first = Super::decode(&b)?;
-        first.validate_layout(dev.block_count())?;
+        let primary = dev.read_block(0, &mut b).and_then(|()| Super::decode(&b))
+            .and_then(|sb| { sb.validate_layout(dev.block_count())?; Ok(sb) });
+        let first = match primary {
+            Ok(sb) => sb,
+            Err(e) => {
+                dev.read_block(RECOVERY_BLOCK, &mut b).map_err(|_| e)?;
+                if !probe_recovery(&b, dev.block_count()) { return Err(e); }
+                Super::decode(&b)?
+            }
+        };
         let replayed = if first.journal_blocks > 0 { replay(&mut dev, &first)? } else { false };
         if replayed { dev.read_block(0, &mut b)?; }
         let mut sb = Super::decode(&b)?;
@@ -751,7 +786,12 @@ impl<D: BlockDevice> AuraFs<D> {
                     seen[e.ino as usize] = true;
                     stack.push(e.ino);
                 }
-            } else { r.files += 1; }
+            } else {
+                r.files += 1;
+                if n.flags & F_COMPRESSED != 0 && self.read_plain(ino, &n).is_err() {
+                    r.errors.push(format!("inode {} has invalid compressed contents", ino));
+                }
+            }
         }
         for i in 2..self.sb.inode_count as usize {
             if self.itable[i * INODE_SIZE] != 0 && !seen[i] { r.errors.push(format!("inode {} allocated but not linked", i)); }
@@ -783,8 +823,15 @@ impl<D: BlockDevice> AuraFs<D> {
         let overflow = rd32(b, 88);
         let mut ino_v = Inode {
             kind: NodeKind::from(b[0]), sphere: Sphere::from(b[1]), flags: rd16(b, 2), owner: rd32(b, 4),
-            size: rd64(b, 8), ctime: rd64(b, 16), mtime: rd64(b, 24), parent: rd32(b, 92), extents, overflow,
+            size: rd64(b, 8), logical_size: if self.sb.version >= 3 { rd64(b, 96) } else { 0 },
+            ctime: rd64(b, 16), mtime: rd64(b, 24), parent: rd32(b, 92), extents, overflow,
         };
+        if ino_v.flags & F_COMPRESSED != 0 && (self.sb.compression == Compression::None
+            || ino_v.kind != NodeKind::File || ino_v.sphere == Sphere::Private || ino_v.flags & F_ENCRYPTED != 0
+            || !(BLOCK as u64 + 1..=compression::MAX_LOGICAL as u64).contains(&ino_v.logical_size)
+            || ino_v.size == 0 || ino_v.size.div_ceil(BLOCK as u64) >= ino_v.logical_size.div_ceil(BLOCK as u64)) {
+            return Err(FsError::Corrupt);
+        }
         if count > DIRECT {
             // Overflow extent blocks are loaded into RAM at mount time.
             let v = self.ovf.get(&overflow).ok_or(FsError::Corrupt)?;
@@ -812,6 +859,7 @@ impl<D: BlockDevice> AuraFs<D> {
         }
         wr32(&mut b, 88, n.overflow);
         wr32(&mut b, 92, n.parent);
+        if self.sb.version >= 3 { wr64(&mut b, 96, n.logical_size); }
         let c = crc32(&b[..124]);
         wr32(&mut b, 124, c);
         let o = ino as usize * INODE_SIZE;
@@ -1072,11 +1120,16 @@ impl<D: BlockDevice> AuraFs<D> {
     }
     fn read_plain(&mut self, ino: u32, n: &Inode) -> Result<Vec<u8>> {
         let raw = self.read_data(n)?;
+        if n.flags & F_COMPRESSED != 0 {
+            return compression::unpack(self.sb.compression, &raw, n.logical_size as usize);
+        }
         if n.flags & F_ENCRYPTED == 0 { return Ok(raw); }
         let key = self.keys.get(&n.owner).ok_or(FsError::Locked)?;
         aurora_crypto::aead::open(key, &Self::aad(ino, n.owner), &raw).ok_or(FsError::Corrupt)
     }
     fn write_plain(&mut self, ino: u32, n: &mut Inode, body: &[u8]) -> Result<()> {
+        n.flags &= !F_COMPRESSED;
+        n.logical_size = 0;
         if self.wants_encryption(n) {
             let key = *self.keys.get(&n.owner).ok_or(FsError::Locked)?;
             let blob = aurora_crypto::aead::seal(&key, &Self::aad(ino, n.owner), body);
@@ -1084,13 +1137,21 @@ impl<D: BlockDevice> AuraFs<D> {
             self.write_data(ino, n, &blob)
         } else {
             n.flags &= !F_ENCRYPTED;
+            if n.kind == NodeKind::File && n.sphere != Sphere::Private {
+                if let Some(packed) = compression::pack(self.sb.compression, body) {
+                    n.flags |= F_COMPRESSED;
+                    n.logical_size = body.len() as u64;
+                    return self.write_data(ino, n, &packed);
+                }
+            }
             self.write_data(ino, n, body)
         }
     }
     /// Re-encodes a file whose sphere changed (Private <-> Public). Call with
     /// the old inode (to decrypt) and the new one (to decide).
     fn recode(&mut self, ino: u32, old: &Inode, new: &mut Inode) -> Result<()> {
-        if new.kind != NodeKind::File || (old.flags & F_ENCRYPTED != 0) == self.wants_encryption(new) { return Ok(()); }
+        let undo_compression = old.flags & F_COMPRESSED != 0 && new.sphere == Sphere::Private;
+        if new.kind != NodeKind::File || (!undo_compression && (old.flags & F_ENCRYPTED != 0) == self.wants_encryption(new)) { return Ok(()); }
         let body = self.read_plain(ino, old)?;
         self.write_plain(ino, new, &body)
     }
@@ -1475,9 +1536,9 @@ mod tests {
     #[test]
     fn corruption_is_detected() {
         let fs = vol();
+        let itable = fs.sb.itable_start as usize;
         let mut dev = fs.into_device();
         // Flip a byte inside the inode table (root inode lives in the first itable block).
-        let itable = 2usize; // bitmap is 1 block for this size
         dev.data[itable * BLOCK + INODE_SIZE + 9] ^= 0xFF;
         assert_eq!(AuraFs::mount(dev, 4).err(), Some(FsError::Corrupt));
         let mut blank = RamDisk::new(64);
@@ -1671,12 +1732,81 @@ mod tests {
     }
 
     #[test]
+    fn torn_primary_recovers_and_replays_from_immutable_superblock() {
+        let base = vol().into_device();
+        for pending in [false, true] {
+            let disk = RamDisk::from_bytes(base.data.clone());
+            let dev = WriteBack { stable: disk, cached: BTreeMap::new(), flushes: 0, fail_on: None, writes: 0 };
+            let mut fs = AuraFs::mount(dev, 7).unwrap();
+            if pending {
+                // Keep the committed journal, but lose the incomplete home write.
+                fs.device().fail_on = Some(fs.device().flushes + 4);
+                assert_eq!(fs.write_file(&ALICE, "/home/alice/notes.md", b"replacement", false), Err(FsError::Io));
+            }
+            let mut raw = fs.into_device().stable;
+            let anchor = raw.data[BLOCK..2 * BLOCK].to_vec();
+            // Simulate a torn 4 KiB write that takes out both magic and CRC.
+            raw.data[..512].fill(0x93);
+            assert!(!probe(&raw.data[..BLOCK]));
+            assert!(probe_recovery(&anchor, raw.block_count()));
+            let mut fs = AuraFs::mount(raw, 8).unwrap();
+            let expected: &[u8] = if pending { b"replacement" } else { b"hello" };
+            assert_eq!(fs.read_file(&ALICE, "/home/alice/notes.md").unwrap(), expected);
+            assert_eq!(fs.journal_stats().replayed, u32::from(pending));
+            assert!(fs.check().unwrap().errors.is_empty());
+            let mut repaired = fs.into_device();
+            assert!(Super::decode(&repaired.data[..BLOCK]).is_ok());
+            assert_eq!(&repaired.data[BLOCK..2 * BLOCK], &anchor);
+            repaired.data[..2 * BLOCK].fill(0);
+            assert!(AuraFs::mount(repaired, 9).is_err());
+        }
+    }
+
+    #[test]
+    fn transparent_compression_is_checked_and_preserves_logical_bytes() {
+        for codec in [Compression::Lz4, Compression::Zstd] {
+            let mut fs = AuraFs::format_with_compression(RamDisk::new(256), "test", 12, 1, codec).unwrap();
+            fs.provision_dir("/public", 1000, Sphere::Public).unwrap();
+            let p = "/public/blob";
+            let mut content = vec![0; BLOCK * 4 + 51];
+            // Both compressed and raw chunks in the same file.
+            let mut state = 1u32;
+            for b in &mut content[BLOCK..2 * BLOCK] {
+                state ^= state << 13; state ^= state >> 17; state ^= state << 5;
+                *b = state as u8;
+            }
+            fs.provision_file(p, 1000, Sphere::Public, NodeKind::File, &content).unwrap();
+            let info = fs.stat(&ALICE, p).unwrap();
+            assert_eq!(info.size, content.len() as u64);
+            assert!(info.blocks < 5, "{codec:?} did not save blocks");
+            assert_ne!(fs.inode(info.ino).unwrap().flags & F_COMPRESSED, 0);
+            let mut fs = AuraFs::mount(fs.into_device(), 42).unwrap();
+            assert_eq!(fs.read_file(&BOB, p).unwrap(), content);
+            assert!(fs.check().unwrap().errors.is_empty());
+            let inode = fs.inode(info.ino).unwrap();
+            let raw = fs.read_raw(&Cred::KERNEL, p).unwrap().1;
+            let mut corrupt = raw.clone();
+            corrupt[2] ^= 1;
+            assert_eq!(compression::unpack(codec, &corrupt, content.len()), Err(FsError::Corrupt));
+            assert_eq!(compression::unpack(codec, &raw[..raw.len() - 1], content.len()), Err(FsError::Corrupt));
+            assert_eq!(compression::unpack(codec, &raw, compression::MAX_LOGICAL + 1), Err(FsError::Corrupt));
+            fs.unlock(1000, [42; 32]);
+            fs.set_sphere(&ALICE, p, Sphere::Private).unwrap();
+            let updated = fs.inode(info.ino).unwrap();
+            assert_eq!(updated.flags & (F_COMPRESSED | F_ENCRYPTED), F_ENCRYPTED);
+            assert_ne!(updated.extents[0].start, inode.extents[0].start);
+            assert_eq!(fs.read_file(&BOB, p), Err(FsError::Denied));
+            assert_eq!(fs.read_file(&ALICE, p).unwrap(), content);
+        }
+    }
+
+    #[test]
     fn check_is_clean_and_v1_volumes_still_mount() {
         let mut fs = vol();
         let r = fs.check().unwrap();
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         assert_eq!((r.dirs, r.files), (5, 1));
-        assert_eq!(fs.version(), 2);
+        assert_eq!(fs.version(), VERSION);
         assert!(fs.journal_stats().transactions > 0);
         // Downgrade the superblock to v1 (no journal fields): it still mounts, unjournaled.
         let mut dev = fs.into_device();

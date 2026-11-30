@@ -561,8 +561,8 @@ impl BlockDevice for Disk {
 }
 
 /// Mounts AuraFS on `d`, or formats it if blank.
-fn try_root(d: Disk, b0: &[u8], desc: &str, now: u64, verifier: Option<PendingEnrollment>) -> Option<AuraFs<Disk>> {
-    if aurafs::probe(b0) {
+fn try_root(d: Disk, existing: bool, desc: &str, now: u64, verifier: Option<PendingEnrollment>) -> Option<AuraFs<Disk>> {
+    if existing {
         match AuraFs::mount(d, now) {
             Ok(fs) => {
                 klog!("[ ok ] aurafs: mounted \"{}\" v{}, mount #{}, journal {} blocks{}", fs.label(), fs.version(), fs.mounts(),
@@ -610,19 +610,25 @@ fn mount_root(now: u64, probes: Vec<hw::Probe>, drives: &mut Vec<String>, verifi
             }
         }
     }
-    // "Blank" also means no ISO 9660 descriptor at 32 KiB and no Btrfs
-    // superblock at 64 KiB, whose first 4 KiB are zero too.
-    let blank = |d: &mut Disk, b0: &[u8]| b0.iter().all(|&x| x == 0) && [8u64, 16].iter().all(|&n| {
+    // Don't format if the header is zero but early metadata, a recovery
+    // block, an ISO descriptor or a Btrfs superblock still exists.
+    let blank = |d: &mut Disk, b0: &[u8]| b0.iter().all(|&x| x == 0) && (1..=16u64).all(|n| {
         let mut b = alloc::vec![0u8; aurafs::BLOCK];
         n >= d.block_count() || (d.read_block(n, &mut b).is_ok() && b.iter().all(|&x| x == 0))
     });
-    let pick = cands.iter().position(|c| aurafs::probe(&c.1)).or_else(|| {
-        if verifier.is_some() || cfg!(feature = "test-accounts") { cands.iter_mut().position(|c| blank(&mut c.0, &c.1)) }
-        else { None }
+    let existing = cands.iter_mut().position(|(disk, b0, _)| {
+        if aurafs::probe(b0) { return true; }
+        let mut backup = [0; aurafs::BLOCK];
+        disk.read_block(1, &mut backup).is_ok() && aurafs::probe_recovery(&backup, disk.block_count())
     });
-    if let Some(i) = pick {
-        let (d, b0, desc) = cands.swap_remove(i);
-        if let Some(fs) = try_root(d, &b0, &desc, now, verifier) {
+    let pick = existing.map(|i| (i, true)).or_else(|| {
+        if verifier.is_some() || cfg!(feature = "test-accounts") {
+            cands.iter_mut().position(|c| blank(&mut c.0, &c.1)).map(|i| (i, false))
+        } else { None }
+    });
+    if let Some((i, existing)) = pick {
+        let (d, _, desc) = cands.swap_remove(i);
+        if let Some(fs) = try_root(d, existing, &desc, now, verifier) {
             for l in drives.iter_mut() { if l.starts_with(&desc) { *l = format!("{}  [AuraFS]  root /", desc); } }
             return (fs, desc, cands.into_iter().map(|c| (c.0, c.2)).collect());
         }

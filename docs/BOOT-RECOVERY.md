@@ -23,8 +23,8 @@ physical machine's firmware keys or enroll public test keys. For local QA,
 The signature authenticates the EFI executable, not the disk image as a whole.
 In particular, the enrollment verifier is separate and the SHA-256 media
 manifest is not authenticated. The installer does not require Secure Boot to
-be enabled; it reports the mode returned by firmware. Measured boot, TPM-backed
-key protection and boot-time update enforcement remain separate work.
+be enabled; it reports the mode returned by firmware. Measured boot and
+TPM-backed key protection remain separate work.
 
 ## Sign and verify an EFI update manifest offline
 
@@ -43,12 +43,58 @@ Sign the exact EFI bytes to distribute, after Authenticode signing if used.
 The detached manifest binds the generation, payload size, and SHA-256
 digest. The tool does not install an update or change firmware state.
 
-The A/B policy library models staging a newer verified image in the inactive
-slot, allowing one trial, falling back to the last confirmed slot if not
-acknowledged, and advancing the version floor only on confirmation. It is
-not wired into boot. Durable slot writes and trial state, boot-time payload
-reverification, a protected version floor, production key enrollment and
-revocation, and authenticated recovery must be implemented before deployment.
+## Boot a verified A/B image
+
+The preview selector is a separate EFI executable with a build-time trusted
+Ed25519 public key. It verifies both the signed detached manifest and the
+exact image bytes passed to firmware. For trusted deployment, Authenticode
+sign the selector and both kernels and boot with Secure Boot enforced. Never
+use the public lab keys outside a disposable VM.
+
+From the source root, build the selector with the raw public key created
+above. Use a dedicated lab certificate for packaging and re-signing:
+
+```sh
+AURORA_UPDATE_PUB_HEX=$(xxd -p -c 32 trusted.pub) \
+  cargo build --locked --release -p aurora-boot-selector \
+  --target kernel/x86_64-aurora-uefi.json -Zbuild-std=core,alloc \
+  -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec
+sbsign --key lab.key --cert lab.pem --output selector-signed.efi \
+  target/x86_64-aurora-uefi/release/aurora-boot-selector.efi
+bash scripts/make-ab-media.sh installer.img new-ab.img selector-signed.efi trusted.pub \
+  kernel-a-signed.efi a.man kernel-b-signed.efi b.man
+```
+
+`installer.img` is an Aurora installer with its ESP starting at 1 MiB.
+The output is a new copy; its enrollment verifiers still match the original
+installer's private code files. The final pair is optional. Stage replacement
+EFI and manifest files in the *inactive* slot only, while the ESP is offline.
+Keep the confirmed pair intact. A mismatch or incomplete pair is not booted.
+There is no in-OS update writer or asynchronous health service yet.
+
+On the first boot, verified A establishes the baseline. If a higher
+generation is available on the next boot, the selector records the exact
+trial before launching it. At the next startup, press `C` when prompted
+only if the last trial worked. With no confirmation, the previous slot boots;
+the same generation will not be tried again automatically. If the confirmed
+slot fails verification, the selector refuses it rather than silently
+booting an older generation. Data partition changes made by a trial kernel
+are not rolled back by a boot-slot change.
+
+The confirmed slot, version and trial record use one nonvolatile,
+boot-services-only UEFI variable per machine. This survives tested QEMU
+restarts but is not TPM-backed anti-rollback: firmware reset, privileged
+pre-boot changes, and restoring NVRAM can defeat the stored version floor.
+There is no multi-installation namespace, automatic health confirmation,
+release-key revocation, or authenticated re-enrollment recovery yet.
+
+In a network-isolated, disposable checkout, test real EFI startup with
+`AURORA_GATE_DISPOSABLE=1 bash scripts/test-ab.sh`. The smoke uses two signed
+manifests and fresh QEMU processes with the same OVMF variable store, tests
+fallback and manual confirmation, and checks rejection of a same-length
+modified kernel. It also damages and then checks the AuraFS primary header
+on the scratch root disk. Nothing here establishes physical firmware or
+storage durability.
 
 ## Check or recover an AuraFS image offline
 

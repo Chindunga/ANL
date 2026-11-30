@@ -1,5 +1,5 @@
 //! `aurafs` - host tool for AuraFS disk images.
-//!   aurafs mkfs <img> [MiB]   format + seed the standard tree
+//!   aurafs mkfs <img> [MiB] [none|lz4|zstd]   format + seed the standard tree
 //!   aurafs ls   <img> [path]
 //!   aurafs cat  <img> <path>
 //!   aurafs tree <img> [path]
@@ -7,7 +7,7 @@
 //!   aurafs check <img>           check after replaying only in memory
 //!   aurafs recover <img> <new>   write a checked copy, never replace a file
 //! Read commands never write the image back (mount count stays unchanged).
-use aurafs::{AuraFs, Cred, NodeKind, RamDisk, Sphere, BLOCK};
+use aurafs::{AuraFs, Compression, Cred, NodeKind, RamDisk, Sphere, BLOCK};
 use std::{fs::OpenOptions, io::Write, process::exit};
 
 fn die(m: impl std::fmt::Display) -> ! { eprintln!("aurafs: {m}"); exit(1) }
@@ -15,7 +15,7 @@ fn die(m: impl std::fmt::Display) -> ! { eprintln!("aurafs: {m}"); exit(1) }
 fn open(img: &str) -> AuraFs<RamDisk> {
     let data = std::fs::read(img).unwrap_or_else(|e| die(format!("{img}: {e}")));
     if data.len() % BLOCK != 0 { die(format!("{img}: incomplete block at end of image")); }
-    if !aurafs::probe(&data[..data.len().min(BLOCK)]) { die(format!("{img}: not an AuraFS volume")); }
+    if data.len() < BLOCK { die(format!("{img}: not an AuraFS volume")); }
     AuraFs::mount(RamDisk::from_bytes(data), 0).unwrap_or_else(|e| die(format!("mount: {e:?}")))
 }
 
@@ -37,8 +37,15 @@ fn main() {
     match (a.get(1).map(|s| s.as_str()), a.get(2)) {
         (Some("mkfs"), Some(img)) => {
             let mib: usize = a.get(3).and_then(|s| s.parse().ok()).unwrap_or(32);
+            let compression = match a.get(4).map(String::as_str).unwrap_or("none") {
+                "none" => Compression::None,
+                "lz4" => Compression::Lz4,
+                "zstd" => Compression::Zstd,
+                _ => die("compression must be none, lz4, or zstd"),
+            };
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-            let mut fs = AuraFs::format(RamDisk::new(mib * 1024 * 1024 / BLOCK), "Aurora Disk", now, now ^ 0xA0A0_5EED)
+            let mut fs = AuraFs::format_with_compression(RamDisk::new(mib * 1024 * 1024 / BLOCK),
+                    "Aurora Disk", now, now ^ 0xA0A0_5EED, compression)
                 .unwrap_or_else(|e| die(format!("format: {e:?}")));
             aush::seed::populate(&mut fs, None).unwrap_or_else(|e| die(format!("seed: {e:?}")));
             fs.sync().unwrap();

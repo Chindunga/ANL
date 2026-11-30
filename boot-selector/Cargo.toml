@@ -1,0 +1,16 @@
+[package]
+name = "aurora-boot-selector"
+version = "1.0.0-pre"
+edition = "2021"
+
+[[bin]]
+name = "aurora-boot-selector"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+aurora-crypto = { path = "../crypto" }
+
+[target.'cfg(target_os = "uefi")'.dependencies]
+uefi = { version = "0.35", default-features = false, features = ["alloc", "global_allocator", "panic_handler"] }

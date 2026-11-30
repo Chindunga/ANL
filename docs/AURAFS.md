@@ -1,4 +1,4 @@
-# AuraFS on-disk format (version 2)
+# AuraFS on-disk format (version 3)
 
 AuraFS is AuroraOS's own file system. It is not ext4 or APFS. It is a
 simple extent-based design whose key idea is that ownership and visibility are
@@ -11,7 +11,8 @@ All integers are little-endian. The block size is 4096 bytes.
 | Blocks | Content |
 |---|---|
 | 0 | Superblock |
-| 1 .. 1+B | Allocation bitmap (1 bit per block, B = ceil(total / 32768)) |
+| 1 | Recovery superblock (v3 only) |
+| 2 .. 1+B | Allocation bitmap (1 bit per block, B = ceil(total / 32768)); v1/v2 start at block 1 |
 | next .. +I | Inode table (128-byte inodes, 32 per block) |
 | next .. +J | Journal (v2): one header block + staging blocks, J = total/32 clamped to 16..505 |
 | rest | Data: file contents, directory records, overflow extent blocks |
@@ -24,7 +25,7 @@ is the root directory `/`.
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | magic `AURAFS\0\x01` |
-| 8 | 4 | version (2; version 1 volumes still mount, without a journal) |
+| 8 | 4 | version (3; v2 still mounts with a journal, v1 without one) |
 | 12 | 4 | block size (4096) |
 | 16 | 8 | total blocks |
 | 24 | 4 | inode count |
@@ -41,10 +42,17 @@ is the root directory `/`.
 | 116 / 120 | 4+4 | journal start, journal blocks (v2) |
 | 124 | 8 | journal sequence: transactions committed (v2) |
 | 132 | 4 | journal replays performed at mount (v2) |
+| 136 | 1 | volume compression: 0 none, 1 LZ4, 2 Zstd (v3) |
 | 508 | 4 | CRC-32 (IEEE) of bytes 0..508 |
 
-`probe()` only checks the magic. `mount()` also verifies the CRC and the block
-size, then increments the mount count.
+`probe()` only checks the magic. Version 3 reserves block 1 for a checksummed
+copy of the superblock that is written at format time and is never a journal
+write destination. If the primary fails validation, mount uses the backup
+geometry, replays a valid committed journal, and rewrites the primary. Without
+a replayable journal, diagnostic counters can restart from the backup; free
+counts are recalculated. This does not repair damage to both copies, or add
+a backup to an existing v1/v2 volume. New volumes are v3; no in-place
+migration or compatibility with older v2-only writers is provided.
 
 ## Inode (128 bytes)
 
@@ -61,6 +69,7 @@ size, then increments the mount count.
 | 40 | 48 | 6 direct extents: (start u32, length u32) |
 | 88 | 4 | overflow block (0 = none): u32 count + up to 511 more extents |
 | 92 | 4 | parent directory inode |
+| 96 | 8 | uncompressed file length when flag bit 1 is set (v3) |
 | 124 | 4 | CRC-32 of bytes 0..124 |
 
 Files are allocated as runs of contiguous blocks (extents). The allocator
@@ -79,7 +88,7 @@ A directory's data is a packed list of records:
 | 1 | name length (1..255) |
 | n | name (UTF-8, no `/`) |
 
-## Copy-on-write and journal (version 2)
+## Copy-on-write and journal (versions 2 and 3)
 
 A file or directory replacement writes fresh extents, including any overflow
 extent block. The allocator does not reuse blocks referenced by the committed
@@ -104,9 +113,9 @@ File contents do not consume journal slots; if the metadata alone will not
 fit, the operation fails before writing. Whole-extent replacement needs
 enough free space for the new data while retaining the old data. Renaming
 or deleting can also need workspace to replace a directory's contents.
-This is not snapshotting, reflinking, or secure erasure. The v1 format still lacks
-atomic metadata updates, and a torn primary superblock or a device that
-does not honor flushes is outside the tested guarantees.
+This is not snapshotting, reflinking, or secure erasure. The v1 format still
+lacks atomic metadata updates, and devices that do not honor flushes are
+outside the tested guarantees.
 
 A device write or flush error during commit blocks later disk commits on the
 same mount. Stop using that mount and remount the volume so journal recovery
@@ -118,6 +127,46 @@ link, that each extent is in range and used once, and that the allocation
 bitmap matches, then prints the journal statistics.
 See [offline check and recovery](BOOT-RECOVERY.md#check-or-recover-an-aurafs-image-offline)
 for working on a copy without rewriting the source.
+
+## Transparent compression (v3)
+
+Choose `lz4` or `zstd` when formatting a new volume; ordinary installer
+formats default to `none`. An eligible non-private regular file is split
+into 4 KiB logical chunks with a possibly shorter final chunk. Each record
+has a little-endian `u16` stored length (high bit means raw), a little-endian
+CRC-32 of the decoded bytes, and the payload (LZ4 block or single Zstd frame).
+Inode flag bit 1 is set only if the result saves at least one allocated block.
+Files of one block or less or over 8 MiB are left uncompressed. Directories,
+app bundles, and Private files are not compressed. Moving a compressed file
+to Private re-encodes it as raw data or ciphertext under the normal vault
+rules; it does not securely erase the old extents.
+
+```sh
+cargo run --locked -p aurafs-tool -- mkfs new-volume.img 32 zstd
+```
+
+Reads, logical sizes, and append semantics do not change. `check` also
+decodes compressed files to check their chunk checksums. The current file
+API still processes a whole file per read or mutation; chunks do not yet
+give the caller random or streaming access.
+
+## Storage features not enabled
+
+- **Snapshots and reflinks:** Version 3 still updates the fixed inode table
+  and rejects multiply referenced extents. A future incompatible format
+  needs copy-on-write metadata roots and an extent reference-count B-tree
+  committed transactionally with root changes. Snapshot and whole-file
+  clone creation should share a root without walking all files or extents.
+  Updating the reference tree may still require logarithmic metadata I/O.
+  Encrypted extents currently bind authentication to their inode and owner,
+  so sharing ciphertext as-is across inodes is not supported.
+- **NVMe zones:** The current driver and allocator require conventional
+  random writes, including journal reuse and fixed home-block writes.
+  [Zoned namespaces](https://zonedstorage.io/docs/introduction/zns) require
+  sequential writes within zones. Do not put this format directly on a
+  ZNS namespace. Hot/cold placement on ZNS needs explicit namespace
+  discovery, append-based placement and metadata, and a cleaner that
+  resets zones only after their last reference is gone.
 
 ## Encryption at rest (0.8)
 Inode flag bit 0 (`F_ENCRYPTED`) marks a file whose extent data is
