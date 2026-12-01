@@ -11,6 +11,6 @@ fn main() -> i32 {
         if i % 512 == 0 { yield_now(); }
     }
     Line::new().s("hog[").u(me).s("]: touched all 4096 pages").say();
-    sleep(200);
+    sleep(2500);
     0
 }

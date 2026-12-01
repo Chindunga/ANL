@@ -81,7 +81,7 @@ const SHELL_RESTART_LIMIT: usize = 5;
 const SHELL_RESTART_WINDOW_MS: u64 = 60_000;
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 20] = [
+static PROGRAMS: [(&str, &[u8]); 22] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -100,6 +100,8 @@ static PROGRAMS: [(&str, &[u8]); 20] = [
     ("filemap", include_bytes!("../../target/signed/filemap")),
     ("stackbomb", include_bytes!("../../target/signed/stackbomb")),
     ("oomtest", include_bytes!("../../target/signed/oomtest")),
+    ("hugetest", include_bytes!("../../target/signed/hugetest")),
+    ("swaptest", include_bytes!("../../target/signed/swaptest")),
     ("spawner", include_bytes!("../../target/signed/spawner")),
     ("burn", include_bytes!("../../target/signed/burn")),
 ];

@@ -9,6 +9,7 @@ use x86_64::registers::control::{Cr3, Cr3Flags};
 use x86_64::structures::paging::PhysFrame;
 use x86_64::PhysAddr;
 use crate::arch::pe::{Image, Page};
+use alloc::collections::BTreeMap;
 
 pub const P: u64 = 1;
 pub const RW: u64 = 2;
@@ -135,11 +136,11 @@ pub fn map_mmio(phys: u64, len: u64) {
 }
 
 /// A process address space: kernel half shared (supervisor-only), user slot private.
-pub struct Space { pub root: u64, pages: Vec<u64>, tables: Vec<u64>, dma: Vec<(u64, usize)>, pub dma_bytes: usize, vmas: Vec<Vma>, pub mapped: u64, pub mmap_base: u64 }
+pub struct Space { pub root: u64, pages: Vec<u64>, tables: Vec<u64>, dma: Vec<(u64, usize)>, pub dma_bytes: usize, vmas: Vec<Vma>, pub mapped: u64, pub mmap_base: u64, huge: Vec<u64>, swapped: BTreeMap<u64, Vec<u8>> }
 
 /// What a region of the mmap area holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Kind { Anon, Shm(u32), Guard }
+pub enum Kind { Anon, Shm(u32), Guard, Huge }
 /// One mapped region: pages are filled on first touch (anonymous), or mapped at once (shared objects).
 #[derive(Clone, Copy, Debug)]
 pub struct Vma { pub start: u64, pub pages: u64, pub write: bool, pub kind: Kind, pub cow: bool }
@@ -148,6 +149,10 @@ impl Vma { fn end(&self) -> u64 { self.start + self.pages * 4096 } }
 pub const MMAP_START: u64 = USER_BASE + 0x18_0000_0000;
 pub const MMAP_LIMIT: u64 = USER_BASE + 0x1F_0000_0000;
 const POOL_SIZE: usize = 256;
+const HUGE_BYTES: u64 = 2 << 20;
+const SWAPBIT: u64 = 0x200;
+pub static SWAP_BYTES: AtomicU64 = AtomicU64::new(0);
+pub static SWAP_INS: AtomicU64 = AtomicU64::new(0);
 /// Zeroed frames kept ready so a page fault never has to allocate.
 static POOL: spin::Mutex<([u64; POOL_SIZE], usize)> = spin::Mutex::new(([0; POOL_SIZE], 0));
 pub static FAULTS: AtomicU64 = AtomicU64::new(0);
@@ -171,7 +176,7 @@ impl Space {
         let k = table(kernel_root());
         let r = table(root);
         for i in 0..512 { if i != USER_SLOT { r[i] = k[i] & !US; } }
-        Some(Space { root, pages: Vec::new(), tables: Vec::new(), dma: Vec::new(), dma_bytes: 0, vmas: Vec::new(), mapped: 0, mmap_base: MMAP_START })
+        Some(Space { root, pages: Vec::new(), tables: Vec::new(), dma: Vec::new(), dma_bytes: 0, vmas: Vec::new(), mapped: 0, mmap_base: MMAP_START, huge: Vec::new(), swapped: BTreeMap::new() })
     }
     /// Maps a fresh zeroed user page at `va`, returning its kernel-visible
     /// address. Pages are no-execute unless `exec`; a page shared by two
@@ -272,6 +277,7 @@ impl Space {
         for shift in [39u64, 30, 21, 12] {
             let e = t[((va >> shift) & 511) as usize];
             if e & P == 0 || e & US == 0 || e & RW == 0 { return None; }
+            if shift == 21 && e & PS != 0 { return Some((e & ADDR & !0x1F_FFFF) | (va & 0x1F_FFFF)); }
             if shift == 12 { return Some((e & ADDR) | (va & 0xFFF)); }
             t = table(e);
         }
@@ -284,6 +290,7 @@ impl Space {
         for shift in [39u64, 30, 21, 12] {
             let e = t[((va >> shift) & 511) as usize];
             if e & P == 0 || e & US == 0 { return None; }
+            if shift == 21 && e & PS != 0 { return Some((e & ADDR & !0x1F_FFFF) | (va & 0x1F_FFFF)); }
             if shift == 12 { return Some((e & ADDR) | (va & 0xFFF)); }
             t = table(e);
         }
@@ -306,7 +313,9 @@ impl Space {
         if translate(ptr).is_none() { return false; }
         ((ptr & !0xFFF) + 4096..=last).step_by(4096).all(|page| translate(page).is_some())
     }
-    pub fn pages(&self) -> usize { self.pages.len() }
+    pub fn pages(&self) -> usize { self.pages.len() + self.huge.len() * 512 }
+    pub fn huge_pages(&self) -> u64 { self.huge.len() as u64 * 512 }
+    pub fn swapped_pages(&self) -> u64 { self.swapped.len() as u64 }
 }
 
 
@@ -381,7 +390,7 @@ impl Space {
         while p < end {
             let Some(v) = self.vma_at(p) else { return false };
             if v.kind == Kind::Guard { return false; }
-            if matches!(v.kind, Kind::Shm(_)) && !(addr <= v.start && end >= v.end()) { return false; }
+            if matches!(v.kind, Kind::Shm(_) | Kind::Huge) && !(addr <= v.start && end >= v.end()) { return false; }
             p = v.end().min(end);
         }
         true
@@ -411,12 +420,21 @@ impl Space {
         let mut removed = 0;
         let mut p = addr;
         while p < end {
+            if self.vma_at(p).is_some_and(|v| v.kind == Kind::Huge) {
+                if p & (HUGE_BYTES - 1) == 0 { self.release_huge(p); }
+                removed += 1;
+                p += 4096;
+                continue;
+            }
             if let Ok(Some(slot)) = self.leaf_slot(p, false) {
                 if *slot & P != 0 {
                     let f = *slot & ADDR;
                     *slot = 0;
                     if let Some(i) = self.pages.iter().position(|&x| x == f) { self.pages.swap_remove(i); free_frame(f); }
                     x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(p));
+                } else if *slot & SWAPBIT != 0 {
+                    *slot = 0;
+                    if let Some(d) = self.swapped.remove(&p) { SWAP_BYTES.fetch_sub(d.len() as u64, Ordering::Relaxed); }
                 }
             }
             removed += 1;
@@ -438,6 +456,11 @@ impl Space {
         let mut p = addr;
         while p < end {
             let v = self.vma_at(p).unwrap();
+            if v.kind == Kind::Huge {
+                if p & (HUGE_BYTES - 1) == 0 { if let Some(pd) = self.pd_slot(p, false) { *pd = (*pd & !RW) | if write { RW } else { 0 }; x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(p)); } }
+                p += 4096;
+                continue;
+            }
             if let Ok(Some(slot)) = self.leaf_slot(p, false) {
                 if *slot & P != 0 {
                     let f = *slot & ADDR;
@@ -458,11 +481,25 @@ impl Space {
         let Some(v) = self.vma_at(va) else { return Fault::Segv };
         if v.kind == Kind::Guard { return Fault::Guard; }
         if exec || (write && !v.write) { return Fault::Segv; }
+        if v.kind == Kind::Huge { return Fault::Mapped; }
         let Some(slot) = self.leaf_slot(va, false).ok().flatten() else { return Fault::Segv };
         let e = *slot;
         if e & P == 0 {
             if v.kind != Kind::Anon || self.pages.len() >= self.pages.capacity() { return Fault::Segv; }
             let Some(f) = pool_take() else { return Fault::NoFrame };
+            if e & SWAPBIT != 0 {
+                // Swap-in: the page was compressed by `pageout`; unpack it into the fresh frame.
+                let Some(data) = self.swapped.remove(&va) else { free_frame(f); return Fault::Segv };
+                let out = unsafe { core::slice::from_raw_parts_mut(f as *mut u8, 4096) };
+                let ok = lz4_flex::block::decompress_into(&data, out).is_ok_and(|n| n == 4096);
+                SWAP_BYTES.fetch_sub(data.len() as u64, Ordering::Relaxed);
+                if !ok { free_frame(f); *slot = 0; return Fault::Segv; }
+                *slot = f | P | US | NX() | if v.write { RW } else { 0 };
+                self.pages.push(f);
+                SWAP_INS.fetch_add(1, Ordering::Relaxed);
+                FAULTS.fetch_add(1, Ordering::Relaxed);
+                return Fault::Mapped;
+            }
             *slot = f | P | US | NX() | if v.write { RW } else { 0 };
             self.pages.push(f);
             FAULTS.fetch_add(1, Ordering::Relaxed);
@@ -483,6 +520,96 @@ impl Space {
         }
         Fault::Mapped
     }
+    /// Page-directory slot (2 MiB granularity) for `va`; with `create`, the upper tables are allocated.
+    fn pd_slot(&mut self, va: u64, create: bool) -> Option<&'static mut u64> {
+        let mut t = table(self.root);
+        for shift in [39u64, 30] {
+            let i = ((va >> shift) & 511) as usize;
+            if t[i] & P == 0 {
+                if !create || self.tables.len() >= MAX_TABLES || self.tables.try_reserve(1).is_err() { return None; }
+                let f = try_frame()?;
+                self.tables.push(f);
+                t[i] = f | P | RW | US;
+            }
+            t = table(t[i]);
+        }
+        Some(&mut t[((va >> 21) & 511) as usize])
+    }
+    fn release_huge(&mut self, va: u64) {
+        let Some(pd) = self.pd_slot(va, false) else { return };
+        if *pd & P == 0 { return; }
+        let f = *pd & ADDR & !0x1F_FFFF;
+        *pd = 0;
+        x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(va));
+        if let Some(i) = self.huge.iter().position(|&h| h == f) {
+            self.huge.swap_remove(i);
+            unsafe { alloc::alloc::dealloc(f as *mut u8, Layout::from_size_align(HUGE_BYTES as usize, HUGE_BYTES as usize).unwrap()) }
+        }
+    }
+    /// Maps `count` 2 MiB pages of zeroed anonymous memory, 2 MiB aligned, allocated at once.
+    pub fn mmap_huge(&mut self, count: u64, write: bool) -> Result<u64, Errno> {
+        let pages = count * sysabi::HUGE_PAGES;
+        if count == 0 || self.mapped + pages > sysabi::MMAP_MAX_PAGES || self.regions() >= sysabi::MMAP_MAX_REGIONS { return Err(Errno::NoMem); }
+        let start = self.find_gap(pages + 2 + sysabi::HUGE_PAGES).ok_or(Errno::NoMem)?;
+        let va = (start + 4096 + HUGE_BYTES - 1) & !(HUGE_BYTES - 1);
+        self.vmas.try_reserve(3).map_err(|_| Errno::NoMem)?;
+        self.huge.try_reserve(count as usize).map_err(|_| Errno::NoMem)?;
+        for i in 0..count { self.pd_slot(va + i * HUGE_BYTES, true).ok_or(Errno::NoMem)?; }
+        let mut got: Vec<u64> = Vec::new();
+        got.try_reserve(count as usize).map_err(|_| Errno::NoMem)?;
+        for _ in 0..count {
+            let f = unsafe { alloc_zeroed(Layout::from_size_align(HUGE_BYTES as usize, HUGE_BYTES as usize).unwrap()) } as u64;
+            if f == 0 {
+                for g in got { unsafe { alloc::alloc::dealloc(g as *mut u8, Layout::from_size_align(HUGE_BYTES as usize, HUGE_BYTES as usize).unwrap()) } }
+                return Err(Errno::NoMem);
+            }
+            got.push(f);
+        }
+        for (i, f) in got.iter().enumerate() {
+            *self.pd_slot(va + i as u64 * HUGE_BYTES, false).unwrap() = f | P | US | PS | NX() | if write { RW } else { 0 };
+            self.huge.push(*f);
+        }
+        let mk = |start, pages, kind, write| Vma { start, pages, write, kind, cow: false };
+        self.vmas.push(mk(va - 4096, 1, Kind::Guard, false));
+        self.vmas.push(mk(va, pages, Kind::Huge, write));
+        self.vmas.push(mk(va + pages * 4096, 1, Kind::Guard, false));
+        self.vmas.sort_unstable_by_key(|v| v.start);
+        self.mapped += pages;
+        Ok(va)
+    }
+    /// Compresses idle (present, owned, anonymous) pages in `[addr, addr + len)` into the in-memory swap and
+    /// frees their frames. A page that does not shrink by a quarter stays. Returns how many pages moved.
+    /// The caller makes sure no other thread of this space is running.
+    pub fn pageout(&mut self, addr: u64, len: u64) -> Result<u64, Errno> {
+        if addr & 0xFFF != 0 || len == 0 || len > (1 << 38) { return Err(Errno::Inval); }
+        let end = addr + len.div_ceil(4096) * 4096;
+        if !self.range_ok(addr, end) { return Err(Errno::Inval); }
+        let mut p = addr;
+        let mut moved = 0;
+        while p < end {
+            let v = self.vma_at(p).unwrap();
+            if v.kind == Kind::Anon && SWAP_BYTES.load(Ordering::Relaxed) < sysabi::SWAP_MAX_BYTES {
+                if let Ok(Some(slot)) = self.leaf_slot(p, false) {
+                    let e = *slot;
+                    let f = e & ADDR;
+                    if e & P != 0 && self.pages.contains(&f) {
+                        let data = lz4_flex::block::compress(unsafe { core::slice::from_raw_parts(f as *const u8, 4096) });
+                        if data.len() <= 3072 {
+                            let n = data.len() as u64;
+                            self.swapped.insert(p, data);
+                            SWAP_BYTES.fetch_add(n, Ordering::Relaxed);
+                            *slot = SWAPBIT;
+                            x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(p));
+                            if let Some(i) = self.pages.iter().position(|&x| x == f) { self.pages.swap_remove(i); free_frame(f); }
+                            moved += 1;
+                        }
+                    }
+                }
+            }
+            p += 4096;
+        }
+        Ok(moved)
+    }
     /// Pages of this process that are really present, region count and the mapped (committed) total.
     pub fn mapped_pages(&self) -> u64 { self.mapped }
 }
@@ -490,6 +617,8 @@ impl Space {
 impl Drop for Space {
     fn drop(&mut self) {
         for v in &self.vmas { if let Kind::Shm(id) = v.kind { crate::shm::detach(id); } }
+        for f in self.huge.drain(..) { unsafe { alloc::alloc::dealloc(f as *mut u8, Layout::from_size_align(HUGE_BYTES as usize, HUGE_BYTES as usize).unwrap()) } }
+        for (_, d) in core::mem::take(&mut self.swapped) { SWAP_BYTES.fetch_sub(d.len() as u64, Ordering::Relaxed); }
         for f in self.pages.drain(..).chain(self.tables.drain(..)) { free_frame(f); }
         for (p, size) in self.dma.drain(..) { unsafe { alloc::alloc::dealloc(p as *mut u8, Layout::from_size_align(size, 4096).unwrap()) } }
         free_frame(self.root);

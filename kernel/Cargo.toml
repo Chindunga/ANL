@@ -32,3 +32,4 @@ aush = { path = "../aush" }
 aurora-crypto = { path = "../crypto" }
 apppkg = { path = "../apppkg" }
 aurora-drvpack = { path = "../drvpack" }
+lz4_flex = { version = "0.11.6", default-features = false, features = ["safe-encode", "safe-decode", "checked-decode"] }

@@ -705,7 +705,7 @@ extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
             rsp
         }
 
-        sysabi::SYS_MMAP | sysabi::SYS_MUNMAP | sysabi::SYS_MPROTECT | sysabi::SYS_SHM_OPEN | sysabi::SYS_SHM_UNLINK => {
+        sysabi::SYS_MMAP | sysabi::SYS_MUNMAP | sysabi::SYS_MPROTECT | sysabi::SYS_SHM_OPEN | sysabi::SYS_SHM_UNLINK | sysabi::SYS_PAGEOUT => {
             let nr = f.rax;
             let (me, group, thread, ok) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.group, t.share != 0, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid)) };
             if !ok { f.rax = Errno::Perm.ret(); return rsp; }
@@ -715,14 +715,16 @@ extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
             let req = match nr {
                 sysabi::SYS_MMAP => {
                     let (hint, len, prot, flags, obj, extra) = (f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9);
-                    let known = sysabi::MAP_SHM | sysabi::MAP_FILE | sysabi::MAP_PRIVATE | sysabi::MAP_POPULATE;
+                    let known = sysabi::MAP_SHM | sysabi::MAP_FILE | sysabi::MAP_PRIVATE | sysabi::MAP_POPULATE | sysabi::MAP_HUGE;
+                    let huge = flags & sysabi::MAP_HUGE != 0;
+                    if huge && (flags & !(sysabi::MAP_HUGE | sysabi::MAP_POPULATE) != 0 || len % (sysabi::HUGE_PAGES * 4096) != 0) { f.rax = Errno::Inval.ret(); return rsp; }
                     let both = flags & sysabi::MAP_SHM != 0 && flags & sysabi::MAP_FILE != 0;
                     if hint != 0 || len == 0 || len > sysabi::MMAP_MAX_PAGES * 4096 || prot & !3 != 0 || prot & 1 == 0 || flags & !known != 0 || both
                         || (flags & sysabi::MAP_PRIVATE != 0 && flags & sysabi::MAP_SHM == 0) { f.rax = Errno::Inval.ret(); return rsp; }
                     if flags & sysabi::MAP_FILE != 0 && (extra == 0 || extra > 255 || !readable(&s, obj, extra)) { f.rax = Errno::Fault.ret(); return rsp; }
                     (len, prot, flags, obj, (extra, 0))
                 }
-                sysabi::SYS_MUNMAP | sysabi::SYS_MPROTECT => {
+                sysabi::SYS_MUNMAP | sysabi::SYS_MPROTECT | sysabi::SYS_PAGEOUT => {
                     if thread || others { f.rax = Errno::Perm.ret(); return rsp; }
                     if nr == sysabi::SYS_MPROTECT && (f.rdx & !3 != 0 || f.rdx & 1 == 0) { f.rax = Errno::Inval.ret(); return rsp; }
                     (f.rdi, f.rsi, f.rdx, 0, (0, 0))
@@ -736,7 +738,7 @@ extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
             let t = s.tasks[cur].as_mut().unwrap();
             t.req = (req.0, req.1, req.2, req.3);
             t.req2 = req.4;
-            t.svc = match nr { sysabi::SYS_MMAP => 4, sysabi::SYS_MUNMAP => 5, sysabi::SYS_MPROTECT => 6, sysabi::SYS_SHM_OPEN => 7, _ => 8 };
+            t.svc = match nr { sysabi::SYS_MMAP => 4, sysabi::SYS_MUNMAP => 5, sysabi::SYS_MPROTECT => 6, sysabi::SYS_SHM_OPEN => 7, sysabi::SYS_PAGEOUT => 10, _ => 8 };
             t.taken = false;
             t.state = State::Grow;
             f.rax = 0;
@@ -752,6 +754,10 @@ extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
                 sysabi::STAT_OOM_KILLS => OOM_KILLS.load(Ordering::Relaxed),
                 sysabi::STAT_FAULTS => paging::FAULTS.load(Ordering::Relaxed),
                 sysabi::STAT_SHM_PAGES => crate::shm::total_pages(),
+                sysabi::STAT_SWAPPED => t.sp().map_or(0, |p| p.swapped_pages()),
+                sysabi::STAT_SWAP_BYTES => paging::SWAP_BYTES.load(Ordering::Relaxed),
+                sysabi::STAT_SWAP_INS => paging::SWAP_INS.load(Ordering::Relaxed),
+                sysabi::STAT_HUGE => t.sp().map_or(0, |p| p.huge_pages()),
                 sysabi::STAT_HEAP_FREE => { let (u, t) = crate::heap::stats(); (t.saturating_sub(u) / 4096) as u64 }
                 _ => Errno::Inval.ret(),
             };
@@ -1049,13 +1055,16 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, u32, &str) -> Result<u32, Stri
                     // Anonymous pages are only counted when touched (demand paging); shared pages already exist.
                     let (len, prot, flags, obj) = req;
                     let pages = len.div_ceil(4096);
-                    let eager = flags & sysabi::MAP_POPULATE != 0;
+                    let huge = flags & sysabi::MAP_HUGE != 0;
+                    let eager = flags & sysabi::MAP_POPULATE != 0 || huge;
                     let room = if eager { make_room(&mut s, pid, pages) } else { Room::Ok };
                     let Some(t) = s.tasks[i].as_mut() else { continue };
                     if t.state == State::Dead { continue; }
                     let ret = if room == Room::Refused { Errno::NoMem.ret() } else if room == Room::SelfKilled { continue } else {
                         let write = prot & 2 != 0;
-                        let r = if flags & sysabi::MAP_SHM != 0 {
+                        let r = if huge {
+                            match t.sp_mut() { Some(sp) => sp.mmap_huge(pages / sysabi::HUGE_PAGES, write), None => Err(Errno::Fault) }
+                        } else if flags & sysabi::MAP_SHM != 0 {
                             match crate::shm::attach(obj as u32, uid, pages) {
                                 Ok(frames) => match t.sp_mut() { Some(sp) => sp.mmap_region(pages, write, paging::Kind::Shm(obj as u32), flags & sysabi::MAP_PRIVATE != 0, false, frames), None => Err(Errno::Fault) },
                                 Err(e) => Err(e),
@@ -1064,6 +1073,10 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, u32, &str) -> Result<u32, Stri
                         match r { Ok(va) => va, Err(e) => e.ret() }
                     };
                     complete(t, 0, 0, &[], ret);
+                }
+                10 => {
+                    let r = match t.sp_mut() { Some(sp) => sp.pageout(req.0, req.1), None => Err(Errno::Fault) };
+                    complete(t, 0, 0, &[], match r { Ok(n) => n, Err(e) => e.ret() });
                 }
                 5 | 6 => {
                     let r = match t.sp_mut() { Some(sp) => if svc == 5 { sp.munmap(req.0, req.1) } else { sp.mprotect(req.0, req.1, req.2 & 2 != 0) }, None => Err(Errno::Fault) };

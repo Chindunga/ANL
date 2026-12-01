@@ -64,6 +64,8 @@ pub const SYS_MPROTECT: u64 = 0x93;
 pub const SYS_SHM_OPEN: u64 = 0x94;
 pub const SYS_SHM_UNLINK: u64 = 0x95;
 pub const SYS_MEM_STAT: u64 = 0x96;
+/// Compresses the caller's own idle anonymous pages into the in-memory swap; they come back on the next touch.
+pub const SYS_PAGEOUT: u64 = 0x97;
 /// Protection bits for `mmap` and `mprotect`. There is no execute bit: programs run only from signed images.
 pub const PROT_READ: u64 = 1;
 pub const PROT_WRITE: u64 = 2;
@@ -72,6 +74,11 @@ pub const MAP_SHM: u64 = 1;
 pub const MAP_FILE: u64 = 2;
 pub const MAP_PRIVATE: u64 = 4;
 pub const MAP_POPULATE: u64 = 8;
+/// Anonymous memory in 2 MiB pages: length a multiple of 2 MiB, allocated at once, address 2 MiB aligned.
+pub const MAP_HUGE: u64 = 16;
+/// Pages in one huge page, and the swap limits: compressed bytes held for all processes.
+pub const HUGE_PAGES: u64 = 512;
+pub const SWAP_MAX_BYTES: u64 = 16 * 1024 * 1024;
 /// `shm_open` flags.
 pub const SHM_CREATE: u64 = 1;
 pub const SHM_EXCL: u64 = 2;
@@ -84,6 +91,10 @@ pub const STAT_OOM_KILLS: u64 = 4;
 pub const STAT_FAULTS: u64 = 5;
 pub const STAT_SHM_PAGES: u64 = 6;
 pub const STAT_HEAP_FREE: u64 = 7;
+pub const STAT_SWAPPED: u64 = 8;
+pub const STAT_SWAP_BYTES: u64 = 9;
+pub const STAT_SWAP_INS: u64 = 10;
+pub const STAT_HUGE: u64 = 11;
 /// Limits: pages and regions one process may map with `mmap`, pages in one shared object, objects in the system.
 pub const MMAP_MAX_PAGES: u64 = 4096;
 pub const MMAP_MAX_REGIONS: usize = 24;
@@ -204,7 +215,8 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_MPROTECT, name: "mprotect", args: "addr, len, prot", class: Class::Memory, who: Who::Any, about: "change read/write protection of mmap pages (never execute); only while the process has no other threads" },
     Sys { nr: SYS_SHM_OPEN, name: "shm_open", args: "name, len, pages, flags", class: Class::Memory, who: Who::Any, about: "create (SHM_CREATE, SHM_EXCL) or open a named shared object of the caller's user; returns its id" },
     Sys { nr: SYS_SHM_UNLINK, name: "shm_unlink", args: "name, len", class: Class::Memory, who: Who::Any, about: "remove a shared object's name; its pages are freed when the last mapping goes" },
-    Sys { nr: SYS_MEM_STAT, name: "mem_stat", args: "which", class: Class::Memory, who: Who::Any, about: "0 user pages in use, 1 system budget, 2 caller mapped pages, 3 caller regions, 4 out-of-memory kills, 5 demand faults, 6 shared pages, 7 free kernel heap in pages" },
+    Sys { nr: SYS_MEM_STAT, name: "mem_stat", args: "which", class: Class::Memory, who: Who::Any, about: "0 user pages in use, 1 system budget, 2 caller mapped pages, 3 caller regions, 4 out-of-memory kills, 5 demand faults, 6 shared pages, 7 free kernel heap in pages, 8 caller pages in swap, 9 swap bytes, 10 swap-ins, 11 caller huge pages" },
+    Sys { nr: SYS_PAGEOUT, name: "pageout", args: "addr, len", class: Class::Memory, who: Who::Any, about: "compress idle anonymous pages of the caller into the in-memory swap, returns pages moved" },
     Sys { nr: SYS_DEV, name: "dev", args: "buf, cap", class: Class::Driver, who: Who::Driver, about: "granted device ids and BARs" },
     Sys { nr: SYS_CFG, name: "cfg", args: "offset, value", class: Class::Driver, who: Who::Driver, about: "PCI config register" },
     Sys { nr: SYS_MAP, name: "map", args: "bar", class: Class::Driver, who: Who::Driver, about: "map a memory BAR" },

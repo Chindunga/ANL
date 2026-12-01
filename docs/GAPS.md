@@ -23,7 +23,9 @@ Legend: [x] present, [~] partial, [ ] missing.
 - [~] Overcommit: lazy mappings are counted against a per-process quota and a 48 MiB per-user budget; no global commit accounting
 - [x] Out-of-memory policy: when the budget or the kernel heap runs low, the largest non-admin, non-driver process is ended with code -23 and everyone else continues
 - [x] ASLR for user programs: image slide, stack top, heap base and mapping base are randomised per process (needs a CPU random generator; otherwise unrandomised)
-- [ ] Swap, page cache unified with memory, huge pages
+- [x] Huge pages: `MAP_HUGE` maps 2 MiB pages (2 MiB aligned, allocated at once, whole-region unmap and mprotect only, up to 8 per process, no transparent promotion)
+- [~] Swap, stage 1: `pageout` compresses a process's own idle anonymous pages (LZ4, only if they shrink by a quarter) into an in-memory store of up to 16 MiB; the next touch or system call brings them back. Still open: reclaim of other processes' pages under pressure (needs TLB shootdown and an accessed-bit scan), a disk-backed swap area, swap-aware OOM policy, swap encryption for the disk stage
+- [ ] Page cache unified with memory
 - [ ] `munmap` and `mprotect` for multi-threaded processes (needs TLB shootdown), executable mappings, fixed-address mappings
 - [~] SMEP and SMAP are enabled and logged at boot; not yet confirmed per CPU
 - [ ] Kernel heap hardening (red zones, slab caches), KASLR

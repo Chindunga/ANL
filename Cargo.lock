@@ -125,6 +125,7 @@ dependencies = [
  "aush",
  "libm",
  "linked_list_allocator",
+ "lz4_flex",
  "pic8259",
  "smoltcp",
  "spin",

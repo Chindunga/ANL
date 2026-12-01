@@ -1491,6 +1491,9 @@ def memory_smoke():
         n = q.mark(); q.run("run stackbomb"); require(r"was stopped: page fault[^\n]*guard page", n, 90)
         n = q.mark(); q.run("run shmtest"); require(r"shmtest: done", n, 90)
         n = q.mark(); q.run("run filemap"); require(r"filemap: done", n, 90)
+        n = q.mark(); q.run("run hugetest"); require(r"hugetest: done", n, 90)
+        n = q.mark(); q.run("run swaptest"); require(r"swaptest: done", n, 90)
+        time.sleep(0.5); q.shot("swap-and-huge-pages")
         n = q.mark(); q.run("run oomtest"); require(r"oomtest: [^\n]*done", n, 90)
         require(r"proc: hog \(pid \d+\) was ended: the system ran out of memory", n)
         time.sleep(0.5); q.shot("memory-model")
@@ -1499,11 +1502,11 @@ def memory_smoke():
     text = log()
     for pat in [r"memtest: [^\n]*", ]:
         pass
-    bad = re.findall(r"(?:memtest|shmtest|filemap|shmkid): [^\n]*\bBAD\b", text)
+    bad = re.findall(r"(?:memtest|shmtest|filemap|shmkid|hugetest|swaptest): [^\n]*\bBAD\b", text)
     if bad:
         failures.append(f"checks failed: {bad[:5]}")
     for pat in [r"shmtest: copy-on-write keeps the edit private ok", r"shmtest: a second mapping sees the write ok", r"shmtest: the child's write is visible here ok",
-                r"filemap: a file outside the app's folder is refused ok", r"oomtest: [^\n]*code -23"]:
+                r"filemap: a file outside the app's folder is refused ok", r"oomtest: [^\n]*code -23", r"hugetest: whole unmap ok", r"hugetest: frames returned ok", r"swaptest: contents identical after swap-in ok", r"swaptest: unmap releases the swap ok"]:
         if not re.search(pat, text):
             failures.append(f"missing {pat!r}")
 

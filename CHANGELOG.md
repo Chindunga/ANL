@@ -11,7 +11,8 @@
 - Kernel ABI 1.4 (console ABI 1.4): `mmap`, `munmap`, `mprotect`, `shm_open`, `shm_unlink`, `mem_stat`. Demand paging, guard pages, copy-on-write private shared-memory mappings, file mapping as a private snapshot, randomised image, stack and mapping addresses, a per-process page quota and an out-of-memory policy that ends the largest ordinary process (exit code -23). Errno values NoEnt, Acces, Exist and TooBig added.
 - New programs `memtest`, `guard`, `stackbomb`, `shmtest`, `shmkid`, `filemap`, `hog`, `oomtest` and a QEMU `memory` test. `process`, `prism`, `accessibility` and `app-permissions` still pass. Host tests pass.
 - Screenshot: [memory policy test, three of five hogs ended with code -23](docs/screenshots/qemu-memory-model.png) (QEMU capture). Updated [gap checklist](docs/GAPS.md) for section 2.
-- Open: swap, huge pages, kernel heap hardening, KASLR, write-back file mappings, `munmap` and `mprotect` in multi-threaded processes.
+- Huge pages: `mmap` flag `MAP_HUGE` gives 2 MiB pages, 2 MiB aligned. Swap stage 1: new call `pageout` (0x97) moves a process's own idle anonymous pages into a compressed in-memory store (LZ4, 16 MiB limit); pages return on the next touch. New `mem_stat` selectors 8 to 11. Programs `hugetest` and `swaptest` and a [QEMU capture](docs/screenshots/qemu-swap-huge-pages.png).
+- Open: reclaim of other processes' pages, disk-backed swap, kernel heap hardening, KASLR, write-back file mappings, `munmap` and `mprotect` in multi-threaded processes.
 - Emulation only, not physical hardware.
 
 ## 0.11.0 "Prism" (tagged release, 2026-12-01)
