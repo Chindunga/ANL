@@ -10,6 +10,7 @@
 - New programs `threads`, `spawner`, `burn` and a QEMU `process` test; `prism`, `accessibility` and `app-permissions` still pass. Host tests pass.
 - Kernel ABI 1.4 (console ABI 1.4): `mmap`, `munmap`, `mprotect`, `shm_open`, `shm_unlink`, `mem_stat`. Demand paging, guard pages, copy-on-write private shared-memory mappings, file mapping as a private snapshot, randomised image, stack and mapping addresses, a per-process page quota and an out-of-memory policy that ends the largest ordinary process (exit code -23). Errno values NoEnt, Acces, Exist and TooBig added.
 - New programs `memtest`, `guard`, `stackbomb`, `shmtest`, `shmkid`, `filemap`, `hog`, `oomtest` and a QEMU `memory` test. `process`, `prism`, `accessibility` and `app-permissions` still pass. Host tests pass.
+- Screenshot: [memory policy test, three of five hogs ended with code -23](docs/screenshots/qemu-memory-model.png) (QEMU capture). Updated [gap checklist](docs/GAPS.md) for section 2.
 - Open: swap, huge pages, kernel heap hardening, KASLR, write-back file mappings, `munmap` and `mprotect` in multi-threaded processes.
 - Emulation only, not physical hardware.
 
