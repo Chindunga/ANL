@@ -177,6 +177,25 @@ impl Space {
         t[i] = f | P | US | if writable { RW } else { 0 } | if exec { 0 } else { NX() };
         Ok(())
     }
+    /// Unmaps an owned anonymous user page and frees its frame. Returns false if none was mapped.
+    /// The caller must make sure no CPU is running in this address space.
+    pub fn unmap_user(&mut self, va: u64) -> bool {
+        if !(USER_BASE..USER_END).contains(&va) || va & 0xFFF != 0 { return false; }
+        let mut t = table(self.root);
+        for shift in [39u64, 30, 21] {
+            let e = t[((va >> shift) & 511) as usize];
+            if e & P == 0 { return false; }
+            t = table(e);
+        }
+        let slot = &mut t[((va >> 12) & 511) as usize];
+        if *slot & P == 0 { return false; }
+        let f = *slot & ADDR;
+        let Some(i) = self.pages.iter().position(|&p| p == f) else { return false; };
+        *slot = 0;
+        self.pages.swap_remove(i);
+        free_frame(f);
+        true
+    }
     fn leaf(&mut self, va: u64) -> &'static mut u64 {
         let mut t = table(self.root);
         for shift in [39u64, 30, 21] {

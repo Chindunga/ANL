@@ -1250,7 +1250,7 @@ def accessibility_smoke():
             key("alt-shift-tab", r"wm: focus Terminal")
             n = q.mark()
             q.run("run hello", r"proc: hello from user mode: pid \d+, ring 3")
-            require(r"proc: console ABI 1\.0", n)
+            require(r"proc: console ABI 1\.2", n)
             require(r"proc: hello \(pid \d+\) exited with code 0", n)
             n = q.mark()
             q.run("run ticker")
@@ -1304,6 +1304,7 @@ def app_permissions_smoke():
         q.run("look /System/Applications", r"out: [^\n]*Task Manager\.app")
         q.run(f"install {cat}/appdemo.aap --system", r"out: [^\n]*only the admin")
         q.run("become admin 0000", r"admin")
+        time.sleep(1.5)  # keys typed while the new session settles can be lost under emulation
         q.run("put /System/Applications/x.txt hi", r"out: [^\n]*sealed by System Integrity")
         q.run("pkg list", r"out: [^\n]*appdemo[^\n]*not installed")
         q.run("pkg install hello-tool --system", r"out: [^\n]*installed appdemo[^\n]*hello-tool")
@@ -1388,7 +1389,7 @@ if os.environ.get("ONLY") == "app-permissions":
     sys.exit(1 if failures else 0)
 
 def prism_smoke():
-    """Kernel ABI 1.1 probe and the Prism Appearance settings page."""
+    """Kernel ABI 1.2 probe and the Prism Appearance settings page."""
     def require(pat, after=0):
         if not wait_for(pat, after, 40):
             raise RuntimeError(f"prism workflow did not reach {pat!r}")
@@ -1406,7 +1407,19 @@ def prism_smoke():
         for pat in [r"mem_grow ok", r"oversized[^\n]*refused", r"queued 4", r"full queue refused",
                     r"first message from \d+ is m0", r"unknown process refused", r"short buffer refused"]:
             require(pat, n)
+        for pat in [r"mem_shrink ok, anonymous pages 2 to 1", r"oversized shrink refused", r"random ok", r"wait timed out", r"kernel protected"]:
+            require(pat, n)
         q.run("syscalls memory", r"out: [^\n]*mem_grow")
+        # A process blocked in msg_recv is woken by a message from the process started after it.
+        n = q.mark(); q.run("run msgwait", r"msgwait\[\d+\]: waiting for a message")
+        q.run("run msgsend", r"msgsend: wake sent")
+        require(r"msgwait\[\d+\]: woke with wake from pid \d+", n)
+        require(r"msgsend: peer already gone", n)
+        # kill ends a process of the same user.
+        n = q.mark(); q.run("run spin", r"spin\[\d+\]: running until ended")
+        q.run("run msgsend", r"msgsend: wake sent")
+        require(r"msgsend: peer ended", n)
+        require(r"proc: spin \(pid \d+\) ended by request", n)
         n = q.mark(); q.click(20, 16); require(r"wm: open Settings", n)
         n = q.mark(); q.click(687, 148); require(r"settings: page Appearance", n)
         time.sleep(0.5); q.shot("settings-appearance")

@@ -1,4 +1,4 @@
-# AuroraOS kernel reference (0.11.0 "Prism")
+# AuroraOS kernel reference (0.11.0 "Prism", ABI 1.2 work in progress)
 
 Microkernel-style design in Rust. C is limited to legacy drivers, firmware interfaces and HALs.
 
@@ -20,10 +20,18 @@ Calls added in 1.1 return negative errno values (Perm 1, Srch 3, Again 11, NoMem
 | 0x74 | msg_send | send up to 120 bytes to a process of the same user (admin may send to any) |
 | 0x75 | msg_recv | receive; first 4 bytes are the sender pid |
 
+## ABI 1.2 additions (unreleased, after 0.11.0)
+| No | Name | Purpose |
+|----|------|---------|
+| 0x75 | msg_recv | third argument is a timeout in milliseconds; 0 stays non-blocking, `MSG_FOREVER` waits without limit; a send wakes the waiter |
+| 0x76 | getrandom | up to 256 bytes from the CPU hardware generator (NoSys if the CPU lacks one) |
+| 0x77 | kill | end a process of the same user; the admin may end any user process; drivers and the kernel are protected |
+| 0x78 | mem_shrink | release the newest anonymous pages and free their frames |
+
 ## Limits
-- mem_grow only grows (no munmap). Quota 1024 pages, at most 256 per call. A partly mapped grow leaks until the process exits.
+- Memory can grow and shrink from the top of the anonymous region only; there is no arbitrary munmap or mprotect. Quota 1024 pages, at most 256 per call. A partly mapped grow leaks until the process exits.
 - Messages are non-blocking, 4 deep, 120 bytes. A full queue returns EAGAIN.
-- There is no blocking receive, futex, spawn or wait call yet.
+- There is no futex, spawn or wait call yet. See [the gap checklist](GAPS.md).
 - Syscalls other than `call` are not filtered per process, so this is not a full sandbox.
 - Verified under QEMU emulation only, not on physical hardware.
 

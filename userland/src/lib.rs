@@ -30,10 +30,18 @@ pub fn msg_send(to: u32, data: &[u8]) -> Result<(), Errno> {
     checked(syscall4(sysabi::SYS_MSG_SEND, to as u64, data.as_ptr() as u64, data.len() as u64, 0)).map(|_| ())
 }
 /// Takes the oldest queued message into `buf`: (sender pid, payload length).
-pub fn msg_recv(buf: &mut [u8]) -> Result<(u32, usize), Errno> {
-    let n = checked(syscall(sysabi::SYS_MSG_RECV, buf.as_mut_ptr() as u64, buf.len() as u64))? as usize;
+pub fn msg_recv(buf: &mut [u8]) -> Result<(u32, usize), Errno> { msg_recv_wait(buf, 0) }
+/// Like [`msg_recv`] but waits up to `ms` milliseconds (`sysabi::MSG_FOREVER` for no limit); `Err(Again)` on timeout.
+pub fn msg_recv_wait(buf: &mut [u8], ms: u64) -> Result<(u32, usize), Errno> {
+    let n = checked(syscall4(sysabi::SYS_MSG_RECV, buf.as_mut_ptr() as u64, buf.len() as u64, ms, 0))? as usize;
     Ok((u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]), n - 4))
 }
+/// Fills `buf` (up to 256 bytes) from the CPU hardware random generator.
+pub fn random(buf: &mut [u8]) -> Result<(), Errno> { checked(syscall(sysabi::SYS_GETRANDOM, buf.as_mut_ptr() as u64, buf.len() as u64)).map(|_| ()) }
+/// Ends process `pid` (same user, or any user process for the admin).
+pub fn kill(pid: u32) -> Result<(), Errno> { checked(syscall(sysabi::SYS_KILL, pid as u64, 0)).map(|_| ()) }
+/// Releases the newest `pages` anonymous pages.
+pub fn mem_shrink(pages: u64) -> Result<(), Errno> { checked(syscall(sysabi::SYS_MEM_SHRINK, pages, 0)).map(|_| ()) }
 
 /// Returns `None` on kernels that do not implement the ABI query.
 pub fn console_abi() -> Option<ConsoleAbi> {

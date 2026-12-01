@@ -72,7 +72,7 @@ pub struct Frame {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum State { Ready, Sleeping(u64), Input, Call, Driver, Grow, Dead }
+enum State { Ready, Sleeping(u64), MsgWait(u64), Input, Call, Driver, Grow, Dead }
 
 struct Task {
     pid: u32, uid: u32, name: [u8; 16], user: [u8; 16],
@@ -263,6 +263,9 @@ fn switch(s: &mut Sched, cpu: usize, rsp: u64) -> u64 {
     if let Some(t) = s.tasks[cur].as_mut() { t.rsp = rsp; t.on = NONE; }
     for t in s.tasks.iter_mut().flatten() {
         if let State::Sleeping(until) = t.state { if now >= until { t.state = State::Ready; } }
+        if let State::MsgWait(until) = t.state {
+            if now >= until { unsafe { (*(t.rsp as *mut Frame)).rax = Errno::Again.ret(); } t.state = State::Ready; }
+        }
     }
     let user_cpus = smp::online() > 1;
     let mut next = usize::MAX;
@@ -426,23 +429,75 @@ extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
             dst.mbox[slot][4..4 + len as usize].copy_from_slice(&buf[..len as usize]);
             dst.mlen[slot] = len as u8;
             dst.mcount += 1;
+            // A receiver blocked in msg_recv gets the message now.
+            if let State::MsgWait(_) = dst.state {
+                let (p, c) = (dst.req.0, dst.req.1);
+                let r = pop_message(dst, p, c);
+                unsafe { (*(dst.rsp as *mut Frame)).rax = r; }
+                if r == Errno::MsgSize.ret() { /* stays queued; the receiver's buffer was too small */ }
+                dst.state = State::Ready;
+            }
             f.rax = 0;
             rsp
         }
         sysabi::SYS_MSG_RECV => {
             let t = s.tasks[cur].as_mut().unwrap();
             if t.pid == 0 || t.idle || crate::udrv::granted(t.pid) { f.rax = Errno::Perm.ret(); return rsp; }
-            if t.mcount == 0 { f.rax = Errno::Again.ret(); return rsp; }
-            let slot = t.mhead as usize;
-            let n = t.mlen[slot] as usize + 4;
             let Some(sp) = &t.space else { f.rax = Errno::Fault.ret(); return rsp; };
             if !sp.user_buffer(f.rdi, f.rsi.max(1), true) { f.rax = Errno::Fault.ret(); return rsp; }
-            if (f.rsi as usize) < n { f.rax = Errno::MsgSize.ret(); return rsp; }
-            for i in 0..n { unsafe { *(sp.translate_w(f.rdi + i as u64).unwrap() as *mut u8) = t.mbox[slot][i]; } }
-            t.mhead = ((slot + 1) % sysabi::MSG_DEPTH) as u8;
-            t.mcount -= 1;
-            f.rax = n as u64;
+            if t.mcount == 0 {
+                if f.rdx == 0 { f.rax = Errno::Again.ret(); return rsp; }
+                // Block until a message arrives or the timeout (milliseconds) passes.
+                let until = if f.rdx == sysabi::MSG_FOREVER { u64::MAX } else { TICKS.load(Ordering::Relaxed).saturating_add(f.rdx.div_ceil(10).max(1)) };
+                t.req = (f.rdi, f.rsi, 0, 0);
+                t.state = State::MsgWait(until);
+                f.rax = Errno::Again.ret();
+                return switch(&mut s, cpu, rsp);
+            }
+            f.rax = pop_message(t, f.rdi, f.rsi);
             rsp
+        }
+        sysabi::SYS_GETRANDOM => {
+            let t = s.tasks[cur].as_ref().unwrap();
+            if t.pid == 0 || t.idle || crate::udrv::granted(t.pid) { f.rax = Errno::Perm.ret(); return rsp; }
+            if f.rsi == 0 || f.rsi > sysabi::RANDOM_MAX { f.rax = Errno::Inval.ret(); return rsp; }
+            let Some(sp) = &t.space else { f.rax = Errno::Fault.ret(); return rsp; };
+            if !sp.user_buffer(f.rdi, f.rsi, true) { f.rax = Errno::Fault.ret(); return rsp; }
+            let mut done = 0u64;
+            while done < f.rsi {
+                let Some(v) = crate::hardware_entropy() else { f.rax = Errno::NoSys.ret(); return rsp; };
+                for b in v.to_le_bytes() {
+                    if done == f.rsi { break; }
+                    unsafe { *(sp.translate_w(f.rdi + done).unwrap() as *mut u8) = b; }
+                    done += 1;
+                }
+            }
+            f.rax = done;
+            rsp
+        }
+        sysabi::SYS_KILL => {
+            let (me, uid) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.uid) };
+            let pid = f.rdi as u32;
+            if me == 0 { f.rax = Errno::Perm.ret(); return rsp; }
+            let Some(t) = s.tasks.iter_mut().flatten().find(|t| t.pid == pid && !t.idle && t.state != State::Dead) else { f.rax = Errno::Srch.ret(); return rsp; };
+            if pid == 0 || crate::udrv::granted(pid) || (uid != 0 && t.uid != uid) { f.rax = Errno::Perm.ret(); return rsp; }
+            t.state = State::Dead;
+            t.code = -9;
+            t.died = TICKS.load(Ordering::Relaxed);
+            f.rax = 0;
+            // Ending oneself must not return to the caller.
+            if pid == me { return switch(&mut s, cpu, rsp); }
+            rsp
+        }
+        sysabi::SYS_MEM_SHRINK => {
+            let t = s.tasks[cur].as_mut().unwrap();
+            if t.pid == 0 || t.idle || crate::udrv::granted(t.pid) { f.rax = Errno::Perm.ret(); return rsp; }
+            if f.rdi == 0 || f.rdi > t.heap { f.rax = Errno::Inval.ret(); return rsp; }
+            t.req = (f.rdi, 1, 0, 0);
+            t.taken = false;
+            t.state = State::Grow;
+            f.rax = 0;
+            switch(&mut s, cpu, rsp)
         }
         SYS_END => {
             let t = s.tasks[cur].as_mut().unwrap();
@@ -454,6 +509,21 @@ extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
         }
         _ => { f.rax = u64::MAX; rsp }
     }
+}
+
+/// Copies the oldest queued message into the task's buffer; returns its length or a negative errno.
+fn pop_message(t: &mut Task, ptr: u64, cap: u64) -> u64 {
+    let slot = t.mhead as usize;
+    let n = t.mlen[slot] as usize + 4;
+    let Some(sp) = &t.space else { return Errno::Fault.ret(); };
+    if (cap as usize) < n { return Errno::MsgSize.ret(); }
+    for i in 0..n {
+        let Some(a) = sp.translate_w(ptr + i as u64) else { return Errno::Fault.ret(); };
+        unsafe { *(a as *mut u8) = t.mbox[slot][i]; }
+    }
+    t.mhead = ((slot + 1) % sysabi::MSG_DEPTH) as u8;
+    t.mcount -= 1;
+    n as u64
 }
 
 /// Kernel-mode landing pad for a faulting user task: ends it via the gate.
@@ -597,6 +667,15 @@ pub fn serve_memory() {
             if t.state != State::Grow || t.taken || t.on != NONE { continue; }
             t.taken = true;
             let pages = t.req.0;
+            if t.req.1 == 1 {
+                let mut freed = 0;
+                if let Some(sp) = t.space.as_mut() {
+                    while freed < pages && sp.unmap_user(USER_BASE + sysabi::HEAP_OFFSET + (t.heap - 1 - freed) * 4096) { freed += 1; }
+                }
+                t.heap -= freed;
+                complete(t, 0, 0, &[], if freed == pages { 0 } else { Errno::Fault.ret() });
+                continue;
+            }
             let base = USER_BASE + sysabi::HEAP_OFFSET + t.heap * 4096;
             let mut done = 0;
             if let Some(sp) = t.space.as_mut() {
@@ -812,7 +891,7 @@ pub fn list() -> Vec<String> {
         for t in s.tasks.iter().flatten() {
             if t.idle { continue; }
             let st = match t.state { State::Ready if t.on != NONE => "running", State::Ready => "ready", State::Sleeping(_) => "sleeping",
-                State::Input => "input", State::Call => "in call", State::Driver | State::Grow => "setup", State::Dead => "ending" };
+                State::Input => "input", State::MsgWait(_) => "waiting", State::Call => "in call", State::Driver | State::Grow => "setup", State::Dead => "ending" };
             let pages = t.space.as_ref().map(|p| p.pages()).unwrap_or(0);
             let cpu = if t.on != NONE { t.on } else { t.last };
             let cpu = if cpu == NONE { String::from("-") } else { format!("{}", cpu) };
@@ -851,7 +930,7 @@ pub fn task_snapshot(uid: u32, admin: bool, shell: u32) -> aurora_gfx::provider:
                 pid: t.pid, name: text(&t.name), owner: text(&t.user),
                 state: match t.state {
                     State::Ready if t.on != NONE => "Running", State::Ready => "Ready", State::Sleeping(_) => "Sleeping",
-                    State::Input => "Input", State::Call => "In call", State::Driver | State::Grow => "Setup", State::Dead => "Ending",
+                    State::Input => "Input", State::MsgWait(_) => "Waiting", State::Call => "In call", State::Driver | State::Grow => "Setup", State::Dead => "Ending",
                 },
                 cpu_ms: t.ticks.saturating_mul(10), pages: t.space.as_ref().map(|p| p.pages() as u64).unwrap_or(0),
                 can_end: task_control(t, shell),

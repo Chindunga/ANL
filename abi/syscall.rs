@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 1;
+pub const ABI_MINOR: u32 = 2;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,7 +29,6 @@ impl Class {
 
 pub struct Sys { pub nr: u64, pub name: &'static str, pub args: &'static str, pub class: Class, pub who: Who, pub about: &'static str }
 
-// Historic calls.
 pub const SYS_UP: u64 = 0x42;
 pub const SYS_SAY: u64 = 0x49;
 pub const SYS_END: u64 = 0x62;
@@ -47,6 +46,13 @@ pub const SYS_MEM_GROW: u64 = 0x72;
 pub const SYS_MEM_INFO: u64 = 0x73;
 pub const SYS_MSG_SEND: u64 = 0x74;
 pub const SYS_MSG_RECV: u64 = 0x75;
+pub const SYS_GETRANDOM: u64 = 0x76;
+pub const SYS_KILL: u64 = 0x77;
+pub const SYS_MEM_SHRINK: u64 = 0x78;
+/// `msg_recv` timeout meaning wait without limit.
+pub const MSG_FOREVER: u64 = u64::MAX;
+/// Largest `getrandom` request.
+pub const RANDOM_MAX: u64 = 256;
 // Driver calls (only for a process the kernel started as a device driver).
 pub const SYS_DEV: u64 = 0x80;
 pub const SYS_CFG: u64 = 0x81;
@@ -115,7 +121,10 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_MEM_GROW, name: "mem_grow", args: "pages", class: Class::Memory, who: Who::Any, about: "map zeroed anonymous pages; returns their address" },
     Sys { nr: SYS_MEM_INFO, name: "mem_info", args: "", class: Class::Memory, who: Who::Any, about: "pages mapped to the caller, and the anonymous quota" },
     Sys { nr: SYS_MSG_SEND, name: "msg_send", args: "pid, ptr, len", class: Class::Ipc, who: Who::Any, about: "queue a message for a process of the same user (or from the admin)" },
-    Sys { nr: SYS_MSG_RECV, name: "msg_recv", args: "buf, cap", class: Class::Ipc, who: Who::Any, about: "take the oldest message; sender pid first (4 bytes)" },
+    Sys { nr: SYS_MSG_RECV, name: "msg_recv", args: "buf, cap", class: Class::Ipc, who: Who::Any, about: "take the oldest message; sender pid first (4 bytes); timeout ms in the third argument blocks (ABI 1.2)" },
+    Sys { nr: SYS_GETRANDOM, name: "getrandom", args: "buf, len", class: Class::Process, who: Who::Any, about: "fill a buffer (up to 256 bytes) from the CPU hardware generator; NoSys if the CPU has none" },
+    Sys { nr: SYS_KILL, name: "kill", args: "pid", class: Class::Process, who: Who::Any, about: "end a process of the same user (admin: any user process); drivers and the kernel are protected" },
+    Sys { nr: SYS_MEM_SHRINK, name: "mem_shrink", args: "pages", class: Class::Memory, who: Who::Any, about: "release the newest anonymous pages (ABI 1.2)" },
     Sys { nr: SYS_DEV, name: "dev", args: "buf, cap", class: Class::Driver, who: Who::Driver, about: "granted device ids and BARs" },
     Sys { nr: SYS_CFG, name: "cfg", args: "offset, value", class: Class::Driver, who: Who::Driver, about: "PCI config register" },
     Sys { nr: SYS_MAP, name: "map", args: "bar", class: Class::Driver, who: Who::Driver, about: "map a memory BAR" },

@@ -80,7 +80,7 @@ const SHELL_RESTART_LIMIT: usize = 5;
 const SHELL_RESTART_WINDOW_MS: u64 = 60_000;
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 7] = [
+static PROGRAMS: [(&str, &[u8]); 9] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -88,6 +88,8 @@ static PROGRAMS: [(&str, &[u8]); 7] = [
     ("spin", include_bytes!("../../target/signed/spin")),
     ("crash", include_bytes!("../../target/signed/crash")),
     ("sysprobe", include_bytes!("../../target/signed/sysprobe")),
+    ("msgwait", include_bytes!("../../target/signed/msgwait")),
+    ("msgsend", include_bytes!("../../target/signed/msgsend")),
 ];
 
 /// Logs the first HID report each legacy controller delivers per device role.
@@ -608,7 +610,7 @@ fn has_rdrand() -> bool { unsafe { core::arch::x86_64::__cpuid(1).ecx & (1 << 30
 
 /// Prefer the CPU's seed instruction; a supported CPU random instruction is
 /// also accepted. Failure is explicit and never replaced by a timer value.
-fn hardware_entropy() -> Option<u64> {
+pub(crate) fn hardware_entropy() -> Option<u64> {
     let max_leaf = core::arch::x86_64::__cpuid(0).eax;
     if max_leaf >= 7 && core::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 18) != 0 {
         for _ in 0..64 {

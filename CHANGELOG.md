@@ -1,5 +1,12 @@
 # Release notes
 
+## Unreleased (after 0.11.0)
+
+- [Gap checklist](docs/GAPS.md) comparing AuroraOS with mature kernels and operating systems.
+- Kernel ABI 1.2: blocking `msg_recv` with timeout and sender wake-up, `getrandom`, `kill`, `mem_shrink`. New test programs `msgwait` and `msgsend`.
+- QEMU `prism` test now covers the new calls: shrink, random bytes, timeout, wake-up and kill. `accessibility` and `app-permissions` tests pass on the new build. The app-permissions test needed a 1.5 second settle after `become admin`, because keys typed during the session change were lost twice in a row. I did not check whether 0.11.0 behaves the same.
+- Emulation only, not physical hardware.
+
 ## 0.11.0 "Prism" (tagged release, 2026-12-01)
 
 Kernel

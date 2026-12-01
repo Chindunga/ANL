@@ -608,3 +608,5 @@ live VT-d context and engine ownership can be established and verified.
 
 ## 0.11.0 "Prism" (tagged release)
 Kernel ABI 1.1 (see docs/KERNEL.md), a text-only terminal on production images, and a colour-rich desktop with three wallpapers, eight accents and per-app hues. Full notes in [CHANGELOG.md](CHANGELOG.md). Verified in QEMU only, not on physical hardware.
+
+See [docs/GAPS.md](docs/GAPS.md) for what is still missing compared with mature operating systems.

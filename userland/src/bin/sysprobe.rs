@@ -30,6 +30,19 @@ fn main() -> i32 {
     match msg_send(9999, b"x") { Err(Errno::Srch) => say("sysprobe: unknown process refused\n"), _ => say("sysprobe: unknown process ACCEPTED\n") }
     let mut small = [0u8; 4];
     match msg_recv(&mut small[..]) { Err(Errno::MsgSize) => say("sysprobe: short buffer refused\n"), _ => say("sysprobe: short buffer ACCEPTED\n") }
+    // ABI 1.2: shrink, random bytes, and a bounded wait on an empty queue.
+    let (before, _) = mem_info();
+    match mem_shrink(1) { Ok(()) => { let (after, _) = mem_info(); Line::new().s("sysprobe[").u(me).s("]: mem_shrink ok, anonymous pages ").u(before).s(" to ").u(after).say(); } Err(e) => Line::new().s("sysprobe: mem_shrink failed: ").s(e.text()).say() }
+    match mem_shrink(500) { Err(Errno::Inval) => say("sysprobe: oversized shrink refused\n"), _ => say("sysprobe: oversized shrink ACCEPTED\n") }
+    let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+    match (random(&mut a), random(&mut b)) {
+        (Ok(()), Ok(())) => say(if a != b && a != [0u8; 32] { "sysprobe: random ok\n" } else { "sysprobe: random BAD\n" }),
+        (Err(e), _) | (_, Err(e)) => Line::new().s("sysprobe: random unavailable: ").s(e.text()).say(),
+    }
+    while msg_recv(&mut buf[..]).is_ok() {}
+    let t0 = uptime_ms();
+    match msg_recv_wait(&mut buf[..], 300) { Err(Errno::Again) if uptime_ms() - t0 >= 250 => say("sysprobe: wait timed out\n"), _ => say("sysprobe: wait BAD\n") }
+    match kill(0) { Err(Errno::Perm) => say("sysprobe: kernel protected\n"), _ => say("sysprobe: kernel kill ACCEPTED\n") }
     say("sysprobe: done\n");
     0
 }
