@@ -17,6 +17,10 @@ of a physical boot or as approval to tag a stable 1.0 release.
 | Supported 1.0 scope | Defined below as a candidate only. The preview suite is a regression gate, not release approval or evidence for unsupported configurations. |
 | Physical hardware and independent verification | Open. Boot independent x86-64 UEFI systems and capture firmware, CPU, storage, USB and display evidence. GPU busy counters need a verified hardware provider. Obtain independent security review. |
 
+## Prism 0.11.0 milestone
+
+Kernel ABI 1.1 adds six calls with errno results, covered by host tests and a QEMU run of the `sysprobe` program. The Appearance page, wallpapers and accents were exercised in QEMU. The strict text-only terminal is covered by host tests only. Emulation only; see [Kernel reference](KERNEL.md).
+
 ## App packages and permissions milestone
 
 Host tests cover manifest limits, signature binding, tampering, downgrade
