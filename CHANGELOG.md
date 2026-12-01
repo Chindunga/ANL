@@ -8,6 +8,9 @@
 - Kernel ABI 1.3: `spawn`, `wait` (with WNOHANG), `thread` (up to 8 per process, shared address space), `futex`, `setprio`, `affinity`, `rlimit_cpu`, `set_tls`, plus parent and group ids in `getid`. Spawn is limited to signed built-in programs and 8 children. Threads cannot grow memory. No signals, process groups or sessions yet.
 - Scheduler picks by priority class with aging; heap base is randomised per process.
 - New programs `threads`, `spawner`, `burn` and a QEMU `process` test; `prism`, `accessibility` and `app-permissions` still pass. Host tests pass.
+- Kernel ABI 1.4 (console ABI 1.4): `mmap`, `munmap`, `mprotect`, `shm_open`, `shm_unlink`, `mem_stat`. Demand paging, guard pages, copy-on-write private shared-memory mappings, file mapping as a private snapshot, randomised image, stack and mapping addresses, a per-process page quota and an out-of-memory policy that ends the largest ordinary process (exit code -23). Errno values NoEnt, Acces, Exist and TooBig added.
+- New programs `memtest`, `guard`, `stackbomb`, `shmtest`, `shmkid`, `filemap`, `hog`, `oomtest` and a QEMU `memory` test. `process`, `prism`, `accessibility` and `app-permissions` still pass. Host tests pass.
+- Open: swap, huge pages, kernel heap hardening, KASLR, write-back file mappings, `munmap` and `mprotect` in multi-threaded processes.
 - Emulation only, not physical hardware.
 
 ## 0.11.0 "Prism" (tagged release, 2026-12-01)

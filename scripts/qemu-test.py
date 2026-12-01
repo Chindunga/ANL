@@ -1250,7 +1250,7 @@ def accessibility_smoke():
             key("alt-shift-tab", r"wm: focus Terminal")
             n = q.mark()
             q.run("run hello", r"proc: hello from user mode: pid \d+, ring 3")
-            require(r"proc: console ABI 1\.3", n)
+            require(r"proc: console ABI 1\.4", n)
             require(r"proc: hello \(pid \d+\) exited with code 0", n)
             n = q.mark()
             q.run("run ticker")
@@ -1463,6 +1463,55 @@ def process_smoke():
     finally:
         q.quit()
 
+
+def memory_smoke():
+    """ABI 1.4: mmap, demand paging, shared memory, copy-on-write, file mapping, guard pages, ASLR and the memory policy."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"memory workflow did not reach {pat!r}")
+        return m
+    disk = "target/memory-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    q = Qemu("memory", DISK=disk)
+    try:
+        require(r"frame: [^\n]*locked=true")
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        layouts = []
+        for _ in range(2):
+            n = q.mark(); q.run("run memtest"); require(r"memtest: done", n, 90)
+            m = require(r"memtest: layout code=(\w+) stack=(\w+) map=(\w+)", n)
+            layouts.append(m.groups() if hasattr(m, "groups") else m)
+        if len(layouts) == 2 and layouts[0] == layouts[1]:
+            failures.append("program, stack and mapping addresses were identical across two runs")
+        n = q.mark(); q.run("run guard"); require(r"was stopped: page fault[^\n]*guard page", n, 90)
+        n = q.mark(); q.run("run stackbomb"); require(r"was stopped: page fault[^\n]*guard page", n, 90)
+        n = q.mark(); q.run("run shmtest"); require(r"shmtest: done", n, 90)
+        n = q.mark(); q.run("run filemap"); require(r"filemap: done", n, 90)
+        n = q.mark(); q.run("run oomtest"); require(r"oomtest: [^\n]*done", n, 90)
+        require(r"proc: hog \(pid \d+\) was ended: the system ran out of memory", n)
+        time.sleep(0.5); q.shot("memory-model")
+    finally:
+        q.quit()
+    text = log()
+    for pat in [r"memtest: [^\n]*", ]:
+        pass
+    bad = re.findall(r"(?:memtest|shmtest|filemap|shmkid): [^\n]*\bBAD\b", text)
+    if bad:
+        failures.append(f"checks failed: {bad[:5]}")
+    for pat in [r"shmtest: copy-on-write keeps the edit private ok", r"shmtest: a second mapping sees the write ok", r"shmtest: the child's write is visible here ok",
+                r"filemap: a file outside the app's folder is refused ok", r"oomtest: [^\n]*code -23"]:
+        if not re.search(pat, text):
+            failures.append(f"missing {pat!r}")
+
+
+if os.environ.get("ONLY") == "memory":
+    memory_smoke()
+    print("FAILURES:", failures) if failures else print("MEMORY MODEL SMOKE PASSED")
+    sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "process":
     process_smoke()

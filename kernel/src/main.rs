@@ -15,6 +15,7 @@ mod heap;
 mod hw;
 mod paging;
 mod proc;
+mod shm;
 mod keyboard;
 mod mouse;
 mod rtc;
@@ -80,7 +81,7 @@ const SHELL_RESTART_LIMIT: usize = 5;
 const SHELL_RESTART_WINDOW_MS: u64 = 60_000;
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 12] = [
+static PROGRAMS: [(&str, &[u8]); 20] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -91,6 +92,14 @@ static PROGRAMS: [(&str, &[u8]); 12] = [
     ("msgwait", include_bytes!("../../target/signed/msgwait")),
     ("msgsend", include_bytes!("../../target/signed/msgsend")),
     ("threads", include_bytes!("../../target/signed/threads")),
+    ("memtest", include_bytes!("../../target/signed/memtest")),
+    ("shmtest", include_bytes!("../../target/signed/shmtest")),
+    ("shmkid", include_bytes!("../../target/signed/shmkid")),
+    ("guard", include_bytes!("../../target/signed/guard")),
+    ("hog", include_bytes!("../../target/signed/hog")),
+    ("filemap", include_bytes!("../../target/signed/filemap")),
+    ("stackbomb", include_bytes!("../../target/signed/stackbomb")),
+    ("oomtest", include_bytes!("../../target/signed/oomtest")),
     ("spawner", include_bytes!("../../target/signed/spawner")),
     ("burn", include_bytes!("../../target/signed/burn")),
 ];
@@ -1330,6 +1339,17 @@ fn efi_main() -> Status {
             let pid = proc::spawn(name, verified(name, img)?, uid, user)?;
             serial::write_line(&format!("proc: spawned {} pid {} uid {} (by a program)", name, pid, uid));
             Ok(pid)
+        }, &mut |pid, path, uid, _user| {
+            // mmap of a file: the same rules as `read` for an app, then the file system's own access check for the user.
+            use proc::sysabi::Errno;
+            let Some(acc) = session.s.accounts.iter().find(|a| a.uid == uid).cloned() else { return Err(Errno::Acces) };
+            if !path.starts_with('/') || path.contains("..") { return Err(Errno::Inval); }
+            let (app, declared) = proc::app_of(pid).unwrap_or_default();
+            let (effective, blocked) = session.s.app_access(uid, &app, declared);
+            let caller = apppkg::Caller { app: &app, home: &acc.home, declared: apppkg::Perms(declared), effective, blocked };
+            let resolve = |p: &str| String::from(p);
+            if apppkg::check(&caller, aush::calls::READ, &[path], &resolve) != apppkg::Verdict::Allow { return Err(Errno::Perm); }
+            session.s.fs.read_file(&Cred { uid: acc.uid, admin: acc.admin }, path).map_err(|_| Errno::NoEnt)
         });
         session.s.host.drivers.watch(&mut |l| klog!("{}", l));
         let out = proc::collect();

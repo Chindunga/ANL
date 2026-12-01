@@ -43,6 +43,11 @@ extern "x86-interrupt" fn double_fault(f: InterruptStackFrame, _e: u64) -> ! {
 }
 extern "x86-interrupt" fn page_fault(mut f: InterruptStackFrame, e: PageFaultErrorCode) {
     let addr = x86_64::registers::control::Cr2::read_raw();
+    match crate::proc::demand_fault(&f, addr, e) {
+        crate::proc::Resolved::Handled => return,
+        crate::proc::Resolved::Oom => { if crate::proc::user_fault_code(&mut f, 14, addr, -23) { return; } }
+        crate::proc::Resolved::NotMine => {}
+    }
     if crate::proc::user_fault(&mut f, 14, addr) { return; }
     panic!("page fault at {:#x} addr {:#x} {:?}", f.instruction_pointer.as_u64(), addr, e);
 }

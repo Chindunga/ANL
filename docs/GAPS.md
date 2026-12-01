@@ -16,12 +16,17 @@ Legend: [x] present, [~] partial, [ ] missing.
 
 ## 2. Memory management
 - [x] 4 KiB paging, NX, W^X for user pages, supervisor write protection
-- [~] Anonymous memory: grow and shrink (newest pages first, 1024 page quota). No arbitrary map or unmap, no mprotect
-- [ ] Demand paging, copy-on-write, page cache unified with memory, swap, overcommit policy
-- [ ] Shared memory between processes, memory-mapped files
-- [ ] Huge pages, ASLR for user programs (ABI 1.3 randomises only the heap base), guard pages, per-process address-space layout randomisation
-- [ ] Out-of-memory handling policy (killing a process rather than refusing a call)
-- [ ] Kernel heap hardening (red zones, slab caches), KASLR, SMEP and SMAP confirmed on all CPUs
+- [x] Anonymous memory: `mmap`, `munmap`, `mprotect` (ABI 1.4), 4096 pages per mapping and per process, 24 regions, never executable
+- [x] Demand paging (zero-filled on first touch, allocation-free fault path), guard pages around every mapping and below each stack
+- [x] Shared memory: named objects per user (up to 64 pages each), mapped shared or private; private mappings are copy-on-write
+- [~] Memory-mapped files: read-only snapshot copied at map time (up to 64 pages), same permission check as `read`. No write-back to the file, no page cache shared with the file system. The allowed path was not exercised in QEMU because built-in test programs cannot create an app data folder
+- [~] Overcommit: lazy mappings are counted against a per-process quota and a 48 MiB per-user budget; no global commit accounting
+- [x] Out-of-memory policy: when the budget or the kernel heap runs low, the largest non-admin, non-driver process is ended with code -23 and everyone else continues
+- [x] ASLR for user programs: image slide, stack top, heap base and mapping base are randomised per process (needs a CPU random generator; otherwise unrandomised)
+- [ ] Swap, page cache unified with memory, huge pages
+- [ ] `munmap` and `mprotect` for multi-threaded processes (needs TLB shootdown), executable mappings, fixed-address mappings
+- [~] SMEP and SMAP are enabled and logged at boot; not yet confirmed per CPU
+- [ ] Kernel heap hardening (red zones, slab caches), KASLR
 
 ## 3. IPC and system interface
 - [~] Messages: 4 deep, 120 bytes, blocking receive with timeout (ABI 1.2), same user or admin

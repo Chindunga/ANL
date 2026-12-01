@@ -82,6 +82,29 @@ pub fn thread(f: fn(u64), arg: u64, stack: *mut u8, size: usize) -> Result<u32, 
     checked(syscall4(sysabi::SYS_THREAD, thread_start as usize as u64, block, block, 0)).map(|p| p as u32)
 }
 
+/// Maps `len` bytes (rounded up to pages) of zero-filled memory that is filled in when first touched. Guard pages sit on both sides.
+pub fn mmap_anon(len: usize, write: bool, populate: bool) -> Result<*mut u8, Errno> {
+    checked(syscall6(sysabi::SYS_MMAP, 0, len as u64, sysabi::PROT_READ | if write { sysabi::PROT_WRITE } else { 0 }, if populate { sysabi::MAP_POPULATE } else { 0 }, 0, 0)).map(|a| a as *mut u8)
+}
+/// Maps the first `pages` pages of shared object `id`; `private` makes writes copy-on-write.
+pub fn mmap_shm(id: u32, pages: usize, write: bool, private: bool) -> Result<*mut u8, Errno> {
+    checked(syscall6(sysabi::SYS_MMAP, 0, pages as u64 * 4096, sysabi::PROT_READ | if write { sysabi::PROT_WRITE } else { 0 },
+        sysabi::MAP_SHM | if private { sysabi::MAP_PRIVATE } else { 0 }, id as u64, 0)).map(|a| a as *mut u8)
+}
+/// Maps a private copy of up to `len` bytes of the file at the absolute `path`, read now with the caller's rights.
+pub fn mmap_file(path: &str, len: usize, write: bool) -> Result<*mut u8, Errno> {
+    checked(syscall6(sysabi::SYS_MMAP, 0, len as u64, sysabi::PROT_READ | if write { sysabi::PROT_WRITE } else { 0 }, sysabi::MAP_FILE, path.as_ptr() as u64, path.len() as u64)).map(|a| a as *mut u8)
+}
+pub fn munmap(addr: *mut u8, len: usize) -> Result<(), Errno> { checked(syscall(sysabi::SYS_MUNMAP, addr as u64, len as u64)).map(|_| ()) }
+pub fn mprotect(addr: *mut u8, len: usize, write: bool) -> Result<(), Errno> {
+    checked(syscall4(sysabi::SYS_MPROTECT, addr as u64, len as u64, sysabi::PROT_READ | if write { sysabi::PROT_WRITE } else { 0 }, 0)).map(|_| ())
+}
+pub fn shm_open(name: &str, pages: usize, flags: u64) -> Result<u32, Errno> {
+    checked(syscall4(sysabi::SYS_SHM_OPEN, name.as_ptr() as u64, name.len() as u64, pages as u64, flags)).map(|i| i as u32)
+}
+pub fn shm_unlink(name: &str) -> Result<(), Errno> { checked(syscall(sysabi::SYS_SHM_UNLINK, name.as_ptr() as u64, name.len() as u64)).map(|_| ()) }
+pub fn mem_stat(which: u64) -> u64 { syscall(sysabi::SYS_MEM_STAT, which, 0) }
+
 /// Releases the newest `pages` anonymous pages.
 pub fn mem_shrink(pages: u64) -> Result<(), Errno> { checked(syscall(sysabi::SYS_MEM_SHRINK, pages, 0)).map(|_| ()) }
 
@@ -103,6 +126,13 @@ pub fn syscall(n: u64, a: u64, b: u64) -> u64 {
 pub fn syscall4(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
     let r: u64;
     unsafe { core::arch::asm!("int 0x80", inlateout("rax") n => r, in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d, options(nostack)) };
+    r
+}
+
+#[inline(always)]
+pub fn syscall6(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    let r: u64;
+    unsafe { core::arch::asm!("int 0x80", inlateout("rax") n => r, in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d, in("r8") e, in("r9") f, options(nostack)) };
     r
 }
 
@@ -134,6 +164,12 @@ pub struct Line { buf: [u8; 256], n: usize }
 impl Line {
     pub const fn new() -> Line { Line { buf: [0; 256], n: 0 } }
     pub fn s(&mut self, t: &str) -> &mut Self { for &b in t.as_bytes() { if self.n < 255 { self.buf[self.n] = b; self.n += 1; } } self }
+    pub fn h(&mut self, v: u64) -> &mut Self {
+        self.s("0x");
+        let mut started = false;
+        for i in (0..16).rev() { let d = ((v >> (i * 4)) & 15) as u8; if d != 0 || started || i == 0 { started = true; if self.n < 255 { self.buf[self.n] = b"0123456789abcdef"[d as usize]; self.n += 1; } } }
+        self
+    }
     pub fn u(&mut self, mut v: u64) -> &mut Self {
         let mut d = [0u8; 20]; let mut i = 0;
         loop { d[i] = b'0' + (v % 10) as u8; v /= 10; i += 1; if v == 0 { break; } }

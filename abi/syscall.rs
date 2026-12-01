@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 3;
+pub const ABI_MINOR: u32 = 4;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +57,45 @@ pub const SYS_SETPRIO: u64 = 0x7d;
 pub const SYS_AFFINITY: u64 = 0x7e;
 pub const SYS_RLIMIT_CPU: u64 = 0x7f;
 pub const SYS_SET_TLS: u64 = 0x90;
+// ABI 1.4: memory mappings, shared memory and memory statistics.
+pub const SYS_MMAP: u64 = 0x91;
+pub const SYS_MUNMAP: u64 = 0x92;
+pub const SYS_MPROTECT: u64 = 0x93;
+pub const SYS_SHM_OPEN: u64 = 0x94;
+pub const SYS_SHM_UNLINK: u64 = 0x95;
+pub const SYS_MEM_STAT: u64 = 0x96;
+/// Protection bits for `mmap` and `mprotect`. There is no execute bit: programs run only from signed images.
+pub const PROT_READ: u64 = 1;
+pub const PROT_WRITE: u64 = 2;
+/// `mmap` flags: object kind (anonymous is the default), copy-on-write, eager allocation.
+pub const MAP_SHM: u64 = 1;
+pub const MAP_FILE: u64 = 2;
+pub const MAP_PRIVATE: u64 = 4;
+pub const MAP_POPULATE: u64 = 8;
+/// `shm_open` flags.
+pub const SHM_CREATE: u64 = 1;
+pub const SHM_EXCL: u64 = 2;
+/// `mem_stat` selectors.
+pub const STAT_USED: u64 = 0;
+pub const STAT_BUDGET: u64 = 1;
+pub const STAT_MAPPED: u64 = 2;
+pub const STAT_REGIONS: u64 = 3;
+pub const STAT_OOM_KILLS: u64 = 4;
+pub const STAT_FAULTS: u64 = 5;
+pub const STAT_SHM_PAGES: u64 = 6;
+pub const STAT_HEAP_FREE: u64 = 7;
+/// Limits: pages and regions one process may map with `mmap`, pages in one shared object, objects in the system.
+pub const MMAP_MAX_PAGES: u64 = 4096;
+pub const MMAP_MAX_REGIONS: usize = 24;
+pub const SHM_MAX_PAGES: u64 = 64;
+pub const SHM_MAX_OBJECTS: usize = 16;
+pub const SHM_NAME_MAX: u64 = 23;
+/// Largest file `mmap` will map, in pages.
+pub const MAP_FILE_MAX_PAGES: u64 = 64;
+/// System-wide budget of user memory pages (48 MiB); past it the kernel ends the biggest ordinary-user process.
+pub const USER_BUDGET_PAGES: u64 = 12288;
+/// Exit code of a process ended by the out-of-memory policy.
+pub const EXIT_OOM: i64 = -23;
 /// `wait` flag: return `Again` at once instead of blocking.
 pub const WNOHANG: u64 = 1;
 /// `futex` operations.
@@ -107,12 +146,13 @@ pub const MSG_MAX: usize = 120;
 /// Error numbers (returned negated).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
-pub enum Errno { Perm = 1, Srch = 3, Again = 11, NoMem = 12, Fault = 14, Inval = 22, NoSys = 38, MsgSize = 90 }
+pub enum Errno { Perm = 1, NoEnt = 2, Srch = 3, Again = 11, NoMem = 12, Acces = 13, Fault = 14, Exist = 17, Inval = 22, TooBig = 27, NoSys = 38, MsgSize = 90 }
 
 impl Errno {
     pub const fn ret(self) -> u64 { (-(self as i64)) as u64 }
     pub const fn text(self) -> &'static str {
         match self {
+            Errno::NoEnt => "no such object", Errno::Acces => "access denied", Errno::Exist => "already exists", Errno::TooBig => "too large",
             Errno::Perm => "not permitted", Errno::Srch => "no such process", Errno::Again => "try again",
             Errno::NoMem => "out of memory", Errno::Fault => "bad address", Errno::Inval => "invalid argument",
             Errno::NoSys => "call not implemented", Errno::MsgSize => "message too long",
@@ -120,6 +160,7 @@ impl Errno {
     }
     pub const fn from_ret(r: u64) -> Option<Errno> {
         match (r as i64).wrapping_neg() {
+            2 => Some(Errno::NoEnt), 13 => Some(Errno::Acces), 17 => Some(Errno::Exist), 27 => Some(Errno::TooBig),
             1 => Some(Errno::Perm), 3 => Some(Errno::Srch), 11 => Some(Errno::Again), 12 => Some(Errno::NoMem),
             14 => Some(Errno::Fault), 22 => Some(Errno::Inval), 38 => Some(Errno::NoSys), 90 => Some(Errno::MsgSize),
             _ => None,
@@ -158,6 +199,12 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_AFFINITY, name: "affinity", args: "pid, cpu", class: Class::Process, who: Who::Any, about: "pin a process to one CPU, or 255 for any; CPU 0 is admin only" },
     Sys { nr: SYS_RLIMIT_CPU, name: "rlimit_cpu", args: "seconds", class: Class::Process, who: Who::Any, about: "stop the caller after that much more CPU time; a limit can only be lowered" },
     Sys { nr: SYS_SET_TLS, name: "set_tls", args: "base", class: Class::Memory, who: Who::Any, about: "set the thread-local base (FS) for the calling thread" },
+    Sys { nr: SYS_MMAP, name: "mmap", args: "0, len, prot, flags, object, len2", class: Class::Memory, who: Who::Any, about: "map anonymous (demand-zero), shared-memory (MAP_SHM, id; MAP_PRIVATE = copy-on-write) or file (MAP_FILE, path, path length; private copy, read at map time) pages with a guard page each side; returns the address (ABI 1.4)" },
+    Sys { nr: SYS_MUNMAP, name: "munmap", args: "addr, len", class: Class::Memory, who: Who::Any, about: "unmap pages of mmap regions (a shared region only whole); only while the process has no other threads" },
+    Sys { nr: SYS_MPROTECT, name: "mprotect", args: "addr, len, prot", class: Class::Memory, who: Who::Any, about: "change read/write protection of mmap pages (never execute); only while the process has no other threads" },
+    Sys { nr: SYS_SHM_OPEN, name: "shm_open", args: "name, len, pages, flags", class: Class::Memory, who: Who::Any, about: "create (SHM_CREATE, SHM_EXCL) or open a named shared object of the caller's user; returns its id" },
+    Sys { nr: SYS_SHM_UNLINK, name: "shm_unlink", args: "name, len", class: Class::Memory, who: Who::Any, about: "remove a shared object's name; its pages are freed when the last mapping goes" },
+    Sys { nr: SYS_MEM_STAT, name: "mem_stat", args: "which", class: Class::Memory, who: Who::Any, about: "0 user pages in use, 1 system budget, 2 caller mapped pages, 3 caller regions, 4 out-of-memory kills, 5 demand faults, 6 shared pages, 7 free kernel heap in pages" },
     Sys { nr: SYS_DEV, name: "dev", args: "buf, cap", class: Class::Driver, who: Who::Driver, about: "granted device ids and BARs" },
     Sys { nr: SYS_CFG, name: "cfg", args: "offset, value", class: Class::Driver, who: Who::Driver, about: "PCI config register" },
     Sys { nr: SYS_MAP, name: "map", args: "bar", class: Class::Driver, who: Who::Driver, about: "map a memory BAR" },
@@ -181,7 +228,7 @@ mod tests {
     }
     #[test]
     fn errno_round_trips() {
-        for e in [Errno::Perm, Errno::Srch, Errno::Again, Errno::NoMem, Errno::Fault, Errno::Inval, Errno::NoSys, Errno::MsgSize] {
+        for e in [Errno::NoEnt, Errno::Acces, Errno::Exist, Errno::TooBig, Errno::Perm, Errno::Srch, Errno::Again, Errno::NoMem, Errno::Fault, Errno::Inval, Errno::NoSys, Errno::MsgSize] {
             assert!(is_error(e.ret())); assert_eq!(Errno::from_ret(e.ret()), Some(e));
         }
         assert!(!is_error(0) && !is_error(4096) && !is_error(1 << 40));

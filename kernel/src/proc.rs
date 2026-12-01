@@ -27,7 +27,7 @@ mod console_abi;
 use console_abi::*;
 #[allow(dead_code)]
 #[path = "../../abi/syscall.rs"]
-mod sysabi;
+pub(crate) mod sysabi;
 use sysabi::Errno;
 
 // Driver system calls: only for a process the kernel started as the user-mode
@@ -89,6 +89,8 @@ struct Task {
     /// Anonymous pages this task has grown (`SYS_MEM_GROW`) and its message queue.
     /// Parent pid (0 none, MAX collected), thread group leader pid, shared address space (threads), scheduling class, ticks waited, CPU limit in ticks (0 none), FS base, kind of setup request, anonymous region offset.
     parent: u32, group: u32, share: usize, prio: u8, wait: u32, cpu_limit: u64, tls: u64, svc: u8, hbase: u64,
+    /// Fifth and sixth setup arguments, tick of the first page fault that found no free frame, and whether the last fault hit a guard page.
+    req2: (u64, u64), nowait: u64, guard: bool,
     heap: u64, mbox: [[u8; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [u8; sysabi::MSG_DEPTH], mhead: u8, mcount: u8,
 }
 
@@ -127,7 +129,7 @@ fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
     Task { pid, uid, name: fixed(name), user: fixed(user), state: State::Ready, rsp: 0, cr3: paging::kernel_root(), kstack_top: 0,
         kstack: None, space: None, out: [0; OUT], head: 0, tail: 0, ticks: 0, started: TICKS.load(Ordering::Relaxed), code: 0,
         fault: (0, 0, 0), on: NONE, pin: NONE, last: NONE, idle: false, req: (0, 0, 0, 0), taken: false, died: 0, declared: 0,
-        parent: 0, group: pid, share: 0, prio: 1, wait: 0, cpu_limit: 0, tls: 0, svc: 0, hbase: 0,
+        parent: 0, group: pid, share: 0, prio: 1, wait: 0, cpu_limit: 0, tls: 0, svc: 0, hbase: 0, req2: (0, 0), nowait: 0, guard: false,
         heap: 0, mbox: [[0; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [0; sysabi::MSG_DEPTH], mhead: 0, mcount: 0 }
 }
 
@@ -702,6 +704,59 @@ extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
             f.rax = 0;
             rsp
         }
+
+        sysabi::SYS_MMAP | sysabi::SYS_MUNMAP | sysabi::SYS_MPROTECT | sysabi::SYS_SHM_OPEN | sysabi::SYS_SHM_UNLINK => {
+            let nr = f.rax;
+            let (me, group, thread, ok) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.group, t.share != 0, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid)) };
+            if !ok { f.rax = Errno::Perm.ret(); return rsp; }
+            let readable = |s: &Sched, ptr: u64, len: u64| s.tasks[cur].as_ref().unwrap().sp().is_some_and(|sp| sp.user_buffer(ptr, len, false));
+            // Removing or re-protecting pages needs every other thread stopped, because translations may be cached on other CPUs.
+            let others = s.tasks.iter().flatten().any(|t| t.group == group && t.pid != me && t.state != State::Dead && !t.idle);
+            let req = match nr {
+                sysabi::SYS_MMAP => {
+                    let (hint, len, prot, flags, obj, extra) = (f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9);
+                    let known = sysabi::MAP_SHM | sysabi::MAP_FILE | sysabi::MAP_PRIVATE | sysabi::MAP_POPULATE;
+                    let both = flags & sysabi::MAP_SHM != 0 && flags & sysabi::MAP_FILE != 0;
+                    if hint != 0 || len == 0 || len > sysabi::MMAP_MAX_PAGES * 4096 || prot & !3 != 0 || prot & 1 == 0 || flags & !known != 0 || both
+                        || (flags & sysabi::MAP_PRIVATE != 0 && flags & sysabi::MAP_SHM == 0) { f.rax = Errno::Inval.ret(); return rsp; }
+                    if flags & sysabi::MAP_FILE != 0 && (extra == 0 || extra > 255 || !readable(&s, obj, extra)) { f.rax = Errno::Fault.ret(); return rsp; }
+                    (len, prot, flags, obj, (extra, 0))
+                }
+                sysabi::SYS_MUNMAP | sysabi::SYS_MPROTECT => {
+                    if thread || others { f.rax = Errno::Perm.ret(); return rsp; }
+                    if nr == sysabi::SYS_MPROTECT && (f.rdx & !3 != 0 || f.rdx & 1 == 0) { f.rax = Errno::Inval.ret(); return rsp; }
+                    (f.rdi, f.rsi, f.rdx, 0, (0, 0))
+                }
+                _ => {
+                    if f.rsi == 0 || f.rsi > sysabi::SHM_NAME_MAX { f.rax = Errno::Inval.ret(); return rsp; }
+                    if !readable(&s, f.rdi, f.rsi) { f.rax = Errno::Fault.ret(); return rsp; }
+                    (f.rdi, f.rsi, f.rdx, f.r10, (0, 0))
+                }
+            };
+            let t = s.tasks[cur].as_mut().unwrap();
+            t.req = (req.0, req.1, req.2, req.3);
+            t.req2 = req.4;
+            t.svc = match nr { sysabi::SYS_MMAP => 4, sysabi::SYS_MUNMAP => 5, sysabi::SYS_MPROTECT => 6, sysabi::SYS_SHM_OPEN => 7, _ => 8 };
+            t.taken = false;
+            t.state = State::Grow;
+            f.rax = 0;
+            switch(&mut s, cpu, rsp)
+        }
+        sysabi::SYS_MEM_STAT => {
+            let t = s.tasks[cur].as_ref().unwrap();
+            f.rax = match f.rdi {
+                sysabi::STAT_USED => user_in_use(&s),
+                sysabi::STAT_BUDGET => sysabi::USER_BUDGET_PAGES,
+                sysabi::STAT_MAPPED => t.sp().map_or(0, |p| p.mapped_pages()),
+                sysabi::STAT_REGIONS => t.sp().map_or(0, |p| p.regions() as u64),
+                sysabi::STAT_OOM_KILLS => OOM_KILLS.load(Ordering::Relaxed),
+                sysabi::STAT_FAULTS => paging::FAULTS.load(Ordering::Relaxed),
+                sysabi::STAT_SHM_PAGES => crate::shm::total_pages(),
+                sysabi::STAT_HEAP_FREE => { let (u, t) = crate::heap::stats(); (t.saturating_sub(u) / 4096) as u64 }
+                _ => Errno::Inval.ret(),
+            };
+            rsp
+        }
         SYS_END => {
             let t = s.tasks[cur].as_mut().unwrap();
             if t.pid == 0 || t.idle { f.rax = u64::MAX; return rsp; }
@@ -739,6 +794,81 @@ fn pop_message(t: &mut Task, ptr: u64, cap: u64) -> u64 {
     n as u64
 }
 
+
+// ---------------------------------------------------------------- memory budget and out-of-memory policy
+static OOM_KILLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Free kernel heap below which the system counts as out of memory.
+const HEAP_RESERVE: usize = 16 << 20;
+
+/// User pages in use: resident pages of live address spaces plus shared objects.
+fn user_in_use(s: &Sched) -> u64 {
+    s.tasks.iter().flatten().filter(|t| t.state != State::Dead).filter_map(|t| t.space.as_ref()).map(|sp| sp.pages() as u64).sum::<u64>() + crate::shm::total_pages()
+}
+fn over_budget(s: &Sched, extra: u64) -> bool {
+    let (used, total) = crate::heap::stats();
+    user_in_use(s) + extra > sysabi::USER_BUDGET_PAGES || total.saturating_sub(used) < HEAP_RESERVE + (extra as usize) * 4096
+}
+/// The ordinary-user process holding the most memory. The kernel, drivers, the admin's processes and the shell are never chosen.
+fn oom_victim(s: &Sched) -> Option<usize> {
+    let mut best: Option<(usize, u64)> = None;
+    for (i, t) in s.tasks.iter().enumerate() {
+        let Some(t) = t else { continue };
+        let Some(sp) = t.space.as_ref() else { continue };
+        if t.state == State::Dead || t.pid == 0 || t.idle || t.uid == 0 || text(&t.name) == "aush" || crate::udrv::granted(t.pid) { continue; }
+        let n = sp.pages() as u64;
+        if n > 0 && best.is_none_or(|(_, b)| n >= b) { best = Some((i, n)); }
+    }
+    best.map(|(i, _)| i)
+}
+#[derive(PartialEq, Eq)]
+enum Room { Ok, SelfKilled, Refused }
+/// Makes room for `extra` pages by ending the biggest ordinary-user process, instead of refusing the request.
+/// `me` is the pid asking; if it is the one ended the answer is `SelfKilled`.
+fn make_room(s: &mut Sched, me: u32, extra: u64) -> Room {
+    for _ in 0..4 {
+        if !over_budget(s, extra) { return Room::Ok; }
+        let Some(i) = oom_victim(s) else { return Room::Refused };
+        let now = TICKS.load(Ordering::Relaxed);
+        let (pid, group) = { let v = s.tasks[i].as_mut().unwrap(); v.state = State::Dead; v.code = sysabi::EXIT_OOM; v.died = now; (v.pid, v.group) };
+        end_group(s, group, sysabi::EXIT_OOM);
+        OOM_KILLS.fetch_add(1, Ordering::Relaxed);
+        if pid == me || s.tasks.iter().flatten().any(|t| t.pid == me && t.group == group) { return Room::SelfKilled; }
+    }
+    if over_budget(s, extra) { Room::Refused } else { Room::Ok }
+}
+
+/// Result of trying to resolve a user page fault without killing the task.
+pub enum Resolved { Handled, NotMine, Oom }
+
+/// Demand paging and copy-on-write for the mmap area. Never allocates: frames come from a pool the kernel task keeps full.
+pub fn demand_fault(f: &x86_64::structures::idt::InterruptStackFrame, addr: u64, code: x86_64::structures::idt::PageFaultErrorCode) -> Resolved {
+    use x86_64::structures::idt::PageFaultErrorCode as E;
+    if f.code_segment.0 & 3 != 3 { return Resolved::NotMine; }
+    let (write, exec, prot) = (code.contains(E::CAUSED_BY_WRITE), code.contains(E::INSTRUCTION_FETCH), code.contains(E::PROTECTION_VIOLATION));
+    if code.contains(E::MALFORMED_TABLE) { return Resolved::NotMine; }
+    let cpu = smp::cpu();
+    let mut s = SCHED.lock();
+    let cur = s.cur[cpu];
+    let (pid, uid) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.uid) };
+    let Some(sp) = s.tasks[cur].as_mut().unwrap().sp_mut() else { return Resolved::NotMine };
+    if !prot && uid != 0 && !exec {
+        // A page about to be filled counts against the system budget first.
+        if sp.is_guard(addr) { s.tasks[cur].as_mut().unwrap().guard = true; return Resolved::NotMine; }
+        if over_budget(&s, 1) && make_room(&mut s, pid, 1) != Room::Ok { return Resolved::Oom; }
+    }
+    match sp.fault_in(addr, write, exec) {
+        paging::Fault::Mapped if prot && !write => Resolved::NotMine,
+        paging::Fault::Mapped => { s.tasks[cur].as_mut().unwrap().nowait = 0; Resolved::Handled }
+        paging::Fault::NoFrame => {
+            let now = TICKS.load(Ordering::Relaxed);
+            let t = s.tasks[cur].as_mut().unwrap();
+            if t.nowait == 0 { t.nowait = now.max(1); Resolved::Handled } else if now > t.nowait + 200 { Resolved::Oom } else { Resolved::Handled }
+        }
+        paging::Fault::Guard => { s.tasks[cur].as_mut().unwrap().guard = true; Resolved::NotMine }
+        paging::Fault::Segv => Resolved::NotMine,
+    }
+}
+
 /// Kernel-mode landing pad for a faulting user task: ends it via the gate.
 extern "sysv64" fn fault_exit() -> ! {
     loop { unsafe { core::arch::asm!("int 0x80", in("rax") SYS_END, in("rdi") -11i64 as u64) }; }
@@ -747,7 +877,9 @@ extern "sysv64" fn fault_exit() -> ! {
 /// Called by the fault handlers. If the fault came from ring 3, the task is
 /// marked faulted and the interrupt frame is redirected so that `iretq`
 /// lands in `fault_exit`; returns false for kernel faults (which panic).
-pub fn user_fault(f: &mut x86_64::structures::idt::InterruptStackFrame, kind: u64, addr: u64) -> bool {
+pub fn user_fault(f: &mut x86_64::structures::idt::InterruptStackFrame, kind: u64, addr: u64) -> bool { user_fault_code(f, kind, addr, -11) }
+/// Like `user_fault`, with the exit code the process is given.
+pub fn user_fault_code(f: &mut x86_64::structures::idt::InterruptStackFrame, kind: u64, addr: u64, exit: i64) -> bool {
     if f.code_segment.0 & 3 != 3 { return false; }
     let cpu = smp::cpu();
     let top = {
@@ -755,7 +887,7 @@ pub fn user_fault(f: &mut x86_64::structures::idt::InterruptStackFrame, kind: u6
         let cur = s.cur[cpu];
         let t = s.tasks[cur].as_mut().unwrap();
         t.fault = (kind, addr, f.instruction_pointer.as_u64());
-        t.code = -11;
+        t.code = exit;
         t.kstack_top
     };
     let sel = gdt::selectors();
@@ -791,12 +923,12 @@ fn copy_in(sp: &Space, va: u64, data: &[u8]) -> Result<(), &'static str> {
 }
 
 /// Loads an ELF64 x86-64 executable (static or static-PIE). Returns the entry point.
-fn load(elf: &[u8], sp: &mut Space) -> Result<u64, &'static str> {
+fn load(elf: &[u8], sp: &mut Space, slide: u64) -> Result<u64, &'static str> {
     if elf.len() < 64 || &elf[0..4] != b"\x7FELF" || elf[4] != 2 || elf[5] != 1 { return Err("not an ELF64 little-endian file"); }
     let ty: u16 = rd(elf, 16).unwrap();
     let machine: u16 = rd(elf, 18).unwrap();
     if machine != 0x3E { return Err("not an x86-64 program"); }
-    let bias = match ty { 3 => LOAD_BIAS, 2 => 0, _ => return Err("not an executable") };
+    let bias = match ty { 3 => LOAD_BIAS + slide, 2 => 0, _ => return Err("not an executable") };
     let entry: u64 = rd(elf, 24).unwrap();
     let (phoff, phent, phnum) = (rd::<u64>(elf, 32).unwrap() as usize, rd::<u16>(elf, 54).unwrap() as usize, rd::<u16>(elf, 56).unwrap() as usize);
     if phent < 56 || !(1..=128).contains(&phnum) || phoff.checked_add(phent * phnum).is_none_or(|end| end > elf.len()) {
@@ -871,19 +1003,29 @@ pub struct DrvReq { pub pid: u32, pub op: u64, pub a: u64, pub b: u64, pub c: u6
 static BOOT_UNIX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub fn set_boot_unix(now: u64) { BOOT_UNIX.store(now.saturating_sub(TICKS.load(Ordering::Relaxed) / 100), Ordering::Relaxed); }
 
-/// Serves the setup calls that allocate (`mem_grow`, `mem_shrink`, `spawn`, `thread`) for the kernel
-/// task, which owns the heap. `spawner` starts a signed system program by name for a user.
-pub fn serve_memory(spawner: &mut dyn FnMut(&str, u32, &str) -> Result<u32, String>) {
+/// Serves the setup calls that allocate (`mem_grow`, `mem_shrink`, `spawn`, `thread`, `mmap`, `munmap`,
+/// `mprotect`, `shm_open`, `shm_unlink`) for the kernel task, which owns the heap, and keeps the page-fault
+/// frame pool full. `spawner` starts a signed system program by name for a user; `filer` reads a file for
+/// `mmap` with the caller's rights (or refuses).
+pub fn serve_memory(spawner: &mut dyn FnMut(&str, u32, &str) -> Result<u32, String>, filer: &mut dyn FnMut(u32, &str, u32, &str) -> Result<Vec<u8>, Errno>) {
     struct Job { pid: u32, kind: u8, name: String, uid: u32, user: String, req: (u64, u64, u64, u64), group: u32, share: usize, cr3: u64, prio: u8, tname: [u8; 16] }
+    paging::pool_refill();
     let mut jobs: Vec<Job> = Vec::new();
+    let user_bytes = |sp: &Space, ptr: u64, len: u64| -> Vec<u8> {
+        let mut v = Vec::new();
+        for i in 0..len { match sp.translate(ptr + i) { Some(a) => v.push(unsafe { *(a as *const u8) }), None => break } }
+        v
+    };
     without_interrupts(|| {
         let mut s = SCHED.lock();
-        for t in s.tasks.iter_mut().flatten() {
+        for i in 0..MAX {
+            let Some(t) = s.tasks[i].as_mut() else { continue };
             if t.state != State::Grow || t.taken || t.on != NONE { continue; }
             t.taken = true;
-            let pages = t.req.0;
+            let (pid, uid, svc, req, req2) = (t.pid, t.uid, t.svc, t.req, t.req2);
+            let pages = req.0;
             let top = USER_BASE + sysabi::HEAP_OFFSET + t.hbase;
-            match t.svc {
+            match svc {
                 1 => {
                     let mut freed = 0;
                     if let Some(sp) = t.sp_mut() {
@@ -894,18 +1036,63 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, u32, &str) -> Result<u32, Stri
                 }
                 2 | 3 => {
                     let mut name = Vec::new();
-                    if t.svc == 2 {
-                        if let Some(sp) = t.sp() { for i in 0..t.req.1 { match sp.translate(t.req.0 + i) { Some(a) => name.push(unsafe { *(a as *const u8) }), None => break } } }
-                    }
+                    if t.svc == 2 { if let Some(sp) = t.sp() { name = user_bytes(sp, t.req.0, t.req.1); } }
                     let share = t.sp().map(|r| r as *const Space as usize).unwrap_or(0);
                     jobs.push(Job { pid: t.pid, kind: t.svc, name: String::from_utf8_lossy(&name).into_owned(), uid: t.uid, user: text(&t.user), req: t.req,
                         group: t.group, share, cr3: t.cr3, prio: t.prio, tname: t.name });
                 }
+                4 if req.2 & sysabi::MAP_FILE != 0 => {
+                    let path = t.sp().map(|sp| user_bytes(sp, req.3, req2.0)).unwrap_or_default();
+                    jobs.push(Job { pid, kind: 9, name: String::from_utf8_lossy(&path).into_owned(), uid, user: text(&t.user), req, group: t.group, share: 0, cr3: 0, prio: 0, tname: t.name });
+                }
+                4 => {
+                    // Anonymous pages are only counted when touched (demand paging); shared pages already exist.
+                    let (len, prot, flags, obj) = req;
+                    let pages = len.div_ceil(4096);
+                    let eager = flags & sysabi::MAP_POPULATE != 0;
+                    let room = if eager { make_room(&mut s, pid, pages) } else { Room::Ok };
+                    let Some(t) = s.tasks[i].as_mut() else { continue };
+                    if t.state == State::Dead { continue; }
+                    let ret = if room == Room::Refused { Errno::NoMem.ret() } else if room == Room::SelfKilled { continue } else {
+                        let write = prot & 2 != 0;
+                        let r = if flags & sysabi::MAP_SHM != 0 {
+                            match crate::shm::attach(obj as u32, uid, pages) {
+                                Ok(frames) => match t.sp_mut() { Some(sp) => sp.mmap_region(pages, write, paging::Kind::Shm(obj as u32), flags & sysabi::MAP_PRIVATE != 0, false, frames), None => Err(Errno::Fault) },
+                                Err(e) => Err(e),
+                            }
+                        } else { match t.sp_mut() { Some(sp) => sp.mmap_region(pages, write, paging::Kind::Anon, false, eager, Vec::new()), None => Err(Errno::Fault) } };
+                        match r { Ok(va) => va, Err(e) => e.ret() }
+                    };
+                    complete(t, 0, 0, &[], ret);
+                }
+                5 | 6 => {
+                    let r = match t.sp_mut() { Some(sp) => if svc == 5 { sp.munmap(req.0, req.1) } else { sp.mprotect(req.0, req.1, req.2 & 2 != 0) }, None => Err(Errno::Fault) };
+                    complete(t, 0, 0, &[], match r { Ok(()) => 0, Err(e) => e.ret() });
+                }
+                7 | 8 => {
+                    let name = t.sp().map(|sp| user_bytes(sp, req.0, req.1)).unwrap_or_default();
+                    let create = svc == 7 && req.3 & sysabi::SHM_CREATE != 0;
+                    let room = if create { make_room(&mut s, pid, req.2) } else { Room::Ok };
+                    let Some(t) = s.tasks[i].as_mut() else { continue };
+                    if t.state == State::Dead { continue; }
+                    let ret = if room != Room::Ok { Errno::NoMem.ret() } else if svc == 7 {
+                        match crate::shm::open(uid, &name, req.2, req.3) { Ok(id) => id as u64, Err(e) => e.ret() }
+                    } else {
+                        match crate::shm::unlink(uid, &name) { Ok(()) => 0, Err(e) => e.ret() }
+                    };
+                    complete(t, 0, 0, &[], ret);
+                }
                 _ => {
+                    // mem_grow: refuse only when no process can be ended to make room.
+                    let room = make_room(&mut s, pid, pages);
+                    let Some(t) = s.tasks[i].as_mut() else { continue };
+                    if t.state == State::Dead { continue; }
                     let base = top + t.heap * 4096;
                     let mut done = 0;
-                    if let Some(sp) = t.sp_mut() {
-                        while done < pages && sp.map_user(base + done * 4096, true, false).is_ok() { done += 1; }
+                    if room == Room::Ok {
+                        if let Some(sp) = t.sp_mut() {
+                            while done < pages && sp.map_user(base + done * 4096, true, false).is_ok() { done += 1; }
+                        }
                     }
                     t.heap += done;
                     let ret = if done == pages { base } else { Errno::NoMem.ret() };
@@ -915,6 +1102,38 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, u32, &str) -> Result<u32, Stri
         }
     });
     for j in jobs {
+        if j.kind == 9 {
+            let data = filer(j.pid, &j.name, j.uid, &j.user);
+            without_interrupts(|| {
+                let mut s = SCHED.lock();
+                let Some(i) = s.tasks.iter().position(|t| t.as_ref().is_some_and(|t| t.pid == j.pid && !t.idle && t.state == State::Grow)) else { return };
+                let (len, prot) = (j.req.0, j.req.1);
+                let bytes = match data { Ok(b) if b.is_empty() => Err(Errno::Inval), Ok(b) if b.len() as u64 > sysabi::MAP_FILE_MAX_PAGES * 4096 => Err(Errno::TooBig), Ok(b) => Ok(b), Err(e) => Err(e) };
+                let ret = match bytes {
+                    Err(e) => e.ret(),
+                    Ok(b) => {
+                        let n = (b.len() as u64).min(len) as usize;
+                        let pages = (n as u64).div_ceil(4096);
+                        let room = make_room(&mut s, j.pid, pages);
+                        let Some(t) = s.tasks[i].as_mut() else { return };
+                        if t.state == State::Dead { return; }
+                        if room != Room::Ok { Errno::NoMem.ret() } else {
+                            match t.sp_mut().map(|sp| (sp.mmap_region(pages, true, paging::Kind::Anon, false, true, Vec::new()), sp)) {
+                                Some((Ok(va), sp)) => {
+                                    for (k, byte) in b[..n].iter().enumerate() { if let Some(a) = sp.translate_w(va + k as u64) { unsafe { *(a as *mut u8) = *byte; } } }
+                                    if prot & 2 == 0 { let _ = sp.mprotect(va, pages * 4096, false); }
+                                    va
+                                }
+                                Some((Err(e), _)) => e.ret(),
+                                None => Errno::Fault.ret(),
+                            }
+                        }
+                    }
+                };
+                if let Some(t) = s.tasks[i].as_mut() { if t.state == State::Grow { complete(t, 0, 0, &[], ret); } }
+            });
+            continue;
+        }
         let ret = if j.kind == 2 {
             let ok = !j.name.is_empty() && j.name != "aush" && j.name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_');
             if !ok { Errno::Inval.ret() } else {
@@ -999,8 +1218,13 @@ pub fn answer(pid: u32, f: impl FnOnce(&mut Space) -> (u64, Option<(u64, Vec<u8>
 
 fn spawn_as(name: &str, elf: &[u8], uid: u32, user: &str, held: bool) -> Result<u32, String> {
     let mut sp = Space::new().ok_or_else(|| String::from("address space allocation failed"))?;
-    let entry = load(elf, &mut sp).map_err(String::from)?;
-    for i in 1..=USTACK_PAGES { sp.map_user(STACK_TOP - i * 4096, true, false).map_err(String::from)?; }
+    // Address-space layout randomisation: the program image, the stack and the mmap area each start at a random page offset.
+    let rnd = |bits: u32| crate::hardware_entropy().map(|v| v & ((1u64 << bits) - 1)).unwrap_or(0);
+    let entry = load(elf, &mut sp, rnd(12) * 4096).map_err(String::from)?;
+    let stack_top = STACK_TOP - rnd(12) * 4096;
+    for i in 1..=USTACK_PAGES { sp.map_user(stack_top - i * 4096, true, false).map_err(String::from)?; }
+    sp.add_guard(stack_top - (USTACK_PAGES + 1) * 4096);
+    sp.mmap_base = paging::MMAP_START + rnd(18) * 4096;
     let mut stack = Vec::new();
     stack.try_reserve_exact(KSTACK).map_err(|_| String::from("kernel stack allocation failed"))?;
     stack.resize(KSTACK, 0u8);
@@ -1016,7 +1240,7 @@ fn spawn_as(name: &str, elf: &[u8], uid: u32, user: &str, held: bool) -> Result<
         f.rip = entry;
         f.cs = sel.ucode.0 as u64;
         f.rflags = 0x202;
-        f.rsp = STACK_TOP - 8;
+        f.rsp = stack_top - 8;
         f.ss = sel.udata.0 as u64;
     }
     let root = sp.root;
@@ -1157,9 +1381,12 @@ pub fn collect() -> Vec<(u32, u32, String)> {
         crate::udrv::ended(t.pid);
         let ms = (now - t.started) * 10;
         let name = text(&t.name);
-        let l = if t.fault.0 != 0 {
+        let l = if t.code == sysabi::EXIT_OOM {
+            let pages = t.space.as_ref().map_or(0, |sp| sp.pages());
+            format!("\u{3}{} (pid {}) was ended: the system ran out of memory and this process held the most ({} pages); nothing else was affected", name, t.pid, pages)
+        } else if t.fault.0 != 0 {
             let what = match t.fault.0 { 14 => "page fault", 13 => "general protection fault", 6 => "invalid opcode", 0 => "divide error", _ => "fault" };
-            format!("\u{3}{} (pid {}) was stopped: {} at {:#x} touching {:#x}; nothing else was affected", name, t.pid, what, t.fault.2, t.fault.1)
+            format!("\u{3}{} (pid {}) was stopped: {} at {:#x} touching {:#x}{}; nothing else was affected", name, t.pid, what, t.fault.2, t.fault.1, if t.guard { " (a guard page: stack or mapping overflow)" } else { "" })
         } else if t.code == -9 {
             format!("\u{2}{} (pid {}) ended by request after {} ms", name, t.pid, ms)
         } else {

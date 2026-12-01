@@ -1,4 +1,4 @@
-# AuroraOS kernel reference (0.11.0 "Prism", ABI 1.3 work in progress)
+# AuroraOS kernel reference (0.11.0 "Prism", ABI 1.4 work in progress)
 
 Microkernel-style design in Rust. C is limited to legacy drivers, firmware interfaces and HALs.
 
@@ -52,3 +52,16 @@ The terminal handles text commands. Graphical actions (open, shut, theme, away) 
 | set_tls | 0x90 | set the FS base |
 
 Limits: no exec of arbitrary files, no fork, no signals, threads cannot grow or shrink memory, zombies are kept up to 3000 ticks while the parent lives.
+
+## ABI 1.4 additions (unreleased)
+
+| No. | Call | Arguments | Result |
+| --- | --- | --- | --- |
+| 0x91 | mmap | len, prot, flags, object, extra (hint must be 0) | address or errno |
+| 0x92 | munmap | address, length | 0 or errno |
+| 0x93 | mprotect | address, length, prot | 0 or errno |
+| 0x94 | shm_open | name, length, pages, flags | object id or errno |
+| 0x95 | shm_unlink | name | 0 or errno |
+| 0x96 | mem_stat | selector (0 used, 1 budget, 2 mapped, 3 regions, 4 OOM kills, 5 faults, 6 shared pages, 7 heap free) | value |
+
+Protection is read (1) and write (2); executable mappings are always refused. Flags: shared object 1, file 2, private copy-on-write 4, populate 8. Limits: 4096 pages per mapping and process, 24 regions, 64 pages and 16 objects of shared memory (8 per user), 64 pages for a file map, 48 MiB per user. A guard page sits on each side of a mapping and below each stack. Out of memory ends the largest ordinary process with exit code -23. `munmap` and `mprotect` are refused in processes with more than one thread, and a shared region can only be unmapped whole. Randomised per process: image slide (12 bits of pages), stack top (12 bits), mapping base (18 bits).
