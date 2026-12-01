@@ -95,6 +95,12 @@ pub const STAT_SWAPPED: u64 = 8;
 pub const STAT_SWAP_BYTES: u64 = 9;
 pub const STAT_SWAP_INS: u64 = 10;
 pub const STAT_HUGE: u64 = 11;
+pub const STAT_RECLAIMED: u64 = 12;
+pub const STAT_DISK_PAGES: u64 = 13;
+pub const STAT_DISK_READS: u64 = 14;
+pub const STAT_DISK_WRITES: u64 = 15;
+/// `pageout` flag: also move pages that do not compress (they wait uncompressed for the disk).
+pub const PAGEOUT_FORCE: u64 = 1;
 /// Limits: pages and regions one process may map with `mmap`, pages in one shared object, objects in the system.
 pub const MMAP_MAX_PAGES: u64 = 4096;
 pub const MMAP_MAX_REGIONS: usize = 24;
@@ -215,8 +221,8 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_MPROTECT, name: "mprotect", args: "addr, len, prot", class: Class::Memory, who: Who::Any, about: "change read/write protection of mmap pages (never execute); only while the process has no other threads" },
     Sys { nr: SYS_SHM_OPEN, name: "shm_open", args: "name, len, pages, flags", class: Class::Memory, who: Who::Any, about: "create (SHM_CREATE, SHM_EXCL) or open a named shared object of the caller's user; returns its id" },
     Sys { nr: SYS_SHM_UNLINK, name: "shm_unlink", args: "name, len", class: Class::Memory, who: Who::Any, about: "remove a shared object's name; its pages are freed when the last mapping goes" },
-    Sys { nr: SYS_MEM_STAT, name: "mem_stat", args: "which", class: Class::Memory, who: Who::Any, about: "0 user pages in use, 1 system budget, 2 caller mapped pages, 3 caller regions, 4 out-of-memory kills, 5 demand faults, 6 shared pages, 7 free kernel heap in pages, 8 caller pages in swap, 9 swap bytes, 10 swap-ins, 11 caller huge pages" },
-    Sys { nr: SYS_PAGEOUT, name: "pageout", args: "addr, len", class: Class::Memory, who: Who::Any, about: "compress idle anonymous pages of the caller into the in-memory swap, returns pages moved" },
+    Sys { nr: SYS_MEM_STAT, name: "mem_stat", args: "which", class: Class::Memory, who: Who::Any, about: "0 user pages in use, 1 system budget, 2 caller mapped pages, 3 caller regions, 4 out-of-memory kills, 5 demand faults, 6 shared pages, 7 free kernel heap in pages, 8 caller pages in swap, 9 swap bytes, 10 swap-ins, 11 caller huge pages, 12 pages reclaimed under pressure, 13 pages on disk, 14 disk reads, 15 disk writes" },
+    Sys { nr: SYS_PAGEOUT, name: "pageout", args: "addr, len, flags", class: Class::Memory, who: Who::Any, about: "compress idle anonymous pages of the caller into the in-memory swap, returns pages moved" },
     Sys { nr: SYS_DEV, name: "dev", args: "buf, cap", class: Class::Driver, who: Who::Driver, about: "granted device ids and BARs" },
     Sys { nr: SYS_CFG, name: "cfg", args: "offset, value", class: Class::Driver, who: Who::Driver, about: "PCI config register" },
     Sys { nr: SYS_MAP, name: "map", args: "bar", class: Class::Driver, who: Who::Driver, about: "map a memory BAR" },

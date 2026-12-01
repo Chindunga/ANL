@@ -16,6 +16,7 @@ mod hw;
 mod paging;
 mod proc;
 mod shm;
+mod swap;
 mod keyboard;
 mod mouse;
 mod rtc;
@@ -81,7 +82,7 @@ const SHELL_RESTART_LIMIT: usize = 5;
 const SHELL_RESTART_WINDOW_MS: u64 = 60_000;
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 22] = [
+static PROGRAMS: [(&str, &[u8]); 24] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -102,6 +103,8 @@ static PROGRAMS: [(&str, &[u8]); 22] = [
     ("oomtest", include_bytes!("../../target/signed/oomtest")),
     ("hugetest", include_bytes!("../../target/signed/hugetest")),
     ("swaptest", include_bytes!("../../target/signed/swaptest")),
+    ("hogrand", include_bytes!("../../target/signed/hogrand")),
+    ("swapdisk", include_bytes!("../../target/signed/swapdisk")),
     ("spawner", include_bytes!("../../target/signed/spawner")),
     ("burn", include_bytes!("../../target/signed/burn")),
 ];
@@ -1352,6 +1355,27 @@ fn efi_main() -> Status {
             let resolve = |p: &str| String::from(p);
             if apppkg::check(&caller, aush::calls::READ, &[path], &resolve) != apppkg::Verdict::Allow { return Err(Errno::Perm); }
             session.s.fs.read_file(&Cred { uid: acc.uid, admin: acc.admin }, path).map_err(|_| Errno::NoEnt)
+        });
+        proc::serve_swap(&mut |op| {
+            // The swap area: sealed cluster files under /var/swap on the root volume. Files left from an earlier boot are removed first.
+            use proc::SwapOp;
+            static READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+            let fs = &mut session.s.fs;
+            let kernel = Cred::KERNEL;
+            if !READY.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                let _ = fs.make_dir(&kernel, "/var");
+                let _ = fs.make_dir(&kernel, "/var/swap");
+                if let Ok(old) = fs.list(&kernel, "/var/swap") { for e in old { let _ = fs.remove(&kernel, &format!("/var/swap/{}", e.name)); } }
+            }
+            match op {
+                SwapOp::Write(id, data) => {
+                    let u = fs.root.usage();
+                    if u.free_blocks * (aurafs::BLOCK as u64) < data.len() as u64 + (6 << 20) { return Err(()); }
+                    fs.write_file(&kernel, &format!("/var/swap/c{}", id), data, false).map(|_| Vec::new()).map_err(|_| ())
+                }
+                SwapOp::Read(id) => fs.read_file(&kernel, &format!("/var/swap/c{}", id)).map_err(|_| ()),
+                SwapOp::Delete(id) => fs.remove(&kernel, &format!("/var/swap/c{}", id)).map(|_| Vec::new()).map_err(|_| ()),
+            }
         });
         session.s.host.drivers.watch(&mut |l| klog!("{}", l));
         let out = proc::collect();

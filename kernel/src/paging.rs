@@ -10,6 +10,7 @@ use x86_64::structures::paging::PhysFrame;
 use x86_64::PhysAddr;
 use crate::arch::pe::{Image, Page};
 use alloc::collections::BTreeMap;
+use crate::swap::{self, Slot};
 
 pub const P: u64 = 1;
 pub const RW: u64 = 2;
@@ -136,7 +137,7 @@ pub fn map_mmio(phys: u64, len: u64) {
 }
 
 /// A process address space: kernel half shared (supervisor-only), user slot private.
-pub struct Space { pub root: u64, pages: Vec<u64>, tables: Vec<u64>, dma: Vec<(u64, usize)>, pub dma_bytes: usize, vmas: Vec<Vma>, pub mapped: u64, pub mmap_base: u64, huge: Vec<u64>, swapped: BTreeMap<u64, Vec<u8>> }
+pub struct Space { pub root: u64, pages: Vec<u64>, tables: Vec<u64>, dma: Vec<(u64, usize)>, pub dma_bytes: usize, vmas: Vec<Vma>, pub mapped: u64, pub mmap_base: u64, huge: Vec<u64>, swapped: BTreeMap<u64, Slot> }
 
 /// What a region of the mmap area holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -151,7 +152,6 @@ pub const MMAP_LIMIT: u64 = USER_BASE + 0x1F_0000_0000;
 const POOL_SIZE: usize = 256;
 const HUGE_BYTES: u64 = 2 << 20;
 const SWAPBIT: u64 = 0x200;
-pub static SWAP_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static SWAP_INS: AtomicU64 = AtomicU64::new(0);
 /// Zeroed frames kept ready so a page fault never has to allocate.
 static POOL: spin::Mutex<([u64; POOL_SIZE], usize)> = spin::Mutex::new(([0; POOL_SIZE], 0));
@@ -168,7 +168,7 @@ pub fn pool_refill() {
 fn pool_take() -> Option<u64> { let mut p = POOL.lock(); if p.1 == 0 { None } else { p.1 -= 1; Some(p.0[p.1]) } }
 /// Outcome of a page fault inside the mmap area.
 #[derive(PartialEq, Eq, Debug)]
-pub enum Fault { Mapped, NoFrame, Segv, Guard }
+pub enum Fault { Mapped, NoFrame, Segv, Guard, Wait }
 
 impl Space {
     pub fn new() -> Option<Space> {
@@ -434,7 +434,7 @@ impl Space {
                     x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(p));
                 } else if *slot & SWAPBIT != 0 {
                     *slot = 0;
-                    if let Some(d) = self.swapped.remove(&p) { SWAP_BYTES.fetch_sub(d.len() as u64, Ordering::Relaxed); }
+                    self.swapped.remove(&p);
                 }
             }
             removed += 1;
@@ -486,20 +486,25 @@ impl Space {
         let e = *slot;
         if e & P == 0 {
             if v.kind != Kind::Anon || self.pages.len() >= self.pages.capacity() { return Fault::Segv; }
-            let Some(f) = pool_take() else { return Fault::NoFrame };
             if e & SWAPBIT != 0 {
-                // Swap-in: the page was compressed by `pageout`; unpack it into the fresh frame.
-                let Some(data) = self.swapped.remove(&va) else { free_frame(f); return Fault::Segv };
+                // The page was swapped out. In memory it is unpacked now; on disk the kernel task must fetch it first.
+                match self.swapped.get(&va) {
+                    None => return Fault::Segv,
+                    Some(Slot::Disk { .. }) => { swap::want(va); return Fault::Wait; }
+                    Some(Slot::Ram(_)) => {}
+                }
+                let Some(f) = pool_take() else { return Fault::NoFrame };
+                let Some(mut sw) = self.swapped.remove(&va) else { free_frame(f); return Fault::Segv };
+                let Some(data) = sw.take_ram() else { free_frame(f); return Fault::Segv };
                 let out = unsafe { core::slice::from_raw_parts_mut(f as *mut u8, 4096) };
-                let ok = lz4_flex::block::decompress_into(&data, out).is_ok_and(|n| n == 4096);
-                SWAP_BYTES.fetch_sub(data.len() as u64, Ordering::Relaxed);
-                if !ok { free_frame(f); *slot = 0; return Fault::Segv; }
+                if !unpack(&data, out) { free_frame(f); return Fault::Segv; }
                 *slot = f | P | US | NX() | if v.write { RW } else { 0 };
                 self.pages.push(f);
                 SWAP_INS.fetch_add(1, Ordering::Relaxed);
                 FAULTS.fetch_add(1, Ordering::Relaxed);
                 return Fault::Mapped;
             }
+            let Some(f) = pool_take() else { return Fault::NoFrame };
             *slot = f | P | US | NX() | if v.write { RW } else { 0 };
             self.pages.push(f);
             FAULTS.fetch_add(1, Ordering::Relaxed);
@@ -577,39 +582,86 @@ impl Space {
         self.mapped += pages;
         Ok(va)
     }
-    /// Compresses idle (present, owned, anonymous) pages in `[addr, addr + len)` into the in-memory swap and
-    /// frees their frames. A page that does not shrink by a quarter stays. Returns how many pages moved.
+    /// Moves one present, owned page into the in-memory swap. Without `raw`, a page that does not shrink by a
+    /// quarter stays resident; with it, such a page is kept uncompressed (to be written to disk later).
+    fn swap_out(&mut self, p: u64, slot: &mut u64, raw: bool) -> bool {
+        let e = *slot;
+        let f = e & ADDR;
+        if e & P == 0 || !self.pages.contains(&f) { return false; }
+        let page = unsafe { core::slice::from_raw_parts(f as *const u8, 4096) };
+        let mut data = lz4_flex::block::compress(page);
+        if data.len() > 3072 { if !raw { return false; } data = page.to_vec(); }
+        if swap::RAM_BYTES.load(Ordering::Relaxed) + data.len() as u64 > sysabi::SWAP_MAX_BYTES { return false; }
+        self.swapped.insert(p, Slot::ram(data));
+        *slot = SWAPBIT;
+        x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(p));
+        if let Some(i) = self.pages.iter().position(|&x| x == f) { self.pages.swap_remove(i); free_frame(f); }
+        true
+    }
+    /// Swaps out the caller's own pages in `[addr, addr + len)` (`raw`: also those that do not compress).
     /// The caller makes sure no other thread of this space is running.
-    pub fn pageout(&mut self, addr: u64, len: u64) -> Result<u64, Errno> {
+    pub fn pageout(&mut self, addr: u64, len: u64, raw: bool) -> Result<u64, Errno> {
         if addr & 0xFFF != 0 || len == 0 || len > (1 << 38) { return Err(Errno::Inval); }
         let end = addr + len.div_ceil(4096) * 4096;
         if !self.range_ok(addr, end) { return Err(Errno::Inval); }
         let mut p = addr;
         let mut moved = 0;
         while p < end {
-            let v = self.vma_at(p).unwrap();
-            if v.kind == Kind::Anon && SWAP_BYTES.load(Ordering::Relaxed) < sysabi::SWAP_MAX_BYTES {
-                if let Ok(Some(slot)) = self.leaf_slot(p, false) {
-                    let e = *slot;
-                    let f = e & ADDR;
-                    if e & P != 0 && self.pages.contains(&f) {
-                        let data = lz4_flex::block::compress(unsafe { core::slice::from_raw_parts(f as *const u8, 4096) });
-                        if data.len() <= 3072 {
-                            let n = data.len() as u64;
-                            self.swapped.insert(p, data);
-                            SWAP_BYTES.fetch_add(n, Ordering::Relaxed);
-                            *slot = SWAPBIT;
-                            x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(p));
-                            if let Some(i) = self.pages.iter().position(|&x| x == f) { self.pages.swap_remove(i); free_frame(f); }
-                            moved += 1;
-                        }
-                    }
-                }
+            if self.vma_at(p).is_some_and(|v| v.kind == Kind::Anon) {
+                if let Ok(Some(slot)) = self.leaf_slot(p, false) { if self.swap_out(p, slot, raw) { moved += 1; } }
             }
             p += 4096;
         }
         Ok(moved)
     }
+    /// Memory pressure: swaps out up to `want` pages. Pages touched since the last pass (accessed bit) get a
+    /// second chance unless `any`. The caller makes sure no other CPU runs this space.
+    pub fn reclaim(&mut self, want: u64, any: bool) -> u64 {
+        let regions: Vec<(u64, u64)> = self.vmas.iter().filter(|v| v.kind == Kind::Anon).map(|v| (v.start, v.pages)).collect();
+        let mut got = 0;
+        for (start, pages) in regions {
+            for i in 0..pages {
+                if got >= want { return got; }
+                let p = start + i * 4096;
+                let Ok(Some(slot)) = self.leaf_slot(p, false) else { continue };
+                if *slot & P == 0 { continue; }
+                if !any && *slot & 0x20 != 0 { *slot &= !0x20; continue; }
+                if self.swap_out(p, slot, true) { got += 1; } else if swap::RAM_BYTES.load(Ordering::Relaxed) >= sysabi::SWAP_MAX_BYTES { return got; }
+            }
+        }
+        got
+    }
+    /// The disk location of the swapped page at `va`, if it is on disk.
+    pub fn disk_slot(&self, va: u64) -> Option<(u32, u16)> {
+        match self.swapped.get(&va) { Some(Slot::Disk { cluster, idx }) => Some((*cluster, *idx)), _ => None }
+    }
+    /// In-memory swapped pages (address, data), at most `max`, for writing to disk.
+    pub fn ram_entries(&self, max: usize) -> Vec<(u64, Vec<u8>)> {
+        let mut out = Vec::new();
+        for (va, s) in &self.swapped { if out.len() >= max { break; } if let Slot::Ram(d) = s { out.push((*va, d.clone())); } }
+        out
+    }
+    /// True if the page at `va` is still the same in-memory entry (`data`).
+    pub fn ram_matches(&self, va: u64, data: &[u8]) -> bool { matches!(self.swapped.get(&va), Some(Slot::Ram(d)) if d.as_slice() == data) }
+    /// Replaces an in-memory entry by its place on disk. The cluster must be registered already.
+    pub fn mark_disk(&mut self, va: u64, cluster: u32, idx: u16) { self.swapped.insert(va, Slot::disk(cluster, idx)); }
+    /// Brings a disk page back with its unpacked contents. 1 installed, 0 try again later, 2 the page is lost.
+    pub fn install_page(&mut self, va: u64, cluster: u32, idx: u16, data: &[u8]) -> u8 {
+        if self.disk_slot(va) != Some((cluster, idx)) { return 1; }
+        let Some(v) = self.vma_at(va) else { return 2 };
+        if self.pages.try_reserve(1).is_err() { return 0; }
+        let Some(f) = try_frame() else { return 0 };
+        let out = unsafe { core::slice::from_raw_parts_mut(f as *mut u8, 4096) };
+        let Some(slot) = self.leaf_slot(va, false).ok().flatten() else { free_frame(f); return 2 };
+        if !unpack(data, out) { free_frame(f); self.swapped.remove(&va); return 2; }
+        *slot = f | P | US | NX() | if v.write { RW } else { 0 };
+        self.pages.push(f);
+        self.swapped.remove(&va);
+        SWAP_INS.fetch_add(1, Ordering::Relaxed);
+        1
+    }
+    /// Gives up on a page that cannot be read back; touching it ends the process.
+    pub fn lose_page(&mut self, va: u64) { self.swapped.remove(&va); }
     /// Pages of this process that are really present, region count and the mapped (committed) total.
     pub fn mapped_pages(&self) -> u64 { self.mapped }
 }
@@ -618,11 +670,16 @@ impl Drop for Space {
     fn drop(&mut self) {
         for v in &self.vmas { if let Kind::Shm(id) = v.kind { crate::shm::detach(id); } }
         for f in self.huge.drain(..) { unsafe { alloc::alloc::dealloc(f as *mut u8, Layout::from_size_align(HUGE_BYTES as usize, HUGE_BYTES as usize).unwrap()) } }
-        for (_, d) in core::mem::take(&mut self.swapped) { SWAP_BYTES.fetch_sub(d.len() as u64, Ordering::Relaxed); }
+        self.swapped.clear();
         for f in self.pages.drain(..).chain(self.tables.drain(..)) { free_frame(f); }
         for (p, size) in self.dma.drain(..) { unsafe { alloc::alloc::dealloc(p as *mut u8, Layout::from_size_align(size, 4096).unwrap()) } }
         free_frame(self.root);
     }
+}
+
+/// Unpacks a swapped page: 4096 bytes are stored as they are, anything shorter is LZ4.
+fn unpack(data: &[u8], out: &mut [u8]) -> bool {
+    if data.len() == 4096 { out.copy_from_slice(data); true } else { lz4_flex::block::decompress_into(data, out).is_ok_and(|n| n == 4096) }
 }
 
 /// Verify the live paging policy in a disposable address space before

@@ -90,7 +90,7 @@ struct Task {
     /// Parent pid (0 none, MAX collected), thread group leader pid, shared address space (threads), scheduling class, ticks waited, CPU limit in ticks (0 none), FS base, kind of setup request, anonymous region offset.
     parent: u32, group: u32, share: usize, prio: u8, wait: u32, cpu_limit: u64, tls: u64, svc: u8, hbase: u64,
     /// Fifth and sixth setup arguments, tick of the first page fault that found no free frame, and whether the last fault hit a guard page.
-    req2: (u64, u64), nowait: u64, guard: bool,
+    req2: (u64, u64), nowait: u64, guard: bool, pagein: u64, pwait: (u64, u64, u64),
     heap: u64, mbox: [[u8; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [u8; sysabi::MSG_DEPTH], mhead: u8, mcount: u8,
 }
 
@@ -129,7 +129,7 @@ fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
     Task { pid, uid, name: fixed(name), user: fixed(user), state: State::Ready, rsp: 0, cr3: paging::kernel_root(), kstack_top: 0,
         kstack: None, space: None, out: [0; OUT], head: 0, tail: 0, ticks: 0, started: TICKS.load(Ordering::Relaxed), code: 0,
         fault: (0, 0, 0), on: NONE, pin: NONE, last: NONE, idle: false, req: (0, 0, 0, 0), taken: false, died: 0, declared: 0,
-        parent: 0, group: pid, share: 0, prio: 1, wait: 0, cpu_limit: 0, tls: 0, svc: 0, hbase: 0, req2: (0, 0), nowait: 0, guard: false,
+        parent: 0, group: pid, share: 0, prio: 1, wait: 0, cpu_limit: 0, tls: 0, svc: 0, hbase: 0, req2: (0, 0), nowait: 0, guard: false, pagein: 0, pwait: (0, 0, 0),
         heap: 0, mbox: [[0; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [0; sysabi::MSG_DEPTH], mhead: 0, mcount: 0 }
 }
 
@@ -375,7 +375,37 @@ fn run(s: &mut Sched, cpu: usize, next: usize) -> u64 {
     nrsp
 }
 
+/// Tracks how long a task has waited for one swapped page; false once it has waited too long.
+fn pagein_wait(t: &mut Task, va: u64, now: u64) -> bool {
+    let (a, start, last) = t.pwait;
+    let start = if a != va || now > last + 100 { now } else { start };
+    t.pwait = (va, start, now);
+    now <= start + PAGEIN_TICKS
+}
+/// Gate entry. A call whose buffer lies on a page that is swapped out to disk is restarted once the kernel
+/// task has fetched the page, instead of failing.
 extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
+    let f = unsafe { &mut *(rsp as *mut Frame) };
+    let nr = f.rax;
+    let _ = crate::swap::take_want();
+    let out = syscall_inner(rsp);
+    if out == rsp && f.rax == Errno::Fault.ret() {
+        let va = crate::swap::take_want();
+        if va != 0 {
+            let mut s = SCHED.lock();
+            let cur = s.cur[smp::cpu()];
+            let now = TICKS.load(Ordering::Relaxed);
+            let t = s.tasks[cur].as_mut().unwrap();
+            if pagein_wait(t, va, now) {
+                t.pagein = va;
+                f.rax = nr;
+                f.rip -= 2;
+            }
+        }
+    }
+    out
+}
+extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
     let f = unsafe { &mut *(rsp as *mut Frame) };
     let cpu = smp::cpu();
     let mut s = SCHED.lock();
@@ -755,9 +785,13 @@ extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
                 sysabi::STAT_FAULTS => paging::FAULTS.load(Ordering::Relaxed),
                 sysabi::STAT_SHM_PAGES => crate::shm::total_pages(),
                 sysabi::STAT_SWAPPED => t.sp().map_or(0, |p| p.swapped_pages()),
-                sysabi::STAT_SWAP_BYTES => paging::SWAP_BYTES.load(Ordering::Relaxed),
+                sysabi::STAT_SWAP_BYTES => crate::swap::RAM_BYTES.load(Ordering::Relaxed),
                 sysabi::STAT_SWAP_INS => paging::SWAP_INS.load(Ordering::Relaxed),
                 sysabi::STAT_HUGE => t.sp().map_or(0, |p| p.huge_pages()),
+                sysabi::STAT_RECLAIMED => crate::swap::RECLAIMED.load(Ordering::Relaxed),
+                sysabi::STAT_DISK_PAGES => crate::swap::DISK_PAGES.load(Ordering::Relaxed),
+                sysabi::STAT_DISK_READS => crate::swap::DISK_READS.load(Ordering::Relaxed),
+                sysabi::STAT_DISK_WRITES => crate::swap::DISK_WRITES.load(Ordering::Relaxed),
                 sysabi::STAT_HEAP_FREE => { let (u, t) = crate::heap::stats(); (t.saturating_sub(u) / 4096) as u64 }
                 _ => Errno::Inval.ret(),
             };
@@ -805,6 +839,10 @@ fn pop_message(t: &mut Task, ptr: u64, cap: u64) -> u64 {
 static OOM_KILLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Free kernel heap below which the system counts as out of memory.
 const HEAP_RESERVE: usize = 16 << 20;
+/// How long a program may wait for a page on disk, in ticks, before it is ended.
+const PAGEIN_TICKS: u64 = 1500;
+/// Background reclaim starts when user memory passes three quarters of the budget.
+const HIGH_WATER: u64 = sysabi::USER_BUDGET_PAGES / 4 * 3;
 
 /// User pages in use: resident pages of live address spaces plus shared objects.
 fn user_in_use(s: &Sched) -> u64 {
@@ -830,7 +868,36 @@ fn oom_victim(s: &Sched) -> Option<usize> {
 enum Room { Ok, SelfKilled, Refused }
 /// Makes room for `extra` pages by ending the biggest ordinary-user process, instead of refusing the request.
 /// `me` is the pid asking; if it is the one ended the answer is `SelfKilled`.
+/// Swaps out pages of quiet processes (ready or sleeping, none of the space running on another CPU).
+/// Returns the pages freed.
+fn reclaim(s: &mut Sched, want: u64) -> u64 {
+    let cpu = smp::cpu() as u8;
+    let mut c: Vec<(usize, usize)> = Vec::new();
+    for (i, t) in s.tasks.iter().enumerate() {
+        let Some(t) = t else { continue };
+        let Some(sp) = t.space.as_ref() else { continue };
+        if t.idle || t.pid == 0 || crate::udrv::granted(t.pid) || !matches!(t.state, State::Ready | State::Sleeping(_)) { continue; }
+        if t.on != NONE && t.on != cpu { continue; }
+        if s.tasks.iter().flatten().any(|o| o.group == t.group && o.on != NONE && o.on != cpu) { continue; }
+        c.push((i, sp.pages()));
+    }
+    c.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut got = 0;
+    for pass in 0..2 {
+        for &(i, _) in &c {
+            if got >= want { break; }
+            if let Some(sp) = s.tasks[i].as_mut().and_then(|t| t.space.as_mut()) { got += sp.reclaim(want - got, pass == 1); }
+        }
+        if got >= want { break; }
+    }
+    crate::swap::RECLAIMED.fetch_add(got, Ordering::Relaxed);
+    got
+}
 fn make_room(s: &mut Sched, me: u32, extra: u64) -> Room {
+    if over_budget(s, extra) {
+        let over = (user_in_use(s) + extra).saturating_sub(sysabi::USER_BUDGET_PAGES);
+        reclaim(s, over.max(1) + 32);
+    }
     for _ in 0..4 {
         if !over_budget(s, extra) { return Room::Ok; }
         let Some(i) = oom_victim(s) else { return Room::Refused };
@@ -869,6 +936,13 @@ pub fn demand_fault(f: &x86_64::structures::idt::InterruptStackFrame, addr: u64,
             let now = TICKS.load(Ordering::Relaxed);
             let t = s.tasks[cur].as_mut().unwrap();
             if t.nowait == 0 { t.nowait = now.max(1); Resolved::Handled } else if now > t.nowait + 200 { Resolved::Oom } else { Resolved::Handled }
+        }
+        paging::Fault::Wait => {
+            let now = TICKS.load(Ordering::Relaxed);
+            let _ = crate::swap::take_want();
+            let t = s.tasks[cur].as_mut().unwrap();
+            t.pagein = addr & !0xFFF;
+            if pagein_wait(t, t.pagein, now) { Resolved::Handled } else { Resolved::NotMine }
         }
         paging::Fault::Guard => { s.tasks[cur].as_mut().unwrap().guard = true; Resolved::NotMine }
         paging::Fault::Segv => Resolved::NotMine,
@@ -1075,7 +1149,7 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, u32, &str) -> Result<u32, Stri
                     complete(t, 0, 0, &[], ret);
                 }
                 10 => {
-                    let r = match t.sp_mut() { Some(sp) => sp.pageout(req.0, req.1), None => Err(Errno::Fault) };
+                    let r = match t.sp_mut() { Some(sp) => sp.pageout(req.0, req.1, req.2 & sysabi::PAGEOUT_FORCE != 0), None => Err(Errno::Fault) };
                     complete(t, 0, 0, &[], match r { Ok(n) => n, Err(e) => e.ret() });
                 }
                 5 | 6 => {
@@ -1163,6 +1237,76 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, u32, &str) -> Result<u32, Stri
         };
         without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, j.pid) { if t.state == State::Grow { complete(t, 0, 0, &[], ret); } } });
     }
+}
+
+/// What the kernel task asks of the swap area on disk.
+pub enum SwapOp<'a> { Write(u32, &'a [u8]), Read(u32), Delete(u32) }
+
+/// Background memory work for the kernel task: reclaim above the high-water mark, write in-memory swap to
+/// sealed cluster files, fetch disk pages that programs are waiting for, and delete emptied clusters.
+pub fn serve_swap(swapper: &mut dyn FnMut(SwapOp) -> Result<Vec<u8>, ()>) {
+    use crate::swap;
+    let now = TICKS.load(Ordering::Relaxed);
+    // Reclaim in the background, so programs rarely have to do it themselves.
+    without_interrupts(|| { let mut s = SCHED.lock(); if user_in_use(&s) > HIGH_WATER { reclaim(&mut s, 64); } });
+    // Pages programs are waiting for.
+    let mut reqs: Vec<(u32, u64, u32, u16)> = Vec::new();
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        for t in s.tasks.iter_mut().flatten() {
+            if t.pagein == 0 { continue; }
+            let va = t.pagein;
+            match t.sp().and_then(|sp| sp.disk_slot(va)) { Some((c, i)) => reqs.push((t.pid, va, c, i)), None => t.pagein = 0 }
+        }
+    });
+    reqs.sort_by_key(|r| r.2);
+    let mut cache: Option<(u32, Option<Vec<u8>>)> = None;
+    for (pid, va, c, i) in reqs {
+        if cache.as_ref().map(|x| x.0) != Some(c) {
+            let blob = swapper(SwapOp::Read(c)).ok();
+            if blob.is_some() { swap::DISK_READS.fetch_add(1, Ordering::Relaxed); }
+            cache = Some((c, blob));
+        }
+        let data = cache.as_ref().and_then(|(_, b)| b.as_ref()).and_then(|b| swap::decode_one(c, b, i));
+        without_interrupts(|| {
+            let mut s = SCHED.lock();
+            let Some(t) = s.tasks.iter_mut().flatten().find(|t| t.pid == pid && !t.idle) else { return };
+            let r = match (&data, t.sp_mut()) {
+                (Some(d), Some(sp)) => sp.install_page(va, c, i, d),
+                (None, Some(sp)) => { sp.lose_page(va); 2 }
+                _ => 2,
+            };
+            if r != 0 { t.pagein = 0; }
+        });
+    }
+    // Move in-memory swap to disk.
+    if swap::spill_due(now) {
+        let mut batch: Vec<(u32, u64, Vec<u8>)> = Vec::new();
+        without_interrupts(|| {
+            let s = SCHED.lock();
+            for t in s.tasks.iter().flatten() {
+                if t.share != 0 || batch.len() >= swap::CLUSTER_PAGES { continue; }
+                if let Some(sp) = t.space.as_ref() { for (va, d) in sp.ram_entries(swap::CLUSTER_PAGES - batch.len()) { batch.push((t.pid, va, d)); } }
+            }
+        });
+        if batch.len() >= 8 {
+            let id = swap::new_cluster();
+            let blob = { let refs: Vec<&[u8]> = batch.iter().map(|b| b.2.as_slice()).collect(); swap::encode(id, &refs) };
+            if swapper(SwapOp::Write(id, &blob)).is_ok() {
+                swap::DISK_WRITES.fetch_add(1, Ordering::Relaxed);
+                without_interrupts(|| {
+                    let mut s = SCHED.lock();
+                    let still: Vec<bool> = batch.iter().map(|(pid, va, d)| s.tasks.iter().flatten().find(|t| t.pid == *pid && !t.idle && t.share == 0).and_then(|t| t.space.as_ref()).is_some_and(|sp| sp.ram_matches(*va, d))).collect();
+                    swap::register(id, still.iter().filter(|&&b| b).count() as u32);
+                    for (k, (pid, va, _)) in batch.iter().enumerate() {
+                        if !still[k] { continue; }
+                        if let Some(sp) = s.tasks.iter_mut().flatten().find(|t| t.pid == *pid && !t.idle && t.share == 0).and_then(|t| t.space.as_mut()) { sp.mark_disk(*va, id, k as u16); }
+                    }
+                });
+            } else { swap::disk_failed(now); }
+        }
+    }
+    for c in swap::take_dead() { let _ = swapper(SwapOp::Delete(c)); }
 }
 
 /// Starts a thread of process `group` in the address space at `share`.

@@ -91,7 +91,9 @@ pub fn mmap_huge(count: usize, write: bool) -> Result<*mut u8, Errno> {
     checked(syscall6(sysabi::SYS_MMAP, 0, count as u64 * 2 * 1024 * 1024, sysabi::PROT_READ | if write { sysabi::PROT_WRITE } else { 0 }, sysabi::MAP_HUGE, 0, 0)).map(|a| a as *mut u8)
 }
 /// Moves idle pages of `[addr, addr + len)` into the compressed in-memory swap; returns how many moved.
-pub fn pageout(addr: *mut u8, len: usize) -> Result<u64, Errno> { checked(syscall(sysabi::SYS_PAGEOUT, addr as u64, len as u64)) }
+pub fn pageout(addr: *mut u8, len: usize) -> Result<u64, Errno> { checked(syscall4(sysabi::SYS_PAGEOUT, addr as u64, len as u64, 0, 0)) }
+/// Like [`pageout`], but pages that do not compress are moved too (they go to disk when the system writes swap out).
+pub fn pageout_force(addr: *mut u8, len: usize) -> Result<u64, Errno> { checked(syscall4(sysabi::SYS_PAGEOUT, addr as u64, len as u64, sysabi::PAGEOUT_FORCE, 0)) }
 /// Maps the first `pages` pages of shared object `id`; `private` makes writes copy-on-write.
 pub fn mmap_shm(id: u32, pages: usize, write: bool, private: bool) -> Result<*mut u8, Errno> {
     checked(syscall6(sysabi::SYS_MMAP, 0, pages as u64 * 4096, sysabi::PROT_READ | if write { sysabi::PROT_WRITE } else { 0 },

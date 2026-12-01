@@ -1494,19 +1494,19 @@ def memory_smoke():
         n = q.mark(); q.run("run hugetest"); require(r"hugetest: done", n, 90)
         n = q.mark(); q.run("run swaptest"); require(r"swaptest: done", n, 90)
         time.sleep(0.5); q.shot("swap-and-huge-pages")
-        n = q.mark(); q.run("run oomtest"); require(r"oomtest: [^\n]*done", n, 90)
-        require(r"proc: hog \(pid \d+\) was ended: the system ran out of memory", n)
-        time.sleep(0.5); q.shot("memory-model")
+        n = q.mark(); q.run("run swapdisk"); require(r"swapdisk: done", n, 240)
+        n = q.mark(); q.run("run oomtest"); require(r"oomtest: done", n, 400)
+        time.sleep(0.5); q.shot("reclaim-and-disk-swap")
     finally:
         q.quit()
     text = log()
     for pat in [r"memtest: [^\n]*", ]:
         pass
-    bad = re.findall(r"(?:memtest|shmtest|filemap|shmkid|hugetest|swaptest): [^\n]*\bBAD\b", text)
+    bad = re.findall(r"(?:memtest|shmtest|filemap|shmkid|hugetest|swaptest|swapdisk|oomtest): [^\n]*\bBAD\b", text)
     if bad:
         failures.append(f"checks failed: {bad[:5]}")
     for pat in [r"shmtest: copy-on-write keeps the edit private ok", r"shmtest: a second mapping sees the write ok", r"shmtest: the child's write is visible here ok",
-                r"filemap: a file outside the app's folder is refused ok", r"oomtest: [^\n]*code -23", r"hugetest: whole unmap ok", r"hugetest: frames returned ok", r"swaptest: contents identical after swap-in ok", r"swaptest: unmap releases the swap ok"]:
+                r"filemap: a file outside the app's folder is refused ok", r"swapdisk: pages written to disk ok", r"swapdisk: contents identical after page-in from disk ok", r"swapdisk: system call into a disk-swapped page ok", r"swapdisk: unmap releases the swap ok", r"oomtest: hogrand: [^\n]*disk writes [1-9]", r"oomtest: hog: reclaimed [1-9]", r"hugetest: whole unmap ok", r"hugetest: frames returned ok", r"swaptest: contents identical after swap-in ok", r"swaptest: unmap releases the swap ok"]:
         if not re.search(pat, text):
             failures.append(f"missing {pat!r}")
 
