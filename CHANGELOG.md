@@ -5,6 +5,9 @@
 - [Gap checklist](docs/GAPS.md) comparing AuroraOS with mature kernels and operating systems.
 - Kernel ABI 1.2: blocking `msg_recv` with timeout and sender wake-up, `getrandom`, `kill`, `mem_shrink`. New test programs `msgwait` and `msgsend`.
 - QEMU `prism` test now covers the new calls: shrink, random bytes, timeout, wake-up and kill. `accessibility` and `app-permissions` tests pass on the new build. The app-permissions test needed a 1.5 second settle after `become admin`, because keys typed during the session change were lost twice in a row. I did not check whether 0.11.0 behaves the same.
+- Kernel ABI 1.3: `spawn`, `wait` (with WNOHANG), `thread` (up to 8 per process, shared address space), `futex`, `setprio`, `affinity`, `rlimit_cpu`, `set_tls`, plus parent and group ids in `getid`. Spawn is limited to signed built-in programs and 8 children. Threads cannot grow memory. No signals, process groups or sessions yet.
+- Scheduler picks by priority class with aging; heap base is randomised per process.
+- New programs `threads`, `spawner`, `burn` and a QEMU `process` test; `prism`, `accessibility` and `app-permissions` still pass. Host tests pass.
 - Emulation only, not physical hardware.
 
 ## 0.11.0 "Prism" (tagged release, 2026-12-01)

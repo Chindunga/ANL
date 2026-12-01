@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 2;
+pub const ABI_MINOR: u32 = 3;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +49,29 @@ pub const SYS_MSG_RECV: u64 = 0x75;
 pub const SYS_GETRANDOM: u64 = 0x76;
 pub const SYS_KILL: u64 = 0x77;
 pub const SYS_MEM_SHRINK: u64 = 0x78;
+pub const SYS_SPAWN: u64 = 0x79;
+pub const SYS_WAIT: u64 = 0x7a;
+pub const SYS_THREAD: u64 = 0x7b;
+pub const SYS_FUTEX: u64 = 0x7c;
+pub const SYS_SETPRIO: u64 = 0x7d;
+pub const SYS_AFFINITY: u64 = 0x7e;
+pub const SYS_RLIMIT_CPU: u64 = 0x7f;
+pub const SYS_SET_TLS: u64 = 0x90;
+/// `wait` flag: return `Again` at once instead of blocking.
+pub const WNOHANG: u64 = 1;
+/// `futex` operations.
+pub const FUTEX_WAIT: u64 = 0;
+pub const FUTEX_WAKE: u64 = 1;
+/// Limits: children and extra threads per process, and priority classes.
+pub const MAX_CHILDREN: usize = 8;
+pub const MAX_THREADS: usize = 8;
+pub const PRIO_LOW: u64 = 0;
+pub const PRIO_NORMAL: u64 = 1;
+pub const PRIO_HIGH: u64 = 2;
+/// Exit code of a process stopped for using its CPU limit.
+pub const EXIT_CPU_LIMIT: i64 = -24;
+/// Waits that never time out.
+pub const WAIT_FOREVER: u64 = u64::MAX;
 /// `msg_recv` timeout meaning wait without limit.
 pub const MSG_FOREVER: u64 = u64::MAX;
 /// Largest `getrandom` request.
@@ -67,6 +90,8 @@ pub const SYS_VCS_PROBE: u64 = 0x87;
 pub const ID_PID: u64 = 0;
 pub const ID_UID: u64 = 1;
 pub const ID_DECLARED: u64 = 2;
+pub const ID_PARENT: u64 = 3;
+pub const ID_GROUP: u64 = 4;
 /// Selectors for `SYS_CLOCK`.
 pub const CLOCK_MONOTONIC_MS: u64 = 0;
 pub const CLOCK_UNIX_S: u64 = 1;
@@ -125,6 +150,14 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_GETRANDOM, name: "getrandom", args: "buf, len", class: Class::Process, who: Who::Any, about: "fill a buffer (up to 256 bytes) from the CPU hardware generator; NoSys if the CPU has none" },
     Sys { nr: SYS_KILL, name: "kill", args: "pid", class: Class::Process, who: Who::Any, about: "end a process of the same user (admin: any user process); drivers and the kernel are protected" },
     Sys { nr: SYS_MEM_SHRINK, name: "mem_shrink", args: "pages", class: Class::Memory, who: Who::Any, about: "release the newest anonymous pages (ABI 1.2)" },
+    Sys { nr: SYS_SPAWN, name: "spawn", args: "name, len", class: Class::Process, who: Who::Any, about: "start a signed system program as a child of the caller (same user, at most 8 children); returns its pid" },
+    Sys { nr: SYS_WAIT, name: "wait", args: "pid, status, flags", class: Class::Process, who: Who::Any, about: "collect a finished child (pid 0 = any); 64-bit exit code written to status; WNOHANG avoids blocking" },
+    Sys { nr: SYS_THREAD, name: "thread", args: "entry, stack_top, arg", class: Class::Process, who: Who::Any, about: "start a thread in the caller's address space (at most 8); returns its id" },
+    Sys { nr: SYS_FUTEX, name: "futex", args: "addr, op, value, timeout_ms", class: Class::Process, who: Who::Any, about: "0 wait while *addr == value, 1 wake up to value waiters; threads of one process only" },
+    Sys { nr: SYS_SETPRIO, name: "setprio", args: "pid, class", class: Class::Process, who: Who::Any, about: "0 low, 1 normal, 2 high (admin only); returns the previous class" },
+    Sys { nr: SYS_AFFINITY, name: "affinity", args: "pid, cpu", class: Class::Process, who: Who::Any, about: "pin a process to one CPU, or 255 for any; CPU 0 is admin only" },
+    Sys { nr: SYS_RLIMIT_CPU, name: "rlimit_cpu", args: "seconds", class: Class::Process, who: Who::Any, about: "stop the caller after that much more CPU time; a limit can only be lowered" },
+    Sys { nr: SYS_SET_TLS, name: "set_tls", args: "base", class: Class::Memory, who: Who::Any, about: "set the thread-local base (FS) for the calling thread" },
     Sys { nr: SYS_DEV, name: "dev", args: "buf, cap", class: Class::Driver, who: Who::Driver, about: "granted device ids and BARs" },
     Sys { nr: SYS_CFG, name: "cfg", args: "offset, value", class: Class::Driver, who: Who::Driver, about: "PCI config register" },
     Sys { nr: SYS_MAP, name: "map", args: "bar", class: Class::Driver, who: Who::Driver, about: "map a memory BAR" },

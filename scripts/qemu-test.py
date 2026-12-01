@@ -1250,7 +1250,7 @@ def accessibility_smoke():
             key("alt-shift-tab", r"wm: focus Terminal")
             n = q.mark()
             q.run("run hello", r"proc: hello from user mode: pid \d+, ring 3")
-            require(r"proc: console ABI 1\.2", n)
+            require(r"proc: console ABI 1\.3", n)
             require(r"proc: hello \(pid \d+\) exited with code 0", n)
             n = q.mark()
             q.run("run ticker")
@@ -1435,6 +1435,38 @@ def prism_smoke():
 if os.environ.get("ONLY") == "prism":
     prism_smoke()
     print("FAILURES:", failures) if failures else print("PRISM KERNEL ABI AND APPEARANCE SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
+def process_smoke():
+    """ABI 1.3: threads, futex, thread-local storage, spawn and wait, priorities, affinity and the CPU limit."""
+    def require(pat, after=0, t=60):
+        if not wait_for(pat, after, t):
+            raise RuntimeError(f"process workflow did not reach {pat!r}")
+    disk = "target/process-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    q = Qemu("process", DISK=disk)
+    try:
+        require(r"frame: [^\n]*locked=true")
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        n = q.mark(); q.run("run threads", r"threads: done")
+        for pat in [r"started thread \d+ of group \d+", r"threads: counter 3000, thread-local ok 3 of 3", r"threads: leader grow ok", r"threads: futex timeout ok"]:
+            require(pat, n)
+        n = q.mark(); q.run("run spawner", r"spawner: done", )
+        for pat in [r"spawner: hello collected, code 0", r"spawner: crash collected, code -11", r"unknown program refused", r"spawner: shell refused",
+                    r"spawner: no children", r"my parent is \d+", r"priority low, was 1", r"high priority needs the admin", r"child still running",
+                    r"spawner: spin killed collected, code -9", r"spawner: burn collected, code -24", r"ninth child refused", r"CPU 0 is reserved", r"pinned to CPU 1", r"CPU now 1"]:
+            require(pat, n)
+        time.sleep(0.5); q.shot("process-model")
+    finally:
+        q.quit()
+
+
+if os.environ.get("ONLY") == "process":
+    process_smoke()
+    print("FAILURES:", failures) if failures else print("PROCESS MODEL SMOKE PASSED")
     sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "task-manager":

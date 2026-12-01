@@ -7,11 +7,11 @@ Legend: [x] present, [~] partial, [ ] missing.
 ## 1. Process and thread model
 - [x] Preemptive SMP scheduler, ring 3 tasks, private address spaces
 - [~] Process control: end by shell, `kill` call (ABI 1.2). No signals, no process groups or sessions
-- [ ] spawn or exec from user mode, fork-like creation
-- [ ] wait or exit-status collection by a parent, parent and child relationship
-- [ ] Threads inside one address space, thread-local storage
-- [ ] Priorities, nice values, real-time classes, CPU affinity API, per-process CPU accounting limits
-- [ ] Futex or other user-space synchronisation primitives
+- [~] spawn or exec from user mode, fork-like creation (ABI 1.3: signed built-in programs only, no exec of files, no fork, no real-time class, no nice values)
+- [x] wait or exit-status collection by a parent, parent and child relationship
+- [x] Threads inside one address space, thread-local storage
+- [~] Priorities, nice values, real-time classes, CPU affinity API, per-process CPU accounting limits (ABI 1.3: three classes with aging, affinity is a request validated by the kernel, CPU limit per task)
+- [x] Futex or other user-space synchronisation primitives
 - [ ] Sleep and wake across CPUs by wait queues beyond the timer scan (the scheduler scans every task each tick)
 
 ## 2. Memory management
@@ -19,7 +19,7 @@ Legend: [x] present, [~] partial, [ ] missing.
 - [~] Anonymous memory: grow and shrink (newest pages first, 1024 page quota). No arbitrary map or unmap, no mprotect
 - [ ] Demand paging, copy-on-write, page cache unified with memory, swap, overcommit policy
 - [ ] Shared memory between processes, memory-mapped files
-- [ ] Huge pages, ASLR for user programs, guard pages, per-process address-space layout randomisation
+- [ ] Huge pages, ASLR for user programs (ABI 1.3 randomises only the heap base), guard pages, per-process address-space layout randomisation
 - [ ] Out-of-memory handling policy (killing a process rather than refusing a call)
 - [ ] Kernel heap hardening (red zones, slab caches), KASLR, SMEP and SMAP confirmed on all CPUs
 
@@ -82,3 +82,7 @@ Legend: [x] present, [~] partial, [ ] missing.
 
 ## Implemented in ABI 1.2 (unreleased) from this list
 Blocking receive with timeout, kill, shrink, getrandom (ABI 1.2). See [Kernel reference](KERNEL.md).
+
+## Implemented in ABI 1.3 (unreleased)
+
+spawn, wait, thread, futex, setprio, affinity, rlimit_cpu, set_tls (0x79 to 0x7f, 0x90), parent and group ids, heap base randomisation. Still open in section 1: wait queues instead of the per-tick scan, signals, process groups and sessions. Sections 2 to 9 are untouched in this round. Emulation only.

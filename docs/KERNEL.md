@@ -1,4 +1,4 @@
-# AuroraOS kernel reference (0.11.0 "Prism", ABI 1.2 work in progress)
+# AuroraOS kernel reference (0.11.0 "Prism", ABI 1.3 work in progress)
 
 Microkernel-style design in Rust. C is limited to legacy drivers, firmware interfaces and HALs.
 
@@ -37,3 +37,18 @@ Calls added in 1.1 return negative errno values (Perm 1, Srch 3, Again 11, NoMem
 
 ## Terminal and desktop split
 The terminal handles text commands. Graphical actions (open, shut, theme, away) are refused in the terminal on production images with a hint to use the desktop. Diagnostic test-serial images keep them so scripts can run.
+
+## ABI 1.3 additions (unreleased)
+
+| Call | No. | Meaning |
+|---|---|---|
+| spawn | 0x79 | start a signed built-in program by name (not aush), same uid, at most 8 children |
+| wait | 0x7a | collect a child exit status, pid 0 for any, flag 1 is WNOHANG |
+| thread | 0x7b | new thread in the same address space, 16-aligned stack top, at most 8 |
+| futex | 0x7c | wait and wake keyed by address space and address |
+| setprio | 0x7d | class 0 low, 1 normal, 2 high (admin only) |
+| affinity | 0x7e | CPU number or 255 for any, CPU 0 reserved for admin |
+| rlimit_cpu | 0x7f | CPU seconds, can only be lowered, exit code -24 |
+| set_tls | 0x90 | set the FS base |
+
+Limits: no exec of arbitrary files, no fork, no signals, threads cannot grow or shrink memory, zombies are kept up to 3000 ticks while the parent lives.

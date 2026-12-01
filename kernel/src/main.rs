@@ -80,7 +80,7 @@ const SHELL_RESTART_LIMIT: usize = 5;
 const SHELL_RESTART_WINDOW_MS: u64 = 60_000;
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 9] = [
+static PROGRAMS: [(&str, &[u8]); 12] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -90,6 +90,9 @@ static PROGRAMS: [(&str, &[u8]); 9] = [
     ("sysprobe", include_bytes!("../../target/signed/sysprobe")),
     ("msgwait", include_bytes!("../../target/signed/msgwait")),
     ("msgsend", include_bytes!("../../target/signed/msgsend")),
+    ("threads", include_bytes!("../../target/signed/threads")),
+    ("spawner", include_bytes!("../../target/signed/spawner")),
+    ("burn", include_bytes!("../../target/signed/burn")),
 ];
 
 /// Logs the first HID report each legacy controller delivers per device role.
@@ -1322,7 +1325,12 @@ fn efi_main() -> Status {
             redraw = Redraw::Full;
         }
         udrv::serve(media_topology, &mut |l| klog!("{}", l));
-        proc::serve_memory();
+        proc::serve_memory(&mut |name, uid, user| {
+            let Some((_, img)) = PROGRAMS.iter().find(|(n, _)| *n == name) else { return Err(format!("unknown program {}", name)); };
+            let pid = proc::spawn(name, verified(name, img)?, uid, user)?;
+            serial::write_line(&format!("proc: spawned {} pid {} uid {} (by a program)", name, pid, uid));
+            Ok(pid)
+        });
         session.s.host.drivers.watch(&mut |l| klog!("{}", l));
         let out = proc::collect();
         if !out.is_empty() {

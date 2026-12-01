@@ -40,6 +40,48 @@ pub fn msg_recv_wait(buf: &mut [u8], ms: u64) -> Result<(u32, usize), Errno> {
 pub fn random(buf: &mut [u8]) -> Result<(), Errno> { checked(syscall(sysabi::SYS_GETRANDOM, buf.as_mut_ptr() as u64, buf.len() as u64)).map(|_| ()) }
 /// Ends process `pid` (same user, or any user process for the admin).
 pub fn kill(pid: u32) -> Result<(), Errno> { checked(syscall(sysabi::SYS_KILL, pid as u64, 0)).map(|_| ()) }
+/// Starts the signed system program `name` as a child (same user); returns its pid.
+pub fn spawn(name: &str) -> Result<u32, Errno> { checked(syscall4(sysabi::SYS_SPAWN, name.as_ptr() as u64, name.len() as u64, 0, 0)).map(|p| p as u32) }
+/// Waits for a child (`pid` 0 = any) and returns (its pid, exit code).
+pub fn wait(pid: u32) -> Result<(u32, i64), Errno> { wait_flags(pid, 0) }
+/// Like [`wait`] but returns `Err(Again)` when no child has finished yet.
+pub fn try_wait(pid: u32) -> Result<(u32, i64), Errno> { wait_flags(pid, sysabi::WNOHANG) }
+fn wait_flags(pid: u32, flags: u64) -> Result<(u32, i64), Errno> {
+    let mut code = 0i64;
+    let r = checked(syscall4(sysabi::SYS_WAIT, pid as u64, &mut code as *mut i64 as u64, flags, 0))?;
+    Ok((r as u32, code))
+}
+/// Parent and thread-group (process) ids of the caller.
+pub fn parent() -> u64 { syscall(sysabi::SYS_GETID, sysabi::ID_PARENT, 0) }
+pub fn group() -> u64 { syscall(sysabi::SYS_GETID, sysabi::ID_GROUP, 0) }
+/// Blocks while `*word == expected`, for up to `ms` milliseconds (`sysabi::WAIT_FOREVER` for no limit).
+pub fn futex_wait(word: &core::sync::atomic::AtomicU32, expected: u32, ms: u64) -> Result<(), Errno> {
+    checked(syscall4(sysabi::SYS_FUTEX, word as *const _ as u64, sysabi::FUTEX_WAIT, expected as u64, ms)).map(|_| ())
+}
+/// Wakes up to `n` threads blocked on `word`; returns how many woke.
+pub fn futex_wake(word: &core::sync::atomic::AtomicU32, n: u32) -> u64 {
+    syscall4(sysabi::SYS_FUTEX, word as *const _ as u64, sysabi::FUTEX_WAKE, n as u64, 0)
+}
+/// Sets the scheduling class (0 low, 1 normal, 2 high: admin only) of `pid` (0 = self); returns the old class.
+pub fn set_priority(pid: u32, class: u64) -> Result<u64, Errno> { checked(syscall(sysabi::SYS_SETPRIO, pid as u64, class)) }
+/// Pins `pid` (0 = self) to one CPU, or `None` to allow any.
+pub fn set_affinity(pid: u32, cpu: Option<u8>) -> Result<(), Errno> { checked(syscall(sysabi::SYS_AFFINITY, pid as u64, cpu.unwrap_or(255) as u64)).map(|_| ()) }
+/// Stops the caller after `seconds` more CPU time.
+pub fn cpu_limit(seconds: u64) -> Result<(), Errno> { checked(syscall(sysabi::SYS_RLIMIT_CPU, seconds, 0)).map(|_| ()) }
+/// Sets this thread's FS base; thread-local data is then read relative to it.
+pub fn set_tls(base: *mut u8) -> Result<(), Errno> { checked(syscall(sysabi::SYS_SET_TLS, base as u64, 0)).map(|_| ()) }
+extern "C" fn thread_start(block: u64) -> ! {
+    let (f, arg) = unsafe { (core::mem::transmute::<u64, fn(u64)>(*(block as *const u64)), *((block + 8) as *const u64)) };
+    f(arg);
+    exit(0)
+}
+/// Starts `f(arg)` as a thread in this process on the `size` bytes at `stack`; returns its id.
+pub fn thread(f: fn(u64), arg: u64, stack: *mut u8, size: usize) -> Result<u32, Errno> {
+    let block = (stack as u64 + size as u64 - 32) & !15;
+    unsafe { *(block as *mut u64) = f as usize as u64; *((block + 8) as *mut u64) = arg; }
+    checked(syscall4(sysabi::SYS_THREAD, thread_start as usize as u64, block, block, 0)).map(|p| p as u32)
+}
+
 /// Releases the newest `pages` anonymous pages.
 pub fn mem_shrink(pages: u64) -> Result<(), Errno> { checked(syscall(sysabi::SYS_MEM_SHRINK, pages, 0)).map(|_| ()) }
 
@@ -98,6 +140,7 @@ impl Line {
         while i > 0 { i -= 1; if self.n < 255 { self.buf[self.n] = d[i]; self.n += 1; } }
         self
     }
+    pub fn i(&mut self, v: i64) -> &mut Self { if v < 0 { self.s("-"); } self.u(v.unsigned_abs()) }
     pub fn hex(&mut self, v: u64) -> &mut Self {
         self.s("0x");
         let mut started = false;
