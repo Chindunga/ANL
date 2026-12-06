@@ -866,25 +866,38 @@ fn oom_victim(s: &Sched) -> Option<usize> {
 enum Room { Ok, SelfKilled, Refused }
 /// Makes room for `extra` pages by ending the biggest ordinary-user process, instead of refusing the request.
 /// `me` is the pid asking; if it is the one ended the answer is `SelfKilled`.
-/// Swaps out pages of ready or sleeping processes. Spaces running on another CPU are only touched when `deferred`: their pages go to limbo and the caller must run a TLB shootdown and `finish_limbo`.
+/// Swaps out pages of processes that are ready, sleeping or blocked in a call (not the buffers of the call itself). Spaces running on another CPU are only touched when `deferred`: their pages go to limbo and the caller must run a TLB shootdown and `finish_limbo`.
 /// Returns the pages freed.
 fn reclaim(s: &mut Sched, want: u64, deferred: bool) -> u64 {
     let cpu = smp::cpu() as u8;
-    let mut c: Vec<(usize, usize, bool)> = Vec::new();
+    let mut c: Vec<(usize, usize, bool, Vec<(u64, u64)>)> = Vec::new();
     for (i, t) in s.tasks.iter().enumerate() {
         let Some(t) = t else { continue };
         let Some(sp) = t.space.as_ref() else { continue };
-        if t.idle || t.pid == 0 || crate::udrv::granted(t.pid) || !matches!(t.state, State::Ready | State::Sleeping(_)) { continue; }
+        if t.idle || t.pid == 0 || crate::udrv::granted(t.pid) { continue; }
+        // Programs blocked in a call are fine: the buffers the kernel still has to fill or read stay put (see `pins`).
+        // Service requests in flight (memory setup, drivers) read their buffers at once, so those are left alone.
+        if s.tasks.iter().flatten().any(|o| o.group == t.group && matches!(o.state, State::Grow | State::Driver | State::Dead) && o.pid != 0) { continue; }
         let busy = (t.on != NONE && t.on != cpu) || s.tasks.iter().flatten().any(|o| o.group == t.group && o.on != NONE && o.on != cpu);
         if busy && !deferred { continue; }
-        c.push((i, sp.pages(), busy));
+        let mut pins: Vec<(u64, u64)> = Vec::new();
+        for o in s.tasks.iter().flatten().filter(|o| o.group == t.group) {
+            match o.state {
+                State::Input => pins.push((o.req.0, o.req.1)),
+                State::Call => { pins.push((o.req.0, o.req.1)); pins.push((o.req.2, o.req.3)); }
+                State::MsgWait(_) => pins.push((o.req.0, o.req.1.max(1))),
+                State::WaitChild(_) => pins.push((o.req.0, 8)),
+                _ => {}
+            }
+        }
+        c.push((i, sp.pages(), busy, pins));
     }
     c.sort_by(|a, b| b.1.cmp(&a.1));
     let mut got = 0;
     for pass in 0..2 {
-        for &(i, _, busy) in &c {
+        for (i, _, busy, pins) in c.iter().map(|x| (x.0, x.1, x.2, &x.3)) {
             if got >= want { break; }
-            if let Some(sp) = s.tasks[i].as_mut().and_then(|t| t.space.as_mut()) { got += if busy { sp.reclaim_limbo(want - got, pass == 1) } else { sp.reclaim(want - got, pass == 1) }; }
+            if let Some(sp) = s.tasks[i].as_mut().and_then(|t| t.space.as_mut()) { got += if busy { sp.reclaim_limbo(want - got, pass == 1, pins) } else { sp.reclaim(want - got, pass == 1, pins) }; }
         }
         if got >= want { break; }
     }

@@ -652,7 +652,7 @@ impl Space {
     }
     /// Memory pressure: swaps out up to `want` pages. Pages touched since the last pass (accessed bit) get a
     /// second chance unless `any`. The caller makes sure no other CPU runs this space.
-    pub fn reclaim(&mut self, want: u64, any: bool) -> u64 {
+    pub fn reclaim(&mut self, want: u64, any: bool, pins: &[(u64, u64)]) -> u64 {
         let regions: Vec<(u64, u64)> = self.vmas.iter().filter(|v| v.kind == Kind::Anon).map(|v| (v.start, v.pages)).collect();
         let mut got = 0;
         for (start, pages) in regions {
@@ -661,6 +661,7 @@ impl Space {
                 let p = start + i * 4096;
                 let Ok(Some(slot)) = self.leaf_slot(p, false) else { continue };
                 if *slot & P == 0 { continue; }
+                if pinned(pins, p) { continue; }
                 if !any && *slot & 0x20 != 0 { *slot &= !0x20; continue; }
                 if self.swap_out(p, slot, true) { got += 1; } else if swap::RAM_BYTES.load(Ordering::Relaxed) >= sysabi::SWAP_MAX_BYTES { return got; }
             }
@@ -669,13 +670,14 @@ impl Space {
     }
     /// Like `reclaim`, for a space that may be running on other CPUs: the entries are cleared atomically and the
     /// frames are kept (as limbo slots) until `finish_limbo`, which the caller runs after a TLB shootdown.
-    pub fn reclaim_limbo(&mut self, want: u64, any: bool) -> u64 {
+    pub fn reclaim_limbo(&mut self, want: u64, any: bool, pins: &[(u64, u64)]) -> u64 {
         let regions: Vec<(u64, u64)> = self.vmas.iter().filter(|v| v.kind == Kind::Anon).map(|v| (v.start, v.pages)).collect();
         let mut got = 0;
         for (start, pages) in regions {
             for i in 0..pages {
                 if got >= want { return got; }
                 let p = start + i * 4096;
+                if pinned(pins, p) { continue; }
                 let Ok(Some(slot)) = self.leaf_slot(p, false) else { continue };
                 let a = unsafe { core::sync::atomic::AtomicU64::from_ptr(slot as *mut u64) };
                 let e = a.load(Ordering::SeqCst);
@@ -758,6 +760,9 @@ impl Drop for Space {
         free_frame(self.root);
     }
 }
+
+/// True if the page at `p` overlaps a buffer that the kernel still has to read or write for a blocked program.
+fn pinned(pins: &[(u64, u64)], p: u64) -> bool { pins.iter().any(|&(a, l)| l != 0 && a < p + 4096 && a.saturating_add(l) > p) }
 
 /// Unpacks a swapped page: 4096 bytes are stored as they are, anything shorter is LZ4.
 fn unpack(data: &[u8], out: &mut [u8]) -> bool {
