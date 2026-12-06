@@ -137,7 +137,9 @@ pub fn map_mmio(phys: u64, len: u64) {
 }
 
 /// A process address space: kernel half shared (supervisor-only), user slot private.
-pub struct Space { pub root: u64, pages: Vec<u64>, tables: Vec<u64>, dma: Vec<(u64, usize)>, pub dma_bytes: usize, vmas: Vec<Vma>, pub mapped: u64, pub mmap_base: u64, huge: Vec<u64>, swapped: BTreeMap<u64, Slot> }
+pub struct Space { pub root: u64, pages: Vec<u64>, tables: Vec<u64>, dma: Vec<(u64, usize)>, pub dma_bytes: usize, vmas: Vec<Vma>, pub mapped: u64, pub mmap_base: u64, huge: Vec<u64>, swapped: BTreeMap<u64, Slot>,
+    /// While set (other threads may be running), frames and huge pages that leave the space are kept in `later` until a TLB shootdown has been done.
+    pub defer: bool, later: Vec<u64>, later_huge: Vec<u64> }
 
 /// What a region of the mmap area holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -176,7 +178,7 @@ impl Space {
         let k = table(kernel_root());
         let r = table(root);
         for i in 0..512 { if i != USER_SLOT { r[i] = k[i] & !US; } }
-        Some(Space { root, pages: Vec::new(), tables: Vec::new(), dma: Vec::new(), dma_bytes: 0, vmas: Vec::new(), mapped: 0, mmap_base: MMAP_START, huge: Vec::new(), swapped: BTreeMap::new() })
+        Some(Space { root, pages: Vec::new(), tables: Vec::new(), dma: Vec::new(), dma_bytes: 0, vmas: Vec::new(), mapped: 0, mmap_base: MMAP_START, huge: Vec::new(), swapped: BTreeMap::new(), defer: false, later: Vec::new(), later_huge: Vec::new() })
     }
     /// Maps a fresh zeroed user page at `va`, returning its kernel-visible
     /// address. Pages are no-execute unless `exec`; a page shared by two
@@ -413,6 +415,13 @@ impl Space {
     }
     /// Unmaps whole pages in `[addr, addr + len)` of mmap regions. The caller makes sure no other
     /// thread of this space is running.
+    /// Gives a frame back now, or after the next shootdown when other CPUs may still hold a translation.
+    fn release(&mut self, f: u64) { if self.defer { self.later.push(f); } else { free_frame(f); } }
+    /// Frees what `defer` held back. Call after a TLB shootdown.
+    pub fn flush_later(&mut self) {
+        for f in self.later.drain(..) { free_frame(f); }
+        for f in self.later_huge.drain(..) { unsafe { alloc::alloc::dealloc(f as *mut u8, Layout::from_size_align(HUGE_BYTES as usize, HUGE_BYTES as usize).unwrap()) } }
+    }
     pub fn munmap(&mut self, addr: u64, len: u64) -> Result<(), Errno> {
         if addr & 0xFFF != 0 || len == 0 || len > (1 << 38) { return Err(Errno::Inval); }
         let end = addr + len.div_ceil(4096) * 4096;
@@ -430,11 +439,11 @@ impl Space {
                 if *slot & P != 0 {
                     let f = *slot & ADDR;
                     *slot = 0;
-                    if let Some(i) = self.pages.iter().position(|&x| x == f) { self.pages.swap_remove(i); free_frame(f); }
+                    if let Some(i) = self.pages.iter().position(|&x| x == f) { self.pages.swap_remove(i); self.release(f); }
                     x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(p));
                 } else if *slot & SWAPBIT != 0 {
                     *slot = 0;
-                    self.swapped.remove(&p);
+                    if let Some(mut sl) = self.swapped.remove(&p) { if let Some(f) = sl.take_limbo() { self.release(f); } }
                 }
             }
             removed += 1;
@@ -548,7 +557,7 @@ impl Space {
         x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(va));
         if let Some(i) = self.huge.iter().position(|&h| h == f) {
             self.huge.swap_remove(i);
-            unsafe { alloc::alloc::dealloc(f as *mut u8, Layout::from_size_align(HUGE_BYTES as usize, HUGE_BYTES as usize).unwrap()) }
+            if self.defer { self.later_huge.push(f); } else { unsafe { alloc::alloc::dealloc(f as *mut u8, Layout::from_size_align(HUGE_BYTES as usize, HUGE_BYTES as usize).unwrap()) } }
         }
     }
     /// Maps `count` 2 MiB pages of zeroed anonymous memory, 2 MiB aligned, allocated at once.
@@ -609,6 +618,33 @@ impl Space {
         while p < end {
             if self.vma_at(p).is_some_and(|v| v.kind == Kind::Anon) {
                 if let Ok(Some(slot)) = self.leaf_slot(p, false) { if self.swap_out(p, slot, raw) { moved += 1; } }
+            }
+            p += 4096;
+        }
+        Ok(moved)
+    }
+    /// `pageout` for a space with other running threads: the pages go to limbo (see `reclaim_limbo`) and the
+    /// caller finishes with a shootdown and `finish_limbo`. Pages that do not compress are moved as well.
+    pub fn pageout_limbo(&mut self, addr: u64, len: u64) -> Result<u64, Errno> {
+        if addr & 0xFFF != 0 || len == 0 || len > (1 << 38) { return Err(Errno::Inval); }
+        let end = addr + len.div_ceil(4096) * 4096;
+        if !self.range_ok(addr, end) { return Err(Errno::Inval); }
+        let mut moved = 0;
+        let mut p = addr;
+        while p < end {
+            if self.vma_at(p).is_some_and(|v| v.kind == Kind::Anon) {
+                if let Ok(Some(slot)) = self.leaf_slot(p, false) {
+                    let a = unsafe { core::sync::atomic::AtomicU64::from_ptr(slot as *mut u64) };
+                    let e = a.load(Ordering::SeqCst);
+                    if e & P != 0 && self.pages.contains(&(e & ADDR)) {
+                        let old = a.swap(SWAPBIT, Ordering::SeqCst);
+                        let f = old & ADDR;
+                        if let Some(k) = self.pages.iter().position(|&x| x == f) { self.pages.swap_remove(k); }
+                        self.swapped.insert(p, Slot::Limbo(f));
+                        swap::LIMBO.fetch_add(1, Ordering::Relaxed);
+                        moved += 1;
+                    }
+                }
             }
             p += 4096;
         }
@@ -716,6 +752,7 @@ impl Drop for Space {
         for v in &self.vmas { if let Kind::Shm(id) = v.kind { crate::shm::detach(id); } }
         for f in self.huge.drain(..) { unsafe { alloc::alloc::dealloc(f as *mut u8, Layout::from_size_align(HUGE_BYTES as usize, HUGE_BYTES as usize).unwrap()) } }
         self.swapped.clear();
+        self.flush_later();
         for f in self.pages.drain(..).chain(self.tables.drain(..)) { free_frame(f); }
         for (p, size) in self.dma.drain(..) { unsafe { alloc::alloc::dealloc(p as *mut u8, Layout::from_size_align(size, 4096).unwrap()) } }
         free_frame(self.root);

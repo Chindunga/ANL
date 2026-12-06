@@ -737,11 +737,9 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
 
         sysabi::SYS_MMAP | sysabi::SYS_MUNMAP | sysabi::SYS_MPROTECT | sysabi::SYS_SHM_OPEN | sysabi::SYS_SHM_UNLINK | sysabi::SYS_PAGEOUT => {
             let nr = f.rax;
-            let (me, group, thread, ok) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.group, t.share != 0, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid)) };
+            let (me, ok) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid)) };
             if !ok { f.rax = Errno::Perm.ret(); return rsp; }
             let readable = |s: &Sched, ptr: u64, len: u64| s.tasks[cur].as_ref().unwrap().sp().is_some_and(|sp| sp.user_buffer(ptr, len, false));
-            // Removing or re-protecting pages needs every other thread stopped, because translations may be cached on other CPUs.
-            let others = s.tasks.iter().flatten().any(|t| t.group == group && t.pid != me && t.state != State::Dead && !t.idle);
             let req = match nr {
                 sysabi::SYS_MMAP => {
                     let (hint, len, prot, flags, obj, extra) = (f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9);
@@ -755,7 +753,6 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                     (len, prot, flags, obj, (extra, 0))
                 }
                 sysabi::SYS_MUNMAP | sysabi::SYS_MPROTECT | sysabi::SYS_PAGEOUT => {
-                    if thread || others { f.rax = Errno::Perm.ret(); return rsp; }
                     if nr == sysabi::SYS_MPROTECT && (f.rdx & !3 != 0 || f.rdx & 1 == 0) { f.rax = Errno::Inval.ret(); return rsp; }
                     (f.rdi, f.rsi, f.rdx, 0, (0, 0))
                 }
@@ -1097,9 +1094,15 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, u32, &str) -> Result<u32, Stri
         for i in 0..len { match sp.translate(ptr + i) { Some(a) => v.push(unsafe { *(a as *const u8) }), None => break } }
         v
     };
+    let mut pending: Vec<(u32, u64)> = Vec::new();
     without_interrupts(|| {
         let mut s = SCHED.lock();
         for i in 0..MAX {
+            // Does the process have other live threads (which may be running on other CPUs)?
+            let multi = match s.tasks[i].as_ref() {
+                Some(t) if t.state == State::Grow && !t.taken && t.on == NONE => { let g = t.group; s.tasks.iter().flatten().filter(|o| o.group == g && o.state != State::Dead && !o.idle).count() > 1 }
+                _ => false,
+            };
             let Some(t) = s.tasks[i].as_mut() else { continue };
             if t.state != State::Grow || t.taken || t.on != NONE { continue; }
             t.taken = true;
@@ -1150,12 +1153,17 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, u32, &str) -> Result<u32, Stri
                     complete(t, 0, 0, &[], ret);
                 }
                 10 => {
-                    let r = match t.sp_mut() { Some(sp) => sp.pageout(req.0, req.1, req.2 & sysabi::PAGEOUT_FORCE != 0), None => Err(Errno::Fault) };
-                    complete(t, 0, 0, &[], match r { Ok(n) => n, Err(e) => e.ret() });
+                    if let Some(sp) = t.sp_mut() { sp.defer = multi; }
+                    let r = match t.sp_mut() { Some(sp) => if multi { sp.pageout_limbo(req.0, req.1) } else { sp.pageout(req.0, req.1, req.2 & sysabi::PAGEOUT_FORCE != 0) }, None => Err(Errno::Fault) };
+                    let ret = match r { Ok(n) => n, Err(e) => e.ret() };
+                    if multi { pending.push((pid, ret)); } else { complete(t, 0, 0, &[], ret); }
                 }
                 5 | 6 => {
+                    if let Some(sp) = t.sp_mut() { sp.defer = multi; }
                     let r = match t.sp_mut() { Some(sp) => if svc == 5 { sp.munmap(req.0, req.1) } else { sp.mprotect(req.0, req.1, req.2 & 2 != 0) }, None => Err(Errno::Fault) };
-                    complete(t, 0, 0, &[], match r { Ok(()) => 0, Err(e) => e.ret() });
+                    let ret = match r { Ok(()) => 0, Err(e) => e.ret() };
+                    // Other threads may hold translations of the changed pages: finish after a TLB shootdown.
+                    if multi { pending.push((pid, ret)); } else { complete(t, 0, 0, &[], ret); }
                 }
                 7 | 8 => {
                     let name = t.sp().map(|sp| user_bytes(sp, req.0, req.1)).unwrap_or_default();
@@ -1189,6 +1197,18 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, u32, &str) -> Result<u32, Stri
             }
         }
     });
+    if !pending.is_empty() {
+        // Every CPU drops its cached translations before the frames are freed and the callers go on.
+        let flushed = smp::shootdown();
+        without_interrupts(|| {
+            let mut s = SCHED.lock();
+            for (pid, ret) in pending {
+                let Some(t) = find(&mut s, pid) else { continue };
+                if let Some(sp) = t.sp_mut() { if flushed { sp.flush_later(); sp.finish_limbo(); } sp.defer = false; }
+                if t.state == State::Grow { complete(t, 0, 0, &[], ret); }
+            }
+        });
+    }
     for j in jobs {
         if j.kind == 9 {
             let data = filer(j.pid, &j.name, j.uid, &j.user);
