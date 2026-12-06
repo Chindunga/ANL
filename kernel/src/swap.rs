@@ -21,19 +21,26 @@ struct State { key: Option<[u8; 32]>, next: u32, live: BTreeMap<u32, u32>, dead:
 static STATE: spin::Mutex<State> = spin::Mutex::new(State { key: None, next: 1, live: BTreeMap::new(), dead: Vec::new(), off_until: 0 });
 
 /// Where a swapped page is. A `Ram` buffer of 4096 bytes is stored uncompressed.
-pub enum Slot { Ram(Vec<u8>), Disk { cluster: u32, idx: u16 } }
+/// `Limbo` is a page of a running process that has been unmapped but whose frame is kept until every CPU has
+/// dropped its cached translation (then it is compressed and the frame is freed).
+pub enum Slot { Ram(Vec<u8>), Disk { cluster: u32, idx: u16 }, Limbo(u64) }
+/// Pages in limbo that wait for a TLB shootdown.
+pub static LIMBO: AtomicU64 = AtomicU64::new(0);
 impl Slot {
     pub fn ram(data: Vec<u8>) -> Slot { RAM_BYTES.fetch_add(data.len() as u64, Relaxed); Slot::Ram(data) }
     /// Takes the stored bytes out of an in-memory slot (leaving it empty, with the counters kept right).
     pub fn take_ram(&mut self) -> Option<Vec<u8>> {
         match self { Slot::Ram(d) => { RAM_BYTES.fetch_sub(d.len() as u64, Relaxed); Some(core::mem::take(d)) } _ => None }
     }
+    /// Takes the frame out of a limbo slot (the slot then owns nothing).
+    pub fn take_limbo(&mut self) -> Option<u64> { match self { Slot::Limbo(f) if *f != 0 => Some(core::mem::take(f)), _ => None } }
     pub fn disk(cluster: u32, idx: u16) -> Slot { DISK_PAGES.fetch_add(1, Relaxed); Slot::Disk { cluster, idx } }
 }
 impl Drop for Slot {
     fn drop(&mut self) {
         match self {
             Slot::Ram(d) => { RAM_BYTES.fetch_sub(d.len() as u64, Relaxed); }
+            Slot::Limbo(f) => { if *f != 0 { crate::paging::free_frame(*f); } }
             Slot::Disk { cluster, .. } => {
                 DISK_PAGES.fetch_sub(1, Relaxed);
                 let mut st = STATE.lock();

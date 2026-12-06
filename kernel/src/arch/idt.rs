@@ -27,6 +27,7 @@ pub fn init() {
         // Local APIC: per-CPU scheduler timer on the APs, and the spurious vector.
         unsafe { idt[crate::smp::TIMER_VECTOR].set_handler_addr(x86_64::VirtAddr::new(crate::proc::apic_timer_entry())); }
         idt[crate::smp::SPURIOUS_VECTOR].set_handler_fn(apic_spurious);
+        idt[crate::smp::FLUSH_VECTOR].set_handler_fn(flush_ipi);
         idt
     }).load();
 }
@@ -35,6 +36,7 @@ pub fn init() {
 pub fn load() { IDT.get().expect("idt").load(); }
 
 extern "x86-interrupt" fn apic_spurious(_f: InterruptStackFrame) {}
+extern "x86-interrupt" fn flush_ipi(_f: InterruptStackFrame) { crate::smp::flush_ipi(); }
 
 extern "x86-interrupt" fn breakpoint(_f: InterruptStackFrame) { BREAKPOINTS.fetch_add(1, Ordering::SeqCst); }
 

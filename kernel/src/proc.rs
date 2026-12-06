@@ -791,6 +791,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                 sysabi::STAT_RECLAIMED => crate::swap::RECLAIMED.load(Ordering::Relaxed),
                 sysabi::STAT_DISK_PAGES => crate::swap::DISK_PAGES.load(Ordering::Relaxed),
                 sysabi::STAT_DISK_READS => crate::swap::DISK_READS.load(Ordering::Relaxed),
+                sysabi::STAT_SHOOTDOWNS => smp::SHOOTDOWNS.load(Ordering::Relaxed),
                 sysabi::STAT_DISK_WRITES => crate::swap::DISK_WRITES.load(Ordering::Relaxed),
                 sysabi::STAT_HEAP_FREE => { let (u, t) = crate::heap::stats(); (t.saturating_sub(u) / 4096) as u64 }
                 _ => Errno::Inval.ret(),
@@ -868,25 +869,25 @@ fn oom_victim(s: &Sched) -> Option<usize> {
 enum Room { Ok, SelfKilled, Refused }
 /// Makes room for `extra` pages by ending the biggest ordinary-user process, instead of refusing the request.
 /// `me` is the pid asking; if it is the one ended the answer is `SelfKilled`.
-/// Swaps out pages of quiet processes (ready or sleeping, none of the space running on another CPU).
+/// Swaps out pages of ready or sleeping processes. Spaces running on another CPU are only touched when `deferred`: their pages go to limbo and the caller must run a TLB shootdown and `finish_limbo`.
 /// Returns the pages freed.
-fn reclaim(s: &mut Sched, want: u64) -> u64 {
+fn reclaim(s: &mut Sched, want: u64, deferred: bool) -> u64 {
     let cpu = smp::cpu() as u8;
-    let mut c: Vec<(usize, usize)> = Vec::new();
+    let mut c: Vec<(usize, usize, bool)> = Vec::new();
     for (i, t) in s.tasks.iter().enumerate() {
         let Some(t) = t else { continue };
         let Some(sp) = t.space.as_ref() else { continue };
         if t.idle || t.pid == 0 || crate::udrv::granted(t.pid) || !matches!(t.state, State::Ready | State::Sleeping(_)) { continue; }
-        if t.on != NONE && t.on != cpu { continue; }
-        if s.tasks.iter().flatten().any(|o| o.group == t.group && o.on != NONE && o.on != cpu) { continue; }
-        c.push((i, sp.pages()));
+        let busy = (t.on != NONE && t.on != cpu) || s.tasks.iter().flatten().any(|o| o.group == t.group && o.on != NONE && o.on != cpu);
+        if busy && !deferred { continue; }
+        c.push((i, sp.pages(), busy));
     }
     c.sort_by(|a, b| b.1.cmp(&a.1));
     let mut got = 0;
     for pass in 0..2 {
-        for &(i, _) in &c {
+        for &(i, _, busy) in &c {
             if got >= want { break; }
-            if let Some(sp) = s.tasks[i].as_mut().and_then(|t| t.space.as_mut()) { got += sp.reclaim(want - got, pass == 1); }
+            if let Some(sp) = s.tasks[i].as_mut().and_then(|t| t.space.as_mut()) { got += if busy { sp.reclaim_limbo(want - got, pass == 1) } else { sp.reclaim(want - got, pass == 1) }; }
         }
         if got >= want { break; }
     }
@@ -896,7 +897,7 @@ fn reclaim(s: &mut Sched, want: u64) -> u64 {
 fn make_room(s: &mut Sched, me: u32, extra: u64) -> Room {
     if over_budget(s, extra) {
         let over = (user_in_use(s) + extra).saturating_sub(sysabi::USER_BUDGET_PAGES);
-        reclaim(s, over.max(1) + 32);
+        reclaim(s, over.max(1) + 32, false);
     }
     for _ in 0..4 {
         if !over_budget(s, extra) { return Room::Ok; }
@@ -1248,7 +1249,14 @@ pub fn serve_swap(swapper: &mut dyn FnMut(SwapOp) -> Result<Vec<u8>, ()>) {
     use crate::swap;
     let now = TICKS.load(Ordering::Relaxed);
     // Reclaim in the background, so programs rarely have to do it themselves.
-    without_interrupts(|| { let mut s = SCHED.lock(); if user_in_use(&s) > HIGH_WATER { reclaim(&mut s, 64); } });
+    without_interrupts(|| { let mut s = SCHED.lock(); if user_in_use(&s) > HIGH_WATER { reclaim(&mut s, 64, true); } });
+    // Pages taken from running processes: wait until every CPU has dropped its translation, then free them.
+    if swap::LIMBO.load(Ordering::Relaxed) > 0 {
+        // If a CPU does not answer, the pages stay in limbo and the next round tries again.
+        if smp::shootdown() {
+            without_interrupts(|| { let mut s = SCHED.lock(); for t in s.tasks.iter_mut().flatten() { if let Some(sp) = t.space.as_mut() { sp.finish_limbo(); } } swap::LIMBO.store(0, Ordering::Relaxed); });
+        }
+    }
     // Pages programs are waiting for.
     let mut reqs: Vec<(u32, u64, u32, u16)> = Vec::new();
     without_interrupts(|| {

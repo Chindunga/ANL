@@ -490,7 +490,7 @@ impl Space {
                 // The page was swapped out. In memory it is unpacked now; on disk the kernel task must fetch it first.
                 match self.swapped.get(&va) {
                     None => return Fault::Segv,
-                    Some(Slot::Disk { .. }) => { swap::want(va); return Fault::Wait; }
+                    Some(Slot::Disk { .. }) | Some(Slot::Limbo(_)) => { swap::want(va); return Fault::Wait; }
                     Some(Slot::Ram(_)) => {}
                 }
                 let Some(f) = pool_take() else { return Fault::NoFrame };
@@ -630,6 +630,51 @@ impl Space {
             }
         }
         got
+    }
+    /// Like `reclaim`, for a space that may be running on other CPUs: the entries are cleared atomically and the
+    /// frames are kept (as limbo slots) until `finish_limbo`, which the caller runs after a TLB shootdown.
+    pub fn reclaim_limbo(&mut self, want: u64, any: bool) -> u64 {
+        let regions: Vec<(u64, u64)> = self.vmas.iter().filter(|v| v.kind == Kind::Anon).map(|v| (v.start, v.pages)).collect();
+        let mut got = 0;
+        for (start, pages) in regions {
+            for i in 0..pages {
+                if got >= want { return got; }
+                let p = start + i * 4096;
+                let Ok(Some(slot)) = self.leaf_slot(p, false) else { continue };
+                let a = unsafe { core::sync::atomic::AtomicU64::from_ptr(slot as *mut u64) };
+                let e = a.load(Ordering::SeqCst);
+                if e & P == 0 || !self.pages.contains(&(e & ADDR)) { continue; }
+                if !any && e & 0x20 != 0 { a.fetch_and(!0x20, Ordering::SeqCst); continue; }
+                let old = a.swap(SWAPBIT, Ordering::SeqCst);
+                let f = old & ADDR;
+                if let Some(k) = self.pages.iter().position(|&x| x == f) { self.pages.swap_remove(k); }
+                self.swapped.insert(p, Slot::Limbo(f));
+                swap::LIMBO.fetch_add(1, Ordering::Relaxed);
+                got += 1;
+            }
+        }
+        got
+    }
+    /// Completes `reclaim_limbo` once no CPU holds a translation of these pages: compresses them and frees the frames.
+    pub fn finish_limbo(&mut self) -> u64 {
+        let vas: Vec<u64> = self.swapped.iter().filter(|(_, s)| matches!(s, Slot::Limbo(f) if *f != 0)).map(|(v, _)| *v).collect();
+        let mut done = 0;
+        for va in vas {
+            let Some(f) = self.swapped.get_mut(&va).and_then(|s| s.take_limbo()) else { continue };
+            let page = unsafe { core::slice::from_raw_parts(f as *const u8, 4096) };
+            let mut data = lz4_flex::block::compress(page);
+            if data.len() > 3072 { data = page.to_vec(); }
+            if swap::RAM_BYTES.load(Ordering::Relaxed) + data.len() as u64 > sysabi::SWAP_MAX_BYTES || self.pages.try_reserve(1).is_err() {
+                // No room in the swap: map the page again as it was.
+                let w = self.vma_at(va).is_some_and(|v| v.write);
+                if let Some(slot) = self.leaf_slot(va, false).ok().flatten() { *slot = f | P | US | NX() | if w { RW } else { 0 }; self.pages.push(f); self.swapped.remove(&va); }
+                continue;
+            }
+            self.swapped.insert(va, Slot::ram(data));
+            free_frame(f);
+            done += 1;
+        }
+        done
     }
     /// The disk location of the swapped page at `va`, if it is on disk.
     pub fn disk_slot(&self, va: u64) -> Option<(u32, u16)> {

@@ -13,7 +13,8 @@
 - Screenshot: [memory policy test, three of five hogs ended with code -23](docs/screenshots/qemu-memory-model.png) (QEMU capture). Updated [gap checklist](docs/GAPS.md) for section 2.
 - Huge pages: `mmap` flag `MAP_HUGE` gives 2 MiB pages, 2 MiB aligned. Swap stage 1: new call `pageout` (0x97) moves a process's own idle anonymous pages into a compressed in-memory store (LZ4, 16 MiB limit); pages return on the next touch. New `mem_stat` selectors 8 to 11. Programs `hugetest` and `swaptest` and a [QEMU capture](docs/screenshots/qemu-swap-huge-pages.png).
 - Swap stage 2: reclaim under memory pressure (quiet processes only, second-chance scan), background reclaim above 75% of the budget, and disk-backed swap in sealed 32-page cluster files under `/var/swap`. New `pageout` force flag, `mem_stat` selectors 12 to 15, programs `hogrand` and `swapdisk`, a reworked `oomtest`, and a [QEMU capture](docs/screenshots/qemu-reclaim-disk-swap.png). Emulation only.
-- Open: reclaim of running processes, a dedicated swap partition, kernel heap hardening, KASLR, write-back file mappings, `munmap` and `mprotect` in multi-threaded processes.
+- TLB shootdown: inter-processor interrupt 0xFD with acknowledgement. Background reclaim now also takes pages from processes running on other CPUs (limbo slots, frames freed after the flush). `mem_stat` selector 16 counts shootdowns. Programs `spinhog` and `spintest`: three flat-out programs holding 14 MiB each stayed intact with 19 shootdowns and no kills in QEMU (2 CPUs, emulation only).
+- Open: synchronous reclaim of running processes, a dedicated swap partition, kernel heap hardening, KASLR, write-back file mappings, `munmap` and `mprotect` in multi-threaded processes.
 - Emulation only, not physical hardware.
 
 ## 0.11.0 "Prism" (tagged release, 2026-12-01)

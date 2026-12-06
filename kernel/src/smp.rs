@@ -15,6 +15,31 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 
 pub const TIMER_VECTOR: u8 = 0x40;
 pub const SPURIOUS_VECTOR: u8 = 0xFF;
+/// Inter-processor interrupt that makes a CPU drop all its cached user translations.
+pub const FLUSH_VECTOR: u8 = 0xFD;
+static FLUSH_ACKS: AtomicU64 = AtomicU64::new(0);
+pub static SHOOTDOWNS: AtomicU64 = AtomicU64::new(0);
+
+/// Runs on the CPU that receives the flush interrupt.
+pub fn flush_ipi() {
+    x86_64::instructions::tlb::flush_all();
+    FLUSH_ACKS.fetch_add(1, Ordering::SeqCst);
+    eoi();
+}
+/// TLB shootdown: every other online CPU drops its cached translations and acknowledges. Must be called with
+/// interrupts enabled and without holding the scheduler lock (a CPU waiting for that lock could not answer).
+/// Returns false if some CPU did not answer in time.
+pub fn shootdown() -> bool {
+    x86_64::instructions::tlb::flush_all();
+    SHOOTDOWNS.fetch_add(1, Ordering::Relaxed);
+    let others = online().saturating_sub(1) as u64;
+    if others == 0 { return true; }
+    let want = FLUSH_ACKS.load(Ordering::SeqCst) + others;
+    // Destination shorthand: all excluding self, fixed delivery, level assert.
+    lapic_write(0x300, 0x000C_4000 | FLUSH_VECTOR as u32);
+    for _ in 0..200_000_000u64 { if FLUSH_ACKS.load(Ordering::SeqCst) >= want { return true; } core::hint::spin_loop(); }
+    false
+}
 
 static LAPIC: AtomicU64 = AtomicU64::new(0xFEE0_0000);
 static READY: AtomicBool = AtomicBool::new(false);
