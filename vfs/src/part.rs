@@ -109,8 +109,10 @@ pub fn identify_boot(s: &[u8]) -> Option<&'static str> {
 /// Best guess at what a partition holds, including file systems Aurora
 /// cannot open yet ("ext4", "NTFS", "APFS", ...).
 pub fn identify(d: &mut dyn Sectors, start: u64) -> &'static str {
-    let mut b = vec![0u8; SECTOR * 4];
+    let mut b = vec![0u8; SECTOR * 8];
     if d.read_sectors(start, &mut b).is_err() { return "unreadable"; }
+    if &b[0..8] == b"AURASWAP" { return "AuroraOS swap"; }
+    if &b[4086..4096] == b"SWAPSPACE2" { return "Linux swap area"; }
     if let Some(k) = identify_boot(&b[..SECTOR]) { return k; }
     // ext2/3/4: superblock at byte 1024, magic 0xEF53 at +56.
     if b[1024 + 56] == 0x53 && b[1024 + 57] == 0xEF {

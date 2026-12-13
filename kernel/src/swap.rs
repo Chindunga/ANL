@@ -59,7 +59,9 @@ pub fn new_cluster() -> u32 { let mut st = STATE.lock(); let id = st.next; st.ne
 /// Records how many pages of a freshly written cluster are really swapped there; none means the file can go.
 pub fn register(id: u32, used: u32) { let mut st = STATE.lock(); if used == 0 { st.dead.push(id); } else { st.live.insert(id, used); } }
 pub fn take_dead() -> Vec<u32> { core::mem::take(&mut STATE.lock().dead) }
-pub fn disk_ok(now: u64) -> bool { STATE.lock().off_until <= now && DISK_PAGES.load(Relaxed) + CLUSTER_PAGES as u64 <= DISK_MAX_PAGES }
+/// Pages the disk swap area may hold: `DISK_MAX_PAGES` in files on the root volume, more on a swap partition.
+pub static DISK_CAPACITY: AtomicU64 = AtomicU64::new(DISK_MAX_PAGES);
+pub fn disk_ok(now: u64) -> bool { STATE.lock().off_until <= now && DISK_PAGES.load(Relaxed) + CLUSTER_PAGES as u64 <= DISK_CAPACITY.load(Relaxed) }
 pub fn disk_failed(now: u64) { STATE.lock().off_until = now + 3000; }
 pub fn spill_due(now: u64) -> bool { RAM_BYTES.load(Relaxed) > SPILL_AT && disk_ok(now) }
 

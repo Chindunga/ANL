@@ -14,6 +14,9 @@ fn call_text(id: u8, args: &[&str], out: &mut [u8; 1024]) -> usize {
 }
 fn ok(what: &str, good: bool) { Line::new().s("filemap: ").s(what).s(if good { " ok" } else { " BAD" }).say(); }
 fn main() -> i32 {
+    // Started by another filemap to check a shared mapping (the parent sends "share" right after spawning it).
+    let mut mb = [0u8; 16];
+    let kid = matches!(msg_recv_wait(&mut mb, 300), Ok((_, 5)) if &mb[4..9] == b"share");
     let mut r = [0u8; 1024];
     let n = call_text(0x12, &[], &mut r);
     let head = core::str::from_utf8(&r[..n]).unwrap_or("");
@@ -31,6 +34,14 @@ fn main() -> i32 {
     let mut p = 0;
     for part in [dir, "/data.txt"] { for &b in part.as_bytes() { path[p] = b; p += 1; } }
     let path = core::str::from_utf8(&path[..p]).unwrap_or("");
+    if kid {
+        // Read what the parent wrote into its shared mapping, then answer through the same pages.
+        let Ok(m) = mmap_file_shared(path, 4096, true, false) else { return 3 };
+        let saw = (0..6).all(|i| unsafe { m.add(i).read() } == b"SHARED"[i]);
+        if saw { unsafe { core::ptr::copy_nonoverlapping(b"kid was here".as_ptr(), m.add(64), 12); } }
+        let _ = munmap(m, 4096);
+        return if saw { 0 } else { 4 };
+    }
     // Create each level of the container path in turn.
     let mut lvl = [0u8; 200];
     let mut l = 0;
@@ -79,6 +90,34 @@ fn main() -> i32 {
         }
         Err(e) => { Line::new().s("filemap: write-back mapping BAD: ").s(e.text()).say(); }
     }
+    // Shared mapping (ABI 1.5 MAP_SHARED): a second process of the same user sees the same pages.
+    match mmap_file_shared(path, 4096, true, true) {
+        Ok(m) => {
+            let first = (0..6).all(|i| unsafe { m.add(i).read() } == b"MAPPED"[i]);
+            ok("shared mapping starts with the file's contents", first);
+            unsafe { core::ptr::copy_nonoverlapping(b"SHARED".as_ptr(), m, 6); }
+            let code = match spawn("filemap") { Ok(c) => { let _ = msg_send(c, b"share"); wait(c).map(|r| r.1).unwrap_or(-1) } Err(_) => -1 };
+            Line::new().s("filemap: the second process ended with code ").i(code).say();
+            ok("a second process sees the write through its own mapping", code == 0);
+            let reply = (0..12).all(|i| unsafe { m.add(64 + i).read() } == b"kid was here"[i]);
+            ok("its write is seen here without msync", reply);
+            let mut before = [0u8; 1024];
+            let _ = call_text(0x13, &[path], &mut before);
+            ok("the file on disk is unchanged before msync", core::str::from_utf8(&before).unwrap_or("").contains("MAPPED file contents"));
+            ok("msync of the shared mapping", msync(m).is_ok());
+            let mut after = [0u8; 1024];
+            let _ = call_text(0x13, &[path], &mut after);
+            ok("msync wrote the shared pages to the file", core::str::from_utf8(&after).unwrap_or("").contains("SHARED file contents"));
+            ok("unmapped", munmap(m, 4096).is_ok());
+            // The last mapping is gone, so the shared copy is gone too: a new mapping reads the file again.
+            if let Ok(m2) = mmap_file_shared(path, 4096, false, false) {
+                ok("a new shared mapping reads the file again", (0..6).all(|i| unsafe { m2.add(i).read() } == b"SHARED"[i]) && unsafe { m2.add(64).read() } != b'k');
+                let _ = munmap(m2, 4096);
+            }
+        }
+        Err(e) => { Line::new().s("filemap: shared mapping BAD: ").s(e.text()).say(); }
+    }
+    ok("MAP_SHARED needs MAP_FILE", syscall6(SYS_MMAP, 0, 4096, PROT_READ, MAP_SHARED, 0, 0) == Errno::Inval.ret());
     if let Ok(a) = mmap_anon(4096, true, false) { ok("msync of anonymous memory refused", msync(a) == Err(Errno::Inval)); }
     ok("write-back needs write access", syscall6(SYS_MMAP, 0, 4096, PROT_READ, MAP_FILE | MAP_WRITEBACK, path.as_ptr() as u64, path.len() as u64) == Errno::Inval.ret());
     ok("write-back outside the app's folder is refused", mmap_file_writeback("/public/welcome.txt", 4096) == Err(Errno::Perm));

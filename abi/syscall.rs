@@ -122,6 +122,9 @@ pub const MAP_HUGE: u64 = 16;
 pub const MAP_FIXED: u64 = 32;
 /// `mmap` flag (ABI 1.5), with `MAP_FILE` and `PROT_WRITE`: `msync` writes the mapping back to the file.
 pub const MAP_WRITEBACK: u64 = 64;
+/// `mmap` flag (ABI 1.5), with `MAP_FILE`: the pages are the user's one shared copy of the file, so every process of
+/// that user mapping the same path sees the others' writes at once (not cross-user; no page cache with `read`).
+pub const MAP_SHARED: u64 = 128;
 /// Pages in one huge page, and the swap limits: compressed bytes held for all processes.
 pub const HUGE_PAGES: u64 = 512;
 pub const SWAP_MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -153,6 +156,8 @@ pub const STAT_RESCHEDS: u64 = 19;
 /// Pages promised to all processes (mapped, touched or not, plus grown heaps) and the system-wide limit (ABI 1.5).
 pub const STAT_COMMITTED: u64 = 20;
 pub const STAT_COMMIT_LIMIT: u64 = 21;
+/// Pages taken from programs running on other CPUs because a request could not wait for the background step.
+pub const STAT_SYNC_RECLAIMED: u64 = 22;
 /// No new mapping may take the pages promised to all processes past this (four times the user budget).
 pub const COMMIT_LIMIT_PAGES: u64 = 4 * USER_BUDGET_PAGES;
 /// `pageout` flag: also move pages that do not compress (they wait uncompressed for the disk).
@@ -322,7 +327,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_AFFINITY, name: "affinity", args: "pid, cpu", class: Class::Process, who: Who::Any, about: "pin a process to one CPU, or 255 for any; CPU 0 is admin only" },
     Sys { nr: SYS_RLIMIT_CPU, name: "rlimit_cpu", args: "seconds", class: Class::Process, who: Who::Any, about: "stop the caller after that much more CPU time; a limit can only be lowered" },
     Sys { nr: SYS_SET_TLS, name: "set_tls", args: "base", class: Class::Memory, who: Who::Any, about: "set the thread-local base (FS) for the calling thread" },
-    Sys { nr: SYS_MMAP, name: "mmap", args: "addr, len, prot, flags, object, len2", class: Class::Memory, who: Who::Any, about: "map anonymous (demand-zero), shared-memory (MAP_SHM, id; MAP_PRIVATE = copy-on-write) or file (MAP_FILE, path, path length; private copy, read at map time) pages with a guard page each side; MAP_FIXED maps anonymous or shared pages at addr if it is free (ABI 1.5); returns the address (ABI 1.4)" },
+    Sys { nr: SYS_MMAP, name: "mmap", args: "addr, len, prot, flags, object, len2", class: Class::Memory, who: Who::Any, about: "map anonymous (demand-zero), shared-memory (MAP_SHM, id; MAP_PRIVATE = copy-on-write) or file (MAP_FILE, path, path length; private copy read at map time, or with MAP_SHARED the user's one shared copy, ABI 1.5) pages with a guard page each side; MAP_FIXED maps anonymous or shared pages at addr if it is free (ABI 1.5); returns the address (ABI 1.4)" },
     Sys { nr: SYS_MUNMAP, name: "munmap", args: "addr, len", class: Class::Memory, who: Who::Any, about: "unmap pages of mmap regions (a shared region only whole); only while the process has no other threads" },
     Sys { nr: SYS_MPROTECT, name: "mprotect", args: "addr, len, prot", class: Class::Memory, who: Who::Any, about: "change read/write protection of mmap pages; PROT_EXEC makes private anonymous pages executable and read-only, never writable and executable at once, not for apps (ABI 1.5)" },
     Sys { nr: SYS_MSYNC, name: "msync", args: "addr", class: Class::Memory, who: Who::Any, about: "write a file mapping made with MAP_WRITEBACK back to its file, with the caller's write rights; the file keeps its length (ABI 1.5)" },

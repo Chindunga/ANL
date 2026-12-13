@@ -1633,10 +1633,87 @@ def memory_smoke():
     for pat in [r"shmtest: copy-on-write keeps the edit private ok", r"shmtest: a second mapping sees the write ok", r"shmtest: the child's write is visible here ok",
                 r"filemap: a file outside the app's folder is refused ok", r"filemap: own file mapped with its contents ok", r"filemap: the file on disk is unchanged ok",
                 r"filemap: write-back mapping leaves the file alone until msync ok", r"filemap: msync wrote the change to the file ok", r"filemap: msync after unmap refused ok",
-                r"filemap: msync of anonymous memory refused ok", r"filemap: write-back needs write access ok", r"filemap: write-back outside the app's folder is refused ok", r"blockhog: message arrived intact in the pinned buffer ok", r"blockhog: contents identical after waiting ok", r"blocktest: the blocked program ended with code 0 ok", r"memprobe: [1-9]\d* of 3072 pages were taken", r"threadmem: munmap with running threads ok", r"threadmem: mprotect read-only with running threads ok", r"threadmem: pageout with running threads ok", r"threadmem: no increment lost ok", r"spintest: all programs intact ok", r"spintest: pages taken from running programs ok", r"swapdisk: pages written to disk ok", r"swapdisk: contents identical after page-in from disk ok", r"swapdisk: system call into a disk-swapped page ok", r"swapdisk: unmap releases the swap ok", r"oomtest: hogrand: [^\n]*disk writes [1-9]", r"oomtest: hog: reclaimed [1-9]", r"hugetest: whole unmap ok", r"hugetest: frames returned ok", r"swaptest: contents identical after swap-in ok", r"swaptest: unmap releases the swap ok"]:
+                r"filemap: msync of anonymous memory refused ok", r"filemap: write-back needs write access ok", r"filemap: write-back outside the app's folder is refused ok", r"filemap: shared mapping starts with the file's contents ok", r"filemap: a second process sees the write through its own mapping ok", r"filemap: its write is seen here without msync ok", r"filemap: the file on disk is unchanged before msync ok", r"filemap: msync wrote the shared pages to the file ok", r"filemap: a new shared mapping reads the file again ok", r"filemap: MAP_SHARED needs MAP_FILE ok", r"blockhog: message arrived intact in the pinned buffer ok", r"blockhog: contents identical after waiting ok", r"blocktest: the blocked program ended with code 0 ok", r"memprobe: [1-9]\d* of 3072 pages were taken", r"threadmem: munmap with running threads ok", r"threadmem: mprotect read-only with running threads ok", r"threadmem: pageout with running threads ok", r"threadmem: no increment lost ok", r"spintest: all programs intact ok", r"spintest: pages taken from running programs ok", r"swapdisk: pages written to disk ok", r"swapdisk: contents identical after page-in from disk ok", r"swapdisk: system call into a disk-swapped page ok", r"swapdisk: unmap releases the swap ok", r"oomtest: hogrand: [^\n]*disk writes [1-9]", r"oomtest: hog: reclaimed [1-9]", r"hugetest: whole unmap ok", r"hugetest: frames returned ok", r"swaptest: contents identical after swap-in ok", r"swaptest: unmap releases the swap ok"]:
         if not re.search(pat, text):
             failures.append(f"missing {pat!r}")
 
+
+def swap_partition_smoke():
+    """A GPT disk with a Linux swap partition: the kernel claims it and disk swap goes there instead of /var/swap."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"swap partition workflow did not reach {pat!r}")
+        return m
+    disk, swapimg = "target/swappart-root.img", "target/swappart-swap.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    with open(swapimg, "wb") as image:
+        image.truncate(64 * 1024 * 1024)
+    r = subprocess.run(["sfdisk", "--quiet", swapimg], input="label: gpt\nstart=2048, type=0657FD6D-A4AB-43C4-84E5-0933C84B4F4F\n",
+                       text=True, capture_output=True)
+    if r.returncode:
+        raise RuntimeError("sfdisk failed: " + r.stderr)
+    q = Qemu("swap-partition", DISK=disk, SWAPDISK=swapimg)
+    try:
+        require(r"swap: using partition [^\n]*\(\d+ MiB, \d+ slots of 32 pages\)", 0, 120)
+        require(r"frame: [^\n]*locked=true")
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        n = q.mark(); q.run("run swapdisk"); require(r"swapdisk: done", n, 240)
+    finally:
+        q.quit()
+    text = log()
+    for pat in [r"swapdisk: pages written to disk ok", r"swapdisk: contents identical after page-in from disk ok",
+                r"swapdisk: system call into a disk-swapped page ok", r"swapdisk: unmap releases the swap ok"]:
+        if not re.search(pat, text):
+            failures.append(f"missing {pat!r}")
+    if re.search(r"swapdisk: [^\n]*\bBAD\b", text):
+        failures.append("swapdisk reported a failure")
+    raw = open(swapimg, "rb").read()
+    start = 2048 * 512
+    if raw[start:start + 8] != b"AURASWAP":
+        failures.append("swap partition has no AURASWAP header")
+    if not any(raw[start + 8 * 512:start + 8 * 512 + 264 * 512 * 4]):
+        failures.append("nothing was written to the swap partition's slots")
+
+
+def sync_reclaim_smoke():
+    """4 CPUs: a 16 MiB MAP_POPULATE request takes pages synchronously from three programs running flat out."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"sync reclaim workflow did not reach {pat!r}")
+        return m
+    disk = "target/syncreclaim-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    q = Qemu("sync-reclaim", DISK=disk, SMP="4")
+    try:
+        require(r"frame: [^\n]*locked=true")
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        n = q.mark(); q.run("run synctest"); require(r"synctest: done", n, 300)
+    finally:
+        q.quit()
+    text = log()
+    for pat in [r"synctest: the running programs hold their memory ok", r"synctest: the request was granted ok", r"synctest: pages were taken from the running programs ok",
+                r"synctest: nobody was ended ok", r"synctest: the running programs' data is intact ok"]:
+        if not re.search(pat, text):
+            failures.append(f"missing {pat!r}")
+
+
+if os.environ.get("ONLY") == "sync-reclaim":
+    sync_reclaim_smoke()
+    print("FAILURES:", failures) if failures else print("SYNC RECLAIM SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
+if os.environ.get("ONLY") == "swap-partition":
+    swap_partition_smoke()
+    print("FAILURES:", failures) if failures else print("SWAP PARTITION SMOKE PASSED")
+    sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "memory":
     memory_smoke()

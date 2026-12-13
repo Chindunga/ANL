@@ -58,11 +58,53 @@ pub unsafe fn verify(user: *mut u8, l: Layout) -> Damage {
 /// would cost a whole alignment unit each.
 const GUARDED_ALIGN: usize = 16;
 
+// ------------------------------------------------------------------ slab caches
+/// Size classes (whole guarded blocks, header and red zone included). Small blocks come from 4 KiB slab pages of
+/// one class each: no searching, no fragmentation of the general heap, and blocks of different sizes never share
+/// a page. A free slot's first 8 bytes link it to the next free slot; the guarded header after them stays intact,
+/// so a double free is still recognised.
+const CLASSES: [usize; 11] = [48, 64, 80, 96, 128, 160, 192, 256, 320, 384, 512];
+const SLAB_PAGE: usize = 4096;
+struct Slabs { free: [usize; CLASSES.len()], pages: [u32; CLASSES.len()], used: [u32; CLASSES.len()] }
+static SLABS: spin::Mutex<Slabs> = spin::Mutex::new(Slabs { free: [0; CLASSES.len()], pages: [0; CLASSES.len()], used: [0; CLASSES.len()] });
+fn class_of(n: usize) -> Option<usize> { CLASSES.iter().position(|&c| n <= c) }
+
+unsafe fn slab_alloc(k: usize) -> *mut u8 {
+    let mut s = SLABS.lock();
+    if s.free[k] == 0 {
+        // A new page for this class, cut into slots and threaded onto the free list.
+        let page = unsafe { INNER.alloc(Layout::from_size_align(SLAB_PAGE, SLAB_PAGE).unwrap()) };
+        if page.is_null() { return page; }
+        let c = CLASSES[k];
+        let n = SLAB_PAGE / c;
+        for i in (0..n).rev() {
+            let slot = page as usize + i * c;
+            unsafe { *(slot as *mut usize) = s.free[k]; }
+            s.free[k] = slot;
+        }
+        s.pages[k] += 1;
+    }
+    let slot = s.free[k];
+    s.free[k] = unsafe { *(slot as *const usize) };
+    s.used[k] += 1;
+    slot as *mut u8
+}
+unsafe fn slab_free(k: usize, slot: *mut u8) {
+    let mut s = SLABS.lock();
+    unsafe { *(slot as *mut usize) = s.free[k]; }
+    s.free[k] = slot as usize;
+    s.used[k] = s.used[k].saturating_sub(1);
+}
+/// (slab pages, slots in use, size classes).
+pub fn slab_stats() -> (u32, u32, usize) {
+    x86_64::instructions::interrupts::without_interrupts(|| { let s = SLABS.lock(); (s.pages.iter().sum(), s.used.iter().sum(), CLASSES.len()) })
+}
+
 unsafe impl GlobalAlloc for Hardened {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         if l.align() > GUARDED_ALIGN { return unsafe { INNER.alloc(l) }; }
         let Some(il) = inner(l) else { return core::ptr::null_mut() };
-        let base = unsafe { INNER.alloc(il) };
+        let base = match class_of(il.size()) { Some(k) => unsafe { slab_alloc(k) }, None => unsafe { INNER.alloc(il) } };
         if base.is_null() { return base; }
         let user = unsafe { base.add(head(l.align())) };
         unsafe {
@@ -87,7 +129,7 @@ unsafe impl GlobalAlloc for Hardened {
             // A use after free reads the poison pattern instead of stale data (the first POISON_MAX bytes, so
             // freeing large buffers stays cheap).
             core::ptr::write_bytes(user, POISON, l.size().min(POISON_MAX));
-            INNER.dealloc(user.sub(head(l.align())), il);
+            match class_of(il.size()) { Some(k) => slab_free(k, user.sub(head(l.align()))), None => INNER.dealloc(user.sub(head(l.align())), il) }
         }
     }
 }
@@ -120,6 +162,10 @@ pub fn self_test() -> bool {
         ALLOC.dealloc(p, l);
         // The block is free now and its header says so; nothing reuses it before this check.
         let freed = verify(p, l) == Damage::Freed && *p == POISON;
-        clean && overrun && header && freed
+        // Small blocks come from the slab caches: a freed slot is the next one handed out for that size.
+        let q = ALLOC.alloc(l);
+        let reused = q == p;
+        if !q.is_null() { ALLOC.dealloc(q, l); }
+        clean && overrun && header && freed && reused
     }
 }

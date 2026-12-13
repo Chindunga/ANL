@@ -1046,7 +1046,8 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             let req = match nr {
                 sysabi::SYS_MMAP => {
                     let (hint, len, prot, flags, obj, extra) = (f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9);
-                    let known = sysabi::MAP_SHM | sysabi::MAP_FILE | sysabi::MAP_PRIVATE | sysabi::MAP_POPULATE | sysabi::MAP_HUGE | sysabi::MAP_FIXED | sysabi::MAP_WRITEBACK;
+                    let known = sysabi::MAP_SHM | sysabi::MAP_FILE | sysabi::MAP_PRIVATE | sysabi::MAP_POPULATE | sysabi::MAP_HUGE | sysabi::MAP_FIXED | sysabi::MAP_WRITEBACK | sysabi::MAP_SHARED;
+                    if flags & sysabi::MAP_SHARED != 0 && flags & sysabi::MAP_FILE == 0 { f.rax = Errno::Inval.ret(); return rsp; }
                     if flags & sysabi::MAP_WRITEBACK != 0 && (flags & sysabi::MAP_FILE == 0 || prot & sysabi::PROT_WRITE == 0) { f.rax = Errno::Inval.ret(); return rsp; }
                     let fixed = flags & sysabi::MAP_FIXED != 0;
                     if fixed != (hint != 0) || (fixed && flags & (sysabi::MAP_HUGE | sysabi::MAP_FILE) != 0) { f.rax = Errno::Inval.ret(); return rsp; }
@@ -1102,6 +1103,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                 sysabi::STAT_RESCHEDS => smp::RESCHEDS.load(Ordering::Relaxed),
                 sysabi::STAT_COMMITTED => committed(&s),
                 sysabi::STAT_COMMIT_LIMIT => sysabi::COMMIT_LIMIT_PAGES,
+                sysabi::STAT_SYNC_RECLAIMED => SYNC_RECLAIMED.load(Ordering::Relaxed),
                 sysabi::STAT_DISK_WRITES => crate::swap::DISK_WRITES.load(Ordering::Relaxed),
                 sysabi::STAT_HEAP_FREE => { let (u, t) = crate::heap::stats(); (t.saturating_sub(u) / 4096) as u64 }
                 _ => Errno::Inval.ret(),
@@ -1193,6 +1195,8 @@ const HEAP_RESERVE: usize = 16 << 20;
 /// How long a program may wait for a page on disk, in ticks, before it is ended.
 const PAGEIN_TICKS: u64 = 1500;
 /// Background reclaim starts when user memory passes three quarters of the budget.
+/// Pages taken from programs running on other CPUs while a request waited for room (`mem_stat` 22).
+pub static SYNC_RECLAIMED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 const HIGH_WATER: u64 = sysabi::USER_BUDGET_PAGES / 4 * 3;
 
 /// User pages in use: resident pages of live address spaces plus shared objects.
@@ -1220,7 +1224,7 @@ fn oom_victim(s: &Sched) -> Option<usize> {
     best.map(|(i, _)| i)
 }
 #[derive(PartialEq, Eq)]
-enum Room { Ok, SelfKilled, Refused }
+enum Room { Ok, SelfKilled, Refused, Wait }
 /// Makes room for `extra` pages by ending the biggest ordinary-user process, instead of refusing the request.
 /// `me` is the pid asking; if it is the one ended the answer is `SelfKilled`.
 /// Swaps out pages of processes that are ready, sleeping or blocked in a call (not the buffers of the call itself). Spaces running on another CPU are only touched when `deferred`: their pages go to limbo and the caller must run a TLB shootdown and `finish_limbo`.
@@ -1261,10 +1265,28 @@ fn reclaim(s: &mut Sched, want: u64, deferred: bool) -> u64 {
     crate::swap::RECLAIMED.fetch_add(got, Ordering::Relaxed);
     got
 }
-fn make_room(s: &mut Sched, me: u32, extra: u64) -> Room {
+/// Whether a memory request of task `i` may still wait for limbo pages (2 seconds from its first wait).
+fn mem_may_wait(s: &mut Sched, i: usize) -> bool {
+    let now = TICKS.load(Ordering::Relaxed);
+    let Some(t) = s.tasks[i].as_mut() else { return false };
+    if t.nowait == 0 { t.nowait = now.max(1); }
+    now <= t.nowait + 200
+}
+fn make_room(s: &mut Sched, me: u32, extra: u64) -> Room { make_room_wait(s, me, extra, false) }
+/// `make_room`, where the caller can try again shortly (`Room::Wait`): pages just taken from programs running on
+/// other CPUs are still in limbo until the kernel task's next TLB shootdown, so their frames are not free yet.
+fn make_room_wait(s: &mut Sched, me: u32, extra: u64, may_wait: bool) -> Room {
     if over_budget(s, extra) {
         let over = (user_in_use(s) + extra).saturating_sub(sysabi::USER_BUDGET_PAGES);
         reclaim(s, over.max(1) + 32, false);
+    }
+    if over_budget(s, extra) {
+        // Synchronous reclaim from running programs: their pages go to limbo now (the entries are cleared
+        // atomically, the frames are kept until every CPU has flushed), so nobody has to be ended for them.
+        let over = (user_in_use(s) + extra).saturating_sub(sysabi::USER_BUDGET_PAGES);
+        let got = reclaim(s, over.max(1) + 32, true);
+        SYNC_RECLAIMED.fetch_add(got, Ordering::Relaxed);
+        if over_budget(s, extra) && may_wait && (got > 0 || crate::swap::LIMBO.load(Ordering::Relaxed) > 0) { return Room::Wait; }
     }
     for _ in 0..4 {
         if !over_budget(s, extra) { return Room::Ok; }
@@ -1295,8 +1317,19 @@ pub fn demand_fault(f: &x86_64::structures::idt::InterruptStackFrame, addr: u64,
     if !prot && uid != 0 && !exec {
         // A page about to be filled counts against the system budget first.
         if sp.is_guard(addr) { s.tasks[cur].as_mut().unwrap().guard = true; return Resolved::NotMine; }
-        if over_budget(&s, 1) && make_room(&mut s, pid, 1) != Room::Ok { return Resolved::Oom; }
+        if over_budget(&s, 1) {
+            // Wait (by retrying the fault) up to 2 seconds for pages taken from running programs to be freed.
+            let now = TICKS.load(Ordering::Relaxed);
+            let t = s.tasks[cur].as_ref().unwrap();
+            let may_wait = t.nowait == 0 || now <= t.nowait + 200;
+            match make_room_wait(&mut s, pid, 1, may_wait) {
+                Room::Ok => {}
+                Room::Wait => { let t = s.tasks[cur].as_mut().unwrap(); if t.nowait == 0 { t.nowait = now.max(1); } return Resolved::Handled; }
+                _ => return Resolved::Oom,
+            }
+        }
     }
+    let Some(sp) = s.tasks[cur].as_mut().unwrap().sp_mut() else { return Resolved::NotMine };
     match sp.fault_in(addr, write, exec) {
         paging::Fault::Mapped if prot && !write => Resolved::NotMine,
         paging::Fault::Mapped => { s.tasks[cur].as_mut().unwrap().nowait = 0; Resolved::Handled }
@@ -1521,9 +1554,13 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> R
                     let huge = flags & sysabi::MAP_HUGE != 0;
                     let eager = flags & sysabi::MAP_POPULATE != 0 || huge;
                     // Global commit accounting: lazy pages count too, so many untouched mappings cannot promise far more than exists.
-                    let room = if committed(&s) + pages > sysabi::COMMIT_LIMIT_PAGES { Room::Refused } else if eager { make_room(&mut s, pid, pages) } else { Room::Ok };
+                    let may_wait = mem_may_wait(&mut s, i);
+                    let room = if committed(&s) + pages > sysabi::COMMIT_LIMIT_PAGES { Room::Refused } else if eager { make_room_wait(&mut s, pid, pages, may_wait) } else { Room::Ok };
                     let Some(t) = s.tasks[i].as_mut() else { continue };
                     if t.state == State::Dead { continue; }
+                    // Pages were taken from running programs: try again once the kernel task has freed them.
+                    if room == Room::Wait { t.taken = false; continue; }
+                    t.nowait = 0;
                     let ret = if room == Room::Refused { Errno::NoMem.ret() } else if room == Room::SelfKilled { continue } else {
                         let write = prot & 2 != 0;
                         let r = if huge {
@@ -1566,9 +1603,12 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> R
                 }
                 _ => {
                     // mem_grow: refuse only when no process can be ended to make room.
-                    let room = make_room(&mut s, pid, pages);
+                    let may_wait = mem_may_wait(&mut s, i);
+                    let room = make_room_wait(&mut s, pid, pages, may_wait);
                     let Some(t) = s.tasks[i].as_mut() else { continue };
                     if t.state == State::Dead { continue; }
+                    if room == Room::Wait { t.taken = false; continue; }
+                    t.nowait = 0;
                     let base = top + t.heap * 4096;
                     let mut done = 0;
                     if room == Room::Ok {
@@ -1613,10 +1653,33 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> R
                     Ok(b) => {
                         let n = (b.len() as u64).min(len) as usize;
                         let pages = (n as u64).div_ceil(4096);
-                        let room = if committed(&s) + pages > sysabi::COMMIT_LIMIT_PAGES { Room::Refused } else { make_room(&mut s, j.pid, pages) };
+                        let shared = j.req.2 & sysabi::MAP_SHARED != 0;
+                        // A shared copy that exists already costs nothing new.
+                        let fresh = !shared || !crate::shm::file_shared(j.uid, &j.name);
+                        let need = if shared { (b.len() as u64).div_ceil(4096) } else { pages };
+                        let room = if !fresh { Room::Ok } else if committed(&s) + need > sysabi::COMMIT_LIMIT_PAGES { Room::Refused } else { make_room(&mut s, j.pid, need) };
                         let Some(t) = s.tasks[i].as_mut() else { return };
                         if t.state == State::Dead { return; }
-                        if room != Room::Ok { Errno::NoMem.ret() } else {
+                        if room != Room::Ok { Errno::NoMem.ret() } else if shared {
+                            // Plain absolute paths only, so one file has one shared copy per user.
+                            if j.name.contains("//") || j.name.split('/').any(|p| p == ".") || j.name.ends_with('/') { Errno::Inval.ret() } else {
+                                match crate::shm::attach_file(j.uid, &j.name, &b, pages) {
+                                    Err(e) => e.ret(),
+                                    Ok((id, frames)) => {
+                                        let got = frames.len() as u64;
+                                        match t.sp_mut().map(|sp| (sp.mmap_region(got, prot & 2 != 0, paging::Kind::Shm(id), false, false, frames, 0), sp)) {
+                                            Some((Ok(va), sp)) => {
+                                                let size = (b.len() as u64).min(got * 4096);
+                                                if j.req.2 & sysabi::MAP_WRITEBACK != 0 && sp.files.try_reserve(1).is_ok() { sp.files.push((va, size, j.name.clone())); }
+                                                va
+                                            }
+                                            Some((Err(e), _)) => e.ret(),
+                                            None => { crate::shm::detach(id); Errno::Fault.ret() }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
                             match t.sp_mut().map(|sp| (sp.mmap_region(pages, true, paging::Kind::Anon, false, true, Vec::new(), 0), sp)) {
                                 Some((Ok(va), sp)) => {
                                     for (k, byte) in b[..n].iter().enumerate() { if let Some(a) = sp.translate_w(va + k as u64) { unsafe { *(a as *mut u8) = *byte; } } }

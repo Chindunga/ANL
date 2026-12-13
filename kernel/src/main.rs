@@ -130,7 +130,7 @@ macro_rules! svclog {
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 41] = [
+static PROGRAMS: [(&str, &[u8]); 43] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -155,6 +155,8 @@ static PROGRAMS: [(&str, &[u8]); 41] = [
     ("swapdisk", include_bytes!("../../target/signed/swapdisk")),
     ("spinhog", include_bytes!("../../target/signed/spinhog")),
     ("spintest", include_bytes!("../../target/signed/spintest")),
+    ("synchog", include_bytes!("../../target/signed/synchog")),
+    ("synctest", include_bytes!("../../target/signed/synctest")),
     ("threadmem", include_bytes!("../../target/signed/threadmem")),
     ("blockhog", include_bytes!("../../target/signed/blockhog")),
     ("blocktest", include_bytes!("../../target/signed/blocktest")),
@@ -326,7 +328,7 @@ fn start_drivers(s: &mut Sess, shadow: bool) {
 }
 
 /// Kernel services exposed to Aura Shell.
-struct Kernel { phys: u64, cpu: String, display: String, disk: String, hw: hw::Hw, drivers: udrv::Drivers }
+struct Kernel { phys: u64, cpu: String, display: String, disk: String, hw: hw::Hw, drivers: udrv::Drivers, swap: Option<SwapPart> }
 
 impl Host for Kernel {
     fn uptime_ms(&self) -> u64 { arch::idt::TICKS.load(Ordering::Relaxed) * 10 }
@@ -966,14 +968,86 @@ impl vfs::Sectors for Raw {
     fn restart(&mut self) -> bool { self.0.invalidate(); self.0.inner.restart() }
 }
 
+/// A swap partition the kernel claimed at boot. Sector 0 is a header ("AURASWAP"); after 8 sectors come fixed
+/// slots, one sealed cluster each (length and cluster id, then the blob). The contents are meaningless after a
+/// restart: the key lives only in memory.
+struct SwapPart { dev: vfs::Shared<Raw>, start: u64, slots: u32, free: Vec<u32>, at: alloc::collections::BTreeMap<u32, u32> }
+const SWAP_SLOT_SECTORS: u64 = 264;
+impl SwapPart {
+    /// Claims a partition only if it is blank, set up by mkswap, or already an AuroraOS swap partition.
+    fn claim(mut dev: vfs::Shared<Raw>, start: u64, count: u64, src: &str) -> Result<SwapPart, &'static str> {
+        use vfs::Sectors;
+        let mut b = alloc::vec![0u8; 4096];
+        dev.read_sectors(start, &mut b).map_err(|_| "unreadable")?;
+        let ours = &b[0..8] == b"AURASWAP";
+        if !(ours || &b[4086..4096] == b"SWAPSPACE2" || b.iter().all(|&x| x == 0)) { return Err("it holds data (only blank, mkswap or AuroraOS swap partitions are used)"); }
+        let slots = (count.saturating_sub(8) / SWAP_SLOT_SECTORS).min(4096) as u32;
+        if slots == 0 { return Err("too small"); }
+        let mut h = alloc::vec![0u8; 512];
+        h[0..8].copy_from_slice(b"AURASWAP");
+        let note = format!("
+AuroraOS swap on {}: sealed with a key that lives only in memory; nothing here survives a restart.
+", src);
+        let n = note.len().min(400);
+        h[16..16 + n].copy_from_slice(&note.as_bytes()[..n]);
+        dev.write_sectors(start, &h).map_err(|_| "write failed")?;
+        let _ = dev.flush();
+        Ok(SwapPart { dev, start, slots, free: (0..slots).rev().collect(), at: Default::default() })
+    }
+    fn lba(&self, slot: u32) -> u64 { self.start + 8 + slot as u64 * SWAP_SLOT_SECTORS }
+    fn write(&mut self, id: u32, blob: &[u8]) -> Result<(), ()> {
+        use vfs::Sectors;
+        if blob.len() + 8 > (SWAP_SLOT_SECTORS * 512) as usize { return Err(()); }
+        let slot = self.free.pop().ok_or(())?;
+        let mut buf = alloc::vec![0u8; (blob.len() + 8).div_ceil(512) * 512];
+        buf[0..4].copy_from_slice(&(blob.len() as u32).to_le_bytes());
+        buf[4..8].copy_from_slice(&id.to_le_bytes());
+        buf[8..8 + blob.len()].copy_from_slice(blob);
+        let lba = self.lba(slot);
+        if self.dev.write_sectors(lba, &buf).is_err() { self.free.push(slot); return Err(()); }
+        let _ = self.dev.flush();
+        if let Some(old) = self.at.insert(id, slot) { self.free.push(old); }
+        Ok(())
+    }
+    fn read(&mut self, id: u32) -> Result<Vec<u8>, ()> {
+        use vfs::Sectors;
+        let slot = *self.at.get(&id).ok_or(())?;
+        let lba = self.lba(slot);
+        let mut first = alloc::vec![0u8; 512];
+        self.dev.read_sectors(lba, &mut first).map_err(|_| ())?;
+        let len = u32::from_le_bytes(first[0..4].try_into().unwrap()) as usize;
+        if u32::from_le_bytes(first[4..8].try_into().unwrap()) != id || len + 8 > (SWAP_SLOT_SECTORS * 512) as usize { return Err(()); }
+        let mut buf = alloc::vec![0u8; (len + 8).div_ceil(512) * 512];
+        self.dev.read_sectors(lba, &mut buf).map_err(|_| ())?;
+        Ok(buf[8..8 + len].to_vec())
+    }
+    fn delete(&mut self, id: u32) { if let Some(s) = self.at.remove(&id) { self.free.push(s); } }
+}
+
 /// Mounts every readable partition on the other disks under /media. New
 /// disks are admin-only until the admin shares them (`grant`); the boot
 /// partition (an ESP, or any FAT volume holding /EFI/BOOT) is read-only.
-fn mount_others(v: &mut vfs::Vfs<Disk>, others: Vec<(Disk, String)>, drives: &mut Vec<String>, epoch: u64) {
+fn mount_others(v: &mut vfs::Vfs<Disk>, others: Vec<(Disk, String)>, drives: &mut Vec<String>, epoch: u64, swap: &mut Option<SwapPart>) {
     use vfs::Shared;
     for (d, desc) in others {
         let dev = String::from(desc.split_whitespace().next().unwrap_or("disk"));
         let sh = Shared::new(Raw(vfs::Blocks::new(d)));
+        // The first swap partition that holds nothing else becomes the disk swap area.
+        if swap.is_none() {
+            for p in vfs::part::scan(&mut sh.clone()) {
+                if p.kind != "Linux swap" { continue; }
+                let src = format!("{}p{}", dev, p.index);
+                match SwapPart::claim(sh.clone(), p.start, p.count, &src) {
+                    Ok(sp) => {
+                        klog!("[ ok ] swap: using partition {} ({} MiB, {} slots of {} pages), sealed with a per-boot key", src, p.count / 2048, sp.slots, swap::CLUSTER_PAGES);
+                        swap::DISK_CAPACITY.store(sp.slots as u64 * swap::CLUSTER_PAGES as u64, Ordering::Relaxed);
+                        *swap = Some(sp);
+                        break;
+                    }
+                    Err(why) => klog!("[info] swap: partition {} not used: {}", src, why),
+                }
+            }
+        }
         let notes = mount_disk(v, sh, &dev, epoch);
         if !notes.is_empty() {
             for l in drives.iter_mut() { if l.starts_with(&desc) { *l = format!("{}  {}", l, notes.join(", ")); } }
@@ -1139,6 +1213,7 @@ fn efi_main() -> Status {
     klog!("{}", VERSION);
     let heap_ok = heap::self_test();
     klog!("{} Kernel heap: guarded headers, red zones and poisoning on; self-test {}", if heap_ok { "[ ok ]" } else { "[FAIL]" }, if heap_ok { "caught an overrun, a damaged header and a double free" } else { "did not catch the damage" });
+    klog!("[ ok ] Kernel heap: slab caches for blocks up to 512 bytes in {} size classes", heap::slab_stats().2);
     if PERFORMANCE_LIVE { klog!("[info] performance-live: RAM-only diagnostic; storage, network and USB drivers disabled"); }
     let native_probe = if NATIVE_PROBE {
         klog!("[info] native GPU live probe: RAM root, storage controllers disabled");
@@ -1298,7 +1373,7 @@ fn efi_main() -> Status {
 
     // 6. Session + desktop.
     let display = if fb.shadow { format!("{}x{} RAM screen buffer (user-mode display driver)", fb.w, fb.h) } else { format!("{}x{} UEFI GOP", fb.w, fb.h) };
-    let host = Kernel { phys: usable, cpu: hw::cpu_brand(), display, disk, hw, drivers: udrv::Drivers::new() };
+    let host = Kernel { phys: usable, cpu: hw::cpu_brand(), display, disk, hw, drivers: udrv::Drivers::new(), swap: None };
     let user = "alice";
     #[cfg(feature = "test-accounts")]
     let mut session = Session::new(fs, host, user);
@@ -1308,7 +1383,7 @@ fn efi_main() -> Status {
     session.strict_surface = !TEST_SERIAL;
     {
         let mut drives = core::mem::take(&mut session.host.hw.drives);
-        mount_others(&mut session.fs, others, &mut drives, now.epoch());
+        mount_others(&mut session.fs, others, &mut drives, now.epoch(), &mut session.host.swap);
         session.host.hw.drives = drives;
         mount_usb_sticks(&mut session, now.epoch());
         session.mounts_changed();
@@ -1577,6 +1652,14 @@ fn efi_main() -> Status {
         proc::serve_swap(&mut |op| {
             // The swap area: sealed cluster files under /var/swap on the root volume. Files left from an earlier boot are removed first.
             use proc::SwapOp;
+            // A swap partition, when the kernel claimed one, takes the place of the files.
+            if let Some(sp) = session.s.host.swap.as_mut() {
+                return match op {
+                    SwapOp::Write(id, data) => sp.write(id, data).map(|_| Vec::new()),
+                    SwapOp::Read(id) => sp.read(id),
+                    SwapOp::Delete(id) => { sp.delete(id); Ok(Vec::new()) }
+                };
+            }
             static READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
             let fs = &mut session.s.fs;
             let kernel = Cred::KERNEL;

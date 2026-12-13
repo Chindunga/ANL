@@ -143,6 +143,12 @@ pub fn mmap_file(path: &str, len: usize, write: bool) -> Result<*mut u8, Errno> 
 pub fn mmap_file_writeback(path: &str, len: usize) -> Result<*mut u8, Errno> {
     checked(syscall6(sysabi::SYS_MMAP, 0, len as u64, sysabi::PROT_READ | sysabi::PROT_WRITE, sysabi::MAP_FILE | sysabi::MAP_WRITEBACK, path.as_ptr() as u64, path.len() as u64)).map(|a| a as *mut u8)
 }
+/// Maps the user's one shared copy of a file (ABI 1.5 `MAP_SHARED`): other processes of the same user mapping the
+/// path see writes at once. With `writeback`, `msync` writes the shared pages to the file.
+pub fn mmap_file_shared(path: &str, len: usize, write: bool, writeback: bool) -> Result<*mut u8, Errno> {
+    let flags = sysabi::MAP_FILE | sysabi::MAP_SHARED | if writeback { sysabi::MAP_WRITEBACK } else { 0 };
+    checked(syscall6(sysabi::SYS_MMAP, 0, len as u64, sysabi::PROT_READ | if write { sysabi::PROT_WRITE } else { 0 }, flags, path.as_ptr() as u64, path.len() as u64)).map(|a| a as *mut u8)
+}
 /// Writes a `MAP_WRITEBACK` mapping back to its file; returns the bytes written.
 pub fn msync(addr: *mut u8) -> Result<u64, Errno> { checked(syscall(sysabi::SYS_MSYNC, addr as u64, 0)) }
 pub fn munmap(addr: *mut u8, len: usize) -> Result<(), Errno> { checked(syscall(sysabi::SYS_MUNMAP, addr as u64, len as u64)).map(|_| ()) }

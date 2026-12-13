@@ -27,7 +27,11 @@
 - File mappings can be written back (ABI 1.5): `mmap` flag `MAP_WRITEBACK` and call 0x9e `msync`, with the write rules of `put`. A program's own data folders are now made on first use, so the `filemap` test reaches its allowed path for the first time (map, private write, write-back, refusals). Emulation only.
 - Kernel heap hardening: guarded headers (per-boot cookie), red zones and poisoning of freed memory; a double free, a damaged header or an overrun stops the kernel with a report when the block is freed. Page-aligned blocks pass through unguarded. Boot self-test. Emulation only.
 - Global commit accounting: mappings past 192 MiB promised in total (touched or not) are refused; `mem_stat` selectors 20 and 21. Program `lazymap` in the QEMU `memory` test.
-- Open: synchronous reclaim of running processes, a dedicated swap partition, slab caches, KASLR, shared file mappings and a unified page cache.
+- Kernel heap slab caches: blocks up to 512 bytes come from 11 size classes of 4 KiB slab pages, with the guard checks kept. Emulation only.
+- Swap partition: a blank, mkswap or AuroraOS swap partition on another disk is claimed at boot and holds the sealed swap clusters instead of `/var/swap`. New QEMU test `swap-partition`; `run.sh` takes an extra disk as `SWAPDISK`. Emulation only.
+- Synchronous reclaim: a page fault, `MAP_POPULATE` or `mem_grow` that finds too few quiet pages now takes pages from programs running on other CPUs at once, and waits up to 2 seconds for them to be freed before ending anyone. `mem_stat` selector 22. Programs `synctest` and `synchog` in a new 4-CPU QEMU test `sync-reclaim` (`run.sh` takes `SMP`): a 16 MiB request next to three flat-out 12 MiB programs took 1,095 pages from them in 30 ms, with no kills and no data lost. With the step turned off the same request was also granted without a kill, from a program briefly off its CPU, in 220 ms. Emulation only.
+- Shared file mappings (ABI 1.5): `mmap` flag `MAP_SHARED` with `MAP_FILE` maps the user's one shared copy of a file, so a second process mapping the same path sees writes at once; with `MAP_WRITEBACK`, `msync` writes the shared pages to the file. One copy per user and path, freed with its last mapping. The QEMU `memory` test checks it with two `filemap` processes. Emulation only.
+- Open: KASLR, cross-user shared mappings, write-back on unmap and a unified page cache.
 - Emulation only, not physical hardware.
 
 ## 0.11.0 "Prism" (tagged release, 2026-12-01)
