@@ -1,0 +1,57 @@
+//! The only seam between the supervisor and the OS.
+
+use alloc::string::String;
+
+use crate::unit::Unit;
+
+pub type Pid = u64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnError {
+    pub reason: &'static str,
+}
+
+/// Why an endpoint connection was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenyReason {
+    NoSuchEndpoint,
+    /// The requesting process is not a supervised service.
+    UnknownClient,
+    /// The client lacks the `ipc:` capability for this endpoint.
+    NotPermitted,
+    /// The owning service has failed, is blocked, or was stopped.
+    Unavailable,
+    /// Too many connections already queued for this endpoint.
+    Busy,
+}
+
+/// Implemented by the kernel-facing layer (or a host shim for development).
+pub trait Platform {
+    /// Start the unit's process with its granted capabilities.
+    fn spawn(&mut self, unit: &Unit) -> Result<Pid, SpawnError>;
+    /// Request termination of a process.
+    fn kill(&mut self, pid: Pid);
+    /// Monotonic milliseconds.
+    fn now_ms(&self) -> u64;
+    /// Hand `client` a connection to the endpoint served by `owner`.
+    fn connect(&mut self, client: Pid, endpoint: &str, owner: Pid);
+    /// Tell `client` its connection request will not be served.
+    fn refuse(&mut self, client: Pid, endpoint: &str, reason: DenyReason);
+}
+
+/// Inputs to the supervisor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// A supervised process ended (`code` is -1 for death by signal/fault).
+    Exited { pid: Pid, code: i32 },
+    /// A `ready = notify` service reports that it is up.
+    Ready { pid: Pid },
+    /// A supervised process asks init for a connection to an endpoint.
+    Connect { client: Pid, endpoint: String },
+    /// A client touched an endpoint owned by init.
+    Activate { endpoint: String },
+    /// Admin request.
+    Start { name: String },
+    /// Admin request.
+    Stop { name: String },
+}

@@ -1,0 +1,461 @@
+//! Unit model plus a strict, minimal TOML-subset parser.
+//!
+//! Strictness is deliberate: unknown sections/keys are errors, so a typo in a
+//! unit file fails at install time instead of silently changing behaviour.
+
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    System,
+    User,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Long-running service.
+    Simple,
+    /// Runs to completion; dependents wait for a clean exit.
+    Oneshot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ready {
+    /// Considered up as soon as the process is spawned.
+    Spawn,
+    /// Up only after the service sends a readiness notification.
+    Notify,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartPolicy {
+    Never,
+    OnFailure,
+    Always,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backoff {
+    Fixed,
+    Exponential,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Restart {
+    pub policy: RestartPolicy,
+    /// Maximum consecutive restarts before the unit is marked Failed.
+    pub max: u32,
+    pub backoff: Backoff,
+    pub base_ms: u64,
+    /// Uptime after which the failure counter resets.
+    pub stable_ms: u64,
+}
+
+impl Default for Restart {
+    fn default() -> Self {
+        Restart {
+            policy: RestartPolicy::OnFailure,
+            max: 5,
+            backoff: Backoff::Exponential,
+            base_ms: 500,
+            stable_ms: 10_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unit {
+    pub name: String,
+    pub exec: String,
+    pub args: Vec<String>,
+    pub scope: Scope,
+    pub kind: Kind,
+    pub ready: Ready,
+    /// With `ready = notify`: how long to wait before counting a failure.
+    pub ready_timeout_ms: u64,
+    /// Hard dependencies: must exist and be satisfied (or the unit is Blocked).
+    pub requires: Vec<String>,
+    /// Soft dependencies: ordering only, ignored if absent or broken.
+    pub wants: Vec<String>,
+    /// Pure ordering, ignored if absent.
+    pub after: Vec<String>,
+    pub on_demand: bool,
+    /// Endpoints owned by init on behalf of this unit.
+    pub endpoints: Vec<String>,
+    /// Capabilities granted to the service (enforced by the platform layer).
+    pub caps: Vec<String>,
+    pub restart: Restart,
+}
+
+impl Unit {
+    pub fn new(name: &str, exec: &str) -> Self {
+        Unit {
+            name: name.to_string(),
+            exec: exec.to_string(),
+            args: Vec::new(),
+            scope: Scope::System,
+            kind: Kind::Simple,
+            ready: Ready::Spawn,
+            ready_timeout_ms: 5_000,
+            requires: Vec::new(),
+            wants: Vec::new(),
+            after: Vec::new(),
+            on_demand: false,
+            endpoints: Vec::new(),
+            caps: Vec::new(),
+            restart: Restart::default(),
+        }
+    }
+}
+
+pub fn filter_scope(units: Vec<Unit>, scope: Scope) -> Vec<Unit> {
+    units.into_iter().filter(|u| u.scope == scope).collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParseError {
+    Syntax { line: usize, msg: &'static str },
+    UnknownSection { line: usize, name: String },
+    UnknownKey { line: usize, section: String, key: String },
+    BadValue { line: usize, key: String },
+    Missing(&'static str),
+    Invalid(&'static str),
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ParseError::Syntax { line, msg } => write!(f, "line {}: {}", line, msg),
+            ParseError::UnknownSection { line, name } => {
+                write!(f, "line {}: unknown section [{}]", line, name)
+            }
+            ParseError::UnknownKey { line, section, key } => {
+                write!(f, "line {}: unknown key '{}' in [{}]", line, key, section)
+            }
+            ParseError::BadValue { line, key } => write!(f, "line {}: bad value for '{}'", line, key),
+            ParseError::Missing(k) => write!(f, "missing required key {}", k),
+            ParseError::Invalid(m) => write!(f, "invalid unit: {}", m),
+        }
+    }
+}
+
+enum Value {
+    Str(String),
+    Int(u64),
+    Bool(bool),
+    List(Vec<String>),
+}
+
+impl Value {
+    fn into_string(self) -> Option<String> {
+        if let Value::Str(s) = self { Some(s) } else { None }
+    }
+    fn into_u64(self) -> Option<u64> {
+        if let Value::Int(n) = self { Some(n) } else { None }
+    }
+    fn into_bool(self) -> Option<bool> {
+        if let Value::Bool(b) = self { Some(b) } else { None }
+    }
+    fn into_list(self) -> Option<Vec<String>> {
+        if let Value::List(l) = self { Some(l) } else { None }
+    }
+}
+
+fn strip_comment(line: &str) -> &str {
+    let mut in_str = false;
+    let mut escaped = false;
+    for (i, c) in line.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+        } else if c == '"' {
+            in_str = true;
+        } else if c == '#' {
+            return &line[..i];
+        }
+    }
+    line
+}
+
+fn parse_string(s: &str) -> Option<(String, &str)> {
+    let mut chars = s.char_indices();
+    match chars.next() {
+        Some((_, '"')) => {}
+        _ => return None,
+    }
+    let mut out = String::new();
+    let mut escaped = false;
+    for (i, c) in chars {
+        if escaped {
+            match c {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                _ => return None,
+            }
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            return Some((out, &s[i + 1..]));
+        } else {
+            out.push(c);
+        }
+    }
+    None
+}
+
+fn parse_list(mut s: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    loop {
+        s = s.trim_start();
+        if s.is_empty() {
+            return Some(out);
+        }
+        let (item, rest) = parse_string(s)?;
+        out.push(item);
+        s = rest.trim_start();
+        if s.is_empty() {
+            return Some(out);
+        }
+        s = s.strip_prefix(',')?;
+    }
+}
+
+fn parse_value(raw: &str) -> Option<Value> {
+    if raw.starts_with('"') {
+        let (s, rest) = parse_string(raw)?;
+        return if rest.trim().is_empty() { Some(Value::Str(s)) } else { None };
+    }
+    if let Some(inner) = raw.strip_prefix('[') {
+        let inner = inner.strip_suffix(']')?;
+        return parse_list(inner).map(Value::List);
+    }
+    match raw {
+        "true" => return Some(Value::Bool(true)),
+        "false" => return Some(Value::Bool(false)),
+        _ => {}
+    }
+    raw.parse::<u64>().ok().map(Value::Int)
+}
+
+fn valid_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+}
+
+pub fn parse(src: &str) -> Result<Unit, ParseError> {
+    let mut unit = Unit::new("", "");
+    let mut section = String::new();
+    let mut have_name = false;
+    let mut have_exec = false;
+
+    for (i, raw) in src.lines().enumerate() {
+        let line_no = i + 1;
+        let line = strip_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            let name = rest
+                .strip_suffix(']')
+                .ok_or(ParseError::Syntax { line: line_no, msg: "unterminated section header" })?
+                .trim();
+            match name {
+                "service" | "deps" | "activation" | "caps" | "restart" => section = name.to_string(),
+                _ => return Err(ParseError::UnknownSection { line: line_no, name: name.to_string() }),
+            }
+            continue;
+        }
+        let (key, val) = line
+            .split_once('=')
+            .ok_or(ParseError::Syntax { line: line_no, msg: "expected key = value" })?;
+        let key = key.trim();
+        let bad = || ParseError::BadValue { line: line_no, key: key.to_string() };
+        let val = parse_value(val.trim()).ok_or_else(&bad)?;
+
+        match (section.as_str(), key) {
+            ("service", "name") => {
+                let n = val.into_string().ok_or_else(&bad)?;
+                if !valid_name(&n) {
+                    return Err(bad());
+                }
+                unit.name = n;
+                have_name = true;
+            }
+            ("service", "exec") => {
+                unit.exec = val.into_string().ok_or_else(&bad)?;
+                have_exec = true;
+            }
+            ("service", "args") => unit.args = val.into_list().ok_or_else(&bad)?,
+            ("service", "scope") => {
+                unit.scope = match val.into_string().ok_or_else(&bad)?.as_str() {
+                    "system" => Scope::System,
+                    "user" => Scope::User,
+                    _ => return Err(bad()),
+                }
+            }
+            ("service", "kind") => {
+                unit.kind = match val.into_string().ok_or_else(&bad)?.as_str() {
+                    "simple" => Kind::Simple,
+                    "oneshot" => Kind::Oneshot,
+                    _ => return Err(bad()),
+                }
+            }
+            ("service", "ready") => {
+                unit.ready = match val.into_string().ok_or_else(&bad)?.as_str() {
+                    "spawn" => Ready::Spawn,
+                    "notify" => Ready::Notify,
+                    _ => return Err(bad()),
+                }
+            }
+            ("service", "ready_timeout_ms") => {
+                unit.ready_timeout_ms = val.into_u64().ok_or_else(&bad)?
+            }
+            ("deps", "requires") => unit.requires = val.into_list().ok_or_else(&bad)?,
+            ("deps", "wants") => unit.wants = val.into_list().ok_or_else(&bad)?,
+            ("deps", "after") => unit.after = val.into_list().ok_or_else(&bad)?,
+            ("activation", "on_demand") => unit.on_demand = val.into_bool().ok_or_else(&bad)?,
+            ("activation", "endpoints") => unit.endpoints = val.into_list().ok_or_else(&bad)?,
+            ("caps", "grant") => unit.caps = val.into_list().ok_or_else(&bad)?,
+            ("restart", "policy") => {
+                unit.restart.policy = match val.into_string().ok_or_else(&bad)?.as_str() {
+                    "never" => RestartPolicy::Never,
+                    "on-failure" => RestartPolicy::OnFailure,
+                    "always" => RestartPolicy::Always,
+                    _ => return Err(bad()),
+                }
+            }
+            ("restart", "max") => {
+                let n = val.into_u64().ok_or_else(&bad)?;
+                unit.restart.max = u32::try_from(n).map_err(|_| bad())?;
+            }
+            ("restart", "backoff") => {
+                unit.restart.backoff = match val.into_string().ok_or_else(&bad)?.as_str() {
+                    "fixed" => Backoff::Fixed,
+                    "exponential" => Backoff::Exponential,
+                    _ => return Err(bad()),
+                }
+            }
+            ("restart", "base_ms") => unit.restart.base_ms = val.into_u64().ok_or_else(&bad)?,
+            ("restart", "stable_ms") => unit.restart.stable_ms = val.into_u64().ok_or_else(&bad)?,
+            ("", _) => {
+                return Err(ParseError::Syntax { line: line_no, msg: "key outside any section" })
+            }
+            (sec, k) => {
+                return Err(ParseError::UnknownKey {
+                    line: line_no,
+                    section: sec.to_string(),
+                    key: k.to_string(),
+                })
+            }
+        }
+    }
+
+    if !have_name {
+        return Err(ParseError::Missing("service.name"));
+    }
+    if !have_exec {
+        return Err(ParseError::Missing("service.exec"));
+    }
+    if unit.on_demand && unit.endpoints.is_empty() {
+        return Err(ParseError::Missing("activation.endpoints"));
+    }
+    if unit.kind == Kind::Oneshot && unit.ready == Ready::Notify {
+        return Err(ParseError::Invalid("oneshot units cannot use ready = \"notify\""));
+    }
+    Ok(unit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FULL: &str = r##"
+# network daemon
+[service]
+name = "netd"
+exec = "/sys/services/netd"   # trailing comment
+args = ["--mode", "quiet # not a comment"]
+scope = "system"
+
+[deps]
+requires = ["devmgr"]
+after = ["logd",]
+
+[activation]
+on_demand = true
+endpoints = ["net.socket"]
+
+[caps]
+grant = ["ipc:devmgr", "mem:dma:nic0"]
+
+[restart]
+policy = "on-failure"
+max = 5
+backoff = "exp"
+"##;
+
+    #[test]
+    fn rejects_bad_enum_value() {
+        assert!(matches!(parse(FULL), Err(ParseError::BadValue { .. })));
+    }
+
+    #[test]
+    fn parses_full_unit() {
+        let src = FULL.replace("\"exp\"", "\"exponential\"");
+        let u = parse(&src).unwrap();
+        assert_eq!(u.name, "netd");
+        assert_eq!(u.args, ["--mode", "quiet # not a comment"]);
+        assert_eq!(u.requires, ["devmgr"]);
+        assert_eq!(u.after, ["logd"]);
+        assert!(u.on_demand);
+        assert_eq!(u.caps.len(), 2);
+        assert_eq!(u.restart.max, 5);
+        assert_eq!(u.restart.backoff, Backoff::Exponential);
+    }
+
+    #[test]
+    fn unknown_key_is_an_error() {
+        let src = "[service]\nname = \"a\"\nexec = \"/x\"\nexecc = \"/y\"\n";
+        assert!(matches!(parse(src), Err(ParseError::UnknownKey { .. })));
+    }
+
+    #[test]
+    fn unknown_section_is_an_error() {
+        assert!(matches!(parse("[bogus]\n"), Err(ParseError::UnknownSection { .. })));
+    }
+
+    #[test]
+    fn missing_exec_is_an_error() {
+        assert_eq!(parse("[service]\nname = \"a\"\n"), Err(ParseError::Missing("service.exec")));
+    }
+
+    #[test]
+    fn on_demand_needs_endpoints() {
+        let src = "[service]\nname=\"a\"\nexec=\"/x\"\n[activation]\non_demand=true\n";
+        assert_eq!(parse(src), Err(ParseError::Missing("activation.endpoints")));
+    }
+
+    #[test]
+    fn parses_ready_mode_and_rejects_oneshot_notify() {
+        let ok = "[service]\nname=\"a\"\nexec=\"/x\"\nready=\"notify\"\nready_timeout_ms=250\n";
+        let u = parse(ok).unwrap();
+        assert_eq!((u.ready, u.ready_timeout_ms), (Ready::Notify, 250));
+        let bad = format!("{}kind=\"oneshot\"\n", ok);
+        assert!(matches!(parse(&bad), Err(ParseError::Invalid(_))));
+    }
+
+    #[test]
+    fn rejects_bad_names() {
+        assert!(parse("[service]\nname = \"a b\"\nexec = \"/x\"\n").is_err());
+    }
+}

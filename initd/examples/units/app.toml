@@ -1,0 +1,7 @@
+[service]
+name = "app"
+exec = "/bin/sleep"
+args = ["3600"]
+
+[deps]
+requires = ["db"]

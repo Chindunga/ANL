@@ -1,0 +1,9 @@
+[service]
+name = "printd"
+exec = "/bin/sh"
+args = ["-c", "sleep 0.3; touch \"$INITD_NOTIFY\"; exec sleep 0.5"]
+ready = "notify"
+
+[activation]
+on_demand = true
+endpoints = ["print.socket"]

@@ -1,0 +1,5 @@
+[service]
+name = "devmgr"
+exec = "/bin/sleep"
+args = ["0.3"]
+kind = "oneshot"

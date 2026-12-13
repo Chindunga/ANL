@@ -1,0 +1,10 @@
+[service]
+name = "hung"
+exec = "/bin/sleep"
+args = ["3600"]
+ready = "notify"
+ready_timeout_ms = 300
+
+[restart]
+max = 1
+base_ms = 100

@@ -1,0 +1,4 @@
+[service]
+name = "logd"
+exec = "/bin/sleep"
+args = ["3600"]

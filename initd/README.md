@@ -1,0 +1,48 @@
+# initd — unified init + service manager core
+
+`no_std` + `alloc` Rust library meant to run as PID 1 on a custom OS, plus a
+host runner (`hostinit`) for developing and testing on Linux.
+
+## Layers
+| Module | Role |
+|---|---|
+| `unit` | Unit model + strict TOML-subset parser (unknown keys are errors) |
+| `graph` | Validation (missing hard deps, duplicates, cycles) and parallel boot waves |
+| `policy` | Restart/backoff math (pure functions) |
+| `registry` | Endpoint ownership, capability authorization, connection queue |
+| `kernel` | Draft kernel ABI (`Kernel` trait) + `KernelPlatform` adapter + `step()` main loop |
+| `supervisor` | Event-driven state machine; no threads, no clock of its own |
+| `platform` | The only OS seam: `spawn`, `kill`, `now_ms` + `Event` inputs |
+
+## Design rules
+- Tiny core: init supervises and wires; logging, networking, login, timers are ordinary services.
+- `requires` = hard, `wants` = soft, `after` = ordering only. Oneshots gate dependents until a clean exit.
+- A crash never cascades: dependents keep running while a dependency is in backoff. Only an exhausted restart budget (`failed`) stops and `blocks` dependents, and they recover automatically when it comes back.
+- On-demand units sit `idle` until a client touches an endpoint init owns.
+- Readiness: `ready = "notify"` units stay `starting` until they send `Event::Ready`; dependents wait. Missing `ready_timeout_ms`, or exiting first (even with code 0), counts as a failure under the normal restart policy.
+- Endpoints: init owns every endpoint name (duplicates rejected at load). A client needs `ipc:<endpoint>` or `ipc:<owner-unit>` in its `caps`. Requests are authorized first, then queued (max 64 per endpoint) while the owner is idle/starting/restarting, granted when it runs, and refused only if the owner is failed/blocked/stopped. A dead client's queued requests are dropped.
+- Deterministic: sorted tie-breaking, validated graph, stable-uptime resets the failure counter.
+
+## Try it
+    cargo test
+    cargo run --release --bin hostinit -- examples/units --run-secs 5
+    # stdin: status | start NAME | stop NAME | activate ENDPOINT | connect CLIENT ENDPOINT
+    # notify services signal readiness by creating the file in $INITD_NOTIFY
+
+## Kernel interface (draft)
+`Kernel` is what init needs from the microkernel: `process_create(spec)`, `process_kill`,
+`channel_pair`, `handle_install(pid, name, handle)`, `handle_close`, `reply_error`,
+`recv`, `wait(timeout)`, `now_ms`. `KernelPlatform` turns these into the supervisor's
+`Platform`, and `step()` is init's whole main loop:
+
+    loop { initd::kernel::step(&mut sup, &mut plat); }
+
+- Kernel stamps sender pids on `Ready`/`Connect`, so they cannot be forged.
+- A connection = a channel pair, one end installed in the client and one in the owner, under the endpoint name.
+- `mem:`, `irq:`, `io:` caps go to the kernel in `ProcessSpec.caps`; `ipc:` caps stay init policy.
+- `wait` sleeps until a message or the next restart/readiness deadline (`Supervisor::next_wakeup`).
+
+## Not built yet
+1. Implement `Kernel` for the real kernel (and decide how init gets its initial handles and the boot-time unit files, e.g. from a ramdisk).
+2. Per-user manager (`scope = "user"`) instance.
+3. Shutdown/reboot ordering (reverse graph) and the logging service hookup.

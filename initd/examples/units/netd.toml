@@ -1,0 +1,11 @@
+[service]
+name = "netd"
+exec = "/bin/sleep"
+args = ["3600"]
+
+[deps]
+requires = ["devmgr"]
+after = ["logd"]
+
+[caps]
+grant = ["ipc:devmgr", "mem:dma:nic0"]
