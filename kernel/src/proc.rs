@@ -93,6 +93,8 @@ struct Task {
     /// Fifth and sixth setup arguments, tick of the first page fault that found no free frame, and whether the last fault hit a guard page.
     req2: (u64, u64), nowait: u64, guard: bool, pagein: u64, pwait: (u64, u64, u64),
     heap: u64, mbox: [[u8; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [u8; sysabi::MSG_DEPTH], mhead: u8, mcount: u8,
+    /// Wants an `exit <pid>` message when a child ends (`WNOTIFY`); its parent has been told it ended.
+    notify_exit: bool, exit_told: bool,
 }
 
 struct Sched {
@@ -138,7 +140,8 @@ fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
         kstack: None, space: None, out: [0; OUT], head: 0, tail: 0, ticks: 0, started: TICKS.load(Ordering::Relaxed), code: 0,
         fault: (0, 0, 0), on: NONE, pin: NONE, last: NONE, idle: false, req: (0, 0, 0, 0), taken: false, died: 0, declared: 0,
         parent: 0, group: pid, share: 0, prio: 1, wait: 0, cpu_limit: 0, tls: 0, svc: 0, hbase: 0, req2: (0, 0), nowait: 0, guard: false, pagein: 0, pwait: (0, 0, 0),
-        heap: 0, mbox: [[0; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [0; sysabi::MSG_DEPTH], mhead: 0, mcount: 0 }
+        heap: 0, mbox: [[0; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [0; sysabi::MSG_DEPTH], mhead: 0, mcount: 0,
+        notify_exit: false, exit_told: false }
 }
 
 /// Registers the running kernel as task 0 (pid 0), pinned to CPU 0.
@@ -546,20 +549,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             if dst.state == State::Dead { f.rax = Errno::Srch.ret(); return rsp; }
             // A process may message its own user's processes; the admin may message anyone.
             if uid != 0 && dst.uid != uid { f.rax = Errno::Perm.ret(); return rsp; }
-            if dst.mcount as usize >= sysabi::MSG_DEPTH { f.rax = Errno::Again.ret(); return rsp; }
-            let slot = (dst.mhead as usize + dst.mcount as usize) % sysabi::MSG_DEPTH;
-            dst.mbox[slot][..4].copy_from_slice(&from.to_le_bytes());
-            dst.mbox[slot][4..4 + len as usize].copy_from_slice(&buf[..len as usize]);
-            dst.mlen[slot] = len as u8;
-            dst.mcount += 1;
-            // A receiver blocked in msg_recv gets the message now.
-            if let State::MsgWait(_) = dst.state {
-                let (p, c) = (dst.req.0, dst.req.1);
-                let r = pop_message(dst, p, c);
-                unsafe { (*(dst.rsp as *mut Frame)).rax = r; }
-                if r == Errno::MsgSize.ret() { /* stays queued; the receiver's buffer was too small */ }
-                dst.state = State::Ready;
-            }
+            if !queue_message(dst, from, &buf[..len as usize]) { f.rax = Errno::Again.ret(); return rsp; }
             f.rax = 0;
             rsp
         }
@@ -614,6 +604,19 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             if pid == me { return switch(&mut s, cpu, rsp); }
             rsp
         }
+        sysabi::SYS_SVC_REPORT => {
+            let t = s.tasks[cur].as_ref().unwrap();
+            if !is_init(t.pid) || t.share != 0 { f.rax = Errno::Perm.ret(); return rsp; }
+            if f.rsi as usize > sysabi::SVC_REPORT_MAX { f.rax = Errno::TooBig.ret(); return rsp; }
+            let Some(sp) = t.sp() else { f.rax = Errno::Fault.ret(); return rsp; };
+            if f.rsi != 0 && !sp.user_buffer(f.rdi, f.rsi, false) { f.rax = Errno::Fault.ret(); return rsp; }
+            // The scheduler lock is held, so this spin lock is only ever taken in this order.
+            let mut r = SVC_REPORT.lock();
+            for i in 0..f.rsi as usize { r.0[i] = unsafe { *(sp.translate(f.rdi + i as u64).unwrap() as *const u8) }; }
+            r.1 = f.rsi as usize;
+            f.rax = 0;
+            rsp
+        }
         sysabi::SYS_MEM_SHRINK => {
             let t = s.tasks[cur].as_mut().unwrap();
             if t.pid == 0 || t.idle || t.share != 0 || crate::udrv::granted(t.pid) { f.rax = Errno::Perm.ret(); return rsp; }
@@ -641,6 +644,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
         sysabi::SYS_WAIT => {
             let (me, ok, bad) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid), f.rsi != 0 && !t.sp().is_some_and(|sp| sp.user_buffer(f.rsi, 8, true))) };
             if !ok { f.rax = Errno::Perm.ret(); return rsp; }
+            if f.rdx & sysabi::WNOTIFY != 0 { s.tasks[cur].as_mut().unwrap().notify_exit = true; f.rax = 0; return rsp; }
             if bad { f.rax = Errno::Fault.ret(); return rsp; }
             match collect_child(&mut s, me, f.rdi as u32, f.rsi) {
                 Some(r) => { f.rax = r; rsp }
@@ -824,6 +828,46 @@ fn end_group(s: &mut Sched, group: u32, code: i64) {
         if t.group == group && t.share != 0 && t.state != State::Dead { t.state = State::Dead; t.code = code; t.died = now; }
     }
 }
+
+/// Queues a message (sender `from`, 0 for the kernel) and wakes a receiver blocked in `msg_recv`. False if the queue is full.
+fn queue_message(dst: &mut Task, from: u32, data: &[u8]) -> bool {
+    if dst.mcount as usize >= sysabi::MSG_DEPTH { return false; }
+    let n = data.len().min(sysabi::MSG_MAX);
+    let slot = (dst.mhead as usize + dst.mcount as usize) % sysabi::MSG_DEPTH;
+    dst.mbox[slot][..4].copy_from_slice(&from.to_le_bytes());
+    dst.mbox[slot][4..4 + n].copy_from_slice(&data[..n]);
+    dst.mlen[slot] = n as u8;
+    dst.mcount += 1;
+    // A receiver blocked in msg_recv gets the message now.
+    if let State::MsgWait(_) = dst.state {
+        let (p, c) = (dst.req.0, dst.req.1);
+        let r = pop_message(dst, p, c);
+        unsafe { (*(dst.rsp as *mut Frame)).rax = r; }
+        if r == Errno::MsgSize.ret() { /* stays queued; the receiver's buffer was too small */ }
+        dst.state = State::Ready;
+    }
+    true
+}
+
+/// A message from the kernel (sender pid 0, which no process can forge). False if `to` is gone or its queue is full.
+pub fn kernel_send(to: u32, data: &[u8]) -> bool {
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        match s.tasks.iter_mut().flatten().find(|t| t.pid == to && t.pid != 0 && !t.idle && t.state != State::Dead) {
+            Some(t) => queue_message(t, 0, data),
+            None => false,
+        }
+    })
+}
+
+/// Unit table the service manager last published with `svc_report`.
+static SVC_REPORT: spin::Mutex<([u8; sysabi::SVC_REPORT_MAX], usize)> = spin::Mutex::new(([0; sysabi::SVC_REPORT_MAX], 0));
+pub fn service_report() -> String {
+    // With interrupts off, so a syscall on this CPU cannot spin on a lock the kernel holds.
+    let (buf, n) = without_interrupts(|| { let r = SVC_REPORT.lock(); (r.0, r.1) });
+    String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+pub fn clear_service_report() { without_interrupts(|| SVC_REPORT.lock().1 = 0); }
 
 /// Copies the oldest queued message into the task's buffer; returns its length or a negative errno.
 fn pop_message(t: &mut Task, ptr: u64, cap: u64) -> u64 {
@@ -1567,6 +1611,19 @@ pub fn collect() -> Vec<(u32, u32, String)> {
         // Parents still alive (their zombie children wait to be collected) and processes that still own threads.
         let alive: Vec<u32> = s.tasks.iter().flatten().filter(|t| t.state != State::Dead && !t.idle).map(|t| t.pid).collect();
         let holders: Vec<u32> = s.tasks.iter().flatten().filter(|t| t.share != 0).map(|t| t.group).collect();
+        // Parents that asked (WNOTIFY) hear about each child that ended, once.
+        let mut notices: Vec<(u32, u32)> = Vec::new();
+        for t in s.tasks.iter_mut().flatten() {
+            if t.state == State::Dead && !t.exit_told && !t.idle && t.share == 0 {
+                t.exit_told = true;
+                if t.parent != 0 && t.parent != u32::MAX { notices.push((t.parent, t.pid)); }
+            }
+        }
+        for (parent, child) in notices {
+            if let Some(p) = s.tasks.iter_mut().flatten().find(|p| p.pid == parent && p.notify_exit && p.state != State::Dead && !p.idle) {
+                let _ = queue_message(p, 0, format!("exit {}", child).as_bytes());
+            }
+        }
         for i in 1..MAX {
             let Some(t) = s.tasks[i].as_mut() else { continue };
             if t.idle { continue; }
@@ -1686,6 +1743,19 @@ fn end_checked(pid: u32, uid: u32, admin: bool, shell: Option<u32>) -> Result<St
         let msg = format!("ended pid {} ({})", pid, text(&t.name));
         if own { end_group(&mut s, g, -9); }
         Ok(msg)
+    })
+}
+
+/// Ends the service manager (for a reload); only the kernel can do this.
+pub fn end_init() -> bool {
+    let pid = init_pid();
+    if pid == 0 { return false; }
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        let Some(t) = s.tasks.iter_mut().flatten().find(|t| t.pid == pid && t.state != State::Dead) else { return false };
+        t.state = State::Dead; t.code = -9; t.died = TICKS.load(Ordering::Relaxed);
+        end_group(&mut s, pid, -9);
+        true
     })
 }
 

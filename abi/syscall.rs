@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 4;
+pub const ABI_MINOR: u32 = 5;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +66,10 @@ pub const SYS_SHM_UNLINK: u64 = 0x95;
 pub const SYS_MEM_STAT: u64 = 0x96;
 /// Compresses the caller's own idle anonymous pages into the in-memory swap; they come back on the next touch.
 pub const SYS_PAGEOUT: u64 = 0x97;
+/// The service manager publishes its unit table (ABI 1.5); only initd may call it.
+pub const SYS_SVC_REPORT: u64 = 0x98;
+/// Largest unit table `svc_report` keeps, in bytes.
+pub const SVC_REPORT_MAX: usize = 2048;
 /// Protection bits for `mmap` and `mprotect`. There is no execute bit: programs run only from signed images.
 pub const PROT_READ: u64 = 1;
 pub const PROT_WRITE: u64 = 2;
@@ -116,6 +120,8 @@ pub const USER_BUDGET_PAGES: u64 = 12288;
 pub const EXIT_OOM: i64 = -23;
 /// `wait` flag: return `Again` at once instead of blocking.
 pub const WNOHANG: u64 = 1;
+/// `wait` flag (ABI 1.5): from now on the kernel sends the caller a message from pid 0, `exit <pid>`, when one of its children ends. Returns 0 at once.
+pub const WNOTIFY: u64 = 2;
 /// `futex` operations.
 pub const FUTEX_WAIT: u64 = 0;
 pub const FUTEX_WAKE: u64 = 1;
@@ -241,7 +247,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_KILL, name: "kill", args: "pid", class: Class::Process, who: Who::Any, about: "end a process of the same user (admin: any user process); drivers and the kernel are protected" },
     Sys { nr: SYS_MEM_SHRINK, name: "mem_shrink", args: "pages", class: Class::Memory, who: Who::Any, about: "release the newest anonymous pages (ABI 1.2)" },
     Sys { nr: SYS_SPAWN, name: "spawn", args: "name, len", class: Class::Process, who: Who::Any, about: "start a signed system program as a child of the caller (same user, at most 8 children); returns its pid" },
-    Sys { nr: SYS_WAIT, name: "wait", args: "pid, status, flags", class: Class::Process, who: Who::Any, about: "collect a finished child (pid 0 = any); 64-bit exit code written to status; WNOHANG avoids blocking" },
+    Sys { nr: SYS_WAIT, name: "wait", args: "pid, status, flags", class: Class::Process, who: Who::Any, about: "collect a finished child (pid 0 = any); 64-bit exit code written to status; WNOHANG avoids blocking; WNOTIFY asks for an `exit <pid>` message from pid 0 whenever a child ends (ABI 1.5)" },
     Sys { nr: SYS_THREAD, name: "thread", args: "entry, stack_top, arg", class: Class::Process, who: Who::Any, about: "start a thread in the caller's address space (at most 8); returns its id" },
     Sys { nr: SYS_FUTEX, name: "futex", args: "addr, op, value, timeout_ms", class: Class::Process, who: Who::Any, about: "0 wait while *addr == value, 1 wake up to value waiters; threads of one process only" },
     Sys { nr: SYS_SETPRIO, name: "setprio", args: "pid, class", class: Class::Process, who: Who::Any, about: "0 low, 1 normal, 2 high (admin only); returns the previous class" },
@@ -255,6 +261,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_SHM_UNLINK, name: "shm_unlink", args: "name, len", class: Class::Memory, who: Who::Any, about: "remove a shared object's name; its pages are freed when the last mapping goes" },
     Sys { nr: SYS_MEM_STAT, name: "mem_stat", args: "which", class: Class::Memory, who: Who::Any, about: "0 user pages in use, 1 system budget, 2 caller mapped pages, 3 caller regions, 4 out-of-memory kills, 5 demand faults, 6 shared pages, 7 free kernel heap in pages, 8 caller pages in swap, 9 swap bytes, 10 swap-ins, 11 caller huge pages, 12 pages reclaimed under pressure, 13 pages on disk, 14 disk reads, 15 disk writes, 16 TLB shootdowns" },
     Sys { nr: SYS_PAGEOUT, name: "pageout", args: "addr, len, flags", class: Class::Memory, who: Who::Any, about: "compress idle anonymous pages of the caller into the in-memory swap, returns pages moved" },
+    Sys { nr: SYS_SVC_REPORT, name: "svc_report", args: "ptr, len", class: Class::Service, who: Who::Any, about: "service manager only: publish the unit table that `services` shows (at most 2048 bytes, ABI 1.5)" },
     Sys { nr: SYS_DEV, name: "dev", args: "buf, cap", class: Class::Driver, who: Who::Driver, about: "granted device ids and BARs" },
     Sys { nr: SYS_CFG, name: "cfg", args: "offset, value", class: Class::Driver, who: Who::Driver, about: "PCI config register" },
     Sys { nr: SYS_MAP, name: "map", args: "bar", class: Class::Driver, who: Who::Driver, about: "map a memory BAR" },

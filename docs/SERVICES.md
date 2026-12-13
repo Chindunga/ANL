@@ -50,7 +50,8 @@ services it starts. The boot log shows:
 |---|---|---|
 | start a process | `spawn(name)`: a signed program from `/bin`, as a child | `exec` is a program name (`"echod"` or `"/bin/echod"`). No arguments: units with `args` are refused at load |
 | at most 8 children | `MAX_CHILDREN` | a ninth start fails and counts as a failed start under the restart policy |
-| learn about exits | `wait(0, WNOHANG)` | exits are polled, at most every 100 ms |
+| learn about exits | `wait` flag `WNOTIFY` (ABI 1.5): the kernel sends `exit <pid>` from pid 0 when a child ends; `wait(0, WNOHANG)` collects it | no polling; a 1 s safety wake-up in case a notice was dropped (full queue) |
+| publish state | `svc_report` (0x98, ABI 1.5, initd only): the unit table, at most 2048 bytes | `services` shows it |
 | messages with a trusted sender | `msg_send`/`msg_recv`; the kernel stamps the sender pid | a service cannot report `ready` or ask for a connection as another process |
 | hardware capabilities (`mem:`, `irq:`, `io:`) | none at spawn | refused at load; user-mode drivers stay with the kernel's driver host (`kernel/src/udrv.rs`), which already restarts them |
 | channels for endpoints | none | a grant is an introduction (below) |
@@ -84,8 +85,33 @@ so the capability decides whom init introduces; the owner enforces it by
 serving only announced clients, as `echod` does.
 
 Processes init does not supervise may send `status`, `start <unit>`,
-`stop <unit>` and `activate <endpoint>`. A service that sends one is refused
-and logged.
+`stop <unit>`, `restart <unit>` and `activate <endpoint>`. A service that
+sends one is refused and logged. Only the kernel (pid 0) may send `shutdown`
+and `exit <pid>`.
+
+## Control, logs and shutdown
+
+As the admin, in the terminal:
+
+| Command | What happens |
+|---|---|
+| `services` | initd, its processes, and initd's own unit table with health |
+| `services stop <unit>` | the kernel passes `stop <unit>` to initd (from pid 0); the unit ends and stays `stopped` |
+| `services start <unit>` | a stopped, failed, done or blocked unit is started again (an on-demand unit goes back to `idle`) |
+| `services restart <unit>` | stop, then start once the old process is gone |
+| `services reload` | the kernel ends initd and its services and starts initd again; this does not count against the restart limit |
+
+Other users get "only the admin can control services".
+
+Every line from initd and its services, and the kernel's own initd lines,
+also goes to `/var/log/services.log` with the local time. Beyond 64 KiB the
+file moves to `services.log.1`.
+
+`power off` and `restart` first send initd `shutdown`. initd marks every
+unit without a process stopped, then stops running units whose dependents
+have all stopped (dependents first, following `requires`, `wants` and
+`after`), and exits when nothing is left. The kernel waits up to 5 s for that,
+writes the log, syncs the disks, and then turns the machine off or restarts it.
 
 ## The units
 
@@ -106,14 +132,15 @@ disk yet). Every image starts `setup`, `echod` and `echoc`; test images
 ## Tests
 
     cargo test -p initd                           # supervisor and Aurora adapter (fake kernel)
-    ONLY=services python3 scripts/qemu-test.py    # pid 1 at boot, all units, run/end refused, `services`
+    ONLY=services python3 scripts/qemu-test.py    # pid 1 at boot, all units, run/end refused, `services`,
+                                                  # stop/start, reload (new pid), the log file, orderly power off
 
 ## Not done
 
 - The kernel still starts the drivers, the shell and the desktop itself; initd
-  supervises system services only. The restart of a dead initd is not covered
-  by a test, because nothing can end it on a normal image.
-- Unit files from disk (`/etc/aura/units`), a control tool for `status`,
-  `start` and `stop`, a per-user manager, shutdown ordering, and log files.
-- Exit notices as messages instead of polling; capability grants at spawn.
+  supervises system services only.
+- `services reload` exercises the kernel's restart of initd; an unexpected
+  crash of initd takes the same path but has no test of its own.
+- Unit files from disk (`/etc/aura/units`), a per-user manager, capability
+  grants at spawn.
 - Emulation only, not physical hardware.

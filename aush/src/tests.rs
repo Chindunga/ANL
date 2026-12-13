@@ -451,6 +451,12 @@ fn bundles_scopes_and_upgrade_rules() {
     s.exec("revoke demo network");
     assert_eq!(s.app_grants(1000, "demo"), apppkg::Perms::FILES_READ);
     assert!(text(&s.exec("services")).contains("shell      running"));
+    // Controlling initd needs the admin and a known verb; this host has no service manager.
+    assert!(text(&s.exec("services stop echod")).contains("only the admin"));
+    assert!(text(&s.exec("services halt echod")).contains("use: services"));
+    s.exec("become admin 0000");
+    assert!(text(&s.exec("services reload")).contains("no service manager"));
+    s.exec("become alice 1111");
     // Upgrades: older refused; a narrower manifest drops stale grants; new permissions start denied.
     s.exec("become admin 0000");
     put(&mut s, "/tmp/old.aap", &package("0.9.0", "files.read"));

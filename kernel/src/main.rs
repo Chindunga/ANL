@@ -85,6 +85,27 @@ static INIT_GAVE_UP: AtomicBool = AtomicBool::new(false);
 /// The service manager is restarted (with its services) at most this often, then left stopped.
 const INIT_RESTART_LIMIT: usize = 3;
 const INIT_RESTART_WINDOW_MS: u64 = 60_000;
+/// Set by `services reload`: the next end of initd is expected, not a failure.
+static INIT_RELOAD: AtomicBool = AtomicBool::new(false);
+/// Power off (1) or restart (2) waiting for initd to stop its units, and since when (ticks).
+static SHUTDOWN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+static SHUTDOWN_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// How long power off waits for the services to stop.
+const SHUTDOWN_GRACE_MS: u64 = 5_000;
+/// Lines for /var/log/services.log, written by the main loop.
+static SVC_LOG: spin::Mutex<Vec<String>> = spin::Mutex::new(Vec::new());
+const SVC_LOG_PATH: &str = "/var/log/services.log";
+/// The log is moved to services.log.1 beyond this size.
+const SVC_LOG_MAX: u64 = 64 * 1024;
+
+/// A service manager line: kernel log, and the services log file.
+macro_rules! svclog {
+    ($($t:tt)*) => {{
+        let line = alloc::format!($($t)*);
+        klog!("{}", line);
+        SVC_LOG.lock().push(line);
+    }};
+}
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
 static PROGRAMS: [(&str, &[u8]); 33] = [
@@ -298,10 +319,8 @@ impl Host for Kernel {
     }
     fn boot_log(&self) -> Vec<String> { LOG.lock().clone() }
     fn reboot(&mut self) {
-        serial::write_line("[ ok ] restart requested");
-        if let Some(a) = &self.hw.acpi { a.reset(); }
-        unsafe { x86_64::instructions::port::Port::<u8>::new(0x64).write(0xFE) };
-        loop { x86_64::instructions::hlt(); }
+        if begin_shutdown(2) { return; }
+        self.reboot_now();
     }
     fn trace(&mut self, line: &str) { if TEST_SERIAL { serial::write_line(line); } }
     fn usb4(&mut self, caller: &Cred, args: &[&str]) -> Vec<String> { self.hw.usb4(caller, args) }
@@ -361,15 +380,38 @@ impl Host for Kernel {
         for (pid, name) in proc::of_uid(proc::SERVICE_UID).into_iter().filter(|(p, _)| *p != ipid) {
             v.push(format!("    {:<13} running  pid {}, started by initd", name, pid));
         }
+        let table = proc::service_report();
+        if !table.is_empty() {
+            v.push(format!("{}  Units (as initd reports them)", aurora_gfx::provider::style::DIM));
+            v.extend(table.lines().map(|l| format!("    {}", l)));
+        }
         v.push(format!("  display         running  {}", self.display));
         v.push(format!("  app permissions running  {} app call(s) denied since boot", APP_DENIALS.load(Ordering::Relaxed)));
         v.extend(self.drivers.report());
         v
     }
+    fn service_control(&mut self, verb: &str, unit: &str) -> Result<String, String> {
+        let pid = proc::init_pid();
+        if pid == 0 || !proc::alive(pid) { return Err(String::from("initd is not running")); }
+        if SHUTDOWN.load(Ordering::Relaxed) != 0 { return Err(String::from("the system is shutting down")); }
+        if verb == "reload" {
+            INIT_RELOAD.store(true, Ordering::Relaxed);
+            proc::end_init();
+            svclog!("[ ok ] initd: reload requested by the admin; initd (pid {}) and its services stop, then start again", pid);
+            return Ok(format!("reloading initd (pid {}) and every service", pid));
+        }
+        if unit.is_empty() || unit.len() > 32 || !unit.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            return Err(String::from("unit names are letters, digits, - and _"));
+        }
+        // From pid 0, which initd accepts as an administrator.
+        if !proc::kernel_send(pid, format!("{} {}", verb, unit).as_bytes()) { return Err(String::from("initd is busy; try again")); }
+        svclog!("[ ok ] initd: admin asked to {} {}", verb, unit);
+        Ok(format!("asked initd to {} {}; see `services`", verb, unit))
+    }
     fn end(&mut self, pid: u32, uid: u32, admin: bool) -> Result<String, String> { proc::end(pid, uid, admin) }
     fn power_off(&mut self) {
-        serial::write_line("[ ok ] power off requested (ACPI S5)");
-        if let Some(a) = &self.hw.acpi { a.power_off(); }
+        if begin_shutdown(1) { return; }
+        self.power_off_now();
     }
     fn sleep(&mut self, secs: u64) -> Result<String, String> {
         let ok = self.hw.acpi.as_ref().map_or(false, |a| a.slp_typ_s3.is_some() && a.facs != 0);
@@ -533,16 +575,62 @@ impl Provider for Console {
     }
 }
 
+impl Kernel {
+    fn power_off_now(&mut self) {
+        serial::write_line("[ ok ] power off requested (ACPI S5)");
+        if let Some(a) = &self.hw.acpi { a.power_off(); }
+    }
+    fn reboot_now(&mut self) -> ! {
+        serial::write_line("[ ok ] restart requested");
+        if let Some(a) = &self.hw.acpi { a.reset(); }
+        unsafe { x86_64::instructions::port::Port::<u8>::new(0x64).write(0xFE) };
+        loop { x86_64::instructions::hlt(); }
+    }
+}
+
+/// Asks initd to stop its units before power off (1) or restart (2). False if there is nothing to wait for.
+fn begin_shutdown(kind: u8) -> bool {
+    let pid = proc::init_pid();
+    if pid == 0 || !proc::alive(pid) { return false; }
+    if SHUTDOWN.compare_exchange(0, kind, Ordering::SeqCst, Ordering::SeqCst).is_err() { return true; }
+    SHUTDOWN_AT.store(arch::idt::TICKS.load(Ordering::Relaxed), Ordering::SeqCst);
+    if !proc::kernel_send(pid, b"shutdown") { svclog!("[warn] initd: could not deliver shutdown; waiting {} ms", SHUTDOWN_GRACE_MS); }
+    svclog!("[ ok ] {}: asking initd (pid {}) to stop every service first", if kind == 1 { "power off" } else { "restart" }, pid);
+    true
+}
+
+/// Appends queued service lines to /var/log/services.log, moving a full log to services.log.1.
+fn flush_service_log(s: &mut Sess) {
+    let fs = &mut s.fs;
+    let lines = core::mem::take(&mut *SVC_LOG.lock());
+    if lines.is_empty() { return; }
+    let k = &Cred::KERNEL;
+    let at = rtc::read().with_offset(TZ_OFFSET_MIN).iso();
+    let mut text = String::new();
+    for l in &lines { text.push_str(&at); text.push(' '); text.push_str(l); text.push('\n'); }
+    match fs.stat(k, SVC_LOG_PATH) {
+        Ok(st) if st.size > SVC_LOG_MAX => {
+            let old = format!("{}.1", SVC_LOG_PATH);
+            if fs.stat(k, &old).is_ok() { let _ = fs.remove(k, &old); }
+            let _ = fs.rename(k, SVC_LOG_PATH, &old);
+            let _ = fs.provision_file(SVC_LOG_PATH, 0, aurafs::Sphere::System, aurafs::NodeKind::File, text.as_bytes());
+        }
+        Ok(_) => { let _ = fs.write_file(k, SVC_LOG_PATH, text.as_bytes(), true); }
+        Err(_) => { let _ = fs.provision_file(SVC_LOG_PATH, 0, aurafs::Sphere::System, aurafs::NodeKind::File, text.as_bytes()); }
+    }
+    let _ = fs.sync();
+}
+
 /// Starts initd, the service manager, under the system account. At boot it is the first process (pid 1).
 fn start_init() -> Option<u32> {
     let Some((_, img)) = PROGRAMS.iter().find(|(n, _)| *n == "initd") else { klog!("[fail] initd: not in /bin"); return None };
     match verified("initd", img).and_then(|elf| proc::spawn("initd", elf, proc::SERVICE_UID, "system")) {
         Ok(pid) => {
             proc::set_init(pid);
-            klog!("[ ok ] initd: service manager started as pid {} (user system, uid {})", pid, proc::SERVICE_UID);
+            svclog!("[ ok ] initd: service manager started as pid {} (user system, uid {})", pid, proc::SERVICE_UID);
             Some(pid)
         }
-        Err(e) => { klog!("[fail] initd: {}", e); None }
+        Err(e) => { svclog!("[fail] initd: {}", e); None }
     }
 }
 
@@ -1368,16 +1456,39 @@ fn efi_main() -> Status {
         }
         // Service manager: if it ends, its services go with it and it starts again (with a limit).
         let ipid = proc::init_pid();
+        let shutting = SHUTDOWN.load(Ordering::SeqCst);
         if init_on && ipid != 0 && !proc::alive(ipid) {
             proc::set_init(0);
+            proc::clear_service_report();
             let n = proc::end_uid(proc::SERVICE_UID);
-            klog!("[fail] initd (pid {}) ended; ended its {} service process(es)", ipid, n);
             let now_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
-            if init_restarts.allow(now_ms) {
-                INIT_RESTARTS.fetch_add(1, Ordering::Relaxed);
+            if shutting != 0 {
+                svclog!("[ ok ] initd (pid {}) stopped every service and exited", ipid);
+            } else if INIT_RELOAD.swap(false, Ordering::Relaxed) {
+                svclog!("[ ok ] initd (pid {}) stopped for reload; ended its {} service process(es)", ipid, n);
+                INIT_GAVE_UP.store(false, Ordering::Relaxed);
                 start_init();
-            } else if !INIT_GAVE_UP.swap(true, Ordering::Relaxed) {
-                klog!("[fail] initd: restart limit reached ({} in {} s), services left stopped", INIT_RESTART_LIMIT, INIT_RESTART_WINDOW_MS / 1000);
+            } else {
+                svclog!("[fail] initd (pid {}) ended; ended its {} service process(es)", ipid, n);
+                if init_restarts.allow(now_ms) {
+                    INIT_RESTARTS.fetch_add(1, Ordering::Relaxed);
+                    start_init();
+                } else if !INIT_GAVE_UP.swap(true, Ordering::Relaxed) {
+                    svclog!("[fail] initd: restart limit reached ({} in {} s), services left stopped", INIT_RESTART_LIMIT, INIT_RESTART_WINDOW_MS / 1000);
+                }
+            }
+        }
+        // Power off or restart once initd has stopped its units (or the grace time is over).
+        if shutting != 0 {
+            let waited = (arch::idt::TICKS.load(Ordering::Relaxed) - SHUTDOWN_AT.load(Ordering::SeqCst)) * 10;
+            let pid = proc::init_pid();
+            if pid == 0 || !proc::alive(pid) || waited >= SHUTDOWN_GRACE_MS {
+                if waited >= SHUTDOWN_GRACE_MS && pid != 0 { svclog!("[warn] initd did not stop within {} ms; going ahead", SHUTDOWN_GRACE_MS); }
+                // initd's last lines, then the log file, then the disks.
+                for (_, uid, l) in proc::collect() { if uid == proc::SERVICE_UID { svclog!("{}", l.chars().filter(|c| *c as u32 >= 0x20).collect::<String>()); } }
+                flush_service_log(&mut session.s);
+                let _ = session.s.fs.sync_all();
+                if shutting == 1 { session.s.host.power_off_now(); } else { session.s.host.reboot_now(); }
             }
         }
         if desktop.locked.is_none() && !session.queue.is_empty() && proc::waiting_input(session.shell) {
@@ -1444,7 +1555,8 @@ fn efi_main() -> Status {
             for (pid, uid, l) in &out {
                 let c: String = l.chars().filter(|c| *c as u32 >= 0x20).collect();
                 // Drivers and system services write to the kernel log, not to whoever is at the screen.
-                if session.s.host.drivers.is_driver(*pid) || *uid == proc::SERVICE_UID { klog!("{}", c); continue; }
+                if session.s.host.drivers.is_driver(*pid) { klog!("{}", c); continue; }
+                if *uid == proc::SERVICE_UID { svclog!("{}", c); continue; }
                 if TEST_SERIAL { serial::write_line(&format!("{}: {}", if *pid == session.shell { "out" } else { "proc" }, c)); }
             }
             let c = session.s.cred();
@@ -1454,6 +1566,7 @@ fn efi_main() -> Status {
             let r = desktop.print(&lines);
             bump(r, &mut redraw);
         }
+        flush_service_log(&mut session.s);
         for l in desktop.trace.drain(..) { if TEST_SERIAL { serial::write_line(&l); } }
         match redraw {
             Redraw::None => {}

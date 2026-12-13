@@ -46,6 +46,10 @@ pub fn spawn(name: &str) -> Result<u32, Errno> { checked(syscall4(sysabi::SYS_SP
 pub fn wait(pid: u32) -> Result<(u32, i64), Errno> { wait_flags(pid, 0) }
 /// Like [`wait`] but returns `Err(Again)` when no child has finished yet.
 pub fn try_wait(pid: u32) -> Result<(u32, i64), Errno> { wait_flags(pid, sysabi::WNOHANG) }
+/// From now on the kernel sends `exit <pid>` (from pid 0) when a child ends (ABI 1.5).
+pub fn notify_exits() -> Result<(), Errno> { checked(syscall4(sysabi::SYS_WAIT, 0, 0, sysabi::WNOTIFY, 0)).map(|_| ()) }
+/// Service manager only: publish the unit table that `services` shows (ABI 1.5).
+pub fn svc_report(table: &[u8]) -> Result<(), Errno> { checked(syscall(sysabi::SYS_SVC_REPORT, table.as_ptr() as u64, table.len() as u64)).map(|_| ()) }
 fn wait_flags(pid: u32, flags: u64) -> Result<(u32, i64), Errno> {
     let mut code = 0i64;
     let r = checked(syscall4(sysabi::SYS_WAIT, pid as u64, &mut code as *mut i64 as u64, flags, 0))?;

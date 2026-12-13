@@ -160,7 +160,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: SAY,     name: "say",     args: "<text>",          about: "print text",                              alias: "echo" },
     CallDef { id: SEAL,    name: "seal",    args: "<path>",          about: "make private (owner only)",               alias: "" },
     CallDef { id: SEEK,    name: "seek",    args: "<query>",         about: "universal search: your files + public",   alias: "find" },
-    CallDef { id: SERVICES, name: "services", args: "", about: "system services and their state", alias: "" },
+    CallDef { id: SERVICES, name: "services", args: "[start|stop|restart <unit> | reload]", about: "system services and their state; admin: control initd's units", alias: "" },
     CallDef { id: SHARE,   name: "share",   args: "<path>",          about: "make public (everyone may read)",         alias: "" },
     CallDef { id: SHUT,    name: "shut",    args: "<app>",           about: "close an app window",                     alias: "xkill" },
     CallDef { id: SUM,     name: "sum",     args: "<file>",          about: "SHA-256 digest of a file",                alias: "sha256sum" },

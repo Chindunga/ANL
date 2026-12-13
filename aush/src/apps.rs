@@ -279,6 +279,21 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         r.lines.extend(self.host.services());
     }
 
+    /// `services` lists; `services start|stop|restart <unit>` and `services reload` (admin) control initd.
+    pub fn services_call(&mut self, name: &str, a: &[&str], r: &mut Run) {
+        let (verb, unit) = match a {
+            [] => return self.services_report(r),
+            ["reload"] => ("reload", ""),
+            [v @ ("start" | "stop" | "restart"), u] => (*v, *u),
+            _ => { r.lines.push(err(name, "use: services [start|stop|restart <unit> | reload]")); return; }
+        };
+        if !self.me.admin { r.lines.push(err(name, "only the admin can control services")); return; }
+        match self.host.service_control(verb, unit) {
+            Ok(m) => r.lines.push(format!("{}{}", style::OK, m)),
+            Err(e) => r.lines.push(err(name, e)),
+        }
+    }
+
     // ---------------------------------------------------------------- catalogs and `pkg`
 
     /// Verified packages in every catalog: system catalogs and `/media/*/Packages`.

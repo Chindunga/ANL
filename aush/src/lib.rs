@@ -53,6 +53,8 @@ pub trait Host {
     fn tasks(&self) -> Vec<String> { Vec::new() }
     /// Supervised system services and their state, for `services`.
     fn services(&self) -> Vec<String> { Vec::new() }
+    /// Admin control of the service manager: `start`, `stop` or `restart` a unit, or `reload` initd itself.
+    fn service_control(&mut self, _verb: &str, _unit: &str) -> Result<String, String> { Err(String::from("no service manager on this host")) }
     /// Ends `pid` if `uid` owns it (or `admin`).
     fn end(&mut self, _pid: u32, _uid: u32, _admin: bool) -> Result<String, String> { Err(String::from("no such process")) }
     /// Ed25519 public key that signs the programs in /bin (build key).
@@ -950,7 +952,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             PERMIT | REVOKE => self.app_permit(id, name, a, r),
             UNINSTALL => self.app_uninstall(name, a, r),
             APPS_ => self.app_list(r),
-            SERVICES => self.services_report(r),
+            SERVICES => self.services_call(name, a, r),
             RUN => {
                 if !self.need(a, 1, name, r) { return; }
                 let out = &mut r.lines;

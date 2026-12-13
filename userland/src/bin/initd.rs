@@ -52,6 +52,7 @@ impl Sys for Aurora {
         Some((from as Pid, n))
     }
     fn log(&mut self, line: &str) { say_all(line.as_bytes()); say("\n"); }
+    fn report(&mut self, table: &str) { let _ = svc_report(table.as_bytes()); }
 }
 
 fn main() -> i32 {
@@ -70,7 +71,11 @@ fn main() -> i32 {
             return 2;
         }
     };
+    // Exits arrive as messages, so init sleeps in msg_recv instead of polling.
+    if notify_exits().is_err() { say("initd: no exit notices from this kernel; polling\n"); }
     Line::new().s("initd[").u(pid()).s("]: supervising as uid ").u(uid()).say();
     init.boot();
-    loop { init.step(); }
+    while !init.finished() { init.step(); }
+    say("initd: every unit stopped; exiting\n");
+    0
 }

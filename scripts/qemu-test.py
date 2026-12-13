@@ -1468,12 +1468,15 @@ def services_smoke():
     """initd as pid 1: started by the kernel before drivers and sign-in; dependency order, readiness, on-demand activation,
     endpoint grants and refusals, restart budget and blocking; it cannot be started twice or ended."""
     def require(pat, after=0, t=60):
-        if not wait_for(pat, after, t):
+        m = wait_for(pat, after, t)
+        if not m:
             raise RuntimeError(f"services workflow did not reach {pat!r}")
+        return m
     disk = "target/services-root.img"
     with open(disk, "wb") as image:
         image.truncate(32 * 1024 * 1024)
     q = Qemu("services", DISK=disk)
+    powered_off = False
     try:
         require(r"\[ ok \] initd: service manager started as pid 1 \(user system, uid 901\)")
         for pat in [r"initd\[1\]: supervising as uid 901", r"initd: 6 units, start order: ", r"setup: running \(pid \d+\) -> done",
@@ -1497,9 +1500,35 @@ def services_smoke():
         require(r"echod\s+running\s+pid \d+, started by initd", n)
         if re.search(r"out: [^\n]*(echod\[|initd:)", log()):
             raise RuntimeError("service output reached the user's terminal")
+        if re.search(r"no exit notices", log()):
+            raise RuntimeError("initd fell back to polling for exits")
+        # Admin control: stop and start a unit, see initd's own table, reload initd.
+        q.run("become admin 0000", r"admin"); time.sleep(1.5)  # keys typed during the session change are lost
+        n = q.mark(); q.run("services stop echod", r"asked initd to stop echod")
+        require(r"echod: running \(pid \d+\) -> stopping", n); require(r"echod: stopping -> stopped", n)
+        n = q.mark(); q.run("services start echod", r"asked initd to start echod")
+        require(r"echod: stopped -> idle", n)
+        n = q.mark(); q.run("services", r"Units \(as initd reports them\)")
+        require(r"out:\s+echod\s+idle", n); require(r"out:\s+health degraded: flaky, nosy, waiter", n)
+        n = q.mark(); q.run("services reload", r"reloading initd \(pid 1\) and every service")
+        require(r"initd \(pid 1\) stopped for reload", n)
+        new = require(r"initd: service manager started as pid (\d+)", n).group(1)
+        if new == "1":
+            raise RuntimeError("reloaded initd reused pid 1")
+        require(r"initd\[" + new + r"\]: supervising as uid 901", n); require(r"echoc\[\d+\]: reply \"echo: hello\"", n)
+        n = q.mark(); q.run("services", r"initd\s+running\s+pid " + new + r", 0 restart")
+        n = q.mark(); q.run("read /var/log/services.log", r"stopped for reload")
+        require(r"out: \d{4}-\d\d-\d\d \d\d:\d\d \[ ok \] initd: service manager started as pid 1 ", n)
         time.sleep(0.5); q.shot("services")
+        # Orderly power off: initd stops its units, dependents first, then the machine turns off.
+        n = q.mark(); q.run("power off", r"asking initd \(pid " + new + r"\) to stop every service first")
+        for pat in [r"initd: shutdown requested", r"initd: shutdown: stopping echod", r"initd: every unit stopped; exiting",
+                    r"initd \(pid " + new + r"\) stopped every service and exited", r"power off requested \(ACPI S5\)"]:
+            require(pat, n)
+        q.p.wait(60); powered_off = True
+        import shutil; shutil.copy(SER, "target/serial-services.log")
     finally:
-        q.quit()
+        if not powered_off: q.quit()
 
 
 def memory_smoke():

@@ -75,3 +75,11 @@ Driver call `nic` (0x88, ABI 1.4, unreleased): a network driver registers a 132 
 TLB shootdown (ABI 1.4, unreleased): `mem_stat` selector 16 counts shootdowns. The background reclaim unmaps pages of processes running on other CPUs atomically, keeps the frames, sends interrupt 0xFD to the other CPUs and waits for every acknowledgement outside the scheduler lock, then compresses and frees the frames. A touch of such a page in between waits and retries.
 
 Reclaim and blocked calls: a program blocked in message receive, child wait, console read or service call can lose pages to reclaim. The kernel pins the pages of buffers it still has to fill or read for the blocked call (taken from the saved request of every thread of the process) and skips processes with a memory-setup or driver request in flight.
+
+## ABI 1.5 additions (unreleased)
+
+Call 0x98 `svc_report(ptr, len)`: only the service manager (initd, the kernel's pid 1 at boot) may call it; it stores up to 2048 bytes of unit table that the `services` call shows. Anyone else gets `Perm`, more than 2048 bytes `TooBig`.
+
+`wait` flag 2 (`WNOTIFY`): `wait(0, 0, WNOTIFY)` returns 0 at once and from then on the kernel queues a message from pid 0, `exit <pid>`, whenever one of the caller's children ends (once per child; dropped if the queue is full). The child is still collected with `wait`. Pid 0 cannot be forged as a sender, so a process can trust such a notice.
+
+Service manager: the kernel starts initd at boot under the system account (uid 901) as the first process; `kill`, `end` and the Task Manager refuse pid 1, `spawn("initd")` and `run initd` are refused, and the out-of-memory policy never picks it. See [Services](SERVICES.md).

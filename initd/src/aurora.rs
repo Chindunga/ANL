@@ -22,8 +22,14 @@
 //!
 //! Messages a supervised service may send to init (its parent):
 //! `ready`, `connect <endpoint>`. Messages from processes init does not
-//! supervise (an administrator's tool): `status`, `start <unit>`,
-//! `stop <unit>`, `activate <endpoint>`. A service cannot control init.
+//! supervise (an administrator's tool, or the kernel for the `services`
+//! call): `status`, `start <unit>`, `stop <unit>`, `restart <unit>`,
+//! `activate <endpoint>`. A service cannot control init. Only the kernel
+//! (pid 0) may send `shutdown` (stop every unit, dependents first, then exit)
+//! and `exit <pid>` (a child ended; asked for with `wait` flag `WNOTIFY`).
+//!
+//! After every change init publishes its unit table to the kernel
+//! ([`Sys::report`], the `svc_report` call), which `services` shows.
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -41,8 +47,9 @@ pub const MSG_MAX: usize = 120;
 pub const ENDPOINT_MAX: usize = 64;
 /// Longest program name accepted in `exec`.
 pub const PROGRAM_MAX: usize = 32;
-/// Longest sleep in `msg_recv` before init checks for exited children.
-pub const POLL_MS: u64 = 100;
+/// Longest sleep in `msg_recv`. Exits arrive as kernel messages, so this is
+/// only a safety net in case a notice was dropped (full queue).
+pub const POLL_MS: u64 = 1000;
 
 /// The `/bin` program a unit runs: `"name"` or `"/bin/name"`.
 pub fn program(exec: &str) -> Option<&str> {
@@ -87,12 +94,21 @@ pub enum Request<'a> {
     Start(&'a str),
     Stop(&'a str),
     Activate(&'a str),
+    Restart(&'a str),
+    /// Kernel only: stop everything and exit.
+    Shutdown,
+    /// Kernel only: a child ended (the pid is informative; init reaps any).
+    ChildExit,
 }
 
 impl Request<'_> {
     /// Requests only a process outside init's supervision may make.
     pub fn is_admin(&self) -> bool {
         !matches!(self, Request::Ready | Request::Connect(_))
+    }
+    /// Requests only the kernel (pid 0) may make.
+    pub fn is_kernel(&self) -> bool {
+        matches!(self, Request::Shutdown | Request::ChildExit)
     }
 }
 
@@ -110,6 +126,9 @@ pub fn decode(msg: &[u8]) -> Option<Request<'_>> {
         "start" if named(arg) => Some(Request::Start(arg)),
         "stop" if named(arg) => Some(Request::Stop(arg)),
         "activate" if named(arg) => Some(Request::Activate(arg)),
+        "restart" if named(arg) => Some(Request::Restart(arg)),
+        "shutdown" if arg.is_empty() => Some(Request::Shutdown),
+        "exit" if arg.parse::<u32>().is_ok() => Some(Request::ChildExit),
         _ => None,
     }
 }
@@ -165,7 +184,12 @@ pub trait Sys {
     fn recv(&mut self, buf: &mut [u8], timeout_ms: u64) -> Option<(Pid, usize)>;
     /// One line for init's log (the console on Aurora).
     fn log(&mut self, line: &str);
+    /// Publish the unit table (at most [`REPORT_MAX`] bytes) for `services`.
+    fn report(&mut self, _table: &str) {}
 }
+
+/// Largest unit table the kernel keeps (`sysabi::SVC_REPORT_MAX`).
+pub const REPORT_MAX: usize = 2048;
 
 /// [`Platform`] over Aurora system calls.
 pub struct AuroraPlatform<S: Sys> {
@@ -202,6 +226,11 @@ impl<S: Sys> Platform for AuroraPlatform<S> {
     }
 }
 
+/// A unit with a process (starting, running or being stopped).
+fn live(s: State) -> bool {
+    matches!(s, State::Starting { .. } | State::Running { .. } | State::Stopping { .. })
+}
+
 /// Converts an Aurora exit code (64-bit, negative for faults and kills).
 pub fn exit_code(code: i64) -> i32 {
     code.clamp(i32::MIN as i64, i32::MAX as i64) as i32
@@ -212,6 +241,10 @@ pub struct Init<S: Sys> {
     pub sup: Supervisor,
     pub plat: AuroraPlatform<S>,
     seen: Vec<State>,
+    /// Units to start again once their `restart` stop has finished.
+    restarts: Vec<String>,
+    /// Shutting down: no unit starts again; init exits when all have stopped.
+    stopping: bool,
 }
 
 impl<S: Sys> Init<S> {
@@ -223,7 +256,7 @@ impl<S: Sys> Init<S> {
         }
         let sup = Supervisor::new(units).map_err(|e| alloc::vec![format!("units: {:?}", e)])?;
         let seen = sup.states();
-        Ok(Init { sup, plat: AuroraPlatform { sys }, seen })
+        Ok(Init { sup, plat: AuroraPlatform { sys }, seen, restarts: Vec::new(), stopping: false })
     }
 
     /// Starts everything the dependencies allow.
@@ -239,6 +272,8 @@ impl<S: Sys> Init<S> {
         self.plat.sys.log(&line);
         self.sup.boot(&mut self.plat);
         self.journal();
+        let table = self.table();
+        self.plat.sys.report(&table);
     }
 
     /// Is `pid` a process init started and still tracks?
@@ -258,7 +293,29 @@ impl<S: Sys> Init<S> {
             self.plat.sys.log(&line);
             return;
         }
+        if req.is_kernel() && from != 0 {
+            let line = format!("initd: refused {:?} from pid {} (only the kernel may ask)", req, from);
+            self.plat.sys.log(&line);
+            return;
+        }
+        if self.stopping && !matches!(req, Request::Status | Request::ChildExit) {
+            return;
+        }
         let ev = match req {
+            // Exits are collected at the top of the next step.
+            Request::ChildExit => return,
+            Request::Shutdown => {
+                self.begin_shutdown();
+                return;
+            }
+            Request::Restart(n) => {
+                if self.sup.graph().index_of(n).is_none() {
+                    return;
+                }
+                self.restarts.retain(|r| r != n);
+                self.restarts.push(n.to_string());
+                Event::Stop { name: n.to_string() }
+            }
             Request::Ready => Event::Ready { pid: from },
             Request::Connect(e) => Event::Connect { client: from, endpoint: e.to_string() },
             Request::Start(n) => Event::Start { name: n.to_string() },
@@ -276,14 +333,72 @@ impl<S: Sys> Init<S> {
         self.journal();
     }
 
+    /// Shutdown has finished: every unit is stopped (the caller should exit).
+    pub fn finished(&self) -> bool {
+        self.stopping && self.sup.states().iter().all(|s| !live(*s))
+    }
+
+    fn begin_shutdown(&mut self) {
+        self.stopping = true;
+        self.restarts.clear();
+        self.plat.sys.log("initd: shutdown requested: stopping units, dependents first");
+        // Units without a process are simply marked stopped, so nothing starts again.
+        for i in 0..self.sup.len() {
+            let st = self.sup.states()[i];
+            if !live(st) && !matches!(st, State::Stopped | State::Done | State::Failed) {
+                let name = self.sup.name(i).to_string();
+                self.sup.handle(Event::Stop { name }, &mut self.plat);
+            }
+        }
+        self.stop_leaves();
+        self.journal();
+    }
+
+    /// Stops every running unit that no running unit depends on (reverse dependency order).
+    fn stop_leaves(&mut self) {
+        let states = self.sup.states();
+        let g = self.sup.graph();
+        let n = self.sup.len();
+        let leaves: Vec<String> = (0..n)
+            .filter(|&i| matches!(states[i], State::Running { .. } | State::Starting { .. }))
+            .filter(|&i| {
+                !(0..n).any(|j| {
+                    j != i
+                        && live(states[j])
+                        && (g.requires(j).contains(&i) || g.wants(j).contains(&i) || g.after(j).contains(&i))
+                })
+            })
+            .map(|i| self.sup.name(i).to_string())
+            .collect();
+        for name in leaves {
+            let line = format!("initd: shutdown: stopping {}", name);
+            self.plat.sys.log(&line);
+            self.sup.handle(Event::Stop { name }, &mut self.plat);
+        }
+    }
+
     /// Collects exits, fires due restarts and deadlines, then waits for one
     /// message or until the next deadline (at most [`POLL_MS`]).
     pub fn step(&mut self) {
         while let Some((pid, code)) = self.plat.sys.reap() {
             self.sup.handle(Event::Exited { pid, code: exit_code(code) }, &mut self.plat);
         }
-        self.sup.tick(&mut self.plat);
+        if self.stopping {
+            self.stop_leaves();
+        } else {
+            // A `restart` starts the unit again once its old process is gone.
+            let ready: Vec<String> =
+                self.restarts.iter().filter(|n| self.sup.state_of(n) == Some(State::Stopped)).cloned().collect();
+            for name in ready {
+                self.restarts.retain(|r| *r != name);
+                self.sup.handle(Event::Start { name }, &mut self.plat);
+            }
+            self.sup.tick(&mut self.plat);
+        }
         self.journal();
+        if self.finished() {
+            return;
+        }
         let now = self.plat.sys.now_ms();
         let timeout = self.sup.next_wakeup().map_or(POLL_MS, |t| t.saturating_sub(now).min(POLL_MS));
         let mut buf = [0u8; MSG_MAX];
@@ -309,6 +424,7 @@ impl<S: Sys> Init<S> {
 
     /// Logs every unit whose state changed since the last call (the service log).
     fn journal(&mut self) {
+        let mut changed = false;
         let now = self.sup.states();
         let at = self.plat.sys.now_ms();
         for i in 0..now.len() {
@@ -323,9 +439,38 @@ impl<S: Sys> Init<S> {
             if !same {
                 let line = format!("initd: [{} ms] {}: {} -> {}", at, self.sup.name(i), old, new);
                 self.plat.sys.log(&line);
+                changed = true;
             }
         }
         self.seen = now;
+        if changed {
+            let table = self.table();
+            self.plat.sys.report(&table);
+        }
+    }
+
+    /// The unit table for `services`: one line per unit, then health, cut to [`REPORT_MAX`].
+    pub fn table(&self) -> String {
+        let mut t = String::new();
+        for i in 0..self.sup.len() {
+            let n = self.sup.name(i);
+            let st = self.sup.state_of(n).map(|s| s.to_string()).unwrap_or_default();
+            let line = format!("{:<12} {}\n", n, st);
+            if t.len() + line.len() > REPORT_MAX - 64 {
+                t.push_str("...\n");
+                break;
+            }
+            t.push_str(&line);
+        }
+        t.push_str(&match self.sup.health() {
+            Health::Healthy => String::from("health ok"),
+            Health::Degraded(bad) => format!("health degraded: {}", bad.join(", ")),
+        });
+        if self.stopping {
+            t.push_str(" (shutting down)");
+        }
+        t.truncate(REPORT_MAX);
+        t
     }
 }
 
@@ -347,6 +492,7 @@ mod tests {
         inbox: VecDeque<(Pid, Vec<u8>)>,
         log: Vec<String>,
         full: bool,
+        reports: Vec<String>,
     }
     impl Sys for Fake {
         fn spawn(&mut self, program: &str) -> Result<Pid, &'static str> {
@@ -377,6 +523,10 @@ mod tests {
         }
         fn log(&mut self, line: &str) {
             self.log.push(line.to_string());
+        }
+        fn report(&mut self, table: &str) {
+            assert!(table.len() <= REPORT_MAX);
+            self.reports.push(table.to_string());
         }
     }
 
@@ -534,6 +684,70 @@ mod tests {
         init.plat.sys.full = true;
         init.message(pid(&init, "nosy"), b"connect echo");
         assert!(init.plat.sys.log.iter().any(|l| l.contains("could not deliver")));
+    }
+
+    #[test]
+    fn kernel_only_requests() {
+        assert_eq!(decode(b"shutdown"), Some(Request::Shutdown));
+        assert_eq!(decode(b"exit 12"), Some(Request::ChildExit));
+        assert_eq!(decode(b"exit x"), None);
+        assert_eq!(decode(b"restart echod"), Some(Request::Restart("echod")));
+        let mut init = Init::new(units(&[CLIENT]), Fake::default()).unwrap();
+        init.boot();
+        // An admin tool (not the kernel) cannot shut init down.
+        init.message(9, b"shutdown");
+        assert!(!init.finished() && !init.stopping);
+        assert!(init.plat.sys.log.iter().any(|l| l.contains("only the kernel")));
+    }
+
+    #[test]
+    fn report_follows_every_change() {
+        let mut init = Init::new(units(&[ECHOD, CLIENT]), Fake::default()).unwrap();
+        init.boot();
+        let first = init.plat.sys.reports.last().unwrap().clone();
+        assert!(first.contains("echod") && first.contains("idle") && first.ends_with("health ok"), "{}", first);
+        init.message(pid(&init, "client"), b"connect echo");
+        assert!(init.plat.sys.reports.last().unwrap().contains("starting"));
+    }
+
+    #[test]
+    fn restart_stops_then_starts_again() {
+        let mut init = Init::new(units(&[CLIENT]), Fake::default()).unwrap();
+        init.boot();
+        let old = pid(&init, "client");
+        init.message(0, b"restart client");
+        assert_eq!(init.plat.sys.killed, vec![old]);
+        init.plat.sys.exits.push_back((old, -9));
+        init.step();
+        let new = pid(&init, "client");
+        assert_ne!(old, new);
+        assert!(matches!(init.sup.state_of("client"), Some(State::Running { .. })));
+    }
+
+    #[test]
+    fn shutdown_stops_dependents_first_then_finishes() {
+        let base = "[service]\nname = \"base\"\nexec = \"spin\"\n";
+        let mid = "[service]\nname = \"mid\"\nexec = \"spin\"\n[deps]\nrequires = [\"base\"]\n";
+        let top = "[service]\nname = \"top\"\nexec = \"spin\"\n[deps]\nafter = [\"mid\"]\n";
+        let mut init = Init::new(units(&[base, mid, top]), Fake::default()).unwrap();
+        init.boot();
+        let (b, m, t) = (pid(&init, "base"), pid(&init, "mid"), pid(&init, "top"));
+        init.message(0, b"shutdown");
+        assert_eq!(init.plat.sys.killed, vec![t], "only the unit nothing depends on goes first");
+        init.plat.sys.exits.push_back((t, -9));
+        init.step();
+        assert_eq!(init.plat.sys.killed, vec![t, m]);
+        init.plat.sys.exits.push_back((m, -9));
+        init.step();
+        assert_eq!(init.plat.sys.killed, vec![t, m, b]);
+        assert!(!init.finished());
+        init.plat.sys.exits.push_back((b, -9));
+        init.step();
+        assert!(init.finished());
+        // Nothing starts again while stopping, and later requests are ignored.
+        init.message(9, b"start base");
+        assert!(init.finished());
+        assert!(init.plat.sys.reports.last().unwrap().ends_with("(shutting down)"));
     }
 
     #[test]
