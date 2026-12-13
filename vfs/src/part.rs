@@ -53,8 +53,9 @@ pub fn scan(d: &mut dyn Sectors) -> Vec<Part> {
     let whole = || Part { index: 0, start: 0, count, table: "whole disk", kind: "", name: String::new() };
     if s0[510] != 0x55 || s0[511] != 0xAA {
         // No partition table: the whole disk may hold ext4, APFS, ISO 9660, ...
+        // or nothing at all (a blank disk, which `volumes encrypt` can use).
         let k = identify(d, 0);
-        return if k != "blank" && k != "unknown" && k != "unreadable" { alloc::vec![whole()] } else { Vec::new() };
+        return if k != "unknown" && k != "unreadable" { alloc::vec![whole()] } else { Vec::new() };
     }
     // A FAT/NTFS/exFAT boot sector at LBA 0 has a jump instruction and a
     // BPB; an MBR has neither.
@@ -112,6 +113,8 @@ pub fn identify(d: &mut dyn Sectors, start: u64) -> &'static str {
     let mut b = vec![0u8; SECTOR * 8];
     if d.read_sectors(start, &mut b).is_err() { return "unreadable"; }
     if &b[0..8] == b"AURASWAP" { return "AuroraOS swap"; }
+    if aurafs::fde::probe(&b) { return "AuraFS encrypted"; }
+    if aurafs::probe(&b) { return "AuraFS"; }
     if &b[4086..4096] == b"SWAPSPACE2" { return "Linux swap area"; }
     if let Some(k) = identify_boot(&b[..SECTOR]) { return k; }
     // ext2/3/4: superblock at byte 1024, magic 0xEF53 at +56.

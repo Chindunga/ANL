@@ -20,6 +20,7 @@
 extern crate alloc;
 
 pub mod apfs;
+pub mod aura;
 pub mod exfat;
 pub mod ext;
 pub mod fat;
@@ -184,6 +185,12 @@ pub trait Volume {
     fn restart(&mut self) -> bool { true }
     /// Consistency check; returns problems found (empty = clean).
     fn check(&mut self) -> Result<Vec<String>> { Ok(Vec::new()) }
+    /// Background work (a key rotation); true while there is more to do.
+    fn maintain(&mut self) -> bool { false }
+    /// Key management, for an encrypted volume.
+    fn crypto(&mut self) -> Option<&mut dyn aura::Crypto> { None }
+    /// Unmounts an encrypted volume back to its locked state (None for any other volume).
+    fn relock(self: Box<Self>) -> Option<Box<dyn aura::Lockbox>> { None }
 }
 
 /// Who may use a foreign volume. The admin always may.
@@ -239,7 +246,7 @@ pub fn slug(label: &str, fallback: &str) -> String {
 
 /// File systems AuroraOS can open, as named by [`part::identify`].
 pub fn readable(kind: &str) -> bool {
-    matches!(kind, "FAT12" | "FAT16" | "FAT32" | "exFAT" | "ext2" | "ext3" | "ext4" | "NTFS" | "APFS" | "ISO 9660")
+    matches!(kind, "FAT12" | "FAT16" | "FAT32" | "exFAT" | "ext2" | "ext3" | "ext4" | "NTFS" | "APFS" | "ISO 9660" | "AuraFS")
 }
 
 /// Opens the file system `kind` on `dev`. An APFS container gives one
@@ -257,6 +264,7 @@ pub fn open_volumes<S: Sectors + Clone + 'static>(dev: S, kind: &str, ro: bool, 
         }
         "NTFS" => one(Box::new(ntfs::Ntfs::mount(dev)?)),
         "ISO 9660" => one(Box::new(iso::Iso::mount(dev)?)),
+        "AuraFS" => one(Box::new(aura::AuraVol::mount_plain(dev, 0)?)),
         "APFS" => {
             let (vols, skipped) = apfs::open(dev)?;
             for s in skipped { notes.push(format!("APFS volume \"{}\" is encrypted or sealed (not readable)", s)); }
@@ -272,6 +280,10 @@ enum At { Root, Media, Vol(usize, String) }
 pub struct Vfs<D: BlockDevice> {
     pub root: AuraFs<D>,
     pub mounts: Vec<Mount>,
+    /// Encrypted partitions not unlocked yet: (source, e.g. "ahci1p2", and the partition).
+    pub locked: Vec<(String, Box<dyn aura::Lockbox>)>,
+    /// Blank partitions the admin may make encrypted volumes: (source, partition).
+    pub spare: Vec<(String, Box<dyn aura::Blank>)>,
     /// The kernel's page cache, if it has one: files held there (because they are mapped) are read from it and
     /// kept up to date by every write, so `read`, `put` and mappings see the same bytes.
     pub cache: Option<&'static dyn PageCache>,
@@ -296,7 +308,54 @@ fn dir_listing(name: &str, a: Access) -> Listing {
 }
 
 impl<D: BlockDevice> Vfs<D> {
-    pub fn new(root: AuraFs<D>) -> Self { Self { root, mounts: Vec::new(), cache: None } }
+    pub fn new(root: AuraFs<D>) -> Self { Self { root, mounts: Vec::new(), locked: Vec::new(), spare: Vec::new(), cache: None } }
+
+    /// Runs background work of mounted volumes (key rotations). True while some is left.
+    pub fn maintain(&mut self) -> bool {
+        let mut more = false;
+        for m in &mut self.mounts { more |= m.vol.maintain(); }
+        more
+    }
+
+    /// Unlocks the encrypted partition `source` (admin only) and mounts it, admin-only until shared.
+    pub fn unlock_volume(&mut self, c: &Cred, source: &str, pass: &[u8], now: u64) -> Result<String> {
+        if !c.admin { return Err(FsError::Denied); }
+        let i = self.locked.iter().position(|(s, _)| s == source).ok_or(FsError::NotFound)?;
+        let vol = self.locked[i].1.unlock(pass, now)?;
+        let (src, _) = self.locked.remove(i);
+        Ok(self.mount(vol, &src, false, Access::Admin))
+    }
+
+    /// Unmounts encrypted volume `name` and keeps it locked (admin only); its keys leave memory.
+    pub fn lock_volume(&mut self, c: &Cred, name: &str) -> Result<String> {
+        if !c.admin { return Err(FsError::Denied); }
+        let i = self.find_mount(name).ok_or(FsError::NotFound)?;
+        if self.mounts[i].vol.crypto().is_none() { return Err(FsError::Unsupported); }
+        let m = self.mounts.remove(i);
+        let src = m.source.clone();
+        match m.vol.relock() {
+            Some(lb) => { self.locked.push((src.clone(), lb)); Ok(src) }
+            None => Err(FsError::Unsupported),
+        }
+    }
+
+    /// Makes blank partition `source` an encrypted AuraFS volume and mounts it (admin only).
+    pub fn encrypt_volume(&mut self, c: &Cred, source: &str, pass: &[u8], cost: aurora_crypto::kdf::Cost, label: &str, now: u64) -> Result<String> {
+        if !c.admin { return Err(FsError::Denied); }
+        let i = self.spare.iter().position(|(s, _)| s == source).ok_or(FsError::NotFound)?;
+        let vol = self.spare[i].1.encrypt(pass, cost, label, now)?;
+        let (src, _) = self.spare.remove(i);
+        Ok(self.mount(vol, &src, false, Access::Admin))
+    }
+
+    /// Destroys the keys of locked partition `source` (admin only): its contents are gone for good.
+    pub fn erase_volume(&mut self, c: &Cred, source: &str) -> Result<()> {
+        if !c.admin { return Err(FsError::Denied); }
+        let i = self.locked.iter().position(|(s, _)| s == source).ok_or(FsError::NotFound)?;
+        self.locked[i].1.erase()?;
+        self.locked.remove(i);
+        Ok(())
+    }
     /// Syncs every mount and returns the root's device.
     pub fn into_device(mut self) -> D { let _ = self.sync_all(); self.root.into_device() }
 

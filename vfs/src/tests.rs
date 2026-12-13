@@ -274,3 +274,48 @@ fn check_write_matches_write_rules() {
     assert_eq!(v.check_write(&ALICE, "/media/stick/a.txt"), Err(FsError::NotFound));
     assert_eq!(v.check_write(&ADMIN, "/media/stick/a.txt"), Ok(()));
 }
+
+#[test]
+fn encrypted_volume_lifecycle() {
+    use aurora_crypto::kdf::Cost;
+    let cost = Cost { m_kib: 64, t: 1, p: 1 };
+    let disk = Shared::new(MemDisk(std::vec![0u8; 4 << 20]));
+    let mut v = Vfs::new(AuraFs::format(aurafs::RamDisk::new(512), "root", 1, 1).unwrap());
+    let admin = Cred::KERNEL;
+    let alice = Cred { uid: 1000, admin: false };
+    let vol = aura::encrypt(disk.clone(), b"long passphrase", cost, "Vault Disk", 5).unwrap();
+    assert_eq!(vol.fs_name(), "AuraFS encrypted");
+    let name = v.mount(vol, "disk1", false, Access::Admin);
+    v.write_file(&admin, &format!("/media/{}/secret.txt", name), b"top secret contents", false).unwrap();
+    {
+        let raw = disk.0.borrow().0.clone();
+        assert!(!raw.windows(10).any(|w| w == b"top secret") && !raw.windows(9).any(|w| w == b"secret.tx"));
+        let mut s = disk.clone();
+        assert_eq!(part::identify(&mut s, 0), "AuraFS encrypted");
+    }
+    // Key management while mounted, then a rotation that runs in the background.
+    let i = v.find_mount(&name).unwrap();
+    let c = v.mounts[i].vol.crypto().unwrap();
+    assert_eq!(c.add_passphrase(b"second passphrase", cost).unwrap(), 1);
+    c.rekey().unwrap();
+    assert!(c.info().rekey.is_some());
+    v.write_file(&admin, &format!("/media/{}/during.txt", name), b"mid rotation", false).unwrap();
+    let mut passes = 0;
+    while v.maintain() { passes += 1; assert!(passes < 100); }
+    assert!(passes >= 3, "the rotation took several passes: {}", passes);
+    assert_eq!(v.lock_volume(&alice, &name), Err(FsError::Denied));
+    assert_eq!(v.lock_volume(&admin, &name).unwrap(), "disk1");
+    assert!(v.read_file(&admin, &format!("/media/{}/secret.txt", name)).is_err(), "gone while locked");
+    assert_eq!(v.unlock_volume(&admin, "disk1", b"wrong", 6), Err(FsError::Denied));
+    assert_eq!(v.unlock_volume(&alice, "disk1", b"second passphrase", 6), Err(FsError::Denied));
+    let name = v.unlock_volume(&admin, "disk1", b"second passphrase", 6).unwrap();
+    assert_eq!(v.read_file(&admin, &format!("/media/{}/secret.txt", name)).unwrap(), b"top secret contents");
+    assert_eq!(v.read_file(&admin, &format!("/media/{}/during.txt", name)).unwrap(), b"mid rotation");
+    // Crypto-erase: locked, then its keys destroyed.
+    v.lock_volume(&admin, &name).unwrap();
+    v.erase_volume(&admin, "disk1").unwrap();
+    assert!(v.locked.is_empty());
+    let mut s = disk.clone();
+    assert_ne!(part::identify(&mut s, 0), "AuraFS encrypted");
+    assert!(aura::lockbox(disk.clone()).unlock(b"second passphrase", 7).is_err());
+}

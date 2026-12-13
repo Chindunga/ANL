@@ -175,6 +175,7 @@ name = "aurora-vfs"
 version = "1.0.0-pre"
 dependencies = [
  "aurafs",
+ "aurora-crypto",
 ]
 
 [[package]]

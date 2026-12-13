@@ -303,6 +303,83 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     }
     pub fn udsp_user(&self) -> User { User::new(&self.me.name, self.me.admin) }
 
+    /// `volumes unlock|lock|encrypt|keys|rekey|erase`: encrypted disks under /media (admin only).
+    fn volume_keys(&mut self, c: &Cred, a: &[&str], r: &mut Run) {
+        let name = "volumes";
+        let now = self.host.epoch();
+        let fail = |r: &mut Run, e: FsError| r.lines.push(err(name, match e {
+            FsError::Denied if !c.admin => "only the admin manages encrypted disks",
+            FsError::Denied => "wrong passphrase",
+            FsError::NotFound => "no such disk (see `volumes`)",
+            FsError::Unsupported => "not an encrypted disk",
+            FsError::Busy => "a key rotation is already running, or that is the last passphrase",
+            FsError::TooLarge => "all 8 passphrase slots are used",
+            FsError::InvalidName => "give a passphrase of at least 8 characters",
+            e => e.as_str(),
+        }));
+        let short = |p: &str| p.chars().count() < 8;
+        match (a[0], a.len()) {
+            ("unlock", 3) => match self.fs.unlock_volume(c, a[1], a[2].as_bytes(), now) {
+                Ok(m) => { self.index_dirty = true; r.lines.push(format!("{}{} unlocked and mounted at /media/{} (admin only until you `grant` it)", style::OK, a[1], m)); }
+                Err(e) => fail(r, e),
+            },
+            ("lock", 2) => match self.fs.lock_volume(c, a[1]) {
+                Ok(src) => {
+                    if self.cwd.starts_with("/media/") { self.cwd = self.me.home.clone(); }
+                    self.index_dirty = true;
+                    r.lines.push(format!("{}synced and locked; its keys left memory (`volumes unlock {} <passphrase>`)", style::OK, src));
+                }
+                Err(e) => fail(r, e),
+            },
+            ("encrypt", 3) | ("encrypt", 4) => {
+                if short(a[2]) { return fail(r, FsError::InvalidName); }
+                match self.fs.encrypt_volume(c, a[1], a[2].as_bytes(), users::cost(), a.get(3).copied().unwrap_or("Encrypted"), now) {
+                    Ok(m) => { self.index_dirty = true; r.lines.push(format!("{}{} is now an encrypted AuraFS disk, mounted at /media/{}", style::OK, a[1], m)); }
+                    Err(e) => fail(r, e),
+                }
+            }
+            ("keys", 4) if a[2] == "add" || a[2] == "remove" => {
+                if !c.admin { return fail(r, FsError::Denied); }
+                if a[2] == "add" && short(a[3]) { return fail(r, FsError::InvalidName); }
+                let Some(i) = self.fs.find_mount(a[1]) else { return fail(r, FsError::NotFound) };
+                let Some(k) = self.fs.mounts[i].vol.crypto() else { return fail(r, FsError::Unsupported) };
+                let res = if a[2] == "add" { k.add_passphrase(a[3].as_bytes(), users::cost()) } else { k.remove_passphrase(a[3].as_bytes()) };
+                let n = k.info().slots;
+                match res {
+                    Ok(slot) => r.lines.push(format!("{}passphrase {} slot {}; {} of 8 slots in use", style::OK, if a[2] == "add" { "added in" } else { "removed from" }, slot, n)),
+                    Err(e) => fail(r, e),
+                }
+            }
+            ("rekey", 2) => {
+                if !c.admin { return fail(r, FsError::Denied); }
+                let Some(i) = self.fs.find_mount(a[1]) else { return fail(r, FsError::NotFound) };
+                let Some(k) = self.fs.mounts[i].vol.crypto() else { return fail(r, FsError::Unsupported) };
+                match k.rekey() {
+                    Ok(()) => r.lines.push(format!("{}rotating the data key of {} blocks; the disk stays in use (`volumes keys {}` shows progress)", style::OK, k.info().blocks, a[1])),
+                    Err(e) => fail(r, e),
+                }
+            }
+            ("keys", 2) => {
+                if !c.admin { return fail(r, FsError::Denied); }
+                let Some(i) = self.fs.find_mount(a[1]) else { return fail(r, FsError::NotFound) };
+                let Some(k) = self.fs.mounts[i].vol.crypto() else { return fail(r, FsError::Unsupported) };
+                let info = k.info();
+                r.lines.push(format!("{}{}", style::HEAD, a[1]));
+                r.lines.push(String::from("  cipher    BEAR wide-block (keyed SHA-256 and XChaCha20), block number as tweak"));
+                r.lines.push(format!("  slots     {} of 8 passphrases (Argon2id), master key wraps the data key", info.slots));
+                r.lines.push(match info.rekey {
+                    Some(p) => format!("  rotation  {} of {} blocks re-encrypted ({}%)", p, info.blocks, p * 100 / info.blocks.max(1)),
+                    None => format!("  rotation  none running; header generation {}", info.generation),
+                });
+            }
+            ("erase", 2) => match self.fs.erase_volume(c, a[1]) {
+                Ok(()) => r.lines.push(format!("{}{}: keys destroyed; its contents can never be read again", style::OK, a[1])),
+                Err(e) => fail(r, e),
+            },
+            _ => r.lines.push(err(name, "usage: volumes [unlock <disk> <passphrase> | lock <name> | encrypt <disk> <passphrase> [label] | keys <name> [add|remove <passphrase>] | rekey <name> | erase <disk>]")),
+        }
+    }
+
     /// An account by name, or `#<uid>` for a number.
     fn uid_named(&self, u: &str) -> Option<u32> {
         if let Some(n) = u.strip_prefix('#') { return n.parse().ok(); }
@@ -788,6 +865,34 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 Some("dark") => { out.push(format!("{}appearance: dark", style::OK)); r.effects.push(Effect::Theme(true)); }
                 Some(_) => out.push(err(name, "use light or dark")),
             },
+            VAULT if a.first() == Some(&"rotate") => {
+                if !self.need(a, 2, name, r) { return; }
+                let out = &mut r.lines;
+                let uid = self.me.uid;
+                if let Err(e) = self.sign_in(uid, a[1]) { out.push(err(name, e)); return; }
+                let Some(old) = self.fs.key_of(uid) else { out.push(err(name, "this account has no file key")); return; };
+                let new = aurora_crypto::rng::bytes::<32>();
+                let files = match self.fs.rekey_owned(uid, new) { Ok(n) => n, Err(e) => { out.push(err(name, e.as_str())); return; } };
+                let kek = self.accounts.iter().find(|x| x.uid == uid).and_then(|x| users::check(x, a[1])).and_then(|u| u.kek);
+                let xs = if self.me.admin { kek.and_then(|k| self.accounts.iter().find(|x| x.uid == uid)?.escrow_secret(&k)) } else { None };
+                let apub = self.admin_public();
+                let saved = self.accounts.clone();
+                if let Some(x) = self.accounts.iter_mut().find(|x| x.uid == uid) {
+                    x.rekey(a[1], Some(new), xs, apub);
+                    if let (false, Some(to)) = (x.admin, apub) { x.set_escrow(&to, &new); }
+                    self.me = x.clone();
+                }
+                match self.save_accounts() {
+                    Ok(()) => out.push(format!("{}new file key: {} file(s) re-encrypted; the old key opens nothing now{}", style::OK, files,
+                        if apub.is_some() && !self.me.admin { "; escrow to the admin renewed" } else { "" })),
+                    Err(e) => {
+                        // The accounts file still holds the old key: put the files back under it.
+                        self.accounts = saved;
+                        let _ = self.fs.rekey_owned(uid, old);
+                        out.push(err(name, format!("could not save the new key ({}); nothing changed", e.as_str())));
+                    }
+                }
+            }
             VAULT => {
                 let st = self.fs.crypto_stats();
                 let c = users::cost();
@@ -803,6 +908,24 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 }
                 out.push(format!("  unlocked  {} of {} account key(s) in memory", st.unlocked, st.owners));
                 out.push(format!("{}  names, sizes and folder structure are not encrypted", style::DIM));
+            }
+            SHRED => {
+                if !self.need(a, 1, name, r) { return; }
+                let p = self.abs(a[0]);
+                let out = &mut r.lines;
+                if self.fs.mount_of(&p).is_some() { out.push(err(name, "only files on the AuraFS system volume can be shredded")); return; }
+                match self.fs.root.shred(&c, &p) {
+                    Ok(n) => { self.index_dirty = true; out.push(format!("{}{} deleted; {} block(s) overwritten with zeros", style::OK, self.pretty(&p), n)); }
+                    Err(e) => out.push(err(name, e.as_str())),
+                }
+            }
+            DISK if a.first() == Some(&"scrub") => {
+                let out = &mut r.lines;
+                match self.fs.root.scrub_free(&c) {
+                    Ok(n) => out.push(format!("{}{} free block(s) and the journal overwritten with zeros", style::OK, n)),
+                    Err(FsError::Denied) => out.push(err(name, "only the admin can scrub the disk")),
+                    Err(e) => out.push(err(name, e.as_str())),
+                }
             }
             RANDOM => {
                 let n = a.first().and_then(|x| x.parse::<usize>().ok()).unwrap_or(32).clamp(1, 256);
@@ -959,6 +1082,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 Ok(()) => out.push(format!("{}{} synced", style::OK, match self.fs.visible(&c).len() { 0 => String::from("volume"), n => format!("{} volumes", 1 + n) })),
                 Err(e) => out.push(err(name, e.as_str())),
             },
+            VOLUMES if !a.is_empty() => self.volume_keys(&c, a, r),
             VOLUMES => {
                 let u = self.fs.usage();
                 let bs = aurafs::BLOCK as u64;
@@ -970,6 +1094,10 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     out.push(format!("  {:<20}{:<16}{:<8}{:>10}{:>10}  {}{}  ({})", pt, label, fsn, human(t), human(f), self.access_text(acc), if ro { ", read-only" } else { "" }, src));
                 }
                 if self.fs.visible(&c).is_empty() { out.push(String::from("  no other disks mounted  -  see `drives` for what was found")); }
+                if c.admin {
+                    for (src, _) in &self.fs.locked { out.push(format!("  {:<20}{:<16}{:<8}  locked: `volumes unlock {} <passphrase>`", src, "", "AuraFS encrypted", src)); }
+                    for (src, _) in &self.fs.spare { out.push(format!("{}  {:<20}blank  -  `volumes encrypt {} <passphrase> [label]` makes it an encrypted disk", style::DIM, src, src)); }
+                }
             }
             EJECT => {
                 if !self.need(a, 1, name, r) { return; }

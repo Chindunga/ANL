@@ -10,6 +10,7 @@
 //! | key separation | HKDF-SHA256 |
 //! | admin key escrow | X25519 sealed box (ephemeral key, HKDF, XChaCha20-Poly1305) |
 //! | program signatures | Ed25519 |
+//! | disk sectors | BEAR wide-block cipher from keyed SHA-256 and XChaCha20 |
 #![no_std]
 extern crate alloc;
 #[cfg(any(test, unix))] extern crate std;
@@ -23,6 +24,7 @@ pub mod kdf;
 pub mod sealbox;
 pub mod sign;
 pub mod update;
+pub mod wide;
 
 /// SHA-256 over the concatenation of `parts` (for the kernel's entropy pool).
 pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {

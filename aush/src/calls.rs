@@ -68,6 +68,7 @@ pub const RANDOM: u8 = 0x83;
 pub const ALLOW: u8 = 0x84;
 pub const TAG: u8 = 0x85;
 pub const QUOTA: u8 = 0x86;
+pub const SHRED: u8 = 0x87;
 pub const ENROL: u8 = 0x33;
 pub const REPIN: u8 = 0x34;
 pub const SYS: u8 = 0x40;
@@ -123,7 +124,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: CHECK,   name: "check",   args: "",                about: "verify the volume and its journal",       alias: "fsck" },
     CallDef { id: CPU,     name: "cpu",     args: "",                about: "processor model, features and cores",     alias: "lscpu" },
     CallDef { id: DEVICES, name: "devices", args: "[links]",         about: "PCI devices, drivers and link inventory",  alias: "lspci" },
-    CallDef { id: DISK,    name: "disk",    args: "",                about: "volume usage and AuraFS details",         alias: "df" },
+    CallDef { id: DISK,    name: "disk",    args: "[scrub]",         about: "volume usage and AuraFS details; scrub overwrites free space (admin)", alias: "df" },
     CallDef { id: DRIVERS, name: "drivers", args: "",                about: "user-mode drivers, their devices and media", alias: "lsmod" },
     CallDef { id: DRIVES,  name: "drives",  args: "",                about: "every disk: SATA, NVMe, IDE, USB",        alias: "lsblk" },
     CallDef { id: DROP,    name: "drop",    args: "<path>",          about: "delete a file or an empty folder",        alias: "rm" },
@@ -167,6 +168,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: SEEK,    name: "seek",    args: "<query>",         about: "universal search: your files + public",   alias: "find" },
     CallDef { id: SERVICES, name: "services", args: "[start|stop|restart <unit> | reload]", about: "system services and their state; admin: control initd's units", alias: "" },
     CallDef { id: SHARE,   name: "share",   args: "<path>",          about: "make public (everyone may read)",         alias: "" },
+    CallDef { id: SHRED,   name: "shred",   args: "<file>",          about: "delete a file and overwrite the blocks it held", alias: "" },
     CallDef { id: SHUT,    name: "shut",    args: "<app>",           about: "close an app window",                     alias: "xkill" },
     CallDef { id: SUM,     name: "sum",     args: "<file>",          about: "SHA-256 digest of a file",                alias: "sha256sum" },
     CallDef { id: SYNC,    name: "sync",    args: "",                about: "flush the volume to disk",                alias: "" },
@@ -184,8 +186,8 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: UP,      name: "up",      args: "",                about: "time since boot",                         alias: "uptime" },
     CallDef { id: USB,     name: "usb",     args: "",                about: "USB controllers and attached devices",    alias: "lsusb" },
     CallDef { id: USB4,    name: "usb4",    args: "[status | authorize <PCI slot> <router UUID>]", about: "USB4 PCIe tunnel authorization", alias: "" },
-    CallDef { id: VAULT,   name: "vault",   args: "",                about: "encryption at rest, keys and escrow",     alias: "fscrypt" },
-    CallDef { id: VOLUMES, name: "volumes", args: "",                about: "every mounted file system: AuraFS and /media", alias: "mount" },
+    CallDef { id: VAULT,   name: "vault",   args: "[rotate <pin>]",  about: "encryption at rest, keys and escrow; rotate replaces your file key", alias: "fscrypt" },
+    CallDef { id: VOLUMES, name: "volumes", args: "[unlock|lock|encrypt|keys|rekey|erase ...]", about: "every mounted file system: AuraFS, /media and encrypted disks", alias: "mount" },
     CallDef { id: WINS,    name: "wins",    args: "",                about: "list open windows",                       alias: "wmctrl" },
     CallDef { id: WIPE,    name: "wipe",    args: "",                about: "clear the terminal",                      alias: "clear" },
 ];

@@ -598,3 +598,33 @@ fn allow_tag_and_quota_through_the_shell() {
     assert!(text(&s.exec("edquota bob off")).contains("no limit"));
     assert!(text(&s.exec("quota")).contains("no quotas set"));
 }
+
+#[test]
+fn vault_rotate_shred_and_scrub() {
+    let mut s = session("alice");
+    assert!(text(&s.exec("unlock 1111")).contains("unlocked"));
+    s.exec("put ~/diary.txt dear diary");
+    let old = s.fs.key_of(s.me.uid).unwrap();
+    assert!(text(&s.exec("vault rotate 9999")).contains("wrong PIN"));
+    let t = text(&s.exec("vault rotate 1111"));
+    assert!(t.contains("re-encrypted") && t.contains("escrow to the admin renewed"), "{}", t);
+    let new = s.fs.key_of(s.me.uid).unwrap();
+    assert_ne!(old, new);
+    assert_eq!(text(&s.exec("read ~/diary.txt")), "dear diary");
+    // The saved vault opens with the PIN and gives the new key, after a fresh mount.
+    let mut s = Session::new(AuraFs::mount(s.fs.root.into_device(), 2).unwrap(), MockHost, "alice");
+    assert!(text(&s.exec("unlock 1111")).contains("unlocked"));
+    assert_eq!(s.fs.key_of(s.me.uid), Some(new));
+    assert_eq!(text(&s.exec("read ~/diary.txt")), "dear diary");
+    // The admin reads it through the renewed escrow.
+    assert!(text(&s.exec("become admin 0000")).contains("signed in as admin"));
+    assert_eq!(text(&s.exec("read /home/alice/diary.txt")), "dear diary");
+    s.exec("put /public/old.txt AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    let t = text(&s.exec("shred /public/old.txt"));
+    assert!(t.contains("1 block(s) overwritten"), "{}", t);
+    assert!(text(&s.exec("read /public/old.txt")).contains("no such"));
+    assert!(text(&s.exec("disk scrub")).contains("free block(s) and the journal overwritten"));
+    assert!(!s.fs.root.device().data.windows(40).any(|w| w == [b'A'; 40]));
+    assert!(text(&s.exec("become alice 1111")).contains("signed in as alice"));
+    assert!(text(&s.exec("disk scrub")).contains("only the admin"));
+}

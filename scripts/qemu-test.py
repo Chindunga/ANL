@@ -1874,6 +1874,83 @@ def acl_smoke():
         q.quit()
 
 
+def fde_smoke():
+    """An encrypted AuraFS disk made from a blank one, used, re-keyed while mounted, locked, unlocked with a second
+    passphrase on the next boot and erased; file key rotation, shred and free-space scrub on the system volume."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"fde workflow did not reach {pat!r}")
+        return m
+    disk, extra = "target/fde-root.img", "target/fde-extra.img"
+    for path, mib in ((disk, 32), (extra, 16)):
+        with open(path, "wb") as image:
+            image.truncate(mib * 1024 * 1024)
+    q = Qemu("fde", DISK=disk, SWAPDISK=extra)
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("put ~/diary.txt dear diary")
+        q.run("vault rotate 1111", r"out: [^\n]*re-encrypted; the old key opens nothing now")
+        q.run("read ~/diary.txt", r"out: dear diary")
+        q.run("become admin 0000", r"signed in as admin")
+        n = q.mark(); q.run("volumes", r"volumes encrypt \S+ <passphrase>")
+        src = re.search(r"volumes encrypt (\S+) <passphrase>", log()[n:]).group(1)
+        print("  blank disk:", src)
+        q.run(f"volumes encrypt {src} short", r"out: [^\n]*at least 8 characters")
+        n = q.mark(); q.run(f"volumes encrypt {src} first-passphrase Vault", r"out: [^\n]*encrypted AuraFS disk, mounted at /media/\S+")
+        vol = re.search(r"mounted at /media/(\S+)", log()[n:]).group(1)
+        print("  mounted as:", vol)
+        q.run(f"put /media/{vol}/secret.txt classified material")
+        q.run(f"volumes keys {vol} add second-passphrase", r"out: [^\n]*added in slot 1; 2 of 8")
+        q.run(f"volumes rekey {vol}", r"out: [^\n]*rotating the data key")
+        q.run(f"put /media/{vol}/during.txt written mid rotation")
+        for _ in range(30):
+            n = q.mark(); q.run(f"volumes keys {vol}")
+            if re.search(r"rotation  none running", log()[n:]): break
+            time.sleep(1)
+        else:
+            failures.append("the rotation did not finish")
+        q.run(f"read /media/{vol}/secret.txt", r"out: classified material")
+        q.run("put /public/old.txt AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        q.run("shred /public/old.txt", r"out: [^\n]*1 block\(s\) overwritten")
+        q.run("disk scrub", r"out: [^\n]*free block\(s\) and the journal overwritten")
+        q.run("sync")
+    finally:
+        q.quit()
+    raw = open(extra, "rb").read()
+    if b"classified" in raw or b"secret.txt" in raw or b"AURAFS" in raw: failures.append("plain text on the encrypted disk")
+    if b"A" * 40 in open(disk, "rb").read(): failures.append("shredded bytes still on the system disk")
+    q = Qemu("fde2", DISK=disk, SWAPDISK=extra)
+    try:
+        require(r"vfs: \S+ is an encrypted AuraFS disk, locked", 0, 240)
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run(f"volumes unlock {src} second-passphrase", r"out: [^\n]*only the admin")
+        q.run("become admin 0000", r"signed in as admin")
+        q.run(f"volumes unlock {src} wrong-passphrase", r"out: [^\n]*wrong passphrase")
+        q.run(f"volumes unlock {src} second-passphrase", rf"out: [^\n]*unlocked and mounted at /media/{vol}")
+        q.run(f"read /media/{vol}/secret.txt", r"out: classified material")
+        q.run(f"read /media/{vol}/during.txt", r"out: written mid rotation")
+        q.run(f"volumes lock {vol}", r"out: [^\n]*synced and locked")
+        q.run(f"read /media/{vol}/secret.txt", r"out: [^\n]*(no such|denied|not found)")
+        q.run(f"volumes erase {src}", r"out: [^\n]*keys destroyed")
+        q.run(f"volumes unlock {src} second-passphrase", r"out: [^\n]*no such disk")
+    finally:
+        q.quit()
+    raw = open(extra, "rb").read()
+    if b"AURAFDE1" in raw: failures.append("an encryption header survived the erase")
+
+
+if os.environ.get("ONLY") == "fde":
+    fde_smoke()
+    print("FAILURES:", failures) if failures else print("FDE SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
 if os.environ.get("ONLY") == "acl":
     acl_smoke()
     print("FAILURES:", failures) if failures else print("ACL SMOKE PASSED")

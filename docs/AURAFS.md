@@ -268,6 +268,49 @@ older volumes are encrypted file by file as each owner signs in. Without the
 key, reads and writes return `Locked`. Names, sizes, owners and directory
 records are stored in the clear.
 
+### Rotating a file key, shredding and scrubbing
+`vault rotate <pin>` makes a new file key for the signed-in account and
+rewrites every encrypted file it owns under it (`AuraFs::rekey_owned`): all
+files are decrypted first; if rewriting fails partway, the files already
+done are put back under the old key. The accounts file then holds the new
+key (and, for a non-admin, a renewed escrow copy for the admin).
+
+`shred <file>` removes a file and writes zeros over the blocks it freed
+(`AuraFs::shred`). Earlier copy-on-write copies of the file and freed journal
+blocks are not reached by it; `disk scrub` (admin, `AuraFs::scrub_free`)
+writes zeros over every free data block and the unused journal. Neither is
+available on v4 volumes, where snapshots may still hold the blocks.
+
+## Full-disk encryption of other disks (`fde`)
+A second disk (or partition) can hold a whole encrypted AuraFS volume.
+`aurafs::fde::Fde` wraps a block device:
+
+- Block 0 holds the header, the last block a copy; the inner volume sees the
+  blocks in between. Header: magic `AURAFDE1`, generation, rotation progress,
+  serial, inner size, 8 passphrase slots (Argon2id salt and cost, wrapped
+  master key), the current and the next data key wrapped by the master key,
+  64 batch checksums and a CRC.
+- Each 4 KiB block is encrypted with a length-preserving wide-block cipher
+  (`aurora_crypto::wide`, BEAR built from keyed SHA-256 and XChaCha20) with
+  the block number as tweak, so one changed bit changes the whole block and
+  equal blocks look different at different places. There is no
+  authentication: a block changed on the disk decrypts to noise, which the
+  AuraFS checksums then catch where they cover it.
+- Key rotation re-encrypts the disk in batches of 64 blocks while it stays
+  mounted (256 blocks per main-loop pass). Before a batch is written, the
+  checksums of its old contents go into the header; after a crash, `unlock`
+  finds the blocks of the interrupted batch that are still under the old key
+  and finishes them.
+- `erase` writes random bytes over both headers, so no passphrase opens the
+  disk again.
+
+Shell (admin): `volumes` lists locked and blank disks; `volumes encrypt
+<disk> <passphrase> [label]`, `volumes unlock <disk> <passphrase>`,
+`volumes lock <name>`, `volumes keys <name> [add|remove <passphrase>]`,
+`volumes rekey <name>`, `volumes erase <disk>`. At boot an encrypted disk is
+listed as locked and not mounted. The system volume itself is not encrypted
+this way: that needs a passphrase prompt before the file system mounts.
+
 ## Access rules (enforced by `AuraFs` itself)
 
 - **Read** if the caller is the admin, or the node is not Private, or the

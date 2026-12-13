@@ -33,6 +33,7 @@
 extern crate alloc;
 mod compression;
 pub mod cache;
+pub mod fde;
 pub use compression::Compression;
 mod sharing;
 
@@ -736,6 +737,7 @@ impl<D: BlockDevice> AuraFs<D> {
 
     pub fn into_device(self) -> D { self.dev }
     pub fn device(&mut self) -> &mut D { &mut self.dev }
+    pub fn device_ref(&self) -> &D { &self.dev }
     pub fn set_clock(&mut self, now: u64) { self.clock = now; }
     pub fn mounts(&self) -> u32 { self.sb.mounts }
     pub fn created(&self) -> u64 { self.sb.created }
@@ -1647,6 +1649,78 @@ impl<D: BlockDevice> AuraFs<D> {
         })
     }
 
+    // ---- secure erase
+    /// Removes a file and overwrites the blocks it held with zeros once the removal is committed. Copies the
+    /// file system made earlier (copy-on-write rewrites) are not reached: `scrub_free` covers those. v4
+    /// volumes share blocks with snapshots and answer `Unsupported`.
+    pub fn shred(&mut self, c: &Cred, path: &str) -> Result<u64> {
+        if self.sharing.is_some() { return Err(FsError::Unsupported); }
+        let ino = self.resolve(c, path)?;
+        let n = self.inode(ino)?;
+        if n.kind == NodeKind::Dir { return Err(FsError::IsDir); }
+        let mut blocks: Vec<u32> = n.extents.iter().flat_map(|e| e.start..e.start + e.len).collect();
+        blocks.extend([n.overflow, n.attrs].into_iter().filter(|&b| b != 0));
+        self.remove(c, path)?;
+        self.zero_free(blocks.into_iter())
+    }
+
+    /// Overwrites every free data block, and the journal's copies of old metadata, with zeros (admin only).
+    /// Returns the blocks written.
+    pub fn scrub_free(&mut self, c: &Cred) -> Result<u64> {
+        if !c.admin { return Err(FsError::Denied); }
+        if self.sharing.is_some() { return Err(FsError::Unsupported); }
+        self.commit()?;
+        let free: Vec<u32> = (self.sb.data_start..self.sb.total as u32).filter(|&b| !self.bit(b) && !self.committed_bit(b)).collect();
+        let mut done = self.zero_free(free.into_iter())?;
+        // The journal header says no transaction is open after a commit, so its data blocks are spare.
+        let zero = vec![0u8; BLOCK];
+        let js = u64::from(self.sb.journal_start);
+        for b in js + 1..js + u64::from(self.sb.journal_blocks) { self.dev.write_block(b, &zero)?; done += 1; }
+        self.dev.flush()?;
+        Ok(done)
+    }
+
+    fn zero_free(&mut self, blocks: impl Iterator<Item = u32>) -> Result<u64> {
+        if self.io_failed { return Err(FsError::Io); }
+        let zero = vec![0u8; BLOCK];
+        let mut n = 0;
+        for b in blocks {
+            if b < self.sb.data_start || u64::from(b) >= self.sb.total || self.bit(b) || self.committed_bit(b) { continue; }
+            self.dev.write_block(u64::from(b), &zero)?;
+            n += 1;
+        }
+        self.dev.flush()?;
+        Ok(n)
+    }
+
+    /// Re-encrypts every encrypted file of `uid` under `new_key` (key rotation). The old key must be
+    /// unlocked; afterwards the new one is. Returns the files rewritten.
+    pub fn rekey_owned(&mut self, uid: u32, new_key: [u8; 32]) -> Result<u32> {
+        let old = *self.keys.get(&uid).ok_or(FsError::Locked)?;
+        let mut files = Vec::new();
+        for ino in 2..self.sb.inode_count {
+            if self.itable[ino as usize * INODE_SIZE] == 0 { continue; }
+            let Ok(n) = self.inode(ino) else { continue };
+            if n.owner == uid && n.flags & F_ENCRYPTED != 0 { files.push(ino); }
+        }
+        // Decrypt everything first: a wrong old key changes nothing.
+        let mut plain = Vec::with_capacity(files.len());
+        for &ino in &files { let n = self.inode(ino)?; plain.push(self.read_plain(ino, &n)?); }
+        self.keys.insert(uid, new_key);
+        for (i, (&ino, body)) in files.iter().zip(&plain).enumerate() {
+            let mut n = self.inode(ino)?;
+            if let Err(e) = self.edit(|fs| fs.write_plain(ino, &mut n, body)) {
+                // Put the files already rewritten back under the old key, so one key opens them all.
+                self.keys.insert(uid, old);
+                for (&back, body) in files.iter().zip(&plain).take(i) {
+                    if let Ok(mut n) = self.inode(back) { let _ = self.edit(|fs| fs.write_plain(back, &mut n, body)); }
+                }
+                return Err(e);
+            }
+        }
+        Ok(files.len() as u32)
+    }
+
     // ---- change notification
     /// Starts (or stops and forgets) keeping a log of changes for watchers.
     pub fn track_changes(&mut self, on: bool) {
@@ -2425,6 +2499,39 @@ mod tests {
         fs.track_changes(false);
         fs.touch(&ALICE, "/home/alice/t0").unwrap();
         assert!(fs.take_changes().0.is_empty());
+    }
+
+    #[test]
+    fn shred_scrub_and_key_rotation() {
+        let mut fs = vol();
+        let k1 = [1u8; 32];
+        fs.unlock(1000, k1);
+        fs.encrypt_owned(1000).unwrap();
+        fs.write_file(&ALICE, "/home/alice/b.txt", b"second", false).unwrap();
+        fs.write_file(&Cred::KERNEL, "/public/plain.txt", &[b'Q'; 3 * BLOCK], false).unwrap();
+        let has_q = |fs: &mut AuraFs<RamDisk>| fs.device().data.windows(64).any(|w| w.iter().all(|&b| b == b'Q'));
+        assert!(has_q(&mut fs));
+        assert_eq!(fs.shred(&Cred::KERNEL, "/public/plain.txt").unwrap(), 3);
+        assert!(!has_q(&mut fs), "the shredded blocks are zero");
+        assert!(fs.read_file(&Cred::KERNEL, "/public/plain.txt").is_err());
+        // Older copies left by copy-on-write rewrites are reached by a scrub of free space.
+        fs.write_file(&Cred::KERNEL, "/public/v.txt", &[b'Z'; BLOCK], false).unwrap();
+        fs.write_file(&Cred::KERNEL, "/public/v.txt", b"short", false).unwrap();
+        assert!(fs.device().data.windows(64).any(|w| w.iter().all(|&b| b == b'Z')));
+        assert_eq!(fs.scrub_free(&ALICE), Err(FsError::Denied));
+        assert!(fs.scrub_free(&Cred::KERNEL).unwrap() > 100);
+        assert!(!fs.device().data.windows(64).any(|w| w.iter().all(|&b| b == b'Z')));
+        assert!(fs.check().unwrap().errors.is_empty());
+        // Rotation: every file opens with the new key and not the old one.
+        let k2 = [2u8; 32];
+        assert_eq!(fs.rekey_owned(1000, k2).unwrap(), 2);
+        assert_eq!(fs.read_file(&ALICE, "/home/alice/b.txt").unwrap(), b"second");
+        let mut fs = AuraFs::mount(fs.into_device(), 2).unwrap();
+        fs.unlock(1000, k1);
+        assert_eq!(fs.read_file(&ALICE, "/home/alice/notes.md"), Err(FsError::Corrupt), "the old key no longer opens it");
+        fs.unlock(1000, k2);
+        assert_eq!(fs.read_file(&ALICE, "/home/alice/notes.md").unwrap(), b"hello");
+        assert_eq!(AuraFs::mount(fs.into_device(), 3).unwrap().rekey_owned(1000, k1), Err(FsError::Locked));
     }
 
     #[test]

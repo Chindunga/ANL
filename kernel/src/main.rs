@@ -777,7 +777,7 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
     if deny.is_none() {
         use aush::calls as k;
         let targets: &[&str] = match id {
-            k::PUT | k::ADD | k::DROP | k::NEW | k::SHARE | k::SEAL | k::TAG | k::ALLOW => &args[..args.len().min(1)],
+            k::PUT | k::ADD | k::DROP | k::NEW | k::SHARE | k::SEAL | k::TAG | k::ALLOW | k::SHRED => &args[..args.len().min(1)],
             k::MOVE => &args[..args.len().min(2)],
             k::DUP => args.get(1..2).unwrap_or(&[]),
             _ => &[],
@@ -1306,6 +1306,15 @@ fn mount_disk<S: vfs::Sectors + Clone + 'static>(v: &mut vfs::Vfs<Disk>, mut sh:
     for p in part::scan(&mut sh) {
         let kind = part::identify(&mut sh, p.start);
         let src = if p.index == 0 { String::from(dev) } else { format!("{}p{}", dev, p.index) };
+        let pd = Partition { disk: sh.clone(), start: p.start, count: p.count };
+        // An encrypted AuraFS disk waits locked for its passphrase; a blank one may become one.
+        if kind == "AuraFS encrypted" {
+            klog!("[ ok ] vfs: {} is an encrypted AuraFS disk, locked (`volumes unlock {} <passphrase>`)", src, src);
+            notes.push(format!("{} encrypted (locked)", src));
+            v.locked.push((src, vfs::aura::lockbox(pd)));
+            continue;
+        }
+        if kind == "blank" && p.count >= 64 * 8 { v.spare.push((src.clone(), vfs::aura::blank(pd.clone()))); }
         if !vfs::readable(kind) {
             if kind != "blank" {
                 klog!("[info] vfs: {} holds {} ({} table{}) - found, not readable", src, kind, p.table, if p.kind.is_empty() { String::new() } else { format!(", {}", p.kind) });
@@ -1313,7 +1322,6 @@ fn mount_disk<S: vfs::Sectors + Clone + 'static>(v: &mut vfs::Vfs<Disk>, mut sh:
             }
             continue;
         }
-        let pd = Partition { disk: sh.clone(), start: p.start, count: p.count };
         let mut why = Vec::new();
         match vfs::open_volumes(pd, kind, false, &mut why) {
             Ok(vols) => {
@@ -1941,6 +1949,8 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         }
         session.prompt_housekeeping(arch::idt::TICKS.load(Ordering::Relaxed) * 10);
         session.files_housekeeping(arch::idt::TICKS.load(Ordering::Relaxed) * 10);
+        // Key rotations of encrypted disks, a few hundred blocks a pass.
+        session.s.fs.maintain();
         let r = desktop.tick(arch::idt::TICKS.load(Ordering::Relaxed) * 10, &mut session);
         bump(r, &mut redraw);
         if let Some(pw) = power::due(&mut session.s) {
