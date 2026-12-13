@@ -286,3 +286,27 @@ The page is one shared frame and is not owned by any address space: it is outsid
 Limits:
 - The page has the tick's resolution (10 ms), the same as the system calls. There is no TSC interpolation yet.
 - It is a data page, not a code library like Linux's vDSO: the reading code lives in the runtime.
+
+### Entropy pool
+
+The kernel keeps an entropy pool (`kernel/src/entropy.rs`) of 32 words. These stir into it without locks, so it is safe in any interrupt handler:
+- the time stamp counter at every timer tick and at every keyboard and mouse interrupt,
+- 64 bytes from the firmware's `EFI_RNG_PROTOCOL` at boot, when the firmware has it,
+- a timing-jitter collector that times short memory walks.
+
+**Drawing from the pool:** each draw hashes the pool, a counter and the time stamp counter with SHA-256, and folds the hash back in, so an earlier output cannot be recomputed from a later state.
+
+**Seeding the generator:** the kernel's ChaCha20 generator (fast key erasure; it reseeds every 64 KiB or 256 calls) takes its seed and reseeds from `entropy::word`:
+- **With a CPU generator (RDSEED or RDRAND):** the CPU's output XORed with a pool draw, so the pool can only add to it.
+- **Without one:** the boot first collects 8,192 jitter samples, and the pool alone is the source. Before this, such a CPU stopped the boot with a panic. KASLR and the heap cookie use the same path before the generator exists.
+
+**Who uses the generator:** `getrandom` now answers from the generator instead of handing out raw CPU words, and never returns `NoSys`. Process address randomisation (image, stack, mmap area, heap and clock page) uses the generator too. Before this it fell back to no randomisation at all without a CPU generator.
+
+QEMU test `entropy`, on a CPU with RDRAND and RDSEED turned off:
+- the boot logs the pool-only seeding (8,221 events, 8,192 jitter samples) and still moves the kernel;
+- `randtest` gets distinct, balanced bytes;
+- two runs get different stack, clock-page and heap addresses.
+
+The `process` test runs `randtest` on a normal CPU.
+
+Limits: jitter under emulation depends on the host, and there is no entropy estimate per source beyond the fixed boot count. Disk and network interrupts are not stirred in yet.

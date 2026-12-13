@@ -24,6 +24,14 @@ pub mod sealbox;
 pub mod sign;
 pub mod update;
 
+/// SHA-256 over the concatenation of `parts` (for the kernel's entropy pool).
+pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for p in parts { h.update(p); }
+    h.finalize().into()
+}
+
 pub fn hex(b: &[u8]) -> String {
     const H: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(b.len() * 2);

@@ -36,7 +36,7 @@ Legend: [x] present, [~] partial, [ ] missing.
 - [x] Pipes, sockets API for user programs, Unix-domain sockets (ABI 1.7: pipes, and named local socket listeners with connect and accept giving two-way byte streams, on the channel handles; the connector's pid and uid on accept). No socket files in the file system, no datagram mode, no network sockets yet. Tested in QEMU
 - [x] A system-call filter per process (seccomp, pledge, sandbox profiles) (ABI 1.7: `restrict` with nine groups of calls, narrowing only, shared by threads and inherited by children, `Perm` or kill mode, three profiles). Filters by call and by the file-reaching flags of `mmap` and `spawn`, not by other arguments or paths; app manifests do not name a profile yet. Tested in QEMU
 - [x] Stable syscall versioning beyond the console ABI minor number, vDSO for the clock (ABI 1.7: `abi` reports the kernel ABI, `abi_query` gives each call's version or `NoSys`, written stability rules with host tests; a read-only clock page in every process, read without a system call). The page has 10 ms resolution and holds data, not code. Tested in QEMU
-- [~] Random: `getrandom` from the CPU generator (ABI 1.2). No kernel entropy pool or fallback source when the CPU lacks one
+- [x] Random: `getrandom` (ABI 1.2) from the kernel's ChaCha20 generator, seeded from the CPU generator mixed with an entropy pool (interrupt timing, firmware RNG, CPU jitter), or from the pool alone when the CPU has no generator. No per-source entropy estimate; disk and network interrupts not stirred in. Tested in QEMU with RDRAND and RDSEED off
 
 ## 4. File systems and storage
 - [x] AuraFS with journal, compression, snapshots and reflinks (opt-in v4), FAT32 and others readable

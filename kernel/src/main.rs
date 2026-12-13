@@ -17,6 +17,7 @@ mod paging;
 mod proc;
 mod shm;
 mod chan;
+mod entropy;
 mod swap;
 mod keyboard;
 mod mouse;
@@ -135,7 +136,7 @@ macro_rules! svclog {
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 51] = [
+static PROGRAMS: [(&str, &[u8]); 52] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -170,6 +171,7 @@ static PROGRAMS: [(&str, &[u8]); 51] = [
     ("filterkid", include_bytes!("../../target/signed/filterkid")),
     ("timetest", include_bytes!("../../target/signed/timetest")),
     ("timekid", include_bytes!("../../target/signed/timekid")),
+    ("randtest", include_bytes!("../../target/signed/randtest")),
     ("threadmem", include_bytes!("../../target/signed/threadmem")),
     ("blockhog", include_bytes!("../../target/signed/blockhog")),
     ("blocktest", include_bytes!("../../target/signed/blocktest")),
@@ -790,6 +792,29 @@ macro_rules! each { ($s:expr, $d:ident => $e:expr) => { match $s { Disk::Ata($d)
 fn onoff(b: bool) -> &'static str { if b { "on" } else { "off (CPU lacks it)" } }
 fn has_rdrand() -> bool { unsafe { core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0 } }
 
+/// Bytes the firmware's RNG protocol gave the entropy pool at boot (0: none).
+static FW_RNG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Stirs 64 bytes from EFI_RNG_PROTOCOL into the pool, if the firmware has it; returns how many.
+fn firmware_entropy() -> u64 {
+    use uefi::proto::rng::Rng;
+    let Ok(h) = uefi::boot::get_handle_for_protocol::<Rng>() else { return 0 };
+    let Ok(mut rng) = uefi::boot::open_protocol_exclusive::<Rng>(h) else { return 0 };
+    let mut buf = [0u8; 64];
+    if rng.get_rng(None, &mut buf).is_err() { return 0; }
+    for c in buf.chunks_exact(8) { entropy::add(u64::from_le_bytes(c.try_into().unwrap())); }
+    buf.fill(0);
+    64
+}
+
+/// A random word before the generator is seeded (KASLR, the heap cookie): the CPU generator mixed with the
+/// pool, or the pool alone after collecting its boot jitter samples.
+fn boot_entropy() -> u64 {
+    if let Some(w) = entropy::word() { return w; }
+    entropy::prime();
+    entropy::word().unwrap_or_else(entropy::pool_word)
+}
+
 /// Prefer the CPU's seed instruction; a supported CPU random instruction is
 /// also accepted. Failure is explicit and never replaced by a timer value.
 pub(crate) fn hardware_entropy() -> Option<u64> {
@@ -1162,7 +1187,7 @@ fn kaslr_move() -> Option<(u64, u64, u64)> {
     let header = unsafe { core::slice::from_raw_parts(base as *const u8, 4096) };
     let (rva, rsize) = arch::pe::reloc_dir(header)?;
     let size = size.div_ceil(4096) * 4096;
-    let seed = hardware_entropy()?;
+    let seed = boot_entropy();
     let (lo_limit, hi_limit) = (16u64 << 20, 4u64 << 30);
     let map = boot::memory_map(MemoryType::LOADER_DATA).ok()?;
     // Every 4 KiB-aligned place in free memory where the whole image fits; pick one of them at random.
@@ -1200,6 +1225,8 @@ fn kaslr_move() -> Option<(u64, u64, u64)> {
 fn efi_main() -> Status {
     serial::init();
     serial::write_line("");
+    // Firmware randomness (EFI_RNG_PROTOCOL), when there is one, goes into the entropy pool first.
+    FW_RNG.store(firmware_entropy(), Ordering::Relaxed);
     // Continue in a copy of the kernel at a random address; the firmware's copy is wiped once the kernel's own
     // page tables are in place (a failure on the way returns through it, so it stays intact until then).
     if let Some((old, new, size)) = if cfg!(feature = "no-kaslr") { None } else { kaslr_move() } {
@@ -1286,7 +1313,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     let pages = HEAP_MIB * 1024 * 1024 / 4096;
     let heap = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages)
         .expect("heap pages");
-    unsafe { heap::init(heap.as_ptr(), pages * 4096, hardware_entropy()) };
+    unsafe { heap::init(heap.as_ptr(), pages * 4096, Some(boot_entropy())) };
 
     klog!("{}", VERSION);
     let heap_ok = heap::self_test();
@@ -1420,10 +1447,18 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
 
     let now = rtc::read().with_offset(TZ_OFFSET_MIN);
     klog!("[ ok ] RTC {} (UTC+2)", now.iso());
-    if !aurora_crypto::rng::set_entropy(hardware_entropy) {
-        panic!("trusted CPU entropy unavailable; refusing to initialize storage or accounts");
+    let cpu_rng = hardware_entropy().is_some();
+    if !cpu_rng { entropy::prime(); }
+    if !aurora_crypto::rng::set_entropy(entropy::word) {
+        panic!("entropy unavailable; refusing to initialize storage or accounts");
     }
-    klog!("[ ok ] random: ChaCha20 DRBG seeded from CPU hardware RNG, fast key erasure");
+    let (events, jitter, _, _) = entropy::stats();
+    let fw = match FW_RNG.load(Ordering::Relaxed) { 0 => String::new(), n => format!(", {} bytes from the firmware", n) };
+    if cpu_rng {
+        klog!("[ ok ] random: ChaCha20 DRBG seeded from the CPU generator mixed with the entropy pool ({} events, {} jitter samples{}), fast key erasure", events, jitter, fw);
+    } else {
+        klog!("[warn] random: no CPU generator; ChaCha20 DRBG seeded from the entropy pool alone ({} events, {} jitter samples{}); interrupts keep adding to it", events, jitter, fw);
+    }
     if TEST_SERIAL { klog!("[warn] test serial tracing enabled; do not enter real credentials or data"); }
     klog!("[ ok ] crypto: Argon2id PINs, XChaCha20-Poly1305 files, X25519 escrow, Ed25519 programs (key {})", aurora_crypto::sign::fingerprint(SIGNING_PUB));
 

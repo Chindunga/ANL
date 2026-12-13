@@ -322,6 +322,7 @@ fn update_time_page(ticks: u64) {
 extern "sysv64" fn timer_rust(rsp: u64) -> u64 {
     crate::telemetry::wake();
     let ticks = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::entropy::add(ticks);
     update_time_page(ticks);
     crate::arch::pic::eoi(0);
     tick(0, rsp)
@@ -943,15 +944,15 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             if f.rsi == 0 || f.rsi > sysabi::RANDOM_MAX { f.rax = Errno::Inval.ret(); return rsp; }
             let Some(sp) = t.sp() else { f.rax = Errno::Fault.ret(); return rsp; };
             if !sp.user_buffer(f.rdi, f.rsi, true) { f.rax = Errno::Fault.ret(); return rsp; }
+            // From the kernel's ChaCha20 generator, seeded from the CPU generator and the entropy pool.
+            let mut buf = [0u8; sysabi::RANDOM_MAX as usize];
+            aurora_crypto::rng::fill(&mut buf[..f.rsi as usize]);
             let mut done = 0u64;
-            while done < f.rsi {
-                let Some(v) = crate::hardware_entropy() else { f.rax = Errno::NoSys.ret(); return rsp; };
-                for b in v.to_le_bytes() {
-                    if done == f.rsi { break; }
-                    unsafe { *(sp.translate_w(f.rdi + done).unwrap() as *mut u8) = b; }
-                    done += 1;
-                }
+            for &b in &buf[..f.rsi as usize] {
+                unsafe { *(sp.translate_w(f.rdi + done).unwrap() as *mut u8) = b; }
+                done += 1;
             }
+            buf.fill(0);
             f.rax = done;
             rsp
         }
@@ -2104,7 +2105,7 @@ pub fn answer(pid: u32, f: impl FnOnce(&mut Space) -> (u64, Option<(u64, Vec<u8>
 fn spawn_as(name: &str, elf: &[u8], uid: u32, user: &str, held: bool) -> Result<u32, String> {
     let mut sp = Space::new().ok_or_else(|| String::from("address space allocation failed"))?;
     // Address-space layout randomisation: the program image, the stack and the mmap area each start at a random page offset.
-    let rnd = |bits: u32| crate::hardware_entropy().map(|v| v & ((1u64 << bits) - 1)).unwrap_or(0);
+    let rnd = |bits: u32| aurora_crypto::rng::u64() & ((1u64 << bits) - 1);
     let entry = load(elf, &mut sp, rnd(12) * 4096).map_err(String::from)?;
     let stack_top = STACK_TOP - rnd(12) * 4096;
     for i in 1..=USTACK_PAGES { sp.map_user(stack_top - i * 4096, true, false).map_err(String::from)?; }
@@ -2131,6 +2132,7 @@ fn spawn_as(name: &str, elf: &[u8], uid: u32, user: &str, held: bool) -> Result<
         f.ss = sel.udata.0 as u64;
     }
     let root = sp.root;
+    let hbase = (aurora_crypto::rng::u64() & 0xFFFF) * 4096;
     without_interrupts(|| {
         let mut s = SCHED.lock();
         let slot = s.tasks.iter().position(|t| t.is_none()).ok_or_else(|| format!("process table full ({})", MAX))?;
@@ -2139,8 +2141,8 @@ fn spawn_as(name: &str, elf: &[u8], uid: u32, user: &str, held: bool) -> Result<
         let mut t = blank(pid, uid, name, user);
         if held { t.state = State::Sleeping(u64::MAX); }
         t.rsp = fp; t.cr3 = root; t.kstack_top = top; t.kstack = Some(kstack); t.space = Some(sp);
-        // The anonymous region starts at a random page offset (up to 256 MiB) when the CPU has a random source.
-        t.hbase = crate::hardware_entropy().map(|v| (v & 0xFFFF) * 4096).unwrap_or(0);
+        // The anonymous region starts at a random page offset (up to 256 MiB).
+        t.hbase = hbase;
         s.tasks[slot] = Some(t); woke();
         Ok(pid)
     })

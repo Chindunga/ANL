@@ -1501,6 +1501,11 @@ def process_smoke():
                     "writing the page ends the writer with a fault"]:
             if not re.search(r"timetest: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"timetest: {pat}")
         if "timekid: wrote the clock page" in log()[n:]: failures.append("timekid wrote the clock page")
+        # getrandom from the kernel generator and its seeding.
+        require(r"\[ ok \] random: ChaCha20 DRBG seeded from the CPU generator mixed with the entropy pool", 0)
+        n = q.mark(); q.run("run randtest"); wait_for(r"randtest: done", n, 60)
+        for pat in ["getrandom answers", "two draws differ and are not zero", "bits are balanced", "257 bytes are refused"]:
+            if not re.search(r"randtest: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"randtest: {pat}")
         n = q.mark(); q.run("run sigtest", r"sigtest: done")
         for pat in [r"sigtest: USR1 handler ran once", r"sigtest: USR2 ignored, still running", r"sigkid\[\d+\]: group \d+, session \d+, parent \d+",
                     r"sigkid: TERM handled, wait interrupted", r"sigtest: sigkid exited with code 7", r"sigtest: spin ended by TERM with code -15",
@@ -1763,6 +1768,45 @@ def kaslr_smoke():
     elif seen[0] == seen[1]: failures.append(f"kernel at the same address on both boots: {seen[0]:#x}")
     elif any(a % 4096 or a < 16 << 20 for a in seen): failures.append(f"kernel address out of range: {seen}")
 
+
+def entropy_smoke():
+    """A CPU without RDRAND or RDSEED: the kernel seeds its generator from the entropy pool alone, KASLR still
+    moves the kernel, and getrandom and address randomisation work."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"entropy workflow did not reach {pat!r}")
+        return m
+    disk = "target/entropy-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    q = Qemu("entropy", DISK=disk, CPU="max,rdrand=off,rdseed=off")
+    runs = []
+    try:
+        m = require(r"\[warn\] random: no CPU generator; ChaCha20 DRBG seeded from the entropy pool alone \((\d+) events, (\d+) jitter samples", 0, 180)
+        print("  pool:", m.group(1), "events,", m.group(2), "jitter samples")
+        require(r"\[ ok \] KASLR: kernel image", 0, 10)
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        for _ in range(2):
+            n = q.mark(); q.run("run randtest"); require(r"randtest: done", n, 60)
+            text = log()[n:]
+            for pat in ["getrandom answers", "two draws differ and are not zero", "bits are balanced", "257 bytes are refused"]:
+                if not re.search(r"randtest: " + re.escape(pat) + r" ok", text): failures.append(f"randtest: {pat}")
+            a = re.search(r"randtest: addresses stack (0x[0-9a-f]+) clock (0x[0-9a-f]+) heap (0x[0-9a-f]+)", text)
+            if a: runs.append(a.groups()); print("  addresses", *a.groups())
+    finally:
+        q.quit()
+    if len(runs) != 2: failures.append("randtest addresses missing")
+    elif any(x == y for x, y in zip(*runs)): failures.append(f"an address repeated between runs: {runs}")
+
+
+if os.environ.get("ONLY") == "entropy":
+    entropy_smoke()
+    print("FAILURES:", failures) if failures else print("ENTROPY SMOKE PASSED")
+    sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "kaslr":
     kaslr_smoke()
