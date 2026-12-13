@@ -144,7 +144,7 @@ Real captures: [sign-in](screenshots/qemu-36-virtio-signin.png),
 
 ## Limits, plainly
 
-- Only the two virtual display drivers are in user mode. AHCI, NVMe, USB, e1000 and
+- Only the two virtual display drivers and the e1000 Ethernet driver are in user mode. AHCI, NVMe, USB and
   HD Audio are still in the kernel and still ship inside the kernel image.
 - Selection is boot-time PCI only. No live Plug and Play rebinding, driver
   update service, Windows `.sys` loading, or WDDM/KMDF/UMDF ABI compatibility.

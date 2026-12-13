@@ -61,7 +61,7 @@ decoder's samples; the eighth reads and writes ext4, reads NTFS, writes exFAT
 over USB, moves a folder from ext4 to the stick, and hot-plugs a USB stick
 holding an ISO 9660 image; the seventh mounts, shares and edits a FAT32 disk and checks it on the
 host with `fsck.fat` and mtools; the first six, unchanged from 0.9.0, run on a q35 machine with SATA, NVMe,
-xHCI/EHCI/UHCI USB with hubs, keyboard, mouse and sticks, e1000 and HD Audio
+xHCI/EHCI/UHCI USB with hubs, keyboard, mouse and sticks and HD Audio (the e1000 Ethernet driver runs in ring 3)
 attached; the fourth boot sleeps and wakes twice, and every disk, including the USB sticks on xHCI, EHCI and UHCI, plus HD Audio, comes back after wake; the fifth checks the
 open-source components, including HTTP requests from the host; the sixth checks
 encryption at rest, Argon2id unlock, admin escrow, PIN lockout, signed and
@@ -320,7 +320,7 @@ held in a sorted table and resolved by binary search; dispatch is a single
 | `0x67` | read | buffer, capacity: wait for a console line |
 | `0x68` | call | request, reply: run one Aura call (the shell uses this) |
 | `0x69` | cpu | returns the CPU the caller runs on |
-| `0x80`-`0x85` | dev, cfg, map, dma, phys, screen | user-mode drivers only; see [docs/DRIVERS.md](docs/DRIVERS.md) |
+| `0x80`-`0x85`, `0x88` | dev, cfg, map, dma, phys, screen, nic | user-mode drivers only; see [docs/DRIVERS.md](docs/DRIVERS.md) |
 
 ## Hardware support
 Drivers are bound by PCI class at boot. "Verified" means exercised by
@@ -339,7 +339,7 @@ Drivers are bound by PCI class at boot. "Verified" means exercised by
 | USB input | HID boot keyboard and mouse | verified on xHCI, EHCI (mouse) and UHCI (keyboard behind a hub); the test drives the desktop through them |
 | USB storage | Mass storage, bulk-only, SCSI INQUIRY / READ CAPACITY / READ(10) / WRITE(10), unit-attention retry | verified: read on all three controllers, write on xHCI (exFAT stick checked by `fsck.exfat` afterwards) |
 | USB hot plug | xHCI port status change events: a stick plugged in is enumerated and mounted, a stick pulled out is unmounted | verified on an xHCI root port (QEMU `device_add` / `device_del`); not behind hubs, not on EHCI/UHCI |
-| Network | Intel e1000 (82540EM) driver, with smoltcp 0.12 on top: DHCP, ARP, ICMP echo, UDP, DNS (A records), TCP client (HTTP GET) and a TCP server (HTTP/1.0, 6 connections, `/public` only) | verified (`net ping`, `net dns example.com`, `net udp` to a host echo server, `net get` from a host web server; the host fetched files, a folder listing and 4 parallel requests from `net serve`, and `..` escapes were refused with 403) |
+| Network | Intel e1000 (82540EM) driver running in ring 3, with smoltcp 0.12 on top: DHCP, ARP, ICMP echo, UDP, DNS (A records), TCP client (HTTP GET) and a TCP server (HTTP/1.0, 6 connections, `/public` only) | verified (`net ping`, `net dns example.com`, `net udp` to a host echo server, `net get` from a host web server; the host fetched files, a folder listing and 4 parallel requests from `net serve`, and `..` escapes were refused with 403) |
 | PS/2 | keyboard and mouse | verified |
 | Audio | Intel HD Audio: CORB/RIRB codec verbs, codec walk (output pin, DAC, optional mixer, amps, EAPD), 48 kHz 16-bit stereo output stream with a 512 KiB cyclic DMA ring, LPIB position as the playback clock | verified in QEMU (`intel-hda` + `hda-duplex`): the card's output, recorded by QEMU's wav backend, matches the decoded track at 124 dB SNR |
 | Graphics | any GPU through the UEFI framebuffer; virtio GPU (virtio 1.0, 2D scanout) through the user-mode `virtio-gpu` driver when the firmware gives no framebuffer | framebuffer verified; virtio-gpu verified in QEMU (`-vga none -device virtio-gpu-pci`), including restart and sleep/wake; no native Intel/AMD/NVIDIA driver |

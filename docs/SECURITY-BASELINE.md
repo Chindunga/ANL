@@ -22,7 +22,7 @@ cannot sign in. Enrollment cannot reset an existing installation.
   timing-only fallback. CPUs or hypervisors that do not provide usable
   `RDSEED` or `RDRAND` cannot run this kernel as configured. The design trusts
   the CPU and hypervisor; it does not claim independent entropy attestation.
-- **Identifiers:** e1000 uses a fresh, locally administered unicast MAC
+- **Identifiers:** the ring-3 e1000 driver uses a kernel-chosen a fresh, locally administered unicast MAC
   per boot, including for DHCP, and reuses it across S3 resume. Network
   stack randomness comes from the kernel generator. This reduces passive
   link-layer tracking. It does not
