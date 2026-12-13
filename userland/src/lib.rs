@@ -95,6 +95,13 @@ pub fn sock_listen(name: &str, public: bool) -> Result<u32, Errno> {
 pub fn sock_connect(name: &str) -> Result<u32, Errno> {
     checked(syscall(sysabi::SYS_SOCK_CONNECT, name.as_ptr() as u64, name.len() as u64)).map(|h| h as u32)
 }
+/// System-call filter (ABI 1.7): keep only the `sysabi::ALLOW_*` groups in `allow`; with `kill`, a refused call
+/// ends the process. The set only shrinks; returns the one in force.
+pub fn restrict(allow: u32, kill: bool) -> Result<u32, Errno> {
+    checked(syscall(sysabi::SYS_RESTRICT, allow as u64, if kill { sysabi::RESTRICT_KILL } else { 0 })).map(|a| a as u32)
+}
+/// The groups of calls this process may still use, and whether a refused call ends it.
+pub fn allowed() -> (u32, bool) { let v = syscall(sysabi::SYS_GETID, sysabi::ID_ALLOW, 0); (v as u32, v >> 63 != 0) }
 /// Takes the next connection: (its handle, the connector's pid, the connector's uid). `Again` when none.
 pub fn sock_accept(l: u32) -> Result<(u32, u32, u32), Errno> {
     let mut out = [0u32; 2];

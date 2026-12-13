@@ -1483,6 +1483,15 @@ def process_smoke():
                     "connections never accepted see Pipe", "the name went with the listener", "the child's bytes came through the pipe in order",
                     "the child connected by name and was answered", "the child saw the server close", "the pipe reads Pipe once the child has ended"]:
             if not re.search(r"socktest: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"socktest: {pat}")
+        # ABI 1.7 system-call filter.
+        n = q.mark(); q.run("run filtertest"); wait_for(r"filtertest: done", n, 120)
+        for pat in ["a process starts with every group", "an unknown bit or flag is refused", "giving up sockets, files and signals",
+                    "a socket call is refused with Perm", "a file mapping is refused", "a spawn by path is refused", "kill is refused",
+                    "pipes still work", "anonymous memory still works", "a group cannot be taken back", "a thread shares the filter",
+                    "a child inherits the filter", "the child's socket call is refused", "kill mode ends the child on a forbidden call",
+                    "the child's narrowing left this process alone"]:
+            if not re.search(r"filtertest: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"filtertest: {pat}")
+        if "filterkid: still running" in log()[n:]: failures.append("filterkid ran on after a forbidden call")
         n = q.mark(); q.run("run sigtest", r"sigtest: done")
         for pat in [r"sigtest: USR1 handler ran once", r"sigtest: USR2 ignored, still running", r"sigkid\[\d+\]: group \d+, session \d+, parent \d+",
                     r"sigkid: TERM handled, wait interrupted", r"sigtest: sigkid exited with code 7", r"sigtest: spin ended by TERM with code -15",

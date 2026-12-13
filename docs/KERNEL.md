@@ -222,3 +222,37 @@ Limits:
 - Network sockets do not exist yet.
 
 Program `socktest` covers partial writes and reads, the 64 KiB limit, waiting for room, closed ends, a pipe to `sockkid` started with the write end, names (taken, unknown, too long), a connection to itself both ways with the peer's pid and uid, the backlog, closing the listener, and a child connecting by name (QEMU `process` test). The `Acces` check for another user's listener is not covered by a test.
+
+### System-call filter
+
+`restrict(allow, flags)` (0xa8) is a per-process filter in the style of OpenBSD's `pledge`. The calls fall into groups:
+
+| Group | Calls |
+|---|---|
+| `ALLOW_CONSOLE` | `say`, `read` |
+| `ALLOW_MEMORY` | anonymous and shared-memory mappings, `mem_grow`, `mem_shrink`, `shm_*`, `pageout`, `set_tls` |
+| `ALLOW_FILES` | `call` (files, users, packages), `mmap` with `MAP_FILE`, `msync`, `spawn` with `SPAWN_PATH` |
+| `ALLOW_PROC` | `spawn`, `thread` |
+| `ALLOW_SIGNAL` | `kill`, `sigaction`, `setpgid`, `setsid`, `nice`, `setprio`, `affinity` |
+| `ALLOW_IPC` | messages, channels, pipes, `handle_close` |
+| `ALLOW_SOCKET` | `sock_listen`, `sock_connect`, `sock_accept` |
+| `ALLOW_SERVICE` | `svc_report` |
+| `ALLOW_DRIVER` | the driver calls |
+
+Some calls stay allowed whatever the filter says: ending, ids, the clock, sleeping, yielding, `wait`, `futex`, `getrandom`, `sigreturn`, `rlimit_cpu`, the memory counters and `restrict` itself.
+
+How it behaves:
+- **Narrowing only:** the call keeps only the groups in `allow` that the process still has, so a group given up never comes back. It returns the set now in force.
+- **Who it covers:** every thread of the process, including threads started before the call. Children started with `spawn` inherit the filter before their first instruction.
+- **Refused calls:** a call outside the set returns `Perm`. With `RESTRICT_KILL`, it ends the process with exit code -31 (`EXIT_SYSCALL_DENIED`) instead, and kill mode cannot be turned off.
+- **Reading it back:** `getid` selector 9 returns the set, with bit 63 set in kill mode.
+- **Profiles:** `PROFILE_COMPUTE` (console and memory), `PROFILE_FILTER` (plus IPC) and `PROFILE_SERVER` (plus sockets) are ready-made sets.
+
+The check runs first in the system-call path, before any other work. The table in `abi/syscall.rs` assigns every call a group; a host test makes sure none is missed and that the driver calls are exactly the driver group.
+
+Limits:
+- It filters by call and by the two flags that reach files. It does not filter other arguments, as a seccomp program could.
+- Paths are not limited the way `unveil` limits them.
+- App manifests do not set a profile yet.
+
+Program `filtertest` (with `filterkid`) covers giving up groups, refused calls and flags, no way back, a thread that was already running, inheritance by a child, and kill mode (QEMU `process` test).

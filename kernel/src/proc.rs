@@ -105,6 +105,8 @@ struct Task {
     /// `chan_wait` (ABI 1.6): the channels and whether the message queue are watched, the deadline kept across
     /// restarts of the call, and whether this process's handles were closed when it ended.
     cwait: [u32; sysabi::WAIT_MAX], cmail: bool, cuntil: u64, hclosed: bool,
+    /// System-call filter (ABI 1.7): the groups of calls still allowed, and whether a refused call ends the process.
+    allow: u32, strict: bool,
 }
 
 /// What a signal frame on the user stack holds: the whole saved frame.
@@ -173,7 +175,7 @@ fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
         heap: 0, mbox: [[0; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [0; sysabi::MSG_DEPTH], mhead: 0, mcount: 0,
         notify_exit: false, exit_told: false,
         sig_pending: 0, sig_handlers: [0; 32], sig_tramp: 0, in_handler: false, pgid: pid, sid: pid,
-        cwait: [0; sysabi::WAIT_MAX], cmail: false, cuntil: 0, hclosed: false }
+        cwait: [0; sysabi::WAIT_MAX], cmail: false, cuntil: 0, hclosed: false, allow: sysabi::ALLOW_ALL, strict: false }
 }
 
 /// Registers the running kernel as task 0 (pid 0), pinned to CPU 0.
@@ -604,7 +606,31 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
     let cpu = smp::cpu();
     let mut s = SCHED.lock();
     let cur = s.cur[cpu];
+    // The system-call filter (ABI 1.7): a group the process gave up is refused before anything else runs.
+    {
+        let t = s.tasks[cur].as_mut().unwrap();
+        let need = sysabi::needs(f.rax, f.rdx, f.r10);
+        if need != 0 && t.allow & need != need {
+            if !t.strict { f.rax = Errno::Perm.ret(); return rsp; }
+            let now = TICKS.load(Ordering::Relaxed);
+            t.state = State::Dead;
+            t.died = now;
+            t.code = sysabi::EXIT_SYSCALL_DENIED;
+            let g = t.group;
+            end_group(&mut s, g, sysabi::EXIT_SYSCALL_DENIED);
+            return switch(&mut s, cpu, rsp);
+        }
+    }
     match f.rax {
+        sysabi::SYS_RESTRICT => {
+            if f.rsi & !sysabi::RESTRICT_KILL != 0 || f.rdi > u32::MAX as u64 { f.rax = Errno::Inval.ret(); return rsp; }
+            let t = s.tasks[cur].as_ref().unwrap();
+            let (g, allow, strict) = (t.group, t.allow & f.rdi as u32, t.strict || f.rsi & sysabi::RESTRICT_KILL != 0);
+            // The whole process: every thread, now and later (new threads copy the leader).
+            for x in s.tasks.iter_mut().flatten() { if x.group == g { x.allow = allow; x.strict = strict; } }
+            f.rax = allow as u64;
+            rsp
+        }
         SYS_SAY => {
             let (ptr, len) = (f.rdi, f.rsi.min(4096));
             let t = s.tasks[cur].as_mut().unwrap();
@@ -691,6 +717,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                 }
                 sysabi::ID_TICKS => t.ticks,
                 sysabi::ID_NICE => (t.nice as i64 + 20) as u64,
+                sysabi::ID_ALLOW => t.allow as u64 | (t.strict as u64) << 63,
                 _ => Errno::Inval.ret(),
             };
             rsp
@@ -1860,9 +1887,10 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> R
                     Ok(pid) => {
                         without_interrupts(|| {
                             let mut s = SCHED.lock();
-                            // A child joins its parent's process group and session.
-                            let (pg, sd) = s.tasks.iter().flatten().find(|p| p.pid == j.pid).map_or((pid, pid), |p| (p.pgid, p.sid));
-                            if let Some(c) = find(&mut s, pid) { c.parent = j.pid; c.prio = j.prio; c.nice = j.nice; c.pgid = pg; c.sid = sd; }
+                            // A child joins its parent's process group and session,
+                            // and keeps its system-call filter, so a restricted process cannot escape it by starting another.
+                            let (pg, sd, al, st) = s.tasks.iter().flatten().find(|p| p.pid == j.pid).map_or((pid, pid, sysabi::ALLOW_ALL, false), |p| (p.pgid, p.sid, p.allow, p.strict));
+                            if let Some(c) = find(&mut s, pid) { c.parent = j.pid; c.prio = j.prio; c.nice = j.nice; c.pgid = pg; c.sid = sd; c.allow = al; c.strict = st; }
                         });
                         // SPAWN_HANDLE: the child's handle 0, given before its first instruction.
                         if j.req.2 & sysabi::SPAWN_HANDLE != 0 { let _ = crate::chan::give(j.group, j.req.3 as u32, pid); }
@@ -1875,7 +1903,10 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> R
             }
         } else {
             match make_thread(&j.tname, j.uid, &j.user, j.req, j.group, j.share, j.cr3, j.prio) {
-                Ok(pid) => { without_interrupts(|| if let Some(c) = find(&mut SCHED.lock(), pid) { c.nice = j.nice; }); pid as u64 }
+                Ok(pid) => {
+                    without_interrupts(|| if let Some(c) = find(&mut SCHED.lock(), pid) { c.nice = j.nice; });
+                    pid as u64
+                }
                 Err(_) => Errno::NoMem.ret() }
         };
         without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, j.pid) { if t.state == State::Grow { complete(t, 0, 0, &[], ret); } } });
@@ -1989,6 +2020,8 @@ fn make_thread(name: &[u8; 16], uid: u32, user: &str, req: (u64, u64, u64, u64),
         t.name = *name;
         t.rsp = fp; t.cr3 = cr3; t.kstack_top = top; t.kstack = Some(kstack);
         t.group = group; t.share = share; t.prio = prio;
+        // The filter is the process's: set before the thread can run.
+        if let Some(l) = s.tasks.iter().flatten().find(|l| l.pid == group) { t.allow = l.allow; t.strict = l.strict; }
         s.tasks[slot] = Some(t); woke();
         Ok(pid)
     })

@@ -34,7 +34,7 @@ Legend: [x] present, [~] partial, [ ] missing.
 - [x] Messages: 4 deep, 120 bytes, blocking receive with timeout (ABI 1.2), same user or admin. Larger messages go through channels (below)
 - [x] Larger messages and capability transfer, channels or ports with endpoints, a select or poll across sources (ABI 1.6: channels with two endpoints and per-process handles, 4 KiB messages carrying up to 4 handles, `chan_wait` across 8 handles and the message queue, a handle passed to a child at spawn). Tested in QEMU
 - [x] Pipes, sockets API for user programs, Unix-domain sockets (ABI 1.7: pipes, and named local socket listeners with connect and accept giving two-way byte streams, on the channel handles; the connector's pid and uid on accept). No socket files in the file system, no datagram mode, no network sockets yet. Tested in QEMU
-- [ ] A system-call filter per process (seccomp, pledge, sandbox profiles). Only `call` is policy checked today
+- [x] A system-call filter per process (seccomp, pledge, sandbox profiles) (ABI 1.7: `restrict` with nine groups of calls, narrowing only, shared by threads and inherited by children, `Perm` or kill mode, three profiles). Filters by call and by the file-reaching flags of `mmap` and `spawn`, not by other arguments or paths; app manifests do not name a profile yet. Tested in QEMU
 - [ ] Stable syscall versioning beyond the console ABI minor number, vDSO for the clock
 - [~] Random: `getrandom` from the CPU generator (ABI 1.2). No kernel entropy pool or fallback source when the CPU lacks one
 

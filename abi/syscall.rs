@@ -117,6 +117,64 @@ pub const SOCK_PUBLIC: u64 = 1;
 /// Largest local socket name, connections a listener holds before `connect` gets `Again`.
 pub const SOCK_NAME_MAX: usize = 64;
 pub const SOCK_BACKLOG: usize = 8;
+/// `restrict(allow, flags)` (ABI 1.7): the system-call filter. A process keeps only the groups of calls in
+/// `allow` that it still has (the set can only shrink); threads share it and children inherit it. A call outside
+/// the set returns `Perm`, or with `RESTRICT_KILL` ends the process with `EXIT_SYSCALL_DENIED`. Returns the set
+/// now in force.
+pub const SYS_RESTRICT: u64 = 0xa8;
+/// Console text: `say`, `read`.
+pub const ALLOW_CONSOLE: u32 = 1 << 0;
+/// Memory: anonymous and shared-memory mappings, `mem_grow`, `mem_shrink`, `shm_*`, `pageout`, `set_tls`.
+pub const ALLOW_MEMORY: u32 = 1 << 1;
+/// Files and the system service: `call`, `mmap` with `MAP_FILE`, `msync`, `spawn` with `SPAWN_PATH`.
+pub const ALLOW_FILES: u32 = 1 << 2;
+/// New processes and threads: `spawn`, `thread`.
+pub const ALLOW_PROC: u32 = 1 << 3;
+/// Acting on processes: `kill`, `sigaction`, `setpgid`, `setsid`, `nice`, `setprio`, `affinity`.
+pub const ALLOW_SIGNAL: u32 = 1 << 4;
+/// Messages, channels and pipes: `msg_*`, `chan_*`, `handle_close`, `pipe_create`.
+pub const ALLOW_IPC: u32 = 1 << 5;
+/// Local sockets: `sock_listen`, `sock_connect`, `sock_accept`.
+pub const ALLOW_SOCKET: u32 = 1 << 6;
+/// The service manager's `svc_report`.
+pub const ALLOW_SERVICE: u32 = 1 << 7;
+/// Device driver calls (for processes the kernel granted a device).
+pub const ALLOW_DRIVER: u32 = 1 << 8;
+/// Every group; the set a process starts with.
+pub const ALLOW_ALL: u32 = (1 << 9) - 1;
+/// Profiles: pure computation that prints; a filter that also talks through the handles it was given; a local
+/// server that also takes socket connections.
+pub const PROFILE_COMPUTE: u32 = ALLOW_CONSOLE | ALLOW_MEMORY;
+pub const PROFILE_FILTER: u32 = PROFILE_COMPUTE | ALLOW_IPC;
+pub const PROFILE_SERVER: u32 = PROFILE_FILTER | ALLOW_SOCKET;
+/// `restrict` flag: a call outside the set ends the process instead of returning `Perm`. Cannot be undone.
+pub const RESTRICT_KILL: u64 = 1;
+/// Exit code of a process ended by its filter (minus the POSIX SIGSYS number).
+pub const EXIT_SYSCALL_DENIED: i64 = -31;
+/// The `getid` selector for the filter: the allowed groups, with bit 63 set in kill mode.
+pub const ID_ALLOW: u64 = 9;
+
+/// The group of calls a system call needs (0: always allowed). `a3` and `a4` are its third and fourth arguments,
+/// for the flags that make `mmap` and `spawn` reach files.
+pub const fn needs(nr: u64, a3: u64, a4: u64) -> u32 {
+    match nr {
+        SYS_UP | SYS_END | SYS_PID | SYS_YIELD | SYS_SLEEP | SYS_CPU | SYS_CONSOLE_ABI | SYS_GETID | SYS_CLOCK | SYS_MEM_INFO | SYS_MEM_STAT
+        | SYS_GETRANDOM | SYS_SIGRETURN | SYS_WAIT | SYS_FUTEX | SYS_RLIMIT_CPU | SYS_RESTRICT => 0,
+        SYS_SAY | SYS_READ => ALLOW_CONSOLE,
+        SYS_MMAP if a4 & MAP_FILE != 0 => ALLOW_FILES,
+        SYS_MEM_GROW | SYS_MEM_SHRINK | SYS_SET_TLS | SYS_MMAP | SYS_MUNMAP | SYS_MPROTECT | SYS_SHM_OPEN | SYS_SHM_UNLINK | SYS_PAGEOUT => ALLOW_MEMORY,
+        SYS_CALL | SYS_MSYNC => ALLOW_FILES,
+        SYS_SPAWN if a3 & SPAWN_PATH != 0 => ALLOW_PROC | ALLOW_FILES,
+        SYS_SPAWN | SYS_THREAD => ALLOW_PROC,
+        SYS_KILL | SYS_SIGACTION | SYS_SETPGID | SYS_SETSID | SYS_NICE | SYS_SETPRIO | SYS_AFFINITY => ALLOW_SIGNAL,
+        SYS_MSG_SEND | SYS_MSG_RECV | SYS_CHAN_CREATE | SYS_CHAN_WRITE | SYS_CHAN_READ | SYS_CHAN_WAIT | SYS_HANDLE_CLOSE | SYS_PIPE_CREATE => ALLOW_IPC,
+        SYS_SOCK_LISTEN | SYS_SOCK_CONNECT | SYS_SOCK_ACCEPT => ALLOW_SOCKET,
+        SYS_SVC_REPORT => ALLOW_SERVICE,
+        SYS_DEV | SYS_CFG | SYS_MAP | SYS_DMA | SYS_PHYS | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE | SYS_NIC => ALLOW_DRIVER,
+        // Unknown numbers fail on their own; the filter does not change that.
+        _ => 0,
+    }
+}
 
 /// Signal numbers (the POSIX values). Others are refused with `Inval`.
 pub const SIGHUP: u64 = 1;
@@ -370,6 +428,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_SOCK_LISTEN, name: "sock_listen", args: "name, len, flags", class: Class::Ipc, who: Who::Any, about: "make a local socket listener named by up to 64 bytes; SOCK_PUBLIC lets every user connect, else the caller's user and the admin; Exist if the name is taken; the name goes when the handle closes; returns its handle (ABI 1.7)" },
     Sys { nr: SYS_SOCK_CONNECT, name: "sock_connect", args: "name, len", class: Class::Ipc, who: Who::Any, about: "connect to a local socket listener: returns the handle of a two-way byte stream whose other end waits for sock_accept; NoEnt, Acces, or Again when 8 are waiting (ABI 1.7)" },
     Sys { nr: SYS_SOCK_ACCEPT, name: "sock_accept", args: "listener, out", class: Class::Ipc, who: Who::Any, about: "take the next connection: returns its handle and writes the connector's pid and uid (u32 each) to out unless it is 0; Again when none; chan_wait on a listener waits for one (ABI 1.7)" },
+    Sys { nr: SYS_RESTRICT, name: "restrict", args: "allow, flags", class: Class::Process, who: Who::Any, about: "system-call filter: keep only the groups of calls in allow (ALLOW_* bits; the set only shrinks, threads share it, children inherit it); others return Perm, or with RESTRICT_KILL end the process with code -31; returns the set in force (ABI 1.7)" },
     Sys { nr: SYS_MSYNC, name: "msync", args: "addr", class: Class::Memory, who: Who::Any, about: "write a file mapping made with MAP_WRITEBACK back to its file, with the caller's write rights; the file keeps its length (ABI 1.5)" },
     Sys { nr: SYS_SHM_OPEN, name: "shm_open", args: "name, len, pages, flags", class: Class::Memory, who: Who::Any, about: "create (SHM_CREATE, SHM_EXCL) or open a named shared object of the caller's user; returns its id" },
     Sys { nr: SYS_SHM_UNLINK, name: "shm_unlink", args: "name, len", class: Class::Memory, who: Who::Any, about: "remove a shared object's name; its pages are freed when the last mapping goes" },
@@ -407,4 +466,19 @@ mod tests {
     }
     #[test]
     fn lookup_finds_calls() { assert_eq!(lookup(SYS_MEM_GROW).unwrap().name, "mem_grow"); assert!(lookup(0x01).is_none()); }
+    #[test]
+    fn every_call_has_a_filter_group() {
+        let basic = [SYS_UP, SYS_END, SYS_PID, SYS_YIELD, SYS_SLEEP, SYS_CPU, SYS_CONSOLE_ABI, SYS_GETID, SYS_CLOCK, SYS_MEM_INFO, SYS_MEM_STAT,
+            SYS_GETRANDOM, SYS_SIGRETURN, SYS_WAIT, SYS_FUTEX, SYS_RLIMIT_CPU, SYS_RESTRICT];
+        for c in TABLE.iter() {
+            let g = needs(c.nr, 0, 0);
+            assert_eq!(g == 0, basic.contains(&c.nr), "{}", c.name);
+            assert_eq!(g == ALLOW_DRIVER, matches!(c.who, Who::Driver), "{}", c.name);
+            assert_eq!(g & !ALLOW_ALL, 0);
+        }
+        assert_eq!(needs(SYS_MMAP, 0, MAP_SHM), ALLOW_MEMORY);
+        assert_eq!(needs(SYS_MMAP, 0, MAP_FILE), ALLOW_FILES);
+        assert_eq!(needs(SYS_SPAWN, SPAWN_PATH, 0), ALLOW_PROC | ALLOW_FILES);
+        assert_eq!(needs(SYS_SPAWN, SPAWN_HANDLE, 0), ALLOW_PROC);
+    }
 }
