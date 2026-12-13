@@ -17,6 +17,21 @@ pub const TIMER_VECTOR: u8 = 0x40;
 pub const SPURIOUS_VECTOR: u8 = 0xFF;
 /// Inter-processor interrupt that makes a CPU drop all its cached user translations.
 pub const FLUSH_VECTOR: u8 = 0xFD;
+/// Inter-processor interrupt that makes an idle CPU look for work at once instead of at its next tick.
+pub const RESCHED_VECTOR: u8 = 0xFC;
+pub static RESCHEDS: AtomicU64 = AtomicU64::new(0);
+/// Sends the reschedule interrupt to one application processor.
+pub fn resched(cpu: usize) {
+    if cpu == 0 || cpu >= MAXCPU || !ap_online(cpu) { return; }
+    let id = apic_id_of(cpu);
+    if id == u32::MAX { return; }
+    RESCHEDS.fetch_add(1, Ordering::Relaxed);
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        lapic_write(0x310, id << 24);
+        // Fixed delivery, physical destination, level assert.
+        lapic_write(0x300, 0x4000 | RESCHED_VECTOR as u32);
+    });
+}
 static FLUSH_ACKS: AtomicU64 = AtomicU64::new(0);
 pub static SHOOTDOWNS: AtomicU64 = AtomicU64::new(0);
 

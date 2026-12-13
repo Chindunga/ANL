@@ -28,6 +28,7 @@ pub fn init() {
         unsafe { idt[crate::smp::TIMER_VECTOR].set_handler_addr(x86_64::VirtAddr::new(crate::proc::apic_timer_entry())); }
         idt[crate::smp::SPURIOUS_VECTOR].set_handler_fn(apic_spurious);
         idt[crate::smp::FLUSH_VECTOR].set_handler_fn(flush_ipi);
+        unsafe { idt[crate::smp::RESCHED_VECTOR].set_handler_addr(x86_64::VirtAddr::new(crate::proc::resched_entry())); }
         idt
     }).load();
 }

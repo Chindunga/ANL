@@ -1470,6 +1470,30 @@ def process_smoke():
             require(pat, n)
         if re.search(r"sigtest: [^\n]*BAD|sigtest: [^\n]*WRONG|GONE", log()[n:]):
             raise RuntimeError("signal test reported a failure")
+        # ABI 1.5: nice values and the real-time class, first as the user, then as the admin.
+        n = q.mark(); q.run("run rttest"); require(r"rttest: done", n)
+        for pat in [r"rttest: running as a user", r"rttest: nice raised to 5, was 0", r"rttest: nice 20 refused", r"rttest: nice of initd refused",
+                    r"rttest: lowering nice needs the admin", r"rttest: real-time needs the admin", r"rttest: nice 5 ran \d+ ticks, nice 19 ran \d+ ticks",
+                    r"rttest: nice share ok", r"rttest: 10 spawns in \d+ ms; \d+ scheduler passes, \d+ timer scans, \d+ reschedule interrupts",
+                    r"rttest: timer scan only when due ok"]:
+            require(pat, n)
+        # ABI 1.5: spawn of signed program and package files by path.
+        q.run("dup /bin/hello /home/alice/hello"); q.run("dup /bin/hello /home/alice/renamed")
+        n = q.mark(); q.run("run execer"); require(r"execer: done", n)
+        for pat in [r"execer: /bin/hello ran, code 0", r"execer: /home/alice/hello ran, code 0", r"execer: /System/Library/Packages/hello-tool.aap ran, code 0",
+                    r"execer: bin/hello refused \(relative path\)", r"execer: /bin/\.\./bin/hello refused \(dotted path\)",
+                    r"execer: /bin/nosuch refused \(no such file\)", r"execer: /bin/aush refused \(the shell\)", r"execer: /bin/initd refused \(initd\)",
+                    r"execer: /home/alice/renamed refused \(signature names another program\)"]:
+            require(pat, n)
+        if re.search(r"execer: [^\n]*BAD", log()[n:]):
+            raise RuntimeError("spawn by path reported a failure")
+        q.run("become admin 0000", r"admin"); time.sleep(1.5)
+        n = q.mark(); q.run("run rttest"); require(r"rttest: done", n)
+        for pat in [r"rttest: running as the admin", r"rttest: admin lowered nice to -5", r"rttest: normal ran \d+ ticks, real-time ran \d+ ticks",
+                    r"rttest: real-time first ok", r"rttest: real-time limit left the normal task CPU time"]:
+            require(pat, n)
+        if re.search(r"rttest: [^\n]*BAD", log()):
+            raise RuntimeError("scheduling test reported a failure")
         time.sleep(0.5); q.shot("process-model")
     finally:
         q.quit()

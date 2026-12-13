@@ -103,3 +103,27 @@ Service manager: the kernel starts initd at boot under the system account (uid 9
 - initd (pid 1) cannot be signalled by anyone.
 
 Not done yet: signal masks, stop and continue, signals to single threads, and a queue for repeated signals (pending signals of one kind merge).
+
+### Nice values and the real-time class
+
+Call 0x9d `nice(pid, value)` sets a nice value from -20 to 19 (passed as two's complement) on a process of the same user (admin: any user process; never initd or a driver). Raising it is always allowed; lowering it needs the admin. It returns the old value plus 20, so the result is never mistaken for an error. Children and threads inherit the nice value and class. `getid` selector 7 returns the caller's CPU ticks (10 ms), selector 8 its nice value plus 20.
+
+Within one score the scheduler runs the task with the least weighted run time: each tick adds 1024 × 1024 / weight, with weights from 88761 (nice -20) through 1024 (nice 0) to 15 (nice 19). Aging still applies, so a nice 19 task gets at least about one tick in nine against a busy nice 0 task. A task back from sleep is moved up to a few ticks behind the others on that CPU, so it cannot hold the CPU while it catches up.
+
+`setprio` class 3 (`PRIO_REALTIME`, admin only) runs before every other class, round robin among real-time tasks. Each CPU allows real-time tasks at most 95 ticks of every 100 (`RT_SHARE`); for the rest of that second they only run when nothing else wants the CPU.
+
+Measured in QEMU (2 CPUs, both spinners pinned to CPU 1 for 1.5 s): nice 5 against nice 19 ran 119 and 30 ticks; a normal spinner against a real-time one ran 5 and 144 ticks.
+
+### Timers and wake-ups
+
+The scheduler keeps the earliest timeout of any sleeping or waiting task (`sleep`, `msg_recv`, `futex`) and scans the task table for expired timeouts only once that time has passed; a task registers its timeout when it blocks. Child waits are checked only while some task waits for a child. When a task becomes ready outside a scheduler pass (a message, a futex wake, a signal, a finished child, a completed spawn or memory request, a new thread), idle application processors that could run it get a reschedule interrupt (vector 0xFC) and switch to it at once instead of at their next 10 ms tick. CPU 0 is never sent one; it runs the kernel task and its own timer.
+
+`mem_stat` selectors 17 to 19 count scheduler passes, timer scans and reschedule interrupts. In QEMU, ten spawns of `hello` and a half-second sleep took 702 scheduler passes, 167 timer scans and 176 reschedule interrupts.
+
+Still a scan: picking the next task walks the task table (up to 64 entries) on every pass; there are no per-CPU run queues.
+
+### Starting programs from files
+
+`spawn(path, len, SPAWN_PATH)` (flag 1) starts a program from a file instead of the built-in table. The path is absolute, at most 255 bytes, with no `.` or `..` parts; its last part is the program's name and follows the name rules (letters, digits, `-`, `_`, `.`), and `aush` and `initd` are refused (`Inval`). The kernel task reads the file with the caller's user rights (`NoEnt` if missing, `Acces` if the file system denies it, `TooBig` past 4 MiB). A program started from an app package must also hold the right to read the file under its app permissions; built-in programs only need the file system's permission. The file must be a program signed by the build key under that same name, or a signed app package, which starts as that app with its declared permissions. A renamed or altered program is refused with `Acces`. The child is counted like any other (at most 8) and joins the caller's group and session.
+
+Not done: `exec` that replaces the caller's image, arguments and environment for the new program, `fork`, and signatures by keys other than the build key.

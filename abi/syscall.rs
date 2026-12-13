@@ -50,6 +50,12 @@ pub const SYS_GETRANDOM: u64 = 0x76;
 pub const SYS_KILL: u64 = 0x77;
 pub const SYS_MEM_SHRINK: u64 = 0x78;
 pub const SYS_SPAWN: u64 = 0x79;
+/// `spawn` flag (ABI 1.5): the name is an absolute path to a signed program or package file (up to `PATH_MAX` bytes),
+/// read with the caller's access rights.
+pub const SPAWN_PATH: u64 = 1;
+pub const PATH_MAX: u64 = 255;
+/// Largest program file `spawn` will read.
+pub const SPAWN_FILE_MAX: u64 = 4 << 20;
 pub const SYS_WAIT: u64 = 0x7a;
 pub const SYS_THREAD: u64 = 0x7b;
 pub const SYS_FUTEX: u64 = 0x7c;
@@ -78,6 +84,8 @@ pub const SYS_SIGRETURN: u64 = 0x9a;
 pub const SYS_SETPGID: u64 = 0x9b;
 /// `setsid()`: a new session and group led by the caller; returns the session id.
 pub const SYS_SETSID: u64 = 0x9c;
+/// nice(pid, value) (ABI 1.5): value -20..=19 as two's complement; returns the old value plus 20.
+pub const SYS_NICE: u64 = 0x9d;
 
 /// Signal numbers (the POSIX values). Others are refused with `Inval`.
 pub const SIGHUP: u64 = 1;
@@ -130,6 +138,10 @@ pub const STAT_DISK_PAGES: u64 = 13;
 pub const STAT_DISK_READS: u64 = 14;
 pub const STAT_DISK_WRITES: u64 = 15;
 pub const STAT_SHOOTDOWNS: u64 = 16;
+/// Scheduler counters (ABI 1.5): passes of the scheduler, full scans for expired timers, reschedule interrupts sent to idle CPUs.
+pub const STAT_SCHED_PASSES: u64 = 17;
+pub const STAT_TIMER_SCANS: u64 = 18;
+pub const STAT_RESCHEDS: u64 = 19;
 /// `pageout` flag: also move pages that do not compress (they wait uncompressed for the disk).
 pub const PAGEOUT_FORCE: u64 = 1;
 /// Limits: pages and regions one process may map with `mmap`, pages in one shared object, objects in the system.
@@ -157,6 +169,12 @@ pub const MAX_THREADS: usize = 8;
 pub const PRIO_LOW: u64 = 0;
 pub const PRIO_NORMAL: u64 = 1;
 pub const PRIO_HIGH: u64 = 2;
+/// Real-time class (ABI 1.5, admin only): runs before every other class, up to `RT_SHARE` percent of each second per CPU.
+pub const PRIO_REALTIME: u64 = 3;
+pub const RT_SHARE: u64 = 95;
+/// Nice range; a higher value means a smaller share of the CPU within a class.
+pub const NICE_MIN: i64 = -20;
+pub const NICE_MAX: i64 = 19;
 /// Exit code of a process stopped for using its CPU limit.
 pub const EXIT_CPU_LIMIT: i64 = -24;
 /// Waits that never time out.
@@ -215,6 +233,9 @@ pub const ID_GROUP: u64 = 4;
 /// Process group and session (ABI 1.5).
 pub const ID_PGID: u64 = 5;
 pub const ID_SID: u64 = 6;
+/// CPU ticks (10 ms) the caller has run, and its nice value plus 20 (ABI 1.5).
+pub const ID_TICKS: u64 = 7;
+pub const ID_NICE: u64 = 8;
 /// Selectors for `SYS_CLOCK`.
 pub const CLOCK_MONOTONIC_MS: u64 = 0;
 pub const CLOCK_UNIX_S: u64 = 1;
@@ -278,12 +299,13 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_SIGRETURN, name: "sigreturn", args: "frame", class: Class::Process, who: Who::Any, about: "end a signal handler and resume where the signal arrived; a call it interrupted returns Intr (ABI 1.5)" },
     Sys { nr: SYS_SETPGID, name: "setpgid", args: "pid, pgid", class: Class::Process, who: Who::Any, about: "move the caller or one of its children into a process group of the same session (ABI 1.5)" },
     Sys { nr: SYS_SETSID, name: "setsid", args: "", class: Class::Process, who: Who::Any, about: "start a new session and process group led by the caller (not already a group leader) (ABI 1.5)" },
+    Sys { nr: SYS_NICE, name: "nice", args: "pid, value", class: Class::Process, who: Who::Any, about: "set the nice value (-20 to 19) of a process of the same user; lowering it needs the admin; children inherit it; returns the old value plus 20 (ABI 1.5)" },
     Sys { nr: SYS_MEM_SHRINK, name: "mem_shrink", args: "pages", class: Class::Memory, who: Who::Any, about: "release the newest anonymous pages (ABI 1.2)" },
-    Sys { nr: SYS_SPAWN, name: "spawn", args: "name, len", class: Class::Process, who: Who::Any, about: "start a signed system program as a child of the caller (same user, at most 8 children); returns its pid" },
+    Sys { nr: SYS_SPAWN, name: "spawn", args: "name, len, flags", class: Class::Process, who: Who::Any, about: "start a signed system program as a child of the caller (same user, at most 8 children); with SPAWN_PATH, a signed program or package file by absolute path, read with the caller's access (ABI 1.5); returns its pid" },
     Sys { nr: SYS_WAIT, name: "wait", args: "pid, status, flags", class: Class::Process, who: Who::Any, about: "collect a finished child (pid 0 = any); 64-bit exit code written to status; WNOHANG avoids blocking; WNOTIFY asks for an `exit <pid>` message from pid 0 whenever a child ends (ABI 1.5)" },
     Sys { nr: SYS_THREAD, name: "thread", args: "entry, stack_top, arg", class: Class::Process, who: Who::Any, about: "start a thread in the caller's address space (at most 8); returns its id" },
     Sys { nr: SYS_FUTEX, name: "futex", args: "addr, op, value, timeout_ms", class: Class::Process, who: Who::Any, about: "0 wait while *addr == value, 1 wake up to value waiters; threads of one process only" },
-    Sys { nr: SYS_SETPRIO, name: "setprio", args: "pid, class", class: Class::Process, who: Who::Any, about: "0 low, 1 normal, 2 high (admin only); returns the previous class" },
+    Sys { nr: SYS_SETPRIO, name: "setprio", args: "pid, class", class: Class::Process, who: Who::Any, about: "0 low, 1 normal, 2 high (admin only), 3 real-time (admin only, 95% of each second per CPU at most); returns the previous class" },
     Sys { nr: SYS_AFFINITY, name: "affinity", args: "pid, cpu", class: Class::Process, who: Who::Any, about: "pin a process to one CPU, or 255 for any; CPU 0 is admin only" },
     Sys { nr: SYS_RLIMIT_CPU, name: "rlimit_cpu", args: "seconds", class: Class::Process, who: Who::Any, about: "stop the caller after that much more CPU time; a limit can only be lowered" },
     Sys { nr: SYS_SET_TLS, name: "set_tls", args: "base", class: Class::Memory, who: Who::Any, about: "set the thread-local base (FS) for the calling thread" },

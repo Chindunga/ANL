@@ -56,6 +56,28 @@ static FONT_MONO: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regul
 /// (made by `tools/sign`, see scripts/run.sh).
 static SIGNING_PUB: &[u8; 32] = include_bytes!("../../target/keys/signing.pub");
 
+/// Starts a signed program image or a signed app package for a user (the shell's `run` and `spawn` by path).
+fn start_image(name: &str, image: &[u8], uid: u32, user: &str) -> Result<u32, String> {
+    if apppkg::is_package(image) {
+        let pkg = apppkg::open(SIGNING_PUB, image).map_err(|e| {
+            serial::write_line(&format!("[deny] exec {}: {}", name, e));
+            format!("{}: {}; refused", name, e)
+        })?;
+        let pid = proc::spawn(&pkg.manifest.name, pkg.elf, uid, user)?;
+        proc::set_declared(pid, pkg.manifest.perms.0);
+        serial::write_line(&format!("proc: spawned app {} {} pid {} uid {} declares {}", pkg.manifest.name, pkg.manifest.version_text(), pid, uid, pkg.manifest.perms.list()));
+        return Ok(pid);
+    }
+    if name == "initd" {
+        let pid = proc::init_pid();
+        return Err(if pid != 0 { format!("initd is started by the kernel at boot and is running as pid {}", pid) }
+            else { String::from("initd is started by the kernel at boot; it is not running (see `services`)") });
+    }
+    let pid = proc::spawn(name, verified(name, image)?, uid, user)?;
+    serial::write_line(&format!("proc: spawned {} pid {} uid {}", name, pid, uid));
+    Ok(pid)
+}
+
 /// Checks a program's signature and returns the ELF inside it. Unsigned or
 /// altered programs never reach the loader.
 fn verified<'a>(name: &str, image: &'a [u8]) -> Result<&'a [u8], String> {
@@ -108,7 +130,7 @@ macro_rules! svclog {
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 35] = [
+static PROGRAMS: [(&str, &[u8]); 38] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -144,6 +166,9 @@ static PROGRAMS: [(&str, &[u8]); 35] = [
     ("echoc", include_bytes!("../../target/signed/echoc")),
     ("sigtest", include_bytes!("../../target/signed/sigtest")),
     ("sigkid", include_bytes!("../../target/signed/sigkid")),
+    ("rttest", include_bytes!("../../target/signed/rttest")),
+    ("rtspin", include_bytes!("../../target/signed/rtspin")),
+    ("execer", include_bytes!("../../target/signed/execer")),
 ];
 
 /// Logs the first HID report each legacy controller delivers per device role.
@@ -350,26 +375,7 @@ impl Host for Kernel {
             _ => alloc::vec![String::from("unknown hardware call")],
         }
     }
-    fn spawn(&mut self, name: &str, image: &[u8], uid: u32, user: &str) -> Result<u32, String> {
-        if apppkg::is_package(image) {
-            let pkg = apppkg::open(SIGNING_PUB, image).map_err(|e| {
-                serial::write_line(&format!("[deny] exec {}: {}", name, e));
-                format!("{}: {}; refused", name, e)
-            })?;
-            let pid = proc::spawn(&pkg.manifest.name, pkg.elf, uid, user)?;
-            proc::set_declared(pid, pkg.manifest.perms.0);
-            serial::write_line(&format!("proc: spawned app {} {} pid {} uid {} declares {}", pkg.manifest.name, pkg.manifest.version_text(), pid, uid, pkg.manifest.perms.list()));
-            return Ok(pid);
-        }
-        if name == "initd" {
-            let pid = proc::init_pid();
-            return Err(if pid != 0 { format!("initd is started by the kernel at boot and is running as pid {}", pid) }
-                else { String::from("initd is started by the kernel at boot; it is not running (see `services`)") });
-        }
-        let pid = proc::spawn(name, verified(name, image)?, uid, user)?;
-        serial::write_line(&format!("proc: spawned {} pid {} uid {}", name, pid, uid));
-        Ok(pid)
-    }
+    fn spawn(&mut self, name: &str, image: &[u8], uid: u32, user: &str) -> Result<u32, String> { start_image(name, image, uid, user) }
     fn tasks(&self) -> Vec<String> { proc::list() }
     fn services(&self) -> Vec<String> {
         let mut v = alloc::vec![];
@@ -1513,13 +1519,22 @@ fn efi_main() -> Status {
             redraw = Redraw::Full;
         }
         udrv::serve(media_topology, &mut |l| klog!("{}", l));
-        proc::serve_memory(&mut |name, uid, user| {
-            let Some((_, img)) = PROGRAMS.iter().find(|(n, _)| *n == name) else { return Err(format!("unknown program {}", name)); };
-            let pid = proc::spawn(name, verified(name, img)?, uid, user)?;
+        proc::serve_memory(&mut |name, file, uid, user| {
+            use proc::sysabi::Errno;
+            if let Some(image) = file {
+                // A program or package file: signed by the build key, under its own name.
+                let pid = start_image(name, image, uid, user).map_err(|e| if e.contains("refused") { Errno::Acces } else { Errno::NoMem })?;
+                serial::write_line(&format!("proc: spawned {} pid {} uid {} (from a file, by a program)", name, pid, uid));
+                return Ok(pid);
+            }
+            let Some((_, img)) = PROGRAMS.iter().find(|(n, _)| *n == name) else { return Err(Errno::Srch) };
+            let pid = proc::spawn(name, verified(name, img).map_err(|_| Errno::Acces)?, uid, user).map_err(|_| Errno::NoMem)?;
             serial::write_line(&format!("proc: spawned {} pid {} uid {} (by a program)", name, pid, uid));
             Ok(pid)
-        }, &mut |pid, path, uid, _user| {
+        }, &mut |pid, path, uid, _user, exec| {
             // mmap of a file: the same rules as `read` for an app, then the file system's own access check for the user.
+            // spawn of a file (exec): built-in programs may start any file the user can read; an app still needs
+            // the right to read it.
             use proc::sysabi::Errno;
             let Some(acc) = session.s.accounts.iter().find(|a| a.uid == uid).cloned() else { return Err(Errno::Acces) };
             if !path.starts_with('/') || path.contains("..") { return Err(Errno::Inval); }
@@ -1527,8 +1542,8 @@ fn efi_main() -> Status {
             let (effective, blocked) = session.s.app_access(uid, &app, declared);
             let caller = apppkg::Caller { app: &app, home: &acc.home, declared: apppkg::Perms(declared), effective, blocked };
             let resolve = |p: &str| String::from(p);
-            if apppkg::check(&caller, aush::calls::READ, &[path], &resolve) != apppkg::Verdict::Allow { return Err(Errno::Perm); }
-            session.s.fs.read_file(&Cred { uid: acc.uid, admin: acc.admin }, path).map_err(|_| Errno::NoEnt)
+            if !(exec && !proc::is_app(pid)) && apppkg::check(&caller, aush::calls::READ, &[path], &resolve) != apppkg::Verdict::Allow { return Err(Errno::Perm); }
+            session.s.fs.read_file(&Cred { uid: acc.uid, admin: acc.admin }, path).map_err(|e| if e == aurafs::FsError::Denied { Errno::Acces } else { Errno::NoEnt })
         });
         proc::serve_swap(&mut |op| {
             // The swap area: sealed cluster files under /var/swap on the root volume. Files left from an earlier boot are removed first.
@@ -1551,6 +1566,8 @@ fn efi_main() -> Status {
                 SwapOp::Delete(id) => fs.remove(&kernel, &format!("/var/swap/c{}", id)).map(|_| Vec::new()).map_err(|_| ()),
             }
         });
+        // Programs woken by the requests served above start now on an idle CPU, not at its next tick.
+        proc::flush_kick();
         session.s.host.drivers.watch(&mut |l| klog!("{}", l));
         let out = proc::collect();
         if !out.is_empty() {

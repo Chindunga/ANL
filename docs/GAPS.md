@@ -1,18 +1,18 @@
 # AuroraOS gap checklist against mature kernels and operating systems
 
-Reference points: Linux, FreeBSD, macOS (XNU), Windows NT, seL4 and Fuchsia for the microkernel side. Status reflects the unreleased ABI 1.2 work after 0.11.0 under QEMU emulation. Nothing here is verified on physical hardware.
+Reference points: Linux, FreeBSD, macOS (XNU), Windows NT, seL4 and Fuchsia for the microkernel side. Status reflects the unreleased ABI 1.5 work after 0.11.0 under QEMU emulation. Nothing here is verified on physical hardware.
 
 Legend: [x] present, [~] partial, [ ] missing.
 
 ## 1. Process and thread model
 - [x] Preemptive SMP scheduler, ring 3 tasks, private address spaces
 - [~] Process control: end by shell, `kill` call (ABI 1.2). Signals with handlers, process groups and sessions (ABI 1.5: catch, ignore, default end, KILL, group signals, interrupted waits, CHLD). No signal masks, no stop and continue, no per-thread signals, no queued repeats, no terminal job control
-- [~] spawn or exec from user mode, fork-like creation (ABI 1.3: signed built-in programs only, no exec of files, no fork, no real-time class, no nice values)
+- [~] spawn or exec from user mode, fork-like creation (ABI 1.3: signed built-in programs; ABI 1.5: signed program and package files by path, read with the caller's rights. No exec that replaces the caller, no arguments or environment, no fork)
 - [x] wait or exit-status collection by a parent, parent and child relationship
 - [x] Threads inside one address space, thread-local storage
-- [~] Priorities, nice values, real-time classes, CPU affinity API, per-process CPU accounting limits (ABI 1.3: three classes with aging, affinity is a request validated by the kernel, CPU limit per task)
+- [~] Priorities, nice values, real-time classes, CPU affinity API, per-process CPU accounting limits (ABI 1.3: three classes with aging, affinity is a request validated by the kernel, CPU limit per task; ABI 1.5: nice -20 to 19 weighting run time within a class, an admin-only real-time class capped at 95% of each CPU). No deadline scheduling, no priority inheritance for futexes, no per-group CPU shares
 - [x] Futex or other user-space synchronisation primitives
-- [ ] Sleep and wake across CPUs by wait queues beyond the timer scan (the scheduler scans every task each tick)
+- [~] Sleep and wake across CPUs by wait queues beyond the timer scan (ABI 1.5: timeouts are scanned only when the earliest one is due, child waits only while someone waits, and idle CPUs get a reschedule interrupt when a task wakes. Picking the next task still walks the task table; no per-CPU run queues)
 
 ## 2. Memory management
 - [x] 4 KiB paging, NX, W^X for user pages, supervisor write protection

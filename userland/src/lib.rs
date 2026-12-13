@@ -42,6 +42,8 @@ pub fn random(buf: &mut [u8]) -> Result<(), Errno> { checked(syscall(sysabi::SYS
 pub fn kill(pid: u32) -> Result<(), Errno> { checked(syscall(sysabi::SYS_KILL, pid as u64, 0)).map(|_| ()) }
 /// Starts the signed system program `name` as a child (same user); returns its pid.
 pub fn spawn(name: &str) -> Result<u32, Errno> { checked(syscall4(sysabi::SYS_SPAWN, name.as_ptr() as u64, name.len() as u64, 0, 0)).map(|p| p as u32) }
+/// Starts a signed program or package file by absolute path, read with this process's rights (ABI 1.5).
+pub fn spawn_path(path: &str) -> Result<u32, Errno> { checked(syscall4(sysabi::SYS_SPAWN, path.as_ptr() as u64, path.len() as u64, sysabi::SPAWN_PATH, 0)).map(|p| p as u32) }
 /// Waits for a child (`pid` 0 = any) and returns (its pid, exit code).
 pub fn wait(pid: u32) -> Result<(u32, i64), Errno> { wait_flags(pid, 0) }
 /// Like [`wait`] but returns `Err(Again)` when no child has finished yet.
@@ -93,6 +95,11 @@ pub fn futex_wake(word: &core::sync::atomic::AtomicU32, n: u32) -> u64 {
 }
 /// Sets the scheduling class (0 low, 1 normal, 2 high: admin only) of `pid` (0 = self); returns the old class.
 pub fn set_priority(pid: u32, class: u64) -> Result<u64, Errno> { checked(syscall(sysabi::SYS_SETPRIO, pid as u64, class)) }
+/// Sets a nice value (-20..=19); returns the old one. Lowering it needs the admin.
+pub fn set_nice(pid: u32, value: i64) -> Result<i64, Errno> { checked(syscall(sysabi::SYS_NICE, pid as u64, value as u64)).map(|v| v as i64 - 20) }
+pub fn nice() -> i64 { syscall(sysabi::SYS_GETID, sysabi::ID_NICE, 0) as i64 - 20 }
+/// CPU ticks (10 ms) this task has run.
+pub fn cpu_ticks() -> u64 { syscall(sysabi::SYS_GETID, sysabi::ID_TICKS, 0) }
 /// Pins `pid` (0 = self) to one CPU, or `None` to allow any.
 pub fn set_affinity(pid: u32, cpu: Option<u8>) -> Result<(), Errno> { checked(syscall(sysabi::SYS_AFFINITY, pid as u64, cpu.unwrap_or(255) as u64)).map(|_| ()) }
 /// Stops the caller after `seconds` more CPU time.

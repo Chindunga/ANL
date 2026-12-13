@@ -89,6 +89,10 @@ struct Task {
     declared: u16,
     /// Anonymous pages this task has grown (`SYS_MEM_GROW`) and its message queue.
     /// Parent pid (0 none, MAX collected), thread group leader pid, shared address space (threads), scheduling class, ticks waited, CPU limit in ticks (0 none), FS base, kind of setup request, anonymous region offset.
+    /// Nice value (-20..=19) and weighted run time, which orders tasks of one class.
+    nice: i8, vrun: u64,
+    /// Started from an app package (its declared permissions apply).
+    app: bool,
     parent: u32, group: u32, share: usize, prio: u8, wait: u32, cpu_limit: u64, tls: u64, svc: u8, hbase: u64,
     /// Fifth and sixth setup arguments, tick of the first page fault that found no free frame, and whether the last fault hit a guard page.
     req2: (u64, u64), nowait: u64, guard: bool, pagein: u64, pwait: (u64, u64, u64),
@@ -111,11 +115,22 @@ struct Sched {
     /// Busy percentage per CPU over the last full second (100 ticks).
     load: [u8; MAXCPU],
     load_ready: [bool; MAXCPU],
+    /// Ticks real-time tasks ran in the current one-second window, and the weighted run time floor, per CPU.
+    rt_used: [u64; MAXCPU], vclock: [u64; MAXCPU],
+    /// Earliest timeout of a sleeping or waiting task (the per-tick scan only runs once it has passed), and
+    /// whether some task waits for a child.
+    next_wake: u64, child_wait: bool,
 }
 static SCHED: spin::Mutex<Sched> = spin::Mutex::new(Sched {
     tasks: [const { None }; MAX], cur: [0; MAXCPU], idle: [usize::MAX; MAXCPU],
     next_pid: 1, switches: 0, busy: [0; MAXCPU], quiet: [0; MAXCPU], load: [0; MAXCPU], load_ready: [false; MAXCPU],
+    rt_used: [0; MAXCPU], vclock: [0; MAXCPU],
+    next_wake: 0, child_wait: false,
 });
+pub static SCHED_PASSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static TIMER_SCANS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Set when a task was made ready; the next scheduler pass sends idle application processors a reschedule interrupt.
+static KICK: AtomicBool = AtomicBool::new(false);
 static PARKING: AtomicBool = AtomicBool::new(false);
 /// Account of the service manager and the services it starts ("system").
 pub const SERVICE_UID: u32 = 901;
@@ -147,6 +162,7 @@ fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
     Task { pid, uid, name: fixed(name), user: fixed(user), state: State::Ready, rsp: 0, cr3: paging::kernel_root(), kstack_top: 0,
         kstack: None, space: None, out: [0; OUT], head: 0, tail: 0, ticks: 0, started: TICKS.load(Ordering::Relaxed), code: 0,
         fault: (0, 0, 0), on: NONE, pin: NONE, last: NONE, idle: false, req: (0, 0, 0, 0), taken: false, died: 0, declared: 0,
+        nice: 0, vrun: 0, app: false,
         parent: 0, group: pid, share: 0, prio: 1, wait: 0, cpu_limit: 0, tls: 0, svc: 0, hbase: 0, req2: (0, 0), nowait: 0, guard: false, pagein: 0, pwait: (0, 0, 0),
         heap: 0, mbox: [[0; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [0; sysabi::MSG_DEPTH], mhead: 0, mcount: 0,
         notify_exit: false, exit_told: false,
@@ -183,6 +199,7 @@ pub fn register_idle(cpu: usize) {
 core::arch::global_asm!(r#"
 .global aurora_timer_entry
 .global aurora_apic_timer_entry
+.global aurora_resched_entry
 .global aurora_syscall_entry
 .macro SAVE
     push rax
@@ -233,19 +250,25 @@ aurora_apic_timer_entry:
     SAVE
     call {apic_timer}
     RESTORE
+aurora_resched_entry:
+    SAVE
+    call {resched}
+    RESTORE
 aurora_syscall_entry:
     SAVE
     call {syscall}
     RESTORE
-"#, timer = sym timer_rust, apic_timer = sym apic_timer_rust, syscall = sym syscall_rust);
+"#, timer = sym timer_rust, apic_timer = sym apic_timer_rust, resched = sym resched_rust, syscall = sym syscall_rust);
 
 unsafe extern "C" {
     fn aurora_timer_entry();
     fn aurora_apic_timer_entry();
+    fn aurora_resched_entry();
     fn aurora_syscall_entry();
 }
 pub fn timer_entry() -> u64 { aurora_timer_entry as usize as u64 }
 pub fn apic_timer_entry() -> u64 { aurora_apic_timer_entry as usize as u64 }
+pub fn resched_entry() -> u64 { aurora_resched_entry as usize as u64 }
 pub fn syscall_entry() -> u64 { aurora_syscall_entry as usize as u64 }
 
 /// PIT tick on CPU 0: advances the clock and schedules CPU 0.
@@ -254,6 +277,15 @@ extern "sysv64" fn timer_rust(rsp: u64) -> u64 {
     TICKS.fetch_add(1, Ordering::Relaxed);
     crate::arch::pic::eoi(0);
     tick(0, rsp)
+}
+
+/// Reschedule interrupt on an idle application processor: pick up the task that was just woken.
+extern "sysv64" fn resched_rust(rsp: u64) -> u64 {
+    smp::eoi();
+    let cpu = smp::cpu();
+    let Some(mut s) = SCHED.try_lock() else { return rsp };
+    if s.cur[cpu] != s.idle[cpu] || PARKING.load(Ordering::Relaxed) { return rsp; }
+    switch(&mut s, cpu, rsp)
 }
 
 /// LAPIC timer tick on an application processor.
@@ -265,22 +297,25 @@ extern "sysv64" fn apic_timer_rust(rsp: u64) -> u64 {
 fn tick(cpu: usize, rsp: u64) -> u64 {
     let Some(mut s) = SCHED.try_lock() else { return rsp };
     let c = s.cur[cpu];
-    let idle = match s.tasks[c].as_mut() {
+    let (idle, rt) = match s.tasks[c].as_mut() {
         Some(t) => {
             t.ticks += 1;
+            t.vrun = t.vrun.saturating_add(vrun_step(t.nice));
+            let rt = t.prio as u64 == sysabi::PRIO_REALTIME;
             if t.cpu_limit != 0 && t.ticks >= t.cpu_limit && t.state != State::Dead && !t.idle && t.pid != 0 {
                 t.state = State::Dead; t.code = sysabi::EXIT_CPU_LIMIT; t.died = TICKS.load(Ordering::Relaxed);
             }
-            t.idle
+            (t.idle, rt)
         }
-        None => true,
+        None => (true, false),
     };
+    if rt { s.rt_used[cpu] += 1; }
     if idle { s.quiet[cpu] += 1 } else { s.busy[cpu] += 1 }
     // busy/quiet form a one-second window: publish it, then start the next one.
     if s.busy[cpu] + s.quiet[cpu] >= 100 {
         s.load[cpu] = (s.busy[cpu] * 100 / (s.busy[cpu] + s.quiet[cpu])) as u8;
         s.load_ready[cpu] = true;
-        s.busy[cpu] = 0; s.quiet[cpu] = 0;
+        s.busy[cpu] = 0; s.quiet[cpu] = 0; s.rt_used[cpu] = 0;
     }
     if cpu != 0 && PARKING.load(Ordering::Relaxed) {
         // Sleep is pending: hand the current task back and fall into the idle loop.
@@ -309,23 +344,44 @@ fn switch(s: &mut Sched, cpu: usize, rsp: u64) -> u64 {
     let now = TICKS.load(Ordering::Relaxed);
     let cur = s.cur[cpu];
     if let Some(t) = s.tasks[cur].as_mut() { t.rsp = rsp; t.on = NONE; }
-    for t in s.tasks.iter_mut().flatten() {
-        if let State::Sleeping(until) = t.state { if now >= until { t.state = State::Ready; } }
-        if let State::MsgWait(until) | State::Futex(until) = t.state {
-            if now >= until { unsafe { (*(t.rsp as *mut Frame)).rax = Errno::Again.ret(); } t.state = State::Ready; }
-        }
+    SCHED_PASSES.fetch_add(1, Ordering::Relaxed);
+    // A task that just blocked registers its timeout; tasks only ever block through here.
+    match s.tasks[cur].as_ref().map(|t| t.state) {
+        Some(State::Sleeping(u) | State::MsgWait(u) | State::Futex(u)) => s.next_wake = s.next_wake.min(u),
+        Some(State::WaitChild(_)) => s.child_wait = true,
+        _ => {}
     }
-    wake_waiters(s);
+    if now >= s.next_wake {
+        TIMER_SCANS.fetch_add(1, Ordering::Relaxed);
+        let mut next = u64::MAX;
+        for t in s.tasks.iter_mut().flatten() {
+            if let State::Sleeping(until) = t.state { if now >= until { t.state = State::Ready; KICK.store(true, Ordering::Relaxed); } }
+            if let State::MsgWait(until) | State::Futex(until) = t.state {
+                if now >= until { unsafe { (*(t.rsp as *mut Frame)).rax = Errno::Again.ret(); } t.state = State::Ready; KICK.store(true, Ordering::Relaxed); }
+            }
+            if let State::Sleeping(u) | State::MsgWait(u) | State::Futex(u) = t.state { next = next.min(u); }
+        }
+        s.next_wake = next;
+    }
+    if s.child_wait { wake_waiters(s); }
     let user_cpus = smp::online() > 1;
-    // Highest class first; a task that keeps waiting gains ground, so no class starves.
+    // Real-time first (until it has used its share of this second), then the highest class; a task that keeps
+    // waiting gains ground, so no class starves. Within a score, the least weighted run time goes first (nice).
+    let rt_ok = s.rt_used[cpu] < sysabi::RT_SHARE;
+    let mut floor = u64::MAX;
+    for t in s.tasks.iter().flatten() { if eligible(t, cpu, user_cpus) { floor = floor.min(t.vrun); } }
+    if floor != u64::MAX { s.vclock[cpu] = s.vclock[cpu].max(floor); }
+    // A task back from a long sleep starts near the others instead of owning the CPU until it catches up.
+    let low = s.vclock[cpu].saturating_sub(VRUN_SLACK);
     let mut next = usize::MAX;
-    let mut best = -1i64;
+    let (mut best, mut best_v) = (i64::MIN, u64::MAX);
     for k in 1..=MAX {
         let i = (cur + k) % MAX;
-        if let Some(t) = &s.tasks[i] {
+        if let Some(t) = s.tasks[i].as_mut() {
             if eligible(t, cpu, user_cpus) {
-                let score = t.prio as i64 * 16 + (t.wait / 8) as i64;
-                if score > best { best = score; next = i; }
+                if t.vrun < low { t.vrun = low; }
+                let score = score(t, rt_ok);
+                if score > best || (score == best && t.vrun < best_v) { best = score; best_v = t.vrun; next = i; }
             }
         }
     }
@@ -337,11 +393,51 @@ fn switch(s: &mut Sched, cpu: usize, rsp: u64) -> u64 {
     }
     if next == usize::MAX { next = s.idle[cpu]; }
     if next == usize::MAX { next = cur; }
+    if KICK.swap(false, Ordering::Relaxed) { kick_idle(s, cpu, next); }
     run(s, cpu, next)
 }
 
+/// Weighted run time added per tick: nice 0 adds 1024, each step of nice changes the share by about a quarter.
+const NICE_WEIGHT: [u32; 40] = [
+    88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916,
+    9548, 7620, 6100, 4904, 3906, 3121, 2501, 1991, 1586, 1277,
+    1024, 820, 655, 526, 423, 335, 272, 215, 172, 137,
+    110, 87, 70, 56, 45, 36, 29, 23, 18, 15,
+];
+const VRUN_SLACK: u64 = 4 * 1024;
+fn vrun_step(nice: i8) -> u64 { (1024u64 * 1024) / NICE_WEIGHT[(nice as i32 + 20).clamp(0, 39) as usize] as u64 }
+
+/// Scheduling score: real-time tasks above all others while they have share left; throttled real-time tasks
+/// only run when nothing else wants the CPU.
+fn score(t: &Task, rt_ok: bool) -> i64 {
+    if t.prio as u64 == sysabi::PRIO_REALTIME { return if rt_ok { (1 << 40) + t.wait as i64 } else { -1 }; }
+    t.prio as i64 * 16 + (t.wait / 8) as i64
+}
+
+/// Sends a reschedule interrupt to each other application processor that sits idle while a ready task could run
+/// there. `cpu` is about to run `next`.
+fn kick_idle(s: &Sched, cpu: usize, next: usize) {
+    if PARKING.load(Ordering::Relaxed) { return; }
+    let user_cpus = smp::online() > 1;
+    for c in 1..smp::online().min(MAXCPU) {
+        if c == cpu || s.idle[c] == usize::MAX || s.cur[c] != s.idle[c] { continue; }
+        if s.tasks.iter().enumerate().any(|(i, t)| i != next && t.as_ref().is_some_and(|t| eligible(t, c, user_cpus))) { smp::resched(c); }
+    }
+}
+/// Sends the pending reschedule interrupts now (for wake-ups made outside a scheduler pass).
+pub fn flush_kick() {
+    if !KICK.load(Ordering::Relaxed) { return; }
+    without_interrupts(|| {
+        let Some(s) = SCHED.try_lock() else { return };
+        if KICK.swap(false, Ordering::Relaxed) { kick_idle(&s, smp::cpu(), usize::MAX); }
+    });
+}
+/// Notes that a task became ready outside the scheduler, so an idle CPU can be woken for it.
+fn woke() { KICK.store(true, Ordering::Relaxed); }
+
 /// Wakes tasks blocked in `wait` whose child has ended.
 fn wake_waiters(s: &mut Sched) {
+    let mut waiting = false;
     for i in 0..MAX {
         let Some(State::WaitChild(target)) = s.tasks[i].as_ref().map(|t| t.state) else { continue };
         let me = s.tasks[i].as_ref().unwrap().pid;
@@ -349,8 +445,10 @@ fn wake_waiters(s: &mut Sched) {
             let t = s.tasks[i].as_mut().unwrap();
             unsafe { (*(t.rsp as *mut Frame)).rax = r; }
             t.state = State::Ready;
-        }
+            woke();
+        } else { waiting = true; }
     }
+    s.child_wait = waiting;
 }
 
 /// Collects one finished child of `me` (`target` 0 = any): writes its exit code to `status` and returns its pid,
@@ -427,7 +525,7 @@ fn post_signal(s: &mut Sched, i: usize, sig: u64) {
 fn interrupt_wait(t: &mut Task) {
     if let State::Sleeping(_) | State::MsgWait(_) | State::Futex(_) | State::WaitChild(_) = t.state {
         unsafe { (*(t.rsp as *mut Frame)).rax = Errno::Intr.ret(); }
-        t.state = State::Ready;
+        t.state = State::Ready; woke();
     }
 }
 
@@ -476,6 +574,8 @@ extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
             deliver(&mut s, cur, f);
         }
     }
+    // A task this call woke may wait for an idle CPU.
+    flush_kick();
     if out == rsp && f.rax == Errno::Fault.ret() {
         let va = crate::swap::take_want();
         if va != 0 {
@@ -582,6 +682,8 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                     let l = s.tasks.iter().flatten().find(|l| l.pid == g).unwrap_or(t);
                     if f.rdi == sysabi::ID_PGID { l.pgid as u64 } else { l.sid as u64 }
                 }
+                sysabi::ID_TICKS => t.ticks,
+                sysabi::ID_NICE => (t.nice as i64 + 20) as u64,
                 _ => Errno::Inval.ret(),
             };
             rsp
@@ -788,12 +890,15 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             switch(&mut s, cpu, rsp)
         }
         sysabi::SYS_SPAWN => {
-            let (me, ok, bad) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid), t.sp().map_or(true, |sp| f.rsi == 0 || f.rsi > 16 || !sp.user_buffer(f.rdi, f.rsi, false))) };
+            let path = f.rdx & sysabi::SPAWN_PATH != 0;
+            let max = if path { sysabi::PATH_MAX } else { 16 };
+            if f.rdx & !sysabi::SPAWN_PATH != 0 { f.rax = Errno::Inval.ret(); return rsp; }
+            let (me, ok, bad) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid), t.sp().map_or(true, |sp| f.rsi == 0 || f.rsi > max || !sp.user_buffer(f.rdi, f.rsi, false))) };
             if !ok { f.rax = Errno::Perm.ret(); return rsp; }
             if bad { f.rax = Errno::Fault.ret(); return rsp; }
             if s.tasks.iter().flatten().filter(|c| c.parent == me && !c.idle).count() >= sysabi::MAX_CHILDREN { f.rax = Errno::Again.ret(); return rsp; }
             let t = s.tasks[cur].as_mut().unwrap();
-            t.req = (f.rdi, f.rsi, 0, 0);
+            t.req = (f.rdi, f.rsi, f.rdx, 0);
             t.svc = 2;
             t.taken = false;
             t.state = State::Grow;
@@ -855,7 +960,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                         if left == 0 { break; }
                         if matches!(t.state, State::Futex(_)) && t.cr3 == cr3 && t.req.0 == addr && t.on == NONE {
                             unsafe { (*(t.rsp as *mut Frame)).rax = 0; }
-                            t.state = State::Ready;
+                            t.state = State::Ready; woke();
                             left -= 1; woken += 1;
                         }
                     }
@@ -871,7 +976,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             let value = f.rsi;
             if me == 0 || s.tasks[cur].as_ref().unwrap().idle { f.rax = Errno::Perm.ret(); return rsp; }
             let call = f.rax;
-            if call == sysabi::SYS_SETPRIO && value > sysabi::PRIO_HIGH { f.rax = Errno::Inval.ret(); return rsp; }
+            if call == sysabi::SYS_SETPRIO && value > sysabi::PRIO_REALTIME { f.rax = Errno::Inval.ret(); return rsp; }
             if call == sysabi::SYS_AFFINITY && value != NONE as u64 && value as usize >= smp::online() { f.rax = Errno::Inval.ret(); return rsp; }
             let Some(t) = s.tasks.iter_mut().flatten().find(|t| t.pid == pid && !t.idle && t.state != State::Dead) else { f.rax = Errno::Srch.ret(); return rsp; };
             if pid == 0 || crate::udrv::granted(pid) || (uid != 0 && t.uid != uid) { f.rax = Errno::Perm.ret(); return rsp; }
@@ -884,6 +989,20 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                 f.rax = if t.pin == NONE { NONE as u64 } else { t.pin as u64 };
                 t.pin = value as u8;
             }
+            rsp
+        }
+        sysabi::SYS_NICE => {
+            let (me, uid, idle) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.uid, t.idle) };
+            let pid = if f.rdi == 0 { me } else { f.rdi as u32 };
+            let value = f.rsi as i64;
+            if me == 0 || idle { f.rax = Errno::Perm.ret(); return rsp; }
+            if !(sysabi::NICE_MIN..=sysabi::NICE_MAX).contains(&value) { f.rax = Errno::Inval.ret(); return rsp; }
+            let Some(t) = s.tasks.iter_mut().flatten().find(|t| t.pid == pid && !t.idle && t.state != State::Dead) else { f.rax = Errno::Srch.ret(); return rsp; };
+            if pid == 0 || crate::udrv::granted(pid) || is_init(pid) || (uid != 0 && t.uid != uid) { f.rax = Errno::Perm.ret(); return rsp; }
+            // Only the admin may make a process more favoured.
+            if uid != 0 && value < t.nice as i64 { f.rax = Errno::Perm.ret(); return rsp; }
+            f.rax = (t.nice as i64 + 20) as u64;
+            t.nice = value as i8;
             rsp
         }
         sysabi::SYS_RLIMIT_CPU => {
@@ -960,6 +1079,9 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                 sysabi::STAT_DISK_PAGES => crate::swap::DISK_PAGES.load(Ordering::Relaxed),
                 sysabi::STAT_DISK_READS => crate::swap::DISK_READS.load(Ordering::Relaxed),
                 sysabi::STAT_SHOOTDOWNS => smp::SHOOTDOWNS.load(Ordering::Relaxed),
+                sysabi::STAT_SCHED_PASSES => SCHED_PASSES.load(Ordering::Relaxed),
+                sysabi::STAT_TIMER_SCANS => TIMER_SCANS.load(Ordering::Relaxed),
+                sysabi::STAT_RESCHEDS => smp::RESCHEDS.load(Ordering::Relaxed),
                 sysabi::STAT_DISK_WRITES => crate::swap::DISK_WRITES.load(Ordering::Relaxed),
                 sysabi::STAT_HEAP_FREE => { let (u, t) = crate::heap::stats(); (t.saturating_sub(u) / 4096) as u64 }
                 _ => Errno::Inval.ret(),
@@ -1003,7 +1125,7 @@ fn queue_message(dst: &mut Task, from: u32, data: &[u8]) -> bool {
         let r = pop_message(dst, p, c);
         unsafe { (*(dst.rsp as *mut Frame)).rax = r; }
         if r == Errno::MsgSize.ret() { /* stays queued; the receiver's buffer was too small */ }
-        dst.state = State::Ready;
+        dst.state = State::Ready; woke();
     }
     true
 }
@@ -1295,7 +1417,7 @@ pub fn spawn(name: &str, elf: &[u8], uid: u32, user: &str) -> Result<u32, String
 pub fn spawn_held(name: &str, elf: &[u8], uid: u32, user: &str) -> Result<u32, String> { spawn_as(name, elf, uid, user, true) }
 
 pub fn release(pid: u32) {
-    without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, pid) { if t.state == State::Sleeping(u64::MAX) { t.state = State::Ready; } } })
+    without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, pid) { if t.state == State::Sleeping(u64::MAX) { t.state = State::Ready; woke(); } } })
 }
 
 /// A setup request from a user-mode driver: (syscall, three arguments).
@@ -1307,10 +1429,10 @@ pub fn set_boot_unix(now: u64) { BOOT_UNIX.store(now.saturating_sub(TICKS.load(O
 
 /// Serves the setup calls that allocate (`mem_grow`, `mem_shrink`, `spawn`, `thread`, `mmap`, `munmap`,
 /// `mprotect`, `shm_open`, `shm_unlink`) for the kernel task, which owns the heap, and keeps the page-fault
-/// frame pool full. `spawner` starts a signed system program by name for a user; `filer` reads a file for
+/// frame pool full. `spawner(name, image, uid, user)` starts a signed system program by name, or the signed program or package `image` read from a file (by `filer`, with the caller's rights), for a user; `filer` reads a file for
 /// `mmap` with the caller's rights (or refuses).
-pub fn serve_memory(spawner: &mut dyn FnMut(&str, u32, &str) -> Result<u32, String>, filer: &mut dyn FnMut(u32, &str, u32, &str) -> Result<Vec<u8>, Errno>) {
-    struct Job { pid: u32, kind: u8, name: String, uid: u32, user: String, req: (u64, u64, u64, u64), group: u32, share: usize, cr3: u64, prio: u8, tname: [u8; 16] }
+pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> Result<u32, Errno>, filer: &mut dyn FnMut(u32, &str, u32, &str, bool) -> Result<Vec<u8>, Errno>) {
+    struct Job { pid: u32, kind: u8, name: String, uid: u32, user: String, req: (u64, u64, u64, u64), group: u32, share: usize, cr3: u64, prio: u8, nice: i8, tname: [u8; 16] }
     paging::pool_refill();
     let mut jobs: Vec<Job> = Vec::new();
     let user_bytes = |sp: &Space, ptr: u64, len: u64| -> Vec<u8> {
@@ -1347,11 +1469,11 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, u32, &str) -> Result<u32, Stri
                     if t.svc == 2 { if let Some(sp) = t.sp() { name = user_bytes(sp, t.req.0, t.req.1); } }
                     let share = t.sp().map(|r| r as *const Space as usize).unwrap_or(0);
                     jobs.push(Job { pid: t.pid, kind: t.svc, name: String::from_utf8_lossy(&name).into_owned(), uid: t.uid, user: text(&t.user), req: t.req,
-                        group: t.group, share, cr3: t.cr3, prio: t.prio, tname: t.name });
+                        group: t.group, share, cr3: t.cr3, prio: t.prio, nice: t.nice, tname: t.name });
                 }
                 4 if req.2 & sysabi::MAP_FILE != 0 => {
                     let path = t.sp().map(|sp| user_bytes(sp, req.3, req2.0)).unwrap_or_default();
-                    jobs.push(Job { pid, kind: 9, name: String::from_utf8_lossy(&path).into_owned(), uid, user: text(&t.user), req, group: t.group, share: 0, cr3: 0, prio: 0, tname: t.name });
+                    jobs.push(Job { pid, kind: 9, name: String::from_utf8_lossy(&path).into_owned(), uid, user: text(&t.user), req, group: t.group, share: 0, cr3: 0, prio: 0, nice: 0, tname: t.name });
                 }
                 4 => {
                     // Anonymous pages are only counted when touched (demand paging); shared pages already exist.
@@ -1435,7 +1557,7 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, u32, &str) -> Result<u32, Stri
     }
     for j in jobs {
         if j.kind == 9 {
-            let data = filer(j.pid, &j.name, j.uid, &j.user);
+            let data = filer(j.pid, &j.name, j.uid, &j.user, false);
             without_interrupts(|| {
                 let mut s = SCHED.lock();
                 let Some(i) = s.tasks.iter().position(|t| t.as_ref().is_some_and(|t| t.pid == j.pid && !t.idle && t.state == State::Grow)) else { return };
@@ -1467,23 +1589,36 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, u32, &str) -> Result<u32, Stri
             continue;
         }
         let ret = if j.kind == 2 {
-            let ok = !j.name.is_empty() && j.name != "aush" && j.name != "initd" && j.name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_');
+            let path = j.req.2 & sysabi::SPAWN_PATH != 0;
+            // A path is absolute and plain; the program's own name (the last part) follows the rules for names.
+            let base = if path { j.name.rsplit('/').next().unwrap_or("") } else { j.name.as_str() };
+            let plain = !path || (j.name.starts_with('/') && !j.name.split('/').any(|p| p == ".." || p == ".") && !j.name.contains("//"));
+            let ok = plain && !base.is_empty() && base != "aush" && base != "initd" && base.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || (path && c == b'.'));
             if !ok { Errno::Inval.ret() } else {
-                match spawner(&j.name, j.uid, &j.user) {
+                let image = if path {
+                    match filer(j.pid, &j.name, j.uid, &j.user, true) {
+                        Ok(b) if b.len() as u64 > sysabi::SPAWN_FILE_MAX => Err(Errno::TooBig),
+                        Ok(b) => Ok(Some(b)),
+                        Err(e) => Err(e),
+                    }
+                } else { Ok(None) };
+                match image.and_then(|img| spawner(base, img.as_deref(), j.uid, &j.user)) {
                     Ok(pid) => {
                         without_interrupts(|| {
                             let mut s = SCHED.lock();
                             // A child joins its parent's process group and session.
                             let (pg, sd) = s.tasks.iter().flatten().find(|p| p.pid == j.pid).map_or((pid, pid), |p| (p.pgid, p.sid));
-                            if let Some(c) = find(&mut s, pid) { c.parent = j.pid; c.prio = j.prio; c.pgid = pg; c.sid = sd; }
+                            if let Some(c) = find(&mut s, pid) { c.parent = j.pid; c.prio = j.prio; c.nice = j.nice; c.pgid = pg; c.sid = sd; }
                         });
                         pid as u64
                     }
-                    Err(e) => if e.contains("unknown") { Errno::Srch.ret() } else { Errno::NoMem.ret() },
+                    Err(e) => e.ret(),
                 }
             }
         } else {
-            match make_thread(&j.tname, j.uid, &j.user, j.req, j.group, j.share, j.cr3, j.prio) { Ok(pid) => pid as u64, Err(_) => Errno::NoMem.ret() }
+            match make_thread(&j.tname, j.uid, &j.user, j.req, j.group, j.share, j.cr3, j.prio) {
+                Ok(pid) => { without_interrupts(|| if let Some(c) = find(&mut SCHED.lock(), pid) { c.nice = j.nice; }); pid as u64 }
+                Err(_) => Errno::NoMem.ret() }
         };
         without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, j.pid) { if t.state == State::Grow { complete(t, 0, 0, &[], ret); } } });
     }
@@ -1596,7 +1731,7 @@ fn make_thread(name: &[u8; 16], uid: u32, user: &str, req: (u64, u64, u64, u64),
         t.name = *name;
         t.rsp = fp; t.cr3 = cr3; t.kstack_top = top; t.kstack = Some(kstack);
         t.group = group; t.share = share; t.prio = prio;
-        s.tasks[slot] = Some(t);
+        s.tasks[slot] = Some(t); woke();
         Ok(pid)
     })
 }
@@ -1668,7 +1803,7 @@ fn spawn_as(name: &str, elf: &[u8], uid: u32, user: &str, held: bool) -> Result<
         t.rsp = fp; t.cr3 = root; t.kstack_top = top; t.kstack = Some(kstack); t.space = Some(sp);
         // The anonymous region starts at a random page offset (up to 256 MiB) when the CPU has a random source.
         t.hbase = crate::hardware_entropy().map(|v| (v & 0xFFFF) * 4096).unwrap_or(0);
-        s.tasks[slot] = Some(t);
+        s.tasks[slot] = Some(t); woke();
         Ok(pid)
     })
 }
@@ -1683,7 +1818,7 @@ fn complete(t: &mut Task, ptr: u64, cap: u64, data: &[u8], ret: u64) {
         }
     }
     unsafe { (*(t.rsp as *mut Frame)).rax = ret; }
-    t.state = State::Ready;
+    t.state = State::Ready; woke();
 }
 
 /// True if `pid` is blocked in `read` waiting for a console line.
@@ -1752,7 +1887,12 @@ pub fn set_user(pid: u32, uid: u32, user: &str) {
 
 /// Records the permissions an app package declared; call right after `spawn`.
 pub fn set_declared(pid: u32, declared: u16) {
-    without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, pid) { t.declared = declared; } })
+    without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, pid) { t.declared = declared; t.app = true; } })
+}
+
+/// True if `pid` was started from an app package.
+pub fn is_app(pid: u32) -> bool {
+    without_interrupts(|| { let mut s = SCHED.lock(); find(&mut s, pid).is_some_and(|t| t.app) })
 }
 
 /// Declared permissions and name of `pid`.
