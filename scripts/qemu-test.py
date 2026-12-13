@@ -1497,6 +1497,9 @@ def memory_smoke():
         n = q.mark(); q.run("run swapdisk"); require(r"swapdisk: done", n, 240)
         n = q.mark(); q.run("run threadmem"); require(r"threadmem: done", n, 120)
         n = q.mark(); q.run("run blocktest"); require(r"blocktest: done", n, 300)
+        n = q.mark(); q.run("memprobe 12"); require(r"memprobe: holding 3072 pages", n, 120)
+        n = q.mark(); q.run("run readtest"); require(r"readtest: done", n, 300)
+        n = q.mark(); q.run("memprobe check"); require(r"memprobe: \d+ of 3072 pages were taken while the shell waited in a console read, 0 mismatches ok", n, 120)
         n = q.mark(); q.run("run spintest"); require(r"spintest: done", n, 300)
         n = q.mark(); q.run("run oomtest"); require(r"oomtest: done", n, 400)
         time.sleep(0.5); q.shot("reclaim-and-disk-swap")
@@ -1505,11 +1508,11 @@ def memory_smoke():
     text = log()
     for pat in [r"memtest: [^\n]*", ]:
         pass
-    bad = re.findall(r"(?:memtest|shmtest|filemap|shmkid|hugetest|swaptest|swapdisk|oomtest|spintest|spinhog|threadmem|blocktest|blockhog): [^\n]*\bBAD\b", text)
+    bad = re.findall(r"(?:memtest|shmtest|filemap|shmkid|hugetest|swaptest|swapdisk|oomtest|spintest|spinhog|threadmem|blocktest|blockhog|readtest|memprobe): [^\n]*\bBAD\b", text)
     if bad:
         failures.append(f"checks failed: {bad[:5]}")
     for pat in [r"shmtest: copy-on-write keeps the edit private ok", r"shmtest: a second mapping sees the write ok", r"shmtest: the child's write is visible here ok",
-                r"filemap: a file outside the app's folder is refused ok", r"blockhog: message arrived intact in the pinned buffer ok", r"blockhog: contents identical after waiting ok", r"blocktest: the blocked program ended with code 0 ok", r"threadmem: munmap with running threads ok", r"threadmem: mprotect read-only with running threads ok", r"threadmem: pageout with running threads ok", r"threadmem: no increment lost ok", r"spintest: all programs intact ok", r"spintest: pages taken from running programs ok", r"swapdisk: pages written to disk ok", r"swapdisk: contents identical after page-in from disk ok", r"swapdisk: system call into a disk-swapped page ok", r"swapdisk: unmap releases the swap ok", r"oomtest: hogrand: [^\n]*disk writes [1-9]", r"oomtest: hog: reclaimed [1-9]", r"hugetest: whole unmap ok", r"hugetest: frames returned ok", r"swaptest: contents identical after swap-in ok", r"swaptest: unmap releases the swap ok"]:
+                r"filemap: a file outside the app's folder is refused ok", r"blockhog: message arrived intact in the pinned buffer ok", r"blockhog: contents identical after waiting ok", r"blocktest: the blocked program ended with code 0 ok", r"memprobe: [1-9]\d* of 3072 pages were taken", r"threadmem: munmap with running threads ok", r"threadmem: mprotect read-only with running threads ok", r"threadmem: pageout with running threads ok", r"threadmem: no increment lost ok", r"spintest: all programs intact ok", r"spintest: pages taken from running programs ok", r"swapdisk: pages written to disk ok", r"swapdisk: contents identical after page-in from disk ok", r"swapdisk: system call into a disk-swapped page ok", r"swapdisk: unmap releases the swap ok", r"oomtest: hogrand: [^\n]*disk writes [1-9]", r"oomtest: hog: reclaimed [1-9]", r"hugetest: whole unmap ok", r"hugetest: frames returned ok", r"swaptest: contents identical after swap-in ok", r"swaptest: unmap releases the swap ok"]:
         if not re.search(pat, text):
             failures.append(f"missing {pat!r}")
 

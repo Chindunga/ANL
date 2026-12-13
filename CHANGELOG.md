@@ -41,3 +41,5 @@ Binaries (UEFI x86-64 disk images, gzip): aurora-install, aurora-native-probe, a
 
 App bundles, signed package manager under /opt/aura, Software app, graphical permission prompts, Settings Permissions page, keyboard accessibility, native console ABI 1.0, AuraFS snapshot restore.
 - First driver moved out of the kernel: the e1000 Ethernet driver now runs as a signed ring-3 program (`e1000`, new driver call `nic` 0x88, frame mailbox in its DMA memory). DHCP, ping, DNS, the HTTP server and S3 wake pass in QEMU. Disk, USB, audio, input and ACPI drivers are still in the kernel. Emulation only.
+- Console-read reclaim test: the user shell takes a diagnostic `memprobe <MiB>` command that holds incompressible memory, `run readtest` squeezes the system with four hogs while the shell waits at its prompt, and `memprobe check` verifies the data. QEMU: 1352 of 3072 shell pages taken while it was blocked in a console read, no mismatches, no kills. Emulation only.
+

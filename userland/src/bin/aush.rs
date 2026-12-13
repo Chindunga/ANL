@@ -29,7 +29,7 @@ const ERR: char = '\u{3}';
 const HEAD: char = '\u{5}';
 const HELLO: u8 = 0xFF;
 
-struct Shell { cwd: String, user: String, home: String, admin: bool, reply: Vec<u8>, out: String }
+struct Shell { ballast: Option<(*mut u8, usize)>, cwd: String, user: String, home: String, admin: bool, reply: Vec<u8>, out: String }
 
 fn tokenize(line: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -95,9 +95,37 @@ impl Shell {
         }
     }
 
+    /// Diagnostic for the reclaim tests: `memprobe <MiB>` makes this shell hold that much incompressible
+    /// memory; `memprobe check` reports how much of it the system took while the shell waited at the
+    /// prompt (blocked in a console read) and verifies every sampled word came back unchanged.
+    fn memprobe(&mut self, args: &[&str]) {
+        fn word(seed: u64, pg: usize, w: usize) -> u64 { let mut x = seed ^ ((pg as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ (w as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F); x ^= x >> 29; x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9); x ^ (x >> 32) }
+        let seed = pid() as u64;
+        match args.first().copied() {
+            Some("check") => {
+                let Some((p, n)) = self.ballast else { self.line("memprobe: nothing held"); return };
+                let swapped = mem_stat(sysabi::STAT_SWAPPED);
+                let mut bad = 0u64;
+                for pg in 0..n { for w in (0..512usize).step_by(41) { if unsafe { (p.add(pg * 4096 + w * 8) as *const u64).read_unaligned() } != word(seed, pg, w) { bad += 1; } } }
+                self.line(format!("memprobe: {} of {} pages were taken while the shell waited in a console read, {} mismatches {}", swapped, n, bad, if swapped > 0 && bad == 0 { "ok" } else { "BAD" }));
+            }
+            Some(m) => {
+                let Ok(mib) = m.parse::<usize>() else { self.line("memprobe: <MiB> or check"); return };
+                if self.ballast.is_some() || mib == 0 || mib > 16 { self.line("memprobe: already holding memory, or size not 1 to 16 MiB"); return; }
+                let n = mib * 256;
+                let Ok(p) = mmap_anon(n * 4096, true, false) else { self.line("memprobe: map failed"); return };
+                for pg in 0..n { for w in 0..512usize { unsafe { (p.add(pg * 4096 + w * 8) as *mut u64).write_unaligned(word(seed, pg, w)); } } }
+                self.ballast = Some((p, n));
+                self.line(format!("memprobe: holding {} pages", n));
+            }
+            None => self.line("memprobe: <MiB> or check"),
+        }
+    }
+
     fn run(&mut self, text: &str) {
         let argv = tokenize(text);
         let Some(word) = argv.first() else { return };
+        if word == "memprobe" { let a: Vec<&str> = argv[1..].iter().map(|s| s.as_str()).collect(); self.memprobe(&a); return; }
         let args: Vec<&str> = argv[1..].iter().map(|s| s.as_str()).collect();
         let Some(id) = resolve(word) else {
             self.line(format!("{}{}: unknown call. Type `calls` to list them.", ERR, word));
@@ -120,7 +148,7 @@ impl Shell {
 
 fn main() -> i32 {
     heap_init();
-    let mut sh = Shell { cwd: String::from("/"), user: String::new(), home: String::from("/"), admin: false, reply: vec![0u8; 64 * 1024], out: String::new() };
+    let mut sh = Shell { ballast: None, cwd: String::from("/"), user: String::new(), home: String::from("/"), admin: false, reply: vec![0u8; 64 * 1024], out: String::new() };
     sh.kernel(HELLO, &[]);
     sh.line(format!("{}Aura Shell is running in user mode: pid {}, ring 3, CPU {}, signed in as {}", DIM, pid(), cpu(), sh.user));
     sh.flush();
