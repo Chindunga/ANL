@@ -24,6 +24,18 @@ pub fn supervisor_write_protected() -> bool {
 /// UMIP (ring 3 cannot read GDT/IDT addresses). Called on every CPU.
 /// `cr4` = false sets only NXE (before the kernel's own tables are loaded:
 /// firmware tables may mark kernel memory user-accessible).
+/// Protections in force on the calling CPU, read back from its control registers:
+/// bit 0 SMEP, bit 1 SMAP, bit 2 UMIP, bit 3 supervisor write protection, bit 4 NX.
+pub fn guards_in_force() -> u8 {
+    let (cr0, cr4): (u64, u64);
+    unsafe {
+        core::arch::asm!("mov {}, cr0", out(reg) cr0);
+        core::arch::asm!("mov {}, cr4", out(reg) cr4);
+    }
+    let efer = unsafe { x86_64::registers::model_specific::Msr::new(0xC000_0080).read() };
+    (((cr4 >> 20) & 1) | ((cr4 >> 21) & 1) << 1 | ((cr4 >> 11) & 1) << 2 | ((cr0 >> 16) & 1) << 3 | ((efer >> 11) & 1) << 4) as u8
+}
+
 pub fn harden_cpu(cr4_too: bool) -> Hardening {
     use core::arch::x86_64::__cpuid_count;
     let l7 = __cpuid_count(7, 0);

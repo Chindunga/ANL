@@ -62,6 +62,9 @@ static READY: AtomicBool = AtomicBool::new(false);
 static APIC_IDS: [AtomicU32; MAXCPU] = [const { AtomicU32::new(u32::MAX) }; MAXCPU];
 static ONLINE: AtomicUsize = AtomicUsize::new(1);
 static STARTED: [AtomicBool; MAXCPU] = [const { AtomicBool::new(false) }; MAXCPU];
+/// Protections each CPU reported after it hardened itself (see `arch::guards_in_force`).
+static GUARDS: [core::sync::atomic::AtomicU8; MAXCPU] = [const { core::sync::atomic::AtomicU8::new(0) }; MAXCPU];
+fn on(v: u8, bit: u8) -> &'static str { if v & bit != 0 { "on" } else { "off" } }
 /// LAPIC timer count for one 10 ms slice (divide-by-16).
 pub static TIMER_COUNT: AtomicU32 = AtomicU32::new(0);
 /// Trampoline page (physical, below 1 MiB) for APs and for the S3 waking vector.
@@ -263,6 +266,11 @@ pub fn start_aps() -> Vec<alloc::string::String> {
         while !STARTED[cpu].load(Ordering::SeqCst) && TICKS.load(Ordering::SeqCst) < t + 50 { core::hint::spin_loop(); }
         if STARTED[cpu].load(Ordering::SeqCst) {
             log.push(alloc::format!("[ ok ] smp: cpu{} (APIC {}) online in long mode, LAPIC timer 100 Hz", cpu, id));
+            // Every CPU must enforce what the bootstrap processor enforces.
+            let (g, boot) = (GUARDS[cpu].load(Ordering::SeqCst), crate::arch::guards_in_force());
+            let missing = boot & !g;
+            log.push(alloc::format!("{} smp: cpu{} SMEP {}, SMAP {}, UMIP {}, write protection {}, NX {}{}", if missing == 0 { "[ ok ]" } else { "[warn]" }, cpu,
+                on(g, 1), on(g, 2), on(g, 4), on(g, 8), on(g, 16), if missing == 0 { ", same as cpu0" } else { ", weaker than cpu0" }));
         } else {
             log.push(alloc::format!("[warn] smp: cpu{} (APIC {}) did not answer INIT-SIPI-SIPI", cpu, id));
         }
@@ -280,6 +288,7 @@ pub fn forget_aps() {
 extern "sysv64" fn ap_entry(cpu: u64) -> ! {
     let cpu = cpu as usize;
     assert!(crate::arch::harden_cpu(true).nx && crate::arch::supervisor_write_protected());
+    GUARDS[cpu].store(crate::arch::guards_in_force(), Ordering::SeqCst);
     crate::arch::gdt::init_cpu(cpu);
     crate::arch::idt::load();
     lapic_enable(true);

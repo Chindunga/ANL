@@ -23,7 +23,8 @@
 - Nice values and a real-time class (ABI 1.5): call 0x9d `nice`, `setprio` class 3 (admin only, 95% of each second per CPU at most), `getid` selectors 7 (CPU ticks) and 8 (nice). Within a class the scheduler runs the task with the least weighted run time. New programs `rttest` and `rtspin`; in QEMU nice 5 against nice 19 ran 119 and 30 ticks, and a real-time spinner against a normal one ran 144 and 5. Emulation only.
 - Scheduler wake-ups: expired timeouts are found by keeping the earliest deadline instead of scanning every task each tick, child waits are checked only while someone waits, and idle application processors get a reschedule interrupt (vector 0xFC) when a task becomes ready. New `mem_stat` selectors 17 to 19. In QEMU, 702 scheduler passes needed 167 timer scans; 176 reschedule interrupts were sent. Emulation only.
 - `spawn` flag `SPAWN_PATH` (ABI 1.5): start a signed program or app package from a file by absolute path, read with the caller's rights; renamed, unsigned or altered files, relative or dotted paths, the shell and initd are refused. New program `execer` and checks in the QEMU `process` test. Emulation only.
-- Open: synchronous reclaim of running processes, a dedicated swap partition, kernel heap hardening, KASLR, write-back file mappings, executable and fixed-address mappings.
+- Executable and fixed-address mappings (ABI 1.5): `mprotect` with `PROT_EXEC` makes private anonymous pages executable and read-only (W^X both ways, refused for apps), and `mmap` flag `MAP_FIXED` maps at a free address without replacing anything. Programs `jittest` and `jitkid` in the QEMU `memory` test. Each CPU now reports its SMEP, SMAP, UMIP, write protection and NX state at boot. Emulation only.
+- Open: synchronous reclaim of running processes, a dedicated swap partition, kernel heap hardening, KASLR, write-back file mappings.
 - Emulation only, not physical hardware.
 
 ## 0.11.0 "Prism" (tagged release, 2026-12-01)

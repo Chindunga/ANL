@@ -143,6 +143,12 @@ pub fn munmap(addr: *mut u8, len: usize) -> Result<(), Errno> { checked(syscall(
 pub fn mprotect(addr: *mut u8, len: usize, write: bool) -> Result<(), Errno> {
     checked(syscall4(sysabi::SYS_MPROTECT, addr as u64, len as u64, sysabi::PROT_READ | if write { sysabi::PROT_WRITE } else { 0 }, 0)).map(|_| ())
 }
+/// Raw `mprotect` with any `PROT_*` combination (ABI 1.5: `PROT_EXEC` makes pages executable and read-only).
+pub fn mprotect_prot(addr: *mut u8, len: usize, prot: u64) -> Result<(), Errno> { checked(syscall4(sysabi::SYS_MPROTECT, addr as u64, len as u64, prot, 0)).map(|_| ()) }
+/// Maps anonymous memory at exactly `addr` (ABI 1.5 `MAP_FIXED`); `Exist` if anything is mapped there.
+pub fn mmap_fixed(addr: u64, len: usize, write: bool) -> Result<*mut u8, Errno> {
+    checked(syscall6(sysabi::SYS_MMAP, addr, len as u64, sysabi::PROT_READ | if write { sysabi::PROT_WRITE } else { 0 }, sysabi::MAP_FIXED, 0, 0)).map(|a| a as *mut u8)
+}
 pub fn shm_open(name: &str, pages: usize, flags: u64) -> Result<u32, Errno> {
     checked(syscall4(sysabi::SYS_SHM_OPEN, name.as_ptr() as u64, name.len() as u64, pages as u64, flags)).map(|i| i as u32)
 }

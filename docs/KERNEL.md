@@ -127,3 +127,13 @@ Still a scan: picking the next task walks the task table (up to 64 entries) on e
 `spawn(path, len, SPAWN_PATH)` (flag 1) starts a program from a file instead of the built-in table. The path is absolute, at most 255 bytes, with no `.` or `..` parts; its last part is the program's name and follows the name rules (letters, digits, `-`, `_`, `.`), and `aush` and `initd` are refused (`Inval`). The kernel task reads the file with the caller's user rights (`NoEnt` if missing, `Acces` if the file system denies it, `TooBig` past 4 MiB). A program started from an app package must also hold the right to read the file under its app permissions; built-in programs only need the file system's permission. The file must be a program signed by the build key under that same name, or a signed app package, which starts as that app with its declared permissions. A renamed or altered program is refused with `Acces`. The child is counted like any other (at most 8) and joins the caller's group and session.
 
 Not done: `exec` that replaces the caller's image, arguments and environment for the new program, `fork`, and signatures by keys other than the build key.
+
+### Executable and fixed-address mappings
+
+`mprotect(addr, len, PROT_READ | PROT_EXEC)` (`PROT_EXEC` 4) makes pages of a private anonymous mapping executable and read-only. A page is never writable and executable at once: `PROT_WRITE | PROT_EXEC` is `Inval`, and making the pages writable again removes execute. Shared, copy-on-write, huge and guard pages cannot be made executable (`Inval`). Programs started from app packages get `Perm`; signed system programs may generate code. `mmap` itself never maps executable pages, and pages swapped out and back keep their protection.
+
+`mmap` flag `MAP_FIXED` (32) maps anonymous or shared-memory pages at the page-aligned address given as the first argument, inside the mapping area. The range and its two guard pages must be free (`Exist` otherwise); an existing mapping is never replaced. Not with `MAP_FILE` or `MAP_HUGE`. Without `MAP_FIXED` the first argument must be 0.
+
+Program `jittest` writes `mov eax, 42; ret`, makes the page executable and calls it (42), flips it to writable and back to change the code (7), and checks that a child running code on a writable page, or writing to an executable page, is ended with code -11.
+
+Every application processor reads back its control registers after hardening itself, and the boot log shows SMEP, SMAP, UMIP, supervisor write protection and NX for each CPU, with a warning if one enforces less than CPU 0.

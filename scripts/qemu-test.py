@@ -538,6 +538,7 @@ def boot6():
     wait_for("First frame presented")
     wait_for(r"\[ ok \] NX: EFER\.NXE on")
     wait_for(r"\[ ok \] SMEP on, SMAP on")
+    wait_for(r"\[ ok \] smp: cpu1 SMEP on, SMAP on, [^\n]*same as cpu0")   # every CPU, not only the first
     wait_for(r"crypto: Argon2id PINs, XChaCha20-Poly1305 files, X25519 escrow, Ed25519 programs")
     wait_for(r"Aura Shell ready in user mode")  # /bin/aush itself passed the signature check
     q.home()
@@ -1594,6 +1595,16 @@ def memory_smoke():
         n = q.mark(); q.run("run shmtest"); require(r"shmtest: done", n, 90)
         n = q.mark(); q.run("run filemap"); require(r"filemap: done", n, 90)
         n = q.mark(); q.run("run hugetest"); require(r"hugetest: done", n, 90)
+        # ABI 1.5: executable (W^X) and fixed-address mappings.
+        n = q.mark(); q.run("run jittest"); require(r"jittest: done", n, 90)
+        for pat in [r"jittest: write and execute together refused ok", r"jittest: made executable ok", r"jittest: generated code returned 42",
+                    r"jittest: changed code returned 7", r"jittest: shared memory cannot be executable ok",
+                    r"jittest: code on a writable page ended the child with code -11", r"jittest: writing an executable page ended the child with code -11",
+                    r"jittest: MAP_FIXED at the requested address ok", r"jittest: MAP_FIXED over a mapping refused ok", r"jittest: MAP_FIXED on a guard page refused ok",
+                    r"jittest: MAP_FIXED unaligned refused ok", r"jittest: MAP_FIXED outside the mapping area refused ok", r"jittest: MAP_FIXED reuses the freed range ok"]:
+            require(pat, n)
+        if re.search(r"jittest: [^\n]*BAD|jitkid: [^\n]*BAD", log()[n:]):
+            raise RuntimeError("executable mapping test reported a failure")
         n = q.mark(); q.run("run swaptest"); require(r"swaptest: done", n, 90)
         time.sleep(0.5); q.shot("swap-and-huge-pages")
         n = q.mark(); q.run("run swapdisk"); require(r"swapdisk: done", n, 240)

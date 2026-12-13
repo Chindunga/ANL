@@ -1033,17 +1033,21 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             let req = match nr {
                 sysabi::SYS_MMAP => {
                     let (hint, len, prot, flags, obj, extra) = (f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9);
-                    let known = sysabi::MAP_SHM | sysabi::MAP_FILE | sysabi::MAP_PRIVATE | sysabi::MAP_POPULATE | sysabi::MAP_HUGE;
+                    let known = sysabi::MAP_SHM | sysabi::MAP_FILE | sysabi::MAP_PRIVATE | sysabi::MAP_POPULATE | sysabi::MAP_HUGE | sysabi::MAP_FIXED;
+                    let fixed = flags & sysabi::MAP_FIXED != 0;
+                    if fixed != (hint != 0) || (fixed && flags & (sysabi::MAP_HUGE | sysabi::MAP_FILE) != 0) { f.rax = Errno::Inval.ret(); return rsp; }
                     let huge = flags & sysabi::MAP_HUGE != 0;
                     if huge && (flags & !(sysabi::MAP_HUGE | sysabi::MAP_POPULATE) != 0 || len % (sysabi::HUGE_PAGES * 4096) != 0) { f.rax = Errno::Inval.ret(); return rsp; }
                     let both = flags & sysabi::MAP_SHM != 0 && flags & sysabi::MAP_FILE != 0;
-                    if hint != 0 || len == 0 || len > sysabi::MMAP_MAX_PAGES * 4096 || prot & !3 != 0 || prot & 1 == 0 || flags & !known != 0 || both
+                    if len == 0 || len > sysabi::MMAP_MAX_PAGES * 4096 || prot & !3 != 0 || prot & 1 == 0 || flags & !known != 0 || both
                         || (flags & sysabi::MAP_PRIVATE != 0 && flags & sysabi::MAP_SHM == 0) { f.rax = Errno::Inval.ret(); return rsp; }
                     if flags & sysabi::MAP_FILE != 0 && (extra == 0 || extra > 255 || !readable(&s, obj, extra)) { f.rax = Errno::Fault.ret(); return rsp; }
-                    (len, prot, flags, obj, (extra, 0))
+                    (len, prot, flags, obj, (extra, hint))
                 }
                 sysabi::SYS_MUNMAP | sysabi::SYS_MPROTECT | sysabi::SYS_PAGEOUT => {
-                    if nr == sysabi::SYS_MPROTECT && (f.rdx & !3 != 0 || f.rdx & 1 == 0) { f.rax = Errno::Inval.ret(); return rsp; }
+                    if nr == sysabi::SYS_MPROTECT && (f.rdx & !7 != 0 || f.rdx & 1 == 0 || f.rdx & 6 == 6) { f.rax = Errno::Inval.ret(); return rsp; }
+                    // Generating code is for signed system programs, not for apps.
+                    if nr == sysabi::SYS_MPROTECT && f.rdx & sysabi::PROT_EXEC != 0 && s.tasks[cur].as_ref().unwrap().app { f.rax = Errno::Perm.ret(); return rsp; }
                     (f.rdi, f.rsi, f.rdx, 0, (0, 0))
                 }
                 _ => {
@@ -1490,10 +1494,10 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> R
                             match t.sp_mut() { Some(sp) => sp.mmap_huge(pages / sysabi::HUGE_PAGES, write), None => Err(Errno::Fault) }
                         } else if flags & sysabi::MAP_SHM != 0 {
                             match crate::shm::attach(obj as u32, uid, pages) {
-                                Ok(frames) => match t.sp_mut() { Some(sp) => sp.mmap_region(pages, write, paging::Kind::Shm(obj as u32), flags & sysabi::MAP_PRIVATE != 0, false, frames), None => Err(Errno::Fault) },
+                                Ok(frames) => match t.sp_mut() { Some(sp) => sp.mmap_region(pages, write, paging::Kind::Shm(obj as u32), flags & sysabi::MAP_PRIVATE != 0, false, frames, req2.1), None => Err(Errno::Fault) },
                                 Err(e) => Err(e),
                             }
-                        } else { match t.sp_mut() { Some(sp) => sp.mmap_region(pages, write, paging::Kind::Anon, false, eager, Vec::new()), None => Err(Errno::Fault) } };
+                        } else { match t.sp_mut() { Some(sp) => sp.mmap_region(pages, write, paging::Kind::Anon, false, eager, Vec::new(), req2.1), None => Err(Errno::Fault) } };
                         match r { Ok(va) => va, Err(e) => e.ret() }
                     };
                     complete(t, 0, 0, &[], ret);
@@ -1506,7 +1510,7 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> R
                 }
                 5 | 6 => {
                     if let Some(sp) = t.sp_mut() { sp.defer = multi; }
-                    let r = match t.sp_mut() { Some(sp) => if svc == 5 { sp.munmap(req.0, req.1) } else { sp.mprotect(req.0, req.1, req.2 & 2 != 0) }, None => Err(Errno::Fault) };
+                    let r = match t.sp_mut() { Some(sp) => if svc == 5 { sp.munmap(req.0, req.1) } else { sp.protect(req.0, req.1, req.2 & sysabi::PROT_WRITE != 0, req.2 & sysabi::PROT_EXEC != 0) }, None => Err(Errno::Fault) };
                     let ret = match r { Ok(()) => 0, Err(e) => e.ret() };
                     // Other threads may hold translations of the changed pages: finish after a TLB shootdown.
                     if multi { pending.push((pid, ret)); } else { complete(t, 0, 0, &[], ret); }
@@ -1572,7 +1576,7 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> R
                         let Some(t) = s.tasks[i].as_mut() else { return };
                         if t.state == State::Dead { return; }
                         if room != Room::Ok { Errno::NoMem.ret() } else {
-                            match t.sp_mut().map(|sp| (sp.mmap_region(pages, true, paging::Kind::Anon, false, true, Vec::new()), sp)) {
+                            match t.sp_mut().map(|sp| (sp.mmap_region(pages, true, paging::Kind::Anon, false, true, Vec::new(), 0), sp)) {
                                 Some((Ok(va), sp)) => {
                                     for (k, byte) in b[..n].iter().enumerate() { if let Some(a) = sp.translate_w(va + k as u64) { unsafe { *(a as *mut u8) = *byte; } } }
                                     if prot & 2 == 0 { let _ = sp.mprotect(va, pages * 4096, false); }

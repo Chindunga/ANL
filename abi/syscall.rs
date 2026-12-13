@@ -107,6 +107,8 @@ pub const SIGFRAME_BYTES: u64 = 672;
 /// Protection bits for `mmap` and `mprotect`. There is no execute bit: programs run only from signed images.
 pub const PROT_READ: u64 = 1;
 pub const PROT_WRITE: u64 = 2;
+/// `mprotect` only (ABI 1.5): executable and read-only; never together with `PROT_WRITE`. Not for apps.
+pub const PROT_EXEC: u64 = 4;
 /// `mmap` flags: object kind (anonymous is the default), copy-on-write, eager allocation.
 pub const MAP_SHM: u64 = 1;
 pub const MAP_FILE: u64 = 2;
@@ -114,6 +116,8 @@ pub const MAP_PRIVATE: u64 = 4;
 pub const MAP_POPULATE: u64 = 8;
 /// Anonymous memory in 2 MiB pages: length a multiple of 2 MiB, allocated at once, address 2 MiB aligned.
 pub const MAP_HUGE: u64 = 16;
+/// `mmap` flag (ABI 1.5): map at the address given as the first argument, which must be free (with its guard pages); never replaces a mapping.
+pub const MAP_FIXED: u64 = 32;
 /// Pages in one huge page, and the swap limits: compressed bytes held for all processes.
 pub const HUGE_PAGES: u64 = 512;
 pub const SWAP_MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -309,9 +313,9 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_AFFINITY, name: "affinity", args: "pid, cpu", class: Class::Process, who: Who::Any, about: "pin a process to one CPU, or 255 for any; CPU 0 is admin only" },
     Sys { nr: SYS_RLIMIT_CPU, name: "rlimit_cpu", args: "seconds", class: Class::Process, who: Who::Any, about: "stop the caller after that much more CPU time; a limit can only be lowered" },
     Sys { nr: SYS_SET_TLS, name: "set_tls", args: "base", class: Class::Memory, who: Who::Any, about: "set the thread-local base (FS) for the calling thread" },
-    Sys { nr: SYS_MMAP, name: "mmap", args: "0, len, prot, flags, object, len2", class: Class::Memory, who: Who::Any, about: "map anonymous (demand-zero), shared-memory (MAP_SHM, id; MAP_PRIVATE = copy-on-write) or file (MAP_FILE, path, path length; private copy, read at map time) pages with a guard page each side; returns the address (ABI 1.4)" },
+    Sys { nr: SYS_MMAP, name: "mmap", args: "addr, len, prot, flags, object, len2", class: Class::Memory, who: Who::Any, about: "map anonymous (demand-zero), shared-memory (MAP_SHM, id; MAP_PRIVATE = copy-on-write) or file (MAP_FILE, path, path length; private copy, read at map time) pages with a guard page each side; MAP_FIXED maps anonymous or shared pages at addr if it is free (ABI 1.5); returns the address (ABI 1.4)" },
     Sys { nr: SYS_MUNMAP, name: "munmap", args: "addr, len", class: Class::Memory, who: Who::Any, about: "unmap pages of mmap regions (a shared region only whole); only while the process has no other threads" },
-    Sys { nr: SYS_MPROTECT, name: "mprotect", args: "addr, len, prot", class: Class::Memory, who: Who::Any, about: "change read/write protection of mmap pages (never execute); only while the process has no other threads" },
+    Sys { nr: SYS_MPROTECT, name: "mprotect", args: "addr, len, prot", class: Class::Memory, who: Who::Any, about: "change read/write protection of mmap pages; PROT_EXEC makes private anonymous pages executable and read-only, never writable and executable at once, not for apps (ABI 1.5)" },
     Sys { nr: SYS_SHM_OPEN, name: "shm_open", args: "name, len, pages, flags", class: Class::Memory, who: Who::Any, about: "create (SHM_CREATE, SHM_EXCL) or open a named shared object of the caller's user; returns its id" },
     Sys { nr: SYS_SHM_UNLINK, name: "shm_unlink", args: "name, len", class: Class::Memory, who: Who::Any, about: "remove a shared object's name; its pages are freed when the last mapping goes" },
     Sys { nr: SYS_MEM_STAT, name: "mem_stat", args: "which", class: Class::Memory, who: Who::Any, about: "0 user pages in use, 1 system budget, 2 caller mapped pages, 3 caller regions, 4 out-of-memory kills, 5 demand faults, 6 shared pages, 7 free kernel heap in pages, 8 caller pages in swap, 9 swap bytes, 10 swap-ins, 11 caller huge pages, 12 pages reclaimed under pressure, 13 pages on disk, 14 disk reads, 15 disk writes, 16 TLB shootdowns" },

@@ -130,7 +130,7 @@ macro_rules! svclog {
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 38] = [
+static PROGRAMS: [(&str, &[u8]); 40] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -169,6 +169,8 @@ static PROGRAMS: [(&str, &[u8]); 38] = [
     ("rttest", include_bytes!("../../target/signed/rttest")),
     ("rtspin", include_bytes!("../../target/signed/rtspin")),
     ("execer", include_bytes!("../../target/signed/execer")),
+    ("jittest", include_bytes!("../../target/signed/jittest")),
+    ("jitkid", include_bytes!("../../target/signed/jitkid")),
 ];
 
 /// Logs the first HID report each legacy controller delivers per device role.
