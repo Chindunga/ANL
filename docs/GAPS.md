@@ -1,6 +1,6 @@
 # AuroraOS gap checklist against mature kernels and operating systems
 
-Reference points: Linux, FreeBSD, macOS (XNU), Windows NT, seL4 and Fuchsia for the microkernel side. Status reflects the unreleased ABI 1.5 and 1.6 work after 0.11.0 under QEMU emulation. Nothing here is verified on physical hardware.
+Reference points: Linux, FreeBSD, macOS (XNU), Windows NT, seL4 and Fuchsia for the microkernel side. Status reflects the unreleased ABI 1.5 to 1.7 work after 0.11.0 under QEMU emulation. Nothing here is verified on physical hardware.
 
 Legend: [x] present, [~] partial, [ ] missing.
 
@@ -31,9 +31,9 @@ Legend: [x] present, [~] partial, [ ] missing.
 - [~] Kernel heap hardening (red zones, slab caches), KASLR: guarded headers with a per-boot cookie, red zones and poisoning of freed memory, with double free and overrun caught on free and a boot self-test. Slab caches in 11 size classes (48 to 512 bytes) for small blocks. KASLR: the kernel copies itself to a random 4 KiB-aligned physical address between 16 MiB and 4 GiB at boot, applies its PE relocations and wipes the firmware's copy. No per-type caches; the kernel runs identity mapped, so its virtual address is its physical one, and the heap and page tables are placed by the firmware's allocator
 
 ## 3. IPC and system interface
-- [~] Messages: 4 deep, 120 bytes, blocking receive with timeout (ABI 1.2), same user or admin
+- [x] Messages: 4 deep, 120 bytes, blocking receive with timeout (ABI 1.2), same user or admin. Larger messages go through channels (below)
 - [x] Larger messages and capability transfer, channels or ports with endpoints, a select or poll across sources (ABI 1.6: channels with two endpoints and per-process handles, 4 KiB messages carrying up to 4 handles, `chan_wait` across 8 handles and the message queue, a handle passed to a child at spawn). Tested in QEMU
-- [ ] Pipes, sockets API for user programs, Unix-domain sockets
+- [x] Pipes, sockets API for user programs, Unix-domain sockets (ABI 1.7: pipes, and named local socket listeners with connect and accept giving two-way byte streams, on the channel handles; the connector's pid and uid on accept). No socket files in the file system, no datagram mode, no network sockets yet. Tested in QEMU
 - [ ] A system-call filter per process (seccomp, pledge, sandbox profiles). Only `call` is policy checked today
 - [ ] Stable syscall versioning beyond the console ABI minor number, vDSO for the clock
 - [~] Random: `getrandom` from the CPU generator (ABI 1.2). No kernel entropy pool or fallback source when the CPU lacks one

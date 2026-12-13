@@ -760,15 +760,17 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             f.rax = pop_message(t, f.rdi, f.rsi);
             rsp
         }
-        sysabi::SYS_CHAN_CREATE | sysabi::SYS_CHAN_WRITE | sysabi::SYS_CHAN_READ | sysabi::SYS_CHAN_WAIT | sysabi::SYS_HANDLE_CLOSE => {
+        sysabi::SYS_CHAN_CREATE | sysabi::SYS_CHAN_WRITE | sysabi::SYS_CHAN_READ | sysabi::SYS_CHAN_WAIT | sysabi::SYS_HANDLE_CLOSE
+        | sysabi::SYS_PIPE_CREATE | sysabi::SYS_SOCK_LISTEN | sysabi::SYS_SOCK_CONNECT | sysabi::SYS_SOCK_ACCEPT => {
             let nr = f.rax;
-            let (group, ok) = { let t = s.tasks[cur].as_ref().unwrap(); (t.group, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid)) };
+            let (group, ok, pid, uid) = { let t = s.tasks[cur].as_ref().unwrap(); (t.group, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid), t.group, t.uid) };
             if !ok { f.rax = Errno::Perm.ret(); return rsp; }
             let Some(sp) = s.tasks[cur].as_ref().unwrap().sp() else { f.rax = Errno::Fault.ret(); return rsp; };
             match nr {
-                sysabi::SYS_CHAN_CREATE => {
+                sysabi::SYS_CHAN_CREATE | sysabi::SYS_PIPE_CREATE => {
                     if !sp.user_buffer(f.rdi, 8, true) { f.rax = Errno::Fault.ret(); return rsp; }
-                    f.rax = match crate::chan::create(group) {
+                    let made = if nr == sysabi::SYS_PIPE_CREATE { crate::chan::pipe(group) } else { crate::chan::create(group) };
+                    f.rax = match made {
                         Ok((a, b)) => {
                             let mut out = [0u8; 8];
                             out[..4].copy_from_slice(&a.to_le_bytes()); out[4..].copy_from_slice(&b.to_le_bytes());
@@ -778,12 +780,15 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                     };
                 }
                 sysabi::SYS_CHAN_WRITE => {
-                    let (h, ptr, len, hptr, hn) = (f.rdi as u32, f.rsi, f.rdx, f.r10, f.r8);
+                    let (h, ptr, mut len, hptr, hn) = (f.rdi as u32, f.rsi, f.rdx, f.r10, f.r8);
+                    // A byte stream takes at most one message's worth per call; the caller writes the rest after.
+                    let stream = crate::chan::is_stream(group, h);
+                    if stream { len = len.min(sysabi::CHAN_MSG_MAX as u64); }
                     if len > sysabi::CHAN_MSG_MAX as u64 || hn > sysabi::CHAN_HANDLES_MAX as u64 { f.rax = Errno::MsgSize.ret(); return rsp; }
                     if (len > 0 && !sp.user_buffer(ptr, len, false)) || (hn > 0 && !sp.user_buffer(hptr, hn * 4, false)) { f.rax = Errno::Fault.ret(); return rsp; }
                     let (Some(data), Some(hb)) = (user_copy(sp, ptr, len), user_copy(sp, hptr, hn * 4)) else { f.rax = Errno::Fault.ret(); return rsp; };
                     let hs: Vec<u32> = hb.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-                    f.rax = match crate::chan::write(group, h, &data, &hs) { Ok(c) => { wake_chan(&mut s, c); 0 } Err(e) => e.ret() };
+                    f.rax = match crate::chan::write(group, h, &data, &hs) { Ok((c, n)) => { wake_chan(&mut s, c); if stream { n as u64 } else { 0 } } Err(e) => e.ret() };
                 }
                 sysabi::SYS_CHAN_READ => {
                     let (h, ptr, cap, hptr, hcap) = (f.rdi as u32, f.rsi, f.rdx, f.r10, f.r8);
@@ -792,6 +797,8 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                     if (cap > 0 && !sp.user_buffer(ptr, cap, true)) || (hcap > 0 && !sp.user_buffer(hptr, hcap * 4, true)) { f.rax = Errno::Fault.ret(); return rsp; }
                     f.rax = match crate::chan::read(group, h, cap as usize, hcap as usize) {
                         Ok(crate::chan::Read::Msg(data, hs)) => {
+                            // Room was made: a writer waiting on a full pipe or queue may go on.
+                            if let Some(c) = crate::chan::chan_of(group, h) { wake_chan(&mut s, c); }
                             let hb: Vec<u8> = hs.iter().flat_map(|x| x.to_le_bytes()).collect();
                             if copy_out(sp, ptr, &data) && copy_out(sp, hptr, &hb) { data.len() as u64 | (hs.len() as u64) << 32 } else { Errno::Fault.ret() }
                         }
@@ -802,6 +809,29 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                 }
                 sysabi::SYS_HANDLE_CLOSE => {
                     f.rax = match crate::chan::close(group, f.rdi as u32) { Ok(c) => { wake_chan(&mut s, c); 0 } Err(e) => e.ret() };
+                }
+                sysabi::SYS_SOCK_LISTEN | sysabi::SYS_SOCK_CONNECT => {
+                    let (ptr, len) = (f.rdi, f.rsi);
+                    if len == 0 || len > sysabi::SOCK_NAME_MAX as u64 { f.rax = Errno::Inval.ret(); return rsp; }
+                    if !sp.user_buffer(ptr, len, false) { f.rax = Errno::Fault.ret(); return rsp; }
+                    let Some(name) = user_copy(sp, ptr, len) else { f.rax = Errno::Fault.ret(); return rsp; };
+                    f.rax = if nr == sysabi::SYS_SOCK_LISTEN {
+                        if f.rdx & !sysabi::SOCK_PUBLIC != 0 { f.rax = Errno::Inval.ret(); return rsp; }
+                        match crate::chan::listen(group, uid, &name, f.rdx & sysabi::SOCK_PUBLIC != 0) { Ok(h) => h as u64, Err(e) => e.ret() }
+                    } else {
+                        match crate::chan::connect(group, pid, uid, &name) { Ok((h, l)) => { wake_chan(&mut s, l); h as u64 } Err(e) => e.ret() }
+                    };
+                }
+                sysabi::SYS_SOCK_ACCEPT => {
+                    if f.rsi != 0 && !sp.user_buffer(f.rsi, 8, true) { f.rax = Errno::Fault.ret(); return rsp; }
+                    f.rax = match crate::chan::accept(group, f.rdi as u32) {
+                        Ok((h, p, u)) => {
+                            let mut out = [0u8; 8];
+                            out[..4].copy_from_slice(&p.to_le_bytes()); out[4..].copy_from_slice(&u.to_le_bytes());
+                            if f.rsi == 0 || copy_out(sp, f.rsi, &out) { h as u64 } else { let _ = crate::chan::close(group, h); Errno::Fault.ret() }
+                        }
+                        Err(e) => e.ret(),
+                    };
                 }
                 _ => {
                     // chan_wait: the first ready source, else block until one is (restarted) or the deadline passes.

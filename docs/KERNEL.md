@@ -197,3 +197,28 @@ A channel is a kernel object with two endpoints. `chan_create` (0x9f) makes one 
 Channels are per process, not per user: whoever holds a handle may use it. A process gets a handle only by making a channel, receiving one in a message or being started with one, so access follows from who was given what.
 
 Program `chantest` covers large messages, the queue and buffer limits, timeouts, bad handles, passing an end to `chankid` at spawn and another inside a message, one wait across a channel and the message queue, closing by hand and by ending, and the handle limit (QEMU `process` test).
+
+## ABI 1.7 additions (unreleased)
+
+### Pipes and local sockets
+
+Pipes and local sockets use the same handles as channels. `chan_write`, `chan_read`, `chan_wait` and `handle_close` work on them, and `spawn` with `SPAWN_HANDLE` or a channel message can hand them on. On these byte streams:
+
+- **Writes:** a `chan_write` takes as many bytes as fit, at most 4096 a call, and returns how many it took. A full stream gets `Again`. Handles cannot be sent through one (`Inval`).
+- **Reads:** a `chan_read` takes the bytes waiting, up to the buffer's size, and returns how many. An empty stream reads `Again`, or `Pipe` once the writer is gone. A write with the reader gone is `Pipe`.
+- **Size:** each direction holds 64 KiB.
+
+The calls:
+
+- **`pipe_create` (0xa4):** makes a one-way pipe and writes its read and write handles to `out`. Reading the write end or writing the read end is `BadF`. `chan_wait` on the write end reports when there is room, or when the reader is gone. A successful read wakes waiters on that channel.
+- **`sock_listen` (0xa5):** makes a listener with a name of 1 to 64 bytes in a kernel namespace (`Exist` if the name is taken). The listener's user and the admin may connect; with `SOCK_PUBLIC` (1), every user may. The name goes away when the listener's handle is closed or its process ends.
+- **`sock_connect` (0xa6):** makes a two-way byte stream and returns the caller's end. The other end waits on the listener: at most 8 (`Again` beyond). An unknown name is `NoEnt`, and a listener of another user without `SOCK_PUBLIC` is `Acces`. Connections still waiting when the listener closes are closed, and the connector reads `Pipe`.
+- **`sock_accept` (0xa7):** takes the next connection and returns its handle. If `out` is not 0, it also writes the connector's pid and uid there, so a server knows who it talks to. It returns `Again` when nothing is waiting; `chan_wait` on the listener waits for a connection.
+
+Limits:
+- There are no socket files in the file system: names live only in the kernel.
+- There is no datagram mode; for whole messages with handles, connect over a socket and pass a channel end through it.
+- A writer on a full two-way connection or message channel cannot wait for room. Only the write end of a pipe reports room to `chan_wait`.
+- Network sockets do not exist yet.
+
+Program `socktest` covers partial writes and reads, the 64 KiB limit, waiting for room, closed ends, a pipe to `sockkid` started with the write end, names (taken, unknown, too long), a connection to itself both ways with the peer's pid and uid, the backlog, closing the listener, and a child connecting by name (QEMU `process` test). The `Acces` check for another user's listener is not covered by a test.

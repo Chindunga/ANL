@@ -64,6 +64,42 @@ pub fn chan_read(h: u32, buf: &mut [u8], hs: &mut [u32]) -> Result<(usize, usize
 pub fn chan_wait(hs: &[u32], ms: u64) -> Result<usize, Errno> { checked(syscall4(sysabi::SYS_CHAN_WAIT, hs.as_ptr() as u64, hs.len() as u64, ms, 0)).map(|i| i as usize) }
 /// Closes a handle.
 pub fn handle_close(h: u32) -> Result<(), Errno> { checked(syscall(sysabi::SYS_HANDLE_CLOSE, h as u64, 0)).map(|_| ()) }
+/// Makes a pipe (ABI 1.7); returns (read handle, write handle).
+pub fn pipe() -> Result<(u32, u32), Errno> {
+    let mut out = [0u32; 2];
+    checked(syscall(sysabi::SYS_PIPE_CREATE, out.as_mut_ptr() as u64, 0)).map(|_| (out[0], out[1]))
+}
+/// Writes bytes to a pipe or socket connection; returns how many it took (`Again` when it is full).
+pub fn stream_write(h: u32, data: &[u8]) -> Result<usize, Errno> {
+    checked(syscall6(sysabi::SYS_CHAN_WRITE, h as u64, data.as_ptr() as u64, data.len() as u64, 0, 0, 0)).map(|n| n as usize)
+}
+/// Writes all of `data`, waiting for room as needed (up to `ms` each time).
+pub fn stream_write_all(h: u32, mut data: &[u8], ms: u64) -> Result<(), Errno> {
+    while !data.is_empty() {
+        match stream_write(h, data) {
+            Ok(n) => data = &data[n..],
+            Err(Errno::Again) => { chan_wait(&[h], ms)?; }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+/// Reads the bytes waiting on a pipe or socket connection, up to `buf`'s length. `Again` when there are none,
+/// `Pipe` when none are left and the writer is gone.
+pub fn stream_read(h: u32, buf: &mut [u8]) -> Result<usize, Errno> { chan_read(h, buf, &mut []).map(|(n, _)| n) }
+/// Makes a local socket listener named `name` (ABI 1.7); `public` lets every user connect.
+pub fn sock_listen(name: &str, public: bool) -> Result<u32, Errno> {
+    checked(syscall4(sysabi::SYS_SOCK_LISTEN, name.as_ptr() as u64, name.len() as u64, if public { sysabi::SOCK_PUBLIC } else { 0 }, 0)).map(|h| h as u32)
+}
+/// Connects to the listener `name`; returns the handle of a two-way byte stream.
+pub fn sock_connect(name: &str) -> Result<u32, Errno> {
+    checked(syscall(sysabi::SYS_SOCK_CONNECT, name.as_ptr() as u64, name.len() as u64)).map(|h| h as u32)
+}
+/// Takes the next connection: (its handle, the connector's pid, the connector's uid). `Again` when none.
+pub fn sock_accept(l: u32) -> Result<(u32, u32, u32), Errno> {
+    let mut out = [0u32; 2];
+    checked(syscall(sysabi::SYS_SOCK_ACCEPT, l as u64, out.as_mut_ptr() as u64)).map(|h| (h as u32, out[0], out[1]))
+}
 /// Waits for a child (`pid` 0 = any) and returns (its pid, exit code).
 pub fn wait(pid: u32) -> Result<(u32, i64), Errno> { wait_flags(pid, 0) }
 /// Like [`wait`] but returns `Err(Again)` when no child has finished yet.

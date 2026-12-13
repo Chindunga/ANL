@@ -1471,6 +1471,18 @@ def process_smoke():
                     "the child read what was left, then saw the end closed", "an ended process's handles are closed", "the handle table is limited",
                     "handles are reusable after closing"]:
             if not re.search(r"chantest: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"chantest: {pat}")
+        # ABI 1.7 pipes and local sockets.
+        n = q.mark(); q.run("run socktest"); wait_for(r"socktest: done", n, 120)
+        for pat in ["a pipe write takes at most 4096 bytes a call", "a read takes what fits", "then the rest", "an empty pipe reads Again",
+                    "the read end cannot write", "the write end cannot read", "handles cannot go through a pipe", "a pipe holds 64 KiB, then Again",
+                    "a full pipe's write end is not ready", "a pipe with bytes is ready to read", "reading makes room for the writer",
+                    "closing the write end", "the reader gets what was left, then Pipe", "writing with the reader gone is Pipe",
+                    "a name is taken once", "an unknown name is NoEnt", "a 65-byte name is refused", "no connection yet",
+                    "a connection makes the listener ready", "accept names the connector", "a connection carries bytes both ways",
+                    "the server sees the client close", "the backlog holds 8, then Again", "closing the listener",
+                    "connections never accepted see Pipe", "the name went with the listener", "the child's bytes came through the pipe in order",
+                    "the child connected by name and was answered", "the child saw the server close", "the pipe reads Pipe once the child has ended"]:
+            if not re.search(r"socktest: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"socktest: {pat}")
         n = q.mark(); q.run("run sigtest", r"sigtest: done")
         for pat in [r"sigtest: USR1 handler ran once", r"sigtest: USR2 ignored, still running", r"sigkid\[\d+\]: group \d+, session \d+, parent \d+",
                     r"sigkid: TERM handled, wait interrupted", r"sigtest: sigkid exited with code 7", r"sigtest: spin ended by TERM with code -15",

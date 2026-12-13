@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 6;
+pub const ABI_MINOR: u32 = 7;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +106,17 @@ pub const CHANNELS_MAX: usize = 256;
 pub const WAIT_MAX: usize = 8;
 /// In a `chan_wait` set: the process's own message queue (`msg_send`/`msg_recv`).
 pub const WAIT_MAILBOX: u32 = u32::MAX;
+// ABI 1.7: pipes and local (Unix-domain style) sockets, on the same handles as channels. `chan_write` and
+// `chan_read` move bytes on them: a write returns the bytes taken (as many as fit), a read the bytes read.
+pub const SYS_PIPE_CREATE: u64 = 0xa4;
+pub const SYS_SOCK_LISTEN: u64 = 0xa5;
+pub const SYS_SOCK_CONNECT: u64 = 0xa6;
+pub const SYS_SOCK_ACCEPT: u64 = 0xa7;
+/// `sock_listen` flag: any user may connect (otherwise the listener's user and the admin).
+pub const SOCK_PUBLIC: u64 = 1;
+/// Largest local socket name, connections a listener holds before `connect` gets `Again`.
+pub const SOCK_NAME_MAX: usize = 64;
+pub const SOCK_BACKLOG: usize = 8;
 
 /// Signal numbers (the POSIX values). Others are refused with `Inval`.
 pub const SIGHUP: u64 = 1;
@@ -355,6 +366,10 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_CHAN_READ, name: "chan_read", args: "handle, buf, cap, handles, hcap", class: Class::Ipc, who: Who::Any, about: "take the next message: returns its length, with the number of handles received in the high 32 bits; Again when empty, Pipe when empty and the other end is closed (ABI 1.6)" },
     Sys { nr: SYS_CHAN_WAIT, name: "chan_wait", args: "handles, count, ms", class: Class::Ipc, who: Who::Any, about: "wait until one of up to 8 handles (or WAIT_MAILBOX, the message queue) has a message or a closed peer; returns its index; Again after ms (0 polls, MSG_FOREVER waits) (ABI 1.6)" },
     Sys { nr: SYS_HANDLE_CLOSE, name: "handle_close", args: "handle", class: Class::Ipc, who: Who::Any, about: "close a handle; the other end sees Pipe once it has read what is left (ABI 1.6)" },
+    Sys { nr: SYS_PIPE_CREATE, name: "pipe_create", args: "out", class: Class::Ipc, who: Who::Any, about: "make a pipe, a one-way byte stream of up to 64 KiB; writes its read and write handles (u32 each) to out; chan_write and chan_read move bytes on it, chan_wait waits for bytes or for room (ABI 1.7)" },
+    Sys { nr: SYS_SOCK_LISTEN, name: "sock_listen", args: "name, len, flags", class: Class::Ipc, who: Who::Any, about: "make a local socket listener named by up to 64 bytes; SOCK_PUBLIC lets every user connect, else the caller's user and the admin; Exist if the name is taken; the name goes when the handle closes; returns its handle (ABI 1.7)" },
+    Sys { nr: SYS_SOCK_CONNECT, name: "sock_connect", args: "name, len", class: Class::Ipc, who: Who::Any, about: "connect to a local socket listener: returns the handle of a two-way byte stream whose other end waits for sock_accept; NoEnt, Acces, or Again when 8 are waiting (ABI 1.7)" },
+    Sys { nr: SYS_SOCK_ACCEPT, name: "sock_accept", args: "listener, out", class: Class::Ipc, who: Who::Any, about: "take the next connection: returns its handle and writes the connector's pid and uid (u32 each) to out unless it is 0; Again when none; chan_wait on a listener waits for one (ABI 1.7)" },
     Sys { nr: SYS_MSYNC, name: "msync", args: "addr", class: Class::Memory, who: Who::Any, about: "write a file mapping made with MAP_WRITEBACK back to its file, with the caller's write rights; the file keeps its length (ABI 1.5)" },
     Sys { nr: SYS_SHM_OPEN, name: "shm_open", args: "name, len, pages, flags", class: Class::Memory, who: Who::Any, about: "create (SHM_CREATE, SHM_EXCL) or open a named shared object of the caller's user; returns its id" },
     Sys { nr: SYS_SHM_UNLINK, name: "shm_unlink", args: "name, len", class: Class::Memory, who: Who::Any, about: "remove a shared object's name; its pages are freed when the last mapping goes" },
