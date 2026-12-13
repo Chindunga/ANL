@@ -58,6 +58,7 @@ Legend: [x] present, [~] partial, [ ] missing.
 
 ## 6. Drivers and hardware
 - [x] xHCI, AHCI, NVMe, virtio, PS/2, basic GPU modes, user-mode driver framework
+- [~] Drivers in user space: display (virtio-gpu, Radeon) and the e1000 Ethernet adapter run in ring 3 as signed packages. AHCI, NVMe, xHCI, EHCI, UHCI, USB class drivers, HD Audio, PS/2, PCI and ACPI are still in the kernel; storage is the hard part because AuraFS lives in the kernel. No IOMMU, so a ring-3 driver can still DMA anywhere. QEMU only
 - [ ] Native GPU acceleration, hardware video decode path outside ring 0
 - [ ] ACPI beyond sleep: battery, thermal, fan and CPU frequency scaling, hotkeys
 - [ ] Wi-Fi, Bluetooth, mobile broadband, audio on real codecs, camera, printers

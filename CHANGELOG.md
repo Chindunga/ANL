@@ -40,3 +40,4 @@ Binaries (UEFI x86-64 disk images, gzip): aurora-install, aurora-native-probe, a
 ## 0.10.0 "Permissions"
 
 App bundles, signed package manager under /opt/aura, Software app, graphical permission prompts, Settings Permissions page, keyboard accessibility, native console ABI 1.0, AuraFS snapshot restore.
+- First driver moved out of the kernel: the e1000 Ethernet driver now runs as a signed ring-3 program (`e1000`, new driver call `nic` 0x88, frame mailbox in its DMA memory). DHCP, ping, DNS, the HTTP server and S3 wake pass in QEMU. Disk, USB, audio, input and ACPI drivers are still in the kernel. Emulation only.

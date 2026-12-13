@@ -46,6 +46,7 @@ pub const SYS_PHYS: u64 = 0x84;
 /// 1 takes the area drawn since the last call, 2 reports the screen shown.
 pub const SYS_SCREEN: u64 = 0x85;
 pub const SYS_PROBE_READ: u64 = 0x86;
+pub const SYS_NIC: u64 = 0x88;
 /// Request one kernel-generated Intel VCS completion probe, with no arguments.
 pub const SYS_VCS_PROBE: u64 = 0x87;
 pub const DEV_BASE: u64 = USER_BASE + 0x20_0000_0000;
@@ -460,7 +461,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             f.rax = 0;
             switch(&mut s, cpu, rsp)
         }
-        SYS_DEV | SYS_MAP | SYS_DMA | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE if !(f.rax == SYS_SCREEN && f.rdi != 0) => {
+        SYS_DEV | SYS_MAP | SYS_DMA | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE | SYS_NIC if !(f.rax == SYS_SCREEN && f.rdi != 0) => {
             // Setup work allocates, so the kernel task does it (it owns the heap).
             let t = s.tasks[cur].as_mut().unwrap();
             if t.pid == 0 || !crate::udrv::granted(t.pid) { f.rax = u64::MAX; return rsp; }

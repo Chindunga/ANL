@@ -69,7 +69,8 @@ pub fn parse<'a>(file: &'a str, body: &'a [u8]) -> Option<Manifest<'a>> {
 
 /// Lower is better. Version is compared only after match specificity.
 pub fn rank(id: Id, version: u32, dev: Device) -> Option<(u8, core::cmp::Reverse<u32>)> {
-    if dev.class != 3 { return None; }
+    // Compatible-class packages are display only; exact IDs may also name a network adapter.
+    if !matches!((dev.class, id), (3, _) | (2, Id::Exact(..) | Id::Subsystem(..))) { return None; }
     let specificity = match id {
         Id::Subsystem(v, d, sv, sd) if (v, d) == (dev.vendor, dev.device) && dev.subsystem == Some((sv, sd)) => 0,
         Id::Exact(v, d) if (v, d) == (dev.vendor, dev.device) => 1,

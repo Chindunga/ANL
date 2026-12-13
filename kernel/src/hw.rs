@@ -2,7 +2,7 @@
 //! the reports behind the shell's hardware calls (0x70..0x75).
 pub type Shared<T> = alloc::rc::Rc<core::cell::RefCell<T>>;
 pub fn shared<T>(t: T) -> Shared<T> { alloc::rc::Rc::new(core::cell::RefCell::new(t)) }
-use crate::drivers::{acpi::Acpi, ahci, e1000::{self, E1000}, ehci::Ehci, hda::Hda, stack::Net, nvme::Nvme, pci, pci_caps, uhci::Uhci, usb::Bus, xhci::{self, Xhci}};
+use crate::drivers::{acpi::Acpi, ahci, nic, ehci::Ehci, hda::Hda, stack::Net, nvme::Nvme, pci, pci_caps, uhci::Uhci, usb::Bus, xhci::{self, Xhci}};
 use crate::paging;
 use alloc::format;
 use alloc::string::String;
@@ -116,17 +116,8 @@ pub fn bring_up(acpi: Option<Acpi>, probe_only: bool, log: &mut dyn FnMut(String
             }
             (0x0C, 0x03, p) => { d.driver = match p { 0x10 => "ohci (not supported)", _ => "usb (unknown interface)" }; }
             (0x02, 0x00, _) if d.vendor == 0x8086 && matches!(d.device, 0x100E | 0x100F | 0x10D3 | 0x153A | 0x10EA) => {
-                bind(d, "e1000");
-                let bar = d.bar(0);
-                paging::map_mmio(bar, 0x20000);
-                match E1000::init(bar) {
-                    Some(n) => {
-                        log(format!("[ ok ] e1000: per-boot local MAC, link {}", if n.link_up() { "up" } else { "down" }));
-                        log(String::from("[ ok ] net: smoltcp 0.12 TCP/IP stack on eth0 (ARP, IPv4, DHCP, ICMP, UDP, DNS, TCP)"));
-                        hw.nic = Some(Net::new(n));
-                    }
-                    None => log(String::from("[fail] e1000: could not program the per-boot MAC")),
-                }
+                // The adapter is driven by a signed ring-3 package, started once the driver store is readable.
+                d.driver = crate::udrv::NET_PENDING;
             }
             (0x04, 0x03, _) => {
                 hw.audio.push(format!("{} {}", d.slot(), pci_label(d)));
@@ -353,8 +344,8 @@ impl Hw {
                 return match n.resolve(name) {
                     Ok(d) => {
                         let mut v = alloc::vec![format!("{}{}", aush_head(), name)];
-                        for a in &d.addrs { v.push(format!("  address  {}", e1000::ip_str(a))); }
-                        v.push(format!("{}  {} record(s), answered by {} in {} ms (smoltcp dns)", aush_dim(), d.addrs.len(), e1000::ip_str(&n.dns_server), d.ms));
+                        for a in &d.addrs { v.push(format!("  address  {}", nic::ip_str(a))); }
+                        v.push(format!("{}  {} record(s), answered by {} in {} ms (smoltcp dns)", aush_dim(), d.addrs.len(), nic::ip_str(&n.dns_server), d.ms));
                         v
                     }
                     Err(e) => alloc::vec![format!("{}net dns: {}", aurora_gfx::provider::style::ERR, e)],
@@ -369,7 +360,7 @@ impl Hw {
                 let t0 = arch_ticks();
                 return match n.udp_ask(ip, port, text.as_bytes(), 2000) {
                     Ok(r) => alloc::vec![
-                        format!("  sent {} bytes to {}:{}", text.len(), e1000::ip_str(&ip), port),
+                        format!("  sent {} bytes to {}:{}", text.len(), nic::ip_str(&ip), port),
                         format!("  reply {} bytes in {} ms: {}", r.len(), (arch_ticks() - t0) * 10, trunc(&String::from_utf8_lossy(&r), 200)),
                     ],
                     Err(e) => alloc::vec![format!("{}net udp: {}", aurora_gfx::provider::style::ERR, e)],
@@ -385,7 +376,7 @@ impl Hw {
                     Ok((data, hs, total)) => {
                         let text = String::from_utf8_lossy(&data);
                         let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
-                        let mut v = alloc::vec![format!("{}http://{}:{}{}  ({})", aush_head(), host, port, path, e1000::ip_str(&ip))];
+                        let mut v = alloc::vec![format!("{}http://{}:{}{}  ({})", aush_head(), host, port, path, nic::ip_str(&ip))];
                         v.push(format!("  {}", head.lines().next().unwrap_or("(no status line)")));
                         v.push(format!("{}  tcp: handshake {} ms, {} bytes in {} ms, {} header lines", aush_dim(), hs, data.len(), total, head.lines().count().saturating_sub(1)));
                         for l in body.lines().filter(|l| !l.trim().is_empty()).take(12) { v.push(format!("  | {}", trunc(l.trim_end(), 90))); }
@@ -403,7 +394,7 @@ impl Hw {
                     let Some(port) = p.map(|x| x.parse::<u16>().ok()).unwrap_or(Some(80)).filter(|p| *p != 0) else { return alloc::vec![String::from("usage: net serve [port | stop]")] };
                     match n.start_server(port) {
                         Ok(()) => alloc::vec![
-                            format!("{}http server listening on {}:{}", aush_head(), e1000::ip_str(&n.ip), port),
+                            format!("{}http server listening on {}:{}", aush_head(), nic::ip_str(&n.ip), port),
                             String::from("  serves /public read-only, as an anonymous user: Private files and homes are never reachable"),
                             String::from("  6 connection slots (smoltcp tcp sockets); `net serve stop` closes them"),
                         ],
@@ -418,20 +409,20 @@ impl Hw {
             let mut v = Vec::new();
             for seq in 1..=3u16 {
                 match n.ping(ip, seq) {
-                    Some(ms) => v.push(format!("  reply from {}: seq {} time {}", e1000::ip_str(&ip), seq, if ms == 0 { String::from("<10 ms") } else { format!("{} ms", ms) })),
-                    None => v.push(format!("  no reply from {} (seq {})", e1000::ip_str(&ip), seq)),
+                    Some(ms) => v.push(format!("  reply from {}: seq {} time {}", nic::ip_str(&ip), seq, if ms == 0 { String::from("<10 ms") } else { format!("{} ms", ms) })),
+                    None => v.push(format!("  no reply from {} (seq {})", nic::ip_str(&ip), seq)),
                 }
             }
             return v;
         }
         let mut v = alloc::vec![
             format!("{}eth0  Intel e1000  link {} {} Mb/s  -  smoltcp 0.12", aush_head(), if n.nic.link_up() { "up" } else { "down" }, n.nic.speed()),
-            format!("  mac      {}", e1000::mac_str(&n.nic.mac)),
+            format!("  mac      {}", nic::mac_str(&n.nic.mac)),
         ];
         if n.ip != [0; 4] {
-            v.push(format!("  inet     {}/{}  DHCP from {}{}", e1000::ip_str(&n.ip), n.prefix, e1000::ip_str(&n.server), n.lease.map(|l| format!(", lease {} h", l / 3600)).unwrap_or_default()));
-            v.push(format!("  router   {}", e1000::ip_str(&n.router)));
-            v.push(format!("  dns      {}", e1000::ip_str(&n.dns_server)));
+            v.push(format!("  inet     {}/{}  DHCP from {}{}", nic::ip_str(&n.ip), n.prefix, nic::ip_str(&n.server), n.lease.map(|l| format!(", lease {} h", l / 3600)).unwrap_or_default()));
+            v.push(format!("  router   {}", nic::ip_str(&n.router)));
+            v.push(format!("  dns      {}", nic::ip_str(&n.dns_server)));
         } else {
             v.push(String::from("  inet     none (DHCP failed)"));
         }
@@ -479,6 +470,25 @@ pub fn usb_key(usage: u8, mods: u8) -> Option<aurora_gfx::Key> {
 impl Hw {
     /// After S3 wake every controller has been reset by the platform:
     /// initialize them again and enumerate their buses from scratch.
+    /// After wake, once user processes run again: the network driver resets its adapter,
+    /// then DHCP and the HTTP server (if any) come back with the same boot-scoped MAC.
+    pub fn resume_net(&mut self, log: &mut dyn FnMut(String)) {
+        let Some(previous) = self.nic.as_ref() else { return };
+        let port = previous.serve.as_ref().map(|s| s.port);
+        let mac = previous.nic.mac;
+        crate::udrv::nic_reset();
+        let ticks = || crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+        let end = ticks() + 500;
+        while !crate::udrv::nic_acked() && ticks() < end { core::hint::spin_loop(); }
+        if !crate::udrv::nic_acked() { log(String::from("[fail] resume: e1000 driver did not come back")); self.nic = None; return; }
+        let mut n = Net::new(nic::UserNic::new(mac));
+        let ok = n.dhcp(5000);
+        n.events.clear();
+        log(if ok { format!("[ ok ] resume: e1000 back, DHCP lease {}", nic::ip_str(&n.ip)) } else { String::from("[warn] resume: e1000 back, no DHCP lease") });
+        if let Some(p) = port { if n.start_server(p).is_ok() { log(format!("[ ok ] resume: HTTP server listening again on port {}", p)); } }
+        self.nic = Some(n);
+    }
+
     pub fn resume(&mut self, log: &mut dyn FnMut(String)) {
         let devs = self.pci.clone();
         let (mut ehci, mut uhci) = (Vec::new(), Vec::new());
@@ -520,22 +530,8 @@ impl Hw {
                     if h.resume() { log(format!("[ ok ] resume: HD Audio back ({})", h.pin_kind)); }
                     else { log(String::from("[warn] resume: HD Audio did not come back")); }
                 }
-                (0x02, 0x00, _) if d.driver == "e1000" => {
-                    let Some(previous) = self.nic.as_ref().filter(|n| n.nic.at(d.bar(0))) else { continue };
-                    d.enable();
-                    let port = previous.serve.as_ref().map(|s| s.port);
-                    match previous.nic.restart() {
-                        Some(e) => {
-                            let mut n = Net::new(e);
-                            let ok = n.dhcp(5000);
-                            n.events.clear();
-                            log(if ok { format!("[ ok ] resume: e1000 back, DHCP lease {}", e1000::ip_str(&n.ip)) } else { String::from("[warn] resume: e1000 back, no DHCP lease") });
-                            if let Some(p) = port { if n.start_server(p).is_ok() { log(format!("[ ok ] resume: HTTP server listening again on port {}", p)); } }
-                            self.nic = Some(n);
-                        }
-                        None => { log(String::from("[fail] resume: e1000 did not come back")); self.nic = None; }
-                    }
-                }
+                // Bus mastering back on; the driver itself is reset by `resume_net` once the other CPUs run again.
+                (0x02, 0x00, _) if d.driver == "user-mode driver" => d.enable(),
                 _ => {}
             }
         }

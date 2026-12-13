@@ -142,6 +142,37 @@ pub const SYS_PHYS: u64 = 0x84;
 pub const SYS_SCREEN: u64 = 0x85;
 pub const SYS_PROBE_READ: u64 = 0x86;
 pub const SYS_VCS_PROBE: u64 = 0x87;
+/// nic(op, address): network drivers only. Op 0 registers the driver's DMA mailbox (see `nic`).
+pub const SYS_NIC: u64 = 0x88;
+
+/// Layout of the mailbox shared between the kernel's TCP/IP stack and a user-mode
+/// network driver. It lives in the driver's DMA memory; the kernel treats every
+/// field the driver writes as untrusted and clamps it.
+pub mod nic {
+    pub const MAGIC: u32 = 0x3143_494E; // "NIC1"
+    pub const SLOTS: u32 = 32;
+    pub const SLOT_BYTES: usize = 2048;
+    pub const HEADER_BYTES: usize = 4096;
+    pub const MAX_FRAME: usize = 1518;
+    pub const TX_AT: usize = HEADER_BYTES;
+    pub const RX_AT: usize = HEADER_BYTES + SLOTS as usize * SLOT_BYTES;
+    pub const BYTES: usize = RX_AT + SLOTS as usize * SLOT_BYTES;
+    pub const PAGES: usize = BYTES / 4096;
+    // Header fields (byte offsets). Kernel-written: MAGIC, MAC, EPOCH, TX_PROD, RX_CONS.
+    // Driver-written: LINK, SPEED, READY, ACK, TX_CONS, RX_PROD, HEARTBEAT.
+    pub const O_MAGIC: usize = 0;
+    pub const O_MAC: usize = 8;
+    pub const O_LINK: usize = 52;
+    pub const O_SPEED: usize = 16;
+    pub const O_EPOCH: usize = 20;
+    pub const O_ACK: usize = 24;
+    pub const O_READY: usize = 28;
+    pub const O_TX_PROD: usize = 32;
+    pub const O_TX_CONS: usize = 36;
+    pub const O_RX_PROD: usize = 40;
+    pub const O_RX_CONS: usize = 44;
+    pub const O_HEARTBEAT: usize = 48;
+}
 
 /// Selectors for `SYS_GETID`.
 pub const ID_PID: u64 = 0;
@@ -232,6 +263,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_SCREEN, name: "screen", args: "op, buf", class: Class::Driver, who: Who::Driver, about: "screen buffer handoff to a display driver" },
     Sys { nr: SYS_PROBE_READ, name: "probe_read", args: "offset", class: Class::Driver, who: Who::Driver, about: "diagnostic GPU register read (probe image only)" },
     Sys { nr: SYS_VCS_PROBE, name: "vcs_probe", args: "", class: Class::Driver, who: Who::Driver, about: "diagnostic video-engine probe (probe image only)" },
+    Sys { nr: SYS_NIC, name: "nic", args: "op, address", class: Class::Driver, who: Who::Driver, about: "register the DMA mailbox of a network driver (op 0)" },
 ];
 
 pub fn lookup(nr: u64) -> Option<&'static Sys> { TABLE.iter().find(|s| s.nr == nr) }

@@ -274,6 +274,7 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, desktop: &mut aurora_gfx::Desktop, fb
     crate::proc::unpark();
     for l in smp::start_aps() { log.push(l); }
     log.push(format!("[ ok ] resume: {} CPU(s) online", smp::online()));
+    s.host.hw.resume_net(&mut |l| log.push(l));
     for l in &log { serial::write_line(l); }
     let n = SLEEPS.fetch_add(1, Ordering::Relaxed) + 1;
     *LAST.lock() = format!("{} s asleep, woken by {} ({})", slept, reason, plan.why);

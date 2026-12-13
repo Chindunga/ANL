@@ -18,7 +18,9 @@ PACKAGES=()
 for meta in userland/drivers/*.adp.meta; do
   package=$(basename "$meta" .meta)
   stem=${package%.adp}
-  cat "$meta" "$U/${stem%-*}" > "target/packages/$package"
+  bin="$U/${stem%-*}"
+  [[ -f "$bin" ]] || bin="$U/${stem%%-*}" # family packages share one program (e1000-100e-1 uses e1000)
+  cat "$meta" "$bin" > "target/packages/$package"
   PACKAGES+=("target/packages/$package")
 done
 cargo run -q --release --locked -p aurora-sign -- target/keys target/signed \

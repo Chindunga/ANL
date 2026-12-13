@@ -4,7 +4,7 @@
 //! at once). This file is the glue: a `phy::Device` for the e1000, a clock
 //! from the PIT tick count, blocking helpers for the shell, and a small
 //! HTTP/1.0 server that publishes `/public` read-only.
-use super::e1000::{ip_str, E1000};
+use super::nic::{ip_str, UserNic};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -22,9 +22,9 @@ fn v4(a: [u8; 4]) -> IpAddress { IpAddress::Ipv4(Ipv4Address::from(a)) }
 fn oct(a: Ipv4Address) -> [u8; 4] { a.octets() }
 
 // ---------------------------------------------------------------- phy glue
-struct Phy<'a>(&'a mut E1000);
+struct Phy<'a>(&'a mut UserNic);
 struct Rx(Vec<u8>);
-struct Tx<'a>(&'a mut E1000);
+struct Tx<'a>(&'a mut UserNic);
 
 impl phy::RxToken for Rx {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R { f(&self.0) }
@@ -61,7 +61,7 @@ pub struct Server { pub port: u16, conns: Vec<Conn>, pub hits: u64, pub log: Vec
 pub type Reply = (u16, &'static str, Vec<u8>);
 
 pub struct Net {
-    pub nic: E1000,
+    pub nic: UserNic,
     iface: Interface,
     sockets: SocketSet<'static>,
     dhcp: SocketHandle,
@@ -74,7 +74,7 @@ pub struct Net {
 }
 
 impl Net {
-    pub fn new(mut nic: E1000) -> Net {
+    pub fn new(mut nic: UserNic) -> Net {
         let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(nic.mac)));
         cfg.random_seed = aurora_crypto::rng::u64();
         let iface = Interface::new(cfg, &mut Phy(&mut nic), now());

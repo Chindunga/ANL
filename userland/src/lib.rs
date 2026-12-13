@@ -246,6 +246,10 @@ pub mod drv {
     pub const SYS_SCREEN: u64 = 0x85;
     const SYS_PROBE_READ: u64 = 0x86;
     const SYS_VCS_PROBE: u64 = 0x87;
+    const SYS_NIC: u64 = 0x88;
+
+    /// Network drivers: hands the kernel the DMA mailbox (`sysabi::nic` layout) it exchanges frames through.
+    pub fn nic_register(va: u64) -> bool { syscall(SYS_NIC, 0, va) == 0 }
 
     /// Native probe only: read one kernel-allowlisted display register.
     pub fn probe_read32(offset: u64) -> Option<u32> {

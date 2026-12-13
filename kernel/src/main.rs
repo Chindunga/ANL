@@ -261,6 +261,7 @@ fn start_drivers(s: &mut Sess, shadow: bool) {
     }
     let mut pci = core::mem::take(&mut s.host.hw.pci);
     s.host.drivers.start(&packages, &mut pci, shadow, &mut |l| klog!("{}", l));
+    s.host.drivers.start_net(&packages, &mut pci, &mut |l| klog!("{}", l));
     s.host.hw.pci = pci;
 }
 
@@ -283,7 +284,7 @@ impl Host for Kernel {
             ("Display".into(), self.display.clone()),
             ("Disk".into(), self.disk.clone()),
             ("Devices".into(), format!("{} PCI, {} USB, {}", self.hw.pci.len(), self.hw.usb_count(),
-                self.hw.nic.as_ref().map(|n| if n.ip != [0; 4] { format!("eth0 {}", drivers::e1000::ip_str(&n.ip)) } else { String::from("eth0 no lease") }).unwrap_or_else(|| String::from("no network")))),
+                self.hw.nic.as_ref().map(|n| if n.ip != [0; 4] { format!("eth0 {}", drivers::nic::ip_str(&n.ip)) } else { String::from("eth0 no lease") }).unwrap_or_else(|| String::from("no network")))),
         ]
     }
     fn boot_log(&self) -> Vec<String> { LOG.lock().clone() }
@@ -1120,10 +1121,6 @@ fn efi_main() -> Status {
     // 5. Devices, then the root volume.
     let acpi = acpi.map(|mut a| { if RAM_ONLY { a.slp_typ_s3 = None; } a });
     let (mut hw, probes) = hw::bring_up(acpi, RAM_ONLY, &mut |l| klog!("{}", l));
-    if let Some(n) = hw.nic.as_mut() {
-        if n.dhcp(6000) { for l in n.events.drain(..) { klog!("[ ok ] {}", l); } }
-        else { klog!("[warn] dhcp: no lease within 6 s (smoltcp keeps trying in the background)"); }
-    }
     let mut drives = Vec::new();
     let (mut fs, disk, others) = if RAM_ONLY {
         let (fs, label) = ram_root(now.epoch(), &mut drives);
@@ -1270,6 +1267,14 @@ fn efi_main() -> Status {
             };
             for b in hw.ehci.iter() { let mut b = b.borrow_mut(); for (role, rep) in b.poll() { first_report("ehci", role); let k = if role == drivers::xhci::Role::Keyboard { b.new_keys(&rep) } else { Vec::new() }; take(role, rep, k); } }
             for b in hw.uhci.iter() { let mut b = b.borrow_mut(); for (role, rep) in b.poll() { first_report("uhci", role); let k = if role == drivers::xhci::Role::Keyboard { b.new_keys(&rep) } else { Vec::new() }; take(role, rep, k); } }
+        }
+        if session.s.host.hw.nic.is_none() {
+            if let Some(mac) = udrv::nic_ready() {
+                let nic = drivers::nic::UserNic::new(mac);
+                serial::write_line(&format!("[ ok ] e1000: user-mode driver ready, per-boot local MAC, link {}", if nic.link_up() { "up" } else { "down" }));
+                serial::write_line("[ ok ] net: smoltcp 0.12 TCP/IP stack on eth0 (ARP, IPv4, DHCP, ICMP, UDP, DNS, TCP)");
+                session.s.host.hw.nic = Some(drivers::stack::Net::new(nic));
+            }
         }
         if let Some(n) = session.s.host.hw.nic.as_mut() {
             n.poll();
