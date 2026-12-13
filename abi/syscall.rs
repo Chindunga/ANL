@@ -154,12 +154,51 @@ pub const EXIT_SYSCALL_DENIED: i64 = -31;
 /// The `getid` selector for the filter: the allowed groups, with bit 63 set in kill mode.
 pub const ID_ALLOW: u64 = 9;
 
+/// `abi_query(nr)` (ABI 1.7): the minor ABI version that added call `nr`, with its filter group in bits 32 and
+/// up; `NoSys` if this kernel has no such call. Lets a program test for a call instead of comparing versions.
+pub const SYS_ABI_QUERY: u64 = 0xa9;
+/// The `getid` selector for the address of the clock page (0 if the process has none).
+pub const ID_TIME_PAGE: u64 = 10;
+
+/// The clock page (ABI 1.7): one read-only page the kernel maps into every process and updates on each timer
+/// tick, so reading the clock needs no system call. Read it as a sequence lock: read `SEQ`, the fields, then
+/// `SEQ` again; use the fields only if both reads are equal and even.
+pub mod timepage {
+    pub const MAGIC: u32 = 0x454D_4954; // "TIME"
+    pub const VERSION: u32 = 1;
+    /// Byte offsets: magic (u32), version (u32), sequence (u64), monotonic milliseconds (u64), Unix seconds
+    /// (u64), milliseconds per tick (u64).
+    pub const OFF_MAGIC: usize = 0;
+    pub const OFF_VERSION: usize = 4;
+    pub const OFF_SEQ: usize = 8;
+    pub const OFF_MS: usize = 16;
+    pub const OFF_UNIX: usize = 24;
+    pub const OFF_TICK_MS: usize = 32;
+}
+
+/// The minor ABI version that added a call (major 1 throughout), or None if there is no such call. Numbers are
+/// never reused: a call that goes away keeps its number and answers `NoSys`.
+pub const fn since(nr: u64) -> Option<u32> {
+    Some(match nr {
+        SYS_UP | SYS_SAY | SYS_END | SYS_PID | SYS_YIELD | SYS_SLEEP | SYS_READ | SYS_CALL | SYS_CPU | SYS_CONSOLE_ABI => 0,
+        SYS_DEV | SYS_CFG | SYS_MAP | SYS_DMA | SYS_PHYS | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE | SYS_NIC => 0,
+        SYS_GETID | SYS_CLOCK | SYS_MEM_GROW | SYS_MEM_INFO | SYS_MSG_SEND | SYS_MSG_RECV => 1,
+        SYS_GETRANDOM | SYS_KILL | SYS_MEM_SHRINK => 2,
+        SYS_SPAWN | SYS_WAIT | SYS_THREAD | SYS_FUTEX | SYS_SETPRIO | SYS_AFFINITY | SYS_RLIMIT_CPU | SYS_SET_TLS => 3,
+        SYS_MMAP | SYS_MUNMAP | SYS_MPROTECT | SYS_SHM_OPEN | SYS_SHM_UNLINK | SYS_MEM_STAT | SYS_PAGEOUT => 4,
+        SYS_SVC_REPORT | SYS_SIGACTION | SYS_SIGRETURN | SYS_SETPGID | SYS_SETSID | SYS_NICE | SYS_MSYNC => 5,
+        SYS_CHAN_CREATE | SYS_CHAN_WRITE | SYS_CHAN_READ | SYS_CHAN_WAIT | SYS_HANDLE_CLOSE => 6,
+        SYS_PIPE_CREATE | SYS_SOCK_LISTEN | SYS_SOCK_CONNECT | SYS_SOCK_ACCEPT | SYS_RESTRICT | SYS_ABI_QUERY => 7,
+        _ => return None,
+    })
+}
+
 /// The group of calls a system call needs (0: always allowed). `a3` and `a4` are its third and fourth arguments,
 /// for the flags that make `mmap` and `spawn` reach files.
 pub const fn needs(nr: u64, a3: u64, a4: u64) -> u32 {
     match nr {
         SYS_UP | SYS_END | SYS_PID | SYS_YIELD | SYS_SLEEP | SYS_CPU | SYS_CONSOLE_ABI | SYS_GETID | SYS_CLOCK | SYS_MEM_INFO | SYS_MEM_STAT
-        | SYS_GETRANDOM | SYS_SIGRETURN | SYS_WAIT | SYS_FUTEX | SYS_RLIMIT_CPU | SYS_RESTRICT => 0,
+        | SYS_GETRANDOM | SYS_SIGRETURN | SYS_WAIT | SYS_FUTEX | SYS_RLIMIT_CPU | SYS_RESTRICT | SYS_ABI_QUERY => 0,
         SYS_SAY | SYS_READ => ALLOW_CONSOLE,
         SYS_MMAP if a4 & MAP_FILE != 0 => ALLOW_FILES,
         SYS_MEM_GROW | SYS_MEM_SHRINK | SYS_SET_TLS | SYS_MMAP | SYS_MUNMAP | SYS_MPROTECT | SYS_SHM_OPEN | SYS_SHM_UNLINK | SYS_PAGEOUT => ALLOW_MEMORY,
@@ -393,8 +432,8 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_READ, name: "read", args: "buf, cap", class: Class::Console, who: Who::Any, about: "read one console line" },
     Sys { nr: SYS_CALL, name: "call", args: "req, len, reply, cap", class: Class::Service, who: Who::Any, about: "ask the system service (files, users, packages)" },
     Sys { nr: SYS_CPU, name: "cpu", args: "", class: Class::Process, who: Who::Any, about: "CPU the caller is running on" },
-    Sys { nr: SYS_CONSOLE_ABI, name: "abi", args: "", class: Class::Process, who: Who::Any, about: "ABI version, major in the high 32 bits" },
-    Sys { nr: SYS_GETID, name: "getid", args: "which", class: Class::Process, who: Who::Any, about: "0 pid, 1 uid, 2 declared permission bits, 3 parent, 4 thread group, 5 process group, 6 session" },
+    Sys { nr: SYS_CONSOLE_ABI, name: "abi", args: "", class: Class::Process, who: Who::Any, about: "kernel ABI version (1.7 now), major in the high 32 bits" },
+    Sys { nr: SYS_GETID, name: "getid", args: "which", class: Class::Process, who: Who::Any, about: "0 pid, 1 uid, 2 declared permission bits, 3 parent, 4 thread group, 5 process group, 6 session, 7 CPU ticks, 8 nice plus 20, 9 system-call filter, 10 clock page address" },
     Sys { nr: SYS_CLOCK, name: "clock", args: "which", class: Class::Time, who: Who::Any, about: "0 monotonic ms, 1 Unix seconds" },
     Sys { nr: SYS_MEM_GROW, name: "mem_grow", args: "pages", class: Class::Memory, who: Who::Any, about: "map zeroed anonymous pages; returns their address" },
     Sys { nr: SYS_MEM_INFO, name: "mem_info", args: "", class: Class::Memory, who: Who::Any, about: "pages mapped to the caller, and the anonymous quota" },
@@ -428,6 +467,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_SOCK_LISTEN, name: "sock_listen", args: "name, len, flags", class: Class::Ipc, who: Who::Any, about: "make a local socket listener named by up to 64 bytes; SOCK_PUBLIC lets every user connect, else the caller's user and the admin; Exist if the name is taken; the name goes when the handle closes; returns its handle (ABI 1.7)" },
     Sys { nr: SYS_SOCK_CONNECT, name: "sock_connect", args: "name, len", class: Class::Ipc, who: Who::Any, about: "connect to a local socket listener: returns the handle of a two-way byte stream whose other end waits for sock_accept; NoEnt, Acces, or Again when 8 are waiting (ABI 1.7)" },
     Sys { nr: SYS_SOCK_ACCEPT, name: "sock_accept", args: "listener, out", class: Class::Ipc, who: Who::Any, about: "take the next connection: returns its handle and writes the connector's pid and uid (u32 each) to out unless it is 0; Again when none; chan_wait on a listener waits for one (ABI 1.7)" },
+    Sys { nr: SYS_ABI_QUERY, name: "abi_query", args: "nr", class: Class::Process, who: Who::Any, about: "the minor ABI version that added call nr, with its filter group in bits 32 and up; NoSys if there is no such call (ABI 1.7)" },
     Sys { nr: SYS_RESTRICT, name: "restrict", args: "allow, flags", class: Class::Process, who: Who::Any, about: "system-call filter: keep only the groups of calls in allow (ALLOW_* bits; the set only shrinks, threads share it, children inherit it); others return Perm, or with RESTRICT_KILL end the process with code -31; returns the set in force (ABI 1.7)" },
     Sys { nr: SYS_MSYNC, name: "msync", args: "addr", class: Class::Memory, who: Who::Any, about: "write a file mapping made with MAP_WRITEBACK back to its file, with the caller's write rights; the file keeps its length (ABI 1.5)" },
     Sys { nr: SYS_SHM_OPEN, name: "shm_open", args: "name, len, pages, flags", class: Class::Memory, who: Who::Any, about: "create (SHM_CREATE, SHM_EXCL) or open a named shared object of the caller's user; returns its id" },
@@ -469,7 +509,7 @@ mod tests {
     #[test]
     fn every_call_has_a_filter_group() {
         let basic = [SYS_UP, SYS_END, SYS_PID, SYS_YIELD, SYS_SLEEP, SYS_CPU, SYS_CONSOLE_ABI, SYS_GETID, SYS_CLOCK, SYS_MEM_INFO, SYS_MEM_STAT,
-            SYS_GETRANDOM, SYS_SIGRETURN, SYS_WAIT, SYS_FUTEX, SYS_RLIMIT_CPU, SYS_RESTRICT];
+            SYS_GETRANDOM, SYS_SIGRETURN, SYS_WAIT, SYS_FUTEX, SYS_RLIMIT_CPU, SYS_RESTRICT, SYS_ABI_QUERY];
         for c in TABLE.iter() {
             let g = needs(c.nr, 0, 0);
             assert_eq!(g == 0, basic.contains(&c.nr), "{}", c.name);
@@ -480,5 +520,15 @@ mod tests {
         assert_eq!(needs(SYS_MMAP, 0, MAP_FILE), ALLOW_FILES);
         assert_eq!(needs(SYS_SPAWN, SPAWN_PATH, 0), ALLOW_PROC | ALLOW_FILES);
         assert_eq!(needs(SYS_SPAWN, SPAWN_HANDLE, 0), ALLOW_PROC);
+    }
+    #[test]
+    fn every_call_has_a_version_and_a_unique_number() {
+        for (i, c) in TABLE.iter().enumerate() {
+            let v = since(c.nr).unwrap_or_else(|| panic!("{} has no version", c.name));
+            assert!(v <= ABI_MINOR, "{}", c.name);
+            assert!(TABLE[..i].iter().all(|d| d.nr != c.nr && d.name != c.name), "{} twice", c.name);
+        }
+        assert_eq!(since(0x01), None);
+        assert_eq!(since(SYS_ABI_QUERY), Some(ABI_MINOR));
     }
 }

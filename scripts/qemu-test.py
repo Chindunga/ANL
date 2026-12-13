@@ -1251,7 +1251,7 @@ def accessibility_smoke():
             key("alt-shift-tab", r"wm: focus Terminal")
             n = q.mark()
             q.run("run hello", r"proc: hello from user mode: pid \d+, ring 3")
-            require(r"proc: console ABI 1\.4", n)
+            require(r"proc: console ABI 1\.7", n)
             require(r"proc: hello \(pid \d+\) exited with code 0", n)
             n = q.mark()
             q.run("run ticker")
@@ -1492,6 +1492,15 @@ def process_smoke():
                     "the child's narrowing left this process alone"]:
             if not re.search(r"filtertest: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"filtertest: {pat}")
         if "filterkid: still running" in log()[n:]: failures.append("filterkid ran on after a forbidden call")
+        # ABI 1.7 versioning and the clock page.
+        n = q.mark(); q.run("run timetest"); wait_for(r"timetest: done", n, 120)
+        for pat in ["abi reports the kernel's version 1.7", "abi_query names a call's version and group", "abi_query of a call that does not exist is NoSys",
+                    "has_call finds the calls this kernel has", "every process has a clock page", "the page carries its magic and version",
+                    "its milliseconds agree with the up call", "its Unix seconds agree with the clock call", "it advances while the process sleeps",
+                    "it is outside every mapping: munmap refuses it", "mprotect cannot make it writable", "reading the page is cheaper than the system call",
+                    "writing the page ends the writer with a fault"]:
+            if not re.search(r"timetest: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"timetest: {pat}")
+        if "timekid: wrote the clock page" in log()[n:]: failures.append("timekid wrote the clock page")
         n = q.mark(); q.run("run sigtest", r"sigtest: done")
         for pat in [r"sigtest: USR1 handler ran once", r"sigtest: USR2 ignored, still running", r"sigkid\[\d+\]: group \d+, session \d+, parent \d+",
                     r"sigkid: TERM handled, wait interrupted", r"sigtest: sigkid exited with code 7", r"sigtest: spin ended by TERM with code -15",

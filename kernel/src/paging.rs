@@ -141,7 +141,9 @@ pub struct Space { pub root: u64, pages: Vec<u64>, tables: Vec<u64>, dma: Vec<(u
     /// While set (other threads may be running), frames and huge pages that leave the space are kept in `later` until a TLB shootdown has been done.
     pub defer: bool, later: Vec<u64>, later_huge: Vec<u64>,
     /// File mappings that `msync` writes back: start address, length in bytes, path.
-    pub files: Vec<(u64, u64, alloc::string::String)> }
+    pub files: Vec<(u64, u64, alloc::string::String)>,
+    /// Where the clock page is mapped (0: not mapped).
+    pub time_page: u64 }
 
 /// What a region of the mmap area holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -182,7 +184,7 @@ impl Space {
         let k = table(kernel_root());
         let r = table(root);
         for i in 0..512 { if i != USER_SLOT { r[i] = k[i] & !US; } }
-        Some(Space { root, pages: Vec::new(), tables: Vec::new(), dma: Vec::new(), dma_bytes: 0, vmas: Vec::new(), mapped: 0, mmap_base: MMAP_START, huge: Vec::new(), swapped: BTreeMap::new(), defer: false, later: Vec::new(), later_huge: Vec::new(), files: Vec::new() })
+        Some(Space { root, pages: Vec::new(), tables: Vec::new(), dma: Vec::new(), dma_bytes: 0, vmas: Vec::new(), mapped: 0, mmap_base: MMAP_START, huge: Vec::new(), swapped: BTreeMap::new(), defer: false, later: Vec::new(), later_huge: Vec::new(), files: Vec::new(), time_page: 0 })
     }
     /// Maps a fresh zeroed user page at `va`, returning its kernel-visible
     /// address. Pages are no-execute unless `exec`; a page shared by two
@@ -264,6 +266,12 @@ impl Space {
             *self.leaf(va + o) = ((phys + o) & ADDR) | P | RW | US | NX();
             o += 4096;
         }
+    }
+    /// Maps the kernel's clock page at `va`: user, read-only, never executable, not owned (never freed or
+    /// swapped with the space, and outside every region so `munmap`, `mprotect` and reclaim leave it alone).
+    pub fn map_time_page(&mut self, va: u64, phys: u64) {
+        *self.leaf(va) = (phys & ADDR) | P | US | NX();
+        self.time_page = va;
     }
     /// Physically contiguous zeroed memory for device DMA, mapped at `va`.
     /// Returns its physical address; freed with the address space.

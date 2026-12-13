@@ -28,7 +28,7 @@ Issue `int 0x80` with the syscall number in `RAX`. Arguments go in `RDI`,
 
 | Number | Operation | Contract |
 | --- | --- | --- |
-| `0x6a` | Query console ABI | Returns major in bits 63–32 and minor in bits 31–0. No arguments. |
+| `0x6a` | Query console ABI | Returns major in bits 63–32 and minor in bits 31–0. No arguments. Since ABI 1.7 this is the kernel's system-call ABI version (it reported 1.4 before). |
 | `0x49` | Write to console | `(buffer, length)`: attempts at most 4096 bytes. Returns accepted bytes, which may be zero or fewer than requested, or all ones for an invalid buffer. |
 | `0x42` | Uptime | Returns milliseconds since boot. Not wall-clock time. |
 | `0x62` | Exit | `(status)`: exits the calling program with the low 32 bits interpreted as signed. Does not return for a normal app. |

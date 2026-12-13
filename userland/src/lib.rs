@@ -279,7 +279,44 @@ pub fn call(req: &[u8], reply: &mut [u8]) -> usize {
 pub fn cpu() -> u64 { syscall(SYS_CPU, 0, 0) }
 
 pub fn say(s: &str) { syscall(SYS_SAY, s.as_ptr() as u64, s.len() as u64); }
-pub fn uptime_ms() -> u64 { syscall(SYS_UP, 0, 0) }
+/// Milliseconds since boot, read from the clock page without a system call when there is one (ABI 1.7).
+pub fn uptime_ms() -> u64 { clock_page().map_or_else(|| syscall(SYS_UP, 0, 0), |c| c.0) }
+/// Milliseconds since boot from the `up` system call, for comparison with [`uptime_ms`].
+pub fn uptime_ms_syscall() -> u64 { syscall(SYS_UP, 0, 0) }
+/// The clock page's address (ABI 1.7 `getid` selector 10), cached; 1 means there is none.
+static TIME_PAGE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Reads the clock page: (monotonic ms, Unix seconds). None if the kernel maps none or it does not check out.
+pub fn clock_page() -> Option<(u64, u64)> {
+    use core::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed}};
+    use sysabi::timepage::*;
+    let mut a = TIME_PAGE.load(Relaxed);
+    if a == 0 {
+        let v = syscall(sysabi::SYS_GETID, sysabi::ID_TIME_PAGE, 0);
+        a = if v == 0 || sysabi::is_error(v) { 1 } else { v };
+        TIME_PAGE.store(a, Relaxed);
+    }
+    if a == 1 { return None; }
+    let rd = |o: usize| unsafe { core::ptr::read_volatile((a as usize + o) as *const u64) };
+    if unsafe { core::ptr::read_volatile(a as *const u32) } != MAGIC { return None; }
+    let seq = unsafe { &*((a as usize + OFF_SEQ) as *const AtomicU64) };
+    for _ in 0..1000 {
+        let s0 = seq.load(Acquire);
+        if s0 & 1 != 0 { core::hint::spin_loop(); continue; }
+        let (ms, unix) = (rd(OFF_MS), rd(OFF_UNIX));
+        core::sync::atomic::fence(Acquire);
+        if seq.load(Relaxed) == s0 { return Some((ms, unix)); }
+    }
+    None
+}
+/// True if this kernel has call `nr` (ABI 1.7 `abi_query`); on older kernels, compares with the ABI version.
+pub fn has_call(nr: u64) -> bool {
+    let r = syscall(sysabi::SYS_ABI_QUERY, nr, 0);
+    if !sysabi::is_error(r) && r != u64::MAX { return true; }
+    // A kernel before 1.7 has no abi_query: only its own version can answer.
+    console_abi().is_some_and(|v| v.minor < 7 && sysabi::since(nr).is_some_and(|s| s <= v.minor))
+}
+/// The minor ABI version that added call `nr`, as this kernel reports it.
+pub fn abi_query(nr: u64) -> Result<(u32, u32), Errno> { checked(syscall(sysabi::SYS_ABI_QUERY, nr, 0)).map(|v| (v as u32, (v >> 32) as u32)) }
 pub fn pid() -> u64 { syscall(SYS_PID, 0, 0) }
 pub fn yield_now() { syscall(SYS_YIELD, 0, 0); }
 pub fn sleep(ms: u64) { syscall(SYS_SLEEP, ms, 0); }

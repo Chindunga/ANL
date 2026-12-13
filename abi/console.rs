@@ -26,7 +26,9 @@ impl ConsoleAbi {
     }
 }
 
-pub const CONSOLE_ABI: ConsoleAbi = ConsoleAbi { major: 1, minor: 4 };
+/// The version the `abi` call reports: the kernel system-call ABI (`syscall.rs` `ABI_MINOR`; the kernel answers
+/// with that constant, so the two cannot drift apart at run time).
+pub const CONSOLE_ABI: ConsoleAbi = ConsoleAbi { major: 1, minor: 7 };
 
 #[cfg(test)]
 mod tests {
@@ -42,7 +44,7 @@ mod tests {
 
     #[test]
     fn version_encoding_and_legacy_error() {
-        assert_eq!(CONSOLE_ABI.encode(), 0x0000_0001_0000_0004);
+        assert_eq!(CONSOLE_ABI.encode(), 0x0000_0001_0000_0007);
         assert_eq!(ConsoleAbi::decode(CONSOLE_ABI.encode()), Some(CONSOLE_ABI));
         assert_eq!(ConsoleAbi::decode(u64::MAX), None);
         assert_eq!(ConsoleAbi::decode(5), None);
@@ -50,8 +52,8 @@ mod tests {
 
     #[test]
     fn compatibility_requires_same_major_and_enough_minor() {
-        assert!(ConsoleAbi { major: 1, minor: 5 }.supports(CONSOLE_ABI));
-        assert!(!CONSOLE_ABI.supports(ConsoleAbi { major: 1, minor: 5 }));
+        assert!(ConsoleAbi { major: 1, minor: 8 }.supports(CONSOLE_ABI));
+        assert!(!CONSOLE_ABI.supports(ConsoleAbi { major: 1, minor: 8 }));
         assert!(CONSOLE_ABI.supports(ConsoleAbi { major: 1, minor: 0 }));
         assert!(!ConsoleAbi { major: 2, minor: 0 }.supports(CONSOLE_ABI));
     }

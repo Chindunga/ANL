@@ -1,4 +1,4 @@
-# AuroraOS kernel reference (0.11.0 "Prism", ABI 1.4 work in progress)
+# AuroraOS kernel reference (0.11.0 "Prism", ABI 1.7 work in progress)
 
 Microkernel-style design in Rust. C is limited to legacy drivers, firmware interfaces and HALs.
 
@@ -256,3 +256,33 @@ Limits:
 - App manifests do not set a profile yet.
 
 Program `filtertest` (with `filterkid`) covers giving up groups, refused calls and flags, no way back, a thread that was already running, inheritance by a child, and kill mode (QEMU `process` test).
+
+### Versioning and the clock page
+
+**Versions:** the `abi` call (0x6a) now reports the kernel's own system-call ABI, 1.7. Before this it reported a separate console number (1.4) that had fallen behind the calls the kernel actually offered.
+
+**`abi_query(nr)` (0xa9):** returns the minor version that added call `nr`, with its filter group in bits 32 and up, or `NoSys` if this kernel has no such call. A program can test for the calls it needs instead of comparing version numbers. The runtime's `has_call` uses it, and on kernels older than 1.7 falls back to the version.
+
+The rules for major version 1:
+- Call numbers are never reused or moved. A call that goes away keeps its number and answers `NoSys`.
+- Changes are additive: new calls, new flags and new `getid` or `mem_stat` selectors.
+- Unknown flags are refused with `Inval`, so a program can tell whether a flag exists.
+- Layouts shared with user space (signal frames, the clock page, message headers) only grow at the end. Each carries a version where it can change.
+- Anything incompatible needs major version 2.
+
+`abi/syscall.rs` holds the version of every call (`since`). Host tests make sure every call in the table has a version no newer than `ABI_MINOR`, and that no number or name appears twice.
+
+**The clock page (vDSO-style data page):** every process gets one read-only, never-executable page at a random address. `getid` selector 10 gives its address. The kernel rewrites it on every timer tick, under a sequence lock (`abi/syscall.rs`, module `timepage`). It holds:
+- a magic number and version,
+- the sequence counter,
+- monotonic milliseconds,
+- Unix seconds,
+- milliseconds per tick.
+
+The runtime's `uptime_ms` reads it without a system call. In QEMU that cost 171 cycles against 7,562 for the `up` call.
+
+The page is one shared frame and is not owned by any address space: it is outside every region, so `munmap`, `mprotect` and reclaim leave it alone, and writing to it is a page fault.
+
+Limits:
+- The page has the tick's resolution (10 ms), the same as the system calls. There is no TSC interpolation yet.
+- It is a data page, not a code library like Linux's vDSO: the reading code lives in the runtime.

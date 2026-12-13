@@ -17,7 +17,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use gdt::MAXCPU;
 use x86_64::instructions::interrupts::without_interrupts;
 
@@ -280,10 +280,49 @@ pub fn apic_timer_entry() -> u64 { aurora_apic_timer_entry as usize as u64 }
 pub fn resched_entry() -> u64 { aurora_resched_entry as usize as u64 }
 pub fn syscall_entry() -> u64 { aurora_syscall_entry as usize as u64 }
 
+/// The clock page (ABI 1.7): one frame, mapped read-only into every process, rewritten on each tick.
+static TIME_FRAME: AtomicU64 = AtomicU64::new(0);
+/// Lowest address of the clock page; each process gets it at a random page above this.
+pub const TIME_BASE: u64 = paging::USER_BASE + 0x3C_0000_0000;
+
+/// The clock page's frame, made and filled the first time a process needs it.
+fn time_frame() -> Option<u64> {
+    let f = TIME_FRAME.load(Ordering::Acquire);
+    if f != 0 { return Some(f); }
+    let new = paging::try_frame_pub()?;
+    unsafe { core::ptr::write_bytes(new as *mut u8, 0, 4096); }
+    match TIME_FRAME.compare_exchange(0, new, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => { update_time_page(TICKS.load(Ordering::Relaxed)); Some(new) }
+        Err(other) => { paging::free_frame(new); Some(other) }
+    }
+}
+
+/// Rewrites the clock page under its sequence lock. Only the CPU 0 timer (and the first fill) write it.
+fn update_time_page(ticks: u64) {
+    use sysabi::timepage::*;
+    let f = TIME_FRAME.load(Ordering::Acquire);
+    if f == 0 { return; }
+    let at = |o: usize| (f as usize + o) as *mut u64;
+    let seq = unsafe { &*(at(OFF_SEQ) as *const AtomicU64) };
+    let s0 = seq.load(Ordering::Relaxed);
+    seq.store(s0 | 1, Ordering::Relaxed);
+    core::sync::atomic::fence(Ordering::Release);
+    unsafe {
+        core::ptr::write_volatile((f as usize + OFF_MAGIC) as *mut u32, MAGIC);
+        core::ptr::write_volatile((f as usize + OFF_VERSION) as *mut u32, VERSION);
+        core::ptr::write_volatile(at(OFF_MS), ticks * 10);
+        core::ptr::write_volatile(at(OFF_UNIX), BOOT_UNIX.load(Ordering::Relaxed) + ticks / 100);
+        core::ptr::write_volatile(at(OFF_TICK_MS), 10);
+    }
+    core::sync::atomic::fence(Ordering::Release);
+    seq.store((s0 | 1) + 1, Ordering::Release);
+}
+
 /// PIT tick on CPU 0: advances the clock and schedules CPU 0.
 extern "sysv64" fn timer_rust(rsp: u64) -> u64 {
     crate::telemetry::wake();
-    TICKS.fetch_add(1, Ordering::Relaxed);
+    let ticks = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+    update_time_page(ticks);
     crate::arch::pic::eoi(0);
     tick(0, rsp)
 }
@@ -651,7 +690,12 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
         SYS_UP => { f.rax = TICKS.load(Ordering::Relaxed) * 10; rsp }
         SYS_PID => { f.rax = s.tasks[cur].as_ref().unwrap().pid as u64; rsp }
         SYS_CPU => { f.rax = cpu as u64; rsp }
-        SYS_CONSOLE_ABI => { f.rax = CONSOLE_ABI.encode(); rsp }
+        // The kernel's own ABI version, so a program can never be told an older one than the calls it may use.
+        SYS_CONSOLE_ABI => { f.rax = (CONSOLE_ABI.major as u64) << 32 | sysabi::ABI_MINOR as u64; rsp }
+        sysabi::SYS_ABI_QUERY => {
+            f.rax = match sysabi::since(f.rdi) { Some(v) => v as u64 | (sysabi::needs(f.rdi, 0, 0) as u64) << 32, None => Errno::NoSys.ret() };
+            rsp
+        }
         SYS_YIELD => { f.rax = 0; switch(&mut s, cpu, rsp) }
         SYS_SLEEP => {
             f.rax = 0;
@@ -718,6 +762,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                 sysabi::ID_TICKS => t.ticks,
                 sysabi::ID_NICE => (t.nice as i64 + 20) as u64,
                 sysabi::ID_ALLOW => t.allow as u64 | (t.strict as u64) << 63,
+                sysabi::ID_TIME_PAGE => t.sp().map_or(0, |sp| sp.time_page),
                 _ => Errno::Inval.ret(),
             };
             rsp
@@ -1650,7 +1695,7 @@ pub struct DrvReq { pub pid: u32, pub op: u64, pub a: u64, pub b: u64, pub c: u6
 
 /// Unix time at boot (seconds), set once by the kernel from the real-time clock.
 static BOOT_UNIX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-pub fn set_boot_unix(now: u64) { BOOT_UNIX.store(now.saturating_sub(TICKS.load(Ordering::Relaxed) / 100), Ordering::Relaxed); }
+pub fn set_boot_unix(now: u64) { BOOT_UNIX.store(now.saturating_sub(TICKS.load(Ordering::Relaxed) / 100), Ordering::Relaxed); update_time_page(TICKS.load(Ordering::Relaxed)); }
 
 /// Serves the setup calls that allocate (`mem_grow`, `mem_shrink`, `spawn`, `thread`, `mmap`, `munmap`,
 /// `mprotect`, `shm_open`, `shm_unlink`) for the kernel task, which owns the heap, and keeps the page-fault
@@ -2065,6 +2110,8 @@ fn spawn_as(name: &str, elf: &[u8], uid: u32, user: &str, held: bool) -> Result<
     for i in 1..=USTACK_PAGES { sp.map_user(stack_top - i * 4096, true, false).map_err(String::from)?; }
     sp.add_guard(stack_top - (USTACK_PAGES + 1) * 4096);
     sp.mmap_base = paging::MMAP_START + rnd(18) * 4096;
+    // The clock page, read-only, at a random page (up to 256 MiB above TIME_BASE).
+    if let Some(tf) = time_frame() { sp.map_time_page(TIME_BASE + rnd(16) * 4096, tf); }
     let mut stack = Vec::new();
     stack.try_reserve_exact(KSTACK).map_err(|_| String::from("kernel stack allocation failed"))?;
     stack.resize(KSTACK, 0u8);
