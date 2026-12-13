@@ -137,3 +137,21 @@ Not done: `exec` that replaces the caller's image, arguments and environment for
 Program `jittest` writes `mov eax, 42; ret`, makes the page executable and calls it (42), flips it to writable and back to change the code (7), and checks that a child running code on a writable page, or writing to an executable page, is ended with code -11.
 
 Every application processor reads back its control registers after hardening itself, and the boot log shows SMEP, SMAP, UMIP, supervisor write protection and NX for each CPU, with a warning if one enforces less than CPU 0.
+
+### Writing mapped files back
+
+`mmap` flag `MAP_WRITEBACK` (64), with `MAP_FILE` and `PROT_WRITE`, keeps the file's path with the mapping. The mapping is still a private copy read at map time, so the file only changes when the program calls `msync(addr)` (0x9e) with the mapping's start address. The kernel task then writes the mapped bytes over the start of the file, keeps anything after them, and syncs the volume. It returns the number of bytes written. `msync` follows the rules of `put`: an app or built-in program may always write in its own data folders, needs the write permission elsewhere, and the file system's own write check applies (`Acces`). Unmapping any part of the mapping ends write-back (`Inval`). There is no automatic write-back on unmap or exit, and two mappings of one file do not see each other's changes (no shared page cache).
+
+A program's own data folders (`~/Library/Application Support/<name>` and `~/Library/Preferences/<name>`, with the folders above them) are now made, as the user, the first time one of its calls is allowed there. Before, built-in programs could not create them, so `filemap` never reached its allowed path.
+
+### Kernel heap hardening
+
+Every ordinary kernel heap block (alignment up to 16 bytes, which is almost all of them) carries a header with its size and a cookie (address, size and a per-boot secret from the CPU's random generator) and an 8-byte red zone after it. On free the kernel checks both and stops with a report naming a double free, a damaged header or a write past the end, instead of corrupting the heap silently. Freed memory is filled with 0xDE, so a use after free reads the pattern instead of stale data. Blocks with a larger alignment (page frames, huge pages, DMA buffers) pass through unguarded, because a header would cost a whole page each. A boot self-test damages a block in each of these ways and checks that it is recognised: `[ ok ] Kernel heap: guarded headers, red zones and poisoning on`.
+
+Not done: slab caches per object type, checks of blocks that are never freed, and KASLR (the firmware places the kernel image).
+
+### Global commit accounting
+
+The kernel counts the pages promised to all processes: every mapping, touched or not, grown heaps and shared objects. A new mapping that would take this past `COMMIT_LIMIT_PAGES` (four times the 48 MiB user budget, 192 MiB) is refused with `NoMem`, so untouched mappings cannot promise far more memory than exists. Below the limit the per-user budget, reclaim and the out-of-memory policy work as before. `mem_stat` selectors 20 and 21 return the committed pages and the limit. Program `lazymap` builds a chain of processes that each map 16 MiB without touching it, and reports where the kernel refused.
+
+The limit is fixed: it is not scaled to installed memory or swap size, and there is no strict (no overcommit) mode.

@@ -130,7 +130,7 @@ macro_rules! svclog {
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 40] = [
+static PROGRAMS: [(&str, &[u8]); 41] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -171,6 +171,7 @@ static PROGRAMS: [(&str, &[u8]); 40] = [
     ("execer", include_bytes!("../../target/signed/execer")),
     ("jittest", include_bytes!("../../target/signed/jittest")),
     ("jitkid", include_bytes!("../../target/signed/jitkid")),
+    ("lazymap", include_bytes!("../../target/signed/lazymap")),
 ];
 
 /// Logs the first HID report each legacy controller delivers per device role.
@@ -710,6 +711,18 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         let caller = apppkg::Caller { app: &app, home: &home, declared: apppkg::Perms(declared), effective, blocked };
         let resolve = |p: &str| con.s.abs(p);
         let verdict = apppkg::check(&caller, id, &args, &resolve);
+        if verdict == apppkg::Verdict::Allow && !app.is_empty() {
+            // A program's own data folders are made on first use, as the user (the folders above them included).
+            let paths: Vec<String> = args.iter().map(|a| con.s.abs(a)).collect();
+            for top in [apppkg::support_dir(&home, &app), apppkg::prefs_dir(&home, &app)] {
+                if !paths.iter().any(|p| *p == top || p.starts_with(&format!("{}/", top))) { continue; }
+                let cred = Cred { uid: con.s.me.uid, admin: false };
+                let (parent, _) = top.rsplit_once('/').unwrap_or((&top, ""));
+                for d in [format!("{}/Library", home), String::from(parent), top.clone()] {
+                    if con.s.fs.stat(&cred, &d).is_err() && con.s.fs.make_dir(&cred, &d).is_ok() { serial::write_line(&format!("[ ok ] app {}: made {}", app, d)); }
+                }
+            }
+        }
         deny = match verdict {
             apppkg::Verdict::Allow => None,
             apppkg::Verdict::NeedsPermission(p) => {
@@ -1121,9 +1134,11 @@ fn efi_main() -> Status {
     let pages = HEAP_MIB * 1024 * 1024 / 4096;
     let heap = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages)
         .expect("heap pages");
-    unsafe { heap::init(heap.as_ptr(), pages * 4096) };
+    unsafe { heap::init(heap.as_ptr(), pages * 4096, hardware_entropy()) };
 
     klog!("{}", VERSION);
+    let heap_ok = heap::self_test();
+    klog!("{} Kernel heap: guarded headers, red zones and poisoning on; self-test {}", if heap_ok { "[ ok ]" } else { "[FAIL]" }, if heap_ok { "caught an overrun, a damaged header and a double free" } else { "did not catch the damage" });
     if PERFORMANCE_LIVE { klog!("[info] performance-live: RAM-only diagnostic; storage, network and USB drivers disabled"); }
     let native_probe = if NATIVE_PROBE {
         klog!("[info] native GPU live probe: RAM root, storage controllers disabled");
@@ -1533,19 +1548,31 @@ fn efi_main() -> Status {
             let pid = proc::spawn(name, verified(name, img).map_err(|_| Errno::Acces)?, uid, user).map_err(|_| Errno::NoMem)?;
             serial::write_line(&format!("proc: spawned {} pid {} uid {} (by a program)", name, pid, uid));
             Ok(pid)
-        }, &mut |pid, path, uid, _user, exec| {
-            // mmap of a file: the same rules as `read` for an app, then the file system's own access check for the user.
-            // spawn of a file (exec): built-in programs may start any file the user can read; an app still needs
-            // the right to read it.
-            use proc::sysabi::Errno;
+        }, &mut |pid, path, uid, _user, op| {
+            // mmap of a file: the same rules as `read` for an app (its own data folders always), then the file
+            // system's own access check for the user. msync: the rules of `put`, then the file system's write check.
+            // spawn of a file: built-in programs may start any file the user can read; an app still needs the right to read it.
+            use proc::{sysabi::Errno, FileOp};
             let Some(acc) = session.s.accounts.iter().find(|a| a.uid == uid).cloned() else { return Err(Errno::Acces) };
             if !path.starts_with('/') || path.contains("..") { return Err(Errno::Inval); }
             let (app, declared) = proc::app_of(pid).unwrap_or_default();
             let (effective, blocked) = session.s.app_access(uid, &app, declared);
             let caller = apppkg::Caller { app: &app, home: &acc.home, declared: apppkg::Perms(declared), effective, blocked };
             let resolve = |p: &str| String::from(p);
-            if !(exec && !proc::is_app(pid)) && apppkg::check(&caller, aush::calls::READ, &[path], &resolve) != apppkg::Verdict::Allow { return Err(Errno::Perm); }
-            session.s.fs.read_file(&Cred { uid: acc.uid, admin: acc.admin }, path).map_err(|e| if e == aurafs::FsError::Denied { Errno::Acces } else { Errno::NoEnt })
+            let call = if matches!(op, FileOp::Write(_)) { aush::calls::PUT } else { aush::calls::READ };
+            let exempt = matches!(op, FileOp::Exec) && !proc::is_app(pid);
+            if !exempt && apppkg::check(&caller, call, &[path], &resolve) != apppkg::Verdict::Allow { return Err(Errno::Perm); }
+            let cred = Cred { uid: acc.uid, admin: acc.admin };
+            let fs_err = |e: aurafs::FsError| match e { aurafs::FsError::Denied | aurafs::FsError::ReadOnly => Errno::Acces, aurafs::FsError::NotFound => Errno::NoEnt, _ => Errno::Inval };
+            let current = session.s.fs.read_file(&cred, path).map_err(fs_err)?;
+            let FileOp::Write(data) = op else { return Ok(current) };
+            // The mapped bytes replace the start of the file; anything after them stays.
+            let mut out = current;
+            if out.len() < data.len() { out.resize(data.len(), 0); }
+            out[..data.len()].copy_from_slice(data);
+            session.s.fs.write_file(&cred, path, &out, false).map_err(fs_err)?;
+            let _ = session.s.fs.sync_all();
+            Ok(Vec::new())
         });
         proc::serve_swap(&mut |op| {
             // The swap area: sealed cluster files under /var/swap on the root volume. Files left from an earlier boot are removed first.

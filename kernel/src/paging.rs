@@ -139,7 +139,9 @@ pub fn map_mmio(phys: u64, len: u64) {
 /// A process address space: kernel half shared (supervisor-only), user slot private.
 pub struct Space { pub root: u64, pages: Vec<u64>, tables: Vec<u64>, dma: Vec<(u64, usize)>, pub dma_bytes: usize, vmas: Vec<Vma>, pub mapped: u64, pub mmap_base: u64, huge: Vec<u64>, swapped: BTreeMap<u64, Slot>,
     /// While set (other threads may be running), frames and huge pages that leave the space are kept in `later` until a TLB shootdown has been done.
-    pub defer: bool, later: Vec<u64>, later_huge: Vec<u64> }
+    pub defer: bool, later: Vec<u64>, later_huge: Vec<u64>,
+    /// File mappings that `msync` writes back: start address, length in bytes, path.
+    pub files: Vec<(u64, u64, alloc::string::String)> }
 
 /// What a region of the mmap area holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -180,7 +182,7 @@ impl Space {
         let k = table(kernel_root());
         let r = table(root);
         for i in 0..512 { if i != USER_SLOT { r[i] = k[i] & !US; } }
-        Some(Space { root, pages: Vec::new(), tables: Vec::new(), dma: Vec::new(), dma_bytes: 0, vmas: Vec::new(), mapped: 0, mmap_base: MMAP_START, huge: Vec::new(), swapped: BTreeMap::new(), defer: false, later: Vec::new(), later_huge: Vec::new() })
+        Some(Space { root, pages: Vec::new(), tables: Vec::new(), dma: Vec::new(), dma_bytes: 0, vmas: Vec::new(), mapped: 0, mmap_base: MMAP_START, huge: Vec::new(), swapped: BTreeMap::new(), defer: false, later: Vec::new(), later_huge: Vec::new(), files: Vec::new() })
     }
     /// Maps a fresh zeroed user page at `va`, returning its kernel-visible
     /// address. Pages are no-execute unless `exec`; a page shared by two
@@ -462,6 +464,8 @@ impl Space {
             p += 4096;
         }
         self.split(addr, end, None)?;
+        // A file mapping that loses pages can no longer be written back.
+        self.files.retain(|(s, n, _)| *s + n.div_ceil(4096) * 4096 <= addr || *s >= end);
         self.mapped = self.mapped.saturating_sub(removed);
         // Guard pages with no region next to them are not needed any more.
         let regions: Vec<(u64, u64)> = self.vmas.iter().filter(|v| v.kind != Kind::Guard).map(|v| (v.start, v.end())).collect();

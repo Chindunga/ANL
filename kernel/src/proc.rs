@@ -991,6 +991,19 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             }
             rsp
         }
+        sysabi::SYS_MSYNC => {
+            let t = s.tasks[cur].as_mut().unwrap();
+            if t.pid == 0 || t.idle || crate::udrv::granted(t.pid) { f.rax = Errno::Perm.ret(); return rsp; }
+            let Some((start, len)) = t.sp().and_then(|sp| sp.files.iter().find(|(s, _, _)| *s == f.rdi).map(|(s, n, _)| (*s, *n))) else { f.rax = Errno::Inval.ret(); return rsp; };
+            // Pages swapped to disk come back first (a Fault here restarts the call once they are in).
+            if !t.sp().is_some_and(|sp| sp.user_buffer(start, len, false)) { f.rax = Errno::Fault.ret(); return rsp; }
+            t.req = (start, len, 0, 0);
+            t.svc = 11;
+            t.taken = false;
+            t.state = State::Grow;
+            f.rax = 0;
+            switch(&mut s, cpu, rsp)
+        }
         sysabi::SYS_NICE => {
             let (me, uid, idle) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.uid, t.idle) };
             let pid = if f.rdi == 0 { me } else { f.rdi as u32 };
@@ -1033,7 +1046,8 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             let req = match nr {
                 sysabi::SYS_MMAP => {
                     let (hint, len, prot, flags, obj, extra) = (f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9);
-                    let known = sysabi::MAP_SHM | sysabi::MAP_FILE | sysabi::MAP_PRIVATE | sysabi::MAP_POPULATE | sysabi::MAP_HUGE | sysabi::MAP_FIXED;
+                    let known = sysabi::MAP_SHM | sysabi::MAP_FILE | sysabi::MAP_PRIVATE | sysabi::MAP_POPULATE | sysabi::MAP_HUGE | sysabi::MAP_FIXED | sysabi::MAP_WRITEBACK;
+                    if flags & sysabi::MAP_WRITEBACK != 0 && (flags & sysabi::MAP_FILE == 0 || prot & sysabi::PROT_WRITE == 0) { f.rax = Errno::Inval.ret(); return rsp; }
                     let fixed = flags & sysabi::MAP_FIXED != 0;
                     if fixed != (hint != 0) || (fixed && flags & (sysabi::MAP_HUGE | sysabi::MAP_FILE) != 0) { f.rax = Errno::Inval.ret(); return rsp; }
                     let huge = flags & sysabi::MAP_HUGE != 0;
@@ -1086,6 +1100,8 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                 sysabi::STAT_SCHED_PASSES => SCHED_PASSES.load(Ordering::Relaxed),
                 sysabi::STAT_TIMER_SCANS => TIMER_SCANS.load(Ordering::Relaxed),
                 sysabi::STAT_RESCHEDS => smp::RESCHEDS.load(Ordering::Relaxed),
+                sysabi::STAT_COMMITTED => committed(&s),
+                sysabi::STAT_COMMIT_LIMIT => sysabi::COMMIT_LIMIT_PAGES,
                 sysabi::STAT_DISK_WRITES => crate::swap::DISK_WRITES.load(Ordering::Relaxed),
                 sysabi::STAT_HEAP_FREE => { let (u, t) = crate::heap::stats(); (t.saturating_sub(u) / 4096) as u64 }
                 _ => Errno::Inval.ret(),
@@ -1182,6 +1198,10 @@ const HIGH_WATER: u64 = sysabi::USER_BUDGET_PAGES / 4 * 3;
 /// User pages in use: resident pages of live address spaces plus shared objects.
 fn user_in_use(s: &Sched) -> u64 {
     s.tasks.iter().flatten().filter(|t| t.state != State::Dead).filter_map(|t| t.space.as_ref()).map(|sp| sp.pages() as u64).sum::<u64>() + crate::shm::total_pages()
+}
+/// Pages promised to all processes: their mappings (whether touched or not) and grown heaps, plus shared objects.
+fn committed(s: &Sched) -> u64 {
+    s.tasks.iter().flatten().filter(|t| t.state != State::Dead && t.space.is_some()).map(|t| t.space.as_ref().unwrap().mapped + t.heap).sum::<u64>() + crate::shm::total_pages()
 }
 fn over_budget(s: &Sched, extra: u64) -> bool {
     let (used, total) = crate::heap::stats();
@@ -1435,8 +1455,10 @@ pub fn set_boot_unix(now: u64) { BOOT_UNIX.store(now.saturating_sub(TICKS.load(O
 /// `mprotect`, `shm_open`, `shm_unlink`) for the kernel task, which owns the heap, and keeps the page-fault
 /// frame pool full. `spawner(name, image, uid, user)` starts a signed system program by name, or the signed program or package `image` read from a file (by `filer`, with the caller's rights), for a user; `filer` reads a file for
 /// `mmap` with the caller's rights (or refuses).
-pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> Result<u32, Errno>, filer: &mut dyn FnMut(u32, &str, u32, &str, bool) -> Result<Vec<u8>, Errno>) {
-    struct Job { pid: u32, kind: u8, name: String, uid: u32, user: String, req: (u64, u64, u64, u64), group: u32, share: usize, cr3: u64, prio: u8, nice: i8, tname: [u8; 16] }
+/// What `serve_memory` asks of a file.
+pub enum FileOp<'a> { Map, Exec, Write(&'a [u8]) }
+pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> Result<u32, Errno>, filer: &mut dyn FnMut(u32, &str, u32, &str, FileOp) -> Result<Vec<u8>, Errno>) {
+    struct Job { pid: u32, kind: u8, name: String, uid: u32, user: String, req: (u64, u64, u64, u64), group: u32, share: usize, cr3: u64, prio: u8, nice: i8, tname: [u8; 16], data: Vec<u8> }
     paging::pool_refill();
     let mut jobs: Vec<Job> = Vec::new();
     let user_bytes = |sp: &Space, ptr: u64, len: u64| -> Vec<u8> {
@@ -1468,16 +1490,29 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> R
                     t.heap -= freed;
                     complete(t, 0, 0, &[], if freed == pages { 0 } else { Errno::Fault.ret() });
                 }
+                11 => {
+                    // msync: copy the mapping now; the file is written after the lock is dropped.
+                    let entry = t.sp().and_then(|sp| sp.files.iter().find(|(s, _, _)| *s == req.0).cloned());
+                    match entry {
+                        None => complete(t, 0, 0, &[], Errno::Inval.ret()),
+                        Some((start, len, path)) => {
+                            let mut data = Vec::new();
+                            let whole = data.try_reserve(len as usize).is_ok() && t.sp().is_some_and(|sp| (0..len).all(|k| match sp.translate(start + k) { Some(a) => { data.push(unsafe { *(a as *const u8) }); true } None => false }));
+                            if !whole { complete(t, 0, 0, &[], Errno::Again.ret()); }
+                            else { jobs.push(Job { pid, kind: 11, name: path, uid, user: text(&t.user), req, group: t.group, share: 0, cr3: 0, prio: 0, nice: 0, tname: t.name, data }); }
+                        }
+                    }
+                }
                 2 | 3 => {
                     let mut name = Vec::new();
                     if t.svc == 2 { if let Some(sp) = t.sp() { name = user_bytes(sp, t.req.0, t.req.1); } }
                     let share = t.sp().map(|r| r as *const Space as usize).unwrap_or(0);
                     jobs.push(Job { pid: t.pid, kind: t.svc, name: String::from_utf8_lossy(&name).into_owned(), uid: t.uid, user: text(&t.user), req: t.req,
-                        group: t.group, share, cr3: t.cr3, prio: t.prio, nice: t.nice, tname: t.name });
+                        group: t.group, share, cr3: t.cr3, prio: t.prio, nice: t.nice, tname: t.name, data: Vec::new() });
                 }
                 4 if req.2 & sysabi::MAP_FILE != 0 => {
                     let path = t.sp().map(|sp| user_bytes(sp, req.3, req2.0)).unwrap_or_default();
-                    jobs.push(Job { pid, kind: 9, name: String::from_utf8_lossy(&path).into_owned(), uid, user: text(&t.user), req, group: t.group, share: 0, cr3: 0, prio: 0, nice: 0, tname: t.name });
+                    jobs.push(Job { pid, kind: 9, name: String::from_utf8_lossy(&path).into_owned(), uid, user: text(&t.user), req, group: t.group, share: 0, cr3: 0, prio: 0, nice: 0, tname: t.name, data: Vec::new() });
                 }
                 4 => {
                     // Anonymous pages are only counted when touched (demand paging); shared pages already exist.
@@ -1485,7 +1520,8 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> R
                     let pages = len.div_ceil(4096);
                     let huge = flags & sysabi::MAP_HUGE != 0;
                     let eager = flags & sysabi::MAP_POPULATE != 0 || huge;
-                    let room = if eager { make_room(&mut s, pid, pages) } else { Room::Ok };
+                    // Global commit accounting: lazy pages count too, so many untouched mappings cannot promise far more than exists.
+                    let room = if committed(&s) + pages > sysabi::COMMIT_LIMIT_PAGES { Room::Refused } else if eager { make_room(&mut s, pid, pages) } else { Room::Ok };
                     let Some(t) = s.tasks[i].as_mut() else { continue };
                     if t.state == State::Dead { continue; }
                     let ret = if room == Room::Refused { Errno::NoMem.ret() } else if room == Room::SelfKilled { continue } else {
@@ -1560,8 +1596,13 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> R
         });
     }
     for j in jobs {
+        if j.kind == 11 {
+            let ret = match filer(j.pid, &j.name, j.uid, &j.user, FileOp::Write(&j.data)) { Ok(_) => j.data.len() as u64, Err(e) => e.ret() };
+            without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, j.pid) { if t.state == State::Grow { complete(t, 0, 0, &[], ret); } } });
+            continue;
+        }
         if j.kind == 9 {
-            let data = filer(j.pid, &j.name, j.uid, &j.user, false);
+            let data = filer(j.pid, &j.name, j.uid, &j.user, FileOp::Map);
             without_interrupts(|| {
                 let mut s = SCHED.lock();
                 let Some(i) = s.tasks.iter().position(|t| t.as_ref().is_some_and(|t| t.pid == j.pid && !t.idle && t.state == State::Grow)) else { return };
@@ -1572,7 +1613,7 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> R
                     Ok(b) => {
                         let n = (b.len() as u64).min(len) as usize;
                         let pages = (n as u64).div_ceil(4096);
-                        let room = make_room(&mut s, j.pid, pages);
+                        let room = if committed(&s) + pages > sysabi::COMMIT_LIMIT_PAGES { Room::Refused } else { make_room(&mut s, j.pid, pages) };
                         let Some(t) = s.tasks[i].as_mut() else { return };
                         if t.state == State::Dead { return; }
                         if room != Room::Ok { Errno::NoMem.ret() } else {
@@ -1580,6 +1621,7 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> R
                                 Some((Ok(va), sp)) => {
                                     for (k, byte) in b[..n].iter().enumerate() { if let Some(a) = sp.translate_w(va + k as u64) { unsafe { *(a as *mut u8) = *byte; } } }
                                     if prot & 2 == 0 { let _ = sp.mprotect(va, pages * 4096, false); }
+                                    if j.req.2 & sysabi::MAP_WRITEBACK != 0 && sp.files.try_reserve(1).is_ok() { sp.files.push((va, n as u64, j.name.clone())); }
                                     va
                                 }
                                 Some((Err(e), _)) => e.ret(),
@@ -1600,7 +1642,7 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> R
             let ok = plain && !base.is_empty() && base != "aush" && base != "initd" && base.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || (path && c == b'.'));
             if !ok { Errno::Inval.ret() } else {
                 let image = if path {
-                    match filer(j.pid, &j.name, j.uid, &j.user, true) {
+                    match filer(j.pid, &j.name, j.uid, &j.user, FileOp::Exec) {
                         Ok(b) if b.len() as u64 > sysabi::SPAWN_FILE_MAX => Err(Errno::TooBig),
                         Ok(b) => Ok(Some(b)),
                         Err(e) => Err(e),

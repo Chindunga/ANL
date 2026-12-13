@@ -1605,6 +1605,12 @@ def memory_smoke():
             require(pat, n)
         if re.search(r"jittest: [^\n]*BAD|jitkid: [^\n]*BAD", log()[n:]):
             raise RuntimeError("executable mapping test reported a failure")
+        # ABI 1.5: global commit accounting refuses a chain of untouched 16 MiB mappings at the limit.
+        n = q.mark(); q.run("run lazymap"); require(r"lazymap: done", n, 120)
+        m = require(r"lazymap: mapping refused at (\d+) of (\d+) committed pages", n)
+        m2 = require(r"lazymap: (\d+) mappings of 16 MiB were granted, using (\d+) more resident pages", n)
+        if not (8 <= int(m2.group(1)) <= 12 and int(m2.group(2)) < 2048):
+            raise RuntimeError(f"commit accounting out of range: {m.group(0)}; {m2.group(0)}")
         n = q.mark(); q.run("run swaptest"); require(r"swaptest: done", n, 90)
         time.sleep(0.5); q.shot("swap-and-huge-pages")
         n = q.mark(); q.run("run swapdisk"); require(r"swapdisk: done", n, 240)
@@ -1625,7 +1631,9 @@ def memory_smoke():
     if bad:
         failures.append(f"checks failed: {bad[:5]}")
     for pat in [r"shmtest: copy-on-write keeps the edit private ok", r"shmtest: a second mapping sees the write ok", r"shmtest: the child's write is visible here ok",
-                r"filemap: a file outside the app's folder is refused ok", r"blockhog: message arrived intact in the pinned buffer ok", r"blockhog: contents identical after waiting ok", r"blocktest: the blocked program ended with code 0 ok", r"memprobe: [1-9]\d* of 3072 pages were taken", r"threadmem: munmap with running threads ok", r"threadmem: mprotect read-only with running threads ok", r"threadmem: pageout with running threads ok", r"threadmem: no increment lost ok", r"spintest: all programs intact ok", r"spintest: pages taken from running programs ok", r"swapdisk: pages written to disk ok", r"swapdisk: contents identical after page-in from disk ok", r"swapdisk: system call into a disk-swapped page ok", r"swapdisk: unmap releases the swap ok", r"oomtest: hogrand: [^\n]*disk writes [1-9]", r"oomtest: hog: reclaimed [1-9]", r"hugetest: whole unmap ok", r"hugetest: frames returned ok", r"swaptest: contents identical after swap-in ok", r"swaptest: unmap releases the swap ok"]:
+                r"filemap: a file outside the app's folder is refused ok", r"filemap: own file mapped with its contents ok", r"filemap: the file on disk is unchanged ok",
+                r"filemap: write-back mapping leaves the file alone until msync ok", r"filemap: msync wrote the change to the file ok", r"filemap: msync after unmap refused ok",
+                r"filemap: msync of anonymous memory refused ok", r"filemap: write-back needs write access ok", r"filemap: write-back outside the app's folder is refused ok", r"blockhog: message arrived intact in the pinned buffer ok", r"blockhog: contents identical after waiting ok", r"blocktest: the blocked program ended with code 0 ok", r"memprobe: [1-9]\d* of 3072 pages were taken", r"threadmem: munmap with running threads ok", r"threadmem: mprotect read-only with running threads ok", r"threadmem: pageout with running threads ok", r"threadmem: no increment lost ok", r"spintest: all programs intact ok", r"spintest: pages taken from running programs ok", r"swapdisk: pages written to disk ok", r"swapdisk: contents identical after page-in from disk ok", r"swapdisk: system call into a disk-swapped page ok", r"swapdisk: unmap releases the swap ok", r"oomtest: hogrand: [^\n]*disk writes [1-9]", r"oomtest: hog: reclaimed [1-9]", r"hugetest: whole unmap ok", r"hugetest: frames returned ok", r"swaptest: contents identical after swap-in ok", r"swaptest: unmap releases the swap ok"]:
         if not re.search(pat, text):
             failures.append(f"missing {pat!r}")
 

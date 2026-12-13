@@ -19,8 +19,8 @@ Legend: [x] present, [~] partial, [ ] missing.
 - [x] Anonymous memory: `mmap`, `munmap`, `mprotect` (ABI 1.4), 4096 pages per mapping and per process, 24 regions, never executable
 - [x] Demand paging (zero-filled on first touch, allocation-free fault path), guard pages around every mapping and below each stack
 - [x] Shared memory: named objects per user (up to 64 pages each), mapped shared or private; private mappings are copy-on-write
-- [~] Memory-mapped files: read-only snapshot copied at map time (up to 64 pages), same permission check as `read`. No write-back to the file, no page cache shared with the file system. The allowed path was not exercised in QEMU because built-in test programs cannot create an app data folder
-- [~] Overcommit: lazy mappings are counted against a per-process quota and a 48 MiB per-user budget; no global commit accounting
+- [~] Memory-mapped files: private snapshot copied at map time (up to 64 pages), same permission check as `read`; with `MAP_WRITEBACK`, `msync` writes the mapping back (ABI 1.5, the rules of `put`). No shared mapping between processes, no write-back on unmap, no page cache shared with the file system. Tested in QEMU in the program's own data folder
+- [~] Overcommit: lazy mappings are counted against a per-process quota and a 48 MiB per-user budget; global commit accounting (ABI 1.5) refuses mappings past a fixed 192 MiB limit. The limit is not scaled to memory or swap, and there is no strict mode
 - [x] Out-of-memory policy: when the budget or the kernel heap runs low, the largest non-admin, non-driver process is ended with code -23 and everyone else continues
 - [x] ASLR for user programs: image slide, stack top, heap base and mapping base are randomised per process (needs a CPU random generator; otherwise unrandomised)
 - [x] Huge pages: `MAP_HUGE` maps 2 MiB pages (2 MiB aligned, allocated at once, whole-region unmap and mprotect only, up to 8 per process, no transparent promotion)
@@ -28,7 +28,7 @@ Legend: [x] present, [~] partial, [ ] missing.
 - [ ] Page cache unified with memory
 - [x] Executable and fixed-address mappings (ABI 1.5): `PROT_EXEC` through `mprotect` on private anonymous pages, W^X both ways, refused for apps; `MAP_FIXED` at a free address, never replacing a mapping. `munmap`, `mprotect` and `pageout` now work in multi-threaded processes through a TLB shootdown (frames are freed after every CPU has flushed; in a multi-threaded process `pageout` also moves pages that do not compress)
 - [x] SMEP and SMAP are enabled and logged at boot, and confirmed on every CPU from its control registers (with UMIP, supervisor write protection and NX)
-- [ ] Kernel heap hardening (red zones, slab caches), KASLR
+- [~] Kernel heap hardening (red zones, slab caches), KASLR: guarded headers with a per-boot cookie, red zones and poisoning of freed memory, with double free and overrun caught on free and a boot self-test. No slab caches, no KASLR
 
 ## 3. IPC and system interface
 - [~] Messages: 4 deep, 120 bytes, blocking receive with timeout (ABI 1.2), same user or admin

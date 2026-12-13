@@ -139,6 +139,12 @@ pub fn mmap_shm(id: u32, pages: usize, write: bool, private: bool) -> Result<*mu
 pub fn mmap_file(path: &str, len: usize, write: bool) -> Result<*mut u8, Errno> {
     checked(syscall6(sysabi::SYS_MMAP, 0, len as u64, sysabi::PROT_READ | if write { sysabi::PROT_WRITE } else { 0 }, sysabi::MAP_FILE, path.as_ptr() as u64, path.len() as u64)).map(|a| a as *mut u8)
 }
+/// Maps a file writable, for `msync` to write back (ABI 1.5 `MAP_WRITEBACK`).
+pub fn mmap_file_writeback(path: &str, len: usize) -> Result<*mut u8, Errno> {
+    checked(syscall6(sysabi::SYS_MMAP, 0, len as u64, sysabi::PROT_READ | sysabi::PROT_WRITE, sysabi::MAP_FILE | sysabi::MAP_WRITEBACK, path.as_ptr() as u64, path.len() as u64)).map(|a| a as *mut u8)
+}
+/// Writes a `MAP_WRITEBACK` mapping back to its file; returns the bytes written.
+pub fn msync(addr: *mut u8) -> Result<u64, Errno> { checked(syscall(sysabi::SYS_MSYNC, addr as u64, 0)) }
 pub fn munmap(addr: *mut u8, len: usize) -> Result<(), Errno> { checked(syscall(sysabi::SYS_MUNMAP, addr as u64, len as u64)).map(|_| ()) }
 pub fn mprotect(addr: *mut u8, len: usize, write: bool) -> Result<(), Errno> {
     checked(syscall4(sysabi::SYS_MPROTECT, addr as u64, len as u64, sysabi::PROT_READ | if write { sysabi::PROT_WRITE } else { 0 }, 0)).map(|_| ())

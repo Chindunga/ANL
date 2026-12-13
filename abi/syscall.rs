@@ -86,6 +86,8 @@ pub const SYS_SETPGID: u64 = 0x9b;
 pub const SYS_SETSID: u64 = 0x9c;
 /// nice(pid, value) (ABI 1.5): value -20..=19 as two's complement; returns the old value plus 20.
 pub const SYS_NICE: u64 = 0x9d;
+/// msync(addr): writes a `MAP_WRITEBACK` file mapping starting at `addr` back to its file; returns the bytes written (ABI 1.5).
+pub const SYS_MSYNC: u64 = 0x9e;
 
 /// Signal numbers (the POSIX values). Others are refused with `Inval`.
 pub const SIGHUP: u64 = 1;
@@ -118,6 +120,8 @@ pub const MAP_POPULATE: u64 = 8;
 pub const MAP_HUGE: u64 = 16;
 /// `mmap` flag (ABI 1.5): map at the address given as the first argument, which must be free (with its guard pages); never replaces a mapping.
 pub const MAP_FIXED: u64 = 32;
+/// `mmap` flag (ABI 1.5), with `MAP_FILE` and `PROT_WRITE`: `msync` writes the mapping back to the file.
+pub const MAP_WRITEBACK: u64 = 64;
 /// Pages in one huge page, and the swap limits: compressed bytes held for all processes.
 pub const HUGE_PAGES: u64 = 512;
 pub const SWAP_MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -146,6 +150,11 @@ pub const STAT_SHOOTDOWNS: u64 = 16;
 pub const STAT_SCHED_PASSES: u64 = 17;
 pub const STAT_TIMER_SCANS: u64 = 18;
 pub const STAT_RESCHEDS: u64 = 19;
+/// Pages promised to all processes (mapped, touched or not, plus grown heaps) and the system-wide limit (ABI 1.5).
+pub const STAT_COMMITTED: u64 = 20;
+pub const STAT_COMMIT_LIMIT: u64 = 21;
+/// No new mapping may take the pages promised to all processes past this (four times the user budget).
+pub const COMMIT_LIMIT_PAGES: u64 = 4 * USER_BUDGET_PAGES;
 /// `pageout` flag: also move pages that do not compress (they wait uncompressed for the disk).
 pub const PAGEOUT_FORCE: u64 = 1;
 /// Limits: pages and regions one process may map with `mmap`, pages in one shared object, objects in the system.
@@ -316,6 +325,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_MMAP, name: "mmap", args: "addr, len, prot, flags, object, len2", class: Class::Memory, who: Who::Any, about: "map anonymous (demand-zero), shared-memory (MAP_SHM, id; MAP_PRIVATE = copy-on-write) or file (MAP_FILE, path, path length; private copy, read at map time) pages with a guard page each side; MAP_FIXED maps anonymous or shared pages at addr if it is free (ABI 1.5); returns the address (ABI 1.4)" },
     Sys { nr: SYS_MUNMAP, name: "munmap", args: "addr, len", class: Class::Memory, who: Who::Any, about: "unmap pages of mmap regions (a shared region only whole); only while the process has no other threads" },
     Sys { nr: SYS_MPROTECT, name: "mprotect", args: "addr, len, prot", class: Class::Memory, who: Who::Any, about: "change read/write protection of mmap pages; PROT_EXEC makes private anonymous pages executable and read-only, never writable and executable at once, not for apps (ABI 1.5)" },
+    Sys { nr: SYS_MSYNC, name: "msync", args: "addr", class: Class::Memory, who: Who::Any, about: "write a file mapping made with MAP_WRITEBACK back to its file, with the caller's write rights; the file keeps its length (ABI 1.5)" },
     Sys { nr: SYS_SHM_OPEN, name: "shm_open", args: "name, len, pages, flags", class: Class::Memory, who: Who::Any, about: "create (SHM_CREATE, SHM_EXCL) or open a named shared object of the caller's user; returns its id" },
     Sys { nr: SYS_SHM_UNLINK, name: "shm_unlink", args: "name, len", class: Class::Memory, who: Who::Any, about: "remove a shared object's name; its pages are freed when the last mapping goes" },
     Sys { nr: SYS_MEM_STAT, name: "mem_stat", args: "which", class: Class::Memory, who: Who::Any, about: "0 user pages in use, 1 system budget, 2 caller mapped pages, 3 caller regions, 4 out-of-memory kills, 5 demand faults, 6 shared pages, 7 free kernel heap in pages, 8 caller pages in swap, 9 swap bytes, 10 swap-ins, 11 caller huge pages, 12 pages reclaimed under pressure, 13 pages on disk, 14 disk reads, 15 disk writes, 16 TLB shootdowns" },

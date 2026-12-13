@@ -63,6 +63,25 @@ fn main() -> i32 {
         }
         Err(e) => { Line::new().s("filemap: own file refused: ").s(e.text()).say(); }
     }
+    // Write-back (ABI 1.5): the mapping changes the file only when msync writes it.
+    match mmap_file_writeback(path, 4096) {
+        Ok(m) => {
+            unsafe { core::ptr::copy_nonoverlapping(b"MAPPED".as_ptr(), m, 6); }
+            let mut before = [0u8; 1024];
+            let _ = call_text(0x13, &[path], &mut before);
+            ok("write-back mapping leaves the file alone until msync", core::str::from_utf8(&before).unwrap_or("").contains("mapped file contents"));
+            match msync(m) { Ok(n) => { Line::new().s("filemap: msync wrote ").u(n).s(" bytes").say(); } Err(e) => { Line::new().s("filemap: msync BAD: ").s(e.text()).say(); } }
+            let mut after = [0u8; 1024];
+            let _ = call_text(0x13, &[path], &mut after);
+            ok("msync wrote the change to the file", core::str::from_utf8(&after).unwrap_or("").contains("MAPPED file contents"));
+            ok("unmapped", munmap(m, 4096).is_ok());
+            ok("msync after unmap refused", msync(m) == Err(Errno::Inval));
+        }
+        Err(e) => { Line::new().s("filemap: write-back mapping BAD: ").s(e.text()).say(); }
+    }
+    if let Ok(a) = mmap_anon(4096, true, false) { ok("msync of anonymous memory refused", msync(a) == Err(Errno::Inval)); }
+    ok("write-back needs write access", syscall6(SYS_MMAP, 0, 4096, PROT_READ, MAP_FILE | MAP_WRITEBACK, path.as_ptr() as u64, path.len() as u64) == Errno::Inval.ret());
+    ok("write-back outside the app's folder is refused", mmap_file_writeback("/public/welcome.txt", 4096) == Err(Errno::Perm));
     ok("a file outside the app's folder is refused", mmap_file("/public/welcome.txt", 4096, false) == Err(Errno::Perm));
     ok("a relative path is refused", mmap_file("welcome.txt", 4096, false) == Err(Errno::Inval));
     let mut miss = [0u8; 230];

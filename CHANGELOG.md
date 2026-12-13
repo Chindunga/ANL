@@ -24,7 +24,10 @@
 - Scheduler wake-ups: expired timeouts are found by keeping the earliest deadline instead of scanning every task each tick, child waits are checked only while someone waits, and idle application processors get a reschedule interrupt (vector 0xFC) when a task becomes ready. New `mem_stat` selectors 17 to 19. In QEMU, 702 scheduler passes needed 167 timer scans; 176 reschedule interrupts were sent. Emulation only.
 - `spawn` flag `SPAWN_PATH` (ABI 1.5): start a signed program or app package from a file by absolute path, read with the caller's rights; renamed, unsigned or altered files, relative or dotted paths, the shell and initd are refused. New program `execer` and checks in the QEMU `process` test. Emulation only.
 - Executable and fixed-address mappings (ABI 1.5): `mprotect` with `PROT_EXEC` makes private anonymous pages executable and read-only (W^X both ways, refused for apps), and `mmap` flag `MAP_FIXED` maps at a free address without replacing anything. Programs `jittest` and `jitkid` in the QEMU `memory` test. Each CPU now reports its SMEP, SMAP, UMIP, write protection and NX state at boot. Emulation only.
-- Open: synchronous reclaim of running processes, a dedicated swap partition, kernel heap hardening, KASLR, write-back file mappings.
+- File mappings can be written back (ABI 1.5): `mmap` flag `MAP_WRITEBACK` and call 0x9e `msync`, with the write rules of `put`. A program's own data folders are now made on first use, so the `filemap` test reaches its allowed path for the first time (map, private write, write-back, refusals). Emulation only.
+- Kernel heap hardening: guarded headers (per-boot cookie), red zones and poisoning of freed memory; a double free, a damaged header or an overrun stops the kernel with a report when the block is freed. Page-aligned blocks pass through unguarded. Boot self-test. Emulation only.
+- Global commit accounting: mappings past 192 MiB promised in total (touched or not) are refused; `mem_stat` selectors 20 and 21. Program `lazymap` in the QEMU `memory` test.
+- Open: synchronous reclaim of running processes, a dedicated swap partition, slab caches, KASLR, shared file mappings and a unified page cache.
 - Emulation only, not physical hardware.
 
 ## 0.11.0 "Prism" (tagged release, 2026-12-01)
