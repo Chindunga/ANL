@@ -4,9 +4,29 @@
 `initd` crate (`no_std` + `alloc`, host-tested); `initd/src/aurora.rs` runs it
 on kernel ABI 1.4, and `userland/src/bin/initd.rs` is the program in `/bin`.
 
-    alice@aurora ~ $ run initd
+## Boot
 
-![initd in the terminal: restarts, a failed unit, a blocked dependent](screenshots/qemu-services.png)
+The kernel starts initd as the first process, pid 1, right after the file
+system is mounted and before the user-mode drivers, the shell and sign-in. It
+runs in ring 3 under the system account (`system`, uid 901), and so do the
+services it starts. The boot log shows:
+
+    [ ok ] initd: service manager started as pid 1 (user system, uid 901)
+
+- Nobody can end it: `kill` returns `Perm` for pid 1 (the admin too), `end 1`
+  and the Task Manager refuse, and the out-of-memory policy never picks it.
+- Only the kernel starts it: `run initd` and `spawn("initd")` are refused.
+- If it ends anyway, the kernel ends every process of the system account (its
+  services) and starts initd again, at most 3 times a minute, then leaves the
+  services stopped. The new initd gets a new pid. `services` shows the restarts.
+- Output of initd and its services goes to the kernel log (serial and the boot
+  log), never to the terminal of whoever is signed in.
+- `services` in the terminal lists initd and the processes it started.
+- Users (uid 1000 and up) cannot message the system account, so they cannot
+  reach services or control initd; the admin (uid 0) can message anyone.
+- The native-probe and performance-live diagnostic images do not start it.
+
+![services in the terminal: initd as pid 1 and echod started by it](screenshots/qemu-services.png)
 
 ## What it does
 
@@ -67,10 +87,12 @@ Processes init does not supervise may send `status`, `start <unit>`,
 `stop <unit>` and `activate <endpoint>`. A service that sends one is refused
 and logged.
 
-## The demo units
+## The units
 
 `userland/units/` is built into the program (there is no unit directory on
-disk yet):
+disk yet). Every image starts `setup`, `echod` and `echoc`; test images
+(`TEST_SERIAL=1`, cargo feature `test-units`) add the failure cases in
+`userland/units/test/`:
 
 | Unit | Program | Shows |
 |---|---|---|
@@ -84,13 +106,13 @@ disk yet):
 ## Tests
 
     cargo test -p initd                           # supervisor and Aurora adapter (fake kernel)
-    ONLY=services python3 scripts/qemu-test.py    # the demo units on a real boot
+    ONLY=services python3 scripts/qemu-test.py    # pid 1 at boot, all units, run/end refused, `services`
 
 ## Not done
 
-- initd is an ordinary program started from the terminal, not the first
-  process: the kernel still starts the shell and desktop itself. Running it at
-  boot needs the kernel to start it and hand it the session.
+- The kernel still starts the drivers, the shell and the desktop itself; initd
+  supervises system services only. The restart of a dead initd is not covered
+  by a test, because nothing can end it on a normal image.
 - Unit files from disk (`/etc/aura/units`), a control tool for `status`,
   `start` and `stop`, a per-user manager, shutdown ordering, and log files.
 - Exit notices as messages instead of polling; capability grants at spawn.

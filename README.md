@@ -308,9 +308,10 @@ held in a sorted table and resolved by binary search; dispatch is a single
 - A fault in a program (page fault, protection fault, invalid opcode, divide)
   ends only that program; the kernel reports it and carries on.
 - `end <pid>` works for the owner or the administrator only.
-- `run initd` starts the service manager: it starts the units built into it in
-  dependency order, restarts them by policy and logs every state change. See
-  [docs/SERVICES.md](docs/SERVICES.md).
+- The kernel starts `initd`, the service manager, at boot as pid 1 under the
+  system account. It starts the units built into it in dependency order,
+  restarts them by policy and logs every state change to the kernel log;
+  `services` shows it. See [docs/SERVICES.md](docs/SERVICES.md).
 - System calls use `int 0x80` and reuse the call-list numbers:
 
 | No. | Syscall | Arguments |

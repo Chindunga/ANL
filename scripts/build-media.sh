@@ -11,7 +11,10 @@ if [[ -n "${UEFI_SIGN_KEY:-}${UEFI_SIGN_CERT:-}" ]]; then
   fi
   SIGN=1
 fi
-(cd userland && cargo build --release --locked)
+# Test images also build the initd units that fail on purpose.
+USERLAND_FEATURES=()
+[[ "${TEST_SERIAL:-0}" != 1 ]] || USERLAND_FEATURES=(--features test-units)
+(cd userland && cargo build --release --locked "${USERLAND_FEATURES[@]}")
 U=userland/target/x86_64-unknown-none/release
 mkdir -p target/packages
 PACKAGES=()

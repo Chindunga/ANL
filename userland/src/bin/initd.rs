@@ -1,4 +1,5 @@
-//! initd - the unified init and service manager, as an ordinary ring-3 program.
+//! initd - the unified init and service manager. The kernel starts it at boot
+//! as the first process (pid 1), under the system account, in ring 3.
 //!
 //! Loads the unit files built into it (userland/units), checks them against
 //! what the kernel can do, starts services in dependency order as its own
@@ -23,10 +24,16 @@ static UNITS: &[(&str, &str)] = &[
     ("setup.toml", include_str!("../../units/setup.toml")),
     ("echod.toml", include_str!("../../units/echod.toml")),
     ("echoc.toml", include_str!("../../units/echoc.toml")),
-    ("nosy.toml", include_str!("../../units/nosy.toml")),
-    ("flaky.toml", include_str!("../../units/flaky.toml")),
-    ("waiter.toml", include_str!("../../units/waiter.toml")),
 ];
+/// Failure cases, on test images only (`--features test-units`).
+#[cfg(feature = "test-units")]
+static TEST_UNITS: &[(&str, &str)] = &[
+    ("nosy.toml", include_str!("../../units/test/nosy.toml")),
+    ("flaky.toml", include_str!("../../units/test/flaky.toml")),
+    ("waiter.toml", include_str!("../../units/test/waiter.toml")),
+];
+#[cfg(not(feature = "test-units"))]
+static TEST_UNITS: &[(&str, &str)] = &[];
 
 struct Aurora;
 
@@ -50,7 +57,7 @@ impl Sys for Aurora {
 fn main() -> i32 {
     heap_init();
     let mut units = Vec::new();
-    for (file, src) in UNITS {
+    for (file, src) in UNITS.iter().chain(TEST_UNITS) {
         match initcore::unit::parse(src) {
             Ok(u) => units.push(u),
             Err(e) => { Line::new().s("initd: ").s(file).say(); say_all(alloc::format!("initd:   {}\n", e).as_bytes()); return 2; }
@@ -63,7 +70,7 @@ fn main() -> i32 {
             return 2;
         }
     };
-    Line::new().s("initd[").u(pid()).s("]: supervising as pid ").u(pid()).say();
+    Line::new().s("initd[").u(pid()).s("]: supervising as uid ").u(uid()).say();
     init.boot();
     loop { init.step(); }
 }

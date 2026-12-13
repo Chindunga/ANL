@@ -1465,7 +1465,8 @@ def process_smoke():
 
 
 def services_smoke():
-    """initd: dependency order, readiness, on-demand activation, endpoint grants and refusals, restart budget and blocking."""
+    """initd as pid 1: started by the kernel before drivers and sign-in; dependency order, readiness, on-demand activation,
+    endpoint grants and refusals, restart budget and blocking; it cannot be started twice or ended."""
     def require(pat, after=0, t=60):
         if not wait_for(pat, after, t):
             raise RuntimeError(f"services workflow did not reach {pat!r}")
@@ -1474,19 +1475,28 @@ def services_smoke():
         image.truncate(32 * 1024 * 1024)
     q = Qemu("services", DISK=disk)
     try:
-        require(r"frame: [^\n]*locked=true")
-        q.home()
-        signin(q)
-        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
-        n = q.mark(); q.run("run initd", r"initd\[\d+\]: supervising")
-        for pat in [r"initd: 6 units, start order: ", r"setup: running \(pid \d+\) -> done",
+        require(r"\[ ok \] initd: service manager started as pid 1 \(user system, uid 901\)")
+        for pat in [r"initd\[1\]: supervising as uid 901", r"initd: 6 units, start order: ", r"setup: running \(pid \d+\) -> done",
                     r"echod: idle -> starting", r"echod\[\d+\]: ready", r"echod: starting \(pid \d+\) -> running",
                     r"echod: init admitted pid \d+", r'echoc\[\d+\]: reply "echo: hello"', r"echoc: running \(pid \d+\) -> done",
                     r"echoc\[\d+\]: refused: not-permitted", r"nosy: running \(pid \d+\) -> failed",
                     r"flaky: running \(pid \d+\) -> backoff", r"flaky: \S+ [^\n]*-> failed", r"waiter: running \(pid \d+\) -> blocked"]:
-            require(pat, n)
-        if re.search(r"echod: ignored pid", log()[n:]):
+            require(pat)
+        boot = log()
+        if re.search(r"echod: ignored pid", boot):
             raise RuntimeError("echod received a message from a client init did not admit")
+        if re.search(r"proc: spawned \S+ pid 1 ", boot):
+            raise RuntimeError("another process took pid 1")
+        require(r"frame: [^\n]*locked=true")
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        n = q.mark(); q.run("run initd", r"initd is started by the kernel at boot and is running as pid 1")
+        n = q.mark(); q.run("end 1", r"pid 1 is initd, the service manager; it cannot be ended")
+        n = q.mark(); q.run("services", r"initd\s+running\s+pid 1, 0 restart")
+        require(r"echod\s+running\s+pid \d+, started by initd", n)
+        if re.search(r"out: [^\n]*(echod\[|initd:)", log()):
+            raise RuntimeError("service output reached the user's terminal")
         time.sleep(0.5); q.shot("services")
     finally:
         q.quit()

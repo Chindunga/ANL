@@ -74,7 +74,7 @@ Legend: [x] present, [~] partial, [ ] missing.
 
 ## 8. Services and system management
 - [x] Desktop, terminal, Find, Files, Settings, Task Manager, Software, permission prompts
-- [~] Service manager with dependencies, restart policy and logs: `initd` (see [Services](SERVICES.md)) does dependency order, readiness, restart budgets, on-demand endpoints and a state-change log on the console. It is started from the terminal, not at boot; units are built in, not read from disk; no control tool, log files or shutdown ordering yet. QEMU only
+- [~] Service manager with dependencies, restart policy and logs: `initd` (see [Services](SERVICES.md)) does dependency order, readiness, restart budgets, on-demand endpoints and a state-change log in the kernel log. The kernel starts it at boot as pid 1 (system account, protected, restarted with its services if it dies); units are built in, not read from disk; no control tool, log files or shutdown ordering yet. QEMU only
 - [ ] Crash reporting, core dumps and a debugger or tracing interface
 - [ ] Scheduler for timed jobs, notifications service, clipboard service, drag and drop
 - [ ] Update service with delta updates and rollback on device

@@ -80,6 +80,11 @@ static APP_DENIALS: AtomicU32 = AtomicU32::new(0);
 /// A crash-looping shell is restarted at most this often, then left stopped.
 const SHELL_RESTART_LIMIT: usize = 5;
 const SHELL_RESTART_WINDOW_MS: u64 = 60_000;
+static INIT_RESTARTS: AtomicU32 = AtomicU32::new(0);
+static INIT_GAVE_UP: AtomicBool = AtomicBool::new(false);
+/// The service manager is restarted (with its services) at most this often, then left stopped.
+const INIT_RESTART_LIMIT: usize = 3;
+const INIT_RESTART_WINDOW_MS: u64 = 60_000;
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
 static PROGRAMS: [(&str, &[u8]); 33] = [
@@ -335,6 +340,11 @@ impl Host for Kernel {
             serial::write_line(&format!("proc: spawned app {} {} pid {} uid {} declares {}", pkg.manifest.name, pkg.manifest.version_text(), pid, uid, pkg.manifest.perms.list()));
             return Ok(pid);
         }
+        if name == "initd" {
+            let pid = proc::init_pid();
+            return Err(if pid != 0 { format!("initd is started by the kernel at boot and is running as pid {}", pid) }
+                else { String::from("initd is started by the kernel at boot; it is not running (see `services`)") });
+        }
         let pid = proc::spawn(name, verified(name, image)?, uid, user)?;
         serial::write_line(&format!("proc: spawned {} pid {} uid {}", name, pid, uid));
         Ok(pid)
@@ -345,6 +355,12 @@ impl Host for Kernel {
         let (pid, n) = (SHELL_PID.load(Ordering::Relaxed), SHELL_RESTARTS.load(Ordering::Relaxed));
         let state = if SHELL_GAVE_UP.load(Ordering::Relaxed) { "stopped (restart limit reached)" } else if proc::alive(pid) { "running" } else { "not started" };
         v.push(format!("  aush            {:<8} pid {}, {} restart(s), at most {} per {} s", state, pid, n, SHELL_RESTART_LIMIT, SHELL_RESTART_WINDOW_MS / 1000));
+        let (ipid, n) = (proc::init_pid(), INIT_RESTARTS.load(Ordering::Relaxed));
+        let state = if INIT_GAVE_UP.load(Ordering::Relaxed) { "stopped (restart limit reached)" } else if ipid != 0 && proc::alive(ipid) { "running" } else { "not started" };
+        v.push(format!("  initd           {:<8} pid {}, {} restart(s), at most {} per {} s", state, ipid, n, INIT_RESTART_LIMIT, INIT_RESTART_WINDOW_MS / 1000));
+        for (pid, name) in proc::of_uid(proc::SERVICE_UID).into_iter().filter(|(p, _)| *p != ipid) {
+            v.push(format!("    {:<13} running  pid {}, started by initd", name, pid));
+        }
         v.push(format!("  display         running  {}", self.display));
         v.push(format!("  app permissions running  {} app call(s) denied since boot", APP_DENIALS.load(Ordering::Relaxed)));
         v.extend(self.drivers.report());
@@ -514,6 +530,19 @@ impl Provider for Console {
         pb.armed = true;
         self.player = Some(pb);
         Ok(info)
+    }
+}
+
+/// Starts initd, the service manager, under the system account. At boot it is the first process (pid 1).
+fn start_init() -> Option<u32> {
+    let Some((_, img)) = PROGRAMS.iter().find(|(n, _)| *n == "initd") else { klog!("[fail] initd: not in /bin"); return None };
+    match verified("initd", img).and_then(|elf| proc::spawn("initd", elf, proc::SERVICE_UID, "system")) {
+        Ok(pid) => {
+            proc::set_init(pid);
+            klog!("[ ok ] initd: service manager started as pid {} (user system, uid {})", pid, proc::SERVICE_UID);
+            Some(pid)
+        }
+        Err(e) => { klog!("[fail] initd: {}", e); None }
     }
 }
 
@@ -1171,6 +1200,10 @@ fn efi_main() -> Status {
         mount_usb_sticks(&mut session, now.epoch());
         session.mounts_changed();
     }
+    // The service manager is the first process, before drivers and the shell.
+    let init_on = !NATIVE_PROBE && !PERFORMANCE_LIVE;
+    if init_on { start_init(); }
+    let mut init_restarts = apppkg::Restarts::new(INIT_RESTART_LIMIT, INIT_RESTART_WINDOW_MS);
     if NATIVE_PROBE {
         session.host.drivers.start_native_probe(native_probe, &mut session.host.hw.pci, &verify_owned, &mut |l| klog!("{}", l));
     } else if !PERFORMANCE_LIVE {
@@ -1333,6 +1366,20 @@ fn efi_main() -> Status {
                 bump(r, &mut redraw);
             }
         }
+        // Service manager: if it ends, its services go with it and it starts again (with a limit).
+        let ipid = proc::init_pid();
+        if init_on && ipid != 0 && !proc::alive(ipid) {
+            proc::set_init(0);
+            let n = proc::end_uid(proc::SERVICE_UID);
+            klog!("[fail] initd (pid {}) ended; ended its {} service process(es)", ipid, n);
+            let now_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
+            if init_restarts.allow(now_ms) {
+                INIT_RESTARTS.fetch_add(1, Ordering::Relaxed);
+                start_init();
+            } else if !INIT_GAVE_UP.swap(true, Ordering::Relaxed) {
+                klog!("[fail] initd: restart limit reached ({} in {} s), services left stopped", INIT_RESTART_LIMIT, INIT_RESTART_WINDOW_MS / 1000);
+            }
+        }
         if desktop.locked.is_none() && !session.queue.is_empty() && proc::waiting_input(session.shell) {
             let l = session.queue.pop_front().unwrap();
             proc::deliver_line(session.shell, &l);
@@ -1394,14 +1441,15 @@ fn efi_main() -> Status {
         session.s.host.drivers.watch(&mut |l| klog!("{}", l));
         let out = proc::collect();
         if !out.is_empty() {
-            for (pid, _, l) in &out {
+            for (pid, uid, l) in &out {
                 let c: String = l.chars().filter(|c| *c as u32 >= 0x20).collect();
-                if session.s.host.drivers.is_driver(*pid) { klog!("{}", c); continue; }
+                // Drivers and system services write to the kernel log, not to whoever is at the screen.
+                if session.s.host.drivers.is_driver(*pid) || *uid == proc::SERVICE_UID { klog!("{}", c); continue; }
                 if TEST_SERIAL { serial::write_line(&format!("{}: {}", if *pid == session.shell { "out" } else { "proc" }, c)); }
             }
             let c = session.s.cred();
             let lines: Vec<String> = out.into_iter()
-                .filter(|(pid, uid, _)| !session.s.host.drivers.is_driver(*pid) && (c.admin || c.uid == *uid))
+                .filter(|(pid, uid, _)| !session.s.host.drivers.is_driver(*pid) && *uid != proc::SERVICE_UID && (c.admin || c.uid == *uid))
                 .map(|(_, _, l)| l).collect();
             let r = desktop.print(&lines);
             bump(r, &mut redraw);

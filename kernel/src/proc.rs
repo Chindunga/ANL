@@ -17,7 +17,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use gdt::MAXCPU;
 use x86_64::instructions::interrupts::without_interrupts;
 
@@ -107,6 +107,13 @@ static SCHED: spin::Mutex<Sched> = spin::Mutex::new(Sched {
     next_pid: 1, switches: 0, busy: [0; MAXCPU], quiet: [0; MAXCPU], load: [0; MAXCPU], load_ready: [false; MAXCPU],
 });
 static PARKING: AtomicBool = AtomicBool::new(false);
+/// Account of the service manager and the services it starts ("system").
+pub const SERVICE_UID: u32 = 901;
+/// Pid of the running service manager (initd), 0 when none. Nobody may end it.
+static INIT_PID: AtomicU32 = AtomicU32::new(0);
+pub fn set_init(pid: u32) { INIT_PID.store(pid, Ordering::Relaxed); }
+pub fn init_pid() -> u32 { INIT_PID.load(Ordering::Relaxed) }
+fn is_init(pid: u32) -> bool { pid != 0 && pid == init_pid() }
 static PARKED: AtomicUsize = AtomicUsize::new(0);
 
 impl Task {
@@ -596,7 +603,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             let pid = f.rdi as u32;
             if me == 0 { f.rax = Errno::Perm.ret(); return rsp; }
             let Some(t) = s.tasks.iter_mut().flatten().find(|t| t.pid == pid && !t.idle && t.state != State::Dead) else { f.rax = Errno::Srch.ret(); return rsp; };
-            if pid == 0 || crate::udrv::granted(pid) || (uid != 0 && t.uid != uid) { f.rax = Errno::Perm.ret(); return rsp; }
+            if pid == 0 || is_init(pid) || crate::udrv::granted(pid) || (uid != 0 && t.uid != uid) { f.rax = Errno::Perm.ret(); return rsp; }
             t.state = State::Dead;
             t.code = -9;
             t.died = TICKS.load(Ordering::Relaxed);
@@ -851,13 +858,13 @@ fn over_budget(s: &Sched, extra: u64) -> bool {
     let (used, total) = crate::heap::stats();
     user_in_use(s) + extra > sysabi::USER_BUDGET_PAGES || total.saturating_sub(used) < HEAP_RESERVE + (extra as usize) * 4096
 }
-/// The ordinary-user process holding the most memory. The kernel, drivers, the admin's processes and the shell are never chosen.
+/// The ordinary-user process holding the most memory. The kernel, drivers, the admin's processes, the shell and the service manager are never chosen.
 fn oom_victim(s: &Sched) -> Option<usize> {
     let mut best: Option<(usize, u64)> = None;
     for (i, t) in s.tasks.iter().enumerate() {
         let Some(t) = t else { continue };
         let Some(sp) = t.space.as_ref() else { continue };
-        if t.state == State::Dead || t.pid == 0 || t.idle || t.uid == 0 || text(&t.name) == "aush" || crate::udrv::granted(t.pid) { continue; }
+        if t.state == State::Dead || t.pid == 0 || is_init(t.pid) || t.idle || t.uid == 0 || text(&t.name) == "aush" || crate::udrv::granted(t.pid) { continue; }
         let n = sp.pages() as u64;
         if n > 0 && best.is_none_or(|(_, b)| n >= b) { best = Some((i, n)); }
     }
@@ -1257,7 +1264,7 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, u32, &str) -> Result<u32, Stri
             continue;
         }
         let ret = if j.kind == 2 {
-            let ok = !j.name.is_empty() && j.name != "aush" && j.name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_');
+            let ok = !j.name.is_empty() && j.name != "aush" && j.name != "initd" && j.name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_');
             if !ok { Errno::Inval.ret() } else {
                 match spawner(&j.name, j.uid, &j.user) {
                     Ok(pid) => {
@@ -1623,7 +1630,7 @@ pub fn list() -> Vec<String> {
 }
 
 fn task_control(t: &Task, shell: u32) -> bool {
-    t.pid != 0 && t.pid != shell && t.uid != crate::udrv::DRIVER_UID && !crate::udrv::granted(t.pid)
+    t.pid != 0 && !is_init(t.pid) && t.pid != shell && t.uid != crate::udrv::DRIVER_UID && !crate::udrv::granted(t.pid)
 }
 
 /// No desktop buffers, arguments, or other users' process rows cross this interface.
@@ -1663,6 +1670,7 @@ pub fn end(pid: u32, uid: u32, admin: bool) -> Result<String, String> { end_chec
 
 fn end_checked(pid: u32, uid: u32, admin: bool, shell: Option<u32>) -> Result<String, String> {
     if pid == 0 { return Err(String::from("the kernel cannot be ended")); }
+    if is_init(pid) { return Err(format!("pid {} is initd, the service manager; it cannot be ended", pid)); }
     without_interrupts(|| {
         let mut s = SCHED.lock();
         let t = s.tasks.iter_mut().flatten().find(|t| t.pid == pid && !t.idle && t.state != State::Dead).ok_or_else(|| String::from("no such process"))?;
@@ -1678,6 +1686,34 @@ fn end_checked(pid: u32, uid: u32, admin: bool, shell: Option<u32>) -> Result<St
         let msg = format!("ended pid {} ({})", pid, text(&t.name));
         if own { end_group(&mut s, g, -9); }
         Ok(msg)
+    })
+}
+
+/// Ends every process of `uid` (the services of a service manager that died), returns how many.
+pub fn end_uid(uid: u32) -> usize {
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        let now = TICKS.load(Ordering::Relaxed);
+        let mut groups = Vec::new();
+        for t in s.tasks.iter_mut().flatten() {
+            if t.uid == uid && t.pid != 0 && !t.idle && t.share == 0 && t.state != State::Dead {
+                t.state = State::Dead; t.code = -9; t.died = now;
+                groups.push(t.pid);
+            }
+        }
+        for &g in &groups { end_group(&mut s, g, -9); }
+        groups.len()
+    })
+}
+
+/// Live processes of `uid` as (pid, name), lowest pid first.
+pub fn of_uid(uid: u32) -> Vec<(u32, String)> {
+    without_interrupts(|| {
+        let s = SCHED.lock();
+        let mut v: Vec<(u32, String)> = s.tasks.iter().flatten()
+            .filter(|t| t.uid == uid && t.pid != 0 && !t.idle && t.share == 0 && t.state != State::Dead).map(|t| (t.pid, text(&t.name))).collect();
+        v.sort();
+        v
     })
 }
 

@@ -46,6 +46,7 @@ host runner (`hostinit`) for developing and testing on Linux.
 ## On AuroraOS
 `aurora` runs the supervisor on AuroraOS kernel ABI 1.4 (spawn by program name,
 `wait`, `kill`, pid-stamped text messages) without the draft `Kernel` trait.
+The kernel starts it at boot as pid 1 under the system account (uid 901).
 See [docs/SERVICES.md](../docs/SERVICES.md) for the mapping, the message
 protocol, the demo units in `userland/units/`, and the QEMU test.
 
