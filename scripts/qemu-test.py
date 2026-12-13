@@ -1464,6 +1464,34 @@ def process_smoke():
         q.quit()
 
 
+def services_smoke():
+    """initd: dependency order, readiness, on-demand activation, endpoint grants and refusals, restart budget and blocking."""
+    def require(pat, after=0, t=60):
+        if not wait_for(pat, after, t):
+            raise RuntimeError(f"services workflow did not reach {pat!r}")
+    disk = "target/services-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    q = Qemu("services", DISK=disk)
+    try:
+        require(r"frame: [^\n]*locked=true")
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        n = q.mark(); q.run("run initd", r"initd\[\d+\]: supervising")
+        for pat in [r"initd: 6 units, start order: ", r"setup: running \(pid \d+\) -> done",
+                    r"echod: idle -> starting", r"echod\[\d+\]: ready", r"echod: starting \(pid \d+\) -> running",
+                    r"echod: init admitted pid \d+", r'echoc\[\d+\]: reply "echo: hello"', r"echoc: running \(pid \d+\) -> done",
+                    r"echoc\[\d+\]: refused: not-permitted", r"nosy: running \(pid \d+\) -> failed",
+                    r"flaky: running \(pid \d+\) -> backoff", r"flaky: \S+ [^\n]*-> failed", r"waiter: running \(pid \d+\) -> blocked"]:
+            require(pat, n)
+        if re.search(r"echod: ignored pid", log()[n:]):
+            raise RuntimeError("echod received a message from a client init did not admit")
+        time.sleep(0.5); q.shot("services")
+    finally:
+        q.quit()
+
+
 def memory_smoke():
     """ABI 1.4: mmap, demand paging, shared memory, copy-on-write, file mapping, guard pages, ASLR and the memory policy."""
     def require(pat, after=0, t=60):
@@ -1520,6 +1548,11 @@ def memory_smoke():
 if os.environ.get("ONLY") == "memory":
     memory_smoke()
     print("FAILURES:", failures) if failures else print("MEMORY MODEL SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
+if os.environ.get("ONLY") == "services":
+    services_smoke()
+    print("FAILURES:", failures) if failures else print("SERVICES SMOKE PASSED")
     sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "process":

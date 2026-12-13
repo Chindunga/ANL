@@ -6,8 +6,13 @@ version = 4
 name = "aurora-userland"
 version = "0.9.0"
 dependencies = [
+ "initd",
  "linked_list_allocator",
 ]
+
+[[package]]
+name = "initd"
+version = "0.1.0"
 
 [[package]]
 name = "linked_list_allocator"

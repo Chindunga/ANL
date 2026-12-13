@@ -1,0 +1,7 @@
+# Needs flaky: keeps running through its restarts, blocked once it has failed.
+[service]
+name = "waiter"
+exec = "msgwait"
+
+[deps]
+requires = ["flaky"]

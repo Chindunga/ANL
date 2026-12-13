@@ -1,0 +1,5 @@
+# One-time preparation: services that require it wait for a clean exit.
+[service]
+name = "setup"
+exec = "hello"
+kind = "oneshot"

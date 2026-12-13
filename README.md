@@ -142,6 +142,7 @@ and the [1.0 release checklist](docs/RELEASE-1.0.md).
 | `crypto/` | `aurora-crypto`: CSPRNG, AEAD, Argon2id/HKDF, sealed boxes, program signatures (thin wrappers over the crates above) |
 | `tools/aurafs-tool/` | `aurafs` host CLI: `mkfs`, `ls`, `cat`, `get`, `raw` (stored bytes, ciphertext for encrypted files), `tree`, `df` on disk images |
 | `tools/sign/` | `aurora-sign`: signs the user programs with the build key |
+| `initd/` | Unified init and service manager core (`no_std`): units, dependency graph, restart policy, endpoints, and the AuroraOS adapter. The program is `userland/src/bin/initd.rs`, the demo units are in `userland/units/`. See `docs/SERVICES.md` |
 | `docs/` | `DESIGN.md` (Aurora design language), `AURAFS.md` (on-disk format), `PLAYER.md` (Player tutorial), `DRIVERS.md` (user-mode drivers and the installation media), `screenshots/` (real QEMU captures) |
 
 ## Setup
@@ -307,6 +308,9 @@ held in a sorted table and resolved by binary search; dispatch is a single
 - A fault in a program (page fault, protection fault, invalid opcode, divide)
   ends only that program; the kernel reports it and carries on.
 - `end <pid>` works for the owner or the administrator only.
+- `run initd` starts the service manager: it starts the units built into it in
+  dependency order, restarts them by policy and logs every state change. See
+  [docs/SERVICES.md](docs/SERVICES.md).
 - System calls use `int 0x80` and reuse the call-list numbers:
 
 | No. | Syscall | Arguments |

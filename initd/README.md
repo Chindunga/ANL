@@ -13,6 +13,7 @@ host runner (`hostinit`) for developing and testing on Linux.
 | `kernel` | Draft kernel ABI (`Kernel` trait) + `KernelPlatform` adapter + `step()` main loop |
 | `supervisor` | Event-driven state machine; no threads, no clock of its own |
 | `platform` | The only OS seam: `spawn`, `kill`, `now_ms` + `Event` inputs |
+| `aurora` | AuroraOS adapter: unit checks, text message protocol, `Platform` over ABI 1.4, the `Init` loop and state-change log |
 
 ## Design rules
 - Tiny core: init supervises and wires; logging, networking, login, timers are ordinary services.
@@ -42,7 +43,13 @@ host runner (`hostinit`) for developing and testing on Linux.
 - `mem:`, `irq:`, `io:` caps go to the kernel in `ProcessSpec.caps`; `ipc:` caps stay init policy.
 - `wait` sleeps until a message or the next restart/readiness deadline (`Supervisor::next_wakeup`).
 
+## On AuroraOS
+`aurora` runs the supervisor on AuroraOS kernel ABI 1.4 (spawn by program name,
+`wait`, `kill`, pid-stamped text messages) without the draft `Kernel` trait.
+See [docs/SERVICES.md](../docs/SERVICES.md) for the mapping, the message
+protocol, the demo units in `userland/units/`, and the QEMU test.
+
 ## Not built yet
-1. Implement `Kernel` for the real kernel (and decide how init gets its initial handles and the boot-time unit files, e.g. from a ramdisk).
+1. Implement `Kernel` for a channel-based kernel (and decide how init gets its initial handles and the boot-time unit files, e.g. from a ramdisk).
 2. Per-user manager (`scope = "user"`) instance.
 3. Shutdown/reboot ordering (reverse graph) and the logging service hookup.

@@ -1,0 +1,9 @@
+# Faults on every start: restarted twice, then failed.
+[service]
+name = "flaky"
+exec = "crash"
+
+[restart]
+max = 2
+backoff = "fixed"
+base_ms = 300

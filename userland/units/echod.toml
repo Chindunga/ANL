@@ -1,0 +1,14 @@
+# Started on demand when a client asks for the "echo" endpoint; counts as up
+# only once it tells init "ready".
+[service]
+name = "echod"
+exec = "echod"
+ready = "notify"
+ready_timeout_ms = 3000
+
+[deps]
+requires = ["setup"]
+
+[activation]
+on_demand = true
+endpoints = ["echo"]

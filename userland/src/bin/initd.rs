@@ -1,0 +1,69 @@
+//! initd - the unified init and service manager, as an ordinary ring-3 program.
+//!
+//! Loads the unit files built into it (userland/units), checks them against
+//! what the kernel can do, starts services in dependency order as its own
+//! children, restarts them by policy, introduces clients to the services
+//! whose endpoints they may use, and logs every state change to the console.
+//! The supervisor itself is the `initd` crate; this file is only the system
+//! calls it runs on (see initd/src/aurora.rs for the message protocol).
+#![no_std]
+#![no_main]
+extern crate alloc;
+
+use alloc::vec::Vec;
+use aurora_userland::*;
+use initcore::aurora::{Init, Sys};
+use initcore::platform::Pid;
+
+heap!(256 * 1024);
+entry!(main);
+
+/// Unit files built into the image, as there is no unit directory on disk yet.
+static UNITS: &[(&str, &str)] = &[
+    ("setup.toml", include_str!("../../units/setup.toml")),
+    ("echod.toml", include_str!("../../units/echod.toml")),
+    ("echoc.toml", include_str!("../../units/echoc.toml")),
+    ("nosy.toml", include_str!("../../units/nosy.toml")),
+    ("flaky.toml", include_str!("../../units/flaky.toml")),
+    ("waiter.toml", include_str!("../../units/waiter.toml")),
+];
+
+struct Aurora;
+
+impl Sys for Aurora {
+    fn spawn(&mut self, program: &str) -> Result<Pid, &'static str> { spawn(program).map(|p| p as Pid).map_err(|e| e.text()) }
+    fn kill(&mut self, pid: Pid) { let _ = kill(pid as u32); }
+    fn now_ms(&self) -> u64 { uptime_ms() }
+    fn send(&mut self, to: Pid, msg: &[u8]) -> bool { msg_send(to as u32, msg).is_ok() }
+    fn reap(&mut self) -> Option<(Pid, i64)> { try_wait(0).ok().map(|(p, c)| (p as Pid, c)) }
+    fn recv(&mut self, buf: &mut [u8], timeout_ms: u64) -> Option<(Pid, usize)> {
+        // The kernel puts the sender's pid in the first 4 bytes.
+        let mut raw = [0u8; 4 + sysabi::MSG_MAX];
+        let (from, n) = msg_recv_wait(&mut raw, timeout_ms).ok()?;
+        let n = n.min(buf.len());
+        buf[..n].copy_from_slice(&raw[4..4 + n]);
+        Some((from as Pid, n))
+    }
+    fn log(&mut self, line: &str) { say_all(line.as_bytes()); say("\n"); }
+}
+
+fn main() -> i32 {
+    heap_init();
+    let mut units = Vec::new();
+    for (file, src) in UNITS {
+        match initcore::unit::parse(src) {
+            Ok(u) => units.push(u),
+            Err(e) => { Line::new().s("initd: ").s(file).say(); say_all(alloc::format!("initd:   {}\n", e).as_bytes()); return 2; }
+        }
+    }
+    let mut init = match Init::new(units, Aurora) {
+        Ok(i) => i,
+        Err(problems) => {
+            for p in problems { say_all(alloc::format!("initd: {}\n", p).as_bytes()); }
+            return 2;
+        }
+    };
+    Line::new().s("initd[").u(pid()).s("]: supervising as pid ").u(pid()).say();
+    init.boot();
+    loop { init.step(); }
+}
