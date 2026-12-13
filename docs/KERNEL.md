@@ -360,3 +360,36 @@ Program `aiotest` (QEMU `process` test) covers:
 Limits:
 - No QEMU test has filled a pass, so the deferral path has run only in the host tests of its ordering.
 - Requests are still served one at a time by one kernel task. The disk drivers poll for completion, so the device itself does not overlap requests.
+
+### File locks and change watches
+
+These are requests to the system service, sent with `call` or `call_async` like every file request: the request id (`CALL_FLOCK` 0xF0, `CALL_WATCH` 0xF1, `CALL_UNWATCH` 0xF2), then each argument after a zero byte. The status line is `ok`, or an error line that starts with the errno number. Userland wraps them as `flock`, `fs_watch` and `fs_unwatch`. Both need read access to the path; apps need what reading it needs, so a program reaches only its own data folders unless it holds file permissions.
+
+**Locks (`kernel/src/fslock.rs`):**
+- **Modes:** whole-file locks by absolute path, shared (`sh`) or exclusive (`ex`), held by a process until it unlocks (`un`) or ends. A process holds one lock per file and may convert it.
+- **Waiting:** a timeout of `0` tries once (`Again` when busy); a positive one waits up to that many ms; `-1` waits as long as it takes. A waiting lock is a call that has not been answered, so the caller blocks in `call` (or gets its answer later with `call_async`). Waiters are granted in arrival order per file, so a waiting writer is not passed by later readers.
+- **Mandatory for writes:** while one process holds an exclusive lock, the file service refuses to change, remove, move, share or tag the file for every other process, the user's shell included ("locked by process N").
+- **Limits:** 32 locks per process, 256 in all.
+
+**Watches:**
+- **Setup:** `CALL_WATCH` path, handle, flags watches a file, a folder's entries, or with `r` everything below it. Notices are written through channel end `handle` (so they reach its other end).
+- **Notices:** `FSW_CREATE`, `MODIFY`, `REMOVE`, `MOVED_FROM`, `MOVED_TO` and `ATTRIB` (sphere, owner, access list, attributes, touch). Each is the kind (u8), three zero bytes, a cookie (u32, the same on both halves of a move), then the absolute path.
+- **Visibility:** a watcher is sent only changes to nodes it may read, reached through folders it may walk. A removal is checked against the node as it was.
+- **Overflow:** when the channel is full, notices are dropped and one `FSW_OVERFLOW` is sent once there is room. The same happens if more than 4,096 changes pile up between two passes.
+- **Ending:** `CALL_UNWATCH` handle [path] ends a watch. A closed channel or an ended process ends it too.
+- **Limits:** 16 watches per process, 256 in all.
+- **Source:** AuraFS keeps a log of committed edits while any watch exists; a failed edit logs nothing.
+
+Program `locktest` (QEMU `process` test) covers:
+- the five notice kinds and their paths, and the move cookie;
+- nothing sent below a non-recursive watch, nor after the watch ends;
+- `NoEnt`, `BadF` and `Acces`;
+- a second process refused at once, its write refused, its waiting lock granted after the unlock;
+- a timed lock giving up after its timeout;
+- shared locks together, and an exclusive lock elsewhere refusing ours;
+- locks released when a process ends.
+
+Limits:
+- Only the AuraFS system volume is watched; disks under `/media` are not.
+- Locks are whole-file; there are no byte ranges.
+- Changes are sent once per pass of the kernel task, not as they happen.

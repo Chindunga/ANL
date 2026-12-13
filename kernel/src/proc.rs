@@ -2206,6 +2206,7 @@ pub fn deliver_line(pid: u32, line: &str) -> bool {
 /// A request a user task made with `call`, copied out of its address space.
 /// A request to the system service. `token` is 0 for `call` (answered into the caller's buffer) and identifies a
 /// `call_async` otherwise (answered on its channel; `pid` is then the process).
+#[derive(Clone)]
 pub struct CallReq { pub pid: u32, pub uid: u32, pub data: Vec<u8>, pub token: u64 }
 
 /// Collects the waiting `call` and `call_async` requests (each is taken once), best rank first (the IO scheduler,
@@ -2262,6 +2263,24 @@ pub fn answer_call(req: &CallReq, data: &[u8]) {
     msg.extend_from_slice(&(data.len() as u32).to_le_bytes());
     msg.extend_from_slice(&data[..n]);
     if !deliver_async(&tgt, &msg) { without_interrupts(|| AIO_RETRY.lock().push((tgt, msg))); }
+}
+
+/// The handle group of a live process.
+pub fn group_of(pid: u32) -> Option<u32> {
+    without_interrupts(|| { let mut s = SCHED.lock(); find(&mut s, pid).filter(|t| t.state != State::Dead).map(|t| t.group) })
+}
+
+/// Writes a kernel notice through channel end `handle` of handle group `group` (so it reaches the other end) and
+/// wakes its reader. Ok(false) if the channel is full for now.
+pub fn notify(group: u32, handle: u32, msg: &[u8]) -> Result<bool, Errno> {
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        match crate::chan::write(group, handle, msg, &[]) {
+            Ok((c, _)) => { wake_chan(&mut s, c); Ok(true) }
+            Err(Errno::Again) => Ok(false),
+            Err(e) => Err(e),
+        }
+    })
 }
 
 /// Writes an asynchronous answer through the caller's channel end. False if the channel is full for now (try

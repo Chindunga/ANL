@@ -1,0 +1,228 @@
+//! File locks and change watches (ABI 1.7), the parts that need no hardware:
+//! the lock table with its fair queue of waiters, and which watch sees which
+//! change. The kernel's system service owns one `Locks` and one `Watches`;
+//! requests arrive as `call`s, so a waiting lock is a call not answered yet.
+//!
+//! Locks are whole-file, by absolute path, held by a process: shared (many
+//! readers) or exclusive (one). A process may hold one lock per path and may
+//! convert it. Waiters are granted strictly in arrival order per path, so a
+//! waiting exclusive lock is not starved by later shared ones. An exclusive
+//! lock is also mandatory for writes through the file service: other
+//! processes cannot change, remove or move the file while it is held.
+//! A process's locks go when it ends.
+
+extern crate alloc;
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// Most locks held at once, system-wide, and per process.
+pub const LOCKS_MAX: usize = 256;
+pub const LOCKS_PER_PROCESS: usize = 32;
+/// Most watches at once, system-wide, and per process.
+pub const WATCHES_MAX: usize = 256;
+pub const WATCHES_PER_PROCESS: usize = 16;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Held { path: String, pid: u32, exclusive: bool }
+
+/// A lock request that has to wait, with what the caller needs answered.
+pub struct Waiter<T> { pub req: T, pub path: String, pub pid: u32, pub exclusive: bool, pub deadline: u64 }
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refused { Busy(u32), Limit }
+
+pub struct Locks<T> { held: Vec<Held>, waiting: VecDeque<Waiter<T>> }
+
+impl<T> Default for Locks<T> { fn default() -> Self { Self { held: Vec::new(), waiting: VecDeque::new() } } }
+
+impl<T> Locks<T> {
+    /// The process holding a lock that keeps `pid` from taking this one.
+    fn conflict(&self, path: &str, pid: u32, exclusive: bool) -> Option<u32> {
+        self.held.iter().find(|h| h.path == path && h.pid != pid && (exclusive || h.exclusive)).map(|h| h.pid)
+    }
+
+    fn take(&mut self, path: &str, pid: u32, exclusive: bool) -> Result<(), Refused> {
+        if let Some(h) = self.held.iter_mut().find(|h| h.path == path && h.pid == pid) { h.exclusive = exclusive; return Ok(()); }
+        if self.held.len() >= LOCKS_MAX || self.held.iter().filter(|h| h.pid == pid).count() >= LOCKS_PER_PROCESS { return Err(Refused::Limit); }
+        self.held.push(Held { path: String::from(path), pid, exclusive });
+        Ok(())
+    }
+
+    /// Takes or converts a lock now, if nothing held or queued earlier is in the way.
+    pub fn try_lock(&mut self, path: &str, pid: u32, exclusive: bool) -> Result<(), Refused> {
+        if let Some(other) = self.conflict(path, pid, exclusive) { return Err(Refused::Busy(other)); }
+        if let Some(w) = self.waiting.iter().find(|w| w.path == path && w.pid != pid && (exclusive || w.exclusive)) { return Err(Refused::Busy(w.pid)); }
+        self.take(path, pid, exclusive)
+    }
+
+    pub fn wait(&mut self, w: Waiter<T>) { self.waiting.push_back(w); }
+
+    pub fn unlock(&mut self, path: &str, pid: u32) -> bool {
+        let n = self.held.len();
+        self.held.retain(|h| !(h.path == path && h.pid == pid));
+        n != self.held.len()
+    }
+
+    /// Drops everything `pid` holds or waits for (it ended). Returns its waiting requests.
+    pub fn release(&mut self, pid: u32) -> Vec<T> {
+        self.held.retain(|h| h.pid != pid);
+        let (gone, keep): (Vec<_>, Vec<_>) = core::mem::take(&mut self.waiting).into_iter().partition(|w| w.pid == pid);
+        self.waiting = keep.into();
+        gone.into_iter().map(|w| w.req).collect()
+    }
+
+    /// The pids that hold or wait for locks, to check which have ended.
+    pub fn pids(&self) -> Vec<u32> {
+        let mut v: Vec<u32> = self.held.iter().map(|h| h.pid).chain(self.waiting.iter().map(|w| w.pid)).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// Grants waiters in arrival order (a waiter is passed over only while
+    /// an earlier one on the same path is still waiting and would conflict),
+    /// and gives up on those past their deadline. Returns (granted, timed out).
+    pub fn service(&mut self, now: u64) -> (Vec<T>, Vec<(T, Refused)>) {
+        let mut granted = Vec::new();
+        let mut expired = Vec::new();
+        let mut still: VecDeque<Waiter<T>> = VecDeque::new();
+        for w in core::mem::take(&mut self.waiting) {
+            let queued_before = still.iter().any(|e: &Waiter<T>| e.path == w.path && e.pid != w.pid && (w.exclusive || e.exclusive));
+            let blocker = self.conflict(&w.path, w.pid, w.exclusive);
+            if !queued_before && blocker.is_none() {
+                match self.take(&w.path, w.pid, w.exclusive) {
+                    Ok(()) => granted.push(w.req),
+                    Err(e) => expired.push((w.req, e)),
+                }
+            } else if now >= w.deadline {
+                expired.push((w.req, Refused::Busy(blocker.unwrap_or(0))));
+            } else {
+                still.push_back(w);
+            }
+        }
+        self.waiting = still;
+        (granted, expired)
+    }
+
+    /// Another process's exclusive lock on `path`, which refuses writes by `pid`.
+    pub fn write_blocked(&self, path: &str, pid: u32) -> Option<u32> {
+        self.held.iter().find(|h| h.exclusive && h.pid != pid && h.path == path).map(|h| h.pid)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn held(&self) -> usize { self.held.len() }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn waiting(&self) -> usize { self.waiting.len() }
+}
+
+/// Does a watch on `dir` (its direct entries, or with `recursive` everything
+/// below) see a change to `path`? A watch also sees changes to `dir` itself.
+pub fn matches(dir: &str, recursive: bool, path: &str) -> bool {
+    if path == dir { return true; }
+    let rest = if dir == "/" { path.strip_prefix('/') } else { path.strip_prefix(dir).and_then(|r| r.strip_prefix('/')) };
+    match rest { Some(r) if !r.is_empty() => recursive || !r.contains('/'), _ => false }
+}
+
+/// A change notice: kind (u8), three zero bytes, cookie (u32 LE, pairs the
+/// two halves of a move), then the absolute path.
+pub fn event(kind: u8, cookie: u32, path: &str) -> Vec<u8> {
+    let mut v = Vec::with_capacity(8 + path.len());
+    v.extend_from_slice(&[kind, 0, 0, 0]);
+    v.extend_from_slice(&cookie.to_le_bytes());
+    v.extend_from_slice(path.as_bytes());
+    v
+}
+
+/// One registered watch.
+#[derive(Clone, Debug)]
+pub struct Watch { pub pid: u32, pub group: u32, pub handle: u32, pub uid: u32, pub admin: bool, pub path: String, pub recursive: bool, pub overflow: bool }
+
+#[derive(Default)]
+pub struct Watches { pub list: Vec<Watch> }
+
+impl Watches {
+    pub fn add(&mut self, w: Watch) -> Result<(), Refused> {
+        if let Some(e) = self.list.iter_mut().find(|e| e.pid == w.pid && e.handle == w.handle && e.path == w.path) { *e = w; return Ok(()); }
+        if self.list.len() >= WATCHES_MAX || self.list.iter().filter(|e| e.pid == w.pid).count() >= WATCHES_PER_PROCESS { return Err(Refused::Limit); }
+        self.list.push(w);
+        Ok(())
+    }
+    /// Removes `pid`'s watches through `handle` (on `path`, or all of them).
+    pub fn remove(&mut self, pid: u32, handle: u32, path: Option<&str>) -> usize {
+        let n = self.list.len();
+        self.list.retain(|w| !(w.pid == pid && w.handle == handle && path.is_none_or(|p| w.path == p)));
+        n - self.list.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate std;
+
+    #[test]
+    fn shared_and_exclusive_locks_queue_fairly() {
+        let mut l: Locks<u32> = Locks::default();
+        l.try_lock("/f", 1, false).unwrap();
+        l.try_lock("/f", 2, false).unwrap();
+        assert_eq!(l.try_lock("/f", 3, true), Err(Refused::Busy(1)));
+        l.wait(Waiter { req: 30, path: "/f".into(), pid: 3, exclusive: true, deadline: 100 });
+        // A later reader does not jump the queued writer.
+        assert_eq!(l.try_lock("/f", 4, false), Err(Refused::Busy(3)));
+        l.wait(Waiter { req: 40, path: "/f".into(), pid: 4, exclusive: false, deadline: 100 });
+        assert_eq!(l.service(10), (vec![], vec![]));
+        assert_eq!(l.write_blocked("/f", 9), None, "shared locks do not stop writers");
+        assert!(l.unlock("/f", 1) && l.unlock("/f", 2) && !l.unlock("/f", 2));
+        assert_eq!(l.service(11).0, vec![30]);
+        assert_eq!(l.write_blocked("/f", 9), Some(3));
+        assert_eq!(l.write_blocked("/f", 3), None, "the holder writes");
+        assert_eq!(l.service(12).0, vec![]);
+        l.unlock("/f", 3);
+        assert_eq!(l.service(13).0, vec![40]);
+        // Conversion, then a deadline passes.
+        l.try_lock("/f", 4, true).unwrap();
+        l.wait(Waiter { req: 50, path: "/f".into(), pid: 5, exclusive: false, deadline: 20 });
+        let (g, t) = l.service(20);
+        assert!(g.is_empty() && t == vec![(50, Refused::Busy(4))]);
+        // Other paths are independent; an ended process lets go of everything.
+        l.try_lock("/g", 5, true).unwrap();
+        l.wait(Waiter { req: 60, path: "/f".into(), pid: 6, exclusive: true, deadline: 99 });
+        l.wait(Waiter { req: 61, path: "/g".into(), pid: 4, exclusive: false, deadline: 99 });
+        assert_eq!(l.release(4), vec![61]);
+        assert_eq!(l.service(21).0, vec![60]);
+        assert_eq!(l.pids(), vec![5, 6]);
+    }
+
+    #[test]
+    fn limits() {
+        let mut l: Locks<()> = Locks::default();
+        for i in 0..LOCKS_PER_PROCESS { l.try_lock(&std::format!("/f{}", i), 1, true).unwrap(); }
+        assert_eq!(l.try_lock("/x", 1, true), Err(Refused::Limit));
+        l.try_lock("/f0", 1, false).unwrap();
+        assert_eq!(l.held(), LOCKS_PER_PROCESS);
+        let mut w = Watches::default();
+        let make = |pid, h| Watch { pid, group: pid, handle: h, uid: 1, admin: false, path: "/a".into(), recursive: false, overflow: false };
+        for h in 0..WATCHES_PER_PROCESS as u32 { w.add(make(1, h)).unwrap(); }
+        assert_eq!(w.add(make(1, 99)), Err(Refused::Limit));
+        w.add(make(1, 0)).unwrap();
+        assert_eq!(w.remove(1, 0, None), 1);
+        assert_eq!(w.remove(1, 0, None), 0);
+    }
+
+    #[test]
+    fn watch_scope() {
+        assert!(matches("/home/a", false, "/home/a"));
+        assert!(matches("/home/a", false, "/home/a/x"));
+        assert!(!matches("/home/a", false, "/home/a/x/y"));
+        assert!(matches("/home/a", true, "/home/a/x/y"));
+        assert!(!matches("/home/a", true, "/home/ab"));
+        assert!(!matches("/home/a", true, "/home"));
+        assert!(matches("/", false, "/tmp"));
+        assert!(!matches("/", false, "/tmp/x"));
+        assert!(matches("/", true, "/tmp/x"));
+        let e = event(5, 7, "/a/b");
+        assert_eq!(&e[..8], &[5, 0, 0, 0, 7, 0, 0, 0]);
+        assert_eq!(&e[8..], b"/a/b");
+    }
+}

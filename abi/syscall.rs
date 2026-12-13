@@ -167,6 +167,32 @@ pub const AIO_REPLY_MAX: usize = CHAN_MSG_MAX - 8;
 /// The `getid` selector for the address of the clock page (0 if the process has none).
 pub const ID_TIME_PAGE: u64 = 10;
 
+/// File locks and change watches (ABI 1.7) are requests to the system service, sent with `call` (or
+/// `call_async`) like every file request: the request id, then each argument after a zero byte. The answer's
+/// first line after the header is `ok`, or an error line holding the errno number and a reason.
+///
+/// `CALL_FLOCK` path, mode, timeout: mode `sh` (shared), `ex` (exclusive) or `un` (unlock); timeout in ms,
+/// `0` to try once, `-1` to wait as long as it takes. Whole-file locks held by the process until it unlocks or
+/// ends; it may convert its own lock. Waiters are served in arrival order. An exclusive lock also refuses
+/// writes, removal and moves of the file by other processes through the file service. Needs read access to the
+/// file. Errors: `Again` (held elsewhere, or the timeout passed), `NoEnt`, `Acces`, `Inval`.
+pub const CALL_FLOCK: u8 = 0xF0;
+/// `CALL_WATCH` path, handle, flags: the kernel writes a notice through channel end `handle` (so it reaches
+/// the other end) for each change to `path` and, for a folder, its entries (`r` in flags: everything below).
+/// Notices are `FSW_*` kind (u8), three zero bytes, a cookie (u32, pairs the two halves of a move), then the
+/// absolute path. Only changes to nodes the watcher may read are sent. When the channel is full notices are
+/// dropped, and `FSW_OVERFLOW` is sent once there is room. Up to 16 watches per process. AuraFS root volume only.
+pub const CALL_WATCH: u8 = 0xF1;
+/// `CALL_UNWATCH` handle, [path]: ends the watches through `handle` (on `path`, or all of them).
+pub const CALL_UNWATCH: u8 = 0xF2;
+pub const FSW_CREATE: u8 = 1;
+pub const FSW_MODIFY: u8 = 2;
+pub const FSW_REMOVE: u8 = 3;
+pub const FSW_MOVED_FROM: u8 = 4;
+pub const FSW_MOVED_TO: u8 = 5;
+pub const FSW_ATTRIB: u8 = 6;
+pub const FSW_OVERFLOW: u8 = 0x80;
+
 /// The clock page (ABI 1.7): one read-only page the kernel maps into every process and updates on each timer
 /// tick, so reading the clock needs no system call. Read it as a sequence lock: read `SEQ`, the fields, then
 /// `SEQ` again; use the fields only if both reads are equal and even.

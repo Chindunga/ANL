@@ -42,7 +42,7 @@ Legend: [x] present, [~] partial, [ ] missing.
 - [x] AuraFS with journal, compression, snapshots and reflinks (opt-in v4), FAT32 and others readable
 - [x] Block cache and read-ahead tuned for load, asynchronous IO, IO scheduler (LRU block cache sized from free memory, write-through, adaptive read-ahead, multi-block AHCI and IDE reads; `call_async` with answers on a channel; requests ranked by class, nice and age within a time budget per pass). Open: NVMe multi-block reads, interrupt-driven disk completion so the device overlaps requests. Tested in QEMU
 - [x] Per-file ACLs and extended attributes beyond private and public, quotas per user (access lists of up to 32 named readers and writers on top of the sphere, extended attributes in a per-node block, per-user block quotas; shell `allow`, `tag`, `quota`). Open: grantees read a shared encrypted file only while its owner is signed in (no per-grantee key wrapping), groups as ACL subjects, v4 volumes. Tested in QEMU
-- [ ] File locking, change notification (inotify, FSEvents)
+- [x] File locking, change notification (inotify, FSEvents) (whole-file shared and exclusive locks with fair waiting and timeouts, exclusive locks mandatory for writes through the file service; watches on a file, folder or tree with create, modify, remove, move and attribute notices on a channel, filtered by read access). Open: byte-range locks, watches on `/media` volumes. Tested in QEMU
 - [ ] Full-disk encryption of live volumes, key rotation, secure erase
 - [ ] fsck for every format, TRIM, SMART health reporting, hot-swap handling beyond USB
 - [ ] Time machine style backup service

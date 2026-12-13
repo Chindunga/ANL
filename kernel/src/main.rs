@@ -19,6 +19,7 @@ mod shm;
 mod chan;
 mod entropy;
 mod iosched;
+mod fslock;
 mod swap;
 mod keyboard;
 mod mouse;
@@ -38,6 +39,7 @@ use alloc::vec::Vec;
 use aurafs::{AuraFs, BlockDevice, Cred};
 use aurora_gfx::{Desktop, Event, Fonts, Redraw};
 use aush::{Host, MemInfo, Session};
+use proc::sysabi;
 use aurora_gfx::provider::{Effect, Found, Item, Provider, Run};
 use alloc::collections::VecDeque;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -137,7 +139,7 @@ macro_rules! svclog {
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 54] = [
+static PROGRAMS: [(&str, &[u8]); 55] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -175,6 +177,7 @@ static PROGRAMS: [(&str, &[u8]); 54] = [
     ("randtest", include_bytes!("../../target/signed/randtest")),
     ("iotest", include_bytes!("../../target/signed/iotest")),
     ("aiotest", include_bytes!("../../target/signed/aiotest")),
+    ("locktest", include_bytes!("../../target/signed/locktest")),
     ("threadmem", include_bytes!("../../target/signed/threadmem")),
     ("blockhog", include_bytes!("../../target/signed/blockhog")),
     ("blocktest", include_bytes!("../../target/signed/blocktest")),
@@ -465,7 +468,9 @@ struct Console { s: Sess, queue: VecDeque<String>, shell: u32, fresh_cwd: bool, 
     /// App calls held while the person at the screen decides (the app waits in its call).
     pending: VecDeque<Pending>,
     /// Per-process answers: allowed until the process ends, and refused.
-    once: Vec<(u32, u16)>, refused: Vec<(u32, u16)> }
+    once: Vec<(u32, u16)>, refused: Vec<(u32, u16)>,
+    /// File locks (a waiting lock is a call not answered yet) and change watches.
+    locks: fslock::Locks<proc::CallReq>, watches: fslock::Watches }
 
 struct Pending { req: proc::CallReq, perm: apppkg::Perms, app: String, at: u64 }
 const PROMPT_TIMEOUT_MS: u64 = 120_000;
@@ -730,7 +735,12 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         let home = con.s.me.home.clone();
         let caller = apppkg::Caller { app: &app, home: &home, declared: apppkg::Perms(declared), effective, blocked };
         let resolve = |p: &str| con.s.abs(p);
-        let verdict = apppkg::check(&caller, id, &args, &resolve);
+        // Locks and watches need what reading the file needs; ending a watch needs nothing.
+        let verdict = match id {
+            sysabi::CALL_UNWATCH => apppkg::Verdict::Allow,
+            sysabi::CALL_FLOCK | sysabi::CALL_WATCH => apppkg::check(&caller, aush::calls::READ, &args[..args.len().min(1)], &resolve),
+            _ => apppkg::check(&caller, id, &args, &resolve),
+        };
         if verdict == apppkg::Verdict::Allow && !app.is_empty() {
             // A program's own data folders are made on first use, as the user (the folders above them included).
             let paths: Vec<String> = args.iter().map(|a| con.s.abs(a)).collect();
@@ -763,7 +773,33 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         };
         if deny.is_some() { APP_DENIALS.fetch_add(1, Ordering::Relaxed); }
     }
-    let r = if let Some(m) = deny { Run { lines: alloc::vec![format!("{}call: {}", aurora_gfx::provider::style::ERR, m)], ..Run::default() } }
+    // Another process's exclusive lock refuses changes to the file through the file service.
+    if deny.is_none() {
+        use aush::calls as k;
+        let targets: &[&str] = match id {
+            k::PUT | k::ADD | k::DROP | k::NEW | k::SHARE | k::SEAL | k::TAG | k::ALLOW => &args[..args.len().min(1)],
+            k::MOVE => &args[..args.len().min(2)],
+            k::DUP => args.get(1..2).unwrap_or(&[]),
+            _ => &[],
+        };
+        for a in targets {
+            let p = con.s.abs(a);
+            if let Some(holder) = con.locks.write_blocked(&p, req.pid) { deny = Some(format!("{} is locked by process {}", p, holder)); }
+        }
+    }
+    let file_call = matches!(id, sysabi::CALL_FLOCK | sysabi::CALL_WATCH | sysabi::CALL_UNWATCH);
+    let r = if let Some(m) = deny {
+            // Lock and watch answers start with the errno number.
+            let code = if file_call { format!("{} ", proc::sysabi::Errno::Acces as i32) } else { String::new() };
+            Run { lines: alloc::vec![format!("{}{}call: {}", aurora_gfx::provider::style::ERR, code, m)], ..Run::default() }
+        }
+        else if matches!(id, sysabi::CALL_FLOCK | sysabi::CALL_WATCH | sysabi::CALL_UNWATCH) {
+            match file_service(con, &req, id, &args) {
+                Some(line) => Run { lines: alloc::vec![line], ..Run::default() },
+                // A lock that has to wait: the caller stays in its call until it is granted or times out.
+                None => { con.s.me = saved.0; con.s.cwd = saved.1; return Vec::new(); }
+            }
+        }
         else if id == 0xFF { Run::default() } else { con.s.call(id, &args) };
     let mut body = format!("{}\n{}\n{}\n{}\0", con.s.cwd, con.s.me.name, con.s.me.home, if con.s.me.admin { 1 } else { 0 });
     for l in &r.lines { body.push_str(l); body.push('\n'); }
@@ -773,6 +809,111 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
     }
     proc::answer_call(&req, body.as_bytes());
     if is_shell { r.effects } else { con.s.me = saved.0; con.s.cwd = saved.1; Vec::new() }
+}
+
+/// File locks and watches for `serve`: the answer line, or None when the lock request waits.
+fn file_service(con: &mut Console, req: &proc::CallReq, id: u8, args: &[&str]) -> Option<String> {
+    use proc::sysabi::Errno;
+    let fail = |e: Errno, why: &str| Some(format!("{}{} {}", aurora_gfx::provider::style::ERR, e as i32, why));
+    let ok = Some(String::from("ok"));
+    let cred = con.s.cred();
+    let fs_fail = |e: aurafs::FsError| match e {
+        aurafs::FsError::NotFound => fail(Errno::NoEnt, "no such file or folder"),
+        aurafs::FsError::Denied => fail(Errno::Acces, "access denied"),
+        e => fail(Errno::Inval, e.as_str()),
+    };
+    match id {
+        sysabi::CALL_FLOCK => {
+            let (Some(path), Some(mode)) = (args.first(), args.get(1)) else { return fail(Errno::Inval, "usage: path sh|ex|un timeout") };
+            let path = con.s.abs(path);
+            if *mode == "un" { return if con.locks.unlock(&path, req.pid) { ok } else { fail(Errno::Inval, "not locked by this process") }; }
+            let exclusive = match *mode { "ex" => true, "sh" => false, _ => return fail(Errno::Inval, "mode is sh, ex or un") };
+            if let Err(e) = con.s.fs.stat(&cred, &path) { return fs_fail(e); }
+            // A process that ended let go of its locks, even before the next housekeeping pass.
+            for pid in con.locks.pids() { if !proc::alive(pid) { con.locks.release(pid); } }
+            let Some(timeout) = args.get(2).map_or(Some(0), |t| t.parse::<i64>().ok()) else { return fail(Errno::Inval, "timeout is a number of ms") };
+            match con.locks.try_lock(&path, req.pid, exclusive) {
+                Ok(()) => ok,
+                Err(fslock::Refused::Limit) => fail(Errno::Again, "too many locks"),
+                Err(fslock::Refused::Busy(p)) if timeout == 0 => fail(Errno::Again, &format!("held by process {}", p)),
+                Err(fslock::Refused::Busy(_)) => {
+                    let now = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
+                    let deadline = if timeout < 0 { u64::MAX } else { now.saturating_add(timeout as u64) };
+                    con.locks.wait(fslock::Waiter { req: req.clone(), path, pid: req.pid, exclusive, deadline });
+                    None
+                }
+            }
+        }
+        sysabi::CALL_WATCH => {
+            let (Some(path), Some(h)) = (args.first(), args.get(1).and_then(|h| h.parse::<u32>().ok())) else { return fail(Errno::Inval, "usage: path handle [r]") };
+            let path = con.s.abs(path);
+            if con.s.fs.mount_of(&path).is_some() || path == "/media" { return fail(Errno::Inval, "only the AuraFS system volume can be watched"); }
+            if let Err(e) = con.s.fs.stat(&cred, &path) { return fs_fail(e); }
+            let Some(group) = proc::group_of(req.pid) else { return fail(Errno::Srch, "no such process") };
+            if !chan::is_message(group, h) { return fail(Errno::BadF, "not a message channel end of this process"); }
+            let recursive = args.get(2).is_some_and(|f| f.contains('r'));
+            let first = con.watches.list.is_empty();
+            let w = fslock::Watch { pid: req.pid, group, handle: h, uid: cred.uid, admin: cred.admin, path, recursive, overflow: false };
+            if con.watches.add(w).is_err() { return fail(Errno::Again, "too many watches"); }
+            if first { con.s.fs.root.track_changes(true); }
+            ok
+        }
+        _ => {
+            let Some(h) = args.first().and_then(|h| h.parse::<u32>().ok()) else { return fail(Errno::Inval, "usage: handle [path]") };
+            let path = args.get(1).map(|p| con.s.abs(p));
+            let n = con.watches.remove(req.pid, h, path.as_deref());
+            if con.watches.list.is_empty() { con.s.fs.root.track_changes(false); }
+            if n == 0 { fail(Errno::NoEnt, "no such watch") } else { ok }
+        }
+    }
+}
+
+impl Console {
+    /// Answers a held file-service request with one line, after the usual header.
+    fn answer_later(&self, req: &proc::CallReq, line: &str) {
+        let Some(acc) = self.s.accounts.iter().find(|a| a.uid == req.uid) else { return };
+        let body = format!("{}\n{}\n{}\n{}\0{}\n", acc.home, acc.name, acc.home, if acc.admin { 1 } else { 0 }, line);
+        proc::answer_call(req, body.as_bytes());
+    }
+
+    /// Locks of processes that ended, waiting locks granted or timed out, and change notices.
+    fn files_housekeeping(&mut self, now_ms: u64) {
+        for pid in self.locks.pids() { if !proc::alive(pid) { self.locks.release(pid); } }
+        let (granted, expired) = self.locks.service(now_ms);
+        for r in granted { self.answer_later(&r, "ok"); }
+        for (r, e) in expired {
+            let why = match e { fslock::Refused::Busy(p) => format!("still held by process {} when the timeout passed", p), fslock::Refused::Limit => String::from("too many locks") };
+            self.answer_later(&r, &format!("{}{} {}", aurora_gfx::provider::style::ERR, proc::sysabi::Errno::Again as i32, why));
+        }
+        if self.watches.list.is_empty() { return; }
+        self.watches.list.retain(|w| proc::alive(w.pid));
+        let (changes, lost) = self.s.fs.root.take_changes();
+        if lost { for w in &mut self.watches.list { w.overflow = true; } }
+        let mut dead: Vec<(u32, u32)> = Vec::new();
+        for w in &mut self.watches.list {
+            if w.overflow {
+                match proc::notify(w.group, w.handle, &fslock::event(sysabi::FSW_OVERFLOW, 0, &w.path)) {
+                    Ok(true) => w.overflow = false,
+                    Ok(false) => continue,
+                    Err(_) => { dead.push((w.pid, w.handle)); continue; }
+                }
+            }
+            let cred = Cred { uid: w.uid, admin: w.admin };
+            for c in changes.iter().filter(|c| fslock::matches(&w.path, w.recursive, &c.path)) {
+                // Only nodes the watcher may read, reached through folders it may walk.
+                if !aurafs::AuraFs::<Disk>::can_read(&cred, &c.node) { continue; }
+                let parent = c.path.rsplit_once('/').map(|(p, _)| if p.is_empty() { "/" } else { p }).unwrap_or("/");
+                if c.path != w.path && self.s.fs.root.stat(&cred, parent).is_err() { continue; }
+                match proc::notify(w.group, w.handle, &fslock::event(c.kind as u8, c.cookie, &c.path)) {
+                    Ok(true) => {}
+                    Ok(false) => { w.overflow = true; break; }
+                    Err(_) => { dead.push((w.pid, w.handle)); break; }
+                }
+            }
+        }
+        for (pid, h) in dead { self.watches.remove(pid, h, None); }
+        if self.watches.list.is_empty() { self.s.fs.root.track_changes(false); }
+    }
 }
 
 pub fn cpu_vendor() -> String {
@@ -1588,7 +1729,8 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     let mut session = Console { s: session, queue: VecDeque::new(), shell: u32::MAX, fresh_cwd: false, player: None,
         resource: telemetry::Recorder::default(), ram_total, ram_fixed,
         shell_restarts: apppkg::Restarts::new(SHELL_RESTART_LIMIT, SHELL_RESTART_WINDOW_MS),
-        pending: VecDeque::new(), once: Vec::new(), refused: Vec::new() };
+        pending: VecDeque::new(), once: Vec::new(), refused: Vec::new(),
+        locks: fslock::Locks::default(), watches: fslock::Watches::default() };
     if cfg!(feature = "test-accounts") {
         match start_shell(&mut session) {
             Some(pid) => klog!("[ ok ] Aura Shell ready in user mode (/bin/aush pid {}, ring 3), session {}  -  type `calls` in Terminal", pid, user),
@@ -1798,6 +1940,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             if shell { let r = desktop.shell_effects(fx, &mut session); bump(r, &mut redraw); }
         }
         session.prompt_housekeeping(arch::idt::TICKS.load(Ordering::Relaxed) * 10);
+        session.files_housekeeping(arch::idt::TICKS.load(Ordering::Relaxed) * 10);
         let r = desktop.tick(arch::idt::TICKS.load(Ordering::Relaxed) * 10, &mut session);
         bump(r, &mut redraw);
         if let Some(pw) = power::due(&mut session.s) {

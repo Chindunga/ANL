@@ -1,0 +1,181 @@
+//! File locks and change watches (ABI 1.7): exclusive and shared locks, a writer refused while another process
+//! holds the file, a waiting lock granted when the holder lets go, a timeout, locks released when a process
+//! ends, and change notices for create, modify, move and remove in a watched folder. The other process is a
+//! second `locktest` (started with a channel end as its handle 0), so both may use the same data folder.
+#![no_std]
+#![no_main]
+use aurora_userland::*;
+use aurora_userland::sysabi::*;
+entry!(main);
+fn ok(what: &str, good: bool) { Line::new().s("locktest: ").s(what).s(if good { " ok" } else { " BAD" }).say(); }
+
+/// A file request; true if it was refused because of someone else's lock.
+fn request(id: u8, args: &[&[u8]]) -> bool {
+    let mut req = [0u8; 600];
+    let mut n = 0;
+    req[n] = id; n += 1;
+    for a in args { req[n] = 0; n += 1; req[n..n + a.len()].copy_from_slice(a); n += a.len(); }
+    let mut r = [0u8; 512];
+    let got = call(&req[..n], &mut r).min(r.len());
+    r[..got].windows(9).any(|w| w == b"locked by")
+}
+
+struct Path { b: [u8; 200], n: usize }
+impl Path {
+    fn push(&mut self, s: &[u8]) -> &mut Self { self.b[self.n..self.n + s.len()].copy_from_slice(s); self.n += s.len(); self }
+    fn s(&self) -> &str { core::str::from_utf8(&self.b[..self.n]).unwrap_or("") }
+    fn with(&self, s: &[u8]) -> Path { let mut p = Path { b: self.b, n: self.n }; p.push(s); p }
+}
+
+/// The next change notice: (kind, cookie, path length, path ends with `tail`).
+fn notice(h: u32, tail: &[u8]) -> Option<(u8, u32, bool)> {
+    chan_wait(&[h], 2000).ok()?;
+    let mut buf = [0u8; 300];
+    let (n, _) = chan_read(h, &mut buf, &mut []).ok()?;
+    if n < 8 { return None; }
+    Some((buf[0], u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]), buf[8..n].ends_with(tail)))
+}
+
+/// Starts `lockkid` with mode `m` on `file`; returns (pid, our end of its channel).
+fn kid(m: u8, file: &str) -> Option<(u32, u32)> {
+    let (a, b) = chan_create().ok()?;
+    let pid = spawn_with_handle("locktest", b).ok()?;
+    let mut msg = [0u8; 220];
+    msg[0] = m;
+    msg[1..1 + file.len()].copy_from_slice(file.as_bytes());
+    chan_write(a, &msg[..1 + file.len()], &[]).ok()?;
+    Some((pid, a))
+}
+/// The kid's report: up to 4 numbers.
+fn report(h: u32) -> [u64; 4] {
+    let mut out = [u64::MAX; 4];
+    if chan_wait(&[h], 10_000).is_err() { return out; }
+    let mut buf = [0u8; 64];
+    let Ok((n, _)) = chan_read(h, &mut buf, &mut []) else { return out };
+    for (i, c) in buf[..n].chunks(8).take(4).enumerate() { if c.len() == 8 { out[i] = u64::from_le_bytes(c.try_into().unwrap()); } }
+    out
+}
+
+// ---- the second process: reads a mode byte and the file path from handle 0, runs one scenario and reports
+// up to four numbers (u64 LE) back through handle 0.
+fn send(v: &[u64]) {
+    let mut b = [0u8; 32];
+    for (i, x) in v.iter().enumerate() { b[i * 8..i * 8 + 8].copy_from_slice(&x.to_le_bytes()); }
+    let _ = chan_write(0, &b[..v.len() * 8], &[]);
+}
+fn kid_main() -> i32 {
+    let mut m = [0u8; 220];
+    let Ok((n, _)) = chan_read(0, &mut m, &mut []) else { return 11 };
+    let path = core::str::from_utf8(&m[1..n]).unwrap_or("");
+    match m[0] {
+        b'a' => {
+            let busy = flock(path, "sh", Some(0)) == Err(Errno::Again);
+            let mut req = [0u8; 300];
+            let mut k = 0;
+            req[k] = 0x17; k += 1;
+            for a in [path.as_bytes(), b"from the kid"] { req[k] = 0; k += 1; req[k..k + a.len()].copy_from_slice(a); k += a.len(); }
+            let mut r = [0u8; 512];
+            let got = call(&req[..k], &mut r).min(r.len());
+            let refused = r[..got].windows(9).any(|w| w == b"locked by");
+            let t0 = uptime_ms();
+            let granted = flock(path, "sh", None).is_ok();
+            let at = uptime_ms();
+            send(&[busy as u64, refused as u64, if granted { at - t0 } else { u64::MAX }, at]);
+        }
+        b't' => {
+            let t0 = uptime_ms();
+            let r = flock(path, "sh", Some(200));
+            send(&[(r == Err(Errno::Again)) as u64, uptime_ms() - t0]);
+        }
+        b's' => send(&[flock(path, "sh", Some(0)).is_ok() as u64]),
+        b'x' => {
+            send(&[flock(path, "ex", Some(0)).is_ok() as u64]);
+            sleep(200);
+        }
+        _ => return 12,
+    }
+    0
+}
+
+fn main() -> i32 {
+    // Started by another locktest: handle 0 is our end of its channel (the first one has no handle 0).
+    if chan_wait(&[0], 3000) == Ok(0) { return kid_main(); }
+    let mut r = [0u8; 512];
+    let n = call(&[0x12], &mut r).min(r.len());
+    let head = core::str::from_utf8(&r[..n]).unwrap_or("");
+    let home = head.split('\n').nth(2).unwrap_or("/home");
+    let mut dir = Path { b: [0; 200], n: 0 };
+    dir.push(home.as_bytes());
+    for part in [&b"/Library"[..], b"/Application Support", b"/locktest"] { dir.push(part); let _ = request(0x15, &[&dir.b[..dir.n]]); }
+    let file = dir.with(b"/shared.txt");
+    let sub = dir.with(b"/sub");
+    let _ = request(0x15, &[sub.s().as_bytes()]);
+    let _ = request(0x16, &[file.s().as_bytes(), b"first"]);
+
+    // Watches.
+    let Ok((wa, wb)) = chan_create() else { return 1 };
+    ok("a watch on the folder", fs_watch(dir.s(), wa, false).is_ok());
+    ok("a missing path is NoEnt", fs_watch(dir.with(b"/nothing").s(), wa, false) == Err(Errno::NoEnt));
+    ok("an unknown handle is BadF", fs_watch(dir.s(), 4321, false) == Err(Errno::BadF));
+    ok("another user's home is Acces", fs_watch("/home/bob", wa, false) == Err(Errno::Acces));
+    let new = dir.with(b"/new.txt");
+    let moved = dir.with(b"/moved.txt");
+    let _ = request(0x16, &[new.s().as_bytes(), b"hello"]);
+    let _ = request(0x17, &[new.s().as_bytes(), b"more"]);
+    let _ = request(0x19, &[new.s().as_bytes(), moved.s().as_bytes()]);
+    let _ = request(0x18, &[moved.s().as_bytes()]);
+    let c = notice(wb, b"/new.txt");
+    ok("create is noticed", c.is_some_and(|e| e.0 == FSW_CREATE && e.2));
+    let m = notice(wb, b"/new.txt");
+    ok("append is noticed as modify", m.is_some_and(|e| e.0 == FSW_MODIFY && e.2));
+    let f = notice(wb, b"/new.txt");
+    let t = notice(wb, b"/moved.txt");
+    ok("a move is two notices with one cookie", matches!((f, t), (Some((FSW_MOVED_FROM, x, true)), Some((FSW_MOVED_TO, y, true))) if x == y && x != 0));
+    let d = notice(wb, b"/moved.txt");
+    ok("remove is noticed", d.is_some_and(|e| e.0 == FSW_REMOVE && e.2));
+    let outside = sub.with(b"/deeper.txt");
+    let _ = request(0x16, &[outside.s().as_bytes(), b"elsewhere"]);
+    let _ = request(0x18, &[outside.s().as_bytes()]);
+    ok("changes below its entries are not sent", chan_wait(&[wb], 300) == Err(Errno::Again));
+    ok("ending the watch", fs_unwatch(wa).is_ok() && fs_unwatch(wa) == Err(Errno::NoEnt));
+    let _ = request(0x16, &[new.s().as_bytes(), b"after"]);
+    ok("no notices after it ends", chan_wait(&[wb], 300) == Err(Errno::Again));
+    let _ = request(0x18, &[new.s().as_bytes()]);
+
+    // Locks.
+    let fp = file.s();
+    ok("an exclusive lock", flock(fp, "ex", Some(0)).is_ok());
+    ok("taking it again converts it", flock(fp, "ex", Some(0)).is_ok());
+    ok("a missing file is NoEnt", flock(dir.with(b"/nothing").s(), "ex", Some(0)) == Err(Errno::NoEnt));
+    ok("a bad mode is Inval", flock(fp, "xx", Some(0)) == Err(Errno::Inval));
+    let Some((k1, h1)) = kid(b'a', fp) else { return 2 };
+    sleep(400);
+    ok("the holder still writes", !request(0x17, &[fp.as_bytes(), b"by the holder"]));
+    let unlocked_at = uptime_ms();
+    ok("unlocking wakes the waiter", flock(fp, "un", None).is_ok());
+    let rep = report(h1);
+    ok("the other process could not lock at once", rep[0] == 1);
+    ok("its write was refused while the file was locked", rep[1] == 1);
+    Line::new().s("locktest: the waiter waited ").u(rep[2]).s(" ms").say();
+    ok("its waiting lock was granted after the unlock", rep[2] >= 100 && rep[2] < 5000 && rep[3] >= unlocked_at);
+    ok("the waiter ended", matches!(wait(k1), Ok((_, 0))));
+    ok("its shared lock went with it", flock(fp, "ex", Some(0)).is_ok());
+    let Some((k2, h2)) = kid(b't', fp) else { return 3 };
+    let rep = report(h2);
+    Line::new().s("locktest: the timed lock gave up after ").u(rep[1]).s(" ms").say();
+    ok("a timed lock gives up with Again", rep[0] == 1 && rep[1] >= 200 && rep[1] < 2000);
+    let _ = wait(k2);
+    ok("shared locks go together", flock(fp, "sh", Some(0)).is_ok());
+    let Some((k3, h3)) = kid(b's', fp) else { return 4 };
+    ok("another reader takes a shared lock", report(h3)[0] == 1);
+    let _ = wait(k3);
+    let _ = flock(fp, "un", None);
+    let Some((k4, h4)) = kid(b'x', fp) else { return 5 };
+    let _ = report(h4);
+    ok("an exclusive lock elsewhere refuses ours", flock(fp, "sh", Some(0)) == Err(Errno::Again));
+    let _ = wait(k4);
+    ok("a process's locks go when it ends", flock(fp, "sh", Some(2000)).is_ok());
+    let _ = flock(fp, "un", None);
+    say("locktest: done\n");
+    0
+}

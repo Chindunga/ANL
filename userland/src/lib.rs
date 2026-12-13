@@ -277,6 +277,50 @@ pub fn read_line(buf: &mut [u8]) -> usize { syscall(SYS_READ, buf.as_mut_ptr() a
 pub fn call_async(req: &[u8], h: u32, tag: u32) -> Result<(), Errno> {
     checked(syscall4(sysabi::SYS_CALL_ASYNC, req.as_ptr() as u64, req.len() as u64, h as u64, tag as u64)).map(|_| ())
 }
+/// Sends a file-service request (`id`, then each argument after a zero byte) and reads its status line:
+/// `ok`, or an error line that starts with the errno number (ABI 1.7 file locks and watches).
+pub fn file_request(id: u8, args: &[&[u8]]) -> Result<(), Errno> {
+    let mut req = [0u8; 640];
+    let mut n = 0;
+    req[n] = id; n += 1;
+    for a in args {
+        if n + 1 + a.len() > req.len() { return Err(Errno::TooBig); }
+        req[n] = 0; n += 1;
+        req[n..n + a.len()].copy_from_slice(a); n += a.len();
+    }
+    let mut out = [0u8; 512];
+    let got = call(&req[..n], &mut out).min(out.len());
+    let body = &out[..got];
+    let Some(z) = body.iter().position(|&b| b == 0) else { return Err(Errno::Inval) };
+    let line = &body[z + 1..];
+    let line = line.strip_prefix(&[3u8][..]).unwrap_or(line);
+    if line.starts_with(b"ok") { return Ok(()); }
+    let num = line.iter().take_while(|b| b.is_ascii_digit()).fold(0u64, |v, b| v * 10 + (b - b'0') as u64);
+    Err(Errno::from_ret(num.wrapping_neg()).unwrap_or(Errno::Inval))
+}
+fn dec(mut v: u64, buf: &mut [u8; 20]) -> &[u8] {
+    let mut i = buf.len();
+    loop { i -= 1; buf[i] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+    &buf[i..]
+}
+/// Locks a whole file: mode "sh" (shared), "ex" (exclusive) or "un" (unlock). `timeout_ms` 0 tries once; `None`
+/// waits as long as it takes (ABI 1.7).
+pub fn flock(path: &str, mode: &str, timeout_ms: Option<u64>) -> Result<(), Errno> {
+    let mut b = [0u8; 20];
+    let t: &[u8] = match timeout_ms { Some(ms) => dec(ms, &mut b), None => b"-1" };
+    file_request(sysabi::CALL_FLOCK, &[path.as_bytes(), mode.as_bytes(), t])
+}
+/// Watches `path` (a file, a folder's entries, or with `recursive` everything below it); notices arrive
+/// through channel end `h` at its other end (ABI 1.7).
+pub fn fs_watch(path: &str, h: u32, recursive: bool) -> Result<(), Errno> {
+    let mut b = [0u8; 20];
+    file_request(sysabi::CALL_WATCH, &[path.as_bytes(), dec(h as u64, &mut b), if recursive { b"r" } else { b"" }])
+}
+pub fn fs_unwatch(h: u32) -> Result<(), Errno> {
+    let mut b = [0u8; 20];
+    file_request(sysabi::CALL_UNWATCH, &[dec(h as u64, &mut b)])
+}
+
 /// Sends one request to the kernel system service and waits for the answer.
 pub fn call(req: &[u8], reply: &mut [u8]) -> usize {
     syscall4(SYS_CALL, req.as_ptr() as u64, req.len() as u64, reply.as_mut_ptr() as u64, reply.len() as u64) as usize
