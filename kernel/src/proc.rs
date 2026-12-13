@@ -107,6 +107,8 @@ struct Task {
     cwait: [u32; sysabi::WAIT_MAX], cmail: bool, cuntil: u64, hclosed: bool,
     /// System-call filter (ABI 1.7): the groups of calls still allowed, and whether a refused call ends the process.
     allow: u32, strict: bool,
+    /// When the pending `call` was made (ticks), for the IO scheduler.
+    call_at: u64,
 }
 
 /// What a signal frame on the user stack holds: the whole saved frame.
@@ -175,7 +177,7 @@ fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
         heap: 0, mbox: [[0; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [0; sysabi::MSG_DEPTH], mhead: 0, mcount: 0,
         notify_exit: false, exit_told: false,
         sig_pending: 0, sig_handlers: [0; 32], sig_tramp: 0, in_handler: false, pgid: pid, sid: pid,
-        cwait: [0; sysabi::WAIT_MAX], cmail: false, cuntil: 0, hclosed: false, allow: sysabi::ALLOW_ALL, strict: false }
+        cwait: [0; sysabi::WAIT_MAX], cmail: false, cuntil: 0, hclosed: false, allow: sysabi::ALLOW_ALL, strict: false, call_at: 0 }
 }
 
 /// Registers the running kernel as task 0 (pid 0), pinned to CPU 0.
@@ -693,6 +695,23 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
         SYS_CPU => { f.rax = cpu as u64; rsp }
         // The kernel's own ABI version, so a program can never be told an older one than the calls it may use.
         SYS_CONSOLE_ABI => { f.rax = (CONSOLE_ABI.major as u64) << 32 | sysabi::ABI_MINOR as u64; rsp }
+        sysabi::SYS_CALL_ASYNC => {
+            let t = s.tasks[cur].as_ref().unwrap();
+            if t.pid == 0 || t.idle || crate::udrv::granted(t.pid) { f.rax = Errno::Perm.ret(); return rsp; }
+            let (ptr, len, h, tag) = (f.rdi, f.rsi, f.rdx as u32, f.r10 as u32);
+            if len == 0 || len > REQUEST_MAX { f.rax = Errno::Inval.ret(); return rsp; }
+            let Some(sp) = t.sp() else { f.rax = Errno::Fault.ret(); return rsp; };
+            if !sp.user_buffer(ptr, len, false) { f.rax = Errno::Fault.ret(); return rsp; }
+            let g = t.group;
+            if !crate::chan::is_message(g, h) { f.rax = (if crate::chan::chan_of(g, h).is_some() { Errno::Inval } else { Errno::BadF }).ret(); return rsp; }
+            if aio_outstanding(g) >= sysabi::AIO_MAX { f.rax = Errno::Again.ret(); return rsp; }
+            let Some(data) = user_copy(sp, ptr, len) else { f.rax = Errno::Fault.ret(); return rsp; };
+            let token = AIO_TOKEN.fetch_add(1, Ordering::Relaxed);
+            let tgt = AioTarget { group: g, uid: t.uid, handle: h, tag, at: TICKS.load(Ordering::Relaxed), class: t.prio, nice: t.nice };
+            AIO.lock().push((token, tgt, data));
+            f.rax = 0;
+            rsp
+        }
         sysabi::SYS_ABI_QUERY => {
             f.rax = match sysabi::since(f.rdi) { Some(v) => v as u64 | (sysabi::needs(f.rdi, 0, 0) as u64) << 32, None => Errno::NoSys.ret() };
             rsp
@@ -721,6 +740,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             if !valid { f.rax = u64::MAX; return rsp; }
             t.req = (f.rdi, f.rsi, f.rdx, f.r10);
             t.taken = false;
+            t.call_at = TICKS.load(Ordering::Relaxed);
             t.state = if f.rax == SYS_READ { State::Input } else { State::Call };
             f.rax = 0;
             switch(&mut s, cpu, rsp)
@@ -1292,6 +1312,9 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                 sysabi::STAT_SYNC_RECLAIMED => SYNC_RECLAIMED.load(Ordering::Relaxed),
                 sysabi::STAT_DISK_WRITES => crate::swap::DISK_WRITES.load(Ordering::Relaxed),
                 sysabi::STAT_BC_HITS..=sysabi::STAT_BC_DEV_READS => crate::bcache_stats()[(f.rdi - sysabi::STAT_BC_HITS) as usize],
+                sysabi::STAT_IO_SERVED => IO_SERVED.load(Ordering::Relaxed),
+                sysabi::STAT_IO_DEFERRED => IO_DEFERRED.load(Ordering::Relaxed),
+                sysabi::STAT_AIO_DONE => AIO_DONE.load(Ordering::Relaxed),
                 sysabi::STAT_HEAP_FREE => { let (u, t) = crate::heap::stats(); (t.saturating_sub(u) / 4096) as u64 }
                 _ => Errno::Inval.ret(),
             };
@@ -2181,13 +2204,17 @@ pub fn deliver_line(pid: u32, line: &str) -> bool {
 }
 
 /// A request a user task made with `call`, copied out of its address space.
-pub struct CallReq { pub pid: u32, pub uid: u32, pub data: Vec<u8> }
+/// A request to the system service. `token` is 0 for `call` (answered into the caller's buffer) and identifies a
+/// `call_async` otherwise (answered on its channel; `pid` is then the process).
+pub struct CallReq { pub pid: u32, pub uid: u32, pub data: Vec<u8>, pub token: u64 }
 
-/// Collects new `call` requests (each is taken once).
+/// Collects the waiting `call` and `call_async` requests (each is taken once), best rank first (the IO scheduler,
+/// `iosched`): class, then nice, then how long it has waited.
 pub fn take_calls() -> Vec<CallReq> {
     without_interrupts(|| {
         let mut s = SCHED.lock();
-        let mut v = Vec::new();
+        let now = TICKS.load(Ordering::Relaxed);
+        let mut v: Vec<(i64, CallReq)> = Vec::new();
         for t in s.tasks.iter_mut().flatten() {
             if t.state != State::Call || t.taken || t.on != NONE { continue; }
             let mut data = Vec::new();
@@ -2196,10 +2223,84 @@ pub fn take_calls() -> Vec<CallReq> {
                 for i in 0..len { match sp.translate(ptr + i) { Some(a) => data.push(unsafe { *(a as *const u8) }), None => break } }
             }
             t.taken = true;
-            v.push(CallReq { pid: t.pid, uid: t.uid, data });
+            v.push((crate::iosched::rank(t.prio, t.nice, now.saturating_sub(t.call_at)), CallReq { pid: t.pid, uid: t.uid, data, token: 0 }));
         }
-        v
+        // Asynchronous requests of processes still alive.
+        let queued = core::mem::take(&mut *AIO.lock());
+        let mut inflight = AIO_INFLIGHT.lock();
+        for (token, tgt, data) in queued {
+            if !s.tasks.iter().flatten().any(|t| t.pid == tgt.group && t.state != State::Dead) { continue; }
+            v.push((crate::iosched::rank(tgt.class, tgt.nice, now.saturating_sub(tgt.at)), CallReq { pid: tgt.group, uid: tgt.uid, data, token }));
+            inflight.insert(token, tgt);
+        }
+        crate::iosched::order(&mut v);
+        v.into_iter().map(|x| x.1).collect()
     })
+}
+
+/// A request the pass had no time for: it waits for the next pass, keeping its place by age.
+pub fn untake(req: CallReq) {
+    IO_DEFERRED.fetch_add(1, Ordering::Relaxed);
+    without_interrupts(|| {
+        if req.token == 0 {
+            let mut s = SCHED.lock();
+            if let Some(t) = find(&mut s, req.pid) { if t.state == State::Call { t.taken = false; } }
+        } else if let Some(tgt) = AIO_INFLIGHT.lock().remove(&req.token) {
+            AIO.lock().push((req.token, tgt, req.data));
+        }
+    })
+}
+
+/// Answers a request: a `call` gets the reply in its buffer; a `call_async` gets a message on its channel.
+pub fn answer_call(req: &CallReq, data: &[u8]) {
+    IO_SERVED.fetch_add(1, Ordering::Relaxed);
+    if req.token == 0 { return reply(req.pid, data); }
+    let Some(tgt) = without_interrupts(|| AIO_INFLIGHT.lock().remove(&req.token)) else { return };
+    let n = data.len().min(sysabi::AIO_REPLY_MAX);
+    let mut msg = Vec::with_capacity(n + 8);
+    msg.extend_from_slice(&tgt.tag.to_le_bytes());
+    msg.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    msg.extend_from_slice(&data[..n]);
+    if !deliver_async(&tgt, &msg) { without_interrupts(|| AIO_RETRY.lock().push((tgt, msg))); }
+}
+
+/// Writes an asynchronous answer through the caller's channel end. False if the channel is full for now (try
+/// again later); a closed channel or an ended process drops the answer.
+fn deliver_async(tgt: &AioTarget, msg: &[u8]) -> bool {
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        match crate::chan::write(tgt.group, tgt.handle, msg, &[]) {
+            Ok((c, _)) => { wake_chan(&mut s, c); AIO_DONE.fetch_add(1, Ordering::Relaxed); true }
+            Err(Errno::Again) => false,
+            Err(_) => true,
+        }
+    })
+}
+
+/// Delivers answers that found their channel full.
+pub fn retry_async() {
+    let list = without_interrupts(|| core::mem::take(&mut *AIO_RETRY.lock()));
+    for (tgt, msg) in list {
+        // Give up on an answer whose process has ended (its handles are closed then, so the write fails anyway).
+        if !deliver_async(&tgt, &msg) { without_interrupts(|| AIO_RETRY.lock().push((tgt, msg))); }
+    }
+}
+
+/// Where an asynchronous answer goes, and what the scheduler needs to rank it.
+#[derive(Clone, Copy)]
+struct AioTarget { group: u32, uid: u32, handle: u32, tag: u32, at: u64, class: u8, nice: i8 }
+static AIO: spin::Mutex<Vec<(u64, AioTarget, Vec<u8>)>> = spin::Mutex::new(Vec::new());
+static AIO_INFLIGHT: spin::Mutex<alloc::collections::BTreeMap<u64, AioTarget>> = spin::Mutex::new(alloc::collections::BTreeMap::new());
+static AIO_RETRY: spin::Mutex<Vec<(AioTarget, Vec<u8>)>> = spin::Mutex::new(Vec::new());
+static AIO_TOKEN: AtomicU64 = AtomicU64::new(1);
+pub static IO_SERVED: AtomicU64 = AtomicU64::new(0);
+pub static IO_DEFERRED: AtomicU64 = AtomicU64::new(0);
+pub static AIO_DONE: AtomicU64 = AtomicU64::new(0);
+/// Asynchronous requests of process `group` not answered yet.
+fn aio_outstanding(group: u32) -> usize {
+    AIO.lock().iter().filter(|x| x.1.group == group).count()
+        + AIO_INFLIGHT.lock().values().filter(|x| x.group == group).count()
+        + AIO_RETRY.lock().iter().filter(|x| x.0.group == group).count()
 }
 
 /// Answers a `call`: copies `data` into the reply buffer; rax = bytes copied.

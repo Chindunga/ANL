@@ -272,6 +272,11 @@ pub fn say_all(mut b: &[u8]) {
 }
 /// Blocks until the console delivers a line; returns its length.
 pub fn read_line(buf: &mut [u8]) -> usize { syscall(SYS_READ, buf.as_mut_ptr() as u64, buf.len() as u64) as usize }
+/// Hands a request to the system service without waiting (ABI 1.7). The answer arrives as a message on the
+/// channel of `h` (read it on the other end): `tag`, the answer's full length, then up to 4088 bytes of it.
+pub fn call_async(req: &[u8], h: u32, tag: u32) -> Result<(), Errno> {
+    checked(syscall4(sysabi::SYS_CALL_ASYNC, req.as_ptr() as u64, req.len() as u64, h as u64, tag as u64)).map(|_| ())
+}
 /// Sends one request to the kernel system service and waits for the answer.
 pub fn call(req: &[u8], reply: &mut [u8]) -> usize {
     syscall4(SYS_CALL, req.as_ptr() as u64, req.len() as u64, reply.as_mut_ptr() as u64, reply.len() as u64) as usize

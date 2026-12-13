@@ -226,6 +226,12 @@ pub fn is_stream(group: u32, h: u32) -> bool {
     get(&st, group, h).ok().and_then(|e| st.chans.get(&e.chan)).is_some_and(|c| matches!(c.kind, Kind::Stream { .. }))
 }
 
+/// Whether handle `h` is an end of a message channel (not a pipe, connection or listener).
+pub fn is_message(group: u32, h: u32) -> bool {
+    let st = ST.lock();
+    get(&st, group, h).ok().and_then(|e| st.chans.get(&e.chan)).is_some_and(|c| matches!(c.kind, Kind::Msg))
+}
+
 /// Largest local socket name.
 pub const NAME_MAX: usize = 64;
 

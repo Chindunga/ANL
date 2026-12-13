@@ -18,6 +18,7 @@ mod proc;
 mod shm;
 mod chan;
 mod entropy;
+mod iosched;
 mod swap;
 mod keyboard;
 mod mouse;
@@ -136,7 +137,7 @@ macro_rules! svclog {
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 53] = [
+static PROGRAMS: [(&str, &[u8]); 54] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -173,6 +174,7 @@ static PROGRAMS: [(&str, &[u8]); 53] = [
     ("timekid", include_bytes!("../../target/signed/timekid")),
     ("randtest", include_bytes!("../../target/signed/randtest")),
     ("iotest", include_bytes!("../../target/signed/iotest")),
+    ("aiotest", include_bytes!("../../target/signed/aiotest")),
     ("threadmem", include_bytes!("../../target/signed/threadmem")),
     ("blockhog", include_bytes!("../../target/signed/blockhog")),
     ("blocktest", include_bytes!("../../target/signed/blocktest")),
@@ -706,16 +708,16 @@ impl Console {
 /// process's own credentials and sends back the folder/user header + output.
 fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
     let d = &req.data;
-    if d.is_empty() { proc::reply(req.pid, b"\0\x03call: empty request"); return Vec::new(); }
+    if d.is_empty() { proc::answer_call(&req, b"\0\x03call: empty request"); return Vec::new(); }
     let id = d[0];
     let text = String::from_utf8_lossy(&d[1..]).into_owned();
     let mut parts = text.split('\0');
     let cwd = String::from(parts.next().unwrap_or(""));
     let args: Vec<&str> = parts.collect();
     let Some(acc) = con.s.accounts.iter().find(|a| a.uid == req.uid).cloned() else {
-        proc::reply(req.pid, b"\0\x03call: unknown account"); return Vec::new();
+        proc::answer_call(&req, b"\0\x03call: unknown account"); return Vec::new();
     };
-    let is_shell = req.pid == con.shell;
+    let is_shell = req.pid == con.shell && req.token == 0;
     let saved = (con.s.me.clone(), con.s.cwd.clone());
     con.s.me = acc;
     if is_shell && con.fresh_cwd { con.fresh_cwd = false; con.s.cwd = con.s.me.home.clone(); }
@@ -769,7 +771,7 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         if is_shell { con.queue.clear(); }
         proc::set_user(req.pid, con.s.me.uid, &con.s.me.name.clone());
     }
-    proc::reply(req.pid, body.as_bytes());
+    proc::answer_call(&req, body.as_bytes());
     if is_shell { r.effects } else { con.s.me = saved.0; con.s.cwd = saved.1; Vec::new() }
 }
 
@@ -1781,8 +1783,17 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             let l = session.queue.pop_front().unwrap();
             proc::deliver_line(session.shell, &l);
         }
-        for req in proc::take_calls() {
-            let shell = req.pid == session.shell;
+        // The IO scheduler: requests best rank first, until this pass's time budget is used; the rest wait.
+        proc::retry_async();
+        let pass = arch::idt::TICKS.load(Ordering::Relaxed);
+        let mut reqs = proc::take_calls().into_iter();
+        while let Some(req) = reqs.next() {
+            if arch::idt::TICKS.load(Ordering::Relaxed).saturating_sub(pass) >= iosched::BUDGET_TICKS {
+                proc::untake(req);
+                for r in reqs.by_ref() { proc::untake(r); }
+                break;
+            }
+            let shell = req.pid == session.shell && req.token == 0;
             let fx = serve(&mut session, req);
             if shell { let r = desktop.shell_effects(fx, &mut session); bump(r, &mut redraw); }
         }

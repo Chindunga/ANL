@@ -329,4 +329,34 @@ Every disk except a RAM volume has a block cache in front of it (`aurafs::cache`
 
 A file read a second time came entirely from memory.
 
-Limits: there is no asynchronous IO and no IO scheduler yet: requests are served one at a time by the kernel task.
+Limits: NVMe reads one block per command, so read-ahead saves it no requests.
+
+### Asynchronous requests and the IO scheduler
+
+**`call_async(req, len, handle, tag)` (0xaa):** hands a request for the system service (files, users, packages) to the kernel and returns at once.
+- **The answer:** it arrives later as a message on the channel whose end `handle` is. The kernel writes it through that end, so the caller reads it on the other one. The message holds `tag`, the answer's full length, then up to 4,088 bytes of it, so a longer answer is cut but says how long it was.
+- **Limit:** one process may have 8 requests outstanding (`Again` beyond).
+- **Handles:** an unknown handle is `BadF`; a pipe, connection or listener is `Inval`.
+- **Failures:** an answer whose channel is closed, or whose process ended, is dropped and frees its place. An answer whose channel is full is tried again on each pass.
+- **Filter:** it belongs to the `ALLOW_FILES` group, like `call`.
+
+**The IO scheduler (`kernel/src/iosched.rs`):** the kernel task serves `call` and `call_async` requests from one queue, best rank first:
+- the scheduling class counts most (real-time, high, normal, low);
+- the nice value orders requests within a class;
+- waiting raises a request by one class per second, so nothing is starved.
+
+A pass stops after 20 ms; the remaining requests keep their age and wait for the next pass, so a flood of requests cannot hold up the desktop. The ordering is host-tested.
+
+`mem_stat` selectors 29 to 31 count requests served, requests deferred to the next pass and asynchronous answers delivered.
+
+Program `aiotest` (QEMU `process` test) covers:
+- eight requests in flight, with a ninth refused;
+- a blocking call meanwhile;
+- every tag answered once;
+- a 14 KB answer cut to 4,088 bytes;
+- bad handles;
+- answers to a closed channel dropped.
+
+Limits:
+- No QEMU test has filled a pass, so the deferral path has run only in the host tests of its ordering.
+- Requests are still served one at a time by one kernel task. The disk drivers poll for completion, so the device itself does not overlap requests.

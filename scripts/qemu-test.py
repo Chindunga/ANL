@@ -1511,6 +1511,12 @@ def process_smoke():
         for pat in ["the file reads twice", "the cache holds blocks", "the second read came from memory", "read-ahead was used since boot",
                     "device requests since boot are fewer than the blocks they brought"]:
             if not re.search(r"iotest: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"iotest: {pat}")
+        # Asynchronous requests and the IO scheduler counters.
+        n = q.mark(); q.run("run aiotest"); wait_for(r"aiotest: done", n, 120)
+        for pat in ["eight requests go out without waiting", "a ninth is refused with Again", "a blocking call works meanwhile",
+                    "all eight answers came, each tag once", "an answer carries the reply", "a long answer is cut and says its full length",
+                    "an unknown handle is BadF", "a pipe is refused", "answers to a closed channel are dropped and the limit frees", "the counters moved"]:
+            if not re.search(r"aiotest: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"aiotest: {pat}")
         n = q.mark(); q.run("run sigtest", r"sigtest: done")
         for pat in [r"sigtest: USR1 handler ran once", r"sigtest: USR2 ignored, still running", r"sigkid\[\d+\]: group \d+, session \d+, parent \d+",
                     r"sigkid: TERM handled, wait interrupted", r"sigtest: sigkid exited with code 7", r"sigtest: spin ended by TERM with code -15",

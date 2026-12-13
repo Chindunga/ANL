@@ -157,6 +157,13 @@ pub const ID_ALLOW: u64 = 9;
 /// `abi_query(nr)` (ABI 1.7): the minor ABI version that added call `nr`, with its filter group in bits 32 and
 /// up; `NoSys` if this kernel has no such call. Lets a program test for a call instead of comparing versions.
 pub const SYS_ABI_QUERY: u64 = 0xa9;
+/// `call_async(req, len, handle, tag)` (ABI 1.7): hands a request to the system service without waiting. The
+/// answer arrives later as a message on the channel whose end `handle` is (the kernel writes it through that
+/// end, so it reaches the other one): `tag` (u32), the answer's full length (u32), then up to
+/// `AIO_REPLY_MAX` bytes of it. At most `AIO_MAX` requests of one process are outstanding (`Again` beyond).
+pub const SYS_CALL_ASYNC: u64 = 0xaa;
+pub const AIO_MAX: usize = 8;
+pub const AIO_REPLY_MAX: usize = CHAN_MSG_MAX - 8;
 /// The `getid` selector for the address of the clock page (0 if the process has none).
 pub const ID_TIME_PAGE: u64 = 10;
 
@@ -188,7 +195,7 @@ pub const fn since(nr: u64) -> Option<u32> {
         SYS_MMAP | SYS_MUNMAP | SYS_MPROTECT | SYS_SHM_OPEN | SYS_SHM_UNLINK | SYS_MEM_STAT | SYS_PAGEOUT => 4,
         SYS_SVC_REPORT | SYS_SIGACTION | SYS_SIGRETURN | SYS_SETPGID | SYS_SETSID | SYS_NICE | SYS_MSYNC => 5,
         SYS_CHAN_CREATE | SYS_CHAN_WRITE | SYS_CHAN_READ | SYS_CHAN_WAIT | SYS_HANDLE_CLOSE => 6,
-        SYS_PIPE_CREATE | SYS_SOCK_LISTEN | SYS_SOCK_CONNECT | SYS_SOCK_ACCEPT | SYS_RESTRICT | SYS_ABI_QUERY => 7,
+        SYS_PIPE_CREATE | SYS_SOCK_LISTEN | SYS_SOCK_CONNECT | SYS_SOCK_ACCEPT | SYS_RESTRICT | SYS_ABI_QUERY | SYS_CALL_ASYNC => 7,
         _ => return None,
     })
 }
@@ -202,7 +209,7 @@ pub const fn needs(nr: u64, a3: u64, a4: u64) -> u32 {
         SYS_SAY | SYS_READ => ALLOW_CONSOLE,
         SYS_MMAP if a4 & MAP_FILE != 0 => ALLOW_FILES,
         SYS_MEM_GROW | SYS_MEM_SHRINK | SYS_SET_TLS | SYS_MMAP | SYS_MUNMAP | SYS_MPROTECT | SYS_SHM_OPEN | SYS_SHM_UNLINK | SYS_PAGEOUT => ALLOW_MEMORY,
-        SYS_CALL | SYS_MSYNC => ALLOW_FILES,
+        SYS_CALL | SYS_CALL_ASYNC | SYS_MSYNC => ALLOW_FILES,
         SYS_SPAWN if a3 & SPAWN_PATH != 0 => ALLOW_PROC | ALLOW_FILES,
         SYS_SPAWN | SYS_THREAD => ALLOW_PROC,
         SYS_KILL | SYS_SIGACTION | SYS_SETPGID | SYS_SETSID | SYS_NICE | SYS_SETPRIO | SYS_AFFINITY => ALLOW_SIGNAL,
@@ -291,6 +298,11 @@ pub const STAT_BC_AHEAD: u64 = 25;
 pub const STAT_BC_AHEAD_USED: u64 = 26;
 pub const STAT_BC_BLOCKS: u64 = 27;
 pub const STAT_BC_DEV_READS: u64 = 28;
+/// IO scheduler (ABI 1.7): service requests served, requests left for the next pass when a pass used its time
+/// budget, asynchronous answers delivered.
+pub const STAT_IO_SERVED: u64 = 29;
+pub const STAT_IO_DEFERRED: u64 = 30;
+pub const STAT_AIO_DONE: u64 = 31;
 /// No new mapping may take the pages promised to all processes past this (four times the user budget).
 pub const COMMIT_LIMIT_PAGES: u64 = 4 * USER_BUDGET_PAGES;
 /// `pageout` flag: also move pages that do not compress (they wait uncompressed for the disk).
@@ -474,12 +486,13 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_SOCK_LISTEN, name: "sock_listen", args: "name, len, flags", class: Class::Ipc, who: Who::Any, about: "make a local socket listener named by up to 64 bytes; SOCK_PUBLIC lets every user connect, else the caller's user and the admin; Exist if the name is taken; the name goes when the handle closes; returns its handle (ABI 1.7)" },
     Sys { nr: SYS_SOCK_CONNECT, name: "sock_connect", args: "name, len", class: Class::Ipc, who: Who::Any, about: "connect to a local socket listener: returns the handle of a two-way byte stream whose other end waits for sock_accept; NoEnt, Acces, or Again when 8 are waiting (ABI 1.7)" },
     Sys { nr: SYS_SOCK_ACCEPT, name: "sock_accept", args: "listener, out", class: Class::Ipc, who: Who::Any, about: "take the next connection: returns its handle and writes the connector's pid and uid (u32 each) to out unless it is 0; Again when none; chan_wait on a listener waits for one (ABI 1.7)" },
+    Sys { nr: SYS_CALL_ASYNC, name: "call_async", args: "req, len, handle, tag", class: Class::Service, who: Who::Any, about: "hand a request to the system service and go on; the answer comes as a message on the channel of handle: tag, full length, then up to 4088 bytes; at most 8 outstanding (ABI 1.7)" },
     Sys { nr: SYS_ABI_QUERY, name: "abi_query", args: "nr", class: Class::Process, who: Who::Any, about: "the minor ABI version that added call nr, with its filter group in bits 32 and up; NoSys if there is no such call (ABI 1.7)" },
     Sys { nr: SYS_RESTRICT, name: "restrict", args: "allow, flags", class: Class::Process, who: Who::Any, about: "system-call filter: keep only the groups of calls in allow (ALLOW_* bits; the set only shrinks, threads share it, children inherit it); others return Perm, or with RESTRICT_KILL end the process with code -31; returns the set in force (ABI 1.7)" },
     Sys { nr: SYS_MSYNC, name: "msync", args: "addr", class: Class::Memory, who: Who::Any, about: "write a file mapping made with MAP_WRITEBACK back to its file, with the caller's write rights; the file keeps its length (ABI 1.5)" },
     Sys { nr: SYS_SHM_OPEN, name: "shm_open", args: "name, len, pages, flags", class: Class::Memory, who: Who::Any, about: "create (SHM_CREATE, SHM_EXCL) or open a named shared object of the caller's user; returns its id" },
     Sys { nr: SYS_SHM_UNLINK, name: "shm_unlink", args: "name, len", class: Class::Memory, who: Who::Any, about: "remove a shared object's name; its pages are freed when the last mapping goes" },
-    Sys { nr: SYS_MEM_STAT, name: "mem_stat", args: "which", class: Class::Memory, who: Who::Any, about: "0 user pages in use, 1 system budget, 2 caller mapped pages, 3 caller regions, 4 out-of-memory kills, 5 demand faults, 6 shared pages, 7 free kernel heap in pages, 8 caller pages in swap, 9 swap bytes, 10 swap-ins, 11 caller huge pages, 12 pages reclaimed under pressure, 13 pages on disk, 14 disk reads, 15 disk writes, 16 TLB shootdowns, 23-28 block cache hits, misses, blocks read ahead, read-ahead used, blocks held, device read requests" },
+    Sys { nr: SYS_MEM_STAT, name: "mem_stat", args: "which", class: Class::Memory, who: Who::Any, about: "0 user pages in use, 1 system budget, 2 caller mapped pages, 3 caller regions, 4 out-of-memory kills, 5 demand faults, 6 shared pages, 7 free kernel heap in pages, 8 caller pages in swap, 9 swap bytes, 10 swap-ins, 11 caller huge pages, 12 pages reclaimed under pressure, 13 pages on disk, 14 disk reads, 15 disk writes, 16 TLB shootdowns, 23-28 block cache hits, misses, blocks read ahead, read-ahead used, blocks held, device read requests, 29-31 service requests served, deferred to the next pass, asynchronous answers delivered" },
     Sys { nr: SYS_PAGEOUT, name: "pageout", args: "addr, len, flags", class: Class::Memory, who: Who::Any, about: "compress idle anonymous pages of the caller into the in-memory swap, returns pages moved" },
     Sys { nr: SYS_SVC_REPORT, name: "svc_report", args: "ptr, len", class: Class::Service, who: Who::Any, about: "service manager only: publish the unit table that `services` shows (at most 2048 bytes, ABI 1.5)" },
     Sys { nr: SYS_DEV, name: "dev", args: "buf, cap", class: Class::Driver, who: Who::Driver, about: "granted device ids and BARs" },
