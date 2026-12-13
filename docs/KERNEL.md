@@ -83,3 +83,23 @@ Call 0x98 `svc_report(ptr, len)`: only the service manager (initd, the kernel's 
 `wait` flag 2 (`WNOTIFY`): `wait(0, 0, WNOTIFY)` returns 0 at once and from then on the kernel queues a message from pid 0, `exit <pid>`, whenever one of the caller's children ends (once per child; dropped if the queue is full). The child is still collected with `wait`. Pid 0 cannot be forged as a sender, so a process can trust such a notice.
 
 Service manager: the kernel starts initd at boot under the system account (uid 901) as the first process; `kill`, `end` and the Task Manager refuse pid 1, `spawn("initd")` and `run initd` are refused, and the out-of-memory policy never picks it. See [Services](SERVICES.md).
+
+### Signals, process groups and sessions
+
+| Call | Number | Arguments | Result |
+| --- | --- | --- | --- |
+| `sigaction` | 0x99 | signal, handler (or `SIG_DFL` 0, `SIG_IGN` 1), trampoline | previous handler |
+| `sigreturn` | 0x9a | frame address | does not return; resumes the interrupted context |
+| `setpgid` | 0x9b | pid (0 = self), group (0 = pid) | 0 |
+| `setsid` | 0x9c | none | new session id |
+
+`kill(pid, sig)` now takes a signal number (1 to 31; 0 checks permission only). With flag `KILL_GROUP` (0x100) it signals every process in group `pid`. Signals: HUP 1, INT 2, KILL 9, USR1 10, USR2 12, TERM 15, CHLD 17; any other number is `Inval`.
+
+- Default action ends the process with exit code `-sig`, except CHLD, which is ignored by default. KILL cannot be caught or ignored.
+- Handlers are per process (shared by threads) and run on the main thread. The kernel saves the full register and FPU state (672 bytes) on the user stack below the 128-byte red zone and enters the trampoline with the signal, handler and frame address; the trampoline calls the handler and then `sigreturn`. `sigreturn` only accepts user addresses for the instruction and stack pointers, forces user segments and masks the flags and MXCSR, so a forged frame cannot raise privilege.
+- A signal for a process blocked in `sleep`, `msg_recv`, `futex` or `wait` ends that call with `Intr` (errno 4) and the handler runs.
+- A parent with a CHLD handler gets CHLD when a child ends, whether `collect` or its own `wait` sees the exit first.
+- Children inherit their parent's group and session. `setpgid` works on the caller or its own children, within the same session; `setsid` fails for a group leader. `getid` selectors 5 and 6 return group and session.
+- initd (pid 1) cannot be signalled by anyone.
+
+Not done yet: signal masks, stop and continue, signals to single threads, and a queue for repeated signals (pending signals of one kind merge).

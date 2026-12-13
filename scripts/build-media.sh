@@ -27,7 +27,7 @@ for meta in userland/drivers/*.adp.meta; do
   PACKAGES+=("target/packages/$package")
 done
 cargo run -q --release --locked -p aurora-sign -- target/keys target/signed \
-  "$U/aush" "$U/hello" "$U/primes" "$U/ticker" "$U/spin" "$U/crash" "$U/sysprobe" "$U/msgwait" "$U/msgsend" "$U/threads" "$U/spawner" "$U/burn" "$U/memtest" "$U/shmtest" "$U/shmkid" "$U/guard" "$U/hog" "$U/filemap" "$U/stackbomb" "$U/oomtest" "$U/hugetest" "$U/swaptest" "$U/hogrand" "$U/swapdisk" "$U/spinhog" "$U/spintest" "$U/threadmem" "$U/blockhog" "$U/blocktest" "$U/readtest" "$U/initd" "$U/echod" "$U/echoc" "$U/intel-hsw-probe" "app:userland/apps/appdemo.manifest:$U/appdemo" "app:userland/apps/hello-tool.manifest:$U/hello" "${PACKAGES[@]}"
+  "$U/aush" "$U/hello" "$U/primes" "$U/ticker" "$U/spin" "$U/crash" "$U/sysprobe" "$U/msgwait" "$U/msgsend" "$U/threads" "$U/spawner" "$U/burn" "$U/memtest" "$U/shmtest" "$U/shmkid" "$U/guard" "$U/hog" "$U/filemap" "$U/stackbomb" "$U/oomtest" "$U/hugetest" "$U/swaptest" "$U/hogrand" "$U/swapdisk" "$U/spinhog" "$U/spintest" "$U/threadmem" "$U/blockhog" "$U/blocktest" "$U/readtest" "$U/initd" "$U/echod" "$U/echoc" "$U/sigtest" "$U/sigkid" "$U/intel-hsw-probe" "app:userland/apps/appdemo.manifest:$U/appdemo" "app:userland/apps/hello-tool.manifest:$U/hello" "${PACKAGES[@]}"
 K=target
 FLAGS=()
 OUT=target/aurora-install.img

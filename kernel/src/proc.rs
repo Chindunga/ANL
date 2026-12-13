@@ -11,7 +11,7 @@
 //! the scheduler lock. Blocking system calls (`read`, `call`) park the task;
 //! the kernel task fills in the reply from its own context and wakes it.
 use crate::arch::{gdt, idt::TICKS};
-use crate::paging::{self, Space, USER_BASE};
+use crate::paging::{self, Space, USER_BASE, USER_END};
 use crate::smp;
 use alloc::boxed::Box;
 use alloc::format;
@@ -95,7 +95,15 @@ struct Task {
     heap: u64, mbox: [[u8; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [u8; sysabi::MSG_DEPTH], mhead: u8, mcount: u8,
     /// Wants an `exit <pid>` message when a child ends (`WNOTIFY`); its parent has been told it ended.
     notify_exit: bool, exit_told: bool,
+    /// Signals (on the process leader): pending bits, handlers (0 default, 1 ignore, else an address), the
+    /// trampoline the kernel enters, and whether a handler is running. Process group and session ids.
+    sig_pending: u32, sig_handlers: [u64; 32], sig_tramp: u64, in_handler: bool, pgid: u32, sid: u32,
 }
+
+/// What a signal frame on the user stack holds: the whole saved frame.
+const _: () = assert!(core::mem::size_of::<Frame>() as u64 == sysabi::SIGFRAME_BYTES);
+/// Flags a program may set through `sigreturn` (carry, parity, adjust, zero, sign, direction, overflow).
+const USER_RFLAGS: u64 = 0xCD5;
 
 struct Sched {
     tasks: [Option<Task>; MAX], cur: [usize; MAXCPU], idle: [usize; MAXCPU],
@@ -141,7 +149,8 @@ fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
         fault: (0, 0, 0), on: NONE, pin: NONE, last: NONE, idle: false, req: (0, 0, 0, 0), taken: false, died: 0, declared: 0,
         parent: 0, group: pid, share: 0, prio: 1, wait: 0, cpu_limit: 0, tls: 0, svc: 0, hbase: 0, req2: (0, 0), nowait: 0, guard: false, pagein: 0, pwait: (0, 0, 0),
         heap: 0, mbox: [[0; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [0; sysabi::MSG_DEPTH], mhead: 0, mcount: 0,
-        notify_exit: false, exit_told: false }
+        notify_exit: false, exit_told: false,
+        sig_pending: 0, sig_handlers: [0; 32], sig_tramp: 0, in_handler: false, pgid: pid, sid: pid }
 }
 
 /// Registers the running kernel as task 0 (pid 0), pinned to CPU 0.
@@ -358,7 +367,13 @@ fn collect_child(s: &mut Sched, me: u32, target: u32, status: u64) -> Option<u64
     if !any { return Some(Errno::Srch.ret()); }
     let i = done?;
     let (pid, code) = { let c = s.tasks[i].as_ref().unwrap(); (c.pid, c.code) };
-    s.tasks[i].as_mut().unwrap().parent = u32::MAX;
+    let told = { let c = s.tasks[i].as_mut().unwrap(); c.parent = u32::MAX; core::mem::replace(&mut c.exit_told, true) };
+    // A parent that reaps the child before collect() runs still gets its SIGCHLD.
+    if !told {
+        if let Some(p) = s.tasks.iter_mut().flatten().find(|t| t.pid == me) {
+            if p.sig_handlers[sysabi::SIGCHLD as usize] > sysabi::SIG_IGN { p.sig_pending |= 1 << sysabi::SIGCHLD; }
+        }
+    }
     if status != 0 {
         let owner = s.tasks.iter().flatten().find(|t| t.pid == me).and_then(|t| t.sp());
         if let Some(sp) = owner {
@@ -383,7 +398,60 @@ fn run(s: &mut Sched, cpu: usize, next: usize) -> u64 {
     unsafe { x86_64::registers::model_specific::FsBase::write(x86_64::VirtAddr::new(t.tls)); }
     if next != prev { s.switches += 1; }
     s.cur[cpu] = next;
+    if s.tasks[next].as_ref().is_some_and(|t| t.sig_pending != 0 && t.pid != 0 && !t.idle && t.share == 0 && t.rsp != 0) {
+        deliver(s, next, unsafe { &mut *(nrsp as *mut Frame) });
+    }
     nrsp
+}
+
+/// Posts signal `sig` to the process whose leader is at index `i`: the default action ends it (code -sig),
+/// an ignored one is dropped, a handled one is marked pending and interrupts a blocking wait.
+fn post_signal(s: &mut Sched, i: usize, sig: u64) {
+    let now = TICKS.load(Ordering::Relaxed);
+    let t = s.tasks[i].as_mut().unwrap();
+    let h = t.sig_handlers[sig as usize];
+    if sig == sysabi::SIGKILL || (h == sysabi::SIG_DFL && sig != sysabi::SIGCHLD) {
+        t.state = State::Dead;
+        t.code = -(sig as i64);
+        t.died = now;
+        let (g, own, code) = (t.group, t.share == 0, t.code);
+        if own { end_group(s, g, code); }
+        return;
+    }
+    if h == sysabi::SIG_IGN || h == sysabi::SIG_DFL { return; }
+    t.sig_pending |= 1 << sig;
+    interrupt_wait(t);
+}
+
+/// A process waiting in sleep, msg_recv, futex or wait returns `Intr` when a handled signal arrives.
+fn interrupt_wait(t: &mut Task) {
+    if let State::Sleeping(_) | State::MsgWait(_) | State::Futex(_) | State::WaitChild(_) = t.state {
+        unsafe { (*(t.rsp as *mut Frame)).rax = Errno::Intr.ret(); }
+        t.state = State::Ready;
+    }
+}
+
+/// If the process at `i` has a pending handled signal and is not already in a handler, saves its user
+/// frame `f` on its stack and makes it enter the trampoline: `trampoline(sig, handler, frame)`.
+/// When the stack cannot take the frame now (a page swapped out), the signal stays pending.
+fn deliver(s: &mut Sched, i: usize, f: &mut Frame) {
+    let t = s.tasks[i].as_mut().unwrap();
+    if t.sig_pending == 0 || t.in_handler || f.cs & 3 != 3 || t.sig_tramp == 0 { return; }
+    let sig = t.sig_pending.trailing_zeros() as u64;
+    let h = t.sig_handlers[sig as usize];
+    if h <= sysabi::SIG_IGN { t.sig_pending &= !(1 << sig); return; }
+    let Some(sp) = t.sp() else { return };
+    let size = sysabi::SIGFRAME_BYTES;
+    // Below the red zone, 16-byte aligned, with a zero return address under it.
+    let Some(base) = f.rsp.checked_sub(128 + size).map(|b| b & !15) else { return };
+    if base < USER_BASE + 8 || !sp.user_buffer(base - 8, size + 8, true) { return; }
+    let bytes = unsafe { core::slice::from_raw_parts(f as *const Frame as *const u8, size as usize) };
+    for (k, b) in bytes.iter().enumerate() { unsafe { *(sp.translate_w(base + k as u64).unwrap() as *mut u8) = *b; } }
+    for k in 0..8 { unsafe { *(sp.translate_w(base - 8 + k).unwrap() as *mut u8) = 0; } }
+    t.sig_pending &= !(1 << sig);
+    t.in_handler = true;
+    f.rip = t.sig_tramp; f.rsp = base - 8; f.rdi = sig; f.rsi = h; f.rdx = base;
+    f.rflags &= !(1 << 10); // the direction flag is clear on function entry
 }
 
 /// Tracks how long a task has waited for one swapped page; false once it has waited too long.
@@ -400,6 +468,14 @@ extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
     let nr = f.rax;
     let _ = crate::swap::take_want();
     let out = syscall_inner(rsp);
+    // The caller continues: a signal posted to it (by itself or meanwhile) runs its handler first.
+    if out == rsp {
+        let mut s = SCHED.lock();
+        let cur = s.cur[smp::cpu()];
+        if s.tasks[cur].as_ref().is_some_and(|t| t.sig_pending != 0 && t.pid != 0 && !t.idle && t.share == 0 && t.state == State::Ready) {
+            deliver(&mut s, cur, f);
+        }
+    }
     if out == rsp && f.rax == Errno::Fault.ret() {
         let va = crate::swap::take_want();
         if va != 0 {
@@ -501,6 +577,11 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                 sysabi::ID_DECLARED => t.declared as u64,
                 sysabi::ID_PARENT => if t.parent == u32::MAX { 0 } else { t.parent as u64 },
                 sysabi::ID_GROUP => t.group as u64,
+                sysabi::ID_PGID | sysabi::ID_SID => {
+                    let g = t.group;
+                    let l = s.tasks.iter().flatten().find(|l| l.pid == g).unwrap_or(t);
+                    if f.rdi == sysabi::ID_PGID { l.pgid as u64 } else { l.sid as u64 }
+                }
                 _ => Errno::Inval.ret(),
             };
             rsp
@@ -592,16 +673,94 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             let (me, uid) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.uid) };
             let pid = f.rdi as u32;
             if me == 0 { f.rax = Errno::Perm.ret(); return rsp; }
-            let Some(t) = s.tasks.iter_mut().flatten().find(|t| t.pid == pid && !t.idle && t.state != State::Dead) else { f.rax = Errno::Srch.ret(); return rsp; };
-            if pid == 0 || is_init(pid) || crate::udrv::granted(pid) || (uid != 0 && t.uid != uid) { f.rax = Errno::Perm.ret(); return rsp; }
-            t.state = State::Dead;
-            t.code = -9;
-            t.died = TICKS.load(Ordering::Relaxed);
-            let (g, own) = (t.group, t.share == 0);
-            if own { end_group(&mut s, g, -9); }
-            f.rax = 0;
+            if f.rsi & !(0xFF | sysabi::KILL_GROUP) != 0 { f.rax = Errno::Inval.ret(); return rsp; }
+            let to_group = f.rsi & sysabi::KILL_GROUP != 0;
+            let sig = match f.rsi & 0xFF { 0 => sysabi::SIGKILL, n => n };
+            if sig >= 32 || sysabi::SIG_KNOWN & (1 << sig) == 0 { f.rax = Errno::Inval.ret(); return rsp; }
+            let may = |t: &Task| !is_init(t.pid) && !crate::udrv::granted(t.pid) && (uid == 0 || t.uid == uid);
+            if to_group {
+                // Every process of the group the caller may signal; no allocation on this path.
+                let (mut found, mut sent) = (false, 0);
+                for i in 0..MAX {
+                    let Some(t) = s.tasks[i].as_ref() else { continue };
+                    if t.idle || t.pid == 0 || t.share != 0 || t.state == State::Dead || t.pgid != pid { continue; }
+                    found = true;
+                    if may(t) { post_signal(&mut s, i, sig); sent += 1; }
+                }
+                f.rax = if sent > 0 { 0 } else if found { Errno::Perm.ret() } else { Errno::Srch.ret() };
+            } else {
+                let Some(i) = s.tasks.iter().position(|t| t.as_ref().is_some_and(|t| t.pid == pid && !t.idle && t.state != State::Dead)) else { f.rax = Errno::Srch.ret(); return rsp; };
+                let t = s.tasks[i].as_ref().unwrap();
+                if pid == 0 || !may(t) { f.rax = Errno::Perm.ret(); return rsp; }
+                // A thread id: ending it ends that thread (as before); other signals go to its process.
+                let i = if t.share != 0 && sig != sysabi::SIGKILL {
+                    let g = t.group;
+                    match s.tasks.iter().position(|l| l.as_ref().is_some_and(|l| l.pid == g && l.state != State::Dead)) { Some(l) => l, None => { f.rax = Errno::Srch.ret(); return rsp; } }
+                } else { i };
+                post_signal(&mut s, i, sig);
+                f.rax = 0;
+            }
             // Ending oneself must not return to the caller.
-            if pid == me { return switch(&mut s, cpu, rsp); }
+            if s.tasks[cur].as_ref().is_some_and(|t| t.state == State::Dead) { return switch(&mut s, cpu, rsp); }
+            rsp
+        }
+        sysabi::SYS_SIGACTION => {
+            let (sig, h, tramp) = (f.rdi, f.rsi, f.rdx);
+            if sig >= 32 || sysabi::SIG_KNOWN & (1 << sig) == 0 || sig == sysabi::SIGKILL { f.rax = Errno::Inval.ret(); return rsp; }
+            if h > sysabi::SIG_IGN && (!(USER_BASE..USER_END).contains(&h) || !(USER_BASE..USER_END).contains(&tramp)) { f.rax = Errno::Fault.ret(); return rsp; }
+            let (pid, group) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.group) };
+            if pid == 0 || crate::udrv::granted(pid) { f.rax = Errno::Perm.ret(); return rsp; }
+            // Handlers belong to the process (its leader), whichever thread sets them.
+            let Some(l) = s.tasks.iter_mut().flatten().find(|l| l.pid == group && l.state != State::Dead) else { f.rax = Errno::Srch.ret(); return rsp; };
+            let old = l.sig_handlers[sig as usize];
+            l.sig_handlers[sig as usize] = h;
+            if h > sysabi::SIG_IGN { l.sig_tramp = tramp; } else { l.sig_pending &= !(1 << sig); }
+            f.rax = old;
+            rsp
+        }
+        sysabi::SYS_SIGRETURN => {
+            let t = s.tasks[cur].as_mut().unwrap();
+            if !t.in_handler || t.share != 0 { f.rax = Errno::Inval.ret(); return rsp; }
+            let Some(sp) = t.sp() else { f.rax = Errno::Fault.ret(); return rsp; };
+            let (addr, size) = (f.rdi, sysabi::SIGFRAME_BYTES);
+            if !sp.user_buffer(addr, size, false) { f.rax = Errno::Fault.ret(); return rsp; }
+            let mut raw = [0u8; sysabi::SIGFRAME_BYTES as usize];
+            for (k, b) in raw.iter_mut().enumerate() { *b = unsafe { *(sp.translate(addr + k as u64).unwrap() as *const u8) }; }
+            let mut saved: Frame = unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const Frame) };
+            // The program wrote this memory: only user addresses and user flags come back from it.
+            if !(USER_BASE..USER_END).contains(&saved.rip) || !(USER_BASE..=USER_END).contains(&saved.rsp) { f.rax = Errno::Inval.ret(); return rsp; }
+            saved.cs = f.cs; saved.ss = f.ss;
+            saved.rflags = (saved.rflags & USER_RFLAGS) | 0x202;
+            // MXCSR bits the CPU does not support would fault in the kernel's fxrstor.
+            let mask = match u32::from_le_bytes([f.fx[28], f.fx[29], f.fx[30], f.fx[31]]) { 0 => 0xFFBF, m => m };
+            let mx = u32::from_le_bytes([saved.fx[24], saved.fx[25], saved.fx[26], saved.fx[27]]) & mask;
+            saved.fx[24..28].copy_from_slice(&mx.to_le_bytes());
+            saved.fx[28..32].copy_from_slice(&f.fx[28..32]);
+            t.in_handler = false;
+            *f = saved;
+            rsp
+        }
+        sysabi::SYS_SETPGID => {
+            let (me, my_sid) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.sid) };
+            let target = if f.rdi == 0 { me } else { f.rdi as u32 };
+            let pg = if f.rsi == 0 { target } else { f.rsi as u32 };
+            let Some(ti) = s.tasks.iter().position(|t| t.as_ref().is_some_and(|t| t.pid == target && t.share == 0 && !t.idle && t.state != State::Dead)) else { f.rax = Errno::Srch.ret(); return rsp; };
+            let (tparent, tsid) = { let t = s.tasks[ti].as_ref().unwrap(); (t.parent, t.sid) };
+            if target != me && tparent != me { f.rax = Errno::Srch.ret(); return rsp; }
+            if tsid != my_sid || tsid == target { f.rax = Errno::Perm.ret(); return rsp; }
+            if pg != target && !s.tasks.iter().flatten().any(|t| t.pgid == pg && t.sid == my_sid && t.share == 0 && t.state != State::Dead) { f.rax = Errno::Perm.ret(); return rsp; }
+            s.tasks[ti].as_mut().unwrap().pgid = pg;
+            f.rax = 0;
+            rsp
+        }
+        sysabi::SYS_SETSID => {
+            let (me, share) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.share) };
+            if share != 0 { f.rax = Errno::Inval.ret(); return rsp; }
+            // A group leader (or a process whose id names someone's group) cannot start a session.
+            if s.tasks.iter().flatten().any(|t| t.pgid == me && t.share == 0 && t.state != State::Dead) { f.rax = Errno::Perm.ret(); return rsp; }
+            let t = s.tasks[cur].as_mut().unwrap();
+            t.sid = me; t.pgid = me;
+            f.rax = me as u64;
             rsp
         }
         sysabi::SYS_SVC_REPORT => {
@@ -1312,7 +1471,12 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, u32, &str) -> Result<u32, Stri
             if !ok { Errno::Inval.ret() } else {
                 match spawner(&j.name, j.uid, &j.user) {
                     Ok(pid) => {
-                        without_interrupts(|| { let mut s = SCHED.lock(); if let Some(c) = find(&mut s, pid) { c.parent = j.pid; c.prio = j.prio; } });
+                        without_interrupts(|| {
+                            let mut s = SCHED.lock();
+                            // A child joins its parent's process group and session.
+                            let (pg, sd) = s.tasks.iter().flatten().find(|p| p.pid == j.pid).map_or((pid, pid), |p| (p.pgid, p.sid));
+                            if let Some(c) = find(&mut s, pid) { c.parent = j.pid; c.prio = j.prio; c.pgid = pg; c.sid = sd; }
+                        });
                         pid as u64
                     }
                     Err(e) => if e.contains("unknown") { Errno::Srch.ret() } else { Errno::NoMem.ret() },
@@ -1620,8 +1784,10 @@ pub fn collect() -> Vec<(u32, u32, String)> {
             }
         }
         for (parent, child) in notices {
-            if let Some(p) = s.tasks.iter_mut().flatten().find(|p| p.pid == parent && p.notify_exit && p.state != State::Dead && !p.idle) {
-                let _ = queue_message(p, 0, format!("exit {}", child).as_bytes());
+            if let Some(p) = s.tasks.iter_mut().flatten().find(|p| p.pid == parent && p.state != State::Dead && !p.idle) {
+                if p.notify_exit { let _ = queue_message(p, 0, format!("exit {}", child).as_bytes()); }
+                // SIGCHLD runs a handler if the parent set one (the default is to ignore it).
+                if p.sig_handlers[sysabi::SIGCHLD as usize] > sysabi::SIG_IGN { p.sig_pending |= 1 << sysabi::SIGCHLD; interrupt_wait(p); }
             }
         }
         for i in 1..MAX {

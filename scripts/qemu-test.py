@@ -1459,6 +1459,17 @@ def process_smoke():
                     r"spawner: no children", r"my parent is \d+", r"priority low, was 1", r"high priority needs the admin", r"child still running",
                     r"spawner: spin killed collected, code -9", r"spawner: burn collected, code -24", r"ninth child refused", r"CPU 0 is reserved", r"pinned to CPU 1", r"CPU now 1"]:
             require(pat, n)
+        # ABI 1.5: signals, process groups and sessions.
+        n = q.mark(); q.run("run sigtest", r"sigtest: done")
+        for pat in [r"sigtest: USR1 handler ran once", r"sigtest: USR2 ignored, still running", r"sigkid\[\d+\]: group \d+, session \d+, parent \d+",
+                    r"sigkid: TERM handled, wait interrupted", r"sigtest: sigkid exited with code 7", r"sigtest: spin ended by TERM with code -15",
+                    r"sigtest: child moved to its own group", r"sigtest: group signal ended its group, other child still running",
+                    r"sigtest: empty group refused", r"sigtest: group leader cannot start a session", r"sigtest: setpgid of a stranger refused",
+                    r"sigtest: initd cannot be signalled", r"sigtest: unknown signal refused", r"sigtest: KILL cannot be handled",
+                    r"sigtest: sigreturn outside a handler refused", r"sigtest: SIGCHLD handler ran [1-9]\d* times"]:
+            require(pat, n)
+        if re.search(r"sigtest: [^\n]*BAD|sigtest: [^\n]*WRONG|GONE", log()[n:]):
+            raise RuntimeError("signal test reported a failure")
         time.sleep(0.5); q.shot("process-model")
     finally:
         q.quit()

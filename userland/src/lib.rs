@@ -46,6 +46,31 @@ pub fn spawn(name: &str) -> Result<u32, Errno> { checked(syscall4(sysabi::SYS_SP
 pub fn wait(pid: u32) -> Result<(u32, i64), Errno> { wait_flags(pid, 0) }
 /// Like [`wait`] but returns `Err(Again)` when no child has finished yet.
 pub fn try_wait(pid: u32) -> Result<(u32, i64), Errno> { wait_flags(pid, sysabi::WNOHANG) }
+/// Sends signal `sig` to a process (ABI 1.5). `kill` is `send_signal(pid, SIGKILL)`.
+pub fn send_signal(pid: u32, sig: u64) -> Result<(), Errno> { checked(syscall(sysabi::SYS_KILL, pid as u64, sig)).map(|_| ()) }
+/// Sends signal `sig` to every process of group `pgid` that the caller may signal.
+pub fn signal_group(pgid: u32, sig: u64) -> Result<(), Errno> { checked(syscall(sysabi::SYS_KILL, pgid as u64, sig | sysabi::KILL_GROUP)).map(|_| ()) }
+/// Runs `handler(sig)` when `sig` arrives; returns the previous setting (0 default, 1 ignore, else an address).
+/// A call blocked in sleep, msg_recv, futex or wait when it arrives returns `Intr` after the handler.
+pub fn on_signal(sig: u64, handler: fn(u64)) -> Result<u64, Errno> {
+    checked(syscall4(sysabi::SYS_SIGACTION, sig, handler as usize as u64, signal_trampoline as usize as u64, 0))
+}
+/// Ignores `sig`, or restores its default action.
+pub fn ignore_signal(sig: u64) -> Result<u64, Errno> { checked(syscall4(sysabi::SYS_SIGACTION, sig, sysabi::SIG_IGN, 0, 0)) }
+pub fn default_signal(sig: u64) -> Result<u64, Errno> { checked(syscall4(sysabi::SYS_SIGACTION, sig, sysabi::SIG_DFL, 0, 0)) }
+/// The kernel enters here on the program's own stack, then `sigreturn` resumes where the signal arrived.
+extern "C" fn signal_trampoline(sig: u64, handler: u64, frame: u64) -> ! {
+    let f: fn(u64) = unsafe { core::mem::transmute(handler as usize) };
+    f(sig);
+    syscall(sysabi::SYS_SIGRETURN, frame, 0);
+    // Only reached if the saved frame was damaged.
+    exit(102)
+}
+/// Process group and session (ABI 1.5).
+pub fn pgid() -> u64 { syscall(sysabi::SYS_GETID, sysabi::ID_PGID, 0) }
+pub fn sid() -> u64 { syscall(sysabi::SYS_GETID, sysabi::ID_SID, 0) }
+pub fn set_pgid(pid: u32, pgid: u32) -> Result<(), Errno> { checked(syscall(sysabi::SYS_SETPGID, pid as u64, pgid as u64)).map(|_| ()) }
+pub fn new_session() -> Result<u64, Errno> { checked(syscall(sysabi::SYS_SETSID, 0, 0)) }
 /// From now on the kernel sends `exit <pid>` (from pid 0) when a child ends (ABI 1.5).
 pub fn notify_exits() -> Result<(), Errno> { checked(syscall4(sysabi::SYS_WAIT, 0, 0, sysabi::WNOTIFY, 0)).map(|_| ()) }
 /// Service manager only: publish the unit table that `services` shows (ABI 1.5).

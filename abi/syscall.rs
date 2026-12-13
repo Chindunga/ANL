@@ -70,6 +70,32 @@ pub const SYS_PAGEOUT: u64 = 0x97;
 pub const SYS_SVC_REPORT: u64 = 0x98;
 /// Largest unit table `svc_report` keeps, in bytes.
 pub const SVC_REPORT_MAX: usize = 2048;
+/// Signals (ABI 1.5): `sigaction(sig, handler, trampoline)` returns the previous handler.
+pub const SYS_SIGACTION: u64 = 0x99;
+/// Ends a signal handler: restores the frame the kernel saved on the user stack.
+pub const SYS_SIGRETURN: u64 = 0x9a;
+/// `setpgid(pid, pgid)`: pid 0 is the caller, pgid 0 makes a new group led by pid.
+pub const SYS_SETPGID: u64 = 0x9b;
+/// `setsid()`: a new session and group led by the caller; returns the session id.
+pub const SYS_SETSID: u64 = 0x9c;
+
+/// Signal numbers (the POSIX values). Others are refused with `Inval`.
+pub const SIGHUP: u64 = 1;
+pub const SIGINT: u64 = 2;
+pub const SIGKILL: u64 = 9;
+pub const SIGUSR1: u64 = 10;
+pub const SIGUSR2: u64 = 12;
+pub const SIGTERM: u64 = 15;
+pub const SIGCHLD: u64 = 17;
+/// Signals the kernel knows, as a bit mask (bit n = signal n).
+pub const SIG_KNOWN: u32 = (1 << 1) | (1 << 2) | (1 << 9) | (1 << 10) | (1 << 12) | (1 << 15) | (1 << 17);
+/// `sigaction` handler values: the default action, or ignore.
+pub const SIG_DFL: u64 = 0;
+pub const SIG_IGN: u64 = 1;
+/// `kill` flag in the signal argument: the pid is a process group id.
+pub const KILL_GROUP: u64 = 0x100;
+/// Bytes the kernel pushes for a signal frame (FPU area and registers).
+pub const SIGFRAME_BYTES: u64 = 672;
 /// Protection bits for `mmap` and `mprotect`. There is no execute bit: programs run only from signed images.
 pub const PROT_READ: u64 = 1;
 pub const PROT_WRITE: u64 = 2;
@@ -186,6 +212,9 @@ pub const ID_UID: u64 = 1;
 pub const ID_DECLARED: u64 = 2;
 pub const ID_PARENT: u64 = 3;
 pub const ID_GROUP: u64 = 4;
+/// Process group and session (ABI 1.5).
+pub const ID_PGID: u64 = 5;
+pub const ID_SID: u64 = 6;
 /// Selectors for `SYS_CLOCK`.
 pub const CLOCK_MONOTONIC_MS: u64 = 0;
 pub const CLOCK_UNIX_S: u64 = 1;
@@ -201,14 +230,14 @@ pub const MSG_MAX: usize = 120;
 /// Error numbers (returned negated).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
-pub enum Errno { Perm = 1, NoEnt = 2, Srch = 3, Again = 11, NoMem = 12, Acces = 13, Fault = 14, Exist = 17, Inval = 22, TooBig = 27, NoSys = 38, MsgSize = 90 }
+pub enum Errno { Perm = 1, NoEnt = 2, Srch = 3, Intr = 4, Again = 11, NoMem = 12, Acces = 13, Fault = 14, Exist = 17, Inval = 22, TooBig = 27, NoSys = 38, MsgSize = 90 }
 
 impl Errno {
     pub const fn ret(self) -> u64 { (-(self as i64)) as u64 }
     pub const fn text(self) -> &'static str {
         match self {
             Errno::NoEnt => "no such object", Errno::Acces => "access denied", Errno::Exist => "already exists", Errno::TooBig => "too large",
-            Errno::Perm => "not permitted", Errno::Srch => "no such process", Errno::Again => "try again",
+            Errno::Perm => "not permitted", Errno::Srch => "no such process", Errno::Again => "try again", Errno::Intr => "interrupted by a signal",
             Errno::NoMem => "out of memory", Errno::Fault => "bad address", Errno::Inval => "invalid argument",
             Errno::NoSys => "call not implemented", Errno::MsgSize => "message too long",
         }
@@ -216,7 +245,7 @@ impl Errno {
     pub const fn from_ret(r: u64) -> Option<Errno> {
         match (r as i64).wrapping_neg() {
             2 => Some(Errno::NoEnt), 13 => Some(Errno::Acces), 17 => Some(Errno::Exist), 27 => Some(Errno::TooBig),
-            1 => Some(Errno::Perm), 3 => Some(Errno::Srch), 11 => Some(Errno::Again), 12 => Some(Errno::NoMem),
+            1 => Some(Errno::Perm), 3 => Some(Errno::Srch), 4 => Some(Errno::Intr), 11 => Some(Errno::Again), 12 => Some(Errno::NoMem),
             14 => Some(Errno::Fault), 22 => Some(Errno::Inval), 38 => Some(Errno::NoSys), 90 => Some(Errno::MsgSize),
             _ => None,
         }
@@ -237,14 +266,18 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_CALL, name: "call", args: "req, len, reply, cap", class: Class::Service, who: Who::Any, about: "ask the system service (files, users, packages)" },
     Sys { nr: SYS_CPU, name: "cpu", args: "", class: Class::Process, who: Who::Any, about: "CPU the caller is running on" },
     Sys { nr: SYS_CONSOLE_ABI, name: "abi", args: "", class: Class::Process, who: Who::Any, about: "ABI version, major in the high 32 bits" },
-    Sys { nr: SYS_GETID, name: "getid", args: "which", class: Class::Process, who: Who::Any, about: "0 pid, 1 uid, 2 declared permission bits" },
+    Sys { nr: SYS_GETID, name: "getid", args: "which", class: Class::Process, who: Who::Any, about: "0 pid, 1 uid, 2 declared permission bits, 3 parent, 4 thread group, 5 process group, 6 session" },
     Sys { nr: SYS_CLOCK, name: "clock", args: "which", class: Class::Time, who: Who::Any, about: "0 monotonic ms, 1 Unix seconds" },
     Sys { nr: SYS_MEM_GROW, name: "mem_grow", args: "pages", class: Class::Memory, who: Who::Any, about: "map zeroed anonymous pages; returns their address" },
     Sys { nr: SYS_MEM_INFO, name: "mem_info", args: "", class: Class::Memory, who: Who::Any, about: "pages mapped to the caller, and the anonymous quota" },
     Sys { nr: SYS_MSG_SEND, name: "msg_send", args: "pid, ptr, len", class: Class::Ipc, who: Who::Any, about: "queue a message for a process of the same user (or from the admin)" },
     Sys { nr: SYS_MSG_RECV, name: "msg_recv", args: "buf, cap", class: Class::Ipc, who: Who::Any, about: "take the oldest message; sender pid first (4 bytes); timeout ms in the third argument blocks (ABI 1.2)" },
     Sys { nr: SYS_GETRANDOM, name: "getrandom", args: "buf, len", class: Class::Process, who: Who::Any, about: "fill a buffer (up to 256 bytes) from the CPU hardware generator; NoSys if the CPU has none" },
-    Sys { nr: SYS_KILL, name: "kill", args: "pid", class: Class::Process, who: Who::Any, about: "end a process of the same user (admin: any user process); drivers and the kernel are protected" },
+    Sys { nr: SYS_KILL, name: "kill", args: "pid, sig", class: Class::Process, who: Who::Any, about: "send a signal (0 or 9 ends it; 1, 2, 10, 12, 15, 17 run its handler or default action) to a process of the same user (admin: any user process); KILL_GROUP: pid is a process group; drivers, the kernel and initd are protected" },
+    Sys { nr: SYS_SIGACTION, name: "sigaction", args: "sig, handler, trampoline", class: Class::Process, who: Who::Any, about: "set a signal handler (0 default, 1 ignore); the kernel enters trampoline(sig, handler, frame) on the caller's stack; returns the old handler (ABI 1.5)" },
+    Sys { nr: SYS_SIGRETURN, name: "sigreturn", args: "frame", class: Class::Process, who: Who::Any, about: "end a signal handler and resume where the signal arrived; a call it interrupted returns Intr (ABI 1.5)" },
+    Sys { nr: SYS_SETPGID, name: "setpgid", args: "pid, pgid", class: Class::Process, who: Who::Any, about: "move the caller or one of its children into a process group of the same session (ABI 1.5)" },
+    Sys { nr: SYS_SETSID, name: "setsid", args: "", class: Class::Process, who: Who::Any, about: "start a new session and process group led by the caller (not already a group leader) (ABI 1.5)" },
     Sys { nr: SYS_MEM_SHRINK, name: "mem_shrink", args: "pages", class: Class::Memory, who: Who::Any, about: "release the newest anonymous pages (ABI 1.2)" },
     Sys { nr: SYS_SPAWN, name: "spawn", args: "name, len", class: Class::Process, who: Who::Any, about: "start a signed system program as a child of the caller (same user, at most 8 children); returns its pid" },
     Sys { nr: SYS_WAIT, name: "wait", args: "pid, status, flags", class: Class::Process, who: Who::Any, about: "collect a finished child (pid 0 = any); 64-bit exit code written to status; WNOHANG avoids blocking; WNOTIFY asks for an `exit <pid>` message from pid 0 whenever a child ends (ABI 1.5)" },
@@ -286,7 +319,7 @@ mod tests {
     }
     #[test]
     fn errno_round_trips() {
-        for e in [Errno::NoEnt, Errno::Acces, Errno::Exist, Errno::TooBig, Errno::Perm, Errno::Srch, Errno::Again, Errno::NoMem, Errno::Fault, Errno::Inval, Errno::NoSys, Errno::MsgSize] {
+        for e in [Errno::Intr, Errno::NoEnt, Errno::Acces, Errno::Exist, Errno::TooBig, Errno::Perm, Errno::Srch, Errno::Again, Errno::NoMem, Errno::Fault, Errno::Inval, Errno::NoSys, Errno::MsgSize] {
             assert!(is_error(e.ret())); assert_eq!(Errno::from_ret(e.ret()), Some(e));
         }
         assert!(!is_error(0) && !is_error(4096) && !is_error(1 << 40));

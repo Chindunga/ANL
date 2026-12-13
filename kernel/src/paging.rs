@@ -26,7 +26,7 @@ fn NX() -> u64 { NXBIT.load(Ordering::Relaxed) }
 const ADDR: u64 = 0x000F_FFFF_FFFF_F000 & !(1 << 63);
 pub const USER_SLOT: usize = 128;
 pub const USER_BASE: u64 = (USER_SLOT as u64) << 39;
-const USER_END: u64 = USER_BASE + (1 << 39);
+pub const USER_END: u64 = USER_BASE + (1 << 39);
 const MAX_PROGRAM_PAGES: usize = 512;
 const MAX_PROGRAM_TABLES: usize = 64;
 const MAX_TABLES: usize = 160;
