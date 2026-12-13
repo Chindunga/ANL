@@ -14,6 +14,8 @@ native-gpu-probe = []
 performance-live = []
 test-serial = []
 test-accounts = ["aush/test-accounts"]
+# Leave the kernel where the firmware loaded it (no KASLR move).
+no-kaslr = []
 
 [dependencies]
 uefi = { version = "0.35", default-features = false }

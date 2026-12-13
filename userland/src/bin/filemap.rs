@@ -101,17 +101,27 @@ fn main() -> i32 {
             ok("a second process sees the write through its own mapping", code == 0);
             let reply = (0..12).all(|i| unsafe { m.add(64 + i).read() } == b"kid was here"[i]);
             ok("its write is seen here without msync", reply);
+            // Page cache: `read` goes through the mapped pages, and `put` changes them.
             let mut before = [0u8; 1024];
             let _ = call_text(0x13, &[path], &mut before);
-            ok("the file on disk is unchanged before msync", core::str::from_utf8(&before).unwrap_or("").contains("MAPPED file contents"));
+            ok("a read sees the shared pages before msync", core::str::from_utf8(&before).unwrap_or("").contains("SHARED file contents"));
             ok("msync of the shared mapping", msync(m).is_ok());
             let mut after = [0u8; 1024];
             let _ = call_text(0x13, &[path], &mut after);
             ok("msync wrote the shared pages to the file", core::str::from_utf8(&after).unwrap_or("").contains("SHARED file contents"));
+            let _ = call_text(0x16, &[path, "put through the cache"], &mut after);
+            let put = b"put through the cache";
+            ok("a put is seen in the mapping at once", (0..put.len()).all(|i| unsafe { m.add(i).read() } == put[i]));
+            // The last writable mapping goes: the kernel writes the pages back without msync.
+            unsafe { core::ptr::copy_nonoverlapping(b"UNMAPPED".as_ptr(), m, 8); }
             ok("unmapped", munmap(m, 4096).is_ok());
-            // The last mapping is gone, so the shared copy is gone too: a new mapping reads the file again.
+            sleep(300);
+            let mut back = [0u8; 1024];
+            let _ = call_text(0x13, &[path], &mut back);
+            ok("unmapping wrote the pages back", core::str::from_utf8(&back).unwrap_or("").contains("UNMAPPEDugh the cache"));
+            // The last mapping is gone, so the cached copy is gone too: a new mapping reads the file again.
             if let Ok(m2) = mmap_file_shared(path, 4096, false, false) {
-                ok("a new shared mapping reads the file again", (0..6).all(|i| unsafe { m2.add(i).read() } == b"SHARED"[i]) && unsafe { m2.add(64).read() } != b'k');
+                ok("a new shared mapping reads the file again", (0..8).all(|i| unsafe { m2.add(i).read() } == b"UNMAPPED"[i]) && unsafe { m2.add(64).read() } != b'k');
                 let _ = munmap(m2, 4096);
             }
         }

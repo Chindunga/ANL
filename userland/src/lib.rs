@@ -44,6 +44,26 @@ pub fn kill(pid: u32) -> Result<(), Errno> { checked(syscall(sysabi::SYS_KILL, p
 pub fn spawn(name: &str) -> Result<u32, Errno> { checked(syscall4(sysabi::SYS_SPAWN, name.as_ptr() as u64, name.len() as u64, 0, 0)).map(|p| p as u32) }
 /// Starts a signed program or package file by absolute path, read with this process's rights (ABI 1.5).
 pub fn spawn_path(path: &str) -> Result<u32, Errno> { checked(syscall4(sysabi::SYS_SPAWN, path.as_ptr() as u64, path.len() as u64, sysabi::SPAWN_PATH, 0)).map(|p| p as u32) }
+/// Starts a signed system program and moves handle `h` into it as its handle 0 (ABI 1.6 `SPAWN_HANDLE`).
+pub fn spawn_with_handle(name: &str, h: u32) -> Result<u32, Errno> { checked(syscall4(sysabi::SYS_SPAWN, name.as_ptr() as u64, name.len() as u64, sysabi::SPAWN_HANDLE, h as u64)).map(|p| p as u32) }
+/// Makes a channel (ABI 1.6); returns its two endpoint handles.
+pub fn chan_create() -> Result<(u32, u32), Errno> {
+    let mut out = [0u32; 2];
+    checked(syscall(sysabi::SYS_CHAN_CREATE, out.as_mut_ptr() as u64, 0)).map(|_| (out[0], out[1]))
+}
+/// Sends `data` (up to 4096 bytes) and moves the handles `hs` (up to 4) to the other end.
+pub fn chan_write(h: u32, data: &[u8], hs: &[u32]) -> Result<(), Errno> {
+    checked(syscall6(sysabi::SYS_CHAN_WRITE, h as u64, data.as_ptr() as u64, data.len() as u64, hs.as_ptr() as u64, hs.len() as u64, 0)).map(|_| ())
+}
+/// Takes the next message: (bytes, handles received into `hs`). `Again` when empty, `Pipe` when the other end is gone.
+pub fn chan_read(h: u32, buf: &mut [u8], hs: &mut [u32]) -> Result<(usize, usize), Errno> {
+    let r = checked(syscall6(sysabi::SYS_CHAN_READ, h as u64, buf.as_mut_ptr() as u64, buf.len() as u64, hs.as_mut_ptr() as u64, hs.len() as u64, 0))?;
+    Ok(((r & 0xFFFF_FFFF) as usize, (r >> 32) as usize))
+}
+/// Waits until one of `hs` (handles, or `sysabi::WAIT_MAILBOX`) has something; returns its index. `Again` after `ms`.
+pub fn chan_wait(hs: &[u32], ms: u64) -> Result<usize, Errno> { checked(syscall4(sysabi::SYS_CHAN_WAIT, hs.as_ptr() as u64, hs.len() as u64, ms, 0)).map(|i| i as usize) }
+/// Closes a handle.
+pub fn handle_close(h: u32) -> Result<(), Errno> { checked(syscall(sysabi::SYS_HANDLE_CLOSE, h as u64, 0)).map(|_| ()) }
 /// Waits for a child (`pid` 0 = any) and returns (its pid, exit code).
 pub fn wait(pid: u32) -> Result<(u32, i64), Errno> { wait_flags(pid, 0) }
 /// Like [`wait`] but returns `Err(Again)` when no child has finished yet.
@@ -143,8 +163,9 @@ pub fn mmap_file(path: &str, len: usize, write: bool) -> Result<*mut u8, Errno> 
 pub fn mmap_file_writeback(path: &str, len: usize) -> Result<*mut u8, Errno> {
     checked(syscall6(sysabi::SYS_MMAP, 0, len as u64, sysabi::PROT_READ | sysabi::PROT_WRITE, sysabi::MAP_FILE | sysabi::MAP_WRITEBACK, path.as_ptr() as u64, path.len() as u64)).map(|a| a as *mut u8)
 }
-/// Maps the user's one shared copy of a file (ABI 1.5 `MAP_SHARED`): other processes of the same user mapping the
-/// path see writes at once. With `writeback`, `msync` writes the shared pages to the file.
+/// Maps a file's page-cache entry (ABI 1.5 `MAP_SHARED`): every process mapping the path sees writes at once, and
+/// `read`/`put` go through it. With `writeback`, `msync` writes the pages to the file now; otherwise the last
+/// writable mapping writes them back when it goes.
 pub fn mmap_file_shared(path: &str, len: usize, write: bool, writeback: bool) -> Result<*mut u8, Errno> {
     let flags = sysabi::MAP_FILE | sysabi::MAP_SHARED | if writeback { sysabi::MAP_WRITEBACK } else { 0 };
     checked(syscall6(sysabi::SYS_MMAP, 0, len as u64, sysabi::PROT_READ | if write { sysabi::PROT_WRITE } else { 0 }, flags, path.as_ptr() as u64, path.len() as u64)).map(|a| a as *mut u8)

@@ -146,7 +146,11 @@ Every application processor reads back its control registers after hardening its
 
 `mmap` flag `MAP_WRITEBACK` (64), with `MAP_FILE` and `PROT_WRITE`, keeps the file's path with the mapping. The mapping is still a private copy read at map time, so the file only changes when the program calls `msync(addr)` (0x9e) with the mapping's start address. The kernel task then writes the mapped bytes over the start of the file, keeps anything after them, and syncs the volume. It returns the number of bytes written. `msync` follows the rules of `put`: an app or built-in program may always write in its own data folders, needs the write permission elsewhere, and the file system's own write check applies (`Acces`). Unmapping any part of the mapping ends write-back (`Inval`). There is no automatic write-back on unmap or exit, and two mappings of one file do not see each other's changes (no shared page cache).
 
-Shared file mappings: `mmap` flag `MAP_SHARED` (128), only with `MAP_FILE`, maps the user's one shared copy of the file instead of a private snapshot. The first mapping reads the file (same permission check as a private mapping) into a file object kept with the shared-memory objects; later mappings of the same plain absolute path by processes of the same user get the same frames, so writes are seen by all of them at once. Paths with `//`, `.` parts or a trailing slash are refused (`Inval`) so one file has one copy. With `MAP_WRITEBACK`, `msync` writes the shared pages to the file under the caller's rights. The copy is freed with its last mapping and unsynced changes are lost. Each user gets their own copy, so one user's writes never reach another user's view without passing the file's write check through `msync`. The file system does not read through the copy: `read` sees the file as last written. At most 16 shared file copies exist at once, and they count against the memory budget like shared-memory objects. `filemap` checks it by starting a second `filemap`, which finds the parent's write in its own mapping and answers through it.
+Shared file mappings and the page cache: `mmap` flag `MAP_SHARED` (128), only with `MAP_FILE`, maps the file's page-cache entry instead of a private snapshot. The first mapping reads the file, with the same permission check as a private mapping, into an entry kept with the shared-memory objects and keyed by the normalised path. Later mappings of that file, by any process of any user that passes the read check, get the same frames, so writes are seen everywhere at once. A writable shared mapping also needs write access: the rules of `put` for apps, then `Vfs::check_write` (the file system's own rule, without writing).
+
+While the entry exists, the file system uses it through the `vfs::PageCache` hook. `read_file` checks access on the volume as before, then returns the cached bytes. Every successful `write_file` (replace or append) updates the cached pages, so mappings see a `put` at once. `rename` and `remove` cut the entry off: its mappings keep their pages, nobody else sees them, and nothing is written back. A write that makes the file bigger than the entry's pages cuts it off too.
+
+With `MAP_WRITEBACK`, `msync` writes the pages to the file at once. Otherwise, when the last mapping of an entry that was ever mapped writable goes away, the kernel task writes its pages back under the rights of the last writable mapper (checked at map time) and frees them (`pcache: wrote N bytes back` in test builds). Mapping the file again before that happens revives the entry. Entries exist only while mapped: at most 16, of up to 64 pages, counted against the memory budget. `filemap` checks all of this with a second `filemap` process, a `read` and a `put` while mapped, and the write-back on unmap.
 
 A program's own data folders (`~/Library/Application Support/<name>` and `~/Library/Preferences/<name>`, with the folders above them) are now made, as the user, the first time one of its calls is allowed there. Before, built-in programs could not create them, so `filemap` never reached its allowed path.
 
@@ -156,10 +160,40 @@ Every ordinary kernel heap block (alignment up to 16 bytes, which is almost all 
 
 Blocks of up to 512 bytes (header and red zone included) come from slab caches: 11 size classes from 48 to 512 bytes, each a list of 4 KiB pages taken from the heap and cut into equal slots. A freed slot keeps its header, red zone and poison and goes to the front of its class's free list (linked through the slot's first 8 bytes), so the checks above still apply and the next allocation of that size reuses it at once. Pages stay with their class. Before, the linked-list allocator walked and split its free list on every small allocation and fragmented under spawn-heavy loads. Boot line: `[ ok ] Kernel heap: slab caches for blocks up to 512 bytes in 11 size classes`.
 
-Not done: slab caches per object type (the classes are by size only), giving empty slab pages back, checks of blocks that are never freed, and KASLR (the firmware places the kernel image).
+Not done: slab caches per object type (the classes are by size only), giving empty slab pages back, and checks of blocks that are never freed.
+
+### KASLR
+
+The firmware loads the kernel at nearly the same address every boot (0x3cb04000 in QEMU). So the first thing `efi_main` does, before anything keeps a pointer into the image, is move it:
+
+1. It picks a random 4 KiB-aligned place where the whole image fits in free memory between 16 MiB and 4 GiB, using the CPU's random generator and the firmware's memory map. With 1 GiB of RAM that is about 250,000 places, roughly 18 bits.
+2. It allocates that place, copies the loaded image there (statics included) and applies the image's PE base relocations (`arch::pe::relocate`, every DIR64 slot moved by the distance).
+3. It calls `kernel_main` in the copy.
+
+The page tables, W^X layout and everything after use the copy. Once the kernel's own page tables are in place, the firmware's copy is filled with 0xCC (it is mapped writable and non-executable). Until then it stays intact, because a failure before leaving boot services returns through it. The boot log names both addresses: `[ ok ] KASLR: kernel image (5784 KiB) moved from 0x3cb04000 to 0x2b689000 at boot; the firmware's copy is wiped`. Without a random generator, a relocation table or room, the kernel stays where it was loaded and says so. The `no-kaslr` feature turns the move off.
+
+Limits: the kernel runs identity mapped, so the randomised physical address is also its virtual address, and any leak of a kernel pointer gives it away. The heap, page tables and stacks are placed by the firmware's allocator, not randomised. QEMU test `ONLY=kaslr` boots twice and requires two different addresses; `arch::pe` host tests cover the relocation parser.
 
 ### Global commit accounting
 
 The kernel counts the pages promised to all processes: every mapping, touched or not, grown heaps and shared objects. A new mapping that would take this past `COMMIT_LIMIT_PAGES` (four times the 48 MiB user budget, 192 MiB) is refused with `NoMem`, so untouched mappings cannot promise far more memory than exists. Below the limit the per-user budget, reclaim and the out-of-memory policy work as before. `mem_stat` selectors 20 and 21 return the committed pages and the limit. Program `lazymap` builds a chain of processes that each map 16 MiB without touching it, and reports where the kernel refused.
 
 The limit is fixed: it is not scaled to installed memory or swap size, and there is no strict (no overcommit) mode.
+
+## ABI 1.6 additions (unreleased)
+
+### Channels and handles
+
+A channel is a kernel object with two endpoints. `chan_create` (0x9f) makes one and gives the caller two handles, small numbers in the process's handle table (at most 64 per process, 256 channels in the system).
+
+- **`chan_write` (0xa0):** queues a message of up to 4096 bytes on the other end, with up to 4 handles. The handles move out of the sender's table and into the reader's when it reads the message, so a channel end can be passed to another process (capability transfer). An end cannot be sent through itself. A direction holds at most 16 messages and 64 KiB, after which writes get `Again`.
+- **`chan_read` (0xa1):** takes the next message and returns its length, with the number of handles received in the high 32 bits. A message that does not fit the buffer stays queued (`MsgSize`). An empty channel reads `Again`; once the other end is closed and nothing is left, `Pipe` (new errno 32).
+- **`chan_wait` (0xa2):** watches up to 8 handles, plus `WAIT_MAILBOX` for the process's old message queue (`msg_send`/`msg_recv`). It returns the index of the first one with a message or a closed peer, or `Again` at the deadline (0 polls). A blocked waiter is made to issue the call again when something arrives on a watched channel or in its queue, keeping its original deadline, so the answer always reflects the current state. Signals end the wait with `Intr`.
+- **`handle_close` (0xa3):** closes a handle. When a process ends, all its handles are closed at once and waiters on the other ends wake. A channel is freed when both ends are closed; handles still queued inside it are closed with it.
+- **Unknown handles:** an unknown handle is `BadF` (new errno 9).
+
+`spawn` flag `SPAWN_HANDLE` (2) moves the handle given as the fourth argument into the child as its handle 0. Program spawns now create the child held and release it only after its parent, process group, nice value and handle are set, so a child can no longer run its first instructions before them. App packages also get their declared permissions before running now.
+
+Channels are per process, not per user: whoever holds a handle may use it. A process gets a handle only by making a channel, receiving one in a message or being started with one, so access follows from who was given what.
+
+Program `chantest` covers large messages, the queue and buffer limits, timeouts, bad handles, passing an end to `chankid` at spawn and another inside a message, one wait across a channel and the message queue, closing by hand and by ending, and the handle limit (QEMU `process` test).

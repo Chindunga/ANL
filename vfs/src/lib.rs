@@ -272,6 +272,20 @@ enum At { Root, Media, Vol(usize, String) }
 pub struct Vfs<D: BlockDevice> {
     pub root: AuraFs<D>,
     pub mounts: Vec<Mount>,
+    /// The kernel's page cache, if it has one: files held there (because they are mapped) are read from it and
+    /// kept up to date by every write, so `read`, `put` and mappings see the same bytes.
+    pub cache: Option<&'static dyn PageCache>,
+}
+
+/// Files the page cache holds, by normalised absolute path. The file system still does every permission check:
+/// a read goes to the volume first and only its bytes are replaced from the cache.
+pub trait PageCache {
+    /// The cached contents of `path`, if the cache holds it.
+    fn read(&self, path: &str) -> Option<Vec<u8>>;
+    /// `path` was written (replaced, or `append`ed to) with `data`.
+    fn wrote(&self, path: &str, data: &[u8], append: bool);
+    /// `path`, or everything under it, was removed or renamed: drop it from the cache.
+    fn gone(&self, path: &str);
 }
 
 impl<D: BlockDevice> Deref for Vfs<D> { type Target = AuraFs<D>; fn deref(&self) -> &AuraFs<D> { &self.root } }
@@ -282,7 +296,7 @@ fn dir_listing(name: &str, a: Access) -> Listing {
 }
 
 impl<D: BlockDevice> Vfs<D> {
-    pub fn new(root: AuraFs<D>) -> Self { Self { root, mounts: Vec::new() } }
+    pub fn new(root: AuraFs<D>) -> Self { Self { root, mounts: Vec::new(), cache: None } }
     /// Syncs every mount and returns the root's device.
     pub fn into_device(mut self) -> D { let _ = self.sync_all(); self.root.into_device() }
 
@@ -431,11 +445,12 @@ impl<D: BlockDevice> Vfs<D> {
 
     pub fn read_file(&mut self, c: &Cred, path: &str) -> Result<Vec<u8>> {
         let p = normalize("/", path);
-        match self.at(&p) {
+        let disk = match self.at(&p) {
             At::Root => self.root.read_file(c, &p),
             At::Media => Err(FsError::IsDir),
             At::Vol(i, rel) => self.vol_for(c, i, false)?.vol.read(&rel),
-        }
+        }?;
+        Ok(self.cache.and_then(|pc| pc.read(&p)).unwrap_or(disk))
     }
 
     pub fn write_file(&mut self, c: &Cred, path: &str, data: &[u8], append: bool) -> Result<()> {
@@ -444,6 +459,26 @@ impl<D: BlockDevice> Vfs<D> {
             At::Root => self.root.write_file(c, &p, data, append),
             At::Media => Err(FsError::IsDir),
             At::Vol(i, rel) => { if rel == "/" { return Err(FsError::IsDir); } let m = self.vol_for(c, i, true)?; m.vol.write(&rel, data, append)?; m.vol.sync() }
+        }?;
+        if let Some(pc) = self.cache { pc.wrote(&p, data, append); }
+        Ok(())
+    }
+
+    /// Whether `c` may write the existing file `path` (the check `write_file` would make), without writing.
+    pub fn check_write(&mut self, c: &Cred, path: &str) -> Result<()> {
+        let p = normalize("/", path);
+        match self.at(&p) {
+            At::Root => {
+                let st = self.root.stat(c, &p)?;
+                if st.kind == NodeKind::Dir { return Err(FsError::IsDir); }
+                if c.admin || (st.sphere != Sphere::System && st.owner == c.uid) { Ok(()) } else { Err(FsError::Denied) }
+            }
+            At::Media => Err(FsError::IsDir),
+            At::Vol(i, rel) => {
+                if rel == "/" { return Err(FsError::IsDir); }
+                let m = self.vol_for(c, i, true)?;
+                if m.vol.stat(&rel)?.dir { Err(FsError::IsDir) } else { Ok(()) }
+            }
         }
     }
 
@@ -474,11 +509,21 @@ impl<D: BlockDevice> Vfs<D> {
             At::Root => self.root.remove(c, &p),
             At::Media => Err(FsError::Denied),
             At::Vol(i, rel) => { if rel == "/" { return Err(FsError::Busy); } let m = self.vol_for(c, i, true)?; m.vol.remove(&rel)?; m.vol.sync() }
-        }
+        }?;
+        if let Some(pc) = self.cache { pc.gone(&p); }
+        Ok(())
     }
 
     pub fn rename(&mut self, c: &Cred, from: &str, to: &str) -> Result<()> {
         let (f, t) = (normalize("/", from), normalize("/", to));
+        self.rename_inner(c, &f, &t)?;
+        // Both names: the old one no longer holds this file, the new one no longer holds what it held.
+        if let Some(pc) = self.cache { pc.gone(&f); pc.gone(&t); }
+        Ok(())
+    }
+
+    fn rename_inner(&mut self, c: &Cred, f: &str, t: &str) -> Result<()> {
+        let (f, t) = (f.to_string(), t.to_string());
         match (self.at(&f), self.at(&t)) {
             (At::Root, At::Root) => self.root.rename(c, &f, &t),
             (At::Vol(i, a), At::Vol(j, b)) if i == j => {

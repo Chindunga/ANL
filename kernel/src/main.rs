@@ -16,6 +16,7 @@ mod hw;
 mod paging;
 mod proc;
 mod shm;
+mod chan;
 mod swap;
 mod keyboard;
 mod mouse;
@@ -57,13 +58,17 @@ static FONT_MONO: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regul
 static SIGNING_PUB: &[u8; 32] = include_bytes!("../../target/keys/signing.pub");
 
 /// Starts a signed program image or a signed app package for a user (the shell's `run` and `spawn` by path).
-fn start_image(name: &str, image: &[u8], uid: u32, user: &str) -> Result<u32, String> {
+fn start_image(name: &str, image: &[u8], uid: u32, user: &str) -> Result<u32, String> { start_image_as(name, image, uid, user, false) }
+
+/// `start_image`; with `held` the process waits for `proc::release` before its first instruction.
+fn start_image_as(name: &str, image: &[u8], uid: u32, user: &str, held: bool) -> Result<u32, String> {
+    let start = |n: &str, elf: &[u8]| if held { proc::spawn_held(n, elf, uid, user) } else { proc::spawn(n, elf, uid, user) };
     if apppkg::is_package(image) {
         let pkg = apppkg::open(SIGNING_PUB, image).map_err(|e| {
             serial::write_line(&format!("[deny] exec {}: {}", name, e));
             format!("{}: {}; refused", name, e)
         })?;
-        let pid = proc::spawn(&pkg.manifest.name, pkg.elf, uid, user)?;
+        let pid = start(&pkg.manifest.name, pkg.elf)?;
         proc::set_declared(pid, pkg.manifest.perms.0);
         serial::write_line(&format!("proc: spawned app {} {} pid {} uid {} declares {}", pkg.manifest.name, pkg.manifest.version_text(), pid, uid, pkg.manifest.perms.list()));
         return Ok(pid);
@@ -73,7 +78,7 @@ fn start_image(name: &str, image: &[u8], uid: u32, user: &str) -> Result<u32, St
         return Err(if pid != 0 { format!("initd is started by the kernel at boot and is running as pid {}", pid) }
             else { String::from("initd is started by the kernel at boot; it is not running (see `services`)") });
     }
-    let pid = proc::spawn(name, verified(name, image)?, uid, user)?;
+    let pid = start(name, verified(name, image)?)?;
     serial::write_line(&format!("proc: spawned {} pid {} uid {}", name, pid, uid));
     Ok(pid)
 }
@@ -130,7 +135,7 @@ macro_rules! svclog {
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 43] = [
+static PROGRAMS: [(&str, &[u8]); 45] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -157,6 +162,8 @@ static PROGRAMS: [(&str, &[u8]); 43] = [
     ("spintest", include_bytes!("../../target/signed/spintest")),
     ("synchog", include_bytes!("../../target/signed/synchog")),
     ("synctest", include_bytes!("../../target/signed/synctest")),
+    ("chantest", include_bytes!("../../target/signed/chantest")),
+    ("chankid", include_bytes!("../../target/signed/chankid")),
     ("threadmem", include_bytes!("../../target/signed/threadmem")),
     ("blockhog", include_bytes!("../../target/signed/blockhog")),
     ("blocktest", include_bytes!("../../target/signed/blocktest")),
@@ -1132,10 +1139,73 @@ fn ram_framebuffer(w: usize, h: usize) -> video::Framebuffer {
     video::Framebuffer { ptr: p.as_ptr() as *mut u32, w, h, stride: w, rgb: false, shadow: true }
 }
 
+/// KASLR: where the firmware loaded the kernel, where it runs now, and the image size (all 0 if it did not move).
+static KASLR: [core::sync::atomic::AtomicU64; 3] = [const { core::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// KASLR: copies the kernel image to a random free place between 16 MiB and 4 GiB (4 KiB steps, chosen with the
+/// CPU's random generator), applies the image's base relocations to the copy, and returns (old, new, size).
+/// Runs first, before anything keeps a pointer into the image; None leaves the kernel where the firmware put it.
+fn kaslr_move() -> Option<(u64, u64, u64)> {
+    use uefi::proto::loaded_image::LoadedImage;
+    let (base, size) = {
+        let loaded = boot::open_protocol_exclusive::<LoadedImage>(boot::image_handle()).ok()?;
+        let (b, s) = loaded.info();
+        (b as u64, s)
+    };
+    if base % 4096 != 0 || size < 4096 { return None; }
+    let header = unsafe { core::slice::from_raw_parts(base as *const u8, 4096) };
+    let (rva, rsize) = arch::pe::reloc_dir(header)?;
+    let size = size.div_ceil(4096) * 4096;
+    let seed = hardware_entropy()?;
+    let (lo_limit, hi_limit) = (16u64 << 20, 4u64 << 30);
+    let map = boot::memory_map(MemoryType::LOADER_DATA).ok()?;
+    // Every 4 KiB-aligned place in free memory where the whole image fits; pick one of them at random.
+    let slots = |d: &uefi::mem::memory_map::MemoryDescriptor| -> u64 {
+        if d.ty != MemoryType::CONVENTIONAL { return 0; }
+        let lo = d.phys_start.max(lo_limit);
+        let hi = (d.phys_start + d.page_count * 4096).min(hi_limit);
+        if hi < lo + size { 0 } else { (hi - lo - size) / 4096 + 1 }
+    };
+    let total: u64 = map.entries().map(slots).sum();
+    if total == 0 { return None; }
+    let mut pick = seed % total;
+    let mut new = 0;
+    for d in map.entries() {
+        let n = slots(d);
+        if pick < n { new = d.phys_start.max(lo_limit) + pick * 4096; break; }
+        pick -= n;
+    }
+    drop(map);
+    if new == 0 || new == base { return None; }
+    let pages = (size / 4096) as usize;
+    let dst = boot::allocate_pages(AllocateType::Address(new), MemoryType::LOADER_CODE, pages).ok()?;
+    let copy = unsafe {
+        core::ptr::copy_nonoverlapping(base as *const u8, dst.as_ptr(), size as usize);
+        core::slice::from_raw_parts_mut(dst.as_ptr(), size as usize)
+    };
+    if arch::pe::relocate(copy, rva, rsize, new.wrapping_sub(base)).is_none() {
+        unsafe { let _ = boot::free_pages(dst, pages); }
+        return None;
+    }
+    Some((base, new, size))
+}
+
 #[entry]
 fn efi_main() -> Status {
     serial::init();
     serial::write_line("");
+    // Continue in a copy of the kernel at a random address; the firmware's copy is wiped once the kernel's own
+    // page tables are in place (a failure on the way returns through it, so it stays intact until then).
+    if let Some((old, new, size)) = if cfg!(feature = "no-kaslr") { None } else { kaslr_move() } {
+        let at = (kernel_main as usize as u64).wrapping_add(new.wrapping_sub(old));
+        let main: extern "C" fn(u64, u64, u64) -> Status = unsafe { core::mem::transmute(at as usize) };
+        return main(old, new, size);
+    }
+    kernel_main(0, 0, 0)
+}
+
+extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
+    for (k, v) in [old, new, size].into_iter().enumerate() { KASLR[k].store(v, Ordering::Relaxed); }
     let fw_flag = |name| {
         let mut byte = [0u8; 1];
         uefi::runtime::get_variable(name, &uefi::runtime::VariableVendor::GLOBAL_VARIABLE, &mut byte)
@@ -1156,6 +1226,8 @@ fn efi_main() -> Status {
             return Status::LOAD_ERROR;
         };
         let (base, size) = loaded.info();
+        // After the KASLR move the kernel runs from its copy, not from where the firmware loaded it.
+        let (base, size) = if new != 0 { (new as *const core::ffi::c_void, size) } else { (base, size) };
         if base.is_null() || base as u64 % 4096 != 0 || size < 4096 { return Status::LOAD_ERROR; }
         // Only borrow the header, not sections containing mutable statics.
         let header = unsafe { core::slice::from_raw_parts(base.cast::<u8>(), 4096) };
@@ -1272,6 +1344,16 @@ fn efi_main() -> Status {
     assert!(hard.nx && arch::supervisor_write_protected() && paging::image_permissions_match(&image));
     klog!("[ ok ] Paging: own PML4, {} GiB identity-mapped", gib);
     klog!("[ ok ] NX: EFER.NXE on; kernel image W^X, supervisor write protection; {} AP/S3 trampoline exceptions", low.len());
+    let (k_old, k_new, k_size) = (KASLR[0].load(Ordering::Relaxed), KASLR[1].load(Ordering::Relaxed), KASLR[2].load(Ordering::Relaxed));
+    if k_new != 0 {
+        // Nothing runs from the firmware's copy any more: fill it with breakpoints so it offers no code to reuse.
+        unsafe { core::ptr::write_bytes(k_old as *mut u8, 0xCC, k_size as usize) };
+        klog!("[ ok ] KASLR: kernel image ({} KiB) moved from {:#x} to {:#x} at boot; the firmware's copy is wiped", k_size / 1024, k_old, k_new);
+    } else if cfg!(feature = "no-kaslr") {
+        klog!("[info] KASLR: off in this build; kernel image at {:#x}", image.base);
+    } else {
+        klog!("[warn] KASLR: kernel image left at {:#x} (no random generator, relocation table or free room)", image.base);
+    }
     klog!("{} SMEP {}, SMAP {}, UMIP {}: the kernel cannot run or touch user pages directly",
         if hard.smep && hard.smap { "[ ok ]" } else { "[warn]" }, onoff(hard.smep), onoff(hard.smap), onoff(hard.umip));
     if !fb.shadow { paging::map_mmio(fb.ptr as u64, (fb.stride * fb.h * 4) as u64); }
@@ -1384,6 +1466,8 @@ fn efi_main() -> Status {
     {
         let mut drives = core::mem::take(&mut session.host.hw.drives);
         mount_others(&mut session.fs, others, &mut drives, now.epoch(), &mut session.host.swap);
+        // Files mapped shared are read and written through the kernel's page cache.
+        session.fs.cache = Some(&shm::CACHE);
         session.host.hw.drives = drives;
         mount_usb_sticks(&mut session, now.epoch());
         session.mounts_changed();
@@ -1611,16 +1695,27 @@ fn efi_main() -> Status {
             redraw = Redraw::Full;
         }
         udrv::serve(media_topology, &mut |l| klog!("{}", l));
+        // Page-cache entries whose last writable mapping went away: write them back with that user's rights (the
+        // write was checked when the mapping was made). The mapped bytes replace the start of the file.
+        for (path, uid, data) in shm::take_writebacks() {
+            let Some(acc) = session.s.accounts.iter().find(|a| a.uid == uid).cloned() else { continue };
+            let cred = Cred { uid: acc.uid, admin: acc.admin };
+            let mut out = session.s.fs.read_file(&cred, &path).unwrap_or_default();
+            if out.len() < data.len() { out.resize(data.len(), 0); }
+            out[..data.len()].copy_from_slice(&data);
+            let ok = session.s.fs.write_file(&cred, &path, &out, false).is_ok() && session.s.fs.sync_all().is_ok();
+            if TEST_SERIAL { serial::write_line(&format!("pcache: wrote {} bytes back to {} as uid {}: {}", data.len(), path, uid, if ok { "ok" } else { "failed" })); }
+        }
         proc::serve_memory(&mut |name, file, uid, user| {
             use proc::sysabi::Errno;
             if let Some(image) = file {
                 // A program or package file: signed by the build key, under its own name.
-                let pid = start_image(name, image, uid, user).map_err(|e| if e.contains("refused") { Errno::Acces } else { Errno::NoMem })?;
+                let pid = start_image_as(name, image, uid, user, true).map_err(|e| if e.contains("refused") { Errno::Acces } else { Errno::NoMem })?;
                 serial::write_line(&format!("proc: spawned {} pid {} uid {} (from a file, by a program)", name, pid, uid));
                 return Ok(pid);
             }
             let Some((_, img)) = PROGRAMS.iter().find(|(n, _)| *n == name) else { return Err(Errno::Srch) };
-            let pid = proc::spawn(name, verified(name, img).map_err(|_| Errno::Acces)?, uid, user).map_err(|_| Errno::NoMem)?;
+            let pid = proc::spawn_held(name, verified(name, img).map_err(|_| Errno::Acces)?, uid, user).map_err(|_| Errno::NoMem)?;
             serial::write_line(&format!("proc: spawned {} pid {} uid {} (by a program)", name, pid, uid));
             Ok(pid)
         }, &mut |pid, path, uid, _user, op| {
@@ -1634,12 +1729,13 @@ fn efi_main() -> Status {
             let (effective, blocked) = session.s.app_access(uid, &app, declared);
             let caller = apppkg::Caller { app: &app, home: &acc.home, declared: apppkg::Perms(declared), effective, blocked };
             let resolve = |p: &str| String::from(p);
-            let call = if matches!(op, FileOp::Write(_)) { aush::calls::PUT } else { aush::calls::READ };
+            let call = if matches!(op, FileOp::Write(_) | FileOp::MapWrite) { aush::calls::PUT } else { aush::calls::READ };
             let exempt = matches!(op, FileOp::Exec) && !proc::is_app(pid);
             if !exempt && apppkg::check(&caller, call, &[path], &resolve) != apppkg::Verdict::Allow { return Err(Errno::Perm); }
             let cred = Cred { uid: acc.uid, admin: acc.admin };
             let fs_err = |e: aurafs::FsError| match e { aurafs::FsError::Denied | aurafs::FsError::ReadOnly => Errno::Acces, aurafs::FsError::NotFound => Errno::NoEnt, _ => Errno::Inval };
             let current = session.s.fs.read_file(&cred, path).map_err(fs_err)?;
+            if matches!(op, FileOp::MapWrite) { session.s.fs.check_write(&cred, path).map_err(fs_err)?; }
             let FileOp::Write(data) = op else { return Ok(current) };
             // The mapped bytes replace the start of the file; anything after them stays.
             let mut out = current;

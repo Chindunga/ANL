@@ -1461,6 +1461,16 @@ def process_smoke():
                     r"spawner: spin killed collected, code -9", r"spawner: burn collected, code -24", r"ninth child refused", r"CPU 0 is reserved", r"pinned to CPU 1", r"CPU now 1"]:
             require(pat, n)
         # ABI 1.5: signals, process groups and sessions.
+        # ABI 1.6 channels: large messages, limits, capability transfer to a child, a wait across sources, closing.
+        n = q.mark(); q.run("run chantest"); wait_for(r"chantest: done", n, 120)
+        for pat in ["a 4096-byte message arrives whole", "4097 bytes are refused", "the queue holds 16 messages, then Again", "an empty channel reads Again",
+                    "a small buffer is refused and the message stays", "polling an idle channel is Again", "a wait times out after its deadline",
+                    "an unknown handle is BadF", "an end cannot be sent through itself", "the handle left this process with the child",
+                    "a handle sent along with a message", "the sent handle left this process", "the child answered on its handle 0",
+                    "the child answered through the handle it was sent", "one wait covers a channel and the message queue", "closing an end",
+                    "the child read what was left, then saw the end closed", "an ended process's handles are closed", "the handle table is limited",
+                    "handles are reusable after closing"]:
+            if not re.search(r"chantest: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"chantest: {pat}")
         n = q.mark(); q.run("run sigtest", r"sigtest: done")
         for pat in [r"sigtest: USR1 handler ran once", r"sigtest: USR2 ignored, still running", r"sigkid\[\d+\]: group \d+, session \d+, parent \d+",
                     r"sigkid: TERM handled, wait interrupted", r"sigtest: sigkid exited with code 7", r"sigtest: spin ended by TERM with code -15",
@@ -1633,7 +1643,7 @@ def memory_smoke():
     for pat in [r"shmtest: copy-on-write keeps the edit private ok", r"shmtest: a second mapping sees the write ok", r"shmtest: the child's write is visible here ok",
                 r"filemap: a file outside the app's folder is refused ok", r"filemap: own file mapped with its contents ok", r"filemap: the file on disk is unchanged ok",
                 r"filemap: write-back mapping leaves the file alone until msync ok", r"filemap: msync wrote the change to the file ok", r"filemap: msync after unmap refused ok",
-                r"filemap: msync of anonymous memory refused ok", r"filemap: write-back needs write access ok", r"filemap: write-back outside the app's folder is refused ok", r"filemap: shared mapping starts with the file's contents ok", r"filemap: a second process sees the write through its own mapping ok", r"filemap: its write is seen here without msync ok", r"filemap: the file on disk is unchanged before msync ok", r"filemap: msync wrote the shared pages to the file ok", r"filemap: a new shared mapping reads the file again ok", r"filemap: MAP_SHARED needs MAP_FILE ok", r"blockhog: message arrived intact in the pinned buffer ok", r"blockhog: contents identical after waiting ok", r"blocktest: the blocked program ended with code 0 ok", r"memprobe: [1-9]\d* of 3072 pages were taken", r"threadmem: munmap with running threads ok", r"threadmem: mprotect read-only with running threads ok", r"threadmem: pageout with running threads ok", r"threadmem: no increment lost ok", r"spintest: all programs intact ok", r"spintest: pages taken from running programs ok", r"swapdisk: pages written to disk ok", r"swapdisk: contents identical after page-in from disk ok", r"swapdisk: system call into a disk-swapped page ok", r"swapdisk: unmap releases the swap ok", r"oomtest: hogrand: [^\n]*disk writes [1-9]", r"oomtest: hog: reclaimed [1-9]", r"hugetest: whole unmap ok", r"hugetest: frames returned ok", r"swaptest: contents identical after swap-in ok", r"swaptest: unmap releases the swap ok"]:
+                r"filemap: msync of anonymous memory refused ok", r"filemap: write-back needs write access ok", r"filemap: write-back outside the app's folder is refused ok", r"filemap: shared mapping starts with the file's contents ok", r"filemap: a second process sees the write through its own mapping ok", r"filemap: its write is seen here without msync ok", r"filemap: a read sees the shared pages before msync ok", r"filemap: a put is seen in the mapping at once ok", r"filemap: unmapping wrote the pages back ok", r"filemap: msync wrote the shared pages to the file ok", r"filemap: a new shared mapping reads the file again ok", r"filemap: MAP_SHARED needs MAP_FILE ok", r"blockhog: message arrived intact in the pinned buffer ok", r"blockhog: contents identical after waiting ok", r"blocktest: the blocked program ended with code 0 ok", r"memprobe: [1-9]\d* of 3072 pages were taken", r"threadmem: munmap with running threads ok", r"threadmem: mprotect read-only with running threads ok", r"threadmem: pageout with running threads ok", r"threadmem: no increment lost ok", r"spintest: all programs intact ok", r"spintest: pages taken from running programs ok", r"swapdisk: pages written to disk ok", r"swapdisk: contents identical after page-in from disk ok", r"swapdisk: system call into a disk-swapped page ok", r"swapdisk: unmap releases the swap ok", r"oomtest: hogrand: [^\n]*disk writes [1-9]", r"oomtest: hog: reclaimed [1-9]", r"hugetest: whole unmap ok", r"hugetest: frames returned ok", r"swaptest: contents identical after swap-in ok", r"swaptest: unmap releases the swap ok"]:
         if not re.search(pat, text):
             failures.append(f"missing {pat!r}")
 
@@ -1704,6 +1714,30 @@ def sync_reclaim_smoke():
         if not re.search(pat, text):
             failures.append(f"missing {pat!r}")
 
+
+def kaslr_smoke():
+    """Two boots: the kernel moves itself to a random address each time, and the boot carries on to the sign-in screen."""
+    disk = "target/kaslr-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    seen = []
+    for k in range(2):
+        q = Qemu(f"kaslr{k}", DISK=disk)
+        try:
+            m = wait_for(r"KASLR: kernel image \((\d+) KiB\) moved from (0x[0-9a-f]+) to (0x[0-9a-f]+)", 0, 120)
+            wait_for(r"frame: [^\n]*locked=true", 0, 240)
+            if m: seen.append(int(m.group(3), 16)); print("  kernel at", m.group(3), "from", m.group(2))
+        finally:
+            q.quit()
+    if len(seen) != 2: failures.append("KASLR line missing")
+    elif seen[0] == seen[1]: failures.append(f"kernel at the same address on both boots: {seen[0]:#x}")
+    elif any(a % 4096 or a < 16 << 20 for a in seen): failures.append(f"kernel address out of range: {seen}")
+
+
+if os.environ.get("ONLY") == "kaslr":
+    kaslr_smoke()
+    print("FAILURES:", failures) if failures else print("KASLR SMOKE PASSED")
+    sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "sync-reclaim":
     sync_reclaim_smoke()

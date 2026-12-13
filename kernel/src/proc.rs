@@ -73,7 +73,7 @@ pub struct Frame {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum State { Ready, Sleeping(u64), MsgWait(u64), Futex(u64), WaitChild(u32), Input, Call, Driver, Grow, Dead }
+enum State { Ready, Sleeping(u64), MsgWait(u64), Futex(u64), ChanWait(u64), WaitChild(u32), Input, Call, Driver, Grow, Dead }
 
 struct Task {
     pid: u32, uid: u32, name: [u8; 16], user: [u8; 16],
@@ -102,6 +102,9 @@ struct Task {
     /// Signals (on the process leader): pending bits, handlers (0 default, 1 ignore, else an address), the
     /// trampoline the kernel enters, and whether a handler is running. Process group and session ids.
     sig_pending: u32, sig_handlers: [u64; 32], sig_tramp: u64, in_handler: bool, pgid: u32, sid: u32,
+    /// `chan_wait` (ABI 1.6): the channels and whether the message queue are watched, the deadline kept across
+    /// restarts of the call, and whether this process's handles were closed when it ended.
+    cwait: [u32; sysabi::WAIT_MAX], cmail: bool, cuntil: u64, hclosed: bool,
 }
 
 /// What a signal frame on the user stack holds: the whole saved frame.
@@ -169,7 +172,8 @@ fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
         parent: 0, group: pid, share: 0, prio: 1, wait: 0, cpu_limit: 0, tls: 0, svc: 0, hbase: 0, req2: (0, 0), nowait: 0, guard: false, pagein: 0, pwait: (0, 0, 0),
         heap: 0, mbox: [[0; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [0; sysabi::MSG_DEPTH], mhead: 0, mcount: 0,
         notify_exit: false, exit_told: false,
-        sig_pending: 0, sig_handlers: [0; 32], sig_tramp: 0, in_handler: false, pgid: pid, sid: pid }
+        sig_pending: 0, sig_handlers: [0; 32], sig_tramp: 0, in_handler: false, pgid: pid, sid: pid,
+        cwait: [0; sysabi::WAIT_MAX], cmail: false, cuntil: 0, hclosed: false }
 }
 
 /// Registers the running kernel as task 0 (pid 0), pinned to CPU 0.
@@ -350,7 +354,7 @@ fn switch(s: &mut Sched, cpu: usize, rsp: u64) -> u64 {
     SCHED_PASSES.fetch_add(1, Ordering::Relaxed);
     // A task that just blocked registers its timeout; tasks only ever block through here.
     match s.tasks[cur].as_ref().map(|t| t.state) {
-        Some(State::Sleeping(u) | State::MsgWait(u) | State::Futex(u)) => s.next_wake = s.next_wake.min(u),
+        Some(State::Sleeping(u) | State::MsgWait(u) | State::Futex(u) | State::ChanWait(u)) => s.next_wake = s.next_wake.min(u),
         Some(State::WaitChild(_)) => s.child_wait = true,
         _ => {}
     }
@@ -359,10 +363,10 @@ fn switch(s: &mut Sched, cpu: usize, rsp: u64) -> u64 {
         let mut next = u64::MAX;
         for t in s.tasks.iter_mut().flatten() {
             if let State::Sleeping(until) = t.state { if now >= until { t.state = State::Ready; KICK.store(true, Ordering::Relaxed); } }
-            if let State::MsgWait(until) | State::Futex(until) = t.state {
-                if now >= until { unsafe { (*(t.rsp as *mut Frame)).rax = Errno::Again.ret(); } t.state = State::Ready; KICK.store(true, Ordering::Relaxed); }
+            if let State::MsgWait(until) | State::Futex(until) | State::ChanWait(until) = t.state {
+                if now >= until { unsafe { (*(t.rsp as *mut Frame)).rax = Errno::Again.ret(); } t.state = State::Ready; t.cuntil = 0; KICK.store(true, Ordering::Relaxed); }
             }
-            if let State::Sleeping(u) | State::MsgWait(u) | State::Futex(u) = t.state { next = next.min(u); }
+            if let State::Sleeping(u) | State::MsgWait(u) | State::Futex(u) | State::ChanWait(u) = t.state { next = next.min(u); }
         }
         s.next_wake = next;
     }
@@ -526,9 +530,9 @@ fn post_signal(s: &mut Sched, i: usize, sig: u64) {
 
 /// A process waiting in sleep, msg_recv, futex or wait returns `Intr` when a handled signal arrives.
 fn interrupt_wait(t: &mut Task) {
-    if let State::Sleeping(_) | State::MsgWait(_) | State::Futex(_) | State::WaitChild(_) = t.state {
+    if let State::Sleeping(_) | State::MsgWait(_) | State::Futex(_) | State::ChanWait(_) | State::WaitChild(_) = t.state {
         unsafe { (*(t.rsp as *mut Frame)).rax = Errno::Intr.ret(); }
-        t.state = State::Ready; woke();
+        t.state = State::Ready; t.cuntil = 0; woke();
     }
 }
 
@@ -756,6 +760,81 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             f.rax = pop_message(t, f.rdi, f.rsi);
             rsp
         }
+        sysabi::SYS_CHAN_CREATE | sysabi::SYS_CHAN_WRITE | sysabi::SYS_CHAN_READ | sysabi::SYS_CHAN_WAIT | sysabi::SYS_HANDLE_CLOSE => {
+            let nr = f.rax;
+            let (group, ok) = { let t = s.tasks[cur].as_ref().unwrap(); (t.group, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid)) };
+            if !ok { f.rax = Errno::Perm.ret(); return rsp; }
+            let Some(sp) = s.tasks[cur].as_ref().unwrap().sp() else { f.rax = Errno::Fault.ret(); return rsp; };
+            match nr {
+                sysabi::SYS_CHAN_CREATE => {
+                    if !sp.user_buffer(f.rdi, 8, true) { f.rax = Errno::Fault.ret(); return rsp; }
+                    f.rax = match crate::chan::create(group) {
+                        Ok((a, b)) => {
+                            let mut out = [0u8; 8];
+                            out[..4].copy_from_slice(&a.to_le_bytes()); out[4..].copy_from_slice(&b.to_le_bytes());
+                            if copy_out(sp, f.rdi, &out) { 0 } else { let _ = crate::chan::close(group, a); let _ = crate::chan::close(group, b); Errno::Fault.ret() }
+                        }
+                        Err(e) => e.ret(),
+                    };
+                }
+                sysabi::SYS_CHAN_WRITE => {
+                    let (h, ptr, len, hptr, hn) = (f.rdi as u32, f.rsi, f.rdx, f.r10, f.r8);
+                    if len > sysabi::CHAN_MSG_MAX as u64 || hn > sysabi::CHAN_HANDLES_MAX as u64 { f.rax = Errno::MsgSize.ret(); return rsp; }
+                    if (len > 0 && !sp.user_buffer(ptr, len, false)) || (hn > 0 && !sp.user_buffer(hptr, hn * 4, false)) { f.rax = Errno::Fault.ret(); return rsp; }
+                    let (Some(data), Some(hb)) = (user_copy(sp, ptr, len), user_copy(sp, hptr, hn * 4)) else { f.rax = Errno::Fault.ret(); return rsp; };
+                    let hs: Vec<u32> = hb.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+                    f.rax = match crate::chan::write(group, h, &data, &hs) { Ok(c) => { wake_chan(&mut s, c); 0 } Err(e) => e.ret() };
+                }
+                sysabi::SYS_CHAN_READ => {
+                    let (h, ptr, cap, hptr, hcap) = (f.rdi as u32, f.rsi, f.rdx, f.r10, f.r8);
+                    let cap = cap.min(sysabi::CHAN_MSG_MAX as u64);
+                    let hcap = hcap.min(sysabi::CHAN_HANDLES_MAX as u64);
+                    if (cap > 0 && !sp.user_buffer(ptr, cap, true)) || (hcap > 0 && !sp.user_buffer(hptr, hcap * 4, true)) { f.rax = Errno::Fault.ret(); return rsp; }
+                    f.rax = match crate::chan::read(group, h, cap as usize, hcap as usize) {
+                        Ok(crate::chan::Read::Msg(data, hs)) => {
+                            let hb: Vec<u8> = hs.iter().flat_map(|x| x.to_le_bytes()).collect();
+                            if copy_out(sp, ptr, &data) && copy_out(sp, hptr, &hb) { data.len() as u64 | (hs.len() as u64) << 32 } else { Errno::Fault.ret() }
+                        }
+                        Ok(crate::chan::Read::Empty) => Errno::Again.ret(),
+                        Ok(crate::chan::Read::Closed) => Errno::Pipe.ret(),
+                        Err(e) => e.ret(),
+                    };
+                }
+                sysabi::SYS_HANDLE_CLOSE => {
+                    f.rax = match crate::chan::close(group, f.rdi as u32) { Ok(c) => { wake_chan(&mut s, c); 0 } Err(e) => e.ret() };
+                }
+                _ => {
+                    // chan_wait: the first ready source, else block until one is (restarted) or the deadline passes.
+                    let (hptr, n, ms) = (f.rdi, f.rsi, f.rdx);
+                    if n == 0 || n > sysabi::WAIT_MAX as u64 { f.rax = Errno::Inval.ret(); return rsp; }
+                    if !sp.user_buffer(hptr, n * 4, false) { f.rax = Errno::Fault.ret(); return rsp; }
+                    let Some(hb) = user_copy(sp, hptr, n * 4) else { f.rax = Errno::Fault.ret(); return rsp; };
+                    let hs: Vec<u32> = hb.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+                    let mail = s.tasks[cur].as_ref().unwrap().mcount > 0;
+                    let mut chans = [0u32; sysabi::WAIT_MAX];
+                    let mut found = None;
+                    for (k, &h) in hs.iter().enumerate() {
+                        if h == sysabi::WAIT_MAILBOX { if mail && found.is_none() { found = Some(k); } continue; }
+                        match (crate::chan::ready(group, h), crate::chan::chan_of(group, h)) {
+                            (Some(r), Some(c)) => { chans[k] = c; if r && found.is_none() { found = Some(k); } }
+                            _ => { s.tasks[cur].as_mut().unwrap().cuntil = 0; f.rax = Errno::BadF.ret(); return rsp; }
+                        }
+                    }
+                    let t = s.tasks[cur].as_mut().unwrap();
+                    if let Some(k) = found { t.cuntil = 0; f.rax = k as u64; return rsp; }
+                    let now = TICKS.load(Ordering::Relaxed);
+                    let until = if t.cuntil != 0 { t.cuntil } else if ms == sysabi::MSG_FOREVER { u64::MAX } else { now.saturating_add(ms.div_ceil(10)) };
+                    if ms == 0 || now >= until { t.cuntil = 0; f.rax = Errno::Again.ret(); return rsp; }
+                    t.cwait = chans;
+                    t.cmail = hs.contains(&sysabi::WAIT_MAILBOX);
+                    t.cuntil = until;
+                    t.state = State::ChanWait(until);
+                    f.rax = Errno::Again.ret();
+                    return switch(&mut s, cpu, rsp);
+                }
+            }
+            rsp
+        }
         sysabi::SYS_GETRANDOM => {
             let t = s.tasks[cur].as_ref().unwrap();
             if t.pid == 0 || t.idle || crate::udrv::granted(t.pid) { f.rax = Errno::Perm.ret(); return rsp; }
@@ -895,13 +974,14 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
         sysabi::SYS_SPAWN => {
             let path = f.rdx & sysabi::SPAWN_PATH != 0;
             let max = if path { sysabi::PATH_MAX } else { 16 };
-            if f.rdx & !sysabi::SPAWN_PATH != 0 { f.rax = Errno::Inval.ret(); return rsp; }
+            if f.rdx & !(sysabi::SPAWN_PATH | sysabi::SPAWN_HANDLE) != 0 { f.rax = Errno::Inval.ret(); return rsp; }
+            if f.rdx & sysabi::SPAWN_HANDLE != 0 && crate::chan::chan_of(s.tasks[cur].as_ref().unwrap().group, f.r10 as u32).is_none() { f.rax = Errno::BadF.ret(); return rsp; }
             let (me, ok, bad) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid), t.sp().map_or(true, |sp| f.rsi == 0 || f.rsi > max || !sp.user_buffer(f.rdi, f.rsi, false))) };
             if !ok { f.rax = Errno::Perm.ret(); return rsp; }
             if bad { f.rax = Errno::Fault.ret(); return rsp; }
             if s.tasks.iter().flatten().filter(|c| c.parent == me && !c.idle).count() >= sysabi::MAX_CHILDREN { f.rax = Errno::Again.ret(); return rsp; }
             let t = s.tasks[cur].as_mut().unwrap();
-            t.req = (f.rdi, f.rsi, f.rdx, 0);
+            t.req = (f.rdi, f.rsi, f.rdx, f.r10);
             t.svc = 2;
             t.taken = false;
             t.state = State::Grow;
@@ -1152,6 +1232,34 @@ fn queue_message(dst: &mut Task, from: u32, data: &[u8]) -> bool {
         if r == Errno::MsgSize.ret() { /* stays queued; the receiver's buffer was too small */ }
         dst.state = State::Ready; woke();
     }
+    if let State::ChanWait(_) = dst.state { if dst.cmail { restart_wait(dst); } }
+    true
+}
+
+/// Wakes a task blocked in `chan_wait` by making it issue the call again (it then finds what is ready, or
+/// blocks again until the same deadline).
+fn restart_wait(t: &mut Task) {
+    let f = unsafe { &mut *(t.rsp as *mut Frame) };
+    f.rax = sysabi::SYS_CHAN_WAIT;
+    f.rip -= 2;
+    t.state = State::Ready;
+    woke();
+}
+/// Something happened on channel `chan`: wakes the tasks waiting on it.
+fn wake_chan(s: &mut Sched, chan: u32) {
+    for t in s.tasks.iter_mut().flatten() {
+        if let State::ChanWait(_) = t.state { if t.cwait.contains(&chan) { restart_wait(t); } }
+    }
+}
+/// Copies `len` bytes in from user space (the caller checked the range).
+fn user_copy(sp: &Space, ptr: u64, len: u64) -> Option<Vec<u8>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len as usize).ok()?;
+    for i in 0..len { v.push(unsafe { *(sp.translate(ptr + i)? as *const u8) }); }
+    Some(v)
+}
+fn copy_out(sp: &Space, ptr: u64, data: &[u8]) -> bool {
+    for (i, b) in data.iter().enumerate() { match sp.translate_w(ptr + i as u64) { Some(a) => unsafe { *(a as *mut u8) = *b }, None => return false } }
     true
 }
 
@@ -1492,7 +1600,9 @@ pub fn set_boot_unix(now: u64) { BOOT_UNIX.store(now.saturating_sub(TICKS.load(O
 /// frame pool full. `spawner(name, image, uid, user)` starts a signed system program by name, or the signed program or package `image` read from a file (by `filer`, with the caller's rights), for a user; `filer` reads a file for
 /// `mmap` with the caller's rights (or refuses).
 /// What `serve_memory` asks of a file.
-pub enum FileOp<'a> { Map, Exec, Write(&'a [u8]) }
+/// What the kernel task asks of a file for a program: map it, map it shared and writable (the write check too),
+/// start it, or write mapped bytes back.
+pub enum FileOp<'a> { Map, MapWrite, Exec, Write(&'a [u8]) }
 pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> Result<u32, Errno>, filer: &mut dyn FnMut(u32, &str, u32, &str, FileOp) -> Result<Vec<u8>, Errno>) {
     struct Job { pid: u32, kind: u8, name: String, uid: u32, user: String, req: (u64, u64, u64, u64), group: u32, share: usize, cr3: u64, prio: u8, nice: i8, tname: [u8; 16], data: Vec<u8> }
     paging::pool_refill();
@@ -1645,7 +1755,10 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> R
             continue;
         }
         if j.kind == 9 {
-            let data = filer(j.pid, &j.name, j.uid, &j.user, FileOp::Map);
+            // A writable shared mapping changes the file's cached pages for everyone, so it needs the right to write.
+            let shared_write = j.req.2 & sysabi::MAP_SHARED != 0 && j.req.1 & 2 != 0;
+            let data = filer(j.pid, &j.name, j.uid, &j.user, if shared_write { FileOp::MapWrite } else { FileOp::Map });
+            let key = aurafs::normalize("/", &j.name);
             without_interrupts(|| {
                 let mut s = SCHED.lock();
                 let Some(i) = s.tasks.iter().position(|t| t.as_ref().is_some_and(|t| t.pid == j.pid && !t.idle && t.state == State::Grow)) else { return };
@@ -1658,15 +1771,14 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> R
                         let pages = (n as u64).div_ceil(4096);
                         let shared = j.req.2 & sysabi::MAP_SHARED != 0;
                         // A shared copy that exists already costs nothing new.
-                        let fresh = !shared || !crate::shm::file_shared(j.uid, &j.name);
+                        let fresh = !shared || !crate::shm::file_shared(&key);
                         let need = if shared { (b.len() as u64).div_ceil(4096) } else { pages };
                         let room = if !fresh { Room::Ok } else if committed(&s) + need > sysabi::COMMIT_LIMIT_PAGES { Room::Refused } else { make_room(&mut s, j.pid, need) };
                         let Some(t) = s.tasks[i].as_mut() else { return };
                         if t.state == State::Dead { return; }
                         if room != Room::Ok { Errno::NoMem.ret() } else if shared {
-                            // Plain absolute paths only, so one file has one shared copy per user.
-                            if j.name.contains("//") || j.name.split('/').any(|p| p == ".") || j.name.ends_with('/') { Errno::Inval.ret() } else {
-                                match crate::shm::attach_file(j.uid, &j.name, &b, pages) {
+                            {
+                                match crate::shm::attach_file(if shared_write { Some(j.uid) } else { None }, &key, &b, pages) {
                                     Err(e) => e.ret(),
                                     Ok((id, frames)) => {
                                         let got = frames.len() as u64;
@@ -1722,6 +1834,10 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> R
                             let (pg, sd) = s.tasks.iter().flatten().find(|p| p.pid == j.pid).map_or((pid, pid), |p| (p.pgid, p.sid));
                             if let Some(c) = find(&mut s, pid) { c.parent = j.pid; c.prio = j.prio; c.nice = j.nice; c.pgid = pg; c.sid = sd; }
                         });
+                        // SPAWN_HANDLE: the child's handle 0, given before its first instruction.
+                        if j.req.2 & sysabi::SPAWN_HANDLE != 0 { let _ = crate::chan::give(j.group, j.req.3 as u32, pid); }
+                        // The child was created held, so it starts only now, with all of the above in place.
+                        release(pid);
                         pid as u64
                     }
                     Err(e) => e.ret(),
@@ -2021,6 +2137,7 @@ pub fn alive(pid: u32) -> bool {
 pub fn collect() -> Vec<(u32, u32, String)> {
     let mut lines = Vec::new();
     let mut dead: Vec<Task> = Vec::new();
+    let mut ended: Vec<u32> = Vec::new();
     let now = TICKS.load(Ordering::Relaxed);
     without_interrupts(|| {
         let mut s = SCHED.lock();
@@ -2051,11 +2168,14 @@ pub fn collect() -> Vec<(u32, u32, String)> {
                 for l in String::from_utf8_lossy(&buf).split('\n').filter(|l| !l.is_empty()) { lines.push((t.pid, t.uid, String::from(l))); }
             }
             if t.state == State::Dead && t.died == 0 { t.died = now; }
+            // An ended process's handles close at once, so the other ends see Pipe.
+            if t.state == State::Dead && t.share == 0 && !t.hclosed { t.hclosed = true; ended.push(t.group); }
             let held = t.parent != 0 && t.parent != u32::MAX && alive.contains(&t.parent) && now < t.died + 3000;
             let owns = t.share == 0 && holders.contains(&t.pid);
             if t.state == State::Dead && t.on == NONE && now >= t.died + 2 && !held && !owns { dead.push(s.tasks[i].take().unwrap()); }
         }
         for d in &dead { for u in s.tasks.iter_mut().flatten() { if u.parent == d.pid { u.parent = 0; } } }
+        for g in ended { for c in crate::chan::close_all(g) { wake_chan(&mut s, c); } }
     });
     for t in dead {
         // A driver's device must stop DMA before its memory goes back to the heap.
@@ -2087,7 +2207,7 @@ pub fn list() -> Vec<String> {
         for t in s.tasks.iter().flatten() {
             if t.idle { continue; }
             let st = match t.state { State::Ready if t.on != NONE => "running", State::Ready => "ready", State::Sleeping(_) => "sleeping",
-                State::Input => "input", State::MsgWait(_) | State::Futex(_) | State::WaitChild(_) => "waiting", State::Call => "in call", State::Driver | State::Grow => "setup", State::Dead => "ending" };
+                State::Input => "input", State::MsgWait(_) | State::Futex(_) | State::ChanWait(_) | State::WaitChild(_) => "waiting", State::Call => "in call", State::Driver | State::Grow => "setup", State::Dead => "ending" };
             let pages = t.space.as_ref().map(|p| p.pages()).unwrap_or(0);
             let cpu = if t.on != NONE { t.on } else { t.last };
             let cpu = if cpu == NONE { String::from("-") } else { format!("{}", cpu) };
@@ -2126,7 +2246,7 @@ pub fn task_snapshot(uid: u32, admin: bool, shell: u32) -> aurora_gfx::provider:
                 pid: t.pid, name: text(&t.name), owner: text(&t.user),
                 state: match t.state {
                     State::Ready if t.on != NONE => "Running", State::Ready => "Ready", State::Sleeping(_) => "Sleeping",
-                    State::Input => "Input", State::MsgWait(_) | State::Futex(_) | State::WaitChild(_) => "Waiting", State::Call => "In call", State::Driver | State::Grow => "Setup", State::Dead => "Ending",
+                    State::Input => "Input", State::MsgWait(_) | State::Futex(_) | State::ChanWait(_) | State::WaitChild(_) => "Waiting", State::Call => "In call", State::Driver | State::Grow => "Setup", State::Dead => "Ending",
                 },
                 cpu_ms: t.ticks.saturating_mul(10), pages: t.space.as_ref().map(|p| p.pages() as u64).unwrap_or(0),
                 can_end: task_control(t, shell),

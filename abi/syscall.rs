@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 5;
+pub const ABI_MINOR: u32 = 6;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +53,8 @@ pub const SYS_SPAWN: u64 = 0x79;
 /// `spawn` flag (ABI 1.5): the name is an absolute path to a signed program or package file (up to `PATH_MAX` bytes),
 /// read with the caller's access rights.
 pub const SPAWN_PATH: u64 = 1;
+/// `spawn` flag (ABI 1.6): move the caller's handle given as the fourth argument into the child, as its handle 0.
+pub const SPAWN_HANDLE: u64 = 2;
 pub const PATH_MAX: u64 = 255;
 /// Largest program file `spawn` will read.
 pub const SPAWN_FILE_MAX: u64 = 4 << 20;
@@ -88,6 +90,22 @@ pub const SYS_SETSID: u64 = 0x9c;
 pub const SYS_NICE: u64 = 0x9d;
 /// msync(addr): writes a `MAP_WRITEBACK` file mapping starting at `addr` back to its file; returns the bytes written (ABI 1.5).
 pub const SYS_MSYNC: u64 = 0x9e;
+// ABI 1.6: channels with endpoints, handles and capability transfer, and a wait across several sources.
+pub const SYS_CHAN_CREATE: u64 = 0x9f;
+pub const SYS_CHAN_WRITE: u64 = 0xa0;
+pub const SYS_CHAN_READ: u64 = 0xa1;
+pub const SYS_CHAN_WAIT: u64 = 0xa2;
+pub const SYS_HANDLE_CLOSE: u64 = 0xa3;
+/// Largest channel message, handles one message may carry, messages queued per direction.
+pub const CHAN_MSG_MAX: usize = 4096;
+pub const CHAN_HANDLES_MAX: usize = 4;
+pub const CHAN_DEPTH: usize = 16;
+/// Handles one process may hold, channels in the system, handles one `chan_wait` may watch.
+pub const HANDLES_MAX: usize = 64;
+pub const CHANNELS_MAX: usize = 256;
+pub const WAIT_MAX: usize = 8;
+/// In a `chan_wait` set: the process's own message queue (`msg_send`/`msg_recv`).
+pub const WAIT_MAILBOX: u32 = u32::MAX;
 
 /// Signal numbers (the POSIX values). Others are refused with `Inval`.
 pub const SIGHUP: u64 = 1;
@@ -122,8 +140,8 @@ pub const MAP_HUGE: u64 = 16;
 pub const MAP_FIXED: u64 = 32;
 /// `mmap` flag (ABI 1.5), with `MAP_FILE` and `PROT_WRITE`: `msync` writes the mapping back to the file.
 pub const MAP_WRITEBACK: u64 = 64;
-/// `mmap` flag (ABI 1.5), with `MAP_FILE`: the pages are the user's one shared copy of the file, so every process of
-/// that user mapping the same path sees the others' writes at once (not cross-user; no page cache with `read`).
+/// `mmap` flag (ABI 1.5), with `MAP_FILE`: the pages are the file's page-cache entry, shared by every process that
+/// maps it; `read` and `put` go through it while it is mapped. Writable needs write access; written back on last unmap.
 pub const MAP_SHARED: u64 = 128;
 /// Pages in one huge page, and the swap limits: compressed bytes held for all processes.
 pub const HUGE_PAGES: u64 = 512;
@@ -269,7 +287,7 @@ pub const MSG_MAX: usize = 120;
 /// Error numbers (returned negated).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
-pub enum Errno { Perm = 1, NoEnt = 2, Srch = 3, Intr = 4, Again = 11, NoMem = 12, Acces = 13, Fault = 14, Exist = 17, Inval = 22, TooBig = 27, NoSys = 38, MsgSize = 90 }
+pub enum Errno { Perm = 1, NoEnt = 2, Srch = 3, Intr = 4, BadF = 9, Again = 11, NoMem = 12, Acces = 13, Fault = 14, Exist = 17, Inval = 22, TooBig = 27, Pipe = 32, NoSys = 38, MsgSize = 90 }
 
 impl Errno {
     pub const fn ret(self) -> u64 { (-(self as i64)) as u64 }
@@ -279,6 +297,7 @@ impl Errno {
             Errno::Perm => "not permitted", Errno::Srch => "no such process", Errno::Again => "try again", Errno::Intr => "interrupted by a signal",
             Errno::NoMem => "out of memory", Errno::Fault => "bad address", Errno::Inval => "invalid argument",
             Errno::NoSys => "call not implemented", Errno::MsgSize => "message too long",
+            Errno::BadF => "no such handle", Errno::Pipe => "the other end is closed",
         }
     }
     pub const fn from_ret(r: u64) -> Option<Errno> {
@@ -286,6 +305,7 @@ impl Errno {
             2 => Some(Errno::NoEnt), 13 => Some(Errno::Acces), 17 => Some(Errno::Exist), 27 => Some(Errno::TooBig),
             1 => Some(Errno::Perm), 3 => Some(Errno::Srch), 4 => Some(Errno::Intr), 11 => Some(Errno::Again), 12 => Some(Errno::NoMem),
             14 => Some(Errno::Fault), 22 => Some(Errno::Inval), 38 => Some(Errno::NoSys), 90 => Some(Errno::MsgSize),
+            9 => Some(Errno::BadF), 32 => Some(Errno::Pipe),
             _ => None,
         }
     }
@@ -319,7 +339,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_SETSID, name: "setsid", args: "", class: Class::Process, who: Who::Any, about: "start a new session and process group led by the caller (not already a group leader) (ABI 1.5)" },
     Sys { nr: SYS_NICE, name: "nice", args: "pid, value", class: Class::Process, who: Who::Any, about: "set the nice value (-20 to 19) of a process of the same user; lowering it needs the admin; children inherit it; returns the old value plus 20 (ABI 1.5)" },
     Sys { nr: SYS_MEM_SHRINK, name: "mem_shrink", args: "pages", class: Class::Memory, who: Who::Any, about: "release the newest anonymous pages (ABI 1.2)" },
-    Sys { nr: SYS_SPAWN, name: "spawn", args: "name, len, flags", class: Class::Process, who: Who::Any, about: "start a signed system program as a child of the caller (same user, at most 8 children); with SPAWN_PATH, a signed program or package file by absolute path, read with the caller's access (ABI 1.5); returns its pid" },
+    Sys { nr: SYS_SPAWN, name: "spawn", args: "name, len, flags, handle", class: Class::Process, who: Who::Any, about: "start a signed system program as a child of the caller (same user, at most 8 children); with SPAWN_PATH, a signed program or package file by absolute path, read with the caller's access (ABI 1.5); with SPAWN_HANDLE the handle in the fourth argument moves to the child as its handle 0 (ABI 1.6); returns its pid" },
     Sys { nr: SYS_WAIT, name: "wait", args: "pid, status, flags", class: Class::Process, who: Who::Any, about: "collect a finished child (pid 0 = any); 64-bit exit code written to status; WNOHANG avoids blocking; WNOTIFY asks for an `exit <pid>` message from pid 0 whenever a child ends (ABI 1.5)" },
     Sys { nr: SYS_THREAD, name: "thread", args: "entry, stack_top, arg", class: Class::Process, who: Who::Any, about: "start a thread in the caller's address space (at most 8); returns its id" },
     Sys { nr: SYS_FUTEX, name: "futex", args: "addr, op, value, timeout_ms", class: Class::Process, who: Who::Any, about: "0 wait while *addr == value, 1 wake up to value waiters; threads of one process only" },
@@ -327,9 +347,14 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_AFFINITY, name: "affinity", args: "pid, cpu", class: Class::Process, who: Who::Any, about: "pin a process to one CPU, or 255 for any; CPU 0 is admin only" },
     Sys { nr: SYS_RLIMIT_CPU, name: "rlimit_cpu", args: "seconds", class: Class::Process, who: Who::Any, about: "stop the caller after that much more CPU time; a limit can only be lowered" },
     Sys { nr: SYS_SET_TLS, name: "set_tls", args: "base", class: Class::Memory, who: Who::Any, about: "set the thread-local base (FS) for the calling thread" },
-    Sys { nr: SYS_MMAP, name: "mmap", args: "addr, len, prot, flags, object, len2", class: Class::Memory, who: Who::Any, about: "map anonymous (demand-zero), shared-memory (MAP_SHM, id; MAP_PRIVATE = copy-on-write) or file (MAP_FILE, path, path length; private copy read at map time, or with MAP_SHARED the user's one shared copy, ABI 1.5) pages with a guard page each side; MAP_FIXED maps anonymous or shared pages at addr if it is free (ABI 1.5); returns the address (ABI 1.4)" },
+    Sys { nr: SYS_MMAP, name: "mmap", args: "addr, len, prot, flags, object, len2", class: Class::Memory, who: Who::Any, about: "map anonymous (demand-zero), shared-memory (MAP_SHM, id; MAP_PRIVATE = copy-on-write) or file (MAP_FILE, path, path length; private copy read at map time, or with MAP_SHARED its page-cache entry, ABI 1.5) pages with a guard page each side; MAP_FIXED maps anonymous or shared pages at addr if it is free (ABI 1.5); returns the address (ABI 1.4)" },
     Sys { nr: SYS_MUNMAP, name: "munmap", args: "addr, len", class: Class::Memory, who: Who::Any, about: "unmap pages of mmap regions (a shared region only whole); only while the process has no other threads" },
     Sys { nr: SYS_MPROTECT, name: "mprotect", args: "addr, len, prot", class: Class::Memory, who: Who::Any, about: "change read/write protection of mmap pages; PROT_EXEC makes private anonymous pages executable and read-only, never writable and executable at once, not for apps (ABI 1.5)" },
+    Sys { nr: SYS_CHAN_CREATE, name: "chan_create", args: "out", class: Class::Ipc, who: Who::Any, about: "make a channel; writes its two endpoint handles (u32 each) to out (ABI 1.6)" },
+    Sys { nr: SYS_CHAN_WRITE, name: "chan_write", args: "handle, buf, len, handles, count", class: Class::Ipc, who: Who::Any, about: "queue a message of up to 4096 bytes and up to 4 handles, which move to the reader; Again when 16 are queued, Pipe when the other end is closed (ABI 1.6)" },
+    Sys { nr: SYS_CHAN_READ, name: "chan_read", args: "handle, buf, cap, handles, hcap", class: Class::Ipc, who: Who::Any, about: "take the next message: returns its length, with the number of handles received in the high 32 bits; Again when empty, Pipe when empty and the other end is closed (ABI 1.6)" },
+    Sys { nr: SYS_CHAN_WAIT, name: "chan_wait", args: "handles, count, ms", class: Class::Ipc, who: Who::Any, about: "wait until one of up to 8 handles (or WAIT_MAILBOX, the message queue) has a message or a closed peer; returns its index; Again after ms (0 polls, MSG_FOREVER waits) (ABI 1.6)" },
+    Sys { nr: SYS_HANDLE_CLOSE, name: "handle_close", args: "handle", class: Class::Ipc, who: Who::Any, about: "close a handle; the other end sees Pipe once it has read what is left (ABI 1.6)" },
     Sys { nr: SYS_MSYNC, name: "msync", args: "addr", class: Class::Memory, who: Who::Any, about: "write a file mapping made with MAP_WRITEBACK back to its file, with the caller's write rights; the file keeps its length (ABI 1.5)" },
     Sys { nr: SYS_SHM_OPEN, name: "shm_open", args: "name, len, pages, flags", class: Class::Memory, who: Who::Any, about: "create (SHM_CREATE, SHM_EXCL) or open a named shared object of the caller's user; returns its id" },
     Sys { nr: SYS_SHM_UNLINK, name: "shm_unlink", args: "name, len", class: Class::Memory, who: Who::Any, about: "remove a shared object's name; its pages are freed when the last mapping goes" },

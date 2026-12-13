@@ -222,3 +222,55 @@ fn dates_round_trip() {
     assert_eq!(slug("  My Stick ", "fat"), "my-stick");
     assert_eq!(slug("", "FAT32"), "fat32");
 }
+
+// ---- the page cache hook and the write check
+
+struct TestCache(std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>, std::sync::Mutex<Vec<String>>);
+impl PageCache for TestCache {
+    fn read(&self, path: &str) -> Option<Vec<u8>> { self.0.lock().unwrap().get(path).cloned() }
+    fn wrote(&self, path: &str, data: &[u8], append: bool) {
+        if let Some(v) = self.0.lock().unwrap().get_mut(path) { if append { v.extend_from_slice(data); } else { *v = data.to_vec(); } }
+    }
+    fn gone(&self, path: &str) { self.1.lock().unwrap().push(String::from(path)); self.0.lock().unwrap().retain(|k, _| k != path && !k.starts_with(&format!("{}/", path))); }
+}
+
+#[test]
+fn page_cache_hook_sees_reads_and_writes() {
+    let mut v = vfs_with_stick();
+    let pc: &'static TestCache = Box::leak(Box::new(TestCache(Default::default(), Default::default())));
+    v.cache = Some(pc);
+    // Not cached: the volume answers.
+    assert_eq!(v.read_file(&ALICE, "/home/alice/diary.txt").unwrap(), b"secret");
+    // Cached (as if mapped and changed): reads return the cache, but only after the file system allowed them.
+    pc.0.lock().unwrap().insert(String::from("/home/alice/diary.txt"), b"mapped".to_vec());
+    assert_eq!(v.read_file(&ALICE, "//home/alice/./diary.txt").unwrap(), b"mapped");
+    assert_eq!(v.read_file(&BOB, "/home/alice/diary.txt"), Err(FsError::Denied));
+    // Writes reach the cache, replaced or appended.
+    v.write_file(&ALICE, "/home/alice/diary.txt", b"new", false).unwrap();
+    v.write_file(&ALICE, "/home/alice/diary.txt", b"+more", true).unwrap();
+    assert_eq!(v.read_file(&ALICE, "/home/alice/diary.txt").unwrap(), b"new+more");
+    // A refused write changes nothing.
+    assert!(v.write_file(&BOB, "/home/alice/diary.txt", b"bob", false).is_err());
+    assert_eq!(pc.read("/home/alice/diary.txt").unwrap(), b"new+more");
+    // Rename and remove drop the names.
+    v.rename(&ALICE, "/home/alice/diary.txt", "/home/alice/old.txt").unwrap();
+    assert!(pc.read("/home/alice/diary.txt").is_none());
+    v.remove(&ALICE, "/home/alice/old.txt").unwrap();
+    assert_eq!(*pc.1.lock().unwrap(), ["/home/alice/diary.txt", "/home/alice/old.txt", "/home/alice/old.txt"]);
+}
+
+#[test]
+fn check_write_matches_write_rules() {
+    let mut v = vfs_with_stick();
+    v.root.provision_file("/etc/aura/conf", ADMIN_UID, Sphere::System, NodeKind::File, b"x").unwrap();
+    assert_eq!(v.check_write(&ALICE, "/home/alice/diary.txt"), Ok(()));
+    assert_eq!(v.check_write(&ADMIN, "/home/alice/diary.txt"), Ok(()));
+    assert!(v.check_write(&BOB, "/home/alice/diary.txt").is_err());
+    assert_eq!(v.check_write(&ALICE, "/etc/aura/conf"), Err(FsError::Denied));
+    assert_eq!(v.check_write(&ALICE, "/home/alice"), Err(FsError::IsDir));
+    assert_eq!(v.check_write(&ALICE, "/home/alice/none"), Err(FsError::NotFound));
+    // Mounts: the mount's own rule (admin-only stick, then read-only).
+    v.write_file(&ADMIN, "/media/stick/a.txt", b"a", false).unwrap();
+    assert_eq!(v.check_write(&ALICE, "/media/stick/a.txt"), Err(FsError::NotFound));
+    assert_eq!(v.check_write(&ADMIN, "/media/stick/a.txt"), Ok(()));
+}
