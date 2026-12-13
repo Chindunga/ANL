@@ -70,6 +70,8 @@ pub enum FsError {
     ReadOnly,
     /// The operation is not supported on this file system (or across volumes).
     Unsupported,
+    /// The owner's disk quota would be exceeded.
+    Quota,
 }
 
 impl FsError {
@@ -91,6 +93,7 @@ impl FsError {
             FsError::Locked => "encrypted and locked: its owner must sign in (or unlock) first",
             FsError::ReadOnly => "the volume is mounted read-only",
             FsError::Unsupported => "not supported on this file system",
+            FsError::Quota => "the owner's disk quota is used up",
         }
     }
 }
@@ -227,13 +230,116 @@ pub struct Inode {
     pub extents: Vec<Extent>,
     pub overflow: u32,
     map: u32,
+    /// Extra readers and writers beyond the sphere: `(uid, ACL_READ | ACL_WRITE)`.
+    pub acl: Vec<(u32, u8)>,
+    /// Block holding the access list and extended attributes (0 = none).
+    attrs: u32,
 }
 
 impl Inode {
     fn blank(kind: NodeKind, sphere: Sphere, owner: u32, parent: u32, now: u64) -> Self {
-        Self { kind, sphere, flags: 0, owner, size: 0, logical_size: 0, ctime: now, mtime: now, parent, extents: Vec::new(), overflow: 0, map: 0 }
+        Self { kind, sphere, flags: 0, owner, size: 0, logical_size: 0, ctime: now, mtime: now, parent, extents: Vec::new(), overflow: 0, map: 0,
+               acl: Vec::new(), attrs: 0 }
     }
-    pub fn blocks(&self) -> u64 { self.extents.iter().map(|e| e.len as u64).sum::<u64>() + (self.overflow != 0 || self.map != 0) as u64 }
+    pub fn blocks(&self) -> u64 {
+        self.extents.iter().map(|e| e.len as u64).sum::<u64>() + (self.overflow != 0 || self.map != 0) as u64 + (self.attrs != 0) as u64
+    }
+    /// The rights the access list gives `uid` (0 if none).
+    pub fn granted(&self, uid: u32) -> u8 {
+        self.acl.iter().find(|(u, _)| *u == uid).map_or(0, |(_, r)| *r)
+    }
+}
+
+// ------------------------------------------------------------ attributes
+
+/// Access-list right: may read the file, or walk and list the folder.
+pub const ACL_READ: u8 = 1;
+/// Access-list right: may change the file, or add entries to the folder.
+pub const ACL_WRITE: u8 = 2;
+/// Most named users one node may list.
+pub const ACL_MAX: usize = 32;
+pub const XATTR_NAME_MAX: usize = 64;
+pub const XATTR_VALUE_MAX: usize = 1024;
+/// Names under this prefix are set by the admin only.
+pub const XATTR_SYSTEM: &str = "system.";
+const QUOTA_PREFIX: &str = "system.quota.";
+const ATTR_MAGIC: [u8; 4] = *b"AXA1";
+
+/// One node's access list and extended attributes, as stored in its
+/// attribute block: magic, entry counts, the entries, then a CRC-32.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Attrs { pub acl: Vec<(u32, u8)>, pub xattrs: Vec<(String, Vec<u8>)> }
+
+impl Attrs {
+    fn is_empty(&self) -> bool { self.acl.is_empty() && self.xattrs.is_empty() }
+
+    fn encode(&self) -> Result<Vec<u8>> {
+        let mut b = vec![0u8; BLOCK];
+        b[0..4].copy_from_slice(&ATTR_MAGIC);
+        wr16(&mut b, 4, self.acl.len() as u16);
+        wr16(&mut b, 6, self.xattrs.len() as u16);
+        let mut o = 8;
+        let mut put = |b: &mut [u8], bytes: &[u8]| -> Result<()> {
+            if o + bytes.len() > BLOCK - 4 { return Err(FsError::TooLarge); }
+            b[o..o + bytes.len()].copy_from_slice(bytes);
+            o += bytes.len();
+            Ok(())
+        };
+        for (uid, r) in &self.acl { put(&mut b, &uid.to_le_bytes())?; put(&mut b, &[*r])?; }
+        for (k, v) in &self.xattrs {
+            put(&mut b, &[k.len() as u8])?;
+            put(&mut b, k.as_bytes())?;
+            put(&mut b, &(v.len() as u16).to_le_bytes())?;
+            put(&mut b, v)?;
+        }
+        let c = crc32(&b[..BLOCK - 4]);
+        wr32(&mut b, BLOCK - 4, c);
+        Ok(b)
+    }
+
+    fn decode(b: &[u8]) -> Result<Self> {
+        if b[0..4] != ATTR_MAGIC || rd32(b, BLOCK - 4) != crc32(&b[..BLOCK - 4]) { return Err(FsError::Corrupt); }
+        let (na, nx) = (rd16(b, 4) as usize, rd16(b, 6) as usize);
+        if na > ACL_MAX { return Err(FsError::Corrupt); }
+        let mut o = 8;
+        let mut take = |n: usize| -> Result<&[u8]> {
+            if o + n > BLOCK - 4 { return Err(FsError::Corrupt); }
+            o += n;
+            Ok(&b[o - n..o])
+        };
+        let mut a = Attrs::default();
+        for _ in 0..na {
+            let e = take(5)?;
+            if e[4] == 0 || e[4] & !(ACL_READ | ACL_WRITE) != 0 { return Err(FsError::Corrupt); }
+            a.acl.push((rd32(e, 0), e[4]));
+        }
+        for _ in 0..nx {
+            let kl = take(1)?[0] as usize;
+            let k = core::str::from_utf8(take(kl)?).map_err(|_| FsError::Corrupt)?.to_string();
+            let vl = rd16(take(2)?, 0) as usize;
+            let v = take(vl)?.to_vec();
+            a.xattrs.push((k, v));
+        }
+        Ok(a)
+    }
+}
+
+/// What happened to a node, for change notification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeKind { Create = 1, Modify = 2, Remove = 3, MovedFrom = 4, MovedTo = 5, Attrib = 6 }
+
+/// One published change. `node` is the node as it was (for a removal) or
+/// is now, without its extents, so a watcher's access can be checked even
+/// after the node is gone. `cookie` pairs the two halves of a move.
+#[derive(Clone, Debug)]
+pub struct Change { pub kind: ChangeKind, pub path: String, pub node: Inode, pub cookie: u32 }
+
+/// Most changes kept between two `take_changes` calls; older ones are
+/// dropped and `take_changes` reports the loss.
+pub const CHANGES_MAX: usize = 4096;
+
+fn valid_xattr_name(n: &str) -> bool {
+    !n.is_empty() && n.len() <= XATTR_NAME_MAX && n.bytes().all(|b| b.is_ascii_graphic())
 }
 
 #[derive(Clone, Debug)]
@@ -478,6 +584,8 @@ pub struct AuraFs<D: BlockDevice> {
     bitmap_dirty: BTreeSet<usize>,
     itable: Vec<u8>,
     ovf: BTreeMap<u32, Vec<Extent>>,
+    /// Attribute blocks, by block number (loaded at mount, like `ovf`).
+    attr_map: BTreeMap<u32, Attrs>,
     sharing: Option<sharing::State>,
     clock: u64,
     /// Blocks written by the current operation, not yet on disk.
@@ -490,6 +598,12 @@ pub struct AuraFs<D: BlockDevice> {
     keys: BTreeMap<u32, [u8; 32]>,
     /// Owners whose Private files must be stored encrypted.
     sealed: alloc::collections::BTreeSet<u32>,
+    /// Change log for watchers: `None` until `track_changes(true)`.
+    changes: Option<Vec<Change>>,
+    /// Changes made by the current edit, published only if it commits.
+    edit_changes: Vec<Change>,
+    changes_lost: bool,
+    move_cookie: u32,
 }
 
 /// Inode flag: the content is `XChaCha20-Poly1305(owner key, aad = ino, owner)`.
@@ -555,8 +669,9 @@ impl<D: BlockDevice> AuraFs<D> {
         if let Some(s) = &sharing { s.geometry.initialize(&mut dev)?; }
         let mut fs = Self {
             dev, bitmap: vec![0u8; bitmap_blocks as usize * BLOCK], committed_bitmap: vec![0u8; bitmap_blocks as usize * BLOCK], bitmap_dirty: BTreeSet::new(),
-            itable: vec![0u8; itable_blocks as usize * BLOCK], ovf: BTreeMap::new(), sb, clock: now, sharing,
+            itable: vec![0u8; itable_blocks as usize * BLOCK], ovf: BTreeMap::new(), attr_map: BTreeMap::new(), sb, clock: now, sharing,
             pending: BTreeMap::new(), io_failed: false, stats: JournalStats::default(), keys: BTreeMap::new(), sealed: Default::default(),
+            changes: None, edit_changes: Vec::new(), changes_lost: false, move_cookie: 0,
         };
         for b in 0..data_start { fs.set_bit(b, true); }
         // Blocks past the end of the device are never allocatable.
@@ -600,9 +715,10 @@ impl<D: BlockDevice> AuraFs<D> {
             None
         };
         sb.mounts += 1;
-        let mut fs = Self { dev, sb, committed_bitmap: bitmap.clone(), bitmap, bitmap_dirty: BTreeSet::new(), itable, ovf: BTreeMap::new(), clock: now, sharing,
+        let mut fs = Self { dev, sb, committed_bitmap: bitmap.clone(), bitmap, bitmap_dirty: BTreeSet::new(), itable, ovf: BTreeMap::new(), attr_map: BTreeMap::new(), clock: now, sharing,
                             pending: BTreeMap::new(), io_failed: false, stats: JournalStats { replayed: replayed as u32, ..Default::default() },
-                            keys: BTreeMap::new(), sealed: Default::default() };
+                            keys: BTreeMap::new(), sealed: Default::default(),
+                            changes: None, edit_changes: Vec::new(), changes_lost: false, move_cookie: 0 };
         if fs.sharing.is_some() {
             fs.load_shared()?;
             fs.validate_shared()?;
@@ -610,6 +726,7 @@ impl<D: BlockDevice> AuraFs<D> {
             fs.sb.free_inodes = fs.count_free_inodes();
         } else {
             fs.load_overflow()?;
+            fs.load_attrs()?;
             fs.validate_allocations()?;
         }
         if fs.inode(ROOT)?.kind != NodeKind::Dir { return Err(FsError::Corrupt); }
@@ -694,12 +811,14 @@ impl<D: BlockDevice> AuraFs<D> {
     /// commit are different: the outcome may be uncertain, so require remount.
     fn edit<T>(&mut self, op: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         if self.io_failed { return Err(FsError::Io); }
+        self.edit_changes.clear();
         match op(self).and_then(|v| {
             if !self.pending.is_empty() || self.sharing.as_ref().is_some_and(|s| !s.dirty_inodes.is_empty()) { self.commit()?; }
             Ok(v)
         }) {
-            Ok(v) => Ok(v),
+            Ok(v) => { self.publish_changes(); Ok(v) }
             Err(e) => {
+                self.edit_changes.clear();
                 if !self.io_failed && (!self.bitmap_dirty.is_empty() || !self.pending.is_empty()
                     || self.sharing.as_ref().is_some_and(|s| !s.dirty_inodes.is_empty())) {
                     let restored = self.discard_edit();
@@ -732,7 +851,9 @@ impl<D: BlockDevice> AuraFs<D> {
         self.bitmap.copy_from_slice(&self.committed_bitmap);
         self.bitmap_dirty.clear();
         self.ovf.clear();
-        self.load_overflow()
+        self.attr_map.clear();
+        self.load_overflow()?;
+        self.load_attrs()
     }
 
     /// Persists dirty bitmap blocks and the superblock.
@@ -851,6 +972,7 @@ impl<D: BlockDevice> AuraFs<D> {
             };
             for e in &n.extents { for b in e.start..e.start + e.len { mark(b, &mut r); } }
             if n.overflow != 0 { mark(n.overflow, &mut r); }
+            if n.attrs != 0 { mark(n.attrs, &mut r); }
             if n.kind == NodeKind::Dir {
                 r.dirs += 1;
                 for e in self.read_dir(ino)? {
@@ -909,7 +1031,12 @@ impl<D: BlockDevice> AuraFs<D> {
             size: rd64(b, 8), logical_size: if self.sb.version >= 3 { rd64(b, 96) } else { 0 },
             ctime: rd64(b, 16), mtime: rd64(b, 24), parent: rd32(b, 92), extents, overflow,
             map: if self.sharing.is_some() { rd32(b, 104) } else { 0 },
+            acl: Vec::new(),
+            attrs: if self.sharing.is_none() && self.sb.version >= 3 { rd32(b, 108) } else { 0 },
         };
+        if ino_v.attrs != 0 {
+            ino_v.acl = self.attr_map.get(&ino_v.attrs).ok_or(FsError::Corrupt)?.acl.clone();
+        }
         if ino_v.flags & F_COMPRESSED != 0 && (self.sb.compression == Compression::None
             || ino_v.kind != NodeKind::File || ino_v.sphere == Sphere::Private || ino_v.flags & F_ENCRYPTED != 0
             || !(BLOCK as u64 + 1..=compression::MAX_LOGICAL as u64).contains(&ino_v.logical_size)
@@ -957,6 +1084,7 @@ impl<D: BlockDevice> AuraFs<D> {
         }
         wr32(&mut b, 88, n.overflow);
         wr32(&mut b, 92, n.parent);
+        if self.sharing.is_none() && self.sb.version >= 3 { wr32(&mut b, 108, n.attrs); }
         if self.sb.version >= 3 { wr64(&mut b, 96, n.logical_size); }
         let c = crc32(&b[..124]);
         wr32(&mut b, 124, c);
@@ -1006,6 +1134,10 @@ impl<D: BlockDevice> AuraFs<D> {
 
     fn write_data(&mut self, ino: u32, n: &mut Inode, data: &[u8]) -> Result<()> {
         let need = u32::try_from(data.len().div_ceil(BLOCK)).map_err(|_| FsError::TooLarge)?;
+        if self.sharing.is_none() {
+            let old = n.extents.iter().map(|e| u64::from(e.len)).sum::<u64>() + (n.overflow != 0) as u64;
+            self.charge(n.owner, old, u64::from(need) + (need as usize > DIRECT) as u64)?;
+        }
         let ex = self.alloc_blocks(need)?;
         let overflow = if self.sharing.is_some() {
             n.map = self.stage_extent_map(&ex)?;
@@ -1083,6 +1215,7 @@ impl<D: BlockDevice> AuraFs<D> {
             };
             for e in &n.extents { mark(e.start, e.len)?; }
             if n.overflow != 0 { mark(n.overflow, 1)?; }
+            if n.attrs != 0 { mark(n.attrs, 1)?; }
             if n.extents.iter().map(|e| u64::from(e.len)).sum::<u64>() != n.size.div_ceil(BLOCK as u64) {
                 return Err(FsError::Corrupt);
             }
@@ -1145,33 +1278,45 @@ impl<D: BlockDevice> AuraFs<D> {
     }
 
     // ---- access model
+    /// The sphere decides first; a node's access list then adds named
+    /// readers and writers. Nothing widens a System node for non-admins.
     pub fn can_read(c: &Cred, n: &Inode) -> bool {
-        c.admin || n.sphere != Sphere::Private || n.owner == c.uid
+        c.admin || n.sphere != Sphere::Private || n.owner == c.uid || n.granted(c.uid) & ACL_READ != 0
     }
     pub fn can_write(c: &Cred, n: &Inode) -> bool {
-        c.admin || (n.sphere != Sphere::System && n.owner == c.uid)
+        c.admin || (n.sphere != Sphere::System && (n.owner == c.uid || n.granted(c.uid) & ACL_WRITE != 0))
     }
-    /// May `c` add entries to directory `d`? Own folders, and Public folders
-    /// (shared drop-boxes where each user still only edits their own files).
+    /// May `c` add entries to directory `d`? Own folders, Public folders
+    /// (shared drop-boxes where each user still only edits their own files)
+    /// and Private folders whose access list gives `c` write.
     pub fn can_create_in(c: &Cred, d: &Inode) -> bool {
-        c.admin || (d.sphere == Sphere::Private && d.owner == c.uid) || d.sphere == Sphere::Public
+        c.admin || (d.sphere == Sphere::Private && (d.owner == c.uid || d.granted(c.uid) & ACL_WRITE != 0)) || d.sphere == Sphere::Public
     }
     fn can_remove(c: &Cred, d: &Inode, n: &Inode) -> bool {
         c.admin || (n.owner == c.uid && n.sphere != Sphere::System && Self::can_create_in(c, d))
     }
 
     /// Resolves a path, enforcing read access on every folder walked through.
+    /// A node whose access list names the caller also opens the folders
+    /// above it for passing through (not listing): sharing `~/Shared` lets
+    /// the grantee reach it without seeing the rest of the home. A walk that
+    /// ends anywhere else below an unreadable folder answers `Denied`, never
+    /// `NotFound`, so names there do not leak.
     pub fn resolve(&mut self, c: &Cred, path: &str) -> Result<u32> {
         let p = normalize("/", path);
         let mut cur = ROOT;
+        let mut blocked = false;
         for part in p.split('/').filter(|s| !s.is_empty()) {
             let n = self.inode_header(cur)?;
-            if n.kind != NodeKind::Dir { return Err(FsError::NotDir); }
-            if !Self::can_read(c, &n) { return Err(FsError::Denied); }
-            cur = self.lookup(cur, part)?.ok_or(FsError::NotFound)?;
+            if !Self::can_read(c, &n) { blocked = true; } else if n.granted(c.uid) != 0 { blocked = false; }
+            if n.kind != NodeKind::Dir { return Err(if blocked { FsError::Denied } else { FsError::NotDir }); }
+            cur = match self.lookup(cur, part)? {
+                Some(i) => i,
+                None => return Err(if blocked { FsError::Denied } else { FsError::NotFound }),
+            };
         }
         let n = self.inode_header(cur)?;
-        if !Self::can_read(c, &n) { return Err(FsError::Denied); }
+        if !Self::can_read(c, &n) || (blocked && n.granted(c.uid) == 0) { return Err(FsError::Denied); }
         Ok(cur)
     }
 
@@ -1221,6 +1366,7 @@ impl<D: BlockDevice> AuraFs<D> {
         let mut n = self.inode(ino)?;
         if n.flags & F_ENCRYPTED != 0 { return Err(FsError::Busy); }
         n.owner = owner;
+        self.note(ChangeKind::Attrib, path, &n, 0);
         self.put_inode(ino, &n)
     }
     pub fn is_unlocked(&self, uid: u32) -> bool { self.keys.contains_key(&uid) }
@@ -1329,6 +1475,7 @@ impl<D: BlockDevice> AuraFs<D> {
         let mut ents = self.read_dir(pino)?;
         ents.push(DirEntry { ino, kind, name });
         self.write_dir(pino, &ents)?;
+        self.note(ChangeKind::Create, path, &n, 0);
         Ok(ino)
     }
 
@@ -1346,6 +1493,7 @@ impl<D: BlockDevice> AuraFs<D> {
                 let mut n = self.inode(ino)?;
                 if !Self::can_write(c, &n) { return Err(FsError::Denied); }
                 n.mtime = self.clock;
+                self.note(ChangeKind::Attrib, path, &n, 0);
                 self.put_inode(ino, &n)
             }
             Err(FsError::NotFound) => self.create(c, path, NodeKind::File, c.uid, None).map(|_| ()),
@@ -1357,9 +1505,9 @@ impl<D: BlockDevice> AuraFs<D> {
         self.edit(|fs| fs.write_file_inner(c, path, data, append))
     }
     fn write_file_inner(&mut self, c: &Cred, path: &str, data: &[u8], append: bool) -> Result<()> {
-        let ino = match self.resolve(c, path) {
-            Ok(i) => i,
-            Err(FsError::NotFound) => self.create(c, path, NodeKind::File, c.uid, None)?,
+        let (ino, made) = match self.resolve(c, path) {
+            Ok(i) => (i, false),
+            Err(FsError::NotFound) => (self.create(c, path, NodeKind::File, c.uid, None)?, true),
             Err(e) => return Err(e),
         };
         let mut n = self.inode(ino)?;
@@ -1367,7 +1515,9 @@ impl<D: BlockDevice> AuraFs<D> {
         if !Self::can_write(c, &n) { return Err(FsError::Denied); }
         if self.wants_encryption(&n) && !self.keys.contains_key(&n.owner) { return Err(FsError::Locked); }
         let body = if append { let mut v = self.read_plain(ino, &n)?; v.extend_from_slice(data); v } else { data.to_vec() };
-        self.write_plain(ino, &mut n, &body)
+        self.write_plain(ino, &mut n, &body)?;
+        if !made { self.note(ChangeKind::Modify, path, &n, 0); }
+        Ok(())
     }
 
     pub fn remove(&mut self, c: &Cred, path: &str) -> Result<()> {
@@ -1389,10 +1539,16 @@ impl<D: BlockDevice> AuraFs<D> {
                 self.free_extents(&[Extent { start: n.overflow, len: 1 }]);
                 self.ovf.remove(&n.overflow);
             }
+            if n.attrs != 0 {
+                self.free_extents(&[Extent { start: n.attrs, len: 1 }]);
+                self.attr_map.remove(&n.attrs);
+            }
         }
         self.free_inode(ino)?;
         let ents: Vec<DirEntry> = self.read_dir(pino)?.into_iter().filter(|e| e.ino != ino).collect();
-        self.write_dir(pino, &ents)
+        self.write_dir(pino, &ents)?;
+        self.note(ChangeKind::Remove, path, &n, 0);
+        Ok(())
     }
 
     /// Moves or renames. If `to` is an existing folder, moves inside it.
@@ -1443,7 +1599,12 @@ impl<D: BlockDevice> AuraFs<D> {
             n.sphere = if tpn.sphere == Sphere::Public { Sphere::Public } else if tpn.sphere == Sphere::Private { Sphere::Private } else { n.sphere };
         }
         self.recode(ino, &before, &mut n)?;
-        self.put_inode(ino, &n)
+        self.put_inode(ino, &n)?;
+        self.move_cookie = self.move_cookie.wrapping_add(1).max(1);
+        let cookie = self.move_cookie;
+        self.note(ChangeKind::MovedFrom, &from, &before, cookie);
+        self.note(ChangeKind::MovedTo, &to, &n, cookie);
+        Ok(())
     }
 
     pub fn copy(&mut self, c: &Cred, from: &str, to: &str) -> Result<()> {
@@ -1470,6 +1631,7 @@ impl<D: BlockDevice> AuraFs<D> {
         n.sphere = s;
         if !self.recode_possible(&before, &n) { return Err(FsError::Locked); }
         self.recode(ino, &before, &mut n)?;
+        self.note(ChangeKind::Attrib, path, &n, 0);
         self.put_inode(ino, &n)
     }
 
@@ -1483,6 +1645,191 @@ impl<D: BlockDevice> AuraFs<D> {
             let mut n = fs.inode(ino)?;
             fs.write_plain(ino, &mut n, data)
         })
+    }
+
+    // ---- change notification
+    /// Starts (or stops and forgets) keeping a log of changes for watchers.
+    pub fn track_changes(&mut self, on: bool) {
+        self.changes = on.then(Vec::new);
+        self.changes_lost = false;
+    }
+    /// Takes the changes published since the last call, and whether some
+    /// were dropped because more than [`CHANGES_MAX`] piled up.
+    pub fn take_changes(&mut self) -> (Vec<Change>, bool) {
+        let lost = core::mem::take(&mut self.changes_lost);
+        (self.changes.as_mut().map(core::mem::take).unwrap_or_default(), lost)
+    }
+    fn note(&mut self, kind: ChangeKind, path: &str, n: &Inode, cookie: u32) {
+        if self.changes.is_none() { return; }
+        let mut node = n.clone();
+        node.extents = Vec::new();
+        self.edit_changes.push(Change { kind, path: normalize("/", path), node, cookie });
+    }
+    fn publish_changes(&mut self) {
+        let new = core::mem::take(&mut self.edit_changes);
+        let Some(log) = self.changes.as_mut() else { return };
+        log.extend(new);
+        if log.len() > CHANGES_MAX {
+            let drop = log.len() - CHANGES_MAX;
+            log.drain(..drop);
+            self.changes_lost = true;
+        }
+    }
+
+    // ---- access lists, extended attributes and quotas
+    /// Loads attribute blocks into RAM after mount.
+    fn load_attrs(&mut self) -> Result<()> {
+        if self.sb.version < 3 { return Ok(()); }
+        let mut buf = vec![0u8; BLOCK];
+        for i in 1..self.sb.inode_count {
+            let o = i as usize * INODE_SIZE;
+            if self.itable[o] == 0 { continue; }
+            let a = rd32(&self.itable[o..o + INODE_SIZE], 108);
+            if a == 0 { continue; }
+            if a < self.sb.data_start || u64::from(a) >= self.sb.total || !self.bit(a) { return Err(FsError::Corrupt); }
+            self.dev.read_block(u64::from(a), &mut buf)?;
+            self.attr_map.insert(a, Attrs::decode(&buf)?);
+        }
+        Ok(())
+    }
+
+    /// Rewrites a node's attribute block copy-on-write: the new block is
+    /// published with the inode, the old one freed in the same transaction.
+    fn modify_attrs(&mut self, ino: u32, f: impl FnOnce(&mut Attrs) -> Result<()>) -> Result<()> {
+        if self.sharing.is_some() || self.sb.version < 3 { return Err(FsError::Unsupported); }
+        let mut n = self.inode(ino)?;
+        let mut a = if n.attrs != 0 { self.attr_map.get(&n.attrs).cloned().ok_or(FsError::Corrupt)? } else { Attrs::default() };
+        f(&mut a)?;
+        let old = n.attrs;
+        n.attrs = 0;
+        if !a.is_empty() {
+            let blk = a.encode()?;
+            self.charge(n.owner, (old != 0) as u64, 1)?;
+            let b = self.alloc_blocks(1)?[0].start;
+            self.stage(u64::from(b), blk);
+            self.attr_map.insert(b, a.clone());
+            n.attrs = b;
+        }
+        if old != 0 {
+            self.free_extents(&[Extent { start: old, len: 1 }]);
+            self.attr_map.remove(&old);
+        }
+        n.acl = a.acl;
+        self.put_inode(ino, &n)
+    }
+
+    fn stored_attrs(&self, n: &Inode) -> Attrs {
+        self.attr_map.get(&n.attrs).cloned().unwrap_or_default()
+    }
+
+    /// The access list and extended attributes of a node `c` may read.
+    pub fn attrs(&mut self, c: &Cred, path: &str) -> Result<Attrs> {
+        let ino = self.resolve(c, path)?;
+        let n = self.inode_header(ino)?;
+        Ok(self.stored_attrs(&n))
+    }
+
+    /// Gives `uid` the rights `ACL_READ | ACL_WRITE` on a node (0 revokes).
+    /// Only the owner or the admin may change a node's list.
+    pub fn set_acl(&mut self, c: &Cred, path: &str, uid: u32, rights: u8) -> Result<()> {
+        self.edit(|fs| {
+            if rights & !(ACL_READ | ACL_WRITE) != 0 { return Err(FsError::InvalidName); }
+            let ino = fs.resolve(c, path)?;
+            let n = fs.inode_header(ino)?;
+            if !(c.admin || (n.owner == c.uid && n.sphere != Sphere::System)) { return Err(FsError::Denied); }
+            fs.note(ChangeKind::Attrib, path, &n, 0);
+            fs.modify_attrs(ino, |a| {
+                a.acl.retain(|(u, _)| *u != uid);
+                if rights != 0 {
+                    if a.acl.len() >= ACL_MAX { return Err(FsError::TooLarge); }
+                    a.acl.push((uid, rights));
+                    a.acl.sort_unstable();
+                }
+                Ok(())
+            })
+        })
+    }
+
+    pub fn xattr_get(&mut self, c: &Cred, path: &str, name: &str) -> Result<Vec<u8>> {
+        let a = self.attrs(c, path)?;
+        a.xattrs.into_iter().find(|(k, _)| k == name).map(|(_, v)| v).ok_or(FsError::NotFound)
+    }
+
+    /// Sets (or with `None` removes) an extended attribute. Needs write
+    /// access to the node; names under `system.` are for the admin only.
+    pub fn xattr_set(&mut self, c: &Cred, path: &str, name: &str, value: Option<&[u8]>) -> Result<()> {
+        self.edit(|fs| {
+            if !valid_xattr_name(name) { return Err(FsError::InvalidName); }
+            if value.is_some_and(|v| v.len() > XATTR_VALUE_MAX) { return Err(FsError::TooLarge); }
+            let ino = fs.resolve(c, path)?;
+            let n = fs.inode_header(ino)?;
+            if !Self::can_write(c, &n) || (name.starts_with(XATTR_SYSTEM) && !c.admin) { return Err(FsError::Denied); }
+            fs.note(ChangeKind::Attrib, path, &n, 0);
+            fs.modify_attrs(ino, |a| {
+                let had = a.xattrs.len();
+                a.xattrs.retain(|(k, _)| k != name);
+                match value {
+                    Some(v) => { a.xattrs.push((name.to_string(), v.to_vec())); a.xattrs.sort(); Ok(()) }
+                    None if a.xattrs.len() == had => Err(FsError::NotFound),
+                    None => Ok(()),
+                }
+            })
+        })
+    }
+
+    /// Limits the blocks `uid` may own (0 removes the limit). Admin only.
+    /// Stored as a `system.quota.<uid>` attribute of the root folder.
+    pub fn set_quota(&mut self, c: &Cred, uid: u32, blocks: u64) -> Result<()> {
+        if !c.admin { return Err(FsError::Denied); }
+        let key = format!("{}{}", QUOTA_PREFIX, uid);
+        self.edit(|fs| fs.modify_attrs(ROOT, |a| {
+            a.xattrs.retain(|(k, _)| *k != key);
+            if blocks > 0 { a.xattrs.push((key, blocks.to_le_bytes().to_vec())); a.xattrs.sort(); }
+            Ok(())
+        }))
+    }
+
+    fn root_attrs(&self) -> Option<&Attrs> {
+        if self.sharing.is_some() || self.sb.version < 3 { return None; }
+        let o = ROOT as usize * INODE_SIZE;
+        self.attr_map.get(&rd32(&self.itable[o..o + INODE_SIZE], 108))
+    }
+
+    fn quota_limit(&self, uid: u32) -> Option<u64> {
+        let key = format!("{}{}", QUOTA_PREFIX, uid);
+        self.root_attrs()?.xattrs.iter().find(|(k, v)| *k == key && v.len() == 8).map(|(_, v)| rd64(v, 0))
+    }
+
+    /// Blocks owned by `uid`: data, overflow and attribute blocks.
+    pub fn owner_usage(&self, uid: u32) -> u64 {
+        (1..self.sb.inode_count as usize).map(|i| {
+            let b = &self.itable[i * INODE_SIZE..(i + 1) * INODE_SIZE];
+            if b[0] == 0 || rd32(b, 4) != uid { return 0; }
+            rd64(b, 8).div_ceil(BLOCK as u64) + (rd32(b, 88) != 0) as u64 + (self.sharing.is_none() && rd32(b, 108) != 0) as u64
+        }).sum()
+    }
+
+    /// `(used, limit)` in blocks for one user.
+    pub fn quota(&self, uid: u32) -> (u64, Option<u64>) { (self.owner_usage(uid), self.quota_limit(uid)) }
+
+    /// Every user with a limit: `(uid, used, limit)`.
+    pub fn quotas(&self) -> Vec<(u32, u64, u64)> {
+        let Some(a) = self.root_attrs() else { return Vec::new() };
+        let mut v: Vec<(u32, u64, u64)> = a.xattrs.iter().filter_map(|(k, val)| {
+            let uid = k.strip_prefix(QUOTA_PREFIX)?.parse().ok()?;
+            (val.len() == 8).then(|| (uid, 0, rd64(val, 0)))
+        }).collect();
+        for e in &mut v { e.1 = self.owner_usage(e.0); }
+        v
+    }
+
+    /// Refuses growth from `old` to `new` blocks past the owner's limit.
+    /// Shrinking is always allowed, so an owner over quota can clean up.
+    fn charge(&self, owner: u32, old: u64, new: u64) -> Result<()> {
+        if new <= old { return Ok(()); }
+        let Some(limit) = self.quota_limit(owner) else { return Ok(()) };
+        if self.owner_usage(owner).saturating_sub(old) + new > limit { return Err(FsError::Quota); }
+        Ok(())
     }
 
     /// Depth-first walk of everything `c` may see under `path`.
@@ -1940,6 +2287,144 @@ mod tests {
         assert_eq!(fs.version(), 1);
         fs.write_file(&ALICE, "/home/alice/v1.txt", b"ok", false).unwrap();
         assert_eq!(fs.journal_stats().unjournaled, 2); // mount + write, both in place
+    }
+
+    #[test]
+    fn access_lists_extend_spheres_and_survive_remount() {
+        let mut fs = vol();
+        assert_eq!(fs.read_file(&BOB, "/home/alice/notes.md"), Err(FsError::Denied));
+        assert_eq!(fs.set_acl(&BOB, "/home/alice/notes.md", 1001, ACL_READ), Err(FsError::Denied), "only the owner grants");
+        fs.set_acl(&ALICE, "/home/alice", 1001, ACL_READ).unwrap();
+        fs.set_acl(&ALICE, "/home/alice/notes.md", 1001, ACL_READ).unwrap();
+        assert_eq!(fs.read_file(&BOB, "/home/alice/notes.md").unwrap(), b"hello");
+        assert!(fs.list(&BOB, "/home/alice").unwrap().iter().any(|l| l.name == "notes.md"));
+        assert_eq!(fs.write_file(&BOB, "/home/alice/notes.md", b"x", false), Err(FsError::Denied), "read is not write");
+        assert_eq!(fs.write_file(&BOB, "/home/alice/new.txt", b"x", false), Err(FsError::Denied));
+        fs.set_acl(&ALICE, "/home/alice/notes.md", 1001, ACL_READ | ACL_WRITE).unwrap();
+        fs.write_file(&BOB, "/home/alice/notes.md", b"edited by bob", false).unwrap();
+        assert_eq!(fs.stat(&ALICE, "/home/alice/notes.md").unwrap().owner, 1000, "a writer does not take ownership");
+        assert_eq!(fs.remove(&BOB, "/home/alice/notes.md"), Err(FsError::Denied), "only the owner removes");
+        fs.set_acl(&ALICE, "/home/alice", 1001, ACL_READ | ACL_WRITE).unwrap();
+        fs.write_file(&BOB, "/home/alice/from-bob.txt", b"hi", false).unwrap();
+        assert_eq!(fs.attrs(&ALICE, "/home/alice").unwrap().acl, vec![(1001, ACL_READ | ACL_WRITE)]);
+        // System stays admin-only whatever the list says.
+        assert_eq!(fs.set_acl(&ALICE, "/home", 1000, ACL_WRITE), Err(FsError::Denied));
+        fs.set_acl(&Cred::KERNEL, "/home", 1001, ACL_WRITE).unwrap();
+        assert_eq!(fs.make_dir(&BOB, "/home/carol"), Err(FsError::Denied));
+        let r = fs.check().unwrap();
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        let mut fs = AuraFs::mount(fs.into_device(), 2).unwrap();
+        assert_eq!(fs.read_file(&BOB, "/home/alice/notes.md").unwrap(), b"edited by bob");
+        fs.set_acl(&ALICE, "/home/alice/notes.md", 1001, 0).unwrap();
+        assert_eq!(fs.read_file(&BOB, "/home/alice/notes.md"), Err(FsError::Denied));
+        assert!(fs.attrs(&ALICE, "/home/alice/notes.md").unwrap().acl.is_empty());
+        for u in 0..ACL_MAX as u32 { fs.set_acl(&BOB, "/home/alice/from-bob.txt", 2000 + u, ACL_READ).unwrap(); }
+        assert_eq!(fs.set_acl(&BOB, "/home/alice/from-bob.txt", 9999, ACL_READ), Err(FsError::TooLarge));
+        let before = fs.usage().free_blocks;
+        fs.remove(&BOB, "/home/alice/from-bob.txt").unwrap();
+        assert!(fs.usage().free_blocks >= before + 2, "data and attribute blocks are freed");
+        assert!(fs.check().unwrap().errors.is_empty());
+    }
+
+    #[test]
+    fn extended_attributes() {
+        let mut fs = vol();
+        fs.xattr_set(&ALICE, "/home/alice/notes.md", "user.tag", Some(b"draft")).unwrap();
+        fs.xattr_set(&ALICE, "/home/alice/notes.md", "user.mime", Some(b"text/markdown")).unwrap();
+        fs.xattr_set(&ALICE, "/home/alice/notes.md", "user.tag", Some(b"final")).unwrap();
+        assert_eq!(fs.xattr_get(&ALICE, "/home/alice/notes.md", "user.tag").unwrap(), b"final");
+        assert_eq!(fs.xattr_get(&BOB, "/home/alice/notes.md", "user.tag"), Err(FsError::Denied));
+        assert_eq!(fs.xattr_set(&ALICE, "/home/alice/notes.md", "system.label", Some(b"x")), Err(FsError::Denied));
+        assert_eq!(fs.xattr_set(&ALICE, "/home/alice/notes.md", "bad name", Some(b"x")), Err(FsError::InvalidName));
+        assert_eq!(fs.xattr_set(&ALICE, "/home/alice/notes.md", "user.big", Some(&[0u8; XATTR_VALUE_MAX + 1])), Err(FsError::TooLarge));
+        // Many values that fit alone overflow the block together.
+        let mut overflowed = false;
+        for i in 0..8 {
+            match fs.xattr_set(&ALICE, "/home/alice/notes.md", &format!("user.v{}", i), Some(&[1u8; XATTR_VALUE_MAX])) {
+                Err(FsError::TooLarge) => { overflowed = true; break; }
+                r => r.unwrap(),
+            }
+        }
+        assert!(overflowed);
+        fs.write_file(&ALICE, "/home/alice/notes.md", b"new body", false).unwrap();
+        let mut fs = AuraFs::mount(fs.into_device(), 2).unwrap();
+        let a = fs.attrs(&ALICE, "/home/alice/notes.md").unwrap();
+        assert!(a.xattrs.iter().any(|(k, v)| k == "user.mime" && v == b"text/markdown"), "kept across rewrites and remounts");
+        fs.xattr_set(&ALICE, "/home/alice/notes.md", "user.tag", None).unwrap();
+        assert_eq!(fs.xattr_get(&ALICE, "/home/alice/notes.md", "user.tag"), Err(FsError::NotFound));
+        assert_eq!(fs.xattr_set(&ALICE, "/home/alice/notes.md", "user.tag", None), Err(FsError::NotFound));
+        fs.copy(&ALICE, "/home/alice/notes.md", "/home/alice/copy.md").unwrap();
+        assert!(fs.attrs(&ALICE, "/home/alice/copy.md").unwrap().xattrs.is_empty(), "a copy starts without attributes");
+        assert!(fs.check().unwrap().errors.is_empty());
+    }
+
+    #[test]
+    fn quotas_limit_growth_but_not_cleanup() {
+        let mut fs = vol();
+        assert_eq!(fs.set_quota(&ALICE, 1000, 4), Err(FsError::Denied));
+        let used = fs.quota(1000).0;
+        fs.set_quota(&Cred::KERNEL, 1000, used + 3).unwrap();
+        assert_eq!(fs.quota(1000), (used, Some(used + 3)));
+        fs.write_file(&ALICE, "/home/alice/a.bin", &[1u8; 2 * BLOCK], false).unwrap();
+        assert_eq!(fs.write_file(&ALICE, "/home/alice/b.bin", &[1u8; 2 * BLOCK], false), Err(FsError::Quota));
+        assert!(!fs.exists(&ALICE, "/home/alice/b.bin"), "the failed write left nothing behind");
+        assert_eq!(fs.write_file(&ALICE, "/home/alice/a.bin", &[1u8; 5 * BLOCK], false), Err(FsError::Quota));
+        assert_eq!(fs.read_file(&ALICE, "/home/alice/a.bin").unwrap().len(), 2 * BLOCK);
+        fs.write_file(&BOB, "/home/bob/big.bin", &[1u8; 8 * BLOCK], false).unwrap();
+        // Lower the limit below use: shrinking and removing still work.
+        fs.set_quota(&Cred::KERNEL, 1000, 1).unwrap();
+        fs.write_file(&ALICE, "/home/alice/a.bin", &[1u8; BLOCK], false).unwrap();
+        fs.remove(&ALICE, "/home/alice/a.bin").unwrap();
+        let mut fs = AuraFs::mount(fs.into_device(), 2).unwrap();
+        assert_eq!(fs.quotas(), vec![(1000, fs.owner_usage(1000), 1)]);
+        fs.set_quota(&Cred::KERNEL, 1000, 0).unwrap();
+        assert!(fs.quotas().is_empty());
+        fs.write_file(&ALICE, "/home/alice/b.bin", &[1u8; 2 * BLOCK], false).unwrap();
+        assert!(fs.check().unwrap().errors.is_empty());
+    }
+
+    #[test]
+    fn change_log_records_committed_edits_only() {
+        let mut fs = vol();
+        fs.write_file(&ALICE, "/home/alice/before.txt", b"x", false).unwrap();
+        assert!(fs.take_changes().0.is_empty(), "nothing is kept until tracking starts");
+        fs.track_changes(true);
+        fs.write_file(&ALICE, "/home/alice/a.txt", b"one", false).unwrap();
+        fs.write_file(&ALICE, "/home/alice/a.txt", b"two", true).unwrap();
+        fs.make_dir(&ALICE, "/home/alice/d").unwrap();
+        fs.rename(&ALICE, "/home/alice/a.txt", "/home/alice/d/b.txt").unwrap();
+        fs.set_sphere(&ALICE, "/home/alice/d/b.txt", Sphere::Public).unwrap();
+        fs.xattr_set(&ALICE, "/home/alice/d/b.txt", "user.k", Some(b"v")).unwrap();
+        fs.remove(&ALICE, "/home/alice/d/b.txt").unwrap();
+        assert_eq!(fs.write_file(&BOB, "/home/alice/x.txt", b"no", false), Err(FsError::Denied));
+        assert_eq!(fs.remove(&ALICE, "/home/alice/d/missing"), Err(FsError::NotFound));
+        let (ch, lost) = fs.take_changes();
+        assert!(!lost);
+        let got: Vec<(ChangeKind, &str)> = ch.iter().map(|c| (c.kind, c.path.as_str())).collect();
+        assert_eq!(got, vec![
+            (ChangeKind::Create, "/home/alice/a.txt"), (ChangeKind::Modify, "/home/alice/a.txt"),
+            (ChangeKind::Create, "/home/alice/d"),
+            (ChangeKind::MovedFrom, "/home/alice/a.txt"), (ChangeKind::MovedTo, "/home/alice/d/b.txt"),
+            (ChangeKind::Attrib, "/home/alice/d/b.txt"), (ChangeKind::Attrib, "/home/alice/d/b.txt"),
+            (ChangeKind::Remove, "/home/alice/d/b.txt"),
+        ]);
+        assert!(ch[3].cookie != 0 && ch[3].cookie == ch[4].cookie);
+        assert_eq!(ch[7].node.sphere, Sphere::Public, "a removal carries the node as it was");
+        assert!(!AuraFs::<RamDisk>::can_read(&BOB, &ch[0].node) && AuraFs::<RamDisk>::can_read(&BOB, &ch[7].node));
+        // A failed edit publishes nothing, even when it got far.
+        let used = fs.quota(1000).0;
+        fs.set_quota(&Cred::KERNEL, 1000, used).unwrap();
+        fs.take_changes();
+        assert_eq!(fs.write_file(&ALICE, "/home/alice/big.bin", &[0u8; 3 * BLOCK], false), Err(FsError::Quota));
+        assert!(fs.take_changes().0.is_empty());
+        fs.set_quota(&Cred::KERNEL, 1000, 0).unwrap();
+        fs.take_changes();
+        for i in 0..CHANGES_MAX / 2 + 1 { fs.touch(&ALICE, &format!("/home/alice/t{}", i % 8)).unwrap(); fs.touch(&ALICE, "/home/alice/t0").unwrap(); }
+        let (ch, lost) = fs.take_changes();
+        assert!(lost && ch.len() == CHANGES_MAX);
+        fs.track_changes(false);
+        fs.touch(&ALICE, "/home/alice/t0").unwrap();
+        assert!(fs.take_changes().0.is_empty());
     }
 
     #[test]

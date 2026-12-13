@@ -414,7 +414,7 @@ pub const MSG_MAX: usize = 120;
 /// Error numbers (returned negated).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
-pub enum Errno { Perm = 1, NoEnt = 2, Srch = 3, Intr = 4, BadF = 9, Again = 11, NoMem = 12, Acces = 13, Fault = 14, Exist = 17, Inval = 22, TooBig = 27, Pipe = 32, NoSys = 38, MsgSize = 90 }
+pub enum Errno { Perm = 1, NoEnt = 2, Srch = 3, Intr = 4, BadF = 9, Again = 11, NoMem = 12, Acces = 13, Fault = 14, Exist = 17, Inval = 22, TooBig = 27, NoSpc = 28, Pipe = 32, NoSys = 38, MsgSize = 90 }
 
 impl Errno {
     pub const fn ret(self) -> u64 { (-(self as i64)) as u64 }
@@ -425,6 +425,7 @@ impl Errno {
             Errno::NoMem => "out of memory", Errno::Fault => "bad address", Errno::Inval => "invalid argument",
             Errno::NoSys => "call not implemented", Errno::MsgSize => "message too long",
             Errno::BadF => "no such handle", Errno::Pipe => "the other end is closed",
+            Errno::NoSpc => "no space left (volume full or quota used up)",
         }
     }
     pub const fn from_ret(r: u64) -> Option<Errno> {
@@ -432,7 +433,7 @@ impl Errno {
             2 => Some(Errno::NoEnt), 13 => Some(Errno::Acces), 17 => Some(Errno::Exist), 27 => Some(Errno::TooBig),
             1 => Some(Errno::Perm), 3 => Some(Errno::Srch), 4 => Some(Errno::Intr), 11 => Some(Errno::Again), 12 => Some(Errno::NoMem),
             14 => Some(Errno::Fault), 22 => Some(Errno::Inval), 38 => Some(Errno::NoSys), 90 => Some(Errno::MsgSize),
-            9 => Some(Errno::BadF), 32 => Some(Errno::Pipe),
+            9 => Some(Errno::BadF), 32 => Some(Errno::Pipe), 28 => Some(Errno::NoSpc),
             _ => None,
         }
     }

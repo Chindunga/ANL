@@ -70,6 +70,7 @@ migration or compatibility with older v2-only writers is provided.
 | 88 | 4 | overflow block (0 = none): u32 count + up to 511 more extents |
 | 92 | 4 | parent directory inode |
 | 96 | 8 | uncompressed file length when flag bit 1 is set (v3) |
+| 108 | 4 | attribute block (0 = none): access list and extended attributes (v3) |
 | 124 | 4 | CRC-32 of bytes 0..124 |
 
 Files are allocated as runs of contiguous blocks (extents). The allocator
@@ -276,6 +277,53 @@ records are stored in the clear.
   directory, or the directory is Public.
 - `list()` and `walk()` drop entries the caller cannot read, so Find (UDSP)
   and `look` never reveal other users' file names.
+- **Access lists** add named readers and writers on top of the sphere (see
+  below). Nothing widens a System node for anyone but the admin.
+
+## Access lists, extended attributes and quotas (v3)
+
+A node may point (inode offset 108) to one attribute block:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | magic `AXA1` |
+| 4 | 2 | access-list entries (at most 32) |
+| 6 | 2 | extended attributes |
+| 8 | | entries: `uid u32, rights u8` (1 read, 2 write), then `name_len u8, name, value_len u16, value` |
+| 4092 | 4 | CRC-32 of bytes 0..4092 |
+
+The block is rewritten copy-on-write and published with the inode in the same
+journal transaction; the old block is freed. Attribute blocks are loaded into
+memory at mount (like overflow blocks), counted in `check`, and freed with the
+node. A copy starts without attributes. v4 (shared) volumes answer
+`Unsupported`.
+
+- **Access list:** an entry gives a user read (read a file; walk and list a
+  folder) and optionally write (change a file; add entries to a Private
+  folder). Only the owner or the admin changes the list. A writer does not
+  become the owner, and only the owner removes the node. A node that names the
+  caller also opens the Private folders above it for passing through, not
+  listing: sharing `~/Shared` lets the grantee reach it without seeing the rest
+  of the home. A walk that ends elsewhere under an unreadable folder answers
+  "denied", not "not found", so names there do not leak.
+- **Encryption:** a shared Private file is still sealed with its owner's key.
+  The grantee can read it only while the owner's files are unlocked (the owner
+  is signed in); otherwise the read answers "locked". Files the grantee
+  creates in a shared folder are their own, sealed with their own key.
+- **Extended attributes:** names are 1 to 64 printable characters without
+  spaces, values up to 1024 bytes, all of a node's entries in one 4 KiB block.
+  Reading needs read access, setting needs write access, and names under
+  `system.` are set by the admin only.
+- **Quotas:** a per-user limit in blocks, stored as `system.quota.<uid>` on
+  the root folder. Usage counts data, overflow and attribute blocks of every
+  node the user owns, from the in-memory inode table. Growth past the limit
+  fails with "quota used up" (errno `NoSpc` 28 for programs); shrinking and
+  removing always work, so a user over the limit can clean up.
+
+Shell: `allow <path> <user> [read|write|none]` (alias `setfacl`), `tag <path>
+[name [value|-]]` (alias `xattr`), `quota [user [blocks|off]]` (alias
+`edquota`; the admin sets limits, users see their own). `info` lists a node's
+access list.
 
 ## Standard tree (seeded on first boot)
 

@@ -1846,7 +1846,8 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             let exempt = matches!(op, FileOp::Exec) && !proc::is_app(pid);
             if !exempt && apppkg::check(&caller, call, &[path], &resolve) != apppkg::Verdict::Allow { return Err(Errno::Perm); }
             let cred = Cred { uid: acc.uid, admin: acc.admin };
-            let fs_err = |e: aurafs::FsError| match e { aurafs::FsError::Denied | aurafs::FsError::ReadOnly => Errno::Acces, aurafs::FsError::NotFound => Errno::NoEnt, _ => Errno::Inval };
+            let fs_err = |e: aurafs::FsError| match e { aurafs::FsError::Denied | aurafs::FsError::ReadOnly => Errno::Acces, aurafs::FsError::NotFound => Errno::NoEnt,
+                aurafs::FsError::Quota | aurafs::FsError::NoSpace => Errno::NoSpc, aurafs::FsError::TooLarge => Errno::TooBig, _ => Errno::Inval };
             let current = session.s.fs.read_file(&cred, path).map_err(fs_err)?;
             if matches!(op, FileOp::MapWrite) { session.s.fs.check_write(&cred, path).map_err(fs_err)?; }
             let FileOp::Write(data) = op else { return Ok(current) };

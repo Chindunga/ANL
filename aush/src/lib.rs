@@ -114,6 +114,18 @@ pub fn read_schedule<D: BlockDevice>(fs: &mut AuraFs<D>) -> Option<(u32, u32)> {
     Some((sl?, wk?))
 }
 
+fn rights_text(r: u8) -> &'static str {
+    if r & aurafs::ACL_WRITE != 0 { "read and change" } else { "read" }
+}
+
+/// A tag value as text when it is printable, else as hex.
+fn show_value(v: &[u8]) -> String {
+    match core::str::from_utf8(v) {
+        Ok(t) if t.chars().all(|c| !c.is_control()) => t.to_string(),
+        _ => v.iter().map(|b| format!("{:02x}", b)).collect(),
+    }
+}
+
 pub fn human(bytes: u64) -> String {
     if bytes < 1024 { return format!("{} B", bytes); }
     let units = ["KiB", "MiB", "GiB", "TiB"];
@@ -290,6 +302,12 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         match a { Access::Admin => String::from("admin only"), Access::Everyone => String::from("everyone"), Access::User(u) => format!("{} and admin", self.owner_name(u)) }
     }
     pub fn udsp_user(&self) -> User { User::new(&self.me.name, self.me.admin) }
+
+    /// An account by name, or `#<uid>` for a number.
+    fn uid_named(&self, u: &str) -> Option<u32> {
+        if let Some(n) = u.strip_prefix('#') { return n.parse().ok(); }
+        self.accounts.iter().find(|a| a.name == u).map(|a| a.uid)
+    }
 
     fn owner_name(&self, uid: u32) -> String {
         if uid == aurafs::SYSTEM_UID { return String::from("system"); }
@@ -573,6 +591,12 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 out.push(format!("  size      {}  ({} blocks, {} extents)", human(st.size), st.blocks, st.extents));
                 out.push(format!("  inode     {}", st.ino));
                 out.push(format!("  modified  {}", st.mtime));
+                if let Ok(at) = self.fs.attrs(&c, &p) {
+                    for (uid, rights) in &at.acl {
+                        out.push(format!("  allowed   {} ({})", self.owner_name(*uid), rights_text(*rights)));
+                    }
+                    if !at.xattrs.is_empty() { out.push(format!("  tags      {}", at.xattrs.len())); }
+                }
             }
             TREE => {
                 let p = self.abs(a.first().copied().unwrap_or("."));
@@ -598,6 +622,85 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 match self.fs.set_sphere(&c, &p, s) {
                     Ok(()) => { self.index_dirty = true; out.push(format!("{}{} is now {}", style::OK, self.pretty(&p), s.as_str())); }
                     Err(e) => out.push(err(name, e.as_str())),
+                }
+            }
+            ALLOW => {
+                if !self.need(a, 2, name, r) { return; }
+                let p = self.abs(a[0]);
+                let Some(uid) = self.uid_named(a[1]) else { r.lines.push(err(name, format!("no account named {}", a[1]))); return; };
+                let rights = match a.get(2).copied().unwrap_or("read") {
+                    "read" | "r" => aurafs::ACL_READ,
+                    "write" | "rw" | "w" | "both" => aurafs::ACL_READ | aurafs::ACL_WRITE,
+                    "none" | "-" | "off" => 0,
+                    x => { r.lines.push(err(name, format!("{}: say read, write or none", x))); return; }
+                };
+                let who = self.owner_name(uid);
+                let out = &mut r.lines;
+                match self.fs.set_acl(&c, &p, uid, rights) {
+                    Ok(()) if rights == 0 => out.push(format!("{}{} no longer has extra access to {}", style::OK, who, self.pretty(&p))),
+                    Ok(()) => out.push(format!("{}{} may now {} {}", style::OK, who, if rights & aurafs::ACL_WRITE != 0 { "read and change" } else { "read" }, self.pretty(&p))),
+                    Err(FsError::Denied) => out.push(err(name, "only the owner (or the admin) can change who may use this")),
+                    Err(FsError::TooLarge) => out.push(err(name, "at most 32 people per file")),
+                    Err(e) => out.push(err(name, e.as_str())),
+                }
+            }
+            TAG => {
+                if !self.need(a, 1, name, r) { return; }
+                let p = self.abs(a[0]);
+                let out = &mut r.lines;
+                match (a.get(1), a.get(2)) {
+                    (None, _) => match self.fs.attrs(&c, &p) {
+                        Ok(at) if at.xattrs.is_empty() => out.push(format!("{}no tags on {}", style::DIM, self.pretty(&p))),
+                        Ok(at) => for (k, v) in at.xattrs {
+                            out.push(format!("{:<24} {}", k, show_value(&v)));
+                        },
+                        Err(e) => out.push(err(name, e.as_str())),
+                    },
+                    (Some(k), None) => match self.fs.xattr_get(&c, &p, k) {
+                        Ok(v) => out.push(show_value(&v)),
+                        Err(e) => out.push(err(name, e.as_str())),
+                    },
+                    (Some(k), Some(_)) => {
+                        let v = a[2..].join(" ");
+                        let value = if v == "-" { None } else { Some(v.as_bytes()) };
+                        match self.fs.xattr_set(&c, &p, k, value) {
+                            Ok(()) => out.push(format!("{}{} {} on {}", style::OK, k, if value.is_none() { "removed" } else { "set" }, self.pretty(&p))),
+                            Err(FsError::InvalidName) => out.push(err(name, "a tag name is 1-64 printable characters, no spaces")),
+                            Err(FsError::Denied) if k.starts_with(aurafs::XATTR_SYSTEM) => out.push(err(name, "system. tags are set by the admin")),
+                            Err(e) => out.push(err(name, e.as_str())),
+                        }
+                    }
+                }
+            }
+            QUOTA => {
+                let rows: Vec<(u32, u64, Option<u64>)> = match a.first() {
+                    None if c.admin => self.fs.quotas().into_iter().map(|(u, used, lim)| (u, used, Some(lim))).collect(),
+                    None => { let (u, l) = self.fs.quota(c.uid); alloc::vec![(c.uid, u, l)] }
+                    Some(who) => {
+                        let Some(uid) = self.uid_named(who) else { r.lines.push(err(name, format!("no account named {}", who))); return; };
+                        if let Some(lim) = a.get(1) {
+                            let blocks = match *lim { "off" | "none" | "0" => 0, x => match x.parse::<u64>() {
+                                Ok(n) => n, Err(_) => { r.lines.push(err(name, "give a number of 4 KiB blocks, or off")); return; } } };
+                            if let Err(e) = self.fs.set_quota(&c, uid, blocks) {
+                                r.lines.push(err(name, if e == FsError::Denied { "only the admin sets quotas" } else { e.as_str() }));
+                                return;
+                            }
+                        } else if uid != c.uid && !c.admin {
+                            r.lines.push(err(name, "you can see your own quota only"));
+                            return;
+                        }
+                        let (u, l) = self.fs.quota(uid);
+                        alloc::vec![(uid, u, l)]
+                    }
+                };
+                let out = &mut r.lines;
+                if rows.is_empty() { out.push(format!("{}no quotas set", style::DIM)); }
+                for (uid, used, lim) in rows {
+                    let who = self.owner_name(uid);
+                    match lim {
+                        Some(l) => out.push(format!("{:<12} {} of {} used ({} of {} blocks)", who, human(used * 4096), human(l * 4096), used, l)),
+                        None => out.push(format!("{:<12} {} used, no limit", who, human(used * 4096))),
+                    }
                 }
             }
             SEEK => {

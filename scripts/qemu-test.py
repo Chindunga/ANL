@@ -1814,6 +1814,60 @@ def entropy_smoke():
     elif any(x == y for x, y in zip(*runs)): failures.append(f"an address repeated between runs: {runs}")
 
 
+def acl_smoke():
+    """AuraFS access lists, extended attributes and quotas through the shell, kept across a reboot."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"acl workflow did not reach {pat!r}")
+        return m
+    disk = "target/acl-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    q = Qemu("acl", DISK=disk)
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("nest ~/Shared")
+        q.run("put ~/Shared/plan.txt the plan")
+        q.run("put ~/private.txt mine only")
+        q.run("allow ~/Shared bob write", r"out: [^\n]*bob may now read and change")
+        q.run("allow ~/Shared/plan.txt bob", r"out: [^\n]*bob may now read")
+        q.run("info ~/Shared", r"out: [^\n]*allowed   bob \(read and change\)")
+        q.run("tag ~/Shared/plan.txt user.status draft", r"out: [^\n]*user.status set")
+        q.run("tag ~/Shared/plan.txt user.status", r"out: draft")
+        q.run("tag ~/Shared/plan.txt system.x 1", r"out: [^\n]*set by the admin")
+        q.run("quota bob 64", r"out: [^\n]*only the admin")
+        q.run("become admin 0000", r"signed in as admin")
+        q.run("quota bob 64", r"out: bob[^\n]*of 256\.0 KiB used")
+        q.run("sync")
+    finally:
+        q.quit()
+    q = Qemu("acl2", DISK=disk)
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("info ~/Shared", r"out: [^\n]*allowed   bob")
+        q.run("tag ~/Shared/plan.txt", r"out: user.status\s+draft")
+        q.run("become bob 2222", r"signed in as bob")
+        q.run("look /home/alice/Shared", r"out: [^\n]*plan\.txt")
+        q.run("put /home/alice/Shared/from-bob.txt hello alice", r"out: ")
+        q.run("look /home/alice/Shared", r"out: [^\n]*from-bob\.txt")
+        q.run("read /home/alice/private.txt", r"out: [^\n]*denied")
+        q.run("quota", r"out: bob[^\n]*of 256\.0 KiB used")
+    finally:
+        q.quit()
+
+
+if os.environ.get("ONLY") == "acl":
+    acl_smoke()
+    print("FAILURES:", failures) if failures else print("ACL SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
 if os.environ.get("ONLY") == "entropy":
     entropy_smoke()
     print("FAILURES:", failures) if failures else print("ENTROPY SMOKE PASSED")

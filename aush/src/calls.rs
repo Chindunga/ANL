@@ -65,6 +65,9 @@ pub const VAULT: u8 = 0x37;
 pub const AWAY: u8 = 0x38;
 pub const TRUST: u8 = 0x64;
 pub const RANDOM: u8 = 0x83;
+pub const ALLOW: u8 = 0x84;
+pub const TAG: u8 = 0x85;
+pub const QUOTA: u8 = 0x86;
 pub const ENROL: u8 = 0x33;
 pub const REPIN: u8 = 0x34;
 pub const SYS: u8 = 0x40;
@@ -112,6 +115,7 @@ pub const POLICY_: u8 = 0x97;
 /// Sorted by `name` (checked by tests) for binary search.
 pub const CALLS: &[CallDef] = &[
     CallDef { id: ADD,     name: "add",     args: "<file> <text>",   about: "append a line of text to a file",         alias: "" },
+    CallDef { id: ALLOW,   name: "allow",   args: "<path> <user> [read|write|none]", about: "let one person read or change a private file or folder", alias: "setfacl" },
     CallDef { id: APPS_, name: "apps", args: "", about: "installed app bundles, their permissions and your grants", alias: "" },
     CallDef { id: AWAY,    name: "away",    args: "",                about: "lock the screen (sign in to return)",     alias: "xlock" },
     CallDef { id: BECOME,  name: "become",  args: "<user> <pin>",    about: "switch to another account",               alias: "su" },
@@ -151,6 +155,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: POWER,   name: "power",   args: "[off|sleep [s]|schedule|status]", about: "power off (S5), sleep with RTC wake (S3), daily sleep schedule", alias: "poweroff" },
     CallDef { id: PROGS,   name: "progs",   args: "",                about: "programs installed in /bin",              alias: "" },
     CallDef { id: PUT,     name: "put",     args: "<file> <text>",   about: "write text to a file (replaces it)",      alias: "" },
+    CallDef { id: QUOTA,   name: "quota",   args: "[user [blocks|off]]", about: "disk blocks each person may use (admin sets)", alias: "edquota" },
     CallDef { id: RANDOM,  name: "random",  args: "[bytes]",         about: "random bytes from the kernel CSPRNG",     alias: "urandom" },
     CallDef { id: READ,    name: "read",    args: "<file>",          about: "print a file",                            alias: "cat" },
     CallDef { id: REPIN,   name: "repin",   args: "<old pin> <new pin>", about: "change your PIN (Argon2id; keys re-wrapped)", alias: "passwd" },
@@ -167,6 +172,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: SYNC,    name: "sync",    args: "",                about: "flush the volume to disk",                alias: "" },
     CallDef { id: SYS,     name: "sys",     args: "",                about: "kernel, CPU, display and disk",           alias: "uname" },
     CallDef { id: SYSCALLS, name: "syscalls", args: "[class]",        about: "kernel system-call table: numbers, arguments, errors", alias: "" },
+    CallDef { id: TAG,     name: "tag",     args: "<path> [name [value|-]]", about: "extended attributes: list, read, set or remove (-)", alias: "xattr" },
     CallDef { id: TASKS,   name: "tasks",   args: "",                about: "running processes",                       alias: "ps" },
     CallDef { id: THEME,   name: "theme",   args: "[light|dark]",    about: "window appearance, light or dark",        alias: "appearance" },
     CallDef { id: TIME,    name: "time",    args: "",                about: "local date and time",                     alias: "date" },
@@ -187,11 +193,11 @@ pub const CALLS: &[CallDef] = &[
 /// Sorted alias table: (alias, call number).
 pub const ALIASES: &[(&str, u8)] = &[
     ("appearance", THEME), ("cat", READ), ("cd", GO), ("clear", WIPE), ("codesign", TRUST), ("cp", DUP), ("date", TIME), ("df", DISK), ("dmesg", LOG),
-    ("echo", SAY), ("exec", RUN), ("find", SEEK), ("free", MEM), ("fsck", CHECK), ("fscrypt", VAULT), ("gunzip", UNPACK), ("gzip", PACK),
+    ("echo", SAY), ("edquota", QUOTA), ("exec", RUN), ("find", SEEK), ("free", MEM), ("fsck", CHECK), ("fscrypt", VAULT), ("gunzip", UNPACK), ("gzip", PACK),
     ("help", CALLS_), ("ip", NET), ("kill", END), ("login", UNLOCK), ("ls", LOOK), ("lsblk", DRIVES), ("lscpu", CPU), ("lsmod", DRIVERS), ("lspci", DEVICES),
     ("lsusb", USB), ("mkdir", NEST), ("mount", VOLUMES), ("mv", MOVE), ("passwd", REPIN), ("poweroff", POWER), ("ps", TASKS), ("pwd", HERE), ("reboot", RESTART),
-    ("rm", DROP), ("sha256sum", SUM), ("stat", INFO), ("su", BECOME), ("touch", NEW), ("umount", EJECT), ("uname", SYS), ("updatedb", INDEX), ("uptime", UP),
-    ("urandom", RANDOM), ("useradd", ENROL), ("users", PEOPLE), ("whoami", ME), ("wmctrl", WINS), ("xdg-open", OPEN), ("xkill", SHUT), ("xlock", AWAY),
+    ("rm", DROP), ("setfacl", ALLOW), ("sha256sum", SUM), ("stat", INFO), ("su", BECOME), ("touch", NEW), ("umount", EJECT), ("uname", SYS), ("updatedb", INDEX), ("uptime", UP),
+    ("urandom", RANDOM), ("useradd", ENROL), ("users", PEOPLE), ("whoami", ME), ("wmctrl", WINS), ("xattr", TAG), ("xdg-open", OPEN), ("xkill", SHUT), ("xlock", AWAY),
 ];
 
 /// Calls that drive the graphical desktop (windows, appearance, lock). The

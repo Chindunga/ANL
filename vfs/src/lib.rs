@@ -588,6 +588,28 @@ impl<D: BlockDevice> Vfs<D> {
         match self.at(&p) { At::Root => self.root.set_sphere(c, &p, s), _ => Err(FsError::Unsupported) }
     }
 
+    /// Access lists, extended attributes and quotas live on the AuraFS root
+    /// volume only; other mounts answer `Unsupported`.
+    pub fn attrs(&mut self, c: &Cred, path: &str) -> Result<aurafs::Attrs> {
+        let p = normalize("/", path);
+        match self.at(&p) { At::Root => self.root.attrs(c, &p), _ => Err(FsError::Unsupported) }
+    }
+    pub fn set_acl(&mut self, c: &Cred, path: &str, uid: u32, rights: u8) -> Result<()> {
+        let p = normalize("/", path);
+        match self.at(&p) { At::Root => self.root.set_acl(c, &p, uid, rights), _ => Err(FsError::Unsupported) }
+    }
+    pub fn xattr_get(&mut self, c: &Cred, path: &str, name: &str) -> Result<Vec<u8>> {
+        let p = normalize("/", path);
+        match self.at(&p) { At::Root => self.root.xattr_get(c, &p, name), _ => Err(FsError::Unsupported) }
+    }
+    pub fn xattr_set(&mut self, c: &Cred, path: &str, name: &str, value: Option<&[u8]>) -> Result<()> {
+        let p = normalize("/", path);
+        match self.at(&p) { At::Root => self.root.xattr_set(c, &p, name, value), _ => Err(FsError::Unsupported) }
+    }
+    pub fn set_quota(&mut self, c: &Cred, uid: u32, blocks: u64) -> Result<()> { self.root.set_quota(c, uid, blocks) }
+    pub fn quota(&self, uid: u32) -> (u64, Option<u64>) { self.root.quota(uid) }
+    pub fn quotas(&self) -> Vec<(u32, u64, u64)> { self.root.quotas() }
+
     /// Depth-first walk of everything `c` may see under `path`, across volumes.
     pub fn walk(&mut self, c: &Cred, path: &str, f: &mut dyn FnMut(&str, &Listing)) -> Result<()> {
         let base = normalize("/", path);

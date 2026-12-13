@@ -549,3 +549,52 @@ fn syscalls_lists_the_kernel_table() {
     assert!(m.contains("mem_info") && !m.contains("msg_send"));
     assert!(text(&s.exec("syscalls bogus")).contains("classes"));
 }
+
+#[test]
+fn allow_tag_and_quota_through_the_shell() {
+    let mut s = session("alice");
+    s.exec("unlock 1111");
+    s.exec("nest ~/Shared");
+    s.exec("put ~/Shared/plan.txt the plan");
+    let t = text(&s.exec("allow ~/Shared bob write"));
+    assert!(t.contains("bob may now read and change"), "{}", t);
+    assert!(text(&s.exec("allow ~/Shared/plan.txt bob")).contains("bob may now read"));
+    assert!(text(&s.exec("allow ~/Shared nobody")).contains("no account named nobody"));
+    let t = text(&s.exec("info ~/Shared"));
+    assert!(t.contains("allowed   bob (read and change)"), "{}", t);
+    assert!(text(&s.exec("tag ~/Shared/plan.txt user.status draft two")).contains("user.status set"));
+    assert_eq!(text(&s.exec("xattr ~/Shared/plan.txt user.status")), "draft two");
+    assert!(text(&s.exec("tag ~/Shared/plan.txt")).contains("user.status"));
+    assert!(text(&s.exec("tag ~/Shared/plan.txt system.x 1")).contains("set by the admin"));
+    assert!(text(&s.exec("quota alice 10")).contains("only the admin"));
+    let me = text(&s.exec("quota"));
+    assert!(me.contains("no limit"), "{}", me);
+    // Bob walks into the folder, reads the shared file and adds his own.
+    let uid = s.accounts.iter().find(|a| a.name == "bob").unwrap().uid;
+    let bob = Cred::user(uid);
+    assert_eq!(s.fs.read_file(&bob, "/home/alice/Shared/plan.txt").unwrap(), b"the plan\n");
+    assert!(s.fs.write_file(&bob, "/home/alice/Shared/plan.txt", b"x", false).is_err(), "read only on the file");
+    // Bob's own new file is sealed with his key; stand one in for his session.
+    assert_eq!(s.fs.write_file(&bob, "/home/alice/Shared/from-bob.txt", b"hello", false), Err(FsError::Locked));
+    s.fs.unlock(uid, [9u8; 32]);
+    s.fs.write_file(&bob, "/home/alice/Shared/from-bob.txt", b"hello", false).unwrap();
+    assert!(s.fs.read_file(&bob, "/home/alice/notes.md").is_err(), "the rest of the home stays private");
+    // An encrypted file needs its owner's key: shared reads stop while it is locked.
+    s.fs.lock(s.me.uid);
+    assert_eq!(s.fs.read_file(&bob, "/home/alice/Shared/plan.txt"), Err(FsError::Locked));
+    assert!(text(&s.exec("unlock 1111")).contains("unlocked"));
+    assert!(text(&s.exec("allow ~/Shared bob none")).contains("no longer has extra access"));
+    assert!(s.fs.list(&bob, "/home/alice/Shared").is_err(), "the folder is closed again");
+    assert!(s.fs.read_file(&bob, "/home/alice/Shared/plan.txt").is_ok(), "the file keeps its own grant");
+    assert_eq!(s.fs.read_file(&bob, "/home/alice/Shared/nothing-here"), Err(FsError::Denied), "no name probing");
+    s.exec("allow ~/Shared/plan.txt bob none");
+    assert_eq!(s.fs.read_file(&bob, "/home/alice/Shared/plan.txt"), Err(FsError::Denied));
+    // The admin limits bob; the limit holds and shows in the list.
+    s.exec("become admin 0000");
+    let t = text(&s.exec("quota bob 2"));
+    assert!(t.contains("of 8.0 KiB used") || t.contains("of 2 blocks"), "{}", t);
+    assert!(s.fs.write_file(&bob, "/home/bob/big.bin", &[0u8; 3 * 4096], false).is_err());
+    assert!(text(&s.exec("quota")).contains("bob"));
+    assert!(text(&s.exec("edquota bob off")).contains("no limit"));
+    assert!(text(&s.exec("quota")).contains("no quotas set"));
+}
