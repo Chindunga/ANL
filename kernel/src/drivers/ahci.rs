@@ -11,6 +11,7 @@ pub struct Disk {
     base: u64,   // port register block
     mem: u64,    // command list (0), received FIS (1024), command table (2048)
     buf: u64,    // 4 KiB DMA bounce buffer
+    big: u64,    // RUN_BLOCKS-block DMA buffer for multi-block reads, made on first use (0: not yet)
     pub sectors: u64,
     pub model: String,
 }
@@ -33,7 +34,7 @@ pub fn init(abar: u64) -> (u32, Vec<Disk>) {
         if ssts & 0xF != 3 || r32(base + 0x24) != 0x0000_0101 { continue; } // present + ATA signature
         let mem = frame();
         start_port(base, mem);
-        let mut d = Disk { port: p, base, mem, buf: frame(), sectors: 0, model: String::new() };
+        let mut d = Disk { port: p, base, mem, buf: frame(), big: 0, sectors: 0, model: String::new() };
         if d.command(0xEC, 0, 1, false).is_ok() {
             let id = unsafe { core::slice::from_raw_parts(d.buf as *const u16, 256) };
             let swap = |w: &[u16]| -> Vec<u8> { w.iter().flat_map(|x| [(x >> 8) as u8, *x as u8]).collect() };
@@ -73,7 +74,9 @@ impl Disk {
     }
     pub fn mib(&self) -> u64 { self.sectors / 2048 }
 
-    fn command(&mut self, cmd: u8, lba: u64, count: u16, write: bool) -> Result<(), FsError> {
+    fn command(&mut self, cmd: u8, lba: u64, count: u16, write: bool) -> Result<(), FsError> { self.command_at(cmd, lba, count, write, self.buf) }
+
+    fn command_at(&mut self, cmd: u8, lba: u64, count: u16, write: bool, dma: u64) -> Result<(), FsError> {
         let b = self.base;
         if !wait(10_000_000, || r32(b + 0x20) & 0x88 == 0) { return Err(FsError::Io); }
         let ct = self.mem + 2048;
@@ -89,8 +92,8 @@ impl Disk {
                      (lba >> 24) as u8, (lba >> 32) as u8, (lba >> 40) as u8, 0, count as u8, (count >> 8) as u8];
             for (i, x) in v.iter().enumerate() { f.add(i).write_volatile(*x); }
             let prd = (ct + 0x80) as *mut u32;
-            prd.write_volatile(self.buf as u32);
-            prd.add(1).write_volatile((self.buf >> 32) as u32);
+            prd.write_volatile(dma as u32);
+            prd.add(1).write_volatile((dma >> 32) as u32);
             prd.add(3).write_volatile(if cmd == 0xEC { 511 } else { count as u32 * 512 - 1 });
         }
         w32(b + 0x10, 0xFFFF_FFFF);
@@ -113,4 +116,23 @@ impl BlockDevice for Disk {
         self.command(0x35, n * 8, 8, true)
     }
     fn flush(&mut self) -> Result<(), FsError> { self.command(0xEA, 0, 0, false) }
+    fn max_run(&self) -> usize { RUN_BLOCKS }
+    /// One READ DMA EXT command for up to `RUN_BLOCKS` blocks, into a physically contiguous buffer (the kernel
+    /// heap is identity mapped).
+    fn read_blocks(&mut self, n: u64, buf: &mut [u8]) -> Result<(), FsError> {
+        let blocks = buf.len() / BLOCK;
+        if blocks <= 1 { return self.read_block(n, buf); }
+        if blocks > RUN_BLOCKS { return Err(FsError::Io); }
+        if self.big == 0 {
+            let p = unsafe { alloc::alloc::alloc_zeroed(core::alloc::Layout::from_size_align(RUN_BLOCKS * BLOCK, 4096).unwrap()) } as u64;
+            if p == 0 { for (i, b) in buf.chunks_exact_mut(BLOCK).enumerate() { self.read_block(n + i as u64, b)?; } return Ok(()); }
+            self.big = p;
+        }
+        self.command_at(0x25, n * 8, (blocks * 8) as u16, false, self.big)?;
+        unsafe { core::ptr::copy_nonoverlapping(self.big as *const u8, buf.as_mut_ptr(), blocks * BLOCK) };
+        Ok(())
+    }
 }
+
+/// Most blocks one multi-block read covers (128 KiB, one PRD entry).
+const RUN_BLOCKS: usize = 32;

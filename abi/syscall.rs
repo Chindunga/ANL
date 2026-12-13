@@ -284,6 +284,13 @@ pub const STAT_COMMITTED: u64 = 20;
 pub const STAT_COMMIT_LIMIT: u64 = 21;
 /// Pages taken from programs running on other CPUs because a request could not wait for the background step.
 pub const STAT_SYNC_RECLAIMED: u64 = 22;
+/// Block cache (ABI 1.7): hits, misses, blocks read ahead, read-ahead blocks used, blocks held, device read requests.
+pub const STAT_BC_HITS: u64 = 23;
+pub const STAT_BC_MISSES: u64 = 24;
+pub const STAT_BC_AHEAD: u64 = 25;
+pub const STAT_BC_AHEAD_USED: u64 = 26;
+pub const STAT_BC_BLOCKS: u64 = 27;
+pub const STAT_BC_DEV_READS: u64 = 28;
 /// No new mapping may take the pages promised to all processes past this (four times the user budget).
 pub const COMMIT_LIMIT_PAGES: u64 = 4 * USER_BUDGET_PAGES;
 /// `pageout` flag: also move pages that do not compress (they wait uncompressed for the disk).
@@ -472,7 +479,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_MSYNC, name: "msync", args: "addr", class: Class::Memory, who: Who::Any, about: "write a file mapping made with MAP_WRITEBACK back to its file, with the caller's write rights; the file keeps its length (ABI 1.5)" },
     Sys { nr: SYS_SHM_OPEN, name: "shm_open", args: "name, len, pages, flags", class: Class::Memory, who: Who::Any, about: "create (SHM_CREATE, SHM_EXCL) or open a named shared object of the caller's user; returns its id" },
     Sys { nr: SYS_SHM_UNLINK, name: "shm_unlink", args: "name, len", class: Class::Memory, who: Who::Any, about: "remove a shared object's name; its pages are freed when the last mapping goes" },
-    Sys { nr: SYS_MEM_STAT, name: "mem_stat", args: "which", class: Class::Memory, who: Who::Any, about: "0 user pages in use, 1 system budget, 2 caller mapped pages, 3 caller regions, 4 out-of-memory kills, 5 demand faults, 6 shared pages, 7 free kernel heap in pages, 8 caller pages in swap, 9 swap bytes, 10 swap-ins, 11 caller huge pages, 12 pages reclaimed under pressure, 13 pages on disk, 14 disk reads, 15 disk writes, 16 TLB shootdowns" },
+    Sys { nr: SYS_MEM_STAT, name: "mem_stat", args: "which", class: Class::Memory, who: Who::Any, about: "0 user pages in use, 1 system budget, 2 caller mapped pages, 3 caller regions, 4 out-of-memory kills, 5 demand faults, 6 shared pages, 7 free kernel heap in pages, 8 caller pages in swap, 9 swap bytes, 10 swap-ins, 11 caller huge pages, 12 pages reclaimed under pressure, 13 pages on disk, 14 disk reads, 15 disk writes, 16 TLB shootdowns, 23-28 block cache hits, misses, blocks read ahead, read-ahead used, blocks held, device read requests" },
     Sys { nr: SYS_PAGEOUT, name: "pageout", args: "addr, len, flags", class: Class::Memory, who: Who::Any, about: "compress idle anonymous pages of the caller into the in-memory swap, returns pages moved" },
     Sys { nr: SYS_SVC_REPORT, name: "svc_report", args: "ptr, len", class: Class::Service, who: Who::Any, about: "service manager only: publish the unit table that `services` shows (at most 2048 bytes, ABI 1.5)" },
     Sys { nr: SYS_DEV, name: "dev", args: "buf, cap", class: Class::Driver, who: Who::Driver, about: "granted device ids and BARs" },

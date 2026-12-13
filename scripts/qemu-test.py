@@ -1506,6 +1506,11 @@ def process_smoke():
         n = q.mark(); q.run("run randtest"); wait_for(r"randtest: done", n, 60)
         for pat in ["getrandom answers", "two draws differ and are not zero", "bits are balanced", "257 bytes are refused"]:
             if not re.search(r"randtest: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"randtest: {pat}")
+        # Block cache and read-ahead.
+        n = q.mark(); q.run("run iotest"); wait_for(r"iotest: done", n, 60)
+        for pat in ["the file reads twice", "the cache holds blocks", "the second read came from memory", "read-ahead was used since boot",
+                    "device requests since boot are fewer than the blocks they brought"]:
+            if not re.search(r"iotest: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"iotest: {pat}")
         n = q.mark(); q.run("run sigtest", r"sigtest: done")
         for pat in [r"sigtest: USR1 handler ran once", r"sigtest: USR2 ignored, still running", r"sigkid\[\d+\]: group \d+, session \d+, parent \d+",
                     r"sigkid: TERM handled, wait interrupted", r"sigtest: sigkid exited with code 7", r"sigtest: spin ended by TERM with code -15",

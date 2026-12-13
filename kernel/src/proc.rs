@@ -1291,6 +1291,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                 sysabi::STAT_COMMIT_LIMIT => sysabi::COMMIT_LIMIT_PAGES,
                 sysabi::STAT_SYNC_RECLAIMED => SYNC_RECLAIMED.load(Ordering::Relaxed),
                 sysabi::STAT_DISK_WRITES => crate::swap::DISK_WRITES.load(Ordering::Relaxed),
+                sysabi::STAT_BC_HITS..=sysabi::STAT_BC_DEV_READS => crate::bcache_stats()[(f.rdi - sysabi::STAT_BC_HITS) as usize],
                 sysabi::STAT_HEAP_FREE => { let (u, t) = crate::heap::stats(); (t.saturating_sub(u) / 4096) as u64 }
                 _ => Errno::Inval.ret(),
             };

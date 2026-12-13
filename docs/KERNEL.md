@@ -310,3 +310,23 @@ QEMU test `entropy`, on a CPU with RDRAND and RDSEED turned off:
 The `process` test runs `randtest` on a normal CPU.
 
 Limits: jitter under emulation depends on the host, and there is no entropy estimate per source beyond the fixed boot count. Disk and network interrupts are not stirred in yet.
+
+### Block cache and read-ahead
+
+Every disk except a RAM volume has a block cache in front of it (`aurafs::cache`, host-tested on its own and under a file system):
+
+- **Writes:** they go through to the device at once and update a cached copy, so the file system's ordering and flushes mean what they did before, and a crash loses nothing the cache held. A block nobody has read is not brought in by a write, so the journal and swap partitions do not push out what readers use.
+- **Read-ahead:** reads going forward double a read-ahead window on each miss, up to 64 blocks (256 KiB). A random read resets the window to one block. Read-ahead blocks evicted unused halve it. A run never takes more than a quarter of the cache.
+- **Eviction:** the least recently used block goes first.
+- **Size:** the capacity follows free kernel memory, an eighth of it, between 256 KiB and 32 MiB. It is checked on every read, so the cache shrinks as programs take memory.
+- **Multi-block reads:** AHCI reads up to 32 blocks (128 KiB) in one DMA command, and IDE up to 16 in one PIO command. NVMe still reads block by block.
+- **After S3:** the cache is cleared when a disk restarts.
+
+`mem_stat` selectors 23 to 28 report hits, misses, blocks read ahead, read-ahead blocks used, blocks held and device read requests. In the QEMU `process` test, the counters since boot at the time `iotest` ran were:
+- 2,354 hits against 100 misses;
+- 422 blocks read ahead, 201 of them used;
+- 226 device requests.
+
+A file read a second time came entirely from memory.
+
+Limits: there is no asynchronous IO and no IO scheduler yet: requests are served one at a time by the kernel task.

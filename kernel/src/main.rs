@@ -39,7 +39,7 @@ use aurora_gfx::{Desktop, Event, Fonts, Redraw};
 use aush::{Host, MemInfo, Session};
 use aurora_gfx::provider::{Effect, Found, Item, Provider, Run};
 use alloc::collections::VecDeque;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use uefi::boot::{self, AllocateType, MemoryType};
 use uefi::mem::memory_map::MemoryMap;
 use uefi::prelude::*;
@@ -136,7 +136,7 @@ macro_rules! svclog {
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 52] = [
+static PROGRAMS: [(&str, &[u8]); 53] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -172,6 +172,7 @@ static PROGRAMS: [(&str, &[u8]); 52] = [
     ("timetest", include_bytes!("../../target/signed/timetest")),
     ("timekid", include_bytes!("../../target/signed/timekid")),
     ("randtest", include_bytes!("../../target/signed/randtest")),
+    ("iotest", include_bytes!("../../target/signed/iotest")),
     ("threadmem", include_bytes!("../../target/signed/threadmem")),
     ("blockhog", include_bytes!("../../target/signed/blockhog")),
     ("blocktest", include_bytes!("../../target/signed/blocktest")),
@@ -787,8 +788,57 @@ impl BlockDevice for Volatile {
     fn write_block(&mut self, n: u64, b: &[u8]) -> Result<(), aurafs::FsError> { self.0.write_block(n, b) }
     fn flush(&mut self) -> Result<(), aurafs::FsError> { Ok(()) }
 }
-enum Disk { Ata(ata::Ata), Ahci(drivers::ahci::Disk), Nvme(drivers::nvme::Nvme), Ram(Volatile) }
-macro_rules! each { ($s:expr, $d:ident => $e:expr) => { match $s { Disk::Ata($d) => $e, Disk::Ahci($d) => $e, Disk::Nvme($d) => $e, Disk::Ram($d) => $e } }; }
+enum Dev { Ata(ata::Ata), Ahci(drivers::ahci::Disk), Nvme(drivers::nvme::Nvme), Ram(Volatile) }
+macro_rules! each { ($s:expr, $d:ident => $e:expr) => { match $s { Dev::Ata($d) => $e, Dev::Ahci($d) => $e, Dev::Nvme($d) => $e, Dev::Ram($d) => $e } }; }
+/// A disk with the block cache in front of it (none for a RAM volume).
+struct Disk { dev: Dev, cache: Option<aurafs::cache::BlockCache> }
+impl Disk {
+    fn new(dev: Dev) -> Disk {
+        let cache = if matches!(dev, Dev::Ram(_)) { None } else { Some(aurafs::cache::BlockCache::new(bcache_target())) };
+        Disk { dev, cache }
+    }
+}
+impl BlockDevice for Dev {
+    fn block_count(&self) -> u64 { each!(self, d => d.block_count()) }
+    fn read_block(&mut self, n: u64, b: &mut [u8]) -> Result<(), aurafs::FsError> { each!(self, d => d.read_block(n, b)) }
+    fn write_block(&mut self, n: u64, b: &[u8]) -> Result<(), aurafs::FsError> { each!(self, d => d.write_block(n, b)) }
+    fn flush(&mut self) -> Result<(), aurafs::FsError> { each!(self, d => d.flush()) }
+    fn max_run(&self) -> usize { each!(self, d => d.max_run()) }
+    fn read_blocks(&mut self, n: u64, b: &mut [u8]) -> Result<(), aurafs::FsError> {
+        let io = telemetry::BlockIo::begin(!matches!(self, Dev::Ram(_)));
+        each!(self, d => d.read_blocks(n, b))?;
+        io.complete(b.len(), false);
+        BC_DEV_READS.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// Block cache counters across all disks, for `mem_stat` (ABI 1.7).
+static BC_HITS: AtomicU64 = AtomicU64::new(0);
+static BC_MISSES: AtomicU64 = AtomicU64::new(0);
+static BC_AHEAD: AtomicU64 = AtomicU64::new(0);
+static BC_AHEAD_USED: AtomicU64 = AtomicU64::new(0);
+static BC_BLOCKS: AtomicU64 = AtomicU64::new(0);
+static BC_DEV_READS: AtomicU64 = AtomicU64::new(0);
+/// The block cache's capacity, in blocks, from free kernel memory: an eighth of what is free, between 64 blocks
+/// (256 KiB) and 8192 (32 MiB). It shrinks as programs take memory and grows back when they let it go.
+fn bcache_target() -> usize {
+    let (used, total) = heap::stats();
+    (total.saturating_sub(used) / aurafs::BLOCK / 8).clamp(64, 8192)
+}
+/// Copies one cache's counters into the totals (each disk adds what changed since its last report).
+fn bcache_report(before: aurafs::cache::Stats, after: aurafs::cache::Stats, len_before: usize, len_after: usize) {
+    BC_HITS.fetch_add(after.hits - before.hits, Ordering::Relaxed);
+    BC_MISSES.fetch_add(after.misses - before.misses, Ordering::Relaxed);
+    BC_AHEAD.fetch_add(after.ahead - before.ahead, Ordering::Relaxed);
+    BC_AHEAD_USED.fetch_add(after.ahead_used - before.ahead_used, Ordering::Relaxed);
+    if len_after >= len_before { BC_BLOCKS.fetch_add((len_after - len_before) as u64, Ordering::Relaxed); } else { BC_BLOCKS.fetch_sub((len_before - len_after) as u64, Ordering::Relaxed); }
+}
+/// (hits, misses, blocks read ahead, read-ahead blocks used, blocks held, device read requests).
+pub fn bcache_stats() -> [u64; 6] {
+    [BC_HITS.load(Ordering::Relaxed), BC_MISSES.load(Ordering::Relaxed), BC_AHEAD.load(Ordering::Relaxed),
+     BC_AHEAD_USED.load(Ordering::Relaxed), BC_BLOCKS.load(Ordering::Relaxed), BC_DEV_READS.load(Ordering::Relaxed)]
+}
 fn onoff(b: bool) -> &'static str { if b { "on" } else { "off (CPU lacks it)" } }
 fn has_rdrand() -> bool { unsafe { core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0 } }
 
@@ -884,28 +934,39 @@ fn http_public(fs: &mut aurafs::AuraFs<Disk>, raw: &str) -> drivers::stack::Repl
 impl Disk {
     /// Re-initializes the controller after S3 (QEMU and real boards reset it).
     pub fn restart(&mut self) -> bool {
-        match self { Disk::Ahci(d) => d.restart(), Disk::Nvme(d) => d.restart(), Disk::Ata(_) | Disk::Ram(_) => true }
+        // What the disk holds may have changed while the machine slept (another system, a firmware tool).
+        if let Some(c) = self.cache.as_mut() { let len = c.len(); c.clear(); BC_BLOCKS.fetch_sub(len as u64, Ordering::Relaxed); }
+        match &mut self.dev { Dev::Ahci(d) => d.restart(), Dev::Nvme(d) => d.restart(), Dev::Ata(_) | Dev::Ram(_) => true }
     }
 }
 impl BlockDevice for Disk {
-    fn block_count(&self) -> u64 { each!(self, d => d.block_count()) }
+    fn block_count(&self) -> u64 { self.dev.block_count() }
     fn read_block(&mut self, n: u64, b: &mut [u8]) -> Result<(), aurafs::FsError> {
         if b.len() < aurafs::BLOCK || n >= self.block_count() { return Err(aurafs::FsError::Io); }
-        let io = telemetry::BlockIo::begin(!matches!(self, Self::Ram(_)));
-        each!(self, d => d.read_block(n, b))?;
-        io.complete(aurafs::BLOCK, false);
-        Ok(())
+        match self.cache.as_mut() {
+            Some(c) => {
+                let (before, len) = (c.stats, c.len());
+                c.set_capacity(bcache_target());
+                let r = c.read(&mut self.dev, n, b);
+                bcache_report(before, c.stats, len, c.len());
+                r
+            }
+            None => self.dev.read_blocks(n, &mut b[..aurafs::BLOCK]),
+        }
     }
     fn write_block(&mut self, n: u64, b: &[u8]) -> Result<(), aurafs::FsError> {
         if b.len() < aurafs::BLOCK || n >= self.block_count() { return Err(aurafs::FsError::Io); }
-        let io = telemetry::BlockIo::begin(!matches!(self, Self::Ram(_)));
-        each!(self, d => d.write_block(n, b))?;
+        let io = telemetry::BlockIo::begin(!matches!(self.dev, Dev::Ram(_)));
+        match self.cache.as_mut() {
+            Some(c) => c.write(&mut self.dev, n, b)?,
+            None => self.dev.write_block(n, b)?,
+        }
         io.complete(aurafs::BLOCK, true);
         Ok(())
     }
     fn flush(&mut self) -> Result<(), aurafs::FsError> {
-        let _io = telemetry::BlockIo::begin(!matches!(self, Self::Ram(_)));
-        each!(self, d => d.flush())
+        let _io = telemetry::BlockIo::begin(!matches!(self.dev, Dev::Ram(_)));
+        self.dev.flush()
     }
 }
 
@@ -945,7 +1006,7 @@ fn mount_root(now: u64, probes: Vec<hw::Probe>, drives: &mut Vec<String>, verifi
         let what = b0.as_deref().map(hw::content_of).unwrap_or("unreadable");
         drives.push(format!("{}  [{}]", desc, what));
         if let Some(b0) = b0 {
-            let d = match p { hw::Probe::Ahci(x) => Disk::Ahci(x), hw::Probe::Nvme(x) => Disk::Nvme(x) };
+            let d = Disk::new(match p { hw::Probe::Ahci(x) => Dev::Ahci(x), hw::Probe::Nvme(x) => Dev::Nvme(x) });
             cands.push((d, b0, desc));
         }
     }
@@ -955,7 +1016,7 @@ fn mount_root(now: u64, probes: Vec<hw::Probe>, drives: &mut Vec<String>, verifi
             let mut b0 = alloc::vec![0u8; aurafs::BLOCK];
             if d.read_block(0, &mut b0).is_ok() {
                 drives.push(format!("{}  [{}]", desc, hw::content_of(&b0)));
-                cands.push((Disk::Ata(d), b0, desc));
+                cands.push((Disk::new(Dev::Ata(d)), b0, desc));
             }
         }
     }
@@ -989,7 +1050,7 @@ fn mount_root(now: u64, probes: Vec<hw::Probe>, drives: &mut Vec<String>, verifi
 }
 
 fn ram_root(now: u64, drives: &mut Vec<String>) -> (AuraFs<Disk>, String) {
-    let mut fs = AuraFs::format(Disk::Ram(Volatile(aurafs::RamDisk::new(4096))), "Aurora RAM", now, 1).expect("ramfs");
+    let mut fs = AuraFs::format(Disk::new(Dev::Ram(Volatile(aurafs::RamDisk::new(4096)))), "Aurora RAM", now, 1).expect("ramfs");
     populate_accounts(&mut fs, None).expect("failed to provision RAM root");
     klog!("[warn] aurafs: using a 16 MiB RAM volume (changes are lost at power off)");
     drives.push(String::from("ram0  16 MiB RAM volume  root /"));

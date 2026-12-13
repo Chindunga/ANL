@@ -32,6 +32,7 @@
 #![no_std]
 extern crate alloc;
 mod compression;
+pub mod cache;
 pub use compression::Compression;
 mod sharing;
 
@@ -102,6 +103,13 @@ pub trait BlockDevice {
     fn read_block(&mut self, n: u64, buf: &mut [u8]) -> Result<()>;
     fn write_block(&mut self, n: u64, buf: &[u8]) -> Result<()>;
     fn flush(&mut self) -> Result<()> { Ok(()) }
+    /// Reads `buf.len() / BLOCK` consecutive blocks from `n`. Devices that can do it in one command override this.
+    fn read_blocks(&mut self, n: u64, buf: &mut [u8]) -> Result<()> {
+        for (i, b) in buf.chunks_exact_mut(BLOCK).enumerate() { self.read_block(n + i as u64, b)?; }
+        Ok(())
+    }
+    /// Most blocks one `read_blocks` call should ask for.
+    fn max_run(&self) -> usize { 1 }
 }
 
 /// In-memory block device (tests, host tools, previews).
