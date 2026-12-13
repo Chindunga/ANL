@@ -116,7 +116,10 @@ struct Sched {
     load: [u8; MAXCPU],
     load_ready: [bool; MAXCPU],
     /// Ticks real-time tasks ran in the current one-second window, and the weighted run time floor, per CPU.
-    rt_used: [u64; MAXCPU], vclock: [u64; MAXCPU],
+    /// Real-time credit per CPU in hundredths of a tick: every tick adds `RT_SHARE`, a real-time tick costs 100,
+    /// capped at 100 and floored at 0. Real-time tasks run first only while it is above 0, so over any stretch
+    /// they get at most about 95% of the CPU (19 ticks in 20), wherever a second starts.
+    rt_credit: [i64; MAXCPU], vclock: [u64; MAXCPU],
     /// Earliest timeout of a sleeping or waiting task (the per-tick scan only runs once it has passed), and
     /// whether some task waits for a child.
     next_wake: u64, child_wait: bool,
@@ -124,7 +127,7 @@ struct Sched {
 static SCHED: spin::Mutex<Sched> = spin::Mutex::new(Sched {
     tasks: [const { None }; MAX], cur: [0; MAXCPU], idle: [usize::MAX; MAXCPU],
     next_pid: 1, switches: 0, busy: [0; MAXCPU], quiet: [0; MAXCPU], load: [0; MAXCPU], load_ready: [false; MAXCPU],
-    rt_used: [0; MAXCPU], vclock: [0; MAXCPU],
+    rt_credit: [100; MAXCPU], vclock: [0; MAXCPU],
     next_wake: 0, child_wait: false,
 });
 pub static SCHED_PASSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -309,13 +312,13 @@ fn tick(cpu: usize, rsp: u64) -> u64 {
         }
         None => (true, false),
     };
-    if rt { s.rt_used[cpu] += 1; }
+    s.rt_credit[cpu] = (s.rt_credit[cpu] + sysabi::RT_SHARE as i64 - if rt { 100 } else { 0 }).clamp(0, 100);
     if idle { s.quiet[cpu] += 1 } else { s.busy[cpu] += 1 }
     // busy/quiet form a one-second window: publish it, then start the next one.
     if s.busy[cpu] + s.quiet[cpu] >= 100 {
         s.load[cpu] = (s.busy[cpu] * 100 / (s.busy[cpu] + s.quiet[cpu])) as u8;
         s.load_ready[cpu] = true;
-        s.busy[cpu] = 0; s.quiet[cpu] = 0; s.rt_used[cpu] = 0;
+        s.busy[cpu] = 0; s.quiet[cpu] = 0;
     }
     if cpu != 0 && PARKING.load(Ordering::Relaxed) {
         // Sleep is pending: hand the current task back and fall into the idle loop.
@@ -367,7 +370,7 @@ fn switch(s: &mut Sched, cpu: usize, rsp: u64) -> u64 {
     let user_cpus = smp::online() > 1;
     // Real-time first (until it has used its share of this second), then the highest class; a task that keeps
     // waiting gains ground, so no class starves. Within a score, the least weighted run time goes first (nice).
-    let rt_ok = s.rt_used[cpu] < sysabi::RT_SHARE;
+    let rt_ok = s.rt_credit[cpu] > 0;
     let mut floor = u64::MAX;
     for t in s.tasks.iter().flatten() { if eligible(t, cpu, user_cpus) { floor = floor.min(t.vrun); } }
     if floor != u64::MAX { s.vclock[cpu] = s.vclock[cpu].max(floor); }

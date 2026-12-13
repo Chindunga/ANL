@@ -114,7 +114,7 @@ Call 0x9d `nice(pid, value)` sets a nice value from -20 to 19 (passed as two's c
 
 Within one score the scheduler runs the task with the least weighted run time: each tick adds 1024 × 1024 / weight, with weights from 88761 (nice -20) through 1024 (nice 0) to 15 (nice 19). Aging still applies, so a nice 19 task gets at least about one tick in nine against a busy nice 0 task. A task back from sleep is moved up to a few ticks behind the others on that CPU, so it cannot hold the CPU while it catches up.
 
-`setprio` class 3 (`PRIO_REALTIME`, admin only) runs before every other class, round robin among real-time tasks. Each CPU allows real-time tasks at most 95 ticks of every 100 (`RT_SHARE`); for the rest of that second they only run when nothing else wants the CPU.
+`setprio` class 3 (`PRIO_REALTIME`, admin only) runs before every other class, round robin among real-time tasks. Each CPU keeps a real-time credit: every tick adds 95 hundredths (`RT_SHARE`), a real-time tick costs a whole one, and the credit is capped at one tick. While it is used up, real-time tasks only run when nothing else wants the CPU. So a real-time task that never stops runs about 19 ticks, then leaves one to others, over any stretch of time. An earlier version counted 95 ticks per 100-tick window, and a burst that straddled two windows could starve everyone else for 1.5 s; the process test caught it twice.
 
 Measured in QEMU (2 CPUs, both spinners pinned to CPU 1 for 1.5 s): nice 5 against nice 19 ran 119 and 30 ticks; a normal spinner against a real-time one ran 5 and 144 ticks.
 

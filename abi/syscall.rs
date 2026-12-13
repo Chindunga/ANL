@@ -187,7 +187,7 @@ pub const MAX_THREADS: usize = 8;
 pub const PRIO_LOW: u64 = 0;
 pub const PRIO_NORMAL: u64 = 1;
 pub const PRIO_HIGH: u64 = 2;
-/// Real-time class (ABI 1.5, admin only): runs before every other class, up to `RT_SHARE` percent of each second per CPU.
+/// Real-time class (ABI 1.5, admin only): runs before every other class, up to `RT_SHARE` percent of each CPU over any stretch of time.
 pub const PRIO_REALTIME: u64 = 3;
 pub const RT_SHARE: u64 = 95;
 /// Nice range; a higher value means a smaller share of the CPU within a class.
@@ -323,7 +323,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_WAIT, name: "wait", args: "pid, status, flags", class: Class::Process, who: Who::Any, about: "collect a finished child (pid 0 = any); 64-bit exit code written to status; WNOHANG avoids blocking; WNOTIFY asks for an `exit <pid>` message from pid 0 whenever a child ends (ABI 1.5)" },
     Sys { nr: SYS_THREAD, name: "thread", args: "entry, stack_top, arg", class: Class::Process, who: Who::Any, about: "start a thread in the caller's address space (at most 8); returns its id" },
     Sys { nr: SYS_FUTEX, name: "futex", args: "addr, op, value, timeout_ms", class: Class::Process, who: Who::Any, about: "0 wait while *addr == value, 1 wake up to value waiters; threads of one process only" },
-    Sys { nr: SYS_SETPRIO, name: "setprio", args: "pid, class", class: Class::Process, who: Who::Any, about: "0 low, 1 normal, 2 high (admin only), 3 real-time (admin only, 95% of each second per CPU at most); returns the previous class" },
+    Sys { nr: SYS_SETPRIO, name: "setprio", args: "pid, class", class: Class::Process, who: Who::Any, about: "0 low, 1 normal, 2 high (admin only), 3 real-time (admin only, 95% of each CPU at most); returns the previous class" },
     Sys { nr: SYS_AFFINITY, name: "affinity", args: "pid, cpu", class: Class::Process, who: Who::Any, about: "pin a process to one CPU, or 255 for any; CPU 0 is admin only" },
     Sys { nr: SYS_RLIMIT_CPU, name: "rlimit_cpu", args: "seconds", class: Class::Process, who: Who::Any, about: "stop the caller after that much more CPU time; a limit can only be lowered" },
     Sys { nr: SYS_SET_TLS, name: "set_tls", args: "base", class: Class::Memory, who: Who::Any, about: "set the thread-local base (FS) for the calling thread" },
