@@ -1124,7 +1124,7 @@ def task_manager_smoke():
         spin = require(r"proc: spawned spin pid (\d+) uid \d+", n).group(1)
         n = q.mark(); q.mon("sendkey meta_l-spc"); require(r"find: open", n)
         q.type("task manager")
-        require(r"event: open /apps/Task Manager\.app", n)
+        require(r"event: open /System/Applications/Task Manager\.app", n)
         n = q.mark(); q.click(406, 250); require(r"tasks: processes \(3 visible\)", n)
         # Kernel and shell must not offer End, even when activated by keyboard.
         for key in ["down", "ret", "down", "ret"]:
