@@ -14,7 +14,7 @@ the kernel runs; nothing is copied into a test double.
 |---|---|---|
 | `fs_image` | Partition tables (MBR, GPT) and every mountable file system: FAT12/16/32, exFAT, ext2/3/4, NTFS, ISO 9660, APFS and AuraFS. Each image is mounted, walked, read, checked and written to. | Any USB stick or disk image is mounted by the kernel. |
 | `media` | Probing and opening WAV, MP3, JPEG, BMP, AVI (MJPEG), MP4 and H.264/HEVC streams, plus the first frames of video. | The player and previews decode in the kernel. |
-| `packages` | App manifests and packages, revocation lists, driver package manifests, service unit files, program signatures. | These come from files and downloads. |
+| `packages` | App manifests and packages, developer certificates and developer-signed packages, package deltas (also with the base hash forced to match, so the copy and insert operations are reached), revocation lists, driver package manifests, service unit files, program signatures. | These come from files and downloads. |
 | `tpm2` | Every reply the kernel reads from a TPM, and the attestation structure. | A broken or hostile TPM must not stop the kernel. |
 | `elf` | The kernel's ELF loader (`abi/elf.rs`, shared with the kernel), loading into a model address space. | It loads every program. |
 | `shell` | Lines typed at the shell, run as an account and as the admin on a fixture disk. | The shell runs inside the kernel. |
@@ -60,6 +60,13 @@ Checked by reading the code:
 - **Programs and services:**
   - The ELF loader's bounds and overflow checks.
   - The order of signature, revocation and sandbox checks when a program or package starts.
+- **Packages and updates (December 2026):**
+  - Developer certificates: parsing, signature by the build key, the `<id>-` name rule, the permission cap, the sandbox rule and revocation by id.
+  - Deltas: every bound in `apply`, the hash of the package it applies to and of the result, and the signature check of the result.
+  - Removing an app clears its grants and policy, so a later package of the same name starts with none.
+- **Sessions and credentials (December 2026):**
+  - Fast user switching: whose prompts are shown, which file keys stay loaded, and what `sessions end` stops.
+  - Where typed credentials can end up: Terminal echo, history, the serial trace and freed memory.
 
 ## Findings and fixes
 
@@ -73,6 +80,10 @@ Checked by reading the code:
 | 6 | `kernel/src/paging.rs` (`user_buffer`) | A buffer in the mapping area was filled in page by page up to the length asked for, even after a page failed, while the scheduler lock was held. | One call with a huge length could hold every CPU for a long time. | It stops at the first page that cannot be filled. Found by review. |
 | 7 | `kernel/src/main.rs` (HTTP server) | Files under `/public` were served without checking their sensitivity label. | A file labelled confidential under `/public` was readable from the network. | Visitors have public clearance: labelled paths answer 404 and are left out of listings. Found by review. |
 | 8 | `abi/elf.rs` | Loadable segments had no total size limit within the program range. | A signed program could ask for 128 GiB of page mappings at load. | A 256 MiB limit. Found by review. |
+| 9 | `aush/src/lib.rs`, `kernel/src/main.rs` (trace) | The diagnostic serial trace of `TEST_SERIAL` builds logged each Terminal line in full, PINs and passphrases included (`become admin 0000`, `volumes unlock ...`). | Anyone with the test serial log learned the credentials typed during the run. | Private commands are traced as their first word and `[arguments hidden]`; `backup to` and `volumes unlock/encrypt/keys add/remove` became private commands (also hidden from echo and history). Found by review (December 2026). |
+| 10 | `gfx/src/sysui.rs` (admin rights prompt) | The PIN typed into the admin rights dialog was held in an ordinary `String`. | The PIN stayed in freed kernel heap after the answer. | A zeroizing field of fixed capacity, as on the sign-in screen. Found by review. |
+| 11 | `apppkg/src/developer.rs` | Any well-formed id could be certified, including `aurora` or `system`. | A developer could ship `aurora-...` packages that pass for the system's own. | Reserved ids are refused when a certificate is made or opened. Found by review. |
+| 12 | `kernel/src/main.rs` (fast user switching) | With low heap or 4 sessions running, signing in as someone with a parked session gave them the current shell instead of their own; a parked session whose shell had ended stayed listed and kept its file key. | Two shells for one person, a stale entry that could hide the live one on a later switch, and a file key left in memory. | Returning to a parked session always swaps; ended sessions are dropped at the next sign-in and their keys locked. Found by review. |
 
 ## Limits
 

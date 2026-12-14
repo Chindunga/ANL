@@ -111,7 +111,9 @@ class Qemu:
         if enter: self.mon("sendkey ret", 0.04)
     def run(self, line, expect=None):
         n = self.mark(); self.type(line)
-        wait_for(r"cmd: [^\n]*" + re.escape(line), n)
+        # Commands with a PIN or passphrase are traced as the first word and "[arguments hidden]".
+        first = line.split()[0] if line.split() else line
+        wait_for(r"cmd: [^\n]*(?:" + re.escape(line) + "|" + re.escape(first) + r" \[arguments hidden\])", n)
         wait_for(r"frame: ", n)
         if expect:
             t = time.time()
@@ -373,8 +375,18 @@ def account_smoke():
 def dns_check(q):
     if LOCAL_DNS:
         q.run("net dns " + LOCAL_DNS_NAME, r"out: [^\n]*address  192\.0\.2\.123")
-    else:
+    elif host_dns():
         q.run("net dns example.com", r"out: [^\n]*address  \d+\.\d+\.\d+\.\d+")
+    else:
+        # QEMU's user network forwards guest DNS to the host's resolver; with none, only the call is checked.
+        q.run("net dns example.com", r"out: ")
+        msg = f"DNS ({q.tag}): this host cannot resolve example.com, so the guest's answer is not checked (LOCAL_DNS=1 tests DNS offline)"
+        if msg not in limits: limits.append(msg); print("[limit]", msg)
+
+@functools.lru_cache(None)
+def host_dns():
+    try: socket.getaddrinfo("example.com", 80); return True
+    except OSError: return False
 
 
 # Host-side peers for the network test (the guest reaches the host as 10.0.2.2).
@@ -688,6 +700,10 @@ EXT4, NTFS, EXFAT, ISO = "target/linux-ext4.img", "target/windows-ntfs.img", "ta
 def sh(cmd): return subprocess.run(cmd, shell=True, capture_output=True, text=True)
 
 def make_boot8_disks():
+    missing = [t for t in ("mkfs.ext4", "mkntfs", "ntfscp", "mkfs.exfat", "fsck.exfat", "dump.exfat", "xorriso") if not shutil.which(t)]
+    if missing:
+        failures.append("boot8 needs host tools: " + ", ".join(missing) + " (packages e2fsprogs, ntfs-3g, exfatprogs, xorriso)")
+        print("MISSING host tools for boot8:", missing)
     for f in (EXT4, NTFS, EXFAT, ISO):
         if os.path.exists(f): os.remove(f)
     t = "target/b8src"; subprocess.run(["rm", "-rf", t]); os.makedirs(t + "/Documents/Recipes")

@@ -755,7 +755,7 @@ impl Desktop {
             let now = p.pending_elevation();
             if now.as_ref() != self.elevate.as_ref().map(|e| &e.req) {
                 match now {
-                    Some(req) => { self.trace.push(format!("elevate: show {} pid {}", req.program, req.pid)); self.elevate = Some(sysui::ElevState { req, pin: String::new(), msg: String::new() }); }
+                    Some(req) => { self.trace.push(format!("elevate: show {} pid {}", req.program, req.pid)); self.elevate = Some(sysui::ElevState { req, pin: lock::secret_field(), msg: String::new() }); }
                     None => { self.trace.push(String::from("elevate: closed")); self.elevate = None; }
                 }
                 self.under_dirty = true;
@@ -1227,7 +1227,7 @@ impl Desktop {
 
     fn elevate_answer(&mut self, allow: bool, p: &mut dyn Provider) -> Redraw {
         let Some(e) = self.elevate.as_mut() else { return Redraw::None };
-        let pin = core::mem::take(&mut e.pin);
+        let pin = core::mem::replace(&mut e.pin, lock::secret_field());
         let (program, req) = (e.req.program.clone(), e.req.clone());
         let r = p.answer_elevation(if allow { Some(&pin) } else { None });
         drop(pin);

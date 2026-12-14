@@ -709,7 +709,7 @@ impl Provider for Console {
     fn search(&mut self, q: &str, n: usize) -> Vec<Found> { self.s.search(q, n) }
     fn run(&mut self, line: &str) -> Run {
         if line.trim().is_empty() { return Run::default(); }
-        if TEST_SERIAL { serial::write_line(&format!("cmd: {}{}", self.s.prompt(), line)); }
+        if TEST_SERIAL { serial::write_line(&format!("cmd: {}{}", self.s.prompt(), aush::trace_line(line))); }
         #[cfg(feature = "test-serial")]
         if let Some(what) = line.trim().strip_prefix("kselftest ") { if what == "iommu" { iommu_selftest(self); } else { harden_selftest::run(what); } }
         if proc::alive(self.shell) {
@@ -738,6 +738,10 @@ impl Provider for Console {
     fn sign_in(&mut self, user: &str, pin: &str) -> Result<(), String> {
         let before = self.s.me.uid;
         let real = before != 65534;
+        // A parked session whose shell has ended is gone (sign-in then locks its file key); its desktop is
+        // reused if that person signs in again.
+        self.parked_shells.retain(|p| proc::alive(p.1));
+        PARKED.lock().retain(|p| proc::alive(p.2));
         // The keys of background sessions and of the person signed in so far survive the sign-in.
         self.s.keep_keys = self.parked_shells.iter().map(|p| p.0).chain(real.then_some(before)).collect();
         let r = Provider::sign_in(&mut self.s, user, pin);
@@ -748,8 +752,11 @@ impl Provider for Console {
         // A desktop takes 10 to 15 MiB of kernel heap: keep a session only with room to spare.
         let (used, total) = heap::stats();
         let room = total.saturating_sub(used) >= SESSION_HEAP_RESERVE;
-        if uid != before && real && !room { serial::write_line(&format!("session: {} KiB of heap free; the previous session is not kept", total.saturating_sub(used) / 1024)); }
-        if uid != before && real && room && self.shell != u32::MAX && proc::alive(self.shell) && self.parked_shells.len() + 1 < MAX_SESSIONS {
+        // Bringing back a parked session swaps one desktop for another: it needs no new room and adds no session.
+        let returning = self.parked_shells.iter().any(|p| p.0 == uid);
+        let park = returning || (room && self.parked_shells.len() + 1 < MAX_SESSIONS);
+        if uid != before && real && !park { serial::write_line(&format!("session: {} KiB of heap free, {} session(s) in the background; the previous session is not kept", total.saturating_sub(used) / 1024, self.parked_shells.len())); }
+        if uid != before && real && park && self.shell != u32::MAX && proc::alive(self.shell) {
             let q = core::mem::take(&mut self.queue);
             self.parked_shells.push((before, self.shell, q));
             self.shell = u32::MAX;

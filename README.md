@@ -1,4 +1,4 @@
-# AuroraOS 1.0 preview (on 0.9.0 "Lumen")
+# AuroraOS 1.0 preview (after 0.11.0 "Prism")
 
 A Rust operating system that boots on UEFI, takes over the machine and runs its
 own desktop. It has its own microkernel-style core with paging, a preemptive
@@ -69,6 +69,31 @@ tampered programs, and NX/SMEP/SMAP), and
 `cargo test` passes (75 tests: 22 for the file system layer, 6 for the media
 decoders, and an Argon2id known-answer test against the argon2-cffi reference).
 
+## What's new since 0.11.0 (unreleased)
+
+Everything below runs in QEMU only; the full list is in [CHANGELOG.md](CHANGELOG.md), and
+[docs/GAPS.md](docs/GAPS.md) marks each item present, partial or missing against mature systems.
+
+- **Kernel interface (ABI 1.2 to 1.9):** processes and threads (`spawn`, `wait`, `thread`, `futex`), signals, process groups and
+  sessions, nice values and an admin-only real-time class, `mmap` with demand paging, copy-on-write, shared and file mappings,
+  huge pages and swap, channels, pipes and local sockets, per-process system-call filters (`restrict`) and path limits
+  (`unveil`), a clock page, `setuid` and an admin rights prompt. The [system-call reference](docs/SYSCALLS.md) is generated
+  from the table and checked against the running kernel.
+- **Services:** `initd` is pid 1, with dependencies, restart budgets, on-demand endpoints and timed jobs
+  ([Services](docs/SERVICES.md)). Crash reports go to `/var/log/crash/`.
+- **Storage:** block cache with read-ahead, asynchronous requests and an IO scheduler, access lists, extended attributes and
+  quotas, file locks and change watches, encrypted data disks with key rotation and secure erase, checks for every format,
+  TRIM, SMART, NVMe hot plug, and encrypted incremental backups (`backup`).
+- **Security:** labels and clearances, a forward-secure audit log, a TPM 2.0 driver with measured boot, remote attestation and
+  revocation lists, wider ASLR, stack canaries and KCFI in user programs, stack cookies, KCFI and KASLR in the kernel, kernel
+  heap red zones, media decoding in a sandboxed `mediad` process, VT-d DMA isolation for ring-3 drivers, fuzzing and a
+  [security review](docs/SECURITY-REVIEW.md).
+- **Hardware and power:** ACPI power and sleep buttons, thermal and battery discovery, idle and runtime power states, an
+  inbound firewall and a DNS cache.
+- **Apps and desktop:** package updates from signed deltas with rollback, third-party developer signing
+  ([App packages](docs/APP-PACKAGES.md)), a screen magnifier (Super+= / Super+- / Super+0) and fast user switching: a
+  second person signs in while the first person's session keeps running in the background (`sessions`).
+
 ## First-party apps and third-party components
 
 AuroraOS first-party system apps are closed source and ship in compiled form.
@@ -123,6 +148,13 @@ and the [1.0 release checklist](docs/RELEASE-1.0.md).
 | Randomness | ChaCha20 generator with fast key erasure, requiring successful CPU RNG samples (`RDSEED` or `RDRAND`) before PCI device or account initialization. Reseeds before exceeding 64 KiB or 256 generation steps and stops rather than falling back to timestamps or deterministic bytes. |
 | Identifier privacy | The e1000 driver uses a new locally administered MAC on each boot. Normal media omits interactive terminal input and output from serial tracing, and storage bring-up no longer logs disk or AuraFS serials. |
 | Kernel | EFER.NXE: heap, stacks, MMIO, the framebuffer and user data/stack pages are no-execute; user code pages are read-only. CR4.SMEP, SMAP and UMIP on every CPU (the kernel reaches user memory only through its identity map). |
+| Kernel hardening | KASLR (the kernel moves itself to a random physical address at boot), a W^X kernel image, random stack cookies and KCFI type checks on indirect calls, and a kernel heap with guarded headers, red zones and poisoning. |
+| User programs | Signed before they load; 21 to 24 bits of address randomisation, stack canaries, KCFI and read-only RELRO. System-call filters (`restrict`), path limits (`unveil`) and sandbox profiles in app manifests. |
+| Packages | Signed by the build key or by a developer whose key the build key certified. A developer may only sign `<id>-...` packages within the permissions of their certificate, must declare a sandbox, and cannot hold a system id such as `aurora`. Revocation lists (generation-numbered, signed) can block a program, a package version or a developer. |
+| Labels and audit | Files take sensitivity labels and accounts a clearance; nothing is read above clearance or copied to a lower level. Sign-ins, account, permission, label, package, backup and volume changes go to an HMAC-chained, forward-secure audit log. |
+| Measured boot | With a TPM 2.0 the kernel measures itself, built-in programs, drivers, the revocation list and every program started; `attest <nonce>` returns a quote that `scripts/attest-verify.py` checks elsewhere. |
+| Isolation of risky code | Media files are parsed and decoded in a `mediad` process per file (ring 3, no files, sockets or devices). Display and Ethernet drivers run in ring 3; with an Intel VT-d IOMMU their devices reach only their own DMA buffers. |
+| Credentials in logs | PINs, passwords and passphrases typed as command arguments are kept out of Terminal echo, history and the diagnostic serial trace, and the PIN fields of the sign-in screen and the admin rights prompt are wiped after use. |
 
 ## Layout
 | Path | What |
@@ -141,15 +173,24 @@ and the [1.0 release checklist](docs/RELEASE-1.0.md).
 | `tools/preview/` | Runs the real desktop + shell + AuraFS on the host (RAM disk) and writes `target/preview/*.ppm` |
 | `crypto/` | `aurora-crypto`: CSPRNG, AEAD, Argon2id/HKDF, sealed boxes, program signatures (thin wrappers over the crates above) |
 | `tools/aurafs-tool/` | `aurafs` host CLI: `mkfs`, `ls`, `cat`, `get`, `raw` (stored bytes, ciphertext for encrypted files), `tree`, `df` on disk images |
-| `tools/sign/` | `aurora-sign`: signs the user programs with the build key |
+| `tools/sign/` | `aurora-sign` signs the user programs with the build key; `aurora-revoke` makes revocation lists, `aurora-delta` package deltas, `aurora-dev` developer keys, certificates and signed packages, `aurora-update` signs and checks EFI update manifests |
+| `abi/` | Shared between the kernel and its tools: the system-call table (`syscall.rs`), console ABI, ELF loader and the `mediad` interface |
+| `apppkg/` | App packages: manifests, permissions, signatures, developer certificates, deltas and revocation lists |
+| `tpm2/` | `aurora-tpm2`: TPM 2.0 commands and replies for measured boot and attestation |
+| `boot-selector/` | The A/B boot selector (Secure Boot, TPM NV rollback counter); see `docs/BOOT-RECOVERY.md` |
+| `tools/abidoc/` | Generates `docs/SYSCALLS.md` from the system-call table |
+| `fuzz/` | libFuzzer targets for the parsers, file systems, media, packages, TPM replies, ELF loader and shell (see `docs/SECURITY-REVIEW.md`) |
 | `initd/` | Unified init and service manager core (`no_std`): units, dependency graph, restart policy, endpoints, and the AuroraOS adapter. The program is `userland/src/bin/initd.rs`, the demo units are in `userland/units/`. See `docs/SERVICES.md` |
-| `docs/` | `DESIGN.md` (Aurora design language), `AURAFS.md` (on-disk format), `PLAYER.md` (Player tutorial), `DRIVERS.md` (user-mode drivers and the installation media), `screenshots/` (real QEMU captures) |
+| `docs/` | `KERNEL.md` and `SYSCALLS.md` (kernel interface), `SECURITY-BASELINE.md` and `SECURITY-REVIEW.md`, `GAPS.md` (what is missing), `APP-PACKAGES.md`, `SERVICES.md`, `AURAFS.md` (on-disk format), `DRIVERS.md`, `BOOT-RECOVERY.md`, `ENROLLMENT.md`, `PLAYER.md`, `TASK-MANAGER.md`, `DESIGN.md`, `RELEASE-1.0.md`, `screenshots/` (real QEMU captures) |
 
 ## Setup
     curl -sSf https://sh.rustup.rs | sh -s -- -y
     rustup toolchain install nightly --component rust-src
     rustup target add --toolchain nightly x86_64-unknown-uefi x86_64-unknown-none
     sudo apt-get install qemu-system-x86 ovmf
+    # for scripts/qemu-test.py (host-side checks of the disks, media and TPM):
+    sudo apt-get install dosfstools mtools fdisk e2fsprogs ntfs-3g exfatprogs xorriso \
+        ffmpeg imagemagick tesseract-ocr swtpm swtpm-tools tpm2-tools
 
 ## Run
     cargo test -p aurafs -p aush -p udsp       # file system, shell and isolation tests
@@ -191,7 +232,7 @@ password does not. See [First-boot administrator enrollment](docs/ENROLLMENT.md)
 for the upgrade procedure and what to do if setup cannot continue.
 After sign-in, `enrol <name> <password>` adds standard users with private
 homes. Terminal credential arguments are visible while typing, although
-desktop history and echo omit them. Never enter real credentials or attach
+desktop history, echo and the diagnostic serial trace omit them. Never enter real credentials or attach
 real volumes when running serial-traced diagnostic media.
 
 ## Using the desktop
@@ -572,7 +613,9 @@ live VT-d context and engine ownership can be established and verified.
   run. Restart from the sign-in screen is not automated either.
 - The sign-in screen is a desktop lock, not a separate login process: the
   kernel, the shell process and other users' running programs keep running
-  behind it.
+  behind it. With fast user switching up to 4 sessions run at once while
+  40 MiB of kernel heap stay free; a background session's file key stays in
+  kernel memory until it is ended (`sessions end <user>`, admin only).
 - Verified in QEMU (q35, OVMF, no KVM): everything in the hardware table marked
   verified; user programs in ring 3 with private address spaces; preemption
   between two compute-bound programs and a sleeping one; a crashing program
@@ -600,22 +643,24 @@ live VT-d context and engine ownership can be established and verified.
 - A 4-digit PIN is only 10 000 possibilities. Argon2id makes each guess cost
   19 MiB and real time, and the lockout slows online guessing, but someone
   with the disk image can still try all 10 000 offline (hours, not years).
-  Longer PINs (up to 64 characters) are accepted and strongly preferred. There
-  is no TPM or hardware-bound key yet.
+  Longer PINs (up to 64 characters) are accepted and strongly preferred. A TPM
+  is used for measured boot and attestation, but keys are not sealed to it
+  yet, so nothing binds them to the machine.
 - Keys live in kernel memory while unlocked and are wiped on `lock`, but the
   kernel does not yet protect them from cold-boot or DMA attacks.
-- Program signing uses one build key on the build machine; there is no key
-  rotation, revocation, or UEFI Secure Boot chain for the kernel itself.
-- The kernel image's own 2 MiB pages stay readable, writable and executable
-  (it is not yet split into separate text and data mappings), and the first
-  2 MiB stay executable for the AP and S3 trampolines.
+- Program signing uses one build key on the build machine. Programs, package
+  versions and developers can be revoked with a signed list, and the A/B boot
+  selector needs Secure Boot (tested with OVMF), but the build key itself
+  cannot be rotated and there is no certificate expiry for developers.
+- The kernel image is mapped W^X; only the two low pages for
+  the AP and S3 trampolines are writable and executable.
 - No TLS yet: `net get` and the HTTP server are plain HTTP.
 - The crypto crates are well-reviewed implementations, but this composition of
   them has not had an independent security review.
-- Drivers, file systems and media decoding all run inside the kernel
-  (ring 0), as requested for 1.0. That is faster and simpler, but it is not
-  a pure microkernel: a bug in a decoder or file system driver can take the
-  whole system down. Moving them into user-mode servers is future work.
+- Media decoding runs in a sandboxed ring-3 `mediad` process, and the
+  display and Ethernet drivers run in ring 3. Storage, USB, HD Audio and the
+  file systems still run inside the kernel (ring 0): a bug in one of them can
+  take the whole system down. Moving them into user-mode servers is future work.
 - Linux's GPL drivers, Mesa and FFmpeg are not part of AuroraOS. They are
   written in C against Linux's (or a full libc's) internal interfaces and
   cannot be dropped into a `no_std` Rust kernel; the drivers here are our

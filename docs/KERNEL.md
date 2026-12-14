@@ -1,4 +1,4 @@
-# AuroraOS kernel reference (0.11.0 "Prism", ABI 1.7 work in progress)
+# AuroraOS kernel reference (0.11.0 "Prism", unreleased ABI 1.9 work)
 
 Microkernel-style design in Rust. C is limited to legacy drivers, firmware interfaces and HALs.
 
@@ -726,6 +726,37 @@ drivers (storage, USB, HD Audio) keep pass-through.
 
 `power status` shows the idle policy, the sound card's state and count of suspends, the
 suspended devices, and the IOMMU's domains.
+
+## Sessions at the screen: fast user switching
+
+The kernel loop owns one desktop and one shell console for the person at the screen. When a different person signs in on
+the sign-in screen, the current session is parked rather than ended:
+
+- its shell process, its programs, its desktop (windows, Terminal lines) and its file key stay as they are, and output its
+  programs write goes to the parked desktop's Terminal;
+- the new person gets a fresh desktop and shell, or their own parked one back; pointer position and magnifier level carry
+  over;
+- permission prompts and admin rights requests are shown only to the session they belong to (`req.uid` must be the person
+  at the screen); a background session's requests wait;
+- the Player is stopped and its window closed on the session that leaves the screen.
+
+At most 4 sessions run at once, and a new session is parked only while 40 MiB of kernel heap stay free; otherwise the new
+person takes over the shell as before fast user switching, and the previous person's file key is locked (their programs
+keep running). Returning to a parked session is always possible, since it swaps one desktop for another. A parked session
+whose shell has ended is dropped at the next sign-in, and its file key is locked. `sessions` (alias `loginctl`) lists them; `sessions end <user>` (admin only, never your
+own) ends that person's processes, drops their desktop and erases their file key. The serial log shows
+`session: X at the screen, N session(s) in the background (K KiB heap in use)`. Tested in QEMU (`ONLY=sessions`).
+
+Limits: background file keys stay in kernel memory until the session ends; there is no per-session memory or CPU limit
+beyond the existing per-process ones.
+
+## Screen magnifier
+
+`video::set_view` takes a zoom of 1 to 4 and a focus point from the desktop. When it is above 1, `present` scales the whole
+frame (nearest neighbour) so that the point under the pointer stays where it is: the source origin is `p - p/z` on each axis.
+The desktop and its hit testing keep working in unscaled coordinates, so pointer input needs no translation. Super+= and
+Super+- step the level, Super+0 resets it (USB and PS/2), and these keys work on the sign-in screen too. Tested in QEMU
+(`ONLY=accessibility`), comparing screenshots pixel by pixel with the scaled frame.
 
 ## Inbound firewall and DNS cache
 

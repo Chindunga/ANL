@@ -113,7 +113,11 @@ at every launch, and the package manager check that
 
 - the certificate is signed by the build key and the package by the key it names;
 - the package is named `<id>-...`, so a developer cannot ship a package that
-  takes the name of a system package or another developer's;
+  takes the name of a system package or another developer's. Ids are 2 to 8
+  of `a-z` and `0-9`; ids that would pass for the system's own (`aurora`,
+  `auroraos`, `system`, `sys`, `kernel`, `root`, `admin`, `builtin`, `core`,
+  `initd`) are refused, so `aurora-dev certify` will not sign them and a
+  certificate that names one does not open;
 - it declares no permission beyond the certificate, and declares a sandbox;
 - the developer is not on the revocation list (`developer <id>` entries, made
   with `aurora-revoke ... developer:<id>`); a revoked developer's packages no

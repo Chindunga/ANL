@@ -32,8 +32,12 @@ cannot sign in. Enrollment cannot reset an existing installation.
   output, or per-frame desktop traces. Boot diagnostics remain visible.
   Firmware can still disclose device identifiers before AuroraOS starts.
   `TEST_SERIAL=1` builds separate media with raw traces for disposable test
-  systems only. Do not attach production volumes or enter real credentials
-  in those runs.
+  systems only. Even there, commands that carry a PIN, password or
+  passphrase (`become`/`su`, `unlock`/`login`, `enrol`, `repin`,
+  `backup to`, `volumes unlock|encrypt|keys add|remove`) are traced as their
+  first word and `[arguments hidden]`, as the Terminal shows them. Program
+  output is still traced, so do not attach production volumes or enter real
+  credentials in those runs.
 - **Local signing:** Build key files are created without overwriting an
   existing key and with private Unix file permissions at creation. The
   development signing key protects program admission only after a trusted
@@ -154,16 +158,20 @@ Fuzzing of the parsers and system calls, and the project's own review with what 
 - **Provisioning follow-up:** Add enrolled-account recovery and a
   migration tool for volumes whose original keys were protected by the old
   public password. Replace inline terminal credential arguments with
-  secret prompts. Credential arguments are omitted from desktop history and
-  echo, but visible while being typed; diagnostic serial still captures them.
+  secret prompts. Credential arguments are omitted from desktop history,
+  echo and the diagnostic serial trace, but visible while being typed.
   Administrator escrow is intentional and must be clearly disclosed.
-- **Boot trust:** Add a signed UEFI boot chain, TPM 2.0 measurements and
-  key sealing, a signed update path with rollback protection, and a
-  recovery process. See [Windows system security](https://learn.microsoft.com/en-us/windows/security/book/operating-system-security-system-security)
+- **Boot trust:** Done in QEMU: an A/B boot selector that needs Secure Boot
+  and a TPM 2.0 NV counter ([Boot recovery](BOOT-RECOVERY.md)), and
+  measured boot with remote attestation ([above](#measured-boot-and-attestation)).
+  Still open: key sealing to PCRs, release-key revocation, and the same
+  chain on physical firmware. See [Windows system security](https://learn.microsoft.com/en-us/windows/security/book/operating-system-security-system-security)
   for the comparison baseline.
 - **Kernel and DMA:** Verify effective page permissions across physical
-  aliases and secondary CPUs, expand fault-path testing, and enforce native
-  IOMMU isolation for bus-mastering devices. AuroraOS's Linux-host USB4
+  aliases and secondary CPUs, and expand fault-path testing. With an Intel
+  VT-d unit each ring-3 driver's device is limited to its own DMA buffers;
+  devices of in-kernel drivers (storage, USB, HD Audio) are not isolated, and
+  AMD-Vi is not supported. AuroraOS's Linux-host USB4
   tool does not implement native AuroraOS DMA isolation. See
   [Linux kernel self-protection](https://docs.kernel.org/security/self-protection.html)
   for strict memory permissions and related guidance.

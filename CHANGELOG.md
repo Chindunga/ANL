@@ -72,7 +72,7 @@
   - The HTTP server serving labelled files from `/public`.
   - No memory limit when loading a program.
   The ELF loader moved to `abi/elf.rs`, shared with the fuzzer. See [Security review](docs/SECURITY-REVIEW.md). Host tests pass. Emulation only.
-- Known issue, not new: in the QEMU `boot4` test, ACPI S3 sleep ends in a full firmware boot instead of a resume. Commit 442cdb1 (before this work) does the same, with and without KASLR.
+- Known issue, not new: in the QEMU `boot4` test, ACPI S3 sleep ends in a full firmware boot instead of a resume. Commit 442cdb1 (before this work) does the same, with and without KASLR. Later traced to the firmware: with QEMU 8.2.2 and OVMF 2024.02 it never reaches the waking vector (see the last entries).
 - Open: a cache of unmapped files, dirty-page tracking, randomised kernel heap and stacks.
 - Emulation only, not physical hardware.
 - Inbound IPv4 firewall (`net firewall`, admin only): allow and deny rules by protocol and destination port, first match decides, replies to ephemeral ports left alone, drops counted and logged. DNS answers are cached (60 s, failures 10 s; `net dns cache`, `net dns flush`). New QEMU `firewall` test. Emulation only.
@@ -85,7 +85,14 @@
 - Screen magnifier: Super+= enlarges the screen 2x to 4x around the pointer, Super+- steps back, Super+0 turns it off; the kernel scales the screen when it presents it, keeping the point under the pointer in place, so clicks need no translation. Works on the lock screen. The QEMU `accessibility` test drives it from USB and PS/2 keyboards and compares the screenshots pixel by pixel against the scaled screen; its console ABI check now accepts any 1.x (it expected 1.7 and the kernel reports 1.9).
 - Fast user switching: a sign-in as another person keeps the previous session running in the background (shell, programs, desktop, Terminal, file key) and gives the new person their own desktop; signing back in resumes it. Background output goes to its own Terminal, prompts only to their own person; new call `sessions` (alias `loginctl`), with `sessions end <user>` for the admin. Up to 4 sessions while 40 MiB of kernel heap stay free. New QEMU `sessions` test; `task-manager` passes.
 - Keys typed while the signed-in person changes (`become`, sign-in) are no longer lost: the desktop kept clearing the Terminal's typed-ahead input on a user change. This was the cause of the lost keystrokes noted under ABI 1.2.
-- QEMU test: with QEMU older than 10 (seen with QEMU 8.2.2 and OVMF 2024.02), the firmware never reaches the S3 waking vector: it cold-boots or hangs in its own resume code, at older commits too. The S3 checks in boot 4, boot 10 and `local-dns` now record this as an environment limit (`[limit]`) and skip the resume checks; `S3_STRICT=1` makes it a failure. Stale patterns (installed program count, AuraFS version) fixed.
+- Security fixes from a project-wide review:
+  - The diagnostic serial trace of `TEST_SERIAL` builds showed PINs and passphrases typed in the Terminal (`cmd: ... unlock 1111`). Commands that carry a secret are now traced as their first word and `[arguments hidden]`. `backup to` and `volumes unlock|encrypt|keys add|remove` join `become`, `unlock`, `enrol` and `repin` as private commands, so their arguments also stay out of Terminal echo and history.
+  - The admin rights dialog kept the typed PIN in an ordinary string; it is now wiped from memory when it is answered or the dialog closes, as on the sign-in screen.
+  - Developer ids that would pass for the system's own packages (`aurora`, `system`, `kernel`, `root`, `admin` and others) are refused in certificates, so no developer can sign an `aurora-...` package.
+  - Fast user switching: returning to a parked session now always swaps sessions, even with little heap free or 4 sessions running (before, the person got the current shell and their parked one stayed behind). A parked session whose shell has ended is dropped at the next sign-in and its file key locked.
+  - The `packages` fuzz target now covers developer certificates and package deltas, including the delta operations behind the hash check (4.9 million runs, no failure).
+  - See findings 9 to 12 in [Security review](docs/SECURITY-REVIEW.md).
+- QEMU test: with QEMU older than 10 (seen with QEMU 8.2.2 and OVMF 2024.02), the firmware never reaches the S3 waking vector: it cold-boots or hangs in its own resume code, at older commits too. The S3 checks in boot 4, boot 10 and `local-dns` now record this as an environment limit (`[limit]`) and skip the resume checks; `S3_STRICT=1` makes it a failure. Stale patterns (installed program count, AuraFS version) fixed. Boot 3 checks the guest's DNS answer only when the host itself can resolve names (otherwise a `[limit]`), and boot 8 names missing host tools (`mkntfs`, `mkfs.exfat`, `xorriso` and others) instead of timing out.
 
 ## 0.11.0 "Prism" (tagged release, 2026-12-01)
 

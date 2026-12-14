@@ -342,7 +342,8 @@ pub fn permission_prompt(cv: &mut Canvas, f: &mut Fonts, req: &PromptReq, focus:
 // ---------------------------------------------------------------- Admin rights prompt
 
 /// A program's request for admin rights on screen: the request, the secret typed so far and the last error.
-pub struct ElevState { pub req: ElevateReq, pub pin: String, pub msg: String }
+/// The PIN is wiped from memory when it is answered or the dialog goes (as on the lock screen).
+pub struct ElevState { pub req: ElevateReq, pub pin: zeroize::Zeroizing<String>, pub msg: String }
 
 pub struct ElevLayout { pub card: Rect, pub field: Rect, pub cancel: Rect, pub allow: Rect }
 

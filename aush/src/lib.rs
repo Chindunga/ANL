@@ -175,10 +175,24 @@ pub fn tokenize(line: &str) -> Vec<String> {
     out
 }
 
+/// Commands whose arguments hold a PIN, password or passphrase: they are kept out of terminal echo,
+/// history and the diagnostic trace.
 pub fn private_command(line: &str) -> Option<&'static str> {
-    match resolve(tokenize(line).first()?)? {
+    let t = tokenize(line);
+    let arg = |i: usize| t.get(i).map(String::as_str);
+    match resolve(t.first()?)? {
         id @ (BECOME | ENROL | REPIN | UNLOCK) => def(id).map(|c| c.name),
+        BACKUP if arg(1) == Some("to") => def(BACKUP).map(|c| c.name),
+        VOLUMES if matches!(arg(1), Some("unlock" | "encrypt")) || (arg(1) == Some("keys") && matches!(arg(3), Some("add" | "remove"))) => def(VOLUMES).map(|c| c.name),
         _ => None,
+    }
+}
+
+/// The line as the diagnostic trace may show it: a private command keeps only the word that was typed.
+pub fn trace_line(line: &str) -> String {
+    match private_command(line) {
+        Some(_) => format!("{} [arguments hidden]", tokenize(line).first().map(String::as_str).unwrap_or("")),
+        None => String::from(line),
     }
 }
 
@@ -1621,7 +1635,7 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
 
     fn run(&mut self, line: &str) -> Run {
         let p = self.prompt();
-        self.host.trace(&format!("cmd: {}{}", p, line));
+        self.host.trace(&format!("cmd: {}{}", p, trace_line(line)));
         let r = self.exec(line);
         for l in &r.lines {
             let clean: String = l.chars().filter(|c| *c as u32 >= 0x20).collect();

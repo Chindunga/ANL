@@ -34,6 +34,11 @@ pub struct Cert { pub id: String, pub name: String, pub key: [u8; 32], pub perms
 
 pub fn valid_id(id: &str) -> bool { (2..=8).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) }
 
+/// Ids no developer may hold: their package names would pass for the system's own (`aurora-...`, `system-...`).
+pub const RESERVED_IDS: &[&str] = &["aurora", "auroraos", "system", "sys", "kernel", "root", "admin", "builtin", "core", "initd"];
+
+pub fn reserved_id(id: &str) -> bool { RESERVED_IDS.contains(&id) }
+
 impl Cert {
     pub fn text(&self) -> String {
         let mut t = alloc::format!("aurora-developer 1\nid {}\n", self.id);
@@ -50,7 +55,10 @@ impl Cert {
         for l in lines.filter(|l| !l.is_empty()) {
             let (k, v) = l.split_once(' ').ok_or("certificate line without a value")?;
             let dup = match k {
-                "id" => { if !valid_id(v) { return Err("developer id must be 2-8 of a-z, 0-9"); } id.replace(v.to_string()).is_some() }
+                "id" => {
+                    if !valid_id(v) { return Err("developer id must be 2-8 of a-z, 0-9"); }
+                    if reserved_id(v) { return Err("developer id is reserved for the system"); }
+                    id.replace(v.to_string()).is_some() }
                 "name" => { if v.chars().count() > 40 || v.chars().any(|c| c.is_control()) { return Err("bad developer name"); } name.replace(v.to_string()).is_some() }
                 "key" => key.replace(crate::unhex32(v).ok_or("key must be 64 hex digits")?).is_some(),
                 "permissions" => perms.replace(if v == "none" { Perms::NONE } else { Perms::parse_list(v).ok_or("unknown permission")? }).is_some(),
@@ -177,5 +185,7 @@ mod tests {
         let c = Cert { id: "zz9".into(), name: String::new(), key: [1; 32], perms: Perms::NONE };
         assert_eq!(Cert::parse(c.text().as_bytes()).unwrap(), c);
         assert!(Cert::parse(b"aurora-developer 1\nid x\nkey 00\n").is_err());
+        let sys = Cert { id: "aurora".into(), ..c };
+        assert!(Cert::parse(sys.text().as_bytes()).unwrap_err().contains("reserved"));
     }
 }

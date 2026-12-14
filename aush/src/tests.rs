@@ -68,6 +68,14 @@ fn first_boot_authenticates_once_and_persists_only_the_admin() {
     assert!(text(&s.exec("read /root/audit report.txt")).contains("denied"));
     assert_eq!(private_command("0x34 old new"), Some("repin"));
     assert_eq!(private_command("  \"useradd\" carol secret"), Some("enrol"));
+    assert_eq!(private_command("backup to usb1 correct horse"), Some("backup"));
+    assert_eq!(private_command("backup list"), None);
+    assert_eq!(private_command("volumes unlock usb1 pass"), Some("volumes"));
+    assert_eq!(private_command("volumes keys data add pass"), Some("volumes"));
+    assert_eq!(private_command("volumes keys data"), None);
+    assert_eq!(trace_line("become admin 0000"), "become [arguments hidden]");
+    assert_eq!(trace_line("su admin 0000"), "su [arguments hidden]");
+    assert_eq!(trace_line("ls /home"), "ls /home");
 }
 
 #[test]
