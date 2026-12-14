@@ -680,3 +680,97 @@ fn backups_run_list_restore_and_verify_from_the_shell() {
     assert!(text(&a.exec("backup off")).contains("backups off"));
     assert!(a.fs.root.stat(&Cred::KERNEL, backup::CONFIG).is_err());
 }
+
+#[test]
+fn labels_keep_files_from_accounts_without_clearance() {
+    let mut s = session("admin");
+    s.exec("nest /public/vault");
+    s.exec("put /public/vault/x.txt launch codes");
+    s.exec("put /public/plans.txt plans");
+    assert!(text(&s.exec("label /public/vault confidential")).contains("labelled confidential"));
+    assert!(text(&s.exec("label /public/vault/x.txt")).contains("confidential (from a folder above)"));
+    assert!(text(&s.exec("label /public/vault loud")).contains("a level is"));
+    assert!(text(&s.exec("become alice 1111")).contains("alice"));
+    let t = text(&s.exec("read /public/vault/x.txt"));
+    assert!(t.contains("is confidential; your clearance is public") && !t.contains("launch"), "{}", t);
+    assert!(text(&s.exec("look /public/vault")).contains("your clearance is public"));
+    assert!(!text(&s.exec("seek x.txt")).contains("/public/vault"));
+    assert!(text(&s.exec("put /public/vault/new.txt x")).contains("your clearance"));
+    assert!(text(&s.exec("label /public/vault public")).contains("only the admin"));
+    assert!(text(&s.exec("clearance alice secret")).contains("only the admin"));
+    assert!(text(&s.exec("tag /public/vault system.label -")).contains("your clearance"));
+    s.exec("put /public/note.txt x");
+    s.fs.xattr_set(&Cred::KERNEL, "/public/note.txt", mac::LABEL, Some(b"public")).unwrap();
+    assert!(text(&s.exec("tag /public/note.txt system.label -")).contains("system. tags are set by the admin"));
+    s.exec("become admin 0000");
+    assert!(text(&s.exec("clearance alice confidential")).contains("alice cleared for confidential"));
+    s.exec("become alice 1111");
+    assert_eq!(text(&s.exec("read /public/vault/x.txt")), "launch codes");
+    let t = text(&s.exec("dup /public/vault/x.txt /public/copy.txt"));
+    assert!(t.contains("may not be copied or moved to") && s.fs.stat(&Cred::KERNEL, "/public/copy.txt").is_err(), "{}", t);
+    assert!(text(&s.exec("move /public/vault/x.txt /public/x.txt")).contains("may not be copied or moved"));
+    s.exec("dup /public/vault/x.txt /public/vault/y.txt");
+    assert!(s.fs.stat(&Cred::KERNEL, "/public/vault/y.txt").is_ok(), "a copy at the same level is fine");
+    s.exec("put /public/mine.txt alice's plans");
+    let t = text(&s.exec("move /public/mine.txt /public/vault/plans.txt"));
+    assert!(s.fs.stat(&Cred::KERNEL, "/public/vault/plans.txt").is_ok(), "raising a file's level is fine: {}", t);
+    assert!(text(&s.exec("clearance")).contains("confidential"));
+    // Bob still sees nothing of it.
+    s.exec("become bob 2222");
+    assert!(text(&s.exec("read /public/vault/plans.txt")).contains("your clearance is public"));
+    // Clearances survive a restart.
+    let dev = s.fs.into_device();
+    let r = Session::new(AuraFs::mount(dev, 9).unwrap(), MockHost, "alice");
+    assert_eq!(r.clearances.get(&1000), Some(&2));
+}
+
+#[test]
+fn audit_log_is_chained_and_tampering_shows() {
+    let mut s = session("admin");
+    s.exec("put /public/a.txt x");
+    s.exec("label /public/a.txt secret");
+    s.exec("become alice 1111");
+    s.exec("read /public/a.txt");
+    s.exec("become admin 0000");
+    s.exec("clearance alice internal");
+    let t = text(&s.exec("audit"));
+    for e in ["audit log started", "/public/a.txt labelled secret", "signed in", "read refused: /public/a.txt is secret", "alice cleared for internal"] {
+        assert!(t.contains(e), "{} missing from\n{}", e, t);
+    }
+    assert!(text(&s.exec("audit verify")).contains("intact and in order"));
+    s.exec("become alice 1111");
+    assert!(text(&s.exec("audit")).contains("only the admin"));
+    s.exec("become admin 0000");
+    let log = String::from_utf8(s.fs.root.read_file(&Cred::KERNEL, audit::LOG).unwrap()).unwrap();
+    let put = |s: &mut Session<RamDisk, MockHost>, t: &str| s.fs.root.write_file(&Cred::KERNEL, audit::LOG, t.as_bytes(), false).unwrap();
+    // A changed record.
+    put(&mut s, &log.replacen("alice cleared for internal", "alice cleared for public", 1));
+    assert!(text(&s.exec("audit verify")).contains("was changed"));
+    // A removed record in the middle.
+    let lines: Vec<&str> = log.lines().collect();
+    let mut cut = lines.clone(); cut.remove(2);
+    put(&mut s, &(cut.join("\n") + "\n"));
+    assert!(text(&s.exec("audit verify")).contains("removed or added"));
+    // The newest records removed.
+    put(&mut s, &(lines[..lines.len() - 2].join("\n") + "\n"));
+    assert!(text(&s.exec("audit verify")).contains("the newest were removed"));
+    put(&mut s, &log);
+    // Whoever steals the current key cannot rewrite an older record: its key is gone.
+    let keyfile = String::from_utf8(s.fs.root.read_file(&Cred::KERNEL, audit::KEY).unwrap()).unwrap();
+    let stolen: [u8; 32] = aurora_crypto::unhex(keyfile.lines().nth(1).unwrap()).unwrap().try_into().unwrap();
+    let r0 = audit::parse(lines[0]).unwrap();
+    let forged = audit::hmac(&stolen, &[&[0u8; 32], std::format!("0\t{}\t{}\tnothing happened", r0.time, r0.user).as_bytes()]);
+    let mut f = lines.clone();
+    let fake = std::format!("0\t{}\t{}\tnothing happened\t{}", r0.time, r0.user, aurora_crypto::hex(&forged));
+    f[0] = &fake;
+    put(&mut s, &(f.join("\n") + "\n"));
+    assert!(text(&s.exec("audit verify")).contains("record 0 was changed"));
+    put(&mut s, &log);
+    // After a restart the writer goes on from where it was, and the chain still checks out.
+    let dev = s.fs.into_device();
+    let mut r = Session::new(AuraFs::mount(dev, 9).unwrap(), MockHost, "admin");
+    r.strict_surface = false;
+    r.exec("become admin 0000");
+    let t = text(&r.exec("audit verify"));
+    assert!(t.contains("intact and in order"), "{}", t);
+}

@@ -2168,6 +2168,70 @@ def sandbox_smoke():
         q.quit()
 
 
+def audit_smoke():
+    """Sensitivity labels and clearances, and the audit log: events recorded, the chain verified, and verified
+    again after a restart."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"audit workflow did not reach {pat!r}")
+        return m
+    disk = "target/audit-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    q = Qemu("audit", DISK=disk)
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("become admin 0000", r"signed in as admin")
+        q.run("nest /public/vault")
+        q.run("put /public/vault/plan.txt launch at dawn", r"out: wrote")
+        q.run("label /public/vault confidential", r"out: [^\n]*/public/vault labelled confidential")
+        q.run("label /public/vault/plan.txt", r"out: [^\n]*confidential \(from a folder above\)")
+        q.run("become alice " + ALICE_PIN, r"signed in as alice")
+        q.run("read /public/vault/plan.txt", r"out: [^\n]*is confidential; your clearance is public")
+        n = q.mark(); q.run("seek plan.txt"); time.sleep(2)
+        if "/public/vault/plan.txt" in log()[n:]: failures.append("search showed a file above alice's clearance")
+        q.run("label /public/vault public", r"out: [^\n]*only the admin sets labels")
+        q.run("audit", r"out: [^\n]*only the admin reads the audit log")
+        q.run("become admin 0000", r"signed in as admin")
+        q.run("clearance alice confidential", r"out: [^\n]*alice cleared for confidential")
+        q.run("become alice " + ALICE_PIN, r"signed in as alice")
+        q.run("read /public/vault/plan.txt", r"out: launch at dawn")
+        q.run("dup /public/vault/plan.txt /public/leak.txt", r"out: [^\n]*may not be copied or moved to")
+        q.run("become admin 0000", r"signed in as admin")
+        n = q.mark(); q.run("audit 40", r"out: [^\n]*alice cleared for confidential")
+        text = log()[n:]
+        for e in ["system started", "labelled confidential", "read refused: [^\n]*plan.txt is confidential", "signed in", "dup refused"]:
+            if not re.search(r"out: [^\n]*" + e, text): failures.append(f"audit log lacks {e!r}")
+        q.run("audit verify", r"out: [^\n]*all \d+ record\(s\) are intact and in order")
+        q.run("sync")
+        time.sleep(1)
+    finally:
+        q.quit()
+    q = Qemu("audit2", DISK=disk)
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("read /public/vault/plan.txt", r"out: launch at dawn")
+        q.run("become admin 0000", r"signed in as admin")
+        n = q.mark(); q.run("audit verify", r"out: [^\n]*all (\d+) record\(s\) are intact and in order")
+        m = re.search(r"all (\d+) record", log()[n:])
+        print("  audit: chain of", m.group(1), "records verified after a restart")
+        q.run("audit 5", r"out: [^\n]*system started")
+    finally:
+        q.quit()
+
+
+if os.environ.get("ONLY") == "audit":
+    audit_smoke()
+    print("FAILURES:", failures) if failures else print("AUDIT SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
 if os.environ.get("ONLY") == "sandbox":
     sandbox_smoke()
     print("FAILURES:", failures) if failures else print("SANDBOX SMOKE PASSED")

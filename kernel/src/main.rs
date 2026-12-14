@@ -806,6 +806,10 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         };
         if deny.is_some() { APP_DENIALS.fetch_add(1, Ordering::Relaxed); }
     }
+    if let Some(m) = &deny {
+        let prog = proc::app_of(req.pid).map(|x| x.0).unwrap_or_default();
+        con.s.audit_denial(None, &format!("{} (pid {}) call {:#04x} refused: {}", prog, req.pid, id, m));
+    }
     // Another process's exclusive lock refuses changes to the file through the file service.
     if deny.is_none() {
         use aush::calls as k;
@@ -1841,6 +1845,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     let mut session = Session::new(fs, host, user);
     #[cfg(not(feature = "test-accounts"))]
     let mut session = Session::new_locked(fs, host);
+    session.audit(Some("kernel"), &format!("system started: {}", VERSION));
     // The Terminal is text-only on every image except the scripted diagnostic one.
     session.strict_surface = !TEST_SERIAL;
     {
@@ -2145,6 +2150,12 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             let exempt = matches!(op, FileOp::Exec) && !proc::is_app(pid);
             if !exempt && apppkg::check(&caller, call, &[path], &resolve) != apppkg::Verdict::Allow { return Err(Errno::Perm); }
             let cred = Cred { uid: acc.uid, admin: acc.admin };
+            if !session.s.mac_allows(&cred, path, false) {
+                let saved = core::mem::replace(&mut session.s.me, acc.clone());
+                session.s.audit_denial(None, &format!("pid {}: {} is above this account's clearance", pid, path));
+                session.s.me = saved;
+                return Err(Errno::Acces);
+            }
             let fs_err = |e: aurafs::FsError| match e { aurafs::FsError::Denied | aurafs::FsError::ReadOnly => Errno::Acces, aurafs::FsError::NotFound => Errno::NoEnt,
                 aurafs::FsError::Quota | aurafs::FsError::NoSpace => Errno::NoSpc, aurafs::FsError::TooLarge => Errno::TooBig, _ => Errno::Inval };
             let current = session.s.fs.read_file(&cred, path).map_err(fs_err)?;

@@ -70,6 +70,9 @@ pub const TAG: u8 = 0x85;
 pub const QUOTA: u8 = 0x86;
 pub const SHRED: u8 = 0x87;
 pub const BACKUP: u8 = 0x88;
+pub const LABEL: u8 = 0x89;
+pub const CLEARANCE: u8 = 0x8A;
+pub const AUDIT: u8 = 0x8B;
 pub const ENROL: u8 = 0x33;
 pub const REPIN: u8 = 0x34;
 pub const SYS: u8 = 0x40;
@@ -119,11 +122,13 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: ADD,     name: "add",     args: "<file> <text>",   about: "append a line of text to a file",         alias: "" },
     CallDef { id: ALLOW,   name: "allow",   args: "<path> <user> [read|write|none]", about: "let one person read or change a private file or folder", alias: "setfacl" },
     CallDef { id: APPS_, name: "apps", args: "", about: "installed app bundles, their permissions and your grants", alias: "" },
+    CallDef { id: AUDIT,   name: "audit",   args: "[<count> | verify]", about: "security events, each sealed to the one before (admin)", alias: "" },
     CallDef { id: AWAY,    name: "away",    args: "",                about: "lock the screen (sign in to return)",     alias: "xlock" },
     CallDef { id: BACKUP,  name: "backup",  args: "[to|now|list|show|restore|verify|every|off]", about: "hourly encrypted backups to another disk; browse and restore", alias: "tm" },
     CallDef { id: BECOME,  name: "become",  args: "<user> <pin>",    about: "switch to another account",               alias: "su" },
     CallDef { id: CALLS_,  name: "calls",   args: "[command]",       about: "list every call, or explain one",         alias: "help" },
     CallDef { id: CHECK,   name: "check",   args: "[repair]",        about: "verify every volume; repair fixes what it can (admin)", alias: "fsck" },
+    CallDef { id: CLEARANCE, name: "clearance", args: "[<user> [<level>]]", about: "how far up the labels an account may read (admin sets)", alias: "" },
     CallDef { id: CPU,     name: "cpu",     args: "",                about: "processor model, features and cores",     alias: "lscpu" },
     CallDef { id: DEVICES, name: "devices", args: "[links]",         about: "PCI devices, drivers and link inventory",  alias: "lspci" },
     CallDef { id: DISK,    name: "disk",    args: "[scrub|trim]",    about: "volume usage and AuraFS details; scrub overwrites free space, trim discards it (admin)", alias: "df" },
@@ -140,6 +145,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: INDEX,   name: "index",   args: "",                about: "rebuild the universal search index",      alias: "updatedb" },
     CallDef { id: INFO,    name: "info",    args: "<path>",          about: "sphere, owner, size, extents, times",     alias: "stat" },
     CallDef { id: INSTALL, name: "install", args: "<package.aap> [--system]", about: "install a signed app package as a bundle (for you, or --system as admin)", alias: "" },
+    CallDef { id: LABEL,   name: "label",   args: "<path> [<level>|-]", about: "a file's sensitivity level: public, internal, confidential, secret (admin sets)", alias: "" },
     CallDef { id: LOCK,    name: "lock",    args: "",                about: "lock encrypted files (keys erased from memory)", alias: "" },
     CallDef { id: LOG,     name: "log",     args: "",                about: "kernel boot log",                         alias: "dmesg" },
     CallDef { id: LOOK,    name: "look",    args: "[folder]",        about: "list a folder (only what you may see)",   alias: "ls" },

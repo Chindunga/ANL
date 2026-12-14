@@ -50,7 +50,7 @@ Legend: [x] present, [~] partial, [ ] missing.
 ## 5. Security
 - [x] User isolation, admin account, signed programs, System Integrity at the call layer, per-app permissions
 - [x] Filtering of every system call per process, kernel-enforced sandbox (`restrict` filters system-call groups per process. `unveil` (ABI 1.8) limits paths across service requests, file mappings, spawn by path and locks. Both are inherited by children and can be locked. App manifests choose a sandbox with `sandbox=app|compute|filter|server`, put in place before the first instruction). Open: no filtering on other call arguments (as seccomp programs do), no network sandbox, no per-process memory or CPU sandbox beyond the existing limits. Tested in QEMU
-- [ ] Mandatory access control labels, audit log, tamper-evident logging
+- [x] Mandatory access control labels, audit log, tamper-evident logging (four-level labels on files and folders and clearances on accounts, enforced for every caller; no reading above clearance, and no copy, move or unpack to a lower level; an audit log of sign-ins, account, permission, label, package, backup and volume changes and refusals, with forward-secure HMAC chaining checked by `audit verify`). Open: no per-session working level (an account can retype what it read into a lower file), labels on AuraFS only, no remote log copy, and appended forgeries by someone holding the current key. Tested in QEMU
 - [ ] Verified boot chain on physical hardware, measured boot with attestation, revocation
 - [ ] Independent security review and fuzzing of the parsers and syscall layer
 - [ ] ASLR, stack canaries in user programs, control-flow integrity

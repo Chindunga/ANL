@@ -66,7 +66,7 @@ impl State {
     }
 }
 
-fn when(t: u64) -> String {
+pub(crate) fn when(t: u64) -> String {
     let (y, mo, d) = vfs::fat::civil((t / 86_400) as i64);
     let s = t % 86_400;
     format!("{:04}-{:02}-{:02} {:02}:{:02}", y, mo, d, s / 3600, s % 3600 / 60)

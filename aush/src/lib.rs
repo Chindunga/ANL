@@ -9,9 +9,11 @@
 extern crate alloc;
 
 pub mod apps;
+pub mod audit;
 pub mod backup;
 pub mod calls;
 pub mod data;
+pub mod mac;
 pub mod seed;
 pub mod users;
 
@@ -93,6 +95,10 @@ pub struct Session<D: BlockDevice, H: Host> {
     pub strict_surface: bool,
     /// The backup service (`backup`).
     pub backup: backup::State,
+    /// The audit log's writer.
+    pub audit: audit::State,
+    /// Clearances other than public, by uid (`clearance`).
+    pub clearances: alloc::collections::BTreeMap<u32, u8>,
 }
 
 /// Daily sleep/wake schedule (`sleep=HH:MM`, `wake=HH:MM`).
@@ -203,8 +209,11 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         for a in &accounts { if a.vault.is_some() { fs.require_encryption(a.uid); } }
         let me = Account { uid: 65534, name: "guest".into(), admin: false, pin: String::new(), home: "/public".into(), vault: None };
         let mut s = Self { fs: Vfs::new(fs), host, accounts, cwd: me.home.clone(), me, index: Index::new(), index_dirty: true,
-            fails: 0, hold_until: 0, enrollment, fixtures: false, strict_surface: true, backup: backup::State::default() };
+            fails: 0, hold_until: 0, enrollment, fixtures: false, strict_surface: true, backup: backup::State::default(),
+            audit: audit::State::default(), clearances: alloc::collections::BTreeMap::new() };
         s.backup_load();
+        s.mac_load();
+        s.audit_load();
         s
     }
 
@@ -458,6 +467,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let Some(i) = self.accounts.iter().position(|a| a.uid == uid) else { return Err(String::from("no such account")) };
         let acc = self.accounts[i].clone();
         let Some(u) = users::check(&acc, pin) else {
+            self.audit_denial(Some(&acc.name), "sign-in refused: wrong PIN");
             return Err(self.failed_attempt("wrong PIN"));
         };
         if acc.admin && !self.fixtures && (pin == "admin" || pin == "0000") {
@@ -495,7 +505,9 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             }
             notes.push(format!("admin escrow: unlocked {} other account(s)", n));
             if let Some(b) = self.backup_unseal(&xs) { notes.push(b); }
+            self.audit_unseal(&xs);
         }
+        self.audit(Some(&acc.name), "signed in");
         if moved > 0 { notes.push(format!("encrypted {} file(s) that were still stored as plaintext", moved)); }
         Ok(notes)
     }
@@ -522,8 +534,18 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         };
         let name = def(id).map(|d| d.name).unwrap_or("?");
         let args: Vec<&str> = argv[1..].iter().map(|s| s.as_str()).collect();
-        self.dispatch(id, name, &args, &mut r);
+        self.dispatch_audited(id, name, &args, &mut r);
         r
+    }
+
+    /// `dispatch`, then a record in the audit log for calls that change who can do what.
+    fn dispatch_audited(&mut self, id: u8, name: &str, a: &[&str], r: &mut Run) {
+        let who = self.me.name.clone();
+        self.dispatch(id, name, a, r);
+        if let Some(what) = audit::describe(id, a) {
+            if r.lines.iter().any(|l| l.starts_with(style::ERR)) { self.audit_denial(Some(&who), &format!("{} (failed)", what)); }
+            else { self.audit(Some(&who), &what); }
+        }
     }
 
     /// Runs one already-resolved call for the system-call path: the user-mode
@@ -532,7 +554,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     pub fn call(&mut self, id: u8, args: &[&str]) -> Run {
         let mut r = Run::default();
         match def(id) {
-            Some(d) => self.dispatch(id, d.name, args, &mut r),
+            Some(d) => self.dispatch_audited(id, d.name, args, &mut r),
             None => r.lines.push(err("call", format!("{:#04x} is not in the call list", id))),
         }
         r
@@ -555,6 +577,12 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 out.push(err(name, "/System is sealed by System Integrity; nothing can change it while the system runs"));
                 return;
             }
+        }
+        // Mandatory labels: nobody reads above their clearance, and contents never move to a lower level.
+        if let Some(m) = self.mac_check(&c, id, a) {
+            self.audit_denial(None, &format!("{} refused: {}", name, m));
+            out.push(err(name, m));
+            return;
         }
         if self.strict_surface && graphical(id) {
             out.push(err(name, format!("this is a desktop action: {}", desktop_hint(id))));
@@ -791,12 +819,13 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 let q = a.join(" ");
                 self.ensure_index();
                 let user = self.udsp_user();
-                let hits = self.index.query(&user, &q, 12);
-                let lines: Vec<String> = hits.iter().map(|h| {
+                let found: Vec<(String, String)> = self.index.query(&user, &q, 48).iter().map(|h| {
                     let badge = match &h.entry.vis { Visibility::Private(_) => "private", Visibility::Public => "public", Visibility::System => if h.entry.kind == Kind::App { "app" } else { "system" } };
                     let st = if matches!(h.entry.vis, Visibility::Private(_)) { style::ACCENT.to_string() } else { String::new() };
-                    format!("{}{:<8} {}", st, badge, self.pretty(&h.entry.path))
+                    (h.entry.path.clone(), format!("{}{:<8} {}", st, badge, self.pretty(&h.entry.path)))
                 }).collect();
+                // Results above the caller's clearance are left out, as if they were not there.
+                let lines: Vec<String> = found.into_iter().filter(|(p, _)| self.mac_allows(&c, p, false)).map(|x| x.1).take(12).collect();
                 let out = &mut r.lines;
                 if lines.is_empty() { out.push(format!("{}no results for \"{}\" in places you can access", style::DIM, q)); }
                 else { out.push(format!("{}{} results for \"{}\" (your files + public)", style::DIM, lines.len(), q)); out.extend(lines); }
@@ -916,6 +945,9 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 out.push(format!("{}  names, sizes and folder structure are not encrypted", style::DIM));
             }
             BACKUP => self.backup_call(&c, a, &mut r.lines),
+            LABEL => self.label_call(&c, a, &mut r.lines),
+            CLEARANCE => self.clearance_call(&c, a, &mut r.lines),
+            AUDIT => self.audit_call(&c, a, &mut r.lines),
             SHRED => {
                 if !self.need(a, 1, name, r) { return; }
                 let p = self.abs(a[0]);
@@ -1405,6 +1437,7 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
     fn list(&mut self, path: &str) -> Result<Vec<Item>, String> {
         let c = self.cred();
         let p = self.abs(path);
+        if !self.mac_allows(&c, &p, false) { return Err(String::from("above your clearance")); }
         self.fs.list(&c, &p).map_err(|e| e.as_str().to_string()).map(|v| v.into_iter().map(|l| Item {
             folder: l.kind == NodeKind::Dir, public: l.sphere == Sphere::Public,
             encrypted: l.sphere == Sphere::Private && l.kind != NodeKind::Dir, system: l.sphere == Sphere::System,
@@ -1456,6 +1489,7 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
     fn read_text(&mut self, path: &str) -> Result<String, String> {
         let c = self.cred();
         let p = self.abs(path);
+        if !self.mac_allows(&c, &p, false) { self.audit_denial(None, &format!("read refused: {} is above this account's clearance", p)); return Err(String::from("above your clearance")); }
         self.fs.read_file(&c, &p).map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| e.as_str().to_string())
     }
 
@@ -1468,9 +1502,11 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
     fn search(&mut self, q: &str, limit: usize) -> Vec<Found> {
         self.ensure_index();
         let u = self.udsp_user();
-        self.index.query(&u, q, limit).into_iter().map(|h| Found {
+        let c = self.cred();
+        let all: Vec<Found> = self.index.query(&u, q, limit * 4).into_iter().map(|h| Found {
             name: h.entry.name.clone(), path: h.entry.path.clone(), kind: h.entry.kind, vis: h.entry.vis.clone(),
-        }).collect()
+        }).collect();
+        all.into_iter().filter(|f| self.mac_allows(&c, &f.path, false)).take(limit).collect()
     }
 
     fn run(&mut self, line: &str) -> Run {

@@ -38,6 +38,57 @@ cannot sign in. Enrollment cannot reset an existing installation.
   existing key and with private Unix file permissions at creation. The
   development signing key protects program admission only after a trusted
   kernel has started; it is not a firmware root of trust.
+- **Sensitivity labels:** see [Labels](#labels-and-clearances) below.
+- **Audit log:** see [Audit log](#audit-log) below.
+
+## Labels and clearances
+
+Files and folders can carry a sensitivity level, and accounts a clearance. The levels, lowest first, are `public`, `internal`, `confidential` and `secret`.
+
+| Command | What it does |
+|---|---|
+| `label <path>` | shows a path's level and where it comes from |
+| `label <path> <level>` or `label <path> -` | (admin) sets or removes a label |
+| `clearance [<user>]` | shows clearances (others see only their own) |
+| `clearance <user> <level>` | (admin) sets one |
+
+**How a level is found.** A label is the admin-only extended attribute `system.label`. A file's level is the highest label on it or on any folder above it. New files therefore take their folder's level, and moving a file into a labelled folder raises it.
+
+**Clearances.** They are kept in `/etc/aura/clearance`. Accounts not listed are `public`, and the admin is always cleared for everything.
+
+The rules apply to every caller: the Terminal, programs and apps through the system service, the desktop's Files and Find, and kernel file mappings and spawn by path. File owners, access lists and sharing cannot lift them.
+- No account reads, lists, changes, tags or searches what lies above its clearance. Search results above it are left out.
+- `dup`, `move` and `unpack` may not put contents at a lower level than they came from.
+- Each refusal is recorded in the audit log.
+
+Limits:
+- An account cleared for a level can still retype what it read into a lower file. Only copies, moves and archives are stopped, and there is no per-session working level, as Bell-LaPadula's star property would need.
+- Names of labelled files are visible in listings of a folder the reader may see.
+- Labels live on AuraFS volumes. Other formats have no extended attributes, so their files are `public` unless a folder above them is labelled.
+- Backups keep a file's contents but not its label. A restore takes the level of the folder it lands in.
+
+## Audit log
+
+Security events are recorded in `/var/log/audit.log`: sign-ins (and refused PINs), account changes, permission and policy changes, package installs, trust and sharing changes, labels and clearances, backups, volume encryption, power-off, and every refusal by labels, path limits or app permissions. Records never hold PINs or passphrases. Refusals are recorded at most 30 a minute; the rest of that minute is counted in one record.
+
+| Command | What it does |
+|---|---|
+| `audit [<count>]` | (admin) the newest records, 20 by default |
+| `audit verify` | (admin) checks the whole chain |
+
+**Tamper evidence (forward integrity).**
+- Each record carries an HMAC-SHA256 tag over the previous record's tag and its own fields.
+- The key changes after every record (`k_{n+1} = SHA-256(… k_n)`), and only the newest key is kept on disk, in `/etc/aura/audit.key`. Someone who reads that key later, whether an intruder, the admin or someone with the disk, cannot forge or change any record written before.
+- The first key is sealed to the admin's escrow key. It opens at the admin's sign-in, and `audit verify` checks every record from it.
+- `audit verify` reports a changed record, records removed or added in the middle, and (by comparing with the writer's own count) the newest records removed.
+- The log starts with the first event after an admin account exists. A record written just before a crash, whose key change was not saved, is stepped past at the next boot.
+
+Limits:
+- Someone who holds the current key can add false records after the last true one.
+- Someone who can change both the log and the key file can remove the newest records and set the count back. Keeping a copy elsewhere, such as in a backup, guards against that.
+- Records are not sent off the machine, and nothing is signed with a key outside the machine.
+
+Tested: `aush` host tests (labels, clearances, a changed record, a removed record, removed newest records, a forgery with a stolen later key, a restart) and QEMU `audit` (labels, clearances and a refused copy in the running system, and the chain verified again after a restart).
 
 ## Release gates
 
