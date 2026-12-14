@@ -666,6 +666,9 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
     let cpu = smp::cpu();
     let mut s = SCHED.lock();
     let cur = s.cur[cpu];
+    // Ended from another CPU while it ran user code (`end`, a group signal, out of memory): it must not make the
+    // call, which would set a new state over Dead and bring it back when the call completes.
+    if s.tasks[cur].as_ref().is_some_and(|t| t.state == State::Dead && t.pid != 0 && !t.idle) { return switch(&mut s, cpu, rsp); }
     // The system-call filter (ABI 1.7): a group the process gave up is refused before anything else runs.
     {
         let t = s.tasks[cur].as_mut().unwrap();

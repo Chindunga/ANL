@@ -198,7 +198,7 @@ fn ext4_from_dfvfs() { if !tools(&["gunzip"]) { return; } let mut v = dfvfs("ext
 
 #[test]
 fn exfat_written_by_aurora_passes_fsck() {
-    if !tools(&["mkfs.exfat", "fsck.exfat", "dump.exfat"]) { return; }
+    if !tools(&["mkfs.exfat", "fsck.exfat"]) { return; }
     let img = tmp("exfat.img");
     let _ = std::fs::remove_file(&img);
     sh(&format!("truncate -s 48M {i} && mkfs.exfat -L AuroraX {i} >/dev/null", i = img));
@@ -229,8 +229,11 @@ fn exfat_written_by_aurora_passes_fsck() {
     save(&d, &img);
     let (ok, out) = run(&format!("fsck.exfat -n {}", img));
     assert!(ok, "fsck.exfat: {}", out);
-    let dump = sh(&format!("dump.exfat -r -s / {} 2>&1", img));
-    assert!(dump.contains("Notes.md") && dump.contains("big.bin") && dump.contains("many files with long names 299.txt"), "{}", &dump[..dump.len().min(3000)]);
+    // exfatprogs before 1.2.3 has a dump.exfat that only shows the boot sector; fsck above still checks the tree.
+    if run("dump.exfat --help 2>&1").1.contains("-s") {
+        let dump = sh(&format!("dump.exfat -r -s / {} 2>&1", img));
+        assert!(dump.contains("Notes.md") && dump.contains("big.bin") && dump.contains("many files with long names 299.txt"), "{}", &dump[..dump.len().min(3000)]);
+    }
     let mut v = exfat::ExFat::mount(disk(&img), true).unwrap();
     assert_eq!(v.read("/Deep moved/big.bin").unwrap(), big);
     let mut f01 = pattern(40_000, 3); f01.extend(pattern(300_000, 5));

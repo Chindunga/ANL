@@ -719,6 +719,40 @@ def make_boot8_disks():
     open(i + "/Music/Track list.txt", "w").write("1. Chimurenga\n2. Mbira dreams\n")
     sh(f"xorriso -as mkisofs -J -R -V AURORA_DISC -o {ISO} {i}")
 
+def exfat_names(img):
+    """Every name in an exFAT volume, read straight from the on-disk structures (independent of AuroraOS)."""
+    import struct
+    b = open(img, "rb").read()
+    if b[3:11] != b"EXFAT   ": return []
+    fat_off, heap_off, root = struct.unpack_from("<I", b, 80)[0], struct.unpack_from("<I", b, 88)[0], struct.unpack_from("<I", b, 96)[0]
+    sec, clu = 1 << b[108], 1 << (b[108] + b[109])
+    def chain(c, length=None, contiguous=False):
+        out = []
+        while 2 <= c < 0xFFFFFFF7 and len(out) < 1 << 16:
+            out.append(c)
+            if contiguous:
+                if length is not None and len(out) * clu >= length: break
+                c += 1
+            else: c = struct.unpack_from("<I", b, fat_off * sec + 4 * c)[0]
+        return b"".join(b[heap_off * sec + (x - 2) * clu: heap_off * sec + (x - 1) * clu] for x in out)
+    names, seen = [], set()
+    def walk(data):
+        i = 0
+        while i + 32 <= len(data):
+            t = data[i]
+            if t == 0: break
+            if t == 0x85:
+                n = data[i + 1]; attr = struct.unpack_from("<H", data, i + 4)[0]
+                st = data[i + 32: i + 64]; nl = st[3]; first = struct.unpack_from("<I", st, 20)[0]; size = struct.unpack_from("<Q", st, 24)[0]
+                name = b"".join(data[i + 64 + 32 * k + 2: i + 64 + 32 * k + 32] for k in range(n - 1)).decode("utf-16-le", "replace")[:nl]
+                names.append(name)
+                if attr & 0x10 and first not in seen:
+                    seen.add(first); walk(chain(first, size, bool(st[1] & 2)))
+                i += 32 * (n + 1); continue
+            i += 32
+    walk(chain(root))
+    return names
+
 def boot8():
     make_boot8_disks()
     q = Qemu("boot8", args=["-drive", f"if=ide,index=3,format=raw,file={EXT4}", "-drive", f"if=ide,index=4,format=raw,file={NTFS}"],
@@ -773,6 +807,8 @@ def boot8():
     r = sh(f"fsck.exfat -n {EXFAT}"); print("host fsck.exfat -n:", (r.stdout + r.stderr).strip().splitlines()[-1])
     if r.returncode != 0: failures.append("fsck.exfat after AuroraOS edits: " + r.stdout + r.stderr)
     d = sh(f"dump.exfat -r -s / {EXFAT}").stdout
+    if "-s" not in sh("dump.exfat --help").stdout + sh("dump.exfat --help").stderr:
+        d = "\n".join(exfat_names(EXFAT))   # exfatprogs before 1.2.3 has no directory listing
     for want in ("Hello from Aurora.txt", "Recipes", "sadza.md"):
         if want not in d: failures.append(f"dump.exfat: {want} missing")
 
