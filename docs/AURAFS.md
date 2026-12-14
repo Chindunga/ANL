@@ -281,6 +281,15 @@ blocks are not reached by it; `disk scrub` (admin, `AuraFs::scrub_free`)
 writes zeros over every free data block and the unused journal. Neither is
 available on v4 volumes, where snapshots may still hold the blocks.
 
+### Repair and TRIM
+`AuraFs::repair` (admin, shell `check repair`) fixes, in one journaled change:
+- folder entries that name a free, unreadable or already linked inode;
+- inodes in no folder (moved to `/lost+found/inode-N`, or cleared if unreadable);
+- a block bitmap that disagrees with what the inodes hold.
+
+Blocks claimed by two files are reported only. `AuraFs::trim_free` (shell `disk trim`) passes every free data
+block and the unused journal to `BlockDevice::discard`. Both refuse v4 volumes. See KERNEL.md, "Disk upkeep".
+
 ## Full-disk encryption of other disks (`fde`)
 A second disk (or partition) can hold a whole encrypted AuraFS volume.
 `aurafs::fde::Fde` wraps a block device:

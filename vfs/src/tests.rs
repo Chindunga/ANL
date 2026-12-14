@@ -367,3 +367,96 @@ fn repair_case(bits: u32) {
 fn fat16_repair_passes_fsck() { if !have_tools() { return; } repair_case(16); }
 #[test]
 fn fat32_repair_passes_fsck() { if !have_tools() { return; } repair_case(32); }
+
+// ------------------------------------------------------------------ backups
+
+fn backup_source() -> aurafs::AuraFs<aurafs::RamDisk> {
+    use aurafs::{AuraFs, NodeKind, RamDisk, Sphere};
+    let mut fs = AuraFs::format(RamDisk::new(4096), "src", 1, 9).unwrap();
+    fs.provision_dir("/home", 0, Sphere::System).unwrap();
+    fs.provision_dir("/home/alice", 1000, Sphere::Private).unwrap();
+    fs.provision_dir("/public", 0, Sphere::Public).unwrap();
+    fs.provision_dir("/tmp", 0, Sphere::Public).unwrap();
+    fs.unlock(1000, [5; 32]);
+    fs.encrypt_owned(1000).unwrap();
+    let alice = aurafs::Cred { uid: 1000, admin: false };
+    fs.write_file(&alice, "/home/alice/diary.txt", b"day one", false).unwrap();
+    fs.write_file(&alice, "/home/alice/photo.raw", &vec![7u8; 9000], false).unwrap();
+    fs.write_file(&aurafs::Cred::KERNEL, "/public/readme.txt", b"public notes", false).unwrap();
+    fs.write_file(&aurafs::Cred::KERNEL, "/tmp/scratch", b"not backed up", false).unwrap();
+    let _ = NodeKind::File;
+    fs
+}
+
+#[test]
+fn backups_are_incremental_encrypted_and_restorable() {
+    use crate::backup::{self, Store};
+    use aurafs::{Cred, NodeKind};
+    let cost = aurora_crypto::kdf::Cost { m_kib: 8, t: 1, p: 1 };
+    let alice = Cred { uid: 1000, admin: false };
+    let mut src = backup_source();
+    let mut dst = Fat::mount(MemDisk(crate::fat::floppy_image("BACKUP", 1)), false).unwrap();
+    let (store, _) = backup::create(&mut dst, "aurora-test", b"correct horse", cost).unwrap();
+    let skip = ["/tmp"];
+    let r1 = store.backup(&mut src, &mut dst, 1_000_000, &skip).unwrap();
+    assert_eq!((r1.files, r1.new_objects, r1.reused), (3, 3, 0), "{:?}", r1);
+    // Nothing changed: nothing is read or written again.
+    let r2 = store.backup(&mut src, &mut dst, 1_000_100, &skip).unwrap();
+    assert_eq!((r2.files, r2.new_objects, r2.reused), (3, 0, 3), "{:?}", r2);
+    // A change and a copy: one new object; the copy shares the photo's.
+    src.set_clock(5);
+    src.write_file(&alice, "/home/alice/diary.txt", b"day two", false).unwrap();
+    src.write_file(&alice, "/home/alice/copy.raw", &vec![7u8; 9000], false).unwrap();
+    let r3 = store.backup(&mut src, &mut dst, 1_000_200, &skip).unwrap();
+    assert_eq!((r3.files, r3.new_objects), (4, 1), "{:?}", r3);
+    // Alice signs out and changes nothing more: her files cannot be read, their last versions stay.
+    src.set_clock(6);
+    src.write_file(&alice, "/home/alice/diary.txt", b"day three", false).unwrap();
+    src.lock(1000);
+    let r4 = store.backup(&mut src, &mut dst, 1_000_300, &skip).unwrap();
+    assert_eq!((r4.locked_kept, r4.files), (1, 4), "{:?}", r4);
+    // Nothing in the store is readable without the key; /tmp was skipped.
+    let raw = dst.into_device().0;
+    for needle in [&b"day one"[..], b"day two", b"public notes", b"diary.txt", b"not backed up"] {
+        assert!(!raw.windows(needle.len()).any(|w| w == needle), "{:?} in the clear", core::str::from_utf8(needle));
+    }
+    let mut dst = Fat::mount(MemDisk(raw), false).unwrap();
+    // Another machine opens the store with the passphrase alone.
+    assert!(matches!(backup::open(&mut dst, "aurora-test", b"wrong horse"), Err(FsError::Denied)));
+    let (store, _) = backup::open(&mut dst, "aurora-test", b"correct horse").unwrap();
+    assert_eq!(backup::stores(&mut dst), vec![String::from("aurora-test")]);
+    let times = store.snapshots(&mut dst).unwrap();
+    assert_eq!(times, vec![1_000_000, 1_000_100, 1_000_200, 1_000_300]);
+    let first = store.load(&mut dst, times[0]).unwrap();
+    let diary = first.iter().find(|i| i.path == "/home/alice/diary.txt").unwrap();
+    assert_eq!(store.read(&mut dst, diary).unwrap(), b"day one");
+    assert!(first.iter().all(|i| !i.path.starts_with("/tmp")));
+    // Restore Alice's folder as it was in the first snapshot; Bob may not; nothing is overwritten.
+    src.unlock(1000, [5; 32]);
+    let bob = Cred { uid: 1001, admin: false };
+    assert_eq!(store.restore(&mut dst, &first, "/home/alice", &mut src, "/home/alice/restored", &bob), Err(FsError::Denied));
+    assert_eq!(store.restore(&mut dst, &first, "/home/alice", &mut src, "/home/alice", &alice), Err(FsError::Exists));
+    assert_eq!(store.restore(&mut dst, &first, "/home/alice", &mut src, "/home/alice/restored", &alice).unwrap(), 2);
+    assert_eq!(src.read_file(&alice, "/home/alice/restored/diary.txt").unwrap(), b"day one");
+    let st = src.stat(&Cred::KERNEL, "/home/alice/restored/photo.raw").unwrap();
+    assert_eq!((st.owner, st.kind), (1000, NodeKind::File), "restored as Alice's");
+    assert!(!src.device().data.windows(4096).any(|w| w.iter().all(|&b| b == 7)), "restored encrypted, not in the clear");
+    // Thinning a month later keeps one per day, and drops the objects only old snapshots named.
+    let (gone, dropped) = store.thin(&mut dst, 1_000_300 + 40 * 86_400).unwrap();
+    assert_eq!((gone, dropped), (3, 1), "the first diary version goes with the old snapshots");
+    assert_eq!(store.snapshots(&mut dst).unwrap(), vec![1_000_300]);
+    assert_eq!(store.verify(&mut dst).unwrap(), Vec::<String>::new());
+    let keep = Store::keep(&[0, 10 * 86_400, 10 * 86_400 + 5, 50 * 86_400 - 10, 50 * 86_400 - 5], 50 * 86_400);
+    assert_eq!(keep.into_iter().collect::<Vec<_>>(), vec![0, 10 * 86_400 + 5, 50 * 86_400 - 10, 50 * 86_400 - 5]);
+    // A damaged object is found.
+    let last = store.load(&mut dst, 1_000_300).unwrap();
+    let photo = last.iter().find(|i| i.path == "/home/alice/photo.raw").unwrap().clone();
+    let h = aurora_crypto::hex(&photo.id);
+    let at = format!("{}/objects/{}/{}", store.folder, &h[..2], h);
+    let mut blob = dst.read(&at).unwrap();
+    blob[30] ^= 1;
+    dst.write(&at, &blob, false).unwrap();
+    let p = store.verify(&mut dst).unwrap();
+    // The photo and its copy share the object: the first of them is named.
+    assert!(p.iter().any(|l| (l.contains("photo.raw") || l.contains("copy.raw")) && l.contains("damaged")), "{:?}", p);
+}

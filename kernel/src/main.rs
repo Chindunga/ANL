@@ -32,6 +32,7 @@ mod player;
 mod udrv;
 mod intel_media;
 mod telemetry;
+mod hotplug;
 
 use alloc::format;
 use alloc::string::String;
@@ -1358,6 +1359,86 @@ fn mount_disk<S: vfs::Sectors + Clone + 'static>(v: &mut vfs::Vfs<Disk>, mut sh:
     notes
 }
 
+/// Device numbers of NVMe drives plugged in while running (the one found at boot is nvme0n1).
+static NEXT_NVME: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+
+/// PCI Express hot plug of NVMe drives (see `hotplug`): brings up and mounts a drive that arrives, syncs and
+/// unmounts one whose eject button was pressed before powering its slot off, drops one pulled out. True when
+/// the mounts changed.
+fn storage_hotplug(s: &mut Sess, slots: &mut [hotplug::Slot]) -> bool {
+    use hotplug::Event;
+    let mut changed = false;
+    for slot in slots.iter_mut() {
+        let ev = match slot.poll() {
+            Some(e) => Some(e),
+            None if slot.waiting > 0 && slot.disk.is_none() => { slot.waiting -= 1; Some(Event::Arrived) }
+            None => None,
+        };
+        match ev {
+            None => {}
+            Some(Event::Arrived) => {
+                if slot.disk.is_some() { continue; }
+                // A slot left powered off (by the firmware, or after an eject) shows nothing until it has power.
+                if !slot.powered() { slot.power_on(); slot.waiting = 20; continue; }
+                match slot.device() {
+                    None if slot.waiting == 1 => klog!("[info] hotplug: slot {}: a drive is present but does not answer", slot.name()),
+                    None => { if slot.waiting == 0 && slot.present() { slot.waiting = 20; } }
+                    Some((_, _, 0x01, 0x08, 0x02)) => {
+                        slot.waiting = 0;
+                        let Some((bar, len)) = slot.assign_bar0() else {
+                            klog!("[warn] hotplug: slot {}: no room in its memory window for the new NVMe drive", slot.name());
+                            continue;
+                        };
+                        paging::map_mmio(bar, len.max(0x4000));
+                        let Some(n) = drivers::nvme::Nvme::init(bar) else {
+                            klog!("[fail] hotplug: the NVMe drive in slot {} did not become ready", slot.name());
+                            continue;
+                        };
+                        let dev = format!("nvme{}n1", NEXT_NVME.fetch_add(1, Ordering::Relaxed));
+                        let desc = format!("{}  {}  {} MiB  NVMe, hot-plugged in slot {}", dev, n.model, n.mib(), slot.name());
+                        klog!("[ ok ] hotplug: {}", desc);
+                        let sh = vfs::Shared::new(Raw(vfs::Blocks::new(Disk::new(Dev::Nvme(n)))));
+                        s.fs.disks.push((dev.clone(), alloc::boxed::Box::new(sh.clone())));
+                        let notes = mount_disk(&mut s.fs, sh, &dev, rtc::read().epoch());
+                        s.host.hw.drives.push(if notes.is_empty() { desc } else { format!("{}  {}", desc, notes.join(", ")) });
+                        slot.disk = Some(dev);
+                        changed = true;
+                    }
+                    Some((v, d, c, sc, _)) => {
+                        slot.waiting = 0;
+                        klog!("[info] hotplug: slot {}: device {:04x}:{:04x} (class {:02x}{:02x}) arrived; no hot-plug driver for it", slot.name(), v, d, c, sc);
+                    }
+                }
+            }
+            Some(Event::Eject) => {
+                let Some(dev) = slot.disk.take() else {
+                    klog!("[info] hotplug: slot {}: eject asked, but its drive was there at boot and stays in use until restart", slot.name());
+                    continue;
+                };
+                slot.removing();
+                let (gone, failed) = s.fs.eject_disk(&dev);
+                for f in &failed { klog!("[warn] hotplug: /media/{} on {} did not sync; its last changes may be lost", f, dev); }
+                slot.power_off();
+                s.host.hw.drives.retain(|l| !l.starts_with(&format!("{}  ", dev)));
+                klog!("[ ok ] hotplug: {} ejected from slot {}: {} volume(s) synced and unmounted{}; slot powered off, the drive may be pulled",
+                    dev, slot.name(), gone.len(), if gone.is_empty() { String::new() } else { format!(" (/media/{})", gone.join(", /media/")) });
+                changed = true;
+            }
+            Some(Event::Gone) => {
+                if let Some(dev) = slot.disk.take() {
+                    let gone = s.fs.unplug(&dev);
+                    s.host.hw.drives.retain(|l| !l.starts_with(&format!("{}  ", dev)));
+                    klog!("[warn] hotplug: {} was pulled out of slot {} without an eject; {} volume(s) dropped, unsynced changes lost", dev, slot.name(), gone.len());
+                    changed = true;
+                }
+                slot.waiting = 0;
+                slot.power_on();
+            }
+        }
+    }
+    changed
+}
+
 /// Source name of a USB stick: xHCI by slot, EHCI/UHCI by bus and address.
 fn stick_source(bus: &str, i: usize, id: u8) -> String {
     match bus { "xhci" => format!("usb{}", id), b => format!("usb-{}{}-{}", &b[..1], i, id) }
@@ -1784,6 +1865,10 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     let mut button = false;
     let mut last_min = now.minute;
     let mut media_full = false;
+    // PCI Express slots that take drives while running.
+    let mut slots = hotplug::slots(&session.s.host.hw.pci);
+    for sl in &slots { klog!("[ ok ] hotplug: PCIe slot {} (bus {:02x}) watched for drives{}", sl.name(), sl.sec, if sl.present() { ", occupied at boot" } else { "" }); }
+    let mut hotplug_at = 0u64;
     loop {
         telemetry::halt();
         let mut redraw = if core::mem::take(&mut media_full) { Redraw::Full } else { Redraw::None };
@@ -1965,6 +2050,11 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         session.files_housekeeping(arch::idt::TICKS.load(Ordering::Relaxed) * 10);
         // Key rotations of encrypted disks, a few hundred blocks a pass.
         session.s.fs.maintain();
+        let t = arch::idt::TICKS.load(Ordering::Relaxed);
+        if !slots.is_empty() && t >= hotplug_at {
+            hotplug_at = t + 25;
+            if storage_hotplug(&mut session.s, &mut slots) { session.s.mounts_changed(); redraw = Redraw::Full; }
+        }
         let r = desktop.tick(arch::idt::TICKS.load(Ordering::Relaxed) * 10, &mut session);
         bump(r, &mut redraw);
         if let Some(pw) = power::due(&mut session.s) {

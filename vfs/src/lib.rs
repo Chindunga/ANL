@@ -21,6 +21,7 @@ extern crate alloc;
 
 pub mod apfs;
 pub mod aura;
+pub mod backup;
 pub mod exfat;
 pub mod ext;
 pub mod fat;
@@ -314,6 +315,11 @@ pub struct Vfs<D: BlockDevice> {
     pub cache: Option<&'static dyn PageCache>,
 }
 
+/// Whether volume source `s` ("nvme1n1", "nvme1n1p2") lives on disk `disk`.
+fn on_disk(s: &str, disk: &str) -> bool {
+    s == disk || s.strip_prefix(disk).and_then(|r| r.strip_prefix('p')).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Files the page cache holds, by normalised absolute path. The file system still does every permission check:
 /// a read goes to the volume first and only its bytes are replaced from the cache.
 pub trait PageCache {
@@ -439,14 +445,26 @@ impl<D: BlockDevice> Vfs<D> {
     /// A disk went away (unplugged): drops every mount from `source` or its
     /// partitions (`source`p1, ...) without syncing. Returns their names.
     pub fn unplug(&mut self, source: &str) -> Vec<String> {
-        let part = format!("{}p", source);
         let mut gone = Vec::new();
         self.mounts.retain(|m| {
-            let hit = m.source == source || (m.source.starts_with(&part) && m.source[part.len()..].bytes().all(|b| b.is_ascii_digit()));
+            let hit = on_disk(&m.source, source);
             if hit { gone.push(m.name.clone()); }
             !hit
         });
+        self.locked.retain(|(s, _)| !on_disk(s, source));
+        self.spare.retain(|(s, _)| !on_disk(s, source));
+        self.disks.retain(|(s, _)| s != source);
         gone
+    }
+
+    /// Orderly removal of disk `source`: every volume on it is synced, then unmounted as by [`Vfs::unplug`].
+    /// Returns the mounts removed and the ones whose sync failed (their last changes may be lost).
+    pub fn eject_disk(&mut self, source: &str) -> (Vec<String>, Vec<String>) {
+        let mut failed = Vec::new();
+        for m in self.mounts.iter_mut().filter(|m| on_disk(&m.source, source)) {
+            if m.vol.sync().is_err() { failed.push(m.name.clone()); }
+        }
+        (self.unplug(source), failed)
     }
 
     fn saved_access(&mut self, key: &str) -> Option<Access> {

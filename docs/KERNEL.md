@@ -393,3 +393,76 @@ Limits:
 - Only the AuraFS system volume is watched; disks under `/media` are not.
 - Locks are whole-file; there are no byte ranges.
 - Changes are sent once per pass of the kernel task, not as they happen.
+
+### Disk upkeep: checks, repair, TRIM, health, hot-swap
+
+Shell commands (repair, trim and the encrypted-disk commands need the admin):
+
+| Command | What it does |
+|---|---|
+| `check` | checks every volume |
+| `check repair` | fixes what the format allows |
+| `disk trim` | discards free space on drives that support it |
+| `drives health` | shows each drive's SMART report |
+
+**Checks.** Every format Aurora mounts has a read-only check:
+
+| Format | What the check covers |
+|---|---|
+| AuraFS | inode checksums, folder links, extents against the bitmap |
+| FAT12/16/32 | cluster chains, cross-links, lost clusters, free count |
+| exFAT and ext2/3/4 | their own verifiers |
+| NTFS | record fixups, index entries against records, data runs inside the volume and marked in `$Bitmap`, `$MFTMirr` against `$MFT` |
+| APFS | node checksums, object-map lookups, folder entries against inodes, extents inside the container |
+| ISO 9660 | the volume fits the device, directory records are well formed, extents inside the volume, no folder loops |
+
+**Repair.** `check repair` covers AuraFS (v1 to v3) and FAT.
+- AuraFS repairs are one journaled change:
+  - folder entries naming a free, unreadable or already linked inode are removed;
+  - inodes in no folder go to `/lost+found/inode-N`;
+  - the bitmap is rebuilt from what the inodes hold;
+  - blocks two files both claim are reported, not changed.
+- FAT repair does what `fsck.fat -a` does:
+  - chains that break, loop or run into another file are cut;
+  - file sizes and chain lengths are made to agree;
+  - lost clusters are freed;
+  - the free count and FSInfo are rewritten.
+
+The other formats answer that they have a check but no repair.
+
+**TRIM.** `disk trim` discards every free data block and the unused journal of AuraFS volumes.
+- The request goes through `BlockDevice::discard` and `Sectors::discard_sectors`, which drop whole 4 KiB blocks only.
+- On SATA it becomes DATA SET MANAGEMENT/TRIM, when IDENTIFY word 169 says the drive has it: 64 ranges of up to 65535 sectors per command.
+- On NVMe it becomes Dataset Management with Deallocate, when ONCS bit 2 is set: up to 256 ranges per command.
+- Encrypted disks are not trimmed: the pattern of discarded blocks would show which parts are in use.
+- v4 volumes are not trimmed either: their snapshots may still hold blocks the bitmap shows as free.
+
+**Health.** `drives health` reads each drive's own health report:
+- **SATA:** SMART RETURN STATUS (passed, or a threshold crossed), plus READ DATA and READ THRESHOLDS for the attribute table.
+- **NVMe:** the SMART / Health Information log page: critical warning, temperature, spare, life used, data read and written, power cycles, power-on hours, unsafe shutdowns, media errors.
+
+**Hot-swap (`hotplug.rs`).** At boot the kernel lists every PCIe root or downstream port whose slot is hot-plug capable. It polls their slot status about every 250 ms.
+- **Arrival:**
+  1. If the slot is powered off, it is powered on first.
+  2. An NVMe drive gets BAR 0 from the port's memory window.
+  3. It is brought up as `nvmeNn1` and its volumes are mounted like any other disk (admin only until shared).
+- **Eject (the slot's attention button):**
+  1. Every volume on the drive is synced and unmounted.
+  2. The slot is powered off, with the indicators off, so the drive can be pulled.
+- **Surprise removal** (presence lost without an eject) drops the volumes at once; unsynced changes are lost.
+
+Limits:
+- Only NVMe drives are hot-plugged. SATA (AHCI) port hot-plug is not handled.
+- A drive that was in a slot at boot cannot be ejected while running.
+- A hot-plugged drive is not used as swap.
+- An NVMe controller's queue memory is not returned when its drive leaves.
+- Repair covers AuraFS and FAT only. ext and exFAT volumes need `e2fsck` or `fsck.exfat` on another system.
+- An AuraFS volume whose bitmap misses a live block refuses to mount, and there is no offline repair for it yet.
+- SMART self-tests are not started, and health is not watched in the background.
+
+Tested in QEMU:
+- `storage`:
+  - SMART on SATA and NVMe;
+  - `disk trim` on a disk opened with `discard=unmap`: the host image shrank from 2132 to 1108 KiB;
+  - a damaged FAT32 volume found by `check` and fixed by `check repair`, after which `fsck.fat` finds nothing.
+- `hotswap`: an NVMe drive on a `pcie-root-port` was put in, used, ejected with `device_del` and put in again, twice. The files written before each eject were on the image, and `fsck.fat` was clean.

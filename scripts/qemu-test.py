@@ -2011,6 +2011,62 @@ def storage_smoke():
     if r.returncode != 0: failures.append("fsck.fat finds problems after the repair: " + r.stdout[-300:])
 
 
+def hotswap_smoke():
+    """An NVMe drive put into a PCIe hot-plug slot while running: mounted, used, ejected with the slot's button
+    (QEMU device_del), then put in again."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"hot-swap workflow did not reach {pat!r}")
+        return m
+    hot = "target/hotswap-nvme.img"
+    if os.path.exists(hot): os.remove(hot)
+    subprocess.run(f"truncate -s 32M {hot} && mkfs.fat -F 16 -n HOTSWAP {hot} >/dev/null", shell=True, check=True)
+    with open("target/hotswap-note.txt", "w") as f: f.write("written before the drive went in\n")
+    subprocess.run(["mcopy", "-i", hot, "target/hotswap-note.txt", "::/note.txt"], check=True, env=dict(os.environ, MTOOLS_SKIP_CHECK="1"))
+    q = Qemu("hotswap", args=["-device", "pcie-root-port,id=rp1,chassis=1,slot=1",
+                              "-global", "ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off"])
+    try:
+        require(r"hotplug: PCIe slot \S+ \(bus \w+\) watched for drives", 0, 240)
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("become admin 0000", r"signed in as admin")
+        for round in (1, 2):
+            n = q.mark()
+            q.mon(f"drive_add 0 if=none,file={hot},format=raw,id=hot{round}", 0.3)
+            reply = q.mon(f"device_add nvme,drive=hot{round},serial=HOT{round},bus=rp1,id=hotnvme", 1.0)
+            # The same id again in round 2 is refused unless the first drive really left the machine.
+            if re.search(r"(?i)error|duplicate|failed", reply): failures.append(f"round {round}: device_add refused: {reply.strip()[-200:]}")
+            m = require(r"hotplug: (nvme\d+n1)  [^\n]*hot-plugged in slot", n, 30)
+            dev = m.group(1)
+            require(r"vfs: mounted FAT16 \"HOTSWAP\" " + dev + r" at /media/hotswap", n, 30)
+            q.run("read /media/hotswap/note.txt", r"out: written before the drive went in")
+            q.run(f"put /media/hotswap/round{round}.txt written in round {round}", r"out: wrote")
+            q.run("drives", r"out: [^\n]*" + dev + r"[^\n]*hot-plugged")
+            n = q.mark()
+            q.mon("device_del hotnvme", 0.5)
+            require(r"hotplug: " + dev + r" ejected from slot \S+: 1 volume\(s\) synced and unmounted", n, 30)
+            time.sleep(1)
+            q.run("read /media/hotswap/note.txt", r"out: [^\n]*(no such|not found|denied)")
+            if re.search(r"\[warn\] hotplug", log()[n:]): failures.append(f"round {round}: a warning during the eject")
+            time.sleep(1)
+    finally:
+        q.quit()
+    env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
+    for r in (1, 2):
+        out = subprocess.run(["mtype", "-i", hot, f"::/round{r}.txt"], capture_output=True, text=True, env=env).stdout
+        if f"written in round {r}" not in out: failures.append(f"round {r}: the file written before the eject is not on the drive ({out!r})")
+    fsck = subprocess.run(["fsck.fat", "-n", hot], capture_output=True, text=True)
+    if fsck.returncode != 0: failures.append("fsck.fat finds problems on the ejected drive: " + fsck.stdout[-300:])
+
+
+if os.environ.get("ONLY") == "hotswap":
+    hotswap_smoke()
+    print("FAILURES:", failures) if failures else print("HOT SWAP SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
 if os.environ.get("ONLY") == "storage":
     storage_smoke()
     print("FAILURES:", failures) if failures else print("STORAGE SMOKE PASSED")
