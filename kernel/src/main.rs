@@ -613,6 +613,8 @@ impl Provider for Console {
     fn run(&mut self, line: &str) -> Run {
         if line.trim().is_empty() { return Run::default(); }
         if TEST_SERIAL { serial::write_line(&format!("cmd: {}{}", self.s.prompt(), line)); }
+        #[cfg(feature = "test-serial")]
+        if let Some(what) = line.trim().strip_prefix("kselftest ") { harden_selftest::run(what); }
         if proc::alive(self.shell) {
             self.queue.push_back(String::from(line));
             Run::default()
@@ -1614,8 +1616,70 @@ fn kaslr_move() -> Option<(u64, u64, u64)> {
     Some((base, new, size))
 }
 
+/// The stack cookie (MSVC-style, which LLVM uses on this target): functions with a buffer on the stack
+/// store it (mixed with the stack pointer) on entry and check it before returning. Set once at entry.
+#[no_mangle]
+pub static mut __security_cookie: u64 = 0x2B99_2DDF_A232_5F0D;
+
+/// Called before a protected function returns, with the stored value (mixed back with the stack pointer).
+#[no_mangle]
+pub extern "C" fn __security_check_cookie(value: u64) {
+    if value != unsafe { core::ptr::read_volatile(core::ptr::addr_of!(__security_cookie)) } {
+        panic!("kernel stack smashing detected: a stack buffer overran its function's cookie");
+    }
+}
+
+/// A random cookie from the CPU generator (with the time stamp counter mixed in, and as the whole value on
+/// a CPU with neither instruction). Runs before any protected function is on the stack.
+#[inline(never)]
+fn init_stack_cookie() {
+    let tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    let r = hardware_entropy().unwrap_or(0) ^ tsc.rotate_left(29) ^ 0x9E37_79B9_7F4A_7C15;
+    unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!(__security_cookie), r | 1) };
+}
+
+/// Test images only: deliberately break the kernel's own hardening, which must stop the machine with a
+/// named panic (`kselftest stack` overruns a stack buffer, `kselftest cfi` makes a wrongly typed call).
+#[cfg(feature = "test-serial")]
+mod harden_selftest {
+    use core::hint::black_box;
+    #[inline(never)]
+    fn overrun(n: usize) -> u8 {
+        // One copy, so the destination pointer is read once: a byte-by-byte loop could overwrite a spilled
+        // copy of its own pointer (it sits just above the buffer) and go on writing somewhere else entirely.
+        let mut buf = [0u8; 32];
+        static FILL: [u8; 256] = [0x41; 256];
+        unsafe { core::ptr::copy_nonoverlapping(FILL.as_ptr(), black_box(buf.as_mut_ptr()), n.min(FILL.len())) };
+        black_box(&buf);
+        buf[0]
+    }
+    #[inline(never)]
+    fn takes_two(a: u64, b: u64) -> u64 { a ^ b }
+    pub fn run(what: &str) {
+        crate::serial::write_line(&alloc::format!("kselftest: {}", what));
+        match what {
+            "stack" => { black_box(overrun(black_box(128))); }
+            "cfi" => {
+                let right: fn(u64, u64) -> u64 = takes_two;
+                let wrong: fn(&str) -> u64 = unsafe { core::mem::transmute(black_box(right as *const ())) };
+                black_box(black_box(wrong)("not two numbers"));
+            }
+            _ => {}
+        }
+        crate::serial::write_line("kselftest: the kernel carried on (BAD)");
+    }
+}
+
+/// The firmware's entry point. It holds no stack buffer, so it has no cookie of its own to go stale when the
+/// cookie is set; everything else runs in `efi_start`, which gets the random one.
 #[entry]
 fn efi_main() -> Status {
+    init_stack_cookie();
+    efi_start()
+}
+
+#[inline(never)]
+fn efi_start() -> Status {
     serial::init();
     serial::write_line("");
     // Firmware randomness (EFI_RNG_PROTOCOL), when there is one, goes into the entropy pool first.
@@ -1782,6 +1846,10 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     }
     klog!("{} SMEP {}, SMAP {}, UMIP {}: the kernel cannot run or touch user pages directly",
         if hard.smep && hard.smap { "[ ok ]" } else { "[warn]" }, onoff(hard.smep), onoff(hard.smap), onoff(hard.umip));
+    let cet = unsafe { core::arch::x86_64::__cpuid_count(7, 0) };
+    let (cet_ss, cet_ibt) = (cet.ecx & (1 << 7) != 0, cet.edx & (1 << 20) != 0);
+    klog!("[ ok ] Kernel hardening: random stack cookie, KCFI type checks on indirect calls; CET in this CPU: shadow stack {}, IBT {} (not enabled)",
+        if cet_ss { "yes" } else { "no" }, if cet_ibt { "yes" } else { "no" });
     if !fb.shadow { paging::map_mmio(fb.ptr as u64, (fb.stride * fb.h * 4) as u64); }
     let acpi = rsdp.and_then(|r| drivers::acpi::parse(r, gib << 30));
     match &acpi {

@@ -12,3 +12,7 @@ opt-level = 3
 [profile.dev]
 panic = "abort"
 opt-level = 1
+
+[patch.crates-io]
+# KCFI off for the firmware calls (kernel/vendor/uefi/UPSTREAM.md).
+uefi = { path = "kernel/vendor/uefi" }

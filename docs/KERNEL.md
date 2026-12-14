@@ -194,12 +194,23 @@ The QEMU `hardening` test starts 16 processes and measures 21 to 24 bits of spre
 
 **RELRO.** After relocation, the ELF loader makes a program's `GNU_RELRO` range (the GOT and relocated pointers) read-only for good, so a write bug cannot redirect calls made through it.
 
+**CET-ready binaries.** User programs, `core` and `alloc` are built with `-Zcf-protection=full`: functions that can be reached indirectly start with `ENDBR64`, and each binary carries the IBT and shadow-stack property notes. The kernel does not turn CET on yet (see the limits below), so `ENDBR64` runs as a no-op; once it does, the programs need no rebuild.
+
+### Kernel hardening
+
+The kernel is built with the same two checks (see `scripts/build-media.sh`):
+
+- **Stack cookies.** `-Zstack-protector=strong` on the UEFI target uses the MSVC scheme: a function with a stack buffer stores `__security_cookie` XORed with its stack pointer and calls `__security_check_cookie` before returning. The cookie is drawn from RDRAND or RDSEED and the time-stamp counter in `efi_main`, before any protected function runs (`efi_main` holds no buffer; the rest of start-up is in `efi_start`). A mismatch stops the kernel with "kernel stack smashing detected".
+- **KCFI.** Every indirect call in the kernel and its crates checks the target's type hash. A failed check executes `ud2`; the invalid-opcode handler recognises the sequence in kernel mode and stops the kernel with "kernel control-flow integrity violation". The `uefi` crate is vendored in `kernel/vendor/uefi` only to turn KCFI off for it: calls into firmware go through function pointers the firmware provides, which carry no hashes. The custom target lists `kcfi` in `supported-sanitizers`.
+
+The kernel image holds about 2,700 cookie checks and 500 KCFI checks. Test images take two hidden shell commands, `kselftest stack` (overruns a stack buffer) and `kselftest cfi` (calls a function through a pointer of the wrong type); the QEMU `hardening` test runs each in its own boot and expects the named panic. At boot the kernel logs that both checks are on and whether the CPU offers CET.
+
 Limits:
-- Return addresses have only the canary: no shadow stack.
-- There is no hardware CFI (Intel CET indirect branch tracking and shadow stacks): QEMU's emulation does not provide it, so it is not enabled or tested.
-- The kernel itself is built without stack canaries and KCFI.
-- The canary is shared by all threads of a process and does not change at `spawn`.
-- KCFI checks types, not exact targets: any function of the right type can still be called.
+- **No shadow stack.** Return addresses have only the canary or cookie. LLVM's software shadow call stack exists only for AArch64 and RISC-V. The hardware one, CET shadow stacks, is not in QEMU's emulation (8.2), and this build has no KVM to pass a real CPU's through, so it could not be tested and is not enabled. The kernel reports CET support at boot, and user binaries are already marked CET-ready.
+- **No indirect branch tracking (IBT)**, for the same reason: `ENDBR64` is emitted but not enforced.
+- **KCFI checks types, not exact targets.** Any function of the right type can still be called. This is narrowed by RELRO and read-only data: trait-object tables and the GOT cannot be overwritten, so an attacker needs a writable function pointer of the right type to begin with.
+- Firmware calls through the `uefi` crate are not checked.
+- The user canary is shared by all threads of a process and does not change at `spawn`; the kernel cookie is shared by all CPUs and fixed for the boot.
 
 ### Global commit accounting
 

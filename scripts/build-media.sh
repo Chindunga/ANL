@@ -53,6 +53,9 @@ if [[ "${TEST_SERIAL:-0}" == 1 ]]; then
 fi
 # Extra kernel features for experiments, e.g. KERNEL_FEATURES=no-kaslr.
 [[ -n "${KERNEL_FEATURES:-}" ]] && FLAGS+=(--features "$KERNEL_FEATURES")
+# Hardening: stack cookies in every kernel function with a stack buffer, and KCFI type checks on every
+# indirect call (core and alloc included; firmware calls in kernel/vendor/uefi are exempt).
+RUSTFLAGS="${RUSTFLAGS:-} -Zstack-protector=strong -Zsanitizer=kcfi" \
 cargo build --release --locked -p aurora-kernel --target kernel/x86_64-aurora-uefi.json --target-dir "$K" \
   -Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec "${FLAGS[@]}"
 EFI="$K/x86_64-aurora-uefi/release/aurora.efi"

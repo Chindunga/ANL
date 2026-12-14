@@ -2396,6 +2396,24 @@ def hardening_smoke():
             low = [r["stack"] & 0xFFF for r in rows]
             if len(set(low)) < 8: failures.append(f"stack pointer offset within its page barely varies: {sorted(set(low))}")
         q.run("run hello", r"proc: hello from user mode")
+        if not re.search(r"Kernel hardening: random stack cookie, KCFI type checks", log()): failures.append("no kernel hardening line at boot")
+        # The kernel's own checks: each self-test must stop the machine with its named panic.
+        n = q.mark(); q.type("kselftest stack")
+        if not wait_for(r"KERNEL PANIC[\s\S]*kernel stack smashing detected|kernel stack smashing detected[\s\S]*KERNEL PANIC", n, 30):
+            failures.append("kernel stack cookie did not stop an overrun")
+        if re.search(r"kselftest: the kernel carried on", log()[n:]): failures.append("kernel carried on after a stack overrun")
+    finally:
+        q.quit()
+    q = Qemu("hardening-cfi", DISK=disk)
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        n = q.mark(); q.type("kselftest cfi")
+        if not wait_for(r"kernel control-flow integrity violation", n, 30):
+            failures.append("kernel KCFI did not stop a wrongly typed call")
+        if re.search(r"kselftest: the kernel carried on", log()[n:]): failures.append("kernel carried on after a wrongly typed call")
     finally:
         q.quit()
 

@@ -51,5 +51,8 @@
   "supported-split-debuginfo": [
     "packed"
   ],
-  "target-pointer-width": 64
+  "target-pointer-width": 64,
+  "supported-sanitizers": [
+    "kcfi"
+  ]
 }

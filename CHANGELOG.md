@@ -60,6 +60,7 @@
   - New programs `hardentest`, `smashkid`, `cfikid`, `relrokid` and `aslrkid`, and a QEMU `hardening` test.
   - A user divide error is now reported as one (it was recorded as no fault).
   `process`, `memory`, `services`, `sandbox`, `prism`, `app-permissions` and `sysfuzz` still pass. See [User program hardening](docs/KERNEL.md#user-program-hardening). Emulation only.
+- Kernel hardening: the kernel is built with stack cookies (random at entry) and KCFI; the `uefi` crate is vendored to leave firmware calls unchecked. The invalid-opcode handler names a failed kernel KCFI check. Test images take `kselftest stack` and `kselftest cfi`, and the QEMU `hardening` test checks that each stops the kernel with its named panic. User programs are built with `-Zcf-protection=full` (CET-ready), and the kernel reports CET support at boot; CET is not enabled because QEMU cannot emulate it. See [Kernel hardening](docs/KERNEL.md#kernel-hardening). Emulation only.
   - Crafted disks and files that could stop the kernel: a GPT entry size that asked for terabytes, an NTFS out-of-bounds read, partition sector overflow, and JPEG layouts that tripped an assertion in zune-jpeg.
   - A per-picture memory leak in the H.264 decoder (now vendored with a fix).
   - A buffer check that could hold every CPU on a huge length.

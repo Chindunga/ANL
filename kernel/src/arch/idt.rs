@@ -64,7 +64,13 @@ extern "x86-interrupt" fn divide_error(mut f: InterruptStackFrame) {
 }
 extern "x86-interrupt" fn invalid_opcode(mut f: InterruptStackFrame) {
     if crate::proc::user_fault(&mut f, 6, 0) { return; }
-    panic!("invalid opcode at {:#x}", f.instruction_pointer.as_u64());
+    let rip = f.instruction_pointer.as_u64();
+    // A failed KCFI check in the kernel: `je +2; ud2` right before an indirect call.
+    let at = |a: u64| unsafe { core::ptr::read_volatile(a as *const u8) };
+    if at(rip - 2) == 0x74 && at(rip - 1) == 0x02 && at(rip) == 0x0F && at(rip + 1) == 0x0B {
+        panic!("kernel control-flow integrity violation at {:#x}: an indirect call to a function of the wrong type", rip);
+    }
+    panic!("invalid opcode at {:#x}", rip);
 }
 extern "x86-interrupt" fn keyboard(_f: InterruptStackFrame) {
     crate::telemetry::wake();
