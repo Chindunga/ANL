@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 8;
+pub const ABI_MINOR: u32 = 9;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,6 +177,18 @@ pub const SYS_UNVEIL: u64 = 0xab;
 pub const UNVEIL_READ: u64 = 1;
 pub const UNVEIL_WRITE: u64 = 2;
 pub const UNVEIL_MAX: usize = 16;
+
+/// `setuid(mode, uid)` (ABI 1.9): changes the caller's user ids. A process has a real id (who started it), an
+/// effective id (whose rights it uses) and a saved id (one it may return to). `SETUID_EFFECTIVE` switches the
+/// effective id to `uid`; `SETUID_ALL` sets all three to `uid`, giving up the others for good. Without admin
+/// rights `uid` must be one of the three ids already held; with them (effective id 0) it may be any account.
+/// Threads share the ids and children inherit them. Errors: `Perm`, `Inval` (bad mode or no such account).
+pub const SYS_SETUID: u64 = 0xac;
+pub const SETUID_EFFECTIVE: u64 = 0;
+pub const SETUID_ALL: u64 = 1;
+/// The `getid` selectors for the real and saved user ids (ABI 1.9).
+pub const ID_RUID: u64 = 12;
+pub const ID_SUID: u64 = 13;
 /// The `getid` selector for path limits: 0 with none, else the number of paths with bit 62 set, and bit 63
 /// once they are locked.
 pub const ID_VEIL: u64 = 11;
@@ -199,6 +211,15 @@ pub const CALL_FLOCK: u8 = 0xF0;
 pub const CALL_WATCH: u8 = 0xF1;
 /// `CALL_UNWATCH` handle, [path]: ends the watches through `handle` (on `path`, or all of them).
 pub const CALL_UNWATCH: u8 = 0xF2;
+/// `CALL_ELEVATE` reason (ABI 1.9): asks the person at the screen for admin rights. The desktop shows the
+/// program, its pid and `reason` (at most `ELEVATE_REASON_MAX` bytes are shown) and asks for the admin's PIN;
+/// the caller waits in its call. Granted, the process's effective and saved ids become 0 (admin) and its real
+/// id stays its user's, so it can drop the rights with `setuid` and take them back from the saved id. Refused
+/// for installed apps, processes with a system-call filter, processes of anyone but the signed-in user, and a
+/// process already refused once. Errors: `Perm` (refused, or nobody answered within 120 s), `Again` (another
+/// request of this process is waiting). Every request and answer goes to the audit log.
+pub const CALL_ELEVATE: u8 = 0xF3;
+pub const ELEVATE_REASON_MAX: usize = 120;
 pub const FSW_CREATE: u8 = 1;
 pub const FSW_MODIFY: u8 = 2;
 pub const FSW_REMOVE: u8 = 3;
@@ -237,6 +258,7 @@ pub const fn since(nr: u64) -> Option<u32> {
         SYS_CHAN_CREATE | SYS_CHAN_WRITE | SYS_CHAN_READ | SYS_CHAN_WAIT | SYS_HANDLE_CLOSE => 6,
         SYS_PIPE_CREATE | SYS_SOCK_LISTEN | SYS_SOCK_CONNECT | SYS_SOCK_ACCEPT | SYS_RESTRICT | SYS_ABI_QUERY | SYS_CALL_ASYNC => 7,
         SYS_UNVEIL => 8,
+        SYS_SETUID => 9,
         _ => return None,
     })
 }
@@ -246,7 +268,7 @@ pub const fn since(nr: u64) -> Option<u32> {
 pub const fn needs(nr: u64, a3: u64, a4: u64) -> u32 {
     match nr {
         SYS_UP | SYS_END | SYS_PID | SYS_YIELD | SYS_SLEEP | SYS_CPU | SYS_CONSOLE_ABI | SYS_GETID | SYS_CLOCK | SYS_MEM_INFO | SYS_MEM_STAT
-        | SYS_GETRANDOM | SYS_SIGRETURN | SYS_WAIT | SYS_FUTEX | SYS_RLIMIT_CPU | SYS_RESTRICT | SYS_ABI_QUERY | SYS_UNVEIL => 0,
+        | SYS_GETRANDOM | SYS_SIGRETURN | SYS_WAIT | SYS_FUTEX | SYS_RLIMIT_CPU | SYS_RESTRICT | SYS_ABI_QUERY | SYS_UNVEIL | SYS_SETUID => 0,
         SYS_SAY | SYS_READ => ALLOW_CONSOLE,
         SYS_MMAP if a4 & MAP_FILE != 0 => ALLOW_FILES,
         SYS_MEM_GROW | SYS_MEM_SHRINK | SYS_SET_TLS | SYS_MMAP | SYS_MUNMAP | SYS_MPROTECT | SYS_SHM_OPEN | SYS_SHM_UNLINK | SYS_PAGEOUT => ALLOW_MEMORY,
@@ -537,6 +559,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_ABI_QUERY, name: "abi_query", args: "nr", class: Class::Process, who: Who::Any, about: "the minor ABI version that added call nr, with its filter group in bits 32 and up; NoSys if there is no such call (ABI 1.7)" },
     Sys { nr: SYS_RESTRICT, name: "restrict", args: "allow, flags", class: Class::Process, who: Who::Any, about: "system-call filter: keep only the groups of calls in allow (ALLOW_* bits; the set only shrinks, threads share it, children inherit it); others return Perm, or with RESTRICT_KILL end the process with code -31; returns the set in force (ABI 1.7)" },
     Sys { nr: SYS_UNVEIL, name: "unveil", args: "path, len, mode", class: Class::Process, who: Who::Any, about: "path limits: once a process names a path, files outside the paths it named cannot be reached (UNVEIL_READ, UNVEIL_WRITE, 0 hides; the longest match decides; up to 16); unveil(0, 0, 0) locks them; threads share them, children inherit them (ABI 1.8)" },
+    Sys { nr: SYS_SETUID, name: "setuid", args: "mode, uid", class: Class::Process, who: Who::Any, about: "change user ids: SETUID_EFFECTIVE switches the effective id, SETUID_ALL sets real, effective and saved ids (gives up the rest); without admin rights only to an id already held; threads share them, children inherit them (ABI 1.9)" },
     Sys { nr: SYS_MSYNC, name: "msync", args: "addr", class: Class::Memory, who: Who::Any, about: "write a file mapping made with MAP_WRITEBACK back to its file, with the caller's write rights; the file keeps its length (ABI 1.5)" },
     Sys { nr: SYS_SHM_OPEN, name: "shm_open", args: "name, len, pages, flags", class: Class::Memory, who: Who::Any, about: "create (SHM_CREATE, SHM_EXCL) or open a named shared object of the caller's user; returns its id" },
     Sys { nr: SYS_SHM_UNLINK, name: "shm_unlink", args: "name, len", class: Class::Memory, who: Who::Any, about: "remove a shared object's name; its pages are freed when the last mapping goes" },
@@ -577,7 +600,7 @@ mod tests {
     #[test]
     fn every_call_has_a_filter_group() {
         let basic = [SYS_UP, SYS_END, SYS_PID, SYS_YIELD, SYS_SLEEP, SYS_CPU, SYS_CONSOLE_ABI, SYS_GETID, SYS_CLOCK, SYS_MEM_INFO, SYS_MEM_STAT,
-            SYS_GETRANDOM, SYS_SIGRETURN, SYS_WAIT, SYS_FUTEX, SYS_RLIMIT_CPU, SYS_RESTRICT, SYS_ABI_QUERY, SYS_UNVEIL];
+            SYS_GETRANDOM, SYS_SIGRETURN, SYS_WAIT, SYS_FUTEX, SYS_RLIMIT_CPU, SYS_RESTRICT, SYS_ABI_QUERY, SYS_UNVEIL, SYS_SETUID];
         for c in TABLE.iter() {
             let g = needs(c.nr, 0, 0);
             assert_eq!(g == 0, basic.contains(&c.nr), "{}", c.name);
@@ -597,6 +620,6 @@ mod tests {
             assert!(TABLE[..i].iter().all(|d| d.nr != c.nr && d.name != c.name), "{} twice", c.name);
         }
         assert_eq!(since(0x01), None);
-        assert_eq!(since(SYS_UNVEIL), Some(ABI_MINOR));
+        assert_eq!(since(SYS_SETUID), Some(ABI_MINOR));
     }
 }

@@ -577,3 +577,57 @@ Limits:
 - If the backup disk fills, the run fails and says so; old snapshots are not removed early to make room.
 
 Tested: `aush` and `vfs` host tests, and QEMU `backup`. In QEMU, a file was changed between two runs: 2 new objects and 26 unchanged. An older version was restored to a new path. `verify` found every object intact, and the raw disk image held no plaintext. After a restart the key stayed closed until `become admin`, which reopened it without the passphrase, and a restore from the second snapshot gave the newer version.
+
+## ABI 1.9 additions (unreleased)
+
+### Credentials at runtime and the admin rights prompt
+
+A process has three user ids, in the manner of POSIX:
+
+- **Real id:** who started it.
+- **Effective id:** whose rights every check uses (the system service, `kill`, `nice`, `setprio`, sockets, shared memory).
+- **Saved id:** one it may switch back to.
+
+All three start as the user's id. Threads share them, and children start with the parent's effective id as all three. `getid` selectors 12 and 13 return the real and saved ids; selector 1 is still the effective one.
+
+`setuid(mode, uid)` (0xac) changes them for the whole process:
+
+- `SETUID_EFFECTIVE` (0) switches the effective id.
+- `SETUID_ALL` (1) sets all three, giving up the others for good.
+
+Without admin rights, `uid` must be an id the process already holds. With them (effective id 0) it may be any account; the kernel learns the accounts from the session. Errors: `Perm`, or `Inval` for a bad mode or an unknown account. The call is in no filter group, so a filtered process can still give rights up.
+
+There is no setuid bit on files: the only way to gain rights is to ask. `CALL_ELEVATE` (system-service request 0xF3, `elevate(reason)` in the userland library) asks the person at the screen for admin rights, and the caller waits in its call.
+
+- **The dialog:** the desktop shows the program, its pid, its user and the reason (120 characters at most), over every window, and asks for the admin's PIN or password. The secret is never logged.
+- **Allowed:** the process's effective and saved ids become 0 and its real id stays the user's. It can drop the rights with `setuid(SETUID_EFFECTIVE, real)` and take them back from the saved id, or give them up for good with `SETUID_ALL`. It keeps them until then, or until it ends.
+- **Refused:** the call returns `Perm`. Causes:
+  - the person chose Don't allow, or pressed Escape;
+  - three wrong PINs (they count towards the sign-in pause like any wrong PIN);
+  - nobody answered within 120 s, or the signed-in person changed;
+  - a process that was refused once asks again (it is refused without a dialog until it is run again).
+- **Refused at once, with no dialog:**
+  - installed apps;
+  - processes with a system-call filter or path limits;
+  - processes of anyone but the signed-in user;
+  - the shell, which uses `become admin`.
+- **Busy:** `Again` while another request of the same process waits, or when four are waiting.
+
+Every request and every answer goes to the audit log. See [the screenshot](screenshots/qemu-elevation-prompt.png).
+
+What the rights give: the admin's identity in kernel checks and in the system service. Built-in programs are still confined by the program permission checks (their own data folder, and the calls their manifest allows), so admin rights do not open other users' files to them.
+
+Limits:
+- Admin rights are all or nothing: no capabilities or groups.
+- A grant lasts until the process gives it up or ends; there is no time limit and no "remember for a while".
+- The prompt is only on the desktop; with the screen locked it waits and then times out.
+- The kernel's account list is refreshed by the session's housekeeping pass, so an account made a moment ago may not yet be found by `setuid`.
+
+Tested: QEMU `elevation`. Programs `elevtest`, `elevkid` and `elevfiltkid` check:
+- `setuid` without rights;
+- a refusal, and a second request refused without a dialog;
+- three wrong PINs;
+- a grant: the ids, the system service seeing the admin, a negative nice value, dropping and regaining the rights, taking another account, giving the rights up for good;
+- a filtered process refused at once.
+
+The test also checks the audit records and that no PIN reached the log.

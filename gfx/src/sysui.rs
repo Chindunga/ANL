@@ -6,7 +6,7 @@ use crate::canvas::{mix, Canvas, Color};
 use crate::chrome::controls;
 use crate::desktop::Rect;
 use crate::icons::{self, AppIcon};
-use crate::provider::{PermGroup, PermRow, PkgRow, PromptReq};
+use crate::provider::{ElevateReq, PermGroup, PermRow, PkgRow, PromptReq};
 use crate::text::{Face, Fonts};
 use crate::theme::*;
 use alloc::format;
@@ -337,6 +337,48 @@ pub fn permission_prompt(cv: &mut Canvas, f: &mut Fonts, req: &PromptReq, focus:
     button(cv, f, l.once, PROMPT_BUTTONS[1], false, focus == 1, acc, pal);
     button(cv, f, l.always, PROMPT_BUTTONS[2], true, focus == 2, acc, pal);
     let _ = pill;
+}
+
+// ---------------------------------------------------------------- Admin rights prompt
+
+/// A program's request for admin rights on screen: the request, the secret typed so far and the last error.
+pub struct ElevState { pub req: ElevateReq, pub pin: String, pub msg: String }
+
+pub struct ElevLayout { pub card: Rect, pub field: Rect, pub cancel: Rect, pub allow: Rect }
+
+pub fn elevation_layout(w: f32, h: f32) -> ElevLayout {
+    let (cw, ch) = (520.0, 318.0);
+    let card = Rect::new(((w - cw) * 0.5) as i32 as f32, ((h - ch) * 0.42) as i32 as f32, cw, ch);
+    let y = card.y + ch - 58.0;
+    ElevLayout { card, field: Rect::new(card.x + 96.0, card.y + 188.0, cw - 116.0, 38.0),
+        cancel: Rect::new(card.x + cw - 300.0, y, 132.0, 38.0), allow: Rect::new(card.x + cw - 156.0, y, 136.0, 38.0) }
+}
+
+pub fn elevation_prompt(cv: &mut Canvas, f: &mut Fonts, e: &ElevState, acc: Color, pal: &Pal) {
+    let (w, h) = (cv.w as f32, cv.h as f32);
+    cv.fill_rect(0, 0, w as i32, h as i32, BLACK, 0.5);
+    let l = elevation_layout(w, h);
+    let c = l.card;
+    cv.shadow(c.x, c.y, c.w, c.h, 18.0, 40.0, BLACK, 0.5);
+    cv.fill_rrect(c.x, c.y, c.w, c.h, 18.0, pal.surface, 1.0);
+    cv.stroke_rrect(c.x, c.y, c.w, c.h, 18.0, 1.0, ROSE, 0.7);
+    icons::app(cv, AppIcon::Program, c.x + 52.0, c.y + 56.0, 56.0);
+    let head = format!("Allow {} to use admin rights?", e.req.program);
+    let mut y = c.y + 44.0;
+    for ln in wrap_words(f, Face::Semibold, 18.0, &head, c.w - 128.0) { f.draw(cv, Face::Semibold, 18.0, c.x + 96.0, y, &ln, pal.ink, 1.0, 0.0); y += 24.0; }
+    y = y.max(c.y + 84.0);
+    let why = if e.req.reason.is_empty() { String::from("It gave no reason.") } else { format!("It says: \"{}\".", e.req.reason) };
+    let body = format!("Process {} run by {}. {} It keeps the rights until it gives them up or ends. Enter the admin's PIN or password to allow it.", e.req.pid, e.req.user, why);
+    for ln in wrap_words(f, Face::Regular, T_BODY, &body, c.w - 128.0).into_iter().take(5) { f.draw(cv, Face::Regular, T_BODY, c.x + 96.0, y, &ln, pal.ink2, 1.0, 0.0); y += 19.0; }
+    let r = l.field;
+    cv.fill_rrect(r.x, r.y, r.w, r.h, 10.0, pal.card, 1.0);
+    cv.stroke_rrect(r.x, r.y, r.w, r.h, 10.0, 1.5, acc, 0.9);
+    let dots: String = e.pin.chars().take(32).map(|_| '\u{2022}').collect();
+    let shown = if dots.is_empty() { String::from("Admin PIN or password") } else { dots };
+    f.draw(cv, Face::Regular, T_BODY, r.x + 14.0, r.y + 25.0, &shown, if e.pin.is_empty() { pal.ink3 } else { pal.ink }, 1.0, 0.0);
+    if !e.msg.is_empty() { f.draw(cv, Face::Regular, T_SMALL, r.x, r.y + r.h + 18.0, &e.msg, ROSE, 1.0, 0.0); }
+    button(cv, f, l.cancel, "Don't allow", false, false, acc, pal);
+    button(cv, f, l.allow, "Allow", true, true, acc, pal);
 }
 
 // ---------------------------------------------------------------- Settings > Appearance

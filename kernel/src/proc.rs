@@ -88,6 +88,9 @@ enum State { Ready, Sleeping(u64), MsgWait(u64), Futex(u64), ChanWait(u64), Wait
 
 struct Task {
     pid: u32, uid: u32, name: [u8; 16], user: [u8; 16],
+    /// Real and saved user ids, with their account names (ABI 1.9). `uid` and `user` are the effective ones,
+    /// which every rights check uses.
+    ruid: u32, suid: u32, ruser: [u8; 16], suser: [u8; 16],
     state: State, rsp: u64, cr3: u64, kstack_top: u64,
     kstack: Option<Box<[u8]>>, space: Option<Space>,
     out: [u8; OUT], head: usize, tail: usize,
@@ -182,7 +185,7 @@ fn fixed(s: &str) -> [u8; 16] { let mut b = [0u8; 16]; for (i, c) in s.bytes().t
 fn text(b: &[u8; 16]) -> String { String::from_utf8_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(16)]).into_owned() }
 
 fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
-    Task { pid, uid, name: fixed(name), user: fixed(user), state: State::Ready, rsp: 0, cr3: paging::kernel_root(), kstack_top: 0,
+    Task { pid, uid, name: fixed(name), user: fixed(user), ruid: uid, suid: uid, ruser: fixed(user), suser: fixed(user), state: State::Ready, rsp: 0, cr3: paging::kernel_root(), kstack_top: 0,
         kstack: None, space: None, out: [0; OUT], head: 0, tail: 0, ticks: 0, started: TICKS.load(Ordering::Relaxed), code: 0,
         fault: (0, 0, 0), on: NONE, pin: NONE, last: NONE, idle: false, req: (0, 0, 0, 0), taken: false, died: 0, declared: 0,
         nice: 0, vrun: 0, app: false,
@@ -686,6 +689,28 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             f.rax = allow as u64;
             rsp
         }
+        sysabi::SYS_SETUID => {
+            let t = s.tasks[cur].as_ref().unwrap();
+            let (g, pid) = (t.group, t.pid);
+            if pid == 0 || t.idle || crate::udrv::granted(pid) || is_init(pid) { f.rax = Errno::Perm.ret(); return rsp; }
+            let Ok(target) = u32::try_from(f.rsi) else { f.rax = Errno::Inval.ret(); return rsp; };
+            let held = [(t.uid, t.user), (t.ruid, t.ruser), (t.suid, t.suser)];
+            let name = match held.iter().find(|(u, _)| *u == target) {
+                Some((_, n)) => Some(*n),
+                // With admin rights, any account the system knows.
+                None if t.uid == 0 => ACCOUNTS.lock().iter().find(|(u, _)| *u == target).map(|(_, n)| *n),
+                None => { f.rax = Errno::Perm.ret(); return rsp; }
+            };
+            let Some(name) = name else { f.rax = Errno::Inval.ret(); return rsp; };
+            let all = match f.rdi { sysabi::SETUID_EFFECTIVE => false, sysabi::SETUID_ALL => true, _ => { f.rax = Errno::Inval.ret(); return rsp; } };
+            for x in s.tasks.iter_mut().flatten() {
+                if x.group != g { continue; }
+                x.uid = target; x.user = name;
+                if all { x.ruid = target; x.ruser = name; x.suid = target; x.suser = name; }
+            }
+            f.rax = 0;
+            rsp
+        }
         sysabi::SYS_UNVEIL => {
             let t = s.tasks[cur].as_ref().unwrap();
             let g = t.group;
@@ -824,6 +849,8 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                 sysabi::ID_ALLOW => t.allow as u64 | (t.strict as u64) << 63,
                 sysabi::ID_VEIL => t.veil.as_ref().map_or(0, |v| v.entries.len() as u64 | 1 << 62 | (v.locked as u64) << 63),
                 sysabi::ID_TIME_PAGE => t.sp().map_or(0, |sp| sp.time_page),
+                sysabi::ID_RUID => t.ruid as u64,
+                sysabi::ID_SUID => t.suid as u64,
                 _ => Errno::Inval.ret(),
             };
             rsp
@@ -2088,7 +2115,10 @@ fn make_thread(name: &[u8; 16], uid: u32, user: &str, req: (u64, u64, u64, u64),
         t.rsp = fp; t.cr3 = cr3; t.kstack_top = top; t.kstack = Some(kstack);
         t.group = group; t.share = share; t.prio = prio;
         // The filter is the process's: set before the thread can run.
-        if let Some(l) = s.tasks.iter().flatten().find(|l| l.pid == group) { t.allow = l.allow; t.strict = l.strict; t.veil = l.veil.clone(); }
+        if let Some(l) = s.tasks.iter().flatten().find(|l| l.pid == group) {
+            t.allow = l.allow; t.strict = l.strict; t.veil = l.veil.clone();
+            (t.uid, t.user, t.ruid, t.ruser, t.suid, t.suser) = (l.uid, l.user, l.ruid, l.ruser, l.suid, l.suser);
+        }
         s.tasks[slot] = Some(t); woke();
         Ok(pid)
     })
@@ -2337,16 +2367,47 @@ pub fn reply(pid: u32, data: &[u8]) {
     })
 }
 
-/// Changes the credentials of a task (after the kernel verified `become`).
+/// Changes the credentials of a task (after the kernel verified `become`): real, effective and saved.
 pub fn set_user(pid: u32, uid: u32, user: &str) {
     without_interrupts(|| {
         let mut s = SCHED.lock();
         if let Some(t) = find(&mut s, pid) {
             if t.uid != uid { t.tail = t.head; }
-            t.uid = uid;
-            t.user = fixed(user);
+            (t.uid, t.ruid, t.suid) = (uid, uid, uid);
+            (t.user, t.ruser, t.suser) = (fixed(user), fixed(user), fixed(user));
         }
     })
+}
+
+/// Accounts `setuid` may switch to with admin rights: uid and name, kept up to date by the session.
+static ACCOUNTS: spin::Mutex<Vec<(u32, [u8; 16])>> = spin::Mutex::new(Vec::new());
+
+pub fn set_accounts(list: &[(u32, &str)]) {
+    let v: Vec<(u32, [u8; 16])> = list.iter().map(|(u, n)| (*u, fixed(n))).collect();
+    without_interrupts(|| *ACCOUNTS.lock() = v);
+}
+
+/// A granted elevation (`CALL_ELEVATE`): the whole process takes the admin's rights as its effective and saved
+/// ids; its real id stays its user's. False if the process is gone.
+pub fn elevate(pid: u32, admin_uid: u32, admin: &str) -> bool {
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        let Some(g) = s.tasks.iter().flatten().find(|t| t.pid == pid && t.state != State::Dead).map(|t| t.group) else { return false };
+        for x in s.tasks.iter_mut().flatten() {
+            if x.group == g { x.uid = admin_uid; x.suid = admin_uid; x.user = fixed(admin); x.suser = fixed(admin); }
+        }
+        true
+    })
+}
+
+/// Real, effective and saved user ids of a process.
+pub fn ids_of(pid: u32) -> Option<(u32, u32, u32)> {
+    without_interrupts(|| SCHED.lock().tasks.iter().flatten().find(|t| t.pid == pid).map(|t| (t.ruid, t.uid, t.suid)))
+}
+
+/// Whether a process has given up any group of system calls (`restrict`).
+pub fn filtered(pid: u32) -> bool {
+    without_interrupts(|| SCHED.lock().tasks.iter().flatten().find(|t| t.pid == pid).is_some_and(|t| t.allow != sysabi::ALLOW_ALL))
 }
 
 /// Puts a sandbox on a process before it runs (start it held): the filter keeps only `allow`, and the path

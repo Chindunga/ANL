@@ -777,3 +777,15 @@ fn audit_log_is_chained_and_tampering_shows() {
     let t = text(&r.exec("audit verify"));
     assert!(t.contains("intact and in order"), "{}", t);
 }
+
+#[test]
+fn elevation_checks_the_admin_pin_without_signing_in() {
+    let mut s = session("alice");
+    s.exec("become alice 1111");
+    assert_eq!(s.confirm_admin("0000").map(|(u, n)| (u, n)), Ok((0, String::from("admin"))));
+    assert_eq!(s.me.name, "alice", "the session stays alice's");
+    assert!(s.confirm_admin("1111").unwrap_err().contains("wrong PIN"), "alice's own PIN is not the admin's");
+    for _ in 0..4 { let _ = s.confirm_admin("9999"); }
+    let e = s.confirm_admin("0000").unwrap_err();
+    assert!(e.contains("try again"), "{}", e);
+}

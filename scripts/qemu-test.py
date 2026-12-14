@@ -1495,7 +1495,7 @@ def process_smoke():
         if "filterkid: still running" in log()[n:]: failures.append("filterkid ran on after a forbidden call")
         # ABI 1.7 versioning and the clock page.
         n = q.mark(); q.run("run timetest"); wait_for(r"timetest: done", n, 120)
-        for pat in ["abi reports the kernel's version 1.8", "abi_query names a call's version and group", "abi_query of a call that does not exist is NoSys",
+        for pat in ["abi reports the kernel's version", "abi_query names a call's version and group", "abi_query of a call that does not exist is NoSys",
                     "has_call finds the calls this kernel has", "every process has a clock page", "the page carries its magic and version",
                     "its milliseconds agree with the up call", "its Unix seconds agree with the clock call", "it advances while the process sleeps",
                     "it is outside every mapping: munmap refuses it", "mprotect cannot make it writable", "reading the page is cheaper than the system call",
@@ -2417,6 +2417,68 @@ def hardening_smoke():
     finally:
         q.quit()
 
+
+def elevation_smoke():
+    """Credentials at runtime: setuid, and the admin rights prompt (refused, wrong PINs, allowed, filtered)."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"elevation workflow did not reach {pat!r}")
+        return m
+    disk = "target/elevation-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    q = Qemu("elevation", DISK=disk)
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        start = q.mark(); q.run("run elevtest")
+        n = require(r"elevtest: round refuse", start, 60).end() + start
+        require(r"elevate: show elevkid pid \d+", n, 30)
+        time.sleep(0.5); q.mon("sendkey esc")
+        n = require(r"elevtest: round wrong", n, 60).end() + n
+        require(r"elevate: show elevkid pid \d+", n, 30)
+        for i in range(1, 4):
+            time.sleep(0.5); m = q.mark(); q.type(WRONG_ADMIN_PIN)
+            require(rf"\[deny\] elevate: wrong PIN for elevkid \(pid \d+\), try {i} of 3", m, 60)
+        n = require(r"elevtest: round allow", n, 60).end() + n
+        require(r"elevate: show elevkid pid \d+", n, 30)
+        time.sleep(0.5); q.type(ADMIN_PIN[:2], enter=False); time.sleep(1.0); q.shot("elevation-prompt"); q.type(ADMIN_PIN[2:])
+        require(r"elevtest: done", n, 120)
+        text = log()[start:]
+        for l in text.splitlines():
+            if re.search(r"(elevtest|elevkid|elevfiltkid): .* BAD", l): failures.append("elevation: " + l)
+        for what in ["refused with errno 1", "asking again is refused without a prompt ok", "allowed",
+                     "the effective and saved ids are the admin's, the real id stays ok", "the rights come back from the saved id ok",
+                     "with them any account can be taken ok", "setuid gives the rights up for good ok"]:
+            if f"elevkid: {what}" not in text: failures.append(f"elevation: no 'elevkid: {what}'")
+        if text.count("elevkid: refused with errno") != 2: failures.append("elevation: expected two refused kids")
+        if "elevfiltkid: a filtered process is refused without a prompt ok" not in text: failures.append("elevation: filtered kid")
+        if not re.search(r"\[deny\] elevate: elevkid \(pid \d+\) refused: the person at the screen refused", text): failures.append("elevation: refusal not logged")
+        if not re.search(r"\[deny\] elevate: elevkid \(pid \d+\) refused: too many wrong PINs", text): failures.append("elevation: wrong PINs not refused")
+        if not re.search(r"\[ ok \] elevate: elevkid \(pid \d+\) now has admin rights \(real user alice\)", text): failures.append("elevation: grant not logged")
+        if not re.search(r"\[deny\] elevate: elevfiltkid \(pid \d+\): a process with a system-call filter", text): failures.append("elevation: filter refusal not logged")
+        for l in text.splitlines():
+            if "elevate" in l and (ADMIN_PIN in l or WRONG_ADMIN_PIN in l): failures.append("elevation: a PIN reached the log: " + l)
+        # The audit log holds every request and answer.
+        q.run("become admin " + ADMIN_PIN); time.sleep(1.5)
+        n = q.mark(); q.run("audit 40")
+        time.sleep(2)
+        tail = log()[n:]
+        for what in ["elevation asked: elevkid", "elevation refused: elevkid", "elevation granted: elevkid", "elevation refused: elevfiltkid"]:
+            if what not in tail: failures.append(f"elevation: audit log lacks '{what}'")
+    finally:
+        q.quit()
+
+
+ADMIN_PIN, WRONG_ADMIN_PIN = "0000", "9999"
+
+if os.environ.get("ONLY") == "elevation":
+    elevation_smoke()
+    print("FAILURES:", failures) if failures else print("ELEVATION SMOKE PASSED")
+    sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "hardening":
     hardening_smoke()

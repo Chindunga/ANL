@@ -124,6 +124,18 @@ Limit: someone who can write `/etc/aura/revocation` with the disk out of the mac
 
 Tested: QEMU `attest` (with swtpm): status and log, a quote verified on the host and refused with the wrong nonce, a list blocking `hello` and sandboxapp 1.0.0, a refused rollback, and after a restart the list in force, measured and still attested.
 
+## Admin rights for programs
+
+A program can ask for admin rights while it runs (`CALL_ELEVATE`). The desktop shows its name, pid, user and reason, and asks for the admin's PIN or password. A grant changes the process's effective and saved user ids to the admin's; the program can drop and regain them with `setuid`, or give them up for good. There is no setuid bit on files.
+
+The request is refused without a dialog for:
+- installed apps;
+- filtered or path-limited processes;
+- other users' processes;
+- a process refused once before.
+
+Three wrong PINs, no answer within 120 s, or a change of user also refuse it. Wrong PINs count towards the sign-in pause. Every request and answer is in the audit log, and the PIN is never logged. Details and limits: [Credentials at runtime](KERNEL.md#credentials-at-runtime-and-the-admin-rights-prompt).
+
 ## Security review
 
 Fuzzing of the parsers and system calls, and the project's own review with what it found and fixed, are in [Security review and fuzzing](SECURITY-REVIEW.md).

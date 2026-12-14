@@ -134,6 +134,10 @@ pub struct PromptReq { pub app: String, pub perm: u16, pub what: String }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Answer { Deny, Once, Always }
 
+/// A program asking the person at the screen for admin rights (`CALL_ELEVATE`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ElevateReq { pub program: String, pub pid: u32, pub user: String, pub reason: String }
+
 pub trait Provider {
     fn perm_rows(&mut self) -> Vec<PermRow> { Vec::new() }
     /// Allow or take back a permission for the signed-in user.
@@ -148,6 +152,10 @@ pub trait Provider {
     fn package_at(&mut self, _path: &str) -> Result<PkgRow, String> { Err(String::from("not a package")) }
     fn pending_prompt(&mut self) -> Option<PromptReq> { None }
     fn answer_prompt(&mut self, _a: Answer) {}
+    fn pending_elevation(&mut self) -> Option<ElevateReq> { None }
+    /// `Some(pin)` allows with the admin's PIN or password; `None` refuses. An error (a wrong PIN) keeps the
+    /// request waiting unless the provider gave up on it, in which case `pending_elevation` no longer shows it.
+    fn answer_elevation(&mut self, _pin: Option<&str>) -> Result<(), String> { Ok(()) }
 
     fn user_name(&self) -> String;
     fn is_admin(&self) -> bool;

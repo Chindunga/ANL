@@ -472,6 +472,23 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     /// Checks `pin` for account `uid`, upgrades old records, and unlocks that
     /// account's files (and, for the admin, every escrowed key). Other keys
     /// are erased first. Returns status lines.
+    /// Checks the admin's PIN or password for an elevation request, without signing anyone in or touching
+    /// file keys. Shares the sign-in attempt counter and pause, so it cannot be used to guess faster.
+    /// Returns the admin account's uid and name.
+    pub fn confirm_admin(&mut self, pin: &str) -> Result<(u32, String), String> {
+        self.check_hold()?;
+        let Some(acc) = self.accounts.iter().find(|a| a.admin).cloned() else { return Err(String::from("no admin account")) };
+        if users::check(&acc, pin).is_none() {
+            self.audit_denial(Some(&acc.name), "elevation refused: wrong admin PIN");
+            return Err(self.failed_attempt("wrong PIN"));
+        }
+        if !self.fixtures && (pin == "admin" || pin == "0000") {
+            return Err(self.failed_attempt("Public admin password retired; restore on a fresh install"));
+        }
+        self.fails = 0;
+        Ok((acc.uid, acc.name))
+    }
+
     pub fn sign_in(&mut self, uid: u32, pin: &str) -> Result<Vec<String>, String> {
         self.check_hold()?;
         let Some(i) = self.accounts.iter().position(|a| a.uid == uid) else { return Err(String::from("no such account")) };

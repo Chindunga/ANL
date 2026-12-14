@@ -179,6 +179,8 @@ pub struct Desktop {
     pub soft: SoftState,
     /// Held app request being asked about, and which button has keyboard focus.
     pub prompt: Option<(PromptReq, usize)>,
+    /// A program asking for admin rights; shown over everything but the lock screen.
+    pub elevate: Option<sysui::ElevState>,
     pub player: PlayerState,
     tasks: task_manager::State,
     /// Player buttons pressed since the kernel last looked.
@@ -229,7 +231,7 @@ impl Desktop {
             term: TermState { lines: boot_log, input: String::new(), history: Vec::new(), hist_pos: 0, prompt: p.prompt(), scroll: 0 },
             files: FilesState { path: home.clone(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new() },
             notes: NotesState { path: String::new(), text: String::new(), note: String::new(), scroll: 0 },
-            settings: SettingsState::default(), soft: SoftState::default(), prompt: None,
+            settings: SettingsState::default(), soft: SoftState::default(), prompt: None, elevate: None,
             player: PlayerState::default(), tasks: task_manager::State::default(), media_requests: Vec::new(),
             find_open: false, query: String::new(), sel: 0, hits: Vec::new(),
             user: p.user_name(), admin: p.is_admin(), home,
@@ -722,7 +724,18 @@ impl Desktop {
             }
             r = Redraw::Full;
         }
-        if self.locked.is_none() && self.prompt.is_none() {
+        if self.locked.is_none() {
+            let now = p.pending_elevation();
+            if now.as_ref() != self.elevate.as_ref().map(|e| &e.req) {
+                match now {
+                    Some(req) => { self.trace.push(format!("elevate: show {} pid {}", req.program, req.pid)); self.elevate = Some(sysui::ElevState { req, pin: String::new(), msg: String::new() }); }
+                    None => { self.trace.push(String::from("elevate: closed")); self.elevate = None; }
+                }
+                self.under_dirty = true;
+                r = Redraw::Full;
+            }
+        }
+        if self.locked.is_none() && self.prompt.is_none() && self.elevate.is_none() {
             if let Some(req) = p.pending_prompt() {
                 self.trace.push(format!("prompt: show {} {}", req.app, Self::perm_name(req.perm)));
                 self.prompt = Some((req, 0));
@@ -849,6 +862,7 @@ impl Desktop {
                 Event::Key(k) => self.lock_key(k),
             };
         }
+        if self.elevate.is_some() { return self.elevate_event(ev, p); }
         if self.prompt.is_some() { return self.prompt_event(ev, p); }
         match ev {
             Event::Pointer { x, y } => {
@@ -1180,6 +1194,52 @@ impl Desktop {
         for w in &mut self.wins { w.dirty = true; }
         self.under_dirty = true;
         Redraw::Full
+    }
+
+    fn elevate_answer(&mut self, allow: bool, p: &mut dyn Provider) -> Redraw {
+        let Some(e) = self.elevate.as_mut() else { return Redraw::None };
+        let pin = core::mem::take(&mut e.pin);
+        let (program, req) = (e.req.program.clone(), e.req.clone());
+        let r = p.answer_elevation(if allow { Some(&pin) } else { None });
+        drop(pin);
+        match r {
+            Ok(()) => { self.trace.push(format!("elevate: {} {}", if allow { "allowed" } else { "refused" }, program)); self.elevate = None; }
+            Err(why) => {
+                self.trace.push(format!("elevate: not allowed: {}", why));
+                if p.pending_elevation().as_ref() == Some(&req) { if let Some(e) = self.elevate.as_mut() { e.msg = why; } } else { self.elevate = None; }
+            }
+        }
+        for w in &mut self.wins { w.dirty = true; }
+        self.under_dirty = true;
+        Redraw::Full
+    }
+
+    /// The admin rights prompt takes every event while it is up.
+    fn elevate_event(&mut self, ev: Event, p: &mut dyn Provider) -> Redraw {
+        match ev {
+            Event::Pointer { x, y } => { self.cursor = (x.clamp(0, self.w as i32 - 1), y.clamp(0, self.h as i32 - 1)); Redraw::Cursor }
+            Event::Button(down) => {
+                if down == self.button { return Redraw::None; }
+                self.button = down;
+                if !down { return Redraw::None; }
+                let l = sysui::elevation_layout(self.w as f32, self.h as f32);
+                let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
+                if l.cancel.contains(x, y) { self.elevate_answer(false, p) }
+                else if l.allow.contains(x, y) { self.elevate_answer(true, p) }
+                else { Redraw::None }
+            }
+            Event::Key(k) => {
+                let Some(e) = self.elevate.as_mut() else { return Redraw::None };
+                match k {
+                    Key::Escape => return self.elevate_answer(false, p),
+                    Key::Enter => return self.elevate_answer(true, p),
+                    Key::Backspace => { e.pin.pop(); }
+                    Key::Char(c) if !c.is_control() => { if e.pin.len() + c.len_utf8() <= 64 { e.pin.push(c); } e.msg.clear(); }
+                    _ => return Redraw::None,
+                }
+                Redraw::Full
+            }
+        }
     }
 
     /// While a prompt is up it takes every event; nothing reaches the windows behind it.
@@ -1686,6 +1746,7 @@ impl Desktop {
         }
         let pal = self.pal();
         if let Some((req, focus)) = &self.prompt { sysui::permission_prompt(&mut self.back, &mut self.fonts, req, *focus, self.accent, &pal); }
+        if let Some(e) = &self.elevate { if self.locked.is_none() { sysui::elevation_prompt(&mut self.back, &mut self.fonts, e, self.accent, &pal); } }
         if let Some(t) = &self.toast { lock::toast(&mut self.back, &mut self.fonts, t, self.accent); }
         self.saved_at = None;
         self.draw_cursor();

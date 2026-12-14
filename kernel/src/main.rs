@@ -189,7 +189,7 @@ macro_rules! svclog {
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 64] = [
+static PROGRAMS: [(&str, &[u8]); 67] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -231,6 +231,9 @@ static PROGRAMS: [(&str, &[u8]); 64] = [
     ("cfikid", include_bytes!("../../target/signed/cfikid")),
     ("relrokid", include_bytes!("../../target/signed/relrokid")),
     ("aslrkid", include_bytes!("../../target/signed/aslrkid")),
+    ("elevtest", include_bytes!("../../target/signed/elevtest")),
+    ("elevkid", include_bytes!("../../target/signed/elevkid")),
+    ("elevfiltkid", include_bytes!("../../target/signed/elevfiltkid")),
     ("timetest", include_bytes!("../../target/signed/timetest")),
     ("timekid", include_bytes!("../../target/signed/timekid")),
     ("randtest", include_bytes!("../../target/signed/randtest")),
@@ -535,9 +538,14 @@ struct Console { s: Sess, queue: VecDeque<String>, shell: u32, fresh_cwd: bool, 
     /// Per-process answers: allowed until the process ends, and refused.
     once: Vec<(u32, u16)>, refused: Vec<(u32, u16)>,
     /// File locks (a waiting lock is a call not answered yet) and change watches.
-    locks: fslock::Locks<proc::CallReq>, watches: fslock::Watches }
+    locks: fslock::Locks<proc::CallReq>, watches: fslock::Watches,
+    /// Requests for admin rights waiting for the person at the screen, and processes refused once.
+    elev: VecDeque<Elevation>, elev_refused: Vec<u32>, account_ids: Vec<u32> }
 
 struct Pending { req: proc::CallReq, perm: apppkg::Perms, app: String, at: u64 }
+struct Elevation { req: proc::CallReq, program: String, user: String, reason: String, at: u64, tries: u8 }
+/// Wrong PINs one elevation request takes before it is refused.
+const ELEVATE_TRIES: u8 = 3;
 const PROMPT_TIMEOUT_MS: u64 = 120_000;
 
 impl Provider for Console {
@@ -601,6 +609,37 @@ impl Provider for Console {
             Answer::Deny => { self.refused.push((pid, p.perm.0)); serial::write_line(&format!("[ ok ] prompt: {} refused {}", p.app, p.perm.name())); }
         }
         self.replay_pending(p.req);
+    }
+    fn pending_elevation(&mut self) -> Option<aurora_gfx::provider::ElevateReq> {
+        let e = self.elev.front()?;
+        Some(aurora_gfx::provider::ElevateReq { program: e.program.clone(), pid: e.req.pid, user: e.user.clone(), reason: e.reason.clone() })
+    }
+    fn answer_elevation(&mut self, pin: Option<&str>) -> Result<(), String> {
+        let Some(e) = self.elev.front_mut() else { return Ok(()) };
+        let (pid, program) = (e.req.pid, e.program.clone());
+        let Some(pin) = pin else {
+            self.refuse_elevation("the person at the screen refused");
+            return Ok(());
+        };
+        // The PIN itself is never logged.
+        match self.s.confirm_admin(pin) {
+            Ok((uid, name)) => {
+                let e = self.elev.pop_front().unwrap();
+                if !proc::elevate(pid, uid, &name) { return Ok(()); }
+                serial::write_line(&format!("[ ok ] elevate: {} (pid {}) now has admin rights (real user {})", program, pid, e.user));
+                self.s.audit(Some(&e.user), &format!("elevation granted: {} (pid {}) runs with {}'s rights: {}", program, pid, name, e.reason));
+                self.answer_later(&e.req, "ok");
+                Ok(())
+            }
+            Err(why) => {
+                e.tries += 1;
+                serial::write_line(&format!("[deny] elevate: {} for {} (pid {}), try {} of {}", why, program, pid, e.tries, ELEVATE_TRIES));
+                if self.elev.front().is_some_and(|e| e.tries >= ELEVATE_TRIES) || why.contains("try again") || why.contains("paused") {
+                    self.refuse_elevation("too many wrong PINs");
+                }
+                Err(why)
+            }
+        }
     }
     fn user_name(&self) -> String { self.s.user_name() }
     fn is_admin(&self) -> bool { self.s.is_admin() }
@@ -760,14 +799,62 @@ impl Console {
         self.pending.retain(|p| proc::alive(p.req.pid));
         self.once.retain(|(pid, _)| proc::alive(*pid));
         self.refused.retain(|(pid, _)| proc::alive(*pid));
+        self.elev.retain(|e| proc::alive(e.req.pid));
+        self.elev_refused.retain(|pid| proc::alive(*pid));
+        if self.elev.front().is_some_and(|e| now_ms.saturating_sub(e.at) > PROMPT_TIMEOUT_MS) { self.refuse_elevation("no answer within 120 s"); }
+        // Accounts `setuid` may switch to.
+        let ids: Vec<u32> = self.s.accounts.iter().map(|a| a.uid).collect();
+        if ids != self.account_ids {
+            let list: Vec<(u32, &str)> = self.s.accounts.iter().map(|a| (a.uid, a.name.as_str())).collect();
+            proc::set_accounts(&list);
+            self.account_ids = ids;
+        }
         if self.pending.front().is_some_and(|p| now_ms.saturating_sub(p.at) > PROMPT_TIMEOUT_MS) {
             serial::write_line("[warn] prompt: no answer within 120 s, refused");
             Provider::answer_prompt(self, aurora_gfx::provider::Answer::Deny);
         }
     }
 
+    /// Refuses the elevation request at the front, and any later one from the same process.
+    fn refuse_elevation(&mut self, why: &str) {
+        let Some(e) = self.elev.pop_front() else { return };
+        serial::write_line(&format!("[deny] elevate: {} (pid {}) refused: {}", e.program, e.req.pid, why));
+        self.s.audit_denial(Some(&e.user), &format!("elevation refused: {} (pid {}): {}", e.program, e.req.pid, why));
+        self.elev_refused.push(e.req.pid);
+        self.answer_later(&e.req, &format!("{}{} {}", aurora_gfx::provider::style::ERR, proc::sysabi::Errno::Perm as i32, why));
+    }
+
+    /// `CALL_ELEVATE` from a program: refused at once, or held for the person at the screen.
+    fn ask_elevation(&mut self, req: proc::CallReq, reason: &str, is_shell: bool) {
+        use proc::sysabi::Errno;
+        let program = proc::app_of(req.pid).map(|x| x.0).unwrap_or_default();
+        let no = |con: &mut Console, e: Errno, why: &str| {
+            serial::write_line(&format!("[deny] elevate: {} (pid {}): {}", program, req.pid, why));
+            con.s.audit_denial(None, &format!("elevation refused: {} (pid {}): {}", program, req.pid, why));
+            con.answer_later(&req, &format!("{}{} {}", aurora_gfx::provider::style::ERR, e as i32, why));
+        };
+        let me = self.s.me.uid;
+        if req.uid == 0 { self.answer_later(&req, "ok"); return; }
+        if is_shell { return no(self, Errno::Perm, "the shell signs in with `become admin`"); }
+        if proc::is_app(req.pid) { return no(self, Errno::Perm, "installed apps cannot ask for admin rights"); }
+        if proc::filtered(req.pid) { return no(self, Errno::Perm, "a process with a system-call filter cannot ask for admin rights"); }
+        if proc::veil_of(req.pid).is_some() { return no(self, Errno::Perm, "a process with path limits cannot ask for admin rights"); }
+        if req.uid != me || me == 65534 || proc::ids_of(req.pid).is_none_or(|(r, _, _)| r != me) {
+            return no(self, Errno::Perm, "only the signed-in person's own programs can ask");
+        }
+        if self.elev_refused.contains(&req.pid) { return no(self, Errno::Perm, "already refused once; run the program again to ask"); }
+        if self.elev.iter().any(|e| e.req.pid == req.pid) { return no(self, Errno::Again, "a request of this process is already waiting"); }
+        if self.elev.len() >= 4 { return no(self, Errno::Again, "too many requests waiting"); }
+        let reason: String = reason.chars().filter(|c| !c.is_control()).take(sysabi::ELEVATE_REASON_MAX).collect();
+        let user = self.s.me.name.clone();
+        serial::write_line(&format!("[ ok ] elevate: {} (pid {}) asks for admin rights: {}", program, req.pid, reason));
+        self.s.audit(Some(&user), &format!("elevation asked: {} (pid {}): {}", program, req.pid, reason));
+        self.elev.push_back(Elevation { req, program, user, reason, at: arch::idt::TICKS.load(Ordering::Relaxed) * 10, tries: 0 });
+    }
+
     /// The signed-in person changed: nobody may answer for the previous user.
     fn drop_prompts(&mut self) {
+        while !self.elev.is_empty() { self.refuse_elevation("the signed-in person changed"); }
         if let Some(first) = self.pending.pop_front() {
             self.refused.extend(self.pending.iter().map(|p| (p.req.pid, p.perm.0)));
             self.refused.push((first.req.pid, first.perm.0));
@@ -790,6 +877,12 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         proc::answer_call(&req, b"\0\x03call: unknown account"); return Vec::new();
     };
     let is_shell = req.pid == con.shell && req.token == 0;
+    if id == sysabi::CALL_ELEVATE {
+        if req.token != 0 { proc::answer_call(&req, b"\0\x03call: elevation cannot be asked asynchronously"); return Vec::new(); }
+        let reason = String::from(args.first().copied().unwrap_or(""));
+        con.ask_elevation(req, &reason, is_shell);
+        return Vec::new();
+    }
     let saved = (con.s.me.clone(), con.s.cwd.clone());
     con.s.me = acc;
     if is_shell && con.fresh_cwd { con.fresh_cwd = false; con.s.cwd = con.s.me.home.clone(); }
@@ -2002,7 +2095,8 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         resource: telemetry::Recorder::default(), ram_total, ram_fixed,
         shell_restarts: apppkg::Restarts::new(SHELL_RESTART_LIMIT, SHELL_RESTART_WINDOW_MS),
         pending: VecDeque::new(), once: Vec::new(), refused: Vec::new(),
-        locks: fslock::Locks::default(), watches: fslock::Watches::default() };
+        locks: fslock::Locks::default(), watches: fslock::Watches::default(),
+        elev: VecDeque::new(), elev_refused: Vec::new(), account_ids: Vec::new() };
     if cfg!(feature = "test-accounts") {
         match start_shell(&mut session) {
             Some(pid) => klog!("[ ok ] Aura Shell ready in user mode (/bin/aush pid {}, ring 3), session {}  -  type `calls` in Terminal", pid, user),

@@ -19,6 +19,16 @@ fn checked(r: u64) -> Result<u64, Errno> {
 }
 /// User id of the caller (0 is the administrator).
 pub fn uid() -> u64 { syscall(sysabi::SYS_GETID, sysabi::ID_UID, 0) }
+/// Real, effective and saved user ids (ABI 1.9).
+pub fn ids() -> (u32, u32, u32) {
+    (syscall(sysabi::SYS_GETID, sysabi::ID_RUID, 0) as u32, uid() as u32, syscall(sysabi::SYS_GETID, sysabi::ID_SUID, 0) as u32)
+}
+/// Switches the effective user id (to one already held, or with admin rights to any account).
+pub fn set_effective_uid(uid: u32) -> Result<(), Errno> { checked(syscall(sysabi::SYS_SETUID, sysabi::SETUID_EFFECTIVE, uid as u64)).map(|_| ()) }
+/// Sets real, effective and saved ids to `uid`, giving the others up for good.
+pub fn setuid(uid: u32) -> Result<(), Errno> { checked(syscall(sysabi::SYS_SETUID, sysabi::SETUID_ALL, uid as u64)).map(|_| ()) }
+/// Asks the person at the screen for admin rights; waits for the answer (ABI 1.9 `CALL_ELEVATE`).
+pub fn elevate(reason: &str) -> Result<(), Errno> { file_request(sysabi::CALL_ELEVATE, &[reason.as_bytes()]) }
 /// Seconds since 1970 from the real-time clock, advanced by the kernel timer.
 pub fn unix_time() -> u64 { syscall(sysabi::SYS_CLOCK, sysabi::CLOCK_UNIX_S, 0) }
 /// Maps `pages` zeroed 4 KiB pages and returns their address.

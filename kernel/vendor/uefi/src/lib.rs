@@ -22,6 +22,8 @@
 // left unchecked (this crate only).
 #![feature(sanitize)]
 #![sanitize(kcfi = "off")]
+// Vendored as published: its own lints are not this project's to fix.
+#![allow(warnings)]
 //!
 //! use uefi::prelude::*;
 //!
