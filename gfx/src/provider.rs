@@ -195,6 +195,9 @@ pub trait Provider {
     }
     /// Checks a PIN and makes `user` the session user (unlocking their files).
     fn sign_in(&mut self, _user: &str, _pin: &str) -> Result<(), String> { Err(String::from("sign-in is not available")) }
+    /// True right after `sign_in` when the host keeps the previous person's session running and gives the new
+    /// person a desktop of their own (fast user switching): the desktop that took the PIN stays locked.
+    fn switching(&self) -> bool { false }
     /// Sleep, restart or shut down from the sign-in screen.
     fn power(&mut self, _a: Power) -> Result<(), String> { Err(String::from("not available here")) }
     /// Opens a WAV, MP3 or AVI file and starts playing it.

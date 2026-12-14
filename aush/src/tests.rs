@@ -875,3 +875,26 @@ fn certified_developer_packages_install_and_stay_with_their_signer() {
     put(&mut s, "/tmp/again.aap", &dev_pkg("1.2.0"));
     assert!(text(&s.exec("install /tmp/again.aap")).contains("developer acme is revoked"));
 }
+
+#[test]
+fn background_sessions_keep_their_file_keys() {
+    let mut s = fresh();
+    s.exec("become alice 1111");
+    assert!(s.fs.is_unlocked(1000));
+    // The host keeps alice's session running in the background: bob's sign-in leaves her key in memory.
+    s.keep_keys = std::vec![1000];
+    s.exec("become bob 2222");
+    assert!(s.fs.is_unlocked(1000) && s.fs.is_unlocked(1001));
+    assert!(text(&s.exec("sessions")).contains("1 session(s) signed in"));
+    assert!(text(&s.exec("sessions end alice")).contains("only the admin"));
+    assert!(text(&s.exec("sessions end bob")).contains("your own session"));
+    // `lock` erases the caller's key, not those of the sessions in the background.
+    s.exec("lock");
+    assert!(s.fs.is_unlocked(1000) && !s.fs.is_unlocked(1001));
+    // Without a background session, a sign-in erases the previous person's key as before.
+    s.keep_keys.clear();
+    s.exec("become alice 1111");
+    assert!(!s.fs.is_unlocked(1001));
+    s.exec("become admin 0000");
+    assert!(text(&s.exec("sessions end alice")).contains("no session runs in the background"));
+}

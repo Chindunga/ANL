@@ -43,6 +43,10 @@ pub trait Host {
     fn sys(&self) -> Vec<(String, String)>;
     fn boot_log(&self) -> Vec<String>;
     fn reboot(&mut self) {}
+    /// Sessions running in the background (fast user switching): (uid, user, live processes).
+    fn sessions(&self) -> Vec<(u32, String, usize)> { Vec::new() }
+    /// Ends a background session: its processes, desktop and shell. Returns how many processes ended.
+    fn end_session(&mut self, _uid: u32) -> Result<usize, String> { Err(String::from("no session runs in the background")) }
     fn trace(&mut self, _line: &str) {}
     /// Hardware report for calls 0x70..0x75 (`devices`, `drives`, `usb`, `net`, `cpu`).
     fn hardware(&mut self, _call: u8, _args: &[&str]) -> Vec<String> { alloc::vec![String::from("no hardware access on this host")] }
@@ -91,6 +95,9 @@ pub struct Session<D: BlockDevice, H: Host> {
     pub accounts: Vec<Account>,
     pub me: Account,
     pub cwd: String,
+    /// Accounts whose sessions keep running in the background (fast user switching): their file keys stay
+    /// in memory when someone else signs in. Set by the host.
+    pub keep_keys: Vec<u32>,
     index: Index,
     index_dirty: bool,
     fails: u32,
@@ -217,7 +224,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         }
         for a in &accounts { if a.vault.is_some() { fs.require_encryption(a.uid); } }
         let me = Account { uid: 65534, name: "guest".into(), admin: false, pin: String::new(), home: "/public".into(), vault: None };
-        let mut s = Self { fs: Vfs::new(fs), host, accounts, cwd: me.home.clone(), me, index: Index::new(), index_dirty: true,
+        let mut s = Self { fs: Vfs::new(fs), host, accounts, cwd: me.home.clone(), me, keep_keys: Vec::new(), index: Index::new(), index_dirty: true,
             fails: 0, hold_until: 0, enrollment, fixtures: false, strict_surface: true, backup: backup::State::default(),
             audit: audit::State::default(), clearances: alloc::collections::BTreeMap::new(), revocation: None };
         s.backup_load();
@@ -489,6 +496,13 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         Ok((acc.uid, acc.name))
     }
 
+    /// Erases every file key in memory except `uid`'s and those of sessions kept in the background.
+    pub fn lock_keys_except(&mut self, uid: u32) {
+        let keep: Vec<(u32, [u8; 32])> = self.keep_keys.iter().chain(core::iter::once(&uid)).filter_map(|u| self.fs.key_of(*u).map(|k| (*u, k))).collect();
+        self.fs.lock_all();
+        for (u, k) in keep { self.fs.unlock(u, k); }
+    }
+
     pub fn sign_in(&mut self, uid: u32, pin: &str) -> Result<Vec<String>, String> {
         self.check_hold()?;
         let Some(i) = self.accounts.iter().position(|a| a.uid == uid) else { return Err(String::from("no such account")) };
@@ -521,7 +535,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             }
         };
         if dirty { self.save_accounts().map_err(|e| String::from(e.as_str()))?; }
-        self.fs.lock_all();
+        self.lock_keys_except(uid);
         self.fs.unlock(uid, fk);
         let mut moved = self.fs.encrypt_owned(uid).unwrap_or(0);
         if let Some(xs) = xs {
@@ -916,13 +930,13 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     Some(pin) => match self.sign_in(acc.uid, pin) {
                         Ok(notes) => { for n in notes { out.push(format!("{}  {}", style::DIM, n)); } }
                         Err(e) if !self.me.admin => { out.push(err(name, e)); return; }
-                        Err(_) => { let k = self.fs.key_of(acc.uid); self.fs.lock_all(); if let Some(k) = k { self.fs.unlock(acc.uid, k); } }
+                        Err(_) => { let k = self.fs.key_of(acc.uid); self.lock_keys_except(acc.uid); if let Some(k) = k { self.fs.unlock(acc.uid, k); } }
                     },
                     None if self.me.admin => {
                         // The admin may switch without a PIN, carrying only that
                         // account's escrowed key.
                         let k = self.fs.key_of(acc.uid);
-                        self.fs.lock_all();
+                        self.lock_keys_except(acc.uid);
                         if let Some(k) = k { self.fs.unlock(acc.uid, k); }
                     }
                     None => { out.push(err(name, "a PIN is required")); return; }
@@ -948,10 +962,38 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 }
             }
             LOCK => {
-                self.fs.lock_all();
+                self.lock_keys_except(u32::MAX);
                 out.push(format!("{}locked: file keys erased from memory; `unlock <pin>` to open them again", style::OK));
                 r.effects.push(Effect::UserChanged);
             }
+            SESSIONS => match a {
+                [] => {
+                    let list = self.host.sessions();
+                    out.push(format!("{}{} session(s) signed in", style::HEAD, list.len() + 1));
+                    out.push(format!("  {:<8} at the screen", self.me.name));
+                    for (uid, n, procs) in list {
+                        let name = self.accounts.iter().find(|a| a.uid == uid).map(|a| a.name.clone()).unwrap_or_else(|| uid.to_string());
+                        let _ = n;
+                        out.push(format!("  {:<8} in the background, {} process(es), files {}", name, procs, if self.fs.is_unlocked(uid) { "unlocked" } else { "locked" }));
+                    }
+                }
+                ["end", who] => {
+                    let Some(acc) = self.accounts.iter().find(|x| x.name == *who).cloned() else { out.push(err(name, "no such account")); return; };
+                    if acc.uid == self.me.uid { out.push(err(name, "that is your own session; use `away` to lock the screen")); return; }
+                    if !self.me.admin { out.push(err(name, "only the admin can end another person's session")); return; }
+                    match self.host.end_session(acc.uid) {
+                        Ok(n) => {
+                            self.fs.lock(acc.uid);
+                            self.keep_keys.retain(|u| *u != acc.uid);
+                            let msg = format!("ended {}'s session: {} process(es) stopped, file key erased", acc.name, n);
+                            self.audit(None, &msg);
+                            out.push(format!("{}{}", style::OK, msg));
+                        }
+                        Err(e) => out.push(err(name, e)),
+                    }
+                }
+                _ => out.push(err(name, "usage: sessions [end <user>]")),
+            },
             AWAY => {
                 out.push(format!("{}screen locked; your files stay unlocked until you sign out or `lock`", style::OK));
                 r.effects.push(Effect::Lock);

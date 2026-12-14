@@ -224,6 +224,16 @@ For native console programs, see the [versioned console ABI](docs/NATIVE-CONSOLE
   toward the 0.8 lockout.
 - Super+L, clicking your avatar in the bar, `away` (alias `xlock`), waking from
   sleep, and 5 minutes without input all return to the sign-in screen.
+- Fast user switching: signing in as someone else on the sign-in screen keeps
+  the previous person's session running in the background (their shell,
+  programs, windows and Terminal, and their file key in memory), and gives the
+  new person a desktop of their own. Signing back in returns to the session as
+  it was left; output of background programs lands in their own Terminal.
+  Prompts for permission or admin rights reach only the person they belong to.
+  `sessions` lists who is signed in; the admin ends a background session with
+  `sessions end <user>`. Up to 4 sessions, while 40 MiB of kernel heap stay
+  free (a desktop takes 10-15 MiB); otherwise the old session is signed out
+  of the screen as before. `become` still switches inside one session.
 - Sleep, Restart and Shut Down are available on the sign-in screen without
   signing in, as on most desktops (anyone at the machine can pull the plug).
 - `theme dark` / `theme light` (alias `appearance`) switch Files, Notes and

@@ -63,6 +63,7 @@ pub const UNLOCK: u8 = 0x35;
 pub const LOCK: u8 = 0x36;
 pub const VAULT: u8 = 0x37;
 pub const AWAY: u8 = 0x38;
+pub const SESSIONS: u8 = 0x39;
 pub const TRUST: u8 = 0x64;
 pub const RANDOM: u8 = 0x83;
 pub const ALLOW: u8 = 0x84;
@@ -177,6 +178,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: SEAL,    name: "seal",    args: "<path>",          about: "make private (owner only)",               alias: "" },
     CallDef { id: SEEK,    name: "seek",    args: "<query>",         about: "universal search: your files + public",   alias: "find" },
     CallDef { id: SERVICES, name: "services", args: "[start|stop|restart <unit> | reload]", about: "system services and their state; admin: control initd's units", alias: "" },
+    CallDef { id: SESSIONS, name: "sessions", args: "[end <user>]",  about: "who is signed in, and whose session runs in the background; end one (admin)", alias: "loginctl" },
     CallDef { id: SHARE,   name: "share",   args: "<path>",          about: "make public (everyone may read)",         alias: "" },
     CallDef { id: SHRED,   name: "shred",   args: "<file>",          about: "delete a file and overwrite the blocks it held", alias: "" },
     CallDef { id: SHUT,    name: "shut",    args: "<app>",           about: "close an app window",                     alias: "xkill" },
@@ -206,7 +208,7 @@ pub const CALLS: &[CallDef] = &[
 pub const ALIASES: &[(&str, u8)] = &[
     ("appearance", THEME), ("cat", READ), ("cd", GO), ("clear", WIPE), ("codesign", TRUST), ("cp", DUP), ("date", TIME), ("df", DISK), ("dmesg", LOG),
     ("echo", SAY), ("edquota", QUOTA), ("exec", RUN), ("find", SEEK), ("free", MEM), ("fsck", CHECK), ("fscrypt", VAULT), ("gunzip", UNPACK), ("gzip", PACK),
-    ("help", CALLS_), ("ip", NET), ("kill", END), ("login", UNLOCK), ("ls", LOOK), ("lsblk", DRIVES), ("lscpu", CPU), ("lsmod", DRIVERS), ("lspci", DEVICES),
+    ("help", CALLS_), ("ip", NET), ("kill", END), ("login", UNLOCK), ("loginctl", SESSIONS), ("ls", LOOK), ("lsblk", DRIVES), ("lscpu", CPU), ("lsmod", DRIVERS), ("lspci", DEVICES),
     ("lsusb", USB), ("mkdir", NEST), ("mount", VOLUMES), ("mv", MOVE), ("passwd", REPIN), ("poweroff", POWER), ("ps", TASKS), ("pwd", HERE), ("reboot", RESTART),
     ("rm", DROP), ("setfacl", ALLOW), ("sha256sum", SUM), ("stat", INFO), ("su", BECOME), ("tm", BACKUP), ("touch", NEW), ("umount", EJECT), ("uname", SYS), ("updatedb", INDEX), ("uptime", UP),
     ("urandom", RANDOM), ("useradd", ENROL), ("users", PEOPLE), ("whoami", ME), ("wmctrl", WINS), ("xattr", TAG), ("xdg-open", OPEN), ("xkill", SHUT), ("xlock", AWAY),

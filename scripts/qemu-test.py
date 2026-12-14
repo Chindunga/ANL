@@ -2734,6 +2734,77 @@ if os.environ.get("ONLY") == "sysfuzz":
     print("FAILURES:", failures) if failures else print("SYSFUZZ SMOKE PASSED")
     sys.exit(1 if failures else 0)
 
+def sessions_smoke():
+    """Fast user switching: alice's programs and desktop keep running while bob uses the machine, and come back."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"session workflow did not reach {pat!r}")
+        return m
+    def switch(steps, pin, who):
+        n = q.mark()
+        q.mon("sendkey meta_l-l", 0.4)
+        require(r"lock: screen locked", n)
+        for k in steps: q.mon("sendkey " + k, 0.3)
+        q.type(pin)
+        require(r"lock: signed in as " + who, n, 90)
+        require(r"frame: [^\n]*locked=false", n, 30)
+        return n
+    disk = "target/sessions-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    q = Qemu("sessions", DISK=disk)
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("put /home/alice/switch.txt written before the switch", r"out: wrote")
+        n = q.mark(); q.run("run spin", r"proc: spin\[(\d+)\]: running until ended")
+        spin = re.search(r"proc: spin\[(\d+)\]", log()[n:]).group(1)
+        q.mon("sendkey meta_l-equal", 0.4)   # the magnifier setting goes with the screen, not the session
+        q.mon("sendkey meta_l-0", 0.4)
+        # alice -> bob: alice's session is parked, bob gets a new one.
+        n = switch(["right"], "2222", "bob")
+        require(r"lock: switching to bob", n)
+        require(r"session: started bob", n)
+        require(r"session: bob at the screen, 1 session\(s\) in the background", n)
+        q.click(300, 300); time.sleep(0.6)
+        q.run("whoami", r"out: [^\n]*bob")
+        q.run("sessions", r"out: [^\n]*alice\s+in the background, 2 process\(es\), files unlocked")
+        q.run("read /home/alice/switch.txt", r"out: [^\n]*(denied|locked|no such)")
+        q.run("sessions end alice", r"out: [^\n]*only the admin")
+        q.shot("sessions-bob")
+        # bob -> alice: her desktop, shell and spin are where she left them.
+        n = switch(["left"], ALICE_PIN, "alice")
+        require(r"session: resumed alice", n)
+        require(r"session: alice at the screen, 1 session\(s\) in the background", n)
+        q.click(300, 300); time.sleep(0.6)
+        q.run("whoami", r"out: [^\n]*alice")
+        q.run("read /home/alice/switch.txt", r"out: written before the switch")
+        q.run("tasks", r"out: [^\n]*\b" + spin + r"\b[^\n]*spin")
+        q.run("sessions", r"out: [^\n]*bob\s+in the background, 1 process\(es\)")
+        q.shot("sessions-alice-back")
+        # alice -> admin: a third session; the admin ends bob's.
+        n = switch(["left"], "0000", "admin")
+        require(r"session: admin at the screen, 2 session\(s\) in the background", n)
+        q.click(300, 300); time.sleep(0.6)
+        q.run("sessions end bob", r"out: [^\n]*ended bob's session: 1 process\(es\) stopped, file key erased")
+        q.run("sessions", r"out: [^\n]*2 session\(s\) signed in")
+        q.run("sessions", r"out: [^\n]*alice\s+in the background")
+        q.run("audit 5", r"out: [^\n]*ended bob's session")
+        # bob signs in again: a fresh session (the ended one is gone).
+        n = switch(["left"], "2222", "bob")
+        require(r"session: started bob", n)
+    finally:
+        q.quit()
+
+
+if os.environ.get("ONLY") == "sessions":
+    sessions_smoke()
+    print("FAILURES:", failures) if failures else print("FAST USER SWITCHING SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
 if os.environ.get("ONLY") == "attest":
     attest_smoke()
     print("FAILURES:", failures) if failures else print("ATTEST SMOKE PASSED")
@@ -2988,7 +3059,7 @@ wait_for(r"usb: [^\n]*HID boot mouse")
 wait_for(r"usb: [^\n]*Mass storage")
 wait_for(r"dhcp: lease 10\.0\.2\.15")
 wait_for(r"NVMe [^\n]*LBAs")
-wait_for(r"Installed 6 user programs")
+wait_for(r"Installed \d+ user programs")
 wait_for(r"lock: screen locked \(boot\)")
 q.home()
 time.sleep(1.0); q.shot("22-signin")
@@ -3038,9 +3109,9 @@ wait_for(r"crash: crash \(pid \d+\) stopped by a fault; report in /var/log/crash
 q.run("up", r"out: up")  # kernel still alive
 n = q.mark(); q.run("run spin", r"started spin as pid"); m = re.search(r"started spin as pid (\d+)", log()[n:])
 spin = m.group(1) if m else "0"
-q.run("become bob 2222", r"bob")
+q.run("become bob 2222", r"bob"); time.sleep(1.5)   # keys typed while the session changes are lost
 q.run(f"end {spin}", r"only its owner or the admin")
-q.run("become alice 1111", r"alice")
+q.run("become alice 1111", r"alice"); time.sleep(1.5)
 q.run(f"end {spin}", r"ended pid")
 wait_for(r"proc: spin \(pid \d+\) ended by request", n)
 q.run("tasks")

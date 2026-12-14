@@ -157,6 +157,14 @@ static SAMPLE_TOOL: &[u8] = include_bytes!("../../target/signed/hello-tool.aap")
 static SAMPLE_SANDBOX: &[u8] = include_bytes!("../../target/signed/sandboxapp.aap");
 
 static SHELL_PID: AtomicU32 = AtomicU32::new(0);
+/// Sessions kept running in the background (fast user switching): (uid, user, shell pid), for `sessions`.
+static PARKED: spin::Mutex<Vec<(u32, String, u32)>> = spin::Mutex::new(Vec::new());
+/// Background sessions the admin asked to end; the desktop loop drops their desktops.
+static END_SESSIONS: spin::Mutex<Vec<u32>> = spin::Mutex::new(Vec::new());
+/// Most sessions signed in at once, the one at the screen included.
+const MAX_SESSIONS: usize = 4;
+/// Heap that must be free to keep a session in the background (a new desktop takes up to 15 MiB of it).
+const SESSION_HEAP_RESERVE: usize = 40 << 20;
 static SHELL_RESTARTS: AtomicU32 = AtomicU32::new(0);
 static SHELL_GAVE_UP: AtomicBool = AtomicBool::new(false);
 static APP_DENIALS: AtomicU32 = AtomicU32::new(0);
@@ -443,6 +451,17 @@ impl Host for Kernel {
         self.reboot_now();
     }
     fn trace(&mut self, line: &str) { if TEST_SERIAL { serial::write_line(line); } }
+    fn sessions(&self) -> Vec<(u32, String, usize)> {
+        PARKED.lock().iter().map(|(uid, name, _)| (*uid, name.clone(), proc::of_uid(*uid).len())).collect()
+    }
+    fn end_session(&mut self, uid: u32) -> Result<usize, String> {
+        if !PARKED.lock().iter().any(|p| p.0 == uid) { return Err(String::from("that person has no session in the background")); }
+        let n = proc::end_uid(uid);
+        PARKED.lock().retain(|p| p.0 != uid);
+        END_SESSIONS.lock().push(uid);
+        serial::write_line(&format!("session: ended uid {} ({} process(es))", uid, n));
+        Ok(n)
+    }
     fn usb4(&mut self, caller: &Cred, args: &[&str]) -> Vec<String> { self.hw.usb4(caller, args) }
     fn hardware(&mut self, call: u8, args: &[&str]) -> Vec<String> {
         match call {
@@ -566,7 +585,11 @@ struct Console { s: Sess, queue: VecDeque<String>, shell: u32, fresh_cwd: bool, 
     /// File locks (a waiting lock is a call not answered yet) and change watches.
     locks: fslock::Locks<proc::CallReq>, watches: fslock::Watches,
     /// Requests for admin rights waiting for the person at the screen, and processes refused once.
-    elev: VecDeque<Elevation>, elev_refused: Vec<u32>, account_ids: Vec<u32> }
+    elev: VecDeque<Elevation>, elev_refused: Vec<u32>, account_ids: Vec<u32>,
+    /// Shells of sessions running in the background, with the lines typed for them: (uid, pid, queue).
+    parked_shells: Vec<(u32, u32, VecDeque<String>)>,
+    /// Set by a sign-in that parked the previous person's session (their uid): the desktop loop swaps desktops.
+    switch: Option<u32> }
 
 struct Pending { req: proc::CallReq, perm: apppkg::Perms, app: String, at: u64 }
 struct Elevation { req: proc::CallReq, program: String, user: String, reason: String, at: u64, tries: u8 }
@@ -622,11 +645,16 @@ impl Provider for Console {
     fn pkg_remove(&mut self, name: &str) -> Result<String, String> { self.s.remove_app(name) }
     fn package_at(&mut self, path: &str) -> Result<aurora_gfx::provider::PkgRow, String> { self.s.package_info(path) }
     fn pending_prompt(&mut self) -> Option<aurora_gfx::provider::PromptReq> {
+        // Only the person at the screen answers for their own programs; others wait for their person to return.
+        let me = self.s.me.uid;
+        let i = self.pending.iter().position(|p| p.req.uid == me)?;
+        if i != 0 { let p = self.pending.remove(i).unwrap(); self.pending.push_front(p); }
         let p = self.pending.front()?;
         Some(aurora_gfx::provider::PromptReq { app: p.app.clone(), perm: p.perm.0, what: String::from(p.perm.describe()) })
     }
     fn answer_prompt(&mut self, a: aurora_gfx::provider::Answer) {
         use aurora_gfx::provider::Answer;
+        if self.pending.front().is_none_or(|p| p.req.uid != self.s.me.uid) { return; }
         let Some(p) = self.pending.pop_front() else { return };
         let pid = p.req.pid;
         match a {
@@ -637,10 +665,14 @@ impl Provider for Console {
         self.replay_pending(p.req);
     }
     fn pending_elevation(&mut self) -> Option<aurora_gfx::provider::ElevateReq> {
+        let me = self.s.me.uid;
+        let i = self.elev.iter().position(|e| e.req.uid == me)?;
+        if i != 0 { let e = self.elev.remove(i).unwrap(); self.elev.push_front(e); }
         let e = self.elev.front()?;
         Some(aurora_gfx::provider::ElevateReq { program: e.program.clone(), pid: e.req.pid, user: e.user.clone(), reason: e.reason.clone() })
     }
     fn answer_elevation(&mut self, pin: Option<&str>) -> Result<(), String> {
+        if self.elev.front().is_none_or(|e| e.req.uid != self.s.me.uid) { return Ok(()); }
         let Some(e) = self.elev.front_mut() else { return Ok(()) };
         let (pid, program) = (e.req.pid, e.program.clone());
         let Some(pin) = pin else {
@@ -705,8 +737,39 @@ impl Provider for Console {
     }
     fn sign_in(&mut self, user: &str, pin: &str) -> Result<(), String> {
         let before = self.s.me.uid;
-        Provider::sign_in(&mut self.s, user, pin)?;
+        let real = before != 65534;
+        // The keys of background sessions and of the person signed in so far survive the sign-in.
+        self.s.keep_keys = self.parked_shells.iter().map(|p| p.0).chain(real.then_some(before)).collect();
+        let r = Provider::sign_in(&mut self.s, user, pin);
+        self.s.keep_keys = self.parked_shells.iter().map(|p| p.0).collect();
+        r?;
         let (uid, name) = (self.s.me.uid, self.s.me.name.clone());
+        // Fast user switching: the previous person's shell and programs keep running, their desktop is kept.
+        // A desktop takes 10 to 15 MiB of kernel heap: keep a session only with room to spare.
+        let (used, total) = heap::stats();
+        let room = total.saturating_sub(used) >= SESSION_HEAP_RESERVE;
+        if uid != before && real && !room { serial::write_line(&format!("session: {} KiB of heap free; the previous session is not kept", total.saturating_sub(used) / 1024)); }
+        if uid != before && real && room && self.shell != u32::MAX && proc::alive(self.shell) && self.parked_shells.len() + 1 < MAX_SESSIONS {
+            let q = core::mem::take(&mut self.queue);
+            self.parked_shells.push((before, self.shell, q));
+            self.shell = u32::MAX;
+            if let Some(i) = self.parked_shells.iter().position(|p| p.0 == uid) {
+                let (_, pid, q) = self.parked_shells.remove(i);
+                if proc::alive(pid) { self.shell = pid; self.queue = q; SHELL_PID.store(pid, Ordering::Relaxed); }
+            }
+            if self.shell == u32::MAX {
+                self.shell_restarts = apppkg::Restarts::new(SHELL_RESTART_LIMIT, SHELL_RESTART_WINDOW_MS);
+                SHELL_GAVE_UP.store(false, Ordering::Relaxed);
+                start_shell(self);
+                self.fresh_cwd = true;
+            }
+            self.s.keep_keys = self.parked_shells.iter().map(|p| p.0).collect();
+            *PARKED.lock() = self.parked_shells.iter().map(|(u, pid, _)| (*u, self.s.accounts.iter().find(|a| a.uid == *u).map(|a| a.name.clone()).unwrap_or_default(), *pid)).collect();
+            self.switch = Some(before);
+            return Ok(());
+        }
+        // No switch: the previous person's key goes (it was only kept for the sign-in).
+        if uid != before && real && !self.s.keep_keys.contains(&before) { self.s.fs.lock(before); }
         if uid != before { self.queue.clear(); self.drop_prompts(); }
         if self.shell != u32::MAX { proc::set_user(self.shell, uid, &name); }
         else { self.shell_restarts = apppkg::Restarts::new(SHELL_RESTART_LIMIT, SHELL_RESTART_WINDOW_MS); SHELL_GAVE_UP.store(false, Ordering::Relaxed); start_shell(self); }
@@ -714,6 +777,7 @@ impl Provider for Console {
         if uid != before { self.fresh_cwd = true; }
         Ok(())
     }
+    fn switching(&self) -> bool { self.switch.is_some() }
     fn power(&mut self, a: aurora_gfx::provider::Power) -> Result<(), String> { Provider::power(&mut self.s, a) }
     fn media_open(&mut self, path: &str) -> Result<aurora_gfx::provider::MediaInfo, String> {
         if let Some(mut old) = self.player.take() { old.stop(self.s.host.hw.hda.as_mut()); }
@@ -940,7 +1004,7 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
     let Some(acc) = con.s.accounts.iter().find(|a| a.uid == req.uid).cloned() else {
         proc::answer_call(&req, b"\0\x03call: unknown account"); return Vec::new();
     };
-    let is_shell = req.pid == con.shell && req.token == 0;
+    let is_shell = (req.pid == con.shell || con.parked_shells.iter().any(|p| p.1 == req.pid)) && req.token == 0;
     if id == sysabi::CALL_ELEVATE {
         if req.token != 0 { proc::answer_call(&req, b"\0\x03call: elevation cannot be asked asynchronously"); return Vec::new(); }
         let reason = String::from(args.first().copied().unwrap_or(""));
@@ -2165,7 +2229,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         shell_restarts: apppkg::Restarts::new(SHELL_RESTART_LIMIT, SHELL_RESTART_WINDOW_MS),
         pending: VecDeque::new(), once: Vec::new(), refused: Vec::new(),
         locks: fslock::Locks::default(), watches: fslock::Watches::default(),
-        elev: VecDeque::new(), elev_refused: Vec::new(), account_ids: Vec::new() };
+        elev: VecDeque::new(), elev_refused: Vec::new(), account_ids: Vec::new(), parked_shells: Vec::new(), switch: None };
     if cfg!(feature = "test-accounts") {
         match start_shell(&mut session) {
             Some(pid) => klog!("[ ok ] Aura Shell ready in user mode (/bin/aush pid {}, ring 3), session {}  -  type `calls` in Terminal", pid, user),
@@ -2202,6 +2266,8 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     for sl in &slots { klog!("[ ok ] hotplug: PCIe slot {} (bus {:02x}) watched for drives{}", sl.name(), sl.sec, if sl.present() { ", occupied at boot" } else { "" }); }
     let mut hotplug_at = 0u64;
     let mut backup_at = 0u64;
+    // Desktops of sessions running in the background (fast user switching), by uid.
+    let mut parked: Vec<(u32, Desktop)> = Vec::new();
     loop {
         telemetry::halt();
         let mut redraw = if core::mem::take(&mut media_full) { Redraw::Full } else { Redraw::None };
@@ -2527,13 +2593,48 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                 if TEST_SERIAL { serial::write_line(&format!("{}: {}", if *pid == session.shell { "out" } else { "proc" }, c)); }
             }
             let c = session.s.cred();
-            let lines: Vec<String> = out.into_iter()
-                .filter(|(pid, uid, _)| !session.s.host.drivers.is_driver(*pid) && *uid != proc::SERVICE_UID && (c.admin || c.uid == *uid))
-                .map(|(_, _, l)| l).collect();
+            // A background session's programs write to their own person's desktop, which shows it on return.
+            let mut lines: Vec<String> = Vec::new();
+            for (pid, uid, l) in out {
+                if session.s.host.drivers.is_driver(pid) || uid == proc::SERVICE_UID { continue; }
+                if let Some((_, d)) = parked.iter_mut().find(|(u, _)| *u == uid) { let _ = d.print(&[l]); continue; }
+                if c.admin || c.uid == uid { lines.push(l); }
+            }
             let r = desktop.print(&lines);
             bump(r, &mut redraw);
         }
         flush_service_log(&mut session.s);
+        // Fast user switching: a sign-in parked the previous person's desktop; show the new person's.
+        if let Some(from) = session.switch.take() {
+            for l in desktop.trace.drain(..) { if TEST_SERIAL { serial::write_line(&l); } }
+            let to = session.s.me.uid;
+            let now_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
+            // Sound and pictures belong to the screen: the previous person's playback stops.
+            if let Some(mut pb) = session.player.take() { pb.stop(session.s.host.hw.hda.as_mut()); serial::write_line(&format!("player: closed {} (session switch)", pb.path)); }
+            let (mut next, fresh) = match parked.iter().position(|(u, _)| *u == to) {
+                Some(i) => (parked.remove(i).1, false),
+                None => {
+                    let clock = rtc::read().with_offset(TZ_OFFSET_MIN).bar();
+                    (Desktop::new(fb.w, fb.h, Fonts::new(FONT_REGULAR, FONT_SEMIBOLD, FONT_MONO), &mut session, Vec::new(), clock), true)
+                }
+            };
+            next.cursor = desktop.cursor;
+            next.zoom = desktop.zoom;
+            let mut old = core::mem::replace(&mut desktop, next);
+            old.close(aurora_gfx::App::Player);
+            parked.push((from, old));
+            desktop.resume(&mut session, now_ms, fresh);
+            serial::write_line(&format!("session: {} at the screen, {} session(s) in the background ({} KiB heap in use)",
+                session.s.me.name, parked.len(), heap::stats().0 / 1024));
+            redraw = Redraw::Full;
+        }
+        // Background sessions the admin ended.
+        let ended: Vec<u32> = core::mem::take(&mut *END_SESSIONS.lock());
+        for uid in ended {
+            parked.retain(|(u, _)| *u != uid);
+            session.parked_shells.retain(|p| p.0 != uid);
+            session.s.keep_keys.retain(|u| *u != uid);
+        }
         for l in desktop.trace.drain(..) { if TEST_SERIAL { serial::write_line(&l); } }
         // The magnifier follows the pointer: while it is on, a pointer move redraws the whole (enlarged) screen.
         if video::set_view(desktop.zoom, desktop.cursor.0, desktop.cursor.1) {

@@ -587,6 +587,18 @@ impl Desktop {
         }
     }
 
+    /// Shows this desktop again for its own person after they signed in on another desktop's lock screen.
+    pub fn resume(&mut self, p: &mut dyn Provider, now_ms: u64, fresh: bool) {
+        self.locked = None;
+        self.shelf_focus = None;
+        self.trace.push(format!("lock: signed in as {}", p.user_name()));
+        self.trace.push(format!("session: {} {}", if fresh { "started" } else { "resumed" }, p.user_name()));
+        self.user_changed(p);
+        self.notify(&format!("Welcome back, {}", p.user_name()), if fresh { "Signed in  ·  your private files are unlocked" } else { "Your session kept running while you were away" }, false);
+        self.last_input = now_ms;
+        self.now = now_ms;
+    }
+
     fn user_changed(&mut self, p: &mut dyn Provider) {
         self.shelf_focus = None;
         self.keyboard_window = false;
@@ -715,6 +727,13 @@ impl Desktop {
             let name = l.people.get(l.sel).map(|x| x.name.clone()).unwrap_or_default();
             l.pending = false;
             match p.sign_in(&name, &pin) {
+                Ok(()) if p.switching() => {
+                    // Another person's session: this desktop stays as it was, locked, and the host shows theirs.
+                    let l = self.locked.as_mut().unwrap();
+                    l.msg.clear();
+                    l.err = false;
+                    self.trace.push(format!("lock: switching to {}", name));
+                }
                 Ok(()) => {
                     self.locked = None;
                     self.trace.push(format!("lock: signed in as {}", name));
