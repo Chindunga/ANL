@@ -73,9 +73,23 @@ fn start_image_as(name: &str, image: &[u8], uid: u32, user: &str, held: bool) ->
             serial::write_line(&format!("[deny] exec {}: {}", name, e));
             format!("{}: {}; refused", name, e)
         })?;
-        let pid = start(&pkg.manifest.name, pkg.elf)?;
+        let sb = pkg.manifest.sandbox;
+        // A sandboxed app is held until its limits are in place, so its first instruction already runs inside them.
+        let pid = if sb != apppkg::Sandbox::None && !held { proc::spawn_held(&pkg.manifest.name, pkg.elf, uid, user)? } else { start(&pkg.manifest.name, pkg.elf)? };
         proc::set_declared(pid, pkg.manifest.perms.0);
-        serial::write_line(&format!("proc: spawned app {} {} pid {} uid {} declares {}", pkg.manifest.name, pkg.manifest.version_text(), pid, uid, pkg.manifest.perms.list()));
+        if sb != apppkg::Sandbox::None {
+            use proc::sysabi as a;
+            let allow = match sb {
+                apppkg::Sandbox::Compute => a::PROFILE_COMPUTE,
+                apppkg::Sandbox::Filter => a::PROFILE_FILTER,
+                apppkg::Sandbox::Server => a::PROFILE_SERVER,
+                _ => a::ALLOW_ALL & !(a::ALLOW_DRIVER | a::ALLOW_SERVICE | a::ALLOW_SIGNAL),
+            };
+            let home = if uid == 0 { String::from("/root") } else { format!("/home/{}", user) };
+            proc::sandbox(pid, allow, sb.veil(&home, &pkg.manifest.name, pkg.manifest.perms));
+            if !held { proc::release(pid); }
+        }
+        serial::write_line(&format!("proc: spawned app {} {} pid {} uid {} declares {} sandbox {}", pkg.manifest.name, pkg.manifest.version_text(), pid, uid, pkg.manifest.perms.list(), sb.name()));
         return Ok(pid);
     }
     if name == "initd" {
@@ -104,6 +118,7 @@ fn verified<'a>(name: &str, image: &'a [u8]) -> Result<&'a [u8], String> {
 /// or the Software app installs them as bundles.
 static SAMPLE_APP: &[u8] = include_bytes!("../../target/signed/appdemo.aap");
 static SAMPLE_TOOL: &[u8] = include_bytes!("../../target/signed/hello-tool.aap");
+static SAMPLE_SANDBOX: &[u8] = include_bytes!("../../target/signed/sandboxapp.aap");
 
 static SHELL_PID: AtomicU32 = AtomicU32::new(0);
 static SHELL_RESTARTS: AtomicU32 = AtomicU32::new(0);
@@ -140,7 +155,7 @@ macro_rules! svclog {
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 55] = [
+static PROGRAMS: [(&str, &[u8]); 57] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -173,6 +188,8 @@ static PROGRAMS: [(&str, &[u8]); 55] = [
     ("sockkid", include_bytes!("../../target/signed/sockkid")),
     ("filtertest", include_bytes!("../../target/signed/filtertest")),
     ("filterkid", include_bytes!("../../target/signed/filterkid")),
+    ("veiltest", include_bytes!("../../target/signed/veiltest")),
+    ("veilkid", include_bytes!("../../target/signed/veilkid")),
     ("timetest", include_bytes!("../../target/signed/timetest")),
     ("timekid", include_bytes!("../../target/signed/timekid")),
     ("randtest", include_bytes!("../../target/signed/randtest")),
@@ -729,7 +746,22 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
     if is_shell && con.fresh_cwd { con.fresh_cwd = false; con.s.cwd = con.s.me.home.clone(); }
     else if !cwd.is_empty() { con.s.cwd = cwd; }
     let mut deny = None;
-    if !is_shell {
+    // Path limits (unveil, or an app's sandbox) come first: what lies outside them is not offered for a prompt.
+    if deny.is_none() {
+        if let Some(v) = proc::veil_of(req.pid) {
+            let resolve = |p: &str| con.s.abs(p);
+            let ok = match id {
+                sysabi::CALL_UNWATCH => true,
+                sysabi::CALL_FLOCK | sysabi::CALL_WATCH => v.allows(&resolve(args.first().copied().unwrap_or(".")), apppkg::VEIL_READ),
+                _ => v.allows_call(id, &args, &resolve),
+            };
+            if !ok {
+                serial::write_line(&format!("[deny] pid {}: call {:#04x} reaches a path outside its limits", req.pid, id));
+                deny = Some(String::from("that path is outside this program's limits"));
+            }
+        }
+    }
+    if !is_shell && deny.is_none() {
         let (app, declared) = proc::app_of(req.pid).unwrap_or_default();
         let (mut effective, blocked) = con.s.app_access(req.uid, &app, declared);
         for (p, m) in con.once.iter() { if *p == req.pid { effective = effective.or(apppkg::Perms(*m)); } }
@@ -1784,7 +1816,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     let mut installed = 0;
     {
         let _ = aush::seed::ensure_layout(&mut fs);
-        for (n, img) in [("appdemo", SAMPLE_APP), ("hello-tool", SAMPLE_TOOL)] {
+        for (n, img) in [("appdemo", SAMPLE_APP), ("hello-tool", SAMPLE_TOOL), ("sandboxapp", SAMPLE_SANDBOX)] {
             let path = format!("/System/Library/Packages/{}.aap", n);
             if fs.stat(&Cred::KERNEL, &path).is_ok() { let _ = fs.write_file(&Cred::KERNEL, &path, img, false); }
             else { let _ = fs.provision_file(&path, 0, aurafs::Sphere::System, aurafs::NodeKind::File, img); }
@@ -2101,6 +2133,10 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             use proc::{sysabi::Errno, FileOp};
             let Some(acc) = session.s.accounts.iter().find(|a| a.uid == uid).cloned() else { return Err(Errno::Acces) };
             if !path.starts_with('/') || path.contains("..") { return Err(Errno::Inval); }
+            if let Some(v) = proc::veil_of(pid) {
+                let mode = if matches!(op, FileOp::Write(_) | FileOp::MapWrite) { apppkg::VEIL_READ | apppkg::VEIL_WRITE } else { apppkg::VEIL_READ };
+                if !v.allows(&aurafs::normalize("/", path), mode) { serial::write_line(&format!("[deny] pid {}: {} is outside its limits", pid, path)); return Err(Errno::Acces); }
+            }
             let (app, declared) = proc::app_of(pid).unwrap_or_default();
             let (effective, blocked) = session.s.app_access(uid, &app, declared);
             let caller = apppkg::Caller { app: &app, home: &acc.home, declared: apppkg::Perms(declared), effective, blocked };

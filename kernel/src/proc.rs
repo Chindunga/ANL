@@ -107,6 +107,8 @@ struct Task {
     cwait: [u32; sysabi::WAIT_MAX], cmail: bool, cuntil: u64, hclosed: bool,
     /// System-call filter (ABI 1.7): the groups of calls still allowed, and whether a refused call ends the process.
     allow: u32, strict: bool,
+    /// Path limits (ABI 1.8), shared by the process's threads; None until the process names its first path.
+    veil: Option<alloc::sync::Arc<apppkg::Veil>>,
     /// When the pending `call` was made (ticks), for the IO scheduler.
     call_at: u64,
 }
@@ -177,7 +179,7 @@ fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
         heap: 0, mbox: [[0; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [0; sysabi::MSG_DEPTH], mhead: 0, mcount: 0,
         notify_exit: false, exit_told: false,
         sig_pending: 0, sig_handlers: [0; 32], sig_tramp: 0, in_handler: false, pgid: pid, sid: pid,
-        cwait: [0; sysabi::WAIT_MAX], cmail: false, cuntil: 0, hclosed: false, allow: sysabi::ALLOW_ALL, strict: false, call_at: 0 }
+        cwait: [0; sysabi::WAIT_MAX], cmail: false, cuntil: 0, hclosed: false, allow: sysabi::ALLOW_ALL, strict: false, veil: None, call_at: 0 }
 }
 
 /// Registers the running kernel as task 0 (pid 0), pinned to CPU 0.
@@ -673,6 +675,32 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             f.rax = allow as u64;
             rsp
         }
+        sysabi::SYS_UNVEIL => {
+            let t = s.tasks[cur].as_ref().unwrap();
+            let g = t.group;
+            let mut v = t.veil.as_deref().cloned().unwrap_or_default();
+            let r = if f.rdi == 0 && f.rsi == 0 && f.rdx == 0 { if v.locked { Err(Errno::Perm) } else { v.locked = true; Ok(()) } }
+            else if f.rsi == 0 || f.rsi > apppkg::VEIL_PATH_MAX as u64 || f.rdx > u8::MAX as u64 { Err(Errno::Inval) }
+            else {
+                let Some(sp) = t.sp() else { f.rax = Errno::Fault.ret(); return rsp; };
+                if !sp.user_buffer(f.rdi, f.rsi, false) { f.rax = Errno::Fault.ret(); return rsp; }
+                let Some(b) = user_copy(sp, f.rdi, f.rsi) else { f.rax = Errno::Fault.ret(); return rsp; };
+                match core::str::from_utf8(&b) {
+                    Err(_) => Err(Errno::Inval),
+                    Ok(path) => v.add(path, f.rdx as u8).map_err(|e| match e {
+                        apppkg::VeilError::Locked => Errno::Perm, apppkg::VeilError::Full => Errno::TooBig, _ => Errno::Inval }),
+                }
+            };
+            f.rax = match r {
+                Ok(()) => {
+                    let v = Some(alloc::sync::Arc::new(v));
+                    for x in s.tasks.iter_mut().flatten() { if x.group == g { x.veil = v.clone(); } }
+                    0
+                }
+                Err(e) => e.ret(),
+            };
+            rsp
+        }
         SYS_SAY => {
             let (ptr, len) = (f.rdi, f.rsi.min(4096));
             let t = s.tasks[cur].as_mut().unwrap();
@@ -783,6 +811,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                 sysabi::ID_TICKS => t.ticks,
                 sysabi::ID_NICE => (t.nice as i64 + 20) as u64,
                 sysabi::ID_ALLOW => t.allow as u64 | (t.strict as u64) << 63,
+                sysabi::ID_VEIL => t.veil.as_ref().map_or(0, |v| v.entries.len() as u64 | 1 << 62 | (v.locked as u64) << 63),
                 sysabi::ID_TIME_PAGE => t.sp().map_or(0, |sp| sp.time_page),
                 _ => Errno::Inval.ret(),
             };
@@ -1959,8 +1988,8 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> R
                             let mut s = SCHED.lock();
                             // A child joins its parent's process group and session,
                             // and keeps its system-call filter, so a restricted process cannot escape it by starting another.
-                            let (pg, sd, al, st) = s.tasks.iter().flatten().find(|p| p.pid == j.pid).map_or((pid, pid, sysabi::ALLOW_ALL, false), |p| (p.pgid, p.sid, p.allow, p.strict));
-                            if let Some(c) = find(&mut s, pid) { c.parent = j.pid; c.prio = j.prio; c.nice = j.nice; c.pgid = pg; c.sid = sd; c.allow = al; c.strict = st; }
+                            let (pg, sd, al, st, vl) = s.tasks.iter().flatten().find(|p| p.pid == j.pid).map_or((pid, pid, sysabi::ALLOW_ALL, false, None), |p| (p.pgid, p.sid, p.allow, p.strict, p.veil.clone()));
+                            if let Some(c) = find(&mut s, pid) { c.parent = j.pid; c.prio = j.prio; c.nice = j.nice; c.pgid = pg; c.sid = sd; c.allow = al & c.allow; c.strict = st || c.strict; if vl.is_some() { c.veil = vl; } }
                         });
                         // SPAWN_HANDLE: the child's handle 0, given before its first instruction.
                         if j.req.2 & sysabi::SPAWN_HANDLE != 0 { let _ = crate::chan::give(j.group, j.req.3 as u32, pid); }
@@ -2091,7 +2120,7 @@ fn make_thread(name: &[u8; 16], uid: u32, user: &str, req: (u64, u64, u64, u64),
         t.rsp = fp; t.cr3 = cr3; t.kstack_top = top; t.kstack = Some(kstack);
         t.group = group; t.share = share; t.prio = prio;
         // The filter is the process's: set before the thread can run.
-        if let Some(l) = s.tasks.iter().flatten().find(|l| l.pid == group) { t.allow = l.allow; t.strict = l.strict; }
+        if let Some(l) = s.tasks.iter().flatten().find(|l| l.pid == group) { t.allow = l.allow; t.strict = l.strict; t.veil = l.veil.clone(); }
         s.tasks[slot] = Some(t); woke();
         Ok(pid)
     })
@@ -2344,6 +2373,21 @@ pub fn set_user(pid: u32, uid: u32, user: &str) {
             t.user = fixed(user);
         }
     })
+}
+
+/// Puts a sandbox on a process before it runs (start it held): the filter keeps only `allow`, and the path
+/// limits replace any it has.
+pub fn sandbox(pid: u32, allow: u32, veil: Option<apppkg::Veil>) {
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        let v = veil.map(alloc::sync::Arc::new);
+        for t in s.tasks.iter_mut().flatten() { if t.pid == pid || t.group == pid { t.allow &= allow; if v.is_some() { t.veil = v.clone(); } } }
+    })
+}
+
+/// The path limits of `pid`, if it has any.
+pub fn veil_of(pid: u32) -> Option<alloc::sync::Arc<apppkg::Veil>> {
+    without_interrupts(|| { let mut s = SCHED.lock(); find(&mut s, pid).and_then(|t| t.veil.clone()) })
 }
 
 /// Records the permissions an app package declared; call right after `spawn`.

@@ -252,10 +252,48 @@ The check runs first in the system-call path, before any other work. The table i
 
 Limits:
 - It filters by call and by the two flags that reach files. It does not filter other arguments, as a seccomp program could.
-- Paths are not limited the way `unveil` limits them.
-- App manifests do not set a profile yet.
+- Paths are limited separately, by `unveil` (next section).
+- App manifests choose a profile with `sandbox=` (see [App packages](APP-PACKAGES.md#sandbox)).
 
 Program `filtertest` (with `filterkid`) covers giving up groups, refused calls and flags, no way back, a thread that was already running, inheritance by a child, and kill mode (QEMU `process` test).
+
+### Path limits
+
+`unveil(path, len, mode)` (0xab, ABI 1.8) limits the files a process can reach, in the manner of OpenBSD's `unveil`.
+
+- **The first path** a process names shrinks its file system to the paths it named. Before that, nothing changes.
+- **Modes:** `UNVEIL_READ`, `UNVEIL_WRITE`, both, or 0 to hide a part of a folder that was opened.
+- **Matching:** a path covers everything below it, and the longest path that covers a file decides.
+- **Size:** up to 16 paths, absolute and plain (no `.` or `..`), of up to 255 bytes. Naming a path again changes its mode.
+- **Locking:** `unveil(0, 0, 0)` locks the paths. After that, adding or changing one returns `Perm`.
+- **Who it covers:** every thread of the process. Children started with `spawn` get their parent's paths before their first instruction. A child's later changes do not reach its parent.
+- **Reading it back:** `getid` selector 11 (`ID_VEIL`) returns 0 with no limits. Otherwise it returns the number of paths with bit 62 set, plus bit 63 once they are locked.
+
+Where the kernel checks them:
+
+| Request | What it needs |
+|---|---|
+| a system-service request that names files | its paths, with the mode the call needs |
+| `look` or `go` with no path | the current folder |
+| `dup` and `unpack` | read on the source, write on the target |
+| `move` | write on both |
+| search, `volumes`, `disk` and `sync` | the root, since they reach the whole file system |
+| `run` and `open` | the root with read and write, since the program they start would not carry the limits |
+| locks and watches | read on the file |
+| `mmap` with `MAP_FILE` | read, or write for a writable shared mapping |
+| `msync` | write |
+| `spawn` with `SPAWN_PATH` | read on the program file |
+
+A refused mapping, spawn, lock or watch returns `Acces`. A refused service request answers with an error line saying the path is outside the program's limits. Either way the kernel log has a `[deny] pid N: …` line. The check runs before the app permission checks, so nothing outside the limits is offered in a permission prompt.
+
+App packages can have these limits put on them by their manifest (`sandbox=app`, see [App packages](APP-PACKAGES.md#sandbox)).
+
+Limits:
+- Paths are compared as text, after the shell's own normalisation of `.`, `..` and `~`.
+- Calls that reach no file (time, memory, messages) are not affected. The system-call filter covers those.
+- Network sockets are not covered: there is no network socket call yet.
+
+Programs `veiltest` and `veilkid` cover the checks in the table, a child inheriting the limits, and locking. The `sandboxapp` package shows that the app sandbox is in place at the first instruction (QEMU `sandbox` test).
 
 ### Versioning and the clock page
 

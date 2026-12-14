@@ -137,6 +137,97 @@ pub enum Kind { App, Tool }
 pub struct Manifest {
     pub name: String, pub version: (u16, u16, u16), pub abi: u8, pub perms: Perms,
     pub kind: Kind, pub title: String, pub summary: String, pub requires: Vec<String>,
+    /// `sandbox = ...`: limits the kernel puts on the program before its first instruction.
+    pub sandbox: Sandbox,
+}
+
+/// A manifest's sandbox. `None` keeps the permission checks alone. `App` keeps every call group a desktop app
+/// uses (no drivers, service reports or signals to other processes) and limits file paths to the app's own
+/// data folders, plus the home folder and `/public` as its declared file permissions say. The others are the
+/// kernel's `restrict` profiles and reach no files at all.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Sandbox { #[default] None, App, Compute, Filter, Server }
+
+impl Sandbox {
+    pub fn parse(v: &str) -> Option<Sandbox> {
+        Some(match v { "none" => Sandbox::None, "app" => Sandbox::App, "compute" => Sandbox::Compute, "filter" => Sandbox::Filter, "server" => Sandbox::Server, _ => return None })
+    }
+    pub fn name(self) -> &'static str {
+        match self { Sandbox::None => "none", Sandbox::App => "app", Sandbox::Compute => "compute", Sandbox::Filter => "filter", Sandbox::Server => "server" }
+    }
+    /// The paths an `App` sandbox opens for a user's app, locked; None for the other kinds.
+    pub fn veil(self, home: &str, app: &str, declared: Perms) -> Option<Veil> {
+        let mut v = Veil::default();
+        if self != Sandbox::App { return if self == Sandbox::None { None } else { v.locked = true; Some(v) }; }
+        let files = if declared.contains(Perms::FILES_WRITE) || declared.contains(Perms::FILES_SHARE) { VEIL_READ | VEIL_WRITE }
+            else if declared.contains(Perms::FILES_READ) { VEIL_READ } else { 0 };
+        if files != 0 {
+            let _ = v.add(home, files);
+            let _ = v.add("/public", files);
+            // The rest of the Library stays closed, as the permission checks already have it.
+            let _ = v.add(&alloc::format!("{}/Library", home), 0);
+        }
+        let _ = v.add(&support_dir(home, app), VEIL_READ | VEIL_WRITE);
+        let _ = v.add(&prefs_dir(home, app), VEIL_READ | VEIL_WRITE);
+        v.locked = true;
+        Some(v)
+    }
+}
+
+// ------------------------------------------------------------------ path limits (unveil)
+
+pub const VEIL_READ: u8 = 1;
+pub const VEIL_WRITE: u8 = 2;
+/// Most paths one process may name.
+pub const VEIL_MAX: usize = 16;
+pub const VEIL_PATH_MAX: usize = 255;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VeilError { Locked, BadPath, BadMode, Full }
+
+/// A process's path limits, in the manner of OpenBSD's `unveil`. Once a process names its first path, the file
+/// system shrinks to the paths it named. A path covers everything below it, and the longest path that covers a
+/// file decides; mode 0 hides a part of a folder that was opened. Once locked, nothing can be added or changed.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct Veil { pub entries: Vec<(String, u8)>, pub locked: bool }
+
+impl Veil {
+    pub fn add(&mut self, path: &str, mode: u8) -> Result<(), VeilError> {
+        if self.locked { return Err(VeilError::Locked); }
+        if mode & !(VEIL_READ | VEIL_WRITE) != 0 { return Err(VeilError::BadMode); }
+        let p = if path.len() > 1 { path.trim_end_matches('/') } else { path };
+        let plain = p.starts_with('/') && p.len() <= VEIL_PATH_MAX && !p.contains("//") && !p.split('/').any(|c| c == "." || c == "..") && !p.chars().any(|c| c.is_control());
+        if !plain { return Err(VeilError::BadPath); }
+        if let Some(e) = self.entries.iter_mut().find(|e| e.0 == p) { e.1 = mode; return Ok(()); }
+        if self.entries.len() >= VEIL_MAX { return Err(VeilError::Full); }
+        self.entries.push((p.to_string(), mode));
+        Ok(())
+    }
+    /// Whether `path` (absolute and normalised) may be used with every bit of `mode`.
+    pub fn allows(&self, path: &str, mode: u8) -> bool {
+        let best = self.entries.iter().filter(|e| e.0 == "/" || within(path, &e.0)).max_by_key(|e| e.0.len());
+        best.is_some_and(|e| e.1 & mode == mode)
+    }
+    /// Whether shell call `id` with `args` stays inside the limits. `resolve` makes a path absolute; a path
+    /// argument left out stands for the current folder. Calls that reach no file are not affected; calls that
+    /// reach the whole file system (search, the list of volumes, sync) need the root.
+    pub fn allows_call(&self, id: u8, args: &[&str], resolve: &dyn Fn(&str) -> String) -> bool {
+        // `run` and `open` start programs that would not carry these limits: they need the whole file system.
+        if id == 0x60 || id == 0x50 { return self.allows("/", VEIL_READ | VEIL_WRITE); }
+        let mode = match need(id) {
+            Need::Perm(p) if p == Perms::FILES_READ || p == Perms::SEARCH => VEIL_READ,
+            Need::Perm(p) if p == Perms::FILES_WRITE || p == Perms::FILES_SHARE => VEIL_READ | VEIL_WRITE,
+            _ => return true,
+        };
+        let n = file_args(id);
+        if n == 0 { return self.allows("/", mode); }
+        (0..n).all(|k| {
+            let p = resolve(args.get(k).copied().unwrap_or("."));
+            // A copy and an unpacked archive only read their source.
+            let m = if k == 0 && (id == 0x1A || id == 0x81) { VEIL_READ } else { mode };
+            self.allows(&p, m)
+        })
+    }
 }
 
 impl Manifest {
@@ -160,6 +251,7 @@ pub fn parse_manifest(text: &[u8]) -> Result<Manifest, &'static str> {
     let text = core::str::from_utf8(text).map_err(|_| "manifest is not UTF-8")?;
     let (mut name, mut version, mut abi, mut perms) = (None, None, None, None);
     let (mut kind, mut title, mut summary, mut requires) = (None, None, None, None);
+    let mut sandbox = None;
     let plain = |v: &str, max: usize| !v.is_empty() && v.chars().count() <= max && !v.chars().any(|c| c.is_control());
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let (k, v) = line.split_once('=').ok_or("manifest line without '='")?;
@@ -177,6 +269,7 @@ pub fn parse_manifest(text: &[u8]) -> Result<Manifest, &'static str> {
                 if list.len() > 8 || list.iter().any(|w| !valid_name(w)) { return Err("bad requires list"); }
                 requires.replace(list).is_some()
             }
+            "sandbox" => sandbox.replace(Sandbox::parse(v).ok_or("sandbox must be none, app, compute, filter or server")?).is_some(),
             _ => return Err("unknown manifest key"),
         };
         if dup { return Err("duplicate manifest key"); }
@@ -188,7 +281,7 @@ pub fn parse_manifest(text: &[u8]) -> Result<Manifest, &'static str> {
     let requires: Vec<String> = requires.unwrap_or_default();
     if requires.contains(&name) { return Err("an app cannot require itself"); }
     Ok(Manifest { title: title.unwrap_or_else(|| name.clone()), name, version: version.ok_or("manifest has no version")?, abi, perms: perms.unwrap_or(Perms::NONE),
-        kind: kind.unwrap_or(Kind::App), summary: summary.unwrap_or_default(), requires })
+        kind: kind.unwrap_or(Kind::App), summary: summary.unwrap_or_default(), requires, sandbox: sandbox.unwrap_or_default() })
 }
 
 /// Builds the unsigned package body.
@@ -292,7 +385,7 @@ pub enum Verdict { Allow, NeedsPermission(Perms), Forbidden, ProtectedPath, Bloc
 pub struct Caller<'a> { pub app: &'a str, pub home: &'a str, pub declared: Perms, pub effective: Perms, pub blocked: Perms }
 
 /// Number of leading arguments that are file paths.
-fn file_args(id: u8) -> usize {
+pub fn file_args(id: u8) -> usize {
     match id { 0x10 | 0x11 | 0x13 | 0x1B | 0x1C | 0x82 | 0x14 | 0x15 | 0x16 | 0x17 | 0x18 | 0x1D | 0x1E | 0x80 => 1, 0x19 | 0x1A | 0x81 => 2, _ => 0 }
 }
 
@@ -378,6 +471,67 @@ mod tests {
     use super::*;
     const M: &str = "name=notes-sync\nversion=1.2.0\nabi=1\npermissions=files.read,search\n";
     fn id(n: &str) -> String { n.to_string() }
+
+    #[test]
+    fn veil_limits_paths_by_the_longest_match() {
+        let mut v = Veil::default();
+        assert!(!v.allows("/home/alice/a.txt", VEIL_READ), "a veil with no paths shows nothing");
+        v.add("/home/alice", VEIL_READ).unwrap();
+        v.add("/home/alice/out/", VEIL_READ | VEIL_WRITE).unwrap();
+        v.add("/home/alice/secret", 0).unwrap();
+        assert!(v.allows("/home/alice", VEIL_READ) && v.allows("/home/alice/a.txt", VEIL_READ));
+        assert!(!v.allows("/home/alice/a.txt", VEIL_WRITE));
+        assert!(v.allows("/home/alice/out/b.txt", VEIL_READ | VEIL_WRITE));
+        assert!(!v.allows("/home/alice/secret/key", VEIL_READ));
+        assert!(!v.allows("/home/alicex", VEIL_READ) && !v.allows("/home", VEIL_READ) && !v.allows("/", VEIL_READ));
+        assert_eq!(v.add("relative", 1), Err(VeilError::BadPath));
+        assert_eq!(v.add("/a/../b", 1), Err(VeilError::BadPath));
+        assert_eq!(v.add("/a", 4), Err(VeilError::BadMode));
+        v.add("/home/alice", VEIL_READ | VEIL_WRITE).unwrap();
+        assert_eq!(v.entries.len(), 3, "the same path is changed, not added");
+        v.locked = true;
+        assert_eq!(v.add("/", VEIL_READ), Err(VeilError::Locked));
+        let mut f = Veil::default();
+        for k in 0..VEIL_MAX { f.add(&alloc::format!("/d{}", k), 1).unwrap(); }
+        assert_eq!(f.add("/more", 1), Err(VeilError::Full));
+    }
+
+    #[test]
+    fn veil_checks_calls_by_what_they_touch() {
+        let mut v = Veil::default();
+        v.add("/home/alice/in", VEIL_READ).unwrap();
+        v.add("/home/alice/out", VEIL_READ | VEIL_WRITE).unwrap();
+        let cwd = |p: &str| if p.starts_with('/') { p.to_string() } else if p == "." { id("/home/alice/in") } else { alloc::format!("/home/alice/in/{}", p) };
+        assert!(v.allows_call(0x13, &["notes.txt"], &cwd), "read inside");
+        assert!(!v.allows_call(0x13, &["/etc/aura/users"], &cwd), "read outside");
+        assert!(v.allows_call(0x10, &[], &cwd), "look with no path is the current folder");
+        assert!(!v.allows_call(0x16, &["notes.txt", "x"], &cwd), "put in a read-only path");
+        assert!(v.allows_call(0x16, &["/home/alice/out/n.txt", "x"], &cwd));
+        assert!(v.allows_call(0x1A, &["notes.txt", "/home/alice/out/copy.txt"], &cwd), "dup reads its source");
+        assert!(!v.allows_call(0x19, &["notes.txt", "/home/alice/out/moved.txt"], &cwd), "move changes its source");
+        assert!(!v.allows_call(0x20, &["harare"], &cwd), "search needs the root");
+        assert!(!v.allows_call(0x1F, &[], &cwd), "volumes needs the root");
+        assert!(v.allows_call(0x30, &[], &cwd) && v.allows_call(0x40, &[], &cwd), "calls that reach no file");
+        assert!(!v.allows_call(0x60, &["notepad"], &cwd) && !v.allows_call(0x50, &["notes.txt"], &cwd), "no way out through another program");
+    }
+
+    #[test]
+    fn manifest_sandbox_opens_only_what_the_app_declared() {
+        let m = parse_manifest(b"name=viewer\nversion=1.0.0\nabi=1\npermissions=files.read\nsandbox=app\n").unwrap();
+        assert_eq!(m.sandbox, Sandbox::App);
+        assert!(parse_manifest(b"name=v\nversion=1.0.0\nabi=1\nsandbox=loose\n").is_err());
+        assert_eq!(parse_manifest(M.as_bytes()).unwrap().sandbox, Sandbox::None);
+        let v = m.sandbox.veil("/home/alice", "viewer", m.perms).unwrap();
+        assert!(v.locked);
+        assert!(v.allows("/home/alice/Pictures/cat.png", VEIL_READ) && !v.allows("/home/alice/Pictures/cat.png", VEIL_WRITE));
+        assert!(v.allows("/home/alice/Library/Preferences/viewer/settings", VEIL_READ | VEIL_WRITE));
+        assert!(!v.allows("/home/alice/Library/Preferences/other/settings", VEIL_READ));
+        assert!(!v.allows("/home/bob/notes.txt", VEIL_READ) && !v.allows("/etc/aura/users", VEIL_READ));
+        let none = Sandbox::App.veil("/home/alice", "calc", Perms::NONE).unwrap();
+        assert!(!none.allows("/home/alice/notes.txt", VEIL_READ) && none.allows("/home/alice/Library/Application Support/calc/x", VEIL_WRITE));
+        assert!(Sandbox::Compute.veil("/home/alice", "x", Perms::FILES_READ).unwrap().entries.is_empty());
+        assert!(Sandbox::None.veil("/home/alice", "x", Perms::FILES_READ).is_none());
+    }
 
     #[test]
     fn manifest_rules() {

@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 7;
+pub const ABI_MINOR: u32 = 8;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,6 +167,20 @@ pub const AIO_REPLY_MAX: usize = CHAN_MSG_MAX - 8;
 /// The `getid` selector for the address of the clock page (0 if the process has none).
 pub const ID_TIME_PAGE: u64 = 10;
 
+/// `unveil(path, len, mode)` (ABI 1.8): path limits. The first path a process names shrinks the file system it
+/// can reach, through the system service, file mappings and spawn by path, to the paths it named: each covers
+/// everything below it, the longest that covers a file decides, `UNVEIL_READ` and `UNVEIL_WRITE` say what may be
+/// done there and mode 0 hides a part. Up to `UNVEIL_MAX` paths, absolute and plain. `unveil(0, 0, 0)` locks
+/// them: nothing more can be added or changed. Threads share them and children inherit them. Errors: `Inval`
+/// (bad path or mode), `Perm` (locked), `TooBig` (full). A refused file request answers `Acces`.
+pub const SYS_UNVEIL: u64 = 0xab;
+pub const UNVEIL_READ: u64 = 1;
+pub const UNVEIL_WRITE: u64 = 2;
+pub const UNVEIL_MAX: usize = 16;
+/// The `getid` selector for path limits: 0 with none, else the number of paths with bit 62 set, and bit 63
+/// once they are locked.
+pub const ID_VEIL: u64 = 11;
+
 /// File locks and change watches (ABI 1.7) are requests to the system service, sent with `call` (or
 /// `call_async`) like every file request: the request id, then each argument after a zero byte. The answer's
 /// first line after the header is `ok`, or an error line holding the errno number and a reason.
@@ -222,6 +236,7 @@ pub const fn since(nr: u64) -> Option<u32> {
         SYS_SVC_REPORT | SYS_SIGACTION | SYS_SIGRETURN | SYS_SETPGID | SYS_SETSID | SYS_NICE | SYS_MSYNC => 5,
         SYS_CHAN_CREATE | SYS_CHAN_WRITE | SYS_CHAN_READ | SYS_CHAN_WAIT | SYS_HANDLE_CLOSE => 6,
         SYS_PIPE_CREATE | SYS_SOCK_LISTEN | SYS_SOCK_CONNECT | SYS_SOCK_ACCEPT | SYS_RESTRICT | SYS_ABI_QUERY | SYS_CALL_ASYNC => 7,
+        SYS_UNVEIL => 8,
         _ => return None,
     })
 }
@@ -231,7 +246,7 @@ pub const fn since(nr: u64) -> Option<u32> {
 pub const fn needs(nr: u64, a3: u64, a4: u64) -> u32 {
     match nr {
         SYS_UP | SYS_END | SYS_PID | SYS_YIELD | SYS_SLEEP | SYS_CPU | SYS_CONSOLE_ABI | SYS_GETID | SYS_CLOCK | SYS_MEM_INFO | SYS_MEM_STAT
-        | SYS_GETRANDOM | SYS_SIGRETURN | SYS_WAIT | SYS_FUTEX | SYS_RLIMIT_CPU | SYS_RESTRICT | SYS_ABI_QUERY => 0,
+        | SYS_GETRANDOM | SYS_SIGRETURN | SYS_WAIT | SYS_FUTEX | SYS_RLIMIT_CPU | SYS_RESTRICT | SYS_ABI_QUERY | SYS_UNVEIL => 0,
         SYS_SAY | SYS_READ => ALLOW_CONSOLE,
         SYS_MMAP if a4 & MAP_FILE != 0 => ALLOW_FILES,
         SYS_MEM_GROW | SYS_MEM_SHRINK | SYS_SET_TLS | SYS_MMAP | SYS_MUNMAP | SYS_MPROTECT | SYS_SHM_OPEN | SYS_SHM_UNLINK | SYS_PAGEOUT => ALLOW_MEMORY,
@@ -516,6 +531,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_CALL_ASYNC, name: "call_async", args: "req, len, handle, tag", class: Class::Service, who: Who::Any, about: "hand a request to the system service and go on; the answer comes as a message on the channel of handle: tag, full length, then up to 4088 bytes; at most 8 outstanding (ABI 1.7)" },
     Sys { nr: SYS_ABI_QUERY, name: "abi_query", args: "nr", class: Class::Process, who: Who::Any, about: "the minor ABI version that added call nr, with its filter group in bits 32 and up; NoSys if there is no such call (ABI 1.7)" },
     Sys { nr: SYS_RESTRICT, name: "restrict", args: "allow, flags", class: Class::Process, who: Who::Any, about: "system-call filter: keep only the groups of calls in allow (ALLOW_* bits; the set only shrinks, threads share it, children inherit it); others return Perm, or with RESTRICT_KILL end the process with code -31; returns the set in force (ABI 1.7)" },
+    Sys { nr: SYS_UNVEIL, name: "unveil", args: "path, len, mode", class: Class::Process, who: Who::Any, about: "path limits: once a process names a path, files outside the paths it named cannot be reached (UNVEIL_READ, UNVEIL_WRITE, 0 hides; the longest match decides; up to 16); unveil(0, 0, 0) locks them; threads share them, children inherit them (ABI 1.8)" },
     Sys { nr: SYS_MSYNC, name: "msync", args: "addr", class: Class::Memory, who: Who::Any, about: "write a file mapping made with MAP_WRITEBACK back to its file, with the caller's write rights; the file keeps its length (ABI 1.5)" },
     Sys { nr: SYS_SHM_OPEN, name: "shm_open", args: "name, len, pages, flags", class: Class::Memory, who: Who::Any, about: "create (SHM_CREATE, SHM_EXCL) or open a named shared object of the caller's user; returns its id" },
     Sys { nr: SYS_SHM_UNLINK, name: "shm_unlink", args: "name, len", class: Class::Memory, who: Who::Any, about: "remove a shared object's name; its pages are freed when the last mapping goes" },
@@ -556,7 +572,7 @@ mod tests {
     #[test]
     fn every_call_has_a_filter_group() {
         let basic = [SYS_UP, SYS_END, SYS_PID, SYS_YIELD, SYS_SLEEP, SYS_CPU, SYS_CONSOLE_ABI, SYS_GETID, SYS_CLOCK, SYS_MEM_INFO, SYS_MEM_STAT,
-            SYS_GETRANDOM, SYS_SIGRETURN, SYS_WAIT, SYS_FUTEX, SYS_RLIMIT_CPU, SYS_RESTRICT, SYS_ABI_QUERY];
+            SYS_GETRANDOM, SYS_SIGRETURN, SYS_WAIT, SYS_FUTEX, SYS_RLIMIT_CPU, SYS_RESTRICT, SYS_ABI_QUERY, SYS_UNVEIL];
         for c in TABLE.iter() {
             let g = needs(c.nr, 0, 0);
             assert_eq!(g == 0, basic.contains(&c.nr), "{}", c.name);
@@ -576,6 +592,6 @@ mod tests {
             assert!(TABLE[..i].iter().all(|d| d.nr != c.nr && d.name != c.name), "{} twice", c.name);
         }
         assert_eq!(since(0x01), None);
-        assert_eq!(since(SYS_ABI_QUERY), Some(ABI_MINOR));
+        assert_eq!(since(SYS_UNVEIL), Some(ABI_MINOR));
     }
 }

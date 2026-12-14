@@ -1494,7 +1494,7 @@ def process_smoke():
         if "filterkid: still running" in log()[n:]: failures.append("filterkid ran on after a forbidden call")
         # ABI 1.7 versioning and the clock page.
         n = q.mark(); q.run("run timetest"); wait_for(r"timetest: done", n, 120)
-        for pat in ["abi reports the kernel's version 1.7", "abi_query names a call's version and group", "abi_query of a call that does not exist is NoSys",
+        for pat in ["abi reports the kernel's version 1.8", "abi_query names a call's version and group", "abi_query of a call that does not exist is NoSys",
                     "has_call finds the calls this kernel has", "every process has a clock page", "the page carries its magic and version",
                     "its milliseconds agree with the up call", "its Unix seconds agree with the clock call", "it advances while the process sleeps",
                     "it is outside every mapping: munmap refuses it", "mprotect cannot make it writable", "reading the page is cheaper than the system call",
@@ -2121,6 +2121,57 @@ def backup_smoke():
     finally:
         q.quit()
 
+
+def sandbox_smoke():
+    """Path limits (ABI 1.8 unveil) from a program, and an app package started inside the app sandbox."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"sandbox workflow did not reach {pat!r}")
+        return m
+    disk = "target/sandbox-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    q = Qemu("sandbox", DISK=disk)
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        n = q.mark(); q.run("run veiltest"); require(r"veiltest: done", n, 120)
+        text = log()[n:]
+        for pat in ["a process starts without limits", "before limits the whole data folder can be read", "a relative path is refused", "a path with .. is refused", "an unknown mode is refused",
+                    "naming paths", "getid reports three paths", "a file inside can be read", "a file outside cannot be read",
+                    "a file in a hidden part cannot be read", "a read-only part cannot be written", "a writable part can be written",
+                    "a copy out of a read-only part works", "a move out of a read-only part is refused", "search of the whole disk is refused",
+                    "starting another program through the shell is refused", "a file mapping inside works", "a file mapping outside is refused",
+                    "a writable shared mapping of a read-only part is refused", "a spawn by path outside is refused", "a lock outside is refused",
+                    "a lock inside works", "a child inherits the limits", "locking", "nothing can be added once locked",
+                    "nothing can be changed once locked", "the limits still hold", "the child's narrowing left this process alone"]:
+            if not re.search(r"veiltest: " + re.escape(pat) + r" ok", text): failures.append(f"veiltest: {pat}")
+        print("  veiltest:", len(re.findall(r"veiltest: [^\n]* ok", text)), "checks ok,", len(re.findall(r"veiltest: [^\n]* BAD", text)), "bad")
+        if not re.search(r"\[deny\] pid \d+: call 0x13 reaches a path outside its limits", text): failures.append("no deny line for a refused read")
+        q.run('read "~/Library/Application Support/veiltest/out/c.txt"', r"out: written")
+        q.run('read "~/Library/Application Support/veiltest/out/copy.txt"', r"out: inside")
+        q.run("syscalls", r"out: [^\n]*unveil")
+        q.run("become admin 0000", r"signed in as admin")
+        q.run("pkg install sandboxapp --system", r"out: [^\n]*installed[^\n]*sandboxapp")
+        n = q.mark(); q.run("run sandboxapp"); require(r"sandboxapp: done", n, 60)
+        text = log()[n:]
+        if not re.search(r"proc: spawned app sandboxapp [^\n]*sandbox app", text): failures.append("sandboxapp was not started in the app sandbox")
+        for pat in ["it starts with locked path limits", "it starts without drivers, service reports or signals", "signals to other processes are refused",
+                    "a file outside its paths is refused by the kernel", "its paths cannot be widened"]:
+            if not re.search(r"sandboxapp: " + re.escape(pat) + r" ok", text): failures.append(f"sandboxapp: {pat}")
+        # The shell itself has no limits.
+        q.run('read "/home/alice/Library/Application Support/veiltest/outside.txt"', r"out: outside")
+    finally:
+        q.quit()
+
+
+if os.environ.get("ONLY") == "sandbox":
+    sandbox_smoke()
+    print("FAILURES:", failures) if failures else print("SANDBOX SMOKE PASSED")
+    sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "backup":
     backup_smoke()

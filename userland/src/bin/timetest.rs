@@ -9,7 +9,7 @@ entry!(main);
 fn ok(what: &str, good: bool) { Line::new().s("timetest: ").s(what).s(if good { " ok" } else { " BAD" }).say(); }
 fn tsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
 fn main() -> i32 {
-    ok("abi reports the kernel's version 1.7", console_abi().is_some_and(|v| v.major == 1 && v.minor == ABI_MINOR));
+    ok("abi reports the kernel's version 1.8", console_abi().is_some_and(|v| v.major == 1 && v.minor == ABI_MINOR));
     ok("abi_query names a call's version and group", abi_query(SYS_PIPE_CREATE) == Ok((7, ALLOW_IPC)) && abi_query(sysabi::SYS_SAY) == Ok((0, ALLOW_CONSOLE)));
     ok("abi_query of a call that does not exist is NoSys", abi_query(0x01) == Err(Errno::NoSys) && abi_query(0xff) == Err(Errno::NoSys));
     ok("has_call finds the calls this kernel has", has_call(SYS_RESTRICT) && has_call(SYS_CHAN_WAIT) && !has_call(0xfe));

@@ -100,6 +100,13 @@ pub fn sock_connect(name: &str) -> Result<u32, Errno> {
 pub fn restrict(allow: u32, kill: bool) -> Result<u32, Errno> {
     checked(syscall(sysabi::SYS_RESTRICT, allow as u64, if kill { sysabi::RESTRICT_KILL } else { 0 })).map(|a| a as u32)
 }
+/// Path limits (ABI 1.8): from the first path named, only the named paths can be reached; `mode` is
+/// `UNVEIL_READ`, `UNVEIL_WRITE`, both, or 0 to hide a part.
+pub fn unveil(path: &str, mode: u64) -> Result<(), Errno> { checked(syscall4(sysabi::SYS_UNVEIL, path.as_ptr() as u64, path.len() as u64, mode, 0)).map(|_| ()) }
+/// Locks the path limits: nothing more can be added or changed.
+pub fn unveil_lock() -> Result<(), Errno> { checked(syscall4(sysabi::SYS_UNVEIL, 0, 0, 0, 0)).map(|_| ()) }
+/// (number of paths, whether the process has limits, whether they are locked).
+pub fn veil() -> (u32, bool, bool) { let v = syscall(sysabi::SYS_GETID, sysabi::ID_VEIL, 0); (v as u32, v >> 62 & 1 != 0, v >> 63 != 0) }
 /// The groups of calls this process may still use, and whether a refused call ends it.
 pub fn allowed() -> (u32, bool) { let v = syscall(sysabi::SYS_GETID, sysabi::ID_ALLOW, 0); (v as u32, v >> 63 != 0) }
 /// Takes the next connection: (its handle, the connector's pid, the connector's uid). `Again` when none.

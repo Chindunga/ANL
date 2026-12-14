@@ -53,11 +53,26 @@ summary=Sample app that reads and writes files
 kind=app            (app or tool; default app)
 requires=other,names
 permissions=files.read,files.write
+sandbox=app         (none, app, compute, filter or server; default none)
 ```
 
 `name` is 1 to 15 characters of `a-z`, `0-9` and `-`. `abi` must be `1`. The
 manifest is at most 1 KiB, with no duplicate or unknown keys.
 `aurora-sign <key-dir> <out-dir> app:<manifest>:<elf>` builds a package.
+
+### Sandbox
+
+`sandbox` puts kernel limits on the program before its first instruction. The kernel starts it held, sets the limits, then lets it run.
+
+| Value | System-call groups | Paths |
+|---|---|---|
+| `none` | all | not limited (the permission checks still apply) |
+| `app` | all but drivers, service reports and signals to other processes | the app's own data folders (read and write); the home folder and `/public` read-only with `files.read`, or read and write with `files.write` or `files.share`; the rest of `~/Library` hidden |
+| `compute` | console and memory | none |
+| `filter` | console, memory and messages, channels and pipes | none |
+| `server` | as `filter`, plus local sockets | none |
+
+The paths are locked, so the program cannot widen them. They are the same path limits a program can set on itself with `unveil` (see [Kernel](KERNEL.md#path-limits)). The sample tool `sandboxapp` is packaged with `sandbox=app`.
 
 ## Package manager
 
@@ -135,9 +150,9 @@ everyone. Opening an `.aap` file shows the same sheet.
 
 - Only the AuroraOS build key signs packages. There is no third-party
   developer enrollment, store or revocation list.
-- Gating covers the shell call interface. Syscalls other than `call` (memory,
-  timers, console output, exit) are not filtered. There is no network, file or
-  memory sandbox beyond per-process address spaces.
+- Gating covers the shell call interface. A package without `sandbox` keeps
+  every system-call group; one with it is filtered by group and path, not by
+  each call's other arguments. Network access has no sandbox of its own yet.
 - System Integrity is enforced by the running system's call layer only.
 - Software is not on the shelf; open it from Find or `open Software`.
 - Screen reader support is not claimed.
