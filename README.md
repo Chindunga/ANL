@@ -100,6 +100,9 @@ Everything below runs in QEMU only; the full list is in [CHANGELOG.md](CHANGELOG
   from the table and checked against the running kernel.
 - **Services:** `initd` is pid 1, with dependencies, restart budgets, on-demand endpoints and timed jobs
   ([Services](docs/SERVICES.md)). Crash reports go to `/var/log/crash/`.
+- **Drivers out of the kernel:** the AHCI SATA driver now runs in ring 3 (a signed program built into the kernel image,
+  confined by the IOMMU); the root disk is reached through a checked mailbox, and a driver crash is a restart, not a kernel
+  failure. [USERSPACE-MIGRATION.md](docs/USERSPACE-MIGRATION.md) has the order for NVMe, HD Audio, USB and PS/2.
 - **Storage:** block cache with read-ahead, asynchronous requests and an IO scheduler, access lists, extended attributes and
   quotas, file locks and change watches, encrypted data disks with key rotation and secure erase, checks for every format,
   TRIM, SMART, NVMe hot plug, and encrypted incremental backups (`backup`).
@@ -178,7 +181,7 @@ and the [1.0 release checklist](docs/RELEASE-1.0.md).
 ## Layout
 | Path | What |
 |---|---|
-| `kernel/` | UEFI entry, own page tables, GDT/TSS with ring 3 segments, IDT, PIC + PIT (100 Hz), scheduler and syscalls (`proc.rs`), ELF loader, ACPI, PCI, drivers (`drivers/`: AHCI, NVMe, xHCI, EHCI, UHCI, HD Audio; ATA PIO fallback), media playback (`player.rs`), smoltcp glue and HTTP server (`drivers/stack.rs`), PS/2 input, CMOS RTC, COM1, event loop |
+| `kernel/` | UEFI entry, own page tables, GDT/TSS with ring 3 segments, IDT, PIC + PIT (100 Hz), scheduler and syscalls (`proc.rs`), ELF loader, ACPI, PCI, drivers (`drivers/`: NVMe, xHCI, EHCI, UHCI, HD Audio; ATA PIO fallback), the kernel side of ring-3 storage drivers (`ublk.rs`), media playback (`player.rs`), smoltcp glue and HTTP server (`drivers/stack.rs`), PS/2 input, CMOS RTC, COM1, event loop |
 | `userland/` | `aurora_rt` runtime (with `drv`, the user-mode driver interface) and the user programs installed in `/bin` (`hello`, `primes`, `ticker`, `spin`, `crash`) |
 | `userland/src/bin/virtio-gpu.rs`, `userland/drivers/`, `drvpack/` | The user-mode virtio-gpu driver, package metadata, and the package parser and ranking rules |
 | `kernel/src/udrv.rs` | User-mode driver host: installing from the media, device grants, the driver system calls, restarts |
@@ -200,7 +203,7 @@ and the [1.0 release checklist](docs/RELEASE-1.0.md).
 | `tools/abidoc/` | Generates `docs/SYSCALLS.md` from the system-call table |
 | `fuzz/` | libFuzzer targets for the parsers, file systems, media, packages, TPM replies, ELF loader and shell (see `docs/SECURITY-REVIEW.md`) |
 | `initd/` | Unified init and service manager core (`no_std`): units, dependency graph, restart policy, endpoints, and the AuroraOS adapter. The program is `userland/src/bin/initd.rs`, the demo units are in `userland/units/`. See `docs/SERVICES.md` |
-| `docs/` | `KERNEL.md` and `SYSCALLS.md` (kernel interface), `SECURITY-BASELINE.md` and `SECURITY-REVIEW.md`, `GAPS.md` (what is missing), `APP-PACKAGES.md`, `SERVICES.md`, `AURAFS.md` (on-disk format), `DRIVERS.md`, `BOOT-RECOVERY.md`, `ENROLLMENT.md`, `PLAYER.md`, `TASK-MANAGER.md`, `DESIGN.md`, `RELEASE-1.0.md`, `screenshots/` (real QEMU captures) |
+| `docs/` | `KERNEL.md` and `SYSCALLS.md` (kernel interface), `SECURITY-BASELINE.md` and `SECURITY-REVIEW.md`, `GAPS.md` (what is missing), `APP-PACKAGES.md`, `SERVICES.md`, `AURAFS.md` (on-disk format), `DRIVERS.md`, `USERSPACE-MIGRATION.md` (moving code out of ring 0), `BOOT-RECOVERY.md`, `ENROLLMENT.md`, `PLAYER.md`, `TASK-MANAGER.md`, `DESIGN.md`, `RELEASE-1.0.md`, `screenshots/` (real QEMU captures) |
 
 ## Setup
     curl -sSf https://sh.rustup.rs | sh -s -- -y
@@ -400,7 +403,7 @@ held in a sorted table and resolved by binary search; dispatch is a single
 | `0x67` | read | buffer, capacity: wait for a console line |
 | `0x68` | call | request, reply: run one Aura call (the shell uses this) |
 | `0x69` | cpu | returns the CPU the caller runs on |
-| `0x80`-`0x85`, `0x88` | dev, cfg, map, dma, phys, screen, nic | user-mode drivers only; see [docs/DRIVERS.md](docs/DRIVERS.md) |
+| `0x80`-`0x85`, `0x88`, `0x89` | dev, cfg, map, dma, phys, screen, nic, blk | user-mode drivers only; see [docs/DRIVERS.md](docs/DRIVERS.md) |
 
 ## Hardware support
 Drivers are bound by PCI class at boot. "Verified" means exercised by
@@ -411,7 +414,7 @@ Drivers are bound by PCI class at boot. "Verified" means exercised by
 | Firmware | UEFI boot, GOP framebuffer, ACPI (RSDP, XSDT, MADT, FADT, FACS), ACPI reset and S5 power off | verified (tables parsed; `power` ends the QEMU process via S5; reboot uses the ACPI reset register, untested) |
 | Sleep | ACPI S3 suspend to RAM: FACS waking vector, RTC alarm wake (PM1 RTC_EN), then CPU tables, PIC, local APIC, PCI config, display mode, SATA/NVMe, all USB controllers, e1000 (new DHCP lease) and the APs are brought back | verified (QEMU reports the VM as suspended; it wakes on the RTC alarm; files, the user-mode shell on cpu1, DNS and the desktop work after wake; a daily schedule fired and woke 60 s later) |
 | Bus | PCI configuration space, BARs, bus mastering | verified |
-| SATA | AHCI with DMA, multiple ports | verified (root disk on `sata2`) |
+| SATA | AHCI with DMA, multiple ports, driver in ring 3 | verified (root disk on `sata2`) |
 | NVMe | NVMe 1.x admin + I/O queues, namespace 1 | verified (identify, queues, block 0 probe) |
 | IDE | ATA PIO | fallback for legacy machines |
 | USB | xHCI (USB 2 and 3 ports), EHCI (USB 2 high speed), UHCI (USB 1.1), enumeration, descriptors | verified (all three controllers in one machine) |
@@ -600,9 +603,11 @@ The store includes `virtio-gpu` and QEMU's emulated ATI Radeon `radeon-rv100`.
   (`BOOT=media VGA=rv100 ./scripts/run.sh`). Its subsystem match excludes
   physical Radeon cards; this is not physical AMD GPU support.
 
-Limits: only the display drivers are in user mode so far (storage, USB,
-network and audio are still in the kernel); polled, no interrupts; 2D only, no
-3D/virgl, no hardware cursor; no IOMMU, so the device itself is not confined.
+Limits: the display, e1000 network and AHCI storage drivers are in user mode
+so far (NVMe, USB, audio and PS/2 are still in the kernel; see
+[docs/USERSPACE-MIGRATION.md](docs/USERSPACE-MIGRATION.md)); polled, no
+interrupts; 2D only, no 3D/virgl, no hardware cursor; without a VT-d IOMMU the
+device itself is not confined.
 Details and the test: [docs/DRIVERS.md](docs/DRIVERS.md).
 
 Physical GPU support is separate from virtio-gpu. The first native bring-up

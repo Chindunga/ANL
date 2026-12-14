@@ -265,23 +265,25 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, desktop: &mut aurora_gfx::Desktop, fb
     serial::write_line(&format!("[ ok ] power: resumed from S3 after about {} s (woken by {})", slept, reason));
     // Devices lost power: bring them back.
     let mut log: Vec<String> = Vec::new();
+    // DMA remapping first: user-mode drivers (storage, network, display) reach memory only through it.
+    crate::iommu::resume();
     if fb.shadow {
-        crate::iommu::resume();
         crate::udrv::resume();
         log.push(String::from("[ ok ] resume: screen buffer kept; display driver asked to set its device up again"));
     } else {
         log.push(String::from(if vga { "[ ok ] resume: display mode restored (Bochs DISPI)" } else { "[warn] resume: unknown display adapter, framebuffer mode not restored" }));
     }
-    match s.fs.device().restart() { true => log.push(String::from("[ ok ] resume: root disk restarted")), false => log.push(String::from("[fail] resume: root disk did not come back")) }
-    // Controllers first (USB sticks need their bus back), then the disks on them.
+    // Controllers in the kernel first (USB sticks need their bus back).
     s.host.hw.resume(&mut |l| log.push(l));
-    for (name, ok) in s.fs.restart_mounts() {
-        log.push(if ok { format!("[ ok ] resume: /media/{} disk restarted", name) } else { format!("[fail] resume: /media/{} disk did not come back", name) });
-    }
+    // The processors that run user-mode drivers, before any disk: the storage driver sets its controller up again.
     smp::forget_aps();
     crate::proc::unpark();
     for l in smp::start_aps() { log.push(l); }
     log.push(format!("[ ok ] resume: {} CPU(s) online", smp::online()));
+    match s.fs.device().restart() { true => log.push(String::from("[ ok ] resume: root disk restarted")), false => log.push(String::from("[fail] resume: root disk did not come back")) }
+    for (name, ok) in s.fs.restart_mounts() {
+        log.push(if ok { format!("[ ok ] resume: /media/{} disk restarted", name) } else { format!("[fail] resume: /media/{} disk did not come back", name) });
+    }
     s.host.hw.resume_net(&mut |l| log.push(l));
     for l in &log { serial::write_line(l); }
     let n = SLEEPS.fetch_add(1, Ordering::Relaxed) + 1;

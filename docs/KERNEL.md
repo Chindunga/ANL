@@ -395,7 +395,7 @@ Every disk except a RAM volume has a block cache in front of it (`aurafs::cache`
 - **Read-ahead:** reads going forward double a read-ahead window on each miss, up to 64 blocks (256 KiB). A random read resets the window to one block. Read-ahead blocks evicted unused halve it. A run never takes more than a quarter of the cache.
 - **Eviction:** the least recently used block goes first.
 - **Size:** the capacity follows free kernel memory, an eighth of it, between 256 KiB and 32 MiB. It is checked on every read, so the cache shrinks as programs take memory.
-- **Multi-block reads:** AHCI reads up to 32 blocks (128 KiB) in one DMA command, and IDE up to 16 in one PIO command. NVMe still reads block by block.
+- **Multi-block reads:** AHCI (through its ring-3 driver) reads up to 32 blocks (128 KiB) in one DMA command, and IDE up to 16 in one PIO command. NVMe still reads block by block.
 - **After S3:** the cache is cleared when a disk restarts.
 
 `mem_stat` selectors 23 to 28 report hits, misses, blocks read ahead, read-ahead blocks used, blocks held and device read requests. In the QEMU `process` test, the counters since boot at the time `iotest` ran were:
@@ -683,6 +683,25 @@ Player, or dropping the `Playback`, ends the process.
   level would need its AML methods. `power status` shows the counts and the last
   eight events.
 
+## Storage drivers in ring 3
+
+The kernel no longer contains an AHCI driver. `userland/src/bin/ahci.rs` is a signed ring-3 program built into the
+kernel image (`BOOT_DRIVERS`), started once per AHCI controller before the root volume is mounted, and confined by the
+IOMMU like the other user-mode drivers. The kernel side, `kernel/src/ublk.rs`, is a `BlockDevice`
+(`UserBlock`) that posts one request at a time into the driver's mailbox (`sysabi::blk`, registered with the
+driver-only call `blk`, 0x89), wakes the driver early from its idle sleep (`proc::nudge`), and waits:
+
+- Block ranges are checked by the kernel before a request is posted.
+- The mailbox is touched only under the grant lock, so it cannot be freed mid-copy.
+- Health text is filtered.
+- A driver that crashes, is restarted or stays silent for 30 s fails the request with an I/O error. It never
+  stalls the kernel. The driver is restarted three times at most.
+
+After S3 the kernel restores DMA remapping and the application processors before it restarts any disk, because
+the driver runs on them. pid 1 stays reserved for initd's first start, even though the storage driver starts first.
+[DRIVERS.md](DRIVERS.md) has the mailbox layout, and [USERSPACE-MIGRATION.md](USERSPACE-MIGRATION.md) the order
+of the next moves.
+
 ## IOMMU: DMA isolation for ring-3 drivers
 
 `kernel/src/iommu.rs` uses an Intel VT-d remapping unit when the ACPI DMAR table has one
@@ -708,7 +727,8 @@ for segment 0.
 
 Limits: one remapping unit, Intel only (no AMD-Vi), no interrupt remapping, no queued
 invalidation, no ATS or PASID. Device scopes are followed for one-hop paths only. In-kernel
-drivers (storage, USB, HD Audio) keep pass-through.
+drivers (NVMe, USB, HD Audio) keep pass-through. The AHCI controller is driven from ring 3, so it gets
+its own domain like the other user-mode drivers.
 
 ## Runtime power management
 

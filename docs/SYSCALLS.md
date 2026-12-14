@@ -47,6 +47,7 @@ a negative errno (two's complement) on failure: see `is_error`.
 | `0x86` | `probe_read` | `offset` | driver | a ring-3 driver | `driver` | diagnostic GPU register read (probe image only) |
 | `0x87` | `vcs_probe` | none | driver | a ring-3 driver | `driver` | diagnostic video-engine probe (probe image only) |
 | `0x88` | `nic` | `op, address` | driver | a ring-3 driver | `driver` | register the DMA mailbox of a network driver (op 0) |
+| `0x89` | `blk` | `op, address` | driver | a ring-3 driver | `driver` | register the DMA mailbox of a storage driver (op 0; ABI 1.9) |
 | `0x90` | `set_tls` | `base` | memory | any process | `memory` | set the thread-local base (FS) for the calling thread |
 | `0x91` | `mmap` | `addr, len, prot, flags, object, len2` | memory | any process | `memory` | map anonymous (demand-zero), shared-memory (MAP_SHM, id; MAP_PRIVATE = copy-on-write) or file (MAP_FILE, path, path length; private copy read at map time, or with MAP_SHARED its page-cache entry, ABI 1.5) pages with a guard page each side; MAP_FIXED maps anonymous or shared pages at addr if it is free (ABI 1.5); returns the address (ABI 1.4) |
 | `0x92` | `munmap` | `addr, len` | memory | any process | `memory` | unmap pages of mmap regions (a shared region only whole); only while the process has no other threads |
@@ -84,6 +85,7 @@ a negative errno (two's complement) on failure: see `is_error`.
 The doc comments on the call numbers in `abi/syscall.rs`. Calls not listed here are described by the table alone.
 
 - **`nic`** (`SYS_NIC`): nic(op, address): network drivers only. Op 0 registers the driver's DMA mailbox (see `nic`).
+- **`blk`** (`SYS_BLK`): blk(op, address): storage drivers only. Op 0 registers the driver's DMA mailbox (see `blk`).
 - **`pageout`** (`SYS_PAGEOUT`): Compresses the caller's own idle anonymous pages into the in-memory swap; they come back on the next touch.
 - **`svc_report`** (`SYS_SVC_REPORT`): The service manager publishes its unit table (ABI 1.5); only initd may call it.
 - **`sigaction`** (`SYS_SIGACTION`): Signals (ABI 1.5): `sigaction(sig, handler, trampoline)` returns the previous handler.

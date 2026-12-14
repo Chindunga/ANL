@@ -249,7 +249,7 @@ pub mod timepage {
 pub const fn since(nr: u64) -> Option<u32> {
     Some(match nr {
         SYS_UP | SYS_SAY | SYS_END | SYS_PID | SYS_YIELD | SYS_SLEEP | SYS_READ | SYS_CALL | SYS_CPU | SYS_CONSOLE_ABI => 0,
-        SYS_DEV | SYS_CFG | SYS_MAP | SYS_DMA | SYS_PHYS | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE | SYS_NIC => 0,
+        SYS_DEV | SYS_CFG | SYS_MAP | SYS_DMA | SYS_PHYS | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE | SYS_NIC | SYS_BLK => 0,
         SYS_GETID | SYS_CLOCK | SYS_MEM_GROW | SYS_MEM_INFO | SYS_MSG_SEND | SYS_MSG_RECV => 1,
         SYS_GETRANDOM | SYS_KILL | SYS_MEM_SHRINK => 2,
         SYS_SPAWN | SYS_WAIT | SYS_THREAD | SYS_FUTEX | SYS_SETPRIO | SYS_AFFINITY | SYS_RLIMIT_CPU | SYS_SET_TLS => 3,
@@ -279,7 +279,7 @@ pub const fn needs(nr: u64, a3: u64, a4: u64) -> u32 {
         SYS_MSG_SEND | SYS_MSG_RECV | SYS_CHAN_CREATE | SYS_CHAN_WRITE | SYS_CHAN_READ | SYS_CHAN_WAIT | SYS_HANDLE_CLOSE | SYS_PIPE_CREATE => ALLOW_IPC,
         SYS_SOCK_LISTEN | SYS_SOCK_CONNECT | SYS_SOCK_ACCEPT => ALLOW_SOCKET,
         SYS_SVC_REPORT => ALLOW_SERVICE,
-        SYS_DEV | SYS_CFG | SYS_MAP | SYS_DMA | SYS_PHYS | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE | SYS_NIC => ALLOW_DRIVER,
+        SYS_DEV | SYS_CFG | SYS_MAP | SYS_DMA | SYS_PHYS | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE | SYS_NIC | SYS_BLK => ALLOW_DRIVER,
         // Unknown numbers fail on their own; the filter does not change that.
         _ => 0,
     }
@@ -425,6 +425,8 @@ pub const SYS_PROBE_READ: u64 = 0x86;
 pub const SYS_VCS_PROBE: u64 = 0x87;
 /// nic(op, address): network drivers only. Op 0 registers the driver's DMA mailbox (see `nic`).
 pub const SYS_NIC: u64 = 0x88;
+/// blk(op, address): storage drivers only. Op 0 registers the driver's DMA mailbox (see `blk`).
+pub const SYS_BLK: u64 = 0x89;
 
 /// Layout of the mailbox shared between the kernel's TCP/IP stack and a user-mode
 /// network driver. It lives in the driver's DMA memory; the kernel treats every
@@ -453,6 +455,63 @@ pub mod nic {
     pub const O_RX_PROD: usize = 40;
     pub const O_RX_CONS: usize = 44;
     pub const O_HEARTBEAT: usize = 48;
+}
+
+/// Layout of the mailbox shared between the kernel's file systems and a user-mode
+/// storage driver (one per controller; it serves every disk on it). It lives in the
+/// driver's DMA memory. The kernel posts one request at a time and treats every field
+/// the driver writes as untrusted: numbers are clamped, text is filtered, and a driver
+/// that stops answering fails the request instead of stalling the kernel.
+///
+/// All sizes and addresses in requests are in 4 KiB blocks.
+pub mod blk {
+    pub const MAGIC: u32 = 0x314B_4C42; // "BLK1"
+    pub const HEADER_BYTES: usize = 4096;
+    /// Data of one request: the device moves it directly to or from here.
+    pub const DATA_AT: usize = HEADER_BYTES;
+    pub const DATA_BLOCKS: usize = 32;
+    pub const DATA_BYTES: usize = DATA_BLOCKS * 4096;
+    pub const BYTES: usize = DATA_AT + DATA_BYTES;
+    pub const PAGES: usize = BYTES / 4096;
+    pub const MAX_DISKS: usize = 8;
+    // Header fields (byte offsets). Kernel-written: MAGIC, EPOCH, SEQ, OP, DISK, LBA, COUNT.
+    // Driver-written: READY, ACK, DISKS, HEARTBEAT, DONE, STATUS, RESULT and the disk table.
+    pub const O_MAGIC: usize = 0;
+    pub const O_READY: usize = 4;
+    pub const O_EPOCH: usize = 8;
+    pub const O_ACK: usize = 12;
+    pub const O_DISKS: usize = 16;
+    pub const O_HEARTBEAT: usize = 20;
+    pub const O_SEQ: usize = 32;
+    pub const O_DONE: usize = 36;
+    pub const O_OP: usize = 40;
+    pub const O_DISK: usize = 44;
+    pub const O_LBA: usize = 48;
+    pub const O_COUNT: usize = 56;
+    pub const O_STATUS: usize = 64;
+    pub const O_RESULT: usize = 68;
+    /// Disk table: `MAX_DISKS` entries of `DISK_BYTES`.
+    pub const DISK_AT: usize = 256;
+    pub const DISK_BYTES: usize = 128;
+    pub const D_BLOCKS: usize = 0;   // u64: capacity in 4 KiB blocks
+    pub const D_FLAGS: usize = 8;    // u32: FLAG_*
+    pub const D_PORT: usize = 12;    // u32: controller port
+    pub const D_MODEL: usize = 16;   // 40 bytes of ASCII
+    pub const D_SERIAL: usize = 56;  // 20 bytes of ASCII
+    pub const FLAG_TRIM: u32 = 1;
+    pub const FLAG_SMART: u32 = 2;
+    pub const OP_READ: u32 = 1;
+    pub const OP_WRITE: u32 = 2;
+    pub const OP_FLUSH: u32 = 3;
+    /// Discard `COUNT` blocks at `LBA` (TRIM).
+    pub const OP_TRIM: u32 = 4;
+    /// Health report: the driver writes text lines (ASCII, newline separated) to the data area and their
+    /// length to `RESULT`.
+    pub const OP_SMART: u32 = 5;
+    pub const ST_OK: u32 = 0;
+    pub const ST_IO: u32 = 1;
+    pub const ST_UNSUPPORTED: u32 = 2;
+    pub const ST_INVALID: u32 = 3;
 }
 
 /// Selectors for `SYS_GETID`.
@@ -575,6 +634,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_PROBE_READ, name: "probe_read", args: "offset", class: Class::Driver, who: Who::Driver, about: "diagnostic GPU register read (probe image only)" },
     Sys { nr: SYS_VCS_PROBE, name: "vcs_probe", args: "", class: Class::Driver, who: Who::Driver, about: "diagnostic video-engine probe (probe image only)" },
     Sys { nr: SYS_NIC, name: "nic", args: "op, address", class: Class::Driver, who: Who::Driver, about: "register the DMA mailbox of a network driver (op 0)" },
+    Sys { nr: SYS_BLK, name: "blk", args: "op, address", class: Class::Driver, who: Who::Driver, about: "register the DMA mailbox of a storage driver (op 0; ABI 1.9)" },
 ];
 
 pub fn lookup(nr: u64) -> Option<&'static Sys> { TABLE.iter().find(|s| s.nr == nr) }

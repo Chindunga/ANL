@@ -47,6 +47,7 @@ pub const SYS_PHYS: u64 = 0x84;
 pub const SYS_SCREEN: u64 = 0x85;
 pub const SYS_PROBE_READ: u64 = 0x86;
 pub const SYS_NIC: u64 = 0x88;
+pub const SYS_BLK: u64 = 0x89;
 /// Request one kernel-generated Intel VCS completion probe, with no arguments.
 pub const SYS_VCS_PROBE: u64 = 0x87;
 pub const DEV_BASE: u64 = USER_BASE + 0x20_0000_0000;
@@ -151,7 +152,7 @@ struct Sched {
 }
 static SCHED: spin::Mutex<Sched> = spin::Mutex::new(Sched {
     tasks: [const { None }; MAX], cur: [0; MAXCPU], idle: [usize::MAX; MAXCPU],
-    next_pid: 1, switches: 0, busy: [0; MAXCPU], quiet: [0; MAXCPU], load: [0; MAXCPU], load_ready: [false; MAXCPU],
+    next_pid: 2, switches: 0, busy: [0; MAXCPU], quiet: [0; MAXCPU], load: [0; MAXCPU], load_ready: [false; MAXCPU],
     rt_credit: [100; MAXCPU], vclock: [0; MAXCPU],
     next_wake: 0, child_wait: false,
 });
@@ -164,6 +165,8 @@ static PARKING: AtomicBool = AtomicBool::new(false);
 pub const SERVICE_UID: u32 = 901;
 /// Pid of the running service manager (initd), 0 when none. Nobody may end it.
 static INIT_PID: AtomicU32 = AtomicU32::new(0);
+/// Whether pid 1 was handed out (it is only ever given to initd, once).
+static PID1_TAKEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub fn set_init(pid: u32) { INIT_PID.store(pid, Ordering::Relaxed); }
 pub fn init_pid() -> u32 { INIT_PID.load(Ordering::Relaxed) }
 fn is_init(pid: u32) -> bool { pid != 0 && pid == init_pid() }
@@ -814,7 +817,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             f.rax = 0;
             switch(&mut s, cpu, rsp)
         }
-        SYS_DEV | SYS_MAP | SYS_DMA | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE | SYS_NIC if !(f.rax == SYS_SCREEN && f.rdi != 0) => {
+        SYS_DEV | SYS_MAP | SYS_DMA | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE | SYS_NIC | SYS_BLK if !(f.rax == SYS_SCREEN && f.rdi != 0) => {
             // Setup work allocates, so the kernel task does it (it owns the heap).
             let t = s.tasks[cur].as_mut().unwrap();
             if t.pid == 0 || !crate::udrv::granted(t.pid) { f.rax = u64::MAX; return rsp; }
@@ -1746,6 +1749,16 @@ pub fn spawn(name: &str, elf: &[u8], uid: u32, user: &str) -> Result<u32, String
 /// grant it a device before its first instruction).
 pub fn spawn_held(name: &str, elf: &[u8], uid: u32, user: &str) -> Result<u32, String> { spawn_as(name, elf, uid, user, true) }
 
+/// Wakes `pid` early from a timed sleep (a user-mode driver polling its mailbox has new work). A task held
+/// for `release` stays held.
+pub fn nudge(pid: u32) {
+    without_interrupts(|| {
+        let Some(mut s) = SCHED.try_lock() else { return };
+        if let Some(t) = find(&mut s, pid) { if matches!(t.state, State::Sleeping(u) if u != u64::MAX) { t.state = State::Ready; woke(); } }
+    });
+    flush_kick();
+}
+
 pub fn release(pid: u32) {
     without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, pid) { if t.state == State::Sleeping(u64::MAX) { t.state = State::Ready; woke(); } } })
 }
@@ -2289,8 +2302,10 @@ fn spawn_as(name: &str, elf: &[u8], uid: u32, user: &str, held: bool) -> Result<
     without_interrupts(|| {
         let mut s = SCHED.lock();
         let slot = s.tasks.iter().position(|t| t.is_none()).ok_or_else(|| format!("process table full ({})", MAX))?;
-        let pid = s.next_pid;
-        s.next_pid += 1;
+        // pid 1 is kept for the service manager's first start (the kernel may start storage drivers before it).
+        let pid = if name == "initd" && uid == SERVICE_UID && !PID1_TAKEN.swap(true, Ordering::Relaxed) { 1 } else {
+            let p = s.next_pid; s.next_pid += 1; p
+        };
         let mut t = blank(pid, uid, name, user);
         if held { t.state = State::Sleeping(u64::MAX); }
         t.rsp = fp; t.cr3 = root; t.kstack_top = top; t.kstack = Some(kstack); t.space = Some(sp);

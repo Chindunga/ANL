@@ -30,6 +30,7 @@ mod power;
 mod video;
 mod player;
 mod udrv;
+mod ublk;
 mod intel_media;
 mod telemetry;
 mod hotplug;
@@ -197,6 +198,12 @@ macro_rules! svclog {
         SVC_LOG.lock().push(line);
     }};
 }
+
+/// Signed ring-3 drivers built into the kernel image: they serve the disk the driver store and /bin live on, so
+/// they cannot come from there. Never installed into /bin; only the kernel starts them, for their device.
+static BOOT_DRIVERS: [(&str, &[u8]); 1] = [
+    ("ahci", include_bytes!("../../target/signed/ahci")),
+];
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
 static PROGRAMS: [(&str, &[u8]); 69] = [
@@ -414,7 +421,7 @@ fn start_drivers(s: &mut Sess, shadow: bool) {
         let Some(p) = checked_package(&f.name, &img) else { continue };
         measure::measure(measure::PCR_BOOT, &img, &format!("driver package {}", f.name));
         packages.push((udrv::Entry { name: p.name.into(), file: f.name.clone(), id: p.id,
-            version: p.version, probe: false, desc: p.description.into() }, p.elf.to_vec()));
+            version: p.version, probe: false, desc: p.description.into(), builtin: false }, p.elf.to_vec()));
         s.host.drivers.installed.push(f.name);
     }
     let mut pci = core::mem::take(&mut s.host.hw.pci);
@@ -1245,8 +1252,8 @@ impl BlockDevice for Volatile {
     fn write_block(&mut self, n: u64, b: &[u8]) -> Result<(), aurafs::FsError> { self.0.write_block(n, b) }
     fn flush(&mut self) -> Result<(), aurafs::FsError> { Ok(()) }
 }
-enum Dev { Ata(ata::Ata), Ahci(drivers::ahci::Disk), Nvme(drivers::nvme::Nvme), Ram(Volatile) }
-macro_rules! each { ($s:expr, $d:ident => $e:expr) => { match $s { Dev::Ata($d) => $e, Dev::Ahci($d) => $e, Dev::Nvme($d) => $e, Dev::Ram($d) => $e } }; }
+enum Dev { Ata(ata::Ata), User(ublk::UserBlock), Nvme(drivers::nvme::Nvme), Ram(Volatile) }
+macro_rules! each { ($s:expr, $d:ident => $e:expr) => { match $s { Dev::Ata($d) => $e, Dev::User($d) => $e, Dev::Nvme($d) => $e, Dev::Ram($d) => $e } }; }
 /// A disk with the block cache in front of it (none for a RAM volume).
 struct Disk { dev: Dev, cache: Option<aurafs::cache::BlockCache> }
 impl Disk {
@@ -1263,7 +1270,7 @@ impl BlockDevice for Dev {
     fn max_run(&self) -> usize { each!(self, d => d.max_run()) }
     fn discard(&mut self, n: u64, count: u64) -> Result<(), aurafs::FsError> { each!(self, d => d.discard(n, count)) }
     fn health(&mut self) -> Option<Vec<String>> {
-        match self { Dev::Ahci(d) => d.health(), Dev::Nvme(d) => d.health(), Dev::Ata(_) | Dev::Ram(_) => None }
+        match self { Dev::User(d) => d.health(), Dev::Nvme(d) => d.health(), Dev::Ata(_) | Dev::Ram(_) => None }
     }
     fn read_blocks(&mut self, n: u64, b: &mut [u8]) -> Result<(), aurafs::FsError> {
         let io = telemetry::BlockIo::begin(!matches!(self, Dev::Ram(_)));
@@ -1400,7 +1407,7 @@ impl Disk {
     pub fn restart(&mut self) -> bool {
         // What the disk holds may have changed while the machine slept (another system, a firmware tool).
         if let Some(c) = self.cache.as_mut() { let len = c.len(); c.clear(); BC_BLOCKS.fetch_sub(len as u64, Ordering::Relaxed); }
-        match &mut self.dev { Dev::Ahci(d) => d.restart(), Dev::Nvme(d) => d.restart(), Dev::Ata(_) | Dev::Ram(_) => true }
+        match &mut self.dev { Dev::User(d) => d.restart(), Dev::Nvme(d) => d.restart(), Dev::Ata(_) | Dev::Ram(_) => true }
     }
 }
 impl BlockDevice for Disk {
@@ -1477,7 +1484,7 @@ fn mount_root(now: u64, probes: Vec<hw::Probe>, drives: &mut Vec<String>, verifi
         let what = b0.as_deref().map(hw::content_of).unwrap_or("unreadable");
         drives.push(format!("{}  [{}]", desc, what));
         if let Some(b0) = b0 {
-            let d = Disk::new(match p { hw::Probe::Ahci(x) => Dev::Ahci(x), hw::Probe::Nvme(x) => Dev::Nvme(x) });
+            let d = Disk::new(match p { hw::Probe::User(x) => Dev::User(x), hw::Probe::Nvme(x) => Dev::Nvme(x) });
             cands.push((d, b0, desc));
         }
     }
@@ -2161,7 +2168,27 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
 
     // 5. Devices, then the root volume.
     let acpi = acpi.map(|mut a| { if RAM_ONLY { a.slp_typ_s3 = None; } a });
-    let (mut hw, probes) = hw::bring_up(acpi, RAM_ONLY, &mut |l| klog!("{}", l));
+    let (mut hw, mut probes) = hw::bring_up(acpi, RAM_ONLY, &mut |l| klog!("{}", l));
+    let mut drivers = udrv::Drivers::new();
+    if !RAM_ONLY {
+        let mut all = Vec::new();
+        let mut at = 0;
+        for (name, img) in BOOT_DRIVERS { all.extend_from_slice(name.as_bytes()); all.push(0); all.extend_from_slice(&aurora_crypto::sha256(&[img])); }
+        measure::measure(measure::PCR_BOOT, &all, &format!("built-in drivers: {} signed images", BOOT_DRIVERS.len()));
+        for (name, img) in BOOT_DRIVERS {
+            match verified(name, img) {
+                Ok(elf) => {
+                    let disks = drivers.start_block(name, elf, &mut hw.pci, media_topology, &mut |l| klog!("{}", l));
+                    for d in disks {
+                        klog!("[ ok ]   sata{}: {} {} MiB (served by the ring-3 {} driver)", d.port, d.model, d.mib(), name);
+                        probes.insert(at, hw::Probe::User(d));
+                        at += 1;
+                    }
+                }
+                Err(e) => klog!("[FAIL] drivers: built-in {} refused: {}", name, e),
+            }
+        }
+    }
     let mut drives = Vec::new();
     let (mut fs, disk, others) = if RAM_ONLY {
         let (fs, label) = ram_root(now.epoch(), &mut drives);
@@ -2198,7 +2225,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
 
     // 6. Session + desktop.
     let display = if fb.shadow { format!("{}x{} RAM screen buffer (user-mode display driver)", fb.w, fb.h) } else { format!("{}x{} UEFI GOP", fb.w, fb.h) };
-    let host = Kernel { phys: usable, cpu: hw::cpu_brand(), display, disk, hw, drivers: udrv::Drivers::new(), swap: None };
+    let host = Kernel { phys: usable, cpu: hw::cpu_brand(), display, disk, hw, drivers, swap: None };
     let user = "alice";
     #[cfg(feature = "test-accounts")]
     let mut session = Session::new(fs, host, user);

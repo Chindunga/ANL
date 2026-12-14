@@ -38,6 +38,8 @@ pub const DRIVER_UID: u32 = 900;
 pub struct Entry {
     pub name: String, pub file: String, pub id: aurora_drvpack::Id,
     pub version: u32, pub probe: bool, pub desc: String,
+    /// Signed copy built into the kernel image (storage drivers: the store is on the disk they serve).
+    pub builtin: bool,
 }
 
 /// What a running driver may touch.
@@ -46,6 +48,8 @@ pub struct Grant {
     pub bars: [(u64, u64, bool); 6], pub display: bool,
     /// A network driver: its DMA mailbox (physical = kernel address) once registered.
     pub nic: bool, mailbox: Option<u64>,
+    /// A storage driver (its mailbox, once registered, is the `sysabi::blk` one).
+    pub blk: bool,
     probe_base: Option<u64>,
 }
 static GRANTS: spin::Mutex<Vec<Grant>> = spin::Mutex::new(Vec::new());
@@ -94,7 +98,7 @@ static NIC_EPOCH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32:
 pub fn nic_with<R>(f: impl FnOnce(u64) -> R) -> Option<R> {
     without_interrupts(|| {
         let g = GRANTS.lock();
-        let base = g.iter().find_map(|g| g.mailbox)?;
+        let base = g.iter().filter(|g| g.nic).find_map(|g| g.mailbox)?;
         Some(f(base))
     })
 }
@@ -153,6 +157,39 @@ fn nic_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
     });
     if ok.get() { log(format!("[ ok ] drivers: pid {} registered its network mailbox ({} KiB DMA, {} slots each way)", pid, BYTES / 1024, SLOTS)); }
     else { log(format!("[deny] drivers: pid {} sent an invalid network mailbox request", pid)); }
+}
+
+/// Runs `f(mailbox, pid)` for the storage driver of the controller at `bdf`, holding the grant lock with
+/// interrupts off so the memory cannot be freed underneath it. None when no driver has registered one.
+pub fn blk_with<R>(bdf: (u8, u8, u8), f: impl FnOnce(u64, u32) -> R) -> Option<R> {
+    without_interrupts(|| {
+        let g = GRANTS.lock();
+        let g = g.iter().find(|g| g.blk && (g.bus, g.dev, g.func) == bdf)?;
+        Some(f(g.mailbox?, g.pid))
+    })
+}
+
+fn blk_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
+    use proc::sysabi::blk::*;
+    let is_blk = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.blk && g.probe_base.is_none() && g.mailbox.is_none()));
+    let ok = core::cell::Cell::new(false);
+    proc::answer(pid, |sp| {
+        if !is_blk || op != 0 || va % 4096 != 0 || va < DMA_BASE || va + BYTES as u64 > DMA_BASE + sp.dma_bytes as u64 { return (u64::MAX, None); }
+        let Some(base) = sp.translate(va) else { return (u64::MAX, None) };
+        for i in 1..PAGES as u64 {
+            if sp.translate(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
+        }
+        unsafe {
+            core::ptr::write_bytes(base as *mut u8, 0, HEADER_BYTES);
+            core::ptr::write_volatile((base + O_MAGIC as u64) as *mut u32, MAGIC);
+            core::ptr::write_volatile((base + O_EPOCH as u64) as *mut u32, 1);
+        }
+        without_interrupts(|| { if let Some(g) = GRANTS.lock().iter_mut().find(|g| g.pid == pid) { g.mailbox = Some(base); } });
+        ok.set(true);
+        (0, None)
+    });
+    if ok.get() { log(format!("[ ok ] drivers: pid {} registered its storage mailbox ({} KiB DMA)", pid, BYTES / 1024)); }
+    else { log(format!("[deny] drivers: pid {} sent an invalid storage mailbox request", pid)); }
 }
 
 /// A task ended: stop its device's DMA, then forget the grant.
@@ -253,6 +290,7 @@ pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(S
                 proc::answer(r.pid, |sp| { sp.map_shared(SCREEN_BASE, phys, len); (0, Some((ptr, b))) });
             }
             proc::SYS_NIC => nic_register(r.pid, r.a, r.b, log),
+            proc::SYS_BLK => blk_register(r.pid, r.a, r.b, log),
             _ => proc::answer(r.pid, |_| (u64::MAX, None)),
         }
     }
@@ -260,6 +298,8 @@ pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(S
 
 /// Marker the hardware scan leaves on adapters whose driver runs in ring 3.
 pub const NET_PENDING: &str = "user-mode (starting)";
+/// The same for storage controllers (their driver is built into the kernel image).
+pub const BLK_PENDING: &str = "user-mode storage (starting)";
 
 /// A driver the kernel started.
 pub struct Running { pub entry: Entry, pub image: Vec<u8>, pub slot: String, pub pid: u32, pub restarts: u32, pub dev: pci::Dev }
@@ -298,12 +338,12 @@ impl Drivers {
             Err(e) => { log(format!("[warn] native GPU live probe: {}", e)); return; }
         };
         let grant = Grant { pid, bus: dev.bus, dev: dev.dev, func: dev.func, vendor: dev.vendor, device: dev.device,
-            irq: dev.irq, bars: [(0, 0, false); 6], display: false, nic: false, mailbox: None, probe_base: Some(base) };
+            irq: dev.irq, bars: [(0, 0, false); 6], display: false, nic: false, mailbox: None, blk: false, probe_base: Some(base) };
         without_interrupts(|| GRANTS.lock().push(grant));
         self.media = Some(String::from("UEFI boot volume"));
         let entry = Entry { name: NATIVE_PROBE_NAME.into(), file: NATIVE_PROBE_NAME.into(),
             id: aurora_drvpack::Id::Exact(dev.vendor, dev.device), version: 0,
-            probe: true, desc: "Intel Haswell read-only display probe; firmware scanout retained".into() };
+            probe: true, desc: "Intel Haswell read-only display probe; firmware scanout retained".into(), builtin: false };
         self.list.push(Running { entry, image, slot: dev.slot(), pid, restarts: 0, dev: dev.clone() });
         log(format!("[ ok ] native GPU live probe: started {} for {} as pid {} (ring 3)", NATIVE_PROBE_NAME, dev.slot(), pid));
         proc::release(pid);
@@ -324,7 +364,8 @@ impl Drivers {
         }
         d.dev.enable();
         let bars = d.dev.bars();
-        let g = Grant { pid, bus: d.dev.bus, dev: d.dev.dev, func: d.dev.func, vendor: d.dev.vendor, device: d.dev.device, irq: d.dev.irq, bars, display: d.dev.class == 3, nic: d.dev.class == 2, mailbox: None, probe_base: None };
+        let g = Grant { pid, bus: d.dev.bus, dev: d.dev.dev, func: d.dev.func, vendor: d.dev.vendor, device: d.dev.device, irq: d.dev.irq, bars, display: d.dev.class == 3, nic: d.dev.class == 2, mailbox: None,
+            blk: (d.dev.class, d.dev.subclass) == (1, 6), probe_base: None };
         without_interrupts(|| GRANTS.lock().push(g));
         proc::release(pid);
         d.pid = pid;
@@ -401,6 +442,43 @@ impl Drivers {
         }
     }
 
+    /// Storage controllers the hardware scan left for ring 3: one process per controller, from the signed copy
+    /// `elf` built into the kernel. Serves each driver's setup calls until it reports ready (or 10 s pass),
+    /// then returns its disks.
+    pub fn start_block(&mut self, name: &str, elf: &[u8], pci: &mut [pci::Dev], topology: crate::intel_media::Topology,
+                       log: &mut dyn FnMut(String)) -> Vec<crate::ublk::UserBlock> {
+        use crate::arch::idt::TICKS;
+        use core::sync::atomic::Ordering::Relaxed;
+        let mut out = Vec::new();
+        for dev in pci.iter_mut().filter(|d| d.driver == BLK_PENDING) {
+            let entry = Entry { name: name.into(), file: name.into(), id: aurora_drvpack::Id::Compatible(dev.class, dev.subclass),
+                version: 1, probe: false, desc: String::from("AHCI SATA controller"), builtin: true };
+            let mut r = Running { entry, image: elf.to_vec(), slot: dev.slot(), pid: 0, restarts: 0, dev: dev.clone() };
+            let pid = match Self::launch(&mut r) {
+                Ok(pid) => pid,
+                Err(e) => { dev.driver = "no driver (start failed)"; log(format!("[fail] drivers: {}: {}", name, e)); continue; }
+            };
+            dev.driver = "user-mode driver";
+            log(format!("[ ok ] drivers: started {} for {} {} as pid {} (ring 3, built-in signed driver, {} bytes)", name, r.slot, r.entry.desc, pid, elf.len()));
+            let bdf = (dev.bus, dev.dev, dev.func);
+            let t0 = TICKS.load(Relaxed);
+            loop {
+                serve(topology, log);
+                if crate::ublk::ready(bdf) || !proc::alive(pid) || TICKS.load(Relaxed) > t0 + 1000 { break; }
+                core::hint::spin_loop();
+            }
+            match crate::ublk::discover(bdf) {
+                Some(disks) => {
+                    log(format!("[ ok ] {} {}: {} SATA disk(s), ready after {} ms", name, r.slot, disks.len(), (TICKS.load(Relaxed) - t0) * 10));
+                    out.extend(disks);
+                }
+                None => log(format!("[fail] {} {}: the driver did not report ready{}", name, r.slot, if proc::alive(pid) { "" } else { " (it ended)" })),
+            }
+            self.list.push(r);
+        }
+        out
+    }
+
     /// Restarts drivers that ended, up to three times each.
     pub fn watch(&mut self, log: &mut dyn FnMut(String)) {
         for d in self.list.iter_mut() {
@@ -424,7 +502,7 @@ impl Drivers {
         for d in &self.list {
             let active = d.pid != 0 && proc::alive(d.pid);
             let st = if active { "running" } else if d.entry.probe { "exited" } else { "stopped" };
-            let from = if d.entry.probe { "UEFI boot volume:/aurora/drivers" } else { SYSTEM_DIR };
+            let from = if d.entry.probe { "UEFI boot volume:/aurora/drivers" } else if d.entry.builtin { "kernel image" } else { SYSTEM_DIR };
             v.push(format!("  {:<13} {:<9} {:>3}  {:<9} {:>8}  {}/{}", d.entry.name, d.slot, d.pid, st, d.restarts, from, d.entry.file));
             v.push(format!("\u{2}                {}, ring 3, {} bytes, signed", d.entry.desc, d.image.len()));
         }

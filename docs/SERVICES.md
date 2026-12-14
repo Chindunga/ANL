@@ -6,8 +6,10 @@ on kernel ABI 1.4, and `userland/src/bin/initd.rs` is the program in `/bin`.
 
 ## Boot
 
-The kernel starts initd as the first process, pid 1, right after the file
-system is mounted and before the user-mode drivers, the shell and sign-in. It
+The kernel starts initd as the first service process, pid 1, right after the file
+system is mounted and before the packaged user-mode drivers, the shell and sign-in (the
+built-in storage driver starts earlier, because the file system is behind it, but pid 1
+is kept for initd). It
 runs in ring 3 under the system account (`system`, uid 901), and so do the
 services it starts. The boot log shows:
 

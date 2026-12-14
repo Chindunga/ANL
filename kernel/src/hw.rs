@@ -2,7 +2,7 @@
 //! the reports behind the shell's hardware calls (0x70..0x75).
 pub type Shared<T> = alloc::rc::Rc<core::cell::RefCell<T>>;
 pub fn shared<T>(t: T) -> Shared<T> { alloc::rc::Rc::new(core::cell::RefCell::new(t)) }
-use crate::drivers::{acpi::Acpi, ahci, nic, ehci::Ehci, hda::Hda, stack::Net, nvme::Nvme, pci, pci_caps, uhci::Uhci, usb::Bus, xhci::{self, Xhci}};
+use crate::drivers::{acpi::Acpi, nic, ehci::Ehci, hda::Hda, stack::Net, nvme::Nvme, pci, pci_caps, uhci::Uhci, usb::Bus, xhci::{self, Xhci}};
 use crate::paging;
 use alloc::format;
 use alloc::string::String;
@@ -26,7 +26,7 @@ pub struct Hw {
 }
 
 /// A disk candidate for the root volume.
-pub enum Probe { Ahci(ahci::Disk), Nvme(Nvme) }
+pub enum Probe { User(crate::ublk::UserBlock), Nvme(Nvme) }
 
 fn drivers_hda_kib() -> usize { crate::drivers::hda::BUF_BYTES / 1024 }
 
@@ -44,15 +44,8 @@ pub fn bring_up(acpi: Option<Acpi>, probe_only: bool, log: &mut dyn FnMut(String
         if probe_only && d.class != 0x03 { continue; }
         match (d.class, d.subclass, d.prog_if) {
             (0x01, 0x06, 0x01) => {
-                bind(d, "ahci");
-                let abar = d.bar(5);
-                paging::map_mmio(abar, 0x2000);
-                let (vs, found) = ahci::init(abar);
-                log(format!("[ ok ] AHCI {}.{} at {:#x}: {} SATA disk(s)", vs >> 16, (vs >> 8) & 0xFF, abar, found.len()));
-                for k in found {
-                    log(format!("[ ok ]   sata{}: {} {} MiB", k.port, k.model, k.mib()));
-                    disks.push(Probe::Ahci(k));
-                }
+                // AHCI is driven by a signed ring-3 driver built into the kernel, started before the root mounts.
+                d.driver = crate::udrv::BLK_PENDING;
             }
             (0x01, 0x08, 0x02) => {
                 bind(d, "nvme");
@@ -168,13 +161,13 @@ pub fn pci_label(d: &pci::Dev) -> String {
 impl Probe {
     pub fn describe(&self) -> String {
         match self {
-            Probe::Ahci(d) => format!("sata{}  {}  {} MiB  AHCI DMA", d.port, d.model, d.mib()),
+            Probe::User(d) => format!("sata{}  {}  {} MiB  AHCI DMA, ring-3 driver", d.port, d.model, d.mib()),
             Probe::Nvme(n) => format!("nvme0n1  {}  {} MiB  NVMe", n.model, n.mib()),
         }
     }
     pub fn first_block(&mut self) -> Option<Vec<u8>> {
         let mut b = alloc::vec![0u8; aurafs::BLOCK];
-        let ok = match self { Probe::Ahci(d) => d.read_block(0, &mut b).is_ok(), Probe::Nvme(n) => n.read_block(0, &mut b).is_ok() };
+        let ok = match self { Probe::User(d) => d.read_block(0, &mut b).is_ok(), Probe::Nvme(n) => n.read_block(0, &mut b).is_ok() };
         if ok { Some(b) } else { None }
     }
 }

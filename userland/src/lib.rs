@@ -502,7 +502,10 @@ pub mod drv {
     const SYS_PROBE_READ: u64 = 0x86;
     const SYS_VCS_PROBE: u64 = 0x87;
     const SYS_NIC: u64 = 0x88;
+    const SYS_BLK: u64 = 0x89;
 
+    /// Storage drivers: hands the kernel the DMA mailbox (`sysabi::blk` layout) it posts disk requests through.
+    pub fn blk_register(va: u64) -> bool { syscall(SYS_BLK, 0, va) == 0 }
     /// Network drivers: hands the kernel the DMA mailbox (`sysabi::nic` layout) it exchanges frames through.
     pub fn nic_register(va: u64) -> bool { syscall(SYS_NIC, 0, va) == 0 }
 
@@ -567,5 +570,6 @@ pub mod drv {
     #[inline(always)] pub fn wr8(a: u64, v: u8) { unsafe { core::ptr::write_volatile(a as *mut u8, v) } }
     #[inline(always)] pub fn wr16(a: u64, v: u16) { unsafe { core::ptr::write_volatile(a as *mut u16, v) } }
     #[inline(always)] pub fn wr32(a: u64, v: u32) { unsafe { core::ptr::write_volatile(a as *mut u32, v) } }
+    #[inline(always)] pub fn rd64(a: u64) -> u64 { rd32(a) as u64 | (rd32(a + 4) as u64) << 32 }
     #[inline(always)] pub fn wr64(a: u64, v: u64) { wr32(a, v as u32); wr32(a + 4, (v >> 32) as u32); }
 }

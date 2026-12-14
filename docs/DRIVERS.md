@@ -144,16 +144,17 @@ Real captures: [sign-in](screenshots/qemu-36-virtio-signin.png),
 
 ## Limits, plainly
 
-- Only the two virtual display drivers and the e1000 Ethernet driver are in user mode. AHCI, NVMe, USB and
-  HD Audio are still in the kernel and still ship inside the kernel image.
+- In user mode: the two virtual display drivers, the e1000 Ethernet driver and the AHCI (SATA) storage
+  driver. NVMe, USB, HD Audio and PS/2 are still in the kernel; [USERSPACE-MIGRATION.md](USERSPACE-MIGRATION.md)
+  has the order they move in.
 - Selection is boot-time PCI only. No live Plug and Play rebinding, driver
   update service, Windows `.sys` loading, or WDDM/KMDF/UMDF ABI compatibility.
 - The driver polls; there are no interrupts for user-mode drivers yet.
 - 2D only: no 3D (virgl or Venus), no hardware cursor, one scanout, fixed
   1280x800 (the size the firmware set).
-- There is no IOMMU support, so a driver's device could still be told to DMA
-  anywhere. Signing limits which programs may be drivers, and the kernel
-  limits what they can map, but the device itself is not confined.
+- Without a VT-d IOMMU a driver's device could still be told to DMA anywhere.
+  Signing limits which programs may be drivers, and the kernel limits what
+  they can map, but only the IOMMU confines the device itself.
 - It has only been tested on QEMU. Native drivers for Intel, AMD or NVIDIA
   GPUs do not drive the desktop yet. The separate
   [Intel Haswell native bring-up image](NATIVE-GPU.md) probes firmware display
@@ -180,3 +181,60 @@ adapter and acknowledges, then DHCP runs again. Frames are polled; there are no
 interrupts. Without an IOMMU a ring-3 driver can still make its device DMA to
 any memory, so this move removes driver code from the kernel but is not DMA
 isolation. Disk, USB, audio and input drivers remain in the kernel.
+
+## AHCI (storage, ring 3)
+
+`userland/src/bin/ahci.rs` drives AHCI SATA controllers (PCI class 01:06:01).
+It is the first storage driver outside the kernel. Unlike the packaged drivers
+it is built into the kernel image (`BOOT_DRIVERS` in `kernel/src/main.rs`),
+because the driver store and `/bin` are on the disk it serves. It is still
+an ordinary signed program: the kernel checks its signature and the
+revocation list before starting it, measures it into the boot PCR, and never
+installs it in `/bin`, so nobody else can start it.
+
+At boot the hardware scan marks each AHCI controller and starts one driver
+process per controller (uid 900, the driver filter only). With an IOMMU the
+controller starts in an empty DMA domain. The kernel serves the driver's setup
+calls (`dev`, `map` of BAR 5, `dma`, and `blk` to register its mailbox) until it
+reports ready, at most 10 s, then reads its disk table and mounts the root
+volume through it.
+
+The mailbox (`sysabi::blk`, 132 KiB) is a 4 KiB header plus a 128 KiB data
+area:
+
+- the header holds the magic, ready flag, reset epoch and acknowledgement, a
+  heartbeat, a disk table (up to 8 disks: size in 4 KiB blocks, TRIM and SMART
+  flags, port, model, serial), and one request slot (sequence, done, operation,
+  disk, block, count, status, result);
+- operations are read and write (up to 32 blocks), flush, TRIM and SMART health
+  (returned as text lines);
+- the controller moves data directly to or from the data area, so the driver
+  copies nothing.
+
+The kernel posts one request at a time, wakes the driver early from its idle
+sleep, and waits. The driver is not trusted:
+
+- the kernel checks every block range itself and reads only fixed offsets;
+- it touches the mailbox only under the grant lock, so a driver that ends
+  cannot free it mid-copy;
+- health text is filtered to printable ASCII, 64 lines of 160 characters;
+- a driver that crashes, is restarted, or does not answer within 30 s fails the
+  request with an I/O error instead of stalling the kernel. The kernel restarts
+  it (three times at most), and the disk works again once the new process
+  reports ready.
+
+After wake from sleep the kernel first restores DMA remapping and the
+application processors that user-mode drivers run on. It then raises the
+mailbox epoch; the driver enables AHCI again, reprograms every port, checks each
+disk with IDENTIFY, and acknowledges.
+
+Limits:
+
+- Requests are polled, one at a time per controller, so there is no command
+  queueing (NCQ).
+- SATA port hot plug is not handled.
+- On a machine with one CPU, the driver runs only when the timer preempts the
+  waiting kernel, so each request costs at least one 10 ms tick.
+- The file systems are still in the kernel, so the kernel still sees every
+  block; what moved out is the code that programs the controller and parses
+  its replies.

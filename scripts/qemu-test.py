@@ -3,7 +3,7 @@
 q35 machine (SATA root disk, NVMe, xHCI USB keyboard/mouse/flash drive, e1000).
 Drives input through the QEMU monitor (QEMU routes it to the USB HID devices),
 waits on the kernel's serial trace, and captures screendumps into target/shots/."""
-import os, re, shutil, socket, subprocess, sys, time, functools
+import os, tempfile, re, shutil, socket, subprocess, sys, time, functools
 print = functools.partial(print, flush=True)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -2099,6 +2099,24 @@ def fde_smoke():
     if b"AURAFDE1" in raw: failures.append("an encryption header survived the erase")
 
 
+def make_nvme_fixture(path):
+    """The NVMe data disk as scripts/run.sh first creates it (GPT, FAT32 AURORA-DATA, the sample files)."""
+    if os.path.exists(path): os.remove(path)
+    with open(path, "wb") as f: f.truncate(64 * 1024 * 1024)
+    subprocess.run(["sfdisk", "-q", path], input='label: gpt\nstart=2048, size=124928, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name="Aurora Data"\n',
+                   text=True, check=True)
+    subprocess.run(["mkfs.fat", "-F", "32", "-s", "1", "-n", "AURORA-DATA", "--offset", "2048", path, "62464"], capture_output=True, check=True)
+    env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
+    with tempfile.TemporaryDirectory() as t:
+        files = {"Read me first.txt": "Written on the host by mtools. AuroraOS reads and edits this FAT32 volume.\n",
+                 "Holiday plan 2027.md": "Victoria Falls, Hwange, Kariba\n", "budget.csv": "month,amount\nJan,120\nFeb,95\n"}
+        for name, text in files.items():
+            with open(os.path.join(t, name), "w") as f: f.write(text)
+        img = path + "@@1M"
+        subprocess.run(["mmd", "-i", img, "::/Photos", "::/Projects"], env=env, check=True)
+        subprocess.run(["mcopy", "-i", img, os.path.join(t, "Read me first.txt"), os.path.join(t, "budget.csv"), "::/"], env=env, check=True)
+        subprocess.run(["mcopy", "-i", img, os.path.join(t, "Holiday plan 2027.md"), "::/Projects/"], env=env, check=True)
+
 def storage_smoke():
     """Drive health (SMART on SATA and NVMe), TRIM of free space that the host image really gives back."""
     def require(pat, after=0, t=60):
@@ -2112,7 +2130,7 @@ def storage_smoke():
     # A copy of the NVMe FAT32 disk with a lost cluster and a stale FSInfo free count, for `check repair`
     # (the driver recounts small volumes itself; fsck.fat checks the FSInfo afterwards).
     nvme = "target/storage-nvme.img"
-    shutil.copy("target/nvme-fat.img", nvme)
+    make_nvme_fixture(nvme)  # fresh: other suites move and delete files on target/nvme-fat.img
     part = 2048 * 512
     with open(nvme, "r+b") as f:
         f.seek(part); bpb = f.read(512)
@@ -2156,6 +2174,21 @@ def storage_smoke():
         q.run("read /media/aurora-data/budget.csv", r"out: Jan,120")
         q.run("check repair", r"out: /media/aurora-data \(FAT32\): nothing to repair")
         q.run("sync")
+        # The SATA driver runs in ring 3: ending it costs nothing but a restart, and the root disk keeps working.
+        m = re.search(r"drivers: started ahci for \S+ AHCI SATA controller as pid (\d+) \(ring 3", log())
+        if not m: failures.append("the AHCI driver was not started in ring 3")
+        else:
+            pid = m.group(1)
+            q.run("drivers", r"ahci\s+\S+\s+" + pid + r"\s+running\s+0\s+kernel image/ahci")
+            n = q.mark(); q.run(f"end {pid}", r"ended pid " + pid)
+            m2 = require(r"drivers: ahci \(pid " + pid + r"\) ended; restarted as pid (\d+) \(restart 1 of 3\)", n, 30)
+            require(r"drivers: pid " + m2.group(1) + r" registered its storage mailbox", n, 30)
+            time.sleep(1)
+            q.run("put ~/after-restart.txt disk still here", r"out: wrote")
+            q.run("sync")
+            q.run("read ~/after-restart.txt", r"out: disk still here")
+            q.run("drives health", r"out: [^\n]*system disk  SMART passed")
+            q.run("check", r"out: [^\n]*clean: no errors")
     finally:
         q.quit()
     subprocess.run(["dd", f"if={nvme}", f"of={nvme}.part", "bs=1M", "skip=1", "status=none"], check=True)
@@ -2177,7 +2210,10 @@ def hotswap_smoke():
     subprocess.run(f"truncate -s 32M {hot} && mkfs.fat -F 16 -n HOTSWAP {hot} >/dev/null", shell=True, check=True)
     with open("target/hotswap-note.txt", "w") as f: f.write("written before the drive went in\n")
     subprocess.run(["mcopy", "-i", hot, "target/hotswap-note.txt", "::/note.txt"], check=True, env=dict(os.environ, MTOOLS_SKIP_CHECK="1"))
-    q = Qemu("hotswap", args=["-device", "pcie-root-port,id=rp1,chassis=1,slot=1",
+    # Its own blank root disk: the shared one keeps PINs other suites changed.
+    root = "target/hotswap-root.img"
+    with open(root, "wb") as image: image.truncate(32 * 1024 * 1024)
+    q = Qemu("hotswap", DISK=root, args=["-device", "pcie-root-port,id=rp1,chassis=1,slot=1",
                               "-global", "ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off"])
     try:
         require(r"hotplug: PCIe slot \S+ \(bus \w+\) watched for drives", 0, 240)
