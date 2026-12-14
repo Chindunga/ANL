@@ -6,7 +6,6 @@
 //!
 //! The hub port logic in [`hub_ports`] is shared with the xHCI driver, which
 //! keeps its own device contexts but uses the same hub requests.
-use super::xhci::Role;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -458,4 +457,20 @@ fn check_io(blocks: u64, lba: u64, bytes: usize) -> aurafs::Result<()> {
         return Err(aurafs::FsError::Io);
     }
     Ok(())
+}
+
+/// What a USB device is used as.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Role { Keyboard, Mouse, Storage, Other }
+
+/// HID usage ID -> (plain, shifted) character.
+pub fn usage_char(u: u8) -> Option<(char, char)> {
+    Some(match u {
+        0x04..=0x1D => { let c = (b'a' + u - 0x04) as char; (c, c.to_ascii_uppercase()) }
+        0x1E..=0x26 => { let d = (b'1' + u - 0x1E) as char; (d, b"!@#$%^&*("[(u - 0x1E) as usize] as char) }
+        0x27 => ('0', ')'), 0x2C => (' ', ' '), 0x2D => ('-', '_'), 0x2E => ('=', '+'), 0x2F => ('[', '{'),
+        0x30 => (']', '}'), 0x31 => ('\\', '|'), 0x33 => (';', ':'), 0x34 => ('\'', '"'), 0x35 => ('`', '~'),
+        0x36 => (',', '<'), 0x37 => ('.', '>'), 0x38 => ('/', '?'),
+        _ => return None,
+    })
 }

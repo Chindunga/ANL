@@ -48,6 +48,8 @@ pub const SYS_SCREEN: u64 = 0x85;
 pub const SYS_PROBE_READ: u64 = 0x86;
 pub const SYS_NIC: u64 = 0x88;
 pub const SYS_BLK: u64 = 0x89;
+pub const SYS_SND: u64 = 0x8a;
+pub const SYS_USB: u64 = 0x8b;
 /// Request one kernel-generated Intel VCS completion probe, with no arguments.
 pub const SYS_VCS_PROBE: u64 = 0x87;
 pub const DEV_BASE: u64 = USER_BASE + 0x20_0000_0000;
@@ -817,7 +819,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             f.rax = 0;
             switch(&mut s, cpu, rsp)
         }
-        SYS_DEV | SYS_MAP | SYS_DMA | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE | SYS_NIC | SYS_BLK if !(f.rax == SYS_SCREEN && f.rdi != 0) => {
+        SYS_DEV | SYS_MAP | SYS_DMA | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE | SYS_NIC | SYS_BLK | SYS_SND | SYS_USB if !(f.rax == SYS_SCREEN && f.rdi != 0) => {
             // Setup work allocates, so the kernel task does it (it owns the heap).
             let t = s.tasks[cur].as_mut().unwrap();
             if t.pid == 0 || !crate::udrv::granted(t.pid) { f.rax = u64::MAX; return rsp; }
@@ -2612,6 +2614,20 @@ pub fn set_prio(pid: u32, prio: u64) {
 /// Raises the pages a process the kernel started may map (before it runs).
 pub fn set_map_limit(pid: u32, pages: u64) {
     without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, pid) { if let Some(sp) = t.sp_mut() { sp.map_limit = pages; } } })
+}
+
+/// The process `pid` and all its threads ended and no CPU runs any of them any more, so nothing of it
+/// can touch its device again (used to release a storage driver's grant before the main loop collects it).
+pub fn dead_and_off_cpu(pid: u32) -> bool {
+    without_interrupts(|| {
+        let s = SCHED.lock();
+        let mut found = false;
+        for t in s.tasks.iter().flatten().filter(|t| !t.idle && (t.pid == pid || (t.group == pid && t.share != 0))) {
+            if t.state != State::Dead || t.on != NONE { return false; }
+            found |= t.pid == pid;
+        }
+        found
+    })
 }
 
 pub fn alive(pid: u32) -> bool {

@@ -144,8 +144,8 @@ Real captures: [sign-in](screenshots/qemu-36-virtio-signin.png),
 
 ## Limits, plainly
 
-- In user mode: the two virtual display drivers, the e1000 Ethernet driver and the AHCI (SATA) storage
-  driver. NVMe, USB, HD Audio and PS/2 are still in the kernel; [USERSPACE-MIGRATION.md](USERSPACE-MIGRATION.md)
+- In user mode: the two virtual display drivers, the e1000 Ethernet driver, the AHCI (SATA) and NVMe
+  storage drivers, the HD Audio driver and the xHCI USB driver. EHCI, UHCI and PS/2 are still in the kernel; [USERSPACE-MIGRATION.md](USERSPACE-MIGRATION.md)
   has the order they move in.
 - Selection is boot-time PCI only. No live Plug and Play rebinding, driver
   update service, Windows `.sys` loading, or WDDM/KMDF/UMDF ABI compatibility.
@@ -180,7 +180,7 @@ restarts and S3. After wake the kernel raises the epoch; the driver resets the
 adapter and acknowledges, then DHCP runs again. Frames are polled; there are no
 interrupts. Without an IOMMU a ring-3 driver can still make its device DMA to
 any memory, so this move removes driver code from the kernel but is not DMA
-isolation. Disk, USB, audio and input drivers remain in the kernel.
+isolation. The storage, sound and xHCI USB drivers have moved to ring 3 since (below).
 
 ## AHCI (storage, ring 3)
 
@@ -218,10 +218,15 @@ sleep, and waits. The driver is not trusted:
 - it touches the mailbox only under the grant lock, so a driver that ends
   cannot free it mid-copy;
 - health text is filtered to printable ASCII, 64 lines of 160 characters;
-- a driver that crashes, is restarted, or does not answer within 30 s fails the
-  request with an I/O error instead of stalling the kernel. The kernel restarts
-  it (three times at most), and the disk works again once the new process
-  reports ready.
+- a driver that crashes or is ended does not fail the file system: the request
+  that finds it gone brings it back itself (every disk request runs on the
+  kernel's main loop, which would otherwise wait on its own restart). It
+  releases the old grant once the task is off every CPU, starts the
+  replacement, answers its setup calls and sends the request again, waiting at
+  most 15 s for the new driver to report ready. This matters because AuraFS
+  treats a failed write during a commit as fatal until the next mount;
+- a driver that stays alive but does not answer within 30 s fails the request
+  with an I/O error instead of stalling the kernel. Restarts stop after three.
 
 After wake from sleep the kernel first restores DMA remapping and the
 application processors that user-mode drivers run on. It then raises the
@@ -238,3 +243,74 @@ Limits:
 - The file systems are still in the kernel, so the kernel still sees every
   block; what moved out is the code that programs the controller and parses
   its replies.
+
+## NVMe (storage, ring 3)
+
+`userland/src/bin/nvme.rs` drives NVMe controllers (class 01:08:02) the same way: built into the kernel
+image, one process per controller, the controller confined by the IOMMU, and the same `blk` mailbox. The
+driver sets up the admin queue and one I/O queue pair in its own DMA pages, then identifies the controller
+and namespace 1. It serves:
+
+- reads and writes of up to 32 blocks in one command, through a PRP list over the mailbox's data area,
+  within the controller's largest transfer (MDTS);
+- flush;
+- Dataset Management with Deallocate (TRIM);
+- the SMART / Health log, as text.
+
+The disk table also carries the sector size and firmware revision.
+
+A drive hot-plugged into a PCIe slot gets its own driver process once the kernel has given it a memory
+window. An eject stops that process before the slot's power goes off, and a drive pulled out without an
+eject stops it too, so neither is restarted. After wake from sleep the driver resets the controller and
+sets its queues up again in the same memory.
+
+Limits: namespace 1 only, one I/O queue with one command in flight, polled.
+
+## HD Audio (sound, ring 3)
+
+`userland/src/bin/hda.rs` drives the first Intel HD Audio controller (class 04:03). It is built into the
+kernel image like the storage drivers, started after them, and confined by the IOMMU. It owns the
+controller: reset, the CORB and RIRB verb rings, the codec walk (an output pin, speaker first, then
+headphones, then line out, the DAC that reaches it directly or through one mixer, powered and unmuted at
+0 dB, EAPD on) and one 48 kHz 16-bit stereo output stream.
+
+The kernel and the driver share one mailbox in the driver's DMA memory (`snd`, call 0x8A, layout
+`sysabi::snd`): a header page and the 512 KiB PCM ring the stream plays from. The kernel's media player
+writes sound pages into the ring and posts one command at a time (start, pause, stop, codec id). The
+controller writes its own play position into the header (its DMA position buffer), so the kernel's
+playback clock comes from the device, not from the driver. The kernel reads fixed offsets only, checks
+the stream index, filters the setup log, and touches the ring only under the grant lock.
+
+A driver that ends is restarted like the others; the next call sees the new process and starts from a
+silent ring. After wake from sleep, or from D3hot, the kernel raises the mailbox epoch and the driver sets
+the controller and codec up again.
+
+Limits: output only, one stream, no volume control, polled.
+
+## xHCI (USB, ring 3)
+
+`userland/src/bin/xhci.rs` drives the xHCI controller (class 0C:03, interface 30). It is built into the
+kernel image like the storage and sound drivers, started after them, and confined by the IOMMU. Code it
+will share with the EHCI and UHCI drivers (DMA arena, descriptor parsing, the two mailboxes) is in
+`userland/src/usbcore.rs`. It owns the controller: BIOS hand-off, reset, scratchpad, command and event
+rings, port reset, Enable Slot / Address Device, descriptors, Set Configuration, hubs (route strings, up to
+five deep), HID boot keyboards and mice (interrupt-IN endpoints, 16 reports in flight each) and mass
+storage (Bulk-Only Transport, SCSI INQUIRY, READ CAPACITY with unit-attention retry, READ(10), WRITE(10),
+SYNCHRONIZE CACHE). Every address the controller sees is a device address of the driver's DMA memory.
+
+The kernel and the driver share two mailboxes:
+
+- `usb` (call 0x8B, layout `sysabi::usb`): a ring of 64 HID boot reports (keyboard or mouse, 8 bytes each)
+  and the device list as text, which `usb` prints. The kernel turns keyboard reports into key presses and
+  mouse reports into pointer motion; it reads only fixed-size records and printable text.
+- `blk` (call 0x89): each USB stick is one disk of the disk table, served like any other `ublk` disk, so
+  block ranges are checked by the kernel and the block cache sits in front of it. A stick that arrives or
+  leaves (port status change) changes the table and raises its change counter; the kernel mounts the new
+  stick as `usb<slot>` or drops the one that left.
+
+A driver that ends is restarted like the others; a disk request in flight is sent again to the
+replacement, and sticks that are still plugged in keep their mounts. After wake from sleep the kernel
+raises both mailbox epochs and the driver resets the controller and enumerates the bus again.
+
+Limits: one xHCI controller, polled (input is read every 5 ms when the bus is idle), 512-byte-sector sticks
+only, no isochronous transfers. EHCI and UHCI are still in the kernel.

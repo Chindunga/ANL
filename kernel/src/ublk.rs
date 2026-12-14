@@ -23,17 +23,31 @@ use core::sync::atomic::{fence, Ordering};
 
 /// Longest a request may take (TRIM of a large range and FLUSH of a big cache included), in 10 ms ticks.
 const TIMEOUT_TICKS: u64 = 3000;
+/// How long a request waits for a restarted driver to set its controller up again.
+const RECOVER_TICKS: u64 = 1500;
+
+enum Attempt { Done(Result<(), FsError>), Lost(u32) }
 /// One request at a time across all user-mode disks (each controller has one request slot).
 static IO: spin::Mutex<()> = spin::Mutex::new(());
+/// Failed requests logged so far (the first 16 are).
+static FAILS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 pub struct UserBlock {
     bdf: (u8, u8, u8),
     index: u32,
-    pub port: u32,
+    /// The controller's port (a USB driver's id for the stick).
+    port: u32,
     blocks: u64,
     trim: bool,
     smart: bool,
     pub model: String,
+    pub firmware: String,
+    /// The disk's own sector size in bytes (512 or 4096 in practice).
+    pub sector: u32,
+    /// Most blocks one request may move.
+    max: usize,
+    /// Device name in logs and `drives` ("sata2", "nvme0n1"); set by whoever starts the driver.
+    pub name: String,
 }
 
 fn rd32(b: u64, o: usize) -> u32 { unsafe { core::ptr::read_volatile((b + o as u64) as *const u32) } }
@@ -64,9 +78,12 @@ pub fn discover(bdf: (u8, u8, u8)) -> Option<Vec<UserBlock>> {
             let blocks = rd64(b, e + D_BLOCKS);
             if blocks == 0 || blocks > 1 << 40 { continue; } // at most 4 PiB; anything else is not a disk
             let flags = rd32(b, e + D_FLAGS);
-            v.push(UserBlock { bdf, index: i as u32, port: rd32(b, e + D_PORT).min(31), blocks,
+            let port = rd32(b, e + D_PORT).min(255);
+            let max = match rd32(b, e + D_MAX_BLOCKS) as usize { 0 => DATA_BLOCKS, m => m.min(DATA_BLOCKS) };
+            v.push(UserBlock { bdf, index: i as u32, port, blocks,
                 trim: flags & FLAG_TRIM != 0, smart: flags & FLAG_SMART != 0,
-                model: text(b, e + D_MODEL, 40) });
+                model: text(b, e + D_MODEL, 40), firmware: text(b, e + D_FIRMWARE, 8),
+                sector: rd32(b, e + D_SECTOR).clamp(512, 4096), max, name: alloc::format!("sata{}", port) });
         }
         Some(v)
     }).flatten()
@@ -74,6 +91,9 @@ pub fn discover(bdf: (u8, u8, u8)) -> Option<Vec<UserBlock>> {
 
 impl UserBlock {
     pub fn mib(&self) -> u64 { self.blocks / 256 }
+    pub fn port(&self) -> u32 { self.port }
+    /// The entry of the driver's disk table this disk is.
+    pub fn index(&self) -> u32 { self.index }
 
     /// Posts one request and waits for it. `put` fills the data area first; `take` reads it after success
     /// (with the result word). Both run under the grant lock.
@@ -81,10 +101,39 @@ impl UserBlock {
         let Some(_one) = IO.try_lock() else { return Err(FsError::Busy) };
         // A machine with one CPU runs the driver only when the timer can preempt this wait.
         if !x86_64::instructions::interrupts::are_enabled() && crate::smp::online() < 2 { return Err(FsError::Io); }
+        let mut take = take;
+        let mut lost = 0;
+        loop {
+            // A driver that ended is brought back here, and the request is sent again to its replacement:
+            // a file system must not see a failed write just because its driver was restarted.
+            let t0 = TICKS.load(Ordering::Relaxed);
+            loop {
+                // (SCHED is never taken under the grant lock: ask about the pid after it is let go.)
+                let ready = crate::udrv::blk_with(self.bdf, |b, pid| (rd32(b, O_MAGIC) == MAGIC && rd32(b, O_READY) == 1).then_some(pid)).flatten();
+                if ready.is_some_and(crate::proc::alive) { break; }
+                if !crate::udrv::recover_blk(self.bdf) || TICKS.load(Ordering::Relaxed) > t0 + RECOVER_TICKS {
+                    crate::serial::write_line(&alloc::format!("[fail] storage: no working driver for disk {} after {} s", self.name, RECOVER_TICKS / 100));
+                    return Err(FsError::Io);
+                }
+                for _ in 0..256 { core::hint::spin_loop(); }
+            }
+            match self.once(op, lba, count, put, &mut take) {
+                Attempt::Done(r) => return r,
+                Attempt::Lost(pid) => {
+                    lost += 1;
+                    crate::serial::write_line(&alloc::format!("[warn] storage: driver pid {} ended during a request to {}; {}", pid, self.name,
+                        if lost <= 2 { "sending it again to its replacement" } else { "giving up" }));
+                    if lost > 2 { return Err(FsError::Io); }
+                }
+            }
+        }
+    }
+
+    /// Posts the request once and waits for the answer.
+    fn once(&self, op: u32, lba: u64, count: u64, put: Option<&[u8]>, take: &mut Option<&mut dyn FnMut(u64, u32)>) -> Attempt {
         let posted = crate::udrv::blk_with(self.bdf, |b, pid| {
-            if rd32(b, O_MAGIC) != MAGIC || rd32(b, O_READY) != 1 { return None; }
             let seq = rd32(b, O_SEQ);
-            if rd32(b, O_DONE) != seq { return None; } // an earlier request that timed out is still running
+            if rd32(b, O_DONE) != seq { return Err(pid); } // an earlier request that timed out is still running
             wr32(b, O_OP, op);
             wr32(b, O_DISK, self.index);
             wr64(b, O_LBA, lba);
@@ -94,35 +143,48 @@ impl UserBlock {
             fence(Ordering::SeqCst);
             let next = seq.wrapping_add(1);
             wr32(b, O_SEQ, next);
-            Some((pid, next))
-        }).flatten();
-        let Some((pid, seq)) = posted else { return Err(FsError::Io) };
+            Ok((pid, next))
+        });
+        let (pid, seq) = match posted {
+            Some(Ok(p)) => p,
+            Some(Err(pid)) => {
+                crate::serial::write_line(&alloc::format!("[warn] storage: driver pid {} is still busy with a request that timed out", pid));
+                return Attempt::Done(Err(FsError::Io));
+            }
+            None => return Attempt::Lost(0),
+        };
         crate::proc::nudge(pid);
         let t0 = TICKS.load(Ordering::Relaxed);
-        let mut take = take;
         let mut spins = 0u64;
         loop {
             let r = crate::udrv::blk_with(self.bdf, |b, p| {
-                if p != pid { return Some(Err(FsError::Io)); } // the driver was restarted: the request is lost
+                if p != pid { return Some(Attempt::Lost(pid)); }
                 if rd32(b, O_DONE) != seq { return None; }
                 fence(Ordering::SeqCst);
-                Some(match rd32(b, O_STATUS) {
+                Some(Attempt::Done(match rd32(b, O_STATUS) {
                     ST_OK => { if let Some(f) = take.as_mut() { f(b + DATA_AT as u64, rd32(b, O_RESULT)); } Ok(()) }
                     ST_UNSUPPORTED => Err(FsError::Unsupported),
-                    _ => Err(FsError::Io),
-                })
+                    st => {
+                        if FAILS.fetch_add(1, Ordering::Relaxed) < 16 {
+                            crate::serial::write_line(&alloc::format!("[warn] storage: driver pid {} failed {} of block {} on {} (status {})",
+                                pid, match op { OP_READ => "a read", OP_WRITE => "a write", OP_FLUSH => "a flush", OP_TRIM => "a trim", _ => "a request" },
+                                lba, self.name, st));
+                        }
+                        Err(FsError::Io)
+                    }
+                }))
             });
             match r {
-                None => return Err(FsError::Io), // the driver is gone
-                Some(Some(done)) => return done,
+                None => return Attempt::Lost(pid),
+                Some(Some(a)) => return a,
                 Some(None) => {}
             }
             spins += 1;
             if spins % 4096 == 0 {
-                if !crate::proc::alive(pid) { return Err(FsError::Io); }
+                if !crate::proc::alive(pid) { return Attempt::Lost(pid); }
                 if TICKS.load(Ordering::Relaxed) > t0 + TIMEOUT_TICKS || spins > 1 << 34 {
                     crate::serial::write_line(&alloc::format!("[fail] storage: driver pid {} did not answer a request in {} s", pid, TIMEOUT_TICKS / 100));
-                    return Err(FsError::Io);
+                    return Attempt::Done(Err(FsError::Io));
                 }
             }
             for _ in 0..32 { core::hint::spin_loop(); }
@@ -163,10 +225,10 @@ impl BlockDevice for UserBlock {
         self.request(OP_WRITE, n, 1, Some(&buf[..BLOCK]), None)
     }
     fn flush(&mut self) -> Result<(), FsError> { self.request(OP_FLUSH, 0, 0, None, None) }
-    fn max_run(&self) -> usize { DATA_BLOCKS }
+    fn max_run(&self) -> usize { self.max }
     fn read_blocks(&mut self, n: u64, buf: &mut [u8]) -> Result<(), FsError> {
         let count = buf.len() / BLOCK;
-        if count == 0 || count > DATA_BLOCKS || buf.len() % BLOCK != 0 { return Err(FsError::Io); }
+        if count == 0 || count > self.max || buf.len() % BLOCK != 0 { return Err(FsError::Io); }
         self.check(n, count as u64)?;
         let len = buf.len();
         self.request(OP_READ, n, count as u64, None, Some(&mut |data, _| unsafe {

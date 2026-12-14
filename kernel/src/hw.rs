@@ -2,7 +2,7 @@
 //! the reports behind the shell's hardware calls (0x70..0x75).
 pub type Shared<T> = alloc::rc::Rc<core::cell::RefCell<T>>;
 pub fn shared<T>(t: T) -> Shared<T> { alloc::rc::Rc::new(core::cell::RefCell::new(t)) }
-use crate::drivers::{acpi::Acpi, nic, ehci::Ehci, hda::Hda, stack::Net, nvme::Nvme, pci, pci_caps, uhci::Uhci, usb::Bus, xhci::{self, Xhci}};
+use crate::drivers::{acpi::Acpi, nic, ehci::Ehci, stack::Net, pci, pci_caps, uhci::Uhci, usb::{self, Bus}};
 use crate::paging;
 use alloc::format;
 use alloc::string::String;
@@ -12,8 +12,9 @@ use aurafs::{BlockDevice, Cred};
 pub struct Hw {
     pub pci: Vec<pci::Dev>,
     pub acpi: Option<Acpi>,
-    /// Shared with mounted USB sticks (see `usb::UsbDisk`).
-    pub xhci: Option<Shared<Xhci>>,
+    /// The xHCI controller's ring-3 driver (input reports, device list, sticks).
+    pub xhci: Option<crate::uusb::Host>,
+    /// EHCI/UHCI buses, shared with mounted USB sticks (see `usb::UsbDisk`).
     pub ehci: Vec<Shared<Bus<Ehci>>>,
     pub uhci: Vec<Shared<Bus<Uhci>>>,
     pub nic: Option<Net>,
@@ -21,14 +22,15 @@ pub struct Hw {
     pub drives: Vec<String>,
     pub audio: Vec<String>,
     /// The first HD Audio controller with a usable output path.
-    pub hda: Option<Hda>,
+    /// The ring-3 HD Audio driver's kernel side, once it reported ready.
+    pub hda: Option<crate::usnd::Hda>,
     pub gpu: Vec<String>,
 }
 
 /// A disk candidate for the root volume.
-pub enum Probe { User(crate::ublk::UserBlock), Nvme(Nvme) }
+pub enum Probe { User(crate::ublk::UserBlock) }
 
-fn drivers_hda_kib() -> usize { crate::drivers::hda::BUF_BYTES / 1024 }
+pub fn drivers_hda_kib() -> usize { crate::usnd::BUF_BYTES / 1024 }
 
 fn bind(d: &mut pci::Dev, name: &'static str) { d.driver = name; d.enable(); }
 
@@ -39,7 +41,9 @@ pub fn bring_up(acpi: Option<Acpi>, probe_only: bool, log: &mut dyn FnMut(String
     log(format!("[ ok ] PCI: {} functions on {} buses", devs.len(), {
         let mut b: Vec<u8> = devs.iter().map(|d| d.bus).collect(); b.dedup(); b.len() }));
     let mut hw = Hw { pci: Vec::new(), acpi, xhci: None, ehci: Vec::new(), uhci: Vec::new(), nic: None, net_log: Vec::new(), drives: Vec::new(), audio: Vec::new(), hda: None, gpu: Vec::new() };
-    let mut disks = Vec::new();
+    let disks = Vec::new();
+    let mut sound = false;
+    let mut usb_pending = false;
     for d in devs.iter_mut() {
         if probe_only && d.class != 0x03 { continue; }
         match (d.class, d.subclass, d.prog_if) {
@@ -48,32 +52,16 @@ pub fn bring_up(acpi: Option<Acpi>, probe_only: bool, log: &mut dyn FnMut(String
                 d.driver = crate::udrv::BLK_PENDING;
             }
             (0x01, 0x08, 0x02) => {
-                bind(d, "nvme");
-                let bar = d.bar(0);
-                paging::map_mmio(bar, 0x4000);
-                match Nvme::init(bar) {
-                    Some(n) => {
-                        log(format!("[ ok ] NVMe {}.{}: {} fw {}, {} MiB ({} B LBAs)", n.version >> 16, (n.version >> 8) & 0xFF,
-                            n.model, n.firmware, n.mib(), n.lba_size));
-                        disks.push(Probe::Nvme(n));
-                    }
-                    None => log(String::from("[fail] NVMe controller did not become ready")),
-                }
+                // NVMe too: its signed ring-3 driver is built into the kernel and started before the root mounts.
+                d.driver = crate::udrv::BLK_PENDING;
             }
             (0x01, 0x01, _) => { d.driver = "ata-pio"; }
-            (0x0C, 0x03, 0x30) => {
-                bind(d, "xhci");
-                let bar = d.bar(0);
-                paging::map_mmio(bar, 0x10000);
-                match Xhci::init(bar) {
-                    Some(mut x) => {
-                        x.enumerate();
-                        for l in x.log.drain(..) { log(format!("[ ok ] usb: {}", l)); }
-                        hw.xhci = Some(shared(x));
-                    }
-                    None => log(String::from("[fail] xHCI controller reset failed")),
-                }
+            (0x0C, 0x03, 0x30) if !usb_pending => {
+                // Driven by the signed ring-3 xhci driver built into the kernel, started once the other CPUs run.
+                d.driver = crate::udrv::USB_PENDING;
+                usb_pending = true;
             }
+            (0x0C, 0x03, 0x30) => { d.driver = "xhci (second controller, unused)"; }
             (0x0C, 0x03, 0x20) => {
                 bind(d, "ehci");
                 let bar = d.bar(0);
@@ -114,19 +102,10 @@ pub fn bring_up(acpi: Option<Acpi>, probe_only: bool, log: &mut dyn FnMut(String
             }
             (0x04, 0x03, _) => {
                 hw.audio.push(format!("{} {}", d.slot(), pci_label(d)));
-                if hw.hda.is_some() { d.driver = "hda (second controller, unused)"; continue; }
-                bind(d, "hda");
-                let bar = d.bar(0);
-                paging::map_mmio(bar, 0x4000);
-                match Hda::init(bar) {
-                    Some(mut h) => {
-                        for l in h.log.drain(..) { log(format!("[ ok ] audio: {}", l)); }
-                        if h.ready() { log(format!("[ ok ] audio: 48 kHz 16-bit stereo output stream ready on {} (DMA ring {} KiB, LPIB clock)", h.pin_kind, drivers_hda_kib())); }
-                        hw.hda = Some(h);
-                        log(crate::runtime_pm::track_hda(d));
-                    }
-                    None => log(String::from("[fail] HDA controller reset failed")),
-                }
+                // One controller is driven, by the signed ring-3 driver started once the other CPUs run.
+                if sound { d.driver = "hda (second controller, unused)"; continue; }
+                sound = true;
+                d.driver = crate::udrv::SND_PENDING;
             }
             (0x03, _, _) => { d.driver = "uefi-gop"; hw.gpu.push(format!("{} {}", d.slot(), pci_label(d))); }
             (0x06, _, _) => { d.driver = "bridge"; }
@@ -135,7 +114,6 @@ pub fn bring_up(acpi: Option<Acpi>, probe_only: bool, log: &mut dyn FnMut(String
     }
     if !probe_only { for l in crate::runtime_pm::suspend_unclaimed(&mut devs) { log(l); } }
     hw.pci = devs;
-    disks.sort_by_key(|p| matches!(p, Probe::Nvme(_)));
     (hw, disks)
 }
 
@@ -161,13 +139,13 @@ pub fn pci_label(d: &pci::Dev) -> String {
 impl Probe {
     pub fn describe(&self) -> String {
         match self {
-            Probe::User(d) => format!("sata{}  {}  {} MiB  AHCI DMA, ring-3 driver", d.port, d.model, d.mib()),
-            Probe::Nvme(n) => format!("nvme0n1  {}  {} MiB  NVMe", n.model, n.mib()),
+            Probe::User(d) if d.name.starts_with("nvme") => format!("{}  {}  {} MiB  NVMe, ring-3 driver", d.name, d.model, d.mib()),
+            Probe::User(d) => format!("{}  {}  {} MiB  AHCI DMA, ring-3 driver", d.name, d.model, d.mib()),
         }
     }
     pub fn first_block(&mut self) -> Option<Vec<u8>> {
         let mut b = alloc::vec![0u8; aurafs::BLOCK];
-        let ok = match self { Probe::User(d) => d.read_block(0, &mut b).is_ok(), Probe::Nvme(n) => n.read_block(0, &mut b).is_ok() };
+        let ok = match self { Probe::User(d) => d.read_block(0, &mut b).is_ok() };
         if ok { Some(b) } else { None }
     }
 }
@@ -298,8 +276,7 @@ impl Hw {
     pub fn usb(&self) -> Vec<String> {
         let mut v = Vec::new();
         if let Some(x) = &self.xhci {
-            let x = x.borrow();
-            v.push(format!("{}xHCI {}.{:x} (USB 3)  -  {} ports, {} devices", aush_head(), x.version >> 8, x.version & 0xFF, x.ports, x.devices.len()));
+            v.push(format!("{}xHCI (USB 3)  -  {} devices  (ring-3 driver)", aush_head(), x.devices()));
             v.extend(x.describe().into_iter().map(|l| format!("  {}", l)));
         }
         for b in &self.ehci {
@@ -317,7 +294,7 @@ impl Hw {
     }
 
     pub fn usb_count(&self) -> usize {
-        self.xhci.as_ref().map(|x| x.borrow().devices.len()).unwrap_or(0) + self.ehci.iter().map(|b| b.borrow().devices.len()).sum::<usize>()
+        self.xhci.as_ref().map(|x| x.devices()).unwrap_or(0) + self.ehci.iter().map(|b| b.borrow().devices.len()).sum::<usize>()
             + self.uhci.iter().map(|b| b.borrow().devices.len()).sum::<usize>()
     }
 
@@ -325,7 +302,7 @@ impl Hw {
     pub fn usb_storage(&self) -> Vec<String> {
         let mut v: Vec<String> = Vec::new();
         let mut add = |kind: &str, lines: Vec<String>| for l in lines.iter().filter(|l| l.contains(" B = ")) { v.push(format!("usb  {}  {}", kind, l.trim())); };
-        if let Some(x) = &self.xhci { add("xhci", x.borrow().describe()); }
+        if let Some(x) = &self.xhci { add("xhci", x.describe()); }
         for b in &self.ehci { add("ehci", b.borrow().describe()); }
         for b in &self.uhci { add("uhci", b.borrow().describe()); }
         v
@@ -501,7 +478,7 @@ pub fn usb_key(usage: u8, mods: u8) -> Option<aurora_gfx::Key> {
         0x0F if super_key => Key::Lock,
         0x4A => Key::Home, 0x4D => Key::End,
         0x4F => Key::Right, 0x50 => Key::Left, 0x51 => Key::Down, 0x52 => Key::Up, 0x4B => Key::PageUp, 0x4E => Key::PageDown,
-        u => { let (lo, hi) = xhci::usage_char(u)?; Key::Char(if shift { hi } else { lo }) }
+        u => { let (lo, hi) = usb::usage_char(u)?; Key::Char(if shift { hi } else { lo }) }
     })
 }
 
@@ -510,6 +487,13 @@ impl Hw {
     /// initialize them again and enumerate their buses from scratch.
     /// After wake, once user processes run again: the network driver resets its adapter,
     /// then DHCP and the HTTP server (if any) come back with the same boot-scoped MAC.
+    /// After wake: the ring-3 HD Audio driver resets the controller and the codec.
+    pub fn resume_audio(&mut self, log: &mut dyn FnMut(String)) {
+        let Some(h) = self.hda.as_mut() else { return };
+        if h.resume() { log(format!("[ ok ] resume: HD Audio back ({})", h.pin_kind)); }
+        else { log(String::from("[warn] resume: HD Audio did not come back")); }
+    }
+
     pub fn resume_net(&mut self, log: &mut dyn FnMut(String)) {
         let Some(previous) = self.nic.as_ref() else { return };
         let port = previous.serve.as_ref().map(|s| s.port);
@@ -532,16 +516,11 @@ impl Hw {
         let (mut ehci, mut uhci) = (Vec::new(), Vec::new());
         for d in &devs {
             match (d.class, d.subclass, d.prog_if) {
-                (0x0C, 0x03, 0x30) if self.xhci.is_some() => {
+                // Bus mastering back on; the ring-3 driver sets the controller up again when it sees the new epoch
+                // (and logs "resume: xHCI back").
+                (0x0C, 0x03, 0x30) if self.xhci.as_ref().is_some_and(|x| x.bdf == (d.bus, d.dev, d.func)) => {
                     d.enable();
-                    match Xhci::init(d.bar(0)) {
-                        Some(mut x) => {
-                            x.enumerate(); log(format!("[ ok ] resume: xHCI back, {} device(s)", x.devices.len())); x.log.clear();
-                            // Replace in place so mounted sticks keep their handle.
-                            match &self.xhci { Some(old) => *old.borrow_mut() = x, None => self.xhci = Some(shared(x)) }
-                        }
-                        None => { log(String::from("[fail] resume: xHCI reset failed")); self.xhci = None; }
-                    }
+                    crate::uusb::resume((d.bus, d.dev, d.func));
                 }
                 (0x0C, 0x03, 0x20) => {
                     d.enable();
@@ -562,12 +541,9 @@ impl Hw {
                         uhci.push(b);
                     } else { log(format!("[fail] resume: UHCI {} reset failed", d.slot())); }
                 }
-                (0x04, 0x03, _) if self.hda.is_some() => {
-                    d.enable();
-                    let h = self.hda.as_mut().unwrap();
-                    if h.resume() { log(format!("[ ok ] resume: HD Audio back ({})", h.pin_kind)); }
-                    else { log(String::from("[warn] resume: HD Audio did not come back")); }
-                }
+                // Bus mastering back on; the driver sets the controller up again in `resume_audio`, once the
+                // other CPUs run again.
+                (0x04, 0x03, _) if self.hda.is_some() => d.enable(),
                 // Bus mastering back on; the driver itself is reset by `resume_net` once the other CPUs run again.
                 (0x02, 0x00, _) if d.driver == "user-mode driver" => d.enable(),
                 _ => {}

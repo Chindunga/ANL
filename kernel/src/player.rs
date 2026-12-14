@@ -6,7 +6,7 @@
 //! pass of the desktop loop moves whole pages of sound from `mediad`'s ring to the HD Audio stream, carries
 //! out the stream operations it asks for, and takes the newest picture. A file that breaks a decoder ends
 //! `mediad`, not the kernel: the Player shows an error.
-use crate::drivers::hda::Hda;
+use crate::usnd::Hda;
 use crate::proc;
 use crate::proc::sysabi;
 use alloc::format;

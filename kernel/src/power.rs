@@ -285,6 +285,7 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, desktop: &mut aurora_gfx::Desktop, fb
         log.push(if ok { format!("[ ok ] resume: /media/{} disk restarted", name) } else { format!("[fail] resume: /media/{} disk did not come back", name) });
     }
     s.host.hw.resume_net(&mut |l| log.push(l));
+    s.host.hw.resume_audio(&mut |l| log.push(l));
     for l in &log { serial::write_line(l); }
     let n = SLEEPS.fetch_add(1, Ordering::Relaxed) + 1;
     *LAST.lock() = format!("{} s asleep, woken by {} ({})", slept, reason, plan.why);

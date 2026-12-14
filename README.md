@@ -100,9 +100,11 @@ Everything below runs in QEMU only; the full list is in [CHANGELOG.md](CHANGELOG
   from the table and checked against the running kernel.
 - **Services:** `initd` is pid 1, with dependencies, restart budgets, on-demand endpoints and timed jobs
   ([Services](docs/SERVICES.md)). Crash reports go to `/var/log/crash/`.
-- **Drivers out of the kernel:** the AHCI SATA driver now runs in ring 3 (a signed program built into the kernel image,
-  confined by the IOMMU); the root disk is reached through a checked mailbox, and a driver crash is a restart, not a kernel
-  failure. [USERSPACE-MIGRATION.md](docs/USERSPACE-MIGRATION.md) has the order for NVMe, HD Audio, USB and PS/2.
+- **Drivers out of the kernel:** the AHCI SATA, NVMe, HD Audio and xHCI USB drivers now run in ring 3 (signed programs
+  built into the kernel image, confined by the IOMMU; a hot-plugged NVMe drive gets its own driver process). Disks, USB
+  sticks, keyboard and mouse reports and the sound ring are reached through checked mailboxes, and a driver crash is a
+  restart, not a kernel failure: the disk request that finds its driver gone brings it back and is sent again.
+  [USERSPACE-MIGRATION.md](docs/USERSPACE-MIGRATION.md) has the order for EHCI, UHCI and PS/2.
 - **Storage:** block cache with read-ahead, asynchronous requests and an IO scheduler, access lists, extended attributes and
   quotas, file locks and change watches, encrypted data disks with key rotation and secure erase, checks for every format,
   TRIM, SMART, NVMe hot plug, and encrypted incremental backups (`backup`).
@@ -181,7 +183,7 @@ and the [1.0 release checklist](docs/RELEASE-1.0.md).
 ## Layout
 | Path | What |
 |---|---|
-| `kernel/` | UEFI entry, own page tables, GDT/TSS with ring 3 segments, IDT, PIC + PIT (100 Hz), scheduler and syscalls (`proc.rs`), ELF loader, ACPI, PCI, drivers (`drivers/`: NVMe, xHCI, EHCI, UHCI, HD Audio; ATA PIO fallback), the kernel side of ring-3 storage drivers (`ublk.rs`), media playback (`player.rs`), smoltcp glue and HTTP server (`drivers/stack.rs`), PS/2 input, CMOS RTC, COM1, event loop |
+| `kernel/` | UEFI entry, own page tables, GDT/TSS with ring 3 segments, IDT, PIC + PIT (100 Hz), scheduler and syscalls (`proc.rs`), ELF loader, ACPI, PCI, drivers (`drivers/`: EHCI, UHCI; ATA PIO fallback), the kernel side of ring-3 storage, sound and USB drivers (`ublk.rs`, `usnd.rs`, `uusb.rs`), media playback (`player.rs`), smoltcp glue and HTTP server (`drivers/stack.rs`), PS/2 input, CMOS RTC, COM1, event loop |
 | `userland/` | `aurora_rt` runtime (with `drv`, the user-mode driver interface) and the user programs installed in `/bin` (`hello`, `primes`, `ticker`, `spin`, `crash`) |
 | `userland/src/bin/virtio-gpu.rs`, `userland/drivers/`, `drvpack/` | The user-mode virtio-gpu driver, package metadata, and the package parser and ranking rules |
 | `kernel/src/udrv.rs` | User-mode driver host: installing from the media, device grants, the driver system calls, restarts |
@@ -415,16 +417,16 @@ Drivers are bound by PCI class at boot. "Verified" means exercised by
 | Sleep | ACPI S3 suspend to RAM: FACS waking vector, RTC alarm wake (PM1 RTC_EN), then CPU tables, PIC, local APIC, PCI config, display mode, SATA/NVMe, all USB controllers, e1000 (new DHCP lease) and the APs are brought back | verified (QEMU reports the VM as suspended; it wakes on the RTC alarm; files, the user-mode shell on cpu1, DNS and the desktop work after wake; a daily schedule fired and woke 60 s later) |
 | Bus | PCI configuration space, BARs, bus mastering | verified |
 | SATA | AHCI with DMA, multiple ports, driver in ring 3 | verified (root disk on `sata2`) |
-| NVMe | NVMe 1.x admin + I/O queues, namespace 1 | verified (identify, queues, block 0 probe) |
+| NVMe | NVMe 1.x admin + I/O queues, namespace 1, multi-block reads, driver in ring 3 | verified (identify, queues, block 0 probe, hot plug) |
 | IDE | ATA PIO | fallback for legacy machines |
-| USB | xHCI (USB 2 and 3 ports), EHCI (USB 2 high speed), UHCI (USB 1.1), enumeration, descriptors | verified (all three controllers in one machine) |
+| USB | xHCI (USB 2 and 3 ports; driver in ring 3), EHCI (USB 2 high speed), UHCI (USB 1.1), enumeration, descriptors | verified (all three controllers in one machine) |
 | USB hubs | hub class: power, reset and enumerate downstream ports, nested hubs; xHCI route strings | verified (hubs on xHCI and UHCI with storage behind them; a keyboard behind a UHCI hub drives the desktop) |
 | USB input | HID boot keyboard and mouse | verified on xHCI, EHCI (mouse) and UHCI (keyboard behind a hub); the test drives the desktop through them |
 | USB storage | Mass storage, bulk-only, SCSI INQUIRY / READ CAPACITY / READ(10) / WRITE(10), unit-attention retry | verified: read on all three controllers, write on xHCI (exFAT stick checked by `fsck.exfat` afterwards) |
 | USB hot plug | xHCI port status change events: a stick plugged in is enumerated and mounted, a stick pulled out is unmounted | verified on an xHCI root port (QEMU `device_add` / `device_del`); not behind hubs, not on EHCI/UHCI |
 | Network | Intel e1000 (82540EM) driver running in ring 3, with smoltcp 0.12 on top: DHCP, ARP, ICMP echo, UDP, DNS (A records), TCP client (HTTP GET) and a TCP server (HTTP/1.0, 6 connections, `/public` only) | verified (`net ping`, `net dns example.com`, `net udp` to a host echo server, `net get` from a host web server; the host fetched files, a folder listing and 4 parallel requests from `net serve`, and `..` escapes were refused with 403) |
 | PS/2 | keyboard and mouse | verified |
-| Audio | Intel HD Audio: CORB/RIRB codec verbs, codec walk (output pin, DAC, optional mixer, amps, EAPD), 48 kHz 16-bit stereo output stream with a 512 KiB cyclic DMA ring, LPIB position as the playback clock | verified in QEMU (`intel-hda` + `hda-duplex`): the card's output, recorded by QEMU's wav backend, matches the decoded track at 124 dB SNR |
+| Audio | Intel HD Audio: CORB/RIRB codec verbs, codec walk (output pin, DAC, optional mixer, amps, EAPD), 48 kHz 16-bit stereo output stream with a 512 KiB cyclic DMA ring, the stream position (DMA position buffer) as the playback clock; the driver runs in ring 3 | verified in QEMU (`intel-hda` + `hda-duplex`): the card's output, recorded by QEMU's wav backend, matches the decoded track at 124 dB SNR |
 | Graphics | any GPU through the UEFI framebuffer; virtio GPU (virtio 1.0, 2D scanout) through the user-mode `virtio-gpu` driver when the firmware gives no framebuffer | framebuffer verified; virtio-gpu verified in QEMU (`-vga none -device virtio-gpu-pci`), including restart and sleep/wake; no native Intel/AMD/NVIDIA driver |
 | CPU | CPUID, ACPI MADT, local APIC timer, AP start-up (INIT/SIPI) | verified with 2 CPUs: cpu0 runs the kernel and desktop, user programs run on cpu1+ |
 
@@ -529,7 +531,7 @@ import helper for formats the Player cannot yet decode.
 
 | Part | What it does |
 |---|---|
-| HD Audio driver (`kernel/src/drivers/hda.rs`) | Ours. Resets the controller, talks to the codec over CORB/RIRB, picks an output pin (speaker, then headphones, then line out) and its DAC, powers and unmutes the path, and runs one 48 kHz 16-bit stereo output stream from a 512 KiB cyclic DMA ring. The ring's position register (LPIB) is the playback clock. |
+| HD Audio driver (`userland/src/bin/hda.rs`, ring 3) | Ours. Resets the controller, talks to the codec over CORB/RIRB, picks an output pin (speaker, then headphones, then line out) and its DAC, powers and unmutes the path, and runs one 48 kHz 16-bit stereo output stream from a 512 KiB cyclic DMA ring. The controller writes the stream position into the shared mailbox (its DMA position buffer); that is the playback clock. |
 | `aurora-media` crate | WAV (8/16/24/32-bit PCM, 32-bit float, WAVE_FORMAT_EXTENSIBLE), MP3 (MPEG-1/2 layer III through `nanomp3`, a Rust port of minimp3), AVI (RIFF and OpenDML) with Motion JPEG video through `zune-jpeg` (missing Huffman tables are filled in, as MJPEG cameras expect) and PCM or MP3 sound; any rate and channel count is converted to 48 kHz stereo. `no_std`, so the kernel uses it as is. |
 | Native AVC / HEVC | Rust software decoding of progressive 4:2:0 AVC and HEVC from regular MP4 or Annex B, including HEVC Main 10. MP4 composition timestamps control presentation. SSE2 accelerates conversion to display RGB on x86-64, not compressed video decoding. The preview is for trusted files up to 24 MiB and 1280 × 736 coded pixels. |
 | MP4 sound | Native AAC-LC at 44.1 or 48 kHz, mono or stereo, decoded on demand using the [freestanding `rusty_aac` port](media/vendor/rusty_aac/README.md). The Player applies common AAC priming and leading-silence edits and sends 48 kHz stereo to HD Audio. |
@@ -603,8 +605,8 @@ The store includes `virtio-gpu` and QEMU's emulated ATI Radeon `radeon-rv100`.
   (`BOOT=media VGA=rv100 ./scripts/run.sh`). Its subsystem match excludes
   physical Radeon cards; this is not physical AMD GPU support.
 
-Limits: the display, e1000 network and AHCI storage drivers are in user mode
-so far (NVMe, USB, audio and PS/2 are still in the kernel; see
+Limits: the display, e1000 network, AHCI and NVMe storage, HD Audio and xHCI USB
+drivers are in user mode so far (EHCI, UHCI and PS/2 are still in the kernel; see
 [docs/USERSPACE-MIGRATION.md](docs/USERSPACE-MIGRATION.md)); polled, no
 interrupts; 2D only, no 3D/virgl, no hardware cursor; without a VT-d IOMMU the
 device itself is not confined.
@@ -683,7 +685,7 @@ live VT-d context and engine ownership can be established and verified.
 - The crypto crates are well-reviewed implementations, but this composition of
   them has not had an independent security review.
 - Media decoding runs in a sandboxed ring-3 `mediad` process, and the
-  display and Ethernet drivers run in ring 3. Storage, USB, HD Audio and the
+  display, Ethernet, storage (AHCI, NVMe), HD Audio and xHCI USB drivers run in ring 3. EHCI, UHCI, PS/2 and the
   file systems still run inside the kernel (ring 0): a bug in one of them can
   take the whole system down. Moving them into user-mode servers is future work.
 - Linux's GPL drivers, Mesa and FFmpeg are not part of AuroraOS. They are

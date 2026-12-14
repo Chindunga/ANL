@@ -395,7 +395,7 @@ Every disk except a RAM volume has a block cache in front of it (`aurafs::cache`
 - **Read-ahead:** reads going forward double a read-ahead window on each miss, up to 64 blocks (256 KiB). A random read resets the window to one block. Read-ahead blocks evicted unused halve it. A run never takes more than a quarter of the cache.
 - **Eviction:** the least recently used block goes first.
 - **Size:** the capacity follows free kernel memory, an eighth of it, between 256 KiB and 32 MiB. It is checked on every read, so the cache shrinks as programs take memory.
-- **Multi-block reads:** AHCI (through its ring-3 driver) reads up to 32 blocks (128 KiB) in one DMA command, and IDE up to 16 in one PIO command. NVMe still reads block by block.
+- **Multi-block reads:** AHCI and NVMe (through their ring-3 drivers) read up to 32 blocks (128 KiB) in one command, NVMe within the controller's largest transfer, and IDE up to 16 in one PIO command.
 - **After S3:** the cache is cleared when a disk restarts.
 
 `mem_stat` selectors 23 to 28 report hits, misses, blocks read ahead, read-ahead blocks used, blocks held and device read requests. In the QEMU `process` test, the counters since boot at the time `iotest` ran were:
@@ -685,8 +685,8 @@ Player, or dropping the `Playback`, ends the process.
 
 ## Storage drivers in ring 3
 
-The kernel no longer contains an AHCI driver. `userland/src/bin/ahci.rs` is a signed ring-3 program built into the
-kernel image (`BOOT_DRIVERS`), started once per AHCI controller before the root volume is mounted, and confined by the
+The kernel no longer contains an AHCI or NVMe driver. `userland/src/bin/ahci.rs` and `nvme.rs` are signed ring-3
+programs built into the kernel image (`BOOT_DRIVERS`), started once per controller (and for a hot-plugged NVMe drive) before the root volume is mounted, and confined by the
 IOMMU like the other user-mode drivers. The kernel side, `kernel/src/ublk.rs`, is a `BlockDevice`
 (`UserBlock`) that posts one request at a time into the driver's mailbox (`sysabi::blk`, registered with the
 driver-only call `blk`, 0x89), wakes the driver early from its idle sleep (`proc::nudge`), and waits:
@@ -694,13 +694,51 @@ driver-only call `blk`, 0x89), wakes the driver early from its idle sleep (`proc
 - Block ranges are checked by the kernel before a request is posted.
 - The mailbox is touched only under the grant lock, so it cannot be freed mid-copy.
 - Health text is filtered.
-- A driver that crashes, is restarted or stays silent for 30 s fails the request with an I/O error. It never
-  stalls the kernel. The driver is restarted three times at most.
+- A driver that crashes or is ended is brought back by the request that finds it gone (`udrv::recover_blk`):
+  its grant is released once its task is off every CPU (`proc::dead_and_off_cpu`), the replacement is
+  started and served, and the request is sent again. The file system never sees the restart. The wait for
+  the new driver is 15 s at most, and there are three restarts at most.
+- A driver that stays alive but silent for 30 s fails the request with an I/O error. It never stalls the
+  kernel.
 
 After S3 the kernel restores DMA remapping and the application processors before it restarts any disk, because
 the driver runs on them. pid 1 stays reserved for initd's first start, even though the storage driver starts first.
 [DRIVERS.md](DRIVERS.md) has the mailbox layout, and [USERSPACE-MIGRATION.md](USERSPACE-MIGRATION.md) the order
 of the next moves.
+
+## Sound driver in ring 3
+
+The HD Audio driver (`userland/src/bin/hda.rs`) is built into the kernel image like the storage drivers and
+started after them, once the scan has left the first controller to it (`udrv::SND_PENDING`). Its mailbox
+(`snd`, `sysabi::snd`) is a header page plus the 512 KiB PCM ring. `usnd.rs` keeps the old in-kernel
+interface (`feed_pages`, `played`, `start`, `pause`, `stop`), so the Player did not change:
+
+- sound pages are copied into the ring under the grant lock, so a driver that ends cannot free it mid-copy;
+- the clock is the position the controller writes into the header (DMA position buffer), taken modulo the
+  ring size. The driver could write a false position there too; that only mistimes playback;
+- commands wait 1 s at most; a driver that does not answer leaves the kernel without sound;
+- a restarted driver is noticed by its new pid, and the ring starts silent;
+- after S3 or D3hot the kernel raises the epoch and the driver sets the controller and codec up again
+  (`Hw::resume_audio`, after the application processors are back).
+
+## USB host driver in ring 3
+
+The xHCI driver (`userland/src/bin/xhci.rs`) is built into the kernel image and started after the sound
+driver, for the first xHCI controller the scan left to it (`udrv::USB_PENDING`). Its grant has both a `blk`
+mailbox (sticks) and a `usb` mailbox (`sysabi::usb`), registered in that order. `uusb.rs` is the kernel
+side:
+
+- `Host::poll` takes the HID reports written since the last pass (64 fixed-size slots; when the kernel falls
+  behind, the oldest are skipped) and `new_keys` turns keyboard reports into key presses. A restarted driver
+  is noticed by its pid and the held-keys state starts empty;
+- `describe` returns the device list text, printable ASCII only, for `usb` and `drives`;
+- `sticks_changed` / `current` compare the disk table against the sticks already mounted, by table entry and
+  name (`usb<slot>`). The main loop mounts new ones (`mount_user_stick`, the same `Disk`/`Raw` path as other
+  disks) and unplugs the ones that left. Stick I/O goes through `ublk`, so the range checks, the time-outs
+  and the in-request driver restart apply to sticks too;
+- after S3 the kernel raises both epochs (`uusb::resume`) and the driver sets the controller up again.
+
+EHCI and UHCI are still driven in the kernel (`drivers/usb.rs`, `ehci.rs`, `uhci.rs`).
 
 ## IOMMU: DMA isolation for ring-3 drivers
 
@@ -721,14 +759,16 @@ for segment 0.
   `[deny] iommu: blocked DMA read by 00:07.0 at 0x341c9000 (fault reason 0x6)`.
 - **Invalidation** is register based (global context cache, then global IOTLB) after
   every change. After S3 the root table is set again and translation turned back on.
-- **Test.** `kselftest iommu` (test builds) moves the in-kernel HD Audio controller into
-  an empty domain, sends one codec verb and expects the blocked CORB read to be
-  reported, then puts the controller back and checks the codec answers as before.
+- **Test.** `kselftest iommu` (test builds) asks the ring-3 HD Audio driver for the codec
+  id, cuts the controller off from all memory (`iommu::hold`, which clears its context
+  entry and keeps its domain), asks again and expects the blocked CORB read to be
+  reported, then gives the domain back, lets the driver set the controller up again and
+  checks the codec answers as before.
 
 Limits: one remapping unit, Intel only (no AMD-Vi), no interrupt remapping, no queued
 invalidation, no ATS or PASID. Device scopes are followed for one-hop paths only. In-kernel
-drivers (NVMe, USB, HD Audio) keep pass-through. The AHCI controller is driven from ring 3, so it gets
-its own domain like the other user-mode drivers.
+drivers (EHCI, UHCI) keep pass-through. The AHCI, NVMe, HD Audio and xHCI controllers are driven from ring 3, so they
+get their own domains like the other user-mode drivers.
 
 ## Runtime power management
 

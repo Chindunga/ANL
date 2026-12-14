@@ -67,6 +67,11 @@ fn start_port(p: &Port) {
     w(b + 0x18, r(b + 0x18) | CMD_ST);
 }
 
+fn stop_port(p: &Port) {
+    w(p.base + 0x18, r(p.base + 0x18) & !(CMD_ST | CMD_FRE));
+    wait(500, || r(p.base + 0x18) & (CMD_CR | CMD_FR) == 0);
+}
+
 /// One command through slot 0: `feature` goes in the features register, `bytes` (0 for none) move through one
 /// PRD entry at device address `dma`.
 fn issue(p: &Port, cmd: u8, feature: u8, lba: u64, count: u16, write: bool, dma: u64, bytes: u32) -> bool {
@@ -109,33 +114,52 @@ impl Hba {
         true
     }
 
-    /// Enables AHCI mode and brings up every port with a SATA disk.
-    fn init(&mut self, mut mem: impl FnMut() -> Option<(u64, u64)>) {
+    /// Resets the whole controller (GHC.HR) and enables AHCI mode again. A driver that ended in the middle of a
+    /// command (or the firmware) can leave a port busy; only a reset clears that. Waits for the links to come up.
+    fn reset(&self) {
         let a = self.abar;
         w(a + 0x04, r(a + 0x04) | 1 << 31);
+        w(a + 0x04, r(a + 0x04) | 1);
+        wait(1000, || r(a + 0x04) & 1 == 0);
+        w(a + 0x04, r(a + 0x04) | 1 << 31);
+        let pi = r(a + 0x0C);
+        // A port that sees a device (DET 1) gets a moment to establish the link (DET 3).
+        wait(20, || false);
+        wait(500, || (0..32).filter(|p| pi & (1 << p) != 0).all(|p| r(a + 0x100 + p as u64 * 0x80 + 0x28) & 0xF != 1));
+    }
+
+    /// Starts a port and waits for its device to report ready (task file not busy).
+    fn bring_up(p: &Port) -> bool {
+        start_port(p);
+        wait(2000, || r(p.base + 0x20) & 0x88 == 0 && r(p.base + 0x24) != 0xFFFF_FFFF)
+    }
+
+    /// Resets the controller and brings up every port with a SATA disk.
+    fn init(&mut self, mut mem: impl FnMut() -> Option<(u64, u64)>) {
+        self.reset();
+        let a = self.abar;
         let pi = r(a + 0x0C);
         for no in 0..32u32 {
             if self.n >= MAX_DISKS { break; }
             if pi & (1 << no) == 0 { continue; }
             let base = a + 0x100 + no as u64 * 0x80;
-            if r(base + 0x28) & 0xF != 3 || r(base + 0x24) != 0x0000_0101 { continue; } // present + ATA signature
+            if r(base + 0x28) & 0xF != 3 { continue; } // no device with an established link
             let Some((m, m_p)) = mem() else { break };
             let mut p = Port { no, base, mem: m, mem_p: m_p, sectors: 0, trim: false, smart: false };
-            start_port(&p);
+            // The signature arrives with the device's first register FIS, once FIS receive is on.
+            if !Self::bring_up(&p) || r(base + 0x24) != 0x0000_0101 { stop_port(&p); continue; } // ATA disks only
             if self.identify(&mut p) { self.ports[self.n] = Some(p); self.n += 1; }
         }
     }
 
     /// After sleep: the controller lost its state. Same ports, same memory.
     fn restart(&mut self) -> bool {
-        let a = self.abar;
-        w(a + 0x04, r(a + 0x04) | 1 << 31);
+        self.reset();
         let mut all = true;
         for i in 0..self.n {
             let Some(mut p) = self.ports[i] else { continue };
             wait(2000, || r(p.base + 0x28) & 0xF == 3);
-            start_port(&p);
-            let ok = (0..3).any(|_| self.identify(&mut p));
+            let ok = Self::bring_up(&p) && (0..3).any(|_| self.identify(&mut p));
             all &= ok;
             self.ports[i] = Some(p);
         }
@@ -150,6 +174,8 @@ impl Hba {
             drv::wr64(e + D_BLOCKS as u64, p.sectors / 8);
             wr32(e + D_FLAGS as u64, if p.trim { FLAG_TRIM } else { 0 } | if p.smart { FLAG_SMART } else { 0 });
             wr32(e + D_PORT as u64, p.no);
+            wr32(e + D_MAX_BLOCKS as u64, DATA_BLOCKS as u32);
+            wr32(e + D_SECTOR as u64, 512);
         }
         wr32(mb + O_DISKS as u64, self.n as u32);
     }

@@ -50,6 +50,10 @@ pub struct Grant {
     pub nic: bool, mailbox: Option<u64>,
     /// A storage driver (its mailbox, once registered, is the `sysabi::blk` one).
     pub blk: bool,
+    /// A sound driver (its mailbox is the `sysabi::snd` one).
+    pub snd: bool,
+    /// A USB host driver: `mailbox` is its `blk` one (sticks), `usb_box` the `sysabi::usb` one (input, devices).
+    pub usb: bool, usb_box: Option<u64>,
     probe_base: Option<u64>,
 }
 static GRANTS: spin::Mutex<Vec<Grant>> = spin::Mutex::new(Vec::new());
@@ -192,6 +196,77 @@ fn blk_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
     else { log(format!("[deny] drivers: pid {} sent an invalid storage mailbox request", pid)); }
 }
 
+/// Runs `f(mailbox, pid)` for the sound driver, under the grant lock with interrupts off (as `blk_with`).
+pub fn snd_with<R>(f: impl FnOnce(u64, u32) -> R) -> Option<R> {
+    without_interrupts(|| {
+        let g = GRANTS.lock();
+        let g = g.iter().find(|g| g.snd && g.mailbox.is_some())?;
+        Some(f(g.mailbox?, g.pid))
+    })
+}
+
+/// The controller the sound driver serves, if one runs.
+pub fn snd_device() -> Option<(u8, u8, u8)> {
+    without_interrupts(|| GRANTS.lock().iter().find(|g| g.snd).map(|g| (g.bus, g.dev, g.func)))
+}
+
+fn snd_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
+    use proc::sysabi::snd::*;
+    let is_snd = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.snd && g.probe_base.is_none() && g.mailbox.is_none()));
+    let ok = core::cell::Cell::new(false);
+    proc::answer(pid, |sp| {
+        if !is_snd || op != 0 || va % 4096 != 0 || va < DMA_BASE || va + BYTES as u64 > DMA_BASE + sp.dma_bytes as u64 { return (u64::MAX, None); }
+        let Some(base) = sp.translate(va) else { return (u64::MAX, None) };
+        for i in 1..PAGES as u64 {
+            if sp.translate(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
+        }
+        unsafe {
+            core::ptr::write_bytes(base as *mut u8, 0, HEADER_BYTES);
+            core::ptr::write_volatile((base + O_MAGIC as u64) as *mut u32, MAGIC);
+            core::ptr::write_volatile((base + O_EPOCH as u64) as *mut u32, 1);
+        }
+        without_interrupts(|| { if let Some(g) = GRANTS.lock().iter_mut().find(|g| g.pid == pid) { g.mailbox = Some(base); } });
+        ok.set(true);
+        (0, None)
+    });
+    if ok.get() { log(format!("[ ok ] drivers: pid {} registered its sound mailbox ({} KiB DMA)", pid, BYTES / 1024)); }
+    else { log(format!("[deny] drivers: pid {} sent an invalid sound mailbox request", pid)); }
+}
+
+/// Runs `f(usb mailbox, blk mailbox, pid)` for the USB host driver of `bdf`, under the grant lock with interrupts
+/// off (as `blk_with`). None until it has registered both.
+pub fn usb_with<R>(bdf: (u8, u8, u8), f: impl FnOnce(u64, u64, u32) -> R) -> Option<R> {
+    without_interrupts(|| {
+        let g = GRANTS.lock();
+        let g = g.iter().find(|g| g.usb && (g.bus, g.dev, g.func) == bdf)?;
+        Some(f(g.usb_box?, g.mailbox?, g.pid))
+    })
+}
+
+fn usb_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
+    use proc::sysabi::usb::*;
+    // The storage mailbox comes first, so `usb_with` never sees half a driver.
+    let is_usb = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.usb && g.probe_base.is_none() && g.mailbox.is_some() && g.usb_box.is_none()));
+    let ok = core::cell::Cell::new(false);
+    proc::answer(pid, |sp| {
+        if !is_usb || op != 0 || va % 4096 != 0 || va < DMA_BASE || va + BYTES as u64 > DMA_BASE + sp.dma_bytes as u64 { return (u64::MAX, None); }
+        let Some(base) = sp.translate(va) else { return (u64::MAX, None) };
+        for i in 1..PAGES as u64 {
+            if sp.translate(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
+        }
+        unsafe {
+            core::ptr::write_bytes(base as *mut u8, 0, BYTES);
+            core::ptr::write_volatile((base + O_MAGIC as u64) as *mut u32, MAGIC);
+            core::ptr::write_volatile((base + O_EPOCH as u64) as *mut u32, 1);
+        }
+        without_interrupts(|| { if let Some(g) = GRANTS.lock().iter_mut().find(|g| g.pid == pid) { g.usb_box = Some(base); } });
+        ok.set(true);
+        (0, None)
+    });
+    if ok.get() { log(format!("[ ok ] drivers: pid {} registered its USB mailbox ({} KiB: input reports, device list)", pid, BYTES / 1024)); }
+    else { log(format!("[deny] drivers: pid {} sent an invalid USB mailbox request", pid)); }
+}
+
 /// A task ended: stop its device's DMA, then forget the grant.
 pub fn ended(pid: u32) {
     let g = without_interrupts(|| {
@@ -291,6 +366,8 @@ pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(S
             }
             proc::SYS_NIC => nic_register(r.pid, r.a, r.b, log),
             proc::SYS_BLK => blk_register(r.pid, r.a, r.b, log),
+            proc::SYS_SND => snd_register(r.pid, r.a, r.b, log),
+            proc::SYS_USB => usb_register(r.pid, r.a, r.b, log),
             _ => proc::answer(r.pid, |_| (u64::MAX, None)),
         }
     }
@@ -300,15 +377,26 @@ pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(S
 pub const NET_PENDING: &str = "user-mode (starting)";
 /// The same for storage controllers (their driver is built into the kernel image).
 pub const BLK_PENDING: &str = "user-mode storage (starting)";
+/// A sound controller left for the built-in ring-3 driver.
+pub const SND_PENDING: &str = "user-mode sound (starting)";
+/// Marker on USB host controllers whose driver runs in ring 3.
+pub const USB_PENDING: &str = "user-mode USB (starting)";
 
 /// A driver the kernel started.
 pub struct Running { pub entry: Entry, pub image: Vec<u8>, pub slot: String, pub pid: u32, pub restarts: u32, pub dev: pci::Dev }
 
-pub struct Drivers { pub list: Vec<Running>, pub media: Option<String>, pub installed: Vec<String> }
+/// The running drivers. Global so a storage request can bring a dead storage driver back itself:
+/// every disk request runs on the kernel's main loop, which would otherwise wait on its own restart.
+static LIST: spin::Mutex<Vec<Running>> = spin::Mutex::new(Vec::new());
+static TOPOLOGY: spin::Mutex<Option<crate::intel_media::Topology>> = spin::Mutex::new(None);
+
+pub struct Drivers { pub media: Option<String>, pub installed: Vec<String>,
+    /// For serving setup calls while the kernel waits for a storage driver.
+    pub topology: crate::intel_media::Topology }
 
 impl Drivers {
-    pub const fn new() -> Drivers { Drivers { list: Vec::new(), media: None, installed: Vec::new() } }
-    pub fn is_driver(&self, pid: u32) -> bool { self.list.iter().any(|d| d.pid == pid) }
+    pub fn new(topology: crate::intel_media::Topology) -> Drivers { *TOPOLOGY.lock() = Some(topology); Drivers { media: None, installed: Vec::new(), topology } }
+    pub fn is_driver(&self, pid: u32) -> bool { LIST.lock().iter().any(|d| d.pid == pid) }
 
     pub fn start_native_probe(&mut self, image: Option<Vec<u8>>, devices: &mut [pci::Dev],
                               verify: &dyn Fn(&str, &[u8]) -> Result<Vec<u8>, String>,
@@ -338,13 +426,13 @@ impl Drivers {
             Err(e) => { log(format!("[warn] native GPU live probe: {}", e)); return; }
         };
         let grant = Grant { pid, bus: dev.bus, dev: dev.dev, func: dev.func, vendor: dev.vendor, device: dev.device,
-            irq: dev.irq, bars: [(0, 0, false); 6], display: false, nic: false, mailbox: None, blk: false, probe_base: Some(base) };
+            irq: dev.irq, bars: [(0, 0, false); 6], display: false, nic: false, mailbox: None, blk: false, snd: false, usb: false, usb_box: None, probe_base: Some(base) };
         without_interrupts(|| GRANTS.lock().push(grant));
         self.media = Some(String::from("UEFI boot volume"));
         let entry = Entry { name: NATIVE_PROBE_NAME.into(), file: NATIVE_PROBE_NAME.into(),
             id: aurora_drvpack::Id::Exact(dev.vendor, dev.device), version: 0,
             probe: true, desc: "Intel Haswell read-only display probe; firmware scanout retained".into(), builtin: false };
-        self.list.push(Running { entry, image, slot: dev.slot(), pid, restarts: 0, dev: dev.clone() });
+        LIST.lock().push(Running { entry, image, slot: dev.slot(), pid, restarts: 0, dev: dev.clone() });
         log(format!("[ ok ] native GPU live probe: started {} for {} as pid {} (ring 3)", NATIVE_PROBE_NAME, dev.slot(), pid));
         proc::release(pid);
     }
@@ -365,7 +453,8 @@ impl Drivers {
         d.dev.enable();
         let bars = d.dev.bars();
         let g = Grant { pid, bus: d.dev.bus, dev: d.dev.dev, func: d.dev.func, vendor: d.dev.vendor, device: d.dev.device, irq: d.dev.irq, bars, display: d.dev.class == 3, nic: d.dev.class == 2, mailbox: None,
-            blk: (d.dev.class, d.dev.subclass) == (1, 6), probe_base: None };
+            blk: (d.dev.class == 1 && matches!(d.dev.subclass, 6 | 8)) || (d.dev.class, d.dev.subclass) == (0x0C, 3),
+            snd: (d.dev.class, d.dev.subclass) == (4, 3), usb: (d.dev.class, d.dev.subclass) == (0x0C, 3), usb_box: None, probe_base: None };
         without_interrupts(|| GRANTS.lock().push(g));
         proc::release(pid);
         d.pid = pid;
@@ -404,7 +493,7 @@ impl Drivers {
                     };
                     log(format!("[ ok ] drivers: selected {} ({}, version {})", e.file, matched, e.version));
                     log(format!("[ ok ] drivers: started {} for {} {} as pid {} (ring 3, user driver, {} bytes)", e.name, r.slot, e.desc, pid, r.image.len()));
-                    self.list.push(r);
+                    LIST.lock().push(r);
                     return;
                 }
                 Err(err) => log(format!("[fail] drivers: {}: {}", e.name, err)),
@@ -435,7 +524,7 @@ impl Drivers {
                     dev.driver = "user-mode driver";
                     log(format!("[ ok ] drivers: selected {} (exact PCI ID, version {})", e.file, e.version));
                     log(format!("[ ok ] drivers: started {} for {} {} as pid {} (ring 3, user driver, {} bytes)", e.name, r.slot, e.desc, pid, r.image.len()));
-                    self.list.push(r);
+                    LIST.lock().push(r);
                 }
                 Err(err) => log(format!("[fail] drivers: {}: {}", e.name, err)),
             }
@@ -445,14 +534,33 @@ impl Drivers {
     /// Storage controllers the hardware scan left for ring 3: one process per controller, from the signed copy
     /// `elf` built into the kernel. Serves each driver's setup calls until it reports ready (or 10 s pass),
     /// then returns its disks.
-    pub fn start_block(&mut self, name: &str, elf: &[u8], pci: &mut [pci::Dev], topology: crate::intel_media::Topology,
+    pub fn start_block(&mut self, name: &str, elf: &[u8], class: (u8, u8), desc: &str, pci: &mut [pci::Dev],
                        log: &mut dyn FnMut(String)) -> Vec<crate::ublk::UserBlock> {
+        let mut out = Vec::new();
+        for (bdf, ms) in self.start_builtin(name, elf, class, desc, BLK_PENDING, pci, log, crate::ublk::ready) {
+            let slot = format!("{:02x}:{:02x}.{}", bdf.0, bdf.1, bdf.2);
+            match crate::ublk::discover(bdf) {
+                Some(disks) => {
+                    log(format!("[ ok ] {} {}: {} disk(s), ready after {} ms", name, slot, disks.len(), ms));
+                    out.extend(disks);
+                }
+                None => log(format!("[fail] {} {}: the driver did not report ready", name, slot)),
+            }
+        }
+        out
+    }
+
+    /// Starts the built-in driver `name` for every device of `class` the scan marked `pending`, answers its
+    /// setup calls until `ready` says it is serving (10 s at most), and returns each device with the time it took.
+    pub fn start_builtin(&mut self, name: &str, elf: &[u8], class: (u8, u8), desc: &str, pending: &str, pci: &mut [pci::Dev],
+                         log: &mut dyn FnMut(String), ready: fn((u8, u8, u8)) -> bool) -> Vec<((u8, u8, u8), u64)> {
         use crate::arch::idt::TICKS;
         use core::sync::atomic::Ordering::Relaxed;
         let mut out = Vec::new();
-        for dev in pci.iter_mut().filter(|d| d.driver == BLK_PENDING) {
+        let topology = self.topology;
+        for dev in pci.iter_mut().filter(|d| d.driver == pending && (d.class, d.subclass) == class) {
             let entry = Entry { name: name.into(), file: name.into(), id: aurora_drvpack::Id::Compatible(dev.class, dev.subclass),
-                version: 1, probe: false, desc: String::from("AHCI SATA controller"), builtin: true };
+                version: 1, probe: false, desc: String::from(desc), builtin: true };
             let mut r = Running { entry, image: elf.to_vec(), slot: dev.slot(), pid: 0, restarts: 0, dev: dev.clone() };
             let pid = match Self::launch(&mut r) {
                 Ok(pid) => pid,
@@ -464,49 +572,59 @@ impl Drivers {
             let t0 = TICKS.load(Relaxed);
             loop {
                 serve(topology, log);
-                if crate::ublk::ready(bdf) || !proc::alive(pid) || TICKS.load(Relaxed) > t0 + 1000 { break; }
+                if ready(bdf) || !proc::alive(pid) || TICKS.load(Relaxed) > t0 + 1000 { break; }
                 core::hint::spin_loop();
             }
-            match crate::ublk::discover(bdf) {
-                Some(disks) => {
-                    log(format!("[ ok ] {} {}: {} SATA disk(s), ready after {} ms", name, r.slot, disks.len(), (TICKS.load(Relaxed) - t0) * 10));
-                    out.extend(disks);
-                }
-                None => log(format!("[fail] {} {}: the driver did not report ready{}", name, r.slot, if proc::alive(pid) { "" } else { " (it ended)" })),
-            }
-            self.list.push(r);
+            if !proc::alive(pid) { log(format!("[fail] {} {}: the driver ended while it set the device up", name, r.slot)); }
+            out.push((bdf, (TICKS.load(Relaxed) - t0) * 10));
+            LIST.lock().push(r);
         }
         out
     }
 
+    /// Stops the driver of the device at `bdf` for good (its device was ejected or pulled): no restart.
+    pub fn stop(&mut self, bdf: (u8, u8, u8), log: &mut dyn FnMut(String)) {
+        let d = {
+            let mut list = LIST.lock();
+            let Some(i) = list.iter().position(|d| (d.dev.bus, d.dev.dev, d.dev.func) == bdf) else { return };
+            list.remove(i)
+        };
+        if d.pid != 0 && proc::alive(d.pid) { let _ = proc::end(d.pid, 0, true); }
+        log(format!("[ ok ] drivers: stopped {} for {} (pid {}): its device is gone", d.entry.name, d.slot, d.pid));
+    }
+
     /// Restarts drivers that ended, up to three times each.
     pub fn watch(&mut self, log: &mut dyn FnMut(String)) {
-        for d in self.list.iter_mut() {
-            if d.entry.probe { continue; } // one snapshot; never rebind via the writable path
-            if d.pid == 0 || proc::alive(d.pid) { continue; }
-            let old = d.pid;
-            // Wait until the old task was collected (its grant is gone, DMA off).
-            if granted_now(old) { continue; }
-            d.pid = 0;
-            if d.restarts >= MAX_RESTARTS { log(format!("[fail] drivers: {} (pid {}) ended; not restarted again after {} restarts", d.entry.name, old, d.restarts)); continue; }
-            d.restarts += 1;
-            match Self::launch(d) {
-                Ok(pid) => log(format!("[ ok ] drivers: {} (pid {}) ended; restarted as pid {} (restart {} of {})", d.entry.name, old, pid, d.restarts, MAX_RESTARTS)),
-                Err(e) => log(format!("[fail] drivers: {} restart: {}", d.entry.name, e)),
-            }
-        }
+        for d in LIST.lock().iter_mut() { if let Some(l) = Self::revive(d) { log(l); } }
+    }
+
+    /// Restarts `d` if it ended and its old task is gone; returns what to log.
+    fn revive(d: &mut Running) -> Option<String> {
+        if d.entry.probe { return None; } // one snapshot; never rebind via the writable path
+        if d.pid == 0 || proc::alive(d.pid) { return None; }
+        let old = d.pid;
+        // Wait until the old task is off every CPU and its grant is gone (DMA off).
+        if granted_now(old) { return None; }
+        d.pid = 0;
+        if d.restarts >= MAX_RESTARTS { return Some(format!("[fail] drivers: {} (pid {}) ended; not restarted again after {} restarts", d.entry.name, old, d.restarts)); }
+        d.restarts += 1;
+        Some(match Self::launch(d) {
+            Ok(pid) => format!("[ ok ] drivers: {} (pid {}) ended; restarted as pid {} (restart {} of {})", d.entry.name, old, pid, d.restarts, MAX_RESTARTS),
+            Err(e) => format!("[fail] drivers: {} restart: {}", d.entry.name, e),
+        })
     }
 
     pub fn report(&self) -> Vec<String> {
         let mut v = alloc::vec![format!("\u{5}  DRIVER        DEVICE    PID  STATE     RESTARTS  FROM")];
-        for d in &self.list {
+        let list = LIST.lock();
+        for d in list.iter() {
             let active = d.pid != 0 && proc::alive(d.pid);
             let st = if active { "running" } else if d.entry.probe { "exited" } else { "stopped" };
             let from = if d.entry.probe { "UEFI boot volume:/aurora/drivers" } else if d.entry.builtin { "kernel image" } else { SYSTEM_DIR };
             v.push(format!("  {:<13} {:<9} {:>3}  {:<9} {:>8}  {}/{}", d.entry.name, d.slot, d.pid, st, d.restarts, from, d.entry.file));
             v.push(format!("\u{2}                {}, ring 3, {} bytes, signed", d.entry.desc, d.image.len()));
         }
-        if self.list.is_empty() { v.push(String::from("\u{2}  no user-mode drivers running")); }
+        if list.is_empty() { v.push(String::from("\u{2}  no user-mode drivers running")); }
         for file in &self.installed { v.push(format!("\u{2}  staged: {}", file)); }
         match &self.media { Some(m) => v.push(format!("\u{2}  installation media: {}{}", m, MEDIA_DIR)), None => v.push(String::from("\u{2}  installation media: not found at boot")) }
         let (owner, flushes) = without_interrupts(|| { let s = SCREEN.lock(); (s.owner, s.flushes) });
@@ -516,6 +634,28 @@ impl Drivers {
 }
 
 fn granted_now(pid: u32) -> bool { without_interrupts(|| granted(pid)) }
+
+/// One step of bringing back the storage driver of `bdf` from inside a disk request (the main loop is
+/// the caller, so it cannot do this for it): releases the grant of a driver that ended once its task
+/// is off every CPU, starts the replacement, and answers its setup calls. The caller repeats it until
+/// the new driver reports ready or its own deadline passes.
+/// False when nothing can come back: the driver was stopped or used up its restarts.
+pub fn recover_blk(bdf: (u8, u8, u8)) -> bool {
+    let owner = without_interrupts(|| GRANTS.lock().iter().find(|g| g.blk && (g.bus, g.dev, g.func) == bdf).map(|g| g.pid));
+    if let Some(pid) = owner { if proc::dead_and_off_cpu(pid) { ended(pid); } }
+    if let Some(mut list) = LIST.try_lock() {
+        match list.iter_mut().find(|d| (d.dev.bus, d.dev.dev, d.dev.func) == bdf) {
+            Some(d) => {
+                if let Some(l) = Drivers::revive(d) { crate::serial::write_line(&l); }
+                if d.pid == 0 { return false; }
+            }
+            None => return false,
+        }
+    }
+    let topology = *TOPOLOGY.lock();
+    if let Some(t) = topology { serve(t, &mut |l| crate::serial::write_line(&l)); }
+    true
+}
 
 /// After wake from sleep: display drivers set their device up again.
 pub fn resume() { without_interrupts(|| { let mut s = SCREEN.lock(); s.reset = true; s.damage = Some((0, 0, s.w, s.h)); }) }

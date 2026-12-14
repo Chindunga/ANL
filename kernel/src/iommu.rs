@@ -288,6 +288,17 @@ pub fn block(bdf: (u8, u8, u8)) {
     }
 }
 
+/// Cuts a confined device off from all memory (`on`), or gives it its own domain back, keeping the domain's
+/// mappings. For the IOMMU self-test, which checks that a blocked device really is blocked. False when the
+/// device has no domain of its own.
+pub fn hold(bdf: (u8, u8, u8), on: bool) -> bool {
+    let mut g = UNIT.lock();
+    let Some(u) = g.as_mut() else { return false };
+    let Some(&(_, root, did)) = u.domains.iter().find(|d| d.0 == bdf) else { return false };
+    let e = if on { None } else { Some(u.entry(Some((root, did)))) };
+    u.set_context(bdf, e)
+}
+
 /// Puts a device back to the kernel's default entry (pass-through or identity).
 pub fn release(bdf: (u8, u8, u8)) {
     let mut g = UNIT.lock();

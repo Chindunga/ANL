@@ -31,6 +31,8 @@ mod video;
 mod player;
 mod udrv;
 mod ublk;
+mod usnd;
+mod uusb;
 mod intel_media;
 mod telemetry;
 mod hotplug;
@@ -201,9 +203,74 @@ macro_rules! svclog {
 
 /// Signed ring-3 drivers built into the kernel image: they serve the disk the driver store and /bin live on, so
 /// they cannot come from there. Never installed into /bin; only the kernel starts them, for their device.
-static BOOT_DRIVERS: [(&str, &[u8]); 1] = [
-    ("ahci", include_bytes!("../../target/signed/ahci")),
+static BOOT_DRIVERS: [(&str, &[u8], (u8, u8), &str); 4] = [
+    ("ahci", include_bytes!("../../target/signed/ahci"), (0x01, 0x06), "AHCI SATA controller"),
+    ("nvme", include_bytes!("../../target/signed/nvme"), (0x01, 0x08), "NVMe controller"),
+    ("hda", include_bytes!("../../target/signed/hda"), (0x04, 0x03), "HD Audio controller"),
+    ("xhci", include_bytes!("../../target/signed/xhci"), (0x0C, 0x03), "xHCI USB controller"),
 ];
+
+/// Starts the built-in ring-3 xHCI driver for the controller the hardware scan left for it. It enumerates the
+/// bus before it reports ready; its own log lines (one per device) follow in the kernel log.
+fn start_usb(drivers: &mut udrv::Drivers, hw: &mut hw::Hw, log: &mut dyn FnMut(String)) {
+    let Some((name, img, class, desc)) = BOOT_DRIVERS.iter().find(|d| d.0 == "xhci") else { return };
+    if !hw.pci.iter().any(|d| d.driver == udrv::USB_PENDING) { return; }
+    let elf = match verified(name, img) {
+        Ok(elf) => elf,
+        Err(e) => { log(format!("[FAIL] drivers: built-in {} refused: {}", name, e)); return; }
+    };
+    for (bdf, ms) in drivers.start_builtin(name, elf, *class, desc, udrv::USB_PENDING, &mut hw.pci, log, uusb::ready) {
+        if let Some(d) = hw.pci.iter_mut().find(|d| (d.bus, d.dev, d.func) == bdf) { d.driver = "xhci (ring-3 driver)"; }
+        if !uusb::ready(bdf) { log(format!("[fail] usb: the xhci driver did not report ready")); continue; }
+        let h = uusb::Host::new(bdf);
+        log(format!("[ ok ] usb: xHCI {:02x}:{:02x}.{}: {} device(s), served by the ring-3 xhci driver ({} ms)", bdf.0, bdf.1, bdf.2, h.devices(), ms));
+        hw.xhci = Some(h);
+    }
+}
+
+/// Starts the built-in ring-3 HD Audio driver for the controller the hardware scan left for it.
+fn start_sound(drivers: &mut udrv::Drivers, hw: &mut hw::Hw, log: &mut dyn FnMut(String)) {
+    let Some((name, img, class, desc)) = BOOT_DRIVERS.iter().find(|d| d.0 == "hda") else { return };
+    if !hw.pci.iter().any(|d| d.driver == udrv::SND_PENDING) { return; }
+    let elf = match verified(name, img) {
+        Ok(elf) => elf,
+        Err(e) => { log(format!("[FAIL] drivers: built-in {} refused: {}", name, e)); return; }
+    };
+    for (bdf, ms) in drivers.start_builtin(name, elf, *class, desc, udrv::SND_PENDING, &mut hw.pci, log, |_| usnd::ready()) {
+        let Some(mut h) = usnd::Hda::discover() else { log(format!("[fail] audio: the hda driver did not report ready")); continue };
+        for l in h.log.drain(..) { log(format!("[ ok ] audio: {}", l)); }
+        if h.ready() {
+            log(format!("[ ok ] audio: 48 kHz 16-bit stereo output stream ready on {} (DMA ring {} KiB, position-buffer clock, ring-3 hda driver, {} ms)", h.pin_kind, hw::drivers_hda_kib(), ms));
+        } else {
+            log(String::from("[warn] audio: no usable output on the HD Audio controller"));
+        }
+        hw.hda = Some(h);
+        if let Some(d) = hw.pci.iter().find(|d| (d.bus, d.dev, d.func) == bdf) { log(runtime_pm::track_hda(d)); }
+    }
+}
+
+/// Starts the built-in storage driver for every controller of its class that the hardware scan left for ring 3
+/// (at boot, or one hot-plugged drive), and names the disks it reports.
+fn start_storage(drivers: &mut udrv::Drivers, pci: &mut [drivers::pci::Dev], log: &mut dyn FnMut(String)) -> Vec<ublk::UserBlock> {
+    let mut out = Vec::new();
+    for (name, img, class, desc) in BOOT_DRIVERS {
+        if !pci.iter().any(|d| d.driver == udrv::BLK_PENDING && (d.class, d.subclass) == class) { continue; }
+        let elf = match verified(name, img) {
+            Ok(elf) => elf,
+            Err(e) => { log(format!("[FAIL] drivers: built-in {} refused: {}", name, e)); continue; }
+        };
+        for mut d in drivers.start_block(name, elf, class, desc, pci, log) {
+            if name == "nvme" {
+                d.name = format!("nvme{}n1", NEXT_NVME.fetch_add(1, Ordering::Relaxed));
+                log(format!("[ ok ] NVMe {}: {} fw {}, {} MiB ({} B LBAs), served by the ring-3 nvme driver", d.name, d.model, d.firmware, d.mib(), d.sector));
+            } else {
+                log(format!("[ ok ]   {}: {} {} MiB (served by the ring-3 {} driver)", d.name, d.model, d.mib(), name));
+            }
+            out.push(d);
+        }
+    }
+    out
+}
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
 static PROGRAMS: [(&str, &[u8]); 69] = [
@@ -279,10 +346,10 @@ static PROGRAMS: [(&str, &[u8]); 69] = [
 ];
 
 /// Logs the first HID report each legacy controller delivers per device role.
-fn first_report(bus: &str, role: drivers::xhci::Role) {
+fn first_report(bus: &str, role: drivers::usb::Role) {
     use core::sync::atomic::AtomicBool;
     static SEEN: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
-    let i = (bus == "uhci") as usize * 2 + (role == drivers::xhci::Role::Mouse) as usize;
+    let i = (bus == "uhci") as usize * 2 + (role == drivers::usb::Role::Mouse) as usize;
     if !SEEN[i].swap(true, Ordering::Relaxed) {
         serial::write_line(&format!("[ ok ] usb: first {} report received through {}", if i % 2 == 1 { "mouse" } else { "keyboard" }, bus));
     }
@@ -565,16 +632,22 @@ fn iommu_selftest(con: &mut Console) {
     let say = |l: String| serial::write_line(&format!("kselftest: iommu: {}", l));
     let id = |v: Option<u32>| v.map_or(String::from("none"), |v| format!("{:#010x}", v));
     if !iommu::active() { say(String::from("no IOMMU")); return; }
-    let Some(bdf) = con.s.host.hw.pci.iter().find(|d| d.class == 4 && d.subclass == 3).map(|d| (d.bus, d.dev, d.func)) else { say(String::from("no HD Audio controller")); return };
+    let Some(bdf) = udrv::snd_device() else { say(String::from("no HD Audio controller with a driver")); return };
     let Some(h) = con.s.host.hw.hda.as_mut() else { say(String::from("no HD Audio driver")); return };
     if let Some(l) = runtime_pm::hda_wake(h) { serial::write_line(&l); }
+    // The ring-3 driver's controller already sits in its own DMA domain. The test asks the driver for the
+    // codec id (the controller fetches the verb from memory and writes the answer to memory), then cuts the
+    // device off from all memory, asks again, and gives the domain back.
     let before = h.codec_id();
     let _ = iommu::faults();
-    match iommu::confine(bdf) { Ok(None) => { say(String::from("the HD Audio controller is not behind the remapping unit")); return } Ok(Some(d)) => say(format!("{:02x}:{:02x}.{} moved to empty domain {}", bdf.0, bdf.1, bdf.2, d)), Err(e) => { say(e); return } }
+    if !iommu::hold(bdf, true) { say(String::from("the HD Audio controller has no DMA domain of its own")); return; }
+    say(format!("{:02x}:{:02x}.{} cut off from memory (its domain is kept)", bdf.0, bdf.1, bdf.2));
     let _ = h.codec_id();
     let blocked = iommu::faults();
     for l in &blocked { say(l.clone()); }
-    iommu::release(bdf);
+    iommu::hold(bdf, false);
+    // The verb the blocked controller could not fetch may still be pending: set the controller up again.
+    let _ = h.resume();
     let after = h.codec_id();
     let _ = iommu::faults();
     say(format!("{} blocked access(es) while confined; codec id before {}, after {}: {}", blocked.len(), id(before), id(after),
@@ -1252,8 +1325,8 @@ impl BlockDevice for Volatile {
     fn write_block(&mut self, n: u64, b: &[u8]) -> Result<(), aurafs::FsError> { self.0.write_block(n, b) }
     fn flush(&mut self) -> Result<(), aurafs::FsError> { Ok(()) }
 }
-enum Dev { Ata(ata::Ata), User(ublk::UserBlock), Nvme(drivers::nvme::Nvme), Ram(Volatile) }
-macro_rules! each { ($s:expr, $d:ident => $e:expr) => { match $s { Dev::Ata($d) => $e, Dev::User($d) => $e, Dev::Nvme($d) => $e, Dev::Ram($d) => $e } }; }
+enum Dev { Ata(ata::Ata), User(ublk::UserBlock), Ram(Volatile) }
+macro_rules! each { ($s:expr, $d:ident => $e:expr) => { match $s { Dev::Ata($d) => $e, Dev::User($d) => $e, Dev::Ram($d) => $e } }; }
 /// A disk with the block cache in front of it (none for a RAM volume).
 struct Disk { dev: Dev, cache: Option<aurafs::cache::BlockCache> }
 impl Disk {
@@ -1270,7 +1343,7 @@ impl BlockDevice for Dev {
     fn max_run(&self) -> usize { each!(self, d => d.max_run()) }
     fn discard(&mut self, n: u64, count: u64) -> Result<(), aurafs::FsError> { each!(self, d => d.discard(n, count)) }
     fn health(&mut self) -> Option<Vec<String>> {
-        match self { Dev::User(d) => d.health(), Dev::Nvme(d) => d.health(), Dev::Ata(_) | Dev::Ram(_) => None }
+        match self { Dev::User(d) => d.health(), Dev::Ata(_) | Dev::Ram(_) => None }
     }
     fn read_blocks(&mut self, n: u64, b: &mut [u8]) -> Result<(), aurafs::FsError> {
         let io = telemetry::BlockIo::begin(!matches!(self, Dev::Ram(_)));
@@ -1407,7 +1480,7 @@ impl Disk {
     pub fn restart(&mut self) -> bool {
         // What the disk holds may have changed while the machine slept (another system, a firmware tool).
         if let Some(c) = self.cache.as_mut() { let len = c.len(); c.clear(); BC_BLOCKS.fetch_sub(len as u64, Ordering::Relaxed); }
-        match &mut self.dev { Dev::User(d) => d.restart(), Dev::Nvme(d) => d.restart(), Dev::Ata(_) | Dev::Ram(_) => true }
+        match &mut self.dev { Dev::User(d) => d.restart(), Dev::Ata(_) | Dev::Ram(_) => true }
     }
 }
 impl BlockDevice for Disk {
@@ -1484,7 +1557,7 @@ fn mount_root(now: u64, probes: Vec<hw::Probe>, drives: &mut Vec<String>, verifi
         let what = b0.as_deref().map(hw::content_of).unwrap_or("unreadable");
         drives.push(format!("{}  [{}]", desc, what));
         if let Some(b0) = b0 {
-            let d = Disk::new(match p { hw::Probe::User(x) => Dev::User(x), hw::Probe::Nvme(x) => Dev::Nvme(x) });
+            let d = Disk::new(match p { hw::Probe::User(x) => Dev::User(x) });
             cands.push((d, b0, desc));
         }
     }
@@ -1682,8 +1755,8 @@ fn mount_disk<S: vfs::Sectors + Clone + 'static>(v: &mut vfs::Vfs<Disk>, mut sh:
     notes
 }
 
-/// Device numbers of NVMe drives plugged in while running (the one found at boot is nvme0n1).
-static NEXT_NVME: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+/// Device numbers of NVMe drives, in the order their driver reported them (at boot, then hot-plugged).
+static NEXT_NVME: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// PCI Express hot plug of NVMe drives (see `hotplug`): brings up and mounts a drive that arrives, syncs and
 /// unmounts one whose eject button was pressed before powering its slot off, drops one pulled out. True when
@@ -1706,21 +1779,27 @@ fn storage_hotplug(s: &mut Sess, slots: &mut [hotplug::Slot]) -> bool {
                 match slot.device() {
                     None if slot.waiting == 1 => klog!("[info] hotplug: slot {}: a drive is present but does not answer", slot.name()),
                     None => { if slot.waiting == 0 && slot.present() { slot.waiting = 20; } }
-                    Some((_, _, 0x01, 0x08, 0x02)) => {
+                    Some((vendor, device, 0x01, 0x08, 0x02)) => {
                         slot.waiting = 0;
-                        let Some((bar, len)) = slot.assign_bar0() else {
+                        if slot.assign_bar0().is_none() {
                             klog!("[warn] hotplug: slot {}: no room in its memory window for the new NVMe drive", slot.name());
                             continue;
-                        };
-                        paging::map_mmio(bar, len.max(0x4000));
-                        let Some(n) = drivers::nvme::Nvme::init(bar) else {
+                        }
+                        // The drive gets its own ring-3 driver process, confined to it by the IOMMU.
+                        let bdf = (slot.sec, 0, 0);
+                        s.host.hw.pci.retain(|d| (d.bus, d.dev, d.func) != bdf);
+                        s.host.hw.pci.push(drivers::pci::Dev { bus: slot.sec, dev: 0, func: 0, vendor, device,
+                            class: 0x01, subclass: 0x08, prog_if: 0x02, irq: 0, driver: udrv::BLK_PENDING });
+                        let host = &mut s.host;
+                        let Some(n) = start_storage(&mut host.drivers, &mut host.hw.pci, &mut |l| klog!("{}", l)).into_iter().next() else {
                             klog!("[fail] hotplug: the NVMe drive in slot {} did not become ready", slot.name());
+                            s.host.drivers.stop(bdf, &mut |l| klog!("{}", l));
                             continue;
                         };
-                        let dev = format!("nvme{}n1", NEXT_NVME.fetch_add(1, Ordering::Relaxed));
+                        let dev = n.name.clone();
                         let desc = format!("{}  {}  {} MiB  NVMe, hot-plugged in slot {}", dev, n.model, n.mib(), slot.name());
                         klog!("[ ok ] hotplug: {}", desc);
-                        let sh = vfs::Shared::new(Raw(vfs::Blocks::new(Disk::new(Dev::Nvme(n)))));
+                        let sh = vfs::Shared::new(Raw(vfs::Blocks::new(Disk::new(Dev::User(n)))));
                         s.fs.disks.push((dev.clone(), alloc::boxed::Box::new(sh.clone())));
                         let notes = mount_disk(&mut s.fs, sh, &dev, rtc::read().epoch());
                         s.host.hw.drives.push(if notes.is_empty() { desc } else { format!("{}  {}", desc, notes.join(", ")) });
@@ -1741,6 +1820,8 @@ fn storage_hotplug(s: &mut Sess, slots: &mut [hotplug::Slot]) -> bool {
                 slot.removing();
                 let (gone, failed) = s.fs.eject_disk(&dev);
                 for f in &failed { klog!("[warn] hotplug: /media/{} on {} did not sync; its last changes may be lost", f, dev); }
+                // Its driver goes before the power does (bus mastering off, IOMMU domain blocked).
+                s.host.drivers.stop((slot.sec, 0, 0), &mut |l| klog!("{}", l));
                 slot.power_off();
                 s.host.hw.drives.retain(|l| !l.starts_with(&format!("{}  ", dev)));
                 klog!("[ ok ] hotplug: {} ejected from slot {}: {} volume(s) synced and unmounted{}; slot powered off, the drive may be pulled",
@@ -1750,6 +1831,7 @@ fn storage_hotplug(s: &mut Sess, slots: &mut [hotplug::Slot]) -> bool {
             Some(Event::Gone) => {
                 if let Some(dev) = slot.disk.take() {
                     let gone = s.fs.unplug(&dev);
+                    s.host.drivers.stop((slot.sec, 0, 0), &mut |l| klog!("{}", l));
                     s.host.hw.drives.retain(|l| !l.starts_with(&format!("{}  ", dev)));
                     klog!("[warn] hotplug: {} was pulled out of slot {} without an eject; {} volume(s) dropped, unsynced changes lost", dev, slot.name(), gone.len());
                     changed = true;
@@ -1777,12 +1859,43 @@ fn mount_stick<T: drivers::usb::Storage + 'static>(session: &mut Sess, ctl: &hw:
     session.mounts_changed();
 }
 
+/// Mounts one stick a ring-3 USB driver serves (through `ublk`, with the block cache like any other disk).
+fn mount_user_stick(session: &mut Sess, d: ublk::UserBlock, epoch: u64) {
+    let src = d.name.clone();
+    let sh = vfs::Shared::new(Raw(vfs::Blocks::new(Disk::new(Dev::User(d)))));
+    session.fs.disks.push((src.clone(), alloc::boxed::Box::new(sh.clone())));
+    let notes = mount_disk(&mut session.fs, sh, &src, epoch);
+    if notes.is_empty() { klog!("[info] vfs: {} holds no readable file system", src); }
+    session.mounts_changed();
+}
+
+/// Sticks the xHCI driver added or removed since the last call: removed ones are dropped from the file system,
+/// new ones mounted. True when something changed.
+fn sync_xhci_sticks(session: &mut Sess, epoch: u64, boot: bool) -> bool {
+    let Some(x) = session.host.hw.xhci.as_mut() else { return false };
+    if !x.sticks_changed() { return false; }
+    let now = x.current();
+    let gone: Vec<String> = x.sticks.iter().filter(|(i, n)| !now.iter().any(|d| d.index() == *i && &d.name == n)).map(|s| s.1.clone()).collect();
+    x.sticks.retain(|(i, n)| now.iter().any(|d| d.index() == *i && &d.name == n));
+    let fresh: Vec<ublk::UserBlock> = now.into_iter().filter(|d| !x.sticks.iter().any(|(i, n)| *i == d.index() && *n == d.name)).collect();
+    for d in &fresh { x.sticks.push((d.index(), d.name.clone())); }
+    for src in &gone {
+        for name in session.fs.unplug(src) { klog!("[ ok ] vfs: {} unplugged, /media/{} removed", src, name); }
+        session.mounts_changed();
+    }
+    let changed = !gone.is_empty() || !fresh.is_empty();
+    for d in fresh {
+        let bytes = aurafs::BlockDevice::block_count(&d) * 4096;
+        let size = if bytes >= 1 << 20 { format!("{} MiB", bytes >> 20) } else { format!("{} KiB", bytes >> 10) };
+        if !boot { klog!("[ ok ] usb: {} plugged in: {} ({})", d.name, d.model, size); }
+        mount_user_stick(session, d, epoch);
+    }
+    changed
+}
+
 /// Mounts the sticks found at boot on every USB controller.
 fn mount_usb_sticks(session: &mut Sess, epoch: u64) {
-    if let Some(x) = session.host.hw.xhci.clone() {
-        let sticks = drivers::usb::Storage::sticks(&*x.borrow());
-        for (id, blocks, bs, _) in sticks { mount_stick(session, &x, &stick_source("xhci", 0, id), id, blocks, bs, epoch); }
-    }
+    sync_xhci_sticks(session, epoch, true);
     for (i, b) in session.host.hw.ehci.clone().into_iter().enumerate() {
         let sticks = drivers::usb::Storage::sticks(&*b.borrow());
         for (id, blocks, bs, _) in sticks { mount_stick(session, &b, &stick_source("ehci", i, id), id, blocks, bs, epoch); }
@@ -2169,26 +2282,16 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     // 5. Devices, then the root volume.
     let acpi = acpi.map(|mut a| { if RAM_ONLY { a.slp_typ_s3 = None; } a });
     let (mut hw, mut probes) = hw::bring_up(acpi, RAM_ONLY, &mut |l| klog!("{}", l));
-    let mut drivers = udrv::Drivers::new();
+    let mut drivers = udrv::Drivers::new(media_topology);
     if !RAM_ONLY {
         let mut all = Vec::new();
-        let mut at = 0;
-        for (name, img) in BOOT_DRIVERS { all.extend_from_slice(name.as_bytes()); all.push(0); all.extend_from_slice(&aurora_crypto::sha256(&[img])); }
+        for (name, img, _, _) in BOOT_DRIVERS { all.extend_from_slice(name.as_bytes()); all.push(0); all.extend_from_slice(&aurora_crypto::sha256(&[img])); }
         measure::measure(measure::PCR_BOOT, &all, &format!("built-in drivers: {} signed images", BOOT_DRIVERS.len()));
-        for (name, img) in BOOT_DRIVERS {
-            match verified(name, img) {
-                Ok(elf) => {
-                    let disks = drivers.start_block(name, elf, &mut hw.pci, media_topology, &mut |l| klog!("{}", l));
-                    for d in disks {
-                        klog!("[ ok ]   sata{}: {} {} MiB (served by the ring-3 {} driver)", d.port, d.model, d.mib(), name);
-                        probes.insert(at, hw::Probe::User(d));
-                        at += 1;
-                    }
-                }
-                Err(e) => klog!("[FAIL] drivers: built-in {} refused: {}", name, e),
-            }
-        }
+        let disks = start_storage(&mut drivers, &mut hw.pci, &mut |l| klog!("{}", l));
+        for (i, d) in disks.into_iter().enumerate() { probes.insert(i, hw::Probe::User(d)); }
     }
+    start_sound(&mut drivers, &mut hw, &mut |l| klog!("{}", l));
+    start_usb(&mut drivers, &mut hw, &mut |l| klog!("{}", l));
     let mut drives = Vec::new();
     let (mut fs, disk, others) = if RAM_ONLY {
         let (fs, label) = ram_root(now.epoch(), &mut drives);
@@ -2315,53 +2418,29 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         // USB HID: keyboard reports become keys, mouse reports join the PS/2 stream.
         let mut usb_motion: Vec<(i32, i32, bool)> = Vec::new();
         let mut usb_keys: Vec<aurora_gfx::Key> = Vec::new();
-        let mut plugged: (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
-        if let Some(xr) = session.s.host.hw.xhci.clone() {
-            let mut x = xr.borrow_mut();
+        if let Some(x) = session.s.host.hw.xhci.as_mut() {
             for (role, rep) in x.poll() {
                 match role {
-                    drivers::xhci::Role::Keyboard => {
+                    uusb::Role::Keyboard => {
                         for (u, m) in x.new_keys(&rep) {
                             if let Some(k) = hw::usb_key(u, m) { usb_keys.push(k); }
                         }
                     }
-                    drivers::xhci::Role::Mouse => usb_motion.push((rep[1] as i8 as i32, rep[2] as i8 as i32, rep[0] & 1 != 0)),
-                    _ => {}
+                    uusb::Role::Mouse => usb_motion.push((rep[1] as i8 as i32, rep[2] as i8 as i32, rep[0] & 1 != 0)),
                 }
             }
-            plugged = x.take_changes();
-            for l in x.log.drain(..) { klog!("[ ok ] usb: {}", l); }
         }
         // Hot plug: mount sticks that arrived, drop the ones pulled out.
-        if let Some(xr) = session.s.host.hw.xhci.clone() {
-            let epoch = rtc::read().epoch();
-            for slot in plugged.1 {
-                let src = stick_source("xhci", 0, slot);
-                for name in session.s.fs.unplug(&src) { klog!("[ ok ] vfs: {} unplugged, /media/{} removed", src, name); }
-                session.s.mounts_changed();
-                redraw = Redraw::Full;
-            }
-            for slot in plugged.0 {
-                let info = drivers::usb::Storage::sticks(&*xr.borrow()).into_iter().find(|s| s.0 == slot);
-                if let Some((id, blocks, bs, what)) = info {
-                    let src = stick_source("xhci", 0, id);
-                    let bytes = blocks * bs as u64;
-                    let size = if bytes >= 1 << 20 { format!("{} MiB", bytes >> 20) } else { format!("{} KiB", bytes >> 10) };
-                    klog!("[ ok ] usb: {} plugged in: {} ({})", src, what, size);
-                    mount_stick(&mut session.s, &xr, &src, id, blocks, bs, epoch);
-                    redraw = Redraw::Full;
-                }
-            }
-        }
+        if sync_xhci_sticks(&mut session.s, rtc::read().epoch(), false) { redraw = Redraw::Full; }
         {
             let hw = &mut session.s.host.hw;
-            let mut take = |role: drivers::xhci::Role, rep: [u8; 8], keys: Vec<(u8, u8)>| match role {
-                drivers::xhci::Role::Keyboard => { for (u, m) in keys { if let Some(k) = hw::usb_key(u, m) { usb_keys.push(k); } } }
-                drivers::xhci::Role::Mouse => usb_motion.push((rep[1] as i8 as i32, rep[2] as i8 as i32, rep[0] & 1 != 0)),
+            let mut take = |role: drivers::usb::Role, rep: [u8; 8], keys: Vec<(u8, u8)>| match role {
+                drivers::usb::Role::Keyboard => { for (u, m) in keys { if let Some(k) = hw::usb_key(u, m) { usb_keys.push(k); } } }
+                drivers::usb::Role::Mouse => usb_motion.push((rep[1] as i8 as i32, rep[2] as i8 as i32, rep[0] & 1 != 0)),
                 _ => {}
             };
-            for b in hw.ehci.iter() { let mut b = b.borrow_mut(); for (role, rep) in b.poll() { first_report("ehci", role); let k = if role == drivers::xhci::Role::Keyboard { b.new_keys(&rep) } else { Vec::new() }; take(role, rep, k); } }
-            for b in hw.uhci.iter() { let mut b = b.borrow_mut(); for (role, rep) in b.poll() { first_report("uhci", role); let k = if role == drivers::xhci::Role::Keyboard { b.new_keys(&rep) } else { Vec::new() }; take(role, rep, k); } }
+            for b in hw.ehci.iter() { let mut b = b.borrow_mut(); for (role, rep) in b.poll() { first_report("ehci", role); let k = if role == drivers::usb::Role::Keyboard { b.new_keys(&rep) } else { Vec::new() }; take(role, rep, k); } }
+            for b in hw.uhci.iter() { let mut b = b.borrow_mut(); for (role, rep) in b.poll() { first_report("uhci", role); let k = if role == drivers::usb::Role::Keyboard { b.new_keys(&rep) } else { Vec::new() }; take(role, rep, k); } }
         }
         if session.s.host.hw.nic.is_none() {
             if let Some(mac) = udrv::nic_ready() {

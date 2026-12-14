@@ -2748,7 +2748,7 @@ def iommu_smoke():
         signin(q)
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
         n = q.mark(); q.type("kselftest iommu")
-        require(r"kselftest: iommu: \S+ moved to empty domain \d+", n, 30)
+        require(r"kselftest: iommu: \S+ cut off from memory \(its domain is kept\)", n, 30)
         require(r"kselftest: iommu: iommu: blocked DMA (read|write) by \S+ at 0x[0-9a-f]+", n, 30)
         require(r"kselftest: iommu: \d+ blocked access\(es\) while confined; codec id before (0x[0-9a-f]+), after \1: ok", n, 30)
         n = q.mark(); q.run("power status")

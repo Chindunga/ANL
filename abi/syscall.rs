@@ -249,7 +249,7 @@ pub mod timepage {
 pub const fn since(nr: u64) -> Option<u32> {
     Some(match nr {
         SYS_UP | SYS_SAY | SYS_END | SYS_PID | SYS_YIELD | SYS_SLEEP | SYS_READ | SYS_CALL | SYS_CPU | SYS_CONSOLE_ABI => 0,
-        SYS_DEV | SYS_CFG | SYS_MAP | SYS_DMA | SYS_PHYS | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE | SYS_NIC | SYS_BLK => 0,
+        SYS_DEV | SYS_CFG | SYS_MAP | SYS_DMA | SYS_PHYS | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE | SYS_NIC | SYS_BLK | SYS_SND | SYS_USB => 0,
         SYS_GETID | SYS_CLOCK | SYS_MEM_GROW | SYS_MEM_INFO | SYS_MSG_SEND | SYS_MSG_RECV => 1,
         SYS_GETRANDOM | SYS_KILL | SYS_MEM_SHRINK => 2,
         SYS_SPAWN | SYS_WAIT | SYS_THREAD | SYS_FUTEX | SYS_SETPRIO | SYS_AFFINITY | SYS_RLIMIT_CPU | SYS_SET_TLS => 3,
@@ -279,7 +279,7 @@ pub const fn needs(nr: u64, a3: u64, a4: u64) -> u32 {
         SYS_MSG_SEND | SYS_MSG_RECV | SYS_CHAN_CREATE | SYS_CHAN_WRITE | SYS_CHAN_READ | SYS_CHAN_WAIT | SYS_HANDLE_CLOSE | SYS_PIPE_CREATE => ALLOW_IPC,
         SYS_SOCK_LISTEN | SYS_SOCK_CONNECT | SYS_SOCK_ACCEPT => ALLOW_SOCKET,
         SYS_SVC_REPORT => ALLOW_SERVICE,
-        SYS_DEV | SYS_CFG | SYS_MAP | SYS_DMA | SYS_PHYS | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE | SYS_NIC | SYS_BLK => ALLOW_DRIVER,
+        SYS_DEV | SYS_CFG | SYS_MAP | SYS_DMA | SYS_PHYS | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE | SYS_NIC | SYS_BLK | SYS_SND | SYS_USB => ALLOW_DRIVER,
         // Unknown numbers fail on their own; the filter does not change that.
         _ => 0,
     }
@@ -427,6 +427,11 @@ pub const SYS_VCS_PROBE: u64 = 0x87;
 pub const SYS_NIC: u64 = 0x88;
 /// blk(op, address): storage drivers only. Op 0 registers the driver's DMA mailbox (see `blk`).
 pub const SYS_BLK: u64 = 0x89;
+/// snd(op, address): sound drivers only. Op 0 registers the driver's DMA mailbox (see `snd`).
+pub const SYS_SND: u64 = 0x8a;
+/// usb(op, address): USB host controller drivers only. Op 0 registers the driver's input and device-list
+/// mailbox (see `usb`); its mass storage goes through a `blk` mailbox registered as well.
+pub const SYS_USB: u64 = 0x8b;
 
 /// Layout of the mailbox shared between the kernel's TCP/IP stack and a user-mode
 /// network driver. It lives in the driver's DMA memory; the kernel treats every
@@ -482,6 +487,9 @@ pub mod blk {
     pub const O_ACK: usize = 12;
     pub const O_DISKS: usize = 16;
     pub const O_HEARTBEAT: usize = 20;
+    /// Driver-written: raised whenever the disk table changes (a USB stick arrived or left). An entry with
+    /// zero blocks is empty.
+    pub const O_CHANGES: usize = 24;
     pub const O_SEQ: usize = 32;
     pub const O_DONE: usize = 36;
     pub const O_OP: usize = 40;
@@ -498,6 +506,9 @@ pub mod blk {
     pub const D_PORT: usize = 12;    // u32: controller port
     pub const D_MODEL: usize = 16;   // 40 bytes of ASCII
     pub const D_SERIAL: usize = 56;  // 20 bytes of ASCII
+    pub const D_MAX_BLOCKS: usize = 76; // u32: most blocks one read or write may move (0: DATA_BLOCKS)
+    pub const D_SECTOR: usize = 80;  // u32: the disk's own sector (LBA) size in bytes
+    pub const D_FIRMWARE: usize = 84; // 8 bytes of ASCII
     pub const FLAG_TRIM: u32 = 1;
     pub const FLAG_SMART: u32 = 2;
     pub const OP_READ: u32 = 1;
@@ -512,6 +523,99 @@ pub mod blk {
     pub const ST_IO: u32 = 1;
     pub const ST_UNSUPPORTED: u32 = 2;
     pub const ST_INVALID: u32 = 3;
+}
+
+/// Layout of the mailbox shared between the kernel and a user-mode sound (HD Audio) driver. It lives in the
+/// driver's DMA memory: a header page, then the cyclic PCM ring the device plays from (48 kHz, 16-bit
+/// stereo). The kernel writes sound into the ring and reads the play position the controller itself
+/// stores in the header (its DMA position buffer); it posts one command at a time. The kernel reads only
+/// fixed offsets and checks every value it uses.
+pub mod snd {
+    pub const MAGIC: u32 = 0x3144_4E53; // "SND1"
+    pub const HEADER_BYTES: usize = 4096;
+    pub const RING_AT: usize = HEADER_BYTES;
+    pub const RING_PAGES: usize = 128;
+    pub const RING_BYTES: usize = RING_PAGES * 4096;
+    pub const BYTES: usize = RING_AT + RING_BYTES;
+    pub const PAGES: usize = BYTES / 4096;
+    // Kernel-written: MAGIC, EPOCH, SEQ, OP. Driver-written: the rest.
+    pub const O_MAGIC: usize = 0;
+    pub const O_READY: usize = 4;
+    pub const O_EPOCH: usize = 8;
+    pub const O_ACK: usize = 12;
+    pub const O_HEARTBEAT: usize = 20;
+    pub const O_SEQ: usize = 32;
+    pub const O_DONE: usize = 36;
+    pub const O_OP: usize = 40;
+    pub const O_STATUS: usize = 64;
+    pub const O_RESULT: usize = 68;
+    /// u32: codec vendor and device id (0: no codec answered).
+    pub const O_CODEC: usize = 72;
+    /// u32: PIN_* of the chosen output (0: no output converter, so no sound).
+    pub const O_PIN: usize = 76;
+    /// u32: index of the output stream among all the controller's streams (its slot in the position buffer).
+    pub const O_STREAM: usize = 80;
+    /// u32: length of the setup log text at `LOG_AT`.
+    pub const O_LOG_LEN: usize = 84;
+    pub const LOG_AT: usize = 256;
+    pub const LOG_BYTES: usize = 1536;
+    /// The controller's DMA position buffer: 8 bytes per stream, the first 4 the stream's position in the ring.
+    pub const POSITION_AT: usize = 2048;
+    pub const MAX_STREAMS: usize = 30;
+    pub const PIN_NONE: u32 = 0;
+    pub const PIN_SPEAKER: u32 = 1;
+    pub const PIN_HEADPHONES: u32 = 2;
+    pub const PIN_LINE_OUT: u32 = 3;
+    pub const PIN_OUTPUT: u32 = 4;
+    /// Start the stream (the device plays from the ring).
+    pub const OP_START: u32 = 1;
+    /// Pause it (the position stays).
+    pub const OP_PAUSE: u32 = 2;
+    /// Stop it and rewind to the start of a silent ring.
+    pub const OP_STOP: u32 = 3;
+    /// Ask the codec for its id (one verb through the CORB and RIRB); the answer goes in `RESULT`.
+    pub const OP_CODEC_ID: u32 = 4;
+    pub const ST_OK: u32 = 0;
+    pub const ST_IO: u32 = 1;
+    pub const ST_INVALID: u32 = 3;
+}
+
+/// Layout of the mailbox a user-mode USB host controller driver shares with the kernel (in its DMA memory):
+/// HID input reports in a ring the kernel drains, and a text description of the devices on the bus. Mass
+/// storage devices are served through a `blk` mailbox of the same driver (the stick's id is its `D_PORT`).
+/// The kernel reads fixed offsets only and checks every index.
+pub mod usb {
+    pub const MAGIC: u32 = 0x3142_5355; // "USB1"
+    pub const BYTES: usize = 8192;
+    pub const PAGES: usize = BYTES / 4096;
+    // Kernel-written: MAGIC, EPOCH, EV_TAIL. Driver-written: the rest.
+    pub const O_MAGIC: usize = 0;
+    pub const O_READY: usize = 4;
+    pub const O_EPOCH: usize = 8;
+    pub const O_ACK: usize = 12;
+    pub const O_HEARTBEAT: usize = 20;
+    /// Reports written so far (the ring slot is the count modulo `EV_SLOTS`).
+    pub const O_EV_HEAD: usize = 32;
+    /// Reports the kernel has taken.
+    pub const O_EV_TAIL: usize = 36;
+    /// Devices on the bus, and the length of their description at `DESC_AT`.
+    pub const O_DEVICES: usize = 40;
+    pub const O_DESC_LEN: usize = 44;
+    /// KIND_*: the controller type.
+    pub const O_KIND: usize = 48;
+    pub const KIND_XHCI: u32 = 1;
+    pub const KIND_EHCI: u32 = 2;
+    pub const KIND_UHCI: u32 = 3;
+    /// Input reports: `EV_SLOTS` entries of `EV_BYTES`: role (ROLE_*), length, two zero bytes, the boot
+    /// protocol report (8 bytes), four zero bytes.
+    pub const EV_AT: usize = 256;
+    pub const EV_SLOTS: usize = 64;
+    pub const EV_BYTES: usize = 16;
+    pub const ROLE_KEYBOARD: u8 = 1;
+    pub const ROLE_MOUSE: u8 = 2;
+    /// The device description: lines of ASCII, as `usb` prints them.
+    pub const DESC_AT: usize = 1280;
+    pub const DESC_BYTES: usize = BYTES - DESC_AT;
 }
 
 /// Selectors for `SYS_GETID`.
@@ -635,6 +739,8 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_VCS_PROBE, name: "vcs_probe", args: "", class: Class::Driver, who: Who::Driver, about: "diagnostic video-engine probe (probe image only)" },
     Sys { nr: SYS_NIC, name: "nic", args: "op, address", class: Class::Driver, who: Who::Driver, about: "register the DMA mailbox of a network driver (op 0)" },
     Sys { nr: SYS_BLK, name: "blk", args: "op, address", class: Class::Driver, who: Who::Driver, about: "register the DMA mailbox of a storage driver (op 0; ABI 1.9)" },
+    Sys { nr: SYS_SND, name: "snd", args: "op, address", class: Class::Driver, who: Who::Driver, about: "register the DMA mailbox of a sound driver (op 0; ABI 1.9)" },
+    Sys { nr: SYS_USB, name: "usb", args: "op, address", class: Class::Driver, who: Who::Driver, about: "register the input and device-list mailbox of a USB host controller driver (op 0; ABI 1.9)" },
 ];
 
 pub fn lookup(nr: u64) -> Option<&'static Sys> { TABLE.iter().find(|s| s.nr == nr) }

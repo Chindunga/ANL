@@ -95,7 +95,7 @@ pub fn hda_tick(busy: bool) -> Option<String> {
 }
 
 /// Before the sound card is used: back to D0 and set up again. Returns a log line when it was suspended.
-pub fn hda_wake(h: &mut crate::drivers::hda::Hda) -> Option<String> {
+pub fn hda_wake(h: &mut crate::usnd::Hda) -> Option<String> {
     let mut st = STATE.lock();
     st.hda_since = now_ms();
     if !st.hda_off { return None; }

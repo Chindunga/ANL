@@ -16,18 +16,16 @@ framework, and [GAPS.md](GAPS.md) section 6 has the summary line.
 | virtio-gpu, Radeon RV100 (display) | 0.9 | shared screen buffer and damage rectangles (`screen`) |
 | Intel e1000 family (network) | 0.11 | frame rings in a DMA mailbox (`nic`, `sysabi::nic`) |
 | AHCI SATA (storage) | 1.0 preview | one request slot in a DMA mailbox (`blk`, `sysabi::blk`); built into the kernel image as a signed program because the root disk is behind it |
+| NVMe (storage, hot plug included) | 1.0 preview | the same `blk` mailbox; one driver process per controller, started at boot or when a drive is hot-plugged, stopped on eject |
+| HD Audio (sound) | 1.0 preview | a 512 KiB PCM ring and one command slot in a DMA mailbox (`snd`, `sysabi::snd`); the controller writes its play position into the mailbox, which is the playback clock |
+| xHCI USB host, hubs, HID keyboard and mouse, mass storage | 1.0 preview | two mailboxes: `usb` (`sysabi::usb`: a ring of HID boot reports and the device list as text) and `blk` (each stick is a disk; arrivals and removals raise the disk table's change counter) |
 
 ## Next, in order
 
-1. **NVMe.** Same `blk` mailbox as AHCI, with one admin queue and one I/O queue pair in the driver. It is also
-   built in (a root disk can be NVMe). PCIe hot plug then starts a driver process for the new slot instead
-   of calling an in-kernel `init`.
-2. **HD Audio.** The player already hands decoded PCM to the kernel; the ring buffer becomes a mailbox the
-   driver's stream DMA reads from, and the CORB/RIRB codec setup moves to the driver.
-3. **USB.** First the xHCI, EHCI and UHCI host controllers and hubs, as one driver per controller. Then the
-   class drivers: HID input as events in a mailbox, and mass storage as a `blk` disk. The kernel keeps only
-   the device grant and the IOMMU domain.
-4. **PS/2 keyboard and mouse.** This needs two kernel features ring-3 drivers do not have yet: I/O port
+1. **EHCI and UHCI.** The xHCI driver's mailboxes and its shared code (`userland/src/usbcore.rs`) are
+   ready for them. EHCI needs only the memory BAR. UHCI is programmed through I/O ports, so it waits for the
+   I/O port grants below.
+2. **PS/2 keyboard and mouse.** This needs two kernel features ring-3 drivers do not have yet: I/O port
    grants (0x60/0x64 only) and IRQ forwarding (IRQ 1 and 12 as wake-ups).
 
 The kernel also needs **interrupt forwarding for all ring-3 drivers.** Today every moved driver polls. An

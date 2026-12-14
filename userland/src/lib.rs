@@ -503,9 +503,15 @@ pub mod drv {
     const SYS_VCS_PROBE: u64 = 0x87;
     const SYS_NIC: u64 = 0x88;
     const SYS_BLK: u64 = 0x89;
+    const SYS_SND: u64 = 0x8a;
+    const SYS_USB: u64 = 0x8b;
 
     /// Storage drivers: hands the kernel the DMA mailbox (`sysabi::blk` layout) it posts disk requests through.
     pub fn blk_register(va: u64) -> bool { syscall(SYS_BLK, 0, va) == 0 }
+    /// Sound drivers: hands the kernel the DMA mailbox (`sysabi::snd` layout) holding the PCM ring.
+    pub fn snd_register(va: u64) -> bool { syscall(SYS_SND, 0, va) == 0 }
+    /// USB host controller drivers: hands the kernel the input and device-list mailbox (`sysabi::usb` layout).
+    pub fn usb_register(va: u64) -> bool { syscall(SYS_USB, 0, va) == 0 }
     /// Network drivers: hands the kernel the DMA mailbox (`sysabi::nic` layout) it exchanges frames through.
     pub fn nic_register(va: u64) -> bool { syscall(SYS_NIC, 0, va) == 0 }
 
