@@ -174,6 +174,62 @@ impl Sandbox {
     }
 }
 
+// ------------------------------------------------------------------ revocation
+
+/// The name revocation lists are signed under (with the build key, like a program).
+pub const REVOCATION_NAME: &str = "aurora-revocation";
+pub const REVOCATION_MAX: usize = 64 * 1024;
+
+/// A signed list of what may no longer run: exact signed images (by the SHA-256 of the whole signed file)
+/// and app packages up to a version. `generation` only goes up; an older list is refused.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Revocation {
+    pub generation: u64,
+    pub images: Vec<([u8; 32], String)>,
+    pub packages: Vec<(String, (u16, u16, u16))>,
+}
+
+impl Revocation {
+    /// Parses the body (after the signature has been checked).
+    pub fn parse(body: &[u8]) -> Result<Revocation, &'static str> {
+        if body.len() > REVOCATION_MAX { return Err("revocation list too large"); }
+        let text = core::str::from_utf8(body).map_err(|_| "revocation list is not UTF-8")?;
+        let mut lines = text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#'));
+        if lines.next() != Some("aurora-revocation 1") { return Err("not an AuroraOS revocation list"); }
+        let mut r = Revocation::default();
+        let mut gen = None;
+        for l in lines {
+            let f: Vec<&str> = l.splitn(3, ' ').collect();
+            match f.as_slice() {
+                ["generation", g] => { if gen.replace(g.parse::<u64>().map_err(|_| "bad generation")?).is_some() { return Err("two generations"); } }
+                ["image", h] | ["image", h, _] => {
+                    let d: [u8; 32] = unhex32(h).ok_or("an image entry needs a SHA-256 in hex")?;
+                    r.images.push((d, f.get(2).map(|s| s.to_string()).unwrap_or_default()));
+                }
+                ["package", n, v] => {
+                    if !valid_name(n) { return Err("bad package name"); }
+                    r.packages.push((n.to_string(), parse_version(v).ok_or("bad package version")?));
+                }
+                _ => return Err("unknown revocation entry"),
+            }
+        }
+        r.generation = gen.ok_or("revocation list has no generation")?;
+        if r.generation == 0 { return Err("generation starts at 1"); }
+        Ok(r)
+    }
+    /// Why the signed image with this SHA-256 may not run, if it may not.
+    pub fn image(&self, digest: &[u8; 32]) -> Option<&str> { self.images.iter().find(|(d, _)| d == digest).map(|(_, n)| n.as_str()) }
+    /// Whether this package version is revoked (every version up to and including a listed one).
+    pub fn package(&self, name: &str, version: (u16, u16, u16)) -> bool { self.packages.iter().any(|(n, v)| n == name && version <= *v) }
+}
+
+fn unhex32(h: &str) -> Option<[u8; 32]> {
+    if h.len() != 64 { return None; }
+    let mut out = [0u8; 32];
+    for i in 0..32 { out[i] = u8::from_str_radix(h.get(i * 2..i * 2 + 2)?, 16).ok()?; }
+    Some(out)
+}
+
 // ------------------------------------------------------------------ path limits (unveil)
 
 pub const VEIL_READ: u8 = 1;
@@ -471,6 +527,22 @@ mod tests {
     use super::*;
     const M: &str = "name=notes-sync\nversion=1.2.0\nabi=1\npermissions=files.read,search\n";
     fn id(n: &str) -> String { n.to_string() }
+
+    #[test]
+    fn revocation_lists_parse_and_match() {
+        let h = "ab".repeat(32);
+        let body = alloc::format!("aurora-revocation 1\ngeneration 3\n# a comment\nimage {} leaked test build\npackage appdemo 1.0.2\n", h);
+        let r = Revocation::parse(body.as_bytes()).unwrap();
+        assert_eq!(r.generation, 3);
+        assert_eq!(r.image(&[0xab; 32]), Some("leaked test build"));
+        assert_eq!(r.image(&[0xac; 32]), None);
+        assert!(r.package("appdemo", (1, 0, 0)) && r.package("appdemo", (1, 0, 2)) && !r.package("appdemo", (1, 0, 3)) && !r.package("other", (0, 1, 0)));
+        assert!(Revocation::parse(b"aurora-revocation 1\nimage 00\ngeneration 1\n").is_err());
+        assert!(Revocation::parse(b"aurora-revocation 1\n").is_err(), "a generation is required");
+        assert!(Revocation::parse(b"aurora-revocation 1\ngeneration 0\n").is_err());
+        assert!(Revocation::parse(b"aurora-revocation 1\ngeneration 1\nkey everything\n").is_err());
+        assert!(Revocation::parse(b"something else\ngeneration 1\n").is_err());
+    }
 
     #[test]
     fn veil_limits_paths_by_the_longest_match() {

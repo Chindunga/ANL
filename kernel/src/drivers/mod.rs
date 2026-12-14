@@ -11,6 +11,7 @@ pub mod nvme;
 pub mod pci;
 pub mod pci_caps;
 pub mod stack;
+pub mod tpm;
 pub mod uhci;
 pub mod usb;
 mod usb_config;

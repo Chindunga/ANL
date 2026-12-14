@@ -121,6 +121,7 @@ dependencies = [
  "aurora-drvpack",
  "aurora-gfx",
  "aurora-media",
+ "aurora-tpm2",
  "aurora-vfs",
  "aush",
  "libm",
@@ -165,6 +166,10 @@ dependencies = [
  "apppkg",
  "aurora-crypto",
 ]
+
+[[package]]
+name = "aurora-tpm2"
+version = "0.9.0"
 
 [[package]]
 name = "aurora-usb4-linux"

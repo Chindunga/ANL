@@ -33,6 +33,7 @@ mod udrv;
 mod intel_media;
 mod telemetry;
 mod hotplug;
+mod measure;
 
 use alloc::format;
 use alloc::string::String;
@@ -66,13 +67,46 @@ static SIGNING_PUB: &[u8; 32] = include_bytes!("../../target/keys/signing.pub");
 fn start_image(name: &str, image: &[u8], uid: u32, user: &str) -> Result<u32, String> { start_image_as(name, image, uid, user, false) }
 
 /// `start_image`; with `held` the process waits for `proc::release` before its first instruction.
+/// The installed revocation list (`/etc/aura/revocation`): read at boot, replaced by `trust revoke`.
+static REVOKED: spin::Mutex<Option<apppkg::Revocation>> = spin::Mutex::new(None);
+
+/// Checks a signed list and makes it the one in force; measured into PCR 9 so a verifier sees which list ran.
+fn set_revocation(signed: &[u8]) -> Result<u64, String> {
+    use aurora_crypto::sign::{verify_program, Check};
+    let (Check::Valid, body) = verify_program(SIGNING_PUB, apppkg::REVOCATION_NAME, signed) else { return Err(String::from("revocation list signature invalid")); };
+    let r = apppkg::Revocation::parse(body).map_err(String::from)?;
+    let g = r.generation;
+    if let Some(old) = REVOKED.lock().as_ref() { if old.generation >= g { return Err(format!("generation {} is not newer than {}", g, old.generation)); } }
+    measure::measure(measure::PCR_BOOT, signed, &format!("revocation list generation {}", g));
+    *REVOKED.lock() = Some(r);
+    Ok(g)
+}
+
+/// Why an image may not run, if it is on the revocation list.
+fn revoked(name: &str, image: &[u8]) -> Result<(), String> {
+    let guard = REVOKED.lock();
+    let Some(r) = guard.as_ref() else { return Ok(()) };
+    if let Some(note) = r.image(&aurora_crypto::sha256(&[image])) {
+        serial::write_line(&format!("[deny] exec {}: revoked ({})", name, note));
+        return Err(format!("{}: this program is revoked ({}); refused", name, if note.is_empty() { "no reason given" } else { note }));
+    }
+    Ok(())
+}
+
 fn start_image_as(name: &str, image: &[u8], uid: u32, user: &str, held: bool) -> Result<u32, String> {
+    measure::program(name, image);
+    revoked(name, image)?;
     let start = |n: &str, elf: &[u8]| if held { proc::spawn_held(n, elf, uid, user) } else { proc::spawn(n, elf, uid, user) };
     if apppkg::is_package(image) {
         let pkg = apppkg::open(SIGNING_PUB, image).map_err(|e| {
             serial::write_line(&format!("[deny] exec {}: {}", name, e));
             format!("{}: {}; refused", name, e)
         })?;
+        let v = pkg.manifest.version;
+        if REVOKED.lock().as_ref().is_some_and(|r| r.package(&pkg.manifest.name, v)) {
+            serial::write_line(&format!("[deny] exec {}: {} {}.{}.{} revoked", name, pkg.manifest.name, v.0, v.1, v.2));
+            return Err(format!("{}: {} {} is revoked; install a later version", name, pkg.manifest.name, pkg.manifest.version_text()));
+        }
         let sb = pkg.manifest.sandbox;
         // A sandboxed app is held until its limits are in place, so its first instruction already runs inside them.
         let pid = if sb != apppkg::Sandbox::None && !held { proc::spawn_held(&pkg.manifest.name, pkg.elf, uid, user)? } else { start(&pkg.manifest.name, pkg.elf)? };
@@ -107,7 +141,7 @@ fn start_image_as(name: &str, image: &[u8], uid: u32, user: &str, held: bool) ->
 fn verified<'a>(name: &str, image: &'a [u8]) -> Result<&'a [u8], String> {
     use aurora_crypto::sign::{verify_program, Check};
     match verify_program(SIGNING_PUB, name, image) {
-        (Check::Valid, body) => Ok(body),
+        (Check::Valid, body) => { revoked(name, image)?; Ok(body) }
         (Check::Invalid, _) => { serial::write_line(&format!("[deny] exec {}: signature invalid (altered or renamed)", name)); Err(format!("{}: signature invalid (program altered or renamed); refused", name)) }
         (Check::Unsigned, _) => { serial::write_line(&format!("[deny] exec {}: unsigned", name)); Err(format!("{}: not signed by the AuroraOS build key; refused", name)) }
     }
@@ -356,6 +390,7 @@ fn start_drivers(s: &mut Sess, shadow: bool) {
     for f in driver_files(&mut s.fs, udrv::SYSTEM_DIR) {
         let Ok(img) = s.fs.read_file(k, &format!("{}/{}", udrv::SYSTEM_DIR, f.name)) else { continue };
         let Some(p) = checked_package(&f.name, &img) else { continue };
+        measure::measure(measure::PCR_BOOT, &img, &format!("driver package {}", f.name));
         packages.push((udrv::Entry { name: p.name.into(), file: f.name.clone(), id: p.id,
             version: p.version, probe: false, desc: p.description.into() }, p.elf.to_vec()));
         s.host.drivers.installed.push(f.name);
@@ -473,6 +508,11 @@ impl Host for Kernel {
     }
     fn power_status(&self) -> Vec<String> { power::status(self.hw.acpi.as_ref()) }
     fn signing_key(&self) -> Option<[u8; 32]> { Some(*SIGNING_PUB) }
+    fn measured_boot(&self) -> (String, Vec<String>) { (measure::status(), measure::log_lines()) }
+    fn attest(&mut self, nonce: &[u8]) -> Result<Vec<String>, String> { measure::report(nonce) }
+    fn revocation_changed(&mut self, signed: &[u8]) {
+        match set_revocation(signed) { Ok(g) => klog!("[ ok ] revocation list generation {} in force", g), Err(e) => klog!("[warn] revocation list: {}", e) }
+    }
     fn entropy_source(&self) -> String { String::from("CPU hardware RNG (RDSEED or RDRAND)") }
 }
 
@@ -1738,6 +1778,9 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         Some(a) => klog!("[ ok ] ACPI {} rev {}: {} CPU(s), {} I/O APIC, tables {}", a.oem, a.revision, a.cpus, a.ioapics, a.tables.join(" ")),
         None => klog!("[warn] ACPI tables not found"),
     }
+    let tpm = measure::init(acpi.as_ref().and_then(|a| a.tpm2));
+    klog!("{} {}", if measure::present() { "[ ok ]" } else { "[info]" }, tpm);
+    measure::measure(measure::PCR_BOOT, VERSION.as_bytes(), &format!("kernel {}", VERSION));
     if let Some(a) = &acpi {
         smp::init(a.lapic, &a.apic_ids);
         match a.slp_typ_s3 {
@@ -1826,6 +1869,11 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             else { let _ = fs.provision_file(&path, 0, aurafs::Sphere::System, aurafs::NodeKind::File, img); }
         }
     }
+    {
+        let mut all = Vec::new();
+        for (name, img) in PROGRAMS { all.extend_from_slice(name.as_bytes()); all.push(0); all.extend_from_slice(&aurora_crypto::sha256(&[img])); }
+        measure::measure(measure::PCR_BOOT, &all, &format!("built-in programs: {} signed images", PROGRAMS.len()));
+    }
     for (name, img) in PROGRAMS {
         let path = format!("/bin/{}", name);
         let r = if fs.stat(&Cred::KERNEL, &path).is_ok() { fs.write_file(&Cred::KERNEL, &path, img, false) }
@@ -1846,6 +1894,12 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     #[cfg(not(feature = "test-accounts"))]
     let mut session = Session::new_locked(fs, host);
     session.audit(Some("kernel"), &format!("system started: {}", VERSION));
+    if let Ok(list) = session.fs.root.read_file(&Cred::KERNEL, aush::revoke::FILE) {
+        match set_revocation(&list) {
+            Ok(g) => klog!("[ ok ] revocation list generation {} in force", g),
+            Err(e) => klog!("[FAIL] revocation list {}: {}; nothing revoked", aush::revoke::FILE, e),
+        }
+    }
     // The Terminal is text-only on every image except the scripted diagnostic one.
     session.strict_surface = !TEST_SERIAL;
     {

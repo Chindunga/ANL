@@ -90,6 +90,40 @@ Limits:
 
 Tested: `aush` host tests (labels, clearances, a changed record, a removed record, removed newest records, a forgery with a stolen later key, a restart) and QEMU `audit` (labels, clearances and a refused copy in the running system, and the chain verified again after a restart).
 
+## Measured boot and attestation
+
+When the machine has a TPM 2.0 (TIS interface, as QEMU's `tpm-tis` and most firmware TPMs offer), the kernel extends two PCRs and keeps an event log of what it extended:
+
+| PCR | What is measured |
+|---|---|
+| 9 | the kernel version, the built-in programs, each driver package, the revocation list in force |
+| 10 | each program or app package started (once per distinct image) |
+
+Firmware and the boot manager measure PCRs 0 to 7 before the kernel runs. Without a TPM the log is still kept, and `attest` says no TPM was found.
+
+| Command | What it does |
+|---|---|
+| `attest` | the TPM's state and how many measurements each PCR holds |
+| `attest log` | the event log |
+| `attest <nonce-hex> [to <file>]` | a report: a quote of PCRs 0 to 7, 9 and 10 over the nonce, signed by an attestation key the TPM derives under its endorsement hierarchy (the same key each time), plus the PCR values and the event log |
+
+Checking on another machine: `python3 scripts/attest-verify.py <report> <nonce> [--ak <file>] [--golden <file>]` checks the signature and nonce with `tpm2_checkquote`, that the PCR values hash to the quoted digest, and that replaying the event log gives the quoted PCRs 9 and 10. `--ak` pins the attestation key recorded the first time; `--golden` compares PCRs 0 to 7 with recorded values.
+
+Limits: the attestation key is trusted on first use (no endorsement-key certificate chain is checked); CRB TPMs are not driven; the firmware's own event log is not passed through, so PCRs 0 to 7 can only be compared as a whole; nothing is sealed to PCR values yet; tested with swtpm in QEMU only.
+
+## Revocation
+
+A revocation list names signed program images (by the SHA-256 of the whole signed file) and app packages up to a version that may no longer run. It is signed with the build key and carries a generation number.
+
+- Build it on the signing machine: `aurora-revoke <key-dir> <out-file> <generation> image:FILE | sha256:HEX | package:NAME:VERSION ...`.
+- Install it as the admin: `trust revoke <file>`. Only a higher generation than the one installed is accepted. The list is kept in `/etc/aura/revocation`, read at boot, measured into PCR 9 and recorded in the audit log.
+- `trust revocations` lists it; `trust` marks revoked programs.
+- The kernel refuses a revoked program or package at every start (shell, `run`, spawn by path, drivers and services). `pkg install` refuses a revoked package.
+
+Limit: someone who can write `/etc/aura/revocation` with the disk out of the machine can put an older signed list back. The measurement in PCR 9 shows which list was in force, so an attestation verifier can catch that.
+
+Tested: QEMU `attest` (with swtpm): status and log, a quote verified on the host and refused with the wrong nonce, a list blocking `hello` and sandboxapp 1.0.0, a refused rollback, and after a restart the list in force, measured and still attested.
+
 ## Release gates
 
 - **Provisioning follow-up:** Add enrolled-account recovery and a

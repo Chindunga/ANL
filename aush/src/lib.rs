@@ -14,6 +14,7 @@ pub mod backup;
 pub mod calls;
 pub mod data;
 pub mod mac;
+pub mod revoke;
 pub mod seed;
 pub mod users;
 
@@ -62,6 +63,12 @@ pub trait Host {
     fn end(&mut self, _pid: u32, _uid: u32, _admin: bool) -> Result<String, String> { Err(String::from("no such process")) }
     /// Ed25519 public key that signs the programs in /bin (build key).
     fn signing_key(&self) -> Option<[u8; 32]> { None }
+    /// Measured boot: the TPM's status line and the measurement log (`event <pcr> <digest> <what>`).
+    fn measured_boot(&self) -> (String, Vec<String>) { (String::from("no TPM on this host"), Vec::new()) }
+    /// An attestation report for `nonce` (see `scripts/attest-verify.py`).
+    fn attest(&mut self, _nonce: &[u8]) -> Result<Vec<String>, String> { Err(String::from("there is no TPM on this host")) }
+    /// A new revocation list was installed (already checked); the host enforces it from now on.
+    fn revocation_changed(&mut self, _signed: &[u8]) {}
     /// Where the CSPRNG gets its entropy, for `random`.
     fn entropy_source(&self) -> String { String::from("host counter (not a hardware source)") }
 }
@@ -99,6 +106,8 @@ pub struct Session<D: BlockDevice, H: Host> {
     pub audit: audit::State,
     /// Clearances other than public, by uid (`clearance`).
     pub clearances: alloc::collections::BTreeMap<u32, u8>,
+    /// The installed revocation list (`trust revoke`).
+    pub revocation: Option<apppkg::Revocation>,
 }
 
 /// Daily sleep/wake schedule (`sleep=HH:MM`, `wake=HH:MM`).
@@ -210,9 +219,10 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let me = Account { uid: 65534, name: "guest".into(), admin: false, pin: String::new(), home: "/public".into(), vault: None };
         let mut s = Self { fs: Vfs::new(fs), host, accounts, cwd: me.home.clone(), me, index: Index::new(), index_dirty: true,
             fails: 0, hold_until: 0, enrollment, fixtures: false, strict_surface: true, backup: backup::State::default(),
-            audit: audit::State::default(), clearances: alloc::collections::BTreeMap::new() };
+            audit: audit::State::default(), clearances: alloc::collections::BTreeMap::new(), revocation: None };
         s.backup_load();
         s.mac_load();
+        s.revocation_load();
         s.audit_load();
         s
     }
@@ -536,6 +546,41 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let args: Vec<&str> = argv[1..].iter().map(|s| s.as_str()).collect();
         self.dispatch_audited(id, name, &args, &mut r);
         r
+    }
+
+    /// `attest [log | <nonce-hex> [to <file>]]`.
+    fn attest_call(&mut self, c: &Cred, a: &[&str], out: &mut Vec<String>) {
+        let name = "attest";
+        match a {
+            [] | ["log"] => {
+                let (status, log) = self.host.measured_boot();
+                out.push(format!("{}Measured boot  -  {}", style::HEAD, status));
+                for p in [9u8, 10] {
+                    let n = log.iter().filter(|l| l.split(' ').nth(1) == Some(&p.to_string())).count();
+                    out.push(format!("  PCR {:<3} {} measurement(s){}", p, n, if p == 9 { " (kernel, built-in programs, drivers, revocation list)" } else { " (programs started)" }));
+                }
+                if a == ["log"] {
+                    for l in log { let f: Vec<&str> = l.splitn(4, ' ').collect(); if f.len() == 4 { out.push(format!("  {:>2}  {}  {}", f[1], &f[2][..16], f[3])); } }
+                } else { out.push(format!("{}  `attest log` lists them; `attest <nonce> to <file>` writes a report for scripts/attest-verify.py", style::DIM)); }
+            }
+            [nonce, rest @ ..] if rest.is_empty() || (rest.len() == 2 && rest[0] == "to") => {
+                let Some(n) = aurora_crypto::unhex(nonce).filter(|n| !n.is_empty() && n.len() <= 32) else { out.push(err(name, "the nonce is 1 to 32 bytes in hex, chosen by the verifier")); return };
+                let report = match self.host.attest(&n) { Ok(r) => r, Err(e) => { out.push(err(name, e)); return; } };
+                match rest {
+                    [] => out.extend(report),
+                    [_, file] => {
+                        let p = self.abs(file);
+                        let body = report.join("\n") + "\n";
+                        match self.fs.write_file(c, &p, body.as_bytes(), false) {
+                            Ok(()) => { self.index_dirty = true; out.push(format!("{}attestation report ({} lines) written to {}", style::OK, report.len(), self.pretty(&p))); }
+                            Err(e) => out.push(err(name, e.as_str())),
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            _ => out.push(err(name, "usage: attest [log | <nonce-hex> [to <file>]]")),
+        }
     }
 
     /// `dispatch`, then a record in the audit log for calls that change who can do what.
@@ -948,6 +993,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             LABEL => self.label_call(&c, a, &mut r.lines),
             CLEARANCE => self.clearance_call(&c, a, &mut r.lines),
             AUDIT => self.audit_call(&c, a, &mut r.lines),
+            ATTEST => self.attest_call(&c, a, &mut r.lines),
             SHRED => {
                 if !self.need(a, 1, name, r) { return; }
                 let p = self.abs(a[0]);
@@ -1006,6 +1052,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 let (total, reseeds) = aurora_crypto::rng::stats();
                 out.push(format!("{}  ChaCha20 DRBG with fast key erasure; entropy {}; {} bytes served, {} reseeds", style::DIM, self.host.entropy_source(), total, reseeds));
             }
+            TRUST if matches!(a.first(), Some(&"revoke") | Some(&"revocations")) => self.revocation_call(&c, a, &mut r.lines),
             TRUST => {
                 let Some(pk) = self.host.signing_key() else { out.push(err(name, "no signing key on this host")); return; };
                 out.push(format!("{}Program signatures  -  Ed25519, AuroraOS build key {}", style::HEAD, aurora_crypto::sign::fingerprint(&pk)));
@@ -1020,6 +1067,8 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                         Ok(img) => {
                             let (v, body) = aurora_crypto::sign::verify_program(&pk, &prog, &img);
                             let t = match v {
+                                aurora_crypto::sign::Check::Valid if self.revocation.as_ref().and_then(|r| r.image(&aurora_crypto::sha256(&[&img]))).is_some() =>
+                                    format!("{}  {:<10} REVOKED  signed, but on the revocation list: will not run", style::ERR, prog),
                                 aurora_crypto::sign::Check::Valid => format!("{}  {:<10} valid    {} bytes, SHA-256 {}", style::OK, prog, body.len(), &data::sha256_hex(body)[..16]),
                                 aurora_crypto::sign::Check::Invalid => format!("{}  {:<10} INVALID  signature does not match: will not run", style::ERR, prog),
                                 aurora_crypto::sign::Check::Unsigned => format!("{}  {:<10} unsigned  will not run", style::ERR, prog),

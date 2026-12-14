@@ -168,6 +168,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     pub fn install_package(&mut self, file: &[u8], system: bool, source: &str) -> Result<(Manifest, Scope), String> {
         let key = self.host.signing_key().ok_or("no signing key on this host")?;
         let m = apppkg::open(&key, file).map_err(|e| e.to_string())?.manifest;
+        if let Some(why) = self.package_revoked(file, &m.name, m.version) { return Err(why); }
         let scope = if m.kind == Kind::Tool { Scope::Tool } else if system { Scope::System } else { Scope::User };
         if scope != Scope::User && !self.me.admin {
             return Err(String::from(if scope == Scope::Tool { "only the admin can install command-line tools" } else { "only the admin can install for everyone" }));

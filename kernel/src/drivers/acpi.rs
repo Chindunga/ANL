@@ -27,6 +27,8 @@ pub struct Acpi {
     pub facs: u64,
     pub century: u8,
     pub intel_media: Topology,
+    /// The TPM2 table: (start method, control area address). Method 6 is the TIS interface, 7 is CRB.
+    pub tpm2: Option<(u32, u64)>,
 }
 
 unsafe fn rd<T: Copy>(a: u64) -> T { unsafe { core::ptr::read_unaligned(a as *const T) } }
@@ -52,6 +54,7 @@ pub fn parse(rsdp: u64, phys_limit: u64) -> Option<Acpi> {
             match s.as_str() {
                 "FACP" => fadt(&mut a, t),
                 "APIC" => madt(&mut a, t),
+                "TPM2" if rd::<u32>(t + 4) >= 52 => a.tpm2 = Some((rd::<u32>(t + 48), rd::<u64>(t + 40))),
                 "DMAR" => {
                     let size = rd::<u32>(t + 4) as usize;
                     a.intel_media = if a.intel_media == Topology::Absent

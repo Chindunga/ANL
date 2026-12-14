@@ -2227,6 +2227,107 @@ def audit_smoke():
         q.quit()
 
 
+def attest_smoke():
+    """Measured boot with a TPM (swtpm behind QEMU's tpm-tis): the kernel's status and event log, a quote over
+    a fresh nonce checked on the host by scripts/attest-verify.py, then a signed revocation list that blocks a
+    program and a package, refuses to roll back, and is enforced and measured again after a restart."""
+    import shutil
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"attest workflow did not reach {pat!r}")
+        return m
+    state = "target/attest-tpm"
+    shutil.rmtree(state, ignore_errors=True); os.makedirs(state)
+    sock = os.path.abspath(state + "/swtpm.sock")
+    def tpm():
+        if os.path.exists(sock): os.remove(sock)
+        p = subprocess.Popen(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + state, "--ctrl", "type=unixio,path=" + sock],
+                             stdout=open(state + "/swtpm.log", "a"), stderr=subprocess.STDOUT)
+        for _ in range(50):
+            if os.path.exists(sock): break
+            time.sleep(0.1)
+        return p
+    tpm_args = ["-chardev", f"socket,id=chrtpm,path={sock}", "-tpmdev", "emulator,id=tpm0,chardev=chrtpm", "-device", "tpm-tis,tpmdev=tpm0"]
+    # Signed revocation lists on a FAT data disk: generation 2 revokes `hello` and sandboxapp up to 1.0.0;
+    # generation 1 is an attempt to roll back.
+    nvme = "target/attest-nvme.img"
+    if os.path.exists(nvme): os.remove(nvme)
+    subprocess.run(["truncate", "-s", "64M", nvme], check=True)
+    subprocess.run(["sfdisk", "-q", nvme], input='label: gpt\nstart=2048, size=124928, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name="Aurora Data"\n', text=True, check=True)
+    subprocess.run(["mkfs.fat", "-F", "32", "-s", "1", "-n", "AURORA-DATA", "--offset", "2048", nvme, "62464"], capture_output=True, check=True)
+    revoke = ["cargo", "run", "-q", "--release", "-p", "aurora-sign", "--bin", "aurora-revoke", "--", "target/keys"]
+    subprocess.run(revoke + ["target/revoke2.list", "2", "image:target/signed/hello", "package:sandboxapp:1.0.0"], check=True)
+    subprocess.run(revoke + ["target/revoke1.list", "1", "image:target/signed/blocktest"], check=True)
+    for f in ("revoke2.list", "revoke1.list"):
+        r = fat_host("mcopy", "-i", nvme + "@@1M", "target/" + f, "::/" + f)
+        if r.returncode: raise RuntimeError("mcopy: " + r.stderr)
+    disk = "target/attest-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    sw = tpm()
+    q = Qemu("attest", tpm_args, DISK=disk, NVME=nvme)
+    try:
+        require(r"\[ ok \] TPM 2\.0 \(TIS", 0, 240)
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("attest", r"out: [^\n]*Measured boot  -  TPM 2\.0")
+        q.run("attest log", r"out: [^\n]*kernel")
+        q.run("run hello", r"proc: hello from user mode")
+        nonce = os.urandom(16).hex()
+        n = q.mark(); q.run("attest " + nonce, r"out: sig [0-9a-f]+")
+        time.sleep(3)
+        lines = [l[5:] for l in log()[n:].splitlines() if re.match(r"out: (aurora-attestation|ak|quote|sig|pcr|event) ", l)]
+        open("target/attest-report.txt", "w").write("\n".join(lines) + "\n")
+        r = subprocess.run(["python3", "scripts/attest-verify.py", "target/attest-report.txt", nonce], capture_output=True, text=True)
+        print("  " + "\n  ".join(r.stdout.strip().splitlines()))
+        if r.returncode: failures.append("attestation did not verify: " + r.stdout + r.stderr)
+        r = subprocess.run(["python3", "scripts/attest-verify.py", "target/attest-report.txt", os.urandom(16).hex()], capture_output=True, text=True)
+        if r.returncode == 0: failures.append("attestation verified with the wrong nonce")
+        q.run("trust revoke /media/aurora-data/revoke2.list", r"out: [^\n]*only the admin installs")
+        q.run("become admin 0000", r"signed in as admin")
+        q.run("trust revoke /media/aurora-data/revoke2.list", r"out: [^\n]*generation 2 installed: 1 image\(s\), 1 package rule")
+        q.run("trust revocations", r"out: [^\n]*package  sandboxapp up to 1\.0\.0")
+        q.run("trust revoke /media/aurora-data/revoke1.list", r"out: [^\n]*generation 1; generation 2 is installed")
+        q.run("run hello", r"out: [^\n]*this program is revoked")
+        q.run("pkg install sandboxapp --system", r"out: [^\n]*sandboxapp 1\.0\.0 is revoked")
+        q.run("trust", r"out: [^\n]*hello\s+REVOKED")
+        q.run("audit 10", r"out: [^\n]*revocation list generation 2 installed")
+        q.run("sync")
+        time.sleep(1)
+    finally:
+        q.quit(); sw.terminate()
+    sw = tpm()
+    q = Qemu("attest2", tpm_args, DISK=disk, NVME=nvme)
+    try:
+        require(r"revocation list generation 2 in force", 0, 240)
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("run hello", r"out: [^\n]*this program is revoked")
+        q.run("become admin 0000", r"signed in as admin")
+        q.run("attest log", r"out: [^\n]*revocation list generation 2")
+        nonce = os.urandom(16).hex()
+        n = q.mark(); q.run(f"attest {nonce} to /root/attest.txt", r"out: [^\n]*attestation report \(\d+ lines\) written")
+        n = q.mark(); q.run("attest " + nonce, r"out: sig [0-9a-f]+")
+        time.sleep(3)
+        lines = [l[5:] for l in log()[n:].splitlines() if re.match(r"out: (aurora-attestation|ak|quote|sig|pcr|event) ", l)]
+        open("target/attest-report2.txt", "w").write("\n".join(lines) + "\n")
+        r = subprocess.run(["python3", "scripts/attest-verify.py", "target/attest-report2.txt", nonce], capture_output=True, text=True)
+        print("  after restart: " + "\n  ".join(r.stdout.strip().splitlines()[-2:]))
+        if r.returncode: failures.append("attestation after restart did not verify: " + r.stdout + r.stderr)
+    finally:
+        q.quit(); sw.terminate()
+
+
+if os.environ.get("ONLY") == "attest":
+    attest_smoke()
+    print("FAILURES:", failures) if failures else print("ATTEST SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
 if os.environ.get("ONLY") == "audit":
     audit_smoke()
     print("FAILURES:", failures) if failures else print("AUDIT SMOKE PASSED")

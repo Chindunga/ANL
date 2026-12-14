@@ -73,6 +73,7 @@ pub const BACKUP: u8 = 0x88;
 pub const LABEL: u8 = 0x89;
 pub const CLEARANCE: u8 = 0x8A;
 pub const AUDIT: u8 = 0x8B;
+pub const ATTEST: u8 = 0x8C;
 pub const ENROL: u8 = 0x33;
 pub const REPIN: u8 = 0x34;
 pub const SYS: u8 = 0x40;
@@ -122,6 +123,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: ADD,     name: "add",     args: "<file> <text>",   about: "append a line of text to a file",         alias: "" },
     CallDef { id: ALLOW,   name: "allow",   args: "<path> <user> [read|write|none]", about: "let one person read or change a private file or folder", alias: "setfacl" },
     CallDef { id: APPS_, name: "apps", args: "", about: "installed app bundles, their permissions and your grants", alias: "" },
+    CallDef { id: ATTEST,  name: "attest",  args: "[log | <nonce-hex> [to <file>]]", about: "measured boot: the TPM log, or a signed quote for a remote verifier", alias: "" },
     CallDef { id: AUDIT,   name: "audit",   args: "[<count> | verify]", about: "security events, each sealed to the one before (admin)", alias: "" },
     CallDef { id: AWAY,    name: "away",    args: "",                about: "lock the screen (sign in to return)",     alias: "xlock" },
     CallDef { id: BACKUP,  name: "backup",  args: "[to|now|list|show|restore|verify|every|off]", about: "hourly encrypted backups to another disk; browse and restore", alias: "tm" },
