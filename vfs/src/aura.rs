@@ -22,6 +22,7 @@ impl<S: Sectors> BlockDevice for SectorBlocks<S> {
     fn read_block(&mut self, n: u64, buf: &mut [u8]) -> Result<()> { self.0.read_sectors(n * PER, &mut buf[..aurafs::BLOCK]) }
     fn write_block(&mut self, n: u64, buf: &[u8]) -> Result<()> { self.0.write_sectors(n * PER, &buf[..aurafs::BLOCK]) }
     fn flush(&mut self) -> Result<()> { self.0.flush() }
+    fn discard(&mut self, n: u64, count: u64) -> Result<()> { self.0.discard_sectors(n * PER, count * PER) }
 }
 
 /// Blocks re-encrypted per [`Volume::maintain`] call while a key rotation runs.
@@ -42,6 +43,8 @@ impl<S: Sectors> BlockDevice for Dev<S> {
     fn read_block(&mut self, n: u64, b: &mut [u8]) -> Result<()> { match self { Dev::Plain(d) => d.read_block(n, b), Dev::Sealed(d) => d.read_block(n, b) } }
     fn write_block(&mut self, n: u64, b: &[u8]) -> Result<()> { match self { Dev::Plain(d) => d.write_block(n, b), Dev::Sealed(d) => d.write_block(n, b) } }
     fn flush(&mut self) -> Result<()> { match self { Dev::Plain(d) => d.flush(), Dev::Sealed(d) => d.flush() } }
+    /// Not on an encrypted disk: discarded blocks would show which parts of it are in use.
+    fn discard(&mut self, n: u64, count: u64) -> Result<()> { match self { Dev::Plain(d) => d.discard(n, count), Dev::Sealed(_) => Err(FsError::Unsupported) } }
 }
 
 impl<S: Sectors + Clone + 'static> AuraVol<S> {
@@ -73,6 +76,8 @@ impl<S: Sectors + Clone + 'static> Volume for AuraVol<S> {
     fn rename(&mut self, from: &str, to: &str) -> Result<()> { self.fs.rename(&Cred::KERNEL, from, to) }
     fn sync(&mut self) -> Result<()> { self.fs.sync() }
     fn check(&mut self) -> Result<Vec<String>> { Ok(self.fs.check()?.errors) }
+    fn trim(&mut self) -> Result<(u64, u64)> { self.fs.trim_free(&Cred::KERNEL) }
+    fn repair(&mut self) -> Result<Vec<String>> { self.fs.repair(&Cred::KERNEL) }
     fn maintain(&mut self) -> bool {
         match self.fde() { Some(f) if f.info().rekey.is_some() => { let _ = f.rekey_step(REKEY_STEP); true } _ => false }
     }

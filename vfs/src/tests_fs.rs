@@ -172,7 +172,7 @@ fn ext_exercise(kind: &str, opts: &str) {
     assert_eq!(cat("/Aurora Projects/unicode Zürich 東京.txt"), "ok\n");
     assert_eq!(cat("/many/added by aurora.txt"), "added\n");
     assert_eq!(cat("/replace.txt"), "short now\n");
-    let out = tmp("ext.out");
+    let out = format!("{}.out", img);
     sh(&format!("debugfs -R 'dump \"/Aurora Projects/fragmented.bin\" {}' {} 2>/dev/null", out, img));
     assert_eq!(std::fs::read(&out).unwrap(), big);
     sh(&format!("debugfs -R 'dump \"/Aurora Projects/2026/big.bin\" {}' {} 2>/dev/null", out, img));
@@ -331,4 +331,61 @@ fn folders_move_between_volumes() {
     assert_eq!(v.read_file(&alice, "/home/alice/Trip back/notes.txt").unwrap(), b"notes");
     assert_eq!(v.stat(&alice, "/home/alice/Trip back/Day 1").unwrap().owner, 1000);
     assert!(v.list(&alice, &m).unwrap().is_empty());
+}
+
+// ------------------------------------------------------ checks of read-only formats
+
+/// Opens `img` as `kind` from memory (whole disk or first partition).
+fn open_mem(bytes: Vec<u8>, kind: &str) -> Vec<Box<dyn Volume>> {
+    let d = Shared::new(MemDisk(bytes));
+    let parts = part::scan(&mut d.clone());
+    let (start, count) = parts.first().map(|p| (p.start, p.count)).unwrap_or((0, d.sector_count()));
+    let mut notes = Vec::new();
+    open_volumes(Partition { disk: d, start, count }, kind, true, &mut notes).unwrap()
+}
+/// The first offset of `needle` inside a `unit`-aligned block that starts with `magic` at `at`.
+fn find_in(img: &[u8], needle: &[u8], unit: usize, at: usize, magic: &[u8]) -> Option<usize> {
+    let mut from = 0;
+    while let Some(i) = img[from..].windows(needle.len()).position(|w| w == needle).map(|i| i + from) {
+        let b = i / unit * unit;
+        if &img[b + at..b + at + magic.len()] == magic { return Some(i); }
+        from = i + 1;
+    }
+    None
+}
+fn utf16(s: &str) -> Vec<u8> { s.encode_utf16().flat_map(|c| c.to_le_bytes()).collect() }
+
+#[test]
+fn ntfs_check_finds_a_damaged_record() {
+    if !tools(&["gunzip"]) { return; }
+    let img = std::fs::read(testdata("ntfs")).unwrap();
+    assert_eq!(open_mem(img.clone(), "NTFS")[0].check().unwrap(), Vec::<String>::new(), "the original is clean");
+    let mut bad = img.clone();
+    let i = find_in(&bad, &utf16("another_file"), 1024, 0, b"FILE").expect("record of another_file");
+    let rec = i / 1024 * 1024;
+    bad[rec + 510] ^= 0xFF; // the update sequence check of its first sector
+    let p = open_mem(bad, "NTFS")[0].check().unwrap();
+    assert!(p.iter().any(|l| l.contains("another_file") && l.contains("unreadable")), "{:?}", p);
+}
+
+#[test]
+fn apfs_check_finds_a_bad_checksum() {
+    if !tools(&["gunzip"]) { return; }
+    let img = std::fs::read(testdata("apfs")).unwrap();
+    assert_eq!(open_mem(img.clone(), "APFS")[0].check().unwrap(), Vec::<String>::new(), "the original is clean");
+    let mut bad = img.clone();
+    let i = bad.windows(12).position(|w| w == b"another_file").expect("folder entry");
+    bad[i] = b'A';
+    let p = open_mem(bad, "APFS")[0].check().unwrap();
+    assert!(p.iter().any(|l| l.contains("bad checksum")), "{:?}", p);
+}
+
+#[test]
+fn iso9660_check_finds_a_cut_off_image() {
+    if !tools(&["gunzip"]) { return; }
+    let img = std::fs::read(testdata("iso9660")).unwrap();
+    assert_eq!(open_mem(img.clone(), "ISO 9660")[0].check().unwrap(), Vec::<String>::new(), "the original is clean");
+    let cut = img[..img.len() - 8 * 2048].to_vec();
+    let p = open_mem(cut, "ISO 9660")[0].check().unwrap();
+    assert!(p.iter().any(|l| l.contains("cut-off")), "{:?}", p);
 }

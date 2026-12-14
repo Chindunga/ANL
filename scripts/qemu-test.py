@@ -3,7 +3,7 @@
 q35 machine (SATA root disk, NVMe, xHCI USB keyboard/mouse/flash drive, e1000).
 Drives input through the QEMU monitor (QEMU routes it to the USB HID devices),
 waits on the kernel's serial trace, and captures screendumps into target/shots/."""
-import os, re, socket, subprocess, sys, time, functools
+import os, re, shutil, socket, subprocess, sys, time, functools
 print = functools.partial(print, flush=True)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1945,6 +1945,76 @@ def fde_smoke():
     raw = open(extra, "rb").read()
     if b"AURAFDE1" in raw: failures.append("an encryption header survived the erase")
 
+
+def storage_smoke():
+    """Drive health (SMART on SATA and NVMe), TRIM of free space that the host image really gives back."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"storage workflow did not reach {pat!r}")
+        return m
+    disk = "target/storage-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    # A copy of the NVMe FAT32 disk with a lost cluster and a stale FSInfo free count, for `check repair`
+    # (the driver recounts small volumes itself; fsck.fat checks the FSInfo afterwards).
+    nvme = "target/storage-nvme.img"
+    shutil.copy("target/nvme-fat.img", nvme)
+    part = 2048 * 512
+    with open(nvme, "r+b") as f:
+        f.seek(part); bpb = f.read(512)
+        bps, reserved, nfats = int.from_bytes(bpb[11:13], "little"), int.from_bytes(bpb[14:16], "little"), bpb[16]
+        fatsz, fsinfo = int.from_bytes(bpb[36:40], "little"), int.from_bytes(bpb[48:50], "little")
+        for k in range(nfats):
+            f.seek(part + (reserved + k * fatsz) * bps + 9000 * 4); f.write((0x0FFFFFFF).to_bytes(4, "little"))
+        f.seek(part + fsinfo * bps + 488); f.write((5).to_bytes(4, "little"))
+    q = Qemu("storage", DISK=disk, DISK_OPTS=",discard=unmap", NVME=nvme)
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("drives health", r"out: [^\n]*system disk  SMART passed")
+        q.run("drives health", r"out: [^\n]*nvme\S*  SMART passed")
+        q.run("drives health", r"out: [^\n]*temperature\s+\d+ C")
+        q.run("drives health", r"out: [^\n]*power-on hours")
+        q.run("disk trim", r"out: [^\n]*only the admin can trim")
+        q.run("become admin 0000", r"signed in as admin")
+        q.run("sync")
+        time.sleep(1)
+        before = os.stat(disk).st_blocks * 512
+        n = q.mark(); q.run("disk trim", r"out: /: \d+ free block\(s\) in \d+ range\(s\) discarded")
+        after = os.stat(disk).st_blocks * 512
+        m = re.search(r"out: /: (\d+) free block", log()[n:])
+        print(f"  trim: {m.group(1)} blocks discarded; image holds {before // 1024} KiB before, {after // 1024} KiB after")
+        if before - after < 512 * 1024: failures.append(f"trim gave back only {(before - after) // 1024} KiB of the image")
+        if re.search(r"out: /media/aurora-data", log()[n:]): failures.append("a FAT volume was offered for trim")
+        q.run("check", r"out: [^\n]*clean: no errors")
+        q.run("put ~/after-trim.txt still writable", r"out: wrote")
+        q.run("read ~/after-trim.txt", r"out: still writable")
+        # Checks and repair of the damaged FAT32 volume.
+        q.run("check", r"out: [^\n]*cluster 9000 is allocated but belongs to no file")
+        n = q.mark(); q.run("check repair", r"out: /media/aurora-data \(FAT32\): \d+ repair")
+        if not re.search(r"out: /: nothing to repair", log()[n:]): failures.append("the system disk needed repair")
+        if not re.search(r"lost cluster", log()[n:]): failures.append("the lost cluster was not freed")
+        n = q.mark(); q.run("check", r"out: [^\n]*FAT32 check")
+        time.sleep(2)
+        if re.search(r"out: [^\n]*(belongs to no file|free count)", log()[n:]): failures.append("check still finds problems after repair")
+        q.run("read /media/aurora-data/budget.csv", r"out: Jan,120")
+        q.run("check repair", r"out: /media/aurora-data \(FAT32\): nothing to repair")
+        q.run("sync")
+    finally:
+        q.quit()
+    subprocess.run(["dd", f"if={nvme}", f"of={nvme}.part", "bs=1M", "skip=1", "status=none"], check=True)
+    r = subprocess.run(["fsck.fat", "-n", f"{nvme}.part"], capture_output=True, text=True)
+    print("  fsck.fat after repair:", r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.returncode)
+    if r.returncode != 0: failures.append("fsck.fat finds problems after the repair: " + r.stdout[-300:])
+
+
+if os.environ.get("ONLY") == "storage":
+    storage_smoke()
+    print("FAILURES:", failures) if failures else print("STORAGE SMOKE PASSED")
+    sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "fde":
     fde_smoke()

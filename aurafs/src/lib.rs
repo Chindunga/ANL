@@ -114,6 +114,11 @@ pub trait BlockDevice {
     }
     /// Most blocks one `read_blocks` call should ask for.
     fn max_run(&self) -> usize { 1 }
+    /// Tells the device that blocks `n..n + count` hold nothing any more (ATA TRIM, NVMe deallocate), so a
+    /// flash drive can erase them ahead of time. What they read back afterwards is undefined.
+    fn discard(&mut self, _n: u64, _count: u64) -> Result<()> { Err(FsError::Unsupported) }
+    /// The drive's own health report (SMART), first line the verdict; None if it gives none.
+    fn health(&mut self) -> Option<Vec<String>> { None }
 }
 
 /// In-memory block device (tests, host tools, previews).
@@ -137,6 +142,12 @@ impl BlockDevice for RamDisk {
         let o = n as usize * BLOCK;
         if o + BLOCK > self.data.len() { return Err(FsError::Io); }
         self.data[o..o + BLOCK].copy_from_slice(&buf[..BLOCK]);
+        Ok(())
+    }
+    fn discard(&mut self, n: u64, count: u64) -> Result<()> {
+        let (o, e) = (n as usize * BLOCK, (n + count) as usize * BLOCK);
+        if e > self.data.len() { return Err(FsError::Io); }
+        self.data[o..e].fill(0);
         Ok(())
     }
 }
@@ -1003,6 +1014,108 @@ impl<D: BlockDevice> AuraFs<D> {
         Ok(r)
     }
 
+    /// Repairs what [`check`](Self::check) finds on a mounted volume (admin; v1 to v3), as one journaled
+    /// change: folder entries naming a free, unreadable or already linked inode are removed; inodes in no folder
+    /// are moved into `/lost+found` (or cleared, if unreadable); the block bitmap is rebuilt from what the
+    /// inodes hold. Blocks two files both claim are reported, not changed. Returns what was done.
+    pub fn repair(&mut self, c: &Cred) -> Result<Vec<String>> {
+        if !c.admin { return Err(FsError::Denied); }
+        if self.sharing.is_some() { return Err(FsError::Unsupported); }
+        self.edit(|fs| fs.repair_inner())
+    }
+
+    fn repair_inner(&mut self) -> Result<Vec<String>> {
+        let mut fixed = Vec::new();
+        let count = self.sb.inode_count as usize;
+        let mut seen = vec![false; count];
+        seen[ROOT as usize] = true;
+        self.repair_tree(ROOT, &mut seen, &mut fixed)?;
+        let orphans: Vec<u32> = (2..count as u32).filter(|&i| self.itable[i as usize * INODE_SIZE] != 0 && !seen[i as usize]).collect();
+        let mut lost = None;
+        for o in orphans {
+            if seen[o as usize] { continue; }
+            let Ok(mut n) = self.inode(o) else {
+                self.free_inode(o)?;
+                fixed.push(format!("inode {} was unreadable and in no folder; cleared", o));
+                continue;
+            };
+            let lf = match lost {
+                Some(l) => l,
+                None => {
+                    let l = match self.lookup(ROOT, "lost+found")? {
+                        Some(l) => l,
+                        None => self.create(&Cred::KERNEL, "/lost+found", NodeKind::Dir, ADMIN_UID, Some(Sphere::System))?,
+                    };
+                    seen[l as usize] = true;
+                    lost = Some(l);
+                    l
+                }
+            };
+            let name = format!("inode-{}", o);
+            let mut ents = self.read_dir(lf)?;
+            ents.push(DirEntry { ino: o, kind: n.kind, name: name.clone() });
+            self.write_dir(lf, &ents)?;
+            n.parent = lf;
+            self.put_inode(o, &n)?;
+            seen[o as usize] = true;
+            if n.kind == NodeKind::Dir { self.repair_tree(o, &mut seen, &mut fixed)?; }
+            fixed.push(format!("inode {} was in no folder; moved to /lost+found/{}", o, name));
+        }
+        // Rebuild the bitmap from what the inodes hold now.
+        let total = self.sb.total as usize;
+        let mut used = vec![false; total];
+        for b in used.iter_mut().take(self.sb.data_start as usize) { *b = true; }
+        let mut twice = 0;
+        for ino in 1..count as u32 {
+            if self.itable[ino as usize * INODE_SIZE] == 0 { continue; }
+            let Ok(n) = self.inode(ino) else { continue };
+            let blocks = n.extents.iter().flat_map(|e| e.start..e.start + e.len).chain([n.overflow, n.attrs].into_iter().filter(|&b| b != 0));
+            for b in blocks {
+                if b as usize >= total { continue; }
+                if used[b as usize] { twice += 1; }
+                used[b as usize] = true;
+            }
+        }
+        let (mut freed, mut claimed) = (0, 0);
+        for b in self.sb.data_start..total as u32 {
+            let u = used[b as usize];
+            if u && !self.bit(b) { self.set_bit(b, true); claimed += 1; }
+            // A block freed earlier in this same change is still held by the last commit; leave it be.
+            if !u && self.bit(b) && self.committed_bit(b) { self.set_bit(b, false); freed += 1; }
+        }
+        if freed > 0 { fixed.push(format!("{} leaked block(s) that no file holds freed", freed)); }
+        if claimed > 0 { fixed.push(format!("{} block(s) in use but marked free now marked in use", claimed)); }
+        if twice > 0 { fixed.push(format!("NOT REPAIRED: {} block(s) belong to two files; copy those files elsewhere", twice)); }
+        if !self.bitmap_dirty.is_empty() { self.commit()?; }
+        Ok(fixed)
+    }
+
+    /// Walks the folder tree under `dir`, dropping entries that name a free, unreadable or already linked
+    /// inode; marks what it reaches in `seen`.
+    fn repair_tree(&mut self, dir: u32, seen: &mut [bool], fixed: &mut Vec<String>) -> Result<()> {
+        let mut stack = vec![dir];
+        while let Some(d) = stack.pop() {
+            let Ok(ents) = self.read_dir(d) else { fixed.push(format!("NOT REPAIRED: folder inode {} is unreadable", d)); continue };
+            let mut keep = Vec::with_capacity(ents.len());
+            for e in ents {
+                let why = if e.ino == 0 || e.ino >= self.sb.inode_count { Some("an invalid inode") }
+                    else if seen[e.ino as usize] { Some("an inode linked elsewhere already") }
+                    else if self.itable[e.ino as usize * INODE_SIZE] == 0 { Some("a free inode") }
+                    else if self.inode(e.ino).is_err() { Some("an unreadable inode") }
+                    else { None };
+                if let Some(w) = why {
+                    fixed.push(format!("entry \"{}\" in folder inode {} named {} ({}); removed", e.name, d, w, e.ino));
+                    continue;
+                }
+                seen[e.ino as usize] = true;
+                if e.kind == NodeKind::Dir || self.inode(e.ino)?.kind == NodeKind::Dir { stack.push(e.ino); }
+                keep.push(e);
+            }
+            if keep.len() != self.read_dir(d)?.len() { self.write_dir(d, &keep)?; }
+        }
+        Ok(())
+    }
+
     pub fn sync(&mut self) -> Result<()> { self.commit() }
 
     // ---- inodes
@@ -1678,6 +1791,30 @@ impl<D: BlockDevice> AuraFs<D> {
         for b in js + 1..js + u64::from(self.sb.journal_blocks) { self.dev.write_block(b, &zero)?; done += 1; }
         self.dev.flush()?;
         Ok(done)
+    }
+
+    /// Discards every free data block and the unused journal on the device (admin; like `fstrim`).
+    /// Returns (blocks, ranges). `Unsupported` when the device has no TRIM, or on v4 volumes, where
+    /// snapshots may still hold blocks the bitmap shows as free.
+    pub fn trim_free(&mut self, c: &Cred) -> Result<(u64, u64)> {
+        if !c.admin { return Err(FsError::Denied); }
+        if self.sharing.is_some() { return Err(FsError::Unsupported); }
+        if self.io_failed { return Err(FsError::Io); }
+        self.commit()?;
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for b in self.sb.data_start..self.sb.total as u32 {
+            if self.bit(b) || self.committed_bit(b) { continue; }
+            match runs.last_mut() {
+                Some((s, n)) if *s + *n == u64::from(b) => *n += 1,
+                _ => runs.push((u64::from(b), 1)),
+            }
+        }
+        let js = u64::from(self.sb.journal_start);
+        if self.sb.journal_blocks > 1 { runs.push((js + 1, u64::from(self.sb.journal_blocks) - 1)); }
+        let mut blocks = 0;
+        for &(s, n) in &runs { self.dev.discard(s, n)?; blocks += n; }
+        self.dev.flush()?;
+        Ok((blocks, runs.len() as u64))
     }
 
     fn zero_free(&mut self, blocks: impl Iterator<Item = u32>) -> Result<u64> {
@@ -2532,6 +2669,58 @@ mod tests {
         fs.unlock(1000, k2);
         assert_eq!(fs.read_file(&ALICE, "/home/alice/notes.md").unwrap(), b"hello");
         assert_eq!(AuraFs::mount(fs.into_device(), 3).unwrap().rekey_owned(1000, k1), Err(FsError::Locked));
+    }
+
+    #[test]
+    fn repair_fixes_leaks_orphans_and_bad_entries() {
+        let mut fs = vol();
+        fs.write_file(&Cred::KERNEL, "/public/kept.txt", b"kept", false).unwrap();
+        fs.write_file(&Cred::KERNEL, "/public/lost.txt", b"lost but found", false).unwrap();
+        assert_eq!(fs.repair(&Cred::KERNEL).unwrap(), Vec::<String>::new(), "a clean volume needs nothing");
+        // Damage: a leaked block, a file whose folder entry vanished, and an entry naming a free inode.
+        let free = (fs.sb.data_start..fs.sb.total as u32).rev().find(|&b| !fs.bit(b)).unwrap();
+        let public = fs.resolve(&Cred::KERNEL, "/public").unwrap();
+        let lost = fs.resolve(&Cred::KERNEL, "/public/lost.txt").unwrap();
+        let ghost = fs.alloc_inode().unwrap();
+        fs.edit(|fs| {
+            fs.set_bit(free, true);
+            let mut ents: Vec<DirEntry> = fs.read_dir(public)?.into_iter().filter(|e| e.ino != lost).collect();
+            ents.push(DirEntry { ino: ghost, kind: NodeKind::File, name: "ghost.txt".into() });
+            fs.write_dir(public, &ents)?;
+            fs.commit()
+        }).unwrap();
+        let errs = fs.check().unwrap().errors;
+        assert!(errs.iter().any(|e| e.contains("allocated but not linked")), "{:?}", errs);
+        assert!(errs.iter().any(|e| e.contains("bitmap=true actual=false")), "{:?}", errs);
+        assert_eq!(fs.repair(&ALICE), Err(FsError::Denied));
+        let fixed = fs.repair(&Cred::KERNEL).unwrap();
+        assert!(fixed.iter().any(|l| l.contains("ghost.txt") && l.contains("free inode")), "{:?}", fixed);
+        assert!(fixed.iter().any(|l| l.contains(&format!("/lost+found/inode-{}", lost))), "{:?}", fixed);
+        assert!(fixed.iter().any(|l| l.contains("leaked block")), "{:?}", fixed);
+        assert_eq!(fs.check().unwrap().errors, Vec::<String>::new());
+        assert_eq!(fs.read_file(&Cred::KERNEL, &format!("/lost+found/inode-{}", lost)).unwrap(), b"lost but found");
+        assert_eq!(fs.read_file(&Cred::KERNEL, "/public/kept.txt").unwrap(), b"kept");
+        // The repair was committed: a fresh mount agrees.
+        let mut fs = AuraFs::mount(fs.into_device(), 2).unwrap();
+        assert_eq!(fs.check().unwrap().errors, Vec::<String>::new());
+        assert_eq!(fs.repair(&Cred::KERNEL).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn trim_discards_only_free_blocks() {
+        let mut fs = vol();
+        fs.write_file(&Cred::KERNEL, "/public/keep.txt", &[b'K'; 2 * BLOCK], false).unwrap();
+        fs.write_file(&Cred::KERNEL, "/public/gone.txt", &[b'G'; 4 * BLOCK], false).unwrap();
+        fs.remove(&Cred::KERNEL, "/public/gone.txt").unwrap();
+        assert!(fs.device().data.windows(64).any(|w| w.iter().all(|&b| b == b'G')));
+        assert_eq!(fs.trim_free(&ALICE), Err(FsError::Denied));
+        let (blocks, ranges) = fs.trim_free(&Cred::KERNEL).unwrap();
+        assert!(blocks > 4 && ranges >= 1, "{} blocks in {} ranges", blocks, ranges);
+        assert!(!fs.device().data.windows(64).any(|w| w.iter().all(|&b| b == b'G')), "the freed blocks were discarded");
+        assert_eq!(fs.read_file(&Cred::KERNEL, "/public/keep.txt").unwrap(), vec![b'K'; 2 * BLOCK]);
+        assert!(fs.check().unwrap().errors.is_empty());
+        let mut fs = AuraFs::mount(fs.into_device(), 2).unwrap();
+        assert_eq!(fs.read_file(&Cred::KERNEL, "/public/keep.txt").unwrap(), vec![b'K'; 2 * BLOCK]);
     }
 
     #[test]

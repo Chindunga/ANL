@@ -635,6 +635,96 @@ impl<S: Sectors> Fat<S> {
     }
 }
 
+impl<S: Sectors> Fat<S> {
+    /// Repairs what [`Fat::verify`] finds, as `fsck.fat -a` would: a chain that breaks off, loops or runs into
+    /// another file's clusters is cut there; a file whose chain is longer than its size gives the rest back, one
+    /// whose chain is shorter is shortened to what it has; clusters no file owns are freed; the free count is
+    /// recounted. Returns what was changed (empty: nothing needed fixing).
+    pub fn repair(&mut self) -> Result<Vec<String>> {
+        if self.ro { return Err(FsError::ReadOnly); }
+        let mut fixed = Vec::new();
+        let mut owner: BTreeSet<u32> = BTreeSet::new();
+        let cb = self.cluster_bytes();
+        if self.kind == FatKind::Fat32 {
+            let (c, cut) = self.sound_chain(self.root_clus, &owner)?;
+            if c.is_empty() { return Err(FsError::Corrupt); }
+            if cut { let last = *c.last().unwrap(); let e = self.eoc(); self.set(last, e)?; fixed.push(String::from("/: root folder chain cut where it broke")); }
+            owner.extend(c);
+        }
+        let mut stack = vec![(self.root(), String::new())];
+        while let Some((d, base)) = stack.pop() {
+            for e in self.entries(d)? {
+                if e.dot() { continue; }
+                let path = format!("{}/{}", base, e.name);
+                let (mut chain, cut) = self.sound_chain(e.clus, &owner)?;
+                if e.clus != 0 && chain.is_empty() {
+                    if e.dir() { self.mark_deleted(d, &e)?; fixed.push(format!("{}: folder pointed at an unusable cluster; removed", path)); continue; }
+                    self.patch_entry(d, e.slot, 0, 0)?;
+                    fixed.push(format!("{}: pointed at an unusable cluster; now empty", path));
+                    continue;
+                }
+                if cut {
+                    let (last, end) = (*chain.last().unwrap(), self.eoc());
+                    self.set(last, end)?;
+                    fixed.push(format!("{}: cluster chain broken or shared with another file; cut after {} cluster(s)", path, chain.len()));
+                }
+                if !e.dir() {
+                    let need = (e.size as usize).div_ceil(cb);
+                    if chain.len() > need {
+                        let extra = chain.split_off(need);
+                        if need == 0 { self.patch_entry(d, e.slot, 0, 0)?; } else { let (last, end) = (chain[need - 1], self.eoc()); self.set(last, end)?; }
+                        for c in &extra { self.set(*c, 0)?; }
+                        fixed.push(format!("{}: {} cluster(s) past the end of the file freed", path, extra.len()));
+                    } else if chain.len() < need {
+                        let size = (chain.len() * cb) as u32;
+                        self.patch_entry(d, e.slot, chain.first().copied().unwrap_or(0), size)?;
+                        fixed.push(format!("{}: shortened from {} to {} bytes to match its clusters", path, e.size, size));
+                    }
+                }
+                owner.extend(chain.iter().copied());
+                if e.dir() && !chain.is_empty() { stack.push((Dir::Chain(chain[0]), path)); }
+            }
+        }
+        let mut lost = 0u32;
+        for c in 2..self.clusters + 2 {
+            if self.get(c)? != 0 && !owner.contains(&c) { self.set(c, 0)?; lost += 1; }
+        }
+        if lost > 0 { fixed.push(format!("{} lost cluster(s) that belonged to no file freed", lost)); }
+        let mut free = 0;
+        for c in 2..self.clusters + 2 { if self.get(c)? == 0 { free += 1; } }
+        if free != self.free { fixed.push(format!("free count corrected from {} to {}", self.free, free)); self.free = free; }
+        Volume::sync(self)?;
+        Ok(fixed)
+    }
+
+    /// The usable start of the chain at `first`: it ends at an end mark, or is cut (flag set) before an invalid
+    /// or free link, a loop, or a cluster `taken` already holds.
+    fn sound_chain(&mut self, first: u32, taken: &BTreeSet<u32>) -> Result<(Vec<u32>, bool)> {
+        let mut v = Vec::new();
+        if first == 0 { return Ok((v, false)); }
+        let mut mine = BTreeSet::new();
+        let mut c = first;
+        loop {
+            if !self.valid(c) || taken.contains(&c) || !mine.insert(c) { return Ok((v, true)); }
+            let n = self.get(c)?;
+            if n == 0 { return Ok((v, true)); }
+            v.push(c);
+            if self.is_end(n) { return Ok((v, false)); }
+            c = n;
+        }
+    }
+
+    /// Sets the first cluster and size of the entry in `slot`, leaving its times alone.
+    fn patch_entry(&mut self, d: Dir, slot: usize, clus: u32, size: u32) -> Result<()> {
+        let mut rd = self.load_dir(d)?;
+        let e = &mut rd.data[slot * 32..slot * 32 + 32];
+        e[20..22].copy_from_slice(&((clus >> 16) as u16).to_le_bytes());
+        e[26..28].copy_from_slice(&(clus as u16).to_le_bytes());
+        e[28..32].copy_from_slice(&size.to_le_bytes());
+        self.store(&rd, slot, slot)
+    }
+}
+
 impl<S: Sectors> Volume for Fat<S> {
     fn fs_name(&self) -> &'static str { self.kind.name() }
     fn label(&self) -> String { self.label.clone() }
@@ -783,6 +873,7 @@ impl<S: Sectors> Volume for Fat<S> {
 
     fn restart(&mut self) -> bool { self.dev.restart() }
     fn check(&mut self) -> Result<Vec<String>> { self.verify() }
+    fn repair(&mut self) -> Result<Vec<String>> { Fat::repair(self) }
 }
 
 /// A blank 1.44 MB FAT12 image (no external tools needed; used by tests and

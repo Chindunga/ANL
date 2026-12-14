@@ -59,6 +59,10 @@ pub trait Sectors {
     fn flush(&mut self) -> Result<()> { Ok(()) }
     /// Re-initialises the controller after sleep; false if it did not return.
     fn restart(&mut self) -> bool { true }
+    /// Discards sectors `lba..lba + count` (TRIM); see [`BlockDevice::discard`].
+    fn discard_sectors(&mut self, _lba: u64, _count: u64) -> Result<()> { Err(FsError::Unsupported) }
+    /// See [`BlockDevice::health`].
+    fn health(&mut self) -> Option<Vec<String>> { None }
 }
 
 /// 512-byte sector view of a 4 KiB [`BlockDevice`], with a one-block cache.
@@ -106,6 +110,15 @@ impl<B: BlockDevice> Sectors for Blocks<B> {
         Ok(())
     }
     fn flush(&mut self) -> Result<()> { self.inner.flush() }
+    /// Only whole 4 KiB blocks inside the range are discarded.
+    fn discard_sectors(&mut self, lba: u64, count: u64) -> Result<()> {
+        let (first, end) = (lba.div_ceil(PER), (lba + count) / PER);
+        if lba + count > self.sector_count() { return Err(FsError::Io); }
+        if end <= first { return Ok(()); }
+        if self.cached.is_some_and(|b| b >= first && b < end) { self.cached = None; }
+        self.inner.discard(first, end - first)
+    }
+    fn health(&mut self) -> Option<Vec<String>> { self.inner.health() }
 }
 
 /// A disk shared by several partitions (each mount holds a clone).
@@ -118,6 +131,8 @@ impl<S: Sectors> Sectors for Shared<S> {
     fn write_sectors(&mut self, lba: u64, b: &[u8]) -> Result<()> { self.0.borrow_mut().write_sectors(lba, b) }
     fn flush(&mut self) -> Result<()> { self.0.borrow_mut().flush() }
     fn restart(&mut self) -> bool { self.0.borrow_mut().restart() }
+    fn discard_sectors(&mut self, lba: u64, count: u64) -> Result<()> { self.0.borrow_mut().discard_sectors(lba, count) }
+    fn health(&mut self) -> Option<Vec<String>> { self.0.borrow_mut().health() }
 }
 
 /// A partition: sectors `start..start + count` of the disk below.
@@ -135,6 +150,10 @@ impl<S: Sectors> Sectors for Partition<S> {
     }
     fn flush(&mut self) -> Result<()> { self.disk.flush() }
     fn restart(&mut self) -> bool { self.disk.restart() }
+    fn discard_sectors(&mut self, lba: u64, count: u64) -> Result<()> {
+        if lba + count > self.count { return Err(FsError::Io); }
+        self.disk.discard_sectors(self.start + lba, count)
+    }
 }
 
 /// In-memory sectors (tests, host tools).
@@ -185,6 +204,10 @@ pub trait Volume {
     fn restart(&mut self) -> bool { true }
     /// Consistency check; returns problems found (empty = clean).
     fn check(&mut self) -> Result<Vec<String>> { Ok(Vec::new()) }
+    /// Fixes what [`Volume::check`] finds, where the format allows it; returns what was changed.
+    fn repair(&mut self) -> Result<Vec<String>> { Err(FsError::Unsupported) }
+    /// Discards the free space on the device (TRIM); returns (blocks, ranges).
+    fn trim(&mut self) -> Result<(u64, u64)> { Err(FsError::Unsupported) }
     /// Background work (a key rotation); true while there is more to do.
     fn maintain(&mut self) -> bool { false }
     /// Key management, for an encrypted volume.
@@ -284,6 +307,8 @@ pub struct Vfs<D: BlockDevice> {
     pub locked: Vec<(String, Box<dyn aura::Lockbox>)>,
     /// Blank partitions the admin may make encrypted volumes: (source, partition).
     pub spare: Vec<(String, Box<dyn aura::Blank>)>,
+    /// Whole disks other than the system disk, by device name (for health reports and removal).
+    pub disks: Vec<(String, Box<dyn Sectors>)>,
     /// The kernel's page cache, if it has one: files held there (because they are mapped) are read from it and
     /// kept up to date by every write, so `read`, `put` and mappings see the same bytes.
     pub cache: Option<&'static dyn PageCache>,
@@ -308,7 +333,7 @@ fn dir_listing(name: &str, a: Access) -> Listing {
 }
 
 impl<D: BlockDevice> Vfs<D> {
-    pub fn new(root: AuraFs<D>) -> Self { Self { root, mounts: Vec::new(), locked: Vec::new(), spare: Vec::new(), cache: None } }
+    pub fn new(root: AuraFs<D>) -> Self { Self { root, mounts: Vec::new(), locked: Vec::new(), spare: Vec::new(), disks: Vec::new(), cache: None } }
 
     /// Runs background work of mounted volumes (key rotations). True while some is left.
     pub fn maintain(&mut self) -> bool {

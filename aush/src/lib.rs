@@ -919,6 +919,38 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     Err(e) => out.push(err(name, e.as_str())),
                 }
             }
+            DISK if a.first() == Some(&"trim") => {
+                let out = &mut r.lines;
+                if !c.admin { out.push(err(name, "only the admin can trim disks")); return; }
+                let say = |out: &mut Vec<String>, what: &str, res: Result<(u64, u64), FsError>| out.push(match res {
+                    Ok((b, n)) => format!("{}{}: {} free block(s) in {} range(s) discarded", style::OK, what, b, n),
+                    Err(FsError::Unsupported) => format!("{}{}: not trimmed (the drive has no TRIM, or the volume is encrypted or has snapshots)", style::DIM, what),
+                    Err(e) => err(name, &format!("{}: {}", what, e.as_str())),
+                });
+                let res = self.fs.root.trim_free(&c);
+                say(out, "/", res);
+                for m in self.fs.mounts.iter_mut() {
+                    if m.read_only() { continue; }
+                    let res = m.vol.trim();
+                    if res == Err(FsError::Unsupported) && !m.vol.fs_name().starts_with("AuraFS") { continue; }
+                    say(out, &m.point(), res);
+                }
+            }
+            DRIVES if a.first() == Some(&"health") => {
+                let out = &mut r.lines;
+                let show = |out: &mut Vec<String>, what: &str, h: Option<Vec<String>>| match h {
+                    Some(lines) => {
+                        let verdict = lines.first().cloned().unwrap_or_default();
+                        let bad = verdict.starts_with("FAILING");
+                        out.push(format!("{}{}  SMART {}", if bad { style::ERR } else { style::HEAD }, what, verdict));
+                        for l in lines.iter().skip(1) { out.push(format!("  {}", l)); }
+                    }
+                    None => out.push(format!("{}{}  no health report (the drive or its controller gives none)", style::DIM, what)),
+                };
+                let h = self.fs.root.device().health();
+                show(out, "system disk", h);
+                for (dev, d) in self.fs.disks.iter_mut() { let h = d.health(); show(out, dev, h); }
+            }
             DISK if a.first() == Some(&"scrub") => {
                 let out = &mut r.lines;
                 match self.fs.root.scrub_free(&c) {
@@ -1289,6 +1321,27 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 Some("status") => out.extend(self.host.power_status()),
                 Some(_) => out.push(err(name, "usage: power [off | sleep [s] | schedule ... | status]")),
             },
+            CHECK if a.first() == Some(&"repair") => {
+                if !c.admin { out.push(err(name, "only the admin can repair volumes")); return; }
+                let report = |out: &mut Vec<String>, what: String, res: Result<Vec<String>, FsError>| match res {
+                    Ok(f) if f.is_empty() => out.push(format!("{}{}: nothing to repair", style::OK, what)),
+                    Ok(f) => {
+                        out.push(format!("{}{}: {} repair(s)", style::HEAD, what, f.len()));
+                        for l in f.iter().take(20) { out.push(if l.starts_with("NOT REPAIRED") { err(name, l) } else { format!("  {}", l) }); }
+                    }
+                    Err(FsError::Unsupported) => out.push(format!("{}{}: this format has a check but no repair", style::DIM, what)),
+                    Err(e) => out.push(err(name, &format!("{}: {}", what, e.as_str()))),
+                };
+                let res = self.fs.root.repair(&c);
+                report(out, String::from("/"), res);
+                for m in self.fs.mounts.iter_mut() {
+                    if m.read_only() { continue; }
+                    let what = format!("{} ({})", m.point(), m.vol.fs_name());
+                    let res = m.vol.repair();
+                    report(out, what, res);
+                }
+                self.index_dirty = true;
+            }
             CHECK => {
                 let rep = fs_try!(self.fs.check());
                 let j = self.fs.journal_stats();

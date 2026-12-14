@@ -947,6 +947,10 @@ impl BlockDevice for Dev {
     fn write_block(&mut self, n: u64, b: &[u8]) -> Result<(), aurafs::FsError> { each!(self, d => d.write_block(n, b)) }
     fn flush(&mut self) -> Result<(), aurafs::FsError> { each!(self, d => d.flush()) }
     fn max_run(&self) -> usize { each!(self, d => d.max_run()) }
+    fn discard(&mut self, n: u64, count: u64) -> Result<(), aurafs::FsError> { each!(self, d => d.discard(n, count)) }
+    fn health(&mut self) -> Option<Vec<String>> {
+        match self { Dev::Ahci(d) => d.health(), Dev::Nvme(d) => d.health(), Dev::Ata(_) | Dev::Ram(_) => None }
+    }
     fn read_blocks(&mut self, n: u64, b: &mut [u8]) -> Result<(), aurafs::FsError> {
         let io = telemetry::BlockIo::begin(!matches!(self, Dev::Ram(_)));
         each!(self, d => d.read_blocks(n, b))?;
@@ -1111,6 +1115,13 @@ impl BlockDevice for Disk {
         let _io = telemetry::BlockIo::begin(!matches!(self.dev, Dev::Ram(_)));
         self.dev.flush()
     }
+    fn discard(&mut self, n: u64, count: u64) -> Result<(), aurafs::FsError> {
+        if n + count > self.block_count() { return Err(aurafs::FsError::Io); }
+        self.dev.discard(n, count)?;
+        if let Some(c) = self.cache.as_mut() { let len = c.len(); c.forget(n, count); BC_BLOCKS.fetch_sub((len - c.len()) as u64, Ordering::Relaxed); }
+        Ok(())
+    }
+    fn health(&mut self) -> Option<Vec<String>> { self.dev.health() }
 }
 
 /// Mounts AuraFS on `d`, or formats it if blank.
@@ -1208,6 +1219,8 @@ impl vfs::Sectors for Raw {
     fn write_sectors(&mut self, lba: u64, b: &[u8]) -> aurafs::Result<()> { self.0.write_sectors(lba, b) }
     fn flush(&mut self) -> aurafs::Result<()> { vfs::Sectors::flush(&mut self.0) }
     fn restart(&mut self) -> bool { self.0.invalidate(); self.0.inner.restart() }
+    fn discard_sectors(&mut self, lba: u64, count: u64) -> aurafs::Result<()> { self.0.discard_sectors(lba, count) }
+    fn health(&mut self) -> Option<Vec<String>> { self.0.inner.health() }
 }
 
 /// A swap partition the kernel claimed at boot. Sector 0 is a header ("AURASWAP"); after 8 sectors come fixed
@@ -1290,6 +1303,7 @@ fn mount_others(v: &mut vfs::Vfs<Disk>, others: Vec<(Disk, String)>, drives: &mu
                 }
             }
         }
+        v.disks.push((dev.clone(), alloc::boxed::Box::new(sh.clone())));
         let notes = mount_disk(v, sh, &dev, epoch);
         if !notes.is_empty() {
             for l in drives.iter_mut() { if l.starts_with(&desc) { *l = format!("{}  {}", l, notes.join(", ")); } }

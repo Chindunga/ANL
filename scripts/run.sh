@@ -85,7 +85,7 @@ exec qemu-system-x86_64 -machine "${QEMU_MACHINE:-q35}" -cpu ${CPU:-max} -m 1G -
   -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
   -drive if=pflash,format=raw,file=target/OVMF_VARS.fd \
   "${BOOT_ARGS[@]}" "${VGA_ARGS[@]}" \
-  -drive if=ide,index=2,format=raw,file="$DISK" \
+  -drive if=ide,index=2,format=raw,file="$DISK"${DISK_OPTS:-} \
   "${EXTRA_DISK_ARGS[@]}" \
   -drive file="$NVME",if=none,id=nv0,format=raw -device nvme,drive=nv0,serial=AURORA01 \
   "${USB_ARGS[@]}" \

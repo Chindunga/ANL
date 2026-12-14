@@ -12,6 +12,7 @@
 //!   Writing is not supported; NTFS volumes are mounted read-only.
 use crate::util::{filetime, le16, le32, le64, parts, read_at, same_name, utf16le};
 use crate::{Entry, FsError, Result, Sectors, Volume};
+use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -266,6 +267,67 @@ impl<S: Sectors> Ntfs<S> {
         Ok(out)
     }
 
+    /// Read-only consistency check (like `chkdsk` without `/f`): every record reachable from the root reads with
+    /// valid fixups, index entries agree with the records they name, data runs stay on the volume and are
+    /// marked in $Bitmap, and $MFTMirr matches the first records of $MFT.
+    pub fn verify(&mut self) -> Result<Vec<String>> {
+        let mut p: Vec<String> = Vec::new();
+        let clusters = self.total / self.cluster;
+        // $MFTMirr holds copies of the first records of $MFT.
+        if let Ok(m) = self.attrs(1) {
+            if let Some(d) = m.iter().find(|a| a.ty == T_DATA && a.name.is_empty() && a.nonres).cloned() {
+                let n = ((d.size as usize) / self.rsize).clamp(1, 4);
+                let mft = self.mft.clone();
+                let a = self.read_runs(&mft, 0, n * self.rsize)?;
+                let b = self.read_runs(&d.runs, 0, n * self.rsize)?;
+                for i in 0..n {
+                    let r = i * self.rsize..(i + 1) * self.rsize;
+                    if a[r.clone()] != b[r] { p.push(format!("$MFTMirr record {} differs from $MFT", i)); }
+                }
+            }
+        } else { p.push(String::from("$MFTMirr unreadable")); }
+        let bits: Option<Vec<u8>> = self.attrs(6).ok()
+            .and_then(|a| a.into_iter().find(|a| a.ty == T_DATA && a.name.is_empty()))
+            .filter(|d| d.size <= 16 << 20)
+            .and_then(|d| self.attr_data(&d, &[]).ok());
+        let mut seen = alloc::collections::BTreeSet::new();
+        let mut stack: Vec<(u64, String)> = vec![(ROOT, String::from("/"))];
+        while let Some((rec, path)) = stack.pop() {
+            if p.len() >= 50 { p.push(String::from("stopped after 50 problems")); break; }
+            if !seen.insert(rec) { continue; }
+            let raw = match self.record(rec) { Ok(r) => r, Err(_) => { p.push(format!("{}: record {} unreadable or not in use", path, rec)); continue; } };
+            let dir = le16(&raw, 22) & 2 != 0;
+            let attrs = self.attrs(rec)?;
+            if rec != ROOT && !attrs.iter().any(|a| a.ty == T_NAME) { p.push(format!("{}: record {} has no file name", path, rec)); }
+            for a in attrs.iter().filter(|a| a.nonres) {
+                for &(n, lcn) in &a.runs {
+                    let Some(l) = lcn else { continue };
+                    if l + n > clusters { p.push(format!("{}: data run {}+{} past the end of the volume", path, l, n)); continue; }
+                    if let Some(b) = &bits {
+                        if let Some(c) = (l..l + n).find(|&c| (c / 8) as usize >= b.len() || b[(c / 8) as usize] & (1 << (c % 8)) == 0) {
+                            p.push(format!("{}: cluster {} in use but free in $Bitmap", path, c));
+                        }
+                    }
+                }
+            }
+            if !dir { continue; }
+            let kids = match self.children(rec) { Ok(k) => k, Err(_) => { p.push(format!("{}: folder index unreadable", path)); continue; } };
+            for c in kids {
+                if rec == ROOT && c.rec < 24 { continue; }
+                let child = if path == "/" { format!("/{}", c.name) } else { format!("{}/{}", path, c.name) };
+                match self.record(c.rec) {
+                    Ok(r) => {
+                        let is_dir = le16(&r, 22) & 2 != 0;
+                        if is_dir != c.dir { p.push(format!("{}: the folder index and the record disagree on whether it is a folder", child)); }
+                        stack.push((c.rec, child));
+                    }
+                    Err(_) => p.push(format!("{}: index entry names record {}, which is unreadable or not in use", child, c.rec)),
+                }
+            }
+        }
+        Ok(p)
+    }
+
     fn hidden(parent: u64, c: &Child) -> bool {
         parent == ROOT && (c.rec < 24 || c.name.starts_with('$') || c.name == "System Volume Information")
     }
@@ -319,6 +381,7 @@ impl<S: Sectors> Volume for Ntfs<S> {
     fn rename(&mut self, _: &str, _: &str) -> Result<()> { Err(FsError::ReadOnly) }
     fn sync(&mut self) -> Result<()> { Ok(()) }
     fn restart(&mut self) -> bool { self.dev.restart() }
+    fn check(&mut self) -> Result<Vec<String>> { self.verify() }
 }
 
 #[allow(dead_code)]

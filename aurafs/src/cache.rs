@@ -61,6 +61,11 @@ impl BlockCache {
 
     /// Drops every block (after a device reset, or to give memory back).
     pub fn clear(&mut self) { self.map.clear(); self.lru.clear(); }
+    /// Drops blocks `n..n + count` (after they were discarded).
+    pub fn forget(&mut self, n: u64, count: u64) {
+        let gone: Vec<u64> = self.map.range(n..n.saturating_add(count)).map(|(&k, _)| k).collect();
+        for k in gone { if let Some(e) = self.map.remove(&k) { self.lru.remove(&e.used); } }
+    }
 
     fn touch(&mut self, n: u64) {
         self.clock += 1;

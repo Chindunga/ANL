@@ -319,3 +319,51 @@ fn encrypted_volume_lifecycle() {
     assert_ne!(part::identify(&mut s, 0), "AuraFS encrypted");
     assert!(aura::lockbox(disk.clone()).unlock(b"second passphrase", 7).is_err());
 }
+
+/// Damages a FAT image the way crashes and bad tools do, then checks that `repair` leaves a volume that both
+/// Aurora's check and `fsck.fat` call clean, with the undamaged files intact.
+fn repair_case(bits: u32) {
+    let p = image(&format!("repair{}.img", bits), if bits == 32 { 40 } else { 32 }, bits);
+    let big: Vec<u8> = (0..70_000u32).map(|i| (i * 13 % 251) as u8).collect();
+    std::fs::write(tmp("big.bin"), &big).unwrap();
+    sh(&format!("mcopy -i {} {} ::/BIG.BIN", p, tmp("big.bin")));
+    let mut img = std::fs::read(&p).unwrap();
+    let (bps, reserved, nfats) = (u16::from_le_bytes([img[11], img[12]]) as usize, u16::from_le_bytes([img[14], img[15]]) as usize, img[16] as usize);
+    let fatsz = if bits == 32 { u32::from_le_bytes(img[36..40].try_into().unwrap()) as usize } else { u16::from_le_bytes([img[22], img[23]]) as usize };
+    let w = if bits == 32 { 4 } else { 2 };
+    let get = |img: &[u8], c: usize| { let o = reserved * bps + c * w; if w == 4 { u32::from_le_bytes(img[o..o + 4].try_into().unwrap()) & 0x0FFF_FFFF } else { u16::from_le_bytes([img[o], img[o + 1]]) as u32 } };
+    let set = |img: &mut Vec<u8>, c: usize, v: u32| for k in 0..nfats {
+        let o = (reserved + k * fatsz) * bps + c * w;
+        img[o..o + w].copy_from_slice(&v.to_le_bytes()[..w]);
+    };
+    let eoc = if w == 4 { 0x0FFF_FFFF } else { 0xFFFF };
+    // A lost cluster: allocated, but no file owns it.
+    set(&mut img, 3000, eoc);
+    // A chain cut short: BIG.BIN keeps its size but loses its tail (which becomes lost too).
+    let c = (3..2000).find(|&c| get(&img, c) == c as u32 + 1 && get(&img, c + 1) == c as u32 + 2).expect("a contiguous chain");
+    set(&mut img, c, eoc);
+    if bits == 32 {
+        let fsinfo = u16::from_le_bytes([img[48], img[49]]) as usize * bps;
+        img[fsinfo + 488..fsinfo + 492].copy_from_slice(&7u32.to_le_bytes());
+    }
+    let mut fs = Fat::mount(MemDisk(img), false).unwrap();
+    let before = fs.verify().unwrap();
+    assert!(before.iter().any(|l| l.contains("allocated but belongs to no file")), "{:?}", before);
+    let fixed = fs.repair().unwrap();
+    assert!(fixed.iter().any(|l| l.contains("lost cluster")), "{:?}", fixed);
+    assert!(fixed.iter().any(|l| l.contains("BIG.BIN") && l.contains("shortened")), "{:?}", fixed);
+    if bits == 32 { assert!(fixed.iter().any(|l| l.contains("free count")), "{:?}", fixed); }
+    assert_eq!(fs.verify().unwrap(), Vec::<String>::new());
+    assert_eq!(fs.repair().unwrap(), Vec::<String>::new(), "a second repair finds nothing");
+    assert_eq!(fs.read("/README.TXT").unwrap(), b"hello from mtools\n");
+    let short = fs.read("/BIG.BIN").unwrap();
+    assert!(!short.is_empty() && short.len() < big.len() && big.starts_with(&short));
+    std::fs::write(&p, fs.into_device().0).unwrap();
+    sh(&format!("fsck.fat -n {} >/dev/null", p));
+    let _ = std::fs::remove_file(&p);
+}
+
+#[test]
+fn fat16_repair_passes_fsck() { if !have_tools() { return; } repair_case(16); }
+#[test]
+fn fat32_repair_passes_fsck() { if !have_tools() { return; } repair_case(32); }
