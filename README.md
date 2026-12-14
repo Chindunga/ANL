@@ -207,6 +207,10 @@ real volumes when running serial-traced diagnostic media.
 - Alt+Tab and Alt+Shift+Tab cycle through visible windows in a fixed order.
   Super+Up maximizes or restores the focused window, and Alt+F4 closes it.
   Use the shelf or Task Manager to restore minimized windows.
+- Super+= magnifies the screen (2x, 3x, 4x), Super+- steps back and Super+0
+  turns the magnifier off. The view follows the pointer and keeps the point
+  under it in place, so clicks land where they would unmagnified. It works on
+  the lock screen too ([screenshot](docs/screenshots/qemu-magnifier.png)).
 - Terminal: Tab completes call names, Up/Down recalls history, PageUp/PageDown
   scrolls.
 

@@ -24,10 +24,15 @@ use alloc::vec;
 use alloc::vec::Vec;
 use udsp::Kind;
 
+/// Most the screen magnifier enlarges.
+pub const ZOOM_MAX: u32 = 4;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     Char(char), Backspace, Enter, Escape, Up, Down, Left, Right, Tab, BackTab, Home, End, PageUp, PageDown,
     ToggleFind, Lock, TaskManager, FocusShelf, CycleWindow(bool), CloseWindow, MaximizeWindow,
+    /// Super+= (1), Super+- (-1), Super+0 (0): screen magnifier in, out, off.
+    Zoom(i8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,6 +198,8 @@ pub struct Desktop {
     pub admin: bool,
     pub home: String,
     pub cursor: (i32, i32),
+    /// Screen magnifier factor, 1 (off) to `ZOOM_MAX`; the kernel applies it when it presents the screen.
+    pub zoom: u32,
     sprite: Sprite,
     saved: Vec<u32>,
     saved_at: Option<(i32, i32)>,
@@ -235,7 +242,7 @@ impl Desktop {
             player: PlayerState::default(), tasks: task_manager::State::default(), media_requests: Vec::new(),
             find_open: false, query: String::new(), sel: 0, hits: Vec::new(),
             user: p.user_name(), admin: p.is_admin(), home,
-            cursor: (w as i32 / 2, h as i32 / 2), sprite, saved, saved_at: None, drag: None, resize: None, button: false,
+            cursor: (w as i32 / 2, h as i32 / 2), zoom: 1, sprite, saved, saved_at: None, drag: None, resize: None, button: false,
             under_dirty: true, backdrop: None, trace: Vec::new(), shelf_focus: None, keyboard_window: false,
             locked: None, lock_bg: None, toast: None, dark: false, now: 0, last_input: 0, idle_ms: IDLE_LOCK_MS,
         };
@@ -851,6 +858,8 @@ impl Desktop {
 
     pub fn handle(&mut self, ev: Event, p: &mut dyn Provider) -> Redraw {
         self.last_input = self.now;
+        // The magnifier works everywhere, the lock screen and prompts included.
+        if let Event::Key(Key::Zoom(d)) = ev { return self.set_zoom(match d { 0 => 1, d if d > 0 => self.zoom + 1, _ => self.zoom.saturating_sub(1) }); }
         if self.locked.is_some() {
             return match ev {
                 Event::Pointer { x, y } => { self.cursor = (x.clamp(0, self.w as i32 - 1), y.clamp(0, self.h as i32 - 1)); Redraw::Cursor }
@@ -1602,11 +1611,20 @@ impl Desktop {
 
     // ------------------------------------------------------------ render
 
+    /// Sets the magnifier factor (clamped to 1..=ZOOM_MAX).
+    pub fn set_zoom(&mut self, z: u32) -> Redraw {
+        let z = z.clamp(1, ZOOM_MAX);
+        if z == self.zoom { return Redraw::None; }
+        self.zoom = z;
+        self.trace.push(if z == 1 { String::from("magnifier: off") } else { format!("magnifier: {}x", z) });
+        Redraw::Full
+    }
+
     pub fn status(&self) -> String {
         let wins: Vec<&str> = self.wins.iter().filter(|w| !w.min).map(|w| w.app.name()).collect();
         format!("find={} query=\"{}\" sel={} focus={} wins={} user={} cursor={},{} locked={} theme={}",
             self.find_open, self.query, self.sel, self.focused().map(|a| a.name()).unwrap_or("-"),
-            wins.join(","), self.user, self.cursor.0, self.cursor.1, self.locked.is_some(), if self.dark { "dark" } else { "light" })
+            wins.join(","), self.user, self.cursor.0, self.cursor.1, self.locked.is_some(), if self.dark { "dark" } else { "light" }) + &if self.zoom > 1 { format!(" zoom={}", self.zoom) } else { String::new() }
     }
 
     fn render_body(&mut self, i: usize) {

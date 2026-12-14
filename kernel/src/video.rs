@@ -2,7 +2,25 @@
 //! the firmware only offers Blt (virtio-gpu), a RAM screen buffer that a
 //! user-mode display driver shows (see `udrv` and `userland/src/bin/virtio-gpu.rs`).
 use aurora_gfx::Canvas;
+use core::sync::atomic::{AtomicU32, Ordering};
 use x86_64::instructions::interrupts::without_interrupts;
+
+/// Screen magnifier: factor (1 = off) and the pointer it follows, set by the desktop loop before it presents.
+static ZOOM: AtomicU32 = AtomicU32::new(1);
+static FOCUS: AtomicU32 = AtomicU32::new(0);
+
+/// Sets the magnifier. Returns true when the factor changed (the caller presents the whole screen).
+pub fn set_view(zoom: u32, x: i32, y: i32) -> bool {
+    FOCUS.store(((x.max(0) as u32) << 16) | (y.max(0) as u32 & 0xFFFF), Ordering::Relaxed);
+    ZOOM.swap(zoom.max(1), Ordering::Relaxed) != zoom.max(1)
+}
+
+/// Top-left corner of the magnified part of the screen. The point under the pointer is shown where it is, so
+/// the pointer and clicks need no translation: origin = p - p / zoom.
+pub fn zoom_origin(z: usize, w: usize, h: usize, x: usize, y: usize) -> (usize, usize) {
+    let (x, y) = (x.min(w.saturating_sub(1)), y.min(h.saturating_sub(1)));
+    ((x - x / z).min(w - w / z), (y - y / z).min(h - h / z))
+}
 
 pub struct Framebuffer { pub ptr: *mut u32, pub w: usize, pub h: usize, pub stride: usize, pub rgb: bool, pub shadow: bool }
 
@@ -31,6 +49,8 @@ impl Framebuffer {
 
     /// Copies only [x0,x1) x [y0,y1) - used for pointer moves.
     pub fn present_rect(&self, cv: &Canvas, x0: usize, y0: usize, x1: usize, y1: usize) {
+        let z = ZOOM.load(Ordering::Relaxed) as usize;
+        if z > 1 { return self.present_zoomed(cv, z); }
         let (x1, y1) = (x1.min(self.w).min(cv.w), y1.min(self.h).min(cv.h));
         if x0 >= x1 || y0 >= y1 { return; }
         let w = x1 - x0;
@@ -46,5 +66,23 @@ impl Framebuffer {
             }
         }
         if self.shadow { damage(x0, y0, x1, y1); }
+    }
+
+    /// The whole screen, enlarged `z` times (nearest neighbour) around the pointer. Any change moves the view
+    /// with the pointer, so every present redraws all of it.
+    fn present_zoomed(&self, cv: &Canvas, z: usize) {
+        let (w, h) = (self.w.min(cv.w), self.h.min(cv.h));
+        if w == 0 || h == 0 { return; }
+        let f = FOCUS.load(Ordering::Relaxed) as usize;
+        let (ox, oy) = zoom_origin(z, w, h, f >> 16, f & 0xFFFF);
+        for y in 0..h {
+            let src = &cv.px[(oy + y / z) * cv.w + ox..];
+            let dst = unsafe { core::slice::from_raw_parts_mut(self.ptr.add(y * self.stride), w) };
+            for (x, d) in dst.iter_mut().enumerate() {
+                let s = src[x / z];
+                *d = if self.rgb { ((s & 0xFF) << 16) | (s & 0xFF00) | ((s >> 16) & 0xFF) } else { s };
+            }
+        }
+        if self.shadow { damage(0, 0, w, h); }
     }
 }

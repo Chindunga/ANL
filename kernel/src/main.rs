@@ -2535,6 +2535,12 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         }
         flush_service_log(&mut session.s);
         for l in desktop.trace.drain(..) { if TEST_SERIAL { serial::write_line(&l); } }
+        // The magnifier follows the pointer: while it is on, a pointer move redraws the whole (enlarged) screen.
+        if video::set_view(desktop.zoom, desktop.cursor.0, desktop.cursor.1) {
+            let (ox, oy) = video::zoom_origin(desktop.zoom.max(1) as usize, fb.w, fb.h, desktop.cursor.0.max(0) as usize, desktop.cursor.1.max(0) as usize);
+            if TEST_SERIAL { serial::write_line(&format!("magnifier: {}x around {},{} shows from {},{}", desktop.zoom, desktop.cursor.0, desktop.cursor.1, ox, oy)); }
+            bump(Redraw::Full, &mut redraw);
+        }
         match redraw {
             Redraw::None => {}
             Redraw::Cursor => {

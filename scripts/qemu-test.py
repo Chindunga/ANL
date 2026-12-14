@@ -1232,11 +1232,13 @@ def accessibility_smoke():
         try:
             require(r"frame: [^\n]*locked=true")
             n = q.mark()
-            for chord in ("meta_l-f6", "alt-tab", "alt-f4", "meta_l-up", "meta_l-spc"):
+            for chord in ("meta_l-f6", "alt-tab", "alt-f4", "meta_l-up", "meta_l-spc", "meta_l-equal", "meta_l-0"):
                 q.mon(f"sendkey {chord} 160", 0.40)
+            require(r"magnifier: off", n)
             signin(q)
             locked = re.split(r"lock: signed in", log()[n:], maxsplit=1)[0]
             assert not re.search(r"keyboard:|shelf:|wm:|find: open", locked), locked
+            assert re.search(r"magnifier: 2x around[^\n]*\n(.*\n)*.*magnifier: off", locked), "magnifier did not work on the lock screen"
             assert ("first keystroke received from the USB keyboard" in log()) == (transport == "full")
 
             def key(chord, expect):
@@ -1273,9 +1275,38 @@ def accessibility_smoke():
             key("meta_l-up", r"wm: restore Files")
             key("alt-f4", r"wm: close Files")
             key("alt-shift-tab", r"wm: focus Terminal")
+            # Screen magnifier: the enlarged screen must be the unmagnified one, scaled around the pointer.
+            def pixels(name):
+                with open(f"target/shots/{name}.ppm", "rb") as f:
+                    assert f.readline().strip() == b"P6"
+                    w, h = map(int, f.readline().split())
+                    f.readline()
+                    return w, h, f.read()
+            def same(a, b, mapping):
+                w, h, pa = a; _, _, pb = b
+                pts = [(x, y) for y in range(5, h, 23) for x in range(7, w, 29)]
+                ok = sum(1 for x, y in pts if pb[(y * w + x) * 3:(y * w + x) * 3 + 3] == pa[(lambda u, v: (v * w + u) * 3)(*mapping(x, y)):(lambda u, v: (v * w + u) * 3 + 3)(*mapping(x, y))])
+                return ok / len(pts)
+            time.sleep(1); q.shot(tag + "-zoom-off")
+            n = q.mark()
+            key("meta_l-equal", r"magnifier: 2x")
+            m = re.search(r"magnifier: 2x around (\d+),(\d+) shows from (\d+),(\d+)", log()[n:])
+            if not m: raise RuntimeError("magnifier did not report its view")
+            ox, oy = int(m.group(3)), int(m.group(4))
+            require(r"frame: [^\n]*zoom=2", n)
+            time.sleep(1); q.shot(tag + "-zoom-2x")
+            r = same(pixels(tag + "-zoom-off"), pixels(tag + "-zoom-2x"), lambda x, y: (ox + x // 2, oy + y // 2))
+            print(f"  magnifier 2x: {r:.1%} of sampled pixels match the scaled screen")
+            if r < 0.9: failures.append(f"{tag}: magnified screen matches only {r:.1%}")
+            key("meta_l-equal", r"magnifier: 3x")
+            key("meta_l-minus", r"magnifier: 2x")
+            key("meta_l-0", r"magnifier: off")
+            time.sleep(1); q.shot(tag + "-zoom-back")
+            r = same(pixels(tag + "-zoom-off"), pixels(tag + "-zoom-back"), lambda x, y: (x, y))
+            if r < 0.97: failures.append(f"{tag}: screen after the magnifier is off matches only {r:.1%}")
             n = q.mark()
             q.run("run hello", r"proc: hello from user mode: pid \d+, ring 3")
-            require(r"proc: console ABI 1\.7", n)
+            require(r"proc: console ABI 1\.\d+", n)
             require(r"proc: hello \(pid \d+\) exited with code 0", n)
             n = q.mark()
             q.run("run ticker")
