@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Builds seed corpora for the fuzz targets in fuzz/corpus/<target> from real files: images made by the
+# Linux tools and the dfVFS test images, signed programs and packages, units, media made by ffmpeg, and
+# shell lines from the tests. Run from the repository root after `scripts/build-media.sh`.
+set -euo pipefail
+C=fuzz/corpus; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+mkdir -p $C/fs_image $C/packages $C/media $C/tpm2 $C/elf $C/shell
+sel() { { printf "\\x$(printf %02x "$1")"; cat "$2"; } > "$3"; }
+# File systems (first byte: 0 scan, 1 FAT12, 2 FAT16, 3 FAT32, 4 exFAT, 5 ext, 6 NTFS, 7 ISO, 8 AuraFS, 9 APFS).
+truncate -s 1M $T/f12; mkfs.fat -F 12 $T/f12 >/dev/null; MTOOLS_SKIP_CHECK=1 mmd -i $T/f12 ::/d; echo hi > $T/hi; MTOOLS_SKIP_CHECK=1 mcopy -i $T/f12 $T/hi ::/d/hi.txt
+sel 1 $T/f12 $C/fs_image/fat12
+truncate -s 9M $T/f16; mkfs.fat -F 16 $T/f16 >/dev/null; MTOOLS_SKIP_CHECK=1 mcopy -i $T/f16 $T/hi ::/A_LONG_NAME_file.txt; sel 2 $T/f16 $C/fs_image/fat16
+truncate -s 256K $T/e2; mke2fs -q -t ext2 -b 1024 -N 32 $T/e2; sel 5 $T/e2 $C/fs_image/ext2
+truncate -s 4M $T/gpt; printf 'label: gpt\nstart=2048, size=1024, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7\n' | sfdisk -q $T/gpt
+mkfs.fat -F 12 --offset 2048 $T/gpt 1024 >/dev/null 2>&1; sel 0 $T/gpt $C/fs_image/gpt
+truncate -s 2M $T/mbr; printf 'label: dos\nstart=2048, size=2048, type=83\n' | sfdisk -q $T/mbr; sel 0 $T/mbr $C/fs_image/mbr
+for x in ext4:5 ntfs:6 iso9660:7 apfs:9; do n=${x%:*}; gunzip -c vfs/testdata/$n.raw.gz > $T/$n; sel ${x#*:} $T/$n $C/fs_image/$n; sel 0 $T/$n $C/fs_image/$n-scan; done
+cargo run -q --manifest-path fuzz/Cargo.toml --example aurafs_seed -- $T/aura; sel 8 $T/aura $C/fs_image/aurafs
+# Packages, lists, units, drivers.
+for f in userland/apps/*.manifest; do cp "$f" $C/packages/; done
+for f in target/signed/*.aap; do cp "$f" $C/packages/ 2>/dev/null || true; done
+cp initd/examples/units/*.toml $C/packages/
+for f in target/signed/*.adp; do { basename "$f"; head -c 600 "$f"; } > $C/packages/$(basename "$f").drv; done
+printf 'aurora-revocation 1\ngeneration 3\nimage 0000000000000000000000000000000000000000000000000000000000000000 test\npackage demo 1.2.3\n' > $C/packages/revocation
+head -c 4096 target/signed/hello > $C/packages/hello
+# Programs.
+for p in hello aiotest sigtest memtest; do cp userland/target/x86_64-unknown-none/release/$p $C/elf/$p; done
+# Media.
+F="ffmpeg -loglevel error -y"
+$F -f lavfi -i sine=d=0.2 $T/a.wav && cp $T/a.wav $C/media/wav
+$F -f lavfi -i sine=d=0.2 $T/a.mp3 && { printf '\x04'; cat $T/a.mp3; } > $C/media/mp3
+$F -f lavfi -i testsrc=s=32x24:d=0.1 -frames:v 1 $T/a.jpg && { printf '\x00'; cat $T/a.jpg; } > $C/media/jpeg
+$F -f lavfi -i testsrc=s=16x8 -frames:v 1 $T/a.bmp && { printf '\x00'; cat $T/a.bmp; } > $C/media/bmp
+$F -f lavfi -i testsrc=s=32x24:r=5:d=0.4 -f lavfi -i sine=d=0.4 -c:v mjpeg -c:a pcm_s16le $T/a.avi && { printf '\x00'; cat $T/a.avi; } > $C/media/avi
+$F -f lavfi -i testsrc=s=32x32:r=5:d=0.6 -c:v libx264 -bsf:v h264_mp4toannexb -f h264 $T/a.h264 2>/dev/null && { printf '\x02'; cat $T/a.h264; } > $C/media/h264 || true
+$F -f lavfi -i testsrc=s=32x32:r=5:d=0.6 -c:v libx264 $T/a.mp4 2>/dev/null && { printf '\x00'; cat $T/a.mp4; } > $C/media/mp4 || true
+$F -f lavfi -i testsrc=s=64x64:r=5:d=0.6 -c:v libx265 -x265-params log-level=0 -f hevc $T/a.hevc 2>/dev/null && { printf '\x03'; cat $T/a.hevc; } > $C/media/hevc || true
+$F -f lavfi -i sine=d=0.3 -c:a aac $T/a.m4a 2>/dev/null && { printf '\x00'; cat $T/a.m4a; } > $C/media/m4a || true
+# TPM replies (length-prefixed little-endian, then the reply).
+python3 - "$C/tpm2" <<'PY'
+import struct, sys, os
+ok = bytes.fromhex("80010000000a00000000")
+def rep(r): return struct.pack("<H", len(r)) + r
+open(os.path.join(sys.argv[1], "ok"), "wb").write(rep(ok) * 8)
+PY
+# Shell lines.
+i=0
+while IFS= read -r l; do i=$((i+1)); printf '\x00%s\n' "$l" > $C/shell/$i; printf '\x01%s\n' "$l" > $C/shell/a$i; done <<'LINES'
+look /public
+put /public/a.txt hello there
+read /public/a.txt
+dup /public/a.txt /public/b.txt
+move /public/b.txt /public/c.txt
+nest /public/d
+label /public/d secret
+tag /public/a.txt red
+seek hello
+info /public/a.txt
+sum /public/a.txt
+pack /public/a.txt /public/a.gz
+unpack /public/a.gz /public/a2.txt
+trust revocations
+audit 5
+attest log
+backup list
+volumes
+apps
+pkg list
+calc 2+3*4
+shred /public/c.txt
+grant /public/a.txt bob read
+users
+LINES
+ls $C/* | wc -l

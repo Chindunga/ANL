@@ -74,7 +74,7 @@ fn runlist(b: &[u8]) -> Vec<(u64, Option<u64>)> {
         for k in 0..os { off |= (b[i + k] as i64) << (8 * k); }
         if b[i + os - 1] & 0x80 != 0 && os < 8 { off -= 1i64 << (8 * os); }
         i += os;
-        lcn += off;
+        lcn = lcn.wrapping_add(off);
         out.push((len, Some(lcn as u64)));
     }
     out
@@ -88,13 +88,13 @@ fn parse_attrs(rec: &[u8]) -> Vec<Attr> {
         let ty = le32(rec, o);
         if ty == 0xFFFF_FFFF { break; }
         let len = le32(rec, o + 4) as usize;
-        if len < 16 || o + len > used { break; }
+        if len < 16 || o.saturating_add(len) > used { break; }
         let a = &rec[o..o + len];
         let (nonres, nl, no, flags) = (a[8] != 0, a[9] as usize, le16(a, 10) as usize, le16(a, 12));
-        let name = if nl > 0 && no + nl * 2 <= len { utf16le(&a[no..no + nl * 2]) } else { String::new() };
-        if !nonres {
+        let name = if nl > 0 && no.saturating_add(nl * 2) <= len { utf16le(&a[no..no + nl * 2]) } else { String::new() };
+        if !nonres && len >= 24 {
             let (vl, vo) = (le32(a, 16) as usize, le16(a, 20) as usize);
-            let value = if vo + vl <= len { a[vo..vo + vl].to_vec() } else { Vec::new() };
+            let value = if vo.saturating_add(vl) <= len { a[vo..vo + vl].to_vec() } else { Vec::new() };
             let size = value.len() as u64;
             v.push(Attr { ty, name, flags, value, nonres, start_vcn: 0, runs: Vec::new(), size, init: size });
         } else if len >= 64 {

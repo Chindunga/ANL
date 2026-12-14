@@ -24,8 +24,7 @@ impl FatKind {
     pub fn name(&self) -> &'static str { match self { FatKind::Fat12 => "FAT12", FatKind::Fat16 => "FAT16", FatKind::Fat32 => "FAT32" } }
 }
 
-fn le16(b: &[u8], o: usize) -> u16 { u16::from_le_bytes([b[o], b[o + 1]]) }
-fn le32(b: &[u8], o: usize) -> u32 { u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) }
+use crate::util::{le16, le32};
 
 struct Bpb { bps: u32, spc: u32, reserved: u32, nfats: u32, root_entries: u32, total: u32, fat_sz: u32 }
 

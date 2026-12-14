@@ -124,6 +124,10 @@ Limit: someone who can write `/etc/aura/revocation` with the disk out of the mac
 
 Tested: QEMU `attest` (with swtpm): status and log, a quote verified on the host and refused with the wrong nonce, a list blocking `hello` and sandboxapp 1.0.0, a refused rollback, and after a restart the list in force, measured and still attested.
 
+## Security review
+
+Fuzzing of the parsers and system calls, and the project's own review with what it found and fixed, are in [Security review and fuzzing](SECURITY-REVIEW.md).
+
 ## Release gates
 
 - **Provisioning follow-up:** Add enrolled-account recovery and a

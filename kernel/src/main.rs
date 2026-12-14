@@ -189,7 +189,7 @@ macro_rules! svclog {
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 57] = [
+static PROGRAMS: [(&str, &[u8]); 59] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -224,6 +224,8 @@ static PROGRAMS: [(&str, &[u8]); 57] = [
     ("filterkid", include_bytes!("../../target/signed/filterkid")),
     ("veiltest", include_bytes!("../../target/signed/veiltest")),
     ("veilkid", include_bytes!("../../target/signed/veilkid")),
+    ("sysfuzz", include_bytes!("../../target/signed/sysfuzz")),
+    ("sysfuzzkid", include_bytes!("../../target/signed/sysfuzzkid")),
     ("timetest", include_bytes!("../../target/signed/timetest")),
     ("timekid", include_bytes!("../../target/signed/timekid")),
     ("randtest", include_bytes!("../../target/signed/randtest")),
@@ -1131,6 +1133,8 @@ fn http_public(fs: &mut aurafs::AuraFs<Disk>, raw: &str) -> drivers::stack::Repl
     let rel = String::from_utf8_lossy(&dec).into_owned();
     let full = aurafs::normalize("/public", rel.trim_start_matches('/'));
     if full != "/public" && !full.starts_with("/public/") { return (403, TXT, b"outside /public\n".to_vec()); }
+    // Visitors have public clearance: anything labelled above it is not there for them.
+    if aush::mac::label_on(fs, &full) > 0 { return (404, TXT, b"not found\n".to_vec()); }
     let st = match fs.stat(&anon, &full) { Ok(s) => s, Err(_) => return (404, TXT, b"not found\n".to_vec()) };
     if st.kind == aurafs::NodeKind::Dir {
         let Ok(list) = fs.list(&anon, &full) else { return (403, TXT, b"not readable\n".to_vec()) };
@@ -1138,6 +1142,7 @@ fn http_public(fs: &mut aurafs::AuraFs<Disk>, raw: &str) -> drivers::stack::Repl
         let mut h = format!("<!doctype html><meta charset=utf-8><title>AuroraOS {}</title><h1>Index of {}</h1><ul>", shown, shown);
         let base = if shown.ends_with('/') { String::from(shown) } else { format!("{}/", shown) };
         for e in &list {
+            if aush::mac::label_on(fs, &format!("{}/{}", full, e.name)) > 0 { continue; }
             let d = if e.kind == aurafs::NodeKind::Dir { "/" } else { "" };
             let esc = e.name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
             h.push_str(&format!("<li><a href=\"{}{}{}\">{}{}</a></li>", base, esc.replace(' ', "%20"), d, esc, d));

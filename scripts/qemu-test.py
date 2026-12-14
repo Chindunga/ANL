@@ -776,6 +776,7 @@ def boot9():
     n = q.mark(); q.click(300, 300); wait_for(r"wm: focus Terminal", n)
     q.run("wipe")
     q.run("become admin 0000", r"admin")
+    time.sleep(1.5)  # keys typed while the session changes can be lost (as in the app-permissions test)
     n = q.mark(); q.type("open /media/media/clip.avi")
     wait_for(r"player: open /media/media/clip.avi [^\n]*Motion JPEG 320x240, 25 fps[^\n]*HD Audio", n, 60)
     time.sleep(1.6); q.shot("34-player-video")
@@ -2322,6 +2323,43 @@ def attest_smoke():
     finally:
         q.quit(); sw.terminate()
 
+
+def sysfuzz_smoke():
+    """System-call fuzzing: 160 children making 3000 random system calls each (random numbers, arguments,
+    user, kernel and non-canonical addresses). The kernel must not panic or fault, and must still run
+    programs and answer the shell afterwards."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"sysfuzz workflow did not reach {pat!r}")
+        return m
+    disk = "target/sysfuzz-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    q = Qemu("sysfuzz", DISK=disk)
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        n = q.mark(); q.run("run sysfuzz")
+        m = require(r"sysfuzz: 160 children in [^\n]*", n, 900)
+        print("  " + m.group(0))
+        require(r"sysfuzz: done, the kernel is still up", n, 30)
+        q.run("run hello", r"proc: hello from user mode")
+        q.run("put ~/after.txt still here", r"out: wrote")
+        q.run("read ~/after.txt", r"out: still here")
+        text = log()
+        for bad in ["KERNEL PANIC", "kernel fault", "[fail] exception in kernel", "double fault"]:
+            if bad in text: failures.append(f"kernel reported {bad!r} during system-call fuzzing")
+    finally:
+        q.quit()
+
+
+if os.environ.get("ONLY") == "sysfuzz":
+    sysfuzz_smoke()
+    print("FAILURES:", failures) if failures else print("SYSFUZZ SMOKE PASSED")
+    sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "attest":
     attest_smoke()

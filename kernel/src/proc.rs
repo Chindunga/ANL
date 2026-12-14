@@ -1652,11 +1652,6 @@ pub fn user_fault_code(f: &mut x86_64::structures::idt::InterruptStackFrame, kin
 }
 
 // ---------------------------------------------------------------- ELF loader
-fn rd<T: Copy>(b: &[u8], o: usize) -> Option<T> {
-    if o.checked_add(core::mem::size_of::<T>())? > b.len() { return None; }
-    Some(unsafe { core::ptr::read_unaligned(b.as_ptr().add(o) as *const T) })
-}
-
 fn copy_in(sp: &Space, va: u64, data: &[u8]) -> Result<(), &'static str> {
     let mut i = 0;
     while i < data.len() {
@@ -1670,67 +1665,18 @@ fn copy_in(sp: &Space, va: u64, data: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
+#[path = "../../abi/elf.rs"]
+mod elf;
+
+impl elf::Target for Space {
+    fn map(&mut self, va: u64, writable: bool, exec: bool) -> Result<(), &'static str> { self.map_user(va, writable, exec) }
+    fn write(&mut self, va: u64, data: &[u8]) -> Result<(), &'static str> { copy_in(self, va, data) }
+    fn writable(&self, va: u64, len: u64) -> bool { self.user_buffer(va, len, true) }
+}
+
 /// Loads an ELF64 x86-64 executable (static or static-PIE). Returns the entry point.
-fn load(elf: &[u8], sp: &mut Space, slide: u64) -> Result<u64, &'static str> {
-    if elf.len() < 64 || &elf[0..4] != b"\x7FELF" || elf[4] != 2 || elf[5] != 1 { return Err("not an ELF64 little-endian file"); }
-    let ty: u16 = rd(elf, 16).unwrap();
-    let machine: u16 = rd(elf, 18).unwrap();
-    if machine != 0x3E { return Err("not an x86-64 program"); }
-    let bias = match ty { 3 => LOAD_BIAS + slide, 2 => 0, _ => return Err("not an executable") };
-    let entry: u64 = rd(elf, 24).unwrap();
-    let (phoff, phent, phnum) = (rd::<u64>(elf, 32).unwrap() as usize, rd::<u16>(elf, 54).unwrap() as usize, rd::<u16>(elf, 56).unwrap() as usize);
-    if phent < 56 || !(1..=128).contains(&phnum) || phoff.checked_add(phent * phnum).is_none_or(|end| end > elf.len()) {
-        return Err("bad program header table");
-    }
-    let entry = entry.checked_add(bias).ok_or("entry address overflow")?;
-    let mut executable_entry = false;
-    let mut segs: Vec<(u64, u64, u64)> = Vec::new(); // (vaddr, offset, filesz)
-    let mut dynamic = None;
-    for i in 0..phnum {
-        let o = phoff + i * phent;
-        let pt: u32 = rd(elf, o).ok_or("bad program header")?;
-        let flags: u32 = rd(elf, o + 4).unwrap();
-        let (off, va, fsz, msz) = (rd::<u64>(elf, o + 8).unwrap(), rd::<u64>(elf, o + 16).unwrap(), rd::<u64>(elf, o + 32).unwrap(), rd::<u64>(elf, o + 40).unwrap());
-        if pt == 2 {
-            let end = off.checked_add(fsz).filter(|&end| end <= elf.len() as u64).ok_or("truncated dynamic table")?;
-            if dynamic.replace((off, end)).is_some() { return Err("duplicate dynamic table"); }
-        }
-        if pt != 1 || msz == 0 { continue; }
-        let start = va.checked_add(bias).ok_or("segment address overflow")?;
-        let end = start.checked_add(msz).ok_or("segment address overflow")?;
-        if start < USER_BASE || end > DEV_BASE { return Err("segment outside the program range"); }
-        let file_end = off.checked_add(fsz).filter(|&end| end <= elf.len() as u64 && fsz <= msz).ok_or("truncated segment")?;
-        executable_entry |= flags & 1 != 0 && (start..start + fsz).contains(&entry);
-        let mut p = start & !0xFFF;
-        while p < end { sp.map_user(p, flags & 2 != 0, flags & 1 != 0)?; p += 4096; }
-        copy_in(sp, start, &elf[off as usize..file_end as usize])?;
-        segs.push((va, off, fsz));
-    }
-    if !executable_entry { return Err("entry is not in executable file data"); }
-    // Static PIE: apply R_X86_64_RELATIVE relocations.
-    if let (Some((doff, dend)), true) = (dynamic, bias != 0) {
-        let (mut rela, mut relasz) = (0u64, 0u64);
-        let mut o = doff as usize;
-        while o + 16 <= dend as usize {
-            let (tag, val) = (rd::<i64>(elf, o).unwrap(), rd::<u64>(elf, o + 8).unwrap());
-            match tag { 0 => break, 7 => rela = val, 8 => relasz = val, _ => {} }
-            o += 16;
-        }
-        if rela != 0 {
-            if relasz % 24 != 0 || relasz > 24 * 8192 { return Err("invalid relocation table size"); }
-            let end = rela.checked_add(relasz).ok_or("relocation address overflow")?;
-            let file_off = segs.iter().find(|s| rela >= s.0 && end <= s.0 + s.2).map(|s| s.1 + (rela - s.0)).ok_or("relocations not in file")?;
-            for k in 0..relasz / 24 {
-                let r = file_off as usize + k as usize * 24;
-                let (roff, info, add) = (rd::<u64>(elf, r).ok_or("bad rela")?, rd::<u64>(elf, r + 8).unwrap(), rd::<i64>(elf, r + 16).unwrap());
-                if info & 0xFFFF_FFFF != 8 { return Err("unsupported relocation"); }
-                let dest = bias.checked_add(roff).ok_or("relocation destination overflow")?;
-                if !sp.user_buffer(dest, 8, true) { return Err("relocation target is not writable"); }
-                copy_in(sp, dest, &(bias.wrapping_add(add as u64)).to_le_bytes())?;
-            }
-        }
-    }
-    Ok(entry)
+fn load(image: &[u8], sp: &mut Space, slide: u64) -> Result<u64, &'static str> {
+    elf::load(image, sp, &elf::Layout { pie_bias: LOAD_BIAS + slide, low: USER_BASE, high: DEV_BASE, max_bytes: 256 << 20 })
 }
 
 /// Creates a user process from an ELF image.

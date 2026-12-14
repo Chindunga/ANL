@@ -33,8 +33,7 @@ const fn guid(a: u32, b: u16, c: u16, d: [u8; 8]) -> [u8; 16] {
     [a[0], a[1], a[2], a[3], b[0], b[1], c[0], c[1], d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]
 }
 
-fn le32(b: &[u8], o: usize) -> u32 { u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) }
-fn le64(b: &[u8], o: usize) -> u64 { (le32(b, o) as u64) | ((le32(b, o + 4) as u64) << 32) }
+use crate::util::{le32, le64};
 
 fn mbr_kind(t: u8) -> &'static str {
     match t {
@@ -74,7 +73,8 @@ fn gpt(d: &mut dyn Sectors) -> Vec<Part> {
     let mut h = vec![0u8; SECTOR];
     if d.read_sectors(1, &mut h).is_err() || &h[0..8] != b"EFI PART" { return Vec::new(); }
     let (lba, n, sz) = (le64(&h, 72), le32(&h, 80) as usize, le32(&h, 84) as usize);
-    if sz < 128 || n == 0 || n > 1024 { return Vec::new(); }
+    // The UEFI spec allows entries of 128 * 2^k bytes; anything past 1 KiB is not a real table.
+    if !(128..=1024).contains(&sz) || !sz.is_power_of_two() || n == 0 || n > 1024 { return Vec::new(); }
     let bytes = (n * sz + SECTOR - 1) / SECTOR * SECTOR;
     let mut t = vec![0u8; bytes];
     if d.read_sectors(lba, &mut t).is_err() { return Vec::new(); }
@@ -83,7 +83,7 @@ fn gpt(d: &mut dyn Sectors) -> Vec<Part> {
         let e = &t[i * sz..i * sz + sz];
         if e[0..16].iter().all(|&b| b == 0) { continue; }
         let (first, last) = (le64(e, 32), le64(e, 40));
-        if last < first { continue; }
+        if last < first || last == u64::MAX { continue; }
         let ty: [u8; 16] = e[0..16].try_into().unwrap();
         let kind = match ty { ESP => "EFI System", BASIC => "Basic data", LINUX => "Linux", APFS => "APFS", HFS => "HFS+", MSR => "Microsoft reserved", SWAP => "Linux swap", _ => "unknown" };
         let units: Vec<u16> = (0..36).map(|k| u16::from_le_bytes([e[56 + 2 * k], e[57 + 2 * k]])).take_while(|&u| u != 0).collect();

@@ -14,6 +14,23 @@ pub const CLEARANCE: &str = "/etc/aura/clearance";
 pub const LEVELS: [&str; 4] = ["public", "internal", "confidential", "secret"];
 pub const TOP: u8 = 3;
 
+/// The level of a path on an AuraFS volume read directly (the kernel's HTTP server, which serves
+/// `/public` to anonymous visitors without a session).
+pub fn label_on<D: BlockDevice>(fs: &mut AuraFs<D>, path: &str) -> u8 {
+    let mut best = 0u8;
+    let mut p = String::new();
+    let mut check = |p: &str, fs: &mut AuraFs<D>| {
+        if let Ok(v) = fs.xattr_get(&Cred::KERNEL, p, LABEL) { if let Some(l) = core::str::from_utf8(&v).ok().and_then(level) { best = best.max(l); } }
+    };
+    check("/", fs);
+    for part in path.split('/').filter(|x| !x.is_empty()) {
+        p.push('/');
+        p.push_str(part);
+        check(&p, fs);
+    }
+    best
+}
+
 pub fn level(s: &str) -> Option<u8> { LEVELS.iter().position(|l| *l == s).map(|i| i as u8) }
 pub fn name(l: u8) -> &'static str { LEVELS.get(l as usize).copied().unwrap_or("secret") }
 

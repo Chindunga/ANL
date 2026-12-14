@@ -321,7 +321,12 @@ impl Space {
             #[allow(invalid_reference_casting)]
             let me = unsafe { &mut *(self as *const Space as *mut Space) };
             let mut p = ptr & !0xFFF;
-            while p <= last { let _ = me.fault_in(p, write, false); p += 4096; }
+            // Stop at the first page that cannot be filled: the buffer is refused anyway, and a huge length
+            // must not keep every CPU waiting on this lock while millions of pages are tried.
+            while p <= last {
+                if !matches!(me.fault_in(p, write, false), Fault::Mapped) { break; }
+                p += 4096;
+            }
         }
         let translate = |p| if write { self.translate_w(p) } else { self.translate(p) };
         if translate(ptr).is_none() { return false; }

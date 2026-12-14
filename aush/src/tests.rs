@@ -690,6 +690,9 @@ fn labels_keep_files_from_accounts_without_clearance() {
     assert!(text(&s.exec("label /public/vault confidential")).contains("labelled confidential"));
     assert!(text(&s.exec("label /public/vault/x.txt")).contains("confidential (from a folder above)"));
     assert!(text(&s.exec("label /public/vault loud")).contains("a level is"));
+    // The kernel's HTTP server reads labels straight from the volume.
+    assert_eq!(mac::label_on(&mut s.fs.root, "/public/vault/x.txt"), 2);
+    assert_eq!(mac::label_on(&mut s.fs.root, "/public/plans.txt"), 0);
     assert!(text(&s.exec("become alice 1111")).contains("alice"));
     let t = text(&s.exec("read /public/vault/x.txt"));
     assert!(t.contains("is confidential; your clearance is public") && !t.contains("launch"), "{}", t);

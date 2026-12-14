@@ -139,21 +139,29 @@ impl<S: Sectors> Sectors for Shared<S> {
 /// A partition: sectors `start..start + count` of the disk below.
 #[derive(Clone)]
 pub struct Partition<S: Sectors> { pub disk: S, pub start: u64, pub count: u64 }
+impl<S: Sectors> Partition<S> {
+    /// The disk address of `lba..lba + n` in the partition, if it lies inside it (a partition table on an
+    /// untrusted disk can name any start and size, so every sum is checked).
+    fn at(&self, lba: u64, n: u64) -> Result<u64> {
+        if lba.checked_add(n).is_none_or(|end| end > self.count) { return Err(FsError::Io); }
+        self.start.checked_add(lba).ok_or(FsError::Io)
+    }
+}
 impl<S: Sectors> Sectors for Partition<S> {
     fn sector_count(&self) -> u64 { self.count }
     fn read_sectors(&mut self, lba: u64, b: &mut [u8]) -> Result<()> {
-        if lba + (b.len() / SECTOR) as u64 > self.count { return Err(FsError::Io); }
-        self.disk.read_sectors(self.start + lba, b)
+        let at = self.at(lba, (b.len() / SECTOR) as u64)?;
+        self.disk.read_sectors(at, b)
     }
     fn write_sectors(&mut self, lba: u64, b: &[u8]) -> Result<()> {
-        if lba + (b.len() / SECTOR) as u64 > self.count { return Err(FsError::Io); }
-        self.disk.write_sectors(self.start + lba, b)
+        let at = self.at(lba, (b.len() / SECTOR) as u64)?;
+        self.disk.write_sectors(at, b)
     }
     fn flush(&mut self) -> Result<()> { self.disk.flush() }
     fn restart(&mut self) -> bool { self.disk.restart() }
     fn discard_sectors(&mut self, lba: u64, count: u64) -> Result<()> {
-        if lba + count > self.count { return Err(FsError::Io); }
-        self.disk.discard_sectors(self.start + lba, count)
+        let at = self.at(lba, count)?;
+        self.disk.discard_sectors(at, count)
     }
 }
 

@@ -13,5 +13,5 @@ libm = "0.2"
 nanomp3 = { version = "0.2", default-features = false, features = ["alloc", "layer12"] }
 zune-jpeg = { version = "0.4", default-features = false }
 zune-core = { version = "0.4", default-features = false }
-rust_h264 = { version = "=0.6.1", default-features = false, features = ["dev-internals"] }
+rust_h264 = { path = "vendor/rust_h264", default-features = false, features = ["dev-internals"] }
 aurora-hevc = { path = "vendor/rust_h265" }
