@@ -487,6 +487,59 @@ fn system_folder_is_sealed_even_for_the_admin() {
     assert!(!text(&s.exec("look /System/Applications")).contains("System Integrity"));
 }
 
+fn package_body(name: &str, version: &str, body: &[u8]) -> Vec<u8> {
+    let m = std::format!("name={name}\nversion={version}\nabi=1\npermissions=files.read\n");
+    aurora_crypto::sign::sign_program(&SEED, name, &apppkg::build(&m, body).unwrap())
+}
+
+#[test]
+fn package_updates_use_deltas_and_roll_back() {
+    let mut s = fresh();
+    let body1: Vec<u8> = (0..60_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let mut body2 = body1.clone();
+    body2[30_000..30_016].copy_from_slice(b"version 1.1 code");
+    let v1 = package_body("viewer", "1.0.0", &body1);
+    let v2 = package_body("viewer", "1.1.0", &body2);
+    put(&mut s, "/System/Library/Packages/viewer.aap", &v1);
+    s.exec("become admin 0000");
+    assert!(text(&s.exec("pkg install viewer --system")).contains("installed viewer 1.0.0"));
+    assert!(text(&s.exec("pkg update")).contains("everything is up to date"));
+    assert!(text(&s.exec("pkg rollback viewer")).contains("no earlier version of viewer is kept"));
+    // Only a delta to 1.1.0 is published: a few hundred bytes instead of the whole package.
+    let d = apppkg::delta::make("viewer", (1, 0, 0), (1, 1, 0), &v1, &v2).unwrap();
+    assert!(d.len() < v2.len() / 20, "delta of {} bytes", d.len());
+    put(&mut s, "/Library/Packages/viewer-1.0.0-1.1.0.aad", &d);
+    s.exec("become alice 1111");
+    assert!(text(&s.exec("pkg update")).contains("viewer 1.0.0 can be updated to 1.1.0 by the admin"));
+    s.exec("become admin 0000");
+    let t = text(&s.exec("pkg update"));
+    assert!(t.contains("updated viewer 1.0.0 -> 1.1.0 from a delta"), "{t}");
+    assert_eq!(s.app_manifest("viewer").unwrap().version, (1, 1, 0));
+    assert_eq!(s.fs.read_file(&Cred::KERNEL, "/Applications/viewer.app/Contents/package").unwrap(), v2);
+    assert!(text(&s.exec("pkg update viewer")).contains("up to date"));
+    // Rollback returns to 1.0.0, and again to 1.1.0.
+    let t = text(&s.exec("pkg rollback viewer"));
+    assert!(t.contains("viewer rolled back from 1.1.0 to 1.0.0"), "{t}");
+    assert_eq!(s.app_manifest("viewer").unwrap().version, (1, 0, 0));
+    assert!(text(&s.exec("pkg rollback viewer")).contains("from 1.0.0 to 1.1.0"));
+    // A delta that makes an unsigned package is refused and the full package is used instead.
+    let mut forged = apppkg::build("name=viewer\nversion=1.2.0\nabi=1\npermissions=files.read,network\n", &body2).unwrap();
+    forged.extend_from_slice(b"unsigned");
+    let bad = apppkg::delta::make("viewer", (1, 1, 0), (1, 2, 0), &v2, &forged).unwrap();
+    put(&mut s, "/Library/Packages/viewer-1.1.0-1.2.0.aad", &bad);
+    let v3 = package_body("viewer", "1.2.0", &body2);
+    put(&mut s, "/Library/Packages/viewer.aap", &v3);
+    let t = text(&s.exec("pkg update"));
+    assert!(t.contains("delta refused (package is not signed by the AuroraOS build key); from the full package"), "{t}");
+    assert_eq!(s.app_manifest("viewer").unwrap().version, (1, 2, 0));
+    // A delta made from bytes other than the installed package is refused too (and nothing newer is left).
+    let other = apppkg::delta::make("viewer", (1, 2, 0), (1, 3, 0), &v1, &package_body("viewer", "1.3.0", &body1)).unwrap();
+    put(&mut s, "/Library/Packages/viewer-1.2.0-1.3.0.aad", &other);
+    let t = text(&s.exec("pkg update"));
+    assert!(t.contains("viewer not updated: delta refused (the delta is for another version of this package); no full package of 1.3.0"), "{t}");
+    assert_eq!(s.app_manifest("viewer").unwrap().version, (1, 2, 0));
+}
+
 #[test]
 fn package_manager_resolves_dependencies_and_policy_overrides_users() {
     let mut s = fresh();

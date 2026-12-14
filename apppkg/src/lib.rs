@@ -15,6 +15,8 @@ extern crate alloc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+pub mod delta;
+
 pub const MAGIC: &[u8; 4] = b"AAP1";
 pub const MAX_MANIFEST: usize = 1024;
 pub const MAX_NAME: usize = 15;

@@ -84,6 +84,8 @@ Aura Shell.
 | `pkg list`, `pkg search <text>`, `pkg info <name>` | Browse the catalogs and what is installed. |
 | `pkg install <name> [--system]` | Installs the package and what it requires, dependencies first. |
 | `pkg remove <name>` | Removes it; refuses while another installed package needs it. |
+| `pkg update [<name>]` | Updates installed packages (admin only), from a delta when one fits. |
+| `pkg rollback <name>` | Returns to the version the last update replaced (admin only). |
 | `install <file.aap> [--system]` | Installs one package file. |
 | `uninstall <app>` | Same as `pkg remove`. |
 | `apps` | Installed bundles, what they ask for, what you allowed. |
@@ -91,6 +93,26 @@ Aura Shell.
 Any user installs apps for themselves. `--system` (everyone) and tools need the
 admin. An older version is refused. A newer version keeps only the grants it
 still declares, and new permissions start denied.
+
+## Updates
+
+`pkg update` compares each installed package with the catalogs. For a newer
+version it first looks for a delta, a `.aad` file in a catalog made with
+
+    aurora-delta <old.aap> <new.aap> [out.aad]
+
+A delta names the app, the from and to versions, the SHA-256 of the package it
+applies to and of the package it makes, and a list of copy and insert
+operations. It is used only if the installed package's hash matches, the result
+has the expected length and hash, and the result passes the same signature and
+manifest checks as any package, with the expected name and version. Otherwise
+the update falls back to the full package from the catalog, or reports that it
+has none. Missing requirements are installed first. A small change to a 200 KB
+package gave a 220-byte delta.
+
+The replaced package is kept as `Contents/previous`. `pkg rollback <name>` puts
+it back and keeps the newer one as previous, so running it again returns to the
+update. Rollback skips the downgrade check but not the signature check.
 
 ## Permissions
 
@@ -156,6 +178,8 @@ everyone. Opening an `.aap` file shows the same sheet.
 - System Integrity is enforced by the running system's call layer only.
 - Software is not on the shelf; open it from Find or `open Software`.
 - Screen reader support is not claimed.
+- Updates run when the admin asks; there is no background check or
+  download from a server. System updates (the EFI slots) have no in-OS writer.
 - Not verified on physical hardware.
 
 ## Tests

@@ -1390,6 +1390,8 @@ def app_permissions_smoke():
         finish_app(n)
         q.run("become admin 0000", r"admin"); time.sleep(2)
         focus_term()
+        q.run("pkg update", r"out: [^\n]*(up to date|updated)")
+        q.run("pkg rollback appdemo", r"out: [^\n]*no earlier version of appdemo")
         q.run("pkg remove appdemo", r"out: [^\n]*needed by hello-tool|out: [^\n]*hello-tool")
         q.run("pkg remove hello-tool", r"out: [^\n]*removed hello-tool")
         q.run("pkg remove appdemo", r"out: [^\n]*removed appdemo")
