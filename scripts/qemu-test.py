@@ -2356,6 +2356,55 @@ def sysfuzz_smoke():
         q.quit()
 
 
+def hardening_smoke():
+    """User-program hardening: stack canaries, KCFI, RELRO and the spread of address-space randomisation
+    measured over 16 processes (twice the expected bits are not needed; at least 18 of each region's are)."""
+    import math
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"hardening workflow did not reach {pat!r}")
+        return m
+    disk = "target/hardening-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    q = Qemu("hardening", DISK=disk)
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        n = q.mark(); q.run("run hardentest")
+        require(r"hardentest: done", n, 180)
+        text = log()[n:]
+        for what in ["the stack canary is not the build-time value", "a smashed stack is caught before the function returns",
+                     "an indirect call to a function of the wrong type is stopped", "relocated data is read-only after loading"]:
+            if not re.search("hardentest: " + re.escape(what) + " ok", text): failures.append(f"hardening: {what}")
+        if "stack smashing detected" not in text: failures.append("no stack smashing message")
+        if not re.search(r"cfikid \(pid \d+\) was stopped: control-flow integrity violation", text): failures.append("CFI violation not reported by the kernel")
+        rows = [{k: int(v, 16) for k, v in re.findall(r"(code|data|stack|heap|mmap|clock) (0x[0-9a-f]+)", l)}
+                for l in text.splitlines() if "aslrkid: code" in l]
+        if len(rows) != 16: failures.append(f"expected 16 aslrkid reports, got {len(rows)}")
+        else:
+            want = {"code": 18, "data": 18, "stack": 18, "heap": 18, "mmap": 18, "clock": 18}
+            for k, need in want.items():
+                vals = [r[k] for r in rows]
+                spread = (max(vals) - min(vals)) / 4096
+                bits = math.log2(spread) if spread > 0 else 0
+                print(f"  {k:5} {len(set(vals)):2} distinct of 16, spread {bits:4.1f} bits of pages")
+                if len(set(vals)) < 15 or bits < need: failures.append(f"ASLR {k}: {len(set(vals))} distinct, {bits:.1f} bits")
+            low = [r["stack"] & 0xFFF for r in rows]
+            if len(set(low)) < 8: failures.append(f"stack pointer offset within its page barely varies: {sorted(set(low))}")
+        q.run("run hello", r"proc: hello from user mode")
+    finally:
+        q.quit()
+
+
+if os.environ.get("ONLY") == "hardening":
+    hardening_smoke()
+    print("FAILURES:", failures) if failures else print("HARDENING SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
 if os.environ.get("ONLY") == "sysfuzz":
     sysfuzz_smoke()
     print("FAILURES:", failures) if failures else print("SYSFUZZ SMOKE PASSED")

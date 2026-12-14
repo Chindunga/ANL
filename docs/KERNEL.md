@@ -64,7 +64,7 @@ Limits: no exec of arbitrary files, no fork, no signals, threads cannot grow or 
 | 0x95 | shm_unlink | name | 0 or errno |
 | 0x96 | mem_stat | selector (0 used, 1 budget, 2 mapped, 3 regions, 4 OOM kills, 5 faults, 6 shared pages, 7 heap free) | value |
 
-Protection is read (1) and write (2); executable mappings are always refused. Flags: shared object 1, file 2, private copy-on-write 4, populate 8. Limits: 4096 pages per mapping and process, 24 regions, 64 pages and 16 objects of shared memory (8 per user), 64 pages for a file map, 48 MiB per user. A guard page sits on each side of a mapping and below each stack. Out of memory ends the largest ordinary process with exit code -23. `munmap` and `mprotect` are refused in processes with more than one thread, and a shared region can only be unmapped whole. Randomised per process: image slide (12 bits of pages), stack top (12 bits), mapping base (18 bits).
+Protection is read (1) and write (2); executable mappings are always refused. Flags: shared object 1, file 2, private copy-on-write 4, populate 8. Limits: 4096 pages per mapping and process, 24 regions, 64 pages and 16 objects of shared memory (8 per user), 64 pages for a file map, 48 MiB per user. A guard page sits on each side of a mapping and below each stack. Out of memory ends the largest ordinary process with exit code -23. `munmap` and `mprotect` are refused in processes with more than one thread, and a shared region can only be unmapped whole. Randomised per process: see [User program hardening](#user-program-hardening).
 
 Additions in the same revision: `mmap` flag 16 (`MAP_HUGE`) maps whole 2 MiB pages (length a multiple of 2 MiB, 2 MiB aligned, backed at once; munmap and mprotect must cover the whole region). Call 0x97 `pageout(addr, len)` compresses the caller's idle anonymous pages into an in-memory store limited to 16 MiB and returns how many moved; pages shrinking by less than a quarter stay resident. A touched or system-call-used swapped page is unpacked on demand. `mem_stat` selectors 8 swapped pages of the caller, 9 swap bytes, 10 swap-ins, 11 caller huge pages. Munmap, mprotect and pageout work in multi-threaded processes: the kernel changes the tables, runs a TLB shootdown, then frees the frames and returns (a multi-threaded pageout also moves pages that do not compress).
 
@@ -173,6 +173,33 @@ The firmware loads the kernel at nearly the same address every boot (0x3cb04000 
 The page tables, W^X layout and everything after use the copy. Once the kernel's own page tables are in place, the firmware's copy is filled with 0xCC (it is mapped writable and non-executable). Until then it stays intact, because a failure before leaving boot services returns through it. The boot log names both addresses: `[ ok ] KASLR: kernel image (5784 KiB) moved from 0x3cb04000 to 0x2b689000 at boot; the firmware's copy is wiped`. Without a random generator, a relocation table or room, the kernel stays where it was loaded and says so. The `no-kaslr` feature turns the move off.
 
 Limits: the kernel runs identity mapped, so the randomised physical address is also its virtual address, and any leak of a kernel pointer gives it away. The heap, page tables and stacks are placed by the firmware's allocator, not randomised. QEMU test `ONLY=kaslr` boots twice and requires two different addresses; `arch::pe` host tests cover the relocation parser.
+
+### User program hardening
+
+**Address-space layout randomisation.** Each region of a new process starts a random number of pages into its own window of the 512 GiB user half, so regions never overlap (the windows are checked when the kernel is compiled):
+
+| Region | Window (from the start of the user half) | Random bits |
+|---|---|---|
+| Program image (code and data) | 4 MiB, up to 32 GiB further | 23 (pages) |
+| Grown heap (`mem_grow`) | 64 GiB, up to 16 GiB further | 22 |
+| Mapping area (`mmap`) | 96 GiB, up to 8 GiB further | 21 |
+| Clock page | 240 GiB, up to 64 GiB further | 24 |
+| Stack | 508 GiB, down to 64 GiB lower | 24, plus 8 bits of 16-byte steps for the first stack pointer within its page |
+
+The QEMU `hardening` test starts 16 processes and measures 21 to 24 bits of spread for every region.
+
+**Stack canaries.** User programs are built with `-Zstack-protector=strong`. Every function with a buffer on the stack stores a canary below its return address and checks it before returning. The canary is drawn from `getrandom` before `main` runs. A smashed stack ends the program with exit code -26 (`EXIT_STACK_SMASH`) and the message "stack smashing detected".
+
+**Control-flow integrity (forward edges).** User programs and the `core` and `alloc` libraries are built with `-Zsanitizer=kcfi`. Every indirect call (function pointers, trait objects) first compares a hash of the call's type with the one stored before the target function. On a mismatch the program executes `ud2`; the kernel recognises the check and stops it with exit code -25 (`EXIT_CFI`), reporting "control-flow integrity violation". Code a program generates itself has no hash and is called through `call_generated`, which skips the check.
+
+**RELRO.** After relocation, the ELF loader makes a program's `GNU_RELRO` range (the GOT and relocated pointers) read-only for good, so a write bug cannot redirect calls made through it.
+
+Limits:
+- Return addresses have only the canary: no shadow stack.
+- There is no hardware CFI (Intel CET indirect branch tracking and shadow stacks): QEMU's emulation does not provide it, so it is not enabled or tested.
+- The kernel itself is built without stack canaries and KCFI.
+- The canary is shared by all threads of a process and does not change at `spawn`.
+- KCFI checks types, not exact targets: any function of the right type can still be called.
 
 ### Global commit accounting
 

@@ -189,7 +189,7 @@ macro_rules! svclog {
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 59] = [
+static PROGRAMS: [(&str, &[u8]); 64] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -226,6 +226,11 @@ static PROGRAMS: [(&str, &[u8]); 59] = [
     ("veilkid", include_bytes!("../../target/signed/veilkid")),
     ("sysfuzz", include_bytes!("../../target/signed/sysfuzz")),
     ("sysfuzzkid", include_bytes!("../../target/signed/sysfuzzkid")),
+    ("hardentest", include_bytes!("../../target/signed/hardentest")),
+    ("smashkid", include_bytes!("../../target/signed/smashkid")),
+    ("cfikid", include_bytes!("../../target/signed/cfikid")),
+    ("relrokid", include_bytes!("../../target/signed/relrokid")),
+    ("aslrkid", include_bytes!("../../target/signed/aslrkid")),
     ("timetest", include_bytes!("../../target/signed/timetest")),
     ("timekid", include_bytes!("../../target/signed/timekid")),
     ("randtest", include_bytes!("../../target/signed/randtest")),

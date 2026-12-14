@@ -59,6 +59,17 @@ const KSTACK: usize = 64 * 1024;
 const USTACK_PAGES: u64 = 16;
 const STACK_TOP: u64 = USER_BASE + 0x7F_0000_0000;
 const LOAD_BIAS: u64 = USER_BASE + 0x40_0000;
+/// Random bits (in pages) of each region's start; see `spawn_as`.
+pub const ASLR_IMAGE_BITS: u32 = 23;
+pub const ASLR_HEAP_BITS: u32 = 22;
+pub const ASLR_MMAP_BITS: u32 = 21;
+pub const ASLR_TIME_BITS: u32 = 24;
+pub const ASLR_STACK_BITS: u32 = 24;
+// The windows must stay apart (offsets from USER_BASE).
+const _: () = assert!(0x40_0000 + (1u64 << (ASLR_IMAGE_BITS + 12)) + (256 << 20) <= sysabi::HEAP_OFFSET);
+const _: () = assert!(sysabi::HEAP_OFFSET + (1u64 << (ASLR_HEAP_BITS + 12)) + sysabi::HEAP_MAX_PAGES * 4096 <= 0x18_0000_0000);
+const _: () = assert!(0x18_0000_0000 + (1u64 << (ASLR_MMAP_BITS + 12)) + (16u64 << 30) <= 0x1F_0000_0000);
+const _: () = assert!(0x3C_0000_0000 + (1u64 << (ASLR_TIME_BITS + 12)) < 0x7F_0000_0000 - (1u64 << (ASLR_STACK_BITS + 12)) - (USTACK_PAGES + 1) * 4096);
 const OUT: usize = 8192;
 const REQUEST_MAX: u64 = 8192;
 const REPLY_MAX: u64 = 64 * 1024;
@@ -1625,6 +1636,9 @@ extern "sysv64" fn fault_exit() -> ! {
 /// Called by the fault handlers. If the fault came from ring 3, the task is
 /// marked faulted and the interrupt frame is redirected so that `iretq`
 /// lands in `fault_exit`; returns false for kernel faults (which panic).
+/// Fault kinds besides the CPU's vector numbers (vector 0, divide error, would read as "no fault").
+pub const FAULT_DIVIDE: u64 = 0x100;
+pub const FAULT_CFI: u64 = 0x101;
 pub fn user_fault(f: &mut x86_64::structures::idt::InterruptStackFrame, kind: u64, addr: u64) -> bool { user_fault_code(f, kind, addr, -11) }
 /// Like `user_fault`, with the exit code the process is given.
 pub fn user_fault_code(f: &mut x86_64::structures::idt::InterruptStackFrame, kind: u64, addr: u64, exit: i64) -> bool {
@@ -1634,7 +1648,14 @@ pub fn user_fault_code(f: &mut x86_64::structures::idt::InterruptStackFrame, kin
         let mut s = SCHED.lock();
         let cur = s.cur[cpu];
         let t = s.tasks[cur].as_mut().unwrap();
-        t.fault = (kind, addr, f.instruction_pointer.as_u64());
+        let rip = f.instruction_pointer.as_u64();
+        // A control-flow integrity check (KCFI) that failed: `je +2; ud2` before the indirect call.
+        let cfi = kind == 6 && t.sp().is_some_and(|sp| {
+            let at = |a: u64| sp.translate(a).map(|p| unsafe { *(p as *const u8) });
+            at(rip.wrapping_sub(2)) == Some(0x74) && at(rip.wrapping_sub(1)) == Some(0x02) && at(rip) == Some(0x0F) && at(rip + 1) == Some(0x0B)
+        });
+        let (kind, exit) = if cfi { (FAULT_CFI, sysabi::EXIT_CFI) } else { (kind, exit) };
+        t.fault = (kind, addr, rip);
         t.code = exit;
         t.kstack_top
     };
@@ -1672,6 +1693,7 @@ impl elf::Target for Space {
     fn map(&mut self, va: u64, writable: bool, exec: bool) -> Result<(), &'static str> { self.map_user(va, writable, exec) }
     fn write(&mut self, va: u64, data: &[u8]) -> Result<(), &'static str> { copy_in(self, va, data) }
     fn writable(&self, va: u64, len: u64) -> bool { self.user_buffer(va, len, true) }
+    fn seal(&mut self, va: u64, len: u64) { self.seal_readonly(va, len) }
 }
 
 /// Loads an ELF64 x86-64 executable (static or static-PIE). Returns the entry point.
@@ -2103,15 +2125,21 @@ pub fn answer(pid: u32, f: impl FnOnce(&mut Space) -> (u64, Option<(u64, Vec<u8>
 
 fn spawn_as(name: &str, elf: &[u8], uid: u32, user: &str, held: bool) -> Result<u32, String> {
     let mut sp = Space::new().ok_or_else(|| String::from("address space allocation failed"))?;
-    // Address-space layout randomisation: the program image, the stack and the mmap area each start at a random page offset.
+    // Address-space layout randomisation. Each region moves by a random number of pages inside its own
+    // window of the 512 GiB user half (offsets from USER_BASE), so regions never overlap:
+    //   image  4 MiB + 23 bits of pages (up to 32 GiB), below the heap at 64 GiB
+    //   heap   64 GiB + 22 bits (up to 16 GiB), below the mapping area at 96 GiB
+    //   mmap   96 GiB + 21 bits (up to 8 GiB), leaving at least 20 GiB before its limit at 124 GiB
+    //   clock  240 GiB + 24 bits (up to 64 GiB)
+    //   stack  508 GiB - 24 bits (down to 444 GiB), and the first stack pointer 8 more bits into its page
     let rnd = |bits: u32| aurora_crypto::rng::u64() & ((1u64 << bits) - 1);
-    let entry = load(elf, &mut sp, rnd(12) * 4096).map_err(String::from)?;
-    let stack_top = STACK_TOP - rnd(12) * 4096;
+    let entry = load(elf, &mut sp, rnd(ASLR_IMAGE_BITS) * 4096).map_err(String::from)?;
+    let stack_top = STACK_TOP - rnd(ASLR_STACK_BITS) * 4096;
     for i in 1..=USTACK_PAGES { sp.map_user(stack_top - i * 4096, true, false).map_err(String::from)?; }
     sp.add_guard(stack_top - (USTACK_PAGES + 1) * 4096);
-    sp.mmap_base = paging::MMAP_START + rnd(18) * 4096;
-    // The clock page, read-only, at a random page (up to 256 MiB above TIME_BASE).
-    if let Some(tf) = time_frame() { sp.map_time_page(TIME_BASE + rnd(16) * 4096, tf); }
+    sp.mmap_base = paging::MMAP_START + rnd(ASLR_MMAP_BITS) * 4096;
+    if let Some(tf) = time_frame() { sp.map_time_page(TIME_BASE + rnd(ASLR_TIME_BITS) * 4096, tf); }
+    let stack_skew = rnd(8) * 16;
     let mut stack = Vec::new();
     stack.try_reserve_exact(KSTACK).map_err(|_| String::from("kernel stack allocation failed"))?;
     stack.resize(KSTACK, 0u8);
@@ -2127,11 +2155,11 @@ fn spawn_as(name: &str, elf: &[u8], uid: u32, user: &str, held: bool) -> Result<
         f.rip = entry;
         f.cs = sel.ucode.0 as u64;
         f.rflags = 0x202;
-        f.rsp = stack_top - 8;
+        f.rsp = stack_top - stack_skew - 8;
         f.ss = sel.udata.0 as u64;
     }
     let root = sp.root;
-    let hbase = (aurora_crypto::rng::u64() & 0xFFFF) * 4096;
+    let hbase = (aurora_crypto::rng::u64() & ((1 << ASLR_HEAP_BITS) - 1)) * 4096;
     without_interrupts(|| {
         let mut s = SCHED.lock();
         let slot = s.tasks.iter().position(|t| t.is_none()).ok_or_else(|| format!("process table full ({})", MAX))?;
@@ -2140,7 +2168,7 @@ fn spawn_as(name: &str, elf: &[u8], uid: u32, user: &str, held: bool) -> Result<
         let mut t = blank(pid, uid, name, user);
         if held { t.state = State::Sleeping(u64::MAX); }
         t.rsp = fp; t.cr3 = root; t.kstack_top = top; t.kstack = Some(kstack); t.space = Some(sp);
-        // The anonymous region starts at a random page offset (up to 256 MiB).
+        // The anonymous region starts at a random page offset (see the layout above).
         t.hbase = hbase;
         s.tasks[slot] = Some(t); woke();
         Ok(pid)
@@ -2409,7 +2437,7 @@ pub fn collect() -> Vec<(u32, u32, String)> {
             let pages = t.space.as_ref().map_or(0, |sp| sp.pages());
             format!("\u{3}{} (pid {}) was ended: the system ran out of memory and this process held the most ({} pages); nothing else was affected", name, t.pid, pages)
         } else if t.fault.0 != 0 {
-            let what = match t.fault.0 { 14 => "page fault", 13 => "general protection fault", 6 => "invalid opcode", 0 => "divide error", _ => "fault" };
+            let what = match t.fault.0 { 14 => "page fault", 13 => "general protection fault", 6 => "invalid opcode", FAULT_DIVIDE => "divide error", FAULT_CFI => "control-flow integrity violation (an indirect call to a function of the wrong type)", _ => "fault" };
             format!("\u{3}{} (pid {}) was stopped: {} at {:#x} touching {:#x}{}; nothing else was affected", name, t.pid, what, t.fault.2, t.fault.1, if t.guard { " (a guard page: stack or mapping overflow)" } else { "" })
         } else if t.code == -9 {
             format!("\u{2}{} (pid {}) ended by request after {} ms", name, t.pid, ms)

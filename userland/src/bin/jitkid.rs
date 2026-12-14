@@ -12,8 +12,7 @@ fn main() -> i32 {
     unsafe { core::ptr::copy_nonoverlapping([0xB8u8, 42, 0, 0, 0, 0xC3].as_ptr(), page, 6); }
     match buf.get(4..4 + n).and_then(|m| m.first()) {
         Some(b'x') => {
-            let f: extern "C" fn() -> i32 = unsafe { core::mem::transmute(page) };
-            f();
+                        unsafe { call_generated(page) };
             say("jitkid: ran code on a writable page BAD\n");
         }
         Some(b'w') => {

@@ -17,14 +17,13 @@ fn main() -> i32 {
     unsafe { core::ptr::copy_nonoverlapping([0xB8u8, 42, 0, 0, 0, 0xC3].as_ptr(), page, 6); }
     ok("write and execute together refused", mprotect_prot(page, 4096, sysabi::PROT_READ | sysabi::PROT_WRITE | sysabi::PROT_EXEC) == Err(Errno::Inval));
     ok("made executable", mprotect_prot(page, 4096, RX).is_ok());
-    let f: extern "C" fn() -> i32 = unsafe { core::mem::transmute(page) };
-    let r = f();
+        let r = unsafe { call_generated(page) };
     Line::new().s("jittest: generated code returned ").i(r as i64).say();
     // A JIT flips the page back to writable to change the code, then to executable again.
     ok("made writable again", mprotect(page, 4096, true).is_ok());
     unsafe { core::ptr::write_volatile(page.add(1), 7); }
     ok("executable again", mprotect_prot(page, 4096, RX).is_ok());
-    Line::new().s("jittest: changed code returned ").i(f() as i64).say();
+    Line::new().s("jittest: changed code returned ").i(unsafe { call_generated(page) } as i64).say();
     match shm_open("jitshm", 1, sysabi::SHM_CREATE) {
         Ok(id) => {
             if let Ok(p) = mmap_shm(id, 1, true, false) { ok("shared memory cannot be executable", mprotect_prot(p, 4096, RX) == Err(Errno::Inval)); }

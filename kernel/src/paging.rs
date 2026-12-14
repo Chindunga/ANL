@@ -487,6 +487,20 @@ impl Space {
     }
     /// Changes read/write protection of mmap pages. Shared copy-on-write pages stay read-only until written.
     pub fn mprotect(&mut self, addr: u64, len: u64, write: bool) -> Result<(), Errno> { self.protect(addr, len, write, false) }
+    /// Makes mapped program pages in `addr..addr + len` read-only for good (RELRO: the GOT and other data the
+    /// loader relocated). Pages outside the mapping area only; nothing can make them writable again.
+    pub fn seal_readonly(&mut self, addr: u64, len: u64) {
+        let mut p = addr & !0xFFF;
+        let end = addr.saturating_add(len);
+        while p < end {
+            if !(MMAP_START..MMAP_LIMIT).contains(&p) {
+                if let Ok(Some(slot)) = self.leaf_slot(p, false) {
+                    if *slot & P != 0 { *slot &= !RW; x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(p)); }
+                }
+            }
+            p += 4096;
+        }
+    }
     /// Like `mprotect`, and `exec` makes private anonymous pages executable (and read-only: W^X).
     pub fn protect(&mut self, addr: u64, len: u64, write: bool, exec: bool) -> Result<(), Errno> {
         if addr & 0xFFF != 0 || len == 0 || len > (1 << 38) || (write && exec) { return Err(Errno::Inval); }

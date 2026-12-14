@@ -381,6 +381,11 @@ pub const NICE_MIN: i64 = -20;
 pub const NICE_MAX: i64 = 19;
 /// Exit code of a process stopped for using its CPU limit.
 pub const EXIT_CPU_LIMIT: i64 = -24;
+/// Exit code of a process stopped by a failed control-flow integrity check (an indirect call whose target
+/// has the wrong type).
+pub const EXIT_CFI: i64 = -25;
+/// Exit code of a program that found its stack canary overwritten (written by the program's runtime).
+pub const EXIT_STACK_SMASH: i64 = -26;
 /// Waits that never time out.
 pub const WAIT_FOREVER: u64 = u64::MAX;
 /// `msg_recv` timeout meaning wait without limit.

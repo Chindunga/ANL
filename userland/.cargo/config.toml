@@ -4,4 +4,12 @@ target = "x86_64-unknown-none"
 [target.x86_64-unknown-none]
 # Static PIE: the kernel's ELF loader applies R_X86_64_RELATIVE relocations
 # and places the image in the user half (PML4 slot 128, 0x4000_0000_0000).
-rustflags = ["-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--no-dynamic-linker"]
+# Hardening: stack canaries in every function with a stack buffer, and KCFI type checks on every indirect
+# call (a failed check stops the program; the kernel reports a control-flow integrity violation).
+rustflags = ["-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--no-dynamic-linker",
+             "-Zstack-protector=strong", "-Zsanitizer=kcfi"]
+
+[unstable]
+# core and alloc are rebuilt with the same flags, so calls into them carry KCFI type ids too.
+build-std = ["core", "alloc"]
+build-std-features = ["compiler-builtins-mem"]

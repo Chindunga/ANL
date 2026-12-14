@@ -51,6 +51,15 @@
 - Labels and audit: new calls `label`, `clearance` and `audit`. Files and folders take sensitivity levels (public to secret) as the admin-only attribute `system.label`, and accounts take clearances. Nothing above an account's clearance can be read, listed or found, and a copy or move cannot lower a level. The audit log in `/var/log/audit.log` records security events and refusals in a forward-secure HMAC chain that the admin checks with `audit verify`. See [Labels and clearances](docs/SECURITY-BASELINE.md#labels-and-clearances) and [Audit log](docs/SECURITY-BASELINE.md#audit-log). New QEMU `audit` test; host tests pass. Emulation only.
 - Measured boot, attestation and revocation: a TPM 2.0 driver (TIS) and the new `aurora-tpm2` crate. The kernel measures itself, built-in programs, drivers and the revocation list into PCR 9 and every program started into PCR 10. `attest <nonce>` returns a quote that `scripts/attest-verify.py` checks on the host with `tpm2_checkquote` and an event-log replay. Signed revocation lists (`aurora-revoke`, `trust revoke`, `trust revocations`) block program images and package versions at every start and at install; generations only move forward. See [Measured boot and attestation](docs/SECURITY-BASELINE.md#measured-boot-and-attestation). New QEMU `attest` test with swtpm; `sandbox`, `audit` and `app-permissions` still pass. Host tests pass. Emulation only.
 - Fuzzing and a security review: libFuzzer targets in `fuzz/` (file systems and partition tables, media, packages, units, TPM replies, the ELF loader, shell lines) and a system-call fuzzer, `sysfuzz`, with a QEMU `sysfuzz` test. Fixed:
+- User program hardening:
+  - Wider address-space randomisation: 21 to 24 bits per region instead of 12 to 18, and the first stack pointer moves within its page.
+  - Stack canaries (`-Zstack-protector=strong`, random per process, exit code -26).
+  - KCFI on every indirect call in user programs, with core and alloc rebuilt with it (`build-std`). The kernel reports a failed check as a control-flow integrity violation (exit code -25).
+  - The loader makes `GNU_RELRO` data read-only.
+  - New `call_generated` for JIT code.
+  - New programs `hardentest`, `smashkid`, `cfikid`, `relrokid` and `aslrkid`, and a QEMU `hardening` test.
+  - A user divide error is now reported as one (it was recorded as no fault).
+  `process`, `memory`, `services`, `sandbox`, `prism`, `app-permissions` and `sysfuzz` still pass. See [User program hardening](docs/KERNEL.md#user-program-hardening). Emulation only.
   - Crafted disks and files that could stop the kernel: a GPT entry size that asked for terabytes, an NTFS out-of-bounds read, partition sector overflow, and JPEG layouts that tripped an assertion in zune-jpeg.
   - A per-picture memory leak in the H.264 decoder (now vendored with a fix).
   - A buffer check that could hold every CPU on a huge length.

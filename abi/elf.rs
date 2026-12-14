@@ -9,6 +9,8 @@ pub trait Target {
     fn write(&mut self, va: u64, data: &[u8]) -> Result<(), &'static str>;
     /// Whether `va..va + len` is mapped and writable.
     fn writable(&self, va: u64, len: u64) -> bool;
+    /// Makes the whole pages in `va..va + len` read-only (RELRO, after relocation).
+    fn seal(&mut self, va: u64, len: u64);
 }
 
 pub struct Layout {
@@ -46,6 +48,7 @@ pub fn load(elf: &[u8], t: &mut dyn Target, l: &Layout) -> Result<u64, &'static 
     let mut segs: [(u64, u64, u64); 128] = [(0, 0, 0); 128]; // (vaddr, offset, filesz)
     let mut nsegs = 0;
     let mut dynamic = None;
+    let mut relro = None;
     for i in 0..phnum {
         let o = phoff + i * phent;
         let pt: u32 = rd(elf, o).ok_or("bad program header")?;
@@ -56,6 +59,7 @@ pub fn load(elf: &[u8], t: &mut dyn Target, l: &Layout) -> Result<u64, &'static 
             let end = off.checked_add(fsz).filter(|&end| end <= elf.len() as u64).ok_or("truncated dynamic table")?;
             if dynamic.replace((off, end)).is_some() { return Err("duplicate dynamic table"); }
         }
+        if pt == 0x6474_E552 { relro = Some((va, msz)); }
         if pt != 1 || msz == 0 { continue; }
         let start = va.checked_add(bias).ok_or("segment address overflow")?;
         let end = start.checked_add(msz).ok_or("segment address overflow")?;
@@ -92,6 +96,16 @@ pub fn load(elf: &[u8], t: &mut dyn Target, l: &Layout) -> Result<u64, &'static 
                 t.write(dest, &(bias.wrapping_add(add as u64)).to_le_bytes())?;
             }
         }
+    }
+    // RELRO: data the loader relocated (the GOT among it) becomes read-only, so a write bug cannot redirect
+    // the calls that go through it. As on other systems, the pages from the start of the range up to the
+    // page holding its end; the linker places writable data after that page.
+    if let Some((va, len)) = relro {
+        let start = va.checked_add(bias).ok_or("RELRO address overflow")?;
+        let end = start.checked_add(len).ok_or("RELRO address overflow")?;
+        if start < l.low || end > l.high { return Err("RELRO outside the program range"); }
+        let (s, e) = (start & !0xFFF, end & !0xFFF);
+        if e > s { t.seal(s, e - s); }
     }
     Ok(entry)
 }

@@ -59,7 +59,7 @@ extern "x86-interrupt" fn gp_fault(mut f: InterruptStackFrame, e: u64) {
     panic!("general protection fault at {:#x} code {:#x}", f.instruction_pointer.as_u64(), e);
 }
 extern "x86-interrupt" fn divide_error(mut f: InterruptStackFrame) {
-    if crate::proc::user_fault(&mut f, 0, 0) { return; }
+    if crate::proc::user_fault(&mut f, crate::proc::FAULT_DIVIDE, 0) { return; }
     panic!("divide error at {:#x}", f.instruction_pointer.as_u64());
 }
 extern "x86-interrupt" fn invalid_opcode(mut f: InterruptStackFrame) {

@@ -412,10 +412,41 @@ impl Line {
 macro_rules! entry {
     ($main:path) => {
         #[no_mangle]
-        pub extern "C" fn _start() -> ! { let code: i32 = $main(); $crate::exit(code) }
+        pub extern "C" fn _start() -> ! { $crate::harden(); let code: i32 = $main(); $crate::exit(code) }
         #[panic_handler]
         fn panic(_: &core::panic::PanicInfo) -> ! { $crate::say("panic in user program\n"); $crate::exit(101) }
     };
+}
+
+/// The stack canary: functions with buffers on the stack (`-Zstack-protector=strong`) store it below their
+/// return address and check it before returning. `harden` replaces the build-time value with a random one
+/// before `main` runs; only `_start`, which never returns, is on the stack at that point.
+#[no_mangle]
+pub static mut __stack_chk_guard: u64 = 0x2f8a_61c4_d39e_b705;
+
+/// Called by a function whose canary was overwritten: the stack was smashed, so nothing on it is trusted.
+#[no_mangle]
+pub extern "C" fn __stack_chk_fail() -> ! {
+    syscall(sysabi::SYS_SAY, b"stack smashing detected: the program was stopped\n".as_ptr() as u64, 50);
+    syscall(sysabi::SYS_END, sysabi::EXIT_STACK_SMASH as u64, 0);
+    loop {}
+}
+
+/// Calls generated code (a JIT's output) at `code`, which takes nothing and returns an `i32` in `eax`.
+/// Programs are built with KCFI, which checks a type id stored just before every function it calls
+/// indirectly; generated code has none, so it is called here without that check.
+pub unsafe fn call_generated(code: *const u8) -> i32 {
+    let r: u64;
+    core::arch::asm!("call {f}", f = in(reg) code, out("rax") r, clobber_abi("C"));
+    r as i32
+}
+
+/// Run first by `entry!`: a random stack canary for this process.
+#[inline(never)]
+pub fn harden() {
+    // Written straight into the static (no stack buffer, so this function has no canary of its own).
+    let g = unsafe { core::ptr::addr_of_mut!(__stack_chk_guard) };
+    syscall(sysabi::SYS_GETRANDOM, g as u64, 8);
 }
 
 /// Gives a program a heap of `$size` bytes (in its own .bss) for `alloc`.
