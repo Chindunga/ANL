@@ -86,7 +86,7 @@ Legend: [x] present, [~] partial, [ ] missing.
 - [ ] SDK, libc or equivalent, dynamic linking, third-party signing workflow
 - [ ] Graphical app API beyond kernel-drawn apps
 - [ ] Compatibility layer for foreign binaries
-- [ ] Documentation generation from the syscall table, conformance test suite
+- [~] Documentation generation from the syscall table, conformance test suite: [System calls](SYSCALLS.md) is generated from `abi/syscall.rs` by `tools/abidoc` (numbers, arguments, who may call, filter group, the doc comment on each call, error codes, filter groups); its tests fail when the reference is out of date or the table and the `SYS_` constants disagree. The `abiconf` program checks a running kernel against the table it was built with: every call known with the same version and filter group, every other number refused, and a set of documented errors. Open: the arguments and errors of most calls are prose, not machine-checked; no conformance cases for blocking, file, memory-mapping or channel semantics beyond the existing QEMU tests. Tested in QEMU (`sysfuzz` suite)
 
 ## Implemented in ABI 1.2 (unreleased) from this list
 Blocking receive with timeout, kill, shrink, getrandom (ABI 1.2). See [Kernel reference](KERNEL.md).

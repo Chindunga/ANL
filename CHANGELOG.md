@@ -79,6 +79,7 @@
 - Crash reports: a program stopped by a fault leaves a report in `/var/log/crash/` (newest 16 kept) with the faulting instruction as a program offset for `addr2line`, the address touched, stack pointer, the top of the stack and likely return addresses. Checked in the QEMU `process` test. Emulation only.
 - Timed jobs in initd: a oneshot unit with `[timer]` (`first_s`, `every_s`) runs after a delay and then periodically, never twice at once; `services start` runs a waiting job now, `services stop` ends its schedule. Test images add the `tick` unit; the QEMU `services` test checks its period. Host tests in `initd`. Emulation only.
 - `mediad` is built for an SSE2 variant of the user target (`userland/x86_64-aurora-user-sse.json`) and paces AAC decoding; a page fault that finds the frame pool empty takes frames from the heap if its lock is free. A killed process waiting on the kernel task is no longer revived when the kernel completes its request. In QEMU the `player` test passes (AAC clips 43 to 46 ms presentation delay, limit 50).
+- System-call reference generated from the table: `docs/SYSCALLS.md` by `tools/abidoc` (`cargo test -p aurora-abidoc` fails when it is stale or the table and constants disagree; it found the `abi` call still saying 1.7). New `abiconf` program: the running kernel against the table (versions, filter groups, unknown numbers, documented errors), run in the QEMU `sysfuzz` suite.
 
 ## 0.11.0 "Prism" (tagged release, 2026-12-01)
 

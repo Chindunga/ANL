@@ -520,7 +520,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_READ, name: "read", args: "buf, cap", class: Class::Console, who: Who::Any, about: "read one console line" },
     Sys { nr: SYS_CALL, name: "call", args: "req, len, reply, cap", class: Class::Service, who: Who::Any, about: "ask the system service (files, users, packages)" },
     Sys { nr: SYS_CPU, name: "cpu", args: "", class: Class::Process, who: Who::Any, about: "CPU the caller is running on" },
-    Sys { nr: SYS_CONSOLE_ABI, name: "abi", args: "", class: Class::Process, who: Who::Any, about: "kernel ABI version (1.7 now), major in the high 32 bits" },
+    Sys { nr: SYS_CONSOLE_ABI, name: "abi", args: "", class: Class::Process, who: Who::Any, about: "kernel ABI version, major in the high 32 bits (see ABI_MINOR)" },
     Sys { nr: SYS_GETID, name: "getid", args: "which", class: Class::Process, who: Who::Any, about: "0 pid, 1 uid, 2 declared permission bits, 3 parent, 4 thread group, 5 process group, 6 session, 7 CPU ticks, 8 nice plus 20, 9 system-call filter, 10 clock page address" },
     Sys { nr: SYS_CLOCK, name: "clock", args: "which", class: Class::Time, who: Who::Any, about: "0 monotonic ms, 1 Unix seconds" },
     Sys { nr: SYS_MEM_GROW, name: "mem_grow", args: "pages", class: Class::Memory, who: Who::Any, about: "map zeroed anonymous pages; returns their address" },

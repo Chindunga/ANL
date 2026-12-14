@@ -2381,6 +2381,14 @@ def sysfuzz_smoke():
         q.home()
         signin(q)
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        # Conformance first: the kernel against the system-call table (docs/SYSCALLS.md).
+        n = q.mark(); q.run("run abiconf")
+        m = wait_for(r"abiconf: ABI 1\.\d+, \d+ calls, \d+ other numbers; \d+ checks passed, (\d+) failed", n, 60)
+        if not m: failures.append("abiconf did not finish")
+        else:
+            print("  " + m.group(0))
+            for f in re.findall(r"abiconf: FAIL [^\n]*", log()[n:]): failures.append(f)
+            if not re.search(r"abiconf: the kernel conforms to the system-call table", log()[n:]): failures.append("abiconf: no conformance line")
         n = q.mark(); q.run("run sysfuzz")
         m = require(r"sysfuzz: 160 children in [^\n]*", n, 900)
         print("  " + m.group(0))

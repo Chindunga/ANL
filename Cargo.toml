@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
 exclude = ["userland", "media/vendor/rust_h265", "media/vendor/rusty_aac"]
-members = ["crypto", "tpm2", "apppkg", "udsp", "aurafs", "vfs", "media", "aush", "gfx", "kernel", "drvpack", "tools/preview", "tools/aurafs-tool", "tools/sign", "tools/usb4-linux", "boot-selector", "initd"]
+members = ["crypto", "tpm2", "apppkg", "udsp", "aurafs", "vfs", "media", "aush", "gfx", "kernel", "drvpack", "tools/preview", "tools/aurafs-tool", "tools/sign", "tools/usb4-linux", "tools/abidoc", "boot-selector", "initd"]
 # Host-buildable crates; the kernel is built separately for x86_64-unknown-uefi.
-default-members = ["crypto", "tpm2", "apppkg", "udsp", "aurafs", "vfs", "media", "aush", "gfx", "drvpack", "tools/preview", "tools/aurafs-tool", "tools/sign", "tools/usb4-linux", "initd"]
+default-members = ["crypto", "tpm2", "apppkg", "udsp", "aurafs", "vfs", "media", "aush", "gfx", "drvpack", "tools/preview", "tools/aurafs-tool", "tools/sign", "tools/usb4-linux", "tools/abidoc", "initd"]
 
 [profile.release]
 panic = "abort"

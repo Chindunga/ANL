@@ -767,3 +767,14 @@ numbers run in order and the newest 16 reports are kept) and logs
 
 General registers are not in the report (the fault path keeps only what the CPU pushes), and there are no core
 dumps or debugger. With `TEST_SERIAL` the report is also written to the serial port as `crash| ` lines.
+
+## System-call reference and conformance
+
+[System calls](SYSCALLS.md) is generated from `abi/syscall.rs` (`cargo run -p aurora-abidoc > docs/SYSCALLS.md`);
+`cargo test -p aurora-abidoc` fails when it is out of date, when a `SYS_` constant is missing from the table or
+the other way round, or when names, descriptions or driver markings are inconsistent. The `abiconf` program checks
+a running kernel against the table it was built with: `abi_query` must report every call with the same version and
+filter group, every other number below 0x100 must be refused (`abi_query` answers `NoSys`, the call itself the
+historic `u64::MAX`), and documented errors must come back (`getrandom` of 0 bytes and into an unmapped page,
+`kill` of a missing process and with an unknown signal, `msg_send` of 0 and too many bytes, `handle_close` of an
+unused handle, `setuid` with an unknown mode and to an id the caller does not hold, a driver call from a process without a device).
