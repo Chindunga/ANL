@@ -94,6 +94,35 @@ Any user installs apps for themselves. `--system` (everyone) and tools need the
 admin. An older version is refused. A newer version keeps only the grants it
 still declares, and new permissions start denied.
 
+## Third-party developers
+
+Packages signed by the AuroraOS build key are trusted as before. A developer
+can also sign their own packages, with a key the build key has certified:
+
+    aurora-dev keygen ~/acme-key                     # the developer: developer.key and developer.pub
+    aurora-dev certify target/keys acme developer.pub files.read,network acme.cert Acme Software
+                                                     # whoever holds the build key
+    aurora-dev sign ~/acme-key acme.cert app.manifest app.elf [out.aap] [--root signing.pub]
+                                                     # the developer, for each release
+
+The certificate is a short text signed by the build key: the developer id, a
+display name, the developer's public key and the most permissions their
+packages may declare. It travels inside each package, after the developer's
+signature (`package || certificate || length || "AURADEV1"`). Both the kernel,
+at every launch, and the package manager check that
+
+- the certificate is signed by the build key and the package by the key it names;
+- the package is named `<id>-...`, so a developer cannot ship a package that
+  takes the name of a system package or another developer's;
+- it declares no permission beyond the certificate, and declares a sandbox;
+- the developer is not on the revocation list (`developer <id>` entries, made
+  with `aurora-revoke ... developer:<id>`); a revoked developer's packages no
+  longer install or start.
+
+An installed app is only replaced, updated or rolled back by a package from
+the same signer. `pkg info` shows who signed a package, and the kernel log
+names the signer of every app it starts.
+
 ## Updates
 
 `pkg update` compares each installed package with the catalogs. For a newer
@@ -170,8 +199,9 @@ everyone. Opening an `.aap` file shows the same sheet.
 
 ## What this does not do
 
-- Only the AuroraOS build key signs packages. There is no third-party
-  developer enrollment, store or revocation list.
+- Developers are certified by hand with `aurora-dev certify`: there is no
+  enrollment service, store or review, and certificates do not expire (they
+  end only through the revocation list). One build key is the only root.
 - Gating covers the shell call interface. A package without `sandbox` keeps
   every system-call group; one with it is filtered by group and path, not by
   each call's other arguments. Network access has no sandbox of its own yet.

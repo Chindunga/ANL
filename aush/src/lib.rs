@@ -1344,8 +1344,9 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     Ok(pid) => out.push(format!("{}started {} as pid {} ({} bytes, user mode, private address space)", style::OK, prog, pid, image.len())),
                     Err(e) => {
                         if e.contains("refused") {
-                            r.effects.push(Effect::Notify(String::from("Untrusted program blocked"),
-                                format!("{} is not signed by the AuroraOS build key", prog), true));
+                            // Say why: unsigned, altered, or revoked (a program, a package version or its developer).
+                            let why = if e.contains("revoked") { "is revoked" } else if e.contains("invalid") { "was altered after signing" } else { "is not signed by the AuroraOS build key" };
+                            r.effects.push(Effect::Notify(String::from("Untrusted program blocked"), format!("{} {}", prog, why), true));
                         }
                         r.lines.push(err(name, e));
                     }

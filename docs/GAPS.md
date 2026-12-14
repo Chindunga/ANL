@@ -83,7 +83,7 @@ Legend: [x] present, [~] partial, [ ] missing.
 - [ ] Fast user switching and per-user sessions running at once
 
 ## 9. Developer platform
-- [ ] SDK, libc or equivalent, dynamic linking, third-party signing workflow
+- [~] SDK, libc or equivalent, dynamic linking, third-party signing workflow: third-party developers sign their own packages with a key the build key certifies (`aurora-dev keygen`, `certify`, `sign`). The certificate limits a developer to packages named `<id>-...`, to the permissions it lists and to sandboxed packages; the kernel checks it at every launch, updates stay with one signer, and the revocation list can revoke a developer (see [App packages](APP-PACKAGES.md#third-party-developers)). Open: no enrollment service or store, certificates do not expire, no SDK or libc beyond the Rust `userland` crate, no dynamic linking. Host tests and QEMU
 - [ ] Graphical app API beyond kernel-drawn apps
 - [ ] Compatibility layer for foreign binaries
 - [~] Documentation generation from the syscall table, conformance test suite: [System calls](SYSCALLS.md) is generated from `abi/syscall.rs` by `tools/abidoc` (numbers, arguments, who may call, filter group, the doc comment on each call, error codes, filter groups); its tests fail when the reference is out of date or the table and the `SYS_` constants disagree. The `abiconf` program checks a running kernel against the table it was built with: every call known with the same version and filter group, every other number refused, and a set of documented errors. Open: the arguments and errors of most calls are prose, not machine-checked; no conformance cases for blocking, file, memory-mapping or channel semantics beyond the existing QEMU tests. Tested in QEMU (`sysfuzz` suite)

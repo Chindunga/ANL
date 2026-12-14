@@ -2299,7 +2299,19 @@ def attest_smoke():
     subprocess.run(["sfdisk", "-q", nvme], input='label: gpt\nstart=2048, size=124928, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name="Aurora Data"\n', text=True, check=True)
     subprocess.run(["mkfs.fat", "-F", "32", "-s", "1", "-n", "AURORA-DATA", "--offset", "2048", nvme, "62464"], capture_output=True, check=True)
     revoke = ["cargo", "run", "-q", "--release", "-p", "aurora-sign", "--bin", "aurora-revoke", "--", "target/keys"]
-    subprocess.run(revoke + ["target/revoke2.list", "2", "image:target/signed/hello", "package:sandboxapp:1.0.0"], check=True)
+    subprocess.run(revoke + ["target/revoke2.list", "2", "image:target/signed/hello", "package:sandboxapp:1.0.0", "developer:acme"], check=True)
+    # A third-party package: a fresh developer key, certified by the build key for acme-... packages.
+    dev = ["cargo", "run", "-q", "--release", "-p", "aurora-sign", "--bin", "aurora-dev", "--"]
+    shutil.rmtree("target/devkey", ignore_errors=True)
+    subprocess.run(dev + ["keygen", "target/devkey"], check=True)
+    subprocess.run(dev + ["certify", "target/keys", "acme", "target/devkey/developer.pub", "files.read", "target/devkey/acme.cert", "Acme", "Software"], check=True)
+    open("target/devkey/acme-hello.manifest", "w").write("name=acme-hello\nversion=1.0.0\nabi=1\nkind=tool\npermissions=files.read\nsandbox=app\n")
+    subprocess.run(dev + ["sign", "target/devkey", "target/devkey/acme.cert", "target/devkey/acme-hello.manifest",
+                          "userland/target/x86_64-unknown-none/release/hello", "target/devkey/acme-hello.aap", "--root", "target/keys/signing.pub"], check=True)
+    r = fat_host("mmd", "-i", nvme + "@@1M", "::/Packages")
+    if r.returncode: raise RuntimeError("mmd: " + r.stderr)
+    r = fat_host("mcopy", "-i", nvme + "@@1M", "target/devkey/acme-hello.aap", "::/Packages/acme-hello.aap")
+    if r.returncode: raise RuntimeError("mcopy: " + r.stderr)
     subprocess.run(revoke + ["target/revoke1.list", "1", "image:target/signed/blocktest"], check=True)
     for f in ("revoke2.list", "revoke1.list"):
         r = fat_host("mcopy", "-i", nvme + "@@1M", "target/" + f, "::/" + f)
@@ -2330,7 +2342,12 @@ def attest_smoke():
         if r.returncode == 0: failures.append("attestation verified with the wrong nonce")
         q.run("trust revoke /media/aurora-data/revoke2.list", r"out: [^\n]*only the admin installs")
         q.run("become admin 0000", r"signed in as admin")
-        q.run("trust revoke /media/aurora-data/revoke2.list", r"out: [^\n]*generation 2 installed: 1 image\(s\), 1 package rule")
+        q.run("pkg info acme-hello", r"out: [^\n]*signed by:  Acme Software \(developer acme")
+        q.run("pkg install acme-hello", r"out: [^\n]*installed[^\n]*acme-hello")
+        n = q.mark(); q.run("run acme-hello", r"proc: spawned app acme-hello [^\n]*sandbox app signed by developer acme")
+        require(r"proc: hello from user mode", n, 30)
+        q.run("trust revoke /media/aurora-data/revoke2.list", r"out: [^\n]*generation 2 installed: 1 image\(s\), 1 package rule\(s\), 1 developer")
+        q.run("run acme-hello", r"out: [^\n]*developer acme is revoked")
         q.run("trust revocations", r"out: [^\n]*package  sandboxapp up to 1\.0\.0")
         q.run("trust revoke /media/aurora-data/revoke1.list", r"out: [^\n]*generation 1; generation 2 is installed")
         q.run("run hello", r"out: [^\n]*this program is revoked")

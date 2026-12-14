@@ -68,6 +68,17 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         (m.name == app).then_some(Bundle { path, scope, m })
     }
 
+    /// Who signed the catalog package `app`, or the installed one: "AuroraOS" or a certified developer.
+    fn signed_by(&mut self, app: &str) -> Option<String> {
+        let key = self.host.signing_key()?;
+        let file = match self.find_bundle(app) {
+            Some(b) => { let c = if b.scope == Scope::User { self.cred() } else { Cred::KERNEL }; self.fs.read_file(&c, &format!("{}/Contents/package", b.path)).ok()? }
+            None => { let e = self.catalog().into_iter().find(|e| e.m.name == app)?; let c = self.cred(); self.fs.read_file(&c, &e.file).ok()? }
+        };
+        let p = apppkg::open(&key, &file).ok()?;
+        Some(match &p.developer { Some(d) => format!("{} (developer {}, certified by the AuroraOS build key)", d.display(), d.id), None => String::from("AuroraOS build key") })
+    }
+
     /// The bundle `run <app>` would start: your own, then the system's, then tools.
     pub fn find_bundle(&mut self, app: &str) -> Option<Bundle> {
         if app.is_empty() || app.contains('/') { return None; }
@@ -173,8 +184,9 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     /// replaced (another version) is kept in the new bundle as `Contents/previous`, for `pkg rollback`.
     fn install_package_opts(&mut self, file: &[u8], system: bool, source: &str, rollback: bool) -> Result<(Manifest, Scope), String> {
         let key = self.host.signing_key().ok_or("no signing key on this host")?;
-        let m = apppkg::open(&key, file).map_err(|e| e.to_string())?.manifest;
-        if let Some(why) = self.package_revoked(file, &m.name, m.version) { return Err(why); }
+        let pkg = apppkg::open(&key, file).map_err(|e| e.to_string())?;
+        if let Some(why) = self.package_revoked(file, &pkg) { return Err(why); }
+        let (m, signer) = (pkg.manifest.clone(), pkg.signer());
         let scope = if m.kind == Kind::Tool { Scope::Tool } else if system { Scope::System } else { Scope::User };
         if scope != Scope::User && !self.me.admin {
             return Err(String::from(if scope == Scope::Tool { "only the admin can install command-line tools" } else { "only the admin can install for everyone" }));
@@ -183,6 +195,13 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         if scope == Scope::User { self.ensure_user_dirs(); }
         let old = self.read_bundle(&c, &dir, &m.name, scope).map(|b| b.m);
         if !rollback { apppkg::upgrade_ok(old.as_ref(), &m).map_err(|e| e.to_string())?; }
+        // An installed app is only replaced by a package from the same signer.
+        if old.is_some() {
+            let bytes = self.fs.read_file(&c, &format!("{}/{}/Contents/package", dir, apppkg::bundle_name(&m.name))).unwrap_or_default();
+            if let Ok(was) = apppkg::open(&key, &bytes) {
+                if was.signer() != signer { return Err(format!("{} is installed from {}; this package is signed by {}", m.name, was.signer(), signer)); }
+            }
+        }
         let _ = self.mkdirs(&Cred::KERNEL, &dir);
         let bundle = format!("{}/{}", dir, apppkg::bundle_name(&m.name));
         // What to keep for a rollback: the replaced package if it is another version, else what it kept.
@@ -484,6 +503,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                         r.lines.push(format!("  asks for:   {}", Perms(p.perms).list()));
                         r.lines.push(format!("  needs:      {}", if p.requires.is_empty() { String::from("nothing") } else { p.requires.join(", ") }));
                         r.lines.push(format!("  from:       {}", p.source));
+                        if let Some(by) = self.signed_by(n) { r.lines.push(format!("  signed by:  {}", by)); }
                         r.lines.push(format!("  installed:  {}", p.installed.map_or(String::from("no"), |(v, s)| format!("{} {}", v, if s { "for everyone" } else { "for you" }))));
                     }
                     None => r.lines.push(err(name, "no such package")),

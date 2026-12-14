@@ -16,6 +16,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 pub mod delta;
+pub mod developer;
 
 pub const MAGIC: &[u8; 4] = b"AAP1";
 pub const MAX_MANIFEST: usize = 1024;
@@ -89,7 +90,7 @@ impl Perms {
         let v: Vec<&str> = Self::NAMES.iter().filter(|n| self.contains(n.1)).map(|n| n.0).collect();
         if v.is_empty() { String::from("none") } else { v.join(",") }
     }
-    fn parse_list(s: &str) -> Option<Perms> {
+    pub fn parse_list(s: &str) -> Option<Perms> {
         let mut p = Perms::NONE;
         for w in s.split(',').map(str::trim).filter(|w| !w.is_empty() && *w != "none") {
             p = p.or(Perms::NAMES.iter().find(|n| n.0 == w).map(|n| n.1)?);
@@ -189,6 +190,8 @@ pub struct Revocation {
     pub generation: u64,
     pub images: Vec<([u8; 32], String)>,
     pub packages: Vec<(String, (u16, u16, u16))>,
+    /// Developer ids whose certificates no longer count.
+    pub developers: Vec<String>,
 }
 
 impl Revocation {
@@ -212,6 +215,10 @@ impl Revocation {
                     if !valid_name(n) { return Err("bad package name"); }
                     r.packages.push((n.to_string(), parse_version(v).ok_or("bad package version")?));
                 }
+                ["developer", d] => {
+                    if !developer::valid_id(d) { return Err("bad developer id"); }
+                    r.developers.push(d.to_string());
+                }
                 _ => return Err("unknown revocation entry"),
             }
         }
@@ -223,9 +230,18 @@ impl Revocation {
     pub fn image(&self, digest: &[u8; 32]) -> Option<&str> { self.images.iter().find(|(d, _)| d == digest).map(|(_, n)| n.as_str()) }
     /// Whether this package version is revoked (every version up to and including a listed one).
     pub fn package(&self, name: &str, version: (u16, u16, u16)) -> bool { self.packages.iter().any(|(n, v)| n == name && version <= *v) }
+    /// Whether this developer's certificate is revoked.
+    pub fn developer(&self, id: &str) -> bool { self.developers.iter().any(|d| d == id) }
+    /// Why `pkg` may not be installed or run, if it may not: the version is listed or its developer is.
+    pub fn refuses(&self, pkg: &Package) -> Option<String> {
+        if let Some(c) = &pkg.developer { if self.developer(&c.id) { return Some(alloc::format!("developer {} is revoked", c.id)); } }
+        let (m, v) = (&pkg.manifest, pkg.manifest.version);
+        if self.package(&m.name, v) { return Some(alloc::format!("{} {}.{}.{} is revoked; a later version is needed", m.name, v.0, v.1, v.2)); }
+        None
+    }
 }
 
-fn unhex32(h: &str) -> Option<[u8; 32]> {
+pub(crate) fn unhex32(h: &str) -> Option<[u8; 32]> {
     if h.len() != 64 { return None; }
     let mut out = [0u8; 32];
     for i in 0..32 { out[i] = u8::from_str_radix(h.get(i * 2..i * 2 + 2)?, 16).ok()?; }
@@ -353,7 +369,18 @@ pub fn build(manifest: &str, elf: &[u8]) -> Result<Vec<u8>, &'static str> {
     Ok(v)
 }
 
-pub struct Package<'a> { pub manifest: Manifest, pub elf: &'a [u8] }
+#[derive(Debug)]
+pub struct Package<'a> {
+    pub manifest: Manifest,
+    pub elf: &'a [u8],
+    /// The certified developer who signed it; `None` for the AuroraOS build key.
+    pub developer: Option<developer::Cert>,
+}
+
+impl Package<'_> {
+    /// Who signed it, for display and for keeping updates with one signer.
+    pub fn signer(&self) -> String { self.developer.as_ref().map_or_else(|| String::from("AuroraOS"), |c| alloc::format!("developer {}", c.id)) }
+}
 
 pub fn is_package(file: &[u8]) -> bool { file.starts_with(MAGIC) }
 
@@ -367,15 +394,28 @@ fn split(file: &[u8]) -> Result<(Manifest, usize), &'static str> {
 /// Reads the manifest without checking the signature (for display only).
 pub fn peek(file: &[u8]) -> Result<Manifest, &'static str> { split(file).map(|x| x.0) }
 
-/// Verifies the signature under the manifest's name and returns the contents.
-pub fn open<'a>(public: &[u8; 32], file: &'a [u8]) -> Result<Package<'a>, &'static str> {
+/// Verifies the signature under the manifest's name and returns the contents. `root` is the AuroraOS build
+/// key: it signs packages itself or certifies the developer who signed one (see [`developer`]).
+pub fn open<'a>(root: &[u8; 32], file: &'a [u8]) -> Result<Package<'a>, &'static str> {
     use aurora_crypto::sign::{verify_program, Check};
-    let (manifest, at) = split(file)?;
-    match verify_program(public, &manifest.name, file) {
-        (Check::Valid, body) => Ok(Package { elf: body.get(at..).ok_or("truncated package")?, manifest }),
-        (Check::Invalid, _) => Err("package signature invalid (altered or renamed)"),
-        (Check::Unsigned, _) => Err("package is not signed by the AuroraOS build key"),
+    let (inner, cert) = match developer::split(file) {
+        None => (file, None),
+        Some(parts) => { let (inner, signed) = parts?; (inner, Some(developer::open_cert(root, signed)?)) }
+    };
+    let (manifest, at) = split(inner)?;
+    let key = cert.as_ref().map_or(root, |c| &c.key);
+    let elf = match verify_program(key, &manifest.name, inner) {
+        (Check::Valid, body) => body.get(at..).ok_or("truncated package")?,
+        (Check::Invalid, _) => return Err("package signature invalid (altered or renamed)"),
+        (Check::Unsigned, _) => return Err("package is not signed by the AuroraOS build key or a certified developer"),
+    };
+    if let Some(c) = &cert {
+        let own = manifest.name.strip_prefix(c.id.as_str()).is_some_and(|r| r.len() > 1 && r.starts_with('-'));
+        if !own { return Err("a developer may only sign packages named after their id (id-...)"); }
+        if !c.perms.contains(manifest.perms) { return Err("package declares permissions its developer certificate does not allow"); }
+        if manifest.sandbox == Sandbox::None { return Err("a developer package must declare a sandbox"); }
     }
+    Ok(Package { manifest, elf, developer: cert })
 }
 
 /// An upgrade must be strictly newer; the same version may be reinstalled only when equal bytes are not required.

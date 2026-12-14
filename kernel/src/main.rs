@@ -105,10 +105,9 @@ fn start_image_as(name: &str, image: &[u8], uid: u32, user: &str, held: bool) ->
             serial::write_line(&format!("[deny] exec {}: {}", name, e));
             format!("{}: {}; refused", name, e)
         })?;
-        let v = pkg.manifest.version;
-        if REVOKED.lock().as_ref().is_some_and(|r| r.package(&pkg.manifest.name, v)) {
-            serial::write_line(&format!("[deny] exec {}: {} {}.{}.{} revoked", name, pkg.manifest.name, v.0, v.1, v.2));
-            return Err(format!("{}: {} {} is revoked; install a later version", name, pkg.manifest.name, pkg.manifest.version_text()));
+        if let Some(why) = REVOKED.lock().as_ref().and_then(|r| r.refuses(&pkg)) {
+            serial::write_line(&format!("[deny] exec {}: {}", name, why));
+            return Err(format!("{}: {}; refused", name, why));
         }
         let sb = pkg.manifest.sandbox;
         // A sandboxed app is held until its limits are in place, so its first instruction already runs inside them.
@@ -126,7 +125,7 @@ fn start_image_as(name: &str, image: &[u8], uid: u32, user: &str, held: bool) ->
             proc::sandbox(pid, allow, sb.veil(&home, &pkg.manifest.name, pkg.manifest.perms));
             if !held { proc::release(pid); }
         }
-        serial::write_line(&format!("proc: spawned app {} {} pid {} uid {} declares {} sandbox {}", pkg.manifest.name, pkg.manifest.version_text(), pid, uid, pkg.manifest.perms.list(), sb.name()));
+        serial::write_line(&format!("proc: spawned app {} {} pid {} uid {} declares {} sandbox {} signed by {}", pkg.manifest.name, pkg.manifest.version_text(), pid, uid, pkg.manifest.perms.list(), sb.name(), pkg.signer()));
         return Ok(pid);
     }
     if name == "initd" {

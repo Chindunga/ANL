@@ -3,7 +3,8 @@
 //!   aurora-revoke <key-dir> <out-file> <generation> <entry>...
 //!
 //! Entries: `image:<signed file>` (revokes that exact signed program, driver or package),
-//! `sha256:<hex>` (the same, by digest), `package:<name>:<version>` (that app and every earlier version).
+//! `sha256:<hex>` (the same, by digest), `package:<name>:<version>` (that app and every earlier version), `developer:<id>` (every package that
+//! developer signed, and their certificate).
 //! Each list replaces the one before it on a machine, so it must carry every entry still wanted, and its
 //! generation must be higher. Install it with `trust revoke <file>` (admin).
 use aurora_crypto::{hex, sha256, sign};
@@ -13,7 +14,7 @@ fn die(m: impl std::fmt::Display) -> ! { eprintln!("aurora-revoke: {}", m); exit
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    if a.len() < 5 { eprintln!("usage: aurora-revoke <key-dir> <out-file> <generation> <image:FILE | sha256:HEX | package:NAME:VERSION>..."); exit(2); }
+    if a.len() < 5 { eprintln!("usage: aurora-revoke <key-dir> <out-file> <generation> <image:FILE | sha256:HEX | package:NAME:VERSION | developer:ID>..."); exit(2); }
     let kp = Path::new(&a[1]).join("signing.key");
     let mut f = fs::File::open(&kp).unwrap_or_else(|e| die(format!("{}: {}", kp.display(), e)));
     let meta = f.metadata().unwrap_or_else(|e| die(e));
@@ -34,6 +35,8 @@ fn main() {
         } else if let Some(p) = e.strip_prefix("package:") {
             let (n, v) = p.split_once(':').unwrap_or_else(|| die("package:<name>:<version>"));
             body.push_str(&format!("package {} {}\n", n, v));
+        } else if let Some(d) = e.strip_prefix("developer:") {
+            body.push_str(&format!("developer {}\n", d));
         } else { die(format!("unknown entry {}", e)); }
     }
     apppkg::Revocation::parse(body.as_bytes()).unwrap_or_else(|e| die(e));

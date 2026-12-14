@@ -23,11 +23,10 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     }
 
     /// Why a package (its whole signed file) may not be installed, if it is revoked.
-    pub fn package_revoked(&self, file: &[u8], name: &str, version: (u16, u16, u16)) -> Option<String> {
+    pub fn package_revoked(&self, file: &[u8], pkg: &apppkg::Package) -> Option<String> {
         let r = self.revocation.as_ref()?;
         if let Some(note) = r.image(&aurora_crypto::sha256(&[file])) { return Some(format!("this package file is revoked ({})", if note.is_empty() { "no reason given" } else { note })); }
-        if r.package(name, version) { return Some(format!("{} {}.{}.{} is revoked; a later version is needed", name, version.0, version.1, version.2)); }
-        None
+        r.refuses(pkg)
     }
 
     /// `trust revoke <file>` (admin) and `trust revocations`.
@@ -37,9 +36,10 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             ["revocations"] => match &self.revocation {
                 None => out.push(String::from("no revocation list installed")),
                 Some(r) => {
-                    out.push(format!("{}Revocation list generation {}: {} image(s), {} package rule(s)", style::HEAD, r.generation, r.images.len(), r.packages.len()));
+                    out.push(format!("{}Revocation list generation {}: {} image(s), {} package rule(s), {} developer(s)", style::HEAD, r.generation, r.images.len(), r.packages.len(), r.developers.len()));
                     for (d, n) in &r.images { out.push(format!("  image    {}  {}", &aurora_crypto::hex(d)[..16], n)); }
                     for (p, v) in &r.packages { out.push(format!("  package  {} up to {}.{}.{}", p, v.0, v.1, v.2)); }
+                    for d in &r.developers { out.push(format!("  developer {}", d)); }
                 }
             },
             ["revoke", file] => {
@@ -55,7 +55,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 if let Err(e) = w { out.push(err(name, e.as_str())); return; }
                 let _ = self.fs.root.sync();
                 self.host.revocation_changed(&signed);
-                let msg = format!("revocation list generation {} installed: {} image(s), {} package rule(s)", r.generation, r.images.len(), r.packages.len());
+                let msg = format!("revocation list generation {} installed: {} image(s), {} package rule(s), {} developer(s)", r.generation, r.images.len(), r.packages.len(), r.developers.len());
                 self.revocation = Some(r);
                 self.audit(None, &msg);
                 out.push(format!("{}{}; revoked programs no longer start", style::OK, msg));

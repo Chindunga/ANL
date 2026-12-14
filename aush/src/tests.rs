@@ -530,7 +530,7 @@ fn package_updates_use_deltas_and_roll_back() {
     let v3 = package_body("viewer", "1.2.0", &body2);
     put(&mut s, "/Library/Packages/viewer.aap", &v3);
     let t = text(&s.exec("pkg update"));
-    assert!(t.contains("delta refused (package is not signed by the AuroraOS build key); from the full package"), "{t}");
+    assert!(t.contains("delta refused (package is not signed by the AuroraOS build key or a certified developer); from the full package"), "{t}");
     assert_eq!(s.app_manifest("viewer").unwrap().version, (1, 2, 0));
     // A delta made from bytes other than the installed package is refused too (and nothing newer is left).
     let other = apppkg::delta::make("viewer", (1, 2, 0), (1, 3, 0), &v1, &package_body("viewer", "1.3.0", &body1)).unwrap();
@@ -841,4 +841,37 @@ fn elevation_checks_the_admin_pin_without_signing_in() {
     for _ in 0..4 { let _ = s.confirm_admin("9999"); }
     let e = s.confirm_admin("0000").unwrap_err();
     assert!(e.contains("try again"), "{}", e);
+}
+
+#[test]
+fn certified_developer_packages_install_and_stay_with_their_signer() {
+    use apppkg::developer::{certify, sign_package, Cert};
+    let dev: [u8; 32] = [42; 32];
+    let cert = certify(&SEED, &Cert { id: "acme".into(), name: "Acme Software".into(), key: aurora_crypto::sign::public_of(&dev), perms: apppkg::Perms::parse_list("files.read").unwrap() });
+    let dev_pkg = |v: &str| {
+        let m = std::format!("name=acme-notes\nversion={v}\nabi=1\npermissions=files.read\nsandbox=app\n");
+        sign_package(&dev, &cert, "acme-notes", &apppkg::build(&m, b"\x7fELFbody").unwrap())
+    };
+    let mut s = fresh();
+    put(&mut s, "/System/Library/Packages/acme-notes.aap", &dev_pkg("1.0.0"));
+    s.exec("become alice 1111");
+    assert!(text(&s.exec("pkg info acme-notes")).contains("signed by:  Acme Software (developer acme"));
+    let t = text(&s.exec("pkg install acme-notes"));
+    assert!(t.contains("installed acme-notes 1.0.0"), "{t}");
+    // A build-key package of the same name is another signer, and does not replace it.
+    let m = "name=acme-notes\nversion=2.0.0\nabi=1\npermissions=files.read\nsandbox=app\n";
+    let ours = aurora_crypto::sign::sign_program(&SEED, "acme-notes", &apppkg::build(m, b"\x7fELFbody").unwrap());
+    put(&mut s, "/tmp/other.aap", &ours);
+    let t = text(&s.exec("install /tmp/other.aap"));
+    assert!(t.contains("installed from developer acme; this package is signed by AuroraOS"), "{t}");
+    put(&mut s, "/tmp/next.aap", &dev_pkg("1.1.0"));
+    assert!(text(&s.exec("install /tmp/next.aap")).contains("acme-notes 1.1.0"));
+    // A revoked developer can no longer install.
+    s.exec("become admin 0000");
+    let list = aurora_crypto::sign::sign_program(&SEED, apppkg::REVOCATION_NAME, b"aurora-revocation 1\ngeneration 1\ndeveloper acme\n");
+    put(&mut s, "/tmp/revocation", &list);
+    assert!(text(&s.exec("trust revoke /tmp/revocation")).contains("1 developer(s)"));
+    assert!(text(&s.exec("trust revocations")).contains("developer acme"));
+    put(&mut s, "/tmp/again.aap", &dev_pkg("1.2.0"));
+    assert!(text(&s.exec("install /tmp/again.aap")).contains("developer acme is revoked"));
 }
