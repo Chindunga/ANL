@@ -466,3 +466,38 @@ Tested in QEMU:
   - `disk trim` on a disk opened with `discard=unmap`: the host image shrank from 2132 to 1108 KiB;
   - a damaged FAT32 volume found by `check` and fixed by `check repair`, after which `fsck.fat` finds nothing.
 - `hotswap`: an NVMe drive on a `pcie-root-port` was put in, used, ejected with `device_del` and put in again, twice. The files written before each eject were on the image, and `fsck.fat` was clean.
+
+### Backups
+
+`backup` keeps encrypted snapshots of the system disk on another disk, in the manner of Time Machine.
+
+| Command | What it does |
+|---|---|
+| `backup` | shows the destination, the schedule, the last result and whether the key is open |
+| `backup to <disk> <passphrase>` | (admin) starts backups to that disk and runs the first one |
+| `backup now` | (admin) runs one now |
+| `backup every <minutes>` | (admin) 5 to 10080; the default is 60 |
+| `backup list` | lists snapshots, numbered from the oldest |
+| `backup show [<n>] [folder]` | lists a folder as it was in a snapshot |
+| `backup restore <path> [<n>] [to <new path>]` | restores a file or folder, by default next to it as `<path> (restored <time>)` |
+| `backup verify` | (admin) opens every snapshot and checks every object |
+| `backup off` | (admin) stops; the store on the disk is left as it is |
+
+**The store** (`vfs/src/backup.rs`) is a folder `/Aurora Backups/<label>-<serial>` on any writable disk Aurora mounts (FAT, exFAT, ext, AuraFS).
+- `key` holds a random master key, sealed with a key from the passphrase (Argon2id). The passphrase alone opens the store on another machine.
+- Each file's contents are an object under `objects/xx/<id>`, sealed with AES-GCM. The id is a keyed SHA-256 of the contents, so equal files are stored once and the names show nothing.
+- Each snapshot is one sealed manifest under `snapshots/`: path, owner, sphere, size, time and object id of every file and folder.
+- A run reads only files whose size, time, owner or sphere changed, plus files changed within two minutes of the last snapshot (file times move once a minute). Objects are written before the manifest, so a run cut short leaves no snapshot.
+- Thinning after each run keeps every snapshot of the last day, one a day for a month, then one a week; objects no snapshot names are removed.
+- `/tmp`, `/var/swap`, `/var/cache`, `/bin`, `/System` and `/lost+found` are skipped.
+
+**The key at boot.** The settings live in `/etc/aura/backup` with the master key sealed to the admin's escrow public key. The key opens when the admin signs in. After that the main loop runs a backup whenever one is due and the disk is connected, and logs a line such as `[ ok ] backup: … 2 new, 26 unchanged`.
+
+**Who sees what.** Users list and restore only their own files and public ones; the admin, anything. Restores keep owner and sphere. A file of an account that is locked cannot be read: its last backed-up version stays in the new snapshot, and a new file of a locked account waits until that account signs in.
+
+Limits:
+- Whole files only: a changed file is stored again in full.
+- No graphical app yet; the shell commands above are the interface.
+- If the backup disk fills, the run fails and says so; old snapshots are not removed early to make room.
+
+Tested: `aush` and `vfs` host tests, and QEMU `backup`. In QEMU, a file was changed between two runs: 2 new objects and 26 unchanged. An older version was restored to a new path. `verify` found every object intact, and the raw disk image held no plaintext. After a restart the key stayed closed until `become admin`, which reopened it without the passphrase, and a restore from the second snapshot gave the newer version.

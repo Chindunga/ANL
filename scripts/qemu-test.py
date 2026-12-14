@@ -2062,6 +2062,71 @@ def hotswap_smoke():
     if fsck.returncode != 0: failures.append("fsck.fat finds problems on the ejected drive: " + fsck.stdout[-300:])
 
 
+def backup_smoke():
+    """Encrypted, incremental backups to another disk: set up, a second run, browse, restore, verify; after a
+    restart the store key stays closed until the admin signs in, then reopens without the passphrase."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"backup workflow did not reach {pat!r}")
+        return m
+    disk = "target/backup-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    dest = "target/backup-nvme.img"
+    shutil.copy("target/nvme-fat.img", dest)
+    q = Qemu("backup", DISK=disk, NVME=dest)
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("backup", r"out: backups are off")
+        q.run("backup to aurora-data correct-horse-battery", r"out: [^\n]*only the admin")
+        q.run("become admin 0000", r"signed in as admin")
+        q.run("put /public/plan.txt version one", r"out: wrote")
+        q.run("backup to aurora-data correct-horse-battery", r"out: [^\n]*new backups on /media/aurora-data")
+        require(r"out: [^\n]*backup \d{4}-\d\d-\d\d \d\d:\d\d: \d+ files \(\d+ new")
+        q.run("put /public/plan.txt version two", r"out: wrote")
+        n = q.mark(); q.run("backup now", r"out: [^\n]*backup [^\n]*files \((\d+) new, (\d+) unchanged\)")
+        m = re.search(r"files \((\d+) new, (\d+) unchanged\)", log()[n:])
+        print(f"  second backup: {m.group(1)} new object(s), {m.group(2)} unchanged")
+        if int(m.group(2)) == 0: failures.append("the second backup was not incremental")
+        q.run("backup list", r"out:\s+2\s+\d{4}-")
+        q.run("backup show 1 /public", r"out:\s+plan.txt")
+        q.run("backup restore /public/plan.txt 1 to /public/old-plan.txt", r"out: [^\n]*1 file\(s\) from snapshot 1")
+        q.run("read /public/old-plan.txt", r"out: version one")
+        q.run("read /public/plan.txt", r"out: version two")
+        q.run("backup verify", r"out: [^\n]*every snapshot and object opens and matches")
+        q.run("backup", r"out:\s+key\s+open")
+        q.run("sync")
+        time.sleep(1)
+    finally:
+        q.quit()
+    raw = open(dest, "rb").read()
+    if b"version one" in raw or b"version two" in raw: failures.append("the backup disk holds plaintext")
+    q = Qemu("backup2", DISK=disk, NVME=dest)
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("backup", r"out:\s+key\s+closed until the admin signs in")
+        q.run("backup list", r"out: [^\n]*key is closed")
+        n = q.mark(); q.run("become admin 0000", r"signed in as admin")
+        require(r"out: [^\n]*backup key opened", n, 10)
+        q.run("backup list", r"out:\s+2\s+\d{4}-")
+        q.run("backup restore /public/plan.txt 2 to /public/again.txt", r"out: [^\n]*restored to /public/again.txt")
+        q.run("read /public/again.txt", r"out: version two")
+    finally:
+        q.quit()
+
+
+if os.environ.get("ONLY") == "backup":
+    backup_smoke()
+    print("FAILURES:", failures) if failures else print("BACKUP SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
 if os.environ.get("ONLY") == "hotswap":
     hotswap_smoke()
     print("FAILURES:", failures) if failures else print("HOT SWAP SMOKE PASSED")

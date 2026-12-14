@@ -9,6 +9,7 @@
 extern crate alloc;
 
 pub mod apps;
+pub mod backup;
 pub mod calls;
 pub mod data;
 pub mod seed;
@@ -90,6 +91,8 @@ pub struct Session<D: BlockDevice, H: Host> {
     /// The Terminal runs text commands only. Graphical calls (open, theme, away,
     /// shut) belong to the desktop; diagnostic builds turn this off to script it.
     pub strict_surface: bool,
+    /// The backup service (`backup`).
+    pub backup: backup::State,
 }
 
 /// Daily sleep/wake schedule (`sleep=HH:MM`, `wake=HH:MM`).
@@ -199,8 +202,10 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         }
         for a in &accounts { if a.vault.is_some() { fs.require_encryption(a.uid); } }
         let me = Account { uid: 65534, name: "guest".into(), admin: false, pin: String::new(), home: "/public".into(), vault: None };
-        Self { fs: Vfs::new(fs), host, accounts, cwd: me.home.clone(), me, index: Index::new(), index_dirty: true,
-            fails: 0, hold_until: 0, enrollment, fixtures: false, strict_surface: true }
+        let mut s = Self { fs: Vfs::new(fs), host, accounts, cwd: me.home.clone(), me, index: Index::new(), index_dirty: true,
+            fails: 0, hold_until: 0, enrollment, fixtures: false, strict_surface: true, backup: backup::State::default() };
+        s.backup_load();
+        s
     }
 
     fn check_hold(&self) -> Result<(), String> {
@@ -489,6 +494,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 if let Some(k) = o.escrowed_key(&xs) { self.fs.unlock(o.uid, k); moved += self.fs.encrypt_owned(o.uid).unwrap_or(0); n += 1; }
             }
             notes.push(format!("admin escrow: unlocked {} other account(s)", n));
+            if let Some(b) = self.backup_unseal(&xs) { notes.push(b); }
         }
         if moved > 0 { notes.push(format!("encrypted {} file(s) that were still stored as plaintext", moved)); }
         Ok(notes)
@@ -909,6 +915,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 out.push(format!("  unlocked  {} of {} account key(s) in memory", st.unlocked, st.owners));
                 out.push(format!("{}  names, sizes and folder structure are not encrypted", style::DIM));
             }
+            BACKUP => self.backup_call(&c, a, &mut r.lines),
             SHRED => {
                 if !self.need(a, 1, name, r) { return; }
                 let p = self.abs(a[0]);

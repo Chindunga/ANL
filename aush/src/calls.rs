@@ -69,6 +69,7 @@ pub const ALLOW: u8 = 0x84;
 pub const TAG: u8 = 0x85;
 pub const QUOTA: u8 = 0x86;
 pub const SHRED: u8 = 0x87;
+pub const BACKUP: u8 = 0x88;
 pub const ENROL: u8 = 0x33;
 pub const REPIN: u8 = 0x34;
 pub const SYS: u8 = 0x40;
@@ -119,6 +120,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: ALLOW,   name: "allow",   args: "<path> <user> [read|write|none]", about: "let one person read or change a private file or folder", alias: "setfacl" },
     CallDef { id: APPS_, name: "apps", args: "", about: "installed app bundles, their permissions and your grants", alias: "" },
     CallDef { id: AWAY,    name: "away",    args: "",                about: "lock the screen (sign in to return)",     alias: "xlock" },
+    CallDef { id: BACKUP,  name: "backup",  args: "[to|now|list|show|restore|verify|every|off]", about: "hourly encrypted backups to another disk; browse and restore", alias: "tm" },
     CallDef { id: BECOME,  name: "become",  args: "<user> <pin>",    about: "switch to another account",               alias: "su" },
     CallDef { id: CALLS_,  name: "calls",   args: "[command]",       about: "list every call, or explain one",         alias: "help" },
     CallDef { id: CHECK,   name: "check",   args: "[repair]",        about: "verify every volume; repair fixes what it can (admin)", alias: "fsck" },
@@ -198,7 +200,7 @@ pub const ALIASES: &[(&str, u8)] = &[
     ("echo", SAY), ("edquota", QUOTA), ("exec", RUN), ("find", SEEK), ("free", MEM), ("fsck", CHECK), ("fscrypt", VAULT), ("gunzip", UNPACK), ("gzip", PACK),
     ("help", CALLS_), ("ip", NET), ("kill", END), ("login", UNLOCK), ("ls", LOOK), ("lsblk", DRIVES), ("lscpu", CPU), ("lsmod", DRIVERS), ("lspci", DEVICES),
     ("lsusb", USB), ("mkdir", NEST), ("mount", VOLUMES), ("mv", MOVE), ("passwd", REPIN), ("poweroff", POWER), ("ps", TASKS), ("pwd", HERE), ("reboot", RESTART),
-    ("rm", DROP), ("setfacl", ALLOW), ("sha256sum", SUM), ("stat", INFO), ("su", BECOME), ("touch", NEW), ("umount", EJECT), ("uname", SYS), ("updatedb", INDEX), ("uptime", UP),
+    ("rm", DROP), ("setfacl", ALLOW), ("sha256sum", SUM), ("stat", INFO), ("su", BECOME), ("tm", BACKUP), ("touch", NEW), ("umount", EJECT), ("uname", SYS), ("updatedb", INDEX), ("uptime", UP),
     ("urandom", RANDOM), ("useradd", ENROL), ("users", PEOPLE), ("whoami", ME), ("wmctrl", WINS), ("xattr", TAG), ("xdg-open", OPEN), ("xkill", SHUT), ("xlock", AWAY),
 ];
 

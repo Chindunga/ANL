@@ -628,3 +628,55 @@ fn vault_rotate_shred_and_scrub() {
     assert!(text(&s.exec("become alice 1111")).contains("signed in as alice"));
     assert!(text(&s.exec("disk scrub")).contains("only the admin"));
 }
+
+pub struct ClockHost(pub std::cell::Cell<u64>);
+impl Host for ClockHost {
+    fn uptime_ms(&self) -> u64 { 61_000 }
+    fn epoch(&self) -> u64 { self.0.get() }
+    fn clock_text(&self) -> String { "Monday 14 December 2026, 10:00".into() }
+    fn mem(&self) -> MemInfo { MemInfo { heap_used: 1 << 20, heap_total: 64 << 20, phys: 900 << 20 } }
+    fn sys(&self) -> Vec<(String, String)> { std::vec![("kernel".into(), "test".into())] }
+    fn boot_log(&self) -> Vec<String> { std::vec!["[ ok ] boot".into()] }
+}
+
+#[test]
+fn backups_run_list_restore_and_verify_from_the_shell() {
+    use vfs::{fat::Fat, Access, MemDisk};
+    users::set_cost(aurora_crypto::kdf::Cost { m_kib: 64, t: 1, p: 1 });
+    let mut fs = AuraFs::format(RamDisk::new(4096), "Aurora Disk", 1, 1).unwrap();
+    seed::populate_fixture(&mut fs).unwrap();
+    let mut s = Session::new(fs, ClockHost(std::cell::Cell::new(1_800_000_000)), "admin");
+    s.strict_surface = false;
+    let stick = Fat::mount(MemDisk(vfs::fat::floppy_image("VAULT", 0xBACC_0001)), false).unwrap();
+    let name = s.fs.mount(std::boxed::Box::new(stick), "usb0", false, Access::Admin);
+    s.mounts_changed();
+    assert!(text(&s.exec("backup")).contains("backups are off"));
+    s.exec("put /public/notes.txt first draft");
+    assert!(text(&s.exec(&std::format!("backup to {} short", name))).contains("at least 8"));
+    let t = text(&s.exec(&std::format!("backup to {} correct-horse-battery", name)));
+    assert!(t.contains("new backups") && t.contains("files ("), "{}", t);
+    assert!(s.fs.root.stat(&Cred::KERNEL, backup::CONFIG).is_ok());
+    // Nothing is due yet; an hour later the tick runs one on its own.
+    assert!(s.backup_tick().is_none());
+    s.exec("put /public/notes.txt second draft");
+    s.host.0.set(1_800_000_000 + 3601);
+    let l = s.backup_tick().expect("an hourly backup is due");
+    assert!(l.contains("1 new") || l.contains("new,"), "{}", l);
+    let t = text(&s.exec("backup list"));
+    assert!(t.contains("   1 ") && t.contains("   2 "), "{}", t);
+    { let t = text(&s.exec("backup show 1 /public")); assert!(t.contains("notes.txt"), "{}", t); }
+    let t = text(&s.exec("backup restore /public/notes.txt 1 to /public/old.txt"));
+    assert!(t.contains("1 file(s) from snapshot 1"), "{}", t);
+    assert_eq!(text(&s.exec("read /public/old.txt")), "first draft");
+    assert!(text(&s.exec("backup restore /public/notes.txt 1 to /public/old.txt")).contains("already exists"));
+    assert!(text(&s.exec("backup verify")).contains("every snapshot and object opens"));
+    let st = text(&s.exec("backup"));
+    assert!(st.contains("every     60 minutes") && st.contains("key       open"), "{}", st);
+    // The config survives a restart, with the key closed until the admin signs in.
+    let r = Session::new_locked(AuraFs::mount(s.fs.into_device(), 9).unwrap(), MockHost);
+    assert!(r.backup.configured() && !r.backup.unlocked() && r.backup.every == 60);
+    let mut a = Session::new(AuraFs::mount(r.fs.into_device(), 9).unwrap(), MockHost, "admin");
+    a.strict_surface = false;
+    assert!(text(&a.exec("backup off")).contains("backups off"));
+    assert!(a.fs.root.stat(&Cred::KERNEL, backup::CONFIG).is_err());
+}

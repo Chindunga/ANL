@@ -460,3 +460,23 @@ fn backups_are_incremental_encrypted_and_restorable() {
     // The photo and its copy share the object: the first of them is named.
     assert!(p.iter().any(|l| (l.contains("photo.raw") || l.contains("copy.raw")) && l.contains("damaged")), "{:?}", p);
 }
+
+#[test]
+fn backups_read_again_files_changed_within_the_clock_step() {
+    use crate::backup;
+    let cost = aurora_crypto::kdf::Cost { m_kib: 8, t: 1, p: 1 };
+    let mut src = backup_source();
+    let mut dst = Fat::mount(MemDisk(crate::fat::floppy_image("BACKUP", 2)), false).unwrap();
+    let (store, _) = backup::create(&mut dst, "same-minute", b"correct horse", cost).unwrap();
+    // The file system's clock moves once a minute: the rewrite keeps the size and the time.
+    src.set_clock(2_000_000);
+    src.write_file(&aurafs::Cred::KERNEL, "/public/readme.txt", b"version one", false).unwrap();
+    store.backup(&mut src, &mut dst, 2_000_010, &[]).unwrap();
+    src.write_file(&aurafs::Cred::KERNEL, "/public/readme.txt", b"version two", false).unwrap();
+    let r = store.backup(&mut src, &mut dst, 2_000_040, &[]).unwrap();
+    assert_eq!(r.new_objects, 1, "{:?}", r);
+    let t = store.snapshots(&mut dst).unwrap();
+    let items = store.load(&mut dst, t[1]).unwrap();
+    let it = items.iter().find(|i| i.path == "/public/readme.txt").unwrap();
+    assert_eq!(store.read(&mut dst, it).unwrap(), b"version two");
+}

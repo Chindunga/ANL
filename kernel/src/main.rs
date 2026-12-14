@@ -1869,6 +1869,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     let mut slots = hotplug::slots(&session.s.host.hw.pci);
     for sl in &slots { klog!("[ ok ] hotplug: PCIe slot {} (bus {:02x}) watched for drives{}", sl.name(), sl.sec, if sl.present() { ", occupied at boot" } else { "" }); }
     let mut hotplug_at = 0u64;
+    let mut backup_at = 0u64;
     loop {
         telemetry::halt();
         let mut redraw = if core::mem::take(&mut media_full) { Redraw::Full } else { Redraw::None };
@@ -2054,6 +2055,11 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         if !slots.is_empty() && t >= hotplug_at {
             hotplug_at = t + 25;
             if storage_hotplug(&mut session.s, &mut slots) { session.s.mounts_changed(); redraw = Redraw::Full; }
+        }
+        // Scheduled backups: checked every ten seconds, run when due and the disk is there.
+        if t >= backup_at {
+            backup_at = t + 1000;
+            if let Some(l) = session.s.backup_tick() { klog!("[ ok ] backup: {}", l); }
         }
         let r = desktop.tick(arch::idt::TICKS.load(Ordering::Relaxed) * 10, &mut session);
         bump(r, &mut redraw);

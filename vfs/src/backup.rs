@@ -24,6 +24,8 @@ use aurafs::{AuraFs, BlockDevice, Cred, FsError, NodeKind, Sphere};
 use aurora_crypto::{aead, hex, kdf, rng, sha256, unhex_n};
 
 pub const ROOT: &str = "/Aurora Backups";
+/// Files whose time lies within this many seconds of the last snapshot are read again.
+const SETTLE: u64 = 120;
 const DAY: u64 = 86_400;
 
 /// One folder or file in a snapshot.
@@ -172,6 +174,9 @@ impl Store {
     /// Backs up everything on `src` except paths under `skip`, as snapshot `now` (or the next free second).
     pub fn backup<D: BlockDevice>(&self, src: &mut AuraFs<D>, vol: &mut dyn Volume, now: u64, skip: &[&str]) -> Result<Report> {
         let times = self.snapshots(vol)?;
+        // File times move in steps (the clock is set once a minute), so a file changed soon after the last
+        // snapshot can keep its size and time: those are read again rather than trusted.
+        let settled = times.last().map_or(0, |&t| t.saturating_sub(SETTLE));
         let prev: BTreeMap<String, Item> = match times.last() {
             Some(&t) => self.load(vol, t)?.into_iter().map(|i| (i.path.clone(), i)).collect(),
             None => BTreeMap::new(),
@@ -189,7 +194,7 @@ impl Store {
                 continue;
             }
             let old = prev.get(&path).filter(|o| !o.dir);
-            if let Some(o) = old.filter(|o| o.size == l.size && o.mtime == l.mtime && o.owner == l.owner && o.sphere == l.sphere) {
+            if let Some(o) = old.filter(|o| o.size == l.size && o.mtime == l.mtime && l.mtime < settled && o.owner == l.owner && o.sphere == l.sphere) {
                 r.files += 1;
                 r.reused += 1;
                 items.push(o.clone());
