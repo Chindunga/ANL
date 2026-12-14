@@ -12,6 +12,9 @@ pub use abi::*;
 /// System-call table, error numbers and limits (ABI 1.1).
 #[path = "../../abi/syscall.rs"]
 pub mod sysabi;
+/// The kernel and the media decoder process.
+#[path = "../../abi/mediaipc.rs"]
+pub mod mediaipc;
 use sysabi::Errno;
 
 fn checked(r: u64) -> Result<u64, Errno> {

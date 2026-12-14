@@ -15,3 +15,10 @@ rustflags = ["-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--no-dynamic
 # core and alloc are rebuilt with the same flags, so calls into them carry KCFI type ids too.
 build-std = ["core", "alloc"]
 build-std-features = ["compiler-builtins-mem"]
+
+# The media decoder is built for a variant of the target with SSE2 (hardware floating point): AAC and the video
+# colour conversion are many times faster than with soft float. The kernel saves and restores every task's SSE
+# state (fxsave/fxrstor), so a program may use it. Same flags as above.
+[target.x86_64-aurora-user-sse]
+rustflags = ["-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--no-dynamic-linker",
+             "-Zstack-protector=strong", "-Zsanitizer=kcfi", "-Zcf-protection=full"]

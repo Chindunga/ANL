@@ -631,3 +631,139 @@ Tested: QEMU `elevation`. Programs `elevtest`, `elevkid` and `elevfiltkid` check
 - a filtered process refused at once.
 
 The test also checks the audit records and that no PIN reached the log.
+
+## The media decoder process
+
+The Player's parsing and decoding left the kernel. `kernel/src/player.rs` starts one
+`mediad` process per opened file and talks to it through a control block in `mediad`'s
+memory (`abi/mediaipc.rs`); no new system call was needed.
+
+1. The kernel starts `mediad` held, as uid 902 (`media`), with the filter
+   console + memory + messages, and lets it map up to 32768 pages (the default is 4096).
+2. It sends `MSG_OPEN` (file size and name). `mediad` maps its control block, a file
+   buffer and a 512 KiB sound ring, and prints `mediad: ctl 0x...`. The kernel reads that
+   line (`proc::take_lines`; it does not reach the log), checks the block's magic,
+   version and buffer size, copies the file in with `proc::poke`, and sends `MSG_GO`.
+3. `mediad` parses the file and sets the state to opened or failed (with the reason).
+   While the kernel waits it serves only `mediad`'s memory requests
+   (`proc::serve_memory_only`), because the desktop loop that normally does is waiting.
+4. During playback each pass of the desktop loop reads the block with `proc::peek`,
+   moves whole sound pages from the ring to the HD Audio stream, carries out the
+   stream operation `mediad` asked for (start, pause, stop) and acknowledges it,
+   publishes the card's position and underruns, copies the newest picture (size checked
+   against 4096 × 4096 and 4096 × 2304 pixels) and relays log lines and level bars.
+   Play/pause goes the other way as a numbered command. `MSG_WAKE` wakes `mediad`
+   when the kernel answered.
+
+Everything `mediad` writes is treated as untrusted: offsets wrap inside the ring, a
+picture that is too large is skipped, and `peek` fails on an unmapped page instead of
+faulting. If `mediad` ends, the Player stops with "the decoder stopped". Closing the
+Player, or dropping the `Playback`, ends the process.
+
+## ACPI events
+
+`kernel/src/acpi_events.rs` handles what ACPI can deliver without an AML interpreter.
+
+- **Boot.** The FADT gives the SCI interrupt, the SMI command port and its ACPI-enable
+  value, PM1 and GPE0 blocks and flags. If `SCI_EN` is clear the kernel writes the
+  enable value to the SMI command port and waits for it. It then clears and enables
+  `PWRBTN_EN` and `SLPBTN_EN` in PM1, unless the FADT says a button is a control-method
+  device (then it signals through a GPE the kernel cannot handle).
+  Boot line: `[ ok ] acpi: events on (SCI 9 polled, already in ACPI mode): power button; GPE0 64 bits at 0x620 (0 enabled by the firmware)`.
+- **Events.** Every pass of the desktop loop reads PM1 status and the enabled GPE0
+  bits. The power button calls the same orderly power off as `power off` (initd stops its
+  units, dependents first, the logs and disks are synced, then S5). The sleep button is
+  logged. A GPE has no `_Lxx`/`_Exx` method to run, so it is logged and disabled.
+  The SCI is polled rather than taken as an interrupt because the kernel programs no
+  I/O APIC; latency is one pass of the loop.
+- **Devices.** The DSDT and every SSDT are scanned for thermal zones (`ThermalZoneOp`)
+  and the hardware ids of batteries (PNP0C0A), AC adapters (ACPI0003), lids (PNP0C0D),
+  fans (PNP0C0B) and power buttons (PNP0C0C). This is a byte scan, not a namespace
+  walk: it reports what the firmware declares, and reading a temperature or a battery
+  level would need its AML methods. `power status` shows the counts and the last
+  eight events.
+
+## IOMMU: DMA isolation for ring-3 drivers
+
+`kernel/src/iommu.rs` uses an Intel VT-d remapping unit when the ACPI DMAR table has one
+for segment 0.
+
+- **Start.** A root table points every bus at a shared context table whose entries are
+  pass-through (or, on a unit without pass-through, an identity domain over RAM), so
+  in-kernel drivers work as before. Then the root table is set and translation turned on.
+  Boot line: `[ ok ] iommu: VT-d 1.0 at 0xfed90000 on (3-level tables, 39-bit host addresses, covers 11 device(s), 0 bridge(s), kernel devices in pass-through); ...`.
+- **Ring-3 drivers.** Before a driver starts, its device's context entry moves to a new
+  domain with an empty second-level table. Each `dma` buffer is mapped into it before the
+  driver learns its address, with I/O address = physical address, so `phys` and the
+  drivers are unchanged. Display drivers also get the screen buffer, read-only. When the
+  driver ends, bus mastering goes off and the context entry is cleared, so the device
+  reaches nothing.
+- **Faults.** The fault recording registers are read on every pass of the desktop loop:
+  `[deny] iommu: blocked DMA read by 00:07.0 at 0x341c9000 (fault reason 0x6)`.
+- **Invalidation** is register based (global context cache, then global IOTLB) after
+  every change. After S3 the root table is set again and translation turned back on.
+- **Test.** `kselftest iommu` (test builds) moves the in-kernel HD Audio controller into
+  an empty domain, sends one codec verb and expects the blocked CORB read to be
+  reported, then puts the controller back and checks the codec answers as before.
+
+Limits: one remapping unit, Intel only (no AMD-Vi), no interrupt remapping, no queued
+invalidation, no ATS or PASID. Device scopes are followed for one-hop paths only. In-kernel
+drivers (storage, USB, HD Audio) keep pass-through.
+
+## Runtime power management
+
+`kernel/src/runtime_pm.rs` uses the PCI Power Management capability (D0 and D3hot).
+
+- At boot, a PCI function no driver claimed goes to D3hot, unless it is a bridge, a
+  display or an SMBus controller. Its command register is cleared first.
+- The HD Audio controller goes to D3hot after 30 s with no stream running and no Player
+  open: `[ ok ] pm: HD Audio 00:07.0 suspended (D3hot) after 30 s without sound`. Opening a
+  file (and `kselftest iommu`) brings it back to D0, waits the 10 ms the PCI PM spec
+  asks for, and sets the controller and codec up again with the same code as an S3
+  resume.
+- QEMU's HD Audio has no PM capability, so in QEMU it stays on (`[info] pm: HD Audio 00:07.0 has no PCI power management capability; it stays on`) and that path is untested. The boot policy is tested with an igb NIC, which has no AuroraOS driver.
+- CPUs run `hlt` (C1) when idle. Deeper C-states need the `_CST` objects in AML.
+
+`power status` shows the idle policy, the sound card's state and count of suspends, the
+suspended devices, and the IOMMU's domains.
+
+## Inbound firewall and DNS cache
+
+Frames from the network card pass an inbound IPv4 filter before they reach the stack (`drivers/stack.rs`,
+`Firewall`). Only the admin can change it; other users get "only the admin can change the firewall".
+
+| Command | Effect |
+|---|---|
+| `net firewall` or `net firewall status` | Rules in order, frames passed and dropped |
+| `net firewall allow\|deny tcp\|udp\|icmp\|any [port]` | Adds a rule in front of the others, replacing one for the same protocol and port (32 at most) |
+| `net firewall reset` | Removes every rule |
+
+The first rule that matches a frame decides; a frame that no rule matches passes, and so do ARP and other
+non-IPv4 frames. A rule with a port matches that destination port only (the first fragment carries it). A rule
+without a port matches ports below 49152, so a `deny tcp` still lets replies to the system's own connections in.
+Dropped frames are counted and reported as `[deny] firewall: ...` in the kernel log, one line a second at most,
+with the number of frames dropped since the last line. Rules live in memory and are lost on restart.
+
+`net dns <name>` answers from a cache when it can: a found address is kept for 60 seconds, a name that did not
+resolve for 10 seconds, 32 names at most (the oldest goes). `net dns cache` lists the entries with their age and
+`net dns flush` empties it.
+
+## Crash reports
+
+When the kernel stops a program for a fault (page fault, protection fault, invalid instruction, divide error or a
+failed control-flow check) it writes a report to `/var/log/crash/NNNN-program-pid.txt` (system files; the
+numbers run in order and the newest 16 reports are kept) and logs
+`[warn] crash: NAME (pid N) stopped by a fault; report in PATH`. A report holds:
+
+- the program, pid and account, the kind of fault and the address it touched (and whether it was a guard page);
+- the instruction pointer, and when it lies in the program's code, its **program offset**: the address minus the
+  load bias, which is the address the ELF file itself uses. `addr2line -e <unstripped build> <offset>` finds the
+  source line even though every run loads the program at a random address;
+- the user stack pointer and flags at the fault, the program's code range and load bias, run and CPU time;
+- the 32 stack words from the stack pointer, each marked when it points into the program's code;
+- up to 24 *likely return addresses*: the words of the next 16 KiB of stack that point into the program's code.
+  Programs are built without frame pointers, so this is a scan, not an exact unwind: an old return address
+  left in a stack slot also shows up.
+
+General registers are not in the report (the fault path keeps only what the CPU pushes), and there are no core
+dumps or debugger. With `TEST_SERIAL` the report is also written to the serial port as `crash| ` lines.

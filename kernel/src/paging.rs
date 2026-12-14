@@ -143,7 +143,9 @@ pub struct Space { pub root: u64, pages: Vec<u64>, tables: Vec<u64>, dma: Vec<(u
     /// File mappings that `msync` writes back: start address, length in bytes, path.
     pub files: Vec<(u64, u64, alloc::string::String)>,
     /// Where the clock page is mapped (0: not mapped).
-    pub time_page: u64 }
+    pub time_page: u64,
+    /// Pages `mmap` may map in all (`MMAP_MAX_PAGES` unless the kernel raised it for a program it started).
+    pub map_limit: u64 }
 
 /// What a region of the mmap area holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -173,6 +175,18 @@ pub fn pool_refill() {
         let n = p.1; p.0[n] = f; p.1 += 1;
     }
 }
+/// Adds up to `n` frames to the pool for a page fault that found it empty. Waits for no lock: interrupt paths never
+/// allocate in the ordinary way (the kernel task may hold the heap lock on this CPU), so it stops when the heap or
+/// the pool is busy and the fault waits for the kernel task as before.
+pub fn pool_refill_nowait(n: usize) {
+    let Some(mut p) = POOL.try_lock() else { return };
+    for _ in 0..n {
+        if p.1 >= POOL_SIZE { return; }
+        let Some(f) = crate::heap::frame_nowait() else { return };
+        let k = p.1; p.0[k] = f; p.1 += 1;
+        TABLE_PAGES.fetch_add(1, Ordering::Relaxed);
+    }
+}
 fn pool_take() -> Option<u64> { let mut p = POOL.lock(); if p.1 == 0 { None } else { p.1 -= 1; Some(p.0[p.1]) } }
 /// Outcome of a page fault inside the mmap area.
 #[derive(PartialEq, Eq, Debug)]
@@ -184,7 +198,7 @@ impl Space {
         let k = table(kernel_root());
         let r = table(root);
         for i in 0..512 { if i != USER_SLOT { r[i] = k[i] & !US; } }
-        Some(Space { root, pages: Vec::new(), tables: Vec::new(), dma: Vec::new(), dma_bytes: 0, vmas: Vec::new(), mapped: 0, mmap_base: MMAP_START, huge: Vec::new(), swapped: BTreeMap::new(), defer: false, later: Vec::new(), later_huge: Vec::new(), files: Vec::new(), time_page: 0 })
+        Some(Space { root, pages: Vec::new(), tables: Vec::new(), dma: Vec::new(), dma_bytes: 0, vmas: Vec::new(), mapped: 0, mmap_base: MMAP_START, huge: Vec::new(), swapped: BTreeMap::new(), defer: false, later: Vec::new(), later_huge: Vec::new(), files: Vec::new(), time_page: 0, map_limit: sysabi::MMAP_MAX_PAGES })
     }
     /// Maps a fresh zeroed user page at `va`, returning its kernel-visible
     /// address. Pages are no-execute unless `exec`; a page shared by two
@@ -381,7 +395,7 @@ impl Space {
     /// pages; an occupied range is refused with `Exist`, never replaced.
     pub fn mmap_region(&mut self, pages: u64, write: bool, kind: Kind, cow: bool, populate: bool, frames: Vec<u64>, at: u64) -> Result<u64, Errno> {
         let fail = |k: Kind, e: Errno| { if let Kind::Shm(id) = k { crate::shm::detach(id); } Err(e) };
-        if pages == 0 || self.mapped + pages > sysabi::MMAP_MAX_PAGES || self.regions() >= sysabi::MMAP_MAX_REGIONS { return fail(kind, Errno::NoMem); }
+        if pages == 0 || self.mapped + pages > self.map_limit || self.regions() >= sysabi::MMAP_MAX_REGIONS { return fail(kind, Errno::NoMem); }
         let start = if at != 0 {
             if at & 0xFFF != 0 || at < MMAP_START + 4096 || at + (pages + 1) * 4096 > MMAP_LIMIT { return fail(kind, Errno::Inval); }
             let (lo, hi) = (at - 4096, at + (pages + 1) * 4096);
@@ -612,7 +626,7 @@ impl Space {
     /// Maps `count` 2 MiB pages of zeroed anonymous memory, 2 MiB aligned, allocated at once.
     pub fn mmap_huge(&mut self, count: u64, write: bool) -> Result<u64, Errno> {
         let pages = count * sysabi::HUGE_PAGES;
-        if count == 0 || self.mapped + pages > sysabi::MMAP_MAX_PAGES || self.regions() >= sysabi::MMAP_MAX_REGIONS { return Err(Errno::NoMem); }
+        if count == 0 || self.mapped + pages > self.map_limit || self.regions() >= sysabi::MMAP_MAX_REGIONS { return Err(Errno::NoMem); }
         let start = self.find_gap(pages + 2 + sysabi::HUGE_PAGES).ok_or(Errno::NoMem)?;
         let va = (start + 4096 + HUGE_BYTES - 1) & !(HUGE_BYTES - 1);
         self.vmas.try_reserve(3).map_err(|_| Errno::NoMem)?;

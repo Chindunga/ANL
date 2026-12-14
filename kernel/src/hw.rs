@@ -130,6 +130,7 @@ pub fn bring_up(acpi: Option<Acpi>, probe_only: bool, log: &mut dyn FnMut(String
                         for l in h.log.drain(..) { log(format!("[ ok ] audio: {}", l)); }
                         if h.ready() { log(format!("[ ok ] audio: 48 kHz 16-bit stereo output stream ready on {} (DMA ring {} KiB, LPIB clock)", h.pin_kind, drivers_hda_kib())); }
                         hw.hda = Some(h);
+                        log(crate::runtime_pm::track_hda(d));
                     }
                     None => log(String::from("[fail] HDA controller reset failed")),
                 }
@@ -139,6 +140,7 @@ pub fn bring_up(acpi: Option<Acpi>, probe_only: bool, log: &mut dyn FnMut(String
             _ => {}
         }
     }
+    if !probe_only { for l in crate::runtime_pm::suspend_unclaimed(&mut devs) { log(l); } }
     hw.pci = devs;
     disks.sort_by_key(|p| matches!(p, Probe::Nvme(_)));
     (hw, disks)
@@ -339,13 +341,28 @@ impl Hw {
     pub fn net(&mut self, args: &[&str]) -> Vec<String> {
         let Some(n) = self.nic.as_mut() else { return alloc::vec![String::from("no supported network adapter")] };
         match args.first().copied() {
+            Some("dns") if args.len() == 1 || args.get(1) == Some(&"cache") => {
+                let (list, hits, misses) = n.dns_cache();
+                let mut v = alloc::vec![format!("{}DNS cache", aush_head())];
+                if list.is_empty() { v.push(String::from("  empty")); }
+                for (name, addrs, left) in list {
+                    let a = if addrs.is_empty() { String::from("not found") } else { addrs.iter().map(nic::ip_str).collect::<Vec<_>>().join(", ") };
+                    v.push(format!("  {:<28} {}  ({} s left)", name, a, left));
+                }
+                v.push(format!("{}  {} answer(s) from the cache, {} asked of {}; answers are kept {} s, failures 10 s", aush_dim(), hits, misses, nic::ip_str(&n.dns_server), crate::drivers::stack::DNS_TTL_S));
+                return v;
+            }
+            Some("dns") if args.get(1) == Some(&"flush") => { n.dns_flush(); return alloc::vec![String::from("DNS cache emptied")]; }
             Some("dns") => {
                 let Some(name) = args.get(1) else { return alloc::vec![String::from("usage: net dns <name>")] };
                 return match n.resolve(name) {
                     Ok(d) => {
                         let mut v = alloc::vec![format!("{}{}", aush_head(), name)];
                         for a in &d.addrs { v.push(format!("  address  {}", nic::ip_str(a))); }
-                        v.push(format!("{}  {} record(s), answered by {} in {} ms (smoltcp dns)", aush_dim(), d.addrs.len(), nic::ip_str(&n.dns_server), d.ms));
+                        match d.cached {
+                            Some(left) => v.push(format!("{}  {} record(s), from the cache ({} s left)", aush_dim(), d.addrs.len(), left)),
+                            None => v.push(format!("{}  {} record(s), answered by {} in {} ms (smoltcp dns)", aush_dim(), d.addrs.len(), nic::ip_str(&n.dns_server), d.ms)),
+                        }
                         v
                     }
                     Err(e) => alloc::vec![format!("{}net dns: {}", aurora_gfx::provider::style::ERR, e)],
@@ -386,6 +403,31 @@ impl Hw {
                 };
             }
             _ => {}
+        }
+        if args.first() == Some(&"firewall") {
+            use crate::drivers::stack::{name, parse_proto, Rule, EPHEMERAL};
+            let fw = &mut n.firewall;
+            let rule_text = |r: &Rule| format!("{} {} {}", if r.allow { "allow" } else { "deny " }, name(r.proto),
+                r.port.map(|p| format!("port {}", p)).unwrap_or_else(|| format!("ports below {}", EPHEMERAL)));
+            return match &args[1..] {
+                [] | ["status"] => {
+                    let mut v = alloc::vec![format!("{}Inbound firewall (IPv4)", aush_head())];
+                    if fw.rules.is_empty() { v.push(String::from("  no rules: everything passes")); }
+                    for (i, r) in fw.rules.iter().enumerate() { v.push(format!("  {:>2}  {}", i + 1, rule_text(r))); }
+                    v.push(format!("{}  {} frame(s) passed, {} dropped; the first matching rule decides, otherwise a frame passes", aush_dim(), fw.passed, fw.dropped));
+                    v
+                }
+                ["reset"] => { fw.rules.clear(); alloc::vec![String::from("firewall: every rule removed; everything passes")] }
+                [verb @ ("allow" | "deny"), proto, rest @ ..] if rest.len() <= 1 => {
+                    let Some(proto) = parse_proto(proto) else { return alloc::vec![String::from("firewall: the protocol is tcp, udp, icmp or any")] };
+                    let port = match rest.first() { None => None, Some(p) => match p.parse::<u16>() { Ok(p) if p != 0 && proto != crate::drivers::stack::Proto::Icmp => Some(p), _ => return alloc::vec![String::from("firewall: the port is 1 to 65535 (not for icmp)")] } };
+                    let r = Rule { allow: *verb == "allow", proto, port };
+                    if !fw.add(r) { return alloc::vec![String::from("firewall: 32 rules at most")]; }
+                    crate::serial::write_line(&format!("[ ok ] firewall: rule added: {}", rule_text(&r)));
+                    alloc::vec![format!("firewall: {} (rule 1 of {})", rule_text(&r), fw.rules.len())]
+                }
+                _ => alloc::vec![String::from("usage: net firewall [status | reset | allow|deny tcp|udp|icmp|any [port]]")],
+            };
         }
         if args.first() == Some(&"serve") {
             return match args.get(1).copied() {

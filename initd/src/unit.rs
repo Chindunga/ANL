@@ -65,6 +65,14 @@ impl Default for Restart {
     }
 }
 
+/// A timed job (`[timer]`): a oneshot unit started `first_ms` after it may run, then again `every_ms` after each
+/// start (0: once only). A run that is still going when the next falls due is not started twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timer {
+    pub first_ms: u64,
+    pub every_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unit {
     pub name: String,
@@ -87,6 +95,7 @@ pub struct Unit {
     /// Capabilities granted to the service (enforced by the platform layer).
     pub caps: Vec<String>,
     pub restart: Restart,
+    pub timer: Option<Timer>,
 }
 
 impl Unit {
@@ -106,6 +115,7 @@ impl Unit {
             endpoints: Vec::new(),
             caps: Vec::new(),
             restart: Restart::default(),
+            timer: None,
         }
     }
 }
@@ -270,7 +280,7 @@ pub fn parse(src: &str) -> Result<Unit, ParseError> {
                 .ok_or(ParseError::Syntax { line: line_no, msg: "unterminated section header" })?
                 .trim();
             match name {
-                "service" | "deps" | "activation" | "caps" | "restart" => section = name.to_string(),
+                "service" | "deps" | "activation" | "caps" | "restart" | "timer" => section = name.to_string(),
                 _ => return Err(ParseError::UnknownSection { line: line_no, name: name.to_string() }),
             }
             continue;
@@ -347,6 +357,14 @@ pub fn parse(src: &str) -> Result<Unit, ParseError> {
             }
             ("restart", "base_ms") => unit.restart.base_ms = val.into_u64().ok_or_else(&bad)?,
             ("restart", "stable_ms") => unit.restart.stable_ms = val.into_u64().ok_or_else(&bad)?,
+            ("timer", "first_s") => {
+                let t = unit.timer.get_or_insert(Timer { first_ms: 0, every_ms: 0 });
+                t.first_ms = val.into_u64().filter(|&n| n <= MAX_TIMER_S).ok_or_else(&bad)? * 1000;
+            }
+            ("timer", "every_s") => {
+                let t = unit.timer.get_or_insert(Timer { first_ms: 0, every_ms: 0 });
+                t.every_ms = val.into_u64().filter(|&n| n <= MAX_TIMER_S).ok_or_else(&bad)? * 1000;
+            }
             ("", _) => {
                 return Err(ParseError::Syntax { line: line_no, msg: "key outside any section" })
             }
@@ -372,8 +390,14 @@ pub fn parse(src: &str) -> Result<Unit, ParseError> {
     if unit.kind == Kind::Oneshot && unit.ready == Ready::Notify {
         return Err(ParseError::Invalid("oneshot units cannot use ready = \"notify\""));
     }
+    if unit.timer.is_some() && (unit.kind != Kind::Oneshot || unit.on_demand) {
+        return Err(ParseError::Invalid("a [timer] needs kind = \"oneshot\" and no on-demand activation"));
+    }
     Ok(unit)
 }
+
+/// Longest timer setting: 30 days.
+pub const MAX_TIMER_S: u64 = 30 * 24 * 3600;
 
 #[cfg(test)]
 mod tests {
@@ -452,6 +476,17 @@ backoff = "exp"
         assert_eq!((u.ready, u.ready_timeout_ms), (Ready::Notify, 250));
         let bad = format!("{}kind=\"oneshot\"\n", ok);
         assert!(matches!(parse(&bad), Err(ParseError::Invalid(_))));
+    }
+
+    #[test]
+    fn parses_timers_and_checks_their_kind() {
+        let ok = "[service]\nname=\"t\"\nexec=\"hello\"\nkind=\"oneshot\"\n[timer]\nfirst_s=3\nevery_s=60\n";
+        assert_eq!(parse(ok).unwrap().timer, Some(Timer { first_ms: 3000, every_ms: 60_000 }));
+        let simple = ok.replace("kind=\"oneshot\"\n", "");
+        assert!(matches!(parse(&simple), Err(ParseError::Invalid(_))));
+        let long = ok.replace("every_s=60", "every_s=2592001");
+        assert!(matches!(parse(&long), Err(ParseError::BadValue { .. })));
+        assert!(matches!(parse(&ok.replace("first_s", "start_s")), Err(ParseError::UnknownKey { .. })));
     }
 
     #[test]

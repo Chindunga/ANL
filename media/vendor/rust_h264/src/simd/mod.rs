@@ -20,7 +20,9 @@ mod neon;
 mod portable;
 #[allow(dead_code)]
 pub(crate) mod scalar;
-#[cfg(all(target_arch = "x86_64", not(feature = "portable-simd")))]
+// AuroraOS: x86 SIMD only where SSE2 is a target feature; soft-float targets (ring-3 programs built for
+// x86_64-unknown-none, such as mediad) take the scalar kernels.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(feature = "portable-simd")))]
 mod x86;
 
 #[cfg(all(target_arch = "aarch64", not(feature = "portable-simd")))]
@@ -29,11 +31,11 @@ pub use neon::*;
 pub use portable::*;
 #[cfg(not(any(
     target_arch = "aarch64",
-    target_arch = "x86_64",
+    all(target_arch = "x86_64", target_feature = "sse2"),
     feature = "portable-simd"
 )))]
 pub use scalar::*;
-#[cfg(all(target_arch = "x86_64", not(feature = "portable-simd")))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(feature = "portable-simd")))]
 pub use x86::*;
 
 #[cfg(test)]

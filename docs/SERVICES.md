@@ -41,6 +41,14 @@ services it starts. The boot log shows:
   stopped and marked `blocked`, and they come back when it does.
 - `ready = "notify"` units count as up only after they tell init `ready`.
 - On-demand units stay `idle` until a client asks for one of their endpoints.
+- Timed jobs: a oneshot unit with a `[timer]` section (`first_s`, `every_s`, at most
+  30 days each) waits `first_s` seconds once it may run, then runs again `every_s`
+  seconds after each start (`every_s = 0`: once). It is `waiting (next run at N ms)`
+  between runs. A run still going when the next falls due is not started twice; the
+  next starts as soon as it ends. A failed run does not stop the schedule (the log
+  has its exit code) and does not count against health. `services start <unit>`
+  runs a waiting job at once and `services stop <unit>` ends its schedule. A timed
+  job never counts as finished for a `requires`, so nothing should require one.
 - Logs every state change to the console with the uptime, for example
   `initd: [14390 ms] flaky: running (pid 11) -> failed`.
 
@@ -128,12 +136,14 @@ disk yet). Every image starts `setup`, `echod` and `echoc`; test images
 | `nosy` | `echoc` | same program without the capability: refused `not-permitted`, ends `failed` |
 | `flaky` | `crash` | faults on every start: two restarts 300 ms apart, then `failed` |
 | `waiter` | `msgwait` | requires `flaky`: keeps running through the restarts, `blocked` after |
+| `tick` | `hello` | timed job: first run 2 s after boot, then every 4 s |
 
 ## Tests
 
     cargo test -p initd                           # supervisor and Aurora adapter (fake kernel)
     ONLY=services python3 scripts/qemu-test.py    # pid 1 at boot, all units, run/end refused, `services`,
-                                                  # stop/start, reload (new pid), the log file, orderly power off
+                                                  # stop/start, the timed job and its period, reload (new pid),
+                                                  # the log file, orderly power off
 
 ## Not done
 
@@ -143,4 +153,6 @@ disk yet). Every image starts `setup`, `echod` and `echoc`; test images
   crash of initd takes the same path but has no test of its own.
 - Unit files from disk (`/etc/aura/units`), a per-user manager, capability
   grants at spawn.
+- Timers count from initd's start (uptime), not wall-clock times or calendar
+  expressions; a run missed while the machine was asleep or off is not caught up.
 - Emulation only, not physical hardware.

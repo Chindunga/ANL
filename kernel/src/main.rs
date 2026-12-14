@@ -34,6 +34,9 @@ mod intel_media;
 mod telemetry;
 mod hotplug;
 mod measure;
+mod acpi_events;
+mod iommu;
+mod runtime_pm;
 
 use alloc::format;
 use alloc::string::String;
@@ -189,7 +192,7 @@ macro_rules! svclog {
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 67] = [
+static PROGRAMS: [(&str, &[u8]); 68] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -234,6 +237,7 @@ static PROGRAMS: [(&str, &[u8]); 67] = [
     ("elevtest", include_bytes!("../../target/signed/elevtest")),
     ("elevkid", include_bytes!("../../target/signed/elevkid")),
     ("elevfiltkid", include_bytes!("../../target/signed/elevfiltkid")),
+    ("mediad", include_bytes!("../../target/signed/mediad")),
     ("timetest", include_bytes!("../../target/signed/timetest")),
     ("timekid", include_bytes!("../../target/signed/timekid")),
     ("randtest", include_bytes!("../../target/signed/randtest")),
@@ -528,6 +532,28 @@ impl Host for Kernel {
 
 pub(crate) type Sess = Session<Disk, Kernel>;
 
+/// Moves the in-kernel HD Audio controller into an empty DMA domain, sends one verb (its CORB read and RIRB
+/// write must be blocked and reported), then puts it back and checks the verb works again.
+#[cfg(feature = "test-serial")]
+fn iommu_selftest(con: &mut Console) {
+    let say = |l: String| serial::write_line(&format!("kselftest: iommu: {}", l));
+    let id = |v: Option<u32>| v.map_or(String::from("none"), |v| format!("{:#010x}", v));
+    if !iommu::active() { say(String::from("no IOMMU")); return; }
+    let Some(bdf) = con.s.host.hw.pci.iter().find(|d| d.class == 4 && d.subclass == 3).map(|d| (d.bus, d.dev, d.func)) else { say(String::from("no HD Audio controller")); return };
+    let Some(h) = con.s.host.hw.hda.as_mut() else { say(String::from("no HD Audio driver")); return };
+    if let Some(l) = runtime_pm::hda_wake(h) { serial::write_line(&l); }
+    let before = h.codec_id();
+    let _ = iommu::faults();
+    match iommu::confine(bdf) { Ok(None) => { say(String::from("the HD Audio controller is not behind the remapping unit")); return } Ok(Some(d)) => say(format!("{:02x}:{:02x}.{} moved to empty domain {}", bdf.0, bdf.1, bdf.2, d)), Err(e) => { say(e); return } }
+    let _ = h.codec_id();
+    let blocked = iommu::faults();
+    for l in &blocked { say(l.clone()); }
+    iommu::release(bdf);
+    let after = h.codec_id();
+    let _ = iommu::faults();
+    say(format!("{} blocked access(es) while confined; codec id before {}, after {}: {}", blocked.len(), id(before), id(after),
+        if !blocked.is_empty() && before.is_some() && before == after { "ok" } else { "BAD" }));
+}
 /// The desktop's view of the shell. Commands typed in Terminal go to the
 /// user-mode Aura Shell process (`/bin/aush`); everything else the desktop
 /// needs (Files, Find, Settings) is answered by the kernel session.
@@ -653,7 +679,7 @@ impl Provider for Console {
         if line.trim().is_empty() { return Run::default(); }
         if TEST_SERIAL { serial::write_line(&format!("cmd: {}{}", self.s.prompt(), line)); }
         #[cfg(feature = "test-serial")]
-        if let Some(what) = line.trim().strip_prefix("kselftest ") { harden_selftest::run(what); }
+        if let Some(what) = line.trim().strip_prefix("kselftest ") { if what == "iommu" { iommu_selftest(self); } else { harden_selftest::run(what); } }
         if proc::alive(self.shell) {
             self.queue.push_back(String::from(line));
             Run::default()
@@ -700,7 +726,12 @@ impl Provider for Console {
         }
         let bytes = self.s.fs.read_file(&c, &abs).map_err(|e| String::from(e.as_str()))?;
         let size = bytes.len();
-        let mut pb = player::Playback::open(&abs, bytes)?;
+        let Some((_, image)) = PROGRAMS.iter().find(|(n, _)| *n == "mediad") else { return Err(String::from("the media decoder is not installed")) };
+        if let Some(h) = self.s.host.hw.hda.as_mut() {
+            if let Some(l) = runtime_pm::hda_wake(h) { serial::write_line(&l); }
+            if h.running() { h.stop(); }
+        }
+        let pb = player::Playback::open(&abs, bytes, image, self.s.host.hw.hda.as_mut())?;
         let hda = self.s.host.hw.hda.as_mut().filter(|h| h.ready());
         let output = if pb.native_video() {
             if hda.is_some() && pb.native_audio() { String::from("Native software video, HD Audio clock") }
@@ -710,8 +741,7 @@ impl Provider for Console {
             else { match &hda { Some(h) => format!("HD Audio, {}", h.pin_kind), None => String::from("No sound card, timer clock") } };
         let info = aurora_gfx::provider::MediaInfo { title: String::from(abs.rsplit('/').next().unwrap_or("")), video: pb.video_text(), audio: pb.audio_text(), output, dur_ms: pb.duration_ms() };
         serial::write_line(&format!("[ ok ] player: open {} ({} KiB): video [{}] audio [{}] -> {} , {} ms", abs, size / 1024, info.video, info.audio, info.output, info.dur_ms));
-        if let Some(h) = hda { h.stop(); }
-        pb.armed = true;
+        serial::write_line(&format!("[ ok ] player: decoding in mediad (pid {}, uid {}, console/memory/messages only)", pb.pid(), player::MEDIA_UID));
         self.player = Some(pb);
         Ok(info)
     }
@@ -739,6 +769,40 @@ fn begin_shutdown(kind: u8) -> bool {
     if !proc::kernel_send(pid, b"shutdown") { svclog!("[warn] initd: could not deliver shutdown; waiting {} ms", SHUTDOWN_GRACE_MS); }
     svclog!("[ ok ] {}: asking initd (pid {}) to stop every service first", if kind == 1 { "power off" } else { "restart" }, pid);
     true
+}
+
+const CRASH_DIR: &str = "/var/log/crash";
+/// Crash reports kept; the oldest goes first.
+const CRASH_KEEP: usize = 16;
+
+/// Writes the crash reports of processes stopped by a fault to /var/log/crash/NNNN-program-pid.txt (numbered in
+/// order, the newest 16 kept) and notes each in the kernel log.
+fn write_crash_reports(s: &mut Sess) {
+    let reports = proc::take_crashes();
+    if reports.is_empty() { return; }
+    let fs = &mut s.fs;
+    let k = &Cred::KERNEL;
+    if fs.stat(k, "/var/log").is_err() { let _ = fs.provision_dir("/var/log", 0, aurafs::Sphere::System); }
+    if fs.stat(k, CRASH_DIR).is_err() { let _ = fs.provision_dir(CRASH_DIR, 0, aurafs::Sphere::System); }
+    let mut names: Vec<String> = fs.list(k, CRASH_DIR).map(|v| v.into_iter().map(|l| l.name).collect()).unwrap_or_default();
+    names.sort();
+    let mut next = names.last().and_then(|n| n.get(..4)).and_then(|n| n.parse::<u32>().ok()).map_or(1, |n| n + 1);
+    let at = rtc::read().with_offset(TZ_OFFSET_MIN).iso();
+    for (name, pid, text) in reports {
+        let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        let file = format!("{:04}-{}-{}.txt", next % 10000, safe, pid);
+        next += 1;
+        let path = format!("{}/{}", CRASH_DIR, file);
+        let body = format!("{}\nwritten   {}\n", text, at);
+        match fs.provision_file(&path, 0, aurafs::Sphere::System, aurafs::NodeKind::File, body.as_bytes()) {
+            Ok(()) => { klog!("[warn] crash: {} (pid {}) stopped by a fault; report in {}", name, pid, path); names.push(file); }
+            Err(e) => klog!("[warn] crash: {} (pid {}) stopped by a fault; the report could not be written ({:?})", name, pid, e),
+        }
+        if TEST_SERIAL { for l in text.lines() { serial::write_line(&format!("crash| {}", l)); } }
+    }
+    names.sort();
+    while names.len() > CRASH_KEEP { let old = names.remove(0); let _ = fs.remove(k, &format!("{}/{}", CRASH_DIR, old)); }
+    let _ = fs.sync();
 }
 
 /// Appends queued service lines to /var/log/services.log, moving a full log to services.log.1.
@@ -1949,6 +2013,11 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         Some(a) => klog!("[ ok ] ACPI {} rev {}: {} CPU(s), {} I/O APIC, tables {}", a.oem, a.revision, a.cpus, a.ioapics, a.tables.join(" ")),
         None => klog!("[warn] ACPI tables not found"),
     }
+    if let Some(a) = &acpi {
+        klog!("{}", acpi_events::init(a));
+        klog!("[ ok ] acpi: {}", acpi_events::describe(a));
+    }
+    klog!("{}", iommu::init(acpi.as_ref().and_then(|a| a.dmar).map(|(t, n)| unsafe { core::slice::from_raw_parts(t as *const u8, n) }), gib << 30));
     let tpm = measure::init(acpi.as_ref().and_then(|a| a.tpm2));
     klog!("{} {}", if measure::present() { "[ ok ]" } else { "[info]" }, tpm);
     measure::measure(measure::PCR_BOOT, VERSION.as_bytes(), &format!("kernel {}", VERSION));
@@ -2208,6 +2277,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             n.serve_step(&mut |path| http_public(fs, path));
             n.poll();
             for l in n.events.drain(..) { serial::write_line(&format!("[ ok ] {}", l)); }
+            for l in n.firewall.log.drain(..) { svclog!("[deny] {}", l); }
             if let Some(sv) = n.serve.as_mut() { for l in sv.log.drain(..) { serial::write_line(&l); } }
         }
         if !usb_keys.is_empty() && !USB_KEYS_SEEN.swap(true, Ordering::Relaxed) { serial::write_line("[ ok ] usb: first keystroke received from the USB keyboard"); }
@@ -2278,6 +2348,25 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                     svclog!("[fail] initd: restart limit reached ({} in {} s), services left stopped", INIT_RESTART_LIMIT, INIT_RESTART_WINDOW_MS / 1000);
                 }
             }
+        }
+        for l in iommu::faults() { svclog!("[deny] {}", l); }
+        {
+            let busy = session.player.is_some() || session.s.host.hw.hda.as_ref().is_some_and(|h| h.running());
+            if let Some(l) = runtime_pm::hda_tick(busy) { serial::write_line(&l); }
+        }
+        // ACPI events (polled; see acpi_events).
+        for ev in acpi_events::poll() {
+            let l = match ev {
+                acpi_events::Event::PowerButton => {
+                    let l = String::from("acpi: power button pressed; shutting down in order");
+                    svclog!("[ ok ] {}", l);
+                    Host::power_off(&mut session.s.host);
+                    l
+                }
+                acpi_events::Event::SleepButton => { let l = String::from("acpi: sleep button pressed (it does not start sleep; use `sleep`)"); svclog!("[ ok ] {}", l); l }
+                acpi_events::Event::Gpe(n) => { let l = format!("acpi: GPE {} fired; no AML handler for it, so it is now disabled", n); svclog!("[info] {}", l); l }
+            };
+            acpi_events::note(format!("{} ms: {}", arch::idt::TICKS.load(Ordering::Relaxed) * 10, l));
         }
         // Power off or restart once initd has stopped its units (or the grace time is over).
         if shutting != 0 {
@@ -2428,6 +2517,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         proc::flush_kick();
         session.s.host.drivers.watch(&mut |l| klog!("{}", l));
         let out = proc::collect();
+        write_crash_reports(&mut session.s);
         if !out.is_empty() {
             for (pid, uid, l) in &out {
                 let c: String = l.chars().filter(|c| *c as u32 >= 0x20).collect();
@@ -2465,7 +2555,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             for req in desktop.media_requests.drain(..) {
                 let hda = session.s.host.hw.hda.as_mut();
                 match (req, session.player.as_mut()) {
-                    (aurora_gfx::provider::MediaCtl::Toggle, Some(pb)) => { pb.toggle(hda, now_ms); serial::write_line(&format!("player: {}", if pb.playing { "play" } else { "pause" })); }
+                    (aurora_gfx::provider::MediaCtl::Toggle, Some(pb)) => { pb.toggle(hda, now_ms); serial::write_line(&format!("player: {}", if pb.playing { "pause" } else { "play" })); }
                     (aurora_gfx::provider::MediaCtl::Stop, Some(pb)) => { pb.stop(hda); serial::write_line(&format!("player: closed {}", pb.path)); session.player = None; }
                     _ => {}
                 }

@@ -29,6 +29,49 @@ pub struct Acpi {
     pub intel_media: Topology,
     /// The TPM2 table: (start method, control area address). Method 6 is the TIS interface, 7 is CRB.
     pub tpm2: Option<(u32, u64)>,
+    /// The SCI: its interrupt, and the SMI command port and value that hand ACPI events from SMM to the OS.
+    pub sci_int: u16,
+    pub smi_cmd: u32,
+    pub acpi_enable: u8,
+    /// General-purpose event block 0 (status bytes, then as many enable bytes).
+    pub gpe0_blk: u16,
+    pub gpe0_len: u8,
+    /// FADT flags: bit 4 is "the power button is a control-method device", bit 5 the same for sleep.
+    pub fadt_flags: u32,
+    /// Devices the firmware describes in the DSDT and SSDTs (found by their hardware ids).
+    pub devices: Devices,
+    /// The DMAR table (address, length), for the IOMMU.
+    pub dmar: Option<(u64, usize)>,
+}
+
+/// What the AML namespace declares, found by scanning for hardware ids and thermal-zone opcodes. A scan, not
+/// an interpreter: it says what the firmware describes, not whether a method works.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Devices {
+    pub thermal_zones: u32,
+    pub batteries: u32,
+    pub ac_adapters: u32,
+    pub lids: u32,
+    pub power_buttons: u32,
+    pub sleep_buttons: u32,
+    pub fans: u32,
+}
+
+/// Counts the devices declared in one AML table body.
+pub fn scan_aml(aml: &[u8], d: &mut Devices) {
+    // Compressed EISA ids: PNP0C0A battery, PNP0C0C power button, PNP0C0D lid, PNP0C0E sleep button, PNP0C0B fan.
+    let eisa = |dev: u8| [0x0C, 0x41, 0xD0, 0x0C, dev];
+    for i in 0..aml.len() {
+        let w = &aml[i..];
+        if w.starts_with(&[0x5B, 0x85]) { d.thermal_zones += 1; }
+        else if w.starts_with(&eisa(0x0A)) { d.batteries += 1; }
+        else if w.starts_with(&eisa(0x0C)) { d.power_buttons += 1; }
+        else if w.starts_with(&eisa(0x0D)) { d.lids += 1; }
+        else if w.starts_with(&eisa(0x0E)) { d.sleep_buttons += 1; }
+        else if w.starts_with(&eisa(0x0B)) { d.fans += 1; }
+        else if w.starts_with(b"\x0DACPI0003\0") { d.ac_adapters += 1; }
+        else if w.starts_with(b"\x0DPNP0C0A\0") { d.batteries += 1; }
+    }
 }
 
 unsafe fn rd<T: Copy>(a: u64) -> T { unsafe { core::ptr::read_unaligned(a as *const T) } }
@@ -52,11 +95,16 @@ pub fn parse(rsdp: u64, phys_limit: u64) -> Option<Acpi> {
             if !mapped(t, 36) { continue; }
             let s = sig(t);
             match s.as_str() {
-                "FACP" => fadt(&mut a, t),
+                "FACP" => fadt(&mut a, t, &mapped),
                 "APIC" => madt(&mut a, t),
+                "SSDT" => {
+                    let size = rd::<u32>(t + 4) as u64;
+                    if (36..=1 << 20).contains(&size) && mapped(t, size) { scan_aml(core::slice::from_raw_parts((t + 36) as *const u8, size as usize - 36), &mut a.devices); }
+                }
                 "TPM2" if rd::<u32>(t + 4) >= 52 => a.tpm2 = Some((rd::<u32>(t + 48), rd::<u64>(t + 40))),
                 "DMAR" => {
                     let size = rd::<u32>(t + 4) as usize;
+                    if (48..=intel_media::MAX_DMAR).contains(&size) && mapped(t, size as u64) { a.dmar = Some((t, size)); }
                     a.intel_media = if a.intel_media == Topology::Absent
                         && (48..=intel_media::MAX_DMAR).contains(&size) && mapped(t, size as u64) {
                         intel_media::discover(core::slice::from_raw_parts(t as *const u8, size))
@@ -70,9 +118,14 @@ pub fn parse(rsdp: u64, phys_limit: u64) -> Option<Acpi> {
     }
 }
 
-unsafe fn fadt(a: &mut Acpi, t: u64) {
+unsafe fn fadt(a: &mut Acpi, t: u64, mapped: &dyn Fn(u64, u64) -> bool) {
     unsafe {
         let len: u32 = rd(t + 4);
+        a.sci_int = rd(t + 46);
+        a.smi_cmd = rd(t + 48);
+        a.acpi_enable = rd(t + 52);
+        a.gpe0_blk = rd::<u32>(t + 80) as u16;
+        a.gpe0_len = rd(t + 92);
         a.pm1a_cnt = rd::<u32>(t + 64) as u16;
         a.pm1a_evt = rd::<u32>(t + 56) as u16;
         a.pm_tmr = rd::<u32>(t + 76) as u16;
@@ -81,6 +134,7 @@ unsafe fn fadt(a: &mut Acpi, t: u64) {
         a.facs = rd::<u32>(t + 36) as u64;
         if len >= 140 { let x: u64 = rd(t + 132); if x != 0 { a.facs = x; } }
         let flags: u32 = rd(t + 112);
+        a.fadt_flags = flags;
         if len >= 129 && flags & (1 << 10) != 0 {
             a.reset = Some((rd(t + 116), rd(t + 120), rd(t + 128)));
         }
@@ -91,6 +145,7 @@ unsafe fn fadt(a: &mut Acpi, t: u64) {
             let dl: u32 = rd(dsdt + 4);
             a.slp_typ_a = sleep_type(dsdt, dl, b"_S5_").unwrap_or(0);
             a.slp_typ_s3 = sleep_type(dsdt, dl, b"_S3_");
+            if (36..=4 << 20).contains(&dl) && mapped(dsdt, dl as u64) { scan_aml(core::slice::from_raw_parts((dsdt + 36) as *const u8, dl as usize - 36), &mut a.devices); }
         }
     }
 }

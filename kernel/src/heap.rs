@@ -134,6 +134,14 @@ unsafe impl GlobalAlloc for Hardened {
     }
 }
 
+/// A zeroed 4 KiB frame, or None at once if the heap is busy or full: for paths that must not wait for the heap
+/// lock (a page fault on the CPU whose kernel task may hold it).
+pub fn frame_nowait() -> Option<u64> {
+    let l = Layout::from_size_align(4096, 4096).unwrap();
+    let p = INNER.try_lock()?.allocate_first_fit(l).ok()?.as_ptr();
+    unsafe { core::ptr::write_bytes(p, 0, 4096) };
+    Some(p as u64)
+}
 /// Sets up the heap; `seed` (from the CPU's random generator when it has one) makes the cookies unpredictable.
 pub unsafe fn init(start: *mut u8, size: usize, seed: Option<u64>) {
     if let Some(s) = seed { SECRET.store(s | 1, Ordering::Relaxed); }

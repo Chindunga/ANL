@@ -244,6 +244,8 @@ pub struct Video {
     pub presented: u64,
     pub dropped: u64,
     pub max_skew_us: u64,
+    /// The picture that was presented latest (index in presentation order).
+    pub latest_frame: usize,
 }
 
 fn first_slice(kind: Kind, b: &[u8]) -> bool {
@@ -277,7 +279,7 @@ impl Video {
         }
         let codec = Codec::new(kind, shape);
         Ok(Self { kind, has_muted_audio, audio, shape, nals, pts, duration_us, codec, next: 0, eof: false,
-            queue: VecDeque::new(), shown: 0, presented: 0, dropped: 0, max_skew_us: 0 })
+            queue: VecDeque::new(), shown: 0, presented: 0, dropped: 0, max_skew_us: 0, latest_frame: 0 })
     }
 
     pub fn description(&self) -> String {
@@ -294,6 +296,7 @@ impl Video {
         self.presented = 0;
         self.dropped = 0;
         self.max_skew_us = 0;
+        self.latest_frame = 0;
     }
 
     pub fn ready(&self) -> bool { !self.queue.is_empty() }
@@ -353,7 +356,8 @@ impl Video {
         }
         if let Some(p) = latest {
             self.presented += 1;
-            self.max_skew_us = self.max_skew_us.max(clock.saturating_sub(self.pts[self.shown - 1]));
+            let late = clock.saturating_sub(self.pts[self.shown - 1]);
+            if late > self.max_skew_us { self.max_skew_us = late; self.latest_frame = self.shown - 1; }
             p.rgb(self.shape, pixels).map(Some)
         } else { Ok(None) }
     }

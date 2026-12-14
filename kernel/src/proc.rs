@@ -95,6 +95,8 @@ struct Task {
     kstack: Option<Box<[u8]>>, space: Option<Space>,
     out: [u8; OUT], head: usize, tail: usize,
     ticks: u64, started: u64, code: i64, fault: (u64, u64, u64),
+    /// User stack pointer and flags at a fault, and the program image: load bias and its executable span.
+    fault_ctx: (u64, u64), image: (u64, u64, u64),
     /// CPU it is running on now, CPU it may run on (NONE = any user CPU), last CPU.
     on: u8, pin: u8, last: u8, idle: bool,
     /// Blocking request: (ptr, len, reply ptr, reply cap) and whether the kernel took it.
@@ -187,7 +189,7 @@ fn text(b: &[u8; 16]) -> String { String::from_utf8_lossy(&b[..b.iter().position
 fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
     Task { pid, uid, name: fixed(name), user: fixed(user), ruid: uid, suid: uid, ruser: fixed(user), suser: fixed(user), state: State::Ready, rsp: 0, cr3: paging::kernel_root(), kstack_top: 0,
         kstack: None, space: None, out: [0; OUT], head: 0, tail: 0, ticks: 0, started: TICKS.load(Ordering::Relaxed), code: 0,
-        fault: (0, 0, 0), on: NONE, pin: NONE, last: NONE, idle: false, req: (0, 0, 0, 0), taken: false, died: 0, declared: 0,
+        fault: (0, 0, 0), fault_ctx: (0, 0), image: (0, 0, 0), on: NONE, pin: NONE, last: NONE, idle: false, req: (0, 0, 0, 0), taken: false, died: 0, declared: 0,
         nice: 0, vrun: 0, app: false,
         parent: 0, group: pid, share: 0, prio: 1, wait: 0, cpu_limit: 0, tls: 0, svc: 0, hbase: 0, req2: (0, 0), nowait: 0, guard: false, pagein: 0, pwait: (0, 0, 0),
         heap: 0, mbox: [[0; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [0; sysabi::MSG_DEPTH], mhead: 0, mcount: 0,
@@ -1327,7 +1329,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                     let huge = flags & sysabi::MAP_HUGE != 0;
                     if huge && (flags & !(sysabi::MAP_HUGE | sysabi::MAP_POPULATE) != 0 || len % (sysabi::HUGE_PAGES * 4096) != 0) { f.rax = Errno::Inval.ret(); return rsp; }
                     let both = flags & sysabi::MAP_SHM != 0 && flags & sysabi::MAP_FILE != 0;
-                    if len == 0 || len > sysabi::MMAP_MAX_PAGES * 4096 || prot & !3 != 0 || prot & 1 == 0 || flags & !known != 0 || both
+                    if len == 0 || len > s.tasks[cur].as_ref().and_then(|t| t.sp()).map_or(sysabi::MMAP_MAX_PAGES, |sp| sp.map_limit) * 4096 || prot & !3 != 0 || prot & 1 == 0 || flags & !known != 0 || both
                         || (flags & sysabi::MAP_PRIVATE != 0 && flags & sysabi::MAP_SHM == 0) { f.rax = Errno::Inval.ret(); return rsp; }
                     if flags & sysabi::MAP_FILE != 0 && (extra == 0 || extra > 255 || !readable(&s, obj, extra)) { f.rax = Errno::Fault.ret(); return rsp; }
                     (len, prot, flags, obj, (extra, hint))
@@ -1641,7 +1643,12 @@ pub fn demand_fault(f: &x86_64::structures::idt::InterruptStackFrame, addr: u64,
         paging::Fault::NoFrame => {
             let now = TICKS.load(Ordering::Relaxed);
             let t = s.tasks[cur].as_mut().unwrap();
-            if t.nowait == 0 { t.nowait = now.max(1); Resolved::Handled } else if now > t.nowait + 200 { Resolved::Oom } else { Resolved::Handled }
+            let r = if t.nowait == 0 { t.nowait = now.max(1); Resolved::Handled } else if now > t.nowait + 200 { Resolved::Oom } else { Resolved::Handled };
+            // The pool ran dry between two desktop passes: take a few frames here, without waiting for any lock,
+            // rather than leave the program stalled until the next pass.
+            drop(s);
+            if matches!(r, Resolved::Handled) { paging::pool_refill_nowait(32); }
+            r
         }
         paging::Fault::Wait => {
             let now = TICKS.load(Ordering::Relaxed);
@@ -1683,6 +1690,7 @@ pub fn user_fault_code(f: &mut x86_64::structures::idt::InterruptStackFrame, kin
         });
         let (kind, exit) = if cfi { (FAULT_CFI, sysabi::EXIT_CFI) } else { (kind, exit) };
         t.fault = (kind, addr, rip);
+        t.fault_ctx = (f.stack_pointer.as_u64(), f.cpu_flags.bits());
         t.code = exit;
         t.kstack_top
     };
@@ -1755,6 +1763,17 @@ pub fn set_boot_unix(now: u64) { BOOT_UNIX.store(now.saturating_sub(TICKS.load(O
 /// start it, or write mapped bytes back.
 pub enum FileOp<'a> { Map, MapWrite, Exec, Write(&'a [u8]) }
 pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> Result<u32, Errno>, filer: &mut dyn FnMut(u32, &str, u32, &str, FileOp) -> Result<Vec<u8>, Errno>) {
+    serve_memory_of(None, spawner, filer)
+}
+
+/// `serve_memory` for one process only (its requests that need files or new processes are refused): for kernel
+/// code that waits on a program it started, while the desktop loop is not running.
+pub fn serve_memory_only(pid: u32) {
+    serve_memory_of(Some(pid), &mut |_, _, _, _| Err(Errno::Perm), &mut |_, _, _, _, _| Err(Errno::Perm));
+    flush_kick();
+}
+
+fn serve_memory_of(only: Option<u32>, spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> Result<u32, Errno>, filer: &mut dyn FnMut(u32, &str, u32, &str, FileOp) -> Result<Vec<u8>, Errno>) {
     struct Job { pid: u32, kind: u8, name: String, uid: u32, user: String, req: (u64, u64, u64, u64), group: u32, share: usize, cr3: u64, prio: u8, nice: i8, tname: [u8; 16], data: Vec<u8> }
     paging::pool_refill();
     let mut jobs: Vec<Job> = Vec::new();
@@ -1774,6 +1793,7 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> R
             };
             let Some(t) = s.tasks[i].as_mut() else { continue };
             if t.state != State::Grow || t.taken || t.on != NONE { continue; }
+            if only.is_some_and(|p| t.group != p) { continue; }
             t.taken = true;
             let (pid, uid, svc, req, req2) = (t.pid, t.uid, t.svc, t.req, t.req2);
             let pages = req.0;
@@ -2117,6 +2137,7 @@ fn make_thread(name: &[u8; 16], uid: u32, user: &str, req: (u64, u64, u64, u64),
         // The filter is the process's: set before the thread can run.
         if let Some(l) = s.tasks.iter().flatten().find(|l| l.pid == group) {
             t.allow = l.allow; t.strict = l.strict; t.veil = l.veil.clone();
+            t.image = l.image;
             (t.uid, t.user, t.ruid, t.ruser, t.suid, t.suser) = (l.uid, l.user, l.ruid, l.ruser, l.suid, l.suser);
         }
         s.tasks[slot] = Some(t); woke();
@@ -2153,6 +2174,76 @@ pub fn answer(pid: u32, f: impl FnOnce(&mut Space) -> (u64, Option<(u64, Vec<u8>
     })
 }
 
+/// (load bias, start, end) of the executable segments of a checked ELF image, for crash reports.
+fn image_span(elf: &[u8], pie_bias: u64) -> (u64, u64, u64) {
+    let u16_at = |o: usize| elf.get(o..o + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]) as u64);
+    let u64_at = |o: usize| elf.get(o..o + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
+    let bias = if u16_at(16) == 3 { pie_bias } else { 0 };
+    let (off, size, count) = (u64_at(32) as usize, u16_at(54) as usize, u16_at(56) as usize);
+    let (mut lo, mut hi) = (u64::MAX, 0);
+    for i in 0..count.min(64) {
+        let ph = off + i * size;
+        let kind = elf.get(ph..ph + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+        let flags = elf.get(ph + 4..ph + 8).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+        if kind != 1 || flags & 1 == 0 { continue; }
+        let (va, mem) = (u64_at(ph + 16), u64_at(ph + 40));
+        lo = lo.min(va); hi = hi.max(va + mem);
+    }
+    if hi == 0 { (bias, 0, 0) } else { (bias, bias + lo, bias + hi) }
+}
+
+/// Crash reports of processes stopped by a fault, waiting for the kernel task to write them: (name, pid, text).
+static CRASHES: spin::Mutex<Vec<(String, u32, String)>> = spin::Mutex::new(Vec::new());
+/// Stack words a crash report shows.
+const CRASH_STACK_WORDS: u64 = 32;
+/// Stack words searched for return addresses into the program.
+const CRASH_SCAN_WORDS: u64 = 2048;
+
+/// Reports waiting to be written (taken once).
+pub fn take_crashes() -> Vec<(String, u32, String)> { without_interrupts(|| core::mem::take(&mut *CRASHES.lock())) }
+
+/// A crash report for a task stopped by a fault: what happened, where in the program (as an offset into the
+/// ELF file's addresses, so `addr2line` on the unstripped build finds the line), the registers the fault left,
+/// the top of the stack and the words further up that point into the program's code (likely return addresses).
+fn crash_report(t: &Task, what: &str) -> String {
+    use core::fmt::Write;
+    let (kind, addr, rip) = t.fault;
+    let (rsp, flags) = t.fault_ctx;
+    let (bias, lo, hi) = t.image;
+    let in_code = |a: u64| lo != 0 && (lo..hi).contains(&a);
+    let mut r = String::new();
+    let _ = writeln!(r, "AuroraOS crash report");
+    let _ = writeln!(r, "program   {} (pid {}, user {} uid {})", text(&t.name), t.pid, text(&t.user), t.uid);
+    let _ = writeln!(r, "fault     {} (kind {:#x}){}", what, kind, if t.guard { ", a guard page: stack or mapping overflow" } else { "" });
+    let _ = writeln!(r, "at        rip {:#x}{}", rip, if in_code(rip) { format!(" = program offset {:#x}", rip - bias) } else { String::from(" (outside the program's code)") });
+    let _ = writeln!(r, "touching  {:#x}", addr);
+    let _ = writeln!(r, "registers rsp {:#x} rflags {:#x}", rsp, flags);
+    let _ = writeln!(r, "image     code {:#x}..{:#x}, load bias {:#x}", lo, hi, bias);
+    let _ = writeln!(r, "ran       {} ms, {} ms on CPU", (TICKS.load(Ordering::Relaxed).saturating_sub(t.started)) * 10, t.ticks * 10);
+    let Some(sp) = t.sp() else { return r };
+    let word = |a: u64| -> Option<u64> {
+        if a & 7 != 0 || a & 0xFFF > 0xFF8 { return None; }
+        sp.translate(a).map(|p| unsafe { core::ptr::read_unaligned(p as *const u64) })
+    };
+    let _ = writeln!(r, "stack (from rsp)");
+    for i in 0..CRASH_STACK_WORDS {
+        let a = rsp.wrapping_add(i * 8);
+        match word(a) {
+            Some(v) => { let _ = writeln!(r, "  {:#x}: {:#018x}{}", a, v, if in_code(v) { format!("  <- program offset {:#x}", v - bias) } else { String::new() }); }
+            None => { let _ = writeln!(r, "  {:#x}: (not mapped)", a); break; }
+        }
+    }
+    let _ = writeln!(r, "likely return addresses (stack words into the program's code)");
+    let mut found = 0;
+    for i in 0..CRASH_SCAN_WORDS {
+        let a = rsp.wrapping_add(i * 8);
+        let Some(v) = word(a) else { break };
+        if in_code(v) { let _ = writeln!(r, "  #{:<2} program offset {:#x} (at stack {:#x})", found, v - bias, a); found += 1; if found == 24 { break; } }
+    }
+    if found == 0 { let _ = writeln!(r, "  none found"); }
+    r
+}
+
 fn spawn_as(name: &str, elf: &[u8], uid: u32, user: &str, held: bool) -> Result<u32, String> {
     let mut sp = Space::new().ok_or_else(|| String::from("address space allocation failed"))?;
     // Address-space layout randomisation. Each region moves by a random number of pages inside its own
@@ -2163,7 +2254,9 @@ fn spawn_as(name: &str, elf: &[u8], uid: u32, user: &str, held: bool) -> Result<
     //   clock  240 GiB + 24 bits (up to 64 GiB)
     //   stack  508 GiB - 24 bits (down to 444 GiB), and the first stack pointer 8 more bits into its page
     let rnd = |bits: u32| aurora_crypto::rng::u64() & ((1u64 << bits) - 1);
-    let entry = load(elf, &mut sp, rnd(ASLR_IMAGE_BITS) * 4096).map_err(String::from)?;
+    let slide = rnd(ASLR_IMAGE_BITS) * 4096;
+    let entry = load(elf, &mut sp, slide).map_err(String::from)?;
+    let image = image_span(elf, LOAD_BIAS + slide);
     let stack_top = STACK_TOP - rnd(ASLR_STACK_BITS) * 4096;
     for i in 1..=USTACK_PAGES { sp.map_user(stack_top - i * 4096, true, false).map_err(String::from)?; }
     sp.add_guard(stack_top - (USTACK_PAGES + 1) * 4096);
@@ -2200,6 +2293,7 @@ fn spawn_as(name: &str, elf: &[u8], uid: u32, user: &str, held: bool) -> Result<
         t.rsp = fp; t.cr3 = root; t.kstack_top = top; t.kstack = Some(kstack); t.space = Some(sp);
         // The anonymous region starts at a random page offset (see the layout above).
         t.hbase = hbase;
+        t.image = image;
         s.tasks[slot] = Some(t); woke();
         Ok(pid)
     })
@@ -2209,6 +2303,8 @@ fn find(s: &mut Sched, pid: u32) -> Option<&mut Task> { s.tasks.iter_mut().flatt
 
 /// Writes `data` into a blocked task's user buffer and wakes it with `ret` in rax.
 fn complete(t: &mut Task, ptr: u64, cap: u64, data: &[u8], ret: u64) {
+    // Ended while the kernel task served it (`end` from another CPU or the desktop): it stays ended.
+    if t.state == State::Dead { return; }
     if let Some(sp) = t.sp() {
         for (i, &b) in data.iter().take(cap as usize).enumerate() {
             match sp.translate_w(ptr + i as u64) { Some(a) => unsafe { *(a as *mut u8) = b }, None => break }
@@ -2440,6 +2536,66 @@ pub fn app_of(pid: u32) -> Option<(String, u16)> {
     without_interrupts(|| { let mut s = SCHED.lock(); find(&mut s, pid).map(|t| (text(&t.name), t.declared)) })
 }
 
+/// Copies `out.len()` bytes at `addr` out of process `pid`'s memory, a page at a time. False if the
+/// process is gone or a page is not mapped.
+pub fn peek(pid: u32, addr: u64, out: &mut [u8]) -> bool {
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        let Some(t) = find(&mut s, pid) else { return false };
+        if t.state == State::Dead { return false; }
+        let Some(sp) = t.sp() else { return false };
+        let mut done = 0;
+        while done < out.len() {
+            let va = addr.wrapping_add(done as u64);
+            let n = ((4096 - (va & 0xFFF)) as usize).min(out.len() - done);
+            let Some(pa) = sp.translate(va) else { return false };
+            unsafe { core::ptr::copy_nonoverlapping(pa as *const u8, out[done..].as_mut_ptr(), n) };
+            done += n;
+        }
+        true
+    })
+}
+
+/// Copies `data` into process `pid`'s memory at `addr`, a page at a time; every page must be mapped writable.
+pub fn poke(pid: u32, addr: u64, data: &[u8]) -> bool {
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        let Some(t) = find(&mut s, pid) else { return false };
+        if t.state == State::Dead { return false; }
+        let Some(sp) = t.sp() else { return false };
+        let mut done = 0;
+        while done < data.len() {
+            let va = addr.wrapping_add(done as u64);
+            let n = ((4096 - (va & 0xFFF)) as usize).min(data.len() - done);
+            let Some(pa) = sp.translate_w(va) else { return false };
+            unsafe { core::ptr::copy_nonoverlapping(data[done..].as_ptr(), pa as *mut u8, n) };
+            done += n;
+        }
+        true
+    })
+}
+
+/// Takes the lines process `pid` has written so far (they do not reach the kernel log).
+pub fn take_lines(pid: u32) -> Vec<String> {
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        let Some(t) = find(&mut s, pid) else { return Vec::new() };
+        let mut buf = Vec::new();
+        while t.tail != t.head { buf.push(t.out[t.tail]); t.tail = (t.tail + 1) % OUT; }
+        String::from_utf8_lossy(&buf).split('\n').filter(|l| !l.is_empty()).map(String::from).collect()
+    })
+}
+
+/// Sets the priority class of a process the kernel started (before it runs).
+pub fn set_prio(pid: u32, prio: u64) {
+    without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, pid) { t.prio = prio.min(sysabi::PRIO_HIGH) as u8; } })
+}
+
+/// Raises the pages a process the kernel started may map (before it runs).
+pub fn set_map_limit(pid: u32, pages: u64) {
+    without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, pid) { if let Some(sp) = t.sp_mut() { sp.map_limit = pages; } } })
+}
+
 pub fn alive(pid: u32) -> bool {
     without_interrupts(|| { let mut s = SCHED.lock(); find(&mut s, pid).map(|t| t.state != State::Dead).unwrap_or(false) })
 }
@@ -2499,6 +2655,8 @@ pub fn collect() -> Vec<(u32, u32, String)> {
             format!("\u{3}{} (pid {}) was ended: the system ran out of memory and this process held the most ({} pages); nothing else was affected", name, t.pid, pages)
         } else if t.fault.0 != 0 {
             let what = match t.fault.0 { 14 => "page fault", 13 => "general protection fault", 6 => "invalid opcode", FAULT_DIVIDE => "divide error", FAULT_CFI => "control-flow integrity violation (an indirect call to a function of the wrong type)", _ => "fault" };
+            let report = crash_report(&t, what);
+            without_interrupts(|| { let mut c = CRASHES.lock(); if c.len() < 8 { c.push((name.clone(), t.pid, report)); } });
             format!("\u{3}{} (pid {}) was stopped: {} at {:#x} touching {:#x}{}; nothing else was affected", name, t.pid, what, t.fault.2, t.fault.1, if t.guard { " (a guard page: stack or mapping overflow)" } else { "" })
         } else if t.code == -9 {
             format!("\u{2}{} (pid {}) ended by request after {} ms", name, t.pid, ms)

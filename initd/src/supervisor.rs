@@ -53,6 +53,8 @@ pub enum State {
     Blocked,
     /// Stopped by an admin; never auto-started.
     Stopped,
+    /// A timed job waiting for its next run.
+    Waiting { until: u64 },
 }
 
 impl State {
@@ -68,6 +70,7 @@ impl State {
             State::Failed => "failed",
             State::Blocked => "blocked",
             State::Stopped => "stopped",
+            State::Waiting { .. } => "waiting",
         }
     }
 }
@@ -78,6 +81,7 @@ impl fmt::Display for State {
             State::Starting { pid, .. } => write!(f, "starting (pid {})", pid),
             State::Running { pid, .. } => write!(f, "running (pid {})", pid),
             State::Backoff { until } => write!(f, "backoff (until {} ms)", until),
+            State::Waiting { until } => write!(f, "waiting (next run at {} ms)", until),
             other => f.write_str(other.name()),
         }
     }
@@ -159,7 +163,7 @@ impl Supervisor {
         self.state
             .iter()
             .filter_map(|s| match s {
-                State::Backoff { until } => Some(*until),
+                State::Backoff { until } | State::Waiting { until } => Some(*until),
                 State::Starting { deadline, .. } => Some(*deadline),
                 _ => None,
             })
@@ -234,7 +238,10 @@ impl Supervisor {
             }
             Event::Start { name } => {
                 if let Some(i) = self.graph.index_of(&name) {
-                    if matches!(
+                    // A timed job that is waiting runs now (its schedule continues from this run).
+                    if matches!(self.state[i], State::Waiting { .. }) && !self.dep_broken(i) {
+                        self.launch(i, p);
+                    } else if matches!(
                         self.state[i],
                         State::Stopped | State::Failed | State::Done | State::Blocked
                     ) {
@@ -328,6 +335,13 @@ impl Supervisor {
                         self.launch(i, p);
                     }
                 }
+                State::Waiting { until } => {
+                    if dep_broken {
+                        self.state[i] = State::Blocked;
+                    } else if p.now_ms() >= until {
+                        self.launch(i, p);
+                    }
+                }
                 State::Stopping { .. } | State::Done | State::Failed | State::Stopped => {}
             }
         }
@@ -388,7 +402,9 @@ impl Supervisor {
     }
 
     fn activate<P: Platform>(&mut self, i: usize, p: &mut P) {
-        if self.units[i].on_demand {
+        if let Some(t) = self.units[i].timer {
+            self.state[i] = State::Waiting { until: p.now_ms().saturating_add(t.first_ms) };
+        } else if self.units[i].on_demand {
             self.state[i] = State::Idle;
         } else {
             self.launch(i, p);
@@ -412,6 +428,13 @@ impl Supervisor {
 
     fn on_exit(&mut self, i: usize, code: i32, since: u64, now: u64) {
         let u = &self.units[i];
+        // A timed job waits for its next run whatever this one returned (failures are in the log); a run that
+        // took longer than the period starts the next at once, never two together.
+        if let Some(t) = u.timer.filter(|t| t.every_ms > 0) {
+            if code == 0 { self.failures[i] = 0; } else { self.failures[i] += 1; }
+            self.state[i] = State::Waiting { until: since.saturating_add(t.every_ms).max(now) };
+            return;
+        }
         if code == 0 && (u.on_demand || u.kind == Kind::Oneshot) {
             self.failures[i] = 0;
             self.state[i] = if u.on_demand { State::Idle } else { State::Done };
@@ -647,6 +670,48 @@ mod tests {
         s.handle(Event::Ready { pid: p }, &mut m);
         s.handle(Event::Ready { pid: 9999 }, &mut m);
         assert_eq!(m.spawned, ["db", "app"]);
+    }
+
+    #[test]
+    fn timed_job_runs_on_schedule_and_on_request() {
+        let mut job = unit("tick", &[]);
+        job.kind = Kind::Oneshot;
+        job.timer = Some(crate::unit::Timer { first_ms: 1000, every_ms: 5000 });
+        let mut s = Supervisor::new(vec![job]).unwrap();
+        let mut m = Mock::new();
+        s.boot(&mut m);
+        assert_eq!(s.state_of("tick"), Some(State::Waiting { until: 1000 }));
+        assert_eq!(s.next_wakeup(), Some(1000));
+        m.now = 999;
+        s.tick(&mut m);
+        assert!(m.spawned.is_empty());
+        m.now = 1000;
+        s.tick(&mut m);
+        let first = s.pid_of("tick").unwrap();
+        // Still running when the next run falls due: not started twice.
+        m.now = 7000;
+        s.tick(&mut m);
+        assert_eq!(m.spawned.len(), 1);
+        // The overdue run starts at once after the long one ends.
+        s.handle(Event::Exited { pid: first, code: 0 }, &mut m);
+        assert_eq!(m.spawned.len(), 2);
+        let second = s.pid_of("tick").unwrap();
+        // A failed run keeps the schedule: next one period after it started.
+        m.now = 7100;
+        s.handle(Event::Exited { pid: second, code: 3 }, &mut m);
+        assert_eq!(s.state_of("tick"), Some(State::Waiting { until: 12_000 }));
+        assert_eq!(s.health(), Health::Healthy);
+        // `start` runs a waiting job now; `stop` ends the schedule.
+        s.handle(Event::Start { name: "tick".into() }, &mut m);
+        assert_eq!(m.spawned.len(), 3);
+        let third = s.pid_of("tick").unwrap();
+        s.handle(Event::Exited { pid: third, code: 0 }, &mut m);
+        assert_eq!(s.state_of("tick"), Some(State::Waiting { until: 12_100 }));
+        s.handle(Event::Stop { name: "tick".into() }, &mut m);
+        assert_eq!(s.state_of("tick"), Some(State::Stopped));
+        m.now = 20_000;
+        s.tick(&mut m);
+        assert_eq!(m.spawned.len(), 3);
     }
 
     #[test]

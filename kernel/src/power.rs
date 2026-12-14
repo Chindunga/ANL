@@ -181,6 +181,13 @@ pub fn status(acpi: Option<&crate::drivers::acpi::Acpi>) -> Vec<String> {
         }
         None => v.push(String::from("  no ACPI tables")),
     }
+    if let Some(a) = acpi {
+        v.push(format!("  devices  {}", crate::acpi_events::describe(a)));
+        v.push(String::from("  thermal  no readings: temperatures, batteries and fans need AML methods, and the kernel has no AML interpreter"));
+        for l in crate::acpi_events::recent() { v.push(format!("  event    {}", l)); }
+    }
+    v.extend(crate::runtime_pm::report());
+    v.extend(crate::iommu::report());
     v.push(format!("  slept    {} time(s) since boot{}", SLEEPS.load(Ordering::Relaxed),
         { let l = LAST.lock(); if l.is_empty() { String::new() } else { format!("; last: {}", l) } }));
     v
@@ -259,6 +266,7 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, desktop: &mut aurora_gfx::Desktop, fb
     // Devices lost power: bring them back.
     let mut log: Vec<String> = Vec::new();
     if fb.shadow {
+        crate::iommu::resume();
         crate::udrv::resume();
         log.push(String::from("[ ok ] resume: screen buffer kept; display driver asked to set its device up again"));
     } else {

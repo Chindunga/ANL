@@ -21,8 +21,84 @@ fn now() -> Instant { Instant::from_millis((ticks() * 10) as i64) }
 fn v4(a: [u8; 4]) -> IpAddress { IpAddress::Ipv4(Ipv4Address::from(a)) }
 fn oct(a: Ipv4Address) -> [u8; 4] { a.octets() }
 
+// ---------------------------------------------------------------- firewall
+/// What a rule matches.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Proto { Tcp, Udp, Icmp, Any }
+
+/// One inbound rule. Without a port it covers ports below `EPHEMERAL` (and all of ICMP), so replies to this
+/// machine's own connections, which arrive on its ephemeral ports, still pass.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Rule { pub allow: bool, pub proto: Proto, pub port: Option<u16> }
+
+pub const EPHEMERAL: u16 = 49152;
+const FW_RULES: usize = 32;
+
+/// Inbound IPv4 filter, applied to every frame before smoltcp sees it. Rules are tried in order; the first that
+/// matches decides; with none matching the frame passes. ARP and non-IPv4 frames always pass.
+#[derive(Default)]
+pub struct Firewall { pub rules: Vec<Rule>, pub passed: u64, pub dropped: u64, pub log: Vec<String>, logged_at: u64, quiet: u64 }
+
+impl Firewall {
+    /// (protocol, source, destination port) of an IPv4 frame, or None for frames the firewall does not judge.
+    fn classify(f: &[u8]) -> Option<(Proto, [u8; 4], Option<u16>)> {
+        if f.len() < 34 || f[12..14] != [0x08, 0x00] { return None; }
+        let ip = &f[14..];
+        let ihl = ((ip[0] & 0xF) as usize) * 4;
+        if ip[0] >> 4 != 4 || ihl < 20 || ip.len() < ihl { return None; }
+        let src = [ip[12], ip[13], ip[14], ip[15]];
+        let first = u16::from_be_bytes([ip[6], ip[7]]) & 0x1FFF == 0;
+        let port = |t: &[u8]| if first && t.len() >= 4 { Some(u16::from_be_bytes([t[2], t[3]])) } else { None };
+        Some(match ip[9] {
+            1 => (Proto::Icmp, src, None),
+            6 => (Proto::Tcp, src, port(&ip[ihl..])),
+            17 => (Proto::Udp, src, port(&ip[ihl..])),
+            _ => (Proto::Any, src, None),
+        })
+    }
+
+    /// Whether `rule` covers a packet.
+    pub fn matches(rule: &Rule, proto: Proto, port: Option<u16>) -> bool {
+        if rule.proto != Proto::Any && rule.proto != proto { return false; }
+        match (rule.port, port) {
+            (Some(p), Some(d)) => p == d,
+            (Some(_), None) => false,
+            (None, Some(d)) => d < EPHEMERAL,
+            (None, None) => true,
+        }
+    }
+
+    /// True if the frame may go to the stack.
+    pub fn admit(&mut self, f: &[u8]) -> bool {
+        let Some((proto, src, port)) = Self::classify(f) else { self.passed += 1; return true };
+        let allow = self.rules.iter().find(|r| Self::matches(r, proto, port)).is_none_or(|r| r.allow);
+        if allow { self.passed += 1; return true; }
+        self.dropped += 1;
+        // At most one log line a second; the rest are counted.
+        let t = ticks();
+        if t >= self.logged_at + 100 || self.logged_at == 0 {
+            let more = if self.quiet > 0 { format!(" ({} more dropped since the last line)", self.quiet) } else { String::new() };
+            self.log.push(format!("firewall: dropped {} from {}{}{}", name(proto), ip_str(&src), port.map(|p| format!(" to port {}", p)).unwrap_or_default(), more));
+            self.logged_at = t;
+            self.quiet = 0;
+        } else { self.quiet += 1; }
+        false
+    }
+
+    /// Adds a rule in front of the others (the newest decides). False if the list is full.
+    pub fn add(&mut self, r: Rule) -> bool {
+        self.rules.retain(|x| (x.proto, x.port) != (r.proto, r.port));
+        if self.rules.len() >= FW_RULES { return false; }
+        self.rules.insert(0, r);
+        true
+    }
+}
+
+pub fn name(p: Proto) -> &'static str { match p { Proto::Tcp => "tcp", Proto::Udp => "udp", Proto::Icmp => "icmp", Proto::Any => "any" } }
+pub fn parse_proto(s: &str) -> Option<Proto> { match s { "tcp" => Some(Proto::Tcp), "udp" => Some(Proto::Udp), "icmp" => Some(Proto::Icmp), "any" => Some(Proto::Any), _ => None } }
+
 // ---------------------------------------------------------------- phy glue
-struct Phy<'a>(&'a mut UserNic);
+struct Phy<'a>(&'a mut UserNic, &'a mut Firewall);
 struct Rx(Vec<u8>);
 struct Tx<'a>(&'a mut UserNic);
 
@@ -40,7 +116,12 @@ impl phy::TxToken for Tx<'_> {
 impl phy::Device for Phy<'_> {
     type RxToken<'b> = Rx where Self: 'b;
     type TxToken<'b> = Tx<'b> where Self: 'b;
-    fn receive(&mut self, _: Instant) -> Option<(Rx, Tx<'_>)> { let p = self.0.recv()?; Some((Rx(p), Tx(&mut *self.0))) }
+    fn receive(&mut self, _: Instant) -> Option<(Rx, Tx<'_>)> {
+        loop {
+            let p = self.0.recv()?;
+            if self.1.admit(&p) { return Some((Rx(p), Tx(&mut *self.0))); }
+        }
+    }
     fn transmit(&mut self, _: Instant) -> Option<Tx<'_>> { Some(Tx(&mut *self.0)) }
     fn capabilities(&self) -> DeviceCapabilities {
         let mut c = DeviceCapabilities::default();
@@ -52,7 +133,15 @@ impl phy::Device for Phy<'_> {
 }
 
 /// Answer from a DNS lookup.
-pub struct Dns { pub addrs: Vec<[u8; 4]>, pub ms: u64 }
+pub struct Dns { pub addrs: Vec<[u8; 4]>, pub ms: u64, /// Seconds left in the cache, when the answer came from it.
+    pub cached: Option<u64> }
+
+/// Answers are kept this long (smoltcp does not pass the records' TTL on), for up to `DNS_CACHE` names.
+/// A name that was not found is remembered for `DNS_NEGATIVE_S`.
+pub const DNS_TTL_S: u64 = 60;
+const DNS_NEGATIVE_S: u64 = 10;
+const DNS_CACHE: usize = 32;
+struct Cached { name: String, addrs: Vec<[u8; 4]>, until: u64 }
 
 /// HTTP server connection slot.
 struct Conn { h: SocketHandle, req: Vec<u8>, out: Vec<u8>, sent: usize, closing: bool, peer: String }
@@ -70,6 +159,8 @@ pub struct Net {
     pub lease: Option<u32>,
     pub events: Vec<String>,
     pub serve: Option<Server>,
+    pub firewall: Firewall,
+    dns_cache: Vec<Cached>, dns_hits: u64, dns_misses: u64,
     next_port: u16,
 }
 
@@ -77,11 +168,12 @@ impl Net {
     pub fn new(mut nic: UserNic) -> Net {
         let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(nic.mac)));
         cfg.random_seed = aurora_crypto::rng::u64();
-        let iface = Interface::new(cfg, &mut Phy(&mut nic), now());
+        let mut firewall = Firewall::default();
+        let iface = Interface::new(cfg, &mut Phy(&mut nic, &mut firewall), now());
         let mut sockets = SocketSet::new(Vec::new());
         let dhcp = sockets.add(dhcpv4::Socket::new());
         Net { nic, iface, sockets, dhcp, dns: None, ip: [0; 4], prefix: 0, router: [0; 4], dns_server: [0; 4], server: [0; 4],
-              lease: None, events: Vec::new(), serve: None, next_port: 49152 + (ticks() as u16 & 0x3FFF) }
+              lease: None, events: Vec::new(), serve: None, firewall, dns_cache: Vec::new(), dns_hits: 0, dns_misses: 0, next_port: 49152 + (ticks() as u16 & 0x3FFF) }
     }
 
     fn port(&mut self) -> u16 { self.next_port = if self.next_port >= 65000 { 49152 } else { self.next_port + 1 }; self.next_port }
@@ -90,7 +182,7 @@ impl Net {
     /// applies DHCP configuration changes.
     pub fn poll(&mut self) {
         let t = now();
-        self.iface.poll(t, &mut Phy(&mut self.nic), &mut self.sockets);
+        self.iface.poll(t, &mut Phy(&mut self.nic, &mut self.firewall), &mut self.sockets);
         let ev = match self.sockets.get_mut::<dhcpv4::Socket>(self.dhcp).poll() {
             None => None,
             Some(dhcpv4::Event::Deconfigured) => Some(None),
@@ -138,12 +230,36 @@ impl Net {
         }
     }
 
+    fn remember(&mut self, name: &str, addrs: Vec<[u8; 4]>, secs: u64) {
+        let key = name.to_ascii_lowercase();
+        self.dns_cache.retain(|c| c.name != key);
+        if self.dns_cache.len() >= DNS_CACHE { self.dns_cache.remove(0); }
+        self.dns_cache.push(Cached { name: key, addrs, until: ticks() + secs * 100 });
+    }
+
+    /// Cached names: (name, addresses, seconds left), and the hit and miss counts.
+    pub fn dns_cache(&self) -> (Vec<(String, Vec<[u8; 4]>, u64)>, u64, u64) {
+        let t = ticks();
+        (self.dns_cache.iter().filter(|c| c.until > t).map(|c| (c.name.clone(), c.addrs.clone(), (c.until - t) / 100)).collect(), self.dns_hits, self.dns_misses)
+    }
+
+    pub fn dns_flush(&mut self) { self.dns_cache.clear(); }
+
     /// Waits for the first DHCP lease.
     pub fn dhcp(&mut self, ms: u64) -> bool { self.until(ms, |n| if n.ip != [0; 4] { Some(()) } else { None }).is_some() }
 
     pub fn resolve(&mut self, name: &str) -> Result<Dns, String> {
-        if let Some(ip) = parse_ip(name) { return Ok(Dns { addrs: vec![ip], ms: 0 }); }
+        if let Some(ip) = parse_ip(name) { return Ok(Dns { addrs: vec![ip], ms: 0, cached: None }); }
+        let key = name.to_ascii_lowercase();
+        let now_t = ticks();
+        self.dns_cache.retain(|c| c.until > now_t);
+        if let Some(c) = self.dns_cache.iter().find(|c| c.name == key) {
+            self.dns_hits += 1;
+            if c.addrs.is_empty() { return Err(format!("{}: name not found (cached)", name)); }
+            return Ok(Dns { addrs: c.addrs.clone(), ms: 0, cached: Some((c.until - now_t) / 100) });
+        }
         let Some(h) = self.dns else { return Err(String::from("no DNS server (DHCP did not provide one)")) };
+        self.dns_misses += 1;
         let t0 = ticks();
         let q = {
             let s = self.sockets.get_mut::<dns::Socket>(h);
@@ -155,11 +271,12 @@ impl Net {
         });
         match r {
             None => { self.sockets.get_mut::<dns::Socket>(h).cancel_query(q); Err(format!("no DNS answer for {} within 5 s", name)) }
-            Some(Err(_)) => Err(format!("{}: name not found", name)),
+            Some(Err(_)) => { self.remember(name, Vec::new(), DNS_NEGATIVE_S); Err(format!("{}: name not found", name)) }
             Some(Ok(list)) => {
                 let addrs: Vec<[u8; 4]> = list.iter().filter_map(|a| match a { IpAddress::Ipv4(v) => Some(oct(*v)) }).collect();
                 if addrs.is_empty() { return Err(format!("{}: no IPv4 address", name)); }
-                Ok(Dns { addrs, ms: (ticks() - t0) * 10 })
+                self.remember(name, addrs.clone(), DNS_TTL_S);
+                Ok(Dns { addrs, ms: (ticks() - t0) * 10, cached: None })
             }
         }
     }

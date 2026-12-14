@@ -793,6 +793,29 @@ def boot9():
     wait_for(r"player: open /media/media/song.mp3 [^\n]*MP3 44.1 kHz stereo", n, 60)
     time.sleep(2.0); q.shot("35-player-audio")
     wait_for(r"player: finished /media/media/song.mp3", n, 60)
+    # The decoder runs as its own process: ending it mid-file stops the Player with an error, not the kernel.
+    n = q.mark(); q.mon("sendkey esc", 0.5); wait_for(r"player: closed", n, 30)
+    n = q.mark(); q.type("open /media/media/clip.avi")
+    m = wait_for(r"player: decoding in mediad \(pid (\d+), uid 902, console/memory/messages only\)", n, 60)
+    if m:
+        dpid = m.group(1)
+        for _ in range(4):
+            k = q.mark(); q.mon("sendkey alt-tab", 0.6)
+            if re.search(r"wm: focus Terminal", log()[k:]): break
+        q.type(f"kill {dpid}")
+        wait_for(rf"player: the decoder \(pid {dpid}\) ended; playback of /media/media/clip.avi stopped", n, 30)
+        if re.search(r"player: finished /media/media/clip.avi", log()[n:]):
+            failures.append("player: the clip finished although its decoder was ended")
+        for _ in range(4):
+            k = q.mark(); q.mon("sendkey alt-tab", 0.6)
+            if re.search(r"wm: focus Player", log()[k:]): break
+        k = q.mark(); q.mon("sendkey esc", 0.5); wait_for(r"player: closed", k, 30)
+        for _ in range(4):
+            k = q.mark(); q.mon("sendkey alt-tab", 0.6)
+            if re.search(r"wm: focus Terminal", log()[k:]): break
+        # Something open again for the next step to close.
+        k = q.mark(); q.type("open /media/media/song.mp3")
+        wait_for(r"player: open /media/media/song.mp3", k, 60)
     for ext, label in (("jpg", "JPEG"), ("bmp", "BMP")):
         n = q.mark()
         q.mon("sendkey esc", 0.5)
@@ -1461,6 +1484,11 @@ def process_smoke():
                     r"spawner: no children", r"my parent is \d+", r"priority low, was 1", r"high priority needs the admin", r"child still running",
                     r"spawner: spin killed collected, code -9", r"spawner: burn collected, code -24", r"ninth child refused", r"CPU 0 is reserved", r"pinned to CPU 1", r"CPU now 1"]:
             require(pat, n)
+        # The crash report of spawner's faulting child: program offset, the address it touched, the stack, the file.
+        for pat in [r"crash\| program   crash \(pid \d+, user alice", r"crash\| at        rip 0x[0-9a-f]+ = program offset 0x[0-9a-f]+",
+                    r"crash\| touching  0x100000", r"crash\| stack \(from rsp\)\n(crash\|   0x[0-9a-f]+: 0x[0-9a-f]{16}[^\n]*\n)+",
+                    r"crash\| likely return addresses", r"crash: crash \(pid \d+\) stopped by a fault; report in /var/log/crash/\d{4}-crash-\d+\.txt"]:
+            if not re.search(pat, log()[n:]): failures.append(f"crash report: {pat}")
         # ABI 1.5: signals, process groups and sessions.
         # ABI 1.6 channels: large messages, limits, capability transfer to a child, a wait across sources, closing.
         n = q.mark(); q.run("run chantest"); wait_for(r"chantest: done", n, 120)
@@ -1583,12 +1611,19 @@ def services_smoke():
     powered_off = False
     try:
         require(r"\[ ok \] initd: service manager started as pid 1 \(user system, uid 901\)")
-        for pat in [r"initd\[1\]: supervising as uid 901", r"initd: 6 units, start order: ", r"setup: running \(pid \d+\) -> done",
+        for pat in [r"initd\[1\]: supervising as uid 901", r"initd: 7 units, start order: ", r"setup: running \(pid \d+\) -> done",
                     r"echod: idle -> starting", r"echod\[\d+\]: ready", r"echod: starting \(pid \d+\) -> running",
                     r"echod: init admitted pid \d+", r'echoc\[\d+\]: reply "echo: hello"', r"echoc: running \(pid \d+\) -> done",
                     r"echoc\[\d+\]: refused: not-permitted", r"nosy: running \(pid \d+\) -> failed",
-                    r"flaky: running \(pid \d+\) -> backoff", r"flaky: \S+ [^\n]*-> failed", r"waiter: running \(pid \d+\) -> blocked"]:
+                    r"flaky: running \(pid \d+\) -> backoff", r"flaky: \S+ [^\n]*-> failed", r"waiter: running \(pid \d+\) -> blocked",
+                    # The timed job: waits 2 s, runs, waits for the next run 4 s after the last start, runs again.
+                    r"tick: inactive -> waiting \(next run at \d+ ms\)", r"tick: waiting \(next run at \d+ ms\) -> running \(pid \d+\)",
+                    r"tick: running \(pid \d+\) -> waiting \(next run at \d+ ms\)(.|\n)*tick: waiting \(next run at \d+ ms\) -> running"]:
             require(pat)
+        # The runs keep their period: next run = 4000 ms after the previous run started.
+        runs = [int(x) for x in re.findall(r"initd: \[(\d+) ms\] tick: waiting \(next run at \d+ ms\) -> running", log())]
+        if len(runs) >= 2 and not 3500 <= runs[1] - runs[0] <= 5500:
+            raise RuntimeError(f"timed job ran {runs[1] - runs[0]} ms after the previous run, not about 4000")
         boot = log()
         if re.search(r"echod: ignored pid", boot):
             raise RuntimeError("echod received a message from a client init did not admit")
@@ -1612,7 +1647,11 @@ def services_smoke():
         require(r"echod: running \(pid \d+\) -> stopping", n); require(r"echod: stopping -> stopped", n)
         n = q.mark(); q.run("services start echod", r"asked initd to start echod")
         require(r"echod: stopped -> idle", n)
+        # `services start` runs a waiting timed job at once.
+        n = q.mark(); q.run("services start tick", r"asked initd to start tick")
+        require(r"tick: waiting \(next run at \d+ ms\) -> running \(pid \d+\)", n, 10)
         n = q.mark(); q.run("services", r"Units \(as initd reports them\)")
+        require(r"out:\s+tick\s+(waiting \(next run at \d+ ms\)|running \(pid \d+\))", n)
         require(r"out:\s+echod\s+idle", n); require(r"out:\s+health degraded: flaky, nosy, waiter", n)
         n = q.mark(); q.run("services reload", r"reloading initd \(pid 1\) and every service")
         require(r"initd \(pid 1\) stopped for reload", n)
@@ -2473,7 +2512,154 @@ def elevation_smoke():
         q.quit()
 
 
+def acpi_events_smoke():
+    """ACPI events: the power button (QEMU's system_powerdown) shuts down in order; devices and GPEs are reported."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"acpi workflow did not reach {pat!r}")
+        return m
+    disk = "target/acpi-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    q = Qemu("acpi", args=["-device", "igb"], DISK=disk)
+    off = False
+    try:
+        require(r"\[ ok \] acpi: events on \(SCI \d+ polled, [^)]*\): power button(, sleep button)?; GPE0 \d+ bits at 0x[0-9a-f]+", 0, 240)
+        require(r"\[ ok \] acpi: no thermal zones, no batteries, no AC adapters, no lids, no fans, no power button devices declared in the DSDT/SSDTs", 0, 30)
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        # Runtime power management: QEMU's igb NIC has PCI power management and no AuroraOS driver, so it sleeps.
+        # (QEMU's HD Audio has no PM capability, so the sound card's idle suspend is not exercised here.)
+        m = require(r"\[ ok \] pm: (\S+) \(class 0200\) has no driver: put in D3hot", 0, 10)
+        require(r"\[info\] pm: HD Audio \S+ has no PCI power management capability; it stays on", 0, 10)
+        n = q.mark(); q.run("power status", r"out: [^\n]*thermal  no readings")
+        require(r"out: [^\n]*devices  [^\n]*thermal zone", n, 10)
+        require(r"out: [^\n]*devices  " + re.escape(m.group(1)) + r" \(class 0200\) in D3hot \(no driver\)", n, 10)
+        require(r"out: [^\n]*idle     hlt \(C1\)", n, 10)
+        n = q.mark(); q.run("lspci", r"out: [^\n]*" + re.escape(m.group(1)))
+        # The power button: QEMU raises PWRBTN_STS; the kernel asks initd to stop every unit, then powers off.
+        n = q.mark(); q.mon("system_powerdown", 0.5)
+        for pat in [r"acpi: power button pressed; shutting down in order", r"power off: asking initd \(pid \d+\) to stop every service first",
+                    r"initd: shutdown requested", r"initd \(pid \d+\) stopped every service and exited", r"power off requested \(ACPI S5\)"]:
+            require(pat, n, 60)
+        q.p.wait(60); off = True
+        if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("acpi: [fail] in the serial log")
+    finally:
+        import shutil; shutil.copy(SER, "target/serial-acpi.log")
+        if not off: q.quit()
+
+
+def iommu_smoke():
+    """VT-d: ring-3 drivers' devices are confined to their DMA buffers; DMA outside a domain is blocked and reported."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"iommu workflow did not reach {pat!r}")
+        return m
+    disk = "target/iommu-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    q = Qemu("iommu", args=["-device", "intel-iommu"], DISK=disk)
+    try:
+        require(r"\[ ok \] iommu: VT-d \d+\.\d+ at 0x[0-9a-f]+ on \([34]-level tables", 0, 240)
+        require(r"\[ ok \] iommu: \S+ \(e1000[^)]*\) confined to DMA domain \d+ \(pid \d+\)", 0, 120)
+        # The confined driver still works: its mailbox and rings are in its domain.
+        require(r"drivers: pid \d+ registered its network mailbox", 0, 120)
+        require(r"dhcp: lease 10\.0\.2\.15", 0, 120)
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        n = q.mark(); q.type("kselftest iommu")
+        require(r"kselftest: iommu: \S+ moved to empty domain \d+", n, 30)
+        require(r"kselftest: iommu: iommu: blocked DMA (read|write) by \S+ at 0x[0-9a-f]+", n, 30)
+        require(r"kselftest: iommu: \d+ blocked access\(es\) while confined; codec id before (0x[0-9a-f]+), after \1: ok", n, 30)
+        n = q.mark(); q.run("power status")
+        time.sleep(2)
+        if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("iommu: [fail] in the serial log")
+        if re.search(r"\[deny\] iommu: blocked DMA", log()): failures.append("iommu: a device was blocked in normal use")
+    finally:
+        import shutil; shutil.copy(SER, "target/serial-iommu.log")
+        q.quit()
+
+
+def firewall_smoke():
+    """Inbound IPv4 firewall: rules drop and pass frames before the stack sees them; only the admin changes them."""
+    import urllib.request, urllib.error
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"firewall workflow did not reach {pat!r}")
+        return m
+    def get(path, timeout=6):
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:8081" + path, timeout=timeout) as r: return r.status
+        except urllib.error.HTTPError as e: return e.code
+        except Exception: return 0
+    disk = "target/firewall-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    q = Qemu("firewall", DISK=disk)
+    try:
+        require(r"dhcp: lease 10\.0\.2\.15", 0, 240)
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("net firewall deny tcp 80", r"only the admin can change the firewall")
+        q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
+        q.run("net serve 80", r"out: [^\n]*http server listening")
+        if get("/welcome.txt") != 200: failures.append("firewall: no HTTP before any rule")
+        n = q.mark(); q.run("net firewall deny tcp 80", r"out: firewall: deny  tcp port 80 \(rule 1 of 1\)")
+        st = get("/welcome.txt"); print("http with deny tcp 80:", st)
+        if st != 0: failures.append(f"firewall: HTTP answered ({st}) although port 80 is denied")
+        require(r"\[deny\] firewall: dropped tcp from 10\.0\.2\.2 to port 80", n, 20)
+        q.run("net firewall allow tcp 80", r"out: firewall: allow tcp port 80 \(rule 1 of 1\)")
+        st = get("/welcome.txt", 15); print("http with allow tcp 80:", st)
+        if st != 200: failures.append(f"firewall: HTTP {st} after allowing port 80 again")
+        # ICMP: echo replies are dropped too, then pass again after a reset.
+        n = q.mark(); q.run("net firewall deny icmp", r"out: firewall: deny  icmp")
+        q.run("net ping 10.0.2.2", r"out:   no reply from 10\.0\.2\.2 \(seq 3\)")
+        require(r"\[deny\] firewall: dropped icmp from 10\.0\.2\.2", n, 20)
+        n = q.mark(); q.run("net firewall", r"out: [^\n]*\d+ frame\(s\) passed, [1-9]\d* dropped")
+        require(r"out:    1  deny  icmp", n, 10); require(r"out:    2  allow tcp port 80", n, 10)
+        q.run("net firewall reset", r"every rule removed")
+        q.run("net ping 10.0.2.2", r"out:   reply from 10\.0\.2\.2: seq 3")
+        # DNS cache: what QEMU's resolver answers depends on the host; an answer or a "not found" is cached either way.
+        n = q.mark(); q.run("net dns nosuch.aurora.invalid")
+        time.sleep(6)
+        first = log()[n:]
+        if "name not found" in first or "address  " in first:
+            n = q.mark(); q.run("net dns nosuch.aurora.invalid", r"out: [^\n]*(\(cached\)|from the cache)")
+            q.run("net dns cache", r"out:   nosuch\.aurora\.invalid")
+            require(r"out: [^\n]*1 answer\(s\) from the cache, 1 asked of", n, 10)
+        else:
+            print("dns: QEMU's resolver did not answer here; cache check skipped")
+        if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("firewall: [fail] in the serial log")
+    finally:
+        import shutil; shutil.copy(SER, "target/serial-firewall.log")
+        q.quit()
+
+
 ADMIN_PIN, WRONG_ADMIN_PIN = "0000", "9999"
+
+if os.environ.get("ONLY") == "firewall":
+    firewall_smoke()
+    print("FAILURES:", failures) if failures else print("FIREWALL SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
+if os.environ.get("ONLY") == "iommu":
+    iommu_smoke()
+    print("FAILURES:", failures) if failures else print("IOMMU SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
+if os.environ.get("ONLY") == "acpi":
+    acpi_events_smoke()
+    print("FAILURES:", failures) if failures else print("ACPI SMOKE PASSED")
+    sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "elevation":
     elevation_smoke()
@@ -2785,6 +2971,12 @@ time.sleep(0.5); q.shot("08-processes")
 q.run("wipe")
 n = q.mark(); q.run("run crash", r"out: started crash")
 wait_for(r"proc: crash \(pid \d+\) was stopped: page fault", n)
+# The crash report: where in the program (an offset into its ELF addresses), the stack, and the file it went to.
+wait_for(r"crash\| program   crash \(pid \d+, user alice", n, 30)
+wait_for(r"crash\| at        rip 0x[0-9a-f]+ = program offset 0x[0-9a-f]+", n, 30)
+wait_for(r"crash\| touching  0x100000", n, 30)
+wait_for(r"crash\| likely return addresses", n, 30)
+wait_for(r"crash: crash \(pid \d+\) stopped by a fault; report in /var/log/crash/\d{4}-crash-\d+\.txt", n, 30)
 q.run("up", r"out: up")  # kernel still alive
 n = q.mark(); q.run("run spin", r"started spin as pid"); m = re.search(r"started spin as pid (\d+)", log()[n:])
 spin = m.group(1) if m else "0"

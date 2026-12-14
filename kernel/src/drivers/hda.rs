@@ -163,6 +163,8 @@ impl Hda {
         w8(b + RIRBSTS, 0x05); // acknowledge (QEMU pauses the CORB once RINTCNT responses are pending)
         Some(resp)
     }
+    /// The codec's vendor and device id (root node parameter 0): one verb, one CORB read and one RIRB write.
+    pub fn codec_id(&mut self) -> Option<u32> { self.verb(0, 0xF00 << 8) }
     fn param(&mut self, nid: u8, p: u8) -> u32 { self.verb(nid, 0xF00 << 8 | p as u32).unwrap_or(0) }
 
     fn connections(&mut self, nid: u8) -> Vec<u8> {
@@ -337,6 +339,12 @@ impl Hda {
             left -= 1;
         }
         fence(Ordering::SeqCst);
+    }
+
+    /// Pages queued and not yet played (a page partly played counts as queued).
+    pub fn queued_pages(&mut self) -> usize {
+        if self.running { self.track(); }
+        (self.written.saturating_sub(self.played_bytes) as usize).div_ceil(4096)
     }
 
     pub fn start(&mut self) {

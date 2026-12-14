@@ -1372,6 +1372,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 for x in l { out.push(format!("  {:<12}{}", x.name, human(self.fs.stat(&c, &format!("/bin/{}", x.name)).map(|s| s.size).unwrap_or(0)))); }
             }
             NET if a.first() == Some(&"serve") && !self.me.admin => out.push(err(name, "only the admin can open a server port")),
+            NET if a.first() == Some(&"firewall") && a.len() > 1 && !self.me.admin => out.push(err(name, "only the admin can change the firewall")),
             USB4 if a.first() == Some(&"authorize") && !c.admin => out.push(err(name, "only the admin can authorize a USB4 PCIe tunnel")),
             USB4 => out.extend(self.host.usb4(&c, a)),
             DEVICES | DRIVERS | DRIVES | USB | NET | CPU => out.extend(self.host.hardware(id, a)),

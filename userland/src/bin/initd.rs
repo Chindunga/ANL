@@ -31,6 +31,7 @@ static TEST_UNITS: &[(&str, &str)] = &[
     ("nosy.toml", include_str!("../../units/test/nosy.toml")),
     ("flaky.toml", include_str!("../../units/test/flaky.toml")),
     ("waiter.toml", include_str!("../../units/test/waiter.toml")),
+    ("tick.toml", include_str!("../../units/test/tick.toml")),
 ];
 #[cfg(not(feature = "test-units"))]
 static TEST_UNITS: &[(&str, &str)] = &[];

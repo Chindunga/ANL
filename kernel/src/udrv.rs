@@ -164,6 +164,8 @@ pub fn ended(pid: u32) {
     if let Some(g) = g.filter(|g| g.probe_base.is_none()) {
         let c = pci::read32(g.bus, g.dev, g.func, 0x04);
         pci::write32(g.bus, g.dev, g.func, 0x04, (c & 0xFFFF) & !0x4);
+        // And with an IOMMU, the device can no longer reach any memory at all, even if it ignored that.
+        crate::iommu::block((g.bus, g.dev, g.func));
         if g.display { without_interrupts(|| { let mut s = SCREEN.lock(); if s.owner == pid { s.owner = 0; s.announced = false; } }); }
     }
 }
@@ -231,7 +233,11 @@ pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(S
                 proc::answer(r.pid, |sp| {
                     if pages == 0 || sp.dma_bytes + pages * 4096 > DMA_LIMIT { return (0, None); }
                     let va = DMA_BASE + sp.dma_bytes as u64;
-                    match sp.map_dma(va, pages) { Some(_) => (va, None), None => (0, None) }
+                    match sp.map_dma(va, pages) {
+                        // The device's IOMMU domain gets the buffer before the driver learns of it.
+                        Some(p) if crate::iommu::allow((bus, dev, func), p, pages as u64 * 4096, true) => (va, None),
+                        _ => (0, None),
+                    }
                 });
             }
             proc::SYS_SCREEN => {
@@ -243,6 +249,7 @@ pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(S
                 b.extend_from_slice(&h.to_le_bytes());
                 let len = ((w as u64 * h as u64 * 4) + 0xFFF) & !0xFFF;
                 let ptr = r.b;
+                if !crate::iommu::allow((bus, dev, func), phys, len, false) { proc::answer(r.pid, |_| (u64::MAX, None)); continue; }
                 proc::answer(r.pid, |sp| { sp.map_shared(SCREEN_BASE, phys, len); (0, Some((ptr, b))) });
             }
             proc::SYS_NIC => nic_register(r.pid, r.a, r.b, log),
@@ -306,6 +313,15 @@ impl Drivers {
     fn launch(d: &mut Running) -> Result<u32, String> {
         // Only verified package payloads reach this cache.
         let pid = proc::spawn_held(&d.entry.name, &d.image, DRIVER_UID, "driver")?;
+        // With an IOMMU the device starts in an empty DMA domain; each `dma` buffer is added to it.
+        if crate::iommu::active() {
+            let bdf = (d.dev.bus, d.dev.dev, d.dev.func);
+            match crate::iommu::confine(bdf) {
+                Ok(None) => crate::serial::write_line(&format!("[warn] iommu: {} ({}) is not behind the remapping unit; its DMA is not confined", d.dev.slot(), d.entry.name)),
+                Ok(Some(did)) => crate::serial::write_line(&format!("[ ok ] iommu: {} ({}) confined to DMA domain {} (pid {})", d.dev.slot(), d.entry.name, did, pid)),
+                Err(e) => { let _ = proc::end(pid, 0, true); return Err(format!("the IOMMU could not confine {}: {}", d.dev.slot(), e)); }
+            }
+        }
         d.dev.enable();
         let bars = d.dev.bars();
         let g = Grant { pid, bus: d.dev.bus, dev: d.dev.dev, func: d.dev.func, vendor: d.dev.vendor, device: d.dev.device, irq: d.dev.irq, bars, display: d.dev.class == 3, nic: d.dev.class == 2, mailbox: None, probe_base: None };

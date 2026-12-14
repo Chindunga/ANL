@@ -16,6 +16,9 @@ USERLAND_FEATURES=()
 [[ "${TEST_SERIAL:-0}" != 1 ]] || USERLAND_FEATURES=(--features test-units)
 (cd userland && cargo build --release --locked "${USERLAND_FEATURES[@]}")
 U=userland/target/x86_64-unknown-none/release
+# The media decoder again, for the SSE2 variant of the target (hardware floating point; see userland/.cargo/config.toml).
+(cd userland && cargo build --release --locked --bin mediad --target x86_64-aurora-user-sse.json -Zjson-target-spec)
+US=userland/target/x86_64-aurora-user-sse/release
 mkdir -p target/packages
 PACKAGES=()
 for meta in userland/drivers/*.adp.meta; do
@@ -27,7 +30,7 @@ for meta in userland/drivers/*.adp.meta; do
   PACKAGES+=("target/packages/$package")
 done
 cargo run -q --release --locked -p aurora-sign -- target/keys target/signed \
-  "$U/aush" "$U/hello" "$U/primes" "$U/ticker" "$U/spin" "$U/crash" "$U/sysprobe" "$U/msgwait" "$U/msgsend" "$U/threads" "$U/spawner" "$U/burn" "$U/memtest" "$U/shmtest" "$U/shmkid" "$U/guard" "$U/hog" "$U/filemap" "$U/stackbomb" "$U/oomtest" "$U/hugetest" "$U/swaptest" "$U/hogrand" "$U/swapdisk" "$U/spinhog" "$U/spintest" "$U/synchog" "$U/synctest" "$U/chantest" "$U/chankid" "$U/socktest" "$U/sockkid" "$U/filtertest" "$U/filterkid" "$U/veiltest" "$U/veilkid" "$U/timetest" "$U/timekid" "$U/randtest" "$U/iotest" "$U/aiotest" "$U/locktest" "$U/threadmem" "$U/blockhog" "$U/blocktest" "$U/readtest" "$U/initd" "$U/echod" "$U/echoc" "$U/sigtest" "$U/sigkid" "$U/rttest" "$U/rtspin" "$U/execer" "$U/jittest" "$U/jitkid" "$U/lazymap" "$U/sysfuzz" "$U/sysfuzzkid" "$U/hardentest" "$U/smashkid" "$U/cfikid" "$U/relrokid" "$U/aslrkid" "$U/elevtest" "$U/elevkid" "$U/elevfiltkid" "$U/intel-hsw-probe" "app:userland/apps/appdemo.manifest:$U/appdemo" "app:userland/apps/hello-tool.manifest:$U/hello" "app:userland/apps/sandboxapp.manifest:$U/sandboxapp" "${PACKAGES[@]}"
+  "$U/aush" "$U/hello" "$U/primes" "$U/ticker" "$U/spin" "$U/crash" "$U/sysprobe" "$U/msgwait" "$U/msgsend" "$U/threads" "$U/spawner" "$U/burn" "$U/memtest" "$U/shmtest" "$U/shmkid" "$U/guard" "$U/hog" "$U/filemap" "$U/stackbomb" "$U/oomtest" "$U/hugetest" "$U/swaptest" "$U/hogrand" "$U/swapdisk" "$U/spinhog" "$U/spintest" "$U/synchog" "$U/synctest" "$U/chantest" "$U/chankid" "$U/socktest" "$U/sockkid" "$U/filtertest" "$U/filterkid" "$U/veiltest" "$U/veilkid" "$U/timetest" "$U/timekid" "$U/randtest" "$U/iotest" "$U/aiotest" "$U/locktest" "$U/threadmem" "$U/blockhog" "$U/blocktest" "$U/readtest" "$U/initd" "$U/echod" "$U/echoc" "$U/sigtest" "$U/sigkid" "$U/rttest" "$U/rtspin" "$U/execer" "$U/jittest" "$U/jitkid" "$U/lazymap" "$U/sysfuzz" "$U/sysfuzzkid" "$U/hardentest" "$U/smashkid" "$U/cfikid" "$U/relrokid" "$U/aslrkid" "$U/elevtest" "$U/elevkid" "$U/elevfiltkid" "$US/mediad" "$U/intel-hsw-probe" "app:userland/apps/appdemo.manifest:$U/appdemo" "app:userland/apps/hello-tool.manifest:$U/hello" "app:userland/apps/sandboxapp.manifest:$U/sandboxapp" "${PACKAGES[@]}"
 K=target
 FLAGS=()
 OUT=target/aurora-install.img

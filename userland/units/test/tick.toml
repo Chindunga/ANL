@@ -1,0 +1,9 @@
+# A timed job: runs `hello` 2 seconds after boot, then every 4 seconds.
+[service]
+name = "tick"
+exec = "hello"
+kind = "oneshot"
+
+[timer]
+first_s = 2
+every_s = 4

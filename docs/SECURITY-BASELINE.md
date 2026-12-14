@@ -136,6 +136,15 @@ The request is refused without a dialog for:
 
 Three wrong PINs, no answer within 120 s, or a change of user also refuse it. Wrong PINs count towards the sign-in pause. Every request and answer is in the audit log, and the PIN is never logged. Details and limits: [Credentials at runtime](KERNEL.md#credentials-at-runtime-and-the-admin-rights-prompt).
 
+## Media files
+
+Media files are untrusted input. The Player's parsers and decoders (AVI, MP4, MP3,
+WAV, JPEG, BMP, H.264, HEVC, AAC) run in a `mediad` process per file, not in the kernel:
+media account (uid 902), system-call filter console + memory + messages, no files,
+processes, sockets or devices. The kernel reads its control block and pictures with
+bounds checks and treats every value in them as untrusted. A file that breaks a decoder
+ends that process and the Player shows an error. See [Player](PLAYER.md#the-decoder-process).
+
 ## Security review
 
 Fuzzing of the parsers and system calls, and the project's own review with what it found and fixed, are in [Security review and fuzzing](SECURITY-REVIEW.md).
