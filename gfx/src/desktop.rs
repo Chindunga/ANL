@@ -580,7 +580,8 @@ impl Desktop {
                 self.term.push(format!("{}{} windows (top first)", crate::provider::style::DIM, rows.len()));
                 for r in rows { self.term.push(r); }
             }
-            Effect::UserChanged => self.user_changed(p),
+            // `become` in the Terminal: what was typed after the command is the same person's, so it stays.
+            Effect::UserChanged => { let typed = core::mem::take(&mut self.term.input); self.user_changed(p); self.term.input = typed; }
             Effect::Lock => self.lock("away", p),
             Effect::Notify(t, b, warn) => self.notify(&t, &b, warn),
             Effect::Theme(d) => self.set_theme(d),
