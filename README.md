@@ -51,7 +51,26 @@ seeded by RDRAND, and the kernel turns on NX, SMEP, SMAP and UMIP. 0.7 brought
 in smoltcp (TCP/IP and a small HTTP server for `/public`) and miniz_oxide +
 crc32fast for gzip. See [Security](#security).
 
-Verified on 2026-11-29 with rustc nightly 1.100, QEMU 10.2.1 and OVMF:
+Last checked on 2026-12-14, after a project-wide review, with QEMU 8.2.2 and OVMF
+2024.02 (no KVM). `cargo test` passes 253 host tests. The ten-boot
+`./scripts/qemu-test.sh` passes apart from three things this machine limits:
+- S3 resume: with this QEMU/OVMF pair the firmware never reaches the waking
+  vector and cold-boots instead, at older commits too. The test records a
+  `[limit]` for QEMU older than 10 and skips the resume checks;
+  `S3_STRICT=1` makes it a failure.
+- The public DNS lookup: the host has no resolver, so only the call is checked;
+  `LOCAL_DNS=1` tests DNS offline.
+- One Player check: an AAC clip's presentation delay was 52 ms against a 50 ms
+  limit (45 to 50 ms in other runs). This is emulation timing, and it is tight
+  on a slower or busier host.
+
+These suites also pass on the final build: `process`, `sysfuzz`, `sessions`,
+`elevation`, `accessibility` (with the magnifier), `attest` (with a developer
+package), `app-permissions`, and boot 10 three times in a row (the driver
+restart that failed about one run in three before the fix in
+[finding 13](docs/SECURITY-REVIEW.md#findings-and-fixes)).
+
+Earlier, on 2026-11-29, with rustc nightly 1.100, QEMU 10.2.1 and OVMF:
 `./scripts/qemu-test.sh` passes (ten boots; the tenth boots from the
 installation media with a virtio GPU and no VGA card, so everything on screen
 is shown by the user-mode `virtio-gpu` driver, which is also ended, restarted,
@@ -274,7 +293,8 @@ For native console programs, see the [versioned console ABI](docs/NATIVE-CONSOLE
   `sessions` lists who is signed in; the admin ends a background session with
   `sessions end <user>`. Up to 4 sessions, while 40 MiB of kernel heap stay
   free (a desktop takes 10-15 MiB); otherwise the old session is signed out
-  of the screen as before. `become` still switches inside one session.
+  of the screen as before. Returning to a session that is already in the
+  background always works. `become` still switches inside one session.
 - Sleep, Restart and Shut Down are available on the sign-in screen without
   signing in, as on most desktops (anyone at the machine can pull the plug).
 - `theme dark` / `theme light` (alias `appearance`) switch Files, Notes and
