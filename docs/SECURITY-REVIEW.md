@@ -12,7 +12,7 @@ the kernel runs; nothing is copied into a test double.
 
 | Target | What it reads | Why it matters |
 |---|---|---|
-| `fs_image` | Partition tables (MBR, GPT) and every mountable file system: FAT12/16/32, exFAT, ext2/3/4, NTFS, ISO 9660, APFS and AuraFS. Each image is mounted, walked, read, checked and written to. | Any USB stick or disk image is mounted by the kernel. |
+| `fs_image` | Partition tables (MBR, GPT) and every mountable file system: FAT12/16/32, exFAT, ext2/3/4, NTFS, ISO 9660, APFS and AuraFS. Each image is mounted, walked, read, checked and written to. | Any USB stick or disk image is mounted. Since the parsers moved to `fsd`, a failure ends that volume's process; AuraFS images are still parsed by the kernel. |
 | `media` | Probing and opening WAV, MP3, JPEG, BMP, AVI (MJPEG), MP4 and H.264/HEVC streams, plus the first frames of video. | The player and previews decode in the kernel. |
 | `packages` | App manifests and packages, developer certificates and developer-signed packages, package deltas (also with the base hash forced to match, so the copy and insert operations are reached), revocation lists, driver package manifests, service unit files, program signatures. | These come from files and downloads. |
 | `tpm2` | Every reply the kernel reads from a TPM, and the attestation structure. | A broken or hostile TPM must not stop the kernel. |
@@ -86,14 +86,19 @@ Checked by reading the code:
 | 12 | `kernel/src/main.rs` (fast user switching) | With low heap or 4 sessions running, signing in as someone with a parked session gave them the current shell instead of their own; a parked session whose shell had ended stayed listed and kept its file key. | Two shells for one person, a stale entry that could hide the live one on a later switch, and a file key left in memory. | Returning to a parked session always swaps; ended sessions are dropped at the next sign-in and their keys locked. Found by review. |
 | 13 | `kernel/src/proc.rs` (`syscall_inner`) | A process ended from another CPU while it ran user code (`end`, a signal to its group, the out-of-memory policy, a filter kill of a sibling thread) could still enter a system call; the call set a new state over `Dead`, and the process ran on when the call completed. | An ended process, including a driver, kept running; the kernel then neither freed nor restarted it. Found by the QEMU `boot10` driver restart check, which failed about one run in three. | A dead task that enters a system call is switched away at once. |
 
+Since this review, more of these code paths left ring 0. A failure in the FAT, exFAT, ext, NTFS, ISO 9660 or
+APFS parsers (as in finding 2) now ends that volume's `fsd` process, smoltcp runs in `netd`, and JPEG decoding
+(finding 5) runs in `mediad`. The partition table scan (`vfs::part`, finding 1) and the partition bounds
+(finding 3) are still the kernel's; the bounds are what keeps each `fsd` inside its own partition.
+
 ## Limits
 
 - **Not an independent review:** the same project wrote and reviewed this code.
 - **Fuzzing time:** each target ran for minutes to about half an hour in a container with 4 CPUs. Long campaigns (days, with coverage reports) have not been run.
 - **Not fuzzed:**
   - ACPI tables (from firmware).
-  - USB descriptors and the in-kernel USB class drivers.
-  - smoltcp's own packet parsing (an upstream crate).
+  - USB descriptors and the USB class drivers (now in the ring-3 USB drivers).
+  - smoltcp's own packet parsing (an upstream crate; it now runs in the ring-3 `netd` service).
   - AAC and HEVC beyond what the `media` seeds reach.
   - Font files.
 - **System-call fuzzing limits:** it is random, without coverage feedback. Most children end up blocked in a waiting call and are killed after 3 seconds.

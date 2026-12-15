@@ -501,6 +501,43 @@ unsafe impl core::alloc::GlobalAlloc for UserHeap {
     }
 }
 
+/// Allocator for single-threaded services that grows on demand: it starts with no memory and maps another
+/// region (`step` bytes, or more for a large block) whenever the ones it has are full, up to `limit` bytes in
+/// all. Pages are touched only when used, and a service promises (commits) only what it has grown to, so many
+/// small services can run without each reserving room for its largest request.
+pub struct GrowHeap { regions: core::cell::UnsafeCell<[(usize, usize, linked_list_allocator::Heap); 32]>, used: core::cell::Cell<usize>, step: usize, limit: usize }
+unsafe impl Sync for GrowHeap {}
+impl GrowHeap {
+    pub const fn new(step: usize, limit: usize) -> Self {
+        const E: (usize, usize, linked_list_allocator::Heap) = (0, 0, linked_list_allocator::Heap::empty());
+        Self { regions: core::cell::UnsafeCell::new([E; 32]), used: core::cell::Cell::new(0), step, limit }
+    }
+    /// Bytes mapped for the heap so far.
+    pub fn mapped(&self) -> usize { self.used.get() }
+}
+unsafe impl core::alloc::GlobalAlloc for GrowHeap {
+    unsafe fn alloc(&self, l: core::alloc::Layout) -> *mut u8 {
+        let regions = &mut *self.regions.get();
+        for r in regions.iter_mut().filter(|r| r.1 != 0) {
+            if let Ok(p) = r.2.allocate_first_fit(l) { return p.as_ptr(); }
+        }
+        // A new region, big enough for this block and the heap's bookkeeping.
+        let want = (l.size() + l.align() + 4096).max(self.step).next_multiple_of(4096);
+        let Some(slot) = regions.iter_mut().find(|r| r.1 == 0) else { return core::ptr::null_mut() };
+        if self.used.get() + want > self.limit { return core::ptr::null_mut(); }
+        let Ok(base) = mmap_anon(want, true, false) else { return core::ptr::null_mut() };
+        self.used.set(self.used.get() + want);
+        *slot = (base as usize, want, linked_list_allocator::Heap::empty());
+        slot.2.init(base, want);
+        slot.2.allocate_first_fit(l).map(|p| p.as_ptr()).unwrap_or(core::ptr::null_mut())
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: core::alloc::Layout) {
+        let a = p as usize;
+        let regions = &mut *self.regions.get();
+        if let (Some(r), Some(p)) = (regions.iter_mut().find(|r| r.1 != 0 && a >= r.0 && a < r.0 + r.1), core::ptr::NonNull::new(p)) { r.2.deallocate(p, l) }
+    }
+}
+
 /// Calls for user-mode drivers. The kernel answers them only for a process
 /// it started as the driver of one PCI device; anyone else gets nothing.
 pub mod drv {

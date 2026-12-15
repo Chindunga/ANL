@@ -39,9 +39,10 @@ These are larger moves. Each needs the IPC paths to be fast enough first.
   [KERNEL.md](KERNEL.md#the-network-service-netd)); the firewall stays in the kernel, in front of it. Left
   for later: user programs do not reach the network yet (the `sock_*` calls are local), so there is no
   socket-to-message path to `netd` for them.
-- **File systems** (AuraFS, FAT, exFAT, ext4, NTFS, ISO 9660, the block cache). The kernel would keep a
-  small page cache and route file calls to file-system services. This is the step that takes block data out
-  of the kernel entirely.
+- **File systems**, first stage done: FAT12/16/32, exFAT, ext2/3/4, NTFS, ISO 9660 and APFS run in `fsd`, one
+  process per volume (see [KERNEL.md](KERNEL.md#file-systems-of-other-disks-in-ring-3-fsd)). The kernel routes
+  each call of a `/media` volume to its `fsd` and serves the sectors it asks for. Left in the kernel: AuraFS
+  (the root and encrypted volumes, whose keys must stay there), the block cache and the page cache.
 - **The shell call layer** (aush `Session`), which today runs inside the kernel task, becomes a service of
   its own.
 - **The desktop and window manager**, which draws into the shared screen buffer from the kernel task today.

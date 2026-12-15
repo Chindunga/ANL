@@ -2183,6 +2183,15 @@ def storage_smoke():
         q.run("read /media/aurora-data/budget.csv", r"out: Jan,120")
         q.run("check repair", r"out: /media/aurora-data \(FAT32\): nothing to repair")
         q.run("sync")
+        # FAT32 is parsed in fsd: ended, the next call starts another and the volume reads as before.
+        m = re.search(r"vfs: FAT32 volume served by fsd \(pid (\d+)", log())
+        if not m: failures.append("the FAT32 volume is not served by fsd")
+        else:
+            n = q.mark(); q.run("end " + m.group(1), r"ended pid " + m.group(1) + r" \(fsd\)")
+            q.run("read /media/aurora-data/budget.csv", r"out: Jan,120")
+            require(r"vfs: fsd for FAT32 \"AURORA-DATA\" ended; started again \(pid \d+, restart 1 of 3\)", n, 20)
+            q.run("put /media/aurora-data/after-fsd.txt fsd came back", r"out: wrote")
+            q.run("read /media/aurora-data/after-fsd.txt", r"out: fsd came back")
         # The SATA driver runs in ring 3: ending it costs nothing but a restart, and the root disk keeps working.
         m = re.search(r"drivers: started ahci for \S+ AHCI SATA controller as pid (\d+) \(ring 3", log())
         if not m: failures.append("the AHCI driver was not started in ring 3")

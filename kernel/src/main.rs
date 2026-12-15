@@ -35,6 +35,7 @@ mod usnd;
 mod uusb;
 mod ups2;
 mod uirq;
+mod ufs;
 mod intel_media;
 mod telemetry;
 mod hotplug;
@@ -296,7 +297,7 @@ fn start_storage(drivers: &mut udrv::Drivers, pci: &mut [drivers::pci::Dev], log
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 70] = [
+static PROGRAMS: [(&str, &[u8]); 71] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -343,6 +344,7 @@ static PROGRAMS: [(&str, &[u8]); 70] = [
     ("elevfiltkid", include_bytes!("../../target/signed/elevfiltkid")),
     ("mediad", include_bytes!("../../target/signed/mediad")),
     ("netd", include_bytes!("../../target/signed/netd")),
+    ("fsd", include_bytes!("../../target/signed/fsd")),
     ("abiconf", include_bytes!("../../target/signed/abiconf")),
     ("timetest", include_bytes!("../../target/signed/timetest")),
     ("timekid", include_bytes!("../../target/signed/timekid")),
@@ -1758,7 +1760,7 @@ fn mount_disk<S: vfs::Sectors + Clone + 'static>(v: &mut vfs::Vfs<Disk>, mut sh:
             continue;
         }
         let mut why = Vec::new();
-        match vfs::open_volumes(pd, kind, false, &mut why) {
+        match ufs::open_volumes(pd, kind, false, &mut why) {
             Ok(vols) => {
                 for w in why { klog!("[info] vfs: {}: {}", src, w); }
                 for mut f in vols {

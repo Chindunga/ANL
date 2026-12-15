@@ -1,0 +1,148 @@
+//! The kernel and the file-system service (`fsd`).
+//!
+//! The parsers for disks the system did not make (FAT12/16/32, exFAT, ext2/3/4, NTFS, ISO 9660, APFS) run in
+//! `fsd`: one process per mounted volume, under the file-system account, with a system-call filter that leaves
+//! it the console, memory and messages. It has no device: every sector it reads or writes goes through the
+//! kernel, which checks that it lies inside the volume's partition. A volume crafted to break a parser ends
+//! that volume's `fsd`; the kernel reports a device error for the call and starts it again for the next one.
+//!
+//! AuraFS (the system's own format, and the encrypted volumes whose keys must stay in the kernel) is not served
+//! here.
+//!
+//! Start-up: the kernel starts `fsd` and sends [`MSG_START`]: the partition's size in sectors (u64), flags
+//! ([`START_RO`]), which volume of the container to serve (APFS holds several), and the file-system name as
+//! `vfs::part::identify` gives it. `fsd` maps the control block [`Ctl`] and its buffers, fills in their
+//! addresses, sets `magic`, prints `fsd: ctl <hex address>` once, mounts the volume (reading through the
+//! kernel) and sets `state` to [`STATE_MOUNTED`] or [`STATE_FAILED`].
+//!
+//! Each field is written by one side only. `fsd` asks for one sector transfer at a time (`io_*`) and the kernel
+//! answers it whenever it waits for `fsd`; the kernel makes one request at a time (`req_*`). An answer longer
+//! than [`RESP_MAX`] stays in `fsd`; the kernel fetches the rest with [`OP_MORE`]. Data to write is sent ahead
+//! in pieces with [`OP_PUT`].
+
+extern crate alloc;
+use aurafs::FsError;
+
+pub const MAGIC: u32 = 0x3144_5346; // "FSD1"
+pub const VERSION: u32 = 1;
+
+pub const MSG_START: u8 = 1;
+pub const MSG_WAKE: u8 = 2;
+pub const START_RO: u8 = 1;
+
+/// Sectors of 512 bytes in one transfer.
+pub const IO_MAX: usize = 128 << 10;
+/// Request payload (paths, a piece of data to write) and one piece of an answer.
+pub const REQ_MAX: usize = 256 << 10;
+pub const RESP_MAX: usize = 256 << 10;
+/// Largest file `fsd` reads or writes in one call.
+pub const FILE_MAX: usize = 24 << 20;
+pub const TEXT: usize = 128;
+
+pub const STATE_STARTING: u32 = 0;
+pub const STATE_MOUNTED: u32 = 1;
+pub const STATE_FAILED: u32 = 2;
+
+/// Sector transfers (`io_op`).
+pub const IO_READ: u32 = 1;
+pub const IO_WRITE: u32 = 2;
+pub const IO_FLUSH: u32 = 3;
+pub const IO_DISCARD: u32 = 4;
+
+/// Requests (`req_op`). Paths are the payload; `OP_RENAME` takes two, separated by a zero byte.
+pub const OP_LIST: u32 = 1; // answer: entries (see `put_entry`)
+pub const OP_STAT: u32 = 2; // answer: one entry
+pub const OP_READ: u32 = 3; // answer: the file
+pub const OP_PUT: u32 = 4; // payload: the next piece of data for OP_WRITE; a = its offset (0 starts afresh)
+pub const OP_WRITE: u32 = 5; // payload: path; a = 1 to append. Writes the data sent with OP_PUT; b = its length
+pub const OP_MKDIR: u32 = 6;
+pub const OP_REMOVE: u32 = 7;
+pub const OP_RENAME: u32 = 8;
+pub const OP_SYNC: u32 = 9;
+pub const OP_CHECK: u32 = 10; // answer: problems, one a line
+pub const OP_REPAIR: u32 = 11; // answer: changes, one a line
+pub const OP_CLOCK: u32 = 12; // a = seconds since 1970
+pub const OP_MORE: u32 = 13; // a = offset into the last long answer
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Ctl {
+    pub magic: u32,
+    pub version: u32,
+    // ---- fsd: state, the volume, buffers
+    pub state: u32,
+    pub vol_count: u32,
+    pub serial: u32,
+    pub read_only: u32,
+    pub total: u64,
+    pub free: u64,
+    pub fs_name: [u8; 16],
+    pub label: [u8; TEXT],
+    pub error: [u8; TEXT],
+    pub io_addr: u64,
+    pub req_addr: u64,
+    pub resp_addr: u64,
+    // ---- fsd: one sector transfer
+    pub io_seq: u32,
+    pub io_op: u32,
+    pub io_lba: u64,
+    pub io_count: u64,
+    // ---- kernel: its answer
+    pub io_ack: u32,
+    pub io_status: u32,
+    // ---- kernel: one request
+    pub req_seq: u32,
+    pub req_op: u32,
+    pub req_len: u32,
+    pub req_pad: u32,
+    pub req_a: u64,
+    pub req_b: u64,
+    // ---- fsd: the answer to `resp_seq`: status 0 or an error code, the bytes in this piece, the whole length
+    pub resp_seq: u32,
+    pub resp_status: u32,
+    pub resp_len: u32,
+    pub resp_pad: u32,
+    pub resp_total: u64,
+}
+
+/// Errors in the order of their codes (code = index + 1).
+pub const ERRORS: [FsError; 17] = [
+    FsError::Io, FsError::BadMagic, FsError::Corrupt, FsError::NotFound, FsError::Exists, FsError::NotDir, FsError::IsDir,
+    FsError::NotEmpty, FsError::NoSpace, FsError::Denied, FsError::InvalidName, FsError::TooLarge, FsError::Busy, FsError::Locked,
+    FsError::ReadOnly, FsError::Unsupported, FsError::Quota,
+];
+pub fn err_code(e: FsError) -> u32 { ERRORS.iter().position(|x| *x == e).map_or(1, |i| i as u32 + 1) }
+/// The error for a code; anything unknown is a device error.
+pub fn code_err(c: u32) -> FsError { ERRORS.get((c as usize).wrapping_sub(1)).copied().unwrap_or(FsError::Io) }
+
+/// One directory entry: dir (1 byte), size (8), modification time (8), name length (2), name (UTF-8).
+pub fn put_entry(out: &mut alloc::vec::Vec<u8>, name: &str, dir: bool, size: u64, mtime: u64) {
+    let n = &name.as_bytes()[..name.len().min(1024)];
+    out.push(dir as u8);
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&mtime.to_le_bytes());
+    out.extend_from_slice(&(n.len() as u16).to_le_bytes());
+    out.extend_from_slice(n);
+}
+
+/// The next entry at `*at`: (name bytes, dir, size, mtime). None at the end or if the bytes are cut short.
+pub fn take_entry<'a>(b: &'a [u8], at: &mut usize) -> Option<(&'a [u8], bool, u64, u64)> {
+    let h = b.get(*at..*at + 19)?;
+    let len = u16::from_le_bytes([h[17], h[18]]) as usize;
+    let name = b.get(*at + 19..*at + 19 + len)?;
+    let e = (name, h[0] != 0, u64::from_le_bytes(h[1..9].try_into().ok()?), u64::from_le_bytes(h[9..17].try_into().ok()?));
+    *at += 19 + len;
+    Some(e)
+}
+
+/// A text field: the bytes up to the first zero.
+pub fn text(b: &[u8]) -> &str {
+    let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    core::str::from_utf8(&b[..n]).unwrap_or("")
+}
+pub fn set_text(b: &mut [u8], s: &str) {
+    b.fill(0);
+    let mut n = s.len().min(b.len() - 1);
+    while !s.is_char_boundary(n) { n -= 1; }
+    b[..n].copy_from_slice(&s.as_bytes()[..n]);
+}

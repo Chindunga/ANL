@@ -189,7 +189,7 @@ and the [1.0 release checklist](docs/RELEASE-1.0.md).
 | `kernel/src/udrv.rs` | User-mode driver host: installing from the media, device grants, the driver system calls, restarts |
 | `scripts/make-media.sh` | Builds the installation media: GPT + EFI System Partition with the kernel and the drivers |
 | `aurafs/` | AuraFS: `no_std` extent-based file system with ownership "spheres" (Private / Public / System), CRC-checked metadata, write-ahead journal and `check` (fsck). See `docs/AURAFS.md` |
-| `vfs/` | File system layer: one tree over AuraFS and the disks under `/media`, per-disk access rules, MBR/GPT partition scanning, file system detection, and drivers for FAT12/16/32 with long names, exFAT, ext2/3/4, NTFS, ISO 9660 and APFS (`vfs/src/`) |
+| `vfs/` | File system layer: one tree over AuraFS and the disks under `/media`, per-disk access rules, MBR/GPT partition scanning, file system detection, and drivers for FAT12/16/32 with long names, exFAT, ext2/3/4, NTFS, ISO 9660 and APFS (`vfs/src/`; the kernel runs these in the ring-3 `fsd` service, one process per volume, and keeps only AuraFS) |
 | `media/` | `aurora-media`: freestanding WAV, MP3, AVI/MJPEG, H.264/AVC and H.265/HEVC decoding, plus stereo conversion and presentation timing |
 | `aush/` | Aura Shell: the call list, accounts (`/etc/aura/users`), the first-boot FHS seed, and the session that runs commands |
 | `gfx/` | `no_std` renderer and window manager: SDF shapes, blur/glass, shadows, text, icons, windows (drag, edge resize, focus, minimise, maximise, close), Terminal, Files, Notes, Settings, Player, Find |

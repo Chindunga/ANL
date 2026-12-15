@@ -29,8 +29,7 @@ use smoltcp::wire::{DhcpRepr, DnsQueryType, EthernetAddress, HardwareAddress, Ic
 entry!(main);
 
 #[global_allocator]
-static ALLOC: UserHeap = UserHeap::empty();
-const HEAP_BYTES: usize = 16 << 20;
+static ALLOC: GrowHeap = GrowHeap::new(1 << 20, 16 << 20);
 const STACK_BYTES: usize = 512 << 10;
 /// Longest sleep between polls when smoltcp has no timer due sooner.
 const IDLE_MS: u64 = 50;
@@ -525,8 +524,6 @@ impl Net {
 fn main() -> i32 {
     // Nothing but the console, memory and messages from here on; anything else ends the process.
     let _ = restrict(s::ALLOW_CONSOLE | s::ALLOW_MEMORY | s::ALLOW_IPC, true);
-    let heap = map(HEAP_BYTES, false);
-    unsafe { ALLOC.init(heap, HEAP_BYTES) };
     let stack = map(STACK_BYTES, false) as u64;
     let top = (stack + STACK_BYTES as u64) & !15;
     unsafe { core::arch::asm!("mov rsp, {0}", "call {1}", "ud2", in(reg) top, in(reg) run as extern "C" fn() -> !, options(noreturn)) }
