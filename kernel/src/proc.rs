@@ -1384,10 +1384,11 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             f.rax = 0;
             switch(&mut s, cpu, rsp)
         }
-        sysabi::SYS_SPAWN => {
+        sysabi::SYS_SPAWN | sysabi::SYS_EXEC => {
+            let exec = f.rax == sysabi::SYS_EXEC;
             let path = f.rdx & sysabi::SPAWN_PATH != 0;
             let max = if path { sysabi::PATH_MAX } else { 16 };
-            if f.rdx & !(sysabi::SPAWN_PATH | sysabi::SPAWN_HANDLE | sysabi::SPAWN_ARGS) != 0 { f.rax = Errno::Inval.ret(); return rsp; }
+            if f.rdx & !(sysabi::SPAWN_PATH | sysabi::SPAWN_HANDLE | sysabi::SPAWN_ARGS) != 0 || (exec && f.rdx & sysabi::SPAWN_HANDLE != 0) { f.rax = Errno::Inval.ret(); return rsp; }
             let with_args = f.rdx & sysabi::SPAWN_ARGS != 0;
             if with_args && f.r9 > sysabi::ARGS_MAX { f.rax = Errno::TooBig.ret(); return rsp; }
             if with_args && f.r9 > 0 && !s.tasks[cur].as_ref().unwrap().sp().is_some_and(|sp| sp.user_buffer(f.r8, f.r9, false)) { f.rax = Errno::Fault.ret(); return rsp; }
@@ -1395,12 +1396,20 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             let (me, ok, bad) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid), t.sp().map_or(true, |sp| f.rsi == 0 || f.rsi > max || !sp.user_buffer(f.rdi, f.rsi, false))) };
             if !ok { f.rax = Errno::Perm.ret(); return rsp; }
             if bad { f.rax = Errno::Fault.ret(); return rsp; }
-            let limit = if is_init(me) { sysabi::INIT_MAX_CHILDREN } else { sysabi::MAX_CHILDREN };
-            if s.tasks.iter().flatten().filter(|c| c.parent == me && !c.idle).count() >= limit { f.rax = Errno::Again.ret(); return rsp; }
+            if exec {
+                // The kernel's own helpers and initd stay what they are; a process with threads cannot be replaced.
+                let t = s.tasks[cur].as_ref().unwrap();
+                if is_init(me) || t.service || t.share != 0 { f.rax = Errno::Perm.ret(); return rsp; }
+                let g = t.group;
+                if s.tasks.iter().flatten().any(|o| o.group == g && o.share != 0 && o.state != State::Dead) { f.rax = Errno::Again.ret(); return rsp; }
+            } else {
+                let limit = if is_init(me) { sysabi::INIT_MAX_CHILDREN } else { sysabi::MAX_CHILDREN };
+                if s.tasks.iter().flatten().filter(|c| c.parent == me && !c.idle).count() >= limit { f.rax = Errno::Again.ret(); return rsp; }
+            }
             let t = s.tasks[cur].as_mut().unwrap();
             t.req = (f.rdi, f.rsi, f.rdx, f.r10);
             t.req2 = if with_args { (f.r8, f.r9) } else { (0, 0) };
-            t.svc = 2;
+            t.svc = if exec { 20 } else { 2 };
             t.taken = false;
             t.state = State::Grow;
             f.rax = 0;
@@ -2021,6 +2030,42 @@ fn deliver_parked(s: &mut Sched) {
     }
 }
 
+/// `exec`: moves the held, never-run process `new` (just made from the program to run) into `caller`, which waits
+/// in its setup request. The caller keeps its pid, parent, group, session, user, handles, messages, blocked
+/// signals and limits (its filter and path limits can only narrow); it gets the new program's address space,
+/// image, first instruction and stack, and `args`. Handled signals go back to their default. The old address
+/// space and the empty shell of `new` are freed after the lock. False (and `new` ended) if the caller is gone.
+fn exec_into(caller: u32, new: u32, args: Vec<u8>) -> bool {
+    let (old, shell, ok) = without_interrupts(|| {
+        let mut s = SCHED.lock();
+        let ci = s.tasks.iter().position(|t| t.as_ref().is_some_and(|t| t.pid == new && !t.idle));
+        let ti = s.tasks.iter().position(|t| t.as_ref().is_some_and(|t| t.pid == caller && !t.idle && t.state == State::Grow));
+        let (Some(ci), Some(ti)) = (ci, ti) else {
+            if let Some(ci) = ci { let c = s.tasks[ci].as_mut().unwrap(); c.state = State::Dead; c.code = -9; c.died = TICKS.load(Ordering::Relaxed); }
+            return (None, None, false);
+        };
+        let mut c = s.tasks[ci].take().unwrap();
+        let t = s.tasks[ti].as_mut().unwrap();
+        // The saved user frame: the new program's first instruction, stack, flags and clean registers.
+        unsafe { core::ptr::copy_nonoverlapping(c.rsp as *const Frame, t.rsp as *mut Frame, 1); }
+        let old = core::mem::replace(&mut t.space, c.space.take());
+        t.cr3 = c.cr3; t.hbase = c.hbase; t.heap = 0; t.tls = 0;
+        t.name = c.name; t.image = c.image; t.declared = c.declared; t.app = c.app;
+        t.fault = (0, 0, 0); t.fault_ctx = (0, 0); t.guard = false; t.pagein = 0; t.pwait = (0, 0, 0); t.nowait = 0;
+        t.allow &= c.allow; t.strict |= c.strict;
+        if t.veil.is_none() { t.veil = c.veil.take(); }
+        for h in t.sig_handlers.iter_mut() { if *h > sysabi::SIG_IGN { *h = sysabi::SIG_DFL; } }
+        t.sig_tramp = 0; t.in_handler = false;
+        t.args = args;
+        t.state = State::Ready;
+        woke();
+        (old, Some(c), true)
+    });
+    drop(old);
+    drop(shell);
+    ok
+}
+
 /// Gives a held process its argument and environment block (read with `args`).
 pub fn set_args(pid: u32, args: &[u8]) {
     let v = args[..args.len().min(sysabi::ARGS_MAX as usize)].to_vec();
@@ -2103,9 +2148,9 @@ fn serve_memory_of(only: Option<u32>, spawner: &mut dyn FnMut(&str, Option<&[u8]
                         }
                     }
                 }
-                2 | 3 => {
+                2 | 3 | 20 => {
                     let (mut name, mut data) = (Vec::new(), Vec::new());
-                    if t.svc == 2 { if let Some(sp) = t.sp() { name = user_bytes(sp, t.req.0, t.req.1); if req2.1 > 0 { data = user_bytes(sp, req2.0, req2.1); } } }
+                    if t.svc == 2 || t.svc == 20 { if let Some(sp) = t.sp() { name = user_bytes(sp, t.req.0, t.req.1); if req2.1 > 0 { data = user_bytes(sp, req2.0, req2.1); } } }
                     let share = t.sp().map(|r| r as *const Space as usize).unwrap_or(0);
                     jobs.push(Job { pid: t.pid, kind: t.svc, name: String::from_utf8_lossy(&name).into_owned(), uid: t.uid, user: text(&t.user), req: t.req,
                         group: t.group, share, cr3: t.cr3, prio: t.prio, nice: t.nice, tname: t.name, data });
@@ -2266,7 +2311,7 @@ fn serve_memory_of(only: Option<u32>, spawner: &mut dyn FnMut(&str, Option<&[u8]
             });
             continue;
         }
-        let ret = if j.kind == 2 {
+        let ret = if j.kind == 2 || j.kind == 20 {
             let path = j.req.2 & sysabi::SPAWN_PATH != 0;
             // A path is absolute and plain; the program's own name (the last part) follows the rules for names.
             let base = if path { j.name.rsplit('/').next().unwrap_or("") } else { j.name.as_str() };
@@ -2281,6 +2326,13 @@ fn serve_memory_of(only: Option<u32>, spawner: &mut dyn FnMut(&str, Option<&[u8]
                     }
                 } else { Ok(None) };
                 match image.and_then(|img| spawner(base, img.as_deref(), j.uid, &j.user)) {
+                    // exec: the new program's address space and first instruction move into the caller.
+                    Ok(pid) if j.kind == 20 => {
+                        match exec_into(j.pid, pid, core::mem::take(&mut j.data)) {
+                            true => { crate::serial::write_line(&format!("proc: pid {} now runs {}", j.pid, base)); continue; }
+                            false => Errno::Srch.ret(),
+                        }
+                    }
                     Ok(pid) => {
                         without_interrupts(|| {
                             let mut s = SCHED.lock();

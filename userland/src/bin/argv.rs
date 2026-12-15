@@ -1,5 +1,6 @@
 //! Arguments and environment (ABI 1.13). With arguments, prints them and its environment. Without, starts
-//! itself with an argument block and checks the limits of `spawn` with `SPAWN_ARGS`.
+//! itself with an argument block and checks the limits of `spawn` with `SPAWN_ARGS`. `argv exec` replaces
+//! itself with `exec` and checks the pid is kept.
 #![no_std]
 #![no_main]
 use aurora_userland::*;
@@ -9,6 +10,33 @@ fn main() -> i32 {
     let mut buf = [0u8; 4096];
     let block = args_into(&mut buf);
     let (args, env) = arg_block(block);
+    // `argv exec`: replace this program with itself and check that the pid survives.
+    let mut first = arg_block(block).0;
+    match first.next() {
+        Some("exec") => {
+            let me = pid();
+            Line::new().s("argv: exec from pid ").u(me).say();
+            let missing = exec_with_args("no-such-program", b"x\0");
+            Line::new().s("argv: exec of a missing program: ").s(missing.text()).say();
+            let mut nb = [0u8; 32];
+            let mut w = 0;
+            for c in b"execd\0" { nb[w] = *c; w += 1; }
+            let mut digits = [0u8; 20];
+            let (mut v, mut d) = (me, 0);
+            loop { digits[d] = b'0' + (v % 10) as u8; d += 1; v /= 10; if v == 0 { break; } }
+            while d > 0 { d -= 1; nb[w] = digits[d]; w += 1; }
+            nb[w] = 0; w += 1;
+            let e = exec_with_args("argv", &nb[..w]);
+            Line::new().s("argv: exec failed: ").s(e.text()).say();
+            return 1;
+        }
+        Some("execd") => {
+            let was: u64 = first.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            say(if was == pid() { "argv: exec kept pid\n" } else { "argv: exec changed pid BAD\n" });
+            return 7;
+        }
+        _ => {}
+    }
     let mut n = 0;
     let mut l = Line::new();
     l.s("argv: ");

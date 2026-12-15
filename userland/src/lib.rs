@@ -98,6 +98,12 @@ pub fn spawn_path(path: &str) -> Result<u32, Errno> { checked(syscall4(sysabi::S
 pub fn spawn_with_args(name: &str, block: &[u8]) -> Result<u32, Errno> {
     checked(syscall6(sysabi::SYS_SPAWN, name.as_ptr() as u64, name.len() as u64, sysabi::SPAWN_ARGS, 0, block.as_ptr() as u64, block.len() as u64)).map(|p| p as u32)
 }
+/// Replaces this program with the signed program `name`, passing `block` as its arguments (ABI 1.13).
+/// Returns only on failure; the process keeps its pid, handles and limits.
+pub fn exec_with_args(name: &str, block: &[u8]) -> Errno {
+    let r = syscall6(sysabi::SYS_EXEC, name.as_ptr() as u64, name.len() as u64, sysabi::SPAWN_ARGS, 0, block.as_ptr() as u64, block.len() as u64);
+    Errno::from_ret(r).unwrap_or(Errno::Inval)
+}
 /// Copies this program's argument and environment block into `buf`; returns the part that fit.
 pub fn args_into(buf: &mut [u8]) -> &[u8] {
     let n = syscall(sysabi::SYS_ARGS, buf.as_mut_ptr() as u64, buf.len() as u64);

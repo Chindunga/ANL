@@ -208,6 +208,12 @@ pub const SYS_SIGMASK: u64 = 0xae;
 /// `args(buf, len)` (ABI 1.13): copies the caller's argument block (see `SPAWN_ARGS`) into `buf`, as much as
 /// fits, and returns its whole length (0: none). Errors: `Fault`.
 pub const SYS_ARGS: u64 = 0xaf;
+/// `exec(name, len, flags, _, args, args_len)` (ABI 1.13): replaces the calling program with a signed system
+/// program (`name`) or, with `SPAWN_PATH`, a signed program or package file read with the caller's rights, with
+/// `SPAWN_ARGS` the argument block as for `spawn`. The process keeps its pid, parent, group, session, user,
+/// handles, messages, blocked signals, filter and path limits (they only narrow); handled signals return to
+/// their default. Does not return on success. Errors as `spawn`, and `Again` while the process has other threads.
+pub const SYS_EXEC: u64 = 0xb0;
 pub const SIG_BLOCK: u64 = 0;
 pub const SIG_UNBLOCK: u64 = 1;
 pub const SIG_SETMASK: u64 = 2;
@@ -329,7 +335,7 @@ pub const fn since(nr: u64) -> Option<u32> {
         SYS_UNVEIL => 8,
         SYS_SETUID => 9,
         SYS_POWER => 10,
-        SYS_SIGMASK | SYS_ARGS => 13,
+        SYS_SIGMASK | SYS_ARGS | SYS_EXEC => 13,
         _ => return None,
     })
 }
@@ -344,8 +350,8 @@ pub const fn needs(nr: u64, a3: u64, a4: u64) -> u32 {
         SYS_MMAP if a4 & MAP_FILE != 0 => ALLOW_FILES,
         SYS_MEM_GROW | SYS_MEM_SHRINK | SYS_SET_TLS | SYS_MMAP | SYS_MUNMAP | SYS_MPROTECT | SYS_SHM_OPEN | SYS_SHM_UNLINK | SYS_PAGEOUT => ALLOW_MEMORY,
         SYS_CALL | SYS_CALL_ASYNC | SYS_MSYNC => ALLOW_FILES,
-        SYS_SPAWN if a3 & SPAWN_PATH != 0 => ALLOW_PROC | ALLOW_FILES,
-        SYS_SPAWN | SYS_THREAD => ALLOW_PROC,
+        SYS_SPAWN | SYS_EXEC if a3 & SPAWN_PATH != 0 => ALLOW_PROC | ALLOW_FILES,
+        SYS_SPAWN | SYS_EXEC | SYS_THREAD => ALLOW_PROC,
         SYS_KILL | SYS_SIGACTION | SYS_SIGMASK | SYS_SETPGID | SYS_SETSID | SYS_NICE | SYS_SETPRIO | SYS_AFFINITY => ALLOW_SIGNAL,
         SYS_MSG_SEND | SYS_MSG_RECV | SYS_CHAN_CREATE | SYS_CHAN_WRITE | SYS_CHAN_READ | SYS_CHAN_WAIT | SYS_HANDLE_CLOSE | SYS_PIPE_CREATE | SYS_POWER => ALLOW_IPC,
         SYS_SOCK_LISTEN | SYS_SOCK_CONNECT | SYS_SOCK_ACCEPT => ALLOW_SOCKET,
@@ -852,6 +858,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_NICE, name: "nice", args: "pid, value", class: Class::Process, who: Who::Any, about: "set the nice value (-20 to 19) of a process of the same user; lowering it needs the admin; children inherit it; returns the old value plus 20 (ABI 1.5)" },
     Sys { nr: SYS_MEM_SHRINK, name: "mem_shrink", args: "pages", class: Class::Memory, who: Who::Any, about: "release the newest anonymous pages (ABI 1.2)" },
     Sys { nr: SYS_SPAWN, name: "spawn", args: "name, len, flags, handle", class: Class::Process, who: Who::Any, about: "start a signed system program as a child of the caller (same user, at most 8 children); with SPAWN_PATH, a signed program or package file by absolute path, read with the caller's access (ABI 1.5); with SPAWN_HANDLE the handle in the fourth argument moves to the child as its handle 0 (ABI 1.6); with SPAWN_ARGS the fifth and sixth arguments are its argument and environment block (ABI 1.13); returns its pid" },
+    Sys { nr: SYS_EXEC, name: "exec", args: "name, len, flags, _, args, args_len", class: Class::Process, who: Who::Any, about: "replace the calling program with a signed system program, or with SPAWN_PATH a signed program or package file read with the caller's rights; keeps pid, parent, group, session, handles, filter and path limits; SPAWN_ARGS as for spawn; only from a single-threaded process (ABI 1.13)" },
     Sys { nr: SYS_ARGS, name: "args", args: "buf, len", class: Class::Process, who: Who::Any, about: "copy the caller's argument and environment block (NUL-separated arguments, an empty entry, then NAME=value entries) into buf; returns its whole length (ABI 1.13)" },
     Sys { nr: SYS_WAIT, name: "wait", args: "pid, status, flags", class: Class::Process, who: Who::Any, about: "collect a finished child (pid 0 = any); 64-bit exit code written to status; WNOHANG avoids blocking; WNOTIFY asks for an `exit <pid>` message from pid 0 whenever a child ends (ABI 1.5)" },
     Sys { nr: SYS_THREAD, name: "thread", args: "entry, stack_top, arg", class: Class::Process, who: Who::Any, about: "start a thread in the caller's address space (at most 8); returns its id" },
@@ -934,6 +941,7 @@ mod tests {
         assert_eq!(needs(SYS_SPAWN, SPAWN_PATH, 0), ALLOW_PROC | ALLOW_FILES);
         assert_eq!(needs(SYS_SPAWN, SPAWN_HANDLE, 0), ALLOW_PROC);
         assert_eq!(needs(SYS_SPAWN, SPAWN_ARGS, 0), ALLOW_PROC);
+        assert_eq!(needs(SYS_EXEC, SPAWN_PATH, 0), ALLOW_PROC | ALLOW_FILES);
     }
     #[test]
     fn every_call_has_a_version_and_a_unique_number() {

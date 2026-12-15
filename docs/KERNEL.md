@@ -252,6 +252,15 @@ instruction; the child reads it with `args(buf, len)` (0xaf, always allowed), wh
 `run <name> <words...>` in the shell passes the words as arguments and HOME, USER and PWD as the environment.
 The userland library has `spawn_with_args`, `args_into` and `arg_block`; `argv` is the test program.
 
+`exec(name, len, flags, _, args, args_len)` (0xb0, ABI 1.13) replaces the calling program. It takes the same
+names, paths (`SPAWN_PATH`, read with the caller's rights) and argument blocks (`SPAWN_ARGS`) as `spawn`; the
+kernel verifies and loads the new image as a held task, then moves its address space, registers and name into
+the caller and drops the old space. The process keeps its pid, parent, process group, session, user, handles,
+messages, blocked signals and nice value; its call filter and path limits can only narrow; handled signals return
+to their default action. It returns only on failure (the same errors as `spawn`), refuses `Again` while the
+process has other threads, and `Perm` for initd and the kernel's servers. `SPAWN_HANDLE` is `Inval`. The
+userland library has `exec_with_args`; `argv exec` is the test.
+
 `spawn` flag `SPAWN_HANDLE` (2) moves the handle given as the fourth argument into the child as its handle 0. Program spawns now create the child held and release it only after its parent, process group, nice value and handle are set, so a child can no longer run its first instructions before them. App packages also get their declared permissions before running now.
 
 Channels are per process, not per user: whoever holds a handle may use it. A process gets a handle only by making a channel, receiving one in a message or being started with one, so access follows from who was given what.

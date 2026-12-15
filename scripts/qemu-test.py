@@ -1745,6 +1745,10 @@ def process_smoke():
         for pat in [r"argv: child \| two words", r"argv: environment COLOUR=blue", r"argv: child exited with code 0",
                     r"argv: oversized and unreadable blocks refused"]:
             require(pat, n)
+        # ABI 1.13: exec replaces the program and keeps the pid; a missing program leaves the caller running.
+        n = q.mark(); q.run("run argv exec", r"argv: exec kept pid|argv: exec changed pid BAD|argv: exec failed")
+        for pat in [r"argv: exec from pid \d+", r"argv: exec of a missing program: ", r"argv: exec kept pid", r"proc: pid \d+ now runs argv"]:
+            require(pat, n)
         # ABI 1.5: nice values and the real-time class, first as the user, then as the admin.
         n = q.mark(); q.run("run rttest"); require(r"rttest: done", n)
         for pat in [r"rttest: running as a user", r"rttest: nice raised to 5, was 0", r"rttest: nice 20 refused", r"rttest: nice of initd refused",
