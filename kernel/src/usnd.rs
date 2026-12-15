@@ -45,6 +45,12 @@ pub struct Hda {
     pub underruns: u32,
     /// Bytes of source sound to discard after an underrun (keeps it on the clock).
     skip: u64,
+    /// The capture input (`CAP_*`) and its stream's slot in the position buffer.
+    cap: u32,
+    cap_stream: usize,
+    capturing: bool,
+    /// Where the next captured byte will be read in the capture ring.
+    cap_pos: u32,
 }
 
 impl Hda {
@@ -52,7 +58,7 @@ impl Hda {
     pub fn discover() -> Option<Hda> {
         let pid = crate::udrv::snd_with(|_, pid| pid)?;
         let mut h = Hda { pid, stream: 0, output: false, codec: 0, pin_kind: "none", log: Vec::new(), running: false,
-            written: 0, played_bytes: 0, last_lpib: 0, underruns: 0, skip: 0 };
+            written: 0, played_bytes: 0, last_lpib: 0, underruns: 0, skip: 0, cap: CAP_NONE, cap_stream: 0, capturing: false, cap_pos: 0 };
         h.refresh();
         Some(h)
     }
@@ -65,9 +71,13 @@ impl Hda {
             let len = (rd32(b, O_LOG_LEN) as usize).min(LOG_BYTES);
             let text: String = (0..len).map(|i| unsafe { core::ptr::read_volatile((b + (LOG_AT + i) as u64) as *const u8) })
                 .map(|c| if c == b'\n' || (0x20..0x7F).contains(&c) { c as char } else { '?' }).collect();
-            (pid, pin, stream, rd32(b, O_CODEC), text)
+            (pid, pin, stream, rd32(b, O_CODEC), text, rd32(b, O_CAP_PIN), rd32(b, O_CAP_STREAM) as usize)
         });
-        let Some((pid, pin, stream, codec, text)) = got else { self.output = false; return };
+        let Some((pid, pin, stream, codec, text, cap, cap_stream)) = got else { self.output = false; return };
+        self.cap = if cap_stream < MAX_STREAMS && cap <= CAP_INPUT { cap } else { CAP_NONE };
+        self.cap_stream = cap_stream;
+        self.capturing = false;
+        self.cap_pos = 0;
         self.pid = pid;
         self.codec = codec;
         self.stream = stream;
@@ -234,4 +244,65 @@ impl Hda {
         self.written = 0; self.played_bytes = 0; self.last_lpib = 0; self.skip = 0; self.underruns = 0;
     }
     pub fn running(&self) -> bool { self.running }
+
+    /// The capture input, if the codec has one: "microphone", "line in" or "input".
+    pub fn capture_input(&self) -> Option<&'static str> {
+        match self.cap { CAP_MIC => Some("microphone"), CAP_LINE_IN => Some("line in"), CAP_INPUT => Some("input"), _ => None }
+    }
+    pub fn capturing(&self) -> bool { self.capturing }
+
+    /// Starts capturing from the start of a cleared capture ring.
+    pub fn capture_start(&mut self) -> bool {
+        if self.cap == CAP_NONE || !self.sync() { return false; }
+        if self.capturing { return true; }
+        self.cap_pos = 0;
+        self.capturing = self.command(OP_CAP_START).is_some();
+        self.capturing
+    }
+
+    /// Appends what the device captured since the last call (48 kHz 16-bit stereo, whole frames). Call at least
+    /// once per half ring (about 0.34 s); a longer gap loses sound, which is then counted as an overrun.
+    pub fn capture_take(&mut self, out: &mut Vec<u8>) -> bool {
+        if !self.capturing { return false; }
+        let at = POSITION_AT + 8 * self.cap_stream;
+        let me = self.pid;
+        let cap_pos = self.cap_pos;
+        let got = crate::udrv::snd_with(|b, pid| {
+            if pid != me { return None; }
+            let pos = rd32(b, at) % CAP_RING_BYTES as u32 & !3;
+            let n = (pos + CAP_RING_BYTES as u32 - cap_pos) % CAP_RING_BYTES as u32;
+            fence(Ordering::SeqCst);
+            for i in 0..n {
+                let o = CAP_RING_AT + ((cap_pos + i) % CAP_RING_BYTES as u32) as usize;
+                out.push(unsafe { core::ptr::read_volatile((b + o as u64) as *const u8) });
+            }
+            Some(pos)
+        }).flatten();
+        match got { Some(pos) => { self.cap_pos = pos; true } None => { self.capturing = false; false } }
+    }
+
+    pub fn capture_stop(&mut self) {
+        if !self.capturing { return; }
+        let _ = self.command(OP_CAP_STOP);
+        self.capturing = false;
+    }
+}
+
+/// A 44-byte WAV (RIFF) header for 48 kHz 16-bit stereo PCM of `data` bytes.
+pub fn wav_header(data: u32) -> [u8; 44] {
+    let mut h = [0u8; 44];
+    let put = |h: &mut [u8; 44], at: usize, b: &[u8]| h[at..at + b.len()].copy_from_slice(b);
+    put(&mut h, 0, b"RIFF");
+    put(&mut h, 4, &(36 + data).to_le_bytes());
+    put(&mut h, 8, b"WAVEfmt ");
+    put(&mut h, 16, &16u32.to_le_bytes());
+    put(&mut h, 20, &1u16.to_le_bytes());
+    put(&mut h, 22, &2u16.to_le_bytes());
+    put(&mut h, 24, &48_000u32.to_le_bytes());
+    put(&mut h, 28, &(48_000u32 * 4).to_le_bytes());
+    put(&mut h, 32, &4u16.to_le_bytes());
+    put(&mut h, 34, &16u16.to_le_bytes());
+    put(&mut h, 36, b"data");
+    put(&mut h, 40, &data.to_le_bytes());
+    h
 }

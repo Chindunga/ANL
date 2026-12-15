@@ -13,7 +13,11 @@
 //!   the controller stores its play position in the mailbox (DMA position buffer), which is the clock
 //!   the kernel's media player follows.
 //!
-//! The driver serves start, pause, stop and codec-id commands. When the kernel raises the epoch (after
+//! * One capture stream (the first input stream): 48 kHz, 16-bit stereo PCM from an ADC that a microphone or
+//!   line-in pin reaches (directly or through one selector or mixer), into the capture ring of the mailbox.
+//!   The controller stores its position in the same position buffer, so the kernel knows how much is new.
+//!
+//! The driver serves start, pause, stop, capture start and stop, and codec-id commands. When the kernel raises the epoch (after
 //! wake from sleep or from D3hot) it sets the controller and codec up again. Polled; no interrupts.
 #![no_std]
 #![no_main]
@@ -43,6 +47,8 @@ const RIRBCTL: u64 = 0x5C;
 const RIRBSTS: u64 = 0x5D;
 const RIRBSIZE: u64 = 0x5E;
 const STREAM: u32 = 1;
+/// Stream tag of the capture stream (tags are per direction, but distinct ones are clearer in a trace).
+const STREAM_IN: u32 = 2;
 /// 48 kHz base, x1, /1, 16 bits, 2 channels.
 const FMT_48K_S16_STEREO: u16 = 0x0011;
 
@@ -75,7 +81,8 @@ struct Page { va: u64, pa: u64 }
 
 struct Hda {
     base: u64,
-    corb: Page, rirb: Page, bdl: Page,
+    corb: Page, rirb: Page, bdl: Page, cap_bdl: Page,
+    adc: u8, in_pin: u8, cap_kind: u32,
     corb_n: u16, rirb_rp: u16,
     iss: u64, oss: u64,
     codec: u8, vendor: u32, dac: u8, pin: u8, pin_kind: u32,
@@ -88,6 +95,8 @@ fn widget_type(caps: u32) -> u32 { (caps >> 20) & 0xF }
 
 impl Hda {
     fn sd(&self) -> u64 { self.base + 0x80 + self.iss * 0x20 }
+    /// The first input stream's descriptor.
+    fn cap_sd(&self) -> u64 { self.base + 0x80 }
 
     /// Controller reset: CRST low, then high; codecs announce themselves in STATESTS. Returns the codec mask.
     fn reset(&mut self) -> Option<u16> {
@@ -259,6 +268,110 @@ impl Hda {
         }
     }
 
+    /// The capture path: an ADC (audio input converter) that a microphone, line-in or other input pin reaches,
+    /// directly or through one selector or mixer. Powered, input amplifiers unmuted at 0 dB, pin input enabled.
+    fn setup_capture(&mut self) {
+        self.adc = 0; self.in_pin = 0; self.cap_kind = CAP_NONE;
+        if self.iss == 0 { let _ = writeln!(self.log, "controller has no input stream: no recording"); return; }
+        let sub = self.param(0, 0x04);
+        let (start, count) = (((sub >> 16) & 0xFF) as u8, (sub & 0xFF) as u8);
+        let mut afg = 0u8;
+        for n in start..start.saturating_add(count) { if self.param(n, 0x05) & 0xFF == 1 { afg = n; break; } }
+        if afg == 0 { return; }
+        let sub = self.param(afg, 0x04);
+        let (ws, wn) = (((sub >> 16) & 0xFF) as u8, ((sub & 0xFF) as u8).min(128));
+        let mut adcs = [0u8; 16];
+        let mut na = 0;
+        // (rank, node, kind)
+        let mut pins = [(0u8, 0u8, 0u32); 32];
+        let mut np = 0;
+        let mut kinds = [(0u8, 0u32); 128];
+        let mut nk = 0;
+        for n in ws..ws.saturating_add(wn) {
+            let c = self.param(n, 0x09);
+            kinds[nk] = (n, widget_type(c)); nk += 1;
+            match widget_type(c) {
+                1 if na < adcs.len() => { adcs[na] = n; na += 1; }
+                4 if np < pins.len() => {
+                    if self.param(n, 0x0C) & (1 << 5) == 0 { continue; } // not input capable
+                    let cfg = self.verb(n, 0xF1C << 8).unwrap_or(0);
+                    let conn = cfg >> 30;
+                    let dev = (cfg >> 20) & 0xF; // 0xA mic in, 0x8 line in
+                    let (rank, kind) = match (conn, dev) { (1, _) => (9, CAP_INPUT), (_, 0xA) => (0, CAP_MIC), (_, 0x8) => (1, CAP_LINE_IN), _ => (5, CAP_INPUT) };
+                    pins[np] = (rank, n, kind); np += 1;
+                }
+                _ => {}
+            }
+        }
+        pins[..np].sort_unstable();
+        let kinds = &kinds[..nk];
+        for &adc in &adcs[..na] {
+            let mut conn = [0u8; 32];
+            let n = self.connections(adc, &mut conn);
+            for (i, &c) in conn[..n].iter().enumerate() {
+                // Directly to a pin, or through one selector or mixer whose inputs include a pin.
+                let mut path: Option<(u8, Option<(u8, usize)>)> = None;
+                if let Some(p) = pins[..np].iter().find(|p| p.1 == c) { path = Some((p.1, None)); }
+                else if matches!(kinds.iter().find(|k| k.0 == c).map(|k| k.1), Some(2) | Some(3)) {
+                    let mut inner = [0u8; 32];
+                    let m = self.connections(c, &mut inner);
+                    for p in pins[..np].iter() {
+                        if let Some(j) = inner[..m].iter().position(|x| *x == p.1) { path = Some((p.1, Some((c, j)))); break; }
+                    }
+                }
+                let Some((pin, via)) = path else { continue };
+                let kind = pins[..np].iter().find(|p| p.1 == pin).map(|p| p.2).unwrap_or(CAP_INPUT);
+                self.adc = adc; self.in_pin = pin; self.cap_kind = kind;
+                for nid in [Some(adc), Some(pin), via.map(|v| v.0)].into_iter().flatten() { let _ = self.verb(nid, 0x705 << 8); }
+                let _ = self.verb(adc, 0x701 << 8 | i as u32); // the ADC listens to this input
+                if let Some((sel, j)) = via { let _ = self.verb(sel, 0x701 << 8 | j as u32); }
+                for nid in [Some(adc), via.map(|v| v.0), Some(pin)].into_iter().flatten() {
+                    let caps = self.param(nid, 0x09);
+                    if caps & (1 << 1) == 0 { continue; } // no input amplifier
+                    let amp = { let a = self.param(nid, 0x0D); if a == 0 { self.param(1, 0x0D) } else { a } };
+                    let _ = self.verb(nid, 0x3 << 16 | 0x7000 | (amp & 0x7F)); // input, left+right, unmuted, 0 dB
+                }
+                let _ = self.verb(pin, 0x707 << 8 | 0x20); // pin input enable
+                let _ = self.verb(adc, 0x706 << 8 | STREAM_IN << 4);
+                let _ = self.verb(adc, 0x2 << 16 | FMT_48K_S16_STEREO as u32);
+                let what = match kind { CAP_MIC => "microphone", CAP_LINE_IN => "line in", _ => "input" };
+                let _ = write!(self.log, "capture: {} pin node {} -> ADC node {}", what, pin, adc);
+                if let Some((v, _)) = via { let _ = write!(self.log, " via node {}", v); }
+                let _ = writeln!(self.log);
+                return;
+            }
+        }
+        let _ = writeln!(self.log, "capture: no ADC reaches an input pin: no recording");
+    }
+
+    /// The capture stream: reset, descriptor list over the capture ring (cleared), format, tag.
+    fn setup_cap_stream(&mut self) {
+        if self.adc == 0 { return; }
+        let sd = self.cap_sd();
+        wr8(sd, rd8(sd) & !2);
+        wait(20, || rd8(sd) & 2 == 0);
+        wr8(sd, rd8(sd) | 1);
+        wait(20, || rd8(sd) & 1 == 1);
+        wr8(sd, rd8(sd) & !1);
+        wait(20, || rd8(sd) & 1 == 0);
+        for i in 0..CAP_RING_PAGES as u64 {
+            let e = self.cap_bdl.va + i * 16;
+            let p = self.mb_p + CAP_RING_AT as u64 + i * 4096;
+            wr32(e, p as u32); wr32(e + 4, (p >> 32) as u32);
+            wr32(e + 8, 4096);
+            wr32(e + 12, 0);
+        }
+        unsafe { core::ptr::write_bytes((self.mb + CAP_RING_AT as u64) as *mut u8, 0, CAP_RING_BYTES) };
+        fence(SeqCst);
+        wr8(sd + 2, (STREAM_IN << 4) as u8);
+        wr32(sd + 0x08, CAP_RING_BYTES as u32);
+        wr16(sd + 0x0C, (CAP_RING_PAGES - 1) as u16);
+        wr16(sd + 0x12, FMT_48K_S16_STEREO);
+        wr32(sd + 0x18, self.cap_bdl.pa as u32);
+        wr32(sd + 0x1C, (self.cap_bdl.pa >> 32) as u32);
+        wr32(self.mb + POSITION_AT as u64, 0);
+    }
+
     /// Stream reset, then the descriptor list over the ring's pages, which start silent.
     fn setup_stream(&mut self) {
         let sd = self.sd();
@@ -302,6 +415,8 @@ impl Hda {
         self.codec = codecs.trailing_zeros() as u8;
         self.setup_codec();
         self.setup_stream();
+        self.setup_capture();
+        self.setup_cap_stream();
         self.dac != 0
     }
 
@@ -312,6 +427,8 @@ impl Hda {
         wr32(m(O_PIN), if self.dac != 0 { self.pin_kind } else { PIN_NONE });
         wr32(m(O_STREAM), self.iss as u32);
         wr32(m(O_LOG_LEN), self.log.len as u32);
+        wr32(m(O_CAP_PIN), if self.adc != 0 { self.cap_kind } else { CAP_NONE });
+        wr32(m(O_CAP_STREAM), 0);
     }
 
     fn serve(&mut self, op: u32) -> (u32, u32) {
@@ -328,6 +445,20 @@ impl Hda {
                 if dac != 0 { let _ = self.verb(dac, 0x2 << 16 | FMT_48K_S16_STEREO as u32); }
                 (ST_OK, 0)
             }
+            OP_CAP_START if self.adc != 0 => {
+                self.setup_cap_stream();
+                let adc = self.adc;
+                let _ = self.verb(adc, 0x706 << 8 | STREAM_IN << 4);
+                let _ = self.verb(adc, 0x2 << 16 | FMT_48K_S16_STEREO as u32);
+                let csd = self.cap_sd();
+                wr8(csd, rd8(csd) | 2);
+                (ST_OK, 0)
+            }
+            OP_CAP_STOP if self.adc != 0 => {
+                let csd = self.cap_sd();
+                wr8(csd, rd8(csd) & !2);
+                (if wait(20, || rd8(csd) & 2 == 0) { ST_OK } else { ST_IO }, 0)
+            }
             OP_CODEC_ID => match self.verb(0, 0xF00 << 8) { Some(id) => (ST_OK, id), None => (ST_IO, 0) },
             _ => (ST_INVALID, 0),
         }
@@ -339,10 +470,10 @@ fn main() -> i32 {
     let Some(base) = drv::map_bar(0) else { return 2 };
     let Some((mb, mb_p)) = drv::dma(PAGES) else { return 3 };
     let page = || drv::dma(1).map(|(va, pa)| Page { va, pa });
-    let (Some(corb), Some(rirb), Some(bdl)) = (page(), page(), page()) else { return 3 };
+    let (Some(corb), Some(rirb), Some(bdl), Some(cap_bdl)) = (page(), page(), page(), page()) else { return 3 };
     if !drv::snd_register(mb) { return 4; }
     if rd32(mb + O_MAGIC as u64) != MAGIC { return 4; }
-    let mut h = Hda { base, corb, rirb, bdl, corb_n: 256, rirb_rp: 0, iss: 0, oss: 0,
+    let mut h = Hda { base, corb, rirb, bdl, cap_bdl, adc: 0, in_pin: 0, cap_kind: CAP_NONE, corb_n: 256, rirb_rp: 0, iss: 0, oss: 0,
         codec: 0, vendor: 0, dac: 0, pin: 0, pin_kind: PIN_NONE, mb, mb_p, log: Log { at: mb + LOG_AT as u64, len: 0 } };
     let m = |o: usize| mb + o as u64;
     let up = h.init();

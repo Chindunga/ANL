@@ -34,6 +34,7 @@ mod ublk;
 mod usnd;
 mod uusb;
 mod ups2;
+mod uchr;
 mod uirq;
 mod ufs;
 mod pwrport;
@@ -207,7 +208,7 @@ macro_rules! svclog {
 
 /// Signed ring-3 drivers built into the kernel image: they serve the disk the driver store and /bin live on, so
 /// they cannot come from there. Never installed into /bin; only the kernel starts them, for their device.
-static BOOT_DRIVERS: [(&str, &[u8], (u8, u8), &str); 7] = [
+static BOOT_DRIVERS: [(&str, &[u8], (u8, u8), &str); 9] = [
     ("ahci", include_bytes!("../../target/signed/ahci"), (0x01, 0x06), "AHCI SATA controller"),
     ("nvme", include_bytes!("../../target/signed/nvme"), (0x01, 0x08), "NVMe controller"),
     ("hda", include_bytes!("../../target/signed/hda"), (0x04, 0x03), "HD Audio controller"),
@@ -215,7 +216,50 @@ static BOOT_DRIVERS: [(&str, &[u8], (u8, u8), &str); 7] = [
     ("ehci", include_bytes!("../../target/signed/ehci"), (0x0C, 0x03), "EHCI USB 2.0 controller"),
     ("uhci", include_bytes!("../../target/signed/uhci"), (0x0C, 0x03), "UHCI USB 1.1 controller"),
     ("ps2", include_bytes!("../../target/signed/ps2"), (0x09, 0x00), "i8042 PS/2 keyboard and mouse controller"),
+    ("lpt", include_bytes!("../../target/signed/lpt"), (0x07, 0x01), "parallel printer port (LPT1)"),
+    ("uart", include_bytes!("../../target/signed/uart"), (0x07, 0x00), "16550 serial port (COM2)"),
 ];
+
+/// Moves captured sound into the recording under way, and when its time is up writes the WAV file as the
+/// person who asked for it.
+fn recording_pump(con: &mut Console) {
+    let Some(rec) = con.s.host.rec.as_mut() else { return };
+    let max = rec.secs as usize * 192_000;
+    let live = con.s.host.hw.hda.as_mut().is_some_and(|h| h.capture_take(&mut rec.data));
+    let done = !live || rec.data.len() >= max || arch::idt::TICKS.load(Ordering::Relaxed) >= rec.until;
+    if !done { return; }
+    if let Some(h) = con.s.host.hw.hda.as_mut() { h.capture_stop(); }
+    let Some(mut rec) = con.s.host.rec.take() else { return };
+    rec.data.truncate(max);
+    let n = rec.data.len() & !3;
+    rec.data.truncate(n);
+    let peak = rec.data.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs()).max().unwrap_or(0);
+    let mut wav = Vec::with_capacity(44 + n);
+    wav.extend_from_slice(&usnd::wav_header(n as u32));
+    wav.extend_from_slice(&rec.data);
+    match con.s.fs.write_file(&rec.cred, &rec.path, &wav, false) {
+        Ok(()) => serial::write_line(&format!("[ ok ] audio: recorded {} ms ({} bytes, peak {}) into {}{}", n as u64 * 1000 / 192_000, wav.len(), peak, rec.path,
+            if live { "" } else { "; the capture stream stopped early" })),
+        Err(e) => serial::write_line(&format!("[fail] audio: the recording could not be written to {}: {}", rec.path, e.as_str())),
+    }
+}
+
+/// Starts the built-in ring-3 drivers for the legacy character devices that answer: the printer port and the
+/// second serial port (the first is the kernel's log).
+fn start_legacy(drivers: &mut udrv::Drivers, log: &mut dyn FnMut(String)) {
+    for (name, bdf, present, label) in [("lpt", udrv::LPT_BDF, uchr::lpt_present as fn() -> bool, "printer port LPT1 at 0x378"),
+                                        ("uart", udrv::COM2_BDF, uchr::com2_present as fn() -> bool, "serial port COM2 at 0x2f8")] {
+        if !present() { log(format!("[ ok ] legacy: no {}", label)); continue; }
+        let Some((_, img, _, desc)) = BOOT_DRIVERS.iter().find(|d| d.0 == name) else { continue };
+        let elf = match verified(name, img) {
+            Ok(elf) => elf,
+            Err(e) => { log(format!("[FAIL] drivers: built-in {} refused: {}", name, e)); continue; }
+        };
+        let Some((_, ms)) = drivers.start_chr(bdf, name, elf, desc, log, uchr::ready) else { continue };
+        if !uchr::ready(bdf) { log(format!("[fail] legacy: the {} driver did not report ready", name)); continue; }
+        log(format!("[ ok ] legacy: {}, served by the ring-3 {} driver ({} ms)", label, name, ms));
+    }
+}
 
 /// Starts the built-in ring-3 PS/2 driver for the i8042 (ports 0x60 and 0x64; IRQ1 and IRQ12 only wake it).
 fn start_ps2(drivers: &mut udrv::Drivers, log: &mut dyn FnMut(String)) {
@@ -532,7 +576,14 @@ fn start_drivers(s: &mut Sess, shadow: bool) {
 }
 
 /// Kernel services exposed to Aura Shell.
-struct Kernel { phys: u64, cpu: String, display: String, disk: String, hw: hw::Hw, drivers: udrv::Drivers, swap: Option<SwapPart> }
+struct Kernel { phys: u64, cpu: String, display: String, disk: String, hw: hw::Hw, drivers: udrv::Drivers, swap: Option<SwapPart>,
+    /// Programs started from the session (`run`), for Ctrl+C in the Terminal.
+    jobs: Vec<u32>,
+    /// A microphone recording under way (`record`).
+    rec: Option<Recording> }
+
+/// A recording from the HD Audio capture input: who asked, where it goes, until when, and the sound so far.
+struct Recording { cred: Cred, path: String, until: u64, secs: u32, data: Vec<u8> }
 
 impl Host for Kernel {
     fn uptime_ms(&self) -> u64 { arch::idt::TICKS.load(Ordering::Relaxed) * 10 }
@@ -571,6 +622,69 @@ impl Host for Kernel {
         Ok(n)
     }
     fn usb4(&mut self, caller: &Cred, args: &[&str]) -> Vec<String> { self.hw.usb4(caller, args) }
+    fn record(&mut self, caller: &Cred, path: &str, secs: u32) -> Result<String, String> {
+        if self.rec.is_some() { return Err(String::from("a recording is already under way")); }
+        let Some(h) = self.hw.hda.as_mut() else { return Err(String::from("no sound controller")) };
+        let Some(input) = h.capture_input() else { return Err(String::from("the sound controller has no microphone or line input")) };
+        // An idle controller may have been put in D3hot: bring it back (the driver sets it up again) first.
+        if let Some(l) = runtime_pm::hda_wake(h) { serial::write_line(&l); }
+        if !h.capture_start() { return Err(String::from("the sound driver did not start capturing")); }
+        let until = arch::idt::TICKS.load(Ordering::Relaxed) + secs as u64 * 100;
+        self.rec = Some(Recording { cred: *caller, path: String::from(path), until, secs, data: Vec::with_capacity(secs as usize * 192_000 + 4096) });
+        serial::write_line(&format!("[ ok ] audio: recording {} s from the {} for uid {} (capture stream, ring-3 hda driver)", secs, input, caller.uid));
+        Ok(format!("recording {} s from the {} into {}; the file is written when it ends", secs, input, path))
+    }
+    fn print(&mut self, data: &[u8]) -> Result<String, String> {
+        if data.is_empty() { return Err(String::from("the file is empty")); }
+        let job = uchr::printable(data);
+        let waiting = uchr::queue(udrv::LPT_BDF, &job)?;
+        serial::write_line(&format!("[ ok ] printer: queued a job of {} bytes for LPT1 ({} bytes waiting)", job.len(), waiting));
+        Ok(format!("{} bytes sent to the printer on LPT1 ({} waiting)", job.len(), waiting))
+    }
+    fn printer_status(&mut self) -> Vec<String> {
+        use proc::sysabi::chr::*;
+        let Some(s) = uchr::status(udrv::LPT_BDF) else { return alloc::vec![String::from("no printer port (LPT1) on this machine")] };
+        let st = s.status;
+        let state = if st & LPT_PAPER_OUT != 0 { "out of paper" } else if st & LPT_ERROR_N == 0 { "error" } else if st & LPT_BUSY_N == 0 { "busy" }
+                    else if st & LPT_SELECT != 0 { "ready" } else { "offline" };
+        alloc::vec![
+            format!("{}Printer", aurora_gfx::provider::style::HEAD),
+            format!("  LPT1 at 0x378   {} (status {:#04x}), ring-3 lpt driver pid {}", state, st, s.pid),
+            format!("  {} job(s), {} bytes printed, {} waiting, {} stall(s)", s.jobs, s.sent, s.waiting, s.errors),
+        ]
+    }
+    fn serial(&mut self, args: &[&str]) -> Vec<String> {
+        let b = udrv::COM2_BDF;
+        let Some(s) = uchr::status(b) else { return alloc::vec![String::from("no second serial port (COM2) on this machine")] };
+        match args {
+            [] | ["status"] => alloc::vec![
+                format!("{}Serial ports", aurora_gfx::provider::style::HEAD),
+                String::from("  COM1 at 0x3f8   kernel log (115200 8N1)"),
+                format!("  COM2 at 0x2f8   115200 8N1, ring-3 uart driver pid {}, line status {:#04x}, {} bytes sent, {} waiting, {} line error(s)", s.pid, s.status, s.sent, s.waiting, s.errors),
+            ],
+            ["send", rest @ ..] if !rest.is_empty() => {
+                let mut text = rest.join(" ");
+                text.push_str("\r\n");
+                match uchr::queue(b, text.as_bytes()) {
+                    Ok(_) => alloc::vec![format!("{}{} bytes sent on COM2", aurora_gfx::provider::style::OK, text.len())],
+                    Err(e) => alloc::vec![format!("serial: {}", e)],
+                }
+            }
+            ["read"] => {
+                let got = uchr::read(b, 4096);
+                if got.is_empty() { return alloc::vec![String::from("nothing received on COM2")]; }
+                let mut v = alloc::vec![format!("{} bytes received on COM2:", got.len())];
+                let text: String = got.iter().map(|&c| if c == b'\n' || (0x20..0x7F).contains(&c) { c as char } else { '.' }).collect();
+                v.extend(text.lines().map(|l| format!("  {}", l)));
+                v
+            }
+            ["test"] => match uchr::loopback_test() {
+                Ok(m) => { serial::write_line(&format!("[ ok ] serial: COM2 {}", m)); alloc::vec![format!("{}COM2 {}", aurora_gfx::provider::style::OK, m)] }
+                Err(e) => { serial::write_line(&format!("[fail] serial: COM2 {}", e)); alloc::vec![format!("serial: {}", e)] }
+            },
+            _ => alloc::vec![String::from("usage: serial [status | send <text> | read | test]")],
+        }
+    }
     fn hardware(&mut self, call: u8, args: &[&str]) -> Vec<String> {
         match call {
             aush::calls::DEVICES => match args {
@@ -595,7 +709,12 @@ impl Host for Kernel {
             _ => alloc::vec![String::from("unknown hardware call")],
         }
     }
-    fn spawn(&mut self, name: &str, image: &[u8], uid: u32, user: &str) -> Result<u32, String> { start_image(name, image, uid, user) }
+    fn spawn(&mut self, name: &str, image: &[u8], uid: u32, user: &str) -> Result<u32, String> {
+        let pid = start_image(name, image, uid, user)?;
+        self.jobs.retain(|p| proc::alive(*p));
+        if self.jobs.len() < 64 { self.jobs.push(pid); }
+        Ok(pid)
+    }
     fn tasks(&self) -> Vec<String> { proc::list() }
     fn services(&self) -> Vec<String> {
         let mut v = alloc::vec![];
@@ -700,6 +819,8 @@ struct Console { s: Sess, queue: VecDeque<String>, shell: u32, fresh_cwd: bool, 
     once: Vec<(u32, u16)>, refused: Vec<(u32, u16)>,
     /// File locks (a waiting lock is a call not answered yet) and change watches.
     locks: fslock::Locks<proc::CallReq>, watches: fslock::Watches,
+    /// Files programs opened as byte streams (`CALL_OPEN`).
+    files: aush::files::Files,
     /// Requests for admin rights waiting for the person at the screen, and processes refused once.
     elev: VecDeque<Elevation>, elev_refused: Vec<u32>, account_ids: Vec<u32>,
     /// Shells of sessions running in the background, with the lines typed for them: (uid, pid, queue).
@@ -835,6 +956,12 @@ impl Provider for Console {
             // The user-mode shell is being restarted: fall back to the kernel interpreter.
             self.s.run(line)
         }
+    }
+    fn interrupt(&mut self) -> usize {
+        self.s.host.jobs.retain(|p| proc::alive(*p));
+        let n = proc::interrupt(&self.s.host.jobs, self.s.me.uid);
+        serial::write_line(&format!("[ ok ] terminal: ctrl-c sent SIGINT to {} program(s)", n));
+        n
     }
     fn free_text(&mut self) -> String { self.s.free_text() }
     fn free_text_at(&mut self, p: &str) -> String { self.s.free_text_at(p) }
@@ -1120,6 +1247,17 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
     let d = &req.data;
     if d.is_empty() { proc::answer_call(&req, b"\0\x03call: empty request"); return Vec::new(); }
     let id = d[0];
+    // Bytes written to an open file are not text: the request is the folder, the file number, then raw bytes.
+    if id == sysabi::CALL_FWRITE {
+        let mut it = d[1..].splitn(3, |&b| b == 0);
+        let (_, fid, bytes) = (it.next(), it.next().unwrap_or(&[]), it.next().unwrap_or(&[]));
+        let fid = String::from_utf8_lossy(fid).into_owned();
+        let Some(acc) = con.s.accounts.iter().find(|a| a.uid == req.uid).cloned() else { proc::answer_call(&req, b"\0\x03call: unknown account"); return Vec::new(); };
+        let line = con.s.file_write(&mut con.files, req.pid, &fid, bytes).unwrap_or_else(|e| e);
+        let body = format!("{}\n{}\n{}\n{}\0{}\n", con.s.cwd, acc.name, acc.home, if acc.admin { 1 } else { 0 }, line);
+        proc::answer_call(&req, body.as_bytes());
+        return Vec::new();
+    }
     let text = String::from_utf8_lossy(&d[1..]).into_owned();
     let mut parts = text.split('\0');
     let cwd = String::from(parts.next().unwrap_or(""));
@@ -1144,8 +1282,9 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         if let Some(v) = proc::veil_of(req.pid) {
             let resolve = |p: &str| con.s.abs(p);
             let ok = match id {
-                sysabi::CALL_UNWATCH => true,
+                sysabi::CALL_UNWATCH | sysabi::CALL_FREAD | sysabi::CALL_CLOSE => true,
                 sysabi::CALL_FLOCK | sysabi::CALL_WATCH => v.allows(&resolve(args.first().copied().unwrap_or(".")), apppkg::VEIL_READ),
+                sysabi::CALL_OPEN => v.allows_call(open_as(&args), &args[..args.len().min(1)], &resolve),
                 _ => v.allows_call(id, &args, &resolve),
             };
             if !ok {
@@ -1163,8 +1302,9 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         let resolve = |p: &str| con.s.abs(p);
         // Locks and watches need what reading the file needs; ending a watch needs nothing.
         let verdict = match id {
-            sysabi::CALL_UNWATCH => apppkg::Verdict::Allow,
+            sysabi::CALL_UNWATCH | sysabi::CALL_FREAD | sysabi::CALL_CLOSE => apppkg::Verdict::Allow,
             sysabi::CALL_FLOCK | sysabi::CALL_WATCH => apppkg::check(&caller, aush::calls::READ, &args[..args.len().min(1)], &resolve),
+            sysabi::CALL_OPEN => apppkg::check(&caller, open_as(&args), &args[..args.len().min(1)], &resolve),
             _ => apppkg::check(&caller, id, &args, &resolve),
         };
         if verdict == apppkg::Verdict::Allow && !app.is_empty() {
@@ -1208,6 +1348,7 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         use aush::calls as k;
         let targets: &[&str] = match id {
             k::PUT | k::ADD | k::DROP | k::NEW | k::SHARE | k::SEAL | k::TAG | k::ALLOW | k::SHRED => &args[..args.len().min(1)],
+            sysabi::CALL_OPEN if open_as(&args) == k::PUT => &args[..args.len().min(1)],
             k::MOVE => &args[..args.len().min(2)],
             k::DUP => args.get(1..2).unwrap_or(&[]),
             _ => &[],
@@ -1217,7 +1358,28 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
             if let Some(holder) = con.locks.write_blocked(&p, req.pid) { deny = Some(format!("{} is locked by process {}", p, holder)); }
         }
     }
-    let file_call = matches!(id, sysabi::CALL_FLOCK | sysabi::CALL_WATCH | sysabi::CALL_UNWATCH);
+    let file_call = matches!(id, sysabi::CALL_FLOCK | sysabi::CALL_WATCH | sysabi::CALL_UNWATCH | sysabi::CALL_OPEN | sysabi::CALL_FREAD | sysabi::CALL_CLOSE);
+    // Byte-stream files: the answer line, and for a read the raw bytes after it.
+    if deny.is_none() && matches!(id, sysabi::CALL_OPEN | sysabi::CALL_FREAD | sysabi::CALL_CLOSE) {
+        let a = |i: usize| args.get(i).copied().unwrap_or("");
+        let (line, bytes) = match id {
+            sysabi::CALL_OPEN => (con.s.file_open(&mut con.files, req.pid, a(0), a(1)).unwrap_or_else(|e| e), Vec::new()),
+            sysabi::CALL_FREAD => con.s.file_read(&mut con.files, req.pid, a(0), a(1), a(2)).unwrap_or_else(|e| (e, Vec::new())),
+            _ => {
+                // Another process's exclusive lock still refuses the store.
+                let path = con.files.open.iter().find(|o| o.pid == req.pid && a(0).parse() == Ok(o.id) && o.write.is_some()).map(|o| o.path.clone());
+                match path.filter(|_| a(1) != "drop").and_then(|p| con.locks.write_blocked(&p, req.pid).map(|h| (p, h))) {
+                    Some((p, h)) => (format!("{}{} {} is locked by process {}", aurora_gfx::provider::style::ERR, proc::sysabi::Errno::Again as i32, p, h), Vec::new()),
+                    None => (con.s.file_close(&mut con.files, req.pid, a(0), a(1) == "drop").unwrap_or_else(|e| e), Vec::new()),
+                }
+            }
+        };
+        let mut body = format!("{}\n{}\n{}\n{}\0{}\n", con.s.cwd, con.s.me.name, con.s.me.home, if con.s.me.admin { 1 } else { 0 }, line).into_bytes();
+        body.extend_from_slice(&bytes);
+        proc::answer_call(&req, &body);
+        if !is_shell { con.s.me = saved.0; con.s.cwd = saved.1; }
+        return Vec::new();
+    }
     let r = if let Some(m) = deny {
             // Lock and watch answers start with the errno number.
             let code = if file_call { format!("{} ", proc::sysabi::Errno::Acces as i32) } else { String::new() };
@@ -1240,6 +1402,9 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
     proc::answer_call(&req, body.as_bytes());
     if is_shell { r.effects } else { con.s.me = saved.0; con.s.cwd = saved.1; Vec::new() }
 }
+
+/// The call a byte-stream open is checked as: `read` for `r`, `put` for `w` and `a`.
+fn open_as(args: &[&str]) -> u8 { if args.get(1).copied() == Some("r") { aush::calls::READ } else { aush::calls::PUT } }
 
 /// File locks and watches for `serve`: the answer line, or None when the lock request waits.
 fn file_service(con: &mut Console, req: &proc::CallReq, id: u8, args: &[&str]) -> Option<String> {
@@ -1309,6 +1474,7 @@ impl Console {
     /// Locks of processes that ended, waiting locks granted or timed out, and change notices.
     fn files_housekeeping(&mut self, now_ms: u64) {
         for pid in self.locks.pids() { if !proc::alive(pid) { self.locks.release(pid); } }
+        if !self.files.open.is_empty() || !self.files.level.is_empty() { self.files.reap(proc::alive); }
         let (granted, expired) = self.locks.service(now_ms);
         for r in granted { self.answer_later(&r, "ok"); }
         for (r, e) in expired {
@@ -2305,6 +2471,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     start_sound(&mut drivers, &mut hw, &mut |l| klog!("{}", l));
     start_usb(&mut drivers, &mut hw, &mut |l| klog!("{}", l));
     start_ps2(&mut drivers, &mut |l| klog!("{}", l));
+    start_legacy(&mut drivers, &mut |l| klog!("{}", l));
     let mut drives = Vec::new();
     let (mut fs, disk, others) = if RAM_ONLY {
         let (fs, label) = ram_root(now.epoch(), &mut drives);
@@ -2341,7 +2508,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
 
     // 6. Session + desktop.
     let display = if fb.shadow { format!("{}x{} RAM screen buffer (user-mode display driver)", fb.w, fb.h) } else { format!("{}x{} UEFI GOP", fb.w, fb.h) };
-    let host = Kernel { phys: usable, cpu: hw::cpu_brand(), display, disk, hw, drivers, swap: None };
+    let host = Kernel { phys: usable, cpu: hw::cpu_brand(), display, disk, hw, drivers, swap: None, jobs: Vec::new(), rec: None };
     let user = "alice";
     #[cfg(feature = "test-accounts")]
     let mut session = Session::new(fs, host, user);
@@ -2378,7 +2545,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         resource: telemetry::Recorder::default(), ram_total, ram_fixed,
         shell_restarts: apppkg::Restarts::new(SHELL_RESTART_LIMIT, SHELL_RESTART_WINDOW_MS),
         pending: VecDeque::new(), once: Vec::new(), refused: Vec::new(),
-        locks: fslock::Locks::default(), watches: fslock::Watches::default(),
+        locks: fslock::Locks::default(), watches: fslock::Watches::default(), files: aush::files::Files::default(),
         elev: VecDeque::new(), elev_refused: Vec::new(), account_ids: Vec::new(), parked_shells: Vec::new(), switch: None };
     if cfg!(feature = "test-accounts") {
         match start_shell(&mut session) {
@@ -2427,6 +2594,8 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             *acc = match (*acc, r) { (Redraw::Full, _) | (_, Redraw::Full) => Redraw::Full, (Redraw::Cursor, _) | (_, Redraw::Cursor) => Redraw::Cursor, _ => Redraw::None };
         };
         ups2::poll();
+        uchr::pump();
+        recording_pump(&mut session);
         while let Some(k) = keyboard::pop_key() {
             let r = desktop.handle(Event::Key(k), &mut session);
             bump(r, &mut redraw);
@@ -2453,7 +2622,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         if session.s.host.hw.nic.is_none() {
             if let Some(mac) = udrv::nic_ready() {
                 let nic = drivers::nic::UserNic::new(mac);
-                serial::write_line(&format!("[ ok ] e1000: user-mode driver ready, per-boot local MAC, link {}", if nic.link_up() { "up" } else { "down" }));
+                serial::write_line(&format!("[ ok ] {}: user-mode driver ready, per-boot local MAC, link {}", udrv::nic_name().0, if nic.link_up() { "up" } else { "down" }));
                 serial::write_line("[ ok ] net: smoltcp 0.12 TCP/IP stack on eth0 (ARP, IPv4, DHCP, ICMP, UDP, DNS, TCP), run by the netd service");
                 session.s.host.hw.nic = Some(drivers::stack::Net::new(nic));
             }
@@ -2541,7 +2710,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         }
         for l in iommu::faults() { svclog!("[deny] {}", l); }
         {
-            let busy = session.player.is_some() || session.s.host.hw.hda.as_ref().is_some_and(|h| h.running());
+            let busy = session.player.is_some() || session.s.host.rec.is_some() || session.s.host.hw.hda.as_ref().is_some_and(|h| h.running());
             if let Some(l) = runtime_pm::hda_tick(busy) { serial::write_line(&l); }
         }
         // ACPI events (polled; see acpi_events).

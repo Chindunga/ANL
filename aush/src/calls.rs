@@ -108,6 +108,9 @@ pub const EJECT: u8 = 0x77;
 pub const GRANT: u8 = 0x78;
 pub const DRIVERS: u8 = 0x79;
 pub const USB4: u8 = 0x7a;
+pub const PRINT: u8 = 0x7c;
+pub const SERIAL: u8 = 0x7d;
+pub const RECORD: u8 = 0x7e;
 pub const PACK: u8 = 0x80;
 pub const UNPACK: u8 = 0x81;
 pub const SUM: u8 = 0x82;
@@ -167,11 +170,13 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: PMSET,   name: "pmset",   args: "[-g | sleepnow [s] | <setting> <value>]", about: "power daemon: state, hooks, assertions; idle sleep and other settings (admin)", alias: "" },
     CallDef { id: POLICY_, name: "policy", args: "<app> <allow|block|ask> <permission|all>", about: "admin: system-wide permission policy for an app", alias: "" },
     CallDef { id: POWER,   name: "power",   args: "[off|sleep [s]|schedule|status]", about: "power off (S5), sleep with RTC wake (S3), daily sleep schedule", alias: "poweroff" },
+    CallDef { id: PRINT,   name: "print",   args: "<file> | status", about: "send a text file to the printer on the parallel port", alias: "lp" },
     CallDef { id: PROGS,   name: "progs",   args: "",                about: "programs installed in /bin",              alias: "" },
     CallDef { id: PUT,     name: "put",     args: "<file> <text>",   about: "write text to a file (replaces it)",      alias: "" },
     CallDef { id: QUOTA,   name: "quota",   args: "[user [blocks|off]]", about: "disk blocks each person may use (admin sets)", alias: "edquota" },
     CallDef { id: RANDOM,  name: "random",  args: "[bytes]",         about: "random bytes from the kernel CSPRNG",     alias: "urandom" },
     CallDef { id: READ,    name: "read",    args: "<file>",          about: "print a file",                            alias: "cat" },
+    CallDef { id: RECORD,  name: "record",  args: "<file.wav> [seconds]", about: "record from the microphone (1 to 60 s, default 5) into a WAV file", alias: "arecord" },
     CallDef { id: REPIN,   name: "repin",   args: "<old pin> <new pin>", about: "change your PIN (Argon2id; keys re-wrapped)", alias: "passwd" },
     CallDef { id: RESTART, name: "restart", args: "",                about: "sync disks and reboot",                   alias: "reboot" },
     CallDef { id: REVOKE, name: "revoke", args: "<app> <permission|all>", about: "take back a permission you gave an app", alias: "" },
@@ -179,6 +184,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: SAY,     name: "say",     args: "<text>",          about: "print text",                              alias: "echo" },
     CallDef { id: SEAL,    name: "seal",    args: "<path>",          about: "make private (owner only)",               alias: "" },
     CallDef { id: SEEK,    name: "seek",    args: "<query>",         about: "universal search: your files + public",   alias: "find" },
+    CallDef { id: SERIAL,  name: "serial",  args: "[status | send <text> | read | test]", about: "second serial port (COM2): send, receive, loopback self-test (admin)", alias: "" },
     CallDef { id: SERVICES, name: "services", args: "[start|stop|restart <unit> | reload]", about: "system services and their state; admin: control initd's units", alias: "" },
     CallDef { id: SESSIONS, name: "sessions", args: "[end <user>]",  about: "who is signed in, and whose session runs in the background; end one (admin)", alias: "loginctl" },
     CallDef { id: SHARE,   name: "share",   args: "<path>",          about: "make public (everyone may read)",         alias: "" },
@@ -208,9 +214,9 @@ pub const CALLS: &[CallDef] = &[
 
 /// Sorted alias table: (alias, call number).
 pub const ALIASES: &[(&str, u8)] = &[
-    ("appearance", THEME), ("cat", READ), ("cd", GO), ("clear", WIPE), ("codesign", TRUST), ("cp", DUP), ("date", TIME), ("df", DISK), ("dmesg", LOG),
+    ("appearance", THEME), ("arecord", RECORD), ("cat", READ), ("cd", GO), ("clear", WIPE), ("codesign", TRUST), ("cp", DUP), ("date", TIME), ("df", DISK), ("dmesg", LOG),
     ("echo", SAY), ("edquota", QUOTA), ("exec", RUN), ("find", SEEK), ("free", MEM), ("fsck", CHECK), ("fscrypt", VAULT), ("gunzip", UNPACK), ("gzip", PACK),
-    ("help", CALLS_), ("ip", NET), ("kill", END), ("login", UNLOCK), ("loginctl", SESSIONS), ("ls", LOOK), ("lsblk", DRIVES), ("lscpu", CPU), ("lsmod", DRIVERS), ("lspci", DEVICES),
+    ("help", CALLS_), ("ip", NET), ("kill", END), ("login", UNLOCK), ("loginctl", SESSIONS), ("lp", PRINT), ("ls", LOOK), ("lsblk", DRIVES), ("lscpu", CPU), ("lsmod", DRIVERS), ("lspci", DEVICES),
     ("lsusb", USB), ("mkdir", NEST), ("mount", VOLUMES), ("mv", MOVE), ("passwd", REPIN), ("poweroff", POWER), ("ps", TASKS), ("pwd", HERE), ("reboot", RESTART),
     ("rm", DROP), ("setfacl", ALLOW), ("sha256sum", SUM), ("stat", INFO), ("su", BECOME), ("tm", BACKUP), ("touch", NEW), ("umount", EJECT), ("uname", SYS), ("updatedb", INDEX), ("uptime", UP),
     ("urandom", RANDOM), ("useradd", ENROL), ("users", PEOPLE), ("whoami", ME), ("wmctrl", WINS), ("xattr", TAG), ("xdg-open", OPEN), ("xkill", SHUT), ("xlock", AWAY),

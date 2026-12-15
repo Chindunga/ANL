@@ -2925,6 +2925,23 @@ pub fn task_snapshot(uid: u32, admin: bool, shell: u32) -> aurora_gfx::provider:
     TaskSnapshot { worker_cpu, workers, heap_used: used as u64, heap_total: total as u64, processes, ..TaskSnapshot::default() }
 }
 
+/// Ctrl+C in the Terminal: SIGINT to each of `pids` that still runs as `uid` (not threads, drivers or initd).
+/// Returns how many were signalled.
+pub fn interrupt(pids: &[u32], uid: u32) -> usize {
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        let mut n = 0;
+        for i in 0..MAX {
+            let Some(t) = s.tasks[i].as_ref() else { continue };
+            if t.idle || t.pid == 0 || t.share != 0 || t.state == State::Dead || t.uid != uid || !pids.contains(&t.pid) { continue; }
+            if is_init(t.pid) || crate::udrv::granted(t.pid) { continue; }
+            post_signal(&mut s, i, sysabi::SIGINT);
+            n += 1;
+        }
+        n
+    })
+}
+
 pub fn end_from_desktop(pid: u32, uid: u32, admin: bool, shell: u32) -> Result<(), String> {
     end_checked(pid, uid, admin, Some(shell)).map(|_| ())
 }

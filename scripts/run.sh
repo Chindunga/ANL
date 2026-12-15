@@ -79,7 +79,7 @@ EXTRA_DISK_ARGS=()
 DISPLAY_ARGS=()
 [[ "${HEADLESS:-0}" == "1" ]] && DISPLAY_ARGS=(-display none)
 # q35: ICH9 AHCI (SATA) for the ESP and root disk, NVMe, xHCI USB 3 with a
-# keyboard, mouse and flash drive, Intel e1000 on QEMU user networking (DHCP),
+# keyboard, mouse and flash drive, Intel e1000 (or NIC=rtl8139) on QEMU user networking (DHCP),
 # and Intel HD Audio (detected only).
 exec qemu-system-x86_64 -machine "${QEMU_MACHINE:-q35}" -cpu ${CPU:-max} -m 1G -smp "${SMP:-2}" \
   -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
@@ -89,7 +89,7 @@ exec qemu-system-x86_64 -machine "${QEMU_MACHINE:-q35}" -cpu ${CPU:-max} -m 1G -
   "${EXTRA_DISK_ARGS[@]}" \
   -drive file="$NVME",if=none,id=nv0,format=raw -device nvme,drive=nv0,serial=AURORA01 \
   "${USB_ARGS[@]}" \
-  -netdev user,id=n0,hostfwd=tcp:127.0.0.1:8081-:80 -device e1000,netdev=n0 ${NETDUMP:+-object filter-dump,id=fd0,netdev=n0,file=$NETDUMP} \
+  -netdev user,id=n0,hostfwd=tcp:127.0.0.1:8081-:80 -device ${NIC:-e1000},netdev=n0 ${NETDUMP:+-object filter-dump,id=fd0,netdev=n0,file=$NETDUMP} \
   -audiodev "${AUDIODEV:-none,id=snd0}" -device intel-hda -device hda-duplex,audiodev=snd0${HDA_OPTS:-} \
   -serial "${SERIAL:-stdio}" -monitor "${MONITOR:-none}" \
   "${DISPLAY_ARGS[@]}" "$@"

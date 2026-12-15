@@ -550,8 +550,9 @@ def boot5():
     n = q.mark(); q.click(300, 300); wait_for(r"wm: focus Terminal", n)
     q.run("unlock 1111", r"out: [^\n]*unlocked")
     q.run("wipe")
-    q.run("pack ~/notes.md", r"out: [^\n]*miniz_oxide")
-    q.run("unpack ~/notes.md.gz ~/notes2.md", r"out: [^\n]*CRC-32 ok")
+    q.run("pack ~/notes.md", r"out: [^\n]*miniz_oxide in ring 3")
+    q.run("unpack ~/notes.md.gz ~/notes2.md", r"out: [^\n]*CRC-32 ok[^\n]*inflated in ring 3")
+    q.run("unpack ~/notes.md", r"out: [^\n]*unpack: not a gzip file")
     want = hashlib.sha256(NOTES.encode()).hexdigest()
     q.run("sum ~/notes2.md", r"out: [^\n]*" + want)
     # Private files are ciphertext on disk; sharing the archive to Public stores it as plain bytes.
@@ -1587,6 +1588,19 @@ def prism_smoke():
         q.run("run msgsend", r"msgsend: wake sent")
         require(r"msgsend: peer ended", n)
         require(r"proc: spin \(pid \d+\) ended by request", n)
+        # Ctrl+C interrupts the programs started from the Terminal; the typed line is dropped.
+        n = q.mark(); q.run("run spin", r"spin\[\d+\]: running until ended")
+        q.type("say not run", enter=False)
+        q.mon("sendkey ctrl-c", 0.3)
+        require(r"terminal: ctrl-c sent SIGINT to 1 program", n)
+        require(r"spin \(pid \d+\) (?:exited|ended)", n)
+        if re.search(r"cmd: [^\n]*say not run", log()[n:]): failures.append("ctrl-c ran the typed line")
+        # Line editing: the cursor moves back, a letter goes in where it stands, Delete removes forward.
+        n = q.mark(); q.type("say helo worldx", enter=False)
+        for _ in range(8): q.mon("sendkey left", q.key_delay)
+        q.mon("sendkey l", q.key_delay); q.mon("sendkey end", q.key_delay); q.mon("sendkey left", q.key_delay); q.mon("sendkey delete", q.key_delay)
+        q.mon("sendkey ret", 0.04)
+        require(r"cmd: [^\n]*say hello world\n", n)
         n = q.mark(); q.click(20, 16); require(r"wm: open Settings", n)
         n = q.mark(); q.click(687, 148); require(r"settings: page Appearance", n)
         time.sleep(0.5); q.shot("settings-appearance")
@@ -2882,8 +2896,88 @@ def firewall_smoke():
         q.quit()
 
 
+def nic_vendor_smoke(nic="rtl8139", drv=None, legacy=False):
+    """Another vendor's network card: the ring-3 driver for it serves the same mailbox, DHCP and TCP work.
+    `nic` is QEMU's device name, `drv` the driver package's name (the device name by default). With `legacy`,
+    the same boot checks the printer port and the second serial port."""
+    drv = drv or nic
+    import urllib.request, urllib.error
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"{nic} workflow did not reach {pat!r}")
+        return m
+    def get(path, timeout=6):
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:8081" + path, timeout=timeout) as r: return r.status
+        except urllib.error.HTTPError as e: return e.code
+        except Exception: return 0
+    disk = f"target/{nic}-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    for f in ("target/lpt.out", "target/com2.out") if legacy else ():
+        if os.path.exists(f): os.remove(f)
+    # The same boot checks the legacy ports: LPT1 printing into a file, COM2 as the second serial port.
+    q = Qemu(nic, args=("-parallel", "file:target/lpt.out", "-serial", "file:target/com2.out") if legacy else (), DISK=disk, NIC=nic)
+    def file_has(path, data, t=20):
+        end = time.monotonic() + t
+        while time.monotonic() < end:
+            if os.path.exists(path) and data in open(path, "rb").read(): return True
+            time.sleep(0.5)
+        return False
+    try:
+        if legacy:
+            require(r"\[ ok \] legacy: printer port LPT1 at 0x378, served by the ring-3 lpt driver", 0, 240)
+            require(r"\[ ok \] legacy: serial port COM2 at 0x2f8, served by the ring-3 uart driver", 0, 240)
+        require(rf"drivers: started {drv} for \S+ ", 0, 240)
+        require(rf"\[ ok \] {drv}: user-mode driver ready, per-boot local MAC, link up", 0, 120)
+        require(r"dhcp: lease 10\.0\.2\.15", 0, 120)
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        names = {"rtl8139": "Realtek RTL8139", "virtio-net-pci": "virtio-net"}
+        q.run("net", rf"out: [^\n]*eth0  {names.get(nic, nic)}  link up")
+        q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
+        q.run("net serve 80", r"out: [^\n]*http server listening")
+        ok = 0
+        for _ in range(5):
+            if get("/welcome.txt") == 200: ok += 1
+        print(f"{nic}: {ok} of 5 HTTP requests answered")
+        if ok < 5: failures.append(f"{nic}: only {ok} of 5 HTTP requests answered")
+        if not legacy:
+            if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append(f"{nic}: [fail] in the serial log")
+            return
+        # Printing: a text file goes through the kernel's queue and the ring-3 lpt driver to the port (CR LF lines).
+        q.run("put ~/page.txt Hello from the AuroraOS printer port", r"out: [^\n]*wrote")
+        q.run("print ~/page.txt", r"out: [^\n]*bytes sent to the printer on LPT1")
+        if not file_has("target/lpt.out", b"Hello from the AuroraOS printer port\r\n"): failures.append("lpt: the page did not reach the printer port")
+        q.run("print status", r"out: [^\n]*LPT1 at 0x378 ")
+        # Serial: the chip's own loopback, then real bytes out of COM2.
+        q.run("serial test", r"out: [^\n]*COM2 loopback passed")
+        q.run("serial send ping from COM2", r"out: [^\n]*bytes sent on COM2")
+        if not file_has("target/com2.out", b"ping from COM2\r\n"): failures.append("uart: the line did not reach COM2")
+        q.run("serial", r"out: [^\n]*COM2 at 0x2f8 ")
+        # Microphone: two seconds from the HD Audio capture input into a WAV file, written when the time is up.
+        n = q.mark()
+        q.run("record ~/memo.wav 2", r"out: [^\n]*recording 2 s from the ")
+        m = wait_for(r"\[ ok \] audio: recorded (\d+) ms \((\d+) bytes", n, 20)
+        if not m: failures.append("record: no recording was written")
+        elif not (1800 <= int(m.group(1)) <= 2000 and 0 <= int(m.group(2)) - 44 - int(m.group(1)) * 192 < 192): failures.append(f"record: {m.group(0)!r}")
+        q.run("info ~/memo.wav", r"out: [^\n]*(?:KiB|MiB)")
+        if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append(f"{nic}: [fail] in the serial log")
+    finally:
+        import shutil; shutil.copy(SER, f"target/serial-{nic}.log")
+        q.quit()
+
+
 ADMIN_PIN, WRONG_ADMIN_PIN = "0000", "9999"
 
+if os.environ.get("ONLY") == "nic-vendors":
+    nic_vendor_smoke("rtl8139", legacy=True)
+    nic_vendor_smoke("virtio-net-pci", r"virtio-net-10(?:00|41)")
+    print("NIC VENDORS SMOKE " + ("FAILED: " + str(failures) if failures else "PASSED"))
+    sys.exit(1 if failures else 0)
 if os.environ.get("ONLY") == "firewall":
     firewall_smoke()
     print_limits(); print("FAILURES:", failures) if failures else print("FIREWALL SMOKE PASSED")

@@ -20,6 +20,10 @@ aurafs = { path = "../aurafs" }
 # The TCP/IP stack for netd (network packets are parsed outside the kernel).
 # The sleep and wake policy engine for powerd; "powercore" so it does not clash with the powerd program.
 powercore = { package = "powerd", path = "../powerd" }
+# gzip and SHA-256 for the Aura Shell program (archives are parsed in ring 3, never in the kernel).
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+crc32fast = { version = "1", default-features = false }
+sha2 = { version = "0.10", default-features = false }
 smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "proto-dns", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4", "socket-dns"] }
 
 [features]

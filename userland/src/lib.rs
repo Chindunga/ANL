@@ -476,6 +476,21 @@ macro_rules! entry {
     };
 }
 
+/// Moves the program onto a bigger stack of `size` bytes (mapped, with a guard page each side) and runs `f` there.
+/// For programs whose work needs more than the 64 KiB the kernel gives every process. Falls back to calling `f`
+/// on the current stack if the mapping fails.
+pub fn run_on_stack(size: usize, f: extern "C" fn() -> !) -> ! {
+    let size = size.next_multiple_of(4096);
+    match mmap_anon(size, true, false) {
+        Ok(base) => {
+            let top = (base as u64 + size as u64) & !15;
+            // `call` pushes the return address, leaving the stack as the ABI expects at a function's entry.
+            unsafe { core::arch::asm!("mov rsp, {top}", "xor ebp, ebp", "call {f}", "ud2", top = in(reg) top, f = in(reg) f, options(noreturn)) }
+        }
+        Err(_) => f(),
+    }
+}
+
 /// The stack canary: functions with buffers on the stack (`-Zstack-protector=strong`) store it below their
 /// return address and check it before returning. `harden` replaces the build-time value with a random one
 /// before `main` runs; only `_start`, which never returns, is on the stack at that point.
@@ -594,6 +609,8 @@ pub mod drv {
     pub fn snd_register(va: u64) -> bool { syscall(SYS_SND, 0, va) == 0 }
     /// USB host controller drivers: hands the kernel the input and device-list mailbox (`sysabi::usb` layout).
     pub fn usb_register(va: u64) -> bool { syscall(SYS_USB, 0, va) == 0 }
+    /// Legacy character devices (printer port, serial port): hands the kernel the `sysabi::chr` mailbox.
+    pub fn chr_register(va: u64) -> bool { syscall(SYS_USB, super::sysabi::chr::REGISTER, va) == 0 }
     /// Network drivers: hands the kernel the DMA mailbox (`sysabi::nic` layout) it exchanges frames through.
     pub fn nic_register(va: u64) -> bool { syscall(SYS_NIC, 0, va) == 0 }
 

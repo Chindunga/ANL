@@ -64,8 +64,9 @@ pub fn bring_up(acpi: Option<Acpi>, probe_only: bool, log: &mut dyn FnMut(String
                 d.driver = crate::udrv::UHCI_PENDING;
             }
             (0x0C, 0x03, p) => { d.driver = match p { 0x10 => "ohci (not supported)", _ => "usb (unknown interface)" }; }
-            (0x02, 0x00, _) if d.vendor == 0x8086 && matches!(d.device, 0x100E | 0x100F | 0x10D3 | 0x153A | 0x10EA) => {
-                // The adapter is driven by a signed ring-3 package, started once the driver store is readable.
+            (0x02, 0x00, _) => {
+                // Every Ethernet adapter is driven by a signed ring-3 package (Intel e1000 family, Realtek RTL8139,
+                // ...), matched by PCI ID once the driver store is readable; one with no package is reported so.
                 d.driver = crate::udrv::NET_PENDING;
             }
             (0x04, 0x03, _) => {
@@ -384,7 +385,7 @@ impl Hw {
             return v;
         }
         let mut v = alloc::vec![
-            format!("{}eth0  Intel e1000  link {} {} Mb/s  -  smoltcp 0.12", aush_head(), if n.nic.link_up() { "up" } else { "down" }, n.nic.speed()),
+            format!("{}eth0  {}  link {} {} Mb/s  -  smoltcp 0.12", aush_head(), crate::udrv::nic_name().1, if n.nic.link_up() { "up" } else { "down" }, n.nic.speed()),
             format!("  mac      {}", nic::mac_str(&n.nic.mac)),
         ];
         if n.ip != [0; 4] {
@@ -437,9 +438,12 @@ pub fn usb_key(usage: u8, mods: u8) -> Option<aurora_gfx::Key> {
         0x2B => if shift { Key::BackTab } else { Key::Tab },
         0x2C if ctrl_or_super => Key::ToggleFind,
         0x0F if super_key => Key::Lock,
-        0x4A => Key::Home, 0x4D => Key::End,
+        0x4A => Key::Home, 0x4D => Key::End, 0x4C => Key::Delete,
         0x4F => Key::Right, 0x50 => Key::Left, 0x51 => Key::Down, 0x52 => Key::Up, 0x4B => Key::PageUp, 0x4E => Key::PageDown,
-        u => { let (lo, hi) = crate::uusb::usage_char(u)?; Key::Char(if shift { hi } else { lo }) }
+        u => {
+            let (lo, hi) = crate::uusb::usage_char(u)?;
+            if mods & 0x11 != 0 && lo.is_ascii_lowercase() { Key::Ctrl(lo) } else { Key::Char(if shift { hi } else { lo }) }
+        }
     })
 }
 
@@ -463,11 +467,12 @@ impl Hw {
         let ticks = || crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
         let end = ticks() + 500;
         while !crate::udrv::nic_acked() && ticks() < end { core::hint::spin_loop(); }
-        if !crate::udrv::nic_acked() { log(String::from("[fail] resume: e1000 driver did not come back")); self.nic = None; return; }
+        let driver = crate::udrv::nic_name().0;
+        if !crate::udrv::nic_acked() { log(format!("[fail] resume: {} driver did not come back", driver)); self.nic = None; return; }
         let mut n = Net::new(nic::UserNic::new(mac));
         let ok = n.dhcp(5000);
         n.events.clear();
-        log(if ok { format!("[ ok ] resume: e1000 back, DHCP lease {}", nic::ip_str(&n.ip)) } else { String::from("[warn] resume: e1000 back, no DHCP lease") });
+        log(if ok { format!("[ ok ] resume: {} back, DHCP lease {}", driver, nic::ip_str(&n.ip)) } else { format!("[warn] resume: {} back, no DHCP lease", driver) });
         if let Some(p) = port { if n.start_server(p).is_ok() { log(format!("[ ok ] resume: HTTP server listening again on port {}", p)); } }
         self.nic = Some(n);
     }

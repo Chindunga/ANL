@@ -217,6 +217,32 @@ interrupts. Without an IOMMU a ring-3 driver can still make its device DMA to
 any memory, so this move removes driver code from the kernel but is not DMA
 isolation. The storage, sound and USB drivers have moved to ring 3 since (below).
 
+## RTL8139 (network, ring 3)
+
+`userland/src/bin/rtl8139.rs` drives the Realtek RTL8139 (PCI 10ec:8139), through the same `nic` mailbox as
+the e1000 driver, so the kernel's network code and `netd` do not know which card is fitted. It uses the
+memory-mapped registers (BAR 1), a 3-page receive ring in WRAP mode and the chip's four transmit slots, and
+resets the receive ring when the chip reports an error. Its DMA buffers must lie below 4 GiB (the chip has
+32-bit addresses); the driver refuses to start otherwise. The kernel now hands every Ethernet controller
+(class 2, subclass 0) to the driver store and picks the package by PCI ID, so a new vendor needs only a
+signed package; a controller without one is reported as `no driver package`. The `net` call names the card
+(`eth0  Realtek RTL8139  link up`). Checked by the `nic-vendors` QEMU suite (DHCP and HTTP). Frames are
+polled, as with the e1000.
+
+## virtio-net (network, ring 3)
+
+`userland/src/bin/virtio-net.rs` drives the virtio network card of most virtual machines (PCI 1af4:1041, and
+the transitional 1af4:1000 through its virtio 1.0 capabilities; a legacy-only device is refused). It uses the
+same `nic` mailbox. Only VERSION_1, MAC and STATUS are negotiated: no checksum or segmentation offloads, no
+merged receive buffers and no control queue, so every frame is one 2 KiB buffer behind the 12-byte virtio-net
+header. Two queues of 32 buffers: all receive buffers are posted at start and posted again once their frame
+has been copied to the mailbox; transmit buffers are reclaimed from the used ring. Without the control queue
+the device does not filter by address, so the kernel's per-boot address works unchanged (a host that filters
+by the address it assigned would drop the replies; such hosts are not covered). Interrupts (MSI-X vector 0,
+or INTx acknowledged by reading the ISR register) only wake the driver. Used-ring entries with an unknown
+descriptor or an impossible length are skipped and their buffer is posted again. Checked by the `nic-vendors`
+QEMU suite (`-device virtio-net-pci`).
+
 ## AHCI (storage, ring 3)
 
 `userland/src/bin/ahci.rs` drives AHCI SATA controllers (PCI class 01:06:01).
@@ -316,11 +342,23 @@ controller writes its own play position into the header (its DMA position buffer
 playback clock comes from the device, not from the driver. The kernel reads fixed offsets only, checks
 the stream index, filters the setup log, and touches the ring only under the grant lock.
 
+**Recording.** The driver also sets up a capture path: an ADC (input converter) that a microphone pin
+reaches, or failing that a line-in or other input pin, directly or through one selector or mixer; powered,
+input amplifiers unmuted at 0 dB, pin input enabled. The first input stream captures 48 kHz 16-bit stereo
+into a 128 KiB capture ring after the playback ring, and the controller writes its position into the same
+position buffer, so the kernel reads exactly what is new. `record <file.wav> [seconds]` (1 to 60, default 5;
+alias `arecord`) creates the file at once with the caller's rights, so a refusal comes before any sound is
+taken, then returns: the kernel drains the ring on every main-loop pass and writes the WAV file as the caller
+when the time is up (`[ ok ] audio: recorded N ms (B bytes, peak P) into ...`). Apps may never record, every
+recording is in the audit log, and one recording runs at a time. The controller is kept out of D3hot while
+recording.
+
 A driver that ends is restarted like the others; the next call sees the new process and starts from a
 silent ring. After wake from sleep, or from D3hot, the kernel raises the mailbox epoch and the driver sets
 the controller and codec up again.
 
-Limits: output only, one stream, no volume control, polled.
+Limits: one output and one capture stream, fixed 48 kHz stereo, no volume or input gain control, no
+recording indicator on screen yet (the log and the audit trail only), polled.
 
 ## xHCI (USB, ring 3)
 
@@ -392,3 +430,30 @@ the mailbox it shares with the kernel (the controller does no DMA, so the IOMMU 
 
 Limits: one controller, one mouse protocol (3-byte packets, no wheel), the US layout table is in the kernel.
 
+## Printer port and second serial port (LPT1, COM2, ring 3)
+
+`userland/src/bin/lpt.rs` and `userland/src/bin/uart.rs` are built into the kernel image and started after
+the PS/2 driver, but only when a chip answers: the printer port's data latch must read back what was
+written, the serial port's scratch register must hold a value. Like the i8042 they are not PCI functions;
+`udrv::start_chr` makes their grants by hand (addresses `LPT_BDF` ff:fe.0 and `COM2_BDF` ff:fd.0): eight I/O
+ports (0x378 or 0x2f8) through `pio`, no interrupt (the drivers poll, every 10 to 20 ms when idle), and DMA
+memory only for the mailbox. COM1 stays the kernel's own log and is not given to any program.
+
+- **Mailbox** (`sysabi::chr`, `usb` op 1): a 4 KiB header (magic, ready, kind, port status, ring indices,
+  reset epoch and acknowledgement, error count, mode), an 8 KiB transmit ring the kernel fills and the
+  driver drains, and a 4 KiB receive ring the other way. The kernel keeps up to 4 MiB per device in its own
+  queue and moves it into the transmit ring as room frees up (`uchr::pump`, every main-loop pass). Indices the
+  driver writes are checked against the ring sizes.
+- **Printer.** The driver resets and selects the printer, then hands each byte over with the classic
+  handshake (wait until not busy, put the byte on the data lines, pulse STROBE). A printer busy for 10 s
+  counts as a stall and the byte is retried. `print <file>` reads the file with the caller's rights and
+  clearance (an app may not print), turns LF into CR LF for plain text and passes anything else (PCL,
+  PostScript, ESC/P) unchanged; `print status` shows ready, busy, offline, error or out of paper.
+- **Serial.** 115200 baud, 8N1, FIFOs on. Received bytes go into the receive ring; when the ring is full they
+  stay in the chip. `serial test` sets the mailbox mode to loopback (the chip's internal loopback, MCR bit 4),
+  sends a pattern, checks it comes back intact and turns loopback off. `serial send` and `serial read` are
+  admin only.
+
+Limits: one printer port, compatibility mode only (no ECP/EPP, no bidirectional status beyond the five
+status lines), no printer languages or spooling across reboots; one extra serial port at a fixed speed, no
+flow control.

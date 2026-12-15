@@ -82,8 +82,10 @@ pub fn pop_key() -> Option<Key> {
             (true, 0x49) => Key::PageUp,
             (true, 0x51) => Key::PageDown,
             (true, 0x35) => Key::Char('/'),
+            (true, 0x53) => Key::Delete,
             (false, 0x0F) => if shift { Key::BackTab } else { Key::Tab },
             (false, c) => match KEYS.iter().find(|(k, _, _)| *k == c) {
+                Some((_, lo, _)) if ctrl && lo.is_ascii_lowercase() => Key::Ctrl(*lo),
                 Some((_, lo, hi)) => Key::Char(if shift { *hi } else { *lo }),
                 None => continue,
             },

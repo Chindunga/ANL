@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 10;
+pub const ABI_MINOR: u32 = 11;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,6 +243,26 @@ pub const CALL_UNWATCH: u8 = 0xF2;
 /// request of this process is waiting). Every request and answer goes to the audit log.
 pub const CALL_ELEVATE: u8 = 0xF3;
 pub const ELEVATE_REASON_MAX: usize = 120;
+/// Byte-stream file access through the system service (ABI 1.11), so programs can work on binary files without
+/// the kernel interpreting them. `CALL_OPEN` path, mode: mode `r` (read), `w` (replace) or `a` (append); answers
+/// `ok <file> <size>`. A read takes a snapshot of the file at open; a write collects the bytes and stores them
+/// when the file is closed, so readers never see half a write. The same checks as `read` (for `r`) or `put` (for
+/// `w` and `a`) apply: permissions, labels, path limits, app permissions and other processes' exclusive locks.
+/// At most `FILE_OPEN_MAX` files per process, `FILE_BYTES_MAX` bytes each. Errors: `NoEnt`, `Acces`, `Inval`,
+/// `Again` (too many open), `TooBig`.
+pub const CALL_OPEN: u8 = 0xF4;
+/// `CALL_FREAD` file, offset, len: answers `ok <n>`, a newline, then `n` raw bytes (at most `FILE_CHUNK_MAX`).
+pub const CALL_FREAD: u8 = 0xF5;
+/// `CALL_FWRITE` file, then the raw bytes (the rest of the request after the zero byte that ends `file`): adds
+/// them to the end of what the file will hold. Answers `ok <total>`.
+pub const CALL_FWRITE: u8 = 0xF6;
+/// `CALL_CLOSE` file, [`drop`]: for a write, stores the collected bytes (checks and locks are made again now), or
+/// with `drop` throws them away. Answers `ok`.
+/// Files a process left open are dropped, unwritten, when it ends.
+pub const CALL_CLOSE: u8 = 0xF7;
+pub const FILE_OPEN_MAX: usize = 8;
+pub const FILE_BYTES_MAX: usize = 32 << 20;
+pub const FILE_CHUNK_MAX: usize = 48 * 1024;
 pub const FSW_CREATE: u8 = 1;
 pub const FSW_MODIFY: u8 = 2;
 pub const FSW_REMOVE: u8 = 3;
@@ -500,6 +520,47 @@ pub mod nic {
     pub const O_HEARTBEAT: usize = 48;
 }
 
+/// Layout of the byte-stream mailbox of a legacy character device served in ring 3: the parallel printer port
+/// (`KIND_LPT`, LPT1 at 0x378) and the second serial port (`KIND_UART`, COM2 at 0x2F8; COM1 stays the kernel's
+/// log). The driver registers it with `usb` op `CHR_REGISTER` in its DMA memory. The kernel writes bytes to send
+/// into the transmit ring and reads what the device received from the receive ring; every index the driver
+/// writes is checked against the ring size, and the kernel never follows anything else the driver wrote.
+pub mod chr {
+    pub const MAGIC: u32 = 0x3152_4843; // "CHR1"
+    pub const REGISTER: u64 = 1;
+    pub const HEADER_BYTES: usize = 4096;
+    pub const TX_AT: usize = HEADER_BYTES;
+    pub const TX_BYTES: usize = 8192;
+    pub const RX_AT: usize = TX_AT + TX_BYTES;
+    pub const RX_BYTES: usize = 4096;
+    pub const BYTES: usize = RX_AT + RX_BYTES;
+    pub const PAGES: usize = BYTES / 4096;
+    // Kernel-written: MAGIC, EPOCH, TX_PROD, RX_CONS, MODE. Driver-written: READY, KIND, STATUS, TX_CONS,
+    // RX_PROD, ERRORS, ACK.
+    pub const O_MAGIC: usize = 0;
+    pub const O_READY: usize = 4;
+    pub const O_KIND: usize = 8;
+    pub const O_STATUS: usize = 12;
+    pub const O_TX_PROD: usize = 16;
+    pub const O_TX_CONS: usize = 20;
+    pub const O_RX_PROD: usize = 24;
+    pub const O_RX_CONS: usize = 28;
+    pub const O_EPOCH: usize = 32;
+    pub const O_ACK: usize = 36;
+    pub const O_ERRORS: usize = 40;
+    /// Kernel-written mode: for a serial port, `MODE_LOOPBACK` turns the chip's internal loopback on (self-test).
+    pub const O_MODE: usize = 44;
+    pub const MODE_LOOPBACK: u32 = 1;
+    pub const KIND_LPT: u32 = 1;
+    pub const KIND_UART: u32 = 2;
+    /// Parallel port status, as the driver reports it (the port's status register, bits 3 to 7).
+    pub const LPT_ERROR_N: u32 = 1 << 3;
+    pub const LPT_SELECT: u32 = 1 << 4;
+    pub const LPT_PAPER_OUT: u32 = 1 << 5;
+    pub const LPT_ACK_N: u32 = 1 << 6;
+    pub const LPT_BUSY_N: u32 = 1 << 7;
+}
+
 /// Layout of the mailbox shared between the kernel's file systems and a user-mode
 /// storage driver (one per controller; it serves every disk on it). It lives in the
 /// driver's DMA memory. The kernel posts one request at a time and treats every field
@@ -574,7 +635,11 @@ pub mod snd {
     pub const RING_AT: usize = HEADER_BYTES;
     pub const RING_PAGES: usize = 128;
     pub const RING_BYTES: usize = RING_PAGES * 4096;
-    pub const BYTES: usize = RING_AT + RING_BYTES;
+    /// The capture ring (microphone or line in): the controller writes 48 kHz 16-bit stereo here, cyclically.
+    pub const CAP_RING_AT: usize = RING_AT + RING_BYTES;
+    pub const CAP_RING_PAGES: usize = 32;
+    pub const CAP_RING_BYTES: usize = CAP_RING_PAGES * 4096;
+    pub const BYTES: usize = CAP_RING_AT + CAP_RING_BYTES;
     pub const PAGES: usize = BYTES / 4096;
     // Kernel-written: MAGIC, EPOCH, SEQ, OP. Driver-written: the rest.
     pub const O_MAGIC: usize = 0;
@@ -595,6 +660,14 @@ pub mod snd {
     pub const O_STREAM: usize = 80;
     /// u32: length of the setup log text at `LOG_AT`.
     pub const O_LOG_LEN: usize = 84;
+    /// u32: CAP_* of the chosen capture input (0: none, so no recording).
+    pub const O_CAP_PIN: usize = 88;
+    /// u32: index of the capture stream among all the controller's streams (its slot in the position buffer).
+    pub const O_CAP_STREAM: usize = 92;
+    pub const CAP_NONE: u32 = 0;
+    pub const CAP_MIC: u32 = 1;
+    pub const CAP_LINE_IN: u32 = 2;
+    pub const CAP_INPUT: u32 = 3;
     pub const LOG_AT: usize = 256;
     pub const LOG_BYTES: usize = 1536;
     /// The controller's DMA position buffer: 8 bytes per stream, the first 4 the stream's position in the ring.
@@ -613,6 +686,10 @@ pub mod snd {
     pub const OP_STOP: u32 = 3;
     /// Ask the codec for its id (one verb through the CORB and RIRB); the answer goes in `RESULT`.
     pub const OP_CODEC_ID: u32 = 4;
+    /// Start capturing into the capture ring from its start (the ring is cleared first).
+    pub const OP_CAP_START: u32 = 5;
+    /// Stop capturing.
+    pub const OP_CAP_STOP: u32 = 6;
     pub const ST_OK: u32 = 0;
     pub const ST_IO: u32 = 1;
     pub const ST_INVALID: u32 = 3;
@@ -829,6 +906,6 @@ mod tests {
             assert!(TABLE[..i].iter().all(|d| d.nr != c.nr && d.name != c.name), "{} twice", c.name);
         }
         assert_eq!(since(0x01), None);
-        assert_eq!(since(SYS_POWER), Some(ABI_MINOR));
+        assert_eq!(since(SYS_POWER), Some(10));
     }
 }

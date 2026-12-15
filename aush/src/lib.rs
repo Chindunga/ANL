@@ -13,6 +13,7 @@ pub mod audit;
 pub mod backup;
 pub mod calls;
 pub mod data;
+pub mod files;
 pub mod mac;
 pub mod revoke;
 pub mod seed;
@@ -51,6 +52,15 @@ pub trait Host {
     /// Hardware report for calls 0x70..0x75 (`devices`, `drives`, `usb`, `net`, `cpu`).
     fn hardware(&mut self, _call: u8, _args: &[&str]) -> Vec<String> { alloc::vec![String::from("no hardware access on this host")] }
     fn usb4(&mut self, _caller: &Cred, _args: &[&str]) -> Vec<String> { alloc::vec![String::from("USB4 connection manager unavailable")] }
+    /// Queues `data` for the printer; answers what was queued, or why not.
+    fn print(&mut self, _data: &[u8]) -> Result<String, String> { Err(String::from("no printer on this host")) }
+    /// `print status`: the printer port and its queue.
+    fn printer_status(&mut self) -> Vec<String> { alloc::vec![String::from("no printer on this host")] }
+    /// Starts recording `secs` seconds from the microphone into `path` (already created, empty, by the caller's
+    /// rights); the host writes the WAV file as `caller` when the time is up.
+    fn record(&mut self, _caller: &Cred, _path: &str, _secs: u32) -> Result<String, String> { Err(String::from("no microphone on this host")) }
+    /// `serial ...` for the second serial port; the caller's rights were checked.
+    fn serial(&mut self, _args: &[&str]) -> Vec<String> { alloc::vec![String::from("no second serial port on this host")] }
     fn power_off(&mut self) {}
     /// Requests ACPI S3 sleep with an RTC wake alarm `secs` seconds later.
     fn sleep(&mut self, _secs: u64) -> Result<String, String> { Err(String::from("sleep is not supported on this host")) }
@@ -127,6 +137,9 @@ pub const POWER_FILE: &str = "/etc/aura/power";
 pub const PMSET_FILE: &str = "/etc/aura/pmset";
 
 /// "HH:MM" -> minutes after midnight.
+/// An error line for the byte-stream file service: the errno number, then why.
+pub fn err_code(e: sysabi::Errno, why: &str) -> String { format!("{}{} {}", style::ERR, e as i32, why) }
+
 pub fn hhmm(s: &str) -> Option<u32> {
     let (h, m) = s.split_once(':')?;
     let (h, m) = (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?);
@@ -1204,6 +1217,9 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     Err(e) => out.push(err(name, e.as_str())),
                 }
             }
+            #[cfg(not(feature = "formats"))]
+            PACK | UNPACK | SUM => out.push(err(name, "runs in the Aura Shell program (the Terminal), not in the system service")),
+            #[cfg(feature = "formats")]
             PACK => {
                 if !self.need(a, 1, name, r) { return; }
                 let out = &mut r.lines;
@@ -1219,6 +1235,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 out.push(format!("{}{} -> {}  {} -> {} ({}%), DEFLATE by miniz_oxide, CRC-32 {:08x}", style::OK, base, dst.rsplit('/').next().unwrap_or(""), human(data.len() as u64), human(gz.len() as u64), pct, crc32fast::hash(&data)));
                 self.index_dirty = true;
             }
+            #[cfg(feature = "formats")]
             UNPACK => {
                 if !self.need(a, 1, name, r) { return; }
                 let out = &mut r.lines;
@@ -1236,6 +1253,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     stored.map(|n| format!(", stored name {}", n)).unwrap_or_default()));
                 self.index_dirty = true;
             }
+            #[cfg(feature = "formats")]
             SUM => {
                 if !self.need(a, 1, name, r) { return; }
                 let out = &mut r.lines;
@@ -1438,6 +1456,35 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             NET if a.first() == Some(&"firewall") && a.len() > 1 && !self.me.admin => out.push(err(name, "only the admin can change the firewall")),
             USB4 if a.first() == Some(&"authorize") && !c.admin => out.push(err(name, "only the admin can authorize a USB4 PCIe tunnel")),
             USB4 => out.extend(self.host.usb4(&c, a)),
+            PRINT => match a {
+                [] => out.push(err(name, "usage: print <file> | status")),
+                ["status"] => out.extend(self.host.printer_status()),
+                [f, ..] => {
+                    let p = self.abs(f);
+                    if !self.mac_allows(&c, &p, false) { self.audit_denial(None, &format!("print refused: {} is above this account's clearance", p)); out.push(err(name, "above your clearance")); return; }
+                    let data = match self.fs.read_file(&c, &p) { Ok(d) => d, Err(e) => { out.push(err(name, e.as_str())); return; } };
+                    match self.host.print(&data) {
+                        Ok(m) => { self.audit(None, &format!("printed {} ({} bytes)", p, data.len())); out.push(format!("{}{}: {}", style::OK, self.pretty(&p), m)); }
+                        Err(e) => out.push(err(name, &e)),
+                    }
+                }
+            },
+            RECORD => {
+                if !self.need(a, 1, name, r) { return; }
+                let out = &mut r.lines;
+                let secs = match a.get(1).map(|s| s.parse::<u32>()) { None => 5, Some(Ok(n)) if (1..=60).contains(&n) => n, _ => { out.push(err(name, "seconds are 1 to 60")); return; } };
+                let p = self.abs(a[0]);
+                if !p.ends_with(".wav") { out.push(err(name, "the file name must end in .wav")); return; }
+                if !self.mac_allows(&c, &p, true) { out.push(err(name, "above your clearance")); return; }
+                // The file is made now, with the caller's rights, so a refusal comes at once and not after recording.
+                if let Err(e) = self.fs.write_file(&c, &p, b"", false) { out.push(err(name, e.as_str())); return; }
+                match self.host.record(&c, &p, secs) {
+                    Ok(m) => { self.index_dirty = true; self.audit(None, &format!("microphone recording started into {} ({} s)", p, secs)); out.push(format!("{}{}", style::OK, m)); }
+                    Err(e) => { let _ = self.fs.remove(&c, &p); out.push(err(name, &e)); }
+                }
+            }
+            SERIAL if !matches!(a.first().copied(), None | Some("status")) && !c.admin => out.push(err(name, "only the admin can use the serial port")),
+            SERIAL => out.extend(self.host.serial(a)),
             DEVICES | DRIVERS | DRIVES | USB | NET | CPU => out.extend(self.host.hardware(id, a)),
             POWER => match a.first().copied() {
                 None | Some("off") => {

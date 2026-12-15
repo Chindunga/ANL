@@ -30,6 +30,8 @@ pub const ZOOM_MAX: u32 = 4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     Char(char), Backspace, Enter, Escape, Up, Down, Left, Right, Tab, BackTab, Home, End, PageUp, PageDown,
+    /// Forward delete, and Ctrl with a letter (lower case).
+    Delete, Ctrl(char),
     ToggleFind, Lock, TaskManager, FocusShelf, CycleWindow(bool), CloseWindow, MaximizeWindow,
     /// Super+= (1), Super+- (-1), Super+0 (0): screen magnifier in, out, off.
     Zoom(i8),
@@ -235,7 +237,7 @@ impl Desktop {
         let home = p.home();
         let mut d = Self {
             w, h, fonts, under: Canvas::new(w, h, 0), back: Canvas::new(w, h, 0), wall, wins: Vec::new(), wall_kind: 0, accent, clock,
-            term: TermState { lines: boot_log, input: String::new(), history: Vec::new(), hist_pos: 0, prompt: p.prompt(), scroll: 0 },
+            term: TermState::new(boot_log, p.prompt()),
             files: FilesState { path: home.clone(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new() },
             notes: NotesState { path: String::new(), text: String::new(), note: String::new(), scroll: 0 },
             settings: SettingsState::default(), soft: SoftState::default(), prompt: None, elevate: None,
@@ -505,7 +507,7 @@ impl Desktop {
         let name = file.strip_suffix(".app").unwrap_or(file).to_string();
         self.trace.push(format!("event: open {}", path));
         if let Some(a) = App::from_name(&name) { self.ensure_open(a, p); return; }
-        self.term.input = format!("run {}", name);
+        self.term.set_input(format!("run {}", name));
         self.ensure_open(App::Terminal, p);
         self.run_command(p);
     }
@@ -581,7 +583,7 @@ impl Desktop {
                 for r in rows { self.term.push(r); }
             }
             // `become` in the Terminal: what was typed after the command is the same person's, so it stays.
-            Effect::UserChanged => { let typed = core::mem::take(&mut self.term.input); self.user_changed(p); self.term.input = typed; }
+            Effect::UserChanged => { let typed = self.term.take_input(); self.user_changed(p); self.term.set_input(typed); }
             Effect::Lock => self.lock("away", p),
             Effect::Notify(t, b, warn) => self.notify(&t, &b, warn),
             Effect::Theme(d) => self.set_theme(d),
@@ -616,7 +618,7 @@ impl Desktop {
             self.prompt = None;
             self.player = PlayerState::default();
             self.term.lines.clear();
-            self.term.input.clear();
+            self.term.set_input(String::new());
             self.term.history.clear();
             self.term.hist_pos = 0;
             self.term.scroll = 0;
@@ -851,7 +853,7 @@ impl Desktop {
     }
 
     fn run_command(&mut self, p: &mut dyn Provider) {
-        let line = core::mem::take(&mut self.term.input);
+        let line = self.term.take_input();
         let private = p.private_command(&line);
         let shown = if let Some(command) = private { format!("{}{}{} [arguments hidden]", PROMPT, self.term.prompt, command) }
             else { format!("{}{}{}", PROMPT, self.term.prompt, line) };
@@ -870,7 +872,7 @@ impl Desktop {
         if self.term.input.contains(' ') { return; }
         let pre = self.term.input.clone();
         let m = p.complete(&pre);
-        if m.len() == 1 { self.term.input = format!("{} ", m[0]); }
+        if m.len() == 1 { self.term.set_input(format!("{} ", m[0])); }
         else if m.len() > 1 {
             self.term.push(format!("{}{}{}", PROMPT, self.term.prompt, pre));
             self.term.push(format!("{}{}", crate::provider::style::DIM, m.join("  ")));
@@ -1153,19 +1155,27 @@ impl Desktop {
             Some(App::Terminal) => {
                 let t = &mut self.term;
                 match k {
-                    Key::Char(c) => { if t.input.len() < 240 { t.input.push(c); } t.scroll = 0; }
-                    Key::Backspace => { t.input.pop(); }
-                    Key::Escape => t.input.clear(),
                     Key::Enter => { self.run_command(p); return Redraw::Full; }
-                    Key::Up => { if t.hist_pos > 0 { t.hist_pos -= 1; t.input = t.history[t.hist_pos].clone(); } }
+                    Key::Up => { if t.hist_pos > 0 { t.hist_pos -= 1; let h = t.history[t.hist_pos].clone(); t.set_input(h); } }
                     Key::Down => {
-                        if t.hist_pos + 1 < t.history.len() { t.hist_pos += 1; t.input = t.history[t.hist_pos].clone(); }
-                        else { t.hist_pos = t.history.len(); t.input.clear(); }
+                        if t.hist_pos + 1 < t.history.len() { t.hist_pos += 1; let h = t.history[t.hist_pos].clone(); t.set_input(h); }
+                        else { t.hist_pos = t.history.len(); t.set_input(String::new()); }
                     }
                     Key::PageUp => t.scroll = (t.scroll + 10).min(t.lines.len()),
                     Key::PageDown => t.scroll = t.scroll.saturating_sub(10),
                     Key::Tab | Key::BackTab => self.complete(p),
-                    _ => return Redraw::None,
+                    // Ctrl+C: drop the typed line and interrupt the programs started from the Terminal.
+                    Key::Ctrl('c') => {
+                        let typed = t.take_input();
+                        t.push(format!("{}{}{}^C", PROMPT, t.prompt, typed));
+                        let n = p.interrupt();
+                        if n > 0 { self.term.push(format!("{}interrupt sent to {} program{}", crate::provider::style::DIM, n, if n == 1 { "" } else { "s" })); }
+                        self.trace.push(format!("term: ctrl-c, {} interrupted", n));
+                        self.term.scroll = 0;
+                    }
+                    // Ctrl+L: clear the screen (the scrollback goes too).
+                    Key::Ctrl('l') => { t.lines.clear(); t.scroll = 0; }
+                    k => { if !t.edit(k) { return Redraw::None; } if matches!(k, Key::Char(_)) { t.scroll = 0; } }
                 }
                 self.mark(App::Terminal);
                 Redraw::Full

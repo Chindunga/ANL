@@ -57,12 +57,20 @@ pub struct Grant {
     /// The PS/2 driver: no PCI function behind it (bdf `PS2_BDF`), ports 0x60 and 0x64 only, and its
     /// `usb_box` carries raw controller bytes.
     pub ps2: bool,
+    /// A legacy character device (printer port or second serial port): no PCI function, eight I/O ports, and
+    /// `usb_box` is its `sysabi::chr` mailbox.
+    pub chr: bool,
     /// The device interrupt the kernel set up for the driver (see `uirq`).
     pub irqs: crate::uirq::Armed,
     probe_base: Option<u64>,
 }
 /// The made-up address of the i8042 (no PCI function has device 0xFF or function 0xFF).
 pub const PS2_BDF: (u8, u8, u8) = (0xFF, 0xFF, 0xFF);
+/// Made-up addresses of the legacy character devices, and their I/O ports.
+pub const LPT_BDF: (u8, u8, u8) = (0xFF, 0xFE, 0);
+pub const COM2_BDF: (u8, u8, u8) = (0xFF, 0xFD, 0);
+pub const LPT_PORT: u64 = 0x378;
+pub const COM2_PORT: u64 = 0x2F8;
 /// The PS/2 driver's pid, for the IRQ1/IRQ12 handlers (0: none).
 static PS2_PID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
@@ -151,6 +159,15 @@ pub fn nic_with<R>(f: impl FnOnce(u64) -> R) -> Option<R> {
 /// The network driver's pid, to wake it when the kernel queues a frame.
 pub fn nic_pid() -> Option<u32> {
     without_interrupts(|| GRANTS.lock().iter().find(|g| g.nic && g.mailbox.is_some()).map(|g| g.pid))
+}
+
+/// The network driver's package name (`e1000`, `rtl8139`, ...), and how the adapter is called in reports.
+pub fn nic_name() -> (String, &'static str) {
+    let name = without_interrupts(|| LIST.lock().iter().find(|r| r.dev.class == 2).map(|r| r.entry.name.clone())).unwrap_or_else(|| String::from("nic"));
+    let label = match name.split('-').next().unwrap_or("") {
+        "e1000" => "Intel e1000", "rtl8139" => "Realtek RTL8139", "virtio" => "virtio-net", _ => "Ethernet",
+    };
+    (name, label)
 }
 
 pub fn nic_ready() -> Option<[u8; 6]> {
@@ -293,7 +310,7 @@ pub fn usb_with<R>(bdf: (u8, u8, u8), f: impl FnOnce(u64, u64, u32) -> R) -> Opt
 pub fn rearm_irqs() {
     let list: Vec<(u32, pci::Dev)> = LIST.lock().iter().filter(|d| d.pid != 0).map(|d| (d.pid, d.dev.clone())).collect();
     for (pid, dev) in list {
-        let g = without_interrupts(|| GRANTS.lock().iter().find(|g| g.pid == pid && !g.ps2).map(|g| (g.bars, g.irqs)));
+        let g = without_interrupts(|| GRANTS.lock().iter().find(|g| g.pid == pid && !g.ps2 && !g.chr).map(|g| (g.bars, g.irqs)));
         if let Some((bars, a)) = g { crate::uirq::rearm(pid, &dev, &bars, &a); }
     }
 }
@@ -307,8 +324,42 @@ pub fn ps2_with<R>(f: impl FnOnce(u64, u32) -> R) -> Option<R> {
     })
 }
 
+/// Runs `f` on the mailbox of the character device at `bdf` (`LPT_BDF` or `COM2_BDF`) and its driver's pid.
+pub fn chr_with<R>(bdf: (u8, u8, u8), f: impl FnOnce(u64, u32) -> R) -> Option<R> {
+    without_interrupts(|| {
+        let g = GRANTS.lock();
+        let g = g.iter().find(|g| g.chr && (g.bus, g.dev, g.func) == bdf)?;
+        Some(f(g.usb_box?, g.pid))
+    })
+}
+
+/// `usb` op 1 from a character-device driver: its `sysabi::chr` mailbox.
+fn chr_register(pid: u32, va: u64, log: &mut dyn FnMut(String)) {
+    use proc::sysabi::chr::*;
+    let is_chr = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.chr && g.usb_box.is_none()));
+    let ok = core::cell::Cell::new(false);
+    proc::answer(pid, |sp| {
+        if !is_chr || va % 4096 != 0 || va < DMA_BASE || va + BYTES as u64 > DMA_BASE + sp.dma_bytes as u64 { return (u64::MAX, None); }
+        let Some(base) = sp.translate(va) else { return (u64::MAX, None) };
+        for i in 1..PAGES as u64 {
+            if sp.translate(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
+        }
+        unsafe {
+            core::ptr::write_bytes(base as *mut u8, 0, BYTES);
+            core::ptr::write_volatile((base + O_MAGIC as u64) as *mut u32, MAGIC);
+            core::ptr::write_volatile((base + O_EPOCH as u64) as *mut u32, 1);
+        }
+        without_interrupts(|| { if let Some(g) = GRANTS.lock().iter_mut().find(|g| g.pid == pid) { g.usb_box = Some(base); } });
+        ok.set(true);
+        (0, None)
+    });
+    if ok.get() { log(format!("[ ok ] drivers: pid {} registered its character-device mailbox ({} KiB rings)", pid, (TX_BYTES + RX_BYTES) / 1024)); }
+    else { log(format!("[deny] drivers: pid {} sent an invalid character-device mailbox request", pid)); }
+}
+
 fn usb_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
     use proc::sysabi::usb::*;
+    if op == proc::sysabi::chr::REGISTER { return chr_register(pid, va, log); }
     // The storage mailbox comes first, so `usb_with` never sees half a driver.
     let is_usb = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.probe_base.is_none() && g.usb_box.is_none() && ((g.usb && g.mailbox.is_some()) || g.ps2)));
     let ok = core::cell::Cell::new(false);
@@ -338,7 +389,7 @@ pub fn ended(pid: u32) {
         v.iter().position(|g| g.pid == pid).map(|i| v.swap_remove(i))
     });
     if let Some(g) = g.as_ref().filter(|g| g.ps2) { let _ = PS2_PID.compare_exchange(g.pid, 0, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed); }
-    if let Some(g) = g.filter(|g| g.probe_base.is_none() && !g.ps2) {
+    if let Some(g) = g.filter(|g| g.probe_base.is_none() && !g.ps2 && !g.chr) {
         crate::uirq::disarm(pid, (g.bus, g.dev, g.func), &g.irqs);
         let c = pci::read32(g.bus, g.dev, g.func, 0x04);
         pci::write32(g.bus, g.dev, g.func, 0x04, (c & 0xFFFF) & !0x4);
@@ -500,7 +551,7 @@ impl Drivers {
             Err(e) => { log(format!("[warn] native GPU live probe: {}", e)); return; }
         };
         let grant = Grant { pid, bus: dev.bus, dev: dev.dev, func: dev.func, vendor: dev.vendor, device: dev.device,
-            irq: dev.irq, bars: [(0, 0, false); 6], display: false, nic: false, mailbox: None, blk: false, snd: false, usb: false, usb_box: None, ps2: false, irqs: crate::uirq::Armed::NONE, probe_base: Some(base) };
+            irq: dev.irq, bars: [(0, 0, false); 6], display: false, nic: false, mailbox: None, blk: false, snd: false, usb: false, usb_box: None, ps2: false, chr: false, irqs: crate::uirq::Armed::NONE, probe_base: Some(base) };
         without_interrupts(|| GRANTS.lock().push(grant));
         self.media = Some(String::from("UEFI boot volume"));
         let entry = Entry { name: NATIVE_PROBE_NAME.into(), file: NATIVE_PROBE_NAME.into(),
@@ -523,9 +574,21 @@ impl Drivers {
             bars[0] = (0x60, 1, false);
             bars[1] = (0x64, 1, false);
             let g = Grant { pid, bus: PS2_BDF.0, dev: PS2_BDF.1, func: PS2_BDF.2, vendor: 0, device: 0, irq: 1, bars, display: false, nic: false, mailbox: None,
-                blk: false, snd: false, usb: false, usb_box: None, ps2: true, irqs: crate::uirq::Armed { mode: crate::uirq::Mode::Intx(1), ..crate::uirq::Armed::NONE }, probe_base: None };
+                blk: false, snd: false, usb: false, usb_box: None, ps2: true, chr: false, irqs: crate::uirq::Armed { mode: crate::uirq::Mode::Intx(1), ..crate::uirq::Armed::NONE }, probe_base: None };
             without_interrupts(|| GRANTS.lock().push(g));
             PS2_PID.store(pid, core::sync::atomic::Ordering::Relaxed);
+            proc::release(pid);
+            d.pid = pid;
+            return Ok(pid);
+        }
+        let bdf = (d.dev.bus, d.dev.dev, d.dev.func);
+        if bdf == LPT_BDF || bdf == COM2_BDF {
+            // No PCI function, no DMA by the device, no interrupt (the driver polls): the grant is eight ports.
+            let mut bars = [(0u64, 0u64, false); 6];
+            bars[0] = (if bdf == LPT_BDF { LPT_PORT } else { COM2_PORT }, 8, false);
+            let g = Grant { pid, bus: bdf.0, dev: bdf.1, func: bdf.2, vendor: 0, device: 0, irq: 0, bars, display: false, nic: false, mailbox: None,
+                blk: false, snd: false, usb: false, usb_box: None, ps2: false, chr: true, irqs: crate::uirq::Armed::NONE, probe_base: None };
+            without_interrupts(|| GRANTS.lock().push(g));
             proc::release(pid);
             d.pid = pid;
             return Ok(pid);
@@ -546,7 +609,7 @@ impl Drivers {
             match irqs.mode { crate::uirq::Mode::None => String::from("none available, the driver polls"), m => format!("{}, wakes pid {}", m.label(), pid) }));
         let g = Grant { pid, bus: d.dev.bus, dev: d.dev.dev, func: d.dev.func, vendor: d.dev.vendor, device: d.dev.device, irq: d.dev.irq, bars, display: d.dev.class == 3, nic: d.dev.class == 2, mailbox: None,
             blk: (d.dev.class == 1 && matches!(d.dev.subclass, 6 | 8)) || (d.dev.class, d.dev.subclass) == (0x0C, 3),
-            snd: (d.dev.class, d.dev.subclass) == (4, 3), usb: (d.dev.class, d.dev.subclass) == (0x0C, 3), usb_box: None, ps2: false, irqs, probe_base: None };
+            snd: (d.dev.class, d.dev.subclass) == (4, 3), usb: (d.dev.class, d.dev.subclass) == (0x0C, 3), usb_box: None, ps2: false, chr: false, irqs, probe_base: None };
         without_interrupts(|| GRANTS.lock().push(g));
         proc::release(pid);
         d.pid = pid;
@@ -693,6 +756,33 @@ impl Drivers {
         loop {
             serve(topology, log);
             if ready() || !proc::alive(pid) || TICKS.load(Relaxed) > t0 + 300 { break; }
+            settle();
+        }
+        let ms = (TICKS.load(Relaxed) - t0) * 10;
+        LIST.lock().push(r);
+        Some((pid, ms))
+    }
+
+    /// Starts the built-in driver for a legacy character device (`LPT_BDF` or `COM2_BDF`) and waits for it to
+    /// report ready.
+    pub fn start_chr(&mut self, bdf: (u8, u8, u8), name: &str, elf: &[u8], desc: &str, log: &mut dyn FnMut(String), ready: fn((u8, u8, u8)) -> bool) -> Option<(u32, u64)> {
+        use crate::arch::idt::TICKS;
+        use core::sync::atomic::Ordering::Relaxed;
+        let dev = pci::Dev { bus: bdf.0, dev: bdf.1, func: bdf.2, vendor: 0, device: 0, class: 0x07, subclass: if bdf == LPT_BDF { 1 } else { 0 }, prog_if: 0, irq: 0, driver: "legacy" };
+        let entry = Entry { name: name.into(), file: name.into(), id: aurora_drvpack::Id::Compatible(0x07, dev.subclass), version: 1, probe: false,
+            desc: String::from(desc), builtin: true };
+        let slot = String::from(if bdf == LPT_BDF { "lpt1" } else { "com2" });
+        let mut r = Running { entry, image: elf.to_vec(), slot, pid: 0, restarts: 0, dev };
+        let pid = match Self::launch(&mut r) {
+            Ok(pid) => pid,
+            Err(e) => { log(format!("[fail] drivers: {}: {}", name, e)); return None; }
+        };
+        log(format!("[ ok ] drivers: started {} for {} {} as pid {} (ring 3, built-in signed driver, {} bytes)", name, r.slot, desc, pid, elf.len()));
+        let t0 = TICKS.load(Relaxed);
+        let topology = self.topology;
+        loop {
+            serve(topology, log);
+            if ready(bdf) || !proc::alive(pid) || TICKS.load(Relaxed) > t0 + 300 { break; }
             settle();
         }
         let ms = (TICKS.load(Relaxed) - t0) * 10;

@@ -906,3 +906,61 @@ fn background_sessions_keep_their_file_keys() {
     s.exec("become admin 0000");
     assert!(text(&s.exec("sessions end alice")).contains("no session runs in the background"));
 }
+
+#[test]
+fn byte_stream_files_snapshot_reads_store_writes_on_close_and_keep_labels() {
+    let mut s = session("admin");
+    let mut f = files::Files::default();
+    s.exec("nest /public/vault");
+    s.fs.write_file(&Cred::KERNEL, "/public/bin.dat", &[0u8, 1, 2, 255, 0, 7], false).ok();
+    s.exec("put /public/vault/x.txt launch codes");
+    s.exec("label /public/vault confidential");
+    s.exec("become admin 0000");
+    s.exec("clearance alice confidential");
+    s.exec("become alice 1111");
+    // A binary file round-trips, in chunks, with its zero bytes.
+    let w = s.file_open(&mut f, 7, "/public/out.bin", "w").unwrap();
+    let id = w.split(' ').nth(1).unwrap().to_string();
+    assert!(s.fs.stat(&Cred::KERNEL, "/public/out.bin").is_err(), "nothing is stored before close");
+    assert_eq!(s.file_write(&mut f, 7, &id, &[0, 1, 2]).unwrap(), "ok 3");
+    assert_eq!(s.file_write(&mut f, 7, &id, &[0xFF, 0]).unwrap(), "ok 5");
+    assert!(s.file_write(&mut f, 8, &id, &[1]).is_err(), "another process cannot use the file");
+    assert_eq!(s.file_close(&mut f, 7, &id, false).unwrap(), "ok");
+    let d = s.file_open(&mut f, 7, "/public/dropped.bin", "w").unwrap();
+    let did = d.split(' ').nth(1).unwrap().to_string();
+    s.file_write(&mut f, 7, &did, b"half").unwrap();
+    s.file_close(&mut f, 7, &did, true).unwrap();
+    assert!(s.fs.stat(&Cred::KERNEL, "/public/dropped.bin").is_err(), "a discarded write stores nothing");
+    assert_eq!(s.fs.read_file(&Cred::KERNEL, "/public/out.bin").unwrap(), [0, 1, 2, 0xFF, 0]);
+    let r = s.file_open(&mut f, 7, "/public/out.bin", "r").unwrap();
+    let mut it = r.split(' ').skip(1);
+    let (id, size) = (it.next().unwrap().to_string(), it.next().unwrap());
+    assert_eq!(size, "5");
+    assert_eq!(s.file_read(&mut f, 7, &id, "3", "100").unwrap(), (String::from("ok 2"), std::vec![0xFF, 0]));
+    assert_eq!(s.file_read(&mut f, 7, &id, "9", "100").unwrap().1.len(), 0);
+    assert!(s.file_write(&mut f, 7, &id, b"x").is_err(), "opened for reading");
+    s.file_close(&mut f, 7, &id, false).unwrap();
+    // Reading confidential data raises the process's level: it may not store into a public file afterwards.
+    let r = s.file_open(&mut f, 9, "/public/vault/x.txt", "r").unwrap();
+    let id = r.split(' ').nth(1).unwrap().to_string();
+    assert_eq!(s.file_read(&mut f, 9, &id, "0", "6").unwrap().1, b"launch");
+    let e = s.file_open(&mut f, 9, "/public/leak.txt", "w").unwrap_err();
+    assert!(e.contains("13 ") && e.contains("confidential"), "{}", e);
+    assert!(s.file_open(&mut f, 9, "/public/vault/copy.txt", "w").is_ok(), "same level is fine");
+    // A process that opens first and reads later is checked again at close.
+    let w = s.file_open(&mut f, 10, "/public/late.txt", "w").unwrap();
+    let wid = w.split(' ').nth(1).unwrap().to_string();
+    s.file_open(&mut f, 10, "/public/vault/x.txt", "r").unwrap();
+    s.file_write(&mut f, 10, &wid, b"launch").unwrap();
+    assert!(s.file_close(&mut f, 10, &wid, false).is_err() && s.fs.stat(&Cred::KERNEL, "/public/late.txt").is_err());
+    // Bob cannot open it at all; folders and System are refused; ended processes are forgotten.
+    s.exec("become bob 2222");
+    assert!(s.file_open(&mut f, 11, "/public/vault/x.txt", "r").unwrap_err().contains("clearance"));
+    assert!(s.file_open(&mut f, 11, "/public", "r").is_err());
+    assert!(s.file_open(&mut f, 11, "/System/Applications/x", "w").is_err());
+    assert!(s.file_open(&mut f, 11, "/public/bin.dat", "x").unwrap_err().starts_with(&format!("{}22 ", style::ERR)));
+    for _ in 0..sysabi::FILE_OPEN_MAX { s.file_open(&mut f, 11, "/public/bin.dat", "r").unwrap(); }
+    assert!(s.file_open(&mut f, 11, "/public/bin.dat", "r").unwrap_err().contains("too many"));
+    f.reap(|p| p != 11 && p != 9);
+    assert!(f.open.iter().all(|o| o.pid != 11) && !f.level.contains_key(&9));
+}

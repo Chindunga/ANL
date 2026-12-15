@@ -938,6 +938,35 @@ the current one is ignored, a notice goes only to a process that used the port, 
 that asked, and broken ring counters or an unmapped buffer end `powerd` (a sleep it was holding goes ahead).
 Settings (`POWER_SET`) are checked against the table in `abi/poweripc.rs` and stored by the kernel.
 
+## Byte-stream files and archives out of the kernel (ABI 1.11)
+
+Programs could reach files only through calls that return text lines, so the kernel itself had to understand
+every format a command worked on: `pack`, `unpack` and `sum` read, inflated and digested files inside the system
+service. ABI 1.11 adds four system-service requests that move raw bytes and nothing else:
+
+| Request | Arguments | Answer |
+|---|---|---|
+| `CALL_OPEN` (0xF4) | path, `r`, `w` or `a` | `ok <file> <size>` |
+| `CALL_FREAD` (0xF5) | file, offset, length | `ok <n>`, a newline, then `n` raw bytes (at most 48 KiB) |
+| `CALL_FWRITE` (0xF6) | file, then raw bytes to the end of the request | `ok <total>` |
+| `CALL_CLOSE` (0xF7) | file, [`drop`] | `ok` |
+
+A read takes a snapshot of the file at open. A write collects the bytes and stores them in one piece at close, so a
+reader never sees half a file and a failed or dropped write stores nothing. Opening is checked as `read` (mode `r`)
+or `put` (`w`, `a`): sphere and access lists, path limits, app permissions and prompts, System Integrity and other
+processes' exclusive locks; the store at close checks access, labels and locks again. A process holds at most 8
+open files of up to 32 MiB each, the kernel at most 64 MiB for everyone, and files a process leaves open are
+dropped when it ends. The code is `aush/src/files.rs` (host-tested) with the glue in `serve` in `main.rs`.
+
+Labels follow the data. Each process has a read level, the highest label it has opened for reading, and it may
+not store into a file of a lower level for the rest of its life. Where `dup`, `move` and `unpack` checked one
+call, this holds across a whole program.
+
+`pack`, `unpack` and `sum` now run in the Aura Shell program in ring 3 (`userland/src/bin/aush.rs`), streamed in
+chunks with `miniz_oxide` and `sha2`. The kernel is built without them (`aush` feature `formats` off), so a
+crafted archive reaches only the shell process. Programs other than the shell get "runs in the Aura Shell
+program" for those three calls.
+
 ## Inbound firewall and DNS cache
 
 Frames from the network card pass an inbound IPv4 filter before they reach the stack (`drivers/stack.rs`,

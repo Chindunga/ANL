@@ -24,13 +24,15 @@ PACKAGES=()
 for meta in userland/drivers/*.adp.meta; do
   package=$(basename "$meta" .meta)
   stem=${package%.adp}
-  bin="$U/${stem%-*}"
-  [[ -f "$bin" ]] || bin="$U/${stem%%-*}" # family packages share one program (e1000-100e-1 uses e1000)
+  # Family packages share one program: e1000-100e-1 uses e1000, virtio-net-1041-1 uses virtio-net.
+  prog=${stem%-*}
+  while [[ ! -f "$U/$prog" && "$prog" == *-* ]]; do prog=${prog%-*}; done
+  bin="$U/$prog"
   cat "$meta" "$bin" > "target/packages/$package"
   PACKAGES+=("target/packages/$package")
 done
 cargo run -q --release --locked -p aurora-sign -- target/keys target/signed \
-  "$U/ahci" "$U/nvme" "$U/hda" "$U/xhci" "$U/ehci" "$U/uhci" "$U/ps2" "$U/netd" "$U/fsd" "$U/powerd" "$U/pwrtest" "$U/pwrlate" "$U/notifyd" "$U/logd" "$U/configd" "$U/daemonc" "$U/aush" "$U/hello" "$U/primes" "$U/ticker" "$U/spin" "$U/crash" "$U/sysprobe" "$U/msgwait" "$U/msgsend" "$U/threads" "$U/spawner" "$U/burn" "$U/memtest" "$U/shmtest" "$U/shmkid" "$U/guard" "$U/hog" "$U/filemap" "$U/stackbomb" "$U/oomtest" "$U/hugetest" "$U/swaptest" "$U/hogrand" "$U/swapdisk" "$U/spinhog" "$U/spintest" "$U/synchog" "$U/synctest" "$U/chantest" "$U/chankid" "$U/socktest" "$U/sockkid" "$U/filtertest" "$U/filterkid" "$U/veiltest" "$U/veilkid" "$U/timetest" "$U/timekid" "$U/randtest" "$U/iotest" "$U/aiotest" "$U/locktest" "$U/threadmem" "$U/blockhog" "$U/blocktest" "$U/readtest" "$U/initd" "$U/echod" "$U/echoc" "$U/sigtest" "$U/sigkid" "$U/rttest" "$U/rtspin" "$U/execer" "$U/jittest" "$U/jitkid" "$U/lazymap" "$U/sysfuzz" "$U/sysfuzzkid" "$U/hardentest" "$U/smashkid" "$U/cfikid" "$U/relrokid" "$U/aslrkid" "$U/elevtest" "$U/elevkid" "$U/elevfiltkid" "$US/mediad" "$U/abiconf" "$U/intel-hsw-probe" "app:userland/apps/appdemo.manifest:$U/appdemo" "app:userland/apps/hello-tool.manifest:$U/hello" "app:userland/apps/sandboxapp.manifest:$U/sandboxapp" "${PACKAGES[@]}"
+  "$U/ahci" "$U/nvme" "$U/hda" "$U/xhci" "$U/ehci" "$U/uhci" "$U/ps2" "$U/lpt" "$U/uart" "$U/netd" "$U/fsd" "$U/powerd" "$U/pwrtest" "$U/pwrlate" "$U/notifyd" "$U/logd" "$U/configd" "$U/daemonc" "$U/aush" "$U/hello" "$U/primes" "$U/ticker" "$U/spin" "$U/crash" "$U/sysprobe" "$U/msgwait" "$U/msgsend" "$U/threads" "$U/spawner" "$U/burn" "$U/memtest" "$U/shmtest" "$U/shmkid" "$U/guard" "$U/hog" "$U/filemap" "$U/stackbomb" "$U/oomtest" "$U/hugetest" "$U/swaptest" "$U/hogrand" "$U/swapdisk" "$U/spinhog" "$U/spintest" "$U/synchog" "$U/synctest" "$U/chantest" "$U/chankid" "$U/socktest" "$U/sockkid" "$U/filtertest" "$U/filterkid" "$U/veiltest" "$U/veilkid" "$U/timetest" "$U/timekid" "$U/randtest" "$U/iotest" "$U/aiotest" "$U/locktest" "$U/threadmem" "$U/blockhog" "$U/blocktest" "$U/readtest" "$U/initd" "$U/echod" "$U/echoc" "$U/sigtest" "$U/sigkid" "$U/rttest" "$U/rtspin" "$U/execer" "$U/jittest" "$U/jitkid" "$U/lazymap" "$U/sysfuzz" "$U/sysfuzzkid" "$U/hardentest" "$U/smashkid" "$U/cfikid" "$U/relrokid" "$U/aslrkid" "$U/elevtest" "$U/elevkid" "$U/elevfiltkid" "$US/mediad" "$U/abiconf" "$U/intel-hsw-probe" "app:userland/apps/appdemo.manifest:$U/appdemo" "app:userland/apps/hello-tool.manifest:$U/hello" "app:userland/apps/sandboxapp.manifest:$U/sandboxapp" "${PACKAGES[@]}"
 K=target
 FLAGS=()
 OUT=target/aurora-install.img

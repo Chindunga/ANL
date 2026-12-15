@@ -168,6 +168,8 @@ pub trait Provider {
     fn run(&mut self, line: &str) -> Run;
     /// Whether the arguments must be excluded from terminal echo and history.
     fn private_command(&self, _line: &str) -> Option<&'static str> { None }
+    /// Ctrl+C in the Terminal: sends an interrupt to the programs started from it that still run; returns how many.
+    fn interrupt(&mut self) -> usize { 0 }
     /// e.g. "27.4 MiB free on Aurora Disk"
     fn free_text(&mut self) -> String;
     /// Free space on the disk holding `path` (defaults to the root disk).

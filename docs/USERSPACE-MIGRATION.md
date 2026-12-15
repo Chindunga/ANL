@@ -46,8 +46,11 @@ These are larger moves. Each needs the IPC paths to be fast enough first.
   process per volume (see [KERNEL.md](KERNEL.md#file-systems-of-other-disks-in-ring-3-fsd)). The kernel routes
   each call of a `/media` volume to its `fsd` and serves the sectors it asks for. Left in the kernel: AuraFS
   (the root and encrypted volumes, whose keys must stay there), the block cache and the page cache.
-- **The shell call layer** (aush `Session`), which today runs inside the kernel task, becomes a service of
-  its own.
+- **The shell call layer** (aush `Session`), first stage done: byte-stream file requests (ABI 1.11) let programs
+  work on files without the kernel reading their format, and `pack`, `unpack` and `sum` moved into the Aura Shell
+  program in ring 3 (see [KERNEL.md](KERNEL.md#byte-stream-files-and-archives-out-of-the-kernel-abi-111)). Left
+  in the kernel: the calls that need accounts, keys, devices or the window manager, and the text formatting of
+  the rest.
 - **The desktop and window manager**, which draws into the shared screen buffer from the kernel task today.
 
 ## What stays in the kernel
