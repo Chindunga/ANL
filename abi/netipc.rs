@@ -53,6 +53,15 @@ pub const OP_SERVE: u32 = 5; // b = port
 pub const OP_UNSERVE: u32 = 6;
 pub const OP_DNS_LIST: u32 = 7; // Answer: lines "name<TAB>a.b.c.d,...<TAB>seconds"; a = hits, b = misses
 pub const OP_DNS_FLUSH: u32 = 8;
+/// The WireGuard tunnel: a = `VPN_UP` (payload: the wg-quick style configuration text), `VPN_DOWN`, `VPN_STATUS`
+/// (answer: status lines; a = 1 when a session is up) or `VPN_PING` (b = address inside the tunnel; a = round trip ms).
+pub const OP_VPN: u32 = 9;
+pub const VPN_UP: u64 = 1;
+pub const VPN_DOWN: u64 = 2;
+pub const VPN_STATUS: u64 = 3;
+pub const VPN_PING: u64 = 4;
+/// The tunnel's MTU: 1500 less the outer IPv4 (20), UDP (8) and WireGuard (32) headers.
+pub const VPN_MTU: usize = 1420;
 pub const ST_OK: u32 = 0;
 pub const ST_ERR: u32 = 1;
 

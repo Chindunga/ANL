@@ -209,7 +209,7 @@ pub fn tokenize(line: &str) -> Vec<String> {
     out
 }
 
-/// Commands whose arguments hold a PIN, password or passphrase: they are kept out of terminal echo,
+/// Commands whose arguments hold a PIN, password, passphrase or a WireGuard key: they are kept out of terminal echo,
 /// history and the diagnostic trace.
 pub fn private_command(line: &str) -> Option<&'static str> {
     let t = tokenize(line);
@@ -218,6 +218,8 @@ pub fn private_command(line: &str) -> Option<&'static str> {
         id @ (BECOME | ENROL | REPIN | UNLOCK) => def(id).map(|c| c.name),
         BACKUP if arg(1) == Some("to") => def(BACKUP).map(|c| c.name),
         VOLUMES if matches!(arg(1), Some("unlock" | "encrypt")) || (arg(1) == Some("keys") && matches!(arg(3), Some("add" | "remove"))) => def(VOLUMES).map(|c| c.name),
+        // A WireGuard key written into a file (`add /Library/VPN/wg0.conf PrivateKey = ...`).
+        id if t.iter().any(|w| w.starts_with("PrivateKey") || w.starts_with("PresharedKey")) => def(id).map(|c| c.name),
         _ => None,
     }
 }
@@ -230,6 +232,10 @@ pub fn trace_line(line: &str) -> String {
     }
 }
 
+/// The WireGuard tunnel's configuration (wg-quick style), read by `net vpn up`, in a private folder of the admin's
+/// (made by `seed::ensure_layout`): only the admin reads or writes it.
+pub const VPN_DIR: &str = "/Library/VPN";
+pub const VPN_CONF: &str = "/Library/VPN/wg0.conf";
 fn err(cmd: &str, e: impl AsRef<str>) -> String { format!("{}{}: {}", style::ERR, cmd, e.as_ref()) }
 
 impl<D: BlockDevice, H: Host> Session<D, H> {
@@ -1472,6 +1478,12 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             },
             SERIAL if !matches!(a.first().copied(), None | Some("status")) && !c.admin => out.push(err(name, "only the admin can use the serial port")),
             SERIAL => out.extend(self.host.serial(a)),
+            NET if a.first() == Some(&"vpn") && matches!(a.get(1).copied(), Some("up") | Some("down")) && !c.admin => out.push(err(name, "only the admin can start or stop the VPN")),
+            // The configuration (keys included) goes from the file to netd; it is not typed, shown or logged.
+            NET if a == ["vpn", "up"] => match self.fs.read_file(&c, VPN_CONF) {
+                Ok(text) => { let t = String::from_utf8_lossy(&text).into_owned(); out.extend(self.host.hardware(id, &["vpn", "up", &t])); }
+                Err(e) => out.push(err(name, format!("{}: {}", VPN_CONF, e.as_str()))),
+            },
             DEVICES | DRIVERS | DRIVES | USB | NET | CPU => out.extend(self.host.hardware(id, a)),
             POWER => match a.first().copied() {
                 None | Some("off") => {

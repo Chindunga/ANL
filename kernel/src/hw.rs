@@ -337,6 +337,25 @@ impl Hw {
                     Err(e) => alloc::vec![format!("{}net get: {}", aurora_gfx::provider::style::ERR, e)],
                 };
             }
+            Some("vpn") => {
+                use crate::drivers::stack::{ipc, parse_ip};
+                let e = |m: String| alloc::vec![format!("{}net vpn: {}", aurora_gfx::provider::style::ERR, m)];
+                let lines = |t: String| t.lines().map(|l| format!("  {}", l)).collect::<Vec<_>>();
+                return match &args[1..] {
+                    // The shell reads /Library/VPN/wg0.conf and passes its text; it is never logged.
+                    ["up", conf] => match n.vpn(ipc::VPN_UP, [0; 4], conf.as_bytes()) { Ok((_, t)) => lines(t), Err(m) => e(m) },
+                    ["down"] => match n.vpn(ipc::VPN_DOWN, [0; 4], &[]) { Ok((1, _)) => alloc::vec![String::from("  vpn: down")], Ok(_) => alloc::vec![String::from("  vpn: it was not up")], Err(m) => e(m) },
+                    [] | ["status"] => match n.vpn(ipc::VPN_STATUS, [0; 4], &[]) { Ok((_, t)) => lines(t), Err(m) => e(m) },
+                    ["ping", host] => match parse_ip(host) {
+                        None => e(format!("{}: an IPv4 address inside the tunnel", host)),
+                        Some(ip) => match n.vpn(ipc::VPN_PING, ip, &[]) {
+                            Ok((ms, _)) => alloc::vec![format!("  reply from {} through the tunnel in {} ms", nic::ip_str(&ip), ms)],
+                            Err(m) => e(m),
+                        },
+                    },
+                    _ => alloc::vec![String::from("usage: net vpn [status | up | down | ping <address>]  (up reads /Library/VPN/wg0.conf, wg-quick style)")],
+                };
+            }
             _ => {}
         }
         if args.first() == Some(&"firewall") {

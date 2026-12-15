@@ -154,6 +154,7 @@ struct Net {
     lines: alloc::collections::VecDeque<(u8, String)>,
     fetch_base: *const u8,
     fetch_seq: u32,
+    vpn: Option<Vpn>,
 }
 
 impl Net {
@@ -162,6 +163,7 @@ impl Net {
 
     fn poll(&mut self) {
         self.iface.poll(now(), &mut Phy(&mut self.rings), &mut self.sockets);
+        self.vpn_step();
         let ev = match self.sockets.get_mut::<dhcpv4::Socket>(self.dhcp).poll() {
             None => None,
             Some(dhcpv4::Event::Deconfigured) => Some(None),
@@ -516,6 +518,7 @@ impl Net {
                 Ok((self.dns_hits, self.dns_misses, 0, out.into_bytes()))
             }
             ipc::OP_DNS_FLUSH => { self.dns_cache.clear(); Ok((0, 0, 0, Vec::new())) }
+            ipc::OP_VPN => self.vpn_request(a, b, &payload),
             _ => Err(String::from("unknown request")),
         };
         let (status, vals, data) = match r { Ok((x, y, z, d)) => (ipc::ST_OK, (x, y, z), d), Err(e) => (ipc::ST_ERR, (0, 0, 0), e.into_bytes()) };
@@ -530,6 +533,194 @@ impl Net {
         put!(resp_seq, seq);
         *done = seq;
         ring_kernel();
+    }
+}
+
+// ---------------------------------------------------------------- the WireGuard tunnel
+/// The tunnel's side of smoltcp: IP packets (no link layer) queued in both directions.
+struct WgDev { rx: alloc::collections::VecDeque<Vec<u8>>, tx: alloc::collections::VecDeque<Vec<u8>> }
+struct WgRx(Vec<u8>);
+struct WgTx<'a>(&'a mut alloc::collections::VecDeque<Vec<u8>>);
+impl phy::RxToken for WgRx { fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R { f(&self.0) } }
+impl phy::TxToken for WgTx<'_> {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R { let mut b = vec![0u8; len]; let r = f(&mut b); if self.0.len() < 64 { self.0.push_back(b); } r }
+}
+impl phy::Device for WgDev {
+    type RxToken<'b> = WgRx where Self: 'b;
+    type TxToken<'b> = WgTx<'b> where Self: 'b;
+    fn receive(&mut self, _: Instant) -> Option<(WgRx, WgTx<'_>)> { let p = self.rx.pop_front()?; Some((WgRx(p), WgTx(&mut self.tx))) }
+    fn transmit(&mut self, _: Instant) -> Option<WgTx<'_>> { Some(WgTx(&mut self.tx)) }
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut c = DeviceCapabilities::default();
+        c.medium = Medium::Ip;
+        c.max_transmission_unit = ipc::VPN_MTU;
+        c
+    }
+}
+
+/// A WireGuard tunnel to one peer (netd is always the initiator): its own smoltcp interface and sockets, and the
+/// UDP socket on the network that carries it.
+struct Vpn {
+    conf: wgproto::WgConf,
+    tun: wgproto::Tunnel,
+    udp: SocketHandle,
+    iface: Interface,
+    dev: WgDev,
+    sockets: SocketSet<'static>,
+    sent: u64, received: u64, refused: u64, last_error: String,
+    handshake_at: Option<u64>, said_up: bool,
+}
+
+/// 32 bytes from the kernel's generator, for ephemeral keys.
+fn fresh_keys() -> wgproto::Fresh {
+    let mut b = [0u8; 36];
+    let _ = random(&mut b);
+    wgproto::Fresh { ephemeral: b[..32].try_into().unwrap(), index: u32::from_le_bytes(b[32..].try_into().unwrap()) }
+}
+/// The wall clock for handshake timestamps (TAI64N): Unix seconds and the milliseconds of uptime past them.
+fn tai64n() -> (u64, u32) { let (ms, secs) = clock_page().unwrap_or((uptime_ms(), 0)); (secs, (ms % 1000) as u32 * 1_000_000) }
+
+impl Net {
+    fn vpn_request(&mut self, a: u64, b: u64, payload: &[u8]) -> Result<(u64, u64, u64, Vec<u8>), String> {
+        match a {
+            ipc::VPN_UP => {
+                let text = core::str::from_utf8(payload).map_err(|_| String::from("the configuration is not text"))?;
+                let conf = wgproto::parse_conf(text)?;
+                self.vpn_down();
+                let mk = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 32], vec![0u8; 65535]);
+                let udp = self.sockets.add(udp::Socket::new(mk(), mk()));
+                let lp = self.port();
+                self.sockets.get_mut::<udp::Socket>(udp).bind(lp).map_err(|e| format!("bind: {:?}", e))?;
+                let mut dev = WgDev { rx: Default::default(), tx: Default::default() };
+                let mut cfg = Config::new(HardwareAddress::Ip);
+                cfg.random_seed = self.rng;
+                let mut iface = Interface::new(cfg, &mut dev, now());
+                let (addr, len) = conf.address;
+                iface.update_ip_addrs(|x| { let _ = x.push(IpCidr::new(v4(addr), len)); });
+                // Everything the interface sends goes to the tunnel; the allowed networks decide what may.
+                let _ = iface.routes_mut().add_default_ipv4_route(Ipv4Address::from(addr));
+                let tun = wgproto::Tunnel::new(wgproto::Config { private: conf.private, peer_public: conf.peer_public, psk: conf.psk, keepalive_s: conf.keepalive_s }, self.rng as u32);
+                let (ep, port) = conf.endpoint;
+                let line = format!("vpn: up, address {}/{}, peer {}:{}, {} allowed network(s), local UDP port {}", ip_str(&addr), len, ip_str(&ep), port, conf.allowed.len(), lp);
+                self.vpn = Some(Vpn { conf, tun, udp, iface, dev, sockets: SocketSet::new(Vec::new()), sent: 0, received: 0, refused: 0, last_error: String::new(), handshake_at: None, said_up: false });
+                // Start the handshake now rather than with the first packet.
+                let out = { let v = self.vpn.as_mut().unwrap(); v.tun.initiate(uptime_ms(), tai64n(), fresh_keys()) };
+                self.vpn_send(&[out]);
+                self.event(line.clone());
+                Ok((0, 0, 0, line.into_bytes()))
+            }
+            ipc::VPN_DOWN => { let was = self.vpn.is_some(); self.vpn_down(); Ok((was as u64, 0, 0, Vec::new())) }
+            ipc::VPN_STATUS => {
+                let Some(v) = self.vpn.as_ref() else { return Ok((0, 0, 0, b"vpn: down".to_vec())) };
+                let t = uptime_ms();
+                let (ep, port) = v.conf.endpoint;
+                let session = match (v.tun.status(t), v.handshake_at) {
+                    (Some((age, n)), _) => format!("session {} s old, {} message(s) sent on it", age / 1000, n),
+                    (None, Some(h)) => format!("no session (last handshake {} s ago)", (t - h) / 1000),
+                    (None, None) => String::from("no handshake yet"),
+                };
+                let mut l = format!("vpn: up, address {}/{}, peer {}:{}, {}\nvpn: {} packet(s) sent, {} received, {} refused, {} handshake(s) started",
+                    ip_str(&v.conf.address.0), v.conf.address.1, ip_str(&ep), port, session, v.sent, v.received, v.refused, v.tun.handshakes);
+                if !v.last_error.is_empty() { l.push_str(&format!("\nvpn: last problem: {}", v.last_error)); }
+                Ok((v.tun.established() as u64, 0, 0, l.into_bytes()))
+            }
+            ipc::VPN_PING => {
+                if self.vpn.is_none() { return Err(String::from("the VPN is down")); }
+                self.vpn_ping(ipc::arg_addr(b)).map(|ms| (ms, 0, 0, Vec::new())).ok_or_else(|| String::from("no reply through the tunnel"))
+            }
+            _ => Err(String::from("unknown VPN request")),
+        }
+    }
+
+    fn vpn_down(&mut self) {
+        if let Some(v) = self.vpn.take() {
+            self.sockets.remove(v.udp);
+            self.event(format!("vpn: down after {} packet(s) sent and {} received", v.sent, v.received));
+        }
+    }
+
+    fn vpn_send(&mut self, datagrams: &[Vec<u8>]) {
+        let Some(v) = self.vpn.as_ref() else { return };
+        let (ep, port) = v.conf.endpoint;
+        let s = self.sockets.get_mut::<udp::Socket>(v.udp);
+        for d in datagrams { let _ = s.send_slice(d, (v4(ep), port)); }
+    }
+
+    /// Moves traffic between the tunnel's interface and the UDP socket, and runs the protocol's timers.
+    fn vpn_step(&mut self) {
+        let Some(v) = self.vpn.as_mut() else { return };
+        let t = uptime_ms();
+        let (ep, port) = v.conf.endpoint;
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        // Datagrams from the peer (and only from it).
+        loop {
+            let s = self.sockets.get_mut::<udp::Socket>(v.udp);
+            let Ok((d, meta)) = s.recv() else { break };
+            if meta.endpoint.addr != v4(ep) || meta.endpoint.port != port { v.refused += 1; continue; }
+            let was = v.tun.established();
+            match v.tun.receive(d, t) {
+                Ok((got, answer)) => {
+                    out.extend(answer);
+                    if !was && v.tun.established() || d.first() == Some(&wgproto::MSG_RESPONSE) { v.handshake_at = Some(t); }
+                    if let wgproto::Received::Packet(mut p) = got {
+                        // The IP header's length drops the padding; the source must be an allowed network.
+                        let len = if p.len() >= 20 && p[0] >> 4 == 4 { u16::from_be_bytes([p[2], p[3]]) as usize } else { 0 };
+                        let src = if p.len() >= 20 { [p[12], p[13], p[14], p[15]] } else { [0; 4] };
+                        if len >= 20 && len <= p.len() && v.conf.allowed.iter().any(|n| wgproto::in_net(src, *n)) && v.dev.rx.len() < 64 {
+                            p.truncate(len);
+                            v.dev.rx.push_back(p);
+                            v.received += 1;
+                        } else { v.refused += 1; }
+                    }
+                }
+                Err(e) => { v.refused += 1; v.last_error = format!("{:?} message from the peer", e); }
+            }
+        }
+        v.iface.poll(now(), &mut v.dev, &mut v.sockets);
+        // Packets the tunnel's interface sends: only to allowed networks.
+        while let Some(p) = v.dev.tx.pop_front() {
+            let dst = if p.len() >= 20 { [p[16], p[17], p[18], p[19]] } else { [0; 4] };
+            if !v.conf.allowed.iter().any(|n| wgproto::in_net(dst, *n)) { v.refused += 1; continue; }
+            out.extend(v.tun.send(&p, t, tai64n(), fresh_keys));
+            v.sent += 1;
+        }
+        out.extend(v.tun.tick(t, tai64n(), fresh_keys));
+        let up = v.tun.established();
+        let said = core::mem::replace(&mut v.said_up, up);
+        let line = (up && !said).then(|| format!("vpn: handshake with {}:{} complete (WireGuard, wgproto in netd)", ip_str(&ep), port));
+        if !out.is_empty() {
+            let s = self.sockets.get_mut::<udp::Socket>(v.udp);
+            for d in &out { let _ = s.send_slice(d, (v4(ep), port)); }
+            self.iface.poll(now(), &mut Phy(&mut self.rings), &mut self.sockets);
+        }
+        if let Some(l) = line { self.event(l); }
+    }
+
+    /// An ICMP echo through the tunnel: the round trip in ms.
+    fn vpn_ping(&mut self, dst: [u8; 4]) -> Option<u64> {
+        let mk = || icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 4], vec![0u8; 1024]);
+        let ident = 0x5747;
+        let h = self.vpn.as_mut()?.sockets.add(icmp::Socket::new(mk(), mk()));
+        let caps = ChecksumCapabilities::default();
+        let t0 = uptime_ms();
+        let ok = (|| {
+            let v = self.vpn.as_mut()?;
+            let s = v.sockets.get_mut::<icmp::Socket>(h);
+            s.bind(icmp::Endpoint::Ident(ident)).ok()?;
+            let repr = Icmpv4Repr::EchoRequest { ident, seq_no: 1, data: b"AuroraOS ping through WireGuard" };
+            let mut buf = vec![0u8; repr.buffer_len()];
+            repr.emit(&mut Icmpv4Packet::new_unchecked(&mut buf[..]), &caps);
+            s.send_slice(&buf, v4(dst)).ok()?;
+            self.until(3000, |n| {
+                let s = n.vpn.as_mut()?.sockets.get_mut::<icmp::Socket>(h);
+                let (b, from) = s.recv().ok()?;
+                if from != v4(dst) { return None; }
+                let p = Icmpv4Packet::new_checked(b).ok()?;
+                matches!(Icmpv4Repr::parse(&p, &caps).ok()?, Icmpv4Repr::EchoReply { seq_no: 1, .. }).then_some(())
+            })
+        })();
+        if let Some(v) = self.vpn.as_mut() { v.sockets.remove(h); }
+        ok.map(|_| uptime_ms() - t0)
     }
 }
 
@@ -582,7 +773,7 @@ extern "C" fn run() -> ! {
     let mut sockets = SocketSet::new(Vec::new());
     let dhcp = sockets.add(dhcpv4::Socket::new());
     let mut net = Net { rings, iface, sockets, dhcp, dns: Vec::new(), rng: seed | 1, ip: [0; 4], dns_cache: Vec::new(), dns_hits: 0, dns_misses: 0,
-        next_port: 49152 + (seed as u16 & 0x3FFF), serve: None, lines: alloc::collections::VecDeque::new(), fetch_base: fetch, fetch_seq: 0 };
+        next_port: 49152 + (seed as u16 & 0x3FFF), serve: None, lines: alloc::collections::VecDeque::new(), fetch_base: fetch, fetch_seq: 0, vpn: None };
     put!(state, ipc::STATE_READY);
     loop {
         net.poll();

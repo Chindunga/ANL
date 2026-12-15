@@ -188,6 +188,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aurora-wgpeer"
+version = "0.1.0"
+dependencies = [
+ "boringtun",
+ "x25519-dalek",
+]
+
+[[package]]
 name = "aush"
 version = "0.9.0"
 dependencies = [

@@ -375,3 +375,80 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && a.iter().zip(b).fol
 
 #[cfg(test)]
 mod tests;
+
+/// A wg-quick style configuration: `[Interface]` with `PrivateKey` and `Address`, one `[Peer]` with `PublicKey`,
+/// `Endpoint` (an IPv4 address and port), `AllowedIPs` (IPv4 networks), and optionally `PresharedKey` and
+/// `PersistentKeepalive`. Other keys (`DNS`, `MTU`, `ListenPort`, ...) are refused, so nothing is silently ignored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WgConf {
+    pub private: [u8; 32],
+    pub address: ([u8; 4], u8),
+    pub peer_public: [u8; 32],
+    pub psk: [u8; 32],
+    pub endpoint: ([u8; 4], u16),
+    pub allowed: Vec<([u8; 4], u8)>,
+    pub keepalive_s: u16,
+}
+
+fn ipv4(s: &str) -> Option<[u8; 4]> {
+    let mut o = [0u8; 4];
+    let mut it = s.split('.');
+    for b in o.iter_mut() { let p = it.next()?; if p.is_empty() || p.len() > 3 { return None; } *b = p.parse().ok()?; }
+    it.next().is_none().then_some(o)
+}
+fn cidr(s: &str) -> Option<([u8; 4], u8)> {
+    let (a, l) = s.split_once('/')?;
+    let l: u8 = l.parse().ok()?;
+    (l <= 32).then_some((ipv4(a)?, l))
+}
+
+/// Parses a configuration; errors name the line, never a key's value.
+pub fn parse_conf(text: &str) -> Result<WgConf, alloc::string::String> {
+    use alloc::format;
+    let (mut private, mut address, mut public, mut psk, mut endpoint, mut allowed, mut keepalive) = (None, None, None, [0u8; 32], None, Vec::new(), 0u16);
+    let mut section = "";
+    let mut peers = 0;
+    for (i, raw) in text.lines().enumerate() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() { continue; }
+        let n = i + 1;
+        if line.starts_with('[') {
+            section = match line { "[Interface]" => "interface", "[Peer]" => { peers += 1; "peer" } _ => return Err(format!("line {}: unknown section {}", n, line)) };
+            if peers > 1 { return Err(format!("line {}: only one [Peer] is supported", n)); }
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { return Err(format!("line {}: expected Key = value", n)) };
+        let (k, v) = (k.trim(), v.trim());
+        let bad = |what: &str| format!("line {}: {} is not {}", n, k, what);
+        match (section, k) {
+            ("interface", "PrivateKey") => private = Some(key_from_base64(v).ok_or_else(|| bad("a base64 key"))?),
+            ("interface", "Address") => address = Some(cidr(v).ok_or_else(|| bad("an IPv4 address with a prefix length"))?),
+            ("peer", "PublicKey") => public = Some(key_from_base64(v).ok_or_else(|| bad("a base64 key"))?),
+            ("peer", "PresharedKey") => psk = key_from_base64(v).ok_or_else(|| bad("a base64 key"))?,
+            ("peer", "Endpoint") => {
+                let (h, p) = v.rsplit_once(':').ok_or_else(|| bad("address:port"))?;
+                endpoint = Some((ipv4(h).ok_or_else(|| bad("an IPv4 address and port"))?, p.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| bad("an IPv4 address and port"))?));
+            }
+            ("peer", "AllowedIPs") => for part in v.split(',') { allowed.push(cidr(part.trim()).ok_or_else(|| bad("a list of IPv4 networks"))?) },
+            ("peer", "PersistentKeepalive") => keepalive = if v == "off" { 0 } else { v.parse().ok().filter(|s| *s <= 3600).ok_or_else(|| bad("seconds (0 to 3600) or off"))? },
+            ("", _) => return Err(format!("line {}: {} outside a section", n, k)),
+            _ => return Err(format!("line {}: {} is not supported in this section", n, k)),
+        }
+    }
+    let missing = |what: &str| format!("missing {}", what);
+    Ok(WgConf {
+        private: private.ok_or_else(|| missing("[Interface] PrivateKey"))?,
+        address: address.ok_or_else(|| missing("[Interface] Address"))?,
+        peer_public: public.ok_or_else(|| missing("[Peer] PublicKey"))?,
+        psk,
+        endpoint: endpoint.ok_or_else(|| missing("[Peer] Endpoint"))?,
+        allowed: if allowed.is_empty() { return Err(missing("[Peer] AllowedIPs")) } else { allowed },
+        keepalive_s: keepalive,
+    })
+}
+
+/// Whether `ip` lies in the network `net`.
+pub fn in_net(ip: [u8; 4], net: ([u8; 4], u8)) -> bool {
+    let mask = if net.1 == 0 { 0 } else { u32::MAX << (32 - net.1) };
+    u32::from_be_bytes(ip) & mask == u32::from_be_bytes(net.0) & mask
+}

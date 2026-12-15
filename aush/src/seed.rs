@@ -80,6 +80,8 @@ pub fn ensure_layout<D: BlockDevice>(fs: &mut AuraFs<D>) -> Result<()> {
               "/Applications", "/opt", "/opt/aura"] {
         if fs.stat(&k, p).is_err() { fs.provision_dir(p, 0, Sphere::System)?; }
     }
+    // WireGuard configurations hold private keys: a private folder of the admin's, so nobody else reads them.
+    if fs.stat(&k, crate::VPN_DIR).is_err() { fs.provision_dir(crate::VPN_DIR, 0, Sphere::Private)?; }
     for app in crate::apps::BUILT_IN {
         let mut b = String::from("/System/Applications/"); b.push_str(app); b.push_str(".app");
         for d in [b.clone(), b.clone() + "/Contents"] { if fs.stat(&k, &d).is_err() { fs.provision_dir(&d, 0, Sphere::System)?; } }

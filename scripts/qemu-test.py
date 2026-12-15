@@ -12,7 +12,7 @@ os.makedirs("target/shots", exist_ok=True)
 SER, SOCK, DISK, NVME, USB = "target/serial.log", "target/mon.sock", "target/aurora-disk.img", "target/nvme-fat.img", "target/usb-stick.img"
 KEYS = {' ': 'spc', '/': 'slash', '-': 'minus', '.': 'dot', '~': 'shift-grave_accent', '_': 'shift-minus',
         '"': 'shift-apostrophe', '>': 'shift-dot', ':': 'shift-semicolon', ',': 'comma', '=': 'equal',
-        '[': 'bracket_left', ']': 'bracket_right', "'": 'apostrophe'}
+        '[': 'bracket_left', ']': 'bracket_right', "'": 'apostrophe', '+': 'shift-equal'}
 failures = []
 LOCAL_DNS = os.environ.get("LOCAL_DNS") == "1"
 LOCAL_DNS_NAME = "qemu-test.aurora.invalid"
@@ -3178,6 +3178,71 @@ if os.environ.get("ONLY") == "nic-vendors":
 if os.environ.get("ONLY") == "display":
     display_smoke()
     print("DISPLAY SMOKE " + ("FAILED: " + str(failures) if failures else "PASSED"))
+    sys.exit(1 if failures else 0)
+def vpn_smoke():
+    """WireGuard: netd's tunnel (wgproto) against boringtun on the host (tools/wgpeer), pings both ways inside it."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"vpn workflow did not reach {pat!r}")
+        return m
+    subprocess.run(["cargo", "build", "-q", "--release", "-p", "aurora-wgpeer"], check=True)
+    # Test keys only (all 0x11 bytes for the guest, all 0x22 for the peer): never use them anywhere else.
+    guest_private = "ERERERERERERERERERERERERERERERERERERERERERE="
+    peer_public = "D6poTtKIZ7l/Smot7l34zpdOdrcBjj8iocTPJnhXDyA="
+    peer_log = open("target/wgpeer.log", "w")
+    peer = subprocess.Popen(["target/release/aurora-wgpeer", "127.0.0.1:51820", "600"], stdout=peer_log, stderr=subprocess.STDOUT, text=True)
+    def peer_said(pat, t=30):
+        end = time.time() + t
+        while time.time() < end:
+            if re.search(pat, open("target/wgpeer.log").read()): return True
+            time.sleep(0.5)
+        return False
+    disk = "target/vpn-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    q = Qemu("vpn", DISK=disk)
+    try:
+        require(r"dhcp: lease 10\.0\.2\.15", 0, 240)
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("net vpn up", r"only the admin can start or stop the VPN")
+        q.run("look /Library/VPN", r"out: [^\n]*(access denied|permission)")  # the admin's private folder
+        q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
+        C = "/Library/VPN/wg0.conf"
+        q.run(f"put {C} [Interface]", r"wrote")
+        for l in [f"PrivateKey = {guest_private}", "Address = 10.9.0.2/24", "[Peer]", f"PublicKey = {peer_public}",
+                  "Endpoint = 10.0.2.2:51820", "AllowedIPs = 10.9.0.0/24"]:
+            q.run(f"add {C} {l}", r"wrote|\[arguments hidden\]")
+        n = q.mark(); q.run("net vpn up", r"out:   vpn: up, address 10\.9\.0\.2/24, peer 10\.0\.2\.2:51820, 1 allowed network")
+        require(r"vpn: handshake with 10\.0\.2\.2:51820 complete \(WireGuard, wgproto in netd\)", n, 30)
+        if not peer_said(r"wgpeer: handshake response sent"): failures.append("vpn: the host peer saw no handshake")
+        # Our ping through the tunnel, answered by the peer; the peer's ping, answered by netd's stack.
+        q.run("net vpn ping 10.9.0.1", r"out:   reply from 10\.9\.0\.1 through the tunnel in \d+ ms", 15)
+        if not peer_said(r"wgpeer: echo request from 10\.9\.0\.2 inside the tunnel, answered"): failures.append("vpn: the peer did not see our ping")
+        if not peer_said(r"wgpeer: echo reply from 10\.9\.0\.2 inside the tunnel", 30): failures.append("vpn: the guest did not answer the peer's ping")
+        n = q.mark(); q.run("net vpn", r"out:   vpn: up, [^\n]*session \d+ s old")
+        require(r"out:   vpn: [1-9]\d* packet\(s\) sent, [1-9]\d* received", n, 10)
+        q.run("net vpn ping 10.9.1.1", r"no reply through the tunnel", 15)   # outside AllowedIPs: never sent
+        q.run("net vpn down", r"out:   vpn: down")
+        q.run("net vpn", r"out:   vpn: down")
+        q.run("net vpn ping 10.9.0.1", r"the VPN is down")
+        # A broken configuration is refused, naming the line but not the key.
+        q.run(f"add {C} DNS = 1.1.1.1", r"wrote")
+        q.run("net vpn up", r"line 8: DNS is not supported in this section")
+        # The private key never reaches the log (the lines that carry it are traced as "[arguments hidden]").
+        if guest_private in log(): failures.append("vpn: the private key appears in the serial log")
+    finally:
+        q.quit()
+        peer.terminate()
+        peer_log.close()
+    print("".join(open("target/wgpeer.log").readlines()[:12]))
+
+if os.environ.get("ONLY") == "vpn":
+    vpn_smoke()
+    print_limits(); print("FAILURES:", failures) if failures else print("VPN SMOKE PASSED")
     sys.exit(1 if failures else 0)
 if os.environ.get("ONLY") == "firewall":
     firewall_smoke()

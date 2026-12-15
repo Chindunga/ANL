@@ -1084,6 +1084,45 @@ programs with "is done by the Aura Shell program; programs use CALL_LIST and CAL
 limited by the caller's reply buffer (the shell's holds 64 KiB, about a thousand entries); records cut off at the
 end are dropped whole.
 
+## WireGuard VPN
+
+`netd` runs one WireGuard tunnel, as the initiator (`wgproto` crate: Noise_IKpsk2 with X25519, ChaCha20-Poly1305
+and BLAKE2s; host tests run it against boringtun). The tunnel has its own smoltcp interface (IP medium, MTU 1420)
+inside `netd`, and its datagrams go over a UDP socket on the network interface, so the firewall sees them as
+ordinary UDP. The configuration is a wg-quick style file, `/Library/VPN/wg0.conf`, in a private folder of the
+admin's (other users get "access denied by sphere"):
+
+```
+[Interface]
+PrivateKey = <base64>
+Address = 10.9.0.2/24
+[Peer]
+PublicKey = <base64>
+Endpoint = 203.0.113.5:51820
+AllowedIPs = 10.9.0.0/24
+PresharedKey = <base64>      # optional
+PersistentKeepalive = 25     # optional
+```
+
+Keys the file does not support (`DNS`, `MTU`, `ListenPort`, a second `[Peer]`) are refused, so nothing is silently
+ignored. Errors name the line and the key, never a value. A shell line that carries `PrivateKey` or `PresharedKey`
+is traced as `[arguments hidden]`, like a PIN.
+
+| Command | Effect |
+|---|---|
+| `net vpn` or `net vpn status` | Address, peer, session age, packets sent, received and refused, handshakes |
+| `net vpn up` | (admin) reads the file, brings the tunnel up and starts the handshake |
+| `net vpn down` | (admin) ends the tunnel |
+| `net vpn ping <address>` | An ICMP echo through the tunnel |
+
+Packets leave the tunnel only to `AllowedIPs` and enter it only from there. Datagrams that come from anywhere but
+the endpoint are refused. Sessions are rekeyed after 2 minutes and expire after 3. A handshake is retried every
+5 s for 90 s. The QEMU `vpn` test runs `tools/wgpeer` (boringtun) on the host as the peer: the handshake, a ping
+each way inside the tunnel, a ping outside `AllowedIPs` that is never sent, refusal for a user who is not the
+admin, and a bad configuration. Not yet: answering handshakes (a listening server), roaming, cookie replies
+under load, IPv6, routing other programs' traffic (there is no socket API for outbound traffic yet), proxies and
+network namespaces.
+
 ## Firewall and DNS cache
 
 Frames from the network card pass an IPv4 filter before they reach the stack, and frames `netd` sends pass it

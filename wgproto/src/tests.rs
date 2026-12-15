@@ -189,3 +189,25 @@ fn keys_in_base64_like_wg() {
     assert_eq!(key_from_base64("short="), None);
     assert_eq!(key_from_base64("dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LC!="), None);
 }
+
+#[test]
+fn wg_quick_configuration() {
+    let priv_b64 = key_to_base64(&[0x11; 32]);
+    let pub_b64 = key_to_base64(&public_key(&[0x22; 32]));
+    let text = std::format!("# tunnel to the lab\n[Interface]\nPrivateKey = {priv_b64}\nAddress = 10.9.0.2/24\n\n[Peer]\nPublicKey = {pub_b64}\nEndpoint = 10.0.2.2:51820\nAllowedIPs = 10.9.0.0/24, 192.168.50.0/24\nPersistentKeepalive = 25\n");
+    let c = parse_conf(&text).unwrap();
+    assert_eq!(c.private, [0x11; 32]);
+    assert_eq!(c.address, ([10, 9, 0, 2], 24));
+    assert_eq!(c.endpoint, ([10, 0, 2, 2], 51820));
+    assert_eq!(c.allowed, vec![([10, 9, 0, 0], 24), ([192, 168, 50, 0], 24)]);
+    assert_eq!((c.keepalive_s, c.psk), (25, [0; 32]));
+    assert!(in_net([10, 9, 0, 1], c.allowed[0]) && !in_net([10, 9, 1, 1], c.allowed[0]) && in_net([1, 2, 3, 4], ([0; 4], 0)));
+    // Errors name the line and the key, never the value.
+    let e = parse_conf(&text.replace("Address = 10.9.0.2/24", "Address = 10.9.0.2")).unwrap_err();
+    assert_eq!(e, "line 4: Address is not an IPv4 address with a prefix length");
+    let e = parse_conf(&text.replace(&priv_b64, "c2VjcmV0")).unwrap_err();
+    assert!(e.starts_with("line 3: PrivateKey") && !e.contains("c2VjcmV0"), "{e}");
+    assert_eq!(parse_conf(&std::format!("{text}DNS = 1.1.1.1\n")).unwrap_err(), "line 11: DNS is not supported in this section");
+    assert_eq!(parse_conf(&std::format!("{text}[Peer]\n")).unwrap_err(), "line 11: only one [Peer] is supported");
+    assert_eq!(parse_conf("[Interface]\n").unwrap_err(), "missing [Interface] PrivateKey");
+}

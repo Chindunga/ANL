@@ -90,6 +90,9 @@ fn first_boot_authenticates_once_and_persists_only_the_admin() {
     assert_eq!(trace_line("become admin 0000"), "become [arguments hidden]");
     assert_eq!(trace_line("su admin 0000"), "su [arguments hidden]");
     assert_eq!(trace_line("ls /home"), "ls /home");
+    assert_eq!(trace_line("add /Library/VPN/wg0.conf PrivateKey = ESESESES="), "add [arguments hidden]");
+    assert_eq!(trace_line("add /Library/VPN/wg0.conf PresharedKey = d3d3="), "add [arguments hidden]");
+    assert_eq!(trace_line("add /Library/VPN/wg0.conf PublicKey = d3d3="), "add /Library/VPN/wg0.conf PublicKey = d3d3=");
 }
 
 #[test]

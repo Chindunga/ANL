@@ -481,6 +481,11 @@ impl Net {
     }
 
     /// One ICMP echo; returns the round-trip time in ms.
+/// One request about the WireGuard tunnel (`ipc::VPN_*`): netd's first value and its text.
+    pub fn vpn(&mut self, op: u64, addr: [u8; 4], payload: &[u8]) -> Result<(u64, String), String> {
+        self.ask(ipc::OP_VPN, [op, ipc::addr_arg(addr), 3000], payload, 3000).map(|(v, d)| (v[0], String::from_utf8_lossy(&d).chars().filter(|c| *c == '\n' || !c.is_control()).collect()))
+    }
+
     pub fn ping(&mut self, dst: [u8; 4], seq: u16) -> Option<u64> {
         self.ask(ipc::OP_PING, [ipc::addr_arg(dst), seq as u64, 1000], &[], 1000).ok().map(|(v, _)| v[0])
     }
