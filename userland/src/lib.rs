@@ -241,6 +241,42 @@ pub fn futex_wait(word: &core::sync::atomic::AtomicU32, expected: u32, ms: u64) 
 pub fn futex_wake(word: &core::sync::atomic::AtomicU32, n: u32) -> u64 {
     syscall4(sysabi::SYS_FUTEX, word as *const _ as u64, sysabi::FUTEX_WAKE, n as u64, 0)
 }
+/// A lock with priority inheritance (ABI 1.13): while a thread waits for it, the owner runs at least at the
+/// waiter's class, so a low-class owner is not kept off the CPU by middle-class work. Uncontended locking and
+/// unlocking stay in user mode.
+pub struct PiMutex { word: core::sync::atomic::AtomicU32 }
+impl PiMutex {
+    pub const fn new() -> Self { PiMutex { word: core::sync::atomic::AtomicU32::new(0) } }
+    fn me() -> u32 { pid() as u32 & sysabi::FUTEX_TID_MASK }
+    /// Takes the lock, waiting as long as it takes.
+    pub fn lock(&self) { while self.lock_for(sysabi::WAIT_FOREVER).is_err() {} }
+    /// Takes the lock if it is free now.
+    pub fn try_lock(&self) -> bool { self.lock_for(0).is_ok() }
+    /// Takes the lock, waiting up to `ms` milliseconds; `Again` when it stayed taken, `Intr` on a signal.
+    pub fn lock_for(&self, ms: u64) -> Result<(), Errno> {
+        use core::sync::atomic::Ordering::SeqCst;
+        let me = Self::me();
+        if self.word.compare_exchange(0, me, SeqCst, SeqCst).is_ok() { return Ok(()); }
+        loop {
+            match checked(syscall4(sysabi::SYS_FUTEX, &self.word as *const _ as u64, sysabi::FUTEX_LOCK_PI, 0, ms)) {
+                Ok(0) => return Ok(()),
+                Ok(_) => continue, // the owner ended without unlocking: try again
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    /// Releases the lock (only its owner may); a waiter of the highest class gets it next.
+    pub fn unlock(&self) -> Result<(), Errno> {
+        use core::sync::atomic::Ordering::SeqCst;
+        let me = Self::me();
+        if self.word.compare_exchange(me, 0, SeqCst, SeqCst).is_ok() { return Ok(()); }
+        checked(syscall4(sysabi::SYS_FUTEX, &self.word as *const _ as u64, sysabi::FUTEX_UNLOCK_PI, 0, 0)).map(|_| ())
+    }
+    /// The owner's thread id (0 when free).
+    pub fn owner(&self) -> u32 { self.word.load(core::sync::atomic::Ordering::SeqCst) & sysabi::FUTEX_TID_MASK }
+}
+/// The caller's scheduling class including what it inherits through `PiMutex` waiters.
+pub fn class() -> u64 { syscall(sysabi::SYS_GETID, sysabi::ID_CLASS, 0) }
 /// Sets the scheduling class (0 low, 1 normal, 2 high: admin only) of `pid` (0 = self); returns the old class.
 pub fn set_priority(pid: u32, class: u64) -> Result<u64, Errno> { checked(syscall(sysabi::SYS_SETPRIO, pid as u64, class)) }
 /// Sets a nice value (-20..=19); returns the old one. Lowering it needs the admin.

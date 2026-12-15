@@ -45,7 +45,7 @@ The terminal handles text commands. Graphical actions (open, shut, theme, away) 
 | spawn | 0x79 | start a signed built-in program by name (not aush), same uid, at most 8 children |
 | wait | 0x7a | collect a child exit status, pid 0 for any, flag 1 is WNOHANG |
 | thread | 0x7b | new thread in the same address space, 16-aligned stack top, at most 8 |
-| futex | 0x7c | wait and wake keyed by address space and address |
+| futex | 0x7c | wait and wake keyed by address space and address; `FUTEX_LOCK_PI` (2) and `FUTEX_UNLOCK_PI` (3) for priority-inheritance locks (ABI 1.13) |
 | setprio | 0x7d | class 0 low, 1 normal, 2 high (admin only) |
 | affinity | 0x7e | CPU number or 255 for any, CPU 0 reserved for admin |
 | rlimit_cpu | 0x7f | CPU seconds, can only be lowered, exit code -24 |
@@ -136,6 +136,15 @@ Measured in QEMU (2 CPUs, both spinners pinned to CPU 1 for 1.5 s): nice 5 again
 ### Timers and wake-ups
 
 The scheduler keeps the earliest timeout of any sleeping or waiting task (`sleep`, `msg_recv`, `futex`) and scans the task table for expired timeouts only once that time has passed; a task registers its timeout when it blocks. Child waits are checked only while some task waits for a child. When a task becomes ready outside a scheduler pass (a message, a futex wake, a signal, a finished child, a completed spawn or memory request, a new thread), idle application processors that could run it get a reschedule interrupt (vector 0xFC) and switch to it at once instead of at their next 10 ms tick. CPU 0 is never sent one; it runs the kernel task and its own timer.
+
+Priority-inheritance locks (ABI 1.13): the futex word holds the owner's thread id, and `FUTEX_WAITERS` while
+threads wait. Threads take and release it with compare-and-swap in user mode and enter the kernel only when it is
+contended. A thread blocked in `FUTEX_LOCK_PI` raises its owner to at least its own class (through chains of up to
+8 owners; the real-time class only reaches an owner in the same process, which already holds it), and
+`FUTEX_UNLOCK_PI` hands the word straight to the waiter of the highest class, so no third thread can take it in
+between. Boosts are recomputed at each lock, unlock and timer pass, so a waiter that times out or is interrupted
+stops counting. If the owner ends holding the lock, its waiters return 1 and take it on the next try. `getid`
+`ID_CLASS` (14) reports the class in effect; the userland library has `PiMutex`; `pitest` is the test.
 
 `mem_stat` selectors 17 to 19 count scheduler passes, timer scans and reschedule interrupts. In QEMU, ten spawns of `hello` and a half-second sleep took 702 scheduler passes, 167 timer scans and 176 reschedule interrupts.
 

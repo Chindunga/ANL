@@ -111,6 +111,8 @@ struct Task {
     /// Parent pid (0 none, MAX collected), thread group leader pid, shared address space (threads), scheduling class, ticks waited, CPU limit in ticks (0 none), FS base, kind of setup request, anonymous region offset.
     /// Nice value (-20..=19) and weighted run time, which orders tasks of one class.
     nice: i8, vrun: u64,
+    /// Class inherited from threads waiting on priority-inheritance locks this task owns (0 none).
+    boost: u8,
     /// Started from an app package (its declared permissions apply).
     app: bool,
     parent: u32, group: u32, share: usize, prio: u8, wait: u32, cpu_limit: u64, tls: u64, svc: u8, hbase: u64,
@@ -257,7 +259,7 @@ fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
     Task { pid, uid, name: fixed(name), user: fixed(user), ruid: uid, suid: uid, ruser: fixed(user), suser: fixed(user), state: State::Ready, rsp: 0, cr3: paging::kernel_root(), kstack_top: 0,
         kstack: None, space: None, out: [0; OUT], head: 0, tail: 0, ticks: 0, started: TICKS.load(Ordering::Relaxed), code: 0,
         fault: (0, 0, 0), fault_ctx: (0, 0), image: (0, 0, 0), on: NONE, pin: NONE, last: NONE, idle: false, req: (0, 0, 0, 0), taken: false, died: 0, declared: 0,
-        nice: 0, vrun: 0, app: false,
+        nice: 0, vrun: 0, boost: 0, app: false,
         parent: 0, group: pid, share: 0, prio: 1, wait: 0, cpu_limit: 0, tls: 0, svc: 0, hbase: 0, req2: (0, 0), nowait: 0, guard: false, pagein: 0, pwait: (0, 0, 0),
         heap: 0, mbox: [[0; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [0; sysabi::MSG_DEPTH], mhead: 0, mcount: 0,
         notify_exit: false, exit_told: false, nudged: false, service: false, woke_tsc: 0, interactive: false,
@@ -446,7 +448,7 @@ fn tick(cpu: usize, rsp: u64) -> u64 {
         Some(t) => {
             t.ticks += 1;
             t.vrun = t.vrun.saturating_add(vrun_step(t.nice));
-            let rt = t.prio as u64 == sysabi::PRIO_REALTIME;
+            let rt = class(t) as u64 == sysabi::PRIO_REALTIME;
             if t.cpu_limit != 0 && t.ticks >= t.cpu_limit && t.state != State::Dead && !t.idle && t.pid != 0 {
                 t.state = State::Dead; t.code = sysabi::EXIT_CPU_LIMIT; t.died = TICKS.load(Ordering::Relaxed);
             }
@@ -517,6 +519,7 @@ fn switch(s: &mut Sched, cpu: usize, rsp: u64) -> u64 {
             if let State::Sleeping(u) | State::MsgWait(u) | State::Futex(u) | State::ChanWait(u) = t.state { next = next.min(u); }
         }
         s.next_wake = next;
+        if PI_ACTIVE.load(Ordering::Relaxed) { pi_boost(s); }
     }
     if s.child_wait { wake_waiters(s); }
     let user_cpus = smp::online() > 1;
@@ -568,13 +571,45 @@ fn vrun_step(nice: i8) -> u64 { (1024u64 * 1024) / NICE_WEIGHT[(nice as i32 + 20
 
 /// Scheduling score: real-time tasks above all others while they have share left; throttled real-time tasks
 /// only run when nothing else wants the CPU.
+/// A task's scheduling class with what it inherits through priority-inheritance locks.
+fn class(t: &Task) -> u8 { t.prio.max(t.boost) }
 fn score(t: &Task, rt_ok: bool) -> i64 {
-    if t.prio as u64 == sysabi::PRIO_REALTIME { return if rt_ok { (1 << 40) + t.wait as i64 } else { -1 }; }
+    if class(t) as u64 == sysabi::PRIO_REALTIME { return if rt_ok { (1 << 40) + t.wait as i64 } else { -1 }; }
     // An interactive server (the desktop) is half a class up: a busy server of its class does not take turns with
     // it. It blocks again within milliseconds, so the other does not starve.
-    t.prio as i64 * 16 + (t.wait / 8) as i64 + if t.interactive { 8 } else { 0 }
+    class(t) as i64 * 16 + (t.wait / 8) as i64 + if t.interactive { 8 } else { 0 }
 }
 
+/// Set while a thread waits on a priority-inheritance lock; the timer pass then keeps the owners' boosts current.
+static PI_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Recomputes inherited classes: each owner of a priority-inheritance lock runs at least at the class of its
+/// waiters, through chains of up to 8 owners. A waiter that timed out or was interrupted no longer counts.
+fn pi_boost(s: &mut Sched) {
+    for t in s.tasks.iter_mut().flatten() { t.boost = 0; }
+    let mut any = false;
+    for _ in 0..8 {
+        let mut changed = false;
+        let edges: Vec<(u32, u64, u8)> = s.tasks.iter().flatten()
+            .filter(|t| matches!(t.state, State::Futex(_)) && t.req.1 == 1).map(|t| (t.req.2 as u32, t.cr3, class(t))).collect();
+        any |= !edges.is_empty();
+        for (owner, cr3, c) in edges {
+            if let Some(o) = s.tasks.iter_mut().flatten().find(|t| t.pid == owner && t.cr3 == cr3) {
+                if class(o) < c { o.boost = c; changed = true; }
+            }
+        }
+        if !changed { break; }
+    }
+    if !any { PI_ACTIVE.store(false, Ordering::Relaxed); }
+}
+/// Wakes the threads waiting on a priority-inheritance lock owned by `pid`, which has ended: they try again.
+fn pi_owner_gone(s: &mut Sched, pid: u32) {
+    for t in s.tasks.iter_mut().flatten() {
+        if matches!(t.state, State::Futex(_)) && t.req.1 == 1 && t.req.2 == pid as u64 && t.on == NONE {
+            unsafe { (*(t.rsp as *mut Frame)).rax = 1; }
+            t.state = State::Ready; t.cuntil = 0; woke();
+        }
+    }
+}
 /// Sends a reschedule interrupt to each other application processor that sits idle while a ready task could run
 /// there. `cpu` is about to run `next`.
 fn kick_idle(s: &Sched, cpu: usize, next: usize) {
@@ -587,11 +622,11 @@ fn kick_idle(s: &Sched, cpu: usize, next: usize) {
             continue;
         }
         // A busy CPU is interrupted when a ready server is a whole class above the task it runs.
-        let Some((running, run_prio, run_ia)) = s.tasks[s.cur[c]].as_ref().map(|t| (score(t, s.rt_credit[c] > 0), t.prio, t.interactive)) else { continue };
+        let Some((running, run_prio, run_ia)) = s.tasks[s.cur[c]].as_ref().map(|t| (score(t, s.rt_credit[c] > 0), class(t), t.interactive)) else { continue };
         let ready = || s.tasks.iter().enumerate().filter(|(i, _)| *i != next).filter_map(|(_, t)| t.as_ref()).filter(|t| t.service && eligible(t, c, user_cpus));
         let best = ready().map(|t| score(t, s.rt_credit[c] > 0)).max();
         // The desktop does not wait behind a busy server of its own class (a decoder, say), only behind real time.
-        let urgent = !run_ia && run_prio as u64 != sysabi::PRIO_REALTIME && ready().any(|t| t.interactive && t.prio >= run_prio);
+        let urgent = !run_ia && run_prio as u64 != sysabi::PRIO_REALTIME && ready().any(|t| t.interactive && class(t) >= run_prio);
         if urgent || best.is_some_and(|b| b >= running + 16) { PREEMPTS.fetch_add(1, Ordering::Relaxed); PREEMPT_ASK[c].store(true, Ordering::Release); smp::resched(c); }
     }
 }
@@ -1021,6 +1056,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                 }
                 sysabi::ID_TICKS => t.ticks,
                 sysabi::ID_NICE => (t.nice as i64 + 20) as u64,
+                sysabi::ID_CLASS => class(t) as u64,
                 sysabi::ID_ALLOW => t.allow as u64 | (t.strict as u64) << 63,
                 sysabi::ID_VEIL => t.veil.as_ref().map_or(0, |v| v.entries.len() as u64 | 1 << 62 | (v.locked as u64) << 63),
                 sysabi::ID_TIME_PAGE => t.sp().map_or(0, |sp| sp.time_page),
@@ -1468,13 +1504,66 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                     let mut woken = 0u64;
                     for t in s.tasks.iter_mut().flatten() {
                         if left == 0 { break; }
-                        if matches!(t.state, State::Futex(_)) && t.cr3 == cr3 && t.req.0 == addr && t.on == NONE {
+                        if matches!(t.state, State::Futex(_)) && t.cr3 == cr3 && t.req.0 == addr && t.req.1 == 0 && t.on == NONE {
                             unsafe { (*(t.rsp as *mut Frame)).rax = 0; }
                             t.state = State::Ready; woke();
                             left -= 1; woken += 1;
                         }
                     }
                     f.rax = woken;
+                    rsp
+                }
+                sysabi::FUTEX_LOCK_PI => {
+                    if addr & 3 != 0 { f.rax = Errno::Inval.ret(); return rsp; }
+                    let Some(a) = s.tasks[cur].as_ref().unwrap().sp().and_then(|sp| sp.translate(addr)) else { f.rax = Errno::Fault.ret(); return rsp; };
+                    let w = unsafe { &*(a as *const AtomicU32) };
+                    let me = pid as u32 & sysabi::FUTEX_TID_MASK;
+                    let owner = loop {
+                        let v = w.load(Ordering::SeqCst);
+                        let o = v & sysabi::FUTEX_TID_MASK;
+                        if o == me { f.rax = Errno::Inval.ret(); return rsp; }
+                        // Free, or its owner has ended: take it.
+                        let live = o != 0 && s.tasks.iter().flatten().any(|t| t.pid == o && t.cr3 == cr3 && t.state != State::Dead);
+                        if !live {
+                            if w.compare_exchange(v, me | (v & sysabi::FUTEX_WAITERS), Ordering::SeqCst, Ordering::SeqCst).is_ok() { f.rax = 0; return rsp; }
+                            continue;
+                        }
+                        if v & sysabi::FUTEX_WAITERS != 0 || w.compare_exchange(v, v | sysabi::FUTEX_WAITERS, Ordering::SeqCst, Ordering::SeqCst).is_ok() { break o; }
+                    };
+                    if to == 0 { f.rax = Errno::Again.ret(); return rsp; }
+                    let until = if to == sysabi::WAIT_FOREVER { u64::MAX } else { TICKS.load(Ordering::Relaxed).saturating_add(to.div_ceil(10).max(1)) };
+                    let t = s.tasks[cur].as_mut().unwrap();
+                    t.req = (addr, 1, owner as u64, 0);
+                    t.state = State::Futex(until);
+                    f.rax = Errno::Again.ret();
+                    PI_ACTIVE.store(true, Ordering::Relaxed);
+                    pi_boost(&mut s);
+                    switch(&mut s, cpu, rsp)
+                }
+                sysabi::FUTEX_UNLOCK_PI => {
+                    if addr & 3 != 0 { f.rax = Errno::Inval.ret(); return rsp; }
+                    let Some(a) = s.tasks[cur].as_ref().unwrap().sp().and_then(|sp| sp.translate(addr)) else { f.rax = Errno::Fault.ret(); return rsp; };
+                    let w = unsafe { &*(a as *const AtomicU32) };
+                    let me = pid as u32 & sysabi::FUTEX_TID_MASK;
+                    if w.load(Ordering::SeqCst) & sysabi::FUTEX_TID_MASK != me { f.rax = Errno::Perm.ret(); return rsp; }
+                    // The waiter of the highest class (then the longest waiting) gets the lock directly.
+                    let waiting = |t: &Task| matches!(t.state, State::Futex(_)) && t.cr3 == cr3 && t.req.0 == addr && t.req.1 == 1 && t.on == NONE;
+                    let count = s.tasks.iter().flatten().filter(|t| waiting(t)).count();
+                    let next = s.tasks.iter().enumerate().filter_map(|(i, t)| t.as_ref().filter(|t| waiting(t)).map(|t| (i, class(t), t.wait)))
+                        .max_by_key(|&(_, c, w)| (c, w)).map(|(i, _, _)| i);
+                    match next {
+                        None => w.store(0, Ordering::SeqCst),
+                        Some(i) => {
+                            let np = s.tasks[i].as_ref().unwrap().pid;
+                            w.store(np & sysabi::FUTEX_TID_MASK | if count > 1 { sysabi::FUTEX_WAITERS } else { 0 }, Ordering::SeqCst);
+                            for t in s.tasks.iter_mut().flatten() { if waiting(t) { t.req.2 = np as u64; } }
+                            let t = s.tasks[i].as_mut().unwrap();
+                            unsafe { (*(t.rsp as *mut Frame)).rax = 0; }
+                            t.state = State::Ready; t.cuntil = 0; woke();
+                        }
+                    }
+                    pi_boost(&mut s);
+                    f.rax = 0;
                     rsp
                 }
                 _ => { f.rax = Errno::Inval.ret(); rsp }
@@ -2997,6 +3086,8 @@ pub fn collect() -> Vec<(u32, u32, String)> {
             if t.state == State::Dead && t.on == NONE && now >= t.died + 2 && !held && !owns { dead.push(s.tasks[i].take().unwrap()); }
         }
         for d in &dead { for u in s.tasks.iter_mut().flatten() { if u.parent == d.pid { u.parent = 0; } } }
+        // Threads waiting on a priority-inheritance lock an ended thread owned try again and take it.
+        for d in &dead { pi_owner_gone(&mut s, d.pid); }
         for g in ended { for c in crate::chan::close_all(g) { wake_chan(&mut s, c); } }
     });
     for t in dead {

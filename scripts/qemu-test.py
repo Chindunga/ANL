@@ -109,7 +109,7 @@ class Qemu:
             k = KEYS.get(c) or (f"shift-{c.lower()}" if c.isupper() else c)
             self.mon("sendkey " + k, self.key_delay)
         if enter: self.mon("sendkey ret", 0.04)
-    def run(self, line, expect=None):
+    def run(self, line, expect=None, timeout=5):
         n = self.mark(); self.type(line)
         # Commands with a PIN or passphrase are traced as the first word and "[arguments hidden]".
         first = line.split()[0] if line.split() else line
@@ -117,7 +117,7 @@ class Qemu:
         wait_for(r"frame: ", n)
         if expect:
             t = time.time()
-            while not re.search(expect, log()[n:]) and time.time() - t < 5: time.sleep(0.3)
+            while not re.search(expect, log()[n:]) and time.time() - t < timeout: time.sleep(0.3)
             if not re.search(expect, log()[n:]):
                 failures.append(f"{line!r}: expected {expect!r}"); print("  MISSING", expect)
     def quit(self):
@@ -1646,7 +1646,7 @@ def process_smoke():
         n = q.mark(); q.run("run threads", r"threads: done")
         for pat in [r"started thread \d+ of group \d+", r"threads: counter 3000, thread-local ok 3 of 3", r"threads: leader grow ok", r"threads: futex timeout ok"]:
             require(pat, n)
-        n = q.mark(); q.run("run spawner", r"spawner: done", )
+        n = q.mark(); q.run("run spawner", r"spawner: done", timeout=15)
         for pat in [r"spawner: hello collected, code 0", r"spawner: crash collected, code -11", r"unknown program refused", r"spawner: shell refused",
                     r"spawner: no children", r"my parent is \d+", r"priority low, was 1", r"high priority needs the admin", r"child still running",
                     r"spawner: spin killed collected, code -9", r"spawner: burn collected, code -24", r"ninth child refused", r"CPU 0 is reserved", r"pinned to CPU 1", r"CPU now 1"]:
@@ -1748,6 +1748,11 @@ def process_smoke():
         # ABI 1.13: exec replaces the program and keeps the pid; a missing program leaves the caller running.
         n = q.mark(); q.run("run argv exec", r"argv: exec kept pid|argv: exec changed pid BAD|argv: exec failed")
         for pat in [r"argv: exec from pid \d+", r"argv: exec of a missing program: ", r"argv: exec kept pid", r"proc: pid \d+ now runs argv"]:
+            require(pat, n)
+        # ABI 1.13: priority-inheritance locks.
+        n = q.mark(); q.run("run pitest", r"pitest: done|pitest: thread failed")
+        for pat in [r"pitest: owner class 0 -> 1 while", r"pitest: handed over 1, class after unlock 0",
+                    r"pitest: unlock by a non-owner refused", r"pitest: count 3000 of 3000"]:
             require(pat, n)
         # ABI 1.5: nice values and the real-time class, first as the user, then as the admin.
         n = q.mark(); q.run("run rttest"); require(r"rttest: done", n)

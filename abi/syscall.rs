@@ -480,6 +480,16 @@ pub const WNOTIFY: u64 = 2;
 /// `futex` operations.
 pub const FUTEX_WAIT: u64 = 0;
 pub const FUTEX_WAKE: u64 = 1;
+/// Priority-inheritance locks (ABI 1.13). The word holds the owner's thread id (0 when free) and
+/// `FUTEX_WAITERS` while others wait. Take it in user mode with compare-and-swap 0 -> tid and call
+/// `FUTEX_LOCK_PI` only when that fails; while blocked, the owner runs at least at the waiter's class.
+/// Returns 0 once the caller owns the word, 1 when the owner ended without unlocking (try again), `Again`
+/// when the timeout (0 = try once) passed. Release with compare-and-swap tid -> 0 and call
+/// `FUTEX_UNLOCK_PI` when that fails; the kernel hands the word to the waiter of the highest class.
+pub const FUTEX_LOCK_PI: u64 = 2;
+pub const FUTEX_UNLOCK_PI: u64 = 3;
+pub const FUTEX_WAITERS: u32 = 0x8000_0000;
+pub const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
 /// Limits: children and extra threads per process, and priority classes.
 pub const MAX_CHILDREN: usize = 8;
 /// Children the service manager (pid 1) may have at once: one per supervised service.
@@ -788,6 +798,8 @@ pub const ID_SID: u64 = 6;
 /// CPU ticks (10 ms) the caller has run, and its nice value plus 20 (ABI 1.5).
 pub const ID_TICKS: u64 = 7;
 pub const ID_NICE: u64 = 8;
+/// The caller's scheduling class with what it inherits from waiters on its priority-inheritance locks (ABI 1.13).
+pub const ID_CLASS: u64 = 14;
 /// Selectors for `SYS_CLOCK`.
 pub const CLOCK_MONOTONIC_MS: u64 = 0;
 pub const CLOCK_UNIX_S: u64 = 1;
@@ -862,7 +874,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_ARGS, name: "args", args: "buf, len", class: Class::Process, who: Who::Any, about: "copy the caller's argument and environment block (NUL-separated arguments, an empty entry, then NAME=value entries) into buf; returns its whole length (ABI 1.13)" },
     Sys { nr: SYS_WAIT, name: "wait", args: "pid, status, flags", class: Class::Process, who: Who::Any, about: "collect a finished child (pid 0 = any); 64-bit exit code written to status; WNOHANG avoids blocking; WNOTIFY asks for an `exit <pid>` message from pid 0 whenever a child ends (ABI 1.5)" },
     Sys { nr: SYS_THREAD, name: "thread", args: "entry, stack_top, arg", class: Class::Process, who: Who::Any, about: "start a thread in the caller's address space (at most 8); returns its id" },
-    Sys { nr: SYS_FUTEX, name: "futex", args: "addr, op, value, timeout_ms", class: Class::Process, who: Who::Any, about: "0 wait while *addr == value, 1 wake up to value waiters; threads of one process only" },
+    Sys { nr: SYS_FUTEX, name: "futex", args: "addr, op, value, timeout_ms", class: Class::Process, who: Who::Any, about: "0 wait while *addr == value, 1 wake up to value waiters, 2 lock and 3 unlock a priority-inheritance lock (ABI 1.13); threads of one process only" },
     Sys { nr: SYS_SETPRIO, name: "setprio", args: "pid, class", class: Class::Process, who: Who::Any, about: "0 low, 1 normal, 2 high (admin only), 3 real-time (admin only, 95% of each CPU at most); returns the previous class" },
     Sys { nr: SYS_AFFINITY, name: "affinity", args: "pid, cpu", class: Class::Process, who: Who::Any, about: "pin a process to one CPU, or 255 for any; CPU 0 is admin only" },
     Sys { nr: SYS_RLIMIT_CPU, name: "rlimit_cpu", args: "seconds", class: Class::Process, who: Who::Any, about: "stop the caller after that much more CPU time; a limit can only be lowered" },
