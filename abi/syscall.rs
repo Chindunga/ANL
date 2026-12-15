@@ -485,8 +485,8 @@ pub const MMAP_MAX_REGIONS: usize = 24;
 pub const SHM_MAX_PAGES: u64 = 64;
 pub const SHM_MAX_OBJECTS: usize = 16;
 pub const SHM_NAME_MAX: u64 = 23;
-/// Largest file `mmap` will map, in pages.
-pub const MAP_FILE_MAX_PAGES: u64 = 64;
+/// Largest file `mmap` will map, in pages (4 MiB; 64 before ABI 1.13).
+pub const MAP_FILE_MAX_PAGES: u64 = 1024;
 /// System-wide budget of user memory pages (48 MiB); past it the kernel ends the biggest ordinary-user process.
 pub const USER_BUDGET_PAGES: u64 = 12288;
 /// Exit code of a process ended by the out-of-memory policy.

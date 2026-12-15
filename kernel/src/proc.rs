@@ -2467,7 +2467,10 @@ fn serve_memory_of(only: Option<u32>, spawner: &mut dyn FnMut(&str, Option<&[u8]
                         } else {
                             match t.sp_mut().map(|sp| (sp.mmap_region(pages, true, paging::Kind::Anon, false, true, Vec::new(), 0), sp)) {
                                 Some((Ok(va), sp)) => {
-                                    for (k, byte) in b[..n].iter().enumerate() { if let Some(a) = sp.translate_w(va + k as u64) { unsafe { *(a as *mut u8) = *byte; } } }
+                                    // Page by page: the mapping's frames are not contiguous.
+                                    for (k, chunk) in b[..n].chunks(4096).enumerate() {
+                                        if let Some(a) = sp.translate_w(va + k as u64 * 4096) { unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), a as *mut u8, chunk.len()); } }
+                                    }
                                     if prot & 2 == 0 { let _ = sp.mprotect(va, pages * 4096, false); }
                                     if j.req.2 & sysabi::MAP_WRITEBACK != 0 && sp.files.try_reserve(1).is_ok() { sp.files.push((va, n as u64, j.name.clone())); }
                                     va

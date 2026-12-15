@@ -12,6 +12,20 @@ fn call_text(id: u8, args: &[&str], out: &mut [u8; 1024]) -> usize {
     for a in args { req[n] = 0; n += 1; for &b in a.as_bytes() { if n < 299 { req[n] = b; n += 1; } } }
     call(&req[..n], out).min(out.len())
 }
+/// Writes (`PUT`) or appends (`ADD`) `len` bytes of `fill` to `path`, in one call of up to 8 KiB.
+fn call_fill(id: u8, path: &str, fill: u8, len: usize) -> bool {
+    let mut req = [0u8; 8192];
+    let mut n = 0;
+    req[n] = id; n += 1;
+    req[n] = 0; n += 1;
+    for &b in path.as_bytes() { req[n] = b; n += 1; }
+    req[n] = 0; n += 1;
+    let len = len.min(req.len() - n);
+    for b in &mut req[n..n + len] { *b = fill; }
+    n += len;
+    let mut out = [0u8; 256];
+    call(&req[..n], &mut out) > 0
+}
 fn ok(what: &str, good: bool) { Line::new().s("filemap: ").s(what).s(if good { " ok" } else { " BAD" }).say(); }
 fn main() -> i32 {
     // Started by another filemap to check a shared mapping (the parent sends "share" right after spawning it).
@@ -142,6 +156,31 @@ fn main() -> i32 {
     let mut miss = [0u8; 230];
     let mut q = 0;
     for part in [dir, "/missing.txt"] { for &b in part.as_bytes() { miss[q] = b; q += 1; } }
+    // ABI 1.13: files up to 1024 pages (4 MiB) map; this one is 300 KiB, past the old limit of 64 pages.
+    let mut big = [0u8; 230];
+    let mut q = 0;
+    for part in [dir, "/big.dat"] { for &b in part.as_bytes() { big[q] = b; q += 1; } }
+    let big = core::str::from_utf8(&big[..q]).unwrap_or("/x");
+    let mut made = call_fill(0x16, big, b'a', 7500);
+    for k in 1..41 { made &= call_fill(0x17, big, b'a' + (k % 26) as u8, 7500); }
+    // Each write adds a newline: chunk k (a letter repeated) starts at k * 7501.
+    const C: usize = 7501;
+    if made {
+        match mmap_file(big, 41 * C, false) {
+            Ok(m) => {
+                let at = |i: usize| unsafe { m.add(i).read_volatile() };
+                ok("a 300 KiB private mapping", at(0) == b'a' && at(C) == b'b' && at(40 * C + 7499) == b'a' + 14 && at(40 * C + 7500) == b'\n');
+                let _ = munmap(m, 41 * C);
+            }
+            Err(e) => { Line::new().s("filemap: 300 KiB mapping BAD: ").s(e.text()).say(); }
+        }
+        match mmap_file_shared(big, 41 * C, false, false) {
+            Ok(m) => { ok("a 300 KiB shared mapping", unsafe { m.add(20 * C).read_volatile() } == b'u'); let _ = munmap(m, 41 * C); }
+            Err(e) => { Line::new().s("filemap: 300 KiB shared mapping BAD: ").s(e.text()).say(); }
+        }
+        let mut r2 = [0u8; 1024];
+        let _ = call_text(0x18, &[big], &mut r2);
+    } else { say("filemap: writing the 300 KiB file BAD\n"); }
     ok("a missing file is refused", mmap_file(core::str::from_utf8(&miss[..q]).unwrap_or("/x"), 4096, false) == Err(Errno::NoEnt));
     say("filemap: done\n");
     0
