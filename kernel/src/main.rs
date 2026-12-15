@@ -883,7 +883,7 @@ impl Provider for Console {
         let c = self.s.cred();
         let mut data = proc::task_snapshot(c.uid, c.admin, self.shell);
         data.ram_total = self.ram_total;
-        data.ram_used = self.ram_fixed.saturating_add(data.heap_used).min(self.ram_total);
+        data.ram_used = self.ram_fixed.saturating_add(data.heap_used).saturating_add(paging::ram_frames().0).min(self.ram_total);
         let host = &self.s.host;
         data.hardware = Some(aurora_gfx::provider::HardwareSnapshot {
             cpu_model: host.cpu.clone(), pci_functions: host.hw.pci.len(), usb_devices: host.hw.usb_count(),
@@ -2436,6 +2436,9 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             | MemoryType::BOOT_SERVICES_DATA | MemoryType::RUNTIME_SERVICES_CODE | MemoryType::RUNTIME_SERVICES_DATA | MemoryType::ACPI_RECLAIM | MemoryType::ACPI_NON_VOLATILE))
         .map(|d| (d.phys_start, d.phys_start + d.page_count * 4096)).collect();
     let top = mmap.entries().map(|d| d.phys_start + d.page_count * 4096).max().unwrap_or(4 << 30);
+    // Free RAM for the frame pool (page tables, programs' pages, shared memory), outside the heap and the image.
+    let free_ram: Vec<(u64, u64)> = mmap.entries().filter(|d| d.ty == MemoryType::CONVENTIONAL)
+        .map(|d| (d.phys_start, d.phys_start + d.page_count * 4096)).collect();
     // Two free pages below 1 MiB: the AP start-up trampoline and the S3 wake vector.
     let mut low: Vec<u64> = Vec::new();
     for d in mmap.entries().filter(|d| d.ty == MemoryType::CONVENTIONAL) {
@@ -2462,6 +2465,8 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     let hard = arch::harden_cpu(true);
     assert!(hard.nx && arch::supervisor_write_protected() && paging::image_permissions_match(&image));
     klog!("[ ok ] Paging: own PML4, {} GiB identity-mapped", gib);
+    let pool = paging::add_ram(&free_ram);
+    klog!("[ ok ] Frames: {} MiB of free RAM for page tables and programs' memory, apart from the {} MiB kernel heap", pool >> 20, HEAP_MIB);
     klog!("[ ok ] NX: EFER.NXE on; kernel image W^X, supervisor write protection; {} AP/S3 trampoline exceptions", low.len());
     let (k_old, k_new, k_size) = (KASLR[0].load(Ordering::Relaxed), KASLR[1].load(Ordering::Relaxed), KASLR[2].load(Ordering::Relaxed));
     if k_new != 0 {

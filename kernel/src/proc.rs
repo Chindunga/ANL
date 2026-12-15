@@ -1931,8 +1931,11 @@ fn committed(s: &Sched) -> u64 {
     s.tasks.iter().flatten().filter(|t| t.state != State::Dead && !t.service && t.space.is_some()).map(|t| t.space.as_ref().unwrap().mapped + t.heap).sum::<u64>() + crate::shm::total_pages()
 }
 fn over_budget(s: &Sched, extra: u64) -> bool {
+    // Pages come from the RAM frame pool first and the heap after it: both count as room.
     let (used, total) = crate::heap::stats();
-    user_in_use(s) + extra > sysabi::USER_BUDGET_PAGES || total.saturating_sub(used) < HEAP_RESERVE + (extra as usize) * 4096
+    let (rused, rtotal) = crate::paging::ram_frames();
+    let room = total.saturating_sub(used) + rtotal.saturating_sub(rused) as usize;
+    user_in_use(s) + extra > sysabi::USER_BUDGET_PAGES || room < HEAP_RESERVE + (extra as usize) * 4096
 }
 /// The ordinary-user process holding the most memory. The kernel, drivers, system servers (file systems, media, desktop), the admin's processes, the shell and the service manager are never chosen.
 fn oom_victim(s: &Sched) -> Option<usize> {

@@ -5,6 +5,7 @@
 use alloc::alloc::{alloc_zeroed, Layout};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
+use x86_64::instructions::interrupts::without_interrupts;
 use x86_64::registers::control::{Cr3, Cr3Flags};
 use x86_64::structures::paging::PhysFrame;
 use x86_64::PhysAddr;
@@ -36,19 +37,80 @@ static KPML4: AtomicU64 = AtomicU64::new(0);
 static RAM: spin::Mutex<Vec<(u64, u64)>> = spin::Mutex::new(Vec::new());
 pub static TABLE_PAGES: AtomicU64 = AtomicU64::new(0);
 
-/// A zeroed 4 KiB frame. The heap is identity mapped, so virt == phys.
+/// RAM the firmware left free, outside the kernel heap and the kernel image: page tables, user pages and shared
+/// memory are taken from here first, so programs' memory no longer comes out of the kernel's 128 MiB heap. Every
+/// frame is identity mapped (virt == phys). Freed frames go on a list threaded through the frames themselves.
+struct RamFrames { ranges: Vec<(u64, u64)>, at: usize, cursor: u64, free: u64, free_n: u64, total: u64, used: u64 }
+static FRAMES: spin::Mutex<RamFrames> = spin::Mutex::new(RamFrames { ranges: Vec::new(), at: 0, cursor: 0, free: 0, free_n: 0, total: 0, used: 0 });
+
+impl RamFrames {
+    fn owns(&self, f: u64) -> bool { self.ranges.iter().any(|&(s, e)| (s..e).contains(&f)) }
+    fn take(&mut self) -> Option<u64> {
+        let f = if self.free != 0 {
+            let f = self.free;
+            self.free = unsafe { core::ptr::read_volatile(f as *const u64) };
+            self.free_n -= 1;
+            f
+        } else {
+            loop {
+                let &(s, e) = self.ranges.get(self.at)?;
+                if self.cursor < s { self.cursor = s; }
+                if self.cursor + 4096 <= e { let f = self.cursor; self.cursor += 4096; break f; }
+                self.at += 1;
+            }
+        };
+        self.used += 1;
+        Some(f)
+    }
+    fn give(&mut self, f: u64) {
+        unsafe { core::ptr::write_volatile(f as *mut u64, self.free) };
+        self.free = f;
+        self.free_n += 1;
+        self.used -= 1;
+    }
+}
+
+/// Hands the frame pool the free RAM ranges `[start, end)` (from the firmware's memory map, after boot services).
+/// Only whole pages at or above 1 MiB and below 4 GiB are used, so 32-bit DMA engines can reach every frame.
+/// Returns the pool's size in bytes.
+pub fn add_ram(ranges: &[(u64, u64)]) -> u64 {
+    without_interrupts(|| {
+        let mut r = FRAMES.lock();
+        for &(s, e) in ranges {
+            let (s, e) = (((s.max(1 << 20)) + 4095) & !4095, e.min(4 << 30) & !4095);
+            if e > s { r.ranges.push((s, e)); r.total += (e - s) / 4096; }
+        }
+        r.ranges.sort_unstable();
+        r.total * 4096
+    })
+}
+/// (used, total) bytes of the RAM frame pool.
+pub fn ram_frames() -> (u64, u64) { without_interrupts(|| { let r = FRAMES.lock(); (r.used * 4096, r.total * 4096) }) }
+
+fn zero(f: u64) -> u64 { unsafe { core::ptr::write_bytes(f as *mut u8, 0, 4096) }; f }
+
+/// A zeroed 4 KiB frame, identity mapped (virt == phys).
 pub fn frame() -> u64 {
     try_frame().expect("kernel page-table allocation")
 }
 fn try_frame() -> Option<u64> {
-    let address = unsafe { alloc_zeroed(Layout::from_size_align(4096, 4096).unwrap()) as u64 };
+    let address = match without_interrupts(|| FRAMES.lock().take()) {
+        Some(f) => zero(f),
+        None => unsafe { alloc_zeroed(Layout::from_size_align(4096, 4096).unwrap()) as u64 },
+    };
     if address == 0 { return None; }
     TABLE_PAGES.fetch_add(1, Ordering::Relaxed);
     Some(address)
 }
+/// As `try_frame`, for paths that must not wait for a lock (a page fault on a CPU whose kernel task may hold it).
+fn frame_nowait() -> Option<u64> {
+    if let Some(mut r) = FRAMES.try_lock() { if let Some(f) = r.take() { drop(r); return Some(zero(f)); } }
+    crate::heap::frame_nowait()
+}
 pub fn try_frame_pub() -> Option<u64> { try_frame() }
 pub fn free_frame(f: u64) {
-    unsafe { alloc::alloc::dealloc(f as *mut u8, Layout::from_size_align(4096, 4096).unwrap()) }
+    let pooled = without_interrupts(|| { let mut r = FRAMES.lock(); if r.owns(f) { r.give(f); true } else { false } });
+    if !pooled { unsafe { alloc::alloc::dealloc(f as *mut u8, Layout::from_size_align(4096, 4096).unwrap()) } }
 }
 fn table(a: u64) -> &'static mut [u64; 512] { unsafe { &mut *((a & ADDR) as *mut [u64; 512]) } }
 
@@ -184,7 +246,7 @@ pub fn pool_refill_nowait(n: usize) {
     let Some(mut p) = POOL.try_lock() else { return };
     for _ in 0..n {
         if p.1 >= POOL_SIZE { return; }
-        let Some(f) = crate::heap::frame_nowait() else { return };
+        let Some(f) = frame_nowait() else { return };
         let k = p.1; p.0[k] = f; p.1 += 1;
         TABLE_PAGES.fetch_add(1, Ordering::Relaxed);
     }
