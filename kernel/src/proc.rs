@@ -121,6 +121,8 @@ struct Task {
     heap: u64, mbox: [[u8; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [u8; sysabi::MSG_DEPTH], mhead: u8, mcount: u8,
     /// Wants an `exit <pid>` message when a child ends (`WNOTIFY`); its parent has been told it ended.
     notify_exit: bool, exit_told: bool,
+    /// A stop or continue the parent has not collected with `wait` (the signal, 0 none); set on the group leader.
+    stop_note: u8,
     /// A `nudge` arrived while the task was awake: its next `sleep` returns at once (no lost wake-up).
     nudged: bool,
     /// A server the kernel started (driver, netd, fsd, mediad, a system daemon): its wake-ups preempt ordinary
@@ -265,7 +267,7 @@ fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
         nice: 0, vrun: 0, boost: 0, app: false,
         parent: 0, group: pid, share: 0, prio: 1, wait: 0, cpu_limit: 0, tls: 0, svc: 0, hbase: 0, req2: (0, 0), nowait: 0, guard: false, pagein: 0, pwait: (0, 0, 0),
         heap: 0, mbox: [[0; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [0; sysabi::MSG_DEPTH], mhead: 0, mcount: 0,
-        notify_exit: false, exit_told: false, nudged: false, service: false, woke_tsc: 0, interactive: false,
+        notify_exit: false, exit_told: false, stop_note: 0, nudged: false, service: false, woke_tsc: 0, interactive: false,
         sig_pending: 0, sig_handlers: [0; 32], sig_tramp: 0, in_handler: false, pgid: pid, sid: pid,
         sig_mask: 0, stopped: false, args: Vec::new(),
         cwait: [0; sysabi::WAIT_MAX], cmail: false, cuntil: 0, hclosed: false, allow: sysabi::ALLOW_ALL, strict: false, veil: None, call_at: 0 }
@@ -658,7 +660,8 @@ fn wake_waiters(s: &mut Sched) {
     for i in 0..MAX {
         let Some(State::WaitChild(target)) = s.tasks[i].as_ref().map(|t| t.state) else { continue };
         let me = s.tasks[i].as_ref().unwrap().pid;
-        if let Some(r) = collect_child(s, me, target, s.tasks[i].as_ref().unwrap().req.0) {
+        let req = s.tasks[i].as_ref().unwrap().req;
+        if let Some(r) = collect_child(s, me, target, req.0, req.1) {
             let t = s.tasks[i].as_mut().unwrap();
             unsafe { (*(t.rsp as *mut Frame)).rax = r; }
             t.state = State::Ready;
@@ -670,16 +673,28 @@ fn wake_waiters(s: &mut Sched) {
 
 /// Collects one finished child of `me` (`target` 0 = any): writes its exit code to `status` and returns its pid,
 /// `Srch` if `me` has no such child, or `None` if a child exists but is still running.
-fn collect_child(s: &mut Sched, me: u32, target: u32, status: u64) -> Option<u64> {
+fn collect_child(s: &mut Sched, me: u32, target: u32, status: u64, flags: u64) -> Option<u64> {
     let mut any = false;
     let mut done = None;
+    let mut change = None;
     for (i, c) in s.tasks.iter().enumerate() {
         let Some(c) = c else { continue };
         if c.idle || c.parent != me || me == 0 || (target != 0 && c.pid != target) { continue; }
         any = true;
         if c.state == State::Dead && done.is_none() { done = Some(i); }
+        let n = c.stop_note as u64;
+        let wanted = (n == sysabi::SIGCONT && flags & sysabi::WCONTINUED != 0) || ((n == sysabi::SIGSTOP || n == sysabi::SIGTSTP) && flags & sysabi::WUNTRACED != 0);
+        if c.state != State::Dead && c.share == 0 && wanted && change.is_none() { change = Some(i); }
     }
     if !any { return Some(Errno::Srch.ret()); }
+    if done.is_none() {
+        if let Some(i) = change {
+            let c = s.tasks[i].as_mut().unwrap();
+            let (pid, sig) = (c.pid, core::mem::take(&mut c.stop_note) as i64);
+            write_status(s, me, status, sig);
+            return Some(pid as u64 | if sig as u64 == sysabi::SIGCONT { sysabi::WAIT_CONTINUED } else { sysabi::WAIT_STOPPED });
+        }
+    }
     let i = done?;
     let (pid, code) = { let c = s.tasks[i].as_ref().unwrap(); (c.pid, c.code) };
     let told = { let c = s.tasks[i].as_mut().unwrap(); c.parent = u32::MAX; core::mem::replace(&mut c.exit_told, true) };
@@ -689,15 +704,18 @@ fn collect_child(s: &mut Sched, me: u32, target: u32, status: u64) -> Option<u64
             if p.sig_handlers[sysabi::SIGCHLD as usize] > sysabi::SIG_IGN { p.sig_pending |= 1 << sysabi::SIGCHLD; }
         }
     }
-    if status != 0 {
-        let owner = s.tasks.iter().flatten().find(|t| t.pid == me).and_then(|t| t.sp());
-        if let Some(sp) = owner {
-            for (k, b) in code.to_le_bytes().iter().enumerate() {
-                if let Some(a) = sp.translate_w(status + k as u64) { unsafe { *(a as *mut u8) = *b; } }
-            }
+    write_status(s, me, status, code);
+    Some(pid as u64)
+}
+/// Writes a `wait` status to the waiting process's buffer (none when `status` is 0).
+fn write_status(s: &Sched, me: u32, status: u64, code: i64) {
+    if status == 0 { return; }
+    let owner = s.tasks.iter().flatten().find(|t| t.pid == me).and_then(|t| t.sp());
+    if let Some(sp) = owner {
+        for (k, b) in code.to_le_bytes().iter().enumerate() {
+            if let Some(a) = sp.translate_w(status + k as u64) { unsafe { *(a as *mut u8) = *b; } }
         }
     }
-    Some(pid as u64)
 }
 
 fn run(s: &mut Sched, cpu: usize, next: usize) -> u64 {
@@ -732,14 +750,14 @@ fn post_signal(s: &mut Sched, i: usize, sig: u64) {
     let now = TICKS.load(Ordering::Relaxed);
     let group = s.tasks[i].as_ref().unwrap().group;
     // CONT continues at once, blocked or not; STOP cannot be caught, ignored or blocked.
-    if sig == sysabi::SIGCONT { set_stopped(s, group, false); }
-    if sig == sysabi::SIGSTOP { set_stopped(s, group, true); return; }
+    if sig == sysabi::SIGCONT { set_stopped(s, group, false, sig); }
+    if sig == sysabi::SIGSTOP { set_stopped(s, group, true, sig); return; }
     let t = s.tasks[i].as_mut().unwrap();
     let h = t.sig_handlers[sig as usize];
     let bit = 1u32 << sig;
     // A blocked signal waits, default action and all, until it is unblocked (`sigmask`).
     if sig != sysabi::SIGKILL && t.sig_mask & bit != 0 { t.sig_pending |= bit; return; }
-    if sig == sysabi::SIGTSTP && h == sysabi::SIG_DFL { set_stopped(s, group, true); return; }
+    if sig == sysabi::SIGTSTP && h == sysabi::SIG_DFL { set_stopped(s, group, true, sig); return; }
     if sig == sysabi::SIGKILL || (h == sysabi::SIG_DFL && sig != sysabi::SIGCHLD && sig != sysabi::SIGCONT) {
         t.state = State::Dead;
         t.code = -(sig as i64);
@@ -754,12 +772,19 @@ fn post_signal(s: &mut Sched, i: usize, sig: u64) {
 }
 
 /// Stops or continues every thread of the process `group`. A thread running on another CPU is asked to switch.
-fn set_stopped(s: &mut Sched, group: u32, stop: bool) {
+fn set_stopped(s: &mut Sched, group: u32, stop: bool, sig: u64) {
     let mut ask = [false; MAXCPU];
+    let mut changed = false;
     for t in s.tasks.iter_mut().flatten() {
         if t.group != group || t.pid == 0 || t.idle || t.state == State::Dead || t.stopped == stop { continue; }
         t.stopped = stop;
+        changed = true;
         if stop && t.on != NONE && (t.on as usize) < MAXCPU { ask[t.on as usize] = true; }
+    }
+    // The parent hears of it: `wait` with WUNTRACED or WCONTINUED reports it, and a CHLD handler runs.
+    let parent = if changed { s.tasks.iter_mut().flatten().find(|t| t.pid == group && t.share == 0).map(|l| { l.stop_note = sig as u8; l.parent }) } else { None };
+    if let Some(p) = parent.filter(|p| *p != 0 && *p != u32::MAX).and_then(|p| s.tasks.iter_mut().flatten().find(|t| t.pid == p && t.state != State::Dead && !t.idle)) {
+        if p.sig_handlers[sysabi::SIGCHLD as usize] > sysabi::SIG_IGN { p.sig_pending |= 1 << sysabi::SIGCHLD; interrupt_wait(p); }
     }
     let me = smp::cpu();
     for (c, a) in ask.iter().enumerate() {
@@ -1467,12 +1492,12 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             if !ok { f.rax = Errno::Perm.ret(); return rsp; }
             if f.rdx & sysabi::WNOTIFY != 0 { s.tasks[cur].as_mut().unwrap().notify_exit = true; f.rax = 0; return rsp; }
             if bad { f.rax = Errno::Fault.ret(); return rsp; }
-            match collect_child(&mut s, me, f.rdi as u32, f.rsi) {
+            match collect_child(&mut s, me, f.rdi as u32, f.rsi, f.rdx) {
                 Some(r) => { f.rax = r; rsp }
                 None if f.rdx & sysabi::WNOHANG != 0 => { f.rax = Errno::Again.ret(); rsp }
                 None => {
                     let t = s.tasks[cur].as_mut().unwrap();
-                    t.req = (f.rsi, 0, 0, 0);
+                    t.req = (f.rsi, f.rdx, 0, 0);
                     t.state = State::WaitChild(f.rdi as u32);
                     f.rax = Errno::Again.ret();
                     switch(&mut s, cpu, rsp)

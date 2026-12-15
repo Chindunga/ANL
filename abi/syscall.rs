@@ -485,6 +485,13 @@ pub const EXIT_OOM: i64 = -23;
 pub const WNOHANG: u64 = 1;
 /// `wait` flag (ABI 1.5): from now on the kernel sends the caller a message from pid 0, `exit <pid>`, when one of its children ends. Returns 0 at once.
 pub const WNOTIFY: u64 = 2;
+/// `wait` flags (ABI 1.13): also report a child that stopped (`WUNTRACED`) or was continued (`WCONTINUED`) since
+/// the last report. Such a report returns the pid with `WAIT_STOPPED` or `WAIT_CONTINUED` added, and the signal
+/// (STOP, TSTP or CONT) as the status; the child stays a child. The parent also gets CHLD for each change.
+pub const WUNTRACED: u64 = 4;
+pub const WCONTINUED: u64 = 8;
+pub const WAIT_STOPPED: u64 = 1 << 32;
+pub const WAIT_CONTINUED: u64 = 2 << 32;
 /// `futex` operations.
 pub const FUTEX_WAIT: u64 = 0;
 pub const FUTEX_WAKE: u64 = 1;
@@ -881,7 +888,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_EXEC, name: "exec", args: "name, len, flags, _, args, args_len", class: Class::Process, who: Who::Any, about: "replace the calling program with a signed system program, or with SPAWN_PATH a signed program or package file read with the caller's rights; keeps pid, parent, group, session, handles, filter and path limits; SPAWN_ARGS as for spawn; only from a single-threaded process (ABI 1.13)" },
     Sys { nr: SYS_CPU_SHARES, name: "cpu_shares", args: "uid, shares", class: Class::Process, who: Who::Any, about: "read (shares 0) or, as the admin, set an account's CPU weight (16..=16384, default 1024), which its busy programs share; returns the previous weight (ABI 1.13)" },
     Sys { nr: SYS_ARGS, name: "args", args: "buf, len", class: Class::Process, who: Who::Any, about: "copy the caller's argument and environment block (NUL-separated arguments, an empty entry, then NAME=value entries) into buf; returns its whole length (ABI 1.13)" },
-    Sys { nr: SYS_WAIT, name: "wait", args: "pid, status, flags", class: Class::Process, who: Who::Any, about: "collect a finished child (pid 0 = any); 64-bit exit code written to status; WNOHANG avoids blocking; WNOTIFY asks for an `exit <pid>` message from pid 0 whenever a child ends (ABI 1.5)" },
+    Sys { nr: SYS_WAIT, name: "wait", args: "pid, status, flags", class: Class::Process, who: Who::Any, about: "collect a finished child (pid 0 = any); 64-bit exit code written to status; WNOHANG avoids blocking; WNOTIFY asks for an `exit <pid>` message from pid 0 whenever a child ends (ABI 1.5); WUNTRACED and WCONTINUED also report a child that stopped or continued, as pid + WAIT_STOPPED or WAIT_CONTINUED with the signal as status (ABI 1.13)" },
     Sys { nr: SYS_THREAD, name: "thread", args: "entry, stack_top, arg", class: Class::Process, who: Who::Any, about: "start a thread in the caller's address space (at most 8); returns its id" },
     Sys { nr: SYS_FUTEX, name: "futex", args: "addr, op, value, timeout_ms", class: Class::Process, who: Who::Any, about: "0 wait while *addr == value, 1 wake up to value waiters, 2 lock and 3 unlock a priority-inheritance lock (ABI 1.13); threads of one process only" },
     Sys { nr: SYS_SETPRIO, name: "setprio", args: "pid, class", class: Class::Process, who: Who::Any, about: "0 low, 1 normal, 2 high (admin only), 3 real-time (admin only, 95% of each CPU at most); returns the previous class" },

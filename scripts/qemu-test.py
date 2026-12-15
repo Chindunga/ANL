@@ -1729,7 +1729,7 @@ def process_smoke():
                     r"sigkid: TERM handled, wait interrupted", r"sigtest: sigkid exited with code 7", r"sigtest: spin ended by TERM with code -15",
                     r"sigtest: child moved to its own group", r"sigtest: group signal ended its group, other child still running",
                     r"sigtest: empty group refused", r"sigtest: stopkid ran, stopped on STOP, ran again on CONT",
-                    r"sigtest: TSTP stopped it by default", r"sigtest: stopped stopkid ended by KILL with code -9",
+                    r"sigtest: TSTP stopped it by default", r"sigtest: wait reported the stop and the continue once each", r"sigtest: stopped stopkid ended by KILL with code -9",
                     r"sigtest: STOP cannot be handled or ignored", r"sigtest: blocked USR1 ran once it was unblocked",
                     r"sigtest: blocked TERM did not end it", r"sigtest: pending TERM dropped when ignored",
                     r"sigtest: KILL and STOP cannot be blocked", r"sigtest: bad sigmask refused", r"sigtest: group leader cannot start a session", r"sigtest: setpgid of a stranger refused",

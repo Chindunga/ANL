@@ -230,6 +230,16 @@ fn wait_flags(pid: u32, flags: u64) -> Result<(u32, i64), Errno> {
     let r = checked(syscall4(sysabi::SYS_WAIT, pid as u64, &mut code as *mut i64 as u64, flags, 0))?;
     Ok((r as u32, code))
 }
+/// What `wait_changes` saw happen to a child (ABI 1.13).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ChildEvent { Exited(i64), Stopped(u64), Continued }
+/// Waits for a child (`pid` 0 = any) to end, stop or continue; `flags` may add `WNOHANG`.
+pub fn wait_changes(pid: u32, flags: u64) -> Result<(u32, ChildEvent), Errno> {
+    let mut code = 0i64;
+    let r = checked(syscall4(sysabi::SYS_WAIT, pid as u64, &mut code as *mut i64 as u64, flags | sysabi::WUNTRACED | sysabi::WCONTINUED, 0))?;
+    let ev = match r >> 32 { 1 => ChildEvent::Stopped(code as u64), 2 => ChildEvent::Continued, _ => ChildEvent::Exited(code) };
+    Ok((r as u32, ev))
+}
 /// Parent and thread-group (process) ids of the caller.
 pub fn parent() -> u64 { syscall(sysabi::SYS_GETID, sysabi::ID_PARENT, 0) }
 pub fn group() -> u64 { syscall(sysabi::SYS_GETID, sysabi::ID_GROUP, 0) }

@@ -112,7 +112,10 @@ from ABI 1.13); any other number is `Inval`.
   TSTP does the same by default but may be handled, ignored or blocked. A stopped thread is never picked to run
   (one running on another CPU is asked to switch at once); its blocked calls stay blocked. CONT continues it,
   even while CONT is blocked or ignored, and then runs its handler if it has one. KILL still ends a stopped
-  process. `tasks` shows it as `stopped`.
+  process. `tasks` shows it as `stopped`. The parent gets CHLD for each stop and continue, and `wait` with
+  `WUNTRACED` (4) or `WCONTINUED` (8) reports the latest one once: the pid plus `WAIT_STOPPED` (1 << 32) or
+  `WAIT_CONTINUED` (2 << 32), with the signal as the status. The child stays to be collected when it ends.
+  The userland library has `wait_changes` and `ChildEvent`.
 - Masks (ABI 1.13): `sigmask` changes the process's blocked set. A blocked signal is held pending, default
   action included: a blocked TERM does not end the process until it is unblocked, and is dropped if the
   process ignores TERM meanwhile. KILL and STOP are taken out of any set.

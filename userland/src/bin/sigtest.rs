@@ -26,6 +26,17 @@ fn stop_and_masks(me: u32) {
         let _ = send_signal(k, sysabi::SIGCONT);
         let again = moving(300);
         Line::new().s("sigtest: stopkid ").s(if ran && held && again { "ran, stopped on STOP, ran again on CONT" } else { "STOP/CONT BAD" }).say();
+        // ABI 1.13: the stop and the continue were each reported once to the parent.
+        let first = wait_changes(k, sysabi::WNOHANG);
+        let _ = send_signal(k, sysabi::SIGSTOP);
+        let stopped = wait_changes(k, 0);
+        let none = wait_changes(k, sysabi::WNOHANG);
+        let _ = send_signal(k, sysabi::SIGCONT);
+        let cont = wait_changes(k, 0);
+        let plain = try_wait(k);
+        check(first == Ok((k, ChildEvent::Continued)) && stopped == Ok((k, ChildEvent::Stopped(sysabi::SIGSTOP))) && matches!(none, Err(Errno::Again))
+            && cont == Ok((k, ChildEvent::Continued)) && matches!(plain, Err(Errno::Again)),
+            "sigtest: wait reported the stop and the continue once each", "sigtest: wait stop reports BAD");
         let _ = send_signal(k, sysabi::SIGTSTP);
         sleep(100);
         let held = !moving(400);
