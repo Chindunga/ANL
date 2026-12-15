@@ -20,6 +20,7 @@ use crate::drivers::pci;
 use crate::paging;
 use crate::proc::{self, DEV_BASE, DMA_BASE, SCREEN_BASE};
 use crate::video::SCREEN;
+use aurora_gfx::damage::Region;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -132,10 +133,27 @@ pub fn screen(pid: u32, op: u64) -> u64 {
     match op {
         1 => {
             if s.reset { s.reset = false; return 1 << 63; }
+            s.regions.clear();
             match s.damage.take() {
                 Some((x0, y0, x1, y1)) => { s.flushes += 1; (x0 as u64) | (y0 as u64) << 16 | (x1 as u64) << 32 | (y1 as u64) << 48 }
                 None => 0,
             }
+        }
+        // One damaged rectangle at a time (0: none left). The rectangles together cover what op 1 would report.
+        3 => {
+            if s.reset { s.reset = false; s.regions.clear(); return 1 << 63; }
+            let next = if s.regions.is_full() { Some(Region::new(0, 0, s.w, s.h)) } else { s.regions.rects().first().copied() };
+            let Some(r) = next else {
+                // Damage recorded only as the rectangle (after a wake from sleep).
+                return match s.damage.take() {
+                    Some((x0, y0, x1, y1)) => { s.flushes += 1; (x0 as u64) | (y0 as u64) << 16 | (x1 as u64) << 32 | (y1 as u64) << 48 }
+                    None => 0,
+                };
+            };
+            if s.regions.is_full() { s.regions.clear(); } else { s.regions.remove_first(); }
+            if s.regions.is_empty() { s.damage = None; }
+            s.flushes += 1;
+            (r.x0 as u64) | (r.y0 as u64) << 16 | (r.x1 as u64) << 32 | (r.y1 as u64) << 48
         }
         2 => { s.owner = pid; 0 }
         _ => u64::MAX,
@@ -880,4 +898,4 @@ pub fn recover_blk(bdf: (u8, u8, u8)) -> bool {
 }
 
 /// After wake from sleep: display drivers set their device up again.
-pub fn resume() { without_interrupts(|| { let mut s = SCREEN.lock(); s.reset = true; s.damage = Some((0, 0, s.w, s.h)); }) }
+pub fn resume() { without_interrupts(|| { let mut s = SCREEN.lock(); s.reset = true; s.damage = Some((0, 0, s.w, s.h)); s.regions.add_full(); }) }

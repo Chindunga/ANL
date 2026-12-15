@@ -10,6 +10,7 @@
 use crate::sysui::{self, SoftState};
 use crate::apps::{self, FilesState, NotesState, PlayerState, SettingsState, TermState, PROMPT};
 use crate::canvas::{sd_rrect, Canvas, Color};
+use crate::damage::{Damage, Region};
 use crate::chrome::{self, BarInfo, FindView, ShelfItem, Sprite};
 use crate::lock::{self, LockState, Toast};
 use crate::provider::SignInMode;
@@ -212,6 +213,12 @@ pub struct Desktop {
     shelf_focus: Option<usize>,
     keyboard_window: bool,
     under_dirty: bool,
+    /// What changed since the kernel last presented (see `damage`), and a count of changes recorded.
+    damage: Damage,
+    marks: u32,
+    /// Test builds: check after each render with partial damage that nothing changed outside it.
+    pub verify_damage: bool,
+    pub damage_misses: u64,
     backdrop: Option<(Vec<u32>, usize, usize, usize)>,
     /// Human-readable events for the kernel's serial log.
     pub trace: Vec<String>,
@@ -245,7 +252,7 @@ impl Desktop {
             find_open: false, query: String::new(), sel: 0, hits: Vec::new(),
             user: p.user_name(), admin: p.is_admin(), home,
             cursor: (w as i32 / 2, h as i32 / 2), zoom: 1, sprite, saved, saved_at: None, drag: None, resize: None, button: false,
-            under_dirty: true, backdrop: None, trace: Vec::new(), shelf_focus: None, keyboard_window: false,
+            under_dirty: true, damage: Damage::new(w as u32, h as u32), marks: 0, verify_damage: false, damage_misses: 0, backdrop: None, trace: Vec::new(), shelf_focus: None, keyboard_window: false,
             locked: None, lock_bg: None, toast: None, dark: false, now: 0, last_input: 0, idle_ms: IDLE_LOCK_MS,
         };
         d.term.push(format!("{}Aura Shell ready. Type `calls` to list every command.", crate::provider::style::DIM));
@@ -277,7 +284,7 @@ impl Desktop {
         if lines.is_empty() { return Redraw::None; }
         for l in lines { self.term.push(l.clone()); }
         self.term.scroll = 0;
-        self.mark(App::Terminal);
+        self.mark_content(App::Terminal);
         Redraw::Full
     }
 
@@ -285,14 +292,21 @@ impl Desktop {
     /// and refreshes the Terminal prompt (folder or user may have changed).
     pub fn shell_effects(&mut self, effects: Vec<Effect>, p: &mut dyn Provider) -> Redraw {
         let changed = !effects.is_empty() || self.term.prompt != p.prompt();
+        let only_prompt = effects.is_empty();
         for e in effects { self.apply(e, p); }
         self.term.prompt = p.prompt();
         if !changed { return Redraw::None; }
-        self.mark(App::Terminal);
+        // Effects can do anything (lock, open windows, show a note); a new prompt changes only Terminal.
+        if only_prompt { self.mark_content(App::Terminal); } else { self.mark(App::Terminal); }
         Redraw::Full
     }
 
-    pub fn set_clock(&mut self, c: String) { self.clock = c; self.under_dirty = true; }
+    /// The clock text changes only the bar.
+    pub fn set_clock(&mut self, c: String) {
+        if c == self.clock { return; }
+        self.clock = c;
+        self.dirty_region(Region::new(0, 0, self.w as u32, BAR_H as u32));
+    }
 
     pub fn focused(&self) -> Option<App> { self.wins.iter().rev().find(|w| !w.min).map(|w| w.app) }
 
@@ -300,14 +314,50 @@ impl Desktop {
 
     fn mark(&mut self, app: App) {
         if let Some(i) = self.idx(app) { self.wins[i].dirty = true; }
-        self.under_dirty = true;
+        self.dirty_all();
     }
+
+    /// Only the content of `app`'s window changed (not its place, size or stacking): the damage is the window.
+    fn mark_content(&mut self, app: App) {
+        match self.idx(app) {
+            Some(i) if !self.wins[i].min => {
+                self.wins[i].dirty = true;
+                let r = self.wins[i].r;
+                self.dirty_region(Region::from_i32(r.x as i32, r.y as i32, (r.x + r.w) as i32 + 1, (r.y + r.h) as i32 + 1));
+            }
+            _ => self.mark(app),
+        }
+    }
+
+    /// Something changed whose extent is not tracked: recompose, and present the whole screen.
+    fn dirty_all(&mut self) {
+        self.under_dirty = true;
+        self.damage.add_full();
+        self.marks = self.marks.wrapping_add(1);
+    }
+
+    /// A change confined to `r`: recompose, and present only `r`.
+    fn dirty_region(&mut self, r: Region) {
+        self.under_dirty = true;
+        self.damage.add(r);
+        self.marks = self.marks.wrapping_add(1);
+    }
+
+    /// After an entry point: a full redraw that recorded no damage of its own changed something untracked
+    /// (an overlay, the lock screen, the Find panel), so the whole screen is damaged.
+    fn settle(&mut self, marks: u32, r: Redraw) -> Redraw {
+        if r == Redraw::Full && self.marks == marks { self.damage.add_full(); }
+        r
+    }
+
+    /// What changed since the last call: rectangles to present, or the whole screen.
+    pub fn take_damage(&mut self) -> Vec<Region> { self.damage.take() }
 
     fn raise(&mut self, i: usize) {
         let w = self.wins.remove(i);
         self.trace.push(format!("wm: focus {}", w.app.name()));
         self.wins.push(w);
-        self.under_dirty = true;
+        self.dirty_all();
     }
 
     pub fn ensure_open(&mut self, app: App, p: &mut dyn Provider) {
@@ -330,7 +380,7 @@ impl Desktop {
                 self.trace.push(format!("wm: open {}", app.name()));
             }
         }
-        self.under_dirty = true;
+        self.dirty_all();
     }
 
     pub fn close(&mut self, app: App) {
@@ -340,7 +390,7 @@ impl Desktop {
         if let Some(i) = self.idx(app) {
             self.wins.remove(i);
             self.trace.push(format!("wm: close {}", app.name()));
-            self.under_dirty = true;
+            self.dirty_all();
         }
     }
 
@@ -356,7 +406,7 @@ impl Desktop {
         w.dirty = true;
         let msg = format!("wm: {} {} {}x{}", if w.restore.is_some() { "maximise" } else { "restore" }, w.app.name(), w.r.w, w.r.h);
         self.trace.push(msg);
-        self.under_dirty = true;
+        self.dirty_all();
     }
 
     pub fn navigate(&mut self, path: &str, p: &mut dyn Provider) {
@@ -533,7 +583,7 @@ impl Desktop {
 
     fn set_find(&mut self, open: bool, p: &mut dyn Provider) {
         self.find_open = open;
-        self.under_dirty = true;
+        self.dirty_all();
         self.query.clear();
         self.sel = 0;
         self.hits = p.search("", chrome::FIND_ROWS);
@@ -548,7 +598,7 @@ impl Desktop {
     fn activate_find(&mut self, p: &mut dyn Provider) {
         let Some(h) = self.hits.get(self.sel).cloned() else { return };
         self.find_open = false;
-        self.under_dirty = true;
+        self.dirty_all();
         match h.kind {
             Kind::App => match App::from_name(&h.name) {
                 Some(a) => { self.trace.push(format!("event: open {}", h.path)); self.ensure_open(a, p) }
@@ -559,7 +609,7 @@ impl Desktop {
             Kind::Document => self.open_file(&h.path, p),
             Kind::Setting => { self.trace.push(format!("event: open {}", h.path)); self.ensure_open(App::Settings, p) }
         }
-        self.under_dirty = true;
+        self.dirty_all();
     }
 
     fn apply(&mut self, e: Effect, p: &mut dyn Provider) {
@@ -592,6 +642,7 @@ impl Desktop {
 
     /// Shows this desktop again for its own person after they signed in on another desktop's lock screen.
     pub fn resume(&mut self, p: &mut dyn Provider, now_ms: u64, fresh: bool) {
+        self.dirty_all();
         self.locked = None;
         self.shelf_focus = None;
         self.trace.push(format!("lock: signed in as {}", p.user_name()));
@@ -639,7 +690,7 @@ impl Desktop {
         self.refresh_perms(p, None);
         self.term.prompt = p.prompt();
         for w in &mut self.wins { w.dirty = true; }
-        self.under_dirty = true;
+        self.dirty_all();
         self.trace.push(format!("session: user {}", self.user));
     }
 
@@ -652,7 +703,7 @@ impl Desktop {
     pub fn set_theme(&mut self, dark: bool) {
         self.dark = dark;
         for w in &mut self.wins { w.dirty = true; }
-        self.under_dirty = true;
+        self.dirty_all();
         self.trace.push(format!("theme: {}", if dark { "dark" } else { "light" }));
     }
 
@@ -661,6 +712,7 @@ impl Desktop {
     /// Shows the sign-in screen. File keys are kept; signing in checks the
     /// PIN again (and re-derives the keys).
     pub fn lock(&mut self, why: &str, p: &mut dyn Provider) {
+        self.dirty_all();
         self.shelf_focus = None;
         self.keyboard_window = false;
         let people = p.accounts();
@@ -682,6 +734,12 @@ impl Desktop {
     pub fn last_input(&self) -> u64 { self.last_input }
 
     pub fn tick(&mut self, now_ms: u64, p: &mut dyn Provider) -> Redraw {
+        let m = self.marks;
+        let r = self.tick_inner(now_ms, p);
+        self.settle(m, r)
+    }
+
+    fn tick_inner(&mut self, now_ms: u64, p: &mut dyn Provider) -> Redraw {
         self.now = now_ms;
         let mut r = Redraw::None;
         if let Some(l) = self.locked.as_mut() {
@@ -763,7 +821,7 @@ impl Desktop {
                     Some(req) => { self.trace.push(format!("elevate: show {} pid {}", req.program, req.pid)); self.elevate = Some(sysui::ElevState { req, pin: lock::secret_field(), msg: String::new() }); }
                     None => { self.trace.push(String::from("elevate: closed")); self.elevate = None; }
                 }
-                self.under_dirty = true;
+                self.dirty_all();
                 r = Redraw::Full;
             }
         }
@@ -771,7 +829,7 @@ impl Desktop {
             if let Some(req) = p.pending_prompt() {
                 self.trace.push(format!("prompt: show {} {}", req.app, Self::perm_name(req.perm)));
                 self.prompt = Some((req, 0));
-                self.under_dirty = true;
+                self.dirty_all();
                 r = Redraw::Full;
             }
         }
@@ -890,6 +948,12 @@ impl Desktop {
     // ------------------------------------------------------------ events
 
     pub fn handle(&mut self, ev: Event, p: &mut dyn Provider) -> Redraw {
+        let m = self.marks;
+        let r = self.handle_inner(ev, p);
+        self.settle(m, r)
+    }
+
+    fn handle_inner(&mut self, ev: Event, p: &mut dyn Provider) -> Redraw {
         self.last_input = self.now;
         // The magnifier works everywhere, the lock screen and prompts included.
         if let Event::Key(Key::Zoom(d)) = ev { return self.set_zoom(match d { 0 => 1, d if d > 0 => self.zoom + 1, _ => self.zoom.saturating_sub(1) }); }
@@ -918,7 +982,10 @@ impl Desktop {
                         if edges & 4 != 0 { r.h = (r0.h + dy).clamp(MIN_H, self.h as f32 - r0.y); }
                         let (r, cur) = (r.snap(), self.wins[i].r);
                         if (r.x, r.y, r.w, r.h) != (cur.x, cur.y, cur.w, cur.h) {
-                            self.wins[i].r = r; self.wins[i].restore = None; self.wins[i].dirty = true; self.under_dirty = true; return Redraw::Full;
+                            self.wins[i].r = r; self.wins[i].restore = None; self.wins[i].dirty = true;
+                            self.dirty_region(win_extent(cur));
+                            self.dirty_region(win_extent(r));
+                            return Redraw::Full;
                         }
                     }
                     return Redraw::Cursor;
@@ -929,7 +996,16 @@ impl Desktop {
                         let wr = &mut self.wins[i].r;
                         let nx = (self.cursor.0 as f32 - ox).clamp(80.0 - wr.w, self.w as f32 - 80.0);
                         let ny = (self.cursor.1 as f32 - oy).clamp(top, self.h as f32 - 60.0);
-                        if nx != wr.x || ny != wr.y { wr.x = nx; wr.y = ny; self.wins[i].restore = None; self.under_dirty = true; return Redraw::Full; }
+                        if nx != wr.x || ny != wr.y {
+                            let old = *wr;
+                            wr.x = nx; wr.y = ny;
+                            let new = *wr;
+                            self.wins[i].restore = None;
+                            // A move changes only where the window, its shadow and its outline were and are.
+                            self.dirty_region(win_extent(old));
+                            self.dirty_region(win_extent(new));
+                            return Redraw::Full;
+                        }
                     }
                 }
                 Redraw::Cursor
@@ -941,7 +1017,7 @@ impl Desktop {
                     let had_keyboard_focus = self.shelf_focus.take().is_some() || self.keyboard_window;
                     self.keyboard_window = false;
                     let result = self.press(p);
-                    if had_keyboard_focus { self.under_dirty = true; return Redraw::Full; }
+                    if had_keyboard_focus { self.dirty_all(); return Redraw::Full; }
                     return result;
                 }
                 if let Some((app, _, _, _, _)) = self.resize.take() {
@@ -1017,7 +1093,7 @@ impl Desktop {
                 let hit = |cx: f32| (lx - cx).abs() <= 12.0 && (ly - TITLE_H * 0.5).abs() <= 12.0;
                 if hit(right - 16.0) { self.close(app); return Redraw::Full; }
                 if hit(right - 44.0) { self.toggle_max(top); return Redraw::Full; }
-                if hit(right - 72.0) { self.wins[top].min = true; self.trace.push(format!("wm: minimise {}", app.name())); self.under_dirty = true; return Redraw::Full; }
+                if hit(right - 72.0) { self.wins[top].min = true; self.trace.push(format!("wm: minimise {}", app.name())); self.dirty_all(); return Redraw::Full; }
                 if app == App::Files && lx >= RAIL_W + 16.0 && lx < RAIL_W + 46.0 && self.files.path != "/" {
                     let up = aurafs_parent(&self.files.path);
                     self.navigate(&up, p);
@@ -1051,7 +1127,7 @@ impl Desktop {
     fn files_click(&mut self, lx: f32, ly: f32, w: f32, h: f32, p: &mut dyn Provider) {
         if lx < RAIL_W {
             let (sx, sy, sw, sh) = apps::RAIL_SEARCH;
-            if lx >= sx && ly >= sy && lx < sx + sw && ly < sy + sh { self.set_find(true, p); self.under_dirty = true; return; }
+            if lx >= sx && ly >= sy && lx < sx + sw && ly < sy + sh { self.set_find(true, p); self.dirty_all(); return; }
             for r in apps::rail_rows(&self.files.devices, h) {
                 if ly >= r.y && ly < r.y + r.h - 2.0 { let t = apps::expand(&r.path, &self.home); self.navigate(&t, p); return; }
             }
@@ -1193,7 +1269,7 @@ impl Desktop {
                     Key::Ctrl('l') => { t.lines.clear(); t.scroll = 0; }
                     k => { if !t.edit(k) { return Redraw::None; } if matches!(k, Key::Char(_)) { t.scroll = 0; } }
                 }
-                self.mark(App::Terminal);
+                self.mark_content(App::Terminal);
                 Redraw::Full
             }
             Some(App::Files) => {
@@ -1213,7 +1289,7 @@ impl Desktop {
                     _ => return Redraw::None,
                 };
                 self.files.sel = next.map(|i| g.slots[i].item);
-                self.mark(App::Files);
+                self.mark_content(App::Files);
                 Redraw::Full
             }
             Some(App::Player) => {
@@ -1230,7 +1306,7 @@ impl Desktop {
                     Key::Up | Key::PageUp => self.notes.scroll = self.notes.scroll.saturating_sub(if k == Key::Up { 1 } else { 10 }),
                     _ => return Redraw::None,
                 }
-                self.mark(App::Notes);
+                self.mark_content(App::Notes);
                 Redraw::Full
             }
             _ => Redraw::None,
@@ -1250,7 +1326,7 @@ impl Desktop {
         p.answer_prompt(a);
         if a == Answer::Always { self.refresh_perms(p, None); self.mark(App::Settings); }
         for w in &mut self.wins { w.dirty = true; }
-        self.under_dirty = true;
+        self.dirty_all();
         Redraw::Full
     }
 
@@ -1268,7 +1344,7 @@ impl Desktop {
             }
         }
         for w in &mut self.wins { w.dirty = true; }
-        self.under_dirty = true;
+        self.dirty_all();
         Redraw::Full
     }
 
@@ -1404,7 +1480,7 @@ impl Desktop {
         self.accent = match self.settings.look.accent { Some(a) => PRISM[a].1, None => chrome::accent_from(&self.wall) };
         self.restyle_sprite();
         for w in &mut self.wins { w.dirty = true; }
-        self.under_dirty = true;
+        self.dirty_all();
         self.mark(App::Settings);
         self.trace.push(format!("look: {} wallpaper, accent {}", WALLPAPERS[wall], accent.and_then(|a| PRISM.get(a)).map(|c| c.0).unwrap_or("auto")));
     }
@@ -1466,7 +1542,7 @@ impl Desktop {
         self.refresh_perms(p, None);
         self.mark(App::Software);
         self.mark(App::Settings);
-        self.under_dirty = true;
+        self.dirty_all();
     }
 
     fn soft_go(&mut self, p: &mut dyn Provider) {
@@ -1534,7 +1610,7 @@ impl Desktop {
 
     fn set_shelf_focus(&mut self, slot: Option<usize>) {
         self.shelf_focus = slot;
-        self.under_dirty = true;
+        self.dirty_all();
         if let Some(i) = slot {
             self.trace.push(format!("keyboard: shelf focus {}", chrome::SHELF_ITEMS[i].label()));
         } else {
@@ -1665,6 +1741,7 @@ impl Desktop {
         let z = z.clamp(1, ZOOM_MAX);
         if z == self.zoom { return Redraw::None; }
         self.zoom = z;
+        self.damage.add_full();
         self.trace.push(if z == 1 { String::from("magnifier: off") } else { format!("magnifier: {}x", z) });
         Redraw::Full
     }
@@ -1786,8 +1863,48 @@ impl Desktop {
         cv.stroke_rrect(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0, (radius - 1.0).max(0.0), 2.0, WHITE, 1.0);
     }
 
-    /// Full frame into `back` (pointer included).
+    /// Full frame into `back` (pointer included). The damage to present is in [`Desktop::take_damage`].
     pub fn render(&mut self) -> &Canvas {
+        // The sign-in screen is drawn whole.
+        if self.locked.is_some() { self.damage.add_full(); }
+        let partial = !self.damage.is_full() && !self.damage.is_empty();
+        let (sw, sh) = (self.sprite.w as i32, self.sprite.h as i32);
+        if partial {
+            // The pointer is drawn again: where it was and where it is now.
+            if let Some((ox, oy)) = self.saved_at { self.damage.add(Region::from_i32(ox, oy, ox + sw, oy + sh)); }
+        }
+        let before = (partial && self.verify_damage).then(|| self.back.px.clone());
+        self.render_frame();
+        if partial {
+            let (ox, oy) = self.sprite_origin();
+            self.damage.add(Region::from_i32(ox, oy, ox + sw, oy + sh));
+        }
+        if let Some(before) = before {
+            // Every pixel that changed must lie in a reported region (the screen showed `before` until now).
+            let w = self.w;
+            let rects = self.damage.rects().to_vec();
+            let full = self.damage.is_full();
+            let mut missed = 0u64;
+            let mut first = None;
+            for (i, (a, b)) in before.iter().zip(self.back.px.iter()).enumerate() {
+                if a == b || full { continue; }
+                let (x, y) = ((i % w) as u32, (i / w) as u32);
+                if !rects.iter().any(|r| x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1) {
+                    missed += 1;
+                    if first.is_none() { first = Some((x, y)); }
+                }
+            }
+            if missed > 0 {
+                self.damage_misses += 1;
+                let (x, y) = first.unwrap_or_default();
+                self.trace.push(format!("damage: {} pixels changed outside the {} reported region(s), first at {},{}", missed, rects.len(), x, y));
+                self.damage.add_full();
+            }
+        }
+        &self.back
+    }
+
+    fn render_frame(&mut self) {
         if let Some(l) = self.locked.as_mut() {
             if l.pending { l.shown = true; }
             if self.lock_bg.is_none() { self.lock_bg = Some(lock::backdrop(&self.wall)); }
@@ -1795,7 +1912,7 @@ impl Desktop {
             if let Some(t) = &self.toast { lock::toast(&mut self.back, &mut self.fonts, t, self.accent); }
             self.saved_at = None;
             self.draw_cursor();
-            return &self.back;
+            return;
         }
         if self.under_dirty { self.compose_under(); }
         self.back.blit_from(&self.under);
@@ -1817,7 +1934,6 @@ impl Desktop {
         if let Some(t) = &self.toast { lock::toast(&mut self.back, &mut self.fonts, t, self.accent); }
         self.saved_at = None;
         self.draw_cursor();
-        &self.back
     }
 
     fn sprite_origin(&self) -> (i32, i32) { (self.cursor.0 - self.sprite.hot.0, self.cursor.1 - self.sprite.hot.1) }
@@ -1865,6 +1981,12 @@ impl Desktop {
         let y1 = ((a.1.max(b.1) + sh).max(0) as usize).min(self.h);
         (x0, y0, x1, y1)
     }
+}
+
+/// Everything a window draws on the screen: its body, its shadow (offset downwards) and its focus outline.
+fn win_extent(r: Rect) -> Region {
+    let m = (SH_M + SH_OFF) as i32 + 4;
+    Region::from_i32(r.x as i32 - m, r.y as i32 - m, (r.x + r.w) as i32 + m + 1, (r.y + r.h) as i32 + m + 1)
 }
 
 fn aurafs_parent(p: &str) -> String {

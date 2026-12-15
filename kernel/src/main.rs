@@ -2415,6 +2415,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     if fb.shadow {
         let mut s = video::SCREEN.lock();
         s.phys = fb.ptr as u64; s.w = fb.w as u32; s.h = fb.h as u32;
+        s.regions.resize(fb.w as u32, fb.h as u32);
     }
 
     // 2. Kernel heap carved out of loader memory before we own the machine.
@@ -2694,7 +2695,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     } else {
         desktop.lock("boot", &mut session);
     }
-    fb.present(desktop.render(&mut session));
+    fb.present(desktop.render(&mut session).0);
     { let (u, _) = heap::stats(); serial::write_line(&format!("[ ok ] First frame presented ({} KiB of kernel heap in use, {} KiB of it block cache)", u / 1024, BC_BLOCKS.load(Ordering::Relaxed) as usize * aurafs::BLOCK / 1024)); }
     for l in desktop.take_trace() { if TEST_SERIAL { serial::write_line(&l); } }
 
@@ -3089,9 +3090,11 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             }
             Redraw::Full => {
                 let t0 = arch::idt::TICKS.load(Ordering::Relaxed);
-                fb.present(desktop.render(&mut session));
+                let (cv, rects) = desktop.render(&mut session);
+                fb.present_rects(cv, &rects);
                 let ms = (arch::idt::TICKS.load(Ordering::Relaxed) - t0) * 10;
-                if TEST_SERIAL { serial::write_line(&format!("frame: {} ({} ms)", desktop.status(), ms)); }
+                let px: usize = rects.iter().map(|r| (r.2 - r.0) * (r.3 - r.1)).sum();
+                if TEST_SERIAL { serial::write_line(&format!("frame: {} ({} ms, {} rect(s), {} kpx)", desktop.status(), ms, rects.len(), px / 1000)); }
             }
         }
         // Media (after this pass's frame, so the pointer is already settled):

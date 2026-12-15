@@ -1,6 +1,7 @@
 //! The screen. Either the linear framebuffer UEFI GOP hands over, or, when
 //! the firmware only offers Blt (virtio-gpu), a RAM screen buffer that a
 //! user-mode display driver shows (see `udrv` and `userland/src/bin/virtio-gpu.rs`).
+use aurora_gfx::damage::{Damage, Region};
 use aurora_gfx::Canvas;
 use core::sync::atomic::{AtomicU32, Ordering};
 use x86_64::instructions::interrupts::without_interrupts;
@@ -26,26 +27,36 @@ pub struct Framebuffer { pub ptr: *mut u32, pub w: usize, pub h: usize, pub stri
 
 /// What the kernel and the display driver share about a RAM screen buffer.
 pub struct Screen {
-    /// Union of the areas drawn since the driver last asked: (x0, y0, x1, y1).
+    /// Union of the areas drawn since the driver last asked: (x0, y0, x1, y1). `screen` op 1 (the first
+    /// interface; drivers that still use it update this whole rectangle).
     pub damage: Option<(u32, u32, u32, u32)>,
+    /// The same areas as up to `damage::MAX_RECTS` rectangles, handed out one at a time by `screen` op 3.
+    pub regions: Damage,
     /// Set after wake from sleep: the driver must set the device up again.
     pub reset: bool,
     /// Driver pid that showed the buffer, and how many updates it has taken.
     pub owner: u32, pub flushes: u64, pub announced: bool,
     pub phys: u64, pub w: u32, pub h: u32,
 }
-pub static SCREEN: spin::Mutex<Screen> = spin::Mutex::new(Screen { damage: None, reset: false, owner: 0, flushes: 0, announced: false, phys: 0, w: 0, h: 0 });
+pub static SCREEN: spin::Mutex<Screen> = spin::Mutex::new(Screen { damage: None, regions: Damage::new(0, 0), reset: false, owner: 0, flushes: 0, announced: false, phys: 0, w: 0, h: 0 });
 
 pub fn damage(x0: usize, y0: usize, x1: usize, y1: usize) {
     without_interrupts(|| {
         let mut s = SCREEN.lock();
         let r = (x0 as u32, y0 as u32, x1 as u32, y1 as u32);
         s.damage = Some(match s.damage { None => r, Some(d) => (d.0.min(r.0), d.1.min(r.1), d.2.max(r.2), d.3.max(r.3)) });
+        s.regions.add(Region::new(r.0, r.1, r.2, r.3));
     })
 }
 
 impl Framebuffer {
     pub fn present(&self, cv: &Canvas) { self.present_rect(cv, 0, 0, cv.w, cv.h) }
+
+    /// Copies the given rectangles (the damage of one frame). The magnifier redraws the whole screen once.
+    pub fn present_rects(&self, cv: &Canvas, rects: &[(usize, usize, usize, usize)]) {
+        if ZOOM.load(Ordering::Relaxed) > 1 { return self.present_zoomed(cv, ZOOM.load(Ordering::Relaxed) as usize); }
+        for &(x0, y0, x1, y1) in rects { self.present_rect(cv, x0, y0, x1, y1); }
+    }
 
     /// Copies only [x0,x1) x [y0,y1) - used for pointer moves.
     pub fn present_rect(&self, cv: &Canvas, x0: usize, y0: usize, x1: usize, y1: usize) {

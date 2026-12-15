@@ -804,6 +804,16 @@ pub mod drv {
             r => Damage::Rect(r as u32 & 0xFFFF, (r >> 16) as u32 & 0xFFFF, (r >> 32) as u32 & 0xFFFF, (r >> 48) as u32 & 0xFFFF),
         }
     }
+    /// The next damaged rectangle, one at a time (op 3); together they cover what [`damage`] would report as
+    /// one rectangle, so a driver sends the device less.
+    pub fn damage_next() -> Damage {
+        match syscall(SYS_SCREEN, 3, 0) {
+            0 => Damage::Nothing,
+            u64::MAX => Damage::Nothing,
+            r if r >> 63 == 1 => Damage::Reset,
+            r => Damage::Rect(r as u32 & 0xFFFF, (r >> 16) as u32 & 0xFFFF, (r >> 32) as u32 & 0xFFFF, (r >> 48) as u32 & 0xFFFF),
+        }
+    }
     /// Tells the kernel the screen is now on the display.
     pub fn shown() { syscall(SYS_SCREEN, 2, 0); }
 

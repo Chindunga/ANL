@@ -4,6 +4,7 @@ extern crate alloc;
 pub mod apps;
 pub mod canvas;
 pub mod chrome;
+pub mod damage;
 pub mod desktop;
 pub mod icons;
 pub mod lock;

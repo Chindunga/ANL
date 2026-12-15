@@ -3685,6 +3685,13 @@ q.run("cpu", r"out: [^\n]*features")
 # Programs use CPU 0 too while the kernel is idle (by now the process tests have kept both CPUs busy).
 if not re.search(r"out:   scheduler \d+ CPUs run programs; CPU 0 also runs them while the kernel is idle \([1-9]\d* ms so far\)", log()):
     failures.append("smp: programs never ran on CPU 0 while the kernel was idle")
+# Damage: by now Terminal has redrawn many times. Some frames must have presented only part of the screen,
+# and desktopd's check (test images) must not have found a change outside what a frame reported.
+partial_frames = [m for m in re.finditer(r"frame: [^\n]*\(\d+ ms, (\d+) rect\(s\), (\d+) kpx\)", log()) if int(m.group(2)) < 1024]
+if not partial_frames:
+    failures.append("damage: no frame presented less than the whole screen")
+for m in re.finditer(r"damage: \d+ pixels changed outside[^\n]*", log()):
+    failures.append(f"damage: {m.group(0)}")
 
 # Drag the Files window by its header.
 n = q.mark(); q.drag(900, 172, 780, 232); wait_for(r"wm: moved Files", n); wait_for("frame: ", n)

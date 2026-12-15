@@ -43,6 +43,7 @@ fn main() {
     if only == "look" { look(&mut d, &mut s); return; }
     if only == "perms" { perms(&mut d, &mut s); return; }
     if only == "disks" { disks(&mut d, &mut s); return; }
+    if only == "damage" { std::process::exit(damage(&mut d, &mut s)); }
     let t = Instant::now();
     d.render();
     println!("first frame {:?}", t.elapsed());
@@ -196,4 +197,66 @@ fn look(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     }
     d.set_look(1, None); d.set_theme(true);
     d.render(); save(&d.back, "look-bloom-dark");
+}
+
+/// Presents only the damage the desktop reports into a simulated screen, as the kernel does, and checks after
+/// every step that the screen shows exactly the desktop's picture. Exit code 1 on any difference.
+fn damage(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
+    use aurora_gfx::Redraw;
+    d.verify_damage = true;
+    d.render();
+    let _ = d.take_damage();
+    let (w, h) = (d.back.w, d.back.h);
+    let mut screen = d.back.px.clone();
+    let (mut frames, mut partial, mut copied, mut bad) = (0u64, 0u64, 0u64, 0u64);
+    let mut step = |d: &mut Desktop, what: &str, r: Redraw| {
+        let rects: Vec<(usize, usize, usize, usize)> = match r {
+            Redraw::None => Vec::new(),
+            Redraw::Cursor => vec![d.update_cursor()],
+            Redraw::Full => {
+                d.render();
+                frames += 1;
+                let v = d.take_damage();
+                if !(v.len() == 1 && v[0].x0 == 0 && v[0].y0 == 0 && v[0].x1 as usize == w && v[0].y1 as usize == h) { partial += 1; }
+                v.iter().map(|r| (r.x0 as usize, r.y0 as usize, r.x1 as usize, r.y1 as usize)).collect()
+            }
+        };
+        for (x0, y0, x1, y1) in rects {
+            for y in y0..y1.min(h) {
+                screen[y * w + x0..y * w + x1.min(w)].copy_from_slice(&d.back.px[y * w + x0..y * w + x1.min(w)]);
+                copied += (x1.min(w) - x0) as u64;
+            }
+        }
+        let diff = screen.iter().zip(d.back.px.iter()).filter(|(a, b)| a != b).count();
+        if diff > 0 { bad += 1; println!("FAIL after {what}: {diff} pixels on the screen differ from the picture"); screen.copy_from_slice(&d.back.px); }
+        for l in d.trace.drain(..) { if l.starts_with("damage:") { println!("  {what}: {l}"); } }
+    };
+    let ev = |d: &mut Desktop, s: &mut Session<RamDisk, Sim>, e: Event| d.handle(e, s);
+    for k in 0..5 { let r = d.print(&[format!("process output line {k}")]); step(d, "print", r); }
+    for m in 31..34 { d.set_clock(format!("Sun 29 Nov  08:{m}")); step(d, "clock", Redraw::Full); }
+    for (x, y) in [(200, 300), (210, 310), (700, 400), (701, 402)] { let r = ev(d, s, Event::Pointer { x, y }); step(d, "pointer", r); }
+    let r = ev(d, s, Event::Pointer { x: 200, y: 300 }); step(d, "pointer", r);
+    let r = ev(d, s, Event::Button(true)); step(d, "press", r);
+    let r = ev(d, s, Event::Button(false)); step(d, "release", r);
+    for c in "look".chars() { let r = ev(d, s, Event::Key(Key::Char(c))); step(d, "type", r); }
+    let r = ev(d, s, Event::Key(Key::Enter)); step(d, "enter", r);
+    d.set_clock("Sun 29 Nov  08:40".into());
+    let r = d.print(&["output and a clock change in one frame".into()]); step(d, "print+clock", r);
+    let r = ev(d, s, Event::Key(Key::ToggleFind)); step(d, "find", r);
+    for c in "notes".chars() { let r = ev(d, s, Event::Key(Key::Char(c))); step(d, "find type", r); }
+    d.set_clock("Sun 29 Nov  08:41".into()); step(d, "clock under find", Redraw::Full);
+    let r = ev(d, s, Event::Key(Key::Escape)); step(d, "find close", r);
+    // Drag the Files window by its header, then print while it overlaps Terminal.
+    let r = ev(d, s, Event::Pointer { x: 900, y: 172 }); step(d, "pointer", r);
+    let r = ev(d, s, Event::Button(true)); step(d, "press", r);
+    for k in 1..=6 { let r = ev(d, s, Event::Pointer { x: 900 - k * 40, y: 172 + k * 10 }); step(d, "drag", r); }
+    let r = ev(d, s, Event::Button(false)); step(d, "release", r);
+    let r = d.print(&["output under an overlapping window".into()]); step(d, "print under", r);
+    d.set_theme(true); step(d, "theme", Redraw::Full);
+    let r = ev(d, s, Event::Key(Key::Lock)); step(d, "lock", r);
+    d.set_clock("Sun 29 Nov  08:42".into()); step(d, "clock locked", Redraw::Full);
+    let r = d.print(&["output while locked".into()]); step(d, "print locked", r);
+    println!("damage: {frames} frames, {partial} with partial damage, {} kpixels copied (whole screen each time: {} kpixels), {} check misses, {bad} bad frames",
+        copied / 1000, frames * (w * h) as u64 / 1000, d.damage_misses);
+    if bad > 0 || d.damage_misses > 0 { 1 } else { 0 }
 }

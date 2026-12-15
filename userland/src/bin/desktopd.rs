@@ -125,6 +125,8 @@ extern "C" fn run() -> ! {
         let o = match Cmd::get(&mut r) {
             Some(c @ Cmd::Init { .. }) => {
                 desk = remote::make(&c, Fonts::new(FONT_REGULAR, FONT_SEMIBOLD, FONT_MONO), &mut p);
+                // Test images check every partial redraw against the previous picture (see `Desktop::render`).
+                if let Some(d) = desk.as_mut() { d.verify_damage = cfg!(feature = "test-units"); }
                 desk.as_mut().map(|d| remote::apply(d, Cmd::IdleReset, &mut p, &pic))
             }
             Some(Cmd::PicRoom(px)) => {

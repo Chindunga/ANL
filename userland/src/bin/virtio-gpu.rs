@@ -261,7 +261,8 @@ fn main() -> i32 {
     let (mut updates, mut pixels) = (0u64, 0u64);
     let mut reported = false;
     loop {
-        match drv::damage() {
+        // Rectangle by rectangle: a frame that changed a corner and the clock sends two small updates.
+        match drv::damage_next() {
             Damage::Nothing => sleep(10),
             Damage::Reset => {
                 if let Err(e) = bring_up(&mut g, notify, mul, false) { return fail(e); }

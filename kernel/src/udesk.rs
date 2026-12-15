@@ -66,6 +66,8 @@ pub struct Remote {
     served: u32,
     pic_cap: u64,
     pub back: Canvas,
+    /// The kernel's copy is new (first picture, other size, other `desktopd`): the next render copies all of it.
+    fresh: bool,
     pub cursor: (i32, i32),
     pub zoom: u32,
     pub locked: bool,
@@ -92,7 +94,7 @@ impl Remote {
         // meanwhile, and the application processors stay free for programs (a video decoder above all).
         if smp::online() > 1 { proc::set_pin(pid, 0); }
         proc::release(pid);
-        let mut r = Remote { pid, ctl: 0, seq: 0, served: 0, pic_cap: 0, back: Canvas::new(1, 1, Default::default()), cursor: ((w / 2) as i32, (h / 2) as i32), zoom: 1,
+        let mut r = Remote { pid, ctl: 0, seq: 0, served: 0, pic_cap: 0, back: Canvas::new(1, 1, Default::default()), fresh: true, cursor: ((w / 2) as i32, (h / 2) as i32), zoom: 1,
             locked: false, last_input: 0, ticked: 0, status: String::new(), trace: Vec::new(), media_requests: Vec::new() };
         proc::kernel_send(pid, &[ipc::MSG_HELLO]);
         let t0 = now_ms();
@@ -214,7 +216,7 @@ impl Remote {
         self.media_requests.extend(o.media_requests.iter().copied());
         self.pic_cap = c.pic_cap;
         let (w, h) = (c.back_w.min(ipc::SCREEN_MAX_SIDE) as usize, c.back_h.min(ipc::SCREEN_MAX_SIDE) as usize);
-        if (self.back.w, self.back.h) != (w, h) && w > 0 && h > 0 { self.back = Canvas::new(w, h, Default::default()); }
+        if (self.back.w, self.back.h) != (w, h) && w > 0 && h > 0 { self.back = Canvas::new(w, h, Default::default()); self.fresh = true; }
     }
 
     /// Copies rows `y0..y1`, columns `x0..x1` of the desktop's picture into the kernel's copy.
@@ -325,20 +327,45 @@ impl Screen {
     pub fn idle_reset(&mut self, p: &mut dyn Provider) {
         match self { Screen::Local(d) => d.idle_ms = 0, _ => { self.go(Cmd::IdleReset, p); } }
     }
-    /// Draws everything and returns the picture to present.
-    pub fn render(&mut self, p: &mut dyn Provider) -> &Canvas {
+    /// Draws everything; returns the picture and the rectangles of it that changed (the whole picture when
+    /// the desktop could not say, or the kernel's copy of it is new).
+    pub fn render(&mut self, p: &mut dyn Provider) -> (&Canvas, Vec<(usize, usize, usize, usize)>) {
+        let mut rects: Vec<(usize, usize, usize, usize)> = Vec::new();
         if let Screen::Remote(r, _) = self {
             let before = r.pid;
-            if self.go(Cmd::Render, p).is_some() {
+            if let Some(o) = self.go(Cmd::Render, p) {
                 if let Screen::Remote(r, _) = self {
                     // A desktopd started in place of one that failed draws its first picture now.
-                    if r.pid != before { let _ = r.cmd(Cmd::Render, p); }
+                    let mut damage = o.damage;
+                    if r.pid != before { damage = r.cmd(Cmd::Render, p).map(|o| o.damage).unwrap_or_default(); r.fresh = true; }
                     let (w, h) = (r.back.w, r.back.h);
-                    r.pull(0, 0, w, h);
+                    let partial = !r.fresh && !damage.is_empty() && damage.len() <= aurora_gfx::damage::MAX_RECTS;
+                    if partial {
+                        for (x0, y0, x1, y1) in damage {
+                            let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, (x1 as usize).min(w), (y1 as usize).min(h));
+                            if x0 >= x1 || y0 >= y1 { continue; }
+                            if !r.pull(x0, y0, x1, y1) { rects.clear(); break; }
+                            rects.push((x0, y0, x1, y1));
+                        }
+                    }
+                    if rects.is_empty() {
+                        if r.pull(0, 0, w, h) { r.fresh = false; }
+                        rects.push((0, 0, w, h));
+                    }
                 }
             }
         }
-        match self { Screen::Local(d) => d.render(), Screen::Remote(r, _) => &r.back }
+        match self {
+            Screen::Local(d) => {
+                d.render();
+                let rects = d.take_damage().iter().map(|r| (r.x0 as usize, r.y0 as usize, r.x1 as usize, r.y1 as usize)).collect();
+                (&d.back, rects)
+            }
+            Screen::Remote(r, _) => {
+                if rects.is_empty() { rects.push((0, 0, r.back.w, r.back.h)); }
+                (&r.back, rects)
+            }
+        }
     }
     /// Moves the pointer sprite; the region to present from [`Screen::back`].
     pub fn update_cursor(&mut self, p: &mut dyn Provider) -> (usize, usize, usize, usize) {

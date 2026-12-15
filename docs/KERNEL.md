@@ -988,8 +988,8 @@ magnifier, lock state, trace lines, Player requests); `gfx/src/wire.rs` encodes 
 desktop makes into a request the kernel answers with its own `Provider`, so the checks are the same as for the
 kernel's desktop. The calls that carry secrets (sign-in, enrolment, PIN changes, unlocking, backups) go by name
 only and are kept out of history and echo as before. While `desktopd` works on a command the kernel serves its
-calls; when it is done the kernel copies the dirty part of its picture (`proc::peek`) into its own copy and
-presents that. A Player picture goes the other way, into a buffer `desktopd` grows on request.
+calls; when it is done the kernel copies the damaged rectangles of its picture (`proc::peek`) into its own copy
+and presents only those (see [Graphics pipeline](GRAPHICS.md) for how damage is tracked and checked). A Player picture goes the other way, into a buffer `desktopd` grows on request.
 
 What `desktopd` sends is untrusted: lengths are capped, the picture size cannot pass 7680 on a side, and a
 damaged control block or 15 s without progress ends it. The kernel then starts another one with the screen

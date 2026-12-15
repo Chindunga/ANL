@@ -20,7 +20,8 @@
 //! for more room first). Each field is written by one side only.
 
 pub const MAGIC: u32 = 0x4B53_4544; // "DESK"
-pub const VERSION: u32 = 1;
+/// 2: `Render` reports the damaged rectangles.
+pub const VERSION: u32 = 2;
 /// Messages from the kernel (the first byte; sender pid 0).
 pub const MSG_HELLO: u8 = 1;
 pub const MSG_WAKE: u8 = 2;

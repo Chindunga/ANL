@@ -48,6 +48,9 @@ pub struct Outcome {
     pub status: String,
     pub trace: Vec<String>,
     pub media_requests: Vec<MediaCtl>,
+    /// After `Render`: the rectangles that changed (x0, y0, x1, y1), at most `damage::MAX_RECTS`; the whole
+    /// screen when everything did.
+    pub damage: Vec<(u32, u32, u32, u32)>,
 }
 
 impl Wire for App {
@@ -145,11 +148,11 @@ impl Wire for Cmd {
 impl Wire for Outcome {
     fn put(&self, w: &mut W) {
         self.redraw.put(w); self.rect.put(w); self.media.put(w); self.cursor.0.put(w); self.cursor.1.put(w); self.zoom.put(w);
-        self.locked.put(w); self.last_input.put(w); self.status.put(w); self.trace.put(w); self.media_requests.put(w);
+        self.locked.put(w); self.last_input.put(w); self.status.put(w); self.trace.put(w); self.media_requests.put(w); self.damage.put(w);
     }
     fn get(r: &mut R) -> Option<Self> {
         Some(Outcome { redraw: r.get()?, rect: r.get()?, media: r.get()?, cursor: (r.get()?, r.get()?), zoom: r.get()?, locked: r.get()?,
-            last_input: r.get()?, status: r.get()?, trace: r.get()?, media_requests: r.get()? })
+            last_input: r.get()?, status: r.get()?, trace: r.get()?, media_requests: r.get()?, damage: r.get()? })
     }
 }
 impl Wire for (u32, u32, u32, u32) {
@@ -177,7 +180,7 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
         Cmd::EnsureOpen(a) => { d.ensure_open(a, p); Redraw::Full }
         Cmd::Carry { cursor, zoom } => { d.cursor = cursor; d.zoom = zoom; Redraw::None }
         Cmd::IdleReset => { d.idle_ms = 0; Redraw::None }
-        Cmd::Render => { d.render(); o.status = d.status(); Redraw::None }
+        Cmd::Render => { d.render(); o.damage = d.take_damage().iter().map(|r| r.tuple()).collect(); o.status = d.status(); Redraw::None }
         Cmd::UpdateCursor => { o.rect = Some(rect32(d.update_cursor())); Redraw::None }
         Cmd::Media { frame, pos_ms, playing, ended, presented, dropped, levels, error, audio_failed } => {
             let px = frame.and_then(|(w, h)| { let n = w as usize * h as usize; (n <= pic.len()).then(|| (&pic[..n], w as usize, h as usize)) });
@@ -231,7 +234,7 @@ mod tests {
             assert_eq!(w.0, w2.0);
         }
         let o = Outcome { redraw: 2, rect: Some((1, 2, 3, 4)), media: 1, cursor: (5, -6), zoom: 2, locked: true, last_input: 77,
-            status: "s".into(), trace: vec!["t".into()], media_requests: vec![MediaCtl::Stop] };
+            status: "s".into(), trace: vec!["t".into()], media_requests: vec![MediaCtl::Stop], damage: vec![(0, 0, 8, 8), (9, 9, 10, 10)] };
         let mut w = W::new(); o.put(&mut w);
         assert_eq!(Outcome::get(&mut R::new(&w.0)), Some(o));
         assert!(Cmd::get(&mut R::new(&[99])).is_none());
