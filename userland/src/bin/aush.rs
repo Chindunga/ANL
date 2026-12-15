@@ -70,7 +70,10 @@ impl Shell {
         req.push(id);
         req.extend_from_slice(self.cwd.as_bytes());
         for a in args { req.push(0); req.extend_from_slice(a.as_bytes()); }
-        let n = call(&req, &mut self.reply);
+        let n = match call_result(&req, &mut self.reply) {
+            Ok(n) => n,
+            Err(e) => { self.out.push_str("aush: the call failed: "); self.out.push_str(e.text()); self.out.push('\n'); return; }
+        };
         let body = String::from_utf8_lossy(&self.reply[..n]).into_owned();
         let (head, lines) = body.split_once('\0').unwrap_or((body.as_str(), ""));
         let mut h = head.split('\n');

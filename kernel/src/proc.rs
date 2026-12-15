@@ -1046,7 +1046,8 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                         && sp.user_buffer(f.rdx, f.r10, true)
                 }
             });
-            if !valid { f.rax = u64::MAX; return rsp; }
+            // Fault, so a buffer swapped to disk is fetched and the call restarted (see `syscall_rust`).
+            if !valid { f.rax = Errno::Fault.ret(); return rsp; }
             t.req = (f.rdi, f.rsi, f.rdx, f.r10);
             t.taken = false;
             t.call_at = TICKS.load(Ordering::Relaxed);
@@ -1653,6 +1654,20 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             t.nice = value as i8;
             rsp
         }
+        sysabi::SYS_OVERCOMMIT => {
+            let (me, uid) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.uid) };
+            if me == 0 { f.rax = Errno::Perm.ret(); return rsp; }
+            let old = OVERCOMMIT.load(Ordering::Relaxed);
+            let (mode, ratio) = (f.rdi, f.rsi);
+            if mode == sysabi::OVERCOMMIT_QUERY { f.rax = old; return rsp; }
+            if uid != 0 { f.rax = Errno::Perm.ret(); return rsp; }
+            if mode > sysabi::OVERCOMMIT_ALWAYS || (mode == sysabi::OVERCOMMIT_HEURISTIC && !(100..=sysabi::OVERCOMMIT_RATIO_MAX).contains(&ratio)) { f.rax = Errno::Inval.ret(); return rsp; }
+            let ratio = if mode == sysabi::OVERCOMMIT_HEURISTIC { ratio } else { old >> 8 };
+            OVERCOMMIT.store(mode | ratio << 8, Ordering::Relaxed);
+            crate::serial::write_line(&format!("proc: commit policy {} ratio {}%, limit {} pages", ["heuristic", "strict", "always"][mode as usize], ratio, commit_limit()));
+            f.rax = old;
+            rsp
+        }
         sysabi::SYS_CPU_SHARES => {
             let (me, uid) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.uid) };
             if me == 0 { f.rax = Errno::Perm.ret(); return rsp; }
@@ -1761,7 +1776,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                 sysabi::STAT_PREEMPTS => PREEMPTS.load(Ordering::Relaxed),
                 sysabi::STAT_BELLS => BELLS.load(Ordering::Relaxed),
                 sysabi::STAT_COMMITTED => committed(&s),
-                sysabi::STAT_COMMIT_LIMIT => sysabi::COMMIT_LIMIT_PAGES,
+                sysabi::STAT_COMMIT_LIMIT => commit_limit(),
                 sysabi::STAT_SYNC_RECLAIMED => SYNC_RECLAIMED.load(Ordering::Relaxed),
                 sysabi::STAT_DISK_WRITES => crate::swap::DISK_WRITES.load(Ordering::Relaxed),
                 sysabi::STAT_BC_HITS..=sysabi::STAT_BC_DEV_READS => crate::bcache_stats()[(f.rdi - sysabi::STAT_BC_HITS) as usize],
@@ -1898,6 +1913,18 @@ fn user_in_use(s: &Sched) -> u64 {
     s.tasks.iter().flatten().filter(|t| t.state != State::Dead && !t.service).filter_map(|t| t.space.as_ref()).map(|sp| sp.pages() as u64).sum::<u64>() + crate::shm::total_pages()
 }
 /// Pages promised to all processes: their mappings (whether touched or not) and grown heaps, plus shared objects.
+/// Commit policy (`overcommit`): mode and ratio in percent.
+static OVERCOMMIT: AtomicU64 = AtomicU64::new(sysabi::OVERCOMMIT_HEURISTIC | sysabi::OVERCOMMIT_RATIO_DEFAULT << 8);
+/// The most pages all processes may be promised under the current policy and swap space.
+fn commit_limit() -> u64 {
+    let p = OVERCOMMIT.load(Ordering::Relaxed);
+    let swap = crate::swap::DISK_CAPACITY.load(Ordering::Relaxed);
+    match p & 0xff {
+        sysabi::OVERCOMMIT_STRICT => sysabi::USER_BUDGET_PAGES + swap,
+        sysabi::OVERCOMMIT_ALWAYS => u64::MAX,
+        _ => sysabi::USER_BUDGET_PAGES * (p >> 8) / 100 + swap,
+    }
+}
 fn committed(s: &Sched) -> u64 {
     s.tasks.iter().flatten().filter(|t| t.state != State::Dead && !t.service && t.space.is_some()).map(|t| t.space.as_ref().unwrap().mapped + t.heap).sum::<u64>() + crate::shm::total_pages()
 }
@@ -2311,7 +2338,7 @@ fn serve_memory_of(only: Option<u32>, spawner: &mut dyn FnMut(&str, Option<&[u8]
                     let eager = flags & sysabi::MAP_POPULATE != 0 || huge;
                     // Global commit accounting: lazy pages count too, so many untouched mappings cannot promise far more than exists.
                     let may_wait = mem_may_wait(&mut s, i);
-                    let room = if committed(&s) + pages > sysabi::COMMIT_LIMIT_PAGES { Room::Refused } else if eager { make_room_wait(&mut s, pid, pages, may_wait) } else { Room::Ok };
+                    let room = if committed(&s).saturating_add(pages) > commit_limit() { Room::Refused } else if eager { make_room_wait(&mut s, pid, pages, may_wait) } else { Room::Ok };
                     let Some(t) = s.tasks[i].as_mut() else { continue };
                     if t.state == State::Dead { continue; }
                     // Pages were taken from running programs: try again once the kernel task has freed them.
@@ -2416,7 +2443,7 @@ fn serve_memory_of(only: Option<u32>, spawner: &mut dyn FnMut(&str, Option<&[u8]
                         // A shared copy that exists already costs nothing new.
                         let fresh = !shared || !crate::shm::file_shared(&key);
                         let need = if shared { (b.len() as u64).div_ceil(4096) } else { pages };
-                        let room = if !fresh { Room::Ok } else if committed(&s) + need > sysabi::COMMIT_LIMIT_PAGES { Room::Refused } else { make_room(&mut s, j.pid, need) };
+                        let room = if !fresh { Room::Ok } else if committed(&s).saturating_add(need) > commit_limit() { Room::Refused } else { make_room(&mut s, j.pid, need) };
                         let Some(t) = s.tasks[i].as_mut() else { return };
                         if t.state == State::Dead { return; }
                         if room != Room::Ok { Errno::NoMem.ret() } else if shared {

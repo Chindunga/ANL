@@ -249,7 +249,14 @@ Limits:
 
 ### Global commit accounting
 
-The kernel counts the pages promised to all processes: every mapping, touched or not, grown heaps and shared objects. A new mapping that would take this past `COMMIT_LIMIT_PAGES` (four times the 48 MiB user budget, 192 MiB) is refused with `NoMem`, so untouched mappings cannot promise far more memory than exists. Below the limit the per-user budget, reclaim and the out-of-memory policy work as before. `mem_stat` selectors 20 and 21 return the committed pages and the limit. Program `lazymap` builds a chain of processes that each map 16 MiB without touching it, and reports where the kernel refused.
+The kernel counts the pages promised to all processes: every mapping, touched or not, grown heaps and shared objects. A new mapping that would take this past the commit limit is refused with `NoMem`, so untouched mappings cannot promise far more memory than exists. Below the limit the per-user budget, reclaim and the out-of-memory policy work as before. `mem_stat` selectors 20 and 21 return the committed pages and the limit. Program `lazymap` builds a chain of processes that each map 16 MiB without touching it, and reports where the kernel refused.
+
+The limit follows the commit policy and the swap space (ABI 1.13). `overcommit(mode, ratio)` (0xb2) reads it
+(mode 255) or, as the admin, sets it: heuristic (0, the default) allows the 48 MiB user budget times `ratio`
+percent (100 to 1000, default 300) plus the swap space; strict (1) allows the budget plus the swap space, so every
+promised page can be backed by memory or disk; always (2) sets no system-wide limit (the per-process limits still
+apply). The swap space is the 12 MiB of `/var/swap` clusters, or the claimed swap partition's slots. Each change is
+logged; `vmpolicy` tests it. With the defaults and no swap partition the limit is 156 MiB.
 
 The limit is fixed: it is not scaled to installed memory or swap size, and there is no strict (no overcommit) mode.
 

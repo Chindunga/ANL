@@ -343,7 +343,7 @@ pub const fn since(nr: u64) -> Option<u32> {
         SYS_UNVEIL => 8,
         SYS_SETUID => 9,
         SYS_POWER => 10,
-        SYS_SIGMASK | SYS_ARGS | SYS_EXEC | SYS_CPU_SHARES => 13,
+        SYS_SIGMASK | SYS_ARGS | SYS_EXEC | SYS_CPU_SHARES | SYS_OVERCOMMIT => 13,
         _ => return None,
     })
 }
@@ -356,7 +356,7 @@ pub const fn needs(nr: u64, a3: u64, a4: u64) -> u32 {
         | SYS_GETRANDOM | SYS_SIGRETURN | SYS_WAIT | SYS_FUTEX | SYS_RLIMIT_CPU | SYS_RESTRICT | SYS_ABI_QUERY | SYS_UNVEIL | SYS_SETUID | SYS_ARGS => 0,
         SYS_SAY | SYS_READ => ALLOW_CONSOLE,
         SYS_MMAP if a4 & MAP_FILE != 0 => ALLOW_FILES,
-        SYS_MEM_GROW | SYS_MEM_SHRINK | SYS_SET_TLS | SYS_MMAP | SYS_MUNMAP | SYS_MPROTECT | SYS_SHM_OPEN | SYS_SHM_UNLINK | SYS_PAGEOUT => ALLOW_MEMORY,
+        SYS_MEM_GROW | SYS_MEM_SHRINK | SYS_SET_TLS | SYS_MMAP | SYS_MUNMAP | SYS_MPROTECT | SYS_SHM_OPEN | SYS_SHM_UNLINK | SYS_PAGEOUT | SYS_OVERCOMMIT => ALLOW_MEMORY,
         SYS_CALL | SYS_CALL_ASYNC | SYS_MSYNC => ALLOW_FILES,
         SYS_SPAWN | SYS_EXEC if a3 & SPAWN_PATH != 0 => ALLOW_PROC | ALLOW_FILES,
         SYS_SPAWN | SYS_EXEC | SYS_THREAD => ALLOW_PROC,
@@ -465,8 +465,18 @@ pub const STAT_WAKE_AVG_US: u64 = 33;
 pub const STAT_WAKE_MAX_US: u64 = 34;
 pub const STAT_PREEMPTS: u64 = 35;
 pub const STAT_BELLS: u64 = 36;
-/// No new mapping may take the pages promised to all processes past this (four times the user budget).
-pub const COMMIT_LIMIT_PAGES: u64 = 4 * USER_BUDGET_PAGES;
+/// `overcommit(mode, ratio)` (ABI 1.13): the policy for pages promised to all processes. `OVERCOMMIT_HEURISTIC`
+/// (the default) allows the user budget times `ratio` percent plus the swap space; `OVERCOMMIT_STRICT` allows the
+/// budget plus the swap space, so every promised page can be backed; `OVERCOMMIT_ALWAYS` sets no system-wide limit
+/// (per-process limits still apply). `mode` `OVERCOMMIT_QUERY` changes nothing; changing it needs the admin.
+/// Returns the previous mode in the low 8 bits and the previous ratio above them.
+pub const SYS_OVERCOMMIT: u64 = 0xb2;
+pub const OVERCOMMIT_HEURISTIC: u64 = 0;
+pub const OVERCOMMIT_STRICT: u64 = 1;
+pub const OVERCOMMIT_ALWAYS: u64 = 2;
+pub const OVERCOMMIT_QUERY: u64 = 255;
+pub const OVERCOMMIT_RATIO_DEFAULT: u64 = 300;
+pub const OVERCOMMIT_RATIO_MAX: u64 = 1000;
 /// `pageout` flag: also move pages that do not compress (they wait uncompressed for the disk).
 pub const PAGEOUT_FORCE: u64 = 1;
 /// Limits: pages and regions one process may map with `mmap`, pages in one shared object, objects in the system.
@@ -886,6 +896,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_MEM_SHRINK, name: "mem_shrink", args: "pages", class: Class::Memory, who: Who::Any, about: "release the newest anonymous pages (ABI 1.2)" },
     Sys { nr: SYS_SPAWN, name: "spawn", args: "name, len, flags, handle", class: Class::Process, who: Who::Any, about: "start a signed system program as a child of the caller (same user, at most 8 children); with SPAWN_PATH, a signed program or package file by absolute path, read with the caller's access (ABI 1.5); with SPAWN_HANDLE the handle in the fourth argument moves to the child as its handle 0 (ABI 1.6); with SPAWN_ARGS the fifth and sixth arguments are its argument and environment block (ABI 1.13); returns its pid" },
     Sys { nr: SYS_EXEC, name: "exec", args: "name, len, flags, _, args, args_len", class: Class::Process, who: Who::Any, about: "replace the calling program with a signed system program, or with SPAWN_PATH a signed program or package file read with the caller's rights; keeps pid, parent, group, session, handles, filter and path limits; SPAWN_ARGS as for spawn; only from a single-threaded process (ABI 1.13)" },
+    Sys { nr: SYS_OVERCOMMIT, name: "overcommit", args: "mode, ratio", class: Class::Memory, who: Who::Any, about: "read (mode 255) or, as the admin, set the commit policy: 0 heuristic (budget x ratio% + swap, default 300), 1 strict (budget + swap), 2 no system-wide limit; returns the previous mode | ratio << 8 (ABI 1.13)" },
     Sys { nr: SYS_CPU_SHARES, name: "cpu_shares", args: "uid, shares", class: Class::Process, who: Who::Any, about: "read (shares 0) or, as the admin, set an account's CPU weight (16..=16384, default 1024), which its busy programs share; returns the previous weight (ABI 1.13)" },
     Sys { nr: SYS_ARGS, name: "args", args: "buf, len", class: Class::Process, who: Who::Any, about: "copy the caller's argument and environment block (NUL-separated arguments, an empty entry, then NAME=value entries) into buf; returns its whole length (ABI 1.13)" },
     Sys { nr: SYS_WAIT, name: "wait", args: "pid, status, flags", class: Class::Process, who: Who::Any, about: "collect a finished child (pid 0 = any); 64-bit exit code written to status; WNOHANG avoids blocking; WNOTIFY asks for an `exit <pid>` message from pid 0 whenever a child ends (ABI 1.5); WUNTRACED and WCONTINUED also report a child that stopped or continued, as pid + WAIT_STOPPED or WAIT_CONTINUED with the signal as status (ABI 1.13)" },

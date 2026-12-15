@@ -126,6 +126,8 @@
 - Priority-inheritance locks (ABI 1.13): `futex` operations `FUTEX_LOCK_PI` and `FUTEX_UNLOCK_PI`, `getid` `ID_CLASS`, and `PiMutex` in the userland library. The owner runs at least at its waiters' class and hands the lock straight to the highest one. New test program `pitest`. The `process` suite gives `spawner` 15 s instead of 5, since `burn` alone takes 3.
 - Per-user CPU shares (ABI 1.13): the busy programs of one account share its CPU weight, so starting more programs does not take CPU from other accounts; `cpu_shares` (0xb1) reads a weight, and the admin sets it. New test program `sharetest`, run in `process` as a user and as the admin.
 - `wait` reports stopped and continued children with `WUNTRACED` and `WCONTINUED` (ABI 1.13), and the parent gets CHLD for each stop and continue. `sigtest` checks each is reported once.
+- Commit policy (ABI 1.13): `overcommit` (0xb2) sets heuristic (user budget times a ratio, default 300%, plus swap), strict (budget plus swap) or no system-wide limit; the limit now grows with a swap partition. The default limit is 156 MiB instead of a fixed 192 MiB. New test program `vmpolicy`.
+- Fixed: the shell could panic on the first command after its memory was reclaimed while it waited (seen after `memprobe`): `call` and `read` refused a buffer on a swapped-out page. The kernel now brings such pages back before checking a buffer (from memory at once, from disk by restarting the call), those calls fail with `Fault` instead of -1, and the shell reports a failed call instead of panicking.
 - `msgsend` (test program) skips a pid that already ended when it looks for the process started before it, so a timed service starting in between no longer breaks the `prism` test.
 
 ## 0.11.0 "Prism" (tagged release, 2026-12-01)

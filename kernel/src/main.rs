@@ -345,7 +345,7 @@ fn start_storage(drivers: &mut udrv::Drivers, pci: &mut [drivers::pci::Dev], log
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 83] = [
+static PROGRAMS: [(&str, &[u8]); 84] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -423,6 +423,7 @@ static PROGRAMS: [(&str, &[u8]); 83] = [
     ("argv", include_bytes!("../../target/signed/argv")),
     ("pitest", include_bytes!("../../target/signed/pitest")),
     ("sharetest", include_bytes!("../../target/signed/sharetest")),
+    ("vmpolicy", include_bytes!("../../target/signed/vmpolicy")),
     ("rttest", include_bytes!("../../target/signed/rttest")),
     ("rtspin", include_bytes!("../../target/signed/rtspin")),
     ("execer", include_bytes!("../../target/signed/execer")),

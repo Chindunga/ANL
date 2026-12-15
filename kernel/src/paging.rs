@@ -342,6 +342,17 @@ impl Space {
                 p += 4096;
             }
         }
+        // Pages swapped out meanwhile come back: from memory now, from disk through the kernel task (the page is
+        // then wanted, and the call fails with Fault and restarts once it is in).
+        if !self.swapped.is_empty() {
+            #[allow(invalid_reference_casting)]
+            let me = unsafe { &mut *(self as *const Space as *mut Space) };
+            let mut p = ptr & !0xFFF;
+            while p <= last {
+                if me.swapped.contains_key(&p) && !matches!(me.fault_in(p, write, false), Fault::Mapped) { return false; }
+                p += 4096;
+            }
+        }
         let translate = |p| if write { self.translate_w(p) } else { self.translate(p) };
         if translate(ptr).is_none() { return false; }
         ((ptr & !0xFFF) + 4096..=last).step_by(4096).all(|page| translate(page).is_some())

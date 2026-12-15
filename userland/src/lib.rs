@@ -287,6 +287,8 @@ impl PiMutex {
 }
 /// The caller's scheduling class including what it inherits through `PiMutex` waiters.
 pub fn class() -> u64 { syscall(sysabi::SYS_GETID, sysabi::ID_CLASS, 0) }
+/// Reads (`OVERCOMMIT_QUERY`) or, as the admin, sets the commit policy; returns the previous (mode, ratio) (ABI 1.13).
+pub fn overcommit(mode: u64, ratio: u64) -> Result<(u64, u64), Errno> { checked(syscall(sysabi::SYS_OVERCOMMIT, mode, ratio)).map(|v| (v & 0xff, v >> 8)) }
 /// Reads (`shares` 0) or, as the admin, sets an account's CPU weight; returns the previous one (ABI 1.13).
 pub fn cpu_shares(uid: u32, shares: u64) -> Result<u64, Errno> { checked(syscall(sysabi::SYS_CPU_SHARES, uid as u64, shares)) }
 /// Sets the scheduling class (0 low, 1 normal, 2 high: admin only) of `pid` (0 = self); returns the old class.
@@ -404,7 +406,11 @@ pub fn say_all(mut b: &[u8]) {
     }
 }
 /// Blocks until the console delivers a line; returns its length.
-pub fn read_line(buf: &mut [u8]) -> usize { syscall(SYS_READ, buf.as_mut_ptr() as u64, buf.len() as u64) as usize }
+/// Reads a console line into `buf`; returns its length (0 if the call failed).
+pub fn read_line(buf: &mut [u8]) -> usize {
+    let n = syscall(SYS_READ, buf.as_mut_ptr() as u64, buf.len() as u64);
+    if sysabi::is_error(n) || n == u64::MAX { 0 } else { (n as usize).min(buf.len()) }
+}
 /// Hands a request to the system service without waiting (ABI 1.7). The answer arrives as a message on the
 /// channel of `h` (read it on the other end): `tag`, the answer's full length, then up to 4088 bytes of it.
 pub fn call_async(req: &[u8], h: u32, tag: u32) -> Result<(), Errno> {
@@ -455,8 +461,13 @@ pub fn fs_unwatch(h: u32) -> Result<(), Errno> {
 }
 
 /// Sends one request to the kernel system service and waits for the answer.
-pub fn call(req: &[u8], reply: &mut [u8]) -> usize {
-    syscall4(SYS_CALL, req.as_ptr() as u64, req.len() as u64, reply.as_mut_ptr() as u64, reply.len() as u64) as usize
+/// Sends a request to the kernel's call service; returns the reply's length (0 if the call failed).
+pub fn call(req: &[u8], reply: &mut [u8]) -> usize { call_result(req, reply).unwrap_or(0) }
+/// As `call`, with the error.
+pub fn call_result(req: &[u8], reply: &mut [u8]) -> Result<usize, Errno> {
+    let n = syscall4(SYS_CALL, req.as_ptr() as u64, req.len() as u64, reply.as_mut_ptr() as u64, reply.len() as u64);
+    if n == u64::MAX { return Err(Errno::Inval); }
+    checked(n).map(|n| (n as usize).min(reply.len()))
 }
 pub fn cpu() -> u64 { syscall(SYS_CPU, 0, 0) }
 

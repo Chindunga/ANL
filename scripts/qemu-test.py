@@ -1762,6 +1762,7 @@ def process_smoke():
                     r"rttest: timer scan only when due ok"]:
             require(pat, n)
         n = q.mark(); q.run("run sharetest", r"sharetest: done"); require(r"sharetest: own weight 1024", n); require(r"sharetest: setting a weight needs the admin", n)
+        n = q.mark(); q.run("run vmpolicy", r"vmpolicy: done"); require(r"vmpolicy: mode 0, ratio 300%, limit \d+ pages", n); require(r"vmpolicy: changing the policy needs the admin", n)
         # ABI 1.5: spawn of signed program and package files by path.
         q.run("dup /bin/hello /home/alice/hello"); q.run("dup /bin/hello /home/alice/renamed")
         n = q.mark(); q.run("run execer"); require(r"execer: done", n)
@@ -1780,6 +1781,10 @@ def process_smoke():
         n = q.mark(); q.run("run sharetest", r"sharetest: done", timeout=15)
         for pat in [r"sharetest: weight 8 refused", r"sharetest: equal weights: admin spinners ran \d+ ticks each, the user's one \d+",
                     r"sharetest: fair share ok", r"sharetest: user weight 128", r"sharetest: low weight ok", r"sharetest: weight restored"]:
+            require(pat, n)
+        n = q.mark(); q.run("run vmpolicy", r"vmpolicy: done")
+        for pat in [r"vmpolicy: limits follow the policy", r"vmpolicy: bad modes and ratios refused", r"vmpolicy: default restored",
+                    r"proc: commit policy strict ratio 300%"]:
             require(pat, n)
         if re.search(r"sharetest: [^\n]*BAD", log()):
             raise RuntimeError("CPU share test reported a failure")
@@ -1916,7 +1921,7 @@ def memory_smoke():
         n = q.mark(); q.run("run lazymap"); require(r"lazymap: done", n, 120)
         m = require(r"lazymap: mapping refused at (\d+) of (\d+) committed pages", n)
         m2 = require(r"lazymap: (\d+) mappings of 16 MiB were granted, using (\d+) more resident pages", n)
-        if not (8 <= int(m2.group(1)) <= 12 and int(m2.group(2)) < 2048):
+        if not (7 <= int(m2.group(1)) <= 10 and int(m2.group(2)) < 2048):
             raise RuntimeError(f"commit accounting out of range: {m.group(0)}; {m2.group(0)}")
         n = q.mark(); q.run("run swaptest"); require(r"swaptest: done", n, 90)
         time.sleep(0.5); q.shot("swap-and-huge-pages")
