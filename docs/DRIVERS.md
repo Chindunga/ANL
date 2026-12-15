@@ -202,7 +202,8 @@ Real captures: [sign-in](screenshots/qemu-36-virtio-signin.png),
 
 `userland/src/bin/e1000.rs` drives the Intel 8254x family (PCI 8086:100e, 100f,
 10d3, 153a, 10ea; one signed package per ID, all carrying the same program).
-The kernel no longer contains an Ethernet driver; its smoltcp stack talks to the
+The kernel no longer contains an Ethernet driver or a TCP/IP stack; the kernel's network
+code (`drivers/stack.rs`: the firewall and the frame copy to `netd`) talks to the
 program through a 132 KiB mailbox in the driver's DMA memory: a 4 KiB header
 (magic, kernel-chosen MAC, link, speed, reset epoch and acknowledgement,
 producer and consumer indices, heartbeat) and 32 transmit and 32 receive slots

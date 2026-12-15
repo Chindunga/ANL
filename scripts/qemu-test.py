@@ -2821,6 +2821,16 @@ def firewall_smoke():
             require(r"out: [^\n]*1 answer\(s\) from the cache, 1 asked of", n, 10)
         else:
             print("dns: QEMU's resolver did not answer here; cache check skipped")
+        # The stack runs in netd: ended, it comes back with a new lease and the HTTP server on the same port.
+        m = re.search(r"net: TCP/IP stack in netd \(pid (\d+)", log())
+        if not m: failures.append("firewall: netd did not report its pid")
+        else:
+            n = q.mark(); q.run("end " + m.group(1), r"out: [^\n]*ended pid " + m.group(1) + r" \(netd\)")
+            require(r"net: network service started again \(pid \d+, restart 1 of 5\)", n, 30)
+            require(r"dhcp: lease 10\.0\.2\.15", n, 60)
+            st = get("/welcome.txt", 15); print("http after netd restart:", st)
+            if st != 200: failures.append(f"firewall: HTTP {st} after netd was started again")
+            q.run("net", r"out:   stack    smoltcp 0\.12 in netd, pid \d+")
         if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("firewall: [fail] in the serial log")
     finally:
         import shutil; shutil.copy(SER, "target/serial-firewall.log")

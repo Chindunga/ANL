@@ -1,0 +1,587 @@
+//! The network service: the TCP/IP stack and the HTTP server, outside the kernel.
+//!
+//! smoltcp 0.12 (open source, 0BSD) does ARP, IPv4, the DHCP client, ICMP, UDP, DNS and TCP (retransmission,
+//! congestion control, window scaling). Everything that parses packets from the network runs here, in a
+//! process under the network account with a system-call filter that leaves it the console, memory and
+//! messages: no files, devices, processes or sockets. A frame that breaks the stack ends this process; the
+//! kernel starts it again.
+//!
+//! The kernel keeps the adapter and the firewall: it copies each frame the firewall admits into the receive
+//! ring, and sends what this process puts in the transmit ring. The shell's `net` commands arrive as
+//! requests, and the HTTP server asks the kernel for each `/public` file. The protocol is in `abi/netipc.rs`.
+#![no_std]
+#![no_main]
+extern crate alloc;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use aurora_userland::netipc::{self as ipc, Ctl};
+use aurora_userland::sysabi::{self as s};
+use aurora_userland::*;
+use core::ptr::{addr_of, addr_of_mut, read_volatile as rv, write_volatile as wv};
+use core::sync::atomic::{fence, Ordering};
+use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::phy::{self, ChecksumCapabilities, DeviceCapabilities, Medium};
+use smoltcp::socket::{dhcpv4, dns, icmp, tcp, udp};
+use smoltcp::time::{Duration, Instant};
+use smoltcp::wire::{DhcpRepr, DnsQueryType, EthernetAddress, HardwareAddress, Icmpv4Packet, Icmpv4Repr, IpAddress, IpCidr, Ipv4Address};
+entry!(main);
+
+#[global_allocator]
+static ALLOC: UserHeap = UserHeap::empty();
+const HEAP_BYTES: usize = 16 << 20;
+const STACK_BYTES: usize = 512 << 10;
+/// Longest sleep between polls when smoltcp has no timer due sooner.
+const IDLE_MS: u64 = 50;
+
+static mut CTL: *mut Ctl = core::ptr::null_mut();
+fn ctl() -> *mut Ctl { unsafe { CTL } }
+macro_rules! get { ($f:ident) => { { #[allow(unused_unsafe)] let v = unsafe { rv(addr_of!((*ctl()).$f)) }; v } }; }
+macro_rules! put { ($f:ident, $v:expr) => { unsafe { wv(addr_of_mut!((*ctl()).$f), $v) } }; }
+
+fn bail(why: &str) -> ! {
+    Line::new().s("netd: ").s(why).say();
+    exit(1)
+}
+
+fn map(bytes: usize, populate: bool) -> *mut u8 {
+    match mmap_anon(bytes, true, populate) { Ok(p) => p, Err(_) => bail("out of memory") }
+}
+
+type Msg = [u8; s::MSG_MAX + 4];
+
+/// Waits up to `ms` for a message from the kernel; returns its kind (0 for none) and length (at `buf[4..]`).
+fn wait_kernel(ms: u64, buf: &mut Msg) -> (u8, usize) {
+    match msg_recv_wait(buf, ms) {
+        Ok((0, n)) if n > 0 => (buf[4], n),
+        _ => (0, 0),
+    }
+}
+
+fn now() -> Instant { Instant::from_millis(uptime_ms() as i64) }
+fn v4(a: [u8; 4]) -> IpAddress { IpAddress::Ipv4(Ipv4Address::from(a)) }
+fn oct(a: Ipv4Address) -> [u8; 4] { a.octets() }
+fn ip_str(a: &[u8; 4]) -> String { format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]) }
+
+// ---------------------------------------------------------------- frame rings
+struct Rings { rx: *mut u8, tx: *mut u8, tx_full: u64 }
+
+impl Rings {
+    fn slot(base: *mut u8, i: u32) -> *mut u8 { unsafe { base.add((i as usize % ipc::SLOTS) * ipc::SLOT_BYTES) } }
+    fn recv(&mut self) -> Option<Vec<u8>> {
+        loop {
+            let rd = get!(rx_rd);
+            if rd == get!(rx_wr) { return None; }
+            fence(Ordering::SeqCst);
+            let p = Self::slot(self.rx, rd);
+            let len = unsafe { rv(p as *const u32) } as usize;
+            let frame = (len >= 14 && len <= ipc::FRAME_MAX).then(|| unsafe { core::slice::from_raw_parts(p.add(8), len) }.to_vec());
+            fence(Ordering::SeqCst);
+            put!(rx_rd, rd.wrapping_add(1));
+            if frame.is_some() { return frame; }
+        }
+    }
+    fn room(&self) -> bool { get!(tx_wr).wrapping_sub(get!(tx_rd)) < ipc::SLOTS as u32 }
+    fn send(&mut self, f: &[u8]) {
+        if !self.room() || f.len() > ipc::FRAME_MAX { self.tx_full += 1; return; }
+        let wr = get!(tx_wr);
+        let p = Self::slot(self.tx, wr);
+        unsafe {
+            core::ptr::copy_nonoverlapping(f.as_ptr(), p.add(8), f.len());
+            wv(p as *mut u32, f.len() as u32);
+        }
+        fence(Ordering::SeqCst);
+        put!(tx_wr, wr.wrapping_add(1));
+    }
+}
+
+struct Phy<'a>(&'a mut Rings);
+struct Rx(Vec<u8>);
+struct Tx<'a>(&'a mut Rings);
+impl phy::RxToken for Rx {
+    fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R { f(&self.0) }
+}
+impl phy::TxToken for Tx<'_> {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+        let mut b = vec![0u8; len];
+        let r = f(&mut b);
+        self.0.send(&b);
+        r
+    }
+}
+impl phy::Device for Phy<'_> {
+    type RxToken<'b> = Rx where Self: 'b;
+    type TxToken<'b> = Tx<'b> where Self: 'b;
+    fn receive(&mut self, _: Instant) -> Option<(Rx, Tx<'_>)> { let p = self.0.recv()?; Some((Rx(p), Tx(&mut *self.0))) }
+    fn transmit(&mut self, _: Instant) -> Option<Tx<'_>> { if self.0.room() { Some(Tx(&mut *self.0)) } else { None } }
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut c = DeviceCapabilities::default();
+        c.medium = Medium::Ethernet;
+        c.max_transmission_unit = ipc::FRAME_MAX;
+        c.max_burst_size = Some(1);
+        c
+    }
+}
+
+// ---------------------------------------------------------------- the stack
+/// Answers are kept this long (smoltcp does not pass the records' TTL on), for up to `DNS_CACHE` names.
+const DNS_TTL_S: u64 = 60;
+const DNS_NEGATIVE_S: u64 = 10;
+const DNS_CACHE: usize = 32;
+struct Cached { name: String, addrs: Vec<[u8; 4]>, until: u64 }
+
+/// An HTTP server connection: its socket, the request so far, the answer and how much of it went out.
+struct Conn { h: SocketHandle, req: Vec<u8>, out: Vec<u8>, sent: usize, closing: bool, peer: String, waiting: Option<(String, String, u32)> }
+struct Server { port: u16, conns: Vec<Conn>, hits: u64 }
+
+struct Net {
+    rings: Rings,
+    iface: Interface,
+    sockets: SocketSet<'static>,
+    dhcp: SocketHandle,
+    dns: Option<SocketHandle>,
+    ip: [u8; 4],
+    dns_cache: Vec<Cached>, dns_hits: u64, dns_misses: u64,
+    next_port: u16,
+    serve: Option<Server>,
+    lines: alloc::collections::VecDeque<(u8, String)>,
+    fetch_base: *const u8,
+    fetch_seq: u32,
+}
+
+impl Net {
+    fn port(&mut self) -> u16 { self.next_port = if self.next_port >= 65000 { 49152 } else { self.next_port + 1 }; self.next_port }
+    fn event(&mut self, l: String) { self.lines.push_back((ipc::LOG_EVENT, l)); }
+
+    fn poll(&mut self) {
+        self.iface.poll(now(), &mut Phy(&mut self.rings), &mut self.sockets);
+        let ev = match self.sockets.get_mut::<dhcpv4::Socket>(self.dhcp).poll() {
+            None => None,
+            Some(dhcpv4::Event::Deconfigured) => Some(None),
+            Some(dhcpv4::Event::Configured(c)) => {
+                let lease = c.packet.as_ref().and_then(|p| DhcpRepr::parse(p).ok()).and_then(|r| r.lease_duration);
+                Some(Some((c.address, c.router, c.dns_servers.first().copied(), c.server.address, lease)))
+            }
+        };
+        match ev {
+            None => {}
+            Some(None) => {
+                self.iface.update_ip_addrs(|a| a.clear());
+                self.iface.routes_mut().remove_default_ipv4_route();
+                if self.ip != [0; 4] { self.event(String::from("dhcp: lease lost")); }
+                self.ip = [0; 4];
+                put!(ip, [0; 4]);
+            }
+            Some(Some((addr, router, dns, server, lease))) => {
+                self.iface.update_ip_addrs(|a| { a.clear(); let _ = a.push(IpCidr::Ipv4(addr)); });
+                match router { Some(r) => { let _ = self.iface.routes_mut().add_default_ipv4_route(r); } None => { self.iface.routes_mut().remove_default_ipv4_route(); } }
+                self.ip = oct(addr.address());
+                let router = router.map(oct).unwrap_or([0; 4]);
+                let dns_ip = dns.map(oct).unwrap_or([0; 4]);
+                if let Some(d) = dns {
+                    let servers = [IpAddress::Ipv4(d)];
+                    match self.dns {
+                        Some(h) => self.sockets.get_mut::<dns::Socket>(h).update_servers(&servers),
+                        None => self.dns = Some(self.sockets.add(dns::Socket::new(&servers, vec![None, None, None, None]))),
+                    }
+                }
+                put!(prefix, addr.prefix_len() as u32);
+                put!(router, router);
+                put!(dns, dns_ip);
+                put!(server, oct(server));
+                put!(lease, lease.unwrap_or(ipc::NO_LEASE));
+                fence(Ordering::SeqCst);
+                put!(ip, self.ip);
+                self.event(format!("dhcp: lease {}/{} from {}, router {}, dns {}, {} (smoltcp dhcpv4 in netd)", ip_str(&self.ip), addr.prefix_len(), ip_str(&oct(server)),
+                    ip_str(&router), ip_str(&dns_ip), lease.map(|l| format!("{} h", l / 3600)).unwrap_or_else(|| String::from("no lease time"))));
+            }
+        }
+    }
+
+    /// Polls until `f` gives an answer or `ms` pass, sleeping until smoltcp's next timer or a kernel wake-up.
+    fn until<T>(&mut self, ms: u64, mut f: impl FnMut(&mut Self) -> Option<T>) -> Option<T> {
+        let end = uptime_ms() + ms;
+        loop {
+            self.poll();
+            if let Some(v) = f(self) { return Some(v); }
+            let t = uptime_ms();
+            if t > end { return None; }
+            let delay = self.iface.poll_delay(now(), &self.sockets).map_or(5, |d| d.total_millis()).clamp(1, 5);
+            let mut b: Msg = [0; s::MSG_MAX + 4];
+            wait_kernel(delay.min(end - t + 1), &mut b);
+        }
+    }
+
+    fn remember(&mut self, name: &str, addrs: Vec<[u8; 4]>, secs: u64) {
+        let key = name.to_ascii_lowercase();
+        self.dns_cache.retain(|c| c.name != key);
+        if self.dns_cache.len() >= DNS_CACHE { self.dns_cache.remove(0); }
+        self.dns_cache.push(Cached { name: key, addrs, until: uptime_ms() + secs * 1000 });
+    }
+
+    /// Addresses of `name`, the milliseconds the lookup took, and the seconds left when it came from the cache.
+    fn resolve(&mut self, name: &str) -> Result<(Vec<[u8; 4]>, u64, Option<u64>), String> {
+        if name.is_empty() || name.len() > 253 { return Err(String::from("bad name")); }
+        let key = name.to_ascii_lowercase();
+        let t = uptime_ms();
+        self.dns_cache.retain(|c| c.until > t);
+        if let Some(c) = self.dns_cache.iter().find(|c| c.name == key) {
+            self.dns_hits += 1;
+            if c.addrs.is_empty() { return Err(format!("{}: name not found (cached)", name)); }
+            return Ok((c.addrs.clone(), 0, Some((c.until - t) / 1000)));
+        }
+        let Some(h) = self.dns else { return Err(String::from("no DNS server (DHCP did not provide one)")) };
+        self.dns_misses += 1;
+        let q = {
+            let s = self.sockets.get_mut::<dns::Socket>(h);
+            s.start_query(self.iface.context(), name, DnsQueryType::A).map_err(|e| format!("bad name {}: {:?}", name, e))?
+        };
+        let r = self.until(5000, |n| match n.sockets.get_mut::<dns::Socket>(h).get_query_result(q) {
+            Err(dns::GetQueryResultError::Pending) => None,
+            other => Some(other),
+        });
+        match r {
+            None => { self.sockets.get_mut::<dns::Socket>(h).cancel_query(q); Err(format!("no DNS answer for {} within 5 s", name)) }
+            Some(Err(_)) => { self.remember(name, Vec::new(), DNS_NEGATIVE_S); Err(format!("{}: name not found", name)) }
+            Some(Ok(list)) => {
+                let addrs: Vec<[u8; 4]> = list.iter().filter_map(|a| match a { IpAddress::Ipv4(v) => Some(oct(*v)) }).collect();
+                if addrs.is_empty() { return Err(format!("{}: no IPv4 address", name)); }
+                self.remember(name, addrs.clone(), DNS_TTL_S);
+                Ok((addrs, uptime_ms() - t, None))
+            }
+        }
+    }
+
+    fn udp_ask(&mut self, dst: [u8; 4], dport: u16, data: &[u8], ms: u64) -> Result<Vec<u8>, String> {
+        let mk = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 8], vec![0u8; 8192]);
+        let h = self.sockets.add(udp::Socket::new(mk(), mk()));
+        let lp = self.port();
+        let r = (|| {
+            let s = self.sockets.get_mut::<udp::Socket>(h);
+            s.bind(lp).map_err(|e| format!("bind: {:?}", e))?;
+            s.send_slice(data, (v4(dst), dport)).map_err(|e| format!("send: {:?}", e))?;
+            self.until(ms, |n| {
+                let s = n.sockets.get_mut::<udp::Socket>(h);
+                match s.recv() { Ok((b, m)) if m.endpoint.addr == v4(dst) && m.endpoint.port == dport => Some(b.to_vec()), _ => None }
+            }).ok_or_else(|| format!("no UDP reply from {}:{} within {} ms", ip_str(&dst), dport, ms))
+        })();
+        self.sockets.remove(h);
+        r
+    }
+
+    /// Opens a TCP connection, sends `req` and reads until the peer closes (at most `ipc::RESP_MAX` bytes kept).
+    fn tcp_exchange(&mut self, dst: [u8; 4], dport: u16, req: &[u8], ms: u64) -> Result<(Vec<u8>, u64, u64), String> {
+        let h = self.sockets.add(tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; 65535]), tcp::SocketBuffer::new(vec![0u8; 16384])));
+        let lp = self.port();
+        let t0 = uptime_ms();
+        let r = (|| {
+            {
+                let s = self.sockets.get_mut::<tcp::Socket>(h);
+                s.set_timeout(Some(Duration::from_millis(ms)));
+                s.connect(self.iface.context(), (v4(dst), dport), lp).map_err(|e| format!("connect: {:?}", e))?;
+            }
+            self.until(ms, |n| { let s = n.sockets.get_mut::<tcp::Socket>(h); if s.may_send() { Some(true) } else if !s.is_open() { Some(false) } else { None } })
+                .filter(|ok| *ok).ok_or_else(|| format!("connection to {}:{} refused or timed out", ip_str(&dst), dport))?;
+            let hs = uptime_ms() - t0;
+            let mut sent = 0;
+            let mut data = Vec::new();
+            let done = self.until(ms, |n| {
+                let s = n.sockets.get_mut::<tcp::Socket>(h);
+                if sent < req.len() && s.can_send() { sent += s.send_slice(&req[sent..]).unwrap_or(0); }
+                while s.can_recv() {
+                    let mut buf = [0u8; 4096];
+                    match s.recv_slice(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => { let keep = k.min(ipc::RESP_MAX - data.len()); data.extend_from_slice(&buf[..keep]); }
+                    }
+                }
+                if (!s.may_recv() && sent == req.len()) || !s.is_open() { Some(()) } else { None }
+            });
+            if done.is_none() && data.is_empty() { return Err(format!("no answer from {}:{} within {} ms", ip_str(&dst), dport, ms)); }
+            Ok((data, hs, uptime_ms() - t0))
+        })();
+        self.sockets.get_mut::<tcp::Socket>(h).close();
+        // Let the FIN go out, then free the socket.
+        let _ = self.until(200, |n| if n.sockets.get_mut::<tcp::Socket>(h).is_open() { None } else { Some(()) });
+        self.sockets.get_mut::<tcp::Socket>(h).abort();
+        self.poll();
+        self.sockets.remove(h);
+        r
+    }
+
+    fn ping(&mut self, dst: [u8; 4], seq: u16) -> Option<u64> {
+        let mk = || icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 4], vec![0u8; 1024]);
+        let h = self.sockets.add(icmp::Socket::new(mk(), mk()));
+        let ident = 0x4155;
+        let caps = ChecksumCapabilities::default();
+        let t0 = uptime_ms();
+        let ok = (|| {
+            let s = self.sockets.get_mut::<icmp::Socket>(h);
+            s.bind(icmp::Endpoint::Ident(ident)).ok()?;
+            let payload = b"AuroraOS ping (smoltcp icmp)";
+            let repr = Icmpv4Repr::EchoRequest { ident, seq_no: seq, data: payload };
+            let mut buf = vec![0u8; repr.buffer_len()];
+            repr.emit(&mut Icmpv4Packet::new_unchecked(&mut buf[..]), &caps);
+            s.send_slice(&buf, v4(dst)).ok()?;
+            self.until(1000, |n| {
+                let s = n.sockets.get_mut::<icmp::Socket>(h);
+                let (b, from) = s.recv().ok()?;
+                if from != v4(dst) { return None; }
+                let p = Icmpv4Packet::new_checked(b).ok()?;
+                match Icmpv4Repr::parse(&p, &caps).ok()? { Icmpv4Repr::EchoReply { seq_no, .. } if seq_no == seq => Some(()), _ => None }
+            })
+        })();
+        self.sockets.remove(h);
+        ok.map(|_| uptime_ms() - t0)
+    }
+
+    // ------------------------------------------------------------ HTTP server
+    fn start_server(&mut self, port: u16) -> Result<(), String> {
+        if port == 0 { return Err(String::from("bad port")); }
+        self.stop_server();
+        let mut conns: Vec<Conn> = Vec::new();
+        for _ in 0..6 {
+            let mut s = tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; 8192]), tcp::SocketBuffer::new(vec![0u8; 65535]));
+            if let Err(e) = s.listen(port) {
+                for c in conns.drain(..) { self.sockets.remove(c.h); }
+                return Err(format!("listen: {:?}", e));
+            }
+            conns.push(Conn { h: self.sockets.add(s), req: Vec::new(), out: Vec::new(), sent: 0, closing: false, peer: String::new(), waiting: None });
+        }
+        self.serve = Some(Server { port, conns, hits: 0 });
+        put!(serve_hits, 0);
+        put!(serve_port, port as u32);
+        Ok(())
+    }
+
+    fn stop_server(&mut self) {
+        if let Some(s) = self.serve.take() {
+            for c in s.conns { self.sockets.get_mut::<tcp::Socket>(c.h).abort(); self.sockets.remove(c.h); }
+            self.poll();
+        }
+        put!(serve_port, 0);
+    }
+
+    /// Asks the kernel for the file at `path` (one request at a time); the answer arrives in the fetch buffer.
+    fn ask_file(&mut self, path: &str) -> Option<u32> {
+        if get!(fetch_ack) != self.fetch_seq { return None; }
+        let mut p = [0u8; ipc::PATH_MAX];
+        let b = path.as_bytes();
+        let n = b.len().min(ipc::PATH_MAX);
+        p[..n].copy_from_slice(&b[..n]);
+        put!(fetch_path, p);
+        put!(fetch_len, n as u32);
+        self.fetch_seq = self.fetch_seq.wrapping_add(1);
+        fence(Ordering::SeqCst);
+        put!(fetch_seq, self.fetch_seq);
+        Some(self.fetch_seq)
+    }
+
+    /// The kernel's answer to fetch `seq`, once it is there: status, content type, body.
+    fn file_answer(&self, seq: u32) -> Option<(u16, String, Vec<u8>)> {
+        if get!(fetch_ack) != seq { return None; }
+        fence(Ordering::SeqCst);
+        let status = get!(fetch_status).min(999) as u16;
+        let len = (get!(fetch_body) as usize).min(ipc::FETCH_MAX);
+        let ct = get!(fetch_ctype);
+        let cl = ct.iter().position(|&c| c == 0).unwrap_or(ct.len());
+        // A content type is a header value: printable ASCII only, so the kernel cannot split the header.
+        let ctype: String = ct[..cl].iter().filter(|c| (0x20..0x7F).contains(*c)).map(|&c| c as char).collect();
+        let body = unsafe { core::slice::from_raw_parts(self.fetch_base, len) }.to_vec();
+        Some((status, ctype, body))
+    }
+
+    fn serve_step(&mut self) {
+        let Some(mut srv) = self.serve.take() else { return };
+        for i in 0..srv.conns.len() {
+            let h = srv.conns[i].h;
+            {
+                let c = &mut srv.conns[i];
+                let s = self.sockets.get_mut::<tcp::Socket>(h);
+                if s.state() == tcp::State::TimeWait { s.abort(); }
+                if !s.is_open() && c.waiting.is_none() {
+                    let _ = s.listen(srv.port);
+                    c.req.clear(); c.out.clear(); c.sent = 0; c.closing = false; c.peer.clear();
+                    continue;
+                }
+                if c.peer.is_empty() { if let Some(ep) = s.remote_endpoint() { c.peer = format!("{}", ep); } }
+                while c.out.is_empty() && c.waiting.is_none() && s.can_recv() {
+                    let mut buf = [0u8; 2048];
+                    match s.recv_slice(&mut buf) { Ok(0) | Err(_) => break, Ok(k) => c.req.extend_from_slice(&buf[..k]) }
+                }
+            }
+            // A file the kernel is reading for this connection.
+            if let Some((method, path, seq)) = srv.conns[i].waiting.clone() {
+                let Some((status, ctype, body)) = self.file_answer(seq) else { continue };
+                srv.conns[i].waiting = None;
+                self.answer(&mut srv, i, &method, &path, status, &ctype, body);
+            } else if srv.conns[i].out.is_empty() && !srv.conns[i].closing {
+                let c = &srv.conns[i];
+                let complete = c.req.windows(4).any(|w| w == b"\r\n\r\n");
+                if complete || c.req.len() > 8192 {
+                    let text = String::from_utf8_lossy(&c.req).into_owned();
+                    let line = text.lines().next().unwrap_or("");
+                    let mut it = line.split(' ');
+                    let (method, path) = (String::from(it.next().unwrap_or("")), String::from(it.next().unwrap_or("/")));
+                    const TXT: &str = "text/plain; charset=utf-8";
+                    if c.req.len() > 8192 { self.answer(&mut srv, i, &method, &path, 431, TXT, b"request too large\n".to_vec()); }
+                    else if method != "GET" && method != "HEAD" { self.answer(&mut srv, i, &method, &path, 405, TXT, b"only GET and HEAD\n".to_vec()); }
+                    else if let Some(seq) = self.ask_file(&path) { srv.conns[i].waiting = Some((method, path, seq)); }
+                } else if self.sockets.get_mut::<tcp::Socket>(h).state() == tcp::State::CloseWait {
+                    self.sockets.get_mut::<tcp::Socket>(h).close(); // peer went away without a request
+                    srv.conns[i].closing = true;
+                }
+            }
+            let c = &mut srv.conns[i];
+            let s = self.sockets.get_mut::<tcp::Socket>(h);
+            if !c.out.is_empty() && c.sent < c.out.len() && s.can_send() {
+                c.sent += s.send_slice(&c.out[c.sent..]).unwrap_or(0);
+                if c.sent == c.out.len() { s.close(); c.closing = true; }
+            }
+        }
+        put!(serve_hits, srv.hits);
+        self.serve = Some(srv);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn answer(&mut self, srv: &mut Server, i: usize, method: &str, path: &str, status: u16, ctype: &str, body: Vec<u8>) {
+        let reason = match status { 200 => "OK", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 413 => "Content Too Large", 431 => "Request Header Fields Too Large", _ => "Error" };
+        let c = &mut srv.conns[i];
+        c.out = format!("HTTP/1.0 {} {}\r\nServer: AuroraOS/0.9 (smoltcp)\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", status, reason, ctype, body.len()).into_bytes();
+        if method != "HEAD" { c.out.extend_from_slice(&body); }
+        srv.hits += 1;
+        // The path is the visitor's: only printable characters reach the log, and not too many.
+        let shown: String = path.chars().filter(|ch| !ch.is_control()).take(200).collect();
+        let m: String = method.chars().filter(|ch| ch.is_ascii_alphabetic()).take(16).collect();
+        let l = format!("http: {} {} {} -> {} ({} bytes)", c.peer, m, shown, status, body.len());
+        self.lines.push_back((ipc::LOG_HTTP, l));
+    }
+
+    fn publish(&mut self) {
+        put!(dns_hits, self.dns_hits);
+        put!(dns_misses, self.dns_misses);
+        while self.lines.len() > 64 { self.lines.pop_front(); }
+        let base = get!(log_addr) as *mut u8;
+        while !self.lines.is_empty() && get!(log_wr).wrapping_sub(get!(log_rd)) < ipc::LOG_SLOTS as u32 {
+            let (kind, l) = self.lines.pop_front().unwrap();
+            let k = get!(log_wr);
+            let mut slot = [0u8; ipc::LOG_BYTES];
+            slot[0] = kind;
+            let b = l.as_bytes();
+            let n = b.len().min(ipc::LOG_BYTES - 1);
+            slot[1..1 + n].copy_from_slice(&b[..n]);
+            unsafe { core::ptr::copy_nonoverlapping(slot.as_ptr(), base.add((k as usize % ipc::LOG_SLOTS) * ipc::LOG_BYTES), ipc::LOG_BYTES) };
+            fence(Ordering::SeqCst);
+            put!(log_wr, k.wrapping_add(1));
+        }
+    }
+
+    /// Carries out the kernel's request, if there is a new one.
+    fn request(&mut self, done: &mut u32, req: *const u8, resp: *mut u8) {
+        let seq = get!(req_seq);
+        if seq == *done { return; }
+        fence(Ordering::SeqCst);
+        let (op, a, b, c) = (get!(req_op), get!(req_a), get!(req_b), get!(req_c));
+        let len = (get!(req_len) as usize).min(ipc::REQ_MAX);
+        let payload = unsafe { core::slice::from_raw_parts(req, len) }.to_vec();
+        let ms = c.clamp(1, 30_000);
+        let r: Result<(u64, u64, u64, Vec<u8>), String> = match op {
+            ipc::OP_RESOLVE => match core::str::from_utf8(&payload) {
+                Err(_) => Err(String::from("bad name")),
+                Ok(name) => self.resolve(name).map(|(addrs, ms, left)| (ms, left.map_or(0, |l| l + 1), 0, addrs.concat())),
+            },
+            ipc::OP_UDP => self.udp_ask(ipc::arg_addr(a), b as u16, &payload, ms).map(|d| (0, 0, 0, d)),
+            ipc::OP_TCP => self.tcp_exchange(ipc::arg_addr(a), b as u16, &payload, ms).map(|(d, hs, total)| (hs, total, 0, d)),
+            ipc::OP_PING => self.ping(ipc::arg_addr(a), b as u16).map(|ms| (ms, 0, 0, Vec::new())).ok_or_else(|| String::from("no reply")),
+            ipc::OP_SERVE => self.start_server(b as u16).map(|_| (0, 0, 0, Vec::new())),
+            ipc::OP_UNSERVE => { self.stop_server(); Ok((0, 0, 0, Vec::new())) }
+            ipc::OP_DNS_LIST => {
+                let t = uptime_ms();
+                let mut out = String::new();
+                for e in self.dns_cache.iter().filter(|e| e.until > t) {
+                    let a: Vec<String> = e.addrs.iter().map(ip_str).collect();
+                    out.push_str(&format!("{}\t{}\t{}\n", e.name, a.join(","), (e.until - t) / 1000));
+                }
+                Ok((self.dns_hits, self.dns_misses, 0, out.into_bytes()))
+            }
+            ipc::OP_DNS_FLUSH => { self.dns_cache.clear(); Ok((0, 0, 0, Vec::new())) }
+            _ => Err(String::from("unknown request")),
+        };
+        let (status, vals, data) = match r { Ok((x, y, z, d)) => (ipc::ST_OK, (x, y, z), d), Err(e) => (ipc::ST_ERR, (0, 0, 0), e.into_bytes()) };
+        let n = data.len().min(ipc::RESP_MAX);
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), resp, n) };
+        put!(resp_status, status);
+        put!(resp_len, n as u32);
+        put!(resp_a, vals.0);
+        put!(resp_b, vals.1);
+        put!(resp_c, vals.2);
+        fence(Ordering::SeqCst);
+        put!(resp_seq, seq);
+        *done = seq;
+    }
+}
+
+fn main() -> i32 {
+    // Nothing but the console, memory and messages from here on; anything else ends the process.
+    let _ = restrict(s::ALLOW_CONSOLE | s::ALLOW_MEMORY | s::ALLOW_IPC, true);
+    let heap = map(HEAP_BYTES, false);
+    unsafe { ALLOC.init(heap, HEAP_BYTES) };
+    let stack = map(STACK_BYTES, false) as u64;
+    let top = (stack + STACK_BYTES as u64) & !15;
+    unsafe { core::arch::asm!("mov rsp, {0}", "call {1}", "ud2", in(reg) top, in(reg) run as extern "C" fn() -> !, options(noreturn)) }
+}
+
+extern "C" fn run() -> ! {
+    let mut b: Msg = [0; s::MSG_MAX + 4];
+    // The start message: the adapter's MAC address (6 bytes), then a random seed (8 bytes).
+    let (mac, seed) = loop {
+        let (k, n) = wait_kernel(1000, &mut b);
+        if k == ipc::MSG_START && n >= 15 {
+            let m = &b[4..4 + n];
+            break ([m[1], m[2], m[3], m[4], m[5], m[6]], u64::from_le_bytes(m[7..15].try_into().unwrap()));
+        }
+    };
+    let ctl_bytes = (core::mem::size_of::<Ctl>() + 4095) & !4095;
+    unsafe { CTL = map(ctl_bytes, true) as *mut Ctl };
+    let rx = map(ipc::RING_BYTES, true);
+    let tx = map(ipc::RING_BYTES, true);
+    let req = map(ipc::REQ_MAX, true);
+    let resp = map(ipc::RESP_MAX, true);
+    let fetch = map(ipc::FETCH_MAX, true);
+    let log = map(ipc::LOG_SLOTS * ipc::LOG_BYTES, true);
+    put!(rx_addr, rx as u64);
+    put!(tx_addr, tx as u64);
+    put!(req_addr, req as u64);
+    put!(resp_addr, resp as u64);
+    put!(fetch_addr, fetch as u64);
+    put!(log_addr, log as u64);
+    put!(lease, ipc::NO_LEASE);
+    put!(version, ipc::VERSION);
+    put!(state, ipc::STATE_STARTING);
+    fence(Ordering::SeqCst);
+    put!(magic, ipc::MAGIC);
+    Line::new().s("netd: ctl ").h(ctl() as u64).say();
+
+    let mut rings = Rings { rx, tx, tx_full: 0 };
+    let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
+    cfg.random_seed = seed;
+    let iface = Interface::new(cfg, &mut Phy(&mut rings), now());
+    let mut sockets = SocketSet::new(Vec::new());
+    let dhcp = sockets.add(dhcpv4::Socket::new());
+    let mut net = Net { rings, iface, sockets, dhcp, dns: None, ip: [0; 4], dns_cache: Vec::new(), dns_hits: 0, dns_misses: 0,
+        next_port: 49152 + (seed as u16 & 0x3FFF), serve: None, lines: alloc::collections::VecDeque::new(), fetch_base: fetch, fetch_seq: 0 };
+    put!(state, ipc::STATE_READY);
+    let mut done = get!(req_seq);
+    loop {
+        net.poll();
+        net.serve_step();
+        net.request(&mut done, req, resp);
+        net.poll();
+        net.publish();
+        let delay = net.iface.poll_delay(now(), &net.sockets).map_or(IDLE_MS, |d| d.total_millis()).clamp(1, IDLE_MS);
+        // A connection waiting for a file or with data still to send is looked at again soon.
+        let busy = net.serve.as_ref().is_some_and(|s| s.conns.iter().any(|c| c.waiting.is_some() || (c.sent < c.out.len())));
+        wait_kernel(if busy { delay.min(5) } else { delay }, &mut b);
+    }
+}

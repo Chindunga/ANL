@@ -296,7 +296,7 @@ fn start_storage(drivers: &mut udrv::Drivers, pci: &mut [drivers::pci::Dev], log
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 69] = [
+static PROGRAMS: [(&str, &[u8]); 70] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -342,6 +342,7 @@ static PROGRAMS: [(&str, &[u8]); 69] = [
     ("elevkid", include_bytes!("../../target/signed/elevkid")),
     ("elevfiltkid", include_bytes!("../../target/signed/elevfiltkid")),
     ("mediad", include_bytes!("../../target/signed/mediad")),
+    ("netd", include_bytes!("../../target/signed/netd")),
     ("abiconf", include_bytes!("../../target/signed/abiconf")),
     ("timetest", include_bytes!("../../target/signed/timetest")),
     ("timekid", include_bytes!("../../target/signed/timekid")),
@@ -2439,7 +2440,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             if let Some(mac) = udrv::nic_ready() {
                 let nic = drivers::nic::UserNic::new(mac);
                 serial::write_line(&format!("[ ok ] e1000: user-mode driver ready, per-boot local MAC, link {}", if nic.link_up() { "up" } else { "down" }));
-                serial::write_line("[ ok ] net: smoltcp 0.12 TCP/IP stack on eth0 (ARP, IPv4, DHCP, ICMP, UDP, DNS, TCP)");
+                serial::write_line("[ ok ] net: smoltcp 0.12 TCP/IP stack on eth0 (ARP, IPv4, DHCP, ICMP, UDP, DNS, TCP), run by the netd service");
                 session.s.host.hw.nic = Some(drivers::stack::Net::new(nic));
             }
         }
@@ -2448,7 +2449,10 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             let fs = &mut session.s.fs.root;
             n.serve_step(&mut |path| http_public(fs, path));
             n.poll();
-            for l in n.events.drain(..) { serial::write_line(&format!("[ ok ] {}", l)); }
+            for l in n.events.drain(..) {
+                let tag = if l.starts_with("net: the network service") || l.starts_with("netd:") || l.starts_with("panic") { "[warn]" } else { "[ ok ]" };
+                serial::write_line(&format!("{} {}", tag, l));
+            }
             for l in n.firewall.log.drain(..) { svclog!("[deny] {}", l); }
             if let Some(sv) = n.serve.as_mut() { for l in sv.log.drain(..) { serial::write_line(&l); } }
         }

@@ -104,7 +104,7 @@ Everything below runs in QEMU only; the full list is in [CHANGELOG.md](CHANGELOG
   built into the kernel image, confined by the IOMMU; a hot-plugged NVMe drive gets its own driver process). Disks, USB
   sticks, keyboard and mouse reports and the sound ring are reached through checked mailboxes, and a driver crash is a
   restart, not a kernel failure: the disk request that finds its driver gone brings it back and is sent again.
-  [USERSPACE-MIGRATION.md](docs/USERSPACE-MIGRATION.md) has what comes next (the network stack, then the other larger services).
+  [USERSPACE-MIGRATION.md](docs/USERSPACE-MIGRATION.md) has what comes next (the network stack now runs in the `netd` service; file systems are next).
 - **Storage:** block cache with read-ahead, asynchronous requests and an IO scheduler, access lists, extended attributes and
   quotas, file locks and change watches, encrypted data disks with key rotation and secure erase, checks for every format,
   TRIM, SMART, NVMe hot plug, and encrypted incremental backups (`backup`).
@@ -137,7 +137,7 @@ selected `no_std` crates used with default features off:
 | [linked_list_allocator](https://crates.io/crates/linked_list_allocator) | 0.10 | MIT OR Apache-2.0 | kernel heap |
 | [fontdue](https://crates.io/crates/fontdue) | 0.9 | MIT OR Apache-2.0 OR Zlib | font rasterising |
 | [libm](https://crates.io/crates/libm) | 0.2 | MIT | float maths for the renderer |
-| [smoltcp](https://crates.io/crates/smoltcp) | 0.12 | 0BSD | the whole TCP/IP stack: ARP, IPv4, ICMP, UDP, TCP, DHCP and DNS clients (replaces the 0.6 hand-written stack) |
+| [smoltcp](https://crates.io/crates/smoltcp) | 0.12 | 0BSD | the whole TCP/IP stack: ARP, IPv4, ICMP, UDP, TCP, DHCP and DNS clients (replaces the 0.6 hand-written stack); runs in the ring-3 `netd` service, not in the kernel |
 | [argon2](https://crates.io/crates/argon2) (RustCrypto) | 0.5 | MIT OR Apache-2.0 | PIN hashing and key derivation (Argon2id v1.3, 19 MiB, 2 passes) |
 | [chacha20poly1305](https://crates.io/crates/chacha20poly1305), [chacha20](https://crates.io/crates/chacha20) (RustCrypto) | 0.10 / 0.9 | Apache-2.0 OR MIT | XChaCha20-Poly1305 file and key encryption; ChaCha20 DRBG |
 | [hkdf](https://crates.io/crates/hkdf), [sha2](https://crates.io/crates/sha2) (RustCrypto) | 0.12 / 0.10 | MIT OR Apache-2.0 | HKDF-SHA256 key separation; SHA-256 for `sum` and fingerprints |
@@ -183,7 +183,7 @@ and the [1.0 release checklist](docs/RELEASE-1.0.md).
 ## Layout
 | Path | What |
 |---|---|
-| `kernel/` | UEFI entry, own page tables, GDT/TSS with ring 3 segments, IDT, PIC + PIT (100 Hz), scheduler and syscalls (`proc.rs`), ELF loader, ACPI, PCI, drivers (`drivers/`: ACPI, PCI, TPM, the kernel side of the ring-3 network driver; ATA PIO fallback in `ata.rs`), the kernel side of ring-3 storage, sound and USB drivers (`ublk.rs`, `usnd.rs`, `uusb.rs`), media playback (`player.rs`), smoltcp glue and HTTP server (`drivers/stack.rs`), PS/2 scancode and packet decoding (`keyboard.rs`, `mouse.rs`; the i8042 itself is served by the ring-3 `ps2` driver through `ups2.rs`), CMOS RTC, COM1, event loop |
+| `kernel/` | UEFI entry, own page tables, GDT/TSS with ring 3 segments, IDT, PIC + PIT (100 Hz), scheduler and syscalls (`proc.rs`), ELF loader, ACPI, PCI, drivers (`drivers/`: ACPI, PCI, TPM, the kernel side of the ring-3 network driver; ATA PIO fallback in `ata.rs`), the kernel side of ring-3 storage, sound and USB drivers (`ublk.rs`, `usnd.rs`, `uusb.rs`), media playback (`player.rs`), the network proxy and firewall (`drivers/stack.rs`; the smoltcp stack and HTTP server run in the ring-3 `netd` service), PS/2 scancode and packet decoding (`keyboard.rs`, `mouse.rs`; the i8042 itself is served by the ring-3 `ps2` driver through `ups2.rs`), CMOS RTC, COM1, event loop |
 | `userland/` | `aurora_rt` runtime (with `drv`, the user-mode driver interface) and the user programs installed in `/bin` (`hello`, `primes`, `ticker`, `spin`, `crash`) |
 | `userland/src/bin/virtio-gpu.rs`, `userland/drivers/`, `drvpack/` | The user-mode virtio-gpu driver, package metadata, and the package parser and ranking rules |
 | `kernel/src/udrv.rs` | User-mode driver host: installing from the media, device grants, the driver system calls, restarts |
@@ -424,7 +424,7 @@ Drivers are bound by PCI class at boot. "Verified" means exercised by
 | USB input | HID boot keyboard and mouse | verified on xHCI, EHCI (mouse) and UHCI (keyboard behind a hub); the test drives the desktop through them |
 | USB storage | Mass storage, bulk-only, SCSI INQUIRY / READ CAPACITY / READ(10) / WRITE(10), unit-attention retry | verified: read on all three controllers, write on xHCI (exFAT stick checked by `fsck.exfat` afterwards) |
 | USB hot plug | xHCI port status change events: a stick plugged in is enumerated and mounted, a stick pulled out is unmounted | verified on an xHCI root port (QEMU `device_add` / `device_del`); not behind hubs, not on EHCI/UHCI |
-| Network | Intel e1000 (82540EM) driver running in ring 3, with smoltcp 0.12 on top: DHCP, ARP, ICMP echo, UDP, DNS (A records), TCP client (HTTP GET) and a TCP server (HTTP/1.0, 6 connections, `/public` only) | verified (`net ping`, `net dns example.com`, `net udp` to a host echo server, `net get` from a host web server; the host fetched files, a folder listing and 4 parallel requests from `net serve`, and `..` escapes were refused with 403) |
+| Network | Intel e1000 (82540EM) driver running in ring 3, with smoltcp 0.12 on top in the ring-3 `netd` service: DHCP, ARP, ICMP echo, UDP, DNS (A records), TCP client (HTTP GET) and a TCP server (HTTP/1.0, 6 connections, `/public` only) | verified (`net ping`, `net dns example.com`, `net udp` to a host echo server, `net get` from a host web server; the host fetched files, a folder listing and 4 parallel requests from `net serve`, and `..` escapes were refused with 403) |
 | PS/2 | keyboard (scancode set 1) and 3-byte mouse on the i8042; the driver runs in ring 3, granted ports 0x60 and 0x64 and woken by IRQ 1 and 12 | verified in QEMU |
 | Audio | Intel HD Audio: CORB/RIRB codec verbs, codec walk (output pin, DAC, optional mixer, amps, EAPD), 48 kHz 16-bit stereo output stream with a 512 KiB cyclic DMA ring, the stream position (DMA position buffer) as the playback clock; the driver runs in ring 3 | verified in QEMU (`intel-hda` + `hda-duplex`): the card's output, recorded by QEMU's wav backend, matches the decoded track at 124 dB SNR |
 | Graphics | any GPU through the UEFI framebuffer; virtio GPU (virtio 1.0, 2D scanout) through the user-mode `virtio-gpu` driver when the firmware gives no framebuffer | framebuffer verified; virtio-gpu verified in QEMU (`-vga none -device virtio-gpu-pci`), including restart and sleep/wake; no native Intel/AMD/NVIDIA driver |

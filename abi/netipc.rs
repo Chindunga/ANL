@@ -1,0 +1,127 @@
+//! The kernel and the network service (`netd`).
+//!
+//! The TCP/IP stack (smoltcp: ARP, IPv4, DHCP, ICMP, UDP, DNS, TCP) and the small HTTP server run in `netd`, a
+//! ring-3 process under its own account with a system-call filter that leaves it the console, memory and
+//! messages: no files, devices, processes or sockets. Everything that parses packets from the network runs
+//! there; a frame that breaks the stack ends that process, which the kernel starts again.
+//!
+//! The kernel keeps the network adapter (through its ring-3 driver) and the firewall: every received frame is
+//! judged by the firewall before it is copied to `netd`. It also keeps the files: the HTTP server asks the
+//! kernel for each `/public` file it serves.
+//!
+//! Start-up: the kernel starts `netd` and sends [`MSG_START`] (the adapter's MAC address). `netd` maps the
+//! control block [`Ctl`] and its buffers, fills in their addresses, sets `magic` and prints
+//! `netd: ctl <hex address>` once. The kernel reads and writes the block in `netd`'s memory from then on and
+//! sends [`MSG_WAKE`] whenever it has put something there (frames, a request, a file).
+//!
+//! Each field is written by one side only (marked below). Counters (`*_wr`, `*_rd`, `*_seq`, `*_ack`) only
+//! grow, wrapping; a ring slot is the counter modulo the ring's slot count. The kernel checks every length
+//! and count it reads against the limits here, and reads nothing from `netd` but this block and the buffers
+//! it names.
+
+pub const MAGIC: u32 = 0x4454_454E; // "NETD"
+pub const VERSION: u32 = 1;
+
+/// Ethernet frames in each direction: `SLOTS` slots of `SLOT_BYTES`: length (u32), four zero bytes, the frame.
+pub const FRAME_MAX: usize = 1514;
+pub const SLOTS: usize = 64;
+pub const SLOT_BYTES: usize = 1536;
+pub const RING_BYTES: usize = SLOTS * SLOT_BYTES;
+/// Request payload (kernel to `netd`), answer payload (`netd` to kernel), and a served file.
+pub const REQ_MAX: usize = 16 << 10;
+pub const RESP_MAX: usize = 1 << 20;
+pub const FETCH_MAX: usize = 4 << 20;
+pub const PATH_MAX: usize = 512;
+pub const CTYPE_MAX: usize = 64;
+/// Log lines from `netd`: `LOG_SLOTS` slots of `LOG_BYTES`: kind (`LOG_*`), then text, zero-padded.
+pub const LOG_SLOTS: usize = 32;
+pub const LOG_BYTES: usize = 256;
+pub const LOG_EVENT: u8 = 0;
+pub const LOG_HTTP: u8 = 1;
+
+/// Messages from the kernel (the first byte; sender pid 0).
+pub const MSG_START: u8 = 1;
+pub const MSG_WAKE: u8 = 2;
+
+/// Requests (`req_op`). Arguments in `req_a..req_d`, payload in the request buffer; answers in
+/// `resp_a..resp_c` and the answer buffer. `resp_status` is `ST_OK`, or `ST_ERR` with the reason as text.
+pub const OP_RESOLVE: u32 = 1; // payload: name. Answer: addresses (4 bytes each); a = ms, b = cache seconds left + 1 (0: asked the server)
+pub const OP_UDP: u32 = 2; // a = address, b = port, c = ms; payload: data. Answer: the reply datagram
+pub const OP_TCP: u32 = 3; // a = address, b = port, c = ms; payload: request. Answer: data; a = handshake ms, b = total ms
+pub const OP_PING: u32 = 4; // a = address, b = sequence. Answer: a = round trip ms (ST_ERR: no reply)
+pub const OP_SERVE: u32 = 5; // b = port
+pub const OP_UNSERVE: u32 = 6;
+pub const OP_DNS_LIST: u32 = 7; // Answer: lines "name<TAB>a.b.c.d,...<TAB>seconds"; a = hits, b = misses
+pub const OP_DNS_FLUSH: u32 = 8;
+pub const ST_OK: u32 = 0;
+pub const ST_ERR: u32 = 1;
+
+pub const STATE_STARTING: u32 = 0;
+pub const STATE_READY: u32 = 1;
+
+/// No DHCP lease time.
+pub const NO_LEASE: u32 = u32::MAX;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Ctl {
+    pub magic: u32,
+    pub version: u32,
+    // ---- netd: state, buffers, configuration
+    pub state: u32,
+    pub prefix: u32,
+    pub rx_addr: u64,
+    pub tx_addr: u64,
+    pub req_addr: u64,
+    pub resp_addr: u64,
+    pub fetch_addr: u64,
+    pub log_addr: u64,
+    pub ip: [u8; 4],
+    pub router: [u8; 4],
+    pub dns: [u8; 4],
+    pub server: [u8; 4],
+    pub lease: u32,
+    pub serve_port: u32,
+    pub dns_hits: u64,
+    pub dns_misses: u64,
+    pub serve_hits: u64,
+    // ---- frames: wire to netd (kernel writes rx_wr, netd rx_rd); netd to wire (netd tx_wr, kernel tx_rd)
+    pub rx_wr: u32,
+    pub rx_rd: u32,
+    pub tx_wr: u32,
+    pub tx_rd: u32,
+    // ---- kernel: one request at a time
+    pub req_seq: u32,
+    pub req_op: u32,
+    pub req_len: u32,
+    pub req_pad: u32,
+    pub req_a: u64,
+    pub req_b: u64,
+    pub req_c: u64,
+    pub req_d: u64,
+    // ---- netd: the answer to request `resp_seq`
+    pub resp_seq: u32,
+    pub resp_status: u32,
+    pub resp_len: u32,
+    pub resp_pad: u32,
+    pub resp_a: u64,
+    pub resp_b: u64,
+    pub resp_c: u64,
+    // ---- netd: log lines
+    pub log_wr: u32,
+    pub log_rd: u32, // kernel
+    // ---- netd: a file the HTTP server wants (fetch_seq), with its path
+    pub fetch_seq: u32,
+    pub fetch_len: u32,
+    pub fetch_path: [u8; PATH_MAX],
+    // ---- kernel: the answer to fetch `fetch_ack`
+    pub fetch_ack: u32,
+    pub fetch_status: u32,
+    pub fetch_body: u32,
+    pub fetch_pad: u32,
+    pub fetch_ctype: [u8; CTYPE_MAX],
+}
+
+/// IPv4 address bytes as a request argument, and back.
+pub fn addr_arg(a: [u8; 4]) -> u64 { u32::from_be_bytes(a) as u64 }
+pub fn arg_addr(v: u64) -> [u8; 4] { (v as u32).to_be_bytes() }

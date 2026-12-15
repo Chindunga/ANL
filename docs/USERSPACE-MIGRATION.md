@@ -35,8 +35,10 @@ requests (they still spin), and IOMMU interrupt remapping.
 
 These are larger moves. Each needs the IPC paths to be fast enough first.
 
-- **Network stack and HTTP server** (smoltcp, DHCP, DNS, the firewall's decision point stays in the kernel
-  or moves with the stack). Sockets become messages to a network service.
+- ~~Network stack and HTTP server~~: done. smoltcp, DHCP, DNS and the HTTP server run in `netd` (see
+  [KERNEL.md](KERNEL.md#the-network-service-netd)); the firewall stays in the kernel, in front of it. Left
+  for later: user programs do not reach the network yet (the `sock_*` calls are local), so there is no
+  socket-to-message path to `netd` for them.
 - **File systems** (AuraFS, FAT, exFAT, ext4, NTFS, ISO 9660, the block cache). The kernel would keep a
   small page cache and route file calls to file-system services. This is the step that takes block data out
   of the kernel entirely.

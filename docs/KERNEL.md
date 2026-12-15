@@ -858,10 +858,40 @@ The desktop and its hit testing keep working in unscaled coordinates, so pointer
 Super+- step the level, Super+0 resets it (USB and PS/2), and these keys work on the sign-in screen too. Tested in QEMU
 (`ONLY=accessibility`), comparing screenshots pixel by pixel with the scaled frame.
 
+## The network service (`netd`)
+
+The TCP/IP stack runs in ring 3. `drivers/stack.rs` starts `netd` once the e1000 driver is ready, held, as
+uid 903 (`net`), with the filter console + memory + messages and a limit of 8192 mapped pages, and sends
+`MSG_START` with the adapter's MAC address and a random seed. `netd` maps a control block (`abi/netipc.rs`,
+`Ctl`), two frame rings of 64 slots, a 16 KiB request buffer, a 1 MiB answer buffer, a 4 MiB file buffer and
+a log ring, and prints `netd: ctl 0x...`. From then on the kernel reads and writes that block with
+`proc::peek` and `proc::poke`, and wakes `netd` with `MSG_WAKE`.
+
+On every pass of the desktop loop (`Net::poll`):
+
+1. Frames from the adapter pass the firewall, then go into the receive ring while it has room (the rest wait
+   in the driver's mailbox).
+2. Frames `netd` queued are sent after a length check (14 to 1514 bytes).
+3. Log lines (DHCP lease changes, HTTP requests) are taken, with control characters removed.
+4. The address, router, DNS server and lease are copied from the block for `net` and the status bar.
+
+`Net::serve_step` answers the HTTP server's file request: `netd` posts the path, the kernel runs the same
+`http_public` as before (anonymous user, `/public` only, MAC labels honoured) and writes the status, the
+content type and the body (4 MiB at most; larger files get 413).
+
+The shell's `net dns`, `net udp`, `net get`, `net ping` and `net serve` become requests: an operation and up to
+three arguments, a payload, and a sequence number that `netd` echoes with its answer. While the kernel waits it
+keeps moving frames and serves only `netd`'s memory requests.
+
+Everything `netd` writes is untrusted. Counters that run ahead of the ring, a buffer that is not mapped, or a
+damaged block end the process, and so does a request it does not answer within its time limit plus 3 s. Then
+`poll` starts a new `netd` (5 times at most, a second apart); it takes a new DHCP lease, and the HTTP server is
+asked to listen on the same port again.
+
 ## Inbound firewall and DNS cache
 
 Frames from the network card pass an inbound IPv4 filter before they reach the stack (`drivers/stack.rs`,
-`Firewall`). Only the admin can change it; other users get "only the admin can change the firewall".
+`Firewall`, in the kernel, in front of `netd`). Only the admin can change it; other users get "only the admin can change the firewall".
 
 | Command | Effect |
 |---|---|
@@ -875,7 +905,7 @@ without a port matches ports below 49152, so a `deny tcp` still lets replies to 
 Dropped frames are counted and reported as `[deny] firewall: ...` in the kernel log, one line a second at most,
 with the number of frames dropped since the last line. Rules live in memory and are lost on restart.
 
-`net dns <name>` answers from a cache when it can: a found address is kept for 60 seconds, a name that did not
+`net dns <name>` answers from a cache in `netd` when it can: a found address is kept for 60 seconds, a name that did not
 resolve for 10 seconds, 32 names at most (the oldest goes). `net dns cache` lists the entries with their age and
 `net dns flush` empties it.
 

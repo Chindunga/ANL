@@ -15,6 +15,9 @@ pub mod sysabi;
 /// The kernel and the media decoder process.
 #[path = "../../abi/mediaipc.rs"]
 pub mod mediaipc;
+
+#[path = "../../abi/netipc.rs"]
+pub mod netipc;
 use sysabi::Errno;
 
 fn checked(r: u64) -> Result<u64, Errno> {
