@@ -2698,7 +2698,14 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                 let nic = drivers::nic::UserNic::new(mac);
                 serial::write_line(&format!("[ ok ] {}: user-mode driver ready, per-boot local MAC, link {}", udrv::nic_name().0, if nic.link_up() { "up" } else { "down" }));
                 serial::write_line("[ ok ] net: smoltcp 0.12 TCP/IP stack on eth0 (ARP, IPv4, DHCP, ICMP, UDP, DNS, TCP), run by the netd service");
-                session.s.host.hw.nic = Some(drivers::stack::Net::new(nic));
+                let mut net = drivers::stack::Net::new(nic);
+                // Rules kept from earlier starts.
+                let admin = Cred { uid: 0, admin: true };
+                if let Ok(text) = session.s.fs.read_file(&admin, drivers::stack::FW_FILE) {
+                    let n = net.firewall.load_text(&String::from_utf8_lossy(&text));
+                    serial::write_line(&format!("[ ok ] firewall: {} rule(s) loaded from {}", n, drivers::stack::FW_FILE));
+                }
+                session.s.host.hw.nic = Some(net);
             }
         }
         if let Some(n) = session.s.host.hw.nic.as_mut() {
@@ -2711,6 +2718,12 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                 serial::write_line(&format!("{} {}", tag, l));
             }
             for l in n.firewall.log.drain(..) { svclog!("[deny] {}", l); }
+            if core::mem::take(&mut n.firewall.dirty) {
+                let text = n.firewall.save_text();
+                let admin = Cred { uid: 0, admin: true };
+                let ok = session.s.fs.write_file(&admin, drivers::stack::FW_FILE, text.as_bytes(), false).is_ok() && session.s.fs.sync_all().is_ok();
+                serial::write_line(&format!("{} firewall: {} rule(s) saved to {}", if ok { "[ ok ]" } else { "[warn]" }, n.firewall.rules.len(), drivers::stack::FW_FILE));
+            }
             if let Some(sv) = n.serve.as_mut() { for l in sv.log.drain(..) { serial::write_line(&l); } }
         }
         if !usb_keys.is_empty() && !USB_KEYS_SEEN.swap(true, Ordering::Relaxed) { serial::write_line("[ ok ] usb: first keystroke received from the USB keyboard"); }

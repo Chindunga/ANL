@@ -1082,22 +1082,28 @@ programs with "is done by the Aura Shell program; programs use CALL_LIST and CAL
 limited by the caller's reply buffer (the shell's holds 64 KiB, about a thousand entries); records cut off at the
 end are dropped whole.
 
-## Inbound firewall and DNS cache
+## Firewall and DNS cache
 
-Frames from the network card pass an inbound IPv4 filter before they reach the stack (`drivers/stack.rs`,
-`Firewall`, in the kernel, in front of `netd`). Only the admin can change it; other users get "only the admin can change the firewall".
+Frames from the network card pass an IPv4 filter before they reach the stack, and frames `netd` sends pass it
+before they reach the card (`drivers/stack.rs`, `Firewall`, in the kernel, on both sides of `netd`). Only the
+admin can change it; other users get "only the admin can change the firewall".
 
 | Command | Effect |
 |---|---|
-| `net firewall` or `net firewall status` | Rules in order, frames passed and dropped |
-| `net firewall allow\|deny tcp\|udp\|icmp\|any [port]` | Adds a rule in front of the others, replacing one for the same protocol and port (32 at most) |
+| `net firewall` or `net firewall status` | Rules in order, frames passed and dropped in each direction |
+| `net firewall allow\|deny [in\|out] tcp\|udp\|icmp\|any [port] [from\|to a.b.c.d[/len]]` | Adds a rule in front of the others, replacing one with the same match (32 at most) |
 | `net firewall reset` | Removes every rule |
 
-The first rule that matches a frame decides; a frame that no rule matches passes, and so do ARP and other
-non-IPv4 frames. A rule with a port matches that destination port only (the first fragment carries it). A rule
-without a port matches ports below 49152, so a `deny tcp` still lets replies to the system's own connections in.
-Dropped frames are counted and reported as `[deny] firewall: ...` in the kernel log, one line a second at most,
-with the number of frames dropped since the last line. Rules live in memory and are lost on restart.
+A rule is inbound unless it says `out`. The first rule of a frame's direction that matches it decides; a frame
+that no rule matches passes, and so do ARP and other non-IPv4 frames. A rule with a port matches that destination
+port only (the first fragment carries it). An inbound rule without a port matches ports below 49152, so a
+`deny tcp` still lets replies to the system's own connections in; an outbound one matches every port. `from`
+(inbound) and `to` (outbound) limit a rule to frames from or to one network (a bare address is /32). Dropped
+frames are counted and reported as `[deny] firewall: dropped ...` (inbound) or `blocked ...` (outbound) in the
+kernel log, one line a second at most, with the number since the last line.
+
+Every change is saved to `/System/Library/firewall.conf` (one rule a line, in the words above, oldest first) and
+the rules are loaded from it when the network starts (`firewall: N rule(s) loaded`).
 
 `net dns <name>` answers from a cache in `netd` when it can: a found address is kept for 60 seconds, a name that did not
 resolve for 10 seconds, 32 names at most (the oldest goes). `net dns cache` lists the entries with their age and

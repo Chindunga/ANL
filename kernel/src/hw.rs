@@ -340,28 +340,32 @@ impl Hw {
             _ => {}
         }
         if args.first() == Some(&"firewall") {
-            use crate::drivers::stack::{name, parse_proto, Rule, EPHEMERAL};
+            use crate::drivers::stack::{parse_rule, rule_words, EPHEMERAL};
             let fw = &mut n.firewall;
-            let rule_text = |r: &Rule| format!("{} {} {}", if r.allow { "allow" } else { "deny " }, name(r.proto),
-                r.port.map(|p| format!("port {}", p)).unwrap_or_else(|| format!("ports below {}", EPHEMERAL)));
             return match &args[1..] {
                 [] | ["status"] => {
-                    let mut v = alloc::vec![format!("{}Inbound firewall (IPv4)", aush_head())];
+                    let mut v = alloc::vec![format!("{}Firewall (IPv4, both directions; kept in {})", aush_head(), crate::drivers::stack::FW_FILE)];
                     if fw.rules.is_empty() { v.push(String::from("  no rules: everything passes")); }
-                    for (i, r) in fw.rules.iter().enumerate() { v.push(format!("  {:>2}  {}", i + 1, rule_text(r))); }
-                    v.push(format!("{}  {} frame(s) passed, {} dropped; the first matching rule decides, otherwise a frame passes", aush_dim(), fw.passed, fw.dropped));
+                    for (i, r) in fw.rules.iter().enumerate() {
+                        let note = if r.port.is_none() && !r.out { format!(" (ports below {})", EPHEMERAL) } else { String::new() };
+                        v.push(format!("  {:>2}  {}{}", i + 1, rule_words(r), note));
+                    }
+                    v.push(format!("{}  in: {} frame(s) passed, {} dropped; out: {} sent, {} blocked; the first matching rule decides, otherwise a frame passes", aush_dim(), fw.passed, fw.dropped, fw.sent, fw.blocked));
                     v
                 }
-                ["reset"] => { fw.rules.clear(); alloc::vec![String::from("firewall: every rule removed; everything passes")] }
-                [verb @ ("allow" | "deny"), proto, rest @ ..] if rest.len() <= 1 => {
-                    let Some(proto) = parse_proto(proto) else { return alloc::vec![String::from("firewall: the protocol is tcp, udp, icmp or any")] };
-                    let port = match rest.first() { None => None, Some(p) => match p.parse::<u16>() { Ok(p) if p != 0 && proto != crate::drivers::stack::Proto::Icmp => Some(p), _ => return alloc::vec![String::from("firewall: the port is 1 to 65535 (not for icmp)")] } };
-                    let r = Rule { allow: *verb == "allow", proto, port };
-                    if !fw.add(r) { return alloc::vec![String::from("firewall: 32 rules at most")]; }
-                    crate::serial::write_line(&format!("[ ok ] firewall: rule added: {}", rule_text(&r)));
-                    alloc::vec![format!("firewall: {} (rule 1 of {})", rule_text(&r), fw.rules.len())]
+                ["reset"] => { fw.rules.clear(); fw.dirty = true; alloc::vec![String::from("firewall: every rule removed; everything passes")] }
+                [verb @ ("allow" | "deny"), ..] => {
+                    let _ = verb;
+                    match parse_rule(&args[1..]) {
+                        Err(e) => alloc::vec![format!("firewall: {}", e)],
+                        Ok(r) => {
+                            if !fw.add(r) { return alloc::vec![String::from("firewall: 32 rules at most")]; }
+                            crate::serial::write_line(&format!("[ ok ] firewall: rule added: {}", rule_words(&r)));
+                            alloc::vec![format!("firewall: {} (rule 1 of {})", rule_words(&r), fw.rules.len())]
+                        }
+                    }
                 }
-                _ => alloc::vec![String::from("usage: net firewall [status | reset | allow|deny tcp|udp|icmp|any [port]]")],
+                _ => alloc::vec![String::from("usage: net firewall [status | reset | allow|deny [in|out] tcp|udp|icmp|any [port] [from|to a.b.c.d[/len]]]")],
             };
         }
         if args.first() == Some(&"serve") {
