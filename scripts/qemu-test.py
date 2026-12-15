@@ -1738,6 +1738,13 @@ def process_smoke():
             require(pat, n)
         if re.search(r"sigtest: [^\n]*BAD|sigtest: [^\n]*WRONG|GONE", log()[n:]):
             raise RuntimeError("signal test reported a failure")
+        # Arguments and environment (ABI 1.13): from the shell, and from spawn with SPAWN_ARGS.
+        n = q.mark(); q.run("run argv hello world", r"argv: hello \| world")
+        require(r"argv: environment HOME=/home/\w+", n); require(r"argv: environment PWD=/", n)
+        n = q.mark(); q.run("run argv", r"argv: oversized and unreadable blocks refused|argv: block limits BAD")
+        for pat in [r"argv: child \| two words", r"argv: environment COLOUR=blue", r"argv: child exited with code 0",
+                    r"argv: oversized and unreadable blocks refused"]:
+            require(pat, n)
         # ABI 1.5: nice values and the real-time class, first as the user, then as the admin.
         n = q.mark(); q.run("run rttest"); require(r"rttest: done", n)
         for pat in [r"rttest: running as a user", r"rttest: nice raised to 5, was 0", r"rttest: nice 20 refused", r"rttest: nice of initd refused",

@@ -131,6 +131,8 @@ struct Task {
     sig_pending: u32, sig_handlers: [u64; 32], sig_tramp: u64, in_handler: bool, pgid: u32, sid: u32,
     /// Blocked signals (on the process leader) and whether this thread is stopped (SIGSTOP, SIGTSTP).
     sig_mask: u32, stopped: bool,
+    /// The argument and environment block it was started with (`SPAWN_ARGS`, `args`).
+    args: Vec<u8>,
     /// `chan_wait` (ABI 1.6): the channels and whether the message queue are watched, the deadline kept across
     /// restarts of the call, and whether this process's handles were closed when it ended.
     cwait: [u32; sysabi::WAIT_MAX], cmail: bool, cuntil: u64, hclosed: bool,
@@ -260,7 +262,7 @@ fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
         heap: 0, mbox: [[0; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [0; sysabi::MSG_DEPTH], mhead: 0, mcount: 0,
         notify_exit: false, exit_told: false, nudged: false, service: false, woke_tsc: 0, interactive: false,
         sig_pending: 0, sig_handlers: [0; 32], sig_tramp: 0, in_handler: false, pgid: pid, sid: pid,
-        sig_mask: 0, stopped: false,
+        sig_mask: 0, stopped: false, args: Vec::new(),
         cwait: [0; sysabi::WAIT_MAX], cmail: false, cuntil: 0, hclosed: false, allow: sysabi::ALLOW_ALL, strict: false, veil: None, call_at: 0 }
 }
 
@@ -1261,6 +1263,20 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             if s.tasks[cur].as_ref().is_some_and(|t| t.state == State::Dead || t.stopped) { return switch(&mut s, cpu, rsp); }
             rsp
         }
+        sysabi::SYS_ARGS => {
+            let t = s.tasks[cur].as_ref().unwrap();
+            // Threads read their process's block.
+            let leader = if t.share != 0 { let g = t.group; s.tasks.iter().flatten().find(|l| l.pid == g && l.share == 0) } else { Some(t) };
+            let Some(l) = leader else { f.rax = 0; return rsp; };
+            let n = l.args.len().min(f.rsi as usize);
+            if n > 0 {
+                let Some(sp) = t.sp() else { f.rax = Errno::Fault.ret(); return rsp; };
+                if !sp.user_buffer(f.rdi, n as u64, true) { f.rax = Errno::Fault.ret(); return rsp; }
+                for (k, b) in l.args[..n].iter().enumerate() { unsafe { *(sp.translate_w(f.rdi + k as u64).unwrap() as *mut u8) = *b; } }
+            }
+            f.rax = l.args.len() as u64;
+            rsp
+        }
         sysabi::SYS_SIGMASK => {
             let (how, mask) = (f.rdi, f.rsi);
             if how > sysabi::SIG_SETMASK || mask > u32::MAX as u64 || (mask as u32) & !sysabi::SIG_KNOWN != 0 { f.rax = Errno::Inval.ret(); return rsp; }
@@ -1371,7 +1387,10 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
         sysabi::SYS_SPAWN => {
             let path = f.rdx & sysabi::SPAWN_PATH != 0;
             let max = if path { sysabi::PATH_MAX } else { 16 };
-            if f.rdx & !(sysabi::SPAWN_PATH | sysabi::SPAWN_HANDLE) != 0 { f.rax = Errno::Inval.ret(); return rsp; }
+            if f.rdx & !(sysabi::SPAWN_PATH | sysabi::SPAWN_HANDLE | sysabi::SPAWN_ARGS) != 0 { f.rax = Errno::Inval.ret(); return rsp; }
+            let with_args = f.rdx & sysabi::SPAWN_ARGS != 0;
+            if with_args && f.r9 > sysabi::ARGS_MAX { f.rax = Errno::TooBig.ret(); return rsp; }
+            if with_args && f.r9 > 0 && !s.tasks[cur].as_ref().unwrap().sp().is_some_and(|sp| sp.user_buffer(f.r8, f.r9, false)) { f.rax = Errno::Fault.ret(); return rsp; }
             if f.rdx & sysabi::SPAWN_HANDLE != 0 && crate::chan::chan_of(s.tasks[cur].as_ref().unwrap().group, f.r10 as u32).is_none() { f.rax = Errno::BadF.ret(); return rsp; }
             let (me, ok, bad) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid), t.sp().map_or(true, |sp| f.rsi == 0 || f.rsi > max || !sp.user_buffer(f.rdi, f.rsi, false))) };
             if !ok { f.rax = Errno::Perm.ret(); return rsp; }
@@ -1380,6 +1399,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             if s.tasks.iter().flatten().filter(|c| c.parent == me && !c.idle).count() >= limit { f.rax = Errno::Again.ret(); return rsp; }
             let t = s.tasks[cur].as_mut().unwrap();
             t.req = (f.rdi, f.rsi, f.rdx, f.r10);
+            t.req2 = if with_args { (f.r8, f.r9) } else { (0, 0) };
             t.svc = 2;
             t.taken = false;
             t.state = State::Grow;
@@ -2001,6 +2021,11 @@ fn deliver_parked(s: &mut Sched) {
     }
 }
 
+/// Gives a held process its argument and environment block (read with `args`).
+pub fn set_args(pid: u32, args: &[u8]) {
+    let v = args[..args.len().min(sysabi::ARGS_MAX as usize)].to_vec();
+    without_interrupts(|| { if let Some(t) = find(&mut SCHED.lock(), pid) { t.args = v; } })
+}
 pub fn release(pid: u32) {
     without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, pid) { if t.state == State::Sleeping(u64::MAX) { t.state = State::Ready; woke(); } } })
 }
@@ -2079,11 +2104,11 @@ fn serve_memory_of(only: Option<u32>, spawner: &mut dyn FnMut(&str, Option<&[u8]
                     }
                 }
                 2 | 3 => {
-                    let mut name = Vec::new();
-                    if t.svc == 2 { if let Some(sp) = t.sp() { name = user_bytes(sp, t.req.0, t.req.1); } }
+                    let (mut name, mut data) = (Vec::new(), Vec::new());
+                    if t.svc == 2 { if let Some(sp) = t.sp() { name = user_bytes(sp, t.req.0, t.req.1); if req2.1 > 0 { data = user_bytes(sp, req2.0, req2.1); } } }
                     let share = t.sp().map(|r| r as *const Space as usize).unwrap_or(0);
                     jobs.push(Job { pid: t.pid, kind: t.svc, name: String::from_utf8_lossy(&name).into_owned(), uid: t.uid, user: text(&t.user), req: t.req,
-                        group: t.group, share, cr3: t.cr3, prio: t.prio, nice: t.nice, tname: t.name, data: Vec::new() });
+                        group: t.group, share, cr3: t.cr3, prio: t.prio, nice: t.nice, tname: t.name, data });
                 }
                 4 if req.2 & sysabi::MAP_FILE != 0 => {
                     let path = t.sp().map(|sp| user_bytes(sp, req.3, req2.0)).unwrap_or_default();
@@ -2177,7 +2202,7 @@ fn serve_memory_of(only: Option<u32>, spawner: &mut dyn FnMut(&str, Option<&[u8]
             }
         });
     }
-    for j in jobs {
+    for mut j in jobs {
         if j.kind == 11 {
             let ret = match filer(j.pid, &j.name, j.uid, &j.user, FileOp::Write(&j.data)) { Ok(_) => j.data.len() as u64, Err(e) => e.ret() };
             without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, j.pid) { if t.state == State::Grow { complete(t, 0, 0, &[], ret); } } });
@@ -2262,7 +2287,10 @@ fn serve_memory_of(only: Option<u32>, spawner: &mut dyn FnMut(&str, Option<&[u8]
                             // A child joins its parent's process group and session,
                             // and keeps its system-call filter, so a restricted process cannot escape it by starting another.
                             let (pg, sd, al, st, vl) = s.tasks.iter().flatten().find(|p| p.pid == j.pid).map_or((pid, pid, sysabi::ALLOW_ALL, false, None), |p| (p.pgid, p.sid, p.allow, p.strict, p.veil.clone()));
-                            if let Some(c) = find(&mut s, pid) { c.parent = j.pid; c.prio = j.prio; c.nice = j.nice; c.pgid = pg; c.sid = sd; c.allow = al & c.allow; c.strict = st || c.strict; if vl.is_some() { c.veil = vl; } }
+                            if let Some(c) = find(&mut s, pid) {
+                                c.parent = j.pid; c.prio = j.prio; c.nice = j.nice; c.pgid = pg; c.sid = sd; c.allow = al & c.allow; c.strict = st || c.strict; if vl.is_some() { c.veil = vl; }
+                                c.args = core::mem::take(&mut j.data);
+                            }
                         });
                         // SPAWN_HANDLE: the child's handle 0, given before its first instruction.
                         if j.req.2 & sysabi::SPAWN_HANDLE != 0 { let _ = crate::chan::give(j.group, j.req.3 as u32, pid); }

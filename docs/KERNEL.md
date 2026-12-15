@@ -245,6 +245,13 @@ A channel is a kernel object with two endpoints. `chan_create` (0x9f) makes one 
 - **`handle_close` (0xa3):** closes a handle. When a process ends, all its handles are closed at once and waiters on the other ends wake. A channel is freed when both ends are closed; handles still queued inside it are closed with it.
 - **Unknown handles:** an unknown handle is `BadF` (new errno 9).
 
+`spawn` flag `SPAWN_ARGS` (4, ABI 1.13) passes an argument and environment block in the fifth and sixth
+arguments (at most 4 KiB, else `TooBig`): entries separated by NUL bytes, the arguments, an empty entry, then
+`NAME=value` entries. The kernel copies it when the call is made and gives it to the child before its first
+instruction; the child reads it with `args(buf, len)` (0xaf, always allowed), which returns the whole length.
+`run <name> <words...>` in the shell passes the words as arguments and HOME, USER and PWD as the environment.
+The userland library has `spawn_with_args`, `args_into` and `arg_block`; `argv` is the test program.
+
 `spawn` flag `SPAWN_HANDLE` (2) moves the handle given as the fourth argument into the child as its handle 0. Program spawns now create the child held and release it only after its parent, process group, nice value and handle are set, so a child can no longer run its first instructions before them. App packages also get their declared permissions before running now.
 
 Channels are per process, not per user: whoever holds a handle may use it. A process gets a handle only by making a channel, receiving one in a message or being started with one, so access follows from who was given what.

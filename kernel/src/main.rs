@@ -345,7 +345,7 @@ fn start_storage(drivers: &mut udrv::Drivers, pci: &mut [drivers::pci::Dev], log
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 80] = [
+static PROGRAMS: [(&str, &[u8]); 81] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -420,6 +420,7 @@ static PROGRAMS: [(&str, &[u8]); 80] = [
     ("sigtest", include_bytes!("../../target/signed/sigtest")),
     ("sigkid", include_bytes!("../../target/signed/sigkid")),
     ("stopkid", include_bytes!("../../target/signed/stopkid")),
+    ("argv", include_bytes!("../../target/signed/argv")),
     ("rttest", include_bytes!("../../target/signed/rttest")),
     ("rtspin", include_bytes!("../../target/signed/rtspin")),
     ("execer", include_bytes!("../../target/signed/execer")),
@@ -747,8 +748,10 @@ impl Host for Kernel {
             _ => alloc::vec![String::from("unknown hardware call")],
         }
     }
-    fn spawn(&mut self, name: &str, image: &[u8], uid: u32, user: &str) -> Result<u32, String> {
-        let pid = start_image(name, image, uid, user)?;
+    fn spawn(&mut self, name: &str, image: &[u8], uid: u32, user: &str, args: &[u8]) -> Result<u32, String> {
+        let pid = start_image_as(name, image, uid, user, true)?;
+        proc::set_args(pid, args);
+        proc::release(pid);
         self.jobs.retain(|p| proc::alive(*p));
         if self.jobs.len() < 64 { self.jobs.push(pid); }
         Ok(pid)

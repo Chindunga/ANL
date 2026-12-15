@@ -58,6 +58,11 @@ pub const SPAWN_HANDLE: u64 = 2;
 pub const PATH_MAX: u64 = 255;
 /// Largest program file `spawn` will read.
 pub const SPAWN_FILE_MAX: u64 = 4 << 20;
+/// `spawn` flag (ABI 1.13): the fifth and sixth arguments are an argument block and its length (at most
+/// `ARGS_MAX`). The block holds entries separated by NUL bytes: the arguments, then an empty entry, then the
+/// environment as `NAME=value` entries. The child reads it with `args`.
+pub const SPAWN_ARGS: u64 = 4;
+pub const ARGS_MAX: u64 = 4096;
 pub const SYS_WAIT: u64 = 0x7a;
 pub const SYS_THREAD: u64 = 0x7b;
 pub const SYS_FUTEX: u64 = 0x7c;
@@ -200,6 +205,9 @@ pub const SYS_POWER: u64 = 0xad;
 /// pending, its default action included, until it is unblocked. KILL and STOP cannot be blocked (they are
 /// dropped from the set). Errors: `Inval` (unknown `how` or signal).
 pub const SYS_SIGMASK: u64 = 0xae;
+/// `args(buf, len)` (ABI 1.13): copies the caller's argument block (see `SPAWN_ARGS`) into `buf`, as much as
+/// fits, and returns its whole length (0: none). Errors: `Fault`.
+pub const SYS_ARGS: u64 = 0xaf;
 pub const SIG_BLOCK: u64 = 0;
 pub const SIG_UNBLOCK: u64 = 1;
 pub const SIG_SETMASK: u64 = 2;
@@ -321,7 +329,7 @@ pub const fn since(nr: u64) -> Option<u32> {
         SYS_UNVEIL => 8,
         SYS_SETUID => 9,
         SYS_POWER => 10,
-        SYS_SIGMASK => 13,
+        SYS_SIGMASK | SYS_ARGS => 13,
         _ => return None,
     })
 }
@@ -331,7 +339,7 @@ pub const fn since(nr: u64) -> Option<u32> {
 pub const fn needs(nr: u64, a3: u64, a4: u64) -> u32 {
     match nr {
         SYS_UP | SYS_END | SYS_PID | SYS_YIELD | SYS_SLEEP | SYS_CPU | SYS_CONSOLE_ABI | SYS_GETID | SYS_CLOCK | SYS_MEM_INFO | SYS_MEM_STAT
-        | SYS_GETRANDOM | SYS_SIGRETURN | SYS_WAIT | SYS_FUTEX | SYS_RLIMIT_CPU | SYS_RESTRICT | SYS_ABI_QUERY | SYS_UNVEIL | SYS_SETUID => 0,
+        | SYS_GETRANDOM | SYS_SIGRETURN | SYS_WAIT | SYS_FUTEX | SYS_RLIMIT_CPU | SYS_RESTRICT | SYS_ABI_QUERY | SYS_UNVEIL | SYS_SETUID | SYS_ARGS => 0,
         SYS_SAY | SYS_READ => ALLOW_CONSOLE,
         SYS_MMAP if a4 & MAP_FILE != 0 => ALLOW_FILES,
         SYS_MEM_GROW | SYS_MEM_SHRINK | SYS_SET_TLS | SYS_MMAP | SYS_MUNMAP | SYS_MPROTECT | SYS_SHM_OPEN | SYS_SHM_UNLINK | SYS_PAGEOUT => ALLOW_MEMORY,
@@ -843,7 +851,8 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_SETSID, name: "setsid", args: "", class: Class::Process, who: Who::Any, about: "start a new session and process group led by the caller (not already a group leader) (ABI 1.5)" },
     Sys { nr: SYS_NICE, name: "nice", args: "pid, value", class: Class::Process, who: Who::Any, about: "set the nice value (-20 to 19) of a process of the same user; lowering it needs the admin; children inherit it; returns the old value plus 20 (ABI 1.5)" },
     Sys { nr: SYS_MEM_SHRINK, name: "mem_shrink", args: "pages", class: Class::Memory, who: Who::Any, about: "release the newest anonymous pages (ABI 1.2)" },
-    Sys { nr: SYS_SPAWN, name: "spawn", args: "name, len, flags, handle", class: Class::Process, who: Who::Any, about: "start a signed system program as a child of the caller (same user, at most 8 children); with SPAWN_PATH, a signed program or package file by absolute path, read with the caller's access (ABI 1.5); with SPAWN_HANDLE the handle in the fourth argument moves to the child as its handle 0 (ABI 1.6); returns its pid" },
+    Sys { nr: SYS_SPAWN, name: "spawn", args: "name, len, flags, handle", class: Class::Process, who: Who::Any, about: "start a signed system program as a child of the caller (same user, at most 8 children); with SPAWN_PATH, a signed program or package file by absolute path, read with the caller's access (ABI 1.5); with SPAWN_HANDLE the handle in the fourth argument moves to the child as its handle 0 (ABI 1.6); with SPAWN_ARGS the fifth and sixth arguments are its argument and environment block (ABI 1.13); returns its pid" },
+    Sys { nr: SYS_ARGS, name: "args", args: "buf, len", class: Class::Process, who: Who::Any, about: "copy the caller's argument and environment block (NUL-separated arguments, an empty entry, then NAME=value entries) into buf; returns its whole length (ABI 1.13)" },
     Sys { nr: SYS_WAIT, name: "wait", args: "pid, status, flags", class: Class::Process, who: Who::Any, about: "collect a finished child (pid 0 = any); 64-bit exit code written to status; WNOHANG avoids blocking; WNOTIFY asks for an `exit <pid>` message from pid 0 whenever a child ends (ABI 1.5)" },
     Sys { nr: SYS_THREAD, name: "thread", args: "entry, stack_top, arg", class: Class::Process, who: Who::Any, about: "start a thread in the caller's address space (at most 8); returns its id" },
     Sys { nr: SYS_FUTEX, name: "futex", args: "addr, op, value, timeout_ms", class: Class::Process, who: Who::Any, about: "0 wait while *addr == value, 1 wake up to value waiters; threads of one process only" },
@@ -913,7 +922,7 @@ mod tests {
     #[test]
     fn every_call_has_a_filter_group() {
         let basic = [SYS_UP, SYS_END, SYS_PID, SYS_YIELD, SYS_SLEEP, SYS_CPU, SYS_CONSOLE_ABI, SYS_GETID, SYS_CLOCK, SYS_MEM_INFO, SYS_MEM_STAT,
-            SYS_GETRANDOM, SYS_SIGRETURN, SYS_WAIT, SYS_FUTEX, SYS_RLIMIT_CPU, SYS_RESTRICT, SYS_ABI_QUERY, SYS_UNVEIL, SYS_SETUID];
+            SYS_GETRANDOM, SYS_SIGRETURN, SYS_WAIT, SYS_FUTEX, SYS_RLIMIT_CPU, SYS_RESTRICT, SYS_ABI_QUERY, SYS_UNVEIL, SYS_SETUID, SYS_ARGS];
         for c in TABLE.iter() {
             let g = needs(c.nr, 0, 0);
             assert_eq!(g == 0, basic.contains(&c.nr), "{}", c.name);
@@ -924,6 +933,7 @@ mod tests {
         assert_eq!(needs(SYS_MMAP, 0, MAP_FILE), ALLOW_FILES);
         assert_eq!(needs(SYS_SPAWN, SPAWN_PATH, 0), ALLOW_PROC | ALLOW_FILES);
         assert_eq!(needs(SYS_SPAWN, SPAWN_HANDLE, 0), ALLOW_PROC);
+        assert_eq!(needs(SYS_SPAWN, SPAWN_ARGS, 0), ALLOW_PROC);
     }
     #[test]
     fn every_call_has_a_version_and_a_unique_number() {

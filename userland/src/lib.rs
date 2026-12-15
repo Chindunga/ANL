@@ -94,6 +94,27 @@ pub fn spawn(name: &str) -> Result<u32, Errno> { checked(syscall4(sysabi::SYS_SP
 /// Starts a signed program or package file by absolute path, read with this process's rights (ABI 1.5).
 pub fn spawn_path(path: &str) -> Result<u32, Errno> { checked(syscall4(sysabi::SYS_SPAWN, path.as_ptr() as u64, path.len() as u64, sysabi::SPAWN_PATH, 0)).map(|p| p as u32) }
 /// Starts a signed system program and moves handle `h` into it as its handle 0 (ABI 1.6 `SPAWN_HANDLE`).
+/// Starts a signed system program with an argument and environment block (ABI 1.13; see [`arg_block`]).
+pub fn spawn_with_args(name: &str, block: &[u8]) -> Result<u32, Errno> {
+    checked(syscall6(sysabi::SYS_SPAWN, name.as_ptr() as u64, name.len() as u64, sysabi::SPAWN_ARGS, 0, block.as_ptr() as u64, block.len() as u64)).map(|p| p as u32)
+}
+/// Copies this program's argument and environment block into `buf`; returns the part that fit.
+pub fn args_into(buf: &mut [u8]) -> &[u8] {
+    let n = syscall(sysabi::SYS_ARGS, buf.as_mut_ptr() as u64, buf.len() as u64);
+    if sysabi::is_error(n) { &[] } else { &buf[..(n as usize).min(buf.len())] }
+}
+/// Splits a block into its arguments and its environment entries (`NAME=value`).
+pub fn arg_block(block: &[u8]) -> (impl Iterator<Item = &str>, impl Iterator<Item = &str>) {
+    // The arguments end at the first empty entry (a NUL at the start or right after another NUL).
+    let mut cut = block.len();
+    let mut start = 0;
+    for (i, b) in block.iter().enumerate() {
+        if *b == 0 { if i == start { cut = i; break; } start = i + 1; }
+    }
+    fn entries(b: &[u8]) -> impl Iterator<Item = &str> { b.split(|c| *c == 0).filter(|p| !p.is_empty()).map(|p| core::str::from_utf8(p).unwrap_or("?")) }
+    let env = if cut < block.len() { &block[cut + 1..] } else { &[][..] };
+    (entries(&block[..cut]), entries(env))
+}
 pub fn spawn_with_handle(name: &str, h: u32) -> Result<u32, Errno> { checked(syscall4(sysabi::SYS_SPAWN, name.as_ptr() as u64, name.len() as u64, sysabi::SPAWN_HANDLE, h as u64)).map(|p| p as u32) }
 /// Makes a channel (ABI 1.6); returns its two endpoint handles.
 pub fn chan_create() -> Result<(u32, u32), Errno> {

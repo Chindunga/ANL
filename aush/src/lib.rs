@@ -78,7 +78,8 @@ pub trait Host {
     /// Checks a power setting and passes it to the power daemon; returns the key's canonical name.
     fn power_set(&mut self, _key: &str, _value: u64) -> Result<String, String> { Err(String::from("no power daemon on this host")) }
     /// Starts a user-mode program image; returns its pid.
-    fn spawn(&mut self, _name: &str, _image: &[u8], _uid: u32, _user: &str) -> Result<u32, String> { Err(String::from("this host cannot run programs")) }
+    /// Starts a program; `args` is its argument and environment block (see `sysabi::SPAWN_ARGS`).
+    fn spawn(&mut self, _name: &str, _image: &[u8], _uid: u32, _user: &str, _args: &[u8]) -> Result<u32, String> { Err(String::from("this host cannot run programs")) }
     fn tasks(&self) -> Vec<String> { Vec::new() }
     /// Supervised system services and their state, for `services`.
     fn services(&self) -> Vec<String> { Vec::new() }
@@ -1375,7 +1376,15 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     prog = b.m.name.clone();
                     self.ensure_app_data(&prog);
                 }
-                match self.host.spawn(&prog, &image, self.me.uid, &self.me.name) {
+                // The words after the name are its arguments; HOME, USER and PWD its environment.
+                let mut block = Vec::new();
+                for w in &a[1..] { block.extend_from_slice(w.as_bytes()); block.push(0); }
+                block.push(0);
+                for (k, v) in [("HOME", self.me.home.as_str()), ("USER", self.me.name.as_str()), ("PWD", self.cwd.as_str())] {
+                    block.extend_from_slice(k.as_bytes()); block.push(b'='); block.extend_from_slice(v.as_bytes()); block.push(0);
+                }
+                if block.len() > 4096 { out.push(err(name, "arguments too long (4 KiB at most)")); return; }
+                match self.host.spawn(&prog, &image, self.me.uid, &self.me.name, &block) {
                     Ok(pid) => out.push(format!("{}started {} as pid {} ({} bytes, user mode, private address space)", style::OK, prog, pid, image.len())),
                     Err(e) => {
                         if e.contains("refused") {
