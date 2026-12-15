@@ -1,0 +1,7 @@
+[package]
+name = "powerd"
+version = "0.1.0"
+edition = "2021"
+description = "AuroraOS power daemon core: sleep/wake state machine, assertion table and power-domain graph (no_std, platform-neutral)"
+
+[dependencies]

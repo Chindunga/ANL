@@ -62,7 +62,7 @@ Legend: [x] present, [~] partial, [ ] missing.
 - [ ] Native GPU acceleration, hardware video decode path outside ring 0
 - [ ] ACPI beyond sleep: battery, thermal, fan and CPU frequency scaling, hotkeys
 - [ ] Wi-Fi, Bluetooth, mobile broadband, audio on real codecs, camera, printers
-- [ ] Power management policies (idle states, device runtime suspend), hibernate
+- [~] Power management policies (idle states, device runtime suspend), hibernate: the `powerd` core (state machine, assertions, domain graph) exists and is host-tested; no kernel wiring, runtime suspend or hibernate yet
 - [ ] IOMMU enforced DMA isolation, PCIe hot plug, SR-IOV
 - [ ] Physical hardware testing on independent machines
 
