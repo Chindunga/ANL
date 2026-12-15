@@ -176,6 +176,8 @@ pub trait Sys {
     fn spawn(&mut self, program: &str) -> Result<Pid, &'static str>;
     fn kill(&mut self, pid: Pid);
     fn now_ms(&self) -> u64;
+    /// Seconds since 1970 (UTC), if known.
+    fn wall_s(&self) -> Option<u64> { None }
     /// Queue a message; false if the receiver is gone or its queue is full.
     fn send(&mut self, to: Pid, msg: &[u8]) -> bool;
     /// One exited child and its exit code, without blocking.
@@ -215,6 +217,9 @@ impl<S: Sys> Platform for AuroraPlatform<S> {
     }
     fn now_ms(&self) -> u64 {
         self.sys.now_ms()
+    }
+    fn wall_s(&self) -> Option<u64> {
+        self.sys.wall_s()
     }
     fn connect(&mut self, client: Pid, endpoint: &str, owner: Pid) {
         // The owner hears first, so the client's first message is expected.

@@ -67,10 +67,12 @@ impl Default for Restart {
 
 /// A timed job (`[timer]`): a oneshot unit started `first_ms` after it may run, then again `every_ms` after each
 /// start (0: once only). A run that is still going when the next falls due is not started twice.
+/// With `at` (seconds into the day, UTC, from `at = "HH:MM"`), it runs every day at that wall-clock time instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timer {
     pub first_ms: u64,
     pub every_ms: u64,
+    pub at: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -358,11 +360,15 @@ pub fn parse(src: &str) -> Result<Unit, ParseError> {
             ("restart", "base_ms") => unit.restart.base_ms = val.into_u64().ok_or_else(&bad)?,
             ("restart", "stable_ms") => unit.restart.stable_ms = val.into_u64().ok_or_else(&bad)?,
             ("timer", "first_s") => {
-                let t = unit.timer.get_or_insert(Timer { first_ms: 0, every_ms: 0 });
+                let t = unit.timer.get_or_insert(Timer { first_ms: 0, every_ms: 0, at: None });
                 t.first_ms = val.into_u64().filter(|&n| n <= MAX_TIMER_S).ok_or_else(&bad)? * 1000;
             }
+            ("timer", "at") => {
+                let t = unit.timer.get_or_insert(Timer { first_ms: 0, every_ms: 0, at: None });
+                t.at = Some(val.into_string().as_deref().and_then(parse_time_of_day).ok_or_else(&bad)?);
+            }
             ("timer", "every_s") => {
-                let t = unit.timer.get_or_insert(Timer { first_ms: 0, every_ms: 0 });
+                let t = unit.timer.get_or_insert(Timer { first_ms: 0, every_ms: 0, at: None });
                 t.every_ms = val.into_u64().filter(|&n| n <= MAX_TIMER_S).ok_or_else(&bad)? * 1000;
             }
             ("", _) => {
@@ -393,7 +399,20 @@ pub fn parse(src: &str) -> Result<Unit, ParseError> {
     if unit.timer.is_some() && (unit.kind != Kind::Oneshot || unit.on_demand) {
         return Err(ParseError::Invalid("a [timer] needs kind = \"oneshot\" and no on-demand activation"));
     }
+    if unit.timer.is_some_and(|t| t.at.is_some() && (t.every_ms > 0 || t.first_ms > 0)) {
+        return Err(ParseError::Invalid("a [timer] takes either at or first_s and every_s"));
+    }
     Ok(unit)
+}
+
+/// `"HH:MM"` or `"HH:MM:SS"` as seconds into the day.
+pub fn parse_time_of_day(s: &str) -> Option<u32> {
+    let mut parts = s.split(':');
+    let h: u32 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let sec: u32 = match parts.next() { Some(x) => x.parse().ok()?, None => 0 };
+    if parts.next().is_some() || h > 23 || m > 59 || sec > 59 { return None; }
+    Some(h * 3600 + m * 60 + sec)
 }
 
 /// Longest timer setting: 30 days.
@@ -479,9 +498,19 @@ backoff = "exp"
     }
 
     #[test]
+    fn parses_calendar_timers() {
+        let ok = "[service]\nname=\"t\"\nexec=\"hello\"\nkind=\"oneshot\"\n[timer]\nat=\"03:30\"\n";
+        assert_eq!(parse(ok).unwrap().timer, Some(Timer { first_ms: 0, every_ms: 0, at: Some(3 * 3600 + 30 * 60) }));
+        assert_eq!(parse_time_of_day("23:59:59"), Some(86_399));
+        for bad in ["24:00", "12:60", "7", "12:00:00:00", "aa:bb"] { assert_eq!(parse_time_of_day(bad), None, "{bad}"); }
+        assert!(parse(&ok.replace("at=\"03:30\"", "at=\"25:00\"")).is_err());
+        assert!(matches!(parse(&format!("{ok}every_s=60\n")), Err(ParseError::Invalid(_))));
+    }
+
+    #[test]
     fn parses_timers_and_checks_their_kind() {
         let ok = "[service]\nname=\"t\"\nexec=\"hello\"\nkind=\"oneshot\"\n[timer]\nfirst_s=3\nevery_s=60\n";
-        assert_eq!(parse(ok).unwrap().timer, Some(Timer { first_ms: 3000, every_ms: 60_000 }));
+        assert_eq!(parse(ok).unwrap().timer, Some(Timer { first_ms: 3000, every_ms: 60_000, at: None }));
         let simple = ok.replace("kind=\"oneshot\"\n", "");
         assert!(matches!(parse(&simple), Err(ParseError::Invalid(_))));
         let long = ok.replace("every_s=60", "every_s=2592001");

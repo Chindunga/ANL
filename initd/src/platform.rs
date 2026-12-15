@@ -33,6 +33,8 @@ pub trait Platform {
     fn kill(&mut self, pid: Pid);
     /// Monotonic milliseconds.
     fn now_ms(&self) -> u64;
+    /// Wall-clock time in seconds since 1970 (UTC), if the system knows it; calendar timers need it.
+    fn wall_s(&self) -> Option<u64> { None }
     /// Hand `client` a connection to the endpoint served by `owner`.
     fn connect(&mut self, client: Pid, endpoint: &str, owner: Pid);
     /// Tell `client` its connection request will not be served.

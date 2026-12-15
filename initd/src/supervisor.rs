@@ -117,6 +117,8 @@ pub struct Supervisor {
     registry: Registry,
     state: Vec<State>,
     failures: Vec<u32>,
+    /// The last wall-clock reading (seconds) and the monotonic time it was taken at, for calendar timers.
+    wall: Option<(u64, u64)>,
 }
 
 impl Supervisor {
@@ -124,7 +126,7 @@ impl Supervisor {
         let graph = Graph::build(&units)?;
         let registry = Registry::new(&units);
         let n = units.len();
-        Ok(Supervisor { units, graph, registry, state: vec![State::Inactive; n], failures: vec![0; n] })
+        Ok(Supervisor { units, graph, registry, state: vec![State::Inactive; n], failures: vec![0; n], wall: None })
     }
 
     // ---- inspection -------------------------------------------------------
@@ -190,7 +192,20 @@ impl Supervisor {
         self.settle(p);
     }
 
+    /// When (monotonic ms) a calendar timer at `at` seconds into the day falls next, strictly after `now` if `after`
+    /// (a run just ended), else at `now` or later. Without a wall clock: a day from now.
+    fn next_at(&self, at: u32, now: u64, after: bool) -> u64 {
+        let Some((wall, taken)) = self.wall else { return now.saturating_add(86_400_000) };
+        let ms_of_day = (wall % 86_400) * 1000 + now.saturating_sub(taken);
+        let ms_of_day = ms_of_day % 86_400_000;
+        let target = at as u64 * 1000;
+        let mut delta = (target + 86_400_000 - ms_of_day) % 86_400_000;
+        if after && delta < 60_000 { delta += 86_400_000; }
+        now.saturating_add(delta)
+    }
+
     pub fn handle<P: Platform>(&mut self, ev: Event, p: &mut P) {
+        if let Some(w) = p.wall_s() { self.wall = Some((w, p.now_ms())); }
         match ev {
             Event::Exited { pid, code } => {
                 self.registry.forget_client(pid);
@@ -402,7 +417,10 @@ impl Supervisor {
     }
 
     fn activate<P: Platform>(&mut self, i: usize, p: &mut P) {
-        if let Some(t) = self.units[i].timer {
+        if let Some(w) = p.wall_s() { self.wall = Some((w, p.now_ms())); }
+        if let Some(at) = self.units[i].timer.and_then(|t| t.at) {
+            self.state[i] = State::Waiting { until: self.next_at(at, p.now_ms(), false) };
+        } else if let Some(t) = self.units[i].timer {
             self.state[i] = State::Waiting { until: p.now_ms().saturating_add(t.first_ms) };
         } else if self.units[i].on_demand {
             self.state[i] = State::Idle;
@@ -430,6 +448,11 @@ impl Supervisor {
         let u = &self.units[i];
         // A timed job waits for its next run whatever this one returned (failures are in the log); a run that
         // took longer than the period starts the next at once, never two together.
+        if let Some(at) = u.timer.and_then(|t| t.at) {
+            if code == 0 { self.failures[i] = 0; } else { self.failures[i] += 1; }
+            self.state[i] = State::Waiting { until: self.next_at(at, now, true) };
+            return;
+        }
         if let Some(t) = u.timer.filter(|t| t.every_ms > 0) {
             if code == 0 { self.failures[i] = 0; } else { self.failures[i] += 1; }
             self.state[i] = State::Waiting { until: since.saturating_add(t.every_ms).max(now) };
@@ -469,6 +492,8 @@ mod tests {
         killed: Vec<u64>,
         granted: Vec<(Pid, String, Pid)>,
         refused: Vec<(Pid, String, DenyReason)>,
+        /// Wall-clock seconds at `now` = 0, if the mock has a clock.
+        wall: Option<u64>,
     }
     impl Mock {
         fn new() -> Self {
@@ -479,6 +504,7 @@ mod tests {
                 killed: Vec::new(),
                 granted: Vec::new(),
                 refused: Vec::new(),
+                wall: None,
             }
         }
     }
@@ -493,6 +519,9 @@ mod tests {
         }
         fn now_ms(&self) -> u64 {
             self.now
+        }
+        fn wall_s(&self) -> Option<u64> {
+            self.wall.map(|w| w + self.now / 1000)
         }
         fn connect(&mut self, client: Pid, endpoint: &str, owner: Pid) {
             self.granted.push((client, endpoint.to_string(), owner));
@@ -673,10 +702,39 @@ mod tests {
     }
 
     #[test]
+    fn calendar_job_runs_daily_at_its_time() {
+        let mut job = unit("nightly", &[]);
+        job.kind = Kind::Oneshot;
+        job.timer = Some(crate::unit::Timer { first_ms: 0, every_ms: 0, at: Some(2 * 3600) });
+        let mut s = Supervisor::new(vec![job]).unwrap();
+        let mut m = Mock::new();
+        // 01:59:00 on some day: the first run is a minute away.
+        m.wall = Some(20_000 * 86_400 + 3600 + 59 * 60);
+        s.boot(&mut m);
+        assert_eq!(s.state_of("nightly"), Some(State::Waiting { until: 60_000 }));
+        m.now = 60_000;
+        s.tick(&mut m);
+        let pid = s.pid_of("nightly").unwrap();
+        // It ends a second later: the next run is the same time tomorrow.
+        m.now = 61_000;
+        s.handle(Event::Exited { pid, code: 0 }, &mut m);
+        assert_eq!(s.state_of("nightly"), Some(State::Waiting { until: 60_000 + 86_400_000 }));
+        // Without a wall clock it runs a day after it may first run.
+        let mut job = unit("blind", &[]);
+        job.kind = Kind::Oneshot;
+        job.timer = Some(crate::unit::Timer { first_ms: 0, every_ms: 0, at: Some(0) });
+        let mut s = Supervisor::new(vec![job]).unwrap();
+        let mut m = Mock::new();
+        m.now = 5;
+        s.boot(&mut m);
+        assert_eq!(s.state_of("blind"), Some(State::Waiting { until: 5 + 86_400_000 }));
+    }
+
+    #[test]
     fn timed_job_runs_on_schedule_and_on_request() {
         let mut job = unit("tick", &[]);
         job.kind = Kind::Oneshot;
-        job.timer = Some(crate::unit::Timer { first_ms: 1000, every_ms: 5000 });
+        job.timer = Some(crate::unit::Timer { first_ms: 1000, every_ms: 5000, at: None });
         let mut s = Supervisor::new(vec![job]).unwrap();
         let mut m = Mock::new();
         s.boot(&mut m);

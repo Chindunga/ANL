@@ -51,6 +51,11 @@ services it starts. The boot log shows:
   has its exit code) and does not count against health. `services start <unit>`
   runs a waiting job at once and `services stop <unit>` ends its schedule. A timed
   job never counts as finished for a `requires`, so nothing should require one.
+- Calendar jobs: `[timer] at = "HH:MM"` (or `"HH:MM:SS"`) instead of `first_s` and
+  `every_s` runs the oneshot unit every day at that wall-clock time (UTC, the
+  kernel's clock). After a run the next one is the same time the next day (at least
+  a minute later). Without a wall clock the job runs a day after it may first run. A
+  run missed while the machine was off is not caught up.
 - Logs every state change to the console with the uptime, for example
   `initd: [14390 ms] flaky: running (pid 11) -> failed`.
 
