@@ -1,0 +1,14 @@
+# Checks the daemon tree from a client: watch, change, notification, log.
+[service]
+name = "daemonc"
+exec = "daemonc"
+kind = "oneshot"
+
+[deps]
+requires = ["configd", "logd"]
+
+[restart]
+policy = "never"
+
+[caps]
+grant = ["ipc:notify", "ipc:config", "ipc:log"]

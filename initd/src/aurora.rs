@@ -39,8 +39,8 @@ use crate::platform::{DenyReason, Event, Pid, Platform, SpawnError};
 use crate::supervisor::{Health, State, Supervisor};
 use crate::unit::{Scope, Unit};
 
-/// Children one Aurora process may have at once (`sysabi::MAX_CHILDREN`).
-pub const MAX_CHILDREN: usize = 8;
+/// Children init may have at once on Aurora (`sysabi::INIT_MAX_CHILDREN`; other processes get 8).
+pub const MAX_CHILDREN: usize = 24;
 /// Largest message payload (`sysabi::MSG_MAX`).
 pub const MSG_MAX: usize = 120;
 /// Longest endpoint name, so every protocol message fits in [`MSG_MAX`].
@@ -668,7 +668,7 @@ mod tests {
 
     #[test]
     fn spawn_refusal_counts_as_a_failed_start() {
-        let srcs: Vec<String> = (0..9).map(|i| format!("[service]\nname = \"s{}\"\nexec = \"spin\"\n", i)).collect();
+        let srcs: Vec<String> = (0..MAX_CHILDREN + 1).map(|i| format!("[service]\nname = \"s{}\"\nexec = \"spin\"\n", i)).collect();
         let us: Vec<Unit> = srcs.iter().map(|s| parse(s).unwrap()).collect();
         let mut init = Init::new(us, Fake::default()).unwrap();
         init.boot();

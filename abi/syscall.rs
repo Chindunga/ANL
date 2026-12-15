@@ -422,6 +422,8 @@ pub const FUTEX_WAIT: u64 = 0;
 pub const FUTEX_WAKE: u64 = 1;
 /// Limits: children and extra threads per process, and priority classes.
 pub const MAX_CHILDREN: usize = 8;
+/// Children the service manager (pid 1) may have at once: one per supervised service.
+pub const INIT_MAX_CHILDREN: usize = 24;
 pub const MAX_THREADS: usize = 8;
 pub const PRIO_LOW: u64 = 0;
 pub const PRIO_NORMAL: u64 = 1;

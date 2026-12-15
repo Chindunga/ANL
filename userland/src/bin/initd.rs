@@ -24,6 +24,10 @@ static UNITS: &[(&str, &str)] = &[
     ("setup.toml", include_str!("../../units/setup.toml")),
     ("echod.toml", include_str!("../../units/echod.toml")),
     ("echoc.toml", include_str!("../../units/echoc.toml")),
+    // The daemon tree, after the macOS one: notifications, the system log, the configuration store.
+    ("notifyd.toml", include_str!("../../units/notifyd.toml")),
+    ("logd.toml", include_str!("../../units/logd.toml")),
+    ("configd.toml", include_str!("../../units/configd.toml")),
 ];
 /// Failure cases, on test images only (`--features test-units`).
 #[cfg(feature = "test-units")]
@@ -32,6 +36,7 @@ static TEST_UNITS: &[(&str, &str)] = &[
     ("flaky.toml", include_str!("../../units/test/flaky.toml")),
     ("waiter.toml", include_str!("../../units/test/waiter.toml")),
     ("tick.toml", include_str!("../../units/test/tick.toml")),
+    ("daemonc.toml", include_str!("../../units/test/daemonc.toml")),
 ];
 #[cfg(not(feature = "test-units"))]
 static TEST_UNITS: &[(&str, &str)] = &[];

@@ -1,0 +1,13 @@
+# The system log: services send it lines, it keeps the newest and copies them to the kernel log.
+[service]
+name = "logd"
+exec = "logd"
+ready = "notify"
+ready_timeout_ms = 3000
+
+[restart]
+policy = "always"
+max = 5
+
+[activation]
+endpoints = ["log"]

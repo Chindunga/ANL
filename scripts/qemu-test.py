@@ -1753,12 +1753,18 @@ def services_smoke():
     powered_off = False
     try:
         require(r"\[ ok \] initd: service manager started as pid 1 \(user system, uid 901\)")
-        for pat in [r"initd\[1\]: supervising as uid 901", r"initd: 7 units, start order: ", r"setup: running \(pid \d+\) -> done",
+        for pat in [r"initd\[1\]: supervising as uid 901", r"initd: 11 units, start order: ", r"setup: running \(pid \d+\) -> done",
                     r"echod: idle -> starting", r"echod\[\d+\]: ready", r"echod: starting \(pid \d+\) -> running",
                     r"echod: init admitted pid \d+", r'echoc\[\d+\]: reply "echo: hello"', r"echoc: running \(pid \d+\) -> done",
                     r"echoc\[\d+\]: refused: not-permitted", r"nosy: running \(pid \d+\) -> failed",
                     r"flaky: running \(pid \d+\) -> backoff", r"flaky: \S+ [^\n]*-> failed", r"waiter: running \(pid \d+\) -> blocked",
                     # The timed job: waits 2 s, runs, waits for the next run 4 s after the last start, runs again.
+                    # The daemon tree: notifyd and logd first, configd after them, then the client that checks it.
+                    r"notifyd\[\d+\]: ready", r"logd\[\d+\]: ready", r"configd\[\d+\]: ready, 3 keys; notifyd connected, logd connected",
+                    r"daemonc: watching config.hostname ok", r"daemonc: hostname starts as aurora ok", r"daemonc: configd took the change ok",
+                    r"daemonc: notifyd told the watcher ok", r"daemonc: hostname reads back ok", r"daemonc: a malformed request is refused ok",
+                    r"logd: \[\d+ ms\] pid \d+: configd: hostname set by pid \d+", r"daemonc: logd has configd's change and this line ok",
+                    r"daemonc: all checks passed", r"daemonc: running \(pid \d+\) -> done",
                     r"tick: inactive -> waiting \(next run at \d+ ms\)", r"tick: waiting \(next run at \d+ ms\) -> running \(pid \d+\)",
                     r"tick: running \(pid \d+\) -> waiting \(next run at \d+ ms\)(.|\n)*tick: waiting \(next run at \d+ ms\) -> running"]:
             require(pat)

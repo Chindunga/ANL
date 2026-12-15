@@ -77,10 +77,11 @@ fn main() -> i32 {
     // Answers to a closed channel are dropped, and the limit is free again.
     for tag in 0..8 { let _ = call_async(&q[..n], a, tag); }
     let _ = handle_close(a); let _ = handle_close(b);
-    sleep(300);
     let Ok((a2, b2)) = chan_create() else { return 1 };
+    // The kernel drops those answers as it serves them, between its other work: give it up to 3 s.
+    let t0 = uptime_ms();
     let mut again = 0;
-    for tag in 0..8 { if call_async(&q[..n], a2, tag).is_ok() { again += 1; } }
+    while again < 8 && uptime_ms() - t0 < 3000 { if call_async(&q[..n], a2, again).is_ok() { again += 1; } else { sleep(20); } }
     let (_, got, _) = collect(b2, 8, &mut buf);
     ok("answers to a closed channel are dropped and the limit frees", again == 8 && got == 8);
     Line::new().s("aiotest: served ").u(mem_stat(STAT_IO_SERVED)).s(", deferred ").u(mem_stat(STAT_IO_DEFERRED)).s(", asynchronous answers ").u(mem_stat(STAT_AIO_DONE)).say();

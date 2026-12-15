@@ -13,7 +13,7 @@ fn main() -> i32 {
     let mut next = 0;
     // Pretend to prepare, then tell init we are up.
     sleep(200);
-    if msg_send(init, b"ready").is_err() { say("echod: could not reach init\n"); return 1; }
+    if !svc::ready() { say("echod: could not reach init\n"); return 1; }
     Line::new().s("echod[").u(me).s("]: ready").say();
     let mut buf = [0u8; 4 + sysabi::MSG_MAX];
     loop {

@@ -59,7 +59,7 @@ services it starts. The boot log shows:
 | initd needs | Aurora ABI 1.4 | Consequence |
 |---|---|---|
 | start a process | `spawn(name)`: a signed program from `/bin`, as a child | `exec` is a program name (`"echod"` or `"/bin/echod"`). No arguments: units with `args` are refused at load |
-| at most 8 children | `MAX_CHILDREN` | a ninth start fails and counts as a failed start under the restart policy |
+| at most 24 children | `INIT_MAX_CHILDREN` (other processes: `MAX_CHILDREN`, 8) | one more start fails and counts as a failed start under the restart policy |
 | learn about exits | `wait` flag `WNOTIFY` (ABI 1.5): the kernel sends `exit <pid>` from pid 0 when a child ends; `wait(0, WNOHANG)` collects it | no polling; a 1 s safety wake-up in case a notice was dropped (full queue) |
 | publish state | `svc_report` (0x98, ABI 1.5, initd only): the unit table, at most 2048 bytes | `services` shows it |
 | messages with a trusted sender | `msg_send`/`msg_recv`; the kernel stamps the sender pid | a service cannot report `ready` or ask for a connection as another process |
@@ -126,7 +126,7 @@ writes the log, syncs the disks, and then turns the machine off or restarts it.
 ## The units
 
 `userland/units/` is built into the program (there is no unit directory on
-disk yet). Every image starts `setup`, `echod` and `echoc`; test images
+disk yet). Every image starts `setup`, `echod`, `echoc` and the daemon tree (`notifyd`, `logd`, `configd`); test images
 (`TEST_SERIAL=1`, cargo feature `test-units`) add the failure cases in
 `userland/units/test/`:
 
@@ -139,6 +139,28 @@ disk yet). Every image starts `setup`, `echod` and `echoc`; test images
 | `flaky` | `crash` | faults on every start: two restarts 300 ms apart, then `failed` |
 | `waiter` | `msgwait` | requires `flaky`: keeps running through the restarts, `blocked` after |
 | `tick` | `hello` | timed job: first run 2 s after boot, then every 4 s |
+| `notifyd` | `notifyd` | owns `notify`: named notifications (`watch`, `post`, `get`); restarted always |
+| `logd` | `logd` | owns `log`: the system log (`log <text>`, `show [n]`), newest 128 lines, copied to the kernel log |
+| `configd` | `configd` | owns `config`: key/value store (`get`, `set`, `keys`); requires `notifyd`, wants `logd`, has `ipc:notify` and `ipc:log`, posts `config.<key>` and logs each change |
+| `daemonc` | `daemonc` | test client with all three grants: watches `config.hostname`, changes it, expects the note from notifyd and the line in logd |
+
+## The daemon tree
+
+Modelled on the macOS daemons under launchd, with initd in launchd's place. Some of the system's daemons
+are started by the kernel instead, because they hold a kernel capability and the kernel restarts them
+itself: `netd` (networking, the role of configd's network half and mDNSResponder), `fsd` (foreign volumes),
+`mediad` (media decoding, the role of mediaserverd) and `powerd` (sleep and wake, as on macOS). initd runs
+the rest as uid 901:
+
+| Daemon | macOS counterpart | Endpoint | Protocol |
+|---|---|---|---|
+| `notifyd` | notifyd | `notify` | `watch <name>`, `unwatch <name>`, `post <name> [state]` (watchers get `note <name> <state> <poster pid>`), `get <name>`; at most 64 names, 16 watchers each |
+| `logd` | logd / syslogd | `log` | `log <text>` (the kernel stamps the sender), `show [n]` (answers `line <ms> <pid> <text>` ... `end <kept> <dropped>`) |
+| `configd` | configd | `config` | `get <key>`, `set <key> <value>`, `keys`; every change posted as `config.<key>` and logged |
+
+A daemon answers only the clients init introduced to it (`[caps] grant = ["ipc:<endpoint>"]`); everything
+else is dropped. They share the helpers in `aurora_userland::svc` (readiness, `connect`, the admitted
+clients). Users still cannot message the system account, so these serve services and the admin only.
 
 ## Tests
 
@@ -155,6 +177,9 @@ disk yet). Every image starts `setup`, `echod` and `echoc`; test images
   crash of initd takes the same path but has no test of its own.
 - Unit files from disk (`/etc/aura/units`), a per-user manager, capability
   grants at spawn.
+- The daemon tree is small: configd keeps its store in memory (no file access yet),
+  logd keeps 128 lines and writes no file of its own, and users' programs cannot
+  reach any of them (no per-endpoint rule letting another account in).
 - Timers count from initd's start (uptime), not wall-clock times or calendar
   expressions; a run missed while the machine was asleep or off is not caught up.
 - Emulation only, not physical hardware.

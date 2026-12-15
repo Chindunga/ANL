@@ -1,0 +1,13 @@
+# Named notifications between system services (after macOS notifyd).
+[service]
+name = "notifyd"
+exec = "notifyd"
+ready = "notify"
+ready_timeout_ms = 3000
+
+[restart]
+policy = "always"
+max = 5
+
+[activation]
+endpoints = ["notify"]

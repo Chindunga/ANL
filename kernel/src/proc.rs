@@ -57,7 +57,7 @@ pub const DEV_BASE: u64 = USER_BASE + 0x20_0000_0000;
 pub const DMA_BASE: u64 = USER_BASE + 0x30_0000_0000;
 pub const SCREEN_BASE: u64 = USER_BASE + 0x38_0000_0000;
 
-const MAX: usize = 32;
+const MAX: usize = 64;
 const NONE: u8 = 0xFF;
 const KSTACK: usize = 64 * 1024;
 const USTACK_PAGES: u64 = 16;
@@ -1303,7 +1303,8 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             let (me, ok, bad) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid), t.sp().map_or(true, |sp| f.rsi == 0 || f.rsi > max || !sp.user_buffer(f.rdi, f.rsi, false))) };
             if !ok { f.rax = Errno::Perm.ret(); return rsp; }
             if bad { f.rax = Errno::Fault.ret(); return rsp; }
-            if s.tasks.iter().flatten().filter(|c| c.parent == me && !c.idle).count() >= sysabi::MAX_CHILDREN { f.rax = Errno::Again.ret(); return rsp; }
+            let limit = if is_init(me) { sysabi::INIT_MAX_CHILDREN } else { sysabi::MAX_CHILDREN };
+            if s.tasks.iter().flatten().filter(|c| c.parent == me && !c.idle).count() >= limit { f.rax = Errno::Again.ret(); return rsp; }
             let t = s.tasks[cur].as_mut().unwrap();
             t.req = (f.rdi, f.rsi, f.rdx, f.r10);
             t.svc = 2;

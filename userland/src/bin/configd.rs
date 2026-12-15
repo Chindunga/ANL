@@ -1,0 +1,65 @@
+//! configd - the system configuration store (after macOS configd). Supervised by initd; owns the "config"
+//! endpoint, and is itself a client of notifyd and logd: every change is posted as `config.<key>` and logged.
+//!
+//! Protocol: `get <key>` (answer `value <key> <value>` or `none <key>`), `set <key> <value>` (answer `ok set
+//! <key>`), `keys` (answer `keys <k1> <k2> ...`). Keys are 1 to 24 letters, digits, dots or dashes; values up to
+//! 64 printable characters; at most 32 keys. The store starts with the system's defaults and lives in memory.
+#![no_std]
+#![no_main]
+extern crate alloc;
+use alloc::string::String;
+use alloc::vec::Vec;
+use aurora_userland::*;
+use aurora_userland::svc::{self, Clients};
+heap!(64 * 1024);
+entry!(main);
+
+fn key_ok(k: &str) -> bool { !k.is_empty() && k.len() <= 24 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') }
+
+fn main() -> i32 {
+    heap_init();
+    let init = parent() as u32;
+    // Its own dependencies first: init starts it after notifyd (requires) and logd (wants).
+    let notifyd = svc::connect("notify", 5000).ok();
+    let logd = svc::connect("log", 5000).ok();
+    let mut store: Vec<(String, String)> = Vec::new();
+    for (k, v) in [("hostname", "aurora"), ("locale", "en"), ("timezone", "UTC+2")] { store.push((String::from(k), String::from(v))); }
+    let mut clients = Clients::new();
+    if !svc::ready() { say("configd: could not reach init\n"); return 1; }
+    Line::new().s("configd[").u(pid()).s("]: ready, ").u(store.len() as u64).s(" keys; notifyd ").s(if notifyd.is_some() { "connected" } else { "unavailable" })
+        .s(", logd ").s(if logd.is_some() { "connected" } else { "unavailable" }).say();
+    let mut b: svc::Buf = [0; 4 + sysabi::MSG_MAX];
+    loop {
+        let Ok((from, n)) = msg_recv_wait(&mut b, sysabi::MSG_FOREVER) else { continue };
+        let msg = &b[4..4 + n];
+        if from == init { if let Some(c) = clients.from_init(msg, &["config"]) { Line::new().s("configd: init admitted pid ").u(c as u64).say(); } continue; }
+        // Answers from notifyd (ok post ...) need nothing.
+        if Some(from) == notifyd || from == 0 || !clients.contains(from) { continue; }
+        let Some(t) = svc::text(msg) else { continue };
+        let mut w = t.splitn(3, ' ');
+        match (w.next().unwrap_or(""), w.next().unwrap_or(""), w.next()) {
+            ("get", k, None) if key_ok(k) => match store.iter().find(|(x, _)| x == k) {
+                Some((_, v)) => { svc::send(from, &["value", k, v]); }
+                None => { svc::send(from, &["none", k]); }
+            },
+            ("set", k, Some(v)) if key_ok(k) && !v.is_empty() && v.len() <= 64 => {
+                match store.iter().position(|(x, _)| x == k) {
+                    Some(i) => store[i].1 = String::from(v),
+                    None if store.len() < 32 => store.push((String::from(k), String::from(v))),
+                    None => { svc::send(from, &["error", "set", "too many keys"]); continue; }
+                }
+                let note = alloc::format!("config.{}", k);
+                if let Some(nd) = notifyd { svc::send(nd, &["post", &note]); }
+                if let Some(ld) = logd { svc::send(ld, &["log", "configd:", k, "set by pid", &alloc::format!("{}", from)]); }
+                svc::send(from, &["ok", "set", k]);
+            }
+            ("keys", "", None) => {
+                let ks: Vec<&str> = store.iter().map(|(k, _)| k.as_str()).collect();
+                let mut parts = alloc::vec!["keys"];
+                parts.extend(ks);
+                svc::send(from, &parts);
+            }
+            _ => { svc::send(from, &["error", "request", "unknown or malformed"]); }
+        }
+    }
+}

@@ -10,7 +10,7 @@ fn main() -> i32 {
     heap_init();
     let (me, init) = (pid(), parent() as u32);
     let mut buf = [0u8; 4 + sysabi::MSG_MAX];
-    if msg_send(init, b"connect echo").is_err() { say("echoc: could not reach init\n"); return 1; }
+    if !svc::send_retry(init, b"connect echo") { say("echoc: could not reach init\n"); return 1; }
     let owner = loop {
         let Ok((from, n)) = msg_recv_wait(&mut buf, 5000) else { Line::new().s("echoc[").u(me).s("]: no answer from init").say(); return 1 };
         if from != init { continue; }

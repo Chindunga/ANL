@@ -701,3 +701,90 @@ pub mod drv {
     #[inline(always)] pub fn rd64(a: u64) -> u64 { rd32(a) as u64 | (rd32(a + 4) as u64) << 32 }
     #[inline(always)] pub fn wr64(a: u64, v: u64) { wr32(a, v as u32); wr32(a + 4, (v >> 32) as u32); }
 }
+
+/// Helpers for services supervised by initd: readiness, endpoints, and the clients init introduced.
+pub mod svc {
+    use super::*;
+
+    /// Init's answers (`initd/src/aurora.rs` has the full protocol): (verb, endpoint, last word).
+    fn parse(msg: &[u8]) -> Option<(&str, &str, &str)> {
+        let s = core::str::from_utf8(msg).ok()?.trim();
+        let mut w = s.splitn(3, ' ');
+        Some((w.next()?, w.next()?, w.next()?))
+    }
+
+    /// A message buffer: the sender's pid (4 bytes), then up to `MSG_MAX` bytes.
+    pub type Buf = [u8; 4 + sysabi::MSG_MAX];
+
+    /// Sends to `to`, waiting up to a second while its mailbox (4 messages) is full.
+    pub fn send_retry(to: u32, msg: &[u8]) -> bool {
+        for _ in 0..50 {
+            match msg_send(to, msg) { Ok(()) => return true, Err(Errno::Again) => sleep(20), Err(_) => return false }
+        }
+        false
+    }
+
+    /// Tells init the service is up (`ready = "notify"` units).
+    pub fn ready() -> bool { send_retry(parent() as u32, b"ready") }
+
+    /// Asks init for `endpoint` and waits up to `ms` for the answer: the owner's pid, or why not. Other
+    /// messages that arrive meanwhile are dropped (call this before serving).
+    pub fn connect(endpoint: &str, ms: u64) -> Result<u32, &'static str> {
+        let init = parent() as u32;
+        let mut req = [0u8; sysabi::MSG_MAX];
+        let msg = b"connect ";
+        let k = (msg.len() + endpoint.len()).min(req.len());
+        req[..msg.len()].copy_from_slice(msg);
+        req[msg.len()..k].copy_from_slice(&endpoint.as_bytes()[..k - msg.len()]);
+        if !send_retry(init, &req[..k]) { return Err("init cannot be reached"); }
+        let mut b: Buf = [0; 4 + sysabi::MSG_MAX];
+        let t0 = uptime_ms();
+        loop {
+            let left = ms.saturating_sub(uptime_ms() - t0);
+            if left == 0 { return Err("no answer from init"); }
+            let Ok((from, n)) = msg_recv_wait(&mut b, left) else { return Err("no answer from init") };
+            if from != init { continue; }
+            match parse(&b[4..4 + n]) {
+                Some(("granted", e, owner)) if e == endpoint => return owner.parse().map_err(|_| "bad answer from init"),
+                Some(("refused", e, _)) if e == endpoint => return Err("refused by init"),
+                _ => {}
+            }
+        }
+    }
+
+    /// Sends `parts` joined by spaces to `to` (cut at `MSG_MAX`).
+    pub fn send(to: u32, parts: &[&str]) -> bool {
+        let mut out = [0u8; sysabi::MSG_MAX];
+        let mut n = 0;
+        for (i, p) in parts.iter().enumerate() {
+            if i > 0 && n < out.len() { out[n] = b' '; n += 1; }
+            for &c in p.as_bytes() { if n < out.len() { out[n] = c; n += 1; } }
+        }
+        msg_send(to, &out[..n]).is_ok()
+    }
+
+    /// The processes init introduced for this service's endpoints (oldest dropped past 32).
+    pub struct Clients { pids: [u32; 32], next: usize }
+    impl Clients {
+        pub const fn new() -> Self { Clients { pids: [0; 32], next: 0 } }
+        /// Handles a message from init: true when it introduced a client to one of `endpoints`.
+        pub fn from_init(&mut self, msg: &[u8], endpoints: &[&str]) -> Option<u32> {
+            match parse(msg) {
+                Some(("client", endpoint, client)) if endpoints.contains(&endpoint) => {
+                    let client: u32 = client.parse().ok()?;
+                    if !self.contains(client) { self.pids[self.next % 32] = client; self.next += 1; }
+                    Some(client)
+                }
+                _ => None,
+            }
+        }
+        pub fn contains(&self, pid: u32) -> bool { pid != 0 && self.pids.contains(&pid) }
+        pub fn forget(&mut self, pid: u32) { for p in self.pids.iter_mut() { if *p == pid { *p = 0; } } }
+    }
+
+    /// Printable text of a message, or None.
+    pub fn text(msg: &[u8]) -> Option<&str> {
+        let s = core::str::from_utf8(msg).ok()?.trim();
+        s.chars().all(|c| !c.is_control()).then_some(s)
+    }
+}
