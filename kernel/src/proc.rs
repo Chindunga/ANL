@@ -834,13 +834,58 @@ fn pagein_wait(t: &mut Task, va: u64, now: u64) -> bool {
     t.pwait = (va, start, now);
     now <= start + PAGEIN_TICKS
 }
+/// System-call traces (ABI 1.14): the traced process (its group), the tracer's group, the recorded calls, how
+/// many were lost to a full ring, and whether the traced process has ended. Lock order: `SCHED`, then `TRACES`.
+struct Trace { target: u32, tracer: u32, ring: alloc::collections::VecDeque<sysabi::TraceRecord>, lost: u64, ended: bool }
+static TRACES: spin::Mutex<Vec<Trace>> = spin::Mutex::new(Vec::new());
+/// Traces running, so untraced calls pay one load.
+static TRACING: AtomicUsize = AtomicUsize::new(0);
+
+/// The calling thread and its process, if that process is traced.
+fn traced_caller() -> Option<(u32, u32)> {
+    without_interrupts(|| {
+        let s = SCHED.lock();
+        let t = s.tasks[s.cur[smp::cpu()]].as_ref()?;
+        if t.pid == 0 || t.idle { return None; }
+        let (tid, group) = (t.pid, t.group);
+        TRACES.lock().iter().any(|x| x.target == group && !x.ended).then_some((tid, group))
+    })
+}
+fn trace_push(group: u32, r: sysabi::TraceRecord) {
+    without_interrupts(|| {
+        let mut tr = TRACES.lock();
+        if let Some(x) = tr.iter_mut().find(|x| x.target == group && !x.ended) {
+            if x.ring.len() >= sysabi::TRACE_RING { x.ring.pop_front(); x.lost += 1; }
+            x.ring.push_back(r);
+        }
+    })
+}
+/// A process ended: its trace keeps the records until they are read; the traces it ran end.
+fn trace_ended(group: u32) {
+    if TRACING.load(Ordering::Relaxed) == 0 { return; }
+    without_interrupts(|| {
+        let mut tr = TRACES.lock();
+        for x in tr.iter_mut() { if x.target == group { x.ended = true; } }
+        let before = tr.len();
+        tr.retain(|x| x.tracer != group);
+        TRACING.fetch_sub(before - tr.len(), Ordering::Relaxed);
+    })
+}
+
 /// Gate entry. A call whose buffer lies on a page that is swapped out to disk is restarted once the kernel
 /// task has fetched the page, instead of failing.
 extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
     let f = unsafe { &mut *(rsp as *mut Frame) };
     let nr = f.rax;
     let _ = crate::swap::take_want();
+    // System-call tracing (ABI 1.14): the call and its arguments now, its result when it returns at once.
+    let traced = if TRACING.load(Ordering::Relaxed) > 0 && nr != sysabi::SYS_TRACE { traced_caller() } else { None };
+    let args = (f.rdi, f.rsi, f.rdx);
     let out = syscall_inner(rsp);
+    if let Some((tid, group)) = traced {
+        let r = sysabi::TraceRecord { tid, nr: nr as u32, a0: args.0, a1: args.1, a2: args.2, ret: if out == rsp { f.rax } else { sysabi::TRACE_BLOCKED }, ms: TICKS.load(Ordering::Relaxed) * 10 };
+        trace_push(group, r);
+    }
     // The caller continues: a signal posted to it (by itself or meanwhile) runs its handler first.
     if out == rsp {
         let mut s = SCHED.lock();
@@ -898,6 +943,66 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             // The whole process: every thread, now and later (new threads copy the leader).
             for x in s.tasks.iter_mut().flatten() { if x.group == g { x.allow = allow; x.strict = strict; } }
             f.rax = allow as u64;
+            rsp
+        }
+        sysabi::SYS_TRACE => {
+            let (me, uid, mine) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.uid, t.group) };
+            if me == 0 { f.rax = Errno::Perm.ret(); return rsp; }
+            let pid = f.rsi as u32;
+            match f.rdi {
+                sysabi::TRACE_START => {
+                    let Some(t) = s.tasks.iter().flatten().find(|t| t.pid == pid && pid != 0 && !t.idle && t.state != State::Dead) else { f.rax = Errno::Srch.ret(); return rsp; };
+                    // The same rule as signals: own processes (admin: any user process); never initd, drivers or servers.
+                    if is_init(t.pid) || crate::udrv::granted(t.pid) || t.service || (uid != 0 && t.uid != uid) { f.rax = Errno::Perm.ret(); return rsp; }
+                    let group = t.group;
+                    if group == mine { f.rax = Errno::Inval.ret(); return rsp; }
+                    let mut tr = TRACES.lock();
+                    tr.retain(|x| !(x.target == group && x.ended));
+                    if tr.iter().any(|x| x.target == group) { f.rax = Errno::Exist.ret(); }
+                    else if tr.len() >= sysabi::TRACE_MAX { f.rax = Errno::Again.ret(); }
+                    else {
+                        tr.push(Trace { target: group, tracer: mine, ring: alloc::collections::VecDeque::new(), lost: 0, ended: false });
+                        TRACING.fetch_add(1, Ordering::Relaxed);
+                        f.rax = 0;
+                    }
+                }
+                sysabi::TRACE_STOP | sysabi::TRACE_READ => {
+                    let group = s.tasks.iter().flatten().find(|t| t.pid == pid && pid != 0).map_or(pid, |t| t.group);
+                    let mut tr = TRACES.lock();
+                    let Some(i) = tr.iter().position(|x| x.target == group && x.tracer == mine) else { f.rax = Errno::Srch.ret(); return rsp; };
+                    if f.rdi == sysabi::TRACE_STOP {
+                        tr.remove(i);
+                        TRACING.fetch_sub(1, Ordering::Relaxed);
+                        f.rax = 0;
+                        return rsp;
+                    }
+                    let Some(sp) = s.tasks[cur].as_ref().unwrap().sp() else { f.rax = Errno::Fault.ret(); return rsp; };
+                    let n = (f.r10 as usize / sysabi::TRACE_RECORD).min(sysabi::TRACE_RING + 1);
+                    if n == 0 { f.rax = Errno::Inval.ret(); return rsp; }
+                    if !sp.user_buffer(f.rdx, (n * sysabi::TRACE_RECORD) as u64, true) { f.rax = Errno::Fault.ret(); return rsp; }
+                    let x = &mut tr[i];
+                    let mut done = 0;
+                    if x.lost > 0 {
+                        let r = sysabi::TraceRecord { nr: sysabi::TRACE_LOST, a0: x.lost, ms: TICKS.load(Ordering::Relaxed) * 10, ..Default::default() };
+                        if !copy_out(sp, f.rdx, &r.to_bytes()) { f.rax = Errno::Fault.ret(); return rsp; }
+                        x.lost = 0;
+                        done = 1;
+                    }
+                    while done < n {
+                        let Some(r) = x.ring.pop_front() else { break };
+                        if !copy_out(sp, f.rdx + (done * sysabi::TRACE_RECORD) as u64, &r.to_bytes()) { f.rax = Errno::Fault.ret(); return rsp; }
+                        done += 1;
+                    }
+                    // Ended: reaped, or every thread dead while its parent has yet to collect it.
+                    let gone = x.ended || !s.tasks.iter().flatten().any(|t| t.group == group && !t.idle && t.state != State::Dead);
+                    if done == 0 && gone {
+                        tr.remove(i);
+                        TRACING.fetch_sub(1, Ordering::Relaxed);
+                        f.rax = Errno::Srch.ret();
+                    } else { f.rax = done as u64; }
+                }
+                _ => f.rax = Errno::Inval.ret(),
+            }
             rsp
         }
         sysabi::SYS_POWER => {
@@ -3242,6 +3347,7 @@ pub fn collect() -> Vec<(u32, u32, String)> {
         for g in ended { for c in crate::chan::close_all(g) { wake_chan(&mut s, c); } }
     });
     for t in dead {
+        if t.share == 0 { trace_ended(t.group); }
         // A driver's device must stop DMA before its memory goes back to the heap.
         crate::udrv::ended(t.pid);
         let ms = (now - t.started) * 10;

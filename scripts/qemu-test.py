@@ -1662,6 +1662,17 @@ def process_smoke():
                     r"crash\| likely return addresses", r"crash: crash \(pid \d+\) stopped by a fault; report in /var/log/crash/\d{4}-crash-\d+\.txt",
                     r"crash\| core      /var/log/crash/\d{4}-crash-\d+\.core \(\d+ KiB, ELF"]:
             if not re.search(pat, log()[n:]): failures.append(f"crash report: {pat}")
+        # ABI 1.14: system-call tracing, its rules, and a traced program's calls.
+        n = q.mark(); q.run("run trace test", r"trace: done, \d+ failed", timeout=40)
+        for pat in [r"trace: tracing initd is refused\n", r"trace: tracing itself is refused\n", r"trace: tracing a missing process is Srch\n",
+                    r"trace: reading an untraced process is Srch\n", r"trace: tracing a child starts\n", r"trace: a second trace of it is refused\n",
+                    r"trace: a buffer smaller than a record is refused\n", r"trace: ticker made \d+ traced calls: [4-9] sleep\(1000\), [4-9] say",
+                    r"trace: its sleeps and lines were all seen\n", r"trace: the trace is gone once read to the end\n", r"trace: done, 0 failed"]:
+            require(pat, n)
+        n = q.mark(); q.run("run trace run ticker", r"trace: ticker ended with code 0", timeout=40)
+        for pat in [r"trace: following ticker \(pid \d+\)", r"trace: ticker ended with code 0 after \d+ traced calls", r"trace: \[\d+\] sleep\(1000, 0, \d+\) = blocked", r"trace: \[\d+\] end\(0, 0, \d+\) = blocked", r"trace: \[\d+\] say\(0x[0-9a-f]+, \d+, \d+\) = \d+"]:
+            require(pat, n)
+        if "trace: stopped after" in log()[n:]: failures.append("trace: the trace did not end with the traced program")
         # ABI 1.5: signals, process groups and sessions.
         # ABI 1.6 channels: large messages, limits, capability transfer to a child, a wait across sources, closing.
         n = q.mark(); q.run("run chantest"); wait_for(r"chantest: done", n, 120)

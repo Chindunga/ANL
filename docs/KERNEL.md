@@ -1143,7 +1143,15 @@ It holds at most 1024 pages (4 MiB): the program's code and the stack from 64 Ki
 above it come first, then other pages in address order. Swapped-out pages are left out, and so is device memory
 (uncached or outside RAM), because reading it could disturb the device. `gdb <unstripped program> <core>` gives
 the backtrace. Because addresses are randomised, tell gdb the load bias from the report
-(`add-symbol-file` with `-o <bias>`). There is no debugger (ptrace-like) interface yet. With `TEST_SERIAL` the
+(`add-symbol-file` with `-o <bias>`). **System-call tracing** (ABI 1.14, `trace`): a process may trace another of the same user (the admin: any
+user process; initd, drivers and system servers never). Every call the traced process's threads make is recorded in a
+kernel ring of 256 records (thread, call number, first three arguments, result, uptime). A call that blocks or ends
+the thread is recorded as `blocked`, because its result comes later. When the ring is full the oldest records go,
+and the next read starts with a count of the lost ones. The tracer reads records with `TRACE_READ`; once the traced
+process has ended and its last record is read, the call answers `Srch`. A trace ends with its tracer, and at most 4
+run at once. Untraced calls pay one atomic load. The `trace` program prints the records the way `strace` does:
+`trace <pid>`, `trace run <program> [args]`. There is no debugger yet (breakpoints, single-step, reading another
+process's memory). With `TEST_SERIAL` the
 report is also written to the serial port as `crash| ` lines.
 
 ## System-call reference and conformance

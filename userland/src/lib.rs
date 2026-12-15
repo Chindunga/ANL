@@ -287,6 +287,13 @@ impl PiMutex {
 }
 /// The caller's scheduling class including what it inherits through `PiMutex` waiters.
 pub fn class() -> u64 { syscall(sysabi::SYS_GETID, sysabi::ID_CLASS, 0) }
+/// System-call tracing (ABI 1.14): starts or stops recording `pid`'s calls.
+pub fn trace_start(pid: u32) -> Result<(), Errno> { checked(syscall4(sysabi::SYS_TRACE, sysabi::TRACE_START, pid as u64, 0, 0)).map(|_| ()) }
+pub fn trace_stop(pid: u32) -> Result<(), Errno> { checked(syscall4(sysabi::SYS_TRACE, sysabi::TRACE_STOP, pid as u64, 0, 0)).map(|_| ()) }
+/// Moves recorded calls of `pid` into `buf`; returns how many records it holds (`Srch` once the process ended and all were read).
+pub fn trace_read(pid: u32, buf: &mut [u8]) -> Result<usize, Errno> {
+    checked(syscall4(sysabi::SYS_TRACE, sysabi::TRACE_READ, pid as u64, buf.as_mut_ptr() as u64, buf.len() as u64)).map(|n| n as usize)
+}
 /// Reads (`OVERCOMMIT_QUERY`) or, as the admin, sets the commit policy; returns the previous (mode, ratio) (ABI 1.13).
 pub fn overcommit(mode: u64, ratio: u64) -> Result<(u64, u64), Errno> { checked(syscall(sysabi::SYS_OVERCOMMIT, mode, ratio)).map(|v| (v & 0xff, v >> 8)) }
 /// Reads (`shares` 0) or, as the admin, sets an account's CPU weight; returns the previous one (ABI 1.13).

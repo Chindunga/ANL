@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 13;
+pub const ABI_MINOR: u32 = 14;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -344,6 +344,7 @@ pub const fn since(nr: u64) -> Option<u32> {
         SYS_SETUID => 9,
         SYS_POWER => 10,
         SYS_SIGMASK | SYS_ARGS | SYS_EXEC | SYS_CPU_SHARES | SYS_OVERCOMMIT => 13,
+        SYS_TRACE => 14,
         _ => return None,
     })
 }
@@ -360,7 +361,7 @@ pub const fn needs(nr: u64, a3: u64, a4: u64) -> u32 {
         SYS_CALL | SYS_CALL_ASYNC | SYS_MSYNC => ALLOW_FILES,
         SYS_SPAWN | SYS_EXEC if a3 & SPAWN_PATH != 0 => ALLOW_PROC | ALLOW_FILES,
         SYS_SPAWN | SYS_EXEC | SYS_THREAD => ALLOW_PROC,
-        SYS_KILL | SYS_SIGACTION | SYS_SIGMASK | SYS_SETPGID | SYS_SETSID | SYS_NICE | SYS_SETPRIO | SYS_AFFINITY | SYS_CPU_SHARES => ALLOW_SIGNAL,
+        SYS_KILL | SYS_SIGACTION | SYS_SIGMASK | SYS_SETPGID | SYS_SETSID | SYS_NICE | SYS_SETPRIO | SYS_AFFINITY | SYS_CPU_SHARES | SYS_TRACE => ALLOW_SIGNAL,
         SYS_MSG_SEND | SYS_MSG_RECV | SYS_CHAN_CREATE | SYS_CHAN_WRITE | SYS_CHAN_READ | SYS_CHAN_WAIT | SYS_HANDLE_CLOSE | SYS_PIPE_CREATE | SYS_POWER => ALLOW_IPC,
         SYS_SOCK_LISTEN | SYS_SOCK_CONNECT | SYS_SOCK_ACCEPT => ALLOW_SOCKET,
         SYS_SVC_REPORT => ALLOW_SERVICE,
@@ -471,6 +472,46 @@ pub const STAT_BELLS: u64 = 36;
 /// (per-process limits still apply). `mode` `OVERCOMMIT_QUERY` changes nothing; changing it needs the admin.
 /// Returns the previous mode in the low 8 bits and the previous ratio above them.
 pub const SYS_OVERCOMMIT: u64 = 0xb2;
+/// `trace(op, pid, buf, cap)` (ABI 1.14): system-call tracing. The traced process is one of the caller's own
+/// (admin: any user process); initd, drivers and system servers cannot be traced, and neither can the caller's
+/// own process. `TRACE_START` starts recording every call its threads make into a kernel ring of `TRACE_RING`
+/// records (the oldest go when it is full, and are counted); `TRACE_STOP` ends it; `TRACE_READ` moves recorded
+/// calls into `buf` (`cap` bytes) as `TRACE_RECORD`-byte records (see [`TraceRecord`]) and returns how many.
+/// Once the process has ended and its last record was read, `TRACE_READ` fails with `Srch`. A trace ends with
+/// its tracer. At most `TRACE_MAX` traces run at once (`Again` beyond that).
+pub const SYS_TRACE: u64 = 0xb3;
+pub const TRACE_START: u64 = 1;
+pub const TRACE_STOP: u64 = 2;
+pub const TRACE_READ: u64 = 3;
+pub const TRACE_RING: usize = 256;
+pub const TRACE_MAX: usize = 4;
+pub const TRACE_RECORD: usize = 48;
+/// `TraceRecord::ret` of a call that blocked or ended the thread: its result came later and is not recorded.
+pub const TRACE_BLOCKED: u64 = u64::MAX;
+/// `TraceRecord::nr` of a record that stands for records lost to a full ring; `a0` holds how many.
+pub const TRACE_LOST: u32 = 0;
+
+/// One traced call: the thread, the call number, its first three arguments, the result, and the uptime in ms.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TraceRecord { pub tid: u32, pub nr: u32, pub a0: u64, pub a1: u64, pub a2: u64, pub ret: u64, pub ms: u64 }
+impl TraceRecord {
+    pub fn to_bytes(&self) -> [u8; TRACE_RECORD] {
+        let mut b = [0u8; TRACE_RECORD];
+        b[0..4].copy_from_slice(&self.tid.to_le_bytes());
+        b[4..8].copy_from_slice(&self.nr.to_le_bytes());
+        for (i, v) in [self.a0, self.a1, self.a2, self.ret, self.ms].iter().enumerate() { b[8 + i * 8..16 + i * 8].copy_from_slice(&v.to_le_bytes()); }
+        b
+    }
+    pub fn from_bytes(b: &[u8]) -> Option<TraceRecord> {
+        if b.len() < TRACE_RECORD { return None; }
+        let u = |o: usize| u64::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7]]);
+        Some(TraceRecord { tid: u32::from_le_bytes([b[0], b[1], b[2], b[3]]), nr: u32::from_le_bytes([b[4], b[5], b[6], b[7]]), a0: u(8), a1: u(16), a2: u(24), ret: u(32), ms: u(40) })
+    }
+}
+
+/// The name of a call number, from [`TABLE`].
+pub fn call_name(nr: u64) -> Option<&'static str> { TABLE.iter().find(|c| c.nr == nr).map(|c| c.name) }
+
 pub const OVERCOMMIT_HEURISTIC: u64 = 0;
 pub const OVERCOMMIT_STRICT: u64 = 1;
 pub const OVERCOMMIT_ALWAYS: u64 = 2;
@@ -896,6 +937,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_MEM_SHRINK, name: "mem_shrink", args: "pages", class: Class::Memory, who: Who::Any, about: "release the newest anonymous pages (ABI 1.2)" },
     Sys { nr: SYS_SPAWN, name: "spawn", args: "name, len, flags, handle", class: Class::Process, who: Who::Any, about: "start a signed system program as a child of the caller (same user, at most 8 children); with SPAWN_PATH, a signed program or package file by absolute path, read with the caller's access (ABI 1.5); with SPAWN_HANDLE the handle in the fourth argument moves to the child as its handle 0 (ABI 1.6); with SPAWN_ARGS the fifth and sixth arguments are its argument and environment block (ABI 1.13); returns its pid" },
     Sys { nr: SYS_EXEC, name: "exec", args: "name, len, flags, _, args, args_len", class: Class::Process, who: Who::Any, about: "replace the calling program with a signed system program, or with SPAWN_PATH a signed program or package file read with the caller's rights; keeps pid, parent, group, session, handles, filter and path limits; SPAWN_ARGS as for spawn; only from a single-threaded process (ABI 1.13)" },
+    Sys { nr: SYS_TRACE, name: "trace", args: "op, pid, buf, cap", class: Class::Process, who: Who::Any, about: "trace the system calls of a process of the same user (admin: any user process): 1 start, 2 stop, 3 read the recorded calls as 48-byte records (tid, nr, three arguments, result, ms; result u64::MAX: it blocked); Srch once it ended and all were read (ABI 1.14)" },
     Sys { nr: SYS_OVERCOMMIT, name: "overcommit", args: "mode, ratio", class: Class::Memory, who: Who::Any, about: "read (mode 255) or, as the admin, set the commit policy: 0 heuristic (budget x ratio% + swap, default 300), 1 strict (budget + swap), 2 no system-wide limit; returns the previous mode | ratio << 8 (ABI 1.13)" },
     Sys { nr: SYS_CPU_SHARES, name: "cpu_shares", args: "uid, shares", class: Class::Process, who: Who::Any, about: "read (shares 0) or, as the admin, set an account's CPU weight (16..=16384, default 1024), which its busy programs share; returns the previous weight (ABI 1.13)" },
     Sys { nr: SYS_ARGS, name: "args", args: "buf, len", class: Class::Process, who: Who::Any, about: "copy the caller's argument and environment block (NUL-separated arguments, an empty entry, then NAME=value entries) into buf; returns its whole length (ABI 1.13)" },
@@ -992,5 +1034,15 @@ mod tests {
         assert_eq!(since(0x01), None);
         assert_eq!(since(SYS_POWER), Some(10));
         assert_eq!(since(SYS_SIGMASK), Some(13));
+        assert_eq!(since(SYS_TRACE), Some(14));
+    }
+    #[test]
+    fn trace_records_round_trip() {
+        let r = TraceRecord { tid: 7, nr: SYS_SLEEP as u32, a0: 250, a1: u64::MAX - 1, a2: 3, ret: TRACE_BLOCKED, ms: 123456 };
+        assert_eq!(TraceRecord::from_bytes(&r.to_bytes()), Some(r));
+        assert_eq!(TraceRecord::from_bytes(&[0; TRACE_RECORD - 1]), None);
+        assert_eq!(call_name(SYS_TRACE), Some("trace"));
+        assert_eq!(call_name(SYS_SLEEP), Some("sleep"));
+        assert_eq!(needs(SYS_TRACE, 0, 0), ALLOW_SIGNAL);
     }
 }

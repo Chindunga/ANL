@@ -1,4 +1,4 @@
-# System calls (ABI 1.13)
+# System calls (ABI 1.14)
 
 Generated from `abi/syscall.rs` by `tools/abidoc` (`cargo run -p aurora-abidoc > docs/SYSCALLS.md`); do not edit by hand.
 `cargo test -p aurora-abidoc` fails when this file is out of date.
@@ -86,6 +86,7 @@ a negative errno (two's complement) on failure: see `is_error`.
 | `0xb0` | `exec` | `name, len, flags, _, args, args_len` | process | any process | `proc` | replace the calling program with a signed system program, or with SPAWN_PATH a signed program or package file read with the caller's rights; keeps pid, parent, group, session, handles, filter and path limits; SPAWN_ARGS as for spawn; only from a single-threaded process (ABI 1.13) |
 | `0xb1` | `cpu_shares` | `uid, shares` | process | any process | `signal` | read (shares 0) or, as the admin, set an account's CPU weight (16..=16384, default 1024), which its busy programs share; returns the previous weight (ABI 1.13) |
 | `0xb2` | `overcommit` | `mode, ratio` | memory | any process | `memory` | read (mode 255) or, as the admin, set the commit policy: 0 heuristic (budget x ratio% + swap, default 300), 1 strict (budget + swap), 2 no system-wide limit; returns the previous mode \| ratio << 8 (ABI 1.13) |
+| `0xb3` | `trace` | `op, pid, buf, cap` | process | any process | `signal` | trace the system calls of a process of the same user (admin: any user process): 1 start, 2 stop, 3 read the recorded calls as 48-byte records (tid, nr, three arguments, result, ms; result u64::MAX: it blocked); Srch once it ended and all were read (ABI 1.14) |
 
 `mmap` with `MAP_FILE` and `spawn` with `SPAWN_PATH` also need the `files` group.
 
@@ -117,6 +118,7 @@ The doc comments on the call numbers in `abi/syscall.rs`. Calls not listed here 
 - **`exec`** (`SYS_EXEC`): `exec(name, len, flags, _, args, args_len)` (ABI 1.13): replaces the calling program with a signed system program (`name`) or, with `SPAWN_PATH`, a signed program or package file read with the caller's rights, with `SPAWN_ARGS` the argument block as for `spawn`. The process keeps its pid, parent, group, session, user, handles, messages, blocked signals, filter and path limits (they only narrow); handled signals return to their default. Does not return on success. Errors as `spawn`, and `Again` while the process has other threads.
 - **`cpu_shares`** (`SYS_CPU_SHARES`): `cpu_shares(uid, shares)` (ABI 1.13): per-user fair share. The busy programs of one account share its weight (default `SHARES_DEFAULT`), so an account with many of them gets no more CPU than one with a single one, within a class. `shares` 0 reads the weight; setting one (`SHARES_MIN..=SHARES_MAX`) needs the admin. Returns the previous weight. Errors: `Perm`, `Inval`, `NoSpc` (16 accounts with their own weight already).
 - **`overcommit`** (`SYS_OVERCOMMIT`): `overcommit(mode, ratio)` (ABI 1.13): the policy for pages promised to all processes. `OVERCOMMIT_HEURISTIC` (the default) allows the user budget times `ratio` percent plus the swap space; `OVERCOMMIT_STRICT` allows the budget plus the swap space, so every promised page can be backed; `OVERCOMMIT_ALWAYS` sets no system-wide limit (per-process limits still apply). `mode` `OVERCOMMIT_QUERY` changes nothing; changing it needs the admin. Returns the previous mode in the low 8 bits and the previous ratio above them.
+- **`trace`** (`SYS_TRACE`): `trace(op, pid, buf, cap)` (ABI 1.14): system-call tracing. The traced process is one of the caller's own (admin: any user process); initd, drivers and system servers cannot be traced, and neither can the caller's own process. `TRACE_START` starts recording every call its threads make into a kernel ring of `TRACE_RING` records (the oldest go when it is full, and are counted); `TRACE_STOP` ends it; `TRACE_READ` moves recorded calls into `buf` (`cap` bytes) as `TRACE_RECORD`-byte records (see [`TraceRecord`]) and returns how many. Once the process has ended and its last record was read, `TRACE_READ` fails with `Srch`. A trace ends with its tracer. At most `TRACE_MAX` traces run at once (`Again` beyond that).
 
 ## Error codes
 
