@@ -231,6 +231,23 @@ impl<S: Sys> Platform for AuroraPlatform<S> {
     }
 }
 
+/// Adds a unit file read from disk to `units` if it parses, does not reuse a name, passes `check` and keeps the
+/// dependency graph sound. Ok is the new unit's name; Err says why the file was left out (the others still run).
+pub fn admit(units: &mut Vec<Unit>, src: &str) -> Result<String, String> {
+    let u = crate::unit::parse(src).map_err(|e| format!("{}", e))?;
+    if units.iter().any(|b| b.name == u.name) {
+        return Err(format!("a unit named {} is already loaded", u.name));
+    }
+    units.push(u);
+    let bad = check(units);
+    let graph = crate::graph::Graph::build(units);
+    if !bad.is_empty() || graph.is_err() {
+        let u = units.pop().unwrap();
+        return Err(match graph { Err(e) => format!("{}: {:?}", u.name, e), Ok(_) => bad.join("; ") });
+    }
+    Ok(units.last().unwrap().name.clone())
+}
+
 /// A unit with a process (starting, running or being stopped).
 fn live(s: State) -> bool {
     matches!(s, State::Starting { .. } | State::Running { .. } | State::Stopping { .. })
@@ -552,6 +569,17 @@ mod tests {
         assert_eq!(program("/sys/echod"), None);
         assert_eq!(program(""), None);
         assert_eq!(program("a b"), None);
+    }
+
+    #[test]
+    fn disk_units_are_admitted_only_when_sound() {
+        let mut units = vec![parse(ECHOD).unwrap()];
+        assert_eq!(admit(&mut units, "[service]\nname = 'extra'\nexec = 'hello'\n[deps]\nafter = ['echod']\n"), Ok("extra".into()));
+        assert!(admit(&mut units, ECHOD).unwrap_err().contains("already loaded"));
+        assert!(admit(&mut units, "[service]\nname = \"x\"\n").is_err());
+        assert!(admit(&mut units, "[service]\nname = \"y\"\nexec = \"/usr/bin/y\"\n").is_err());
+        assert!(admit(&mut units, "[service]\nname = \"z\"\nexec = \"hello\"\n[deps]\nrequires = [\"nobody\"]\n").is_err());
+        assert_eq!(units.len(), 2);
     }
 
     #[test]

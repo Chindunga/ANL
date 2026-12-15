@@ -130,8 +130,15 @@ writes the log, syncs the disks, and then turns the machine off or restarts it.
 
 ## The units
 
-`userland/units/` is built into the program (there is no unit directory on
-disk yet). Every image starts `setup`, `echod`, `echoc` and the daemon tree (`notifyd`, `logd`, `configd`); test images
+`userland/units/` is built into the program. At each start initd also reads
+the `.toml` files in `/Library/LaunchDaemons` (sorted by name, at most 32
+files of 16 KiB each). The kernel lets initd, and no other process, list and read
+that one folder with an administrator's rights; it cannot write there or read
+anywhere else. A file that does not parse, reuses a unit name, names a program
+that is not in `/bin`, or breaks the dependency graph is skipped with a note in
+the log, and the other units still start. Before setup there is no
+administrator and the folder reads as empty. Strings may be TOML literal
+strings (`'...'`) as well as basic ones. Every image starts `setup`, `echod`, `echoc` and the daemon tree (`notifyd`, `logd`, `configd`); test images
 (`TEST_SERIAL=1`, cargo feature `test-units`) add the failure cases in
 `userland/units/test/`:
 
@@ -180,8 +187,9 @@ clients). Users still cannot message the system account, so these serve services
   supervises system services only.
 - `services reload` exercises the kernel's restart of initd; an unexpected
   crash of initd takes the same path but has no test of its own.
-- Unit files from disk (`/etc/aura/units`), a per-user manager, capability
-  grants at spawn.
+- A per-user manager, capability grants at spawn. Units on disk are read only
+  when initd starts (`services reload` picks up changes); initd reads them
+  with a blocking call, so its own start waits for the kernel's call service.
 - The daemon tree is small: configd keeps its store in memory (no file access yet),
   logd keeps 128 lines and writes no file of its own, and users' programs cannot
   reach any of them (no per-endpoint rule letting another account in).

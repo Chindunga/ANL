@@ -1292,6 +1292,14 @@ impl Console {
     }
 }
 
+/// Where initd reads unit files from disk, besides the units built into it.
+pub const UNIT_DIR: &str = "/Library/LaunchDaemons";
+/// Whether a call's path argument names the unit folder or a file directly in it (absolute, no `..`).
+fn unit_path(args: &[&str]) -> bool {
+    let p = args.first().copied().unwrap_or("");
+    p == UNIT_DIR || p.strip_prefix(UNIT_DIR).and_then(|r| r.strip_prefix('/')).is_some_and(|n| !n.is_empty() && !n.contains('/') && n != "." && n != "..")
+}
+
 /// Serves one `call` from a user process: runs the Aura call with the
 /// process's own credentials and sends back the folder/user header + output.
 fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
@@ -1313,7 +1321,19 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
     let mut parts = text.split('\0');
     let cwd = String::from(parts.next().unwrap_or(""));
     let args: Vec<&str> = parts.collect();
-    let Some(acc) = con.s.accounts.iter().find(|a| a.uid == req.uid).cloned() else {
+    // The service account has no person behind it: initd alone may read the unit folder (its units on disk),
+    // with an administrator's rights for those reads.
+    let unit_read = req.uid == proc::SERVICE_UID && req.pid == proc::init_pid() && match id {
+        sysabi::CALL_LIST => unit_path(&args),
+        sysabi::CALL_OPEN => unit_path(&args) && args.get(1).copied() == Some("r"),
+        // Only its own open files, and it can only have opened them for reading.
+        sysabi::CALL_FREAD | sysabi::CALL_CLOSE => true,
+        _ => false,
+    };
+    let acc = if unit_read { con.s.accounts.iter().find(|a| a.admin) } else { con.s.accounts.iter().find(|a| a.uid == req.uid) };
+    let Some(acc) = acc.cloned() else {
+        // Before setup there is no administrator, and nothing on disk to read.
+        if unit_read { proc::answer_call(&req, format!("\0\x03{} {}: no such folder\n", proc::sysabi::Errno::NoEnt as i32, UNIT_DIR).as_bytes()); return Vec::new(); }
         proc::answer_call(&req, b"\0\x03call: unknown account"); return Vec::new();
     };
     let is_shell = (req.pid == con.shell || con.parked_shells.iter().any(|p| p.1 == req.pid)) && req.token == 0;
@@ -1344,7 +1364,8 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
             }
         }
     }
-    if !is_shell && deny.is_none() {
+    // initd reading its units is checked by `unit_read` above, not as an app.
+    if !is_shell && !unit_read && deny.is_none() {
         let (app, declared) = proc::app_of(req.pid).unwrap_or_default();
         let (mut effective, blocked) = con.s.app_access(req.uid, &app, declared);
         for (p, m) in con.once.iter() { if *p == req.pid { effective = effective.or(apppkg::Perms(*m)); } }
@@ -1448,7 +1469,8 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         else if id == 0xFF { Run::default() } else { con.s.call(id, &args) };
     let mut body = format!("{}\n{}\n{}\n{}\0", con.s.cwd, con.s.me.name, con.s.me.home, if con.s.me.admin { 1 } else { 0 });
     for l in &r.lines { body.push_str(l); body.push('\n'); }
-    if con.s.me.uid != req.uid {
+    // A changed account (`become`) moves the caller with it; initd's borrowed rights for the unit folder never do.
+    if con.s.me.uid != req.uid && !unit_read {
         if is_shell { con.queue.clear(); }
         proc::set_user(req.pid, con.s.me.uid, &con.s.me.name.clone());
     }

@@ -11,7 +11,8 @@ os.chdir(ROOT)
 os.makedirs("target/shots", exist_ok=True)
 SER, SOCK, DISK, NVME, USB = "target/serial.log", "target/mon.sock", "target/aurora-disk.img", "target/nvme-fat.img", "target/usb-stick.img"
 KEYS = {' ': 'spc', '/': 'slash', '-': 'minus', '.': 'dot', '~': 'shift-grave_accent', '_': 'shift-minus',
-        '"': 'shift-apostrophe', '>': 'shift-dot', ':': 'shift-semicolon', ',': 'comma', '=': 'equal'}
+        '"': 'shift-apostrophe', '>': 'shift-dot', ':': 'shift-semicolon', ',': 'comma', '=': 'equal',
+        '[': 'bracket_left', ']': 'bracket_right', "'": 'apostrophe'}
 failures = []
 LOCAL_DNS = os.environ.get("LOCAL_DNS") == "1"
 LOCAL_DNS_NAME = "qemu-test.aurora.invalid"
@@ -1858,7 +1859,22 @@ def services_smoke():
         n = q.mark(); q.run("services", r"Units \(as initd reports them\)")
         require(r"out:\s+tick\s+(waiting \(next run at \d+ ms\)|running \(pid \d+\))", n)
         require(r"out:\s+echod\s+idle", n); require(r"out:\s+health degraded: flaky, nosy, waiter", n)
+        # Units on disk: initd reads /Library/LaunchDaemons at each start; a bad file is left out, the rest run.
+        if re.search(r"initd: /Library/LaunchDaemons: not read", log()):
+            raise RuntimeError("initd could not read the unit folder at boot")
+        D = "/Library/LaunchDaemons"
+        q.run(f"look {D}", r"out: ")  # made by the file-system layout
+        q.run(f"put {D}/hello.toml [service]", r"wrote")
+        for l in ["name = 'diskhello'", "exec = 'hello'", "[deps]", "after = ['echod']"]:
+            q.run(f"add {D}/hello.toml {l}", r"wrote")
+        q.run(f"put {D}/bad.toml [service]", r"wrote"); q.run(f"add {D}/bad.toml name = 'bad'", r"wrote")
+        q.run(f"put {D}/notes.txt not a unit", r"wrote")
         n = q.mark(); q.run("services reload", r"reloading initd \(pid 1\) and every service")
+        require(r"initd: /Library/LaunchDaemons/hello.toml: loaded unit diskhello", n)
+        require(r"initd: /Library/LaunchDaemons/bad.toml: skipped: [^\n]*service.exec", n)
+        require(r"diskhello: running \(pid \d+\) -> done", n)
+        if re.search(r"notes.txt", log()[n:]):
+            raise RuntimeError("initd read a file that is not a unit")
         require(r"initd \(pid 1\) stopped for reload", n)
         new = require(r"initd: service manager started as pid (\d+)", n).group(1)
         if new == "1":

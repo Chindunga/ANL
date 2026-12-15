@@ -133,6 +133,7 @@
 - Firewall: outbound rules (`net firewall deny out ...`, judged on frames `netd` sends), rules limited to a network (`from`/`to a.b.c.d/len`), and rules saved to `/System/Library/firewall.conf` and loaded at the next start. The `firewall` suite checks all three, the last with a second start of the same disk.
 - Crash reports list the general registers at the fault: page, protection, invalid-opcode and divide faults from ring 3 pass through small stubs that copy the 15 registers to a per-CPU slot before the usual handler runs. `crash` plants two values that the `process` suite finds in the report.
 - initd calendar jobs: `[timer] at = "HH:MM"` runs a oneshot unit every day at that wall-clock time (UTC); host tests cover the schedule, with and without a wall clock.
+- initd reads unit files from `/Library/LaunchDaemons` at each start, besides the built-in ones. The kernel lets initd alone list and read that folder (read-only, with an administrator's rights that never stick to the process); a bad file is skipped with a note. The unit parser accepts TOML literal strings. Host tests and the QEMU `services` test cover it.
 - `msgsend` (test program) skips a pid that already ended when it looks for the process started before it, so a timed service starting in between no longer breaks the `prism` test.
 
 ## 0.11.0 "Prism" (tagged release, 2026-12-01)

@@ -11,6 +11,7 @@
 #![no_main]
 extern crate alloc;
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use aurora_userland::*;
 use initcore::aurora::{Init, Sys};
@@ -19,7 +20,7 @@ use initcore::platform::Pid;
 heap!(256 * 1024);
 entry!(main);
 
-/// Unit files built into the image, as there is no unit directory on disk yet.
+/// Unit files built into the image. More are read from `UNIT_DIR` on disk at each start.
 static UNITS: &[(&str, &str)] = &[
     ("setup.toml", include_str!("../../units/setup.toml")),
     ("echod.toml", include_str!("../../units/echod.toml")),
@@ -40,6 +41,76 @@ static TEST_UNITS: &[(&str, &str)] = &[
 ];
 #[cfg(not(feature = "test-units"))]
 static TEST_UNITS: &[(&str, &str)] = &[];
+
+/// The unit folder on disk; the kernel lets initd alone read it, and nothing else.
+const UNIT_DIR: &str = "/Library/LaunchDaemons";
+/// At most this many unit files are read from disk, each at most this long.
+const DISK_UNITS_MAX: usize = 32;
+const UNIT_BYTES_MAX: usize = 16 * 1024;
+
+/// One file-service request: the answer after `ok` and the bytes after its line, or the error's text.
+fn file_call(id: u8, args: &[&str], reply: &mut Vec<u8>) -> Result<(String, Vec<u8>), String> {
+    // The request: the id, the working folder (the first argument here), then each argument after a zero byte.
+    let mut req = alloc::vec![id];
+    for (i, a) in args.iter().enumerate() { if i > 0 { req.push(0); } req.extend_from_slice(a.as_bytes()); }
+    let n = call_result(&req, reply).map_err(|e| String::from(e.text()))?;
+    let body = &reply[..n];
+    let z = body.iter().position(|&b| b == 0).ok_or_else(|| String::from("no answer from the file service"))?;
+    let rest = &body[z + 1..];
+    let nl = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+    let line = String::from_utf8_lossy(&rest[..nl]);
+    match line.strip_prefix("ok") {
+        Some(ok) => Ok((String::from(ok.trim()), rest[(nl + 1).min(rest.len())..].to_vec())),
+        None => Err(String::from(line.trim_start_matches(|c: char| c.is_ascii_digit() || c.is_control()).trim())),
+    }
+}
+
+/// The `.toml` files in the unit folder, sorted by name, as (file name, text). A missing folder is no units.
+fn disk_units() -> Result<Vec<(String, String)>, String> {
+    let mut reply = alloc::vec![0u8; 512 + sysabi::FILE_CHUNK_MAX];
+    let names: Vec<String> = match file_call(sysabi::CALL_LIST, &["", UNIT_DIR], &mut reply) {
+        // Records: kind, sphere, owner, size, name, separated by tabs.
+        Ok((_, rows)) => String::from_utf8_lossy(&rows).lines()
+            .filter_map(|r| { let f: Vec<&str> = r.split('\t').collect(); (f.len() >= 5 && f[0] == "f").then(|| String::from(f[4])) })
+            .filter(|n| n.ends_with(".toml")).collect(),
+        Err(e) if e.contains("no such") || e.contains("not found") => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut names = names;
+    names.sort();
+    if names.len() > DISK_UNITS_MAX { Line::new().s("initd: only the first ").u(DISK_UNITS_MAX as u64).s(" unit files on disk are read").say(); names.truncate(DISK_UNITS_MAX); }
+    let mut out = Vec::new();
+    for name in names {
+        let path = alloc::format!("{}/{}", UNIT_DIR, name);
+        let read = (|| {
+            let (line, _) = file_call(sysabi::CALL_OPEN, &["", &path, "r"], &mut reply)?;
+            let mut w = line.split(' ');
+            let id = String::from(w.next().unwrap_or(""));
+            let size: usize = w.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let mut text = Vec::new();
+            let r = if size > UNIT_BYTES_MAX { Err(String::from("too long")) } else {
+                let mut res = Ok(());
+                while text.len() < size {
+                    let (o, l) = (alloc::format!("{}", text.len()), alloc::format!("{}", (size - text.len()).min(sysabi::FILE_CHUNK_MAX)));
+                    match file_call(sysabi::CALL_FREAD, &["", &id, &o, &l], &mut reply) {
+                        Ok((_, b)) if !b.is_empty() => text.extend_from_slice(&b),
+                        Ok(_) => { res = Err(String::from("file ended early")); break; }
+                        Err(e) => { res = Err(e); break; }
+                    }
+                }
+                res
+            };
+            let _ = file_call(sysabi::CALL_CLOSE, &["", &id], &mut reply);
+            r?;
+            String::from_utf8(text).map_err(|_| String::from("not UTF-8 text"))
+        })();
+        match read {
+            Ok(t) => out.push((name, t)),
+            Err(e) => say_all(alloc::format!("initd: {}: skipped: {}\n", path, e).as_bytes()),
+        }
+    }
+    Ok(out)
+}
 
 struct Aurora;
 
@@ -70,6 +141,16 @@ fn main() -> i32 {
             Ok(u) => units.push(u),
             Err(e) => { Line::new().s("initd: ").s(file).say(); say_all(alloc::format!("initd:   {}\n", e).as_bytes()); return 2; }
         }
+    }
+    // Units on disk: a bad one is left out with a note, so it cannot stop the built-in units from starting.
+    match disk_units() {
+        Ok(files) => for (file, src) in files {
+            match initcore::aurora::admit(&mut units, &src) {
+                Ok(name) => say_all(alloc::format!("initd: {}/{}: loaded unit {}\n", UNIT_DIR, file, name).as_bytes()),
+                Err(e) => say_all(alloc::format!("initd: {}/{}: skipped: {}\n", UNIT_DIR, file, e).as_bytes()),
+            }
+        },
+        Err(e) => say_all(alloc::format!("initd: {}: not read: {}\n", UNIT_DIR, e).as_bytes()),
     }
     let mut init = match Init::new(units, Aurora) {
         Ok(i) => i,

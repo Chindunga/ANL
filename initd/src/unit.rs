@@ -177,9 +177,12 @@ impl Value {
 
 fn strip_comment(line: &str) -> &str {
     let mut in_str = false;
+    let mut in_lit = false;
     let mut escaped = false;
     for (i, c) in line.char_indices() {
-        if in_str {
+        if in_lit {
+            in_lit = c != '\'';
+        } else if in_str {
             if escaped {
                 escaped = false;
             } else if c == '\\' {
@@ -189,6 +192,8 @@ fn strip_comment(line: &str) -> &str {
             }
         } else if c == '"' {
             in_str = true;
+        } else if c == '\'' {
+            in_lit = true;
         } else if c == '#' {
             return &line[..i];
         }
@@ -200,6 +205,12 @@ fn parse_string(s: &str) -> Option<(String, &str)> {
     let mut chars = s.char_indices();
     match chars.next() {
         Some((_, '"')) => {}
+        // A TOML literal string: no escapes, ends at the next single quote.
+        Some((_, '\'')) => {
+            let end = s[1..].find('\'')? + 1;
+            let body = &s[1..end];
+            return (!body.contains('\n')).then(|| (String::from(body), &s[end + 1..]));
+        }
         _ => return None,
     }
     let mut out = String::new();
@@ -243,7 +254,7 @@ fn parse_list(mut s: &str) -> Option<Vec<String>> {
 }
 
 fn parse_value(raw: &str) -> Option<Value> {
-    if raw.starts_with('"') {
+    if raw.starts_with('"') || raw.starts_with('\'') {
         let (s, rest) = parse_string(raw)?;
         return if rest.trim().is_empty() { Some(Value::Str(s)) } else { None };
     }
@@ -521,5 +532,13 @@ backoff = "exp"
     #[test]
     fn rejects_bad_names() {
         assert!(parse("[service]\nname = \"a b\"\nexec = \"/x\"\n").is_err());
+    }
+
+    #[test]
+    fn literal_strings() {
+        let u = parse("[service]\nname = 'lit' # a comment\nexec = 'C:\\x#y'\n[caps]\ngrant = ['ipc:a', \"ipc:b\"]\n").unwrap();
+        assert_eq!(u.name, "lit");
+        assert_eq!(u.exec, "C:\\x#y");
+        assert!(parse("[service]\nname = 'open\nexec = 'x'\n").is_err());
     }
 }
