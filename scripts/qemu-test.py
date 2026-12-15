@@ -1888,7 +1888,7 @@ def services_smoke():
         n = q.mark(); q.run("services reload", r"reloading initd \(pid 1\) and every service")
         require(r"initd: /Library/LaunchDaemons/hello.toml: loaded unit diskhello", n)
         require(r"initd: /Library/LaunchDaemons/bad.toml: skipped: [^\n]*service.exec", n)
-        require(r"diskhello: running \(pid \d+\) -> done", n)
+        require(r"diskhello: (running \(pid \d+\)|inactive) -> done", n)   # hello may end before initd logs "running"
         if re.search(r"notes.txt", log()[n:]):
             raise RuntimeError("initd read a file that is not a unit")
         require(r"initd \(pid 1\) stopped for reload", n)
