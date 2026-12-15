@@ -40,5 +40,21 @@ panic = "abort"
 opt-level = "s"
 lto = true
 
+# Integer overflow checks are off by default; `OVERFLOW_CHECKS=1 scripts/build-media.sh` turns them on for an
+# audit build. These crates stay unchecked even then.
+# Video and audio decoders: their inner loops are hot, the code is fuzzed, and they run sandboxed in mediad.
+[profile.release.package.aurora-media]
+overflow-checks = false
+[profile.release.package.rust_h264]
+overflow-checks = false
+[profile.release.package.aurora-hevc]
+overflow-checks = false
+[profile.release.package.aurora-aac]
+overflow-checks = false
+[profile.release.package.nanomp3]
+overflow-checks = false
+[profile.release.package.zune-jpeg]
+overflow-checks = false
+
 [profile.dev]
 panic = "abort"

@@ -205,7 +205,10 @@ macro_rules! svclog {
     ($($t:tt)*) => {{
         let line = alloc::format!($($t)*);
         klog!("{}", line);
-        SVC_LOG.lock().push(line);
+        let mut l = SVC_LOG.lock();
+        // Bounded while no volume takes the flush (COM1 keeps everything).
+        if l.len() >= 1024 { l.drain(..256); }
+        l.push(line);
     }};
 }
 
@@ -444,14 +447,22 @@ fn first_report(bus: &str, role: uusb::Role) {
 }
 static USB_KEYS_SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Boot log shown in Terminal and mirrored to COM1.
+/// Boot log shown in Terminal and mirrored to COM1. Bounded: once it holds
+/// LOG_MAX lines the oldest quarter is dropped (COM1 keeps the full record).
 static LOG: spin::Mutex<Vec<String>> = spin::Mutex::new(Vec::new());
+const LOG_MAX: usize = 2048;
+
+fn log_push(line: String) {
+    let mut l = LOG.lock();
+    if l.len() >= LOG_MAX { l.drain(..LOG_MAX / 4); }
+    l.push(line);
+}
 
 macro_rules! klog {
     ($($t:tt)*) => {{
         let line = alloc::format!($($t)*);
         crate::serial::write_line(&line);
-        LOG.lock().push(line);
+        crate::log_push(line);
     }};
 }
 

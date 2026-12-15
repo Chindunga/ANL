@@ -11,6 +11,8 @@ if [[ -n "${UEFI_SIGN_KEY:-}${UEFI_SIGN_CERT:-}" ]]; then
   fi
   SIGN=1
 fi
+# Audit builds: integer overflow panics instead of wrapping, everywhere but the crates Cargo.toml exempts.
+[[ "${OVERFLOW_CHECKS:-0}" != 1 ]] || export CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true
 # Test images also build the initd units that fail on purpose.
 USERLAND_FEATURES=()
 [[ "${TEST_SERIAL:-0}" != 1 ]] || USERLAND_FEATURES=(--features test-units)

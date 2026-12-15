@@ -656,10 +656,11 @@ fn pi_owner_gone(s: &mut Sched, pid: u32) {
 fn kick_idle(s: &Sched, cpu: usize, next: usize) {
     if PARKING.load(Ordering::Relaxed) { return; }
     let user_cpus = smp::online() > 1;
+    let mut kicked = 0usize;
     for c in 1..smp::online().min(MAXCPU) {
         if c == cpu || s.idle[c] == usize::MAX { continue; }
         if s.cur[c] == s.idle[c] {
-            if s.tasks.iter().enumerate().any(|(i, t)| i != next && t.as_ref().is_some_and(|t| eligible(t, c, user_cpus))) { smp::resched(c); }
+            if s.tasks.iter().enumerate().any(|(i, t)| i != next && t.as_ref().is_some_and(|t| eligible(t, c, user_cpus))) { smp::resched(c); kicked += 1; }
             continue;
         }
         // A busy CPU is interrupted when a ready server is a whole class above the task it runs.
@@ -669,6 +670,11 @@ fn kick_idle(s: &Sched, cpu: usize, next: usize) {
         // The desktop does not wait behind a busy server of its own class (a decoder, say), only behind real time.
         let urgent = !run_ia && run_prio as u64 != sysabi::PRIO_REALTIME && ready().any(|t| t.interactive && class(t) >= run_prio);
         if urgent || best.is_some_and(|b| b >= running + 16) { PREEMPTS.fetch_add(1, Ordering::Relaxed); PREEMPT_ASK[c].store(true, Ordering::Release); smp::resched(c); }
+    }
+    // CPU 0 while the kernel task dozes there: it takes what the idle application processors woken above cannot.
+    if user_cpus && cpu != 0 && KDOZE.load(Ordering::Relaxed) && s.cur[0] == 0 {
+        let ready = s.tasks.iter().enumerate().filter(|(i, t)| *i != next && *i != 0 && t.as_ref().is_some_and(|t| t.pid != 0 && eligible(t, 0, user_cpus))).count();
+        if ready > kicked { smp::resched_bsp(); }
     }
 }
 /// Sends the pending reschedule interrupts now (for wake-ups made outside a scheduler pass).
