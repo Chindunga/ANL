@@ -141,8 +141,8 @@ impl Xhci {
         wr32(ir + 0x08, 1);
         w64(ir + 0x18, dma.pa(ev));
         w64(ir + 0x10, dma.pa(erst));
-        wr32(ir, rd32(ir) | 1); // clear IP
-        wr32(op, rd32(op) | 1); // run
+        wr32(ir, rd32(ir) | 1 | 2); // clear IP, interrupter enable (IE)
+        wr32(op, rd32(op) | 1 | 4); // run, interrupts on (INTE): the kernel turns them into wake-ups
         if !wait(100, || rd32(op + 4) & 1 == 0) { return Err(dma); }
         let h = Xhci { op, rt, db, csz: if hcc1 & 4 != 0 { 64 } else { 32 }, dcbaa, cmd, ev, ev_idx: 0, ev_cycle: 1,
             ports, slots, devices: Vec::new(), backlog: Vec::new(), tag: 1, dma, changed: true };
@@ -541,6 +541,9 @@ impl Xhci {
     // ------------------------------------------------------------ HID polling
     /// Drains events; returns HID reports as (role, report bytes).
     fn poll(&mut self) -> Vec<(Role, [u8; 8])> {
+        // Acknowledge first (IMAN.IP and USBSTS.EINT are write-1-to-clear): an event after this raises a new one.
+        wr32(self.rt + 0x20, rd32(self.rt + 0x20) | 1);
+        wr32(self.op + 4, 1 << 3);
         let mut evs = core::mem::take(&mut self.backlog);
         while let Some(e) = self.next_event() { evs.push(e); }
         let mut out = Vec::new();
@@ -594,7 +597,8 @@ fn bring_up(base: u64, dma: Dma) -> Result<Xhci, Dma> {
 
 fn main() -> i32 {
     heap_init();
-    if drv::dev().is_none() { return 1; }
+    let Some(dev) = drv::dev() else { return 1 };
+    let mut rest = drv::Rest::new(&dev, 5, 100);
     let Some(base) = drv::map_bar(0) else { return 2 };
     let Some(mut dma) = Dma::new(DMA_PAGES) else { return 3 };
     let Some(mut boxes) = Boxes::register(&mut dma, sysabi::usb::KIND_XHCI) else { return 4 };
@@ -623,14 +627,16 @@ fn main() -> i32 {
             x.changed = true;
             publish(&mut x, &mut boxes);
             boxes.ready(seen);
+            rest.reset();
         }
         let mut work = false;
         for (role, r) in x.poll() { boxes.report(role, &r); work = true; }
-        if x.changed { publish(&mut x, &mut boxes); }
+        if x.changed { publish(&mut x, &mut boxes); work = true; }
+        let device = work;
         work |= boxes.serve_blk(&mut |id, op| match op { Some((lba, n, bp, write)) => x.rw(id, lba, n, bp, write), None => x.sync(id) });
         loops = loops.wrapping_add(1);
         if loops % 256 == 0 { boxes.heartbeat(); }
-        // Input is polled: a short sleep keeps a keystroke's delay to about one timer tick.
-        if !work { sleep(5); }
+        // Until the interrupt is seen to work, input is polled every tick; then the interrupt wakes the driver.
+        rest.pass(device, work);
     }
 }

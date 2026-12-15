@@ -119,6 +119,8 @@ struct Task {
     heap: u64, mbox: [[u8; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [u8; sysabi::MSG_DEPTH], mhead: u8, mcount: u8,
     /// Wants an `exit <pid>` message when a child ends (`WNOTIFY`); its parent has been told it ended.
     notify_exit: bool, exit_told: bool,
+    /// A `nudge` arrived while the task was awake: its next `sleep` returns at once (no lost wake-up).
+    nudged: bool,
     /// Signals (on the process leader): pending bits, handlers (0 default, 1 ignore, else an address), the
     /// trampoline the kernel enters, and whether a handler is running. Process group and session ids.
     sig_pending: u32, sig_handlers: [u64; 32], sig_tramp: u64, in_handler: bool, pgid: u32, sid: u32,
@@ -199,7 +201,7 @@ fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
         nice: 0, vrun: 0, app: false,
         parent: 0, group: pid, share: 0, prio: 1, wait: 0, cpu_limit: 0, tls: 0, svc: 0, hbase: 0, req2: (0, 0), nowait: 0, guard: false, pagein: 0, pwait: (0, 0, 0),
         heap: 0, mbox: [[0; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [0; sysabi::MSG_DEPTH], mhead: 0, mcount: 0,
-        notify_exit: false, exit_told: false,
+        notify_exit: false, exit_told: false, nudged: false,
         sig_pending: 0, sig_handlers: [0; 32], sig_tramp: 0, in_handler: false, pgid: pid, sid: pid,
         cwait: [0; sysabi::WAIT_MAX], cmail: false, cuntil: 0, hclosed: false, allow: sysabi::ALLOW_ALL, strict: false, veil: None, call_at: 0 }
 }
@@ -420,6 +422,7 @@ fn switch(s: &mut Sched, cpu: usize, rsp: u64) -> u64 {
     let cur = s.cur[cpu];
     if let Some(t) = s.tasks[cur].as_mut() { t.rsp = rsp; t.on = NONE; }
     SCHED_PASSES.fetch_add(1, Ordering::Relaxed);
+    deliver_parked(s);
     // A task that just blocked registers its timeout; tasks only ever block through here.
     match s.tasks[cur].as_ref().map(|t| t.state) {
         Some(State::Sleeping(u) | State::MsgWait(u) | State::Futex(u) | State::ChanWait(u)) => s.next_wake = s.next_wake.min(u),
@@ -801,7 +804,11 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             f.rax = 0;
             let until = TICKS.load(Ordering::Relaxed).saturating_add(f.rdi.div_ceil(10).max(1));
             let t = s.tasks[cur].as_mut().unwrap();
+            // Woken while it was awake: the sleep it is entering is already over.
+            if core::mem::take(&mut t.nudged) { crate::uirq::on_sleep(t.pid); return rsp; }
             if t.pid != 0 && !t.idle { t.state = State::Sleeping(until); }
+            // A driver that sleeps has dealt with its device: a legacy line it waits on is unmasked again.
+            crate::uirq::on_sleep(t.pid);
             switch(&mut s, cpu, rsp)
         }
         SYS_READ | SYS_CALL => {
@@ -1762,10 +1769,43 @@ pub fn spawn_held(name: &str, elf: &[u8], uid: u32, user: &str) -> Result<u32, S
 /// for `release` stays held.
 pub fn nudge(pid: u32) {
     without_interrupts(|| {
-        let Some(mut s) = SCHED.try_lock() else { return };
-        if let Some(t) = find(&mut s, pid) { if matches!(t.state, State::Sleeping(u) if u != u64::MAX) { t.state = State::Ready; woke(); } }
+        // From an interrupt the scheduler lock may be held by another CPU: the wake-up is parked, and the next
+        // scheduling pass on any CPU (at the latest the next 10 ms tick) delivers it.
+        let Some(mut s) = SCHED.try_lock() else { park_nudge(pid); return };
+        wake_sleeper(&mut s, pid);
     });
     flush_kick();
+}
+
+/// Wake-ups `nudge` could not deliver at once (0: empty slot).
+static NUDGE_PARKED: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+static NUDGE_ANY: AtomicBool = AtomicBool::new(false);
+
+fn park_nudge(pid: u32) {
+    if !NUDGE_PARKED.iter().any(|p| p.load(Ordering::Relaxed) == pid) {
+        // When every slot is taken the wake-up is lost; the task still wakes at the end of its sleep.
+        let _ = NUDGE_PARKED.iter().find(|p| p.compare_exchange(0, pid, Ordering::Relaxed, Ordering::Relaxed).is_ok());
+    }
+    NUDGE_ANY.store(true, Ordering::Release);
+}
+
+fn wake_sleeper(s: &mut Sched, pid: u32) {
+    if let Some(t) = find(s, pid) {
+        match t.state {
+            State::Sleeping(u) if u != u64::MAX => { t.state = State::Ready; woke(); }
+            State::Sleeping(_) | State::Dead => {}
+            _ => t.nudged = true,
+        }
+    }
+}
+
+/// Delivers parked wake-ups (scheduler lock held).
+fn deliver_parked(s: &mut Sched) {
+    if !NUDGE_ANY.swap(false, Ordering::Acquire) { return; }
+    for p in &NUDGE_PARKED {
+        let pid = p.swap(0, Ordering::Relaxed);
+        if pid != 0 { wake_sleeper(s, pid); }
+    }
 }
 
 pub fn release(pid: u32) {

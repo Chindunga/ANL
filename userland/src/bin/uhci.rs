@@ -38,6 +38,8 @@ const Q: u32 = 2; // link points at a QH
 const VF: u32 = 4; // depth first
 
 const ACTIVE: u32 = 1 << 23;
+/// Interrupt on complete (TD status): set on interrupt-transfer TDs, so a report wakes the driver.
+const IOC: u32 = 1 << 24;
 const ERRORS: u32 = 0x76 << 16; // stalled, buffer, babble, CRC/timeout, bitstuff (NAK is not an error)
 const PID_SETUP: u32 = 0x2D;
 const PID_IN: u32 = 0x69;
@@ -83,6 +85,7 @@ impl Uhci {
         u.w32p(FLBASE, u.pa(u.fl));
         drv::pio_write(io + SOF, 1, 0x40);
         u.w16(STS, 0x3F);
+        u.w16(INTR, 0x0005); // interrupt on complete and on timeout/CRC errors: the kernel turns them into wake-ups
         u.w16(CMD, 0x00C1); // run, configured, 64-byte max packet
         // Ports answer with bit 7 set; the root hub has at least two.
         let mut p = 0;
@@ -206,6 +209,7 @@ impl Hc for Uhci {
         let page = self.dma.page();
         if page == 0 { return false; }
         Self::td(page + 32, T, d.speed == Speed::Low, PID_IN, d.addr, d.int_ep, d.toggle(d.int_ep | 0x80), d.int_mps as u32, self.dma.pa(page + 64));
+        wr(page + 32 + 4, rd(page + 32 + 4) | IOC);
         wr(page + 4, self.pa(page + 32));
         // Insert right after the anchor QH.
         wr(page, rd(self.qh_int));
@@ -227,6 +231,7 @@ impl Hc for Uhci {
             d.advance(d.int_ep | 0x80, 1);
         }
         Self::td(td, T, d.speed == Speed::Low, PID_IN, d.addr, d.int_ep, d.toggle(d.int_ep | 0x80), d.int_mps as u32, self.dma.pa(page + 64));
+        wr(td + 4, rd(td + 4) | IOC);
         wr(page + 4, self.pa(td));
         if ok { Some(r) } else { None }
     }
@@ -249,6 +254,7 @@ fn bring_up(io: u16, dma: Dma) -> Result<Bus<Uhci>, Dma> {
 fn main() -> i32 {
     heap_init();
     let Some(dev) = drv::dev() else { return 1 };
+    let mut rest = drv::Rest::new(&dev, 5, 100);
     let Some(bar) = dev.bars.iter().find(|b| !b.mem && b.len >= 0x20 && b.base > 0 && b.base < 0x10000) else { return 2 };
     let io = bar.base as u16;
     let Some(mut dma) = Dma::new(DMA_PAGES) else { return 3 };
@@ -279,12 +285,16 @@ fn main() -> i32 {
             boxes.describe(&b.describe(), b.devices.len());
             boxes.set_sticks(&b.sticks());
             boxes.ready(seen);
+            rest.reset();
         }
+        // Acknowledge USBINT and USBERRINT (write 1 to clear) before looking at the schedule.
+        b.hc.w16(STS, 0x3);
         let mut work = false;
         for (role, r) in b.poll() { boxes.report(role, &r); work = true; }
+        let device = work;
         work |= boxes.serve_blk(&mut |id, op| match op { Some((lba, n, bp, write)) => b.rw(id, lba, n, bp, write), None => b.sync(id) });
         loops = loops.wrapping_add(1);
         if loops % 256 == 0 { boxes.heartbeat(); }
-        if !work { sleep(5); }
+        rest.pass(device, work);
     }
 }

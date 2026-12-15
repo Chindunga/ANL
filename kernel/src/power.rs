@@ -256,6 +256,7 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, desktop: &mut aurora_gfx::Desktop, fb
     let _ = cmos(0x0C);
     crate::arch::pic::init(100);
     smp::lapic_enable(false);
+    crate::udrv::rearm_irqs();
     crate::ups2::resume();
     x86_64::instructions::interrupts::enable();
     let vga = !fb.shadow && restore_display(&s.host.hw.pci, fb.w, fb.h, fb.stride);

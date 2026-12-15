@@ -23,6 +23,8 @@ pub fn init() {
         }
         idt[super::pic::OFFSET + 1].set_handler_fn(keyboard);
         for v in (super::pic::OFFSET + 2)..(super::pic::OFFSET + 16) { idt[v].set_handler_fn(spurious); }
+        install_lines(&mut idt);
+        crate::uirq::install(&mut idt);
         idt[super::pic::OFFSET + 12].set_handler_fn(mouse);
         // Local APIC: per-CPU scheduler timer on the APs, and the spurious vector.
         unsafe { idt[crate::smp::TIMER_VECTOR].set_handler_addr(x86_64::VirtAddr::new(crate::proc::apic_timer_entry())); }
@@ -75,12 +77,14 @@ extern "x86-interrupt" fn invalid_opcode(mut f: InterruptStackFrame) {
 extern "x86-interrupt" fn keyboard(_f: InterruptStackFrame) {
     crate::telemetry::wake();
     crate::entropy::add(1);
+    crate::uirq::count(1);
     crate::udrv::ps2_irq();
     super::pic::eoi(1);
 }
 extern "x86-interrupt" fn mouse(_f: InterruptStackFrame) {
     crate::telemetry::wake();
     crate::entropy::add(12);
+    crate::uirq::count(12);
     crate::udrv::ps2_irq();
     super::pic::eoi(12);
 }
@@ -88,3 +92,14 @@ extern "x86-interrupt" fn spurious(_f: InterruptStackFrame) {
     crate::telemetry::wake();
     super::pic::eoi(7);
 }
+
+/// PIC lines a ring-3 driver may own (see `uirq`): one handler each, falling back to the spurious path.
+macro_rules! lines {
+    ($($l:literal => $name:ident),*) => {
+        $(extern "x86-interrupt" fn $name(_f: InterruptStackFrame) {
+            if !crate::uirq::line($l) { crate::telemetry::wake(); super::pic::eoi(7); }
+        })*
+        fn install_lines(idt: &mut InterruptDescriptorTable) { $(idt[super::pic::OFFSET + $l].set_handler_fn($name);)* }
+    };
+}
+lines!(3 => line3, 4 => line4, 5 => line5, 6 => line6, 9 => line9, 10 => line10, 11 => line11, 13 => line13, 14 => line14, 15 => line15);

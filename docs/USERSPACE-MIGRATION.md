@@ -27,9 +27,9 @@ framework, and [GAPS.md](GAPS.md) section 6 has the summary line.
 Every hardware driver except the kernel's own platform code (PCI configuration access, ACPI, the TPM, the
 IOMMU, the interrupt controllers and timers) now runs in ring 3.
 
-1. **Interrupt forwarding for all ring-3 drivers.** The PS/2 driver is woken by its interrupts
-   (`udrv::ps2_irq` calls `proc::nudge`); every other moved driver still polls. An MSI vector or legacy IRQ
-   that wakes the driver's thread the same way would cut idle CPU use and request latency.
+Device interrupts now wake ring-3 drivers (MSI, MSI-X or legacy INTx, programmed by the kernel; see
+[DRIVERS.md](DRIVERS.md#interrupts)). Left for later: interrupt-driven completion waits inside AHCI and NVMe
+requests (they still spin), and IOMMU interrupt remapping.
 
 ## After the drivers
 

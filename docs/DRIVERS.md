@@ -72,9 +72,9 @@ device grant. A driver may not read the console (`0x67`) or run shell calls
 
 | No. | Call | What it does |
 |---|---|---|
-| `0x80` | dev | Describe the granted device: bus/slot/function, IDs, IRQ line, BAR sizes |
-| `0x81` | cfg | Read or write one 32-bit register in the device's own PCI configuration space. Writes to the BARs (0x10 to 0x27) and the expansion ROM (0x30) are refused, so a driver cannot move the device over RAM |
-| `0x82` | map | Map one of the device's memory BARs into the driver (uncached, not executable). Only the device's own BARs |
+| `0x80` | dev | Describe the granted device: bus/slot/function, IDs, IRQ line, BAR sizes, and (8 more bytes, when the buffer has room) how its interrupt is wired: 0 none, 1 MSI, 2 MSI-X, 3 legacy INTx, then the vector or line |
+| `0x81` | cfg | Read or write one 32-bit register in the device's own PCI configuration space. Writes to the BARs (0x10 to 0x27), the expansion ROM (0x30) and the MSI and MSI-X capabilities are refused, so a driver can neither move the device over RAM nor aim its interrupt messages at another vector or CPU |
+| `0x82` | map | Map one of the device's memory BARs into the driver (uncached, not executable). Only the device's own BARs; the pages holding the MSI-X table and pending bits are left out |
 | `0x83` | dma | Allocate zeroed, physically contiguous memory for the device to read and write (up to 16 MiB per driver), freed when the driver ends |
 | `0x84` | phys | Physical address of the driver's own DMA memory, so it can give it to the device |
 | `0x85` | screen | Display drivers only: map the kernel's screen buffer, ask what changed since last time, and report a frame shown |
@@ -84,6 +84,39 @@ When a driver ends, normally or by a fault, the kernel turns off bus mastering
 on its device before freeing its DMA memory, then starts it again. After three
 restarts it gives up and logs it. `drivers` (alias `lsmod`, call `0x79`) lists
 each driver, its device, pid, state and restart count.
+
+## Interrupts
+
+A ring-3 driver never runs in interrupt context. The kernel programs the device's interrupt itself when it
+starts the driver (`kernel/src/uirq.rs`), and an interrupt only ends the driver's current `sleep` early
+(`proc::nudge`). A driver works the same with or without one; with one it can sleep longer when idle.
+
+- **MSI** if the device has it: one of 16 vectors (0x50 to 0x5F), fixed delivery to CPU 0, edge-triggered,
+  not shared. **MSI-X** otherwise: entry 0 gets the vector, every other entry is masked. **Legacy INTx** on
+  the PIC as the last resort: the handler masks the (level-triggered, possibly shared) line and wakes every
+  driver on it; the line is unmasked when one of them next sleeps, by which time it has acknowledged its device.
+- The driver cannot reprogram any of this: `cfg` refuses writes to the MSI and MSI-X capabilities, and `map`
+  leaves out the MSI-X table pages. (Without IOMMU interrupt remapping a device can still forge a message by
+  DMA to the interrupt address range; this closes the path through the driver's own system calls.)
+- A wake-up that arrives while the driver is awake is not lost: its next `sleep` returns at once. One the
+  scheduler lock was too busy to deliver from the interrupt is delivered on the next scheduling pass.
+- `drivers` shows each driver's interrupt and how many were delivered. Boot lines:
+  `[ ok ] drivers: 00:03.0 (xhci) interrupt: MSI-X vector 0x53, wakes pid 5`.
+
+Which drivers use them:
+
+| Driver | Interrupt in QEMU | Turned on in the device | Idle behaviour |
+|---|---|---|---|
+| xHCI | MSI-X | IMAN.IE and USBCMD.INTE; IOC on transfer TRBs | sleeps 100 ms once the interrupt has been seen to work, else polls every tick |
+| EHCI, UHCI | INTx | USBINTR; IOC on interrupt-transfer descriptors | the same |
+| e1000 | INTx | IMS: received frames, link changes | sleeps 50 ms once proven; the kernel also wakes it for each frame it queues |
+| AHCI, NVMe | MSI, MSI-X | not turned on | sleep 500 ms; the kernel wakes them for each request |
+| HD Audio | MSI | not turned on | unchanged (100 ms) |
+| PS/2 | IRQ 1, 12 | yes | woken by its interrupts |
+
+"Seen to work" (`drv::Rest`): a sleep that ended before its last timer tick, followed by news from the device.
+Until then the driver keeps polling as before, so a machine whose interrupt routing does not work only loses
+the saving, not input.
 
 ## virtio-gpu
 
@@ -149,7 +182,8 @@ Real captures: [sign-in](screenshots/qemu-36-virtio-signin.png),
   driver. [USERSPACE-MIGRATION.md](USERSPACE-MIGRATION.md) has what moves next.
 - Selection is boot-time PCI only. No live Plug and Play rebinding, driver
   update service, Windows `.sys` loading, or WDDM/KMDF/UMDF ABI compatibility.
-- Drivers poll; only the PS/2 driver is woken by its interrupts (IRQ 1 and 12).
+- Device interrupts wake drivers but do not run driver code (see "Interrupts" below). The AHCI, NVMe and HD Audio
+  drivers still poll inside a request; they do not turn their controllers' interrupts on.
 - 2D only: no 3D (virgl or Venus), no hardware cursor, one scanout, fixed
   1280x800 (the size the firmware set).
 - Without a VT-d IOMMU a driver's device could still be told to DMA anywhere.

@@ -1,0 +1,292 @@
+//! Device interrupts for ring-3 drivers, delivered as wake-ups.
+//!
+//! A ring-3 driver never runs code in interrupt context. When its device interrupts, the kernel wakes the
+//! driver's task early from its sleep (`proc::nudge`); the driver then looks at its device as it would on a
+//! timed wake-up. A driver therefore works the same with or without an interrupt, only faster and with
+//! fewer idle wake-ups when it has one.
+//!
+//! The kernel, not the driver, programs the interrupt (`arm`, at launch):
+//!
+//! * **MSI** when the device has the capability: one vector from `BASE..BASE+COUNT`, fixed delivery to the
+//!   bootstrap CPU, edge-triggered. Nothing is shared, so the handler only wakes the owner and sends EOI.
+//! * **MSI-X** otherwise: entry 0 gets the vector, every other entry stays masked. The table and the pending
+//!   bit array live in a memory BAR; `map_holes` keeps those pages out of the driver's mapping.
+//! * **Legacy INTx** on the PIC as the last resort. The line is level-triggered and may be shared: the
+//!   handler masks it, wakes every driver on it, and the line is unmasked when one of them goes back to sleep
+//!   (`on_sleep`), by which time it has dealt with its device.
+//!
+//! `cfg` refuses writes inside the MSI and MSI-X capabilities (`protected`), so a driver cannot aim its
+//! device's messages at another vector or CPU. (Without IOMMU interrupt remapping a device can still forge a
+//! message by DMA to the interrupt address range; this closes the path through configuration space.)
+use crate::drivers::pci;
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering::Relaxed};
+use x86_64::instructions::interrupts::without_interrupts;
+
+pub const BASE: u8 = 0x50;
+pub const COUNT: usize = 16;
+/// Owner pid of each message vector (0: free).
+static VEC_PID: [AtomicU32; COUNT] = [const { AtomicU32::new(0) }; COUNT];
+static VEC_HITS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
+/// Drivers on each PIC line (up to four share one), and the interrupts seen on it.
+static LINE_PID: [[AtomicU32; 4]; 16] = [const { [const { AtomicU32::new(0) }; 4] }; 16];
+static LINE_HITS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+/// Lines the handler masked and a driver has not yet unmasked by sleeping.
+static LINE_HELD: AtomicU16 = AtomicU16::new(0);
+/// Lines that serve ring-3 drivers (never the timer, the cascade, the keyboard or the mouse).
+static LINE_OWNED: AtomicU16 = AtomicU16::new(0);
+const RESERVED_LINES: u16 = 1 << 0 | 1 << 1 | 1 << 2 | 1 << 12;
+
+/// How a driver's device interrupts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode { None, Msi(u8), MsiX(u8), Intx(u8) }
+
+impl Mode {
+    /// The code `dev` reports to the driver (0 none, 1 MSI, 2 MSI-X, 3 INTx) and the vector or line.
+    pub fn code(self) -> (u8, u8) {
+        match self { Mode::None => (0, 0), Mode::Msi(v) => (1, v), Mode::MsiX(v) => (2, v), Mode::Intx(l) => (3, l) }
+    }
+    pub fn label(self) -> alloc::string::String {
+        match self {
+            Mode::None => "polled".into(),
+            Mode::Msi(v) => alloc::format!("MSI vector {:#x}", v),
+            Mode::MsiX(v) => alloc::format!("MSI-X vector {:#x}", v),
+            Mode::Intx(l) => alloc::format!("INTx IRQ {}", l),
+        }
+    }
+}
+
+/// What `arm` set up, kept in the driver's grant.
+#[derive(Clone, Copy, Debug)]
+pub struct Armed {
+    pub mode: Mode,
+    /// Configuration-space bytes the driver may not write: (start, length) of the MSI and MSI-X capabilities.
+    pub caps: [(u8, u8); 2],
+    /// MSI-X table and pending bits: (BAR index, offset in the BAR, length), page-rounded when mapped.
+    pub holes: [(u8, u64, u64); 2],
+}
+
+impl Armed {
+    pub const NONE: Armed = Armed { mode: Mode::None, caps: [(0, 0); 2], holes: [(0xFF, 0, 0); 2] };
+    /// Whether a 4-byte configuration write at `off` touches an interrupt capability.
+    pub fn protected(&self, off: u64) -> bool {
+        self.caps.iter().any(|&(s, n)| n > 0 && off + 4 > s as u64 && off < s as u64 + n as u64)
+    }
+}
+
+fn find_cap(b: u8, d: u8, f: u8, id: u8) -> Option<u8> {
+    if pci::read32(b, d, f, 0x04) & (1 << 20) == 0 { return None; }
+    let mut p = (pci::read32(b, d, f, 0x34) & 0xFC) as u8;
+    for _ in 0..48 {
+        if p < 0x40 { return None; }
+        let h = pci::read32(b, d, f, p);
+        if h as u8 == id { return Some(p); }
+        p = ((h >> 8) & 0xFC) as u8;
+    }
+    None
+}
+
+/// The message address for fixed delivery to the bootstrap CPU.
+fn msi_address() -> u32 { 0xFEE0_0000 | (crate::smp::apic_id_of(0) & 0xFF) << 12 }
+
+fn lapic_ready() -> bool { crate::smp::TIMER_COUNT.load(Relaxed) != 0 && crate::smp::apic_id_of(0) != u32::MAX }
+
+fn take_vector(pid: u32) -> Option<u8> {
+    (0..COUNT).find(|&i| VEC_PID[i].compare_exchange(0, pid, Relaxed, Relaxed).is_ok()).map(|i| BASE + i as u8)
+}
+
+/// Programs the device's interrupt for the driver `pid`. `bars` are the device's BARs.
+pub fn arm(pid: u32, dev: &pci::Dev, bars: &[(u64, u64, bool); 6]) -> Armed {
+    let (b, d, f) = (dev.bus, dev.dev, dev.func);
+    let mut a = Armed::NONE;
+    let msi = find_cap(b, d, f, 0x05);
+    let msix = find_cap(b, d, f, 0x11);
+    if let Some(p) = msi { let ctl = pci::read32(b, d, f, p) >> 16; a.caps[0] = (p, if ctl & 0x80 != 0 { 24 } else { 20 }); }
+    if let Some(p) = msix { a.caps[1] = (p, 12); }
+    if lapic_ready() {
+        if let Some(p) = msi {
+            if let Some(v) = take_vector(pid) {
+                program_msi(b, d, f, p, v);
+                a.mode = Mode::Msi(v);
+                return a;
+            }
+        }
+        if let Some(p) = msix {
+            let t = pci::read32(b, d, f, p + 4);
+            let pba = pci::read32(b, d, f, p + 8);
+            let n = ((pci::read32(b, d, f, p) >> 16) & 0x7FF) as u64 + 1;
+            let (tbar, toff) = ((t & 7) as usize, (t & !7) as u64);
+            let (pbar, poff) = ((pba & 7) as usize, (pba & !7) as u64);
+            let fits = tbar < 6 && bars[tbar].2 && toff + n * 16 <= bars[tbar].1;
+            if fits {
+                if let Some(v) = take_vector(pid) {
+                    a.holes = [(tbar as u8, toff, n * 16), (pbar as u8, poff, n.div_ceil(64) * 8)];
+                    program_msix(b, d, f, p, bars[tbar].0 + toff, n, v);
+                    a.mode = Mode::MsiX(v);
+                    return a;
+                }
+            }
+        }
+    }
+    let line = dev.irq;
+    if (1..16).contains(&line) && RESERVED_LINES & (1 << line) == 0 {
+        if let Some(slot) = LINE_PID[line as usize].iter().find(|s| s.compare_exchange(0, pid, Relaxed, Relaxed).is_ok()) {
+            let _ = slot;
+            // INTx on: clear the disable bit the kernel set at launch.
+            let c = pci::read32(b, d, f, 0x04);
+            pci::write32(b, d, f, 0x04, (c & 0xFFFF) & !0x400);
+            LINE_OWNED.fetch_or(1 << line, Relaxed);
+            set_mask(line, false);
+            a.mode = Mode::Intx(line);
+        }
+    }
+    a
+}
+
+fn program_msi(b: u8, d: u8, f: u8, p: u8, v: u8) {
+    let ctl = pci::read32(b, d, f, p) >> 16;
+    let wide = ctl & 0x80 != 0;
+    // Off while it is changed; one message (multiple message enable = 0).
+    pci::write32(b, d, f, p, (pci::read32(b, d, f, p) & 0xFFFF) | ((ctl & !0x71) << 16));
+    pci::write32(b, d, f, p + 4, msi_address());
+    let data_at = if wide { pci::write32(b, d, f, p + 8, 0); p + 12 } else { p + 8 };
+    pci::write32(b, d, f, data_at, v as u32);
+    if ctl & 0x100 != 0 { pci::write32(b, d, f, if wide { p + 16 } else { p + 12 }, 0); } // unmask vector 0
+    pci::write32(b, d, f, p, (pci::read32(b, d, f, p) & 0xFFFF) | (((ctl & !0x70) | 1) << 16));
+}
+
+fn program_msix(b: u8, d: u8, f: u8, p: u8, table: u64, n: u64, v: u8) {
+    crate::paging::map_mmio(table & !0xFFF, (n * 16 + (table & 0xFFF) + 0xFFF) & !0xFFF);
+    let w = |o: u64, x: u32| unsafe { core::ptr::write_volatile((table + o) as *mut u32, x) };
+    // Function mask on while the table is written.
+    let ctl = pci::read32(b, d, f, p) >> 16;
+    pci::write32(b, d, f, p, (pci::read32(b, d, f, p) & 0xFFFF) | ((ctl | 0x4000) << 16));
+    for i in 0..n { w(i * 16 + 12, 1); }
+    w(0, msi_address());
+    w(4, 0);
+    w(8, v as u32);
+    w(12, 0);
+    pci::write32(b, d, f, p, (pci::read32(b, d, f, p) & 0xFFFF) | (((ctl & !0x4000) | 0x8000) << 16));
+}
+
+/// The driver `pid` ended: its vector or line goes back, and its device sends no more messages.
+pub fn disarm(pid: u32, dev: (u8, u8, u8), a: &Armed) {
+    match a.mode {
+        Mode::Msi(v) | Mode::MsiX(v) => {
+            let (b, d, f) = dev;
+            if let Some(p) = find_cap(b, d, f, if matches!(a.mode, Mode::Msi(_)) { 0x05 } else { 0x11 }) {
+                let dw = pci::read32(b, d, f, p);
+                let off = if matches!(a.mode, Mode::Msi(_)) { 1u32 << 16 } else { 0x8000u32 << 16 };
+                pci::write32(b, d, f, p, dw & !off);
+            }
+            let _ = VEC_PID[(v - BASE) as usize].compare_exchange(pid, 0, Relaxed, Relaxed);
+        }
+        Mode::Intx(l) => {
+            for s in &LINE_PID[l as usize] { let _ = s.compare_exchange(pid, 0, Relaxed, Relaxed); }
+            if LINE_PID[l as usize].iter().all(|s| s.load(Relaxed) == 0) {
+                LINE_OWNED.fetch_and(!(1 << l), Relaxed);
+                LINE_HELD.fetch_and(!(1 << l), Relaxed);
+                set_mask(l, true);
+            }
+        }
+        Mode::None => {}
+    }
+}
+
+/// After wake from sleep: configuration space and the PIC lost their state; program both again.
+pub fn rearm(pid: u32, dev: &pci::Dev, bars: &[(u64, u64, bool); 6], a: &Armed) {
+    let (b, d, f) = (dev.bus, dev.dev, dev.func);
+    match a.mode {
+        Mode::Msi(v) => if let Some(p) = find_cap(b, d, f, 0x05) { program_msi(b, d, f, p, v) },
+        Mode::MsiX(v) => if let Some(p) = find_cap(b, d, f, 0x11) {
+            let t = pci::read32(b, d, f, p + 4);
+            let n = ((pci::read32(b, d, f, p) >> 16) & 0x7FF) as u64 + 1;
+            let tbar = (t & 7) as usize;
+            if tbar < 6 { program_msix(b, d, f, p, bars[tbar].0 + (t & !7) as u64, n, v); }
+        },
+        Mode::Intx(l) => {
+            let c = pci::read32(b, d, f, 0x04);
+            pci::write32(b, d, f, 0x04, (c & 0xFFFF) & !0x400);
+            LINE_HELD.fetch_and(!(1 << l), Relaxed);
+            set_mask(l, false);
+        }
+        Mode::None => {}
+    }
+    let _ = pid;
+}
+
+/// The 4 KiB pages of BAR `bar` (of length `len`) the driver may map, as (offset, length) runs.
+pub fn map_runs(a: &Armed, bar: usize, len: u64) -> alloc::vec::Vec<(u64, u64)> {
+    let mut cut: alloc::vec::Vec<(u64, u64)> = a.holes.iter().filter(|h| h.0 as usize == bar && h.2 > 0)
+        .map(|h| (h.1 & !0xFFF, (h.1 + h.2 + 0xFFF) & !0xFFF)).collect();
+    cut.sort();
+    let end = (len + 0xFFF) & !0xFFF;
+    let mut runs = alloc::vec::Vec::new();
+    let mut at = 0;
+    for (s, e) in cut {
+        if s > at { runs.push((at, s.min(end) - at)); }
+        at = at.max(e);
+    }
+    if at < end { runs.push((at, end - at)); }
+    runs
+}
+
+/// A driver went to sleep: it has dealt with its device, so the lines it waits on are unmasked again.
+pub fn on_sleep(pid: u32) {
+    let held = LINE_HELD.load(Relaxed);
+    if held == 0 { return; }
+    for l in 0..16u8 {
+        if held & (1 << l) != 0 && LINE_PID[l as usize].iter().any(|s| s.load(Relaxed) == pid) {
+            LINE_HELD.fetch_and(!(1 << l), Relaxed);
+            set_mask(l, false);
+        }
+    }
+}
+
+fn set_mask(line: u8, masked: bool) {
+    without_interrupts(|| crate::arch::pic::set_mask(line, masked));
+}
+
+/// A message vector fired.
+fn vector(i: usize) {
+    crate::telemetry::wake();
+    VEC_HITS[i].fetch_add(1, Relaxed);
+    let pid = VEC_PID[i].load(Relaxed);
+    if pid != 0 { crate::proc::nudge(pid); }
+    crate::smp::eoi();
+}
+
+/// A PIC line fired. Returns false when no driver owns it (the caller treats it as spurious).
+pub fn line(l: u8) -> bool {
+    if LINE_OWNED.load(Relaxed) & (1 << l) == 0 { return false; }
+    crate::telemetry::wake();
+    LINE_HITS[l as usize].fetch_add(1, Relaxed);
+    crate::arch::pic::set_mask(l, true);
+    LINE_HELD.fetch_or(1 << l, Relaxed);
+    for s in &LINE_PID[l as usize] { let pid = s.load(Relaxed); if pid != 0 { crate::proc::nudge(pid); } }
+    crate::arch::pic::eoi(l);
+    true
+}
+
+/// Counts an interrupt on a line the kernel serves itself for a driver (the PS/2 keyboard and mouse).
+pub fn count(l: u8) { if l < 16 { LINE_HITS[l as usize].fetch_add(1, Relaxed); } }
+
+/// Interrupts delivered for `a` so far.
+pub fn hits(a: &Armed) -> u64 {
+    match a.mode {
+        Mode::Msi(v) | Mode::MsiX(v) => VEC_HITS[(v - BASE) as usize].load(Relaxed),
+        Mode::Intx(l) => LINE_HITS[l as usize].load(Relaxed),
+        Mode::None => 0,
+    }
+}
+
+macro_rules! vectors {
+    ($($i:literal => $name:ident),*) => {
+        $(extern "x86-interrupt" fn $name(_f: x86_64::structures::idt::InterruptStackFrame) { vector($i); })*
+        /// Installs the message-vector handlers.
+        pub fn install(idt: &mut x86_64::structures::idt::InterruptDescriptorTable) {
+            $(idt[BASE + $i].set_handler_fn($name);)*
+        }
+    };
+}
+vectors!(0 => v0, 1 => v1, 2 => v2, 3 => v3, 4 => v4, 5 => v5, 6 => v6, 7 => v7,
+         8 => v8, 9 => v9, 10 => v10, 11 => v11, 12 => v12, 13 => v13, 14 => v14, 15 => v15);

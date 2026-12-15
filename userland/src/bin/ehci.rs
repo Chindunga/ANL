@@ -42,6 +42,8 @@ const T: u32 = 1;
 const TYP_QH: u32 = 2;
 const ACTIVE: u32 = 1 << 7;
 const HALTED: u32 = 1 << 6;
+/// Interrupt on complete (qTD token): set on interrupt-transfer qTDs, so a report wakes the driver.
+const IOC: u32 = 1 << 15;
 const PID_OUT: u32 = 0;
 const PID_IN: u32 = 1;
 const PID_SETUP: u32 = 2;
@@ -63,6 +65,9 @@ fn wr(a: u64, v: u32) { wr32(a, v) }
 fn rd(a: u64) -> u32 { rd32(a) }
 
 impl Ehci {
+    /// Acknowledges the interrupt causes it enables (USBINT, USBERRINT; write 1 to clear) before a pass.
+    fn ack(&self) { wr(self.op + USBSTS, rd(self.op + USBSTS) & 0x3); }
+
     fn init(base: u64, mut dma: Dma) -> Result<Ehci, Dma> {
         let caplen = (rd(base) & 0xFF) as u64;
         let hcs = rd(base + 4);
@@ -104,6 +109,8 @@ impl Ehci {
         // Run with async + periodic schedules, interrupt threshold 1 microframe.
         wr(op + USBCMD, 1 << 16 | 1 << 5 | 1 << 4 | 1);
         for _ in 0..50 { if rd(op + USBSTS) & (1 << 12) == 0 { break; } delay_ms(1); }
+        // Interrupts for completed interrupt transfers (IOC) and errors; the kernel turns them into wake-ups.
+        wr(op + USBINTR, 0x3);
         wr(op + CONFIGFLAG, 1); // route every port to this controller
         delay_ms(10);
         if e.ppc {
@@ -237,6 +244,7 @@ impl Hc for Ehci {
         wr(q + 4, Self::qh_chars(d, d.int_ep, d.int_mps.max(8), false));
         wr(q + 8, 1 << 30 | 0x01); // mult 1, S-mask microframe 0
         Self::qtd(page + 128, T, PID_IN, 0, d.int_mps as u32, self.dma.pa(page + 256));
+        wr(page + 128 + 8, rd(page + 128 + 8) | IOC);
         wr(q + 16, self.pa(page + 128));
         wr(q + 20, T);
         wr(q, rd(self.int_anchor));
@@ -255,6 +263,7 @@ impl Hc for Ehci {
         let mut r = [0u8; 8];
         if ok { unsafe { core::ptr::copy_nonoverlapping((page + 256) as *const u8, r.as_mut_ptr(), (got as usize).min(8)) }; }
         Self::qtd(td, T, PID_IN, 0, d.int_mps as u32, self.dma.pa(page + 256));
+        wr(td + 8, rd(td + 8) | IOC);
         if tok & HALTED != 0 { wr(page + 24, 0); }
         wr(page + 16, self.pa(td));
         if ok && got > 0 { Some(r) } else { None }
@@ -272,7 +281,8 @@ fn bring_up(base: u64, dma: Dma) -> Result<Bus<Ehci>, Dma> {
 
 fn main() -> i32 {
     heap_init();
-    if drv::dev().is_none() { return 1; }
+    let Some(dev) = drv::dev() else { return 1 };
+    let mut rest = drv::Rest::new(&dev, 5, 100);
     let Some(base) = drv::map_bar(0) else { return 2 };
     let Some(mut dma) = Dma::new(DMA_PAGES) else { return 3 };
     let Some(mut boxes) = Boxes::register(&mut dma, sysabi::usb::KIND_EHCI) else { return 4 };
@@ -302,13 +312,16 @@ fn main() -> i32 {
             boxes.describe(&b.describe(), b.devices.len());
             boxes.set_sticks(&b.sticks());
             boxes.ready(seen);
+            rest.reset();
         }
+        b.hc.ack();
         let mut work = false;
         for (role, r) in b.poll() { boxes.report(role, &r); work = true; }
+        let device = work;
         work |= boxes.serve_blk(&mut |id, op| match op { Some((lba, n, bp, write)) => b.rw(id, lba, n, bp, write), None => b.sync(id) });
         loops = loops.wrapping_add(1);
         if loops % 256 == 0 { boxes.heartbeat(); }
-        // Input is polled: a short sleep keeps a report's delay to about one timer tick.
-        if !work { sleep(5); }
+        // Until the interrupt is seen to work, input is polled every tick; then the interrupt wakes the driver.
+        rest.pass(device, work);
     }
 }

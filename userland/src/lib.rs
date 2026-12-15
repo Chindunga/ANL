@@ -535,16 +535,53 @@ pub mod drv {
     #[derive(Clone, Copy, Default)]
     pub struct Bar { pub base: u64, pub len: u64, pub mem: bool }
     #[derive(Clone, Copy, Default)]
-    pub struct Dev { pub vendor: u16, pub device: u16, pub bus: u8, pub dev: u8, pub func: u8, pub irq: u8, pub bars: [Bar; 6] }
+    pub struct Dev { pub vendor: u16, pub device: u16, pub bus: u8, pub dev: u8, pub func: u8, pub irq: u8, pub bars: [Bar; 6],
+        /// How the kernel wired the device's interrupt (`IRQ_*`): an interrupt wakes the driver from `sleep`.
+        pub irq_mode: u8 }
+    pub const IRQ_NONE: u8 = 0;
+    pub const IRQ_MSI: u8 = 1;
+    pub const IRQ_MSIX: u8 = 2;
+    pub const IRQ_INTX: u8 = 3;
+    impl Dev {
+        /// Whether device interrupts wake this driver (it can then sleep long when idle).
+        pub fn interrupts(&self) -> bool { self.irq_mode != IRQ_NONE }
+    }
+
+    /// How long an idle driver sleeps. A driver whose device interrupt is wired keeps short sleeps until it
+    /// has seen the interrupt work: a sleep that ended before its last tick (a wake-up) followed by work from
+    /// the device. From then on it sleeps `long`, and the interrupt (or a request from the kernel) wakes it.
+    /// If the interrupt never arrives, the driver keeps polling every `short` ms as before.
+    pub struct Rest { irq: bool, proven: bool, early: bool, short: u64, long: u64 }
+    impl Rest {
+        pub fn new(dev: &Dev, short: u64, long: u64) -> Rest { Rest { irq: dev.interrupts(), proven: false, early: false, short, long } }
+        /// Whether the interrupt has been seen to work.
+        pub fn proven(&self) -> bool { self.proven }
+        /// The controller was set up again (after wake from sleep): prove the interrupt again.
+        pub fn reset(&mut self) { self.proven = false; self.early = false; }
+        /// One pass of the main loop is over. `device`: the device itself had news this pass (input, frames,
+        /// port changes), not the kernel. `busy`: there may be more work at once, so do not sleep.
+        pub fn pass(&mut self, device: bool, busy: bool) {
+            if device && self.early && self.irq { self.proven = true; }
+            self.early = false;
+            if busy { return; }
+            let want = if self.proven { self.long } else { self.short };
+            let t0 = super::uptime_ms();
+            super::sleep(want);
+            // `sleep` ends at a tick boundary `ceil(want / 10)` ticks on; anything sooner was a wake-up.
+            self.early = super::uptime_ms().saturating_sub(t0) < want.div_ceil(10) * 10;
+        }
+    }
 
     fn u64_at(b: &[u8], o: usize) -> u64 { let mut a = [0u8; 8]; a.copy_from_slice(&b[o..o + 8]); u64::from_le_bytes(a) }
 
     /// The device this driver was started for.
     pub fn dev() -> Option<Dev> {
-        let mut b = [0u8; 8 + 6 * 16];
+        let mut b = [0u8; 8 + 6 * 16 + 8];
         let n = syscall4(SYS_DEV, b.as_mut_ptr() as u64, b.len() as u64, 0, 0);
-        if n != b.len() as u64 { return None; }
-        let mut d = Dev { vendor: u16::from_le_bytes([b[0], b[1]]), device: u16::from_le_bytes([b[2], b[3]]), bus: b[4], dev: b[5], func: b[6], irq: b[7], bars: [Bar::default(); 6] };
+        // A kernel without the interrupt bytes answers 104.
+        if n != b.len() as u64 && n != (8 + 6 * 16) as u64 { return None; }
+        let irq_mode = if n == b.len() as u64 { b[8 + 6 * 16] } else { IRQ_NONE };
+        let mut d = Dev { vendor: u16::from_le_bytes([b[0], b[1]]), device: u16::from_le_bytes([b[2], b[3]]), bus: b[4], dev: b[5], func: b[6], irq: b[7], bars: [Bar::default(); 6], irq_mode };
         for i in 0..6 {
             let (base, l) = (u64_at(&b, 8 + i * 16), u64_at(&b, 16 + i * 16));
             d.bars[i] = Bar { base, len: l & !(1 << 63), mem: l >> 63 == 0 && l != 0 };

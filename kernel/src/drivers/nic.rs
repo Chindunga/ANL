@@ -44,7 +44,11 @@ impl UserNic {
             w32(b, O_TX_PROD, prod.wrapping_add(1));
             true
         }).unwrap_or(false);
-        if sent { self.tx_packets += 1; }
+        if sent {
+            self.tx_packets += 1;
+            // The driver may be asleep (it sleeps long once its interrupt works): wake it for the frame.
+            if let Some(pid) = crate::udrv::nic_pid() { crate::proc::nudge(pid); }
+        }
     }
 
     pub fn recv(&mut self) -> Option<Vec<u8>> {

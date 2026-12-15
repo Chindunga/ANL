@@ -57,6 +57,8 @@ pub struct Grant {
     /// The PS/2 driver: no PCI function behind it (bdf `PS2_BDF`), ports 0x60 and 0x64 only, and its
     /// `usb_box` carries raw controller bytes.
     pub ps2: bool,
+    /// The device interrupt the kernel set up for the driver (see `uirq`).
+    pub irqs: crate::uirq::Armed,
     probe_base: Option<u64>,
 }
 /// The made-up address of the i8042 (no PCI function has device 0xFF or function 0xFF).
@@ -85,6 +87,8 @@ pub fn cfg(pid: u32, off: u64, val: u64) -> u64 {
     if g.probe_base.is_some() || g.ps2 { return u64::MAX; }
     if off >= 256 || off % 4 != 0 { return u64::MAX; }
     if val == u64::MAX { return pci::read32(g.bus, g.dev, g.func, off as u8) as u64; }
+    // The kernel owns the interrupt: a driver could otherwise aim its device's messages anywhere.
+    if g.irqs.protected(off) { return u64::MAX; }
     // Moving a BAR or the expansion ROM could point the device at RAM.
     if (0x10..0x28).contains(&off) || off == 0x30 { return u64::MAX; }
     pci::write32(g.bus, g.dev, g.func, off as u8, val as u32);
@@ -144,6 +148,11 @@ pub fn nic_with<R>(f: impl FnOnce(u64) -> R) -> Option<R> {
 }
 
 /// The boot-scoped MAC address and whether a registered driver reports ready.
+/// The network driver's pid, to wake it when the kernel queues a frame.
+pub fn nic_pid() -> Option<u32> {
+    without_interrupts(|| GRANTS.lock().iter().find(|g| g.nic && g.mailbox.is_some()).map(|g| g.pid))
+}
+
 pub fn nic_ready() -> Option<[u8; 6]> {
     use proc::sysabi::nic::*;
     let mac = (*NIC_MAC.lock())?;
@@ -279,6 +288,16 @@ pub fn usb_with<R>(bdf: (u8, u8, u8), f: impl FnOnce(u64, u64, u32) -> R) -> Opt
     })
 }
 
+/// After wake from sleep: programs every running driver's device interrupt again (configuration space and
+/// the PIC lost it).
+pub fn rearm_irqs() {
+    let list: Vec<(u32, pci::Dev)> = LIST.lock().iter().filter(|d| d.pid != 0).map(|d| (d.pid, d.dev.clone())).collect();
+    for (pid, dev) in list {
+        let g = without_interrupts(|| GRANTS.lock().iter().find(|g| g.pid == pid && !g.ps2).map(|g| (g.bars, g.irqs)));
+        if let Some((bars, a)) = g { crate::uirq::rearm(pid, &dev, &bars, &a); }
+    }
+}
+
 /// Runs `f` on the PS/2 driver's input mailbox and its pid.
 pub fn ps2_with<R>(f: impl FnOnce(u64, u32) -> R) -> Option<R> {
     without_interrupts(|| {
@@ -320,6 +339,7 @@ pub fn ended(pid: u32) {
     });
     if let Some(g) = g.as_ref().filter(|g| g.ps2) { let _ = PS2_PID.compare_exchange(g.pid, 0, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed); }
     if let Some(g) = g.filter(|g| g.probe_base.is_none() && !g.ps2) {
+        crate::uirq::disarm(pid, (g.bus, g.dev, g.func), &g.irqs);
         let c = pci::read32(g.bus, g.dev, g.func, 0x04);
         pci::write32(g.bus, g.dev, g.func, 0x04, (c & 0xFFFF) & !0x4);
         // And with an IOMMU, the device can no longer reach any memory at all, even if it ignored that.
@@ -331,8 +351,8 @@ pub fn ended(pid: u32) {
 /// Serves the setup requests (`dev`, `map`, `dma`, `screen` op 0).
 pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(String)) {
     for r in proc::take_driver() {
-        let info = without_interrupts(|| GRANTS.lock().iter().find(|g| g.pid == r.pid).map(|g| (g.bus, g.dev, g.func, g.vendor, g.device, g.irq, g.bars, g.display, g.probe_base, g.ps2)));
-        let Some((bus, dev, func, vendor, device, irq, bars, display, probe_base, platform)) = info else { proc::answer(r.pid, |_| (u64::MAX, None)); continue };
+        let info = without_interrupts(|| GRANTS.lock().iter().find(|g| g.pid == r.pid).map(|g| (g.bus, g.dev, g.func, g.vendor, g.device, g.irq, g.bars, g.display, g.probe_base, g.ps2, g.irqs)));
+        let Some((bus, dev, func, vendor, device, irq, bars, display, probe_base, platform, irqs)) = info else { proc::answer(r.pid, |_| (u64::MAX, None)); continue };
         if r.op == proc::SYS_VCS_PROBE {
             // Only the signed live probe may ask, only for the root IGD, and
             // no user buffer, register, GPU address or batch enters this path.
@@ -372,6 +392,9 @@ pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(S
                 b.extend_from_slice(&device.to_le_bytes());
                 b.extend_from_slice(&[bus, dev, func, irq]);
                 for (base, len, mem) in bars { b.extend_from_slice(&base.to_le_bytes()); b.extend_from_slice(&(len | if mem { 0 } else { 1 << 63 }).to_le_bytes()); }
+                // ABI 1.x addition: how the device interrupts (0 polled, 1 MSI, 2 MSI-X, 3 INTx) and the vector or line.
+                let (mode, which) = irqs.mode.code();
+                b.extend_from_slice(&[mode, which, 0, 0, 0, 0, 0, 0]);
                 let (ptr, cap) = (r.a, r.b as usize);
                 b.truncate(cap);
                 let n = b.len() as u64;
@@ -384,7 +407,9 @@ pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(S
                 let (base, len) = (bars[i].0, bars[i].1);
                 let va = DEV_BASE + i as u64 * 0x1000_0000;
                 paging::map_mmio(base, len);
-                proc::answer(r.pid, |sp| { sp.map_device(va, base & !0xFFF, (len + (base & 0xFFF) + 0xFFF) & !0xFFF); (va + (base & 0xFFF), None) });
+                // The MSI-X table and pending bits stay out of the driver's mapping (`uirq::map_runs`).
+                let runs = crate::uirq::map_runs(&irqs, i, len + (base & 0xFFF));
+                proc::answer(r.pid, |sp| { for &(o, n) in &runs { sp.map_device(va + o, (base & !0xFFF) + o, n); } (va + (base & 0xFFF), None) });
             }
             proc::SYS_DMA => {
                 let pages = r.a as usize;
@@ -475,7 +500,7 @@ impl Drivers {
             Err(e) => { log(format!("[warn] native GPU live probe: {}", e)); return; }
         };
         let grant = Grant { pid, bus: dev.bus, dev: dev.dev, func: dev.func, vendor: dev.vendor, device: dev.device,
-            irq: dev.irq, bars: [(0, 0, false); 6], display: false, nic: false, mailbox: None, blk: false, snd: false, usb: false, usb_box: None, ps2: false, probe_base: Some(base) };
+            irq: dev.irq, bars: [(0, 0, false); 6], display: false, nic: false, mailbox: None, blk: false, snd: false, usb: false, usb_box: None, ps2: false, irqs: crate::uirq::Armed::NONE, probe_base: Some(base) };
         without_interrupts(|| GRANTS.lock().push(grant));
         self.media = Some(String::from("UEFI boot volume"));
         let entry = Entry { name: NATIVE_PROBE_NAME.into(), file: NATIVE_PROBE_NAME.into(),
@@ -496,7 +521,7 @@ impl Drivers {
             bars[0] = (0x60, 1, false);
             bars[1] = (0x64, 1, false);
             let g = Grant { pid, bus: PS2_BDF.0, dev: PS2_BDF.1, func: PS2_BDF.2, vendor: 0, device: 0, irq: 1, bars, display: false, nic: false, mailbox: None,
-                blk: false, snd: false, usb: false, usb_box: None, ps2: true, probe_base: None };
+                blk: false, snd: false, usb: false, usb_box: None, ps2: true, irqs: crate::uirq::Armed { mode: crate::uirq::Mode::Intx(1), ..crate::uirq::Armed::NONE }, probe_base: None };
             without_interrupts(|| GRANTS.lock().push(g));
             PS2_PID.store(pid, core::sync::atomic::Ordering::Relaxed);
             proc::release(pid);
@@ -514,9 +539,12 @@ impl Drivers {
         }
         d.dev.enable();
         let bars = d.dev.bars();
+        let irqs = crate::uirq::arm(pid, &d.dev, &bars);
+        crate::serial::write_line(&format!("[ ok ] drivers: {} ({}) interrupt: {}", d.dev.slot(), d.entry.name,
+            match irqs.mode { crate::uirq::Mode::None => String::from("none available, the driver polls"), m => format!("{}, wakes pid {}", m.label(), pid) }));
         let g = Grant { pid, bus: d.dev.bus, dev: d.dev.dev, func: d.dev.func, vendor: d.dev.vendor, device: d.dev.device, irq: d.dev.irq, bars, display: d.dev.class == 3, nic: d.dev.class == 2, mailbox: None,
             blk: (d.dev.class == 1 && matches!(d.dev.subclass, 6 | 8)) || (d.dev.class, d.dev.subclass) == (0x0C, 3),
-            snd: (d.dev.class, d.dev.subclass) == (4, 3), usb: (d.dev.class, d.dev.subclass) == (0x0C, 3), usb_box: None, ps2: false, probe_base: None };
+            snd: (d.dev.class, d.dev.subclass) == (4, 3), usb: (d.dev.class, d.dev.subclass) == (0x0C, 3), usb_box: None, ps2: false, irqs, probe_base: None };
         without_interrupts(|| GRANTS.lock().push(g));
         proc::release(pid);
         d.pid = pid;
@@ -711,6 +739,12 @@ impl Drivers {
             let from = if d.entry.probe { "UEFI boot volume:/aurora/drivers" } else if d.entry.builtin { "kernel image" } else { SYSTEM_DIR };
             v.push(format!("  {:<13} {:<9} {:>3}  {:<9} {:>8}  {}/{}", d.entry.name, d.slot, d.pid, st, d.restarts, from, d.entry.file));
             v.push(format!("\u{2}                {}, ring 3, {} bytes, signed", d.entry.desc, d.image.len()));
+            if active {
+                let irq = without_interrupts(|| GRANTS.lock().iter().find(|g| g.pid == d.pid).map(|g| g.irqs));
+                if let Some(a) = irq.filter(|a| a.mode != crate::uirq::Mode::None) {
+                    v.push(format!("\u{2}                interrupt: {}, {} delivered", a.mode.label(), crate::uirq::hits(&a)));
+                }
+            }
         }
         if list.is_empty() { v.push(String::from("\u{2}  no user-mode drivers running")); }
         for file in &self.installed { v.push(format!("\u{2}  staged: {}", file)); }

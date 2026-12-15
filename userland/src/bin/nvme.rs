@@ -282,6 +282,8 @@ fn main() -> i32 {
         }
         loops = loops.wrapping_add(1);
         if loops % 4096 == 0 { wr32(m(O_HEARTBEAT), rd32(m(O_HEARTBEAT)).wrapping_add(1)); }
-        if work { idle = 0; } else if idle < 4000 { idle += 1; yield_now(); } else { sleep(5); }
+        // The kernel wakes the driver when it posts a request or moves the epoch (a wake-up that comes while the
+        // driver is awake makes its next sleep return at once), so an idle driver can sleep long.
+        if work { idle = 0; } else if idle < 200 { idle += 1; yield_now(); } else { sleep(500); }
     }
 }

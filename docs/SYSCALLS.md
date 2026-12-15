@@ -38,7 +38,7 @@ a negative errno (two's complement) on failure: see `is_error`.
 | `0x7d` | `setprio` | `pid, class` | process | any process | `signal` | 0 low, 1 normal, 2 high (admin only), 3 real-time (admin only, 95% of each CPU at most); returns the previous class |
 | `0x7e` | `affinity` | `pid, cpu` | process | any process | `signal` | pin a process to one CPU, or 255 for any; CPU 0 is admin only |
 | `0x7f` | `rlimit_cpu` | `seconds` | process | any process | always allowed | stop the caller after that much more CPU time; a limit can only be lowered |
-| `0x80` | `dev` | `buf, cap` | driver | a ring-3 driver | `driver` | granted device ids and BARs |
+| `0x80` | `dev` | `buf, cap` | driver | a ring-3 driver | `driver` | granted device ids, BARs and how its interrupt is wired |
 | `0x81` | `cfg` | `offset, value` | driver | a ring-3 driver | `driver` | PCI config register |
 | `0x82` | `map` | `bar` | driver | a ring-3 driver | `driver` | map a memory BAR |
 | `0x83` | `dma` | `pages` | driver | a ring-3 driver | `driver` | contiguous DMA memory |

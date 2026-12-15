@@ -34,6 +34,7 @@ mod ublk;
 mod usnd;
 mod uusb;
 mod ups2;
+mod uirq;
 mod intel_media;
 mod telemetry;
 mod hotplug;

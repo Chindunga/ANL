@@ -18,6 +18,19 @@ pub fn init(hz: u32) {
     }
 }
 
+/// Masks or unmasks one line (call with interrupts off; the PIC lock also orders it against `eoi`).
+pub fn set_mask(irq: u8, masked: bool) {
+    if irq >= 16 { return; }
+    let _p = PICS.lock();
+    let port = if irq < 8 { 0x21 } else { 0xA1 };
+    let bit = 1u8 << (irq % 8);
+    unsafe {
+        let mut p = Port::<u8>::new(port);
+        let m = p.read();
+        p.write(if masked { m | bit } else { m & !bit });
+    }
+}
+
 pub fn eoi(irq: u8) {
     unsafe { PICS.lock().notify_end_of_interrupt(OFFSET + irq) };
 }

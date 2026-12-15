@@ -104,7 +104,7 @@ Everything below runs in QEMU only; the full list is in [CHANGELOG.md](CHANGELOG
   built into the kernel image, confined by the IOMMU; a hot-plugged NVMe drive gets its own driver process). Disks, USB
   sticks, keyboard and mouse reports and the sound ring are reached through checked mailboxes, and a driver crash is a
   restart, not a kernel failure: the disk request that finds its driver gone brings it back and is sent again.
-  [USERSPACE-MIGRATION.md](docs/USERSPACE-MIGRATION.md) has what comes next (interrupt forwarding, then the larger services).
+  [USERSPACE-MIGRATION.md](docs/USERSPACE-MIGRATION.md) has what comes next (the network stack, then the other larger services).
 - **Storage:** block cache with read-ahead, asynchronous requests and an IO scheduler, access lists, extended attributes and
   quotas, file locks and change watches, encrypted data disks with key rotation and secure erase, checks for every format,
   TRIM, SMART, NVMe hot plug, and encrypted incremental backups (`backup`).
@@ -607,8 +607,9 @@ The store includes `virtio-gpu` and QEMU's emulated ATI Radeon `radeon-rv100`.
 
 Limits: the display, e1000 network, AHCI and NVMe storage, HD Audio, USB and
 PS/2 drivers are in user mode (see
-[docs/USERSPACE-MIGRATION.md](docs/USERSPACE-MIGRATION.md)); all but PS/2 are
-polled, without interrupts; 2D only, no 3D/virgl, no hardware cursor; without a VT-d IOMMU the
+[docs/USERSPACE-MIGRATION.md](docs/USERSPACE-MIGRATION.md)); device interrupts
+(MSI, MSI-X or INTx, programmed by the kernel) wake them, but AHCI and NVMe
+still spin while a request is in flight; 2D only, no 3D/virgl, no hardware cursor; without a VT-d IOMMU the
 device itself is not confined.
 Details and the test: [docs/DRIVERS.md](docs/DRIVERS.md).
 

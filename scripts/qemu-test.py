@@ -430,6 +430,15 @@ def boot3():
     wait_for(r"usb: first keyboard report received through uhci")   # may come from the PIN typed at sign-in
     wait_for(r"usb: first mouse report received through ehci")
     time.sleep(0.5); q.shot("15-legacy-usb")
+    # The legacy controllers' interrupts (INTx lines on the PIC) wake their ring-3 drivers.
+    n = q.mark(); q.run("drivers", r"uhci\s+\S+\s+\d+\s+running")
+    time.sleep(1)
+    out = log()[n:]
+    for name in ("ehci", "uhci"):
+        m = re.search(name + r"\s+\S+\s+\d+\s+running[^\n]*\n[^\n]*\n[^\n]*interrupt: INTx IRQ \d+, (\d+) delivered", out)
+        if not m: failures.append(f"drivers shows no interrupt for {name}")
+        elif int(m.group(1)) == 0: failures.append(f"no interrupt reached the {name} driver")
+        else: print(f"  {name}: {m.group(1)} interrupts delivered")
     # Shut Down from the sign-in screen (no admin needed there): QEMU must exit.
     n = q.mark(); q.run("away"); wait_for(r"lock: screen locked \(away\)", n)
     n = q.mark()
