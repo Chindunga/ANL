@@ -146,6 +146,14 @@ between. Boosts are recomputed at each lock, unlock and timer pass, so a waiter 
 stops counting. If the owner ends holding the lock, its waiters return 1 and take it on the next try. `getid`
 `ID_CLASS` (14) reports the class in effect; the userland library has `PiMutex`; `pitest` is the test.
 
+Per-user CPU shares (ABI 1.13): within a class, the scheduler orders tasks by weighted run time, and a user
+program's run time now grows with the number of busy programs of its account and shrinks with the account's
+weight. Each account's busy programs therefore share one weight: three busy programs of one account and one of
+another get about a quarter and a half of the CPU each. `cpu_shares(uid, shares)` (0xb1) reads an account's weight
+(shares 0) or, as the admin, sets it (16 to 16384, default 1024; up to 16 accounts with their own weight). The
+kernel's servers are left out. `sharetest` measures both on CPU 1 (QEMU: 25 and 74 ticks of 1.5 s with equal
+weights; 43 and 18 with the single program's account at 128).
+
 `mem_stat` selectors 17 to 19 count scheduler passes, timer scans and reschedule interrupts. In QEMU, ten spawns of `hello` and a half-second sleep took 702 scheduler passes, 167 timer scans and 176 reschedule interrupts.
 
 Still a scan: picking the next task walks the task table (up to 64 entries) on every pass; there are no per-CPU run queues.

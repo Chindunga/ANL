@@ -1761,6 +1761,7 @@ def process_smoke():
                     r"rttest: nice share ok", r"rttest: 10 spawns in \d+ ms; \d+ scheduler passes, \d+ timer scans, \d+ reschedule interrupts",
                     r"rttest: timer scan only when due ok"]:
             require(pat, n)
+        n = q.mark(); q.run("run sharetest", r"sharetest: done"); require(r"sharetest: own weight 1024", n); require(r"sharetest: setting a weight needs the admin", n)
         # ABI 1.5: spawn of signed program and package files by path.
         q.run("dup /bin/hello /home/alice/hello"); q.run("dup /bin/hello /home/alice/renamed")
         n = q.mark(); q.run("run execer"); require(r"execer: done", n)
@@ -1776,6 +1777,12 @@ def process_smoke():
         for pat in [r"rttest: running as the admin", r"rttest: admin lowered nice to -5", r"rttest: normal ran \d+ ticks, real-time ran \d+ ticks",
                     r"rttest: real-time first ok", r"rttest: real-time limit left the normal task CPU time"]:
             require(pat, n)
+        n = q.mark(); q.run("run sharetest", r"sharetest: done", timeout=15)
+        for pat in [r"sharetest: weight 8 refused", r"sharetest: equal weights: admin spinners ran \d+ ticks each, the user's one \d+",
+                    r"sharetest: fair share ok", r"sharetest: user weight 128", r"sharetest: low weight ok", r"sharetest: weight restored"]:
+            require(pat, n)
+        if re.search(r"sharetest: [^\n]*BAD", log()):
+            raise RuntimeError("CPU share test reported a failure")
         if re.search(r"rttest: [^\n]*BAD", log()):
             raise RuntimeError("scheduling test reported a failure")
         time.sleep(0.5); q.shot("process-model")

@@ -84,6 +84,7 @@ a negative errno (two's complement) on failure: see `is_error`.
 | `0xae` | `sigmask` | `how, mask` | process | any process | `signal` | block, unblock or set the process's blocked signals and return the old set; blocked signals stay pending, default action included; KILL and STOP cannot be blocked (ABI 1.13) |
 | `0xaf` | `args` | `buf, len` | process | any process | always allowed | copy the caller's argument and environment block (NUL-separated arguments, an empty entry, then NAME=value entries) into buf; returns its whole length (ABI 1.13) |
 | `0xb0` | `exec` | `name, len, flags, _, args, args_len` | process | any process | `proc` | replace the calling program with a signed system program, or with SPAWN_PATH a signed program or package file read with the caller's rights; keeps pid, parent, group, session, handles, filter and path limits; SPAWN_ARGS as for spawn; only from a single-threaded process (ABI 1.13) |
+| `0xb1` | `cpu_shares` | `uid, shares` | process | any process | `signal` | read (shares 0) or, as the admin, set an account's CPU weight (16..=16384, default 1024), which its busy programs share; returns the previous weight (ABI 1.13) |
 
 `mmap` with `MAP_FILE` and `spawn` with `SPAWN_PATH` also need the `files` group.
 
@@ -113,6 +114,7 @@ The doc comments on the call numbers in `abi/syscall.rs`. Calls not listed here 
 - **`sigmask`** (`SYS_SIGMASK`): `sigmask(how, mask)` (ABI 1.13): changes the process's blocked signals (`SIG_BLOCK` adds `mask`, `SIG_UNBLOCK` removes it, `SIG_SETMASK` replaces the set) and returns the old set. A blocked signal stays pending, its default action included, until it is unblocked. KILL and STOP cannot be blocked (they are dropped from the set). Errors: `Inval` (unknown `how` or signal).
 - **`args`** (`SYS_ARGS`): `args(buf, len)` (ABI 1.13): copies the caller's argument block (see `SPAWN_ARGS`) into `buf`, as much as fits, and returns its whole length (0: none). Errors: `Fault`.
 - **`exec`** (`SYS_EXEC`): `exec(name, len, flags, _, args, args_len)` (ABI 1.13): replaces the calling program with a signed system program (`name`) or, with `SPAWN_PATH`, a signed program or package file read with the caller's rights, with `SPAWN_ARGS` the argument block as for `spawn`. The process keeps its pid, parent, group, session, user, handles, messages, blocked signals, filter and path limits (they only narrow); handled signals return to their default. Does not return on success. Errors as `spawn`, and `Again` while the process has other threads.
+- **`cpu_shares`** (`SYS_CPU_SHARES`): `cpu_shares(uid, shares)` (ABI 1.13): per-user fair share. The busy programs of one account share its weight (default `SHARES_DEFAULT`), so an account with many of them gets no more CPU than one with a single one, within a class. `shares` 0 reads the weight; setting one (`SHARES_MIN..=SHARES_MAX`) needs the admin. Returns the previous weight. Errors: `Perm`, `Inval`, `NoSpc` (16 accounts with their own weight already).
 
 ## Error codes
 

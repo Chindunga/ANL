@@ -277,6 +277,8 @@ impl PiMutex {
 }
 /// The caller's scheduling class including what it inherits through `PiMutex` waiters.
 pub fn class() -> u64 { syscall(sysabi::SYS_GETID, sysabi::ID_CLASS, 0) }
+/// Reads (`shares` 0) or, as the admin, sets an account's CPU weight; returns the previous one (ABI 1.13).
+pub fn cpu_shares(uid: u32, shares: u64) -> Result<u64, Errno> { checked(syscall(sysabi::SYS_CPU_SHARES, uid as u64, shares)) }
 /// Sets the scheduling class (0 low, 1 normal, 2 high: admin only) of `pid` (0 = self); returns the old class.
 pub fn set_priority(pid: u32, class: u64) -> Result<u64, Errno> { checked(syscall(sysabi::SYS_SETPRIO, pid as u64, class)) }
 /// Sets a nice value (-20..=19); returns the old one. Lowering it needs the admin.

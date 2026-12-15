@@ -167,12 +167,15 @@ struct Sched {
     /// Earliest timeout of a sleeping or waiting task (the per-tick scan only runs once it has passed), and
     /// whether some task waits for a child.
     next_wake: u64, child_wait: bool,
+    /// Accounts with a CPU weight other than the default (`cpu_shares`): (uid, weight), uid `u32::MAX` unused.
+    shares: [(u32, u32); 16],
 }
 static SCHED: spin::Mutex<Sched> = spin::Mutex::new(Sched {
     tasks: [const { None }; MAX], cur: [0; MAXCPU], idle: [usize::MAX; MAXCPU],
     next_pid: 2, switches: 0, busy: [0; MAXCPU], quiet: [0; MAXCPU], load: [0; MAXCPU], load_ready: [false; MAXCPU],
     rt_credit: [100; MAXCPU], vclock: [0; MAXCPU], aged: [u64::MAX; MAXCPU],
     next_wake: 0, child_wait: false,
+    shares: [(u32::MAX, 0); 16],
 });
 pub static SCHED_PASSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static TIMER_SCANS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -444,10 +447,18 @@ fn tick(cpu: usize, rsp: u64) -> u64 {
     if cpu == 0 && TSC_REF.1.load(Ordering::Relaxed) == 0 { TSC_REF.0.store(TICKS.load(Ordering::Relaxed), Ordering::Relaxed); TSC_REF.1.store(rdtsc(), Ordering::Relaxed); }
     let Some(mut s) = SCHED.try_lock() else { return rsp };
     let c = s.cur[cpu];
+    // Fair share between accounts: a user program's weighted run time grows with the number of busy programs of
+    // its account and shrinks with the account's weight.
+    let share = s.tasks[c].as_ref().filter(|t| !t.service && !t.idle && t.pid != 0).map(|t| {
+        let busy = s.tasks.iter().flatten().filter(|o| o.uid == t.uid && o.state == State::Ready && !o.service && !o.idle && o.pid != 0).count().max(1) as u64;
+        let w = s.shares.iter().find(|e| e.0 == t.uid).map_or(sysabi::SHARES_DEFAULT, |e| e.1 as u64);
+        (busy, w)
+    });
     let (idle, rt) = match s.tasks[c].as_mut() {
         Some(t) => {
             t.ticks += 1;
-            t.vrun = t.vrun.saturating_add(vrun_step(t.nice));
+            let step = vrun_step(t.nice);
+            t.vrun = t.vrun.saturating_add(share.map_or(step, |(n, w)| step * n * sysabi::SHARES_DEFAULT / w));
             let rt = class(t) as u64 == sysabi::PRIO_REALTIME;
             if t.cpu_limit != 0 && t.ticks >= t.cpu_limit && t.state != State::Dead && !t.idle && t.pid != 0 {
                 t.state = State::Dead; t.code = sysabi::EXIT_CPU_LIMIT; t.died = TICKS.load(Ordering::Relaxed);
@@ -1615,6 +1626,25 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             if uid != 0 && value < t.nice as i64 { f.rax = Errno::Perm.ret(); return rsp; }
             f.rax = (t.nice as i64 + 20) as u64;
             t.nice = value as i8;
+            rsp
+        }
+        sysabi::SYS_CPU_SHARES => {
+            let (me, uid) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.uid) };
+            if me == 0 { f.rax = Errno::Perm.ret(); return rsp; }
+            let (who, value) = (f.rdi, f.rsi);
+            if who > u32::MAX as u64 - 1 { f.rax = Errno::Inval.ret(); return rsp; }
+            let who = who as u32;
+            let old = s.shares.iter().find(|e| e.0 == who).map_or(sysabi::SHARES_DEFAULT, |e| e.1 as u64);
+            if value == 0 { f.rax = old; return rsp; }
+            if uid != 0 { f.rax = Errno::Perm.ret(); return rsp; }
+            if !(sysabi::SHARES_MIN..=sysabi::SHARES_MAX).contains(&value) { f.rax = Errno::Inval.ret(); return rsp; }
+            if let Some(e) = s.shares.iter_mut().find(|e| e.0 == who) {
+                if value == sysabi::SHARES_DEFAULT { *e = (u32::MAX, 0); } else { e.1 = value as u32; }
+            } else if value != sysabi::SHARES_DEFAULT {
+                let Some(e) = s.shares.iter_mut().find(|e| e.0 == u32::MAX) else { f.rax = Errno::NoSpc.ret(); return rsp; };
+                *e = (who, value as u32);
+            }
+            f.rax = old;
             rsp
         }
         sysabi::SYS_RLIMIT_CPU => {

@@ -124,6 +124,7 @@
 - Arguments and environment (ABI 1.13): `spawn` with `SPAWN_ARGS` passes a block of NUL-separated arguments, an empty entry and `NAME=value` entries (4 KiB at most); the child reads it with the new `args` call (0xaf). `run <name> <words...>` passes the words, with HOME, USER and PWD. New test program `argv`; `process` covers both paths.
 - `exec` (0xb0, ABI 1.13) replaces the calling program with a signed program or file, keeping the pid, group, session, handles and limits; only from a single-threaded process. `argv exec` in `process` checks it.
 - Priority-inheritance locks (ABI 1.13): `futex` operations `FUTEX_LOCK_PI` and `FUTEX_UNLOCK_PI`, `getid` `ID_CLASS`, and `PiMutex` in the userland library. The owner runs at least at its waiters' class and hands the lock straight to the highest one. New test program `pitest`. The `process` suite gives `spawner` 15 s instead of 5, since `burn` alone takes 3.
+- Per-user CPU shares (ABI 1.13): the busy programs of one account share its CPU weight, so starting more programs does not take CPU from other accounts; `cpu_shares` (0xb1) reads a weight, and the admin sets it. New test program `sharetest`, run in `process` as a user and as the admin.
 - `msgsend` (test program) skips a pid that already ended when it looks for the process started before it, so a timed service starting in between no longer breaks the `prism` test.
 
 ## 0.11.0 "Prism" (tagged release, 2026-12-01)
