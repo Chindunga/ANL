@@ -1317,7 +1317,7 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
             let ok = match id {
                 sysabi::CALL_UNWATCH | sysabi::CALL_FREAD | sysabi::CALL_CLOSE => true,
                 sysabi::CALL_FLOCK | sysabi::CALL_WATCH => v.allows(&resolve(args.first().copied().unwrap_or(".")), apppkg::VEIL_READ),
-                sysabi::CALL_OPEN => v.allows_call(open_as(&args), &args[..args.len().min(1)], &resolve),
+                sysabi::CALL_OPEN | sysabi::CALL_LIST | sysabi::CALL_STAT => v.allows_call(checked_as(id, &args), &args[..args.len().min(1)], &resolve),
                 _ => v.allows_call(id, &args, &resolve),
             };
             if !ok {
@@ -1337,7 +1337,7 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         let verdict = match id {
             sysabi::CALL_UNWATCH | sysabi::CALL_FREAD | sysabi::CALL_CLOSE => apppkg::Verdict::Allow,
             sysabi::CALL_FLOCK | sysabi::CALL_WATCH => apppkg::check(&caller, aush::calls::READ, &args[..args.len().min(1)], &resolve),
-            sysabi::CALL_OPEN => apppkg::check(&caller, open_as(&args), &args[..args.len().min(1)], &resolve),
+            sysabi::CALL_OPEN | sysabi::CALL_LIST | sysabi::CALL_STAT => apppkg::check(&caller, checked_as(id, &args), &args[..args.len().min(1)], &resolve),
             _ => apppkg::check(&caller, id, &args, &resolve),
         };
         if verdict == apppkg::Verdict::Allow && !app.is_empty() {
@@ -1391,13 +1391,15 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
             if let Some(holder) = con.locks.write_blocked(&p, req.pid) { deny = Some(format!("{} is locked by process {}", p, holder)); }
         }
     }
-    let file_call = matches!(id, sysabi::CALL_FLOCK | sysabi::CALL_WATCH | sysabi::CALL_UNWATCH | sysabi::CALL_OPEN | sysabi::CALL_FREAD | sysabi::CALL_CLOSE);
+    let file_call = matches!(id, sysabi::CALL_FLOCK | sysabi::CALL_WATCH | sysabi::CALL_UNWATCH | sysabi::CALL_OPEN | sysabi::CALL_FREAD | sysabi::CALL_CLOSE | sysabi::CALL_LIST | sysabi::CALL_STAT);
     // Byte-stream files: the answer line, and for a read the raw bytes after it.
-    if deny.is_none() && matches!(id, sysabi::CALL_OPEN | sysabi::CALL_FREAD | sysabi::CALL_CLOSE) {
+    if deny.is_none() && matches!(id, sysabi::CALL_OPEN | sysabi::CALL_FREAD | sysabi::CALL_CLOSE | sysabi::CALL_LIST | sysabi::CALL_STAT) {
         let a = |i: usize| args.get(i).copied().unwrap_or("");
         let (line, bytes) = match id {
             sysabi::CALL_OPEN => (con.s.file_open(&mut con.files, req.pid, a(0), a(1)).unwrap_or_else(|e| e), Vec::new()),
             sysabi::CALL_FREAD => con.s.file_read(&mut con.files, req.pid, a(0), a(1), a(2)).unwrap_or_else(|e| (e, Vec::new())),
+            sysabi::CALL_LIST => con.s.file_list(a(0)).unwrap_or_else(|e| (e, Vec::new())),
+            sysabi::CALL_STAT => con.s.file_stat(a(0)).unwrap_or_else(|e| (e, Vec::new())),
             _ => {
                 // Another process's exclusive lock still refuses the store.
                 let path = con.files.open.iter().find(|o| o.pid == req.pid && a(0).parse() == Ok(o.id) && o.write.is_some()).map(|o| o.path.clone());
@@ -1438,6 +1440,12 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
 
 /// The call a byte-stream open is checked as: `read` for `r`, `put` for `w` and `a`.
 fn open_as(args: &[&str]) -> u8 { if args.get(1).copied() == Some("r") { aush::calls::READ } else { aush::calls::PUT } }
+
+/// The shell call a data request is checked as: `look` for a listing, `info` for a stat, and for an open what
+/// `open_as` says.
+fn checked_as(id: u8, args: &[&str]) -> u8 {
+    match id { sysabi::CALL_LIST => aush::calls::LOOK, sysabi::CALL_STAT => aush::calls::INFO, _ => open_as(args) }
+}
 
 /// File locks and watches for `serve`: the answer line, or None when the lock request waits.
 fn file_service(con: &mut Console, req: &proc::CallReq, id: u8, args: &[&str]) -> Option<String> {

@@ -1,4 +1,4 @@
-# System calls (ABI 1.11)
+# System calls (ABI 1.12)
 
 Generated from `abi/syscall.rs` by `tools/abidoc` (`cargo run -p aurora-abidoc > docs/SYSCALLS.md`); do not edit by hand.
 `cargo test -p aurora-abidoc` fails when this file is out of date.

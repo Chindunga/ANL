@@ -48,9 +48,10 @@ These are larger moves. Each needs the IPC paths to be fast enough first.
   (the root and encrypted volumes, whose keys must stay there), the block cache and the page cache.
 - **The shell call layer** (aush `Session`), first stage done: byte-stream file requests (ABI 1.11) let programs
   work on files without the kernel reading their format, and `pack`, `unpack` and `sum` moved into the Aura Shell
-  program in ring 3 (see [KERNEL.md](KERNEL.md#byte-stream-files-and-archives-out-of-the-kernel-abi-111)). Left
-  in the kernel: the calls that need accounts, keys, devices or the window manager, and the text formatting of
-  the rest.
+  program in ring 3 (see [KERNEL.md](KERNEL.md#byte-stream-files-and-archives-out-of-the-kernel-abi-111)).
+  Second stage done: `CALL_LIST` and `CALL_STAT` (ABI 1.12) answer with data, and `look`, `info`, `tree` and
+  `syscalls` are laid out in the shell program (see [KERNEL.md](KERNEL.md#listings-as-data-abi-112)). Left in the
+  kernel: the calls that need accounts, keys, devices or the window manager, and the text formatting of the rest.
 - **The desktop and window manager**, which draws into the shared screen buffer from the kernel task today.
 
 ## What stays in the kernel

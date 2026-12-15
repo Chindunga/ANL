@@ -967,6 +967,26 @@ chunks with `miniz_oxide` and `sha2`. The kernel is built without them (`aush` f
 crafted archive reaches only the shell process. Programs other than the shell get "runs in the Aura Shell
 program" for those three calls.
 
+### Listings as data (ABI 1.12)
+
+`look`, `info` and `tree` were laid out as text inside the kernel. ABI 1.12 adds two requests that answer with
+data instead, and the shell program does the layout:
+
+| Request | Arguments | Answer |
+|---|---|---|
+| `CALL_LIST` (0xF8) | path | `ok <n>`, a newline, then one record per entry: kind (`d`, `a`, `f`), sphere, owner, size, name, tab-separated |
+| `CALL_STAT` (0xF9) | path | `ok`, a newline, then `key<TAB>value` lines: kind, sphere, owner, uid, size, blocks, extents, inode, modified, tags, and `allowed<TAB>name<TAB>r\|rw` per extra grant |
+
+A listing is checked as `look` and a stat as `info`: access lists, mandatory labels (a folder above the caller's
+clearance answers `Acces` with the reason), path limits, and app permissions and prompts. The record format is
+`aush/src/view.rs`, which both the kernel and the shell program build, together with the layout code, so the two
+ends cannot drift apart; it has its own host tests. `tree` now walks in the shell program, one listing per folder,
+depth first, up to 200 rows and 32 levels; a folder it may not list is shown as a leaf. `syscalls` is printed from
+the ABI table the shell program carries. The kernel's `Session::call` answers these four calls from other
+programs with "is done by the Aura Shell program; programs use CALL_LIST and CALL_STAT". A listing answer is
+limited by the caller's reply buffer (the shell's holds 64 KiB, about a thousand entries); records cut off at the
+end are dropped whole.
+
 ## Inbound firewall and DNS cache
 
 Frames from the network card pass an inbound IPv4 filter before they reach the stack (`drivers/stack.rs`,

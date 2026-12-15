@@ -2052,6 +2052,9 @@ def acl_smoke():
         q.run("allow ~/Shared bob write", r"out: [^\n]*bob may now read and change")
         q.run("allow ~/Shared/plan.txt bob", r"out: [^\n]*bob may now read")
         q.run("info ~/Shared", r"out: [^\n]*allowed   bob \(read and change\)")
+        # look, info and tree are laid out by the shell program from CALL_LIST and CALL_STAT (ABI 1.12).
+        q.run("tree ~", r"out: \s+plan\.txt")
+        q.run("look /home/alice/Nope", r"out: [^\n]*look: no such file or folder")
         q.run("tag ~/Shared/plan.txt user.status draft", r"out: [^\n]*user.status set")
         q.run("tag ~/Shared/plan.txt user.status", r"out: draft")
         q.run("tag ~/Shared/plan.txt system.x 1", r"out: [^\n]*set by the admin")

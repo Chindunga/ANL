@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 11;
+pub const ABI_MINOR: u32 = 12;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -260,6 +260,16 @@ pub const CALL_FWRITE: u8 = 0xF6;
 /// with `drop` throws them away. Answers `ok`.
 /// Files a process left open are dropped, unwritten, when it ends.
 pub const CALL_CLOSE: u8 = 0xF7;
+/// `CALL_LIST` path (ABI 1.12): a folder's entries as data, so the program lays them out itself. Answers
+/// `ok <n>`, a newline, then one record per line: kind (`d` folder, `a` app, `f` file), sphere, owner name,
+/// size in bytes and name, separated by tabs (a tab or newline inside a name is sent as a space). The same
+/// checks as the `look` call apply. Errors: `NoEnt`, `Acces`, `Inval`.
+pub const CALL_LIST: u8 = 0xF8;
+/// `CALL_STAT` path (ABI 1.12): one node's facts. Answers `ok`, a newline, then `key<TAB>value` lines: kind
+/// (`folder`, `app`, `file`), sphere, owner, uid, size, blocks, extents, inode, modified, tags (a count) and
+/// one `allowed<TAB>name<TAB>r|rw` line for each account given extra access. The same checks as the `info`
+/// call apply. Unknown keys are to be ignored, so more can be added. Errors: `NoEnt`, `Acces`, `Inval`.
+pub const CALL_STAT: u8 = 0xF9;
 pub const FILE_OPEN_MAX: usize = 8;
 pub const FILE_BYTES_MAX: usize = 32 << 20;
 pub const FILE_CHUNK_MAX: usize = 48 * 1024;

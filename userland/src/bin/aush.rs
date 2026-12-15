@@ -15,6 +15,9 @@ extern crate alloc;
 #[path = "../../../aush/src/calls.rs"]
 #[allow(dead_code)]
 mod calls;
+#[path = "../../../aush/src/view.rs"]
+#[allow(dead_code)]
+mod view;
 
 use alloc::{format, string::String, vec, vec::Vec};
 use aurora_userland::*;
@@ -296,6 +299,50 @@ impl Shell {
         }
     }
 
+    /// A folder's entries from the file service (`CALL_LIST`).
+    fn list(&mut self, path: &str) -> Result<Vec<view::Entry>, String> {
+        self.file(sysabi::CALL_LIST, &[path.as_bytes()]).map(|(_, b)| view::decode_entries(&b))
+    }
+
+    /// `look [folder]`: laid out here from the listing data.
+    fn look(&mut self, a: &[&str]) {
+        let p = self.abs(a.first().copied().unwrap_or("."));
+        match self.list(&p) {
+            Ok(items) => for l in view::look(&items) { self.line(l); },
+            Err(e) => self.line(format!("{}look: {}", ERR, e)),
+        }
+    }
+
+    /// `info <path>`: laid out here from `CALL_STAT`.
+    fn info(&mut self, a: &[&str]) {
+        let Some(f) = a.first() else { self.line(format!("{}info: usage: info <path>", ERR)); return };
+        let p = self.abs(f);
+        match self.file(sysabi::CALL_STAT, &[p.as_bytes()]) {
+            Ok((_, b)) => { let shown = self.pretty(&p); for l in view::info(&shown, &view::decode_facts(&b)) { self.line(l); } }
+            Err(e) => self.line(format!("{}info: {}", ERR, e)),
+        }
+    }
+
+    /// `tree [folder]`: walks the folders here, one listing each, depth first, up to `view::TREE_ROWS` rows.
+    fn tree(&mut self, a: &[&str]) {
+        let p = self.abs(a.first().copied().unwrap_or("."));
+        let top = match self.list(&p) { Ok(t) => t, Err(e) => { self.line(format!("{}tree: {}", ERR, e)); return; } };
+        let mut rows: Vec<(usize, String, bool)> = Vec::new();
+        // A stack of (depth, folder path, entries still to show), so deep trees need no recursion.
+        let mut stack: Vec<(usize, String, alloc::vec::IntoIter<view::Entry>)> = vec![(0, p.clone(), top.into_iter())];
+        while let Some((d, dir, it)) = stack.last_mut() {
+            if rows.len() >= view::TREE_ROWS { break; }
+            let Some(e) = it.next() else { stack.pop(); continue };
+            let (d, isdir) = (*d, e.kind == 'd');
+            let child = if dir.as_str() == "/" { format!("/{}", e.name) } else { format!("{}/{}", dir, e.name) };
+            rows.push((d, e.name, isdir));
+            // A folder that cannot be listed shows as a leaf, as the kernel's walk did.
+            if isdir && d < 32 { if let Ok(sub) = self.list(&child) { stack.push((d + 1, child, sub.into_iter())); } }
+        }
+        let shown = self.pretty(&p);
+        for l in view::tree(&shown, &rows) { self.line(l); }
+    }
+
     fn help(&mut self, a: &[&str]) {
         if let Some(w) = a.first() {
             match resolve(w).and_then(def) {
@@ -369,19 +416,20 @@ impl Shell {
             calls::SUM => self.sum(&args),
             calls::PACK => self.pack(&args),
             calls::UNPACK => self.unpack(&args),
+            calls::LOOK => self.look(&args),
+            calls::INFO => self.info(&args),
+            calls::TREE => self.tree(&args),
+            calls::SYSCALLS => match view::syscalls(args.first().copied()) {
+                Some(l) => for x in l { self.line(x); },
+                None => self.line(format!("{}syscalls: classes: process, time, memory, ipc, console, service, driver", ERR)),
+            },
             _ => self.kernel(id, &args),
         }
     }
 }
 
 
-fn human(bytes: u64) -> String {
-    if bytes < 1024 { return format!("{} B", bytes); }
-    let units = ["KiB", "MiB", "GiB", "TiB"];
-    let (mut v, mut u) = (bytes * 10 / 1024, 0);
-    while v >= 10240 && u < units.len() - 1 { v /= 1024; u += 1; }
-    format!("{}.{} {}", v / 10, v % 10, units[u])
-}
+use view::human;
 
 fn main() -> i32 {
     // Archives (`pack`, `unpack`) need more stack than the 64 KiB every process starts with.

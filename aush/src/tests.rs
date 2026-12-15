@@ -24,6 +24,20 @@ fn session(user: &str) -> Session<RamDisk, MockHost> {
 
 fn text(r: &Run) -> String { r.lines.join("\n") }
 
+/// What the Aura Shell program prints for a line: `look`, `info`, `tree` and `syscalls` are laid out in ring 3
+/// from `CALL_LIST` and `CALL_STAT` answers, the rest comes from the system service.
+fn sh<H: Host>(s: &mut Session<RamDisk, H>, line: &str) -> String {
+    let w: Vec<&str> = line.split_whitespace().collect();
+    let arg = w.get(1).copied().unwrap_or(".");
+    let fail = |e: String| e.split_once(' ').map(|x| String::from(x.1)).unwrap_or(e);
+    match calls::resolve(w[0]).unwrap_or(0xFF) {
+        calls::LOOK => match s.file_list(arg) { Ok((_, b)) => view::look(&view::decode_entries(&b)).join("\n"), Err(e) => fail(e) },
+        calls::INFO => match s.file_stat(arg) { Ok((_, b)) => { let p = s.abs(arg); view::info(&p, &view::decode_facts(&b)).join("\n") } Err(e) => fail(e) },
+        calls::SYSCALLS => view::syscalls(w.get(1).copied()).map(|l| l.join("\n")).unwrap_or_else(|| String::from("classes: process, time, memory, ipc, console, service, driver")),
+        _ => text(&s.exec(line)),
+    }
+}
+
 #[test]
 fn first_boot_authenticates_once_and_persists_only_the_admin() {
     use sha2::{Digest, Sha256};
@@ -151,10 +165,10 @@ fn existing_and_unusable_databases_never_open_enrollment() {
 #[test]
 fn look_shows_only_permitted() {
     let mut s = session("bob");
-    let t = text(&s.exec("look /home"));
+    let t = sh(&mut s, "look /home");
     assert!(t.contains("bob/") && !t.contains("alice"), "{}", t);
     assert!(text(&s.exec("read /home/alice/notes.md")).contains("access denied"));
-    assert!(text(&s.exec("ls ~")).contains("diary.txt"));
+    assert!(sh(&mut s, "ls ~").contains("diary.txt"));
 }
 
 #[test]
@@ -218,8 +232,8 @@ fn enrol_is_admin_only_and_persists() {
     let mut s2 = Session::new(AuraFs::mount(s.fs.into_device(), 3).unwrap(), MockHost, "carol");
     assert_eq!(s2.me.uid, 1002);
     assert_eq!(text(&s2.exec("here")), "/home/carol");
-    assert!(text(&s2.exec("look /home")).contains("carol/"));
-    assert!(!text(&s2.exec("look /home")).contains("alice"));
+    assert!(sh(&mut s2, "look /home").contains("carol/"));
+    assert!(!sh(&mut s2, "look /home").contains("alice"));
 }
 
 #[test]
@@ -360,7 +374,7 @@ fn foreign_disks_are_isolated_until_granted() {
     let mut a = Session::new(AuraFs::mount(dev, 9).unwrap(), MockHost, "alice");
     let travel = s_stick_again();
     a.fs.mount(std::boxed::Box::new(travel), "usb0", false, Access::Admin);
-    assert!(text(&a.exec("look /media")).trim().is_empty() || !text(&a.exec("look /media")).contains("travel"));
+    assert!(sh(&mut a, "look /media").trim().is_empty() || !sh(&mut a, "look /media").contains("travel"));
     { let t = text(&a.exec("read \"/media/travel/Harare trip plan.txt\"")); assert!(t.contains("read:") && !t.contains("day one"), "{}", t); }
     assert!(!text(&a.exec("seek harare")).contains("/media/travel"));
     assert!(text(&a.exec("grant travel everyone")).contains("only the admin"));
@@ -383,10 +397,10 @@ fn granted_disk_is_shared_and_searchable() {
     let mut b = Session::new(AuraFs::mount(dev, 9).unwrap(), MockHost, "bob");
     // The rule was saved under the disk's serial, so it applies on the next mount.
     b.fs.mount(std::boxed::Box::new(s_stick_again()), "usb0", false, Access::Admin);
-    assert!(text(&b.exec("look /media/travel")).contains("Harare trip plan.txt"));
+    assert!(sh(&mut b, "look /media/travel").contains("Harare trip plan.txt"));
     assert!(text(&b.exec("seek harare")).contains("/media/travel/Harare trip plan.txt"));
     b.exec("move \"/media/travel/Harare trip plan.txt\" \"/media/travel/Plan.txt\"");
-    assert!(text(&b.exec("look /media/travel")).contains("Plan.txt"));
+    assert!(sh(&mut b, "look /media/travel").contains("Plan.txt"));
     assert!(text(&b.exec("check")).contains("FAT12 check"));
     let _ = Fat::mount(MemDisk(std::vec![0u8; 512]), true).is_err();
 }
@@ -492,7 +506,7 @@ fn system_folder_is_sealed_even_for_the_admin() {
     }
     assert!(s.fs.stat(&Cred::KERNEL, "/System/Applications/Files.app/Contents/manifest").is_ok());
     // Reading is fine.
-    assert!(!text(&s.exec("look /System/Applications")).contains("System Integrity"));
+    assert!(!sh(&mut s, "look /System/Applications").contains("System Integrity"));
 }
 
 fn package_body(name: &str, version: &str, body: &[u8]) -> Vec<u8> {
@@ -595,7 +609,7 @@ fn terminal_is_text_only_and_the_desktop_owns_graphical_calls() {
     assert!(text(&s.exec("open terminal")).contains("shelf, Find or Files"));
     assert!(text(&s.exec("theme dark")).contains("Settings"));
     // Text commands, including the window listing, keep working.
-    assert!(!text(&s.exec("look")).contains("desktop action"));
+    assert!(!sh(&mut s, "look").contains("desktop action"));
     assert!(!text(&s.exec("wins")).contains("desktop action"));
     s.strict_surface = false;
     assert!(s.exec("theme dark").effects.contains(&Effect::Theme(true)));
@@ -604,11 +618,11 @@ fn terminal_is_text_only_and_the_desktop_owns_graphical_calls() {
 #[test]
 fn syscalls_lists_the_kernel_table() {
     let mut s = session("alice");
-    let t = text(&s.exec("syscalls"));
+    let t = sh(&mut s, "syscalls");
     assert!(t.contains("0x72  mem_grow") && t.contains("0x74  msg_send") && t.contains("0x80  dev"), "{}", t);
-    let m = text(&s.exec("syscalls memory"));
+    let m = sh(&mut s, "syscalls memory");
     assert!(m.contains("mem_info") && !m.contains("msg_send"));
-    assert!(text(&s.exec("syscalls bogus")).contains("classes"));
+    assert!(sh(&mut s, "syscalls bogus").contains("classes"));
 }
 
 #[test]
@@ -621,7 +635,7 @@ fn allow_tag_and_quota_through_the_shell() {
     assert!(t.contains("bob may now read and change"), "{}", t);
     assert!(text(&s.exec("allow ~/Shared/plan.txt bob")).contains("bob may now read"));
     assert!(text(&s.exec("allow ~/Shared nobody")).contains("no account named nobody"));
-    let t = text(&s.exec("info ~/Shared"));
+    let t = sh(&mut s, "info ~/Shared");
     assert!(t.contains("allowed   bob (read and change)"), "{}", t);
     assert!(text(&s.exec("tag ~/Shared/plan.txt user.status draft two")).contains("user.status set"));
     assert_eq!(text(&s.exec("xattr ~/Shared/plan.txt user.status")), "draft two");
@@ -757,7 +771,7 @@ fn labels_keep_files_from_accounts_without_clearance() {
     assert!(text(&s.exec("become alice 1111")).contains("alice"));
     let t = text(&s.exec("read /public/vault/x.txt"));
     assert!(t.contains("is confidential; your clearance is public") && !t.contains("launch"), "{}", t);
-    assert!(text(&s.exec("look /public/vault")).contains("your clearance is public"));
+    assert!(sh(&mut s, "look /public/vault").contains("your clearance is public"));
     assert!(!text(&s.exec("seek x.txt")).contains("/public/vault"));
     assert!(text(&s.exec("put /public/vault/new.txt x")).contains("your clearance"));
     assert!(text(&s.exec("label /public/vault public")).contains("only the admin"));

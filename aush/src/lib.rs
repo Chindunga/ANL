@@ -18,6 +18,7 @@ pub mod mac;
 pub mod revoke;
 pub mod seed;
 pub mod users;
+pub mod view;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -173,10 +174,6 @@ pub fn read_schedule<D: BlockDevice>(fs: &mut AuraFs<D>) -> Option<(u32, u32)> {
         if let Some(v) = l.strip_prefix("wake=") { wk = hhmm(v.trim()); }
     }
     Some((sl?, wk?))
-}
-
-fn rights_text(r: u8) -> &'static str {
-    if r & aurafs::ACL_WRITE != 0 { "read and change" } else { "read" }
 }
 
 /// A tag value as text when it is printable, else as hex.
@@ -715,19 +712,9 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             return;
         }
         match id {
-            SYSCALLS => {
-                let want = a.first().copied();
-                out.push(format!("{}Kernel system calls  -  ABI 1.{}  (int 0x80, number in rax, arguments in rdi rsi rdx r10)", style::HEAD, sysabi::ABI_MINOR));
-                out.push(format!("{}  No.   Name        Arguments              Class    Who     What", style::DIM));
-                let mut n = 0;
-                for c in sysabi::TABLE.iter().filter(|c| want.is_none_or(|w| c.class.label() == w)) {
-                    let who = match c.who { sysabi::Who::Any => "any", sysabi::Who::Driver => "driver", sysabi::Who::Kernel => "kernel" };
-                    out.push(format!("  {:#04x}  {:<11} {:<22} {:<8} {:<7} {}", c.nr, c.name, c.args, c.class.label(), who, c.about));
-                    n += 1;
-                }
-                if n == 0 { out.push(err(name, "classes: process, time, memory, ipc, console, service, driver")); return; }
-                out.push(format!("{}  Calls added in ABI 1.1 return a negative errno on failure (up to -4095); older calls return -1.", style::DIM));
-            }
+            // Formatted by the Aura Shell program in ring 3 from `CALL_LIST` and `CALL_STAT` (ABI 1.12) and the ABI
+            // table it carries; the kernel no longer lays these out.
+            SYSCALLS | LOOK | INFO | TREE => out.push(err(name, "is done by the Aura Shell program; programs use CALL_LIST and CALL_STAT")),
             CALLS_ => {
                 if let Some(w) = a.first() {
                     match resolve(w).and_then(def) {
@@ -749,19 +736,6 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                         let alias = if d.alias.is_empty() { String::from("-") } else { d.alias.to_string() };
                         out.push(format!("  {:#04x}  {:<8}{:<9}{}", d.id, d.name, alias, d.about));
                     }
-                }
-            }
-            LOOK => {
-                let p = self.abs(a.first().copied().unwrap_or("."));
-                let items = fs_try!(self.fs.list(&c, &p));
-                if items.is_empty() { out.push(format!("{}  (empty)", style::DIM)); }
-                for it in items {
-                    let dir = it.kind == NodeKind::Dir;
-                    let size = if dir { String::from("-") } else { human(it.size) };
-                    let owner = self.owner_name(it.owner);
-                    let st = if dir { style::ACCENT.to_string() } else if it.kind == NodeKind::App { style::OK.to_string() } else { String::new() };
-                    let nm = if dir { format!("{}/", it.name) } else { it.name };
-                    out.push(format!("{}{:<8} {:<6} {:>9}  {}", st, it.sphere.as_str(), owner, size, nm));
                 }
             }
             GO => {
@@ -814,42 +788,6 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 let (f, t) = (self.abs(a[0]), self.abs(a[1]));
                 let res = if id == MOVE { self.fs.rename(&c, &f, &t) } else { self.fs.copy(&c, &f, &t) };
                 match res { Ok(()) => self.index_dirty = true, Err(e) => out.push(err(name, e.as_str())) }
-            }
-            INFO => {
-                if !self.need(a, 1, name, r) { return; }
-                let out = &mut r.lines;
-                let p = self.abs(a[0]);
-                let st = match self.fs.stat(&c, &p) { Ok(s) => s, Err(e) => { out.push(err(name, e.as_str())); return; } };
-                let kind = match st.kind { NodeKind::Dir => "folder", NodeKind::App => "app", _ => "file" };
-                out.push(format!("{}{}", style::HEAD, self.pretty(&p)));
-                out.push(format!("  kind      {}", kind));
-                out.push(format!("  sphere    {}", st.sphere.as_str()));
-                out.push(format!("  owner     {} (uid {})", self.owner_name(st.owner), st.owner));
-                out.push(format!("  size      {}  ({} blocks, {} extents)", human(st.size), st.blocks, st.extents));
-                out.push(format!("  inode     {}", st.ino));
-                out.push(format!("  modified  {}", st.mtime));
-                if let Ok(at) = self.fs.attrs(&c, &p) {
-                    for (uid, rights) in &at.acl {
-                        out.push(format!("  allowed   {} ({})", self.owner_name(*uid), rights_text(*rights)));
-                    }
-                    if !at.xattrs.is_empty() { out.push(format!("  tags      {}", at.xattrs.len())); }
-                }
-            }
-            TREE => {
-                let p = self.abs(a.first().copied().unwrap_or("."));
-                let mut rows: Vec<(usize, String, bool)> = Vec::new();
-                let depth0 = p.matches('/').count() - (p == "/") as usize;
-                let res = self.fs.walk(&c, &p, &mut |path, it| {
-                    let d = path.matches('/').count() - depth0 - 1;
-                    rows.push((d, it.name.clone(), it.kind == NodeKind::Dir));
-                });
-                let out = &mut r.lines;
-                if let Err(e) = res { out.push(err(name, e.as_str())); return; }
-                out.push(format!("{}{}", style::ACCENT, self.pretty(&p)));
-                for (d, n, dir) in rows.iter().take(200) {
-                    let pad: String = core::iter::repeat("  ").take(*d + 1).collect();
-                    out.push(format!("{}{}{}{}", if *dir { style::ACCENT.to_string() } else { String::new() }, pad, n, if *dir { "/" } else { "" }));
-                }
             }
             SHARE | SEAL => {
                 if !self.need(a, 1, name, r) { return; }

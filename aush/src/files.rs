@@ -136,6 +136,44 @@ impl<D: BlockDevice, H: crate::Host> Session<D, H> {
         Ok(format!("ok {}", o.data.len()))
     }
 
+    /// `CALL_LIST` (ABI 1.12): a folder's entries as `view` records, checked as `look`. Ok is the answer line.
+    pub fn file_list(&mut self, path: &str) -> Result<(String, Vec<u8>), String> {
+        let c = self.cred();
+        let p = self.abs(path);
+        if let Some(m) = self.mac_check(&c, crate::calls::LOOK, &[p.as_str()]) {
+            self.audit_denial(None, &format!("list refused: {}", m));
+            return Err(err_code(Errno::Acces, &m));
+        }
+        let items = self.fs.list(&c, &p).map_err(|e| err_code(fs_errno(e), e.as_str()))?;
+        let rows: Vec<crate::view::Entry> = items.into_iter().map(|it| crate::view::Entry {
+            kind: match it.kind { NodeKind::Dir => 'd', NodeKind::App => 'a', _ => 'f' },
+            sphere: String::from(it.sphere.as_str()), owner: self.owner_name(it.owner), size: it.size, name: it.name,
+        }).collect();
+        Ok((format!("ok {}", rows.len()), crate::view::encode_entries(&rows)))
+    }
+
+    /// `CALL_STAT` (ABI 1.12): one node's facts as `view` records, checked as `info`.
+    pub fn file_stat(&mut self, path: &str) -> Result<(String, Vec<u8>), String> {
+        let c = self.cred();
+        let p = self.abs(path);
+        if let Some(m) = self.mac_check(&c, crate::calls::INFO, &[p.as_str()]) {
+            self.audit_denial(None, &format!("stat refused: {}", m));
+            return Err(err_code(Errno::Acces, &m));
+        }
+        let st = self.fs.stat(&c, &p).map_err(|e| err_code(fs_errno(e), e.as_str()))?;
+        let mut f = crate::view::Facts {
+            kind: String::from(match st.kind { NodeKind::Dir => "folder", NodeKind::App => "app", _ => "file" }),
+            sphere: String::from(st.sphere.as_str()), owner: self.owner_name(st.owner), uid: st.owner,
+            size: st.size, blocks: st.blocks, extents: st.extents as u64, ino: st.ino as u64, mtime: st.mtime,
+            ..Default::default()
+        };
+        if let Ok(at) = self.fs.attrs(&c, &p) {
+            f.allowed = at.acl.iter().map(|(uid, r)| (self.owner_name(*uid), r & aurafs::ACL_WRITE != 0)).collect();
+            f.tags = at.xattrs.len();
+        }
+        Ok((String::from("ok"), crate::view::encode_facts(&f)))
+    }
+
     /// `CALL_CLOSE`: a write is stored now, as one piece (or with `discard`, dropped unstored).
     pub fn file_close(&mut self, files: &mut Files, pid: u32, id: &str, discard: bool) -> Result<String, String> {
         let i = files.find(pid, id).ok_or_else(|| err_code(Errno::BadF, "no such open file"))?;
