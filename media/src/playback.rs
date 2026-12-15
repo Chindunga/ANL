@@ -285,7 +285,8 @@ impl Playback {
         if self.playing {
             let result = (|| {
                 let v = self.m.native_video.as_mut().unwrap();
-                v.pump(&self.file)?;
+                // Decoding waits until a due picture is shown, unless there is none to show yet.
+                if !v.ready() { v.pump(&self.file)?; }
                 if v.ready() && !self.native_started {
                     self.native_started = true;
                     self.t_from_ms = Some(now_ms);
@@ -301,6 +302,7 @@ impl Playback {
                     frame = v.present(clock, core::mem::take(&mut self.frame_buf))?
                         .map(|i| (i.px, i.w as usize, i.h as usize));
                 }
+                v.pump(&self.file)?;
                 // Sound after the picture: the card has pages queued, a due picture has none.
                 if self.uses_hda && self.native_started { if let Some(h) = hda.as_deref_mut() { self.fill_native(h, now_ms); } }
                 Ok(clock)

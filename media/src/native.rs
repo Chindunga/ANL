@@ -254,6 +254,9 @@ fn first_slice(kind: Kind, b: &[u8]) -> bool {
     else { (h >> 1) <= 31 && b.get(2).is_some_and(|b| b & 0x80 != 0) }
 }
 
+/// Pictures kept decoded ahead (the one waiting to be shown and the next).
+const AHEAD: usize = 2;
+
 impl Video {
     pub fn open(file: &[u8], format: Kind) -> Result<Self> {
         if !matches!(format, Kind::IsoBmff | Kind::H264 | Kind::Hevc) {
@@ -302,9 +305,11 @@ impl Video {
     pub fn ready(&self) -> bool { !self.queue.is_empty() }
     pub fn finished(&self) -> bool { self.eof && self.queue.is_empty() }
 
-    /// Keep decoder work per desktop tick bounded, even before first output.
+    /// Keep decoder work per desktop tick bounded, even before first output. One picture is decoded ahead of
+    /// the one waiting to be shown, so a picture that falls due is presented at once instead of waiting for its
+    /// own decode (and the sound refill of the same step).
     pub fn pump(&mut self, file: &[u8]) -> Result<()> {
-        if self.eof || self.ready() { return Ok(()); }
+        if self.eof || self.queue.len() >= AHEAD { return Ok(()); }
         for _ in 0..4 {
             let Some(r) = self.nals.get(self.next) else {
                 match &mut self.codec {
@@ -338,7 +343,7 @@ impl Video {
                 }
             }
             if self.shown + self.queue.len() > self.pts.len() { return Err(bad("extra decoded picture")); }
-            if self.ready() { break; }
+            if self.queue.len() >= AHEAD { break; }
         }
         Ok(())
     }
