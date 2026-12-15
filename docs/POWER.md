@@ -1,6 +1,6 @@
 # Power daemon (`powerd`)
 
-Status: core crate only. No kernel power port, no ACPI sleep path wiring, no IPC yet. Emulation and host tests only.
+Status: running. The `powerd` program (`userland/src/bin/powerd.rs`) owns the sleep and wake policy on AuroraOS, with this crate as its engine; the kernel keeps ACPI S3 entry and resume and the devices. Emulation and host tests only.
 
 ## Shape
 
@@ -25,10 +25,54 @@ Status: core crate only. No kernel power port, no ACPI sleep path wiring, no IPC
 - Assertions belong to a client and vanish with it. An optional watchdog (`assertion_max_age_ms`) force-releases old non-system assertions, and `audit` lists long-held ones for drain reports.
 - The platform-level assertion is held only while the union of live kinds is non-empty, and changes are emitted as `SetPlatformAssertion`.
 
+## On AuroraOS
+
+The kernel starts `powerd` at boot as uid 905 (`power`), with the system-call filter console + memory + messages
+and the server scheduling class, and restarts it up to 3 times. It talks to it through the power port
+(`kernel/src/pwrport.rs`; layout and rules in `abi/poweripc.rs`): a control block in `powerd`'s memory with an
+event ring (kernel to `powerd`), an answer ring and a status text. Only the process the kernel started can be
+the port: the kernel finds the block from that process's first line, so another program has nothing to claim.
+
+Sleep, from request to S3:
+
+1. A request arrives: `power sleep`, the lock screen's Sleep button, `pmset sleepnow`, or `power(POWER_SLEEP)`
+   from an admin process. `powerd` also asks on its own: at the daily schedule's minute (unless an assertion
+   holds idle sleep off), and after `pmset sleep` minutes without keyboard or pointer input.
+2. `powerd` answers `OUT_SLEEP`. The kernel hands it an ack token with `EV_WILL_SLEEP`.
+3. `PowerCore` tells every registered client (`Notify(WillSleep, seq)` becomes a message from pid 0) and waits
+   for their acknowledgements, or for its hook deadline (`pmset hookdeadline`, 20 s at most). Then it allows the
+   token.
+4. The kernel sleeps when the token is allowed, or when its own deadline (25 s) passes without an answer, so
+   a stuck `powerd` cannot keep the machine awake or hold the sleep up. A token answered late is ignored.
+5. After the wake the kernel sends `EV_WILL_POWER_ON` and `EV_HAS_POWERED_ON`; clients get the matching notices.
+
+Clients use the `power` system call (ABI 1.10, see [SYSCALLS.md](SYSCALLS.md)). The kernel stamps each request
+with the caller's pid, which the caller cannot choose, and returns a ticket; the answer is collected with
+`POWER_RESULT`. At most 16 requests per process are on their way at once. Assertions and hooks belong to the
+process and go when it ends (the kernel tells `powerd`). The user library wraps it: `power_assert`,
+`power_release`, `power_hook`, `power_ack`, `power_status`.
+
+`pmset` (a shell command) shows `powerd`'s state, settings, schedule, hooks and assertions, and as the admin
+changes a setting: `sleep` (idle minutes, 0 for never), `idlewake` (seconds until the RTC alarm ends an idle
+sleep, 0 for none), `hookdeadline` (seconds), `assertionmax` (seconds before a client's assertion is released by
+force, 0 for never). The kernel checks each value against the table in `abi/poweripc.rs`, and the shell keeps
+them in `/etc/aura/pmset`, which the kernel reads when it starts `powerd`.
+
+Without `powerd` (not installed, or ended more often than it is restarted) the kernel sleeps directly and checks
+the schedule itself, as it did before.
+
+Tested in QEMU (the S3 part of the main test): a client holds and releases an assertion, the admin-only calls
+are refused to a user, one client acknowledges the sleep notice and one does not, and the sleep goes ahead at
+the 3 s hook deadline. QEMU 8's firmware cold-boots on resume, so the wake notices are only reached on newer
+QEMU builds.
+
 ## Not done
 
-- Kernel power port (capability endpoint, ack tokens with kernel-enforced deadlines).
-- Driver hooks: moving the ring-3 e1000 driver and the in-kernel drivers onto `WillSleep` / `HasPoweredOn`.
-- ACPI S3 entry and resume, device runtime suspend, hibernate (see [GAPS.md](GAPS.md) section 6).
-- IPC API and a `pmset`-like CLI.
+- Driver hooks: the ring-3 drivers and the kernel's own devices are still quiesced and restarted by the kernel
+  around S3, not through `WillSleep` / `HasPoweredOn`.
+- Dark wakes, `CanSleep` queries from the platform, and the power-domain graph are in the crate but not used:
+  the kernel has no maintenance wake source, and devices are not modelled as a tree yet.
+- Display sleep (`PreventDisplaySleep` is kept and reported, but nothing turns the screen off).
+- Batteries and lids: no AML interpreter, so the power source is always AC and lid events never arrive.
+- Device runtime suspend beyond the kernel's own policy, and hibernate (see [GAPS.md](GAPS.md) section 6).
 - Physical hardware testing. Resume is the risky part and emulation says little about it.

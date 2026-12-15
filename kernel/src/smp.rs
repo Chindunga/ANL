@@ -32,6 +32,17 @@ pub fn resched(cpu: usize) {
         lapic_write(0x300, 0x4000 | RESCHED_VECTOR as u32);
     });
 }
+/// Interrupts CPU 0 out of a halt (the kernel's doorbell); it does nothing else there.
+pub fn wake_bsp() {
+    if smp_cpu_is_bsp() { return; }
+    let id = apic_id_of(0);
+    if id == u32::MAX { return; }
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        lapic_write(0x310, id << 24);
+        lapic_write(0x300, 0x4000 | RESCHED_VECTOR as u32);
+    });
+}
+fn smp_cpu_is_bsp() -> bool { cpu() == 0 }
 static FLUSH_ACKS: AtomicU64 = AtomicU64::new(0);
 pub static SHOOTDOWNS: AtomicU64 = AtomicU64::new(0);
 

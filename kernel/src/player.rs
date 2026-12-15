@@ -72,7 +72,7 @@ fn wait_until(pid: u32, ms: u64, mut done: impl FnMut() -> bool) -> bool {
         proc::serve_memory_only(pid);
         if done() { return true; }
         if now_ms().saturating_sub(t0) > ms { return false; }
-        x86_64::instructions::interrupts::enable_and_hlt();
+        proc::doze();
     }
 }
 
@@ -94,6 +94,7 @@ impl Playback {
         proc::set_map_limit(pid, MAP_LIMIT_PAGES);
         // Pictures are due on time: ahead of ordinary programs, never real-time.
         proc::set_prio(pid, sysabi::PRIO_HIGH);
+        proc::mark_service(pid);
         proc::release(pid);
         let mut pb = Playback { path: String::from(path), pid, ctl: 0, playing: false, ended: false, log: Vec::new(), error: None,
             audio_failed: false, video: String::new(), audio: String::new(), dur_ms: 0, flags: 0, presented: 0, dropped: 0, pos_ms: 0,

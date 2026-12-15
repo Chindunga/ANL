@@ -462,7 +462,27 @@ def boot4():
     n = q.mark(); q.click(300, 300); wait_for(r"wm: focus Terminal", n)
     q.run("unlock 1111", r"out: [^\n]*unlocked")
     q.run("power status", r"out: [^\n]*ACPI S3 suspend to RAM")
+    # powerd owns the sleep policy: a client holds and releases an assertion, then registers for sleep
+    # notices and acknowledges them; a second client never does, and the sleep goes ahead at the deadline.
+    wait_for(r"power: sleep and wake policy in powerd \(pid \d+, uid 905")
+    q.run("pmset", r"out: [^\n]*state      awake")
+    q.run("pmset hookdeadline 3", r"out: [^\n]*only the admin")
+    n = q.mark(); q.run("run pwrtest", r"started pwrtest as pid")
+    for l in ["status from powerd ok", r"assertion id \d+ held", "assertion listed ok", "settings and sleep need the admin ok",
+              "unknown ticket refused ok", "assertion released ok", "registered for sleep notices"]:
+        wait_for(r"pwrtest: " + l, n, 30)
+    q.run("become admin 0000", r"admin")
+    q.run("pmset hookdeadline 3", r"out: [^\n]*hookdeadline = 3")
+    n = q.mark(); q.run("run pwrlate", r"started pwrlate as pid")
+    wait_for(r"pwrlate: registered for sleep notices", n, 30)
+    q.run("pmset", r"out: [^\n]*hooks      2 client")
+    q.run("power status", r"out: [^\n]*policy   powerd \(pid \d+")
     n = q.mark(); q.type("power sleep 8")
+    wait_for(r"powerd: sleep notice \(requested\), telling 2 client", n, 30)
+    wait_for(r"pwrtest: sleep notice seq \d+, acknowledged", n, 30)
+    wait_for(r"powerd: pid \d+ did not acknowledge the sleep notice in time", n, 30)
+    m = wait_for(r"power: powerd allowed the sleep after (\d+) ms", n, 30)
+    if m and not 2500 <= int(m.group(1)) <= 8000: failures.append(f"powerd: sleep allowed after {m.group(1)} ms, expected the 3 s hook deadline")
     wait_for(r"power: going to sleep \(ACPI S3\) for 8 s", n, 30)
     time.sleep(3)
     q.s.send(b"info status\n"); time.sleep(0.5)
@@ -2198,6 +2218,10 @@ def storage_smoke():
         else:
             pid = m.group(1)
             q.run("drivers", r"ahci\s+\S+\s+" + pid + r"\s+running\s+0\s+kernel image/ahci")
+            n = q.mark(); q.run("drivers", r"servers: \d+ wake-up")
+            m3 = re.search(r"servers: (\d+) wake-up\(s\), average (\d+) us, worst (\d+) us to run; (\d+) busy CPU\(s\) preempted; (\d+) doorbell", log()[n:])
+            if m3: print("server wake-ups:", m3.groups())
+            if not m3 or int(m3.group(1)) == 0 or int(m3.group(5)) == 0: failures.append("storage: no server wake-ups or doorbell rings measured")
             n = q.mark(); q.run(f"end {pid}", r"ended pid " + pid)
             m2 = require(r"drivers: ahci \(pid " + pid + r"\) ended; restarted as pid (\d+) \(restart 1 of 3\)", n, 30)
             require(r"drivers: pid " + m2.group(1) + r" registered its storage mailbox", n, 30)
@@ -2840,6 +2864,12 @@ def firewall_smoke():
             st = get("/welcome.txt", 15); print("http after netd restart:", st)
             if st != 200: failures.append(f"firewall: HTTP {st} after netd was started again")
             q.run("net", r"out:   stack    smoltcp 0\.12 in netd, pid \d+")
+            # Requests end when netd rings the kernel's doorbell, not at the next 10 ms tick.
+            for _ in range(5): q.run("net dns cache")
+            n = q.mark(); q.run("net", r"local request\(s\), average \d+ us")
+            m2 = re.search(r"; (\d+) local request\(s\), average (\d+) us, worst (\d+) us", log()[n:])
+            if m2: print("netd requests:", m2.group(1), "average", m2.group(2), "us, worst", m2.group(3), "us")
+            if not m2 or int(m2.group(2)) >= 5000: failures.append(f"firewall: netd requests are slow ({m2.group(2) if m2 else '?'} us on average)")
         if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("firewall: [fail] in the serial log")
     finally:
         import shutil; shutil.copy(SER, "target/serial-firewall.log")

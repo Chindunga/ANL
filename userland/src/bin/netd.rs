@@ -92,6 +92,8 @@ impl Rings {
         }
         fence(Ordering::SeqCst);
         put!(tx_wr, wr.wrapping_add(1));
+        // The kernel may be waiting on a request: let it send the frame now.
+        ring_kernel();
     }
 }
 
@@ -374,6 +376,7 @@ impl Net {
         self.fetch_seq = self.fetch_seq.wrapping_add(1);
         fence(Ordering::SeqCst);
         put!(fetch_seq, self.fetch_seq);
+        ring_kernel();
         Some(self.fetch_seq)
     }
 
@@ -518,6 +521,7 @@ impl Net {
         fence(Ordering::SeqCst);
         put!(resp_seq, seq);
         *done = seq;
+        ring_kernel();
     }
 }
 
@@ -556,6 +560,9 @@ extern "C" fn run() -> ! {
     put!(lease, ipc::NO_LEASE);
     put!(version, ipc::VERSION);
     put!(state, ipc::STATE_STARTING);
+    // Taken before the kernel learns where the block is: a request it posts from then on is
+    // answered, even one that arrives while the interface is still being set up.
+    let mut done = get!(req_seq);
     fence(Ordering::SeqCst);
     put!(magic, ipc::MAGIC);
     Line::new().s("netd: ctl ").h(ctl() as u64).say();
@@ -569,7 +576,6 @@ extern "C" fn run() -> ! {
     let mut net = Net { rings, iface, sockets, dhcp, dns: None, ip: [0; 4], dns_cache: Vec::new(), dns_hits: 0, dns_misses: 0,
         next_port: 49152 + (seed as u16 & 0x3FFF), serve: None, lines: alloc::collections::VecDeque::new(), fetch_base: fetch, fetch_seq: 0 };
     put!(state, ipc::STATE_READY);
-    let mut done = get!(req_seq);
     loop {
         net.poll();
         net.serve_step();

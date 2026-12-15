@@ -400,7 +400,8 @@ impl Hw {
         }
         v.push(format!("  packets  {} received, {} sent", n.nic.rx_packets, n.nic.tx_packets));
         v.push(match n.service() {
-            Some(pid) => format!("  stack    smoltcp 0.12 in netd, pid {} (ring 3, console/memory/messages only); firewall in the kernel", pid),
+            Some(pid) => format!("  stack    smoltcp 0.12 in netd, pid {} (ring 3, console/memory/messages only); firewall in the kernel{}", pid,
+                if n.asked == 0 { String::new() } else { format!("; {} local request(s), average {} us, worst {} us", n.asked, n.ask_us / n.asked, n.ask_max_us) }),
             None => String::from("  stack    netd is not running"),
         });
         v

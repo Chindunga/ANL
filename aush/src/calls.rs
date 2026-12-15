@@ -101,6 +101,7 @@ pub const DRIVES: u8 = 0x71;
 pub const USB: u8 = 0x72;
 pub const NET: u8 = 0x73;
 pub const POWER: u8 = 0x74;
+pub const PMSET: u8 = 0x7b;
 pub const CPU: u8 = 0x75;
 pub const CHECK: u8 = 0x76;
 pub const EJECT: u8 = 0x77;
@@ -163,6 +164,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: PEOPLE,  name: "people",  args: "",                about: "list accounts",                           alias: "users" },
     CallDef { id: PERMIT, name: "permit", args: "<app> <permission|all>", about: "allow an app a permission it asked for", alias: "" },
     CallDef { id: PKG, name: "pkg", args: "<list|search|info|install|remove|update|rollback> [name] [--system]", about: "package manager: signed catalogs, dependencies, bundles, delta updates, rollback", alias: "" },
+    CallDef { id: PMSET,   name: "pmset",   args: "[-g | sleepnow [s] | <setting> <value>]", about: "power daemon: state, hooks, assertions; idle sleep and other settings (admin)", alias: "" },
     CallDef { id: POLICY_, name: "policy", args: "<app> <allow|block|ask> <permission|all>", about: "admin: system-wide permission policy for an app", alias: "" },
     CallDef { id: POWER,   name: "power",   args: "[off|sleep [s]|schedule|status]", about: "power off (S5), sleep with RTC wake (S3), daily sleep schedule", alias: "poweroff" },
     CallDef { id: PROGS,   name: "progs",   args: "",                about: "programs installed in /bin",              alias: "" },

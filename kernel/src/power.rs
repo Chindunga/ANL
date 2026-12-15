@@ -105,6 +105,8 @@ pub fn due(s: &mut Sess) -> Option<Plan> {
         let p = PENDING.swap(0, Ordering::SeqCst);
         return Some(Plan { secs: p, why: String::from("requested") });
     }
+    // With powerd running, the schedule is its decision.
+    if crate::pwrport::running() { return None; }
     if t < LAST_CHECK.load(Ordering::Relaxed) + 100 { return None; }
     LAST_CHECK.store(t, Ordering::Relaxed);
     let (sl, wk) = aush::read_schedule(&mut s.fs)?;
@@ -188,6 +190,7 @@ pub fn status(acpi: Option<&crate::drivers::acpi::Acpi>) -> Vec<String> {
     }
     v.extend(crate::runtime_pm::report());
     v.extend(crate::iommu::report());
+    v.extend(crate::pwrport::report());
     v.push(format!("  slept    {} time(s) since boot{}", SLEEPS.load(Ordering::Relaxed),
         { let l = LAST.lock(); if l.is_empty() { String::new() } else { format!("; last: {}", l) } }));
     v

@@ -676,6 +676,9 @@ impl Desktop {
     }
 
     /// Time passes: runs a pending sign-in, expires toasts, locks when idle.
+    /// When the last keyboard or pointer input arrived (ms since boot).
+    pub fn last_input(&self) -> u64 { self.last_input }
+
     pub fn tick(&mut self, now_ms: u64, p: &mut dyn Provider) -> Redraw {
         self.now = now_ms;
         let mut r = Redraw::None;

@@ -82,6 +82,7 @@ dependencies = [
  "aurora-vfs",
  "initd",
  "linked_list_allocator",
+ "powerd",
  "smoltcp",
 ]
 
@@ -436,6 +437,10 @@ dependencies = [
  "opaque-debug",
  "universal-hash",
 ]
+
+[[package]]
+name = "powerd"
+version = "0.1.0"
 
 [[package]]
 name = "proc-macro2"

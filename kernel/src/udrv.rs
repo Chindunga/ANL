@@ -515,6 +515,8 @@ impl Drivers {
     fn launch(d: &mut Running) -> Result<u32, String> {
         // Only verified package payloads reach this cache.
         let pid = proc::spawn_held(&d.entry.name, &d.image, DRIVER_UID, "driver")?;
+        // A device's interrupt wakes its driver ahead of ordinary programs.
+        proc::mark_service(pid);
         if (d.dev.bus, d.dev.dev, d.dev.func) == PS2_BDF {
             // No PCI function, no DMA by the device: the grant is the two controller ports.
             let mut bars = [(0u64, 0u64, false); 6];
@@ -751,6 +753,9 @@ impl Drivers {
         match &self.media { Some(m) => v.push(format!("\u{2}  installation media: {}{}", m, MEDIA_DIR)), None => v.push(String::from("\u{2}  installation media: not found at boot")) }
         let (owner, flushes) = without_interrupts(|| { let s = SCREEN.lock(); (s.owner, s.flushes) });
         if owner != 0 { v.push(format!("\u{2}  screen shown by pid {} ({} updates)", owner, flushes)); }
+        let (wakes, avg, worst) = proc::wake_latency();
+        v.push(format!("\u{2}  servers: {} wake-up(s), average {} us, worst {} us to run; {} busy CPU(s) preempted; {} doorbell ring(s)",
+            wakes, avg, worst, proc::PREEMPTS.load(core::sync::atomic::Ordering::Relaxed), proc::BELLS.load(core::sync::atomic::Ordering::Relaxed)));
         v
     }
 }

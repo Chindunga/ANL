@@ -52,6 +52,36 @@ pub fn msg_recv_wait(buf: &mut [u8], ms: u64) -> Result<(u32, usize), Errno> {
     let n = checked(syscall4(sysabi::SYS_MSG_RECV, buf.as_mut_ptr() as u64, buf.len() as u64, ms, 0))? as usize;
     Ok((u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]), n - 4))
 }
+/// A request to the power daemon (ABI 1.10): returns its ticket (0 for `POWER_ACK`).
+pub fn power_call(op: u64, a: u64, b: u64, name: &str) -> Result<u64, Errno> {
+    let mut n = [0u8; 32];
+    let k = name.len().min(31);
+    n[..k].copy_from_slice(&name.as_bytes()[..k]);
+    checked(syscall4(sysabi::SYS_POWER, op, a, b, n.as_ptr() as u64))
+}
+/// Waits up to `ms` for the answer to `ticket`.
+pub fn power_result(ticket: u64, ms: u64) -> Result<u64, Errno> {
+    let t0 = uptime_ms();
+    loop {
+        match checked(syscall4(sysabi::SYS_POWER, sysabi::POWER_RESULT, ticket, 0, 0)) {
+            Err(Errno::Again) if uptime_ms().saturating_sub(t0) < ms => sleep(2),
+            r => return r,
+        }
+    }
+}
+/// Holds an assertion (`POWER_KIND_*`, timeout in ms or 0) until released or the process ends; returns its id.
+pub fn power_assert(kind: u64, timeout_ms: u64, name: &str) -> Result<u64, Errno> {
+    power_result(power_call(sysabi::POWER_ASSERT, kind, timeout_ms, name)?, 5_000)
+}
+pub fn power_release(id: u64) -> Result<(), Errno> { power_result(power_call(sysabi::POWER_RELEASE, id, 0, "")?, 5_000).map(|_| ()) }
+/// Registers for sleep and wake notices: messages from pid 0, `P`, the phase, then the sequence number (u64).
+pub fn power_hook(on: bool) -> Result<(), Errno> { power_result(power_call(sysabi::POWER_HOOK, on as u64, 0, "")?, 5_000).map(|_| ()) }
+/// Acknowledges the sleep notice with sequence number `seq` (after quiescing).
+pub fn power_ack(seq: u64) -> Result<(), Errno> { power_call(sysabi::POWER_ACK, seq, 0, "").map(|_| ()) }
+/// The power daemon's status text; returns its length in `buf`.
+pub fn power_status(buf: &mut [u8]) -> Result<usize, Errno> {
+    checked(syscall4(sysabi::SYS_POWER, sysabi::POWER_STATUS, buf.as_mut_ptr() as u64, buf.len() as u64, 0)).map(|n| n as usize)
+}
 /// Fills `buf` (up to 256 bytes) from the CPU hardware random generator.
 pub fn random(buf: &mut [u8]) -> Result<(), Errno> { checked(syscall(sysabi::SYS_GETRANDOM, buf.as_mut_ptr() as u64, buf.len() as u64)).map(|_| ()) }
 /// Ends process `pid` (same user, or any user process for the admin).
@@ -350,6 +380,9 @@ pub fn call(req: &[u8], reply: &mut [u8]) -> usize {
 }
 pub fn cpu() -> u64 { syscall(SYS_CPU, 0, 0) }
 
+/// Rings the kernel's doorbell, for a server the kernel started and is waiting on (an answer is ready).
+/// Anyone else gets Perm.
+pub fn ring_kernel() { let _ = msg_send(0, &[1]); }
 pub fn say(s: &str) { syscall(SYS_SAY, s.as_ptr() as u64, s.len() as u64); }
 /// Milliseconds since boot, read from the clock page without a system call when there is one (ABI 1.7).
 pub fn uptime_ms() -> u64 { clock_page().map_or_else(|| syscall(SYS_UP, 0, 0), |c| c.0) }

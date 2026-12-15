@@ -69,6 +69,7 @@ impl Remote {
         let seq = get!(io_seq).wrapping_add(1);
         fence(Ordering::SeqCst);
         put!(io_seq, seq);
+        ring_kernel();
         let t0 = uptime_ms();
         let mut b: Msg = [0; s::MSG_MAX + 4];
         while get!(io_ack) != seq {
@@ -193,6 +194,7 @@ impl Server {
         fence(Ordering::SeqCst);
         put!(resp_seq, seq);
         *done = seq;
+        ring_kernel();
     }
 }
 
@@ -229,6 +231,8 @@ extern "C" fn run() -> ! {
     put!(resp_addr, resp as u64);
     put!(version, ipc::VERSION);
     put!(state, ipc::STATE_STARTING);
+    // Taken before the kernel learns where the block is, so no request it posts is skipped.
+    let mut done = get!(req_seq);
     fence(Ordering::SeqCst);
     put!(magic, ipc::MAGIC);
     Line::new().s("fsd: ctl ").h(ctl() as u64).say();
@@ -243,6 +247,7 @@ extern "C" fn run() -> ! {
             put!(error, t);
             fence(Ordering::SeqCst);
             put!(state, ipc::STATE_FAILED);
+            ring_kernel();
             exit(0)
         }
     };
@@ -267,8 +272,8 @@ extern "C" fn run() -> ! {
     put!(free, f);
     fence(Ordering::SeqCst);
     put!(state, ipc::STATE_MOUNTED);
+    ring_kernel();
     let mut srv = Server { vol, staged: Vec::new(), long: Vec::new() };
-    let mut done = get!(req_seq);
     loop {
         srv.request(&mut done, req, resp);
         if get!(req_seq) == done { wait_kernel(1000, &mut b); }

@@ -36,6 +36,7 @@ mod uusb;
 mod ups2;
 mod uirq;
 mod ufs;
+mod pwrport;
 mod intel_media;
 mod telemetry;
 mod hotplug;
@@ -297,7 +298,7 @@ fn start_storage(drivers: &mut udrv::Drivers, pci: &mut [drivers::pci::Dev], log
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 71] = [
+static PROGRAMS: [(&str, &[u8]); 74] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -345,6 +346,9 @@ static PROGRAMS: [(&str, &[u8]); 71] = [
     ("mediad", include_bytes!("../../target/signed/mediad")),
     ("netd", include_bytes!("../../target/signed/netd")),
     ("fsd", include_bytes!("../../target/signed/fsd")),
+    ("powerd", include_bytes!("../../target/signed/powerd")),
+    ("pwrtest", include_bytes!("../../target/signed/pwrtest")),
+    ("pwrlate", include_bytes!("../../target/signed/pwrlate")),
     ("abiconf", include_bytes!("../../target/signed/abiconf")),
     ("timetest", include_bytes!("../../target/signed/timetest")),
     ("timekid", include_bytes!("../../target/signed/timekid")),
@@ -640,6 +644,8 @@ impl Host for Kernel {
         Ok(format!("synced; sleeping (ACPI S3) for {} s, the RTC alarm wakes the machine", secs))
     }
     fn power_status(&self) -> Vec<String> { power::status(self.hw.acpi.as_ref()) }
+    fn power_report(&self) -> Vec<String> { pwrport::report() }
+    fn power_set(&mut self, key: &str, value: u64) -> Result<String, String> { pwrport::push_setting(key, value) }
     fn signing_key(&self) -> Option<[u8; 32]> { Some(*SIGNING_PUB) }
     fn measured_boot(&self) -> (String, Vec<String>) { (measure::status(), measure::log_lines()) }
     fn attest(&mut self, nonce: &[u8]) -> Result<Vec<String>, String> { measure::report(nonce) }
@@ -2406,6 +2412,8 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     for sl in &slots { klog!("[ ok ] hotplug: PCIe slot {} (bus {:02x}) watched for drives{}", sl.name(), sl.sec, if sl.present() { ", occupied at boot" } else { "" }); }
     let mut hotplug_at = 0u64;
     let mut backup_at = 0u64;
+    // The power daemon: the sleep and wake policy from here on.
+    pwrport::start(&mut session.s);
     // Desktops of sessions running in the background (fast user switching), by uid.
     let mut parked: Vec<(u32, Desktop)> = Vec::new();
     loop {
@@ -2593,8 +2601,12 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         }
         let r = desktop.tick(arch::idt::TICKS.load(Ordering::Relaxed) * 10, &mut session);
         bump(r, &mut redraw);
-        if let Some(pw) = power::due(&mut session.s) {
+        // Sleep requests go to powerd; it answers with a plan once its clients are ready (or the deadline passed).
+        let mut plan = power::due(&mut session.s).and_then(pwrport::request);
+        if plan.is_none() { plan = pwrport::poll(&mut session.s, desktop.last_input()); }
+        if let Some(pw) = plan {
             power::sleep_now(&mut session.s, pw, &mut desktop, &fb);
+            pwrport::resumed();
             session.resource = telemetry::Recorder::default();
             // The sound card was reset while asleep: a clip starts over from the beginning.
             if let Some(pb) = session.player.as_mut() { pb.stop(None); pb.ended = true; }

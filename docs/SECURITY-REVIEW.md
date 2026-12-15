@@ -90,6 +90,10 @@ Since this review, more of these code paths left ring 0. A failure in the FAT, e
 APFS parsers (as in finding 2) now ends that volume's `fsd` process, smoltcp runs in `netd`, and JPEG decoding
 (finding 5) runs in `mediad`. The partition table scan (`vfs::part`, finding 1) and the partition bounds
 (finding 3) are still the kernel's; the bounds are what keeps each `fsd` inside its own partition.
+The sleep policy runs in `powerd`; the kernel enforces its own deadline on every sleep notice, so a stuck or
+hostile `powerd` can delay a sleep by 25 s at most and cannot keep the machine awake against a request, and the
+`power` call stamps each request with the caller's pid so one process cannot release another's assertion or
+answer its notices. The power port's ring records are not fuzzed yet.
 
 ## Limits
 

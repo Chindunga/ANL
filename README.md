@@ -104,7 +104,7 @@ Everything below runs in QEMU only; the full list is in [CHANGELOG.md](CHANGELOG
   built into the kernel image, confined by the IOMMU; a hot-plugged NVMe drive gets its own driver process). Disks, USB
   sticks, keyboard and mouse reports and the sound ring are reached through checked mailboxes, and a driver crash is a
   restart, not a kernel failure: the disk request that finds its driver gone brings it back and is sent again.
-  [USERSPACE-MIGRATION.md](docs/USERSPACE-MIGRATION.md) has what comes next (the network stack now runs in the `netd` service; file systems are next).
+  [USERSPACE-MIGRATION.md](docs/USERSPACE-MIGRATION.md) has what comes next (the network stack runs in the `netd` service, the parsers for foreign disks in `fsd`, and the sleep and wake policy in the `powerd` daemon; see [POWER.md](docs/POWER.md)).
 - **Storage:** block cache with read-ahead, asynchronous requests and an IO scheduler, access lists, extended attributes and
   quotas, file locks and change watches, encrypted data disks with key rotation and secure erase, checks for every format,
   TRIM, SMART, NVMe hot plug, and encrypted incremental backups (`backup`).

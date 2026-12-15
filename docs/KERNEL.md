@@ -909,6 +909,35 @@ Everything `fsd` writes is untrusted: entry names lose control characters and sl
 a damaged control block, an unmapped buffer or 15 s without progress ends it. The call fails with a device
 error; the next call starts a new `fsd` (3 times at most). Ending a volume's `fsd` from the shell does the same.
 
+## Scheduling servers
+
+The kernel marks each server it starts (`proc::mark_service`: the ring-3 drivers, `netd`, `fsd`, the media
+decoder, `powerd`). A server runs in the high class at least. When a message or a nudge makes one ready,
+`kick_idle` looks at the busy application processors as well as the idle ones: if the server outranks what a
+CPU runs by a whole class, that CPU gets a reschedule interrupt with a per-CPU request flag and switches at
+once. Without the flag a reschedule interrupt leaves a busy CPU alone, so ordinary wake-ups do not cut time
+slices short. Waiting tasks age once per tick, not once per scheduler pass, so these extra passes do not wash
+out nice shares.
+
+The other direction: kernel code that waits on a server (`netd` requests, `fsd` transfers, the media decoder)
+sleeps in `proc::doze`, a `hlt` that a server ends by ringing the doorbell, `msg_send` to pid 0. Only marked
+servers may ring it (others get `Perm`); a ring sends CPU 0 a reschedule interrupt. So an answer is picked up
+when it is written, not at the next 10 ms tick.
+
+The time from wake-up to running is measured for servers (TSC, calibrated against the timer): `mem_stat` 32 to
+34 give the count, average and worst in microseconds, 35 the busy CPUs preempted, 36 the doorbell rings.
+`drivers` prints them; `net` adds the time `netd` takes for requests it answers without the network.
+
+## The power port and `powerd`
+
+The sleep and wake policy runs in `powerd`, see [POWER.md](POWER.md). The kernel side is `pwrport.rs`. The
+`power` system call runs with the scheduler locked, so it only queues requests and reads answers in a shared
+table; the main loop moves them to and from `powerd` each pass, together with input activity (at most once a
+second), the local minute and the daily schedule. Every answer from `powerd` is checked: an ack token that is not
+the current one is ignored, a notice goes only to a process that used the port, an answer only to the process
+that asked, and broken ring counters or an unmapped buffer end `powerd` (a sleep it was holding goes ahead).
+Settings (`POWER_SET`) are checked against the table in `abi/poweripc.rs` and stored by the kernel.
+
 ## Inbound firewall and DNS cache
 
 Frames from the network card pass an inbound IPv4 filter before they reach the stack (`drivers/stack.rs`,

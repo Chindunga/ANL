@@ -56,6 +56,10 @@ pub trait Host {
     fn sleep(&mut self, _secs: u64) -> Result<String, String> { Err(String::from("sleep is not supported on this host")) }
     /// Sleep support and history, for `power status`.
     fn power_status(&self) -> Vec<String> { Vec::new() }
+    /// The power daemon's state, settings, hooks and assertions, for `pmset -g`.
+    fn power_report(&self) -> Vec<String> { Vec::new() }
+    /// Checks a power setting and passes it to the power daemon; returns the key's canonical name.
+    fn power_set(&mut self, _key: &str, _value: u64) -> Result<String, String> { Err(String::from("no power daemon on this host")) }
     /// Starts a user-mode program image; returns its pid.
     fn spawn(&mut self, _name: &str, _image: &[u8], _uid: u32, _user: &str) -> Result<u32, String> { Err(String::from("this host cannot run programs")) }
     fn tasks(&self) -> Vec<String> { Vec::new() }
@@ -119,6 +123,8 @@ pub struct Session<D: BlockDevice, H: Host> {
 
 /// Daily sleep/wake schedule (`sleep=HH:MM`, `wake=HH:MM`).
 pub const POWER_FILE: &str = "/etc/aura/power";
+/// Power daemon settings (`pmset`): `key=value` lines.
+pub const PMSET_FILE: &str = "/etc/aura/pmset";
 
 /// "HH:MM" -> minutes after midnight.
 pub fn hhmm(s: &str) -> Option<u32> {
@@ -1483,6 +1489,40 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 }
                 Some("status") => out.extend(self.host.power_status()),
                 Some(_) => out.push(err(name, "usage: power [off | sleep [s] | schedule ... | status]")),
+            },
+            PMSET => match a.first().copied() {
+                None | Some("-g") => {
+                    out.push(format!("{}Power management  -  pmset", style::HEAD));
+                    out.extend(self.host.power_report());
+                }
+                Some("sleepnow") => {
+                    let secs = match a.get(1).map(|v| v.parse::<u64>()) {
+                        None => 30, Some(Ok(v)) if (5..=86_400).contains(&v) => v,
+                        _ => { out.push(err(name, "usage: pmset sleepnow [seconds 5..86400]  (default 30)")); return; }
+                    };
+                    let _ = self.fs.sync();
+                    match self.host.sleep(secs) {
+                        Ok(m) => out.push(format!("{}{}", style::OK, m)),
+                        Err(e) => out.push(err(name, e)),
+                    }
+                }
+                Some(key) if a.len() == 2 => {
+                    if !self.me.admin { out.push(err(name, "only the admin can change power settings")); return; }
+                    let Ok(v) = a[1].parse::<u64>() else { out.push(err(name, "the value is a whole number")); return; };
+                    let k = match self.host.power_set(key, v) { Ok(k) => k, Err(e) => { out.push(err(name, &e)); return; } };
+                    // Stored as `key=value` lines, read by the kernel when it starts powerd.
+                    let mut lines: Vec<String> = self.fs.read_file(&Cred::KERNEL, PMSET_FILE).ok()
+                        .map(|b| String::from_utf8_lossy(&b).lines().filter(|l| l.split('=').next() != Some(k.as_str())).map(String::from).collect())
+                        .unwrap_or_default();
+                    lines.push(format!("{}={}", k, v));
+                    let body: String = lines.iter().map(|l| format!("{}\n", l)).collect();
+                    let r = if self.fs.stat(&Cred::KERNEL, PMSET_FILE).is_ok() { self.fs.write_file(&Cred::KERNEL, PMSET_FILE, body.as_bytes(), false) }
+                            else { self.fs.provision_file(PMSET_FILE, 0, aurafs::Sphere::System, aurafs::NodeKind::File, body.as_bytes()).map(|_| ()) };
+                    fs_try!(r);
+                    let _ = self.fs.sync();
+                    out.push(format!("{}{} = {} (powerd told; kept in {})", style::OK, k, v, PMSET_FILE));
+                }
+                Some(_) => out.push(err(name, "usage: pmset [-g] | pmset sleepnow [s] | pmset <setting> <value>  (admin)")),
             },
             CHECK if a.first() == Some(&"repair") => {
                 if !c.admin { out.push(err(name, "only the admin can repair volumes")); return; }

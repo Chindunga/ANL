@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 9;
+pub const ABI_MINOR: u32 = 10;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,6 +185,29 @@ pub const UNVEIL_MAX: usize = 16;
 /// Threads share the ids and children inherit them. Errors: `Perm`, `Inval` (bad mode or no such account).
 pub const SYS_SETUID: u64 = 0xac;
 pub const SETUID_EFFECTIVE: u64 = 0;
+/// `power(op, a, b, name)` (ABI 1.10): requests to the power daemon (`powerd`), which owns the sleep and wake
+/// policy. The kernel stamps each request with the caller's pid and returns a ticket; collect the answer with
+/// `POWER_RESULT` (`Again` while it is on its way). Ops: `POWER_ASSERT` (a = kind `POWER_KIND_*`, b = timeout
+/// in ms or 0, name = 32-byte buffer naming it; value: the assertion id), `POWER_RELEASE` (a = id),
+/// `POWER_HOOK` (a = 1 to get sleep and wake notices as messages from pid 0, 0 to stop), `POWER_ACK` (a = the
+/// notice's sequence number; returns 0 at once), `POWER_SET` (admin: a = value, name = key), `POWER_SLEEP`
+/// (admin: a = seconds until the RTC alarm), `POWER_RESULT` (a = ticket), `POWER_STATUS` (a = buffer, b =
+/// its size; copies `powerd`'s status text, returns its length). Errors: `Srch` (no power daemon), `Perm`,
+/// `Again` (too many requests on their way, or no answer yet), `Inval`, `Fault`.
+pub const SYS_POWER: u64 = 0xad;
+pub const POWER_ASSERT: u64 = 1;
+pub const POWER_RELEASE: u64 = 2;
+pub const POWER_HOOK: u64 = 3;
+pub const POWER_ACK: u64 = 4;
+pub const POWER_SET: u64 = 5;
+pub const POWER_SLEEP: u64 = 6;
+pub const POWER_RESULT: u64 = 16;
+pub const POWER_STATUS: u64 = 17;
+pub const POWER_KIND_IDLE: u64 = 0;
+pub const POWER_KIND_SYSTEM: u64 = 1;
+pub const POWER_KIND_DISPLAY: u64 = 2;
+/// Requests one process may have on their way at once.
+pub const POWER_PENDING_MAX: usize = 16;
 pub const SETUID_ALL: u64 = 1;
 /// The `getid` selectors for the real and saved user ids (ABI 1.9).
 pub const ID_RUID: u64 = 12;
@@ -259,6 +282,7 @@ pub const fn since(nr: u64) -> Option<u32> {
         SYS_PIPE_CREATE | SYS_SOCK_LISTEN | SYS_SOCK_CONNECT | SYS_SOCK_ACCEPT | SYS_RESTRICT | SYS_ABI_QUERY | SYS_CALL_ASYNC => 7,
         SYS_UNVEIL => 8,
         SYS_SETUID => 9,
+        SYS_POWER => 10,
         _ => return None,
     })
 }
@@ -276,7 +300,7 @@ pub const fn needs(nr: u64, a3: u64, a4: u64) -> u32 {
         SYS_SPAWN if a3 & SPAWN_PATH != 0 => ALLOW_PROC | ALLOW_FILES,
         SYS_SPAWN | SYS_THREAD => ALLOW_PROC,
         SYS_KILL | SYS_SIGACTION | SYS_SETPGID | SYS_SETSID | SYS_NICE | SYS_SETPRIO | SYS_AFFINITY => ALLOW_SIGNAL,
-        SYS_MSG_SEND | SYS_MSG_RECV | SYS_CHAN_CREATE | SYS_CHAN_WRITE | SYS_CHAN_READ | SYS_CHAN_WAIT | SYS_HANDLE_CLOSE | SYS_PIPE_CREATE => ALLOW_IPC,
+        SYS_MSG_SEND | SYS_MSG_RECV | SYS_CHAN_CREATE | SYS_CHAN_WRITE | SYS_CHAN_READ | SYS_CHAN_WAIT | SYS_HANDLE_CLOSE | SYS_PIPE_CREATE | SYS_POWER => ALLOW_IPC,
         SYS_SOCK_LISTEN | SYS_SOCK_CONNECT | SYS_SOCK_ACCEPT => ALLOW_SOCKET,
         SYS_SVC_REPORT => ALLOW_SERVICE,
         SYS_DEV | SYS_CFG | SYS_MAP | SYS_DMA | SYS_PHYS | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE | SYS_NIC | SYS_BLK | SYS_SND | SYS_USB | SYS_PIO => ALLOW_DRIVER,
@@ -366,6 +390,13 @@ pub const STAT_BC_DEV_READS: u64 = 28;
 pub const STAT_IO_SERVED: u64 = 29;
 pub const STAT_IO_DEFERRED: u64 = 30;
 pub const STAT_AIO_DONE: u64 = 31;
+/// Servers' wake-to-run latency (ABI 1.9): wake-ups measured, average and worst in microseconds; reschedule
+/// interrupts that preempted a busy CPU for a woken server; kernel doorbell rings.
+pub const STAT_WAKES: u64 = 32;
+pub const STAT_WAKE_AVG_US: u64 = 33;
+pub const STAT_WAKE_MAX_US: u64 = 34;
+pub const STAT_PREEMPTS: u64 = 35;
+pub const STAT_BELLS: u64 = 36;
 /// No new mapping may take the pages promised to all processes past this (four times the user budget).
 pub const COMMIT_LIMIT_PAGES: u64 = 4 * USER_BUDGET_PAGES;
 /// `pageout` flag: also move pages that do not compress (they wait uncompressed for the disk).
@@ -696,7 +727,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_CLOCK, name: "clock", args: "which", class: Class::Time, who: Who::Any, about: "0 monotonic ms, 1 Unix seconds" },
     Sys { nr: SYS_MEM_GROW, name: "mem_grow", args: "pages", class: Class::Memory, who: Who::Any, about: "map zeroed anonymous pages; returns their address" },
     Sys { nr: SYS_MEM_INFO, name: "mem_info", args: "", class: Class::Memory, who: Who::Any, about: "pages mapped to the caller, and the anonymous quota" },
-    Sys { nr: SYS_MSG_SEND, name: "msg_send", args: "pid, ptr, len", class: Class::Ipc, who: Who::Any, about: "queue a message for a process of the same user (or from the admin)" },
+    Sys { nr: SYS_MSG_SEND, name: "msg_send", args: "pid, ptr, len", class: Class::Ipc, who: Who::Any, about: "queue a message for a process of the same user (or from the admin); pid 0 rings the kernel's doorbell, for servers the kernel started only (no data, ABI 1.9)" },
     Sys { nr: SYS_MSG_RECV, name: "msg_recv", args: "buf, cap", class: Class::Ipc, who: Who::Any, about: "take the oldest message; sender pid first (4 bytes); timeout ms in the third argument blocks (ABI 1.2)" },
     Sys { nr: SYS_GETRANDOM, name: "getrandom", args: "buf, len", class: Class::Process, who: Who::Any, about: "fill a buffer (up to 256 bytes) from the kernel's ChaCha20 generator, seeded from the CPU generator mixed with the entropy pool, or the pool alone (ABI 1.2; never NoSys since 1.7)" },
     Sys { nr: SYS_KILL, name: "kill", args: "pid, sig", class: Class::Process, who: Who::Any, about: "send a signal (0 or 9 ends it; 1, 2, 10, 12, 15, 17 run its handler or default action) to a process of the same user (admin: any user process); KILL_GROUP: pid is a process group; drivers, the kernel and initd are protected" },
@@ -731,10 +762,11 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_RESTRICT, name: "restrict", args: "allow, flags", class: Class::Process, who: Who::Any, about: "system-call filter: keep only the groups of calls in allow (ALLOW_* bits; the set only shrinks, threads share it, children inherit it); others return Perm, or with RESTRICT_KILL end the process with code -31; returns the set in force (ABI 1.7)" },
     Sys { nr: SYS_UNVEIL, name: "unveil", args: "path, len, mode", class: Class::Process, who: Who::Any, about: "path limits: once a process names a path, files outside the paths it named cannot be reached (UNVEIL_READ, UNVEIL_WRITE, 0 hides; the longest match decides; up to 16); unveil(0, 0, 0) locks them; threads share them, children inherit them (ABI 1.8)" },
     Sys { nr: SYS_SETUID, name: "setuid", args: "mode, uid", class: Class::Process, who: Who::Any, about: "change user ids: SETUID_EFFECTIVE switches the effective id, SETUID_ALL sets real, effective and saved ids (gives up the rest); without admin rights only to an id already held; threads share them, children inherit them (ABI 1.9)" },
+    Sys { nr: SYS_POWER, name: "power", args: "op, a, b, name", class: Class::Service, who: Who::Any, about: "ask the power daemon: hold or release a sleep assertion, register for sleep and wake notices and acknowledge them, change a setting or sleep now (admin), collect an answer by its ticket, read the power status (ABI 1.10)" },
     Sys { nr: SYS_MSYNC, name: "msync", args: "addr", class: Class::Memory, who: Who::Any, about: "write a file mapping made with MAP_WRITEBACK back to its file, with the caller's write rights; the file keeps its length (ABI 1.5)" },
     Sys { nr: SYS_SHM_OPEN, name: "shm_open", args: "name, len, pages, flags", class: Class::Memory, who: Who::Any, about: "create (SHM_CREATE, SHM_EXCL) or open a named shared object of the caller's user; returns its id" },
     Sys { nr: SYS_SHM_UNLINK, name: "shm_unlink", args: "name, len", class: Class::Memory, who: Who::Any, about: "remove a shared object's name; its pages are freed when the last mapping goes" },
-    Sys { nr: SYS_MEM_STAT, name: "mem_stat", args: "which", class: Class::Memory, who: Who::Any, about: "0 user pages in use, 1 system budget, 2 caller mapped pages, 3 caller regions, 4 out-of-memory kills, 5 demand faults, 6 shared pages, 7 free kernel heap in pages, 8 caller pages in swap, 9 swap bytes, 10 swap-ins, 11 caller huge pages, 12 pages reclaimed under pressure, 13 pages on disk, 14 disk reads, 15 disk writes, 16 TLB shootdowns, 23-28 block cache hits, misses, blocks read ahead, read-ahead used, blocks held, device read requests, 29-31 service requests served, deferred to the next pass, asynchronous answers delivered" },
+    Sys { nr: SYS_MEM_STAT, name: "mem_stat", args: "which", class: Class::Memory, who: Who::Any, about: "0 user pages in use, 1 system budget, 2 caller mapped pages, 3 caller regions, 4 out-of-memory kills, 5 demand faults, 6 shared pages, 7 free kernel heap in pages, 8 caller pages in swap, 9 swap bytes, 10 swap-ins, 11 caller huge pages, 12 pages reclaimed under pressure, 13 pages on disk, 14 disk reads, 15 disk writes, 16 TLB shootdowns, 23-28 block cache hits, misses, blocks read ahead, read-ahead used, blocks held, device read requests, 29-31 service requests served, deferred to the next pass, asynchronous answers delivered, 32-34 server wake-ups measured, average and worst wake-to-run latency in microseconds, 35 busy CPUs preempted for a woken server, 36 kernel doorbell rings" },
     Sys { nr: SYS_PAGEOUT, name: "pageout", args: "addr, len, flags", class: Class::Memory, who: Who::Any, about: "compress idle anonymous pages of the caller into the in-memory swap, returns pages moved" },
     Sys { nr: SYS_SVC_REPORT, name: "svc_report", args: "ptr, len", class: Class::Service, who: Who::Any, about: "service manager only: publish the unit table that `services` shows (at most 2048 bytes, ABI 1.5)" },
     Sys { nr: SYS_DEV, name: "dev", args: "buf, cap", class: Class::Driver, who: Who::Driver, about: "granted device ids, BARs and how its interrupt is wired" },
@@ -795,6 +827,6 @@ mod tests {
             assert!(TABLE[..i].iter().all(|d| d.nr != c.nr && d.name != c.name), "{} twice", c.name);
         }
         assert_eq!(since(0x01), None);
-        assert_eq!(since(SYS_SETUID), Some(ABI_MINOR));
+        assert_eq!(since(SYS_POWER), Some(ABI_MINOR));
     }
 }

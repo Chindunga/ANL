@@ -18,6 +18,8 @@ media = { package = "aurora-media", path = "../media" }
 vfs = { package = "aurora-vfs", path = "../vfs" }
 aurafs = { path = "../aurafs" }
 # The TCP/IP stack for netd (network packets are parsed outside the kernel).
+# The sleep and wake policy engine for powerd; "powercore" so it does not clash with the powerd program.
+powercore = { package = "powerd", path = "../powerd" }
 smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "proto-dns", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4", "socket-dns"] }
 
 [features]

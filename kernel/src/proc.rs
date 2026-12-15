@@ -121,6 +121,9 @@ struct Task {
     notify_exit: bool, exit_told: bool,
     /// A `nudge` arrived while the task was awake: its next `sleep` returns at once (no lost wake-up).
     nudged: bool,
+    /// A server the kernel started (driver, netd, fsd, mediad, a system daemon): its wake-ups preempt ordinary
+    /// work, and it may ring the kernel's doorbell. When it was last made ready by a message or a nudge (TSC).
+    service: bool, woke_tsc: u64,
     /// Signals (on the process leader): pending bits, handlers (0 default, 1 ignore, else an address), the
     /// trampoline the kernel enters, and whether a handler is running. Process group and session ids.
     sig_pending: u32, sig_handlers: [u64; 32], sig_tramp: u64, in_handler: bool, pgid: u32, sid: u32,
@@ -151,6 +154,8 @@ struct Sched {
     /// capped at 100 and floored at 0. Real-time tasks run first only while it is above 0, so over any stretch
     /// they get at most about 95% of the CPU (19 ticks in 20), wherever a second starts.
     rt_credit: [i64; MAXCPU], vclock: [u64; MAXCPU],
+    /// The tick in which each CPU last aged its waiting tasks (once per tick, however often it switches).
+    aged: [u64; MAXCPU],
     /// Earliest timeout of a sleeping or waiting task (the per-tick scan only runs once it has passed), and
     /// whether some task waits for a child.
     next_wake: u64, child_wait: bool,
@@ -158,7 +163,7 @@ struct Sched {
 static SCHED: spin::Mutex<Sched> = spin::Mutex::new(Sched {
     tasks: [const { None }; MAX], cur: [0; MAXCPU], idle: [usize::MAX; MAXCPU],
     next_pid: 2, switches: 0, busy: [0; MAXCPU], quiet: [0; MAXCPU], load: [0; MAXCPU], load_ready: [false; MAXCPU],
-    rt_credit: [100; MAXCPU], vclock: [0; MAXCPU],
+    rt_credit: [100; MAXCPU], vclock: [0; MAXCPU], aged: [u64::MAX; MAXCPU],
     next_wake: 0, child_wait: false,
 });
 pub static SCHED_PASSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -166,6 +171,50 @@ pub static TIMER_SCANS: core::sync::atomic::AtomicU64 = core::sync::atomic::Atom
 /// Set when a task was made ready; the next scheduler pass sends idle application processors a reschedule interrupt.
 static KICK: AtomicBool = AtomicBool::new(false);
 static PARKING: AtomicBool = AtomicBool::new(false);
+/// The kernel's doorbell: a server rang it (`msg_send` to pid 0) since the kernel last looked.
+static BELL: AtomicBool = AtomicBool::new(false);
+/// Per CPU: a ready server outranks the running task, so the next reschedule interrupt switches.
+static PREEMPT_ASK: [AtomicBool; MAXCPU] = [const { AtomicBool::new(false) }; MAXCPU];
+pub static BELLS: AtomicU64 = AtomicU64::new(0);
+/// Reschedule interrupts sent to a busy CPU because a woken server outranked what ran there.
+pub static PREEMPTS: AtomicU64 = AtomicU64::new(0);
+/// Wake-to-run latency of servers woken by a message or a nudge: count, sum and worst (TSC cycles).
+pub static WAKES: AtomicU64 = AtomicU64::new(0);
+static WAKE_SUM: AtomicU64 = AtomicU64::new(0);
+static WAKE_MAX: AtomicU64 = AtomicU64::new(0);
+/// (tick, TSC) when the scheduler first ran, to turn TSC cycles into microseconds.
+static TSC_REF: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
+
+fn rdtsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
+/// TSC cycles per microsecond, measured against the timer since boot (0 until a second has passed).
+pub fn tsc_per_us() -> u64 {
+    let (t0, c0) = (TSC_REF.0.load(Ordering::Relaxed), TSC_REF.1.load(Ordering::Relaxed));
+    let t = TICKS.load(Ordering::Relaxed);
+    if c0 == 0 || t < t0 + 100 { return 0; }
+    rdtsc().saturating_sub(c0) / ((t - t0) * 10_000)
+}
+/// Cycles as microseconds (0 while the TSC rate is not known yet).
+pub fn tsc_us(cycles: u64) -> u64 { match tsc_per_us() { 0 => 0, r => cycles / r } }
+/// (wake-ups measured, average and worst wake-to-run latency in microseconds) of servers.
+pub fn wake_latency() -> (u64, u64, u64) {
+    let n = WAKES.load(Ordering::Relaxed);
+    (n, if n == 0 { 0 } else { tsc_us(WAKE_SUM.load(Ordering::Relaxed) / n) }, tsc_us(WAKE_MAX.load(Ordering::Relaxed)))
+}
+
+/// Marks a process the kernel started as a server: the high class, wake-up preemption and the doorbell.
+pub fn mark_service(pid: u32) {
+    without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, pid) { t.service = true; t.prio = t.prio.max(sysabi::PRIO_HIGH as u8); } })
+}
+
+/// Waits for the next interrupt unless a server rang the doorbell since the last look. For kernel code that
+/// waits on a server: the server's answer ends the wait at once instead of at the next timer tick.
+pub fn doze() {
+    x86_64::instructions::interrupts::disable();
+    if BELL.swap(false, Ordering::AcqRel) { x86_64::instructions::interrupts::enable(); return; }
+    // `sti; hlt` with nothing in between: a doorbell interrupt that arrives now still ends the halt.
+    x86_64::instructions::interrupts::enable_and_hlt();
+    BELL.store(false, Ordering::Release);
+}
 /// Account of the service manager and the services it starts ("system").
 pub const SERVICE_UID: u32 = 901;
 /// Pid of the running service manager (initd), 0 when none. Nobody may end it.
@@ -201,7 +250,7 @@ fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
         nice: 0, vrun: 0, app: false,
         parent: 0, group: pid, share: 0, prio: 1, wait: 0, cpu_limit: 0, tls: 0, svc: 0, hbase: 0, req2: (0, 0), nowait: 0, guard: false, pagein: 0, pwait: (0, 0, 0),
         heap: 0, mbox: [[0; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [0; sysabi::MSG_DEPTH], mhead: 0, mcount: 0,
-        notify_exit: false, exit_told: false, nudged: false,
+        notify_exit: false, exit_told: false, nudged: false, service: false, woke_tsc: 0,
         sig_pending: 0, sig_handlers: [0; 32], sig_tramp: 0, in_handler: false, pgid: pid, sid: pid,
         cwait: [0; sysabi::WAIT_MAX], cmail: false, cuntil: 0, hclosed: false, allow: sysabi::ALLOW_ALL, strict: false, veil: None, call_at: 0 }
 }
@@ -361,7 +410,12 @@ extern "sysv64" fn resched_rust(rsp: u64) -> u64 {
     smp::eoi();
     let cpu = smp::cpu();
     let Some(mut s) = SCHED.try_lock() else { return rsp };
-    if s.cur[cpu] != s.idle[cpu] || PARKING.load(Ordering::Relaxed) { return rsp; }
+    // CPU 0 is only woken (the kernel's doorbell); an application processor looks for the best task, which may
+    // be a woken server that outranks the one it was running.
+    if cpu == 0 || PARKING.load(Ordering::Relaxed) { return rsp; }
+    // A busy CPU switches only when `kick_idle` asked for it, so ordinary wake-ups keep nice shares intact.
+    let asked = cpu < MAXCPU && PREEMPT_ASK[cpu].swap(false, Ordering::AcqRel);
+    if s.cur[cpu] != s.idle[cpu] && !asked { return rsp; }
     switch(&mut s, cpu, rsp)
 }
 
@@ -372,6 +426,7 @@ extern "sysv64" fn apic_timer_rust(rsp: u64) -> u64 {
 }
 
 fn tick(cpu: usize, rsp: u64) -> u64 {
+    if cpu == 0 && TSC_REF.1.load(Ordering::Relaxed) == 0 { TSC_REF.0.store(TICKS.load(Ordering::Relaxed), Ordering::Relaxed); TSC_REF.1.store(rdtsc(), Ordering::Relaxed); }
     let Some(mut s) = SCHED.try_lock() else { return rsp };
     let c = s.cur[cpu];
     let (idle, rt) = match s.tasks[c].as_mut() {
@@ -464,8 +519,12 @@ fn switch(s: &mut Sched, cpu: usize, rsp: u64) -> u64 {
         }
     }
     if next != usize::MAX {
+        // Waiting counts in ticks, not passes: extra passes (a woken server preempting, a task blocking) must not
+        // age the others faster, or the wait bonus would wash out nice shares.
+        let age = cpu < MAXCPU && s.aged[cpu] != now;
+        if age { s.aged[cpu] = now; }
         for i in 0..MAX {
-            let ok = s.tasks[i].as_ref().is_some_and(|t| eligible(t, cpu, user_cpus));
+            let ok = age && s.tasks[i].as_ref().is_some_and(|t| eligible(t, cpu, user_cpus));
             if let Some(t) = s.tasks[i].as_mut() { if i == next { t.wait = 0; } else if ok { t.wait = t.wait.saturating_add(1); } }
         }
     }
@@ -498,8 +557,16 @@ fn kick_idle(s: &Sched, cpu: usize, next: usize) {
     if PARKING.load(Ordering::Relaxed) { return; }
     let user_cpus = smp::online() > 1;
     for c in 1..smp::online().min(MAXCPU) {
-        if c == cpu || s.idle[c] == usize::MAX || s.cur[c] != s.idle[c] { continue; }
-        if s.tasks.iter().enumerate().any(|(i, t)| i != next && t.as_ref().is_some_and(|t| eligible(t, c, user_cpus))) { smp::resched(c); }
+        if c == cpu || s.idle[c] == usize::MAX { continue; }
+        if s.cur[c] == s.idle[c] {
+            if s.tasks.iter().enumerate().any(|(i, t)| i != next && t.as_ref().is_some_and(|t| eligible(t, c, user_cpus))) { smp::resched(c); }
+            continue;
+        }
+        // A busy CPU is interrupted when a ready server is a whole class above the task it runs.
+        let Some(running) = s.tasks[s.cur[c]].as_ref().map(|t| score(t, s.rt_credit[c] > 0)) else { continue };
+        let best = s.tasks.iter().enumerate().filter(|(i, _)| *i != next)
+            .filter_map(|(_, t)| t.as_ref()).filter(|t| t.service && eligible(t, c, user_cpus)).map(|t| score(t, s.rt_credit[c] > 0)).max();
+        if best.is_some_and(|b| b >= running + 16) { PREEMPTS.fetch_add(1, Ordering::Relaxed); PREEMPT_ASK[c].store(true, Ordering::Release); smp::resched(c); }
     }
 }
 /// Sends the pending reschedule interrupts now (for wake-ups made outside a scheduler pass).
@@ -573,6 +640,13 @@ fn run(s: &mut Sched, cpu: usize, next: usize) -> u64 {
     }
     unsafe { x86_64::registers::model_specific::FsBase::write(x86_64::VirtAddr::new(t.tls)); }
     if next != prev { s.switches += 1; }
+    if t.woke_tsc != 0 {
+        let lat = rdtsc().saturating_sub(t.woke_tsc);
+        t.woke_tsc = 0;
+        WAKES.fetch_add(1, Ordering::Relaxed);
+        WAKE_SUM.fetch_add(lat, Ordering::Relaxed);
+        WAKE_MAX.fetch_max(lat, Ordering::Relaxed);
+    }
     s.cur[cpu] = next;
     if s.tasks[next].as_ref().is_some_and(|t| t.sig_pending != 0 && t.pid != 0 && !t.idle && t.share == 0 && t.rsp != 0) {
         deliver(s, next, unsafe { &mut *(nrsp as *mut Frame) });
@@ -701,6 +775,33 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             // The whole process: every thread, now and later (new threads copy the leader).
             for x in s.tasks.iter_mut().flatten() { if x.group == g { x.allow = allow; x.strict = strict; } }
             f.rax = allow as u64;
+            rsp
+        }
+        sysabi::SYS_POWER => {
+            let t = s.tasks[cur].as_ref().unwrap();
+            // The process (its leader's pid) is the client; the kernel and drivers are not clients.
+            let (g, admin) = (t.group, t.uid == 0);
+            if t.pid == 0 || t.idle || crate::udrv::granted(t.pid) { f.rax = Errno::Perm.ret(); return rsp; }
+            let sp = t.sp().unwrap();
+            if f.rdi == sysabi::POWER_STATUS {
+                let (ptr, cap) = (f.rsi, f.rdx.min(crate::pwrport::ipc::STATUS_MAX as u64));
+                let mut buf = alloc::vec![0u8; cap as usize];
+                let n = crate::pwrport::status_bytes(&mut buf);
+                if n > 0 && !sp.user_buffer(ptr, n as u64, true) { f.rax = Errno::Fault.ret(); return rsp; }
+                for (i, b) in buf[..n].iter().enumerate() { unsafe { *(sp.translate_w(ptr + i as u64).unwrap() as *mut u8) = *b; } }
+                f.rax = n as u64;
+                return rsp;
+            }
+            let mut name = [0u8; crate::pwrport::ipc::NAME];
+            if matches!(f.rdi, sysabi::POWER_ASSERT | sysabi::POWER_SET) {
+                let ptr = f.r10;
+                if !sp.user_buffer(ptr, name.len() as u64, false) { f.rax = Errno::Fault.ret(); return rsp; }
+                for (i, b) in name.iter_mut().enumerate() { *b = unsafe { *(sp.translate(ptr + i as u64).unwrap() as *const u8) }; }
+                // Always a terminated, printable name.
+                name[crate::pwrport::ipc::NAME - 1] = 0;
+                if crate::pwrport::ipc::name_text(&name).is_empty() && name[0] != 0 { f.rax = Errno::Inval.ret(); return rsp; }
+            }
+            f.rax = crate::pwrport::call(g, admin, f.rdi, f.rsi, f.rdx, name);
             rsp
         }
         sysabi::SYS_SETUID => {
@@ -913,6 +1014,15 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             };
             if !ok { f.rax = Errno::Perm.ret(); return rsp; }
             if len == 0 || len > sysabi::MSG_MAX as u64 { f.rax = Errno::MsgSize.ret(); return rsp; }
+            if to == 0 {
+                // The kernel's doorbell: only servers it started may ring it. It carries no data.
+                if !s.tasks[cur].as_ref().unwrap().service { f.rax = Errno::Perm.ret(); return rsp; }
+                BELL.store(true, Ordering::Release);
+                BELLS.fetch_add(1, Ordering::Relaxed);
+                smp::wake_bsp();
+                f.rax = 0;
+                return rsp;
+            }
             let mut buf = [0u8; sysabi::MSG_MAX];
             {
                 let sp = s.tasks[cur].as_ref().unwrap().sp().unwrap();
@@ -1398,6 +1508,11 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                 sysabi::STAT_SCHED_PASSES => SCHED_PASSES.load(Ordering::Relaxed),
                 sysabi::STAT_TIMER_SCANS => TIMER_SCANS.load(Ordering::Relaxed),
                 sysabi::STAT_RESCHEDS => smp::RESCHEDS.load(Ordering::Relaxed),
+                sysabi::STAT_WAKES => wake_latency().0,
+                sysabi::STAT_WAKE_AVG_US => wake_latency().1,
+                sysabi::STAT_WAKE_MAX_US => wake_latency().2,
+                sysabi::STAT_PREEMPTS => PREEMPTS.load(Ordering::Relaxed),
+                sysabi::STAT_BELLS => BELLS.load(Ordering::Relaxed),
                 sysabi::STAT_COMMITTED => committed(&s),
                 sysabi::STAT_COMMIT_LIMIT => sysabi::COMMIT_LIMIT_PAGES,
                 sysabi::STAT_SYNC_RECLAIMED => SYNC_RECLAIMED.load(Ordering::Relaxed),
@@ -1449,6 +1564,7 @@ fn queue_message(dst: &mut Task, from: u32, data: &[u8]) -> bool {
         unsafe { (*(dst.rsp as *mut Frame)).rax = r; }
         if r == Errno::MsgSize.ret() { /* stays queued; the receiver's buffer was too small */ }
         dst.state = State::Ready; woke();
+        if dst.service { dst.woke_tsc = rdtsc(); }
     }
     if let State::ChanWait(_) = dst.state { if dst.cmail { restart_wait(dst); } }
     true
@@ -1792,7 +1908,7 @@ fn park_nudge(pid: u32) {
 fn wake_sleeper(s: &mut Sched, pid: u32) {
     if let Some(t) = find(s, pid) {
         match t.state {
-            State::Sleeping(u) if u != u64::MAX => { t.state = State::Ready; woke(); }
+            State::Sleeping(u) if u != u64::MAX => { t.state = State::Ready; woke(); if t.service { t.woke_tsc = rdtsc(); } }
             State::Sleeping(_) | State::Dead => {}
             _ => t.nudged = true,
         }

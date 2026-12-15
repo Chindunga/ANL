@@ -39,6 +39,9 @@ These are larger moves. Each needs the IPC paths to be fast enough first.
   [KERNEL.md](KERNEL.md#the-network-service-netd)); the firewall stays in the kernel, in front of it. Left
   for later: user programs do not reach the network yet (the `sock_*` calls are local), so there is no
   socket-to-message path to `netd` for them.
+- ~~Sleep and wake policy~~: done. `powerd` decides when to sleep, tells registered processes and waits for
+  their acknowledgements (see [POWER.md](POWER.md)); the kernel keeps ACPI S3 entry, resume and the devices, and
+  enforces its own deadline on every ack token.
 - **File systems**, first stage done: FAT12/16/32, exFAT, ext2/3/4, NTFS, ISO 9660 and APFS run in `fsd`, one
   process per volume (see [KERNEL.md](KERNEL.md#file-systems-of-other-disks-in-ring-3-fsd)). The kernel routes
   each call of a `/media` volume to its `fsd` and serves the sectors it asks for. Left in the kernel: AuraFS

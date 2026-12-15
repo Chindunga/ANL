@@ -102,6 +102,7 @@ impl<S: Sectors> RemoteVolume<S> {
         let pid = proc::spawn_held("fsd", image, FS_UID, "fs").map_err(|_| FsError::Io)?;
         proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC, None);
         proc::set_map_limit(pid, MAP_LIMIT_PAGES);
+        proc::mark_service(pid);
         proc::release(pid);
         STARTED.fetch_add(1, Ordering::Relaxed);
         let mut msg = vec![ipc::MSG_START];
@@ -122,7 +123,7 @@ impl<S: Sectors> RemoteVolume<S> {
                 match l.strip_prefix("fsd: ctl 0x") { Some(h) => ctl = u64::from_str_radix(h.trim(), 16).unwrap_or(0), None => notes.push(l) }
             }
             if !proc::alive(pid) || now_ms() - t0 > 3000 { self.kill(); return Err(FsError::Io); }
-            if ctl == 0 { x86_64::instructions::interrupts::enable_and_hlt(); }
+            if ctl == 0 { proc::doze(); }
         }
         self.ctl = ctl;
         let c = self.wait(|c| c.state != ipc::STATE_STARTING).ok_or(FsError::Io)?;
@@ -201,8 +202,8 @@ impl<S: Sectors> RemoteVolume<S> {
                     return None;
                 }
             }
-            // Spin briefly (fsd usually answers within microseconds), then let the CPU rest between looks.
-            if idle < 2048 { for _ in 0..64 { core::hint::spin_loop(); } } else { x86_64::instructions::interrupts::enable_and_hlt(); }
+            // Spin briefly (fsd usually answers within microseconds), then rest until fsd rings the doorbell.
+            if idle < 256 { for _ in 0..64 { core::hint::spin_loop(); } } else { proc::doze(); }
         }
     }
 

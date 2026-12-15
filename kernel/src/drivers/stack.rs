@@ -132,6 +132,8 @@ pub struct Net {
     pub firewall: Firewall,
     /// Frames from `netd` the kernel refused (bad length).
     pub tx_bad: u64,
+    /// Requests answered by `netd`, and their total and worst round trip (microseconds).
+    pub asked: u64, pub ask_us: u64, pub ask_max_us: u64,
     pid: u32,
     ctl: u64,
     rx_wr: u32, tx_rd: u32, log_rd: u32, fetch_ack: u32, req_seq: u32,
@@ -149,14 +151,14 @@ fn wait_until(pid: u32, ms: u64, mut done: impl FnMut() -> bool) -> bool {
         proc::serve_memory_only(pid);
         if done() { return true; }
         if now_ms().saturating_sub(t0) > ms { return false; }
-        x86_64::instructions::interrupts::enable_and_hlt();
+        proc::doze();
     }
 }
 
 impl Net {
     pub fn new(nic: UserNic) -> Net {
         let mut n = Net { nic, ip: [0; 4], prefix: 0, router: [0; 4], dns_server: [0; 4], server: [0; 4], lease: None, events: Vec::new(), serve: None,
-            firewall: Firewall::default(), tx_bad: 0, pid: 0, ctl: 0, rx_wr: 0, tx_rd: 0, log_rd: 0, fetch_ack: 0, req_seq: 0, restarts: 0, ended_at: 0 };
+            firewall: Firewall::default(), tx_bad: 0, asked: 0, ask_us: 0, ask_max_us: 0, pid: 0, ctl: 0, rx_wr: 0, tx_rd: 0, log_rd: 0, fetch_ack: 0, req_seq: 0, restarts: 0, ended_at: 0 };
         if let Err(e) = n.start() { n.events.push(format!("net: the network service did not start: {}", e)); }
         n
     }
@@ -170,6 +172,7 @@ impl Net {
         let pid = proc::spawn_held("netd", image, NET_UID, "net")?;
         proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC, None);
         proc::set_map_limit(pid, MAP_LIMIT_PAGES);
+        proc::mark_service(pid);
         proc::release(pid);
         let mut msg = vec![ipc::MSG_START];
         msg.extend_from_slice(&self.nic.mac);
@@ -320,6 +323,7 @@ impl Net {
         self.put(offset_of!(Ctl, req_seq), &self.req_seq.to_le_bytes());
         self.wake();
         let (pid, seq) = (self.pid, self.req_seq);
+        let t0 = unsafe { core::arch::x86_64::_rdtsc() };
         let mut answer = None;
         wait_until(pid, ms + 3000, || {
             self.poll();
@@ -331,6 +335,11 @@ impl Net {
             if self.pid == pid { self.lost("did not answer a request"); }
             return Err(String::from("the network service did not answer"));
         };
+        // Only requests netd answers from what it holds (no network round trip) measure the path to it.
+        if matches!(op, ipc::OP_DNS_LIST | ipc::OP_DNS_FLUSH | ipc::OP_SERVE | ipc::OP_UNSERVE) {
+            let us = proc::tsc_us(unsafe { core::arch::x86_64::_rdtsc() }.saturating_sub(t0));
+            self.asked += 1; self.ask_us += us; self.ask_max_us = self.ask_max_us.max(us);
+        }
         let len = (a.resp_len as usize).min(ipc::RESP_MAX);
         let mut data = vec![0u8; len];
         if len > 0 && !proc::peek(pid, a.resp_addr, &mut data) { self.lost("unmapped its answer buffer"); return Err(String::from("the network service stopped")); }
