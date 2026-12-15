@@ -29,6 +29,9 @@ pub fn ready(bdf: (u8, u8, u8)) -> bool {
 /// One USB host controller with a ring-3 driver.
 pub struct Host {
     pub bdf: (u8, u8, u8),
+    /// Controller type ("xhci", "ehci") and the prefix of its sticks' names ("usb", "usb-e0-").
+    pub kind: &'static str,
+    prefix: String,
     /// Last keyboard report (keys held), to turn reports into key presses.
     prev: [u8; 8],
     /// Driver pid the reports and sticks below belong to (a restarted driver starts its ring at 0).
@@ -41,7 +44,9 @@ pub struct Host {
 }
 
 impl Host {
-    pub fn new(bdf: (u8, u8, u8)) -> Host { Host { bdf, prev: [0; 8], pid: 0, changes: 0, changes_pid: 0, sticks: Vec::new() } }
+    pub fn new(bdf: (u8, u8, u8), kind: &'static str, prefix: String) -> Host {
+        Host { bdf, kind, prefix, prev: [0; 8], pid: 0, changes: 0, changes_pid: 0, sticks: Vec::new() }
+    }
 
     /// HID reports written since the last call (at most one ring's worth; older ones were overwritten).
     pub fn poll(&mut self) -> Vec<(Role, [u8; 8])> {
@@ -97,11 +102,11 @@ impl Host {
         true
     }
 
-    /// The sticks the driver serves now, named `usb<id>` (the driver's id for the device).
+    /// The sticks the driver serves now, named prefix + the driver's id for the device (`usb3`, `usb-e0-2`).
     pub fn current(&self) -> Vec<crate::ublk::UserBlock> {
         if !ready(self.bdf) { return Vec::new(); }
         let mut v = crate::ublk::discover(self.bdf).unwrap_or_default();
-        for d in v.iter_mut() { d.name = alloc::format!("usb{}", d.port()); }
+        for d in v.iter_mut() { d.name = alloc::format!("{}{}", self.prefix, d.port()); }
         v
     }
 }
@@ -112,4 +117,16 @@ pub fn resume(bdf: (u8, u8, u8)) {
         wr32(u, O_EPOCH, rd32(u, O_EPOCH).wrapping_add(1));
         wr32(b, crate::proc::sysabi::blk::O_EPOCH, rd32(b, crate::proc::sysabi::blk::O_EPOCH).wrapping_add(1));
     });
+}
+
+/// HID usage ID -> (plain, shifted) character.
+pub fn usage_char(u: u8) -> Option<(char, char)> {
+    Some(match u {
+        0x04..=0x1D => { let c = (b'a' + u - 0x04) as char; (c, c.to_ascii_uppercase()) }
+        0x1E..=0x26 => { let d = (b'1' + u - 0x1E) as char; (d, b"!@#$%^&*("[(u - 0x1E) as usize] as char) }
+        0x27 => ('0', ')'), 0x2C => (' ', ' '), 0x2D => ('-', '_'), 0x2E => ('=', '+'), 0x2F => ('[', '{'),
+        0x30 => (']', '}'), 0x31 => ('\\', '|'), 0x33 => (';', ':'), 0x34 => ('\'', '"'), 0x35 => ('`', '~'),
+        0x36 => (',', '<'), 0x37 => ('.', '>'), 0x38 => ('/', '?'),
+        _ => return None,
+    })
 }

@@ -3,13 +3,9 @@
 //! Intel HD Audio (output stream + codec setup). The TCP/IP stack is smoltcp (`stack.rs`).
 pub mod acpi;
 pub mod nic;
-pub mod ehci;
 pub mod mmio;
 pub mod pci;
 pub mod pci_caps;
 pub mod stack;
 pub mod tpm;
-pub mod uhci;
-pub mod usb;
-mod usb_config;
 pub mod usb4_auth;

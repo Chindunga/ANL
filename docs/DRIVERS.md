@@ -145,11 +145,11 @@ Real captures: [sign-in](screenshots/qemu-36-virtio-signin.png),
 ## Limits, plainly
 
 - In user mode: the two virtual display drivers, the e1000 Ethernet driver, the AHCI (SATA) and NVMe
-  storage drivers, the HD Audio driver and the xHCI USB driver. EHCI, UHCI and PS/2 are still in the kernel; [USERSPACE-MIGRATION.md](USERSPACE-MIGRATION.md)
-  has the order they move in.
+  storage drivers, the HD Audio driver, the xHCI, EHCI and UHCI USB drivers and the PS/2 keyboard and mouse
+  driver. [USERSPACE-MIGRATION.md](USERSPACE-MIGRATION.md) has what moves next.
 - Selection is boot-time PCI only. No live Plug and Play rebinding, driver
   update service, Windows `.sys` loading, or WDDM/KMDF/UMDF ABI compatibility.
-- The driver polls; there are no interrupts for user-mode drivers yet.
+- Drivers poll; only the PS/2 driver is woken by its interrupts (IRQ 1 and 12).
 - 2D only: no 3D (virgl or Venus), no hardware cursor, one scanout, fixed
   1280x800 (the size the firmware set).
 - Without a VT-d IOMMU a driver's device could still be told to DMA anywhere.
@@ -180,7 +180,7 @@ restarts and S3. After wake the kernel raises the epoch; the driver resets the
 adapter and acknowledges, then DHCP runs again. Frames are polled; there are no
 interrupts. Without an IOMMU a ring-3 driver can still make its device DMA to
 any memory, so this move removes driver code from the kernel but is not DMA
-isolation. The storage, sound and xHCI USB drivers have moved to ring 3 since (below).
+isolation. The storage, sound and USB drivers have moved to ring 3 since (below).
 
 ## AHCI (storage, ring 3)
 
@@ -313,4 +313,47 @@ replacement, and sticks that are still plugged in keep their mounts. After wake 
 raises both mailbox epochs and the driver resets the controller and enumerates the bus again.
 
 Limits: one xHCI controller, polled (input is read every 5 ms when the bus is idle), 512-byte-sector sticks
-only, no isochronous transfers. EHCI and UHCI are still in the kernel.
+only, no isochronous transfers.
+
+## EHCI and UHCI (USB 2.0 and 1.1, ring 3)
+
+`userland/src/bin/ehci.rs` and `userland/src/bin/uhci.rs` drive EHCI and UHCI controllers, one process per
+controller, built into the kernel image and started after the xHCI driver. They share the bus code in
+`userland/src/usbbus.rs` (addressing, descriptors, hubs, HID boot keyboards and mice, Bulk-Only mass
+storage) and serve the same `usb` and `blk` mailboxes as the xHCI driver; their sticks are named
+`usb-e<n>-<address>` and `usb-u<n>-<address>`.
+
+EHCI uses its memory BAR: an asynchronous schedule with one work QH for control and bulk transfers and a
+periodic schedule with one interrupt QH per HID device. It drives high-speed devices; full- and low-speed
+ones belong to companion controllers. UHCI is programmed through I/O ports: each access is a `pio` call
+(0x8C), which the kernel allows only for ports inside the controller's own I/O BAR. Its frame list, QHs and
+TDs live in the driver's DMA memory. Both controllers use 32-bit device addresses, so a driver whose DMA
+memory lies above 4 GiB stops with a log line.
+
+Limits: polled; no split transactions (a full- or low-speed device behind a high-speed hub on EHCI is
+listed but not used); no hot plug on EHCI or UHCI.
+
+## PS/2 keyboard and mouse (i8042, ring 3)
+
+`userland/src/bin/ps2.rs` is built into the kernel image and started after the USB drivers. The i8042 is
+not a PCI function, so its grant is made by hand (`udrv::start_ps2`, address `PS2_BDF` = ff:ff.255, which no
+PCI function can have): ports 0x60 and 0x64 through `pio`, no configuration space, and DMA memory only for
+the mailbox it shares with the kernel (the controller does no DMA, so the IOMMU is not involved).
+
+- **Set-up.** The driver flushes the controller, turns on both ports' interrupts and translation to
+  scancode set 1, enables the mouse port and sends the mouse F6 (defaults) and F4 (stream). Boot line:
+  `[ ok ] ps2: i8042 keyboard and mouse on IRQ1/IRQ12, served by the ring-3 ps2 driver (N ms)`.
+- **Interrupts as wake-ups.** The kernel's IRQ 1 and 12 handlers no longer read the data port. They add
+  the interrupt's timing to the entropy pool and wake the driver (`proc::nudge`); the byte stays in the
+  controller, and the edge-triggered line stays quiet until the driver has read it. The driver also wakes
+  every 20 ms on its own, so a missed wake-up costs at most that.
+- **Bytes to the kernel.** The driver writes the raw bytes into the input ring of a `sysabi::usb` mailbox
+  (`KIND_PS2`), up to 12 per entry, marked keyboard or mouse from the status register's aux bit. It never
+  overwrites an entry the kernel has not taken: while the ring is full it leaves the bytes in the controller
+  and the devices hold the rest. The kernel (`ups2::poll`, every main-loop pass) feeds them to
+  `keyboard.rs` and `mouse.rs`, which decode scancodes and packets as before.
+- **Crash and resume.** A driver that ends is restarted (up to three times) and sets the controller up
+  again. After S3 the kernel raises the mailbox epoch and wakes the driver, which does the same.
+
+Limits: one controller, one mouse protocol (3-byte packets, no wheel), the US layout table is in the kernel.
+

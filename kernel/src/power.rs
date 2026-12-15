@@ -12,7 +12,7 @@
 //! vector; the trampoline enters long mode on the kernel's page tables and
 //! `aurora_s3_resume` returns into `sleep_now` as if the sleep call returned.
 //! Everything that lost power is then brought back: CPU tables, PIC/PIT,
-//! local APIC, PS/2, PCI BARs, the display mode, the SATA disk, the USB
+//! local APIC, PCI BARs, the display mode, the SATA disk, the USB and PS/2
 //! controllers, the network card (with a fresh DHCP lease) and the APs.
 use crate::{serial, smp, Sess};
 use alloc::format;
@@ -256,8 +256,7 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, desktop: &mut aurora_gfx::Desktop, fb
     let _ = cmos(0x0C);
     crate::arch::pic::init(100);
     smp::lapic_enable(false);
-    crate::keyboard::init();
-    crate::mouse::init();
+    crate::ups2::resume();
     x86_64::instructions::interrupts::enable();
     let vga = !fb.shadow && restore_display(&s.host.hw.pci, fb.w, fb.h, fb.stride);
     let slept = (cmos_secs() + 86_400 - t_sleep) % 86_400;

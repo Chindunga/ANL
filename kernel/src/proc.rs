@@ -50,6 +50,7 @@ pub const SYS_NIC: u64 = 0x88;
 pub const SYS_BLK: u64 = 0x89;
 pub const SYS_SND: u64 = 0x8a;
 pub const SYS_USB: u64 = 0x8b;
+pub const SYS_PIO: u64 = sysabi::SYS_PIO;
 /// Request one kernel-generated Intel VCS completion probe, with no arguments.
 pub const SYS_VCS_PROBE: u64 = 0x87;
 pub const DEV_BASE: u64 = USER_BASE + 0x20_0000_0000;
@@ -761,6 +762,11 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                 t.head = next;
                 n += 1;
             }
+            // Each `say` of a driver is one kernel log line, newline or not.
+            if n == len && n > 0 && t.out[(t.head + OUT - 1) % OUT] != b'\n' && crate::udrv::granted(t.pid) {
+                let next = (t.head + 1) % OUT;
+                if next != t.tail { t.out[t.head] = b'\n'; t.head = next; }
+            }
             f.rax = n;
             rsp
         }
@@ -829,10 +835,11 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             f.rax = 0;
             switch(&mut s, cpu, rsp)
         }
-        SYS_CFG | SYS_PHYS | SYS_SCREEN => {
+        SYS_CFG | SYS_PHYS | SYS_SCREEN | SYS_PIO => {
             let t = s.tasks[cur].as_ref().unwrap();
             f.rax = match f.rax {
                 SYS_CFG => crate::udrv::cfg(t.pid, f.rdi, f.rsi),
+                SYS_PIO => crate::udrv::pio(t.pid, f.rdi, f.rsi, f.rdx),
                 SYS_SCREEN => crate::udrv::screen(t.pid, f.rdi),
                 _ => if crate::udrv::dma_granted(t.pid) {
                     let va = f.rdi;

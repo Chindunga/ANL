@@ -1,6 +1,6 @@
 //! AuroraOS kernel entry. Boots via UEFI, takes ownership of the machine
 //! (exits boot services), installs its own GDT/IDT, drives the PIC, PIT,
-//! PS/2 keyboard + mouse, CMOS clock, ATA disk (AuraFS) and COM1, and runs
+//! PS/2 input decoding (the i8042 is served from ring 3), CMOS clock, ATA disk (AuraFS) and COM1, and runs
 //! the Aurora desktop with its window manager and Aura Shell.
 #![no_std]
 #![no_main]
@@ -33,6 +33,7 @@ mod udrv;
 mod ublk;
 mod usnd;
 mod uusb;
+mod ups2;
 mod intel_media;
 mod telemetry;
 mod hotplug;
@@ -203,28 +204,49 @@ macro_rules! svclog {
 
 /// Signed ring-3 drivers built into the kernel image: they serve the disk the driver store and /bin live on, so
 /// they cannot come from there. Never installed into /bin; only the kernel starts them, for their device.
-static BOOT_DRIVERS: [(&str, &[u8], (u8, u8), &str); 4] = [
+static BOOT_DRIVERS: [(&str, &[u8], (u8, u8), &str); 7] = [
     ("ahci", include_bytes!("../../target/signed/ahci"), (0x01, 0x06), "AHCI SATA controller"),
     ("nvme", include_bytes!("../../target/signed/nvme"), (0x01, 0x08), "NVMe controller"),
     ("hda", include_bytes!("../../target/signed/hda"), (0x04, 0x03), "HD Audio controller"),
     ("xhci", include_bytes!("../../target/signed/xhci"), (0x0C, 0x03), "xHCI USB controller"),
+    ("ehci", include_bytes!("../../target/signed/ehci"), (0x0C, 0x03), "EHCI USB 2.0 controller"),
+    ("uhci", include_bytes!("../../target/signed/uhci"), (0x0C, 0x03), "UHCI USB 1.1 controller"),
+    ("ps2", include_bytes!("../../target/signed/ps2"), (0x09, 0x00), "i8042 PS/2 keyboard and mouse controller"),
 ];
 
-/// Starts the built-in ring-3 xHCI driver for the controller the hardware scan left for it. It enumerates the
-/// bus before it reports ready; its own log lines (one per device) follow in the kernel log.
-fn start_usb(drivers: &mut udrv::Drivers, hw: &mut hw::Hw, log: &mut dyn FnMut(String)) {
-    let Some((name, img, class, desc)) = BOOT_DRIVERS.iter().find(|d| d.0 == "xhci") else { return };
-    if !hw.pci.iter().any(|d| d.driver == udrv::USB_PENDING) { return; }
+/// Starts the built-in ring-3 PS/2 driver for the i8042 (ports 0x60 and 0x64; IRQ1 and IRQ12 only wake it).
+fn start_ps2(drivers: &mut udrv::Drivers, log: &mut dyn FnMut(String)) {
+    let Some((name, img, _, _)) = BOOT_DRIVERS.iter().find(|d| d.0 == "ps2") else { return };
     let elf = match verified(name, img) {
         Ok(elf) => elf,
         Err(e) => { log(format!("[FAIL] drivers: built-in {} refused: {}", name, e)); return; }
     };
-    for (bdf, ms) in drivers.start_builtin(name, elf, *class, desc, udrv::USB_PENDING, &mut hw.pci, log, uusb::ready) {
-        if let Some(d) = hw.pci.iter_mut().find(|d| (d.bus, d.dev, d.func) == bdf) { d.driver = "xhci (ring-3 driver)"; }
-        if !uusb::ready(bdf) { log(format!("[fail] usb: the xhci driver did not report ready")); continue; }
-        let h = uusb::Host::new(bdf);
-        log(format!("[ ok ] usb: xHCI {:02x}:{:02x}.{}: {} device(s), served by the ring-3 xhci driver ({} ms)", bdf.0, bdf.1, bdf.2, h.devices(), ms));
-        hw.xhci = Some(h);
+    let Some((_, ms)) = drivers.start_ps2(elf, log, ups2::ready) else { return };
+    if !ups2::ready() { log(String::from("[fail] ps2: the driver did not report ready")); return; }
+    let n = ups2::devices();
+    log(format!("[ ok ] ps2: i8042 keyboard{} on IRQ1/IRQ12, served by the ring-3 ps2 driver ({} ms)", if n > 1 { " and mouse" } else { "" }, ms));
+}
+
+/// Starts the built-in ring-3 USB host drivers (xHCI, EHCI, then UHCI) for the controllers the hardware scan left for
+/// them. Each enumerates its bus before it reports ready; its own log lines (one per device) follow in the log.
+fn start_usb(drivers: &mut udrv::Drivers, hw: &mut hw::Hw, log: &mut dyn FnMut(String)) {
+    for (name, pending, label, running) in [("xhci", udrv::USB_PENDING, "xHCI", "xhci (ring-3 driver)"), ("ehci", udrv::EHCI_PENDING, "EHCI", "ehci (ring-3 driver)"),
+                                             ("uhci", udrv::UHCI_PENDING, "UHCI", "uhci (ring-3 driver)")] {
+        let Some((_, img, class, desc)) = BOOT_DRIVERS.iter().find(|d| d.0 == name) else { continue };
+        if !hw.pci.iter().any(|d| d.driver == pending) { continue; }
+        let elf = match verified(name, img) {
+            Ok(elf) => elf,
+            Err(e) => { log(format!("[FAIL] drivers: built-in {} refused: {}", name, e)); continue; }
+        };
+        for (bdf, ms) in drivers.start_builtin(name, elf, *class, desc, pending, &mut hw.pci, log, uusb::ready) {
+            if let Some(d) = hw.pci.iter_mut().find(|d| (d.bus, d.dev, d.func) == bdf) { d.driver = running; }
+            if !uusb::ready(bdf) { log(format!("[fail] usb: the {} driver for {:02x}:{:02x}.{} did not report ready", name, bdf.0, bdf.1, bdf.2)); continue; }
+            let n = hw.usb.iter().filter(|h| h.kind == name).count();
+            let prefix = if name == "xhci" { String::from("usb") } else { format!("usb-{}{}-", &name[..1], n) };
+            let h = uusb::Host::new(bdf, name, prefix);
+            log(format!("[ ok ] usb: {} {:02x}:{:02x}.{}: {} device(s), served by the ring-3 {} driver ({} ms)", label, bdf.0, bdf.1, bdf.2, h.devices(), name, ms));
+            hw.usb.push(h);
+        }
     }
 }
 
@@ -346,10 +368,10 @@ static PROGRAMS: [(&str, &[u8]); 69] = [
 ];
 
 /// Logs the first HID report each legacy controller delivers per device role.
-fn first_report(bus: &str, role: drivers::usb::Role) {
+fn first_report(bus: &str, role: uusb::Role) {
     use core::sync::atomic::AtomicBool;
     static SEEN: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
-    let i = (bus == "uhci") as usize * 2 + (role == drivers::usb::Role::Mouse) as usize;
+    let i = (bus == "uhci") as usize * 2 + (role == uusb::Role::Mouse) as usize;
     if !SEEN[i].swap(true, Ordering::Relaxed) {
         serial::write_line(&format!("[ ok ] usb: first {} report received through {}", if i % 2 == 1 { "mouse" } else { "keyboard" }, bus));
     }
@@ -1844,21 +1866,6 @@ fn storage_hotplug(s: &mut Sess, slots: &mut [hotplug::Slot]) -> bool {
     changed
 }
 
-/// Source name of a USB stick: xHCI by slot, EHCI/UHCI by bus and address.
-fn stick_source(bus: &str, i: usize, id: u8) -> String {
-    match bus { "xhci" => format!("usb{}", id), b => format!("usb-{}{}-{}", &b[..1], i, id) }
-}
-
-/// Mounts one USB stick through the file system layer (any readable
-/// partition, admin-only until shared, like every new disk).
-fn mount_stick<T: drivers::usb::Storage + 'static>(session: &mut Sess, ctl: &hw::Shared<T>, src: &str, id: u8, blocks: u64, bs: u32, epoch: u64) {
-    if bs != 512 { klog!("[info] vfs: {} has {}-byte blocks (only 512 is supported)", src, bs); return; }
-    let disk = drivers::usb::UsbDisk { ctl: ctl.clone(), id, blocks };
-    let notes = mount_disk(&mut session.fs, disk, src, epoch);
-    if notes.is_empty() { klog!("[info] vfs: {} holds no readable file system", src); }
-    session.mounts_changed();
-}
-
 /// Mounts one stick a ring-3 USB driver serves (through `ublk`, with the block cache like any other disk).
 fn mount_user_stick(session: &mut Sess, d: ublk::UserBlock, epoch: u64) {
     let src = d.name.clone();
@@ -1869,41 +1876,36 @@ fn mount_user_stick(session: &mut Sess, d: ublk::UserBlock, epoch: u64) {
     session.mounts_changed();
 }
 
-/// Sticks the xHCI driver added or removed since the last call: removed ones are dropped from the file system,
-/// new ones mounted. True when something changed.
-fn sync_xhci_sticks(session: &mut Sess, epoch: u64, boot: bool) -> bool {
-    let Some(x) = session.host.hw.xhci.as_mut() else { return false };
-    if !x.sticks_changed() { return false; }
-    let now = x.current();
-    let gone: Vec<String> = x.sticks.iter().filter(|(i, n)| !now.iter().any(|d| d.index() == *i && &d.name == n)).map(|s| s.1.clone()).collect();
-    x.sticks.retain(|(i, n)| now.iter().any(|d| d.index() == *i && &d.name == n));
-    let fresh: Vec<ublk::UserBlock> = now.into_iter().filter(|d| !x.sticks.iter().any(|(i, n)| *i == d.index() && *n == d.name)).collect();
-    for d in &fresh { x.sticks.push((d.index(), d.name.clone())); }
-    for src in &gone {
-        for name in session.fs.unplug(src) { klog!("[ ok ] vfs: {} unplugged, /media/{} removed", src, name); }
-        session.mounts_changed();
-    }
-    let changed = !gone.is_empty() || !fresh.is_empty();
-    for d in fresh {
-        let bytes = aurafs::BlockDevice::block_count(&d) * 4096;
-        let size = if bytes >= 1 << 20 { format!("{} MiB", bytes >> 20) } else { format!("{} KiB", bytes >> 10) };
-        if !boot { klog!("[ ok ] usb: {} plugged in: {} ({})", d.name, d.model, size); }
-        mount_user_stick(session, d, epoch);
+/// Sticks the ring-3 USB drivers added or removed since the last call: removed ones are dropped from the file
+/// system, new ones mounted. True when something changed.
+fn sync_usb_sticks(session: &mut Sess, epoch: u64, boot: bool) -> bool {
+    let mut changed = false;
+    for hi in 0..session.host.hw.usb.len() {
+        let x = &mut session.host.hw.usb[hi];
+        if !x.sticks_changed() { continue; }
+        let now = x.current();
+        let gone: Vec<String> = x.sticks.iter().filter(|(i, n)| !now.iter().any(|d| d.index() == *i && &d.name == n)).map(|s| s.1.clone()).collect();
+        x.sticks.retain(|(i, n)| now.iter().any(|d| d.index() == *i && &d.name == n));
+        let fresh: Vec<ublk::UserBlock> = now.into_iter().filter(|d| !x.sticks.iter().any(|(i, n)| *i == d.index() && *n == d.name)).collect();
+        for d in &fresh { x.sticks.push((d.index(), d.name.clone())); }
+        for src in &gone {
+            for name in session.fs.unplug(src) { klog!("[ ok ] vfs: {} unplugged, /media/{} removed", src, name); }
+            session.mounts_changed();
+        }
+        changed |= !gone.is_empty() || !fresh.is_empty();
+        for d in fresh {
+            let bytes = aurafs::BlockDevice::block_count(&d) * 4096;
+            let size = if bytes >= 1 << 20 { format!("{} MiB", bytes >> 20) } else { format!("{} KiB", bytes >> 10) };
+            if !boot { klog!("[ ok ] usb: {} plugged in: {} ({})", d.name, d.model, size); }
+            mount_user_stick(session, d, epoch);
+        }
     }
     changed
 }
 
 /// Mounts the sticks found at boot on every USB controller.
 fn mount_usb_sticks(session: &mut Sess, epoch: u64) {
-    sync_xhci_sticks(session, epoch, true);
-    for (i, b) in session.host.hw.ehci.clone().into_iter().enumerate() {
-        let sticks = drivers::usb::Storage::sticks(&*b.borrow());
-        for (id, blocks, bs, _) in sticks { mount_stick(session, &b, &stick_source("ehci", i, id), id, blocks, bs, epoch); }
-    }
-    for (i, b) in session.host.hw.uhci.clone().into_iter().enumerate() {
-        let sticks = drivers::usb::Storage::sticks(&*b.borrow());
-        for (id, blocks, bs, _) in sticks { mount_stick(session, &b, &stick_source("uhci", i, id), id, blocks, bs, epoch); }
-    }
+    sync_usb_sticks(session, epoch, true);
 }
 
 fn ram_framebuffer(w: usize, h: usize) -> video::Framebuffer {
@@ -2241,8 +2243,6 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     let bp = arch::idt::BREAKPOINTS.load(Ordering::SeqCst);
     klog!("{} IDT loaded, int3 handled ({})", if bp == 1 { "[ ok ]" } else { "[fail]" }, bp);
     arch::pic::init(100);
-    keyboard::init();
-    let mouse_ok = mouse::init();
     x86_64::instructions::interrupts::enable();
     let t0 = arch::idt::TICKS.load(Ordering::SeqCst);
     let mut spins = 0u64;
@@ -2259,8 +2259,6 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         for l in smp::start_aps() { klog!("{}", l); }
         klog!("[ ok ] smp: {} CPU(s) online; user processes run on cpu1+, desktop on cpu0", smp::online());
     }
-    klog!("[ ok ] PS/2 keyboard on IRQ1");
-    klog!("{} PS/2 mouse on IRQ12", if mouse_ok { "[ ok ]" } else { "[warn]" });
 
     let now = rtc::read().with_offset(TZ_OFFSET_MIN);
     klog!("[ ok ] RTC {} (UTC+2)", now.iso());
@@ -2292,6 +2290,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     }
     start_sound(&mut drivers, &mut hw, &mut |l| klog!("{}", l));
     start_usb(&mut drivers, &mut hw, &mut |l| klog!("{}", l));
+    start_ps2(&mut drivers, &mut |l| klog!("{}", l));
     let mut drives = Vec::new();
     let (mut fs, disk, others) = if RAM_ONLY {
         let (fs, label) = ram_root(now.epoch(), &mut drives);
@@ -2411,6 +2410,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         let bump = |r: Redraw, acc: &mut Redraw| {
             *acc = match (*acc, r) { (Redraw::Full, _) | (_, Redraw::Full) => Redraw::Full, (Redraw::Cursor, _) | (_, Redraw::Cursor) => Redraw::Cursor, _ => Redraw::None };
         };
+        ups2::poll();
         while let Some(k) = keyboard::pop_key() {
             let r = desktop.handle(Event::Key(k), &mut session);
             bump(r, &mut redraw);
@@ -2418,8 +2418,10 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         // USB HID: keyboard reports become keys, mouse reports join the PS/2 stream.
         let mut usb_motion: Vec<(i32, i32, bool)> = Vec::new();
         let mut usb_keys: Vec<aurora_gfx::Key> = Vec::new();
-        if let Some(x) = session.s.host.hw.xhci.as_mut() {
+        for x in session.s.host.hw.usb.iter_mut() {
             for (role, rep) in x.poll() {
+                // The legacy-USB test looks for the first report per role on EHCI and UHCI.
+                if x.kind != "xhci" { first_report(x.kind, role); }
                 match role {
                     uusb::Role::Keyboard => {
                         for (u, m) in x.new_keys(&rep) {
@@ -2431,17 +2433,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             }
         }
         // Hot plug: mount sticks that arrived, drop the ones pulled out.
-        if sync_xhci_sticks(&mut session.s, rtc::read().epoch(), false) { redraw = Redraw::Full; }
-        {
-            let hw = &mut session.s.host.hw;
-            let mut take = |role: drivers::usb::Role, rep: [u8; 8], keys: Vec<(u8, u8)>| match role {
-                drivers::usb::Role::Keyboard => { for (u, m) in keys { if let Some(k) = hw::usb_key(u, m) { usb_keys.push(k); } } }
-                drivers::usb::Role::Mouse => usb_motion.push((rep[1] as i8 as i32, rep[2] as i8 as i32, rep[0] & 1 != 0)),
-                _ => {}
-            };
-            for b in hw.ehci.iter() { let mut b = b.borrow_mut(); for (role, rep) in b.poll() { first_report("ehci", role); let k = if role == drivers::usb::Role::Keyboard { b.new_keys(&rep) } else { Vec::new() }; take(role, rep, k); } }
-            for b in hw.uhci.iter() { let mut b = b.borrow_mut(); for (role, rep) in b.poll() { first_report("uhci", role); let k = if role == drivers::usb::Role::Keyboard { b.new_keys(&rep) } else { Vec::new() }; take(role, rep, k); } }
-        }
+        if sync_usb_sticks(&mut session.s, rtc::read().epoch(), false) { redraw = Redraw::Full; }
         if session.s.host.hw.nic.is_none() {
             if let Some(mac) = udrv::nic_ready() {
                 let nic = drivers::nic::UserNic::new(mac);

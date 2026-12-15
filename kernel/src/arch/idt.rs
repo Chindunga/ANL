@@ -75,13 +75,13 @@ extern "x86-interrupt" fn invalid_opcode(mut f: InterruptStackFrame) {
 extern "x86-interrupt" fn keyboard(_f: InterruptStackFrame) {
     crate::telemetry::wake();
     crate::entropy::add(1);
-    crate::keyboard::irq();
+    crate::udrv::ps2_irq();
     super::pic::eoi(1);
 }
 extern "x86-interrupt" fn mouse(_f: InterruptStackFrame) {
     crate::telemetry::wake();
     crate::entropy::add(12);
-    crate::mouse::irq();
+    crate::udrv::ps2_irq();
     super::pic::eoi(12);
 }
 extern "x86-interrupt" fn spurious(_f: InterruptStackFrame) {

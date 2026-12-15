@@ -421,13 +421,22 @@ impl Line {
     pub fn say(&mut self) { self.s("\n"); syscall(SYS_SAY, self.buf.as_ptr() as u64, self.n as u64); self.n = 0; }
 }
 
+/// The panic handler of every program: one line with the source location (no allocation), then exit 101.
+pub fn panic_report(i: &core::panic::PanicInfo) -> ! {
+    let mut l = Line::new();
+    l.s("panic in user program");
+    if let Some(at) = i.location() { l.s(" at ").s(at.file()).s(":").u(at.line() as u64); }
+    l.say();
+    exit(101)
+}
+
 #[macro_export]
 macro_rules! entry {
     ($main:path) => {
         #[no_mangle]
         pub extern "C" fn _start() -> ! { $crate::harden(); let code: i32 = $main(); $crate::exit(code) }
         #[panic_handler]
-        fn panic(_: &core::panic::PanicInfo) -> ! { $crate::say("panic in user program\n"); $crate::exit(101) }
+        fn panic(i: &core::panic::PanicInfo) -> ! { $crate::panic_report(i) }
     };
 }
 
@@ -544,6 +553,9 @@ pub mod drv {
     }
     pub fn cfg_read(off: u8) -> u32 { syscall(SYS_CFG, off as u64, u64::MAX) as u32 }
     pub fn cfg_write(off: u8, v: u32) -> bool { syscall(SYS_CFG, off as u64, v as u64) == 0 }
+    /// One I/O port of the driver's own device (an I/O BAR): `width` 1, 2 or 4 bytes. None if refused.
+    pub fn pio_read(port: u16, width: u64) -> Option<u32> { match syscall4(super::sysabi::SYS_PIO, port as u64, width, 0, 0) { u64::MAX => None, v => Some(v as u32) } }
+    pub fn pio_write(port: u16, width: u64, v: u32) -> bool { syscall4(super::sysabi::SYS_PIO, port as u64, width | super::sysabi::PIO_WRITE, v as u64, 0) == 0 }
     /// Maps memory BAR `i` (uncached); returns its address in this process.
     pub fn map_bar(i: usize) -> Option<u64> { match syscall(SYS_MAP, i as u64, 0) { 0 | u64::MAX => None, a => Some(a) } }
     /// Zeroed, physically contiguous memory: (address here, physical address for the device).

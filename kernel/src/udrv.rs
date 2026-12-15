@@ -54,7 +54,21 @@ pub struct Grant {
     pub snd: bool,
     /// A USB host driver: `mailbox` is its `blk` one (sticks), `usb_box` the `sysabi::usb` one (input, devices).
     pub usb: bool, usb_box: Option<u64>,
+    /// The PS/2 driver: no PCI function behind it (bdf `PS2_BDF`), ports 0x60 and 0x64 only, and its
+    /// `usb_box` carries raw controller bytes.
+    pub ps2: bool,
     probe_base: Option<u64>,
+}
+/// The made-up address of the i8042 (no PCI function has device 0xFF or function 0xFF).
+pub const PS2_BDF: (u8, u8, u8) = (0xFF, 0xFF, 0xFF);
+/// The PS/2 driver's pid, for the IRQ1/IRQ12 handlers (0: none).
+static PS2_PID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// IRQ1 or IRQ12: the controller has a byte. The handler leaves it there and wakes the driver, which
+/// reads it (the edge-triggered line stays quiet until then).
+pub fn ps2_irq() {
+    let pid = PS2_PID.load(core::sync::atomic::Ordering::Relaxed);
+    if pid != 0 { proc::nudge(pid); }
 }
 static GRANTS: spin::Mutex<Vec<Grant>> = spin::Mutex::new(Vec::new());
 static VCS: spin::Mutex<crate::intel_media::Broker> = spin::Mutex::new(crate::intel_media::Broker::new());
@@ -68,13 +82,35 @@ pub fn dma_granted(pid: u32) -> bool { GRANTS.lock().iter().any(|g| g.pid == pid
 pub fn cfg(pid: u32, off: u64, val: u64) -> u64 {
     let g = GRANTS.lock();
     let Some(g) = g.iter().find(|g| g.pid == pid) else { return u64::MAX };
-    if g.probe_base.is_some() { return u64::MAX; }
+    if g.probe_base.is_some() || g.ps2 { return u64::MAX; }
     if off >= 256 || off % 4 != 0 { return u64::MAX; }
     if val == u64::MAX { return pci::read32(g.bus, g.dev, g.func, off as u8) as u64; }
     // Moving a BAR or the expansion ROM could point the device at RAM.
     if (0x10..0x28).contains(&off) || off == 0x30 { return u64::MAX; }
     pci::write32(g.bus, g.dev, g.func, off as u8, val as u32);
     0
+}
+
+/// `pio`: one access to an I/O port inside an I/O BAR of the caller's own device (called from the syscall
+/// gate, scheduler lock held). Anything else, the PCI configuration ports included, is refused.
+pub fn pio(pid: u32, port: u64, op: u64, val: u64) -> u64 {
+    use proc::sysabi::PIO_WRITE;
+    let width = op & !PIO_WRITE;
+    if !matches!(width, 1 | 2 | 4) || op & !(PIO_WRITE | 7) != 0 || port > 0xFFFF || port % width != 0 { return u64::MAX; }
+    let g = GRANTS.lock();
+    let Some(g) = g.iter().find(|g| g.pid == pid && g.probe_base.is_none()) else { return u64::MAX };
+    let inside = g.bars.iter().any(|&(base, len, mem)| !mem && len > 0 && len <= 0x100 && port >= base && port + width <= base + len);
+    if !inside { return u64::MAX; }
+    let p = port as u16;
+    unsafe {
+        use x86_64::instructions::port::Port;
+        if op & PIO_WRITE != 0 {
+            match width { 1 => Port::<u8>::new(p).write(val as u8), 2 => Port::<u16>::new(p).write(val as u16), _ => Port::<u32>::new(p).write(val as u32) }
+            0
+        } else {
+            match width { 1 => Port::<u8>::new(p).read() as u64, 2 => Port::<u16>::new(p).read() as u64, _ => Port::<u32>::new(p).read() as u64 }
+        }
+    }
 }
 
 /// `screen` ops 1 and 2 (op 0 is served by the kernel task).
@@ -243,10 +279,19 @@ pub fn usb_with<R>(bdf: (u8, u8, u8), f: impl FnOnce(u64, u64, u32) -> R) -> Opt
     })
 }
 
+/// Runs `f` on the PS/2 driver's input mailbox and its pid.
+pub fn ps2_with<R>(f: impl FnOnce(u64, u32) -> R) -> Option<R> {
+    without_interrupts(|| {
+        let g = GRANTS.lock();
+        let g = g.iter().find(|g| g.ps2)?;
+        Some(f(g.usb_box?, g.pid))
+    })
+}
+
 fn usb_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
     use proc::sysabi::usb::*;
     // The storage mailbox comes first, so `usb_with` never sees half a driver.
-    let is_usb = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.usb && g.probe_base.is_none() && g.mailbox.is_some() && g.usb_box.is_none()));
+    let is_usb = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.probe_base.is_none() && g.usb_box.is_none() && ((g.usb && g.mailbox.is_some()) || g.ps2)));
     let ok = core::cell::Cell::new(false);
     proc::answer(pid, |sp| {
         if !is_usb || op != 0 || va % 4096 != 0 || va < DMA_BASE || va + BYTES as u64 > DMA_BASE + sp.dma_bytes as u64 { return (u64::MAX, None); }
@@ -273,7 +318,8 @@ pub fn ended(pid: u32) {
         let mut v = GRANTS.lock();
         v.iter().position(|g| g.pid == pid).map(|i| v.swap_remove(i))
     });
-    if let Some(g) = g.filter(|g| g.probe_base.is_none()) {
+    if let Some(g) = g.as_ref().filter(|g| g.ps2) { let _ = PS2_PID.compare_exchange(g.pid, 0, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed); }
+    if let Some(g) = g.filter(|g| g.probe_base.is_none() && !g.ps2) {
         let c = pci::read32(g.bus, g.dev, g.func, 0x04);
         pci::write32(g.bus, g.dev, g.func, 0x04, (c & 0xFFFF) & !0x4);
         // And with an IOMMU, the device can no longer reach any memory at all, even if it ignored that.
@@ -285,8 +331,8 @@ pub fn ended(pid: u32) {
 /// Serves the setup requests (`dev`, `map`, `dma`, `screen` op 0).
 pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(String)) {
     for r in proc::take_driver() {
-        let info = without_interrupts(|| GRANTS.lock().iter().find(|g| g.pid == r.pid).map(|g| (g.bus, g.dev, g.func, g.vendor, g.device, g.irq, g.bars, g.display, g.probe_base)));
-        let Some((bus, dev, func, vendor, device, irq, bars, display, probe_base)) = info else { proc::answer(r.pid, |_| (u64::MAX, None)); continue };
+        let info = without_interrupts(|| GRANTS.lock().iter().find(|g| g.pid == r.pid).map(|g| (g.bus, g.dev, g.func, g.vendor, g.device, g.irq, g.bars, g.display, g.probe_base, g.ps2)));
+        let Some((bus, dev, func, vendor, device, irq, bars, display, probe_base, platform)) = info else { proc::answer(r.pid, |_| (u64::MAX, None)); continue };
         if r.op == proc::SYS_VCS_PROBE {
             // Only the signed live probe may ask, only for the root IGD, and
             // no user buffer, register, GPU address or batch enters this path.
@@ -347,7 +393,8 @@ pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(S
                     let va = DMA_BASE + sp.dma_bytes as u64;
                     match sp.map_dma(va, pages) {
                         // The device's IOMMU domain gets the buffer before the driver learns of it.
-                        Some(p) if crate::iommu::allow((bus, dev, func), p, pages as u64 * 4096, true) => (va, None),
+                        // (The i8042 does no DMA: its buffer is shared with the kernel alone.)
+                        Some(p) if platform || crate::iommu::allow((bus, dev, func), p, pages as u64 * 4096, true) => (va, None),
                         _ => (0, None),
                     }
                 });
@@ -379,8 +426,10 @@ pub const NET_PENDING: &str = "user-mode (starting)";
 pub const BLK_PENDING: &str = "user-mode storage (starting)";
 /// A sound controller left for the built-in ring-3 driver.
 pub const SND_PENDING: &str = "user-mode sound (starting)";
-/// Marker on USB host controllers whose driver runs in ring 3.
+/// Markers on USB host controllers whose driver runs in ring 3 (xHCI, EHCI, UHCI).
 pub const USB_PENDING: &str = "user-mode USB (starting)";
+pub const EHCI_PENDING: &str = "user-mode USB 2 (starting)";
+pub const UHCI_PENDING: &str = "user-mode USB 1.1 (starting)";
 
 /// A driver the kernel started.
 pub struct Running { pub entry: Entry, pub image: Vec<u8>, pub slot: String, pub pid: u32, pub restarts: u32, pub dev: pci::Dev }
@@ -426,7 +475,7 @@ impl Drivers {
             Err(e) => { log(format!("[warn] native GPU live probe: {}", e)); return; }
         };
         let grant = Grant { pid, bus: dev.bus, dev: dev.dev, func: dev.func, vendor: dev.vendor, device: dev.device,
-            irq: dev.irq, bars: [(0, 0, false); 6], display: false, nic: false, mailbox: None, blk: false, snd: false, usb: false, usb_box: None, probe_base: Some(base) };
+            irq: dev.irq, bars: [(0, 0, false); 6], display: false, nic: false, mailbox: None, blk: false, snd: false, usb: false, usb_box: None, ps2: false, probe_base: Some(base) };
         without_interrupts(|| GRANTS.lock().push(grant));
         self.media = Some(String::from("UEFI boot volume"));
         let entry = Entry { name: NATIVE_PROBE_NAME.into(), file: NATIVE_PROBE_NAME.into(),
@@ -441,6 +490,19 @@ impl Drivers {
     fn launch(d: &mut Running) -> Result<u32, String> {
         // Only verified package payloads reach this cache.
         let pid = proc::spawn_held(&d.entry.name, &d.image, DRIVER_UID, "driver")?;
+        if (d.dev.bus, d.dev.dev, d.dev.func) == PS2_BDF {
+            // No PCI function, no DMA by the device: the grant is the two controller ports.
+            let mut bars = [(0u64, 0u64, false); 6];
+            bars[0] = (0x60, 1, false);
+            bars[1] = (0x64, 1, false);
+            let g = Grant { pid, bus: PS2_BDF.0, dev: PS2_BDF.1, func: PS2_BDF.2, vendor: 0, device: 0, irq: 1, bars, display: false, nic: false, mailbox: None,
+                blk: false, snd: false, usb: false, usb_box: None, ps2: true, probe_base: None };
+            without_interrupts(|| GRANTS.lock().push(g));
+            PS2_PID.store(pid, core::sync::atomic::Ordering::Relaxed);
+            proc::release(pid);
+            d.pid = pid;
+            return Ok(pid);
+        }
         // With an IOMMU the device starts in an empty DMA domain; each `dma` buffer is added to it.
         if crate::iommu::active() {
             let bdf = (d.dev.bus, d.dev.dev, d.dev.func);
@@ -454,7 +516,7 @@ impl Drivers {
         let bars = d.dev.bars();
         let g = Grant { pid, bus: d.dev.bus, dev: d.dev.dev, func: d.dev.func, vendor: d.dev.vendor, device: d.dev.device, irq: d.dev.irq, bars, display: d.dev.class == 3, nic: d.dev.class == 2, mailbox: None,
             blk: (d.dev.class == 1 && matches!(d.dev.subclass, 6 | 8)) || (d.dev.class, d.dev.subclass) == (0x0C, 3),
-            snd: (d.dev.class, d.dev.subclass) == (4, 3), usb: (d.dev.class, d.dev.subclass) == (0x0C, 3), usb_box: None, probe_base: None };
+            snd: (d.dev.class, d.dev.subclass) == (4, 3), usb: (d.dev.class, d.dev.subclass) == (0x0C, 3), usb_box: None, ps2: false, probe_base: None };
         without_interrupts(|| GRANTS.lock().push(g));
         proc::release(pid);
         d.pid = pid;
@@ -573,13 +635,39 @@ impl Drivers {
             loop {
                 serve(topology, log);
                 if ready(bdf) || !proc::alive(pid) || TICKS.load(Relaxed) > t0 + 1000 { break; }
-                core::hint::spin_loop();
+                settle();
             }
             if !proc::alive(pid) { log(format!("[fail] {} {}: the driver ended while it set the device up", name, r.slot)); }
             out.push((bdf, (TICKS.load(Relaxed) - t0) * 10));
             LIST.lock().push(r);
         }
         out
+    }
+
+    /// Starts the built-in PS/2 driver for the i8042 (not a PCI function: its grant is ports 0x60 and 0x64).
+    /// Returns its pid and how long it took to report ready, in ms.
+    pub fn start_ps2(&mut self, elf: &[u8], log: &mut dyn FnMut(String), ready: fn() -> bool) -> Option<(u32, u64)> {
+        use crate::arch::idt::TICKS;
+        use core::sync::atomic::Ordering::Relaxed;
+        let dev = pci::Dev { bus: PS2_BDF.0, dev: PS2_BDF.1, func: PS2_BDF.2, vendor: 0, device: 0, class: 0x09, subclass: 0, prog_if: 0, irq: 1, driver: "ps2" };
+        let entry = Entry { name: "ps2".into(), file: "ps2".into(), id: aurora_drvpack::Id::Compatible(0x09, 0), version: 1, probe: false,
+            desc: String::from("i8042 PS/2 keyboard and mouse controller"), builtin: true };
+        let mut r = Running { entry, image: elf.to_vec(), slot: String::from("i8042"), pid: 0, restarts: 0, dev };
+        let pid = match Self::launch(&mut r) {
+            Ok(pid) => pid,
+            Err(e) => { log(format!("[fail] drivers: ps2: {}", e)); return None; }
+        };
+        log(format!("[ ok ] drivers: started ps2 for i8042 {} as pid {} (ring 3, built-in signed driver, {} bytes)", r.entry.desc, pid, elf.len()));
+        let t0 = TICKS.load(Relaxed);
+        let topology = self.topology;
+        loop {
+            serve(topology, log);
+            if ready() || !proc::alive(pid) || TICKS.load(Relaxed) > t0 + 300 { break; }
+            settle();
+        }
+        let ms = (TICKS.load(Relaxed) - t0) * 10;
+        LIST.lock().push(r);
+        Some((pid, ms))
     }
 
     /// Stops the driver of the device at `bdf` for good (its device was ejected or pulled): no restart.
@@ -632,6 +720,11 @@ impl Drivers {
         v
     }
 }
+
+/// A short pause (tens of microseconds) between two passes of a loop that waits for a driver. Each pass takes
+/// the scheduler lock; without the pause the waiting CPU holds it nearly all the time and the driver's own
+/// system calls (`pio`, `cfg`), which need it too, starve.
+fn settle() { for _ in 0..2000 { core::hint::spin_loop(); } }
 
 fn granted_now(pid: u32) -> bool { without_interrupts(|| granted(pid)) }
 

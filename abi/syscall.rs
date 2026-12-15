@@ -249,7 +249,7 @@ pub mod timepage {
 pub const fn since(nr: u64) -> Option<u32> {
     Some(match nr {
         SYS_UP | SYS_SAY | SYS_END | SYS_PID | SYS_YIELD | SYS_SLEEP | SYS_READ | SYS_CALL | SYS_CPU | SYS_CONSOLE_ABI => 0,
-        SYS_DEV | SYS_CFG | SYS_MAP | SYS_DMA | SYS_PHYS | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE | SYS_NIC | SYS_BLK | SYS_SND | SYS_USB => 0,
+        SYS_DEV | SYS_CFG | SYS_MAP | SYS_DMA | SYS_PHYS | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE | SYS_NIC | SYS_BLK | SYS_SND | SYS_USB | SYS_PIO => 0,
         SYS_GETID | SYS_CLOCK | SYS_MEM_GROW | SYS_MEM_INFO | SYS_MSG_SEND | SYS_MSG_RECV => 1,
         SYS_GETRANDOM | SYS_KILL | SYS_MEM_SHRINK => 2,
         SYS_SPAWN | SYS_WAIT | SYS_THREAD | SYS_FUTEX | SYS_SETPRIO | SYS_AFFINITY | SYS_RLIMIT_CPU | SYS_SET_TLS => 3,
@@ -279,7 +279,7 @@ pub const fn needs(nr: u64, a3: u64, a4: u64) -> u32 {
         SYS_MSG_SEND | SYS_MSG_RECV | SYS_CHAN_CREATE | SYS_CHAN_WRITE | SYS_CHAN_READ | SYS_CHAN_WAIT | SYS_HANDLE_CLOSE | SYS_PIPE_CREATE => ALLOW_IPC,
         SYS_SOCK_LISTEN | SYS_SOCK_CONNECT | SYS_SOCK_ACCEPT => ALLOW_SOCKET,
         SYS_SVC_REPORT => ALLOW_SERVICE,
-        SYS_DEV | SYS_CFG | SYS_MAP | SYS_DMA | SYS_PHYS | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE | SYS_NIC | SYS_BLK | SYS_SND | SYS_USB => ALLOW_DRIVER,
+        SYS_DEV | SYS_CFG | SYS_MAP | SYS_DMA | SYS_PHYS | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE | SYS_NIC | SYS_BLK | SYS_SND | SYS_USB | SYS_PIO => ALLOW_DRIVER,
         // Unknown numbers fail on their own; the filter does not change that.
         _ => 0,
     }
@@ -432,6 +432,11 @@ pub const SYS_SND: u64 = 0x8a;
 /// usb(op, address): USB host controller drivers only. Op 0 registers the driver's input and device-list
 /// mailbox (see `usb`); its mass storage goes through a `blk` mailbox registered as well.
 pub const SYS_USB: u64 = 0x8b;
+/// pio(port, op, value): drivers only, for the I/O-port BARs of their own device. `op` is the access width in
+/// bytes (1, 2 or 4), plus `PIO_WRITE` to write `value`; a read returns the value, a write 0, and a port the
+/// grant does not cover `u64::MAX`.
+pub const SYS_PIO: u64 = 0x8c;
+pub const PIO_WRITE: u64 = 0x10;
 
 /// Layout of the mailbox shared between the kernel's TCP/IP stack and a user-mode
 /// network driver. It lives in the driver's DMA memory; the kernel treats every
@@ -606,6 +611,9 @@ pub mod usb {
     pub const KIND_XHCI: u32 = 1;
     pub const KIND_EHCI: u32 = 2;
     pub const KIND_UHCI: u32 = 3;
+    /// The PS/2 (i8042) driver: each input entry holds raw controller bytes instead of a HID report (keyboard:
+    /// scancode set 1; mouse: packet bytes), `length` of them (at most 12), and the ring is never overwritten.
+    pub const KIND_PS2: u32 = 4;
     /// Input reports: `EV_SLOTS` entries of `EV_BYTES`: role (ROLE_*), length, two zero bytes, the boot
     /// protocol report (8 bytes), four zero bytes.
     pub const EV_AT: usize = 256;
@@ -741,6 +749,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_BLK, name: "blk", args: "op, address", class: Class::Driver, who: Who::Driver, about: "register the DMA mailbox of a storage driver (op 0; ABI 1.9)" },
     Sys { nr: SYS_SND, name: "snd", args: "op, address", class: Class::Driver, who: Who::Driver, about: "register the DMA mailbox of a sound driver (op 0; ABI 1.9)" },
     Sys { nr: SYS_USB, name: "usb", args: "op, address", class: Class::Driver, who: Who::Driver, about: "register the input and device-list mailbox of a USB host controller driver (op 0; ABI 1.9)" },
+    Sys { nr: SYS_PIO, name: "pio", args: "port, op, value", class: Class::Driver, who: Who::Driver, about: "read or write one I/O port of the caller's own device (an I/O BAR; ABI 1.9)" },
 ];
 
 pub fn lookup(nr: u64) -> Option<&'static Sys> { TABLE.iter().find(|s| s.nr == nr) }

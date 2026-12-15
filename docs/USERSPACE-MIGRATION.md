@@ -19,17 +19,17 @@ framework, and [GAPS.md](GAPS.md) section 6 has the summary line.
 | NVMe (storage, hot plug included) | 1.0 preview | the same `blk` mailbox; one driver process per controller, started at boot or when a drive is hot-plugged, stopped on eject |
 | HD Audio (sound) | 1.0 preview | a 512 KiB PCM ring and one command slot in a DMA mailbox (`snd`, `sysabi::snd`); the controller writes its play position into the mailbox, which is the playback clock |
 | xHCI USB host, hubs, HID keyboard and mouse, mass storage | 1.0 preview | two mailboxes: `usb` (`sysabi::usb`: a ring of HID boot reports and the device list as text) and `blk` (each stick is a disk; arrivals and removals raise the disk table's change counter) |
+| EHCI and UHCI USB hosts | 1.0 preview | the same two mailboxes; the bus code they share is `userland/src/usbbus.rs`. UHCI reaches its registers through `pio` (0x8C), which allows only the ports of the controller's own I/O BAR |
+| PS/2 keyboard and mouse (i8042) | 1.0 preview | a `usb` mailbox of kind `KIND_PS2` whose input ring carries the raw controller bytes (the kernel still decodes scancode set 1 and mouse packets). The driver's grant is not a PCI function: it is ports 0x60 and 0x64 through `pio`, and no configuration space. IRQ 1 and 12 no longer touch the controller; they wake the driver |
 
 ## Next, in order
 
-1. **EHCI and UHCI.** The xHCI driver's mailboxes and its shared code (`userland/src/usbcore.rs`) are
-   ready for them. EHCI needs only the memory BAR. UHCI is programmed through I/O ports, so it waits for the
-   I/O port grants below.
-2. **PS/2 keyboard and mouse.** This needs two kernel features ring-3 drivers do not have yet: I/O port
-   grants (0x60/0x64 only) and IRQ forwarding (IRQ 1 and 12 as wake-ups).
+Every hardware driver except the kernel's own platform code (PCI configuration access, ACPI, the TPM, the
+IOMMU, the interrupt controllers and timers) now runs in ring 3.
 
-The kernel also needs **interrupt forwarding for all ring-3 drivers.** Today every moved driver polls. An
-MSI vector or legacy IRQ that wakes the driver's thread would cut idle CPU use and request latency.
+1. **Interrupt forwarding for all ring-3 drivers.** The PS/2 driver is woken by its interrupts
+   (`udrv::ps2_irq` calls `proc::nudge`); every other moved driver still polls. An MSI vector or legacy IRQ
+   that wakes the driver's thread the same way would cut idle CPU use and request latency.
 
 ## After the drivers
 

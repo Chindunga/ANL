@@ -100,11 +100,11 @@ Everything below runs in QEMU only; the full list is in [CHANGELOG.md](CHANGELOG
   from the table and checked against the running kernel.
 - **Services:** `initd` is pid 1, with dependencies, restart budgets, on-demand endpoints and timed jobs
   ([Services](docs/SERVICES.md)). Crash reports go to `/var/log/crash/`.
-- **Drivers out of the kernel:** the AHCI SATA, NVMe, HD Audio and xHCI USB drivers now run in ring 3 (signed programs
+- **Drivers out of the kernel:** the AHCI SATA, NVMe, HD Audio, USB (xHCI, EHCI, UHCI) and PS/2 drivers now run in ring 3 (signed programs
   built into the kernel image, confined by the IOMMU; a hot-plugged NVMe drive gets its own driver process). Disks, USB
   sticks, keyboard and mouse reports and the sound ring are reached through checked mailboxes, and a driver crash is a
   restart, not a kernel failure: the disk request that finds its driver gone brings it back and is sent again.
-  [USERSPACE-MIGRATION.md](docs/USERSPACE-MIGRATION.md) has the order for EHCI, UHCI and PS/2.
+  [USERSPACE-MIGRATION.md](docs/USERSPACE-MIGRATION.md) has what comes next (interrupt forwarding, then the larger services).
 - **Storage:** block cache with read-ahead, asynchronous requests and an IO scheduler, access lists, extended attributes and
   quotas, file locks and change watches, encrypted data disks with key rotation and secure erase, checks for every format,
   TRIM, SMART, NVMe hot plug, and encrypted incremental backups (`backup`).
@@ -183,7 +183,7 @@ and the [1.0 release checklist](docs/RELEASE-1.0.md).
 ## Layout
 | Path | What |
 |---|---|
-| `kernel/` | UEFI entry, own page tables, GDT/TSS with ring 3 segments, IDT, PIC + PIT (100 Hz), scheduler and syscalls (`proc.rs`), ELF loader, ACPI, PCI, drivers (`drivers/`: EHCI, UHCI; ATA PIO fallback), the kernel side of ring-3 storage, sound and USB drivers (`ublk.rs`, `usnd.rs`, `uusb.rs`), media playback (`player.rs`), smoltcp glue and HTTP server (`drivers/stack.rs`), PS/2 input, CMOS RTC, COM1, event loop |
+| `kernel/` | UEFI entry, own page tables, GDT/TSS with ring 3 segments, IDT, PIC + PIT (100 Hz), scheduler and syscalls (`proc.rs`), ELF loader, ACPI, PCI, drivers (`drivers/`: ACPI, PCI, TPM, the kernel side of the ring-3 network driver; ATA PIO fallback in `ata.rs`), the kernel side of ring-3 storage, sound and USB drivers (`ublk.rs`, `usnd.rs`, `uusb.rs`), media playback (`player.rs`), smoltcp glue and HTTP server (`drivers/stack.rs`), PS/2 scancode and packet decoding (`keyboard.rs`, `mouse.rs`; the i8042 itself is served by the ring-3 `ps2` driver through `ups2.rs`), CMOS RTC, COM1, event loop |
 | `userland/` | `aurora_rt` runtime (with `drv`, the user-mode driver interface) and the user programs installed in `/bin` (`hello`, `primes`, `ticker`, `spin`, `crash`) |
 | `userland/src/bin/virtio-gpu.rs`, `userland/drivers/`, `drvpack/` | The user-mode virtio-gpu driver, package metadata, and the package parser and ranking rules |
 | `kernel/src/udrv.rs` | User-mode driver host: installing from the media, device grants, the driver system calls, restarts |
@@ -419,13 +419,13 @@ Drivers are bound by PCI class at boot. "Verified" means exercised by
 | SATA | AHCI with DMA, multiple ports, driver in ring 3 | verified (root disk on `sata2`) |
 | NVMe | NVMe 1.x admin + I/O queues, namespace 1, multi-block reads, driver in ring 3 | verified (identify, queues, block 0 probe, hot plug) |
 | IDE | ATA PIO | fallback for legacy machines |
-| USB | xHCI (USB 2 and 3 ports; driver in ring 3), EHCI (USB 2 high speed), UHCI (USB 1.1), enumeration, descriptors | verified (all three controllers in one machine) |
+| USB | xHCI (USB 2 and 3 ports), EHCI (USB 2 high speed), UHCI (USB 1.1), enumeration, descriptors; all three drivers in ring 3 | verified (all three controllers in one machine) |
 | USB hubs | hub class: power, reset and enumerate downstream ports, nested hubs; xHCI route strings | verified (hubs on xHCI and UHCI with storage behind them; a keyboard behind a UHCI hub drives the desktop) |
 | USB input | HID boot keyboard and mouse | verified on xHCI, EHCI (mouse) and UHCI (keyboard behind a hub); the test drives the desktop through them |
 | USB storage | Mass storage, bulk-only, SCSI INQUIRY / READ CAPACITY / READ(10) / WRITE(10), unit-attention retry | verified: read on all three controllers, write on xHCI (exFAT stick checked by `fsck.exfat` afterwards) |
 | USB hot plug | xHCI port status change events: a stick plugged in is enumerated and mounted, a stick pulled out is unmounted | verified on an xHCI root port (QEMU `device_add` / `device_del`); not behind hubs, not on EHCI/UHCI |
 | Network | Intel e1000 (82540EM) driver running in ring 3, with smoltcp 0.12 on top: DHCP, ARP, ICMP echo, UDP, DNS (A records), TCP client (HTTP GET) and a TCP server (HTTP/1.0, 6 connections, `/public` only) | verified (`net ping`, `net dns example.com`, `net udp` to a host echo server, `net get` from a host web server; the host fetched files, a folder listing and 4 parallel requests from `net serve`, and `..` escapes were refused with 403) |
-| PS/2 | keyboard and mouse | verified |
+| PS/2 | keyboard (scancode set 1) and 3-byte mouse on the i8042; the driver runs in ring 3, granted ports 0x60 and 0x64 and woken by IRQ 1 and 12 | verified in QEMU |
 | Audio | Intel HD Audio: CORB/RIRB codec verbs, codec walk (output pin, DAC, optional mixer, amps, EAPD), 48 kHz 16-bit stereo output stream with a 512 KiB cyclic DMA ring, the stream position (DMA position buffer) as the playback clock; the driver runs in ring 3 | verified in QEMU (`intel-hda` + `hda-duplex`): the card's output, recorded by QEMU's wav backend, matches the decoded track at 124 dB SNR |
 | Graphics | any GPU through the UEFI framebuffer; virtio GPU (virtio 1.0, 2D scanout) through the user-mode `virtio-gpu` driver when the firmware gives no framebuffer | framebuffer verified; virtio-gpu verified in QEMU (`-vga none -device virtio-gpu-pci`), including restart and sleep/wake; no native Intel/AMD/NVIDIA driver |
 | CPU | CPUID, ACPI MADT, local APIC timer, AP start-up (INIT/SIPI) | verified with 2 CPUs: cpu0 runs the kernel and desktop, user programs run on cpu1+ |
@@ -605,10 +605,10 @@ The store includes `virtio-gpu` and QEMU's emulated ATI Radeon `radeon-rv100`.
   (`BOOT=media VGA=rv100 ./scripts/run.sh`). Its subsystem match excludes
   physical Radeon cards; this is not physical AMD GPU support.
 
-Limits: the display, e1000 network, AHCI and NVMe storage, HD Audio and xHCI USB
-drivers are in user mode so far (EHCI, UHCI and PS/2 are still in the kernel; see
-[docs/USERSPACE-MIGRATION.md](docs/USERSPACE-MIGRATION.md)); polled, no
-interrupts; 2D only, no 3D/virgl, no hardware cursor; without a VT-d IOMMU the
+Limits: the display, e1000 network, AHCI and NVMe storage, HD Audio, USB and
+PS/2 drivers are in user mode (see
+[docs/USERSPACE-MIGRATION.md](docs/USERSPACE-MIGRATION.md)); all but PS/2 are
+polled, without interrupts; 2D only, no 3D/virgl, no hardware cursor; without a VT-d IOMMU the
 device itself is not confined.
 Details and the test: [docs/DRIVERS.md](docs/DRIVERS.md).
 
@@ -685,7 +685,7 @@ live VT-d context and engine ownership can be established and verified.
 - The crypto crates are well-reviewed implementations, but this composition of
   them has not had an independent security review.
 - Media decoding runs in a sandboxed ring-3 `mediad` process, and the
-  display, Ethernet, storage (AHCI, NVMe), HD Audio and xHCI USB drivers run in ring 3. EHCI, UHCI, PS/2 and the
+  display, Ethernet, storage (AHCI, NVMe), HD Audio, USB and PS/2 drivers run in ring 3. The
   file systems still run inside the kernel (ring 0): a bug in one of them can
   take the whole system down. Moving them into user-mode servers is future work.
 - Linux's GPL drivers, Mesa and FFmpeg are not part of AuroraOS. They are

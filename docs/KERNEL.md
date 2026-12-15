@@ -721,11 +721,14 @@ interface (`feed_pages`, `played`, `start`, `pause`, `stop`), so the Player did 
 - after S3 or D3hot the kernel raises the epoch and the driver sets the controller and codec up again
   (`Hw::resume_audio`, after the application processors are back).
 
-## USB host driver in ring 3
+## USB host drivers in ring 3
 
-The xHCI driver (`userland/src/bin/xhci.rs`) is built into the kernel image and started after the sound
-driver, for the first xHCI controller the scan left to it (`udrv::USB_PENDING`). Its grant has both a `blk`
-mailbox (sticks) and a `usb` mailbox (`sysabi::usb`), registered in that order. `uusb.rs` is the kernel
+The xHCI, EHCI and UHCI drivers (`userland/src/bin/xhci.rs`, `ehci.rs`, `uhci.rs`) are built into the
+kernel image and started after the sound driver, for the controllers the scan left to them
+(`udrv::USB_PENDING`, `EHCI_PENDING`, `UHCI_PENDING`). Each driver's grant has both a `blk` mailbox (sticks) and a `usb` mailbox (`sysabi::usb`), registered in that order. The
+UHCI driver reaches its registers through `pio` (`udrv::pio`, served in the system call gate): one 1-, 2- or
+4-byte access to a port inside an I/O BAR (at most 256 ports) of the caller's own device; the PCI
+configuration ports and every other port are refused. `uusb.rs` is the kernel
 side:
 
 - `Host::poll` takes the HID reports written since the last pass (64 fixed-size slots; when the kernel falls
@@ -738,7 +741,20 @@ side:
   and the in-request driver restart apply to sticks too;
 - after S3 the kernel raises both epochs (`uusb::resume`) and the driver sets the controller up again.
 
-EHCI and UHCI are still driven in the kernel (`drivers/usb.rs`, `ehci.rs`, `uhci.rs`).
+## PS/2 driver in ring 3
+
+`userland/src/bin/ps2.rs` serves the i8042. Its grant (`udrv::start_ps2`) is the only one without a PCI
+function: bdf `PS2_BDF` (ff:ff.255), I/O "BARs" 0x60 and 0x64 of one port each, so `pio` lets it reach those
+two ports and nothing else, `cfg` refuses it, and its `dma` memory is not put in an IOMMU domain (the
+controller does no DMA; the memory holds only its mailbox). `udrv::ended` touches no PCI register for it.
+
+The IRQ 1 and 12 handlers call `udrv::ps2_irq`, which wakes the driver with `proc::nudge` (a `try_lock`
+of the scheduler, safe in an interrupt) and does not read the data port. The driver registers a
+`sysabi::usb` mailbox (allowed without a `blk` one for this grant) of kind `KIND_PS2` and writes raw bytes
+into its input ring; `ups2::poll` moves them, at most 12 per entry, into the queues of `keyboard.rs` and
+`mouse.rs`, which decode them as before. After S3, `ups2::resume` raises the epoch and wakes the driver.
+
+A driver's `say` is one kernel log line: the `say` call ends it with a newline when the driver did not.
 
 ## IOMMU: DMA isolation for ring-3 drivers
 
@@ -767,7 +783,7 @@ for segment 0.
 
 Limits: one remapping unit, Intel only (no AMD-Vi), no interrupt remapping, no queued
 invalidation, no ATS or PASID. Device scopes are followed for one-hop paths only. In-kernel
-drivers (EHCI, UHCI) keep pass-through. The AHCI, NVMe, HD Audio and xHCI controllers are driven from ring 3, so they
+drivers keep pass-through. The AHCI, NVMe, HD Audio and USB controllers are driven from ring 3, so they
 get their own domains like the other user-mode drivers.
 
 ## Runtime power management

@@ -41,6 +41,8 @@ impl Dma {
         unsafe { core::ptr::write_bytes(a as *mut u8, 0, 4096) };
         a
     }
+    /// CPU address of the first page.
+    pub fn base(&self) -> u64 { self.va }
     /// Forgets every page handed out (after a controller reset nothing refers to them).
     pub fn reset(&mut self) { self.next = 0; self.free.clear(); }
     pub fn give_back(&mut self, va: u64) { if va != 0 && self.owns(va) { self.free.push(va & !0xFFF); } }

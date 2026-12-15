@@ -1,7 +1,6 @@
-//! PS/2 keyboard: IRQ1 pushes raw scancodes; the main loop decodes set 1.
+//! PS/2 keyboard: the ring-3 `ps2` driver passes raw scancodes on (`ups2`); the main loop decodes set 1.
 use aurora_gfx::Key;
 use spin::Mutex;
-use x86_64::instructions::port::Port;
 
 const CAP: usize = 1024;
 struct Ring { buf: [u8; CAP], head: usize, tail: usize }
@@ -10,26 +9,8 @@ static RAW: Mutex<Ring> = Mutex::new(Ring { buf: [0; CAP], head: 0, tail: 0 });
 struct Modifiers { e0: bool, bits: u8 }
 static STATE: Mutex<Modifiers> = Mutex::new(Modifiers { e0: false, bits: 0 });
 
-fn wait_write() { let mut n = 0; while unsafe { Port::<u8>::new(0x64).read() } & 2 != 0 && n < 100_000 { n += 1; } }
-fn wait_read() -> bool { let mut n = 0; while unsafe { Port::<u8>::new(0x64).read() } & 1 == 0 { n += 1; if n > 100_000 { return false; } } true }
-
-/// Make sure the i8042 raises IRQ1 and translates to scancode set 1.
-pub fn init() {
-    unsafe {
-        while Port::<u8>::new(0x64).read() & 1 != 0 { Port::<u8>::new(0x60).read(); }
-        wait_write(); Port::<u8>::new(0x64).write(0x20);
-        let cfg = if wait_read() { Port::<u8>::new(0x60).read() } else { 0x45 };
-        wait_write(); Port::<u8>::new(0x64).write(0x60);
-        wait_write(); Port::<u8>::new(0x60).write((cfg | 0x01 | 0x40) & !0x10);
-        wait_write(); Port::<u8>::new(0x64).write(0xAE);
-    }
-}
-
-/// Called from the IRQ1 handler.
-pub fn irq() {
-    // Aux (mouse) bytes can arrive here if the controller merges the streams.
-    if unsafe { Port::<u8>::new(0x64).read() } & 0x20 != 0 { crate::mouse::irq(); return; }
-    let sc = unsafe { Port::<u8>::new(0x60).read() };
+/// One byte from the ring-3 PS/2 driver (see `ups2`).
+pub fn push(sc: u8) {
     let mut r = RAW.lock();
     let next = (r.head + 1) % CAP;
     if next != r.tail { let h = r.head; r.buf[h] = sc; r.head = next; }
