@@ -101,6 +101,8 @@ struct Task {
     ticks: u64, started: u64, code: i64, fault: (u64, u64, u64),
     /// User stack pointer and flags at a fault, and the program image: load bias and its executable span.
     fault_ctx: (u64, u64), image: (u64, u64, u64),
+    /// General registers at the fault, for the crash report (see `FAULT_REGS`).
+    fault_regs: [u64; 15],
     /// CPU it is running on now, CPU it may run on (NONE = any user CPU), last CPU.
     on: u8, pin: u8, last: u8, idle: bool,
     /// Blocking request: (ptr, len, reply ptr, reply cap) and whether the kernel took it.
@@ -263,7 +265,7 @@ fn text(b: &[u8; 16]) -> String { String::from_utf8_lossy(&b[..b.iter().position
 fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
     Task { pid, uid, name: fixed(name), user: fixed(user), ruid: uid, suid: uid, ruser: fixed(user), suser: fixed(user), state: State::Ready, rsp: 0, cr3: paging::kernel_root(), kstack_top: 0,
         kstack: None, space: None, out: [0; OUT], head: 0, tail: 0, ticks: 0, started: TICKS.load(Ordering::Relaxed), code: 0,
-        fault: (0, 0, 0), fault_ctx: (0, 0), image: (0, 0, 0), on: NONE, pin: NONE, last: NONE, idle: false, req: (0, 0, 0, 0), taken: false, died: 0, declared: 0,
+        fault: (0, 0, 0), fault_ctx: (0, 0), fault_regs: [0; 15], image: (0, 0, 0), on: NONE, pin: NONE, last: NONE, idle: false, req: (0, 0, 0, 0), taken: false, died: 0, declared: 0,
         nice: 0, vrun: 0, boost: 0, app: false,
         parent: 0, group: pid, share: 0, prio: 1, wait: 0, cpu_limit: 0, tls: 0, svc: 0, hbase: 0, req2: (0, 0), nowait: 0, guard: false, pagein: 0, pwait: (0, 0, 0),
         heap: 0, mbox: [[0; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [0; sysabi::MSG_DEPTH], mhead: 0, mcount: 0,
@@ -2086,6 +2088,15 @@ extern "sysv64" fn fault_exit() -> ! {
 /// marked faulted and the interrupt frame is redirected so that `iretq`
 /// lands in `fault_exit`; returns false for kernel faults (which panic).
 /// Fault kinds besides the CPU's vector numbers (vector 0, divide error, would read as "no fault").
+/// General registers of the last user-mode fault on each CPU (rax, rbx, rcx, rdx, rsi, rdi, rbp, r8 to r15),
+/// written by the fault stubs in `arch::idt` before the handler runs.
+static FAULT_REGS: [[AtomicU64; 15]; MAXCPU] = [const { [const { AtomicU64::new(0) }; 15] }; MAXCPU];
+/// Called by the fault stubs with the registers they pushed.
+pub extern "sysv64" fn fault_snapshot(regs: *const [u64; 15]) {
+    let regs = unsafe { &*regs };
+    let slot = &FAULT_REGS[smp::cpu().min(MAXCPU - 1)];
+    for (s, v) in slot.iter().zip(regs) { s.store(*v, Ordering::Relaxed); }
+}
 pub const FAULT_DIVIDE: u64 = 0x100;
 pub const FAULT_CFI: u64 = 0x101;
 pub fn user_fault(f: &mut x86_64::structures::idt::InterruptStackFrame, kind: u64, addr: u64) -> bool { user_fault_code(f, kind, addr, -11) }
@@ -2106,6 +2117,7 @@ pub fn user_fault_code(f: &mut x86_64::structures::idt::InterruptStackFrame, kin
         let (kind, exit) = if cfi { (FAULT_CFI, sysabi::EXIT_CFI) } else { (kind, exit) };
         t.fault = (kind, addr, rip);
         t.fault_ctx = (f.stack_pointer.as_u64(), f.cpu_flags.bits());
+        for (r, s) in t.fault_regs.iter_mut().zip(&FAULT_REGS[cpu.min(MAXCPU - 1)]) { *r = s.load(Ordering::Relaxed); }
         t.code = exit;
         t.kstack_top
     };
@@ -2730,6 +2742,12 @@ fn crash_report(t: &Task, what: &str) -> String {
     let _ = writeln!(r, "at        rip {:#x}{}", rip, if in_code(rip) { format!(" = program offset {:#x}", rip - bias) } else { String::from(" (outside the program's code)") });
     let _ = writeln!(r, "touching  {:#x}", addr);
     let _ = writeln!(r, "registers rsp {:#x} rflags {:#x}", rsp, flags);
+    const NAMES: [&str; 15] = ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+    for row in NAMES.iter().zip(t.fault_regs.iter()).collect::<Vec<_>>().chunks(5) {
+        let mut l = String::from("         ");
+        for (n, v) in row { let _ = write!(l, " {:<3} {:#018x}", n, v); }
+        let _ = writeln!(r, "{}", l);
+    }
     let _ = writeln!(r, "image     code {:#x}..{:#x}, load bias {:#x}", lo, hi, bias);
     let _ = writeln!(r, "ran       {} ms, {} ms on CPU", (TICKS.load(Ordering::Relaxed).saturating_sub(t.started)) * 10, t.ticks * 10);
     let Some(sp) = t.sp() else { return r };

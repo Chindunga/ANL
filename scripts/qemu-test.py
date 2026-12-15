@@ -1653,7 +1653,7 @@ def process_smoke():
             require(pat, n)
         # The crash report of spawner's faulting child: program offset, the address it touched, the stack, the file.
         for pat in [r"crash\| program   crash \(pid \d+, user alice", r"crash\| at        rip 0x[0-9a-f]+ = program offset 0x[0-9a-f]+",
-                    r"crash\| touching  0x100000", r"crash\| stack \(from rsp\)\n(crash\|   0x[0-9a-f]+: 0x[0-9a-f]{16}[^\n]*\n)+",
+                    r"crash\| touching  0x100000", r"crash\|[^\n]* r12 0x123456789abcdef0 r13 0x000000000badcafe", r"crash\| stack \(from rsp\)\n(crash\|   0x[0-9a-f]+: 0x[0-9a-f]{16}[^\n]*\n)+",
                     r"crash\| likely return addresses", r"crash: crash \(pid \d+\) stopped by a fault; report in /var/log/crash/\d{4}-crash-\d+\.txt"]:
             if not re.search(pat, log()[n:]): failures.append(f"crash report: {pat}")
         # ABI 1.5: signals, process groups and sessions.

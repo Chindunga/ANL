@@ -11,10 +11,13 @@ pub fn init() {
         let mut idt = InterruptDescriptorTable::new();
         idt.breakpoint.set_handler_fn(breakpoint);
         unsafe { idt.double_fault.set_handler_fn(double_fault).set_stack_index(super::gdt::DOUBLE_FAULT_IST); }
-        idt.page_fault.set_handler_fn(page_fault);
-        idt.general_protection_fault.set_handler_fn(gp_fault);
-        idt.invalid_opcode.set_handler_fn(invalid_opcode);
-        idt.divide_error.set_handler_fn(divide_error);
+        // Faults go through stubs that keep a user program's general registers for its crash report first.
+        unsafe {
+            idt.page_fault.set_handler_addr(x86_64::VirtAddr::new(snap_page_fault as *const () as u64));
+            idt.general_protection_fault.set_handler_addr(x86_64::VirtAddr::new(snap_gp_fault as *const () as u64));
+            idt.invalid_opcode.set_handler_addr(x86_64::VirtAddr::new(snap_invalid_opcode as *const () as u64));
+            idt.divide_error.set_handler_addr(x86_64::VirtAddr::new(snap_divide_error as *const () as u64));
+        }
         // Timer and syscall gate use assembly stubs that can switch tasks.
         unsafe {
             idt[super::pic::OFFSET].set_handler_addr(x86_64::VirtAddr::new(crate::proc::timer_entry()));
@@ -37,6 +40,39 @@ pub fn init() {
 
 /// Loads the (shared) IDT on another CPU.
 pub fn load() { IDT.get().expect("idt").load(); }
+
+// A fault from ring 3 first copies the 15 general registers to this CPU's slot (`proc::fault_snapshot`), puts
+// them back, and goes on to the handler with the stack exactly as the CPU left it; a kernel fault goes straight
+// on. With an error code the CPU pushed six words (48 bytes, so 15 pushes leave the stack 8 off 16-byte alignment);
+// without one, five (40 bytes, aligned after the pushes).
+macro_rules! snap_stub {
+    ($stub:ident, $handler:ident, $cs:literal, $pad:literal) => {
+        extern "C" { fn $stub(); }
+        core::arch::global_asm!(
+            concat!(".global ", stringify!($stub)),
+            concat!(stringify!($stub), ":"),
+            concat!("test qword ptr [rsp + ", $cs, "], 3"),
+            "jz 2f",
+            "push r15", "push r14", "push r13", "push r12", "push r11", "push r10", "push r9", "push r8",
+            "push rbp", "push rdi", "push rsi", "push rdx", "push rcx", "push rbx", "push rax",
+            "mov rdi, rsp",
+            concat!("sub rsp, ", $pad),
+            "cld",
+            "call {snap}",
+            concat!("add rsp, ", $pad),
+            "pop rax", "pop rbx", "pop rcx", "pop rdx", "pop rsi", "pop rdi", "pop rbp",
+            "pop r8", "pop r9", "pop r10", "pop r11", "pop r12", "pop r13", "pop r14", "pop r15",
+            "2:",
+            "jmp {handler}",
+            snap = sym crate::proc::fault_snapshot,
+            handler = sym $handler,
+        );
+    };
+}
+snap_stub!(snap_page_fault, page_fault, "16", "8");
+snap_stub!(snap_gp_fault, gp_fault, "16", "8");
+snap_stub!(snap_invalid_opcode, invalid_opcode, "8", "0");
+snap_stub!(snap_divide_error, divide_error, "8", "0");
 
 extern "x86-interrupt" fn apic_spurious(_f: InterruptStackFrame) {}
 extern "x86-interrupt" fn flush_ipi(_f: InterruptStackFrame) { crate::smp::flush_ipi(); }

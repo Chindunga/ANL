@@ -131,6 +131,7 @@
 - Page cache: when the last writable mapping of a file goes, the file is written back only if a page was written (the CPU's dirty bit, gathered from each mapping as it is unmapped or its process ends); a mapping that was only read costs no write. `filemap` checks it.
 - `mmap` of a file now takes files of up to 1024 pages (4 MiB) instead of 64 (ABI 1.13), private or shared, and a private mapping is filled a page at a time instead of a byte at a time. `filemap` maps a 300 KiB file both ways.
 - Firewall: outbound rules (`net firewall deny out ...`, judged on frames `netd` sends), rules limited to a network (`from`/`to a.b.c.d/len`), and rules saved to `/System/Library/firewall.conf` and loaded at the next start. The `firewall` suite checks all three, the last with a second start of the same disk.
+- Crash reports list the general registers at the fault: page, protection, invalid-opcode and divide faults from ring 3 pass through small stubs that copy the 15 registers to a per-CPU slot before the usual handler runs. `crash` plants two values that the `process` suite finds in the report.
 - `msgsend` (test program) skips a pid that already ended when it looks for the process started before it, so a timed service starting in between no longer breaks the `prism` test.
 
 ## 0.11.0 "Prism" (tagged release, 2026-12-01)

@@ -1120,7 +1120,7 @@ numbers run in order and the newest 16 reports are kept) and logs
 - the instruction pointer, and when it lies in the program's code, its **program offset**: the address minus the
   load bias, which is the address the ELF file itself uses. `addr2line -e <unstripped build> <offset>` finds the
   source line even though every run loads the program at a random address;
-- the user stack pointer and flags at the fault, the program's code range and load bias, run and CPU time;
+- the user stack pointer and flags at the fault, the 15 general registers (copied by stubs in front of the page, protection, invalid-opcode and divide fault handlers when the fault came from ring 3), the program's code range and load bias, run and CPU time;
 - the 32 stack words from the stack pointer, each marked when it points into the program's code;
 - up to 24 *likely return addresses*: the words of the next 16 KiB of stack that point into the program's code.
   Programs are built without frame pointers, so this is a scan, not an exact unwind: an old return address
