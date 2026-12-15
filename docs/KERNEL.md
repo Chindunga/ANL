@@ -96,17 +96,32 @@ Service manager: the kernel starts initd at boot under the system account (uid 9
 | `sigreturn` | 0x9a | frame address | does not return; resumes the interrupted context |
 | `setpgid` | 0x9b | pid (0 = self), group (0 = pid) | 0 |
 | `setsid` | 0x9c | none | new session id |
+| `sigmask` | 0xae | how (`SIG_BLOCK` 0, `SIG_UNBLOCK` 1, `SIG_SETMASK` 2), signal set | previous set (ABI 1.13) |
 
-`kill(pid, sig)` now takes a signal number (1 to 31; 0 checks permission only). With flag `KILL_GROUP` (0x100) it signals every process in group `pid`. Signals: HUP 1, INT 2, KILL 9, USR1 10, USR2 12, TERM 15, CHLD 17; any other number is `Inval`.
+`kill(pid, sig)` now takes a signal number (1 to 31; 0 checks permission only). With flag `KILL_GROUP` (0x100) it signals every process in group `pid`. Signals: HUP 1, INT 2, KILL 9, USR1 10, USR2 12, TERM 15, CHLD 17, CONT 18, STOP 19, TSTP 20 (the last three
+from ABI 1.13); any other number is `Inval`.
 
 - Default action ends the process with exit code `-sig`, except CHLD, which is ignored by default. KILL cannot be caught or ignored.
 - Handlers are per process (shared by threads) and run on the main thread. The kernel saves the full register and FPU state (672 bytes) on the user stack below the 128-byte red zone and enters the trampoline with the signal, handler and frame address; the trampoline calls the handler and then `sigreturn`. `sigreturn` only accepts user addresses for the instruction and stack pointers, forces user segments and masks the flags and MXCSR, so a forged frame cannot raise privilege.
 - A signal for a process blocked in `sleep`, `msg_recv`, `futex` or `wait` ends that call with `Intr` (errno 4) and the handler runs.
 - A parent with a CHLD handler gets CHLD when a child ends, whether `collect` or its own `wait` sees the exit first.
 - Children inherit their parent's group and session. `setpgid` works on the caller or its own children, within the same session; `setsid` fails for a group leader. `getid` selectors 5 and 6 return group and session.
-- initd (pid 1) cannot be signalled by anyone.
+- initd (pid 1) cannot be signalled by anyone, and neither can drivers or the kernel's servers (`fsd`, `mediad`,
+  `netd`, `powerd`, `desktopd`).
+- Stop and continue (ABI 1.13): STOP stops every thread of the process and cannot be caught, ignored or blocked;
+  TSTP does the same by default but may be handled, ignored or blocked. A stopped thread is never picked to run
+  (one running on another CPU is asked to switch at once); its blocked calls stay blocked. CONT continues it,
+  even while CONT is blocked or ignored, and then runs its handler if it has one. KILL still ends a stopped
+  process. `tasks` shows it as `stopped`.
+- Masks (ABI 1.13): `sigmask` changes the process's blocked set. A blocked signal is held pending, default
+  action included: a blocked TERM does not end the process until it is unblocked, and is dropped if the
+  process ignores TERM meanwhile. KILL and STOP are taken out of any set.
+- Job control in the Terminal: Ctrl+C sends INT to the programs started from it, Ctrl+Z sends TSTP, and `fg`
+  or `bg` sends CONT to those that are stopped (they go on in the background either way: the Terminal has no
+  foreground process group).
 
-Not done yet: signal masks, stop and continue, signals to single threads, and a queue for repeated signals (pending signals of one kind merge).
+Not done yet: signals to single threads, a queue for repeated signals (pending signals of one kind merge), CHLD
+on stop and continue, and `wait` for stopped children.
 
 ### Nice values and the real-time class
 
@@ -271,7 +286,7 @@ Program `socktest` covers partial writes and reads, the 64 KiB limit, waiting fo
 | `ALLOW_MEMORY` | anonymous and shared-memory mappings, `mem_grow`, `mem_shrink`, `shm_*`, `pageout`, `set_tls` |
 | `ALLOW_FILES` | `call` (files, users, packages), `mmap` with `MAP_FILE`, `msync`, `spawn` with `SPAWN_PATH` |
 | `ALLOW_PROC` | `spawn`, `thread` |
-| `ALLOW_SIGNAL` | `kill`, `sigaction`, `setpgid`, `setsid`, `nice`, `setprio`, `affinity` |
+| `ALLOW_SIGNAL` | `kill`, `sigaction`, `sigmask`, `setpgid`, `setsid`, `nice`, `setprio`, `affinity` |
 | `ALLOW_IPC` | messages, channels, pipes, `handle_close` |
 | `ALLOW_SOCKET` | `sock_listen`, `sock_connect`, `sock_accept` |
 | `ALLOW_SERVICE` | `svc_report` |

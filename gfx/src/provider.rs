@@ -172,6 +172,9 @@ pub trait Provider {
     fn private_command_name(&self, line: &str) -> Option<String> { self.private_command(line).map(String::from) }
     /// Ctrl+C in the Terminal: sends an interrupt to the programs started from it that still run; returns how many.
     fn interrupt(&mut self) -> usize { 0 }
+    /// Job control in the Terminal: Ctrl+Z stops the programs started from it (`stop`), `fg` and `bg` continue
+    /// them; returns how many.
+    fn job_control(&mut self, _stop: bool) -> usize { 0 }
     /// e.g. "27.4 MiB free on Aurora Disk"
     fn free_text(&mut self) -> String;
     /// Free space on the disk holding `path` (defaults to the root disk).

@@ -307,6 +307,7 @@ calls! {
     38 mut task_snapshot() -> TaskSnapshot;
     39 mut task_end(pid: u32 => u32) -> Result<(), String>;
     40 ref private_command_name(line: &str => String) -> Option<String>;
+    41 mut job_control(stop: bool => bool) -> usize;
 }
 
 /// The command words whose arguments the Terminal never echoes or keeps (PINs, passphrases). A private

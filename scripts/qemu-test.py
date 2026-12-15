@@ -1598,6 +1598,14 @@ def prism_smoke():
         require(r"terminal: ctrl-c sent SIGINT to 1 program", n)
         require(r"spin \(pid \d+\) (?:exited|ended)", n)
         if re.search(r"cmd: [^\n]*say not run", log()[n:]): failures.append("ctrl-c ran the typed line")
+        # Job control: Ctrl+Z stops the Terminal's programs, fg continues them (ABI 1.13 signals).
+        n = q.mark(); q.run("run spin", r"spin\[(\d+)\]: running until ended")
+        q.mon("sendkey ctrl-z", 0.3)
+        require(r"terminal: ctrl-z sent SIGTSTP to 1 program", n)
+        q.run("tasks", r"out: [^\n]*stopped[^\n]*spin|out: [^\n]*spin[^\n]*stopped")
+        q.type("fg"); require(r"terminal: fg sent SIGCONT to 1 program", n)
+        q.mon("sendkey ctrl-c", 0.3)
+        require(r"spin \(pid \d+\) (?:exited|ended)", n)
         # Line editing: the cursor moves back, a letter goes in where it stands, Delete removes forward.
         n = q.mark(); q.type("say helo worldx", enter=False)
         for _ in range(8): q.mon("sendkey left", q.key_delay)
@@ -1720,7 +1728,11 @@ def process_smoke():
         for pat in [r"sigtest: USR1 handler ran once", r"sigtest: USR2 ignored, still running", r"sigkid\[\d+\]: group \d+, session \d+, parent \d+",
                     r"sigkid: TERM handled, wait interrupted", r"sigtest: sigkid exited with code 7", r"sigtest: spin ended by TERM with code -15",
                     r"sigtest: child moved to its own group", r"sigtest: group signal ended its group, other child still running",
-                    r"sigtest: empty group refused", r"sigtest: group leader cannot start a session", r"sigtest: setpgid of a stranger refused",
+                    r"sigtest: empty group refused", r"sigtest: stopkid ran, stopped on STOP, ran again on CONT",
+                    r"sigtest: TSTP stopped it by default", r"sigtest: stopped stopkid ended by KILL with code -9",
+                    r"sigtest: STOP cannot be handled or ignored", r"sigtest: blocked USR1 ran once it was unblocked",
+                    r"sigtest: blocked TERM did not end it", r"sigtest: pending TERM dropped when ignored",
+                    r"sigtest: KILL and STOP cannot be blocked", r"sigtest: bad sigmask refused", r"sigtest: group leader cannot start a session", r"sigtest: setpgid of a stranger refused",
                     r"sigtest: initd cannot be signalled", r"sigtest: unknown signal refused", r"sigtest: KILL cannot be handled",
                     r"sigtest: sigreturn outside a handler refused", r"sigtest: SIGCHLD handler ran [1-9]\d* times"]:
             require(pat, n)

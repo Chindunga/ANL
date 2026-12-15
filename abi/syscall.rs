@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 12;
+pub const ABI_MINOR: u32 = 13;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,6 +195,14 @@ pub const SETUID_EFFECTIVE: u64 = 0;
 /// its size; copies `powerd`'s status text, returns its length). Errors: `Srch` (no power daemon), `Perm`,
 /// `Again` (too many requests on their way, or no answer yet), `Inval`, `Fault`.
 pub const SYS_POWER: u64 = 0xad;
+/// `sigmask(how, mask)` (ABI 1.13): changes the process's blocked signals (`SIG_BLOCK` adds `mask`,
+/// `SIG_UNBLOCK` removes it, `SIG_SETMASK` replaces the set) and returns the old set. A blocked signal stays
+/// pending, its default action included, until it is unblocked. KILL and STOP cannot be blocked (they are
+/// dropped from the set). Errors: `Inval` (unknown `how` or signal).
+pub const SYS_SIGMASK: u64 = 0xae;
+pub const SIG_BLOCK: u64 = 0;
+pub const SIG_UNBLOCK: u64 = 1;
+pub const SIG_SETMASK: u64 = 2;
 pub const POWER_ASSERT: u64 = 1;
 pub const POWER_RELEASE: u64 = 2;
 pub const POWER_HOOK: u64 = 3;
@@ -313,6 +321,7 @@ pub const fn since(nr: u64) -> Option<u32> {
         SYS_UNVEIL => 8,
         SYS_SETUID => 9,
         SYS_POWER => 10,
+        SYS_SIGMASK => 13,
         _ => return None,
     })
 }
@@ -329,7 +338,7 @@ pub const fn needs(nr: u64, a3: u64, a4: u64) -> u32 {
         SYS_CALL | SYS_CALL_ASYNC | SYS_MSYNC => ALLOW_FILES,
         SYS_SPAWN if a3 & SPAWN_PATH != 0 => ALLOW_PROC | ALLOW_FILES,
         SYS_SPAWN | SYS_THREAD => ALLOW_PROC,
-        SYS_KILL | SYS_SIGACTION | SYS_SETPGID | SYS_SETSID | SYS_NICE | SYS_SETPRIO | SYS_AFFINITY => ALLOW_SIGNAL,
+        SYS_KILL | SYS_SIGACTION | SYS_SIGMASK | SYS_SETPGID | SYS_SETSID | SYS_NICE | SYS_SETPRIO | SYS_AFFINITY => ALLOW_SIGNAL,
         SYS_MSG_SEND | SYS_MSG_RECV | SYS_CHAN_CREATE | SYS_CHAN_WRITE | SYS_CHAN_READ | SYS_CHAN_WAIT | SYS_HANDLE_CLOSE | SYS_PIPE_CREATE | SYS_POWER => ALLOW_IPC,
         SYS_SOCK_LISTEN | SYS_SOCK_CONNECT | SYS_SOCK_ACCEPT => ALLOW_SOCKET,
         SYS_SVC_REPORT => ALLOW_SERVICE,
@@ -347,8 +356,15 @@ pub const SIGUSR1: u64 = 10;
 pub const SIGUSR2: u64 = 12;
 pub const SIGTERM: u64 = 15;
 pub const SIGCHLD: u64 = 17;
+/// Continues a stopped process (always, even when blocked or ignored), then runs its handler if it has one
+/// (ABI 1.13).
+pub const SIGCONT: u64 = 18;
+/// Stops every thread of a process until SIGCONT or KILL; it cannot be handled, ignored or blocked (ABI 1.13).
+pub const SIGSTOP: u64 = 19;
+/// Stop request: stops by default, may be handled, ignored or blocked (ABI 1.13).
+pub const SIGTSTP: u64 = 20;
 /// Signals the kernel knows, as a bit mask (bit n = signal n).
-pub const SIG_KNOWN: u32 = (1 << 1) | (1 << 2) | (1 << 9) | (1 << 10) | (1 << 12) | (1 << 15) | (1 << 17);
+pub const SIG_KNOWN: u32 = (1 << 1) | (1 << 2) | (1 << 9) | (1 << 10) | (1 << 12) | (1 << 15) | (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
 /// `sigaction` handler values: the default action, or ignore.
 pub const SIG_DFL: u64 = 0;
 pub const SIG_IGN: u64 = 1;
@@ -819,8 +835,9 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_MSG_SEND, name: "msg_send", args: "pid, ptr, len", class: Class::Ipc, who: Who::Any, about: "queue a message for a process of the same user (or from the admin); pid 0 rings the kernel's doorbell, for servers the kernel started only (no data, ABI 1.9)" },
     Sys { nr: SYS_MSG_RECV, name: "msg_recv", args: "buf, cap", class: Class::Ipc, who: Who::Any, about: "take the oldest message; sender pid first (4 bytes); timeout ms in the third argument blocks (ABI 1.2)" },
     Sys { nr: SYS_GETRANDOM, name: "getrandom", args: "buf, len", class: Class::Process, who: Who::Any, about: "fill a buffer (up to 256 bytes) from the kernel's ChaCha20 generator, seeded from the CPU generator mixed with the entropy pool, or the pool alone (ABI 1.2; never NoSys since 1.7)" },
-    Sys { nr: SYS_KILL, name: "kill", args: "pid, sig", class: Class::Process, who: Who::Any, about: "send a signal (0 or 9 ends it; 1, 2, 10, 12, 15, 17 run its handler or default action) to a process of the same user (admin: any user process); KILL_GROUP: pid is a process group; drivers, the kernel and initd are protected" },
+    Sys { nr: SYS_KILL, name: "kill", args: "pid, sig", class: Class::Process, who: Who::Any, about: "send a signal (0 or 9 ends it; 19 stops it, 18 continues it; 1, 2, 10, 12, 15, 17, 20 run its handler or default action) to a process of the same user (admin: any user process); KILL_GROUP: pid is a process group; drivers, the kernel and initd are protected" },
     Sys { nr: SYS_SIGACTION, name: "sigaction", args: "sig, handler, trampoline", class: Class::Process, who: Who::Any, about: "set a signal handler (0 default, 1 ignore); the kernel enters trampoline(sig, handler, frame) on the caller's stack; returns the old handler (ABI 1.5)" },
+    Sys { nr: SYS_SIGMASK, name: "sigmask", args: "how, mask", class: Class::Process, who: Who::Any, about: "block, unblock or set the process's blocked signals and return the old set; blocked signals stay pending, default action included; KILL and STOP cannot be blocked (ABI 1.13)" },
     Sys { nr: SYS_SIGRETURN, name: "sigreturn", args: "frame", class: Class::Process, who: Who::Any, about: "end a signal handler and resume where the signal arrived; a call it interrupted returns Intr (ABI 1.5)" },
     Sys { nr: SYS_SETPGID, name: "setpgid", args: "pid, pgid", class: Class::Process, who: Who::Any, about: "move the caller or one of its children into a process group of the same session (ABI 1.5)" },
     Sys { nr: SYS_SETSID, name: "setsid", args: "", class: Class::Process, who: Who::Any, about: "start a new session and process group led by the caller (not already a group leader) (ABI 1.5)" },
@@ -917,5 +934,6 @@ mod tests {
         }
         assert_eq!(since(0x01), None);
         assert_eq!(since(SYS_POWER), Some(10));
+        assert_eq!(since(SYS_SIGMASK), Some(13));
     }
 }

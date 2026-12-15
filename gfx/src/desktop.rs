@@ -860,6 +860,14 @@ impl Desktop {
         self.term.push(shown);
         if private.is_none() && !line.trim().is_empty() && self.term.history.last() != Some(&line) { self.term.history.push(line.clone()); }
         self.term.hist_pos = self.term.history.len();
+        // Job control belongs to the Terminal: its stopped programs go on (in the background either way).
+        if matches!(line.trim(), "fg" | "bg") {
+            let n = p.job_control(false);
+            self.term.push(format!("{}{}", crate::provider::style::DIM, if n == 0 { String::from("no stopped programs") } else { format!("continued {} program{}", n, if n == 1 { "" } else { "s" }) }));
+            self.term.scroll = 0;
+            self.mark(App::Terminal);
+            return;
+        }
         let r = p.run(&line);
         for l in r.lines { self.term.push(l); }
         for e in r.effects { self.apply(e, p); }
@@ -1171,6 +1179,14 @@ impl Desktop {
                         let n = p.interrupt();
                         if n > 0 { self.term.push(format!("{}interrupt sent to {} program{}", crate::provider::style::DIM, n, if n == 1 { "" } else { "s" })); }
                         self.trace.push(format!("term: ctrl-c, {} interrupted", n));
+                        self.term.scroll = 0;
+                    }
+                    // Ctrl+Z: stop the programs started from the Terminal (`fg` or `bg` continues them).
+                    Key::Ctrl('z') => {
+                        t.push(format!("{}{}{}^Z", PROMPT, t.prompt, t.input));
+                        let n = p.job_control(true);
+                        if n > 0 { self.term.push(format!("{}stopped {} program{}; fg continues", crate::provider::style::DIM, n, if n == 1 { "" } else { "s" })); }
+                        self.trace.push(format!("term: ctrl-z, {} stopped", n));
                         self.term.scroll = 0;
                     }
                     // Ctrl+L: clear the screen (the scrollback goes too).

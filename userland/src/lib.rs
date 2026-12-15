@@ -176,6 +176,8 @@ pub fn signal_group(pgid: u32, sig: u64) -> Result<(), Errno> { checked(syscall(
 pub fn on_signal(sig: u64, handler: fn(u64)) -> Result<u64, Errno> {
     checked(syscall4(sysabi::SYS_SIGACTION, sig, handler as usize as u64, signal_trampoline as usize as u64, 0))
 }
+/// Changes the blocked signals (`SIG_BLOCK`, `SIG_UNBLOCK`, `SIG_SETMASK`); returns the old set (ABI 1.13).
+pub fn sig_mask(how: u64, mask: u32) -> Result<u32, Errno> { checked(syscall(sysabi::SYS_SIGMASK, how, mask as u64)).map(|m| m as u32) }
 /// Ignores `sig`, or restores its default action.
 pub fn ignore_signal(sig: u64) -> Result<u64, Errno> { checked(syscall4(sysabi::SYS_SIGACTION, sig, sysabi::SIG_IGN, 0, 0)) }
 pub fn default_signal(sig: u64) -> Result<u64, Errno> { checked(syscall4(sysabi::SYS_SIGACTION, sig, sysabi::SIG_DFL, 0, 0)) }

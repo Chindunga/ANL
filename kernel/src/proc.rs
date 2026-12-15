@@ -129,6 +129,8 @@ struct Task {
     /// Signals (on the process leader): pending bits, handlers (0 default, 1 ignore, else an address), the
     /// trampoline the kernel enters, and whether a handler is running. Process group and session ids.
     sig_pending: u32, sig_handlers: [u64; 32], sig_tramp: u64, in_handler: bool, pgid: u32, sid: u32,
+    /// Blocked signals (on the process leader) and whether this thread is stopped (SIGSTOP, SIGTSTP).
+    sig_mask: u32, stopped: bool,
     /// `chan_wait` (ABI 1.6): the channels and whether the message queue are watched, the deadline kept across
     /// restarts of the call, and whether this process's handles were closed when it ended.
     cwait: [u32; sysabi::WAIT_MAX], cmail: bool, cuntil: u64, hclosed: bool,
@@ -258,6 +260,7 @@ fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
         heap: 0, mbox: [[0; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [0; sysabi::MSG_DEPTH], mhead: 0, mcount: 0,
         notify_exit: false, exit_told: false, nudged: false, service: false, woke_tsc: 0, interactive: false,
         sig_pending: 0, sig_handlers: [0; 32], sig_tramp: 0, in_handler: false, pgid: pid, sid: pid,
+        sig_mask: 0, stopped: false,
         cwait: [0; sysabi::WAIT_MAX], cmail: false, cuntil: 0, hclosed: false, allow: sysabi::ALLOW_ALL, strict: false, veil: None, call_at: 0 }
 }
 
@@ -466,7 +469,7 @@ fn tick(cpu: usize, rsp: u64) -> u64 {
 }
 
 fn eligible(t: &Task, cpu: usize, user_cpus: bool) -> bool {
-    if t.state != State::Ready || t.idle || (t.on != NONE && t.on as usize != cpu) { return false; }
+    if t.state != State::Ready || t.idle || t.stopped || (t.on != NONE && t.on as usize != cpu) { return false; }
     if t.pin != NONE { return t.pin as usize == cpu; }
     if PARKING.load(Ordering::Relaxed) { return cpu == 0 && !user_cpus; }
     // User programs go to the application processors when there are any; CPU 0 is lent to the interactive
@@ -679,9 +682,17 @@ fn run(s: &mut Sched, cpu: usize, next: usize) -> u64 {
 /// an ignored one is dropped, a handled one is marked pending and interrupts a blocking wait.
 fn post_signal(s: &mut Sched, i: usize, sig: u64) {
     let now = TICKS.load(Ordering::Relaxed);
+    let group = s.tasks[i].as_ref().unwrap().group;
+    // CONT continues at once, blocked or not; STOP cannot be caught, ignored or blocked.
+    if sig == sysabi::SIGCONT { set_stopped(s, group, false); }
+    if sig == sysabi::SIGSTOP { set_stopped(s, group, true); return; }
     let t = s.tasks[i].as_mut().unwrap();
     let h = t.sig_handlers[sig as usize];
-    if sig == sysabi::SIGKILL || (h == sysabi::SIG_DFL && sig != sysabi::SIGCHLD) {
+    let bit = 1u32 << sig;
+    // A blocked signal waits, default action and all, until it is unblocked (`sigmask`).
+    if sig != sysabi::SIGKILL && t.sig_mask & bit != 0 { t.sig_pending |= bit; return; }
+    if sig == sysabi::SIGTSTP && h == sysabi::SIG_DFL { set_stopped(s, group, true); return; }
+    if sig == sysabi::SIGKILL || (h == sysabi::SIG_DFL && sig != sysabi::SIGCHLD && sig != sysabi::SIGCONT) {
         t.state = State::Dead;
         t.code = -(sig as i64);
         t.died = now;
@@ -690,8 +701,23 @@ fn post_signal(s: &mut Sched, i: usize, sig: u64) {
         return;
     }
     if h == sysabi::SIG_IGN || h == sysabi::SIG_DFL { return; }
-    t.sig_pending |= 1 << sig;
+    t.sig_pending |= bit;
     interrupt_wait(t);
+}
+
+/// Stops or continues every thread of the process `group`. A thread running on another CPU is asked to switch.
+fn set_stopped(s: &mut Sched, group: u32, stop: bool) {
+    let mut ask = [false; MAXCPU];
+    for t in s.tasks.iter_mut().flatten() {
+        if t.group != group || t.pid == 0 || t.idle || t.state == State::Dead || t.stopped == stop { continue; }
+        t.stopped = stop;
+        if stop && t.on != NONE && (t.on as usize) < MAXCPU { ask[t.on as usize] = true; }
+    }
+    let me = smp::cpu();
+    for (c, a) in ask.iter().enumerate() {
+        if *a && c != me && c != 0 { PREEMPT_ASK[c].store(true, Ordering::Release); smp::resched(c); }
+    }
+    if !stop { woke(); }
 }
 
 /// A process waiting in sleep, msg_recv, futex or wait returns `Intr` when a handled signal arrives.
@@ -707,8 +733,9 @@ fn interrupt_wait(t: &mut Task) {
 /// When the stack cannot take the frame now (a page swapped out), the signal stays pending.
 fn deliver(s: &mut Sched, i: usize, f: &mut Frame) {
     let t = s.tasks[i].as_mut().unwrap();
-    if t.sig_pending == 0 || t.in_handler || f.cs & 3 != 3 || t.sig_tramp == 0 { return; }
-    let sig = t.sig_pending.trailing_zeros() as u64;
+    let ready = t.sig_pending & !t.sig_mask;
+    if ready == 0 || t.in_handler || f.cs & 3 != 3 || t.sig_tramp == 0 { return; }
+    let sig = ready.trailing_zeros() as u64;
     let h = t.sig_handlers[sig as usize];
     if h <= sysabi::SIG_IGN { t.sig_pending &= !(1 << sig); return; }
     let Some(sp) = t.sp() else { return };
@@ -1206,7 +1233,8 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             let to_group = f.rsi & sysabi::KILL_GROUP != 0;
             let sig = match f.rsi & 0xFF { 0 => sysabi::SIGKILL, n => n };
             if sig >= 32 || sysabi::SIG_KNOWN & (1 << sig) == 0 { f.rax = Errno::Inval.ret(); return rsp; }
-            let may = |t: &Task| !is_init(t.pid) && !crate::udrv::granted(t.pid) && (uid == 0 || t.uid == uid);
+            // System servers (file systems, media, desktop) are the kernel's own helpers: nobody signals them.
+            let may = |t: &Task| !is_init(t.pid) && !crate::udrv::granted(t.pid) && !t.service && (uid == 0 || t.uid == uid);
             if to_group {
                 // Every process of the group the caller may signal; no allocation on this path.
                 let (mut found, mut sent) = (false, 0);
@@ -1229,13 +1257,37 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                 post_signal(&mut s, i, sig);
                 f.rax = 0;
             }
-            // Ending oneself must not return to the caller.
-            if s.tasks[cur].as_ref().is_some_and(|t| t.state == State::Dead) { return switch(&mut s, cpu, rsp); }
+            // Ending or stopping oneself must not return to the caller.
+            if s.tasks[cur].as_ref().is_some_and(|t| t.state == State::Dead || t.stopped) { return switch(&mut s, cpu, rsp); }
+            rsp
+        }
+        sysabi::SYS_SIGMASK => {
+            let (how, mask) = (f.rdi, f.rsi);
+            if how > sysabi::SIG_SETMASK || mask > u32::MAX as u64 || (mask as u32) & !sysabi::SIG_KNOWN != 0 { f.rax = Errno::Inval.ret(); return rsp; }
+            let (pid, group) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.group) };
+            if pid == 0 { f.rax = Errno::Perm.ret(); return rsp; }
+            let Some(li) = s.tasks.iter().position(|l| l.as_ref().is_some_and(|l| l.pid == group && l.state != State::Dead)) else { f.rax = Errno::Srch.ret(); return rsp; };
+            let l = s.tasks[li].as_mut().unwrap();
+            let old = l.sig_mask;
+            let m = mask as u32;
+            let new = match how { sysabi::SIG_BLOCK => old | m, sysabi::SIG_UNBLOCK => old & !m, _ => m };
+            l.sig_mask = new & !((1 << sysabi::SIGKILL) | (1 << sysabi::SIGSTOP));
+            // Signals unblocked now take effect: default actions (end, stop) here, handlers on the way out.
+            let freed = l.sig_pending & old & !l.sig_mask;
+            for sig in 1..32u64 {
+                if freed & (1 << sig) == 0 { continue; }
+                let l = s.tasks[li].as_mut().unwrap();
+                if l.sig_handlers[sig as usize] > sysabi::SIG_IGN { interrupt_wait(l); continue; }
+                l.sig_pending &= !(1 << sig);
+                post_signal(&mut s, li, sig);
+            }
+            f.rax = old as u64;
+            if s.tasks[cur].as_ref().is_some_and(|t| t.state == State::Dead || t.stopped) { return switch(&mut s, cpu, rsp); }
             rsp
         }
         sysabi::SYS_SIGACTION => {
             let (sig, h, tramp) = (f.rdi, f.rsi, f.rdx);
-            if sig >= 32 || sysabi::SIG_KNOWN & (1 << sig) == 0 || sig == sysabi::SIGKILL { f.rax = Errno::Inval.ret(); return rsp; }
+            if sig >= 32 || sysabi::SIG_KNOWN & (1 << sig) == 0 || sig == sysabi::SIGKILL || sig == sysabi::SIGSTOP { f.rax = Errno::Inval.ret(); return rsp; }
             if h > sysabi::SIG_IGN && (!(USER_BASE..USER_END).contains(&h) || !(USER_BASE..USER_END).contains(&tramp)) { f.rax = Errno::Fault.ret(); return rsp; }
             let (pid, group) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.group) };
             if pid == 0 || crate::udrv::granted(pid) { f.rax = Errno::Perm.ret(); return rsp; }
@@ -2898,7 +2950,7 @@ pub fn list() -> Vec<String> {
         let mut v = alloc::vec![format!("\u{5}  PID  USER      STATE     CPU  CPU ms  PAGES  NAME"),];
         for t in s.tasks.iter().flatten() {
             if t.idle { continue; }
-            let st = match t.state { State::Ready if t.on != NONE => "running", State::Ready => "ready", State::Sleeping(_) => "sleeping",
+            let st = match t.state { _ if t.stopped && t.state != State::Dead => "stopped", State::Ready if t.on != NONE => "running", State::Ready => "ready", State::Sleeping(_) => "sleeping",
                 State::Input => "input", State::MsgWait(_) | State::Futex(_) | State::ChanWait(_) | State::WaitChild(_) => "waiting", State::Call => "in call", State::Driver | State::Grow => "setup", State::Dead => "ending" };
             let pages = t.space.as_ref().map(|p| p.pages()).unwrap_or(0);
             let cpu = if t.on != NONE { t.on } else { t.last };
@@ -2951,15 +3003,19 @@ pub fn task_snapshot(uid: u32, admin: bool, shell: u32) -> aurora_gfx::provider:
 
 /// Ctrl+C in the Terminal: SIGINT to each of `pids` that still runs as `uid` (not threads, drivers or initd).
 /// Returns how many were signalled.
-pub fn interrupt(pids: &[u32], uid: u32) -> usize {
+pub fn interrupt(pids: &[u32], uid: u32) -> usize { signal_jobs(pids, uid, sysabi::SIGINT) }
+/// Sends `sig` to the processes of `uid` among `pids` (the Terminal's jobs); returns how many got it.
+pub fn signal_jobs(pids: &[u32], uid: u32, sig: u64) -> usize {
     without_interrupts(|| {
         let mut s = SCHED.lock();
         let mut n = 0;
         for i in 0..MAX {
             let Some(t) = s.tasks[i].as_ref() else { continue };
             if t.idle || t.pid == 0 || t.share != 0 || t.state == State::Dead || t.uid != uid || !pids.contains(&t.pid) { continue; }
-            if is_init(t.pid) || crate::udrv::granted(t.pid) { continue; }
-            post_signal(&mut s, i, sysabi::SIGINT);
+            if is_init(t.pid) || crate::udrv::granted(t.pid) || t.service { continue; }
+            // Continuing reaches only stopped programs (and is counted only for them).
+            if sig == sysabi::SIGCONT && !t.stopped { continue; }
+            post_signal(&mut s, i, sig);
             n += 1;
         }
         n

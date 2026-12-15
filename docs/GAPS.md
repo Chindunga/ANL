@@ -6,7 +6,7 @@ Legend: [x] present, [~] partial, [ ] missing.
 
 ## 1. Process and thread model
 - [x] Preemptive SMP scheduler, ring 3 tasks, private address spaces
-- [~] Process control: end by shell, `kill` call (ABI 1.2). Signals with handlers, process groups and sessions (ABI 1.5: catch, ignore, default end, KILL, group signals, interrupted waits, CHLD). No signal masks, no stop and continue, no per-thread signals, no queued repeats, no terminal job control
+- [~] Process control: end by shell, `kill` call (ABI 1.2). Signals with handlers, process groups and sessions (ABI 1.5: catch, ignore, default end, KILL, group signals, interrupted waits, CHLD). ABI 1.13: signal masks, STOP/TSTP/CONT, and Terminal job control with Ctrl+Z and `fg`. No per-thread signals, no queued repeats, no CHLD or `wait` report for stopped children, no foreground process group in the Terminal
 - [~] spawn or exec from user mode, fork-like creation (ABI 1.3: signed built-in programs; ABI 1.5: signed program and package files by path, read with the caller's rights. No exec that replaces the caller, no arguments or environment, no fork)
 - [x] wait or exit-status collection by a parent, parent and child relationship
 - [x] Threads inside one address space, thread-local storage

@@ -11,6 +11,51 @@ fn on_usr1(_: u64) { USR1.fetch_add(1, Ordering::SeqCst); }
 fn on_chld(_: u64) { CHLD.fetch_add(1, Ordering::SeqCst); }
 fn check(ok: bool, good: &str, bad: &str) { say(if ok { good } else { bad }); say("\n"); }
 fn code(c: u32) -> i64 { wait(c).map(|(_, x)| x).unwrap_or(i64::MIN) }
+/// Stop and continue (STOP, TSTP, CONT) and blocked signals (ABI 1.13).
+fn stop_and_masks(me: u32) {
+    use core::sync::atomic::AtomicU64;
+    let Ok(id) = shm_open("stopctr", 1, sysabi::SHM_CREATE) else { say("sigtest: shm BAD\n"); return };
+    let Ok(p) = mmap_shm(id, 1, true, false) else { say("sigtest: map BAD\n"); return };
+    let n = unsafe { &*(p as *const AtomicU64) };
+    if let Ok(k) = spawn("stopkid") {
+        let moving = |ms: u64| { let a = n.load(Ordering::Relaxed); sleep(ms); n.load(Ordering::Relaxed) != a };
+        let ran = moving(300);
+        let _ = send_signal(k, sysabi::SIGSTOP);
+        sleep(100);
+        let held = !moving(400);
+        let _ = send_signal(k, sysabi::SIGCONT);
+        let again = moving(300);
+        Line::new().s("sigtest: stopkid ").s(if ran && held && again { "ran, stopped on STOP, ran again on CONT" } else { "STOP/CONT BAD" }).say();
+        let _ = send_signal(k, sysabi::SIGTSTP);
+        sleep(100);
+        let held = !moving(400);
+        check(held && matches!(try_wait(k), Err(Errno::Again)), "sigtest: TSTP stopped it by default", "sigtest: TSTP BAD");
+        // A stopped process still ends on KILL.
+        let _ = send_signal(k, sysabi::SIGKILL);
+        Line::new().s("sigtest: stopped stopkid ended by KILL with code ").i(code(k)).say();
+    }
+    check(matches!(on_signal(sysabi::SIGSTOP, on_usr1), Err(Errno::Inval)) && matches!(ignore_signal(sysabi::SIGSTOP), Err(Errno::Inval)),
+        "sigtest: STOP cannot be handled or ignored", "sigtest: STOP handler BAD");
+    // Masks: a blocked handled signal waits for the unblock; a blocked default action too.
+    let before = USR1.load(Ordering::SeqCst);
+    let _ = sig_mask(sysabi::SIG_BLOCK, 1 << sysabi::SIGUSR1);
+    let _ = send_signal(me, sysabi::SIGUSR1);
+    let held = USR1.load(Ordering::SeqCst) == before;
+    let _ = sig_mask(sysabi::SIG_UNBLOCK, 1 << sysabi::SIGUSR1);
+    check(held && USR1.load(Ordering::SeqCst) == before + 1, "sigtest: blocked USR1 ran once it was unblocked", "sigtest: USR1 mask BAD");
+    let _ = sig_mask(sysabi::SIG_BLOCK, 1 << sysabi::SIGTERM);
+    let _ = send_signal(me, sysabi::SIGTERM);
+    say("sigtest: blocked TERM did not end it\n");
+    let _ = ignore_signal(sysabi::SIGTERM);
+    let _ = sig_mask(sysabi::SIG_UNBLOCK, 1 << sysabi::SIGTERM);
+    let _ = default_signal(sysabi::SIGTERM);
+    say("sigtest: pending TERM dropped when ignored\n");
+    let _ = sig_mask(sysabi::SIG_SETMASK, (1 << sysabi::SIGKILL) | (1 << sysabi::SIGSTOP) | (1 << sysabi::SIGUSR2));
+    let m = sig_mask(sysabi::SIG_SETMASK, 0).unwrap_or(0);
+    check(m == 1 << sysabi::SIGUSR2, "sigtest: KILL and STOP cannot be blocked", "sigtest: mask BAD");
+    check(matches!(sig_mask(7, 0), Err(Errno::Inval)) && matches!(sig_mask(sysabi::SIG_BLOCK, 1 << 31), Err(Errno::Inval)), "sigtest: bad sigmask refused", "sigtest: sigmask BAD");
+}
+
 fn main() -> i32 {
     let me = pid() as u32;
     Line::new().s("sigtest[").u(me as u64).s("]: group ").u(pgid()).s(", session ").u(sid()).say();
@@ -43,6 +88,7 @@ fn main() -> i32 {
         Line::new().s("sigtest: group signal ended ").s(if ca == -15 { "its group" } else { "WRONG" }).s(", other child ").s(if alive { "still running" } else { "GONE" }).say();
         let _ = kill(b); let _ = wait(b);
     }
+    stop_and_masks(me);
     check(matches!(signal_group(65000, sysabi::SIGTERM), Err(Errno::Srch)), "sigtest: empty group refused", "sigtest: empty group BAD");
     check(matches!(new_session(), Err(Errno::Perm)), "sigtest: group leader cannot start a session", "sigtest: setsid BAD");
     check(matches!(set_pgid(1, 0), Err(Errno::Srch)), "sigtest: setpgid of a stranger refused", "sigtest: setpgid stranger BAD");

@@ -345,7 +345,7 @@ fn start_storage(drivers: &mut udrv::Drivers, pci: &mut [drivers::pci::Dev], log
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 79] = [
+static PROGRAMS: [(&str, &[u8]); 80] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -419,6 +419,7 @@ static PROGRAMS: [(&str, &[u8]); 79] = [
     ("echoc", include_bytes!("../../target/signed/echoc")),
     ("sigtest", include_bytes!("../../target/signed/sigtest")),
     ("sigkid", include_bytes!("../../target/signed/sigkid")),
+    ("stopkid", include_bytes!("../../target/signed/stopkid")),
     ("rttest", include_bytes!("../../target/signed/rttest")),
     ("rtspin", include_bytes!("../../target/signed/rtspin")),
     ("execer", include_bytes!("../../target/signed/execer")),
@@ -998,6 +999,13 @@ impl Provider for Console {
         self.s.host.jobs.retain(|p| proc::alive(*p));
         let n = proc::interrupt(&self.s.host.jobs, self.s.me.uid);
         serial::write_line(&format!("[ ok ] terminal: ctrl-c sent SIGINT to {} program(s)", n));
+        n
+    }
+    fn job_control(&mut self, stop: bool) -> usize {
+        self.s.host.jobs.retain(|p| proc::alive(*p));
+        let sig = if stop { sysabi::SIGTSTP } else { sysabi::SIGCONT };
+        let n = proc::signal_jobs(&self.s.host.jobs, self.s.me.uid, sig);
+        serial::write_line(&format!("[ ok ] terminal: {} sent {} to {} program(s)", if stop { "ctrl-z" } else { "fg" }, if stop { "SIGTSTP" } else { "SIGCONT" }, n));
         n
     }
     fn free_text(&mut self) -> String { self.s.free_text() }
