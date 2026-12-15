@@ -1,0 +1,239 @@
+//! The desktop driven from another process: the commands the kernel sends to `desktopd` and what each one
+//! reports back (see `abi/deskipc.rs` for how they travel). [`apply`] runs one command on a [`Desktop`];
+//! the kernel keeps a mirror of the few fields its event loop looks at (pointer, magnifier, lock state).
+use crate::desktop::{App, Desktop, Event, Key, MediaDraw, MediaTick, Redraw};
+use crate::provider::{Effect, MediaCtl, Provider};
+use crate::text::Fonts;
+use crate::wire::{Wire, R, W};
+use alloc::string::String;
+use alloc::vec::Vec;
+
+pub enum Cmd {
+    /// Makes the desktop: screen size, the boot log for the Terminal, the clock text.
+    Init { w: u32, h: u32, boot_log: Vec<String>, clock: String },
+    Event(Event),
+    Tick(u64),
+    Print(Vec<String>),
+    ShellEffects(Vec<Effect>),
+    SetClock(String),
+    Lock(String),
+    Resume { now_ms: u64, fresh: bool },
+    Close(App),
+    EnsureOpen(App),
+    /// Pointer and magnifier carried over from another session's desktop.
+    Carry { cursor: (i32, i32), zoom: u32 },
+    IdleReset,
+    Render,
+    UpdateCursor,
+    /// Room for a Player picture of this many pixels at `pic_addr`.
+    PicRoom(u64),
+    /// One playback step; a new picture (`frame` = width, height) is already at `pic_addr`.
+    Media { frame: Option<(u32, u32)>, pos_ms: u64, playing: bool, ended: bool, presented: u64, dropped: u64, levels: Option<Vec<f32>>, error: Option<String>, audio_failed: bool },
+}
+
+/// What one command changed, for the kernel's event loop.
+#[derive(Default, Debug, PartialEq)]
+pub struct Outcome {
+    /// 0 nothing, 1 pointer only, 2 everything.
+    pub redraw: u8,
+    /// The pixels to present after `UpdateCursor`, or after a `Media` step that drew only its own part.
+    pub rect: Option<(u32, u32, u32, u32)>,
+    /// After `Media`: 0 nothing, 1 `rect`, 2 everything.
+    pub media: u8,
+    pub cursor: (i32, i32),
+    pub zoom: u32,
+    pub locked: bool,
+    pub last_input: u64,
+    /// The status line the test log shows after `Render`.
+    pub status: String,
+    pub trace: Vec<String>,
+    pub media_requests: Vec<MediaCtl>,
+}
+
+impl Wire for App {
+    fn put(&self, w: &mut W) { w.u8(App::ALL.iter().position(|a| a == self).unwrap_or(0) as u8); }
+    fn get(r: &mut R) -> Option<Self> { App::ALL.get(r.u8()? as usize).copied() }
+}
+impl Wire for MediaCtl {
+    fn put(&self, w: &mut W) { w.u8(match self { MediaCtl::Toggle => 0, MediaCtl::Stop => 1 }); }
+    fn get(r: &mut R) -> Option<Self> { match r.u8()? { 0 => Some(MediaCtl::Toggle), 1 => Some(MediaCtl::Stop), _ => None } }
+}
+impl Wire for char {
+    fn put(&self, w: &mut W) { w.u32(*self as u32); }
+    fn get(r: &mut R) -> Option<Self> { char::from_u32(r.u32()?) }
+}
+impl Wire for i8 {
+    fn put(&self, w: &mut W) { w.u8(*self as u8); }
+    fn get(r: &mut R) -> Option<Self> { r.u8().map(|v| v as i8) }
+}
+impl Wire for Key {
+    fn put(&self, w: &mut W) {
+        use Key::*;
+        match self {
+            Char(c) => { w.u8(0); c.put(w); }
+            Backspace => { w.u8(1); } Enter => { w.u8(2); } Escape => { w.u8(3); } Up => { w.u8(4); } Down => { w.u8(5); }
+            Left => { w.u8(6); } Right => { w.u8(7); } Tab => { w.u8(8); } BackTab => { w.u8(9); } Home => { w.u8(10); } End => { w.u8(11); }
+            PageUp => { w.u8(12); } PageDown => { w.u8(13); } Delete => { w.u8(14); }
+            Ctrl(c) => { w.u8(15); c.put(w); }
+            ToggleFind => { w.u8(16); } Lock => { w.u8(17); } TaskManager => { w.u8(18); } FocusShelf => { w.u8(19); }
+            CycleWindow(b) => { w.u8(20); b.put(w); }
+            CloseWindow => { w.u8(21); } MaximizeWindow => { w.u8(22); }
+            Zoom(z) => { w.u8(23); z.put(w); }
+        }
+    }
+    fn get(r: &mut R) -> Option<Self> {
+        use Key::*;
+        Some(match r.u8()? {
+            0 => Char(r.get()?), 1 => Backspace, 2 => Enter, 3 => Escape, 4 => Up, 5 => Down, 6 => Left, 7 => Right, 8 => Tab, 9 => BackTab,
+            10 => Home, 11 => End, 12 => PageUp, 13 => PageDown, 14 => Delete, 15 => Ctrl(r.get()?), 16 => ToggleFind, 17 => Lock,
+            18 => TaskManager, 19 => FocusShelf, 20 => CycleWindow(r.get()?), 21 => CloseWindow, 22 => MaximizeWindow, 23 => Zoom(r.get()?),
+            _ => return None,
+        })
+    }
+}
+impl Wire for Event {
+    fn put(&self, w: &mut W) {
+        match self {
+            Event::Key(k) => { w.u8(0); k.put(w); }
+            Event::Pointer { x, y } => { w.u8(1); x.put(w); y.put(w); }
+            Event::Button(b) => { w.u8(2); b.put(w); }
+        }
+    }
+    fn get(r: &mut R) -> Option<Self> {
+        Some(match r.u8()? { 0 => Event::Key(r.get()?), 1 => Event::Pointer { x: r.get()?, y: r.get()? }, 2 => Event::Button(r.get()?), _ => return None })
+    }
+}
+
+impl Wire for Cmd {
+    fn put(&self, w: &mut W) {
+        match self {
+            Cmd::Init { w: sw, h, boot_log, clock } => { w.u8(0); sw.put(w); h.put(w); boot_log.put(w); clock.put(w); }
+            Cmd::Event(e) => { w.u8(1); e.put(w); }
+            Cmd::Tick(t) => { w.u8(2); t.put(w); }
+            Cmd::Print(l) => { w.u8(3); l.put(w); }
+            Cmd::ShellEffects(e) => { w.u8(4); e.put(w); }
+            Cmd::SetClock(c) => { w.u8(5); c.put(w); }
+            Cmd::Lock(why) => { w.u8(6); why.put(w); }
+            Cmd::Resume { now_ms, fresh } => { w.u8(7); now_ms.put(w); fresh.put(w); }
+            Cmd::Close(a) => { w.u8(8); a.put(w); }
+            Cmd::EnsureOpen(a) => { w.u8(9); a.put(w); }
+            Cmd::Carry { cursor, zoom } => { w.u8(10); cursor.0.put(w); cursor.1.put(w); zoom.put(w); }
+            Cmd::IdleReset => { w.u8(11); }
+            Cmd::Render => { w.u8(12); }
+            Cmd::UpdateCursor => { w.u8(13); }
+            Cmd::PicRoom(n) => { w.u8(14); n.put(w); }
+            Cmd::Media { frame, pos_ms, playing, ended, presented, dropped, levels, error, audio_failed } => {
+                w.u8(15); frame.put(w); pos_ms.put(w); playing.put(w); ended.put(w); presented.put(w); dropped.put(w);
+                levels.put(w); error.put(w); audio_failed.put(w);
+            }
+        }
+    }
+    fn get(r: &mut R) -> Option<Self> {
+        Some(match r.u8()? {
+            0 => Cmd::Init { w: r.get()?, h: r.get()?, boot_log: r.get()?, clock: r.get()? },
+            1 => Cmd::Event(r.get()?), 2 => Cmd::Tick(r.get()?), 3 => Cmd::Print(r.get()?), 4 => Cmd::ShellEffects(r.get()?),
+            5 => Cmd::SetClock(r.get()?), 6 => Cmd::Lock(r.get()?), 7 => Cmd::Resume { now_ms: r.get()?, fresh: r.get()? },
+            8 => Cmd::Close(r.get()?), 9 => Cmd::EnsureOpen(r.get()?), 10 => Cmd::Carry { cursor: (r.get()?, r.get()?), zoom: r.get()? },
+            11 => Cmd::IdleReset, 12 => Cmd::Render, 13 => Cmd::UpdateCursor, 14 => Cmd::PicRoom(r.get()?),
+            15 => Cmd::Media { frame: r.get()?, pos_ms: r.get()?, playing: r.get()?, ended: r.get()?, presented: r.get()?, dropped: r.get()?,
+                levels: r.get()?, error: r.get()?, audio_failed: r.get()? },
+            _ => return None,
+        })
+    }
+}
+
+impl Wire for Outcome {
+    fn put(&self, w: &mut W) {
+        self.redraw.put(w); self.rect.put(w); self.media.put(w); self.cursor.0.put(w); self.cursor.1.put(w); self.zoom.put(w);
+        self.locked.put(w); self.last_input.put(w); self.status.put(w); self.trace.put(w); self.media_requests.put(w);
+    }
+    fn get(r: &mut R) -> Option<Self> {
+        Some(Outcome { redraw: r.get()?, rect: r.get()?, media: r.get()?, cursor: (r.get()?, r.get()?), zoom: r.get()?, locked: r.get()?,
+            last_input: r.get()?, status: r.get()?, trace: r.get()?, media_requests: r.get()? })
+    }
+}
+impl Wire for (u32, u32, u32, u32) {
+    fn put(&self, w: &mut W) { self.0.put(w); self.1.put(w); self.2.put(w); self.3.put(w); }
+    fn get(r: &mut R) -> Option<Self> { Some((r.get()?, r.get()?, r.get()?, r.get()?)) }
+}
+
+fn redraw_code(r: Redraw) -> u8 { match r { Redraw::None => 0, Redraw::Cursor => 1, Redraw::Full => 2 } }
+fn rect32(r: (usize, usize, usize, usize)) -> (u32, u32, u32, u32) { (r.0 as u32, r.1 as u32, r.2 as u32, r.3 as u32) }
+
+/// Runs one command on the desktop. `pic` is the Player picture buffer (for `Media`). `Init` and `PicRoom`
+/// are handled by the caller ([`make`], its own buffer) and change nothing here.
+pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Outcome {
+    let mut o = Outcome::default();
+    let redraw = match cmd {
+        Cmd::Init { .. } | Cmd::PicRoom(_) => Redraw::None,
+        Cmd::Event(e) => d.handle(e, p),
+        Cmd::Tick(t) => d.tick(t, p),
+        Cmd::Print(l) => d.print(&l),
+        Cmd::ShellEffects(e) => d.shell_effects(e, p),
+        Cmd::SetClock(c) => { d.set_clock(c); Redraw::None }
+        Cmd::Lock(why) => { d.lock(&why, p); Redraw::Full }
+        Cmd::Resume { now_ms, fresh } => { d.resume(p, now_ms, fresh); Redraw::Full }
+        Cmd::Close(a) => { d.close(a); Redraw::Full }
+        Cmd::EnsureOpen(a) => { d.ensure_open(a, p); Redraw::Full }
+        Cmd::Carry { cursor, zoom } => { d.cursor = cursor; d.zoom = zoom; Redraw::None }
+        Cmd::IdleReset => { d.idle_ms = 0; Redraw::None }
+        Cmd::Render => { d.render(); o.status = d.status(); Redraw::None }
+        Cmd::UpdateCursor => { o.rect = Some(rect32(d.update_cursor())); Redraw::None }
+        Cmd::Media { frame, pos_ms, playing, ended, presented, dropped, levels, error, audio_failed } => {
+            let px = frame.and_then(|(w, h)| { let n = w as usize * h as usize; (n <= pic.len()).then(|| (&pic[..n], w as usize, h as usize)) });
+            let t = MediaTick { frame: px, pos_ms, playing, ended, presented, dropped, levels: levels.as_deref(), error: error.as_deref(), audio_failed };
+            match d.media_tick(t) {
+                MediaDraw::None => {}
+                MediaDraw::Rect(x0, y0, x1, y1) => { o.media = 1; o.rect = Some(rect32((x0, y0, x1, y1))); }
+                MediaDraw::Full => o.media = 2,
+            }
+            Redraw::None
+        }
+    };
+    o.redraw = redraw_code(redraw);
+    o.cursor = d.cursor;
+    o.zoom = d.zoom;
+    o.locked = d.locked.is_some();
+    o.last_input = d.last_input();
+    o.trace = core::mem::take(&mut d.trace);
+    o.media_requests = core::mem::take(&mut d.media_requests);
+    o
+}
+
+/// Makes the desktop for an `Init` command.
+pub fn make(cmd: &Cmd, fonts: Fonts, p: &mut dyn Provider) -> Option<Desktop> {
+    match cmd {
+        Cmd::Init { w, h, boot_log, clock } => Some(Desktop::new(*w as usize, *h as usize, fonts, p, boot_log.clone(), clock.clone())),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn commands_and_outcomes_survive_the_trip() {
+        let cmds = vec![
+            Cmd::Init { w: 1280, h: 800, boot_log: vec!["[ ok ] boot".into()], clock: "Tue 10:00".into() },
+            Cmd::Event(Event::Key(Key::Char('é'))), Cmd::Event(Event::Key(Key::Zoom(-1))), Cmd::Event(Event::Pointer { x: -3, y: 9 }),
+            Cmd::Event(Event::Button(true)), Cmd::Tick(5), Cmd::Print(vec!["a".into()]), Cmd::ShellEffects(vec![Effect::Lock]),
+            Cmd::Resume { now_ms: 7, fresh: true }, Cmd::Close(App::Player), Cmd::Carry { cursor: (1, 2), zoom: 3 }, Cmd::Render,
+            Cmd::Media { frame: Some((2, 2)), pos_ms: 9, playing: true, ended: false, presented: 1, dropped: 0, levels: Some(vec![0.5]), error: None, audio_failed: false },
+        ];
+        for c in cmds {
+            let mut w = W::new(); c.put(&mut w);
+            let mut r = R::new(&w.0);
+            let back = Cmd::get(&mut r).expect("decodes");
+            assert!(r.done());
+            let mut w2 = W::new(); back.put(&mut w2);
+            assert_eq!(w.0, w2.0);
+        }
+        let o = Outcome { redraw: 2, rect: Some((1, 2, 3, 4)), media: 1, cursor: (5, -6), zoom: 2, locked: true, last_input: 77,
+            status: "s".into(), trace: vec!["t".into()], media_requests: vec![MediaCtl::Stop] };
+        let mut w = W::new(); o.put(&mut w);
+        assert_eq!(Outcome::get(&mut R::new(&w.0)), Some(o));
+        assert!(Cmd::get(&mut R::new(&[99])).is_none());
+    }
+}

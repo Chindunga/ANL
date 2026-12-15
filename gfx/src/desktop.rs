@@ -44,7 +44,7 @@ pub enum Event { Key(Key), Pointer { x: i32, y: i32 }, Button(bool) }
 pub enum App { Terminal, Files, Notes, Settings, Player, TaskManager, Software }
 
 impl App {
-    const ALL: [App; 7] = [App::Terminal, App::Files, App::Notes, App::Settings, App::Player, App::TaskManager, App::Software];
+    pub const ALL: [App; 7] = [App::Terminal, App::Files, App::Notes, App::Settings, App::Player, App::TaskManager, App::Software];
     pub fn icon(&self) -> icons::AppIcon {
         match self {
             App::Terminal => icons::AppIcon::Terminal, App::Files => icons::AppIcon::Files, App::Notes => icons::AppIcon::Notes,

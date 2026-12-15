@@ -18,6 +18,9 @@ pub mod mediaipc;
 
 #[path = "../../abi/netipc.rs"]
 pub mod netipc;
+/// The kernel and the desktop process.
+#[path = "../../abi/deskipc.rs"]
+pub mod deskipc;
 use sysabi::Errno;
 
 fn checked(r: u64) -> Result<u64, Errno> {

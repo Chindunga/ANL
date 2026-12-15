@@ -913,6 +913,31 @@ Everything `fsd` writes is untrusted: entry names lose control characters and sl
 a damaged control block, an unmapped buffer or 15 s without progress ends it. The call fails with a device
 error; the next call starts a new `fsd` (3 times at most). Ending a volume's `fsd` from the shell does the same.
 
+## The desktop in ring 3 (`desktopd`)
+
+The window manager, the built-in apps (Files, Terminal, Settings, Notes, Task Manager, Software, the Player's
+window and the rest), the sign-in screen and all their drawing run in `desktopd`, not in the kernel. The kernel
+starts one per desktop (`kernel/src/udesk.rs`), held, as uid 906 (`desktop`, owns no files), with the filter
+console + memory + messages, a map limit of 128 MiB and the high scheduling class, and sends `MSG_HELLO`.
+`desktopd` maps a control block (`abi/deskipc.rs`) and four buffers (commands, calls, answers, results), prints
+`desktopd: ctl 0x...` and waits.
+
+Everything goes through `gfx`: `gfx/src/remote.rs` defines the commands (input events, timer steps, Terminal
+lines, shell effects, lock, resume, a Player step and so on) and the outcome of each (what to redraw, pointer,
+magnifier, lock state, trace lines, Player requests); `gfx/src/wire.rs` encodes every `Provider` call the
+desktop makes into a request the kernel answers with its own `Provider`, so the checks are the same as for the
+kernel's desktop. The calls that carry secrets (sign-in, enrolment, PIN changes, unlocking, backups) go by name
+only and are kept out of history and echo as before. While `desktopd` works on a command the kernel serves its
+calls; when it is done the kernel copies the dirty part of its picture (`proc::peek`) into its own copy and
+presents that. A Player picture goes the other way, into a buffer `desktopd` grows on request.
+
+What `desktopd` sends is untrusted: lengths are capped, the picture size cannot pass 7680 on a side, and a
+damaged control block or 15 s without progress ends it. The kernel then starts another one with the screen
+locked (`desktop restarted`); after 3 restarts, or if it cannot start at all, the desktop runs in the kernel as
+before. Its lines go to the kernel log. System servers (`mark_service`) are not counted in the user memory
+budget, are never swapped and are never chosen by the out-of-memory policy: the kernel reads and writes their
+buffers directly, and each has its own map limit.
+
 ## Scheduling servers
 
 The kernel marks each server it starts (`proc::mark_service`: the ring-3 drivers, `netd`, `fsd`, the media
@@ -927,6 +952,14 @@ The other direction: kernel code that waits on a server (`netd` requests, `fsd` 
 sleeps in `proc::doze`, a `hlt` that a server ends by ringing the doorbell, `msg_send` to pid 0. Only marked
 servers may ring it (others get `Perm`); a ring sends CPU 0 a reschedule interrupt. So an answer is picked up
 when it is written, not at the next 10 ms tick.
+
+`desktopd` is also marked interactive (`proc::mark_interactive`). It scores half a class above its class, so a
+busy server of the same class (a decoder) does not take turns with it, and when it wakes it preempts such a
+server on a busy CPU. While the kernel dozes waiting for it, CPU 0 is lent to it (`proc::lend`): user programs
+otherwise never run on CPU 0 when there are application processors, and CPU 0 would only sit in `hlt`. The
+lend covers the `hlt` alone, never the kernel's own work on a call, so it cannot be preempted holding a lock.
+`desktopd` is built for the soft-float target: under emulation (QEMU TCG) its SSE build drew a Player step in
+40 to 80 ms against under 40 ms soft-float.
 
 The time from wake-up to running is measured for servers (TSC, calibrated against the timer): `mem_stat` 32 to
 34 give the count, average and worst in microseconds, 35 the busy CPUs preempted, 36 the doorbell rings.

@@ -53,7 +53,13 @@ These are larger moves. Each needs the IPC paths to be fast enough first.
   Second stage done: `CALL_LIST` and `CALL_STAT` (ABI 1.12) answer with data, and `look`, `info`, `tree` and
   `syscalls` are laid out in the shell program (see [KERNEL.md](KERNEL.md#listings-as-data-abi-112)). Left in the
   kernel: the calls that need accounts, keys, devices or the window manager, and the text formatting of the rest.
-- **The desktop and window manager**, which draws into the shared screen buffer from the kernel task today.
+- **The desktop and window manager**, first stage done: the window manager, the built-in apps and all their
+  drawing run in `desktopd` (uid 906, console/memory/messages only), one per session at the screen or parked.
+  The kernel sends input and timer steps as commands, answers the session calls it makes (checked like the
+  kernel's own desktop calls), and copies finished pictures to the screen (see
+  [KERNEL.md](KERNEL.md#the-desktop-in-ring-3-desktopd)). Left in the kernel: the event loop, input routing,
+  presenting to the framebuffer, the Player's sound and pictures, and the session calls themselves; and a
+  fallback desktop in the kernel for when `desktopd` cannot start or keeps failing.
 
 ## What stays in the kernel
 

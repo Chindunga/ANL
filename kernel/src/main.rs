@@ -12,6 +12,7 @@ mod arch;
 mod ata;
 mod drivers;
 mod heap;
+mod udesk;
 mod hw;
 mod paging;
 mod proc;
@@ -50,7 +51,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use aurafs::{AuraFs, BlockDevice, Cred};
-use aurora_gfx::{Desktop, Event, Fonts, Redraw};
+use aurora_gfx::{Event, Fonts, Redraw};
 use aush::{Host, MemInfo, Session};
 use proc::sysabi;
 use aurora_gfx::provider::{Effect, Found, Item, Provider, Run};
@@ -66,6 +67,8 @@ const HEAP_MIB: usize = 128;
 const TZ_OFFSET_MIN: i64 = 120;
 const VERSION: &str = "AuroraOS 0.9.0 \"Lumen\"";
 
+/// The desktop's typefaces (for a desktop drawn in the kernel).
+pub(crate) fn fonts() -> Fonts { Fonts::new(FONT_REGULAR, FONT_SEMIBOLD, FONT_MONO) }
 static FONT_REGULAR: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular-sub.ttf");
 static FONT_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/Inter-SemiBold-sub.ttf");
 static FONT_MONO: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regular-sub.ttf");
@@ -342,7 +345,7 @@ fn start_storage(drivers: &mut udrv::Drivers, pci: &mut [drivers::pci::Dev], log
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 78] = [
+static PROGRAMS: [(&str, &[u8]); 79] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -388,6 +391,7 @@ static PROGRAMS: [(&str, &[u8]); 78] = [
     ("elevkid", include_bytes!("../../target/signed/elevkid")),
     ("elevfiltkid", include_bytes!("../../target/signed/elevfiltkid")),
     ("mediad", include_bytes!("../../target/signed/mediad")),
+    ("desktopd", include_bytes!("../../target/signed/desktopd")),
     ("netd", include_bytes!("../../target/signed/netd")),
     ("fsd", include_bytes!("../../target/signed/fsd")),
     ("powerd", include_bytes!("../../target/signed/powerd")),
@@ -2611,24 +2615,23 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         }
     }
     klog!("[ ok ] Desktop ready  -  Super+Space opens Find, Super+L locks the screen (also after 5 min idle)");
-    let fonts = Fonts::new(FONT_REGULAR, FONT_SEMIBOLD, FONT_MONO);
     let term = LOG.lock().clone();
-    let mut desktop = Desktop::new(fb.w, fb.h, fonts, &mut session, term, now.bar());
+    let mut desktop = udesk::Screen::new(fb.w, fb.h, fonts, &mut session, term, now.bar());
     if PERFORMANCE_LIVE {
         // This image has no persistent volumes or credentials to unlock.
         use aurora_gfx::desktop::{App, Event, Key};
-        desktop.idle_ms = 0;
-        desktop.close(App::Terminal);
-        desktop.close(App::Files);
+        desktop.idle_reset(&mut session);
+        desktop.close(App::Terminal, &mut session);
+        desktop.close(App::Files, &mut session);
         desktop.ensure_open(App::TaskManager, &mut session);
         desktop.handle(Event::Key(Key::Tab), &mut session);
         desktop.handle(Event::Key(Key::Tab), &mut session);
     } else {
         desktop.lock("boot", &mut session);
     }
-    fb.present(desktop.render());
+    fb.present(desktop.render(&mut session));
     serial::write_line("[ ok ] First frame presented");
-    for l in desktop.trace.drain(..) { if TEST_SERIAL { serial::write_line(&l); } }
+    for l in desktop.take_trace() { if TEST_SERIAL { serial::write_line(&l); } }
 
     // 7. Event loop: sleep until an interrupt, then route input.
     let (mut px, mut py) = ((fb.w / 2) as i32, (fb.h / 2) as i32);
@@ -2643,7 +2646,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     // The power daemon: the sleep and wake policy from here on.
     pwrport::start(&mut session.s);
     // Desktops of sessions running in the background (fast user switching), by uid.
-    let mut parked: Vec<(u32, Desktop)> = Vec::new();
+    let mut parked: Vec<(u32, udesk::Screen)> = Vec::new();
     loop {
         telemetry::halt();
         let mut redraw = if core::mem::take(&mut media_full) { Redraw::Full } else { Redraw::None };
@@ -2723,7 +2726,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         }
         if arch::idt::TICKS.load(Ordering::Relaxed) % 100 == 0 {
             let now = rtc::read().with_offset(TZ_OFFSET_MIN);
-            if now.minute != last_min { last_min = now.minute; desktop.set_clock(now.bar()); session.s.fs.set_clock_all(now.epoch()); redraw = Redraw::Full; }
+            if now.minute != last_min { last_min = now.minute; desktop.set_clock(now.bar(), &mut session); session.s.fs.set_clock_all(now.epoch()); redraw = Redraw::Full; }
         }
         // User-mode shell: hand it typed lines and serve its calls.
         if session.shell != u32::MAX && !proc::alive(session.shell) {
@@ -2732,12 +2735,12 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             if session.shell_restarts.allow(now_ms) {
                 SHELL_RESTARTS.fetch_add(1, Ordering::Relaxed);
                 if start_shell(&mut session).is_some() {
-                    let r = desktop.print(&[format!("{}Aura Shell restarted", aurora_gfx::provider::style::DIM)]);
+                    let r = desktop.print(&[format!("{}Aura Shell restarted", aurora_gfx::provider::style::DIM)], &mut session);
                     bump(r, &mut redraw);
                 }
             } else if !SHELL_GAVE_UP.swap(true, Ordering::Relaxed) {
                 serial::write_line("[fail] aush: restart limit reached, shell left stopped until the next sign-in");
-                let r = desktop.print(&[format!("{}Aura Shell stopped: it failed {} times in a minute", aurora_gfx::provider::style::ERR, SHELL_RESTART_LIMIT)]);
+                let r = desktop.print(&[format!("{}Aura Shell stopped: it failed {} times in a minute", aurora_gfx::provider::style::ERR, SHELL_RESTART_LIMIT)], &mut session);
                 bump(r, &mut redraw);
             }
         }
@@ -2797,7 +2800,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                 if shutting == 1 { session.s.host.power_off_now(); } else { session.s.host.reboot_now(); }
             }
         }
-        if desktop.locked.is_none() && !session.queue.is_empty() && proc::waiting_input(session.shell) {
+        if !desktop.locked() && !session.queue.is_empty() && proc::waiting_input(session.shell) {
             let l = session.queue.pop_front().unwrap();
             proc::deliver_line(session.shell, &l);
         }
@@ -2835,7 +2838,9 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         let mut plan = power::due(&mut session.s).and_then(pwrport::request);
         if plan.is_none() { plan = pwrport::poll(&mut session.s, desktop.last_input()); }
         if let Some(pw) = plan {
-            power::sleep_now(&mut session.s, pw, &mut desktop, &fb);
+            let (lines, slept) = power::sleep_now(&mut session.s, pw, &fb);
+            desktop.print(&lines, &mut session);
+            if slept { desktop.lock("wake", &mut session); }
             pwrport::resumed();
             session.resource = telemetry::Recorder::default();
             // The sound card was reset while asleep: a clip starts over from the beginning.
@@ -2944,23 +2949,24 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                 // Drivers and system services write to the kernel log, not to whoever is at the screen.
                 if session.s.host.drivers.is_driver(*pid) { klog!("{}", c); continue; }
                 if *uid == proc::SERVICE_UID { svclog!("{}", c); continue; }
+                if *uid == udesk::DESKTOP_UID { klog!("{}", c); continue; }
                 if TEST_SERIAL { serial::write_line(&format!("{}: {}", if *pid == session.shell { "out" } else { "proc" }, c)); }
             }
             let c = session.s.cred();
             // A background session's programs write to their own person's desktop, which shows it on return.
             let mut lines: Vec<String> = Vec::new();
             for (pid, uid, l) in out {
-                if session.s.host.drivers.is_driver(pid) || uid == proc::SERVICE_UID { continue; }
-                if let Some((_, d)) = parked.iter_mut().find(|(u, _)| *u == uid) { let _ = d.print(&[l]); continue; }
+                if session.s.host.drivers.is_driver(pid) || uid == proc::SERVICE_UID || uid == udesk::DESKTOP_UID { continue; }
+                if let Some((_, d)) = parked.iter_mut().find(|(u, _)| *u == uid) { let _ = d.print(&[l], &mut session); continue; }
                 if c.admin || c.uid == uid { lines.push(l); }
             }
-            let r = desktop.print(&lines);
+            let r = desktop.print(&lines, &mut session);
             bump(r, &mut redraw);
         }
         flush_service_log(&mut session.s);
         // Fast user switching: a sign-in parked the previous person's desktop; show the new person's.
         if let Some(from) = session.switch.take() {
-            for l in desktop.trace.drain(..) { if TEST_SERIAL { serial::write_line(&l); } }
+            for l in desktop.take_trace() { if TEST_SERIAL { serial::write_line(&l); } }
             let to = session.s.me.uid;
             let now_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
             // Sound and pictures belong to the screen: the previous person's playback stops.
@@ -2969,13 +2975,12 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                 Some(i) => (parked.remove(i).1, false),
                 None => {
                     let clock = rtc::read().with_offset(TZ_OFFSET_MIN).bar();
-                    (Desktop::new(fb.w, fb.h, Fonts::new(FONT_REGULAR, FONT_SEMIBOLD, FONT_MONO), &mut session, Vec::new(), clock), true)
+                    (udesk::Screen::new(fb.w, fb.h, fonts, &mut session, Vec::new(), clock), true)
                 }
             };
-            next.cursor = desktop.cursor;
-            next.zoom = desktop.zoom;
+            next.carry(desktop.cursor(), desktop.zoom(), &mut session);
             let mut old = core::mem::replace(&mut desktop, next);
-            old.close(aurora_gfx::App::Player);
+            old.close(aurora_gfx::App::Player, &mut session);
             parked.push((from, old));
             desktop.resume(&mut session, now_ms, fresh);
             serial::write_line(&format!("session: {} at the screen, {} session(s) in the background ({} KiB heap in use)",
@@ -2985,26 +2990,28 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         // Background sessions the admin ended.
         let ended: Vec<u32> = core::mem::take(&mut *END_SESSIONS.lock());
         for uid in ended {
+            for (_, d) in parked.iter_mut().filter(|(u, _)| *u == uid) { d.end(); }
             parked.retain(|(u, _)| *u != uid);
             session.parked_shells.retain(|p| p.0 != uid);
             session.s.keep_keys.retain(|u| *u != uid);
         }
-        for l in desktop.trace.drain(..) { if TEST_SERIAL { serial::write_line(&l); } }
+        for l in desktop.take_trace() { if TEST_SERIAL { serial::write_line(&l); } }
         // The magnifier follows the pointer: while it is on, a pointer move redraws the whole (enlarged) screen.
-        if video::set_view(desktop.zoom, desktop.cursor.0, desktop.cursor.1) {
-            let (ox, oy) = video::zoom_origin(desktop.zoom.max(1) as usize, fb.w, fb.h, desktop.cursor.0.max(0) as usize, desktop.cursor.1.max(0) as usize);
-            if TEST_SERIAL { serial::write_line(&format!("magnifier: {}x around {},{} shows from {},{}", desktop.zoom, desktop.cursor.0, desktop.cursor.1, ox, oy)); }
+        let (zoom, cursor) = (desktop.zoom(), desktop.cursor());
+        if video::set_view(zoom, cursor.0, cursor.1) {
+            let (ox, oy) = video::zoom_origin(zoom.max(1) as usize, fb.w, fb.h, cursor.0.max(0) as usize, cursor.1.max(0) as usize);
+            if TEST_SERIAL { serial::write_line(&format!("magnifier: {}x around {},{} shows from {},{}", zoom, cursor.0, cursor.1, ox, oy)); }
             bump(Redraw::Full, &mut redraw);
         }
         match redraw {
             Redraw::None => {}
             Redraw::Cursor => {
-                let (x0, y0, x1, y1) = desktop.update_cursor();
-                fb.present_rect(&desktop.back, x0, y0, x1, y1);
+                let (x0, y0, x1, y1) = desktop.update_cursor(&mut session);
+                fb.present_rect(desktop.back(), x0, y0, x1, y1);
             }
             Redraw::Full => {
                 let t0 = arch::idt::TICKS.load(Ordering::Relaxed);
-                fb.present(desktop.render());
+                fb.present(desktop.render(&mut session));
                 let ms = (arch::idt::TICKS.load(Ordering::Relaxed) - t0) * 10;
                 if TEST_SERIAL { serial::write_line(&format!("frame: {} ({} ms)", desktop.status(), ms)); }
             }
@@ -3013,7 +3020,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         // control requests from the Player, then one playback step.
         {
             let now_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
-            for req in desktop.media_requests.drain(..) {
+            for req in desktop.take_media_requests() {
                 let hda = session.s.host.hw.hda.as_mut();
                 match (req, session.player.as_mut()) {
                     (aurora_gfx::provider::MediaCtl::Toggle, Some(pb)) => { pb.toggle(hda, now_ms); serial::write_line(&format!("player: {}", if pb.playing { "pause" } else { "play" })); }
@@ -3021,19 +3028,22 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                     _ => {}
                 }
             }
-            if let Some(pb) = session.player.as_mut() {
+            // The player is taken out while the desktop works on the step: the desktop may call into the session.
+            if let Some(mut pb) = session.player.take() {
                 let st = pb.step(session.s.host.hw.hda.as_mut(), now_ms);
                 for l in pb.log.drain(..) { serial::write_line(&format!("[ ok ] {}", l)); }
                 let (presented, dropped) = pb.stats();
                 if st.frame.is_some() && presented % 25 == 1 { serial::write_line(&format!("av: frame {} at clock {} ms, {} dropped", presented - 1, st.pos_ms, dropped)); }
                 let tick = aurora_gfx::MediaTick { frame: st.frame.as_ref().map(|(p, w, h)| (&p[..], *w, *h)), pos_ms: st.pos_ms, playing: pb.playing, ended: pb.ended, presented, dropped, levels: st.levels.as_ref().map(|l| &l[..]), error: pb.error.as_deref(), audio_failed: pb.audio_failed };
-                let draw = desktop.media_tick(tick);
+                let draw = desktop.media_tick(tick, &mut session);
                 if let Some((p, _, _)) = st.frame { pb.recycle(p); }
                 match draw {
                     aurora_gfx::MediaDraw::None => {}
-                    aurora_gfx::MediaDraw::Rect(x0, y0, x1, y1) => fb.present_rect(&desktop.back, x0, y0, x1, y1),
+                    aurora_gfx::MediaDraw::Rect(x0, y0, x1, y1) => fb.present_rect(desktop.back(), x0, y0, x1, y1),
                     aurora_gfx::MediaDraw::Full => media_full = true,
                 }
+                // Unless the step itself started another clip.
+                if session.player.is_none() { session.player = Some(pb); } else { pb.stop(session.s.host.hw.hda.as_mut()); }
             }
         }
     }

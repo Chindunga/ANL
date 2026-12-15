@@ -197,14 +197,15 @@ pub fn status(acpi: Option<&crate::drivers::acpi::Acpi>) -> Vec<String> {
 }
 
 /// Puts the machine to sleep and brings everything back after the wake.
-pub fn sleep_now(s: &mut Sess, plan: Plan, desktop: &mut aurora_gfx::Desktop, fb: &crate::video::Framebuffer) {
-    let say = |desktop: &mut aurora_gfx::Desktop, l: String| { serial::write_line(&l); desktop.print(&[l]); };
+/// Returns the lines for the screen, and whether the machine slept (the screen is locked then).
+pub fn sleep_now(s: &mut Sess, plan: Plan, fb: &crate::video::Framebuffer) -> (Vec<String>, bool) {
+    let say = |l: String| { serial::write_line(&l); (alloc::vec![l], false) };
     let (cnt, typ, facs, evt, evt_len) = match &s.host.hw.acpi {
         Some(a) => match a.slp_typ_s3 { Some(t) if a.facs != 0 => (a.pm1a_cnt, t, a.facs, a.pm1a_evt, a.pm1_evt_len), _ => (0, 0, 0, 0, 0) },
         None => (0, 0, 0, 0, 0),
     };
     let wake = smp::WAKE_PAGE.load(Ordering::SeqCst);
-    if cnt == 0 || wake == 0 || evt == 0 { say(desktop, String::from("[fail] power: ACPI S3 is not available on this machine")); return; }
+    if cnt == 0 || wake == 0 || evt == 0 { return say(String::from("[fail] power: ACPI S3 is not available on this machine")); }
     let _ = s.fs.sync_all();
     let _ = aurafs::BlockDevice::flush(s.fs.device());
     serial::write_line(&format!("[ ok ] power: going to sleep (ACPI S3) for {} s, reason: {}", plan.secs, plan.why));
@@ -246,8 +247,7 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, desktop: &mut aurora_gfx::Desktop, fb
         smp::forget_aps();
         crate::proc::unpark();
         for l in smp::start_aps() { serial::write_line(&l); }
-        say(desktop, String::from("[fail] power: the machine did not enter S3 (still running 3 s after SLP_EN)"));
-        return;
+        return say(String::from("[fail] power: the machine did not enter S3 (still running 3 s after SLP_EN)"));
     }
     for (d, regs) in s.host.hw.pci.iter().zip(saved.iter()) {
         for i in 4..10u8 { d.write(0x10 + (i - 4) * 4, regs[i as usize]); }
@@ -293,6 +293,6 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, desktop: &mut aurora_gfx::Desktop, fb
     for l in &log { serial::write_line(l); }
     let n = SLEEPS.fetch_add(1, Ordering::Relaxed) + 1;
     *LAST.lock() = format!("{} s asleep, woken by {} ({})", slept, reason, plan.why);
-    say(desktop, format!("power: awake after about {} s asleep (woken by {}); sleep #{} since boot", slept, reason, n));
-    desktop.lock("wake", s);
+    let (lines, _) = say(format!("power: awake after about {} s asleep (woken by {}); sleep #{} since boot", slept, reason, n));
+    (lines, true)
 }

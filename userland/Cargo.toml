@@ -14,6 +14,8 @@ linked_list_allocator = { version = "0.10", default-features = false, features =
 initcore = { package = "initd", path = "../initd" }
 # Decoders for mediad (media files are parsed outside the kernel).
 media = { package = "aurora-media", path = "../media" }
+# The window manager and built-in apps for desktopd (the desktop runs outside the kernel).
+gfx = { package = "aurora-gfx", path = "../gfx" }
 # The file-system parsers for fsd (disks the system did not make are read outside the kernel).
 vfs = { package = "aurora-vfs", path = "../vfs" }
 aurafs = { path = "../aurafs" }

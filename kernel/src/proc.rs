@@ -124,6 +124,8 @@ struct Task {
     /// A server the kernel started (driver, netd, fsd, mediad, a system daemon): its wake-ups preempt ordinary
     /// work, and it may ring the kernel's doorbell. When it was last made ready by a message or a nudge (TSC).
     service: bool, woke_tsc: u64,
+    /// A server someone is waiting on to see something (the desktop): it also preempts its own class.
+    interactive: bool,
     /// Signals (on the process leader): pending bits, handlers (0 default, 1 ignore, else an address), the
     /// trampoline the kernel enters, and whether a handler is running. Process group and session ids.
     sig_pending: u32, sig_handlers: [u64; 32], sig_tramp: u64, in_handler: bool, pgid: u32, sid: u32,
@@ -202,6 +204,10 @@ pub fn wake_latency() -> (u64, u64, u64) {
 }
 
 /// Marks a process the kernel started as a server: the high class, wake-up preemption and the doorbell.
+/// Marks a server as interactive (see `Task::interactive`); it must be a server already.
+pub fn mark_interactive(pid: u32) {
+    without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, pid) { t.interactive = t.service; } })
+}
 pub fn mark_service(pid: u32) {
     without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, pid) { t.service = true; t.prio = t.prio.max(sysabi::PRIO_HIGH as u8); } })
 }
@@ -250,7 +256,7 @@ fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
         nice: 0, vrun: 0, app: false,
         parent: 0, group: pid, share: 0, prio: 1, wait: 0, cpu_limit: 0, tls: 0, svc: 0, hbase: 0, req2: (0, 0), nowait: 0, guard: false, pagein: 0, pwait: (0, 0, 0),
         heap: 0, mbox: [[0; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [0; sysabi::MSG_DEPTH], mhead: 0, mcount: 0,
-        notify_exit: false, exit_told: false, nudged: false, service: false, woke_tsc: 0,
+        notify_exit: false, exit_told: false, nudged: false, service: false, woke_tsc: 0, interactive: false,
         sig_pending: 0, sig_handlers: [0; 32], sig_tramp: 0, in_handler: false, pgid: pid, sid: pid,
         cwait: [0; sysabi::WAIT_MAX], cmail: false, cuntil: 0, hclosed: false, allow: sysabi::ALLOW_ALL, strict: false, veil: None, call_at: 0 }
 }
@@ -412,7 +418,9 @@ extern "sysv64" fn resched_rust(rsp: u64) -> u64 {
     let Some(mut s) = SCHED.try_lock() else { return rsp };
     // CPU 0 is only woken (the kernel's doorbell); an application processor looks for the best task, which may
     // be a woken server that outranks the one it was running.
-    if cpu == 0 || PARKING.load(Ordering::Relaxed) { return rsp; }
+    if PARKING.load(Ordering::Relaxed) { return rsp; }
+    // On CPU 0 a lent server may take over (or give CPU 0 back once it is no longer lent).
+    if cpu == 0 { return if LEND.load(Ordering::Relaxed) != 0 || s.cur[0] != 0 { switch(&mut s, 0, rsp) } else { rsp }; }
     // A busy CPU switches only when `kick_idle` asked for it, so ordinary wake-ups keep nice shares intact.
     let asked = cpu < MAXCPU && PREEMPT_ASK[cpu].swap(false, Ordering::AcqRel);
     if s.cur[cpu] != s.idle[cpu] && !asked { return rsp; }
@@ -461,9 +469,18 @@ fn eligible(t: &Task, cpu: usize, user_cpus: bool) -> bool {
     if t.state != State::Ready || t.idle || (t.on != NONE && t.on as usize != cpu) { return false; }
     if t.pin != NONE { return t.pin as usize == cpu; }
     if PARKING.load(Ordering::Relaxed) { return cpu == 0 && !user_cpus; }
-    // User programs go to the application processors when there are any.
-    !user_cpus || cpu != 0
+    // User programs go to the application processors when there are any; CPU 0 is lent to the interactive
+    // server the kernel is waiting for (it would only doze otherwise).
+    !user_cpus || cpu != 0 || (t.interactive && t.pid != 0 && t.pid == LEND.load(Ordering::Relaxed))
 }
+/// The interactive server CPU 0 is lent to while the kernel waits for it (0: none).
+static LEND: AtomicU32 = AtomicU32::new(0);
+/// Lends CPU 0 to `pid` (an interactive server) until [`unlend`]: the kernel is about to wait for it.
+pub fn lend(pid: u32) {
+    LEND.store(pid, Ordering::Release);
+    if smp::online() > 1 { smp::resched_bsp(); }
+}
+pub fn unlend() { LEND.store(0, Ordering::Release); }
 
 fn park_switch(s: &mut Sched, cpu: usize, rsp: u64, next: usize) -> u64 {
     let cur = s.cur[cpu];
@@ -548,7 +565,9 @@ fn vrun_step(nice: i8) -> u64 { (1024u64 * 1024) / NICE_WEIGHT[(nice as i32 + 20
 /// only run when nothing else wants the CPU.
 fn score(t: &Task, rt_ok: bool) -> i64 {
     if t.prio as u64 == sysabi::PRIO_REALTIME { return if rt_ok { (1 << 40) + t.wait as i64 } else { -1 }; }
-    t.prio as i64 * 16 + (t.wait / 8) as i64
+    // An interactive server (the desktop) is half a class up: a busy server of its class does not take turns with
+    // it. It blocks again within milliseconds, so the other does not starve.
+    t.prio as i64 * 16 + (t.wait / 8) as i64 + if t.interactive { 8 } else { 0 }
 }
 
 /// Sends a reschedule interrupt to each other application processor that sits idle while a ready task could run
@@ -563,10 +582,12 @@ fn kick_idle(s: &Sched, cpu: usize, next: usize) {
             continue;
         }
         // A busy CPU is interrupted when a ready server is a whole class above the task it runs.
-        let Some(running) = s.tasks[s.cur[c]].as_ref().map(|t| score(t, s.rt_credit[c] > 0)) else { continue };
-        let best = s.tasks.iter().enumerate().filter(|(i, _)| *i != next)
-            .filter_map(|(_, t)| t.as_ref()).filter(|t| t.service && eligible(t, c, user_cpus)).map(|t| score(t, s.rt_credit[c] > 0)).max();
-        if best.is_some_and(|b| b >= running + 16) { PREEMPTS.fetch_add(1, Ordering::Relaxed); PREEMPT_ASK[c].store(true, Ordering::Release); smp::resched(c); }
+        let Some((running, run_prio, run_ia)) = s.tasks[s.cur[c]].as_ref().map(|t| (score(t, s.rt_credit[c] > 0), t.prio, t.interactive)) else { continue };
+        let ready = || s.tasks.iter().enumerate().filter(|(i, _)| *i != next).filter_map(|(_, t)| t.as_ref()).filter(|t| t.service && eligible(t, c, user_cpus));
+        let best = ready().map(|t| score(t, s.rt_credit[c] > 0)).max();
+        // The desktop does not wait behind a busy server of its own class (a decoder, say), only behind real time.
+        let urgent = !run_ia && run_prio as u64 != sysabi::PRIO_REALTIME && ready().any(|t| t.interactive && t.prio >= run_prio);
+        if urgent || best.is_some_and(|b| b >= running + 16) { PREEMPTS.fetch_add(1, Ordering::Relaxed); PREEMPT_ASK[c].store(true, Ordering::Release); smp::resched(c); }
     }
 }
 /// Sends the pending reschedule interrupts now (for wake-ups made outside a scheduler pass).
@@ -1646,24 +1667,26 @@ pub static SYNC_RECLAIMED: core::sync::atomic::AtomicU64 = core::sync::atomic::A
 const HIGH_WATER: u64 = sysabi::USER_BUDGET_PAGES / 4 * 3;
 
 /// User pages in use: resident pages of live address spaces plus shared objects.
+/// System servers (`mark_service`: drivers, file systems, media, network, power, desktop) are not counted: each
+/// has its own map limit, and they hold what the kernel held for them before they moved out.
 fn user_in_use(s: &Sched) -> u64 {
-    s.tasks.iter().flatten().filter(|t| t.state != State::Dead).filter_map(|t| t.space.as_ref()).map(|sp| sp.pages() as u64).sum::<u64>() + crate::shm::total_pages()
+    s.tasks.iter().flatten().filter(|t| t.state != State::Dead && !t.service).filter_map(|t| t.space.as_ref()).map(|sp| sp.pages() as u64).sum::<u64>() + crate::shm::total_pages()
 }
 /// Pages promised to all processes: their mappings (whether touched or not) and grown heaps, plus shared objects.
 fn committed(s: &Sched) -> u64 {
-    s.tasks.iter().flatten().filter(|t| t.state != State::Dead && t.space.is_some()).map(|t| t.space.as_ref().unwrap().mapped + t.heap).sum::<u64>() + crate::shm::total_pages()
+    s.tasks.iter().flatten().filter(|t| t.state != State::Dead && !t.service && t.space.is_some()).map(|t| t.space.as_ref().unwrap().mapped + t.heap).sum::<u64>() + crate::shm::total_pages()
 }
 fn over_budget(s: &Sched, extra: u64) -> bool {
     let (used, total) = crate::heap::stats();
     user_in_use(s) + extra > sysabi::USER_BUDGET_PAGES || total.saturating_sub(used) < HEAP_RESERVE + (extra as usize) * 4096
 }
-/// The ordinary-user process holding the most memory. The kernel, drivers, the admin's processes, the shell and the service manager are never chosen.
+/// The ordinary-user process holding the most memory. The kernel, drivers, system servers (file systems, media, desktop), the admin's processes, the shell and the service manager are never chosen.
 fn oom_victim(s: &Sched) -> Option<usize> {
     let mut best: Option<(usize, u64)> = None;
     for (i, t) in s.tasks.iter().enumerate() {
         let Some(t) = t else { continue };
         let Some(sp) = t.space.as_ref() else { continue };
-        if t.state == State::Dead || t.pid == 0 || is_init(t.pid) || t.idle || t.uid == 0 || text(&t.name) == "aush" || crate::udrv::granted(t.pid) { continue; }
+        if t.state == State::Dead || t.pid == 0 || is_init(t.pid) || t.idle || t.uid == 0 || t.service || text(&t.name) == "aush" || crate::udrv::granted(t.pid) { continue; }
         let n = sp.pages() as u64;
         if n > 0 && best.is_none_or(|(_, b)| n >= b) { best = Some((i, n)); }
     }
@@ -1681,7 +1704,8 @@ fn reclaim(s: &mut Sched, want: u64, deferred: bool) -> u64 {
     for (i, t) in s.tasks.iter().enumerate() {
         let Some(t) = t else { continue };
         let Some(sp) = t.space.as_ref() else { continue };
-        if t.idle || t.pid == 0 || crate::udrv::granted(t.pid) { continue; }
+        // System servers (file systems, media, desktop) are left alone: the kernel reads and writes their buffers directly.
+        if t.idle || t.pid == 0 || t.service || crate::udrv::granted(t.pid) { continue; }
         // Programs blocked in a call are fine: the buffers the kernel still has to fill or read stay put (see `pins`).
         // Service requests in flight (memory setup, drivers) read their buffers at once, so those are left alone.
         if s.tasks.iter().flatten().any(|o| o.group == t.group && matches!(o.state, State::Grow | State::Driver | State::Dead) && o.pid != 0) { continue; }
