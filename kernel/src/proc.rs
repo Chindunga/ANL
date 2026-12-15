@@ -230,10 +230,28 @@ pub fn mark_service(pid: u32) {
 pub fn doze() {
     x86_64::instructions::interrupts::disable();
     if BELL.swap(false, Ordering::AcqRel) { x86_64::instructions::interrupts::enable(); return; }
+    // CPU 0 is lent to any ready program while the kernel has nothing to do; the next tick or a doorbell gives it
+    // back (`KDOZE` is cleared there and the kernel task outranks everything again).
+    if smp::online() > 1 && smp::cpu() == 0 && !PARKING.load(Ordering::Relaxed) {
+        KDOZE.store(true, Ordering::Release);
+        if ready_for_cpu0() { smp::resched_bsp(); }
+    }
     // `sti; hlt` with nothing in between: a doorbell interrupt that arrives now still ends the halt.
     x86_64::instructions::interrupts::enable_and_hlt();
+    KDOZE.store(false, Ordering::Release);
     BELL.store(false, Ordering::Release);
 }
+/// Set while the kernel task dozes on CPU 0: user programs may run there meanwhile.
+static KDOZE: AtomicBool = AtomicBool::new(false);
+/// CPU 0 handed to programs while the kernel dozed (ticks), for `mem_stat`-style reports.
+pub static CPU0_LENT_TICKS: AtomicU64 = AtomicU64::new(0);
+/// Whether a program could use CPU 0 now (called with interrupts off, on CPU 0).
+fn ready_for_cpu0() -> bool {
+    let Some(s) = SCHED.try_lock() else { return false };
+    s.tasks.iter().enumerate().any(|(i, t)| i != 0 && t.as_ref().is_some_and(|t| t.pid != 0 && eligible(t, 0, true)))
+}
+/// The kernel wants CPU 0 back (a doorbell or its tick).
+fn kernel_wants_cpu0() { KDOZE.store(false, Ordering::Release); }
 /// Account of the service manager and the services it starts ("system").
 pub const SERVICE_UID: u32 = 901;
 /// Pid of the running service manager (initd), 0 when none. Nobody may end it.
@@ -422,6 +440,8 @@ extern "sysv64" fn timer_rust(rsp: u64) -> u64 {
     crate::entropy::add(ticks);
     update_time_page(ticks);
     crate::arch::pic::eoi(0);
+    // Every tick the kernel gets CPU 0 back to run its loop; it lends it again when it dozes.
+    kernel_wants_cpu0();
     tick(0, rsp)
 }
 
@@ -434,7 +454,7 @@ extern "sysv64" fn resched_rust(rsp: u64) -> u64 {
     // be a woken server that outranks the one it was running.
     if PARKING.load(Ordering::Relaxed) { return rsp; }
     // On CPU 0 a lent server may take over (or give CPU 0 back once it is no longer lent).
-    if cpu == 0 { return if LEND.load(Ordering::Relaxed) != 0 || s.cur[0] != 0 { switch(&mut s, 0, rsp) } else { rsp }; }
+    if cpu == 0 { return if LEND.load(Ordering::Relaxed) != 0 || s.cur[0] != 0 || KDOZE.load(Ordering::Relaxed) { switch(&mut s, 0, rsp) } else { rsp }; }
     // A busy CPU switches only when `kick_idle` asked for it, so ordinary wake-ups keep nice shares intact.
     let asked = cpu < MAXCPU && PREEMPT_ASK[cpu].swap(false, Ordering::AcqRel);
     if s.cur[cpu] != s.idle[cpu] && !asked { return rsp; }
@@ -451,6 +471,7 @@ fn tick(cpu: usize, rsp: u64) -> u64 {
     if cpu == 0 && TSC_REF.1.load(Ordering::Relaxed) == 0 { TSC_REF.0.store(TICKS.load(Ordering::Relaxed), Ordering::Relaxed); TSC_REF.1.store(rdtsc(), Ordering::Relaxed); }
     let Some(mut s) = SCHED.try_lock() else { return rsp };
     let c = s.cur[cpu];
+    if cpu == 0 && c != 0 && s.tasks[c].as_ref().is_some_and(|t| t.pid != 0) { CPU0_LENT_TICKS.fetch_add(1, Ordering::Relaxed); }
     // Fair share between accounts: a user program's weighted run time grows with the number of busy programs of
     // its account and shrinks with the account's weight.
     let share = s.tasks[c].as_ref().filter(|t| !t.service && !t.idle && t.pid != 0).map(|t| {
@@ -493,7 +514,8 @@ fn eligible(t: &Task, cpu: usize, user_cpus: bool) -> bool {
     if PARKING.load(Ordering::Relaxed) { return cpu == 0 && !user_cpus; }
     // User programs go to the application processors when there are any; CPU 0 is lent to the interactive
     // server the kernel is waiting for (it would only doze otherwise).
-    !user_cpus || cpu != 0 || (t.interactive && t.pid != 0 && t.pid == LEND.load(Ordering::Relaxed))
+    // While the kernel dozes, any program may use CPU 0 too.
+    !user_cpus || cpu != 0 || KDOZE.load(Ordering::Relaxed) || (t.interactive && t.pid != 0 && t.pid == LEND.load(Ordering::Relaxed))
 }
 /// The interactive server CPU 0 is lent to while the kernel waits for it (0: none).
 static LEND: AtomicU32 = AtomicU32::new(0);
@@ -589,6 +611,10 @@ fn vrun_step(nice: i8) -> u64 { (1024u64 * 1024) / NICE_WEIGHT[(nice as i32 + 20
 /// A task's scheduling class with what it inherits through priority-inheritance locks.
 fn class(t: &Task) -> u8 { t.prio.max(t.boost) }
 fn score(t: &Task, rt_ok: bool) -> i64 {
+    // The kernel task on CPU 0: first whenever it is awake, last while it dozes or waits for a lent server.
+    if t.pid == 0 && !t.idle {
+        return if KDOZE.load(Ordering::Relaxed) || LEND.load(Ordering::Relaxed) != 0 { i64::MIN + 1 } else { i64::MAX };
+    }
     if class(t) as u64 == sysabi::PRIO_REALTIME { return if rt_ok { (1 << 40) + t.wait as i64 } else { -1 }; }
     // An interactive server (the desktop) is half a class up: a busy server of its class does not take turns with
     // it. It blocks again within milliseconds, so the other does not starve.
@@ -1249,8 +1275,11 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                 if !s.tasks[cur].as_ref().unwrap().service { f.rax = Errno::Perm.ret(); return rsp; }
                 BELL.store(true, Ordering::Release);
                 BELLS.fetch_add(1, Ordering::Relaxed);
+                kernel_wants_cpu0();
                 smp::wake_bsp();
                 f.rax = 0;
+                // Rung from CPU 0 itself (a program lent it): the kernel takes it back now.
+                if cpu == 0 && cur != 0 { return switch(&mut s, cpu, rsp); }
                 return rsp;
             }
             let mut buf = [0u8; sysabi::MSG_MAX];

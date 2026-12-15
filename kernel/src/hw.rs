@@ -204,7 +204,11 @@ impl Hw {
             for w in [h.ebx, h.ecx, h.edx] { for b in w.to_le_bytes() { if b != 0 { s.push(b as char); } } }
             v.push(format!("  hypervisor {}", s.trim()));
         }
-        v.push(String::from("  scheduler 1 CPU in use (application processors stay parked)"));
+        let n = crate::smp::online();
+        let lent = crate::proc::CPU0_LENT_TICKS.load(core::sync::atomic::Ordering::Relaxed);
+        v.push(if n > 1 {
+            format!("  scheduler {} CPUs run programs; CPU 0 also runs them while the kernel is idle ({} ms so far)", n, lent * 10)
+        } else { String::from("  scheduler 1 CPU (the kernel and programs share it)") });
         v
     }
 

@@ -138,7 +138,7 @@ Measured in QEMU (2 CPUs, both spinners pinned to CPU 1 for 1.5 s): nice 5 again
 
 ### Timers and wake-ups
 
-The scheduler keeps the earliest timeout of any sleeping or waiting task (`sleep`, `msg_recv`, `futex`) and scans the task table for expired timeouts only once that time has passed; a task registers its timeout when it blocks. Child waits are checked only while some task waits for a child. When a task becomes ready outside a scheduler pass (a message, a futex wake, a signal, a finished child, a completed spawn or memory request, a new thread), idle application processors that could run it get a reschedule interrupt (vector 0xFC) and switch to it at once instead of at their next 10 ms tick. CPU 0 is never sent one; it runs the kernel task and its own timer.
+The scheduler keeps the earliest timeout of any sleeping or waiting task (`sleep`, `msg_recv`, `futex`) and scans the task table for expired timeouts only once that time has passed; a task registers its timeout when it blocks. Child waits are checked only while some task waits for a child. When a task becomes ready outside a scheduler pass (a message, a futex wake, a signal, a finished child, a completed spawn or memory request, a new thread), idle application processors that could run it get a reschedule interrupt (vector 0xFC) and switch to it at once instead of at their next 10 ms tick. CPU 0 gets one only while the kernel task dozes there and a program could use it.
 
 Priority-inheritance locks (ABI 1.13): the futex word holds the owner's thread id, and `FUTEX_WAITERS` while
 threads wait. Threads take and release it with compare-and-swap in user mode and enter the kernel only when it is
@@ -1018,6 +1018,10 @@ busy server of the same class (a decoder) does not take turns with it, and when 
 server on a busy CPU. While the kernel dozes waiting for it, CPU 0 is lent to it (`proc::lend`): user programs
 otherwise never run on CPU 0 when there are application processors, and CPU 0 would only sit in `hlt`. The
 lend covers the `hlt` alone, never the kernel's own work on a call, so it cannot be preempted holding a lock.
+More generally, whenever the kernel task dozes on CPU 0 (`KDOZE`), any ready program may run there, and the
+kernel task scores lowest. The PIT tick (`kernel_wants_cpu0`), a doorbell ring and a kernel wake clear the flag and
+switch CPU 0 back to the kernel task at once, so the kernel loses at most the time to the next interrupt. `cpu`
+shows the milliseconds CPU 0 spent running programs (`CPU0_LENT_TICKS`).
 `desktopd` is built for the soft-float target: under emulation (QEMU TCG) its SSE build drew a Player step in
 40 to 80 ms against under 40 ms soft-float.
 

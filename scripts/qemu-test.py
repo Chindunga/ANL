@@ -3682,6 +3682,9 @@ time.sleep(1.0)
 time.sleep(1.5); q.run("tasks", r"out: [^\n]*2 CPUs: cpu0 kernel\+desktop, cpu1 (9\d|100)% busy \(last second\)")
 time.sleep(0.5); q.shot("14-smp")
 q.run("cpu", r"out: [^\n]*features")
+# Programs use CPU 0 too while the kernel is idle (by now the process tests have kept both CPUs busy).
+if not re.search(r"out:   scheduler \d+ CPUs run programs; CPU 0 also runs them while the kernel is idle \([1-9]\d* ms so far\)", log()):
+    failures.append("smp: programs never ran on CPU 0 while the kernel was idle")
 
 # Drag the Files window by its header.
 n = q.mark(); q.drag(900, 172, 780, 232); wait_for(r"wm: moved Files", n); wait_for("frame: ", n)
