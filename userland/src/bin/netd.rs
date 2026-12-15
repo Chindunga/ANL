@@ -23,9 +23,9 @@ use core::ptr::{addr_of, addr_of_mut, read_volatile as rv, write_volatile as wv}
 use core::sync::atomic::{fence, Ordering};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{self, ChecksumCapabilities, DeviceCapabilities, Medium};
-use smoltcp::socket::{dhcpv4, dns, icmp, tcp, udp};
+use smoltcp::socket::{dhcpv4, icmp, tcp, udp};
 use smoltcp::time::{Duration, Instant};
-use smoltcp::wire::{DhcpRepr, DnsQueryType, EthernetAddress, HardwareAddress, Icmpv4Packet, Icmpv4Repr, IpAddress, IpCidr, Ipv4Address};
+use smoltcp::wire::{DhcpRepr, EthernetAddress, HardwareAddress, Icmpv4Packet, Icmpv4Repr, IpAddress, IpCidr, Ipv4Address};
 entry!(main);
 
 #[global_allocator]
@@ -126,8 +126,10 @@ impl phy::Device for Phy<'_> {
 }
 
 // ---------------------------------------------------------------- the stack
-/// Answers are kept this long (smoltcp does not pass the records' TTL on), for up to `DNS_CACHE` names.
-const DNS_TTL_S: u64 = 60;
+/// Answers are kept for their records' TTL (the smallest along a CNAME chain), at most a day; a name that does not
+/// exist for the SOA's negative TTL, at most an hour, or `DNS_NEGATIVE_S` without one; up to `DNS_CACHE` names.
+const DNS_TTL_MAX_S: u64 = 86_400;
+const DNS_NEGATIVE_MAX_S: u64 = 3_600;
 const DNS_NEGATIVE_S: u64 = 10;
 const DNS_CACHE: usize = 32;
 struct Cached { name: String, addrs: Vec<[u8; 4]>, until: u64 }
@@ -141,7 +143,10 @@ struct Net {
     iface: Interface,
     sockets: SocketSet<'static>,
     dhcp: SocketHandle,
-    dns: Option<SocketHandle>,
+    /// The DHCP server's resolver, asked over UDP port 53.
+    dns: Vec<[u8; 4]>,
+    /// xorshift state for DNS message ids, seeded at start from the kernel's random seed.
+    rng: u64,
     ip: [u8; 4],
     dns_cache: Vec<Cached>, dns_hits: u64, dns_misses: u64,
     next_port: u16,
@@ -162,7 +167,7 @@ impl Net {
             Some(dhcpv4::Event::Deconfigured) => Some(None),
             Some(dhcpv4::Event::Configured(c)) => {
                 let lease = c.packet.as_ref().and_then(|p| DhcpRepr::parse(p).ok()).and_then(|r| r.lease_duration);
-                Some(Some((c.address, c.router, c.dns_servers.first().copied(), c.server.address, lease)))
+                Some(Some((c.address, c.router, c.dns_servers.iter().map(|d| oct(*d)).collect::<Vec<_>>(), c.server.address, lease)))
             }
         };
         match ev {
@@ -179,14 +184,9 @@ impl Net {
                 match router { Some(r) => { let _ = self.iface.routes_mut().add_default_ipv4_route(r); } None => { self.iface.routes_mut().remove_default_ipv4_route(); } }
                 self.ip = oct(addr.address());
                 let router = router.map(oct).unwrap_or([0; 4]);
-                let dns_ip = dns.map(oct).unwrap_or([0; 4]);
-                if let Some(d) = dns {
-                    let servers = [IpAddress::Ipv4(d)];
-                    match self.dns {
-                        Some(h) => self.sockets.get_mut::<dns::Socket>(h).update_servers(&servers),
-                        None => self.dns = Some(self.sockets.add(dns::Socket::new(&servers, vec![None, None, None, None]))),
-                    }
-                }
+                // Every resolver the server named (smoltcp keeps up to 3); the first is the one reported.
+                let dns_ip = dns.first().copied().unwrap_or([0; 4]);
+                self.dns = dns;
                 put!(prefix, addr.prefix_len() as u32);
                 put!(router, router);
                 put!(dns, dns_ip);
@@ -232,26 +232,34 @@ impl Net {
             if c.addrs.is_empty() { return Err(format!("{}: name not found (cached)", name)); }
             return Ok((c.addrs.clone(), 0, Some((c.until - t) / 1000)));
         }
-        let Some(h) = self.dns else { return Err(String::from("no DNS server (DHCP did not provide one)")) };
+        if self.dns.is_empty() { return Err(String::from("no DNS server (DHCP did not provide one)")); }
         self.dns_misses += 1;
-        let q = {
-            let s = self.sockets.get_mut::<dns::Socket>(h);
-            s.start_query(self.iface.context(), name, DnsQueryType::A).map_err(|e| format!("bad name {}: {:?}", name, e))?
-        };
-        let r = self.until(5000, |n| match n.sockets.get_mut::<dns::Socket>(h).get_query_result(q) {
-            Err(dns::GetQueryResultError::Pending) => None,
-            other => Some(other),
-        });
-        match r {
-            None => { self.sockets.get_mut::<dns::Socket>(h).cancel_query(q); Err(format!("no DNS answer for {} within 5 s", name)) }
-            Some(Err(_)) => { self.remember(name, Vec::new(), DNS_NEGATIVE_S); Err(format!("{}: name not found", name)) }
-            Some(Ok(list)) => {
-                let addrs: Vec<[u8; 4]> = list.iter().filter_map(|a| match a { IpAddress::Ipv4(v) => Some(oct(*v)) }).collect();
-                if addrs.is_empty() { return Err(format!("{}: no IPv4 address", name)); }
-                self.remember(name, addrs.clone(), DNS_TTL_S);
-                Ok((addrs, uptime_ms() - t, None))
+        // Two tries of 2.5 s, each with a fresh random id, going round the servers DHCP named; an answer that is not
+        // ours counts as no answer.
+        let mut last = String::new();
+        for attempt in 0..2 {
+            let server = self.dns[attempt % self.dns.len()];
+            self.rng ^= self.rng << 13; self.rng ^= self.rng >> 7; self.rng ^= self.rng << 17;
+            let id = (self.rng >> 24) as u16;
+            let q = netproto::dns::query(id, name).map_err(|_| format!("bad name {}", name))?;
+            let reply = match self.udp_ask(server, netproto::dns::PORT, &q, 2500) { Ok(r) => r, Err(e) => { last = e; continue } };
+            match netproto::dns::parse(&reply, id, name) {
+                Ok(netproto::dns::Answer::Addresses { addrs, ttl, .. }) => {
+                    // The records' own TTL, within a day; 0 means use once and keep nothing.
+                    let keep = (ttl as u64).min(DNS_TTL_MAX_S);
+                    if keep > 0 { self.remember(name, addrs.clone(), keep); }
+                    return Ok((addrs, uptime_ms() - t, None));
+                }
+                Ok(netproto::dns::Answer::Missing { nxdomain, ttl }) => {
+                    // RFC 2308: as long as the zone's SOA says, within an hour; without one, DNS_NEGATIVE_S.
+                    self.remember(name, Vec::new(), ttl.map_or(DNS_NEGATIVE_S, |t| (t as u64).min(DNS_NEGATIVE_MAX_S)));
+                    return Err(format!("{}: {}", name, if nxdomain { "name not found" } else { "no IPv4 address" }));
+                }
+                Err(netproto::dns::Error::Server(c)) => return Err(format!("{}: the DNS server answered with error {}", name, c)),
+                Err(e) => last = format!("unusable DNS answer: {:?}", e),
             }
         }
+        Err(format!("no DNS answer for {} within 5 s ({})", name, last))
     }
 
     fn udp_ask(&mut self, dst: [u8; 4], dport: u16, data: &[u8], ms: u64) -> Result<Vec<u8>, String> {
@@ -573,7 +581,7 @@ extern "C" fn run() -> ! {
     let iface = Interface::new(cfg, &mut Phy(&mut rings), now());
     let mut sockets = SocketSet::new(Vec::new());
     let dhcp = sockets.add(dhcpv4::Socket::new());
-    let mut net = Net { rings, iface, sockets, dhcp, dns: None, ip: [0; 4], dns_cache: Vec::new(), dns_hits: 0, dns_misses: 0,
+    let mut net = Net { rings, iface, sockets, dhcp, dns: Vec::new(), rng: seed | 1, ip: [0; 4], dns_cache: Vec::new(), dns_hits: 0, dns_misses: 0,
         next_port: 49152 + (seed as u16 & 0x3FFF), serve: None, lines: alloc::collections::VecDeque::new(), fetch_base: fetch, fetch_seq: 0 };
     put!(state, ipc::STATE_READY);
     loop {

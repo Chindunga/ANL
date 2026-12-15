@@ -284,7 +284,7 @@ impl Hw {
                     let a = if addrs.is_empty() { String::from("not found") } else { addrs.iter().map(nic::ip_str).collect::<Vec<_>>().join(", ") };
                     v.push(format!("  {:<28} {}  ({} s left)", name, a, left));
                 }
-                v.push(format!("{}  {} answer(s) from the cache, {} asked of {}; answers are kept {} s, failures 10 s", aush_dim(), hits, misses, nic::ip_str(&n.dns_server), crate::drivers::stack::DNS_TTL_S));
+                v.push(format!("{}  {} answer(s) from the cache, {} asked of {}; answers are kept for their records' TTL (at most a day), missing names for the zone's negative TTL (at most an hour, 10 s without one)", aush_dim(), hits, misses, nic::ip_str(&n.dns_server)));
                 return v;
             }
             Some("dns") if args.get(1) == Some(&"flush") => { n.dns_flush(); return alloc::vec![String::from("DNS cache emptied")]; }

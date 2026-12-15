@@ -18,6 +18,7 @@ aurora-drvpack = { path = "../drvpack" }
 apppkg = { path = "../apppkg" }
 initd = { path = "../initd" }
 aush = { path = "../aush", features = ["test-accounts"] }
+netproto = { path = "../netproto" }
 
 # Not part of the main workspace: built with `cargo fuzz` (nightly, sanitizers).
 [workspace]
@@ -67,6 +68,13 @@ bench = false
 [[bin]]
 name = "shell"
 path = "fuzz_targets/shell.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns"
+path = "fuzz_targets/dns.rs"
 test = false
 doc = false
 bench = false

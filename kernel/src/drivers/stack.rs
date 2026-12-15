@@ -205,8 +205,6 @@ const RESTARTS: u32 = 5;
 pub struct Dns { pub addrs: Vec<[u8; 4]>, pub ms: u64, /// Seconds left in the cache, when the answer came from it.
     pub cached: Option<u64> }
 
-/// How long `netd` keeps answers (smoltcp does not pass the records' TTL on); failures are kept 10 s.
-pub const DNS_TTL_S: u64 = 60;
 
 /// The HTTP server as the shell sees it.
 pub struct Server { pub port: u16, pub hits: u64, pub log: Vec<String> }

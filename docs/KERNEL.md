@@ -1107,8 +1107,11 @@ kernel log, one line a second at most, with the number since the last line.
 Every change is saved to `/System/Library/firewall.conf` (one rule a line, in the words above, oldest first) and
 the rules are loaded from it when the network starts (`firewall: N rule(s) loaded`).
 
-`net dns <name>` answers from a cache in `netd` when it can: a found address is kept for 60 seconds, a name that did not
-resolve for 10 seconds, 32 names at most (the oldest goes). `net dns cache` lists the entries with their age and
+`net dns <name>` answers from a cache in `netd` when it can. netd asks the DHCP server's resolver itself over UDP
+(`netproto::dns`: a random message id, two tries of 2.5 s, CNAME chains and name compression followed, every read
+bounds-checked) and keeps a found address for its records' TTL (the smallest along the chain, at most a day; a TTL of 0
+is used once and not kept). A name that does not exist is kept for the negative TTL from the zone's SOA (RFC 2308, at
+most an hour), or 10 seconds when the server sends none. 32 names at most (the oldest goes). `net dns cache` lists the entries with their age and
 `net dns flush` empties it.
 
 ## Crash reports

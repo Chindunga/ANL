@@ -4,7 +4,7 @@
 # shell lines from the tests. Run from the repository root after `scripts/build-media.sh`.
 set -euo pipefail
 C=fuzz/corpus; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-mkdir -p $C/fs_image $C/packages $C/media $C/tpm2 $C/elf $C/shell
+mkdir -p $C/fs_image $C/packages $C/media $C/tpm2 $C/elf $C/shell $C/dns
 sel() { { printf "\\x$(printf %02x "$1")"; cat "$2"; } > "$3"; }
 # File systems (first byte: 0 scan, 1 FAT12, 2 FAT16, 3 FAT32, 4 exFAT, 5 ext, 6 NTFS, 7 ISO, 8 AuraFS, 9 APFS).
 truncate -s 1M $T/f12; mkfs.fat -F 12 $T/f12 >/dev/null; MTOOLS_SKIP_CHECK=1 mmd -i $T/f12 ::/d; echo hi > $T/hi; MTOOLS_SKIP_CHECK=1 mcopy -i $T/f12 $T/hi ::/d/hi.txt
@@ -71,4 +71,14 @@ shred /public/c.txt
 grant /public/a.txt bob read
 users
 LINES
+# DNS answers: example.com with one address, and a name that does not exist.
+python3 - "$C/dns" <<'PY'
+import os, struct, sys
+d = sys.argv[1]
+name = lambda n: b"".join(bytes([len(l)]) + l.encode() for l in n.split(".")) + b"\0"
+q = name("example.com") + struct.pack(">HH", 1, 1)
+answer = struct.pack(">HHHHHH", 0x1234, 0x8180, 1, 1, 0, 0) + q + b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 300, 4) + bytes([93, 184, 216, 34])
+open(os.path.join(d, "answer"), "wb").write(answer)
+open(os.path.join(d, "nxdomain"), "wb").write(struct.pack(">HHHHHH", 0x4321, 0x8183, 1, 0, 0, 0) + q)
+PY
 ls $C/* | wc -l

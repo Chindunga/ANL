@@ -115,6 +115,7 @@ dependencies = [
  "initd",
  "linked_list_allocator",
  "miniz_oxide",
+ "netproto",
  "powerd",
  "sha2",
  "smoltcp",
@@ -503,6 +504,10 @@ name = "nanomp3-core"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63fa2238e662d3d3c1a71168b3278f23422cf9bf76f6943ee6b1c2581d74eb5c"
+
+[[package]]
+name = "netproto"
+version = "0.1.0"
 
 [[package]]
 name = "opaque-debug"
