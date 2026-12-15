@@ -890,7 +890,9 @@ asked to listen on the same port again.
 
 ## File systems of other disks in ring 3 (`fsd`)
 
-The FAT12/16/32, exFAT, ext2/3/4, NTFS, ISO 9660 and APFS parsers (the `vfs` crate) do not run in the kernel.
+The FAT12/16/32, exFAT, ext2/3/4, NTFS, ISO 9660 and APFS parsers (the `vfs` crate) do not run in the kernel,
+and neither does AuraFS on another disk unless that volume is encrypted (its key stays in the kernel) or it is
+the root disk.
 `mount_disk` opens each such volume through `ufs::open_volumes`, which starts one `fsd` per volume, held, as
 uid 904 (`fs`), with the filter console + memory + messages, and sends `MSG_START`: the partition's size, the
 read-only flag, the volume index (an APFS container has several) and the format. `fsd` maps a control block
@@ -903,7 +905,9 @@ control block; the kernel, waiting for `fsd` anyway, checks that it lies inside 
 write to a read-only mount, carries it out on the partition and answers. The kernel-side `RemoteVolume`
 implements `vfs::Volume`, so `Vfs` still does every access check and mount rule. Requests carry paths and
 data; an answer longer than 256 KiB is fetched in pieces (`OP_MORE`), and data to write is sent ahead in pieces
-(`OP_PUT`). A file of more than 24 MiB is refused with "file too large".
+(`OP_PUT`). A file of more than 24 MiB is refused with "file too large". `disk trim` on an AuraFS volume
+sends `OP_TRIM`: `fsd` finds the free extents and asks for discards, which the kernel checks against the
+partition like any other transfer (a discard is not limited to 256 sectors).
 
 Everything `fsd` writes is untrusted: entry names lose control characters and slashes, text lines are cut, and
 a damaged control block, an unmapped buffer or 15 s without progress ends it. The call fails with a device

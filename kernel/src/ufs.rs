@@ -1,4 +1,4 @@
-//! Volumes of disks the system did not make, served by `fsd` (see `abi/fsipc.rs` and `userland/src/bin/fsd.rs`).
+//! Volumes other than the AuraFS root and encrypted AuraFS volumes, served by `fsd` (see `abi/fsipc.rs` and `userland/src/bin/fsd.rs`).
 //!
 //! The FAT, exFAT, ext2/3/4, NTFS, ISO 9660 and APFS parsers no longer run in the kernel. Each mounted volume is
 //! a `RemoteVolume`: it implements `vfs::Volume` by sending each call to its own `fsd` process (file-system
@@ -38,7 +38,9 @@ pub static TRANSFERS: AtomicU64 = AtomicU64::new(0);
 pub static STARTED: AtomicU64 = AtomicU64::new(0);
 
 /// The names `vfs` gives the formats `fsd` serves (a `Volume` names its format with a static string).
-const NAMES: [&str; 10] = ["FAT12", "FAT16", "FAT32", "exFAT", "ext2", "ext3", "ext4", "NTFS", "ISO 9660", "APFS"];
+/// Unencrypted AuraFS data volumes (not the root, and not encrypted ones, whose keys stay in the kernel) go to
+/// `fsd` as well.
+const NAMES: [&str; 11] = ["FAT12", "FAT16", "FAT32", "exFAT", "ext2", "ext3", "ext4", "NTFS", "ISO 9660", "APFS", "AuraFS"];
 
 fn now_ms() -> u64 { crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10 }
 
@@ -159,7 +161,8 @@ impl<S: Sectors> RemoteVolume<S> {
         let bytes = count.saturating_mul(vfs::SECTOR as u64);
         let inside = c.io_lba.checked_add(count).is_some_and(|end| end <= self.dev.sector_count());
         let r = match c.io_op {
-            _ if c.io_op != ipc::IO_FLUSH && (!inside || bytes > ipc::IO_MAX as u64) => Err(FsError::Io),
+            // A discard moves no data, so only its range is checked; a transfer is also held to the buffer size.
+            _ if c.io_op != ipc::IO_FLUSH && (!inside || (c.io_op != ipc::IO_DISCARD && bytes > ipc::IO_MAX as u64)) => Err(FsError::Io),
             ipc::IO_READ => {
                 let mut buf = vec![0u8; bytes as usize];
                 self.dev.read_sectors(c.io_lba, &mut buf).and_then(|_| if proc::poke(self.pid, c.io_addr, &buf) { Ok(()) } else { Err(FsError::Io) })
@@ -312,4 +315,10 @@ impl<S: Sectors> Volume for RemoteVolume<S> {
     fn restart(&mut self) -> bool { self.dev.restart() }
     fn check(&mut self) -> vfs::Result<Vec<String>> { self.ask(ipc::OP_CHECK, 0, &[]).map(Self::lines) }
     fn repair(&mut self) -> vfs::Result<Vec<String>> { self.ask(ipc::OP_REPAIR, 0, &[]).map(Self::lines) }
+    fn trim(&mut self) -> vfs::Result<(u64, u64)> {
+        if self.read_only { return Err(FsError::ReadOnly); }
+        let b = self.ask(ipc::OP_TRIM, 0, &[])?;
+        let n = |i: usize| b.get(i..i + 8).and_then(|x| x.try_into().ok()).map(u64::from_le_bytes).ok_or(FsError::Io);
+        Ok((n(0)?, n(8)?))
+    }
 }

@@ -1,6 +1,6 @@
 //! The file-system service: reads and writes one volume of a disk the system did not make, outside the kernel.
 //!
-//! The kernel starts one `fsd` per mounted FAT, exFAT, ext2/3/4, NTFS, ISO 9660 or APFS volume, under the
+//! The kernel starts one `fsd` per mounted FAT, exFAT, ext2/3/4, NTFS, ISO 9660, APFS or unencrypted AuraFS data volume, under the
 //! file-system account, with a system-call filter that leaves it the console, memory and messages. It has no
 //! device of its own: each sector goes through the kernel, which keeps it inside the volume's partition. A
 //! volume made to break a parser can only end this process. The parsers are the `vfs` crate's; the protocol
@@ -155,6 +155,7 @@ impl Server {
             ipc::OP_CHECK => self.vol.check().map(lines),
             ipc::OP_REPAIR => self.vol.repair().map(lines),
             ipc::OP_CLOCK => { self.vol.set_clock(a); Ok(Vec::new()) }
+            ipc::OP_TRIM => self.vol.trim().map(|(t, f)| { let mut b = t.to_le_bytes().to_vec(); b.extend_from_slice(&f.to_le_bytes()); b }),
             _ => Err(FsError::Unsupported),
         }
     }

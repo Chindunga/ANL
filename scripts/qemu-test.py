@@ -3015,6 +3015,58 @@ def display_smoke():
 
 ADMIN_PIN, WRONG_ADMIN_PIN = "0000", "9999"
 
+def aurafs_data_smoke():
+    """An unencrypted AuraFS data disk is served by fsd in ring 3, like the foreign formats; only the root and
+    encrypted volumes, whose keys stay in the kernel, are parsed by the kernel."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m: raise RuntimeError(f"aurafs-data workflow did not reach {pat!r}")
+        return m
+    disk, data = "target/aurafs-data-root.img", "target/aurafs-data.img"
+    with open(disk, "wb") as image: image.truncate(32 * 1024 * 1024)
+    # The volume sits in a GPT partition, as on a real data disk (a whole-disk AuraFS would be taken for the root).
+    vol = "target/aurafs-data-vol.img"
+    for f in (data, vol):
+        if os.path.exists(f): os.remove(f)
+    subprocess.run(["cargo", "run", "-q", "-p", "aurafs-tool", "--", "mkfs", vol, "32"], check=True)
+    with open(data, "wb") as f: f.truncate(40 * 1024 * 1024)
+    subprocess.run(["sfdisk", "-q", data], input='label: gpt\nstart=2048, size=65536, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="Aurora Data"\n', text=True, check=True)
+    subprocess.run(["dd", f"if={vol}", f"of={data}", "bs=1M", "seek=1", "conv=notrunc", "status=none"], check=True)
+    q = Qemu("aurafs-data", DISK=disk, DISK_OPTS=",discard=unmap", NVME=data)
+    try:
+        m = require(r"vfs: AuraFS volume served by fsd \(pid (\d+)", 0, 240)
+        require(r'vfs: mounted AuraFS "Aurora Disk" \S+ at /media/aurora-disk')
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("become admin 0000", r"signed in as admin")
+        q.run("read /media/aurora-disk/public/welcome.txt", r"out: Welcome to the Public folder")
+        q.run("put /media/aurora-disk/from-ring3.txt written through fsd", r"out: wrote")
+        q.run("read /media/aurora-disk/from-ring3.txt", r"out: written through fsd")
+        q.run("look /media/aurora-disk", r"out: [^\n]*from-ring3\.txt")
+        q.run("check", r"out: [^\n]*/media/aurora-disk[^\n]*")
+        n = q.mark(); q.run("disk trim", r"out: /: \d+ free block")
+        require(r"out: /media/aurora-disk[^\n]*\d+ free block", n, 20)
+        q.run("sync")
+        n = q.mark(); q.run("end " + m.group(1), r"ended pid " + m.group(1) + r" \(fsd\)")
+        q.run("read /media/aurora-disk/from-ring3.txt", r"out: written through fsd")
+        require(r'vfs: fsd for AuraFS "Aurora Disk" ended; started again \(pid \d+, restart 1 of 3\)', n, 20)
+        q.run("sync")
+    finally:
+        q.quit()
+    subprocess.run(["dd", f"if={data}", f"of={vol}", "bs=1M", "skip=1", "count=32", "status=none"], check=True)
+    out = subprocess.run(["cargo", "run", "-q", "-p", "aurafs-tool", "--", "cat", vol, "/from-ring3.txt"], capture_output=True, text=True).stdout
+    print("host aurafs cat:", out.strip())
+    if "written through fsd" not in out: failures.append("the file written through fsd is not on the AuraFS disk")
+    chk = subprocess.run(["cargo", "run", "-q", "-p", "aurafs-tool", "--", "check", vol], capture_output=True, text=True)
+    print("host aurafs check:", (chk.stdout + chk.stderr).strip()[:200])
+    if chk.returncode != 0: failures.append("the AuraFS data disk does not check clean on the host")
+
+if os.environ.get("ONLY") == "aurafs-data":
+    aurafs_data_smoke()
+    print("AURAFS DATA SMOKE " + ("FAILED: " + str(failures) if failures else "PASSED"))
+    sys.exit(1 if failures else 0)
 if os.environ.get("ONLY") == "nic-vendors":
     nic_vendor_smoke("rtl8139", legacy=True)
     nic_vendor_smoke("virtio-net-pci", r"virtio-net-10(?:00|41)")
