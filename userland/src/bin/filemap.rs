@@ -124,6 +124,12 @@ fn main() -> i32 {
                 ok("a new shared mapping reads the file again", (0..8).all(|i| unsafe { m2.add(i).read() } == b"UNMAPPED"[i]) && unsafe { m2.add(64).read() } != b'k');
                 let _ = munmap(m2, 4096);
             }
+            // A writable mapping that is only read is not written back (the kernel logs that it skipped it).
+            if let Ok(m3) = mmap_file_shared(path, 4096, true, true) {
+                let first = unsafe { m3.read_volatile() };
+                let _ = munmap(m3, 4096);
+                ok("a writable mapping that was only read", first == b'U');
+            }
         }
         Err(e) => { Line::new().s("filemap: shared mapping BAD: ").s(e.text()).say(); }
     }

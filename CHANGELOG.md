@@ -128,6 +128,7 @@
 - `wait` reports stopped and continued children with `WUNTRACED` and `WCONTINUED` (ABI 1.13), and the parent gets CHLD for each stop and continue. `sigtest` checks each is reported once.
 - Commit policy (ABI 1.13): `overcommit` (0xb2) sets heuristic (user budget times a ratio, default 300%, plus swap), strict (budget plus swap) or no system-wide limit; the limit now grows with a swap partition. The default limit is 156 MiB instead of a fixed 192 MiB. New test program `vmpolicy`.
 - Fixed: the shell could panic on the first command after its memory was reclaimed while it waited (seen after `memprobe`): `call` and `read` refused a buffer on a swapped-out page. The kernel now brings such pages back before checking a buffer (from memory at once, from disk by restarting the call), those calls fail with `Fault` instead of -1, and the shell reports a failed call instead of panicking.
+- Page cache: when the last writable mapping of a file goes, the file is written back only if a page was written (the CPU's dirty bit, gathered from each mapping as it is unmapped or its process ends); a mapping that was only read costs no write. `filemap` checks it.
 - `msgsend` (test program) skips a pid that already ended when it looks for the process started before it, so a timed service starting in between no longer breaks the `prism` test.
 
 ## 0.11.0 "Prism" (tagged release, 2026-12-01)

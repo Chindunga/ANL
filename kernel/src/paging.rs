@@ -162,6 +162,8 @@ pub const MMAP_LIMIT: u64 = USER_BASE + 0x1F_0000_0000;
 const POOL_SIZE: usize = 256;
 const HUGE_BYTES: u64 = 2 << 20;
 const SWAPBIT: u64 = 0x200;
+/// Set by the CPU in a page-table entry when the page is written.
+const DIRTY: u64 = 1 << 6;
 pub static SWAP_INS: AtomicU64 = AtomicU64::new(0);
 /// Zeroed frames kept ready so a page fault never has to allocate.
 static POOL: spin::Mutex<([u64; POOL_SIZE], usize)> = spin::Mutex::new(([0; POOL_SIZE], 0));
@@ -478,6 +480,9 @@ impl Space {
         if addr & 0xFFF != 0 || len == 0 || len > (1 << 38) { return Err(Errno::Inval); }
         let end = addr + len.div_ceil(4096) * 4096;
         if !self.range_ok(addr, end) { return Err(Errno::Inval); }
+        // Shared pages written through this mapping are noted before their entries go.
+        let shared: Vec<(u32, u64, u64)> = self.vmas.iter().filter_map(|v| match v.kind { Kind::Shm(id) if v.start < end && v.end() > addr => Some((id, v.start.max(addr), v.end().min(end))), _ => None }).collect();
+        for (id, lo, hi) in shared { self.note_dirty(id, lo, hi); }
         let mut removed = 0;
         let mut p = addr;
         while p < end {
@@ -819,13 +824,21 @@ impl Space {
     }
     /// Gives up on a page that cannot be read back; touching it ends the process.
     pub fn lose_page(&mut self, va: u64) { self.swapped.remove(&va); }
+    /// Tells the shared object `id` if this space wrote to its pages in `[lo, hi)` (the CPU set the dirty bit).
+    pub fn note_dirty(&mut self, id: u32, lo: u64, hi: u64) {
+        let mut va = lo & !0xFFF;
+        while va < hi {
+            if let Ok(Some(e)) = self.leaf_slot(va, false) { if *e & P != 0 && *e & DIRTY != 0 { crate::shm::mark_dirty(id); return; } }
+            va += 4096;
+        }
+    }
     /// Pages of this process that are really present, region count and the mapped (committed) total.
     pub fn mapped_pages(&self) -> u64 { self.mapped }
 }
 
 impl Drop for Space {
     fn drop(&mut self) {
-        for v in &self.vmas { if let Kind::Shm(id) = v.kind { crate::shm::detach(id); } }
+        for v in self.vmas.clone() { if let Kind::Shm(id) = v.kind { self.note_dirty(id, v.start, v.end()); crate::shm::detach(id); } }
         for f in self.huge.drain(..) { unsafe { alloc::alloc::dealloc(f as *mut u8, Layout::from_size_align(HUGE_BYTES as usize, HUGE_BYTES as usize).unwrap()) } }
         self.swapped.clear();
         self.flush_later();

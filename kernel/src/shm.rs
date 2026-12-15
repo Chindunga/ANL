@@ -13,7 +13,9 @@ use x86_64::instructions::interrupts::without_interrupts;
 /// every user). It has no name, cannot be attached by id, and lives while it is mapped. `flen` is the file's
 /// length, `writer` the user of the last writable mapping (whose rights write it back), `cut` marks an entry
 /// whose file was removed, renamed or outgrew it: its mappings keep their pages, nothing else sees them.
-struct Obj { id: u32, uid: u32, name: [u8; 24], len: u8, frames: Vec<u64>, refs: u32, unlinked: bool, file: Option<String>, flen: u64, writer: Option<u32>, cut: bool }
+/// `dirty`: a mapping of a file entry wrote to it (the CPU's dirty bit, gathered when each mapping goes or at
+/// `msync`); a writable file mapping that never wrote is not written back.
+struct Obj { id: u32, uid: u32, name: [u8; 24], len: u8, frames: Vec<u64>, refs: u32, unlinked: bool, file: Option<String>, flen: u64, writer: Option<u32>, cut: bool, dirty: bool }
 static OBJECTS: Mutex<Vec<Obj>> = Mutex::new(Vec::new());
 /// Cache entries whose last mapping is gone, waiting for the kernel task to write them back.
 static PENDING: Mutex<Vec<Obj>> = Mutex::new(Vec::new());
@@ -43,7 +45,7 @@ pub fn open(uid: u32, name: &[u8], pages: u64, flags: u64) -> Result<u32, Errno>
         let id = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let mut n = [0u8; 24];
         n[..name.len()].copy_from_slice(name);
-        all.push(Obj { id, uid, name: n, len: name.len() as u8, frames, refs: 0, unlinked: false, file: None, flen: 0, writer: None, cut: false });
+        all.push(Obj { id, uid, name: n, len: name.len() as u8, frames, refs: 0, unlinked: false, file: None, flen: 0, writer: None, cut: false, dirty: false });
         Ok(id)
     })
 }
@@ -74,6 +76,10 @@ pub fn attach(id: u32, uid: u32, pages: u64) -> Result<Vec<u64>, Errno> {
 }
 
 /// Drops a mapping reference; frees the object if it was unlinked and unused.
+/// Records that a mapping wrote to entry `id`.
+pub fn mark_dirty(id: u32) {
+    without_interrupts(|| { if let Some(o) = OBJECTS.lock().iter_mut().find(|o| o.id == id) { o.dirty = true; } })
+}
 pub fn detach(id: u32) {
     without_interrupts(|| {
         let mut all = OBJECTS.lock();
@@ -82,7 +88,11 @@ pub fn detach(id: u32) {
         if all[i].refs == 0 && all[i].unlinked {
             let o = all.swap_remove(i);
             // The last mapping of a file that was mapped writable: the kernel task writes it back.
-            if o.file.is_some() && o.writer.is_some() && !o.cut { PENDING.lock().push(o); } else { free(o); }
+            if o.file.is_some() && o.writer.is_some() && !o.cut && o.dirty { PENDING.lock().push(o); }
+            else {
+                if o.file.is_some() && o.writer.is_some() && !o.cut { crate::serial::write_line(&alloc::format!("pcache: {} unchanged, not written back", o.file.as_deref().unwrap_or(""))); }
+                free(o);
+            }
         }
     })
 }
@@ -127,7 +137,7 @@ pub fn attach_file(writer: Option<u32>, path: &str, data: &[u8], pages: u64) -> 
                         frames.push(f);
                     }
                     let id = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    all.push(Obj { id, uid: 0, name: [0; 24], len: 0, frames, refs: 0, unlinked: true, file: Some(String::from(path)), flen: data.len() as u64, writer: None, cut: false });
+                    all.push(Obj { id, uid: 0, name: [0; 24], len: 0, frames, refs: 0, unlinked: true, file: Some(String::from(path)), flen: data.len() as u64, writer: None, cut: false, dirty: false });
                 }
                 all.len() - 1
             }
