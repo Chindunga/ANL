@@ -10,6 +10,7 @@
 use crate::proc;
 use crate::proc::sysabi;
 use crate::serial;
+use crate::smp;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
@@ -87,6 +88,9 @@ impl Remote {
         proc::set_prio(pid, sysabi::PRIO_HIGH);
         proc::mark_service(pid);
         proc::mark_interactive(pid);
+        // On CPU 0, as the desktop was in the kernel: the kernel waits for every command anyway and lends it CPU 0
+        // meanwhile, and the application processors stay free for programs (a video decoder above all).
+        if smp::online() > 1 { proc::set_pin(pid, 0); }
         proc::release(pid);
         let mut r = Remote { pid, ctl: 0, seq: 0, served: 0, pic_cap: 0, back: Canvas::new(1, 1, Default::default()), cursor: ((w / 2) as i32, (h / 2) as i32), zoom: 1,
             locked: false, last_input: 0, ticked: 0, status: String::new(), trace: Vec::new(), media_requests: Vec::new() };
@@ -99,7 +103,9 @@ impl Remote {
                 else { serial::write_line(&format!("[warn] {}", l)); }
             }
             if !proc::alive(pid) || now_ms() - t0 > START_WAIT_MS { r.kill(); return Err(String::from("desktopd did not start")); }
+            proc::lend(pid);
             proc::doze();
+            proc::unlend();
         }
         if read_ctl(pid, r.ctl).is_none_or(|c| c.state != ipc::STATE_READY) { r.kill(); return Err(String::from("desktopd did not answer")); }
         let o = r.cmd(Cmd::Init { w: w as u32, h: h as u32, boot_log, clock }, p).ok_or_else(|| String::from("desktopd did not make the desktop"))?;

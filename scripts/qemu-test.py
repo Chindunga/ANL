@@ -957,7 +957,9 @@ def boot9():
         if m:
             presented, dropped, skew = map(int, m.groups()[:3])
             if presented < 12 or presented + dropped != 18:
-                failures.append(f"player: {name} presented {presented}, dropped {dropped}, expected 18 pictures")
+                # mediad's own notes (slow steps, a stalled sound position) say why pictures were late.
+                notes = re.findall(r"mediad: [^\n]*", log()[n:])[:6]
+                failures.append(f"player: {name} presented {presented}, dropped {dropped}, expected 18 pictures" + (f" ({'; '.join(notes)})" if notes else " (no mediad notes)"))
             if aac and (int(m.group(4)) or skew > 50):
                 failures.append(f"player: {name} had {m.group(4)} underruns or excessive skew ({skew} ms)")
         if name in ("main10.mp4", "hevc-aac.mp4") and m:
@@ -1657,7 +1659,8 @@ def process_smoke():
         # The crash report of spawner's faulting child: program offset, the address it touched, the stack, the file.
         for pat in [r"crash\| program   crash \(pid \d+, user alice", r"crash\| at        rip 0x[0-9a-f]+ = program offset 0x[0-9a-f]+",
                     r"crash\| touching  0x100000", r"crash\|[^\n]* r12 0x123456789abcdef0 r13 0x000000000badcafe", r"crash\| stack \(from rsp\)\n(crash\|   0x[0-9a-f]+: 0x[0-9a-f]{16}[^\n]*\n)+",
-                    r"crash\| likely return addresses", r"crash: crash \(pid \d+\) stopped by a fault; report in /var/log/crash/\d{4}-crash-\d+\.txt"]:
+                    r"crash\| likely return addresses", r"crash: crash \(pid \d+\) stopped by a fault; report in /var/log/crash/\d{4}-crash-\d+\.txt",
+                    r"crash\| core      /var/log/crash/\d{4}-crash-\d+\.core \(\d+ KiB, ELF"]:
             if not re.search(pat, log()[n:]): failures.append(f"crash report: {pat}")
         # ABI 1.5: signals, process groups and sessions.
         # ABI 1.6 channels: large messages, limits, capability transfer to a child, a wait across sources, closing.
@@ -3569,6 +3572,7 @@ wait_for(r"crash\| at        rip 0x[0-9a-f]+ = program offset 0x[0-9a-f]+", n, 3
 wait_for(r"crash\| touching  0x100000", n, 30)
 wait_for(r"crash\| likely return addresses", n, 30)
 wait_for(r"crash: crash \(pid \d+\) stopped by a fault; report in /var/log/crash/\d{4}-crash-\d+\.txt", n, 30)
+wait_for(r"crash\| core      /var/log/crash/\d{4}-crash-\d+\.core \(\d+ KiB, ELF", n, 30)
 q.run("up", r"out: up")  # kernel still alive
 n = q.mark(); q.run("run spin", r"started spin as pid"); m = re.search(r"started spin as pid (\d+)", log()[n:])
 spin = m.group(1) if m else "0"

@@ -1139,8 +1139,8 @@ fn begin_shutdown(kind: u8) -> bool {
 }
 
 const CRASH_DIR: &str = "/var/log/crash";
-/// Crash reports kept; the oldest goes first.
-const CRASH_KEEP: usize = 16;
+/// Crash files kept (reports and core files); the oldest go first.
+const CRASH_KEEP: usize = 24;
 
 /// Writes the crash reports of processes stopped by a fault to /var/log/crash/NNNN-program-pid.txt (numbered in
 /// order, the newest 16 kept) and notes each in the kernel log.
@@ -1155,16 +1155,26 @@ fn write_crash_reports(s: &mut Sess) {
     names.sort();
     let mut next = names.last().and_then(|n| n.get(..4)).and_then(|n| n.parse::<u32>().ok()).map_or(1, |n| n + 1);
     let at = rtc::read().with_offset(TZ_OFFSET_MIN).iso();
-    for (name, pid, text) in reports {
+    for proc::Crash { name, pid, report: text, core } in reports {
         let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-        let file = format!("{:04}-{}-{}.txt", next % 10000, safe, pid);
+        let stem = format!("{:04}-{}-{}", next % 10000, safe, pid);
+        let file = format!("{}.txt", stem);
         next += 1;
         let path = format!("{}/{}", CRASH_DIR, file);
-        let body = format!("{}\nwritten   {}\n", text, at);
+        // The core file goes beside the report, for `gdb <program> <core>`; a report is still written without it.
+        let core_note = if core.is_empty() { String::new() } else {
+            let cfile = format!("{}.core", stem);
+            match fs.provision_file(&format!("{}/{}", CRASH_DIR, cfile), 0, aurafs::Sphere::System, aurafs::NodeKind::File, &core) {
+                Ok(()) => { names.push(cfile.clone()); format!("core      {}/{} ({} KiB, ELF: gdb <program> <core>)\n", CRASH_DIR, cfile, core.len() / 1024) }
+                Err(e) => format!("core      not written ({:?})\n", e),
+            }
+        };
+        let body = format!("{}{}written   {}\n", text, core_note, at);
         match fs.provision_file(&path, 0, aurafs::Sphere::System, aurafs::NodeKind::File, body.as_bytes()) {
             Ok(()) => { klog!("[warn] crash: {} (pid {}) stopped by a fault; report in {}", name, pid, path); names.push(file); }
             Err(e) => klog!("[warn] crash: {} (pid {}) stopped by a fault; the report could not be written ({:?})", name, pid, e),
         }
+        if TEST_SERIAL && !core_note.is_empty() { serial::write_line(&format!("crash| {}", core_note.trim_end())); }
         if TEST_SERIAL { for l in text.lines() { serial::write_line(&format!("crash| {}", l)); } }
     }
     names.sort();

@@ -1118,7 +1118,7 @@ most an hour), or 10 seconds when the server sends none. 32 names at most (the o
 
 When the kernel stops a program for a fault (page fault, protection fault, invalid instruction, divide error or a
 failed control-flow check) it writes a report to `/var/log/crash/NNNN-program-pid.txt` (system files; the
-numbers run in order and the newest 16 reports are kept) and logs
+numbers run in order and the newest 24 files, reports and core files, are kept) and logs
 `[warn] crash: NAME (pid N) stopped by a fault; report in PATH`. A report holds:
 
 - the program, pid and account, the kind of fault and the address it touched (and whether it was a guard page);
@@ -1131,8 +1131,20 @@ numbers run in order and the newest 16 reports are kept) and logs
   Programs are built without frame pointers, so this is a scan, not an exact unwind: an old return address
   left in a stack slot also shows up.
 
-General registers are not in the report (the fault path keeps only what the CPU pushes), and there are no core
-dumps or debugger. With `TEST_SERIAL` the report is also written to the serial port as `crash| ` lines.
+Beside the report goes a **core file**, `NNNN-program-pid.core`, and the report names it. It is an ELF `ET_CORE`
+file in the Linux x86-64 layout, written by the `coredump` crate (host tests check it with `readelf`):
+
+- an `NT_PRSTATUS` note with the registers in `user_regs_struct` order and the signal Linux would have sent
+  (SIGSEGV, SIGILL for invalid opcodes and failed control-flow checks, SIGFPE for divide errors);
+- an `NT_PRPSINFO` note with the name, pid and parent;
+- one `PT_LOAD` segment per run of present user pages with the same permissions.
+
+It holds at most 1024 pages (4 MiB): the program's code and the stack from 64 KiB below the stack pointer to 1 MiB
+above it come first, then other pages in address order. Swapped-out pages are left out, and so is device memory
+(uncached or outside RAM), because reading it could disturb the device. `gdb <unstripped program> <core>` gives
+the backtrace. Because addresses are randomised, tell gdb the load bias from the report
+(`add-symbol-file` with `-o <bias>`). There is no debugger (ptrace-like) interface yet. With `TEST_SERIAL` the
+report is also written to the serial port as `crash| ` lines.
 
 ## System-call reference and conformance
 

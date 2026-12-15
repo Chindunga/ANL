@@ -128,6 +128,7 @@ dependencies = [
  "aurora-tpm2",
  "aurora-vfs",
  "aush",
+ "coredump",
  "libm",
  "linked_list_allocator",
  "lz4_flex",
@@ -295,6 +296,10 @@ checksum = "77745e017f5edba1a9c1d854f6f3a52dac8a12dd5af5d2f54aecf61e43d80d30"
 dependencies = [
  "libm",
 ]
+
+[[package]]
+name = "coredump"
+version = "0.1.0"
 
 [[package]]
 name = "cpufeatures"

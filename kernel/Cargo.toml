@@ -34,4 +34,5 @@ aurora-crypto = { path = "../crypto" }
 aurora-tpm2 = { path = "../tpm2" }
 apppkg = { path = "../apppkg" }
 aurora-drvpack = { path = "../drvpack" }
+coredump = { path = "../coredump" }
 lz4_flex = { version = "0.11.6", default-features = false, features = ["safe-encode", "safe-decode", "checked-decode"] }

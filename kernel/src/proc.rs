@@ -2720,14 +2720,54 @@ fn image_span(elf: &[u8], pie_bias: u64) -> (u64, u64, u64) {
 }
 
 /// Crash reports of processes stopped by a fault, waiting for the kernel task to write them: (name, pid, text).
-static CRASHES: spin::Mutex<Vec<(String, u32, String)>> = spin::Mutex::new(Vec::new());
+static CRASHES: spin::Mutex<Vec<Crash>> = spin::Mutex::new(Vec::new());
+/// A crash waiting to be written: the program's name, pid, the report and its core file (ELF, for gdb).
+pub struct Crash { pub name: String, pub pid: u32, pub report: String, pub core: Vec<u8> }
+/// Pages a core file holds at most (4 MiB): the program's code and the stack around the fault first.
+const CORE_PAGES: usize = 1024;
+/// Pages looked at when choosing them.
+const CORE_SCAN: usize = 16384;
 /// Stack words a crash report shows.
 const CRASH_STACK_WORDS: u64 = 32;
 /// Stack words searched for return addresses into the program.
 const CRASH_SCAN_WORDS: u64 = 2048;
 
 /// Reports waiting to be written (taken once).
-pub fn take_crashes() -> Vec<(String, u32, String)> { without_interrupts(|| core::mem::take(&mut *CRASHES.lock())) }
+pub fn take_crashes() -> Vec<Crash> { without_interrupts(|| core::mem::take(&mut *CRASHES.lock())) }
+
+/// An ELF core file of a task stopped by a fault, in the Linux x86-64 layout: `gdb <program> <core>` shows the
+/// registers, the backtrace and memory. Holds the program's code, the stack near the fault and then other pages
+/// in address order, `CORE_PAGES` at most; device memory and swapped-out pages are left out.
+fn core_file(t: &Task) -> Vec<u8> {
+    use coredump::{Regs, PF_R, PF_W, PF_X};
+    let (kind, _, rip) = t.fault;
+    let (rsp, flags) = t.fault_ctx;
+    let (_, lo, hi) = t.image;
+    let g = &t.fault_regs; // rax rbx rcx rdx rsi rdi rbp r8..r15
+    let sel = gdt::selectors();
+    let regs = Regs {
+        rax: g[0], rbx: g[1], rcx: g[2], rdx: g[3], rsi: g[4], rdi: g[5], rbp: g[6], r8: g[7], r9: g[8], r10: g[9], r11: g[10],
+        r12: g[11], r13: g[12], r14: g[13], r15: g[14], orig_rax: u64::MAX, rip, rsp, rflags: flags,
+        cs: sel.ucode.0 as u64, ss: sel.udata.0 as u64, ds: sel.udata.0 as u64, es: sel.udata.0 as u64, fs_base: t.tls, ..Regs::default()
+    };
+    let signal = match kind { 6 | FAULT_CFI => coredump::SIGILL, FAULT_DIVIDE => coredump::SIGFPE, _ => coredump::SIGSEGV };
+    let name = text(&t.name);
+    let ppid = if t.parent == u32::MAX { 0 } else { t.parent };
+    let proc_ = coredump::Process { pid: t.pid, ppid, uid: t.uid, signal, name: &name };
+    let Some(sp) = t.sp() else { return coredump::write(&proc_, &regs, &[]) };
+    let all = sp.user_pages(CORE_SCAN);
+    let near = |va: u64| (lo & !0xFFF..hi).contains(&va) || (rsp.saturating_sub(64 << 10)..rsp.saturating_add(1 << 20)).contains(&va);
+    let mut keep: Vec<bool> = all.iter().map(|p| near(p.0)).collect();
+    let mut n = keep.iter().filter(|&&k| k).count();
+    for k in keep.iter_mut() { if n >= CORE_PAGES { break; } if !*k { *k = true; n += 1; } }
+    if n > CORE_PAGES { let mut extra = n - CORE_PAGES; for k in keep.iter_mut().rev() { if extra == 0 { break; } if *k { *k = false; extra -= 1; } } }
+    let pages = all.iter().zip(&keep).filter(|(_, &k)| k).map(|(&(va, phys, w, x), _)| {
+        let mut page = [0u8; 4096];
+        unsafe { core::ptr::copy_nonoverlapping(phys as *const u8, page.as_mut_ptr(), 4096) };
+        (va, PF_R | if w { PF_W } else { 0 } | if x { PF_X } else { 0 }, page)
+    });
+    coredump::write(&proc_, &regs, &coredump::segments(pages))
+}
 
 /// A crash report for a task stopped by a fault: what happened, where in the program (as an offset into the
 /// ELF file's addresses, so `addr2line` on the unstripped build finds the line), the registers the fault left,
@@ -3126,6 +3166,11 @@ pub fn set_prio(pid: u32, prio: u64) {
     without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, pid) { t.prio = prio.min(sysabi::PRIO_HIGH) as u8; } })
 }
 
+/// Keeps a process on one CPU. A process kept on CPU 0 runs only while the kernel lends it that CPU ([`lend`]).
+pub fn set_pin(pid: u32, cpu: usize) {
+    without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, pid) { t.pin = cpu as u8; } })
+}
+
 /// Raises the pages a process the kernel started may map (before it runs).
 pub fn set_map_limit(pid: u32, pages: u64) {
     without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, pid) { if let Some(sp) = t.sp_mut() { sp.map_limit = pages; } } })
@@ -3207,7 +3252,9 @@ pub fn collect() -> Vec<(u32, u32, String)> {
         } else if t.fault.0 != 0 {
             let what = match t.fault.0 { 14 => "page fault", 13 => "general protection fault", 6 => "invalid opcode", FAULT_DIVIDE => "divide error", FAULT_CFI => "control-flow integrity violation (an indirect call to a function of the wrong type)", _ => "fault" };
             let report = crash_report(&t, what);
-            without_interrupts(|| { let mut c = CRASHES.lock(); if c.len() < 8 { c.push((name.clone(), t.pid, report)); } });
+            let queued = without_interrupts(|| CRASHES.lock().len());
+            let core = if queued < 8 { core_file(&t) } else { Vec::new() };
+            without_interrupts(|| { let mut c = CRASHES.lock(); if c.len() < 8 { c.push(Crash { name: name.clone(), pid: t.pid, report, core }); } });
             format!("\u{3}{} (pid {}) was stopped: {} at {:#x} touching {:#x}{}; nothing else was affected", name, t.pid, what, t.fault.2, t.fault.1, if t.guard { " (a guard page: stack or mapping overflow)" } else { "" })
         } else if t.code == -9 {
             format!("\u{2}{} (pid {}) ended by request after {} ms", name, t.pid, ms)

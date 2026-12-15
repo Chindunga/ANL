@@ -375,6 +375,44 @@ impl Space {
         }
         None
     }
+    /// Every present user page, in address order: (address, kernel address, writable, executable). For a core
+    /// file; pages swapped out are left out, and so is device memory (uncached, or outside RAM), which reading
+    /// could disturb. Stops after `max` pages.
+    pub fn user_pages(&self, max: usize) -> Vec<(u64, u64, bool, bool)> {
+        let mut out = Vec::new();
+        let nx = NX();
+        let ram = RAM.lock().clone();
+        let plain = |e: u64, phys: u64| e & (PCD | PWT) == 0 && ram.iter().any(|&(s, end)| (s..end).contains(&phys));
+        let top = table(self.root);
+        let l4 = ((USER_BASE >> 39) & 511) as usize;
+        let e4 = top[l4];
+        if e4 & P == 0 || e4 & US == 0 { return out; }
+        let t3 = table(e4);
+        for (i3, &e3) in t3.iter().enumerate() {
+            if e3 & P == 0 || e3 & US == 0 { continue; }
+            let t2 = table(e3);
+            for (i2, &e2) in t2.iter().enumerate() {
+                if e2 & P == 0 || e2 & US == 0 { continue; }
+                let base = USER_BASE | (i3 as u64) << 30 | (i2 as u64) << 21;
+                if e2 & PS != 0 {
+                    let phys = e2 & ADDR & !0x1F_FFFF;
+                    if !plain(e2, phys) { continue; }
+                    for k in 0..512u64 {
+                        if out.len() >= max { return out; }
+                        out.push((base + k * 4096, phys + k * 4096, e2 & RW != 0, nx == 0 || e2 & nx == 0));
+                    }
+                    continue;
+                }
+                let t1 = table(e2);
+                for (i1, &e1) in t1.iter().enumerate() {
+                    if e1 & P == 0 || e1 & US == 0 || !plain(e1, e1 & ADDR) { continue; }
+                    if out.len() >= max { return out; }
+                    out.push((base | (i1 as u64) << 12, e1 & ADDR, e1 & RW != 0, nx == 0 || e1 & nx == 0));
+                }
+            }
+        }
+        out
+    }
     /// Kernel address of a mapped user byte, if mapped and user-accessible.
     pub fn translate(&self, va: u64) -> Option<u64> {
         if !(USER_BASE..USER_END).contains(&va) { return None; }
