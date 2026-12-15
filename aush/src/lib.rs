@@ -59,6 +59,12 @@ pub trait Host {
     /// Starts recording `secs` seconds from the microphone into `path` (already created, empty, by the caller's
     /// rights); the host writes the WAV file as `caller` when the time is up.
     fn record(&mut self, _caller: &Cred, _path: &str, _secs: u32) -> Result<String, String> { Err(String::from("no microphone on this host")) }
+    /// `display`: the screen, the boot-time setting and the modes the firmware offers.
+    fn display_status(&mut self) -> Vec<String> { alloc::vec![String::from("no display information on this host")] }
+    /// The modes the firmware offers (width, height).
+    fn display_modes(&self) -> Vec<(u16, u16)> { Vec::new() }
+    /// Where the boot volume is mounted (`/media/...`), if it is.
+    fn boot_volume(&self) -> Option<String> { None }
     /// `serial ...` for the second serial port; the caller's rights were checked.
     fn serial(&mut self, _args: &[&str]) -> Vec<String> { alloc::vec![String::from("no second serial port on this host")] }
     fn power_off(&mut self) {}
@@ -135,6 +141,17 @@ pub struct Session<D: BlockDevice, H: Host> {
 pub const POWER_FILE: &str = "/etc/aura/power";
 /// Power daemon settings (`pmset`): `key=value` lines.
 pub const PMSET_FILE: &str = "/etc/aura/pmset";
+/// The display setting, on the boot volume (the kernel reads it before it chooses the screen mode).
+pub const DISPLAY_CONF: &str = "/aurora/display.conf";
+
+/// `mode 1920x1080` (the first line that starts with `mode`) to (1920, 1080); `mode auto` and anything else is
+/// None. Needs no heap: the kernel calls it before its heap exists.
+pub fn parse_display_mode(text: &str) -> Option<(u16, u16)> {
+    let line = text.lines().map(str::trim).find(|l| l.starts_with("mode"))?;
+    let (w, h) = line.strip_prefix("mode")?.trim().split_once('x')?;
+    let (w, h) = (w.trim().parse::<u16>().ok()?, h.trim().parse::<u16>().ok()?);
+    ((320..=7680).contains(&w) && (200..=4320).contains(&h)).then_some((w, h))
+}
 
 /// "HH:MM" -> minutes after midnight.
 /// An error line for the byte-stream file service: the errno number, then why.
@@ -1483,6 +1500,29 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     Err(e) => { let _ = self.fs.remove(&c, &p); out.push(err(name, &e)); }
                 }
             }
+            DISPLAY => match a {
+                [] | ["status"] => out.extend(self.host.display_status()),
+                ["mode", _] if !c.admin => out.push(err(name, "only the admin can change the screen mode")),
+                ["mode", m] => {
+                    let Some(vol) = self.host.boot_volume() else { out.push(err(name, "the boot volume is not mounted, so the setting cannot be stored")); return };
+                    let path = format!("{}{}", vol, DISPLAY_CONF);
+                    let mount = vol.trim_start_matches("/media/").to_string();
+                    if *m == "auto" {
+                        let _ = self.fs.write_boot_setting(&mount, DISPLAY_CONF, None);
+                        self.audit(None, "screen mode setting removed");
+                        out.push(format!("{}the firmware chooses the screen mode from the next start", style::OK));
+                        return;
+                    }
+                    let Some((w, h)) = parse_display_mode(&format!("mode {}", m)) else { out.push(err(name, "usage: display mode <width>x<height> | auto")); return };
+                    if !self.host.display_modes().contains(&(w, h)) { out.push(err(name, &format!("{}x{} is not offered by the firmware (see `display`)", w, h))); return; }
+                    let body = format!("# AuroraOS screen mode, read at start\nmode {}x{}\n", w, h);
+                    match self.fs.write_boot_setting(&mount, DISPLAY_CONF, Some(body.as_bytes())) {
+                        Ok(()) => { self.audit(None, &format!("screen mode set to {}x{}", w, h)); out.push(format!("{}{}x{} from the next start (stored in {})", style::OK, w, h, path)); }
+                        Err(e) => out.push(err(name, e.as_str())),
+                    }
+                }
+                _ => out.push(err(name, "usage: display [status | mode <width>x<height> | mode auto]")),
+            },
             SERIAL if !matches!(a.first().copied(), None | Some("status")) && !c.admin => out.push(err(name, "only the admin can use the serial port")),
             SERIAL => out.extend(self.host.serial(a)),
             DEVICES | DRIVERS | DRIVES | USB | NET | CPU => out.extend(self.host.hardware(id, a)),

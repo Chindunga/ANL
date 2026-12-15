@@ -232,13 +232,21 @@ impl Hw {
                     else if link.width == 0 { String::from("no negotiated width") }
                     else if let Some(rate) = link.rate() { format!("x{} at {} GT/s", link.width, rate) }
                     else { format!("x{} at unknown speed (code {})", link.width, link.speed) };
-                v.push(format!("  {} {}  {}", d.slot(), link.port, state));
+                // Presence: the port's own flag, or a device enumerated on its secondary bus (with ACPI hot plug,
+                // QEMU's root ports do not set the flag).
+                let sec = ((d.read(0x18) >> 8) & 0xFF) as u8;
+                let behind = sec != 0 && self.pci.iter().any(|x| x.bus == sec);
+                let slot = pci_caps::slot(|at| d.read(at)).map(|s| format!("  slot {}{}{}", s.number,
+                    if s.hotplug { if s.surprise { ", hot-plug (surprise removal)" } else { ", hot-plug" } } else { "" },
+                    if s.present || behind { ", card present" } else { ", empty" })).unwrap_or_default();
+                v.push(format!("  {} {}  {}{}", d.slot(), link.port, state, slot));
             }
             if let Some(label) = external_host(d) {
                 v.push(format!("  {} {} (detected only; no tunnel management)", d.slot(), label));
             }
         }
         if v.len() == 1 { v.push(String::from("  no reported PCIe links or USB4 hosts")); }
+        else { v.push(String::from("  (cabled and external PCIe such as OCuLink, and Thunderbolt or USB4 PCIe tunnels, arrive through hot-plug slots)")); }
         v
     }
 

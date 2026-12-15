@@ -8,6 +8,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use crate::usbcore::{self, bytes, class_name, delay_ms, descriptors, mbim, Dma, Role, Stick};
+use crate::uvc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Speed { Low, Full, High }
@@ -190,7 +191,8 @@ impl<H: Hc> Bus<H> {
         };
         self.devices[di].role = role;
         let label = class_name(cls, sub, proto);
-        self.devices[di].iface = if modem { format!("{} / CDC MBIM modem (detected only)", label) } else { label.into() };
+        self.devices[di].iface = if modem { format!("{} / CDC MBIM modem (detected only)", label) }
+            else if let Some(cam) = uvc::summary(&c) { cam } else { label.into() };
         match role {
             Role::Keyboard | Role::Mouse => {
                 let ifn = self.devices[di].ifnum as u16;

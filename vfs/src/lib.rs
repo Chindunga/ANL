@@ -43,6 +43,9 @@ pub use aurafs::{normalize, AuraFs, BlockDevice, Cred, FsError, Listing, NodeKin
 
 /// Where foreign volumes appear.
 pub const MEDIA: &str = "/media";
+/// The only files the system writes on a boot partition (mounted read-only): the screen-mode setting the kernel
+/// reads before it chooses the mode.
+pub const BOOT_SETTINGS: &[&str] = &["/aurora/display.conf"];
 /// Saved access rules, one line per volume: `<key> everyone|admin|user:<uid>`.
 pub const VOLUMES_FILE: &str = "/etc/aura/volumes";
 
@@ -439,6 +442,20 @@ impl<D: BlockDevice> Vfs<D> {
         if let Some(a) = self.saved_access(&m.key()) { m.access = a; }
         self.mounts.push(m);
         name
+    }
+
+    /// Writes (or with None removes) one of `BOOT_SETTINGS` on a mounted boot partition, which is otherwise
+    /// read-only to everyone. The caller has checked that the person asking is the admin.
+    pub fn write_boot_setting(&mut self, mount: &str, path: &str, data: Option<&[u8]>) -> Result<()> {
+        if !BOOT_SETTINGS.contains(&path) { return Err(FsError::Denied); }
+        let i = self.find_mount(mount).ok_or(FsError::NotFound)?;
+        let v = &mut self.mounts[i].vol;
+        if v.read_only() { return Err(FsError::ReadOnly); }
+        match data {
+            Some(d) => v.write(path, d, false)?,
+            None => match v.remove(path) { Ok(()) | Err(FsError::NotFound) => {}, Err(e) => return Err(e) },
+        }
+        v.sync()
     }
 
     /// Syncs and detaches a volume.

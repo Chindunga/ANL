@@ -1050,13 +1050,15 @@ def check_lit(name, least=0.2):
 
 def boot10():
     if os.path.exists(ROOT10): os.remove(ROOT10)
-    q = Qemu("boot10", BOOT="media", VGA="virtio", DISK=ROOT10)
+    # Two outputs: the driver mirrors the desktop on the second one.
+    q = Qemu("boot10", BOOT="media", VGA="virtio", VGA_OUTPUTS="2", DISK=ROOT10)
     wait_for(r"UEFI GOP 1280x800 Blt only \(no framebuffer\)")
     wait_for(r"drivers: staged radeon-rv100-1\.adp from /media/aurora-boot/aurora/drivers")
     wait_for(r"drivers: staged virtio-gpu-1\.adp from /media/aurora-boot/aurora/drivers")
     wait_for(r"drivers: selected virtio-gpu-1\.adp \(exact PCI ID, version 1\)")
     m = wait_for(r"drivers: started virtio-gpu for (\S+) Virtio GPU[^\n]* as pid (\d+) \(ring 3")
     wait_for(r"virtio-gpu: scanout 0 shows resource 1 \(1280x800 B8G8R8X8\) backed by the kernel screen buffer")
+    wait_for(r"\[ ok \] virtio-gpu: 2 scanouts; the desktop is mirrored on scanout 1 \(\d+x\d+")
     wait_for("First frame presented")
     pid = m.group(2) if m else "0"
     q.home(); time.sleep(1.0); q.shot("36-virtio-signin"); check_lit("36-virtio-signin")
@@ -1155,7 +1157,8 @@ def boot_pcie_links():
         q.home()
         signin(q, "1111")
         n = q.mark(); q.click(300, 300); wait_for(r"wm: focus Terminal", n, 20)
-        q.run("devices links", r"00:1c\.0 root port\s+x\d+ at (2\.5|5|8|16|32|64|128) GT/s")
+        q.run("devices links", r"00:1c\.0 root port\s+x\d+ at (2\.5|5|8|16|32|64|128) GT/s  slot 1, hot-plug[^\n]*, card present")
+        wait_for(r"out: [^\n]*OCuLink", timeout=10) or failures.append("devices links: no note on cabled PCIe")
         q.run("devices what", r"usage: devices \[links\]")
         q.run("usb4 status", r"OS-created PCIe tunnels: blocked")
         authorize = "usb4 authorize 00:1c.0 11223344-5566-7788-99aa-bbccddeeff00"
@@ -2971,12 +2974,52 @@ def nic_vendor_smoke(nic="rtl8139", drv=None, legacy=False):
         q.quit()
 
 
+def display_smoke():
+    """Screen sizes: a mode set on the boot volume is applied at start, the desktop works at that size, and
+    `display mode` stores another one for the next start."""
+    conf = "target/esp-test-serial/aurora/display.conf"
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m: raise RuntimeError(f"display workflow did not reach {pat!r}")
+        return m
+    try:
+        for (w, h), nxt in (((1920, 1080), "1024x768"), ((1024, 768), None)):
+            with open(conf, "w") as f: f.write(f"mode {w}x{h}\n")
+            disk = "target/display-root.img"
+            with open(disk, "wb") as image: image.truncate(32 * 1024 * 1024)
+            q = Qemu(f"display-{w}", DISK=disk)
+            try:
+                require(rf"\[ ok \] UEFI GOP {w}x{h} ", 0, 240)
+                require(r"frame: [^\n]*locked=true", 0, 240)
+                q.home(); signin(q)
+                n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+                q.run("display", rf"out: \s*{w}x{h}, ")
+                q.run("display", rf"out: [^\n]*set on the boot volume: {w}x{h} \(applied\)")
+                q.run("display", r"out: [^\n]*modes offered: [^\n]*1024x768")
+                q.shot(f"display-{w}x{h}")
+                if nxt:
+                    q.run("display mode " + nxt, r"out: [^\n]*only the admin")
+                    q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
+                    q.run("display mode 1234x567", r"out: [^\n]*not offered by the firmware")
+                    q.run("display mode " + nxt, rf"out: [^\n]*{nxt} from the next start")
+                if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append(f"display {w}x{h}: [fail] in the serial log")
+            finally:
+                import shutil; shutil.copy(SER, f"target/serial-display-{w}.log")
+                q.quit()
+    finally:
+        if os.path.exists(conf): os.remove(conf)
+
+
 ADMIN_PIN, WRONG_ADMIN_PIN = "0000", "9999"
 
 if os.environ.get("ONLY") == "nic-vendors":
     nic_vendor_smoke("rtl8139", legacy=True)
     nic_vendor_smoke("virtio-net-pci", r"virtio-net-10(?:00|41)")
     print("NIC VENDORS SMOKE " + ("FAILED: " + str(failures) if failures else "PASSED"))
+    sys.exit(1 if failures else 0)
+if os.environ.get("ONLY") == "display":
+    display_smoke()
+    print("DISPLAY SMOKE " + ("FAILED: " + str(failures) if failures else "PASSED"))
     sys.exit(1 if failures else 0)
 if os.environ.get("ONLY") == "firewall":
     firewall_smoke()

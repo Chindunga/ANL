@@ -18,6 +18,8 @@ use aurora_userland::drv::{self};
 use aurora_userland::*;
 #[path = "../usbcore.rs"]
 mod usbcore;
+#[path = "../uvc.rs"]
+mod uvc;
 #[path = "../usbbus.rs"]
 mod usbbus;
 use usbbus::{Bus, Dev, Hc, Speed};

@@ -111,6 +111,7 @@ pub const USB4: u8 = 0x7a;
 pub const PRINT: u8 = 0x7c;
 pub const SERIAL: u8 = 0x7d;
 pub const RECORD: u8 = 0x7e;
+pub const DISPLAY: u8 = 0x7f;
 pub const PACK: u8 = 0x80;
 pub const UNPACK: u8 = 0x81;
 pub const SUM: u8 = 0x82;
@@ -139,6 +140,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: CPU,     name: "cpu",     args: "",                about: "processor model, features and cores",     alias: "lscpu" },
     CallDef { id: DEVICES, name: "devices", args: "[links]",         about: "PCI devices, drivers and link inventory",  alias: "lspci" },
     CallDef { id: DISK,    name: "disk",    args: "[scrub|trim]",    about: "volume usage and AuraFS details; scrub overwrites free space, trim discards it (admin)", alias: "df" },
+    CallDef { id: DISPLAY, name: "display", args: "[mode <width>x<height> | mode auto]", about: "screen size, the modes the firmware offers; set the mode for the next start (admin)", alias: "xrandr" },
     CallDef { id: DRIVERS, name: "drivers", args: "",                about: "user-mode drivers, their devices and media", alias: "lsmod" },
     CallDef { id: DRIVES,  name: "drives",  args: "[health]",        about: "every disk: SATA, NVMe, IDE, USB; health shows SMART", alias: "lsblk" },
     CallDef { id: DROP,    name: "drop",    args: "<path>",          about: "delete a file or an empty folder",        alias: "rm" },
@@ -219,7 +221,7 @@ pub const ALIASES: &[(&str, u8)] = &[
     ("help", CALLS_), ("ip", NET), ("kill", END), ("login", UNLOCK), ("loginctl", SESSIONS), ("lp", PRINT), ("ls", LOOK), ("lsblk", DRIVES), ("lscpu", CPU), ("lsmod", DRIVERS), ("lspci", DEVICES),
     ("lsusb", USB), ("mkdir", NEST), ("mount", VOLUMES), ("mv", MOVE), ("passwd", REPIN), ("poweroff", POWER), ("ps", TASKS), ("pwd", HERE), ("reboot", RESTART),
     ("rm", DROP), ("setfacl", ALLOW), ("sha256sum", SUM), ("stat", INFO), ("su", BECOME), ("tm", BACKUP), ("touch", NEW), ("umount", EJECT), ("uname", SYS), ("updatedb", INDEX), ("uptime", UP),
-    ("urandom", RANDOM), ("useradd", ENROL), ("users", PEOPLE), ("whoami", ME), ("wmctrl", WINS), ("xattr", TAG), ("xdg-open", OPEN), ("xkill", SHUT), ("xlock", AWAY),
+    ("urandom", RANDOM), ("useradd", ENROL), ("users", PEOPLE), ("whoami", ME), ("wmctrl", WINS), ("xattr", TAG), ("xdg-open", OPEN), ("xkill", SHUT), ("xlock", AWAY), ("xrandr", DISPLAY),
 ];
 
 /// Calls that drive the graphical desktop (windows, appearance, lock). The

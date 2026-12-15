@@ -482,6 +482,22 @@ fn read_enrollment_verifier() -> Option<PendingEnrollment> {
 
 /// Read only from the volume that supplied this EFI executable. No storage
 /// controller is started by AuroraOS in this build, even if this read fails.
+/// What the firmware offered and what was chosen at boot, for the `display` call (no heap yet at that point).
+struct DisplayModes { modes: [(u16, u16); 48], n: usize, wanted: Option<(u16, u16)>, applied: bool, current: (u32, u32) }
+static DISPLAY_MODES: spin::Mutex<DisplayModes> = spin::Mutex::new(DisplayModes { modes: [(0, 0); 48], n: 0, wanted: None, applied: false, current: (0, 0) });
+
+/// `mode WxH` from `\aurora\display.conf` on the boot volume, read before the kernel heap exists.
+fn read_display_conf() -> Option<(u16, u16)> {
+    use uefi::proto::media::file::{File, FileAttribute, FileMode};
+    let mut fs = boot::get_image_file_system(boot::image_handle()).ok()?;
+    let mut file = fs.open_volume().ok()?
+        .open(uefi::cstr16!("\\aurora\\display.conf"), FileMode::Read, FileAttribute::empty()).ok()?
+        .into_regular_file()?;
+    let mut buf = [0u8; 128];
+    let n = file.read(&mut buf).ok()?;
+    aush::parse_display_mode(core::str::from_utf8(&buf[..n.min(buf.len())]).ok()?)
+}
+
 fn read_native_probe() -> Option<Vec<u8>> {
     use uefi::proto::media::file::{File, FileAttribute, FileMode};
     let mut fs = boot::get_image_file_system(boot::image_handle()).ok()?;
@@ -634,6 +650,23 @@ impl Host for Kernel {
         serial::write_line(&format!("[ ok ] audio: recording {} s from the {} for uid {} (capture stream, ring-3 hda driver)", secs, input, caller.uid));
         Ok(format!("recording {} s from the {} into {}; the file is written when it ends", secs, input, path))
     }
+    fn display_status(&mut self) -> Vec<String> {
+        let (modes, wanted, applied, (cur_w, cur_h)) = { let d = DISPLAY_MODES.lock(); (d.modes[..d.n].to_vec(), d.wanted, d.applied, d.current) };
+        let mut v = alloc::vec![format!("{}Display", aurora_gfx::provider::style::HEAD)];
+        v.push(format!("  {}x{}, {}", cur_w, cur_h, self.display));
+        v.push(match (wanted, applied) {
+            (Some((w, h)), true) => format!("  set on the boot volume: {}x{} (applied)", w, h),
+            (Some((w, h)), false) => format!("  set on the boot volume: {}x{}, which the firmware does not offer; kept its mode", w, h),
+            (None, _) => String::from("  mode chosen by the firmware (no setting on the boot volume)"),
+        });
+        let mut list = modes;
+        list.sort_unstable_by_key(|m| (m.0 as u32 * m.1 as u32, m.0));
+        let text: Vec<String> = list.iter().map(|(w, h)| format!("{}x{}", w, h)).collect();
+        v.push(format!("  modes offered: {}", if text.is_empty() { String::from("none listed") } else { text.join(" ") }));
+        v
+    }
+    fn display_modes(&self) -> Vec<(u16, u16)> { let d = DISPLAY_MODES.lock(); d.modes[..d.n].to_vec() }
+    fn boot_volume(&self) -> Option<String> { self.drivers.media.clone() }
     fn print(&mut self, data: &[u8]) -> Result<String, String> {
         if data.is_empty() { return Err(String::from("the file is empty")); }
         let job = uchr::printable(data);
@@ -2269,12 +2302,28 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             serial::write_line("[warn] RAM-only diagnostics require a linear GOP framebuffer; leaving firmware in control");
             return Status::UNSUPPORTED;
         }
-        if blt_only {
-            let want = gop.modes().find(|m| m.info().resolution() == (1280, 800));
-            if let Some(m) = want { let _ = gop.set_mode(&m); }
+        // The modes the firmware offers, and the one set on the boot volume (`display mode`), if it is offered.
+        let wanted = read_display_conf();
+        {
+            let mut d = DISPLAY_MODES.lock();
+            d.wanted = wanted;
+            for m in gop.modes() {
+                let (w, h) = m.info().resolution();
+                let px = !matches!(m.info().pixel_format(), PixelFormat::BltOnly) || blt_only;
+                let r = (w.min(u16::MAX as usize) as u16, h.min(u16::MAX as usize) as u16);
+                if px && d.n < d.modes.len() && !d.modes[..d.n].contains(&r) { let n = d.n; d.modes[n] = r; d.n += 1; }
+            }
+        }
+        let pick = wanted.map(|(w, h)| (w as usize, h as usize)).or(if blt_only { Some((1280, 800)) } else { None });
+        if let Some(res) = pick {
+            if gop.current_mode_info().resolution() != res {
+                let want = gop.modes().find(|m| m.info().resolution() == res && (blt_only || !matches!(m.info().pixel_format(), PixelFormat::BltOnly)));
+                if let Some(m) = want { if gop.set_mode(&m).is_ok() && wanted.is_some() { DISPLAY_MODES.lock().applied = true; } }
+            } else if wanted.is_some() { DISPLAY_MODES.lock().applied = true; }
         }
         let mi = gop.current_mode_info();
         let (w, h) = mi.resolution();
+        DISPLAY_MODES.lock().current = (w as u32, h as u32);
         if blt_only {
             ram_framebuffer(w, h)
         } else {

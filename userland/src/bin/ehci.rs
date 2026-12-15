@@ -22,6 +22,8 @@ use aurora_userland::drv::{self, rd32, wr32};
 use aurora_userland::*;
 #[path = "../usbcore.rs"]
 mod usbcore;
+#[path = "../uvc.rs"]
+mod uvc;
 #[path = "../usbbus.rs"]
 mod usbbus;
 use usbbus::{Bus, Dev, Hc, Speed};

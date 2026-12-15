@@ -139,6 +139,25 @@ RAM screen buffer and leaves showing it to the driver. With an ordinary VGA
 card or a real PC's firmware framebuffer, the kernel draws straight to the
 framebuffer and the virtio driver is not started.
 
+**Several displays (mirrored).** The driver reads `num_scanouts` from the device configuration and sets the
+same resource on every other scanout, so each display the host has shows the desktop; `RESOURCE_FLUSH`
+updates all of them at once. A scanout whose host display reports a size shows the top-left part of that
+size; one without (QEMU's extra outputs under `-display none`) shows the whole desktop. The boot log names
+them (`[ ok ] virtio-gpu: 2 scanouts; the desktop is mirrored on scanout 1 (...)`). The `boot10` QEMU test
+runs with `max_outputs=2`. Extended desktops (one area per display) are not done: the desktop has one
+screen buffer and one coordinate space.
+
+## Screen size
+
+The kernel lists the modes the firmware's graphics output offers and keeps the one it is in, unless the boot
+volume holds `\aurora\display.conf` with a line `mode <width>x<height>`; a mode the firmware offers is then
+set before the desktop starts (read with the firmware's file protocol, before the kernel has a heap). The
+desktop lays itself out for the size it gets. `display` shows the current size, the setting and the modes
+offered; `display mode 1920x1080` (admin; alias `xrandr`) stores the setting for the next start and
+`display mode auto` removes it. The boot partition stays read-only: the one file the system may write on it
+is this setting (`vfs::BOOT_SETTINGS`). The `display` QEMU suite starts at 1920x1080 and at 1024x768 from
+the setting and stores one with `display mode`.
+
 ## Radeon RV100
 
 The `radeon-rv100-1.adp` package targets QEMU's
@@ -405,6 +424,17 @@ memory lies above 4 GiB stops with a log line.
 
 Limits: polled; no split transactions (a full- or low-speed device behind a high-speed hub on EHCI is
 listed but not used); no hot plug on EHCI or UHCI.
+
+## USB cameras (detected only)
+
+The USB host drivers read every device's whole configuration descriptor; for one with a video interface
+(`userland/src/uvc.rs`, included by all three) they parse the UVC class descriptors: the video control
+header (UVC version) and, on the video streaming interface, each format (uncompressed YUY2, NV12 and other
+FourCCs, MJPEG, frame-based H.264) with its frame sizes and fastest default rate. `usb` then names the device
+as, for example, `UVC 1.10 camera: YUY2 640x480..1280x720 @30, MJPEG 1920x1080 @15; detected only, no video
+streaming yet`. Streaming needs isochronous (or bulk) video transfers and the UVC probe and commit
+negotiation, which no driver does yet; QEMU has no USB camera to test them against. The parser has host
+tests (well-formed webcam descriptors, broken and truncated ones).
 
 ## PS/2 keyboard and mouse (i8042, ring 3)
 

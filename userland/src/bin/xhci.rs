@@ -21,6 +21,8 @@ use aurora_userland::drv::{self, rd32, wr32};
 use aurora_userland::*;
 #[path = "../usbcore.rs"]
 mod usbcore;
+#[path = "../uvc.rs"]
+mod uvc;
 use usbcore::{class_name, descriptors, mbim, wait, Boxes, Dma, Role, Stick};
 entry!(main);
 heap!(512 * 1024);
@@ -393,7 +395,8 @@ impl Xhci {
         };
         self.devices[di].role = role;
         let label = class_name(cls, sub, proto);
-        self.devices[di].iface = if modem { format!("{} / CDC MBIM modem (detected only)", label) } else { label.into() };
+        self.devices[di].iface = if modem { format!("{} / CDC MBIM modem (detected only)", label) }
+            else if let Some(cam) = uvc::summary(&c) { cam } else { label.into() };
         match role {
             Role::Keyboard | Role::Mouse => {
                 self.control(di, 0x21, 0x0B, 0, ifnum as u16, 0, 0); // SET_PROTOCOL boot

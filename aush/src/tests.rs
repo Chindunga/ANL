@@ -964,3 +964,14 @@ fn byte_stream_files_snapshot_reads_store_writes_on_close_and_keep_labels() {
     f.reap(|p| p != 11 && p != 9);
     assert!(f.open.iter().all(|o| o.pid != 11) && !f.level.contains_key(&9));
 }
+
+#[test]
+fn display_mode_setting_parses_only_sane_sizes() {
+    use crate::parse_display_mode as p;
+    assert_eq!(p("# comment\nmode 1920x1080\n"), Some((1920, 1080)));
+    assert_eq!(p("mode  1024 x 768"), Some((1024, 768)));
+    assert_eq!(p("mode auto"), None);
+    assert_eq!(p("mode 99999x1080"), None);
+    assert_eq!(p("mode 100x100"), None);
+    assert_eq!(p("size 800x600"), None);
+}

@@ -20,7 +20,7 @@ else BOOT_ARGS=(-drive if=ide,index=0,format=raw,file="fat:rw:target/esp${SUFFIX
 # Select a display powered by a staged user-mode driver rather than linear GOP.
 VGA_ARGS=()
 case "${VGA:-std}" in
-  virtio) VGA_ARGS=(-vga none -device virtio-gpu-pci) ;;
+  virtio) VGA_ARGS=(-vga none -device virtio-gpu-pci,max_outputs=${VGA_OUTPUTS:-1}) ;;
   rv100) VGA_ARGS=(-vga none -device ati-vga,model=rv100,romfile=) ;;
 esac
 OVMF_CODE=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
