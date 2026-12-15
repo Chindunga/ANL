@@ -164,6 +164,10 @@ impl Remote {
                 if !proc::alive(self.pid) { self.pid = 0; return None; }
                 if now_ms() - last > STALL_MS {
                     serial::write_line(&format!("[warn] desktop: desktopd (pid {}) did not answer in {} s; ended", self.pid, STALL_MS / 1000));
+                    // What it said and where it stood, to tell a slow command from a stuck one.
+                    for l in proc::take_lines(self.pid) { serial::write_line(&format!("[warn] desktop:   said: {}", l)); }
+                    for l in proc::list().iter().filter(|l| l.contains("desktopd")) { serial::write_line(&format!("[warn] desktop:   {}", l.trim())); }
+                    serial::write_line(&format!("[warn] desktop:   command {} seq {}, call_seq {} served {}", kind, self.seq, c.call_seq, self.served));
                     self.kill();
                     return None;
                 }

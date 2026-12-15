@@ -1044,12 +1044,14 @@ impl Provider for Console {
         let (uid, name) = (self.s.me.uid, self.s.me.name.clone());
         // Fast user switching: the previous person's shell and programs keep running, their desktop is kept.
         // A desktop takes 10 to 15 MiB of kernel heap: keep a session only with room to spare.
+        // Block-cache blocks count as room: the cache is sized from free heap and gives way as it falls.
         let (used, total) = heap::stats();
-        let room = total.saturating_sub(used) >= SESSION_HEAP_RESERVE;
+        let free = total.saturating_sub(used) + BC_BLOCKS.load(Ordering::Relaxed) as usize * aurafs::BLOCK;
+        let room = free >= SESSION_HEAP_RESERVE;
         // Bringing back a parked session swaps one desktop for another: it needs no new room and adds no session.
         let returning = self.parked_shells.iter().any(|p| p.0 == uid);
         let park = returning || (room && self.parked_shells.len() + 1 < MAX_SESSIONS);
-        if uid != before && real && !park { serial::write_line(&format!("session: {} KiB of heap free, {} session(s) in the background; the previous session is not kept", total.saturating_sub(used) / 1024, self.parked_shells.len())); }
+        if uid != before && real && !park { serial::write_line(&format!("session: {} KiB of heap free or cached, {} session(s) in the background; the previous session is not kept", free / 1024, self.parked_shells.len())); }
         if uid != before && real && park && self.shell != u32::MAX && proc::alive(self.shell) {
             let q = core::mem::take(&mut self.queue);
             self.parked_shells.push((before, self.shell, q));
@@ -2666,7 +2668,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         desktop.lock("boot", &mut session);
     }
     fb.present(desktop.render(&mut session));
-    serial::write_line("[ ok ] First frame presented");
+    { let (u, _) = heap::stats(); serial::write_line(&format!("[ ok ] First frame presented ({} KiB of kernel heap in use, {} KiB of it block cache)", u / 1024, BC_BLOCKS.load(Ordering::Relaxed) as usize * aurafs::BLOCK / 1024)); }
     for l in desktop.take_trace() { if TEST_SERIAL { serial::write_line(&l); } }
 
     // 7. Event loop: sleep until an interrupt, then route input.
