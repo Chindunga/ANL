@@ -66,6 +66,43 @@ are refused to a user, one client acknowledges the sleep notice and one does not
 the 3 s hook deadline. QEMU 8's firmware cold-boots on resume, so the wake notices are only reached on newer
 QEMU builds.
 
+## Batteries, AC adapters, lids, fans and thermal zones (`acpid`)
+
+The firmware describes these devices in AML, which has to be run to get a reading. The kernel has no AML
+interpreter and does not get one. `acpid` (`userland/src/bin/acpid.rs`, the `acpidev` crate on rust-osdev's
+`aml`) runs the interpreter in ring 3, under uid 907, with console, memory and messages only. The kernel
+copies the DSDT and SSDTs into it at boot and reads back text lines (protocol: `abi/acpiipc.rs`). The
+interpreter's hardware handler refuses every port, memory and PCI access. A reading whose methods tried one
+is marked "needs the embedded controller (not read)" rather than shown with made-up values. A method that
+keeps polling hardware ends acpid after 100,000 attempts. An acpid that does not answer within 10 s is
+ended. It is restarted up to 3 times, a refresh period apart.
+
+`power status` shows the readings:
+
+```
+  acpi     battery BAT0 75% discharging, 9.0 W, 33750/45000 mWh (design 48000), 11.4 V
+  acpi     ac ADP0 offline
+  acpi     lid LID0 open
+  acpi     fan FAN0 present
+  acpi     thermal TZ00 40.0 C (passive 85.0 C, critical 100.0 C)
+  acpi     summary 1 battery, 1 AC adapter, 1 lid, 1 fan, 1 thermal zone, 1 button
+```
+
+The battery's model, serial number and OEM strings are never printed. The readings are refreshed every
+30 s and right after a wake. acpid compares each reading with the previous one:
+- the lid closing asks for sleep;
+- a battery becoming critical while not charging asks for sleep;
+- a change of power source is logged.
+
+Sleep requests go through `powerd` like any other request. The RTC alarm is set 12 hours ahead, and the
+power button wakes the machine sooner.
+
+QEMU's q35 declares none of these devices, so the test images add an SSDT (`scripts/mk-power-ssdt.py`,
+passed with `-acpitable`) with one of each and fixed readings. The `acpi` suite checks every reading, and
+the main suite's `hwcheck` run requires the power category to pass. The host tests in `acpidev` cover the
+embedded-controller case, a method that polls hardware forever, malformed tables and random AML, the
+lid/critical-battery actions and mAh batteries.
+
 ## Not done
 
 - Driver hooks: the ring-3 drivers and the kernel's own devices are still quiesced and restarted by the kernel
@@ -73,6 +110,9 @@ QEMU builds.
 - Dark wakes, `CanSleep` queries from the platform, and the power-domain graph are in the crate but not used:
   the kernel has no maintenance wake source, and devices are not modelled as a tree yet.
 - Display sleep (`PreventDisplaySleep` is kept and reported, but nothing turns the screen off).
-- Batteries and lids: no AML interpreter, so the power source is always AC and lid events never arrive.
+- Batteries and lids: `acpid` reads them (see below), but only when the firmware's AML answers without
+  hardware. On most laptops `_BST` and `_LID` read the embedded controller, which acpid cannot reach yet,
+  so those readings show as "needs the embedded controller". Lid and battery changes are polled every 30 s,
+  not delivered as GPE events.
 - Device runtime suspend beyond the kernel's own policy, and hibernate (see [GAPS.md](GAPS.md) section 6).
 - Physical hardware testing. Resume is the risky part and emulation says little about it.

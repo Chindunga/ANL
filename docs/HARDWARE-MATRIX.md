@@ -23,7 +23,7 @@ firmware quirks or power behaviour. The physical-hardware programme in
 | SMP (4 CPUs) | Tested (emulated) | `process`, `task-manager`, main boot 1 | TCG serialises CPUs; real contention untested |
 | ACPI tables, power button, GPEs | Tested (emulated) | `acpi` | |
 | ACPI S3 sleep/wake | Partially tested | main boot 4 | With this QEMU/OVMF pair the firmware cold-boots instead of resuming; recorded as `[limit]` |
-| Thermal and battery | Untested | — | QEMU exposes none |
+| Thermal, battery, AC adapter, lid, fan | Tested (QEMU) | `acpid` (ring 3, AML via `acpidev`) | QEMU declares none; the test SSDT adds one of each with fixed readings. Readings behind the embedded controller are reported as not read |
 | Intel VT-d IOMMU | Tested (emulated) | `iommu` (`intel-iommu`) | AMD-Vi unsupported |
 | TPM 2.0 (TIS) | Tested (emulated) | `attest`, `fde` (`tpm-tis` + swtpm) | CRB interface unsupported |
 | PCIe hot plug | Tested (emulated) | `hotswap` (`pcie-root-port`) | |
@@ -111,7 +111,7 @@ each category and saves `~/hwcheck-report.txt`:
 | usb | Host controllers found; devices enumerated | Plug a device in if none was enumerated |
 | network | Link up and an address | — |
 | audio | The HD Audio driver runs | A sound is heard (`player`) |
-| power | Batteries, thermal zones and fans declared | The readings are plausible |
+| power | acpid's readings: PASS when every device was read and is in range (charge 0–100 %, temperature −20 to 120 C), FAIL when out of range | MANUAL when a reading needs the embedded controller |
 | suspend | S3 offered | Sleep with `power sleep 10`, then run again; lifecycle must still pass |
 
 Verdicts are PASS, FAIL, ABSENT (no such device) or MANUAL. The report names the machine by CPU model,
@@ -120,5 +120,5 @@ it with the serial log and the image hash under `docs/evidence/<date>-<machine>/
 rows here. A row needs runs on at least two separate boots before it reads **Tested (physical)**.
 
 The main QEMU suite runs `hwcheck` on every build. Under QEMU, boot, lifecycle, storage, usb and network
-must PASS; display and input must come out MANUAL; nothing may FAIL. The current QEMU result is 5 pass,
-0 fail, 1 absent (power: QEMU declares no batteries, thermal zones or fans) and 4 to check by hand.
+must PASS; display and input must come out MANUAL; nothing may FAIL. The current QEMU result (with the test SSDT) is
+6 pass, 0 fail, 0 absent and 4 to check by hand.

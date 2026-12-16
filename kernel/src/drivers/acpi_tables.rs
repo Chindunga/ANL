@@ -58,6 +58,8 @@ pub struct Tables {
     /// The last well-formed DMAR table (address, length), and how many DMAR tables there were.
     pub dmar: Option<(u64, usize)>,
     pub dmars: u32,
+    /// Copies of the AML tables (the DSDT first, then the SSDTs, whole), for acpid; at most [`MAX_AML`] bytes.
+    pub aml: Vec<Vec<u8>>,
 }
 
 /// Largest root table, SSDT and FADT read; largest DSDT.
@@ -90,6 +92,17 @@ fn table<'a>(p: &'a dyn Phys, addr: u64, max: usize) -> Option<&'a [u8]> {
 }
 
 fn sig(t: &[u8]) -> String { t.iter().take(4).map(|&c| c as char).collect() }
+
+/// Most bytes of AML tables kept for acpid, and most tables.
+pub const MAX_AML: usize = 4 << 20;
+pub const MAX_AML_TABLES: usize = 64;
+
+/// Keeps a copy of a whole DSDT or SSDT (the DSDT goes first) while the total stays within [`MAX_AML`].
+fn keep_aml(a: &mut Tables, t: &[u8]) {
+    let total: usize = a.aml.iter().map(|x| x.len()).sum();
+    if a.aml.len() >= MAX_AML_TABLES || total + t.len() > MAX_AML { return; }
+    if t.starts_with(b"DSDT") { a.aml.insert(0, t.to_vec()); } else { a.aml.push(t.to_vec()); }
+}
 
 /// Counts the devices declared in one AML table body.
 pub fn scan_aml(aml: &[u8], d: &mut Devices) {
@@ -150,6 +163,7 @@ fn fadt(a: &mut Tables, p: &dyn Phys, f: &[u8]) {
     a.slp_typ_a = sleep_type(d, b"_S5_").unwrap_or(0);
     a.slp_typ_s3 = sleep_type(d, b"_S3_");
     scan_aml(&d[36..], &mut a.devices);
+    keep_aml(a, d);
 }
 
 fn madt(a: &mut Tables, m: &[u8]) {
@@ -189,7 +203,7 @@ pub fn parse(p: &dyn Phys, rsdp: u64, max_dmar: usize) -> Option<Tables> {
         match s.as_str() {
             "FACP" => if let Some(f) = table(p, at, MAX_TABLE) { fadt(&mut a, p, f) },
             "APIC" => if let Some(m) = table(p, at, MAX_TABLE) { madt(&mut a, m) },
-            "SSDT" => if let Some(t) = table(p, at, MAX_TABLE) { scan_aml(&t[36..], &mut a.devices) },
+            "SSDT" => if let Some(t) = table(p, at, MAX_TABLE) { scan_aml(&t[36..], &mut a.devices); keep_aml(&mut a, t) },
             "TPM2" => if let Some(t) = table(p, at, MAX_TABLE).filter(|t| t.len() >= 52) { a.tpm2 = Some((T(t).u32(48), T(t).u64(40))) },
             "DMAR" => {
                 a.dmars += 1;

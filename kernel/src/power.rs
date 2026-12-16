@@ -185,7 +185,8 @@ pub fn status(acpi: Option<&crate::drivers::acpi::Acpi>) -> Vec<String> {
     }
     if let Some(a) = acpi {
         v.push(format!("  devices  {}", crate::acpi_events::describe(a)));
-        v.push(String::from("  thermal  no readings: temperatures, batteries and fans need AML methods, and the kernel has no AML interpreter"));
+        // Readings come from acpid, which runs the firmware's AML outside the kernel.
+        v.extend(crate::acpisvc::report());
         for l in crate::acpi_events::recent() { v.push(format!("  event    {}", l)); }
     }
     v.extend(crate::runtime_pm::report());

@@ -722,7 +722,9 @@ Player, or dropping the `Playback`, ends the process.
 
 ## ACPI events
 
-`kernel/src/acpi_events.rs` handles what ACPI can deliver without an AML interpreter.
+`kernel/src/acpi_events.rs` handles what ACPI can deliver without an AML interpreter. Readings that need AML (batteries,
+thermal zones, lids) come from the ring-3 `acpid` through `kernel/src/acpisvc.rs`; see
+[POWER.md](POWER.md). The kernel only copies the DSDT and SSDTs to it and keeps the lines it prints.
 
 - **Boot.** The FADT gives the SCI interrupt, the SMI command port and its ACPI-enable
   value, PM1 and GPE0 blocks and flags. If `SCI_EN` is clear the kernel writes the

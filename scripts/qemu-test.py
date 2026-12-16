@@ -2981,7 +2981,11 @@ def acpi_events_smoke():
     off = False
     try:
         require(r"\[ ok \] acpi: events on \(SCI \d+ polled, [^)]*\): power button(, sleep button)?; GPE0 \d+ bits at 0x[0-9a-f]+", 0, 240)
-        require(r"\[ ok \] acpi: no thermal zones, no batteries, no AC adapters, no lids, no fans, no power button devices declared in the DSDT/SSDTs", 0, 30)
+        # run.sh adds an SSDT (scripts/mk-power-ssdt.py) with one of each power device and fixed readings.
+        require(r"\[ ok \] acpi: 1 thermal zone, 1 battery, 1 AC adapter, 1 lid, 1 fan, 1 power button device declared in the DSDT/SSDTs", 0, 30)
+        # Roadmap 9.3: the AML runs in acpid (no hardware access), never in the kernel.
+        require(r"\[ ok \] acpi: power devices read by acpid \(pid \d+, uid 907, console/memory/messages only, no hardware access\): 2 table\(s\)", 0, 30)
+        require(r"\[ ok \] acpi: acpid loaded [12] of 2 table\(s\), [1-9]\d* power device\(s\)", 0, 30)
         require(r"frame: [^\n]*locked=true", 0, 240)
         q.home()
         signin(q)
@@ -2990,7 +2994,12 @@ def acpi_events_smoke():
         # (QEMU's HD Audio has no PM capability, so the sound card's idle suspend is not exercised here.)
         m = require(r"\[ ok \] pm: (\S+) \(class 0200\) has no driver: put in D3hot", 0, 10)
         require(r"\[info\] pm: HD Audio \S+ has no PCI power management capability; it stays on", 0, 10)
-        n = q.mark(); q.run("power status", r"out: [^\n]*thermal  no readings")
+        n = q.mark(); q.run("power status", r"out: [^\n]*acpi     summary 1 battery, 1 AC adapter, 1 lid, 1 fan, 1 thermal zone, 1 button")
+        for pat in [r"acpi     battery BAT0 75% discharging, 9\.0 W, 33750/45000 mWh \(design 48000\), 11\.4 V", r"acpi     ac ADP0 offline",
+                    r"acpi     lid LID0 open", r"acpi     fan FAN0 present", r"acpi     thermal TZ00 40\.0 C \(passive 85\.0 C, critical 100\.0 C\)"]:
+            require(r"out: [^\n]*" + pat, n, 10)
+        # The battery's model and serial strings never reach the output.
+        if re.search(r"AURA-BAT", log()): failures.append("acpi: a battery identity string was printed")
         require(r"out: [^\n]*devices  [^\n]*thermal zone", n, 10)
         require(r"out: [^\n]*devices  " + re.escape(m.group(1)) + r" \(class 0200\) in D3hot \(no driver\)", n, 10)
         require(r"out: [^\n]*idle     hlt \(C1\)", n, 10)
@@ -4088,7 +4097,7 @@ q.run("pkg install hwcheck", r"out: [^\n]*installed[^\n]*hwcheck")
 q.run("permit hwcheck all", r"out: [^\n]*hwcheck may now use")
 n = q.mark(); q.run("run hwcheck"); wait_for(r"hwcheck: report (saved to|could not)", n, 120)
 hw = log()[n:]
-for cat, want in [("boot", "PASS"), ("lifecycle", "PASS"), ("storage", "PASS"), ("usb", "PASS"), ("network", "PASS"), ("display", "MANUAL"), ("input", "MANUAL")]:
+for cat, want in [("boot", "PASS"), ("lifecycle", "PASS"), ("storage", "PASS"), ("usb", "PASS"), ("network", "PASS"), ("power", "PASS"), ("display", "MANUAL"), ("input", "MANUAL")]:
     if not re.search(r"hwcheck: " + cat + r"\s+" + want + r"\b", hw): failures.append(f"hwcheck: {cat} is not {want}")
 if not re.search(r"hwcheck: summary\s+\d+ pass, 0 fail", hw): failures.append("hwcheck: a category failed")
 if not re.search(r"hwcheck: report saved to \S+/hwcheck-report.txt", hw): failures.append("hwcheck: the report was not saved")

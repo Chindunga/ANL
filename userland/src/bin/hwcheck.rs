@@ -69,6 +69,32 @@ impl Report {
 
 fn find<'a>(lines: &'a [String], word: &str) -> Option<&'a String> { lines.iter().find(|l| l.contains(word)) }
 
+/// The power verdict from the declared devices and acpid's readings: ABSENT with nothing declared, FAIL for
+/// a reading out of range (a charge over 100 %, a temperature below -20 C or over 120 C), PASS when every
+/// device was read, MANUAL when some could not be read (behind the embedded controller, say).
+fn power_verdict(devline: &str, acpi: &[String]) -> (R, String) {
+    if devline.contains("no thermal zones, no batteries") && !acpi.iter().any(|l| l.starts_with("battery") || l.starts_with("thermal")) {
+        return (R::Absent, devline.to_string());
+    }
+    let readings: Vec<&String> = acpi.iter().filter(|l| !l.starts_with("summary") && !l.starts_with("problem")).collect();
+    if readings.is_empty() || acpi.iter().any(|l| l.starts_with("no readings")) {
+        return (R::Manual, format!("{}; no readings from acpid", devline));
+    }
+    for l in &readings {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        if w.first() == Some(&"battery") {
+            if let Some(p) = w.get(2).and_then(|x| x.strip_suffix('%')).and_then(|x| x.parse::<u32>().ok()) { if p > 100 { return (R::Fail, format!("{}: impossible charge", l)); } }
+        }
+        if w.first() == Some(&"thermal") {
+            if let Some(t) = w.get(2).and_then(|x| x.split('.').next()).and_then(|x| x.parse::<i32>().ok()) { if !(-20..=120).contains(&t) { return (R::Fail, format!("{}: impossible temperature", l)); } }
+        }
+    }
+    let unread = readings.iter().filter(|l| l.contains("not read") || l.contains("could not be read")).count();
+    let summary = acpi.iter().find(|l| l.starts_with("summary")).map(|l| l.trim_start_matches("summary ").to_string()).unwrap_or_default();
+    if unread > 0 { (R::Manual, format!("{} of {} reading(s) need hardware acpid cannot reach; {}", unread, readings.len(), summary)) }
+    else { (R::Pass, format!("{} reading(s) in range; {}", readings.len(), summary)) }
+}
+
 fn main() -> i32 {
     heap_init();
     let mut r = Report { lines: Vec::new(), counts: [0; 4] };
@@ -147,7 +173,11 @@ fn main() -> i32 {
     // Power: battery, thermal, fans; S3.
     let (_, pw, _) = call(POWER, &["status"]);
     let devline = find(&pw, "devices").map(|s| s.trim().to_string()).unwrap_or_default();
-    r.add("power", if devline.contains("no thermal zones, no batteries") { R::Absent } else { R::Manual }, &devline);
+    // acpid's readings ("acpi     battery BAT0 75% discharging, ..."), from the firmware's AML.
+    let acpi: Vec<String> = pw.iter().filter_map(|l| l.trim().strip_prefix("acpi").map(|x| x.trim().to_string())).collect();
+    for l in &acpi { r.info(format!("power        {}", l)); }
+    let (verdict, detail) = power_verdict(&devline, &acpi);
+    r.add("power", verdict, &detail);
     let s3 = pw.iter().any(|l| l.contains("ACPI S3"));
     if !s3 { r.add("suspend", R::Absent, "ACPI S3 not offered by the firmware"); }
     else { r.add("suspend", R::Manual, "S3 offered; run `power sleep 10`, then `run hwcheck` again: lifecycle must still pass"); }

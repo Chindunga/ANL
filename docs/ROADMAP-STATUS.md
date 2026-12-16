@@ -324,7 +324,7 @@ document gives the procedure and the rule for a row to read "Tested (physical)":
 hardware.
 
 The main QEMU suite runs `hwcheck` and requires PASS for boot, lifecycle, storage, usb and network, MANUAL for
-display and input, and no FAIL. The current QEMU run gives 5 pass, 0 fail, 1 absent and 4 to check by hand.
+display and input, and no FAIL. The current QEMU run gives 6 pass, 0 fail and 4 to check by hand (power passes since §9.3 added acpid and the test SSDT).
 
 The app permission policy changed with it. `display` with no arguments and `power status` now need
 system.info. Before, apps could not make these calls at all. With any other arguments (set a mode, sleep,
@@ -332,6 +332,57 @@ power off) they stay closed to apps; `apppkg` tests cover both.
 
 Not yet: any physical run (it needs the hardware). Update/recovery and Wi-Fi categories will be added once
 those paths can be checked from inside the OS.
+
+## Phase 4 §9.3 — Driver expansion order
+
+The roadmap gives an order, not a list of drivers:
+1. stabilize what exists;
+2. Ethernet and Wi-Fi experience;
+3. battery, thermal, fan, lid and power button;
+4. suspend/resume lifecycle;
+5. Bluetooth;
+6. cameras, printing, touch.
+
+Where each step stands:
+
+| Step | State |
+|---|---|
+| 1. Stabilize storage, USB, display, input, audio | The drivers run in ring 3 with lifecycle states (§9.1), fault injection (§8.2) and the hwcheck run (§9.2). The remaining intermittent failures are the last item of the roadmap work (flaky tests) |
+| 2. Ethernet and Wi-Fi | Ethernet (e1000, rtl8139, virtio-net) in netd. Wi-Fi is unsupported (WIRELESS.md); it needs a driver and a supplicant, after §10.1's network API |
+| 3. Battery, thermal, fan, lid, power button | **Done in this stage**, see below |
+| 4. Suspend/resume lifecycle | S3 with Suspended/Active lifecycle moves (§9.1), powerd's notices; resume is tested only as far as QEMU 8's firmware allows |
+| 5. Bluetooth | Not started (after step 4 holds on hardware) |
+| 6. Camera, printing, touch | Not started; the matrix lists them as unsupported |
+
+Step 3: the firmware's AML now runs in `acpid`.
+- **Isolation.** acpid is a ring-3 process with console, memory and messages only (uid 907). It runs the
+  `acpidev` crate, on the `aml` interpreter from rust-osdev. The kernel copies the DSDT and SSDTs to it and
+  keeps the lines it prints. The interpreter's hardware handler refuses everything. Readings whose methods
+  need hardware are reported as "needs the embedded controller (not read)", never made up. A method that
+  polls hardware forever ends acpid. The kernel ends an acpid that does not answer within 10 s and restarts
+  it up to 3 times.
+- **Readings.** `power status` lists the readings: battery charge, rate, capacity and voltage; AC adapter
+  state; lid state; fans; thermal zones with their passive and critical points. Model and serial strings
+  are never printed.
+- **Actions.** A lid closing, or a battery becoming critical while not charging, asks powerd for sleep. A
+  power-source change is logged.
+- **Tests.** In QEMU, the test images add an SSDT (`scripts/mk-power-ssdt.py`, assembled without iasl) with
+  one of each device. The `acpi` suite checks every reading. acpid loads QEMU's own DSDT too: "loaded 2 of
+  2 table(s), 6 power device(s)". hwcheck's power category now passes in the main suite. The host tests
+  (`cargo test -p acpidev`, 9 tests) cover:
+  - the readings;
+  - a battery behind the EC;
+  - a method that polls hardware forever;
+  - bad and random tables;
+  - the actions;
+  - mAh batteries.
+
+Not yet:
+- embedded-controller access for acpid (a narrow port grant for 0x62/0x66, so laptop batteries read);
+- GPE-driven lid and battery events (they are polled every 30 s);
+- fan control;
+- `_CST` C-states;
+- a fuzz target for the AML path.
 
 ## Coordinated workstream: graphics
 

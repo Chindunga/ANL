@@ -44,6 +44,7 @@ mod uchr;
 mod uirq;
 mod ufs;
 mod pwrport;
+mod acpisvc;
 mod intel_media;
 mod telemetry;
 mod hotplug;
@@ -354,7 +355,7 @@ fn start_storage(drivers: &mut udrv::Drivers, pci: &mut [drivers::pci::Dev], log
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 89] = [
+static PROGRAMS: [(&str, &[u8]); 90] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -405,6 +406,7 @@ static PROGRAMS: [(&str, &[u8]); 89] = [
     ("netd", include_bytes!("../../target/signed/netd")),
     ("fsd", include_bytes!("../../target/signed/fsd")),
     ("powerd", include_bytes!("../../target/signed/powerd")),
+    ("acpid", include_bytes!("../../target/signed/acpid")),
     ("pwrtest", include_bytes!("../../target/signed/pwrtest")),
     ("pwrlate", include_bytes!("../../target/signed/pwrlate")),
     ("abiconf", include_bytes!("../../target/signed/abiconf")),
@@ -485,6 +487,9 @@ const RAM_ONLY: bool = NATIVE_PROBE || PERFORMANCE_LIVE;
 #[cfg(all(feature = "performance-live", any(feature = "native-gpu-probe", feature = "test-accounts", feature = "test-serial")))]
 compile_error!("performance-live must be built separately from other diagnostic modes");
 const TEST_SERIAL: bool = cfg!(feature = "test-serial");
+/// The RTC alarm set when acpid asks for sleep (the lid closed, a critical battery); the power button wakes
+/// the machine sooner.
+const LID_SLEEP_SECS: u64 = 12 * 3600;
 use aush::seed::PendingEnrollment;
 fn populate_accounts<D: BlockDevice>(fs: &mut AuraFs<D>, verifier: Option<PendingEnrollment>) -> aurafs::Result<()> {
     #[cfg(feature = "test-accounts")]
@@ -2813,6 +2818,8 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     let mut backup_at = 0u64;
     // The power daemon: the sleep and wake policy from here on.
     pwrport::start(&mut session.s);
+    // Battery, lid and thermal readings: the firmware's AML runs in acpid, never in the kernel.
+    acpisvc::start(session.s.host.hw.acpi.as_ref());
     // Desktops of sessions running in the background (fast user switching), by uid.
     let mut parked: Vec<(u32, udesk::Screen)> = Vec::new();
     // App windows of programs (`CALL_SURFACE`).
@@ -3038,12 +3045,17 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         watchdog::phase(watchdog::POWER);
         // Sleep requests go to powerd; it answers with a plan once its clients are ready (or the deadline passed).
         let mut plan = power::due(&mut session.s).and_then(pwrport::request);
+        // acpid asks for sleep when the lid closes or a battery becomes critical; it goes through powerd too.
+        if let Some(why) = acpisvc::poll(session.s.host.hw.acpi.as_ref()) {
+            if plan.is_none() { plan = pwrport::request(power::Plan { secs: LID_SLEEP_SECS, why }); }
+        }
         if plan.is_none() { plan = pwrport::poll(&mut session.s, desktop.last_input()); }
         if let Some(pw) = plan {
             let (lines, slept) = power::sleep_now(&mut session.s, pw, &fb);
             desktop.print(&lines, &mut session);
             if slept { desktop.lock("wake", &mut session); }
             pwrport::resumed();
+            acpisvc::resumed();
             session.resource = telemetry::Recorder::default();
             // The sound card was reset while asleep: a clip starts over from the beginning.
             if let Some(pb) = session.player.as_mut() { pb.stop(None); pb.ended = true; }
@@ -3154,6 +3166,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                 let c: String = l.chars().filter(|c| *c as u32 >= 0x20).collect();
                 // Drivers and system services write to the kernel log, not to whoever is at the screen.
                 if session.s.host.drivers.is_driver(*pid) { klog!("{}", c); continue; }
+                if acpisvc::owns(*pid) { acpisvc::line(&c); continue; }
                 if *uid == proc::SERVICE_UID { svclog!("{}", c); continue; }
                 if *uid == udesk::DESKTOP_UID { klog!("{}", c); continue; }
                 if TEST_SERIAL { serial::write_line(&format!("{}: {}", if *pid == session.shell { "out" } else { "proc" }, c)); }
@@ -3162,7 +3175,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             // A background session's programs write to their own person's desktop, which shows it on return.
             let mut lines: Vec<String> = Vec::new();
             for (pid, uid, l) in out {
-                if session.s.host.drivers.is_driver(pid) || uid == proc::SERVICE_UID || uid == udesk::DESKTOP_UID { continue; }
+                if session.s.host.drivers.is_driver(pid) || uid == proc::SERVICE_UID || uid == udesk::DESKTOP_UID || uid == acpisvc::ACPI_UID { continue; }
                 if let Some((_, d)) = parked.iter_mut().find(|(u, _)| *u == uid) { let _ = d.print(&[l], &mut session); continue; }
                 if c.admin || c.uid == uid { lines.push(l); }
             }

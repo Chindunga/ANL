@@ -30,6 +30,8 @@ smoltcp = { version = "0.12", default-features = false, features = ["alloc", "me
 # DNS queries and answers with their TTLs for netd (smoltcp's DNS socket does not pass the TTL on).
 netproto = { path = "../netproto" }
 wgproto = { path = "../wgproto" }
+# Battery, AC adapter, lid, fan and thermal readings from the firmware's AML, for acpid.
+acpidev = { path = "../acpidev" }
 
 [features]
 # Built into initd only on test images: units that crash, are refused, or get blocked on purpose.
