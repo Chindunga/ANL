@@ -19,11 +19,14 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use aurora_userland::drv::{self, rd32, wr32};
 use aurora_userland::*;
+#[path = "../usbdesc.rs"]
+mod usbdesc;
 #[path = "../usbcore.rs"]
 mod usbcore;
 #[path = "../uvc.rs"]
 mod uvc;
-use usbcore::{class_name, descriptors, mbim, wait, Boxes, Dma, Role, Stick};
+use usbcore::{class_name, wait, Boxes, Dma, Role, Stick};
+use usbdesc::Config;
 entry!(main);
 heap!(512 * 1024);
 
@@ -210,9 +213,7 @@ impl Xhci {
     fn string(&mut self, di: usize, idx: u8, buf: u64) -> String {
         if idx == 0 { return String::new(); }
         if self.control(di, 0x80, 6, 0x0300 | idx as u16, 0x0409, 255, buf).is_none() { return String::new(); }
-        let b = usbcore::bytes(buf, 255);
-        let n = (b[0] as usize).min(255);
-        (2..n.saturating_sub(1)).step_by(2).map(|i| char::from_u32(b[i] as u32 | (b[i + 1] as u32) << 8).unwrap_or('?')).collect()
+        usbdesc::string(&usbcore::bytes(buf, 255))
     }
 
     fn ctx(&self, input: u64, dci: u64) -> u64 { input + (dci + 1) * self.csz }
@@ -282,9 +283,8 @@ impl Xhci {
         if self.control(di, 0xA0, 6, 0x2900, 0, 8, buf).is_none() {
             usbcore::log(&format!("[ ok ] usb: hub {}: GET_DESCRIPTOR(hub) failed", path));
         } else {
-            let d = usbcore::bytes(buf, 8);
-            n = d[2].min(15);
-            let power_ms = (d[5] as u64 * 2).max(20);
+            let (ports, power_ms) = usbdesc::hub(&usbcore::bytes(buf, 8)).unwrap_or((0, 20));
+            n = ports;
             for p in 1..=n { self.control(di, 0x23, 3, 8, p as u16, 0, 0); } // SET_FEATURE PORT_POWER
             usbcore::delay_ms(power_ms);
             for p in 1..=n {
@@ -355,15 +355,15 @@ impl Xhci {
 
     fn configure(&mut self, di: usize, input: u64, speed: u8, buf: u64) -> Result<(), &'static str> {
         self.control(di, 0x80, 6, 0x0100, 0, 18, buf).ok_or("device descriptor failed")?;
-        let d = usbcore::bytes(buf, 18);
+        let d = usbdesc::Device::parse(&usbcore::bytes(buf, 18));
         {
             let dev = &mut self.devices[di];
-            dev.class = d[4];
-            dev.vendor = u16::from_le_bytes([d[8], d[9]]);
-            dev.product = u16::from_le_bytes([d[10], d[11]]);
+            dev.class = d.class;
+            dev.vendor = d.vendor;
+            dev.product = d.product;
         }
-        let s = self.string(di, d[14], buf); self.devices[di].maker = s;
-        let s = self.string(di, d[15], buf); self.devices[di].name = s;
+        let s = self.string(di, d.maker, buf); self.devices[di].maker = s;
+        let s = self.string(di, d.name, buf); self.devices[di].name = s;
         // Configuration descriptor.
         self.control(di, 0x80, 6, 0x0200, 0, 9, buf).ok_or("config descriptor failed")?;
         let total = u16::from_le_bytes([usbcore::bytes(buf + 2, 1)[0], usbcore::bytes(buf + 3, 1)[0]]).min(4096);
@@ -372,20 +372,8 @@ impl Xhci {
         unsafe { core::ptr::write_bytes(buf as *mut u8, 0, total as usize); }
         self.control(di, 0x80, 6, 0x0200, 0, total, buf).ok_or("config descriptor failed")?;
         let c = usbcore::bytes(buf, total as usize);
-        if c[0] != 9 || c[1] != 2 { return Err("invalid configuration descriptor"); }
-        let modem = mbim(&c);
-        let config_value = c[5];
-        let (mut cls, mut sub, mut proto, mut ifnum) = (0u8, 0u8, 0u8, 0u8);
-        let mut eps: Vec<(u8, u8, u16, u8)> = Vec::new(); // (address, attributes, max packet, interval)
-        let mut chosen = false;
-        for d in descriptors(&c) {
-            match d[1] {
-                4 if !chosen && d.len() >= 9 => { ifnum = d[2]; cls = d[5]; sub = d[6]; proto = d[7]; chosen = true; }
-                4 => break,
-                5 if chosen && d.len() >= 7 => eps.push((d[2], d[3], u16::from_le_bytes([d[4], d[5]]) & 0x7FF, d[6])),
-                _ => {}
-            }
-        }
+        let cfg = Config::parse(&c).ok_or("invalid configuration descriptor")?;
+        let (modem, config_value, cls, sub, proto, ifnum) = (cfg.modem, cfg.value, cfg.class, cfg.sub, cfg.proto, cfg.ifnum);
         self.control(di, 0x00, 9, config_value as u16, 0, 0, 0).ok_or("Set Configuration failed")?;
         let role = match (cls, sub, proto) {
             (3, 1, 1) => Role::Keyboard,
@@ -401,7 +389,7 @@ impl Xhci {
             Role::Keyboard | Role::Mouse => {
                 self.control(di, 0x21, 0x0B, 0, ifnum as u16, 0, 0); // SET_PROTOCOL boot
                 self.control(di, 0x21, 0x0A, 0, ifnum as u16, 0, 0); // SET_IDLE
-                if let Some(&(addr, _, mp, iv)) = eps.iter().find(|e| e.0 & 0x80 != 0 && e.1 & 3 == 3) {
+                if let Some(usbdesc::Endpoint { addr, mps: mp, interval: iv, .. }) = cfg.interrupt_in() {
                     let dci = (addr & 0xF) * 2 + 1;
                     self.configure_ep(di, input, dci, 7, mp, iv, speed)?;
                     let page = self.dma.page();
@@ -412,11 +400,9 @@ impl Xhci {
                 }
             }
             Role::Storage => {
-                let bi = eps.iter().find(|e| e.0 & 0x80 != 0 && e.1 & 3 == 2).copied();
-                let bo = eps.iter().find(|e| e.0 & 0x80 == 0 && e.1 & 3 == 2).copied();
-                if let (Some(bi), Some(bo)) = (bi, bo) {
-                    let (din, dout) = ((bi.0 & 0xF) * 2 + 1, (bo.0 & 0xF) * 2);
-                    self.setup_ep_ctx(di, input, &[(din, 6, bi.2, 0), (dout, 2, bo.2, 0)])?;
+                if let (Some(bi), Some(bo)) = (cfg.bulk_in(), cfg.bulk_out()) {
+                    let (din, dout) = ((bi.addr & 0xF) * 2 + 1, (bo.addr & 0xF) * 2);
+                    self.setup_ep_ctx(di, input, &[(din, 6, bi.mps, 0), (dout, 2, bo.mps, 0)])?;
                     self.devices[di].bulk_in = din; self.devices[di].bulk_out = dout;
                     self.storage_probe(di, buf);
                 }

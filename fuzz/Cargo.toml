@@ -96,6 +96,12 @@ doc = false
 bench = false
 
 [[bin]]
+name = "usb"
+path = "fuzz_targets/usb.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "deskipc"
 path = "fuzz_targets/deskipc.rs"
 test = false

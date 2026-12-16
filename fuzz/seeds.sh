@@ -4,7 +4,7 @@
 # shell lines from the tests. Run from the repository root after `scripts/build-media.sh`.
 set -euo pipefail
 C=fuzz/corpus; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-mkdir -p $C/fs_image $C/packages $C/media $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc
+mkdir -p $C/fs_image $C/packages $C/media $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc $C/usb
 sel() { { printf "\\x$(printf %02x "$1")"; cat "$2"; } > "$3"; }
 # File systems (first byte: 0 scan, 1 FAT12, 2 FAT16, 3 FAT32, 4 exFAT, 5 ext, 6 NTFS, 7 ISO, 8 AuraFS, 9 APFS).
 truncate -s 1M $T/f12; mkfs.fat -F 12 $T/f12 >/dev/null; MTOOLS_SKIP_CHECK=1 mmd -i $T/f12 ::/d; echo hi > $T/hi; MTOOLS_SKIP_CHECK=1 mcopy -i $T/f12 $T/hi ::/d/hi.txt
@@ -93,4 +93,16 @@ PY
 # ACPI tables (a complete small set) and the desktop's messages.
 cargo run -q --manifest-path fuzz/Cargo.toml --example acpi_seed -- $C/acpi/seed
 cargo run -q --manifest-path fuzz/Cargo.toml --example deskipc_seed -- $C/deskipc
+# USB descriptors: a keyboard and a mass-storage configuration (first byte picks the parser).
+python3 - "$C/usb" <<'PY'
+import os, sys
+d = sys.argv[1]
+kbd = bytes([9,2,34,0,1,1,0,0xA0,50, 9,4,0,0,1,3,1,1,0, 9,0x21,0x11,1,0,1,0x22,63,0, 7,5,0x81,3,8,0,10])
+msc = bytes([9,2,32,0,1,1,0,0x80,50, 9,4,0,0,2,8,6,0x50,0, 7,5,0x81,2,0,2,0, 7,5,0x02,2,0,2,0])
+open(os.path.join(d, "kbd"), "wb").write(b"\x00" + kbd)
+open(os.path.join(d, "msc"), "wb").write(b"\x00" + msc)
+open(os.path.join(d, "dev"), "wb").write(b"\x01" + bytes([18,1,0,2,0,0,0,64,0x34,0x12,0x78,0x56,0,1,1,2,3,1]))
+open(os.path.join(d, "hub"), "wb").write(b"\x02" + bytes([9,0x29,4,0,0,50,0,0,0xFF]))
+open(os.path.join(d, "str"), "wb").write(b"\x03" + bytes([10,3]) + "Aura".encode("utf-16-le"))
+PY
 ls $C/* | wc -l

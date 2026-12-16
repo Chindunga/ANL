@@ -16,6 +16,8 @@ extern crate alloc;
 use alloc::format;
 use aurora_userland::drv::{self};
 use aurora_userland::*;
+#[path = "../usbdesc.rs"]
+mod usbdesc;
 #[path = "../usbcore.rs"]
 mod usbcore;
 #[path = "../uvc.rs"]

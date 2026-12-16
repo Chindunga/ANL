@@ -62,6 +62,12 @@ extern crate alloc;
 #[path = "../../kernel/src/drivers/acpi_tables.rs"]
 pub mod acpi_tables;
 
+/// The USB host drivers' descriptor parsers (device, configuration, hub, string) and the UVC camera parser.
+#[path = "../../userland/src/usbdesc.rs"]
+pub mod usbdesc;
+#[path = "../../userland/src/uvc.rs"]
+pub mod uvc;
+
 /// Physical memory for the ACPI parser: `data` at `base`; anything outside is not there.
 pub struct Mem<'a> { pub base: u64, pub data: &'a [u8] }
 impl acpi_tables::Phys for Mem<'_> {

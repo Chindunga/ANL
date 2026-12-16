@@ -7,7 +7,8 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use crate::usbcore::{self, bytes, class_name, delay_ms, descriptors, mbim, Dma, Role, Stick};
+use crate::usbcore::{self, bytes, class_name, delay_ms, Dma, Role, Stick};
+use crate::usbdesc::{self, Config};
 use crate::uvc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -124,9 +125,7 @@ impl<H: Hc> Bus<H> {
         if self.ctl(di, setup(0x80, 6, 0x0300 | idx as u16, 0x0409, 2), pa).is_none() { return String::new(); }
         let n = (unsafe { *(va as *const u8) } as u16).clamp(2, 254) & !1;
         if self.ctl(di, setup(0x80, 6, 0x0300 | idx as u16, 0x0409, n), pa).is_none() { return String::new(); }
-        let b = bytes(va, n as usize);
-        let units: Vec<u16> = b[2..].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        String::from(String::from_utf16_lossy(&units).trim())
+        usbdesc::string(&bytes(va, n as usize))
     }
 
     fn attach(&mut self, speed: Speed, path: String, parent: Option<(u8, u8)>) -> Result<(), String> {
@@ -158,33 +157,24 @@ impl<H: Hc> Bus<H> {
         self.devices[di].addr = addr;
         delay_ms(10);
         self.ctl(di, setup(0x80, 6, 0x0100, 0, 18), pa).ok_or("device descriptor failed")?;
-        let d = bytes(va, 18);
+        let d = usbdesc::Device::parse(&bytes(va, 18));
         {
             let dev = &mut self.devices[di];
-            dev.class = d[4];
-            dev.vendor = u16::from_le_bytes([d[8], d[9]]);
-            dev.product = u16::from_le_bytes([d[10], d[11]]);
+            dev.class = d.class;
+            dev.vendor = d.vendor;
+            dev.product = d.product;
         }
-        let s = self.string(di, d[14], buf); self.devices[di].maker = s;
-        let s = self.string(di, d[15], buf); self.devices[di].name = s;
+        let s = self.string(di, d.maker, buf); self.devices[di].maker = s;
+        let s = self.string(di, d.name, buf); self.devices[di].name = s;
         self.ctl(di, setup(0x80, 6, 0x0200, 0, 9), pa).ok_or("config descriptor failed")?;
         let total = u16::from_le_bytes([unsafe { *((va + 2) as *const u8) }, unsafe { *((va + 3) as *const u8) }]).clamp(9, 4096);
         unsafe { core::ptr::write_bytes(va as *mut u8, 0, total as usize) };
         let got = self.ctl(di, setup(0x80, 6, 0x0200, 0, total), pa).ok_or("config descriptor failed")?;
         let c = bytes(va, got.min(total as u32) as usize);
-        if c.len() < 9 || c[0] != 9 || c[1] != 2 { return Err("invalid configuration descriptor"); }
-        let modem = mbim(&c);
-        let (mut cls, mut sub, mut proto, mut chosen) = (0u8, 0u8, 0u8, false);
-        let mut eps: Vec<(u8, u8, u16, u8)> = Vec::new();
-        for d in descriptors(&c) {
-            match d[1] {
-                4 if !chosen && d.len() >= 9 => { self.devices[di].ifnum = d[2]; cls = d[5]; sub = d[6]; proto = d[7]; chosen = true; }
-                4 => break,
-                5 if chosen && d.len() >= 7 => eps.push((d[2], d[3], u16::from_le_bytes([d[4], d[5]]) & 0x7FF, d[6])),
-                _ => {}
-            }
-        }
-        self.ctl(di, setup(0x00, 9, c[5] as u16, 0, 0), 0).ok_or("SET_CONFIGURATION failed")?;
+        let cfg = Config::parse(&c).ok_or("invalid configuration descriptor")?;
+        let (modem, cls, sub, proto) = (cfg.modem, cfg.class, cfg.sub, cfg.proto);
+        self.devices[di].ifnum = cfg.ifnum;
+        self.ctl(di, setup(0x00, 9, cfg.value as u16, 0, 0), 0).ok_or("SET_CONFIGURATION failed")?;
         if self.devices[di].class == 0 { self.devices[di].class = cls; }
         let role = match (cls, sub, proto) {
             (3, 1, 1) => Role::Keyboard, (3, _, _) => Role::Mouse, (8, 6, 0x50) => Role::Storage, _ => Role::Other,
@@ -198,7 +188,7 @@ impl<H: Hc> Bus<H> {
                 let ifn = self.devices[di].ifnum as u16;
                 self.ctl(di, setup(0x21, 0x0B, 0, ifn, 0), 0); // SET_PROTOCOL boot
                 self.ctl(di, setup(0x21, 0x0A, 0, ifn, 0), 0); // SET_IDLE
-                if let Some(&(a, _, mp, iv)) = eps.iter().find(|e| e.0 & 0x80 != 0 && e.1 & 3 == 3) {
+                if let Some(usbdesc::Endpoint { addr: a, mps: mp, interval: iv, .. }) = cfg.interrupt_in() {
                     let dev = &mut self.devices[di];
                     dev.int_ep = a; dev.int_mps = mp.min(8); dev.int_iv = iv;
                     let mut dv = core::mem::replace(&mut self.devices[di], Dev::new(Speed::Full, String::new(), None));
@@ -207,11 +197,9 @@ impl<H: Hc> Bus<H> {
                 }
             }
             Role::Storage => {
-                let bi = eps.iter().find(|e| e.0 & 0x80 != 0 && e.1 & 3 == 2).copied();
-                let bo = eps.iter().find(|e| e.0 & 0x80 == 0 && e.1 & 3 == 2).copied();
-                if let (Some(bi), Some(bo)) = (bi, bo) {
+                if let (Some(bi), Some(bo)) = (cfg.bulk_in(), cfg.bulk_out()) {
                     let dev = &mut self.devices[di];
-                    dev.bulk_in = bi.0; dev.bulk_out = bo.0; dev.bin_mps = bi.2; dev.bout_mps = bo.2;
+                    dev.bulk_in = bi.addr; dev.bulk_out = bo.addr; dev.bin_mps = bi.mps; dev.bout_mps = bo.mps;
                     self.storage_probe(di, buf);
                 }
             }
@@ -230,9 +218,8 @@ impl<H: Hc> Bus<H> {
         if self.ctl(di, setup(0xA0, 6, 0x2900, 0, 8), pa).is_none() {
             self.say(format!("{} hub {}: GET_DESCRIPTOR(hub) failed", self.kind, path));
         } else {
-            let d = bytes(va, 8);
-            n = d[2].min(15);
-            let power_ms = (d[5] as u64 * 2).max(20);
+            let (ports, power_ms) = usbdesc::hub(&bytes(va, 8)).unwrap_or((0, 20));
+            n = ports;
             for p in 1..=n { self.ctl(di, setup(0x23, 3, 8, p as u16, 0), 0); } // SET_FEATURE PORT_POWER
             delay_ms(power_ms);
             let status = move || u32::from_le_bytes(bytes(va, 4).try_into().unwrap_or([0; 4]));

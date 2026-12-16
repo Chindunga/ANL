@@ -60,28 +60,6 @@ pub fn ascii(b: &[u8]) -> String {
     String::from(s.trim())
 }
 
-pub fn descriptors(mut data: &[u8]) -> impl Iterator<Item = &[u8]> {
-    core::iter::from_fn(move || {
-        let len = usize::from(*data.first()?);
-        if len < 2 || len > data.len() { data = &[]; return None; }
-        let (item, rest) = data.split_at(len);
-        data = rest;
-        Some(item)
-    })
-}
-
-pub fn mbim(data: &[u8]) -> bool {
-    let mut control = false;
-    for d in descriptors(data) {
-        match d[1] {
-            4 => control = d.len() >= 9 && d[5..8] == [0x02, 0x0e, 0x00],
-            0x24 if control && d.len() >= 12 && d[2] == 0x1b => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Role { Keyboard, Mouse, Storage, Other }
 
