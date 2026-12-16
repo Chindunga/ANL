@@ -2498,6 +2498,45 @@ def backup_smoke():
         q.run("read /public/again.txt", r"out: version two")
     finally:
         q.quit()
+    # Recovery without AuroraOS (roadmap 8.3): the host tool opens the store on the backup disk with the
+    # passphrase, verifies it and copies files out of a chosen snapshot; a missing or damaged object is reported.
+    tool = ["cargo", "run", "-q", "-p", "aurafs-tool", "--"]
+    env = dict(os.environ, AURAFS_BACKUP_PASSPHRASE="correct-horse-battery")
+    stores = subprocess.run(tool + ["tm-stores", dest], capture_output=True, text=True).stdout.split()
+    if not stores: failures.append("tm-stores: no backup store found on the backup disk")
+    else:
+        st = stores[0]
+        def tm(*a, pw=env):
+            return subprocess.run(tool + list(a), capture_output=True, text=True, env=pw)
+        r = tm("tm-list", dest, st)
+        if not re.search(r"^\s+2\s+\d{4}-", r.stdout, re.M): failures.append(f"tm-list: {r.stdout or r.stderr}")
+        r = tm("tm-verify", dest, st)
+        if r.returncode != 0 or "every snapshot and object opens" not in r.stdout: failures.append(f"tm-verify: {r.stdout or r.stderr}")
+        for snap, want in [("1", "version one"), ("latest", "version two")]:
+            out = f"target/tm-restore-{snap}"
+            shutil.rmtree(out, ignore_errors=True)
+            r = tm("tm-restore", dest, st, snap, "/public/plan.txt", out)
+            got = open(f"{out}/public/plan.txt").read() if os.path.exists(f"{out}/public/plan.txt") else r.stderr
+            if want not in got: failures.append(f"tm-restore {snap}: got {got!r}")
+        r = tm("tm-list", dest, st, pw=dict(os.environ, AURAFS_BACKUP_PASSPHRASE="wrong"))
+        if r.returncode == 0: failures.append("tm-list opened the store with a wrong passphrase")
+        # Damage a copy: one object deleted, one with a byte changed.
+        bad = "target/backup-damaged.img"
+        shutil.copyfile(dest, bad)
+        img = bad + "@@1M"
+        objs = [l for l in subprocess.run(["mdir", "-i", img, "-/", "-b", "::/Aurora Backups"], capture_output=True, text=True).stdout.splitlines()
+                if re.search(r"/objects/../.", l)]
+        if len(objs) < 2: failures.append(f"backup disk: only {len(objs)} object(s) found with mdir")
+        else:
+            subprocess.run(["mdel", "-i", img, objs[0]], check=True)
+            subprocess.run(["mcopy", "-n", "-i", img, objs[1], "target/tm-object"], check=True)
+            b = bytearray(open("target/tm-object", "rb").read()); b[len(b) // 2] ^= 0x40
+            open("target/tm-object", "wb").write(b)
+            subprocess.run(["mcopy", "-o", "-i", img, "target/tm-object", objs[1]], check=True)
+            r = tm("tm-verify", bad, st)
+            if r.returncode == 0 or "missing from the store" not in r.stdout or "damaged" not in r.stdout:
+                failures.append(f"tm-verify did not report the missing and the damaged object: {r.stdout or r.stderr}")
+            else: print("  tm-verify on a damaged copy:", r.stdout.strip().replace("\n", " | "))
 
 
 def sandbox_smoke():

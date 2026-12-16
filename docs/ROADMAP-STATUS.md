@@ -262,6 +262,30 @@ The fault points exist only in test images. They can target one disk by name.
 Not yet: request cancellation by the caller, a mixed-workload benchmark of queue behaviour, and a written
 check of each driver's flush ordering against its device's cache.
 
+## Phase 3 §8.3 — Backup and restore (recovery without AuroraOS)
+
+The hourly encrypted backups (`backup`, `vfs/src/backup.rs`) can now be read on another machine.
+`aurafs` (tools/aurafs-tool) opens the backup disk image directly: a partition table or a whole-disk FAT,
+exFAT, ext or AuraFS volume. It reads the passphrase from `AURAFS_BACKUP_PASSPHRASE` or standard input.
+
+| Command | Does |
+|---|---|
+| `aurafs tm-stores <disk>` | Lists the backup stores on the disk |
+| `aurafs tm-list <disk> <store>` | Lists the snapshots with date, file count and size |
+| `aurafs tm-verify <disk> <store>` | Opens every snapshot and authenticates every object; non-zero exit on a problem |
+| `aurafs tm-restore <disk> <store> <n\|latest> <path> <new-dir>` | Copies a file or folder out of a snapshot. Refuses an existing destination and any path that could climb out of it |
+
+The backup suite now checks these on the disk the VM wrote:
+- `tm-list` and `tm-verify` pass.
+- `tm-restore` of snapshot 1 and of `latest` give the old and new file versions.
+- A wrong passphrase is refused.
+- On a copy with one object deleted and another changed by one byte, `tm-verify` reports one as missing and
+  the other as damaged.
+
+Already in place: selective restore inside AuroraOS (`backup restore`), retention by thinning, `backup verify`,
+and opening the store on a second boot. Not yet: a graphical restore UI, a full-system restore onto
+replacement storage, and recovery media.
+
 ## Coordinated workstream: graphics
 
 | Stage ([GRAPHICS.md](GRAPHICS.md)) | Status |

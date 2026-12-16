@@ -58,6 +58,7 @@ version = "0.9.0"
 dependencies = [
  "aurafs",
  "aurora-crypto",
+ "aurora-vfs",
  "aush",
 ]
 
