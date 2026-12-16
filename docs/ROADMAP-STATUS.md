@@ -448,8 +448,32 @@ Tests:
 - The QEMU firewall suite checks the policy, the listening service, `conns` for ping and HTTP, frames to a stopped
   server being dropped, and a policy change being logged.
 
+### Listening sockets for programs (ABI 1.17)
+
+`CALL_NET_OPEN` with host `*` listens on a port of every address. No new call number was needed: the listener
+is a connection id like any other, used with the calls that already exist.
+
+- **TCP listeners.** netd keeps four sockets waiting on the port. `CALL_NET_RECV` answers `listening`, or
+  `accepted` with the new connection's id and peer, and puts a fresh socket in the taken one's place. A new
+  connection counts towards the process's limit, and none is taken while the process is at it. A handshake that
+  fails leaves its socket closed, and it listens again.
+- **UDP listeners.** They take datagrams from anyone. Each receive names the sender, and a send answers the last
+  sender.
+- **Rules.**
+  - Ports below 1024 are the admin's.
+  - A port is held by one listener, and the HTTP server counts as one.
+  - While a program listens, its port is a listening service for the firewall, so connections reach it under
+    the default inbound policy.
+  - Ownership, closing when the process ends, and the network permission work as for other connections.
+- **Library.** The userland library adds `net_listen`, `net_accept`, `net_recv_from` and `NetPeer`.
+
+Tests: in the main suite, `nettest` listens on TCP 8090 and UDP 8091, which QEMU forwards from host ports 8082
+and 8083. A thread in the test harness connects once nettest says it is listening: it sends a line and expects
+`hello aurora` back, then sends a datagram and expects `pong`. nettest also checks the admin-only ports, the
+port held by one listener, a listener that sends nothing, an empty accept, a UDP listener with no sender yet,
+and that closing frees the port.
+
 Not yet (rest of §10.1):
-- listening sockets for programs;
 - IPv6;
 - TLS;
 - interface configuration beyond DHCP;

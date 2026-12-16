@@ -71,6 +71,8 @@ pub struct Net {
     ended_at: u64,
     /// Program connections (`CALL_NET_*`): (netd's id, the owning pid).
     socks: Vec<(u32, u32)>,
+    /// Listening program sockets: (id, protocol, port), each a service the firewall lets connections reach.
+    listens: Vec<(u32, Proto, u16)>,
     /// Connections opened by programs since boot, and refused by the filter or permissions.
     pub socks_opened: u64,
 }
@@ -92,7 +94,7 @@ fn wait_until(pid: u32, ms: u64, mut done: impl FnMut() -> bool) -> bool {
 impl Net {
     pub fn new(nic: UserNic) -> Net {
         let mut n = Net { nic, ip: [0; 4], prefix: 0, router: [0; 4], dns_server: [0; 4], server: [0; 4], lease: None, events: Vec::new(), serve: None,
-            firewall: Firewall::default(), tx_bad: 0, asked: 0, ask_us: 0, ask_max_us: 0, pid: 0, ctl: 0, rx_wr: 0, tx_rd: 0, log_rd: 0, fetch_ack: 0, req_seq: 0, restarts: 0, ended_at: 0, socks: Vec::new(), socks_opened: 0 };
+            firewall: Firewall::default(), tx_bad: 0, asked: 0, ask_us: 0, ask_max_us: 0, pid: 0, ctl: 0, rx_wr: 0, tx_rd: 0, log_rd: 0, fetch_ack: 0, req_seq: 0, restarts: 0, ended_at: 0, socks: Vec::new(), listens: Vec::new(), socks_opened: 0 };
         if let Err(e) = n.start() { n.events.push(format!("net: the network service did not start: {}", e)); }
         n
     }
@@ -141,6 +143,7 @@ impl Net {
         self.events.push(format!("net: the network service {}", why));
         // Its connections went with it.
         self.socks.clear();
+        for (_, p, port) in core::mem::take(&mut self.listens) { self.firewall.listen(p, port, false); }
         self.pid = 0;
         self.ip = [0; 4];
         self.ended_at = now_ms();
@@ -311,6 +314,40 @@ impl Net {
         Ok(id)
     }
 
+    /// A listening socket for process `pid` on `port` of every address (`CALL_NET_OPEN` with host `*`). Ports
+    /// below 1024 are the admin's.
+    pub fn sock_listen(&mut self, pid: u32, udp: bool, port: u16, admin: bool) -> Result<u32, (sysabi::Errno, String)> {
+        use sysabi::Errno;
+        self.sock_reap();
+        if self.socks.iter().filter(|s| s.1 == pid).count() >= sysabi::NET_OPEN_MAX || self.socks.len() >= sysabi::NET_SOCKS_MAX {
+            return Err((Errno::Again, String::from("too many connections open")));
+        }
+        if port == 0 { return Err((Errno::Inval, String::from("bad port"))); }
+        if port < 1024 && !admin { return Err((Errno::Acces, String::from("ports below 1024 are the admin's"))); }
+        let proto = if udp { Proto::Udp } else { Proto::Tcp };
+        if self.listens.iter().any(|l| (l.1, l.2) == (proto, port)) || (!udp && self.serve.as_ref().is_some_and(|s| s.port == port)) {
+            return Err((Errno::Exist, String::from("the port is in use")));
+        }
+        let kind = if udp { ipc::SOCK_UDP } else { ipc::SOCK_TCP };
+        let (v, _) = self.ask(ipc::OP_SOCK_LISTEN, [kind, 0, port as u64], &[], 1000).map_err(|e| (if e.contains("in use") { Errno::Exist } else { Errno::Pipe }, e))?;
+        let id = v[0] as u32;
+        if !self.firewall.listen(proto, port, true) {
+            let _ = self.ask(ipc::OP_SOCK_CLOSE, [id as u64, 0, 0], &[], 1000);
+            return Err((Errno::Again, String::from("too many listening services")));
+        }
+        self.socks.push((id, pid));
+        self.listens.push((id, proto, port));
+        self.socks_opened += 1;
+        Ok(id)
+    }
+
+    fn unlisten(&mut self, id: u32) {
+        if let Some(i) = self.listens.iter().position(|l| l.0 == id) {
+            let (_, p, port) = self.listens.remove(i);
+            self.firewall.listen(p, port, false);
+        }
+    }
+
     fn owned(&self, pid: u32, id: u32) -> Result<(), (sysabi::Errno, String)> {
         if self.socks.iter().any(|s| *s == (id, pid)) { Ok(()) } else { Err((sysabi::Errno::BadF, String::from("no such connection"))) }
     }
@@ -318,20 +355,38 @@ impl Net {
     pub fn sock_send(&mut self, pid: u32, id: u32, data: &[u8]) -> Result<usize, (sysabi::Errno, String)> {
         self.owned(pid, id)?;
         let data = &data[..data.len().min(sysabi::NET_CHUNK_MAX)];
-        self.ask(ipc::OP_SOCK_SEND, [id as u64, 0, 0], data, 1000).map(|(v, _)| v[0] as usize).map_err(|e| (sysabi::Errno::Pipe, e))
+        self.ask(ipc::OP_SOCK_SEND, [id as u64, 0, 0], data, 1000).map(|(v, _)| v[0] as usize)
+            .map_err(|e| (if e.contains("listening") || e.contains("no datagram") { sysabi::Errno::Inval } else { sysabi::Errno::Pipe }, e))
     }
 
-    /// (state word, bytes) for `CALL_NET_RECV`.
-    pub fn sock_recv(&mut self, pid: u32, id: u32, max: usize) -> Result<(&'static str, Vec<u8>), (sysabi::Errno, String)> {
+    /// (state word, bytes, extra) for `CALL_NET_RECV`. `extra` is the sender for a UDP listener, and for a TCP
+    /// listener that took a connection, the new connection's id and peer.
+    pub fn sock_recv(&mut self, pid: u32, id: u32, max: usize) -> Result<(&'static str, Vec<u8>, Option<String>), (sysabi::Errno, String)> {
         self.owned(pid, id)?;
-        let (v, d) = self.ask(ipc::OP_SOCK_RECV, [id as u64, max.min(sysabi::NET_CHUNK_MAX) as u64, 0], &[], 1000).map_err(|e| (sysabi::Errno::Pipe, e))?;
+        let room = self.socks.iter().filter(|s| s.1 == pid).count() < sysabi::NET_OPEN_MAX && self.socks.len() < sysabi::NET_SOCKS_MAX;
+        let (v, d) = self.ask(ipc::OP_SOCK_RECV, [id as u64, max.min(sysabi::NET_CHUNK_MAX) as u64, room as u64], &[], 1000).map_err(|e| (sysabi::Errno::Pipe, e))?;
+        let peer = |x: u64| { let (a, p) = ipc::arg_peer(x); format!("{}:{}", super::nic::ip_str(&a), p) };
+        match v[0] {
+            ipc::SOCK_ST_LISTENING => return Ok(("listening", d, None)),
+            ipc::SOCK_ST_ACCEPTED => {
+                let nid = v[1] as u32;
+                self.socks.push((nid, pid));
+                self.socks_opened += 1;
+                let who = peer(v[2]);
+                crate::serial::write_line(&format!("[ ok ] net: pid {} accepted a connection from {} (connection {} on {})", pid, who, nid, id));
+                return Ok(("accepted", d, Some(format!("{} {}", nid, who))));
+            }
+            _ => {}
+        }
         let st = match v[0] { ipc::SOCK_ST_OPENING => "opening", ipc::SOCK_ST_OPEN => "open", ipc::SOCK_ST_EOF => "eof", _ => "closed" };
-        Ok((st, d))
+        let from = (self.listens.iter().any(|l| l.0 == id) && v[2] != 0).then(|| peer(v[2]));
+        Ok((st, d, from))
     }
 
     pub fn sock_close(&mut self, pid: u32, id: u32) -> Result<(), (sysabi::Errno, String)> {
         self.owned(pid, id)?;
         self.socks.retain(|s| *s != (id, pid));
+        self.unlisten(id);
         let _ = self.ask(ipc::OP_SOCK_CLOSE, [id as u64, 0, 0], &[], 1000);
         Ok(())
     }
@@ -342,6 +397,7 @@ impl Net {
         for (id, pid) in dead {
             crate::serial::write_line(&format!("[ ok ] net: closed connection {} of ended process {}", id, pid));
             self.socks.retain(|s| s.0 != id);
+            self.unlisten(id);
             let _ = self.ask(ipc::OP_SOCK_CLOSE, [id as u64, 0, 0], &[], 1000);
         }
     }

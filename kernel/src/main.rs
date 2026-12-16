@@ -1416,6 +1416,12 @@ fn net_call(s: &mut Sess, pid: u32, id: u8, args: &[&str]) -> (String, Vec<u8>) 
         sysabi::CALL_NET_OPEN => {
             let udp = match a(0) { "tcp" => false, "udp" => true, _ => return (net_err(Errno::Inval, "use tcp or udp"), Vec::new()) };
             let Some(port) = a(2).parse::<u16>().ok().filter(|p| *p != 0) else { return (net_err(Errno::Inval, "bad port"), Vec::new()) };
+            if a(1) == "*" {
+                return match n.sock_listen(pid, udp, port, s.me.admin) {
+                    Ok(sid) => { serial::write_line(&format!("[ ok ] net: pid {} listening on {} port {} (connection {})", pid, a(0), port, sid)); (format!("ok {}", sid), Vec::new()) }
+                    Err((e, m)) => (net_err(e, &m), Vec::new()),
+                };
+            }
             match n.sock_open(pid, udp, a(1), port) {
                 Ok(sid) => { serial::write_line(&format!("[ ok ] net: pid {} opened {} {}:{} (connection {})", pid, a(0), a(1), port, sid)); (format!("ok {}", sid), Vec::new()) }
                 Err((e, m)) => (net_err(e, &m), Vec::new()),
@@ -1423,7 +1429,13 @@ fn net_call(s: &mut Sess, pid: u32, id: u8, args: &[&str]) -> (String, Vec<u8>) 
         }
         sysabi::CALL_NET_RECV => {
             let (Some(sid), Some(max)) = (num(a(0)), num(a(1))) else { return (net_err(Errno::Inval, "bad connection id or size"), Vec::new()) };
-            match n.sock_recv(pid, sid, max as usize) { Ok((st, d)) => (format!("ok {} {}", d.len(), st), d), Err((e, m)) => (net_err(e, &m), Vec::new()) }
+            match n.sock_recv(pid, sid, max as usize) {
+                // A connection taken by a listener: its id and peer are the answer's bytes.
+                Ok(("accepted", _, Some(x))) => (format!("ok {} accepted", x.len()), x.into_bytes()),
+                Ok((st, d, Some(from))) => (format!("ok {} {} {}", d.len(), st, from), d),
+                Ok((st, d, None)) => (format!("ok {} {}", d.len(), st), d),
+                Err((e, m)) => (net_err(e, &m), Vec::new()),
+            }
         }
         _ => {
             let Some(sid) = num(a(0)) else { return (net_err(Errno::Inval, "bad connection id"), Vec::new()) };

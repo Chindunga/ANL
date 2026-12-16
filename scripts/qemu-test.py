@@ -4129,15 +4129,44 @@ q.run("net udp 10.0.2.2 7777 aurora", r"out: [^\n]*echo: aurora")
 # nettest is an app package that declares the network permission.
 q.run("pkg install nettest", r"out: [^\n]*installed[^\n]*nettest")
 q.run("permit nettest all", r"out: [^\n]*nettest may now use")
-n = q.mark(); q.run("run nettest"); wait_for(r"nettest: done", n, 90)
+# The host side of the listening test: once nettest listens, a TCP line in and a datagram through the forwarded ports.
+listen_result = {}
+def nettest_peer(after):
+    import socket as so
+    if not wait_for(r"nettest: listening on tcp 8090", after, 120): listen_result["tcp"] = "nettest never listened"; return
+    try:
+        c = so.create_connection(("127.0.0.1", 8082), timeout=10); c.sendall(b"aurora\n")
+        got = b""
+        while b"\n" not in got:
+            d = c.recv(256)
+            if not d: break
+            got += d
+        listen_result["tcp"] = got.decode(errors="replace").strip(); c.close()
+    except Exception as e: listen_result["tcp"] = f"error {e}"
+    u = so.socket(so.AF_INET, so.SOCK_DGRAM); u.settimeout(0.5)
+    for _ in range(30):
+        try:
+            u.sendto(b"ping", ("127.0.0.1", 8083)); d, _ = u.recvfrom(256); listen_result["udp"] = d.decode(errors="replace"); break
+        except Exception: pass
+    u.close()
+n = q.mark()
+import threading; peer_thread = threading.Thread(target=nettest_peer, args=(n,), daemon=True); peer_thread.start()
+q.run("run nettest"); wait_for(r"nettest: done", n, 150); peer_thread.join(10)
+if listen_result.get("tcp") != "hello aurora": failures.append(f"nettest: the host got {listen_result.get('tcp')!r} from the listening socket")
+if listen_result.get("udp") != "pong": failures.append(f"nettest: the host got {listen_result.get('udp')!r} from the UDP listener")
 nt = log()[n:]
 for pat in ["a TCP connection opens", "the request is sent", "the answer is an HTTP 200", "the body arrives", "the end of the answer shows as eof",
             "closing works", "a closed connection is gone", "a datagram is sent", "the echo comes back", "a refused connection reports closed",
             "an unknown protocol is refused", "port 0 is refused", "a bad host name is refused", "another connection id is not ours",
-            "a process may hold the most connections", "one more is refused with Again", "closing makes room again", "the filter's network group is required"]:
+            "a process may hold the most connections", "one more is refused with Again", "closing makes room again", "the filter's network group is required",
+            "a port below 1024 is the admin's", "a second listener on the port is refused", "a listener sends nothing", "nothing waits yet",
+            "a UDP listener has no sender to answer yet", "a connection from the host is accepted", "the host's line arrives", "the answer is sent",
+            "a datagram from anyone arrives with its sender", "the answer goes to the sender", "closing a listener frees the port"]:
     if not re.search(r"nettest: " + re.escape(pat) + r" ok", nt): failures.append(f"nettest: {pat}")
 if not re.search(r"\[ ok \] net: pid \d+ opened tcp 10\.0\.2\.2:8080 \(connection \d+\)", nt): failures.append("nettest: no log line for an opened connection")
 if not re.search(r"\[deny\] pid \d+: network call 0xfb outside its system-call filter", nt): failures.append("nettest: no deny line for the filter")
+if not re.search(r"\[ ok \] net: pid \d+ listening on tcp port 8090 \(connection \d+\)", nt): failures.append("nettest: no log line for the listener")
+if not re.search(r"\[ ok \] net: pid \d+ accepted a connection from 10\.0\.2\.2:\d+ \(connection \d+ on \d+\)", nt): failures.append("nettest: no log line for the accepted connection")
 wait_for(r"\[ ok \] net: closed connection \d+ of ended process \d+", n, 15)
 q.run("net get 10.0.2.2 8080 /hello.txt", r"out: [^\n]*Hello from the host web server")
 time.sleep(0.5); q.shot("13-network")

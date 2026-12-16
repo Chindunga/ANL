@@ -139,7 +139,9 @@ struct Conn { h: SocketHandle, req: Vec<u8>, out: Vec<u8>, sent: usize, closing:
 struct Server { port: u16, conns: Vec<Conn>, hits: u64 }
 
 /// A program's connection (`CALL_NET_*`): the kernel names it by id and keeps who owns it.
-struct AppSock { id: u32, h: SocketHandle, udp: Option<(IpAddress, u16)>, closing: Option<u64> }
+/// `udp` is the far end of a UDP connection, or for a UDP listener (`any`) the sender of the last datagram.
+/// A TCP listener keeps its waiting sockets in `backlog` (`h` is the first of them).
+struct AppSock { id: u32, h: SocketHandle, udp: Option<(IpAddress, u16)>, any: bool, listen: Option<(u16, Vec<SocketHandle>)>, closing: Option<u64> }
 /// Most program connections netd keeps (the kernel's limit is the same).
 const APP_SOCKS: usize = 32;
 
@@ -351,9 +353,77 @@ impl Net {
         };
         let id = self.next_sock;
         self.next_sock = self.next_sock.wrapping_add(1).max(1);
-        self.apps.push(AppSock { id, h, udp, closing: None });
+        self.apps.push(AppSock { id, h, udp, any: false, listen: None, closing: None });
         self.poll();
         Ok(id)
+    }
+
+    fn new_id(&mut self) -> u32 {
+        let id = self.next_sock;
+        self.next_sock = self.next_sock.wrapping_add(1).max(1);
+        id
+    }
+
+    fn listener(&mut self, port: u16) -> Result<SocketHandle, String> {
+        let mut s = tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; 65535]), tcp::SocketBuffer::new(vec![0u8; 32768]));
+        s.listen(port).map_err(|e| format!("listen: {:?}", e))?;
+        Ok(self.sockets.add(s))
+    }
+
+    /// A program's listening socket on `port` (every address of this machine).
+    fn sock_listen(&mut self, proto: u64, port: u16) -> Result<u32, String> {
+        if self.apps.len() >= APP_SOCKS { return Err(String::from("too many connections")); }
+        if port == 0 { return Err(String::from("bad port")); }
+        let tcp_taken = self.serve.as_ref().is_some_and(|s| s.port == port) || self.apps.iter().any(|a| a.listen.as_ref().is_some_and(|l| l.0 == port));
+        let udp_taken = self.apps.iter().any(|a| a.any && self.sockets.get::<udp::Socket>(a.h).endpoint().port == port);
+        let (h, any, listen) = match proto {
+            ipc::SOCK_TCP => {
+                if tcp_taken { return Err(String::from("the port is in use")); }
+                let mut backlog = Vec::new();
+                for _ in 0..ipc::LISTEN_BACKLOG {
+                    match self.listener(port) { Ok(h) => backlog.push(h), Err(e) => { for h in backlog { self.sockets.remove(h); } return Err(e); } }
+                }
+                (backlog[0], false, Some((port, backlog)))
+            }
+            ipc::SOCK_UDP => {
+                if udp_taken { return Err(String::from("the port is in use")); }
+                let mk = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0u8; 32768]);
+                let mut s = udp::Socket::new(mk(), mk());
+                s.bind(port).map_err(|e| format!("bind: {:?}", e))?;
+                (self.sockets.add(s), true, None)
+            }
+            _ => return Err(String::from("unknown protocol")),
+        };
+        let id = self.new_id();
+        self.apps.push(AppSock { id, h, udp: None, any, listen, closing: None });
+        self.poll();
+        Ok(id)
+    }
+
+    /// A connection that reached a TCP listener: moved to a connection of its own, a new socket listening in
+    /// its place. (state, new id, peer).
+    fn sock_accept(&mut self, i: usize, room: bool) -> Result<(u64, u64, u64), String> {
+        let Some((port, backlog)) = self.apps[i].listen.clone() else { return Err(String::from("not listening")) };
+        // A handshake that failed leaves its socket closed: it listens again.
+        for &h in &backlog {
+            let s = self.sockets.get_mut::<tcp::Socket>(h);
+            if s.state() == tcp::State::Closed { let _ = s.listen(port); }
+        }
+        if !room || self.apps.len() >= APP_SOCKS { return Ok((ipc::SOCK_ST_LISTENING, 0, 0)); }
+        let Some(k) = backlog.iter().position(|&h| !matches!(self.sockets.get::<tcp::Socket>(h).state(), tcp::State::Listen | tcp::State::SynReceived)) else {
+            return Ok((ipc::SOCK_ST_LISTENING, 0, 0));
+        };
+        let h = backlog[k];
+        let peer = self.sockets.get::<tcp::Socket>(h).remote_endpoint();
+        let fresh = self.listener(port)?;
+        let (peer_a, peer_p) = match peer { Some(e) => (match e.addr { IpAddress::Ipv4(a) => a.octets(), #[allow(unreachable_patterns)] _ => [0; 4] }, e.port), None => ([0; 4], 0) };
+        let l = self.apps[i].listen.as_mut().unwrap();
+        l.1[k] = fresh;
+        self.apps[i].h = l.1[0];
+        let id = self.new_id();
+        self.apps.push(AppSock { id, h, udp: None, any: false, listen: None, closing: None });
+        self.poll();
+        Ok((ipc::SOCK_ST_ACCEPTED, id as u64, ipc::peer_arg(peer_a, peer_p)))
     }
 
     fn app(&self, id: u32) -> Result<usize, String> {
@@ -363,6 +433,8 @@ impl Net {
     fn sock_send(&mut self, id: u32, data: &[u8]) -> Result<usize, String> {
         let i = self.app(id)?;
         let (h, udp) = (self.apps[i].h, self.apps[i].udp);
+        if self.apps[i].listen.is_some() { return Err(String::from("a listening socket sends nothing")); }
+        if self.apps[i].any && udp.is_none() { return Err(String::from("no datagram received yet")); }
         let n = match udp {
             Some(to) => {
                 let s = self.sockets.get_mut::<udp::Socket>(h);
@@ -378,19 +450,33 @@ impl Net {
         Ok(n)
     }
 
-    fn sock_recv(&mut self, id: u32, max: usize) -> Result<(u64, Vec<u8>), String> {
+    /// (state, bytes, peer) for a receive; `room` says whether a listener's owner may take another connection.
+    fn sock_recv(&mut self, id: u32, max: usize, room: bool) -> Result<(u64, Vec<u8>, u64, u64), String> {
         self.poll();
         let i = self.app(id)?;
+        if self.apps[i].listen.is_some() { let (st, nid, peer) = self.sock_accept(i, room)?; return Ok((st, Vec::new(), nid, peer)); }
         let (h, udp) = (self.apps[i].h, self.apps[i].udp);
         let max = max.min(ipc::RESP_MAX);
+        if self.apps[i].any {
+            let s = self.sockets.get_mut::<udp::Socket>(h);
+            return match s.recv() {
+                Ok((b, m)) => {
+                    let data = b[..b.len().min(max)].to_vec();
+                    let a = match m.endpoint.addr { IpAddress::Ipv4(a) => a.octets(), #[allow(unreachable_patterns)] _ => [0; 4] };
+                    self.apps[i].udp = Some((m.endpoint.addr, m.endpoint.port));
+                    Ok((ipc::SOCK_ST_OPEN, data, 0, ipc::peer_arg(a, m.endpoint.port)))
+                }
+                Err(_) => Ok((ipc::SOCK_ST_OPEN, Vec::new(), 0, 0)),
+            };
+        }
         match udp {
             Some((addr, port)) => {
                 let s = self.sockets.get_mut::<udp::Socket>(h);
                 // Only datagrams from the host and port the program named.
                 while let Ok((b, m)) = s.recv() {
-                    if m.endpoint.addr == addr && m.endpoint.port == port { return Ok((ipc::SOCK_ST_OPEN, b[..b.len().min(max)].to_vec())); }
+                    if m.endpoint.addr == addr && m.endpoint.port == port { return Ok((ipc::SOCK_ST_OPEN, b[..b.len().min(max)].to_vec(), 0, 0)); }
                 }
-                Ok((ipc::SOCK_ST_OPEN, Vec::new()))
+                Ok((ipc::SOCK_ST_OPEN, Vec::new(), 0, 0))
             }
             None => {
                 let s = self.sockets.get_mut::<tcp::Socket>(h);
@@ -407,7 +493,7 @@ impl Net {
                     // Refused, reset or timed out.
                     else if state == tcp::State::Closed { ipc::SOCK_ST_CLOSED }
                     else { ipc::SOCK_ST_EOF };
-                Ok((st, data))
+                Ok((st, data, 0, 0))
             }
         }
     }
@@ -416,6 +502,14 @@ impl Net {
     fn sock_close(&mut self, id: u32) {
         let Some(i) = self.apps.iter().position(|s| s.id == id) else { return };
         let now = uptime_ms();
+        if self.apps[i].listen.is_some() {
+            let (_, backlog) = self.apps.remove(i).listen.unwrap();
+            for &h in &backlog { self.sockets.get_mut::<tcp::Socket>(h).abort(); }
+            self.poll();
+            for h in backlog { self.sockets.remove(h); }
+            return;
+        }
+        if self.apps[i].any { let h = self.apps.remove(i).h; self.sockets.remove(h); self.poll(); return; }
         match self.apps[i].udp {
             Some(_) => { let h = self.apps.remove(i).h; self.sockets.remove(h); }
             None => { self.sockets.get_mut::<tcp::Socket>(self.apps[i].h).close(); self.apps[i].closing = Some(now); }
@@ -472,6 +566,7 @@ impl Net {
     // ------------------------------------------------------------ HTTP server
     fn start_server(&mut self, port: u16) -> Result<(), String> {
         if port == 0 { return Err(String::from("bad port")); }
+        if self.apps.iter().any(|a| a.listen.as_ref().is_some_and(|l| l.0 == port)) { return Err(String::from("a program listens on that port")); }
         self.stop_server();
         let mut conns: Vec<Conn> = Vec::new();
         for _ in 0..6 {
@@ -643,7 +738,8 @@ impl Net {
             ipc::OP_VPN => self.vpn_request(a, b, &payload),
             ipc::OP_SOCK_OPEN => self.sock_open(a, ipc::arg_addr(b), c as u16).map(|id| (id as u64, 0, 0, Vec::new())),
             ipc::OP_SOCK_SEND => self.sock_send(a as u32, &payload).map(|n| (n as u64, 0, 0, Vec::new())),
-            ipc::OP_SOCK_RECV => self.sock_recv(a as u32, b as usize).map(|(st, d)| (st, 0, 0, d)),
+            ipc::OP_SOCK_RECV => self.sock_recv(a as u32, b as usize, c != 0).map(|(st, d, nid, peer)| (st, nid, peer, d)),
+            ipc::OP_SOCK_LISTEN => self.sock_listen(a, c as u16).map(|id| (id as u64, 0, 0, Vec::new())),
             ipc::OP_SOCK_CLOSE => { self.sock_close(a as u32); Ok((0, 0, 0, Vec::new())) }
             _ => Err(String::from("unknown request")),
         };

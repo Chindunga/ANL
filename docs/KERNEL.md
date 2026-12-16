@@ -1151,7 +1151,7 @@ is inbound unless it says `out`): the first that matches decides. A rule with a 
 so `deny tcp` stops new connections from outside without cutting the replies to the system's own; ICMP rules cover
 every ICMP frame. With no rule matching, frames of a tracked connection pass, and so do ICMP errors about one and
 later fragments from a host with one. Then inbound frames to a port a service of the system listens on (the HTTP
-server, `net serve`) pass, and the policy decides the rest. `from` (inbound) and `to` (outbound) limit a rule to
+server, `net serve`, and programs' listening sockets, ABI 1.17) pass, and the policy decides the rest. `from` (inbound) and `to` (outbound) limit a rule to
 frames from or to one network (a bare address is /32). Dropped frames are counted and reported as
 `[deny] firewall: dropped ...` (inbound) or `blocked ...` (outbound) in the kernel log, one line a second at most,
 with the number since the last line.

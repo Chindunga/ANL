@@ -473,7 +473,20 @@ pub fn fs_unwatch(h: u32) -> Result<(), Errno> {
 pub struct NetConn(pub u32);
 /// A connection's state, as each [`net_recv`] reports it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum NetState { Opening, Open, Eof, Closed }
+pub enum NetState { Opening, Open, Eof, Closed, /** A listener nobody has reached yet. */ Listening, /** A listener took a connection: see [`net_accept`]. */ Accepted }
+/// The far end of a connection: IPv4 address and port.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NetPeer { pub addr: [u8; 4], pub port: u16 }
+fn parse_peer(t: &[u8]) -> Option<NetPeer> {
+    let colon = t.iter().rposition(|&b| b == b':')?;
+    let num = |w: &[u8]| -> Option<u64> { (!w.is_empty() && w.len() <= 5 && w.iter().all(|b| b.is_ascii_digit())).then(|| w.iter().fold(0u64, |v, b| v * 10 + (b - b'0') as u64)) };
+    let port = num(&t[colon + 1..]).filter(|p| *p <= 65535)? as u16;
+    let mut addr = [0u8; 4];
+    let mut parts = t[..colon].split(|&b| b == b'.');
+    for o in addr.iter_mut() { *o = num(parts.next()?).filter(|v| *v <= 255)? as u8; }
+    if parts.next().is_some() { return None; }
+    Some(NetPeer { addr, port })
+}
 /// Largest piece [`net_send`] and [`net_recv`] move in one call.
 pub const NET_PIECE: usize = 4096;
 
@@ -530,7 +543,26 @@ pub fn net_send(c: NetConn, data: &[u8]) -> Result<usize, Errno> {
     ok_num(&out[s..e], 1).map(|k| k as usize).ok_or(Errno::Inval)
 }
 /// Takes what has arrived, up to `buf.len()` (and [`NET_PIECE`]) bytes; a UDP datagram at a time.
-pub fn net_recv(c: NetConn, buf: &mut [u8]) -> Result<(usize, NetState), Errno> {
+pub fn net_recv(c: NetConn, buf: &mut [u8]) -> Result<(usize, NetState), Errno> { net_recv_from(c, buf).map(|(k, st, _)| (k, st)) }
+/// Listens on `port` of every address: `proto` is "tcp" (take connections with [`net_accept`]) or "udp"
+/// (datagrams from anyone: [`net_recv_from`] names the sender and [`net_send`] answers the last one). Ports
+/// below 1024 are the admin's; the firewall lets connections to the port in while it listens.
+pub fn net_listen(proto: &str, port: u16) -> Result<NetConn, Errno> { net_open(proto, "*", port) }
+/// A connection that reached TCP listener `l`, if one is waiting, with its far end.
+pub fn net_accept(l: NetConn) -> Result<Option<(NetConn, NetPeer)>, Errno> {
+    let mut buf = [0u8; 64];
+    match net_recv_from(l, &mut buf)? {
+        (k, NetState::Accepted, _) => {
+            let t = &buf[..k];
+            let sp = t.iter().position(|&b| b == b' ').ok_or(Errno::Inval)?;
+            let id = ok_num(&t[..sp], 0).ok_or(Errno::Inval)?;
+            Ok(Some((NetConn(id as u32), parse_peer(&t[sp + 1..]).ok_or(Errno::Inval)?)))
+        }
+        _ => Ok(None),
+    }
+}
+/// [`net_recv`], and for a UDP listener the sender of the datagram.
+pub fn net_recv_from(c: NetConn, buf: &mut [u8]) -> Result<(usize, NetState, Option<NetPeer>), Errno> {
     let mut b1 = [0u8; 20];
     let mut b2 = [0u8; 20];
     let id = dec(c.0 as u64, &mut b1);
@@ -546,11 +578,15 @@ pub fn net_recv(c: NetConn, buf: &mut [u8]) -> Result<(usize, NetState), Errno> 
     let (s, e, got) = net_request(&req[..n], &mut out)?;
     let line = &out[s..e];
     let k = ok_num(line, 1).ok_or(Errno::Inval)? as usize;
-    let state = match line.split(|&b| b == b' ').nth(2) { Some(b"opening") => NetState::Opening, Some(b"open") => NetState::Open, Some(b"eof") => NetState::Eof, _ => NetState::Closed };
+    let state = match line.split(|&b| b == b' ').nth(2) {
+        Some(b"opening") => NetState::Opening, Some(b"open") => NetState::Open, Some(b"eof") => NetState::Eof,
+        Some(b"listening") => NetState::Listening, Some(b"accepted") => NetState::Accepted, _ => NetState::Closed,
+    };
+    let from = line.split(|&b| b == b' ').nth(3).and_then(parse_peer);
     let data = &out[(e + 1).min(got)..got];
     let k = k.min(data.len()).min(buf.len());
     buf[..k].copy_from_slice(&data[..k]);
-    Ok((k, state))
+    Ok((k, state, from))
 }
 /// Closes a connection (TCP sends FIN).
 pub fn net_close(c: NetConn) -> Result<(), Errno> {

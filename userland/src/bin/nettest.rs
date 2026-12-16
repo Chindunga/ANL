@@ -1,6 +1,7 @@
 //! Network connections for programs (ABI 1.16, `CALL_NET_*`): a TCP request to the host's web server, a UDP
 //! exchange with its echo server, a refused connection, the owner and argument checks, the per-process
-//! limit, and the system-call filter's network group. Run by the main QEMU test, which provides the host
+//! limit, listening sockets (a TCP connection and a UDP datagram from the host, through QEMU's forwarded
+//! ports 8082 and 8083), and the system-call filter's network group. Run by the main QEMU test, which provides the host
 //! servers on 10.0.2.2 (HTTP on 8080, UDP echo on 7777).
 #![no_std]
 #![no_main]
@@ -80,6 +81,56 @@ fn main() -> i32 {
     ok("a bad host name is refused", net_open("tcp", "no spaces allowed", 80).err() == Some(Errno::Inval));
     let mut b = [0u8; 16];
     ok("another connection id is not ours", net_recv(NetConn(424242), &mut b).err() == Some(Errno::BadF) && net_close(NetConn(424242)).err() == Some(Errno::BadF));
+    // Listening sockets (ABI 1.17): the test connects from the host through QEMU's forwarded ports.
+    ok("a port below 1024 is the admin's", net_listen("tcp", 80).err() == Some(Errno::Acces));
+    match (net_listen("tcp", 8090), net_listen("udp", 8091)) {
+        (Ok(l), Ok(u)) => {
+            ok("a second listener on the port is refused", net_listen("tcp", 8090).err() == Some(Errno::Exist));
+            ok("a listener sends nothing", net_send(l, b"x").is_err());
+            ok("nothing waits yet", matches!(net_accept(l), Ok(None)));
+            ok("a UDP listener has no sender to answer yet", net_send(u, b"x").is_err());
+            say("nettest: listening on tcp 8090 and udp 8091\n");
+            let t0 = uptime_ms();
+            let mut got = None;
+            while got.is_none() && uptime_ms() - t0 < 30_000 {
+                match net_accept(l) { Ok(Some(x)) => got = Some(x), Ok(None) => sleep(20), Err(_) => break }
+            }
+            match got {
+                None => ok("a connection from the host is accepted", false),
+                Some((c, peer)) => {
+                    ok("a connection from the host is accepted", peer.addr == [10, 0, 2, 2] && peer.port != 0);
+                    let mut line = [0u8; 64];
+                    let mut n = 0;
+                    let t0 = uptime_ms();
+                    while !line[..n].contains(&b'\n') && n < line.len() && uptime_ms() - t0 < 5000 {
+                        match net_recv(c, &mut line[n..]) { Ok((0, NetState::Open)) => sleep(10), Ok((k, NetState::Open)) => n += k, _ => break }
+                    }
+                    let word = line[..n].split(|&b| b == b'\n').next().unwrap_or(&[]);
+                    ok("the host's line arrives", word == b"aurora");
+                    let mut answer = [0u8; 80];
+                    answer[..6].copy_from_slice(b"hello ");
+                    answer[6..6 + word.len()].copy_from_slice(word);
+                    let len = 6 + word.len();
+                    answer[len] = b'\n';
+                    ok("the answer is sent", net_send(c, &answer[..len + 1]) == Ok(len + 1));
+                    let _ = net_close(c);
+                }
+            }
+            let t0 = uptime_ms();
+            let mut d = [0u8; 64];
+            let mut from = None;
+            let mut k = 0;
+            while from.is_none() && uptime_ms() - t0 < 20_000 {
+                match net_recv_from(u, &mut d) { Ok((n, _, Some(p))) if n > 0 => { from = Some(p); k = n; } Ok(_) => sleep(20), Err(_) => break }
+            }
+            ok("a datagram from anyone arrives with its sender", from.is_some_and(|p| p.addr == [10, 0, 2, 2]) && &d[..k] == b"ping");
+            ok("the answer goes to the sender", net_send(u, b"pong") == Ok(4));
+            let _ = net_close(l);
+            let _ = net_close(u);
+            ok("closing a listener frees the port", net_listen("tcp", 8090).map(net_close).is_ok());
+        }
+        _ => ok("listening sockets open", false),
+    }
     // At most NET_OPEN_MAX connections per process.
     let mut open = [NetConn(0); NET_OPEN_MAX];
     let mut k = 0;

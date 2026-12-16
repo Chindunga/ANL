@@ -72,6 +72,18 @@ pub const OP_SOCK_OPEN: u32 = 10;
 pub const OP_SOCK_SEND: u32 = 11;
 pub const OP_SOCK_RECV: u32 = 12;
 pub const OP_SOCK_CLOSE: u32 = 13;
+/// `OP_SOCK_LISTEN`: a = `SOCK_TCP` or `SOCK_UDP`, c = port. Answer: a = id. A TCP listener keeps
+/// `LISTEN_BACKLOG` connections waiting; `OP_SOCK_RECV` on it (b = 1 if the owner may take another connection,
+/// 0 if not) answers a = `SOCK_ST_LISTENING`, or `SOCK_ST_ACCEPTED` with b = the new connection's id and c =
+/// the peer (`peer_arg`). A UDP listener takes datagrams from anyone: `OP_SOCK_RECV` answers c = the sender
+/// (`peer_arg`, 0 with nothing received), and `OP_SOCK_SEND` goes to the sender of the last datagram received.
+pub const OP_SOCK_LISTEN: u32 = 14;
+pub const SOCK_ST_LISTENING: u64 = 4;
+pub const SOCK_ST_ACCEPTED: u64 = 5;
+pub const LISTEN_BACKLOG: usize = 4;
+/// Address and port in one argument: address << 16 | port.
+pub const fn peer_arg(a: [u8; 4], port: u16) -> u64 { ((u32::from_be_bytes(a) as u64) << 16) | port as u64 }
+pub const fn arg_peer(v: u64) -> ([u8; 4], u16) { (((v >> 16) as u32).to_be_bytes(), v as u16) }
 pub const SOCK_TCP: u64 = 1;
 pub const SOCK_UDP: u64 = 2;
 pub const SOCK_ST_OPENING: u64 = 0;

@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 16;
+pub const ABI_MINOR: u32 = 17;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -352,6 +352,14 @@ pub const SURF_KEY_TAB: i32 = 8;
 /// `network` permission. The firewall's outbound rules apply. At most `NET_OPEN_MAX` per process and
 /// `NET_SOCKS_MAX` in all. Errors: `Perm` (the filter lacks `ALLOW_NET`), `Acces` (an app without the
 /// `network` permission), `Inval`, `NoEnt` (name not found), `Again` (too many open), `Pipe` (no network).
+///
+/// With `host` `*` (ABI 1.17) it listens on `port` of every address instead, and the firewall lets
+/// connections to the port in while it does. A TCP listener takes connections: `CALL_NET_RECV` on it answers
+/// `ok 0 listening`, or `ok <n> accepted` with the text `<id> <address>:<port>` of a new connection (it counts
+/// towards the limits; none is taken while the process is at its limit). A UDP listener takes datagrams from
+/// anyone: `CALL_NET_RECV` adds the sender after the state (`ok <n> open <address>:<port>`), and `CALL_NET_SEND`
+/// answers the sender of the last datagram received (`Inval` before any). Ports below 1024 are the admin's
+/// (`Acces`); `Exist` if the port is taken (by another listener or the HTTP server).
 pub const CALL_NET_OPEN: u8 = 0xFB;
 /// `CALL_NET_SEND` id, then the raw bytes (the rest of the request after the zero byte that ends `id`, at most
 /// `NET_CHUNK_MAX`): answers `ok <n>`, the bytes taken now (0 while a TCP connection is still opening or its
@@ -359,7 +367,8 @@ pub const CALL_NET_OPEN: u8 = 0xFB;
 pub const CALL_NET_SEND: u8 = 0xFC;
 /// `CALL_NET_RECV` id, max: answers `ok <n> <state>`, a newline, then `n` raw bytes (at most `max` and
 /// `NET_CHUNK_MAX`; for UDP one datagram, or nothing). `state` is `opening`, `open`, `eof` (the peer finished
-/// sending; what it sent has been read) or `closed` (refused, reset or timed out).
+/// sending; what it sent has been read) or `closed` (refused, reset or timed out); for listeners see
+/// `CALL_NET_OPEN`.
 pub const CALL_NET_RECV: u8 = 0xFD;
 /// `CALL_NET_CLOSE` id: closes the connection (TCP sends FIN). Answers `ok`. Connections a process left open
 /// are closed when it ends. Only the process that opened a connection can use or close it (`BadF` otherwise).
