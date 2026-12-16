@@ -423,9 +423,33 @@ Programs open their own network connections through the system service (ABI 1.16
 
   The sandbox suite checks that `sandboxapp`, which does not declare `network`, is refused.
 
+### Connection tracking and a stateful firewall
+
+The firewall moved into `netproto::filter`, where it is tested on the host, and the kernel uses it on both sides
+of `netd` as before (KERNEL.md, "Firewall").
+
+- **Connection tracking.** TCP (opening, open, closing), UDP, ICMP echo, ICMP errors about a tracked connection,
+  later fragments, and DHCP answers to a broadcast. At most 2048 connections are kept, each ending after a time
+  without frames. Tracking replaces the old rule that ports 49152 and up were spared: a rule without a port no
+  longer covers the TCP or UDP frames of a tracked connection.
+- **Policies.** There is one policy per direction (`net firewall policy in|out allow|deny`). By default inbound
+  frames pass only as replies, or to a service the system listens on (the HTTP server tells the firewall its
+  port), and outbound frames pass. Policies are saved with the rules. A file from before has no policy lines and
+  loads with the defaults.
+- **Inspection.** `net firewall` shows the policies, the listening services and the counts of tracked
+  connections. `net firewall conns` lists the connections. Both are open to every user.
+- **Fix found along the way.** Resuming from sleep rebuilt the network and lost the rules, which had been loaded
+  only at boot. They are now carried over; the tracked connections are dropped.
+
+Tests:
+- 19 host tests: the default policy, replies, services, rules without ports, lifetimes, the bounded table,
+  broadcasts, ICMP errors, fragments, saving and loading, and every truncation and thousands of corrupted copies of
+  frames, which must not panic.
+- The QEMU firewall suite checks the policy, the listening service, `conns` for ping and HTTP, frames to a stopped
+  server being dropped, and a policy change being logged.
+
 Not yet (rest of §10.1):
 - listening sockets for programs;
-- connection tracking and a stateful firewall;
 - IPv6;
 - TLS;
 - interface configuration beyond DHCP;

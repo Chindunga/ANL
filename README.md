@@ -114,7 +114,7 @@ Everything below runs in QEMU only; the full list is in [CHANGELOG.md](CHANGELOG
   heap red zones, media decoding in a sandboxed `mediad` process, VT-d DMA isolation for ring-3 drivers, fuzzing and a
   [security review](docs/SECURITY-REVIEW.md).
 - **Hardware and power:** ACPI power and sleep buttons, thermal and battery discovery, idle and runtime power states, a
-  firewall (both directions, by port and network, kept across restarts) and a DNS cache.
+  stateful firewall (connection tracking, inbound denied by default, rules by port and network both ways, kept across restarts) and a DNS cache.
 - **Apps and desktop:** package updates from signed deltas with rollback, third-party developer signing
   ([App packages](docs/APP-PACKAGES.md)), a screen magnifier (Super+= / Super+- / Super+0) and fast user switching: a
   second person signs in while the first person's session keeps running in the background (`sessions`).

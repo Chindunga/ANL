@@ -9,7 +9,7 @@
 //! before it is copied to `netd`, and the files the HTTP server publishes. `Net` keeps the interface the shell
 //! commands use: its calls become requests to `netd`, and the desktop loop's `poll` moves frames, log lines
 //! and file reads. If `netd` ends, `poll` starts it again (a few times) and it asks for a new DHCP lease.
-use super::nic::{ip_str, UserNic};
+use super::nic::UserNic;
 use crate::proc;
 use crate::proc::sysabi;
 use alloc::format;
@@ -27,170 +27,12 @@ fn ticks() -> u64 { crate::arch::idt::TICKS.load(Ordering::Relaxed) }
 fn now_ms() -> u64 { ticks() * 10 }
 
 // ---------------------------------------------------------------- firewall
-/// What a rule matches.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Proto { Tcp, Udp, Icmp, Any }
-
-/// One rule. An inbound rule without a port covers ports below `EPHEMERAL` (and all of ICMP), so replies to this
-/// machine's own connections, which arrive on its ephemeral ports, still pass; an outbound one covers every port.
-/// `net` limits it to frames from (inbound) or to (outbound) an IPv4 network: address and prefix length.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Rule { pub allow: bool, pub proto: Proto, pub port: Option<u16>, pub out: bool, pub net: Option<([u8; 4], u8)> }
-
-pub const EPHEMERAL: u16 = 49152;
-const FW_RULES: usize = 32;
-
-/// IPv4 filter for frames in both directions: received frames before smoltcp sees them, and frames `netd` sends
-/// before they reach the adapter. Rules of the frame's direction are tried newest first; the first that matches
-/// decides; with none matching the frame passes. ARP and non-IPv4 frames always pass. `dirty` asks the kernel
-/// task to save the rules (`/System/Library/firewall.conf`), which are loaded again at the next start.
-#[derive(Default)]
-pub struct Firewall { pub rules: Vec<Rule>, pub passed: u64, pub dropped: u64, pub sent: u64, pub blocked: u64, pub log: Vec<String>, logged_at: u64, quiet: u64, pub dirty: bool }
+// The firewall (rules, policies, connection tracking) is `netproto::filter`, tested on the host. Received frames
+// are judged before they are copied to `netd`, and frames `netd` sends before they reach the adapter.
+pub use netproto::filter::{name, parse_policy, parse_rule, rule_words, Firewall, Proto};
 
 /// Where the rules are kept.
 pub const FW_FILE: &str = "/System/Library/firewall.conf";
-
-/// A frame as the firewall sees it.
-struct Pkt { proto: Proto, src: [u8; 4], dst: [u8; 4], port: Option<u16> }
-
-fn in_net(a: [u8; 4], (n, len): ([u8; 4], u8)) -> bool {
-    let mask = if len == 0 { 0 } else { u32::MAX << (32 - len as u32) };
-    u32::from_be_bytes(a) & mask == u32::from_be_bytes(n) & mask
-}
-
-impl Firewall {
-    /// Protocol, addresses and destination port of an IPv4 frame, or None for frames the firewall does not judge.
-    fn classify(f: &[u8]) -> Option<Pkt> {
-        if f.len() < 34 || f[12..14] != [0x08, 0x00] { return None; }
-        let ip = &f[14..];
-        let ihl = ((ip[0] & 0xF) as usize) * 4;
-        if ip[0] >> 4 != 4 || ihl < 20 || ip.len() < ihl { return None; }
-        let src = [ip[12], ip[13], ip[14], ip[15]];
-        let dst = [ip[16], ip[17], ip[18], ip[19]];
-        let first = u16::from_be_bytes([ip[6], ip[7]]) & 0x1FFF == 0;
-        let port = |t: &[u8]| if first && t.len() >= 4 { Some(u16::from_be_bytes([t[2], t[3]])) } else { None };
-        let (proto, port) = match ip[9] {
-            1 => (Proto::Icmp, None),
-            6 => (Proto::Tcp, port(&ip[ihl..])),
-            17 => (Proto::Udp, port(&ip[ihl..])),
-            _ => (Proto::Any, None),
-        };
-        Some(Pkt { proto, src, dst, port })
-    }
-
-    /// Whether `rule` covers a packet of its direction, with `addr` the far end (source in, destination out).
-    pub fn matches(rule: &Rule, proto: Proto, port: Option<u16>, addr: [u8; 4]) -> bool {
-        if rule.proto != Proto::Any && rule.proto != proto { return false; }
-        if rule.net.is_some_and(|n| !in_net(addr, n)) { return false; }
-        match (rule.port, port) {
-            (Some(p), Some(d)) => p == d,
-            (Some(_), None) => false,
-            (None, Some(d)) => rule.out || d < EPHEMERAL,
-            (None, None) => true,
-        }
-    }
-
-    fn judge(&self, p: &Pkt, out: bool) -> bool {
-        let addr = if out { p.dst } else { p.src };
-        self.rules.iter().filter(|r| r.out == out).find(|r| Self::matches(r, p.proto, p.port, addr)).is_none_or(|r| r.allow)
-    }
-
-    /// True if the received frame may go to the stack.
-    pub fn admit(&mut self, f: &[u8]) -> bool {
-        let Some(p) = Self::classify(f) else { self.passed += 1; return true };
-        if self.judge(&p, false) { self.passed += 1; return true; }
-        self.dropped += 1;
-        self.note(format!("dropped {} from {}{}", name(p.proto), ip_str(&p.src), p.port.map(|n| format!(" to port {}", n)).unwrap_or_default()));
-        false
-    }
-
-    /// True if a frame `netd` sends may go to the adapter.
-    pub fn release(&mut self, f: &[u8]) -> bool {
-        let Some(p) = Self::classify(f) else { self.sent += 1; return true };
-        if self.judge(&p, true) { self.sent += 1; return true; }
-        self.blocked += 1;
-        self.note(format!("blocked {} to {}{}", name(p.proto), ip_str(&p.dst), p.port.map(|n| format!(" port {}", n)).unwrap_or_default()));
-        false
-    }
-
-    /// At most one log line a second; the rest are counted.
-    fn note(&mut self, what: String) {
-        let t = ticks();
-        if t >= self.logged_at + 100 || self.logged_at == 0 {
-            let more = if self.quiet > 0 { format!(" ({} more since the last line)", self.quiet) } else { String::new() };
-            self.log.push(format!("firewall: {}{}", what, more));
-            self.logged_at = t;
-            self.quiet = 0;
-        } else { self.quiet += 1; }
-    }
-
-    /// Adds a rule in front of the others (the newest decides), replacing one with the same match. False if the
-    /// list is full.
-    pub fn add(&mut self, r: Rule) -> bool {
-        self.rules.retain(|x| (x.proto, x.port, x.out, x.net) != (r.proto, r.port, r.out, r.net));
-        if self.rules.len() >= FW_RULES { return false; }
-        self.rules.insert(0, r);
-        self.dirty = true;
-        true
-    }
-
-    /// The rules as saved: one a line, oldest first, in the words `net firewall` takes.
-    pub fn save_text(&self) -> String {
-        let mut s = String::from("# AuroraOS firewall rules (net firewall); the last line is checked first\n");
-        for r in self.rules.iter().rev() { s.push_str(&rule_words(r)); s.push('\n'); }
-        s
-    }
-    /// Loads saved rules; returns how many were taken (lines that do not parse are skipped).
-    pub fn load_text(&mut self, text: &str) -> usize {
-        let mut n = 0;
-        for l in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-            let w: Vec<&str> = l.split_whitespace().collect();
-            if let Ok(r) = parse_rule(&w) { if self.add(r) { n += 1; } }
-        }
-        self.dirty = false;
-        n
-    }
-}
-
-/// A rule in the words `net firewall` takes: `allow|deny [in|out] tcp|udp|icmp|any [port] [from|to addr[/len]]`.
-pub fn rule_words(r: &Rule) -> String {
-    let mut s = format!("{} {} {}", if r.allow { "allow" } else { "deny" }, if r.out { "out" } else { "in" }, name(r.proto));
-    if let Some(p) = r.port { s.push_str(&format!(" {}", p)); }
-    if let Some((a, l)) = r.net { s.push_str(&format!(" {} {}/{}", if r.out { "to" } else { "from" }, ip_str(&a), l)); }
-    s
-}
-/// Parses the words after `net firewall`, as `rule_words` writes them.
-pub fn parse_rule(w: &[&str]) -> Result<Rule, &'static str> {
-    let (allow, mut w) = match w.split_first() { Some((&"allow", r)) => (true, r), Some((&"deny", r)) => (false, r), _ => return Err("a rule starts with allow or deny") };
-    let mut out = false;
-    match w.first() { Some(&"in") => w = &w[1..], Some(&"out") => { out = true; w = &w[1..]; } _ => {} }
-    let Some(proto) = w.first().and_then(|p| parse_proto(p)) else { return Err("the protocol is tcp, udp, icmp or any") };
-    w = &w[1..];
-    let mut port = None;
-    if let Some(p) = w.first().filter(|p| p.bytes().all(|c| c.is_ascii_digit())) {
-        match p.parse::<u16>() { Ok(p) if p != 0 && proto != Proto::Icmp => port = Some(p), _ => return Err("the port is 1 to 65535 (not for icmp)") }
-        w = &w[1..];
-    }
-    let mut net = None;
-    if let [dir, addr] = w {
-        if (*dir == "from" && out) || (*dir == "to" && !out) || (*dir != "from" && *dir != "to") { return Err("inbound rules take from, outbound rules take to"); }
-        net = Some(parse_net(addr).ok_or("the address is a.b.c.d or a.b.c.d/len")?);
-        w = &[];
-    }
-    if !w.is_empty() { return Err("usage: net firewall allow|deny [in|out] tcp|udp|icmp|any [port] [from|to a.b.c.d[/len]]"); }
-    Ok(Rule { allow, proto, port, out, net })
-}
-fn parse_net(s: &str) -> Option<([u8; 4], u8)> {
-    let (a, l) = match s.split_once('/') { Some((a, l)) => (a, l.parse::<u8>().ok().filter(|l| *l <= 32)?), None => (s, 32) };
-    let mut o = [0u8; 4];
-    let mut parts = a.split('.');
-    for b in o.iter_mut() { *b = parts.next()?.parse().ok()?; }
-    if parts.next().is_some() { return None; }
-    Some((o, l))
-}
-
-pub fn name(p: Proto) -> &'static str { match p { Proto::Tcp => "tcp", Proto::Udp => "udp", Proto::Icmp => "icmp", Proto::Any => "any" } }
-pub fn parse_proto(s: &str) -> Option<Proto> { match s { "tcp" => Some(Proto::Tcp), "udp" => Some(Proto::Udp), "icmp" => Some(Proto::Icmp), "any" => Some(Proto::Any), _ => None } }
 
 // ---------------------------------------------------------------- netd
 /// The network account: owns no files.
@@ -328,7 +170,7 @@ impl Net {
         let mut woke = false;
         while self.rx_wr.wrapping_sub(c.rx_rd) < ipc::SLOTS as u32 {
             let Some(f) = self.nic.recv() else { break };
-            if f.len() < 14 || f.len() > ipc::FRAME_MAX || !self.firewall.admit(&f) { continue; }
+            if f.len() < 14 || f.len() > ipc::FRAME_MAX || !self.firewall.admit(&f, now_ms()) { continue; }
             let mut slot = Vec::with_capacity(8 + f.len());
             slot.extend_from_slice(&(f.len() as u32).to_le_bytes());
             slot.extend_from_slice(&[0; 4]);
@@ -351,7 +193,7 @@ impl Net {
             if (14..=ipc::FRAME_MAX).contains(&len) {
                 let mut f = vec![0u8; len];
                 if !proc::peek(self.pid, at + 8, &mut f) { self.tx_bad += 1; }
-                else if self.firewall.release(&f) { self.nic.send(&f); }
+                else if self.firewall.release(&f, now_ms()) { self.nic.send(&f); }
             } else { self.tx_bad += 1; }
             self.tx_rd = self.tx_rd.wrapping_add(1);
         }
@@ -560,13 +402,15 @@ impl Net {
 
     pub fn start_server(&mut self, port: u16) -> Result<(), String> {
         self.ask(ipc::OP_SERVE, [0, port as u64, 0], &[], 100)?;
+        if let Some(old) = self.serve.take() { self.firewall.listen(Proto::Tcp, old.port, false); }
+        self.firewall.listen(Proto::Tcp, port, true);
         self.serve = Some(Server { port, hits: 0, log: Vec::new() });
         Ok(())
     }
 
     pub fn stop_server(&mut self) {
         let _ = self.ask(ipc::OP_UNSERVE, [0; 3], &[], 100);
-        self.serve = None;
+        if let Some(old) = self.serve.take() { self.firewall.listen(Proto::Tcp, old.port, false); }
     }
 }
 

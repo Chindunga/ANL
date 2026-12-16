@@ -377,20 +377,44 @@ impl Hw {
             _ => {}
         }
         if args.first() == Some(&"firewall") {
-            use crate::drivers::stack::{parse_rule, rule_words, EPHEMERAL};
+            use crate::drivers::stack::{parse_policy, parse_rule, rule_words, Firewall};
+            let now = crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed) * 10;
             let fw = &mut n.firewall;
+            let pol = |deny: bool| if deny { "deny" } else { "allow" };
             return match &args[1..] {
                 [] | ["status"] => {
-                    let mut v = alloc::vec![format!("{}Firewall (IPv4, both directions; kept in {})", aush_head(), crate::drivers::stack::FW_FILE)];
-                    if fw.rules.is_empty() { v.push(String::from("  no rules: everything passes")); }
+                    let mut v = alloc::vec![format!("{}Firewall (IPv4, both directions, connection tracking; kept in {})", aush_head(), crate::drivers::stack::FW_FILE)];
+                    v.push(format!("  policy   in {}, out {}{}", pol(fw.deny_in), pol(fw.deny_out),
+                        if fw.deny_in { "  (replies to this machine's connections and listening services pass)" } else { "" }));
+                    if !fw.services.is_empty() {
+                        let s: Vec<String> = fw.services.iter().map(|(p, port)| format!("{} {}", crate::drivers::stack::name(*p), port)).collect();
+                        v.push(format!("  listen   {}", s.join(", ")));
+                    }
+                    if fw.rules.is_empty() { v.push(String::from("  no rules")); }
                     for (i, r) in fw.rules.iter().enumerate() {
-                        let note = if r.port.is_none() && !r.out { format!(" (ports below {})", EPHEMERAL) } else { String::new() };
+                        let note = if r.port.is_none() && matches!(r.proto, crate::drivers::stack::Proto::Tcp | crate::drivers::stack::Proto::Udp) { " (new connections)" } else { "" };
                         v.push(format!("  {:>2}  {}{}", i + 1, rule_words(r), note));
                     }
-                    v.push(format!("{}  in: {} frame(s) passed, {} dropped; out: {} sent, {} blocked; the first matching rule decides, otherwise a frame passes", aush_dim(), fw.passed, fw.dropped, fw.sent, fw.blocked));
+                    v.push(format!("  tracked  {} connection(s) now, {} since start, {} dropped to make room; {} frame(s) passed as replies", fw.flow_count(), fw.flows_seen, fw.flows_evicted, fw.tracked));
+                    v.push(format!("{}  in: {} frame(s) passed, {} dropped; out: {} sent, {} blocked; the first matching rule decides, then tracking, then the policy", aush_dim(), fw.passed, fw.dropped, fw.sent, fw.blocked));
                     v
                 }
-                ["reset"] => { fw.rules.clear(); fw.dirty = true; alloc::vec![String::from("firewall: every rule removed; everything passes")] }
+                ["conns"] | ["connections"] => {
+                    let mut v = alloc::vec![format!("{}Tracked connections ({})", aush_head(), fw.flow_count())];
+                    for (k, f) in fw.flows().take(40) { v.push(format!("  {}", Firewall::flow_words(k, f, now))); }
+                    if fw.flow_count() > 40 { v.push(format!("  ... and {} more", fw.flow_count() - 40)); }
+                    if fw.flow_count() == 0 { v.push(String::from("  none")); }
+                    v
+                }
+                ["reset"] => { fw.reset(); alloc::vec![String::from("firewall: every rule removed; policy in deny, out allow")] }
+                ["policy", ..] => match parse_policy(&args[1..]) {
+                    Err(e) => alloc::vec![format!("firewall: {}", e)],
+                    Ok((out, deny)) => {
+                        fw.set_policy(out, deny);
+                        crate::serial::write_line(&format!("[ ok ] firewall: policy {} {}", if out { "out" } else { "in" }, pol(deny)));
+                        alloc::vec![format!("firewall: policy in {}, out {}", pol(fw.deny_in), pol(fw.deny_out))]
+                    }
+                },
                 [verb @ ("allow" | "deny"), ..] => {
                     let _ = verb;
                     match parse_rule(&args[1..]) {
@@ -402,7 +426,7 @@ impl Hw {
                         }
                     }
                 }
-                _ => alloc::vec![String::from("usage: net firewall [status | reset | allow|deny [in|out] tcp|udp|icmp|any [port] [from|to a.b.c.d[/len]]]")],
+                _ => alloc::vec![String::from("usage: net firewall [status | conns | reset | policy in|out allow|deny | allow|deny [in|out] tcp|udp|icmp|any [port] [from|to a.b.c.d[/len]]]")],
             };
         }
         if args.first() == Some(&"serve") {
@@ -509,8 +533,11 @@ impl Hw {
     }
 
     pub fn resume_net(&mut self, log: &mut dyn FnMut(String)) {
-        let Some(previous) = self.nic.as_ref() else { return };
+        let Some(previous) = self.nic.as_mut() else { return };
         let port = previous.serve.as_ref().map(|s| s.port);
+        // The rules and policies stay; connections tracked before the sleep do not.
+        let mut firewall = core::mem::take(&mut previous.firewall);
+        firewall.forget();
         let mac = previous.nic.mac;
         crate::udrv::nic_reset();
         let ticks = || crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
@@ -519,6 +546,8 @@ impl Hw {
         let driver = crate::udrv::nic_name().0;
         if !crate::udrv::nic_acked() { log(format!("[fail] resume: {} driver did not come back", driver)); self.nic = None; return; }
         let mut n = Net::new(nic::UserNic::new(mac));
+        firewall.services.clear();
+        n.firewall = firewall;
         let ok = n.dhcp(5000);
         n.events.clear();
         log(if ok { format!("[ ok ] resume: {} back, DHCP lease {}", driver, nic::ip_str(&n.ip)) } else { format!("[warn] resume: {} back, no DHCP lease", driver) });

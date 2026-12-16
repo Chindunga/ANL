@@ -3070,7 +3070,7 @@ def iommu_smoke():
 
 
 def firewall_smoke():
-    """Inbound IPv4 firewall: rules drop and pass frames before the stack sees them; only the admin changes them."""
+    """IPv4 firewall: rules, policies and connection tracking judge frames both ways; only the admin changes them."""
     import urllib.request, urllib.error
     def require(pat, after=0, t=60):
         m = wait_for(pat, after, t)
@@ -3111,6 +3111,20 @@ def firewall_smoke():
         require(r"out:    1  deny in icmp", n, 10); require(r"out:    2  allow in tcp 80", n, 10)
         q.run("net firewall reset", r"every rule removed")
         q.run("net ping 10.0.2.2", r"out:   reply from 10\.0\.2\.2: seq 3")
+        # Connection tracking: inbound frames pass only as replies to this machine or to a listening service.
+        n = q.mark(); q.run("net firewall", r"out:   policy   in deny, out allow")
+        require(r"out:   listen   tcp 80", n, 10); require(r"out:   tracked  [1-9]\d* connection\(s\) now", n, 10)
+        q.run("net firewall conns", r"out:   icmp id \d+ -> 10\.0\.2\.2 \(open\)")
+        if get("/welcome.txt") != 200: failures.append("firewall: no HTTP to the listening service under policy in deny")
+        q.run("net firewall conns", r"out:   tcp port 80 <- 10\.0\.2\.2:\d+ \((open|closing)\)")
+        n = q.mark(); q.run("net serve stop", r"http server stopped")
+        if get("/welcome.txt") != 0: failures.append("firewall: HTTP answered after the server stopped")
+        require(r"\[deny\] firewall: dropped tcp from 10\.0\.2\.2 to port 80", n, 20)
+        q.run("net firewall policy in allow", r"out: firewall: policy in allow, out allow")
+        n = q.mark(); q.run("net firewall policy in deny", r"out: firewall: policy in deny, out allow")
+        require(r"\[ ok \] firewall: policy in deny", n, 10)
+        q.run("net serve 80", r"out: [^\n]*http server listening")
+        if get("/welcome.txt", 15) != 200: failures.append("firewall: no HTTP after the server started again")
         # Source addresses: a rule for another network does not touch the host's replies; one for the host does.
         q.run("net firewall deny in icmp from 192.168.0.0/16", r"out: firewall: deny in icmp from 192\.168\.0\.0/16 \(rule 1 of 1\)")
         q.run("net ping 10.0.2.2", r"out:   reply from 10\.0\.2\.2: seq 3")

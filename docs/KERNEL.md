@@ -1133,25 +1133,38 @@ network namespaces.
 ## Firewall and DNS cache
 
 Frames from the network card pass an IPv4 filter before they reach the stack, and frames `netd` sends pass it
-before they reach the card (`drivers/stack.rs`, `Firewall`, in the kernel, on both sides of `netd`). Only the
-admin can change it; other users get "only the admin can change the firewall".
+before they reach the card (`netproto::filter`, tested on the host, used from `drivers/stack.rs` on both sides of
+`netd`). Only the admin can change it; other users get "only the admin can change the firewall" (`status` and
+`conns` are open to everyone).
 
 | Command | Effect |
 |---|---|
-| `net firewall` or `net firewall status` | Rules in order, frames passed and dropped in each direction |
+| `net firewall` or `net firewall status` | Policies, listening services, rules in order, tracked connections, frames passed and dropped each way |
+| `net firewall conns` | The tracked connections (40 at most shown): protocol, ports, direction, stage, frames, time left |
 | `net firewall allow\|deny [in\|out] tcp\|udp\|icmp\|any [port] [from\|to a.b.c.d[/len]]` | Adds a rule in front of the others, replacing one with the same match (32 at most) |
-| `net firewall reset` | Removes every rule |
+| `net firewall policy in\|out allow\|deny` | What happens to frames no rule and no tracked connection decides (default: in deny, out allow) |
+| `net firewall reset` | Removes every rule and returns the policies to their defaults |
 
-A rule is inbound unless it says `out`. The first rule of a frame's direction that matches it decides; a frame
-that no rule matches passes, and so do ARP and other non-IPv4 frames. A rule with a port matches that destination
-port only (the first fragment carries it). An inbound rule without a port matches ports below 49152, so a
-`deny tcp` still lets replies to the system's own connections in; an outbound one matches every port. `from`
-(inbound) and `to` (outbound) limit a rule to frames from or to one network (a bare address is /32). Dropped
-frames are counted and reported as `[deny] firewall: dropped ...` (inbound) or `blocked ...` (outbound) in the
-kernel log, one line a second at most, with the number since the last line.
+A frame is judged in this order. ARP and other non-IPv4 frames pass. Then the rules of the frame's direction (a rule
+is inbound unless it says `out`): the first that matches decides. A rule with a port matches that destination port
+(the first fragment carries it); a rule without a port does not cover TCP or UDP frames of a tracked connection,
+so `deny tcp` stops new connections from outside without cutting the replies to the system's own; ICMP rules cover
+every ICMP frame. With no rule matching, frames of a tracked connection pass, and so do ICMP errors about one and
+later fragments from a host with one. Then inbound frames to a port a service of the system listens on (the HTTP
+server, `net serve`) pass, and the policy decides the rest. `from` (inbound) and `to` (outbound) limit a rule to
+frames from or to one network (a bare address is /32). Dropped frames are counted and reported as
+`[deny] firewall: dropped ...` (inbound) or `blocked ...` (outbound) in the kernel log, one line a second at most,
+with the number since the last line.
 
-Every change is saved to `/System/Library/firewall.conf` (one rule a line, in the words above, oldest first) and
-the rules are loaded from it when the network starts (`firewall: N rule(s) loaded`).
+Connections are tracked from their first frame that passes: any outbound frame but an RST (so connections open
+before a restart are picked up), an inbound TCP SYN, UDP datagram or ICMP echo request. A DHCP request to the
+broadcast address is answered by whoever replies. Entries end after a time without frames: TCP 30 s until
+answered, then 30 minutes, 10 s after a FIN or RST; UDP 60 s, 180 s once answered; ICMP echo 30 s. At most 2048
+are kept; the one nearest its end makes room. Tracking is forgotten across a sleep; rules and policies are kept.
+
+Every change is saved to `/System/Library/firewall.conf` (the two policies, then one rule a line in the words
+above, oldest first) and loaded when the network starts (`firewall: N rule(s) loaded`). A file without policy
+lines gets the defaults.
 
 `net dns <name>` answers from a cache in `netd` when it can. netd asks the DHCP server's resolver itself over UDP
 (`netproto::dns`: a random message id, two tries of 2.5 s, CNAME chains and name compression followed, every read
