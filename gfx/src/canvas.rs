@@ -61,16 +61,31 @@ pub struct Canvas {
     pub w: usize,
     pub h: usize,
     pub px: Vec<u32>,
+    /// Drawing is limited to `[x0, x1) x [y0, y1)` (the whole canvas unless [`Canvas::set_clip`] narrowed it).
+    /// Every drawing operation below honours it, pixel for pixel: a clipped draw leaves the same pixels inside
+    /// the clip as an unclipped one, and touches none outside it. Reads (`blur_region`) are not clipped.
+    clip: (usize, usize, usize, usize),
 }
 
 impl Canvas {
     pub fn new(w: usize, h: usize, c: Color) -> Self {
-        Self { w, h, px: vec![c; w * h] }
+        Self { w, h, px: vec![c; w * h], clip: (0, 0, w, h) }
     }
+
+    /// Limits drawing to the rectangle `(x0, y0, x1, y1)` (clamped to the canvas), or lifts the limit.
+    pub fn set_clip(&mut self, r: Option<(usize, usize, usize, usize)>) {
+        self.clip = match r {
+            Some((x0, y0, x1, y1)) => { let (x1, y1) = (x1.min(self.w), y1.min(self.h)); (x0.min(x1), y0.min(y1), x1, y1) }
+            None => (0, 0, self.w, self.h),
+        };
+    }
+    pub fn clip(&self) -> (usize, usize, usize, usize) { self.clip }
+    fn clipped(&self) -> bool { self.clip != (0, 0, self.w, self.h) }
 
     #[inline]
     pub fn blend(&mut self, x: i32, y: i32, c: Color, a: f32) {
-        if x < 0 || y < 0 || x as usize >= self.w || y as usize >= self.h || a <= 0.0 {
+        let (cx0, cy0, cx1, cy1) = self.clip;
+        if x < cx0 as i32 || y < cy0 as i32 || x >= cx1 as i32 || y >= cy1 as i32 || a <= 0.0 {
             return;
         }
         let i = y as usize * self.w + x as usize;
@@ -78,8 +93,9 @@ impl Canvas {
     }
 
     pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: Color, a: f32) {
-        for yy in y.max(0)..(y + h).min(self.h as i32) {
-            for xx in x.max(0)..(x + w).min(self.w as i32) {
+        let (cx0, cy0, cx1, cy1) = self.clip;
+        for yy in y.max(cy0 as i32)..(y + h).min(cy1 as i32) {
+            for xx in x.max(cx0 as i32)..(x + w).min(cx1 as i32) {
                 self.blend(xx, yy, c, a);
             }
         }
@@ -93,10 +109,11 @@ impl Canvas {
         color: impl Fn(f32, f32) -> Color,
         a: f32,
     ) {
-        let y0 = floorf(bx.1).max(0.0) as i32;
-        let y1 = ceilf(bx.3).min(self.h as f32) as i32;
-        let x0 = floorf(bx.0).max(0.0) as i32;
-        let x1 = ceilf(bx.2).min(self.w as f32) as i32;
+        let (cx0, cy0, cx1, cy1) = self.clip;
+        let y0 = floorf(bx.1).max(cy0 as f32) as i32;
+        let y1 = ceilf(bx.3).min(cy1 as f32) as i32;
+        let x0 = floorf(bx.0).max(cx0 as f32) as i32;
+        let x1 = ceilf(bx.2).min(cx1 as f32) as i32;
         for py in y0..y1 {
             for px in x0..x1 {
                 let (fx, fy) = (px as f32 + 0.5, py as f32 + 0.5);
@@ -158,10 +175,11 @@ impl Canvas {
     /// Soft drop shadow for a rounded rectangle.
     pub fn shadow(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, blur: f32, c: Color, a: f32) {
         let e = blur * 1.5;
-        let y0 = floorf(y - e).max(0.0) as i32;
-        let y1 = ceilf(y + h + e).min(self.h as f32) as i32;
-        let x0 = floorf(x - e).max(0.0) as i32;
-        let x1 = ceilf(x + w + e).min(self.w as f32) as i32;
+        let (cx0, cy0, cx1, cy1) = self.clip;
+        let y0 = floorf(y - e).max(cy0 as f32) as i32;
+        let y1 = ceilf(y + h + e).min(cy1 as f32) as i32;
+        let x0 = floorf(x - e).max(cx0 as f32) as i32;
+        let x1 = ceilf(x + w + e).min(cx1 as f32) as i32;
         for py in y0..y1 {
             for px in x0..x1 {
                 let d = sd_rrect(px as f32 + 0.5, py as f32 + 0.5, x, y, w, h, r);
@@ -196,11 +214,12 @@ impl Canvas {
     /// starting at bx0,by0 with row width bw).
     pub fn glass_pre(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, blurred: &[u32], bx0: usize, by0: usize, bw: usize,
                      tint: Color, ta: f32) {
-        let x0 = (floorf(x).max(bx0 as f32) as usize).min(self.w);
-        let y0 = (floorf(y).max(by0 as f32) as usize).min(self.h);
-        let x1 = (ceilf(x + w) as usize).min(self.w).min(bx0 + bw);
+        let (cx0, cy0, cx1, cy1) = self.clip;
+        let x0 = (floorf(x).max(bx0 as f32) as usize).max(cx0).min(cx1);
+        let y0 = (floorf(y).max(by0 as f32) as usize).max(cy0).min(cy1);
+        let x1 = (ceilf(x + w) as usize).min(cx1).min(bx0 + bw);
         let bh = if bw == 0 { 0 } else { blurred.len() / bw };
-        let y1 = (ceilf(y + h) as usize).min(self.h).min(by0 + bh);
+        let y1 = (ceilf(y + h) as usize).min(cy1).min(by0 + bh);
         let ia = (ta.clamp(0.0, 1.0) * 255.0) as u32;
         let inner = r + 1.0;
         for yy in y0..y1 {
@@ -223,11 +242,12 @@ impl Canvas {
     /// Copies `src` onto this canvas at (dx, dy), using `mask` (0..255) as
     /// coverage. Used to composite cached window bodies with rounded corners.
     pub fn blit_masked(&mut self, src: &Canvas, mask: &[u8], dx: i32, dy: i32) {
+        let (cx0, cy0, cx1, cy1) = self.clip;
         for sy in 0..src.h {
             let ty = dy + sy as i32;
-            if ty < 0 || ty >= self.h as i32 { continue; }
-            let sx0 = (-dx).max(0) as usize;
-            let sx1 = (self.w as i32 - dx).min(src.w as i32).max(0) as usize;
+            if ty < cy0 as i32 || ty >= cy1 as i32 { continue; }
+            let sx0 = (cx0 as i32 - dx).max(0) as usize;
+            let sx1 = (cx1 as i32 - dx).min(src.w as i32).max(0) as usize;
             if sx0 >= sx1 { continue; }
             let drow = ty as usize * self.w;
             let srow = sy * src.w;
@@ -245,16 +265,17 @@ impl Canvas {
     /// which is covered by the window body anyway.
     pub fn shade(&mut self, alpha: &[u8], aw: usize, dx: i32, dy: i32, hole: (usize, usize, usize, usize)) {
         let ah = if aw == 0 { 0 } else { alpha.len() / aw };
+        let (cx0, cy0, cx1, cy1) = self.clip;
         for sy in 0..ah {
             let ty = dy + sy as i32;
-            if ty < 0 || ty >= self.h as i32 { continue; }
+            if ty < cy0 as i32 || ty >= cy1 as i32 { continue; }
             let in_hole_row = sy >= hole.1 && sy < hole.3;
             let drow = ty as usize * self.w;
-            let sx0 = (-dx).max(0) as usize;
-            let sx1 = (self.w as i32 - dx).min(aw as i32).max(0) as usize;
+            let sx0 = (cx0 as i32 - dx).max(0) as usize;
+            let sx1 = (cx1 as i32 - dx).min(aw as i32).max(0) as usize;
             let mut sx = sx0;
             while sx < sx1 {
-                if in_hole_row && sx == hole.0 { sx = hole.2.max(sx + 1); continue; }
+                if in_hole_row && sx >= hole.0 && sx < hole.2 { sx = hole.2; continue; }
                 let a = alpha[sy * aw + sx] as u32;
                 if a != 0 {
                     let di = drow + (dx + sx as i32) as usize;
@@ -270,10 +291,10 @@ impl Canvas {
         let sh = if sw == 0 { 0 } else { alpha.len() / sw };
         for sy in 0..sh {
             let ty = dy + sy as i32;
-            if ty < 0 || ty >= self.h as i32 { continue; }
+            if ty < self.clip.1 as i32 || ty >= self.clip.3 as i32 { continue; }
             for sx in 0..sw {
                 let tx = dx + sx as i32;
-                if tx < 0 || tx >= self.w as i32 { continue; }
+                if tx < self.clip.0 as i32 || tx >= self.clip.2 as i32 { continue; }
                 let a = alpha[sy * sw + sx] as u32;
                 if a == 0 { continue; }
                 let i = ty as usize * self.w + tx as usize;
@@ -286,7 +307,8 @@ impl Canvas {
     }
 
     pub fn copy_rect_from(&mut self, src: &Canvas, x0: usize, y0: usize, x1: usize, y1: usize) {
-        let (x1, y1) = (x1.min(self.w).min(src.w), y1.min(self.h).min(src.h));
+        let (x0, y0) = (x0.max(self.clip.0), y0.max(self.clip.1));
+        let (x1, y1) = (x1.min(self.clip.2).min(src.w), y1.min(self.clip.3).min(src.h));
         if x0 >= x1 { return; }
         for y in y0..y1 {
             let o = y * self.w;
@@ -295,6 +317,7 @@ impl Canvas {
     }
 
     pub fn blit_from(&mut self, src: &Canvas) {
+        if self.clipped() { let (x0, y0, x1, y1) = self.clip; return self.copy_rect_from(src, x0, y0, x1, y1); }
         self.px.copy_from_slice(&src.px);
     }
 }
@@ -329,5 +352,68 @@ pub fn box_blur(buf: &mut [u32], w: usize, h: usize, r: usize) {
         let col: Vec<u32> = (0..h).map(|y| buf[y * w + x]).collect();
         pass(&|i| col[i], h, &mut line[..h]);
         for y in 0..h { buf[y * w + x] = line[y]; }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One scene of every drawing operation the compositor uses.
+    fn scene(cv: &mut Canvas, base: &Canvas, body: &Canvas, mask: &[u8], shadow: &[u8]) {
+        cv.blit_from(base);
+        cv.shade(shadow, 60, 10, 12, (8, 8, 52, 40));
+        cv.blit_masked(body, mask, 18, 20);
+        cv.fill_rect(0, 0, 200, 16, 0x203040, 0.9);
+        cv.fill_rrect(30.5, 70.2, 90.0, 30.0, 8.0, 0xff8800, 0.8);
+        cv.stroke_rrect(25.0, 65.0, 100.0, 40.0, 10.0, 3.0, 0xffffff, 1.0);
+        cv.fill_circle(150.0, 90.0, 20.0, 0x00ff00, 0.6);
+        cv.line(5.0, 110.0, 190.0, 30.0, 2.5, 0x0000ff, 1.0);
+        cv.shadow(120.0, 20.0, 50.0, 30.0, 6.0, 10.0, 0, 0.4);
+        cv.glass(100.0, 60.0, 80.0, 40.0, 12.0, 4, 0x808080, 0.5);
+        cv.draw_sprite(&[0x40_40_40; 64], &[128; 64], 8, 60, 50);
+    }
+
+    #[test]
+    fn clipped_drawing_matches_unclipped_inside_and_touches_nothing_outside() {
+        let (w, h) = (200, 120);
+        let mut base = Canvas::new(w, h, 0);
+        for (i, p) in base.px.iter_mut().enumerate() { *p = (i as u32).wrapping_mul(2654435761) & 0xffffff; }
+        let mut body = Canvas::new(40, 30, 0x334455);
+        for (i, p) in body.px.iter_mut().enumerate() { *p ^= i as u32 * 7; }
+        let mask: Vec<u8> = (0..40 * 30).map(|i| [0u8, 255, 128, 255][i % 4]).collect();
+        let shadow: Vec<u8> = (0..60 * 50).map(|i| (i % 251) as u8).collect();
+        let mut full = Canvas::new(w, h, 0);
+        scene(&mut full, &base, &body, &mask, &shadow);
+        for clip in [(0, 0, w, h), (13, 7, 97, 61), (90, 50, 200, 120), (0, 100, 200, 120), (55, 0, 56, 120), (199, 119, 200, 120)] {
+            let mut part = Canvas::new(w, h, 0xdead);
+            part.set_clip(Some(clip));
+            scene(&mut part, &base, &body, &mask, &shadow);
+            // glass() blurs what is under its rectangle: that must be composed already, as the compositor ensures
+            // by growing the clip to cover it. Compare outside the glass rectangle unless the clip covers it.
+            let covers_glass = clip.0 <= 100 && clip.1 <= 60 && clip.2 >= 180 && clip.3 >= 100;
+            for y in 0..h {
+                for x in 0..w {
+                    let inside = x >= clip.0 && x < clip.2 && y >= clip.1 && y < clip.3;
+                    let glass = (100..180).contains(&x) && (60..100).contains(&y);
+                    let i = y * w + x;
+                    if !inside { assert_eq!(part.px[i], 0xdead, "drawn outside the clip at {},{} (clip {:?})", x, y, clip); }
+                    else if covers_glass || !glass { assert_eq!(part.px[i], full.px[i], "differs at {},{} (clip {:?})", x, y, clip); }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clip_is_clamped_and_lifted() {
+        let mut c = Canvas::new(10, 10, 0);
+        c.set_clip(Some((5, 5, 50, 50)));
+        assert_eq!(c.clip(), (5, 5, 10, 10));
+        c.set_clip(Some((20, 20, 30, 30)));
+        c.fill_rect(0, 0, 10, 10, 1, 1.0);
+        assert!(c.px.iter().all(|p| *p == 0));
+        c.set_clip(None);
+        c.fill_rect(0, 0, 10, 10, 1, 1.0);
+        assert!(c.px.iter().all(|p| *p == 1));
     }
 }

@@ -67,7 +67,13 @@ up the device and redraws everything.
 1. **Damage tracking**: done as described above. Next: more sources report precise damage (toasts, the
    Find panel, window moves as old plus new rectangle).
 2. **Explicit surfaces**: window bodies become retained surfaces with their own damage. The software
-   renderer stays the reference.
+   renderer stays the reference. *Started 2026-12-16:* window bodies were already retained canvases redrawn
+   only when marked. Composition of the desktop layer (`compose_under`) is now limited to the bounds of
+   the damage: `Canvas::set_clip` bounds every drawing operation, and a clipped operation gives the same
+   pixels inside the clip as an unclipped one (host test in `canvas.rs`). The shelf blurs what lies under
+   it, so a clip that touches it grows to cover it. The clip is skipped when it would cover 3/4 of the
+   screen or more. Test images compare every 4th clipped composition with a full one and log any
+   difference; the main QEMU run fails on one. Still to do: per-window damage inside a body.
 3. **Compositor and window manager split inside `desktopd`.** The compositor handles composition,
    clipping, damage and layer order. The window manager handles focus, placement, stacking policy and
    decorations. Composition then redraws only the damaged rectangles instead of the whole layer.

@@ -219,6 +219,9 @@ pub struct Desktop {
     /// Test builds: check after each render with partial damage that nothing changed outside it.
     pub verify_damage: bool,
     pub damage_misses: u64,
+    /// Compositions limited to the damage, and (test images) checks of one against a full composition.
+    pub clipped_composes: u64,
+    compose_checks: u64,
     backdrop: Option<(Vec<u32>, usize, usize, usize)>,
     /// Human-readable events for the kernel's serial log.
     pub trace: Vec<String>,
@@ -252,7 +255,7 @@ impl Desktop {
             find_open: false, query: String::new(), sel: 0, hits: Vec::new(),
             user: p.user_name(), admin: p.is_admin(), home,
             cursor: (w as i32 / 2, h as i32 / 2), zoom: 1, sprite, saved, saved_at: None, drag: None, resize: None, button: false,
-            under_dirty: true, damage: Damage::new(w as u32, h as u32), marks: 0, verify_damage: false, damage_misses: 0, backdrop: None, trace: Vec::new(), shelf_focus: None, keyboard_window: false,
+            under_dirty: true, damage: Damage::new(w as u32, h as u32), marks: 0, verify_damage: false, damage_misses: 0, clipped_composes: 0, compose_checks: 0, backdrop: None, trace: Vec::new(), shelf_focus: None, keyboard_window: false,
             locked: None, lock_bg: None, toast: None, dark: false, now: 0, last_input: 0, idle_ms: IDLE_LOCK_MS,
         };
         d.term.push(format!("{}Aura Shell ready. Type `calls` to list every command.", crate::provider::style::DIM));
@@ -1795,7 +1798,47 @@ impl Desktop {
         win.dirty = false;
     }
 
+    /// Where `under` must be composed again: the bounds of the damage, or everything (None). The shelf is frosted
+    /// glass that blurs what lies beneath its whole rectangle, so a clip touching it grows to cover it (and the
+    /// label and shadow around it); everything else is drawn pixel by pixel and clips exactly.
+    fn compose_clip(&self) -> Option<(usize, usize, usize, usize)> {
+        if self.damage.is_full() || self.damage.is_empty() { return None; }
+        let b = self.damage.bounds()?;
+        let (mut x0, mut y0, mut x1, mut y1) = (b.x0 as usize, b.y0 as usize, (b.x1 as usize).min(self.w), (b.y1 as usize).min(self.h));
+        let (_, sy, _, _) = chrome::shelf_layout(self.w as f32, self.h as f32);
+        let zone = (sy as usize).saturating_sub(48);
+        if y1 > zone { x0 = 0; x1 = self.w; y0 = y0.min(zone); y1 = self.h; }
+        if x0 >= x1 || y0 >= y1 { return None; }
+        // Not worth it when most of the screen is involved anyway.
+        if (x1 - x0) * (y1 - y0) * 4 >= self.w * self.h * 3 { return None; }
+        Some((x0, y0, x1, y1))
+    }
+
     fn compose_under(&mut self) {
+        let clip = self.compose_clip();
+        self.compose_layers(clip);
+        if let Some((x0, y0, x1, y1)) = clip {
+            self.clipped_composes += 1;
+            if self.clipped_composes == 1 {
+                self.trace.push(format!("compose: clipped to {}x{} of {}x{}", x1 - x0, y1 - y0, self.w, self.h));
+            }
+            // Test images: now and then, the clipped result must equal a full composition.
+            if self.verify_damage && self.clipped_composes % 4 == 1 {
+                let clipped = self.under.px.clone();
+                self.compose_layers(None);
+                self.compose_checks += 1;
+                let diff = clipped.iter().zip(self.under.px.iter()).position(|(a, b)| a != b);
+                if let Some(i) = diff {
+                    let n = clipped.iter().zip(self.under.px.iter()).filter(|(a, b)| a != b).count();
+                    self.trace.push(format!("compose: {} pixels differ from a full composition, first at {},{} (clip {},{} {}x{})",
+                        n, i % self.w, i / self.w, x0, y0, x1 - x0, y1 - y0));
+                }
+            }
+        }
+    }
+
+    fn compose_layers(&mut self, clip: Option<(usize, usize, usize, usize)>) {
+        self.under.set_clip(clip);
         self.under.blit_from(&self.wall);
         let top = self.wins.iter().rposition(|w| !w.min);
         let tm = self.idx(App::TaskManager).filter(|&i| !self.wins[i].min);
@@ -1854,6 +1897,7 @@ impl Desktop {
         let app = self.focused().map(|a| a.name()).unwrap_or("Aurora");
         let info = BarInfo { app, clock: &self.clock, find_open: self.find_open, accent: self.accent, user: &self.user, admin: self.admin };
         chrome::bar(&mut self.under, &mut self.fonts, &info, wf);
+        self.under.set_clip(None);
         self.under_dirty = false;
         self.backdrop = None;
     }
