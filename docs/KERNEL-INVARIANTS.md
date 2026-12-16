@@ -149,7 +149,7 @@ confirms every other CPU has flushed.
 | Item | Status |
 |---|---|
 | Debug-build lock-held counter to check §1 "lending CPU 0" at run time | Done in test images (`klock.rs`) |
-| Audit `chan.rs`, `shm.rs`, `swap.rs`, `video.rs`, service ports | Done except `usnd`, `uchr`, `player` ports, see §7 |
+| Audit `chan.rs`, `shm.rs`, `swap.rs`, `video.rs`, service ports | Done, see §7 |
 | Concurrency stress test: many threads of one process mapping, unmapping and paging out on all CPUs | `threadmem`: 3 workers mapping, filling, checking and unmapping while the main thread pages out (memory suite) |
 | Replace raw-pointer `Space` access (S-1) | Not started (R-16) |
 
@@ -165,7 +165,7 @@ confirms every other CPU has flushed.
 | `udesk.rs` (desktop port) | No defect. Rectangles from `desktopd` are clamped to the picture and empty ones skipped before copying; presentation clamps again. Picture size is capped by `SCREEN_MAX_SIDE`. |
 | `ublk.rs` (block port) | No defect. Requests are range-checked; waits have timeouts and notice a driver that ended. The `IO` lock is held while spinning on the driver, but nothing under it dozes. |
 | `pwrport.rs` (powerd port) | One fix (§1: start without the lock). The control block is accepted only with the right magic and version. |
-| `usnd.rs`, `uchr.rs`, `player.rs` | Not audited yet. |
+| `usnd.rs`, `uchr.rs`, `player.rs` | No defect. Ring positions from the drivers and `mediad` are taken modulo the ring size; a producer more than one ring ahead is resynchronised; driver log text is reduced to printable ASCII before it is cut, so a cut cannot split a character; Player pictures are capped (`PICTURE_MAX_SIDE`, `PICTURE_MAX_PIXELS`) before the copy; sound is moved only up to the ring size. |
 
 Still open in `chan.rs`: there is no per-user channel quota. One user holding
 handles to many live channels can still reach the system-wide limit (risk
