@@ -1,0 +1,100 @@
+# Architecture and ownership map
+
+Roadmap Phase 0, task "architecture and ownership map". This page lists each
+subsystem, where it runs, what it is responsible for, what it depends on, and
+who maintains it. Interfaces between the parts are in
+[INTERFACES.md](INTERFACES.md). The measured state is in
+[BASELINE.md](BASELINE.md).
+
+**Maintainers:** the project has one maintainer, the repository owner, plus
+AI-assisted sessions. No subsystem has a second reviewer. The roadmap's
+review and ownership requirements are open for every row (see
+[RISKS.md](RISKS.md), R-12). The **Owner** column below names the *role* that
+should own each area when there are more people. **Proposed** means no one
+holds that role yet.
+
+## Layers
+
+```
+ ring 3   apps (aush, Files, Notes, Player, Terminal, third-party .app)
+          desktopd (compositor + WM)   mediad (sandboxed decoders)
+          initd ─┬─ notifyd  logd  configd  powerd  netd  fsd
+                 └─ drivers: ahci nvme hda xhci/ehci/uhci ps2 e1000 rtl8139
+                    virtio-net virtio-gpu radeon-rv100 uart lpt intel-hsw-probe
+ ─────────────── syscalls (ABI 1.14, 75 calls) / channels / shared memory ───
+ ring 0   scheduler + processes (proc, smp)   memory (paging, heap, swap, shm)
+          IPC (chan, fslock)   driver brokers (udrv, uirq, ublk, uchr, uusb,
+          usnd, ups2, nic, udesk, ufs, pwrport)   security (measure, entropy,
+          iommu, signing check, AuraFS root keys)   boot (UEFI, ACPI, PCI)
+ firmware UEFI → AuroraOS boot selector → kernel (signed PE)
+```
+
+## Kernel (ring 0)
+
+| Subsystem | Files | Responsibility | Depends on | Owner role |
+|---|---|---|---|---|
+| Boot and entry | `kernel/src/main.rs`, `arch/` (gdt, idt, pic, pe) | UEFI hand-off, KASLR relocation, kernel main loop, early console | UEFI, `paging`, `heap` | Kernel core (proposed) |
+| Memory | `paging.rs`, `heap.rs`, `swap.rs`, `shm.rs` | Page tables, W^X, hardened heap, compressed and disk swap, named shared memory | boot | Kernel core |
+| Processes and scheduling | `proc.rs`, `smp.rs` | Address spaces, threads, signals, nice and real-time classes, wait queues, CPU placement (APs plus CPU 0 when the kernel task dozes) | memory, `arch` | Kernel core |
+| IPC | `chan.rs`, `fslock.rs` | Channels with handles, file locks, change watches | proc | Kernel core |
+| Driver brokers | `udrv.rs`, `uirq.rs`, `ublk.rs`, `uchr.rs`, `uusb.rs`, `usnd.rs`, `ups2.rs`, `drivers/nic.rs` | Give a signed ring-3 driver its BARs, DMA memory and interrupts; forward block, character, USB, sound, input and Ethernet traffic | proc, `iommu`, PCI | Drivers (proposed) |
+| Service ports | `udesk.rs`, `ufs.rs`, `pwrport.rs`, `drivers/stack.rs`, `player.rs` | Kernel side of desktopd, fsd, powerd, netd and the Player; versioned IPC (magic + version checks) | chan, shm | Per-service owner |
+| Display | `video.rs` | GOP framebuffer or the virtio-gpu/radeon driver path; damage-limited presentation | udrv | Graphics |
+| Hardware discovery | `hw.rs`, `drivers/pci.rs`, `pci_caps.rs`, `drivers/acpi.rs`, `acpi_events.rs`, `hotplug.rs`, `runtime_pm.rs` | PCI enumeration and binding, ACPI tables and events, PCIe hot plug, D3hot | boot | Hardware enablement |
+| Power | `power.rs`, `rtc.rs` | ACPI S3 sleep and wake, RTC wake alarm | ACPI, pwrport | Hardware enablement |
+| Security | `measure.rs`, `entropy.rs`, `iommu.rs`, `drivers/tpm.rs`, `drivers/usb4_auth.rs`, `intel_media/dmar.rs` | Measured boot (PCRs), entropy pool, VT-d DMA isolation, TPM 2.0 TIS, USB4 tunnel policy | ACPI, PCI | Security (proposed) |
+| Legacy in-kernel drivers | `ata.rs`, `serial.rs`, `keyboard.rs`, `mouse.rs` | ATA PIO test disk, COM1 debug console, scancode decoding | — | Drivers |
+| Accounting | `telemetry.rs`, `iosched.rs` | Resource counters, IO ordering | proc | Kernel core |
+| Intel media probe | `intel_media.rs` | Haswell VCS completion probe only (no command buffers) | PCI | Graphics |
+
+## Platform services (ring 3)
+
+| Program | Source | Responsibility | Talks to | Owner role |
+|---|---|---|---|---|
+| initd | `userland/src/bin/initd.rs`, crate `initd/` | Service tree, restart policy, shutdown order, unit files (`userland/units/`) | kernel (spawn, exit notices), all daemons | Services |
+| notifyd, logd, configd | `userland/src/bin/*.rs` | Notifications, log file, configuration store | initd | Services |
+| powerd | `userland/src/bin/powerd.rs`, crate `powerd/` | Sleep/wake state machine, assertions, power domains | `pwrport` | Hardware enablement |
+| netd | `userland/src/bin/netd.rs`, crates `netproto/`, `wgproto/` | smoltcp stack, DHCP, DNS, HTTP server, WireGuard, firewall | `drivers/stack.rs`, NIC drivers | Networking (proposed) |
+| fsd | `userland/src/bin/fsd.rs`, crate `vfs/` | FAT, exFAT, ext, NTFS, ISO, APFS parsers; encrypted AuraFS volumes | `ufs.rs`, block drivers | Storage |
+| desktopd | `userland/src/bin/desktopd.rs`, crate `gfx/` | Desktop, window manager, renderer, damage | `udesk.rs` | Graphics |
+| mediad | `userland/src/bin/mediad.rs`, crate `media/` | Sandboxed audio and video decoding | `player.rs` | Graphics/media |
+| aush | `userland/src/bin/aush.rs`, crate `aush/` | Shell, command list, app launch | kernel syscalls | Userland |
+| Ring-3 drivers | `ahci nvme hda xhci ehci uhci ps2 e1000 rtl8139 virtio-net virtio-gpu radeon-rv100 uart lpt intel-hsw-probe` in `userland/src/bin/` | Device programming under broker limits; IOMMU-confined DMA | driver brokers | Drivers |
+
+## Shared crates (host-testable)
+
+| Crate | Used by | Responsibility |
+|---|---|---|
+| `abi/` | kernel and userland | Syscall numbers, IPC message layouts and versions |
+| `aurafs/` | kernel (root), fsd, aurafs-tool | Native file system: extents, checksummed inodes, spheres, encryption |
+| `crypto/` | kernel, netd, apppkg | CSPRNG, AEAD, Argon2id, HKDF, X25519, Ed25519 |
+| `apppkg/` | kernel, aush | App packages, permissions, signing, restart policy |
+| `drvpack/` | kernel, build | Signed driver packages (`.adp`) |
+| `tpm2/` | kernel | TPM 2.0 command encoding, quotes, event log |
+| `coredump/` | kernel | ELF core files for crashed programs |
+| `udsp/` | search | Per-user search index |
+| `boot-selector/` | firmware stage | UEFI boot selector (not a host package) |
+| `fuzz/` | CI | Parser and syscall fuzz targets |
+| `tools/` | host | Image signing, preview renderer, ABI docs, AuraFS tool, WireGuard peer, USB4 Linux helper |
+
+## Trust boundaries
+
+1. **Firmware → boot selector → kernel:** a signed PE. Measured into TPM PCRs
+   when a TPM is present.
+2. **Kernel → ring-3 drivers:** a driver runs only if its signed package
+   matches a PCI ID. It reaches only its own BARs and DMA memory, and with VT-d
+   the device itself is confined.
+3. **Kernel → services:** every IPC port checks magic and version and treats
+   the peer as untrusted. A service crash is restarted by initd and does not
+   panic the kernel.
+4. **Kernel/services → apps:** manifest permissions, unveil path limits, MAC
+   labels and audit records.
+
+## Known structural debts
+
+- `main.rs` (3156 lines) and `proc.rs` (3587 lines) hold too many
+  responsibilities. `main.rs` still contains the kernel shell glue and many
+  test hooks. Split candidates are tracked in [RISKS.md](RISKS.md).
+- Four legacy drivers stay in ring 0 (ATA PIO, COM1, scancode decoding, the
+  Haswell probe). They are small and polling-only, but they are kernel code.
+- No subsystem has a named second maintainer or a code-owners file.

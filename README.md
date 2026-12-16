@@ -52,7 +52,8 @@ in smoltcp (TCP/IP and a small HTTP server for `/public`) and miniz_oxide +
 crc32fast for gzip. See [Security](#security).
 
 Last checked on 2026-12-14, after a project-wide review, with QEMU 8.2.2 and OVMF
-2024.02 (no KVM). `cargo test` passes 253 host tests. The ten-boot
+2024.02 (no KVM). `cargo test` passes 253 host tests (305 on 2026-12-16; the
+measured baseline and its logs are in [BASELINE.md](docs/BASELINE.md)). The ten-boot
 `./scripts/qemu-test.sh` passes apart from three things this machine limits:
 - S3 resume: with this QEMU/OVMF pair the firmware never reaches the waking
   vector and cold-boots instead, at older commits too. The test records a
@@ -85,15 +86,15 @@ attached; the fourth boot sleeps and wakes twice, and every disk, including the 
 open-source components, including HTTP requests from the host; the sixth checks
 encryption at rest, Argon2id unlock, admin escrow, PIN lockout, signed and
 tampered programs, and NX/SMEP/SMAP), and
-`cargo test` passes (75 tests: 22 for the file system layer, 6 for the media
-decoders, and an Argon2id known-answer test against the argon2-cffi reference).
+the host tests include file system and media decoder tests and an Argon2id
+known-answer test against the argon2-cffi reference.
 
 ## What's new since 0.11.0 (unreleased)
 
 Everything below runs in QEMU only; the full list is in [CHANGELOG.md](CHANGELOG.md), and
 [docs/GAPS.md](docs/GAPS.md) marks each item present, partial or missing against mature systems.
 
-- **Kernel interface (ABI 1.2 to 1.9):** processes and threads (`spawn`, `wait`, `thread`, `futex`), signals, process groups and
+- **Kernel interface (ABI 1.2 to 1.14):** processes and threads (`spawn`, `wait`, `thread`, `futex`), signals, process groups and
   sessions, nice values and an admin-only real-time class, `mmap` with demand paging, copy-on-write, shared and file mappings,
   huge pages and swap, channels, pipes and local sockets, per-process system-call filters (`restrict`) and path limits
   (`unveil`), a clock page, `setuid` and an admin rights prompt. The [system-call reference](docs/SYSCALLS.md) is generated
