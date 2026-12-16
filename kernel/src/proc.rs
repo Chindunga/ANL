@@ -1351,7 +1351,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             match nr {
                 sysabi::SYS_CHAN_CREATE | sysabi::SYS_PIPE_CREATE => {
                     if !sp.user_buffer(f.rdi, 8, true) { f.rax = Errno::Fault.ret(); return rsp; }
-                    let made = if nr == sysabi::SYS_PIPE_CREATE { crate::chan::pipe(group) } else { crate::chan::create(group) };
+                    let made = if nr == sysabi::SYS_PIPE_CREATE { crate::chan::pipe(group, uid) } else { crate::chan::create(group, uid) };
                     f.rax = match made {
                         Ok((a, b)) => {
                             let mut out = [0u8; 8];

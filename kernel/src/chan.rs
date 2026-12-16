@@ -31,12 +31,13 @@ enum Kind {
     /// A named local socket listener; only side 0 exists.
     Listen { name: Vec<u8>, owner: u32, public: bool, pending: VecDeque<Pending> },
 }
-struct Chan { q: [VecDeque<Msg>; 2], s: [VecDeque<u8>; 2], bytes: [usize; 2], open: [bool; 2], kind: Kind }
+/// `uid` made the channel (the connector for a socket connection): it counts against that user's quota.
+struct Chan { q: [VecDeque<Msg>; 2], s: [VecDeque<u8>; 2], bytes: [usize; 2], open: [bool; 2], kind: Kind, uid: u32 }
 
 impl Chan {
-    fn new(kind: Kind) -> Chan {
+    fn new(kind: Kind, uid: u32) -> Chan {
         let one = matches!(kind, Kind::Listen { .. });
-        Chan { q: [VecDeque::new(), VecDeque::new()], s: [VecDeque::new(), VecDeque::new()], bytes: [0, 0], open: [true, !one], kind }
+        Chan { q: [VecDeque::new(), VecDeque::new()], s: [VecDeque::new(), VecDeque::new()], bytes: [0, 0], open: [true, !one], kind, uid }
     }
 }
 
@@ -120,29 +121,38 @@ fn collect_unreachable(st: &mut State) -> Vec<u32> {
     chans
 }
 
-/// Room for one more channel, collecting unreachable ones first if the table is full.
-fn room(st: &mut State) -> Result<(), Errno> {
-    if st.chans.len() >= sysabi::CHANNELS_MAX { let _ = collect_unreachable(st); }
-    if st.chans.len() >= sysabi::CHANNELS_MAX { Err(Errno::NoMem) } else { Ok(()) }
+/// Channels one user account may hold at once (half the system's): accounts start at uid 1000; the admin and
+/// the system services (uids below 1000) are held only by the system-wide limit. Without it one user holding
+/// live channels could leave none for the services (risk R-17).
+pub const USER_CHANNELS: usize = sysabi::CHANNELS_MAX / 2;
+pub const FIRST_USER_UID: u32 = 1000;
+
+fn held_by(st: &State, uid: u32) -> usize { st.chans.values().filter(|c| c.uid == uid).count() }
+
+/// Room for one more channel for `uid`, collecting unreachable ones first if a limit is reached.
+fn room(st: &mut State, uid: u32) -> Result<(), Errno> {
+    let full = |st: &State| st.chans.len() >= sysabi::CHANNELS_MAX || (uid >= FIRST_USER_UID && held_by(st, uid) >= USER_CHANNELS);
+    if full(st) { let _ = collect_unreachable(st); }
+    if full(st) { Err(Errno::NoMem) } else { Ok(()) }
 }
 
-fn new_id(st: &mut State, kind: Kind) -> u32 {
+fn new_id(st: &mut State, kind: Kind, uid: u32) -> u32 {
     let mut id = st.next;
     while id == 0 || st.chans.contains_key(&id) { id = id.wrapping_add(1); }
     st.next = id.wrapping_add(1);
-    st.chans.insert(id, Chan::new(kind));
+    st.chans.insert(id, Chan::new(kind, uid));
     id
 }
 
 /// Makes a channel; returns its two handles.
-pub fn create(group: u32) -> Result<(u32, u32), Errno> { create_kind(group, false) }
+pub fn create(group: u32, uid: u32) -> Result<(u32, u32), Errno> { create_kind(group, uid, false) }
 /// Makes a pipe; returns (read handle, write handle).
-pub fn pipe(group: u32) -> Result<(u32, u32), Errno> { create_kind(group, true).map(|(w, r)| (r, w)) }
+pub fn pipe(group: u32, uid: u32) -> Result<(u32, u32), Errno> { create_kind(group, uid, true).map(|(w, r)| (r, w)) }
 
-fn create_kind(group: u32, pipe: bool) -> Result<(u32, u32), Errno> {
+fn create_kind(group: u32, uid: u32, pipe: bool) -> Result<(u32, u32), Errno> {
     let mut st = ST.lock();
-    room(&mut st)?;
-    let id = new_id(&mut st, if pipe { Kind::Stream { oneway: true } } else { Kind::Msg });
+    room(&mut st, uid)?;
+    let id = new_id(&mut st, if pipe { Kind::Stream { oneway: true } } else { Kind::Msg }, uid);
     let a = install(&mut st, group, End { chan: id, side: 0 });
     let b = a.and_then(|_| install(&mut st, group, End { chan: id, side: 1 }));
     match (a, b) {
@@ -276,11 +286,11 @@ pub fn listen(group: u32, uid: u32, name: &[u8], public: bool) -> Result<u32, Er
     if name.is_empty() || name.len() > NAME_MAX || name.contains(&0) { return Err(Errno::Inval); }
     let mut st = ST.lock();
     if st.names.contains_key(name) { return Err(Errno::Exist); }
-    room(&mut st)?;
+    room(&mut st, uid)?;
     let mut key = Vec::new();
     key.try_reserve_exact(name.len()).map_err(|_| Errno::NoMem)?;
     key.extend_from_slice(name);
-    let id = new_id(&mut st, Kind::Listen { name: key.clone(), owner: uid, public, pending: VecDeque::new() });
+    let id = new_id(&mut st, Kind::Listen { name: key.clone(), owner: uid, public, pending: VecDeque::new() }, uid);
     match install(&mut st, group, End { chan: id, side: 0 }) {
         Ok(h) => { st.names.insert(key, id); Ok(h) }
         Err(e) => { st.chans.remove(&id); Err(e) }
@@ -299,8 +309,8 @@ pub fn connect(group: u32, pid: u32, uid: u32, name: &[u8]) -> Result<(u32, u32)
         }
         _ => return Err(Errno::NoEnt),
     }
-    room(&mut st)?;
-    let id = new_id(&mut st, Kind::Stream { oneway: false });
+    room(&mut st, uid)?;
+    let id = new_id(&mut st, Kind::Stream { oneway: false }, uid);
     let h = match install(&mut st, group, End { chan: id, side: 0 }) { Ok(h) => h, Err(e) => { st.chans.remove(&id); return Err(e); } };
     if let Some(Chan { kind: Kind::Listen { pending, .. }, .. }) = st.chans.get_mut(&lid) {
         if pending.try_reserve(1).is_err() { table(&mut st, group)[h as usize] = None; st.chans.remove(&id); return Err(Errno::NoMem); }

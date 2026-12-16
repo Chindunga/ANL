@@ -167,7 +167,9 @@ confirms every other CPU has flushed.
 | `pwrport.rs` (powerd port) | One fix (§1: start without the lock). The control block is accepted only with the right magic and version. |
 | `usnd.rs`, `uchr.rs`, `player.rs` | No defect. Ring positions from the drivers and `mediad` are taken modulo the ring size; a producer more than one ring ahead is resynchronised; driver log text is reduced to printable ASCII before it is cut, so a cut cannot split a character; Player pictures are capped (`PICTURE_MAX_SIDE`, `PICTURE_MAX_PIXELS`) before the copy; sound is moved only up to the ring size. |
 
-Still open in `chan.rs`: there is no per-user channel quota. One user holding
-handles to many live channels can still reach the system-wide limit (risk
-R-17).
+Per-user quota (added 2026-12-16): a channel counts against the user who made
+it (for a socket connection, the connector). An account (uid ≥ 1000) may hold
+at most `USER_CHANNELS` = 128, half the system-wide limit; the admin and the
+system services are held only by that limit. Risk R-17 is reduced; a QEMU test
+at the quota is still missing.
 
