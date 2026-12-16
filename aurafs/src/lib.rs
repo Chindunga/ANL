@@ -2293,6 +2293,136 @@ mod tests {
         assert!(outcomes[0] > 0 && outcomes[2] > 0, "{:?}", outcomes);
     }
 
+    // ------------------------------------------------------------- fault injection (roadmap Sprint 2)
+
+    /// Records every write and flush, in order, so a test can rebuild what any crash would have left on disk.
+    enum Ev { Write(u64, Vec<u8>), Flush }
+    struct Recorder { disk: RamDisk, log: Vec<Ev> }
+    impl BlockDevice for Recorder {
+        fn block_count(&self) -> u64 { self.disk.block_count() }
+        fn read_block(&mut self, n: u64, b: &mut [u8]) -> Result<()> { self.disk.read_block(n, b) }
+        fn write_block(&mut self, n: u64, b: &[u8]) -> Result<()> { self.log.push(Ev::Write(n, b.to_vec())); self.disk.write_block(n, b) }
+        fn flush(&mut self) -> Result<()> { self.log.push(Ev::Flush); Ok(()) }
+    }
+
+    /// The workload every fault test runs: a new three-block file and an edit of an existing one.
+    fn fault_workload<D: BlockDevice>(fs: &mut AuraFs<D>, new: &[u8]) -> (Result<()>, Result<()>) {
+        (fs.write_file(&ALICE, "/home/alice/new.bin", new, false), fs.write_file(&ALICE, "/home/alice/notes.md", b"edited", false))
+    }
+
+    /// After any fault the volume must mount, check clean, and hold each file either as before or as written.
+    fn assert_old_or_new(disk: RamDisk, new: &[u8], what: &str) -> (bool, bool) {
+        let mut fs = AuraFs::mount(disk, 6).unwrap_or_else(|e| panic!("{what}: mount {e:?}"));
+        let rep = fs.check().unwrap();
+        assert!(rep.errors.is_empty(), "{what}: {:?}", rep.errors);
+        let made = match fs.read_file(&ALICE, "/home/alice/new.bin") {
+            Ok(d) => { assert_eq!(d, new, "{what}: new.bin"); true }
+            Err(e) => { assert_eq!(e, FsError::NotFound, "{what}: new.bin"); false }
+        };
+        let n = fs.read_file(&ALICE, "/home/alice/notes.md").unwrap_or_else(|e| panic!("{what}: notes {e:?}"));
+        assert!(n == b"hello" || n == b"edited", "{what}: notes {:?}", n);
+        (made, n == b"edited")
+    }
+
+    /// Small deterministic generator, so a failing case can be rerun.
+    fn lcg(x: &mut u64) -> u64 { *x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); *x >> 33 }
+
+    #[test]
+    fn survives_reordered_writes_between_flushes() {
+        // A drive with a volatile cache may persist any subset of the writes since the last flush, in any order.
+        let base = vol().into_device().data;
+        let new = std::vec![7u8; BLOCK * 3 + 5];
+        let mut fs = AuraFs::mount(Recorder { disk: RamDisk::from_bytes(base.clone()), log: Vec::new() }, 5).unwrap();
+        let (a, b) = fault_workload(&mut fs, &new);
+        a.unwrap(); b.unwrap();
+        let log = fs.into_device().log;
+        let flushes = log.iter().filter(|e| matches!(e, Ev::Flush)).count();
+        assert!(flushes >= 2, "the workload must flush ({flushes})");
+        let mut cases = 0;
+        for cut in 0..=log.len() {
+            // Everything before the last flush at or before `cut` is stable; later writes may or may not be.
+            let stable_to = log[..cut].iter().rposition(|e| matches!(e, Ev::Flush)).map_or(0, |i| i + 1);
+            for seed in 0..6u64 {
+                let mut disk = RamDisk::from_bytes(base.clone());
+                for e in &log[..stable_to] { if let Ev::Write(n, d) = e { disk.write_block(*n, d).unwrap(); } }
+                let mut x = seed ^ (cut as u64) << 8;
+                let mut pending: Vec<&Ev> = log[stable_to..cut].iter().collect();
+                // Persist a random subset in a random order (later picks overwrite earlier ones).
+                for i in (1..pending.len()).rev() { let j = (lcg(&mut x) as usize) % (i + 1); pending.swap(i, j); }
+                for e in pending { if let Ev::Write(n, d) = e { if lcg(&mut x) % 2 == 0 { disk.write_block(*n, d).unwrap(); } } }
+                assert_old_or_new(disk, &new, &format!("cut {cut} seed {seed}"));
+                cases += 1;
+            }
+        }
+        assert!(cases > 50);
+    }
+
+    /// Fails writes with an I/O error: the `fail` numbered writes (0-based), or every write from `from` on.
+    struct FailingWrites { disk: RamDisk, writes: usize, fail: Option<usize>, from: Option<usize> }
+    impl BlockDevice for FailingWrites {
+        fn block_count(&self) -> u64 { self.disk.block_count() }
+        fn read_block(&mut self, n: u64, b: &mut [u8]) -> Result<()> { self.disk.read_block(n, b) }
+        fn write_block(&mut self, n: u64, b: &[u8]) -> Result<()> {
+            let i = self.writes;
+            self.writes += 1;
+            if self.fail == Some(i) || self.from.is_some_and(|f| i >= f) { return Err(FsError::Io); }
+            self.disk.write_block(n, b)
+        }
+    }
+
+    #[test]
+    fn io_errors_at_every_write_leave_a_consistent_volume() {
+        let base = vol().into_device().data;
+        let new = std::vec![3u8; BLOCK * 3 + 9];
+        let mut probe = AuraFs::mount(FailingWrites { disk: RamDisk::from_bytes(base.clone()), writes: 0, fail: None, from: None }, 5).unwrap();
+        let at_mount = probe.device().writes;
+        let _ = fault_workload(&mut probe, &new);
+        let writes = probe.device().writes - at_mount;
+        for k in 0..writes {
+            // The device dies at write k: the call reports the error and nothing that follows reaches the disk.
+            let mut fs = AuraFs::mount(FailingWrites { disk: RamDisk::from_bytes(base.clone()), writes: 0, fail: None, from: None }, 5).unwrap();
+            fs.device().from = Some(at_mount + k);
+            let (a, b) = fault_workload(&mut fs, &new);
+            assert!(a.is_err() || b.is_err(), "dead at write {k}: an error must be reported");
+            assert_old_or_new(fs.into_device().disk, &new, &format!("dead at write {k}"));
+
+            // One write fails and the device recovers: the program carries on, then syncs.
+            let mut fs = AuraFs::mount(FailingWrites { disk: RamDisk::from_bytes(base.clone()), writes: 0, fail: None, from: None }, 5).unwrap();
+            fs.device().fail = Some(at_mount + k);
+            let (a, b) = fault_workload(&mut fs, &new);
+            assert!(a.is_err() || b.is_err(), "write {k} failed: an error must be reported");
+            let later = fs.write_file(&ALICE, "/home/alice/later.txt", b"after the error", false);
+            let _ = fs.sync();
+            let disk = fs.into_device().disk;
+            assert_old_or_new(RamDisk::from_bytes(disk.data.clone()), &new, &format!("write {k} failed"));
+            let mut fs = AuraFs::mount(disk, 6).unwrap();
+            if later.is_ok() {
+                assert_eq!(fs.read_file(&ALICE, "/home/alice/later.txt").unwrap(), b"after the error", "write {k} failed: a later write that succeeded was lost");
+            }
+        }
+    }
+
+    #[test]
+    fn torn_sector_writes_are_detected_or_harmless() {
+        // A power cut in the middle of a 4 KiB write: only its first sectors reach the medium.
+        let base = vol().into_device().data;
+        let new = std::vec![5u8; BLOCK * 3 + 1];
+        let mut fs = AuraFs::mount(Recorder { disk: RamDisk::from_bytes(base.clone()), log: Vec::new() }, 5).unwrap();
+        let (a, b) = fault_workload(&mut fs, &new);
+        a.unwrap(); b.unwrap();
+        let log = fs.into_device().log;
+        for (i, e) in log.iter().enumerate() {
+            let Ev::Write(n, d) = e else { continue };
+            for sectors in [1usize, 4, 7] {
+                let mut disk = RamDisk::from_bytes(base.clone());
+                for e in &log[..i] { if let Ev::Write(n, d) = e { disk.write_block(*n, d).unwrap(); } }
+                let at = *n as usize * BLOCK;
+                disk.data[at..at + sectors * 512].copy_from_slice(&d[..sectors * 512]);
+                assert_old_or_new(disk, &new, &format!("write {i} torn after {sectors} sectors"));
+            }
+        }
+    }
+
     /// Models a write-back cache: only a successful flush persists writes.
     struct WriteBack {
         stable: RamDisk,
