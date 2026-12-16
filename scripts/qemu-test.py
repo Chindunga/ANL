@@ -3777,6 +3777,12 @@ if not partial_frames:
     failures.append("damage: no frame presented less than the whole screen")
 for m in re.finditer(r"damage: \d+ pixels changed outside[^\n]*", log()):
     failures.append(f"damage: {m.group(0)}")
+# Composition limited to the damage (graphics stage 2): it must happen, and (sampled in test images) give
+# the same pixels as composing the whole screen.
+if not re.search(r"compose: clipped to \d+x\d+ of \d+x\d+", log()):
+    failures.append("compose: no composition was limited to the damage")
+for m in re.finditer(r"compose: \d+ pixels differ from a full composition[^\n]*", log()):
+    failures.append(f"compose: {m.group(0)}")
 
 # Drag the Files window by its header.
 n = q.mark(); q.drag(900, 172, 780, 232); wait_for(r"wm: moved Files", n); wait_for("frame: ", n)
