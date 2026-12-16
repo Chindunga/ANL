@@ -33,20 +33,20 @@ Phase 0 exit criteria:
 
 | Work item | Status |
 |---|---|
-| Memory-management and SMP audit | In progress: locks, interrupts, user memory, shootdown ([KERNEL-INVARIANTS.md](KERNEL-INVARIANTS.md)); TLB shootdown race fixed |
-| Concurrency and lifecycle stress tests | In progress: `threadmem` with 3 workers and frame-reuse checks; ahci ended mid-write in `power-cut` |
+| Memory-management and SMP audit | QEMU tested: TLB shootdown race fixed; shared-memory unmap ordering fixed; lock rule checked at run time (`klock`), one violation found and fixed (powerd start); `wait` lost children reaped after 30 s, fixed ([KERNEL-INVARIANTS.md](KERNEL-INVARIANTS.md)) |
+| Concurrency and lifecycle stress tests | QEMU tested: `threadmem` (3 workers, frame reuse under pageout), `synctest` waits, ahci ended mid-write in `power-cut` |
 | Storage fault injection | Host tested: reordered writes, I/O errors, torn sectors (AuraFS) |
-| File system recovery after forced shutdown | QEMU test `power-cut` written (3 cuts on one disk) |
-| Record unresolved invariants and risks | In progress: R-16, KERNEL-INVARIANTS.md §6 |
+| File system recovery after forced shutdown | QEMU tested: `power-cut` (3 cuts on one disk, files whole or absent; driver restart mid-burst) |
+| Record unresolved invariants and risks | Done for this pass: R-16..R-18, KERNEL-INVARIANTS.md §6–7 |
 
 ## Sprint 3 — Security and driver boundaries
 
 | Work item | Status |
 |---|---|
 | Document DMA/IOMMU posture | Done ([DMA-POSTURE.md](DMA-POSTURE.md)); driver memory quarantine added |
-| Audit device grants and shared-buffer lifetime | In progress |
+| Audit device grants and shared-buffer lifetime | Done (DMA-POSTURE.md); kernel objects `chan`, `shm`, `swap`, `video` audited, 3 fixes (KERNEL-INVARIANTS.md §7); service ports not yet |
 | Test driver crash, revocation, restart | Existing suites (storage, display, nic-vendors); `power-cut` adds a restart mid-write |
-| Parser fuzz targets | Not started |
+| Parser fuzz targets | 7 targets existed (dns, elf, fs_image, media, packages, shell, tpm2); WireGuard receive/config target added, not yet run |
 | Security claims per hardware configuration | Started in DMA-POSTURE.md §Claims |
 
 ## Coordinated workstream: graphics
@@ -54,7 +54,7 @@ Phase 0 exit criteria:
 | Stage ([GRAPHICS.md](GRAPHICS.md)) | Status |
 |---|---|
 | 1. Damage tracking | QEMU tested |
-| 2. Retained surfaces | Not started |
+| 2. Retained surfaces | In progress: bodies retained; composition clipped to damage (host tested) |
 | 3. Compositor/WM split | Not started |
 | 4. Presentation boundary | Not started |
 | 5. App surfaces | Not started |
