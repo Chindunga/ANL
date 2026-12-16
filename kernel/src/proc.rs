@@ -1673,6 +1673,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
         sysabi::SYS_WAIT => {
             let (me, ok, bad) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid), f.rsi != 0 && !t.sp().is_some_and(|sp| sp.user_buffer(f.rsi, 8, true))) };
             if !ok { f.rax = Errno::Perm.ret(); return rsp; }
+            if f.rdx & !(sysabi::WNOHANG | sysabi::WNOTIFY | sysabi::WUNTRACED | sysabi::WCONTINUED) != 0 { f.rax = Errno::Inval.ret(); return rsp; }
             if f.rdx & sysabi::WNOTIFY != 0 { s.tasks[cur].as_mut().unwrap().notify_exit = true; f.rax = 0; return rsp; }
             if bad { f.rax = Errno::Fault.ret(); return rsp; }
             match collect_child(&mut s, me, f.rdi as u32, f.rsi, f.rdx) {

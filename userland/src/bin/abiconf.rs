@@ -42,6 +42,7 @@ fn main() -> i32 {
     c.expect("getrandom of 16 bytes", syscall(s::SYS_GETRANDOM, buf.as_mut_ptr() as u64, 16), 16);
     c.expect("kill of a process that does not exist", syscall(s::SYS_KILL, 0x7fff_fff0, 0), Errno::Srch.ret());
     c.expect("kill with an unknown signal", syscall(s::SYS_KILL, pid(), 31), Errno::Inval.ret());
+    c.expect("wait with an unknown flag", syscall4(s::SYS_WAIT, 0, 0, 0x100, 0), Errno::Inval.ret());
     c.expect("msg_send of 0 bytes", syscall4(s::SYS_MSG_SEND, pid(), buf.as_ptr() as u64, 0, 0), Errno::MsgSize.ret());
     c.expect("msg_send longer than MSG_MAX", syscall4(s::SYS_MSG_SEND, pid(), buf.as_ptr() as u64, s::MSG_MAX as u64 + 1, 0), Errno::MsgSize.ret());
     c.expect("handle_close of a handle never opened", syscall(s::SYS_HANDLE_CLOSE, 63, 0), Errno::BadF.ret());

@@ -16,7 +16,7 @@ uses it, and what tests it. Status as of commit `675281b` plus the main merge, 1
 
 | Interface | Defined in | Version | Stability | Consumers | Tests |
 |---|---|---|---|---|---|
-| System-call table: 75 calls (29 process, 13 memory, 11 IPC, 13 driver, 4 service, 3 time, 2 console) | `abi/syscall.rs` (`SYSCALLS` table, `since()`, `filter_class()`) | ABI 1.14 (`ABI_MINOR`) | Public, except driver calls (driver grant only) | `userland/src/lib.rs`, aush, every program | `aush` host tests on the table; `aurora-abidoc` (10) generates [SYSCALLS.md](SYSCALLS.md); QEMU `sysfuzz` (`abiconf`: 448 checks) and `prism` |
+| System-call table: 75 calls (29 process, 13 memory, 11 IPC, 13 driver, 4 service, 3 time, 2 console) | `abi/syscall.rs` (`SYSCALLS` table, `since()`, `filter_class()`) | ABI 1.14 (`ABI_MINOR`) | Public, except driver calls (driver grant only) | `userland/src/lib.rs`, aush, every program | `aush` host tests on the table; `aurora-abidoc` (10) generates [SYSCALLS.md](SYSCALLS.md); QEMU `sysfuzz` (`abiconf`: 449 checks, `abiold`: 27 checks of frozen ABI 1.0/1.1 behaviour) and `prism` |
 | Error codes (`Errno`) and the historic `u64::MAX` failure of pre-1.1 calls | `abi/syscall.rs` | with the ABI | Public | as above | as above |
 | Console ABI (`abi`, console read/write) | `abi/console.rs` | reports `ABI_MINOR` | Public | runtime, aush | QEMU `accessibility` (console ABI checks) |
 | ELF loading (static and static-PIE) | `abi/elf.rs` | none (format fixed by ELF) | Public | kernel loader; host fuzzer | `fuzz` target `elf` |

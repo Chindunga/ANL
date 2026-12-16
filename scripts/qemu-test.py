@@ -2696,6 +2696,14 @@ def sysfuzz_smoke():
             print("  " + m.group(0))
             for f in re.findall(r"abiconf: FAIL [^\n]*", log()[n:]): failures.append(f)
             if not re.search(r"abiconf: the kernel conforms to the system-call table", log()[n:]): failures.append("abiconf: no conformance line")
+        # An old client: ABI 1.0 and 1.1 numbers and meanings, frozen in the program (docs/ABI-POLICY.md).
+        n = q.mark(); q.run("run abiold")
+        m = wait_for(r"abiold: ABI 1\.0 and 1\.1 client on ABI 1\.\d+; (\d+) checks passed, (\d+) failed", n, 60)
+        if not m: failures.append("abiold did not finish")
+        else:
+            print("  " + m.group(0))
+            for f in re.findall(r"abiold: FAIL [^\n]*", log()[n:]): failures.append(f)
+            if m.group(2) != "0": failures.append("abiold: an old client sees a changed ABI")
         n = q.mark(); q.run("run sysfuzz")
         m = require(r"sysfuzz: 160 children in [^\n]*", n, 900)
         print("  " + m.group(0))

@@ -59,6 +59,18 @@ Phase 0 exit criteria:
 | Record reproducible failures | Ongoing in [BASELINE.md](BASELINE.md) (player A/V start-up, task-manager graph check) |
 | Reprioritize on evidence | After hardware runs |
 
+## Phase 1 §6.3 — Syscall and ABI stability
+
+| Work item | Status |
+|---|---|
+| Compatibility and deprecation policy | Done ([ABI-POLICY.md](ABI-POLICY.md)) |
+| Versioned extensible structures | Documented rules (versioned in place, sized by the caller, or fixed) |
+| User-pointer and length validation | `user_buffer` on every pointer argument; `sysfuzz` (random calls in 160 children) |
+| Consistent error semantics | 1.0 calls `u64::MAX`, 1.1+ negative POSIX errno; `wait` now refuses unknown flags like the other flag-taking calls |
+| Generated syscall documentation | Done earlier (`aurora-abidoc` from `abi/syscall.rs`) |
+| Machine-checked conformance tests | `abiconf` (every call's version and filter group, refused numbers, documented errors) |
+| Older clients against newer kernels | `abiold`: ABI 1.0/1.1 numbers and meanings frozen in the program, run in the `sysfuzz` suite. Keeping old binaries built by an older toolchain: not yet |
+
 ## Phase 1 §6.4 — Kernel concurrency and failure handling
 
 | Work item | Status |
