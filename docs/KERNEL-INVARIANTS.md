@@ -182,3 +182,30 @@ images, the spin locks held on that CPU. Example from the `hardening` suite:
 `panic context: cpu 0 of 2, uptime 21590 ms, kernel image at 0x1c2ac000, running pid 0 (kernel), 0 spin lock(s) held`.
 Still missing: a stack trace, and stopping the other CPUs.
 
+## 9. Watchdog
+
+`watchdog.rs`, checked on every CPU 0 timer tick from the start of the kernel loop:
+
+| Condition | Threshold | Report |
+|---|---|---|
+| Kernel task busy: no loop pass and no doze | 5 s | `[warn] watchdog: kernel task busy N ms without a pause in <phase>, at <rip> (image <base> + <offset>)` |
+| Kernel loop waiting: no pass although it dozes | 30 s | `[warn] watchdog: kernel loop waiting N ms in <phase>` |
+| Application CPU without a timer tick | 3 s | `[warn] watchdog: cpu C has had no timer tick for N ms` |
+
+The report runs in the interrupt: no allocation, no locks, written straight to the UART. The end of a
+kernel-task stall is logged (serial and the kernel log) at the next loop pass; the end of a CPU stall at
+the next tick that sees it. The loop phase names one of 13 steps of the main loop. The image offset can be
+looked up in the kernel ELF's symbol table. CPUs being parked for sleep are not checked.
+The watchdog only reports: there is nothing above a stuck kernel task to restart it. Counts are shown by
+the `cpu` command. Tested by `kselftest hang` and `kselftest wedge-cpu` (test images, hardening suite).
+
+## 10. Interrupt storms
+
+A ring-3 driver's device interrupts through one MSI or MSI-X vector, delivered to CPU 0 (`uirq.rs`). The
+handler counts messages per vector per 10 ms tick. At 1000 it flags a storm, and the kernel loop
+(`udrv::police_irqs`, driver-requests phase) stops the device's messages: it clears the MSI enable bit or
+sets the MSI-X function mask, for 100 ms. Five storms within 10 s leave them off until the driver
+restarts. Ring-3 drivers also wake on a timer, so a held device is served more slowly, not dropped. Legacy
+INTx lines need none of this: the handler masks the line until a driver on it sleeps.
+Known gap: a resume from S3 reprograms MSI (`rearm`) and so lifts a permanent hold.
+

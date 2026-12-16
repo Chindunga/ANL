@@ -59,6 +59,18 @@ Phase 0 exit criteria:
 | Record reproducible failures | Ongoing in [BASELINE.md](BASELINE.md) (player A/V start-up, task-manager graph check) |
 | Reprioritize on evidence | After hardware runs |
 
+## Phase 1 §6.4 — Kernel concurrency and failure handling
+
+| Work item | Status |
+|---|---|
+| Lock ordering and interrupt-context rules | Documented ([KERNEL-INVARIANTS.md](KERNEL-INVARIANTS.md) §1) |
+| Development-time lock diagnostics | Test images count spin locks held per CPU; dozing or lending CPU 0 with one held is reported (`lockcheck`), the main suite requires 0 |
+| Blocking while holding critical locks | Audited; the one violation found (power port start) fixed |
+| Interrupt storms and device timeouts | Storms: a message vector over 1000 per 10 ms tick has its device's messages held off for 100 ms, five storms in 10 s leave them off (driver polls); tested with a self-IPI storm on the root disk's AHCI vector (`kselftest storm`, about 260k/s, disk still works). INTx lines were already masked until the driver sleeps. Timeouts: block and file-system request limits (ufs), DMA fault quarantine |
+| Watchdog for stuck paths | Done: CPU 0's timer reports a kernel task busy 5 s, a loop waiting 30 s, or an application CPU without ticks for 3 s, with the loop phase and code address (`kselftest hang`, `kselftest wedge-cpu` in the hardening suite) |
+| Crash records with subsystem context | Done: panic report names CPU, uptime, image base, running task, locks held (hardening suite) |
+| Fault injection | Storage (Sprint 2); kernel/driver-facing operations beyond that not yet |
+
 ## Coordinated workstream: graphics
 
 | Stage ([GRAPHICS.md](GRAPHICS.md)) | Status |

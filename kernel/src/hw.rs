@@ -214,6 +214,10 @@ impl Hw {
             v.push(format!("  TLB shootdowns {} ({} unanswered)", crate::smp::SHOOTDOWNS.load(Relaxed), crate::smp::SHOOTDOWN_TIMEOUTS.load(Relaxed)));
             if cfg!(feature = "test-serial") { v.push(format!("  CPU 0 lent with a spin lock held {}", crate::klock::LEND_WITH_LOCK.load(Relaxed))); }
         }
+        {
+            use core::sync::atomic::Ordering::Relaxed;
+            v.push(format!("  watchdog {} kernel stall(s), {} long wait(s), {} CPU stall(s)", crate::watchdog::SPINS.load(Relaxed), crate::watchdog::WAITS.load(Relaxed), crate::watchdog::AP_STALLS.load(Relaxed)));
+        }
         v
     }
 

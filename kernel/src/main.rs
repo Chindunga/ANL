@@ -13,6 +13,7 @@ mod ata;
 mod drivers;
 mod heap;
 mod klock;
+mod watchdog;
 mod udesk;
 mod hw;
 mod paging;
@@ -2215,7 +2216,7 @@ fn ram_framebuffer(w: usize, h: usize) -> video::Framebuffer {
 }
 
 /// KASLR: where the firmware loaded the kernel, where it runs now, and the image size (all 0 if it did not move).
-static KASLR: [core::sync::atomic::AtomicU64; 3] = [const { core::sync::atomic::AtomicU64::new(0) }; 3];
+pub(crate) static KASLR: [core::sync::atomic::AtomicU64; 3] = [const { core::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// KASLR: copies the kernel image to a random free place between 16 MiB and 4 GiB (4 KiB steps, chosen with the
 /// CPU's random generator), applies the image's base relocations to the copy, and returns (old, new, size).
@@ -2308,6 +2309,33 @@ mod harden_selftest {
         crate::serial::write_line(&alloc::format!("kselftest: {}", what));
         match what {
             "stack" => { black_box(overrun(black_box(128))); }
+            // The watchdog: the kernel task spins 7 s with interrupts on; then CPU 1 spins 4 s with them off.
+            "hang" => {
+                let until = crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed) + 700;
+                while crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed) < until { core::hint::spin_loop(); }
+                crate::serial::write_line("kselftest: hang over");
+                return;
+            }
+            // An interrupt storm: self-IPIs on the first driver's message vector, until the kernel sees it.
+            "storm" => {
+                use core::sync::atomic::Ordering::Relaxed;
+                let Some(v) = crate::udrv::first_vector() else { crate::serial::write_line("kselftest: storm needs a driver with MSI"); return };
+                let ticks = &crate::arch::idt::TICKS;
+                let until = ticks.load(Relaxed) + 200;
+                let mut sent = 0u64;
+                while ticks.load(Relaxed) < until {
+                    crate::smp::lapic_write(0x300, v as u32 | 1 << 18);
+                    while crate::smp::lapic_read(0x300) & 1 << 12 != 0 { core::hint::spin_loop(); }
+                    sent += 1;
+                }
+                crate::serial::write_line(&alloc::format!("kselftest: storm of {} messages on vector {:#x} over", sent, v));
+                return;
+            }
+            "wedge-cpu" => {
+                if crate::smp::online() < 2 { crate::serial::write_line("kselftest: wedge-cpu needs two CPUs"); return; }
+                crate::watchdog::WEDGE_AP.store(400, core::sync::atomic::Ordering::Relaxed);
+                return;
+            }
             "cfi" => {
                 let right: fn(u64, u64) -> u64 = takes_two;
                 let wrong: fn(&str) -> u64 = unsafe { core::mem::transmute(black_box(right as *const ())) };
@@ -2733,8 +2761,10 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     pwrport::start(&mut session.s);
     // Desktops of sessions running in the background (fast user switching), by uid.
     let mut parked: Vec<(u32, udesk::Screen)> = Vec::new();
+    watchdog::arm();
     loop {
         telemetry::halt();
+        watchdog::pass();
         let mut redraw = if core::mem::take(&mut media_full) { Redraw::Full } else { Redraw::None };
         let bump = |r: Redraw, acc: &mut Redraw| {
             *acc = match (*acc, r) { (Redraw::Full, _) | (_, Redraw::Full) => Redraw::Full, (Redraw::Cursor, _) | (_, Redraw::Cursor) => Redraw::Cursor, _ => Redraw::None };
@@ -2765,6 +2795,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         }
         // Hot plug: mount sticks that arrived, drop the ones pulled out.
         if sync_usb_sticks(&mut session.s, rtc::read().epoch(), false) { redraw = Redraw::Full; }
+        watchdog::phase(watchdog::NETWORK);
         if session.s.host.hw.nic.is_none() {
             if let Some(mac) = udrv::nic_ready() {
                 let nic = drivers::nic::UserNic::new(mac);
@@ -2798,6 +2829,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             }
             if let Some(sv) = n.serve.as_mut() { for l in sv.log.drain(..) { serial::write_line(&l); } }
         }
+        watchdog::phase(watchdog::INPUT);
         if !usb_keys.is_empty() && !USB_KEYS_SEEN.swap(true, Ordering::Relaxed) { serial::write_line("[ ok ] usb: first keystroke received from the USB keyboard"); }
         for k in usb_keys {
             let r = desktop.handle(Event::Key(k), &mut session);
@@ -2827,6 +2859,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             let now = rtc::read().with_offset(TZ_OFFSET_MIN);
             if now.minute != last_min { last_min = now.minute; desktop.set_clock(now.bar(), &mut session); session.s.fs.set_clock_all(now.epoch()); redraw = Redraw::Full; }
         }
+        watchdog::phase(watchdog::SERVICES);
         // User-mode shell: hand it typed lines and serve its calls.
         if session.shell != u32::MAX && !proc::alive(session.shell) {
             session.shell = u32::MAX;
@@ -2903,6 +2936,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             let l = session.queue.pop_front().unwrap();
             proc::deliver_line(session.shell, &l);
         }
+        watchdog::phase(watchdog::CALLS);
         // The IO scheduler: requests best rank first, until this pass's time budget is used; the rest wait.
         proc::retry_async();
         let pass = arch::idt::TICKS.load(Ordering::Relaxed);
@@ -2917,6 +2951,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             let fx = serve(&mut session, req);
             if shell { let r = desktop.shell_effects(fx, &mut session); bump(r, &mut redraw); }
         }
+        watchdog::phase(watchdog::STORAGE);
         session.prompt_housekeeping(arch::idt::TICKS.load(Ordering::Relaxed) * 10);
         session.files_housekeeping(arch::idt::TICKS.load(Ordering::Relaxed) * 10);
         // Key rotations of encrypted disks, a few hundred blocks a pass.
@@ -2931,8 +2966,10 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             backup_at = t + 1000;
             if let Some(l) = session.s.backup_tick() { klog!("[ ok ] backup: {}", l); }
         }
+        watchdog::phase(watchdog::DESKTOP);
         let r = desktop.tick(arch::idt::TICKS.load(Ordering::Relaxed) * 10, &mut session);
         bump(r, &mut redraw);
+        watchdog::phase(watchdog::POWER);
         // Sleep requests go to powerd; it answers with a plan once its clients are ready (or the deadline passed).
         let mut plan = power::due(&mut session.s).and_then(pwrport::request);
         if plan.is_none() { plan = pwrport::poll(&mut session.s, desktop.last_input()); }
@@ -2946,7 +2983,10 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             if let Some(pb) = session.player.as_mut() { pb.stop(None); pb.ended = true; }
             redraw = Redraw::Full;
         }
+        watchdog::phase(watchdog::DRIVERS);
         udrv::serve(media_topology, &mut |l| klog!("{}", l));
+        udrv::police_irqs(&mut |l| klog!("{}", l));
+        watchdog::phase(watchdog::MEMORY);
         // Page-cache entries whose last writable mapping went away: write them back with that user's rights (the
         // write was checked when the mapping was made). The mapped bytes replace the start of the file.
         for (path, uid, data) in shm::take_writebacks() {
@@ -3039,6 +3079,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         });
         // Programs woken by the requests served above start now on an idle CPU, not at its next tick.
         proc::flush_kick();
+        watchdog::phase(watchdog::EXITS);
         session.s.host.drivers.watch(&mut |l| klog!("{}", l));
         let out = proc::collect();
         write_crash_reports(&mut session.s);
@@ -3063,6 +3104,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             bump(r, &mut redraw);
         }
         flush_service_log(&mut session.s);
+        watchdog::phase(watchdog::SESSIONS);
         // Fast user switching: a sign-in parked the previous person's desktop; show the new person's.
         if let Some(from) = session.switch.take() {
             for l in desktop.take_trace() { if TEST_SERIAL { serial::write_line(&l); } }
@@ -3095,6 +3137,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             session.s.keep_keys.retain(|u| *u != uid);
         }
         for l in desktop.take_trace() { if TEST_SERIAL { serial::write_line(&l); } }
+        watchdog::phase(watchdog::REDRAW);
         // The magnifier follows the pointer: while it is on, a pointer move redraws the whole (enlarged) screen.
         let (zoom, cursor) = (desktop.zoom(), desktop.cursor());
         if video::set_view(zoom, cursor.0, cursor.1) {
@@ -3117,6 +3160,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                 if TEST_SERIAL { serial::write_line(&format!("frame: {} ({} ms, {} rect(s), {} kpx)", desktop.status(), ms, rects.len(), px / 1000)); }
             }
         }
+        watchdog::phase(watchdog::MEDIA);
         // Media (after this pass's frame, so the pointer is already settled):
         // control requests from the Player, then one playback step.
         {
@@ -3175,7 +3219,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 }
 
 /// Allocation-free formatting for the panic path.
-mod heapless_fmt {
+pub(crate) mod heapless_fmt {
     pub struct Buf { b: [u8; 512], n: usize }
     impl Buf {
         pub fn new() -> Self { Self { b: [0; 512], n: 0 } }

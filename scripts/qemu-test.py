@@ -2751,6 +2751,29 @@ def hardening_smoke():
             if len(set(low)) < 8: failures.append(f"stack pointer offset within its page barely varies: {sorted(set(low))}")
         q.run("run hello", r"proc: hello from user mode")
         if not re.search(r"Kernel hardening: random stack cookie, KCFI type checks", log()): failures.append("no kernel hardening line at boot")
+        # The watchdog: a kernel task spinning with interrupts on, then CPU 1 stuck with them off.
+        n = q.mark(); q.type("kselftest hang")
+        m = wait_for(r"\[warn\] watchdog: kernel task busy \d+ ms without a pause in [a-z ]+, at 0x[0-9a-f]+[^\n]*", n, 30)
+        if m: print("  " + m.group(0))
+        else: failures.append("watchdog did not report a busy kernel task")
+        if not wait_for(r"kselftest: hang over", n, 30): failures.append("kselftest hang did not end")
+        if not wait_for(r"\[ ok \] watchdog: kernel task free again after \d+ ms busy", n, 30): failures.append("watchdog did not log the end of a kernel stall")
+        n = q.mark(); q.type("kselftest wedge-cpu")
+        if not wait_for(r"\[warn\] watchdog: cpu 1 has had no timer tick for \d+ ms", n, 30): failures.append("watchdog did not report a CPU without ticks")
+        if not wait_for(r"\[ ok \] watchdog: cpu 1 ticks again", n, 30): failures.append("watchdog did not see the CPU recover")
+        # An interrupt storm on the first driver's message vector: its device is held off for 100 ms, then
+        # delivers again, and the driver (the root disk's) keeps working throughout.
+        n = q.mark(); q.type("kselftest storm")
+        m = wait_for(r"kselftest: storm of (\d+) messages on vector (0x[0-9a-f]+) over", n, 30)
+        if m: print("  " + m.group(0))
+        m2 = wait_for(r"\[warn\] irq: storm on MSI(?:-X)? vector 0x[0-9a-f]+ of [^\n]*\(pid \d+\): over \d+ per second; its messages are off for 100 ms", n, 30)
+        if m2: print("  " + m2.group(0))
+        else: failures.append("interrupt storm not detected")
+        if not wait_for(r"\[ ok \] irq: MSI(?:-X)? vector 0x[0-9a-f]+ of pid \d+ delivers again", n, 30): failures.append("stormed device did not deliver again")
+        q.run("put ~/storm.txt disk still works", r"out: wrote", 15)
+        q.run("read ~/storm.txt", r"out: disk still works", 15)
+        q.run("cpu", r"out:   watchdog 1 kernel stall\(s\), \d+ long wait\(s\), 1 CPU stall\(s\)", 10)
+        q.run("run hello", r"proc: hello from user mode")
         # The kernel's own checks: each self-test must stop the machine with its named panic.
         n = q.mark(); q.type("kselftest stack")
         if not wait_for(r"KERNEL PANIC[\s\S]*kernel stack smashing detected|kernel stack smashing detected[\s\S]*KERNEL PANIC", n, 30):
@@ -3783,6 +3806,10 @@ q.run("cpu", r"out: [^\n]*features")
 # Programs use CPU 0 too while the kernel is idle (by now the process tests have kept both CPUs busy).
 if not re.search(r"out:   scheduler \d+ CPUs run programs; CPU 0 also runs them while the kernel is idle \([1-9]\d* ms so far\)", log()):
     failures.append("smp: programs never ran on CPU 0 while the kernel was idle")
+# The watchdog: a normal boot never trips it.
+m_wd = re.search(r"out:   watchdog (\d+) kernel stall\(s\), (\d+) long wait\(s\), (\d+) CPU stall\(s\)", log())
+if not m_wd: failures.append("cpu does not report the watchdog")
+elif m_wd.group(1) != "0" or m_wd.group(3) != "0": failures.append(f"watchdog tripped in a normal boot: {m_wd.group(0).strip()}")
 # TLB shootdowns: every other CPU must answer each one (an unanswered one keeps its frames in limbo).
 m_sd = re.search(r"out:   TLB shootdowns (\d+) \((\d+) unanswered\)", log())
 if not m_sd:

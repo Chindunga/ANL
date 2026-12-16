@@ -241,6 +241,10 @@ pub fn panic_context(cpu: usize) -> Option<(u32, [u8; 16])> {
     let t = s.tasks.get(*s.cur.get(cpu)?)?.as_ref()?;
     (!t.idle).then_some((t.pid, t.name))
 }
+/// The name of task `pid`, if it is alive.
+pub fn name_of(pid: u32) -> Option<String> {
+    without_interrupts(|| { let mut s = SCHED.lock(); find(&mut s, pid).map(|t| text(&t.name)) })
+}
 pub fn mark_service(pid: u32) {
     without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, pid) { t.service = true; t.prio = t.prio.max(sysabi::PRIO_HIGH as u8); } })
 }
@@ -259,6 +263,7 @@ pub fn doze() {
     }
     // `sti; hlt` with nothing in between: a doorbell interrupt that arrives now still ends the halt.
     x86_64::instructions::interrupts::enable_and_hlt();
+    crate::watchdog::dozed();
     KDOZE.store(false, Ordering::Release);
     BELL.store(false, Ordering::Release);
 }
@@ -461,6 +466,9 @@ extern "sysv64" fn timer_rust(rsp: u64) -> u64 {
     crate::entropy::add(ticks);
     update_time_page(ticks);
     crate::arch::pic::eoi(0);
+    // The watchdog looks at the interrupted code only when it is the kernel task's (ring 0, not dozing).
+    let f = unsafe { &*(rsp as *const Frame) };
+    crate::watchdog::check((f.cs & 3 == 0 && !KDOZE.load(Ordering::Relaxed)).then_some(f.rip), PARKING.load(Ordering::Relaxed));
     // Every tick the kernel gets CPU 0 back to run its loop; it lends it again when it dozes.
     kernel_wants_cpu0();
     tick(0, rsp)
@@ -485,7 +493,9 @@ extern "sysv64" fn resched_rust(rsp: u64) -> u64 {
 /// LAPIC timer tick on an application processor.
 extern "sysv64" fn apic_timer_rust(rsp: u64) -> u64 {
     smp::eoi();
-    tick(smp::cpu(), rsp)
+    let cpu = smp::cpu();
+    crate::watchdog::ap_tick(cpu);
+    tick(cpu, rsp)
 }
 
 fn tick(cpu: usize, rsp: u64) -> u64 {

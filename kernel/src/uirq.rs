@@ -246,10 +246,44 @@ fn set_mask(line: u8, masked: bool) {
     without_interrupts(|| crate::arch::pic::set_mask(line, masked));
 }
 
+/// Interrupt storms: more than this many messages on one vector within one 10 ms tick. The kernel loop then
+/// stops the device's messages for a while (`hold`); the driver keeps working on its timed wake-ups.
+pub const STORM_PER_TICK: u64 = 1000;
+static WIN_TICK: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
+static WIN_COUNT: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
+static STORMS: AtomicU16 = AtomicU16::new(0);
+
+/// Vectors that stormed since the last call, as a bit mask (bit i: vector `BASE + i`).
+pub fn take_storms() -> u16 { STORMS.swap(0, Relaxed) }
+/// The index of `a`'s message vector, if it has one.
+pub fn vector_index(a: &Armed) -> Option<usize> {
+    match a.mode { Mode::Msi(v) | Mode::MsiX(v) => Some((v - BASE) as usize), _ => None }
+}
+/// Stops (`on`) or restarts a device's messages: the MSI enable bit, or the MSI-X function mask. While held,
+/// MSI-X keeps pending bits and delivers on release; plain MSI loses what it would have sent.
+pub fn hold(dev: (u8, u8, u8), a: &Armed, on: bool) {
+    let (b, d, f) = dev;
+    match a.mode {
+        Mode::Msi(_) => if let Some(p) = find_cap(b, d, f, 0x05) {
+            let dw = pci::read32(b, d, f, p);
+            pci::write32(b, d, f, p, if on { dw & !(1 << 16) } else { dw | 1 << 16 });
+        },
+        Mode::MsiX(_) => if let Some(p) = find_cap(b, d, f, 0x11) {
+            let dw = pci::read32(b, d, f, p);
+            pci::write32(b, d, f, p, if on { dw | 0x4000 << 16 } else { dw & !(0x4000 << 16) });
+        },
+        _ => {}
+    }
+}
+
 /// A message vector fired.
 fn vector(i: usize) {
     crate::telemetry::wake();
     VEC_HITS[i].fetch_add(1, Relaxed);
+    // Messages go to CPU 0 only, so this window needs no more care than this.
+    let t = crate::arch::idt::TICKS.load(Relaxed);
+    if WIN_TICK[i].swap(t, Relaxed) != t { WIN_COUNT[i].store(0, Relaxed); }
+    if WIN_COUNT[i].fetch_add(1, Relaxed) + 1 == STORM_PER_TICK { STORMS.fetch_or(1 << i, Relaxed); }
     let pid = VEC_PID[i].load(Relaxed);
     if pid != 0 { crate::proc::nudge(pid); }
     crate::smp::eoi();

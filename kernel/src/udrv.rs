@@ -441,6 +441,60 @@ pub fn retry_blocks() -> bool {
     u.is_empty()
 }
 
+/// A driver whose device stormed: when its messages start again (0: held for good), and its recent storms.
+struct Storm { pid: u32, until: u64, strikes: u32, first: u64 }
+static STORMS: crate::klock::Mutex<Vec<Storm>> = crate::klock::Mutex::new(Vec::new());
+/// Ticks a stormed device's messages stay off, and how many storms in `STRIKE_TICKS` leave them off for good.
+const HOLD_TICKS: u64 = 10;
+const STRIKES: u32 = 5;
+const STRIKE_TICKS: u64 = 1000;
+
+/// Interrupt storms (kernel loop): a vector over `uirq::STORM_PER_TICK` gets its device's messages stopped for
+/// 100 ms; five storms within 10 s stop them until the driver restarts, and it polls meanwhile.
+pub fn police_irqs(log: &mut dyn FnMut(String)) {
+    let now = crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+    let bits = crate::uirq::take_storms();
+    let grants: Vec<(u32, (u8, u8, u8), crate::uirq::Armed)> = if bits != 0 || !STORMS.lock().is_empty() {
+        without_interrupts(|| GRANTS.lock().iter().map(|g| (g.pid, (g.bus, g.dev, g.func), g.irqs)).collect())
+    } else { return };
+    let mut st = STORMS.lock();
+    st.retain(|e| grants.iter().any(|g| g.0 == e.pid) && !(e.until == u64::MAX && now.saturating_sub(e.first) > STRIKE_TICKS));
+    for i in 0..crate::uirq::COUNT {
+        if bits & (1 << i) == 0 { continue; }
+        let Some(&(pid, bdf, a)) = grants.iter().find(|g| crate::uirq::vector_index(&g.2) == Some(i)) else { continue };
+        let e = match st.iter().position(|e| e.pid == pid) {
+            Some(k) => &mut st[k],
+            None => { st.push(Storm { pid, until: 0, strikes: 0, first: now }); st.last_mut().unwrap() }
+        };
+        if now.saturating_sub(e.first) > STRIKE_TICKS { e.first = now; e.strikes = 0; }
+        e.strikes += 1;
+        crate::uirq::hold(bdf, &a, true);
+        let name = proc::name_of(pid).unwrap_or_default();
+        if e.strikes >= STRIKES {
+            e.until = 0;
+            log(format!("[warn] irq: storm on {} of {} (pid {}): {} storms in 10 s; its messages stay off and the driver polls", a.mode.label(), name, pid, e.strikes));
+        } else {
+            e.until = now + HOLD_TICKS;
+            log(format!("[warn] irq: storm on {} of {} (pid {}): over {} per second; its messages are off for {} ms", a.mode.label(), name, pid, crate::uirq::STORM_PER_TICK * 100, HOLD_TICKS * 10));
+        }
+    }
+    for e in st.iter_mut() {
+        if e.until != 0 && now >= e.until {
+            e.until = u64::MAX;
+            if let Some(&(pid, bdf, a)) = grants.iter().find(|g| g.0 == e.pid) {
+                crate::uirq::hold(bdf, &a, false);
+                log(format!("[ ok ] irq: {} of pid {} delivers again", a.mode.label(), pid));
+            }
+        }
+    }
+}
+
+/// Test images: the message vector of the first driver that has one.
+#[cfg(feature = "test-serial")]
+pub fn first_vector() -> Option<u8> {
+    without_interrupts(|| GRANTS.lock().iter().find_map(|g| match g.irqs.mode { crate::uirq::Mode::Msi(v) | crate::uirq::Mode::MsiX(v) => Some(v), _ => None }))
+}
+
 /// Serves the setup requests (`dev`, `map`, `dma`, `screen` op 0).
 pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(String)) {
     for r in proc::take_driver() {
