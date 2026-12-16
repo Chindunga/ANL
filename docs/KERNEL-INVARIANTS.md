@@ -73,6 +73,13 @@ violation if CPU 0 holds any. `cpu` shows the count ("CPU 0 lent with a spin
 lock held N"); the main QEMU run fails if N ≠ 0. Production builds use
 `spin::Mutex` directly, with no count.
 
+**Violation found and fixed (2026-12-16):** `pwrport` started `powerd`, at
+boot and on restart, inside `Port::start` while its caller held the `PORT`
+lock. The start loop dozes until `powerd` names its control block. The
+earlier scan missed this because the guard was bound in the caller. The wait
+now runs in `launch()` with no lock held. `adopt()` takes the lock only to
+record the new process.
+
 ## 2. User memory
 
 - The kernel never dereferences a user virtual address. `copy_in`,

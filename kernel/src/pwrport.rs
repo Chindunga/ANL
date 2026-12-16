@@ -203,33 +203,16 @@ impl Port {
         self.send(Event { kind, client: 0, token, a, b, name: n })
     }
 
-    fn start(&mut self, s: &mut Sess) -> Result<(), String> {
-        let image = image().ok_or_else(|| String::from("powerd is not installed"))?;
-        let pid = proc::spawn_held("powerd", image, POWER_UID, "power")?;
-        proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC, None);
-        proc::set_map_limit(pid, MAP_LIMIT_PAGES);
-        proc::mark_service(pid);
-        proc::release(pid);
-        if !proc::kernel_send(pid, &[ipc::MSG_START]) { let _ = proc::end(pid, 0, true); return Err(String::from("it did not take the start message")); }
-        let t0 = now_ms();
-        let mut ctl = 0;
-        while ctl == 0 && proc::alive(pid) && now_ms().saturating_sub(t0) < START_WAIT_MS {
-            proc::serve_memory_only(pid);
-            for l in proc::take_lines(pid) {
-                match l.strip_prefix("powerd: ctl 0x") { Some(h) => ctl = u64::from_str_radix(h.trim(), 16).unwrap_or(0), None => serial::write_line(&l) }
-            }
-            if ctl == 0 { proc::doze(); }
-        }
-        if ctl == 0 || read_ctl(pid, ctl).is_none() { if proc::alive(pid) { let _ = proc::end(pid, 0, true); } return Err(String::from("it did not answer")); }
+    /// Takes over a `powerd` that `launch` started: sends it the saved settings and the power source.
+    fn adopt(&mut self, settings: Vec<(String, u64)>, pid: u32, ctl: u64) {
         self.pid = pid; self.ctl = ctl; self.ev_wr = 0; self.out_rd = 0; self.status_seq = 0;
         // Sent again to the new process: an impossible schedule differs from any real one (or none).
         self.minute = u64::MAX; self.schedule_at = 0; self.clock_at = 0; self.schedule = Some((u64::MAX, u64::MAX));
-        for (k, v) in read_settings(s) { self.event(ipc::EV_SETTING, 0, v, 0, &k); }
+        for (k, v) in settings { self.event(ipc::EV_SETTING, 0, v, 0, &k); }
         self.event(ipc::EV_SOURCE, 0, 0, 0, "");
         self.wake();
         shared(|sh| sh.running = true);
         serial::write_line(&format!("[ ok ] power: sleep and wake policy in powerd (pid {}, uid {}, console/memory/messages only); the kernel keeps ACPI S3 and the devices", pid, POWER_UID));
-        Ok(())
     }
 
     /// `powerd` ended or broke the protocol: forget it. A sleep waiting on it goes ahead; requests on their way
@@ -268,9 +251,35 @@ impl Port {
 }
 
 /// Starts `powerd` at boot.
+/// Starts `powerd` and waits for it to name its control block. Called without the `PORT` lock: the wait dozes,
+/// which lends CPU 0 to programs, so no spin lock may be held (docs/KERNEL-INVARIANTS.md §1).
+fn launch() -> Result<(u32, u64), String> {
+    let image = image().ok_or_else(|| String::from("powerd is not installed"))?;
+    let pid = proc::spawn_held("powerd", image, POWER_UID, "power")?;
+    proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC, None);
+    proc::set_map_limit(pid, MAP_LIMIT_PAGES);
+    proc::mark_service(pid);
+    proc::release(pid);
+    if !proc::kernel_send(pid, &[ipc::MSG_START]) { let _ = proc::end(pid, 0, true); return Err(String::from("it did not take the start message")); }
+    let t0 = now_ms();
+    let mut ctl = 0;
+    while ctl == 0 && proc::alive(pid) && now_ms().saturating_sub(t0) < START_WAIT_MS {
+        proc::serve_memory_only(pid);
+        for l in proc::take_lines(pid) {
+            match l.strip_prefix("powerd: ctl 0x") { Some(h) => ctl = u64::from_str_radix(h.trim(), 16).unwrap_or(0), None => serial::write_line(&l) }
+        }
+        if ctl == 0 { proc::doze(); }
+    }
+    if ctl == 0 || read_ctl(pid, ctl).is_none() { if proc::alive(pid) { let _ = proc::end(pid, 0, true); } return Err(String::from("it did not answer")); }
+    Ok((pid, ctl))
+}
+
+/// Starts `powerd` at boot; without it the kernel runs the sleep policy itself.
 pub fn start(s: &mut Sess) {
-    let mut p = PORT.lock();
-    if let Err(e) = p.start(s) { serial::write_line(&format!("[warn] power: powerd did not start ({}); the kernel runs the sleep policy itself", e)); }
+    match launch() {
+        Ok((pid, ctl)) => { let settings = read_settings(s); PORT.lock().adopt(settings, pid, ctl); }
+        Err(e) => serial::write_line(&format!("[warn] power: powerd did not start ({}); the kernel runs the sleep policy itself", e)),
+    }
 }
 
 pub fn running() -> bool { PORT.lock().pid != 0 }
@@ -310,8 +319,14 @@ pub fn poll(s: &mut Sess, last_input_ms: u64) -> Option<Plan> {
     if p.pid == 0 {
         if p.restarts < RESTARTS && p.ended_at != 0 && t.saturating_sub(p.ended_at) >= 1000 && image().is_some() {
             p.restarts += 1;
-            match p.start(s) {
-                Ok(()) => serial::write_line(&format!("[ ok ] power: powerd started again (pid {}, restart {} of {})", p.pid, p.restarts, RESTARTS)),
+            let n = p.restarts;
+            // The start waits for powerd with CPU 0 lent: not under the lock.
+            drop(p);
+            let r = launch();
+            let settings = if r.is_ok() { read_settings(s) } else { Vec::new() };
+            p = PORT.lock();
+            match r {
+                Ok((pid, ctl)) => { p.adopt(settings, pid, ctl); serial::write_line(&format!("[ ok ] power: powerd started again (pid {}, restart {} of {})", pid, n, RESTARTS)); }
                 Err(e) => { serial::write_line(&format!("[warn] power: powerd did not start again: {}", e)); p.ended_at = t; }
             }
         }
