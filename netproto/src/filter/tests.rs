@@ -53,6 +53,43 @@ fn icmp_err(from: [u8; 4], to: [u8; 4], ty: u8, inner: &[u8]) -> Vec<u8> {
     eth(ip(1, from, to, 0, &m))
 }
 
+// IPv6: QEMU's user network prefix.
+const ME6: [u8; 16] = [0xfe, 0xc0, 0, 0, 0, 0, 0, 0, 0x50, 0x54, 0, 0xff, 0xfe, 0x12, 0x34, 0x56];
+const GW6: [u8; 16] = [0xfe, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+const FAR6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99];
+
+fn eth6(ip: Vec<u8>) -> Vec<u8> {
+    let mut f = vec![0x33; 12];
+    f.extend_from_slice(&[0x86, 0xdd]);
+    f.extend(ip);
+    f
+}
+/// An IPv6 packet; `ext` is a chain of extension headers to put first, each (type, bytes).
+fn ip6(next: u8, src: [u8; 16], dst: [u8; 16], ext: &[(u8, Vec<u8>)], payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    let first = ext.first().map_or(next, |e| e.0);
+    for (i, (_, b)) in ext.iter().enumerate() {
+        let mut b = b.clone();
+        b[0] = ext.get(i + 1).map_or(next, |e| e.0);
+        body.extend(b);
+    }
+    body.extend_from_slice(payload);
+    let mut h = vec![0x60, 0, 0, 0];
+    h.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    h.extend_from_slice(&[first, 64]);
+    h.extend_from_slice(&src);
+    h.extend_from_slice(&dst);
+    h.extend(body);
+    h
+}
+fn tcp6(src: [u8; 16], sp: u16, dst: [u8; 16], dp: u16, flags: u8) -> Vec<u8> { eth6(ip6(6, src, dst, &[], &tcp_hdr(sp, dp, flags))) }
+fn udp6(src: [u8; 16], sp: u16, dst: [u8; 16], dp: u16) -> Vec<u8> { eth6(ip6(17, src, dst, &[], &udp_hdr(sp, dp))) }
+fn icmp6(src: [u8; 16], dst: [u8; 16], ty: u8, rest: &[u8]) -> Vec<u8> {
+    let mut m = vec![ty, 0, 0, 0];
+    m.extend_from_slice(rest);
+    eth6(ip6(58, src, dst, &[], &m))
+}
+
 const SYN: u8 = 0x02;
 const SYNACK: u8 = 0x12;
 const ACK: u8 = 0x10;
@@ -66,11 +103,16 @@ fn not_judged_frames_pass() {
     arp.extend_from_slice(&[0x08, 0x06]);
     arp.extend_from_slice(&[0; 28]);
     assert!(fw.admit(&arp, 0));
+    let mut lldp = vec![0xff; 12];
+    lldp.extend_from_slice(&[0x88, 0xcc]);
+    lldp.extend_from_slice(&[0x60; 60]);
+    assert!(fw.admit(&lldp, 0));
+    assert_eq!(fw.passed, 2);
+    // IPv6 is judged: an unknown next header from outside falls to the inbound policy.
     let mut v6 = vec![0xff; 12];
     v6.extend_from_slice(&[0x86, 0xdd]);
     v6.extend_from_slice(&[0x60; 60]);
-    assert!(fw.admit(&v6, 0));
-    assert_eq!(fw.passed, 2);
+    assert!(!fw.admit(&v6, 0));
 }
 
 #[test]
@@ -89,7 +131,7 @@ fn inbound_denied_by_default_outbound_replies_pass() {
     assert!(!fw.admit(&tcp(FAR, 80, ME, 50001, SYNACK), 40), "a different local port is another connection");
     assert!(!fw.admit(&tcp([1, 2, 3, 4], 80, ME, 50000, SYNACK), 40), "a different host is another connection");
     let (k, f) = fw.flows().next().unwrap();
-    assert_eq!((k.proto, k.lport, k.raddr, k.rport), (Proto::Tcp, 50000, FAR, 80));
+    assert_eq!((k.proto, k.lport, k.raddr, k.rport), (Proto::Tcp, 50000, v4(FAR), 80));
     assert_eq!(f.stage, Stage::Open);
     assert!(!f.inbound);
     assert_eq!((f.frames_in, f.frames_out), (1, 2));
@@ -216,11 +258,11 @@ fn udp_lifetimes() {
 #[test]
 fn dhcp_broadcast_answer() {
     let mut fw = Firewall::default();
-    assert!(fw.release(&udp([0; 4], 68, BROADCAST, 67), 0));
-    assert!(fw.admit(&udp(GW, 67, BROADCAST, 68), 5), "an offer to the broadcast address");
+    assert!(fw.release(&udp([0; 4], 68, [255; 4], 67), 0));
+    assert!(fw.admit(&udp(GW, 67, [255; 4], 68), 5), "an offer to the broadcast address");
     assert!(fw.admit(&udp(GW, 67, ME, 68), 6), "an offer to the address it offers");
     assert!(!fw.admit(&udp(GW, 67, ME, 69), 7));
-    assert!(fw.flows().any(|(k, _)| k.raddr == GW && k.lport == 68), "the server who answered is tracked");
+    assert!(fw.flows().any(|(k, _)| k.raddr == v4(GW) && k.lport == 68), "the server who answered is tracked");
     // Renewal later is unicast and tracked directly.
     assert!(fw.release(&udp(ME, 68, GW, 67), 1_000_000));
     assert!(fw.admit(&udp(GW, 67, ME, 68), 1_000_001));
@@ -383,4 +425,140 @@ fn flow_words() {
     fw.admit(&tcp(FAR, 80, ME, 50000, SYNACK), 0);
     let (k, f) = fw.flows().next().unwrap();
     assert_eq!(Firewall::flow_words(k, f, 0), "tcp port 50000 -> 93.184.216.34:80 (open), 1 in / 1 out, 1800 s left");
+}
+
+#[test]
+fn ipv6_inbound_denied_replies_pass() {
+    let mut fw = Firewall::default();
+    assert!(!fw.admit(&tcp6(FAR6, 4444, ME6, 22, SYN), 0));
+    assert!(!fw.admit(&udp6(FAR6, 4444, ME6, 5353), 0));
+    assert!(fw.release(&tcp6(ME6, 50000, FAR6, 443, SYN), 1));
+    assert!(fw.admit(&tcp6(FAR6, 443, ME6, 50000, SYNACK), 2));
+    assert!(!fw.admit(&tcp6(FAR6, 443, ME6, 50001, SYNACK), 2));
+    // The same numbers over IPv4 are another connection.
+    assert!(!fw.admit(&tcp([32, 1, 13, 184], 443, ME, 50000, SYNACK), 2));
+    let (k, _) = fw.flows().next().unwrap();
+    assert_eq!(k.raddr, FAR6);
+    assert_eq!(Firewall::flow_words(k, fw.flows().next().unwrap().1, 2), "tcp port 50000 -> [2001:db8::99]:443 (open), 1 in / 1 out, 1800 s left");
+    fw.listen(Proto::Tcp, 80, true);
+    assert!(fw.admit(&tcp6(FAR6, 5000, ME6, 80, SYN), 3), "a listening service takes IPv6 connections too");
+}
+
+#[test]
+fn ipv6_neighbour_discovery_passes_like_arp() {
+    let mut fw = Firewall::default();
+    fw.set_policy(true, true);
+    fw.add(parse_rule(&["deny", "icmp"]).unwrap());
+    // Router solicitation and advertisement, neighbour solicitation and advertisement, MLD reports.
+    for ty in [133u8, 134, 135, 136, 143] {
+        assert!(fw.admit(&icmp6(GW6, ME6, ty, &[0; 20]), 0), "type {}", ty);
+        assert!(fw.release(&icmp6(ME6, GW6, ty, &[0; 20]), 0), "type {}", ty);
+    }
+    assert_eq!(fw.dropped + fw.blocked, 0);
+    // Echo is ICMP like any other: the deny rule covers it.
+    assert!(!fw.admit(&icmp6(GW6, ME6, 128, &[0, 7, 0, 1]), 0));
+}
+
+#[test]
+fn ipv6_echo_and_errors() {
+    let mut fw = Firewall::default();
+    assert!(fw.release(&icmp6(ME6, GW6, 128, &[0, 9, 0, 1]), 0));
+    assert!(fw.admit(&icmp6(GW6, ME6, 129, &[0, 9, 0, 1]), 1));
+    assert!(!fw.admit(&icmp6(GW6, ME6, 129, &[0, 8, 0, 1]), 1));
+    assert!(!fw.admit(&icmp6(GW6, ME6, 128, &[0, 3, 0, 1]), 1), "an echo request from outside under policy in deny");
+    // A port unreachable about a datagram this machine sent; one about another is dropped.
+    let out = ip6(17, ME6, FAR6, &[], &udp_hdr(40000, 9));
+    assert!(fw.release(&eth6(out.clone()), 2));
+    let mut err = vec![0u8; 4];
+    err.extend_from_slice(&out[..48]);
+    assert!(fw.admit(&icmp6(GW6, ME6, 1, &err), 3));
+    let other = ip6(17, ME6, FAR6, &[], &udp_hdr(40001, 9));
+    let mut err2 = vec![0u8; 4];
+    err2.extend_from_slice(&other[..48]);
+    assert!(!fw.admit(&icmp6(GW6, ME6, 1, &err2), 3));
+    // Packet too big about a tracked connection passes too (path MTU discovery needs it).
+    assert!(fw.admit(&icmp6(GW6, ME6, 2, &err), 3));
+}
+
+#[test]
+fn ipv6_extension_headers() {
+    let mut fw = Firewall::default();
+    fw.listen(Proto::Tcp, 80, true);
+    let hop = (0u8, vec![0u8; 8]);
+    let dest = (60u8, { let mut d = vec![0u8; 16]; d[1] = 1; d });
+    let p = eth6(ip6(6, FAR6, ME6, &[hop.clone(), dest.clone()], &tcp_hdr(5000, 80, SYN)));
+    let c = classify(&p).unwrap();
+    assert_eq!((c.proto, c.sport, c.dport), (Proto::Tcp, Some(5000), Some(80)));
+    assert!(fw.admit(&p, 0));
+    assert!(!fw.admit(&eth6(ip6(6, FAR6, ME6, &[hop.clone()], &tcp_hdr(5000, 22, SYN))), 0));
+    // A first fragment carries the ports; a later one does not and follows its host.
+    let frag0 = (44u8, vec![0u8, 0, 0, 0, 0, 0, 0, 1]);
+    let c = classify(&eth6(ip6(17, FAR6, ME6, &[frag0], &udp_hdr(53, 40000)))).unwrap();
+    assert_eq!(c.dport, Some(40000));
+    let frag1 = (44u8, vec![0u8, 0, 0x01, 0x01, 0, 0, 0, 1]);
+    let later = eth6(ip6(17, GW6, ME6, &[frag1], &[0; 16]));
+    assert!(classify(&later).unwrap().later_fragment);
+    assert!(!fw.admit(&later, 0));
+    assert!(fw.release(&udp6(ME6, 40000, GW6, 53), 0));
+    assert!(fw.admit(&later, 1));
+    // A chain longer than the frame: no ports, judged by policy.
+    let mut cut = eth6(ip6(6, FAR6, ME6, &[hop, dest], &tcp_hdr(5000, 80, SYN)));
+    cut.truncate(14 + 40 + 4);
+    let c = classify(&cut).unwrap();
+    assert!(c.later_fragment && c.dport.is_none());
+    assert!(!fw.admit(&cut, 2));
+}
+
+#[test]
+fn ipv6_rules() {
+    let mut fw = Firewall::default();
+    fw.set_policy(false, false);
+    // Rules without a network cover both families; rules with an IPv4 network do not cover IPv6.
+    fw.add(parse_rule(&["deny", "tcp", "22"]).unwrap());
+    assert!(!fw.admit(&tcp6(FAR6, 1, ME6, 22, SYN), 0));
+    fw.add(parse_rule(&["deny", "udp", "from", "0.0.0.0/0"]).unwrap());
+    assert!(!fw.admit(&udp(FAR, 1, ME, 2), 0));
+    assert!(fw.admit(&udp6(FAR6, 1, ME6, 2), 0));
+}
+
+#[test]
+fn ipv6_malformed_frames_do_not_panic() {
+    let mut fw = Firewall::default();
+    let out = ip6(17, ME6, FAR6, &[], &udp_hdr(1, 2));
+    let mut err = vec![0u8; 4];
+    err.extend_from_slice(&out);
+    let good = [tcp6(FAR6, 80, ME6, 50000, SYNACK), udp6(GW6, 53, ME6, 40000), icmp6(GW6, ME6, 129, &[0, 1, 0, 1]), icmp6(GW6, ME6, 1, &err),
+        eth6(ip6(6, FAR6, ME6, &[(0, vec![0u8; 8]), (44, vec![0u8; 8]), (60, vec![0u8, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])], &tcp_hdr(1, 2, SYN)))];
+    for f in &good { for n in 0..=f.len() { fw.admit(&f[..n], 0); fw.release(&f[..n], 0); } }
+    let mut x: u32 = 7;
+    for f in &good {
+        for i in 14..f.len() {
+            for _ in 0..8 {
+                x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+                let mut g = f.clone();
+                g[i] = x as u8;
+                fw.admit(&g, (x >> 16) as u64);
+                fw.release(&g, (x >> 16) as u64);
+            }
+        }
+    }
+    // Extension header lengths that point past the frame, and a chain of eight hop-by-hop headers.
+    let mut loopy = vec![0x60, 0, 0, 0, 0, 64, 0, 64];
+    loopy.extend_from_slice(&FAR6); loopy.extend_from_slice(&ME6);
+    for _ in 0..9 { loopy.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]); }
+    assert!(classify(&eth6(loopy)).unwrap().dport.is_none());
+}
+
+#[test]
+fn ipv6_words() {
+    assert_eq!(addr_str(&FAR6), "2001:db8::99");
+    assert_eq!(addr_str(&GW6), "fec0::2");
+    assert_eq!(addr_str(&ME6), "fec0::5054:ff:fe12:3456");
+    assert_eq!(addr_str(&[0; 16]), "::");
+    assert_eq!(addr_str(&v4([10, 0, 2, 2])), "10.0.2.2");
+    assert_eq!(endpoint_str(&GW6, 53), "[fec0::2]:53");
+    let mut one = [0u8; 16]; one[15] = 1;
+    assert_eq!(addr_str(&one), "::1");
+    let mut mid = [0u8; 16]; mid[1] = 1; mid[15] = 1; mid[6] = 0; mid[7] = 5;
+    assert_eq!(addr_str(&mid), "1:0:0:5::1");
 }

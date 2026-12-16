@@ -25,7 +25,9 @@ use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{self, ChecksumCapabilities, DeviceCapabilities, Medium};
 use smoltcp::socket::{dhcpv4, icmp, tcp, udp};
 use smoltcp::time::{Duration, Instant};
-use smoltcp::wire::{DhcpRepr, EthernetAddress, HardwareAddress, Icmpv4Packet, Icmpv4Repr, IpAddress, IpCidr, Ipv4Address};
+use smoltcp::wire::{DhcpRepr, EthernetAddress, HardwareAddress, Icmpv4Packet, Icmpv4Repr, Icmpv6Packet, Icmpv6Repr, IpAddress, IpCidr, Ipv4Address, Ipv6Address};
+use netproto::filter::addr_str;
+use netproto::ndp;
 entry!(main);
 
 #[global_allocator]
@@ -64,7 +66,8 @@ fn oct(a: Ipv4Address) -> [u8; 4] { a.octets() }
 fn ip_str(a: &[u8; 4]) -> String { format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]) }
 
 // ---------------------------------------------------------------- frame rings
-struct Rings { rx: *mut u8, tx: *mut u8, tx_full: u64 }
+/// `ra` keeps the last IPv6 router advertisement seen: smoltcp passes them by, netd reads them itself.
+struct Rings { rx: *mut u8, tx: *mut u8, tx_full: u64, ra: Option<Vec<u8>> }
 
 impl Rings {
     fn slot(base: *mut u8, i: u32) -> *mut u8 { unsafe { base.add((i as usize % ipc::SLOTS) * ipc::SLOT_BYTES) } }
@@ -78,6 +81,7 @@ impl Rings {
             let frame = (len >= 14 && len <= ipc::FRAME_MAX).then(|| unsafe { core::slice::from_raw_parts(p.add(8), len) }.to_vec());
             fence(Ordering::SeqCst);
             put!(rx_rd, rd.wrapping_add(1));
+            if let Some(f) = frame.as_ref() { if f.len() > 54 && f[12..14] == [0x86, 0xdd] && f[20] == 58 && f[54] == 134 { self.ra = Some(f.clone()); } }
             if frame.is_some() { return frame; }
         }
     }
@@ -164,6 +168,13 @@ struct Net {
     vpn: Option<Vpn>,
     apps: Vec<AppSock>,
     next_sock: u32,
+    /// IPv6: the adapter's MAC, the link-local address, the address made from a router's prefix (and when it
+    /// ends), the default router, and the router solicitations sent.
+    mac: [u8; 6],
+    ll6: [u8; 16],
+    ip6: Option<([u8; 16], u64)>,
+    router6: Option<[u8; 16]>,
+    rs_sent: u32, rs_at: u64, ra_seen: bool,
 }
 
 impl Net {
@@ -184,14 +195,14 @@ impl Net {
         match ev {
             None => {}
             Some(None) => {
-                self.iface.update_ip_addrs(|a| a.clear());
+                self.iface.update_ip_addrs(|a| a.retain(|c| !matches!(c, IpCidr::Ipv4(_))));
                 self.iface.routes_mut().remove_default_ipv4_route();
                 if self.ip != [0; 4] { self.event(String::from("dhcp: lease lost")); }
                 self.ip = [0; 4];
                 put!(ip, [0; 4]);
             }
             Some(Some((addr, router, dns, server, lease))) => {
-                self.iface.update_ip_addrs(|a| { a.clear(); let _ = a.push(IpCidr::Ipv4(addr)); });
+                self.iface.update_ip_addrs(|a| { a.retain(|c| !matches!(c, IpCidr::Ipv4(_))); let _ = a.push(IpCidr::Ipv4(addr)); });
                 match router { Some(r) => { let _ = self.iface.routes_mut().add_default_ipv4_route(r); } None => { self.iface.routes_mut().remove_default_ipv4_route(); } }
                 self.ip = oct(addr.address());
                 let router = router.map(oct).unwrap_or([0; 4]);
@@ -537,6 +548,83 @@ impl Net {
         }
     }
 
+    // ------------------------------------------------------------ IPv6 (SLAAC; smoltcp does neighbour discovery)
+    fn v6_addrs(&mut self) {
+        let (ll, g) = (self.ll6, self.ip6.map(|x| x.0));
+        self.iface.update_ip_addrs(|a| {
+            a.retain(|c| matches!(c, IpCidr::Ipv4(_)));
+            let _ = a.push(IpCidr::new(IpAddress::Ipv6(Ipv6Address::from(ll)), 64));
+            if let Some(g) = g { let _ = a.push(IpCidr::new(IpAddress::Ipv6(Ipv6Address::from(g)), 64)); }
+        });
+    }
+
+    /// Router solicitations until a router answers (three, four seconds apart), the last advertisement seen, and
+    /// the end of the address's valid lifetime.
+    fn v6_step(&mut self) {
+        let t = uptime_ms();
+        if let Some(f) = self.rings.ra.take() {
+            if let Some(a) = ndp::parse_advert(&f) {
+                if !self.ra_seen { self.event(format!("ipv6: router {} advertised (lifetime {} s)", addr_str(&a.router), a.lifetime_s)); }
+                self.ra_seen = true;
+                if let Some((addr, valid)) = a.slaac(self.mac) {
+                    let new = self.ip6.map(|x| x.0) != Some(addr);
+                    self.ip6 = Some((addr, t + valid as u64 * 1000));
+                    if new { self.v6_addrs(); self.event(format!("ipv6: address {}/64 from the router's prefix", addr_str(&addr))); }
+                }
+                if a.lifetime_s > 0 && self.router6 != Some(a.router) {
+                    let _ = self.iface.routes_mut().add_default_ipv6_route(Ipv6Address::from(a.router));
+                    self.router6 = Some(a.router);
+                } else if a.lifetime_s == 0 && self.router6 == Some(a.router) {
+                    self.iface.routes_mut().remove_default_ipv6_route();
+                    self.router6 = None;
+                }
+            }
+        }
+        if !self.ra_seen && self.rs_sent < 3 && t >= self.rs_at + 4000 {
+            let f = ndp::router_solicitation(self.mac, &self.ll6);
+            self.rings.send(&f);
+            self.rs_sent += 1;
+            self.rs_at = t;
+        }
+        if let Some((a, until)) = self.ip6 { if t > until { self.ip6 = None; self.v6_addrs(); self.event(format!("ipv6: address {} expired", addr_str(&a))); } }
+    }
+
+    /// The IPv6 state for `net`: link-local, address, router (one a line, empty when there is none).
+    fn v6_text(&self) -> Vec<u8> {
+        let mut t = format!("{}\n", addr_str(&self.ll6));
+        t.push_str(&format!("{}\n", self.ip6.map(|x| addr_str(&x.0)).unwrap_or_default()));
+        t.push_str(&format!("{}\n", self.router6.map(|r| addr_str(&r)).unwrap_or_default()));
+        t.into_bytes()
+    }
+
+    fn ping6(&mut self, dst: [u8; 16], seq: u16) -> Option<u64> {
+        let src = if ndp::is_link_local(&dst) { self.ll6 } else { self.ip6.map(|x| x.0)? };
+        let (s6, d6) = (Ipv6Address::from(src), Ipv6Address::from(dst));
+        let mk = || icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 4], vec![0u8; 1024]);
+        let h = self.sockets.add(icmp::Socket::new(mk(), mk()));
+        let ident = 0x4156;
+        let caps = ChecksumCapabilities::default();
+        let t0 = uptime_ms();
+        let ok = (|| {
+            let s = self.sockets.get_mut::<icmp::Socket>(h);
+            s.bind(icmp::Endpoint::Ident(ident)).ok()?;
+            let payload = b"AuroraOS ping6 (smoltcp icmp)";
+            let repr = Icmpv6Repr::EchoRequest { ident, seq_no: seq, data: payload };
+            let mut buf = vec![0u8; repr.buffer_len()];
+            repr.emit(&s6, &d6, &mut Icmpv6Packet::new_unchecked(&mut buf[..]), &caps);
+            s.send_slice(&buf, IpAddress::Ipv6(d6)).ok()?;
+            self.until(1000, |n| {
+                let s = n.sockets.get_mut::<icmp::Socket>(h);
+                let (b, from) = s.recv().ok()?;
+                if from != IpAddress::Ipv6(d6) { return None; }
+                let p = Icmpv6Packet::new_checked(b).ok()?;
+                match Icmpv6Repr::parse(&d6, &s6, &p, &caps).ok()? { Icmpv6Repr::EchoReply { seq_no, .. } if seq_no == seq => Some(()), _ => None }
+            })
+        })();
+        self.sockets.remove(h);
+        ok.map(|_| uptime_ms() - t0)
+    }
+
     fn ping(&mut self, dst: [u8; 4], seq: u16) -> Option<u64> {
         let mk = || icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 4], vec![0u8; 1024]);
         let h = self.sockets.add(icmp::Socket::new(mk(), mk()));
@@ -723,6 +811,12 @@ impl Net {
             ipc::OP_UDP => self.udp_ask(ipc::arg_addr(a), b as u16, &payload, ms).map(|d| (0, 0, 0, d)),
             ipc::OP_TCP => self.tcp_exchange(ipc::arg_addr(a), b as u16, &payload, ms).map(|(d, hs, total)| (hs, total, 0, d)),
             ipc::OP_PING => self.ping(ipc::arg_addr(a), b as u16).map(|ms| (ms, 0, 0, Vec::new())).ok_or_else(|| String::from("no reply")),
+            ipc::OP_PING6 => match <[u8; 16]>::try_from(&payload[..payload.len().min(16)]) {
+                Err(_) => Err(String::from("bad address")),
+                Ok(dst) => self.ping6(dst, b as u16).map(|ms| (ms, 0, 0, Vec::new()))
+                    .ok_or_else(|| String::from(if self.ip6.is_none() && !ndp::is_link_local(&dst) { "no IPv6 address yet" } else { "no reply" })),
+            },
+            ipc::OP_V6 => Ok((self.ip6.is_some() as u64, 0, 0, self.v6_text())),
             ipc::OP_SERVE => self.start_server(b as u16).map(|_| (0, 0, 0, Vec::new())),
             ipc::OP_UNSERVE => { self.stop_server(); Ok((0, 0, 0, Vec::new())) }
             ipc::OP_DNS_LIST => {
@@ -988,7 +1082,7 @@ extern "C" fn run() -> ! {
     put!(magic, ipc::MAGIC);
     Line::new().s("netd: ctl ").h(ctl() as u64).say();
 
-    let mut rings = Rings { rx, tx, tx_full: 0 };
+    let mut rings = Rings { rx, tx, tx_full: 0, ra: None };
     let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
     cfg.random_seed = seed;
     let iface = Interface::new(cfg, &mut Phy(&mut rings), now());
@@ -996,10 +1090,12 @@ extern "C" fn run() -> ! {
     let dhcp = sockets.add(dhcpv4::Socket::new());
     let mut net = Net { rings, iface, sockets, dhcp, dns: Vec::new(), rng: seed | 1, ip: [0; 4], dns_cache: Vec::new(), dns_hits: 0, dns_misses: 0,
         next_port: 49152 + (seed as u16 & 0x3FFF), serve: None, lines: alloc::collections::VecDeque::new(), fetch_base: fetch, fetch_seq: 0, vpn: None,
-        apps: Vec::new(), next_sock: 1 };
+        apps: Vec::new(), next_sock: 1, mac, ll6: ndp::link_local(mac), ip6: None, router6: None, rs_sent: 0, rs_at: 0, ra_seen: false };
+    net.v6_addrs();
     put!(state, ipc::STATE_READY);
     loop {
         net.poll();
+        net.v6_step();
         net.serve_step();
         net.request(&mut done, req, resp);
         net.sock_tidy();

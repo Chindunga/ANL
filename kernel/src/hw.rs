@@ -454,6 +454,18 @@ impl Hw {
                 }
             };
         }
+        if args.first() == Some(&"ping6") {
+            let Some(addr) = args.get(1).and_then(|a| netproto::ndp::parse_ip6(a)) else { return alloc::vec![String::from("usage: net ping6 <IPv6 address>")] };
+            let words = netproto::filter::addr_str(&addr);
+            let mut v = Vec::new();
+            for seq in 1..=3u16 {
+                match n.ping6(addr, seq) {
+                    Ok(ms) => v.push(format!("  reply from {}: seq {} time {}", words, seq, if ms == 0 { String::from("<10 ms") } else { format!("{} ms", ms) })),
+                    Err(e) => v.push(format!("  no reply from {} (seq {}): {}", words, seq, e)),
+                }
+            }
+            return v;
+        }
         if args.first() == Some(&"ping") {
             let Some(host) = args.get(1) else { return alloc::vec![String::from("usage: net ping <host>")] };
             let ip = match n.resolve(host) { Ok(d) => d.addrs[0], Err(e) => return alloc::vec![format!("{}net ping: {}", aurora_gfx::provider::style::ERR, e)] };
@@ -476,6 +488,11 @@ impl Hw {
             v.push(format!("  dns      {}", nic::ip_str(&n.dns_server)));
         } else {
             v.push(String::from("  inet     none (DHCP failed)"));
+        }
+        if let Some((ll, global, router)) = n.v6() {
+            if !global.is_empty() { v.push(format!("  inet6    {}/64  SLAAC from router {}", global, if router.is_empty() { "(none)" } else { router.as_str() })); }
+            else { v.push(String::from("  inet6    no address from a router yet")); }
+            v.push(format!("  link6    {}/64", ll));
         }
         match &n.serve {
             Some(s) => v.push(format!("  http     serving /public on port {} (read-only, {} request(s))", s.port, s.hits)),

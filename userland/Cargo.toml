@@ -26,7 +26,7 @@ powercore = { package = "powerd", path = "../powerd" }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 crc32fast = { version = "1", default-features = false }
 sha2 = { version = "0.10", default-features = false }
-smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "medium-ip", "proto-ipv4", "proto-dhcpv4", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4"] }
+smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "medium-ip", "proto-ipv4", "proto-ipv6", "iface-max-addr-count-4", "proto-dhcpv4", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4"] }
 # DNS queries and answers with their TTLs for netd (smoltcp's DNS socket does not pass the TTL on).
 netproto = { path = "../netproto" }
 wgproto = { path = "../wgproto" }

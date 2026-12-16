@@ -78,6 +78,11 @@ pub const OP_SOCK_CLOSE: u32 = 13;
 /// the peer (`peer_arg`). A UDP listener takes datagrams from anyone: `OP_SOCK_RECV` answers c = the sender
 /// (`peer_arg`, 0 with nothing received), and `OP_SOCK_SEND` goes to the sender of the last datagram received.
 pub const OP_SOCK_LISTEN: u32 = 14;
+/// `OP_PING6`: payload = the IPv6 address (16 bytes), b = sequence number. Answer: a = milliseconds.
+pub const OP_PING6: u32 = 15;
+/// `OP_V6`: answer a = 1 with an address made from a router's prefix; payload = link-local address, that
+/// address and the default router, one a line (empty when there is none).
+pub const OP_V6: u32 = 16;
 pub const SOCK_ST_LISTENING: u64 = 4;
 pub const SOCK_ST_ACCEPTED: u64 = 5;
 pub const LISTEN_BACKLOG: usize = 4;

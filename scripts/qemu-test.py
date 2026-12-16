@@ -3125,6 +3125,19 @@ def firewall_smoke():
         require(r"\[ ok \] firewall: policy in deny", n, 10)
         q.run("net serve 80", r"out: [^\n]*http server listening")
         if get("/welcome.txt", 15) != 200: failures.append("firewall: no HTTP after the server started again")
+        # IPv6: netd solicits a router, makes an address from QEMU's prefix (SLAAC), and pings the host; the firewall
+        # tracks the echo and its ICMP rules cover ICMPv6.
+        require(r"ipv6: address fec0::[0-9a-f:]+/64 from the router's prefix", 0, 60)
+        n = q.mark(); q.run("net", r"out:   inet6    fec0::[0-9a-f:]+/64  SLAAC from router fe80::[0-9a-f:]+")
+        require(r"out:   link6    fe80::[0-9a-f:]+/64", n, 10)
+        q.run("net ping6 fec0::2", r"out:   reply from fec0::2: seq 3")
+        q.run("net firewall conns", r"out:   icmp id \d+ -> fec0::2 \(open\)")
+        n = q.mark(); q.run("net firewall deny icmp", r"out: firewall: deny in icmp")
+        q.run("net ping6 fec0::2", r"out:   no reply from fec0::2 \(seq 3\)", timeout=15)
+        require(r"\[deny\] firewall: dropped icmp from fec0::2", n, 20)
+        q.run("net firewall reset", r"every rule removed")
+        q.run("net ping6 fec0::2", r"out:   reply from fec0::2: seq 3")
+        q.run("net ping6 nonsense", r"out: usage: net ping6")
         # Source addresses: a rule for another network does not touch the host's replies; one for the host does.
         q.run("net firewall deny in icmp from 192.168.0.0/16", r"out: firewall: deny in icmp from 192\.168\.0\.0/16 \(rule 1 of 1\)")
         q.run("net ping 10.0.2.2", r"out:   reply from 10\.0\.2\.2: seq 3")

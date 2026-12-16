@@ -1145,7 +1145,9 @@ before they reach the card (`netproto::filter`, tested on the host, used from `d
 | `net firewall policy in\|out allow\|deny` | What happens to frames no rule and no tracked connection decides (default: in deny, out allow) |
 | `net firewall reset` | Removes every rule and returns the policies to their defaults |
 
-A frame is judged in this order. ARP and other non-IPv4 frames pass. Then the rules of the frame's direction (a rule
+A frame is judged in this order. ARP, IPv6 neighbour discovery and multicast listener messages, and frames that
+are neither IPv4 nor IPv6 pass. IPv6 frames are judged like IPv4 ones (extension headers skipped, ICMPv6 echo
+and errors handled like ICMP's; rules naming a network are IPv4 only). Then the rules of the frame's direction (a rule
 is inbound unless it says `out`): the first that matches decides. A rule with a port matches that destination port
 (the first fragment carries it); a rule without a port does not cover TCP or UDP frames of a tracked connection,
 so `deny tcp` stops new connections from outside without cutting the replies to the system's own; ICMP rules cover

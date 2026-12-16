@@ -1,9 +1,10 @@
-//! The IPv4 firewall the kernel puts in front of `netd`: rules, policies and connection tracking.
+//! The IPv4 and IPv6 firewall the kernel puts in front of `netd`: rules, policies and connection tracking.
 //!
 //! Every received frame goes through [`Firewall::admit`] before the stack sees it, and every frame `netd` sends
 //! through [`Firewall::release`] before it reaches the adapter. Both directions are judged the same way:
 //!
-//! 1. Frames the firewall does not judge (ARP, anything that is not IPv4) pass.
+//! 1. Frames the firewall does not judge (ARP, IPv6 neighbour discovery and multicast listener messages, anything
+//!    that is neither IPv4 nor IPv6) pass.
 //! 2. The rules of the frame's direction are tried newest first; the first that matches decides. A rule without a
 //!    port does not cover TCP or UDP frames of a tracked connection, so `deny in tcp` stops new connections from
 //!    outside without cutting the replies to this machine's own; ICMP rules cover every ICMP frame.
@@ -52,11 +53,11 @@ const TCP_SYN: u8 = 0x02;
 const TCP_RST: u8 = 0x04;
 const TCP_ACK: u8 = 0x10;
 
-const BROADCAST: [u8; 4] = [255; 4];
+const BROADCAST: Addr = v4([255; 4]);
 
 /// A tracked connection, seen from this machine: protocol, local port (the echo id for ICMP), far address and port.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
-pub struct Key { pub proto: Proto, pub lport: u16, pub raddr: [u8; 4], pub rport: u16 }
+pub struct Key { pub proto: Proto, pub lport: u16, pub raddr: Addr, pub rport: u16 }
 
 /// How far a tracked connection has got.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -78,14 +79,14 @@ pub struct Flow {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Pkt {
     pub proto: Proto,
-    pub src: [u8; 4], pub dst: [u8; 4],
+    pub src: Addr, pub dst: Addr,
     /// Ports (TCP and UDP, first fragment only); for an ICMP echo or echo reply the id is both.
     pub sport: Option<u16>, pub dport: Option<u16>,
     pub tcp_flags: u8,
     /// ICMP type.
     pub icmp: Option<u8>,
     /// For an ICMP error: the frame it is about (its addresses and ports as that frame had them).
-    pub about: Option<(Proto, [u8; 4], [u8; 4], u16, u16)>,
+    pub about: Option<(Proto, Addr, Addr, u16, u16)>,
     /// A fragment other than the first (no transport header).
     pub later_fragment: bool,
 }
@@ -118,6 +119,26 @@ impl Default for Firewall {
 
 pub fn ip_str(a: &[u8; 4]) -> String { format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]) }
 
+/// An address of either family: IPv6, with IPv4 addresses mapped (`::ffff:a.b.c.d`).
+pub type Addr = [u8; 16];
+/// An IPv4 address as an [`Addr`].
+pub const fn v4(a: [u8; 4]) -> Addr { [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, a[0], a[1], a[2], a[3]] }
+/// The IPv4 address inside a mapped [`Addr`].
+pub fn as_v4(a: &Addr) -> Option<[u8; 4]> { (a[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]).then(|| [a[12], a[13], a[14], a[15]]) }
+/// An address in words: dotted for IPv4, RFC 5952 for IPv6 (the longest run of zero groups as `::`).
+pub fn addr_str(a: &Addr) -> String {
+    if let Some(x) = as_v4(a) { return ip_str(&x); }
+    let g: Vec<u16> = a.chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+    let (mut best, mut run) = ((0usize, 0usize), (0usize, 0usize));
+    for (i, &v) in g.iter().enumerate() {
+        if v == 0 { if run.1 == 0 { run.0 = i; } run.1 += 1; if run.1 > best.1 { best = run; } } else { run.1 = 0; }
+    }
+    let part = |r: &[u16]| r.iter().map(|v| format!("{:x}", v)).collect::<Vec<_>>().join(":");
+    if best.1 >= 2 { format!("{}::{}", part(&g[..best.0]), part(&g[best.0 + best.1..])) } else { part(&g) }
+}
+/// Address and port in words: `a.b.c.d:p`, or `[v6]:p`.
+pub fn endpoint_str(a: &Addr, port: u16) -> String { if as_v4(a).is_some() { format!("{}:{}", addr_str(a), port) } else { format!("[{}]:{}", addr_str(a), port) } }
+
 fn in_net(a: [u8; 4], (n, len): ([u8; 4], u8)) -> bool {
     let mask = if len == 0 { 0 } else { u32::MAX << (32 - len.min(32) as u32) };
     u32::from_be_bytes(a) & mask == u32::from_be_bytes(n) & mask
@@ -126,20 +147,43 @@ fn in_net(a: [u8; 4], (n, len): ([u8; 4], u8)) -> bool {
 fn be16(b: &[u8], at: usize) -> Option<u16> { Some(u16::from_be_bytes([*b.get(at)?, *b.get(at + 1)?])) }
 
 /// Protocol, addresses and ports of an IPv4 header and what follows it, as far as `ip` holds them.
-fn ipv4(ip: &[u8]) -> Option<(Proto, [u8; 4], [u8; 4], usize, bool)> {
+fn ipv4(ip: &[u8]) -> Option<(Proto, Addr, Addr, usize, bool)> {
     if ip.len() < 20 || ip[0] >> 4 != 4 { return None; }
     let ihl = ((ip[0] & 0xF) as usize) * 4;
     if ihl < 20 || ip.len() < ihl { return None; }
     let first = be16(ip, 6)? & 0x1FFF == 0;
     let proto = match ip[9] { 1 => Proto::Icmp, 6 => Proto::Tcp, 17 => Proto::Udp, _ => Proto::Any };
-    Some((proto, [ip[12], ip[13], ip[14], ip[15]], [ip[16], ip[17], ip[18], ip[19]], ihl, first))
+    Some((proto, v4([ip[12], ip[13], ip[14], ip[15]]), v4([ip[16], ip[17], ip[18], ip[19]]), ihl, first))
 }
 
-/// Parses an Ethernet frame; None for frames the firewall does not judge (ARP, IPv6, anything short or not IPv4).
+/// The same for an IPv6 header: extension headers (hop-by-hop, routing, destination options, fragment; eight at
+/// most) are skipped. `first` is false for a fragment other than the first, and for a header chain the frame
+/// does not hold (no transport header to judge by).
+fn ipv6(ip: &[u8]) -> Option<(Proto, Addr, Addr, usize, bool)> {
+    if ip.len() < 40 || ip[0] >> 4 != 6 { return None; }
+    let mut src = [0u8; 16]; src.copy_from_slice(&ip[8..24]);
+    let mut dst = [0u8; 16]; dst.copy_from_slice(&ip[24..40]);
+    let (mut nh, mut off, mut first) = (ip[6], 40usize, true);
+    for _ in 0..8 {
+        match nh {
+            0 | 43 | 60 => { if ip.len() < off + 2 { first = false; break; } nh = ip[off]; off += (ip[off + 1] as usize + 1) * 8; }
+            44 => { if ip.len() < off + 8 { first = false; break; } if be16(ip, off + 2)? >> 3 != 0 { first = false; } nh = ip[off]; off += 8; }
+            _ => break,
+        }
+    }
+    if matches!(nh, 0 | 43 | 60 | 44) || off > ip.len() { first = false; off = ip.len(); }
+    let proto = match nh { 58 => Proto::Icmp, 6 => Proto::Tcp, 17 => Proto::Udp, _ => Proto::Any };
+    Some((proto, src, dst, off, first))
+}
+
+/// Parses an Ethernet frame; None for frames the firewall does not judge: ARP, IPv6 neighbour discovery and
+/// multicast listener messages (the link needs them, like ARP), anything short or neither IPv4 nor IPv6.
+/// ICMPv6 types are given the ICMP numbers of their IPv4 kin: echo request 8, reply 0, errors 3, 11, 12.
 pub fn classify(f: &[u8]) -> Option<Pkt> {
-    if f.len() < 34 || f[12..14] != [0x08, 0x00] { return None; }
+    if f.len() < 34 { return None; }
+    let v6 = match f[12..14] { [0x08, 0x00] => false, [0x86, 0xdd] => true, _ => return None };
     let ip = &f[14..];
-    let (proto, src, dst, ihl, first) = ipv4(ip)?;
+    let (proto, src, dst, ihl, first) = if v6 { ipv6(ip)? } else { ipv4(ip)? };
     let t = &ip[ihl..];
     let mut p = Pkt { proto, src, dst, sport: None, dport: None, tcp_flags: 0, icmp: None, about: None, later_fragment: !first };
     if !first { return Some(p); }
@@ -150,16 +194,25 @@ pub fn classify(f: &[u8]) -> Option<Pkt> {
         }
         Proto::Icmp => {
             let ty = t.first().copied();
+            let ty = if v6 {
+                match ty? {
+                    130..=137 | 143 => return None,
+                    128 => Some(8), 129 => Some(0), 1 | 2 => Some(3), 3 => Some(11), 4 => Some(12),
+                    // Other ICMPv6 messages are judged as ICMP without a kind.
+                    _ => Some(255),
+                }
+            } else { ty };
             p.icmp = ty;
             match ty {
                 Some(0 | 8) => { p.sport = be16(t, 4); p.dport = p.sport; }
                 // Destination unreachable, time exceeded, parameter problem: the header of the frame they are about.
                 Some(3 | 11 | 12) => if let Some(inner) = t.get(8..) {
-                    if let Some((ip2, s2, d2, ihl2, first2)) = ipv4(inner) {
+                    if let Some((ip2, s2, d2, ihl2, first2)) = if v6 { ipv6(inner) } else { ipv4(inner) } {
                         let u = &inner[ihl2..];
+                        let echo = if v6 { [128u8, 129] } else { [8, 0] };
                         let ports = match ip2 {
                             Proto::Tcp | Proto::Udp if first2 => be16(u, 0).zip(be16(u, 2)),
-                            Proto::Icmp if first2 && matches!(u.first(), Some(0 | 8)) => be16(u, 4).map(|id| (id, id)),
+                            Proto::Icmp if first2 && u.first().is_some_and(|t| echo.contains(t)) => be16(u, 4).map(|id| (id, id)),
                             _ => None,
                         };
                         if let Some((a, b)) = ports { p.about = Some((ip2, s2, d2, a, b)); }
@@ -202,9 +255,10 @@ impl Firewall {
     /// Whether `rule` covers a frame of its direction: `addr` is the far end (source in, destination out), `port`
     /// the port on the near side for inbound frames and on the far side for outbound ones, `tracked` whether the
     /// frame belongs to a tracked connection.
-    pub fn matches(rule: &Rule, proto: Proto, port: Option<u16>, addr: [u8; 4], tracked: bool) -> bool {
+    pub fn matches(rule: &Rule, proto: Proto, port: Option<u16>, addr: Addr, tracked: bool) -> bool {
         if rule.proto != Proto::Any && rule.proto != proto { return false; }
-        if rule.net.is_some_and(|n| !in_net(addr, n)) { return false; }
+        // Networks in rules are IPv4: a rule that names one does not cover IPv6 frames.
+        if let Some(n) = rule.net { if !as_v4(&addr).is_some_and(|a| in_net(a, n)) { return false; } }
         match (rule.port, port) {
             (Some(p), Some(d)) => p == d,
             (Some(_), None) => false,
@@ -319,7 +373,7 @@ impl Firewall {
         let Some((ok, p)) = self.judge(f, false, now) else { self.passed += 1; return true };
         if ok { self.passed += 1; return true; }
         self.dropped += 1;
-        self.note(format!("dropped {} from {}{}", name(p.proto), ip_str(&p.src), p.dport.filter(|_| p.proto != Proto::Icmp).map(|n| format!(" to port {}", n)).unwrap_or_default()), now);
+        self.note(format!("dropped {} from {}{}", name(p.proto), addr_str(&p.src), p.dport.filter(|_| p.proto != Proto::Icmp).map(|n| format!(" to port {}", n)).unwrap_or_default()), now);
         false
     }
 
@@ -328,7 +382,7 @@ impl Firewall {
         let Some((ok, p)) = self.judge(f, true, now) else { self.sent += 1; return true };
         if ok { self.sent += 1; return true; }
         self.blocked += 1;
-        self.note(format!("blocked {} to {}{}", name(p.proto), ip_str(&p.dst), p.dport.filter(|_| p.proto != Proto::Icmp).map(|n| format!(" port {}", n)).unwrap_or_default()), now);
+        self.note(format!("blocked {} to {}{}", name(p.proto), addr_str(&p.dst), p.dport.filter(|_| p.proto != Proto::Icmp).map(|n| format!(" port {}", n)).unwrap_or_default()), now);
         false
     }
 
@@ -383,7 +437,7 @@ impl Firewall {
 
     /// A tracked connection in words: `tcp 10.0.2.15:49152 -> 10.0.2.2:80 open (out), 12 in / 10 out, 1795 s left`.
     pub fn flow_words(k: &Key, f: &Flow, now: u64) -> String {
-        let (l, r) = if k.proto == Proto::Icmp { (format!("id {}", k.lport), ip_str(&k.raddr)) } else { (format!("port {}", k.lport), format!("{}:{}", ip_str(&k.raddr), k.rport)) };
+        let (l, r) = if k.proto == Proto::Icmp { (format!("id {}", k.lport), addr_str(&k.raddr)) } else { (format!("port {}", k.lport), endpoint_str(&k.raddr, k.rport)) };
         let stage = match f.stage { Stage::Opening => "opening", Stage::Open => "open", Stage::Closing => "closing" };
         format!("{} {} {} {} ({}), {} in / {} out, {} s left", name(k.proto), l, if f.inbound { "<-" } else { "->" }, r, stage, f.frames_in, f.frames_out, f.until.saturating_sub(now) / 1000)
     }

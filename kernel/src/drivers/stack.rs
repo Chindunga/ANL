@@ -490,6 +490,19 @@ impl Net {
         self.ask(ipc::OP_PING, [ipc::addr_arg(dst), seq as u64, 1000], &[], 1000).ok().map(|(v, _)| v[0])
     }
 
+    /// Pings an IPv6 address; milliseconds, or why not.
+    pub fn ping6(&mut self, dst: [u8; 16], seq: u16) -> Result<u64, String> {
+        self.ask(ipc::OP_PING6, [0, seq as u64, 1000], &dst, 1500).map(|(v, _)| v[0])
+    }
+
+    /// IPv6: (link-local address, address from a router's prefix, default router), the last two empty without.
+    pub fn v6(&mut self) -> Option<(String, String, String)> {
+        let (_, d) = self.ask(ipc::OP_V6, [0; 3], &[], 500).ok()?;
+        let t = String::from_utf8_lossy(&d).into_owned();
+        let mut l = t.lines().map(String::from);
+        Some((l.next().unwrap_or_default(), l.next().unwrap_or_default(), l.next().unwrap_or_default()))
+    }
+
     pub fn start_server(&mut self, port: u16) -> Result<(), String> {
         self.ask(ipc::OP_SERVE, [0, port as u64, 0], &[], 100)?;
         if let Some(old) = self.serve.take() { self.firewall.listen(Proto::Tcp, old.port, false); }

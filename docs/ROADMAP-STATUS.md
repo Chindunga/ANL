@@ -488,8 +488,43 @@ same process (it neither ended nor restarted), that nothing in the log failed or
 still answers, and that the firewall counted drops. It passes. The firewall's own parser has the host tests above
 (every truncation of each test frame, and corrupted copies).
 
+### IPv6: addresses, ping, and the firewall
+
+- **Addresses.** netd's smoltcp now has IPv6. smoltcp 0.12 has no SLAAC, so netd does that part itself, in
+  `netproto::ndp` (host-tested).
+  - It makes the link-local address from the adapter's MAC (modified EUI-64).
+  - It sends router solicitations, three at most, four seconds apart, until a router answers.
+  - It reads router advertisements, keeping only those valid by RFC 4861: hop limit 255, a link-local source,
+    a correct checksum and sane option lengths. From an autonomous /64 prefix it makes the address, which ends
+    with the prefix's valid lifetime, and it takes the router as the default IPv6 route. Neighbour discovery
+    itself is smoltcp's.
+- **Commands.** `net` shows `inet6` (the address and its router) and `link6`. `net ping6 <address>` pings
+  over IPv6.
+- **Firewall.** It judges IPv6 frames as it does IPv4 ones.
+  - It skips extension headers (eight at most); fragments past the first follow their host.
+  - It tracks ICMPv6 echo, and passes ICMPv6 errors (packet too big included) when they concern a tracked
+    connection.
+  - Neighbour discovery and multicast listener messages pass, like ARP.
+  - Addresses are kept as IPv6, with IPv4 ones mapped. Rules without a network cover both families; networks in
+    rules are IPv4 only.
+- **Tests.**
+  - 7 more host tests for the firewall: the default policy, neighbour discovery, echo and errors, extension
+    headers and fragments, rules, corrupted frames, and address text.
+  - 5 for `ndp`: addresses, advertisements, invalid advertisements and prefixes, the solicitation, and parsing
+    addresses.
+  - The QEMU firewall suite waits for the address from QEMU's `fec0::/64` and checks `net`. It then pings
+    `fec0::2`, sees the echo in `net firewall conns`, sees `deny icmp` drop the replies, and pings again after a
+    reset.
+
+Not yet for IPv6:
+- programs opening IPv6 connections (`CALL_NET_OPEN` takes IPv4 addresses and names);
+- AAAA lookups and the advertised DNS servers;
+- DHCPv6;
+- privacy addresses;
+- networks in firewall rules.
+
 Not yet (rest of §10.1):
-- IPv6;
+- IPv6 for programs (see above);
 - TLS;
 - interface configuration beyond DHCP;
 - Wi-Fi;
