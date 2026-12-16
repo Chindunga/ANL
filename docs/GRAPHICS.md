@@ -64,8 +64,10 @@ up the device and redraws everything.
 
 ## Plan
 
-1. **Damage tracking**: done as described above. Next: more sources report precise damage (toasts, the
-   Find panel, window moves as old plus new rectangle).
+1. **Damage tracking**: done as described above. Precise damage also comes from window moves (old plus
+   new rectangle), toasts (their area when they appear or go, and again when a change under their glass
+   touches them) and typing in the Find panel (the panel's area). Opening and closing Find still damage the
+   whole screen, because the bar changes as well.
 2. **Explicit surfaces**: window bodies become retained surfaces with their own damage. The software
    renderer stays the reference. *Started 2026-12-16:* window bodies were already retained canvases redrawn
    only when marked. Composition of the desktop layer (`compose_under`) is now limited to the bounds of

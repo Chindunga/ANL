@@ -743,8 +743,21 @@ impl Desktop {
         self.trace.push(format!("session: user {}", self.user));
     }
 
+    /// The screen area a toast covers: its rectangle with its shadow and the edge of its glass.
+    fn toast_extent(&self) -> Region {
+        let (x, y, w, h) = lock::toast_rect(self.w as f32);
+        Region::from_i32((x - 24.0) as i32, (y - 24.0) as i32, (x + w + 24.0) as i32, (y + h + 24.0) as i32)
+    }
+    /// A toast appeared or went away: only its area is presented again (it is drawn over `under`, which stays).
+    fn toast_damage(&mut self) {
+        let r = self.toast_extent();
+        self.damage.add(r);
+        self.marks = self.marks.wrapping_add(1);
+    }
+
     /// Shows a toast for a few seconds.
     pub fn notify(&mut self, title: &str, body: &str, warn: bool) {
+        self.toast_damage();
         self.toast = Some(Toast { title: title.to_string(), body: body.to_string(), warn, until: self.now + lock::TOAST_MS });
         self.trace.push(format!("toast: {}: {}", title, body));
     }
@@ -882,7 +895,7 @@ impl Desktop {
                 r = Redraw::Full;
             }
         }
-        if self.toast.as_ref().map_or(false, |t| now_ms >= t.until) { self.toast = None; r = Redraw::Full; }
+        if self.toast.as_ref().map_or(false, |t| now_ms >= t.until) { self.toast = None; self.toast_damage(); r = Redraw::Full; }
         if self.locked.is_none() && self.idle_ms > 0 && now_ms.saturating_sub(self.last_input) >= self.idle_ms {
             self.lock("idle", p);
             r = Redraw::Full;
@@ -1102,7 +1115,7 @@ impl Desktop {
             }
             if !inside(chrome::bar_find_pill(wf)) { self.set_find(false, p); return Redraw::Full; }
         }
-        if self.toast.is_some() && inside(lock::toast_rect(wf)) { self.toast = None; return Redraw::Full; }
+        if self.toast.is_some() && inside(lock::toast_rect(wf)) { self.toast = None; self.toast_damage(); return Redraw::Full; }
         // Bar.
         if y < BAR_H {
             if inside(chrome::bar_avatar(wf)) { self.lock("bar", p); return Redraw::Full; }
@@ -1264,14 +1277,18 @@ impl Desktop {
         }
         if self.find_open {
             match k {
-                Key::Escape => self.set_find(false, p),
+                Key::Escape => { self.set_find(false, p); return Redraw::Full; }
+                Key::Enter => { self.activate_find(p); return Redraw::Full; }
                 Key::Char(c) => { if self.query.len() < 36 { self.query.push(c); self.refresh_hits(p); } }
                 Key::Backspace => { self.query.pop(); self.refresh_hits(p); }
                 Key::Up => self.sel = self.sel.saturating_sub(1),
                 Key::Down => { if self.sel + 1 < self.hits.len() { self.sel += 1; } }
-                Key::Enter => self.activate_find(p),
                 _ => return Redraw::None,
             }
+            // Typing and moving the selection change only the panel (at its tallest, with its shadow).
+            let (px, py, pw, ph) = chrome::find_rect(self.w as f32, chrome::FIND_ROWS);
+            self.damage.add(Region::from_i32(px as i32 - 48, py as i32 - 48, (px + pw) as i32 + 48, (py + ph) as i32 + 72));
+            self.marks = self.marks.wrapping_add(1);
             return Redraw::Full;
         }
         if matches!(k, Key::CloseWindow | Key::MaximizeWindow) {
@@ -1959,6 +1976,12 @@ impl Desktop {
         if self.locked.is_some() { self.damage.add_full(); } else { self.settle_bodies(); }
         let partial = !self.damage.is_full() && !self.damage.is_empty();
         let (sw, sh) = (self.sprite.w as i32, self.sprite.h as i32);
+        if partial && self.toast.is_some() {
+            // The toast's glass blurs what lies under it: a change under or next to it changes the toast too.
+            let t = self.toast_extent();
+            let near = Region::from_i32(t.x0 as i32 - 16, t.y0 as i32 - 16, t.x1 as i32 + 16, t.y1 as i32 + 16);
+            if self.damage.rects().iter().any(|r| r.x0 < near.x1 && near.x0 < r.x1 && r.y0 < near.y1 && near.y0 < r.y1) { self.damage.add(t); }
+        }
         if partial {
             // The pointer is drawn again: where it was and where it is now.
             if let Some((ox, oy)) = self.saved_at { self.damage.add(Region::from_i32(ox, oy, ox + sw, oy + sh)); }

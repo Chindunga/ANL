@@ -88,7 +88,7 @@ Phase 0 exit criteria:
 | Stage ([GRAPHICS.md](GRAPHICS.md)) | Status |
 |---|---|
 | 1. Damage tracking | QEMU tested |
-| 2. Retained surfaces | Bodies retained; composition clipped to damage; content changes damage only the changed part of a body (QEMU tested). Remaining: window moves as old plus new rectangle are done; toasts and the Find panel still damage the whole screen |
+| 2. Retained surfaces | Bodies retained; composition clipped to damage; content changes damage only the changed part of a body (QEMU tested). Window moves damage the old and new rectangles. Toasts and typing in Find damage only their area |
 | 3. Compositor/WM split | Not started |
 | 4. Presentation boundary | Not started |
 | 5. App surfaces | Not started |
