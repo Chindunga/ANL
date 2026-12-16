@@ -346,8 +346,9 @@ pub const SURF_KEY_LEFT: i32 = 6;
 pub const SURF_KEY_RIGHT: i32 = 7;
 pub const SURF_KEY_TAB: i32 = 8;
 /// `CALL_NET_OPEN` proto, host, port (ABI 1.16): a network connection. `proto` is `tcp` (a stream to the
-/// host) or `udp` (datagrams to and from that one host and port). `host` is an IPv4 address or a name
-/// (resolved first). Answers `ok <id>` at once: a TCP connection may still be opening, so the state comes
+/// host) or `udp` (datagrams to and from that one host and port). `host` is an IPv4 address, an IPv6 address
+/// (`fec0::2` or `[fec0::2]`; not unspecified, loopback or multicast) or a name (its A records, else its AAAA
+/// records). Peers on IPv6 are written `[address]:port`. Answers `ok <id>` at once: a TCP connection may still be opening, so the state comes
 /// with each `CALL_NET_RECV`. Needs `ALLOW_NET` (and `ALLOW_FILES` for the call itself); an app needs the
 /// `network` permission. The firewall's outbound rules apply. At most `NET_OPEN_MAX` per process and
 /// `NET_SOCKS_MAX` in all. Errors: `Perm` (the filter lacks `ALLOW_NET`), `Acces` (an app without the

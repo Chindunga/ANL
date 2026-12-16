@@ -3,6 +3,11 @@
 //! limit, listening sockets (a TCP connection and a UDP datagram from the host, through QEMU's forwarded
 //! ports 8082 and 8083), and the system-call filter's network group. Run by the main QEMU test, which provides the host
 //! servers on 10.0.2.2 (HTTP on 8080, UDP echo on 7777).
+//!
+//! `nettest v6`: IPv6 for programs. Addresses in both forms, the addresses that are refused, and names with only
+//! AAAA records (the test points the resolver at the harness's DNS server first). QEMU's user network takes
+//! the connection to `fec0::2` to the host over IPv6, which the test host may not have: the far end's answer is
+//! reported, not judged.
 #![no_std]
 #![no_main]
 use aurora_userland::sysabi::*;
@@ -24,7 +29,37 @@ fn wait_open(c: NetConn, ms: u64) -> NetState {
     }
 }
 
+fn v6() -> i32 {
+    let t0 = uptime_ms();
+    match net_open("tcp", "fec0::2", 8080) {
+        Ok(c) => {
+            ok("an IPv6 address opens a TCP connection", true);
+            let st = wait_open(c, 15_000);
+            Line::new().s("nettest: the IPv6 connection to [fec0::2]:8080 ended ").s(match st { NetState::Open => "open", NetState::Opening => "still opening", _ => "closed" })
+                .s(" after ").u(uptime_ms() - t0).s(" ms").say();
+            ok("the IPv6 connection does not stay opening", st != NetState::Opening);
+            ok("closing the IPv6 connection works", net_close(c).is_ok());
+        }
+        Err(e) => { Line::new().s("nettest: IPv6 open failed: ").s(e.text()).say(); ok("an IPv6 address opens a TCP connection", false); }
+    }
+    match net_open("udp", "[fec0::2]", 7777) {
+        Ok(c) => { ok("an IPv6 address in brackets opens a UDP connection", true); ok("a datagram goes out over IPv6", net_send(c, b"aurora6") == Ok(7)); let _ = net_close(c); }
+        Err(_) => ok("an IPv6 address in brackets opens a UDP connection", false),
+    }
+    ok("the IPv6 loopback address is refused", net_open("tcp", "::1", 80).err() == Some(Errno::Inval));
+    ok("the unspecified IPv6 address is refused", net_open("tcp", "::", 80).err() == Some(Errno::Inval));
+    ok("an IPv6 multicast address is refused", net_open("udp", "ff02::1", 80).err() == Some(Errno::Inval));
+    ok("a name with only AAAA records opens over IPv6", net_open("tcp", "v6only.aurora.invalid", 8080).map(net_close).is_ok());
+    ok("a name with both records opens over IPv4", net_open("udp", "both.aurora.invalid", 7777).map(net_close).is_ok());
+    ok("a missing name is refused with NoEnt", net_open("tcp", "missing.aurora.invalid", 80).err() == Some(Errno::NoEnt));
+    say("nettest: v6 done\n");
+    0
+}
+
 fn main() -> i32 {
+    let mut ab = [0u8; 256];
+    let block = args_into(&mut ab);
+    if arg_block(block).0.next() == Some("v6") { return v6(); }
     // TCP: an HTTP request to the host web server, read to the end.
     match net_open("tcp", "10.0.2.2", 8080) {
         Err(e) => { Line::new().s("nettest: open tcp failed: ").s(e.text()).say(); ok("a TCP connection opens", false); }

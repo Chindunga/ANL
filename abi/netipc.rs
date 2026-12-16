@@ -45,13 +45,13 @@ pub const MSG_WAKE: u8 = 2;
 
 /// Requests (`req_op`). Arguments in `req_a..req_d`, payload in the request buffer; answers in
 /// `resp_a..resp_c` and the answer buffer. `resp_status` is `ST_OK`, or `ST_ERR` with the reason as text.
-pub const OP_RESOLVE: u32 = 1; // payload: name. Answer: addresses (4 bytes each); a = ms, b = cache seconds left + 1 (0: asked the server)
+pub const OP_RESOLVE: u32 = 1; // a = 1 for AAAA; payload: name. Answer: addresses (4 bytes each, 16 for AAAA); a = ms, b = cache seconds left + 1 (0: asked the server)
 pub const OP_UDP: u32 = 2; // a = address, b = port, c = ms; payload: data. Answer: the reply datagram
 pub const OP_TCP: u32 = 3; // a = address, b = port, c = ms; payload: request. Answer: data; a = handshake ms, b = total ms
 pub const OP_PING: u32 = 4; // a = address, b = sequence. Answer: a = round trip ms (ST_ERR: no reply)
 pub const OP_SERVE: u32 = 5; // b = port
 pub const OP_UNSERVE: u32 = 6;
-pub const OP_DNS_LIST: u32 = 7; // Answer: lines "name<TAB>a.b.c.d,...<TAB>seconds"; a = hits, b = misses
+pub const OP_DNS_LIST: u32 = 7; // Answer: lines "name<TAB>address,...<TAB>seconds<TAB>A|AAAA"; a = hits, b = misses
 pub const OP_DNS_FLUSH: u32 = 8;
 /// The WireGuard tunnel: a = `VPN_UP` (payload: the wg-quick style configuration text), `VPN_DOWN`, `VPN_STATUS`
 /// (answer: status lines; a = 1 when a session is up) or `VPN_PING` (b = address inside the tunnel; a = round trip ms).
@@ -64,7 +64,9 @@ pub const VPN_PING: u64 = 4;
 pub const VPN_MTU: usize = 1420;
 /// Application sockets (`CALL_NET_*`, ABI 1.16). The kernel keeps which process owns each id and checks
 /// permissions; netd knows only ids. Non-blocking: every op answers at once.
-/// `OP_SOCK_OPEN`: a = `SOCK_TCP` or `SOCK_UDP`, b = address, c = port. Answer: a = id.
+/// `OP_SOCK_OPEN`: a = `SOCK_TCP` or `SOCK_UDP`, b = IPv4 address (0 with an IPv6 address of 16 bytes as the
+/// payload), c = port. Answer: a = id. A peer from IPv6 comes as `PEER_V6 | port` with its address as the first
+/// 16 bytes of the answer's payload.
 /// `OP_SOCK_SEND`: a = id; payload: the bytes. Answer: a = bytes taken.
 /// `OP_SOCK_RECV`: a = id, b = most bytes. Answer: the bytes; a = `SOCK_ST_*`.
 /// `OP_SOCK_CLOSE`: a = id.
@@ -83,6 +85,10 @@ pub const OP_PING6: u32 = 15;
 /// `OP_V6`: answer a = 1 with an address made from a router's prefix; payload = link-local address, that
 /// address and the default router, one a line (empty when there is none).
 pub const OP_V6: u32 = 16;
+/// `OP_DNS_SERVER`: a = the resolver's IPv4 address (0: back to those DHCP named), b = its port (0: 53).
+/// Answer: a line saying which resolvers are asked. Empties the cache.
+pub const OP_DNS_SERVER: u32 = 17;
+pub const PEER_V6: u64 = 1 << 63;
 pub const SOCK_ST_LISTENING: u64 = 4;
 pub const SOCK_ST_ACCEPTED: u64 = 5;
 pub const LISTEN_BACKLOG: usize = 4;

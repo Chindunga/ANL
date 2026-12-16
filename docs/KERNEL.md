@@ -1176,7 +1176,9 @@ lines gets the defaults.
 bounds-checked) and keeps a found address for its records' TTL (the smallest along the chain, at most a day; a TTL of 0
 is used once and not kept). A name that does not exist is kept for the negative TTL from the zone's SOA (RFC 2308, at
 most an hour), or 10 seconds when the server sends none. 32 names at most (the oldest goes). `net dns cache` lists the entries with their age and
-`net dns flush` empties it.
+`net dns flush` empties it. AAAA records are asked for and cached apart from A records; `net dns <name>` shows
+both. `net dns server <a.b.c.d>[:port]` (admin) names the resolver in place of DHCP's until restart; `auto` goes
+back.
 
 ## Crash reports
 

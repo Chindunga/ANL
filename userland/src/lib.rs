@@ -474,18 +474,50 @@ pub struct NetConn(pub u32);
 /// A connection's state, as each [`net_recv`] reports it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NetState { Opening, Open, Eof, Closed, /** A listener nobody has reached yet. */ Listening, /** A listener took a connection: see [`net_accept`]. */ Accepted }
-/// The far end of a connection: IPv4 address and port.
+/// The far end of a connection: its address and port. For an IPv6 peer `addr6` holds the address and `addr` is
+/// zero.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct NetPeer { pub addr: [u8; 4], pub port: u16 }
+pub struct NetPeer { pub addr: [u8; 4], pub addr6: Option<[u8; 16]>, pub port: u16 }
+/// An IPv6 address in words (`::` once at most; no embedded IPv4 form), without allocating.
+pub fn parse_ip6(t: &[u8]) -> Option<[u8; 16]> {
+    let group = |w: &[u8]| -> Option<u16> {
+        (!w.is_empty() && w.len() <= 4).then_some(())?;
+        w.iter().try_fold(0u16, |v, &b| Some(v << 4 | (b as char).to_digit(16)? as u16))
+    };
+    let fill = |part: &[u8], out: &mut [u16; 8]| -> Option<usize> {
+        if part.is_empty() { return Some(0); }
+        let mut n = 0;
+        for w in part.split(|&b| b == b':') { if n == 8 { return None; } out[n] = group(w)?; n += 1; }
+        Some(n)
+    };
+    let (mut head, mut tail) = ([0u16; 8], [0u16; 8]);
+    let pos = t.windows(2).position(|w| w == b"::");
+    let (h, tl, gap) = match pos {
+        Some(i) => { if t[i + 2..].windows(2).any(|w| w == b"::") { return None; } (fill(&t[..i], &mut head)?, fill(&t[i + 2..], &mut tail)?, true) }
+        None => (fill(t, &mut head)?, 0, false),
+    };
+    if (gap && h + tl > 7) || (!gap && h != 8) { return None; }
+    let mut g = [0u16; 8];
+    g[..h].copy_from_slice(&head[..h]);
+    g[8 - tl..].copy_from_slice(&tail[..tl]);
+    let mut a = [0u8; 16];
+    for (i, v) in g.iter().enumerate() { a[2 * i..2 * i + 2].copy_from_slice(&v.to_be_bytes()); }
+    Some(a)
+}
+/// `a.b.c.d:port` or `[v6]:port`.
 fn parse_peer(t: &[u8]) -> Option<NetPeer> {
     let colon = t.iter().rposition(|&b| b == b':')?;
     let num = |w: &[u8]| -> Option<u64> { (!w.is_empty() && w.len() <= 5 && w.iter().all(|b| b.is_ascii_digit())).then(|| w.iter().fold(0u64, |v, b| v * 10 + (b - b'0') as u64)) };
     let port = num(&t[colon + 1..]).filter(|p| *p <= 65535)? as u16;
+    if t.first() == Some(&b'[') && t.get(colon.wrapping_sub(1)) == Some(&b']') {
+        let a = parse_ip6(&t[1..colon - 1])?;
+        return Some(NetPeer { addr: [0; 4], addr6: Some(a), port });
+    }
     let mut addr = [0u8; 4];
     let mut parts = t[..colon].split(|&b| b == b'.');
     for o in addr.iter_mut() { *o = num(parts.next()?).filter(|v| *v <= 255)? as u8; }
     if parts.next().is_some() { return None; }
-    Some(NetPeer { addr, port })
+    Some(NetPeer { addr, addr6: None, port })
 }
 /// Largest piece [`net_send`] and [`net_recv`] move in one call.
 pub const NET_PIECE: usize = 4096;
@@ -508,7 +540,8 @@ fn ok_num(line: &[u8], word: usize) -> Option<u64> {
     if w.is_empty() || !w.iter().all(|b| b.is_ascii_digit()) { return None; }
     Some(w.iter().fold(0u64, |v, b| v * 10 + (b - b'0') as u64))
 }
-/// Opens a connection: `proto` is "tcp" or "udp"; `host` an IPv4 address or a name. A TCP connection may still
+/// Opens a connection: `proto` is "tcp" or "udp"; `host` an IPv4 address, an IPv6 address (`fec0::2` or
+/// `[fec0::2]`) or a name (its A records first, then its AAAA records). A TCP connection may still
 /// be opening when this returns; [`net_recv`] tells when it is open.
 pub fn net_open(proto: &str, host: &str, port: u16) -> Result<NetConn, Errno> {
     let mut b = [0u8; 20];

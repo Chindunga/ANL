@@ -1431,6 +1431,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             }
             NET if a.first() == Some(&"serve") && !self.me.admin => out.push(err(name, "only the admin can open a server port")),
             NET if a.first() == Some(&"junk") && !self.me.admin => out.push(err(name, "only the admin can inject test frames")),
+            NET if a.first() == Some(&"dns") && a.get(1) == Some(&"server") && a.len() > 2 && !self.me.admin => out.push(err(name, "only the admin can name the DNS server")),
             NET if a.first() == Some(&"firewall") && a.len() > 1 && !matches!(a[1], "status" | "conns" | "connections") && !self.me.admin => out.push(err(name, "only the admin can change the firewall")),
             USB4 if a.first() == Some(&"authorize") && !c.admin => out.push(err(name, "only the admin can authorize a USB4 PCIe tunnel")),
             USB4 => out.extend(self.host.usb4(&c, a)),

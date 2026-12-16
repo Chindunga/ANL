@@ -46,6 +46,8 @@ const RESTARTS: u32 = 5;
 /// Answer from a DNS lookup.
 pub struct Dns { pub addrs: Vec<[u8; 4]>, pub ms: u64, /// Seconds left in the cache, when the answer came from it.
     pub cached: Option<u64> }
+/// AAAA records, like [`Dns`].
+pub struct Dns6 { pub addrs: Vec<[u8; 16]>, pub ms: u64, pub cached: Option<u64> }
 
 
 /// The HTTP server as the shell sees it.
@@ -300,27 +302,42 @@ impl Net {
     }
 
     /// Opens a connection for process `pid` (`CALL_NET_OPEN`); permissions were checked by the caller.
-    pub fn sock_open(&mut self, pid: u32, udp: bool, host: &str, port: u16) -> Result<u32, (sysabi::Errno, String)> {
+    /// Returns the id and the far end in words. A host is an IPv4 address, an IPv6 address (brackets allowed) or
+    /// a name: its A records first, then its AAAA records once this machine has an IPv6 address.
+    pub fn sock_open(&mut self, pid: u32, udp: bool, host: &str, port: u16) -> Result<(u32, String), (sysabi::Errno, String)> {
         use sysabi::Errno;
         self.sock_reap();
         if self.socks.iter().filter(|s| s.1 == pid).count() >= sysabi::NET_OPEN_MAX || self.socks.len() >= sysabi::NET_SOCKS_MAX {
             return Err((Errno::Again, String::from("too many connections open")));
         }
         if port == 0 { return Err((Errno::Inval, String::from("bad port"))); }
-        let addr = match parse_ip(host) {
-            Some(a) => a,
-            None => {
+        let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+        let addr: netproto::filter::Addr = match (parse_ip(bare), netproto::ndp::parse_ip6(bare)) {
+            (Some(a), _) => netproto::filter::v4(a),
+            (None, Some(a)) => {
+                // No unspecified, loopback or multicast address; IPv4 goes as IPv4.
+                if a[..15] == [0; 15] || a[0] == 0xff { return Err((Errno::Inval, String::from("bad address"))); }
+                a
+            }
+            (None, None) => {
                 if host.is_empty() || host.len() > 253 || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') { return Err((Errno::Inval, String::from("bad host name"))); }
-                let d = self.resolve(host).map_err(|e| (Errno::NoEnt, e))?;
-                *d.addrs.first().ok_or((Errno::NoEnt, format!("{}: no address", host)))?
+                match self.resolve(host) {
+                    Ok(d) => netproto::filter::v4(*d.addrs.first().ok_or((Errno::NoEnt, format!("{}: no address", host)))?),
+                    Err(e4) => match self.resolve6(host) {
+                        Ok(d) => *d.addrs.first().ok_or((Errno::NoEnt, format!("{}: no address", host)))?,
+                        Err(_) => return Err((Errno::NoEnt, e4)),
+                    },
+                }
             }
         };
         let proto = if udp { ipc::SOCK_UDP } else { ipc::SOCK_TCP };
-        let (v, _) = self.ask(ipc::OP_SOCK_OPEN, [proto, ipc::addr_arg(addr), port as u64], &[], 1000).map_err(|e| (Errno::Pipe, e))?;
+        let (b, payload): (u64, &[u8]) = match netproto::filter::as_v4(&addr) { Some(a) => (ipc::addr_arg(a), &[]), None => (0, &addr) };
+        let (v, _) = self.ask(ipc::OP_SOCK_OPEN, [proto, b, port as u64], payload, 1000)
+            .map_err(|e| (if e.contains("bad address") || e.contains("no IPv6 address") { Errno::Inval } else { Errno::Pipe }, e))?;
         let id = v[0] as u32;
         self.socks.push((id, pid));
         self.socks_opened += 1;
-        Ok(id)
+        Ok((id, netproto::filter::endpoint_str(&addr, port)))
     }
 
     /// A listening socket for process `pid` on `port` of every address (`CALL_NET_OPEN` with host `*`). Ports
@@ -398,8 +415,13 @@ impl Net {
     pub fn sock_recv(&mut self, pid: u32, id: u32, max: usize) -> Result<(&'static str, Vec<u8>, Option<String>), (sysabi::Errno, String)> {
         self.owned(pid, id)?;
         let room = self.socks.iter().filter(|s| s.1 == pid).count() < sysabi::NET_OPEN_MAX && self.socks.len() < sysabi::NET_SOCKS_MAX;
-        let (v, d) = self.ask(ipc::OP_SOCK_RECV, [id as u64, max.min(sysabi::NET_CHUNK_MAX) as u64, room as u64], &[], 1000).map_err(|e| (sysabi::Errno::Pipe, e))?;
-        let peer = |x: u64| { let (a, p) = ipc::arg_peer(x); format!("{}:{}", super::nic::ip_str(&a), p) };
+        let (v, mut d) = self.ask(ipc::OP_SOCK_RECV, [id as u64, max.min(sysabi::NET_CHUNK_MAX) as u64, room as u64], &[], 1000).map_err(|e| (sysabi::Errno::Pipe, e))?;
+        // An IPv6 peer's address leads the payload.
+        let six = if v[2] & ipc::PEER_V6 != 0 && d.len() >= 16 { let mut a = [0u8; 16]; a.copy_from_slice(&d[..16]); d.drain(..16); Some(a) } else { None };
+        let peer = |x: u64| match six {
+            Some(a) => netproto::filter::endpoint_str(&a, x as u16),
+            None => { let (a, p) = ipc::arg_peer(x); format!("{}:{}", super::nic::ip_str(&a), p) }
+        };
         match v[0] {
             ipc::SOCK_ST_LISTENING => return Ok(("listening", d, None)),
             ipc::SOCK_ST_ACCEPTED => {
@@ -448,13 +470,16 @@ impl Net {
     }
 
     /// Cached names: (name, addresses, seconds left), and the hit and miss counts.
-    pub fn dns_cache(&mut self) -> (Vec<(String, Vec<[u8; 4]>, u64)>, u64, u64) {
+    /// The cache: (name, record type, addresses, seconds left).
+    pub fn dns_cache(&mut self) -> (Vec<(String, &'static str, Vec<String>, u64)>, u64, u64) {
         let Ok((v, d)) = self.ask(ipc::OP_DNS_LIST, [0; 3], &[], 100) else { return (Vec::new(), 0, 0) };
         let list = String::from_utf8_lossy(&d).lines().filter_map(|l| {
             let mut f = l.split('\t');
             let name: String = f.next()?.chars().filter(|ch| !ch.is_control()).take(253).collect();
-            let addrs = f.next()?.split(',').filter_map(parse_ip).collect();
-            Some((name, addrs, f.next()?.parse().ok()?))
+            // Addresses are re-read, so only addresses are shown.
+            let addrs = f.next()?.split(',').filter_map(|a| parse_ip(a).map(|x| super::nic::ip_str(&x)).or_else(|| netproto::ndp::parse_ip6(a).map(|x| netproto::filter::addr_str(&x)))).collect();
+            let left = f.next()?.parse().ok()?;
+            Some((name, if f.next() == Some("AAAA") { "AAAA" } else { "A" }, addrs, left))
         }).collect();
         (list, v[0], v[1])
     }
@@ -467,6 +492,22 @@ impl Net {
         let addrs: Vec<[u8; 4]> = d.chunks_exact(4).map(|a| [a[0], a[1], a[2], a[3]]).collect();
         if addrs.is_empty() { return Err(format!("{}: no IPv4 address", name)); }
         Ok(Dns { addrs, ms: v[0], cached: v[1].checked_sub(1) })
+    }
+
+    /// AAAA records of `name`.
+    pub fn resolve6(&mut self, name: &str) -> Result<Dns6, String> {
+        if let Some(ip) = netproto::ndp::parse_ip6(name) { return Ok(Dns6 { addrs: vec![ip], ms: 0, cached: None }); }
+        let (v, d) = self.ask(ipc::OP_RESOLVE, [1, 0, 0], name.as_bytes(), 5000)?;
+        let addrs: Vec<[u8; 16]> = d.chunks_exact(16).map(|a| { let mut x = [0u8; 16]; x.copy_from_slice(a); x }).collect();
+        if addrs.is_empty() { return Err(format!("{}: no IPv6 address", name)); }
+        Ok(Dns6 { addrs, ms: v[0], cached: v[1].checked_sub(1) })
+    }
+
+    /// Names the resolver netd asks (`None`: those DHCP named again). Returns netd's line about it.
+    pub fn dns_server(&mut self, server: Option<([u8; 4], u16)>) -> Result<String, String> {
+        let (a, p) = server.map_or((0, 0), |(a, p)| (ipc::addr_arg(a), p as u64));
+        let (_, d) = self.ask(ipc::OP_DNS_SERVER, [a, p, 0], &[], 500)?;
+        Ok(String::from_utf8_lossy(&d).chars().filter(|c| !c.is_control()).collect())
     }
 
     /// Sends one datagram and waits up to `ms` for a reply from `dst:dport`.

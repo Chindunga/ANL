@@ -26,7 +26,7 @@ use smoltcp::phy::{self, ChecksumCapabilities, DeviceCapabilities, Medium};
 use smoltcp::socket::{dhcpv4, icmp, tcp, udp};
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{DhcpRepr, EthernetAddress, HardwareAddress, Icmpv4Packet, Icmpv4Repr, Icmpv6Packet, Icmpv6Repr, IpAddress, IpCidr, Ipv4Address, Ipv6Address};
-use netproto::filter::addr_str;
+use netproto::filter::{addr_str, as_v4, Addr};
 use netproto::ndp;
 entry!(main);
 
@@ -63,6 +63,14 @@ fn wait_kernel(ms: u64, buf: &mut Msg) -> (u8, usize) {
 fn now() -> Instant { Instant::from_millis(uptime_ms() as i64) }
 fn v4(a: [u8; 4]) -> IpAddress { IpAddress::Ipv4(Ipv4Address::from(a)) }
 fn oct(a: Ipv4Address) -> [u8; 4] { a.octets() }
+/// A peer for the kernel: IPv4 in one argument (`ipc::peer_arg`); IPv6 as `ipc::PEER_V6 | port` with the
+/// address (16 bytes) at the start of the answer's payload.
+fn peer_words(a: IpAddress, port: u16) -> (u64, Vec<u8>) {
+    match a {
+        IpAddress::Ipv4(x) => (ipc::peer_arg(x.octets(), port), Vec::new()),
+        IpAddress::Ipv6(x) => (ipc::PEER_V6 | port as u64, x.octets().to_vec()),
+    }
+}
 fn ip_str(a: &[u8; 4]) -> String { format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]) }
 
 // ---------------------------------------------------------------- frame rings
@@ -136,7 +144,8 @@ const DNS_TTL_MAX_S: u64 = 86_400;
 const DNS_NEGATIVE_MAX_S: u64 = 3_600;
 const DNS_NEGATIVE_S: u64 = 10;
 const DNS_CACHE: usize = 32;
-struct Cached { name: String, addrs: Vec<[u8; 4]>, until: u64 }
+/// A cached answer: A records (`six` false, addresses mapped) or AAAA records.
+struct Cached { name: String, six: bool, addrs: Vec<netproto::filter::Addr>, until: u64 }
 
 /// An HTTP server connection: its socket, the request so far, the answer and how much of it went out.
 struct Conn { h: SocketHandle, req: Vec<u8>, out: Vec<u8>, sent: usize, closing: bool, peer: String, waiting: Option<(String, String, u32)> }
@@ -156,6 +165,8 @@ struct Net {
     dhcp: SocketHandle,
     /// The DHCP server's resolver, asked over UDP port 53.
     dns: Vec<[u8; 4]>,
+    /// The resolver the admin named (`net dns server`), with its port; it takes the place of DHCP's.
+    dns_manual: Option<([u8; 4], u16)>,
     /// xorshift state for DNS message ids, seeded at start from the kernel's random seed.
     rng: u64,
     ip: [u8; 4],
@@ -211,7 +222,7 @@ impl Net {
                 self.dns = dns;
                 put!(prefix, addr.prefix_len() as u32);
                 put!(router, router);
-                put!(dns, dns_ip);
+                put!(dns, self.dns_manual.map_or(dns_ip, |m| m.0));
                 put!(server, oct(server));
                 put!(lease, lease.unwrap_or(ipc::NO_LEASE));
                 fence(Ordering::SeqCst);
@@ -236,46 +247,65 @@ impl Net {
         }
     }
 
-    fn remember(&mut self, name: &str, addrs: Vec<[u8; 4]>, secs: u64) {
+    fn remember(&mut self, name: &str, six: bool, addrs: Vec<Addr>, secs: u64) {
         let key = name.to_ascii_lowercase();
-        self.dns_cache.retain(|c| c.name != key);
+        self.dns_cache.retain(|c| c.name != key || c.six != six);
         if self.dns_cache.len() >= DNS_CACHE { self.dns_cache.remove(0); }
-        self.dns_cache.push(Cached { name: key, addrs, until: uptime_ms() + secs * 1000 });
+        self.dns_cache.push(Cached { name: key, six, addrs, until: uptime_ms() + secs * 1000 });
     }
 
-    /// Addresses of `name`, the milliseconds the lookup took, and the seconds left when it came from the cache.
-    fn resolve(&mut self, name: &str) -> Result<(Vec<[u8; 4]>, u64, Option<u64>), String> {
+    /// The resolvers asked, with their ports: the admin's, or those DHCP named.
+    fn resolvers(&self) -> Vec<([u8; 4], u16)> {
+        match self.dns_manual { Some(m) => vec![m], None => self.dns.iter().map(|d| (*d, netproto::dns::PORT)).collect() }
+    }
+
+    /// Addresses of `name` (A records, mapped, or with `six` AAAA records), the milliseconds the lookup took, and
+    /// the seconds left when it came from the cache.
+    fn resolve(&mut self, name: &str, six: bool) -> Result<(Vec<Addr>, u64, Option<u64>), String> {
         if name.is_empty() || name.len() > 253 { return Err(String::from("bad name")); }
         let key = name.to_ascii_lowercase();
         let t = uptime_ms();
         self.dns_cache.retain(|c| c.until > t);
-        if let Some(c) = self.dns_cache.iter().find(|c| c.name == key) {
+        if let Some(c) = self.dns_cache.iter().find(|c| c.name == key && c.six == six) {
             self.dns_hits += 1;
             if c.addrs.is_empty() { return Err(format!("{}: name not found (cached)", name)); }
             return Ok((c.addrs.clone(), 0, Some((c.until - t) / 1000)));
         }
-        if self.dns.is_empty() { return Err(String::from("no DNS server (DHCP did not provide one)")); }
+        let servers = self.resolvers();
+        if servers.is_empty() { return Err(String::from("no DNS server (DHCP did not provide one)")); }
         self.dns_misses += 1;
         // Two tries of 2.5 s, each with a fresh random id, going round the servers DHCP named; an answer that is not
         // ours counts as no answer.
         let mut last = String::new();
         for attempt in 0..2 {
-            let server = self.dns[attempt % self.dns.len()];
+            let (server, sport) = servers[attempt % servers.len()];
             self.rng ^= self.rng << 13; self.rng ^= self.rng >> 7; self.rng ^= self.rng << 17;
             let id = (self.rng >> 24) as u16;
-            let q = netproto::dns::query(id, name).map_err(|_| format!("bad name {}", name))?;
-            let reply = match self.udp_ask(server, netproto::dns::PORT, &q, 2500) { Ok(r) => r, Err(e) => { last = e; continue } };
-            match netproto::dns::parse(&reply, id, name) {
-                Ok(netproto::dns::Answer::Addresses { addrs, ttl, .. }) => {
+            let q = if six { netproto::dns::query6(id, name) } else { netproto::dns::query(id, name) }.map_err(|_| format!("bad name {}", name))?;
+            let reply = match self.udp_ask(server, sport, &q, 2500) { Ok(r) => r, Err(e) => { last = e; continue } };
+            // Both families read into one shape: addresses (IPv4 ones mapped) or a missing name.
+            let answer = if six {
+                netproto::dns::parse6(&reply, id, name).map(|a| match a {
+                    netproto::dns::Answer6::Addresses { addrs, ttl, .. } => Ok((addrs, ttl)),
+                    netproto::dns::Answer6::Missing { nxdomain, ttl } => Err((nxdomain, ttl)),
+                })
+            } else {
+                netproto::dns::parse(&reply, id, name).map(|a| match a {
+                    netproto::dns::Answer::Addresses { addrs, ttl, .. } => Ok((addrs.into_iter().map(netproto::filter::v4).collect(), ttl)),
+                    netproto::dns::Answer::Missing { nxdomain, ttl } => Err((nxdomain, ttl)),
+                })
+            };
+            match answer {
+                Ok(Ok((addrs, ttl))) => {
                     // The records' own TTL, within a day; 0 means use once and keep nothing.
                     let keep = (ttl as u64).min(DNS_TTL_MAX_S);
-                    if keep > 0 { self.remember(name, addrs.clone(), keep); }
+                    if keep > 0 { self.remember(name, six, addrs.clone(), keep); }
                     return Ok((addrs, uptime_ms() - t, None));
                 }
-                Ok(netproto::dns::Answer::Missing { nxdomain, ttl }) => {
+                Ok(Err((nxdomain, ttl))) => {
                     // RFC 2308: as long as the zone's SOA says, within an hour; without one, DNS_NEGATIVE_S.
-                    self.remember(name, Vec::new(), ttl.map_or(DNS_NEGATIVE_S, |t| (t as u64).min(DNS_NEGATIVE_MAX_S)));
-                    return Err(format!("{}: {}", name, if nxdomain { "name not found" } else { "no IPv4 address" }));
+                    self.remember(name, six, Vec::new(), ttl.map_or(DNS_NEGATIVE_S, |t| (t as u64).min(DNS_NEGATIVE_MAX_S)));
+                    return Err(format!("{}: {}", name, if nxdomain { "name not found" } else if six { "no IPv6 address" } else { "no IPv4 address" }));
                 }
                 Err(netproto::dns::Error::Server(c)) => return Err(format!("{}: the DNS server answered with error {}", name, c)),
                 Err(e) => last = format!("unusable DNS answer: {:?}", e),
@@ -342,23 +372,35 @@ impl Net {
     }
 
     /// Opens a program's connection; TCP starts connecting and the state comes with each receive.
-    fn sock_open(&mut self, proto: u64, dst: [u8; 4], port: u16) -> Result<u32, String> {
+    fn sock_open(&mut self, proto: u64, dst: Addr, port: u16) -> Result<u32, String> {
         if self.apps.len() >= APP_SOCKS { return Err(String::from("too many connections")); }
-        if port == 0 || dst == [0; 4] || dst[0] == 127 || dst[0] >= 224 { return Err(String::from("bad address or port")); }
-        if self.ip == [0; 4] { return Err(String::from("no network address yet")); }
+        if port == 0 { return Err(String::from("bad address or port")); }
+        let to = match as_v4(&dst) {
+            Some(d) => {
+                if d == [0; 4] || d[0] == 127 || d[0] >= 224 { return Err(String::from("bad address or port")); }
+                if self.ip == [0; 4] { return Err(String::from("no network address yet")); }
+                v4(d)
+            }
+            None => {
+                // Not the unspecified address, loopback, multicast or an IPv4-compatible form.
+                if dst[..15] == [0; 15] || dst[0] == 0xff { return Err(String::from("bad address or port")); }
+                if self.ip6.is_none() && !ndp::is_link_local(&dst) { return Err(String::from("no IPv6 address yet")); }
+                IpAddress::Ipv6(Ipv6Address::from(dst))
+            }
+        };
         let lp = self.port();
         let (h, udp) = match proto {
             ipc::SOCK_TCP => {
                 let mut s = tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; 65535]), tcp::SocketBuffer::new(vec![0u8; 32768]));
                 s.set_timeout(Some(Duration::from_millis(ipc::SOCK_CONNECT_MS)));
-                s.connect(self.iface.context(), (v4(dst), port), lp).map_err(|e| format!("connect: {:?}", e))?;
+                s.connect(self.iface.context(), (to, port), lp).map_err(|e| format!("connect: {:?}", e))?;
                 (self.sockets.add(s), None)
             }
             ipc::SOCK_UDP => {
                 let mk = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0u8; 32768]);
                 let mut s = udp::Socket::new(mk(), mk());
                 s.bind(lp).map_err(|e| format!("bind: {:?}", e))?;
-                (self.sockets.add(s), Some((v4(dst), port)))
+                (self.sockets.add(s), Some((to, port)))
             }
             _ => return Err(String::from("unknown protocol")),
         };
@@ -413,28 +455,28 @@ impl Net {
 
     /// A connection that reached a TCP listener: moved to a connection of its own, a new socket listening in
     /// its place. (state, new id, peer).
-    fn sock_accept(&mut self, i: usize, room: bool) -> Result<(u64, u64, u64), String> {
+    fn sock_accept(&mut self, i: usize, room: bool) -> Result<(u64, u64, u64, Vec<u8>), String> {
         let Some((port, backlog)) = self.apps[i].listen.clone() else { return Err(String::from("not listening")) };
         // A handshake that failed leaves its socket closed: it listens again.
         for &h in &backlog {
             let s = self.sockets.get_mut::<tcp::Socket>(h);
             if s.state() == tcp::State::Closed { let _ = s.listen(port); }
         }
-        if !room || self.apps.len() >= APP_SOCKS { return Ok((ipc::SOCK_ST_LISTENING, 0, 0)); }
+        if !room || self.apps.len() >= APP_SOCKS { return Ok((ipc::SOCK_ST_LISTENING, 0, 0, Vec::new())); }
         let Some(k) = backlog.iter().position(|&h| !matches!(self.sockets.get::<tcp::Socket>(h).state(), tcp::State::Listen | tcp::State::SynReceived)) else {
-            return Ok((ipc::SOCK_ST_LISTENING, 0, 0));
+            return Ok((ipc::SOCK_ST_LISTENING, 0, 0, Vec::new()));
         };
         let h = backlog[k];
         let peer = self.sockets.get::<tcp::Socket>(h).remote_endpoint();
         let fresh = self.listener(port)?;
-        let (peer_a, peer_p) = match peer { Some(e) => (match e.addr { IpAddress::Ipv4(a) => a.octets(), #[allow(unreachable_patterns)] _ => [0; 4] }, e.port), None => ([0; 4], 0) };
+        let (peer_arg, peer_data) = peer.map_or((0, Vec::new()), |e| peer_words(e.addr, e.port));
         let l = self.apps[i].listen.as_mut().unwrap();
         l.1[k] = fresh;
         self.apps[i].h = l.1[0];
         let id = self.new_id();
         self.apps.push(AppSock { id, h, udp: None, any: false, listen: None, closing: None });
         self.poll();
-        Ok((ipc::SOCK_ST_ACCEPTED, id as u64, ipc::peer_arg(peer_a, peer_p)))
+        Ok((ipc::SOCK_ST_ACCEPTED, id as u64, peer_arg, peer_data))
     }
 
     fn app(&self, id: u32) -> Result<usize, String> {
@@ -465,17 +507,18 @@ impl Net {
     fn sock_recv(&mut self, id: u32, max: usize, room: bool) -> Result<(u64, Vec<u8>, u64, u64), String> {
         self.poll();
         let i = self.app(id)?;
-        if self.apps[i].listen.is_some() { let (st, nid, peer) = self.sock_accept(i, room)?; return Ok((st, Vec::new(), nid, peer)); }
+        if self.apps[i].listen.is_some() { let (st, nid, peer, d) = self.sock_accept(i, room)?; return Ok((st, d, nid, peer)); }
         let (h, udp) = (self.apps[i].h, self.apps[i].udp);
         let max = max.min(ipc::RESP_MAX);
         if self.apps[i].any {
             let s = self.sockets.get_mut::<udp::Socket>(h);
             return match s.recv() {
                 Ok((b, m)) => {
-                    let data = b[..b.len().min(max)].to_vec();
-                    let a = match m.endpoint.addr { IpAddress::Ipv4(a) => a.octets(), #[allow(unreachable_patterns)] _ => [0; 4] };
+                    // An IPv6 sender's address comes before the datagram (`ipc::PEER_V6`).
+                    let (peer, mut data) = peer_words(m.endpoint.addr, m.endpoint.port);
+                    data.extend_from_slice(&b[..b.len().min(max)]);
                     self.apps[i].udp = Some((m.endpoint.addr, m.endpoint.port));
-                    Ok((ipc::SOCK_ST_OPEN, data, 0, ipc::peer_arg(a, m.endpoint.port)))
+                    Ok((ipc::SOCK_ST_OPEN, data, 0, peer))
                 }
                 Err(_) => Ok((ipc::SOCK_ST_OPEN, Vec::new(), 0, 0)),
             };
@@ -806,7 +849,24 @@ impl Net {
         let r: Result<(u64, u64, u64, Vec<u8>), String> = match op {
             ipc::OP_RESOLVE => match core::str::from_utf8(&payload) {
                 Err(_) => Err(String::from("bad name")),
-                Ok(name) => self.resolve(name).map(|(addrs, ms, left)| (ms, left.map_or(0, |l| l + 1), 0, addrs.concat())),
+                Ok(name) => {
+                    let six = a & 1 != 0;
+                    self.resolve(name, six).map(|(addrs, ms, left)| (ms, left.map_or(0, |l| l + 1), 0,
+                        if six { addrs.concat() } else { addrs.iter().filter_map(as_v4).collect::<Vec<_>>().concat() }))
+                }
+            },
+            ipc::OP_DNS_SERVER => {
+                let (addr, port) = (ipc::arg_addr(a), b as u16);
+                self.dns_manual = (addr != [0; 4]).then_some((addr, if port == 0 { netproto::dns::PORT } else { port }));
+                self.dns_cache.clear();
+                // The resolver reported to the kernel is the one asked.
+                put!(dns, self.dns_manual.map_or(self.dns.first().copied().unwrap_or([0; 4]), |m| m.0));
+                let t = match self.dns_manual {
+                    Some((d, p)) => format!("dns: the admin's resolver {}:{} in place of DHCP's", ip_str(&d), p),
+                    None => format!("dns: back to DHCP's resolvers ({})", self.dns.iter().map(ip_str).collect::<Vec<_>>().join(", ")),
+                };
+                self.event(t.clone());
+                Ok((0, 0, 0, t.into_bytes()))
             },
             ipc::OP_UDP => self.udp_ask(ipc::arg_addr(a), b as u16, &payload, ms).map(|d| (0, 0, 0, d)),
             ipc::OP_TCP => self.tcp_exchange(ipc::arg_addr(a), b as u16, &payload, ms).map(|(d, hs, total)| (hs, total, 0, d)),
@@ -823,14 +883,18 @@ impl Net {
                 let t = uptime_ms();
                 let mut out = String::new();
                 for e in self.dns_cache.iter().filter(|e| e.until > t) {
-                    let a: Vec<String> = e.addrs.iter().map(ip_str).collect();
-                    out.push_str(&format!("{}\t{}\t{}\n", e.name, a.join(","), (e.until - t) / 1000));
+                    let a: Vec<String> = e.addrs.iter().map(addr_str).collect();
+                    out.push_str(&format!("{}\t{}\t{}\t{}\n", e.name, a.join(","), (e.until - t) / 1000, if e.six { "AAAA" } else { "A" }));
                 }
                 Ok((self.dns_hits, self.dns_misses, 0, out.into_bytes()))
             }
             ipc::OP_DNS_FLUSH => { self.dns_cache.clear(); Ok((0, 0, 0, Vec::new())) }
             ipc::OP_VPN => self.vpn_request(a, b, &payload),
-            ipc::OP_SOCK_OPEN => self.sock_open(a, ipc::arg_addr(b), c as u16).map(|id| (id as u64, 0, 0, Vec::new())),
+            ipc::OP_SOCK_OPEN => {
+                // An IPv6 address comes as the payload, b = 0.
+                let dst = match <[u8; 16]>::try_from(&payload[..]) { Ok(x) if b == 0 => x, _ => netproto::filter::v4(ipc::arg_addr(b)) };
+                self.sock_open(a, dst, c as u16).map(|id| (id as u64, 0, 0, Vec::new()))
+            }
             ipc::OP_SOCK_SEND => self.sock_send(a as u32, &payload).map(|n| (n as u64, 0, 0, Vec::new())),
             ipc::OP_SOCK_RECV => self.sock_recv(a as u32, b as usize, c != 0).map(|(st, d, nid, peer)| (st, nid, peer, d)),
             ipc::OP_SOCK_LISTEN => self.sock_listen(a, c as u16).map(|id| (id as u64, 0, 0, Vec::new())),
@@ -1088,7 +1152,7 @@ extern "C" fn run() -> ! {
     let iface = Interface::new(cfg, &mut Phy(&mut rings), now());
     let mut sockets = SocketSet::new(Vec::new());
     let dhcp = sockets.add(dhcpv4::Socket::new());
-    let mut net = Net { rings, iface, sockets, dhcp, dns: Vec::new(), rng: seed | 1, ip: [0; 4], dns_cache: Vec::new(), dns_hits: 0, dns_misses: 0,
+    let mut net = Net { rings, iface, sockets, dhcp, dns: Vec::new(), dns_manual: None, rng: seed | 1, ip: [0; 4], dns_cache: Vec::new(), dns_hits: 0, dns_misses: 0,
         next_port: 49152 + (seed as u16 & 0x3FFF), serve: None, lines: alloc::collections::VecDeque::new(), fetch_base: fetch, fetch_seq: 0, vpn: None,
         apps: Vec::new(), next_sock: 1, mac, ll6: ndp::link_local(mac), ip6: None, router6: None, rs_sent: 0, rs_at: 0, ra_seen: false };
     net.v6_addrs();

@@ -353,7 +353,7 @@ Avoid expanding the driver catalogue faster than it can be validated.
 ### Work items
 - [ ] Complete the application-facing socket API.
 - [ ] Define network permissions and capability enforcement.
-- [ ] Implement IPv6.
+- [x] Implement IPv6.
 - [ ] Complete DNS resolution and caching behaviour.
 - [x] Integrate a well-reviewed TLS implementation.
 - [x] Add connection tracking and stateful firewall policy.

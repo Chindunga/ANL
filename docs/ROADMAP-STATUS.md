@@ -516,9 +516,37 @@ still answers, and that the firewall counted drops. It passes. The firewall's ow
     `fec0::2`, sees the echo in `net firewall conns`, sees `deny icmp` drop the replies, and pings again after a
     reset.
 
+### IPv6 for programs
+
+- **Opening connections.** `CALL_NET_OPEN` takes IPv6 addresses (`fec0::2` or `[fec0::2]`), TCP and UDP.
+  - A name is looked up for A records first. When it has none, its AAAA records are used. This needs an IPv6
+    address of this machine, unless the address asked for is link-local.
+  - The unspecified address, loopback and multicast are refused with `Inval`.
+  - The ABI is unchanged; there is one more form of an argument.
+- **Peers.** Peers on IPv6 (accepted connections, UDP senders) come back as `[address]:port`. The library's
+  `NetPeer` gains `addr6`, and `parse_ip6` needs no heap.
+  - netd passes an IPv6 peer to the kernel as `PEER_V6 | port`, with the address leading the answer's payload.
+  - An IPv6 address goes to netd as the request's payload (`OP_SOCK_OPEN` with b = 0).
+- **Lookups.** `netproto::dns` reads AAAA answers (`query6`, `parse6`; RFC 3596). netd caches A and AAAA
+  answers separately, with their TTLs.
+  - `net dns <name>` shows both kinds (`address`, `address6`).
+  - `net dns` lists each cached entry's type.
+- **Resolver.** `net dns server <a.b.c.d>[:port]` (admin only) names the resolver in place of DHCP's until
+  restart. `net dns server auto` goes back to DHCP's. Either one empties the cache.
+- **Tests.**
+  - 1 more host test: AAAA answers, an A answer to an AAAA question refused, and records of the wrong length
+    skipped.
+  - The QEMU main suite points the resolver at the harness's DNS server (`scripts/testdata/dns-fixture.py`,
+    10.0.2.2:5353). It checks A and AAAA records, an AAAA-only name, a missing name and the cache list.
+  - `nettest v6` opens TCP and UDP to `fec0::2` and checks the kernel's line naming `[fec0::2]:8080`. It checks
+    the refused addresses, that an AAAA-only name opens to `fec0::2`, that a name with both records opens over
+    IPv4, and that a missing name gives `NoEnt`.
+  - The test host has no IPv6, so QEMU's user network cannot carry the TCP connection to the host. The test
+    reports how the connection ended but does not judge it. An IPv6 listener reached from outside is not tested
+    (QEMU's port forwarding here is IPv4).
+
 Not yet for IPv6:
-- programs opening IPv6 connections (`CALL_NET_OPEN` takes IPv4 addresses and names);
-- AAAA lookups and the advertised DNS servers;
+- resolvers over IPv6, and those routers advertise (RDNSS);
 - DHCPv6;
 - privacy addresses;
 - networks in firewall rules.
@@ -557,7 +585,6 @@ Not yet for TLS: TLS 1.2 servers; RSA certificates; revocation (OCSP, CRLs); cli
 trust store with public authorities (release images ship it empty); TLS in system services.
 
 Not yet (rest of §10.1):
-- IPv6 for programs (see above);
 - interface configuration beyond DHCP;
 - Wi-Fi;
 - congestion tests of the stack; a fuzzer run on the host against netd's configuration of smoltcp.

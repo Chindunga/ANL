@@ -1,6 +1,7 @@
-//! DNS (RFC 1035) for a stub resolver: builds an A query and reads the answer, with each record's TTL.
+//! DNS (RFC 1035) for a stub resolver: builds an A or AAAA (RFC 3596) query and reads the answer, with each
+//! record's TTL.
 //!
-//! Only what a stub needs: one question, A and CNAME records in the answer, the SOA in the authority section for
+//! Only what a stub needs: one question, A or AAAA and CNAME records in the answer, the SOA in the authority section for
 //! the negative-caching time of a name that does not exist (RFC 2308), and name compression. Everything read is
 //! bounds-checked; a malformed packet is an error, never a panic.
 
@@ -9,6 +10,7 @@ use alloc::vec::Vec;
 
 pub const PORT: u16 = 53;
 const TYPE_A: u16 = 1;
+const TYPE_AAAA: u16 = 28;
 const TYPE_CNAME: u16 = 5;
 const TYPE_SOA: u16 = 6;
 const CLASS_IN: u16 = 1;
@@ -44,14 +46,26 @@ pub enum Answer {
     Missing { nxdomain: bool, ttl: Option<u32> },
 }
 
+/// What an IPv6 lookup found: like [`Answer`], with AAAA records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer6 {
+    Addresses { addrs: Vec<[u8; 16]>, ttl: u32, canonical: String },
+    Missing { nxdomain: bool, ttl: Option<u32> },
+}
+
 /// Builds a recursive A query for `name` with message id `id`.
-pub fn query(id: u16, name: &str) -> Result<Vec<u8>, Error> {
+pub fn query(id: u16, name: &str) -> Result<Vec<u8>, Error> { query_type(id, name, TYPE_A) }
+
+/// Builds a recursive AAAA query.
+pub fn query6(id: u16, name: &str) -> Result<Vec<u8>, Error> { query_type(id, name, TYPE_AAAA) }
+
+fn query_type(id: u16, name: &str, ty: u16) -> Result<Vec<u8>, Error> {
     let mut q = Vec::with_capacity(18 + name.len());
     q.extend_from_slice(&id.to_be_bytes());
     q.extend_from_slice(&[0x01, 0x00]); // RD
     q.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]); // one question
     put_name(&mut q, name)?;
-    q.extend_from_slice(&TYPE_A.to_be_bytes());
+    q.extend_from_slice(&ty.to_be_bytes());
     q.extend_from_slice(&CLASS_IN.to_be_bytes());
     Ok(q)
 }
@@ -106,13 +120,30 @@ impl<'a> Rd<'a> {
 
 /// Reads the server's answer to `query(id, name)`.
 pub fn parse(packet: &[u8], id: u16, name: &str) -> Result<Answer, Error> {
+    Ok(match parse_type(packet, id, name, TYPE_A, 4)? {
+        Raw::Found(a, ttl, canonical) => Answer::Addresses { addrs: a.iter().map(|d| [d[0], d[1], d[2], d[3]]).collect(), ttl, canonical },
+        Raw::Missing(nxdomain, ttl) => Answer::Missing { nxdomain, ttl },
+    })
+}
+
+/// Reads the server's answer to `query6(id, name)`.
+pub fn parse6(packet: &[u8], id: u16, name: &str) -> Result<Answer6, Error> {
+    Ok(match parse_type(packet, id, name, TYPE_AAAA, 16)? {
+        Raw::Found(a, ttl, canonical) => Answer6::Addresses { addrs: a.iter().map(|d| { let mut x = [0u8; 16]; x.copy_from_slice(d); x }).collect(), ttl, canonical },
+        Raw::Missing(nxdomain, ttl) => Answer6::Missing { nxdomain, ttl },
+    })
+}
+
+enum Raw<'a> { Found(Vec<&'a [u8]>, u32, String), Missing(bool, Option<u32>) }
+
+fn parse_type<'a>(packet: &'a [u8], id: u16, name: &str, want_ty: u16, want_len: usize) -> Result<Raw<'a>, Error> {
     let want = String::from(name.strip_suffix('.').unwrap_or(name)).to_ascii_lowercase();
     let mut r = Rd { p: packet, at: 0 };
     let (rid, flags) = (r.u16()?, r.u16()?);
     let (qd, an, ns, _ar) = (r.u16()?, r.u16()?, r.u16()?, r.u16()?);
     if rid != id || flags & 0x8000 == 0 || qd != 1 { return Err(Error::NotOurs); }
     let (qname, qtype, qclass) = (r.name()?, r.u16()?, r.u16()?);
-    if qname != want || qtype != TYPE_A || qclass != CLASS_IN { return Err(Error::NotOurs); }
+    if qname != want || qtype != want_ty || qclass != CLASS_IN { return Err(Error::NotOurs); }
     if flags & 0x0200 != 0 { return Err(Error::Truncated); }
     let rcode = (flags & 0x000f) as u8;
     if rcode != 0 && rcode != 3 { return Err(Error::Server(rcode)); }
@@ -132,20 +163,20 @@ pub fn parse(packet: &[u8], id: u16, name: &str) -> Result<Answer, Error> {
         let m = &packet[at + len - 4..at + len];
         Some(ttl.min(u32::from_be_bytes([m[0], m[1], m[2], m[3]])))
     });
-    if rcode == 3 { return Ok(Answer::Missing { nxdomain: true, ttl: soa_ttl() }); }
+    if rcode == 3 { return Ok(Raw::Missing(true, soa_ttl())); }
     let (mut cur, mut ttl, mut addrs) = (want, u32::MAX, Vec::new());
     for _ in 0..=CHAIN_MAX {
         for &(ref owner, ty, t, at, len) in records.iter() {
-            if *owner == cur && ty == TYPE_A && len == 4 { addrs.push([packet[at], packet[at + 1], packet[at + 2], packet[at + 3]]); ttl = ttl.min(t); }
+            if *owner == cur && ty == want_ty && len == want_len { addrs.push(&packet[at..at + len]); ttl = ttl.min(t); }
         }
-        if !addrs.is_empty() { return Ok(Answer::Addresses { addrs, ttl, canonical: cur }); }
+        if !addrs.is_empty() { return Ok(Raw::Found(addrs, ttl, cur)); }
         let next = records.iter().find(|x| x.0 == cur && x.1 == TYPE_CNAME).map(|&(_, _, t, at, _)| (t, at));
         let Some((t, at)) = next else { break };
         let mut rd = Rd { p: packet, at };
         cur = rd.name()?;
         ttl = ttl.min(t);
     }
-    Ok(Answer::Missing { nxdomain: false, ttl: soa_ttl() })
+    Ok(Raw::Missing(false, soa_ttl()))
 }
 
 #[cfg(test)]
@@ -246,5 +277,24 @@ mod tests {
     fn a_huge_ttl_is_read_as_zero() {
         let p = response(8, "example.com", 0, &[rr(TYPE_A, 0x8000_0001, &[1, 1, 1, 1])], &[]);
         assert!(matches!(parse(&p, 8, "example.com"), Ok(Answer::Addresses { ttl: 0, .. })));
+    }
+
+    #[test]
+    fn reads_aaaa_records_and_skips_a_ones() {
+        let mut p = query6(9, "v6.example").unwrap();
+        p[2] = 0x81; p[3] = 0x80;
+        p[6..8].copy_from_slice(&2u16.to_be_bytes());
+        let six = [0xfe, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        p.extend_from_slice(&rr(TYPE_A, 60, &[10, 0, 2, 2]));
+        p.extend_from_slice(&rr(TYPE_AAAA, 30, &six));
+        assert_eq!(parse6(&p, 9, "v6.example"), Ok(Answer6::Addresses { addrs: vec![six], ttl: 30, canonical: "v6.example".into() }));
+        // An A answer is not ours for an AAAA question, and the other way round.
+        assert_eq!(parse(&p, 9, "v6.example"), Err(Error::NotOurs));
+        // A record of the wrong length is skipped.
+        let mut q = query6(9, "v6.example").unwrap();
+        q[2] = 0x81; q[3] = 0x80; q[6..8].copy_from_slice(&1u16.to_be_bytes());
+        q.extend_from_slice(&rr(TYPE_AAAA, 30, &[1, 2, 3, 4]));
+        assert_eq!(parse6(&q, 9, "v6.example"), Ok(Answer6::Missing { nxdomain: false, ttl: None }));
+        assert_eq!(&query6(1, "a.b").unwrap()[17..19], &TYPE_AAAA.to_be_bytes());
     }
 }

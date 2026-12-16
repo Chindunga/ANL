@@ -400,7 +400,8 @@ echo = subprocess.Popen([sys.executable, "-c", "import socket\ns=socket.socket(s
 TLS = "scripts/testdata/tls/"
 tls = [subprocess.Popen([sys.executable, TLS + "serve.py", str(port), TLS + c + ".pem", TLS + c + ".key", "target/www"],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for port, c in [(8443, "server"), (8444, "untrusted")]]
-import atexit; atexit.register(lambda: [p.kill() for p in [www, echo] + tls])
+dns6 = subprocess.Popen([sys.executable, "scripts/testdata/dns-fixture.py"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+import atexit; atexit.register(lambda: [p.kill() for p in [www, echo, dns6] + tls])
 
 if LOCAL_DNS:
     # Opt-in for an isolated network namespace whose resolv.conf lists
@@ -3155,13 +3156,14 @@ def firewall_smoke():
         require(r"firewall: 1 rule\(s\) saved to /System/Library/firewall\.conf", n, 20)
         n = q.mark(); q.run("net firewall", r"out: [^\n]*out: [1-9]\d* sent, [1-9]\d* blocked")
         # DNS cache: what QEMU's resolver answers depends on the host; an answer or a "not found" is cached either way.
+        # `net dns` asks for A and AAAA records: two questions, two cache entries.
         n = q.mark(); q.run("net dns nosuch.aurora.invalid")
         time.sleep(6)
         first = log()[n:]
         if "name not found" in first or "address  " in first:
             n = q.mark(); q.run("net dns nosuch.aurora.invalid", r"out: [^\n]*(\(cached\)|from the cache)")
             q.run("net dns cache", r"out:   nosuch\.aurora\.invalid")
-            require(r"out: [^\n]*1 answer\(s\) from the cache, 1 asked of", n, 10)
+            require(r"out: [^\n]*2 answer\(s\) from the cache, 2 asked of", n, 10)
         else:
             print("dns: QEMU's resolver did not answer here; cache check skipped")
         # The stack runs in netd: ended, it comes back with a new lease and the HTTP server on the same port.
@@ -4221,6 +4223,32 @@ n = q.mark()
 q.run("run tlsget 10.0.2.2 8444 aurora-test.invalid /hello.txt")
 if not wait_for(r"tlsget: TLS handshake with aurora-test\.invalid refused", n, 60): failures.append("tlsget: an unknown issuer was not refused")
 if not re.search(r"tlsget: no certificate authority in the trust store issued", log()[n:]): failures.append("tlsget: no line for the unknown issuer")
+# IPv6 for programs: AAAA lookups through the harness's DNS server (10.0.2.2:5353), and CALL_NET_OPEN with
+# IPv6 addresses and names (`nettest v6`).
+q.run("net dns server 10.0.2.2:5353", r"out: [^\n]*only the admin can name the DNS server")
+q.run("become admin 0000", r"admin"); time.sleep(1.5)   # keys typed while the session changes are lost
+q.run("net dns server 10.0.2.2:5353", r"out: [^\n]*admin's resolver 10\.0\.2\.2:5353")
+q.run("become alice 1111", r"alice"); time.sleep(1.5)
+n = q.mark()
+q.run("net dns both.aurora.invalid", r"out: [^\n]*AAAA record")
+if not re.search(r"address  10\.0\.2\.2", log()[n:]) or not re.search(r"address6 fec0::2", log()[n:]): failures.append("net dns: A and AAAA records of both.aurora.invalid")
+q.run("net dns v6only.aurora.invalid", r"out: [^\n]*address6 fec0::2")
+q.run("net dns missing.aurora.invalid", r"out: [^\n]*name not found")
+q.run("net dns", r"out: [^\n]*v6only\.aurora\.invalid\s+AAAA fec0::2")
+n = q.mark()
+q.run("run nettest v6"); wait_for(r"nettest: v6 done", n, 90)
+nt = log()[n:]
+for pat in ["an IPv6 address opens a TCP connection", "the IPv6 connection does not stay opening", "closing the IPv6 connection works",
+            "an IPv6 address in brackets opens a UDP connection", "a datagram goes out over IPv6", "the IPv6 loopback address is refused",
+            "the unspecified IPv6 address is refused", "an IPv6 multicast address is refused", "a name with only AAAA records opens over IPv6",
+            "a name with both records opens over IPv4", "a missing name is refused with NoEnt"]:
+    if not re.search(r"nettest: " + re.escape(pat) + r" ok", nt): failures.append(f"nettest v6: {pat}")
+if not re.search(r"\[ ok \] net: pid \d+ opened tcp \[fec0::2\]:8080 \(connection \d+\)", nt): failures.append("nettest v6: no log line for the IPv6 connection")
+if len(re.findall(r"\[ ok \] net: pid \d+ opened tcp \[fec0::2\]:8080", nt)) < 2: failures.append("nettest v6: the AAAA-only name did not open to fec0::2")
+if not re.search(r"\[ ok \] net: pid \d+ opened udp 10\.0\.2\.2:7777", nt): failures.append("nettest v6: the name with both records did not open over IPv4")
+q.run("become admin 0000", r"admin"); time.sleep(1.5)
+q.run("net dns server auto", r"out: [^\n]*back to DHCP")
+q.run("become alice 1111", r"alice"); time.sleep(1.5)
 time.sleep(0.5); q.shot("13-network")
 q.run("wipe")
 q.run("run spin"); q.run("run ticker")

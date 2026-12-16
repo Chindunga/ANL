@@ -1427,7 +1427,7 @@ fn net_call(s: &mut Sess, pid: u32, id: u8, args: &[&str]) -> (String, Vec<u8>) 
                 };
             }
             match n.sock_open(pid, udp, a(1), port) {
-                Ok(sid) => { serial::write_line(&format!("[ ok ] net: pid {} opened {} {}:{} (connection {})", pid, a(0), a(1), port, sid)); (format!("ok {}", sid), Vec::new()) }
+                Ok((sid, to)) => { serial::write_line(&format!("[ ok ] net: pid {} opened {} {} (connection {})", pid, a(0), to, sid)); (format!("ok {}", sid), Vec::new()) }
                 Err((e, m)) => (net_err(e, &m), Vec::new()),
             }
         }

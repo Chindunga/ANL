@@ -298,28 +298,54 @@ impl Hw {
                 let (list, hits, misses) = n.dns_cache();
                 let mut v = alloc::vec![format!("{}DNS cache", aush_head())];
                 if list.is_empty() { v.push(String::from("  empty")); }
-                for (name, addrs, left) in list {
-                    let a = if addrs.is_empty() { String::from("not found") } else { addrs.iter().map(nic::ip_str).collect::<Vec<_>>().join(", ") };
-                    v.push(format!("  {:<28} {}  ({} s left)", name, a, left));
+                for (name, kind, addrs, left) in list {
+                    let a = if addrs.is_empty() { String::from("not found") } else { addrs.join(", ") };
+                    v.push(format!("  {:<28} {:<4} {}  ({} s left)", name, kind, a, left));
                 }
                 v.push(format!("{}  {} answer(s) from the cache, {} asked of {}; answers are kept for their records' TTL (at most a day), missing names for the zone's negative TTL (at most an hour, 10 s without one)", aush_dim(), hits, misses, nic::ip_str(&n.dns_server)));
                 return v;
             }
             Some("dns") if args.get(1) == Some(&"flush") => { n.dns_flush(); return alloc::vec![String::from("DNS cache emptied")]; }
-            Some("dns") => {
-                let Some(name) = args.get(1) else { return alloc::vec![String::from("usage: net dns <name>")] };
-                return match n.resolve(name) {
-                    Ok(d) => {
-                        let mut v = alloc::vec![format!("{}{}", aush_head(), name)];
-                        for a in &d.addrs { v.push(format!("  address  {}", nic::ip_str(a))); }
-                        match d.cached {
-                            Some(left) => v.push(format!("{}  {} record(s), from the cache ({} s left)", aush_dim(), d.addrs.len(), left)),
-                            None => v.push(format!("{}  {} record(s), answered by {} in {} ms (smoltcp dns)", aush_dim(), d.addrs.len(), nic::ip_str(&n.dns_server), d.ms)),
+            Some("dns") if args.get(1) == Some(&"server") => {
+                // `auto`: DHCP's resolvers again; otherwise an IPv4 address with an optional port. Until restart.
+                let server = match args.get(2).copied() {
+                    Some("auto") => None,
+                    Some(w) => {
+                        let (a, p) = w.split_once(':').map_or((w, None), |(a, p)| (a, Some(p)));
+                        match (crate::drivers::stack::parse_ip(a), p.map_or(Some(53), |p| p.parse::<u16>().ok().filter(|p| *p != 0))) {
+                            (Some(ip), Some(port)) if ip != [0; 4] => Some((ip, port)),
+                            _ => return alloc::vec![String::from("usage: net dns server <a.b.c.d>[:port] | auto")],
                         }
-                        v
                     }
+                    None => return alloc::vec![String::from("usage: net dns server <a.b.c.d>[:port] | auto")],
+                };
+                return match n.dns_server(server) {
+                    Ok(t) => alloc::vec![t],
                     Err(e) => alloc::vec![format!("{}net dns: {}", aurora_gfx::provider::style::ERR, e)],
                 };
+            }
+            Some("dns") => {
+                let Some(name) = args.get(1) else { return alloc::vec![String::from("usage: net dns <name>")] };
+                // A and AAAA records; the name is missing only when both are.
+                let (four, six) = (n.resolve(name), n.resolve6(name));
+                let note = |k: &str, count: usize, cached: Option<u64>, ms: u64, server: [u8; 4]| match cached {
+                    Some(left) => format!("{}  {} {} record(s), from the cache ({} s left)", aush_dim(), count, k, left),
+                    None => format!("{}  {} {} record(s), answered by {} in {} ms", aush_dim(), count, k, nic::ip_str(&server), ms),
+                };
+                let mut v = alloc::vec![format!("{}{}", aush_head(), name)];
+                match (&four, &six) {
+                    (Err(e), Err(e6)) => return alloc::vec![format!("{}net dns: {}; {}", aurora_gfx::provider::style::ERR, e, e6)],
+                    _ => {}
+                }
+                if let Ok(d) = &four {
+                    for a in &d.addrs { v.push(format!("  address  {}", nic::ip_str(a))); }
+                }
+                if let Ok(d) = &six {
+                    for a in &d.addrs { v.push(format!("  address6 {}", netproto::filter::addr_str(a))); }
+                }
+                if let Ok(d) = &four { v.push(note("A", d.addrs.len(), d.cached, d.ms, n.dns_server)); }
+                if let Ok(d) = &six { v.push(note("AAAA", d.addrs.len(), d.cached, d.ms, n.dns_server)); }
+                return v;
             }
             Some("udp") => {
                 let (Some(host), Some(port), true) = (args.get(1), args.get(2).and_then(|p| p.parse::<u16>().ok()), args.len() > 3) else {
