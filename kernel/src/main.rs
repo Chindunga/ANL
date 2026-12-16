@@ -2502,8 +2502,14 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     } else {
         klog!("[warn] KASLR: kernel image left at {:#x} (no random generator, relocation table or free room)", image.base);
     }
-    klog!("{} SMEP {}, SMAP {}, UMIP {}: the kernel cannot run or touch user pages directly",
-        if hard.smep && hard.smap { "[ ok ]" } else { "[warn]" }, onoff(hard.smep), onoff(hard.smap), onoff(hard.umip));
+    klog!("{} SMEP {}, SMAP {}, UMIP {}: {}",
+        if hard.smep && hard.smap { "[ ok ]" } else { "[warn]" }, onoff(hard.smep), onoff(hard.smap), onoff(hard.umip),
+        match (hard.smep, hard.smap) {
+            (true, true) => "the kernel cannot run or touch user pages directly",
+            (false, true) => "the kernel cannot touch user pages directly, but this CPU lets it run them",
+            (true, false) => "the kernel cannot run user pages, but this CPU lets it touch them",
+            (false, false) => "this CPU does not keep the kernel from running or touching user pages",
+        });
     let cet = unsafe { core::arch::x86_64::__cpuid_count(7, 0) };
     let (cet_ss, cet_ibt) = (cet.ecx & (1 << 7) != 0, cet.edx & (1 << 20) != 0);
     klog!("[ ok ] Kernel hardening: random stack cookie, KCFI type checks on indirect calls; CET in this CPU: shadow stack {}, IBT {} (not enabled)",
