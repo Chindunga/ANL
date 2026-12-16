@@ -3167,7 +3167,7 @@ def display_smoke():
                 q.run("display", rf"out: [^\n]*set on the boot volume: {w}x{h} \(applied\)")
                 q.run("display", r"out: [^\n]*modes offered: [^\n]*1024x768")
                 q.shot(f"display-{w}x{h}")
-                if not nxt: app_surfaces(q, require)
+                if not nxt: app_surfaces(q, require); advanced_output(q, require)
                 if nxt:
                     q.run("display mode " + nxt, r"out: [^\n]*only the admin")
                     q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
@@ -3233,6 +3233,32 @@ def app_surfaces(q, require):
     require(rf"\[ ok \] surface: \d+ of pid {pid} gone", k, 15)
     require(r'wm: app window "Surface demo" gone', k, 15)
     q.run("display", r"out: [^\n]*app surfaces: 0 open, 12 created, \d+ commit\(s\), \d+ refused")
+
+
+def advanced_output(q, require):
+    """Graphics stage 6: effects that can each be turned off, frame pacing, and desktopd woken only when it
+    asked to be (an animation frame, a toast going, the idle lock, a Task Manager sample)."""
+    n = q.mark(); q.click(100, 300)
+    q.run("theme effects shadows off", r"effects: shadows off, blur on, animations on")
+    require(r"frame: [^\n]*fx=shadows:off,blur:on,animations:on", n, 15)
+    q.run("theme effects blur off", r"effects: shadows off, blur off, animations on")
+    q.run("theme effects bogus off", r"usage: theme effects")
+    q.run("theme effects all on", r"effects: shadows on, blur on, animations on")
+    time.sleep(3)
+    n = q.mark(); q.run("display", r"out: [^\n]*scheduling: desktopd ticked \d+")
+    t = log()[n:]
+    m = re.search(r"pacing: at most one frame every (\d+) ms; (\d+) frame\(s\), (\d+) request\(s\) waited for the next refresh, (\d+) waited longer than two, slowest frame (\d+) ms", t)
+    k = re.search(r"scheduling: desktopd ticked (\d+) time\(s\), (\d+) tick\(s\) not needed", t)
+    if not m or not k:
+        failures.append("display: no pacing or scheduling line"); return
+    period, frames, held, late, slowest = map(int, m.groups())
+    sent, skipped = map(int, k.groups())
+    print(f"  pacing: {frames} frames at most every {period} ms, {held} held, {late} late, slowest {slowest} ms; ticks: {sent} sent, {skipped} not needed")
+    if period != 17 or frames == 0:
+        failures.append(f"pacing: period {period} ms, {frames} frames")
+    # Idle seconds above (and most of the run): most 20 ms slots need no tick.
+    if skipped <= sent:
+        failures.append(f"scheduling: {sent} ticks sent, only {skipped} not needed")
 
 
 ADMIN_PIN, WRONG_ADMIN_PIN = "0000", "9999"

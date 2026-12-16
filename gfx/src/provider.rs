@@ -42,6 +42,8 @@ pub enum Effect {
     Notify(String, String, bool),
     /// Appearance: true = dark.
     Theme(bool),
+    /// A visual effect (`shadows`, `blur`, `animations`, `all`) on or off.
+    Visual(String, bool),
 }
 
 #[derive(Default)]

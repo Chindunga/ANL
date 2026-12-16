@@ -38,6 +38,8 @@ const STALL_MS: u64 = 15_000;
 const RESTARTS: u32 = 3;
 /// Timer steps go to `desktopd` at most this often (each is a round trip); input and media go at once.
 const TICK_MS: u64 = 20;
+/// `desktopd` is ticked at least this often even when it asked for nothing (a safety net).
+const FLOOR_MS: u64 = 1000;
 /// Commands slower than this are noted in the test log.
 const SLOW_MS: u64 = 40;
 /// Commands sent and session calls served (for `drivers` and the tests).
@@ -73,6 +75,11 @@ pub struct Remote {
     pub locked: bool,
     last_input: u64,
     ticked: u64,
+    /// The last `TICK_MS` slot looked at, when the desktop asked to be woken next (`Outcome::wake`), and what the
+    /// session's prompts looked like at the last tick.
+    slot: u64,
+    wake: u64,
+    ask: u64,
     status: String,
     pub trace: Vec<String>,
     pub media_requests: Vec<MediaCtl>,
@@ -97,7 +104,7 @@ impl Remote {
         if smp::online() > 1 { proc::set_pin(pid, 0); }
         proc::release(pid);
         let mut r = Remote { pid, ctl: 0, seq: 0, served: 0, pic_cap: 0, back: Canvas::new(1, 1, Default::default()), fresh: true, cursor: ((w / 2) as i32, (h / 2) as i32), zoom: 1,
-            locked: false, last_input: 0, ticked: 0, status: String::new(), trace: Vec::new(), media_requests: Vec::new(), surface_events: Vec::new() };
+            locked: false, last_input: 0, ticked: 0, slot: 0, wake: 0, ask: 0, status: String::new(), trace: Vec::new(), media_requests: Vec::new(), surface_events: Vec::new() };
         proc::kernel_send(pid, &[ipc::MSG_HELLO]);
         let t0 = now_ms();
         while r.ctl == 0 {
@@ -213,6 +220,7 @@ impl Remote {
         self.zoom = o.zoom;
         self.locked = o.locked;
         self.last_input = o.last_input;
+        self.wake = o.wake;
         if !o.status.is_empty() { self.status = o.status.clone(); }
         self.trace.extend(o.trace.iter().cloned());
         self.media_requests.extend(o.media_requests.iter().copied());
@@ -300,12 +308,28 @@ impl Screen {
     pub fn handle(&mut self, ev: Event, p: &mut dyn Provider) -> Redraw {
         match self { Screen::Local(d) => d.handle(ev, p), _ => self.go(Cmd::Event(ev), p).map_or(Redraw::None, |o| redraw_of(o.redraw)) }
     }
-    pub fn tick(&mut self, now_ms: u64, p: &mut dyn Provider) -> Redraw {
+    /// Time passes. `desktopd` is woken only when it asked to be (an animation frame, a toast going, the idle
+    /// lock, a Task Manager sample), when `ask` (the session's pending prompts) changed, or after `FLOOR_MS`.
+    pub fn tick(&mut self, now_ms: u64, ask: u64, p: &mut dyn Provider) -> Redraw {
         match self {
             Screen::Local(d) => d.tick(now_ms, p),
-            Screen::Remote(r, _) if now_ms.saturating_sub(r.ticked) < TICK_MS => Redraw::None,
-            Screen::Remote(r, _) => { r.ticked = now_ms; self.go(Cmd::Tick(now_ms), p).map_or(Redraw::None, |o| redraw_of(o.redraw)) }
+            Screen::Remote(r, _) if now_ms.saturating_sub(r.slot) < TICK_MS && ask == r.ask => Redraw::None,
+            Screen::Remote(r, _) => {
+                r.slot = now_ms;
+                if now_ms < r.wake && ask == r.ask && now_ms.saturating_sub(r.ticked) < FLOOR_MS {
+                    crate::video::stats::add(&crate::video::stats::TICKS_SKIPPED, 1);
+                    return Redraw::None;
+                }
+                r.ticked = now_ms;
+                r.ask = ask;
+                crate::video::stats::add(&crate::video::stats::TICKS_SENT, 1);
+                self.go(Cmd::Tick(now_ms), p).map_or(Redraw::None, |o| redraw_of(o.redraw))
+            }
         }
+    }
+    /// When `desktopd` next asked to be woken, in ms from `now_ms` (None: nothing scheduled, or the local desktop).
+    pub fn next_wake_in(&self, now_ms: u64) -> Option<u64> {
+        match self { Screen::Remote(r, _) if r.wake != u64::MAX => Some(r.wake.saturating_sub(now_ms)), _ => None }
     }
     pub fn print(&mut self, lines: &[String], p: &mut dyn Provider) -> Redraw {
         if lines.is_empty() { return Redraw::None; }

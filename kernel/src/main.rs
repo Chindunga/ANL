@@ -712,6 +712,10 @@ impl Host for Kernel {
             kib(&st::PULLED), kib(&st::PRESENTED), kib(&st::DEVICE), frames * (cur_w as u64 * cur_h as u64 * 4) / 1024));
         v.push(format!("  pictures: {} KiB copied once, from the decoder straight to desktopd", proc::COPIED.load(Ordering::Relaxed) / 1024));
         v.push(format!("  {}", surface::status()));
+        use video::pace;
+        v.push(format!("  pacing: at most one frame every {} ms; {} frame(s), {} request(s) waited for the next refresh, {} waited longer than two, slowest frame {} ms",
+            (get(&pace::PERIOD_US) + 500) / 1000, get(&pace::FRAMES), get(&pace::HELD), get(&pace::LATE), get(&pace::SLOWEST_US) / 1000));
+        v.push(format!("  scheduling: desktopd ticked {} time(s), {} tick(s) not needed (nothing due)", get(&st::TICKS_SENT), get(&st::TICKS_SKIPPED)));
         v
     }
     fn display_modes(&self) -> Vec<(u16, u16)> { let d = DISPLAY_MODES.lock(); d.modes[..d.n].to_vec() }
@@ -913,6 +917,21 @@ struct Console { s: Sess, queue: VecDeque<String>, shell: u32, fresh_cwd: bool, 
     switch: Option<u32> }
 
 struct Pending { req: proc::CallReq, perm: apppkg::Perms, app: String, at: u64 }
+
+impl Console {
+    /// What the desktop would find if it asked now for a permission prompt or an elevation request: when this
+    /// changes, `desktopd` is ticked at once (otherwise only when it asked to be).
+    fn ui_ask(&self) -> u64 {
+        let me = self.s.me.uid;
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ me as u64;
+        let mut mix = |v: u64| { h ^= v; h = h.wrapping_mul(0x100_0000_01b3); };
+        mix(self.pending.len() as u64);
+        if let Some(p) = self.pending.iter().find(|p| p.req.uid == me) { mix(p.req.pid as u64); mix(p.perm.0 as u64); }
+        mix(self.elev.len() as u64);
+        if let Some(e) = self.elev.iter().find(|e| e.req.uid == me) { mix(e.req.pid as u64); }
+        h
+    }
+}
 struct Elevation { req: proc::CallReq, program: String, user: String, reason: String, at: u64, tries: u8 }
 /// Wrong PINs one elevation request takes before it is refused.
 const ELEVATE_TRIES: u8 = 3;
@@ -2788,11 +2807,12 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     let mut parked: Vec<(u32, udesk::Screen)> = Vec::new();
     // App windows of programs (`CALL_SURFACE`).
     let mut surfaces = surface::Surfaces::default();
+    let mut held_full = false;
     watchdog::arm();
     loop {
         telemetry::halt();
         watchdog::pass();
-        let mut redraw = if core::mem::take(&mut media_full) { Redraw::Full } else { Redraw::None };
+        let mut redraw = if core::mem::take(&mut media_full) || held_full { Redraw::Full } else { Redraw::None };
         let bump = |r: Redraw, acc: &mut Redraw| {
             *acc = match (*acc, r) { (Redraw::Full, _) | (_, Redraw::Full) => Redraw::Full, (Redraw::Cursor, _) | (_, Redraw::Cursor) => Redraw::Cursor, _ => Redraw::None };
         };
@@ -3001,7 +3021,8 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             if let Some(l) = session.s.backup_tick() { klog!("[ ok ] backup: {}", l); }
         }
         watchdog::phase(watchdog::DESKTOP);
-        let r = desktop.tick(arch::idt::TICKS.load(Ordering::Relaxed) * 10, &mut session);
+        let ask = session.ui_ask();
+        let r = desktop.tick(arch::idt::TICKS.load(Ordering::Relaxed) * 10, ask, &mut session);
         bump(r, &mut redraw);
         if surfaces.tend(&mut desktop, &mut session) { bump(Redraw::Full, &mut redraw); }
         watchdog::phase(watchdog::POWER);
@@ -3186,10 +3207,16 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                 let (x0, y0, x1, y1) = desktop.update_cursor(&mut session);
                 fb.present_rect(desktop.back(), x0, y0, x1, y1);
             }
+            // Frame pacing: at most one frame per refresh; one asked for sooner waits (`held_full`) and takes
+            // the changes made meanwhile with it.
+            Redraw::Full if !video::pace::due(video::pace::now_us()) => held_full = true,
             Redraw::Full => {
+                held_full = false;
                 let t0 = arch::idt::TICKS.load(Ordering::Relaxed);
+                let us0 = video::pace::now_us();
                 let (cv, rects) = desktop.render(&mut session);
                 fb.present_rects(cv, &rects);
+                video::pace::presented(us0, video::pace::now_us());
                 let ms = (arch::idt::TICKS.load(Ordering::Relaxed) - t0) * 10;
                 let px: usize = rects.iter().map(|r| (r.2 - r.0) * (r.3 - r.1)).sum();
                 video::stats::add(&video::stats::FRAMES, 1);

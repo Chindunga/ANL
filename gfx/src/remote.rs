@@ -62,6 +62,9 @@ pub struct Outcome {
     pub surface_addr: u64,
     /// Input for program windows: (surface id, kind, a, b) as in `CALL_SURFACE`.
     pub surface_events: Vec<(u32, u32, u32, u32)>,
+    /// When the desktop next needs a `Tick` (ms since boot, `u64::MAX`: nothing scheduled). The kernel ticks
+    /// then, or sooner when input or the session's prompts change.
+    pub wake: u64,
 }
 
 impl Wire for App {
@@ -171,12 +174,12 @@ impl Wire for Outcome {
     fn put(&self, w: &mut W) {
         self.redraw.put(w); self.rect.put(w); self.media.put(w); self.cursor.0.put(w); self.cursor.1.put(w); self.zoom.put(w);
         self.locked.put(w); self.last_input.put(w); self.status.put(w); self.trace.put(w); self.media_requests.put(w); self.damage.put(w);
-        self.surface_addr.put(w); self.surface_events.put(w);
+        self.surface_addr.put(w); self.surface_events.put(w); self.wake.put(w);
     }
     fn get(r: &mut R) -> Option<Self> {
         Some(Outcome { redraw: r.get()?, rect: r.get()?, media: r.get()?, cursor: (r.get()?, r.get()?), zoom: r.get()?, locked: r.get()?,
             last_input: r.get()?, status: r.get()?, trace: r.get()?, media_requests: r.get()?, damage: r.get()?,
-            surface_addr: r.get()?, surface_events: r.get()? })
+            surface_addr: r.get()?, surface_events: r.get()?, wake: r.get()? })
     }
 }
 impl Wire for (u32, u32, u32, u32) {
@@ -228,6 +231,7 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
     o.trace = core::mem::take(&mut d.trace);
     o.media_requests = core::mem::take(&mut d.media_requests);
     o.surface_events = core::mem::take(&mut d.surface_events).into_iter().map(|(id, k, a, b)| (id, k as u32, a as u32, b as u32)).collect();
+    o.wake = d.next_wake();
     o
 }
 
@@ -264,7 +268,7 @@ mod tests {
         }
         let o = Outcome { redraw: 2, rect: Some((1, 2, 3, 4)), media: 1, cursor: (5, -6), zoom: 2, locked: true, last_input: 77,
             status: "s".into(), trace: vec!["t".into()], media_requests: vec![MediaCtl::Stop], damage: vec![(0, 0, 8, 8), (9, 9, 10, 10)],
-            surface_addr: 0x1000, surface_events: vec![(3, 1, 'q' as u32, 0), (3, 3, 5, (-1i32) as u32)] };
+            surface_addr: 0x1000, surface_events: vec![(3, 1, 'q' as u32, 0), (3, 3, 5, (-1i32) as u32)], wake: 12345 };
         let mut w = W::new(); o.put(&mut w);
         assert_eq!(Outcome::get(&mut R::new(&w.0)), Some(o));
         assert!(Cmd::get(&mut R::new(&[99])).is_none());

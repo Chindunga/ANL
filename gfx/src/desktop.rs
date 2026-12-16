@@ -238,7 +238,28 @@ pub struct Desktop {
     last_input: u64,
     /// Lock after this long without input (0 = never).
     pub idle_ms: u64,
+    /// Visual effects, each of which can be turned off (`effects` in the shell).
+    pub fx: Fx,
 }
+
+/// The desktop's visual effects. Off, each one costs nothing: no shadow maps, no blur passes, no animation
+/// frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fx { pub shadows: bool, pub blur: bool, pub animations: bool }
+impl Default for Fx { fn default() -> Self { Fx { shadows: true, blur: true, animations: true } } }
+impl Fx {
+    pub fn describe(&self) -> String {
+        let s = |on: bool| if on { "on" } else { "off" };
+        format!("shadows {}, blur {}, animations {}", s(self.shadows), s(self.blur), s(self.animations))
+    }
+}
+
+/// How long a toast takes to slide in (and out).
+pub const ANIM_MS: u64 = 200;
+/// Animation frames are asked for this often (the kernel paces presentation to the display).
+pub const FRAME_MS: u64 = 16;
+/// `next_wake` when nothing is scheduled.
+pub const NEVER: u64 = u64::MAX;
 
 pub const IDLE_LOCK_MS: u64 = 5 * 60 * 1000;
 
@@ -260,7 +281,7 @@ impl Desktop {
             user: p.user_name(), admin: p.is_admin(), home,
             cursor: (w as i32 / 2, h as i32 / 2), zoom: 1, sprite, saved, saved_at: None, drag: None, resize: None, button: false,
             backdrop: None, trace: Vec::new(), shelf_focus: None, keyboard_window: false,
-            locked: None, lock_bg: None, toast: None, dark: false, now: 0, last_input: 0, idle_ms: IDLE_LOCK_MS,
+            locked: None, lock_bg: None, toast: None, dark: false, now: 0, last_input: 0, idle_ms: IDLE_LOCK_MS, fx: Fx::default(),
         };
         d.term.push(format!("{}Aura Shell ready. Type `calls` to list every command.", crate::provider::style::DIM));
         let home = d.home.clone();
@@ -649,13 +670,14 @@ impl Desktop {
         let (mut x0, mut y0, mut x1, mut y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
         self.comp.back.copy_rect_from(&self.comp.under, x0, y0, x1, y1);
         // A toast over the picture is drawn again on top (from a clean background).
+        let dx = self.toast_dx();
         if let Some(t) = &self.toast {
             let (tx, ty, tw, th) = lock::toast_rect(self.w as f32);
             let (ax0, ay0) = ((tx - 24.0).max(0.0) as usize, (ty - 24.0).max(0.0) as usize);
             let (ax1, ay1) = (((tx + tw + 24.0) as usize).min(self.w), ((ty + th + 24.0) as usize).min(self.h));
             if ax0 < x1 && x0 < ax1 && ay0 < y1 && y0 < ay1 {
                 self.comp.back.copy_rect_from(&self.comp.under, ax0, ay0, ax1, ay1);
-                lock::toast(&mut self.comp.back, &mut self.fonts, t, self.accent);
+                lock::toast(&mut self.comp.back, &mut self.fonts, t, self.accent, dx);
                 x0 = x0.min(ax0); y0 = y0.min(ay0); x1 = x1.max(ax1); y1 = y1.max(ay1);
             }
         }
@@ -767,6 +789,7 @@ impl Desktop {
             Effect::Lock => self.lock("away", p),
             Effect::Notify(t, b, warn) => self.notify(&t, &b, warn),
             Effect::Theme(d) => self.set_theme(d),
+            Effect::Visual(n, on) => { self.set_effect(&n, on); }
         }
     }
 
@@ -838,7 +861,9 @@ impl Desktop {
     /// Shows a toast for a few seconds.
     pub fn notify(&mut self, title: &str, body: &str, warn: bool) {
         self.toast_damage();
-        self.toast = Some(Toast { title: title.to_string(), body: body.to_string(), warn, until: self.now + lock::TOAST_MS });
+        // The clock starts at the next tick (`since` 0), which the desktop asks for at once (`next_wake`): the
+        // desktop's own time is only as fresh as its last tick.
+        self.toast = Some(Toast { title: title.to_string(), body: body.to_string(), warn, since: 0, until: NEVER });
         self.trace.push(format!("toast: {}: {}", title, body));
     }
 
@@ -850,6 +875,70 @@ impl Desktop {
     }
 
     pub fn pal(&self) -> Pal { if self.dark { DARK } else { LIGHT } }
+
+    /// Turns one effect (`shadows`, `blur`, `animations`, or `all`) on or off. Everything is drawn again.
+    pub fn set_effect(&mut self, name: &str, on: bool) -> bool {
+        match name {
+            "shadows" => self.fx.shadows = on,
+            "blur" => self.fx.blur = on,
+            "animations" => self.fx.animations = on,
+            "all" => self.fx = Fx { shadows: on, blur: on, animations: on },
+            _ => return false,
+        }
+        self.apply_fx();
+        for w in &mut self.wins { w.dirty = true; }
+        self.lock_bg = None;
+        self.backdrop = None;
+        self.dirty_all();
+        self.trace.push(format!("effects: {}", self.fx.describe()));
+        true
+    }
+
+    /// Hands the effect switches to the canvases that draw glass and shadows.
+    fn apply_fx(&mut self) {
+        for cv in [&mut self.comp.under, &mut self.comp.back, &mut self.wall] { cv.flat = !self.fx.blur; cv.no_shadows = !self.fx.shadows; }
+    }
+
+    /// How far right of its place the toast is drawn: it slides in when it appears and out before it goes.
+    fn toast_dx(&self) -> f32 { self.toast.as_ref().map_or(0.0, |t| self.toast_offset(t)) }
+    fn toast_offset(&self, t: &Toast) -> f32 {
+        let away = lock::TOAST_W + 2.0 * WINDOW_MARGIN;
+        if !self.fx.animations { return 0.0; }
+        if t.since == 0 { return away; }
+        let phase = self.now.saturating_sub(t.since).min(t.until.saturating_sub(self.now));
+        if phase >= ANIM_MS { return 0.0; }
+        let k = 1.0 - phase as f32 / ANIM_MS as f32;
+        // Ease out: fast at first, settling into place.
+        libm::roundf(away * k * k * k)
+    }
+    fn toast_animating(&self) -> bool {
+        self.fx.animations && self.toast.as_ref().is_some_and(|t| t.since == 0 || self.now < t.since + ANIM_MS || self.now + ANIM_MS > t.until)
+    }
+
+    /// When the desktop next needs a tick (ms since boot; [`NEVER`] when nothing is scheduled): an animation
+    /// frame, a toast going, the idle lock, a Task Manager sample, a sign-in to run. Input, programs and the
+    /// session's prompts reach it without one (the kernel ticks when those change).
+    pub fn next_wake(&self) -> u64 {
+        let mut at = NEVER;
+        let mut soon = |t: u64| at = at.min(t);
+        if let Some(t) = &self.toast {
+            if t.since == 0 { soon(0); }
+            else if self.toast_animating() { soon(self.now + FRAME_MS); }
+            else if self.fx.animations { soon(t.until.saturating_sub(ANIM_MS)); }
+            else { soon(t.until); }
+        }
+        if let Some(l) = &self.locked {
+            if l.pending && l.shown { soon(0); }
+            if l.issued.is_some() { soon(l.issued_until); }
+        } else {
+            if self.idle_ms > 0 { soon(self.last_input.saturating_add(self.idle_ms)); }
+            if self.idx(App::TaskManager).is_some_and(|i| !self.wins[i].min) {
+                soon(self.tasks.next_sample);
+                if self.tasks.view == TaskView::Windows { soon(self.tasks.next_preview); }
+            }
+        }
+        at
+    }
 
     /// Shows the sign-in screen. File keys are kept; signing in checks the
     /// PIN again (and re-derives the keys).
@@ -975,7 +1064,8 @@ impl Desktop {
                 r = Redraw::Full;
             }
         }
-        if self.toast.as_ref().map_or(false, |t| now_ms >= t.until) { self.toast = None; self.toast_damage(); r = Redraw::Full; }
+        if self.toast.as_ref().map_or(false, |t| t.since != 0 && now_ms >= t.until) { self.toast = None; self.toast_damage(); r = Redraw::Full; }
+        if self.toast_animating() { self.toast_damage(); r = Redraw::Full; }
         if self.locked.is_none() && self.idle_ms > 0 && now_ms.saturating_sub(self.last_input) >= self.idle_ms {
             self.lock("idle", p);
             r = Redraw::Full;
@@ -991,6 +1081,13 @@ impl Desktop {
                 self.mark_content(App::TaskManager);
                 r = Redraw::Full;
             }
+        }
+        if let Some(t) = self.toast.as_mut().filter(|t| t.since == 0) {
+            // A toast shown since the last tick starts its time now (and slides in from here).
+            t.since = now_ms.max(1);
+            t.until = t.since + lock::TOAST_MS;
+            self.toast_damage();
+            r = Redraw::Full;
         }
         r
     }
@@ -1639,6 +1736,7 @@ impl Desktop {
         let wall = wall.min(WALLPAPERS.len() - 1);
         if self.settings.look.wall != wall || self.wall_kind != wall {
             self.wall = chrome::wallpaper_kind(wall, self.w, self.h);
+            self.apply_fx();
             self.wall_kind = wall;
             self.lock_bg = None;
         }
@@ -1918,6 +2016,7 @@ impl Desktop {
         format!("find={} query=\"{}\" sel={} focus={} wins={} user={} cursor={},{} locked={} theme={}",
             self.find_open, self.query, self.sel, self.focused().map(|a| a.name()).unwrap_or("-"),
             wins.join(","), self.user, self.cursor.0, self.cursor.1, self.locked.is_some(), if self.dark { "dark" } else { "light" }) + &if self.zoom > 1 { format!(" zoom={}", self.zoom) } else { String::new() }
+            + &if self.fx != Fx::default() { format!(" fx={}", self.fx.describe().replace(", ", ",").replace(' ', ":")) } else { String::new() }
     }
 
     fn render_body(&mut self, i: usize) {
@@ -1986,12 +2085,16 @@ impl Desktop {
         if let Some(i) = tm {
             if self.wins[i].dirty || self.wins[i].body.is_none() { self.render_body(i); }
         }
+        let shadows = self.fx.shadows;
         for i in 0..self.wins.len() {
             if self.wins[i].min { continue; }
             let focused = Some(i) == top;
             let win = &mut self.wins[i];
             let (bw, bh) = (win.r.w as usize, win.r.h as usize);
-            if win.shadow_key != (bw, bh, focused) {
+            if !shadows {
+                // Effects off: no shadow map (the compositor shades nothing).
+                if !win.shadow.is_empty() { win.shadow = Vec::new(); win.shadow_key = (0, 0, false); }
+            } else if win.shadow_key != (bw, bh, focused) {
                 win.shadow = shadow_map(bw, bh, focused);
                 win.shadow_key = (bw, bh, focused);
             }
@@ -2078,7 +2181,8 @@ impl Desktop {
             if l.pending { l.shown = true; }
             if self.lock_bg.is_none() { self.lock_bg = Some(lock::backdrop(&self.wall)); }
             lock::render(&mut self.comp.back, &mut self.fonts, self.lock_bg.as_ref().unwrap(), self.locked.as_ref().unwrap(), &self.clock, self.accent);
-            if let Some(t) = &self.toast { lock::toast(&mut self.comp.back, &mut self.fonts, t, self.accent); }
+            let dx = self.toast_dx();
+            if let Some(t) = &self.toast { lock::toast(&mut self.comp.back, &mut self.fonts, t, self.accent, dx); }
             self.saved_at = None;
             self.draw_cursor();
             return;
@@ -2100,7 +2204,8 @@ impl Desktop {
         let pal = self.pal();
         if let Some((req, focus)) = &self.prompt { sysui::permission_prompt(&mut self.comp.back, &mut self.fonts, req, *focus, self.accent, &pal); }
         if let Some(e) = &self.elevate { if self.locked.is_none() { sysui::elevation_prompt(&mut self.comp.back, &mut self.fonts, e, self.accent, &pal); } }
-        if let Some(t) = &self.toast { lock::toast(&mut self.comp.back, &mut self.fonts, t, self.accent); }
+        let dx = self.toast_dx();
+        if let Some(t) = &self.toast { lock::toast(&mut self.comp.back, &mut self.fonts, t, self.accent, dx); }
         self.saved_at = None;
         self.draw_cursor();
     }

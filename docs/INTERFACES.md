@@ -34,7 +34,7 @@ are untrusted, and the kernel clips and checks them.
 
 | Interface | Defined in | Version | Peer | Tests |
 |---|---|---|---|---|
-| Desktop control block, commands and outcomes | `abi/deskipc.rs`, `gfx/src/remote.rs` | 3 (2: damage rectangles; 3: program windows) | `desktopd` | `aurora-gfx` round-trip test; QEMU main, sessions, task-manager, accessibility |
+| Desktop control block, commands and outcomes | `abi/deskipc.rs`, `gfx/src/remote.rs` | 4 (2: damage rectangles; 3: program windows; 4: `wake`, when the desktop next needs a tick, and the `Visual` effect) | `desktopd` | `aurora-gfx` round-trip test; QEMU main, sessions, task-manager, accessibility |
 | Desktop session calls (`Provider`, 42 methods) | `gfx/src/provider.rs`, `gfx/src/wire.rs` | with deskipc | kernel answers for `desktopd` | `aurora-gfx` wire tests (mock provider) |
 | File-system service | `abi/fsipc.rs` | 1 | `fsd` (one per foreign volume) | `aurora-vfs` (32); QEMU storage, hotswap |
 | Network service | `abi/netipc.rs` | 1 | `netd` | `netproto` (7), `wgproto` (8); QEMU firewall, vpn, main (DHCP/DNS/HTTP) |

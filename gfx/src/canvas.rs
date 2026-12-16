@@ -65,11 +65,15 @@ pub struct Canvas {
     /// Every drawing operation below honours it, pixel for pixel: a clipped draw leaves the same pixels inside
     /// the clip as an unclipped one, and touches none outside it. Reads (`blur_region`) are not clipped.
     clip: (usize, usize, usize, usize),
+    /// Effects turned off for what is drawn here: `flat` draws glass as a plain tint over what is beneath (no
+    /// blur), `no_shadows` skips soft shadows.
+    pub flat: bool,
+    pub no_shadows: bool,
 }
 
 impl Canvas {
     pub fn new(w: usize, h: usize, c: Color) -> Self {
-        Self { w, h, px: vec![c; w * h], clip: (0, 0, w, h) }
+        Self { w, h, px: vec![c; w * h], clip: (0, 0, w, h), flat: false, no_shadows: false }
     }
 
     /// Limits drawing to the rectangle `(x0, y0, x1, y1)` (clamped to the canvas), or lifts the limit.
@@ -174,6 +178,7 @@ impl Canvas {
 
     /// Soft drop shadow for a rounded rectangle.
     pub fn shadow(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, blur: f32, c: Color, a: f32) {
+        if self.no_shadows { return; }
         let e = blur * 1.5;
         let (cx0, cy0, cx1, cy1) = self.clip;
         let y0 = floorf(y - e).max(cy0 as f32) as i32;
@@ -206,7 +211,7 @@ impl Canvas {
         let (rw, rh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
         let mut tmp = Vec::with_capacity(rw * rh);
         for yy in y0..y1 { tmp.extend_from_slice(&self.px[yy * self.w + x0..yy * self.w + x1]); }
-        for _ in 0..3 { box_blur(&mut tmp, rw, rh, radius); }
+        if !self.flat { for _ in 0..3 { box_blur(&mut tmp, rw, rh, radius); } }
         tmp
     }
 

@@ -54,8 +54,58 @@ pub mod stats {
     pub static FRESH: AtomicU64 = AtomicU64::new(0);
     /// Whole-screen presents because the magnifier is on.
     pub static ZOOMED: AtomicU64 = AtomicU64::new(0);
+    /// Timer steps sent to `desktopd`, and those not sent because it had asked for none yet.
+    pub static TICKS_SENT: AtomicU64 = AtomicU64::new(0);
+    pub static TICKS_SKIPPED: AtomicU64 = AtomicU64::new(0);
     pub fn add(c: &AtomicU64, n: u64) { c.fetch_add(n, Ordering::Relaxed); }
     pub fn get(c: &AtomicU64) -> u64 { c.load(Ordering::Relaxed) }
+}
+
+/// Frame pacing: the desktop's frames are presented at most once per refresh of the display. A frame asked
+/// for sooner waits for the next one, and the changes made meanwhile go out together in it (the compositor
+/// keeps adding to the damage until it renders). The pointer and video pictures are not held back.
+pub mod pace {
+    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    /// One refresh, in microseconds (60 Hz).
+    pub static PERIOD_US: AtomicU64 = AtomicU64::new(16_667);
+    /// A frame may go this much early: the event loop wakes on the 10 ms timer, so waiting for the exact
+    /// moment would cost a whole timer step.
+    const SLACK_US: u64 = 4_000;
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static HELD_SINCE: AtomicU64 = AtomicU64::new(0);
+    /// Frames presented; requests that waited for the next refresh (and were merged into it); frames that
+    /// waited longer than two refreshes; the longest a frame took to compose and present (us).
+    pub static FRAMES: AtomicU64 = AtomicU64::new(0);
+    pub static HELD: AtomicU64 = AtomicU64::new(0);
+    pub static LATE: AtomicU64 = AtomicU64::new(0);
+    pub static SLOWEST_US: AtomicU64 = AtomicU64::new(0);
+
+    /// Microseconds since boot (TSC; the 10 ms timer if the TSC rate is unknown).
+    pub fn now_us() -> u64 {
+        match crate::proc::tsc_per_us() {
+            0 => crate::arch::idt::TICKS.load(Relaxed) * 10_000,
+            r => (unsafe { core::arch::x86_64::_rdtsc() }) / r,
+        }
+    }
+    /// May a frame be presented now? If not, the request is counted as held.
+    pub fn due(now: u64) -> bool {
+        // A clock that went back (the TSC rate became known after boot) never holds a frame.
+        let last = LAST.load(Relaxed);
+        let ok = now < last || now - last + SLACK_US >= PERIOD_US.load(Relaxed);
+        if !ok {
+            HELD.fetch_add(1, Relaxed);
+            if HELD_SINCE.load(Relaxed) == 0 { HELD_SINCE.store(now.max(1), Relaxed); }
+        }
+        ok
+    }
+    /// A frame was presented at `start`, taking until `end`.
+    pub fn presented(start: u64, end: u64) {
+        let held = HELD_SINCE.swap(0, Relaxed);
+        if held != 0 && start.saturating_sub(held) > 2 * PERIOD_US.load(Relaxed) { LATE.fetch_add(1, Relaxed); }
+        LAST.store(start, Relaxed);
+        FRAMES.fetch_add(1, Relaxed);
+        SLOWEST_US.fetch_max(end.saturating_sub(start), Relaxed);
+    }
 }
 
 pub fn damage(x0: usize, y0: usize, x1: usize, y1: usize) {

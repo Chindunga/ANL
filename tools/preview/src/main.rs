@@ -268,6 +268,46 @@ fn damage(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
     let r = ev(d, s, Event::Key(Key::CloseWindow)); step(d, "surface close", r);
     let evs = core::mem::take(&mut d.surface_events);
     if evs != vec![(7, aurora_gfx::sysabi::SURF_EV_CLOSED, 0, 0)] { surf_bad += 1; println!("FAIL: surface close gave {evs:?}"); }
+    // Animation scheduling: a toast slides in, and the desktop asks for a frame every FRAME_MS while it moves,
+    // then for nothing until it starts to slide out; with animations off it appears and goes at once.
+    use aurora_gfx::desktop::{ANIM_MS, FRAME_MS, NEVER};
+    use aurora_gfx::lock::TOAST_MS;
+    let mut sched_bad = 0u64;
+    let mut check = |ok: bool, what: String| if !ok { sched_bad += 1; println!("FAIL: {what}"); };
+    d.notify("Saved", "animation check", false);
+    check(d.next_wake() == 0, format!("a new toast asks for a tick at once (asked {})", d.next_wake()));
+    let mut t = 100_000u64;
+    let r = d.tick(t, s); step(d, "toast in", r);
+    let mut slide = 0;
+    while d.next_wake() <= t + FRAME_MS && slide < 60 { t += FRAME_MS; let r = d.tick(t, s); step(d, "toast slide", r); slide += 1; }
+    check((ANIM_MS / FRAME_MS..=ANIM_MS / FRAME_MS + 1).contains(&slide), format!("the toast slid in over {slide} frames"));
+    let wake = d.next_wake();
+    check(wake == 100_000 + TOAST_MS - ANIM_MS, format!("after sliding in, the next tick is when it starts to go (asked {wake})"));
+    t = wake;
+    let mut out = 0;
+    while d.toast.is_some() && out < 60 { let r = d.tick(t, s); step(d, "toast out", r); t += FRAME_MS; out += 1; }
+    check(d.toast.is_none() && (ANIM_MS / FRAME_MS..=ANIM_MS / FRAME_MS + 2).contains(&out), format!("the toast slid out over {out} frames"));
+    println!("animation: toast in over {slide} frames, out over {out}; next tick {}", if d.next_wake() == NEVER { String::from("none") } else { format!("at {}", d.next_wake()) });
+    // Effects off, one by one: each frame is still checked against a full composition.
+    d.set_effect("animations", false); step(d, "animations off", Redraw::Full);
+    d.notify("Saved", "no animation", false);
+    let r = d.tick(t, s); step(d, "toast shown", r);
+    check(d.next_wake() == t + TOAST_MS, format!("without animations the next tick is when the toast goes (asked {})", d.next_wake()));
+    let r = d.tick(t + TOAST_MS, s); step(d, "toast gone", r);
+    check(d.toast.is_none(), String::from("the toast went at once"));
+    let shadowed = d.back().px.clone();
+    d.set_effect("shadows", false); step(d, "shadows off", Redraw::Full);
+    let changed = shadowed.iter().zip(d.back().px.iter()).filter(|(a, b)| a != b).count();
+    check(changed > 1000, format!("turning shadows off changed {changed} pixels"));
+    d.set_effect("blur", false); step(d, "blur off", Redraw::Full);
+    let r = ev(d, s, Event::Key(Key::ToggleFind)); step(d, "find flat", r);
+    for c in "no".chars() { let r = ev(d, s, Event::Key(Key::Char(c))); step(d, "find flat type", r); }
+    let r = ev(d, s, Event::Key(Key::Escape)); step(d, "find flat close", r);
+    let r = d.print(&["output with effects off".into()]); step(d, "print flat", r);
+    check(d.status().contains("fx=shadows:off,blur:off,animations:off"), format!("status shows the effects: {}", d.status()));
+    d.set_effect("all", true); step(d, "effects on", Redraw::Full);
+    let back = shadowed.iter().zip(d.back().px.iter()).filter(|(a, b)| a != b).count();
+    println!("effects: shadows off changed {changed} pixels; all back on: {back} pixels differ from before");
     d.set_theme(true); step(d, "theme", Redraw::Full);
     let r = ev(d, s, Event::Key(Key::Lock)); step(d, "lock", r);
     d.set_clock("Sun 29 Nov  08:42".into()); step(d, "clock locked", Redraw::Full);
@@ -275,5 +315,5 @@ fn damage(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
     println!("damage: {frames} frames, {partial} with partial damage, {} kpixels copied (whole screen each time: {} kpixels), {} check misses, {bad} bad frames",
         copied / 1000, frames * (w * h) as u64 / 1000, d.comp.misses);
     println!("compose: {} kpixels composed in all", d.comp.composed_px / 1000);
-    if bad > 0 || surf_bad > 0 || d.comp.misses > 0 { 1 } else { 0 }
+    if bad > 0 || surf_bad > 0 || sched_bad > 0 || d.comp.misses > 0 { 1 } else { 0 }
 }

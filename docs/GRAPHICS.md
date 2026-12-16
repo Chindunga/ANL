@@ -153,4 +153,31 @@ up the device and redraws everything.
    focus changes, opening and closing Find, closing windows and app state changes (`mark`). In boot 9,
    whole-screen frames fell from 60 of 161 to 40 of 152.
 6. **Advanced output**: extended displays, frame pacing, animation scheduling, optional GPU
-   acceleration, and effects that can each be turned off.
+   acceleration, and effects that can each be turned off. Done in part:
+   - **Effects that can each be turned off**: `theme effects shadows|blur|animations|all on|off` in the
+     shell. Off, an effect costs nothing: no window shadow maps or soft shadows (`Canvas::no_shadows`), glass
+     drawn as a plain tint with no blur passes (`Canvas::flat`: the shelf, the Find panel, toasts, the
+     sign-in backdrop), no animation frames. The desktop's status line shows effects that are off
+     (`fx=shadows:off,...`); a change redraws everything once.
+   - **Animation scheduling**: every outcome tells the kernel when the desktop next needs a `Tick`
+     (`Outcome::wake`, deskipc 4; `Desktop::next_wake`): the next frame of an animation, a toast going, the idle
+     lock, a Task Manager sample, a sign-in to run. The kernel used to tick `desktopd` every 20 ms; it now
+     ticks it only when that time comes, when the session's pending prompts change (`Console::ui_ask`), or
+     once a second as a safety net. The first animation is the toast: it slides in over 200 ms and out before
+     it goes, a frame every 16 ms, damaging only its own area. Its clock starts at the tick after it was
+     shown, so a desktop that slept for seconds does not skip the slide.
+   - **Frame pacing** (`video::pace`): the desktop's frames are presented at most once per refresh (60 Hz).
+     A frame asked for sooner waits for the next one, and the changes made meanwhile go out with it (the
+     compositor keeps adding to the damage until it renders). The pointer and video pictures are not held
+     back. `display` reports frames, requests that waited, frames that waited longer than two refreshes, and
+     the slowest frame, plus how many ticks `desktopd` got and how many were not needed.
+   - **Tests**: `aurora-preview damage` slides a toast in and out (13 and 14 frames, each checked against a
+     full composition), checks the wake times, and turns each effect off and on again. QEMU `display`
+     (`advanced_output`) turns effects off and on from Terminal, checks the status line, the pacing period,
+     and that most 20 ms slots needed no tick.
+
+   Not yet: **extended displays**. The virtio-gpu driver shows the desktop on every scanout the host offers,
+   mirrored (`userland/src/bin/virtio-gpu.rs`). Extending it would need a desktop larger than the
+   firmware's screen, with per-output placement. **GPU acceleration**: composition stays on the CPU. Only
+   the pointer uses a hardware plane (the virtio-gpu cursor). The refresh rate is fixed at 60 Hz and is not
+   read from EDID.
