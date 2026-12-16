@@ -64,6 +64,10 @@ Two builds of one tree gave different image hashes
 difference found: random GPT disk and partition GUIDs, FAT volume serials and
 timestamps. Fix in progress: `SOURCE_DATE_EPOCH` set from the commit time
 gives fixed GUIDs, `mkfs.fat --invariant` and fixed mtools timestamps.
+**Update (same day):** with that change, three test-image builds of one tree
+(the third after forcing the kernel and userland crates to recompile) gave the
+same hash, `7032c9b7…` (`reproducible-build.txt`). This was checked on one
+machine and one checkout path only.
 Production images also embed per-build random enrollment verifiers by
 design, so only the test image can be bit-for-bit reproducible.
 

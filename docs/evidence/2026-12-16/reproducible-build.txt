@@ -1,0 +1,17 @@
+Three TEST_SERIAL builds of the same tree (the third after forcing the kernel and userland crates to recompile), SOURCE_DATE_EPOCH from the commit time:
+7032c9b7bd451908144a9af1e27387bd64acf464d7d15f1ddcfbdb72302b0070  target/aurora-install-test-serial.img
+7032c9b7bd451908144a9af1e27387bd64acf464d7d15f1ddcfbdb72302b0070  target/aurora-install-test-serial.img
+7032c9b7bd451908144a9af1e27387bd64acf464d7d15f1ddcfbdb72302b0070  target/aurora-install-test-serial.img
+
+Files on the EFI system partition (build 1 = build 2):
+84c26d6037af2123e9b52b864c17e079cb00a8ae39ccd9804b02b3c7188644eb  esp-test-serial/EFI/BOOT/BOOTX64.EFI
+3232e286b7b25dec06e1e8f931c8e52ec583f7c6ed58c38b4f11040ddc54f0bc  esp-test-serial/aurora/drivers/e1000-100e-1.adp
+3edda477c3e5fe5df26cd0cac55203abbac17b3b54fb15440e4af2cd3ac72d62  esp-test-serial/aurora/drivers/e1000-100f-1.adp
+369793042d7abca097308b409cc31f6bc004c394b92fdcee18600ced5695f7c9  esp-test-serial/aurora/drivers/e1000-10d3-1.adp
+8fa45eb79d56928e36d35b5df9121d360538e175ead565a3867547b4ee67cf48  esp-test-serial/aurora/drivers/e1000-10ea-1.adp
+11589bd2a2004a6391ed577de560717bda0fdc97a5d3eef2ef340edf39dbab6e  esp-test-serial/aurora/drivers/e1000-153a-1.adp
+49ae3c32eb798da27b220bf9e4b2b668be6ed8fe550cddf335b5f59c030b4deb  esp-test-serial/aurora/drivers/radeon-rv100-1.adp
+1d1901b4f6d908ffe333a54d5c35985d3b97606bfea8f0e9edb12acaa38b85f9  esp-test-serial/aurora/drivers/rtl8139-1.adp
+56f3255654bba92f8b63ae993a8c448246c06af7fae77aca8f2cecb0983c69e3  esp-test-serial/aurora/drivers/virtio-gpu-1.adp
+8dae27b78627573282c3bea8b9f0ec65304d53132527df1d9f76502f18169dd9  esp-test-serial/aurora/drivers/virtio-net-1000-1.adp
+bddfaa443ec68c8344de25e2028882100da82dbcdc9133d153d0d196537bcb1c  esp-test-serial/aurora/drivers/virtio-net-1041-1.adp

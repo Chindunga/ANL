@@ -24,9 +24,20 @@ else
 fi
 [[ -f "$EFI" ]] || { echo "make-media: $EFI missing (build first)"; exit 1; }
 rm -f "$OUT"; truncate -s 64M "$OUT"
+# Reproducible images: with SOURCE_DATE_EPOCH set, the disk and partition GUIDs, the FAT volume ID and every
+# timestamp come from it instead of the clock and the random generator, so the same inputs give the same bytes.
+GPT_IDS=
+MKFS_FLAGS=()
+if [[ -n "${SOURCE_DATE_EPOCH:-}" ]]; then
+  e=$(printf '%08X' "$SOURCE_DATE_EPOCH")
+  GPT_IDS="label-id: $e-A0A0-4000-8000-000000000001\n"
+  PART_ID=", uuid=$e-A0A0-4000-8000-000000000002"
+  MKFS_FLAGS=(--invariant)
+  export SOURCE_DATE_EPOCH
+fi
 # 62 MiB partition from 1 MiB; the backup GPT sits in the last 33 sectors.
-printf 'label: gpt\nstart=2048, size=126976, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="AuroraOS"\n' | sfdisk -q "$OUT"
-mkfs.fat -F 32 -s 1 -n AURORA-BOOT --offset 2048 "$OUT" 63488 >/dev/null 2>&1
+printf "label: gpt\n${GPT_IDS}start=2048, size=126976, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B${PART_ID:-}, name=\"AuroraOS\"\n" | sfdisk -q "$OUT"
+mkfs.fat "${MKFS_FLAGS[@]}" -F 32 -s 1 -n AURORA-BOOT --offset 2048 "$OUT" 63488 >/dev/null 2>&1
 export MTOOLS_SKIP_CHECK=1
 I="$OUT@@1M"
 mmd -i "$I" ::/EFI ::/EFI/BOOT ::/aurora ::/aurora/drivers

@@ -11,6 +11,12 @@ if [[ -n "${UEFI_SIGN_KEY:-}${UEFI_SIGN_CERT:-}" ]]; then
   fi
   SIGN=1
 fi
+# Reproducible media (see make-media.sh): test images always, other images with REPRODUCIBLE=1. Normal images
+# still differ per build in their setup and recovery codes, which are secret by design.
+if [[ -z "${SOURCE_DATE_EPOCH:-}" && ( "${TEST_SERIAL:-0}" == 1 || "${REPRODUCIBLE:-0}" == 1 ) ]]; then
+  SOURCE_DATE_EPOCH=$(git log -1 --format=%ct 2>/dev/null || echo 1700000000)
+  export SOURCE_DATE_EPOCH
+fi
 # Audit builds: integer overflow panics instead of wrapping, everywhere but the crates Cargo.toml exempts.
 [[ "${OVERFLOW_CHECKS:-0}" != 1 ]] || export CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true
 # Test images also build the initd units that fail on purpose.
