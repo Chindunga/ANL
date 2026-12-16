@@ -31,6 +31,11 @@ pub const FS_UID: u32 = 904;
 const MAP_LIMIT_PAGES: u64 = 20_480;
 /// How long `fsd` may go without asking for a sector or answering before it is ended.
 const STALL_MS: u64 = 15_000;
+/// One request may keep the kernel task serving `fsd`'s sector transfers at most this long, and move at most
+/// four times the partition (plus 32 MiB): a parser looping on a crafted volume must not hold the kernel forever.
+/// A whole check or format of the volume stays well inside both.
+const REQUEST_MS: u64 = 300_000;
+fn request_sectors(dev: u64) -> u64 { dev.saturating_mul(4).saturating_add(65_536) }
 const RESTARTS: u32 = 3;
 
 /// Sector transfers served and `fsd` processes started (for `drivers` and the tests).
@@ -190,10 +195,20 @@ impl<S: Sectors> RemoteVolume<S> {
     fn wait(&mut self, mut done: impl FnMut(&Ctl) -> bool) -> Option<Ctl> {
         let pid = self.pid;
         let mut last = now_ms();
+        let (began, limit) = (last, request_sectors(self.dev.sector_count()));
+        let mut moved = 0u64;
         let mut idle = 0u32;
         loop {
             let Some(c) = read_ctl(pid, self.ctl) else { self.kill(); return None };
-            if c.io_seq != self.io_ack { self.serve_io(&c); last = now_ms(); idle = 0; continue; }
+            if c.io_seq != self.io_ack {
+                moved = moved.saturating_add(if c.io_op == ipc::IO_DISCARD { 1 } else { c.io_count.max(1) });
+                if moved > limit || now_ms().saturating_sub(began) > REQUEST_MS {
+                    crate::serial::write_line(&format!("[warn] vfs: fsd (pid {}) for {} kept transferring ({} sectors in {} s) for one request; ended", pid, self.name, moved, now_ms().saturating_sub(began) / 1000));
+                    self.kill();
+                    return None;
+                }
+                self.serve_io(&c); last = now_ms(); idle = 0; continue;
+            }
             if done(&c) { return Some(c); }
             idle += 1;
             if idle % 64 == 0 {

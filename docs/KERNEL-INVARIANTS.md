@@ -149,7 +149,7 @@ confirms every other CPU has flushed.
 | Item | Status |
 |---|---|
 | Debug-build lock-held counter to check §1 "lending CPU 0" at run time | Done in test images (`klock.rs`) |
-| Audit `chan.rs`, `shm.rs`, `swap.rs`, `video.rs`, service ports | Done except service ports, see §7 |
+| Audit `chan.rs`, `shm.rs`, `swap.rs`, `video.rs`, service ports | Done except `usnd`, `uchr`, `player` ports, see §7 |
 | Concurrency stress test: many threads of one process mapping, unmapping and paging out on all CPUs | `threadmem`: 3 workers mapping, filling, checking and unmapping while the main thread pages out (memory suite) |
 | Replace raw-pointer `Space` access (S-1) | Not started (R-16) |
 
@@ -161,7 +161,11 @@ confirms every other CPU has flushed.
 | `chan.rs` | Two fixes. (1) An endpoint sent through its own channel, or a ring of channels each carrying the next one's end, stayed open after its handles were closed. Nothing could read it again, and it counted against the system-wide limit of 256 channels, so one process could use up IPC for everyone. `collect_unreachable` now closes ends that no handle table can reach. It runs when a process ends and before a new channel is refused at the limit. Test: `chantest` makes 300 such channels. (2) `close_end` recursed once per channel queued in the next. A chain of 256 nested the same depth on the kernel stack. It now uses a work list. |
 | `swap.rs` | No defect. Each cluster is sealed with a per-boot key and a random nonce; its id, never reused in a boot, is the associated data, so one cluster cannot stand in for another. Limbo frames are freed only by `flush_later` or when the space ends. |
 | `video.rs` | No defect. Rectangles are clamped to both the canvas and the framebuffer; any magnifier factor ≥ 1 stays in bounds. |
-| Service ports | Not audited yet. |
+| `ufs.rs` (fsd port) | One fix: while waiting for an answer the kernel task serves `fsd`'s sector transfers, and each transfer reset the stall timer. A parser looping on a crafted foreign volume could hold the kernel task forever. One request may now move at most 4× the partition plus 32 MiB, within 5 minutes; past that `fsd` is ended (and restarted on the next request). Lengths read from `fsd` are capped (`RESP_MAX`, `FILE_MAX`); transfers are checked against the partition and `IO_MAX`. |
+| `udesk.rs` (desktop port) | No defect. Rectangles from `desktopd` are clamped to the picture and empty ones skipped before copying; presentation clamps again. Picture size is capped by `SCREEN_MAX_SIDE`. |
+| `ublk.rs` (block port) | No defect. Requests are range-checked; waits have timeouts and notice a driver that ended. The `IO` lock is held while spinning on the driver, but nothing under it dozes. |
+| `pwrport.rs` (powerd port) | One fix (§1: start without the lock). The control block is accepted only with the right magic and version. |
+| `usnd.rs`, `uchr.rs`, `player.rs` | Not audited yet. |
 
 Still open in `chan.rs`: there is no per-user channel quota. One user holding
 handles to many live channels can still reach the system-wide limit (risk
