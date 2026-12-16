@@ -18,7 +18,7 @@ pub const CLUSTER_PAGES: usize = 32;
 pub const SPILL_AT: u64 = 1 << 20;
 
 struct State { key: Option<[u8; 32]>, next: u32, live: BTreeMap<u32, u32>, dead: Vec<u32>, off_until: u64 }
-static STATE: spin::Mutex<State> = spin::Mutex::new(State { key: None, next: 1, live: BTreeMap::new(), dead: Vec::new(), off_until: 0 });
+static STATE: crate::klock::Mutex<State> = crate::klock::Mutex::new(State { key: None, next: 1, live: BTreeMap::new(), dead: Vec::new(), off_until: 0 });
 
 /// Where a swapped page is. A `Ram` buffer of 4096 bytes is stored uncompressed.
 /// `Limbo` is a page of a running process that has been unmapped but whose frame is kept until every CPU has

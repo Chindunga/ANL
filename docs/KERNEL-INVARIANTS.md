@@ -66,8 +66,12 @@ program on CPU 0 may then take any lock, with interrupts off, in its system
 calls. So **the kernel task must hold no spin lock when it calls `doze()` or
 `lend()`**, or CPU 0 deadlocks: the program spins and the kernel task cannot
 run to release the lock. Verified 2026-12-16 by a scan of every `doze`/`lend`
-call site for live guard bindings: none found. This is a heuristic scan; a
-debug assertion (a per-CPU count of held locks) would make it checked.
+call site for live guard bindings: none found. Since 2026-12-16 test images
+(`test-serial`) also check it at run time: `klock::Mutex` counts the spin
+locks each CPU holds, and `doze`/`lend` log `lockcheck:` and count a
+violation if CPU 0 holds any. `cpu` shows the count ("CPU 0 lent with a spin
+lock held N"); the main QEMU run fails if N ≠ 0. Production builds use
+`spin::Mutex` directly, with no count.
 
 ## 2. User memory
 
@@ -111,6 +115,14 @@ confirms every other CPU has flushed.
   flushed. That CPU could then use a stale translation into a reused frame.
   `cpu` now reports `TLB shootdowns N (M unanswered)`. The main QEMU run fails
   if M ≠ 0.
+- **Fixed 2026-12-16 (shared memory):** `munmap` of a shared-object region
+  of a multi-threaded process dropped the object reference at once. If that
+  was the last reference to an unlinked object, its frames were freed before
+  the shootdown, while another CPU could still write through its cached
+  translation. The reference is now dropped in `flush_later`, after the
+  shootdown, like private frames (`Space.later_shm`). If the shootdown is not
+  answered, the reference is kept until the process ends, so the frames leak
+  rather than being reused.
 - Callers: only the kernel task (`serve_memory_of`, `serve_swap`). Two
   shootdowns never overlap. The generation scheme would stay correct if they
   did.
@@ -129,7 +141,22 @@ confirms every other CPU has flushed.
 
 | Item | Status |
 |---|---|
-| Debug-build lock-held counter to check §1 "lending CPU 0" at run time | Not started |
-| Audit `chan.rs`, `shm.rs`, `swap.rs`, `video.rs`, service ports | Not started |
-| Concurrency stress test: many threads of one process mapping, unmapping and paging out on all CPUs | Not started |
+| Debug-build lock-held counter to check §1 "lending CPU 0" at run time | Done in test images (`klock.rs`) |
+| Audit `chan.rs`, `shm.rs`, `swap.rs`, `video.rs`, service ports | Done except service ports, see §7 |
+| Concurrency stress test: many threads of one process mapping, unmapping and paging out on all CPUs | `threadmem`: 3 workers mapping, filling, checking and unmapping while the main thread pages out (memory suite) |
 | Replace raw-pointer `Space` access (S-1) | Not started (R-16) |
+
+## 7. Object audit (2026-12-16)
+
+| File | Result |
+|---|---|
+| `shm.rs` | One fix: a shared object's last reference was dropped before the TLB shootdown on `munmap` (§4). Names are scoped by uid; the admin may open any by name. Frames are zeroed when allocated. |
+| `chan.rs` | Two fixes. (1) An endpoint sent through its own channel, or a ring of channels each carrying the next one's end, stayed open after its handles were closed. Nothing could read it again, and it counted against the system-wide limit of 256 channels, so one process could use up IPC for everyone. `collect_unreachable` now closes ends that no handle table can reach. It runs when a process ends and before a new channel is refused at the limit. Test: `chantest` makes 300 such channels. (2) `close_end` recursed once per channel queued in the next. A chain of 256 nested the same depth on the kernel stack. It now uses a work list. |
+| `swap.rs` | No defect. Each cluster is sealed with a per-boot key and a random nonce; its id, never reused in a boot, is the associated data, so one cluster cannot stand in for another. Limbo frames are freed only by `flush_later` or when the space ends. |
+| `video.rs` | No defect. Rectangles are clamped to both the canvas and the framebuffer; any magnifier factor ≥ 1 stays in bounds. |
+| Service ports | Not audited yet. |
+
+Still open in `chan.rs`: there is no per-user channel quota. One user holding
+handles to many live channels can still reach the system-wide limit (risk
+R-17).
+

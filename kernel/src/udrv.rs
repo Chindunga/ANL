@@ -81,8 +81,8 @@ pub fn ps2_irq() {
     let pid = PS2_PID.load(core::sync::atomic::Ordering::Relaxed);
     if pid != 0 { proc::nudge(pid); }
 }
-static GRANTS: spin::Mutex<Vec<Grant>> = spin::Mutex::new(Vec::new());
-static VCS: spin::Mutex<crate::intel_media::Broker> = spin::Mutex::new(crate::intel_media::Broker::new());
+static GRANTS: crate::klock::Mutex<Vec<Grant>> = crate::klock::Mutex::new(Vec::new());
+static VCS: crate::klock::Mutex<crate::intel_media::Broker> = crate::klock::Mutex::new(crate::intel_media::Broker::new());
 
 /// Called from the syscall gate (scheduler lock held, interrupts off).
 pub fn granted(pid: u32) -> bool { GRANTS.lock().iter().any(|g| g.pid == pid) }
@@ -160,7 +160,7 @@ pub fn screen(pid: u32, op: u64) -> u64 {
     }
 }
 
-static NIC_MAC: spin::Mutex<Option<[u8; 6]>> = spin::Mutex::new(None);
+static NIC_MAC: crate::klock::Mutex<Option<[u8; 6]>> = crate::klock::Mutex::new(None);
 static NIC_EPOCH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
 
 /// Runs `f` with the kernel address of the network driver's mailbox, holding the
@@ -430,7 +430,7 @@ pub fn ended(pid: u32) -> DmaStop {
 }
 
 /// Devices whose IOMMU block was not confirmed; `retry_blocks` tries again.
-static UNSURE: spin::Mutex<Vec<(u8, u8, u8)>> = spin::Mutex::new(Vec::new());
+static UNSURE: crate::klock::Mutex<Vec<(u8, u8, u8)>> = crate::klock::Mutex::new(Vec::new());
 
 /// Tries the unconfirmed IOMMU blocks again; true when none is left (memory held for them may then be freed).
 pub fn retry_blocks() -> bool {
@@ -552,8 +552,8 @@ pub struct Running { pub entry: Entry, pub image: Vec<u8>, pub slot: String, pub
 
 /// The running drivers. Global so a storage request can bring a dead storage driver back itself:
 /// every disk request runs on the kernel's main loop, which would otherwise wait on its own restart.
-static LIST: spin::Mutex<Vec<Running>> = spin::Mutex::new(Vec::new());
-static TOPOLOGY: spin::Mutex<Option<crate::intel_media::Topology>> = spin::Mutex::new(None);
+static LIST: crate::klock::Mutex<Vec<Running>> = crate::klock::Mutex::new(Vec::new());
+static TOPOLOGY: crate::klock::Mutex<Option<crate::intel_media::Topology>> = crate::klock::Mutex::new(None);
 
 pub struct Drivers { pub media: Option<String>, pub installed: Vec<String>,
     /// For serving setup calls while the kernel waits for a storage driver.

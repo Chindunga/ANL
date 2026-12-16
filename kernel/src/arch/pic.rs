@@ -1,6 +1,6 @@
 //! 8259 PIC (remapped to 32..47) and 8254 PIT timer.
 use pic8259::ChainedPics;
-use spin::Mutex;
+use crate::klock::Mutex;
 use x86_64::instructions::port::Port;
 
 pub const OFFSET: u8 = 32;

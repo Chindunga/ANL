@@ -212,6 +212,7 @@ impl Hw {
         if n > 1 {
             use core::sync::atomic::Ordering::Relaxed;
             v.push(format!("  TLB shootdowns {} ({} unanswered)", crate::smp::SHOOTDOWNS.load(Relaxed), crate::smp::SHOOTDOWN_TIMEOUTS.load(Relaxed)));
+            if cfg!(feature = "test-serial") { v.push(format!("  CPU 0 lent with a spin lock held {}", crate::klock::LEND_WITH_LOCK.load(Relaxed))); }
         }
         v
     }

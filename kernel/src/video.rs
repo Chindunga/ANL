@@ -38,7 +38,7 @@ pub struct Screen {
     pub owner: u32, pub flushes: u64, pub announced: bool,
     pub phys: u64, pub w: u32, pub h: u32,
 }
-pub static SCREEN: spin::Mutex<Screen> = spin::Mutex::new(Screen { damage: None, regions: Damage::new(0, 0), reset: false, owner: 0, flushes: 0, announced: false, phys: 0, w: 0, h: 0 });
+pub static SCREEN: crate::klock::Mutex<Screen> = crate::klock::Mutex::new(Screen { damage: None, regions: Damage::new(0, 0), reset: false, owner: 0, flushes: 0, announced: false, phys: 0, w: 0, h: 0 });
 
 pub fn damage(x0: usize, y0: usize, x1: usize, y1: usize) {
     without_interrupts(|| {

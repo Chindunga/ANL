@@ -28,7 +28,7 @@ const RECOVER_TICKS: u64 = 1500;
 
 enum Attempt { Done(Result<(), FsError>), Lost(u32) }
 /// One request at a time across all user-mode disks (each controller has one request slot).
-static IO: spin::Mutex<()> = spin::Mutex::new(());
+static IO: crate::klock::Mutex<()> = crate::klock::Mutex::new(());
 /// Failed requests logged so far (the first 16 are).
 static FAILS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 

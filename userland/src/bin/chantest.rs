@@ -66,6 +66,16 @@ fn main() -> i32 {
     for h in ends.iter().take(made * 2) { let _ = handle_close(*h); }
     for h in [a, b, x] { let _ = handle_close(h); }
     ok("handles are reusable after closing", chan_create().is_ok());
+    // A channel carrying its own other end, then closed, can never be read again: the kernel must collect it
+    // rather than let 300 of them fill the system-wide table (256 channels).
+    let mut kept: u64 = 0;
+    for _ in 0..300 {
+        let Ok((u, v)) = chan_create() else { break };
+        if chan_write(u, b"self", &[v]).is_ok() { kept += 1; }
+        let _ = handle_close(u);
+    }
+    Line::new().s("chantest: ").u(kept).s(" of 300 self-carrying channels made").say();
+    ok("unreachable channels are collected", kept == 300);
     say("chantest: done\n");
     0
 }

@@ -1,6 +1,6 @@
 //! PS/2 keyboard: the ring-3 `ps2` driver passes raw scancodes on (`ups2`); the main loop decodes set 1.
 use aurora_gfx::Key;
-use spin::Mutex;
+use crate::klock::Mutex;
 
 const CAP: usize = 1024;
 struct Ring { buf: [u8; CAP], head: usize, tail: usize }

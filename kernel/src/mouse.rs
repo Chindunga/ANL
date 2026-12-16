@@ -1,6 +1,6 @@
 //! PS/2 mouse on the i8042 auxiliary port. The ring-3 `ps2` driver passes raw
 //! bytes on (`ups2`); the main loop assembles 3-byte packets.
-use spin::Mutex;
+use crate::klock::Mutex;
 
 const CAP: usize = 256;
 struct Ring { buf: [u8; CAP], head: usize, tail: usize }

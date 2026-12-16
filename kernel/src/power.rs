@@ -31,7 +31,7 @@ static AURORA_S3_RSP: AtomicU64 = AtomicU64::new(0);
 static FIRED: AtomicU64 = AtomicU64::new(u64::MAX);
 static LAST_CHECK: AtomicU64 = AtomicU64::new(0);
 static SLEEPS: AtomicU64 = AtomicU64::new(0);
-static LAST: spin::Mutex<String> = spin::Mutex::new(String::new());
+static LAST: crate::klock::Mutex<String> = crate::klock::Mutex::new(String::new());
 
 #[repr(C, align(16))]
 struct WakeStack([u8; 8192]);

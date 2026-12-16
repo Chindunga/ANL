@@ -23,7 +23,7 @@ pub const QUOTED: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 9, 10];
 const LOG_MAX: usize = 4096;
 
 struct State { tpm: Option<Tis>, status: String, log: Vec<t::Event>, seen: BTreeSet<[u8; 32]>, failed: u32 }
-static STATE: spin::Mutex<State> = spin::Mutex::new(State { tpm: None, status: String::new(), log: Vec::new(), seen: BTreeSet::new(), failed: 0 });
+static STATE: crate::klock::Mutex<State> = crate::klock::Mutex::new(State { tpm: None, status: String::new(), log: Vec::new(), seen: BTreeSet::new(), failed: 0 });
 
 /// Finds the TPM. Returns a line for the boot log.
 pub fn init(tpm2: Option<(u32, u64)>) -> String {

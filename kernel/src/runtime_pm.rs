@@ -11,7 +11,7 @@ use crate::drivers::pci::Dev;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use spin::Mutex;
+use crate::klock::Mutex;
 
 pub const HDA_IDLE_MS: u64 = 30_000;
 

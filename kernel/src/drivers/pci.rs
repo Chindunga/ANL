@@ -18,7 +18,7 @@ fn addr(b: u8, d: u8, f: u8, off: u8) -> u32 {
 }
 /// The address/data port pair is shared by every CPU: user-mode drivers on
 /// other cores reach configuration space through the kernel too.
-static CFG: spin::Mutex<()> = spin::Mutex::new(());
+static CFG: crate::klock::Mutex<()> = crate::klock::Mutex::new(());
 pub fn read32(b: u8, d: u8, f: u8, off: u8) -> u32 {
     x86_64::instructions::interrupts::without_interrupts(|| {
         let _g = CFG.lock();

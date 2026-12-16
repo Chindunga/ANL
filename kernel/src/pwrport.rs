@@ -57,7 +57,7 @@ struct Shared {
     next_ticket: u64,
 }
 
-static SHARED: spin::Mutex<Shared> = spin::Mutex::new(Shared {
+static SHARED: crate::klock::Mutex<Shared> = crate::klock::Mutex::new(Shared {
     running: false, queue: VecDeque::new(), pending: Vec::new(), results: Vec::new(), clients: Vec::new(),
     status: String::new(), next_ticket: 1,
 });
@@ -133,7 +133,7 @@ pub struct Port {
     last: String,
 }
 
-static PORT: spin::Mutex<Port> = spin::Mutex::new(Port {
+static PORT: crate::klock::Mutex<Port> = crate::klock::Mutex::new(Port {
     pid: 0, ctl: 0, ev_wr: 0, out_rd: 0, status_seq: 0, restarts: 0, ended_at: 0, token: 0, sleep: None, requested: None,
     input_seen: 0, input_sent_at: 0, minute: u64::MAX, clock_at: 0, schedule: None, schedule_at: 0, clients_at: 0, sleeps: 0, late: 0,
     last: String::new(),

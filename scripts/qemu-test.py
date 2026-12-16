@@ -1682,7 +1682,7 @@ def process_smoke():
                     "a handle sent along with a message", "the sent handle left this process", "the child answered on its handle 0",
                     "the child answered through the handle it was sent", "one wait covers a channel and the message queue", "closing an end",
                     "the child read what was left, then saw the end closed", "an ended process's handles are closed", "the handle table is limited",
-                    "handles are reusable after closing"]:
+                    "handles are reusable after closing", "unreachable channels are collected"]:
             if not re.search(r"chantest: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"chantest: {pat}")
         # ABI 1.7 pipes and local sockets.
         n = q.mark(); q.run("run socktest"); wait_for(r"socktest: done", n, 120)
@@ -3766,6 +3766,10 @@ if not m_sd:
     failures.append("smp: cpu does not report TLB shootdowns")
 elif int(m_sd.group(2)) != 0:
     failures.append(f"smp: {m_sd.group(2)} of {m_sd.group(1)} TLB shootdowns went unanswered")
+# Lock rule (test images): the kernel task never lends CPU 0 while holding a spin lock.
+m_lk = re.search(r"out:   CPU 0 lent with a spin lock held (\d+)", log())
+if m_lk and m_lk.group(1) != "0":
+    failures.append(f"lockcheck: CPU 0 lent {m_lk.group(1)} time(s) with a spin lock held")
 # Damage: by now Terminal has redrawn many times. Some frames must have presented only part of the screen,
 # and desktopd's check (test images) must not have found a change outside what a frame reported.
 partial_frames = [m for m in re.finditer(r"frame: [^\n]*\(\d+ ms, (\d+) rect\(s\), (\d+) kpx\)", log()) if int(m.group(2)) < 1024]

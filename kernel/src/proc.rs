@@ -177,7 +177,7 @@ struct Sched {
     /// `wait` still finds them, as long as the parent lives.
     exits: Vec<(u32, u32, i64)>,
 }
-static SCHED: spin::Mutex<Sched> = spin::Mutex::new(Sched {
+static SCHED: crate::klock::Mutex<Sched> = crate::klock::Mutex::new(Sched {
     tasks: [const { None }; MAX], cur: [0; MAXCPU], idle: [usize::MAX; MAXCPU],
     next_pid: 2, switches: 0, busy: [0; MAXCPU], quiet: [0; MAXCPU], load: [0; MAXCPU], load_ready: [false; MAXCPU],
     rt_credit: [100; MAXCPU], vclock: [0; MAXCPU], aged: [u64::MAX; MAXCPU],
@@ -246,6 +246,7 @@ pub fn doze() {
     // CPU 0 is lent to any ready program while the kernel has nothing to do; the next tick or a doorbell gives it
     // back (`KDOZE` is cleared there and the kernel task outranks everything again).
     if smp::online() > 1 && smp::cpu() == 0 && !PARKING.load(Ordering::Relaxed) {
+        crate::klock::check_none_held("doze");
         KDOZE.store(true, Ordering::Release);
         if ready_for_cpu0() { smp::resched_bsp(); }
     }
@@ -534,6 +535,7 @@ fn eligible(t: &Task, cpu: usize, user_cpus: bool) -> bool {
 static LEND: AtomicU32 = AtomicU32::new(0);
 /// Lends CPU 0 to `pid` (an interactive server) until [`unlend`]: the kernel is about to wait for it.
 pub fn lend(pid: u32) {
+    crate::klock::check_none_held("lend");
     LEND.store(pid, Ordering::Release);
     if smp::online() > 1 { smp::resched_bsp(); }
 }
@@ -890,7 +892,7 @@ fn pagein_wait(t: &mut Task, va: u64, now: u64) -> bool {
 /// System-call traces (ABI 1.14): the traced process (its group), the tracer's group, the recorded calls, how
 /// many were lost to a full ring, and whether the traced process has ended. Lock order: `SCHED`, then `TRACES`.
 struct Trace { target: u32, tracer: u32, ring: alloc::collections::VecDeque<sysabi::TraceRecord>, lost: u64, ended: bool }
-static TRACES: spin::Mutex<Vec<Trace>> = spin::Mutex::new(Vec::new());
+static TRACES: crate::klock::Mutex<Vec<Trace>> = crate::klock::Mutex::new(Vec::new());
 /// Traces running, so untraced calls pay one load.
 static TRACING: AtomicUsize = AtomicUsize::new(0);
 
@@ -2034,7 +2036,7 @@ pub fn kernel_send(to: u32, data: &[u8]) -> bool {
 }
 
 /// Unit table the service manager last published with `svc_report`.
-static SVC_REPORT: spin::Mutex<([u8; sysabi::SVC_REPORT_MAX], usize)> = spin::Mutex::new(([0; sysabi::SVC_REPORT_MAX], 0));
+static SVC_REPORT: crate::klock::Mutex<([u8; sysabi::SVC_REPORT_MAX], usize)> = crate::klock::Mutex::new(([0; sysabi::SVC_REPORT_MAX], 0));
 pub fn service_report() -> String {
     // With interrupts off, so a syscall on this CPU cannot spin on a lock the kernel holds.
     let (buf, n) = without_interrupts(|| { let r = SVC_REPORT.lock(); (r.0, r.1) });
@@ -2881,7 +2883,7 @@ fn image_span(elf: &[u8], pie_bias: u64) -> (u64, u64, u64) {
 }
 
 /// Crash reports of processes stopped by a fault, waiting for the kernel task to write them: (name, pid, text).
-static CRASHES: spin::Mutex<Vec<Crash>> = spin::Mutex::new(Vec::new());
+static CRASHES: crate::klock::Mutex<Vec<Crash>> = crate::klock::Mutex::new(Vec::new());
 /// A crash waiting to be written: the program's name, pid, the report and its core file (ELF, for gdb).
 pub struct Crash { pub name: String, pub pid: u32, pub report: String, pub core: Vec<u8> }
 /// Pages a core file holds at most (4 MiB): the program's code and the stack around the fault first.
@@ -3173,9 +3175,9 @@ pub fn retry_async() {
 /// Where an asynchronous answer goes, and what the scheduler needs to rank it.
 #[derive(Clone, Copy)]
 struct AioTarget { group: u32, uid: u32, handle: u32, tag: u32, at: u64, class: u8, nice: i8 }
-static AIO: spin::Mutex<Vec<(u64, AioTarget, Vec<u8>)>> = spin::Mutex::new(Vec::new());
-static AIO_INFLIGHT: spin::Mutex<alloc::collections::BTreeMap<u64, AioTarget>> = spin::Mutex::new(alloc::collections::BTreeMap::new());
-static AIO_RETRY: spin::Mutex<Vec<(AioTarget, Vec<u8>)>> = spin::Mutex::new(Vec::new());
+static AIO: crate::klock::Mutex<Vec<(u64, AioTarget, Vec<u8>)>> = crate::klock::Mutex::new(Vec::new());
+static AIO_INFLIGHT: crate::klock::Mutex<alloc::collections::BTreeMap<u64, AioTarget>> = crate::klock::Mutex::new(alloc::collections::BTreeMap::new());
+static AIO_RETRY: crate::klock::Mutex<Vec<(AioTarget, Vec<u8>)>> = crate::klock::Mutex::new(Vec::new());
 static AIO_TOKEN: AtomicU64 = AtomicU64::new(1);
 pub static IO_SERVED: AtomicU64 = AtomicU64::new(0);
 pub static IO_DEFERRED: AtomicU64 = AtomicU64::new(0);
@@ -3212,7 +3214,7 @@ pub fn set_user(pid: u32, uid: u32, user: &str) {
 }
 
 /// Accounts `setuid` may switch to with admin rights: uid and name, kept up to date by the session.
-static ACCOUNTS: spin::Mutex<Vec<(u32, [u8; 16])>> = spin::Mutex::new(Vec::new());
+static ACCOUNTS: crate::klock::Mutex<Vec<(u32, [u8; 16])>> = crate::klock::Mutex::new(Vec::new());
 
 pub fn set_accounts(list: &[(u32, &str)]) {
     let v: Vec<(u32, [u8; 16])> = list.iter().map(|(u, n)| (*u, fixed(n))).collect();
@@ -3359,7 +3361,7 @@ pub fn alive(pid: u32) -> bool {
 /// ones (which are then freed once no CPU can still be on their stack).
 /// Address spaces of ended drivers, kept until their devices' in-flight DMA has surely landed: (when parked,
 /// waiting for an unconfirmed IOMMU block, space).
-static DMA_QUARANTINE: spin::Mutex<Vec<(u64, bool, Space)>> = spin::Mutex::new(Vec::new());
+static DMA_QUARANTINE: crate::klock::Mutex<Vec<(u64, bool, Space)>> = crate::klock::Mutex::new(Vec::new());
 /// How long a stopped driver's memory waits before reuse (ticks of 10 ms).
 const DMA_QUARANTINE_TICKS: u64 = 5;
 

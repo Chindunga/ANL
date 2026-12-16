@@ -6,7 +6,7 @@ use crate::paging;
 use crate::proc::sysabi::{self, Errno};
 use alloc::string::String;
 use alloc::vec::Vec;
-use spin::Mutex;
+use crate::klock::Mutex;
 use x86_64::instructions::interrupts::without_interrupts;
 
 /// `file` is set for a page-cache entry: the pages of a file mapped with `MAP_SHARED` (one entry per file, for

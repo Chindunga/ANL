@@ -24,7 +24,7 @@ fn rd8(b: u64, o: usize) -> u8 { unsafe { core::ptr::read_volatile((b + o as u64
 fn wr8(b: u64, o: usize, v: u8) { unsafe { core::ptr::write_volatile((b + o as u64) as *mut u8, v) } }
 
 struct Dev { queue: VecDeque<u8>, sent: u64, jobs: u32 }
-static DEVS: spin::Mutex<[Dev; 2]> = spin::Mutex::new([Dev { queue: VecDeque::new(), sent: 0, jobs: 0 }, Dev { queue: VecDeque::new(), sent: 0, jobs: 0 }]);
+static DEVS: crate::klock::Mutex<[Dev; 2]> = crate::klock::Mutex::new([Dev { queue: VecDeque::new(), sent: 0, jobs: 0 }, Dev { queue: VecDeque::new(), sent: 0, jobs: 0 }]);
 fn slot(bdf: (u8, u8, u8)) -> usize { if bdf == LPT_BDF { 0 } else { 1 } }
 
 /// Whether the driver for `bdf` has registered its mailbox and set its port up.

@@ -66,7 +66,7 @@ const GUARDED_ALIGN: usize = 16;
 const CLASSES: [usize; 11] = [48, 64, 80, 96, 128, 160, 192, 256, 320, 384, 512];
 const SLAB_PAGE: usize = 4096;
 struct Slabs { free: [usize; CLASSES.len()], pages: [u32; CLASSES.len()], used: [u32; CLASSES.len()] }
-static SLABS: spin::Mutex<Slabs> = spin::Mutex::new(Slabs { free: [0; CLASSES.len()], pages: [0; CLASSES.len()], used: [0; CLASSES.len()] });
+static SLABS: crate::klock::Mutex<Slabs> = crate::klock::Mutex::new(Slabs { free: [0; CLASSES.len()], pages: [0; CLASSES.len()], used: [0; CLASSES.len()] });
 fn class_of(n: usize) -> Option<usize> { CLASSES.iter().position(|&c| n <= c) }
 
 unsafe fn slab_alloc(k: usize) -> *mut u8 {

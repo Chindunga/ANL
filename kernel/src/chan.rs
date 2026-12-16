@@ -14,7 +14,7 @@
 use crate::proc::sysabi::{self, Errno};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
-use spin::Mutex;
+use crate::klock::Mutex;
 
 /// What a handle refers to: one end (0 or 1) of a channel.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -65,12 +65,19 @@ fn get(st: &State, group: u32, h: u32) -> Result<End, Errno> {
 }
 
 /// Closing an endpoint: the peer sees `Pipe` once its queue is empty. Handles still queued towards the closed
-/// side are closed with it; a channel with both sides closed is freed.
+/// side are closed with it; a channel with both sides closed is freed. Iterative: a chain of channels each queued
+/// inside the next could otherwise nest one call per channel on the kernel stack.
 fn close_end(st: &mut State, e: End) {
-    let mut queued: Vec<End> = Vec::new();
+    let mut work: Vec<End> = Vec::new();
+    work.push(e);
+    while let Some(e) = work.pop() { close_one(st, e, &mut work); }
+}
+
+fn close_one(st: &mut State, e: End, queued: &mut Vec<End>) {
     let mut name = None;
     let gone = match st.chans.get_mut(&e.chan) {
         Some(c) => {
+            if !c.open[e.side as usize] { return; }
             c.open[e.side as usize] = false;
             for m in c.q[e.side as usize].drain(..) { queued.extend(m.ends); }
             c.s[e.side as usize] = VecDeque::new();
@@ -88,7 +95,35 @@ fn close_end(st: &mut State, e: End) {
     if gone {
         if let Some(c) = st.chans.remove(&e.chan) { for q in c.q { for m in q { queued.extend(m.ends); } } }
     }
-    for q in queued { close_end(st, q); }
+}
+
+/// Closes every open endpoint that no process can reach: one sent through its own channel, or a ring of
+/// channels each carrying the next one's end, once their handles are closed. Such an end could never be read
+/// again, and its channel would count against `CHANNELS_MAX` for good. An end is reachable if it is in a handle
+/// table, queued for a reachable end, or a connection waiting on a reachable listener.
+/// Returns the channels touched, for waking their waiters.
+fn collect_unreachable(st: &mut State) -> Vec<u32> {
+    let mut seen: alloc::collections::BTreeSet<(u32, u8)> = alloc::collections::BTreeSet::new();
+    let mut stack: Vec<End> = st.tables.values().flat_map(|t| t.iter().flatten().copied()).collect();
+    while let Some(e) = stack.pop() {
+        if !seen.insert((e.chan, e.side)) { continue; }
+        let Some(c) = st.chans.get(&e.chan) else { continue };
+        for m in &c.q[e.side as usize] { stack.extend(m.ends.iter().copied()); }
+        if let Kind::Listen { pending, .. } = &c.kind { stack.extend(pending.iter().map(|p| p.end)); }
+    }
+    let dead: Vec<End> = st.chans.iter()
+        .flat_map(|(&chan, c)| (0..2u8).filter(move |&side| c.open[side as usize]).map(move |side| End { chan, side }))
+        .filter(|e| !seen.contains(&(e.chan, e.side)))
+        .collect();
+    let chans = dead.iter().map(|e| e.chan).collect();
+    for e in dead { close_end(st, e); }
+    chans
+}
+
+/// Room for one more channel, collecting unreachable ones first if the table is full.
+fn room(st: &mut State) -> Result<(), Errno> {
+    if st.chans.len() >= sysabi::CHANNELS_MAX { let _ = collect_unreachable(st); }
+    if st.chans.len() >= sysabi::CHANNELS_MAX { Err(Errno::NoMem) } else { Ok(()) }
 }
 
 fn new_id(st: &mut State, kind: Kind) -> u32 {
@@ -106,7 +141,7 @@ pub fn pipe(group: u32) -> Result<(u32, u32), Errno> { create_kind(group, true).
 
 fn create_kind(group: u32, pipe: bool) -> Result<(u32, u32), Errno> {
     let mut st = ST.lock();
-    if st.chans.len() >= sysabi::CHANNELS_MAX { return Err(Errno::NoMem); }
+    room(&mut st)?;
     let id = new_id(&mut st, if pipe { Kind::Stream { oneway: true } } else { Kind::Msg });
     let a = install(&mut st, group, End { chan: id, side: 0 });
     let b = a.and_then(|_| install(&mut st, group, End { chan: id, side: 1 }));
@@ -241,7 +276,7 @@ pub fn listen(group: u32, uid: u32, name: &[u8], public: bool) -> Result<u32, Er
     if name.is_empty() || name.len() > NAME_MAX || name.contains(&0) { return Err(Errno::Inval); }
     let mut st = ST.lock();
     if st.names.contains_key(name) { return Err(Errno::Exist); }
-    if st.chans.len() >= sysabi::CHANNELS_MAX { return Err(Errno::NoMem); }
+    room(&mut st)?;
     let mut key = Vec::new();
     key.try_reserve_exact(name.len()).map_err(|_| Errno::NoMem)?;
     key.extend_from_slice(name);
@@ -264,7 +299,7 @@ pub fn connect(group: u32, pid: u32, uid: u32, name: &[u8]) -> Result<(u32, u32)
         }
         _ => return Err(Errno::NoEnt),
     }
-    if st.chans.len() >= sysabi::CHANNELS_MAX { return Err(Errno::NoMem); }
+    room(&mut st)?;
     let id = new_id(&mut st, Kind::Stream { oneway: false });
     let h = match install(&mut st, group, End { chan: id, side: 0 }) { Ok(h) => h, Err(e) => { st.chans.remove(&id); return Err(e); } };
     if let Some(Chan { kind: Kind::Listen { pending, .. }, .. }) = st.chans.get_mut(&lid) {
@@ -308,8 +343,10 @@ pub fn close_all(group: u32) -> Vec<u32> {
     let mut st = ST.lock();
     let Some(t) = st.tables.remove(&group) else { return Vec::new() };
     let ends: Vec<End> = t.into_iter().flatten().collect();
-    let chans = ends.iter().map(|e| e.chan).collect();
+    let mut chans: Vec<u32> = ends.iter().map(|e| e.chan).collect();
     for e in ends { close_end(&mut st, e); }
+    // Its handles may have been the last way to reach a ring of channels.
+    chans.extend(collect_unreachable(&mut st));
     chans
 }
 

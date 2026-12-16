@@ -12,6 +12,7 @@ mod arch;
 mod ata;
 mod drivers;
 mod heap;
+mod klock;
 mod udesk;
 mod hw;
 mod paging;
@@ -82,7 +83,7 @@ fn start_image(name: &str, image: &[u8], uid: u32, user: &str) -> Result<u32, St
 
 /// `start_image`; with `held` the process waits for `proc::release` before its first instruction.
 /// The installed revocation list (`/etc/aura/revocation`): read at boot, replaced by `trust revoke`.
-static REVOKED: spin::Mutex<Option<apppkg::Revocation>> = spin::Mutex::new(None);
+static REVOKED: crate::klock::Mutex<Option<apppkg::Revocation>> = crate::klock::Mutex::new(None);
 
 /// Checks a signed list and makes it the one in force; measured into PCR 9 so a verifier sees which list ran.
 fn set_revocation(signed: &[u8]) -> Result<u64, String> {
@@ -169,9 +170,9 @@ static SAMPLE_SANDBOX: &[u8] = include_bytes!("../../target/signed/sandboxapp.aa
 
 static SHELL_PID: AtomicU32 = AtomicU32::new(0);
 /// Sessions kept running in the background (fast user switching): (uid, user, shell pid), for `sessions`.
-static PARKED: spin::Mutex<Vec<(u32, String, u32)>> = spin::Mutex::new(Vec::new());
+static PARKED: crate::klock::Mutex<Vec<(u32, String, u32)>> = crate::klock::Mutex::new(Vec::new());
 /// Background sessions the admin asked to end; the desktop loop drops their desktops.
-static END_SESSIONS: spin::Mutex<Vec<u32>> = spin::Mutex::new(Vec::new());
+static END_SESSIONS: crate::klock::Mutex<Vec<u32>> = crate::klock::Mutex::new(Vec::new());
 /// Most sessions signed in at once, the one at the screen included.
 const MAX_SESSIONS: usize = 4;
 /// Heap that must be free to keep a session in the background (a new desktop takes up to 15 MiB of it).
@@ -195,7 +196,7 @@ static SHUTDOWN_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 /// How long power off waits for the services to stop.
 const SHUTDOWN_GRACE_MS: u64 = 5_000;
 /// Lines for /var/log/services.log, written by the main loop.
-static SVC_LOG: spin::Mutex<Vec<String>> = spin::Mutex::new(Vec::new());
+static SVC_LOG: crate::klock::Mutex<Vec<String>> = crate::klock::Mutex::new(Vec::new());
 const SVC_LOG_PATH: &str = "/var/log/services.log";
 /// The log is moved to services.log.1 beyond this size.
 const SVC_LOG_MAX: u64 = 64 * 1024;
@@ -449,7 +450,7 @@ static USB_KEYS_SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::Atomi
 
 /// Boot log shown in Terminal and mirrored to COM1. Bounded: once it holds
 /// LOG_MAX lines the oldest quarter is dropped (COM1 keeps the full record).
-static LOG: spin::Mutex<Vec<String>> = spin::Mutex::new(Vec::new());
+static LOG: crate::klock::Mutex<Vec<String>> = crate::klock::Mutex::new(Vec::new());
 const LOG_MAX: usize = 2048;
 
 fn log_push(line: String) {
@@ -505,7 +506,7 @@ fn read_enrollment_verifier() -> Option<PendingEnrollment> {
 /// controller is started by AuroraOS in this build, even if this read fails.
 /// What the firmware offered and what was chosen at boot, for the `display` call (no heap yet at that point).
 struct DisplayModes { modes: [(u16, u16); 48], n: usize, wanted: Option<(u16, u16)>, applied: bool, current: (u32, u32) }
-static DISPLAY_MODES: spin::Mutex<DisplayModes> = spin::Mutex::new(DisplayModes { modes: [(0, 0); 48], n: 0, wanted: None, applied: false, current: (0, 0) });
+static DISPLAY_MODES: crate::klock::Mutex<DisplayModes> = crate::klock::Mutex::new(DisplayModes { modes: [(0, 0); 48], n: 0, wanted: None, applied: false, current: (0, 0) });
 
 /// `mode WxH` from `\aurora\display.conf` on the boot volume, read before the kernel heap exists.
 fn read_display_conf() -> Option<(u16, u16)> {

@@ -34,14 +34,14 @@ const MAX_TABLES: usize = 160;
 use crate::proc::sysabi::{self, Errno};
 
 static KPML4: AtomicU64 = AtomicU64::new(0);
-static RAM: spin::Mutex<Vec<(u64, u64)>> = spin::Mutex::new(Vec::new());
+static RAM: crate::klock::Mutex<Vec<(u64, u64)>> = crate::klock::Mutex::new(Vec::new());
 pub static TABLE_PAGES: AtomicU64 = AtomicU64::new(0);
 
 /// RAM the firmware left free, outside the kernel heap and the kernel image: page tables, user pages and shared
 /// memory are taken from here first, so programs' memory no longer comes out of the kernel's 128 MiB heap. Every
 /// frame is identity mapped (virt == phys). Freed frames go on a list threaded through the frames themselves.
 struct RamFrames { ranges: Vec<(u64, u64)>, at: usize, cursor: u64, free: u64, free_n: u64, total: u64, used: u64 }
-static FRAMES: spin::Mutex<RamFrames> = spin::Mutex::new(RamFrames { ranges: Vec::new(), at: 0, cursor: 0, free: 0, free_n: 0, total: 0, used: 0 });
+static FRAMES: crate::klock::Mutex<RamFrames> = crate::klock::Mutex::new(RamFrames { ranges: Vec::new(), at: 0, cursor: 0, free: 0, free_n: 0, total: 0, used: 0 });
 
 impl RamFrames {
     fn owns(&self, f: u64) -> bool { self.ranges.iter().any(|&(s, e)| (s..e).contains(&f)) }
@@ -201,7 +201,7 @@ pub fn map_mmio(phys: u64, len: u64) {
 /// A process address space: kernel half shared (supervisor-only), user slot private.
 pub struct Space { pub root: u64, pages: Vec<u64>, tables: Vec<u64>, dma: Vec<(u64, usize)>, pub dma_bytes: usize, vmas: Vec<Vma>, pub mapped: u64, pub mmap_base: u64, huge: Vec<u64>, swapped: BTreeMap<u64, Slot>,
     /// While set (other threads may be running), frames and huge pages that leave the space are kept in `later` until a TLB shootdown has been done.
-    pub defer: bool, later: Vec<u64>, later_huge: Vec<u64>,
+    pub defer: bool, later: Vec<u64>, later_huge: Vec<u64>, later_shm: Vec<u32>,
     /// File mappings that `msync` writes back: start address, length in bytes, path.
     pub files: Vec<(u64, u64, alloc::string::String)>,
     /// Where the clock page is mapped (0: not mapped).
@@ -228,7 +228,7 @@ const SWAPBIT: u64 = 0x200;
 const DIRTY: u64 = 1 << 6;
 pub static SWAP_INS: AtomicU64 = AtomicU64::new(0);
 /// Zeroed frames kept ready so a page fault never has to allocate.
-static POOL: spin::Mutex<([u64; POOL_SIZE], usize)> = spin::Mutex::new(([0; POOL_SIZE], 0));
+static POOL: crate::klock::Mutex<([u64; POOL_SIZE], usize)> = crate::klock::Mutex::new(([0; POOL_SIZE], 0));
 pub static FAULTS: AtomicU64 = AtomicU64::new(0);
 pub fn pool_refill() {
     loop {
@@ -262,7 +262,7 @@ impl Space {
         let k = table(kernel_root());
         let r = table(root);
         for i in 0..512 { if i != USER_SLOT { r[i] = k[i] & !US; } }
-        Some(Space { root, pages: Vec::new(), tables: Vec::new(), dma: Vec::new(), dma_bytes: 0, vmas: Vec::new(), mapped: 0, mmap_base: MMAP_START, huge: Vec::new(), swapped: BTreeMap::new(), defer: false, later: Vec::new(), later_huge: Vec::new(), files: Vec::new(), time_page: 0, map_limit: sysabi::MMAP_MAX_PAGES })
+        Some(Space { root, pages: Vec::new(), tables: Vec::new(), dma: Vec::new(), dma_bytes: 0, vmas: Vec::new(), mapped: 0, mmap_base: MMAP_START, huge: Vec::new(), swapped: BTreeMap::new(), defer: false, later: Vec::new(), later_huge: Vec::new(), later_shm: Vec::new(), files: Vec::new(), time_page: 0, map_limit: sysabi::MMAP_MAX_PAGES })
     }
     /// Maps a fresh zeroed user page at `va`, returning its kernel-visible
     /// address. Pages are no-execute unless `exec`; a page shared by two
@@ -560,7 +560,7 @@ impl Space {
             if v.start < lo { out.push(Vma { pages: (lo - v.start) / 4096, ..v }); }
             match prot {
                 Some((w, x)) => out.push(Vma { start: lo, pages: (hi - lo) / 4096, write: w, exec: x, ..v }),
-                None => if let Kind::Shm(id) = v.kind { crate::shm::detach(id); },
+                None => if let Kind::Shm(id) = v.kind { if self.defer { self.later_shm.push(id); } else { crate::shm::detach(id); } },
             }
             if v.end() > hi { out.push(Vma { start: hi, pages: (v.end() - hi) / 4096, ..v }); }
         }
@@ -574,6 +574,8 @@ impl Space {
     /// Frees what `defer` held back. Call after a TLB shootdown.
     pub fn flush_later(&mut self) {
         for f in self.later.drain(..) { free_frame(f); }
+        // Shared-object references dropped by `munmap`: the object may free its frames now that no CPU maps them.
+        for id in self.later_shm.drain(..) { crate::shm::detach(id); }
         for f in self.later_huge.drain(..) { unsafe { alloc::alloc::dealloc(f as *mut u8, Layout::from_size_align(HUGE_BYTES as usize, HUGE_BYTES as usize).unwrap()) } }
     }
     pub fn munmap(&mut self, addr: u64, len: u64) -> Result<(), Errno> {

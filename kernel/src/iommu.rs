@@ -15,7 +15,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
-use spin::Mutex;
+use crate::klock::Mutex;
 
 const VER: u64 = 0x00;
 const CAP: u64 = 0x08;

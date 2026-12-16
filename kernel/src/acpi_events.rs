@@ -11,7 +11,7 @@ use crate::drivers::acpi::Acpi;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use spin::Mutex;
+use crate::klock::Mutex;
 use x86_64::instructions::port::Port;
 
 const PWRBTN: u16 = 1 << 8;
