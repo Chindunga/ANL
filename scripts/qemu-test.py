@@ -3936,7 +3936,7 @@ for m in re.finditer(r"damage: \d+ pixels changed outside[^\n]*", log()):
     failures.append(f"damage: {m.group(0)}")
 # Composition limited to the damage (graphics stage 2): it must happen, and (sampled in test images) give
 # the same pixels as composing the whole screen.
-if not re.search(r"compose: clipped to \d+x\d+ of \d+x\d+", log()):
+if not re.search(r"compose: clipped to \d+ rectangle\(s\), \d+ of \d+ pixels", log()):
     failures.append("compose: no composition was limited to the damage")
 for m in re.finditer(r"compose: \d+ pixels differ from a full composition[^\n]*", log()):
     failures.append(f"compose: {m.group(0)}")

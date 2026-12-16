@@ -359,7 +359,7 @@ impl Screen {
             Screen::Local(d) => {
                 d.render();
                 let rects = d.take_damage().iter().map(|r| (r.x0 as usize, r.y0 as usize, r.x1 as usize, r.y1 as usize)).collect();
-                (&d.back, rects)
+                (d.back(), rects)
             }
             Screen::Remote(r, _) => {
                 if rects.is_empty() { rects.push((0, 0, r.back.w, r.back.h)); }
@@ -381,7 +381,7 @@ impl Screen {
             },
         }
     }
-    pub fn back(&self) -> &Canvas { match self { Screen::Local(d) => &d.back, Screen::Remote(r, _) => &r.back } }
+    pub fn back(&self) -> &Canvas { match self { Screen::Local(d) => d.back(), Screen::Remote(r, _) => &r.back } }
     pub fn media_tick(&mut self, t: MediaTick, p: &mut dyn Provider) -> MediaDraw {
         if let Screen::Local(d) = self { return d.media_tick(t); }
         let frame = match (t.frame, &mut *self) {

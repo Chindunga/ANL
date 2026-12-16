@@ -4,10 +4,13 @@ How a change on the desktop reaches the screen, and the plan for the graphics st
 
 ## Today
 
-1. `desktopd` (ring 3) owns the desktop: the window manager, the built-in apps and all drawing
-   (`gfx/src/desktop.rs`). Each window draws its body into its own canvas; `under` holds the wallpaper, the
-   windows in stacking order, the shelf and the bar; `back` is `under` plus the Find panel, prompts, notes
-   and the pointer.
+1. `desktopd` (ring 3) owns the desktop. Inside it, two parts:
+   - The **window manager and apps** (`gfx/src/desktop.rs`) handle focus, placement, stacking, decorations and
+     the built-in apps. Each window draws its body into its own canvas.
+   - The **compositor** (`gfx/src/compositor.rs`) holds the surfaces (`under`: wallpaper, windows in
+     stacking order, shelf and bar; `back`: `under` plus the Find panel, prompts, toasts and the pointer),
+     the damage, and composition. The window manager hands it a scene for each composition: the wallpaper,
+     then each window's body, mask and shadow, bottom to top, then a closure that draws the chrome on top.
 2. The kernel sends input and timer steps as commands (`gfx/src/remote.rs`, `abi/deskipc.rs`) and asks for a
    frame (`Render`) when one reports a redraw.
 3. The kernel copies the changed parts of `back` from `desktopd`'s memory into its own copy and presents them
@@ -53,7 +56,7 @@ up the device and redraws everything.
 
 **How damage is checked:**
 
-- Test images set `verify_damage` in `desktopd`. Before each render with partial damage, the desktop keeps
+- Test images turn on the compositor's checks (`Desktop::set_verify`) in `desktopd`. Before each render with partial damage, the desktop keeps
   the previous picture. Afterwards it counts pixels that changed outside the reported rectangles. Any such
   pixel is logged (`damage: N pixels changed outside ...`) and the frame falls back to the whole screen.
   The QEMU main test fails on that line. It also fails if no frame presented less than the whole screen.
@@ -81,9 +84,23 @@ up the device and redraws everything.
    and compared row by row with its previous pixels, and only the bounds of what differs are damaged. A
    redraw that changes nothing composes and presents nothing. The test images' damage check (every changed
    pixel must lie in a reported region) covers it, and the main QEMU run requires one such change.
-3. **Compositor and window manager split inside `desktopd`.** The compositor handles composition,
-   clipping, damage and layer order. The window manager handles focus, placement, stacking policy and
-   decorations. Composition then redraws only the damaged rectangles instead of the whole layer.
+3. **Compositor and window manager split inside `desktopd`**: done 2026-12-16. The compositor
+   (`compositor.rs`) owns composition, clipping, damage and layer order. Its damage API says what a change
+   needs:
+   - `recompose(r)` / `recompose_all()`: the desktop layer changed there, or everywhere.
+   - `recompose_later()`: a window body changed. Where is found by comparing the body's pixels before the frame.
+   - `present(r)`: only an overlay changed there.
+   - `also(r)`: extra area for the same frame, such as the pointer.
+
+   The window manager (`desktop.rs`) keeps focus, placement, stacking policy, decorations and the apps. It no
+   longer touches the surfaces' pixels, except in the Player fast path, which copies a picture into them.
+   Composition now redraws each damaged rectangle separately instead of their bounding box. Overlapping
+   rectangles merge, and one that reaches the shelf's glass grows to the whole band. A frame with the clock
+   and a change in Terminal composes two small areas, not most of the screen (preview: 2 rectangles, 4% of
+   the screen). Host tests: separate clips give the same pixels as a full pass, and the clip rules hold.
+   Test images still compare every 4th clipped composition with a full one. `aurora-preview damage`
+   (part of `scripts/release-gate.sh`) fails on a damage miss, a composition difference or a bad frame. It
+   found the Find panel's typing damage 12 px short of its shadow (blur 40 reaches 60 px), now fixed.
 4. **Presentation boundary**: no needless full-buffer copies between `desktopd`, the kernel and the
    driver; precise damage at each step; device-specific work stays in the display driver.
 5. **Application surfaces**: shared buffers with commit and release semantics and validation (in the

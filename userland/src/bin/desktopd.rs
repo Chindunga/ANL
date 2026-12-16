@@ -126,7 +126,7 @@ extern "C" fn run() -> ! {
             Some(c @ Cmd::Init { .. }) => {
                 desk = remote::make(&c, Fonts::new(FONT_REGULAR, FONT_SEMIBOLD, FONT_MONO), &mut p);
                 // Test images check every partial redraw against the previous picture (see `Desktop::render`).
-                if let Some(d) = desk.as_mut() { d.verify_damage = cfg!(feature = "test-units"); }
+                if let Some(d) = desk.as_mut() { d.set_verify(cfg!(feature = "test-units")); }
                 desk.as_mut().map(|d| remote::apply(d, Cmd::IdleReset, &mut p, &pic))
             }
             Some(Cmd::PicRoom(px)) => {
@@ -140,9 +140,9 @@ extern "C" fn run() -> ! {
         };
         // The picture to copy from moves when the desktop is made or the screen size changes.
         if let Some(d) = desk.as_ref() {
-            put!(back_addr, d.back.px.as_ptr() as u64);
-            put!(back_w, d.back.w as u32);
-            put!(back_h, d.back.h as u32);
+            put!(back_addr, d.back().px.as_ptr() as u64);
+            put!(back_w, d.back().w as u32);
+            put!(back_h, d.back().h as u32);
         }
         let took = uptime_ms() - t0;
         // Slow commands are noted in the kernel log (the kind is the command's first byte).

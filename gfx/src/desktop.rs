@@ -1,16 +1,15 @@
-//! The Aurora desktop and window manager.
+//! The Aurora desktop and window manager: focus, placement, stacking, decorations and the built-in apps.
 //!
-//! Compositing model:
-//! * every window renders its body once into a private surface (re-rendered
-//!   only when its content changes) plus a cached shadow alpha map;
-//! * `under` = wallpaper + windows (z-order) + shelf + bar;
-//! * `back`  = `under` + Find panel (blurred backdrop cached) + pointer.
-//! Moving the pointer only restores and redraws the pixels under the sprite,
-//! so the kernel can present a tiny dirty rectangle.
+//! Composition is the compositor's (`compositor.rs`): this module renders each window's body into a private
+//! surface (again only when its content changes), keeps its shadow map, and hands the compositor a scene
+//! (wallpaper, windows bottom to top, then the shelf and bar it draws itself). Overlays (Find panel, prompts,
+//! toasts) and the pointer are drawn onto the compositor's frame. Moving the pointer only restores and redraws
+//! the pixels under the sprite, so the kernel can present a tiny dirty rectangle.
 use crate::sysui::{self, SoftState};
 use crate::apps::{self, FilesState, NotesState, PlayerState, SettingsState, TermState, PROMPT};
 use crate::canvas::{sd_rrect, Canvas, Color};
-use crate::damage::{Damage, Region};
+use crate::compositor::{Compositor, Scene, WinLayer};
+use crate::damage::Region;
 use crate::chrome::{self, BarInfo, FindView, ShelfItem, Sprite};
 use crate::lock::{self, LockState, Toast};
 use crate::provider::SignInMode;
@@ -178,8 +177,8 @@ pub struct Desktop {
     pub fonts: Fonts,
     wall: Canvas,
     wall_kind: usize,
-    under: Canvas,
-    pub back: Canvas,
+    /// Surfaces, damage and composition.
+    pub comp: Compositor,
     pub wins: Vec<Win>,
     pub accent: Color,
     pub clock: String,
@@ -215,18 +214,6 @@ pub struct Desktop {
     button: bool,
     shelf_focus: Option<usize>,
     keyboard_window: bool,
-    under_dirty: bool,
-    /// What changed since the kernel last presented (see `damage`), and a count of changes recorded.
-    damage: Damage,
-    marks: u32,
-    /// Test builds: check after each render with partial damage that nothing changed outside it.
-    pub verify_damage: bool,
-    pub damage_misses: u64,
-    /// Compositions limited to the damage, and (test images) checks of one against a full composition.
-    pub clipped_composes: u64,
-    compose_checks: u64,
-    /// Content changes damaged by the changed part of a window body only.
-    body_diffs: u64,
     backdrop: Option<(Vec<u32>, usize, usize, usize)>,
     /// Human-readable events for the kernel's serial log.
     pub trace: Vec<String>,
@@ -251,7 +238,7 @@ impl Desktop {
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            w, h, fonts, under: Canvas::new(w, h, 0), back: Canvas::new(w, h, 0), wall, wins: Vec::new(), wall_kind: 0, accent, clock,
+            w, h, fonts, comp: Compositor::new(w, h), wall, wins: Vec::new(), wall_kind: 0, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
             files: FilesState { path: home.clone(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new() },
             notes: NotesState { path: String::new(), text: String::new(), note: String::new(), scroll: 0 },
@@ -260,7 +247,7 @@ impl Desktop {
             find_open: false, query: String::new(), sel: 0, hits: Vec::new(),
             user: p.user_name(), admin: p.is_admin(), home,
             cursor: (w as i32 / 2, h as i32 / 2), zoom: 1, sprite, saved, saved_at: None, drag: None, resize: None, button: false,
-            under_dirty: true, damage: Damage::new(w as u32, h as u32), marks: 0, verify_damage: false, damage_misses: 0, clipped_composes: 0, compose_checks: 0, body_diffs: 0, backdrop: None, trace: Vec::new(), shelf_focus: None, keyboard_window: false,
+            backdrop: None, trace: Vec::new(), shelf_focus: None, keyboard_window: false,
             locked: None, lock_bg: None, toast: None, dark: false, now: 0, last_input: 0, idle_ms: IDLE_LOCK_MS,
         };
         d.term.push(format!("{}Aura Shell ready. Type `calls` to list every command.", crate::provider::style::DIM));
@@ -332,8 +319,7 @@ impl Desktop {
             Some(i) if !self.wins[i].min => {
                 self.wins[i].dirty = true;
                 self.wins[i].diff = true;
-                self.under_dirty = true;
-                self.marks = self.marks.wrapping_add(1);
+                self.comp.recompose_later();
             }
             _ => self.mark(app),
         }
@@ -352,55 +338,37 @@ impl Desktop {
             let (bw, bh) = (r.w as usize, r.h as usize);
             let old = self.wins[i].body.as_ref().filter(|b| (b.w, b.h) == (bw, bh)).map(|b| b.px.clone());
             self.render_body(i);
-            let (x, y) = (r.x as i32, r.y as i32);
-            let Some(old) = old else {
-                self.damage.add(Region::from_i32(x, y, x + bw as i32 + 1, y + bh as i32 + 1));
-                continue;
-            };
-            let new = &self.wins[i].body.as_ref().unwrap().px;
-            let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
-            for row in 0..bh {
-                let (a, b) = (&old[row * bw..(row + 1) * bw], &new[row * bw..(row + 1) * bw]);
-                if a == b { continue; }
-                let first = a.iter().zip(b).position(|(p, q)| p != q).unwrap_or(0);
-                let last = bw - a.iter().rev().zip(b.iter().rev()).position(|(p, q)| p != q).unwrap_or(0);
-                x0 = x0.min(first); x1 = x1.max(last); y0 = y0.min(row); y1 = y1.max(row + 1);
-            }
-            if x1 > x0 {
-                self.body_diffs += 1;
-                self.damage.add(Region::from_i32(x + x0 as i32, y + y0 as i32, x + x1 as i32, y + y1 as i32));
-                if self.body_diffs == 1 {
-                    self.trace.push(format!("compose: {} body changed in {}x{} of {}x{}", self.wins[i].app.name(), x1 - x0, y1 - y0, bw, bh));
+            let body = self.wins[i].body.as_ref().unwrap();
+            let had = old.is_some();
+            if let Some((cw, ch)) = self.comp.body_changed(old.as_deref(), body, r.x as i32, r.y as i32) {
+                if had && self.comp.body_diffs == 1 {
+                    self.trace.push(format!("compose: {} body changed in {}x{} of {}x{}", self.wins[i].app.name(), cw, ch, bw, bh));
                 }
             }
         }
         // Nothing changed anywhere and nothing else asked for composition: the frame stays as it is.
-        if any && self.damage.is_empty() { self.under_dirty = false; }
+        if any { self.comp.drop_compose_if_undamaged(); }
     }
 
     /// Something changed whose extent is not tracked: recompose, and present the whole screen.
-    fn dirty_all(&mut self) {
-        self.under_dirty = true;
-        self.damage.add_full();
-        self.marks = self.marks.wrapping_add(1);
-    }
+    fn dirty_all(&mut self) { self.comp.recompose_all(); }
 
     /// A change confined to `r`: recompose, and present only `r`.
-    fn dirty_region(&mut self, r: Region) {
-        self.under_dirty = true;
-        self.damage.add(r);
-        self.marks = self.marks.wrapping_add(1);
-    }
+    fn dirty_region(&mut self, r: Region) { self.comp.recompose(r); }
 
     /// After an entry point: a full redraw that recorded no damage of its own changed something untracked
     /// (an overlay, the lock screen, the Find panel), so the whole screen is damaged.
     fn settle(&mut self, marks: u32, r: Redraw) -> Redraw {
-        if r == Redraw::Full && self.marks == marks { self.damage.add_full(); }
+        self.comp.settle(marks, r == Redraw::Full);
         r
     }
 
     /// What changed since the last call: rectangles to present, or the whole screen.
-    pub fn take_damage(&mut self) -> Vec<Region> { self.damage.take() }
+    pub fn take_damage(&mut self) -> Vec<Region> { self.comp.take_damage() }
+    /// The frame to present.
+    pub fn back(&self) -> &Canvas { &self.comp.back }
+    /// Test images: check composition and damage (see `compositor.rs`).
+    pub fn set_verify(&mut self, on: bool) { self.comp.verify = on; }
 
     fn raise(&mut self, i: usize) {
         let w = self.wins.remove(i);
@@ -531,7 +499,7 @@ impl Desktop {
         if !(pic || ctl) { return MediaDraw::None; }
         if self.wins[i].min { self.wins[i].dirty = true; return MediaDraw::None; }
         let top = i + 1 == self.wins.len();
-        if !top || self.find_open || self.locked.is_some() || self.under_dirty || self.drag.is_some() || self.resize.is_some() {
+        if !top || self.find_open || self.locked.is_some() || self.comp.needs_compose() || self.drag.is_some() || self.resize.is_some() {
             self.mark(App::Player);
             return MediaDraw::Full;
         }
@@ -569,19 +537,19 @@ impl Desktop {
             let src = ((y - wy) * bw + (x0 - wx)) as usize;
             let dst = y as usize * self.w + x0 as usize;
             let n = (x1 - x0) as usize;
-            self.under.px[dst..dst + n].copy_from_slice(&body.px[src..src + n]);
+            self.comp.under.px[dst..dst + n].copy_from_slice(&body.px[src..src + n]);
         }
         self.restore_cursor();
         let (mut x0, mut y0, mut x1, mut y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
-        self.back.copy_rect_from(&self.under, x0, y0, x1, y1);
+        self.comp.back.copy_rect_from(&self.comp.under, x0, y0, x1, y1);
         // A toast over the picture is drawn again on top (from a clean background).
         if let Some(t) = &self.toast {
             let (tx, ty, tw, th) = lock::toast_rect(self.w as f32);
             let (ax0, ay0) = ((tx - 24.0).max(0.0) as usize, (ty - 24.0).max(0.0) as usize);
             let (ax1, ay1) = (((tx + tw + 24.0) as usize).min(self.w), ((ty + th + 24.0) as usize).min(self.h));
             if ax0 < x1 && x0 < ax1 && ay0 < y1 && y0 < ay1 {
-                self.back.copy_rect_from(&self.under, ax0, ay0, ax1, ay1);
-                lock::toast(&mut self.back, &mut self.fonts, t, self.accent);
+                self.comp.back.copy_rect_from(&self.comp.under, ax0, ay0, ax1, ay1);
+                lock::toast(&mut self.comp.back, &mut self.fonts, t, self.accent);
                 x0 = x0.min(ax0); y0 = y0.min(ay0); x1 = x1.max(ax1); y1 = y1.max(ay1);
             }
         }
@@ -751,8 +719,7 @@ impl Desktop {
     /// A toast appeared or went away: only its area is presented again (it is drawn over `under`, which stays).
     fn toast_damage(&mut self) {
         let r = self.toast_extent();
-        self.damage.add(r);
-        self.marks = self.marks.wrapping_add(1);
+        self.comp.present(r);
     }
 
     /// Shows a toast for a few seconds.
@@ -796,7 +763,7 @@ impl Desktop {
     pub fn last_input(&self) -> u64 { self.last_input }
 
     pub fn tick(&mut self, now_ms: u64, p: &mut dyn Provider) -> Redraw {
-        let m = self.marks;
+        let m = self.comp.marks();
         let r = self.tick_inner(now_ms, p);
         self.settle(m, r)
     }
@@ -1010,7 +977,7 @@ impl Desktop {
     // ------------------------------------------------------------ events
 
     pub fn handle(&mut self, ev: Event, p: &mut dyn Provider) -> Redraw {
-        let m = self.marks;
+        let m = self.comp.marks();
         let r = self.handle_inner(ev, p);
         self.settle(m, r)
     }
@@ -1285,10 +1252,10 @@ impl Desktop {
                 Key::Down => { if self.sel + 1 < self.hits.len() { self.sel += 1; } }
                 _ => return Redraw::None,
             }
-            // Typing and moving the selection change only the panel (at its tallest, with its shadow).
+            // Typing and moving the selection change only the panel (at its tallest, with its shadow: blur 40
+            // reaches 60 px, offset 18 down).
             let (px, py, pw, ph) = chrome::find_rect(self.w as f32, chrome::FIND_ROWS);
-            self.damage.add(Region::from_i32(px as i32 - 48, py as i32 - 48, (px + pw) as i32 + 48, (py + ph) as i32 + 72));
-            self.marks = self.marks.wrapping_add(1);
+            self.comp.present(Region::from_i32(px as i32 - 64, py as i32 - 48, (px + pw) as i32 + 64, (py + ph) as i32 + 80));
             return Redraw::Full;
         }
         if matches!(k, Key::CloseWindow | Key::MaximizeWindow) {
@@ -1807,7 +1774,7 @@ impl Desktop {
         let z = z.clamp(1, ZOOM_MAX);
         if z == self.zoom { return Redraw::None; }
         self.zoom = z;
-        self.damage.add_full();
+        self.comp.present_full();
         self.trace.push(if z == 1 { String::from("magnifier: off") } else { format!("magnifier: {}x", z) });
         Redraw::Full
     }
@@ -1861,48 +1828,9 @@ impl Desktop {
         win.dirty = false;
     }
 
-    /// Where `under` must be composed again: the bounds of the damage, or everything (None). The shelf is frosted
-    /// glass that blurs what lies beneath its whole rectangle, so a clip touching it grows to cover it (and the
-    /// label and shadow around it); everything else is drawn pixel by pixel and clips exactly.
-    fn compose_clip(&self) -> Option<(usize, usize, usize, usize)> {
-        if self.damage.is_full() || self.damage.is_empty() { return None; }
-        let b = self.damage.bounds()?;
-        let (mut x0, mut y0, mut x1, mut y1) = (b.x0 as usize, b.y0 as usize, (b.x1 as usize).min(self.w), (b.y1 as usize).min(self.h));
-        let (_, sy, _, _) = chrome::shelf_layout(self.w as f32, self.h as f32);
-        let zone = (sy as usize).saturating_sub(48);
-        if y1 > zone { x0 = 0; x1 = self.w; y0 = y0.min(zone); y1 = self.h; }
-        if x0 >= x1 || y0 >= y1 { return None; }
-        // Not worth it when most of the screen is involved anyway.
-        if (x1 - x0) * (y1 - y0) * 4 >= self.w * self.h * 3 { return None; }
-        Some((x0, y0, x1, y1))
-    }
-
+    /// Renders what changed, then has the compositor build the desktop layer: wallpaper, windows bottom to top,
+    /// then the chrome drawn here (focus outline, shelf, bar).
     fn compose_under(&mut self) {
-        let clip = self.compose_clip();
-        self.compose_layers(clip);
-        if let Some((x0, y0, x1, y1)) = clip {
-            self.clipped_composes += 1;
-            if self.clipped_composes == 1 {
-                self.trace.push(format!("compose: clipped to {}x{} of {}x{}", x1 - x0, y1 - y0, self.w, self.h));
-            }
-            // Test images: now and then, the clipped result must equal a full composition.
-            if self.verify_damage && self.clipped_composes % 4 == 1 {
-                let clipped = self.under.px.clone();
-                self.compose_layers(None);
-                self.compose_checks += 1;
-                let diff = clipped.iter().zip(self.under.px.iter()).position(|(a, b)| a != b);
-                if let Some(i) = diff {
-                    let n = clipped.iter().zip(self.under.px.iter()).filter(|(a, b)| a != b).count();
-                    self.trace.push(format!("compose: {} pixels differ from a full composition, first at {},{} (clip {},{} {}x{})",
-                        n, i % self.w, i / self.w, x0, y0, x1 - x0, y1 - y0));
-                }
-            }
-        }
-    }
-
-    fn compose_layers(&mut self, clip: Option<(usize, usize, usize, usize)>) {
-        self.under.set_clip(clip);
-        self.under.blit_from(&self.wall);
         let top = self.wins.iter().rposition(|w| !w.min);
         let tm = self.idx(App::TaskManager).filter(|&i| !self.wins[i].min);
         let previews = tm.is_some_and(|i| self.wins[i].dirty) && self.tasks.view == TaskView::Windows;
@@ -1924,44 +1852,49 @@ impl Desktop {
                 win.shadow = shadow_map(bw, bh, focused);
                 win.shadow_key = (bw, bh, focused);
             }
-            let (x, y) = (win.r.x as i32, win.r.y as i32);
-            let r = WIN_R as usize;
-            self.under.shade(&win.shadow, bw + 2 * SH_M, x - SH_M as i32, y - SH_M as i32,
-                             (SH_M + r, SH_M + r, SH_M + bw - r, SH_M + bh - r));
-            self.under.blit_masked(win.body.as_ref().unwrap(), &win.mask, x, y);
-            if focused && self.keyboard_window && self.shelf_focus.is_none() && !self.find_open {
-                Self::focus_outline(&mut self.under, win.r, WIN_R);
-            }
         }
         let (wf, hf) = (self.w as f32, self.h as f32);
-        let running = |it: ShelfItem| -> bool {
-            let has = |a: App| self.wins.iter().any(|w| w.app == a);
-            match it {
-                ShelfItem::Files => has(App::Files),
-                ShelfItem::Terminal => has(App::Terminal),
-                ShelfItem::Find => self.find_open,
-                ShelfItem::Settings => has(App::Settings),
-                ShelfItem::Notes => has(App::Notes),
-                ShelfItem::Public => has(App::Files) && self.files.path.starts_with("/public"),
+        let (_, sy, _, items) = chrome::shelf_layout(wf, hf);
+        let r = WIN_R as usize;
+        let windows = self.wins.iter().filter(|w| !w.min).map(|win| {
+            let (bw, bh) = (win.r.w as usize, win.r.h as usize);
+            WinLayer {
+                body: win.body.as_ref().unwrap(), mask: &win.mask, shadow: &win.shadow, shadow_w: bw + 2 * SH_M,
+                margin: SH_M, hole: (SH_M + r, SH_M + r, SH_M + bw - r, SH_M + bh - r), x: win.r.x as i32, y: win.r.y as i32,
             }
+        }).collect();
+        let scene = Scene { wallpaper: &self.wall, windows, glass_from_y: (sy as usize).saturating_sub(48) };
+        // What the chrome shows, worked out before composing (the closure may run twice when checking).
+        let outline = top.filter(|_| self.keyboard_window && self.shelf_focus.is_none() && !self.find_open).map(|i| self.wins[i].r);
+        let has = |a: App| self.wins.iter().any(|w| w.app == a);
+        let on = [has(App::Files), has(App::Terminal), self.find_open, has(App::Settings), has(App::Notes),
+                  has(App::Files) && self.files.path.starts_with("/public")];
+        let running = move |it: ShelfItem| -> bool {
+            on[match it {
+                ShelfItem::Files => 0, ShelfItem::Terminal => 1, ShelfItem::Find => 2,
+                ShelfItem::Settings => 3, ShelfItem::Notes => 4, ShelfItem::Public => 5,
+            }]
         };
-        chrome::shelf(&mut self.under, &running, self.accent, wf, hf);
-        if let Some(i) = self.shelf_focus {
-            let (_, sy, _, items) = chrome::shelf_layout(wf, hf);
-            let (item, x) = items[i];
-            let side = SHELF_ICON + 8.0;
-            Self::focus_outline(&mut self.under, Rect::new(x - side / 2.0, sy + 29.0 - side / 2.0, side, side), 10.0);
-            let label = item.label();
-            let face = crate::text::Face::Semibold;
-            let width = self.fonts.measure(face, 15.0, label, 0.0) + 20.0;
-            self.under.fill_rrect(x - width / 2.0, sy - 31.0, width, 26.0, 6.0, BLACK, 1.0);
-            self.fonts.draw_centered(&mut self.under, face, 15.0, x, sy - 13.0, label, WHITE, 1.0);
-        }
-        let app = self.focused().map(|a| a.name()).unwrap_or("Aurora");
-        let info = BarInfo { app, clock: &self.clock, find_open: self.find_open, accent: self.accent, user: &self.user, admin: self.admin };
-        chrome::bar(&mut self.under, &mut self.fonts, &info, wf);
-        self.under.set_clip(None);
-        self.under_dirty = false;
+        let shelf_focus = self.shelf_focus.map(|i| items[i]);
+        let app = top.map(|i| self.wins[i].app.name()).unwrap_or("Aurora");
+        let (accent, find_open, admin) = (self.accent, self.find_open, self.admin);
+        let (clock, user, fonts) = (&self.clock, &self.user, &mut self.fonts);
+        self.comp.compose(&scene, &mut |cv: &mut Canvas| {
+            if let Some(r) = outline { Self::focus_outline(cv, r, WIN_R); }
+            chrome::shelf(cv, &running, accent, wf, hf);
+            if let Some((item, x)) = shelf_focus {
+                let side = SHELF_ICON + 8.0;
+                Self::focus_outline(cv, Rect::new(x - side / 2.0, sy + 29.0 - side / 2.0, side, side), 10.0);
+                let label = item.label();
+                let face = crate::text::Face::Semibold;
+                let width = fonts.measure(face, 15.0, label, 0.0) + 20.0;
+                cv.fill_rrect(x - width / 2.0, sy - 31.0, width, 26.0, 6.0, BLACK, 1.0);
+                fonts.draw_centered(cv, face, 15.0, x, sy - 13.0, label, WHITE, 1.0);
+            }
+            let info = BarInfo { app, clock, find_open, accent, user, admin };
+            chrome::bar(cv, fonts, &info, wf);
+        });
+        self.trace.append(&mut self.comp.trace);
         self.backdrop = None;
     }
 
@@ -1973,78 +1906,60 @@ impl Desktop {
     /// Full frame into `back` (pointer included). The damage to present is in [`Desktop::take_damage`].
     pub fn render(&mut self) -> &Canvas {
         // The sign-in screen is drawn whole.
-        if self.locked.is_some() { self.damage.add_full(); } else { self.settle_bodies(); }
-        let partial = !self.damage.is_full() && !self.damage.is_empty();
+        if self.locked.is_some() { self.comp.present_full(); } else { self.settle_bodies(); }
+        let partial = self.comp.partial();
         let (sw, sh) = (self.sprite.w as i32, self.sprite.h as i32);
         if partial && self.toast.is_some() {
             // The toast's glass blurs what lies under it: a change under or next to it changes the toast too.
             let t = self.toast_extent();
             let near = Region::from_i32(t.x0 as i32 - 16, t.y0 as i32 - 16, t.x1 as i32 + 16, t.y1 as i32 + 16);
-            if self.damage.rects().iter().any(|r| r.x0 < near.x1 && near.x0 < r.x1 && r.y0 < near.y1 && near.y0 < r.y1) { self.damage.add(t); }
+            if self.comp.damage().rects().iter().any(|r| r.x0 < near.x1 && near.x0 < r.x1 && r.y0 < near.y1 && near.y0 < r.y1) { self.comp.also(t); }
         }
         if partial {
             // The pointer is drawn again: where it was and where it is now.
-            if let Some((ox, oy)) = self.saved_at { self.damage.add(Region::from_i32(ox, oy, ox + sw, oy + sh)); }
+            if let Some((ox, oy)) = self.saved_at { self.comp.also(Region::from_i32(ox, oy, ox + sw, oy + sh)); }
         }
-        let before = (partial && self.verify_damage).then(|| self.back.px.clone());
+        let before = self.comp.snapshot();
         self.render_frame();
         if partial {
             let (ox, oy) = self.sprite_origin();
-            self.damage.add(Region::from_i32(ox, oy, ox + sw, oy + sh));
+            self.comp.also(Region::from_i32(ox, oy, ox + sw, oy + sh));
         }
         if let Some(before) = before {
-            // Every pixel that changed must lie in a reported region (the screen showed `before` until now).
-            let w = self.w;
-            let rects = self.damage.rects().to_vec();
-            let full = self.damage.is_full();
-            let mut missed = 0u64;
-            let mut first = None;
-            for (i, (a, b)) in before.iter().zip(self.back.px.iter()).enumerate() {
-                if a == b || full { continue; }
-                let (x, y) = ((i % w) as u32, (i / w) as u32);
-                if !rects.iter().any(|r| x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1) {
-                    missed += 1;
-                    if first.is_none() { first = Some((x, y)); }
-                }
-            }
-            if missed > 0 {
-                self.damage_misses += 1;
-                let (x, y) = first.unwrap_or_default();
-                self.trace.push(format!("damage: {} pixels changed outside the {} reported region(s), first at {},{}", missed, rects.len(), x, y));
-                self.damage.add_full();
-            }
+            self.comp.check_frame(before);
+            self.trace.append(&mut self.comp.trace);
         }
-        &self.back
+        &self.comp.back
     }
 
     fn render_frame(&mut self) {
         if let Some(l) = self.locked.as_mut() {
             if l.pending { l.shown = true; }
             if self.lock_bg.is_none() { self.lock_bg = Some(lock::backdrop(&self.wall)); }
-            lock::render(&mut self.back, &mut self.fonts, self.lock_bg.as_ref().unwrap(), self.locked.as_ref().unwrap(), &self.clock, self.accent);
-            if let Some(t) = &self.toast { lock::toast(&mut self.back, &mut self.fonts, t, self.accent); }
+            lock::render(&mut self.comp.back, &mut self.fonts, self.lock_bg.as_ref().unwrap(), self.locked.as_ref().unwrap(), &self.clock, self.accent);
+            if let Some(t) = &self.toast { lock::toast(&mut self.comp.back, &mut self.fonts, t, self.accent); }
             self.saved_at = None;
             self.draw_cursor();
             return;
         }
-        if self.under_dirty { self.compose_under(); }
-        self.back.blit_from(&self.under);
+        if self.comp.needs_compose() { self.compose_under(); }
+        self.comp.back.blit_from(&self.comp.under);
         if self.find_open {
             let wf = self.w as f32;
             if self.backdrop.is_none() {
                 let (px, py, pw, ph) = chrome::find_rect(wf, chrome::FIND_ROWS);
                 let (x0, y0) = (px as usize, py as usize);
                 let (x1, y1) = ((px + pw) as usize + 1, (py + ph) as usize + 1);
-                let b = self.under.blur_region(x0, y0, x1, y1, 16);
+                let b = self.comp.under.blur_region(x0, y0, x1, y1, 16);
                 self.backdrop = Some((b, x0, y0, x1.min(self.w) - x0));
             }
             let v = FindView { query: &self.query, sel: self.sel, hits: &self.hits, user: &self.user, admin: self.admin, accent: self.accent };
-            chrome::find_panel(&mut self.back, &mut self.fonts, &v, self.backdrop.as_ref().unwrap(), wf);
+            chrome::find_panel(&mut self.comp.back, &mut self.fonts, &v, self.backdrop.as_ref().unwrap(), wf);
         }
         let pal = self.pal();
-        if let Some((req, focus)) = &self.prompt { sysui::permission_prompt(&mut self.back, &mut self.fonts, req, *focus, self.accent, &pal); }
-        if let Some(e) = &self.elevate { if self.locked.is_none() { sysui::elevation_prompt(&mut self.back, &mut self.fonts, e, self.accent, &pal); } }
-        if let Some(t) = &self.toast { lock::toast(&mut self.back, &mut self.fonts, t, self.accent); }
+        if let Some((req, focus)) = &self.prompt { sysui::permission_prompt(&mut self.comp.back, &mut self.fonts, req, *focus, self.accent, &pal); }
+        if let Some(e) = &self.elevate { if self.locked.is_none() { sysui::elevation_prompt(&mut self.comp.back, &mut self.fonts, e, self.accent, &pal); } }
+        if let Some(t) = &self.toast { lock::toast(&mut self.comp.back, &mut self.fonts, t, self.accent); }
         self.saved_at = None;
         self.draw_cursor();
     }
@@ -2058,12 +1973,12 @@ impl Desktop {
             for x in 0..sw {
                 let (tx, ty) = (ox + x as i32, oy + y as i32);
                 if tx >= 0 && ty >= 0 && (tx as usize) < self.w && (ty as usize) < self.h {
-                    self.saved[y * sw + x] = self.back.px[ty as usize * self.w + tx as usize];
+                    self.saved[y * sw + x] = self.comp.back.px[ty as usize * self.w + tx as usize];
                 }
             }
         }
         self.saved_at = Some((ox, oy));
-        self.back.draw_sprite(&self.sprite.px, &self.sprite.alpha, sw, ox, oy);
+        self.comp.back.draw_sprite(&self.sprite.px, &self.sprite.alpha, sw, ox, oy);
     }
 
     fn restore_cursor(&mut self) {
@@ -2073,7 +1988,7 @@ impl Desktop {
             for x in 0..sw {
                 let (tx, ty) = (ox + x as i32, oy + y as i32);
                 if tx >= 0 && ty >= 0 && (tx as usize) < self.w && (ty as usize) < self.h {
-                    self.back.px[ty as usize * self.w + tx as usize] = self.saved[y * sw + x];
+                    self.comp.back.px[ty as usize * self.w + tx as usize] = self.saved[y * sw + x];
                 }
             }
         }

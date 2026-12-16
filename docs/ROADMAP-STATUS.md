@@ -89,7 +89,7 @@ Phase 0 exit criteria:
 |---|---|
 | 1. Damage tracking | QEMU tested |
 | 2. Retained surfaces | Bodies retained; composition clipped to damage; content changes damage only the changed part of a body (QEMU tested). Window moves damage the old and new rectangles. Toasts and typing in Find damage only their area |
-| 3. Compositor/WM split | Not started |
+| 3. Compositor/WM split | Done: `compositor.rs` owns surfaces, damage and composition; the WM hands it a scene. Composition redraws each damaged rectangle separately (host-tested equal to a full pass; QEMU checks every 4th clipped composition) |
 | 4. Presentation boundary | Not started |
 | 5. App surfaces | Not started |
 | 6. Advanced output | Not started |
