@@ -1828,6 +1828,13 @@ def process_smoke():
             raise RuntimeError("CPU share test reported a failure")
         if re.search(r"rttest: [^\n]*BAD", log()):
             raise RuntimeError("scheduling test reported a failure")
+        # Roadmap 6.2: scheduler measurements (scale, fairness, nice, wake-up latency, lifecycle leaks).
+        n = q.mark(); q.run("run schedbench"); require(r"schedbench: done", n, 300)
+        for l in re.findall(r"schedbench: [^\n]*", log()[n:]): print("  " + l)
+        for pat in [r"schedbench: scale 32 programs: 32 reported, 32 reaped", r"schedbench: nice 0 against nice 10",
+                    r"schedbench: wake-up late by \(\d+ spinners\)", r"schedbench: lifecycle 100 programs, 100 exited cleanly",
+                    r"schedbench: done, 0 problems ok"]:
+            require(pat, n)
         time.sleep(0.5); q.shot("process-model")
     finally:
         q.quit()

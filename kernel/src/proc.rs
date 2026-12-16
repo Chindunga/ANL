@@ -271,6 +271,10 @@ pub fn doze() {
 static KDOZE: AtomicBool = AtomicBool::new(false);
 /// CPU 0 handed to programs while the kernel dozed (ticks), for `mem_stat`-style reports.
 pub static CPU0_LENT_TICKS: AtomicU64 = AtomicU64::new(0);
+/// Timer ticks a CPU took while the scheduler lock was busy (another CPU held it): charged with its next tick,
+/// so a program's CPU time, its CPU limit and its fair share do not depend on lock contention. Before, those
+/// ticks were lost: two spinners on a 2-CPU guest were charged under half the time they ran (`schedbench`).
+static MISSED: [AtomicU64; MAXCPU] = [const { AtomicU64::new(0) }; MAXCPU];
 /// Whether a program could use CPU 0 now (called with interrupts off, on CPU 0).
 fn ready_for_cpu0() -> bool {
     let Some(s) = SCHED.try_lock() else { return false };
@@ -500,9 +504,10 @@ extern "sysv64" fn apic_timer_rust(rsp: u64) -> u64 {
 
 fn tick(cpu: usize, rsp: u64) -> u64 {
     if cpu == 0 && TSC_REF.1.load(Ordering::Relaxed) == 0 { TSC_REF.0.store(TICKS.load(Ordering::Relaxed), Ordering::Relaxed); TSC_REF.1.store(rdtsc(), Ordering::Relaxed); }
-    let Some(mut s) = SCHED.try_lock() else { return rsp };
+    let Some(mut s) = SCHED.try_lock() else { MISSED[cpu].fetch_add(1, Ordering::Relaxed); return rsp };
+    let n = 1 + MISSED[cpu].swap(0, Ordering::Relaxed);
     let c = s.cur[cpu];
-    if cpu == 0 && c != 0 && s.tasks[c].as_ref().is_some_and(|t| t.pid != 0) { CPU0_LENT_TICKS.fetch_add(1, Ordering::Relaxed); }
+    if cpu == 0 && c != 0 && s.tasks[c].as_ref().is_some_and(|t| t.pid != 0) { CPU0_LENT_TICKS.fetch_add(n, Ordering::Relaxed); }
     // Fair share between accounts: a user program's weighted run time grows with the number of busy programs of
     // its account and shrinks with the account's weight.
     let share = s.tasks[c].as_ref().filter(|t| !t.service && !t.idle && t.pid != 0).map(|t| {
@@ -512,9 +517,9 @@ fn tick(cpu: usize, rsp: u64) -> u64 {
     });
     let (idle, rt) = match s.tasks[c].as_mut() {
         Some(t) => {
-            t.ticks += 1;
-            let step = vrun_step(t.nice);
-            t.vrun = t.vrun.saturating_add(share.map_or(step, |(n, w)| step * n * sysabi::SHARES_DEFAULT / w));
+            t.ticks += n;
+            let step = vrun_step(t.nice) * n;
+            t.vrun = t.vrun.saturating_add(share.map_or(step, |(busy, w)| step * busy * sysabi::SHARES_DEFAULT / w));
             let rt = class(t) as u64 == sysabi::PRIO_REALTIME;
             if t.cpu_limit != 0 && t.ticks >= t.cpu_limit && t.state != State::Dead && !t.idle && t.pid != 0 {
                 t.state = State::Dead; t.code = sysabi::EXIT_CPU_LIMIT; t.died = TICKS.load(Ordering::Relaxed);

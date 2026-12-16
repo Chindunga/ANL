@@ -59,6 +59,58 @@ Phase 0 exit criteria:
 | Record reproducible failures | Ongoing in [BASELINE.md](BASELINE.md) (player A/V start-up, task-manager graph check) |
 | Reprioritize on evidence | After hardware runs |
 
+## Phase 1 §6.1 — Memory management
+
+Most of this section was covered by the Sprint 2 audit ([KERNEL-INVARIANTS.md](KERNEL-INVARIANTS.md)). Where each item stands:
+
+| Work item | Status |
+|---|---|
+| Physical-page ownership and lifecycle | Audited (Sprint 2); `faults` suite checks no frames are lost after injected failures |
+| Page-table creation, modification, destruction | Audited (Sprint 2): shared-memory unmap ordering fixed |
+| Copy-on-write under concurrent faults and teardown | Not applicable: the kernel has no copy-on-write (`spawn` builds a fresh address space; no `fork`) |
+| TLB shootdown ordering on several CPUs | QEMU tested: race fixed; `spintest` takes pages from programs running on another CPU |
+| Demand paging, swap, reclaim, pressure | QEMU tested: `swaptest`, `swapdisk`, `oomtest`, `threadmem`, `spintest` (memory suite) |
+| Allocation failure at important boundaries | QEMU tested: `kselftest fault` (frames, channels, processes, user page faults) |
+| Huge pages: split, promote, teardown | QEMU tested: `hugetest` |
+| Shared-memory mapping and revocation | QEMU tested: `shmtest`/`shmkid`, `sharetest` |
+| Fragmentation, reclaim and swap telemetry | `mem_stat` counters (reclaimed, swapped, huge, shootdowns, commit); no fragmentation measure yet |
+| Kernel heap hardening, address-space randomization | Done earlier (hardening suite: ASLR, canaries, CFI) |
+
+## Phase 1 §6.2 — Scheduler and process lifecycle
+
+Measured by `schedbench` (process suite, every run prints its numbers). 2-CPU QEMU guest, 2026-12-16:
+
+| Programs spinning 1.5 s | CPU charged in all | Fairness (Jain) | Start and reap |
+|---|---|---|---|
+| 1 | 99% of a CPU | 1.000 | 1.86 s |
+| 2 | 99% | 0.999 | 1.92 s |
+| 4 | 99% | 0.999 | 2.04 s |
+| 8 | 100% | 0.999 | 2.28 s |
+| 16 | 94% | 0.998 | 2.76 s |
+| 32 | 101% | 0.986 | 3.77 s |
+
+Nice 0 against nice 10 on one CPU: 81% to nice 0. Waking from a 10 ms sleep with every CPU busy: median 0 ms late,
+99th percentile 0 ms, worst 10 ms (one timer tick). 100 programs started and reaped: 80 ms each, no user pages or
+kernel heap left behind.
+
+| Work item | Status |
+|---|---|
+| Benchmark at increasing task counts | QEMU tested (`schedbench`, above) |
+| Fairness across priority classes | Nice: `schedbench`, `rttest`; real-time class: `rttest`; priority inheritance: `pitest` |
+| Fairness across users | Mechanism exists (per-account weights, `cpu_shares`; `sharetest`); `schedbench` runs as one user |
+| CPU limits, affinity, migration, starvation | CPU limit: `rttest`/`sharetest`; affinity: `schedbench` pins its nice pair; the starvation guard for real-time tasks: `rttest` |
+| Exit during IPC, I/O, shared memory | Covered by earlier suites (`faults`, `power-cut` ends a driver mid-write, `shmkid`); not a single stress test yet |
+| Process groups, sessions, orphans, zombies | QEMU tested (`sigtest`, `stopkid`; lost children reaped after 30 s) |
+| Per-CPU run queues and load balancing | Not changed: the measurements show even sharing up to 32 programs; one global queue under one lock |
+| Real-time guarantees and limits | Real-time tasks run first but get at most about 95% of a CPU (19 ticks in 20), so normal tasks are never starved (`kernel/src/proc.rs`; `rttest` checks both). No deadline guarantees: 10 ms ticks |
+
+Found and fixed with `schedbench`: a timer tick that found the scheduler lock busy (another CPU held it) was
+not charged to anyone. Two spinners were charged 33 ticks each for 1.5 s of running, under half of the real
+time. CPU limits, fair-share weights and `ps` all read that count. Missed ticks are now charged with the CPU's
+next tick. Also measured: programs got about one CPU of the two. CPU 0 runs the kernel and the desktop, and
+lends itself to programs only while the kernel is idle. During the test the desktop was drawing the
+Terminal's output.
+
 ## Phase 1 §6.3 — Syscall and ABI stability
 
 | Work item | Status |
