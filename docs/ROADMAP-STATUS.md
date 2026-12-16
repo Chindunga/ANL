@@ -12,7 +12,7 @@ Last updated 2026-12-16.
 |---|---|---|
 | Refresh branch, record exact commit | Done | [BASELINE.md](BASELINE.md) |
 | Reconcile divergence with `main` | Done: `main` merged (its one extra commit was identical); `main` can fast-forward | BASELINE.md |
-| Run host tests, keep logs | Done: 305 passed, 0 failed | `evidence/2026-12-16/host-tests-*.txt/log` |
+| Run host tests, keep logs | Done: 305 passed, 0 failed (311 after the Sprint 2–4 additions) | `evidence/2026-12-16/host-tests-*.txt/log` |
 | Run QEMU suite, keep logs | Done | BASELINE.md, `evidence/2026-12-16/` |
 | Interface inventory | Done | [INTERFACES.md](INTERFACES.md) |
 | Stale documentation list | Done (fixed items listed) | BASELINE.md §Documentation discrepancies |
@@ -48,6 +48,16 @@ Phase 0 exit criteria:
 | Test driver crash, revocation, restart | Existing suites (storage, display, nic-vendors); `power-cut` adds a restart mid-write |
 | Parser fuzz targets | 7 targets existed (dns, elf, fs_image, media, packages, shell, tpm2); WireGuard receive/config target added: 236,621 runs in 5 min, no crash (2026-12-16) |
 | Security claims per hardware configuration | Done ([SECURITY-CLAIMS.md](SECURITY-CLAIMS.md)); boot line for missing SMEP/SMAP no longer claims protection it lacks |
+
+## Sprint 4 — Physical validation and recovery
+
+| Work item | Status |
+|---|---|
+| Bring up physical test machines | Blocked: no hardware available to this project yet |
+| Boot, display, input, storage, USB, network, audio tests | Blocked on hardware; QEMU suites cover each class ([HARDWARE-MATRIX.md](HARDWARE-MATRIX.md)) |
+| Recovery and update rollback | Host tested: app installs and updates swap bundles by rename, so a cut leaves the old or new version; recovery finishes or undoes it (`interrupted_installs_are_finished_or_undone`). Before, the old bundle was deleted first. `pkg rollback` covered by existing tests. QEMU test of a power cut mid-update not written yet |
+| Record reproducible failures | Ongoing in [BASELINE.md](BASELINE.md) (player A/V start-up, task-manager graph check) |
+| Reprioritize on evidence | After hardware runs |
 
 ## Coordinated workstream: graphics
 

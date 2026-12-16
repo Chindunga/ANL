@@ -992,3 +992,56 @@ fn display_mode_setting_parses_only_sane_sizes() {
     assert_eq!(p("mode 100x100"), None);
     assert_eq!(p("size 800x600"), None);
 }
+
+fn mk_staged(s: &mut Session<RamDisk, KeyHost>, c: &Cred, dir: &str) {
+    for p in [std::format!("{dir}/.demo.app.staged"), std::format!("{dir}/.demo.app.staged/Contents")] {
+        s.fs.make_dir(c, &p).unwrap();
+    }
+}
+
+/// An install cut off at each point of the swap (power loss) leaves the old version or the new one, never
+/// neither; the next listing finishes or undoes it.
+#[test]
+fn interrupted_installs_are_finished_or_undone() {
+    let alice = Cred { uid: 1000, admin: false };
+    let dir = "/home/alice/Applications";
+    let version = |s: &mut Session<RamDisk, KeyHost>| s.app_manifest("demo").map(|m| m.version_text());
+    let setup = || {
+        let mut s = fresh();
+        put(&mut s, "/tmp/v1.aap", &package("1.0.0", "files.read"));
+        put(&mut s, "/tmp/v2.aap", &package("1.1.0", "files.read"));
+        s.exec("become alice 1111");
+        assert!(text(&s.exec("install /tmp/v1.aap")).contains("installed demo 1.0.0"));
+        s
+    };
+    // Cut while writing the staged copy (no receipt yet): the old version stays, the copy is dropped.
+    let mut s = setup();
+    mk_staged(&mut s, &alice, dir);
+    s.fs.write_file(&alice, &std::format!("{dir}/.demo.app.staged/Contents/manifest"), b"half", false).unwrap();
+    assert_eq!(version(&mut s).as_deref(), Some("1.0.0"));
+    // Leftovers go at the next listing (or install).
+    let _ = s.installed_bundles();
+    assert!(s.fs.stat(&alice, &std::format!("{dir}/.demo.app.staged")).is_err());
+    // Cut after the old bundle was moved aside, before the complete staged one took its place: the new one wins.
+    let mut s = setup();
+    let v2 = package("1.1.0", "files.read");
+    mk_staged(&mut s, &alice, dir);
+    let n = u16::from_le_bytes([v2[4], v2[5]]) as usize;
+    s.fs.write_file(&alice, &std::format!("{dir}/.demo.app.staged/Contents/manifest"), &v2[6..6 + n], false).unwrap();
+    s.fs.write_file(&alice, &std::format!("{dir}/.demo.app.staged/Contents/package"), &v2, false).unwrap();
+    s.fs.write_file(&alice, &std::format!("{dir}/.demo.app.staged/Contents/receipt"), b"name=demo\n", false).unwrap();
+    s.fs.rename(&alice, &std::format!("{dir}/demo.app"), &std::format!("{dir}/.demo.app.old")).unwrap();
+    assert_eq!(version(&mut s).as_deref(), Some("1.1.0"));
+    assert!(s.fs.stat(&alice, &std::format!("{dir}/.demo.app.old")).is_err(), "the kept old copy is dropped once the new one is in place");
+    // Cut with only the old copy aside (no staged bundle): the old version comes back.
+    let mut s = setup();
+    s.fs.rename(&alice, &std::format!("{dir}/demo.app"), &std::format!("{dir}/.demo.app.old")).unwrap();
+    assert_eq!(version(&mut s).as_deref(), Some("1.0.0"));
+    // A normal update leaves no side copies behind and keeps the old version for rollback.
+    let mut s = setup();
+    assert!(text(&s.exec("install /tmp/v2.aap")).contains("installed demo 1.1.0"));
+    let names: Vec<String> = s.fs.list(&alice, dir).unwrap().into_iter().map(|l| l.name).collect();
+    assert_eq!(names, std::vec![String::from("demo.app")], "{names:?}");
+    assert!(text(&s.exec("pkg rollback demo")).contains("1.0.0"));
+    assert_eq!(version(&mut s).as_deref(), Some("1.0.0"));
+}

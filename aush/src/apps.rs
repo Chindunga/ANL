@@ -83,9 +83,16 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     pub fn find_bundle(&mut self, app: &str) -> Option<Bundle> {
         if app.is_empty() || app.contains('/') { return None; }
         let (c, home) = (self.cred(), self.me.home.clone());
-        self.read_bundle(&c, &format!("{}/Applications", home), app, Scope::User)
-            .or_else(|| self.read_bundle(&Cred::KERNEL, apppkg::APPS, app, Scope::System))
-            .or_else(|| self.read_bundle(&Cred::KERNEL, apppkg::TOOLS, app, Scope::Tool))
+        let user = format!("{}/Applications", home);
+        let find = |s: &mut Self| s.read_bundle(&c, &user, app, Scope::User)
+            .or_else(|| s.read_bundle(&Cred::KERNEL, apppkg::APPS, app, Scope::System))
+            .or_else(|| s.read_bundle(&Cred::KERNEL, apppkg::TOOLS, app, Scope::Tool));
+        if let Some(b) = find(self) { return Some(b); }
+        // Not there: an install may have been cut off mid-swap. Finish or undo it, then look again.
+        let mut notes = self.recover_installs(&user, &c);
+        notes.extend(self.recover_installs(apppkg::APPS, &Cred::KERNEL));
+        notes.extend(self.recover_installs(apppkg::TOOLS, &Cred::KERNEL));
+        if notes.is_empty() { None } else { find(self) }
     }
 
     /// Every bundle you can run, yours first.
@@ -94,6 +101,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let home = self.me.home.clone();
         for (dir, scope) in [(format!("{}/Applications", home), Scope::User), (apppkg::APPS.to_string(), Scope::System), (apppkg::TOOLS.to_string(), Scope::Tool)] {
             let c = if scope == Scope::User { self.cred() } else { Cred::KERNEL };
+            self.recover_installs(&dir, &c);
             for l in self.fs.list(&c, &dir).unwrap_or_default() {
                 if let Some(app) = l.name.strip_suffix(".app") {
                     if let Some(b) = self.read_bundle(&c, &dir, app, scope) { out.push(b); }
@@ -175,6 +183,30 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         }
     }
 
+    /// Finishes or undoes installs in `dir` that a power cut or crash interrupted. A staged bundle that is
+    /// complete (it has its receipt, written last) becomes the app if the app is missing; any other staged copy
+    /// is dropped. A kept old bundle comes back if the app is missing, and is dropped otherwise. Returns notes.
+    pub fn recover_installs(&mut self, dir: &str, c: &Cred) -> Vec<String> {
+        let mut notes = Vec::new();
+        let names: Vec<String> = self.fs.list(c, dir).unwrap_or_default().into_iter().map(|l| l.name).collect();
+        for (suffix, staged) in [(".staged", true), (".old", false)] {
+            for n in names.iter().filter(|n| n.starts_with('.') && n.ends_with(suffix)) {
+                let bundle_file = &n[1..n.len() - suffix.len()];
+                if !bundle_file.ends_with(".app") { continue; }
+                let (side, bundle) = (format!("{}/{}", dir, n), format!("{}/{}", dir, bundle_file));
+                let missing = self.fs.stat(c, &bundle).is_err();
+                let complete = !staged || self.fs.stat(c, &format!("{}/Contents/receipt", side)).is_ok();
+                if missing && complete && self.fs.rename(c, &side, &bundle).is_ok() {
+                    notes.push(format!("{} {} after an interrupted install", if staged { "finished installing" } else { "restored" }, bundle_file));
+                } else {
+                    let _ = self.fs.remove_tree(c, &side);
+                    notes.push(format!("dropped {} left by an interrupted install", n));
+                }
+            }
+        }
+        notes
+    }
+
     /// Verifies `file` and writes its bundle. Returns the manifest and where it went.
     pub fn install_package(&mut self, file: &[u8], system: bool, source: &str) -> Result<(Manifest, Scope), String> {
         self.install_package_opts(file, system, source, false)
@@ -210,17 +242,33 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             Some(_) => self.fs.read_file(&c, &format!("{}/Contents/previous", bundle)).ok(),
             None => None,
         };
-        if self.fs.stat(&c, &bundle).is_ok() { self.fs.remove_tree(&c, &bundle).map_err(|e| e.as_str().to_string())?; }
+        // The new bundle is written beside the old one and swapped in by renames, so a power cut or a failed
+        // write leaves the old version or the new one, never neither (`recover_installs` finishes the swap).
+        self.recover_installs(&dir, &c);
+        let (staged, kept) = side_paths(&dir, &m.name);
+        let _ = self.fs.remove_tree(&c, &staged);
         let n = u16::from_le_bytes([file[4], file[5]]) as usize;
         let result = (|| -> Result<(), FsError> {
-            self.mkdirs(&c, &format!("{}/Contents/Resources", bundle))?;
-            self.fs.write_file(&c, &format!("{}/Contents/manifest", bundle), &file[6..6 + n], false)?;
-            self.fs.write_file(&c, &format!("{}/Contents/package", bundle), file, false)?;
-            if let Some(p) = &previous { self.fs.write_file(&c, &format!("{}/Contents/previous", bundle), p, false)?; }
+            self.mkdirs(&c, &format!("{}/Contents/Resources", staged))?;
+            self.fs.write_file(&c, &format!("{}/Contents/manifest", staged), &file[6..6 + n], false)?;
+            self.fs.write_file(&c, &format!("{}/Contents/package", staged), file, false)?;
+            if let Some(p) = &previous { self.fs.write_file(&c, &format!("{}/Contents/previous", staged), p, false)?; }
             let receipt = format!("name={}\nversion={}\nwhere={:?}\nsource={}\ninstalled-by={}\nat={}\n", m.name, m.version_text(), scope, source, self.me.name, self.host.epoch());
-            self.fs.write_file(&c, &format!("{}/Contents/receipt", bundle), receipt.as_bytes(), false)
+            // The receipt is written last: a staged bundle with one is complete.
+            self.fs.write_file(&c, &format!("{}/Contents/receipt", staged), receipt.as_bytes(), false)
         })();
-        if let Err(e) = result { let _ = self.fs.remove_tree(&c, &bundle); return Err(e.as_str().to_string()); }
+        if let Err(e) = result { let _ = self.fs.remove_tree(&c, &staged); return Err(e.as_str().to_string()); }
+        let swap = (|| -> Result<(), FsError> {
+            if self.fs.stat(&c, &bundle).is_ok() { let _ = self.fs.remove_tree(&c, &kept); self.fs.rename(&c, &bundle, &kept)?; }
+            self.fs.rename(&c, &staged, &bundle)
+        })();
+        if let Err(e) = swap {
+            // Put the old version back if it was moved aside.
+            if self.fs.stat(&c, &bundle).is_err() && self.fs.stat(&c, &kept).is_ok() { let _ = self.fs.rename(&c, &kept, &bundle); }
+            let _ = self.fs.remove_tree(&c, &staged);
+            return Err(e.as_str().to_string());
+        }
+        let _ = self.fs.remove_tree(&c, &kept);
         // A new version keeps only the grants it still asks for; new permissions start denied.
         for (uid, text) in self.all_grants() {
             let kept = apppkg::granted(&text, &m.name).and(m.perms);
@@ -560,4 +608,11 @@ fn where_text(s: Scope) -> &'static str {
 fn pkg_line(p: &PkgRow) -> String {
     let state = match &p.installed { Some((v, s)) => format!("installed {} {}{}", v, if *s { "for everyone" } else { "for you" }, if p.update { ", update available" } else { "" }), None => String::from("not installed") };
     format!("  {:<15} {:<8} {:<5} {}  [{}]", p.name, p.version, if p.tool { "tool" } else { "app" }, p.summary, state)
+}
+
+/// Where an install writes the new bundle (`staged`) and keeps the replaced one (`kept`) for a moment: hidden
+/// names in the same folder, not ending in `.app`, so nothing lists them as apps.
+fn side_paths(dir: &str, app: &str) -> (String, String) {
+    let b = apppkg::bundle_name(app);
+    (format!("{}/.{}.staged", dir, b), format!("{}/.{}.old", dir, b))
 }
