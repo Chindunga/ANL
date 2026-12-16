@@ -37,8 +37,8 @@ Status labels follow ROADMAP.md §4. "Likelihood" and "Impact" are H/M/L.
 | ID | Risk | Pri | L | I | Class | Current mitigation | Next action |
 |---|---|---|---|---|---|---|---|
 | R-01 | No physical hardware validation: real timing, firmware quirks and errata never exercised | P0 | H | H | — | QEMU suites only; [HARDWARE-MATRIX.md](HARDWARE-MATRIX.md) says so | Phase 3 bring-up on one reference PC |
-| R-02 | Image build not reproducible: two builds of one commit gave different SHA-256 | P0 | H | M | — | `SOURCE_DATE_EPOCH` for GPT GUIDs, FAT serials and timestamps (in progress) | Verify two builds match; compare EFI binaries |
-| R-03 | Kernel memory and SMP correctness: no formal lock order, few concurrency stress tests, `main.rs`/`proc.rs` large | P0 | M | H | C1/C4 | Hardened heap, red zones, overflow-check audit build, sysfuzz | Sprint 2 memory/SMP audit, lock-order notes, stress tests |
+| R-02 | Image build was not reproducible (two builds of one commit differed) | P0 | L | M | — | `SOURCE_DATE_EPOCH` fixes GPT GUIDs, FAT serials and timestamps; three test-image builds now match, also after recompiling the kernel and userland ([evidence](evidence/2026-12-16/reproducible-build.txt)) | Verify on a second machine and a different checkout path; production images keep random enrollment verifiers by design |
+| R-03 | Kernel memory and SMP correctness: no formal lock order, few concurrency stress tests, `main.rs`/`proc.rs` large | P0 | M | H | C1/C4 | Hardened heap, red zones, overflow-check audit build, sysfuzz; audit started ([KERNEL-INVARIANTS.md](KERNEL-INVARIANTS.md)), shootdown race fixed | Finish the audit, lock-order notes, stress tests |
 | R-04 | DMA isolation only with Intel VT-d; without an IOMMU a ring-3 driver's device can DMA anywhere | P0 | M | H | C1 | VT-d confinement; drivers are signed | Document the no-IOMMU trust model; AMD-Vi later |
 | R-05 | Storage durability under power loss untested beyond journal replay | P0 | M | H | — | AuraFS journal and checksummed inodes; host replay tests | Sprint 2 fault injection and forced-shutdown recovery |
 | R-06 | Update rollback tested only in QEMU; no A/B boot on hardware | P0 | M | H | — | Signed packages, deltas, rollback (QEMU) | Boot-recovery tests on hardware |
@@ -50,4 +50,5 @@ Status labels follow ROADMAP.md §4. "Likelihood" and "Impact" are H/M/L.
 | R-12 | Single maintainer: no second reviewer for any subsystem | P1 | H | M | — | — | Name owner roles ([ARCHITECTURE-MAP.md](ARCHITECTURE-MAP.md)) |
 | R-13 | Overflow checks off in release builds; an arithmetic wrap is silent | P1 | M | M | C4/C5 | Opt-in `OVERFLOW_CHECKS=1` audit build ran 12 suites clean | Run the audit build each baseline |
 | R-14 | Kernel is identity mapped: a leaked kernel pointer reveals the KASLR physical base | P2 | M | M | C5 | KASLR, SMEP/SMAP, UMIP | Higher-half kernel mapping |
+| R-16 | `Space` reached through raw-pointer `&'static` references; exclusion by the SCHED lock only, not checked by the compiler | P1 | M | H | C1 | Invariant S-1 in [KERNEL-INVARIANTS.md](KERNEL-INVARIANTS.md) | Owning handle borrowed from the SCHED guard |
 | R-15 | Graphics work could displace assurance work | P2 | M | M | — | Roadmap rule 8; staged plan in [GRAPHICS.md](GRAPHICS.md) | Keep graphics a parallel stream |

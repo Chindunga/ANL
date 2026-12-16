@@ -279,13 +279,15 @@ pub fn allow(bdf: (u8, u8, u8), phys: u64, len: u64, write: bool) -> bool {
 
 /// Blocks a device's DMA altogether (its driver ended). Its domain's tables are kept; they map only freed
 /// memory, which the cleared context entry no longer lets the device reach.
-pub fn block(bdf: (u8, u8, u8)) {
+/// False if the unit did not confirm the invalidation: the device may still reach its old mappings for a while,
+/// so their memory must not be reused yet.
+pub fn block(bdf: (u8, u8, u8)) -> bool {
     let mut g = UNIT.lock();
-    let Some(u) = g.as_mut() else { return };
-    if u.domains.iter().any(|d| d.0 == bdf) {
-        u.set_context(bdf, None);
-        u.domains.retain(|d| d.0 != bdf);
-    }
+    let Some(u) = g.as_mut() else { return true };
+    if !u.domains.iter().any(|d| d.0 == bdf) { return true; }
+    let ok = u.set_context(bdf, None);
+    if ok { u.domains.retain(|d| d.0 != bdf); }
+    ok
 }
 
 /// Cuts a confined device off from all memory (`on`), or gives it its own domain back, keeping the domain's

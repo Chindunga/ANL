@@ -52,27 +52,39 @@ pub fn resched_bsp() {
         lapic_write(0x300, 0x4000 | RESCHED_VECTOR as u32);
     });
 }
-static FLUSH_ACKS: AtomicU64 = AtomicU64::new(0);
+/// Shootdown generation: raised by each `shootdown` after the page tables changed.
+static FLUSH_GEN: AtomicU64 = AtomicU64::new(0);
+/// The generation each CPU had read before its last full TLB flush. A CPU whose value is at least a shootdown's
+/// generation has dropped every translation older than that shootdown. A plain count of acknowledgements is not
+/// enough: a late answer to a shootdown that timed out would be counted for the next one, which could then free
+/// frames another CPU still has cached.
+static FLUSH_SEEN: [AtomicU64; MAXCPU] = [const { AtomicU64::new(0) }; MAXCPU];
 pub static SHOOTDOWNS: AtomicU64 = AtomicU64::new(0);
+/// Shootdowns that ended without every CPU answering.
+pub static SHOOTDOWN_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
 /// Runs on the CPU that receives the flush interrupt.
 pub fn flush_ipi() {
+    let g = FLUSH_GEN.load(Ordering::SeqCst);
     x86_64::instructions::tlb::flush_all();
-    FLUSH_ACKS.fetch_add(1, Ordering::SeqCst);
+    FLUSH_SEEN[cpu()].fetch_max(g, Ordering::SeqCst);
     eoi();
 }
 /// TLB shootdown: every other online CPU drops its cached translations and acknowledges. Must be called with
 /// interrupts enabled and without holding the scheduler lock (a CPU waiting for that lock could not answer).
 /// Returns false if some CPU did not answer in time.
 pub fn shootdown() -> bool {
+    let g = FLUSH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     x86_64::instructions::tlb::flush_all();
     SHOOTDOWNS.fetch_add(1, Ordering::Relaxed);
-    let others = online().saturating_sub(1) as u64;
-    if others == 0 { return true; }
-    let want = FLUSH_ACKS.load(Ordering::SeqCst) + others;
+    let me = cpu();
+    FLUSH_SEEN[me].fetch_max(g, Ordering::SeqCst);
+    if online() <= 1 { return true; }
+    let answered = || (0..MAXCPU).all(|c| c == me || (c != 0 && !ap_online(c)) || FLUSH_SEEN[c].load(Ordering::SeqCst) >= g);
     // Destination shorthand: all excluding self, fixed delivery, level assert.
     lapic_write(0x300, 0x000C_4000 | FLUSH_VECTOR as u32);
-    for _ in 0..200_000_000u64 { if FLUSH_ACKS.load(Ordering::SeqCst) >= want { return true; } core::hint::spin_loop(); }
+    for _ in 0..200_000_000u64 { if answered() { return true; } core::hint::spin_loop(); }
+    SHOOTDOWN_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
     false
 }
 

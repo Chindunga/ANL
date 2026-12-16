@@ -1977,7 +1977,7 @@ def memory_smoke():
     for pat in [r"shmtest: copy-on-write keeps the edit private ok", r"shmtest: a second mapping sees the write ok", r"shmtest: the child's write is visible here ok",
                 r"filemap: a file outside the app's folder is refused ok", r"filemap: own file mapped with its contents ok", r"filemap: the file on disk is unchanged ok",
                 r"filemap: write-back mapping leaves the file alone until msync ok", r"filemap: msync wrote the change to the file ok", r"filemap: msync after unmap refused ok",
-                r"filemap: msync of anonymous memory refused ok", r"filemap: write-back needs write access ok", r"filemap: write-back outside the app's folder is refused ok", r"filemap: shared mapping starts with the file's contents ok", r"filemap: a second process sees the write through its own mapping ok", r"filemap: its write is seen here without msync ok", r"filemap: a read sees the shared pages before msync ok", r"filemap: a put is seen in the mapping at once ok", r"filemap: unmapping wrote the pages back ok", r"filemap: msync wrote the shared pages to the file ok", r"filemap: a new shared mapping reads the file again ok", r"filemap: a writable mapping that was only read ok", r"filemap: a 300 KiB private mapping ok", r"filemap: a 300 KiB shared mapping ok", r"pcache: [^\n]*filemap/data.txt unchanged, not written back", r"filemap: MAP_SHARED needs MAP_FILE ok", r"blockhog: message arrived intact in the pinned buffer ok", r"blockhog: contents identical after waiting ok", r"blocktest: the blocked program ended with code 0 ok", r"memprobe: [1-9]\d* of 3072 pages were taken", r"threadmem: munmap with running threads ok", r"threadmem: mprotect read-only with running threads ok", r"threadmem: pageout with running threads ok", r"threadmem: no increment lost ok", r"spintest: all programs intact ok", r"spintest: pages taken from running programs ok", r"swapdisk: pages written to disk ok", r"swapdisk: contents identical after page-in from disk ok", r"swapdisk: system call into a disk-swapped page ok", r"swapdisk: unmap releases the swap ok", r"oomtest: hogrand: [^\n]*disk writes [1-9]", r"oomtest: hog: reclaimed [1-9]", r"hugetest: whole unmap ok", r"hugetest: frames returned ok", r"swaptest: contents identical after swap-in ok", r"swaptest: unmap releases the swap ok"]:
+                r"filemap: msync of anonymous memory refused ok", r"filemap: write-back needs write access ok", r"filemap: write-back outside the app's folder is refused ok", r"filemap: shared mapping starts with the file's contents ok", r"filemap: a second process sees the write through its own mapping ok", r"filemap: its write is seen here without msync ok", r"filemap: a read sees the shared pages before msync ok", r"filemap: a put is seen in the mapping at once ok", r"filemap: unmapping wrote the pages back ok", r"filemap: msync wrote the shared pages to the file ok", r"filemap: a new shared mapping reads the file again ok", r"filemap: a writable mapping that was only read ok", r"filemap: a 300 KiB private mapping ok", r"filemap: a 300 KiB shared mapping ok", r"pcache: [^\n]*filemap/data.txt unchanged, not written back", r"filemap: MAP_SHARED needs MAP_FILE ok", r"blockhog: message arrived intact in the pinned buffer ok", r"blockhog: contents identical after waiting ok", r"blocktest: the blocked program ended with code 0 ok", r"memprobe: [1-9]\d* of 3072 pages were taken", r"threadmem: munmap with running threads ok", r"threadmem: mprotect read-only with running threads ok", r"threadmem: pageout with running threads ok", r"threadmem: no increment lost ok", r"threadmem: reused frames intact ok", r"spintest: all programs intact ok", r"spintest: pages taken from running programs ok", r"swapdisk: pages written to disk ok", r"swapdisk: contents identical after page-in from disk ok", r"swapdisk: system call into a disk-swapped page ok", r"swapdisk: unmap releases the swap ok", r"oomtest: hogrand: [^\n]*disk writes [1-9]", r"oomtest: hog: reclaimed [1-9]", r"hugetest: whole unmap ok", r"hugetest: frames returned ok", r"swaptest: contents identical after swap-in ok", r"swaptest: unmap releases the swap ok"]:
         if not re.search(pat, text):
             failures.append(f"missing {pat!r}")
 
@@ -3166,9 +3166,84 @@ def aurafs_data_smoke():
     print("host aurafs check:", (chk.stdout + chk.stderr).strip()[:200])
     if chk.returncode != 0: failures.append("the AuraFS data disk does not check clean on the host")
 
+def power_cut_smoke():
+    """Forced shutdown (roadmap Sprint 2): QEMU is stopped mid-write, like a power cut, three times on one root disk.
+    Each following boot must mount the disk, check it clean, keep everything synced before, and hold every file
+    written around the cut either whole or not at all."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m: raise RuntimeError(f"power-cut workflow did not reach {pat!r}")
+        return m
+    disk = "target/power-cut-root.img"
+    with open(disk, "wb") as image: image.truncate(32 * 1024 * 1024)
+    def content(r, i): return f"round {r} file {i} " + "x" * (24 + 7 * i)
+    written = []          # (path, content) typed before a cut
+    replays = 0
+    # (round, files typed before the cut, extra seconds before the cut)
+    cuts = [(1, 2, 0.05), (2, 4, 0.4), (3, 5, 0.0)]
+    for r in range(1, len(cuts) + 2):
+        q = Qemu(f"power-cut-{r}", DISK=disk)
+        try:
+            require(r"frame: [^\n]*locked=true", 0, 240)
+            q.home()
+            signin(q)
+            n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+            if r == 1:
+                q.run("put ~/kept.txt synced before any cut", r"out: wrote")
+                q.run("sync")
+            else:
+                if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append(f"power cut {r - 1}: [fail] in the next boot's log")
+                n = q.mark(); q.run("check", r"out: [^\n]*clean: no errors", 20)
+                m = re.search(r"out:\s+journal\s+\d+ blocks, sequence \d+, (\d+) replays on mount", log()[n:])
+                if m: replays += int(m.group(1))
+                q.run("read ~/kept.txt", r"out: synced before any cut")
+                whole = gone = 0
+                for path, want in written:
+                    n = q.mark(); q.run("read " + path)
+                    time.sleep(0.5)
+                    L = log()[n:]
+                    if re.search(r"out: " + re.escape(want) + r"\s*\n", L): whole += 1
+                    elif re.search(r"out: [^\n]*(no such|not found)", L): gone += 1
+                    else: failures.append(f"power cut {r - 1}: {path} is neither whole nor absent")
+                print(f"  power cut {r - 1}: {whole} file(s) whole, {gone} absent")
+                written = []
+            if r == len(cuts) + 1:
+                # Driver lifecycle: the disk driver ends in the middle of a burst of writes. Its restart must
+                # finish them; nothing may be lost or torn.
+                m = re.search(r"drivers: started ahci for \S+ AHCI SATA controller as pid (\d+) \(ring 3", log())
+                if not m: failures.append("power cut: no ahci driver to end")
+                else:
+                    pid = m.group(1)
+                    q.run("become admin " + ADMIN_PIN, r"signed in as admin")
+                    n = q.mark()
+                    burst = [(f"~/during-restart-{i}.txt", content(9, i)) for i in range(1, 5)]
+                    for i, (path, want) in enumerate(burst):
+                        q.type(f"put {path} {want}")
+                        if i == 1: q.type("end " + pid)
+                    require(r"drivers: ahci \(pid " + pid + r"\) ended; restarted as pid \d+", n, 60)
+                    time.sleep(2)
+                    q.run("sync")
+                    q.run("check", r"out: [^\n]*clean: no errors", 20)
+                    for path, want in burst: q.run("read " + path, r"out: " + re.escape(want))
+            if r <= len(cuts):
+                _, files, extra = cuts[r - 1]
+                for i in range(1, files + 1):
+                    path = f"~/cut{r}-{i}.txt"
+                    written.append((path, content(r, i)))
+                    q.type(f"put {path} {content(r, i)}")
+                    time.sleep(0.3 if i < files else extra)
+        finally:
+            q.quit()   # the monitor's quit stops the machine at once: a power cut, no shutdown, no flush
+    if replays == 0: print("  power cut: no journal replay was needed (every cut fell between transactions)")
+    else: print(f"  power cut: {replays} journal replay(s) on mount")
+
 if os.environ.get("ONLY") == "aurafs-data":
     aurafs_data_smoke()
     print("AURAFS DATA SMOKE " + ("FAILED: " + str(failures) if failures else "PASSED"))
+    sys.exit(1 if failures else 0)
+if os.environ.get("ONLY") == "power-cut":
+    power_cut_smoke()
+    print("POWER CUT SMOKE " + ("FAILED: " + str(failures) if failures else "PASSED"))
     sys.exit(1 if failures else 0)
 if os.environ.get("ONLY") == "nic-vendors":
     nic_vendor_smoke("rtl8139", legacy=True)
@@ -3685,6 +3760,12 @@ q.run("cpu", r"out: [^\n]*features")
 # Programs use CPU 0 too while the kernel is idle (by now the process tests have kept both CPUs busy).
 if not re.search(r"out:   scheduler \d+ CPUs run programs; CPU 0 also runs them while the kernel is idle \([1-9]\d* ms so far\)", log()):
     failures.append("smp: programs never ran on CPU 0 while the kernel was idle")
+# TLB shootdowns: every other CPU must answer each one (an unanswered one keeps its frames in limbo).
+m_sd = re.search(r"out:   TLB shootdowns (\d+) \((\d+) unanswered\)", log())
+if not m_sd:
+    failures.append("smp: cpu does not report TLB shootdowns")
+elif int(m_sd.group(2)) != 0:
+    failures.append(f"smp: {m_sd.group(2)} of {m_sd.group(1)} TLB shootdowns went unanswered")
 # Damage: by now Terminal has redrawn many times. Some frames must have presented only part of the screen,
 # and desktopd's check (test images) must not have found a change outside what a frame reported.
 partial_frames = [m for m in re.finditer(r"frame: [^\n]*\(\d+ ms, (\d+) rect\(s\), (\d+) kpx\)", log()) if int(m.group(2)) < 1024]

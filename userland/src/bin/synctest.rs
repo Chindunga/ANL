@@ -30,7 +30,14 @@ fn main() -> i32 {
         let _ = munmap(p, PAGES * 4096);
     }
     let mut clean = 0;
-    for kid in kids.iter().take(n) { if let Ok((_, 0)) = wait(*kid) { clean += 1; } }
+    for kid in kids.iter().take(n) {
+        let r = wait(*kid);
+        if let Ok((_, 0)) = r { clean += 1; }
+        let mut l = Line::new();
+        l.s("synctest: wait for synchog pid ").u(*kid as u64).s(" at ").u(uptime_ms()).s(" ms: ");
+        match r { Ok((p, c)) => { l.s("pid ").u(p as u64).s(" code ").i(c); } Err(e) => { l.s("error ").i(e as i64); } }
+        l.say();
+    }
     let (sync, kills, sd) = (mem_stat(STAT_SYNC_RECLAIMED) - s0, mem_stat(STAT_OOM_KILLS) - k0, mem_stat(STAT_SHOOTDOWNS) - sd0);
     Line::new().s("synctest: ").u(in_use).s(" pages in use before; 16 MiB granted in ").u(ms).s(" ms; ").u(sync).s(" pages taken synchronously from running programs, ").u(sd).s(" shootdowns, ").u(kills).s(" kills; ").u(clean).s(" of 3 synchogs intact").say();
     ok("the request was granted", got.is_ok() && intact);

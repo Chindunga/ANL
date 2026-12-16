@@ -400,21 +400,43 @@ fn usb_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
     else { log(format!("[deny] drivers: pid {} sent an invalid USB mailbox request", pid)); }
 }
 
+/// What `ended` could do about the device's DMA, which decides when the task's memory may be reused.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DmaStop {
+    /// Not a DMA driver: free at once.
+    NotDma,
+    /// Bus mastering is off (and the IOMMU blocks the device, if there is one). Writes the device had already
+    /// sent may still land for a short while, so the memory waits briefly before it is reused.
+    Stopped,
+    /// The IOMMU did not confirm the block: keep the memory until a later block of the device succeeds.
+    Unsure,
+}
+
 /// A task ended: stop its device's DMA, then forget the grant.
-pub fn ended(pid: u32) {
+pub fn ended(pid: u32) -> DmaStop {
     let g = without_interrupts(|| {
         let mut v = GRANTS.lock();
         v.iter().position(|g| g.pid == pid).map(|i| v.swap_remove(i))
     });
     if let Some(g) = g.as_ref().filter(|g| g.ps2) { let _ = PS2_PID.compare_exchange(g.pid, 0, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed); }
-    if let Some(g) = g.filter(|g| g.probe_base.is_none() && !g.ps2 && !g.chr) {
-        crate::uirq::disarm(pid, (g.bus, g.dev, g.func), &g.irqs);
-        let c = pci::read32(g.bus, g.dev, g.func, 0x04);
-        pci::write32(g.bus, g.dev, g.func, 0x04, (c & 0xFFFF) & !0x4);
-        // And with an IOMMU, the device can no longer reach any memory at all, even if it ignored that.
-        crate::iommu::block((g.bus, g.dev, g.func));
-        if g.display { without_interrupts(|| { let mut s = SCREEN.lock(); if s.owner == pid { s.owner = 0; s.announced = false; } }); }
-    }
+    let Some(g) = g.filter(|g| g.probe_base.is_none() && !g.ps2 && !g.chr) else { return DmaStop::NotDma };
+    crate::uirq::disarm(pid, (g.bus, g.dev, g.func), &g.irqs);
+    let c = pci::read32(g.bus, g.dev, g.func, 0x04);
+    pci::write32(g.bus, g.dev, g.func, 0x04, (c & 0xFFFF) & !0x4);
+    // And with an IOMMU, the device can no longer reach any memory at all, even if it ignored that.
+    let blocked = crate::iommu::block((g.bus, g.dev, g.func));
+    if g.display { without_interrupts(|| { let mut s = SCREEN.lock(); if s.owner == pid { s.owner = 0; s.announced = false; } }); }
+    if blocked { DmaStop::Stopped } else { UNSURE.lock().push((g.bus, g.dev, g.func)); DmaStop::Unsure }
+}
+
+/// Devices whose IOMMU block was not confirmed; `retry_blocks` tries again.
+static UNSURE: spin::Mutex<Vec<(u8, u8, u8)>> = spin::Mutex::new(Vec::new());
+
+/// Tries the unconfirmed IOMMU blocks again; true when none is left (memory held for them may then be freed).
+pub fn retry_blocks() -> bool {
+    let mut u = UNSURE.lock();
+    u.retain(|&bdf| !crate::iommu::block(bdf));
+    u.is_empty()
 }
 
 /// Serves the setup requests (`dev`, `map`, `dma`, `screen` op 0).
@@ -687,8 +709,11 @@ impl Drivers {
                 }
             }
             let Some((_, e, elf)) = best else {
-                dev.driver = "no driver package";
                 log(format!("[warn] drivers: no staged package for network adapter {} ({:04x}:{:04x})", dev.slot(), dev.vendor, dev.device));
+                // Unclaimed after all: runtime power management puts it to sleep like any other unclaimed device.
+                dev.driver = "";
+                for l in crate::runtime_pm::suspend_unclaimed(core::slice::from_mut(dev)) { log(l); }
+                if dev.driver.is_empty() { dev.driver = "no driver package"; }
                 continue;
             };
             let mut r = Running { entry: e.clone(), image: elf.clone(), slot: dev.slot(), pid: 0, restarts: 0, dev: dev.clone() };

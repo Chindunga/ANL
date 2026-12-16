@@ -33,11 +33,21 @@ Phase 0 exit criteria:
 
 | Work item | Status |
 |---|---|
-| Memory-management and SMP audit | Not started |
-| Concurrency and lifecycle stress tests | Not started |
-| Storage fault injection | Not started |
-| File system recovery after forced shutdown | Not started |
-| Record unresolved invariants and risks | Not started |
+| Memory-management and SMP audit | In progress: locks, interrupts, user memory, shootdown ([KERNEL-INVARIANTS.md](KERNEL-INVARIANTS.md)); TLB shootdown race fixed |
+| Concurrency and lifecycle stress tests | In progress: `threadmem` with 3 workers and frame-reuse checks; ahci ended mid-write in `power-cut` |
+| Storage fault injection | Host tested: reordered writes, I/O errors, torn sectors (AuraFS) |
+| File system recovery after forced shutdown | QEMU test `power-cut` written (3 cuts on one disk) |
+| Record unresolved invariants and risks | In progress: R-16, KERNEL-INVARIANTS.md §6 |
+
+## Sprint 3 — Security and driver boundaries
+
+| Work item | Status |
+|---|---|
+| Document DMA/IOMMU posture | Done ([DMA-POSTURE.md](DMA-POSTURE.md)); driver memory quarantine added |
+| Audit device grants and shared-buffer lifetime | In progress |
+| Test driver crash, revocation, restart | Existing suites (storage, display, nic-vendors); `power-cut` adds a restart mid-write |
+| Parser fuzz targets | Not started |
+| Security claims per hardware configuration | Started in DMA-POSTURE.md §Claims |
 
 ## Coordinated workstream: graphics
 

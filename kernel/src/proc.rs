@@ -173,6 +173,9 @@ struct Sched {
     next_wake: u64, child_wait: bool,
     /// Accounts with a CPU weight other than the default (`cpu_shares`): (uid, weight), uid `u32::MAX` unused.
     shares: [(u32, u32); 16],
+    /// Children that ended and were cleared away before their parent collected them: (parent, pid, code). A
+    /// `wait` still finds them, as long as the parent lives.
+    exits: Vec<(u32, u32, i64)>,
 }
 static SCHED: spin::Mutex<Sched> = spin::Mutex::new(Sched {
     tasks: [const { None }; MAX], cur: [0; MAXCPU], idle: [usize::MAX; MAXCPU],
@@ -180,7 +183,17 @@ static SCHED: spin::Mutex<Sched> = spin::Mutex::new(Sched {
     rt_credit: [100; MAXCPU], vclock: [0; MAXCPU], aged: [u64::MAX; MAXCPU],
     next_wake: 0, child_wait: false,
     shares: [(u32::MAX, 0); 16],
+    exits: Vec::new(),
 });
+/// Exit records kept per parent at most; a parent that never collects loses the oldest first.
+const EXITS_PER_PARENT: usize = 128;
+
+fn keep_exit(s: &mut Sched, r: (u32, u32, i64)) {
+    if s.exits.iter().filter(|e| e.0 == r.0).count() >= EXITS_PER_PARENT {
+        if let Some(i) = s.exits.iter().position(|e| e.0 == r.0) { s.exits.remove(i); }
+    }
+    s.exits.push(r);
+}
 pub static SCHED_PASSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static TIMER_SCANS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Set when a task was made ready; the next scheduler pass sends idle application processors a reschedule interrupt.
@@ -720,8 +733,16 @@ fn collect_child(s: &mut Sched, me: u32, target: u32, status: u64, flags: u64) -
         let wanted = (n == sysabi::SIGCONT && flags & sysabi::WCONTINUED != 0) || ((n == sysabi::SIGSTOP || n == sysabi::SIGTSTP) && flags & sysabi::WUNTRACED != 0);
         if c.state != State::Dead && c.share == 0 && wanted && change.is_none() { change = Some(i); }
     }
+    // Children already cleared away, whose exit records wait for this parent.
+    let record = if me == 0 { None } else { s.exits.iter().position(|e| e.0 == me && (target == 0 || e.1 == target)) };
+    if record.is_some() { any = true; }
     if !any { return Some(Errno::Srch.ret()); }
     if done.is_none() {
+        if let Some(k) = record {
+            let (_, pid, code) = s.exits.remove(k);
+            write_status(s, me, status, code);
+            return Some(pid as u64);
+        }
         if let Some(i) = change {
             let c = s.tasks[i].as_mut().unwrap();
             let (pid, sig) = (c.pid, core::mem::take(&mut c.stop_note) as i64);
@@ -3336,7 +3357,32 @@ pub fn alive(pid: u32) -> bool {
 
 /// Output lines `(pid, uid, line)` from processes, plus exit notices for finished
 /// ones (which are then freed once no CPU can still be on their stack).
+/// Address spaces of ended drivers, kept until their devices' in-flight DMA has surely landed: (when parked,
+/// waiting for an unconfirmed IOMMU block, space).
+static DMA_QUARANTINE: spin::Mutex<Vec<(u64, bool, Space)>> = spin::Mutex::new(Vec::new());
+/// How long a stopped driver's memory waits before reuse (ticks of 10 ms).
+const DMA_QUARANTINE_TICKS: u64 = 5;
+
+/// Frees quarantined driver memory whose time is up. Runs on the kernel task, with no lock held.
+fn release_quarantine(now: u64) {
+    let mut q = DMA_QUARANTINE.lock();
+    if q.is_empty() { return; }
+    let unsure_clear = !q.iter().any(|e| e.1) || crate::udrv::retry_blocks();
+    // Dropping a Space returns its frames; do it after the lock is let go.
+    let mut free = Vec::new();
+    let mut i = 0;
+    while i < q.len() {
+        if now >= q[i].0 + DMA_QUARANTINE_TICKS && (!q[i].1 || unsure_clear) { free.push(q.swap_remove(i)); } else { i += 1; }
+    }
+    drop(q);
+    drop(free);
+}
+
+/// Driver address spaces waiting in quarantine (for reports and tests).
+pub fn dma_quarantined() -> usize { DMA_QUARANTINE.lock().len() }
+
 pub fn collect() -> Vec<(u32, u32, String)> {
+    release_quarantine(TICKS.load(Ordering::Relaxed));
     let mut lines = Vec::new();
     let mut dead: Vec<Task> = Vec::new();
     let mut ended: Vec<u32> = Vec::new();
@@ -3374,17 +3420,35 @@ pub fn collect() -> Vec<(u32, u32, String)> {
             if t.state == State::Dead && t.share == 0 && !t.hclosed { t.hclosed = true; ended.push(t.group); }
             let held = t.parent != 0 && t.parent != u32::MAX && alive.contains(&t.parent) && now < t.died + 3000;
             let owns = t.share == 0 && holders.contains(&t.pid);
-            if t.state == State::Dead && t.on == NONE && now >= t.died + 2 && !held && !owns { dead.push(s.tasks[i].take().unwrap()); }
+            if t.state == State::Dead && t.on == NONE && now >= t.died + 2 && !held && !owns {
+                // Its parent may still ask for it: the task goes, but its exit record stays until it is collected.
+                let record = (t.share == 0 && t.parent != 0 && t.parent != u32::MAX && alive.contains(&t.parent)).then(|| (t.parent, t.pid, t.code));
+                dead.push(s.tasks[i].take().unwrap());
+                if let Some(r) = record { keep_exit(&mut s, r); }
+            }
         }
         for d in &dead { for u in s.tasks.iter_mut().flatten() { if u.parent == d.pid { u.parent = 0; } } }
+        // A parent that ended takes its children's uncollected exit records with it.
+        if !s.exits.is_empty() { for d in &dead { if d.share == 0 { s.exits.retain(|e| e.0 != d.pid); } } }
         // Threads waiting on a priority-inheritance lock an ended thread owned try again and take it.
         for d in &dead { pi_owner_gone(&mut s, d.pid); }
         for g in ended { for c in crate::chan::close_all(g) { wake_chan(&mut s, c); } }
     });
     for t in dead {
         if t.share == 0 { trace_ended(t.group); }
-        // A driver's device must stop DMA before its memory goes back to the heap.
-        crate::udrv::ended(t.pid);
+        // A driver's device must stop DMA before its memory goes back to the heap, and writes it had already sent
+        // must have landed: its address space waits in quarantine first.
+        let mut t = t;
+        match crate::udrv::ended(t.pid) {
+            crate::udrv::DmaStop::NotDma => {}
+            stop => if let Some(sp) = t.space.take() {
+                let mut q = DMA_QUARANTINE.lock();
+                q.push((now, stop == crate::udrv::DmaStop::Unsure, sp));
+                if stop == crate::udrv::DmaStop::Unsure {
+                    lines.push((0, 0, format!("\u{3}{} (pid {}) ended, but the IOMMU did not confirm its device is blocked: its memory is held until it is", text(&t.name), t.pid)));
+                }
+            },
+        }
         let ms = (now - t.started) * 10;
         let name = text(&t.name);
         let l = if t.code == sysabi::EXIT_OOM {
