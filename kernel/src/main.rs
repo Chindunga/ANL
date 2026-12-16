@@ -173,6 +173,7 @@ static SAMPLE_APP: &[u8] = include_bytes!("../../target/signed/appdemo.aap");
 static SAMPLE_TOOL: &[u8] = include_bytes!("../../target/signed/hello-tool.aap");
 static SAMPLE_SANDBOX: &[u8] = include_bytes!("../../target/signed/sandboxapp.aap");
 static SAMPLE_HWCHECK: &[u8] = include_bytes!("../../target/signed/hwcheck.aap");
+static SAMPLE_NETTEST: &[u8] = include_bytes!("../../target/signed/nettest.aap");
 
 static SHELL_PID: AtomicU32 = AtomicU32::new(0);
 /// Sessions kept running in the background (fast user switching): (uid, user, shell pid), for `sessions`.
@@ -1397,6 +1398,40 @@ fn unit_path(args: &[&str]) -> bool {
     p == UNIT_DIR || p.strip_prefix(UNIT_DIR).and_then(|r| r.strip_prefix('/')).is_some_and(|n| !n.is_empty() && !n.contains('/') && n != "." && n != "..")
 }
 
+fn net_allowed(pid: u32) -> bool { proc::allow_of(pid) & sysabi::ALLOW_NET != 0 }
+fn net_err(e: proc::sysabi::Errno, m: &str) -> String { format!("{}{} {}", aurora_gfx::provider::style::ERR, e as i32, m) }
+
+/// `CALL_NET_OPEN`, `CALL_NET_RECV` and `CALL_NET_CLOSE`: (answer line, bytes). App permissions were checked
+/// already; the filter and the connection's owner are checked here.
+fn net_call(s: &mut Sess, pid: u32, id: u8, args: &[&str]) -> (String, Vec<u8>) {
+    use proc::sysabi::Errno;
+    let a = |i: usize| args.get(i).copied().unwrap_or("");
+    if !net_allowed(pid) {
+        serial::write_line(&format!("[deny] pid {}: network call {:#04x} outside its system-call filter", pid, id));
+        return (net_err(Errno::Perm, "this program's filter has no network calls"), Vec::new());
+    }
+    let Some(n) = s.host.hw.nic.as_mut() else { return (net_err(Errno::Pipe, "no network adapter"), Vec::new()) };
+    let num = |t: &str| t.parse::<u32>().ok();
+    match id {
+        sysabi::CALL_NET_OPEN => {
+            let udp = match a(0) { "tcp" => false, "udp" => true, _ => return (net_err(Errno::Inval, "use tcp or udp"), Vec::new()) };
+            let Some(port) = a(2).parse::<u16>().ok().filter(|p| *p != 0) else { return (net_err(Errno::Inval, "bad port"), Vec::new()) };
+            match n.sock_open(pid, udp, a(1), port) {
+                Ok(sid) => { serial::write_line(&format!("[ ok ] net: pid {} opened {} {}:{} (connection {})", pid, a(0), a(1), port, sid)); (format!("ok {}", sid), Vec::new()) }
+                Err((e, m)) => (net_err(e, &m), Vec::new()),
+            }
+        }
+        sysabi::CALL_NET_RECV => {
+            let (Some(sid), Some(max)) = (num(a(0)), num(a(1))) else { return (net_err(Errno::Inval, "bad connection id or size"), Vec::new()) };
+            match n.sock_recv(pid, sid, max as usize) { Ok((st, d)) => (format!("ok {} {}", d.len(), st), d), Err((e, m)) => (net_err(e, &m), Vec::new()) }
+        }
+        _ => {
+            let Some(sid) = num(a(0)) else { return (net_err(Errno::Inval, "bad connection id"), Vec::new()) };
+            match n.sock_close(pid, sid) { Ok(()) => (String::from("ok"), Vec::new()), Err((e, m)) => (net_err(e, &m), Vec::new()) }
+        }
+    }
+}
+
 /// Serves one `call` from a user process: runs the Aura call with the
 /// process's own credentials and sends back the folder/user header + output.
 fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
@@ -1410,6 +1445,22 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         let fid = String::from_utf8_lossy(fid).into_owned();
         let Some(acc) = con.s.accounts.iter().find(|a| a.uid == req.uid).cloned() else { proc::answer_call(&req, b"\0\x03call: unknown account"); return Vec::new(); };
         let line = con.s.file_write(&mut con.files, req.pid, &fid, bytes).unwrap_or_else(|e| e);
+        let body = format!("{}\n{}\n{}\n{}\0{}\n", con.s.cwd, acc.name, acc.home, if acc.admin { 1 } else { 0 }, line);
+        proc::answer_call(&req, body.as_bytes());
+        return Vec::new();
+    }
+    // Bytes sent on a network connection are not text either: the folder, the connection id, then raw bytes.
+    if id == sysabi::CALL_NET_SEND {
+        let mut it = d[1..].splitn(3, |&b| b == 0);
+        let (_, sid, bytes) = (it.next(), it.next().unwrap_or(&[]), it.next().unwrap_or(&[]));
+        let Some(acc) = con.s.accounts.iter().find(|a| a.uid == req.uid).cloned() else { proc::answer_call(&req, b"\0\x03call: unknown account"); return Vec::new(); };
+        let sid = core::str::from_utf8(sid).ok().and_then(|t| t.parse::<u32>().ok());
+        let line = match (net_allowed(req.pid), sid, con.s.host.hw.nic.as_mut()) {
+            (false, _, _) => net_err(proc::sysabi::Errno::Perm, "this program's filter has no network calls"),
+            (_, None, _) => net_err(proc::sysabi::Errno::Inval, "bad connection id"),
+            (_, _, None) => net_err(proc::sysabi::Errno::Pipe, "no network adapter"),
+            (true, Some(sid), Some(n)) => match n.sock_send(req.pid, sid, bytes) { Ok(k) => format!("ok {}", k), Err((e, m)) => net_err(e, &m) },
+        };
         let body = format!("{}\n{}\n{}\n{}\0{}\n", con.s.cwd, acc.name, acc.home, if acc.admin { 1 } else { 0 }, line);
         proc::answer_call(&req, body.as_bytes());
         return Vec::new();
@@ -1527,7 +1578,17 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
             if let Some(holder) = con.locks.write_blocked(&p, req.pid) { deny = Some(format!("{} is locked by process {}", p, holder)); }
         }
     }
-    let file_call = matches!(id, sysabi::CALL_FLOCK | sysabi::CALL_WATCH | sysabi::CALL_UNWATCH | sysabi::CALL_OPEN | sysabi::CALL_FREAD | sysabi::CALL_CLOSE | sysabi::CALL_LIST | sysabi::CALL_STAT);
+    let file_call = matches!(id, sysabi::CALL_FLOCK | sysabi::CALL_WATCH | sysabi::CALL_UNWATCH | sysabi::CALL_OPEN | sysabi::CALL_FREAD | sysabi::CALL_CLOSE | sysabi::CALL_LIST | sysabi::CALL_STAT
+        | sysabi::CALL_NET_OPEN | sysabi::CALL_NET_RECV | sysabi::CALL_NET_CLOSE);
+    // Network connections (ABI 1.16): the answer line, and for a receive the raw bytes after it.
+    if deny.is_none() && matches!(id, sysabi::CALL_NET_OPEN | sysabi::CALL_NET_RECV | sysabi::CALL_NET_CLOSE) {
+        let (line, bytes) = net_call(&mut con.s, req.pid, id, &args);
+        let mut body = format!("{}\n{}\n{}\n{}\0{}\n", con.s.cwd, con.s.me.name, con.s.me.home, if con.s.me.admin { 1 } else { 0 }, line).into_bytes();
+        body.extend_from_slice(&bytes);
+        proc::answer_call(&req, &body);
+        if !is_shell { con.s.me = saved.0; con.s.cwd = saved.1; }
+        return Vec::new();
+    }
     // Byte-stream files: the answer line, and for a read the raw bytes after it.
     if deny.is_none() && matches!(id, sysabi::CALL_OPEN | sysabi::CALL_FREAD | sysabi::CALL_CLOSE | sysabi::CALL_LIST | sysabi::CALL_STAT) {
         let a = |i: usize| args.get(i).copied().unwrap_or("");
@@ -1653,6 +1714,8 @@ impl Console {
     fn files_housekeeping(&mut self, now_ms: u64) {
         for pid in self.locks.pids() { if !proc::alive(pid) { self.locks.release(pid); } }
         if !self.files.open.is_empty() || !self.files.level.is_empty() { self.files.reap(proc::alive); }
+        // Network connections of processes that ended are closed.
+        if let Some(n) = self.s.host.hw.nic.as_mut() { if n.socks().iter().any(|x| !proc::alive(x.1)) { n.sock_reap(); } }
         let (granted, expired) = self.locks.service(now_ms);
         for r in granted { self.answer_later(&r, "ok"); }
         for (r, e) in expired {
@@ -2718,7 +2781,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     let mut installed = 0;
     {
         let _ = aush::seed::ensure_layout(&mut fs);
-        for (n, img) in [("appdemo", SAMPLE_APP), ("hello-tool", SAMPLE_TOOL), ("sandboxapp", SAMPLE_SANDBOX), ("hwcheck", SAMPLE_HWCHECK)] {
+        for (n, img) in [("appdemo", SAMPLE_APP), ("hello-tool", SAMPLE_TOOL), ("sandboxapp", SAMPLE_SANDBOX), ("hwcheck", SAMPLE_HWCHECK), ("nettest", SAMPLE_NETTEST)] {
             let path = format!("/System/Library/Packages/{}.aap", n);
             if fs.stat(&Cred::KERNEL, &path).is_ok() { let _ = fs.write_file(&Cred::KERNEL, &path, img, false); }
             else { let _ = fs.provision_file(&path, 0, aurafs::Sphere::System, aurafs::NodeKind::File, img); }

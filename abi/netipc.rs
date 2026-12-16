@@ -62,6 +62,25 @@ pub const VPN_STATUS: u64 = 3;
 pub const VPN_PING: u64 = 4;
 /// The tunnel's MTU: 1500 less the outer IPv4 (20), UDP (8) and WireGuard (32) headers.
 pub const VPN_MTU: usize = 1420;
+/// Application sockets (`CALL_NET_*`, ABI 1.16). The kernel keeps which process owns each id and checks
+/// permissions; netd knows only ids. Non-blocking: every op answers at once.
+/// `OP_SOCK_OPEN`: a = `SOCK_TCP` or `SOCK_UDP`, b = address, c = port. Answer: a = id.
+/// `OP_SOCK_SEND`: a = id; payload: the bytes. Answer: a = bytes taken.
+/// `OP_SOCK_RECV`: a = id, b = most bytes. Answer: the bytes; a = `SOCK_ST_*`.
+/// `OP_SOCK_CLOSE`: a = id.
+pub const OP_SOCK_OPEN: u32 = 10;
+pub const OP_SOCK_SEND: u32 = 11;
+pub const OP_SOCK_RECV: u32 = 12;
+pub const OP_SOCK_CLOSE: u32 = 13;
+pub const SOCK_TCP: u64 = 1;
+pub const SOCK_UDP: u64 = 2;
+pub const SOCK_ST_OPENING: u64 = 0;
+pub const SOCK_ST_OPEN: u64 = 1;
+pub const SOCK_ST_EOF: u64 = 2;
+pub const SOCK_ST_CLOSED: u64 = 3;
+/// How long a TCP connection may take to open, and how long a closing one may take to finish.
+pub const SOCK_CONNECT_MS: u64 = 10_000;
+pub const SOCK_LINGER_MS: u64 = 2_000;
 pub const ST_OK: u32 = 0;
 pub const ST_ERR: u32 = 1;
 

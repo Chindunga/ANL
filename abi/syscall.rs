@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 15;
+pub const ABI_MINOR: u32 = 16;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,8 +145,11 @@ pub const ALLOW_SOCKET: u32 = 1 << 6;
 pub const ALLOW_SERVICE: u32 = 1 << 7;
 /// Device driver calls (for processes the kernel granted a device).
 pub const ALLOW_DRIVER: u32 = 1 << 8;
+/// Network connections through the system service: the `CALL_NET_*` calls (ABI 1.16). They go through `call`,
+/// so a process needs `ALLOW_FILES` as well.
+pub const ALLOW_NET: u32 = 1 << 9;
 /// Every group; the set a process starts with.
-pub const ALLOW_ALL: u32 = (1 << 9) - 1;
+pub const ALLOW_ALL: u32 = (1 << 10) - 1;
 /// Profiles: pure computation that prints; a filter that also talks through the handles it was given; a local
 /// server that also takes socket connections.
 pub const PROFILE_COMPUTE: u32 = ALLOW_CONSOLE | ALLOW_MEMORY;
@@ -342,6 +345,28 @@ pub const SURF_KEY_DOWN: i32 = 5;
 pub const SURF_KEY_LEFT: i32 = 6;
 pub const SURF_KEY_RIGHT: i32 = 7;
 pub const SURF_KEY_TAB: i32 = 8;
+/// `CALL_NET_OPEN` proto, host, port (ABI 1.16): a network connection. `proto` is `tcp` (a stream to the
+/// host) or `udp` (datagrams to and from that one host and port). `host` is an IPv4 address or a name
+/// (resolved first). Answers `ok <id>` at once: a TCP connection may still be opening, so the state comes
+/// with each `CALL_NET_RECV`. Needs `ALLOW_NET` (and `ALLOW_FILES` for the call itself); an app needs the
+/// `network` permission. The firewall's outbound rules apply. At most `NET_OPEN_MAX` per process and
+/// `NET_SOCKS_MAX` in all. Errors: `Perm` (the filter lacks `ALLOW_NET`), `Acces` (an app without the
+/// `network` permission), `Inval`, `NoEnt` (name not found), `Again` (too many open), `Pipe` (no network).
+pub const CALL_NET_OPEN: u8 = 0xFB;
+/// `CALL_NET_SEND` id, then the raw bytes (the rest of the request after the zero byte that ends `id`, at most
+/// `NET_CHUNK_MAX`): answers `ok <n>`, the bytes taken now (0 while a TCP connection is still opening or its
+/// send buffer is full: try again). A UDP send is one datagram.
+pub const CALL_NET_SEND: u8 = 0xFC;
+/// `CALL_NET_RECV` id, max: answers `ok <n> <state>`, a newline, then `n` raw bytes (at most `max` and
+/// `NET_CHUNK_MAX`; for UDP one datagram, or nothing). `state` is `opening`, `open`, `eof` (the peer finished
+/// sending; what it sent has been read) or `closed` (refused, reset or timed out).
+pub const CALL_NET_RECV: u8 = 0xFD;
+/// `CALL_NET_CLOSE` id: closes the connection (TCP sends FIN). Answers `ok`. Connections a process left open
+/// are closed when it ends. Only the process that opened a connection can use or close it (`BadF` otherwise).
+pub const CALL_NET_CLOSE: u8 = 0xFE;
+pub const NET_OPEN_MAX: usize = 8;
+pub const NET_SOCKS_MAX: usize = 32;
+pub const NET_CHUNK_MAX: usize = 16 * 1024;
 pub const FILE_OPEN_MAX: usize = 8;
 pub const FILE_BYTES_MAX: usize = 32 << 20;
 pub const FILE_CHUNK_MAX: usize = 48 * 1024;

@@ -384,6 +384,54 @@ Not yet:
 - `_CST` C-states;
 - a fuzz target for the AML path.
 
+## Phase 5 §10.1 — Networking: the application socket API
+
+Programs open their own network connections through the system service (ABI 1.16). Before, only the shell's
+`net` call reached the network, one whole request and answer at a time.
+
+- **The calls.**
+  - `CALL_NET_OPEN` proto host port gives a connection id. A TCP connection may still be opening; its
+    state comes with every receive. `host` may be a name, resolved through netd's DNS cache.
+  - `CALL_NET_SEND` id + bytes answers how many bytes were taken (0 while opening or full).
+  - `CALL_NET_RECV` id max answers the bytes and the state: `opening`, `open`, `eof` or `closed`.
+  - `CALL_NET_CLOSE` id closes it.
+
+  The calls are non-blocking; netd answers each at once. The userland library wraps them as `net_open`,
+  `net_send`, `net_recv` and `net_close` (`NetConn`, `NetState`).
+- **Where things run.** netd (ring 3) keeps the smoltcp sockets and knows only ids. The kernel keeps
+  which process owns each id. Only the owner can send, receive or close (`BadF` otherwise). A process's
+  connections are closed when it ends, and they go with netd if it restarts. Limits: 8 per process, 32 in
+  all (`Again`).
+- **Enforcement** comes from three layers:
+  - The system-call filter has a new group, `ALLOW_NET` (`Perm` without it).
+  - An app must declare and be granted the `network` permission (`Acces` otherwise). It is the same
+    permission as the `net` call, with the same prompts and `permit`/`policy`.
+  - The firewall's outbound rules apply to the frames.
+
+  Opened connections are logged (`[ ok ] net: pid N opened tcp a.b.c.d:port`). Filter refusals are logged
+  as `[deny]`.
+- **Tests.** The main QEMU suite installs the `nettest` app package (declares `network`) and runs it. It
+  checks:
+  - an HTTP request to the host's web server, read to `eof`;
+  - a UDP exchange with the host's echo server;
+  - a refused port reporting `closed`;
+  - bad protocol, port and host name;
+  - another id not being usable;
+  - the per-process limit and that closing frees room;
+  - the filter group;
+  - the kernel closing a connection left open when the program ends.
+
+  The sandbox suite checks that `sandboxapp`, which does not declare `network`, is refused.
+
+Not yet (rest of §10.1):
+- listening sockets for programs;
+- connection tracking and a stateful firewall;
+- IPv6;
+- TLS;
+- interface configuration beyond DHCP;
+- Wi-Fi;
+- malformed-packet and congestion tests of the stack.
+
 ## Coordinated workstream: graphics
 
 | Stage ([GRAPHICS.md](GRAPHICS.md)) | Status |

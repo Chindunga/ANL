@@ -227,6 +227,10 @@ pub struct Net {
     rx_wr: u32, tx_rd: u32, log_rd: u32, fetch_ack: u32, req_seq: u32,
     restarts: u32,
     ended_at: u64,
+    /// Program connections (`CALL_NET_*`): (netd's id, the owning pid).
+    socks: Vec<(u32, u32)>,
+    /// Connections opened by programs since boot, and refused by the filter or permissions.
+    pub socks_opened: u64,
 }
 
 fn image() -> Option<&'static [u8]> { crate::PROGRAMS.iter().find(|(n, _)| *n == "netd").map(|(_, i)| *i) }
@@ -246,7 +250,7 @@ fn wait_until(pid: u32, ms: u64, mut done: impl FnMut() -> bool) -> bool {
 impl Net {
     pub fn new(nic: UserNic) -> Net {
         let mut n = Net { nic, ip: [0; 4], prefix: 0, router: [0; 4], dns_server: [0; 4], server: [0; 4], lease: None, events: Vec::new(), serve: None,
-            firewall: Firewall::default(), tx_bad: 0, asked: 0, ask_us: 0, ask_max_us: 0, pid: 0, ctl: 0, rx_wr: 0, tx_rd: 0, log_rd: 0, fetch_ack: 0, req_seq: 0, restarts: 0, ended_at: 0 };
+            firewall: Firewall::default(), tx_bad: 0, asked: 0, ask_us: 0, ask_max_us: 0, pid: 0, ctl: 0, rx_wr: 0, tx_rd: 0, log_rd: 0, fetch_ack: 0, req_seq: 0, restarts: 0, ended_at: 0, socks: Vec::new(), socks_opened: 0 };
         if let Err(e) = n.start() { n.events.push(format!("net: the network service did not start: {}", e)); }
         n
     }
@@ -293,6 +297,8 @@ impl Net {
         for l in proc::take_lines(self.pid) { self.events.push(l); }
         if proc::alive(self.pid) { let _ = proc::end(self.pid, 0, true); }
         self.events.push(format!("net: the network service {}", why));
+        // Its connections went with it.
+        self.socks.clear();
         self.pid = 0;
         self.ip = [0; 4];
         self.ended_at = now_ms();
@@ -438,6 +444,68 @@ impl Net {
         }
         Ok(([a.resp_a, a.resp_b, a.resp_c], data))
     }
+
+    /// Opens a connection for process `pid` (`CALL_NET_OPEN`); permissions were checked by the caller.
+    pub fn sock_open(&mut self, pid: u32, udp: bool, host: &str, port: u16) -> Result<u32, (sysabi::Errno, String)> {
+        use sysabi::Errno;
+        self.sock_reap();
+        if self.socks.iter().filter(|s| s.1 == pid).count() >= sysabi::NET_OPEN_MAX || self.socks.len() >= sysabi::NET_SOCKS_MAX {
+            return Err((Errno::Again, String::from("too many connections open")));
+        }
+        if port == 0 { return Err((Errno::Inval, String::from("bad port"))); }
+        let addr = match parse_ip(host) {
+            Some(a) => a,
+            None => {
+                if host.is_empty() || host.len() > 253 || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') { return Err((Errno::Inval, String::from("bad host name"))); }
+                let d = self.resolve(host).map_err(|e| (Errno::NoEnt, e))?;
+                *d.addrs.first().ok_or((Errno::NoEnt, format!("{}: no address", host)))?
+            }
+        };
+        let proto = if udp { ipc::SOCK_UDP } else { ipc::SOCK_TCP };
+        let (v, _) = self.ask(ipc::OP_SOCK_OPEN, [proto, ipc::addr_arg(addr), port as u64], &[], 1000).map_err(|e| (Errno::Pipe, e))?;
+        let id = v[0] as u32;
+        self.socks.push((id, pid));
+        self.socks_opened += 1;
+        Ok(id)
+    }
+
+    fn owned(&self, pid: u32, id: u32) -> Result<(), (sysabi::Errno, String)> {
+        if self.socks.iter().any(|s| *s == (id, pid)) { Ok(()) } else { Err((sysabi::Errno::BadF, String::from("no such connection"))) }
+    }
+
+    pub fn sock_send(&mut self, pid: u32, id: u32, data: &[u8]) -> Result<usize, (sysabi::Errno, String)> {
+        self.owned(pid, id)?;
+        let data = &data[..data.len().min(sysabi::NET_CHUNK_MAX)];
+        self.ask(ipc::OP_SOCK_SEND, [id as u64, 0, 0], data, 1000).map(|(v, _)| v[0] as usize).map_err(|e| (sysabi::Errno::Pipe, e))
+    }
+
+    /// (state word, bytes) for `CALL_NET_RECV`.
+    pub fn sock_recv(&mut self, pid: u32, id: u32, max: usize) -> Result<(&'static str, Vec<u8>), (sysabi::Errno, String)> {
+        self.owned(pid, id)?;
+        let (v, d) = self.ask(ipc::OP_SOCK_RECV, [id as u64, max.min(sysabi::NET_CHUNK_MAX) as u64, 0], &[], 1000).map_err(|e| (sysabi::Errno::Pipe, e))?;
+        let st = match v[0] { ipc::SOCK_ST_OPENING => "opening", ipc::SOCK_ST_OPEN => "open", ipc::SOCK_ST_EOF => "eof", _ => "closed" };
+        Ok((st, d))
+    }
+
+    pub fn sock_close(&mut self, pid: u32, id: u32) -> Result<(), (sysabi::Errno, String)> {
+        self.owned(pid, id)?;
+        self.socks.retain(|s| *s != (id, pid));
+        let _ = self.ask(ipc::OP_SOCK_CLOSE, [id as u64, 0, 0], &[], 1000);
+        Ok(())
+    }
+
+    /// Closes the connections of processes that ended.
+    pub fn sock_reap(&mut self) {
+        let dead: Vec<(u32, u32)> = self.socks.iter().filter(|s| !proc::alive(s.1)).copied().collect();
+        for (id, pid) in dead {
+            crate::serial::write_line(&format!("[ ok ] net: closed connection {} of ended process {}", id, pid));
+            self.socks.retain(|s| s.0 != id);
+            let _ = self.ask(ipc::OP_SOCK_CLOSE, [id as u64, 0, 0], &[], 1000);
+        }
+    }
+
+    /// Open program connections: (id, pid).
+    pub fn socks(&self) -> &[(u32, u32)] { &self.socks }
 
     /// Waits for the first DHCP lease.
     pub fn dhcp(&mut self, ms: u64) -> bool {

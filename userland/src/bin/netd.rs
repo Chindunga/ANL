@@ -138,6 +138,11 @@ struct Cached { name: String, addrs: Vec<[u8; 4]>, until: u64 }
 struct Conn { h: SocketHandle, req: Vec<u8>, out: Vec<u8>, sent: usize, closing: bool, peer: String, waiting: Option<(String, String, u32)> }
 struct Server { port: u16, conns: Vec<Conn>, hits: u64 }
 
+/// A program's connection (`CALL_NET_*`): the kernel names it by id and keeps who owns it.
+struct AppSock { id: u32, h: SocketHandle, udp: Option<(IpAddress, u16)>, closing: Option<u64> }
+/// Most program connections netd keeps (the kernel's limit is the same).
+const APP_SOCKS: usize = 32;
+
 struct Net {
     rings: Rings,
     iface: Interface,
@@ -155,6 +160,8 @@ struct Net {
     fetch_base: *const u8,
     fetch_seq: u32,
     vpn: Option<Vpn>,
+    apps: Vec<AppSock>,
+    next_sock: u32,
 }
 
 impl Net {
@@ -319,6 +326,121 @@ impl Net {
         self.poll();
         self.sockets.remove(h);
         r
+    }
+
+    /// Opens a program's connection; TCP starts connecting and the state comes with each receive.
+    fn sock_open(&mut self, proto: u64, dst: [u8; 4], port: u16) -> Result<u32, String> {
+        if self.apps.len() >= APP_SOCKS { return Err(String::from("too many connections")); }
+        if port == 0 || dst == [0; 4] || dst[0] == 127 || dst[0] >= 224 { return Err(String::from("bad address or port")); }
+        if self.ip == [0; 4] { return Err(String::from("no network address yet")); }
+        let lp = self.port();
+        let (h, udp) = match proto {
+            ipc::SOCK_TCP => {
+                let mut s = tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; 65535]), tcp::SocketBuffer::new(vec![0u8; 32768]));
+                s.set_timeout(Some(Duration::from_millis(ipc::SOCK_CONNECT_MS)));
+                s.connect(self.iface.context(), (v4(dst), port), lp).map_err(|e| format!("connect: {:?}", e))?;
+                (self.sockets.add(s), None)
+            }
+            ipc::SOCK_UDP => {
+                let mk = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0u8; 32768]);
+                let mut s = udp::Socket::new(mk(), mk());
+                s.bind(lp).map_err(|e| format!("bind: {:?}", e))?;
+                (self.sockets.add(s), Some((v4(dst), port)))
+            }
+            _ => return Err(String::from("unknown protocol")),
+        };
+        let id = self.next_sock;
+        self.next_sock = self.next_sock.wrapping_add(1).max(1);
+        self.apps.push(AppSock { id, h, udp, closing: None });
+        self.poll();
+        Ok(id)
+    }
+
+    fn app(&self, id: u32) -> Result<usize, String> {
+        self.apps.iter().position(|s| s.id == id && s.closing.is_none()).ok_or_else(|| String::from("no such connection"))
+    }
+
+    fn sock_send(&mut self, id: u32, data: &[u8]) -> Result<usize, String> {
+        let i = self.app(id)?;
+        let (h, udp) = (self.apps[i].h, self.apps[i].udp);
+        let n = match udp {
+            Some(to) => {
+                let s = self.sockets.get_mut::<udp::Socket>(h);
+                if !s.can_send() { 0 } else { s.send_slice(data, to).map_err(|e| format!("send: {:?}", e))?; data.len() }
+            }
+            None => {
+                let s = self.sockets.get_mut::<tcp::Socket>(h);
+                if !s.is_open() { return Err(String::from("the connection is closed")); }
+                if s.can_send() { s.send_slice(data).unwrap_or(0) } else { 0 }
+            }
+        };
+        self.poll();
+        Ok(n)
+    }
+
+    fn sock_recv(&mut self, id: u32, max: usize) -> Result<(u64, Vec<u8>), String> {
+        self.poll();
+        let i = self.app(id)?;
+        let (h, udp) = (self.apps[i].h, self.apps[i].udp);
+        let max = max.min(ipc::RESP_MAX);
+        match udp {
+            Some((addr, port)) => {
+                let s = self.sockets.get_mut::<udp::Socket>(h);
+                // Only datagrams from the host and port the program named.
+                while let Ok((b, m)) = s.recv() {
+                    if m.endpoint.addr == addr && m.endpoint.port == port { return Ok((ipc::SOCK_ST_OPEN, b[..b.len().min(max)].to_vec())); }
+                }
+                Ok((ipc::SOCK_ST_OPEN, Vec::new()))
+            }
+            None => {
+                let s = self.sockets.get_mut::<tcp::Socket>(h);
+                let mut data = Vec::new();
+                while data.len() < max && s.can_recv() {
+                    let mut buf = [0u8; 4096];
+                    let want = (max - data.len()).min(buf.len());
+                    match s.recv_slice(&mut buf[..want]) { Ok(0) | Err(_) => break, Ok(k) => data.extend_from_slice(&buf[..k]) }
+                }
+                let state = s.state();
+                let st = if state == tcp::State::SynSent || state == tcp::State::SynReceived { ipc::SOCK_ST_OPENING }
+                    else if s.may_recv() || s.can_recv() { ipc::SOCK_ST_OPEN }
+                    else if matches!(state, tcp::State::CloseWait | tcp::State::LastAck | tcp::State::TimeWait | tcp::State::Closing) { ipc::SOCK_ST_EOF }
+                    // Refused, reset or timed out.
+                    else if state == tcp::State::Closed { ipc::SOCK_ST_CLOSED }
+                    else { ipc::SOCK_ST_EOF };
+                Ok((st, data))
+            }
+        }
+    }
+
+    /// Closes a program's connection: TCP sends FIN and lingers briefly, UDP goes at once.
+    fn sock_close(&mut self, id: u32) {
+        let Some(i) = self.apps.iter().position(|s| s.id == id) else { return };
+        let now = uptime_ms();
+        match self.apps[i].udp {
+            Some(_) => { let h = self.apps.remove(i).h; self.sockets.remove(h); }
+            None => { self.sockets.get_mut::<tcp::Socket>(self.apps[i].h).close(); self.apps[i].closing = Some(now); }
+        }
+        self.poll();
+    }
+
+    /// Frees closed program connections once their FIN exchange is done (or the linger time passed).
+    fn sock_tidy(&mut self) {
+        let now = uptime_ms();
+        let mut i = 0;
+        while i < self.apps.len() {
+            let a = &self.apps[i];
+            if let Some(at) = a.closing {
+                let s = self.sockets.get_mut::<tcp::Socket>(a.h);
+                if !s.is_open() || now.saturating_sub(at) > ipc::SOCK_LINGER_MS {
+                    s.abort();
+                    let h = self.apps.remove(i).h;
+                    self.poll();
+                    self.sockets.remove(h);
+                    continue;
+                }
+            }
+            i += 1;
+        }
     }
 
     fn ping(&mut self, dst: [u8; 4], seq: u16) -> Option<u64> {
@@ -519,6 +641,10 @@ impl Net {
             }
             ipc::OP_DNS_FLUSH => { self.dns_cache.clear(); Ok((0, 0, 0, Vec::new())) }
             ipc::OP_VPN => self.vpn_request(a, b, &payload),
+            ipc::OP_SOCK_OPEN => self.sock_open(a, ipc::arg_addr(b), c as u16).map(|id| (id as u64, 0, 0, Vec::new())),
+            ipc::OP_SOCK_SEND => self.sock_send(a as u32, &payload).map(|n| (n as u64, 0, 0, Vec::new())),
+            ipc::OP_SOCK_RECV => self.sock_recv(a as u32, b as usize).map(|(st, d)| (st, 0, 0, d)),
+            ipc::OP_SOCK_CLOSE => { self.sock_close(a as u32); Ok((0, 0, 0, Vec::new())) }
             _ => Err(String::from("unknown request")),
         };
         let (status, vals, data) = match r { Ok((x, y, z, d)) => (ipc::ST_OK, (x, y, z), d), Err(e) => (ipc::ST_ERR, (0, 0, 0), e.into_bytes()) };
@@ -773,17 +899,20 @@ extern "C" fn run() -> ! {
     let mut sockets = SocketSet::new(Vec::new());
     let dhcp = sockets.add(dhcpv4::Socket::new());
     let mut net = Net { rings, iface, sockets, dhcp, dns: Vec::new(), rng: seed | 1, ip: [0; 4], dns_cache: Vec::new(), dns_hits: 0, dns_misses: 0,
-        next_port: 49152 + (seed as u16 & 0x3FFF), serve: None, lines: alloc::collections::VecDeque::new(), fetch_base: fetch, fetch_seq: 0, vpn: None };
+        next_port: 49152 + (seed as u16 & 0x3FFF), serve: None, lines: alloc::collections::VecDeque::new(), fetch_base: fetch, fetch_seq: 0, vpn: None,
+        apps: Vec::new(), next_sock: 1 };
     put!(state, ipc::STATE_READY);
     loop {
         net.poll();
         net.serve_step();
         net.request(&mut done, req, resp);
+        net.sock_tidy();
         net.poll();
         net.publish();
         let delay = net.iface.poll_delay(now(), &net.sockets).map_or(IDLE_MS, |d| d.total_millis()).clamp(1, IDLE_MS);
         // A connection waiting for a file or with data still to send is looked at again soon.
-        let busy = net.serve.as_ref().is_some_and(|s| s.conns.iter().any(|c| c.waiting.is_some() || (c.sent < c.out.len())));
+        let busy = net.serve.as_ref().is_some_and(|s| s.conns.iter().any(|c| c.waiting.is_some() || (c.sent < c.out.len())))
+            || net.apps.iter().any(|a| a.closing.is_some());
         wait_kernel(if busy { delay.min(5) } else { delay }, &mut b);
     }
 }

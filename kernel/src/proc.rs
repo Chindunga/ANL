@@ -3279,6 +3279,11 @@ pub fn sandbox(pid: u32, allow: u32, veil: Option<apppkg::Veil>) {
     })
 }
 
+/// The system-call groups `pid` may use (`ALLOW_*`); none for a process that is gone.
+pub fn allow_of(pid: u32) -> u32 {
+    without_interrupts(|| { let mut s = SCHED.lock(); find(&mut s, pid).map_or(0, |t| t.allow) })
+}
+
 /// The path limits of `pid`, if it has any.
 pub fn veil_of(pid: u32) -> Option<alloc::sync::Arc<apppkg::Veil>> {
     without_interrupts(|| { let mut s = SCHED.lock(); find(&mut s, pid).and_then(|t| t.veil.clone()) })
@@ -3571,9 +3576,9 @@ pub fn list() -> Vec<String> {
 /// path limits, the permissions its app package declared, and the device a driver was granted. Grants are
 /// read from the scheduler and the driver table, so the view is what the kernel enforces at this moment.
 pub fn rights() -> Vec<String> {
-    const NAMES: [(u32, &str); 9] = [(sysabi::ALLOW_CONSOLE, "console"), (sysabi::ALLOW_MEMORY, "memory"), (sysabi::ALLOW_FILES, "files"),
+    const NAMES: [(u32, &str); 10] = [(sysabi::ALLOW_CONSOLE, "console"), (sysabi::ALLOW_MEMORY, "memory"), (sysabi::ALLOW_FILES, "files"),
         (sysabi::ALLOW_PROC, "proc"), (sysabi::ALLOW_SIGNAL, "signal"), (sysabi::ALLOW_IPC, "ipc"), (sysabi::ALLOW_SOCKET, "socket"),
-        (sysabi::ALLOW_SERVICE, "service"), (sysabi::ALLOW_DRIVER, "driver")];
+        (sysabi::ALLOW_SERVICE, "service"), (sysabi::ALLOW_DRIVER, "driver"), (sysabi::ALLOW_NET, "net")];
     let rows: Vec<(u32, String, u32, bool, Option<(usize, bool)>, Option<u16>)> = without_interrupts(|| {
         let s = SCHED.lock();
         s.tasks.iter().flatten().filter(|t| !t.idle && t.pid != 0 && t.state != State::Dead)

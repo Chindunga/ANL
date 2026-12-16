@@ -467,6 +467,103 @@ pub fn fs_unwatch(h: u32) -> Result<(), Errno> {
     file_request(sysabi::CALL_UNWATCH, &[dec(h as u64, &mut b)])
 }
 
+/// A network connection (ABI 1.16, `CALL_NET_*`). The process that opened it is the only one that can use
+/// it; it is closed when the process ends.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NetConn(pub u32);
+/// A connection's state, as each [`net_recv`] reports it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NetState { Opening, Open, Eof, Closed }
+/// Largest piece [`net_send`] and [`net_recv`] move in one call.
+pub const NET_PIECE: usize = 4096;
+
+/// Sends a network request and returns (the answer line's start and end in `out`, the answer's length).
+fn net_request(req: &[u8], out: &mut [u8]) -> Result<(usize, usize, usize), Errno> {
+    let got = call(req, out).min(out.len());
+    let body = &out[..got];
+    let z = body.iter().position(|&b| b == 0).ok_or(Errno::Inval)?;
+    let mut start = z + 1;
+    if body.get(start) == Some(&3) { start += 1; }
+    let end = body[start..].iter().position(|&b| b == b'\n').map_or(got, |e| start + e);
+    let line = &body[start..end];
+    if line.starts_with(b"ok") { return Ok((start, end, got)); }
+    let num = line.iter().take_while(|b| b.is_ascii_digit()).fold(0u64, |v, b| v * 10 + (b - b'0') as u64);
+    Err(Errno::from_ret(num.wrapping_neg()).unwrap_or(Errno::Inval))
+}
+fn ok_num(line: &[u8], word: usize) -> Option<u64> {
+    let w = line.split(|&b| b == b' ').nth(word)?;
+    if w.is_empty() || !w.iter().all(|b| b.is_ascii_digit()) { return None; }
+    Some(w.iter().fold(0u64, |v, b| v * 10 + (b - b'0') as u64))
+}
+/// Opens a connection: `proto` is "tcp" or "udp"; `host` an IPv4 address or a name. A TCP connection may still
+/// be opening when this returns; [`net_recv`] tells when it is open.
+pub fn net_open(proto: &str, host: &str, port: u16) -> Result<NetConn, Errno> {
+    let mut b = [0u8; 20];
+    let p = dec(port as u64, &mut b);
+    let mut req = [0u8; 320];
+    let parts: [&[u8]; 4] = [b"", proto.as_bytes(), host.as_bytes(), p];
+    let mut n = 0;
+    req[n] = sysabi::CALL_NET_OPEN; n += 1;
+    for (i, a) in parts.iter().enumerate() {
+        if n + 1 + a.len() > req.len() { return Err(Errno::TooBig); }
+        if i > 0 { req[n] = 0; n += 1; }
+        req[n..n + a.len()].copy_from_slice(a); n += a.len();
+    }
+    let mut out = [0u8; 512];
+    let (s, e, _) = net_request(&req[..n], &mut out)?;
+    ok_num(&out[s..e], 1).map(|id| NetConn(id as u32)).ok_or(Errno::Inval)
+}
+/// Sends up to [`NET_PIECE`] bytes; returns how many were taken (0: still opening, or the buffer is full).
+pub fn net_send(c: NetConn, data: &[u8]) -> Result<usize, Errno> {
+    let mut b = [0u8; 20];
+    let id = dec(c.0 as u64, &mut b);
+    let data = &data[..data.len().min(NET_PIECE)];
+    let mut req = [0u8; NET_PIECE + 32];
+    let mut n = 0;
+    req[n] = sysabi::CALL_NET_SEND; n += 1;
+    req[n] = 0; n += 1; // no folder
+    req[n..n + id.len()].copy_from_slice(id); n += id.len();
+    req[n] = 0; n += 1;
+    req[n..n + data.len()].copy_from_slice(data); n += data.len();
+    let mut out = [0u8; 512];
+    let (s, e, _) = net_request(&req[..n], &mut out)?;
+    ok_num(&out[s..e], 1).map(|k| k as usize).ok_or(Errno::Inval)
+}
+/// Takes what has arrived, up to `buf.len()` (and [`NET_PIECE`]) bytes; a UDP datagram at a time.
+pub fn net_recv(c: NetConn, buf: &mut [u8]) -> Result<(usize, NetState), Errno> {
+    let mut b1 = [0u8; 20];
+    let mut b2 = [0u8; 20];
+    let id = dec(c.0 as u64, &mut b1);
+    let max = dec(buf.len().min(NET_PIECE) as u64, &mut b2);
+    let mut req = [0u8; 64];
+    let mut n = 0;
+    req[n] = sysabi::CALL_NET_RECV; n += 1;
+    for (i, a) in [&b""[..], id, max].iter().enumerate() {
+        if i > 0 { req[n] = 0; n += 1; }
+        req[n..n + a.len()].copy_from_slice(a); n += a.len();
+    }
+    let mut out = [0u8; NET_PIECE + 512];
+    let (s, e, got) = net_request(&req[..n], &mut out)?;
+    let line = &out[s..e];
+    let k = ok_num(line, 1).ok_or(Errno::Inval)? as usize;
+    let state = match line.split(|&b| b == b' ').nth(2) { Some(b"opening") => NetState::Opening, Some(b"open") => NetState::Open, Some(b"eof") => NetState::Eof, _ => NetState::Closed };
+    let data = &out[(e + 1).min(got)..got];
+    let k = k.min(data.len()).min(buf.len());
+    buf[..k].copy_from_slice(&data[..k]);
+    Ok((k, state))
+}
+/// Closes a connection (TCP sends FIN).
+pub fn net_close(c: NetConn) -> Result<(), Errno> {
+    let mut b = [0u8; 20];
+    let id = dec(c.0 as u64, &mut b);
+    let mut req = [0u8; 32];
+    let n = 2 + id.len();
+    req[0] = sysabi::CALL_NET_CLOSE; req[1] = 0;
+    req[2..n].copy_from_slice(id);
+    let mut out = [0u8; 512];
+    net_request(&req[..n], &mut out).map(|_| ())
+}
+
 /// App surfaces (ABI 1.15, `CALL_SURFACE`): sends a surface request and reads its status line: `ok`, `ok <n>`
 /// (returns n, 0 for a plain `ok`), or an errno.
 fn surface_request(req: &[u8]) -> Result<u32, Errno> {

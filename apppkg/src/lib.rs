@@ -121,7 +121,10 @@ pub fn need(id: u8) -> Need {
         0x40 | 0x41 | 0x45 | 0x75 | 0x70 | 0x71 | 0x72 | 0x79 | 0x64 | 0x63 => Perm(Perms::SYSTEM_INFO),
         // run, tasks, end
         0x60 | 0x61 | 0x62 => Perm(Perms::PROCESSES),
-        0x73 => Perm(Perms::NETWORK),
+        // net, and opening a network connection (CALL_NET_OPEN)
+        0x73 | 0xFB => Perm(Perms::NETWORK),
+        // sending, receiving and closing on a connection the process opened (the kernel checks the owner)
+        0xFC | 0xFD | 0xFE => Free,
         // open, shut, wins, theme
         0x50 | 0x51 | 0x52 | 0x53 => Perm(Perms::DESKTOP),
         _ => Never,

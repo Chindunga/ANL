@@ -1,4 +1,4 @@
-# System calls (ABI 1.15)
+# System calls (ABI 1.16)
 
 Generated from `abi/syscall.rs` by `tools/abidoc` (`cargo run -p aurora-abidoc > docs/SYSCALLS.md`); do not edit by hand.
 `cargo test -p aurora-abidoc` fails when this file is out of date.
@@ -156,3 +156,4 @@ Calls from ABI 1.1 on return `-errno` (two's complement) on failure; any of the 
 | `socket` | `1 << 6` | Local sockets: `sock_listen`, `sock_connect`, `sock_accept`. |
 | `service` | `1 << 7` | The service manager's `svc_report`. |
 | `driver` | `1 << 8` | Device driver calls (for processes the kernel granted a device). |
+| `net` | `1 << 9` | Network connections through the system service: the `CALL_NET_*` calls (ABI 1.16). They go through `call`, so a process needs `ALLOW_FILES` as well. |

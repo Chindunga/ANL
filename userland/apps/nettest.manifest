@@ -1,0 +1,7 @@
+name=nettest
+version=1.0.0
+abi=1
+kind=app
+title=Network Test
+summary=Opens TCP and UDP connections through the system service to test them
+permissions=network

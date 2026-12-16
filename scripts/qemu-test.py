@@ -2593,7 +2593,7 @@ def sandbox_smoke():
                     "the file service will not open a system file for it", "the file service will not list a system folder for it",
                     "the file service will not describe a system file for it", "the file service refuses .. out of its paths",
                     "the shell's read call is refused on a system file", "the shell's delete call is refused on a system file",
-                    "the shell's run call is refused (no programs outside the sandbox)", "the shell's grant call is refused (no permissions for itself)",
+                    "the shell's run call is refused (no programs outside the sandbox)", "the shell's grant call is refused (no permissions for itself)", "a network connection is refused without the network permission",
                     "a signal to the program that started it is refused", "a program it starts has the same limits"]:
             if not re.search(r"sandboxapp: " + re.escape(pat) + r" ok", text): failures.append(f"sandboxapp: {pat}")
         require(r"escapekid: after exec the limits are kept ok", n, 30)
@@ -4111,6 +4111,20 @@ time.sleep(0.5); q.shot("11-usb-net")
 q.run("wipe")
 dns_check(q)
 q.run("net udp 10.0.2.2 7777 aurora", r"out: [^\n]*echo: aurora")
+# Roadmap 10.1: programs open their own connections (ABI 1.16, CALL_NET_*).
+# nettest is an app package that declares the network permission.
+q.run("pkg install nettest", r"out: [^\n]*installed[^\n]*nettest")
+q.run("permit nettest all", r"out: [^\n]*nettest may now use")
+n = q.mark(); q.run("run nettest"); wait_for(r"nettest: done", n, 90)
+nt = log()[n:]
+for pat in ["a TCP connection opens", "the request is sent", "the answer is an HTTP 200", "the body arrives", "the end of the answer shows as eof",
+            "closing works", "a closed connection is gone", "a datagram is sent", "the echo comes back", "a refused connection reports closed",
+            "an unknown protocol is refused", "port 0 is refused", "a bad host name is refused", "another connection id is not ours",
+            "a process may hold the most connections", "one more is refused with Again", "closing makes room again", "the filter's network group is required"]:
+    if not re.search(r"nettest: " + re.escape(pat) + r" ok", nt): failures.append(f"nettest: {pat}")
+if not re.search(r"\[ ok \] net: pid \d+ opened tcp 10\.0\.2\.2:8080 \(connection \d+\)", nt): failures.append("nettest: no log line for an opened connection")
+if not re.search(r"\[deny\] pid \d+: network call 0xfb outside its system-call filter", nt): failures.append("nettest: no deny line for the filter")
+wait_for(r"\[ ok \] net: closed connection \d+ of ended process \d+", n, 15)
 q.run("net get 10.0.2.2 8080 /hello.txt", r"out: [^\n]*Hello from the host web server")
 time.sleep(0.5); q.shot("13-network")
 q.run("wipe")

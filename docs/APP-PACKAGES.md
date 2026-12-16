@@ -166,7 +166,7 @@ minus anything the administrator has blocked.
 | `search` | `seek`, `index` |
 | `system.info` | `sys`, `mem`, `log`, `cpu`, `devices`, `drives`, `usb`, `drivers`, `trust`, `progs` |
 | `processes` | `run`, `tasks`, `end` |
-| `network` | `net` |
+| `network` | `net`, and opening network connections (`CALL_NET_OPEN`, ABI 1.16; sending, receiving and closing need nothing more, only the process that opened a connection can use it) |
 | `desktop` | `open`, `shut`, `wins`, `theme` |
 
 Never available to apps, even if declared: accounts and PINs, power and

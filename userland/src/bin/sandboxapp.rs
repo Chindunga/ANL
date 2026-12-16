@@ -24,6 +24,8 @@ fn main() -> i32 {
     ok("the shell's delete call is refused on a system file", refused(&[0x18], &[b"/etc/aura/users"]));
     ok("the shell's run call is refused (no programs outside the sandbox)", refused(&[0x60], &[b"hello"]));
     ok("the shell's grant call is refused (no permissions for itself)", refused(&[0x78], &[b"sandboxapp", b"files.write"]));
+    // Network connections need the network permission, which this app does not declare (ABI 1.16).
+    ok("a network connection is refused without the network permission", net_open("tcp", "10.0.2.2", 8080).err() == Some(Errno::Acces));
     ok("a signal to the program that started it is refused", kill(syscall(SYS_GETID, ID_PARENT, 0) as u32) == Err(Errno::Perm));
     // A child it starts keeps its limits (no escape by spawning).
     let child = spawn("escapekid").and_then(wait);
