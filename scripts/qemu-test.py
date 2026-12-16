@@ -2517,8 +2517,17 @@ def sandbox_smoke():
         text = log()[n:]
         if not re.search(r"proc: spawned app sandboxapp [^\n]*sandbox app", text): failures.append("sandboxapp was not started in the app sandbox")
         for pat in ["it starts with locked path limits", "it starts without drivers, service reports or signals", "signals to other processes are refused",
-                    "a file outside its paths is refused by the kernel", "its paths cannot be widened"]:
+                    "a file outside its paths is refused by the kernel", "its paths cannot be widened",
+                    # Escape attempts (roadmap 7.3).
+                    "a path that climbs out with .. is refused", "its system-call filter cannot be widened",
+                    "the file service will not open a system file for it", "the file service will not list a system folder for it",
+                    "the file service will not describe a system file for it", "the file service refuses .. out of its paths",
+                    "the shell's read call is refused on a system file", "the shell's delete call is refused on a system file",
+                    "the shell's run call is refused (no programs outside the sandbox)", "the shell's grant call is refused (no permissions for itself)",
+                    "a signal to the program that started it is refused", "a program it starts has the same limits"]:
             if not re.search(r"sandboxapp: " + re.escape(pat) + r" ok", text): failures.append(f"sandboxapp: {pat}")
+        require(r"escapekid: after exec the limits are kept ok", n, 30)
+        if re.search(r"sandboxapp: [^\n]*BAD", log()[n:]): failures.append("sandboxapp: an escape attempt was not refused")
         # The shell itself has no limits.
         q.run('read "/home/alice/Library/Application Support/veiltest/outside.txt"', r"out: outside")
     finally:

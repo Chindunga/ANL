@@ -162,6 +162,29 @@ zero. Regression tests for each case run in the release gate (`fuzz` crate tests
 Not yet: a schedule. Targets run by hand (`cargo fuzz run <target>`), not continuously, and there are no
 coverage trend records.
 
+## Phase 2 §7.3 — Application sandboxing (escape tests)
+
+`sandboxapp` starts as an app with locked path limits (the veil) and no driver, service or signal calls. It
+then tries to get out by each route an app has. Every attempt must be refused where the boundary is enforced,
+and the sandbox suite fails on any `BAD` line.
+
+| Route | Attempt | Boundary that refuses it |
+|---|---|---|
+| Direct file mapping | `mmap_file` of `/etc/aura/users` | Kernel veil check (`Acces`) |
+| Path traversal | `mmap_file("/public/../etc/aura/users")` | Kernel rejects any `..` before the veil (`Inval`) |
+| Widening the limits | `unveil("/")`; `restrict(ALLOW_ALL)` | Locked veil (`Perm`); the filter can only narrow |
+| Delegation through the file service | open, list and stat `/etc`; open through `..` | File service checks the caller's veil and app rights |
+| Delegation through shell calls | read, delete, run, grant | `apppkg::check` (veil first, then permissions) |
+| Signals | `kill` of the parent and of pid 1 | No signal right (`Perm`) |
+| Inheritance by spawn | `escapekid` checks its own limits | The child inherits the veil and filter, locked |
+| Inheritance by exec | `exec` into `escapekid` | Limits survive exec |
+
+Found: none of the routes got through. The one failed check on the first run was the test's own mistake. It
+expected `Acces` for a `..` path, but the kernel refuses such paths earlier, with `Inval`.
+
+Not yet: a written capability model document, revocation tests while a call is in progress, and checks that
+permission prompts describe the capability accurately.
+
 ## Coordinated workstream: graphics
 
 | Stage ([GRAPHICS.md](GRAPHICS.md)) | Status |
