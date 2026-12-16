@@ -173,3 +173,12 @@ at most `USER_CHANNELS` = 128, half the system-wide limit; the admin and the
 system services are held only by that limit. Risk R-17 is reduced; a QEMU test
 at the quota is still missing.
 
+## 8. Crash records
+
+Since 2026-12-16 a kernel panic prints, after the message and source location, one context line: the CPU and
+how many are online, uptime, the kernel image address (KASLR moves it each boot), the task running on that CPU
+(read with `try_lock`, so a panic under the scheduler lock reports "unknown" instead of hanging) and, in test
+images, the spin locks held on that CPU. Example from the `hardening` suite:
+`panic context: cpu 0 of 2, uptime 21590 ms, kernel image at 0x1c2ac000, running pid 0 (kernel), 0 spin lock(s) held`.
+Still missing: a stack trace, and stopping the other CPUs.
+

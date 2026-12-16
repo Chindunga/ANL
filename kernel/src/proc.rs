@@ -234,6 +234,13 @@ pub fn wake_latency() -> (u64, u64, u64) {
 pub fn mark_interactive(pid: u32) {
     without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, pid) { t.interactive = t.service; } })
 }
+/// For the panic report: the task this CPU was running (pid and name), without waiting for the scheduler lock.
+/// None if the lock is held (often by the panicking code itself) or the CPU was idle in the kernel.
+pub fn panic_context(cpu: usize) -> Option<(u32, [u8; 16])> {
+    let s = SCHED.try_lock()?;
+    let t = s.tasks.get(*s.cur.get(cpu)?)?.as_ref()?;
+    (!t.idle).then_some((t.pid, t.name))
+}
 pub fn mark_service(pid: u32) {
     without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, pid) { t.service = true; t.prio = t.prio.max(sysabi::PRIO_HIGH as u8); } })
 }

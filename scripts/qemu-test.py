@@ -2756,6 +2756,9 @@ def hardening_smoke():
         if not wait_for(r"KERNEL PANIC[\s\S]*kernel stack smashing detected|kernel stack smashing detected[\s\S]*KERNEL PANIC", n, 30):
             failures.append("kernel stack cookie did not stop an overrun")
         if re.search(r"kselftest: the kernel carried on", log()[n:]): failures.append("kernel carried on after a stack overrun")
+        # The panic report names where it happened and what was running.
+        if not wait_for(r"panic context: cpu \d+ of \d+, uptime \d+ ms, kernel image at 0x[0-9a-f]+, (running pid \d+ \([^)]*\)|running task unknown)[^\n]*, \d+ spin lock\(s\) held", n, 10):
+            failures.append("kernel panic report has no context line")
     finally:
         q.quit()
     q = Qemu("hardening-cfi", DISK=disk)

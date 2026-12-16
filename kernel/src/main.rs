@@ -3157,6 +3157,20 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     let mut s = heapless_fmt::Buf::new();
     let _ = core::fmt::write(&mut s, format_args!("{}", info));
     serial::write_line(s.as_str());
+    // Context for the report: where it happened and what was running (no allocation, no waiting on locks).
+    let cpu = smp::cpu();
+    let mut c = heapless_fmt::Buf::new();
+    let _ = core::fmt::write(&mut c, format_args!("panic context: cpu {} of {}, uptime {} ms, kernel image at {:#x}",
+        cpu, smp::online(), arch::idt::TICKS.load(Ordering::Relaxed) * 10, KASLR[1].load(Ordering::Relaxed)));
+    match proc::panic_context(cpu) {
+        Some((pid, name)) => {
+            let n = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+            let _ = core::fmt::write(&mut c, format_args!(", running pid {} ({})", pid, core::str::from_utf8(&name[..n]).unwrap_or("?")));
+        }
+        None => { let _ = core::fmt::write(&mut c, format_args!(", running task unknown (scheduler lock held or kernel idle)")); }
+    }
+    if let Some(n) = klock::held_here() { let _ = core::fmt::write(&mut c, format_args!(", {} spin lock(s) held", n)); }
+    serial::write_line(c.as_str());
     loop { x86_64::instructions::hlt(); }
 }
 

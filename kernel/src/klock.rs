@@ -61,6 +61,14 @@ mod tracked {
     pub fn held_here() -> u32 { HELD[crate::smp::cpu().min(MAXCPU - 1)].load(Relaxed) }
 }
 
+/// Spin locks held on this CPU (test builds; None otherwise).
+pub fn held_here() -> Option<u32> {
+    #[cfg(feature = "test-serial")]
+    { Some(tracked::held_here()) }
+    #[cfg(not(feature = "test-serial"))]
+    { None }
+}
+
 /// Times CPU 0 was about to be lent while a spin lock was held (test builds; always 0 otherwise).
 pub static LEND_WITH_LOCK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
