@@ -175,15 +175,16 @@ def security_smoke():
     if digest() != before:
         failures.append("CPU without NX altered the root disk")
 
+    # Without a CPU generator the kernel seeds from its entropy pool (interrupt timing and CPU jitter) and says
+    # so; it must have gathered a real amount of jitter before going on (since the entropy-pool change).
     q = Qemu("no-entropy", TEST_SERIAL="0", CPU="max,-rdrand,-rdseed", BOOT="media", DISK=root)
     try:
-        wait_for(r"trusted CPU entropy unavailable", timeout=60)
-        if re.search(r"First frame presented|aurafs: formatted|\[ ok \] (AHCI|NVMe)", log()):
-            failures.append("unseeded kernel continued into device initialization")
+        wait_for(r"\[warn\] random: no CPU generator; ChaCha20 DRBG seeded from the entropy pool alone", timeout=60)
+        m = re.search(r"entropy pool alone \((\d+) events, (\d+) jitter samples\)", log())
+        if not m or int(m.group(2)) < 4096:
+            failures.append(f"pool-only seeding used too few jitter samples: {m.group(0) if m else 'no count'}")
     finally:
         q.quit()
-    if digest() != before:
-        failures.append("unseeded kernel altered the root disk")
 
     addresses = []
     for i in range(2):
@@ -193,7 +194,7 @@ def security_smoke():
             wait_for(r"NX: EFER\.NXE on; kernel image W\^X, supervisor write protection", timeout=60)
             wait_for(r"User paging policy: W\^X and complete syscall buffer validation", timeout=60)
             wait_for(r"smp: cpu1 \(APIC 1\) online", timeout=60)
-            wait_for(r"ChaCha20 DRBG seeded from CPU hardware RNG", timeout=90)
+            wait_for(r"random: ChaCha20 DRBG seeded from the CPU generator mixed with the entropy pool", timeout=90)
             wait_for(r"dhcp: lease 10\.0\.2\.15", timeout=90)
             wait_for(r"First frame presented", timeout=90)
             # Firmware may print device identification before AuroraOS starts.
