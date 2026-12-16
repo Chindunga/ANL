@@ -44,9 +44,9 @@ Phase 0 exit criteria:
 | Work item | Status |
 |---|---|
 | Document DMA/IOMMU posture | Done ([DMA-POSTURE.md](DMA-POSTURE.md)); driver memory quarantine added |
-| Audit device grants and shared-buffer lifetime | Done (DMA-POSTURE.md); kernel objects `chan`, `shm`, `swap`, `video` audited, 3 fixes (KERNEL-INVARIANTS.md §7); service ports not yet |
+| Audit device grants and shared-buffer lifetime | Done (DMA-POSTURE.md); kernel objects and all service ports audited, 5 fixes (KERNEL-INVARIANTS.md §7) |
 | Test driver crash, revocation, restart | Existing suites (storage, display, nic-vendors); `power-cut` adds a restart mid-write |
-| Parser fuzz targets | 7 targets existed (dns, elf, fs_image, media, packages, shell, tpm2); WireGuard receive/config target added, not yet run |
+| Parser fuzz targets | 7 targets existed (dns, elf, fs_image, media, packages, shell, tpm2); WireGuard receive/config target added: 236,621 runs in 5 min, no crash (2026-12-16) |
 | Security claims per hardware configuration | Started in DMA-POSTURE.md §Claims |
 
 ## Coordinated workstream: graphics
@@ -54,7 +54,7 @@ Phase 0 exit criteria:
 | Stage ([GRAPHICS.md](GRAPHICS.md)) | Status |
 |---|---|
 | 1. Damage tracking | QEMU tested |
-| 2. Retained surfaces | In progress: bodies retained; composition clipped to damage (host tested) |
+| 2. Retained surfaces | In progress: bodies retained; composition clipped to damage (host and QEMU tested) |
 | 3. Compositor/WM split | Not started |
 | 4. Presentation boundary | Not started |
 | 5. App surfaces | Not started |
