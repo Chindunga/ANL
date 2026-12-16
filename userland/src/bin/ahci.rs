@@ -322,9 +322,12 @@ fn main() -> i32 {
     fence(SeqCst);
     wr32(m(O_READY), 1);
     let (mut idle, mut loops) = (0u32, 0u32);
+    // Requests are served one at a time, so between passes nothing is in flight: a suspend only stops serving.
+    drv::pm_take();
     loop {
+        let pm = drv::pm_check(|| wr32(m(O_READY), 0));
         let e = rd32(m(O_EPOCH));
-        if e != epoch {
+        if e != epoch || pm.is_some() {
             epoch = e;
             wr32(m(O_READY), 0);
             let ok = hba.restart();
@@ -332,6 +335,7 @@ fn main() -> i32 {
             wr32(m(O_ACK), e);
             fence(SeqCst);
             if ok { wr32(m(O_READY), 1); }
+            if let Some(s) = pm { drv::pm_answer(s, ok); }
         }
         let seq = rd32(m(O_SEQ));
         let mut work = false;

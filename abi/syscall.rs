@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 19;
+pub const ABI_MINOR: u32 = 20;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -438,6 +438,7 @@ pub const fn since(nr: u64) -> Option<u32> {
         SYS_SIGMASK | SYS_ARGS | SYS_EXEC | SYS_CPU_SHARES | SYS_OVERCOMMIT => 13,
         SYS_TRACE => 14,
         SYS_LIMIT => 19,
+        SYS_DRV_PM => 20,
         _ => return None,
     })
 }
@@ -458,7 +459,7 @@ pub const fn needs(nr: u64, a3: u64, a4: u64) -> u32 {
         SYS_MSG_SEND | SYS_MSG_RECV | SYS_CHAN_CREATE | SYS_CHAN_WRITE | SYS_CHAN_READ | SYS_CHAN_WAIT | SYS_HANDLE_CLOSE | SYS_PIPE_CREATE | SYS_POWER => ALLOW_IPC,
         SYS_SOCK_LISTEN | SYS_SOCK_CONNECT | SYS_SOCK_ACCEPT => ALLOW_SOCKET,
         SYS_SVC_REPORT => ALLOW_SERVICE,
-        SYS_DEV | SYS_CFG | SYS_MAP | SYS_DMA | SYS_PHYS | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE | SYS_NIC | SYS_BLK | SYS_SND | SYS_USB | SYS_PIO => ALLOW_DRIVER,
+        SYS_DEV | SYS_CFG | SYS_MAP | SYS_DMA | SYS_PHYS | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE | SYS_NIC | SYS_BLK | SYS_SND | SYS_USB | SYS_PIO | SYS_DRV_PM => ALLOW_DRIVER,
         // Unknown numbers fail on their own; the filter does not change that.
         _ => 0,
     }
@@ -710,6 +711,20 @@ pub const SYS_USB: u64 = 0x8b;
 /// grant does not cover `u64::MAX`.
 pub const SYS_PIO: u64 = 0x8c;
 pub const PIO_WRITE: u64 = 0x10;
+/// drv_pm(op, seq, ok) (ABI 1.20): drivers only, the power contract. Drivers take no messages, so it all goes
+/// through this call. `DRV_PM_TAKE` says the driver answers suspend and resume requests. `DRV_PM_POLL` returns
+/// the request waiting for it, `(step << 32) | seq` (`step` is `DRV_PM_SUSPEND` or `DRV_PM_RESUME`), or 0 for
+/// none; the kernel wakes the driver from `sleep` when it posts one, so a driver checks once per pass of its main
+/// loop. `DRV_PM_ANSWER` answers request `seq` with `ok` 1 (done) or 0 (the device did not make it). A suspend
+/// means: finish the request in hand, start no new DMA, leave the device alone until the resume. A resume means:
+/// set the device up again from scratch (it may have lost power) and go back to work. A driver that does not
+/// answer within the deadline (`aurora_drvpack::sleep`) is stopped and started again. `Inval` for a stale `seq`.
+pub const SYS_DRV_PM: u64 = 0x8d;
+pub const DRV_PM_TAKE: u64 = 0;
+pub const DRV_PM_ANSWER: u64 = 1;
+pub const DRV_PM_POLL: u64 = 2;
+pub const DRV_PM_SUSPEND: u64 = 1;
+pub const DRV_PM_RESUME: u64 = 2;
 
 /// Layout of the mailbox shared between the kernel's TCP/IP stack and a user-mode
 /// network driver. It lives in the driver's DMA memory; the kernel treats every
@@ -1090,6 +1105,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_SND, name: "snd", args: "op, address", class: Class::Driver, who: Who::Driver, about: "register the DMA mailbox of a sound driver (op 0; ABI 1.9)" },
     Sys { nr: SYS_USB, name: "usb", args: "op, address", class: Class::Driver, who: Who::Driver, about: "register the input and device-list mailbox of a USB host controller driver (op 0; ABI 1.9)" },
     Sys { nr: SYS_PIO, name: "pio", args: "port, op, value", class: Class::Driver, who: Who::Driver, about: "read or write one I/O port of the caller's own device (an I/O BAR; ABI 1.9)" },
+    Sys { nr: SYS_DRV_PM, name: "drv_pm", args: "op, seq, ok", class: Class::Driver, who: Who::Driver, about: "the driver power contract: 0 take it, 2 poll for a suspend or resume request ((step << 32) | seq, or 0), 1 answer request seq with ok 1 or 0 (ABI 1.20)" },
 ];
 
 pub fn lookup(nr: u64) -> Option<&'static Sys> { TABLE.iter().find(|s| s.nr == nr) }

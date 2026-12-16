@@ -44,15 +44,24 @@ fn tables(blob: &[u8]) -> Vec<&[u8]> {
     out
 }
 
-fn report(acpi: &mut Acpi, prev: &mut Option<Readings>) {
+fn report(acpi: &mut Acpi, prev: &mut Option<Readings>, thermal: &mut acpidev::Thermal) {
     let now = acpi.readings();
-    let lines = acpidev::lines(&now);
+    let mut lines = acpidev::lines(&now);
+    let mut acts = acpidev::actions(prev.as_ref(), &now);
+    let (next, more) = acpidev::thermal(thermal, &now);
+    acts.extend(more);
+    *thermal = next;
+    lines.push(acpidev::thermal_line(thermal, now.zones.len()));
     for l in &lines { say_line(l); }
-    for a in acpidev::actions(prev.as_ref(), &now) {
+    for a in acts {
+        let mut l = Line::new();
         match a {
-            Action::Sleep(why) => { let mut l = Line::new(); l.s("acpid: action sleep ").s(&why).say(); }
-            Action::Note(t) => { let mut l = Line::new(); l.s("acpid: action note ").s(&t).say(); }
-        }
+            Action::Sleep(why) => l.s("acpid: action sleep ").s(&why),
+            Action::Note(t) => l.s("acpid: action note ").s(&t),
+            Action::Throttle(n, why) => l.s("acpid: action throttle ").u(n as u64).s(" ").s(&why),
+            Action::Shutdown(why) => l.s("acpid: action shutdown ").s(&why),
+        };
+        l.say();
     }
     let mut l = Line::new();
     l.s("acpid: done ").u(lines.len() as u64).say();
@@ -81,11 +90,12 @@ extern "C" fn serve() -> ! {
     let mut l = Line::new();
     l.s("acpid: loaded ").u(acpi.loaded as u64).s(" of ").u(list.len() as u64).s(" table(s), ").u(acpi.devices().len() as u64).s(" power device(s)").say();
     let mut prev = None;
-    report(&mut acpi, &mut prev);
+    let mut thermal = acpidev::Thermal::default();
+    report(&mut acpi, &mut prev, &mut thermal);
     // 3. Refreshes.
     loop {
         if let Ok((0, n)) = msg_recv_wait(&mut b, s::MSG_FOREVER) {
-            if n >= 1 && b[4] == ipc::MSG_REFRESH { report(&mut acpi, &mut prev); }
+            if n >= 1 && b[4] == ipc::MSG_REFRESH { report(&mut acpi, &mut prev, &mut thermal); }
         }
     }
 }

@@ -44,13 +44,15 @@ struct Svc {
     why: String,
     /// Sleep requests from acpid not yet taken by the main loop.
     sleep: Option<String>,
+    /// A thermal zone reached its critical temperature: the machine must power off.
+    shutdown: Option<String>,
     /// When a running acpid ended or was ended (0: never ran, or no restart wanted).
     down_at: u64,
 }
 
 static SVC: crate::klock::Mutex<Svc> = crate::klock::Mutex::new(Svc {
     pid: 0, phase: Phase::Off, lines: Vec::new(), pending: Vec::new(), problems: Vec::new(), restarts: 0, answers: 0,
-    why: String::new(), sleep: None, down_at: 0,
+    why: String::new(), sleep: None, shutdown: None, down_at: 0,
 });
 
 fn now_ms() -> u64 { crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed) * 10 }
@@ -129,6 +131,16 @@ pub fn line(l: &str) {
     } else if let Some(why) = rest.strip_prefix("action sleep ") {
         serial::write_line(&format!("[ ok ] acpi: {} (asking for sleep)", why));
         s.sleep = Some(String::from(why));
+    } else if let Some(t) = rest.strip_prefix("action throttle ") {
+        // Policy is acpid's; the kernel only bounds the level and applies it to applications.
+        let (n, why) = t.split_once(' ').unwrap_or((t, ""));
+        if let Ok(n) = n.parse::<u32>() {
+            let l = proc::set_throttle(n);
+            serial::write_line(&format!("[ ok ] acpi: thermal throttle {} of {} for applications ({})", l, proc::THROTTLE_STEPS, why));
+        }
+    } else if let Some(why) = rest.strip_prefix("action shutdown ") {
+        serial::write_line(&format!("[fail] acpi: {} (shutting down)", why));
+        s.shutdown = Some(String::from(why));
     } else if let Some(t) = rest.strip_prefix("action note ") {
         serial::write_line(&format!("[ ok ] acpi: {}", t));
     } else if let Some(p) = rest.strip_prefix("problem ") {
@@ -185,6 +197,16 @@ pub fn poll(acpi: Option<&crate::drivers::acpi::Acpi>) -> Option<String> {
         }
     }
     SVC.lock().sleep.take()
+}
+
+/// A critical temperature acpid reported, once.
+pub fn take_shutdown() -> Option<String> { SVC.lock().shutdown.take() }
+
+/// After a GPE (the firmware's way to say a lid, battery or temperature changed): read the devices soon rather
+/// than at the next refresh.
+pub fn kick() {
+    let mut s = SVC.lock();
+    if let Phase::Idle(at) = s.phase { s.phase = Phase::Idle(at.min(now_ms().saturating_sub(ipc::REFRESH_MS))); }
 }
 
 /// After a wake: read the devices again now (the battery and lid may have changed while asleep).

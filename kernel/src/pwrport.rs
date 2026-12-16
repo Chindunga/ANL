@@ -246,6 +246,7 @@ impl Port {
         self.wake();
         let t = now_ms();
         self.sleep = Some(Sleep { token, plan, deadline: t + ipc::SLEEP_DEADLINE_MS, since: t });
+        crate::power::enter(crate::power::Phase::Preparing);
         true
     }
 }

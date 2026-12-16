@@ -237,17 +237,20 @@ fn main() -> i32 {
     let mut rest = drv::Rest::new(&dev, 1, 50);
     let (mut idle, mut loops, mut news) = (0u32, 0u32, false);
     let mut f = [0u8; 1514];
+    drv::pm_take();
     loop {
         // Reading the ISR register acknowledges an INTx interrupt.
         if !net.msix && net.isr != 0 { let _ = rd8(net.isr); }
+        let pm = drv::pm_check(|| wr32(m(O_READY), 0));
         let e = rd32(m(O_EPOCH));
-        if e != epoch {
+        if e != epoch || pm.is_some() {
             epoch = e;
             wr32(m(O_READY), 0);
             if let Err(e) = net.setup() { return fail(e); }
             rest.reset();
             wr32(m(O_ACK), epoch);
             wr32(m(O_READY), 1);
+            if let Some(s) = pm { drv::pm_answer(s, true); }
         }
         let mut work = false;
         // Frames from the kernel to the wire.

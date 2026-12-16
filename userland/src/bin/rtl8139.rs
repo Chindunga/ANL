@@ -179,18 +179,21 @@ fn main() -> i32 {
     let mut rest = drv::Rest::new(&dev, 1, 50);
     let (mut idle, mut loops, mut news) = (0u32, 0u32, false);
     let mut frame = [0u8; MAX_FRAME];
+    drv::pm_take();
     loop {
         // Acknowledge what is pending (write 1 to clear) before looking at the rings.
         let isr = hw.r16(ISR);
         if isr != 0 { hw.w16(ISR, isr); }
+        let pm = drv::pm_check(|| wr32(m(O_READY), 0));
         let e = rd32(m(O_EPOCH));
-        if e != epoch {
+        if e != epoch || pm.is_some() {
             epoch = e;
             wr32(m(O_READY), 0);
             if !hw.init(mac) { return 5; }
             rest.reset();
             wr32(m(O_ACK), e);
             wr32(m(O_READY), 1);
+            if let Some(s) = pm { drv::pm_answer(s, true); }
         }
         if isr & (INT_RXOVW | INT_FOVW | INT_RER) != 0 { hw.rx_reset(); }
         let mut work = false;

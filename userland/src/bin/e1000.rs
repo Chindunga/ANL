@@ -117,17 +117,20 @@ fn main() -> i32 {
     let mut rest = drv::Rest::new(&dev, 1, 50);
     let mut news = false;
     let m = |o: usize| mb + o as u64;
+    drv::pm_take();
     loop {
         // Read-to-clear: acknowledges the interrupt (and lowers a legacy line) before the rings are looked at.
         let icr = r(base, 0xC0);
+        let pm = drv::pm_check(|| wr32(m(O_READY), 0));
         let e = rd32(m(O_EPOCH));
-        if e != epoch {
+        if e != epoch || pm.is_some() {
             epoch = e;
             wr32(m(O_READY), 0);
             if !hw.init(mac, phys) { return 5; }
             rest.reset();
             wr32(m(O_ACK), e);
             wr32(m(O_READY), 1);
+            if let Some(s) = pm { drv::pm_answer(s, true); }
         }
         let mut work = false;
         // Frames from the kernel to the wire.

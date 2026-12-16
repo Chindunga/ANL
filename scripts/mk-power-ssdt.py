@@ -9,6 +9,7 @@ discharging, a lid that is open, a thermal zone at 40.0 C), so the test can chec
 iasl is not needed: the AML is assembled here from the opcodes in the ACPI specification (chapter 20).
 
 Usage: mk-power-ssdt.py OUT.aml
+       mk-power-ssdt.py --hot OUT.aml        (adds a thermal zone above its passive point)
        mk-power-ssdt.py --ec|--ec-poll OUT.aml   (host-test tables only)
 """
 import struct
@@ -139,7 +140,7 @@ def table(sig, oem_table, body, revision=2):
     return bytes(data)
 
 
-def power_ssdt():
+def power_ssdt(hot=False):
     bat = device("BAT0",
                  name("_HID", eisa_id("PNP0C0A")),
                  name("_UID", integer(1)),
@@ -166,7 +167,14 @@ def power_ssdt():
                       method("_TMP", ret(integer(3132))),   # 40.0 C in tenths of a kelvin
                       method("_CRT", ret(integer(3732))),   # 100.0 C
                       method("_PSV", ret(integer(3582))))   # 85.0 C
-    body = scope("\\_SB_", bat, ac, lid, fan, pwr) + scope("\\_TZ_", tz)
+    zones = tz
+    if hot:
+        # A second zone above its passive point (acpi suite only): acpid's thermal policy throttles applications.
+        zones += thermal_zone("TZ01",
+                              method("_TMP", ret(integer(3657))),   # 92.5 C
+                              method("_CRT", ret(integer(3732))),   # 100.0 C
+                              method("_PSV", ret(integer(3582))))   # 85.0 C
+    body = scope("\\_SB_", bat, ac, lid, fan, pwr) + scope("\\_TZ_", zones)
     return table("SSDT", "POWERDEV", body)
 
 
@@ -186,8 +194,9 @@ def ec_ssdt(poll=False):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2 and not (len(sys.argv) == 3 and sys.argv[1] in ("--ec", "--ec-poll")):
+    if len(sys.argv) != 2 and not (len(sys.argv) == 3 and sys.argv[1] in ("--ec", "--ec-poll", "--hot")):
         sys.exit(__doc__)
-    data = power_ssdt() if len(sys.argv) == 2 else ec_ssdt(poll=sys.argv[1] == "--ec-poll")
+    if len(sys.argv) == 2 or sys.argv[1] == "--hot": data = power_ssdt(hot=len(sys.argv) == 3)
+    else: data = ec_ssdt(poll=sys.argv[1] == "--ec-poll")
     with open(sys.argv[-1], "wb") as f:
         f.write(data)

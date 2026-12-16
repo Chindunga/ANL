@@ -604,8 +604,10 @@ fn main() -> i32 {
     publish(&mut x, &mut boxes);
     boxes.ready(seen);
     let mut loops = 0u32;
+    drv::pm_take();
     loop {
-        if boxes.epoch_moved(&mut seen) {
+        let pm = drv::pm_check(|| {});
+        if boxes.epoch_moved(&mut seen) || pm.is_some() {
             // After wake from sleep: the controller lost its state. Start over in the same memory.
             let Xhci { mut dma, .. } = x;
             dma.reset();
@@ -617,6 +619,7 @@ fn main() -> i32 {
             publish(&mut x, &mut boxes);
             boxes.ready(seen);
             rest.reset();
+            if let Some(s) = pm { drv::pm_answer(s, true); }
         }
         let mut work = false;
         for (role, r) in x.poll() { boxes.report(role, &r); work = true; }

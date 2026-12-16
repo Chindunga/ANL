@@ -89,6 +89,58 @@ unsafe extern "sysv64" {
 
 pub struct Plan { pub secs: u64, pub why: String }
 
+pub use aurora_drvpack::sleep::Phase;
+use aurora_drvpack::sleep::{Step, RESUME_MS, SUSPEND_MS};
+/// The machine-wide power state (`Phase` as a number; see `aurora_drvpack::sleep` for the transitions).
+static PHASE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+const PHASES: [Phase; 5] = [Phase::Running, Phase::Preparing, Phase::Quiescing, Phase::Suspended, Phase::Resuming];
+/// The last sleep cycles and driver checks, newest last.
+static CYCLES: crate::klock::Mutex<Vec<String>> = crate::klock::Mutex::new(Vec::new());
+const CYCLES_KEPT: usize = 8;
+static CHECK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn phase() -> Phase { PHASES[(PHASE.load(Ordering::SeqCst) as usize).min(4)] }
+
+/// Moves the machine to `to`. A move the state machine does not allow is made anyway (the hardware has the
+/// last word) but logged, so a broken sequence shows.
+pub fn enter(to: Phase) {
+    let from = phase();
+    if from == to { return; }
+    if !from.allows(to) { serial::write_line(&format!("[warn] power: state {} -> {} is out of order", from.name(), to.name())); }
+    PHASE.store(PHASES.iter().position(|&p| p == to).unwrap_or(0) as u8, Ordering::SeqCst);
+    serial::write_line(&format!("[info] power: state {} -> {}", from.name(), to.name()));
+}
+
+fn remember(line: String) {
+    let mut c = CYCLES.lock();
+    if c.len() >= CYCLES_KEPT { c.remove(0); }
+    c.push(line);
+}
+
+fn round_text(h: &aurora_drvpack::sleep::Handshake) -> String {
+    let (ok, failed, late, slowest) = h.summary();
+    format!("{} {}/{} in {} ms{}", h.step.name(), ok, ok + failed + late, slowest,
+        if failed + late > 0 { format!(" ({} failed, {} late: contained)", failed, late) } else { String::new() })
+}
+
+/// `power check`: asks for a driver suspend and resume without sleeping (run by the main loop).
+pub fn request_check() { CHECK.store(true, Ordering::SeqCst); }
+
+/// Runs a requested driver check: every contract driver suspends, then resumes, as around a real sleep but
+/// with the machine running. Drivers that miss a deadline are contained the same way. Returns the log.
+pub fn check_due() -> Option<Vec<String>> {
+    if !CHECK.swap(false, Ordering::SeqCst) || phase() != Phase::Running { return None; }
+    serial::write_line("[ ok ] power: driver check: suspend, then resume, without sleeping");
+    let (a, mut log) = crate::udrv::pm_round(Step::Suspend, SUSPEND_MS);
+    let (b, more) = crate::udrv::pm_round(Step::Resume, RESUME_MS);
+    log.extend(more);
+    let line = format!("check: {}, {}", round_text(&a), round_text(&b));
+    log.push(format!("[ ok ] power: driver check done: {}", line));
+    remember(line);
+    for l in &log { serial::write_line(l); }
+    Some(log)
+}
+
 /// Queues a sleep for the main loop (after the shell has its reply).
 pub fn request(secs: u64) {
     PENDING_AT.store(crate::arch::idt::TICKS.load(Ordering::SeqCst), Ordering::SeqCst);
@@ -189,6 +241,13 @@ pub fn status(acpi: Option<&crate::drivers::acpi::Acpi>) -> Vec<String> {
         v.extend(crate::acpisvc::report());
         for l in crate::acpi_events::recent() { v.push(format!("  event    {}", l)); }
     }
+    v.push(format!("  state    {}", phase().name()));
+    v.push(format!("  drivers  {}", crate::udrv::pm_report()));
+    v.push(match crate::proc::throttle() {
+        0 => String::from("  thermal  applications not throttled"),
+        l => format!("  thermal  applications throttled: {} of every {} ticks (acpid's thermal policy)", l, crate::proc::THROTTLE_STEPS),
+    });
+    for l in CYCLES.lock().iter() { v.push(format!("  cycle    {}", l)); }
     v.extend(crate::runtime_pm::report());
     v.extend(crate::iommu::report());
     v.extend(crate::pwrport::report());
@@ -206,9 +265,18 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, fb: &crate::video::Framebuffer) -> (V
         None => (0, 0, 0, 0, 0),
     };
     let wake = smp::WAKE_PAGE.load(Ordering::SeqCst);
-    if cnt == 0 || wake == 0 || evt == 0 { return say(String::from("[fail] power: ACPI S3 is not available on this machine")); }
+    if cnt == 0 || wake == 0 || evt == 0 {
+        if phase() == Phase::Preparing { enter(Phase::Running); }
+        return say(String::from("[fail] power: ACPI S3 is not available on this machine"));
+    }
+    // Without powerd the kernel prepares on its own (there are no clients to tell).
+    if phase() == Phase::Running { enter(Phase::Preparing); }
     let _ = s.fs.sync_all();
     let _ = aurafs::BlockDevice::flush(s.fs.device());
+    // Devices after services: the drivers that took the power contract finish their work and stop DMA.
+    enter(Phase::Quiescing);
+    let (down, down_log) = crate::udrv::pm_round(Step::Suspend, SUSPEND_MS);
+    for l in &down_log { serial::write_line(l); }
     s.host.drivers.sleeping();
     serial::write_line(&format!("[ ok ] power: going to sleep (ACPI S3) for {} s, reason: {}", plan.secs, plan.why));
     let parked = crate::proc::park_aps();
@@ -234,6 +302,7 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, fb: &crate::video::Framebuffer) -> (V
     smp::install_trampoline(wake, crate::paging::kernel_root(), top, 0, aurora_s3_resume as usize as u64);
     serial::write_line(&format!("[ ok ] power: RTC alarm at {:02}:{:02}:{:02} (CMOS time), waking vector {:#x}", ah, am, asec, wake));
     let t_sleep = cmos_secs();
+    enter(Phase::Suspended);
     let woke = unsafe { aurora_s3_sleep(cnt as u64, ((typ as u64) << 10) | 1 << 13) };
 
     // ---- back from the firmware (or the sleep never happened)
@@ -244,11 +313,17 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, fb: &crate::video::Framebuffer) -> (V
     }
     crate::arch::gdt::init_cpu(0);
     crate::arch::idt::load();
+    enter(Phase::Resuming);
     if woke == 0 {
         x86_64::instructions::interrupts::enable();
         smp::forget_aps();
         crate::proc::unpark();
         for l in smp::start_aps() { serial::write_line(&l); }
+        // The devices kept power, but their drivers were told to stop: let them go back to work.
+        let (up, up_log) = crate::udrv::pm_round(Step::Resume, RESUME_MS);
+        for l in &up_log { serial::write_line(l); }
+        remember(format!("S3 refused: {}, {}", round_text(&down), round_text(&up)));
+        enter(Phase::Running);
         return say(String::from("[fail] power: the machine did not enter S3 (still running 3 s after SLP_EN)"));
     }
     for (d, regs) in s.host.hw.pci.iter().zip(saved.iter()) {
@@ -286,6 +361,9 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, fb: &crate::video::Framebuffer) -> (V
     crate::proc::unpark();
     for l in smp::start_aps() { log.push(l); }
     log.push(format!("[ ok ] resume: {} CPU(s) online", smp::online()));
+    // Contract drivers set their devices up again before anything asks them for work.
+    let (up, up_log) = crate::udrv::pm_round(Step::Resume, RESUME_MS);
+    log.extend(up_log);
     match s.fs.device().restart() { true => log.push(String::from("[ ok ] resume: root disk restarted")), false => log.push(String::from("[fail] resume: root disk did not come back")) }
     for (name, ok) in s.fs.restart_mounts() {
         log.push(if ok { format!("[ ok ] resume: /media/{} disk restarted", name) } else { format!("[fail] resume: /media/{} disk did not come back", name) });
@@ -295,6 +373,8 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, fb: &crate::video::Framebuffer) -> (V
     for l in &log { serial::write_line(l); }
     let n = SLEEPS.fetch_add(1, Ordering::Relaxed) + 1;
     *LAST.lock() = format!("{} s asleep, woken by {} ({})", slept, reason, plan.why);
+    remember(format!("sleep #{}: {}, {}", n, round_text(&down), round_text(&up)));
+    enter(Phase::Running);
     let (lines, _) = say(format!("power: awake after about {} s asleep (woken by {}); sleep #{} since boot", slept, reason, n));
     (lines, true)
 }

@@ -1,4 +1,4 @@
-# System calls (ABI 1.19)
+# System calls (ABI 1.20)
 
 Generated from `abi/syscall.rs` by `tools/abidoc` (`cargo run -p aurora-abidoc > docs/SYSCALLS.md`); do not edit by hand.
 `cargo test -p aurora-abidoc` fails when this file is out of date.
@@ -51,6 +51,7 @@ a negative errno (two's complement) on failure: see `is_error`.
 | `0x8a` | `snd` | `op, address` | driver | a ring-3 driver | `driver` | register the DMA mailbox of a sound driver (op 0; ABI 1.9) |
 | `0x8b` | `usb` | `op, address` | driver | a ring-3 driver | `driver` | register the input and device-list mailbox of a USB host controller driver (op 0; ABI 1.9) |
 | `0x8c` | `pio` | `port, op, value` | driver | a ring-3 driver | `driver` | read or write one I/O port of the caller's own device (an I/O BAR; ABI 1.9) |
+| `0x8d` | `drv_pm` | `op, seq, ok` | driver | a ring-3 driver | `driver` | the driver power contract: 0 take it, 2 poll for a suspend or resume request ((step << 32) \| seq, or 0), 1 answer request seq with ok 1 or 0 (ABI 1.20) |
 | `0x90` | `set_tls` | `base` | memory | any process | `memory` | set the thread-local base (FS) for the calling thread |
 | `0x91` | `mmap` | `addr, len, prot, flags, object, len2` | memory | any process | `memory` | map anonymous (demand-zero), shared-memory (MAP_SHM, id; MAP_PRIVATE = copy-on-write) or file (MAP_FILE, path, path length; private copy read at map time, or with MAP_SHARED its page-cache entry, ABI 1.5) pages with a guard page each side; MAP_FIXED maps anonymous or shared pages at addr if it is free (ABI 1.5); returns the address (ABI 1.4) |
 | `0x92` | `munmap` | `addr, len` | memory | any process | `memory` | unmap pages of mmap regions (a shared region only whole); only while the process has no other threads |
@@ -100,6 +101,7 @@ The doc comments on the call numbers in `abi/syscall.rs`. Calls not listed here 
 - **`snd`** (`SYS_SND`): snd(op, address): sound drivers only. Op 0 registers the driver's DMA mailbox (see `snd`).
 - **`usb`** (`SYS_USB`): usb(op, address): USB host controller drivers only. Op 0 registers the driver's input and device-list mailbox (see `usb`); its mass storage goes through a `blk` mailbox registered as well.
 - **`pio`** (`SYS_PIO`): pio(port, op, value): drivers only, for the I/O-port BARs of their own device. `op` is the access width in bytes (1, 2 or 4), plus `PIO_WRITE` to write `value`; a read returns the value, a write 0, and a port the grant does not cover `u64::MAX`.
+- **`drv_pm`** (`SYS_DRV_PM`): drv_pm(op, seq, ok) (ABI 1.20): drivers only, the power contract. Drivers take no messages, so it all goes through this call. `DRV_PM_TAKE` says the driver answers suspend and resume requests. `DRV_PM_POLL` returns the request waiting for it, `(step << 32) | seq` (`step` is `DRV_PM_SUSPEND` or `DRV_PM_RESUME`), or 0 for none; the kernel wakes the driver from `sleep` when it posts one, so a driver checks once per pass of its main loop. `DRV_PM_ANSWER` answers request `seq` with `ok` 1 (done) or 0 (the device did not make it). A suspend means: finish the request in hand, start no new DMA, leave the device alone until the resume. A resume means: set the device up again from scratch (it may have lost power) and go back to work. A driver that does not answer within the deadline (`aurora_drvpack::sleep`) is stopped and started again. `Inval` for a stale `seq`.
 - **`pageout`** (`SYS_PAGEOUT`): Compresses the caller's own idle anonymous pages into the in-memory swap; they come back on the next touch.
 - **`svc_report`** (`SYS_SVC_REPORT`): The service manager publishes its unit table (ABI 1.5); only initd may call it.
 - **`sigaction`** (`SYS_SIGACTION`): Signals (ABI 1.5): `sigaction(sig, handler, trampoline)` returns the previous handler.

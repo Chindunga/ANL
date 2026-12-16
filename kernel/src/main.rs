@@ -904,6 +904,11 @@ impl Host for Kernel {
         power::request(secs);
         Ok(format!("synced; sleeping (ACPI S3) for {} s, the RTC alarm wakes the machine", secs))
     }
+    fn power_check(&mut self) -> Result<String, String> {
+        if power::phase() != power::Phase::Running { return Err(format!("the machine is {}", power::phase().name())); }
+        power::request_check();
+        Ok(String::from("checking the drivers' suspend and resume (no sleep); see `power status`"))
+    }
     fn power_status(&self) -> Vec<String> { power::status(self.hw.acpi.as_ref()) }
     fn power_report(&self) -> Vec<String> { pwrport::report() }
     fn power_set(&mut self, key: &str, value: u64) -> Result<String, String> { pwrport::push_setting(key, value) }
@@ -3105,9 +3110,19 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                     l
                 }
                 acpi_events::Event::SleepButton => { let l = String::from("acpi: sleep button pressed (it does not start sleep; use `sleep`)"); svclog!("[ ok ] {}", l); l }
-                acpi_events::Event::Gpe(n) => { let l = format!("acpi: GPE {} fired; no AML handler for it, so it is now disabled", n); svclog!("[info] {}", l); l }
+                acpi_events::Event::Gpe(n) => {
+                    // Lids, batteries and thermal zones usually signal through a GPE: read them again now.
+                    acpisvc::kick();
+                    let l = format!("acpi: GPE {} fired; no AML handler for it, so it is now disabled; acpid reads the devices again", n);
+                    svclog!("[info] {}", l); l
+                }
             };
             acpi_events::note(format!("{} ms: {}", arch::idt::TICKS.load(Ordering::Relaxed) * 10, l));
+        }
+        // A thermal zone at its critical temperature (acpid's policy): power off in order.
+        if let Some(why) = acpisvc::take_shutdown() {
+            svclog!("[fail] acpi: {}; shutting down in order", why);
+            Host::power_off(&mut session.s.host);
         }
         // Power off or restart once initd has stopped its units (or the grace time is over).
         if shutting != 0 {
@@ -3176,6 +3191,10 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             if plan.is_none() { plan = pwrport::request(power::Plan { secs: LID_SLEEP_SECS, why }); }
         }
         if plan.is_none() { plan = pwrport::poll(&mut session.s, desktop.last_input()); }
+        if let Some(lines) = power::check_due() {
+            let keep: Vec<String> = lines.into_iter().filter(|l| !l.starts_with("[ ok ] power: ") || l.contains("drivers ") || l.contains("check done")).collect();
+            desktop.print(&keep, &mut session);
+        }
         if let Some(pw) = plan {
             let (lines, slept) = power::sleep_now(&mut session.s, pw, &fb);
             desktop.print(&lines, &mut session);

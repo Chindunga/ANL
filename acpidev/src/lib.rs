@@ -61,6 +61,16 @@ impl Battery {
         Some((self.remaining? as u64 * 100 / of as u64).min(100) as u32)
     }
     pub fn critical(&self) -> bool { self.state & 4 != 0 }
+    /// Minutes until empty (discharging) or full (charging, `true`), from the present rate; None without a
+    /// usable rate. Capped at 100 hours (a near-zero rate means "a long time", not a number).
+    pub fn minutes_left(&self) -> Option<(u32, bool)> {
+        let rate = self.energy(self.rate, self.voltage).filter(|&r| r > 0 && self.rate != Some(0xFFFF_FFFF))?;
+        let left = self.energy(self.remaining, self.voltage)?;
+        let (wh, full) = if self.state & 2 != 0 {
+            (self.energy(self.full.or(self.design), self.voltage)?.saturating_sub(left), true)
+        } else if self.state & 1 != 0 { (left, false) } else { return None };
+        Some(((wh * 60 / rate).min(6000) as u32, full))
+    }
     /// A value in mWh (or mW), converted from mAh with the voltage when needed.
     fn energy(&self, v: Option<u32>, volts: Option<u32>) -> Option<u64> {
         let v = v? as u64;
@@ -105,6 +115,69 @@ pub enum Action {
     Sleep(String),
     /// Tell the user (the power source changed).
     Note(String),
+    /// Take this many of every [`THROTTLE_STEPS`] ticks from applications (0: none); a thermal zone is above
+    /// its passive cooling point, or back below it.
+    Throttle(u32, String),
+    /// A thermal zone reached its critical temperature: power off in order.
+    Shutdown(String),
+}
+
+/// Thermal policy. Passive cooling takes CPU time from applications in steps of one tick in
+/// `THROTTLE_STEPS`, from 1 at the passive point up to `THROTTLE_MAX` at the critical point (or
+/// `DEFAULT_SPAN` above passive when the zone gives none). A zone comes off throttling only once it is
+/// `HYSTERESIS` below its passive point, so the level does not flap at the line. The critical point means
+/// power off. Active cooling (`_ACx` and fans) needs the fans' power resources switched, which takes hardware
+/// access this daemon does not have: fans are reported, not driven.
+pub const THROTTLE_STEPS: u32 = 8;
+pub const THROTTLE_MAX: u32 = 6;
+/// Tenths of a kelvin.
+pub const HYSTERESIS: u32 = 30;
+pub const DEFAULT_SPAN: u32 = 150;
+
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct Thermal { pub level: u32, pub critical: bool, pub why: String }
+
+/// The thermal state after reading `now`, given the state before; and what to do about the change.
+pub fn thermal(before: &Thermal, now: &Readings) -> (Thermal, Vec<Action>) {
+    let mut next = Thermal::default();
+    let mut worst: Option<(u32, String)> = None;
+    for d in &now.zones {
+        let Value::Read(z) = &d.value else { continue };
+        if let Some(c) = z.critical.filter(|&c| c > 0 && z.temp >= c) {
+            next.critical = true;
+            next.why = format!("thermal {} {} C reached critical {} C", d.name, celsius(z.temp), celsius(c));
+        }
+        let Some(p) = z.passive.filter(|&p| p > 0) else { continue };
+        let level = if z.temp >= p {
+            let span = z.critical.filter(|&c| c > p).map_or(DEFAULT_SPAN, |c| c - p);
+            (1 + (z.temp - p) as u64 * (THROTTLE_MAX - 1) as u64 / span as u64).min(THROTTLE_MAX as u64) as u32
+        } else if before.level > 0 && z.temp + HYSTERESIS > p {
+            1
+        } else {
+            0
+        };
+        if level > 0 && worst.as_ref().map_or(true, |w| level > w.0) {
+            worst = Some((level, format!("thermal {} {} C, passive {} C", d.name, celsius(z.temp), celsius(p))));
+        }
+    }
+    let mut out = Vec::new();
+    if let Some((l, why)) = worst { next.level = l; if next.why.is_empty() { next.why = why; } }
+    if next.critical && !before.critical { out.push(Action::Shutdown(next.why.clone())); }
+    if next.level != before.level {
+        let why = if next.level == 0 { String::from("every thermal zone is below its passive point") } else { next.why.clone() };
+        out.push(Action::Throttle(next.level, why));
+    }
+    (next, out)
+}
+
+/// One line for `power status`: the thermal policy's state.
+pub fn thermal_line(t: &Thermal, zones: usize) -> String {
+    if zones == 0 { return String::from("policy no thermal zones; nothing to throttle"); }
+    match (t.critical, t.level) {
+        (true, _) => format!("policy critical: {}; powering off", t.why),
+        (false, 0) => format!("policy thermal normal, applications not throttled; fans reported, not driven (no hardware access)"),
+        (false, l) => format!("policy thermal throttle {} of {} for applications ({}); fans reported, not driven", l, THROTTLE_STEPS, t.why),
+    }
 }
 
 struct NoHardware { touched: Arc<AtomicU32> }
@@ -343,7 +416,8 @@ pub fn lines(r: &Readings) -> Vec<String> {
                 let cap = match (b.remaining, b.full) { (Some(x), Some(f)) => format!(", {}/{} {}", x, f, unit), _ => String::new() };
                 let design = b.design.map_or(String::new(), |d| format!(" (design {})", d));
                 let volts = b.voltage.map_or(String::new(), |v| format!(", {} V", kilo(v as u64)));
-                format!("battery {} {} {}{}{}{}{}", d.name, pct, st, rate, cap, design, volts)
+                let eta = b.minutes_left().map_or(String::new(), |(m, full)| format!(", about {} h {} min {}", m / 60, m % 60, if full { "to full" } else { "left" }));
+                format!("battery {} {} {}{}{}{}{}{}", d.name, pct, st, rate, cap, design, volts, eta)
             }
             v => format!("battery {} {}", d.name, why(v).unwrap_or("")),
         });

@@ -946,6 +946,36 @@ pub mod drv {
     /// Network drivers: hands the kernel the DMA mailbox (`sysabi::nic` layout) it exchanges frames through.
     pub fn nic_register(va: u64) -> bool { syscall(SYS_NIC, 0, va) == 0 }
 
+    /// The power contract (ABI 1.20, see `sysabi::SYS_DRV_PM`): from now on the kernel asks this driver to
+    /// suspend and resume, and waits for the answers.
+    pub fn pm_take() -> bool { syscall4(super::sysabi::SYS_DRV_PM, super::sysabi::DRV_PM_TAKE, 0, 0, 0) == 0 }
+    /// The suspend or resume request waiting for this driver, if any: (`DRV_PM_SUSPEND` or `DRV_PM_RESUME`,
+    /// seq). Never waits.
+    pub fn pm_poll() -> Option<(u64, u32)> {
+        let r = syscall4(super::sysabi::SYS_DRV_PM, super::sysabi::DRV_PM_POLL, 0, 0, 0);
+        if r == 0 || super::sysabi::is_error(r) { None } else { Some((r >> 32, r as u32)) }
+    }
+    /// Answers request `seq`: `ok` false when the device did not make it.
+    pub fn pm_answer(seq: u32, ok: bool) -> bool { syscall4(super::sysabi::SYS_DRV_PM, super::sysabi::DRV_PM_ANSWER, seq as u64, ok as u64, 0) == 0 }
+    /// Waits, without touching the device, until the kernel asks for the resume; returns its seq.
+    pub fn pm_wait_resume() -> u32 {
+        loop {
+            if let Some((super::sysabi::DRV_PM_RESUME, seq)) = pm_poll() { return seq; }
+            super::sleep(20);
+        }
+    }
+
+    /// One check per pass of a driver's main loop. `None`: carry on. `Some(seq)`: set the device up again
+    /// from scratch now (it may have lost power) and answer with `pm_answer(seq, ok)`. On a suspend request
+    /// this calls `stop` (stop taking work), answers it, and waits without touching the device for the resume.
+    pub fn pm_check(stop: impl FnOnce()) -> Option<u32> {
+        let (op, seq) = pm_poll()?;
+        if op != super::sysabi::DRV_PM_SUSPEND { return Some(seq); }
+        stop();
+        pm_answer(seq, true);
+        Some(pm_wait_resume())
+    }
+
     /// Native probe only: read one kernel-allowlisted display register.
     pub fn probe_read32(offset: u64) -> Option<u32> {
         u32::try_from(syscall(SYS_PROBE_READ, offset, 0)).ok()

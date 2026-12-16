@@ -490,6 +490,10 @@ def boot4():
     m = wait_for(r"power: powerd allowed the sleep after (\d+) ms", n, 30)
     if m and not 2500 <= int(m.group(1)) <= 8000: failures.append(f"powerd: sleep allowed after {m.group(1)} ms, expected the 3 s hook deadline")
     wait_for(r"power: going to sleep \(ACPI S3\) for 8 s", n, 30)
+    # Roadmap 10.4: services, then devices. The contract drivers answered the suspend before S3.
+    for pat in [r"power: state running -> preparing", r"power: state preparing -> quiescing",
+                r"\[ ok \] power: drivers suspend: (\d+) of \1 answered in time \(slowest \d+ ms\), 0 failed, 0 late", r"power: state quiescing -> suspended"]:
+        wait_for(pat, n, 5)
     time.sleep(3)
     q.s.send(b"info status\n"); time.sleep(0.5)
     try: st = q.s.recv(65536).decode(errors="replace")
@@ -3050,12 +3054,13 @@ def acpi_events_smoke():
     disk = "target/acpi-root.img"
     with open(disk, "wb") as image:
         image.truncate(32 * 1024 * 1024)
-    q = Qemu("acpi", args=["-device", "igb"], DISK=disk)
+    q = Qemu("acpi", args=["-device", "igb"], DISK=disk, POWER_SSDT_HOT="1")
     off = False
     try:
         require(r"\[ ok \] acpi: events on \(SCI \d+ polled, [^)]*\): power button(, sleep button)?; GPE0 \d+ bits at 0x[0-9a-f]+", 0, 240)
         # run.sh adds an SSDT (scripts/mk-power-ssdt.py) with one of each power device and fixed readings.
-        require(r"\[ ok \] acpi: 1 thermal zone, 1 battery, 1 AC adapter, 1 lid, 1 fan, 1 power button device declared in the DSDT/SSDTs", 0, 30)
+        # POWER_SSDT_HOT=1: a second zone (TZ01, 92.5 C) is above its passive point (85 C).
+        require(r"\[ ok \] acpi: 2 thermal zones, 1 battery, 1 AC adapter, 1 lid, 1 fan, 1 power button device declared in the DSDT/SSDTs", 0, 30)
         # Roadmap 9.3: the AML runs in acpid (no hardware access), never in the kernel.
         require(r"\[ ok \] acpi: power devices read by acpid \(pid \d+, uid 907, console/memory/messages only, no hardware access\): 2 table\(s\)", 0, 30)
         require(r"\[ ok \] acpi: acpid loaded [12] of 2 table\(s\), [1-9]\d* power device\(s\)", 0, 30)
@@ -3067,8 +3072,13 @@ def acpi_events_smoke():
         # (QEMU's HD Audio has no PM capability, so the sound card's idle suspend is not exercised here.)
         m = require(r"\[ ok \] pm: (\S+) \(class 0200\) has no driver: put in D3hot", 0, 10)
         require(r"\[info\] pm: HD Audio \S+ has no PCI power management capability; it stays on", 0, 10)
-        n = q.mark(); q.run("power status", r"out: [^\n]*acpi     summary 1 battery, 1 AC adapter, 1 lid, 1 fan, 1 thermal zone, 1 button")
-        for pat in [r"acpi     battery BAT0 75% discharging, 9\.0 W, 33750/45000 mWh \(design 48000\), 11\.4 V", r"acpi     ac ADP0 offline",
+        n = q.mark(); q.run("power status", r"out: [^\n]*acpi     summary 1 battery, 1 AC adapter, 1 lid, 1 fan, 2 thermal zones, 1 button")
+        for pat in [r"acpi     battery BAT0 75% discharging, 9\.0 W, 33750/45000 mWh \(design 48000\), 11\.4 V, about 3 h 45 min left", r"acpi     ac ADP0 offline",
+                    r"acpi     thermal TZ01 92\.5 C \(passive 85\.0 C, critical 100\.0 C\)",
+                    # Roadmap 10.4: thermal policy in acpid, the throttle in the kernel (applications only).
+                    r"acpi     policy thermal throttle 3 of 8 for applications \(thermal TZ01 92\.5 C, passive 85\.0 C\); fans reported, not driven",
+                    r"thermal  applications throttled: 3 of every 8 ticks \(acpid's thermal policy\)",
+                    r"state    running", r"drivers  power contract taken by [1-9]\d* driver\(s\): [^\n]*ahci",
                     r"acpi     lid LID0 open", r"acpi     fan FAN0 present", r"acpi     thermal TZ00 40\.0 C \(passive 85\.0 C, critical 100\.0 C\)"]:
             require(r"out: [^\n]*" + pat, n, 10)
         # The battery's model and serial strings never reach the output.
@@ -3077,13 +3087,37 @@ def acpi_events_smoke():
         require(r"out: [^\n]*devices  " + re.escape(m.group(1)) + r" \(class 0200\) in D3hot \(no driver\)", n, 10)
         require(r"out: [^\n]*idle     hlt \(C1\)", n, 10)
         n = q.mark(); q.run("lspci", r"out: [^\n]*" + re.escape(m.group(1)))
+        require(r"\[ ok \] acpi: thermal throttle 3 of 8 for applications \(thermal TZ01 92\.5 C, passive 85\.0 C\)", 0, 10)
+        # Roadmap 10.4: the driver power contract without a sleep. Every contract driver suspends, then resumes.
+        q.run("become admin 0000", r"admin")
+        n = q.mark(); q.run("power check", r"out: [^\n]*checking the drivers' suspend and resume")
+        require(r"\[ ok \] power: driver check: suspend, then resume, without sleeping", n, 20)
+        m2 = require(r"\[ ok \] power: drivers suspend: (\d+) of \1 answered in time \(slowest \d+ ms\), 0 failed, 0 late; \d+ without the power contract", n, 20)
+        require(r"\[ ok \] power: drivers resume: " + m2.group(1) + r" of " + m2.group(1) + r" answered in time \(slowest \d+ ms\), 0 failed, 0 late", n, 20)
+        require(r"\[ ok \] power: driver check done: check: suspend \d+/\d+ in \d+ ms, resume \d+/\d+ in \d+ ms", n, 20)
+        # The disk still answers after its driver set the controller up again.
+        q.run("put ~/after-check.txt drivers came back", r"out: ")
+        q.run("read ~/after-check.txt", r"out: drivers came back")
+        # A driver that misses the deadline is contained: stopped, then started again by the driver supervisor.
+        n = q.mark(); q.type("kselftest fault pmlate 1 1 hda"); require(r"kselftest: fault: pmlate fails every 1 call\(s\), 1 time\(s\), for hda only", n, 20)
+        n = q.mark(); q.run("power check", r"out: [^\n]*checking the drivers")
+        require(r"\[warn\] power: suspend request to hda \(pid \d+\) dropped on purpose", n, 20)
+        require(r"\[fail\] power: hda \(pid \d+\) did not answer the suspend within 3000 ms; stopped; it starts again after the wake", n, 20)
+        require(r"\[warn\] power: drivers suspend: \d+ of \d+ answered in time \(slowest \d+ ms\), 0 failed, 1 late", n, 20)
+        require(r"\[ ok \] power: drivers resume: (\d+) of \1 answered in time", n, 20)
+        require(r"drivers: hda \(pid \d+\) ended; restarted as pid \d+", n, 30)
+        n2 = q.mark(); q.type("kselftest fault off"); require(r"kselftest: fault: all points off", n2, 20)
+        n = q.mark(); q.run("power status", r"out: [^\n]*cycle    check: suspend \d+/\d+ in \d+ ms \(0 failed, 1 late: contained\)")
         # The power button: QEMU raises PWRBTN_STS; the kernel asks initd to stop every unit, then powers off.
         n = q.mark(); q.mon("system_powerdown", 0.5)
         for pat in [r"acpi: power button pressed; shutting down in order", r"power off: asking initd \(pid \d+\) to stop every service first",
                     r"initd: shutdown requested", r"initd \(pid \d+\) stopped every service and exited", r"power off requested \(ACPI S5\)"]:
             require(pat, n, 60)
         q.p.wait(60); off = True
-        if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("acpi: [fail] in the serial log")
+        plain = re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log())
+        # The one [fail] on purpose: the driver whose suspend request was dropped.
+        plain = re.sub(r"[^\n]*\[fail\] power: hda \(pid \d+\) did not answer the suspend[^\n]*", "", plain)
+        if "[fail]" in plain: failures.append("acpi: [fail] in the serial log")
     finally:
         import shutil; shutil.copy(SER, "target/serial-acpi.log")
         if not off: q.quit()

@@ -401,13 +401,13 @@ Avoid expanding the driver catalogue faster than it can be validated.
 
 ## 10.4 Power management
 ### Work items
-- [ ] Define a system-wide power-state machine.
-- [ ] Formalize driver suspend and resume contracts.
-- [ ] Coordinate services and devices through `powerd`.
-- [ ] Add timeouts and recovery for devices that fail to suspend or resume.
-- [ ] Implement battery and power-state reporting.
-- [ ] Add lid and power-button events where firmware supports them.
-- [ ] Add thermal and fan policy.
+- [x] Define a system-wide power-state machine.
+- [x] Formalize driver suspend and resume contracts.
+- [x] Coordinate services and devices through `powerd`.
+- [x] Add timeouts and recovery for devices that fail to suspend or resume.
+- [x] Implement battery and power-state reporting.
+- [x] Add lid and power-button events where firmware supports them.
+- [x] Add thermal and fan policy.
 - [ ] Validate repeated suspend/resume on physical hardware.
 ### Acceptance criteria
 - Supported hardware can complete repeated sleep/wake cycles.

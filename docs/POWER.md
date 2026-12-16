@@ -66,6 +66,60 @@ are refused to a user, one client acknowledges the sleep notice and one does not
 the 3 s hook deadline. QEMU 8's firmware cold-boots on resume, so the wake notices are only reached on newer
 QEMU builds.
 
+## The power-state machine (roadmap 10.4)
+
+The kernel keeps one machine-wide state (`drvpack/src/sleep.rs`, host-tested):
+
+```
+running -> preparing -> quiescing -> suspended -> resuming -> running
+              |  (cancelled)  |  (S3 refused) ----^
+              v               v
+           running         resuming
+```
+
+- **preparing.** powerd tells its clients (`WillSleep`) and waits for them or for its hook deadline. Without
+  powerd there are no clients, and the kernel moves on at once.
+- **quiescing.** The disks are synced. Every driver on the power contract is asked to suspend and has 3 s to
+  answer. The others are marked suspended and left to the kernel's own quiesce.
+- **suspended.** The machine is in S3, or tried to enter it.
+- **resuming.** The kernel restores CPU tables, interrupts, DMA remapping, PCI configuration and the
+  processors. The contract drivers are then asked to resume, and have 3 s to answer, before the disks are
+  restarted. After that powerd and its clients get `WillPowerOn` and `HasPoweredOn`.
+
+So services go down first and come up last, and devices sit in between. Every move is logged
+(`power: state a -> b`); a move the table does not allow is made anyway and flagged. `power status` shows the
+state and the last 8 cycles, with each step's answers and how many drivers were contained.
+
+## The driver power contract
+
+The protocol is in [DRIVERS.md](DRIVERS.md) ("Suspend and resume") and `abi/syscall.rs` (`SYS_DRV_PM`). How
+failures are handled:
+- A driver that misses its suspend deadline, or reports that its device failed, is stopped before the sleep, so
+  it cannot run DMA while the machine is down. The driver supervisor starts it again after the wake.
+- A driver that misses its resume deadline is stopped and started again at once. The normal restart budget
+  (3) applies, so a driver that keeps failing ends up `failed`, and the rest of the system carries on.
+- Neither case holds up the machine for longer than the deadline.
+
+`power check` (admin) runs a suspend round and a resume round with the machine running, and reports and
+contains failures the same way. It tests the contract on real hardware without risking a resume. Test
+images can drop a request on purpose: `kselftest fault pmlate 1 1 <driver>`.
+
+## Thermal policy
+
+The policy is acpid's and runs outside the kernel. The kernel only bounds the level and applies it.
+- **Passive cooling.** When a zone is above its passive point (`_PSV`), applications lose 1 to 6 of every 8
+  scheduler ticks. The level is in proportion to how far the zone is towards its critical point, or 15 C above
+  passive when the zone gives no critical point. It comes off only once the zone is 3 C below passive.
+- **What is not throttled.** System servers (drivers, file systems, power, desktop), real-time and high-class
+  tasks and the kernel keep running, so a hot machine stays responsive and its I/O keeps going.
+- **Critical.** A zone at its critical point (`_CRT`) powers the machine off in order.
+- **Fans and active cooling.** `_ACx` and fan power resources need hardware access that acpid does not have,
+  so fans are reported, not driven.
+
+`power status` shows the policy line from acpid and the throttle the kernel applies. A GPE now makes acpid
+read the devices at once, so lid, battery and temperature changes that the firmware signals that way are
+not limited to the 30 s poll.
+
 ## Batteries, AC adapters, lids, fans and thermal zones (`acpid`)
 
 The firmware describes these devices in AML, which has to be run to get a reading. The kernel has no AML
@@ -80,7 +134,7 @@ ended. It is restarted up to 3 times, a refresh period apart.
 `power status` shows the readings:
 
 ```
-  acpi     battery BAT0 75% discharging, 9.0 W, 33750/45000 mWh (design 48000), 11.4 V
+  acpi     battery BAT0 75% discharging, 9.0 W, 33750/45000 mWh (design 48000), 11.4 V, about 3 h 45 min left
   acpi     ac ADP0 offline
   acpi     lid LID0 open
   acpi     fan FAN0 present
@@ -105,8 +159,9 @@ lid/critical-battery actions and mAh batteries.
 
 ## Not done
 
-- Driver hooks: the ring-3 drivers and the kernel's own devices are still quiesced and restarted by the kernel
-  around S3, not through `WillSleep` / `HasPoweredOn`.
+- Driver contracts for EHCI, UHCI, PS/2, the legacy ports and the display drivers: these are still quiesced and
+  restarted by the kernel around S3.
+- Fans and active cooling, P-states and C-states deeper than C1: these need ACPI methods with hardware access.
 - Dark wakes, `CanSleep` queries from the platform, and the power-domain graph are in the crate but not used:
   the kernel has no maintenance wake source, and devices are not modelled as a tree yet.
 - Display sleep (`PreventDisplaySleep` is kept and reported, but nothing turns the screen off).

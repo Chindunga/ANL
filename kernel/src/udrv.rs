@@ -1037,3 +1037,129 @@ pub fn recover_blk(bdf: (u8, u8, u8)) -> bool {
 
 /// After wake from sleep: display drivers set their device up again.
 pub fn resume() { without_interrupts(|| { let mut s = SCREEN.lock(); s.reset = true; s.damage = Some((0, 0, s.w, s.h)); s.regions.add_full(); }) }
+
+// ---- The driver power contract (`drv_pm`, ABI 1.20; states and deadlines in `aurora_drvpack::sleep`).
+
+use aurora_drvpack::sleep::{Handshake, Remedy, Step, MAX_DEVICES};
+
+struct Pm { takers: [u32; MAX_DEVICES], round: Option<Handshake>, seq: u32,
+    /// Drivers a round ended: left out of later rounds (their replacements have new pids).
+    ended: [u32; MAX_DEVICES], ended_at: usize,
+    /// Test images: drivers this round's request is hidden from (`fault pmlate`).
+    muted: [u32; MAX_DEVICES] }
+/// A leaf lock: nothing else is taken under it (the system call path holds the scheduler lock).
+static PM: crate::klock::Mutex<Pm> = crate::klock::Mutex::new(Pm { takers: [0; MAX_DEVICES], round: None, seq: 0, ended: [0; MAX_DEVICES], ended_at: 0, muted: [0; MAX_DEVICES] });
+
+fn pm_now() -> u64 { crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed) * 10 }
+
+/// `drv_pm(op, seq, ok)` from driver `pid`. No allocation: it runs on the system-call path.
+pub fn pm_call(pid: u32, op: u64, seq: u64, ok: u64) -> u64 {
+    use proc::sysabi::{DRV_PM_ANSWER, DRV_PM_POLL, DRV_PM_RESUME, DRV_PM_SUSPEND, DRV_PM_TAKE};
+    if !granted(pid) { return u64::MAX; }
+    let mut pm = PM.lock();
+    match op {
+        DRV_PM_TAKE => {
+            if pm.takers.contains(&pid) { return 0; }
+            // A slot of a driver that ended is free again.
+            let free = (0..MAX_DEVICES).find(|&i| pm.takers[i] == 0 || !granted(pm.takers[i]));
+            match free { Some(i) => { pm.takers[i] = pid; 0 } None => proc::sysabi::Errno::NoSpc.ret() }
+        }
+        DRV_PM_POLL => {
+            if pm.muted.contains(&pid) { return 0; }
+            match pm.round.as_ref() {
+                Some(h) if h.entry(pid).is_some_and(|e| e.answer == aurora_drvpack::sleep::Answer::Waiting) =>
+                    ((if h.step == Step::Suspend { DRV_PM_SUSPEND } else { DRV_PM_RESUME }) << 32) | h.seq as u64,
+                _ => 0,
+            }
+        }
+        DRV_PM_ANSWER => {
+            let now = pm_now();
+            let taken = seq <= u32::MAX as u64 && pm.round.as_mut().is_some_and(|h| h.answer(pid, seq as u32, ok == 1, now));
+            if taken { 0 } else { proc::sysabi::Errno::Inval.ret() }
+        }
+        _ => proc::sysabi::Errno::Inval.ret(),
+    }
+}
+
+/// The running drivers that took the contract, and the number that did not: ((pid, name, bdf), without).
+fn pm_members() -> (Vec<(u32, String, (u8, u8, u8))>, usize) {
+    let (takers, ended) = { let pm = PM.lock(); (pm.takers, pm.ended) };
+    let list = LIST.lock();
+    let mut with = Vec::new();
+    let mut without = 0;
+    for d in list.iter().filter(|d| d.pid != 0 && !d.entry.probe && !ended.contains(&d.pid)) {
+        if takers.contains(&d.pid) { with.push((d.pid, d.entry.name.clone(), (d.dev.bus, d.dev.dev, d.dev.func))); } else { without += 1; }
+    }
+    (with, without)
+}
+
+/// Asks every contract driver to take `step`, waits for the answers (at most `timeout_ms`) and contains the
+/// drivers that did not answer: they are ended, and the driver supervisor starts them again (on its next pass,
+/// which comes after the wake when this is a suspend). Returns the closed round and the log lines.
+pub fn pm_round(step: Step, timeout_ms: u64) -> (Handshake, Vec<String>) {
+    use aurora_drvpack::life::Life;
+    let (members, without) = pm_members();
+    let seq = { let mut pm = PM.lock(); pm.seq = pm.seq.wrapping_add(1).max(1); pm.seq };
+    let now = pm_now();
+    let h = Handshake::begin(step, seq, members.iter().map(|m| m.0), now, timeout_ms);
+    let mut muted = [0u32; MAX_DEVICES];
+    for (i, (pid, name, _)) in members.iter().enumerate().take(MAX_DEVICES) {
+        // Test images: a request the driver never sees (`kselftest fault pmlate <driver>`).
+        if crate::faultinj::fail_for(crate::faultinj::Point::PmLate, name.as_bytes()) {
+            crate::serial::write_line(&format!("[warn] power: {} request to {} (pid {}) dropped on purpose", step.name(), name, pid));
+            muted[i] = *pid;
+        }
+    }
+    { let mut pm = PM.lock(); pm.round = Some(h); pm.muted = muted; }
+    // The request is posted; wake the drivers so they ask for it now rather than after their idle sleep.
+    for (pid, _, _) in &members { proc::nudge(*pid); }
+    loop {
+        // `alive` takes the scheduler lock, which the system-call path holds around `PM`: not under `PM`.
+        let dead: Vec<u32> = members.iter().map(|m| m.0).filter(|&p| !proc::alive(p)).collect();
+        let done = {
+            let mut pm = PM.lock();
+            let h = pm.round.as_mut().unwrap();
+            for p in &dead { h.gone(*p); }
+            h.finished(pm_now())
+        };
+        if done { break; }
+        proc::doze();
+    }
+    let mut h = PM.lock().round.take().unwrap();
+    h.close();
+    let mut log = Vec::new();
+    for (pid, name, bdf) in &members {
+        let Some(e) = h.entry(*pid) else { continue };
+        match h.remedy(*pid) {
+            Remedy::None => {
+                crate::devlife::set(*bdf, if step == Step::Suspend { Life::Suspended } else { Life::Active }, name);
+                log.push(format!("[ ok ] power: {} (pid {}) answered the {} in {} ms", name, pid, step.name(), e.ms));
+            }
+            r => {
+                let what = if e.answer == aurora_drvpack::sleep::Answer::Failed { "reported that its device failed the" } else { "did not answer the" };
+                let then = if r == Remedy::StopNowRestartAfterWake { "stopped; it starts again after the wake" } else { "stopped; it starts again now" };
+                log.push(format!("[fail] power: {} (pid {}) {} {} within {} ms; {}", name, pid, what, step.name(), timeout_ms, then));
+                let _ = proc::end(*pid, 0, true);
+                let mut pm = PM.lock();
+                let i = pm.ended_at % MAX_DEVICES;
+                pm.ended[i] = *pid;
+                pm.ended_at += 1;
+            }
+        }
+    }
+    let (ok, failed, late, slowest) = h.summary();
+    log.push(format!("[{}] power: drivers {}: {} of {} answered in time (slowest {} ms), {} failed, {} late; {} without the power contract",
+        if failed + late == 0 { " ok " } else { "warn" }, step.name(), ok, ok + failed + late, slowest, failed, late, without));
+    (h, log)
+}
+
+/// For `drivers`: whether `pid` took the power contract.
+pub fn pm_taken(pid: u32) -> bool { pid != 0 && PM.lock().takers.contains(&pid) }
+
+/// For `power status`: which running drivers take part in suspend and resume.
+pub fn pm_report() -> String {
+    let (with, without) = pm_members();
+    let names: Vec<&str> = with.iter().map(|m| m.1.as_str()).collect();
+    format!("power contract taken by {} driver(s){}{}; {} without (quiesced by the kernel)",
+        names.len(), if names.is_empty() { "" } else { ": " }, names.join(", "), without)
+}

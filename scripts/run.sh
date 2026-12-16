@@ -79,10 +79,11 @@ EXTRA_DISK_ARGS=()
 DISPLAY_ARGS=()
 [[ "${HEADLESS:-0}" == "1" ]] && DISPLAY_ARGS=(-display none)
 # Test runs (TEST_SERIAL=1): an extra SSDT declares a battery, AC adapter, lid, fan, power button and thermal
-# zone with fixed readings, so acpid's AML path is checked (q35 declares none). POWER_SSDT=0 leaves it out.
+# zone with fixed readings, so acpid's AML path is checked (q35 declares none). POWER_SSDT=0 leaves it out;
+# POWER_SSDT_HOT=1 adds a second zone above its passive point (the acpi suite's thermal policy check).
 ACPI_ARGS=()
 if [[ "${TEST_SERIAL:-0}" == "1" && "${POWER_SSDT:-1}" == "1" ]]; then
-  python3 scripts/mk-power-ssdt.py target/power-ssdt.aml && ACPI_ARGS=(-acpitable file=target/power-ssdt.aml)
+  python3 scripts/mk-power-ssdt.py ${POWER_SSDT_HOT:+--hot} target/power-ssdt.aml && ACPI_ARGS=(-acpitable file=target/power-ssdt.aml)
 fi
 # q35: ICH9 AHCI (SATA) for the ESP and root disk, NVMe, xHCI USB 3 with a
 # keyboard, mouse and flash drive, Intel e1000 (or NIC=rtl8139) on QEMU user networking (DHCP),

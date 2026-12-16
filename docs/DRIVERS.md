@@ -85,6 +85,20 @@ on its device before freeing its DMA memory, then starts it again. After three
 restarts it gives up and logs it. `drivers` (alias `lsmod`, call `0x79`) lists
 each driver, its device, pid, state and restart count.
 
+## Suspend and resume (the power contract)
+
+A driver that calls `drv_pm(DRV_PM_TAKE)` (ABI 1.20; `drv::pm_take`) answers the kernel's suspend and resume
+requests itself. It checks once per pass of its main loop (`drv::pm_check`); the kernel wakes it when it posts
+a request. Drivers take no messages, so the request comes through the same call.
+- **Suspend.** Finish the request in hand, start no new DMA, answer, then leave the device alone until the
+  resume.
+- **Resume.** Set the device up from scratch, as if it had lost power, then answer with whether that worked.
+Each step has a 3 s deadline. A driver that misses it, or answers that its device failed, is stopped. The
+supervisor then starts it again: after the wake for a missed suspend, at once for a missed resume. The states,
+the ordering against powerd's clients and `power check` are in [POWER.md](POWER.md). AHCI, NVMe, HD Audio,
+xHCI, e1000, RTL8139 and virtio-net take the contract. The others are quiesced and restarted by the kernel
+(the mailbox epoch) as before.
+
 ## Interrupts
 
 A ring-3 driver never runs in interrupt context. The kernel programs the device's interrupt itself when it

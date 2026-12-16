@@ -546,8 +546,23 @@ fn tick(cpu: usize, rsp: u64) -> u64 {
     switch(&mut s, cpu, rsp)
 }
 
+/// Thermal throttle: of every `THROTTLE_STEPS` ticks, this many are taken from applications (0: none). Set by
+/// the kernel from `acpid`'s thermal policy; capped at `THROTTLE_MAX` so applications always make progress.
+static THROTTLE: AtomicU32 = AtomicU32::new(0);
+pub const THROTTLE_STEPS: u64 = 8;
+pub const THROTTLE_MAX: u32 = 6;
+pub fn set_throttle(level: u32) -> u32 { let l = level.min(THROTTLE_MAX); THROTTLE.store(l, Ordering::Relaxed); l }
+pub fn throttle() -> u32 { THROTTLE.load(Ordering::Relaxed) }
+/// Applications sit out the throttled ticks; system servers (drivers, file systems, power, desktop), real-time
+/// and high-class tasks and the kernel do not, so a hot machine stays responsive and its I/O keeps going.
+fn throttled_now(t: &Task) -> bool {
+    let l = THROTTLE.load(Ordering::Relaxed);
+    l != 0 && t.pid != 0 && !t.service && (class(t) as u64) <= sysabi::PRIO_NORMAL && TICKS.load(Ordering::Relaxed) % THROTTLE_STEPS < l as u64
+}
+
 fn eligible(t: &Task, cpu: usize, user_cpus: bool) -> bool {
     if t.state != State::Ready || t.idle || t.stopped || (t.on != NONE && t.on as usize != cpu) { return false; }
+    if throttled_now(t) { return false; }
     if t.pin != NONE { return t.pin as usize == cpu; }
     if PARKING.load(Ordering::Relaxed) { return cpu == 0 && !user_cpus; }
     // User programs go to the application processors when there are any; CPU 0 is lent to the interactive
@@ -1266,10 +1281,11 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             f.rax = 0;
             switch(&mut s, cpu, rsp)
         }
-        SYS_CFG | SYS_PHYS | SYS_SCREEN | SYS_PIO => {
+        SYS_CFG | SYS_PHYS | SYS_SCREEN | SYS_PIO | sysabi::SYS_DRV_PM => {
             let t = s.tasks[cur].as_ref().unwrap();
             f.rax = match f.rax {
                 SYS_CFG => crate::udrv::cfg(t.pid, f.rdi, f.rsi),
+                sysabi::SYS_DRV_PM => crate::udrv::pm_call(t.pid, f.rdi, f.rsi, f.rdx),
                 SYS_PIO => crate::udrv::pio(t.pid, f.rdi, f.rsi, f.rdx),
                 SYS_SCREEN => crate::udrv::screen(t.pid, f.rdi),
                 _ => if crate::udrv::dma_granted(t.pid) {

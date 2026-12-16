@@ -657,6 +657,56 @@ Not yet:
 - agentd starts with the shell rather than with the session;
 - health checks prove the message loop runs, not that the work is correct.
 
+## Phase 5, §10.4: Power management
+
+The manual is [POWER.md](POWER.md) ("The power-state machine", "The driver power contract", "Thermal
+policy"). What changed:
+
+- **System-wide power-state machine.** The kernel keeps one machine state: running, preparing (powerd's
+  clients), quiescing (drivers), suspended, resuming. The transitions are a pure, host-tested table
+  (`drvpack/src/sleep.rs`); every move is logged and an out-of-order move is flagged. `power status` shows
+  the state and the last 8 cycles.
+- **Driver suspend and resume contract (ABI 1.20, `drv_pm`).** A driver takes the contract, then polls for a
+  request once per loop pass (the kernel wakes it when it posts one) and answers. Suspend: finish the request
+  in hand, stop DMA, leave the device alone. Resume: set the device up from scratch. AHCI, NVMe, HD Audio, xHCI,
+  e1000, RTL8139 and virtio-net take it. Drivers without it are quiesced by the kernel as before.
+- **Coordination through powerd.** Services go down first and come up last. powerd's `WillSleep` hooks finish
+  (or time out) before the drivers are asked to suspend. The drivers resume before the kernel restarts the disks
+  and before `HasPoweredOn` reaches powerd's clients.
+- **Timeouts and recovery.** Each step has a 3 s deadline. A driver that misses its suspend is stopped before
+  the sleep and started again by the driver supervisor after the wake. A driver that misses its resume is
+  stopped and started again. A driver that reports a failure is treated the same way. `power check` runs the
+  whole handshake without sleeping, which gives a way to test it on real hardware without risking a resume.
+- **Battery and power-state reporting.** The battery line adds the time left (or time to full) from the
+  present rate. `power status` adds the machine state, the drivers on the contract and the thermal throttle.
+- **Lid and power-button events.** The power button was already an event (shutdown in order). A GPE now makes
+  acpid read the devices at once, so firmware that signals lid, battery or temperature changes through a GPE is
+  no longer limited to the 30 s poll. Lid close and critical battery still ask for sleep through powerd.
+- **Thermal and fan policy.** The policy runs in acpid. Above a zone's passive point it takes 1 to 6 of every 8
+  ticks from applications, in proportion to how far the zone is towards its critical point, with 3 C of
+  hysteresis. The critical point powers off in order. The kernel only bounds the level and applies it.
+  Drivers, system servers, real-time and high-class tasks are never throttled. Fans are reported, not driven:
+  switching their power resources needs hardware access that acpid does not have.
+- **Tests.**
+  - 5 host tests for the state machine and handshake (`aurora-drvpack`).
+  - 4 more acpidev tests: time left, throttle and hysteresis, critical, and the hot test table.
+  - In the QEMU acpi suite, with a second, hot thermal zone:
+    - the throttle (3 of 8) and its report;
+    - `power check` with every contract driver answering, and the disk still working afterwards;
+    - an injected missed suspend (`fault pmlate`) that is contained: the driver is stopped and restarted, and
+      the cycle shows as contained.
+  - The main suite's S3 run checks the state moves and the drivers' suspend answers before S3.
+
+Not yet:
+- **Repeated sleep and wake on physical hardware.** Not done, so the first acceptance criterion is open.
+  QEMU 8's firmware cold-boots on resume, so the resume half of a real S3 cycle is only exercised by
+  `power check` and by newer QEMU.
+- **Fans and active cooling, P-states and deeper C-states.** These need ACPI methods with hardware access.
+- **Lid events while the embedded controller is unreachable.** On most laptops the lid reads the EC, so these
+  events are still polled readings marked "needs the embedded controller".
+- **Driver contracts for EHCI, UHCI, PS/2, the legacy ports and the display drivers.** These are still
+  quiesced and restarted by the kernel.
+
 ## Coordinated workstream: graphics
 
 | Stage ([GRAPHICS.md](GRAPHICS.md)) | Status |

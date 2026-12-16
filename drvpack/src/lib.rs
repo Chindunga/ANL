@@ -3,6 +3,7 @@
 #![no_std]
 
 pub mod life;
+pub mod sleep;
 
 pub const MAX_PACKAGE: u64 = 512 * 1024;
 
