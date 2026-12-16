@@ -397,7 +397,10 @@ open("target/www/hello.txt", "w").write("Hello from the host web server\n")
 www = subprocess.Popen([sys.executable, "-m", "http.server", "8080", "-d", "target/www"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 echo = subprocess.Popen([sys.executable, "-c", "import socket\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\ns.bind(('0.0.0.0',7777))\nwhile True:\n d,a=s.recvfrom(2048); s.sendto(b'echo: '+d,a)"])
-import atexit; atexit.register(lambda: (www.kill(), echo.kill()))
+TLS = "scripts/testdata/tls/"
+tls = [subprocess.Popen([sys.executable, TLS + "serve.py", str(port), TLS + c + ".pem", TLS + c + ".key", "target/www"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for port, c in [(8443, "server"), (8444, "untrusted")]]
+import atexit; atexit.register(lambda: [p.kill() for p in [www, echo] + tls])
 
 if LOCAL_DNS:
     # Opt-in for an isolated network namespace whose resolv.conf lists
@@ -4198,6 +4201,26 @@ if not re.search(r"\[ ok \] net: pid \d+ listening on tcp port 8090 \(connection
 if not re.search(r"\[ ok \] net: pid \d+ accepted a connection from 10\.0\.2\.2:\d+ \(connection \d+ on \d+\)", nt): failures.append("nettest: no log line for the accepted connection")
 wait_for(r"\[ ok \] net: closed connection \d+ of ended process \d+", n, 15)
 q.run("net get 10.0.2.2 8080 /hello.txt", r"out: [^\n]*Hello from the host web server")
+# Roadmap 10.1: TLS 1.3 for programs. tlsget checks the server against the system trust store, which test builds
+# seed with the test certificate authority; a wrong name and an unknown issuer are refused.
+q.run("pkg install tlsget", r"out: [^\n]*installed[^\n]*tlsget")
+q.run("permit tlsget all", r"out: [^\n]*tlsget may now use")
+n = q.mark()
+q.run("run tlsget 10.0.2.2 8443 aurora-test.invalid /hello.txt")
+if not wait_for(r"tlsget: \| Hello from the host web server", n, 90): failures.append("tlsget: no page over TLS")
+tl = log()[n:]
+for pat, what in [(r"tlsget: 1 certificate authority in the trust store", "the trust store"),
+                  (r"tlsget: TLS 1\.3 with aurora-test\.invalid \(TLS_AES_128_GCM_SHA256\) in \d+ ms; certificate checked against aurora-test-ca\.der", "the handshake"),
+                  (r"tlsget: HTTP/1\.0 200", "the status line")]:
+    if not re.search(pat, tl): failures.append(f"tlsget: {what}")
+n = q.mark()
+q.run("run tlsget 10.0.2.2 8443 wrong-name.invalid /hello.txt")
+if not wait_for(r"tlsget: TLS handshake with wrong-name\.invalid refused", n, 60): failures.append("tlsget: a wrong name was not refused")
+if "Hello from the host web server" in log()[n:]: failures.append("tlsget: a page came through for a wrong name")
+n = q.mark()
+q.run("run tlsget 10.0.2.2 8444 aurora-test.invalid /hello.txt")
+if not wait_for(r"tlsget: TLS handshake with aurora-test\.invalid refused", n, 60): failures.append("tlsget: an unknown issuer was not refused")
+if not re.search(r"tlsget: no certificate authority in the trust store issued", log()[n:]): failures.append("tlsget: no line for the unknown issuer")
 time.sleep(0.5); q.shot("13-network")
 q.run("wipe")
 q.run("run spin"); q.run("run ticker")

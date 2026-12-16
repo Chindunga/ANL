@@ -523,9 +523,41 @@ Not yet for IPv6:
 - privacy addresses;
 - networks in firewall rules.
 
+### TLS for programs
+
+Programs get TLS 1.3 from a library that runs inside them, not from a system service, so a flaw in TLS stays
+inside the program that uses it. The library is `embedded-tls` 0.19 with its `rustpki` certificate checks. The
+`tlsget` app (`userland/src/bin/tlsget.rs`) shows how a program uses it.
+
+- **Protocol.** TLS 1.3 only, cipher suite `TLS_AES_128_GCM_SHA256`, key exchange on P-256. The connection
+  under it is an ordinary `CALL_NET_*` TCP connection, so the `network` permission, the system-call filter and
+  the firewall govern it as before.
+- **Certificate checks.** None can be turned off.
+  - The trust store is `/System/Library/Certificates`. Every DER or PEM certificate in it counts
+    (`netproto::x509::certificates`). Only the admin writes there.
+  - The client picks the authority whose subject is the issuer of the last certificate the server sent.
+  - It checks the chain's signatures up to that authority, each certificate's dates against the clock, and that
+    the server's certificate names the host the program asked for (SNI is sent too). It also checks the
+    server's signature over the handshake.
+  - An unknown issuer, a wrong name or a bad signature ends the handshake before anything is sent.
+- **Randomness.** Keys come from `CALL_RANDOM`.
+- **Build.** The userland has no SSE, so the AES and GHASH code is forced onto its portable software paths
+  (`aes_force_soft`, `polyval_force_soft` in `userland/.cargo/config.toml`). They are constant-time but slower
+  than hardware AES.
+- **Tests.**
+  - The test certificates are in `scripts/testdata/tls`. The test authority's key was deleted after it signed
+    the server certificate. Only `test-serial` kernels put that authority in the trust store.
+  - The QEMU main suite runs the harness's TLS 1.3 servers on the host. `run tlsget 10.0.2.2 8443
+    aurora-test.invalid /hello.txt` must fetch the page and name the authority that checked the certificate.
+  - A wrong name (`wrong-name.invalid`) must be refused before the request is sent.
+  - A self-signed certificate (port 8444) must be refused as an unknown issuer.
+  - 3 host tests cover `netproto::x509` (names, PEM, DER).
+
+Not yet for TLS: TLS 1.2 servers; RSA certificates; revocation (OCSP, CRLs); client certificates; a system
+trust store with public authorities (release images ship it empty); TLS in system services.
+
 Not yet (rest of §10.1):
 - IPv6 for programs (see above);
-- TLS;
 - interface configuration beyond DHCP;
 - Wi-Fi;
 - congestion tests of the stack; a fuzzer run on the host against netd's configuration of smoltcp.

@@ -355,7 +355,7 @@ Avoid expanding the driver catalogue faster than it can be validated.
 - [ ] Define network permissions and capability enforcement.
 - [ ] Implement IPv6.
 - [ ] Complete DNS resolution and caching behaviour.
-- [ ] Integrate a well-reviewed TLS implementation.
+- [x] Integrate a well-reviewed TLS implementation.
 - [x] Add connection tracking and stateful firewall policy.
 - [ ] Add network interface configuration and diagnostics.
 - [ ] Complete Wi-Fi management.

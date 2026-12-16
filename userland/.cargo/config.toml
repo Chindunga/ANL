@@ -4,12 +4,14 @@ target = "x86_64-unknown-none"
 [target.x86_64-unknown-none]
 # Static PIE: the kernel's ELF loader applies R_X86_64_RELATIVE relocations
 # and places the image in the user half (PML4 slot 128, 0x4000_0000_0000).
+# The two --cfg flags select the portable AES and GHASH code of the TLS library (no SSE in user programs).
 # Hardening: stack canaries in every function with a stack buffer, and KCFI type checks on every indirect
 # call (a failed check stops the program; the kernel reports a control-flow integrity violation).
 # cf-protection marks every function entry with ENDBR64 and the binary as CET-ready (IBT and shadow stack
 # notes), so the programs need no rebuild once the kernel turns CET on; until then ENDBR64 is a no-op.
 rustflags = ["-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--no-dynamic-linker",
-             "-Zstack-protector=strong", "-Zsanitizer=kcfi", "-Zcf-protection=full"]
+             "-Zstack-protector=strong", "-Zsanitizer=kcfi", "-Zcf-protection=full",
+             "--cfg", "aes_force_soft", "--cfg", "polyval_force_soft"]
 
 [unstable]
 # core and alloc are rebuilt with the same flags, so calls into them carry KCFI type ids too.
@@ -21,4 +23,5 @@ build-std-features = ["compiler-builtins-mem"]
 # state (fxsave/fxrstor), so a program may use it. Same flags as above.
 [target.x86_64-aurora-user-sse]
 rustflags = ["-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--no-dynamic-linker",
-             "-Zstack-protector=strong", "-Zsanitizer=kcfi", "-Zcf-protection=full"]
+             "-Zstack-protector=strong", "-Zsanitizer=kcfi", "-Zcf-protection=full",
+             "--cfg", "aes_force_soft", "--cfg", "polyval_force_soft"]

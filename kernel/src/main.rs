@@ -174,6 +174,10 @@ static SAMPLE_TOOL: &[u8] = include_bytes!("../../target/signed/hello-tool.aap")
 static SAMPLE_SANDBOX: &[u8] = include_bytes!("../../target/signed/sandboxapp.aap");
 static SAMPLE_HWCHECK: &[u8] = include_bytes!("../../target/signed/hwcheck.aap");
 static SAMPLE_NETTEST: &[u8] = include_bytes!("../../target/signed/nettest.aap");
+static SAMPLE_TLSGET: &[u8] = include_bytes!("../../target/signed/tlsget.aap");
+/// Test builds trust the test certificate authority (scripts/testdata/tls), whose key is gone, for the TLS checks.
+#[cfg(feature = "test-serial")]
+static TEST_CA: &[u8] = include_bytes!("../../scripts/testdata/tls/test-ca.der");
 
 static SHELL_PID: AtomicU32 = AtomicU32::new(0);
 /// Sessions kept running in the background (fast user switching): (uid, user, shell pid), for `sessions`.
@@ -2793,10 +2797,14 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     let mut installed = 0;
     {
         let _ = aush::seed::ensure_layout(&mut fs);
-        for (n, img) in [("appdemo", SAMPLE_APP), ("hello-tool", SAMPLE_TOOL), ("sandboxapp", SAMPLE_SANDBOX), ("hwcheck", SAMPLE_HWCHECK), ("nettest", SAMPLE_NETTEST)] {
+        for (n, img) in [("appdemo", SAMPLE_APP), ("hello-tool", SAMPLE_TOOL), ("sandboxapp", SAMPLE_SANDBOX), ("hwcheck", SAMPLE_HWCHECK), ("nettest", SAMPLE_NETTEST), ("tlsget", SAMPLE_TLSGET)] {
             let path = format!("/System/Library/Packages/{}.aap", n);
             if fs.stat(&Cred::KERNEL, &path).is_ok() { let _ = fs.write_file(&Cred::KERNEL, &path, img, false); }
             else { let _ = fs.provision_file(&path, 0, aurafs::Sphere::System, aurafs::NodeKind::File, img); }
+        }
+        #[cfg(feature = "test-serial")]
+        if fs.stat(&Cred::KERNEL, "/System/Library/Certificates/aurora-test-ca.der").is_err() {
+            let _ = fs.provision_file("/System/Library/Certificates/aurora-test-ca.der", 0, aurafs::Sphere::System, aurafs::NodeKind::File, TEST_CA);
         }
     }
     {
