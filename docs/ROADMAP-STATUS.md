@@ -589,6 +589,34 @@ Not yet (rest of §10.1):
 - Wi-Fi;
 - congestion tests of the stack; a fuzzer run on the host against netd's configuration of smoltcp.
 
+## Phase 5, §10.2: IPC and service contracts
+
+The contract is [IPC.md](IPC.md). What changed:
+
+- **Byte budgets (ABI 1.18).**
+  - Queued channel, pipe and socket bytes are charged to the user who wrote them: 4 MiB per account, 16 MiB
+    in all. A message costs its length plus 64 bytes.
+  - A write past a budget gets `Again`, like a full queue. Reading, closing or the writer's end pays it back.
+  - Before this, the per-channel limits allowed up to 32 MiB of queued data in the 128 MiB kernel heap.
+- **`ipc` command.** It shows the channels, the bytes queued against the budget and its peak, the writes
+  refused, the users holding the most, and the handles moved since boot.
+- **IPC tracing.** `ipc trace <pid>` (admin) logs that process's IPC calls with their results, and audit
+  lines that name each transferred handle by channel end.
+- **Handle transfer.** It was already all-or-nothing (checked under one lock before anything moves). It is now
+  documented, tested from both sides, and counted.
+- **Timeouts and cancellation.** They are written down, and a signal ending a wait with `Intr` is tested.
+- **Service protocol versioning.** Each control-block protocol's `VERSION` is listed with the rules for
+  raising it. The `svc` text protocol has a written grammar and a version: a `version` request answered
+  `svc 1` (1 more initd host test, 59).
+- **Tests.**
+  - `ipctest` and `ipckid` in the QEMU process suite: 20 checks over the budget, handle transfer, deadlines, a
+    signal, and the peer ending with messages queued, with a handle in flight, while blocked in a wait, with a
+    connection not yet accepted, and with bytes in a pipe.
+  - `ipctest trace` checks the trace lines.
+
+Not yet: per-service quotas beyond the account budget (services share the system budget); the mailbox (4
+messages of 120 bytes per process) has no budget, since it is fixed-size; no IPC latency measurements.
+
 ## Coordinated workstream: graphics
 
 | Stage ([GRAPHICS.md](GRAPHICS.md)) | Status |

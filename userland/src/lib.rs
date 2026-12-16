@@ -755,6 +755,8 @@ pub struct Line { buf: [u8; 256], n: usize }
 impl Line {
     pub const fn new() -> Line { Line { buf: [0; 256], n: 0 } }
     pub fn s(&mut self, t: &str) -> &mut Self { for &b in t.as_bytes() { if self.n < 255 { self.buf[self.n] = b; self.n += 1; } } self }
+    /// The text so far.
+    pub fn bytes(&self) -> &[u8] { &self.buf[..self.n] }
     pub fn h(&mut self, v: u64) -> &mut Self {
         self.s("0x");
         let mut started = false;

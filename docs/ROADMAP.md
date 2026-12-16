@@ -370,14 +370,14 @@ Avoid expanding the driver catalogue faster than it can be validated.
 
 ## 10.2 IPC and service contracts
 ### Work items
-- [ ] Publish a canonical IPC contract.
-- [ ] Define message and queue limits.
-- [ ] Add backpressure and resource quotas.
-- [ ] Define cancellation and timeout semantics.
-- [ ] Make handle transfer atomic and auditable.
-- [ ] Test peer termination during every IPC stage.
-- [ ] Add development-time IPC tracing.
-- [ ] Document service API versioning.
+- [x] Publish a canonical IPC contract.
+- [x] Define message and queue limits.
+- [x] Add backpressure and resource quotas.
+- [x] Define cancellation and timeout semantics.
+- [x] Make handle transfer atomic and auditable.
+- [x] Test peer termination during every IPC stage.
+- [x] Add development-time IPC tracing.
+- [x] Document service API versioning.
 ### Acceptance criteria
 - One service cannot exhaust system resources through unbounded message submission.
 - Peer death and cancellation have deterministic outcomes.

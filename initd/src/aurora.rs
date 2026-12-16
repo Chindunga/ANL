@@ -89,6 +89,8 @@ pub fn check(units: &[Unit]) -> Vec<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request<'a> {
     Ready,
+    /// `version`: init answers `svc <SVC_VERSION>`, so a program can tell which grammar it speaks.
+    Version,
     Connect(&'a str),
     Status,
     Start(&'a str),
@@ -104,7 +106,7 @@ pub enum Request<'a> {
 impl Request<'_> {
     /// Requests only a process outside init's supervision may make.
     pub fn is_admin(&self) -> bool {
-        !matches!(self, Request::Ready | Request::Connect(_))
+        !matches!(self, Request::Ready | Request::Connect(_) | Request::Version)
     }
     /// Requests only the kernel (pid 0) may make.
     pub fn is_kernel(&self) -> bool {
@@ -121,6 +123,7 @@ pub fn decode(msg: &[u8]) -> Option<Request<'_>> {
     let named = |a: &str| !a.is_empty() && !a.contains(' ');
     match verb {
         "ready" if arg.is_empty() => Some(Request::Ready),
+        "version" if arg.is_empty() => Some(Request::Version),
         "status" if arg.is_empty() => Some(Request::Status),
         "connect" if named(arg) => Some(Request::Connect(arg)),
         "start" if named(arg) => Some(Request::Start(arg)),
@@ -132,6 +135,10 @@ pub fn decode(msg: &[u8]) -> Option<Request<'_>> {
         _ => None,
     }
 }
+
+/// The version of this text protocol (docs/IPC.md, "Service manager messages"). It changes when a verb is
+/// removed or an answer changes shape; adding a verb keeps it.
+pub const SVC_VERSION: u32 = 1;
 
 pub fn deny_text(r: DenyReason) -> &'static str {
     match r {
@@ -337,6 +344,10 @@ impl<S: Sys> Init<S> {
                 self.restarts.retain(|r| r != n);
                 self.restarts.push(n.to_string());
                 Event::Stop { name: n.to_string() }
+            }
+            Request::Version => {
+                self.plat.say(from, &format!("svc {}", SVC_VERSION));
+                return;
             }
             Request::Ready => Event::Ready { pid: from },
             Request::Connect(e) => Event::Connect { client: from, endpoint: e.to_string() },
@@ -603,6 +614,9 @@ mod tests {
         assert_eq!(decode(b" connect echo\n"), Some(Request::Connect("echo")));
         assert_eq!(decode(b"stop flaky"), Some(Request::Stop("flaky")));
         assert_eq!(decode(b"status"), Some(Request::Status));
+        assert_eq!(decode(b"version"), Some(Request::Version));
+        assert_eq!(decode(b"version 2"), None);
+        assert!(!Request::Version.is_admin());
         assert_eq!(decode(b"ready now"), None);
         assert_eq!(decode(b"connect"), None);
         assert_eq!(decode(b"connect a b"), None);
@@ -634,6 +648,16 @@ mod tests {
             vec![(owner, format!("client echo {}", client)), (client, format!("granted echo {}", owner))]
         );
         assert!(init.plat.sys.log.iter().any(|l| l.contains("echod: starting") && l.contains("-> running")), "{:?}", init.plat.sys.log);
+    }
+
+    #[test]
+    fn anyone_may_ask_the_protocol_version() {
+        let mut init = Init::new(units(&[ECHOD, NOSY]), Fake::default()).unwrap();
+        init.boot();
+        let nosy = pid(&init, "nosy");
+        init.message(nosy, b"version");
+        init.message(4242, b"version");
+        assert_eq!(init.plat.sys.sent, vec![(nosy, format!("svc {}", SVC_VERSION)), (4242, format!("svc {}", SVC_VERSION))]);
     }
 
     #[test]

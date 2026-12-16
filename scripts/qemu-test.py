@@ -1728,6 +1728,37 @@ def process_smoke():
                     "connections never accepted see Pipe", "the name went with the listener", "the child's bytes came through the pipe in order",
                     "the child connected by name and was answered", "the child saw the server close", "the pipe reads Pipe once the child has ended"]:
             if not re.search(r"socktest: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"socktest: {pat}")
+        # Roadmap 10.2 (docs/IPC.md): the byte budget, all-or-nothing handle transfer, timeouts and cancellation, and the
+        # peer ending at each stage.
+        n = q.mark(); q.run("run ipctest"); wait_for(r"ipctest: done", n, 120)
+        for pat in ["the budget stops an account before its queues are full", "reading pays the bytes back", "closing channels pays everything back",
+                    "a send to a closed peer fails with Pipe", "and the handle stays with the sender", "a bad handle in the list fails the whole send",
+                    "a handle goes along with a message", "a reader with a full table gets NoMem", "the message waited with its handle",
+                    "a wait ends with Again at its deadline", "a message wait ends with Again at its deadline", "a handled signal ends a wait with Intr",
+                    "messages queued by a peer that ended are all read", "then the channel reads Pipe", "a send to it fails with Pipe and keeps the handle",
+                    "a handle queued to a peer that ended is closed with it", "a peer ended in a wait closes its end",
+                    "a connection whose connector ended is still accepted", "its bytes are read, then Pipe", "a pipe's bytes outlive its writer"]:
+            if not re.search(r"ipctest: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"ipctest: {pat}")
+        n = q.mark(); q.run("ipc", r"out:   refused  [1-9]\d* write\(s\) over the byte budget")
+        if not re.search(r"out:   queued   \d+ message\(s\), \d+ bytes of 16777216 \(peak [1-9]\d*\); each account at most 4194304", log()[n:]): failures.append("ipc: no budget line")
+        if not re.search(r"out:   moved    [1-9]\d* handle\(s\) between processes", log()[n:]): failures.append("ipc: no handle count")
+        q.run("ipc trace 1", r"only the admin can trace IPC")
+        # IPC tracing: the admin follows one process; its handle transfer is named by channel ends.
+        q.run("become admin 0000", r"admin"); time.sleep(2)
+        n = q.mark(); q.run("run ipctest trace", r"ipctest: pid \d+, sending a handle in 3 s")
+        m = re.search(r"ipctest: pid (\d+), sending", log()[n:])
+        if m:
+            q.run("ipc trace " + m.group(1), r"out: ipc: tracing the IPC of pid " + m.group(1))
+            wait_for(r"ipctest: trace done", n, 30)
+            t = log()[n:]
+            for pat, what in [(r"ipc: pid " + m.group(1) + r" chan_create\(0x[0-9a-f]+, 0x0, 0x0\) = 0", "a traced call"),
+                              (r"ipc: group \d+ sent a handle through channel \d+ end 0: handle \d+ \(channel \d+ end 0\)", "the transfer's audit line"),
+                              (r"ipc: group \d+ received through channel \d+ end 1: channel \d+ end 0 as handle \d+", "the receipt"),
+                              (r"ipctest: a traced handle transfer ok", "the traced program's own check")]:
+                if not re.search(pat, t): failures.append(f"ipc trace: {what}")
+            q.run("ipc trace off", r"out: ipc: trace off")
+        else: failures.append("ipc trace: ipctest did not give its pid")
+        q.run("become alice " + ALICE_PIN, r"alice"); time.sleep(2)
         # ABI 1.7 system-call filter.
         n = q.mark(); q.run("run filtertest"); wait_for(r"filtertest: done", n, 120)
         for pat in ["a process starts with every group", "an unknown bit or flag is refused", "giving up sockets, files and signals",
@@ -1778,7 +1809,7 @@ def process_smoke():
                     r"sigkid: TERM handled, wait interrupted", r"sigtest: sigkid exited with code 7", r"sigtest: spin ended by TERM with code -15",
                     r"sigtest: child moved to its own group", r"sigtest: group signal ended its group, other child still running",
                     r"sigtest: empty group refused", r"sigtest: stopkid ran, stopped on STOP, ran again on CONT",
-                    r"sigtest: TSTP stopped it by default", r"sigtest: wait reported the stop and the continue once each", r"sigtest: stopped stopkid ended by KILL with code -9",
+                    r"sigtest: TSTP stopped it by default", r"sigtest: wait reported the stop and the continue once each", r"sigtest: stopped stopkid ended by KILL with code -9(?!\d)",
                     r"sigtest: STOP cannot be handled or ignored", r"sigtest: blocked USR1 ran once it was unblocked",
                     r"sigtest: blocked TERM did not end it", r"sigtest: pending TERM dropped when ignored",
                     r"sigtest: KILL and STOP cannot be blocked", r"sigtest: bad sigmask refused", r"sigtest: group leader cannot start a session", r"sigtest: setpgid of a stranger refused",

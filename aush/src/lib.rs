@@ -1493,7 +1493,8 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 Ok(text) => { let t = String::from_utf8_lossy(&text).into_owned(); out.extend(self.host.hardware(id, &["vpn", "up", &t])); }
                 Err(e) => out.push(err(name, format!("{}: {}", VPN_CONF, e.as_str()))),
             },
-            DEVICES | DRIVERS | DRIVES | USB | NET | CPU => out.extend(self.host.hardware(id, a)),
+            IPC if a.first() == Some(&"trace") && !c.admin => out.push(err(name, "only the admin can trace IPC")),
+            DEVICES | DRIVERS | DRIVES | USB | NET | CPU | IPC => out.extend(self.host.hardware(id, a)),
             POWER => match a.first().copied() {
                 None | Some("off") => {
                     let _ = self.fs.sync();

@@ -9,6 +9,10 @@
 //! socket listener has a name in a kernel namespace; `connect` makes a byte-stream channel in both directions,
 //! keeps one end and queues the other on the listener, where `accept` takes it with the connector's pid and uid.
 //!
+//! Queued bytes are charged to the user who wrote them (ABI 1.18): `IPC_USER_BYTES` for each account,
+//! `IPC_BYTES_MAX` for the whole system; a write past either gets `Again`, like a full queue, and the bytes are
+//! paid back when they are read or dropped. A message costs its length plus `IPC_MSG_COST`.
+//!
 //! The tables are keyed by process group (the pid of the process; its threads share the table). All state sits
 //! under one lock, taken inside the scheduler lock.
 use crate::proc::sysabi::{self, Errno};
@@ -20,7 +24,7 @@ use crate::klock::Mutex;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct End { pub chan: u32, pub side: u8 }
 
-struct Msg { data: Vec<u8>, ends: Vec<End> }
+struct Msg { data: Vec<u8>, ends: Vec<End>, payer: u32 }
 /// A connection waiting on a listener: the server's end, and the connector's pid and uid.
 struct Pending { end: End, pid: u32, uid: u32 }
 enum Kind {
@@ -32,17 +36,53 @@ enum Kind {
     Listen { name: Vec<u8>, owner: u32, public: bool, pending: VecDeque<Pending> },
 }
 /// `uid` made the channel (the connector for a socket connection): it counts against that user's quota.
-struct Chan { q: [VecDeque<Msg>; 2], s: [VecDeque<u8>; 2], bytes: [usize; 2], open: [bool; 2], kind: Kind, uid: u32 }
+/// `pay` says who wrote the bytes queued in each direction of a byte stream, oldest first.
+struct Chan { q: [VecDeque<Msg>; 2], s: [VecDeque<u8>; 2], pay: [VecDeque<(u32, usize)>; 2], bytes: [usize; 2], open: [bool; 2], kind: Kind, uid: u32 }
 
 impl Chan {
     fn new(kind: Kind, uid: u32) -> Chan {
         let one = matches!(kind, Kind::Listen { .. });
-        Chan { q: [VecDeque::new(), VecDeque::new()], s: [VecDeque::new(), VecDeque::new()], bytes: [0, 0], open: [true, !one], kind, uid }
+        Chan { q: [VecDeque::new(), VecDeque::new()], s: [VecDeque::new(), VecDeque::new()], pay: [VecDeque::new(), VecDeque::new()], bytes: [0, 0], open: [true, !one], kind, uid }
     }
 }
 
-struct State { chans: BTreeMap<u32, Chan>, tables: BTreeMap<u32, Vec<Option<End>>>, names: BTreeMap<Vec<u8>, u32>, next: u32 }
-static ST: Mutex<State> = Mutex::new(State { chans: BTreeMap::new(), tables: BTreeMap::new(), names: BTreeMap::new(), next: 1 });
+/// `held`: bytes queued by each user; `total`: by everyone; `refused`: writes turned away by the budget.
+struct State { chans: BTreeMap<u32, Chan>, tables: BTreeMap<u32, Vec<Option<End>>>, names: BTreeMap<Vec<u8>, u32>, next: u32,
+               held: BTreeMap<u32, usize>, total: usize, refused: u64, peak: usize }
+static ST: Mutex<State> = Mutex::new(State { chans: BTreeMap::new(), tables: BTreeMap::new(), names: BTreeMap::new(), next: 1,
+                                             held: BTreeMap::new(), total: 0, refused: 0, peak: 0 });
+
+/// How many of `want` bytes user `uid` may still queue (accounts from uid 1000 have their own budget; the
+/// admin, the services and the kernel only the system's).
+fn budget(st: &State, uid: u32) -> usize {
+    let sys = sysabi::IPC_BYTES_MAX.saturating_sub(st.total);
+    if uid >= FIRST_USER_UID { sys.min(sysabi::IPC_USER_BYTES.saturating_sub(st.held.get(&uid).copied().unwrap_or(0))) } else { sys }
+}
+fn charge(st: &mut State, uid: u32, n: usize) {
+    *st.held.entry(uid).or_insert(0) += n;
+    st.total += n;
+    st.peak = st.peak.max(st.total);
+}
+fn refund(held: &mut BTreeMap<u32, usize>, total: &mut usize, uid: u32, n: usize) {
+    if let Some(h) = held.get_mut(&uid) { *h = h.saturating_sub(n); if *h == 0 { held.remove(&uid); } }
+    *total = total.saturating_sub(n);
+}
+/// Pays back `n` bytes taken from the front of a stream direction's queue.
+fn refund_stream(held: &mut BTreeMap<u32, usize>, total: &mut usize, pay: &mut VecDeque<(u32, usize)>, mut n: usize) {
+    while n > 0 {
+        let Some(front) = pay.front_mut() else { break };
+        let k = n.min(front.1);
+        refund(held, total, front.0, k);
+        front.1 -= k; n -= k;
+        if front.1 == 0 { pay.pop_front(); }
+    }
+}
+
+/// The process group whose IPC is traced to the serial log (`ipc trace <pid>`; 0: none), and how many handles
+/// have moved between processes through channels since boot.
+pub static TRACE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static MOVED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+fn traced(group: u32) -> bool { group != 0 && TRACE.load(core::sync::atomic::Ordering::Relaxed) == group }
 
 /// Connections one listener may hold before `connect` gets `Again`.
 pub const BACKLOG: usize = 8;
@@ -68,10 +108,13 @@ fn get(st: &State, group: u32, h: u32) -> Result<End, Errno> {
 /// Closing an endpoint: the peer sees `Pipe` once its queue is empty. Handles still queued towards the closed
 /// side are closed with it; a channel with both sides closed is freed. Iterative: a chain of channels each queued
 /// inside the next could otherwise nest one call per channel on the kernel stack.
-fn close_end(st: &mut State, e: End) {
+/// Returns every channel touched, including those of ends that were queued inside it, for waking their waiters.
+fn close_end(st: &mut State, e: End) -> Vec<u32> {
     let mut work: Vec<End> = Vec::new();
+    let mut touched = Vec::new();
     work.push(e);
-    while let Some(e) = work.pop() { close_one(st, e, &mut work); }
+    while let Some(e) = work.pop() { touched.push(e.chan); close_one(st, e, &mut work); }
+    touched
 }
 
 fn close_one(st: &mut State, e: End, queued: &mut Vec<End>) {
@@ -80,8 +123,9 @@ fn close_one(st: &mut State, e: End, queued: &mut Vec<End>) {
         Some(c) => {
             if !c.open[e.side as usize] { return; }
             c.open[e.side as usize] = false;
-            for m in c.q[e.side as usize].drain(..) { queued.extend(m.ends); }
+            for m in c.q[e.side as usize].drain(..) { refund(&mut st.held, &mut st.total, m.payer, m.data.len() + sysabi::IPC_MSG_COST); queued.extend(m.ends); }
             c.s[e.side as usize] = VecDeque::new();
+            for (uid, n) in c.pay[e.side as usize].drain(..) { refund(&mut st.held, &mut st.total, uid, n); }
             c.bytes[e.side as usize] = 0;
             if let Kind::Listen { name: n, pending, .. } = &mut c.kind {
                 // The name goes with the listener; connections not yet accepted are closed (connectors see Pipe).
@@ -94,7 +138,10 @@ fn close_one(st: &mut State, e: End, queued: &mut Vec<End>) {
     };
     if let Some(n) = name { st.names.remove(&n); }
     if gone {
-        if let Some(c) = st.chans.remove(&e.chan) { for q in c.q { for m in q { queued.extend(m.ends); } } }
+        if let Some(c) = st.chans.remove(&e.chan) {
+            for q in c.q { for m in q { refund(&mut st.held, &mut st.total, m.payer, m.data.len() + sysabi::IPC_MSG_COST); queued.extend(m.ends); } }
+            for p in c.pay { for (uid, n) in p { refund(&mut st.held, &mut st.total, uid, n); } }
+        }
     }
 }
 
@@ -116,8 +163,8 @@ fn collect_unreachable(st: &mut State) -> Vec<u32> {
         .flat_map(|(&chan, c)| (0..2u8).filter(move |&side| c.open[side as usize]).map(move |side| End { chan, side }))
         .filter(|e| !seen.contains(&(e.chan, e.side)))
         .collect();
-    let chans = dead.iter().map(|e| e.chan).collect();
-    for e in dead { close_end(st, e); }
+    let mut chans = Vec::new();
+    for e in dead { chans.extend(close_end(st, e)); }
     chans
 }
 
@@ -168,11 +215,14 @@ fn create_kind(group: u32, uid: u32, pipe: bool) -> Result<(u32, u32), Errno> {
 
 /// Sends `data` and the handles `hs` (moved out of the sender's table) through handle `h`. Returns the channel
 /// id, for waking readers, and the bytes taken: all of them for a message, as many as fit for a stream.
-pub fn write(group: u32, h: u32, data: &[u8], hs: &[u32]) -> Result<(u32, usize), Errno> {
+/// `uid` wrote it and pays for the bytes while they are queued (0 for the kernel's own notices).
+pub fn write(group: u32, h: u32, data: &[u8], hs: &[u32], uid: u32) -> Result<(u32, usize), Errno> {
     let mut st = ST.lock();
     let e = get(&st, group, h)?;
     let peer = 1 - e.side as usize;
+    let room = budget(&st, uid);
     {
+        let st = &mut *st;
         let c = st.chans.get_mut(&e.chan).ok_or(Errno::BadF)?;
         match c.kind {
             Kind::Msg => {}
@@ -181,10 +231,16 @@ pub fn write(group: u32, h: u32, data: &[u8], hs: &[u32]) -> Result<(u32, usize)
                 if oneway && e.side != 0 { return Err(Errno::BadF); }
                 if !hs.is_empty() { return Err(Errno::Inval); }
                 if !c.open[peer] { return Err(Errno::Pipe); }
-                let n = data.len().min(QUEUE_BYTES - c.s[peer].len());
-                if n == 0 && !data.is_empty() { return Err(Errno::Again); }
+                let n = data.len().min(QUEUE_BYTES - c.s[peer].len()).min(room);
+                if n == 0 && !data.is_empty() {
+                    if room == 0 { st.refused += 1; }
+                    return Err(Errno::Again);
+                }
                 c.s[peer].try_reserve(n).map_err(|_| Errno::NoMem)?;
+                c.pay[peer].try_reserve(1).map_err(|_| Errno::NoMem)?;
                 c.s[peer].extend(&data[..n]);
+                match c.pay[peer].back_mut() { Some(b) if b.0 == uid => b.1 += n, _ => c.pay[peer].push_back((uid, n)) }
+                charge(st, uid, n);
                 return Ok((e.chan, n));
             }
         }
@@ -200,13 +256,25 @@ pub fn write(group: u32, h: u32, data: &[u8], hs: &[u32]) -> Result<(u32, usize)
     let c = st.chans.get_mut(&e.chan).ok_or(Errno::BadF)?;
     if !c.open[peer] { return Err(Errno::Pipe); }
     if c.q[peer].len() >= sysabi::CHAN_DEPTH || c.bytes[peer] + data.len() > QUEUE_BYTES { return Err(Errno::Again); }
+    let cost = data.len() + sysabi::IPC_MSG_COST;
+    if cost > room { st.refused += 1; return Err(Errno::Again); }
     let mut body = Vec::new();
     body.try_reserve_exact(data.len()).map_err(|_| Errno::NoMem)?;
     body.extend_from_slice(data);
-    c.q[peer].push_back(Msg { data: body, ends });
+    let c = st.chans.get_mut(&e.chan).ok_or(Errno::BadF)?;
+    c.q[peer].push_back(Msg { data: body, ends, payer: uid });
     c.bytes[peer] += data.len();
+    charge(&mut st, uid, cost);
     let t = table(&mut st, group);
     for &x in hs { t[x as usize] = None; }
+    if !hs.is_empty() { MOVED.fetch_add(hs.len() as u64, core::sync::atomic::Ordering::Relaxed); }
+    // The audit line names the channel ends that moved, not just the sender's handle numbers.
+    if traced(group) && !hs.is_empty() {
+        let moved: Vec<alloc::string::String> = hs.iter().zip(st.chans.get(&e.chan).and_then(|c| c.q[peer].back()).map(|m| m.ends.clone()).unwrap_or_default())
+            .map(|(h, x)| alloc::format!("handle {} (channel {} end {})", h, x.chan, x.side)).collect();
+        drop(st);
+        crate::serial::write_line(&alloc::format!("ipc: group {} sent {} through channel {} end {}: {}", group, if hs.len() == 1 { "a handle" } else { "handles" }, e.chan, e.side, moved.join(", ")));
+    }
     Ok((e.chan, data.len()))
 }
 
@@ -217,6 +285,7 @@ pub enum Read { Msg(Vec<u8>, Vec<u32>), Empty, Closed }
 /// stays queued). Its handles are installed in the reader's table.
 pub fn read(group: u32, h: u32, cap: usize, hcap: usize) -> Result<Read, Errno> {
     let mut st = ST.lock();
+    let st = &mut *st;
     let e = get(&st, group, h)?;
     let side = e.side as usize;
     {
@@ -231,6 +300,7 @@ pub fn read(group: u32, h: u32, cap: usize, hcap: usize) -> Result<Read, Errno> 
                 let mut v = Vec::new();
                 v.try_reserve_exact(n).map_err(|_| Errno::NoMem)?;
                 v.extend(c.s[side].drain(..n));
+                refund_stream(&mut st.held, &mut st.total, &mut c.pay[side], n);
                 return Ok(Read::Msg(v, Vec::new()));
             }
         }
@@ -246,8 +316,14 @@ pub fn read(group: u32, h: u32, cap: usize, hcap: usize) -> Result<Read, Errno> 
     let c = st.chans.get_mut(&e.chan).unwrap();
     let m = c.q[side].pop_front().unwrap();
     c.bytes[side] -= m.data.len();
+    refund(&mut st.held, &mut st.total, m.payer, m.data.len() + sysabi::IPC_MSG_COST);
     let mut hs = Vec::new();
-    for x in m.ends { hs.push(install(&mut st, group, x).unwrap_or(u32::MAX)); }
+    let ends = m.ends.clone();
+    for x in m.ends { hs.push(install(st, group, x).unwrap_or(u32::MAX)); }
+    if traced(group) && !hs.is_empty() {
+        let got: Vec<alloc::string::String> = hs.iter().zip(ends).map(|(h, x)| alloc::format!("channel {} end {} as handle {}", x.chan, x.side, h)).collect();
+        crate::serial::write_line(&alloc::format!("ipc: group {} received through channel {} end {}: {}", group, e.chan, e.side, got.join(", ")));
+    }
     Ok(Read::Msg(m.data, hs))
 }
 
@@ -340,13 +416,12 @@ pub fn accept(group: u32, h: u32) -> Result<(u32, u32, u32), Errno> {
 /// The channel a handle refers to (for the wait set).
 pub fn chan_of(group: u32, h: u32) -> Option<u32> { get(&ST.lock(), group, h).ok().map(|e| e.chan) }
 
-/// Closes handle `h`; returns the channel, for waking the peer.
-pub fn close(group: u32, h: u32) -> Result<u32, Errno> {
+/// Closes handle `h`; returns the channels touched, for waking their waiters.
+pub fn close(group: u32, h: u32) -> Result<Vec<u32>, Errno> {
     let mut st = ST.lock();
     let e = get(&st, group, h)?;
     table(&mut st, group)[h as usize] = None;
-    close_end(&mut st, e);
-    Ok(e.chan)
+    Ok(close_end(&mut st, e))
 }
 
 /// A process ended: closes all its handles. Returns the channels touched.
@@ -354,8 +429,8 @@ pub fn close_all(group: u32) -> Vec<u32> {
     let mut st = ST.lock();
     let Some(t) = st.tables.remove(&group) else { return Vec::new() };
     let ends: Vec<End> = t.into_iter().flatten().collect();
-    let mut chans: Vec<u32> = ends.iter().map(|e| e.chan).collect();
-    for e in ends { close_end(&mut st, e); }
+    let mut chans: Vec<u32> = Vec::new();
+    for e in ends { chans.extend(close_end(&mut st, e)); }
     // Its handles may have been the last way to reach a ring of channels.
     chans.extend(collect_unreachable(&mut st));
     chans
@@ -375,3 +450,25 @@ pub fn stats() -> (usize, usize, usize, usize) {
     let st = ST.lock();
     (st.chans.len(), st.tables.values().map(|t| t.iter().flatten().count()).sum(), st.chans.values().map(|c| c.q[0].len() + c.q[1].len()).sum(), st.names.len())
 }
+
+/// Lines for the `ipc` command: what the channels hold, the byte budget and who uses it.
+pub fn report() -> Vec<alloc::string::String> {
+    use alloc::format;
+    let st = ST.lock();
+    let queued: usize = st.chans.values().map(|c| c.q[0].len() + c.q[1].len()).sum();
+    let streams = st.chans.values().filter(|c| matches!(c.kind, Kind::Stream { .. })).count();
+    let mut v = alloc::vec![
+        format!("  channels {} of {} ({} byte streams, {} named listeners), handles {}", st.chans.len(), sysabi::CHANNELS_MAX, streams, st.names.len(),
+            st.tables.values().map(|t| t.iter().flatten().count()).sum::<usize>()),
+        format!("  queued   {} message(s), {} bytes of {} (peak {}); each account at most {}", queued, st.total, sysabi::IPC_BYTES_MAX, st.peak, sysabi::IPC_USER_BYTES),
+        format!("  refused  {} write(s) over the byte budget (Again)", st.refused),
+        format!("  moved    {} handle(s) between processes since boot", MOVED.load(core::sync::atomic::Ordering::Relaxed)),
+    ];
+    let mut top: Vec<(u32, usize)> = st.held.iter().map(|(u, b)| (*u, *b)).collect();
+    top.sort_by(|a, b| b.1.cmp(&a.1));
+    for (uid, b) in top.iter().take(5) { v.push(format!("  uid {:<6} {} bytes queued", uid, b)); }
+    v
+}
+
+/// (bytes queued, writes refused by the budget), for tests and the trace.
+pub fn budget_stats() -> (usize, u64) { let st = ST.lock(); (st.total, st.refused) }

@@ -123,6 +123,7 @@ pub const UNINSTALL: u8 = 0x94;
 pub const SERVICES: u8 = 0x95;
 pub const PKG: u8 = 0x96;
 pub const POLICY_: u8 = 0x97;
+pub const IPC: u8 = 0x98;
 
 /// Sorted by `name` (checked by tests) for binary search.
 pub const CALLS: &[CallDef] = &[
@@ -154,6 +155,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: INDEX,   name: "index",   args: "",                about: "rebuild the universal search index",      alias: "updatedb" },
     CallDef { id: INFO,    name: "info",    args: "<path>",          about: "sphere, owner, size, extents, times",     alias: "stat" },
     CallDef { id: INSTALL, name: "install", args: "<package.aap> [--system]", about: "install a signed app package as a bundle (for you, or --system as admin)", alias: "" },
+    CallDef { id: IPC,     name: "ipc",     args: "[trace <pid>|off]", about: "IPC: channels, queued bytes against the budget, handles moved; trace one process's IPC to the log (admin)", alias: "" },
     CallDef { id: LABEL,   name: "label",   args: "<path> [<level>|-]", about: "a file's sensitivity level: public, internal, confidential, secret (admin sets)", alias: "" },
     CallDef { id: LOCK,    name: "lock",    args: "",                about: "lock encrypted files (keys erased from memory)", alias: "" },
     CallDef { id: LOG,     name: "log",     args: "",                about: "kernel boot log",                         alias: "dmesg" },

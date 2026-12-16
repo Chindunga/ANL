@@ -360,7 +360,7 @@ fn start_storage(drivers: &mut udrv::Drivers, pci: &mut [drivers::pci::Dev], log
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 90] = [
+static PROGRAMS: [(&str, &[u8]); 92] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -392,6 +392,8 @@ static PROGRAMS: [(&str, &[u8]); 90] = [
     ("chankid", include_bytes!("../../target/signed/chankid")),
     ("socktest", include_bytes!("../../target/signed/socktest")),
     ("sockkid", include_bytes!("../../target/signed/sockkid")),
+    ("ipctest", include_bytes!("../../target/signed/ipctest")),
+    ("ipckid", include_bytes!("../../target/signed/ipckid")),
     ("filtertest", include_bytes!("../../target/signed/filtertest")),
     ("filterkid", include_bytes!("../../target/signed/filterkid")),
     ("veiltest", include_bytes!("../../target/signed/veiltest")),
@@ -801,6 +803,28 @@ impl Host for Kernel {
             aush::calls::USB => self.hw.usb(),
             aush::calls::NET => self.hw.net(args),
             aush::calls::CPU => self.hw.cpu(),
+            aush::calls::IPC => match args {
+                [] => {
+                    let mut v = alloc::vec![format!("{}IPC (channels, pipes, local sockets)", aurora_gfx::provider::style::HEAD)];
+                    v.extend(chan::report());
+                    let t = chan::TRACE.load(core::sync::atomic::Ordering::Relaxed);
+                    v.push(if t == 0 { String::from("  trace    off") } else { format!("  trace    process group {}", t) });
+                    v
+                }
+                ["trace", "off"] => {
+                    chan::TRACE.store(0, core::sync::atomic::Ordering::Relaxed);
+                    alloc::vec![String::from("ipc: trace off")]
+                }
+                ["trace", pid] => match pid.parse::<u32>().ok().and_then(proc::group_of) {
+                    Some(g) => {
+                        chan::TRACE.store(g, core::sync::atomic::Ordering::Relaxed);
+                        serial::write_line(&format!("ipc: tracing process group {} (pid {})", g, pid));
+                        alloc::vec![format!("ipc: tracing the IPC of pid {} (group {}) to the log; `ipc trace off` stops", pid, g)]
+                    }
+                    None => alloc::vec![format!("ipc: no process {}", pid)],
+                },
+                _ => alloc::vec![String::from("usage: ipc [trace <pid>|off]")],
+            },
             aush::calls::DRIVERS => {
                 let mut v = alloc::vec![format!("{}User-mode drivers", aurora_gfx::provider::style::HEAD)];
                 v.extend(self.drivers.report());

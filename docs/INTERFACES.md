@@ -42,9 +42,9 @@ are untrusted, and the kernel clips and checks them.
 | Power port | `abi/poweripc.rs` | 1 | `powerd` | `powerd` scenarios (13); QEMU main (sleep/wake) |
 | Service manager messages (`svc`: ready, client, text requests) | `userland/src/lib.rs` (`svc`), `initd/src/aurora.rs` | none (text verbs) | initd, notifyd, logd, configd, echod | `initd` (58); QEMU services |
 
-**Gaps:** the `svc` text protocol has no version and no written grammar (roadmap 10.2). Queue limits exist per
-call, such as `MSG_MAX` and the 32-client table, but there is no system-wide accounting of messages held by
-a slow receiver.
+The IPC contract (limits, byte budgets, timeouts, handle transfer, peer termination, protocol versions and the
+`svc` grammar, version 1, with its `version` request) is [IPC.md](IPC.md). Since ABI 1.18 queued IPC bytes are
+charged to their writer (4 MiB per account, 16 MiB in all).
 
 ## 3. Driver interfaces (ring-3 drivers, driver grant required)
 

@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 17;
+pub const ABI_MINOR: u32 = 18;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +108,12 @@ pub const CHAN_DEPTH: usize = 16;
 /// Handles one process may hold, channels in the system, handles one `chan_wait` may watch.
 pub const HANDLES_MAX: usize = 64;
 pub const CHANNELS_MAX: usize = 256;
+/// Bytes all channel, pipe and socket queues may hold together, and what one account (uid 1000 and up) may have
+/// queued at once (ABI 1.18). A write past either gets `Again`, like a full queue. A message costs its length
+/// plus `IPC_MSG_COST`.
+pub const IPC_BYTES_MAX: usize = 16 << 20;
+pub const IPC_USER_BYTES: usize = 4 << 20;
+pub const IPC_MSG_COST: usize = 64;
 pub const WAIT_MAX: usize = 8;
 /// In a `chan_wait` set: the process's own message queue (`msg_send`/`msg_recv`).
 pub const WAIT_MAILBOX: u32 = u32::MAX;

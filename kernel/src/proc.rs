@@ -752,7 +752,8 @@ fn collect_child(s: &mut Sched, me: u32, target: u32, status: u64, flags: u64) -
         let Some(c) = c else { continue };
         if c.idle || c.parent != me || me == 0 || (target != 0 && c.pid != target) { continue; }
         any = true;
-        if c.state == State::Dead && done.is_none() { done = Some(i); }
+        // Counted as ended once its handles are closed too, so the parent then sees every end it held as closed.
+        if c.state == State::Dead && (c.share != 0 || c.hclosed) && done.is_none() { done = Some(i); }
         let n = c.stop_note as u64;
         let wanted = (n == sysabi::SIGCONT && flags & sysabi::WCONTINUED != 0) || ((n == sysabi::SIGSTOP || n == sysabi::SIGTSTP) && flags & sysabi::WUNTRACED != 0);
         if c.state != State::Dead && c.share == 0 && wanted && change.is_none() { change = Some(i); }
@@ -937,6 +938,14 @@ fn trace_push(group: u32, r: sysabi::TraceRecord) {
         }
     })
 }
+/// The calling thread, if its process is the one `ipc trace` follows.
+fn ipc_traced() -> Option<u32> {
+    without_interrupts(|| {
+        let s = SCHED.lock();
+        let t = s.tasks[s.cur[smp::cpu()]].as_ref()?;
+        (t.pid != 0 && !t.idle && t.group == crate::chan::TRACE.load(Ordering::Relaxed)).then_some(t.pid)
+    })
+}
 /// A process ended: its trace keeps the records until they are read; the traces it ran end.
 fn trace_ended(group: u32) {
     if TRACING.load(Ordering::Relaxed) == 0 { return; }
@@ -958,7 +967,13 @@ extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
     // System-call tracing (ABI 1.14): the call and its arguments now, its result when it returns at once.
     let traced = if TRACING.load(Ordering::Relaxed) > 0 && nr != sysabi::SYS_TRACE { traced_caller() } else { None };
     let args = (f.rdi, f.rsi, f.rdx);
+    // IPC tracing (`ipc trace <pid>`): the IPC calls of one process, with their results, to the serial log.
+    let ipc = if crate::chan::TRACE.load(Ordering::Relaxed) != 0 { sysabi::lookup(nr).filter(|x| x.class == sysabi::Class::Ipc).and_then(|x| ipc_traced().map(|t| (x.name, t))) } else { None };
     let out = syscall_inner(rsp);
+    if let Some((name, tid)) = ipc {
+        let res = if out != rsp { String::from("blocked") } else if let Some(e) = sysabi::Errno::from_ret(f.rax) { format!("{:?}", e) } else { format!("{}", f.rax) };
+        crate::serial::write_line(&format!("ipc: pid {} {}({:#x}, {:#x}, {:#x}) = {}", tid, name, args.0, args.1, args.2, res));
+    }
     if let Some((tid, group)) = traced {
         let r = sysabi::TraceRecord { tid, nr: nr as u32, a0: args.0, a1: args.1, a2: args.2, ret: if out == rsp { f.rax } else { sysabi::TRACE_BLOCKED }, ms: TICKS.load(Ordering::Relaxed) * 10 };
         trace_push(group, r);
@@ -1392,7 +1407,8 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                     if (len > 0 && !sp.user_buffer(ptr, len, false)) || (hn > 0 && !sp.user_buffer(hptr, hn * 4, false)) { f.rax = Errno::Fault.ret(); return rsp; }
                     let (Some(data), Some(hb)) = (user_copy(sp, ptr, len), user_copy(sp, hptr, hn * 4)) else { f.rax = Errno::Fault.ret(); return rsp; };
                     let hs: Vec<u32> = hb.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-                    f.rax = match crate::chan::write(group, h, &data, &hs) { Ok((c, n)) => { wake_chan(&mut s, c); if stream { n as u64 } else { 0 } } Err(e) => e.ret() };
+                    let uid = s.tasks[cur].as_ref().unwrap().uid;
+                    f.rax = match crate::chan::write(group, h, &data, &hs, uid) { Ok((c, n)) => { wake_chan(&mut s, c); if stream { n as u64 } else { 0 } } Err(e) => e.ret() };
                 }
                 sysabi::SYS_CHAN_READ => {
                     let (h, ptr, cap, hptr, hcap) = (f.rdi as u32, f.rsi, f.rdx, f.r10, f.r8);
@@ -1412,7 +1428,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                     };
                 }
                 sysabi::SYS_HANDLE_CLOSE => {
-                    f.rax = match crate::chan::close(group, f.rdi as u32) { Ok(c) => { wake_chan(&mut s, c); 0 } Err(e) => e.ret() };
+                    f.rax = match crate::chan::close(group, f.rdi as u32) { Ok(cs) => { for c in cs { wake_chan(&mut s, c); } 0 } Err(e) => e.ret() };
                 }
                 sysabi::SYS_SOCK_LISTEN | sysabi::SYS_SOCK_CONNECT => {
                     let (ptr, len) = (f.rdi, f.rsi);
@@ -3167,7 +3183,7 @@ pub fn group_of(pid: u32) -> Option<u32> {
 pub fn notify(group: u32, handle: u32, msg: &[u8]) -> Result<bool, Errno> {
     without_interrupts(|| {
         let mut s = SCHED.lock();
-        match crate::chan::write(group, handle, msg, &[]) {
+        match crate::chan::write(group, handle, msg, &[], 0) {
             Ok((c, _)) => { wake_chan(&mut s, c); Ok(true) }
             Err(Errno::Again) => Ok(false),
             Err(e) => Err(e),
@@ -3180,7 +3196,7 @@ pub fn notify(group: u32, handle: u32, msg: &[u8]) -> Result<bool, Errno> {
 fn deliver_async(tgt: &AioTarget, msg: &[u8]) -> bool {
     without_interrupts(|| {
         let mut s = SCHED.lock();
-        match crate::chan::write(tgt.group, tgt.handle, msg, &[]) {
+        match crate::chan::write(tgt.group, tgt.handle, msg, &[], 0) {
             Ok((c, _)) => { wake_chan(&mut s, c); AIO_DONE.fetch_add(1, Ordering::Relaxed); true }
             Err(Errno::Again) => false,
             Err(_) => true,
@@ -3467,6 +3483,13 @@ pub fn collect() -> Vec<(u32, u32, String)> {
         // Parents still alive (their zombie children wait to be collected) and processes that still own threads.
         let alive: Vec<u32> = s.tasks.iter().flatten().filter(|t| t.state != State::Dead && !t.idle).map(|t| t.pid).collect();
         let holders: Vec<u32> = s.tasks.iter().flatten().filter(|t| t.share != 0).map(|t| t.group).collect();
+        // An ended process's handles close at once, so the other ends see Pipe; then its parent's `wait` may
+        // return, before any SIGCHLD could end that wait with Intr.
+        for t in s.tasks.iter_mut().flatten() {
+            if t.state == State::Dead && t.share == 0 && !t.idle && !t.hclosed { t.hclosed = true; ended.push(t.group); }
+        }
+        for g in core::mem::take(&mut ended) { for c in crate::chan::close_all(g) { wake_chan(&mut s, c); } }
+        if s.child_wait { wake_waiters(&mut s); }
         // Parents that asked (WNOTIFY) hear about each child that ended, once.
         let mut notices: Vec<(u32, u32)> = Vec::new();
         for t in s.tasks.iter_mut().flatten() {
@@ -3491,8 +3514,6 @@ pub fn collect() -> Vec<(u32, u32, String)> {
                 for l in String::from_utf8_lossy(&buf).split('\n').filter(|l| !l.is_empty()) { lines.push((t.pid, t.uid, String::from(l))); }
             }
             if t.state == State::Dead && t.died == 0 { t.died = now; }
-            // An ended process's handles close at once, so the other ends see Pipe.
-            if t.state == State::Dead && t.share == 0 && !t.hclosed { t.hclosed = true; ended.push(t.group); }
             let held = t.parent != 0 && t.parent != u32::MAX && alive.contains(&t.parent) && now < t.died + 3000;
             let owns = t.share == 0 && holders.contains(&t.pid);
             if t.state == State::Dead && t.on == NONE && now >= t.died + 2 && !held && !owns {
@@ -3507,7 +3528,6 @@ pub fn collect() -> Vec<(u32, u32, String)> {
         if !s.exits.is_empty() { for d in &dead { if d.share == 0 { s.exits.retain(|e| e.0 != d.pid); } } }
         // Threads waiting on a priority-inheritance lock an ended thread owned try again and take it.
         for d in &dead { pi_owner_gone(&mut s, d.pid); }
-        for g in ended { for c in crate::chan::close_all(g) { wake_chan(&mut s, c); } }
     });
     for t in dead {
         if t.share == 0 { trace_ended(t.group); }
