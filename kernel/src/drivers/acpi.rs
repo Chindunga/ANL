@@ -4,7 +4,7 @@
 use x86_64::instructions::port::Port;
 use crate::intel_media::{self, Topology};
 
-pub use super::acpi_tables::{scan_aml, Devices, Tables};
+pub use super::acpi_tables::Tables;
 
 /// The firmware's tables (see `acpi_tables.rs`), and the media-engine topology from the DMAR table.
 #[derive(Default, Clone)]

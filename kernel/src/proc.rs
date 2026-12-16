@@ -3567,6 +3567,33 @@ pub fn list() -> Vec<String> {
     })
 }
 
+/// What each process may do (roadmap 7.2 capability inspection): the system calls its filter leaves it, its
+/// path limits, the permissions its app package declared, and the device a driver was granted. Grants are
+/// read from the scheduler and the driver table, so the view is what the kernel enforces at this moment.
+pub fn rights() -> Vec<String> {
+    const NAMES: [(u32, &str); 9] = [(sysabi::ALLOW_CONSOLE, "console"), (sysabi::ALLOW_MEMORY, "memory"), (sysabi::ALLOW_FILES, "files"),
+        (sysabi::ALLOW_PROC, "proc"), (sysabi::ALLOW_SIGNAL, "signal"), (sysabi::ALLOW_IPC, "ipc"), (sysabi::ALLOW_SOCKET, "socket"),
+        (sysabi::ALLOW_SERVICE, "service"), (sysabi::ALLOW_DRIVER, "driver")];
+    let rows: Vec<(u32, String, u32, bool, Option<(usize, bool)>, Option<u16>)> = without_interrupts(|| {
+        let s = SCHED.lock();
+        s.tasks.iter().flatten().filter(|t| !t.idle && t.pid != 0 && t.state != State::Dead)
+            .map(|t| (t.pid, text(&t.name), t.allow, t.strict, t.veil.as_ref().map(|v| (v.entries.len(), v.locked)), t.app.then_some(t.declared)))
+            .collect()
+    });
+    let mut v = alloc::vec![format!("\u{5}  PID  NAME          CALLS                         PATHS          APP    DEVICE")];
+    for (pid, name, allow, strict, veil, app) in rows {
+        let calls = if allow == sysabi::ALLOW_ALL { String::from("all") } else {
+            let off: Vec<&str> = NAMES.iter().filter(|(b, _)| allow & b == 0).map(|(_, n)| *n).collect();
+            format!("no {}{}", off.join(","), if strict { " (kill)" } else { "" })
+        };
+        let paths = match veil { None => String::from("all"), Some((n, locked)) => format!("{} path(s){}", n, if locked { ", locked" } else { "" }) };
+        let app = app.map(|d| format!("{:#06x}", d)).unwrap_or_else(|| String::from("-"));
+        let dev = crate::udrv::grant_of(pid).unwrap_or_else(|| String::from("-"));
+        v.push(format!("  {:>3}  {:<13} {:<29} {:<14} {:<6} {}", pid, name, calls, paths, app, dev));
+    }
+    v
+}
+
 fn task_control(t: &Task, shell: u32) -> bool {
     t.pid != 0 && !is_init(t.pid) && t.pid != shell && t.uid != crate::udrv::DRIVER_UID && !crate::udrv::granted(t.pid)
 }

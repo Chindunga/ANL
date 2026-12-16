@@ -252,6 +252,8 @@ pub fn resume() {
 }
 
 pub fn active() -> bool { UNIT.lock().is_some() }
+/// True if device `bdf` has its own IOMMU domain (its DMA reaches only what was mapped for it).
+pub fn confines(bdf: (u8, u8, u8)) -> bool { UNIT.lock().as_ref().is_some_and(|u| u.domains.iter().any(|(b, _, _)| *b == bdf)) }
 
 /// Confines a device to an empty domain (call before its driver gets any DMA memory). None if the unit does
 /// not translate that device's DMA.

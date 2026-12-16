@@ -805,7 +805,12 @@ impl Host for Kernel {
         if self.jobs.len() < 64 { self.jobs.push(pid); }
         Ok(pid)
     }
-    fn tasks(&self) -> Vec<String> { proc::list() }
+    fn tasks(&self) -> Vec<String> {
+        let mut v = proc::list();
+        v.push(format!("{}Rights (what the kernel lets each process do)", aurora_gfx::provider::style::HEAD));
+        v.extend(proc::rights());
+        v
+    }
     fn services(&self) -> Vec<String> {
         let mut v = alloc::vec![];
         let (pid, n) = (SHELL_PID.load(Ordering::Relaxed), SHELL_RESTARTS.load(Ordering::Relaxed));

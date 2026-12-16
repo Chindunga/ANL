@@ -89,6 +89,27 @@ static VCS: crate::klock::Mutex<crate::intel_media::Broker> = crate::klock::Mute
 /// Called from the syscall gate (scheduler lock held, interrupts off).
 pub fn granted(pid: u32) -> bool { GRANTS.lock().iter().any(|g| g.pid == pid) }
 
+/// A one-line description of what driver `pid` was granted: its device, the BARs it may map or reach by port,
+/// whether its DMA is confined by the IOMMU, and the mailboxes it registered. `None` if it is not a driver.
+pub fn grant_of(pid: u32) -> Option<String> {
+    let line = without_interrupts(|| {
+        let g = GRANTS.lock();
+        let g = g.iter().find(|g| g.pid == pid)?;
+        let dev = if g.ps2 { String::from("i8042") } else if g.chr { format!("io {:#x}", g.bars[0].0) }
+            else { format!("{:02x}:{:02x}.{} {:04x}:{:04x}", g.bus, g.dev, g.func, g.vendor, g.device) };
+        let bars: Vec<String> = g.bars.iter().filter(|b| b.1 > 0).map(|&(base, len, mem)| format!("{}{:#x}+{:#x}", if mem { "mem " } else { "io " }, base, len)).collect();
+        let mut boxes = Vec::new();
+        if g.mailbox.is_some() { boxes.push(if g.nic { "net" } else { "blk" }); }
+        if g.usb_box.is_some() { boxes.push(if g.ps2 { "ps2" } else if g.chr { "chr" } else { "usb" }); }
+        if g.display { boxes.push("screen"); }
+        if g.snd { boxes.push("snd"); }
+        Some((dev, bars, boxes, (g.bus, g.dev, g.func), g.probe_base.is_some(), g.ps2 || g.chr))
+    })?;
+    let (dev, bars, boxes, bdf, probe, legacy) = line;
+    let dma = if probe { "probe, no DMA" } else if legacy { "no DMA" } else if crate::iommu::confines(bdf) { "DMA confined" } else { "DMA not confined" };
+    Some(format!("{} [{}] {}{}", dev, bars.join(" "), dma, if boxes.is_empty() { String::new() } else { format!(", mailbox {}", boxes.join("+")) }))
+}
+
 pub fn dma_granted(pid: u32) -> bool { GRANTS.lock().iter().any(|g| g.pid == pid && g.probe_base.is_none()) }
 
 /// `cfg`: one 32-bit register of the caller's own device.

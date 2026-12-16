@@ -1093,6 +1093,8 @@ def boot10():
     if not md or int(md.group(1)) == 0 or int(md.group(1)) >= int(md.group(2)):
         failures.append(f"presentation: virtio-gpu was sent {md.groups() if md else 'nothing reported'} (KiB sent, whole screen every frame)")
     q.run("tasks", r"driver\s+\S+[^\n]*virtio-gpu")
+    # Capability inspection (roadmap 7.2): the driver's row shows the device it was granted and its DMA confinement.
+    q.run("tasks", r"out: [^\n]*virtio-gpu\s+[^\n]*?\s-\s+[0-9a-f]{2}:[0-9a-f]{2}\.\d 1af4:[0-9a-f]{4} \[mem [^\n]*\] DMA (?:not )?confined")
     time.sleep(1.0); q.shot("37-virtio-drivers"); check_lit("37-virtio-drivers")
     # A driver that ends is started again; the screen comes back.
     n = q.mark(); q.run(f"end {pid}", r"ended pid " + pid)
