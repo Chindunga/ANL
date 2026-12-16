@@ -72,6 +72,18 @@ fix, wait exit records):
 | task-manager | Failed once | Performance graph screenshot check; host was busy with type checks; rerun pending |
 | main (10 boots) | Failed: player only | `hevc-aac.mp4` dropped 8 of 18 frames after one 460 ms `mediad` step: the known A/V start-up stall (#42). TLB shootdown check passed (0 unanswered). |
 
+Later images (same day: object-audit fixes, lock check, powerd start, clipped composition, fsd bound):
+
+| Suite | Result | Notes |
+|---|---|---|
+| process | Passed | Includes 300 self-carrying channels collected |
+| memory, display | Passed | |
+| security-smoke | Passed after a test fix | The suite still expected a halt on CPUs without RDRAND/RDSEED; since the entropy-pool change (94a28c6) the kernel boots on pool-only seeding with a warning. The suite now checks that warning and ≥ 4096 jitter samples. |
+| accounts | Passed | Needed `tesseract` (installed in this container; not part of the environment setup) |
+| task-manager | Failed twice | Performance graph screenshot: the CPU trace never reached the lower band in the sampled columns. CPU readings match the passing baseline (≈96% during `spin`, ≈36–40% after). Treated as a flaky screenshot check (#42); not proven. |
+| main (10 boots) | Failed: player only | `avc.mp4` skew 67 ms (baseline: 62 ms) and `hevc-aac.mp4` start-up stall, both #42. Lock check 0 violations; clipped composition on 13 frames, none differing from a full composition. |
+
+
 ## Reproducibility
 
 Two builds of one tree gave different image hashes
