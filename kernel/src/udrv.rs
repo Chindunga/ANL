@@ -110,6 +110,13 @@ pub fn grant_of(pid: u32) -> Option<String> {
     Some(format!("{} [{}] {}{}", dev, bars.join(" "), dma, if boxes.is_empty() { String::new() } else { format!(", mailbox {}", boxes.join("+")) }))
 }
 
+/// Whether driver `pid` has finished setting up: it registered its mailbox, shows the screen, or is a probe.
+fn serving(pid: u32) -> bool {
+    let owner = without_interrupts(|| SCREEN.lock().owner);
+    without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid
+        && (g.mailbox.is_some() || g.usb_box.is_some() || g.probe_base.is_some() || (g.display && owner == pid))))
+}
+
 pub fn dma_granted(pid: u32) -> bool { GRANTS.lock().iter().any(|g| g.pid == pid && g.probe_base.is_none()) }
 
 /// `cfg`: one 32-bit register of the caller's own device.
@@ -688,6 +695,7 @@ impl Drivers {
     fn launch(d: &mut Running) -> Result<u32, String> {
         // Only verified package payloads reach this cache.
         let pid = proc::spawn_held(&d.entry.name, &d.image, DRIVER_UID, "driver")?;
+        crate::devlife::set((d.dev.bus, d.dev.dev, d.dev.func), aurora_drvpack::life::Life::Assigned, &d.entry.name);
         // A device's interrupt wakes its driver ahead of ordinary programs.
         proc::mark_service(pid);
         if (d.dev.bus, d.dev.dev, d.dev.func) == PS2_BDF {
@@ -923,12 +931,32 @@ impl Drivers {
             list.remove(i)
         };
         if d.pid != 0 && proc::alive(d.pid) { let _ = proc::end(d.pid, 0, true); }
+        crate::devlife::set(bdf, aurora_drvpack::life::Life::Removed, &d.entry.name);
         log(format!("[ ok ] drivers: stopped {} for {} (pid {}): its device is gone", d.entry.name, d.slot, d.pid));
     }
 
     /// Restarts drivers that ended, up to three times each.
     pub fn watch(&mut self, log: &mut dyn FnMut(String)) {
-        for d in LIST.lock().iter_mut() { if let Some(l) = Self::revive(d) { log(l); } }
+        use aurora_drvpack::life::Life;
+        for d in LIST.lock().iter_mut() {
+            if let Some(l) = Self::revive(d) { log(l); }
+            // A driver that registered serves its device: assigned (or back from sleep) becomes active.
+            let bdf = (d.dev.bus, d.dev.dev, d.dev.func);
+            if d.pid != 0 && matches!(crate::devlife::state(bdf), Some(Life::Assigned | Life::Suspended)) && serving(d.pid) && proc::alive(d.pid) {
+                crate::devlife::set(bdf, Life::Active, &d.entry.name);
+            }
+        }
+    }
+
+    /// System sleep: every device a driver serves is suspended (`watch` makes it active again once its driver
+    /// still serves it after the wake).
+    pub fn sleeping(&self) {
+        for d in LIST.lock().iter() {
+            let bdf = (d.dev.bus, d.dev.dev, d.dev.func);
+            if matches!(crate::devlife::state(bdf), Some(aurora_drvpack::life::Life::Active | aurora_drvpack::life::Life::Assigned)) {
+                crate::devlife::set(bdf, aurora_drvpack::life::Life::Suspended, &d.entry.name);
+            }
+        }
     }
 
     /// Restarts `d` if it ended and its old task is gone; returns what to log.
@@ -939,7 +967,10 @@ impl Drivers {
         // Wait until the old task is off every CPU and its grant is gone (DMA off).
         if granted_now(old) { return None; }
         d.pid = 0;
-        if d.restarts >= MAX_RESTARTS { return Some(format!("[fail] drivers: {} (pid {}) ended; not restarted again after {} restarts", d.entry.name, old, d.restarts)); }
+        if d.restarts >= MAX_RESTARTS {
+            crate::devlife::set((d.dev.bus, d.dev.dev, d.dev.func), aurora_drvpack::life::Life::Failed, &d.entry.name);
+            return Some(format!("[fail] drivers: {} (pid {}) ended; not restarted again after {} restarts", d.entry.name, old, d.restarts));
+        }
         d.restarts += 1;
         Some(match Self::launch(d) {
             Ok(pid) => format!("[ ok ] drivers: {} (pid {}) ended; restarted as pid {} (restart {} of {})", d.entry.name, old, pid, d.restarts, MAX_RESTARTS),

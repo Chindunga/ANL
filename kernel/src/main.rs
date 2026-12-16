@@ -15,6 +15,7 @@ mod heap;
 mod klock;
 mod watchdog;
 mod faultinj;
+mod devlife;
 mod udesk;
 mod surface;
 mod hw;
@@ -2163,6 +2164,7 @@ fn storage_hotplug(s: &mut Sess, slots: &mut [hotplug::Slot]) -> bool {
                         s.host.hw.pci.retain(|d| (d.bus, d.dev, d.func) != bdf);
                         s.host.hw.pci.push(drivers::pci::Dev { bus: slot.sec, dev: 0, func: 0, vendor, device,
                             class: 0x01, subclass: 0x08, prog_if: 0x02, irq: 0, driver: udrv::BLK_PENDING });
+                        devlife::discover(core::iter::once(bdf));
                         let host = &mut s.host;
                         let Some(n) = start_storage(&mut host.drivers, &mut host.hw.pci, &mut |l| klog!("{}", l)).into_iter().next() else {
                             klog!("[fail] hotplug: the NVMe drive in slot {} did not become ready", slot.name());

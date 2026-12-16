@@ -286,6 +286,33 @@ Already in place: selective restore inside AuroraOS (`backup restore`), retentio
 and opening the store on a second boot. Not yet: a graphical restore UI, a full-system restore onto
 replacement storage, and recovery media.
 
+## Phase 4 §9.1 — Device lifecycle
+
+Every device has one explicit state, kept by the kernel (`kernel/src/devlife.rs`). The states and the moves
+allowed between them are in `aurora_drvpack::life`, with host tests:
+
+| State | Meaning | Entered from |
+|---|---|---|
+| discovered | Enumerated, no driver | Boot enumeration, hot plug, or removed (a new card in the slot) |
+| assigned | A driver was started or restarted and is setting up | discovered, active (driver crash), suspended |
+| active | Its driver registered and serves it | assigned, suspended (after a wake) |
+| suspended | Powered down: system sleep, or D3hot for a device with no driver | discovered, assigned, active |
+| failed | Its driver hit the restart limit (3) | assigned, active, suspended |
+| removed | Ejected or pulled; driver ended, DMA blocked | any state except removed |
+
+Every move is logged (`lifecycle: 00:03.0 e1000: assigned -> active`). A move the table does not allow is still
+recorded, but logged as a warning and counted. `devices` shows each function's state and a summary line
+(`lifecycle: 6 active, 9 discovered, ...; N move(s), 0 not allowed`).
+
+QEMU checks:
+- **Main suite:** no move that the table does not allow. The e1000 becomes active. Devices are suspended and
+  made active again around S3. A virtio-gpu crash goes active → assigned → active.
+- **Hotswap suite:** two rounds of hot-plugged NVMe go discovered → assigned → active → removed; in round 2 the
+  slot also goes removed → discovered.
+
+Not yet: revoking resources while I/O is in progress, a repeated-enumeration stress test, and a test that a
+failed device leaves unrelated ones alone.
+
 ## Coordinated workstream: graphics
 
 | Stage ([GRAPHICS.md](GRAPHICS.md)) | Status |

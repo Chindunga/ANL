@@ -2,6 +2,8 @@
 //! verify the signature over the filename and the entire body before parsing.
 #![no_std]
 
+pub mod life;
+
 pub const MAX_PACKAGE: u64 = 512 * 1024;
 
 pub fn package_name(file: &str) -> Option<(&str, u32)> {

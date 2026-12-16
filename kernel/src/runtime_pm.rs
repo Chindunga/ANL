@@ -60,6 +60,7 @@ pub fn suspend_unclaimed(devs: &mut [Dev]) -> Vec<String> {
             let name = format!("{} (class {:02x}{:02x})", d.slot(), d.class, d.subclass);
             out.push(format!("[ ok ] pm: {} has no driver: put in D3hot", name));
             st.suspended.push(name);
+            crate::devlife::set((d.bus, d.dev, d.func), aurora_drvpack::life::Life::Suspended, "device with no driver (D3hot)");
             if d.driver.is_empty() { d.driver = "none (D3hot)"; }
         } else {
             out.push(format!("[info] pm: {} (class {:02x}{:02x}) has no driver but did not enter D3hot (its power state is fixed)", d.slot(), d.class, d.subclass));

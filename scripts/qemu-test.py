@@ -506,6 +506,8 @@ def boot4():
     q.run("put ~/after-sleep.txt still here after S3")
     q.run("read ~/after-sleep.txt", r"out: still here after S3")
     q.run("tasks", r"out: [^\n]*cpu1")
+    if not re.search(r"lifecycle: [^\n]*: active -> suspended", log()[n:]) or not re.search(r"lifecycle: [^\n]*: suspended -> active", log()[n:]):
+        failures.append("lifecycle: devices were not suspended and made active again around S3")
     dns_check(q)
     q.run("power status", r"out: [^\n]*slept    1 time")
     time.sleep(0.5); q.shot("16-after-sleep")
@@ -1101,6 +1103,9 @@ def boot10():
     m2 = wait_for(r"drivers: virtio-gpu \(pid " + pid + r"\) ended; restarted as pid (\d+) \(restart 1 of 3\)", n, 30)
     wait_for(r"virtio-gpu: scanout 0 shows resource 1", n, 30)
     if m2: q.run("drivers", r"virtio-gpu\s+\S+\s+" + m2.group(1) + r"\s+running\s+1")
+    # Lifecycle: the crash takes the device back to assigned; the new driver makes it active again.
+    if not re.search(r"lifecycle: \S+ virtio-gpu: active -> assigned[\s\S]*lifecycle: \S+ virtio-gpu: assigned -> active", log()):
+        failures.append("lifecycle: virtio-gpu did not go active -> assigned -> active over its restart")
     time.sleep(1.0); q.shot("38-virtio-restarted"); check_lit("38-virtio-restarted")
     # Sleep and wake: the driver sets the device up again.
     n = q.mark(); q.type("power sleep 6")
@@ -2420,12 +2425,17 @@ def hotswap_smoke():
             m = require(r"hotplug: (nvme\d+n1)  [^\n]*hot-plugged in slot", n, 30)
             dev = m.group(1)
             require(r"vfs: mounted FAT16 \"HOTSWAP\" " + dev + r" at /media/hotswap", n, 30)
+            # Lifecycle (roadmap 9.1): a new card is discovered (again, in round 2), assigned and active.
+            if round == 2: require(r"lifecycle: \S+ device: removed -> discovered", n, 10)
+            require(r"lifecycle: \S+ nvme: discovered -> assigned", n, 10)
+            require(r"lifecycle: \S+ nvme: assigned -> active", n, 30)
             q.run("read /media/hotswap/note.txt", r"out: written before the drive went in")
             q.run(f"put /media/hotswap/round{round}.txt written in round {round}", r"out: wrote")
             q.run("drives", r"out: [^\n]*" + dev + r"[^\n]*hot-plugged")
             n = q.mark()
             q.mon("device_del hotnvme", 0.5)
             require(r"hotplug: " + dev + r" ejected from slot \S+: 1 volume\(s\) synced and unmounted", n, 30)
+            require(r"lifecycle: \S+ nvme: active -> removed", n, 10)
             time.sleep(1)
             q.run("read /media/hotswap/note.txt", r"out: [^\n]*(no such|not found|denied)")
             if re.search(r"\[warn\] hotplug", log()[n:]): failures.append(f"round {round}: a warning during the eject")
@@ -4067,7 +4077,10 @@ time.sleep(0.5); q.shot("09-isolation")
 
 # ---- hardware
 q.run("wipe")
-q.run("devices", r"out: [^\n]*xhci")
+q.run("devices", r"out: [^\n]*active\s+[^\n]*xhci")
+n = q.mark(); q.run("devices", r"out: [^\n]*lifecycle: \d+ active")
+if not re.search(r"lifecycle: [^\n]*; \d+ move\(s\), 0 not allowed", log()[n:]): failures.append("lifecycle: a device made a move the table does not allow")
+if not re.search(r"lifecycle: \S+ e1000[^\n]*: assigned -> active", log()): failures.append("lifecycle: the e1000 never became active")
 q.run("drives", r"out: [^\n]*nvme0n1")
 time.sleep(0.5); q.shot("10-hardware")
 q.run("wipe")

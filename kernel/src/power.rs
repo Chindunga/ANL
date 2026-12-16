@@ -208,6 +208,7 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, fb: &crate::video::Framebuffer) -> (V
     if cnt == 0 || wake == 0 || evt == 0 { return say(String::from("[fail] power: ACPI S3 is not available on this machine")); }
     let _ = s.fs.sync_all();
     let _ = aurafs::BlockDevice::flush(s.fs.device());
+    s.host.drivers.sleeping();
     serial::write_line(&format!("[ ok ] power: going to sleep (ACPI S3) for {} s, reason: {}", plan.secs, plan.why));
     let parked = crate::proc::park_aps();
     if !parked { serial::write_line("[warn] power: not every CPU parked; sleeping anyway"); }

@@ -81,7 +81,10 @@ pub fn bring_up(acpi: Option<Acpi>, probe_only: bool, log: &mut dyn FnMut(String
             _ => {}
         }
     }
-    if !probe_only { for l in crate::runtime_pm::suspend_unclaimed(&mut devs) { log(l); } }
+    if !probe_only {
+        crate::devlife::discover(devs.iter().map(|d| (d.bus, d.dev, d.func)));
+        for l in crate::runtime_pm::suspend_unclaimed(&mut devs) { log(l); }
+    }
     hw.pci = devs;
     (hw, disks)
 }
@@ -224,9 +227,11 @@ impl Hw {
     pub fn devices(&self) -> Vec<String> {
         let mut v = alloc::vec![format!("{}PCI devices  -  {} functions", aush_head(), self.pci.len())];
         for d in &self.pci {
-            v.push(format!("  {}  {:04x}:{:04x}  {:<25}{}", d.slot(), d.vendor, d.device, trunc(&pci_label(d), 24),
+            let life = crate::devlife::state((d.bus, d.dev, d.func)).map_or("-", |l| l.name());
+            v.push(format!("  {}  {:04x}:{:04x}  {:<25}{:<11}{}", d.slot(), d.vendor, d.device, trunc(&pci_label(d), 24), life,
                 if external_host(d).is_some() { "detected only" } else if d.driver.is_empty() { "-" } else { d.driver }));
         }
+        v.push(format!("{}{}", aush_dim(), crate::devlife::summary()));
         if let Some(a) = &self.acpi {
             v.push(format!("{}ACPI {} rev {}: {}", aush_dim(), a.oem, a.revision, a.tables.join(" ")));
         }
