@@ -1,0 +1,10 @@
+Traceback (most recent call last):
+  File "/home/user/auroraos/scripts/qemu-test.py", line 3535, in <module>
+    security_smoke()
+    ~~~~~~~~~~~~~~^^
+  File "/home/user/auroraos/scripts/qemu-test.py", line 170, in security_smoke
+    q = Qemu("no-nx", TEST_SERIAL="0", CPU="max,-nx", BOOT="media", DISK=root)
+  File "/home/user/auroraos/scripts/qemu-test.py", line 78, in __init__
+    self.s = socket.socket(socket.AF_UNIX); self.s.connect(SOCK); self.s.settimeout(0.2)
+                                            ~~~~~~~~~~~~~~^^^^^^
+ConnectionRefusedError: [Errno 111] Connection refused

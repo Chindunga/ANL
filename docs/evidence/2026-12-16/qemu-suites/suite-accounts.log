@@ -1,0 +1,18 @@
+Can't open target/aurora-install.img: No such file or directory
+Cannot initialize '::'
+Traceback (most recent call last):
+  File "/home/user/auroraos/scripts/qemu-test.py", line 3545, in <module>
+    account_smoke()
+    ~~~~~~~~~~~~~^^
+  File "/home/user/auroraos/scripts/qemu-test.py", line 244, in account_smoke
+    verifiers = subprocess.check_output(["mtype", "-i", media + "@@1M", "::/aurora/enrollment.sha256"],
+                                        env=dict(os.environ, MTOOLS_SKIP_CHECK="1"))
+  File "/usr/local/lib/python3.13/subprocess.py", line 473, in check_output
+    return run(*popenargs, stdout=PIPE, timeout=timeout, check=True,
+           ~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+               **kwargs).stdout
+               ^^^^^^^^^
+  File "/usr/local/lib/python3.13/subprocess.py", line 578, in run
+    raise CalledProcessError(retcode, process.args,
+                             output=stdout, stderr=stderr)
+subprocess.CalledProcessError: Command '['mtype', '-i', 'target/aurora-install.img@@1M', '::/aurora/enrollment.sha256']' returned non-zero exit status 1.

@@ -1,0 +1,4 @@
+  trim: 6692 blocks discarded; image holds 7032 KiB before, 6024 KiB after
+server wake-ups: ('5227', '1929', '15715', '21', '4587')
+  fsck.fat after repair: target/storage-nvme.img.part: 7 files, 7/122974 clusters
+STORAGE SMOKE PASSED
