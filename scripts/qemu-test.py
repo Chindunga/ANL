@@ -2896,8 +2896,27 @@ def iommu_smoke():
         time.sleep(2)
         if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("iommu: [fail] in the serial log")
         if re.search(r"\[deny\] iommu: blocked DMA", log()): failures.append("iommu: a device was blocked in normal use")
+        # DMA policy: the admin asks for an IOMMU; driver packages then stay off on a machine without one.
+        n = q.mark(); q.run("become admin " + ADMIN_PIN, r"signed in as admin")
+        n = q.mark(); q.run("put /system/drivers/dma-policy iommu=required", r"out: wrote")
+        q.run("sync"); time.sleep(2)
     finally:
         import shutil; shutil.copy(SER, "target/serial-iommu.log")
+        q.quit()
+    q = Qemu("iommu-policy-off", DISK=disk)
+    try:
+        require(r"\[warn\] dma policy: iommu=required and no IOMMU confines devices; driver package \S+ not started", 0, 240)
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        if re.search(r"registered its network mailbox|dhcp: lease", log()):
+            failures.append("iommu: a driver package started although the policy requires an IOMMU and none is active")
+    finally:
+        q.quit()
+    q = Qemu("iommu-policy-on", args=["-device", "intel-iommu"], DISK=disk)
+    try:
+        require(r"\[ ok \] dma policy: iommu=required; driver packages start inside IOMMU domains", 0, 240)
+        require(r"\[ ok \] iommu: \S+ \(e1000[^)]*\) confined to DMA domain \d+ \(pid \d+\)", 0, 120)
+        require(r"dhcp: lease 10\.0\.2\.15", 0, 120)
+    finally:
         q.quit()
 
 

@@ -78,6 +78,6 @@ AuroraOS does **not** claim:
 | No AMD-Vi support | R-04 | Driver for AMD IOMMU |
 | No interrupt remapping | C1 on hostile devices | Enable IR in VT-d |
 | Unbound devices in pass-through | C1 on hostile devices | Default-deny domain for unbound devices |
-| No policy refuses a DMA driver when no IOMMU is present | R-04 | Option `iommu=required` that keeps such drivers off |
+| No policy refused a DMA driver when no IOMMU is present | R-04 | **Done 2026-12-16 for driver packages:** `iommu=required` in `/system/drivers/dma-policy` (admin only) keeps network and display packages off without an IOMMU (QEMU tested, `iommu` suite). Built-in storage, USB and sound drivers still start: the machine must boot |
 | Domain page tables of an ended driver are not freed (bounded by 3 restarts per device) | minor leak | Free them after a confirmed block |
 | One remapping unit only | multi-unit platforms unprotected | Parse every DRHD |

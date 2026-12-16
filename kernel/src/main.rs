@@ -607,6 +607,19 @@ fn start_drivers(s: &mut Sess, shadow: bool) {
             version: p.version, probe: false, desc: p.description.into(), builtin: false }, p.elf.to_vec()));
         s.host.drivers.installed.push(f.name);
     }
+    // DMA policy (docs/SECURITY-CLAIMS.md): with `iommu=required`, driver packages (network and display
+    // drivers from the store, which program DMA-capable devices) start only when an IOMMU confines their devices.
+    // Storage, USB, sound and input drivers are built in and start earlier: the machine must still boot and be used.
+    let required = s.fs.read_file(k, udrv::DMA_POLICY_FILE)
+        .is_ok_and(|b| String::from_utf8_lossy(&b).lines().any(|l| l.trim() == "iommu=required"));
+    if required && !crate::iommu::active() {
+        for (e, _) in &packages {
+            klog!("[warn] dma policy: iommu=required and no IOMMU confines devices; driver package {} not started", e.file);
+        }
+        packages.clear();
+    } else if required {
+        klog!("[ ok ] dma policy: iommu=required; driver packages start inside IOMMU domains");
+    }
     let mut pci = core::mem::take(&mut s.host.hw.pci);
     s.host.drivers.start(&packages, &mut pci, shadow, &mut |l| klog!("{}", l));
     s.host.drivers.start_net(&packages, &mut pci, &mut |l| klog!("{}", l));

@@ -18,7 +18,7 @@ Evidence level for every row: **QEMU tested** at most. No row is hardware valida
 | UMIP | User code cannot read descriptor-table addresses (`sgdt` etc.) | Kernel layout hints for KASLR bypass | Boots; reported | boot line |
 | RDRAND/RDSEED | DRBG seeded from the CPU generator mixed with the interrupt/jitter pool | Seeding from the pool alone | Boots with `[warn]` after collecting 8192 jitter samples (`BOOT_SAMPLES`; the suite requires at least 4096) | `security-smoke` (no-entropy boot), `entropy` |
 | KASLR room and randomness | Kernel image at a random address; firmware copy wiped | Fixed kernel address | Boots; `[warn]` | `kaslr` |
-| VT-d covering all devices | A ring-3 driver's device reaches only that driver's DMA buffers; ended drivers' buffers quarantined until the block is confirmed | Any device can read and write all memory | Boots; `[info] iommu: no DMAR table; ring-3 drivers can reach all memory by DMA` | `iommu` |
+| VT-d covering all devices | A ring-3 driver's device reaches only that driver's DMA buffers; ended drivers' buffers quarantined until the block is confirmed | Any device can read and write all memory | Boots; `[info] iommu: no DMAR table; ring-3 drivers can reach all memory by DMA`. With the admin policy `iommu=required` (`/system/drivers/dma-policy`), driver packages (network, display) are not started; built-in storage, USB and sound drivers still are | `iommu` (policy on and off) |
 | AMD-Vi | — (not supported) | As without VT-d | As without VT-d | none (R-04) |
 | Interrupt remapping | — (not enabled) | A device can forge MSIs | — | none |
 | TPM 2.0 | Boot components and programs measured into PCRs; quotes for attestation | Measurements are logged only; no attestation | Boots; `[info] no TPM` | `attest` (swtpm) |

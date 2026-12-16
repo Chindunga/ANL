@@ -29,6 +29,8 @@ use x86_64::instructions::interrupts::without_interrupts;
 /// Folder on the installation media and on the installed system.
 pub const MEDIA_DIR: &str = "/aurora/drivers";
 pub const SYSTEM_DIR: &str = "/system/drivers/store";
+/// The admin's DMA policy: a line `iommu=required` keeps driver packages off when no IOMMU confines devices.
+pub const DMA_POLICY_FILE: &str = "/system/drivers/dma-policy";
 const DMA_LIMIT: usize = 16 << 20;
 const MAX_RESTARTS: u32 = 3;
 const NATIVE_PROBE_NAME: &str = "intel-hsw-probe";
