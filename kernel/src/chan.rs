@@ -150,6 +150,7 @@ pub fn create(group: u32, uid: u32) -> Result<(u32, u32), Errno> { create_kind(g
 pub fn pipe(group: u32, uid: u32) -> Result<(u32, u32), Errno> { create_kind(group, uid, true).map(|(w, r)| (r, w)) }
 
 fn create_kind(group: u32, uid: u32, pipe: bool) -> Result<(u32, u32), Errno> {
+    if crate::faultinj::fail(crate::faultinj::Point::Chan) { return Err(Errno::NoMem); }
     let mut st = ST.lock();
     room(&mut st, uid)?;
     let id = new_id(&mut st, if pipe { Kind::Stream { oneway: true } } else { Kind::Msg }, uid);

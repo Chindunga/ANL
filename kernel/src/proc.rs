@@ -2236,8 +2236,9 @@ pub fn demand_fault(f: &x86_64::structures::idt::InterruptStackFrame, addr: u64,
             }
         }
     }
+    let injected = !prot && crate::faultinj::fail_named(crate::faultinj::Point::PageIn, &s.tasks[cur].as_ref().unwrap().name);
     let Some(sp) = s.tasks[cur].as_mut().unwrap().sp_mut() else { return Resolved::NotMine };
-    match sp.fault_in(addr, write, exec) {
+    match if injected { paging::Fault::NoFrame } else { sp.fault_in(addr, write, exec) } {
         paging::Fault::Mapped if prot && !write => Resolved::NotMine,
         paging::Fault::Mapped => { s.tasks[cur].as_mut().unwrap().nowait = 0; Resolved::Handled }
         paging::Fault::NoFrame => {
@@ -2998,6 +2999,7 @@ fn crash_report(t: &Task, what: &str) -> String {
 }
 
 fn spawn_as(name: &str, elf: &[u8], uid: u32, user: &str, held: bool) -> Result<u32, String> {
+    if crate::faultinj::fail(crate::faultinj::Point::Spawn) { return Err(String::from("process creation failed (injected fault)")); }
     let mut sp = Space::new().ok_or_else(|| String::from("address space allocation failed"))?;
     // Address-space layout randomisation. Each region moves by a random number of pages inside its own
     // window of the 512 GiB user half (offsets from USER_BASE), so regions never overlap:

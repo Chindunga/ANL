@@ -209,3 +209,20 @@ restarts. Ring-3 drivers also wake on a timer, so a held device is served more s
 INTx lines need none of this: the handler masks the line until a driver on it sleeps.
 Known gap: a resume from S3 reprograms MSI (`rearm`) and so lifts a permanent hold.
 
+## 11. Fault injection
+
+`faultinj.rs`, test images only: production builds compile every check to `false`. Command:
+`kselftest fault <point> <every> <count> [program]` fails every `every`-th call at a point, `count` times;
+`fault off` stops all points and `fault status` shows the counts and the frames in use.
+
+| Point | Fails | Error path exercised |
+|---|---|---|
+| `frame` | every fallible frame allocation (`paging::try_frame`, `frame_nowait`): program loading, page tables, mmap, shared memory, swap-in | `run` reports the allocation failure; mmap and shm return `NoMem` |
+| `chan` | channel and pipe creation | `NoMem` to the caller |
+| `spawn` | process creation | `run` reports the failure |
+| `pagein` | a user page fault, as if the frame pool were empty (optionally for one program) | retry; after 2 s the program is ended as out of memory |
+
+Page-table frames the kernel needs for itself (`paging::frame`) are not injected: a failure there is a panic
+by design. The `faults` QEMU suite (`ONLY=faults`) checks that each point fails cleanly. It also checks that
+the machine works normally afterwards and that frame use returns to its value before the faults.
+

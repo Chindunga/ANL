@@ -3212,6 +3212,85 @@ def aurafs_data_smoke():
     print("host aurafs check:", (chk.stdout + chk.stderr).strip()[:200])
     if chk.returncode != 0: failures.append("the AuraFS data disk does not check clean on the host")
 
+def faults_smoke():
+    """Fault injection (test images): frame allocation, channel creation and process creation fail on
+    purpose while programs run. The kernel must stay up, programs must fail cleanly, and the system must work
+    normally once the faults are off, without losing memory."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m: raise RuntimeError(f"faults workflow did not reach {pat!r}")
+        return m
+    def frames():
+        n = q.mark(); q.type("kselftest fault status")
+        return int(require(r"kselftest: fault: frames (\d+) KiB used", n, 20).group(1))
+    def run_ending(prog, t=120):
+        n = q.mark(); q.run("run " + prog)
+        m = wait_for(rf"{prog} \(pid \d+\) (?:exited|was)[^\n]*|out: run: [^\n]*", n, t)
+        print(f"  {prog}: " + (m.group(0)[:150] if m else "no end seen"))
+        if not m: failures.append(f"faults: {prog} did not end")
+        return m
+    disk = "target/faults-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    q = Qemu("faults", DISK=disk)
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        for p in ["hello", "memtest", "chantest"]: run_ending(p)
+        before = frames()
+        # Frame allocation: every 60th fallible allocation fails, 30 times (some programs fail to load, some
+        # fail later, in mmap or shared memory).
+        n = q.mark(); q.type("kselftest fault frame 60 30"); require(r"kselftest: fault: frame fails every 60", n, 20)
+        for p in ["memtest", "shmtest", "hugetest", "hello", "chantest", "threadmem"]: run_ending(p)
+        n = q.mark(); q.type("kselftest fault off"); require(r"kselftest: fault: all points off", n, 20)
+        # Channel and pipe creation: every other one fails, 40 times.
+        n = q.mark(); q.type("kselftest fault chan 2 40"); require(r"kselftest: fault: chan fails every 2", n, 20)
+        for p in ["chantest", "socktest", "hello"]: run_ending(p)
+        n = q.mark(); q.type("kselftest fault off"); require(r"kselftest: fault: all points off", n, 20)
+        # Page faults: every third one of memtest finds no frame. The fault is retried, so memtest still passes.
+        n = q.mark(); q.type("kselftest fault pagein 3 300 memtest"); require(r"kselftest: fault: pagein fails every 3 call\(s\), 300 time\(s\), for memtest only", n, 20)
+        n = q.mark(); q.run("run memtest")
+        if not wait_for(r"memtest: done", n, 120): failures.append("faults: memtest did not get through retried page faults")
+        for l in re.findall(r"memtest: [^\n]*\bBAD\b", log()[n:]): failures.append(f"faults: with retried page faults: {l}")
+        # Every page fault of memtest finds no frame: after two seconds it is ended as out of memory, alone.
+        n = q.mark(); q.type("kselftest fault pagein 1 1000000 memtest"); require(r"kselftest: fault: pagein fails every 1", n, 20)
+        m = run_ending("memtest", 60)
+        if m: print("  " + m.group(0))
+        if re.search(r"memtest: done", log()[n:]): failures.append("faults: memtest finished although none of its page faults could be served")
+        n = q.mark(); q.type("kselftest fault off"); require(r"kselftest: fault: all points off", n, 20)
+        q.run("run hello", r"proc: hello from user mode", 15)
+        # Process creation: the next one fails.
+        n = q.mark(); q.type("kselftest fault spawn 1 1"); require(r"kselftest: fault: spawn fails every 1", n, 20)
+        n = q.mark(); q.run("run hello")
+        if not wait_for(r"process creation failed \(injected fault\)", n, 20): failures.append("faults: an injected spawn failure was not reported")
+        n = q.mark(); q.type("kselftest fault status")
+        m = require(r"kselftest: fault: frame (\d+) failed of (\d+) calls[^\n]*chan (\d+) failed[^\n]*spawn (\d+) failed[^\n]*pagein (\d+) failed", n, 20)
+        print("  " + m.group(0))
+        if int(m.group(1)) == 0: failures.append("faults: no frame allocation was made to fail")
+        if int(m.group(3)) == 0: failures.append("faults: no channel creation was made to fail")
+        if int(m.group(4)) != 1: failures.append("faults: spawn failure count is not 1")
+        if int(m.group(5)) == 0: failures.append("faults: no page fault was made to fail")
+        n = q.mark(); q.type("kselftest fault off"); require(r"kselftest: fault: all points off", n, 20)
+        # Normal again: the same programs pass, and memory is back.
+        q.run("run hello", r"proc: hello from user mode", 15)
+        n = q.mark(); q.run("run memtest"); require(r"memtest: done", n, 120)
+        n = q.mark(); q.run("run chantest"); require(r"chantest: done", n, 120)
+        q.run("put ~/faults.txt still writing", r"out: wrote", 15)
+        q.run("read ~/faults.txt", r"out: still writing", 15)
+        time.sleep(3)
+        after = frames()
+        print(f"  frames used: {before} KiB before the faults, {after} KiB after")
+        if after > before + 4096: failures.append(f"faults: {after - before} KiB of frames not returned after the injected failures")
+        text = log()
+        for bad in ["KERNEL PANIC", "kernel fault", "[fail] exception in kernel", "double fault"]:
+            if bad in text: failures.append(f"faults: kernel reported {bad!r}")
+        for l in re.findall(r"(?:memtest|chantest): [^\n]*\bBAD\b", text[n:]): failures.append(f"faults: after the faults: {l}")
+    finally:
+        q.quit()
+
+
 def power_cut_smoke():
     """Forced shutdown (roadmap Sprint 2): QEMU is stopped mid-write, like a power cut, three times on one root disk.
     Each following boot must mount the disk, check it clean, keep everything synced before, and hold every file
@@ -3286,6 +3365,10 @@ def power_cut_smoke():
 if os.environ.get("ONLY") == "aurafs-data":
     aurafs_data_smoke()
     print("AURAFS DATA SMOKE " + ("FAILED: " + str(failures) if failures else "PASSED"))
+    sys.exit(1 if failures else 0)
+if os.environ.get("ONLY") == "faults":
+    faults_smoke()
+    print("FAULTS SMOKE " + ("FAILED: " + str(failures) if failures else "PASSED"))
     sys.exit(1 if failures else 0)
 if os.environ.get("ONLY") == "power-cut":
     power_cut_smoke()

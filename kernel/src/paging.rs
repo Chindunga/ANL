@@ -91,9 +91,14 @@ fn zero(f: u64) -> u64 { unsafe { core::ptr::write_bytes(f as *mut u8, 0, 4096) 
 
 /// A zeroed 4 KiB frame, identity mapped (virt == phys).
 pub fn frame() -> u64 {
-    try_frame().expect("kernel page-table allocation")
+    any_frame().expect("kernel page-table allocation")
 }
+/// As `frame`, for callers that handle failure (and so may be made to fail by fault injection).
 fn try_frame() -> Option<u64> {
+    if crate::faultinj::fail(crate::faultinj::Point::Frame) { return None; }
+    any_frame()
+}
+fn any_frame() -> Option<u64> {
     let address = match without_interrupts(|| FRAMES.lock().take()) {
         Some(f) => zero(f),
         None => unsafe { alloc_zeroed(Layout::from_size_align(4096, 4096).unwrap()) as u64 },
@@ -104,6 +109,7 @@ fn try_frame() -> Option<u64> {
 }
 /// As `try_frame`, for paths that must not wait for a lock (a page fault on a CPU whose kernel task may hold it).
 fn frame_nowait() -> Option<u64> {
+    if crate::faultinj::fail(crate::faultinj::Point::Frame) { return None; }
     if let Some(mut r) = FRAMES.try_lock() { if let Some(f) = r.take() { drop(r); return Some(zero(f)); } }
     crate::heap::frame_nowait()
 }

@@ -14,6 +14,7 @@ mod drivers;
 mod heap;
 mod klock;
 mod watchdog;
+mod faultinj;
 mod udesk;
 mod hw;
 mod paging;
@@ -1019,7 +1020,14 @@ impl Provider for Console {
         if line.trim().is_empty() { return Run::default(); }
         if TEST_SERIAL { serial::write_line(&format!("cmd: {}{}", self.s.prompt(), aush::trace_line(line))); }
         #[cfg(feature = "test-serial")]
-        if let Some(what) = line.trim().strip_prefix("kselftest ") { if what == "iommu" { iommu_selftest(self); } else { harden_selftest::run(what); } }
+        if let Some(what) = line.trim().strip_prefix("kselftest ") {
+            if what == "iommu" { iommu_selftest(self); }
+            else if let Some(a) = what.strip_prefix("fault ") {
+                serial::write_line(&format!("kselftest: {}", faultinj::command(a)));
+                if a.trim() == "status" { let (u, t) = paging::ram_frames(); serial::write_line(&format!("kselftest: fault: frames {} KiB used of {} KiB", u / 1024, t / 1024)); }
+            }
+            else { harden_selftest::run(what); }
+        }
         if proc::alive(self.shell) {
             self.queue.push_back(String::from(line));
             Run::default()
