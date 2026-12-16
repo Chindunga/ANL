@@ -3940,6 +3940,10 @@ if not re.search(r"compose: clipped to \d+x\d+ of \d+x\d+", log()):
     failures.append("compose: no composition was limited to the damage")
 for m in re.finditer(r"compose: \d+ pixels differ from a full composition[^\n]*", log()):
     failures.append(f"compose: {m.group(0)}")
+# Content changes damage only the changed part of the window body.
+m_bd = re.search(r"compose: (\w+) body changed in (\d+)x(\d+) of (\d+)x(\d+)", log())
+if not m_bd: failures.append("compose: no content change was damaged by the changed part of its window only")
+else: print("  " + m_bd.group(0))
 
 # Drag the Files window by its header.
 n = q.mark(); q.drag(900, 172, 780, 232); wait_for(r"wm: moved Files", n); wait_for("frame: ", n)

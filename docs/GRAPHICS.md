@@ -73,7 +73,12 @@ up the device and redraws everything.
    pixels inside the clip as an unclipped one (host test in `canvas.rs`). The shelf blurs what lies under
    it, so a clip that touches it grows to cover it. The clip is skipped when it would cover 3/4 of the
    screen or more. Test images compare every 4th clipped composition with a full one and log any
-   difference; the main QEMU run fails on one. Still to do: per-window damage inside a body.
+   difference; the main QEMU run fails on one. Per-window damage inside a body: a content-only change
+   (`mark_content`: Terminal output and prompt, Task Manager samples and previews, Files selection, Settings
+   and Software navigation) no longer damages the whole window. Before the frame, the body is drawn again
+   and compared row by row with its previous pixels, and only the bounds of what differs are damaged. A
+   redraw that changes nothing composes and presents nothing. The test images' damage check (every changed
+   pixel must lie in a reported region) covers it, and the main QEMU run requires one such change.
 3. **Compositor and window manager split inside `desktopd`.** The compositor handles composition,
    clipping, damage and layer order. The window manager handles focus, placement, stacking policy and
    decorations. Composition then redraws only the damaged rectangles instead of the whole layer.

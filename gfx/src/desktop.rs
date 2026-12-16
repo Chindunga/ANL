@@ -83,11 +83,14 @@ pub struct Win {
     shadow: Vec<u8>,
     shadow_key: (usize, usize, bool),
     dirty: bool,
+    /// Only the content changed: before the next frame the body is drawn again and compared with what it was, and
+    /// only the pixels that differ are damaged (`settle_bodies`).
+    diff: bool,
 }
 
 impl Win {
     fn new(app: App, r: Rect) -> Self {
-        Self { app, r, restore: None, min: false, body: None, mask: Vec::new(), shadow: Vec::new(), shadow_key: (0, 0, false), dirty: true }
+        Self { app, r, restore: None, min: false, body: None, mask: Vec::new(), shadow: Vec::new(), shadow_key: (0, 0, false), dirty: true, diff: false }
     }
 }
 
@@ -222,6 +225,8 @@ pub struct Desktop {
     /// Compositions limited to the damage, and (test images) checks of one against a full composition.
     pub clipped_composes: u64,
     compose_checks: u64,
+    /// Content changes damaged by the changed part of a window body only.
+    body_diffs: u64,
     backdrop: Option<(Vec<u32>, usize, usize, usize)>,
     /// Human-readable events for the kernel's serial log.
     pub trace: Vec<String>,
@@ -255,7 +260,7 @@ impl Desktop {
             find_open: false, query: String::new(), sel: 0, hits: Vec::new(),
             user: p.user_name(), admin: p.is_admin(), home,
             cursor: (w as i32 / 2, h as i32 / 2), zoom: 1, sprite, saved, saved_at: None, drag: None, resize: None, button: false,
-            under_dirty: true, damage: Damage::new(w as u32, h as u32), marks: 0, verify_damage: false, damage_misses: 0, clipped_composes: 0, compose_checks: 0, backdrop: None, trace: Vec::new(), shelf_focus: None, keyboard_window: false,
+            under_dirty: true, damage: Damage::new(w as u32, h as u32), marks: 0, verify_damage: false, damage_misses: 0, clipped_composes: 0, compose_checks: 0, body_diffs: 0, backdrop: None, trace: Vec::new(), shelf_focus: None, keyboard_window: false,
             locked: None, lock_bg: None, toast: None, dark: false, now: 0, last_input: 0, idle_ms: IDLE_LOCK_MS,
         };
         d.term.push(format!("{}Aura Shell ready. Type `calls` to list every command.", crate::provider::style::DIM));
@@ -320,16 +325,57 @@ impl Desktop {
         self.dirty_all();
     }
 
-    /// Only the content of `app`'s window changed (not its place, size or stacking): the damage is the window.
+    /// Only the content of `app`'s window changed (not its place, size or stacking): the damage is the part of
+    /// the window whose pixels change, found when the body is drawn again (`settle_bodies`).
     fn mark_content(&mut self, app: App) {
         match self.idx(app) {
             Some(i) if !self.wins[i].min => {
                 self.wins[i].dirty = true;
-                let r = self.wins[i].r;
-                self.dirty_region(Region::from_i32(r.x as i32, r.y as i32, (r.x + r.w) as i32 + 1, (r.y + r.h) as i32 + 1));
+                self.wins[i].diff = true;
+                self.under_dirty = true;
+                self.marks = self.marks.wrapping_add(1);
             }
             _ => self.mark(app),
         }
+    }
+
+    /// Draws the bodies marked by `mark_content` and damages what changed in each: the bounds of the differing
+    /// pixels, or the whole window if it had no body of that size yet.
+    fn settle_bodies(&mut self) {
+        let mut any = false;
+        for i in 0..self.wins.len() {
+            if !self.wins[i].diff { continue; }
+            self.wins[i].diff = false;
+            if self.wins[i].min { continue; }
+            any = true;
+            let r = self.wins[i].r;
+            let (bw, bh) = (r.w as usize, r.h as usize);
+            let old = self.wins[i].body.as_ref().filter(|b| (b.w, b.h) == (bw, bh)).map(|b| b.px.clone());
+            self.render_body(i);
+            let (x, y) = (r.x as i32, r.y as i32);
+            let Some(old) = old else {
+                self.damage.add(Region::from_i32(x, y, x + bw as i32 + 1, y + bh as i32 + 1));
+                continue;
+            };
+            let new = &self.wins[i].body.as_ref().unwrap().px;
+            let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+            for row in 0..bh {
+                let (a, b) = (&old[row * bw..(row + 1) * bw], &new[row * bw..(row + 1) * bw]);
+                if a == b { continue; }
+                let first = a.iter().zip(b).position(|(p, q)| p != q).unwrap_or(0);
+                let last = bw - a.iter().rev().zip(b.iter().rev()).position(|(p, q)| p != q).unwrap_or(0);
+                x0 = x0.min(first); x1 = x1.max(last); y0 = y0.min(row); y1 = y1.max(row + 1);
+            }
+            if x1 > x0 {
+                self.body_diffs += 1;
+                self.damage.add(Region::from_i32(x + x0 as i32, y + y0 as i32, x + x1 as i32, y + y1 as i32));
+                if self.body_diffs == 1 {
+                    self.trace.push(format!("compose: {} body changed in {}x{} of {}x{}", self.wins[i].app.name(), x1 - x0, y1 - y0, bw, bh));
+                }
+            }
+        }
+        // Nothing changed anywhere and nothing else asked for composition: the frame stays as it is.
+        if any && self.damage.is_empty() { self.under_dirty = false; }
     }
 
     /// Something changed whose extent is not tracked: recompose, and present the whole screen.
@@ -844,12 +890,12 @@ impl Desktop {
         if self.locked.is_none() && self.idx(App::TaskManager).is_some_and(|i| !self.wins[i].min) {
             if now_ms >= self.tasks.next_sample {
                 self.tasks.sample(p.task_snapshot(), now_ms);
-                self.mark(App::TaskManager);
+                self.mark_content(App::TaskManager);
                 r = Redraw::Full;
             }
             if self.tasks.view == TaskView::Windows && now_ms >= self.tasks.next_preview {
                 self.tasks.next_preview = now_ms.saturating_add(task_manager::PREVIEW_MS);
-                self.mark(App::TaskManager);
+                self.mark_content(App::TaskManager);
                 r = Redraw::Full;
             }
         }
@@ -1140,10 +1186,10 @@ impl Desktop {
         if let Some(sl) = g.slots.iter().find(|s| s.contains(lx, ly)) {
             let i = sl.item;
             if self.files.sel == Some(i) { self.open_item(i, p); }
-            else { self.files.sel = Some(i); self.trace.push(format!("files: select {}", self.files.items[i].name)); self.mark(App::Files); }
+            else { self.files.sel = Some(i); self.trace.push(format!("files: select {}", self.files.items[i].name)); self.mark_content(App::Files); }
             return;
         }
-        if self.files.sel.take().is_some() { self.mark(App::Files); }
+        if self.files.sel.take().is_some() { self.mark_content(App::Files); }
     }
 
     fn shelf_click(&mut self, it: ShelfItem, p: &mut dyn Provider) {
@@ -1418,7 +1464,7 @@ impl Desktop {
                 if i == 1 { self.refresh_perms(p, None); }
                 if i == 2 { self.ensure_thumbs(); }
                 self.trace.push(format!("settings: page {}", sysui::SETTINGS_PAGES[i]));
-                self.mark(App::Settings);
+                self.mark_content(App::Settings);
                 return;
             }
         }
@@ -1432,7 +1478,7 @@ impl Desktop {
                     self.settings.perms.sel = i;
                     self.settings.perms.msg.clear();
                     self.trace.push(format!("settings: permissions of {}", self.settings.perms.rows[i].name));
-                    self.mark(App::Settings);
+                    self.mark_content(App::Settings);
                 }
                 return;
             }
@@ -1452,7 +1498,7 @@ impl Desktop {
             } else { continue };
             self.refresh_perms(p, Some(row.name.clone()));
             self.settings.perms.msg = match result { Ok(()) => String::new(), Err(e) => e };
-            self.mark(App::Settings);
+            self.mark_content(App::Settings);
             return;
         }
     }
@@ -1509,7 +1555,7 @@ impl Desktop {
             self.settings.page = if k == Key::Tab { (self.settings.page + 1) % n } else { (self.settings.page + n - 1) % n };
             if self.settings.page == 1 { self.refresh_perms(p, None); }
             if self.settings.page == 2 { self.ensure_thumbs(); }
-            self.mark(App::Settings);
+            self.mark_content(App::Settings);
             return Redraw::Full;
         }
         if self.settings.page != 1 { return Redraw::None; }
@@ -1530,7 +1576,7 @@ impl Desktop {
         if ps.sel < ps.top { ps.top = ps.sel; }
         if ps.sel >= ps.top + cap { ps.top = ps.sel + 1 - cap; }
         ps.msg.clear();
-        self.mark(App::Settings);
+        self.mark_content(App::Settings);
         Redraw::Full
     }
 
@@ -1564,20 +1610,20 @@ impl Desktop {
         if let Some(d) = self.soft.detail().cloned() {
             if sysui::soft_back(w).contains(lx, ly) || sysui::soft_cancel(w, h).contains(lx, ly) {
                 self.soft.sel = None; self.soft.file = None; self.soft.msg.clear();
-                self.mark(App::Software);
+                self.mark_content(App::Software);
             } else if sysui::soft_go(w, h).contains(lx, ly) { self.soft_go(p); }
             else if d.installed.is_some() && !d.tool && sysui::soft_open(h).contains(lx, ly) {
                 let path = format!("{}/{}.app", if d.installed.as_ref().is_some_and(|(_, s)| *s) { String::from("/Applications") } else { format!("{}/Applications", self.home) }, d.title);
                 self.launch_bundle(&path, p);
             } else if self.admin && !d.tool && (d.installed.is_none() || d.update) {
                 for i in 0..2 {
-                    if sysui::soft_scope(i, h).contains(lx, ly) { self.soft.system = i == 1; self.mark(App::Software); }
+                    if sysui::soft_scope(i, h).contains(lx, ly) { self.soft.system = i == 1; self.mark_content(App::Software); }
                 }
             }
             return;
         }
         for i in 0..sysui::SOFT_TABS.len() {
-            if sysui::soft_tab(i).contains(lx, ly) { self.soft.tab = i; self.soft.top = 0; self.soft.msg.clear(); self.mark(App::Software); return; }
+            if sysui::soft_tab(i).contains(lx, ly) { self.soft.tab = i; self.soft.top = 0; self.soft.msg.clear(); self.mark_content(App::Software); return; }
         }
         let names: Vec<String> = self.soft.visible().iter().map(|r| r.name.clone()).collect();
         for slot in 0..sysui::soft_capacity(h) {
@@ -1586,7 +1632,7 @@ impl Desktop {
                     self.trace.push(format!("software: details {}", n));
                     self.soft.sel = Some(n.clone());
                     self.soft.msg.clear();
-                    self.mark(App::Software);
+                    self.mark_content(App::Software);
                 }
                 return;
             }
@@ -1910,7 +1956,7 @@ impl Desktop {
     /// Full frame into `back` (pointer included). The damage to present is in [`Desktop::take_damage`].
     pub fn render(&mut self) -> &Canvas {
         // The sign-in screen is drawn whole.
-        if self.locked.is_some() { self.damage.add_full(); }
+        if self.locked.is_some() { self.damage.add_full(); } else { self.settle_bodies(); }
         let partial = !self.damage.is_full() && !self.damage.is_empty();
         let (sw, sh) = (self.sprite.w as i32, self.sprite.h as i32);
         if partial {
