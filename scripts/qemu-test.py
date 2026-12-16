@@ -4083,6 +4083,16 @@ if not re.search(r"lifecycle: [^\n]*; \d+ move\(s\), 0 not allowed", log()[n:]):
 if not re.search(r"lifecycle: \S+ e1000[^\n]*: assigned -> active", log()): failures.append("lifecycle: the e1000 never became active")
 q.run("drives", r"out: [^\n]*nvme0n1")
 time.sleep(0.5); q.shot("10-hardware")
+# Hardware validation run (roadmap 9.2): every category ends with a verdict and the report is saved.
+q.run("pkg install hwcheck", r"out: [^\n]*installed[^\n]*hwcheck")
+q.run("permit hwcheck all", r"out: [^\n]*hwcheck may now use")
+n = q.mark(); q.run("run hwcheck"); wait_for(r"hwcheck: report (saved to|could not)", n, 120)
+hw = log()[n:]
+for cat, want in [("boot", "PASS"), ("lifecycle", "PASS"), ("storage", "PASS"), ("usb", "PASS"), ("network", "PASS"), ("display", "MANUAL"), ("input", "MANUAL")]:
+    if not re.search(r"hwcheck: " + cat + r"\s+" + want + r"\b", hw): failures.append(f"hwcheck: {cat} is not {want}")
+if not re.search(r"hwcheck: summary\s+\d+ pass, 0 fail", hw): failures.append("hwcheck: a category failed")
+if not re.search(r"hwcheck: report saved to \S+/hwcheck-report.txt", hw): failures.append("hwcheck: the report was not saved")
+q.run("read ~/hwcheck-report.txt", r"out: [^\n]*AuroraOS hardware validation report")
 q.run("wipe")
 q.run("usb", r"out: [^\n]*HID boot keyboard")
 q.run("net", r"out: [^\n]*10\.0\.2\.15")

@@ -171,6 +171,7 @@ fn verified<'a>(name: &str, image: &'a [u8]) -> Result<&'a [u8], String> {
 static SAMPLE_APP: &[u8] = include_bytes!("../../target/signed/appdemo.aap");
 static SAMPLE_TOOL: &[u8] = include_bytes!("../../target/signed/hello-tool.aap");
 static SAMPLE_SANDBOX: &[u8] = include_bytes!("../../target/signed/sandboxapp.aap");
+static SAMPLE_HWCHECK: &[u8] = include_bytes!("../../target/signed/hwcheck.aap");
 
 static SHELL_PID: AtomicU32 = AtomicU32::new(0);
 /// Sessions kept running in the background (fast user switching): (uid, user, shell pid), for `sessions`.
@@ -2712,7 +2713,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     let mut installed = 0;
     {
         let _ = aush::seed::ensure_layout(&mut fs);
-        for (n, img) in [("appdemo", SAMPLE_APP), ("hello-tool", SAMPLE_TOOL), ("sandboxapp", SAMPLE_SANDBOX)] {
+        for (n, img) in [("appdemo", SAMPLE_APP), ("hello-tool", SAMPLE_TOOL), ("sandboxapp", SAMPLE_SANDBOX), ("hwcheck", SAMPLE_HWCHECK)] {
             let path = format!("/System/Library/Packages/{}.aap", n);
             if fs.stat(&Cred::KERNEL, &path).is_ok() { let _ = fs.write_file(&Cred::KERNEL, &path, img, false); }
             else { let _ = fs.provision_file(&path, 0, aurafs::Sphere::System, aurafs::NodeKind::File, img); }

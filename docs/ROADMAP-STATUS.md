@@ -313,6 +313,26 @@ QEMU checks:
 Not yet: revoking resources while I/O is in progress, a repeated-enumeration stress test, and a test that a
 failed device leaves unrelated ones alone.
 
+## Phase 4 §9.2 — Hardware validation matrix (the validation run)
+
+[HARDWARE-MATRIX.md](HARDWARE-MATRIX.md) lists every device class with its status. It is honest about the
+gap: **no row is physically tested yet**. To make physical validation repeatable, `hwcheck` (an app package
+that declares system.info, network and files.write) runs the roadmap's categories on the machine it boots on. The categories are boot,
+device lifecycle, display, input, storage, USB, network, audio, power/thermal/battery and suspend. Each ends
+PASS, FAIL, ABSENT or MANUAL, and the run saves a report with no serial numbers or addresses. The matrix
+document gives the procedure and the rule for a row to read "Tested (physical)": two recorded runs on named
+hardware.
+
+The main QEMU suite runs `hwcheck` and requires PASS for boot, lifecycle, storage, usb and network, MANUAL for
+display and input, and no FAIL. The current QEMU run gives 5 pass, 0 fail, 1 absent and 4 to check by hand.
+
+The app permission policy changed with it. `display` with no arguments and `power status` now need
+system.info. Before, apps could not make these calls at all. With any other arguments (set a mode, sleep,
+power off) they stay closed to apps; `apppkg` tests cover both.
+
+Not yet: any physical run (it needs the hardware). Update/recovery and Wi-Fi categories will be added once
+those paths can be checked from inside the OS.
+
 ## Coordinated workstream: graphics
 
 | Stage ([GRAPHICS.md](GRAPHICS.md)) | Status |

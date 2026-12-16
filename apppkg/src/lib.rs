@@ -499,7 +499,13 @@ pub fn system_integrity(path: &str) -> bool { within(path, "/System") }
 
 /// Applies the policy. `resolve` makes an argument absolute.
 pub fn check(c: &Caller, id: u8, args: &[&str], resolve: &dyn Fn(&str) -> String) -> Verdict {
-    let need = need(id);
+    // `display` and `power status` only report: they need system.info. With other arguments they change the
+    // display mode or power the machine down, which no app may do.
+    let need = match (id, args) {
+        (0x7f, []) => Need::Perm(Perms::SYSTEM_INFO),
+        (0x74, ["status"]) => Need::Perm(Perms::SYSTEM_INFO),
+        _ => need(id),
+    };
     if need == Need::Never { return Verdict::Forbidden; }
     let n = file_args(id).min(args.len());
     let paths: Vec<String> = args.iter().take(n).map(|a| resolve(a)).collect();
@@ -732,6 +738,14 @@ mod tests {
         assert_eq!(check(&all, 0x13, &["/home/u/Library/Application Support/a/../b/state"], &|p| aurafs_like(p)), Verdict::ProtectedPath);
         assert_eq!(check(&all, 0x13, &["/home/u/Applications/other.app/Contents/package"], &abs), Verdict::ProtectedPath);
         assert_eq!(check(&all, 0x13, &["/home/u/Documents/x"], &abs), Verdict::Allow);
+        // Reading the display and power state needs system.info; changing them is never an app's to do.
+        let info = mk(Perms::SYSTEM_INFO, Perms::SYSTEM_INFO, Perms::NONE);
+        assert_eq!(check(&info, 0x7f, &[], &abs), Verdict::Allow);
+        assert_eq!(check(&info, 0x74, &["status"], &abs), Verdict::Allow);
+        assert_eq!(check(&none, 0x74, &["status"], &abs), Verdict::Forbidden);
+        assert_eq!(check(&info, 0x7f, &["mode", "800x600"], &abs), Verdict::Forbidden);
+        assert_eq!(check(&info, 0x74, &["sleep", "10"], &abs), Verdict::Forbidden);
+        assert_eq!(check(&info, 0x74, &["off"], &abs), Verdict::Forbidden);
         let _ = e;
         for never in [0x32u8, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x47, 0x74, 0x77, 0x78, 0x7a, 0x31, 0x48, 0x76, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97] {
             assert_eq!(check(&mk(Perms::ALL, Perms::ALL, Perms::NONE), never, &[], &abs), Verdict::Forbidden, "{never:#x}");

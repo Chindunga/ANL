@@ -91,3 +91,34 @@ A row moves to **Tested (physical)** only with a recorded run on named
 hardware: vendor, model, firmware version, PCI IDs, the image hash and the
 serial log, stored under `docs/evidence/`. See
 [HARDWARE-BRINGUP.md](HARDWARE-BRINGUP.md) for the procedure.
+
+## Physical validation run (`hwcheck`)
+
+Each machine in the matrix is tested with the same run. Boot the image on the machine, sign in, and in the
+Terminal type `pkg install hwcheck`, `permit hwcheck all` and `run hwcheck`. hwcheck is an app package (any user can install it for themselves, into `~/Applications`) that
+declares system.info, network and files.write, and it runs with exactly those rights. It cannot change the
+display mode or put the machine to sleep. If the firmware offers S3, also type `power sleep 10` and then
+`run hwcheck` again: lifecycle must still pass after the wake. It prints one verdict for
+each category and saves `~/hwcheck-report.txt`:
+
+| Category | Checked automatically | Left to a person (MANUAL) |
+|---|---|---|
+| boot | The system is up; uptime | — |
+| lifecycle | No device failed; no lifecycle move outside the allowed table | — |
+| display | A mode is set | Picture sharp, right size, no flicker |
+| input | Keyboard and pointer drivers found | Typing and pointer movement work |
+| storage | A file in the home folder is written, read back, synced and removed; no drive reports a health problem | — |
+| usb | Host controllers found; devices enumerated | Plug a device in if none was enumerated |
+| network | Link up and an address | — |
+| audio | The HD Audio driver runs | A sound is heard (`player`) |
+| power | Batteries, thermal zones and fans declared | The readings are plausible |
+| suspend | S3 offered | Sleep with `power sleep 10`, then run again; lifecycle must still pass |
+
+Verdicts are PASS, FAIL, ABSENT (no such device) or MANUAL. The report names the machine by CPU model,
+firmware tables and PCI vendor:device ids. It holds no disk serial numbers, MAC addresses or user files. Store
+it with the serial log and the image hash under `docs/evidence/<date>-<machine>/`, then update the machine's
+rows here. A row needs runs on at least two separate boots before it reads **Tested (physical)**.
+
+The main QEMU suite runs `hwcheck` on every build. Under QEMU, boot, lifecycle, storage, usb and network
+must PASS; display and input must come out MANUAL; nothing may FAIL. The current QEMU result is 5 pass,
+0 fail, 1 absent (power: QEMU declares no batteries, thermal zones or fans) and 4 to check by hand.
