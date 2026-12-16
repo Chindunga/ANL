@@ -1026,6 +1026,11 @@ impl Provider for Console {
                 serial::write_line(&format!("kselftest: {}", faultinj::command(a)));
                 if a.trim() == "status" { let (u, t) = paging::ram_frames(); serial::write_line(&format!("kselftest: fault: frames {} KiB used of {} KiB", u / 1024, t / 1024)); }
             }
+            else if let Some(a) = what.strip_prefix("freeze ").or(what.strip_prefix("thaw ")) {
+                let stop = what.starts_with("freeze");
+                let ok = a.trim().parse().is_ok_and(|p| proc::freeze(p, stop));
+                serial::write_line(&format!("kselftest: {} pid {}: {}", if stop { "freeze" } else { "thaw" }, a.trim(), if ok { "done" } else { "no such process" }));
+            }
             else { harden_selftest::run(what); }
         }
         if proc::alive(self.shell) {

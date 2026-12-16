@@ -21,8 +21,9 @@ use alloc::vec::Vec;
 use aurafs::{BlockDevice, FsError, BLOCK};
 use core::sync::atomic::{fence, Ordering};
 
-/// Longest a request may take (TRIM of a large range and FLUSH of a big cache included), in 10 ms ticks.
-const TIMEOUT_TICKS: u64 = 3000;
+/// Longest a request may take, in 10 ms ticks: a read or write, and a FLUSH of a big cache or TRIM of a large range.
+const TIMEOUT_TICKS: u64 = 1000;
+const LONG_TIMEOUT_TICKS: u64 = 3000;
 /// How long a request waits for a restarted driver to set its controller up again.
 const RECOVER_TICKS: u64 = 1500;
 
@@ -182,9 +183,14 @@ impl UserBlock {
             spins += 1;
             if spins % 4096 == 0 {
                 if !crate::proc::alive(pid) { return Attempt::Lost(pid); }
-                if TICKS.load(Ordering::Relaxed) > t0 + TIMEOUT_TICKS || spins > 1 << 34 {
-                    crate::serial::write_line(&alloc::format!("[fail] storage: driver pid {} did not answer a request in {} s", pid, TIMEOUT_TICKS / 100));
-                    return Attempt::Done(Err(FsError::Io));
+                let limit = if op == OP_FLUSH || op == OP_TRIM { LONG_TIMEOUT_TICKS } else { TIMEOUT_TICKS };
+                if TICKS.load(Ordering::Relaxed) > t0 + limit || spins > 1 << 34 {
+                    // A hung driver: end it, so the request goes again to a fresh one (`request` restarts it). Left
+                    // alone it would hold the request slot, and every later request would fail as busy.
+                    crate::serial::write_line(&alloc::format!("[warn] storage: driver pid {} did not answer a request to {} in {} s; ending it",
+                        pid, self.name, limit / 100));
+                    let _ = crate::proc::end(pid, 0, true);
+                    return Attempt::Lost(pid);
                 }
             }
             for _ in 0..32 { core::hint::spin_loop(); }

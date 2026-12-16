@@ -3283,6 +3283,22 @@ def faults_smoke():
         after = frames()
         print(f"  frames used: {before} KiB before the faults, {after} KiB after")
         if after > before + 4096: failures.append(f"faults: {after - before} KiB of frames not returned after the injected failures")
+        # A hung driver: the root disk's AHCI driver is stopped. The next disk request times out, the kernel ends
+        # the driver, starts a new one and sends the request again: the write still lands.
+        m = re.search(r"drivers: started ahci for \S+ AHCI SATA controller as pid (\d+)", log())
+        if not m: failures.append("faults: no AHCI driver found")
+        else:
+            pid = m.group(1)
+            n = q.mark(); q.type(f"kselftest freeze {pid}"); require(rf"kselftest: freeze pid {pid}: done", n, 20)
+            q.run("put ~/hung.txt written past a hung driver", r"out: wrote", 15)
+            q.run("sync")
+            require(rf"\[warn\] storage: driver pid {pid} did not answer a request to [^\n]* in 10 s; ending it", n, 60)
+            m2 = require(r"drivers: ahci \(pid " + pid + r"\) ended; restarted as pid (\d+)", n, 60)
+            print("  hung driver ended and restarted as pid " + m2.group(1))
+            time.sleep(2)
+            q.run("read ~/hung.txt", r"out: written past a hung driver", 20)
+            q.run("check", r"out: [^\n]*clean: no errors", 60)
+            if re.search(r"storage: no working driver|still busy with a request that timed out", log()[n:]): failures.append("faults: the disk did not recover from a hung driver")
         text = log()
         for bad in ["KERNEL PANIC", "kernel fault", "[fail] exception in kernel", "double fault"]:
             if bad in text: failures.append(f"faults: kernel reported {bad!r}")

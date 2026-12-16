@@ -3572,6 +3572,17 @@ pub fn signal_jobs(pids: &[u32], uid: u32, sig: u64) -> usize {
     })
 }
 
+/// Test images: stops (`SIGSTOP`) or continues any process, drivers included, to simulate a hung one.
+#[cfg(feature = "test-serial")]
+pub fn freeze(pid: u32, stop: bool) -> bool {
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        let Some(i) = (0..MAX).find(|&i| s.tasks[i].as_ref().is_some_and(|t| t.pid == pid && !t.idle && t.state != State::Dead)) else { return false };
+        post_signal(&mut s, i, if stop { sysabi::SIGSTOP } else { sysabi::SIGCONT });
+        true
+    })
+}
+
 pub fn end_from_desktop(pid: u32, uid: u32, admin: bool, shell: u32) -> Result<(), String> {
     end_checked(pid, uid, admin, Some(shell)).map(|_| ())
 }

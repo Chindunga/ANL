@@ -226,3 +226,8 @@ Page-table frames the kernel needs for itself (`paging::frame`) are not injected
 by design. The `faults` QEMU suite (`ONLY=faults`) checks that each point fails cleanly. It also checks that
 the machine works normally afterwards and that frame use returns to its value before the faults.
 
+Driver-facing: `kselftest freeze <pid>` / `thaw <pid>` stop and continue any process. The faults suite
+freezes the root disk's AHCI driver. The block layer (`ublk.rs`) gives up on a request after 10 s (30 s for
+flush and trim), ends the driver and resends the request to its replacement. The watchdog reports the
+stall meanwhile, because the kernel task waits for its disk by spinning.
+
