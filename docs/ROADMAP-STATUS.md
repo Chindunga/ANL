@@ -617,6 +617,46 @@ The contract is [IPC.md](IPC.md). What changed:
 Not yet: per-service quotas beyond the account budget (services share the system budget); the mailbox (4
 messages of 120 bytes per process) has no budget, since it is fixed-size; no IPC latency measurements.
 
+## Phase 5, §10.3: Service supervision
+
+The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services"). What changed:
+
+- **Declarative units, dependencies and readiness** were already in place (`requires`, `wants`, `after`,
+  `ready = "notify"`, oneshots gating dependents). They are now written down with the rule for dependants:
+  backoff keeps them running, a failure blocks them, recovery brings them back.
+- **Health checks.** `[health]`: init pings a running unit and restarts it when it misses the answer.
+  notifyd, logd and configd have one.
+- **Restart loops.** More than `loop_max` restarts within `loop_window_s` (default 10 in 300 s) marks the unit
+  `failed (restart loop)`. This catches a service that keeps crashing just after `stable_ms`, which the
+  budget alone never stops. It is reported in `services`, `services status` and the log.
+- **Resource limits (ABI 1.19).** `SPAWN_STOPPED` starts a child stopped. `limit(pid, kind, value)` lowers a
+  child's or the caller's CPU time, memory (heap and mappings) or kept system-call groups. initd sets a unit's
+  `[limits]` before its first instruction. The three daemons run with 16 MiB and `console`, `memory`, `ipc`.
+  Units can now pass `args`.
+- **Per-user service management.** `agentd`, started by each person's shell, runs `~/Library/LaunchAgents` as
+  that person with the same core. It is reached privately through `agentd.<uid>` by the `agents` tool.
+- **Logs and crash history.** Each unit keeps its last 8 exits with reasons, plus start and restart counts.
+  State changes still go to `/var/log/services.log`.
+- **Restart-safe state.** `stash` and `restore` keep up to 16 entries per unit in init, outside the service.
+  configd uses them, so a restarted configd keeps its changes.
+- **Status and diagnostics.** `services status <unit>` is open to anyone. It reads a 16 KiB detail report that
+  initd publishes (`svc_report` kind 1) and shows state, counts, policy, dependencies, health, limits,
+  endpoints, saved state and the last exits. `agents status <unit>` shows the same for a person's own units.
+- **Tests.**
+  - 11 more initd host tests (70).
+  - In the QEMU services suite:
+    - test units `silent` (health), `looper` (loop), `limited` (limits), `cpuhog` (CPU limit) and `stasher`
+      (saved state);
+    - `services status` checks;
+    - configd's restore after a restart;
+    - a person's own unit run by agentd: restarted twice with its state, then shown and stopped with `agents`.
+
+Not yet:
+- no desktop panel for services (the terminal and the Task Manager's process list only);
+- saved state is lost when initd itself restarts;
+- agentd starts with the shell rather than with the session;
+- health checks prove the message loop runs, not that the work is correct.
+
 ## Coordinated workstream: graphics
 
 | Stage ([GRAPHICS.md](GRAPHICS.md)) | Status |

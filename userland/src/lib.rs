@@ -121,6 +121,11 @@ pub fn arg_block(block: &[u8]) -> (impl Iterator<Item = &str>, impl Iterator<Ite
     let env = if cut < block.len() { &block[cut + 1..] } else { &[][..] };
     (entries(&block[..cut]), entries(env))
 }
+/// Starts a signed system program stopped (ABI 1.19 `SPAWN_STOPPED`): set its [`limit`]s, then `SIGCONT` starts it.
+pub fn spawn_stopped(name: &str) -> Result<u32, Errno> { checked(syscall4(sysabi::SYS_SPAWN, name.as_ptr() as u64, name.len() as u64, sysabi::SPAWN_STOPPED, 0)).map(|p| p as u32) }
+/// Lowers a resource limit of this process (`pid` 0) or of an own child (ABI 1.19): `sysabi::LIMIT_CPU` seconds,
+/// `LIMIT_MEMORY` pages, `LIMIT_CALLS` groups. Returns the limit in force.
+pub fn limit(pid: u32, kind: u64, value: u64) -> Result<u64, Errno> { checked(syscall4(sysabi::SYS_LIMIT, pid as u64, kind, value, 0)) }
 pub fn spawn_with_handle(name: &str, h: u32) -> Result<u32, Errno> { checked(syscall4(sysabi::SYS_SPAWN, name.as_ptr() as u64, name.len() as u64, sysabi::SPAWN_HANDLE, h as u64)).map(|p| p as u32) }
 /// Makes a channel (ABI 1.6); returns its two endpoint handles.
 pub fn chan_create() -> Result<(u32, u32), Errno> {
@@ -224,7 +229,9 @@ pub fn new_session() -> Result<u64, Errno> { checked(syscall(sysabi::SYS_SETSID,
 /// From now on the kernel sends `exit <pid>` (from pid 0) when a child ends (ABI 1.5).
 pub fn notify_exits() -> Result<(), Errno> { checked(syscall4(sysabi::SYS_WAIT, 0, 0, sysabi::WNOTIFY, 0)).map(|_| ()) }
 /// Service manager only: publish the unit table that `services` shows (ABI 1.5).
-pub fn svc_report(table: &[u8]) -> Result<(), Errno> { checked(syscall(sysabi::SYS_SVC_REPORT, table.as_ptr() as u64, table.len() as u64)).map(|_| ()) }
+pub fn svc_report(table: &[u8]) -> Result<(), Errno> { checked(syscall4(sysabi::SYS_SVC_REPORT, table.as_ptr() as u64, table.len() as u64, sysabi::SVC_TABLE, 0)).map(|_| ()) }
+/// Publishes the per-unit details `services status <unit>` shows (ABI 1.19; initd only).
+pub fn svc_detail(text: &[u8]) -> Result<(), Errno> { checked(syscall4(sysabi::SYS_SVC_REPORT, text.as_ptr() as u64, text.len() as u64, sysabi::SVC_DETAIL, 0)).map(|_| ()) }
 fn wait_flags(pid: u32, flags: u64) -> Result<(u32, i64), Errno> {
     let mut code = 0i64;
     let r = checked(syscall4(sysabi::SYS_WAIT, pid as u64, &mut code as *mut i64 as u64, flags, 0))?;
@@ -1104,15 +1111,27 @@ pub mod svc {
         }
     }
 
-    /// Sends `parts` joined by spaces to `to` (cut at `MSG_MAX`).
-    pub fn send(to: u32, parts: &[&str]) -> bool {
-        let mut out = [0u8; sysabi::MSG_MAX];
+    fn join(parts: &[&str], out: &mut [u8; sysabi::MSG_MAX]) -> usize {
         let mut n = 0;
         for (i, p) in parts.iter().enumerate() {
             if i > 0 && n < out.len() { out[n] = b' '; n += 1; }
             for &c in p.as_bytes() { if n < out.len() { out[n] = c; n += 1; } }
         }
+        n
+    }
+
+    /// Sends `parts` joined by spaces to `to` (cut at `MSG_MAX`).
+    pub fn send(to: u32, parts: &[&str]) -> bool {
+        let mut out = [0u8; sysabi::MSG_MAX];
+        let n = join(parts, &mut out);
         msg_send(to, &out[..n]).is_ok()
+    }
+
+    /// Like [`send`], waiting up to a second while the receiver's mailbox is full.
+    pub fn send_wait(to: u32, parts: &[&str]) -> bool {
+        let mut out = [0u8; sysabi::MSG_MAX];
+        let n = join(parts, &mut out);
+        send_retry(to, &out[..n])
     }
 
     /// The processes init introduced for this service's endpoints (oldest dropped past 32).
@@ -1132,6 +1151,48 @@ pub mod svc {
         }
         pub fn contains(&self, pid: u32) -> bool { pid != 0 && self.pids.contains(&pid) }
         pub fn forget(&mut self, pid: u32) { for p in self.pids.iter_mut() { if *p == pid { *p = 0; } } }
+    }
+
+    /// Answers init's health check: true if `msg` (from init) was `ping`, which this answers with `pong`.
+    /// A service with a `[health]` section calls it for every message from init.
+    pub fn answer_ping(msg: &[u8]) -> bool {
+        if text(msg) != Some("ping") { return false; }
+        let _ = msg_send(parent() as u32, b"pong");
+        true
+    }
+
+    /// Saves an entry of this service's restart-safe state with init (`value` empty deletes it). Keys are up to
+    /// 32 characters without spaces, values up to 72. Init keeps the entries while it runs, across restarts of
+    /// the service; [`restore`] reads them back.
+    pub fn stash(key: &str, value: &str) -> bool { if value.is_empty() { send_wait(parent() as u32, &["stash", key]) } else { send_wait(parent() as u32, &["stash", key, value]) } }
+
+    /// Reads back this service's saved state, calling `f(key, value)` for each entry; returns how many there
+    /// were. Call it at start, before serving (other messages that arrive meanwhile are dropped).
+    pub fn restore(mut f: impl FnMut(&str, &str)) -> usize {
+        let init = parent() as u32;
+        let mut b: Buf = [0; 4 + sysabi::MSG_MAX];
+        for n in 0..64u32 {
+            let mut num = [0u8; 10];
+            let mut k = num.len();
+            let mut v = n;
+            loop { k -= 1; num[k] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+            let digits = core::str::from_utf8(&num[k..]).unwrap_or("0");
+            if !send_wait(init, &["restore", digits]) { return n as usize; }
+            let t0 = uptime_ms();
+            loop {
+                let left = 1000u64.saturating_sub(uptime_ms() - t0);
+                if left == 0 { return n as usize; }
+                let Ok((from, len)) = msg_recv_wait(&mut b, left) else { return n as usize };
+                if from != init { continue; }
+                let Some(t) = text(&b[4..4 + len]) else { continue };
+                if t.starts_with("stash-end") { return n as usize; }
+                let mut w = t.splitn(4, ' ');
+                if let (Some("stash"), Some(i), Some(key), Some(val)) = (w.next(), w.next(), w.next(), w.next()) {
+                    if i == digits { f(key, val); break; }
+                }
+            }
+        }
+        64
     }
 
     /// Printable text of a message, or None.

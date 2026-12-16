@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 18;
+pub const ABI_MINOR: u32 = 19;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +62,9 @@ pub const SPAWN_FILE_MAX: u64 = 4 << 20;
 /// `ARGS_MAX`). The block holds entries separated by NUL bytes: the arguments, then an empty entry, then the
 /// environment as `NAME=value` entries. The child reads it with `args`.
 pub const SPAWN_ARGS: u64 = 4;
+/// `spawn` flag (ABI 1.19): the child starts stopped, as if by `SIGSTOP`, so the parent can set its `limit`s before
+/// its first instruction; `SIGCONT` starts it.
+pub const SPAWN_STOPPED: u64 = 8;
 pub const ARGS_MAX: u64 = 4096;
 pub const SYS_WAIT: u64 = 0x7a;
 pub const SYS_THREAD: u64 = 0x7b;
@@ -83,6 +86,12 @@ pub const SYS_PAGEOUT: u64 = 0x97;
 pub const SYS_SVC_REPORT: u64 = 0x98;
 /// Largest unit table `svc_report` keeps, in bytes.
 pub const SVC_REPORT_MAX: usize = 2048;
+/// `svc_report` third argument (ABI 1.19): what is published. `SVC_TABLE` (0, the only kind before 1.19) is the
+/// unit table; `SVC_DETAIL` the per-unit details (state, starts, health, limits, crash history), at most
+/// `SVC_DETAIL_MAX` bytes, one block per unit starting with a line `unit <name>`.
+pub const SVC_TABLE: u64 = 0;
+pub const SVC_DETAIL: u64 = 1;
+pub const SVC_DETAIL_MAX: usize = 16384;
 /// Signals (ABI 1.5): `sigaction(sig, handler, trampoline)` returns the previous handler.
 pub const SYS_SIGACTION: u64 = 0x99;
 /// Ends a signal handler: restores the frame the kernel saved on the user stack.
@@ -428,6 +437,7 @@ pub const fn since(nr: u64) -> Option<u32> {
         SYS_POWER => 10,
         SYS_SIGMASK | SYS_ARGS | SYS_EXEC | SYS_CPU_SHARES | SYS_OVERCOMMIT => 13,
         SYS_TRACE => 14,
+        SYS_LIMIT => 19,
         _ => return None,
     })
 }
@@ -437,7 +447,7 @@ pub const fn since(nr: u64) -> Option<u32> {
 pub const fn needs(nr: u64, a3: u64, a4: u64) -> u32 {
     match nr {
         SYS_UP | SYS_END | SYS_PID | SYS_YIELD | SYS_SLEEP | SYS_CPU | SYS_CONSOLE_ABI | SYS_GETID | SYS_CLOCK | SYS_MEM_INFO | SYS_MEM_STAT
-        | SYS_GETRANDOM | SYS_SIGRETURN | SYS_WAIT | SYS_FUTEX | SYS_RLIMIT_CPU | SYS_RESTRICT | SYS_ABI_QUERY | SYS_UNVEIL | SYS_SETUID | SYS_ARGS => 0,
+        | SYS_GETRANDOM | SYS_SIGRETURN | SYS_WAIT | SYS_FUTEX | SYS_RLIMIT_CPU | SYS_RESTRICT | SYS_ABI_QUERY | SYS_UNVEIL | SYS_SETUID | SYS_ARGS | SYS_LIMIT => 0,
         SYS_SAY | SYS_READ => ALLOW_CONSOLE,
         SYS_MMAP if a4 & MAP_FILE != 0 => ALLOW_FILES,
         SYS_MEM_GROW | SYS_MEM_SHRINK | SYS_SET_TLS | SYS_MMAP | SYS_MUNMAP | SYS_MPROTECT | SYS_SHM_OPEN | SYS_SHM_UNLINK | SYS_PAGEOUT | SYS_OVERCOMMIT => ALLOW_MEMORY,
@@ -568,6 +578,17 @@ pub const TRACE_STOP: u64 = 2;
 pub const TRACE_READ: u64 = 3;
 pub const TRACE_RING: usize = 256;
 pub const TRACE_MAX: usize = 4;
+/// `limit(pid, kind, value)` (ABI 1.19): lowers a resource limit of the caller (`pid` 0) or of one of its own
+/// child processes (a supervisor sets them, typically on a child started with `SPAWN_STOPPED`). A limit can only
+/// be lowered: a higher value than the current one is `Perm`. `LIMIT_CPU`: CPU seconds from now (1 to 86400),
+/// after which the process ends with `EXIT_CPU_LIMIT`; `LIMIT_MEMORY`: pages of heap and mappings together (at
+/// least `LIMIT_MEMORY_MIN`), beyond which growing fails with `NoMem`; `LIMIT_CALLS`: the system-call groups
+/// (`ALLOW_*`) the process keeps, as `restrict` would set them. Returns the limit now in force.
+pub const SYS_LIMIT: u64 = 0xb4;
+pub const LIMIT_CPU: u64 = 1;
+pub const LIMIT_MEMORY: u64 = 2;
+pub const LIMIT_CALLS: u64 = 3;
+pub const LIMIT_MEMORY_MIN: u64 = 64;
 pub const TRACE_RECORD: usize = 48;
 /// `TraceRecord::ret` of a call that blocked or ended the thread: its result came later and is not recorded.
 pub const TRACE_BLOCKED: u64 = u64::MAX;
@@ -1020,6 +1041,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_MEM_SHRINK, name: "mem_shrink", args: "pages", class: Class::Memory, who: Who::Any, about: "release the newest anonymous pages (ABI 1.2)" },
     Sys { nr: SYS_SPAWN, name: "spawn", args: "name, len, flags, handle", class: Class::Process, who: Who::Any, about: "start a signed system program as a child of the caller (same user, at most 8 children); with SPAWN_PATH, a signed program or package file by absolute path, read with the caller's access (ABI 1.5); with SPAWN_HANDLE the handle in the fourth argument moves to the child as its handle 0 (ABI 1.6); with SPAWN_ARGS the fifth and sixth arguments are its argument and environment block (ABI 1.13); returns its pid" },
     Sys { nr: SYS_EXEC, name: "exec", args: "name, len, flags, _, args, args_len", class: Class::Process, who: Who::Any, about: "replace the calling program with a signed system program, or with SPAWN_PATH a signed program or package file read with the caller's rights; keeps pid, parent, group, session, handles, filter and path limits; SPAWN_ARGS as for spawn; only from a single-threaded process (ABI 1.13)" },
+    Sys { nr: SYS_LIMIT, name: "limit", args: "pid, kind, value", class: Class::Process, who: Who::Any, about: "lower a resource limit of the caller (pid 0) or of an own child: 1 CPU seconds from now, 2 memory pages (heap and mappings), 3 system-call groups kept; limits only go down; returns the limit in force (ABI 1.19)" },
     Sys { nr: SYS_TRACE, name: "trace", args: "op, pid, buf, cap", class: Class::Process, who: Who::Any, about: "trace the system calls of a process of the same user (admin: any user process): 1 start, 2 stop, 3 read the recorded calls as 48-byte records (tid, nr, three arguments, result, ms; result u64::MAX: it blocked); Srch once it ended and all were read (ABI 1.14)" },
     Sys { nr: SYS_OVERCOMMIT, name: "overcommit", args: "mode, ratio", class: Class::Memory, who: Who::Any, about: "read (mode 255) or, as the admin, set the commit policy: 0 heuristic (budget x ratio% + swap, default 300), 1 strict (budget + swap), 2 no system-wide limit; returns the previous mode | ratio << 8 (ABI 1.13)" },
     Sys { nr: SYS_CPU_SHARES, name: "cpu_shares", args: "uid, shares", class: Class::Process, who: Who::Any, about: "read (shares 0) or, as the admin, set an account's CPU weight (16..=16384, default 1024), which its busy programs share; returns the previous weight (ABI 1.13)" },
@@ -1054,7 +1076,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_SHM_UNLINK, name: "shm_unlink", args: "name, len", class: Class::Memory, who: Who::Any, about: "remove a shared object's name; its pages are freed when the last mapping goes" },
     Sys { nr: SYS_MEM_STAT, name: "mem_stat", args: "which", class: Class::Memory, who: Who::Any, about: "0 user pages in use, 1 system budget, 2 caller mapped pages, 3 caller regions, 4 out-of-memory kills, 5 demand faults, 6 shared pages, 7 free kernel heap in pages, 8 caller pages in swap, 9 swap bytes, 10 swap-ins, 11 caller huge pages, 12 pages reclaimed under pressure, 13 pages on disk, 14 disk reads, 15 disk writes, 16 TLB shootdowns, 23-28 block cache hits, misses, blocks read ahead, read-ahead used, blocks held, device read requests, 29-31 service requests served, deferred to the next pass, asynchronous answers delivered, 32-34 server wake-ups measured, average and worst wake-to-run latency in microseconds, 35 busy CPUs preempted for a woken server, 36 kernel doorbell rings" },
     Sys { nr: SYS_PAGEOUT, name: "pageout", args: "addr, len, flags", class: Class::Memory, who: Who::Any, about: "compress idle anonymous pages of the caller into the in-memory swap, returns pages moved" },
-    Sys { nr: SYS_SVC_REPORT, name: "svc_report", args: "ptr, len", class: Class::Service, who: Who::Any, about: "service manager only: publish the unit table that `services` shows (at most 2048 bytes, ABI 1.5)" },
+    Sys { nr: SYS_SVC_REPORT, name: "svc_report", args: "ptr, len, kind", class: Class::Service, who: Who::Any, about: "service manager only: publish the unit table that `services` shows (kind 0, at most 2048 bytes, ABI 1.5) or the per-unit details of `services status` (kind 1, at most 16384 bytes, ABI 1.19)" },
     Sys { nr: SYS_DEV, name: "dev", args: "buf, cap", class: Class::Driver, who: Who::Driver, about: "granted device ids, BARs and how its interrupt is wired" },
     Sys { nr: SYS_CFG, name: "cfg", args: "offset, value", class: Class::Driver, who: Who::Driver, about: "PCI config register" },
     Sys { nr: SYS_MAP, name: "map", args: "bar", class: Class::Driver, who: Who::Driver, about: "map a memory BAR" },
@@ -1093,7 +1115,7 @@ mod tests {
     #[test]
     fn every_call_has_a_filter_group() {
         let basic = [SYS_UP, SYS_END, SYS_PID, SYS_YIELD, SYS_SLEEP, SYS_CPU, SYS_CONSOLE_ABI, SYS_GETID, SYS_CLOCK, SYS_MEM_INFO, SYS_MEM_STAT,
-            SYS_GETRANDOM, SYS_SIGRETURN, SYS_WAIT, SYS_FUTEX, SYS_RLIMIT_CPU, SYS_RESTRICT, SYS_ABI_QUERY, SYS_UNVEIL, SYS_SETUID, SYS_ARGS];
+            SYS_GETRANDOM, SYS_SIGRETURN, SYS_WAIT, SYS_FUTEX, SYS_RLIMIT_CPU, SYS_RESTRICT, SYS_ABI_QUERY, SYS_UNVEIL, SYS_SETUID, SYS_ARGS, SYS_LIMIT];
         for c in TABLE.iter() {
             let g = needs(c.nr, 0, 0);
             assert_eq!(g == 0, basic.contains(&c.nr), "{}", c.name);

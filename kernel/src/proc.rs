@@ -57,7 +57,7 @@ pub const DEV_BASE: u64 = USER_BASE + 0x20_0000_0000;
 pub const DMA_BASE: u64 = USER_BASE + 0x30_0000_0000;
 pub const SCREEN_BASE: u64 = USER_BASE + 0x38_0000_0000;
 
-const MAX: usize = 64;
+const MAX: usize = 96;
 const NONE: u8 = 0xFF;
 const KSTACK: usize = 64 * 1024;
 const USTACK_PAGES: u64 = 16;
@@ -118,6 +118,8 @@ struct Task {
     /// Started from an app package (its declared permissions apply).
     app: bool,
     parent: u32, group: u32, share: usize, prio: u8, wait: u32, cpu_limit: u64, tls: u64, svc: u8, hbase: u64,
+    /// Pages of heap and mappings together the process may hold (`limit` `LIMIT_MEMORY`; 0: no limit of its own).
+    mem_limit: u64,
     /// Fifth and sixth setup arguments, tick of the first page fault that found no free frame, and whether the last fault hit a guard page.
     req2: (u64, u64), nowait: u64, guard: bool, pagein: u64, pwait: (u64, u64, u64),
     heap: u64, mbox: [[u8; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [u8; sysabi::MSG_DEPTH], mhead: u8, mcount: u8,
@@ -315,7 +317,7 @@ fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
         kstack: None, space: None, out: [0; OUT], head: 0, tail: 0, ticks: 0, started: TICKS.load(Ordering::Relaxed), code: 0,
         fault: (0, 0, 0), fault_ctx: (0, 0), fault_regs: [0; 15], image: (0, 0, 0), on: NONE, pin: NONE, last: NONE, idle: false, req: (0, 0, 0, 0), taken: false, died: 0, declared: 0,
         nice: 0, vrun: 0, boost: 0, app: false,
-        parent: 0, group: pid, share: 0, prio: 1, wait: 0, cpu_limit: 0, tls: 0, svc: 0, hbase: 0, req2: (0, 0), nowait: 0, guard: false, pagein: 0, pwait: (0, 0, 0),
+        parent: 0, group: pid, share: 0, prio: 1, wait: 0, cpu_limit: 0, tls: 0, svc: 0, hbase: 0, mem_limit: 0, req2: (0, 0), nowait: 0, guard: false, pagein: 0, pwait: (0, 0, 0),
         heap: 0, mbox: [[0; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [0; sysabi::MSG_DEPTH], mhead: 0, mcount: 0,
         notify_exit: false, exit_told: false, stop_note: 0, nudged: false, service: false, woke_tsc: 0, interactive: false,
         sig_pending: 0, sig_handlers: [0; 32], sig_tramp: 0, in_handler: false, pgid: pid, sid: pid,
@@ -1316,6 +1318,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             let t = s.tasks[cur].as_mut().unwrap();
             if t.pid == 0 || t.idle || t.share != 0 || crate::udrv::granted(t.pid) { f.rax = Errno::Perm.ret(); return rsp; }
             if f.rdi == 0 || f.rdi > 256 || t.heap + f.rdi > sysabi::HEAP_MAX_PAGES { f.rax = Errno::NoMem.ret(); return rsp; }
+            if t.mem_limit != 0 && t.heap + f.rdi + t.sp().map_or(0, |sp| sp.mapped_pages()) > t.mem_limit { f.rax = Errno::NoMem.ret(); return rsp; }
             t.req = (f.rdi, 0, 0, 0);
             t.svc = 0;
             t.taken = false;
@@ -1639,13 +1642,30 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
         sysabi::SYS_SVC_REPORT => {
             let t = s.tasks[cur].as_ref().unwrap();
             if !is_init(t.pid) || t.share != 0 { f.rax = Errno::Perm.ret(); return rsp; }
-            if f.rsi as usize > sysabi::SVC_REPORT_MAX { f.rax = Errno::TooBig.ret(); return rsp; }
+            let detail = match f.rdx { sysabi::SVC_TABLE => false, sysabi::SVC_DETAIL => true, _ => { f.rax = Errno::Inval.ret(); return rsp; } };
+            if f.rsi as usize > if detail { sysabi::SVC_DETAIL_MAX } else { sysabi::SVC_REPORT_MAX } { f.rax = Errno::TooBig.ret(); return rsp; }
             let Some(sp) = t.sp() else { f.rax = Errno::Fault.ret(); return rsp; };
             if f.rsi != 0 && !sp.user_buffer(f.rdi, f.rsi, false) { f.rax = Errno::Fault.ret(); return rsp; }
-            // The scheduler lock is held, so this spin lock is only ever taken in this order.
-            let mut r = SVC_REPORT.lock();
-            for i in 0..f.rsi as usize { r.0[i] = unsafe { *(sp.translate(f.rdi + i as u64).unwrap() as *const u8) }; }
-            r.1 = f.rsi as usize;
+            // Copied a page at a time. The scheduler lock is held, so these spin locks are only ever taken in this order.
+            let copy = |dst: &mut [u8]| {
+                let mut i = 0usize;
+                while i < dst.len() {
+                    let va = f.rdi + i as u64;
+                    let n = ((4096 - (va & 0xfff)) as usize).min(dst.len() - i);
+                    let pa = sp.translate(va).unwrap();
+                    dst[i..i + n].copy_from_slice(unsafe { core::slice::from_raw_parts(pa as *const u8, n) });
+                    i += n;
+                }
+            };
+            if detail {
+                let mut r = SVC_DETAIL.lock();
+                copy(&mut r.0[..f.rsi as usize]);
+                r.1 = f.rsi as usize;
+            } else {
+                let mut r = SVC_REPORT.lock();
+                copy(&mut r.0[..f.rsi as usize]);
+                r.1 = f.rsi as usize;
+            }
             f.rax = 0;
             rsp
         }
@@ -1664,7 +1684,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             let exec = f.rax == sysabi::SYS_EXEC;
             let path = f.rdx & sysabi::SPAWN_PATH != 0;
             let max = if path { sysabi::PATH_MAX } else { 16 };
-            if f.rdx & !(sysabi::SPAWN_PATH | sysabi::SPAWN_HANDLE | sysabi::SPAWN_ARGS) != 0 || (exec && f.rdx & sysabi::SPAWN_HANDLE != 0) { f.rax = Errno::Inval.ret(); return rsp; }
+            if f.rdx & !(sysabi::SPAWN_PATH | sysabi::SPAWN_HANDLE | sysabi::SPAWN_ARGS | sysabi::SPAWN_STOPPED) != 0 || (exec && f.rdx & (sysabi::SPAWN_HANDLE | sysabi::SPAWN_STOPPED) != 0) { f.rax = Errno::Inval.ret(); return rsp; }
             let with_args = f.rdx & sysabi::SPAWN_ARGS != 0;
             if with_args && f.r9 > sysabi::ARGS_MAX { f.rax = Errno::TooBig.ret(); return rsp; }
             if with_args && f.r9 > 0 && !s.tasks[cur].as_ref().unwrap().sp().is_some_and(|sp| sp.user_buffer(f.r8, f.r9, false)) { f.rax = Errno::Fault.ret(); return rsp; }
@@ -1901,6 +1921,51 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             f.rax = 0;
             rsp
         }
+        sysabi::SYS_LIMIT => {
+            let (me, group) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.group) };
+            if me == 0 || s.tasks[cur].as_ref().unwrap().idle || crate::udrv::granted(me) { f.rax = Errno::Perm.ret(); return rsp; }
+            // The caller's own process, or a child process (not a thread) it started.
+            let target = if f.rdi == 0 { group } else {
+                match s.tasks.iter().flatten().find(|t| t.pid == f.rdi as u32 && !t.idle && t.state != State::Dead) {
+                    Some(t) if t.parent == me && t.share == 0 => t.group,
+                    Some(_) => { f.rax = Errno::Perm.ret(); return rsp; }
+                    None => { f.rax = Errno::Srch.ret(); return rsp; }
+                }
+            };
+            let v = f.rdx;
+            let leader = s.tasks.iter().flatten().find(|t| t.group == target && t.share == 0);
+            let (ticks, mem, allow, mapped, heap) = leader.map_or((0, 0, 0, 0, 0), |t| (t.ticks, t.mem_limit, t.allow, t.sp().map_or(0, |sp| sp.mapped_pages()), t.heap));
+            f.rax = match f.rsi {
+                sysabi::LIMIT_CPU => {
+                    if v == 0 || v > 86_400 { Errno::Inval.ret() } else {
+                        let limit = ticks + v * 100;
+                        let cur_limit = leader.map_or(0, |t| t.cpu_limit);
+                        if cur_limit != 0 && limit > cur_limit { Errno::Perm.ret() } else {
+                            for t in s.tasks.iter_mut().flatten() { if t.group == target { t.cpu_limit = limit; } }
+                            v
+                        }
+                    }
+                }
+                sysabi::LIMIT_MEMORY => {
+                    if v < sysabi::LIMIT_MEMORY_MIN { Errno::Inval.ret() }
+                    else if mem != 0 && v > mem { Errno::Perm.ret() }
+                    else if mapped + heap > v { Errno::NoMem.ret() }
+                    else {
+                        for t in s.tasks.iter_mut().flatten() { if t.group == target { t.mem_limit = v; } }
+                        v
+                    }
+                }
+                sysabi::LIMIT_CALLS => {
+                    if v > u32::MAX as u64 { Errno::Inval.ret() } else {
+                        let keep = allow & v as u32;
+                        for t in s.tasks.iter_mut().flatten() { if t.group == target { t.allow = keep; } }
+                        keep as u64
+                    }
+                }
+                _ => Errno::Inval.ret(),
+            };
+            rsp
+        }
         sysabi::SYS_SET_TLS => {
             let t = s.tasks[cur].as_mut().unwrap();
             if t.pid == 0 || t.idle || crate::udrv::granted(t.pid) { f.rax = Errno::Perm.ret(); return rsp; }
@@ -1930,6 +1995,10 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                     if len == 0 || len > s.tasks[cur].as_ref().and_then(|t| t.sp()).map_or(sysabi::MMAP_MAX_PAGES, |sp| sp.map_limit) * 4096 || prot & !3 != 0 || prot & 1 == 0 || flags & !known != 0 || both
                         || (flags & sysabi::MAP_PRIVATE != 0 && flags & sysabi::MAP_SHM == 0) { f.rax = Errno::Inval.ret(); return rsp; }
                     if flags & sysabi::MAP_FILE != 0 && (extra == 0 || extra > 255 || !readable(&s, obj, extra)) { f.rax = Errno::Fault.ret(); return rsp; }
+                    // A memory limit (`limit` LIMIT_MEMORY) counts the heap and every mapping of the process.
+                    let t = s.tasks[cur].as_ref().unwrap();
+                    let (heap, mem_limit) = s.tasks.iter().flatten().find(|x| x.group == t.group && x.share == 0).map_or((0, 0), |x| (x.heap, x.mem_limit));
+                    if mem_limit != 0 && heap + t.sp().map_or(0, |sp| sp.mapped_pages()) + len.div_ceil(4096) > mem_limit { f.rax = Errno::NoMem.ret(); return rsp; }
                     (len, prot, flags, obj, (extra, hint))
                 }
                 sysabi::SYS_MUNMAP | sysabi::SYS_MPROTECT | sysabi::SYS_PAGEOUT => {
@@ -2081,7 +2150,20 @@ pub fn service_report() -> String {
     let (buf, n) = without_interrupts(|| { let r = SVC_REPORT.lock(); (r.0, r.1) });
     String::from_utf8_lossy(&buf[..n]).into_owned()
 }
-pub fn clear_service_report() { without_interrupts(|| SVC_REPORT.lock().1 = 0); }
+pub fn clear_service_report() { without_interrupts(|| { SVC_REPORT.lock().1 = 0; SVC_DETAIL.lock().1 = 0; }); }
+
+/// Per-unit details the service manager last published (`svc_report` kind `SVC_DETAIL`).
+static SVC_DETAIL: crate::klock::Mutex<([u8; sysabi::SVC_DETAIL_MAX], usize)> = crate::klock::Mutex::new(([0; sysabi::SVC_DETAIL_MAX], 0));
+/// The block of `services status <unit>`: the lines of that unit's details, or None if initd did not publish it.
+pub fn service_detail(unit: &str) -> Option<Vec<String>> {
+    let text = without_interrupts(|| { let r = SVC_DETAIL.lock(); String::from_utf8_lossy(&r.0[..r.1]).into_owned() });
+    let head = format!("unit {}", unit);
+    let mut lines = text.lines().skip_while(|l| *l != head);
+    let first = lines.next()?;
+    let mut v = alloc::vec![String::from(first)];
+    v.extend(lines.take_while(|l| !l.starts_with("unit ")).map(String::from));
+    Some(v)
+}
 
 /// Copies the oldest queued message into the task's buffer; returns its length or a negative errno.
 fn pop_message(t: &mut Task, ptr: u64, cap: u64) -> u64 {
@@ -2734,6 +2816,8 @@ fn serve_memory_of(only: Option<u32>, spawner: &mut dyn FnMut(&str, Option<&[u8]
                             if let Some(c) = find(&mut s, pid) {
                                 c.parent = j.pid; c.prio = j.prio; c.nice = j.nice; c.pgid = pg; c.sid = sd; c.allow = al & c.allow; c.strict = st || c.strict; if vl.is_some() { c.veil = vl; }
                                 c.args = core::mem::take(&mut j.data);
+                                // SPAWN_STOPPED: it waits for SIGCONT, so the parent can set its limits first.
+                                if j.req.2 & sysabi::SPAWN_STOPPED != 0 { c.stopped = true; }
                             }
                         });
                         // SPAWN_HANDLE: the child's handle 0, given before its first instruction.

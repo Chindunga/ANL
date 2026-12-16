@@ -1,0 +1,13 @@
+# Crashes on every start, but every run counts as stable (stable_ms = 0), so the restart budget alone would
+# never stop it: restart-loop detection marks it failed after 3 restarts in 60 s.
+[service]
+name = "looper"
+exec = "crash"
+
+[restart]
+max = 100
+backoff = "fixed"
+base_ms = 200
+stable_ms = 0
+loop_max = 3
+loop_window_s = 60

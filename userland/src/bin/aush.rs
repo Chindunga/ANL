@@ -444,6 +444,12 @@ extern "C" fn shell() -> ! {
     let mut sh = Shell { ballast: None, cwd: String::from("/"), user: String::new(), home: String::from("/"), admin: false, reply: vec![0u8; 64 * 1024], out: String::new() };
     sh.kernel(HELLO, &[]);
     sh.line(format!("{}Aura Shell is running in user mode: pid {}, ring 3, CPU {}, signed in as {}", DIM, pid(), cpu(), sh.user));
+    // The person's own service manager runs the units in ~/Library/LaunchAgents (one per user: a second ends).
+    if sh.home.len() > 1 {
+        let mut block: Vec<u8> = sh.home.as_bytes().to_vec();
+        block.extend_from_slice(&[0, 0]);
+        let _ = spawn_with_args("agentd", &block);
+    }
     sh.flush();
     let mut buf = [0u8; 1024];
     loop {

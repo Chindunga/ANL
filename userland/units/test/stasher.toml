@@ -1,0 +1,10 @@
+# Counts its runs in the state it saves with init; fails on its first two runs, stays up from the third.
+[service]
+name = "stasher"
+exec = "svctest"
+args = ["stash"]
+
+[restart]
+max = 5
+backoff = "fixed"
+base_ms = 200

@@ -11,3 +11,11 @@ max = 5
 
 [activation]
 endpoints = ["log"]
+
+[health]
+interval_s = 15
+timeout_ms = 5000
+
+[limits]
+memory_mb = 16
+calls = ["console", "memory", "ipc"]

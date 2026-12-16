@@ -14,6 +14,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use aurora_userland::*;
+use aurora_userland::sysabi::Errno;
 use initcore::aurora::{Init, Sys};
 use initcore::platform::Pid;
 
@@ -38,6 +39,11 @@ static TEST_UNITS: &[(&str, &str)] = &[
     ("waiter.toml", include_str!("../../units/test/waiter.toml")),
     ("tick.toml", include_str!("../../units/test/tick.toml")),
     ("daemonc.toml", include_str!("../../units/test/daemonc.toml")),
+    ("silent.toml", include_str!("../../units/test/silent.toml")),
+    ("looper.toml", include_str!("../../units/test/looper.toml")),
+    ("limited.toml", include_str!("../../units/test/limited.toml")),
+    ("cpuhog.toml", include_str!("../../units/test/cpuhog.toml")),
+    ("stasher.toml", include_str!("../../units/test/stasher.toml")),
 ];
 #[cfg(not(feature = "test-units"))]
 static TEST_UNITS: &[(&str, &str)] = &[];
@@ -131,6 +137,18 @@ impl Sys for Aurora {
     }
     fn log(&mut self, line: &str) { say_all(line.as_bytes()); say("\n"); }
     fn report(&mut self, table: &str) { let _ = svc_report(table.as_bytes()); }
+    fn detail(&mut self, text: &str) { let _ = svc_detail(text.as_bytes()); }
+    fn spawn_full(&mut self, program: &str, args: &[String], stopped: bool) -> Result<Pid, &'static str> {
+        // The argument block: each argument and a NUL, then an empty entry (no environment).
+        let mut block: Vec<u8> = Vec::new();
+        for a in args { block.extend_from_slice(a.as_bytes()); block.push(0); }
+        block.push(0);
+        let flags = sysabi::SPAWN_ARGS | if stopped { sysabi::SPAWN_STOPPED } else { 0 };
+        let r = syscall6(sysabi::SYS_SPAWN, program.as_ptr() as u64, program.len() as u64, flags, 0, block.as_ptr() as u64, block.len() as u64);
+        match Errno::from_ret(r) { Some(e) => Err(e.text()), None => Ok(r as Pid) }
+    }
+    fn limit(&mut self, pid: Pid, kind: u64, value: u64) -> Result<(), &'static str> { limit(pid as u32, kind, value).map(|_| ()).map_err(|e| e.text()) }
+    fn resume(&mut self, pid: Pid) { let _ = send_signal(pid as u32, sysabi::SIGCONT); }
 }
 
 fn main() -> i32 {

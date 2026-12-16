@@ -26,7 +26,7 @@ use crate::graph::{Graph, GraphError};
 use crate::platform::{DenyReason, Event, Pid, Platform};
 use crate::policy;
 use crate::registry::Registry;
-use crate::unit::{Kind, Ready, Unit};
+use crate::unit::{Kind, Ready, Unit, EXIT_HEALTH, EXIT_NEVER_READY, EXIT_READY_TIMEOUT, EXIT_SPAWN_FAILED};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopTarget {
@@ -111,12 +111,63 @@ fn broken(s: State) -> bool {
     matches!(s, State::Failed | State::Blocked | State::Stopped)
 }
 
+/// One end of a unit's process, kept for its crash history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExitRecord {
+    /// When it ended (monotonic ms).
+    pub at: u64,
+    /// How long it had run.
+    pub ran_ms: u64,
+    /// The exit code, or one of the `EXIT_*` codes the supervisor uses for ends it caused or inferred.
+    pub code: i32,
+}
+
+impl ExitRecord {
+    pub fn reason(&self) -> String {
+        match self.code {
+            0 => String::from("exited cleanly"),
+            EXIT_SPAWN_FAILED => String::from("could not be started"),
+            EXIT_NEVER_READY => String::from("ended before it reported ready"),
+            EXIT_READY_TIMEOUT => String::from("did not report ready in time"),
+            EXIT_HEALTH => String::from("missed a health check"),
+            c if c < 0 => alloc::format!("crashed or was killed (code {})", c),
+            c => alloc::format!("exited with code {}", c),
+        }
+    }
+}
+
+/// Exits kept per unit.
+pub const HISTORY_MAX: usize = 8;
+/// Saved state entries per unit ([`Supervisor::stash`]), and their sizes.
+pub const STASH_MAX: usize = 16;
+pub const STASH_KEY_MAX: usize = 32;
+pub const STASH_VALUE_MAX: usize = 72;
+
+/// A health check in progress: when the next `ping` is due, and the deadline of an unanswered one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Probe {
+    pub next: u64,
+    pub waiting: Option<u64>,
+    /// When the last `pong` arrived.
+    pub last_pong: Option<u64>,
+    /// Pings answered since the last start.
+    pub answered: u32,
+}
+
 pub struct Supervisor {
     units: Vec<Unit>,
     graph: Graph,
     registry: Registry,
     state: Vec<State>,
     failures: Vec<u32>,
+    probe: Vec<Option<Probe>>,
+    /// Times of the restarts within the unit's loop window.
+    restarts_at: Vec<Vec<u64>>,
+    looped: Vec<bool>,
+    history: Vec<Vec<ExitRecord>>,
+    /// (starts, restarts) since init started.
+    counts: Vec<(u32, u32)>,
+    stash: Vec<Vec<(String, String)>>,
     /// The last wall-clock reading (seconds) and the monotonic time it was taken at, for calendar timers.
     wall: Option<(u64, u64)>,
 }
@@ -126,7 +177,20 @@ impl Supervisor {
         let graph = Graph::build(&units)?;
         let registry = Registry::new(&units);
         let n = units.len();
-        Ok(Supervisor { units, graph, registry, state: vec![State::Inactive; n], failures: vec![0; n], wall: None })
+        Ok(Supervisor {
+            units,
+            graph,
+            registry,
+            state: vec![State::Inactive; n],
+            failures: vec![0; n],
+            probe: vec![None; n],
+            restarts_at: vec![Vec::new(); n],
+            looped: vec![false; n],
+            history: vec![Vec::new(); n],
+            counts: vec![(0, 0); n],
+            stash: vec![Vec::new(); n],
+            wall: None,
+        })
     }
 
     // ---- inspection -------------------------------------------------------
@@ -160,16 +224,70 @@ impl Supervisor {
         }
     }
     /// Earliest time (ms) at which `tick` has something to do: a restart
-    /// delay or a readiness deadline. `None` means sleep until a message.
+    /// delay, a readiness deadline or a health check. `None` means sleep until a message.
     pub fn next_wakeup(&self) -> Option<u64> {
         self.state
             .iter()
-            .filter_map(|s| match s {
+            .enumerate()
+            .filter_map(|(i, s)| match s {
                 State::Backoff { until } | State::Waiting { until } => Some(*until),
                 State::Starting { deadline, .. } => Some(*deadline),
+                State::Running { .. } => self.probe[i].map(|p| p.waiting.unwrap_or(p.next)),
                 _ => None,
             })
             .min()
+    }
+    /// The unit's last exits, oldest first.
+    pub fn history(&self, i: usize) -> &[ExitRecord] {
+        &self.history[i]
+    }
+    /// (starts, restarts) since init started.
+    pub fn counts(&self, i: usize) -> (u32, u32) {
+        self.counts[i]
+    }
+    /// Whether the unit failed because it restarted too often (restart-loop detection).
+    pub fn looped(&self, i: usize) -> bool {
+        self.looped[i]
+    }
+    /// Its health check, while it runs.
+    pub fn probe(&self, i: usize) -> Option<Probe> {
+        self.probe[i]
+    }
+    pub fn stash_len(&self, i: usize) -> usize {
+        self.stash[i].len()
+    }
+    /// Index of the unit whose live process is `pid`.
+    pub fn unit_of(&self, pid: Pid) -> Option<usize> {
+        self.live_index(pid)
+    }
+
+    /// Restart-safe state: a running service keeps small key/value entries with init (an empty value deletes
+    /// one). They outlive its process, so after a restart it reads them back with [`Supervisor::restore`].
+    pub fn stash(&mut self, pid: Pid, key: &str, value: &str) -> Result<(), &'static str> {
+        let i = self.live_index(pid).ok_or("not a supervised service")?;
+        if key.is_empty() || key.len() > STASH_KEY_MAX || key.contains(' ') {
+            return Err("bad key");
+        }
+        if value.len() > STASH_VALUE_MAX {
+            return Err("value too long");
+        }
+        let st = &mut self.stash[i];
+        let at = st.iter().position(|(k, _)| k == key);
+        match (at, value.is_empty()) {
+            (Some(j), true) => {
+                st.remove(j);
+            }
+            (Some(j), false) => st[j].1 = String::from(value),
+            (None, true) => {}
+            (None, false) if st.len() >= STASH_MAX => return Err("full"),
+            (None, false) => st.push((String::from(key), String::from(value))),
+        }
+        Ok(())
+    }
+    /// Entry `n` of the saved state of `pid`'s unit (in the order they were first saved).
+    pub fn restore(&self, pid: Pid, n: usize) -> Option<(&str, &str)> {
+        let i = self.live_index(pid)?;
+        self.stash[i].get(n).map(|(k, v)| (k.as_str(), v.as_str()))
     }
     pub fn health(&self) -> Health {
         let mut bad: Vec<String> = (0..self.len())
@@ -217,7 +335,7 @@ impl Supervisor {
                         _ => (now, false),
                     };
                     // Exiting before signalling readiness is a failure even with code 0.
-                    let code = if never_ready && code == 0 { -2 } else { code };
+                    let code = if never_ready && code == 0 { EXIT_NEVER_READY } else { code };
                     self.on_exit(i, code, since, now);
                 } else if let Some(i) = self
                     .state
@@ -240,6 +358,19 @@ impl Supervisor {
                 if let Some(i) = starting {
                     if let State::Starting { pid, since, .. } = self.state[i] {
                         self.state[i] = State::Running { pid, since };
+                        let now = p.now_ms();
+                        self.probe[i] = self.units[i].health.map(|h| Probe { next: now.saturating_add(h.interval_ms), ..Probe::default() });
+                    }
+                }
+            }
+            Event::Pong { pid } => {
+                if let Some(i) = self.live_index(pid) {
+                    if let (Some(pr), Some(h)) = (self.probe[i].as_mut(), self.units[i].health) {
+                        let now = p.now_ms();
+                        pr.waiting = None;
+                        pr.last_pong = Some(now);
+                        pr.answered += 1;
+                        pr.next = now.saturating_add(h.interval_ms);
                     }
                 }
             }
@@ -261,6 +392,8 @@ impl Supervisor {
                         State::Stopped | State::Failed | State::Done | State::Blocked
                     ) {
                         self.failures[i] = 0;
+                        self.restarts_at[i].clear();
+                        self.looped[i] = false;
                         self.state[i] = State::Inactive;
                     }
                 }
@@ -334,20 +467,36 @@ impl Supervisor {
                         // late Exited event for this pid is ignored (no live match).
                         p.kill(pid);
                         let now = p.now_ms();
-                        self.on_exit(i, -3, since, now);
+                        self.on_exit(i, EXIT_READY_TIMEOUT, since, now);
                     }
                 }
-                State::Running { pid, .. } => {
+                State::Running { pid, since } => {
                     if dep_broken {
                         p.kill(pid);
                         self.state[i] = State::Stopping { pid, then: StopTarget::Blocked };
+                    } else if let Some(h) = self.units[i].health {
+                        let now = p.now_ms();
+                        let pr = self.probe[i].get_or_insert(Probe { next: now.saturating_add(h.interval_ms), ..Probe::default() });
+                        match pr.waiting {
+                            // No answer in time: end it and count a failure, as for a missed readiness deadline.
+                            Some(d) if now >= d => {
+                                p.kill(pid);
+                                self.on_exit(i, EXIT_HEALTH, since, now);
+                            }
+                            Some(_) => {}
+                            None if now >= pr.next => {
+                                pr.waiting = Some(now.saturating_add(h.timeout_ms));
+                                p.ping(pid);
+                            }
+                            None => {}
+                        }
                     }
                 }
                 State::Backoff { until } => {
                     if dep_broken {
                         self.state[i] = State::Blocked;
                     } else if p.now_ms() >= until {
-                        self.launch(i, p);
+                        self.relaunch(i, p);
                     }
                 }
                 State::Waiting { until } => {
@@ -429,22 +578,49 @@ impl Supervisor {
         }
     }
 
+    /// A restart after a failure: refused once the unit restarted more than `loop_max` times within
+    /// `loop_window_ms` (a restart loop), which marks it failed whatever the restart budget says.
+    fn relaunch<P: Platform>(&mut self, i: usize, p: &mut P) {
+        let now = p.now_ms();
+        let r = &self.units[i].restart;
+        let (max, window) = (r.loop_max as usize, r.loop_window_ms);
+        let at = &mut self.restarts_at[i];
+        at.retain(|&t| now.saturating_sub(t) < window);
+        if at.len() >= max {
+            self.looped[i] = true;
+            self.state[i] = State::Failed;
+            return;
+        }
+        at.push(now);
+        self.counts[i].1 += 1;
+        self.launch(i, p);
+    }
+
     fn launch<P: Platform>(&mut self, i: usize, p: &mut P) {
         let now = p.now_ms();
+        self.probe[i] = None;
         match p.spawn(&self.units[i]) {
             Ok(pid) => {
+                self.counts[i].0 += 1;
                 self.state[i] = if self.units[i].ready == Ready::Notify {
                     let deadline = now.saturating_add(self.units[i].ready_timeout_ms);
                     State::Starting { pid, since: now, deadline }
                 } else {
+                    self.probe[i] = self.units[i].health.map(|h| Probe { next: now.saturating_add(h.interval_ms), ..Probe::default() });
                     State::Running { pid, since: now }
                 };
             }
-            Err(_) => self.on_exit(i, -1, now, now),
+            Err(_) => self.on_exit(i, EXIT_SPAWN_FAILED, now, now),
         }
     }
 
     fn on_exit(&mut self, i: usize, code: i32, since: u64, now: u64) {
+        self.probe[i] = None;
+        let h = &mut self.history[i];
+        if h.len() >= HISTORY_MAX {
+            h.remove(0);
+        }
+        h.push(ExitRecord { at: now, ran_ms: now.saturating_sub(since), code });
         let u = &self.units[i];
         // A timed job waits for its next run whatever this one returned (failures are in the log); a run that
         // took longer than the period starts the next at once, never two together.
@@ -492,6 +668,7 @@ mod tests {
         killed: Vec<u64>,
         granted: Vec<(Pid, String, Pid)>,
         refused: Vec<(Pid, String, DenyReason)>,
+        pinged: Vec<Pid>,
         /// Wall-clock seconds at `now` = 0, if the mock has a clock.
         wall: Option<u64>,
     }
@@ -504,6 +681,7 @@ mod tests {
                 killed: Vec::new(),
                 granted: Vec::new(),
                 refused: Vec::new(),
+                pinged: Vec::new(),
                 wall: None,
             }
         }
@@ -528,6 +706,9 @@ mod tests {
         }
         fn refuse(&mut self, client: Pid, endpoint: &str, reason: DenyReason) {
             self.refused.push((client, endpoint.to_string(), reason));
+        }
+        fn ping(&mut self, pid: Pid) {
+            self.pinged.push(pid);
         }
     }
 
@@ -936,5 +1117,121 @@ mod tests {
         s.tick(&mut m);
         let owner_pid = s.pid_of("netd").unwrap();
         assert_eq!(m.granted, [(pb2, "net.socket".to_string(), owner_pid)]);
+    }
+
+    #[test]
+    fn a_missed_health_check_restarts_the_service() {
+        let mut u = unit("svc", &[]);
+        u.health = Some(crate::unit::HealthCheck { interval_ms: 1000, timeout_ms: 200 });
+        u.restart.base_ms = 100;
+        let mut s = Supervisor::new(vec![u]).unwrap();
+        let mut m = Mock::new();
+        s.boot(&mut m);
+        let p1 = pid_of(&s, "svc");
+        m.now = 1000;
+        s.tick(&mut m);
+        assert_eq!(m.pinged, [p1]);
+        s.handle(Event::Pong { pid: p1 }, &mut m);
+        assert_eq!(s.probe(0).unwrap().answered, 1);
+        assert_eq!(s.next_wakeup(), Some(2000));
+        m.now = 2000;
+        s.tick(&mut m);
+        assert_eq!(m.pinged, [p1, p1]);
+        m.now = 2200; // no answer
+        s.tick(&mut m);
+        assert_eq!(m.killed, [p1]);
+        assert_eq!(s.state_of("svc"), Some(State::Backoff { until: 2300 }));
+        assert_eq!(s.history(0).last().unwrap().code, EXIT_HEALTH);
+        assert_eq!(s.history(0).last().unwrap().reason(), "missed a health check");
+        // The late exit of the killed process changes nothing.
+        s.handle(Event::Exited { pid: p1, code: -9 }, &mut m);
+        assert_eq!(s.history(0).len(), 1);
+        m.now = 2300;
+        s.tick(&mut m);
+        assert_ne!(pid_of(&s, "svc"), p1);
+        assert_eq!(s.counts(0), (2, 1));
+    }
+
+    #[test]
+    fn a_restart_loop_is_detected_even_when_each_run_looks_stable() {
+        let mut u = unit("loopy", &[]);
+        u.restart.backoff = Backoff::Fixed;
+        u.restart.base_ms = 100;
+        u.restart.stable_ms = 50; // every run counts as stable: the budget alone never stops it
+        u.restart.loop_max = 3;
+        u.restart.loop_window_ms = 10_000;
+        let mut s = Supervisor::new(vec![u]).unwrap();
+        let mut m = Mock::new();
+        s.boot(&mut m);
+        for k in 0..4 {
+            let p = pid_of(&s, "loopy");
+            m.now += 60;
+            s.handle(Event::Exited { pid: p, code: 1 }, &mut m);
+            m.now += 100;
+            s.tick(&mut m);
+            if k < 3 {
+                assert!(matches!(s.state_of("loopy"), Some(State::Running { .. })), "run {}", k);
+            }
+        }
+        assert_eq!(s.state_of("loopy"), Some(State::Failed));
+        assert!(s.looped(0));
+        assert_eq!(s.counts(0), (4, 3));
+        assert_eq!(s.history(0).len(), 4);
+        // An admin start clears the loop record.
+        s.handle(Event::Start { name: "loopy".into() }, &mut m);
+        assert!(!s.looped(0));
+        assert!(matches!(s.state_of("loopy"), Some(State::Running { .. })));
+    }
+
+    #[test]
+    fn history_keeps_the_last_exits() {
+        let mut u = unit("h", &[]);
+        u.restart.backoff = Backoff::Fixed;
+        u.restart.base_ms = 10;
+        u.restart.max = 100;
+        u.restart.loop_max = 100;
+        let mut s = Supervisor::new(vec![u]).unwrap();
+        let mut m = Mock::new();
+        s.boot(&mut m);
+        for k in 0..(HISTORY_MAX as i32 + 3) {
+            let p = pid_of(&s, "h");
+            m.now += 10;
+            s.handle(Event::Exited { pid: p, code: k + 1 }, &mut m);
+            m.now += 10;
+            s.tick(&mut m);
+        }
+        let h = s.history(0);
+        assert_eq!(h.len(), HISTORY_MAX);
+        assert_eq!(h[0].code, 4);
+        assert_eq!(h.last().unwrap().reason(), "exited with code 11");
+    }
+
+    #[test]
+    fn stashed_state_outlives_a_restart() {
+        let mut u = unit("cfg", &[]);
+        u.restart.base_ms = 10;
+        let mut s = Supervisor::new(vec![u, unit("other", &[])]).unwrap();
+        let mut m = Mock::new();
+        s.boot(&mut m);
+        let p1 = pid_of(&s, "cfg");
+        assert!(s.stash(p1, "hostname", "aurora").is_ok());
+        assert!(s.stash(p1, "tz", "UTC").is_ok());
+        assert!(s.stash(p1, "tz", "").is_ok());
+        assert_eq!(s.stash(p1, "bad key", "x"), Err("bad key"));
+        assert_eq!(s.stash(pid_of(&s, "other") + 100, "k", "v"), Err("not a supervised service"));
+        let long = "x".repeat(STASH_VALUE_MAX + 1);
+        assert_eq!(s.stash(p1, "k", &long), Err("value too long"));
+        for k in 0..STASH_MAX - 1 {
+            assert!(s.stash(p1, &alloc::format!("k{}", k), "v").is_ok());
+        }
+        assert_eq!(s.stash(p1, "one-more", "v"), Err("full"));
+        s.handle(Event::Exited { pid: p1, code: 1 }, &mut m);
+        m.now = 10;
+        s.tick(&mut m);
+        let p2 = pid_of(&s, "cfg");
+        assert_eq!(s.restore(p2, 0), Some(("hostname", "aurora")));
+        assert_eq!(s.restore(p2, STASH_MAX), None);
+        // Another service does not see it.
+        assert_eq!(s.restore(pid_of(&s, "other"), 0), None);
     }
 }

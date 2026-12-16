@@ -3,7 +3,8 @@
 //!
 //! Protocol: `get <key>` (answer `value <key> <value>` or `none <key>`), `set <key> <value>` (answer `ok set
 //! <key>`), `keys` (answer `keys <k1> <k2> ...`). Keys are 1 to 24 letters, digits, dots or dashes; values up to
-//! 64 printable characters; at most 32 keys. The store starts with the system's defaults and lives in memory.
+//! 64 printable characters; at most 32 keys. The store starts with the system's defaults and lives in memory;
+//! every change is also stashed with init (up to 16 keys), so a restarted configd gets the changes back.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -24,6 +25,16 @@ fn main() -> i32 {
     let logd = svc::connect("log", 5000).ok();
     let mut store: Vec<(String, String)> = Vec::new();
     for (k, v) in [("hostname", "aurora"), ("locale", "en"), ("timezone", "UTC+2")] { store.push((String::from(k), String::from(v))); }
+    // Changes made before a restart, saved with init.
+    let restored = svc::restore(|k, v| {
+        if !key_ok(k) { return; }
+        match store.iter().position(|(x, _)| x == k) {
+            Some(i) => store[i].1 = String::from(v),
+            None if store.len() < 32 => store.push((String::from(k), String::from(v))),
+            None => {}
+        }
+    });
+    if restored > 0 { Line::new().s("configd: restored ").u(restored as u64).s(" changed key(s) saved before a restart").say(); }
     let mut clients = Clients::new();
     if !svc::ready() { say("configd: could not reach init\n"); return 1; }
     Line::new().s("configd[").u(pid()).s("]: ready, ").u(store.len() as u64).s(" keys; notifyd ").s(if notifyd.is_some() { "connected" } else { "unavailable" })
@@ -32,6 +43,7 @@ fn main() -> i32 {
     loop {
         let Ok((from, n)) = msg_recv_wait(&mut b, sysabi::MSG_FOREVER) else { continue };
         let msg = &b[4..4 + n];
+        if from == init && svc::answer_ping(msg) { continue; }
         if from == init { if let Some(c) = clients.from_init(msg, &["config"]) { Line::new().s("configd: init admitted pid ").u(c as u64).say(); } continue; }
         // Answers from notifyd (ok post ...) need nothing.
         if Some(from) == notifyd || from == 0 || !clients.contains(from) { continue; }
@@ -48,6 +60,7 @@ fn main() -> i32 {
                     None if store.len() < 32 => store.push((String::from(k), String::from(v))),
                     None => { svc::send(from, &["error", "set", "too many keys"]); continue; }
                 }
+                if !svc::stash(k, v) { say("configd: could not save the change with init\n"); }
                 let note = alloc::format!("config.{}", k);
                 if let Some(nd) = notifyd { svc::send(nd, &["post", &note]); }
                 if let Some(ld) = logd { svc::send(ld, &["log", "configd:", k, "set by pid", &alloc::format!("{}", from)]); }

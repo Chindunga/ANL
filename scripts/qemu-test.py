@@ -1897,11 +1897,11 @@ def services_smoke():
     powered_off = False
     try:
         require(r"\[ ok \] initd: service manager started as pid 1 \(user system, uid 901\)")
-        for pat in [r"initd\[1\]: supervising as uid 901", r"initd: 11 units, start order: ", r"setup: running \(pid \d+\) -> done",
+        for pat in [r"initd\[1\]: supervising as uid 901", r"initd: 16 units, start order: ", r"setup: running \(pid \d+\) -> done",
                     r"echod: idle -> starting", r"echod\[\d+\]: ready", r"echod: starting \(pid \d+\) -> running",
                     r"echod: init admitted pid \d+", r'echoc\[\d+\]: reply "echo: hello"', r"echoc: running \(pid \d+\) -> done",
                     r"echoc\[\d+\]: refused: not-permitted", r"nosy: running \(pid \d+\) -> failed",
-                    r"flaky: running \(pid \d+\) -> backoff", r"flaky: \S+ [^\n]*-> failed", r"waiter: running \(pid \d+\) -> blocked",
+                    r"flaky: running \(pid \d+\) -> backoff", r"flaky: \S+ [^\n]*-> failed", r"waiter: [^\n]*-> blocked",
                     # The timed job: waits 2 s, runs, waits for the next run 4 s after the last start, runs again.
                     # The daemon tree: notifyd and logd first, configd after them, then the client that checks it.
                     r"notifyd\[\d+\]: ready", r"logd\[\d+\]: ready", r"configd\[\d+\]: ready, 3 keys; notifyd connected, logd connected",
@@ -1910,8 +1910,18 @@ def services_smoke():
                     r"logd: \[\d+ ms\] pid \d+: configd: hostname set by pid \d+", r"daemonc: logd has configd's change and this line ok",
                     r"daemonc: all checks passed", r"daemonc: running \(pid \d+\) -> done",
                     r"tick: inactive -> waiting \(next run at \d+ ms\)", r"tick: waiting \(next run at \d+ ms\) -> running \(pid \d+\)",
-                    r"tick: running \(pid \d+\) -> waiting \(next run at \d+ ms\)(.|\n)*tick: waiting \(next run at \d+ ms\) -> running"]:
+                    r"tick: running \(pid \d+\) -> waiting \(next run at \d+ ms\)(.|\n)*tick: waiting \(next run at \d+ ms\) -> running",
+                    # Supervision: limits set before the first instruction, a CPU limit, health checks, restart-loop
+                    # detection and state saved with init across restarts.
+                    r"svctest: a 16 MiB mapping past the 8 MiB limit is refused ok", r"svctest: a small mapping is allowed ok",
+                    r"svctest: starting a program \(calls not kept\) is refused ok", r"svctest: a limit cannot be raised, only kept or lowered ok",
+                    r"svctest: a limit can be lowered ok", r"svctest\[\d+\]: limits all held",
+                    r"svctest\[\d+\]: cpu: spinning", r"cpuhog: running \(pid \d+\) -> failed",
+                    r"svctest\[\d+\]: stash: run 1 \(0 entry restored", r"svctest\[\d+\]: stash: run 3 \(1 entry restored from init\)",
+                    r"looper: \S+ [^\n]*-> failed", r"silent: running \(pid \d+\) -> backoff", r"silent: \S+ [^\n]*-> failed"]:
             require(pat)
+        if re.search(r"svctest: [^\n]* BAD", log()):
+            raise RuntimeError("a unit's limits did not hold: " + re.search(r"svctest: [^\n]* BAD", log()).group(0))
         # The runs keep their period: next run = 4000 ms after the previous run started.
         runs = [int(x) for x in re.findall(r"initd: \[(\d+) ms\] tick: waiting \(next run at \d+ ms\) -> running", log())]
         if len(runs) >= 2 and not 3500 <= runs[1] - runs[0] <= 5500:
@@ -1929,6 +1939,30 @@ def services_smoke():
         n = q.mark(); q.run("end 1", r"pid 1 is initd, the service manager; it cannot be ended")
         n = q.mark(); q.run("services", r"initd\s+running\s+pid 1, 0 restart")
         require(r"echod\s+running\s+pid \d+, started by initd", n)
+        require(r"out:\s+looper\s+failed \(restart loop\), 3 restart", n)
+        # Anyone may look at a unit's details: state, starts, health, limits, saved state and its last exits.
+        n = q.mark(); q.run("services status looper", r"out:\s+unit looper")
+        require(r"out:\s+state\s+failed \(restart loop", n); require(r"out:\s+starts\s+4 \(3 restart\(s\) after failures\)", n)
+        require(r"crashed or was killed \(code -?\d+\)", n)
+        n = q.mark(); q.run("services status silent", r"out:\s+unit silent"); require(r"missed a health check", n)
+        require(r"out:\s+health\s+ping every 1 s, answer within 500 ms", n)
+        n = q.mark(); q.run("services status limited", r"out:\s+unit limited")
+        require(r"out:\s+limits\s+memory 8 MiB, calls console memory ipc", n); require(r"out:\s+state\s+running", n)
+        n = q.mark(); q.run("services status cpuhog", r"out:\s+unit cpuhog"); require(r"code -24", n)
+        n = q.mark(); q.run("services status stasher", r"out:\s+saved\s+1 state entry")
+        n = q.mark(); q.run("services status nobody", r"initd has no unit named nobody")
+        # Per-user services: the shell started agentd for this person; it runs ~/Library/LaunchAgents as them.
+        q.run("nest ~/Library"); q.run("nest ~/Library/LaunchAgents")
+        q.run("put ~/Library/LaunchAgents/mine.toml [service]", r"wrote")
+        for l in ["name = 'mine'", "exec = 'svctest'", "args = ['stash']", "[restart]", "backoff = 'fixed'", "base_ms = 200"]:
+            q.run(f"add ~/Library/LaunchAgents/mine.toml {l}", r"wrote")
+        n = q.mark(); q.run("run agents reload", r"agentd: stopping every unit, then reading")
+        require(r"svctest\[\d+\]: stash: run 3 \(1 entry restored from init\)", n, 30)
+        require(r"proc: spawned svctest pid \d+ uid 1\d\d\d", n)
+        n = q.mark(); q.run("run agents", r"agentd \d+ for uid 1\d\d\d: 1 unit"); require(r"mine\s+running \(pid \d+\), 2 restart", n)
+        n = q.mark(); q.run("run agents status mine", r"unit mine"); require(r"saved\s+1 state entry", n); require(r"exited with code 3", n)
+        n = q.mark(); q.run("run agents stop mine", r"asked agentd to stop mine")
+        n = q.mark(); q.run("run agents", r"mine\s+stopped")
         if re.search(r"out: [^\n]*(echod\[|initd:)", log()):
             raise RuntimeError("service output reached the user's terminal")
         if re.search(r"no exit notices", log()):
@@ -1944,7 +1978,11 @@ def services_smoke():
         require(r"tick: waiting \(next run at \d+ ms\) -> running \(pid \d+\)", n, 10)
         n = q.mark(); q.run("services", r"Units \(as initd reports them\)")
         require(r"out:\s+tick\s+(waiting \(next run at \d+ ms\)|running \(pid \d+\))", n)
-        require(r"out:\s+echod\s+idle", n); require(r"out:\s+health degraded: flaky, nosy, waiter", n)
+        require(r"out:\s+echod\s+idle", n); require(r"out:\s+health degraded: cpuhog, flaky, looper, nosy, silent, waiter", n)
+        # configd saved daemonc's change with init: a restarted configd gets it back.
+        n = q.mark(); q.run("services restart configd", r"asked initd to restart configd")
+        require(r"configd: restored 1 changed key\(s\) saved before a restart", n, 30)
+        require(r"configd\[\d+\]: ready", n)
         # Units on disk: initd reads /Library/LaunchDaemons at each start; a bad file is left out, the rest run.
         if re.search(r"initd: /Library/LaunchDaemons: not read", log()):
             raise RuntimeError("initd could not read the unit folder at boot")

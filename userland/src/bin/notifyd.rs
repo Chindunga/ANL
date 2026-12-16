@@ -31,6 +31,7 @@ fn main() -> i32 {
     loop {
         let Ok((from, n)) = msg_recv_wait(&mut b, sysabi::MSG_FOREVER) else { continue };
         let msg = &b[4..4 + n];
+        if from == init && svc::answer_ping(msg) { continue; }
         if from == init { if let Some(c) = clients.from_init(msg, &["notify"]) { Line::new().s("notifyd: init admitted pid ").u(c as u64).say(); } continue; }
         if from == 0 || !clients.contains(from) { continue; }
         let Some(t) = svc::text(msg) else { continue };

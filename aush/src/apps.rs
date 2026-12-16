@@ -366,7 +366,15 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             [] => return self.services_report(r),
             ["reload"] => ("reload", ""),
             [v @ ("start" | "stop" | "restart"), u] => (*v, *u),
-            _ => { r.lines.push(err(name, "use: services [start|stop|restart <unit> | reload]")); return; }
+            // Anyone may look: state, starts, health, limits and the unit's last exits.
+            ["status", u] => {
+                match self.host.service_control("status", u) {
+                    Ok(m) => r.lines.extend(m.lines().map(String::from)),
+                    Err(e) => r.lines.push(err(name, e)),
+                }
+                return;
+            }
+            _ => { r.lines.push(err(name, "use: services [status <unit> | start|stop|restart <unit> | reload]")); return; }
         };
         if !self.me.admin { r.lines.push(err(name, "only the admin can control services")); return; }
         match self.host.service_control(verb, unit) {

@@ -36,8 +36,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::platform::{DenyReason, Event, Pid, Platform, SpawnError};
-use crate::supervisor::{Health, State, Supervisor};
-use crate::unit::{Scope, Unit};
+use crate::supervisor::{Health, State, Supervisor, STASH_MAX};
+use crate::unit::{Limits, Scope, Unit};
 
 /// Children init may have at once on Aurora (`sysabi::INIT_MAX_CHILDREN`; other processes get 8).
 pub const MAX_CHILDREN: usize = 24;
@@ -45,6 +45,8 @@ pub const MAX_CHILDREN: usize = 24;
 pub const MSG_MAX: usize = 120;
 /// Longest endpoint name, so every protocol message fits in [`MSG_MAX`].
 pub const ENDPOINT_MAX: usize = 64;
+/// Most bytes of a unit's `args` (the kernel takes up to 4096 for arguments and environment).
+pub const ARGS_MAX: usize = 1024;
 /// Longest program name accepted in `exec`.
 pub const PROGRAM_MAX: usize = 32;
 /// Longest sleep in `msg_recv`. Exits arrive as kernel messages, so this is
@@ -60,18 +62,30 @@ pub fn program(exec: &str) -> Option<&str> {
     if ok { Some(n) } else { None }
 }
 
-/// Reasons a set of units cannot run on Aurora as written. Empty means fine.
+/// Reasons a set of system units cannot run on Aurora as written. Empty means fine.
 pub fn check(units: &[Unit]) -> Vec<String> {
+    check_scope(units, Scope::System)
+}
+
+/// The same for the manager of `scope`: initd runs system units; agentd, the per-user manager, runs the units in
+/// a person's `~/Library/LaunchAgents` as that person.
+pub fn check_scope(units: &[Unit], scope: Scope) -> Vec<String> {
     let mut bad = Vec::new();
     for u in units {
         if program(&u.exec).is_none() {
             bad.push(format!("{}: exec \"{}\" is not a program in /bin", u.name, u.exec));
         }
-        if !u.args.is_empty() {
-            bad.push(format!("{}: args are not supported (spawn takes no arguments)", u.name));
+        if u.args.iter().any(|a| a.is_empty() || a.contains('\0')) || u.args.iter().map(|a| a.len() + 1).sum::<usize>() > ARGS_MAX {
+            bad.push(format!("{}: args must be non-empty, without NUL, {} bytes in all at most", u.name, ARGS_MAX));
         }
-        if u.scope == Scope::User {
-            bad.push(format!("{}: scope \"user\" needs the per-user manager, which is not built", u.name));
+        if u.scope != scope {
+            bad.push(match scope {
+                Scope::System => format!("{}: scope \"user\" units belong in ~/Library/LaunchAgents, run by agentd", u.name),
+                Scope::User => format!("{}: scope \"system\" units belong in /Library/LaunchDaemons, run by initd", u.name),
+            });
+        }
+        if u.limits.calls.as_ref().is_some_and(|c| !c.iter().any(|g| g == "ipc")) {
+            bad.push(format!("{}: [limits] calls must keep \"ipc\": a service talks to init by message", u.name));
         }
         for c in u.caps.iter().filter(|c| !c.starts_with("ipc:")) {
             bad.push(format!("{}: capability \"{}\" cannot be granted (spawn grants none)", u.name, c));
@@ -97,6 +111,13 @@ pub enum Request<'a> {
     Stop(&'a str),
     Activate(&'a str),
     Restart(&'a str),
+    /// A service answers init's `ping` (its `[health]` check).
+    Pong,
+    /// `stash <key> [value]`: a service saves (or, without a value, deletes) an entry of its restart-safe state.
+    Stash(&'a str, &'a str),
+    /// `restore <n>`: a service asks for entry `n` of its saved state; init answers `stash <n> <key> <value>`, or
+    /// `stash-end <count>` past the last one.
+    Restore(usize),
     /// Kernel only: stop everything and exit.
     Shutdown,
     /// Kernel only: a child ended (the pid is informative; init reaps any).
@@ -106,7 +127,11 @@ pub enum Request<'a> {
 impl Request<'_> {
     /// Requests only a process outside init's supervision may make.
     pub fn is_admin(&self) -> bool {
-        !matches!(self, Request::Ready | Request::Connect(_) | Request::Version)
+        !matches!(self, Request::Ready | Request::Connect(_) | Request::Version | Request::Pong | Request::Stash(..) | Request::Restore(_))
+    }
+    /// Requests only a supervised service may make (they concern its own unit).
+    pub fn is_service(&self) -> bool {
+        matches!(self, Request::Ready | Request::Connect(_) | Request::Pong | Request::Stash(..) | Request::Restore(_))
     }
     /// Requests only the kernel (pid 0) may make.
     pub fn is_kernel(&self) -> bool {
@@ -132,6 +157,12 @@ pub fn decode(msg: &[u8]) -> Option<Request<'_>> {
         "restart" if named(arg) => Some(Request::Restart(arg)),
         "shutdown" if arg.is_empty() => Some(Request::Shutdown),
         "exit" if arg.parse::<u32>().is_ok() => Some(Request::ChildExit),
+        "pong" if arg.is_empty() => Some(Request::Pong),
+        "stash" if !arg.is_empty() => {
+            let (k, v) = arg.split_once(' ').unwrap_or((arg, ""));
+            Some(Request::Stash(k, v.trim()))
+        }
+        "restore" => arg.parse::<usize>().ok().map(Request::Restore),
         _ => None,
     }
 }
@@ -195,6 +226,47 @@ pub trait Sys {
     fn log(&mut self, line: &str);
     /// Publish the unit table (at most [`REPORT_MAX`] bytes) for `services`.
     fn report(&mut self, _table: &str) {}
+    /// Publish the per-unit details (at most [`DETAIL_MAX`] bytes) for `services status <unit>`.
+    fn detail(&mut self, _text: &str) {}
+    /// Start a `/bin` program with arguments and, if `stopped`, stopped, so its limits can be set before it runs.
+    fn spawn_full(&mut self, program: &str, args: &[String], stopped: bool) -> Result<Pid, &'static str> {
+        if args.is_empty() && !stopped { self.spawn(program) } else { Err("arguments and stopped starts are not supported") }
+    }
+    /// Lower a limit of a child (`LIMIT_*` kinds); `Err` carries the kernel's reason.
+    fn limit(&mut self, _pid: Pid, _kind: u64, _value: u64) -> Result<(), &'static str> { Ok(()) }
+    /// Let a child started stopped run.
+    fn resume(&mut self, _pid: Pid) {}
+}
+
+/// Largest detail text the kernel keeps (`sysabi::SVC_DETAIL_MAX`).
+pub const DETAIL_MAX: usize = 16384;
+
+/// The kernel's `limit` kinds and call groups (`sysabi::LIMIT_*`, `sysabi::ALLOW_*`), mirrored here because this
+/// crate does not depend on the ABI crate; the userland test checks they agree.
+pub const LIMIT_CPU: u64 = 1;
+pub const LIMIT_MEMORY: u64 = 2;
+pub const LIMIT_CALLS: u64 = 3;
+pub fn call_group_bits(groups: &[String]) -> u32 {
+    groups.iter().map(|g| match g.as_str() {
+        "console" => 1 << 0,
+        "memory" => 1 << 1,
+        "files" => 1 << 2,
+        "proc" => 1 << 3,
+        "signal" => 1 << 4,
+        "ipc" => 1 << 5,
+        "socket" => 1 << 6,
+        "net" => 1 << 9,
+        _ => 0,
+    }).fold(0, |a, b| a | b)
+}
+
+/// The `limit` calls a unit's `[limits]` section turns into: (kind, value).
+pub fn limit_calls(l: &Limits) -> Vec<(u64, u64)> {
+    let mut v = Vec::new();
+    if let Some(c) = l.cpu_s { v.push((LIMIT_CPU, c)); }
+    if let Some(m) = l.memory_mb { v.push((LIMIT_MEMORY, m * 256)); }
+    if let Some(c) = &l.calls { v.push((LIMIT_CALLS, call_group_bits(c) as u64)); }
+    v
 }
 
 /// Largest unit table the kernel keeps (`sysabi::SVC_REPORT_MAX`).
@@ -217,7 +289,28 @@ impl<S: Sys> AuroraPlatform<S> {
 impl<S: Sys> Platform for AuroraPlatform<S> {
     fn spawn(&mut self, unit: &Unit) -> Result<Pid, SpawnError> {
         let name = program(&unit.exec).ok_or(SpawnError { reason: "exec is not a /bin program" })?;
-        self.sys.spawn(name).map_err(|reason| SpawnError { reason })
+        if unit.limits.is_empty() && unit.args.is_empty() {
+            return self.sys.spawn(name).map_err(|reason| SpawnError { reason });
+        }
+        let stopped = !unit.limits.is_empty();
+        let pid = self.sys.spawn_full(name, &unit.args, stopped).map_err(|reason| SpawnError { reason })?;
+        if !stopped {
+            return Ok(pid);
+        }
+        // Limits are in place before the first instruction: started stopped, limited, then let go.
+        for (kind, value) in limit_calls(&unit.limits) {
+            if let Err(reason) = self.sys.limit(pid, kind, value) {
+                self.sys.kill(pid);
+                let line = format!("initd: {}: could not set its limits ({}); not started", unit.name, reason);
+                self.sys.log(&line);
+                return Err(SpawnError { reason });
+            }
+        }
+        self.sys.resume(pid);
+        Ok(pid)
+    }
+    fn ping(&mut self, pid: Pid) {
+        self.say(pid, "ping");
     }
     fn kill(&mut self, pid: Pid) {
         self.sys.kill(pid)
@@ -241,12 +334,20 @@ impl<S: Sys> Platform for AuroraPlatform<S> {
 /// Adds a unit file read from disk to `units` if it parses, does not reuse a name, passes `check` and keeps the
 /// dependency graph sound. Ok is the new unit's name; Err says why the file was left out (the others still run).
 pub fn admit(units: &mut Vec<Unit>, src: &str) -> Result<String, String> {
-    let u = crate::unit::parse(src).map_err(|e| format!("{}", e))?;
+    admit_scoped(units, src, Scope::System)
+}
+
+/// [`admit`] for the manager of `scope`. Units read by agentd are user units whatever they say.
+pub fn admit_scoped(units: &mut Vec<Unit>, src: &str, scope: Scope) -> Result<String, String> {
+    let mut u = crate::unit::parse(src).map_err(|e| format!("{}", e))?;
+    if scope == Scope::User {
+        u.scope = Scope::User;
+    }
     if units.iter().any(|b| b.name == u.name) {
         return Err(format!("a unit named {} is already loaded", u.name));
     }
     units.push(u);
-    let bad = check(units);
+    let bad = check_scope(units, scope);
     let graph = crate::graph::Graph::build(units);
     if !bad.is_empty() || graph.is_err() {
         let u = units.pop().unwrap();
@@ -279,7 +380,12 @@ pub struct Init<S: Sys> {
 impl<S: Sys> Init<S> {
     /// Validates the units for Aurora and builds the dependency graph.
     pub fn new(units: Vec<Unit>, sys: S) -> Result<Self, Vec<String>> {
-        let bad = check(&units);
+        Self::new_scoped(units, sys, Scope::System)
+    }
+
+    /// The same for the manager of `scope` (see [`check_scope`]).
+    pub fn new_scoped(units: Vec<Unit>, sys: S, scope: Scope) -> Result<Self, Vec<String>> {
+        let bad = check_scope(&units, scope);
         if !bad.is_empty() {
             return Err(bad);
         }
@@ -322,6 +428,11 @@ impl<S: Sys> Init<S> {
             self.plat.sys.log(&line);
             return;
         }
+        if req.is_service() && !matches!(req, Request::Ready | Request::Connect(_)) && !self.supervises(from) {
+            let line = format!("initd: ignored {:?} from pid {} (not a service init runs)", req, from);
+            self.plat.sys.log(&line);
+            return;
+        }
         if req.is_kernel() && from != 0 {
             let line = format!("initd: refused {:?} from pid {} (only the kernel may ask)", req, from);
             self.plat.sys.log(&line);
@@ -350,6 +461,25 @@ impl<S: Sys> Init<S> {
                 return;
             }
             Request::Ready => Event::Ready { pid: from },
+            Request::Pong => Event::Pong { pid: from },
+            Request::Stash(k, v) => {
+                match self.sup.stash(from, k, v) {
+                    Ok(()) => self.publish(),
+                    Err(e) => self.plat.say(from, &format!("stash-refused {} {}", k, e.replace(' ', "-"))),
+                }
+                return;
+            }
+            Request::Restore(n) => {
+                let reply = match self.sup.restore(from, n) {
+                    Some((k, v)) => format!("stash {} {} {}", n, k, v),
+                    None => {
+                        let count = (0..STASH_MAX).take_while(|&j| self.sup.restore(from, j).is_some()).count();
+                        format!("stash-end {}", count)
+                    }
+                };
+                self.plat.say(from, &reply);
+                return;
+            }
             Request::Connect(e) => Event::Connect { client: from, endpoint: e.to_string() },
             Request::Start(n) => Event::Start { name: n.to_string() },
             Request::Stop(n) => Event::Stop { name: n.to_string() },
@@ -477,9 +607,68 @@ impl<S: Sys> Init<S> {
         }
         self.seen = now;
         if changed {
-            let table = self.table();
-            self.plat.sys.report(&table);
+            self.publish();
         }
+    }
+
+    /// Publishes the unit table and the per-unit details.
+    fn publish(&mut self) {
+        let table = self.table();
+        self.plat.sys.report(&table);
+        let detail = self.details();
+        self.plat.sys.detail(&detail);
+    }
+
+    /// Everything `services status <unit>` shows, one block per unit starting `unit <name>`, cut to
+    /// [`DETAIL_MAX`] at a block boundary.
+    pub fn details(&self) -> String {
+        let mut out = String::new();
+        for i in 0..self.sup.len() {
+            let b = self.detail_of(i);
+            if out.len() + b.len() > DETAIL_MAX {
+                break;
+            }
+            out.push_str(&b);
+        }
+        out
+    }
+
+    fn detail_of(&self, i: usize) -> String {
+        let u = &self.sup.units()[i];
+        let n = self.sup.name(i);
+        let st = self.sup.states()[i];
+        let mut b = format!("unit {}\n", n);
+        let looped = if self.sup.looped(i) { " (restart loop: more restarts than the unit allows in its window)" } else { "" };
+        b.push_str(&format!("  state     {}{}\n", st, looped));
+        b.push_str(&format!("  program   {}\n", program(&u.exec).unwrap_or("?")));
+        let (starts, restarts) = self.sup.counts(i);
+        b.push_str(&format!("  starts    {} ({} restart(s) after failures); restart {:?}, at most {} in a row, {} per {} s\n",
+            starts, restarts, u.restart.policy, u.restart.max, u.restart.loop_max, u.restart.loop_window_ms / 1000));
+        let names = |v: &[usize]| if v.is_empty() { String::from("-") } else { v.iter().map(|&d| self.sup.name(d)).collect::<Vec<_>>().join(" ") };
+        let g = self.sup.graph();
+        b.push_str(&format!("  requires  {}; wants {}; after {}\n", names(g.requires(i)), names(g.wants(i)), names(g.after(i))));
+        if let Some(h) = u.health {
+            b.push_str(&format!("  health    ping every {} s, answer within {} ms\n", h.interval_ms / 1000, h.timeout_ms));
+        }
+        if !u.limits.is_empty() {
+            let mut l = Vec::new();
+            if let Some(c) = u.limits.cpu_s { l.push(format!("cpu {} s", c)); }
+            if let Some(m) = u.limits.memory_mb { l.push(format!("memory {} MiB", m)); }
+            if let Some(c) = &u.limits.calls { l.push(format!("calls {}", c.join(" "))); }
+            b.push_str(&format!("  limits    {}\n", l.join(", ")));
+        }
+        if !u.endpoints.is_empty() {
+            b.push_str(&format!("  serves    {}\n", u.endpoints.join(" ")));
+        }
+        b.push_str(&format!("  saved     {} state entr{}\n", self.sup.stash_len(i), if self.sup.stash_len(i) == 1 { "y" } else { "ies" }));
+        let h = self.sup.history(i);
+        if h.is_empty() {
+            b.push_str("  exits     none\n");
+        }
+        for (k, e) in h.iter().rev().enumerate() {
+            b.push_str(&format!("  {} [{} ms] {} after {} ms\n", if k == 0 { "exits    " } else { "         " }, e.at, e.reason(), e.ran_ms));
+        }
+        b
     }
 
     /// The unit table for `services`: one line per unit, then health, cut to [`REPORT_MAX`].
@@ -488,7 +677,12 @@ impl<S: Sys> Init<S> {
         for i in 0..self.sup.len() {
             let n = self.sup.name(i);
             let st = self.sup.state_of(n).map(|s| s.to_string()).unwrap_or_default();
-            let line = format!("{:<12} {}\n", n, st);
+            let (starts, restarts) = self.sup.counts(i);
+            let mut extra = String::new();
+            if self.sup.looped(i) { extra.push_str(" (restart loop)"); }
+            if restarts > 0 { extra.push_str(&format!(", {} restart(s)", restarts)); }
+            if let Some(e) = self.sup.history(i).last().filter(|e| e.code != 0 && starts > 0) { extra.push_str(&format!(", last: {}", e.reason())); }
+            let line = format!("{:<12} {}{}\n", n, st, extra);
             if t.len() + line.len() > REPORT_MAX - 64 {
                 t.push_str("...\n");
                 break;
@@ -526,6 +720,11 @@ mod tests {
         log: Vec<String>,
         full: bool,
         reports: Vec<String>,
+        details: Vec<String>,
+        stopped_spawns: Vec<Pid>,
+        args: Vec<(Pid, Vec<String>)>,
+        limits: Vec<(Pid, u64, u64)>,
+        resumed: Vec<Pid>,
     }
     impl Sys for Fake {
         fn spawn(&mut self, program: &str) -> Result<Pid, &'static str> {
@@ -560,6 +759,23 @@ mod tests {
         fn report(&mut self, table: &str) {
             assert!(table.len() <= REPORT_MAX);
             self.reports.push(table.to_string());
+        }
+        fn detail(&mut self, text: &str) {
+            assert!(text.len() <= DETAIL_MAX);
+            self.details.push(text.to_string());
+        }
+        fn spawn_full(&mut self, program: &str, args: &[String], stopped: bool) -> Result<Pid, &'static str> {
+            let p = self.spawn(program)?;
+            if stopped { self.stopped_spawns.push(p); }
+            self.args.push((p, args.to_vec()));
+            Ok(p)
+        }
+        fn limit(&mut self, pid: Pid, kind: u64, value: u64) -> Result<(), &'static str> {
+            self.limits.push((pid, kind, value));
+            Ok(())
+        }
+        fn resume(&mut self, pid: Pid) {
+            self.resumed.push(pid);
         }
     }
 
@@ -596,7 +812,7 @@ mod tests {
     #[test]
     fn check_refuses_what_aurora_cannot_do() {
         let mut u = Unit::new("netd", "/sys/services/netd");
-        u.args = vec!["--quiet".into()];
+        u.args = vec!["".into()];
         u.caps = vec!["ipc:devmgr".into(), "mem:dma:nic0".into()];
         u.scope = Scope::User;
         u.endpoints = vec!["has space".into()];
@@ -812,5 +1028,104 @@ mod tests {
         assert_eq!(exit_code(-11), -11);
         assert_eq!(exit_code(i64::MIN), i32::MIN);
         assert_eq!(exit_code(1 << 40), i32::MAX);
+    }
+
+    #[test]
+    fn decodes_the_supervision_verbs() {
+        assert_eq!(decode(b"pong"), Some(Request::Pong));
+        assert_eq!(decode(b"stash hostname aurora box"), Some(Request::Stash("hostname", "aurora box")));
+        assert_eq!(decode(b"stash hostname"), Some(Request::Stash("hostname", "")));
+        assert_eq!(decode(b"restore 3"), Some(Request::Restore(3)));
+        assert_eq!(decode(b"restore x"), None);
+        assert!(!Request::Pong.is_admin() && Request::Pong.is_service());
+    }
+
+    const LIMITED: &str = "[service]\nname = \"lim\"\nexec = \"spin\"\n[limits]\ncpu_s = 30\nmemory_mb = 8\ncalls = [\"console\", \"memory\", \"ipc\"]\n[health]\ninterval_s = 2\ntimeout_ms = 500\n";
+
+    #[test]
+    fn limits_are_set_before_the_service_runs() {
+        let mut init = Init::new(units(&[LIMITED]), Fake::default()).unwrap();
+        init.boot();
+        let p = pid(&init, "lim");
+        assert_eq!(init.plat.sys.stopped_spawns, vec![p]);
+        assert_eq!(init.plat.sys.limits, vec![(p, LIMIT_CPU, 30), (p, LIMIT_MEMORY, 8 * 256), (p, LIMIT_CALLS, 0b100011)]);
+        assert_eq!(init.plat.sys.resumed, vec![p]);
+        let d = init.plat.sys.details.last().unwrap().clone();
+        assert!(d.contains("unit lim") && d.contains("limits    cpu 30 s, memory 8 MiB, calls console memory ipc") && d.contains("ping every 2 s"), "{}", d);
+    }
+
+    #[test]
+    fn a_service_without_ipc_is_refused_at_load() {
+        let src = "[service]\nname = \"mute\"\nexec = \"spin\"\n[limits]\ncalls = [\"console\"]\n";
+        let e = Init::new(units(&[src]), Fake::default()).err().unwrap();
+        assert!(e[0].contains("must keep \"ipc\""), "{:?}", e);
+    }
+
+    #[test]
+    fn health_checks_ping_and_a_silent_service_is_restarted() {
+        let mut init = Init::new(units(&[LIMITED]), Fake::default()).unwrap();
+        init.boot();
+        let p = pid(&init, "lim");
+        init.plat.sys.now = 2000;
+        init.step();
+        assert!(init.plat.sys.sent.contains(&(p, String::from("ping"))));
+        init.message(p, b"pong");
+        init.plat.sys.now = 4000;
+        init.step();
+        init.plat.sys.now = 4500;
+        init.step();
+        assert_eq!(init.plat.sys.killed, vec![p]);
+        assert!(init.plat.sys.log.iter().any(|l| l.contains("lim: running") && l.contains("backoff")), "{:?}", init.plat.sys.log);
+        let t = init.table();
+        assert!(t.contains("last: missed a health check"), "{}", t);
+    }
+
+    #[test]
+    fn saved_state_is_given_back_after_a_restart() {
+        let src = "[service]\nname = \"client\"\nexec = \"spin\"\n[restart]\nbase_ms = 100\n";
+        let mut init = Init::new(units(&[src]), Fake::default()).unwrap();
+        init.boot();
+        let p = pid(&init, "client");
+        init.message(p, b"stash hostname aurora");
+        init.message(p, b"stash bad key with a value that is fine");
+        init.message(999, b"stash x y"); // not a service: ignored
+        init.plat.sys.exits.push_back((p, -11));
+        init.plat.sys.now = 10_000;
+        init.step();
+        init.plat.sys.now = 10_100;
+        init.step();
+        let q = pid(&init, "client");
+        assert_ne!(p, q);
+        init.message(q, b"restore 0");
+        init.message(q, b"restore 1");
+        init.message(q, b"restore 2");
+        let to_q: Vec<&str> = init.plat.sys.sent.iter().filter(|(t, _)| *t == q).map(|(_, m)| m.as_str()).collect();
+        assert_eq!(to_q, ["stash 0 hostname aurora", "stash 1 bad key with a value that is fine", "stash-end 2"]);
+        assert!(init.plat.sys.log.iter().any(|l| l.contains("ignored Stash")));
+        let d = init.details();
+        assert!(d.contains("saved     2 state entries") && d.contains("crashed or was killed (code -11)"), "{}", d);
+    }
+
+    #[test]
+    fn args_are_passed_to_the_program() {
+        let src = "[service]\nname = \"a\"\nexec = \"svctest\"\nargs = [\"silent\", \"x y\"]\n";
+        let mut init = Init::new(units(&[src]), Fake::default()).unwrap();
+        init.boot();
+        let p = pid(&init, "a");
+        assert_eq!(init.plat.sys.args, vec![(p, vec![String::from("silent"), String::from("x y")])]);
+        assert!(init.plat.sys.stopped_spawns.is_empty());
+        let bad = "[service]\nname = \"b\"\nexec = \"svctest\"\nargs = [\"\"]\n";
+        assert!(Init::new(units(&[bad]), Fake::default()).is_err());
+    }
+
+    #[test]
+    fn agentd_runs_user_units_and_initd_system_units() {
+        let src = "[service]\nname = \"mine\"\nexec = \"svctest\"\n";
+        let mut us = Vec::new();
+        assert_eq!(admit_scoped(&mut us, src, Scope::User), Ok(String::from("mine")));
+        assert_eq!(us[0].scope, Scope::User);
+        assert!(Init::new_scoped(us.clone(), Fake::default(), Scope::User).is_ok());
+        let e = Init::new(us, Fake::default()).err().unwrap();
+        assert!(e[0].contains("LaunchAgents"), "{:?}", e);
     }
 }

@@ -23,6 +23,26 @@ host runner (`hostinit`) for developing and testing on Linux.
 - Readiness: `ready = "notify"` units stay `starting` until they send `Event::Ready`; dependents wait. Missing `ready_timeout_ms`, or exiting first (even with code 0), counts as a failure under the normal restart policy.
 - Endpoints: init owns every endpoint name (duplicates rejected at load). A client needs `ipc:<endpoint>` or `ipc:<owner-unit>` in its `caps`. Requests are authorized first, then queued (max 64 per endpoint) while the owner is idle/starting/restarting, granted when it runs, and refused only if the owner is failed/blocked/stopped. A dead client's queued requests are dropped.
 - Deterministic: sorted tie-breaking, validated graph, stable-uptime resets the failure counter.
+- Health checks (`[health] interval_s`, `timeout_ms`): a running unit is pinged (`Platform::ping`) and must answer (`Event::Pong`) in time; a missed answer kills it and counts a failure (`EXIT_HEALTH`).
+- Restart loops (`[restart] loop_max`, `loop_window_s`, default 10 per 300 s): more restarts than that in the window marks the unit `failed` (restart loop), even when every run lasted past `stable_ms` and the budget never ran out.
+- Crash history: the last 8 exits per unit (time, how long it ran, code and reason), and start/restart counters.
+- Restart-safe state: a running service stashes up to 16 small key/value entries with its manager (`Supervisor::stash`); they outlive its process and are read back after a restart (`Supervisor::restore`).
+- Limits (`[limits] cpu_s`, `memory_mb`, `calls`): applied by the platform before the first instruction.
+
+## Unit keys added for supervision
+
+    [restart]
+    loop_max = 10          # restarts allowed within the window (1..1000)
+    loop_window_s = 300    # the window (1..86400)
+
+    [health]
+    interval_s = 15        # ping every N s (1..3600); needs kind = "simple"
+    timeout_ms = 5000      # answer within (100..60000, default 2000)
+
+    [limits]
+    cpu_s = 30             # CPU seconds per start (1..86400)
+    memory_mb = 16         # heap and mappings together (1..4096)
+    calls = ["console", "memory", "ipc"]   # system-call groups kept; on Aurora "ipc" is required
 
 ## Try it
     cargo test
@@ -52,5 +72,4 @@ protocol, the demo units in `userland/units/`, and the QEMU test.
 
 ## Not built yet
 1. Implement `Kernel` for a channel-based kernel (and decide how init gets its initial handles and the boot-time unit files, e.g. from a ramdisk).
-2. Per-user manager (`scope = "user"`) instance.
-3. Shutdown/reboot ordering (reverse graph) and the logging service hookup.
+2. The per-user manager (`scope = "user"`) is built on Aurora as agentd (see docs/SERVICES.md); the host runner has none.

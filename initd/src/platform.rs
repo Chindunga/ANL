@@ -39,6 +39,8 @@ pub trait Platform {
     fn connect(&mut self, client: Pid, endpoint: &str, owner: Pid);
     /// Tell `client` its connection request will not be served.
     fn refuse(&mut self, client: Pid, endpoint: &str, reason: DenyReason);
+    /// Ask a service with a `[health]` check whether it is alive (it answers with [`Event::Pong`]).
+    fn ping(&mut self, _pid: Pid) {}
 }
 
 /// Inputs to the supervisor.
@@ -56,4 +58,6 @@ pub enum Event {
     Start { name: String },
     /// Admin request.
     Stop { name: String },
+    /// A service answers a health check.
+    Pong { pid: Pid },
 }

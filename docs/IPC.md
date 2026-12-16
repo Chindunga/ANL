@@ -172,6 +172,9 @@ These are mailbox messages: words separated by single spaces, at most `MSG_MAX` 
 to init:   ready                      a supervised service says it is up (ready = "notify" units)
            connect <endpoint>         ask for an endpoint (needs the unit's ipc:<endpoint> grant)
            version                    ask for this protocol's version
+           pong                       a service answers init's ping (its [health] check)
+           stash <key> [value]        a service saves (no value: deletes) an entry of its restart-safe state
+           restore <n>                a service asks for entry n of its saved state
            status | start <unit> | stop <unit> | activate <endpoint> | restart <unit>
                                       control (not from supervised services)
            shutdown | exit <pid>      the kernel only
@@ -179,7 +182,14 @@ from init: granted <endpoint> <pid>   the owner's pid, to the client
            refused <endpoint> <why>   why: no-such-endpoint, unknown-client, not-permitted, unavailable, busy
            client <endpoint> <pid>    to the owner: the client that was granted
            svc <version>              the answer to version
+           ping                       a health check: answer pong within the unit's timeout_ms
+           stash <n> <key> <value>    entry n of the saved state, the answer to restore
+           stash-end <count>          past the last entry
+           stash-refused <key> <why>  why: bad-key, value-too-long, full
 ```
+
+`pong`, `stash` and `restore` were added without a version change (rule 1). agentd, the per-user manager,
+speaks the same protocol to the services it starts.
 
 Init ignores a malformed message and logs it. A request from a process that may not make it is refused and
 logged; nothing is sent back.

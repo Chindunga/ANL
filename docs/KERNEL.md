@@ -159,7 +159,7 @@ weights; 43 and 18 with the single program's account at 128).
 
 `mem_stat` selectors 17 to 19 count scheduler passes, timer scans and reschedule interrupts. In QEMU, ten spawns of `hello` and a half-second sleep took 702 scheduler passes, 167 timer scans and 176 reschedule interrupts.
 
-Still a scan: picking the next task walks the task table (up to 64 entries) on every pass; there are no per-CPU run queues.
+Still a scan: picking the next task walks the task table (up to 96 entries) on every pass; there are no per-CPU run queues.
 
 ### Starting programs from files
 

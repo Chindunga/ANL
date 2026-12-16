@@ -385,15 +385,15 @@ Avoid expanding the driver catalogue faster than it can be validated.
 
 ## 10.3 Service supervision
 ### Work items
-- [ ] Add declarative service definitions.
-- [ ] Define dependency and readiness semantics.
-- [ ] Add health checks and bounded restart policies.
-- [ ] Detect restart loops.
-- [ ] Add service resource limits.
-- [ ] Add per-user service management.
-- [ ] Add service logs and crash history.
-- [ ] Define restart-safe state reconstruction.
-- [ ] Build service status and diagnostics UI.
+- [x] Add declarative service definitions.
+- [x] Define dependency and readiness semantics.
+- [x] Add health checks and bounded restart policies.
+- [x] Detect restart loops.
+- [x] Add service resource limits.
+- [x] Add per-user service management.
+- [x] Add service logs and crash history.
+- [x] Define restart-safe state reconstruction.
+- [x] Build service status and diagnostics UI.
 ### Acceptance criteria
 - Failed services can be restarted without corrupting dependants.
 - Restart loops are contained and reported.

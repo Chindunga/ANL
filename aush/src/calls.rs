@@ -189,7 +189,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: SEAL,    name: "seal",    args: "<path>",          about: "make private (owner only)",               alias: "" },
     CallDef { id: SEEK,    name: "seek",    args: "<query>",         about: "universal search: your files + public",   alias: "find" },
     CallDef { id: SERIAL,  name: "serial",  args: "[status | send <text> | read | test]", about: "second serial port (COM2): send, receive, loopback self-test (admin)", alias: "" },
-    CallDef { id: SERVICES, name: "services", args: "[start|stop|restart <unit> | reload]", about: "system services and their state; admin: control initd's units", alias: "" },
+    CallDef { id: SERVICES, name: "services", args: "[status <unit> | start|stop|restart <unit> | reload]", about: "system services and their state; `status` shows a unit's starts, health, limits and last exits; admin: control initd's units", alias: "" },
     CallDef { id: SESSIONS, name: "sessions", args: "[end <user>]",  about: "who is signed in, and whose session runs in the background; end one (admin)", alias: "loginctl" },
     CallDef { id: SHARE,   name: "share",   args: "<path>",          about: "make public (everyone may read)",         alias: "" },
     CallDef { id: SHRED,   name: "shred",   args: "<file>",          about: "delete a file and overwrite the blocks it held", alias: "" },

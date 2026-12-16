@@ -1,0 +1,14 @@
+# Never answers init's health check: ended and restarted twice, then failed.
+[service]
+name = "silent"
+exec = "svctest"
+args = ["silent"]
+
+[health]
+interval_s = 1
+timeout_ms = 500
+
+[restart]
+max = 2
+backoff = "fixed"
+base_ms = 300

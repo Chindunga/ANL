@@ -360,7 +360,7 @@ fn start_storage(drivers: &mut udrv::Drivers, pci: &mut [drivers::pci::Dev], log
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 92] = [
+static PROGRAMS: [(&str, &[u8]); 95] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -394,6 +394,9 @@ static PROGRAMS: [(&str, &[u8]); 92] = [
     ("sockkid", include_bytes!("../../target/signed/sockkid")),
     ("ipctest", include_bytes!("../../target/signed/ipctest")),
     ("ipckid", include_bytes!("../../target/signed/ipckid")),
+    ("svctest", include_bytes!("../../target/signed/svctest")),
+    ("agentd", include_bytes!("../../target/signed/agentd")),
+    ("agents", include_bytes!("../../target/signed/agents")),
     ("filtertest", include_bytes!("../../target/signed/filtertest")),
     ("filterkid", include_bytes!("../../target/signed/filterkid")),
     ("veiltest", include_bytes!("../../target/signed/veiltest")),
@@ -869,6 +872,10 @@ impl Host for Kernel {
         v
     }
     fn service_control(&mut self, verb: &str, unit: &str) -> Result<String, String> {
+        // Read-only: what initd last published about the unit.
+        if verb == "status" {
+            return proc::service_detail(unit).map(|v| v.join("\n")).ok_or_else(|| format!("initd has no unit named {}", unit));
+        }
         let pid = proc::init_pid();
         if pid == 0 || !proc::alive(pid) { return Err(String::from("initd is not running")); }
         if SHUTDOWN.load(Ordering::Relaxed) != 0 { return Err(String::from("the system is shutting down")); }
@@ -1421,9 +1428,11 @@ impl Console {
 /// Where initd reads unit files from disk, besides the units built into it.
 pub const UNIT_DIR: &str = "/Library/LaunchDaemons";
 /// Whether a call's path argument names the unit folder or a file directly in it (absolute, no `..`).
-fn unit_path(args: &[&str]) -> bool {
+fn unit_path(args: &[&str]) -> bool { unit_path_in(args, UNIT_DIR) }
+
+fn unit_path_in(args: &[&str], dir: &str) -> bool {
     let p = args.first().copied().unwrap_or("");
-    p == UNIT_DIR || p.strip_prefix(UNIT_DIR).and_then(|r| r.strip_prefix('/')).is_some_and(|n| !n.is_empty() && !n.contains('/') && n != "." && n != "..")
+    p == dir || p.strip_prefix(dir).and_then(|r| r.strip_prefix('/')).is_some_and(|n| !n.is_empty() && !n.contains('/') && n != "." && n != "..")
 }
 
 fn net_allowed(pid: u32) -> bool { proc::allow_of(pid) & sysabi::ALLOW_NET != 0 }
@@ -1552,8 +1561,18 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
             }
         }
     }
-    // initd reading its units is checked by `unit_read` above, not as an app.
-    if !is_shell && !unit_read && deny.is_none() {
+    // initd reading its units is checked by `unit_read` above, not as an app. agentd, the per-user service
+    // manager (a system program, never an app package), may read the person's own ~/Library/LaunchAgents.
+    let agent_read = !is_shell && !proc::is_app(req.pid) && proc::app_of(req.pid).is_some_and(|(n, _)| n == "agentd") && {
+        let dir = format!("{}/Library/LaunchAgents", con.s.me.home);
+        match id {
+            sysabi::CALL_LIST => unit_path_in(&args, &dir),
+            sysabi::CALL_OPEN => unit_path_in(&args, &dir) && args.get(1).copied() == Some("r"),
+            sysabi::CALL_FREAD | sysabi::CALL_CLOSE => true,
+            _ => false,
+        }
+    };
+    if !is_shell && !unit_read && !agent_read && deny.is_none() {
         let (app, declared) = proc::app_of(req.pid).unwrap_or_default();
         let (mut effective, blocked) = con.s.app_access(req.uid, &app, declared);
         for (p, m) in con.once.iter() { if *p == req.pid { effective = effective.or(apppkg::Perms(*m)); } }

@@ -51,6 +51,11 @@ pub struct Restart {
     pub base_ms: u64,
     /// Uptime after which the failure counter resets.
     pub stable_ms: u64,
+    /// Restart-loop detection: more than `loop_max` starts within `loop_window_ms` marks the unit failed
+    /// (`restart loop`), whatever the budget says. Catches a service that crashes just after `stable_ms`
+    /// over and over, which the budget alone never stops.
+    pub loop_max: u32,
+    pub loop_window_ms: u64,
 }
 
 impl Default for Restart {
@@ -61,6 +66,8 @@ impl Default for Restart {
             backoff: Backoff::Exponential,
             base_ms: 500,
             stable_ms: 10_000,
+            loop_max: 10,
+            loop_window_ms: 300_000,
         }
     }
 }
@@ -74,6 +81,39 @@ pub struct Timer {
     pub every_ms: u64,
     pub at: Option<u32>,
 }
+
+/// A liveness check (`[health]`): every `interval_ms` init sends the service `ping` and expects `pong` within
+/// `timeout_ms`; a missed answer ends the process and counts as a failure (code [`EXIT_HEALTH`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HealthCheck {
+    pub interval_ms: u64,
+    pub timeout_ms: u64,
+}
+
+/// Resource limits (`[limits]`), set by the platform before the process runs its first instruction.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Limits {
+    /// CPU seconds per start.
+    pub cpu_s: Option<u64>,
+    /// Memory (heap and mappings) in MiB.
+    pub memory_mb: Option<u64>,
+    /// System-call groups the service keeps (`console`, `memory`, `files`, `proc`, `signal`, `ipc`, `socket`,
+    /// `net`); `None` keeps them all.
+    pub calls: Option<Vec<String>>,
+}
+
+impl Limits {
+    pub fn is_empty(&self) -> bool { self.cpu_s.is_none() && self.memory_mb.is_none() && self.calls.is_none() }
+}
+
+/// The call groups `[limits] calls` may name.
+pub const CALL_GROUPS: [&str; 8] = ["console", "memory", "files", "proc", "signal", "ipc", "socket", "net"];
+
+/// Exit codes the supervisor records for ends it caused or inferred (real exit codes are kept as they are).
+pub const EXIT_SPAWN_FAILED: i32 = -1;
+pub const EXIT_NEVER_READY: i32 = -2;
+pub const EXIT_READY_TIMEOUT: i32 = -3;
+pub const EXIT_HEALTH: i32 = -4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unit {
@@ -98,6 +138,8 @@ pub struct Unit {
     pub caps: Vec<String>,
     pub restart: Restart,
     pub timer: Option<Timer>,
+    pub health: Option<HealthCheck>,
+    pub limits: Limits,
 }
 
 impl Unit {
@@ -118,6 +160,8 @@ impl Unit {
             caps: Vec::new(),
             restart: Restart::default(),
             timer: None,
+            health: None,
+            limits: Limits::default(),
         }
     }
 }
@@ -293,7 +337,7 @@ pub fn parse(src: &str) -> Result<Unit, ParseError> {
                 .ok_or(ParseError::Syntax { line: line_no, msg: "unterminated section header" })?
                 .trim();
             match name {
-                "service" | "deps" | "activation" | "caps" | "restart" | "timer" => section = name.to_string(),
+                "service" | "deps" | "activation" | "caps" | "restart" | "timer" | "health" | "limits" => section = name.to_string(),
                 _ => return Err(ParseError::UnknownSection { line: line_no, name: name.to_string() }),
             }
             continue;
@@ -370,6 +414,30 @@ pub fn parse(src: &str) -> Result<Unit, ParseError> {
             }
             ("restart", "base_ms") => unit.restart.base_ms = val.into_u64().ok_or_else(&bad)?,
             ("restart", "stable_ms") => unit.restart.stable_ms = val.into_u64().ok_or_else(&bad)?,
+            ("restart", "loop_max") => {
+                let n = val.into_u64().filter(|&n| (1..=1000).contains(&n)).ok_or_else(&bad)?;
+                unit.restart.loop_max = n as u32;
+            }
+            ("restart", "loop_window_s") => {
+                unit.restart.loop_window_ms = val.into_u64().filter(|&n| (1..=86_400).contains(&n)).ok_or_else(&bad)? * 1000
+            }
+            ("health", "interval_s") => {
+                let h = unit.health.get_or_insert(HealthCheck { interval_ms: 0, timeout_ms: 2000 });
+                h.interval_ms = val.into_u64().filter(|&n| (1..=3600).contains(&n)).ok_or_else(&bad)? * 1000;
+            }
+            ("health", "timeout_ms") => {
+                let h = unit.health.get_or_insert(HealthCheck { interval_ms: 0, timeout_ms: 2000 });
+                h.timeout_ms = val.into_u64().filter(|&n| (100..=60_000).contains(&n)).ok_or_else(&bad)?;
+            }
+            ("limits", "cpu_s") => unit.limits.cpu_s = Some(val.into_u64().filter(|&n| (1..=86_400).contains(&n)).ok_or_else(&bad)?),
+            ("limits", "memory_mb") => unit.limits.memory_mb = Some(val.into_u64().filter(|&n| (1..=4096).contains(&n)).ok_or_else(&bad)?),
+            ("limits", "calls") => {
+                let l = val.into_list().ok_or_else(&bad)?;
+                if l.iter().any(|g| !CALL_GROUPS.contains(&g.as_str())) {
+                    return Err(bad());
+                }
+                unit.limits.calls = Some(l);
+            }
             ("timer", "first_s") => {
                 let t = unit.timer.get_or_insert(Timer { first_ms: 0, every_ms: 0, at: None });
                 t.first_ms = val.into_u64().filter(|&n| n <= MAX_TIMER_S).ok_or_else(&bad)? * 1000;
@@ -409,6 +477,12 @@ pub fn parse(src: &str) -> Result<Unit, ParseError> {
     }
     if unit.timer.is_some() && (unit.kind != Kind::Oneshot || unit.on_demand) {
         return Err(ParseError::Invalid("a [timer] needs kind = \"oneshot\" and no on-demand activation"));
+    }
+    if unit.health.is_some_and(|h| h.interval_ms == 0) {
+        return Err(ParseError::Missing("health.interval_s"));
+    }
+    if unit.health.is_some() && unit.kind == Kind::Oneshot {
+        return Err(ParseError::Invalid("a [health] check needs a long-running (simple) unit"));
     }
     if unit.timer.is_some_and(|t| t.at.is_some() && (t.every_ms > 0 || t.first_ms > 0)) {
         return Err(ParseError::Invalid("a [timer] takes either at or first_s and every_s"));

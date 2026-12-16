@@ -33,7 +33,7 @@ mod tests {
     use super::*;
 
     fn r(max: u32, backoff: Backoff) -> Restart {
-        Restart { policy: RestartPolicy::OnFailure, max, backoff, base_ms: 100, stable_ms: 1000 }
+        Restart { policy: RestartPolicy::OnFailure, max, backoff, base_ms: 100, stable_ms: 1000, ..Restart::default() }
     }
 
     #[test]
