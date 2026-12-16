@@ -993,7 +993,10 @@ impl<S: Sectors> Volume for Ext<S> {
             n.set_links(left);
             if left == 0 {
                 self.release(&n)?;
-                put32(&mut n.raw, 0x14, self.clock.max(1) as u32);
+                // A deletion time below the inode count reads as an orphan-list link to e2fsck. Without a clock,
+                // use the last time the volume was written or mounted (mkfs sets both).
+                let floor = le32(&self.sb, 0x30).max(le32(&self.sb, 0x2C)).max(le32(&self.sb, 0) + 1);
+                put32(&mut n.raw, 0x14, (self.clock as u32).max(floor));
                 self.stamp(&mut n, true);
                 self.put_inode(&mut n)?;
                 self.free_inode(n.ino, is_dir)
@@ -1013,6 +1016,8 @@ impl<S: Sectors> Volume for Ext<S> {
         let n = self.inode(e.ino)?;
         let mut dst = self.walk(&tp)?;
         if !dst.is_dir() { return Err(FsError::NotDir); }
+        // Onto itself: nothing to do (as on the other formats).
+        if dst.ino == src.ino && fl == tl { return Ok(()); }
         if n.is_dir() {
             // Refuse moving a folder into itself.
             let mut cur = dst.ino;

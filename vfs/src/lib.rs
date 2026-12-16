@@ -754,3 +754,5 @@ impl<D: BlockDevice> Vfs<D> {
 mod tests;
 #[cfg(test)]
 mod tests_fs;
+#[cfg(test)]
+mod tests_model;

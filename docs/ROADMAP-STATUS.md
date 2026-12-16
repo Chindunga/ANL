@@ -140,7 +140,7 @@ Terminal's output.
 | Target (ROADMAP §7.5) | Fuzz target | Status |
 |---|---|---|
 | ACPI tables and AML | `acpi` (RSDP, XSDT/RSDT, FADT, DSDT sleep types, MADT, SSDT, TPM2, DMAR; AML device scan) | New: 814,439 runs in 5 min, no crash (2026-12-16). The kernel now parses through it (`kernel/src/drivers/acpi_tables.rs`) |
-| USB descriptors | none yet: the parser (`userland/src/usbcore.rs`) runs in ring-3 drivers and reads device memory directly | Not started |
+| USB descriptors | `usb` (device, configuration with interfaces and endpoints, hub and string descriptors; CDC MBIM; UVC camera formats) | New: 32,294,607 runs in 5 min, no crash (2026-12-16). The xHCI, EHCI and UHCI drivers now share one parser (`userland/src/usbdesc.rs`) |
 | File-system metadata and repair | `fs_image` | Existing |
 | Package manifests and archives | `packages` | Existing |
 | IPC messages and handle transfer | `deskipc` (the desktop's outcomes and session calls, decoded by the kernel; its commands) | New: 37,643,000 runs in 5 min, no crash. Channel handle transfer: `sysfuzz` (QEMU) |
@@ -148,6 +148,9 @@ Terminal's output.
 | Network packet parsers | `dns`, `wireguard` | Existing |
 | Image and media decoders | `media` | Existing |
 | Boot and configuration metadata | `elf`, `tpm2`; unit files in `packages` | Partly |
+
+The USB parsers already stayed inside their data. The xHCI driver and the EHCI/UHCI core each had their own copy,
+and those two copies have now become one. The endpoint list of one interface is now capped at 30 (the USB limit).
 
 Found while making the ACPI target: the kernel read firmware tables through raw pointers and checked only
 their first 36 bytes. Three reads could go outside a table:
@@ -161,6 +164,21 @@ zero. Regression tests for each case run in the release gate (`fuzz` crate tests
 
 Not yet: a schedule. Targets run by hand (`cargo fuzz run <target>`), not continuously, and there are no
 coverage trend records.
+
+## Phase 2 §7.2 — Driver and process capabilities (inspection)
+
+`tasks` (alias `ps`) now ends with a **Rights** table: one row for each process, read from what the kernel
+enforces right now.
+
+| Column | Source | Example |
+|---|---|---|
+| CALLS | The process's system-call filter (`restrict`); `(kill)` if a refused call ends it | `no signal,service,driver` |
+| PATHS | Its path limits (veil): how many paths, and whether they are locked | `5 path(s), locked` |
+| APP | The permission bits its app package declared | `0x0003` |
+| DEVICE | A driver's grant: PCI address and ids, the BARs it may map or reach by port, whether its DMA has its own IOMMU domain, the mailboxes it registered | `00:02.0 1af4:1050 [mem 0xfe000000+0x4000] DMA confined, mailbox screen` |
+
+The main suite checks the virtio-gpu driver's row. Not yet: revoking a grant during active I/O, written
+shared-buffer ownership rules, and tests with a deliberately malformed driver.
 
 ## Phase 2 §7.3 — Application sandboxing (escape tests)
 
@@ -184,6 +202,44 @@ expected `Acces` for a `..` path, but the kernel refuses such paths earlier, wit
 
 Not yet: a written capability model document, revocation tests while a call is in progress, and checks that
 permission prompts describe the capability accurately.
+
+## Phase 3 §8.1 — File-system correctness (model tests)
+
+`aurafs/tests/model.rs` runs random sequences of make-folder, write, append, truncate, remove and rename
+against AuraFS and against a plain in-memory tree. Folders nest three deep, and the four names are shared, so
+operations often collide. After every operation, AuraFS and the model must agree on whether it succeeded.
+Every 16 operations the whole tree is compared, listings and file contents. Every 64 operations the volume is
+unmounted, remounted and checked (`check` must report no errors).
+
+| Test | Disk | What it shows | Result (3,000 seeds × 400 operations) |
+|---|---|---|---|
+| `random_operations_match_the_model` | 16 MiB | Name, nesting and move rules; data survives remount | Pass |
+| `a_full_disk_refuses_cleanly` | 384 KiB | A write refused with `NoSpace` changes nothing; the volume still checks clean and remounts | Pass |
+
+The same model runs against the formats AuroraOS writes on removable media (`vfs/src/tests_model.rs`). Each
+seed starts from an image made by the format's own mkfs. Every 100 operations the volume remounts and runs its
+own `check`. At the end the image goes to the reference checker.
+
+| Format | Reference checker | Result (40 seeds × 300 operations) |
+|---|---|---|
+| FAT32 | `fsck.fat -n` | Pass |
+| exFAT | `fsck.exfat -n` | Pass |
+| ext4 | `e2fsck -fn` | Pass after two fixes |
+
+Found:
+- AuraFS: renaming a path that does not exist onto itself (`rename x x`) reported success. It now returns
+  `NotFound`.
+- ext4: a file deleted before the clock was set got deletion time 1. e2fsck reads a value that small as a link
+  in the orphan list and reported the list as corrupt. The time now falls back to the volume's last write or
+  mount time.
+- ext4 refused `rename x x`, which FAT, exFAT and AuraFS accept. It now accepts it too, so all formats share one
+  contract.
+
+The release gate runs each AuraFS test with 64 seeds and each format with 6 (`AURAFS_MODEL_CASES` and
+`VFS_MODEL_CASES` set more).
+
+Not yet: concurrent access, and crash points inside an operation. Power-cut recovery has its own tests
+(Sprint 2).
 
 ## Coordinated workstream: graphics
 

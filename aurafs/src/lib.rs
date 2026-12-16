@@ -1679,7 +1679,8 @@ impl<D: BlockDevice> AuraFs<D> {
                 to = normalize(&to, &name);
             } else { return Err(FsError::Exists); }
         }
-        if to == from { return Ok(()); }
+        // Onto itself: nothing moves, but the source must still be there.
+        if to == from { return self.resolve(c, &from).map(|_| ()); }
         if to.starts_with(&from) && to.as_bytes().get(from.len()) == Some(&b'/') { return Err(FsError::Busy); }
         let (fp, fname) = split(&from);
         let (tp, tname) = split(&to);
