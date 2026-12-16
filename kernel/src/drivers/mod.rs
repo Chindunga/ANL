@@ -2,6 +2,7 @@
 //! NVMe, USB (xHCI, EHCI and UHCI host controllers, hubs, HID + mass storage)
 //! Intel HD Audio (output stream + codec setup). The TCP/IP stack is smoltcp (`stack.rs`).
 pub mod acpi;
+pub mod acpi_tables;
 pub mod nic;
 pub mod mmio;
 pub mod pci;

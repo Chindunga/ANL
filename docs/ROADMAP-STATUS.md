@@ -135,6 +135,33 @@ Terminal's output.
 | Crash records with subsystem context | Done: panic report names CPU, uptime, image base, running task, locks held (hardening suite) |
 | Fault injection | Storage (Sprint 2). Kernel: `kselftest fault` makes frame allocation, channel creation, process creation or user page faults fail on purpose (test images); the `faults` suite runs programs through each and checks clean failure, the out-of-memory end of the one program starved, normal operation afterwards and no lost frames. Driver-facing: a hung storage driver (stopped with `kselftest freeze`) now times out after 10 s (30 s for flush and trim), is ended and restarted, and the request is sent again. Before, it timed out after 30 s and every later request failed as busy (faults suite) |
 
+## Phase 2 §7.5 — Fuzzing programme
+
+| Target (ROADMAP §7.5) | Fuzz target | Status |
+|---|---|---|
+| ACPI tables and AML | `acpi` (RSDP, XSDT/RSDT, FADT, DSDT sleep types, MADT, SSDT, TPM2, DMAR; AML device scan) | New: 814,439 runs in 5 min, no crash (2026-12-16). The kernel now parses through it (`kernel/src/drivers/acpi_tables.rs`) |
+| USB descriptors | none yet: the parser (`userland/src/usbcore.rs`) runs in ring-3 drivers and reads device memory directly | Not started |
+| File-system metadata and repair | `fs_image` | Existing |
+| Package manifests and archives | `packages` | Existing |
+| IPC messages and handle transfer | `deskipc` (the desktop's outcomes and session calls, decoded by the kernel; its commands) | New: 37,643,000 runs in 5 min, no crash. Channel handle transfer: `sysfuzz` (QEMU) |
+| Syscall arguments | `sysfuzz` (QEMU, random calls in 160 children), `abiconf` | Existing |
+| Network packet parsers | `dns`, `wireguard` | Existing |
+| Image and media decoders | `media` | Existing |
+| Boot and configuration metadata | `elf`, `tpm2`; unit files in `packages` | Partly |
+
+Found while making the ACPI target: the kernel read firmware tables through raw pointers and checked only
+their first 36 bytes. Three reads could go outside a table:
+- The FADT parser read fields up to offset 148 whatever the table's length.
+- The DSDT's length was used before it was checked. A DSDT shorter than 8 bytes made the `_S5_` scan length
+  underflow, and the scan then ran through memory.
+- MADT entries were read up to the table's claimed length (as much as 4 GiB) with no mapped-range check.
+On a machine with broken or hostile firmware each of these faults or hangs the boot. The parser now works on
+slices bounded by each table's length and by the memory the kernel can read. Fields a short table lacks read as
+zero. Regression tests for each case run in the release gate (`fuzz` crate tests).
+
+Not yet: a schedule. Targets run by hand (`cargo fuzz run <target>`), not continuously, and there are no
+coverage trend records.
+
 ## Coordinated workstream: graphics
 
 | Stage ([GRAPHICS.md](GRAPHICS.md)) | Status |

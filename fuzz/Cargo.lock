@@ -93,6 +93,7 @@ dependencies = [
  "aurafs",
  "aurora-crypto",
  "aurora-drvpack",
+ "aurora-gfx",
  "aurora-media",
  "aurora-tpm2",
  "aurora-vfs",

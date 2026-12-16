@@ -4,7 +4,7 @@
 # shell lines from the tests. Run from the repository root after `scripts/build-media.sh`.
 set -euo pipefail
 C=fuzz/corpus; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-mkdir -p $C/fs_image $C/packages $C/media $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard
+mkdir -p $C/fs_image $C/packages $C/media $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc
 sel() { { printf "\\x$(printf %02x "$1")"; cat "$2"; } > "$3"; }
 # File systems (first byte: 0 scan, 1 FAT12, 2 FAT16, 3 FAT32, 4 exFAT, 5 ext, 6 NTFS, 7 ISO, 8 AuraFS, 9 APFS).
 truncate -s 1M $T/f12; mkfs.fat -F 12 $T/f12 >/dev/null; MTOOLS_SKIP_CHECK=1 mmd -i $T/f12 ::/d; echo hi > $T/hi; MTOOLS_SKIP_CHECK=1 mcopy -i $T/f12 $T/hi ::/d/hi.txt
@@ -90,4 +90,7 @@ open(os.path.join(d, "cookie"), "wb").write(bytes([3, 0, 0, 0]) + bytes(60))
 open(os.path.join(d, "data"), "wb").write(b"\x01" + bytes([4, 0, 0, 0]) + bytes(43))
 open(os.path.join(d, "conf"), "wb").write(b"[Interface]\nPrivateKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\nAddress = 10.8.0.2/24\n[Peer]\nPublicKey = AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\nEndpoint = 10.0.2.2:51820\nAllowedIPs = 10.8.0.0/24\n")
 PY
+# ACPI tables (a complete small set) and the desktop's messages.
+cargo run -q --manifest-path fuzz/Cargo.toml --example acpi_seed -- $C/acpi/seed
+cargo run -q --manifest-path fuzz/Cargo.toml --example deskipc_seed -- $C/deskipc
 ls $C/* | wc -l

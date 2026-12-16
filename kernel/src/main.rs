@@ -2678,7 +2678,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     klog!("[ ok ] crypto: Argon2id PINs, XChaCha20-Poly1305 files, X25519 escrow, Ed25519 programs (key {})", aurora_crypto::sign::fingerprint(SIGNING_PUB));
 
     // 5. Devices, then the root volume.
-    let acpi = acpi.map(|mut a| { if RAM_ONLY { a.slp_typ_s3 = None; } a });
+    let acpi = acpi.map(|mut a| { if RAM_ONLY { a.t.slp_typ_s3 = None; } a });
     let (mut hw, mut probes) = hw::bring_up(acpi, RAM_ONLY, &mut |l| klog!("{}", l));
     let mut drivers = udrv::Drivers::new(media_topology);
     if !RAM_ONLY {
