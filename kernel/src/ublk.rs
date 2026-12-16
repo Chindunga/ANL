@@ -155,14 +155,28 @@ impl UserBlock {
             None => return Attempt::Lost(0),
         };
         crate::proc::nudge(pid);
+        // Test images: a device error or an unanswered request on purpose (`kselftest fault blkerr|blkhang`).
+        let inject_err = crate::faultinj::fail_for(crate::faultinj::Point::BlkErr, self.name.as_bytes());
+        let inject_hang = !inject_err && crate::faultinj::fail_for(crate::faultinj::Point::BlkHang, self.name.as_bytes());
         let t0 = TICKS.load(Ordering::Relaxed);
         let mut spins = 0u64;
+        if inject_hang {
+            // As a request that timed out: end the driver; `request` sends it again to the replacement.
+            crate::serial::write_line(&alloc::format!("[warn] storage: driver pid {} did not answer a request to {} (injected); ending it", pid, self.name));
+            let _ = crate::proc::end(pid, 0, true);
+            return Attempt::Lost(pid);
+        }
         loop {
             let r = crate::udrv::blk_with(self.bdf, |b, p| {
                 if p != pid { return Some(Attempt::Lost(pid)); }
                 if rd32(b, O_DONE) != seq { return None; }
                 fence(Ordering::SeqCst);
                 Some(Attempt::Done(match rd32(b, O_STATUS) {
+                    ST_OK if inject_err => {
+                        crate::serial::write_line(&alloc::format!("[warn] storage: injected device error on {} of block {} on {}",
+                            match op { OP_READ => "a read", OP_WRITE => "a write", OP_FLUSH => "a flush", OP_TRIM => "a trim", _ => "a request" }, lba, self.name));
+                        Err(FsError::Io)
+                    }
                     ST_OK => { if let Some(f) = take.as_mut() { f(b + DATA_AT as u64, rd32(b, O_RESULT)); } Ok(()) }
                     ST_UNSUPPORTED => Err(FsError::Unsupported),
                     st => {

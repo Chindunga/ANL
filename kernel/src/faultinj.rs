@@ -4,14 +4,17 @@
 //! A point fails every `every`-th call until it has failed `count` times. Points:
 //! `frame` (user memory, page tables of programs, shared memory: every fallible frame allocation),
 //! `chan` (channel and pipe creation), `spawn` (process creation), `pagein` (a user page fault finds no
-//! frame; optionally only for programs whose name starts with a given word).
+//! frame; optionally only for programs whose name starts with a given word), `blkerr` (a request to a disk
+//! served by a user-mode driver comes back as a device error), `blkhang` (such a request is treated as unanswered:
+//! the driver is ended and the request sent again to its replacement); the block points can name a disk
+//! (`nvme0n1`, `sata0`) the way `pagein` names a program.
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 #[derive(Clone, Copy)]
-pub enum Point { Frame = 0, Chan = 1, Spawn = 2, PageIn = 3 }
-const N: usize = 4;
+pub enum Point { Frame = 0, Chan = 1, Spawn = 2, PageIn = 3, BlkErr = 4, BlkHang = 5 }
+const N: usize = 6;
 #[cfg_attr(not(feature = "test-serial"), allow(dead_code))]
-pub const NAMES: [&str; N] = ["frame", "chan", "spawn", "pagein"];
+pub const NAMES: [&str; N] = ["frame", "chan", "spawn", "pagein", "blkerr", "blkhang"];
 
 static EVERY: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 static LEFT: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
@@ -24,7 +27,11 @@ fn prefix(b: &[u8]) -> u64 { let mut x = [0u8; 8]; let n = b.iter().take(8).posi
 
 /// As `fail`, for a call made on behalf of the program called `name` (its 16-byte task name).
 #[inline]
-pub fn fail_named(p: Point, name: &[u8; 16]) -> bool {
+pub fn fail_named(p: Point, name: &[u8; 16]) -> bool { fail_for(p, name) }
+
+/// As `fail`, for a call made for `name` (a program or a disk); a point that names one fails only for it.
+#[inline]
+pub fn fail_for(p: Point, name: &[u8]) -> bool {
     if !cfg!(feature = "test-serial") { return false; }
     let t = TARGET[p as usize].load(Relaxed);
     if EVERY[p as usize].load(Relaxed) == 0 || (t != 0 && t != prefix(name)) { return false; }
@@ -66,8 +73,8 @@ pub fn command(args: &str) -> alloc::string::String {
                 LEFT[i].store(c, Relaxed); EVERY[i].store(e, Relaxed);
                 alloc::format!("fault: {} fails every {} call(s), {} time(s){}", name, e, c, rest.first().map_or(alloc::string::String::new(), |w| alloc::format!(", for {} only", w)))
             }
-            _ => alloc::string::String::from("fault: usage: fault frame|chan|spawn|pagein <every> <count> [program] | off | status"),
+            _ => alloc::string::String::from("fault: usage: fault frame|chan|spawn|pagein|blkerr|blkhang <every> <count> [program or disk] | off | status"),
         },
-        _ => alloc::string::String::from("fault: usage: fault frame|chan|spawn|pagein <every> <count> [program] | off | status"),
+        _ => alloc::string::String::from("fault: usage: fault frame|chan|spawn|pagein|blkerr|blkhang <every> <count> [program or disk] | off | status"),
     }
 }

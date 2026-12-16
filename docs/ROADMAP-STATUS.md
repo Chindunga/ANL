@@ -241,6 +241,27 @@ The release gate runs each AuraFS test with 64 seeds and each format with 6 (`AU
 Not yet: concurrent access, and crash points inside an operation. Power-cut recovery has its own tests
 (Sprint 2).
 
+## Phase 3 §8.2 — Block layer and device recovery
+
+Disks behind ring-3 drivers (AHCI, NVMe, USB storage) follow one contract (`kernel/src/ublk.rs`):
+- One request at a time per controller. The kernel checks every block range itself.
+- Reads and writes time out after 10 s; flush and trim after 30 s.
+- A driver that crashes or does not answer is ended and restarted, and the request is sent again to its
+  replacement (at most twice). A disk with no working driver after 15 s fails the request with `Io`.
+- A device error comes back to the caller as `Io` ("device error").
+
+| Test (storage suite) | What happens | Result |
+|---|---|---|
+| `kselftest fault blkerr 1 3 nvme0n1` | Writes to the NVMe FAT32 volume fail as device errors | The shell shows `put: device error`. Once the fault is off, writes and reads work and `fsck.fat` finds the image clean |
+| `kselftest fault blkhang 1 1 nvme0n1` | A request is treated as unanswered | The NVMe driver is ended and restarted (restart 1 of 3); the write completes on the replacement |
+| `end <ahci pid>` (existing) | The system disk's driver ends | Restarted; the root disk keeps working |
+| PCIe hot removal (existing, `hotswap`) | An NVMe disk disappears | Its volumes go away; no request is left blocked |
+
+The fault points exist only in test images. They can target one disk by name.
+
+Not yet: request cancellation by the caller, a mixed-workload benchmark of queue behaviour, and a written
+check of each driver's flush ordering against its device's cache.
+
 ## Coordinated workstream: graphics
 
 | Stage ([GRAPHICS.md](GRAPHICS.md)) | Status |
