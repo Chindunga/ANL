@@ -1162,6 +1162,9 @@ broadcast address is answered by whoever replies. Entries end after a time witho
 answered, then 30 minutes, 10 s after a FIN or RST; UDP 60 s, 180 s once answered; ICMP echo 30 s. At most 2048
 are kept; the one nearest its end makes room. Tracking is forgotten across a sleep; rules and policies are kept.
 
+Test builds add `net junk <count> [raw]` (admin): damaged frames queued as if received, through the firewall or
+(`raw`) straight to netd, for the malformed-frame check in the QEMU `firewall` suite.
+
 Every change is saved to `/System/Library/firewall.conf` (the two policies, then one rule a line in the words
 above, oldest first) and loaded when the network starts (`firewall: N rule(s) loaded`). A file without policy
 lines gets the defaults.

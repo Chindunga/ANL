@@ -3164,6 +3164,22 @@ def firewall_smoke():
             m2 = re.search(r"; (\d+) local request\(s\), average (\d+) us, worst (\d+) us", log()[n:])
             if m2: print("netd requests:", m2.group(1), "average", m2.group(2), "us, worst", m2.group(3), "us")
             if not m2 or int(m2.group(2)) >= 5000: failures.append(f"firewall: netd requests are slow ({m2.group(2) if m2 else '?'} us on average)")
+        # Malformed frames (test builds: net junk): damaged TCP, UDP (DHCP- and DNS-like), ICMP, IPv4 options,
+        # ARP, fragments and IPv6, most with valid checksums. Through the firewall, then straight to netd's stack:
+        # netd keeps running and serving, and nothing in the kernel fails.
+        n = q.mark(); q.run("net", r"out:   stack    smoltcp 0\.12 in netd, pid \d+")
+        netd_pid = re.search(r"in netd, pid (\d+)", log()[n:]).group(1)
+        n = q.mark(); q.run("net junk 4000", r"out: net junk: 4000 malformed frame\(s\) queued, through the firewall")
+        require(r"net: \d+ injected frame\(s\) delivered", n, 90)
+        n2 = q.mark(); q.run("net junk 8000 raw", r"out: net junk: 8000 malformed frame\(s\) queued, straight to netd")
+        require(r"net: \d+ injected frame\(s\) delivered", n2, 120)
+        time.sleep(2)
+        junk_log = log()[n:]
+        if re.search(r"network service (ended|started again|broke)|netd: panic|\[warn\] panic|\[fail\]", junk_log): failures.append("firewall: netd did not survive malformed frames")
+        q.run("net", r"out:   stack    smoltcp 0\.12 in netd, pid " + netd_pid + r" ")
+        st = get("/welcome.txt", 15); print("http after malformed frames:", st)
+        if st != 200: failures.append(f"firewall: HTTP {st} after malformed frames")
+        q.run("net firewall", r"out: [^\n]*in: \d+ frame\(s\) passed, [1-9]\d* dropped")
         if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("firewall: [fail] in the serial log")
         # The saved rule is loaded at the next start.
         q.quit()

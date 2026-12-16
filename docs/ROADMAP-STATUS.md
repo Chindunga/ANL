@@ -473,12 +473,27 @@ and 8083. A thread in the test harness connects once nettest says it is listenin
 port held by one listener, a listener that sends nothing, an empty accept, a UDP listener with no sender yet,
 and that closing frees the port.
 
+### Malformed frames against the firewall and netd
+
+Test builds have `net junk <count> [raw]` (admin only). It queues damaged frames addressed to this machine as if
+the adapter had received them.
+- **Frame kinds:** TCP SYNs to the server port, TCP segments with data, DHCP- and DNS-like answers with options,
+  records and compression pointers that point anywhere, ICMP echo, IPv4 with options, ARP, fragments and IPv6.
+- **Damage:** flipped bytes, cuts, and random length and header-size fields. Most frames get valid IPv4 and
+  TCP/UDP/ICMP checksums after the damage, so smoltcp parses past its first check.
+- **Paths:** without `raw` the frames go through the firewall; with `raw` they go straight to netd's stack.
+
+The firewall suite sends 4,000 frames through the firewall and 8,000 raw ones. It then checks that netd is the
+same process (it neither ended nor restarted), that nothing in the log failed or panicked, that the HTTP server
+still answers, and that the firewall counted drops. It passes. The firewall's own parser has the host tests above
+(every truncation of each test frame, and corrupted copies).
+
 Not yet (rest of §10.1):
 - IPv6;
 - TLS;
 - interface configuration beyond DHCP;
 - Wi-Fi;
-- malformed-packet and congestion tests of the stack.
+- congestion tests of the stack; a fuzzer run on the host against netd's configuration of smoltcp.
 
 ## Coordinated workstream: graphics
 

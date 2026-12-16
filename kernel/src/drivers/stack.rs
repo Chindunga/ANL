@@ -73,6 +73,9 @@ pub struct Net {
     socks: Vec<(u32, u32)>,
     /// Listening program sockets: (id, protocol, port), each a service the firewall lets connections reach.
     listens: Vec<(u32, Proto, u16)>,
+    /// Test builds: frames queued as if received (`net junk`), and whether each skips the firewall.
+    injected: alloc::collections::VecDeque<(Vec<u8>, bool)>,
+    injected_total: u64,
     /// Connections opened by programs since boot, and refused by the filter or permissions.
     pub socks_opened: u64,
 }
@@ -94,7 +97,7 @@ fn wait_until(pid: u32, ms: u64, mut done: impl FnMut() -> bool) -> bool {
 impl Net {
     pub fn new(nic: UserNic) -> Net {
         let mut n = Net { nic, ip: [0; 4], prefix: 0, router: [0; 4], dns_server: [0; 4], server: [0; 4], lease: None, events: Vec::new(), serve: None,
-            firewall: Firewall::default(), tx_bad: 0, asked: 0, ask_us: 0, ask_max_us: 0, pid: 0, ctl: 0, rx_wr: 0, tx_rd: 0, log_rd: 0, fetch_ack: 0, req_seq: 0, restarts: 0, ended_at: 0, socks: Vec::new(), listens: Vec::new(), socks_opened: 0 };
+            firewall: Firewall::default(), tx_bad: 0, asked: 0, ask_us: 0, ask_max_us: 0, pid: 0, ctl: 0, rx_wr: 0, tx_rd: 0, log_rd: 0, fetch_ack: 0, req_seq: 0, restarts: 0, ended_at: 0, socks: Vec::new(), listens: Vec::new(), injected: alloc::collections::VecDeque::new(), injected_total: 0, socks_opened: 0 };
         if let Err(e) = n.start() { n.events.push(format!("net: the network service did not start: {}", e)); }
         n
     }
@@ -172,8 +175,14 @@ impl Net {
         // Wire to netd: every frame the firewall admits, while the ring has room.
         let mut woke = false;
         while self.rx_wr.wrapping_sub(c.rx_rd) < ipc::SLOTS as u32 {
-            let Some(f) = self.nic.recv() else { break };
-            if f.len() < 14 || f.len() > ipc::FRAME_MAX || !self.firewall.admit(&f, now_ms()) { continue; }
+            let (f, raw) = match self.injected.pop_front() {
+                Some(x) => {
+                    if self.injected.is_empty() { self.events.push(format!("net: {} injected frame(s) delivered", self.injected_total)); }
+                    x
+                }
+                None => match self.nic.recv() { Some(f) => (f, false), None => break },
+            };
+            if f.len() < 14 || f.len() > ipc::FRAME_MAX || (!raw && !self.firewall.admit(&f, now_ms())) { continue; }
             let mut slot = Vec::with_capacity(8 + f.len());
             slot.extend_from_slice(&(f.len() as u32).to_le_bytes());
             slot.extend_from_slice(&[0; 4]);
@@ -348,6 +357,31 @@ impl Net {
         }
     }
 
+    /// Test builds: queues `count` malformed frames addressed to this machine as if the adapter had received
+    /// them (`raw`: past the firewall, straight to netd's stack). Most get valid checksums after the damage, so
+    /// the parsers go past the first check. Returns how many were queued.
+    #[cfg(feature = "test-serial")]
+    pub fn junk(&mut self, count: usize, raw: bool, seed: u64) -> usize {
+        let count = count.min(20_000 - self.injected.len().min(20_000));
+        let mut x = seed | 1;
+        let mut rnd = move || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x };
+        let (mac, me, peer) = (self.nic.mac, self.ip, self.router);
+        let port = self.serve.as_ref().map_or(80, |s| s.port);
+        for _ in 0..count {
+            let r = rnd();
+            let mut f = junk_template((r % 9) as u8, mac, me, peer, port, &mut rnd);
+            // Damage: flipped bytes, a cut, and length or header-size fields set at random.
+            for _ in 0..(rnd() % 6) { let i = 14 + (rnd() as usize % (f.len() - 14)); f[i] = rnd() as u8; }
+            if rnd() % 5 == 0 { let ip = 14; if f.len() > ip + 4 { let v = rnd() as u16; f[ip + 2..ip + 4].copy_from_slice(&v.to_be_bytes()); } }
+            if rnd() % 7 == 0 && f.len() > 14 { f[14] = (f[14] & 0xF0) | (rnd() as u8 & 0x0F); }
+            if rnd() % 4 == 0 { if rnd() % 3 != 0 { junk_checksums(&mut f); } let cut = 14 + rnd() as usize % (f.len() - 13); f.truncate(cut.max(15)); }
+            else if rnd() % 5 != 0 { junk_checksums(&mut f); }
+            self.injected.push_back((f, raw));
+        }
+        self.injected_total += count as u64;
+        count
+    }
+
     fn owned(&self, pid: u32, id: u32) -> Result<(), (sysabi::Errno, String)> {
         if self.socks.iter().any(|s| *s == (id, pid)) { Ok(()) } else { Err((sysabi::Errno::BadF, String::from("no such connection"))) }
     }
@@ -472,6 +506,104 @@ impl Net {
 
 impl Drop for Net {
     fn drop(&mut self) { if self.pid != 0 && proc::alive(self.pid) { let _ = proc::end(self.pid, 0, true); } }
+}
+
+/// Test builds: a well-formed frame to damage. Kinds: TCP SYN to the server port, TCP segment with data to any
+/// port, a DHCP-like answer, a DNS-like answer, ICMP echo, IPv4 with options, ARP, a fragment, IPv6.
+#[cfg(feature = "test-serial")]
+fn junk_template(kind: u8, mac: [u8; 6], me: [u8; 4], peer: [u8; 4], port: u16, rnd: &mut impl FnMut() -> u64) -> Vec<u8> {
+    let mut f = Vec::with_capacity(400);
+    f.extend_from_slice(&mac);
+    f.extend_from_slice(&[0x52, 0x55, 0x0a, 0x00, 0x02, 0x02]);
+    let ip = |f: &mut Vec<u8>, proto: u8, ihl_words: u8, frag: u16, body: &[u8]| {
+        let hl = ihl_words as usize * 4;
+        let mut h = vec![0u8; hl];
+        h[0] = 0x40 | ihl_words;
+        h[2..4].copy_from_slice(&((hl + body.len()) as u16).to_be_bytes());
+        h[6..8].copy_from_slice(&frag.to_be_bytes());
+        h[8] = 64; h[9] = proto;
+        h[12..16].copy_from_slice(&peer); h[16..20].copy_from_slice(&me);
+        for b in h[20..].iter_mut() { *b = 1; }
+        f.extend_from_slice(&[0x08, 0x00]);
+        f.extend_from_slice(&h);
+        f.extend_from_slice(body);
+    };
+    match kind {
+        0 | 1 => {
+            let mut t = vec![0u8; 20];
+            t[0..2].copy_from_slice(&(40000 + (rnd() % 1000) as u16).to_be_bytes());
+            let dport = if kind == 0 { port } else { rnd() as u16 };
+            t[2..4].copy_from_slice(&dport.to_be_bytes());
+            t[4..8].copy_from_slice(&(rnd() as u32).to_be_bytes());
+            t[12] = 0x50 | if rnd() % 3 == 0 { 0xF0 } else { 0 };
+            t[13] = if kind == 0 { 0x02 } else { (rnd() as u8) | 0x10 };
+            t[14..16].copy_from_slice(&8192u16.to_be_bytes());
+            let n = (rnd() % 200) as usize;
+            t.extend(fillv(rnd, n));
+            ip(&mut f, 6, 5, 0, &t);
+        }
+        2 | 3 => {
+            let (sp, dp) = if kind == 2 { (67u16, 68u16) } else { (53, 40000 + (rnd() % 25000) as u16) };
+            let mut body = if kind == 2 {
+                let mut b = vec![0u8; 240];
+                b[0] = 2; b[1] = 1; b[2] = 6;
+                b[16..20].copy_from_slice(&me);
+                b[236..240].copy_from_slice(&[99, 130, 83, 99]);
+                b
+            } else {
+                let mut b = vec![0u8; 12];
+                b[2] = 0x81; b[3] = 0x80;
+                b[4..6].copy_from_slice(&((rnd() % 4) as u16).to_be_bytes());
+                b[6..8].copy_from_slice(&((rnd() % 40) as u16).to_be_bytes());
+                b
+            };
+            // Options or records: random bytes with pointers and length bytes that point anywhere.
+            let n = (rnd() % 120) as usize;
+            body.extend(fillv(rnd, n));
+            if rnd() % 2 == 0 { body.extend_from_slice(&[0xC0, 0x0C, 0xC0, 0x0C]); }
+            let mut u = vec![0u8; 8];
+            u[0..2].copy_from_slice(&sp.to_be_bytes()); u[2..4].copy_from_slice(&dp.to_be_bytes());
+            u[4..6].copy_from_slice(&((8 + body.len()) as u16).to_be_bytes());
+            u.extend(body);
+            ip(&mut f, 17, 5, 0, &u);
+        }
+        4 => { let mut m = vec![8, 0, 0, 0]; let n = (rnd() % 1000) as usize; m.extend(fillv(rnd, 4 + n)); ip(&mut f, 1, 5, 0, &m); }
+        5 => { let n = 8 + (rnd() % 64) as usize; let b = fillv(rnd, n); ip(&mut f, (rnd() % 3) as u8 * 5 + 1, 15, 0, &b); }
+        6 => {
+            f.extend_from_slice(&[0x08, 0x06, 0, 1, 8, 0, 6, 4, 0, (rnd() % 3) as u8]);
+            f.extend_from_slice(&[0x52, 0x55, 0x0a, 0x00, 0x02, 0x02]); f.extend_from_slice(&peer);
+            f.extend_from_slice(&mac); f.extend_from_slice(&me);
+        }
+        7 => { let n = 8 + (rnd() % 64) as usize; let b = fillv(rnd, n); ip(&mut f, 17, 5, 0x2000 | (rnd() % 0x1FFF) as u16, &b); }
+        _ => { f.extend_from_slice(&[0x86, 0xdd]); let n = 40 + (rnd() % 80) as usize; f.extend(fillv(rnd, n)); f[14] = 0x60; }
+    }
+    f
+}
+
+#[cfg(feature = "test-serial")]
+fn fillv(rnd: &mut impl FnMut() -> u64, n: usize) -> Vec<u8> { (0..n).map(|_| rnd() as u8).collect() }
+
+/// Test builds: sets the IPv4 header checksum and the TCP, UDP or ICMP checksum of a frame, as far as it holds them.
+#[cfg(feature = "test-serial")]
+fn junk_checksums(f: &mut [u8]) {
+    fn sum(b: &[u8], mut s: u32) -> u32 { for c in b.chunks(2) { s += u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]) as u32; } s }
+    fn fold(mut s: u32) -> u16 { while s >> 16 != 0 { s = (s & 0xFFFF) + (s >> 16); } !(s as u16) }
+    if f.len() < 34 || f[12..14] != [0x08, 0x00] { return; }
+    let hl = ((f[14] & 0x0F) as usize * 4).max(20);
+    if f.len() < 14 + hl { return; }
+    f[24] = 0; f[25] = 0;
+    let c = fold(sum(&f[14..14 + hl], 0));
+    f[24..26].copy_from_slice(&c.to_be_bytes());
+    let (proto, src, dst) = (f[23], [f[26], f[27], f[28], f[29]], [f[30], f[31], f[32], f[33]]);
+    let l4 = 14 + hl;
+    let at = match proto { 6 => 16, 17 => 6, 1 => 2, _ => return };
+    if f.len() < l4 + at + 2 { return; }
+    f[l4 + at] = 0; f[l4 + at + 1] = 0;
+    let len = f.len() - l4;
+    let mut s = if proto == 1 { 0 } else { sum(&src, sum(&dst, proto as u32 + len as u32)) };
+    s = sum(&f[l4..], s);
+    let c = fold(s);
+    f[l4 + at..l4 + at + 2].copy_from_slice(&c.to_be_bytes());
 }
 
 fn read_ctl(pid: u32, at: u64) -> Option<Ctl> {

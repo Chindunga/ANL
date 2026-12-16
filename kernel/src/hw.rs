@@ -376,6 +376,15 @@ impl Hw {
             }
             _ => {}
         }
+        #[cfg(feature = "test-serial")]
+        if args.first() == Some(&"junk") {
+            let count = args.get(1).and_then(|c| c.parse::<usize>().ok()).unwrap_or(1000);
+            let raw = args.get(2) == Some(&"raw");
+            let seed = crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5;
+            let k = n.junk(count, raw, seed);
+            crate::serial::write_line(&format!("[ ok ] net: {} malformed frame(s) queued{}", k, if raw { " past the firewall" } else { "" }));
+            return alloc::vec![format!("net junk: {} malformed frame(s) queued{}", k, if raw { ", straight to netd" } else { ", through the firewall" })];
+        }
         if args.first() == Some(&"firewall") {
             use crate::drivers::stack::{parse_policy, parse_rule, rule_words, Firewall};
             let now = crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed) * 10;
