@@ -56,6 +56,22 @@ iommu, pcie-links.
 Not run in this batch: `power-cut` and the new `threadmem` checks (written
 after this image was built), and the local-DNS suite (needs `LOCAL_DNS=1`).
 
+## Reruns after fixes (same day)
+
+Image built from `ce904d4` (shootdown generations, DMA quarantine, acpi
+fix, wait exit records):
+
+| Suite | Result | Notes |
+|---|---|---|
+| power-cut | Passed | 3 power cuts: files whole or absent each time (1/1, 4/0, 4/1 whole/absent); no journal replay needed; ahci restarted mid-burst, all 4 writes complete |
+| acpi | Passed | Unclaimed `igb` in D3hot again |
+| memory | Passed | `threadmem`: 183 shootdowns, 60 swap-outs, reused frames intact, no increment lost |
+| sync-reclaim | Passed after a fix | Root cause of the earlier failure was **not** timing. A child that had ended was reaped 30 s after death while its parent was waiting for another child. The parent's later `wait` for it returned `Srch`. Exit records now keep the code until the parent collects it or ends. Rerun: 3 of 3 `synchog`s intact. The slow refault remains (R-18). |
+| storage, iommu, nic-vendors | Passed | |
+| process, services, sessions, sandbox, hardening | Passed | |
+| task-manager | Failed once | Performance graph screenshot check; host was busy with type checks; rerun pending |
+| main (10 boots) | Failed: player only | `hevc-aac.mp4` dropped 8 of 18 frames after one 460 ms `mediad` step: the known A/V start-up stall (#42). TLB shootdown check passed (0 unanswered). |
+
 ## Reproducibility
 
 Two builds of one tree gave different image hashes
