@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 14;
+pub const ABI_MINOR: u32 = 15;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,6 +300,48 @@ pub const CALL_LIST: u8 = 0xF8;
 /// one `allowed<TAB>name<TAB>r|rw` line for each account given extra access. The same checks as the `info`
 /// call apply. Unknown keys are to be ignored, so more can be added. Errors: `NoEnt`, `Acces`, `Inval`.
 pub const CALL_STAT: u8 = 0xF9;
+/// `CALL_SURFACE` (ABI 1.15): an app window. The request is binary: `CALL_SURFACE`, an op byte, then its
+/// little-endian fields. The answer has the shape of the file calls' answers: a header up to a zero byte, then
+/// `ok`, `ok <id>`, or an errno and a message.
+/// - `SURF_CREATE` w u16, h u16, title (UTF-8, at most `SURF_TITLE_MAX` bytes): a window whose content is
+///   `w` x `h` pixels (at most `SURF_MAX_SIDE` each). Answers `ok <id>`. `NoMem` past `SURF_PER_PROCESS` for
+///   the process or `SURF_MAX` in all; `Perm` if the caller is not the user at the screen; `NoSys` while
+///   the desktop runs in the kernel.
+/// - `SURF_COMMIT` id u32, buffer u64, count u8, then `count` rectangles (x0, y0, x1, y1 as u16; at most
+///   `SURF_RECTS_MAX`): the buffer (`w` x `h` 32-bit 0x00RRGGBB pixels, `w * 4` bytes a row, in the caller's
+///   memory) now shows the window's content, and these parts of it changed (none: all of it). Rectangles are
+///   clipped to the surface. The desktop has taken the pixels when the call returns (the buffer is released:
+///   the caller may draw into it again). `Fault` if the buffer is not readable, `NoEnt` for a surface that
+///   is gone (its window was closed).
+/// - `SURF_DESTROY` id u32: the window goes. Surfaces also go when their process ends.
+///
+/// Input for a surface arrives as messages from pid 0 (`msg_recv`): `SURF_MSG`, id u32, kind u8, a i32,
+/// b i32 (14 bytes). Kinds: `SURF_EV_KEY` (a = the character), `SURF_EV_SPECIAL` (a = one of `SURF_KEY_*`),
+/// `SURF_EV_CLICK` (a, b = the point in the content), `SURF_EV_CLOSED` (the person closed the window; the
+/// surface is gone).
+pub const CALL_SURFACE: u8 = 0xFA;
+pub const SURF_CREATE: u8 = 1;
+pub const SURF_COMMIT: u8 = 2;
+pub const SURF_DESTROY: u8 = 3;
+pub const SURF_MAX_SIDE: u32 = 1024;
+pub const SURF_PER_PROCESS: usize = 4;
+pub const SURF_MAX: usize = 16;
+pub const SURF_TITLE_MAX: usize = 48;
+pub const SURF_RECTS_MAX: usize = 16;
+pub const SURF_MSG: u8 = 0x53;
+pub const SURF_MSG_LEN: usize = 14;
+pub const SURF_EV_KEY: u8 = 1;
+pub const SURF_EV_SPECIAL: u8 = 2;
+pub const SURF_EV_CLICK: u8 = 3;
+pub const SURF_EV_CLOSED: u8 = 4;
+pub const SURF_KEY_ENTER: i32 = 1;
+pub const SURF_KEY_BACKSPACE: i32 = 2;
+pub const SURF_KEY_ESCAPE: i32 = 3;
+pub const SURF_KEY_UP: i32 = 4;
+pub const SURF_KEY_DOWN: i32 = 5;
+pub const SURF_KEY_LEFT: i32 = 6;
+pub const SURF_KEY_RIGHT: i32 = 7;
+pub const SURF_KEY_TAB: i32 = 8;
 pub const FILE_OPEN_MAX: usize = 8;
 pub const FILE_BYTES_MAX: usize = 32 << 20;
 pub const FILE_CHUNK_MAX: usize = 48 * 1024;

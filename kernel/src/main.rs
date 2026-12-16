@@ -16,6 +16,7 @@ mod klock;
 mod watchdog;
 mod faultinj;
 mod udesk;
+mod surface;
 mod hw;
 mod paging;
 mod proc;
@@ -351,7 +352,7 @@ fn start_storage(drivers: &mut udrv::Drivers, pci: &mut [drivers::pci::Dev], log
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 86] = [
+static PROGRAMS: [(&str, &[u8]); 87] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -406,6 +407,7 @@ static PROGRAMS: [(&str, &[u8]); 86] = [
     ("pwrlate", include_bytes!("../../target/signed/pwrlate")),
     ("abiconf", include_bytes!("../../target/signed/abiconf")),
     ("abiold", include_bytes!("../../target/signed/abiold")),
+    ("surfdemo", include_bytes!("../../target/signed/surfdemo")),
     ("timetest", include_bytes!("../../target/signed/timetest")),
     ("timekid", include_bytes!("../../target/signed/timekid")),
     ("randtest", include_bytes!("../../target/signed/randtest")),
@@ -701,6 +703,15 @@ impl Host for Kernel {
         list.sort_unstable_by_key(|m| (m.0 as u32 * m.1 as u32, m.0));
         let text: Vec<String> = list.iter().map(|(w, h)| format!("{}x{}", w, h)).collect();
         v.push(format!("  modes offered: {}", if text.is_empty() { String::from("none listed") } else { text.join(" ") }));
+        use video::stats::{self as st, get};
+        let kib = |c: &core::sync::atomic::AtomicU64| get(c) / 1024;
+        let (frames, whole) = (get(&st::FRAMES), get(&st::WHOLE));
+        v.push(format!("  presentation: {} frame(s), {} of them the whole screen ({} as the kernel's copy was new, {} magnified)",
+            frames, whole, get(&st::FRESH), get(&st::ZOOMED)));
+        v.push(format!("  copied: {} KiB from desktopd, {} KiB to the screen, {} KiB to the device (the whole screen every frame: {} KiB)",
+            kib(&st::PULLED), kib(&st::PRESENTED), kib(&st::DEVICE), frames * (cur_w as u64 * cur_h as u64 * 4) / 1024));
+        v.push(format!("  pictures: {} KiB copied once, from the decoder straight to desktopd", proc::COPIED.load(Ordering::Relaxed) / 1024));
+        v.push(format!("  {}", surface::status()));
         v
     }
     fn display_modes(&self) -> Vec<(u16, u16)> { let d = DISPLAY_MODES.lock(); d.modes[..d.n].to_vec() }
@@ -2775,6 +2786,8 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     pwrport::start(&mut session.s);
     // Desktops of sessions running in the background (fast user switching), by uid.
     let mut parked: Vec<(u32, udesk::Screen)> = Vec::new();
+    // App windows of programs (`CALL_SURFACE`).
+    let mut surfaces = surface::Surfaces::default();
     watchdog::arm();
     loop {
         telemetry::halt();
@@ -2961,6 +2974,13 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                 for r in reqs.by_ref() { proc::untake(r); }
                 break;
             }
+            // App windows: served here, where the desktop is.
+            if req.data.first() == Some(&sysabi::CALL_SURFACE) && req.token == 0 {
+                let uid = session.s.me.uid;
+                let r = surfaces.serve(&mut desktop, &mut session, req, uid);
+                bump(r, &mut redraw);
+                continue;
+            }
             let shell = req.pid == session.shell && req.token == 0;
             let fx = serve(&mut session, req);
             if shell { let r = desktop.shell_effects(fx, &mut session); bump(r, &mut redraw); }
@@ -2983,6 +3003,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         watchdog::phase(watchdog::DESKTOP);
         let r = desktop.tick(arch::idt::TICKS.load(Ordering::Relaxed) * 10, &mut session);
         bump(r, &mut redraw);
+        if surfaces.tend(&mut desktop, &mut session) { bump(Redraw::Full, &mut redraw); }
         watchdog::phase(watchdog::POWER);
         // Sleep requests go to powerd; it answers with a plan once its clients are ready (or the deadline passed).
         let mut plan = power::due(&mut session.s).and_then(pwrport::request);
@@ -3171,6 +3192,8 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                 fb.present_rects(cv, &rects);
                 let ms = (arch::idt::TICKS.load(Ordering::Relaxed) - t0) * 10;
                 let px: usize = rects.iter().map(|r| (r.2 - r.0) * (r.3 - r.1)).sum();
+                video::stats::add(&video::stats::FRAMES, 1);
+                if px >= fb.w * fb.h { video::stats::add(&video::stats::WHOLE, 1); }
                 if TEST_SERIAL { serial::write_line(&format!("frame: {} ({} ms, {} rect(s), {} kpx)", desktop.status(), ms, rects.len(), px / 1000)); }
             }
         }
@@ -3193,9 +3216,10 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                 for l in pb.log.drain(..) { serial::write_line(&format!("[ ok ] {}", l)); }
                 let (presented, dropped) = pb.stats();
                 if st.frame.is_some() && presented % 25 == 1 { serial::write_line(&format!("av: frame {} at clock {} ms, {} dropped", presented - 1, st.pos_ms, dropped)); }
-                let tick = aurora_gfx::MediaTick { frame: st.frame.as_ref().map(|(p, w, h)| (&p[..], *w, *h)), pos_ms: st.pos_ms, playing: pb.playing, ended: pb.ended, presented, dropped, levels: st.levels.as_ref().map(|l| &l[..]), error: pb.error.as_deref(), audio_failed: pb.audio_failed };
-                let draw = desktop.media_tick(tick, &mut session);
-                if let Some((p, _, _)) = st.frame { pb.recycle(p); }
+                let pic = st.frame.map(|(addr, w, h)| udesk::Picture { pid: pb.pid(), addr, w, h });
+                let tick = aurora_gfx::MediaTick { frame: None, pos_ms: st.pos_ms, playing: pb.playing, ended: pb.ended, presented, dropped, levels: st.levels.as_ref().map(|l| &l[..]), error: pb.error.as_deref(), audio_failed: pb.audio_failed };
+                let draw = desktop.media_tick(tick, pic, &mut session);
+                if st.frame.is_some() { pb.release(); }
                 match draw {
                     aurora_gfx::MediaDraw::None => {}
                     aurora_gfx::MediaDraw::Rect(x0, y0, x1, y1) => fb.present_rect(desktop.back(), x0, y0, x1, y1),

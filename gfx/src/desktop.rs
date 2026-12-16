@@ -18,6 +18,8 @@ use crate::task_manager::{self, Layout as TaskLayout, View as TaskView};
 use crate::text::Fonts;
 use crate::icons;
 use crate::theme::*;
+use crate::sysabi::{SURF_EV_CLICK, SURF_EV_CLOSED, SURF_EV_KEY, SURF_EV_SPECIAL, SURF_KEY_BACKSPACE, SURF_KEY_DOWN, SURF_KEY_ENTER,
+    SURF_KEY_ESCAPE, SURF_KEY_LEFT, SURF_KEY_RIGHT, SURF_KEY_TAB, SURF_KEY_UP, SURF_MAX, SURF_MAX_SIDE, SURF_TITLE_MAX};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -41,7 +43,8 @@ pub enum Key {
 pub enum Event { Key(Key), Pointer { x: i32, y: i32 }, Button(bool) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum App { Terminal, Files, Notes, Settings, Player, TaskManager, Software }
+/// `Client(slot)`: a window of another program, showing its surface (see [`Desktop::surface_new`]).
+pub enum App { Terminal, Files, Notes, Settings, Player, TaskManager, Software, Client(u8) }
 
 impl App {
     pub const ALL: [App; 7] = [App::Terminal, App::Files, App::Notes, App::Settings, App::Player, App::TaskManager, App::Software];
@@ -50,10 +53,11 @@ impl App {
             App::Terminal => icons::AppIcon::Terminal, App::Files => icons::AppIcon::Files, App::Notes => icons::AppIcon::Notes,
             App::Settings => icons::AppIcon::Settings, App::Player => icons::AppIcon::Player,
             App::TaskManager => icons::AppIcon::TaskManager, App::Software => icons::AppIcon::Software,
+            App::Client(_) => icons::AppIcon::Program,
         }
     }
     pub fn name(&self) -> &'static str {
-        match self { App::Terminal => "Terminal", App::Files => "Files", App::Notes => "Notes", App::Settings => "Settings", App::Player => "Player", App::TaskManager => "Task Manager", App::Software => "Software" }
+        match self { App::Terminal => "Terminal", App::Files => "Files", App::Notes => "Notes", App::Settings => "Settings", App::Player => "Player", App::TaskManager => "Task Manager", App::Software => "Software", App::Client(_) => "App" }
     }
     pub fn from_name(s: &str) -> Option<App> {
         Self::ALL.into_iter().find(|a| a.name().eq_ignore_ascii_case(s))
@@ -95,6 +99,10 @@ impl Win {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Redraw { None, Cursor, Full }
+
+/// Another program's window: its title, and the pixels of its surface as last committed. `px` never moves
+/// (the kernel copies commits straight into it).
+struct Client { slot: u8, id: u32, title: String, w: usize, h: usize, px: Vec<u32>, commits: u64 }
 
 /// One step of playback, from the kernel to the Player window.
 pub struct MediaTick<'a> {
@@ -179,6 +187,10 @@ pub struct Desktop {
     wall_kind: usize,
     /// Surfaces, damage and composition.
     pub comp: Compositor,
+    /// Windows of other programs (their surfaces), and input for them not yet handed out: (surface id, kind,
+    /// a, b) as in `CALL_SURFACE`.
+    clients: Vec<Client>,
+    pub surface_events: Vec<(u32, u8, i32, i32)>,
     pub wins: Vec<Win>,
     pub accent: Color,
     pub clock: String,
@@ -238,7 +250,7 @@ impl Desktop {
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            w, h, fonts, comp: Compositor::new(w, h), wall, wins: Vec::new(), wall_kind: 0, accent, clock,
+            w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), wall, wins: Vec::new(), wall_kind: 0, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
             files: FilesState { path: home.clone(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new() },
             notes: NotesState { path: String::new(), text: String::new(), note: String::new(), scroll: 0 },
@@ -266,6 +278,13 @@ impl Desktop {
             App::Settings => Rect::new(380.0, 84.0, 680.0, 560.0),
             App::Software => Rect::new(330.0, 90.0, 640.0, 520.0),
             App::Player => Rect::new(300.0, 70.0, 680.0, 540.0),
+            App::Client(slot) => {
+                let (cw, ch) = self.clients.iter().find(|c| c.slot == slot).map_or((320, 200), |c| (c.w, c.h));
+                let (w, h) = (cw as f32, ch as f32 + TITLE_H);
+                let x = ((self.w as f32 - w) * 0.5 + slot as f32 * 28.0).clamp(0.0, (self.w as f32 - w).max(0.0));
+                let y = (BAR_H + 40.0 + slot as f32 * 28.0).min((self.h as f32 - h - SHELF_H).max(BAR_H));
+                Rect::new(x, y, w, h).snap()
+            }
             App::TaskManager => {
                 let w = 836.0_f32.min(self.w as f32 - 2.0 * WINDOW_MARGIN);
                 let h = 580.0_f32.min(self.h as f32 - BAR_H - SHELF_H - 48.0);
@@ -307,9 +326,24 @@ impl Desktop {
 
     fn idx(&self, app: App) -> Option<usize> { self.wins.iter().position(|w| w.app == app) }
 
+    /// The app's state changed. A window already on the screen at its size is drawn again and only what changed
+    /// in it is damaged (see `mark_content`); anything else (no window yet, minimised, a new size) recomposes all.
+    #[track_caller]
     fn mark(&mut self, app: App) {
+        let shown = self.idx(app).is_some_and(|i| {
+            let w = &self.wins[i];
+            !w.min && w.body.as_ref().is_some_and(|b| (b.w, b.h) == (w.r.w as usize, w.r.h as usize))
+        });
+        if shown { self.mark_content(app); return; }
         if let Some(i) = self.idx(app) { self.wins[i].dirty = true; }
         self.dirty_all();
+    }
+
+    /// A window's rectangle with its shadow (and focus outline) around it.
+    fn win_extent(&self, i: usize) -> Region {
+        let r = self.wins[i].r;
+        let m = SH_M as i32;
+        Region::from_i32(r.x as i32 - m, r.y as i32 - m, (r.x + r.w) as i32 + m, (r.y + r.h) as i32 + m + SH_OFF as i32)
     }
 
     /// Only the content of `app`'s window changed (not its place, size or stacking): the damage is the part of
@@ -341,7 +375,8 @@ impl Desktop {
             let body = self.wins[i].body.as_ref().unwrap();
             let had = old.is_some();
             if let Some((cw, ch)) = self.comp.body_changed(old.as_deref(), body, r.x as i32, r.y as i32) {
-                if had && self.comp.body_diffs == 1 {
+                // The first content change, and each one of a program's window (they are few, and tests check them).
+                if had && (self.comp.body_diffs == 1 || matches!(self.wins[i].app, App::Client(_))) {
                     self.trace.push(format!("compose: {} body changed in {}x{} of {}x{}", self.wins[i].app.name(), cw, ch, bw, bh));
                 }
             }
@@ -351,6 +386,7 @@ impl Desktop {
     }
 
     /// Something changed whose extent is not tracked: recompose, and present the whole screen.
+    #[track_caller]
     fn dirty_all(&mut self) { self.comp.recompose_all(); }
 
     /// A change confined to `r`: recompose, and present only `r`.
@@ -370,11 +406,59 @@ impl Desktop {
     /// Test images: check composition and damage (see `compositor.rs`).
     pub fn set_verify(&mut self, on: bool) { self.comp.verify = on; }
 
+    /// A new window for another program's surface `id` of `w` x `h` pixels. Returns the address of its pixel
+    /// buffer (which the kernel copies commits into), or None past the limits.
+    pub fn surface_new(&mut self, id: u32, w: usize, h: usize, title: &str) -> Option<u64> {
+        if self.clients.len() >= SURF_MAX || w == 0 || h == 0 || w > SURF_MAX_SIDE as usize || h > SURF_MAX_SIDE as usize { return None; }
+        if self.clients.iter().any(|c| c.id == id) { return None; }
+        let slot = (0..SURF_MAX as u8).find(|s| !self.clients.iter().any(|c| c.slot == *s))?;
+        let title: String = title.chars().filter(|c| !c.is_control()).take(SURF_TITLE_MAX).collect();
+        let title = if title.trim().is_empty() { String::from("Untitled") } else { title };
+        let px = alloc::vec![0x00F4_F4F4u32; w * h];
+        let addr = px.as_ptr() as u64;
+        self.clients.push(Client { slot, id, title: title.clone(), w, h, px, commits: 0 });
+        let app = App::Client(slot);
+        let r = self.default_rect(app);
+        let before = self.wins.iter().rposition(|w| !w.min);
+        self.wins.push(Win::new(app, r));
+        self.trace.push(format!("wm: open app window \"{}\" {}x{} at {},{} (surface {})", title, w, h, r.x, r.y + TITLE_H, id));
+        // The new window with its shadow, the shadow of the window that had the focus, and the bar.
+        self.dirty_region(self.win_extent(self.wins.len() - 1));
+        if let Some(b) = before { self.dirty_region(self.win_extent(b)); }
+        self.dirty_region(Region::new(0, 0, self.w as u32, BAR_H as u32));
+        Some(addr)
+    }
+
+    /// Surface `id` has new pixels in its buffer: its window is drawn again, and only what changed is damaged.
+    pub fn surface_commit(&mut self, id: u32) -> Redraw {
+        let Some(c) = self.clients.iter_mut().find(|c| c.id == id) else { return Redraw::None };
+        c.commits += 1;
+        let (slot, n, title) = (c.slot, c.commits, c.title.clone());
+        if n == 1 { self.trace.push(format!("surface: \"{}\" first commit", title)); }
+        self.mark(App::Client(slot));
+        Redraw::Full
+    }
+
+    /// Surface `id` is gone (its program destroyed it or ended): its window closes.
+    pub fn surface_gone(&mut self, id: u32) {
+        let Some(k) = self.clients.iter().position(|c| c.id == id) else { return };
+        let c = self.clients.remove(k);
+        self.trace.push(format!("wm: app window \"{}\" gone (surface {}, {} commits)", c.title, c.id, c.commits));
+        if let Some(i) = self.idx(App::Client(c.slot)) { self.remove_window(i); }
+    }
+
+    /// Brings window `i` to the top. What changes: that window and its shadow (now the focused one), the
+    /// shadow of the window that had the focus, and the bar (the focused app's name).
     fn raise(&mut self, i: usize) {
+        let before = self.wins.iter().rposition(|w| !w.min);
         let w = self.wins.remove(i);
         self.trace.push(format!("wm: focus {}", w.app.name()));
         self.wins.push(w);
-        self.dirty_all();
+        if self.wins[self.wins.len() - 1].min { self.dirty_all(); return; }
+        let top = self.wins.len() - 1;
+        self.dirty_region(self.win_extent(top));
+        if let Some(b) = before { let b = if b == i { top } else if b > i { b - 1 } else { b }; self.dirty_region(self.win_extent(b)); }
+        self.dirty_region(Region::new(0, 0, self.w as u32, BAR_H as u32));
     }
 
     pub fn ensure_open(&mut self, app: App, p: &mut dyn Provider) {
@@ -401,17 +485,39 @@ impl Desktop {
     }
 
     pub fn close(&mut self, app: App) {
+        // A program's window: the program is told; its surface is gone.
+        if let App::Client(slot) = app {
+            if let Some(k) = self.clients.iter().position(|c| c.slot == slot) {
+                let c = self.clients.remove(k);
+                self.surface_events.push((c.id, SURF_EV_CLOSED, 0, 0));
+                self.trace.push(format!("wm: closed app window \"{}\" (surface {})", c.title, c.id));
+            }
+        }
         if app == App::Player && self.idx(app).is_some() { self.media_requests.push(MediaCtl::Stop); self.player.playing = false; }
         if app == App::TaskManager { self.tasks = task_manager::State::default(); }
         if app == App::Software { self.soft.sel = None; self.soft.file = None; }
         if let Some(i) = self.idx(app) {
-            self.wins.remove(i);
             self.trace.push(format!("wm: close {}", app.name()));
-            self.dirty_all();
+            self.remove_window(i);
         }
     }
 
+    /// Takes window `i` away. What changes: where it was (with its shadow), the window that gets the focus (its
+    /// shadow), the bar (the focused app's name) and the shelf (which apps run).
+    fn remove_window(&mut self, i: usize) {
+        let gone = self.win_extent(i);
+        let was_min = self.wins[i].min;
+        self.wins.remove(i);
+        if !was_min { self.dirty_region(gone); }
+        if let Some(top) = self.wins.iter().rposition(|w| !w.min) { self.dirty_region(self.win_extent(top)); }
+        self.dirty_region(Region::new(0, 0, self.w as u32, BAR_H as u32));
+        let (_, sy, _, _) = chrome::shelf_layout(self.w as f32, self.h as f32);
+        self.dirty_region(Region::from_i32(0, sy as i32 - 48, self.w as i32, self.h as i32));
+    }
+
     fn toggle_max(&mut self, i: usize) {
+        // A program's surface has the size it asked for.
+        if matches!(self.wins[i].app, App::Client(_)) { return; }
         let top = BAR_H + WINDOW_MARGIN;
         let full = Rect::new(WINDOW_MARGIN, top, self.w as f32 - 2.0 * WINDOW_MARGIN,
                              self.h as f32 - top - SHELF_H - 24.0);
@@ -598,9 +704,16 @@ impl Desktop {
         ps.rows = rows;
     }
 
+    /// Opens or closes the Find panel. What changes: the panel (at its tallest, with its shadow), the bar's Find
+    /// pill, the shelf's Find item and the focused window's keyboard outline (hidden while Find is open).
     fn set_find(&mut self, open: bool, p: &mut dyn Provider) {
         self.find_open = open;
-        self.dirty_all();
+        let (px, py, pw, ph) = chrome::find_rect(self.w as f32, chrome::FIND_ROWS);
+        self.comp.present(Region::from_i32(px as i32 - 64, py as i32 - 48, (px + pw) as i32 + 64, (py + ph) as i32 + 80));
+        self.dirty_region(Region::new(0, 0, self.w as u32, BAR_H as u32));
+        let (_, sy, _, _) = chrome::shelf_layout(self.w as f32, self.h as f32);
+        self.dirty_region(Region::from_i32(0, sy as i32 - 48, self.w as i32, self.h as i32));
+        if let Some(top) = self.wins.iter().rposition(|w| !w.min) { self.dirty_region(self.win_extent(top)); }
         self.query.clear();
         self.sel = 0;
         self.hits = p.search("", chrome::FIND_ROWS);
@@ -1112,6 +1225,7 @@ impl Desktop {
             if ly >= r.h - EDGE { edges |= 4; }
             if ly >= r.h - CORNER && lx < CORNER { edges |= 1 | 4; }
             if ly >= r.h - CORNER && lx >= r.w - CORNER { edges |= 2 | 4; }
+            if matches!(app, App::Client(_)) { edges = 0; }
             if edges != 0 && ly >= TITLE_H {
                 self.resize = Some((app, edges, r, x, y));
                 self.trace.push(format!("wm: resize {}", app.name()));
@@ -1138,6 +1252,13 @@ impl Desktop {
                 }
                 self.drag = Some((app, lx, ly));
                 self.trace.push(format!("wm: drag {}", app.name()));
+                return Redraw::Full;
+            }
+            if let App::Client(slot) = app {
+                if let Some(c) = self.clients.iter().find(|c| c.slot == slot) {
+                    let (cx, cy) = (lx as i32, (ly - TITLE_H) as i32);
+                    if cx >= 0 && cy >= 0 && (cx as usize) < c.w && (cy as usize) < c.h { self.surface_events.push((c.id, SURF_EV_CLICK, cx, cy)); }
+                }
                 return Redraw::Full;
             }
             if app == App::Files { self.files_click(lx, ly, r.w, r.h, p); }
@@ -1264,6 +1385,19 @@ impl Desktop {
             if k == Key::CloseWindow { self.close(app); }
             else if let Some(i) = self.idx(app) { self.toggle_max(i); }
             return Redraw::Full;
+        }
+        if let Some(App::Client(slot)) = self.focused() {
+            let Some(id) = self.clients.iter().find(|c| c.slot == slot).map(|c| c.id) else { return Redraw::None };
+            let ev = match k {
+                Key::Char(c) => (SURF_EV_KEY, c as i32),
+                Key::Enter => (SURF_EV_SPECIAL, SURF_KEY_ENTER), Key::Backspace => (SURF_EV_SPECIAL, SURF_KEY_BACKSPACE),
+                Key::Escape => (SURF_EV_SPECIAL, SURF_KEY_ESCAPE), Key::Up => (SURF_EV_SPECIAL, SURF_KEY_UP),
+                Key::Down => (SURF_EV_SPECIAL, SURF_KEY_DOWN), Key::Left => (SURF_EV_SPECIAL, SURF_KEY_LEFT),
+                Key::Right => (SURF_EV_SPECIAL, SURF_KEY_RIGHT), Key::Tab => (SURF_EV_SPECIAL, SURF_KEY_TAB),
+                _ => return Redraw::None,
+            };
+            self.surface_events.push((id, ev.0, ev.1, 0));
+            return Redraw::None;
         }
         match self.focused() {
             Some(App::TaskManager) => self.task_key(k, p),
@@ -1803,7 +1937,9 @@ impl Desktop {
                 let input_hidden = app == App::Terminal && !term.input.is_empty();
                 Some(task_manager::Preview { app, pixels: if input_hidden { None } else { w.body.as_ref() }, minimized: w.min, input_hidden })
             }).collect();
-            task_manager::render(win.body.as_mut().unwrap(), fonts, tasks, &previews, &pal, *accent);
+            let cv = win.body.as_mut().unwrap();
+            cv.px.fill(0);
+            task_manager::render(cv, fonts, tasks, &previews, &pal, *accent);
             win.dirty = false;
             return;
         }
@@ -1815,6 +1951,9 @@ impl Desktop {
             win.mask = corner_mask(bw, bh);
         }
         let cv = win.body.as_mut().unwrap();
+        // From a clear canvas: the frame's anti-aliased edges are blended, and over the previous drawing they
+        // would come out a little different each time (and the whole edge would count as changed).
+        cv.px.fill(0);
         match win.app {
             App::Terminal => apps::terminal(cv, fonts, term, user, *accent),
             App::Files => apps::files(cv, fonts, files, user, *admin, home, *accent, &pal),
@@ -1823,8 +1962,12 @@ impl Desktop {
             App::Software => sysui::software(cv, fonts, soft, *admin, *accent, &pal),
             App::Player => apps::player(cv, fonts, player, *accent),
             App::TaskManager => unreachable!("separate compositor pass"),
+            App::Client(slot) => {
+                if let Some(c) = self.clients.iter().find(|c| c.slot == slot) { apps::client(cv, fonts, &c.title, &c.px, c.w, c.h, &pal); }
+            }
         }
-        chrome::wash(cv, icons::hue(win.app.icon()), pal.dark);
+        // A program's pixels are shown as it drew them.
+        if !matches!(win.app, App::Client(_)) { chrome::wash(cv, icons::hue(win.app.icon()), pal.dark); }
         win.dirty = false;
     }
 
@@ -1925,10 +2068,8 @@ impl Desktop {
             let (ox, oy) = self.sprite_origin();
             self.comp.also(Region::from_i32(ox, oy, ox + sw, oy + sh));
         }
-        if let Some(before) = before {
-            self.comp.check_frame(before);
-            self.trace.append(&mut self.comp.trace);
-        }
+        if let Some(before) = before { self.comp.check_frame(before); }
+        self.trace.append(&mut self.comp.trace);
         &self.comp.back
     }
 

@@ -90,6 +90,6 @@ Phase 0 exit criteria:
 | 1. Damage tracking | QEMU tested |
 | 2. Retained surfaces | Bodies retained; composition clipped to damage; content changes damage only the changed part of a body (QEMU tested). Window moves damage the old and new rectangles. Toasts and typing in Find damage only their area |
 | 3. Compositor/WM split | Done: `compositor.rs` owns surfaces, damage and composition; the WM hands it a scene. Composition redraws each damaged rectangle separately (host-tested equal to a full pass; QEMU checks every 4th clipped composition) |
-| 4. Presentation boundary | Not started |
-| 5. App surfaces | Not started |
+| 4. Presentation boundary | Done: each step copies only the damage and is counted (`display`); Player pictures are copied once, process to process (`proc::transfer`), not twice through the kernel; large kernel copies take the scheduler lock 64 KiB at a time (QEMU checked) |
+| 5. App surfaces | Done (ABI 1.15 `CALL_SURFACE`): programs open windows; commits copy only the changed rectangles, process to process, and release the buffer on return; kernel validation; keys, clicks and close as messages (QEMU `display`). Not yet: shared buffers, resize |
 | 6. Advanced output | Not started |

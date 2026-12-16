@@ -40,6 +40,24 @@ pub struct Screen {
 }
 pub static SCREEN: crate::klock::Mutex<Screen> = crate::klock::Mutex::new(Screen { damage: None, regions: Damage::new(0, 0), reset: false, owner: 0, flushes: 0, announced: false, phys: 0, w: 0, h: 0 });
 
+/// What each step of presentation copied, for `display` and the tests: frames rendered, frames whose damage
+/// was the whole screen, bytes copied from `desktopd` into the kernel's copy, from that copy to the screen,
+/// and from a RAM screen to the device (what the display driver was told to send).
+pub mod stats {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    pub static FRAMES: AtomicU64 = AtomicU64::new(0);
+    pub static WHOLE: AtomicU64 = AtomicU64::new(0);
+    pub static PULLED: AtomicU64 = AtomicU64::new(0);
+    pub static PRESENTED: AtomicU64 = AtomicU64::new(0);
+    pub static DEVICE: AtomicU64 = AtomicU64::new(0);
+    /// Whole-screen copies because the kernel's copy was new (first frame, new size, `desktopd` restarted).
+    pub static FRESH: AtomicU64 = AtomicU64::new(0);
+    /// Whole-screen presents because the magnifier is on.
+    pub static ZOOMED: AtomicU64 = AtomicU64::new(0);
+    pub fn add(c: &AtomicU64, n: u64) { c.fetch_add(n, Ordering::Relaxed); }
+    pub fn get(c: &AtomicU64) -> u64 { c.load(Ordering::Relaxed) }
+}
+
 pub fn damage(x0: usize, y0: usize, x1: usize, y1: usize) {
     without_interrupts(|| {
         let mut s = SCREEN.lock();
@@ -76,6 +94,7 @@ impl Framebuffer {
                 dst.copy_from_slice(src);
             }
         }
+        stats::add(&stats::PRESENTED, (w * (y1 - y0) * 4) as u64);
         if self.shadow { damage(x0, y0, x1, y1); }
     }
 
@@ -94,6 +113,8 @@ impl Framebuffer {
                 *d = if self.rgb { ((s & 0xFF) << 16) | (s & 0xFF00) | ((s >> 16) & 0xFF) } else { s };
             }
         }
+        stats::add(&stats::PRESENTED, (w * h * 4) as u64);
+        stats::add(&stats::ZOOMED, 1);
         if self.shadow { damage(0, 0, w, h); }
     }
 }

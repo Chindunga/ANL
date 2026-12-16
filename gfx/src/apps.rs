@@ -614,6 +614,23 @@ pub(crate) fn wrap_words(f: &mut Fonts, face: Face, size: f32, text: &str, maxw:
     out
 }
 
+/// Another program's window: a title bar, then its surface's pixels (`w` x `h`, row by row).
+pub fn client(cv: &mut Canvas, f: &mut Fonts, title: &str, px: &[u32], w: usize, h: usize, pal: &Pal) {
+    let (cw, ch) = (cv.w as f32, cv.h as f32);
+    cv.fill_rrect(0.0, 0.0, cw, ch, WIN_R, pal.surface, 1.0);
+    let hy = TITLE_H * 0.5;
+    icons::app(cv, icons::AppIcon::Program, 30.0, hy, 26.0);
+    f.draw(cv, Face::Semibold, T_TITLE, 52.0, hy + 5.5, title, pal.ink, 1.0, 0.0);
+    controls(cv, cw - 8.0, hy, pal.dark);
+    let top = TITLE_H as usize;
+    let cols = w.min(cv.w);
+    for y in 0..h.min(cv.h.saturating_sub(top)) {
+        let d = (top + y) * cv.w;
+        cv.px[d..d + cols].copy_from_slice(&px[y * w..y * w + cols]);
+    }
+    cv.stroke_rrect(0.0, 0.0, cw, ch, WIN_R, 1.0, if pal.dark { WHITE } else { BLACK }, 0.10);
+}
+
 pub fn notes(cv: &mut Canvas, f: &mut Fonts, s: &NotesState, user: &str, acc: Color, pal: &Pal) {
     let (w, h) = (cv.w as f32, cv.h as f32);
     cv.fill_rrect(0.0, 0.0, w, h, WIN_R, pal.surface, 1.0);

@@ -15,6 +15,9 @@ pub mod text;
 pub mod theme;
 pub mod wire;
 pub mod remote;
+/// The system-call table and constants (for the app-surface protocol, `CALL_SURFACE`).
+#[path = "../../abi/syscall.rs"]
+pub mod sysabi;
 mod task_manager;
 
 pub use canvas::{mix, rgb, Canvas, Color};

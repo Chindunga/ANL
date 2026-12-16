@@ -60,19 +60,22 @@ pub struct Compositor {
     /// Pixels composed (all compositions), and whether a composition used more than one rectangle yet.
     pub composed_px: u64,
     multi: bool,
+    whole_from: Option<&'static core::panic::Location<'static>>,
+    whole_seen: Vec<String>,
     pub trace: Vec<String>,
 }
 
 impl Compositor {
     pub fn new(w: usize, h: usize) -> Self {
         Self { w, h, under: Canvas::new(w, h, 0), back: Canvas::new(w, h, 0), damage: Damage::new(w as u32, h as u32), marks: 0,
-               needs_compose: true, verify: false, misses: 0, clipped: 0, checks: 0, body_diffs: 0, composed_px: 0, multi: false, trace: Vec::new() }
+               needs_compose: true, verify: false, misses: 0, clipped: 0, checks: 0, body_diffs: 0, composed_px: 0, multi: false, whole_from: None, whole_seen: Vec::new(), trace: Vec::new() }
     }
 
     // ------------------------------------------------------------ damage
 
     /// Something changed whose extent is not tracked: compose again and present everything.
-    pub fn recompose_all(&mut self) { self.needs_compose = true; self.damage.add_full(); self.marks = self.marks.wrapping_add(1); }
+    #[track_caller]
+    pub fn recompose_all(&mut self) { self.whole_at(); self.needs_compose = true; self.damage.add_full(); self.marks = self.marks.wrapping_add(1); }
     /// A change of the desktop layer confined to `r`.
     pub fn recompose(&mut self, r: Region) { self.needs_compose = true; self.damage.add(r); self.marks = self.marks.wrapping_add(1); }
     /// The desktop layer must be composed again; its damage will be added once known (a window body diff).
@@ -82,15 +85,31 @@ impl Compositor {
     /// Present `r` too, without counting a change (the pointer, a toast touched by other damage).
     pub fn also(&mut self, r: Region) { self.damage.add(r); }
     /// Present the whole screen (without counting a change).
-    pub fn present_full(&mut self) { self.damage.add_full(); }
+    #[track_caller]
+    pub fn present_full(&mut self) { self.whole_at(); self.damage.add_full(); }
     pub fn marks(&self) -> u32 { self.marks }
     /// After an entry point that asked for a frame: if it recorded no change, the change was untracked.
-    pub fn settle(&mut self, marks: u32, redraw: bool) { if redraw && self.marks == marks { self.damage.add_full(); } }
+    #[track_caller]
+    pub fn settle(&mut self, marks: u32, redraw: bool) { if redraw && self.marks == marks { self.whole_at(); self.damage.add_full(); } }
+    /// Test images: remembers where whole-screen damage came from (the caller's file and line).
+    #[track_caller]
+    fn whole_at(&mut self) { if self.verify && self.whole_from.is_none() { self.whole_from = Some(core::panic::Location::caller()); } }
     pub fn needs_compose(&self) -> bool { self.needs_compose }
     /// Diffs found nothing and nothing else asked: no composition is needed after all.
     pub fn drop_compose_if_undamaged(&mut self) { if self.damage.is_empty() { self.needs_compose = false; } }
     pub fn damage(&self) -> &Damage { &self.damage }
-    pub fn take_damage(&mut self) -> Vec<Region> { self.damage.take() }
+    pub fn take_damage(&mut self) -> Vec<Region> {
+        if self.verify && (self.damage.is_full() || self.damage.is_empty()) {
+            // Test images: name each place that made a frame whole, the first time it does.
+            let at = self.whole_from.map_or_else(|| String::from("nothing recorded"), |l| format!("{}:{}", l.file().rsplit('/').next().unwrap_or(""), l.line()));
+            if !self.whole_seen.contains(&at) {
+                self.trace.push(format!("damage: whole screen from {}", at));
+                self.whole_seen.push(at);
+            }
+        }
+        self.whole_from = None;
+        self.damage.take()
+    }
     /// Partial damage: some, but not the whole screen.
     pub fn partial(&self) -> bool { !self.damage.is_full() && !self.damage.is_empty() }
 

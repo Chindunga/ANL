@@ -101,9 +101,56 @@ up the device and redraws everything.
    Test images still compare every 4th clipped composition with a full one. `aurora-preview damage`
    (part of `scripts/release-gate.sh`) fails on a damage miss, a composition difference or a bad frame. It
    found the Find panel's typing damage 12 px short of its shadow (blur 40 reaches 60 px), now fixed.
-4. **Presentation boundary**: no needless full-buffer copies between `desktopd`, the kernel and the
-   driver; precise damage at each step; device-specific work stays in the display driver.
-5. **Application surfaces**: shared buffers with commit and release semantics and validation (in the
-   spirit of Wayland), once the internal model is stable.
+4. **Presentation boundary**: done 2026-12-16. Each step copies only what changed. Each step is counted,
+   and `display` shows the counts:
+   ```
+   presentation: N frame(s), M of them the whole screen (F as the kernel's copy was new, Z magnified)
+   copied: A KiB from desktopd, B KiB to the screen, C KiB to the device (the whole screen every frame: W KiB)
+   pictures: P KiB copied once, from the decoder straight to desktopd
+   ```
+   - **desktopd → kernel**: only the reported rectangles (whole screen only for a new copy: first frame,
+     new size, or a restarted `desktopd`).
+   - **kernel → screen**: the same rectangles (whole screen while the magnifier is on).
+   - **screen → device**: a RAM screen's driver is told the same rectangles (`screen` op 3).
+   - **Player pictures**: they used to go from `mediad`'s slot into a kernel buffer and then into
+     `desktopd`, two full copies through ring 0 per picture. Now `proc::transfer` copies them once,
+     page by page, from one process's memory straight into the other's, with no kernel buffer. `mediad`
+     gets the slot back (`frame_taken`) only after that copy.
+   - `peek`, `poke` and `transfer` copy at most 64 KiB per hold of the scheduler lock. A whole-screen copy
+     (4 MB at 1280x800) used to hold it, with interrupts off, from start to end.
+
+   QEMU checks: after the Player clips (boot 9), pictures were copied straight to desktopd and less than the
+   whole screen was copied every frame. With virtio-gpu (boot 10), the device was sent something, but less
+   than the whole screen every frame.
+5. **Application surfaces**: done 2026-12-16 (ABI 1.15, `CALL_SURFACE`). Ordinary programs can open windows.
+   - **Create**: a program asks for a surface of `w` x `h` pixels (at most 1024 a side; 4 per program, 16 in
+     all). `desktopd` opens a window and keeps a pixel buffer of that size, at a fixed address.
+   - **Commit**: the program draws into its own buffer and commits it with the rectangles that changed (at
+     most 16, clipped to the surface; none means all). The kernel copies just those rows straight from the
+     program's memory into `desktopd`'s buffer (`proc::transfer`), then tells `desktopd`. The window is drawn
+     again and only what changed is damaged.
+   - **Release**: when the call returns, the desktop has the pixels and the buffer is released; the program
+     may draw again. The program is blocked in the call while its buffer is read, so a commit never shows a
+     half-drawn picture.
+   - **Validation**: the kernel checks the size, title, counts, rectangles, that the buffer is readable
+     (`Fault`), that the surface belongs to the caller (`NoEnt`), and that the caller is the person at the
+     screen (`Perm`). The desktop running in the kernel takes no program windows (`NoSys`).
+   - **Input**: keys and clicks in the focused window, and the person closing it, arrive as `SURF_MSG`
+     messages from pid 0. A surface goes when it is destroyed, when its window is closed, when its program
+     ends, and when `desktopd` is replaced (also on a switch to another person's session).
+   - **Tests**: QEMU `display` (`app_surfaces`). `surfdemo` checks the refusals, then: its pixels are shown;
+     a key reaches it and its 32x32 commit changes only that square on the screen; a click arrives in window
+     coordinates; the window goes when closed by the person, destroyed by the program, or when the program is
+     ended. `aurora-preview damage` opens, commits, types into and closes a surface with the damage check on.
+
+   Not yet: shared buffers (the commit is one copy, as with a Wayland SHM buffer); resizing a surface;
+   windows surviving a session switch; text input methods.
+
+   Also found in this stage: the test image built the SSE `desktopd` without the `test-units` feature, so
+   its damage and composition checks never ran in QEMU. Only the host preview tested them. `build-media.sh`
+   now passes the same features to that build. Test images also name where each whole-screen frame came from
+   (`damage: whole screen from desktop.rs:N`, by `#[track_caller]`). That trace led to precise damage for
+   focus changes, opening and closing Find, closing windows and app state changes (`mark`). In boot 9,
+   whole-screen frames fell from 60 of 161 to 40 of 152.
 6. **Advanced output**: extended displays, frame pacing, animation scheduling, optional GPU
    acceleration, and effects that can each be turned off.

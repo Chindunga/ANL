@@ -128,6 +128,10 @@ pub fn pio(pid: u32, port: u64, op: u64, val: u64) -> u64 {
     }
 }
 
+fn to_device(x0: u32, y0: u32, x1: u32, y1: u32) {
+    crate::video::stats::add(&crate::video::stats::DEVICE, x1.saturating_sub(x0) as u64 * y1.saturating_sub(y0) as u64 * 4);
+}
+
 /// `screen` ops 1 and 2 (op 0 is served by the kernel task).
 pub fn screen(pid: u32, op: u64) -> u64 {
     if !GRANTS.lock().iter().any(|g| g.pid == pid && g.display) { return u64::MAX; }
@@ -137,7 +141,7 @@ pub fn screen(pid: u32, op: u64) -> u64 {
             if s.reset { s.reset = false; return 1 << 63; }
             s.regions.clear();
             match s.damage.take() {
-                Some((x0, y0, x1, y1)) => { s.flushes += 1; (x0 as u64) | (y0 as u64) << 16 | (x1 as u64) << 32 | (y1 as u64) << 48 }
+                Some((x0, y0, x1, y1)) => { s.flushes += 1; to_device(x0, y0, x1, y1); (x0 as u64) | (y0 as u64) << 16 | (x1 as u64) << 32 | (y1 as u64) << 48 }
                 None => 0,
             }
         }
@@ -148,13 +152,14 @@ pub fn screen(pid: u32, op: u64) -> u64 {
             let Some(r) = next else {
                 // Damage recorded only as the rectangle (after a wake from sleep).
                 return match s.damage.take() {
-                    Some((x0, y0, x1, y1)) => { s.flushes += 1; (x0 as u64) | (y0 as u64) << 16 | (x1 as u64) << 32 | (y1 as u64) << 48 }
+                    Some((x0, y0, x1, y1)) => { s.flushes += 1; to_device(x0, y0, x1, y1); (x0 as u64) | (y0 as u64) << 16 | (x1 as u64) << 32 | (y1 as u64) << 48 }
                     None => 0,
                 };
             };
             if s.regions.is_full() { s.regions.clear(); } else { s.regions.remove_first(); }
             if s.regions.is_empty() { s.damage = None; }
             s.flushes += 1;
+            to_device(r.x0, r.y0, r.x1, r.y1);
             (r.x0 as u64) | (r.y0 as u64) << 16 | (r.x1 as u64) << 32 | (r.y1 as u64) << 48
         }
         2 => { s.owner = pid; 0 }

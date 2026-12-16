@@ -252,6 +252,22 @@ fn damage(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
     for k in 1..=6 { let r = ev(d, s, Event::Pointer { x: 900 - k * 40, y: 172 + k * 10 }); step(d, "drag", r); }
     let r = ev(d, s, Event::Button(false)); step(d, "release", r);
     let r = d.print(&["output under an overlapping window".into()]); step(d, "print under", r);
+    let mut surf_bad = 0u64;
+    // A program's window (app surface): open, commit all, type into it, commit a small part, close.
+    let (sw, sh) = (200usize, 120usize);
+    let addr = d.surface_new(7, sw, sh, "Surface demo").expect("a surface");
+    let px = unsafe { core::slice::from_raw_parts_mut(addr as *mut u32, sw * sh) };
+    step(d, "surface open", Redraw::Full);
+    for p in px.iter_mut() { *p = 0x2060C0; }
+    let r = d.surface_commit(7); step(d, "surface commit", r);
+    let r = ev(d, s, Event::Key(Key::Char('x'))); step(d, "surface key", r);
+    let evs = core::mem::take(&mut d.surface_events);
+    if evs != vec![(7, aurora_gfx::sysabi::SURF_EV_KEY, 'x' as i32, 0)] { surf_bad += 1; println!("FAIL: surface key gave {evs:?}"); }
+    for y in 10..30 { for x in 10..30 { px[y * sw + x] = 0xFFFFFF; } }
+    let r = d.surface_commit(7); step(d, "surface part", r);
+    let r = ev(d, s, Event::Key(Key::CloseWindow)); step(d, "surface close", r);
+    let evs = core::mem::take(&mut d.surface_events);
+    if evs != vec![(7, aurora_gfx::sysabi::SURF_EV_CLOSED, 0, 0)] { surf_bad += 1; println!("FAIL: surface close gave {evs:?}"); }
     d.set_theme(true); step(d, "theme", Redraw::Full);
     let r = ev(d, s, Event::Key(Key::Lock)); step(d, "lock", r);
     d.set_clock("Sun 29 Nov  08:42".into()); step(d, "clock locked", Redraw::Full);
@@ -259,5 +275,5 @@ fn damage(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
     println!("damage: {frames} frames, {partial} with partial damage, {} kpixels copied (whole screen each time: {} kpixels), {} check misses, {bad} bad frames",
         copied / 1000, frames * (w * h) as u64 / 1000, d.comp.misses);
     println!("compose: {} kpixels composed in all", d.comp.composed_px / 1000);
-    if bad > 0 || d.comp.misses > 0 { 1 } else { 0 }
+    if bad > 0 || surf_bad > 0 || d.comp.misses > 0 { 1 } else { 0 }
 }

@@ -3294,44 +3294,87 @@ pub fn app_of(pid: u32) -> Option<(String, u16)> {
     without_interrupts(|| { let mut s = SCHED.lock(); find(&mut s, pid).map(|t| (text(&t.name), t.declared)) })
 }
 
+/// How much one hold of the scheduler lock copies, at most: a picture or a whole screen is copied in pieces,
+/// so other CPUs are not kept from scheduling (and this one from its interrupts) for the whole copy.
+const COPY_CHUNK: usize = 64 * 1024;
+
 /// Copies `out.len()` bytes at `addr` out of process `pid`'s memory, a page at a time. False if the
 /// process is gone or a page is not mapped.
 pub fn peek(pid: u32, addr: u64, out: &mut [u8]) -> bool {
-    without_interrupts(|| {
-        let mut s = SCHED.lock();
-        let Some(t) = find(&mut s, pid) else { return false };
-        if t.state == State::Dead { return false; }
-        let Some(sp) = t.sp() else { return false };
-        let mut done = 0;
-        while done < out.len() {
-            let va = addr.wrapping_add(done as u64);
-            let n = ((4096 - (va & 0xFFF)) as usize).min(out.len() - done);
-            let Some(pa) = sp.translate(va) else { return false };
-            unsafe { core::ptr::copy_nonoverlapping(pa as *const u8, out[done..].as_mut_ptr(), n) };
-            done += n;
-        }
-        true
-    })
+    let mut done = 0;
+    while done < out.len() {
+        let end = (done + COPY_CHUNK).min(out.len());
+        let ok = without_interrupts(|| {
+            let mut s = SCHED.lock();
+            let Some(t) = find(&mut s, pid) else { return false };
+            if t.state == State::Dead { return false; }
+            let Some(sp) = t.sp() else { return false };
+            while done < end {
+                let va = addr.wrapping_add(done as u64);
+                let n = ((4096 - (va & 0xFFF)) as usize).min(end - done);
+                let Some(pa) = sp.translate(va) else { return false };
+                unsafe { core::ptr::copy_nonoverlapping(pa as *const u8, out[done..].as_mut_ptr(), n) };
+                done += n;
+            }
+            true
+        });
+        if !ok { return false; }
+    }
+    true
 }
 
 /// Copies `data` into process `pid`'s memory at `addr`, a page at a time; every page must be mapped writable.
 pub fn poke(pid: u32, addr: u64, data: &[u8]) -> bool {
-    without_interrupts(|| {
-        let mut s = SCHED.lock();
-        let Some(t) = find(&mut s, pid) else { return false };
-        if t.state == State::Dead { return false; }
-        let Some(sp) = t.sp() else { return false };
-        let mut done = 0;
-        while done < data.len() {
-            let va = addr.wrapping_add(done as u64);
-            let n = ((4096 - (va & 0xFFF)) as usize).min(data.len() - done);
-            let Some(pa) = sp.translate_w(va) else { return false };
-            unsafe { core::ptr::copy_nonoverlapping(data[done..].as_ptr(), pa as *mut u8, n) };
-            done += n;
-        }
-        true
-    })
+    let mut done = 0;
+    while done < data.len() {
+        let end = (done + COPY_CHUNK).min(data.len());
+        let ok = without_interrupts(|| {
+            let mut s = SCHED.lock();
+            let Some(t) = find(&mut s, pid) else { return false };
+            if t.state == State::Dead { return false; }
+            let Some(sp) = t.sp() else { return false };
+            while done < end {
+                let va = addr.wrapping_add(done as u64);
+                let n = ((4096 - (va & 0xFFF)) as usize).min(end - done);
+                let Some(pa) = sp.translate_w(va) else { return false };
+                unsafe { core::ptr::copy_nonoverlapping(data[done..].as_ptr(), pa as *mut u8, n) };
+                done += n;
+            }
+            true
+        });
+        if !ok { return false; }
+    }
+    true
 }
+
+/// Copies `len` bytes from process `from`'s memory at `src` straight into process `to`'s at `dst` (one copy,
+/// no kernel buffer). Every source page must be mapped, every destination page mapped writable.
+pub fn transfer(from: u32, src: u64, to: u32, dst: u64, len: usize) -> bool {
+    if from == to { return false; }
+    let mut done = 0;
+    while done < len {
+        let end = (done + COPY_CHUNK).min(len);
+        let ok = without_interrupts(|| {
+            let mut s = SCHED.lock();
+            while done < end {
+                let (sv, dv) = (src.wrapping_add(done as u64), dst.wrapping_add(done as u64));
+                let n = ((4096 - (sv & 0xFFF)) as usize).min((4096 - (dv & 0xFFF)) as usize).min(end - done);
+                let Some(t) = find(&mut s, from).filter(|t| t.state != State::Dead) else { return false };
+                let Some(sa) = t.sp().and_then(|sp| sp.translate(sv)) else { return false };
+                let Some(t) = find(&mut s, to).filter(|t| t.state != State::Dead) else { return false };
+                let Some(da) = t.sp().and_then(|sp| sp.translate_w(dv)) else { return false };
+                unsafe { core::ptr::copy_nonoverlapping(sa as *const u8, da as *mut u8, n) };
+                done += n;
+            }
+            true
+        });
+        if !ok { return false; }
+    }
+    COPIED.fetch_add(len as u64, Ordering::Relaxed);
+    true
+}
+/// Bytes moved by [`transfer`] (straight process-to-process copies).
+pub static COPIED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Takes the lines process `pid` has written so far (they do not reach the kernel log).
 pub fn take_lines(pid: u32) -> Vec<String> {

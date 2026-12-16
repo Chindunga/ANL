@@ -1,0 +1,85 @@
+//! An app window (ABI 1.15 `CALL_SURFACE`): checks what the kernel refuses, then opens a 320x200 window,
+//! fills it, and answers input. A key draws a square and commits only that square; a click draws a dot there;
+//! `q` destroys the window and exits; the person closing the window ends it too. Gives up after a minute
+//! without input.
+#![no_std]
+#![no_main]
+use aurora_userland::*;
+use aurora_userland::sysabi::Errno;
+entry!(main);
+
+const W: usize = 320;
+const H: usize = 200;
+const BLUE: u32 = 0x0020_60C0;
+static mut PX: [u32; W * H] = [0; W * H];
+
+fn px() -> &'static mut [u32; W * H] { unsafe { &mut *core::ptr::addr_of_mut!(PX) } }
+
+fn fill(x0: usize, y0: usize, x1: usize, y1: usize, c: u32) {
+    let p = px();
+    for y in y0..y1.min(H) { for x in x0..x1.min(W) { p[y * W + x] = c; } }
+}
+
+fn main() -> i32 {
+    let (mut ok, mut bad) = (0u64, 0u64);
+    let mut check = |what: &str, good: bool| { if good { ok += 1 } else { bad += 1; Line::new().s("surfdemo: check failed: ").s(what).say(); } };
+    check("a surface wider than 1024 is refused", surface_create(2000, 10, "too wide") == Err(Errno::Inval));
+    let id = match surface_create(W as u32, H as u32, "Surface demo") {
+        Ok(id) => id,
+        Err(e) => { Line::new().s("surfdemo: no window: errno ").i(e as i64).say(); return 1; }
+    };
+    check("a commit to a surface that is not ours fails", surface_commit(id + 1000, px(), &[]) == Err(Errno::NoEnt));
+    check("a commit from an unmapped buffer fails", surface_commit_raw(id, 0x1000, &[]) == Err(Errno::Fault));
+    let extra: [Result<u32, Errno>; 3] = [surface_create(8, 8, "a"), surface_create(8, 8, "b"), surface_create(8, 8, "c")];
+    check("four surfaces per program", extra.iter().all(|r| r.is_ok()));
+    check("a fifth is refused", surface_create(8, 8, "d") == Err(Errno::NoMem));
+    for r in extra.iter().flatten() { check("destroy", surface_destroy(*r).is_ok()); }
+    check("a destroyed surface is gone", extra[0].map_or(false, |e| surface_destroy(e) == Err(Errno::NoEnt)));
+    Line::new().s("surfdemo: checks ").u(ok).s(" passed, ").u(bad).s(" failed").say();
+
+    fill(0, 0, W, H, BLUE);
+    if let Err(e) = surface_commit(id, px(), &[]) { Line::new().s("surfdemo: first commit failed: errno ").i(e as i64).say(); return 1; }
+    Line::new().s("surfdemo: shown as surface ").u(id as u64).s(" (").u(W as u64).s("x").u(H as u64).s(", blue)").say();
+    let (mut keys, mut commits) = (0usize, 1u64);
+    let mut idle = 0u64;
+    let mut msg = [0u8; 64];
+    while idle < 60_000 {
+        let Ok((from, n)) = msg_recv_wait(&mut msg, 250) else { idle += 250; continue };
+        let Some((sid, kind, a, b)) = surface_event(&msg[4..4 + n]).filter(|_| from == 0) else { continue };
+        if sid != id { continue; }
+        idle = 0;
+        match kind {
+            sysabi::SURF_EV_KEY => {
+                if a == 'q' as i32 {
+                    let _ = surface_destroy(id);
+                    Line::new().s("surfdemo: quit after ").u(commits).s(" commit(s)").say();
+                    return 0;
+                }
+                let (x, y) = (8 + (keys % 8) * 38, 8 + (keys / 8 % 5) * 38);
+                keys += 1;
+                fill(x, y, x + 32, y + 32, 0x00FF_FFFF);
+                let r = (x as u16, y as u16, (x + 32) as u16, (y + 32) as u16);
+                if surface_commit(id, px(), &[r]).is_ok() { commits += 1; }
+                let c = char::from_u32(a as u32).unwrap_or('?');
+                let mut b = [0u8; 4];
+                Line::new().s("surfdemo: key ").s(c.encode_utf8(&mut b)).s(", commit ").u(commits).s(" (32x32 at ").u(x as u64).s(",").u(y as u64).s(")").say();
+            }
+            sysabi::SURF_EV_SPECIAL => { Line::new().s("surfdemo: special key ").i(a as i64).say(); }
+            sysabi::SURF_EV_CLICK => {
+                let (x, y) = (a.max(0) as usize, b.max(0) as usize);
+                fill(x.saturating_sub(3), y.saturating_sub(3), x + 3, y + 3, 0x00E0_3030);
+                let r = (x.saturating_sub(3) as u16, y.saturating_sub(3) as u16, (x + 3).min(W) as u16, (y + 3).min(H) as u16);
+                if surface_commit(id, px(), &[r]).is_ok() { commits += 1; }
+                Line::new().s("surfdemo: click ").i(a as i64).s(",").i(b as i64).say();
+            }
+            sysabi::SURF_EV_CLOSED => {
+                Line::new().s("surfdemo: closed by the person at the screen after ").u(commits).s(" commit(s)").say();
+                return 0;
+            }
+            _ => {}
+        }
+    }
+    let _ = surface_destroy(id);
+    say("surfdemo: no input for a minute; closing\n");
+    0
+}

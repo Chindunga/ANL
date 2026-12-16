@@ -29,6 +29,13 @@ pub enum Cmd {
     PicRoom(u64),
     /// One playback step; a new picture (`frame` = width, height) is already at `pic_addr`.
     Media { frame: Option<(u32, u32)>, pos_ms: u64, playing: bool, ended: bool, presented: u64, dropped: u64, levels: Option<Vec<f32>>, error: Option<String>, audio_failed: bool },
+    /// A program's surface `id` (`CALL_SURFACE`): a window of `w` x `h` pixels. The outcome's `surface_addr`
+    /// says where its pixels go (0: refused).
+    SurfaceNew { id: u32, w: u32, h: u32, title: String },
+    /// The kernel copied new pixels of surface `id` into its buffer.
+    SurfaceCommit(u32),
+    /// Surface `id` is gone (destroyed, or its program ended).
+    SurfaceGone(u32),
 }
 
 /// What one command changed, for the kernel's event loop.
@@ -51,11 +58,21 @@ pub struct Outcome {
     /// After `Render`: the rectangles that changed (x0, y0, x1, y1), at most `damage::MAX_RECTS`; the whole
     /// screen when everything did.
     pub damage: Vec<(u32, u32, u32, u32)>,
+    /// After `SurfaceNew`: the address of the surface's pixel buffer in `desktopd` (0: refused).
+    pub surface_addr: u64,
+    /// Input for program windows: (surface id, kind, a, b) as in `CALL_SURFACE`.
+    pub surface_events: Vec<(u32, u32, u32, u32)>,
 }
 
 impl Wire for App {
-    fn put(&self, w: &mut W) { w.u8(App::ALL.iter().position(|a| a == self).unwrap_or(0) as u8); }
-    fn get(r: &mut R) -> Option<Self> { App::ALL.get(r.u8()? as usize).copied() }
+    fn put(&self, w: &mut W) {
+        match self { App::Client(slot) => { w.u8(0x80 | slot); } a => { w.u8(App::ALL.iter().position(|b| b == a).unwrap_or(0) as u8); } }
+    }
+    fn get(r: &mut R) -> Option<Self> {
+        let v = r.u8()?;
+        if v & 0x80 != 0 { return Some(App::Client(v & 0x7F)); }
+        App::ALL.get(v as usize).copied()
+    }
 }
 impl Wire for MediaCtl {
     fn put(&self, w: &mut W) { w.u8(match self { MediaCtl::Toggle => 0, MediaCtl::Stop => 1 }); }
@@ -129,6 +146,9 @@ impl Wire for Cmd {
                 w.u8(15); frame.put(w); pos_ms.put(w); playing.put(w); ended.put(w); presented.put(w); dropped.put(w);
                 levels.put(w); error.put(w); audio_failed.put(w);
             }
+            Cmd::SurfaceNew { id, w: sw, h, title } => { w.u8(16); id.put(w); sw.put(w); h.put(w); title.put(w); }
+            Cmd::SurfaceCommit(id) => { w.u8(17); id.put(w); }
+            Cmd::SurfaceGone(id) => { w.u8(18); id.put(w); }
         }
     }
     fn get(r: &mut R) -> Option<Self> {
@@ -140,6 +160,8 @@ impl Wire for Cmd {
             11 => Cmd::IdleReset, 12 => Cmd::Render, 13 => Cmd::UpdateCursor, 14 => Cmd::PicRoom(r.get()?),
             15 => Cmd::Media { frame: r.get()?, pos_ms: r.get()?, playing: r.get()?, ended: r.get()?, presented: r.get()?, dropped: r.get()?,
                 levels: r.get()?, error: r.get()?, audio_failed: r.get()? },
+            16 => Cmd::SurfaceNew { id: r.get()?, w: r.get()?, h: r.get()?, title: r.get()? },
+            17 => Cmd::SurfaceCommit(r.get()?), 18 => Cmd::SurfaceGone(r.get()?),
             _ => return None,
         })
     }
@@ -149,10 +171,12 @@ impl Wire for Outcome {
     fn put(&self, w: &mut W) {
         self.redraw.put(w); self.rect.put(w); self.media.put(w); self.cursor.0.put(w); self.cursor.1.put(w); self.zoom.put(w);
         self.locked.put(w); self.last_input.put(w); self.status.put(w); self.trace.put(w); self.media_requests.put(w); self.damage.put(w);
+        self.surface_addr.put(w); self.surface_events.put(w);
     }
     fn get(r: &mut R) -> Option<Self> {
         Some(Outcome { redraw: r.get()?, rect: r.get()?, media: r.get()?, cursor: (r.get()?, r.get()?), zoom: r.get()?, locked: r.get()?,
-            last_input: r.get()?, status: r.get()?, trace: r.get()?, media_requests: r.get()?, damage: r.get()? })
+            last_input: r.get()?, status: r.get()?, trace: r.get()?, media_requests: r.get()?, damage: r.get()?,
+            surface_addr: r.get()?, surface_events: r.get()? })
     }
 }
 impl Wire for (u32, u32, u32, u32) {
@@ -182,6 +206,9 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
         Cmd::IdleReset => { d.idle_ms = 0; Redraw::None }
         Cmd::Render => { d.render(); o.damage = d.take_damage().iter().map(|r| r.tuple()).collect(); o.status = d.status(); Redraw::None }
         Cmd::UpdateCursor => { o.rect = Some(rect32(d.update_cursor())); Redraw::None }
+        Cmd::SurfaceNew { id, w, h, title } => { o.surface_addr = d.surface_new(id, w as usize, h as usize, &title).unwrap_or(0); Redraw::Full }
+        Cmd::SurfaceCommit(id) => d.surface_commit(id),
+        Cmd::SurfaceGone(id) => { d.surface_gone(id); Redraw::Full }
         Cmd::Media { frame, pos_ms, playing, ended, presented, dropped, levels, error, audio_failed } => {
             let px = frame.and_then(|(w, h)| { let n = w as usize * h as usize; (n <= pic.len()).then(|| (&pic[..n], w as usize, h as usize)) });
             let t = MediaTick { frame: px, pos_ms, playing, ended, presented, dropped, levels: levels.as_deref(), error: error.as_deref(), audio_failed };
@@ -200,6 +227,7 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
     o.last_input = d.last_input();
     o.trace = core::mem::take(&mut d.trace);
     o.media_requests = core::mem::take(&mut d.media_requests);
+    o.surface_events = core::mem::take(&mut d.surface_events).into_iter().map(|(id, k, a, b)| (id, k as u32, a as u32, b as u32)).collect();
     o
 }
 
@@ -224,6 +252,7 @@ mod tests {
             Cmd::Event(Event::Button(true)), Cmd::Tick(5), Cmd::Print(vec!["a".into()]), Cmd::ShellEffects(vec![Effect::Lock]),
             Cmd::Resume { now_ms: 7, fresh: true }, Cmd::Close(App::Player), Cmd::Carry { cursor: (1, 2), zoom: 3 }, Cmd::Render,
             Cmd::Media { frame: Some((2, 2)), pos_ms: 9, playing: true, ended: false, presented: 1, dropped: 0, levels: Some(vec![0.5]), error: None, audio_failed: false },
+            Cmd::SurfaceNew { id: 3, w: 320, h: 200, title: "demo".into() }, Cmd::SurfaceCommit(3), Cmd::SurfaceGone(3), Cmd::Close(App::Client(2)),
         ];
         for c in cmds {
             let mut w = W::new(); c.put(&mut w);
@@ -234,7 +263,8 @@ mod tests {
             assert_eq!(w.0, w2.0);
         }
         let o = Outcome { redraw: 2, rect: Some((1, 2, 3, 4)), media: 1, cursor: (5, -6), zoom: 2, locked: true, last_input: 77,
-            status: "s".into(), trace: vec!["t".into()], media_requests: vec![MediaCtl::Stop], damage: vec![(0, 0, 8, 8), (9, 9, 10, 10)] };
+            status: "s".into(), trace: vec!["t".into()], media_requests: vec![MediaCtl::Stop], damage: vec![(0, 0, 8, 8), (9, 9, 10, 10)],
+            surface_addr: 0x1000, surface_events: vec![(3, 1, 'q' as u32, 0), (3, 3, 5, (-1i32) as u32)] };
         let mut w = W::new(); o.put(&mut w);
         assert_eq!(Outcome::get(&mut R::new(&w.0)), Some(o));
         assert!(Cmd::get(&mut R::new(&[99])).is_none());

@@ -467,6 +467,65 @@ pub fn fs_unwatch(h: u32) -> Result<(), Errno> {
     file_request(sysabi::CALL_UNWATCH, &[dec(h as u64, &mut b)])
 }
 
+/// App surfaces (ABI 1.15, `CALL_SURFACE`): sends a surface request and reads its status line: `ok`, `ok <n>`
+/// (returns n, 0 for a plain `ok`), or an errno.
+fn surface_request(req: &[u8]) -> Result<u32, Errno> {
+    let mut out = [0u8; 256];
+    let got = call_result(req, &mut out)?.min(out.len());
+    let body = &out[..got];
+    let Some(z) = body.iter().position(|&b| b == 0) else { return Err(Errno::Inval) };
+    let line = &body[z + 1..];
+    let line = line.strip_prefix(&[3u8][..]).unwrap_or(line);
+    if let Some(rest) = line.strip_prefix(b"ok") {
+        return Ok(rest.iter().skip_while(|b| **b == b' ').take_while(|b| b.is_ascii_digit()).fold(0u32, |v, b| v * 10 + (b - b'0') as u32));
+    }
+    let num = line.iter().take_while(|b| b.is_ascii_digit()).fold(0u64, |v, b| v * 10 + (b - b'0') as u64);
+    Err(Errno::from_ret(num.wrapping_neg()).unwrap_or(Errno::Inval))
+}
+/// A window of `w` x `h` pixels titled `title`; returns its surface id.
+pub fn surface_create(w: u32, h: u32, title: &str) -> Result<u32, Errno> {
+    let mut req = [0u8; 6 + sysabi::SURF_TITLE_MAX + 16];
+    let t = title.as_bytes();
+    if t.len() > req.len() - 6 { return Err(Errno::Inval); }
+    req[0] = sysabi::CALL_SURFACE; req[1] = sysabi::SURF_CREATE;
+    req[2..4].copy_from_slice(&(w.min(u16::MAX as u32) as u16).to_le_bytes());
+    req[4..6].copy_from_slice(&(h.min(u16::MAX as u32) as u16).to_le_bytes());
+    req[6..6 + t.len()].copy_from_slice(t);
+    surface_request(&req[..6 + t.len()])
+}
+/// Shows `pixels` (`w` x `h`, 0x00RRGGBB, row by row) in surface `id`; `changed` lists the parts that differ
+/// from the last commit as (x0, y0, x1, y1), empty for all of it. When this returns, the desktop has the pixels
+/// and the buffer may be drawn into again.
+pub fn surface_commit(id: u32, pixels: &[u32], changed: &[(u16, u16, u16, u16)]) -> Result<(), Errno> {
+    surface_commit_raw(id, pixels.as_ptr() as u64, changed)
+}
+/// As [`surface_commit`] with the buffer's address as a number (for tests of the kernel's checks).
+pub fn surface_commit_raw(id: u32, addr: u64, changed: &[(u16, u16, u16, u16)]) -> Result<(), Errno> {
+    let mut req = [0u8; 15 + 8 * sysabi::SURF_RECTS_MAX];
+    if changed.len() > sysabi::SURF_RECTS_MAX { return Err(Errno::Inval); }
+    req[0] = sysabi::CALL_SURFACE; req[1] = sysabi::SURF_COMMIT;
+    req[2..6].copy_from_slice(&id.to_le_bytes());
+    req[6..14].copy_from_slice(&addr.to_le_bytes());
+    req[14] = changed.len() as u8;
+    for (i, r) in changed.iter().enumerate() {
+        let o = 15 + i * 8;
+        for (j, v) in [r.0, r.1, r.2, r.3].iter().enumerate() { req[o + j * 2..o + j * 2 + 2].copy_from_slice(&v.to_le_bytes()); }
+    }
+    surface_request(&req[..15 + 8 * changed.len()]).map(|_| ())
+}
+pub fn surface_destroy(id: u32) -> Result<(), Errno> {
+    let mut req = [0u8; 6];
+    req[0] = sysabi::CALL_SURFACE; req[1] = sysabi::SURF_DESTROY;
+    req[2..6].copy_from_slice(&id.to_le_bytes());
+    surface_request(&req).map(|_| ())
+}
+/// Reads a surface input message (from pid 0): (surface id, kind, a, b), see `sysabi::SURF_EV_*`.
+pub fn surface_event(msg: &[u8]) -> Option<(u32, u8, i32, i32)> {
+    if msg.len() < sysabi::SURF_MSG_LEN || msg[0] != sysabi::SURF_MSG { return None; }
+    let i = |o: usize| i32::from_le_bytes([msg[o], msg[o + 1], msg[o + 2], msg[o + 3]]);
+    Some((u32::from_le_bytes([msg[1], msg[2], msg[3], msg[4]]), msg[5], i(6), i(10)))
+}
+
 /// Sends one request to the kernel system service and waits for the answer.
 /// Sends a request to the kernel's call service; returns the reply's length (0 if the call failed).
 pub fn call(req: &[u8], reply: &mut [u8]) -> usize { call_result(req, reply).unwrap_or(0) }

@@ -16,14 +16,15 @@ uses it, and what tests it. Status as of commit `675281b` plus the main merge, 1
 
 | Interface | Defined in | Version | Stability | Consumers | Tests |
 |---|---|---|---|---|---|
-| System-call table: 75 calls (29 process, 13 memory, 11 IPC, 13 driver, 4 service, 3 time, 2 console) | `abi/syscall.rs` (`SYSCALLS` table, `since()`, `filter_class()`) | ABI 1.14 (`ABI_MINOR`) | Public, except driver calls (driver grant only) | `userland/src/lib.rs`, aush, every program | `aush` host tests on the table; `aurora-abidoc` (10) generates [SYSCALLS.md](SYSCALLS.md); QEMU `sysfuzz` (`abiconf`: 449 checks, `abiold`: 27 checks of frozen ABI 1.0/1.1 behaviour) and `prism` |
+| System-call table: 75 calls (29 process, 13 memory, 11 IPC, 13 driver, 4 service, 3 time, 2 console) | `abi/syscall.rs` (`SYSCALLS` table, `since()`, `filter_class()`) | ABI 1.15 (`ABI_MINOR`) | Public, except driver calls (driver grant only) | `userland/src/lib.rs`, aush, every program | `aush` host tests on the table; `aurora-abidoc` (10) generates [SYSCALLS.md](SYSCALLS.md); QEMU `sysfuzz` (`abiconf`: 449 checks, `abiold`: 27 checks of frozen ABI 1.0/1.1 behaviour) and `prism` |
 | Error codes (`Errno`) and the historic `u64::MAX` failure of pre-1.1 calls | `abi/syscall.rs` | with the ABI | Public | as above | as above |
 | Console ABI (`abi`, console read/write) | `abi/console.rs` | reports `ABI_MINOR` | Public | runtime, aush | QEMU `accessibility` (console ABI checks) |
 | ELF loading (static and static-PIE) | `abi/elf.rs` | none (format fixed by ELF) | Public | kernel loader; host fuzzer | `fuzz` target `elf` |
 | Process trace records (`SYS_TRACE`) | `abi/syscall.rs` (`TraceRecord`) | ABI 1.14 | Public | `trace` program | QEMU `process` |
 | Clock page (vDSO-like data page) | `abi/syscall.rs` | ABI 1.7 | Public | runtime `clock_page()` | QEMU `prism` |
+| App surfaces (`CALL_SURFACE`: create, commit with changed rectangles, destroy; input as `SURF_MSG` messages from pid 0) | `abi/syscall.rs`, `kernel/src/surface.rs`, runtime `surface_*` | ABI 1.15 | Public | `surfdemo` | QEMU `display` (`app_surfaces`); `aurora-preview damage` |
 
-**Gaps:** the 1.0 to 1.14 history is recorded in `since()`, but no test runs an old binary against a new
+**Gaps:** the 1.0 to 1.15 history is recorded in `since()`, but no test runs an old binary against a new
 kernel (roadmap 6.3). Extensible structures (trace records, crash reports) carry no per-structure version.
 
 ## 2. Kernel and ring-3 service protocols (internal)
@@ -33,7 +34,7 @@ are untrusted, and the kernel clips and checks them.
 
 | Interface | Defined in | Version | Peer | Tests |
 |---|---|---|---|---|
-| Desktop control block, commands and outcomes | `abi/deskipc.rs`, `gfx/src/remote.rs` | 2 (damage rectangles) | `desktopd` | `aurora-gfx` round-trip test; QEMU main, sessions, task-manager, accessibility |
+| Desktop control block, commands and outcomes | `abi/deskipc.rs`, `gfx/src/remote.rs` | 3 (2: damage rectangles; 3: program windows) | `desktopd` | `aurora-gfx` round-trip test; QEMU main, sessions, task-manager, accessibility |
 | Desktop session calls (`Provider`, 42 methods) | `gfx/src/provider.rs`, `gfx/src/wire.rs` | with deskipc | kernel answers for `desktopd` | `aurora-gfx` wire tests (mock provider) |
 | File-system service | `abi/fsipc.rs` | 1 | `fsd` (one per foreign volume) | `aurora-vfs` (32); QEMU storage, hotswap |
 | Network service | `abi/netipc.rs` | 1 | `netd` | `netproto` (7), `wgproto` (8); QEMU firewall, vpn, main (DHCP/DNS/HTTP) |

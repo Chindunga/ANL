@@ -76,6 +76,8 @@ pub struct Remote {
     status: String,
     pub trace: Vec<String>,
     pub media_requests: Vec<MediaCtl>,
+    /// Input for program windows, from the outcomes (see `surface.rs`).
+    surface_events: Vec<(u32, u32, u32, u32)>,
 }
 
 impl Remote {
@@ -95,7 +97,7 @@ impl Remote {
         if smp::online() > 1 { proc::set_pin(pid, 0); }
         proc::release(pid);
         let mut r = Remote { pid, ctl: 0, seq: 0, served: 0, pic_cap: 0, back: Canvas::new(1, 1, Default::default()), fresh: true, cursor: ((w / 2) as i32, (h / 2) as i32), zoom: 1,
-            locked: false, last_input: 0, ticked: 0, status: String::new(), trace: Vec::new(), media_requests: Vec::new() };
+            locked: false, last_input: 0, ticked: 0, status: String::new(), trace: Vec::new(), media_requests: Vec::new(), surface_events: Vec::new() };
         proc::kernel_send(pid, &[ipc::MSG_HELLO]);
         let t0 = now_ms();
         while r.ctl == 0 {
@@ -214,6 +216,7 @@ impl Remote {
         if !o.status.is_empty() { self.status = o.status.clone(); }
         self.trace.extend(o.trace.iter().cloned());
         self.media_requests.extend(o.media_requests.iter().copied());
+        self.surface_events.extend(o.surface_events.iter().copied());
         self.pic_cap = c.pic_cap;
         let (w, h) = (c.back_w.min(ipc::SCREEN_MAX_SIDE) as usize, c.back_h.min(ipc::SCREEN_MAX_SIDE) as usize);
         if (self.back.w, self.back.h) != (w, h) && w > 0 && h > 0 { self.back = Canvas::new(w, h, Default::default()); self.fresh = true; }
@@ -226,6 +229,7 @@ impl Remote {
         if c.back_w as usize != w || c.back_h as usize != h || c.back_addr == 0 { return false; }
         let (x1, y1) = (x1.min(w), y1.min(h));
         if x0 >= x1 || y0 >= y1 { return true; }
+        crate::video::stats::add(&crate::video::stats::PULLED, ((x1 - x0) * (y1 - y0) * 4) as u64);
         let px = &mut self.back.px;
         if x0 == 0 && x1 == w {
             // Whole rows: one copy.
@@ -241,16 +245,21 @@ impl Remote {
         true
     }
 
-    /// Hands a Player picture over (more room first if it does not fit).
-    fn give_picture(&mut self, px: &[u32], p: &mut dyn Provider) -> bool {
-        if px.len() as u64 > ipc::PIC_MAX_PIXELS { return false; }
-        if self.pic_cap < px.len() as u64 && self.cmd(Cmd::PicRoom(px.len() as u64), p).is_none() { return false; }
+    /// Hands a Player picture over (more room first if it does not fit): copied once, straight from the
+    /// decoder's slot into `desktopd`'s picture buffer.
+    fn give_picture(&mut self, src: Picture, p: &mut dyn Provider) -> bool {
+        let n = (src.w * src.h) as u64;
+        if n > ipc::PIC_MAX_PIXELS { return false; }
+        if self.pic_cap < n && self.cmd(Cmd::PicRoom(n), p).is_none() { return false; }
         let Some(c) = read_ctl(self.pid, self.ctl) else { return false };
-        if c.pic_cap < px.len() as u64 { return false; }
-        let bytes = unsafe { core::slice::from_raw_parts(px.as_ptr() as *const u8, px.len() * 4) };
-        proc::poke(self.pid, c.pic_addr, bytes)
+        if c.pic_cap < n { return false; }
+        proc::transfer(src.pid, src.addr, self.pid, c.pic_addr, n as usize * 4)
     }
 }
+
+/// A picture in another process's memory (a decoder's slot), `w` x `h` pixels at `addr`.
+#[derive(Clone, Copy)]
+pub struct Picture { pub pid: u32, pub addr: u64, pub w: usize, pub h: usize }
 
 /// The desktop the event loop draws through.
 pub enum Screen { Local(Box<Desktop>), Remote(Remote, u32) }
@@ -349,6 +358,7 @@ impl Screen {
                         }
                     }
                     if rects.is_empty() {
+                        if r.fresh { crate::video::stats::add(&crate::video::stats::FRESH, 1); }
                         if r.pull(0, 0, w, h) { r.fresh = false; }
                         rects.push((0, 0, w, h));
                     }
@@ -382,10 +392,21 @@ impl Screen {
         }
     }
     pub fn back(&self) -> &Canvas { match self { Screen::Local(d) => d.back(), Screen::Remote(r, _) => &r.back } }
-    pub fn media_tick(&mut self, t: MediaTick, p: &mut dyn Provider) -> MediaDraw {
-        if let Screen::Local(d) = self { return d.media_tick(t); }
-        let frame = match (t.frame, &mut *self) {
-            (Some((px, w, h)), Screen::Remote(r, _)) => r.give_picture(px, p).then_some((w as u32, h as u32)),
+    /// One Player step; `pic` is the new picture, if any (`t.frame` is ignored).
+    pub fn media_tick(&mut self, t: MediaTick, pic: Option<Picture>, p: &mut dyn Provider) -> MediaDraw {
+        if let Screen::Local(d) = self {
+            // The kernel's own desktop needs the pixels here.
+            let mut buf = Vec::new();
+            if let Some(pc) = pic {
+                buf.resize(pc.w * pc.h, 0u32);
+                let bytes = unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, buf.len() * 4) };
+                if !proc::peek(pc.pid, pc.addr, bytes) { buf.clear(); }
+            }
+            let t = MediaTick { frame: pic.filter(|_| !buf.is_empty()).map(|pc| (&buf[..], pc.w, pc.h)), ..t };
+            return d.media_tick(t);
+        }
+        let frame = match (pic, &mut *self) {
+            (Some(pc), Screen::Remote(r, _)) => r.give_picture(pc, p).then_some((pc.w as u32, pc.h as u32)),
             _ => None,
         };
         let cmd = Cmd::Media { frame, pos_ms: t.pos_ms, playing: t.playing, ended: t.ended, presented: t.presented, dropped: t.dropped,
@@ -413,6 +434,24 @@ impl Screen {
     }
     pub fn take_media_requests(&mut self) -> Vec<MediaCtl> {
         match self { Screen::Local(d) => core::mem::take(&mut d.media_requests), Screen::Remote(r, _) => core::mem::take(&mut r.media_requests) }
+    }
+    /// The `desktopd` process (None while the desktop runs in the kernel, which takes no program windows).
+    pub fn desktop_pid(&self) -> Option<u32> { match self { Screen::Remote(r, _) => Some(r.pid), Screen::Local(_) => None } }
+    /// A window for surface `id`: where its pixels go in `desktopd` (0 or None: refused).
+    pub fn surface_new(&mut self, id: u32, w: u32, h: u32, title: &str, p: &mut dyn Provider) -> Option<u64> {
+        if matches!(self, Screen::Local(_)) { return None; }
+        self.go(Cmd::SurfaceNew { id, w, h, title: String::from(title) }, p).map(|o| o.surface_addr)
+    }
+    pub fn surface_commit(&mut self, id: u32, p: &mut dyn Provider) -> Redraw {
+        if matches!(self, Screen::Local(_)) { return Redraw::None; }
+        self.go(Cmd::SurfaceCommit(id), p).map_or(Redraw::None, |o| redraw_of(o.redraw))
+    }
+    pub fn surface_gone(&mut self, id: u32, p: &mut dyn Provider) {
+        if matches!(self, Screen::Local(_)) { return; }
+        self.go(Cmd::SurfaceGone(id), p);
+    }
+    pub fn take_surface_events(&mut self) -> Vec<(u32, u32, u32, u32)> {
+        match self { Screen::Remote(r, _) => core::mem::take(&mut r.surface_events), Screen::Local(d) => { d.surface_events.clear(); Vec::new() } }
     }
     /// Ends `desktopd` (a parked session that was signed out).
     pub fn end(&mut self) { if let Screen::Remote(r, _) = self { r.kill(); } }

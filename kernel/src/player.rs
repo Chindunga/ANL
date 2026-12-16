@@ -28,7 +28,9 @@ const OPEN_WAIT_MS: u64 = 5_000;
 const PARSE_WAIT_MS: u64 = 60_000;
 
 /// What the event loop hands to the desktop after one step.
-pub struct Step { pub frame: Option<(Vec<u32>, usize, usize)>, pub pos_ms: u64, pub levels: Option<[f32; BARS]> }
+/// `frame`: the newest picture, still in `mediad`'s slot: (address there, width, height). It is copied straight
+/// to where it is shown (see `udesk::Screen::media_tick`), then handed back with [`Playback::release`].
+pub struct Step { pub frame: Option<(u64, usize, usize)>, pub pos_ms: u64, pub levels: Option<[f32; BARS]> }
 
 pub struct Playback {
     pub path: String,
@@ -59,7 +61,6 @@ pub struct Playback {
     last_step: u64,
     gap_notes: u32,
     gone: bool,
-    frame_buf: Vec<u32>,
 }
 
 fn now_ms() -> u64 { crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10 }
@@ -98,8 +99,7 @@ impl Playback {
         proc::release(pid);
         let mut pb = Playback { path: String::from(path), pid, ctl: 0, playing: false, ended: false, log: Vec::new(), error: None,
             audio_failed: false, video: String::new(), audio: String::new(), dur_ms: 0, flags: 0, presented: 0, dropped: 0, pos_ms: 0,
-            frame_seen: 0, log_seen: 0, levels_seen: 0, sink_seen: 0, cmd_seq: 0, toggles: 0, asked: false, ring_rd: 0, last_step: 0, gap_notes: 0, gone: false,
-            frame_buf: Vec::new() };
+            frame_seen: 0, log_seen: 0, levels_seen: 0, sink_seen: 0, cmd_seq: 0, toggles: 0, asked: false, ring_rd: 0, last_step: 0, gap_notes: 0, gone: false };
         // The path as mediad names the file in its log lines (the end of it, if it is too long for one message).
         let name = path.as_bytes();
         let name = &name[name.len().saturating_sub(sysabi::MSG_MAX - 9)..];
@@ -211,15 +211,11 @@ impl Playback {
             let (w, h) = (c.frame_w, c.frame_h);
             let px = w as u64 * h as u64;
             if w > 0 && h > 0 && w <= ipc::PICTURE_MAX_SIDE && h <= ipc::PICTURE_MAX_SIDE && px <= ipc::PICTURE_MAX_PIXELS {
-                let mut buf = core::mem::take(&mut self.frame_buf);
-                buf.clear();
-                buf.resize(px as usize, 0);
-                let bytes = unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, px as usize * 4) };
-                if proc::peek(self.pid, c.slot_addr[(c.frame_seq % 2) as usize], bytes) { frame = Some((buf, w as usize, h as usize)); }
-                else { self.frame_buf = buf; }
+                frame = Some((c.slot_addr[(c.frame_seq % 2) as usize], w as usize, h as usize));
             }
             self.frame_seen = c.frame_seq;
-            self.put(offset_of!(Ctl, frame_taken), &self.frame_seen.to_le_bytes());
+            // Taken at once unless there is a picture to copy (then once it is copied: `release`).
+            if frame.is_none() { self.release(); }
         }
         // Log lines.
         if c.log_seq.wrapping_sub(self.log_seen) > ipc::LOGS as u32 { self.log_seen = c.log_seq.wrapping_sub(ipc::LOGS as u32); }
@@ -273,7 +269,8 @@ impl Playback {
     }
 
     pub fn stats(&self) -> (u64, u64) { (self.presented, self.dropped) }
-    pub fn recycle(&mut self, buf: Vec<u32>) { self.frame_buf = buf; }
+    /// The picture of the last step has been copied: `mediad` may write its slot again.
+    pub fn release(&mut self) { self.put(offset_of!(Ctl, frame_taken), &self.frame_seen.to_le_bytes()); }
 }
 
 impl Drop for Playback {

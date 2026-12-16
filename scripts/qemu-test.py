@@ -979,6 +979,21 @@ def boot9():
             replay = wait_for(done, n, 30)
             if replay and (sum(map(int, replay.groups()[:2])) != 18 or (aac and int(replay.group(4)))):
                 failures.append(f"player: {name} replay did not process all pictures or had an underrun")
+    # Presentation: pictures went from the decoder straight to desktopd (one copy), and frames copied less
+    # than the whole screen each time.
+    n = q.mark()
+    q.mon("sendkey esc", 0.5)
+    wait_for(r"player: closed", n, 30)
+    q.run("display", r"out: [^\n]*pictures: \d+ KiB copied once")
+    tail = log()[n:]
+    mp = re.search(r"pictures: (\d+) KiB copied once", tail)
+    if mp and int(mp.group(1)) == 0: failures.append("presentation: no picture was copied from the decoder to desktopd")
+    mc = re.search(r"copied: (\d+) KiB from desktopd, (\d+) KiB to the screen, (\d+) KiB to the device \(the whole screen every frame: (\d+) KiB\)", tail)
+    if not mc: failures.append("presentation: display did not report what was copied")
+    else:
+        pulled, shown, _, whole = map(int, mc.groups())
+        print(f"presentation: {pulled} KiB pulled, {shown} KiB presented, whole screen each frame would be {whole} KiB")
+        if pulled >= whole: failures.append(f"presentation: {pulled} KiB copied from desktopd, no less than the whole screen every frame ({whole} KiB)")
     if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("[fail] in boot9 serial log")
     q.quit()
     # Host check: what the emulated sound card played, against the decoder's own output.
@@ -1072,6 +1087,11 @@ def boot10():
     q.run("become admin 0000", r"admin")
     q.run("drivers", r"virtio-gpu\s+\S+\s+" + pid + r"\s+running")
     wait_for(r"out: \s*staged: virtio-gpu-1\.adp", timeout=20)
+    # The driver is told to send only what changed: less than the whole screen every frame.
+    n = q.mark(); q.run("display", r"out: [^\n]*KiB to the device")
+    md = re.search(r"copied: \d+ KiB from desktopd, \d+ KiB to the screen, (\d+) KiB to the device \(the whole screen every frame: (\d+) KiB\)", log()[n:])
+    if not md or int(md.group(1)) == 0 or int(md.group(1)) >= int(md.group(2)):
+        failures.append(f"presentation: virtio-gpu was sent {md.groups() if md else 'nothing reported'} (KiB sent, whole screen every frame)")
     q.run("tasks", r"driver\s+\S+[^\n]*virtio-gpu")
     time.sleep(1.0); q.shot("37-virtio-drivers"); check_lit("37-virtio-drivers")
     # A driver that ends is started again; the screen comes back.
@@ -3147,6 +3167,7 @@ def display_smoke():
                 q.run("display", rf"out: [^\n]*set on the boot volume: {w}x{h} \(applied\)")
                 q.run("display", r"out: [^\n]*modes offered: [^\n]*1024x768")
                 q.shot(f"display-{w}x{h}")
+                if not nxt: app_surfaces(q, require)
                 if nxt:
                     q.run("display mode " + nxt, r"out: [^\n]*only the admin")
                     q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
@@ -3158,6 +3179,60 @@ def display_smoke():
                 q.quit()
     finally:
         if os.path.exists(conf): os.remove(conf)
+
+
+def app_surfaces(q, require):
+    """App windows (ABI 1.15 CALL_SURFACE): a program opens a window, its pixels are shown, keys and clicks reach
+    it, a commit damages only what changed, and the window goes when the person closes it, when the program
+    destroys it, and when the program ends."""
+    def pixel(name, x, y):
+        with open(f"target/shots/{name}.ppm", "rb") as f:
+            assert f.readline().strip() == b"P6"
+            w, h = map(int, f.readline().split()); f.readline()
+            d = f.read()
+        return tuple(d[(y * w + x) * 3:(y * w + x) * 3 + 3])
+    n = q.mark(); q.run("run surfdemo", r"started surfdemo as pid")
+    m = require(r"proc: surfdemo: checks (\d+) passed, (\d+) failed", n, 30)
+    if m.group(2) != "0": failures.append(f"surfaces: {m.group(2)} of the program's checks failed")
+    m = require(r'wm: open app window "Surface demo" 320x200 at (\d+),(\d+) \(surface (\d+)\)', n, 30)
+    x0, y0, sid = map(int, m.groups())
+    require(r"proc: surfdemo: shown as surface", n, 30)
+    require(r'surface: "Surface demo" first commit', n, 30)
+    time.sleep(1.5); q.shot("surface-shown")
+    if pixel("surface-shown", x0 + 200, y0 + 150) != (0x20, 0x60, 0xC0):
+        failures.append(f"surfaces: the window does not show the program's pixels (at {x0 + 200},{y0 + 150}: {pixel('surface-shown', x0 + 200, y0 + 150)})")
+    # A key reaches the program; its commit changes only a 32x32 square, and only that much is composed.
+    k = q.mark(); q.mon("sendkey a", 0.3)
+    require(r"proc: surfdemo: key a, commit 2 \(32x32 at 8,8\)", k, 15)
+    time.sleep(1.0); q.shot("surface-key")
+    if pixel("surface-key", x0 + 24, y0 + 24) != (0xFF, 0xFF, 0xFF): failures.append("surfaces: the committed square is not shown")
+    if pixel("surface-key", x0 + 200, y0 + 150) != (0x20, 0x60, 0xC0): failures.append("surfaces: the rest of the window changed")
+    # The window's body changed in exactly the committed square (Terminal, under it, scrolls with the program's
+    # own output line in the same frame, so the frame as a whole is larger).
+    if not re.search(r"compose: App body changed in 32x32 of 320x\d+", log()[k:]): failures.append("surfaces: the 32x32 commit did not damage just 32x32 of the window")
+    # A click in the content arrives in the window's own coordinates.
+    k = q.mark(); q.click(x0 + 100, y0 + 120)
+    mc = require(r"proc: surfdemo: click (-?\d+),(-?\d+)", k, 15)
+    if abs(int(mc.group(1)) - 100) > 3 or abs(int(mc.group(2)) - 120) > 3: failures.append(f"surfaces: a click at 100,120 arrived as {mc.group(1)},{mc.group(2)}")
+    # The person closes the window: the program is told, the surface is gone.
+    k = q.mark(); q.mon("sendkey alt-f4", 0.3)
+    require(r'wm: closed app window "Surface demo"', k, 15)
+    require(r"proc: surfdemo: closed by the person at the screen", k, 15)
+    require(rf"\[ ok \] surface: {sid} of pid \d+ gone", k, 15)
+    # The program destroys its window ('q').
+    n = q.mark(); q.click(100, 300); q.run("run surfdemo", r"started surfdemo as pid")
+    require(r"proc: surfdemo: shown as surface", n, 30)
+    k = q.mark(); q.mon("sendkey q", 0.3)
+    require(r"proc: surfdemo: quit after 1 commit\(s\)", k, 15)
+    require(r'wm: app window "Surface demo" gone', k, 15)
+    # The program ends while its window is open: the window goes.
+    n = q.mark(); q.click(100, 300); q.run("run surfdemo", r"started surfdemo as pid (\d+)")
+    pid = re.search(r"started surfdemo as pid (\d+)", log()[n:]).group(1)
+    require(r"proc: surfdemo: shown as surface", n, 30)
+    k = q.mark(); q.click(100, 300); q.run(f"end {pid}")
+    require(rf"\[ ok \] surface: \d+ of pid {pid} gone", k, 15)
+    require(r'wm: app window "Surface demo" gone', k, 15)
+    q.run("display", r"out: [^\n]*app surfaces: 0 open, 12 created, \d+ commit\(s\), \d+ refused")
 
 
 ADMIN_PIN, WRONG_ADMIN_PIN = "0000", "9999"
