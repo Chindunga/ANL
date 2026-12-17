@@ -1,0 +1,336 @@
+//! The AuroraOS application SDK, system side (roadmap 11.2). An app implements [`App`] and calls [`run`]:
+//! the runner opens its window, follows the lifecycle, turns the kernel's messages into input events,
+//! keeps the controls ([`appkit::ui`]) drawn, submits only what changed (the ABI 1.21 surface contract),
+//! shows the file dialog, and gives the app the system's services through [`Cx`]: the clipboard,
+//! notifications, appearance, sound, files and the network. `docs/SDK.md` is the guide.
+//!
+//! Everything here uses documented calls only (`CALL_SURFACE`, the file calls, `CALL_NET_*`); nothing
+//! reaches into the desktop. On a system older than ABI 1.22 the services the system lacks answer
+//! `Errno::NoSys` and the rest works (see [`appkit::compat`]).
+#![no_std]
+extern crate alloc;
+use aurora_userland::sysabi::{self, Errno};
+use aurora_userland::*;
+use alloc::string::String;
+use alloc::vec::Vec;
+pub use appkit;
+use appkit::compat::Features;
+use appkit::dialog::{FileDialog, Mode, Step};
+use appkit::event::{Decoder, Event};
+use appkit::lifecycle::{Change, Lifecycle, State};
+use appkit::theme::Theme;
+use appkit::ui::{Action, Ui};
+use gfx::canvas::Canvas;
+use gfx::text::Fonts;
+
+static FONT_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular-sub.ttf");
+static FONT_SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/Inter-SemiBold-sub.ttf");
+
+/// An SDK app. Only `title`, `size` and `build` are required.
+pub trait App {
+    fn title(&self) -> &str;
+    /// The content's size in pixels (at most 1024 each way).
+    fn size(&self) -> (u32, u32);
+    /// Adds the controls (called once the window exists, and again after a file dialog closes only if the
+    /// app calls `cx.rebuild()`).
+    fn build(&mut self, ui: &mut Ui);
+    /// What the person did with a control. Clipboard keys in text fields are already handled.
+    fn action(&mut self, _cx: &mut Cx, _a: Action) {}
+    /// Every event, before the controls see it (focus changes included).
+    fn event(&mut self, _cx: &mut Cx, _e: &Event) {}
+    /// The lifecycle moved (see [`appkit::lifecycle`]): `Running`, `Background`, `Closing`.
+    fn lifecycle(&mut self, _cx: &mut Cx, _s: State) {}
+    /// The file dialog opened with [`Cx::open_dialog`] closed: the path chosen, or None.
+    fn file_chosen(&mut self, _cx: &mut Cx, _tag: u32, _path: Option<String>) {}
+    /// Called about ten times a second while the app runs.
+    fn tick(&mut self, _cx: &mut Cx, _now_ms: u64) {}
+}
+
+/// The app's view of its window and the system.
+pub struct Cx<'a> {
+    pub ui: &'a mut Ui,
+    pub features: Features,
+    surface: u32,
+    theme: Theme,
+    quit: bool,
+    rebuild: bool,
+    dialog: Option<(u32, Mode, String)>,
+}
+
+impl Cx<'_> {
+    /// The window's surface id (for the lower-level calls in `aurora_userland`).
+    pub fn surface(&self) -> u32 { self.surface }
+    /// Ends the app after this callback (its window closes).
+    pub fn quit(&mut self) { self.quit = true; }
+    /// Lays the controls out again (`App::build` on an empty `Ui`).
+    pub fn rebuild(&mut self) { self.rebuild = true; }
+    pub fn theme(&self) -> Theme { self.theme }
+    /// A notification: `title` and `body`, shown with the window's title. At most one a second.
+    pub fn notify(&mut self, title: &str, body: &str) -> Result<(), Errno> {
+        if !self.features.services { return Err(Errno::NoSys); }
+        let mut t = String::from(title);
+        if !body.is_empty() { t.push('\n'); t.push_str(body); }
+        service(sysabi::SURF_NOTIFY, self.surface, t.as_bytes()).map(|_| ())
+    }
+    /// Puts text on the clipboard (only while the window has the keyboard focus).
+    pub fn copy(&mut self, text: &str) -> Result<(), Errno> {
+        if !self.features.services { return Err(Errno::NoSys); }
+        service(sysabi::SURF_CLIP_SET, self.surface, text.as_bytes()).map(|_| ())
+    }
+    /// The clipboard's text (only while the window has the keyboard focus).
+    pub fn paste(&mut self) -> Result<String, Errno> {
+        if !self.features.services { return Err(Errno::NoSys); }
+        service(sysabi::SURF_CLIP_GET, self.surface, &[])
+    }
+    /// Plays a sound or video file in the system player (the app must be able to read it).
+    pub fn play(&mut self, path: &str) -> Result<(), Errno> {
+        if !self.features.services { return Err(Errno::NoSys); }
+        service(sysabi::SURF_PLAY, self.surface, path.as_bytes()).map(|_| ())
+    }
+    /// Asks the system for the current appearance and applies it to the controls.
+    pub fn refresh_theme(&mut self) -> Theme {
+        if let Some(t) = appearance(self.surface, self.features) { self.theme = t; self.ui.set_theme(t); }
+        self.theme
+    }
+    /// Shows the file dialog in this window, starting in `dir`; the answer comes to `App::file_chosen` with
+    /// `tag`.
+    pub fn open_dialog(&mut self, tag: u32, mode: Mode, dir: &str) { self.dialog = Some((tag, mode, String::from(dir))); }
+}
+
+/// The system's answer to an application service: the text after `ok `.
+fn service(op: u8, id: u32, text: &[u8]) -> Result<String, Errno> {
+    let mut req = Vec::with_capacity(6 + text.len());
+    req.push(sysabi::CALL_SURFACE); req.push(op);
+    req.extend_from_slice(&id.to_le_bytes());
+    req.extend_from_slice(text);
+    let mut out = alloc::vec![0u8; 256 + sysabi::SURF_CLIP_MAX];
+    let got = call_result(&req, &mut out)?.min(out.len());
+    let body = &out[..got];
+    let z = body.iter().position(|&b| b == 0).ok_or(Errno::Inval)?;
+    let line = &body[z + 1..];
+    let line = line.strip_prefix(&[3u8][..]).unwrap_or(line);
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    if line == b"ok" { return Ok(String::new()); }
+    if let Some(rest) = line.strip_prefix(b"ok ") { return Ok(String::from_utf8_lossy(rest).into_owned()); }
+    let num = line.iter().take_while(|b| b.is_ascii_digit()).fold(0u64, |v, b| v * 10 + (b - b'0') as u64);
+    Err(Errno::from_ret(num.wrapping_neg()).unwrap_or(Errno::Inval))
+}
+
+fn appearance(id: u32, f: Features) -> Option<Theme> {
+    if !f.services { return None; }
+    service(sysabi::SURF_APPEARANCE, id, &[]).ok().and_then(|s| Theme::parse(&s))
+}
+
+/// The ABI this system offers (minor version).
+pub fn abi_minor() -> u32 { syscall(sysabi::SYS_CONSOLE_ABI, 0, 0) as u32 }
+
+/// What the program may do at all (its system-call filter). An app's own permissions (`files.read`,
+/// `network`, ...) are checked call by call: a refusal is `Errno::Acces` (see [`denied`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Permissions { pub files: bool, pub network: bool, pub processes: bool, pub messages: bool }
+pub fn permissions() -> Permissions {
+    let (m, _) = allowed();
+    Permissions { files: m & sysabi::ALLOW_FILES != 0, network: m & sysabi::ALLOW_NET != 0, processes: m & sysabi::ALLOW_PROC != 0, messages: m & sysabi::ALLOW_IPC != 0 }
+}
+/// Whether an error means "not allowed" (by the app's permissions, its path limits or the system).
+pub fn denied(e: Errno) -> bool { matches!(e, Errno::Acces | Errno::Perm) }
+
+/// Files, through the file service: the app's permissions and path limits apply.
+pub mod fs {
+    use super::*;
+    use appkit::dialog::{parse_listing, Entry};
+
+    fn file_call(id: u8, args: &[&[u8]], reply: &mut [u8]) -> Result<(String, usize, usize), Errno> {
+        let mut req = alloc::vec![id];
+        for (i, a) in args.iter().enumerate() { if i > 0 { req.push(0); } req.extend_from_slice(a); }
+        let n = call_result(&req, reply)?.min(reply.len());
+        let body = &reply[..n];
+        let z = body.iter().position(|&b| b == 0).ok_or(Errno::Inval)?;
+        let mut s = z + 1;
+        if body.get(s) == Some(&3) { s += 1; }
+        let nl = body[s..].iter().position(|&b| b == b'\n').map_or(n, |e| s + e);
+        let line = &body[s..nl];
+        if let Some(ok) = line.strip_prefix(b"ok") { return Ok((String::from_utf8_lossy(ok).trim().into(), (nl + 1).min(n), n)); }
+        let num = line.iter().take_while(|b| b.is_ascii_digit()).fold(0u64, |v, b| v * 10 + (b - b'0') as u64);
+        Err(Errno::from_ret(num.wrapping_neg()).unwrap_or(Errno::Inval))
+    }
+
+    /// A whole file (at most `max` bytes).
+    pub fn read(path: &str, max: usize) -> Result<Vec<u8>, Errno> {
+        let mut reply = alloc::vec![0u8; 512 + sysabi::FILE_CHUNK_MAX];
+        let (line, _, _) = file_call(sysabi::CALL_OPEN, &[b"", path.as_bytes(), b"r"], &mut reply)?;
+        let mut w = line.split(' ');
+        let fid = String::from(w.next().unwrap_or(""));
+        let size: usize = w.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let res = (|| {
+            if size > max { return Err(Errno::TooBig); }
+            let mut data = Vec::with_capacity(size);
+            while data.len() < size {
+                let (o, l) = (alloc::format!("{}", data.len()), alloc::format!("{}", (size - data.len()).min(sysabi::FILE_CHUNK_MAX)));
+                let (_, at, end) = file_call(sysabi::CALL_FREAD, &[b"", fid.as_bytes(), o.as_bytes(), l.as_bytes()], &mut reply)?;
+                if at >= end { return Err(Errno::Pipe); }
+                data.extend_from_slice(&reply[at..end]);
+            }
+            Ok(data)
+        })();
+        let _ = file_call(sysabi::CALL_CLOSE, &[b"", fid.as_bytes()], &mut reply);
+        res
+    }
+
+    /// Replaces (or makes) a file; readers never see half of it.
+    pub fn write(path: &str, data: &[u8]) -> Result<(), Errno> {
+        let mut reply = alloc::vec![0u8; 512];
+        let (line, _, _) = file_call(sysabi::CALL_OPEN, &[b"", path.as_bytes(), b"w"], &mut reply)?;
+        let fid = String::from(line.split(' ').next().unwrap_or(""));
+        let mut res = Ok(());
+        for chunk in data.chunks(2048) {
+            if let Err(e) = file_call(sysabi::CALL_FWRITE, &[b"", fid.as_bytes(), chunk], &mut reply) { res = Err(e); break; }
+        }
+        let close: &[&[u8]] = if res.is_ok() { &[b"", fid.as_bytes()] } else { &[b"", fid.as_bytes(), b"drop"] };
+        let c = file_call(sysabi::CALL_CLOSE, close, &mut reply).map(|_| ());
+        res.and(c)
+    }
+
+    /// A folder's entries.
+    pub fn list(path: &str) -> Result<Vec<Entry>, Errno> {
+        let mut reply = alloc::vec![0u8; 512 + sysabi::FILE_CHUNK_MAX];
+        let (_, at, end) = file_call(sysabi::CALL_LIST, &[b"", path.as_bytes()], &mut reply)?;
+        Ok(parse_listing(&String::from_utf8_lossy(&reply[at..end])))
+    }
+}
+
+/// The network, as in the rest of `aurora_userland` (an app needs the `network` permission).
+pub mod net { pub use aurora_userland::{net_accept, net_close, net_listen, net_open, net_recv, net_send, NetConn, NetState}; }
+
+/// The home folder of the person running the app.
+pub fn home() -> String {
+    let mut out = [0u8; 512];
+    // Any file call's answer header starts with the current folder, the account name and its home.
+    let n = call(&[sysabi::CALL_STAT, 0, b'/'], &mut out).min(out.len());
+    let head = &out[..out[..n].iter().position(|&b| b == 0).unwrap_or(n)];
+    String::from_utf8_lossy(head).lines().nth(2).map_or_else(|| String::from("/"), String::from)
+}
+
+struct Win { id: u32, generation: u32, w: u32, cv: Canvas }
+
+fn submit(win: &mut Win, rects: &[(u16, u16, u16, u16)], f: Features) -> bool {
+    if rects.is_empty() { return true; }
+    let rects = if rects.len() > sysabi::SURF_RECTS_MAX { &[][..] } else { rects };
+    if f.surface_contract {
+        match surface_submit(win.id, win.generation, &win.cv.px, win.w, rects) {
+            Ok(_) => true,
+            Err(Errno::Again) => {
+                // The window was given another size elsewhere: draw it all at the size it has now.
+                if let Ok(d) = surface_describe(win.id) { win.generation = d.generation; }
+                false
+            }
+            Err(_) => false,
+        }
+    } else { surface_commit(win.id, &win.cv.px, rects).is_ok() }
+}
+
+/// Runs an app until it quits or its window is closed. Returns the program's exit status.
+pub fn run<A: App>(app: &mut A) -> i32 {
+    let features = Features::for_abi(abi_minor());
+    if !features.runnable() { say("sdk: this system has no app windows\n"); return 1; }
+    let (w, h) = app.size();
+    let id = match surface_create(w, h, app.title()) {
+        Ok(id) => id,
+        Err(e) => { Line::new().s("sdk: no window: ").s(e.text()).say(); return 1; }
+    };
+    let mut life = Lifecycle::new();
+    let theme = appearance(id, features).unwrap_or_default();
+    let mut fonts = Fonts::new(FONT_REGULAR, FONT_SEMIBOLD, FONT_REGULAR);
+    let mut win = Win { id, generation: 1, w, cv: Canvas::new(w as usize, h as usize, theme.palette().bg) };
+    let mut ui = Ui::new(w, h, theme);
+    app.build(&mut ui);
+    let mut decoder = Decoder::new();
+    // The app's own controls while a file dialog has the window.
+    let mut parked: Option<(Ui, FileDialog, u32)> = None;
+    let mut cx_state = (theme, false, false, None::<(u32, Mode, String)>);
+    macro_rules! cx { () => { Cx { ui: &mut ui, features, surface: id, theme: cx_state.0, quit: false, rebuild: false, dialog: None } } }
+    macro_rules! after { ($cx:expr) => {{ let mut c = $cx; cx_state = (c.theme, c.quit, c.rebuild, c.dialog.take()); }} }
+    life.apply(Change::Shown);
+    { let mut c = cx!(); app.lifecycle(&mut c, State::Running); after!(c); }
+    let mut msg = [0u8; 64];
+    let mut last_tick = 0u64;
+    loop {
+        // What the app asked for in its last callback.
+        if cx_state.2 && parked.is_none() { ui.clear(); app.build(&mut ui); cx_state.2 = false; }
+        if let Some((tag, mode, dir)) = cx_state.3.take() {
+            if parked.is_none() {
+                let mut dui = Ui::new(w, h, ui.theme);
+                let mut dlg = FileDialog::new(mode, &dir);
+                dlg.build(&mut dui, w, h);
+                dlg.show(&dir, fs::list(&dir).map_err(|e| String::from(e.text())), &mut dui);
+                parked = Some((core::mem::replace(&mut ui, dui), dlg, tag));
+            }
+        }
+        if cx_state.1 {
+            let _ = surface_destroy(id);
+            life.apply(Change::Close);
+            let mut c = cx!(); app.lifecycle(&mut c, State::Closing); drop(c);
+            life.apply(Change::End);
+            return 0;
+        }
+        if ui.needs_draw() {
+            let rects = ui.draw(&mut win.cv, &mut fonts, sysabi::SURF_RECTS_MAX);
+            if !submit(&mut win, &rects, features) { ui.invalidate_all(); }
+        }
+        let now = uptime_ms();
+        if now >= last_tick + 100 {
+            last_tick = now;
+            let mut c = cx!(); app.tick(&mut c, now); after!(c);
+            continue;
+        }
+        let Ok((from, n)) = msg_recv_wait(&mut msg, 100) else { continue };
+        let Some((sid, kind, a, b)) = surface_event(&msg[4..4 + n]).filter(|_| from == 0) else { continue };
+        if sid != id { continue; }
+        for e in decoder.decode(kind, a, b) {
+            match e {
+                Event::Closed => {
+                    life.apply(Change::Close);
+                    let mut c = cx!(); app.lifecycle(&mut c, State::Closing); drop(c);
+                    life.apply(Change::End);
+                    return 0;
+                }
+                Event::Focus(on) => {
+                    let mut c = cx!();
+                    // The person may have changed the look while another window had the focus.
+                    if on { c.refresh_theme(); }
+                    if let Some(s) = life.apply(Change::Focus(on)) { app.lifecycle(&mut c, s); }
+                    app.event(&mut c, &e);
+                    after!(c);
+                    continue;
+                }
+                _ => {}
+            }
+            { let mut c = cx!(); app.event(&mut c, &e); after!(c); }
+            for act in ui.event(&e) {
+                // The standard clipboard keys of text fields.
+                match &act {
+                    Action::Copy(t) => { let mut c = cx!(); let _ = c.copy(t); }
+                    Action::Paste(f) => { let got = { let mut c = cx!(); c.paste() }; if let Ok(t) = got { ui.insert(*f, &t); } }
+                    _ => {}
+                }
+                if let Some((_, dlg, tag)) = parked.as_mut() {
+                    let tag = *tag;
+                    match dlg.act(&act, &ui) {
+                        Step::Stay => {}
+                        Step::List(dir) => { let l = fs::list(&dir).map_err(|e| String::from(e.text())); dlg.show(&dir, l, &mut ui); }
+                        step => {
+                            let (mut own, _, _) = parked.take().unwrap();
+                            own.invalidate_all();
+                            ui = own;
+                            let path = if let Step::Chosen(p) = step { Some(p) } else { None };
+                            let mut c = cx!(); app.file_chosen(&mut c, tag, path); after!(c);
+                            break;
+                        }
+                    }
+                } else {
+                    let mut c = cx!(); app.action(&mut c, act); after!(c);
+                }
+            }
+        }
+    }
+}

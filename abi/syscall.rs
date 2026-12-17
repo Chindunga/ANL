@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 20;
+pub const ABI_MINOR: u32 = 22;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -333,14 +333,56 @@ pub const CALL_STAT: u8 = 0xF9;
 ///   is gone (its window was closed).
 /// - `SURF_DESTROY` id u32: the window goes. Surfaces also go when their process ends.
 ///
+///
+/// The surface contract (ABI 1.21; `aurora_gfx::surfspec` holds the rules, host-tested):
+/// - A surface is described by its id, its *generation*, its size and its format. The generation starts at 1
+///   and goes up by one on each resize. The desktop's copy is always `w * 4` bytes a row; the caller's buffer
+///   may have any stride from `w * 4` to `SURF_STRIDE_MAX` bytes, a multiple of 4.
+/// - `SURF_SUBMIT` id u32, generation u32, buffer u64, stride u32, format u8, count u8, then `count`
+///   rectangles as in `SURF_COMMIT`. Acquire, submit, release: the caller owns the buffer until it submits;
+///   during the call the kernel reads the changed rows (the caller is blocked, so it cannot tear the picture);
+///   when the call returns the buffer is the caller's again. Answers `ok <seq>`: the surface's submission
+///   number (1, 2, ...). `Again` if `generation` is not the surface's (it was resized: describe it and draw
+///   at the new size); `Inval` for a stride or format the surface cannot take.
+/// - `SURF_RESIZE` id u32, w u16, h u16: a new size (the window follows). The content is cleared, the
+///   generation goes up, and submissions for the old one are refused. Answers `ok <generation>`.
+/// - `SURF_DESCRIBE` id u32: answers `ok <id> <generation> <w> <h> <format> <min stride> <submitted seq>
+///   <presented seq>`.
+/// - `SURF_COMMIT` is a submit for the current generation with a stride of `w * 4` in `SURF_FMT_XRGB8888`.
+///
 /// Input for a surface arrives as messages from pid 0 (`msg_recv`): `SURF_MSG`, id u32, kind u8, a i32,
 /// b i32 (14 bytes). Kinds: `SURF_EV_KEY` (a = the character), `SURF_EV_SPECIAL` (a = one of `SURF_KEY_*`),
 /// `SURF_EV_CLICK` (a, b = the point in the content), `SURF_EV_CLOSED` (the person closed the window; the
-/// surface is gone).
+/// surface is gone), `SURF_EV_PRESENTED` (ABI 1.21: a = the latest submission seq now on the screen, b = the
+/// time it was presented, in milliseconds since boot, low 32 bits; one message per presented frame, covering
+/// every submission up to `a`; a hidden window's submissions count as presented with the frame after them).
+///
+/// Application services (ABI 1.22, used by the SDK, `appkit` and `aurora_userland::sdk`). Each names one of
+/// the caller's surfaces, so only a program with a window on the screen can use them:
+/// - `SURF_NOTIFY` id u32, text (UTF-8, at most `SURF_NOTE_MAX` bytes, `title\nbody`): a notification
+///   from the window's program (shown with its title). `Again` within `SURF_NOTE_GAP_MS` of the last one.
+/// - `SURF_CLIP_SET` id u32, text (UTF-8, at most `SURF_CLIP_MAX` bytes): puts text on the clipboard, and
+///   `SURF_CLIP_GET` id u32 answers `ok <text>`: everything after `ok ` up to the answer's final newline, the
+///   text as it was put (newlines included). Only while that window has the keyboard focus (`Acces`
+///   otherwise): a program in the background can neither read nor replace what the person copied.
+/// - `SURF_APPEARANCE` id u32: answers `ok <dark 0|1> <accent 0xRRGGBB> <animations 0|1> <zoom percent>`.
+/// - `SURF_PLAY` id u32, path: plays a sound or video file in the system player. The caller must be able to
+///   read the file itself (an app needs `files.read` there; path limits apply); `Acces` otherwise.
+///
+/// More input (ABI 1.22): `SURF_EV_POINTER` (a = x | y << 16 in the content, b = one of `SURF_PTR_*` | the
+/// buttons held << 8; a press in the content also sends `SURF_EV_CLICK` as before; moves are sent only while
+/// a button pressed in the content is held), `SURF_EV_FOCUS` (a = 1 when the window takes the keyboard
+/// focus, 0 when it loses it).
 pub const CALL_SURFACE: u8 = 0xFA;
 pub const SURF_CREATE: u8 = 1;
 pub const SURF_COMMIT: u8 = 2;
 pub const SURF_DESTROY: u8 = 3;
+pub const SURF_SUBMIT: u8 = 4;
+pub const SURF_RESIZE: u8 = 5;
+pub const SURF_DESCRIBE: u8 = 6;
+/// 32-bit pixels 0x00RRGGBB (the high byte is ignored). The only format so far.
+pub const SURF_FMT_XRGB8888: u8 = 1;
+pub const SURF_STRIDE_MAX: u32 = 16384;
 pub const SURF_MAX_SIDE: u32 = 1024;
 pub const SURF_PER_PROCESS: usize = 4;
 pub const SURF_MAX: usize = 16;
@@ -352,6 +394,20 @@ pub const SURF_EV_KEY: u8 = 1;
 pub const SURF_EV_SPECIAL: u8 = 2;
 pub const SURF_EV_CLICK: u8 = 3;
 pub const SURF_EV_CLOSED: u8 = 4;
+pub const SURF_EV_PRESENTED: u8 = 5;
+pub const SURF_EV_POINTER: u8 = 6;
+pub const SURF_EV_FOCUS: u8 = 7;
+pub const SURF_PTR_DOWN: i32 = 1;
+pub const SURF_PTR_UP: i32 = 2;
+pub const SURF_PTR_MOVE: i32 = 3;
+pub const SURF_NOTIFY: u8 = 7;
+pub const SURF_CLIP_SET: u8 = 8;
+pub const SURF_CLIP_GET: u8 = 9;
+pub const SURF_APPEARANCE: u8 = 10;
+pub const SURF_PLAY: u8 = 11;
+pub const SURF_NOTE_MAX: usize = 160;
+pub const SURF_NOTE_GAP_MS: u64 = 1000;
+pub const SURF_CLIP_MAX: usize = 2048;
 pub const SURF_KEY_ENTER: i32 = 1;
 pub const SURF_KEY_BACKSPACE: i32 = 2;
 pub const SURF_KEY_ESCAPE: i32 = 3;
@@ -360,6 +416,12 @@ pub const SURF_KEY_DOWN: i32 = 5;
 pub const SURF_KEY_LEFT: i32 = 6;
 pub const SURF_KEY_RIGHT: i32 = 7;
 pub const SURF_KEY_TAB: i32 = 8;
+/// ABI 1.22: more keys for program windows. `SURF_KEY_CTRL` | a letter is that letter with Ctrl held.
+pub const SURF_KEY_BACKTAB: i32 = 9;
+pub const SURF_KEY_HOME: i32 = 10;
+pub const SURF_KEY_END: i32 = 11;
+pub const SURF_KEY_DELETE: i32 = 12;
+pub const SURF_KEY_CTRL: i32 = 0x1000;
 /// `CALL_NET_OPEN` proto, host, port (ABI 1.16): a network connection. `proto` is `tcp` (a stream to the
 /// host) or `udp` (datagrams to and from that one host and port). `host` is an IPv4 address, an IPv6 address
 /// (`fec0::2` or `[fec0::2]`; not unspecified, loopback or multicast) or a name (its A records, else its AAAA

@@ -1,0 +1,145 @@
+//! The SDK sample app (docs/SDK.md): a text field, buttons for the clipboard, a notification and a file
+//! dialog, a check box and a list. On start it checks the SDK's services once it has the keyboard focus
+//! (clipboard round trip, notification and its rate limit, appearance, files, sound refusals) and reports;
+//! after that it answers the person. Every step is logged as `sdkdemo: ...` for the QEMU display suite.
+#![no_std]
+#![no_main]
+extern crate alloc;
+use alloc::format;
+use alloc::string::String;
+use aurora_sdk::appkit::dialog::Mode;
+use aurora_sdk::appkit::event::{Event, Phase};
+use aurora_sdk::appkit::lifecycle::State;
+use aurora_sdk::appkit::ui::{Action, Column, Rect, Ui, ROW_H};
+use aurora_sdk::{fs, App, Cx};
+use aurora_userland::sysabi::Errno;
+use aurora_userland::*;
+heap!(4 << 20);
+entry!(main);
+
+const FIELD: u16 = 1;
+const COPY: u16 = 2;
+const PASTE: u16 = 3;
+const NOTIFY: u16 = 4;
+const SAVE: u16 = 5;
+const OPEN: u16 = 6;
+const SHOUT: u16 = 7;
+const LIST: u16 = 8;
+const STATUS: u16 = 9;
+/// A file-dialog tag.
+const SAVE_AS: u32 = 1;
+const OPENED: u32 = 2;
+
+struct Demo { checked: bool, home: String, focused: bool, checked_once: bool }
+
+fn log(s: &str) { Line::new().s("sdkdemo: ").s(s).say(); }
+
+impl Demo {
+    /// The SDK's services, once the window has the keyboard focus.
+    fn checks(&mut self, cx: &mut Cx) {
+        let (mut ok, mut bad) = (0u32, 0u32);
+        let mut check = |what: &str, good: bool| { if good { ok += 1 } else { bad += 1; log(&format!("check failed: {}", what)); } };
+        check("the system offers every SDK 1.0 service", cx.features.services);
+        check("copy", cx.copy("sdk clipboard ✓\nline 2").is_ok());
+        check("paste gives the same text", cx.paste().as_deref() == Ok("sdk clipboard ✓\nline 2"));
+        check("a notification", cx.notify("SDK demo", "checks running").is_ok());
+        check("a second notification within a second is refused", cx.notify("SDK demo", "again") == Err(Errno::Again));
+        let t = cx.refresh_theme();
+        check("appearance", t.scale >= 100);
+        check("a text file is not played", cx.play("/public/welcome.txt") == Err(Errno::Inval));
+        check("a file this program may not read is not played", cx.play("/etc/shadow.mp3").is_err());
+        let path = format!("{}/sdkdemo.txt", self.home.trim_end_matches('/'));
+        check("write a file", fs::write(&path, "written by the SDK\n".as_bytes()).is_ok());
+        check("read it back", fs::read(&path, 4096).as_deref() == Ok(&b"written by the SDK\n"[..]));
+        check("it is listed", fs::list(&self.home).is_ok_and(|l| l.iter().any(|e| e.name == "sdkdemo.txt" && !e.dir)));
+        check("a missing file", fs::read("/no/such/file", 16) == Err(Errno::NoEnt));
+        log(&format!("{} ({}), appearance dark {} scale {}%", cx.features.describe(), aurora_sdk::abi_minor(), t.dark, t.scale));
+        log(&format!("checks {} passed, {} failed", ok, bad));
+        cx.ui.set_text(STATUS, if bad == 0 { "All SDK checks passed" } else { "Some SDK checks failed" });
+    }
+}
+
+impl App for Demo {
+    fn title(&self) -> &str { "SDK demo" }
+    fn size(&self) -> (u32, u32) { (360, 300) }
+    fn build(&mut self, ui: &mut Ui) {
+        let mut c = Column::new(12, 12, 336, 8);
+        ui.text_field(FIELD, c.next(30), "Type here");
+        let r = c.row(30, 2);
+        ui.button(COPY, r[0], "Copy");
+        ui.button(PASTE, r[1], "Paste");
+        let r = c.row(30, 3);
+        ui.button(NOTIFY, r[0], "Notify");
+        ui.button(SAVE, r[1], "Save...");
+        ui.button(OPEN, r[2], "Open...");
+        ui.check_box(SHOUT, c.next(26), "Shout (upper case)", false);
+        ui.list(LIST, c.next(3 * ROW_H), ["Apples", "Pears", "Plums", "Cherries"].iter().map(|s| String::from(*s)).collect());
+        ui.label(STATUS, Rect::new(12, 270, 336, 20), "Starting");
+        ui.focus(Some(FIELD));
+    }
+
+    fn lifecycle(&mut self, cx: &mut Cx, s: State) {
+        log(&format!("lifecycle {:?}", s));
+        // In the background the clipboard is not this window's: the system refuses it.
+        if s == State::Background { log(&format!("background clipboard: {:?}", cx.paste().map(|_| ()))); }
+    }
+
+    fn event(&mut self, cx: &mut Cx, e: &Event) {
+        match e {
+            Event::Pointer(p) if p.phase != Phase::Move => log(&format!("pointer {:?} {},{}", p.phase, p.x, p.y)),
+            Event::Key(k) => log(&format!("key {:?}", k)),
+            Event::Focus(on) => { self.focused = *on; log(&format!("focus {}", on)); }
+            _ => {}
+        }
+        let _ = cx;
+    }
+
+    fn tick(&mut self, cx: &mut Cx, _now: u64) {
+        // The checks need the keyboard focus (the clipboard is only the focused window's).
+        if self.focused && !self.checked_once { self.checked_once = true; self.checks(cx); }
+    }
+
+    fn action(&mut self, cx: &mut Cx, a: Action) {
+        log(&format!("action {:?}", a));
+        match a {
+            Action::Pressed(COPY) => { let t = String::from(cx.ui.text(FIELD)); log(&format!("copy: {:?}", cx.copy(&t).map(|_| t.chars().count()))); }
+            Action::Pressed(PASTE) => match cx.paste() { Ok(t) => { cx.ui.insert(FIELD, &t); log(&format!("pasted {} character(s)", t.chars().count())); } Err(e) => log(&format!("paste: {}", e.text())) },
+            Action::Pressed(NOTIFY) => {
+                let body = String::from(cx.ui.text(FIELD));
+                let body = if self.checked { body.to_uppercase() } else { body };
+                log(&format!("notify: {}", match cx.notify("From the SDK demo", &body) { Ok(()) => "shown", Err(e) => e.text() }));
+            }
+            Action::Pressed(SAVE) => { let h = self.home.clone(); cx.open_dialog(SAVE_AS, Mode::Save, &h); log("save dialog"); }
+            Action::Pressed(OPEN) => { let h = self.home.clone(); cx.open_dialog(OPENED, Mode::Open, &h); log("open dialog"); }
+            Action::Toggled(SHOUT, on) => self.checked = on,
+            Action::Selected(LIST, i) | Action::Activated(LIST, i) => cx.ui.set_text(STATUS, &format!("Row {} chosen", i + 1)),
+            _ => {}
+        }
+    }
+
+    fn file_chosen(&mut self, cx: &mut Cx, tag: u32, path: Option<String>) {
+        let Some(path) = path else { log("dialog cancelled"); return };
+        if tag == SAVE_AS {
+            let text = String::from(cx.ui.text(FIELD));
+            match fs::write(&path, text.as_bytes()) {
+                Ok(()) => {
+                    let back = fs::read(&path, 1 << 16).map(|b| b.len());
+                    log(&format!("saved {} byte(s) to {} (read back {:?})", text.len(), path, back));
+                    cx.ui.set_text(STATUS, "Saved");
+                }
+                Err(e) => log(&format!("save to {} failed: {}", path, e.text())),
+            }
+        } else {
+            match fs::read(&path, 1 << 16) {
+                Ok(b) => { log(&format!("opened {} ({} bytes)", path, b.len())); cx.ui.set_text(FIELD, &String::from_utf8_lossy(&b).replace('\n', " ")); }
+                Err(e) => log(&format!("open {} failed: {}", path, e.text())),
+            }
+        }
+    }
+}
+
+fn main() -> i32 {
+    heap_init();
+    let mut demo = Demo { checked: false, home: aurora_sdk::home(), focused: false, checked_once: false };
+    aurora_sdk::run(&mut demo)
+}

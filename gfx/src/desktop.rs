@@ -18,8 +18,8 @@ use crate::task_manager::{self, Layout as TaskLayout, View as TaskView};
 use crate::text::Fonts;
 use crate::icons;
 use crate::theme::*;
-use crate::sysabi::{SURF_EV_CLICK, SURF_EV_CLOSED, SURF_EV_KEY, SURF_EV_SPECIAL, SURF_KEY_BACKSPACE, SURF_KEY_DOWN, SURF_KEY_ENTER,
-    SURF_KEY_ESCAPE, SURF_KEY_LEFT, SURF_KEY_RIGHT, SURF_KEY_TAB, SURF_KEY_UP, SURF_MAX, SURF_MAX_SIDE, SURF_TITLE_MAX};
+use crate::sysabi::{Errno, SURF_CLIP_MAX, SURF_EV_CLICK, SURF_EV_CLOSED, SURF_EV_FOCUS, SURF_EV_KEY, SURF_EV_POINTER, SURF_EV_SPECIAL, SURF_PTR_DOWN, SURF_PTR_MOVE, SURF_PTR_UP, SURF_KEY_BACKSPACE, SURF_KEY_DOWN, SURF_KEY_ENTER,
+    SURF_KEY_ESCAPE, SURF_KEY_LEFT, SURF_KEY_RIGHT, SURF_KEY_TAB, SURF_KEY_UP, SURF_KEY_BACKTAB, SURF_KEY_HOME, SURF_KEY_END, SURF_KEY_DELETE, SURF_KEY_CTRL, SURF_MAX, SURF_MAX_SIDE, SURF_TITLE_MAX};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -123,6 +123,9 @@ pub struct MediaTick<'a> {
 pub enum MediaDraw { None, Rect(usize, usize, usize, usize), Full }
 
 /// File types the Player opens.
+/// The refusal of an application service: `err <errno> <why>`.
+fn err(e: Errno, why: &str) -> String { format!("err {} {}", e as i32, why) }
+
 pub fn is_media(path: &str) -> bool {
     let l = path.to_ascii_lowercase();
     matches!(l.rsplit_once('.').map(|(_, ext)| ext),
@@ -191,6 +194,12 @@ pub struct Desktop {
     /// a, b) as in `CALL_SURFACE`.
     clients: Vec<Client>,
     pub surface_events: Vec<(u32, u8, i32, i32)>,
+    /// The program window that last had the keyboard focus (told with `SURF_EV_FOCUS`), and the one a button
+    /// press began in (it gets the moves and the release).
+    focus_client: Option<u32>,
+    press_client: Option<(u32, u8)>,
+    /// The clipboard (ABI 1.22): text put by the focused program window.
+    clipboard: String,
     pub wins: Vec<Win>,
     pub accent: Color,
     pub clock: String,
@@ -271,7 +280,7 @@ impl Desktop {
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), wall, wins: Vec::new(), wall_kind: 0, accent, clock,
+            w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), focus_client: None, press_client: None, clipboard: String::new(), wall, wins: Vec::new(), wall_kind: 0, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
             files: FilesState { path: home.clone(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new() },
             notes: NotesState { path: String::new(), text: String::new(), note: String::new(), scroll: 0 },
@@ -458,6 +467,110 @@ impl Desktop {
         if n == 1 { self.trace.push(format!("surface: \"{}\" first commit", title)); }
         self.mark(App::Client(slot));
         Redraw::Full
+    }
+
+    /// Surface `id` takes a new size (a new generation, see `surfspec`): a cleared buffer of `w` x `h` pixels,
+    /// whose address is returned, and its window follows, keeping its place. None: no such surface, or a size
+    /// out of range (nothing changes).
+    pub fn surface_resize(&mut self, id: u32, w: usize, h: usize) -> Option<u64> {
+        if !crate::surfspec::size_ok(w as u32, h as u32) { return None; }
+        let c = self.clients.iter_mut().find(|c| c.id == id)?;
+        c.w = w; c.h = h;
+        c.px = alloc::vec![0x00F4_F4F4u32; w * h];
+        let (addr, slot, title) = (c.px.as_ptr() as u64, c.slot, c.title.clone());
+        let app = App::Client(slot);
+        if let Some(i) = self.idx(app) {
+            let before = self.win_extent(i);
+            let r = self.wins[i].r;
+            self.wins[i].r = Rect::new(r.x, r.y, w as f32, h as f32 + TITLE_H).snap();
+            self.wins[i].restore = None;
+            // The old and the new extent are damaged; the body is drawn again at its new size.
+            self.dirty_region(before);
+            self.dirty_region(self.win_extent(i));
+            self.wins[i].dirty = true;
+        }
+        self.trace.push(format!("wm: app window \"{}\" resized to {}x{} (surface {})", title, w, h, id));
+        Some(addr)
+    }
+
+    /// The program window with the keyboard focus (none while the screen is locked).
+    fn focused_client(&self) -> Option<u32> {
+        if self.locked.is_some() { return None; }
+        let Some(App::Client(slot)) = self.focused() else { return None };
+        self.clients.iter().find(|c| c.slot == slot).map(|c| c.id)
+    }
+
+    /// Tells program windows that took or lost the keyboard focus (`SURF_EV_FOCUS`); run after each command.
+    pub fn focus_events(&mut self) {
+        let now = self.focused_client();
+        if now == self.focus_client { return; }
+        if let Some(old) = self.focus_client.filter(|o| self.clients.iter().any(|c| c.id == *o)) { self.surface_events.push((old, SURF_EV_FOCUS, 0, 0)); }
+        if let Some(new) = now { self.surface_events.push((new, SURF_EV_FOCUS, 1, 0)); }
+        self.focus_client = now;
+    }
+
+    /// Where the pointer is in the content of program window `slot` (may lie outside it).
+    fn client_point(&self, slot: u8) -> Option<(i32, i32)> {
+        let r = self.wins[self.idx(App::Client(slot))?].r;
+        Some((self.cursor.0 - r.x as i32, self.cursor.1 - (r.y + TITLE_H) as i32))
+    }
+
+    fn pointer_event(&mut self, id: u32, phase: i32, (x, y): (i32, i32)) {
+        let a = (x.clamp(0, u16::MAX as i32) as u32 | (y.clamp(0, u16::MAX as i32) as u32) << 16) as i32;
+        let b = phase | if self.button { 1 << 8 } else { 0 };
+        // Moves not yet handed out are merged: the program learns where the pointer is now.
+        if phase == SURF_PTR_MOVE {
+            if let Some(last) = self.surface_events.last_mut().filter(|e| e.0 == id && e.1 == SURF_EV_POINTER && e.3 & 0xFF == SURF_PTR_MOVE) { last.2 = a; return; }
+        }
+        self.surface_events.push((id, SURF_EV_POINTER, a, b));
+    }
+
+    fn client_title(&self, id: u32) -> Option<String> { self.clients.iter().find(|c| c.id == id).map(|c| c.title.clone()) }
+
+    /// A notification from the program of surface `id` (ABI 1.22): `title\nbody`, shown with its window's
+    /// title. Not while the screen is locked (what it says would show on the lock screen).
+    pub fn surface_notify(&mut self, id: u32, text: &str) -> String {
+        let Some(win) = self.client_title(id) else { return err(Errno::NoEnt, "no such surface") };
+        if self.locked.is_some() { return err(Errno::Again, "the screen is locked"); }
+        let (title, body) = text.split_once('\n').unwrap_or((text, ""));
+        let title = if title.is_empty() { win.clone() } else { format!("{} \u{b7} {}", win, title) };
+        self.notify(&title, body, false);
+        self.trace.push(format!("notify: from app window \"{}\" ({} bytes)", win, text.len()));
+        String::from("ok")
+    }
+
+    /// Puts text on the clipboard for the focused program window `id` (ABI 1.22).
+    pub fn clip_set(&mut self, id: u32, text: String) -> String {
+        if self.focused_client() != Some(id) { return err(Errno::Acces, "only the window with the keyboard focus may use the clipboard"); }
+        if text.len() > SURF_CLIP_MAX { return err(Errno::Inval, "too much text for the clipboard"); }
+        // The text itself is never logged: it is the person's.
+        self.trace.push(format!("clipboard: {} character(s) from surface {}", text.chars().count(), id));
+        let n = text.chars().count();
+        self.clipboard = text;
+        format!("ok {}", n)
+    }
+
+    /// The clipboard's text, for the focused program window `id` (ABI 1.22).
+    pub fn clip_get(&mut self, id: u32) -> String {
+        if self.focused_client() != Some(id) { return err(Errno::Acces, "only the window with the keyboard focus may use the clipboard"); }
+        self.trace.push(format!("clipboard: read by surface {} ({} character(s))", id, self.clipboard.chars().count()));
+        format!("ok {}", self.clipboard)
+    }
+
+    /// The look a program window should follow (ABI 1.22): dark, accent, animations, magnifier zoom.
+    pub fn appearance(&self, id: u32) -> String {
+        if self.client_title(id).is_none() { return err(Errno::NoEnt, "no such surface"); }
+        format!("ok {} {:#08x} {} {}", self.dark as u8, self.accent & 0x00FF_FFFF, self.fx.animations as u8, self.zoom.max(1) * 100)
+    }
+
+    /// Plays a sound or video file for the program of surface `id` (ABI 1.22); the kernel checked that the
+    /// program may read it.
+    pub fn surface_open(&mut self, id: u32, path: &str, p: &mut dyn Provider) -> (String, Redraw) {
+        let Some(win) = self.client_title(id) else { return (err(Errno::NoEnt, "no such surface"), Redraw::None) };
+        if !is_media(path) { return (err(Errno::Inval, "not a sound or video file"), Redraw::None); }
+        self.trace.push(format!("player: app window \"{}\" plays {}", win, path));
+        self.open_media(path, p);
+        (String::from("ok"), Redraw::Full)
     }
 
     /// Surface `id` is gone (its program destroyed it or ended): its window closes.
@@ -1212,6 +1325,11 @@ impl Desktop {
         match ev {
             Event::Pointer { x, y } => {
                 self.cursor = (x.clamp(0, self.w as i32 - 1), y.clamp(0, self.h as i32 - 1));
+                // A drag that began in a program window's content goes on being that window's.
+                if let Some((id, slot)) = self.press_client.filter(|_| self.button) {
+                    if let Some(pt) = self.client_point(slot) { self.pointer_event(id, SURF_PTR_MOVE, pt); }
+                    return Redraw::Cursor;
+                }
                 if let Some((app, edges, r0, px, py)) = self.resize {
                     if let Some(i) = self.idx(app) {
                         let (dx, dy) = (self.cursor.0 as f32 - px, self.cursor.1 as f32 - py);
@@ -1252,6 +1370,11 @@ impl Desktop {
             Event::Button(down) => {
                 if down == self.button { return Redraw::None; }
                 self.button = down;
+                if !down {
+                    if let Some((id, slot)) = self.press_client.take() {
+                        if let Some(pt) = self.client_point(slot) { self.pointer_event(id, SURF_PTR_UP, pt); }
+                    }
+                }
                 if down {
                     let had_keyboard_focus = self.shelf_focus.take().is_some() || self.keyboard_window;
                     self.keyboard_window = false;
@@ -1354,7 +1477,12 @@ impl Desktop {
             if let App::Client(slot) = app {
                 if let Some(c) = self.clients.iter().find(|c| c.slot == slot) {
                     let (cx, cy) = (lx as i32, (ly - TITLE_H) as i32);
-                    if cx >= 0 && cy >= 0 && (cx as usize) < c.w && (cy as usize) < c.h { self.surface_events.push((c.id, SURF_EV_CLICK, cx, cy)); }
+                    if cx >= 0 && cy >= 0 && (cx as usize) < c.w && (cy as usize) < c.h {
+                        let id = c.id;
+                        self.surface_events.push((id, SURF_EV_CLICK, cx, cy));
+                        self.press_client = Some((id, slot));
+                        self.pointer_event(id, SURF_PTR_DOWN, (cx, cy));
+                    }
                 }
                 return Redraw::Full;
             }
@@ -1491,6 +1619,9 @@ impl Desktop {
                 Key::Escape => (SURF_EV_SPECIAL, SURF_KEY_ESCAPE), Key::Up => (SURF_EV_SPECIAL, SURF_KEY_UP),
                 Key::Down => (SURF_EV_SPECIAL, SURF_KEY_DOWN), Key::Left => (SURF_EV_SPECIAL, SURF_KEY_LEFT),
                 Key::Right => (SURF_EV_SPECIAL, SURF_KEY_RIGHT), Key::Tab => (SURF_EV_SPECIAL, SURF_KEY_TAB),
+                Key::BackTab => (SURF_EV_SPECIAL, SURF_KEY_BACKTAB), Key::Home => (SURF_EV_SPECIAL, SURF_KEY_HOME),
+                Key::End => (SURF_EV_SPECIAL, SURF_KEY_END), Key::Delete => (SURF_EV_SPECIAL, SURF_KEY_DELETE),
+                Key::Ctrl(c) if c.is_ascii_alphabetic() => (SURF_EV_SPECIAL, SURF_KEY_CTRL | c.to_ascii_lowercase() as i32),
                 _ => return Redraw::None,
             };
             self.surface_events.push((id, ev.0, ev.1, 0));

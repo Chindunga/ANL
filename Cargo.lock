@@ -45,6 +45,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "appkit"
+version = "1.0.0"
+dependencies = [
+ "aurora-gfx",
+]
+
+[[package]]
 name = "apppkg"
 version = "0.9.0"
 dependencies = [

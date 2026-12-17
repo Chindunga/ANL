@@ -1,0 +1,135 @@
+//! Input as an app sees it: keys, the pointer, touch, focus and presentation. [`Decoder`] turns the kernel's
+//! surface messages (`SURF_EV_*`, see `abi/syscall.rs`) into [`Event`]s; on systems older than ABI 1.22
+//! (clicks only) a click becomes a press and a release at the same point, so apps need not care.
+
+use gfx::sysabi as abi;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    Char(char), Enter, Backspace, Escape, Up, Down, Left, Right, Tab, BackTab, Home, End, Delete,
+    /// Ctrl held with a letter (`Ctrl('c')` copy, `Ctrl('v')` paste, `Ctrl('x')` cut, `Ctrl('a')` all).
+    Ctrl(char),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase { Down, Up, Move }
+
+/// A pointer event in the window's content (pixels from its top-left corner). `buttons`: bit 0 is the
+/// primary button, held during the event (so a release has it clear).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pointer { pub x: i32, pub y: i32, pub phase: Phase, pub buttons: u8 }
+
+/// A touch point. Touch screens report up to ten points with their own ids; with only a pointer, the
+/// [`Decoder`] (when `touch_from_pointer` is set) reports the primary button as touch point 0, so an app
+/// written for touch works with a mouse too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Touch { pub id: u8, pub x: i32, pub y: i32, pub phase: Phase }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    Key(Key),
+    Pointer(Pointer),
+    Touch(Touch),
+    /// The window took (true) or lost (false) the keyboard focus.
+    Focus(bool),
+    /// Submissions up to `seq` reached the screen at `at_ms`.
+    Presented { seq: u32, at_ms: u32 },
+    /// The person closed the window; it is gone.
+    Closed,
+}
+
+/// Decodes surface messages. Keep one per window.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Decoder {
+    /// Also report the primary button as touch point 0.
+    pub touch_from_pointer: bool,
+    /// The system sends pointer press and release (ABI 1.22); clicks are then not turned into them.
+    pointer_seen: bool,
+}
+
+
+impl Decoder {
+    pub fn new() -> Self { Self::default() }
+
+    /// One surface message (kind, a, b) as events, in order.
+    pub fn decode(&mut self, kind: u8, a: i32, b: i32) -> alloc::vec::Vec<Event> {
+        let mut out = alloc::vec::Vec::new();
+        match kind {
+            abi::SURF_EV_KEY => if let Some(c) = char::from_u32(a as u32) { out.push(Event::Key(Key::Char(c))) },
+            abi::SURF_EV_SPECIAL => if let Some(k) = special(a) { out.push(Event::Key(k)) },
+            abi::SURF_EV_CLICK => if !self.pointer_seen {
+                // An older system: a click is a press and a release.
+                self.pointer(&mut out, Pointer { x: a, y: b, phase: Phase::Down, buttons: 1 });
+                self.pointer(&mut out, Pointer { x: a, y: b, phase: Phase::Up, buttons: 0 });
+            },
+            abi::SURF_EV_POINTER => {
+                self.pointer_seen = true;
+                let (x, y) = ((a as u32 & 0xFFFF) as i32, (a as u32 >> 16) as i32);
+                let phase = match b & 0xFF { abi::SURF_PTR_DOWN => Phase::Down, abi::SURF_PTR_UP => Phase::Up, _ => Phase::Move };
+                self.pointer(&mut out, Pointer { x, y, phase, buttons: (b >> 8) as u8 });
+            }
+            abi::SURF_EV_CLOSED => out.push(Event::Closed),
+            abi::SURF_EV_PRESENTED => out.push(Event::Presented { seq: a as u32, at_ms: b as u32 }),
+            abi::SURF_EV_FOCUS => out.push(Event::Focus(a != 0)),
+            _ => {}
+        }
+        out
+    }
+
+    fn pointer(&self, out: &mut alloc::vec::Vec<Event>, p: Pointer) {
+        out.push(Event::Pointer(p));
+        if self.touch_from_pointer && (p.phase != Phase::Move || p.buttons & 1 != 0) {
+            out.push(Event::Touch(Touch { id: 0, x: p.x, y: p.y, phase: p.phase }));
+        }
+    }
+}
+
+/// `SURF_KEY_*` as a [`Key`].
+pub fn special(a: i32) -> Option<Key> {
+    if a & abi::SURF_KEY_CTRL != 0 { return char::from_u32((a & 0xFF) as u32).map(Key::Ctrl); }
+    Some(match a {
+        abi::SURF_KEY_ENTER => Key::Enter, abi::SURF_KEY_BACKSPACE => Key::Backspace, abi::SURF_KEY_ESCAPE => Key::Escape,
+        abi::SURF_KEY_UP => Key::Up, abi::SURF_KEY_DOWN => Key::Down, abi::SURF_KEY_LEFT => Key::Left, abi::SURF_KEY_RIGHT => Key::Right,
+        abi::SURF_KEY_TAB => Key::Tab, abi::SURF_KEY_BACKTAB => Key::BackTab, abi::SURF_KEY_HOME => Key::Home,
+        abi::SURF_KEY_END => Key::End, abi::SURF_KEY_DELETE => Key::Delete,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn keys_and_specials() {
+        let mut d = Decoder::new();
+        assert_eq!(d.decode(abi::SURF_EV_KEY, 'é' as i32, 0), vec![Event::Key(Key::Char('é'))]);
+        assert_eq!(d.decode(abi::SURF_EV_SPECIAL, abi::SURF_KEY_BACKTAB, 0), vec![Event::Key(Key::BackTab)]);
+        assert_eq!(d.decode(abi::SURF_EV_SPECIAL, abi::SURF_KEY_CTRL | 'v' as i32, 0), vec![Event::Key(Key::Ctrl('v'))]);
+        assert!(d.decode(abi::SURF_EV_SPECIAL, 99, 0).is_empty());
+        assert!(d.decode(200, 0, 0).is_empty(), "unknown kinds are ignored, so newer systems can add more");
+    }
+
+    #[test]
+    fn clicks_become_press_and_release_until_the_system_sends_both() {
+        let mut d = Decoder::new();
+        assert_eq!(d.decode(abi::SURF_EV_CLICK, 5, 6), vec![
+            Event::Pointer(Pointer { x: 5, y: 6, phase: Phase::Down, buttons: 1 }),
+            Event::Pointer(Pointer { x: 5, y: 6, phase: Phase::Up, buttons: 0 })]);
+        let a = 300 | (40 << 16);
+        assert_eq!(d.decode(abi::SURF_EV_POINTER, a, abi::SURF_PTR_DOWN | 1 << 8), vec![Event::Pointer(Pointer { x: 300, y: 40, phase: Phase::Down, buttons: 1 })]);
+        assert!(d.decode(abi::SURF_EV_CLICK, 300, 40).is_empty(), "the click that comes with a press is not doubled");
+        assert_eq!(d.decode(abi::SURF_EV_POINTER, a, abi::SURF_PTR_UP), vec![Event::Pointer(Pointer { x: 300, y: 40, phase: Phase::Up, buttons: 0 })]);
+    }
+
+    #[test]
+    fn touch_from_the_pointer() {
+        let mut d = Decoder { touch_from_pointer: true, ..Decoder::new() };
+        let ev = d.decode(abi::SURF_EV_POINTER, 7 | (8 << 16), abi::SURF_PTR_MOVE | 1 << 8);
+        assert_eq!(ev[1], Event::Touch(Touch { id: 0, x: 7, y: 8, phase: Phase::Move }));
+        assert_eq!(d.decode(abi::SURF_EV_POINTER, 7 | (8 << 16), abi::SURF_PTR_MOVE).len(), 1, "a hover is no touch");
+        assert_eq!(d.decode(abi::SURF_EV_FOCUS, 1, 0), vec![Event::Focus(true)]);
+        assert_eq!(d.decode(abi::SURF_EV_PRESENTED, 3, 900), vec![Event::Presented { seq: 3, at_ms: 900 }]);
+    }
+}

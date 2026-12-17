@@ -65,6 +65,42 @@ up the device and redraws everything.
   it presents only the reported damage into a simulated screen and compares it with the desktop's picture,
   failing on any difference.
 
+## The surface contract (roadmap 11.1, ABI 1.21)
+
+The rules are in one pure module, `gfx/src/surfspec.rs`, which the kernel uses and the host tests check.
+- **Identity.** A surface id, unique while the surface lives, and a *generation*. The generation starts at 1
+  and goes up on every resize (`SURF_RESIZE`). A submission names its generation, and one for another
+  generation is refused with `Again`, so a picture drawn at the old size never lands in the new buffer.
+- **Dimensions, stride and format.**
+  - Size: 1 to 1024 pixels a side. Format: `SURF_FMT_XRGB8888`, the only one so far.
+  - The desktop's copy is packed, `w * 4` bytes a row.
+  - The program's buffer has its own stride: at least `w * 4`, a multiple of 4, at most 16384.
+  - `SURF_DESCRIBE` reports all of these, plus the latest submitted and the latest presented sequence
+    numbers.
+- **Buffer ownership.** Acquire, submit, release:
+  - The program owns its buffer, except during `SURF_SUBMIT`.
+  - During the call the kernel copies the rows of the changed rectangles from that buffer into the desktop's
+    copy, process to process. The program is blocked meanwhile, so it cannot tear the picture.
+  - When the call returns the buffer is released, and the program may draw again.
+  - The desktop owns its copy. Nothing is mapped into both, so the lifetime of every byte is plain.
+- **Damage.** At most 16 rectangles, clipped to the surface; none means all of it. The copy, the window's
+  redraw and the screen damage are exactly these rectangles. Damage is bounded everywhere: 16 rectangles per
+  submission, and 16 per frame in the compositor (`damage.rs`).
+- **Sequence and presentation timing.** Each accepted submission gets the next number, returned by the
+  call. After each frame is presented, every program whose submissions are now on the screen gets
+  `SURF_EV_PRESENTED`, with the latest number and the time. A program can pace itself to the display (frame
+  pacing is 60 Hz, see stage 6) instead of drawing frames nobody sees. A full mailbox loses only a notice: the
+  next frame reports the latest number again.
+- **Resize.** The desktop gives the surface a new, cleared buffer and the window keeps its place at the new
+  size. The old and new extents are damaged; nothing else is.
+
+`SURF_COMMIT` (ABI 1.15) is the special case: current generation, packed stride. Tests:
+- host: `surfspec` (sizes, generations, stride and format refusals, clipping, row spans inside both buffers);
+- preview: `aurora-preview damage` resizes a surface with the damage check on;
+- QEMU: `display` runs `surfdemo`'s 13 contract checks. These cover description, stale generation, bad
+  strides, a padded buffer, waiting for its presented notice, and resize and back, which are then seen in
+  the window manager's trace.
+
 ## Plan
 
 1. **Damage tracking**: done as described above. Precise damage also comes from window moves (old plus
@@ -143,8 +179,8 @@ up the device and redraws everything.
      coordinates; the window goes when closed by the person, destroyed by the program, or when the program is
      ended. `aurora-preview damage` opens, commits, types into and closes a surface with the damage check on.
 
-   Not yet: shared buffers (the commit is one copy, as with a Wayland SHM buffer); resizing a surface;
-   windows surviving a session switch; text input methods.
+   Not yet: shared buffers (the commit is one copy, as with a Wayland SHM buffer); windows surviving a session
+   switch; text input methods. Resizing came with the surface contract (below).
 
    Also found in this stage: the test image built the SSE `desktopd` without the `test-units` feature, so
    its damage and composition checks never ran in QEMU. Only the host preview tested them. `build-media.sh`

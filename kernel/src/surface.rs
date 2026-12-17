@@ -7,6 +7,11 @@
 //! the call returns the buffer is released: the program may draw into it again. The program is blocked in
 //! the call while its buffer is read, so the copy never sees a half-drawn picture.
 //!
+//! The contract (generation, stride, format, acquire/submit/release, sequence numbers) is in
+//! `aurora_gfx::surfspec`; `SURF_SUBMIT` names it in full, `SURF_COMMIT` is the packed, current-generation
+//! case. After each presented frame the programs whose submissions are now on the screen are told
+//! (`SURF_EV_PRESENTED`), so they can pace themselves to the display.
+//!
 //! Input for a focused surface (keys, clicks in its content) and a person closing its window arrive as
 //! messages from pid 0. A surface goes when its program destroys it, when its window is closed, when its
 //! program ends, and when `desktopd` is replaced (the new one has none of the old buffers).
@@ -18,18 +23,24 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
+use aurora_gfx::surfspec::{Desc, Refusal};
 
 struct Surf {
     id: u32,
     pid: u32,
-    w: u32,
-    h: u32,
+    /// Size, format and generation (the contract's rules are in `aurora_gfx::surfspec`).
+    desc: Desc,
+    /// The last accepted submission, and the last one reported on the screen (`SURF_EV_PRESENTED`).
+    seq: u32,
+    shown: u32,
     title: String,
     /// `desktopd` (its pid) and where the surface's pixels are in its memory.
     dpid: u32,
     addr: u64,
     commits: u64,
     bytes: u64,
+    /// When its program last posted a notification (ms since boot; `SURF_NOTE_GAP_MS` apart at least).
+    noted: Option<u64>,
 }
 
 #[derive(Default)]
@@ -40,6 +51,13 @@ static CREATED: AtomicU64 = AtomicU64::new(0);
 static COMMITS: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 static OPEN: AtomicU64 = AtomicU64::new(0);
+static RESIZES: AtomicU64 = AtomicU64::new(0);
+static PRESENTED: AtomicU64 = AtomicU64::new(0);
+/// ABI 1.22 application services answered (notifications shown, clipboard uses, appearance asks, plays).
+static NOTES: AtomicU64 = AtomicU64::new(0);
+static CLIPS: AtomicU64 = AtomicU64::new(0);
+static LOOKS: AtomicU64 = AtomicU64::new(0);
+static PLAYS: AtomicU64 = AtomicU64::new(0);
 fn bump(c: &AtomicU64) { c.fetch_add(1, Ordering::Relaxed); }
 
 /// The answer of a file-style call: an empty header, then the line.
@@ -49,6 +67,24 @@ fn answer(req: &proc::CallReq, r: Result<String, (Errno, &str)>) {
         Err((e, why)) => format!("\0\x03{} surface: {}\n", e as i32, why),
     };
     proc::answer_call(req, body.as_bytes());
+}
+
+/// Refuses a request before it reaches [`Surfaces::serve`] (the caller checked something it alone can).
+pub fn refuse(req: &proc::CallReq, e: Errno, why: &str) { bump(&REFUSED); answer(req, Err((e, why))); }
+
+/// Turns `desktopd`'s reply to a service command (`ok ...` or `err <errno> <why>`) into the call's answer.
+fn service_answer(req: &proc::CallReq, reply: Option<String>, counter: &AtomicU64) {
+    match reply {
+        Some(r) if r == "ok" || r.starts_with("ok ") => { bump(counter); answer(req, Ok(r)); }
+        Some(r) => {
+            let rest = r.strip_prefix("err ").unwrap_or("");
+            let (num, why) = rest.split_once(' ').unwrap_or((rest, "refused by the desktop"));
+            let e = num.parse::<i32>().ok().and_then(|n| Errno::from_ret((n as i64).wrapping_neg() as u64)).unwrap_or(Errno::Inval);
+            bump(&REFUSED);
+            answer(req, Err((e, why)));
+        }
+        None => answer(req, Err((Errno::NoSys, "the desktop runs in the kernel and offers no application services"))),
+    }
 }
 
 fn u16_at(d: &[u8], o: usize) -> Option<u32> { d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as u32) }
@@ -69,11 +105,11 @@ impl Surfaces {
         match op {
             sysabi::SURF_CREATE => {
                 let (Some(w), Some(h)) = (u16_at(d, 2), u16_at(d, 4)) else { answer(&req, Err((Errno::Inval, "short request"))); return Redraw::None };
-                if w == 0 || h == 0 || w > sysabi::SURF_MAX_SIDE || h > sysabi::SURF_MAX_SIDE {
+                let Ok(desc) = Desc::new(0, w, h) else {
                     bump(&REFUSED);
-                    answer(&req, Err((Errno::Inval, "a surface is 1 to 1024 pixels a side")));
+                    answer(&req, Err((Errno::Inval, Refusal::Size.why())));
                     return Redraw::None;
-                }
+                };
                 let raw = &d[6.min(d.len())..];
                 if raw.len() > sysabi::SURF_TITLE_MAX { answer(&req, Err((Errno::Inval, "title too long"))); return Redraw::None; }
                 let Ok(title) = core::str::from_utf8(raw) else { answer(&req, Err((Errno::Inval, "title is not UTF-8"))); return Redraw::None };
@@ -87,7 +123,7 @@ impl Surfaces {
                 let id = self.next;
                 match desk.surface_new(id, w, h, title, p) {
                     Some(addr) if addr != 0 => {
-                        self.list.push(Surf { id, pid: req.pid, w, h, title: String::from(title), dpid, addr, commits: 0, bytes: 0 });
+                        self.list.push(Surf { id, pid: req.pid, desc: Desc { id, ..desc }, seq: 0, shown: 0, title: String::from(title), dpid, addr, commits: 0, bytes: 0, noted: None });
                         bump(&CREATED);
                         OPEN.store(self.list.len() as u64, Ordering::Relaxed);
                         crate::serial::write_line(&format!("[ ok ] surface: {} for pid {} ({}x{} \"{}\")", id, req.pid, w, h, title));
@@ -97,43 +133,79 @@ impl Surfaces {
                     _ => { bump(&REFUSED); answer(&req, Err((Errno::NoMem, "the desktop has no room for another window"))); Redraw::None }
                 }
             }
-            sysabi::SURF_COMMIT => {
-                let (Some(id), Some(buf), Some(n)) = (u32_at(d, 2), u64_at(d, 6), d.get(14).map(|&n| n as usize)) else {
-                    answer(&req, Err((Errno::Inval, "short request"))); return Redraw::None
+            sysabi::SURF_COMMIT | sysabi::SURF_SUBMIT => {
+                // SURF_COMMIT: id, buffer, count, rects; for the current generation, packed, XRGB8888.
+                // SURF_SUBMIT: id, generation, buffer, stride, format, count, rects.
+                let submit = op == sysabi::SURF_SUBMIT;
+                let parsed = if submit {
+                    (|| Some((u32_at(d, 2)?, Some(u32_at(d, 6)?), u64_at(d, 10)?, Some(u32_at(d, 18)?), Some(*d.get(22)?), *d.get(23)? as usize, 24)))()
+                } else {
+                    (|| Some((u32_at(d, 2)?, None, u64_at(d, 6)?, None, None, *d.get(14)? as usize, 15)))()
                 };
-                if n > sysabi::SURF_RECTS_MAX || d.len() < 15 + n * 8 { answer(&req, Err((Errno::Inval, "bad rectangle list"))); return Redraw::None; }
+                let Some((id, generation, buf, stride, format, n, at)) = parsed else { answer(&req, Err((Errno::Inval, "short request"))); return Redraw::None };
+                if n > sysabi::SURF_RECTS_MAX || d.len() < at + n * 8 { answer(&req, Err((Errno::Inval, "bad rectangle list"))); return Redraw::None; }
                 let Some(k) = self.list.iter().position(|s| s.id == id && s.pid == req.pid) else {
                     answer(&req, Err((Errno::NoEnt, "no such surface (its window was closed?)"))); return Redraw::None
                 };
                 if desk.desktop_pid() != Some(self.list[k].dpid) { self.drop_at(k); answer(&req, Err((Errno::NoEnt, "the desktop was restarted"))); return Redraw::None; }
-                let (w, h, dpid, addr) = (self.list[k].w, self.list[k].h, self.list[k].dpid, self.list[k].addr);
-                // Clipped to the surface; none (or nothing left) means all of it.
-                let mut rects: Vec<(u32, u32, u32, u32)> = (0..n).filter_map(|i| {
-                    let o = 15 + i * 8;
-                    let (x0, y0, x1, y1) = (u16_at(d, o)?, u16_at(d, o + 2)?, u16_at(d, o + 4)?.min(w), u16_at(d, o + 6)?.min(h));
-                    (x0 < x1 && y0 < y1).then_some((x0, y0, x1, y1))
+                let desc = self.list[k].desc;
+                let (dpid, addr) = (self.list[k].dpid, self.list[k].addr);
+                let raw: Vec<(u32, u32, u32, u32)> = (0..n).filter_map(|i| {
+                    let o = at + i * 8;
+                    Some((u16_at(d, o)?, u16_at(d, o + 2)?, u16_at(d, o + 4)?, u16_at(d, o + 6)?))
                 }).collect();
-                if rects.is_empty() { rects.push((0, 0, w, h)); }
-                let mut bytes = 0u64;
-                for &(x0, y0, x1, y1) in &rects {
-                    for y in y0..y1 {
-                        let off = (y as u64 * w as u64 + x0 as u64) * 4;
-                        let len = ((x1 - x0) * 4) as usize;
-                        if !proc::transfer(req.pid, buf.wrapping_add(off), dpid, addr + off, len) {
-                            bump(&REFUSED);
-                            answer(&req, Err((Errno::Fault, "the buffer is not readable (w * h 32-bit pixels)")));
-                            return Redraw::None;
-                        }
-                        bytes += len as u64;
+                let stride = stride.unwrap_or(desc.min_stride());
+                let rects = match desc.check(generation.unwrap_or(desc.generation), stride, format.unwrap_or(desc.format), &raw) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        bump(&REFUSED);
+                        answer(&req, Err((if e == Refusal::Stale { Errno::Again } else { Errno::Inval }, e.why())));
+                        return Redraw::None;
                     }
+                };
+                let mut bytes = 0u64;
+                for (src, dst, len) in desc.spans(stride, &rects) {
+                    if !proc::transfer(req.pid, buf.wrapping_add(src), dpid, addr + dst, len) {
+                        bump(&REFUSED);
+                        answer(&req, Err((Errno::Fault, "the buffer is not readable (h rows of the stride, 32-bit pixels)")));
+                        return Redraw::None;
+                    }
+                    bytes += len as u64;
                 }
                 let s = &mut self.list[k];
                 s.commits += 1;
                 s.bytes += bytes;
+                s.seq = s.seq.wrapping_add(1).max(1);
+                let seq = s.seq;
                 bump(&COMMITS);
                 let r = desk.surface_commit(id, p);
-                answer(&req, Ok(String::from("ok")));
+                answer(&req, Ok(if submit { format!("ok {}", seq) } else { String::from("ok") }));
                 r
+            }
+            sysabi::SURF_RESIZE => {
+                let (Some(id), Some(w), Some(h)) = (u32_at(d, 2), u16_at(d, 6), u16_at(d, 8)) else { answer(&req, Err((Errno::Inval, "short request"))); return Redraw::None };
+                let Some(k) = self.list.iter().position(|s| s.id == id && s.pid == req.pid) else { answer(&req, Err((Errno::NoEnt, "no such surface"))); return Redraw::None };
+                let mut desc = self.list[k].desc;
+                if desc.resize(w, h).is_err() { bump(&REFUSED); answer(&req, Err((Errno::Inval, Refusal::Size.why()))); return Redraw::None; }
+                match desk.surface_resize(id, w, h, p) {
+                    Some(addr) if addr != 0 => {
+                        let s = &mut self.list[k];
+                        s.desc = desc;
+                        s.addr = addr;
+                        bump(&RESIZES);
+                        crate::serial::write_line(&format!("[ ok ] surface: {} of pid {} resized to {}x{} (generation {})", id, req.pid, w, h, desc.generation));
+                        answer(&req, Ok(format!("ok {}", desc.generation)));
+                        Redraw::Full
+                    }
+                    _ => { bump(&REFUSED); answer(&req, Err((Errno::NoMem, "the desktop could not resize the window"))); Redraw::None }
+                }
+            }
+            sysabi::SURF_DESCRIBE => {
+                let Some(id) = u32_at(d, 2) else { answer(&req, Err((Errno::Inval, "short request"))); return Redraw::None };
+                let Some(s) = self.list.iter().find(|s| s.id == id && s.pid == req.pid) else { answer(&req, Err((Errno::NoEnt, "no such surface"))); return Redraw::None };
+                let x = s.desc;
+                answer(&req, Ok(format!("ok {} {} {} {} {} {} {} {}", x.id, x.generation, x.w, x.h, x.format, x.min_stride(), s.seq, s.shown)));
+                Redraw::None
             }
             sysabi::SURF_DESTROY => {
                 let Some(id) = u32_at(d, 2) else { answer(&req, Err((Errno::Inval, "short request"))); return Redraw::None };
@@ -142,6 +214,37 @@ impl Surfaces {
                 if desk.desktop_pid() == Some(s.dpid) { desk.surface_gone(id, p); }
                 answer(&req, Ok(String::from("ok")));
                 Redraw::Full
+            }
+            sysabi::SURF_NOTIFY | sysabi::SURF_CLIP_SET | sysabi::SURF_CLIP_GET | sysabi::SURF_APPEARANCE | sysabi::SURF_PLAY => {
+                let Some(id) = u32_at(d, 2) else { answer(&req, Err((Errno::Inval, "short request"))); return Redraw::None };
+                let Some(k) = self.list.iter().position(|s| s.id == id && s.pid == req.pid) else { answer(&req, Err((Errno::NoEnt, "no such surface"))); return Redraw::None };
+                let Ok(text) = core::str::from_utf8(&d[6.min(d.len())..]) else { answer(&req, Err((Errno::Inval, "text is not UTF-8"))); return Redraw::None };
+                let text = String::from(text);
+                let now = crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10;
+                use aurora_gfx::remote::Cmd;
+                let (cmd, counter) = match op {
+                    sysabi::SURF_NOTIFY => {
+                        if text.is_empty() || text.len() > sysabi::SURF_NOTE_MAX { bump(&REFUSED); answer(&req, Err((Errno::Inval, "a notification is 1 to 160 bytes"))); return Redraw::None; }
+                        if self.list[k].noted.is_some_and(|t| now < t + sysabi::SURF_NOTE_GAP_MS) { bump(&REFUSED); answer(&req, Err((Errno::Again, "one notification a second"))); return Redraw::None; }
+                        self.list[k].noted = Some(now);
+                        (Cmd::SurfaceNotify { id, text }, &NOTES)
+                    }
+                    sysabi::SURF_CLIP_SET => {
+                        if text.len() > sysabi::SURF_CLIP_MAX { bump(&REFUSED); answer(&req, Err((Errno::Inval, "too much text for the clipboard"))); return Redraw::None; }
+                        (Cmd::ClipSet { id, text }, &CLIPS)
+                    }
+                    sysabi::SURF_CLIP_GET => (Cmd::ClipGet(id), &CLIPS),
+                    sysabi::SURF_APPEARANCE => (Cmd::Appearance(id), &LOOKS),
+                    // The caller's right to read the file was checked before this (`main.rs`, as for CALL_OPEN).
+                    _ => {
+                        crate::serial::write_line(&format!("[ ok ] surface: pid {} plays {}", req.pid, text));
+                        (Cmd::OpenFile { id, path: text }, &PLAYS)
+                    }
+                };
+                let reply = desk.surface_service(cmd, p);
+                let full = op == sysabi::SURF_PLAY && reply.as_deref() == Some("ok");
+                service_answer(&req, reply, counter);
+                if full { Redraw::Full } else { Redraw::None }
             }
             _ => { answer(&req, Err((Errno::Inval, "unknown surface operation"))); Redraw::None }
         }
@@ -152,6 +255,21 @@ impl Surfaces {
         OPEN.store(self.list.len() as u64, Ordering::Relaxed);
         crate::serial::write_line(&format!("[ ok ] surface: {} of pid {} gone ({} commit(s), {} KiB copied)", s.id, s.pid, s.commits, s.bytes / 1024));
         s
+    }
+
+    /// After a frame went to the screen at `now_ms`: tells each program whose submissions are now shown
+    /// (`SURF_EV_PRESENTED`, a = the latest seq, b = the time).
+    pub fn presented(&mut self, now_ms: u64) {
+        for s in self.list.iter_mut().filter(|s| s.seq != s.shown) {
+            let mut m = [0u8; sysabi::SURF_MSG_LEN];
+            m[0] = sysabi::SURF_MSG;
+            m[1..5].copy_from_slice(&s.id.to_le_bytes());
+            m[5] = sysabi::SURF_EV_PRESENTED;
+            m[6..10].copy_from_slice(&s.seq.to_le_bytes());
+            m[10..14].copy_from_slice(&(now_ms as u32).to_le_bytes());
+            // A full mailbox only loses a notice; the next frame reports the latest seq again.
+            if proc::kernel_send(s.pid, &m) { s.shown = s.seq; bump(&PRESENTED); }
+        }
     }
 
     /// Each pass: hands input to the programs, and drops surfaces whose window was closed, whose program ended,
@@ -192,5 +310,6 @@ impl Surfaces {
 /// For `display`: surfaces now, and since start.
 pub fn status() -> String {
     let g = |c: &AtomicU64| c.load(Ordering::Relaxed);
-    format!("app surfaces: {} open, {} created, {} commit(s), {} refused", g(&OPEN), g(&CREATED), g(&COMMITS), g(&REFUSED))
+    format!("app surfaces: {} open, {} created, {} commit(s), {} resize(s), {} presented notice(s), {} refused\napp services: {} notification(s), {} clipboard use(s), {} appearance ask(s), {} play(s)",
+        g(&OPEN), g(&CREATED), g(&COMMITS), g(&RESIZES), g(&PRESENTED), g(&REFUSED), g(&NOTES), g(&CLIPS), g(&LOOKS), g(&PLAYS))
 }

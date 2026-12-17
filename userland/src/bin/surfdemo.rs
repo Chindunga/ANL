@@ -12,6 +12,9 @@ const W: usize = 320;
 const H: usize = 200;
 const BLUE: u32 = 0x0020_60C0;
 static mut PX: [u32; W * H] = [0; W * H];
+/// The same picture with 16 pixels of padding a row (ABI 1.21: a buffer with its own stride).
+const PAD_W: usize = W + 16;
+static mut PADDED: [u32; PAD_W * H] = [0; PAD_W * H];
 
 fn px() -> &'static mut [u32; W * H] { unsafe { &mut *core::ptr::addr_of_mut!(PX) } }
 
@@ -39,6 +42,7 @@ fn main() -> i32 {
 
     fill(0, 0, W, H, BLUE);
     if let Err(e) = surface_commit(id, px(), &[]) { Line::new().s("surfdemo: first commit failed: errno ").i(e as i64).say(); return 1; }
+    contract(id);
     Line::new().s("surfdemo: shown as surface ").u(id as u64).s(" (").u(W as u64).s("x").u(H as u64).s(", blue)").say();
     let (mut keys, mut commits) = (0usize, 1u64);
     let mut idle = 0u64;
@@ -82,4 +86,42 @@ fn main() -> i32 {
     let _ = surface_destroy(id);
     say("surfdemo: no input for a minute; closing\n");
     0
+}
+
+/// The surface contract (ABI 1.21): description, generations, strides, sequence numbers, presentation
+/// notices and resize. Leaves the window as it was: 320x200, blue.
+fn contract(id: u32) {
+    let (mut ok, mut bad) = (0u64, 0u64);
+    let mut check = |what: &str, good: bool| { if good { ok += 1 } else { bad += 1; Line::new().s("surfdemo: contract check failed: ").s(what).say(); } };
+    let d = surface_describe(id).unwrap_or_default();
+    check("described: generation 1, 320x200, XRGB8888, stride 1280", (d.generation, d.w, d.h, d.format, d.min_stride) == (1, W as u32, H as u32, 1, 1280));
+    let padded = unsafe { &mut *core::ptr::addr_of_mut!(PADDED) };
+    for y in 0..H { for x in 0..PAD_W { padded[y * PAD_W + x] = if x < W { BLUE } else { 0x00FF_00FF }; } }
+    check("another generation is refused", surface_submit(id, 2, padded, PAD_W as u32, &[]) == Err(Errno::Again));
+    check("a stride under w * 4 is refused", surface_submit_raw(id, 1, padded.as_ptr() as u64, 1276, &[]) == Err(Errno::Inval));
+    check("a stride that is not a multiple of 4 is refused", surface_submit_raw(id, 1, padded.as_ptr() as u64, 1282, &[]) == Err(Errno::Inval));
+    let seq = surface_submit(id, 1, padded, PAD_W as u32, &[]).unwrap_or(0);
+    check("a padded buffer is taken (seq 2)", seq == 2);
+    // Paced by the display: the frame with that submission is reported.
+    let mut msg = [0u8; 64];
+    let mut seen = None;
+    for _ in 0..40 {
+        let Ok((0, n)) = msg_recv_wait(&mut msg, 100) else { continue };
+        if let Some((sid, sysabi::SURF_EV_PRESENTED, a, b)) = surface_event(&msg[4..4 + n]) {
+            if sid == id && a as u32 >= seq { seen = Some((a as u32, b as u32)); break; }
+        }
+    }
+    check("the submission was presented", seen.is_some());
+    if let Some((a, t)) = seen { Line::new().s("surfdemo: seq ").u(a as u64).s(" presented at ").u(t as u64).s(" ms").say(); }
+    let g = surface_resize(id, 240, 150).unwrap_or(0);
+    check("resized: generation 2", g == 2);
+    let d = surface_describe(id).unwrap_or_default();
+    check("described after the resize", (d.generation, d.w, d.h, d.min_stride) == (2, 240, 150, 960));
+    check("the old generation is refused after a resize", surface_submit(id, 1, px(), W as u32, &[]) == Err(Errno::Again));
+    check("a 2000 pixel resize is refused", surface_resize(id, 2000, 10) == Err(Errno::Inval));
+    // The 320-pixel rows serve as a 240-pixel picture with a wider stride.
+    check("the new generation is taken", surface_submit(id, 2, px(), W as u32, &[]).is_ok());
+    check("resized back: generation 3", surface_resize(id, W as u32, H as u32) == Ok(3));
+    check("blue again", surface_submit(id, 3, px(), W as u32, &[]).is_ok());
+    Line::new().s("surfdemo: contract checks ").u(ok).s(" passed, ").u(bad).s(" failed").say();
 }

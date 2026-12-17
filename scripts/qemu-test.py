@@ -3442,6 +3442,12 @@ def app_surfaces(q, require):
     if m.group(2) != "0": failures.append(f"surfaces: {m.group(2)} of the program's checks failed")
     m = require(r'wm: open app window "Surface demo" 320x200 at (\d+),(\d+) \(surface (\d+)\)', n, 30)
     x0, y0, sid = map(int, m.groups())
+    # Roadmap 11.1: the surface contract (generation, stride, sequence, presentation notice, resize).
+    m = require(r"proc: surfdemo: contract checks (\d+) passed, (\d+) failed", n, 30)
+    if m.group(2) != "0" or int(m.group(1)) < 12: failures.append(f"surfaces: contract checks {m.group(1)} passed, {m.group(2)} failed")
+    require(r"proc: surfdemo: seq 2 presented at \d+ ms", n, 30)
+    require(rf"\[ ok \] surface: {sid} of pid \d+ resized to 240x150 \(generation 2\)", n, 30)
+    require(r'wm: app window "Surface demo" resized to 320x200', n, 30)
     require(r"proc: surfdemo: shown as surface", n, 30)
     require(r'surface: "Surface demo" first commit', n, 30)
     time.sleep(1.5); q.shot("surface-shown")
@@ -3478,7 +3484,7 @@ def app_surfaces(q, require):
     k = q.mark(); q.click(100, 300); q.run(f"end {pid}")
     require(rf"\[ ok \] surface: \d+ of pid {pid} gone", k, 15)
     require(r'wm: app window "Surface demo" gone', k, 15)
-    q.run("display", r"out: [^\n]*app surfaces: 0 open, 12 created, \d+ commit\(s\), \d+ refused")
+    q.run("display", r"out: [^\n]*app surfaces: 0 open, 12 created, \d+ commit\(s\), 6 resize\(s\), [1-9]\d* presented notice\(s\), \d+ refused")
 
 
 def advanced_output(q, require):

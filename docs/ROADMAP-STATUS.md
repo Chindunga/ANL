@@ -707,6 +707,30 @@ Not yet:
 - **Driver contracts for EHCI, UHCI, PS/2, the legacy ports and the display drivers.** These are still
   quiesced and restarted by the kernel.
 
+## Phase 6, §11.1: Graphics workstream (system-level priorities)
+
+The graphics plan in [GRAPHICS.md](GRAPHICS.md) stays the reference; this is how its stages meet §11.1.
+- **Retained surfaces, with identity, dimensions, stride, format and generation.** Done as the surface
+  contract (ABI 1.21, `gfx/src/surfspec.rs`). Window bodies were already retained canvases (stage 2).
+- **Buffer ownership and acquire/submit/release.** Done: the program owns its buffer except during a
+  submission, the kernel copies only the changed rows process to process, and the buffer is released when
+  the call returns. Nothing is shared, so lifetimes are deterministic.
+- **Bounded damage.** At most 16 rectangles per submission and per frame (stage 1).
+- **Window management and composition split.** Done in stage 3.
+- **Presentation boundary.** Done in stage 4: every step copies only the damage and is counted.
+- **Presentation timing and frame pacing.** 60 Hz pacing (stage 6), plus `SURF_EV_PRESENTED`: programs learn
+  which of their submissions reached the screen and when.
+- **Tests.**
+  - `surfspec` host tests.
+  - `aurora-preview damage` resizes a surface with the damage check on.
+  - The QEMU `display` suite runs `surfdemo`'s 13 contract checks.
+
+Not yet:
+- **Backend independence.** The software `Canvas` is the only renderer. The compositor reaches pixels only
+  through it, but no second backend exists to prove the boundary.
+- **Multi-output.** Extended desktops are not done; outputs are mirrored only.
+- **GPU composition.** Not done; only the cursor uses a hardware plane.
+
 ## Coordinated workstream: graphics
 
 | Stage ([GRAPHICS.md](GRAPHICS.md)) | Status |
@@ -715,5 +739,5 @@ Not yet:
 | 2. Retained surfaces | Bodies retained; composition clipped to damage; content changes damage only the changed part of a body (QEMU tested). Window moves damage the old and new rectangles. Toasts and typing in Find damage only their area |
 | 3. Compositor/WM split | Done: `compositor.rs` owns surfaces, damage and composition; the WM hands it a scene. Composition redraws each damaged rectangle separately (host-tested equal to a full pass; QEMU checks every 4th clipped composition) |
 | 4. Presentation boundary | Done: each step copies only the damage and is counted (`display`); Player pictures are copied once, process to process (`proc::transfer`), not twice through the kernel; large kernel copies take the scheduler lock 64 KiB at a time (QEMU checked) |
-| 5. App surfaces | Done (ABI 1.15 `CALL_SURFACE`): programs open windows; commits copy only the changed rectangles, process to process, and release the buffer on return; kernel validation; keys, clicks and close as messages (QEMU `display`). Not yet: shared buffers, resize |
+| 5. App surfaces | Done (ABI 1.15 `CALL_SURFACE`): programs open windows; commits copy only the changed rectangles, process to process, and release the buffer on return; kernel validation; keys, clicks and close as messages (QEMU `display`). ABI 1.21: the surface contract (generation, stride, format, submit/release with sequence numbers, presentation notices, resize; see below). Not yet: shared buffers |
 | 6. Advanced output | Done in part: effects that can each be turned off (`theme effects`), animation scheduling (`desktopd` is ticked only when it asks, deskipc 4), frame pacing at 60 Hz, a sliding toast (preview and QEMU `display`). Not yet: extended displays (mirrored only), GPU composition, refresh rate from EDID |

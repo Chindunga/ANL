@@ -265,6 +265,15 @@ fn damage(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
     if evs != vec![(7, aurora_gfx::sysabi::SURF_EV_KEY, 'x' as i32, 0)] { surf_bad += 1; println!("FAIL: surface key gave {evs:?}"); }
     for y in 10..30 { for x in 10..30 { px[y * sw + x] = 0xFFFFFF; } }
     let r = d.surface_commit(7); step(d, "surface part", r);
+    // A resize (ABI 1.21: a new generation): a new, cleared buffer; the window follows.
+    let addr2 = d.surface_resize(7, 260, 90).expect("a resized surface");
+    if addr2 == 0 { surf_bad += 1; println!("FAIL: resize gave no buffer"); }
+    step(d, "surface resize", Redraw::Full);
+    let px2 = unsafe { core::slice::from_raw_parts_mut(addr2 as *mut u32, 260 * 90) };
+    for p in px2.iter_mut() { *p = 0x20C060; }
+    let r = d.surface_commit(7); step(d, "surface commit resized", r);
+    if d.surface_resize(7, 5000, 10).is_some() { surf_bad += 1; println!("FAIL: a 5000-pixel resize was taken"); }
+    if d.surface_resize(99, 10, 10).is_some() { surf_bad += 1; println!("FAIL: a resize of no surface was taken"); }
     let r = ev(d, s, Event::Key(Key::CloseWindow)); step(d, "surface close", r);
     let evs = core::mem::take(&mut d.surface_events);
     if evs != vec![(7, aurora_gfx::sysabi::SURF_EV_CLOSED, 0, 0)] { surf_bad += 1; println!("FAIL: surface close gave {evs:?}"); }

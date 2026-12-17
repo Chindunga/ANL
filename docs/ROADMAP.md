@@ -423,12 +423,12 @@ Avoid expanding the driver catalogue faster than it can be validated.
 Continue the already-pinned graphics roadmap. Do not replace it with this document.
 System-level priorities are:
 - [ ] Keep the renderer backend-independent.
-- [ ] Formalize retained surfaces, identity, dimensions, stride, format, and generation.
-- [ ] Define buffer ownership and acquire/submit/release semantics.
-- [ ] Keep damage tracking bounded.
-- [ ] Separate window management and composition responsibilities within `desktopd`.
-- [ ] Strengthen the kernel-to-display presentation boundary.
-- [ ] Add presentation timing and frame pacing.
+- [x] Formalize retained surfaces, identity, dimensions, stride, format, and generation.
+- [x] Define buffer ownership and acquire/submit/release semantics.
+- [x] Keep damage tracking bounded.
+- [x] Separate window management and composition responsibilities within `desktopd`.
+- [x] Strengthen the kernel-to-display presentation boundary.
+- [x] Add presentation timing and frame pacing.
 - [ ] Add multi-output support after the single-output model is stable.
 - [ ] Consider GPU acceleration as an optional backend after the software path is dependable.
 ### Acceptance criteria

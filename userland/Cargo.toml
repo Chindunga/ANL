@@ -43,6 +43,11 @@ rand_core = { version = "0.6", default-features = false }
 # Built into initd only on test images: units that crash, are refused, or get blocked on purpose.
 test-units = []
 
+# The application SDK (`sdk/`, crate `aurora-sdk`) builds on this library; SDK apps are its programs.
+[workspace]
+members = [".", "sdk"]
+default-members = ["."]
+
 [profile.release]
 panic = "abort"
 opt-level = "s"

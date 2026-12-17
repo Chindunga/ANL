@@ -1,0 +1,8 @@
+[package]
+name = "appkit"
+version = "1.0.0"
+edition = "2021"
+description = "AuroraOS application SDK: lifecycle, input events, widgets, file dialog and appearance (no_std, host-tested)"
+
+[dependencies]
+gfx = { package = "aurora-gfx", path = "../gfx" }

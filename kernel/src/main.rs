@@ -730,7 +730,7 @@ impl Host for Kernel {
         v.push(format!("  copied: {} KiB from desktopd, {} KiB to the screen, {} KiB to the device (the whole screen every frame: {} KiB)",
             kib(&st::PULLED), kib(&st::PRESENTED), kib(&st::DEVICE), frames * (cur_w as u64 * cur_h as u64 * 4) / 1024));
         v.push(format!("  pictures: {} KiB copied once, from the decoder straight to desktopd", proc::COPIED.load(Ordering::Relaxed) / 1024));
-        v.push(format!("  {}", surface::status()));
+        for l in surface::status().lines() { v.push(format!("  {}", l)); }
         use video::pace;
         v.push(format!("  pacing: at most one frame every {} ms; {} frame(s), {} request(s) waited for the next refresh, {} waited longer than two, slowest frame {} ms",
             (get(&pace::PERIOD_US) + 500) / 1000, get(&pace::FRAMES), get(&pace::HELD), get(&pace::LATE), get(&pace::SLOWEST_US) / 1000));
@@ -1488,6 +1488,29 @@ fn net_call(s: &mut Sess, pid: u32, id: u8, args: &[&str]) -> (String, Vec<u8>) 
 
 /// Serves one `call` from a user process: runs the Aura call with the
 /// process's own credentials and sends back the folder/user header + output.
+/// Whether the program of `req` may read `path` (`SURF_PLAY`, ABI 1.22): its path limits, then, for an app,
+/// its permissions, as for `CALL_OPEN` to read. No prompt is offered: an app asks for `files.read` there by
+/// opening the file itself first.
+fn play_allowed(con: &mut Console, req: &proc::CallReq, path: &str) -> Result<(), String> {
+    let abs = con.s.abs(path);
+    if let Some(v) = proc::veil_of(req.pid) {
+        if !v.allows(&abs, apppkg::VEIL_READ) { return Err(String::from("that path is outside this program's limits")); }
+    }
+    let (app, declared) = proc::app_of(req.pid).unwrap_or_default();
+    let (mut effective, blocked) = con.s.app_access(req.uid, &app, declared);
+    for (p, m) in con.once.iter() { if *p == req.pid { effective = effective.or(apppkg::Perms(*m)); } }
+    let home = con.s.me.home.clone();
+    let caller = apppkg::Caller { app: &app, home: &home, declared: apppkg::Perms(declared), effective, blocked };
+    let resolve = |p: &str| con.s.abs(p);
+    match apppkg::check(&caller, aush::calls::READ, &[path], &resolve) {
+        apppkg::Verdict::Allow => Ok(()),
+        _ => {
+            serial::write_line(&format!("[deny] pid {}: may not play {} (it cannot read it)", req.pid, abs));
+            Err(format!("this program may not read {}", abs))
+        }
+    }
+}
+
 fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
     let d = &req.data;
     if d.is_empty() { proc::answer_call(&req, b"\0\x03call: empty request"); return Vec::new(); }
@@ -3155,6 +3178,10 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             // App windows: served here, where the desktop is.
             if req.data.first() == Some(&sysabi::CALL_SURFACE) && req.token == 0 {
                 let uid = session.s.me.uid;
+                if req.data.get(1) == Some(&sysabi::SURF_PLAY) {
+                    let path = String::from_utf8_lossy(req.data.get(6..).unwrap_or(&[])).into_owned();
+                    if let Err(why) = play_allowed(&mut session, &req, &path) { surface::refuse(&req, sysabi::Errno::Acces, &why); continue; }
+                }
                 let r = surfaces.serve(&mut desktop, &mut session, req, uid);
                 bump(r, &mut redraw);
                 continue;
@@ -3385,6 +3412,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                 let (cv, rects) = desktop.render(&mut session);
                 fb.present_rects(cv, &rects);
                 video::pace::presented(us0, video::pace::now_us());
+                surfaces.presented(arch::idt::TICKS.load(Ordering::Relaxed) * 10);
                 let ms = (arch::idt::TICKS.load(Ordering::Relaxed) - t0) * 10;
                 let px: usize = rects.iter().map(|r| (r.2 - r.0) * (r.3 - r.1)).sum();
                 video::stats::add(&video::stats::FRAMES, 1);

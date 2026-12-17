@@ -470,6 +470,17 @@ impl Screen {
         if matches!(self, Screen::Local(_)) { return Redraw::None; }
         self.go(Cmd::SurfaceCommit(id), p).map_or(Redraw::None, |o| redraw_of(o.redraw))
     }
+    /// Surface `id` takes a new size: where its new buffer is in `desktopd` (0 or None: refused).
+    pub fn surface_resize(&mut self, id: u32, w: u32, h: u32, p: &mut dyn Provider) -> Option<u64> {
+        if matches!(self, Screen::Local(_)) { return None; }
+        self.go(Cmd::SurfaceResize { id, w, h }, p).map(|o| o.surface_addr)
+    }
+    /// An application service command for surface `id` (ABI 1.22): `desktopd`'s reply (`ok ...` or `err <errno>
+    /// <why>`), None if there is no `desktopd` to ask.
+    pub fn surface_service(&mut self, cmd: Cmd, p: &mut dyn Provider) -> Option<String> {
+        if matches!(self, Screen::Local(_)) { return None; }
+        self.go(cmd, p).map(|o| o.answer)
+    }
     pub fn surface_gone(&mut self, id: u32, p: &mut dyn Provider) {
         if matches!(self, Screen::Local(_)) { return; }
         self.go(Cmd::SurfaceGone(id), p);

@@ -36,6 +36,16 @@ pub enum Cmd {
     SurfaceCommit(u32),
     /// Surface `id` is gone (destroyed, or its program ended).
     SurfaceGone(u32),
+    /// Surface `id` is now `w` x `h` (a new generation); the outcome's `surface_addr` is its new buffer.
+    SurfaceResize { id: u32, w: u32, h: u32 },
+    /// ABI 1.22 application services for surface `id` (the kernel checked it is the caller's); the outcome's
+    /// `answer` is the reply (`ok ...`, or `err <errno> <why>`).
+    SurfaceNotify { id: u32, text: String },
+    ClipSet { id: u32, text: String },
+    ClipGet(u32),
+    Appearance(u32),
+    /// Opens a file the kernel checked the caller may read (in the Player for sound and video).
+    OpenFile { id: u32, path: String },
 }
 
 /// What one command changed, for the kernel's event loop.
@@ -65,6 +75,9 @@ pub struct Outcome {
     /// When the desktop next needs a `Tick` (ms since boot, `u64::MAX`: nothing scheduled). The kernel ticks
     /// then, or sooner when input or the session's prompts change.
     pub wake: u64,
+    /// The reply to an application service command (`SurfaceNotify`, `ClipSet`, `ClipGet`, `Appearance`,
+    /// `OpenFile`): `ok ...`, or `err <errno> <why>`.
+    pub answer: String,
 }
 
 impl Wire for App {
@@ -152,6 +165,12 @@ impl Wire for Cmd {
             Cmd::SurfaceNew { id, w: sw, h, title } => { w.u8(16); id.put(w); sw.put(w); h.put(w); title.put(w); }
             Cmd::SurfaceCommit(id) => { w.u8(17); id.put(w); }
             Cmd::SurfaceGone(id) => { w.u8(18); id.put(w); }
+            Cmd::SurfaceResize { id, w: sw, h } => { w.u8(19); id.put(w); sw.put(w); h.put(w); }
+            Cmd::SurfaceNotify { id, text } => { w.u8(20); id.put(w); text.put(w); }
+            Cmd::ClipSet { id, text } => { w.u8(21); id.put(w); text.put(w); }
+            Cmd::ClipGet(id) => { w.u8(22); id.put(w); }
+            Cmd::Appearance(id) => { w.u8(23); id.put(w); }
+            Cmd::OpenFile { id, path } => { w.u8(24); id.put(w); path.put(w); }
         }
     }
     fn get(r: &mut R) -> Option<Self> {
@@ -165,6 +184,11 @@ impl Wire for Cmd {
                 levels: r.get()?, error: r.get()?, audio_failed: r.get()? },
             16 => Cmd::SurfaceNew { id: r.get()?, w: r.get()?, h: r.get()?, title: r.get()? },
             17 => Cmd::SurfaceCommit(r.get()?), 18 => Cmd::SurfaceGone(r.get()?),
+            19 => Cmd::SurfaceResize { id: r.get()?, w: r.get()?, h: r.get()? },
+            20 => Cmd::SurfaceNotify { id: r.get()?, text: r.get()? },
+            21 => Cmd::ClipSet { id: r.get()?, text: r.get()? },
+            22 => Cmd::ClipGet(r.get()?), 23 => Cmd::Appearance(r.get()?),
+            24 => Cmd::OpenFile { id: r.get()?, path: r.get()? },
             _ => return None,
         })
     }
@@ -174,12 +198,12 @@ impl Wire for Outcome {
     fn put(&self, w: &mut W) {
         self.redraw.put(w); self.rect.put(w); self.media.put(w); self.cursor.0.put(w); self.cursor.1.put(w); self.zoom.put(w);
         self.locked.put(w); self.last_input.put(w); self.status.put(w); self.trace.put(w); self.media_requests.put(w); self.damage.put(w);
-        self.surface_addr.put(w); self.surface_events.put(w); self.wake.put(w);
+        self.surface_addr.put(w); self.surface_events.put(w); self.wake.put(w); self.answer.put(w);
     }
     fn get(r: &mut R) -> Option<Self> {
         Some(Outcome { redraw: r.get()?, rect: r.get()?, media: r.get()?, cursor: (r.get()?, r.get()?), zoom: r.get()?, locked: r.get()?,
             last_input: r.get()?, status: r.get()?, trace: r.get()?, media_requests: r.get()?, damage: r.get()?,
-            surface_addr: r.get()?, surface_events: r.get()?, wake: r.get()? })
+            surface_addr: r.get()?, surface_events: r.get()?, wake: r.get()?, answer: r.get()? })
     }
 }
 impl Wire for (u32, u32, u32, u32) {
@@ -212,6 +236,12 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
         Cmd::SurfaceNew { id, w, h, title } => { o.surface_addr = d.surface_new(id, w as usize, h as usize, &title).unwrap_or(0); Redraw::Full }
         Cmd::SurfaceCommit(id) => d.surface_commit(id),
         Cmd::SurfaceGone(id) => { d.surface_gone(id); Redraw::Full }
+        Cmd::SurfaceResize { id, w, h } => { o.surface_addr = d.surface_resize(id, w as usize, h as usize).unwrap_or(0); Redraw::Full }
+        Cmd::SurfaceNotify { id, text } => { o.answer = d.surface_notify(id, &text); Redraw::None }
+        Cmd::ClipSet { id, text } => { o.answer = d.clip_set(id, text); Redraw::None }
+        Cmd::ClipGet(id) => { o.answer = d.clip_get(id); Redraw::None }
+        Cmd::Appearance(id) => { o.answer = d.appearance(id); Redraw::None }
+        Cmd::OpenFile { id, path } => { let (a, r) = d.surface_open(id, &path, p); o.answer = a; r }
         Cmd::Media { frame, pos_ms, playing, ended, presented, dropped, levels, error, audio_failed } => {
             let px = frame.and_then(|(w, h)| { let n = w as usize * h as usize; (n <= pic.len()).then(|| (&pic[..n], w as usize, h as usize)) });
             let t = MediaTick { frame: px, pos_ms, playing, ended, presented, dropped, levels: levels.as_deref(), error: error.as_deref(), audio_failed };
@@ -230,6 +260,7 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
     o.last_input = d.last_input();
     o.trace = core::mem::take(&mut d.trace);
     o.media_requests = core::mem::take(&mut d.media_requests);
+    d.focus_events();
     o.surface_events = core::mem::take(&mut d.surface_events).into_iter().map(|(id, k, a, b)| (id, k as u32, a as u32, b as u32)).collect();
     o.wake = d.next_wake();
     o
@@ -256,7 +287,9 @@ mod tests {
             Cmd::Event(Event::Button(true)), Cmd::Tick(5), Cmd::Print(vec!["a".into()]), Cmd::ShellEffects(vec![Effect::Lock]),
             Cmd::Resume { now_ms: 7, fresh: true }, Cmd::Close(App::Player), Cmd::Carry { cursor: (1, 2), zoom: 3 }, Cmd::Render,
             Cmd::Media { frame: Some((2, 2)), pos_ms: 9, playing: true, ended: false, presented: 1, dropped: 0, levels: Some(vec![0.5]), error: None, audio_failed: false },
-            Cmd::SurfaceNew { id: 3, w: 320, h: 200, title: "demo".into() }, Cmd::SurfaceCommit(3), Cmd::SurfaceGone(3), Cmd::Close(App::Client(2)),
+            Cmd::SurfaceNew { id: 3, w: 320, h: 200, title: "demo".into() }, Cmd::SurfaceCommit(3), Cmd::SurfaceResize { id: 3, w: 64, h: 48 }, Cmd::SurfaceGone(3), Cmd::Close(App::Client(2)),
+            Cmd::SurfaceNotify { id: 3, text: "Saved\nnotes.txt".into() }, Cmd::ClipSet { id: 3, text: "a\nb".into() }, Cmd::ClipGet(3),
+            Cmd::Appearance(3), Cmd::OpenFile { id: 3, path: "/public/chime.wav".into() },
         ];
         for c in cmds {
             let mut w = W::new(); c.put(&mut w);
@@ -268,7 +301,7 @@ mod tests {
         }
         let o = Outcome { redraw: 2, rect: Some((1, 2, 3, 4)), media: 1, cursor: (5, -6), zoom: 2, locked: true, last_input: 77,
             status: "s".into(), trace: vec!["t".into()], media_requests: vec![MediaCtl::Stop], damage: vec![(0, 0, 8, 8), (9, 9, 10, 10)],
-            surface_addr: 0x1000, surface_events: vec![(3, 1, 'q' as u32, 0), (3, 3, 5, (-1i32) as u32)], wake: 12345 };
+            surface_addr: 0x1000, surface_events: vec![(3, 1, 'q' as u32, 0), (3, 3, 5, (-1i32) as u32)], wake: 12345, answer: "ok 1".into() };
         let mut w = W::new(); o.put(&mut w);
         assert_eq!(Outcome::get(&mut R::new(&w.0)), Some(o));
         assert!(Cmd::get(&mut R::new(&[99])).is_none());

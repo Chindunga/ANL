@@ -1,0 +1,74 @@
+//! SDK 1.x compatibility: the 1.0 interface, pinned. Each line below names an item with the exact type an
+//! app built against SDK 1.0 relies on, so removing, renaming or changing any of them fails to compile here.
+//! Adding things is fine: apps match events and actions with a `_` arm (as the SDK guide says), so new
+//! variants do not break them. The behaviour check below is the guide's first example.
+use appkit::dialog::{self, Entry, FileDialog, Mode, Step};
+use appkit::event::{Decoder, Event, Key, Phase, Pointer, Touch};
+use appkit::lifecycle::{Change, Lifecycle, State};
+use appkit::theme::{Palette, Theme};
+use appkit::ui::{Action, Column, Kind, Rect, Ui, Widget, WidgetId};
+use appkit::compat::{Features, MIN_ABI};
+
+#[test]
+fn the_1_0_interface() {
+    assert_eq!(appkit::SDK_VERSION.0, 1, "a new major version is a new test file");
+    assert_eq!(MIN_ABI, 15);
+    let _: fn(u32) -> Features = Features::for_abi;
+    let _: fn(&Features) -> bool = Features::runnable;
+    let _: fn() -> Decoder = Decoder::new;
+    let _: fn(&mut Decoder, u8, i32, i32) -> Vec<Event> = Decoder::decode;
+    let _: fn(i32) -> Option<Key> = appkit::event::special;
+    let _: fn() -> Lifecycle = Lifecycle::new;
+    let _: fn(&mut Lifecycle, Change) -> Option<State> = Lifecycle::apply;
+    let _: fn(&Lifecycle) -> State = Lifecycle::state;
+    let _: fn(&str) -> Option<Theme> = Theme::parse;
+    let _: fn(&Theme) -> Palette = Theme::palette;
+    let _: fn(u32, u32, Theme) -> Ui = Ui::new;
+    let _: fn(&mut Ui, WidgetId, Rect, &str) -> WidgetId = Ui::label;
+    let _: fn(&mut Ui, WidgetId, Rect, &str) -> WidgetId = Ui::button;
+    let _: fn(&mut Ui, WidgetId, Rect, &str) -> WidgetId = Ui::text_field;
+    let _: fn(&mut Ui, WidgetId, Rect, &str, bool) -> WidgetId = Ui::check_box;
+    let _: fn(&mut Ui, WidgetId, Rect, Vec<String>) -> WidgetId = Ui::list;
+    let _: fn(&mut Ui, &Event) -> Vec<Action> = Ui::event;
+    let _: fn(&Ui, WidgetId) -> &str = Ui::text;
+    let _: fn(&mut Ui, WidgetId, &str) = Ui::set_text;
+    let _: fn(&mut Ui, WidgetId, &str) -> bool = Ui::insert;
+    let _: fn(&Ui, WidgetId) -> bool = Ui::checked;
+    let _: fn(&Ui, WidgetId) -> Option<usize> = Ui::selected;
+    let _: fn(&mut Ui, Option<WidgetId>) -> bool = Ui::focus;
+    let _: fn(&Ui) -> Option<WidgetId> = Ui::focused;
+    let _: fn(&mut Ui, Theme) = Ui::set_theme;
+    let _: fn(&mut Ui, &mut gfx::canvas::Canvas, &mut gfx::text::Fonts, usize) -> Vec<(u16, u16, u16, u16)> = Ui::draw;
+    let _: fn(i32, i32, i32, i32) -> Column = Column::new;
+    let _: fn(&mut Column, i32) -> Rect = Column::next;
+    let _: fn(Mode, &str) -> FileDialog = FileDialog::new;
+    let _: fn(&mut FileDialog, &Action, &Ui) -> Step = FileDialog::act;
+    let _: fn(&str) -> Vec<Entry> = dialog::parse_listing;
+    // The shapes apps build and match.
+    let _ = Pointer { x: 0, y: 0, phase: Phase::Down, buttons: 1 };
+    let _ = Touch { id: 0, x: 0, y: 0, phase: Phase::Up };
+    let _ = Theme { dark: false, accent: 0, animations: true, scale: 100 };
+    let _ = Entry { name: String::new(), dir: false, size: 0 };
+    let w = Widget { id: 1, kind: Kind::Label, rect: Rect::new(0, 0, 1, 1), text: String::new(), enabled: true };
+    let _ = (w.id, w.rect, w.enabled);
+    for s in [State::Launching, State::Running, State::Background, State::Closing, State::Ended] { let _ = s; }
+    for a in [Action::Pressed(1), Action::Toggled(1, true), Action::Edited(1), Action::Submitted(1), Action::Selected(1, 0),
+        Action::Activated(1, 0), Action::Copy(String::new()), Action::Paste(1), Action::Focused(1)] { let _ = a; }
+}
+
+#[test]
+fn the_guide_example() {
+    // docs/SDK.md, "A first app": a field, a button, and what pressing it does.
+    let mut ui = Ui::new(300, 120, Theme::default());
+    let mut col = Column::new(12, 12, 276, 8);
+    ui.text_field(1, col.next(28), "Your name");
+    ui.button(2, col.next(28), "Greet");
+    ui.label(3, col.next(20), "");
+    ui.focus(Some(1));
+    for c in "Ada".chars() { ui.event(&Event::Key(Key::Char(c))); }
+    ui.event(&Event::Key(Key::Tab));
+    for a in ui.event(&Event::Key(Key::Enter)) {
+        if a == Action::Pressed(2) { let t = format!("Hello, {}", ui.text(1)); ui.set_text(3, &t); }
+    }
+    assert_eq!(ui.text(3), "Hello, Ada");
+}

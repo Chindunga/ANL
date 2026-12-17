@@ -643,6 +643,11 @@ pub fn net_close(c: NetConn) -> Result<(), Errno> {
 /// App surfaces (ABI 1.15, `CALL_SURFACE`): sends a surface request and reads its status line: `ok`, `ok <n>`
 /// (returns n, 0 for a plain `ok`), or an errno.
 fn surface_request(req: &[u8]) -> Result<u32, Errno> {
+    let mut v = [0u32; 1];
+    surface_request_n(req, &mut v).map(|_| v[0])
+}
+/// A surface request whose answer is `ok` and numbers: fills `nums` with as many as there are.
+fn surface_request_n(req: &[u8], nums: &mut [u32]) -> Result<usize, Errno> {
     let mut out = [0u8; 256];
     let got = call_result(req, &mut out)?.min(out.len());
     let body = &out[..got];
@@ -650,10 +655,59 @@ fn surface_request(req: &[u8]) -> Result<u32, Errno> {
     let line = &body[z + 1..];
     let line = line.strip_prefix(&[3u8][..]).unwrap_or(line);
     if let Some(rest) = line.strip_prefix(b"ok") {
-        return Ok(rest.iter().skip_while(|b| **b == b' ').take_while(|b| b.is_ascii_digit()).fold(0u32, |v, b| v * 10 + (b - b'0') as u32));
+        let mut n = 0;
+        for word in rest.split(|b| *b == b' ' || *b == b'\n').filter(|w| !w.is_empty()) {
+            if n == nums.len() || !word.iter().all(|b| b.is_ascii_digit()) { break; }
+            nums[n] = word.iter().fold(0u32, |v, b| v.wrapping_mul(10).wrapping_add((b - b'0') as u32));
+            n += 1;
+        }
+        return Ok(n);
     }
     let num = line.iter().take_while(|b| b.is_ascii_digit()).fold(0u64, |v, b| v * 10 + (b - b'0') as u64);
     Err(Errno::from_ret(num.wrapping_neg()).unwrap_or(Errno::Inval))
+}
+/// A surface as the desktop holds it (ABI 1.21, see `sysabi::SURF_DESCRIBE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SurfaceDesc { pub id: u32, pub generation: u32, pub w: u32, pub h: u32, pub format: u32, pub min_stride: u32, pub submitted: u32, pub presented: u32 }
+pub fn surface_describe(id: u32) -> Result<SurfaceDesc, Errno> {
+    let mut req = [0u8; 6];
+    req[0] = sysabi::CALL_SURFACE; req[1] = sysabi::SURF_DESCRIBE;
+    req[2..6].copy_from_slice(&id.to_le_bytes());
+    let mut v = [0u32; 8];
+    if surface_request_n(&req, &mut v)? != 8 { return Err(Errno::Inval); }
+    Ok(SurfaceDesc { id: v[0], generation: v[1], w: v[2], h: v[3], format: v[4], min_stride: v[5], submitted: v[6], presented: v[7] })
+}
+/// Gives surface `id` a new size; returns its new generation. Submissions for the old one are refused.
+pub fn surface_resize(id: u32, w: u32, h: u32) -> Result<u32, Errno> {
+    let mut req = [0u8; 10];
+    req[0] = sysabi::CALL_SURFACE; req[1] = sysabi::SURF_RESIZE;
+    req[2..6].copy_from_slice(&id.to_le_bytes());
+    req[6..8].copy_from_slice(&(w.min(u16::MAX as u32) as u16).to_le_bytes());
+    req[8..10].copy_from_slice(&(h.min(u16::MAX as u32) as u16).to_le_bytes());
+    surface_request(&req)
+}
+/// Submits the buffer at `addr` (`stride` bytes a row, XRGB8888) for `generation` of surface `id`, with the
+/// parts that changed (empty: all). Acquire, submit, release: the buffer is the caller's again when this returns.
+/// Returns the submission's sequence number; `Err(Again)` if the surface has another generation now.
+pub fn surface_submit_raw(id: u32, generation: u32, addr: u64, stride: u32, changed: &[(u16, u16, u16, u16)]) -> Result<u32, Errno> {
+    let mut req = [0u8; 24 + 8 * sysabi::SURF_RECTS_MAX];
+    if changed.len() > sysabi::SURF_RECTS_MAX { return Err(Errno::Inval); }
+    req[0] = sysabi::CALL_SURFACE; req[1] = sysabi::SURF_SUBMIT;
+    req[2..6].copy_from_slice(&id.to_le_bytes());
+    req[6..10].copy_from_slice(&generation.to_le_bytes());
+    req[10..18].copy_from_slice(&addr.to_le_bytes());
+    req[18..22].copy_from_slice(&stride.to_le_bytes());
+    req[22] = sysabi::SURF_FMT_XRGB8888;
+    req[23] = changed.len() as u8;
+    for (i, r) in changed.iter().enumerate() {
+        let o = 24 + i * 8;
+        for (j, v) in [r.0, r.1, r.2, r.3].iter().enumerate() { req[o + j * 2..o + j * 2 + 2].copy_from_slice(&v.to_le_bytes()); }
+    }
+    surface_request(&req[..24 + 8 * changed.len()])
+}
+/// [`surface_submit_raw`] for a slice of pixels with `stride` pixels a row.
+pub fn surface_submit(id: u32, generation: u32, pixels: &[u32], stride_px: u32, changed: &[(u16, u16, u16, u16)]) -> Result<u32, Errno> {
+    surface_submit_raw(id, generation, pixels.as_ptr() as u64, stride_px.saturating_mul(4), changed)
 }
 /// A window of `w` x `h` pixels titled `title`; returns its surface id.
 pub fn surface_create(w: u32, h: u32, title: &str) -> Result<u32, Errno> {

@@ -1,0 +1,14 @@
+[package]
+name = "aurora-sdk"
+version = "1.0.0"
+edition = "2021"
+description = "AuroraOS application SDK, system side: the app runner, clipboard, notifications, files (see docs/SDK.md)"
+
+[lib]
+path = "src/lib.rs"
+test = false
+
+[dependencies]
+aurora-userland = { path = ".." }
+appkit = { path = "../../appkit" }
+gfx = { package = "aurora-gfx", path = "../../gfx" }
