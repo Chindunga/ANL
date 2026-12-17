@@ -519,6 +519,9 @@ impl Space {
         let Some(guarded_bytes) = guarded_pages.checked_mul(4096) else { return fail(kind, Errno::Inval) };
         let Some(region_bytes) = pages.checked_mul(4096) else { return fail(kind, Errno::Inval) };
         if pages == 0 || new_mapped > self.map_limit || self.regions() >= sysabi::MMAP_MAX_REGIONS { return fail(kind, Errno::NoMem); }
+        if let Kind::Shm(_) = &kind {
+            if u64::try_from(frames.len()).ok() != Some(pages) { return fail(kind, Errno::Inval); }
+        }
         let start = if at != 0 {
             let Some(lo) = at.checked_sub(4096) else { return fail(kind, Errno::Inval) };
             let Some(hi) = lo.checked_add(guarded_bytes) else { return fail(kind, Errno::Inval) };
@@ -526,7 +529,7 @@ impl Space {
             if self.vmas.iter().any(|v| v.start < hi && v.end() > lo) { return fail(kind, Errno::Exist); }
             lo
         } else {
-            let Some(start) = self.find_gap(pages + 2) else { return fail(kind, Errno::NoMem) };
+            let Some(start) = self.find_gap(guarded_pages) else { return fail(kind, Errno::NoMem) };
             start
         };
         let Some(va) = start.checked_add(4096) else { return fail(kind, Errno::Inval) };
@@ -542,7 +545,8 @@ impl Space {
         self.mapped = new_mapped;
         if let Kind::Shm(_) = kind {
             for (i, f) in frames.iter().enumerate() {
-                *self.leaf_slot(va + i as u64 * 4096, false).ok().flatten().unwrap() = f | P | US | NX() | if write && !cow { RW } else { 0 };
+                let Some(page_va) = u64::try_from(i).ok().and_then(|n| n.checked_mul(4096)).and_then(|o| va.checked_add(o)) else { return Err(Errno::Inval) };
+                *self.leaf_slot(page_va, false).ok().flatten().unwrap() = f | P | US | NX() | if write && !cow { RW } else { 0 };
             }
         } else if populate {
             for i in 0..pages {
