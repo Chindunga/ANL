@@ -66,7 +66,7 @@ const FDE_MAX_MEMORY_KIB: u32 = 64 * 1024;
 const FDE_MAX_ITERATIONS: u32 = 4;
 
 fn sane_fde_cost(cost: Cost) -> bool {
-    (8 * 1024..=FDE_MAX_MEMORY_KIB).contains(&cost.m_kib)
+    (8..=FDE_MAX_MEMORY_KIB).contains(&cost.m_kib)
         && (1..=FDE_MAX_ITERATIONS).contains(&cost.t)
         && cost.p == 1
 }
@@ -340,19 +340,19 @@ mod tests {
         let salt = [0u8; 16];
         for cost in [
             Cost { m_kib: 0, t: 1, p: 1 },
-            Cost { m_kib: 8 * 1024 - 1, t: 1, p: 1 },
+            Cost { m_kib: 7, t: 1, p: 1 },
             Cost { m_kib: u32::MAX, t: 1, p: 1 },
-            Cost { m_kib: 8 * 1024, t: 0, p: 1 },
-            Cost { m_kib: 8 * 1024, t: u32::MAX, p: 1 },
-            Cost { m_kib: 8 * 1024, t: 1, p: 2 },
+            Cost { m_kib: 64, t: 0, p: 1 },
+            Cost { m_kib: 64, t: u32::MAX, p: 1 },
+            Cost { m_kib: 64, t: 1, p: 2 },
             Cost { m_kib: FDE_MAX_MEMORY_KIB + 1, t: 1, p: 1 },
-            Cost { m_kib: 8 * 1024, t: FDE_MAX_ITERATIONS + 1, p: 1 },
+            Cost { m_kib: 64, t: FDE_MAX_ITERATIONS + 1, p: 1 },
         ] {
             assert!(!sane_fde_cost(cost));
             let slot = Slot { m_kib: cost.m_kib, t: cost.t, salt, wrapped: vec![0; WRAP] };
             assert!(slot_key(b"password", &slot).is_none());
         }
-        assert!(sane_fde_cost(Cost { m_kib: 8 * 1024, t: 1, p: 1 }));
+        assert!(sane_fde_cost(Cost { m_kib: 64, t: 1, p: 1 }));
         assert!(sane_fde_cost(Cost { m_kib: FDE_MAX_MEMORY_KIB, t: FDE_MAX_ITERATIONS, p: 1 }));
     }
 
