@@ -498,14 +498,14 @@ impl Space {
     }
     pub fn is_guard(&self, va: u64) -> bool { self.vma_at(va).is_some_and(|v| v.kind == Kind::Guard) }
     fn find_gap(&self, total: u64) -> Option<u64> {
-        let size = total * 4096;
+        let size = total.checked_mul(4096)?;
         let mut cand = self.mmap_base;
         for v in &self.vmas {
             if v.end() <= cand { continue; }
-            if v.start >= cand + size { break; }
+            if v.start >= cand.checked_add(size)? { break; }
             cand = v.end();
         }
-        if cand + size > MMAP_LIMIT { None } else { Some(cand) }
+        if cand.checked_add(size)? > MMAP_LIMIT { None } else { Some(cand) }
     }
     /// Maps a new region of `pages` pages with an unmapped guard page on each side. Anonymous pages are
     /// zero-filled on first touch (or now with `populate`); `frames` are shared-object frames, already
@@ -514,25 +514,32 @@ impl Space {
     /// pages; an occupied range is refused with `Exist`, never replaced.
     pub fn mmap_region(&mut self, pages: u64, write: bool, kind: Kind, cow: bool, populate: bool, frames: Vec<u64>, at: u64) -> Result<u64, Errno> {
         let fail = |k: Kind, e: Errno| { if let Kind::Shm(id) = k { crate::shm::detach(id); } Err(e) };
-        if pages == 0 || self.mapped + pages > self.map_limit || self.regions() >= sysabi::MMAP_MAX_REGIONS { return fail(kind, Errno::NoMem); }
+        let Some(new_mapped) = self.mapped.checked_add(pages) else { return fail(kind, Errno::NoMem) };
+        let Some(guarded_pages) = pages.checked_add(2) else { return fail(kind, Errno::Inval) };
+        let Some(guarded_bytes) = guarded_pages.checked_mul(4096) else { return fail(kind, Errno::Inval) };
+        let Some(region_bytes) = pages.checked_mul(4096) else { return fail(kind, Errno::Inval) };
+        if pages == 0 || new_mapped > self.map_limit || self.regions() >= sysabi::MMAP_MAX_REGIONS { return fail(kind, Errno::NoMem); }
         let start = if at != 0 {
-            if at & 0xFFF != 0 || at < MMAP_START + 4096 || at + (pages + 1) * 4096 > MMAP_LIMIT { return fail(kind, Errno::Inval); }
-            let (lo, hi) = (at - 4096, at + (pages + 1) * 4096);
+            let Some(lo) = at.checked_sub(4096) else { return fail(kind, Errno::Inval) };
+            let Some(hi) = lo.checked_add(guarded_bytes) else { return fail(kind, Errno::Inval) };
+            if at & 0xFFF != 0 || at < MMAP_START + 4096 || hi > MMAP_LIMIT { return fail(kind, Errno::Inval); }
             if self.vmas.iter().any(|v| v.start < hi && v.end() > lo) { return fail(kind, Errno::Exist); }
             lo
         } else {
             let Some(start) = self.find_gap(pages + 2) else { return fail(kind, Errno::NoMem) };
             start
         };
-        let va = start + 4096;
-        if self.vmas.try_reserve(3).is_err() || self.pages.try_reserve((self.mapped + pages) as usize + 1).is_err() { return fail(kind, Errno::NoMem); }
-        for i in 0..pages { if let Err(e) = self.leaf_slot(va + i * 4096, true) { return fail(kind, e); } }
+        let Some(va) = start.checked_add(4096) else { return fail(kind, Errno::Inval) };
+        let Some(region_end) = va.checked_add(region_bytes) else { return fail(kind, Errno::Inval) };
+        let Some(reserve_pages) = usize::try_from(new_mapped).ok().and_then(|n| n.checked_add(1)) else { return fail(kind, Errno::NoMem) };
+        if self.vmas.try_reserve(3).is_err() || self.pages.try_reserve(reserve_pages).is_err() { return fail(kind, Errno::NoMem); }
+        for i in 0..pages { if let Err(e) = self.leaf_slot(va.checked_add(i.checked_mul(4096).ok_or(Errno::Inval)?).ok_or(Errno::Inval)?, true) { return fail(kind, e); } }
         let mk = |start, pages, kind, write, cow| Vma { start, pages, write, kind, cow, exec: false };
         self.vmas.push(mk(start, 1, Kind::Guard, false, false));
         self.vmas.push(mk(va, pages, kind, write, cow));
-        self.vmas.push(mk(va + pages * 4096, 1, Kind::Guard, false, false));
+        self.vmas.push(mk(region_end, 1, Kind::Guard, false, false));
         self.vmas.sort_unstable_by_key(|v| v.start);
-        self.mapped += pages;
+        self.mapped = new_mapped;
         if let Kind::Shm(_) = kind {
             for (i, f) in frames.iter().enumerate() {
                 *self.leaf_slot(va + i as u64 * 4096, false).ok().flatten().unwrap() = f | P | US | NX() | if write && !cow { RW } else { 0 };

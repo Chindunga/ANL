@@ -61,15 +61,27 @@ pub struct Fde<D: BlockDevice> {
     inner: u64,
 }
 
+/// Tight bounds for values loaded from an encrypted-volume header.
+const FDE_MAX_MEMORY_KIB: u32 = 64 * 1024;
+const FDE_MAX_ITERATIONS: u32 = 4;
+
+fn sane_fde_cost(cost: Cost) -> bool {
+    (8 * 1024..=FDE_MAX_MEMORY_KIB).contains(&cost.m_kib)
+        && (1..=FDE_MAX_ITERATIONS).contains(&cost.t)
+        && cost.p == 1
+}
+
 fn slot_key(pass: &[u8], s: &Slot) -> Option<[u8; 32]> {
-    kdf::argon2id(pass, &s.salt, Cost { m_kib: s.m_kib, t: s.t, p: 1 })
+    let cost = Cost { m_kib: s.m_kib, t: s.t, p: 1 };
+    if !sane_fde_cost(cost) { return None; }
+    kdf::argon2id(pass, &s.salt, cost)
 }
 
 impl<D: BlockDevice> Fde<D> {
     /// Makes `dev` an encrypted volume with one passphrase. Everything on it is lost.
     pub fn format(dev: D, pass: &[u8], cost: Cost, serial: u64) -> Result<Self> {
         if dev.block_count() < 8 { return Err(FsError::NoSpace); }
-        if pass.is_empty() || !kdf::sane(cost) { return Err(FsError::InvalidName); }
+        if pass.is_empty() || !sane_fde_cost(cost) { return Err(FsError::InvalidName); }
         let master = aurora_crypto::rng::bytes::<32>();
         let data = aurora_crypto::rng::bytes::<32>();
         let inner = dev.block_count() - 2;
@@ -122,7 +134,7 @@ impl<D: BlockDevice> Fde<D> {
 
     /// Adds a passphrase; returns its slot. `TooLarge` when all eight are used.
     pub fn add_passphrase(&mut self, pass: &[u8], cost: Cost) -> Result<usize> {
-        if pass.is_empty() || !kdf::sane(cost) { return Err(FsError::InvalidName); }
+        if pass.is_empty() || !sane_fde_cost(cost) { return Err(FsError::InvalidName); }
         let i = self.slots.iter().position(Option::is_none).ok_or(FsError::TooLarge)?;
         self.slots[i] = Some(self.make_slot(pass, cost)?);
         self.store_header()?;
@@ -321,6 +333,27 @@ mod tests {
         fs.write_file(&Cred::KERNEL, "/plans.txt", &body, false).unwrap();
         fs.make_dir(&Cred::KERNEL, "/folder").unwrap();
         (fs.into_device(), body)
+    }
+
+    #[test]
+    fn encrypted_volume_kdf_costs_are_bounded_before_argon2() {
+        let salt = [0u8; 16];
+        for cost in [
+            Cost { m_kib: 0, t: 1, p: 1 },
+            Cost { m_kib: 8 * 1024 - 1, t: 1, p: 1 },
+            Cost { m_kib: u32::MAX, t: 1, p: 1 },
+            Cost { m_kib: 8 * 1024, t: 0, p: 1 },
+            Cost { m_kib: 8 * 1024, t: u32::MAX, p: 1 },
+            Cost { m_kib: 8 * 1024, t: 1, p: 2 },
+            Cost { m_kib: FDE_MAX_MEMORY_KIB + 1, t: 1, p: 1 },
+            Cost { m_kib: 8 * 1024, t: FDE_MAX_ITERATIONS + 1, p: 1 },
+        ] {
+            assert!(!sane_fde_cost(cost));
+            let slot = Slot { m_kib: cost.m_kib, t: cost.t, salt, wrapped: vec![0; WRAP] };
+            assert!(slot_key(b"password", &slot).is_none());
+        }
+        assert!(sane_fde_cost(Cost { m_kib: 8 * 1024, t: 1, p: 1 }));
+        assert!(sane_fde_cost(Cost { m_kib: FDE_MAX_MEMORY_KIB, t: FDE_MAX_ITERATIONS, p: 1 }));
     }
 
     #[test]
