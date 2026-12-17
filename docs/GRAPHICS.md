@@ -1,0 +1,219 @@
+# Graphics pipeline
+
+How a change on the desktop reaches the screen, and the plan for the graphics stack.
+
+## Today
+
+1. `desktopd` (ring 3) owns the desktop. Inside it, two parts:
+   - The **window manager and apps** (`gfx/src/desktop.rs`) handle focus, placement, stacking, decorations and
+     the built-in apps. Each window draws its body into its own canvas.
+   - The **compositor** (`gfx/src/compositor.rs`) holds the surfaces (`under`: wallpaper, windows in
+     stacking order, shelf and bar; `back`: `under` plus the Find panel, prompts, toasts and the pointer),
+     the damage, and composition. The window manager hands it a scene for each composition: the wallpaper,
+     then each window's body, mask and shadow, bottom to top, then a closure that draws the chrome on top.
+2. The kernel sends input and timer steps as commands (`gfx/src/remote.rs`, `abi/deskipc.rs`) and asks for a
+   frame (`Render`) when one reports a redraw.
+3. The kernel copies the changed parts of `back` from `desktopd`'s memory into its own copy and presents them
+   to the framebuffer (`kernel/src/udesk.rs`, `kernel/src/video.rs`).
+4. With a RAM screen (virtio-gpu, the RV100 driver) a ring-3 display driver asks the kernel what changed and
+   sends that to the device (`screen` call, `userland/src/bin/virtio-gpu.rs`).
+
+Pointer moves and Player pictures already took a short path: the desktop redraws only the pixels involved and
+reports one rectangle, which the kernel presents.
+
+## Damage (stage 1)
+
+`gfx/src/damage.rs` keeps what changed as at most 16 rectangles, clipped to the screen, or the whole screen.
+It never reports less than was added. A rectangle that does not fit merges the pair whose union adds the
+least area. Once the rectangles cover 70% of the screen, the whole screen is presented, since one copy is
+cheaper than many.
+
+Rules in the desktop:
+
+- **The default is the whole screen.** Every change that marks the desktop for recomposition without
+  saying where (`dirty_all`) damages the whole screen. A full redraw from an entry point (`handle`, `tick`)
+  that recorded no damage of its own also damages the whole screen (`settle`). So does a render with nothing
+  recorded. A change that forgets to record its damage is still drawn in full, never lost.
+- **Confined changes say where.** The clock damages only the bar. Process output and a new prompt damage only
+  Terminal's window. Typing and editing in Terminal, moving the selection in Files and scrolling Notes damage
+  only that window (`mark_content`). The pointer's old and new spots join any partial damage.
+- **Some states are always drawn whole:** the sign-in screen, the magnifier and a theme change.
+
+The render outcome carries the rectangles to the kernel (deskipc version 2). The kernel copies only those
+rows from `desktopd` and presents only them (`Framebuffer::present_rects`). It copies the whole picture when
+its copy is new: the first frame, a new size, or a `desktopd` started after a failure. It also copies the
+whole picture when the outcome holds no rectangles or more than 16.
+
+For display drivers, the kernel keeps both interfaces:
+
+- `screen` op 1 (the first interface): one rectangle around everything that changed. The RV100 driver
+  still uses it.
+- `screen` op 3: the same areas as separate rectangles, one per call, 0 when none are left. virtio-gpu uses
+  it, so a frame that changed a corner and the clock sends two small updates instead of one large one.
+
+Reset semantics are unchanged: after a wake from sleep, either op first reports a reset, and the driver sets
+up the device and redraws everything.
+
+**How damage is checked:**
+
+- Test images turn on the compositor's checks (`Desktop::set_verify`) in `desktopd`. Before each render with partial damage, the desktop keeps
+  the previous picture. Afterwards it counts pixels that changed outside the reported rectangles. Any such
+  pixel is logged (`damage: N pixels changed outside ...`) and the frame falls back to the whole screen.
+  The QEMU main test fails on that line. It also fails if no frame presented less than the whole screen.
+- `cargo run -p aurora-preview -- damage` drives the real desktop on the host: process output, the clock,
+  pointer moves, typing, the Find panel, a window drag, a theme change and the lock screen. After each step
+  it presents only the reported damage into a simulated screen and compares it with the desktop's picture,
+  failing on any difference.
+
+## The surface contract (roadmap 11.1, ABI 1.21)
+
+The rules are in one pure module, `gfx/src/surfspec.rs`, which the kernel uses and the host tests check.
+- **Identity.** A surface id, unique while the surface lives, and a *generation*. The generation starts at 1
+  and goes up on every resize (`SURF_RESIZE`). A submission names its generation, and one for another
+  generation is refused with `Again`, so a picture drawn at the old size never lands in the new buffer.
+- **Dimensions, stride and format.**
+  - Size: 1 to 1024 pixels a side. Format: `SURF_FMT_XRGB8888`, the only one so far.
+  - The desktop's copy is packed, `w * 4` bytes a row.
+  - The program's buffer has its own stride: at least `w * 4`, a multiple of 4, at most 16384.
+  - `SURF_DESCRIBE` reports all of these, plus the latest submitted and the latest presented sequence
+    numbers.
+- **Buffer ownership.** Acquire, submit, release:
+  - The program owns its buffer, except during `SURF_SUBMIT`.
+  - During the call the kernel copies the rows of the changed rectangles from that buffer into the desktop's
+    copy, process to process. The program is blocked meanwhile, so it cannot tear the picture.
+  - When the call returns the buffer is released, and the program may draw again.
+  - The desktop owns its copy. Nothing is mapped into both, so the lifetime of every byte is plain.
+- **Damage.** At most 16 rectangles, clipped to the surface; none means all of it. The copy, the window's
+  redraw and the screen damage are exactly these rectangles. Damage is bounded everywhere: 16 rectangles per
+  submission, and 16 per frame in the compositor (`damage.rs`).
+- **Sequence and presentation timing.** Each accepted submission gets the next number, returned by the
+  call. After each frame is presented, every program whose submissions are now on the screen gets
+  `SURF_EV_PRESENTED`, with the latest number and the time. A program can pace itself to the display (frame
+  pacing is 60 Hz, see stage 6) instead of drawing frames nobody sees. A full mailbox loses only a notice: the
+  next frame reports the latest number again.
+- **Resize.** The desktop gives the surface a new, cleared buffer and the window keeps its place at the new
+  size. The old and new extents are damaged; nothing else is.
+
+`SURF_COMMIT` (ABI 1.15) is the special case: current generation, packed stride. Tests:
+- host: `surfspec` (sizes, generations, stride and format refusals, clipping, row spans inside both buffers);
+- preview: `aurora-preview damage` resizes a surface with the damage check on;
+- QEMU: `display` runs `surfdemo`'s 13 contract checks. These cover description, stale generation, bad
+  strides, a padded buffer, waiting for its presented notice, and resize and back, which are then seen in
+  the window manager's trace.
+
+## Plan
+
+1. **Damage tracking**: done as described above. Precise damage also comes from window moves (old plus
+   new rectangle), toasts (their area when they appear or go, and again when a change under their glass
+   touches them) and typing in the Find panel (the panel's area). Opening and closing Find still damage the
+   whole screen, because the bar changes as well.
+2. **Explicit surfaces**: window bodies become retained surfaces with their own damage. The software
+   renderer stays the reference. *Started 2026-12-16:* window bodies were already retained canvases redrawn
+   only when marked. Composition of the desktop layer (`compose_under`) is now limited to the bounds of
+   the damage: `Canvas::set_clip` bounds every drawing operation, and a clipped operation gives the same
+   pixels inside the clip as an unclipped one (host test in `canvas.rs`). The shelf blurs what lies under
+   it, so a clip that touches it grows to cover it. The clip is skipped when it would cover 3/4 of the
+   screen or more. Test images compare every 4th clipped composition with a full one and log any
+   difference; the main QEMU run fails on one. Per-window damage inside a body: a content-only change
+   (`mark_content`: Terminal output and prompt, Task Manager samples and previews, Files selection, Settings
+   and Software navigation) no longer damages the whole window. Before the frame, the body is drawn again
+   and compared row by row with its previous pixels, and only the bounds of what differs are damaged. A
+   redraw that changes nothing composes and presents nothing. The test images' damage check (every changed
+   pixel must lie in a reported region) covers it, and the main QEMU run requires one such change.
+3. **Compositor and window manager split inside `desktopd`**: done 2026-12-16. The compositor
+   (`compositor.rs`) owns composition, clipping, damage and layer order. Its damage API says what a change
+   needs:
+   - `recompose(r)` / `recompose_all()`: the desktop layer changed there, or everywhere.
+   - `recompose_later()`: a window body changed. Where is found by comparing the body's pixels before the frame.
+   - `present(r)`: only an overlay changed there.
+   - `also(r)`: extra area for the same frame, such as the pointer.
+
+   The window manager (`desktop.rs`) keeps focus, placement, stacking policy, decorations and the apps. It no
+   longer touches the surfaces' pixels, except in the Player fast path, which copies a picture into them.
+   Composition now redraws each damaged rectangle separately instead of their bounding box. Overlapping
+   rectangles merge, and one that reaches the shelf's glass grows to the whole band. A frame with the clock
+   and a change in Terminal composes two small areas, not most of the screen (preview: 2 rectangles, 4% of
+   the screen). Host tests: separate clips give the same pixels as a full pass, and the clip rules hold.
+   Test images still compare every 4th clipped composition with a full one. `aurora-preview damage`
+   (part of `scripts/release-gate.sh`) fails on a damage miss, a composition difference or a bad frame. It
+   found the Find panel's typing damage 12 px short of its shadow (blur 40 reaches 60 px), now fixed.
+4. **Presentation boundary**: done 2026-12-16. Each step copies only what changed. Each step is counted,
+   and `display` shows the counts:
+   ```
+   presentation: N frame(s), M of them the whole screen (F as the kernel's copy was new, Z magnified)
+   copied: A KiB from desktopd, B KiB to the screen, C KiB to the device (the whole screen every frame: W KiB)
+   pictures: P KiB copied once, from the decoder straight to desktopd
+   ```
+   - **desktopd → kernel**: only the reported rectangles (whole screen only for a new copy: first frame,
+     new size, or a restarted `desktopd`).
+   - **kernel → screen**: the same rectangles (whole screen while the magnifier is on).
+   - **screen → device**: a RAM screen's driver is told the same rectangles (`screen` op 3).
+   - **Player pictures**: they used to go from `mediad`'s slot into a kernel buffer and then into
+     `desktopd`, two full copies through ring 0 per picture. Now `proc::transfer` copies them once,
+     page by page, from one process's memory straight into the other's, with no kernel buffer. `mediad`
+     gets the slot back (`frame_taken`) only after that copy.
+   - `peek`, `poke` and `transfer` copy at most 64 KiB per hold of the scheduler lock. A whole-screen copy
+     (4 MB at 1280x800) used to hold it, with interrupts off, from start to end.
+
+   QEMU checks: after the Player clips (boot 9), pictures were copied straight to desktopd and less than the
+   whole screen was copied every frame. With virtio-gpu (boot 10), the device was sent something, but less
+   than the whole screen every frame.
+5. **Application surfaces**: done 2026-12-16 (ABI 1.15, `CALL_SURFACE`). Ordinary programs can open windows.
+   - **Create**: a program asks for a surface of `w` x `h` pixels (at most 1024 a side; 4 per program, 16 in
+     all). `desktopd` opens a window and keeps a pixel buffer of that size, at a fixed address.
+   - **Commit**: the program draws into its own buffer and commits it with the rectangles that changed (at
+     most 16, clipped to the surface; none means all). The kernel copies just those rows straight from the
+     program's memory into `desktopd`'s buffer (`proc::transfer`), then tells `desktopd`. The window is drawn
+     again and only what changed is damaged.
+   - **Release**: when the call returns, the desktop has the pixels and the buffer is released; the program
+     may draw again. The program is blocked in the call while its buffer is read, so a commit never shows a
+     half-drawn picture.
+   - **Validation**: the kernel checks the size, title, counts, rectangles, that the buffer is readable
+     (`Fault`), that the surface belongs to the caller (`NoEnt`), and that the caller is the person at the
+     screen (`Perm`). The desktop running in the kernel takes no program windows (`NoSys`).
+   - **Input**: keys and clicks in the focused window, and the person closing it, arrive as `SURF_MSG`
+     messages from pid 0. A surface goes when it is destroyed, when its window is closed, when its program
+     ends, and when `desktopd` is replaced (also on a switch to another person's session).
+   - **Tests**: QEMU `display` (`app_surfaces`). `surfdemo` checks the refusals, then: its pixels are shown;
+     a key reaches it and its 32x32 commit changes only that square on the screen; a click arrives in window
+     coordinates; the window goes when closed by the person, destroyed by the program, or when the program is
+     ended. `aurora-preview damage` opens, commits, types into and closes a surface with the damage check on.
+
+   Not yet: shared buffers (the commit is one copy, as with a Wayland SHM buffer); windows surviving a session
+   switch; text input methods. Resizing came with the surface contract (below).
+
+   Also found in this stage: the test image built the SSE `desktopd` without the `test-units` feature, so
+   its damage and composition checks never ran in QEMU. Only the host preview tested them. `build-media.sh`
+   now passes the same features to that build. Test images also name where each whole-screen frame came from
+   (`damage: whole screen from desktop.rs:N`, by `#[track_caller]`). That trace led to precise damage for
+   focus changes, opening and closing Find, closing windows and app state changes (`mark`). In boot 9,
+   whole-screen frames fell from 60 of 161 to 40 of 152.
+6. **Advanced output**: extended displays, frame pacing, animation scheduling, optional GPU
+   acceleration, and effects that can each be turned off. Done in part:
+   - **Effects that can each be turned off**: `theme effects shadows|blur|animations|all on|off` in the
+     shell. Off, an effect costs nothing: no window shadow maps or soft shadows (`Canvas::no_shadows`), glass
+     drawn as a plain tint with no blur passes (`Canvas::flat`: the shelf, the Find panel, toasts, the
+     sign-in backdrop), no animation frames. The desktop's status line shows effects that are off
+     (`fx=shadows:off,...`); a change redraws everything once.
+   - **Animation scheduling**: every outcome tells the kernel when the desktop next needs a `Tick`
+     (`Outcome::wake`, deskipc 4; `Desktop::next_wake`): the next frame of an animation, a toast going, the idle
+     lock, a Task Manager sample, a sign-in to run. The kernel used to tick `desktopd` every 20 ms; it now
+     ticks it only when that time comes, when the session's pending prompts change (`Console::ui_ask`), or
+     once a second as a safety net. The first animation is the toast: it slides in over 200 ms and out before
+     it goes, a frame every 16 ms, damaging only its own area. Its clock starts at the tick after it was
+     shown, so a desktop that slept for seconds does not skip the slide.
+   - **Frame pacing** (`video::pace`): the desktop's frames are presented at most once per refresh (60 Hz).
+     A frame asked for sooner waits for the next one, and the changes made meanwhile go out with it (the
+     compositor keeps adding to the damage until it renders). The pointer and video pictures are not held
+     back. `display` reports frames, requests that waited, frames that waited longer than two refreshes, and
+     the slowest frame, plus how many ticks `desktopd` got and how many were not needed.
+   - **Tests**: `aurora-preview damage` slides a toast in and out (13 and 14 frames, each checked against a
+     full composition), checks the wake times, and turns each effect off and on again. QEMU `display`
+     (`advanced_output`) turns effects off and on from Terminal, checks the status line, the pacing period,
+     and that most 20 ms slots needed no tick.
+
+   Not yet: **extended displays**. The virtio-gpu driver shows the desktop on every scanout the host offers,
+   mirrored (`userland/src/bin/virtio-gpu.rs`). Extending it would need a desktop larger than the
+   firmware's screen, with per-output placement. **GPU acceleration**: composition stays on the CPU. Only
+   the pointer uses a hardware plane (the virtio-gpu cursor). The refresh rate is fixed at 60 Hz and is not
+   read from EDID.

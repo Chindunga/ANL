@@ -1,0 +1,3 @@
+shot swap-and-huge-pages
+shot reclaim-and-disk-swap
+MEMORY MODEL SMOKE PASSED

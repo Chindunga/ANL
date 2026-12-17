@@ -15,6 +15,7 @@
 //!   (decmpfs). Writing is not supported.
 use crate::util::{le16, le32, le64, parts, read_at, same_name};
 use crate::{Entry, FsError, Result, Sectors, Volume};
+use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -194,6 +195,58 @@ impl<S: Sectors> Apfs<S> {
         Ok(())
     }
 
+    /// Read-only consistency check: every node of the file-system tree has a valid checksum and resolves
+    /// through the object map; every folder entry names an inode; every inode but the root has a folder entry;
+    /// every extent lies inside the container.
+    pub fn verify(&mut self) -> Result<Vec<String>> {
+        let mut p: Vec<String> = Vec::new();
+        let mut recs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let root = self.root;
+        self.collect(root, 0, &mut recs, &mut p);
+        let blocks = self.total / self.bs;
+        let mut inodes = alloc::collections::BTreeSet::new();
+        let mut named = alloc::collections::BTreeSet::new();
+        for (k, v) in &recs {
+            let (id, ty) = key_id(k);
+            match ty {
+                T_INODE => { inodes.insert(id); }
+                T_DREC if v.len() >= 8 => { named.insert(le64(v, 0)); }
+                T_EXTENT if v.len() >= 16 && k.len() >= 16 => {
+                    let (len, phys) = (le64(v, 0) & 0x00FF_FFFF_FFFF_FFFF, le64(v, 8));
+                    if phys != 0 && phys + len.div_ceil(self.bs) > blocks {
+                        p.push(format!("extent of object {} at block {} runs past the container", id, phys));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (k, v) in &recs {
+            if key_id(k).1 == T_DREC && v.len() >= 8 && !inodes.contains(&le64(v, 0)) {
+                p.push(format!("folder {} names inode {}, which does not exist", key_id(k).0, le64(v, 0)));
+            }
+        }
+        for id in &inodes {
+            if *id > ROOT_DIR && !named.contains(id) { p.push(format!("inode {} is in no folder", id)); }
+        }
+        p.truncate(50);
+        Ok(p)
+    }
+
+    /// Every record of the tree under `paddr`; damaged nodes go into `p`.
+    fn collect(&mut self, paddr: u64, depth: u32, out: &mut Vec<(Vec<u8>, Vec<u8>)>, p: &mut Vec<String>) {
+        if depth > 16 { p.push(String::from("file-system tree deeper than 16 levels")); return; }
+        let n = match self.node(paddr) { Ok(n) => n, Err(_) => { p.push(format!("tree node at block {} has a bad checksum or layout", paddr)); return; } };
+        for i in 0..n.n {
+            let Some((k, v)) = n.kv(i) else { p.push(format!("tree node at block {}: entry {} damaged", paddr, i)); continue };
+            if n.leaf { out.push((k.to_vec(), v.to_vec())); continue; }
+            let omap = self.omap;
+            match self.omap_lookup(omap, le64(v, 0)) {
+                Ok(c) => self.collect(c, depth + 1, out, p),
+                Err(_) => p.push(format!("object {} is missing from the object map", le64(v, 0))),
+            }
+        }
+    }
+
     fn inode(&mut self, id: u64) -> Result<Vec<u8>> {
         self.records(id, T_INODE)?.into_iter().next().map(|r| r.1).ok_or(FsError::NotFound)
     }
@@ -311,4 +364,5 @@ impl<S: Sectors> Volume for Apfs<S> {
     fn rename(&mut self, _: &str, _: &str) -> Result<()> { Err(FsError::ReadOnly) }
     fn sync(&mut self) -> Result<()> { Ok(()) }
     fn restart(&mut self) -> bool { self.dev.restart() }
+    fn check(&mut self) -> Result<Vec<String>> { self.verify() }
 }

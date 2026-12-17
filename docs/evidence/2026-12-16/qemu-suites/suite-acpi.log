@@ -1,0 +1,10 @@
+TIMEOUT waiting for \[ ok \] pm: (\S+) \(class 0200\) has no driver: put in D3hot
+Traceback (most recent call last):
+  File "/home/user/auroraos/scripts/qemu-test.py", line 3333, in <module>
+    acpi_events_smoke()
+    ~~~~~~~~~~~~~~~~~^^
+  File "/home/user/auroraos/scripts/qemu-test.py", line 2850, in acpi_events_smoke
+    m = require(r"\[ ok \] pm: (\S+) \(class 0200\) has no driver: put in D3hot", 0, 10)
+  File "/home/user/auroraos/scripts/qemu-test.py", line 2834, in require
+    raise RuntimeError(f"acpi workflow did not reach {pat!r}")
+RuntimeError: acpi workflow did not reach '\\[ ok \\] pm: (\\S+) \\(class 0200\\) has no driver: put in D3hot'

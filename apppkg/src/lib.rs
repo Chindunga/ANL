@@ -15,6 +15,9 @@ extern crate alloc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+pub mod delta;
+pub mod developer;
+
 pub const MAGIC: &[u8; 4] = b"AAP1";
 pub const MAX_MANIFEST: usize = 1024;
 pub const MAX_NAME: usize = 15;
@@ -87,7 +90,7 @@ impl Perms {
         let v: Vec<&str> = Self::NAMES.iter().filter(|n| self.contains(n.1)).map(|n| n.0).collect();
         if v.is_empty() { String::from("none") } else { v.join(",") }
     }
-    fn parse_list(s: &str) -> Option<Perms> {
+    pub fn parse_list(s: &str) -> Option<Perms> {
         let mut p = Perms::NONE;
         for w in s.split(',').map(str::trim).filter(|w| !w.is_empty() && *w != "none") {
             p = p.or(Perms::NAMES.iter().find(|n| n.0 == w).map(|n| n.1)?);
@@ -118,7 +121,10 @@ pub fn need(id: u8) -> Need {
         0x40 | 0x41 | 0x45 | 0x75 | 0x70 | 0x71 | 0x72 | 0x79 | 0x64 | 0x63 => Perm(Perms::SYSTEM_INFO),
         // run, tasks, end
         0x60 | 0x61 | 0x62 => Perm(Perms::PROCESSES),
-        0x73 => Perm(Perms::NETWORK),
+        // net, and opening a network connection (CALL_NET_OPEN)
+        0x73 | 0xFB => Perm(Perms::NETWORK),
+        // sending, receiving and closing on a connection the process opened (the kernel checks the owner)
+        0xFC | 0xFD | 0xFE => Free,
         // open, shut, wins, theme
         0x50 | 0x51 | 0x52 | 0x53 => Perm(Perms::DESKTOP),
         _ => Never,
@@ -137,6 +143,168 @@ pub enum Kind { App, Tool }
 pub struct Manifest {
     pub name: String, pub version: (u16, u16, u16), pub abi: u8, pub perms: Perms,
     pub kind: Kind, pub title: String, pub summary: String, pub requires: Vec<String>,
+    /// `sandbox = ...`: limits the kernel puts on the program before its first instruction.
+    pub sandbox: Sandbox,
+}
+
+/// A manifest's sandbox. `None` keeps the permission checks alone. `App` keeps every call group a desktop app
+/// uses (no drivers, service reports or signals to other processes) and limits file paths to the app's own
+/// data folders, plus the home folder and `/public` as its declared file permissions say. The others are the
+/// kernel's `restrict` profiles and reach no files at all.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Sandbox { #[default] None, App, Compute, Filter, Server }
+
+impl Sandbox {
+    pub fn parse(v: &str) -> Option<Sandbox> {
+        Some(match v { "none" => Sandbox::None, "app" => Sandbox::App, "compute" => Sandbox::Compute, "filter" => Sandbox::Filter, "server" => Sandbox::Server, _ => return None })
+    }
+    pub fn name(self) -> &'static str {
+        match self { Sandbox::None => "none", Sandbox::App => "app", Sandbox::Compute => "compute", Sandbox::Filter => "filter", Sandbox::Server => "server" }
+    }
+    /// The paths an `App` sandbox opens for a user's app, locked; None for the other kinds.
+    pub fn veil(self, home: &str, app: &str, declared: Perms) -> Option<Veil> {
+        let mut v = Veil::default();
+        if self != Sandbox::App { return if self == Sandbox::None { None } else { v.locked = true; Some(v) }; }
+        let files = if declared.contains(Perms::FILES_WRITE) || declared.contains(Perms::FILES_SHARE) { VEIL_READ | VEIL_WRITE }
+            else if declared.contains(Perms::FILES_READ) { VEIL_READ } else { 0 };
+        if files != 0 {
+            let _ = v.add(home, files);
+            let _ = v.add("/public", files);
+            // The rest of the Library stays closed, as the permission checks already have it.
+            let _ = v.add(&alloc::format!("{}/Library", home), 0);
+        }
+        let _ = v.add(&support_dir(home, app), VEIL_READ | VEIL_WRITE);
+        let _ = v.add(&prefs_dir(home, app), VEIL_READ | VEIL_WRITE);
+        v.locked = true;
+        Some(v)
+    }
+}
+
+// ------------------------------------------------------------------ revocation
+
+/// The name revocation lists are signed under (with the build key, like a program).
+pub const REVOCATION_NAME: &str = "aurora-revocation";
+pub const REVOCATION_MAX: usize = 64 * 1024;
+
+/// A signed list of what may no longer run: exact signed images (by the SHA-256 of the whole signed file)
+/// and app packages up to a version. `generation` only goes up; an older list is refused.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Revocation {
+    pub generation: u64,
+    pub images: Vec<([u8; 32], String)>,
+    pub packages: Vec<(String, (u16, u16, u16))>,
+    /// Developer ids whose certificates no longer count.
+    pub developers: Vec<String>,
+}
+
+impl Revocation {
+    /// Parses the body (after the signature has been checked).
+    pub fn parse(body: &[u8]) -> Result<Revocation, &'static str> {
+        if body.len() > REVOCATION_MAX { return Err("revocation list too large"); }
+        let text = core::str::from_utf8(body).map_err(|_| "revocation list is not UTF-8")?;
+        let mut lines = text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#'));
+        if lines.next() != Some("aurora-revocation 1") { return Err("not an AuroraOS revocation list"); }
+        let mut r = Revocation::default();
+        let mut gen = None;
+        for l in lines {
+            let f: Vec<&str> = l.splitn(3, ' ').collect();
+            match f.as_slice() {
+                ["generation", g] => { if gen.replace(g.parse::<u64>().map_err(|_| "bad generation")?).is_some() { return Err("two generations"); } }
+                ["image", h] | ["image", h, _] => {
+                    let d: [u8; 32] = unhex32(h).ok_or("an image entry needs a SHA-256 in hex")?;
+                    r.images.push((d, f.get(2).map(|s| s.to_string()).unwrap_or_default()));
+                }
+                ["package", n, v] => {
+                    if !valid_name(n) { return Err("bad package name"); }
+                    r.packages.push((n.to_string(), parse_version(v).ok_or("bad package version")?));
+                }
+                ["developer", d] => {
+                    if !developer::valid_id(d) { return Err("bad developer id"); }
+                    r.developers.push(d.to_string());
+                }
+                _ => return Err("unknown revocation entry"),
+            }
+        }
+        r.generation = gen.ok_or("revocation list has no generation")?;
+        if r.generation == 0 { return Err("generation starts at 1"); }
+        Ok(r)
+    }
+    /// Why the signed image with this SHA-256 may not run, if it may not.
+    pub fn image(&self, digest: &[u8; 32]) -> Option<&str> { self.images.iter().find(|(d, _)| d == digest).map(|(_, n)| n.as_str()) }
+    /// Whether this package version is revoked (every version up to and including a listed one).
+    pub fn package(&self, name: &str, version: (u16, u16, u16)) -> bool { self.packages.iter().any(|(n, v)| n == name && version <= *v) }
+    /// Whether this developer's certificate is revoked.
+    pub fn developer(&self, id: &str) -> bool { self.developers.iter().any(|d| d == id) }
+    /// Why `pkg` may not be installed or run, if it may not: the version is listed or its developer is.
+    pub fn refuses(&self, pkg: &Package) -> Option<String> {
+        if let Some(c) = &pkg.developer { if self.developer(&c.id) { return Some(alloc::format!("developer {} is revoked", c.id)); } }
+        let (m, v) = (&pkg.manifest, pkg.manifest.version);
+        if self.package(&m.name, v) { return Some(alloc::format!("{} {}.{}.{} is revoked; a later version is needed", m.name, v.0, v.1, v.2)); }
+        None
+    }
+}
+
+pub(crate) fn unhex32(h: &str) -> Option<[u8; 32]> {
+    if h.len() != 64 { return None; }
+    let mut out = [0u8; 32];
+    for i in 0..32 { out[i] = u8::from_str_radix(h.get(i * 2..i * 2 + 2)?, 16).ok()?; }
+    Some(out)
+}
+
+// ------------------------------------------------------------------ path limits (unveil)
+
+pub const VEIL_READ: u8 = 1;
+pub const VEIL_WRITE: u8 = 2;
+/// Most paths one process may name.
+pub const VEIL_MAX: usize = 16;
+pub const VEIL_PATH_MAX: usize = 255;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VeilError { Locked, BadPath, BadMode, Full }
+
+/// A process's path limits, in the manner of OpenBSD's `unveil`. Once a process names its first path, the file
+/// system shrinks to the paths it named. A path covers everything below it, and the longest path that covers a
+/// file decides; mode 0 hides a part of a folder that was opened. Once locked, nothing can be added or changed.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct Veil { pub entries: Vec<(String, u8)>, pub locked: bool }
+
+impl Veil {
+    pub fn add(&mut self, path: &str, mode: u8) -> Result<(), VeilError> {
+        if self.locked { return Err(VeilError::Locked); }
+        if mode & !(VEIL_READ | VEIL_WRITE) != 0 { return Err(VeilError::BadMode); }
+        let p = if path.len() > 1 { path.trim_end_matches('/') } else { path };
+        let plain = p.starts_with('/') && p.len() <= VEIL_PATH_MAX && !p.contains("//") && !p.split('/').any(|c| c == "." || c == "..") && !p.chars().any(|c| c.is_control());
+        if !plain { return Err(VeilError::BadPath); }
+        if let Some(e) = self.entries.iter_mut().find(|e| e.0 == p) { e.1 = mode; return Ok(()); }
+        if self.entries.len() >= VEIL_MAX { return Err(VeilError::Full); }
+        self.entries.push((p.to_string(), mode));
+        Ok(())
+    }
+    /// Whether `path` (absolute and normalised) may be used with every bit of `mode`.
+    pub fn allows(&self, path: &str, mode: u8) -> bool {
+        let best = self.entries.iter().filter(|e| e.0 == "/" || within(path, &e.0)).max_by_key(|e| e.0.len());
+        best.is_some_and(|e| e.1 & mode == mode)
+    }
+    /// Whether shell call `id` with `args` stays inside the limits. `resolve` makes a path absolute; a path
+    /// argument left out stands for the current folder. Calls that reach no file are not affected; calls that
+    /// reach the whole file system (search, the list of volumes, sync) need the root.
+    pub fn allows_call(&self, id: u8, args: &[&str], resolve: &dyn Fn(&str) -> String) -> bool {
+        // `run` and `open` start programs that would not carry these limits: they need the whole file system.
+        if id == 0x60 || id == 0x50 { return self.allows("/", VEIL_READ | VEIL_WRITE); }
+        let mode = match need(id) {
+            Need::Perm(p) if p == Perms::FILES_READ || p == Perms::SEARCH => VEIL_READ,
+            Need::Perm(p) if p == Perms::FILES_WRITE || p == Perms::FILES_SHARE => VEIL_READ | VEIL_WRITE,
+            _ => return true,
+        };
+        let n = file_args(id);
+        if n == 0 { return self.allows("/", mode); }
+        (0..n).all(|k| {
+            let p = resolve(args.get(k).copied().unwrap_or("."));
+            // A copy and an unpacked archive only read their source.
+            let m = if k == 0 && (id == 0x1A || id == 0x81) { VEIL_READ } else { mode };
+            self.allows(&p, m)
+        })
+    }
 }
 
 impl Manifest {
@@ -160,6 +328,7 @@ pub fn parse_manifest(text: &[u8]) -> Result<Manifest, &'static str> {
     let text = core::str::from_utf8(text).map_err(|_| "manifest is not UTF-8")?;
     let (mut name, mut version, mut abi, mut perms) = (None, None, None, None);
     let (mut kind, mut title, mut summary, mut requires) = (None, None, None, None);
+    let mut sandbox = None;
     let plain = |v: &str, max: usize| !v.is_empty() && v.chars().count() <= max && !v.chars().any(|c| c.is_control());
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let (k, v) = line.split_once('=').ok_or("manifest line without '='")?;
@@ -177,6 +346,7 @@ pub fn parse_manifest(text: &[u8]) -> Result<Manifest, &'static str> {
                 if list.len() > 8 || list.iter().any(|w| !valid_name(w)) { return Err("bad requires list"); }
                 requires.replace(list).is_some()
             }
+            "sandbox" => sandbox.replace(Sandbox::parse(v).ok_or("sandbox must be none, app, compute, filter or server")?).is_some(),
             _ => return Err("unknown manifest key"),
         };
         if dup { return Err("duplicate manifest key"); }
@@ -188,7 +358,7 @@ pub fn parse_manifest(text: &[u8]) -> Result<Manifest, &'static str> {
     let requires: Vec<String> = requires.unwrap_or_default();
     if requires.contains(&name) { return Err("an app cannot require itself"); }
     Ok(Manifest { title: title.unwrap_or_else(|| name.clone()), name, version: version.ok_or("manifest has no version")?, abi, perms: perms.unwrap_or(Perms::NONE),
-        kind: kind.unwrap_or(Kind::App), summary: summary.unwrap_or_default(), requires })
+        kind: kind.unwrap_or(Kind::App), summary: summary.unwrap_or_default(), requires, sandbox: sandbox.unwrap_or_default() })
 }
 
 /// Builds the unsigned package body.
@@ -202,7 +372,18 @@ pub fn build(manifest: &str, elf: &[u8]) -> Result<Vec<u8>, &'static str> {
     Ok(v)
 }
 
-pub struct Package<'a> { pub manifest: Manifest, pub elf: &'a [u8] }
+#[derive(Debug)]
+pub struct Package<'a> {
+    pub manifest: Manifest,
+    pub elf: &'a [u8],
+    /// The certified developer who signed it; `None` for the AuroraOS build key.
+    pub developer: Option<developer::Cert>,
+}
+
+impl Package<'_> {
+    /// Who signed it, for display and for keeping updates with one signer.
+    pub fn signer(&self) -> String { self.developer.as_ref().map_or_else(|| String::from("AuroraOS"), |c| alloc::format!("developer {}", c.id)) }
+}
 
 pub fn is_package(file: &[u8]) -> bool { file.starts_with(MAGIC) }
 
@@ -216,15 +397,28 @@ fn split(file: &[u8]) -> Result<(Manifest, usize), &'static str> {
 /// Reads the manifest without checking the signature (for display only).
 pub fn peek(file: &[u8]) -> Result<Manifest, &'static str> { split(file).map(|x| x.0) }
 
-/// Verifies the signature under the manifest's name and returns the contents.
-pub fn open<'a>(public: &[u8; 32], file: &'a [u8]) -> Result<Package<'a>, &'static str> {
+/// Verifies the signature under the manifest's name and returns the contents. `root` is the AuroraOS build
+/// key: it signs packages itself or certifies the developer who signed one (see [`developer`]).
+pub fn open<'a>(root: &[u8; 32], file: &'a [u8]) -> Result<Package<'a>, &'static str> {
     use aurora_crypto::sign::{verify_program, Check};
-    let (manifest, at) = split(file)?;
-    match verify_program(public, &manifest.name, file) {
-        (Check::Valid, body) => Ok(Package { elf: body.get(at..).ok_or("truncated package")?, manifest }),
-        (Check::Invalid, _) => Err("package signature invalid (altered or renamed)"),
-        (Check::Unsigned, _) => Err("package is not signed by the AuroraOS build key"),
+    let (inner, cert) = match developer::split(file) {
+        None => (file, None),
+        Some(parts) => { let (inner, signed) = parts?; (inner, Some(developer::open_cert(root, signed)?)) }
+    };
+    let (manifest, at) = split(inner)?;
+    let key = cert.as_ref().map_or(root, |c| &c.key);
+    let elf = match verify_program(key, &manifest.name, inner) {
+        (Check::Valid, body) => body.get(at..).ok_or("truncated package")?,
+        (Check::Invalid, _) => return Err("package signature invalid (altered or renamed)"),
+        (Check::Unsigned, _) => return Err("package is not signed by the AuroraOS build key or a certified developer"),
+    };
+    if let Some(c) = &cert {
+        let own = manifest.name.strip_prefix(c.id.as_str()).is_some_and(|r| r.len() > 1 && r.starts_with('-'));
+        if !own { return Err("a developer may only sign packages named after their id (id-...)"); }
+        if !c.perms.contains(manifest.perms) { return Err("package declares permissions its developer certificate does not allow"); }
+        if manifest.sandbox == Sandbox::None { return Err("a developer package must declare a sandbox"); }
     }
+    Ok(Package { manifest, elf, developer: cert })
 }
 
 /// An upgrade must be strictly newer; the same version may be reinstalled only when equal bytes are not required.
@@ -292,7 +486,7 @@ pub enum Verdict { Allow, NeedsPermission(Perms), Forbidden, ProtectedPath, Bloc
 pub struct Caller<'a> { pub app: &'a str, pub home: &'a str, pub declared: Perms, pub effective: Perms, pub blocked: Perms }
 
 /// Number of leading arguments that are file paths.
-fn file_args(id: u8) -> usize {
+pub fn file_args(id: u8) -> usize {
     match id { 0x10 | 0x11 | 0x13 | 0x1B | 0x1C | 0x82 | 0x14 | 0x15 | 0x16 | 0x17 | 0x18 | 0x1D | 0x1E | 0x80 => 1, 0x19 | 0x1A | 0x81 => 2, _ => 0 }
 }
 
@@ -308,7 +502,13 @@ pub fn system_integrity(path: &str) -> bool { within(path, "/System") }
 
 /// Applies the policy. `resolve` makes an argument absolute.
 pub fn check(c: &Caller, id: u8, args: &[&str], resolve: &dyn Fn(&str) -> String) -> Verdict {
-    let need = need(id);
+    // `display` and `power status` only report: they need system.info. With other arguments they change the
+    // display mode or power the machine down, which no app may do.
+    let need = match (id, args) {
+        (0x7f, []) => Need::Perm(Perms::SYSTEM_INFO),
+        (0x74, ["status"]) => Need::Perm(Perms::SYSTEM_INFO),
+        _ => need(id),
+    };
     if need == Need::Never { return Verdict::Forbidden; }
     let n = file_args(id).min(args.len());
     let paths: Vec<String> = args.iter().take(n).map(|a| resolve(a)).collect();
@@ -378,6 +578,83 @@ mod tests {
     use super::*;
     const M: &str = "name=notes-sync\nversion=1.2.0\nabi=1\npermissions=files.read,search\n";
     fn id(n: &str) -> String { n.to_string() }
+
+    #[test]
+    fn revocation_lists_parse_and_match() {
+        let h = "ab".repeat(32);
+        let body = alloc::format!("aurora-revocation 1\ngeneration 3\n# a comment\nimage {} leaked test build\npackage appdemo 1.0.2\n", h);
+        let r = Revocation::parse(body.as_bytes()).unwrap();
+        assert_eq!(r.generation, 3);
+        assert_eq!(r.image(&[0xab; 32]), Some("leaked test build"));
+        assert_eq!(r.image(&[0xac; 32]), None);
+        assert!(r.package("appdemo", (1, 0, 0)) && r.package("appdemo", (1, 0, 2)) && !r.package("appdemo", (1, 0, 3)) && !r.package("other", (0, 1, 0)));
+        assert!(Revocation::parse(b"aurora-revocation 1\nimage 00\ngeneration 1\n").is_err());
+        assert!(Revocation::parse(b"aurora-revocation 1\n").is_err(), "a generation is required");
+        assert!(Revocation::parse(b"aurora-revocation 1\ngeneration 0\n").is_err());
+        assert!(Revocation::parse(b"aurora-revocation 1\ngeneration 1\nkey everything\n").is_err());
+        assert!(Revocation::parse(b"something else\ngeneration 1\n").is_err());
+    }
+
+    #[test]
+    fn veil_limits_paths_by_the_longest_match() {
+        let mut v = Veil::default();
+        assert!(!v.allows("/home/alice/a.txt", VEIL_READ), "a veil with no paths shows nothing");
+        v.add("/home/alice", VEIL_READ).unwrap();
+        v.add("/home/alice/out/", VEIL_READ | VEIL_WRITE).unwrap();
+        v.add("/home/alice/secret", 0).unwrap();
+        assert!(v.allows("/home/alice", VEIL_READ) && v.allows("/home/alice/a.txt", VEIL_READ));
+        assert!(!v.allows("/home/alice/a.txt", VEIL_WRITE));
+        assert!(v.allows("/home/alice/out/b.txt", VEIL_READ | VEIL_WRITE));
+        assert!(!v.allows("/home/alice/secret/key", VEIL_READ));
+        assert!(!v.allows("/home/alicex", VEIL_READ) && !v.allows("/home", VEIL_READ) && !v.allows("/", VEIL_READ));
+        assert_eq!(v.add("relative", 1), Err(VeilError::BadPath));
+        assert_eq!(v.add("/a/../b", 1), Err(VeilError::BadPath));
+        assert_eq!(v.add("/a", 4), Err(VeilError::BadMode));
+        v.add("/home/alice", VEIL_READ | VEIL_WRITE).unwrap();
+        assert_eq!(v.entries.len(), 3, "the same path is changed, not added");
+        v.locked = true;
+        assert_eq!(v.add("/", VEIL_READ), Err(VeilError::Locked));
+        let mut f = Veil::default();
+        for k in 0..VEIL_MAX { f.add(&alloc::format!("/d{}", k), 1).unwrap(); }
+        assert_eq!(f.add("/more", 1), Err(VeilError::Full));
+    }
+
+    #[test]
+    fn veil_checks_calls_by_what_they_touch() {
+        let mut v = Veil::default();
+        v.add("/home/alice/in", VEIL_READ).unwrap();
+        v.add("/home/alice/out", VEIL_READ | VEIL_WRITE).unwrap();
+        let cwd = |p: &str| if p.starts_with('/') { p.to_string() } else if p == "." { id("/home/alice/in") } else { alloc::format!("/home/alice/in/{}", p) };
+        assert!(v.allows_call(0x13, &["notes.txt"], &cwd), "read inside");
+        assert!(!v.allows_call(0x13, &["/etc/aura/users"], &cwd), "read outside");
+        assert!(v.allows_call(0x10, &[], &cwd), "look with no path is the current folder");
+        assert!(!v.allows_call(0x16, &["notes.txt", "x"], &cwd), "put in a read-only path");
+        assert!(v.allows_call(0x16, &["/home/alice/out/n.txt", "x"], &cwd));
+        assert!(v.allows_call(0x1A, &["notes.txt", "/home/alice/out/copy.txt"], &cwd), "dup reads its source");
+        assert!(!v.allows_call(0x19, &["notes.txt", "/home/alice/out/moved.txt"], &cwd), "move changes its source");
+        assert!(!v.allows_call(0x20, &["harare"], &cwd), "search needs the root");
+        assert!(!v.allows_call(0x1F, &[], &cwd), "volumes needs the root");
+        assert!(v.allows_call(0x30, &[], &cwd) && v.allows_call(0x40, &[], &cwd), "calls that reach no file");
+        assert!(!v.allows_call(0x60, &["notepad"], &cwd) && !v.allows_call(0x50, &["notes.txt"], &cwd), "no way out through another program");
+    }
+
+    #[test]
+    fn manifest_sandbox_opens_only_what_the_app_declared() {
+        let m = parse_manifest(b"name=viewer\nversion=1.0.0\nabi=1\npermissions=files.read\nsandbox=app\n").unwrap();
+        assert_eq!(m.sandbox, Sandbox::App);
+        assert!(parse_manifest(b"name=v\nversion=1.0.0\nabi=1\nsandbox=loose\n").is_err());
+        assert_eq!(parse_manifest(M.as_bytes()).unwrap().sandbox, Sandbox::None);
+        let v = m.sandbox.veil("/home/alice", "viewer", m.perms).unwrap();
+        assert!(v.locked);
+        assert!(v.allows("/home/alice/Pictures/cat.png", VEIL_READ) && !v.allows("/home/alice/Pictures/cat.png", VEIL_WRITE));
+        assert!(v.allows("/home/alice/Library/Preferences/viewer/settings", VEIL_READ | VEIL_WRITE));
+        assert!(!v.allows("/home/alice/Library/Preferences/other/settings", VEIL_READ));
+        assert!(!v.allows("/home/bob/notes.txt", VEIL_READ) && !v.allows("/etc/aura/users", VEIL_READ));
+        let none = Sandbox::App.veil("/home/alice", "calc", Perms::NONE).unwrap();
+        assert!(!none.allows("/home/alice/notes.txt", VEIL_READ) && none.allows("/home/alice/Library/Application Support/calc/x", VEIL_WRITE));
+        assert!(Sandbox::Compute.veil("/home/alice", "x", Perms::FILES_READ).unwrap().entries.is_empty());
+        assert!(Sandbox::None.veil("/home/alice", "x", Perms::FILES_READ).is_none());
+    }
 
     #[test]
     fn manifest_rules() {
@@ -464,6 +741,14 @@ mod tests {
         assert_eq!(check(&all, 0x13, &["/home/u/Library/Application Support/a/../b/state"], &|p| aurafs_like(p)), Verdict::ProtectedPath);
         assert_eq!(check(&all, 0x13, &["/home/u/Applications/other.app/Contents/package"], &abs), Verdict::ProtectedPath);
         assert_eq!(check(&all, 0x13, &["/home/u/Documents/x"], &abs), Verdict::Allow);
+        // Reading the display and power state needs system.info; changing them is never an app's to do.
+        let info = mk(Perms::SYSTEM_INFO, Perms::SYSTEM_INFO, Perms::NONE);
+        assert_eq!(check(&info, 0x7f, &[], &abs), Verdict::Allow);
+        assert_eq!(check(&info, 0x74, &["status"], &abs), Verdict::Allow);
+        assert_eq!(check(&none, 0x74, &["status"], &abs), Verdict::Forbidden);
+        assert_eq!(check(&info, 0x7f, &["mode", "800x600"], &abs), Verdict::Forbidden);
+        assert_eq!(check(&info, 0x74, &["sleep", "10"], &abs), Verdict::Forbidden);
+        assert_eq!(check(&info, 0x74, &["off"], &abs), Verdict::Forbidden);
         let _ = e;
         for never in [0x32u8, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x47, 0x74, 0x77, 0x78, 0x7a, 0x31, 0x48, 0x76, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97] {
             assert_eq!(check(&mk(Perms::ALL, Perms::ALL, Perms::NONE), never, &[], &abs), Verdict::Forbidden, "{never:#x}");

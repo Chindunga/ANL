@@ -1,0 +1,6 @@
+shot app-permission-prompt
+shot settings-permissions
+shot settings-permission-off
+shot software-details
+shot software-installed
+APP PACKAGE AND PERMISSION SMOKE PASSED

@@ -1,0 +1,498 @@
+//! The desktop in ring 3: `desktopd` (see `abi/deskipc.rs` and `userland/src/bin/desktopd.rs`).
+//!
+//! [`Screen`] is what the event loop draws through. Normally it is a [`Remote`]: the window manager, the
+//! built-in apps and all their drawing run in `desktopd`, under the desktop account with a system-call filter
+//! (console, memory and messages only), and reach the session only through the `Provider` calls the kernel
+//! answers here (`aurora_gfx::wire`). The kernel sends input and timer steps as commands, serves the calls
+//! `desktopd` makes while it works on one, and copies finished pictures from `desktopd`'s memory to the screen.
+//! If `desktopd` ends or stops answering, a new one is started with a locked screen (3 times); after that, or
+//! if it cannot start at all, the desktop runs in the kernel as before ([`Screen::Local`]).
+use crate::proc;
+use crate::proc::sysabi;
+use crate::serial;
+use crate::smp;
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use aurora_gfx::provider::{Effect, MediaCtl, Provider};
+use aurora_gfx::remote::{Cmd, Outcome};
+use aurora_gfx::wire::{self, Wire, R, W};
+use aurora_gfx::{App, Canvas, Desktop, Event, Fonts, MediaDraw, MediaTick, Redraw};
+use core::mem::offset_of;
+use core::sync::atomic::{fence, AtomicU64, Ordering};
+
+#[path = "../../abi/deskipc.rs"]
+#[allow(dead_code)]
+mod ipc;
+use ipc::Ctl;
+
+/// The desktop account: owns no files.
+pub const DESKTOP_UID: u32 = 906;
+/// Pages `desktopd` may map: its heap, stack and buffers.
+const MAP_LIMIT_PAGES: u64 = 32768;
+const START_WAIT_MS: u64 = 5_000;
+/// How long `desktopd` may go without answering or asking anything during one command.
+const STALL_MS: u64 = 15_000;
+const RESTARTS: u32 = 3;
+/// Timer steps go to `desktopd` at most this often (each is a round trip); input and media go at once.
+const TICK_MS: u64 = 20;
+/// `desktopd` is ticked at least this often even when it asked for nothing (a safety net).
+const FLOOR_MS: u64 = 1000;
+/// Commands slower than this are noted in the test log.
+const SLOW_MS: u64 = 40;
+/// Commands sent and session calls served (for `drivers` and the tests).
+pub static COMMANDS: AtomicU64 = AtomicU64::new(0);
+pub static CALLS: AtomicU64 = AtomicU64::new(0);
+
+fn now_ms() -> u64 { crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10 }
+
+fn image() -> Option<&'static [u8]> { crate::PROGRAMS.iter().find(|(n, _)| *n == "desktopd").map(|(_, i)| *i) }
+
+fn read_ctl(pid: u32, at: u64) -> Option<Ctl> {
+    let mut raw = [0u8; core::mem::size_of::<Ctl>()];
+    if !proc::peek(pid, at, &mut raw) { return None; }
+    // Every bit pattern is a valid Ctl: it holds only integers.
+    let c: Ctl = unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const Ctl) };
+    (c.magic == ipc::MAGIC && c.version == ipc::VERSION).then_some(c)
+}
+
+fn redraw_of(code: u8) -> Redraw { match code { 2 => Redraw::Full, 1 => Redraw::Cursor, _ => Redraw::None } }
+
+/// `desktopd` and the kernel's copy of what it last drew.
+pub struct Remote {
+    pid: u32,
+    ctl: u64,
+    seq: u32,
+    served: u32,
+    pic_cap: u64,
+    pub back: Canvas,
+    /// The kernel's copy is new (first picture, other size, other `desktopd`): the next render copies all of it.
+    fresh: bool,
+    pub cursor: (i32, i32),
+    pub zoom: u32,
+    pub locked: bool,
+    last_input: u64,
+    ticked: u64,
+    /// The last `TICK_MS` slot looked at, when the desktop asked to be woken next (`Outcome::wake`), and what the
+    /// session's prompts looked like at the last tick.
+    slot: u64,
+    wake: u64,
+    ask: u64,
+    status: String,
+    pub trace: Vec<String>,
+    pub media_requests: Vec<MediaCtl>,
+    /// Input for program windows, from the outcomes (see `surface.rs`).
+    surface_events: Vec<(u32, u32, u32, u32)>,
+}
+
+impl Remote {
+    /// Starts `desktopd` and has it make a desktop of `w` x `h`.
+    fn start(w: usize, h: usize, p: &mut dyn Provider, boot_log: Vec<String>, clock: String) -> Result<Remote, String> {
+        let img = image().ok_or_else(|| String::from("desktopd is not installed"))?;
+        let elf = crate::verified("desktopd", img)?;
+        let pid = proc::spawn_held("desktopd", elf, DESKTOP_UID, "desktop")?;
+        proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC, None);
+        proc::set_map_limit(pid, MAP_LIMIT_PAGES);
+        // Input is answered on time: ahead of ordinary programs, never real-time.
+        proc::set_prio(pid, sysabi::PRIO_HIGH);
+        proc::mark_service(pid);
+        proc::mark_interactive(pid);
+        // On CPU 0, as the desktop was in the kernel: the kernel waits for every command anyway and lends it CPU 0
+        // meanwhile, and the application processors stay free for programs (a video decoder above all).
+        if smp::online() > 1 { proc::set_pin(pid, 0); }
+        proc::release(pid);
+        let mut r = Remote { pid, ctl: 0, seq: 0, served: 0, pic_cap: 0, back: Canvas::new(1, 1, Default::default()), fresh: true, cursor: ((w / 2) as i32, (h / 2) as i32), zoom: 1,
+            locked: false, last_input: 0, ticked: 0, slot: 0, wake: 0, ask: 0, status: String::new(), trace: Vec::new(), media_requests: Vec::new(), surface_events: Vec::new() };
+        proc::kernel_send(pid, &[ipc::MSG_HELLO]);
+        let t0 = now_ms();
+        while r.ctl == 0 {
+            proc::serve_memory_only(pid);
+            for l in proc::take_lines(pid) {
+                if let Some(h) = l.strip_prefix("desktopd: ctl 0x") { r.ctl = u64::from_str_radix(h.trim(), 16).unwrap_or(0); }
+                else { serial::write_line(&format!("[warn] {}", l)); }
+            }
+            if !proc::alive(pid) || now_ms() - t0 > START_WAIT_MS { r.kill(); return Err(String::from("desktopd did not start")); }
+            proc::lend(pid);
+            proc::doze();
+            proc::unlend();
+        }
+        if read_ctl(pid, r.ctl).is_none_or(|c| c.state != ipc::STATE_READY) { r.kill(); return Err(String::from("desktopd did not answer")); }
+        let o = r.cmd(Cmd::Init { w: w as u32, h: h as u32, boot_log, clock }, p).ok_or_else(|| String::from("desktopd did not make the desktop"))?;
+        let _ = o;
+        serial::write_line(&format!("[ ok ] desktop: window manager and apps in desktopd (pid {}, uid {}, console/memory/messages only)", pid, DESKTOP_UID));
+        Ok(r)
+    }
+
+
+    fn kill(&mut self) {
+        if self.pid != 0 && proc::alive(self.pid) { let _ = proc::end(self.pid, 0, true); }
+        self.pid = 0;
+    }
+
+    fn put(&self, off: usize, bytes: &[u8]) -> bool { proc::poke(self.pid, self.ctl + off as u64, bytes) }
+    fn wake(&self) { proc::kernel_send(self.pid, &[ipc::MSG_WAKE]); }
+
+    /// Sends one command and serves the session calls it makes until it is done. None if `desktopd` ended,
+    /// broke its control block or stalled (it is ended then).
+    fn cmd(&mut self, cmd: Cmd, p: &mut dyn Provider) -> Option<Outcome> {
+        if self.pid == 0 || !proc::alive(self.pid) { self.pid = 0; return None; }
+        let mut w = W::new();
+        cmd.put(&mut w);
+        let (kind, t0, calls0) = (w.0[0], now_ms(), CALLS.load(Ordering::Relaxed));
+        if w.0.len() > ipc::CMD_MAX { return None; }
+        let c = read_ctl(self.pid, self.ctl)?;
+        if !proc::poke(self.pid, c.cmd_addr, &w.0) { self.kill(); return None; }
+        self.put(offset_of!(Ctl, cmd_len), &(w.0.len() as u32).to_le_bytes());
+        fence(Ordering::SeqCst);
+        self.seq = self.seq.wrapping_add(1);
+        self.put(offset_of!(Ctl, cmd_seq), &self.seq.to_le_bytes());
+        self.wake();
+        COMMANDS.fetch_add(1, Ordering::Relaxed);
+
+        let mut last = now_ms();
+        let mut idle = 0u32;
+        loop {
+            let Some(c) = read_ctl(self.pid, self.ctl) else { self.kill(); return None };
+            if c.call_seq != self.served {
+                self.serve_call(&c, p);
+                last = now_ms();
+                idle = 0;
+                continue;
+            }
+            if c.done_seq == self.seq {
+                let n = (c.out_len as usize).min(ipc::OUT_MAX);
+                let mut out = vec![0u8; n];
+                if !proc::peek(self.pid, c.out_addr, &mut out) { self.kill(); return None; }
+                let mut r = R::new(&out);
+                let o = match r.u8() { Some(1) => Outcome::get(&mut r), _ => None };
+                let Some(o) = o else { return None };
+                let ms = now_ms() - t0;
+                if ms >= SLOW_MS && crate::TEST_SERIAL {
+                    serial::write_line(&format!("[ ok ] desktop: command {} took {} ms ({} session calls)", kind, ms, CALLS.load(Ordering::Relaxed) - calls0));
+                }
+                self.note(&o, &c);
+                return Some(o);
+            }
+            idle += 1;
+            if idle % 64 == 0 {
+                proc::serve_memory_only(self.pid);
+                if !proc::alive(self.pid) { self.pid = 0; return None; }
+                if now_ms() - last > STALL_MS {
+                    serial::write_line(&format!("[warn] desktop: desktopd (pid {}) did not answer in {} s; ended", self.pid, STALL_MS / 1000));
+                    // What it said and where it stood, to tell a slow command from a stuck one.
+                    for l in proc::take_lines(self.pid) { serial::write_line(&format!("[warn] desktop:   said: {}", l)); }
+                    for l in proc::list().iter().filter(|l| l.contains("desktopd")) { serial::write_line(&format!("[warn] desktop:   {}", l.trim())); }
+                    serial::write_line(&format!("[warn] desktop:   command {} seq {}, call_seq {} served {}", kind, self.seq, c.call_seq, self.served));
+                    self.kill();
+                    return None;
+                }
+            }
+            if idle < 256 { for _ in 0..64 { core::hint::spin_loop(); } } else {
+                // CPU 0 has nothing to do but wait (and holds no lock here): it may run desktopd meanwhile.
+                proc::lend(self.pid);
+                proc::doze();
+                proc::unlend();
+            }
+        }
+    }
+
+    /// One session call from `desktopd`, answered by the provider.
+    fn serve_call(&mut self, c: &Ctl, p: &mut dyn Provider) {
+        let n = (c.call_len as usize).min(ipc::CALL_MAX);
+        let mut req = vec![0u8; n];
+        let ans = if proc::peek(self.pid, c.call_addr, &mut req) { wire::serve(p, &req).unwrap_or_default() } else { Vec::new() };
+        // An answer that does not fit is not sent at all; the desktop shows the call as failed.
+        let ans = if ans.len() > ipc::ANS_MAX { Vec::new() } else { ans };
+        if !ans.is_empty() && !proc::poke(self.pid, c.ans_addr, &ans) { self.kill(); return; }
+        self.put(offset_of!(Ctl, ans_len), &(ans.len() as u32).to_le_bytes());
+        fence(Ordering::SeqCst);
+        self.served = c.call_seq;
+        self.put(offset_of!(Ctl, ans_seq), &self.served.to_le_bytes());
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        self.wake();
+    }
+
+    /// Keeps what the event loop looks at, and where the desktop's picture is now.
+    fn note(&mut self, o: &Outcome, c: &Ctl) {
+        self.cursor = o.cursor;
+        self.zoom = o.zoom;
+        self.locked = o.locked;
+        self.last_input = o.last_input;
+        self.wake = o.wake;
+        if !o.status.is_empty() { self.status = o.status.clone(); }
+        self.trace.extend(o.trace.iter().cloned());
+        self.media_requests.extend(o.media_requests.iter().copied());
+        self.surface_events.extend(o.surface_events.iter().copied());
+        self.pic_cap = c.pic_cap;
+        let (w, h) = (c.back_w.min(ipc::SCREEN_MAX_SIDE) as usize, c.back_h.min(ipc::SCREEN_MAX_SIDE) as usize);
+        if (self.back.w, self.back.h) != (w, h) && w > 0 && h > 0 { self.back = Canvas::new(w, h, Default::default()); self.fresh = true; }
+    }
+
+    /// Copies rows `y0..y1`, columns `x0..x1` of the desktop's picture into the kernel's copy.
+    fn pull(&mut self, x0: usize, y0: usize, x1: usize, y1: usize) -> bool {
+        let Some(c) = read_ctl(self.pid, self.ctl) else { return false };
+        let (w, h) = (self.back.w, self.back.h);
+        if c.back_w as usize != w || c.back_h as usize != h || c.back_addr == 0 { return false; }
+        let (x1, y1) = (x1.min(w), y1.min(h));
+        if x0 >= x1 || y0 >= y1 { return true; }
+        crate::video::stats::add(&crate::video::stats::PULLED, ((x1 - x0) * (y1 - y0) * 4) as u64);
+        let px = &mut self.back.px;
+        if x0 == 0 && x1 == w {
+            // Whole rows: one copy.
+            let dst = &mut px[y0 * w..y1 * w];
+            let bytes = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, dst.len() * 4) };
+            return proc::peek(self.pid, c.back_addr + (y0 * w * 4) as u64, bytes);
+        }
+        for y in y0..y1 {
+            let dst = &mut px[y * w + x0..y * w + x1];
+            let bytes = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, dst.len() * 4) };
+            if !proc::peek(self.pid, c.back_addr + ((y * w + x0) * 4) as u64, bytes) { return false; }
+        }
+        true
+    }
+
+    /// Hands a Player picture over (more room first if it does not fit): copied once, straight from the
+    /// decoder's slot into `desktopd`'s picture buffer.
+    fn give_picture(&mut self, src: Picture, p: &mut dyn Provider) -> bool {
+        let n = (src.w * src.h) as u64;
+        if n > ipc::PIC_MAX_PIXELS { return false; }
+        if self.pic_cap < n && self.cmd(Cmd::PicRoom(n), p).is_none() { return false; }
+        let Some(c) = read_ctl(self.pid, self.ctl) else { return false };
+        if c.pic_cap < n { return false; }
+        proc::transfer(src.pid, src.addr, self.pid, c.pic_addr, n as usize * 4)
+    }
+}
+
+/// A picture in another process's memory (a decoder's slot), `w` x `h` pixels at `addr`.
+#[derive(Clone, Copy)]
+pub struct Picture { pub pid: u32, pub addr: u64, pub w: usize, pub h: usize }
+
+/// The desktop the event loop draws through.
+pub enum Screen { Local(Box<Desktop>), Remote(Remote, u32) }
+
+impl Screen {
+    /// The desktop in `desktopd`, or in the kernel if that cannot start.
+    pub fn new(w: usize, h: usize, fonts: impl Fn() -> Fonts, p: &mut dyn Provider, boot_log: Vec<String>, clock: String) -> Screen {
+        match Remote::start(w, h, p, boot_log.clone(), clock.clone()) {
+            Ok(r) => Screen::Remote(r, 0),
+            Err(e) => {
+                serial::write_line(&format!("[warn] desktop: {}; the desktop runs in the kernel", e));
+                Screen::Local(Box::new(Desktop::new(w, h, fonts(), p, boot_log, clock)))
+            }
+        }
+    }
+
+    /// Runs a command on the remote desktop; if `desktopd` failed, starts another one with a locked screen
+    /// (or, past the limit, the kernel's own desktop) and reports a full redraw.
+    fn remote(&mut self, cmd: Cmd, p: &mut dyn Provider, fonts: &dyn Fn() -> Fonts) -> Option<Outcome> {
+        let Screen::Remote(r, restarts) = self else { return None };
+        if let Some(o) = r.cmd(cmd, p) { return Some(o); }
+        let (w, h, cursor, zoom) = (r.back.w.max(1), r.back.h.max(1), r.cursor, r.zoom);
+        let n = *restarts + 1;
+        r.kill();
+        serial::write_line(&format!("[warn] desktop: desktopd ended or stopped answering; {}", if n <= RESTARTS { "starting another (screen locked)" } else { "the desktop now runs in the kernel" }));
+        let clock = String::new();
+        let mut next = if n <= RESTARTS {
+            match Remote::start(w, h, p, Vec::new(), clock.clone()) { Ok(nr) => Screen::Remote(nr, n), Err(_) => Screen::Local(Box::new(Desktop::new(w, h, fonts(), p, Vec::new(), clock))) }
+        } else { Screen::Local(Box::new(Desktop::new(w, h, fonts(), p, Vec::new(), clock))) };
+        next.carry(cursor, zoom, p);
+        next.lock("desktop restarted", p);
+        *self = next;
+        Some(Outcome { redraw: 2, media: 2, ..Outcome::default() })
+    }
+
+    fn go(&mut self, cmd: Cmd, p: &mut dyn Provider) -> Option<Outcome> { self.remote(cmd, p, &crate::fonts) }
+
+    pub fn handle(&mut self, ev: Event, p: &mut dyn Provider) -> Redraw {
+        match self { Screen::Local(d) => d.handle(ev, p), _ => self.go(Cmd::Event(ev), p).map_or(Redraw::None, |o| redraw_of(o.redraw)) }
+    }
+    /// Time passes. `desktopd` is woken only when it asked to be (an animation frame, a toast going, the idle
+    /// lock, a Task Manager sample), when `ask` (the session's pending prompts) changed, or after `FLOOR_MS`.
+    pub fn tick(&mut self, now_ms: u64, ask: u64, p: &mut dyn Provider) -> Redraw {
+        match self {
+            Screen::Local(d) => d.tick(now_ms, p),
+            Screen::Remote(r, _) if now_ms.saturating_sub(r.slot) < TICK_MS && ask == r.ask => Redraw::None,
+            Screen::Remote(r, _) => {
+                r.slot = now_ms;
+                if now_ms < r.wake && ask == r.ask && now_ms.saturating_sub(r.ticked) < FLOOR_MS {
+                    crate::video::stats::add(&crate::video::stats::TICKS_SKIPPED, 1);
+                    return Redraw::None;
+                }
+                r.ticked = now_ms;
+                r.ask = ask;
+                crate::video::stats::add(&crate::video::stats::TICKS_SENT, 1);
+                self.go(Cmd::Tick(now_ms), p).map_or(Redraw::None, |o| redraw_of(o.redraw))
+            }
+        }
+    }
+    /// When `desktopd` next asked to be woken, in ms from `now_ms` (None: nothing scheduled, or the local desktop).
+    pub fn next_wake_in(&self, now_ms: u64) -> Option<u64> {
+        match self { Screen::Remote(r, _) if r.wake != u64::MAX => Some(r.wake.saturating_sub(now_ms)), _ => None }
+    }
+    pub fn print(&mut self, lines: &[String], p: &mut dyn Provider) -> Redraw {
+        if lines.is_empty() { return Redraw::None; }
+        match self { Screen::Local(d) => d.print(lines), _ => self.go(Cmd::Print(lines.to_vec()), p).map_or(Redraw::None, |o| redraw_of(o.redraw)) }
+    }
+    pub fn shell_effects(&mut self, fx: Vec<Effect>, p: &mut dyn Provider) -> Redraw {
+        match self { Screen::Local(d) => d.shell_effects(fx, p), _ => self.go(Cmd::ShellEffects(fx), p).map_or(Redraw::None, |o| redraw_of(o.redraw)) }
+    }
+    pub fn set_clock(&mut self, c: String, p: &mut dyn Provider) {
+        match self { Screen::Local(d) => d.set_clock(c), _ => { self.go(Cmd::SetClock(c), p); } }
+    }
+    pub fn lock(&mut self, why: &str, p: &mut dyn Provider) {
+        match self { Screen::Local(d) => d.lock(why, p), _ => { self.go(Cmd::Lock(String::from(why)), p); } }
+    }
+    pub fn resume(&mut self, p: &mut dyn Provider, now_ms: u64, fresh: bool) {
+        match self { Screen::Local(d) => d.resume(p, now_ms, fresh), _ => { self.go(Cmd::Resume { now_ms, fresh }, p); } }
+    }
+    pub fn close(&mut self, app: App, p: &mut dyn Provider) {
+        match self { Screen::Local(d) => d.close(app), _ => { self.go(Cmd::Close(app), p); } }
+    }
+    pub fn ensure_open(&mut self, app: App, p: &mut dyn Provider) {
+        match self { Screen::Local(d) => d.ensure_open(app, p), _ => { self.go(Cmd::EnsureOpen(app), p); } }
+    }
+    /// Pointer and magnifier from the desktop this one replaces.
+    pub fn carry(&mut self, cursor: (i32, i32), zoom: u32, p: &mut dyn Provider) {
+        match self { Screen::Local(d) => { d.cursor = cursor; d.zoom = zoom; } _ => { self.go(Cmd::Carry { cursor, zoom }, p); } }
+    }
+    pub fn idle_reset(&mut self, p: &mut dyn Provider) {
+        match self { Screen::Local(d) => d.idle_ms = 0, _ => { self.go(Cmd::IdleReset, p); } }
+    }
+    /// Draws everything; returns the picture and the rectangles of it that changed (the whole picture when
+    /// the desktop could not say, or the kernel's copy of it is new).
+    pub fn render(&mut self, p: &mut dyn Provider) -> (&Canvas, Vec<(usize, usize, usize, usize)>) {
+        let mut rects: Vec<(usize, usize, usize, usize)> = Vec::new();
+        if let Screen::Remote(r, _) = self {
+            let before = r.pid;
+            if let Some(o) = self.go(Cmd::Render, p) {
+                if let Screen::Remote(r, _) = self {
+                    // A desktopd started in place of one that failed draws its first picture now.
+                    let mut damage = o.damage;
+                    if r.pid != before { damage = r.cmd(Cmd::Render, p).map(|o| o.damage).unwrap_or_default(); r.fresh = true; }
+                    let (w, h) = (r.back.w, r.back.h);
+                    let partial = !r.fresh && !damage.is_empty() && damage.len() <= aurora_gfx::damage::MAX_RECTS;
+                    if partial {
+                        for (x0, y0, x1, y1) in damage {
+                            let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, (x1 as usize).min(w), (y1 as usize).min(h));
+                            if x0 >= x1 || y0 >= y1 { continue; }
+                            if !r.pull(x0, y0, x1, y1) { rects.clear(); break; }
+                            rects.push((x0, y0, x1, y1));
+                        }
+                    }
+                    if rects.is_empty() {
+                        if r.fresh { crate::video::stats::add(&crate::video::stats::FRESH, 1); }
+                        if r.pull(0, 0, w, h) { r.fresh = false; }
+                        rects.push((0, 0, w, h));
+                    }
+                }
+            }
+        }
+        match self {
+            Screen::Local(d) => {
+                d.render();
+                let rects = d.take_damage().iter().map(|r| (r.x0 as usize, r.y0 as usize, r.x1 as usize, r.y1 as usize)).collect();
+                (d.back(), rects)
+            }
+            Screen::Remote(r, _) => {
+                if rects.is_empty() { rects.push((0, 0, r.back.w, r.back.h)); }
+                (&r.back, rects)
+            }
+        }
+    }
+    /// Moves the pointer sprite; the region to present from [`Screen::back`].
+    pub fn update_cursor(&mut self, p: &mut dyn Provider) -> (usize, usize, usize, usize) {
+        match self {
+            Screen::Local(d) => d.update_cursor(),
+            _ => match self.go(Cmd::UpdateCursor, p).and_then(|o| o.rect) {
+                Some((x0, y0, x1, y1)) => {
+                    let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
+                    if let Screen::Remote(r, _) = self { r.pull(x0, y0, x1, y1); }
+                    (x0, y0, x1, y1)
+                }
+                None => (0, 0, 0, 0),
+            },
+        }
+    }
+    pub fn back(&self) -> &Canvas { match self { Screen::Local(d) => d.back(), Screen::Remote(r, _) => &r.back } }
+    /// One Player step; `pic` is the new picture, if any (`t.frame` is ignored).
+    pub fn media_tick(&mut self, t: MediaTick, pic: Option<Picture>, p: &mut dyn Provider) -> MediaDraw {
+        if let Screen::Local(d) = self {
+            // The kernel's own desktop needs the pixels here.
+            let mut buf = Vec::new();
+            if let Some(pc) = pic {
+                buf.resize(pc.w * pc.h, 0u32);
+                let bytes = unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, buf.len() * 4) };
+                if !proc::peek(pc.pid, pc.addr, bytes) { buf.clear(); }
+            }
+            let t = MediaTick { frame: pic.filter(|_| !buf.is_empty()).map(|pc| (&buf[..], pc.w, pc.h)), ..t };
+            return d.media_tick(t);
+        }
+        let frame = match (pic, &mut *self) {
+            (Some(pc), Screen::Remote(r, _)) => r.give_picture(pc, p).then_some((pc.w as u32, pc.h as u32)),
+            _ => None,
+        };
+        let cmd = Cmd::Media { frame, pos_ms: t.pos_ms, playing: t.playing, ended: t.ended, presented: t.presented, dropped: t.dropped,
+            levels: t.levels.map(|l| l.to_vec()), error: t.error.map(String::from), audio_failed: t.audio_failed };
+        match self.go(cmd, p) {
+            Some(o) if o.media == 1 => match o.rect {
+                Some((x0, y0, x1, y1)) => {
+                    let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
+                    if let Screen::Remote(r, _) = self { if !r.pull(x0, y0, x1, y1) { return MediaDraw::Full; } }
+                    MediaDraw::Rect(x0, y0, x1, y1)
+                }
+                None => MediaDraw::Full,
+            },
+            Some(o) if o.media == 2 => MediaDraw::Full,
+            _ => MediaDraw::None,
+        }
+    }
+    pub fn status(&self) -> String { match self { Screen::Local(d) => d.status(), Screen::Remote(r, _) => r.status.clone() } }
+    pub fn last_input(&self) -> u64 { match self { Screen::Local(d) => d.last_input(), Screen::Remote(r, _) => r.last_input } }
+    pub fn locked(&self) -> bool { match self { Screen::Local(d) => d.locked.is_some(), Screen::Remote(r, _) => r.locked } }
+    pub fn cursor(&self) -> (i32, i32) { match self { Screen::Local(d) => d.cursor, Screen::Remote(r, _) => r.cursor } }
+    pub fn zoom(&self) -> u32 { match self { Screen::Local(d) => d.zoom, Screen::Remote(r, _) => r.zoom } }
+    pub fn take_trace(&mut self) -> Vec<String> {
+        match self { Screen::Local(d) => core::mem::take(&mut d.trace), Screen::Remote(r, _) => core::mem::take(&mut r.trace) }
+    }
+    pub fn take_media_requests(&mut self) -> Vec<MediaCtl> {
+        match self { Screen::Local(d) => core::mem::take(&mut d.media_requests), Screen::Remote(r, _) => core::mem::take(&mut r.media_requests) }
+    }
+    /// The `desktopd` process (None while the desktop runs in the kernel, which takes no program windows).
+    pub fn desktop_pid(&self) -> Option<u32> { match self { Screen::Remote(r, _) => Some(r.pid), Screen::Local(_) => None } }
+    /// A window for surface `id`: where its pixels go in `desktopd` (0 or None: refused).
+    pub fn surface_new(&mut self, id: u32, w: u32, h: u32, title: &str, p: &mut dyn Provider) -> Option<u64> {
+        if matches!(self, Screen::Local(_)) { return None; }
+        self.go(Cmd::SurfaceNew { id, w, h, title: String::from(title) }, p).map(|o| o.surface_addr)
+    }
+    pub fn surface_commit(&mut self, id: u32, p: &mut dyn Provider) -> Redraw {
+        if matches!(self, Screen::Local(_)) { return Redraw::None; }
+        self.go(Cmd::SurfaceCommit(id), p).map_or(Redraw::None, |o| redraw_of(o.redraw))
+    }
+    /// Surface `id` takes a new size: where its new buffer is in `desktopd` (0 or None: refused).
+    pub fn surface_resize(&mut self, id: u32, w: u32, h: u32, p: &mut dyn Provider) -> Option<u64> {
+        if matches!(self, Screen::Local(_)) { return None; }
+        self.go(Cmd::SurfaceResize { id, w, h }, p).map(|o| o.surface_addr)
+    }
+    /// An application service command for surface `id` (ABI 1.22): `desktopd`'s reply (`ok ...` or `err <errno>
+    /// <why>`), None if there is no `desktopd` to ask.
+    pub fn surface_service(&mut self, cmd: Cmd, p: &mut dyn Provider) -> Option<String> {
+        if matches!(self, Screen::Local(_)) { return None; }
+        self.go(cmd, p).map(|o| o.answer)
+    }
+    /// The program of surface `id` stopped (`why`); its notice comes before the window goes.
+    pub fn app_crashed(&mut self, id: u32, prog: &str, why: &str, p: &mut dyn Provider) {
+        if matches!(self, Screen::Local(_)) { return; }
+        self.go(Cmd::AppCrashed { id, prog: String::from(prog), why: String::from(why) }, p);
+    }
+    pub fn surface_gone(&mut self, id: u32, p: &mut dyn Provider) {
+        if matches!(self, Screen::Local(_)) { return; }
+        self.go(Cmd::SurfaceGone(id), p);
+    }
+    pub fn take_surface_events(&mut self) -> Vec<(u32, u32, u32, u32)> {
+        match self { Screen::Remote(r, _) => core::mem::take(&mut r.surface_events), Screen::Local(d) => { d.surface_events.clear(); Vec::new() } }
+    }
+    /// Ends `desktopd` (a parked session that was signed out).
+    pub fn end(&mut self) { if let Screen::Remote(r, _) = self { r.kill(); } }
+}

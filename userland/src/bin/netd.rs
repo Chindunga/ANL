@@ -1,0 +1,1174 @@
+//! The network service: the TCP/IP stack and the HTTP server, outside the kernel.
+//!
+//! smoltcp 0.12 (open source, 0BSD) does ARP, IPv4, the DHCP client, ICMP, UDP, DNS and TCP (retransmission,
+//! congestion control, window scaling). Everything that parses packets from the network runs here, in a
+//! process under the network account with a system-call filter that leaves it the console, memory and
+//! messages: no files, devices, processes or sockets. A frame that breaks the stack ends this process; the
+//! kernel starts it again.
+//!
+//! The kernel keeps the adapter and the firewall: it copies each frame the firewall admits into the receive
+//! ring, and sends what this process puts in the transmit ring. The shell's `net` commands arrive as
+//! requests, and the HTTP server asks the kernel for each `/public` file. The protocol is in `abi/netipc.rs`.
+#![no_std]
+#![no_main]
+extern crate alloc;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use aurora_userland::netipc::{self as ipc, Ctl};
+use aurora_userland::sysabi::{self as s};
+use aurora_userland::*;
+use core::ptr::{addr_of, addr_of_mut, read_volatile as rv, write_volatile as wv};
+use core::sync::atomic::{fence, Ordering};
+use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::phy::{self, ChecksumCapabilities, DeviceCapabilities, Medium};
+use smoltcp::socket::{dhcpv4, icmp, tcp, udp};
+use smoltcp::time::{Duration, Instant};
+use smoltcp::wire::{DhcpRepr, EthernetAddress, HardwareAddress, Icmpv4Packet, Icmpv4Repr, Icmpv6Packet, Icmpv6Repr, IpAddress, IpCidr, Ipv4Address, Ipv6Address};
+use netproto::filter::{addr_str, as_v4, Addr};
+use netproto::ndp;
+entry!(main);
+
+#[global_allocator]
+static ALLOC: GrowHeap = GrowHeap::new(1 << 20, 16 << 20);
+const STACK_BYTES: usize = 512 << 10;
+/// Longest sleep between polls when smoltcp has no timer due sooner.
+const IDLE_MS: u64 = 50;
+
+static mut CTL: *mut Ctl = core::ptr::null_mut();
+fn ctl() -> *mut Ctl { unsafe { CTL } }
+macro_rules! get { ($f:ident) => { { #[allow(unused_unsafe)] let v = unsafe { rv(addr_of!((*ctl()).$f)) }; v } }; }
+macro_rules! put { ($f:ident, $v:expr) => { unsafe { wv(addr_of_mut!((*ctl()).$f), $v) } }; }
+
+fn bail(why: &str) -> ! {
+    Line::new().s("netd: ").s(why).say();
+    exit(1)
+}
+
+fn map(bytes: usize, populate: bool) -> *mut u8 {
+    match mmap_anon(bytes, true, populate) { Ok(p) => p, Err(_) => bail("out of memory") }
+}
+
+type Msg = [u8; s::MSG_MAX + 4];
+
+/// Waits up to `ms` for a message from the kernel; returns its kind (0 for none) and length (at `buf[4..]`).
+fn wait_kernel(ms: u64, buf: &mut Msg) -> (u8, usize) {
+    match msg_recv_wait(buf, ms) {
+        Ok((0, n)) if n > 0 => (buf[4], n),
+        _ => (0, 0),
+    }
+}
+
+fn now() -> Instant { Instant::from_millis(uptime_ms() as i64) }
+fn v4(a: [u8; 4]) -> IpAddress { IpAddress::Ipv4(Ipv4Address::from(a)) }
+fn oct(a: Ipv4Address) -> [u8; 4] { a.octets() }
+/// A peer for the kernel: IPv4 in one argument (`ipc::peer_arg`); IPv6 as `ipc::PEER_V6 | port` with the
+/// address (16 bytes) at the start of the answer's payload.
+fn peer_words(a: IpAddress, port: u16) -> (u64, Vec<u8>) {
+    match a {
+        IpAddress::Ipv4(x) => (ipc::peer_arg(x.octets(), port), Vec::new()),
+        IpAddress::Ipv6(x) => (ipc::PEER_V6 | port as u64, x.octets().to_vec()),
+    }
+}
+fn ip_str(a: &[u8; 4]) -> String { format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]) }
+
+// ---------------------------------------------------------------- frame rings
+/// `ra` keeps the last IPv6 router advertisement seen: smoltcp passes them by, netd reads them itself.
+struct Rings { rx: *mut u8, tx: *mut u8, tx_full: u64, ra: Option<Vec<u8>> }
+
+impl Rings {
+    fn slot(base: *mut u8, i: u32) -> *mut u8 { unsafe { base.add((i as usize % ipc::SLOTS) * ipc::SLOT_BYTES) } }
+    fn recv(&mut self) -> Option<Vec<u8>> {
+        loop {
+            let rd = get!(rx_rd);
+            if rd == get!(rx_wr) { return None; }
+            fence(Ordering::SeqCst);
+            let p = Self::slot(self.rx, rd);
+            let len = unsafe { rv(p as *const u32) } as usize;
+            let frame = (len >= 14 && len <= ipc::FRAME_MAX).then(|| unsafe { core::slice::from_raw_parts(p.add(8), len) }.to_vec());
+            fence(Ordering::SeqCst);
+            put!(rx_rd, rd.wrapping_add(1));
+            if let Some(f) = frame.as_ref() { if f.len() > 54 && f[12..14] == [0x86, 0xdd] && f[20] == 58 && f[54] == 134 { self.ra = Some(f.clone()); } }
+            if frame.is_some() { return frame; }
+        }
+    }
+    fn room(&self) -> bool { get!(tx_wr).wrapping_sub(get!(tx_rd)) < ipc::SLOTS as u32 }
+    fn send(&mut self, f: &[u8]) {
+        if !self.room() || f.len() > ipc::FRAME_MAX { self.tx_full += 1; return; }
+        let wr = get!(tx_wr);
+        let p = Self::slot(self.tx, wr);
+        unsafe {
+            core::ptr::copy_nonoverlapping(f.as_ptr(), p.add(8), f.len());
+            wv(p as *mut u32, f.len() as u32);
+        }
+        fence(Ordering::SeqCst);
+        put!(tx_wr, wr.wrapping_add(1));
+        // The kernel may be waiting on a request: let it send the frame now.
+        ring_kernel();
+    }
+}
+
+struct Phy<'a>(&'a mut Rings);
+struct Rx(Vec<u8>);
+struct Tx<'a>(&'a mut Rings);
+impl phy::RxToken for Rx {
+    fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R { f(&self.0) }
+}
+impl phy::TxToken for Tx<'_> {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+        let mut b = vec![0u8; len];
+        let r = f(&mut b);
+        self.0.send(&b);
+        r
+    }
+}
+impl phy::Device for Phy<'_> {
+    type RxToken<'b> = Rx where Self: 'b;
+    type TxToken<'b> = Tx<'b> where Self: 'b;
+    fn receive(&mut self, _: Instant) -> Option<(Rx, Tx<'_>)> { let p = self.0.recv()?; Some((Rx(p), Tx(&mut *self.0))) }
+    fn transmit(&mut self, _: Instant) -> Option<Tx<'_>> { if self.0.room() { Some(Tx(&mut *self.0)) } else { None } }
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut c = DeviceCapabilities::default();
+        c.medium = Medium::Ethernet;
+        c.max_transmission_unit = ipc::FRAME_MAX;
+        c.max_burst_size = Some(1);
+        c
+    }
+}
+
+// ---------------------------------------------------------------- the stack
+/// Answers are kept for their records' TTL (the smallest along a CNAME chain), at most a day; a name that does not
+/// exist for the SOA's negative TTL, at most an hour, or `DNS_NEGATIVE_S` without one; up to `DNS_CACHE` names.
+const DNS_TTL_MAX_S: u64 = 86_400;
+const DNS_NEGATIVE_MAX_S: u64 = 3_600;
+const DNS_NEGATIVE_S: u64 = 10;
+const DNS_CACHE: usize = 32;
+/// A cached answer: A records (`six` false, addresses mapped) or AAAA records.
+struct Cached { name: String, six: bool, addrs: Vec<netproto::filter::Addr>, until: u64 }
+
+/// An HTTP server connection: its socket, the request so far, the answer and how much of it went out.
+struct Conn { h: SocketHandle, req: Vec<u8>, out: Vec<u8>, sent: usize, closing: bool, peer: String, waiting: Option<(String, String, u32)> }
+struct Server { port: u16, conns: Vec<Conn>, hits: u64 }
+
+/// A program's connection (`CALL_NET_*`): the kernel names it by id and keeps who owns it.
+/// `udp` is the far end of a UDP connection, or for a UDP listener (`any`) the sender of the last datagram.
+/// A TCP listener keeps its waiting sockets in `backlog` (`h` is the first of them).
+struct AppSock { id: u32, h: SocketHandle, udp: Option<(IpAddress, u16)>, any: bool, listen: Option<(u16, Vec<SocketHandle>)>, closing: Option<u64> }
+/// Most program connections netd keeps (the kernel's limit is the same).
+const APP_SOCKS: usize = 32;
+
+struct Net {
+    rings: Rings,
+    iface: Interface,
+    sockets: SocketSet<'static>,
+    dhcp: SocketHandle,
+    /// The DHCP server's resolver, asked over UDP port 53.
+    dns: Vec<[u8; 4]>,
+    /// The resolver the admin named (`net dns server`), with its port; it takes the place of DHCP's.
+    dns_manual: Option<([u8; 4], u16)>,
+    /// xorshift state for DNS message ids, seeded at start from the kernel's random seed.
+    rng: u64,
+    ip: [u8; 4],
+    dns_cache: Vec<Cached>, dns_hits: u64, dns_misses: u64,
+    next_port: u16,
+    serve: Option<Server>,
+    lines: alloc::collections::VecDeque<(u8, String)>,
+    fetch_base: *const u8,
+    fetch_seq: u32,
+    vpn: Option<Vpn>,
+    apps: Vec<AppSock>,
+    next_sock: u32,
+    /// IPv6: the adapter's MAC, the link-local address, the address made from a router's prefix (and when it
+    /// ends), the default router, and the router solicitations sent.
+    mac: [u8; 6],
+    ll6: [u8; 16],
+    ip6: Option<([u8; 16], u64)>,
+    router6: Option<[u8; 16]>,
+    rs_sent: u32, rs_at: u64, ra_seen: bool,
+}
+
+impl Net {
+    fn port(&mut self) -> u16 { self.next_port = if self.next_port >= 65000 { 49152 } else { self.next_port + 1 }; self.next_port }
+    fn event(&mut self, l: String) { self.lines.push_back((ipc::LOG_EVENT, l)); }
+
+    fn poll(&mut self) {
+        self.iface.poll(now(), &mut Phy(&mut self.rings), &mut self.sockets);
+        self.vpn_step();
+        let ev = match self.sockets.get_mut::<dhcpv4::Socket>(self.dhcp).poll() {
+            None => None,
+            Some(dhcpv4::Event::Deconfigured) => Some(None),
+            Some(dhcpv4::Event::Configured(c)) => {
+                let lease = c.packet.as_ref().and_then(|p| DhcpRepr::parse(p).ok()).and_then(|r| r.lease_duration);
+                Some(Some((c.address, c.router, c.dns_servers.iter().map(|d| oct(*d)).collect::<Vec<_>>(), c.server.address, lease)))
+            }
+        };
+        match ev {
+            None => {}
+            Some(None) => {
+                self.iface.update_ip_addrs(|a| a.retain(|c| !matches!(c, IpCidr::Ipv4(_))));
+                self.iface.routes_mut().remove_default_ipv4_route();
+                if self.ip != [0; 4] { self.event(String::from("dhcp: lease lost")); }
+                self.ip = [0; 4];
+                put!(ip, [0; 4]);
+            }
+            Some(Some((addr, router, dns, server, lease))) => {
+                self.iface.update_ip_addrs(|a| { a.retain(|c| !matches!(c, IpCidr::Ipv4(_))); let _ = a.push(IpCidr::Ipv4(addr)); });
+                match router { Some(r) => { let _ = self.iface.routes_mut().add_default_ipv4_route(r); } None => { self.iface.routes_mut().remove_default_ipv4_route(); } }
+                self.ip = oct(addr.address());
+                let router = router.map(oct).unwrap_or([0; 4]);
+                // Every resolver the server named (smoltcp keeps up to 3); the first is the one reported.
+                let dns_ip = dns.first().copied().unwrap_or([0; 4]);
+                self.dns = dns;
+                put!(prefix, addr.prefix_len() as u32);
+                put!(router, router);
+                put!(dns, self.dns_manual.map_or(dns_ip, |m| m.0));
+                put!(server, oct(server));
+                put!(lease, lease.unwrap_or(ipc::NO_LEASE));
+                fence(Ordering::SeqCst);
+                put!(ip, self.ip);
+                self.event(format!("dhcp: lease {}/{} from {}, router {}, dns {}, {} (smoltcp dhcpv4 in netd)", ip_str(&self.ip), addr.prefix_len(), ip_str(&oct(server)),
+                    ip_str(&router), ip_str(&dns_ip), lease.map(|l| format!("{} h", l / 3600)).unwrap_or_else(|| String::from("no lease time"))));
+            }
+        }
+    }
+
+    /// Polls until `f` gives an answer or `ms` pass, sleeping until smoltcp's next timer or a kernel wake-up.
+    fn until<T>(&mut self, ms: u64, mut f: impl FnMut(&mut Self) -> Option<T>) -> Option<T> {
+        let end = uptime_ms() + ms;
+        loop {
+            self.poll();
+            if let Some(v) = f(self) { return Some(v); }
+            let t = uptime_ms();
+            if t > end { return None; }
+            let delay = self.iface.poll_delay(now(), &self.sockets).map_or(5, |d| d.total_millis()).clamp(1, 5);
+            let mut b: Msg = [0; s::MSG_MAX + 4];
+            wait_kernel(delay.min(end - t + 1), &mut b);
+        }
+    }
+
+    fn remember(&mut self, name: &str, six: bool, addrs: Vec<Addr>, secs: u64) {
+        let key = name.to_ascii_lowercase();
+        self.dns_cache.retain(|c| c.name != key || c.six != six);
+        if self.dns_cache.len() >= DNS_CACHE { self.dns_cache.remove(0); }
+        self.dns_cache.push(Cached { name: key, six, addrs, until: uptime_ms() + secs * 1000 });
+    }
+
+    /// The resolvers asked, with their ports: the admin's, or those DHCP named.
+    fn resolvers(&self) -> Vec<([u8; 4], u16)> {
+        match self.dns_manual { Some(m) => vec![m], None => self.dns.iter().map(|d| (*d, netproto::dns::PORT)).collect() }
+    }
+
+    /// Addresses of `name` (A records, mapped, or with `six` AAAA records), the milliseconds the lookup took, and
+    /// the seconds left when it came from the cache.
+    fn resolve(&mut self, name: &str, six: bool) -> Result<(Vec<Addr>, u64, Option<u64>), String> {
+        if name.is_empty() || name.len() > 253 { return Err(String::from("bad name")); }
+        let key = name.to_ascii_lowercase();
+        let t = uptime_ms();
+        self.dns_cache.retain(|c| c.until > t);
+        if let Some(c) = self.dns_cache.iter().find(|c| c.name == key && c.six == six) {
+            self.dns_hits += 1;
+            if c.addrs.is_empty() { return Err(format!("{}: name not found (cached)", name)); }
+            return Ok((c.addrs.clone(), 0, Some((c.until - t) / 1000)));
+        }
+        let servers = self.resolvers();
+        if servers.is_empty() { return Err(String::from("no DNS server (DHCP did not provide one)")); }
+        self.dns_misses += 1;
+        // Two tries of 2.5 s, each with a fresh random id, going round the servers DHCP named; an answer that is not
+        // ours counts as no answer.
+        let mut last = String::new();
+        for attempt in 0..2 {
+            let (server, sport) = servers[attempt % servers.len()];
+            self.rng ^= self.rng << 13; self.rng ^= self.rng >> 7; self.rng ^= self.rng << 17;
+            let id = (self.rng >> 24) as u16;
+            let q = if six { netproto::dns::query6(id, name) } else { netproto::dns::query(id, name) }.map_err(|_| format!("bad name {}", name))?;
+            let reply = match self.udp_ask(server, sport, &q, 2500) { Ok(r) => r, Err(e) => { last = e; continue } };
+            // Both families read into one shape: addresses (IPv4 ones mapped) or a missing name.
+            let answer = if six {
+                netproto::dns::parse6(&reply, id, name).map(|a| match a {
+                    netproto::dns::Answer6::Addresses { addrs, ttl, .. } => Ok((addrs, ttl)),
+                    netproto::dns::Answer6::Missing { nxdomain, ttl } => Err((nxdomain, ttl)),
+                })
+            } else {
+                netproto::dns::parse(&reply, id, name).map(|a| match a {
+                    netproto::dns::Answer::Addresses { addrs, ttl, .. } => Ok((addrs.into_iter().map(netproto::filter::v4).collect(), ttl)),
+                    netproto::dns::Answer::Missing { nxdomain, ttl } => Err((nxdomain, ttl)),
+                })
+            };
+            match answer {
+                Ok(Ok((addrs, ttl))) => {
+                    // The records' own TTL, within a day; 0 means use once and keep nothing.
+                    let keep = (ttl as u64).min(DNS_TTL_MAX_S);
+                    if keep > 0 { self.remember(name, six, addrs.clone(), keep); }
+                    return Ok((addrs, uptime_ms() - t, None));
+                }
+                Ok(Err((nxdomain, ttl))) => {
+                    // RFC 2308: as long as the zone's SOA says, within an hour; without one, DNS_NEGATIVE_S.
+                    self.remember(name, six, Vec::new(), ttl.map_or(DNS_NEGATIVE_S, |t| (t as u64).min(DNS_NEGATIVE_MAX_S)));
+                    return Err(format!("{}: {}", name, if nxdomain { "name not found" } else if six { "no IPv6 address" } else { "no IPv4 address" }));
+                }
+                Err(netproto::dns::Error::Server(c)) => return Err(format!("{}: the DNS server answered with error {}", name, c)),
+                Err(e) => last = format!("unusable DNS answer: {:?}", e),
+            }
+        }
+        Err(format!("no DNS answer for {} within 5 s ({})", name, last))
+    }
+
+    fn udp_ask(&mut self, dst: [u8; 4], dport: u16, data: &[u8], ms: u64) -> Result<Vec<u8>, String> {
+        let mk = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 8], vec![0u8; 8192]);
+        let h = self.sockets.add(udp::Socket::new(mk(), mk()));
+        let lp = self.port();
+        let r = (|| {
+            let s = self.sockets.get_mut::<udp::Socket>(h);
+            s.bind(lp).map_err(|e| format!("bind: {:?}", e))?;
+            s.send_slice(data, (v4(dst), dport)).map_err(|e| format!("send: {:?}", e))?;
+            self.until(ms, |n| {
+                let s = n.sockets.get_mut::<udp::Socket>(h);
+                match s.recv() { Ok((b, m)) if m.endpoint.addr == v4(dst) && m.endpoint.port == dport => Some(b.to_vec()), _ => None }
+            }).ok_or_else(|| format!("no UDP reply from {}:{} within {} ms", ip_str(&dst), dport, ms))
+        })();
+        self.sockets.remove(h);
+        r
+    }
+
+    /// Opens a TCP connection, sends `req` and reads until the peer closes (at most `ipc::RESP_MAX` bytes kept).
+    fn tcp_exchange(&mut self, dst: [u8; 4], dport: u16, req: &[u8], ms: u64) -> Result<(Vec<u8>, u64, u64), String> {
+        let h = self.sockets.add(tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; 65535]), tcp::SocketBuffer::new(vec![0u8; 16384])));
+        let lp = self.port();
+        let t0 = uptime_ms();
+        let r = (|| {
+            {
+                let s = self.sockets.get_mut::<tcp::Socket>(h);
+                s.set_timeout(Some(Duration::from_millis(ms)));
+                s.connect(self.iface.context(), (v4(dst), dport), lp).map_err(|e| format!("connect: {:?}", e))?;
+            }
+            self.until(ms, |n| { let s = n.sockets.get_mut::<tcp::Socket>(h); if s.may_send() { Some(true) } else if !s.is_open() { Some(false) } else { None } })
+                .filter(|ok| *ok).ok_or_else(|| format!("connection to {}:{} refused or timed out", ip_str(&dst), dport))?;
+            let hs = uptime_ms() - t0;
+            let mut sent = 0;
+            let mut data = Vec::new();
+            let done = self.until(ms, |n| {
+                let s = n.sockets.get_mut::<tcp::Socket>(h);
+                if sent < req.len() && s.can_send() { sent += s.send_slice(&req[sent..]).unwrap_or(0); }
+                while s.can_recv() {
+                    let mut buf = [0u8; 4096];
+                    match s.recv_slice(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => { let keep = k.min(ipc::RESP_MAX - data.len()); data.extend_from_slice(&buf[..keep]); }
+                    }
+                }
+                if (!s.may_recv() && sent == req.len()) || !s.is_open() { Some(()) } else { None }
+            });
+            if done.is_none() && data.is_empty() { return Err(format!("no answer from {}:{} within {} ms", ip_str(&dst), dport, ms)); }
+            Ok((data, hs, uptime_ms() - t0))
+        })();
+        self.sockets.get_mut::<tcp::Socket>(h).close();
+        // Let the FIN go out, then free the socket.
+        let _ = self.until(200, |n| if n.sockets.get_mut::<tcp::Socket>(h).is_open() { None } else { Some(()) });
+        self.sockets.get_mut::<tcp::Socket>(h).abort();
+        self.poll();
+        self.sockets.remove(h);
+        r
+    }
+
+    /// Opens a program's connection; TCP starts connecting and the state comes with each receive.
+    fn sock_open(&mut self, proto: u64, dst: Addr, port: u16) -> Result<u32, String> {
+        if self.apps.len() >= APP_SOCKS { return Err(String::from("too many connections")); }
+        if port == 0 { return Err(String::from("bad address or port")); }
+        let to = match as_v4(&dst) {
+            Some(d) => {
+                if d == [0; 4] || d[0] == 127 || d[0] >= 224 { return Err(String::from("bad address or port")); }
+                if self.ip == [0; 4] { return Err(String::from("no network address yet")); }
+                v4(d)
+            }
+            None => {
+                // Not the unspecified address, loopback, multicast or an IPv4-compatible form.
+                if dst[..15] == [0; 15] || dst[0] == 0xff { return Err(String::from("bad address or port")); }
+                if self.ip6.is_none() && !ndp::is_link_local(&dst) { return Err(String::from("no IPv6 address yet")); }
+                IpAddress::Ipv6(Ipv6Address::from(dst))
+            }
+        };
+        let lp = self.port();
+        let (h, udp) = match proto {
+            ipc::SOCK_TCP => {
+                let mut s = tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; 65535]), tcp::SocketBuffer::new(vec![0u8; 32768]));
+                s.set_timeout(Some(Duration::from_millis(ipc::SOCK_CONNECT_MS)));
+                s.connect(self.iface.context(), (to, port), lp).map_err(|e| format!("connect: {:?}", e))?;
+                (self.sockets.add(s), None)
+            }
+            ipc::SOCK_UDP => {
+                let mk = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0u8; 32768]);
+                let mut s = udp::Socket::new(mk(), mk());
+                s.bind(lp).map_err(|e| format!("bind: {:?}", e))?;
+                (self.sockets.add(s), Some((to, port)))
+            }
+            _ => return Err(String::from("unknown protocol")),
+        };
+        let id = self.next_sock;
+        self.next_sock = self.next_sock.wrapping_add(1).max(1);
+        self.apps.push(AppSock { id, h, udp, any: false, listen: None, closing: None });
+        self.poll();
+        Ok(id)
+    }
+
+    fn new_id(&mut self) -> u32 {
+        let id = self.next_sock;
+        self.next_sock = self.next_sock.wrapping_add(1).max(1);
+        id
+    }
+
+    fn listener(&mut self, port: u16) -> Result<SocketHandle, String> {
+        let mut s = tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; 65535]), tcp::SocketBuffer::new(vec![0u8; 32768]));
+        s.listen(port).map_err(|e| format!("listen: {:?}", e))?;
+        Ok(self.sockets.add(s))
+    }
+
+    /// A program's listening socket on `port` (every address of this machine).
+    fn sock_listen(&mut self, proto: u64, port: u16) -> Result<u32, String> {
+        if self.apps.len() >= APP_SOCKS { return Err(String::from("too many connections")); }
+        if port == 0 { return Err(String::from("bad port")); }
+        let tcp_taken = self.serve.as_ref().is_some_and(|s| s.port == port) || self.apps.iter().any(|a| a.listen.as_ref().is_some_and(|l| l.0 == port));
+        let udp_taken = self.apps.iter().any(|a| a.any && self.sockets.get::<udp::Socket>(a.h).endpoint().port == port);
+        let (h, any, listen) = match proto {
+            ipc::SOCK_TCP => {
+                if tcp_taken { return Err(String::from("the port is in use")); }
+                let mut backlog = Vec::new();
+                for _ in 0..ipc::LISTEN_BACKLOG {
+                    match self.listener(port) { Ok(h) => backlog.push(h), Err(e) => { for h in backlog { self.sockets.remove(h); } return Err(e); } }
+                }
+                (backlog[0], false, Some((port, backlog)))
+            }
+            ipc::SOCK_UDP => {
+                if udp_taken { return Err(String::from("the port is in use")); }
+                let mk = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0u8; 32768]);
+                let mut s = udp::Socket::new(mk(), mk());
+                s.bind(port).map_err(|e| format!("bind: {:?}", e))?;
+                (self.sockets.add(s), true, None)
+            }
+            _ => return Err(String::from("unknown protocol")),
+        };
+        let id = self.new_id();
+        self.apps.push(AppSock { id, h, udp: None, any, listen, closing: None });
+        self.poll();
+        Ok(id)
+    }
+
+    /// A connection that reached a TCP listener: moved to a connection of its own, a new socket listening in
+    /// its place. (state, new id, peer).
+    fn sock_accept(&mut self, i: usize, room: bool) -> Result<(u64, u64, u64, Vec<u8>), String> {
+        let Some((port, backlog)) = self.apps[i].listen.clone() else { return Err(String::from("not listening")) };
+        // A handshake that failed leaves its socket closed: it listens again.
+        for &h in &backlog {
+            let s = self.sockets.get_mut::<tcp::Socket>(h);
+            if s.state() == tcp::State::Closed { let _ = s.listen(port); }
+        }
+        if !room || self.apps.len() >= APP_SOCKS { return Ok((ipc::SOCK_ST_LISTENING, 0, 0, Vec::new())); }
+        let Some(k) = backlog.iter().position(|&h| !matches!(self.sockets.get::<tcp::Socket>(h).state(), tcp::State::Listen | tcp::State::SynReceived)) else {
+            return Ok((ipc::SOCK_ST_LISTENING, 0, 0, Vec::new()));
+        };
+        let h = backlog[k];
+        let peer = self.sockets.get::<tcp::Socket>(h).remote_endpoint();
+        let fresh = self.listener(port)?;
+        let (peer_arg, peer_data) = peer.map_or((0, Vec::new()), |e| peer_words(e.addr, e.port));
+        let l = self.apps[i].listen.as_mut().unwrap();
+        l.1[k] = fresh;
+        self.apps[i].h = l.1[0];
+        let id = self.new_id();
+        self.apps.push(AppSock { id, h, udp: None, any: false, listen: None, closing: None });
+        self.poll();
+        Ok((ipc::SOCK_ST_ACCEPTED, id as u64, peer_arg, peer_data))
+    }
+
+    fn app(&self, id: u32) -> Result<usize, String> {
+        self.apps.iter().position(|s| s.id == id && s.closing.is_none()).ok_or_else(|| String::from("no such connection"))
+    }
+
+    fn sock_send(&mut self, id: u32, data: &[u8]) -> Result<usize, String> {
+        let i = self.app(id)?;
+        let (h, udp) = (self.apps[i].h, self.apps[i].udp);
+        if self.apps[i].listen.is_some() { return Err(String::from("a listening socket sends nothing")); }
+        if self.apps[i].any && udp.is_none() { return Err(String::from("no datagram received yet")); }
+        let n = match udp {
+            Some(to) => {
+                let s = self.sockets.get_mut::<udp::Socket>(h);
+                if !s.can_send() { 0 } else { s.send_slice(data, to).map_err(|e| format!("send: {:?}", e))?; data.len() }
+            }
+            None => {
+                let s = self.sockets.get_mut::<tcp::Socket>(h);
+                if !s.is_open() { return Err(String::from("the connection is closed")); }
+                if s.can_send() { s.send_slice(data).unwrap_or(0) } else { 0 }
+            }
+        };
+        self.poll();
+        Ok(n)
+    }
+
+    /// (state, bytes, peer) for a receive; `room` says whether a listener's owner may take another connection.
+    fn sock_recv(&mut self, id: u32, max: usize, room: bool) -> Result<(u64, Vec<u8>, u64, u64), String> {
+        self.poll();
+        let i = self.app(id)?;
+        if self.apps[i].listen.is_some() { let (st, nid, peer, d) = self.sock_accept(i, room)?; return Ok((st, d, nid, peer)); }
+        let (h, udp) = (self.apps[i].h, self.apps[i].udp);
+        let max = max.min(ipc::RESP_MAX);
+        if self.apps[i].any {
+            let s = self.sockets.get_mut::<udp::Socket>(h);
+            return match s.recv() {
+                Ok((b, m)) => {
+                    // An IPv6 sender's address comes before the datagram (`ipc::PEER_V6`).
+                    let (peer, mut data) = peer_words(m.endpoint.addr, m.endpoint.port);
+                    data.extend_from_slice(&b[..b.len().min(max)]);
+                    self.apps[i].udp = Some((m.endpoint.addr, m.endpoint.port));
+                    Ok((ipc::SOCK_ST_OPEN, data, 0, peer))
+                }
+                Err(_) => Ok((ipc::SOCK_ST_OPEN, Vec::new(), 0, 0)),
+            };
+        }
+        match udp {
+            Some((addr, port)) => {
+                let s = self.sockets.get_mut::<udp::Socket>(h);
+                // Only datagrams from the host and port the program named.
+                while let Ok((b, m)) = s.recv() {
+                    if m.endpoint.addr == addr && m.endpoint.port == port { return Ok((ipc::SOCK_ST_OPEN, b[..b.len().min(max)].to_vec(), 0, 0)); }
+                }
+                Ok((ipc::SOCK_ST_OPEN, Vec::new(), 0, 0))
+            }
+            None => {
+                let s = self.sockets.get_mut::<tcp::Socket>(h);
+                let mut data = Vec::new();
+                while data.len() < max && s.can_recv() {
+                    let mut buf = [0u8; 4096];
+                    let want = (max - data.len()).min(buf.len());
+                    match s.recv_slice(&mut buf[..want]) { Ok(0) | Err(_) => break, Ok(k) => data.extend_from_slice(&buf[..k]) }
+                }
+                let state = s.state();
+                let st = if state == tcp::State::SynSent || state == tcp::State::SynReceived { ipc::SOCK_ST_OPENING }
+                    else if s.may_recv() || s.can_recv() { ipc::SOCK_ST_OPEN }
+                    else if matches!(state, tcp::State::CloseWait | tcp::State::LastAck | tcp::State::TimeWait | tcp::State::Closing) { ipc::SOCK_ST_EOF }
+                    // Refused, reset or timed out.
+                    else if state == tcp::State::Closed { ipc::SOCK_ST_CLOSED }
+                    else { ipc::SOCK_ST_EOF };
+                Ok((st, data, 0, 0))
+            }
+        }
+    }
+
+    /// Closes a program's connection: TCP sends FIN and lingers briefly, UDP goes at once.
+    fn sock_close(&mut self, id: u32) {
+        let Some(i) = self.apps.iter().position(|s| s.id == id) else { return };
+        let now = uptime_ms();
+        if self.apps[i].listen.is_some() {
+            let (_, backlog) = self.apps.remove(i).listen.unwrap();
+            for &h in &backlog { self.sockets.get_mut::<tcp::Socket>(h).abort(); }
+            self.poll();
+            for h in backlog { self.sockets.remove(h); }
+            return;
+        }
+        if self.apps[i].any { let h = self.apps.remove(i).h; self.sockets.remove(h); self.poll(); return; }
+        match self.apps[i].udp {
+            Some(_) => { let h = self.apps.remove(i).h; self.sockets.remove(h); }
+            None => { self.sockets.get_mut::<tcp::Socket>(self.apps[i].h).close(); self.apps[i].closing = Some(now); }
+        }
+        self.poll();
+    }
+
+    /// Frees closed program connections once their FIN exchange is done (or the linger time passed).
+    fn sock_tidy(&mut self) {
+        let now = uptime_ms();
+        let mut i = 0;
+        while i < self.apps.len() {
+            let a = &self.apps[i];
+            if let Some(at) = a.closing {
+                let s = self.sockets.get_mut::<tcp::Socket>(a.h);
+                if !s.is_open() || now.saturating_sub(at) > ipc::SOCK_LINGER_MS {
+                    s.abort();
+                    let h = self.apps.remove(i).h;
+                    self.poll();
+                    self.sockets.remove(h);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    // ------------------------------------------------------------ IPv6 (SLAAC; smoltcp does neighbour discovery)
+    fn v6_addrs(&mut self) {
+        let (ll, g) = (self.ll6, self.ip6.map(|x| x.0));
+        self.iface.update_ip_addrs(|a| {
+            a.retain(|c| matches!(c, IpCidr::Ipv4(_)));
+            let _ = a.push(IpCidr::new(IpAddress::Ipv6(Ipv6Address::from(ll)), 64));
+            if let Some(g) = g { let _ = a.push(IpCidr::new(IpAddress::Ipv6(Ipv6Address::from(g)), 64)); }
+        });
+    }
+
+    /// Router solicitations until a router answers (three, four seconds apart), the last advertisement seen, and
+    /// the end of the address's valid lifetime.
+    fn v6_step(&mut self) {
+        let t = uptime_ms();
+        if let Some(f) = self.rings.ra.take() {
+            if let Some(a) = ndp::parse_advert(&f) {
+                if !self.ra_seen { self.event(format!("ipv6: router {} advertised (lifetime {} s)", addr_str(&a.router), a.lifetime_s)); }
+                self.ra_seen = true;
+                if let Some((addr, valid)) = a.slaac(self.mac) {
+                    let new = self.ip6.map(|x| x.0) != Some(addr);
+                    self.ip6 = Some((addr, t + valid as u64 * 1000));
+                    if new { self.v6_addrs(); self.event(format!("ipv6: address {}/64 from the router's prefix", addr_str(&addr))); }
+                }
+                if a.lifetime_s > 0 && self.router6 != Some(a.router) {
+                    let _ = self.iface.routes_mut().add_default_ipv6_route(Ipv6Address::from(a.router));
+                    self.router6 = Some(a.router);
+                } else if a.lifetime_s == 0 && self.router6 == Some(a.router) {
+                    self.iface.routes_mut().remove_default_ipv6_route();
+                    self.router6 = None;
+                }
+            }
+        }
+        if !self.ra_seen && self.rs_sent < 3 && t >= self.rs_at + 4000 {
+            let f = ndp::router_solicitation(self.mac, &self.ll6);
+            self.rings.send(&f);
+            self.rs_sent += 1;
+            self.rs_at = t;
+        }
+        if let Some((a, until)) = self.ip6 { if t > until { self.ip6 = None; self.v6_addrs(); self.event(format!("ipv6: address {} expired", addr_str(&a))); } }
+    }
+
+    /// The IPv6 state for `net`: link-local, address, router (one a line, empty when there is none).
+    fn v6_text(&self) -> Vec<u8> {
+        let mut t = format!("{}\n", addr_str(&self.ll6));
+        t.push_str(&format!("{}\n", self.ip6.map(|x| addr_str(&x.0)).unwrap_or_default()));
+        t.push_str(&format!("{}\n", self.router6.map(|r| addr_str(&r)).unwrap_or_default()));
+        t.into_bytes()
+    }
+
+    fn ping6(&mut self, dst: [u8; 16], seq: u16) -> Option<u64> {
+        let src = if ndp::is_link_local(&dst) { self.ll6 } else { self.ip6.map(|x| x.0)? };
+        let (s6, d6) = (Ipv6Address::from(src), Ipv6Address::from(dst));
+        let mk = || icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 4], vec![0u8; 1024]);
+        let h = self.sockets.add(icmp::Socket::new(mk(), mk()));
+        let ident = 0x4156;
+        let caps = ChecksumCapabilities::default();
+        let t0 = uptime_ms();
+        let ok = (|| {
+            let s = self.sockets.get_mut::<icmp::Socket>(h);
+            s.bind(icmp::Endpoint::Ident(ident)).ok()?;
+            let payload = b"AuroraOS ping6 (smoltcp icmp)";
+            let repr = Icmpv6Repr::EchoRequest { ident, seq_no: seq, data: payload };
+            let mut buf = vec![0u8; repr.buffer_len()];
+            repr.emit(&s6, &d6, &mut Icmpv6Packet::new_unchecked(&mut buf[..]), &caps);
+            s.send_slice(&buf, IpAddress::Ipv6(d6)).ok()?;
+            self.until(1000, |n| {
+                let s = n.sockets.get_mut::<icmp::Socket>(h);
+                let (b, from) = s.recv().ok()?;
+                if from != IpAddress::Ipv6(d6) { return None; }
+                let p = Icmpv6Packet::new_checked(b).ok()?;
+                match Icmpv6Repr::parse(&d6, &s6, &p, &caps).ok()? { Icmpv6Repr::EchoReply { seq_no, .. } if seq_no == seq => Some(()), _ => None }
+            })
+        })();
+        self.sockets.remove(h);
+        ok.map(|_| uptime_ms() - t0)
+    }
+
+    fn ping(&mut self, dst: [u8; 4], seq: u16) -> Option<u64> {
+        let mk = || icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 4], vec![0u8; 1024]);
+        let h = self.sockets.add(icmp::Socket::new(mk(), mk()));
+        let ident = 0x4155;
+        let caps = ChecksumCapabilities::default();
+        let t0 = uptime_ms();
+        let ok = (|| {
+            let s = self.sockets.get_mut::<icmp::Socket>(h);
+            s.bind(icmp::Endpoint::Ident(ident)).ok()?;
+            let payload = b"AuroraOS ping (smoltcp icmp)";
+            let repr = Icmpv4Repr::EchoRequest { ident, seq_no: seq, data: payload };
+            let mut buf = vec![0u8; repr.buffer_len()];
+            repr.emit(&mut Icmpv4Packet::new_unchecked(&mut buf[..]), &caps);
+            s.send_slice(&buf, v4(dst)).ok()?;
+            self.until(1000, |n| {
+                let s = n.sockets.get_mut::<icmp::Socket>(h);
+                let (b, from) = s.recv().ok()?;
+                if from != v4(dst) { return None; }
+                let p = Icmpv4Packet::new_checked(b).ok()?;
+                match Icmpv4Repr::parse(&p, &caps).ok()? { Icmpv4Repr::EchoReply { seq_no, .. } if seq_no == seq => Some(()), _ => None }
+            })
+        })();
+        self.sockets.remove(h);
+        ok.map(|_| uptime_ms() - t0)
+    }
+
+    // ------------------------------------------------------------ HTTP server
+    fn start_server(&mut self, port: u16) -> Result<(), String> {
+        if port == 0 { return Err(String::from("bad port")); }
+        if self.apps.iter().any(|a| a.listen.as_ref().is_some_and(|l| l.0 == port)) { return Err(String::from("a program listens on that port")); }
+        self.stop_server();
+        let mut conns: Vec<Conn> = Vec::new();
+        for _ in 0..6 {
+            let mut s = tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; 8192]), tcp::SocketBuffer::new(vec![0u8; 65535]));
+            if let Err(e) = s.listen(port) {
+                for c in conns.drain(..) { self.sockets.remove(c.h); }
+                return Err(format!("listen: {:?}", e));
+            }
+            conns.push(Conn { h: self.sockets.add(s), req: Vec::new(), out: Vec::new(), sent: 0, closing: false, peer: String::new(), waiting: None });
+        }
+        self.serve = Some(Server { port, conns, hits: 0 });
+        put!(serve_hits, 0);
+        put!(serve_port, port as u32);
+        Ok(())
+    }
+
+    fn stop_server(&mut self) {
+        if let Some(s) = self.serve.take() {
+            for c in s.conns { self.sockets.get_mut::<tcp::Socket>(c.h).abort(); self.sockets.remove(c.h); }
+            self.poll();
+        }
+        put!(serve_port, 0);
+    }
+
+    /// Asks the kernel for the file at `path` (one request at a time); the answer arrives in the fetch buffer.
+    fn ask_file(&mut self, path: &str) -> Option<u32> {
+        if get!(fetch_ack) != self.fetch_seq { return None; }
+        let mut p = [0u8; ipc::PATH_MAX];
+        let b = path.as_bytes();
+        let n = b.len().min(ipc::PATH_MAX);
+        p[..n].copy_from_slice(&b[..n]);
+        put!(fetch_path, p);
+        put!(fetch_len, n as u32);
+        self.fetch_seq = self.fetch_seq.wrapping_add(1);
+        fence(Ordering::SeqCst);
+        put!(fetch_seq, self.fetch_seq);
+        ring_kernel();
+        Some(self.fetch_seq)
+    }
+
+    /// The kernel's answer to fetch `seq`, once it is there: status, content type, body.
+    fn file_answer(&self, seq: u32) -> Option<(u16, String, Vec<u8>)> {
+        if get!(fetch_ack) != seq { return None; }
+        fence(Ordering::SeqCst);
+        let status = get!(fetch_status).min(999) as u16;
+        let len = (get!(fetch_body) as usize).min(ipc::FETCH_MAX);
+        let ct = get!(fetch_ctype);
+        let cl = ct.iter().position(|&c| c == 0).unwrap_or(ct.len());
+        // A content type is a header value: printable ASCII only, so the kernel cannot split the header.
+        let ctype: String = ct[..cl].iter().filter(|c| (0x20..0x7F).contains(*c)).map(|&c| c as char).collect();
+        let body = unsafe { core::slice::from_raw_parts(self.fetch_base, len) }.to_vec();
+        Some((status, ctype, body))
+    }
+
+    fn serve_step(&mut self) {
+        let Some(mut srv) = self.serve.take() else { return };
+        for i in 0..srv.conns.len() {
+            let h = srv.conns[i].h;
+            {
+                let c = &mut srv.conns[i];
+                let s = self.sockets.get_mut::<tcp::Socket>(h);
+                if s.state() == tcp::State::TimeWait { s.abort(); }
+                if !s.is_open() && c.waiting.is_none() {
+                    let _ = s.listen(srv.port);
+                    c.req.clear(); c.out.clear(); c.sent = 0; c.closing = false; c.peer.clear();
+                    continue;
+                }
+                if c.peer.is_empty() { if let Some(ep) = s.remote_endpoint() { c.peer = format!("{}", ep); } }
+                while c.out.is_empty() && c.waiting.is_none() && s.can_recv() {
+                    let mut buf = [0u8; 2048];
+                    match s.recv_slice(&mut buf) { Ok(0) | Err(_) => break, Ok(k) => c.req.extend_from_slice(&buf[..k]) }
+                }
+            }
+            // A file the kernel is reading for this connection.
+            if let Some((method, path, seq)) = srv.conns[i].waiting.clone() {
+                let Some((status, ctype, body)) = self.file_answer(seq) else { continue };
+                srv.conns[i].waiting = None;
+                self.answer(&mut srv, i, &method, &path, status, &ctype, body);
+            } else if srv.conns[i].out.is_empty() && !srv.conns[i].closing {
+                let c = &srv.conns[i];
+                let complete = c.req.windows(4).any(|w| w == b"\r\n\r\n");
+                if complete || c.req.len() > 8192 {
+                    let text = String::from_utf8_lossy(&c.req).into_owned();
+                    let line = text.lines().next().unwrap_or("");
+                    let mut it = line.split(' ');
+                    let (method, path) = (String::from(it.next().unwrap_or("")), String::from(it.next().unwrap_or("/")));
+                    const TXT: &str = "text/plain; charset=utf-8";
+                    if c.req.len() > 8192 { self.answer(&mut srv, i, &method, &path, 431, TXT, b"request too large\n".to_vec()); }
+                    else if method != "GET" && method != "HEAD" { self.answer(&mut srv, i, &method, &path, 405, TXT, b"only GET and HEAD\n".to_vec()); }
+                    else if let Some(seq) = self.ask_file(&path) { srv.conns[i].waiting = Some((method, path, seq)); }
+                } else if self.sockets.get_mut::<tcp::Socket>(h).state() == tcp::State::CloseWait {
+                    self.sockets.get_mut::<tcp::Socket>(h).close(); // peer went away without a request
+                    srv.conns[i].closing = true;
+                }
+            }
+            let c = &mut srv.conns[i];
+            let s = self.sockets.get_mut::<tcp::Socket>(h);
+            if !c.out.is_empty() && c.sent < c.out.len() && s.can_send() {
+                c.sent += s.send_slice(&c.out[c.sent..]).unwrap_or(0);
+                if c.sent == c.out.len() { s.close(); c.closing = true; }
+            }
+        }
+        put!(serve_hits, srv.hits);
+        self.serve = Some(srv);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn answer(&mut self, srv: &mut Server, i: usize, method: &str, path: &str, status: u16, ctype: &str, body: Vec<u8>) {
+        let reason = match status { 200 => "OK", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 413 => "Content Too Large", 431 => "Request Header Fields Too Large", _ => "Error" };
+        let c = &mut srv.conns[i];
+        c.out = format!("HTTP/1.0 {} {}\r\nServer: AuroraOS/0.9 (smoltcp)\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", status, reason, ctype, body.len()).into_bytes();
+        if method != "HEAD" { c.out.extend_from_slice(&body); }
+        srv.hits += 1;
+        // The path is the visitor's: only printable characters reach the log, and not too many.
+        let shown: String = path.chars().filter(|ch| !ch.is_control()).take(200).collect();
+        let m: String = method.chars().filter(|ch| ch.is_ascii_alphabetic()).take(16).collect();
+        let l = format!("http: {} {} {} -> {} ({} bytes)", c.peer, m, shown, status, body.len());
+        self.lines.push_back((ipc::LOG_HTTP, l));
+    }
+
+    fn publish(&mut self) {
+        put!(dns_hits, self.dns_hits);
+        put!(dns_misses, self.dns_misses);
+        while self.lines.len() > 64 { self.lines.pop_front(); }
+        let base = get!(log_addr) as *mut u8;
+        while !self.lines.is_empty() && get!(log_wr).wrapping_sub(get!(log_rd)) < ipc::LOG_SLOTS as u32 {
+            let (kind, l) = self.lines.pop_front().unwrap();
+            let k = get!(log_wr);
+            let mut slot = [0u8; ipc::LOG_BYTES];
+            slot[0] = kind;
+            let b = l.as_bytes();
+            let n = b.len().min(ipc::LOG_BYTES - 1);
+            slot[1..1 + n].copy_from_slice(&b[..n]);
+            unsafe { core::ptr::copy_nonoverlapping(slot.as_ptr(), base.add((k as usize % ipc::LOG_SLOTS) * ipc::LOG_BYTES), ipc::LOG_BYTES) };
+            fence(Ordering::SeqCst);
+            put!(log_wr, k.wrapping_add(1));
+        }
+    }
+
+    /// Carries out the kernel's request, if there is a new one.
+    fn request(&mut self, done: &mut u32, req: *const u8, resp: *mut u8) {
+        let seq = get!(req_seq);
+        if seq == *done { return; }
+        fence(Ordering::SeqCst);
+        let (op, a, b, c) = (get!(req_op), get!(req_a), get!(req_b), get!(req_c));
+        let len = (get!(req_len) as usize).min(ipc::REQ_MAX);
+        let payload = unsafe { core::slice::from_raw_parts(req, len) }.to_vec();
+        let ms = c.clamp(1, 30_000);
+        let r: Result<(u64, u64, u64, Vec<u8>), String> = match op {
+            ipc::OP_RESOLVE => match core::str::from_utf8(&payload) {
+                Err(_) => Err(String::from("bad name")),
+                Ok(name) => {
+                    let six = a & 1 != 0;
+                    self.resolve(name, six).map(|(addrs, ms, left)| (ms, left.map_or(0, |l| l + 1), 0,
+                        if six { addrs.concat() } else { addrs.iter().filter_map(as_v4).collect::<Vec<_>>().concat() }))
+                }
+            },
+            ipc::OP_DNS_SERVER => {
+                let (addr, port) = (ipc::arg_addr(a), b as u16);
+                self.dns_manual = (addr != [0; 4]).then_some((addr, if port == 0 { netproto::dns::PORT } else { port }));
+                self.dns_cache.clear();
+                // The resolver reported to the kernel is the one asked.
+                put!(dns, self.dns_manual.map_or(self.dns.first().copied().unwrap_or([0; 4]), |m| m.0));
+                let t = match self.dns_manual {
+                    Some((d, p)) => format!("dns: the admin's resolver {}:{} in place of DHCP's", ip_str(&d), p),
+                    None => format!("dns: back to DHCP's resolvers ({})", self.dns.iter().map(ip_str).collect::<Vec<_>>().join(", ")),
+                };
+                self.event(t.clone());
+                Ok((0, 0, 0, t.into_bytes()))
+            },
+            ipc::OP_UDP => self.udp_ask(ipc::arg_addr(a), b as u16, &payload, ms).map(|d| (0, 0, 0, d)),
+            ipc::OP_TCP => self.tcp_exchange(ipc::arg_addr(a), b as u16, &payload, ms).map(|(d, hs, total)| (hs, total, 0, d)),
+            ipc::OP_PING => self.ping(ipc::arg_addr(a), b as u16).map(|ms| (ms, 0, 0, Vec::new())).ok_or_else(|| String::from("no reply")),
+            ipc::OP_PING6 => match <[u8; 16]>::try_from(&payload[..payload.len().min(16)]) {
+                Err(_) => Err(String::from("bad address")),
+                Ok(dst) => self.ping6(dst, b as u16).map(|ms| (ms, 0, 0, Vec::new()))
+                    .ok_or_else(|| String::from(if self.ip6.is_none() && !ndp::is_link_local(&dst) { "no IPv6 address yet" } else { "no reply" })),
+            },
+            ipc::OP_V6 => Ok((self.ip6.is_some() as u64, 0, 0, self.v6_text())),
+            ipc::OP_SERVE => self.start_server(b as u16).map(|_| (0, 0, 0, Vec::new())),
+            ipc::OP_UNSERVE => { self.stop_server(); Ok((0, 0, 0, Vec::new())) }
+            ipc::OP_DNS_LIST => {
+                let t = uptime_ms();
+                let mut out = String::new();
+                for e in self.dns_cache.iter().filter(|e| e.until > t) {
+                    let a: Vec<String> = e.addrs.iter().map(addr_str).collect();
+                    out.push_str(&format!("{}\t{}\t{}\t{}\n", e.name, a.join(","), (e.until - t) / 1000, if e.six { "AAAA" } else { "A" }));
+                }
+                Ok((self.dns_hits, self.dns_misses, 0, out.into_bytes()))
+            }
+            ipc::OP_DNS_FLUSH => { self.dns_cache.clear(); Ok((0, 0, 0, Vec::new())) }
+            ipc::OP_VPN => self.vpn_request(a, b, &payload),
+            ipc::OP_SOCK_OPEN => {
+                // An IPv6 address comes as the payload, b = 0.
+                let dst = match <[u8; 16]>::try_from(&payload[..]) { Ok(x) if b == 0 => x, _ => netproto::filter::v4(ipc::arg_addr(b)) };
+                self.sock_open(a, dst, c as u16).map(|id| (id as u64, 0, 0, Vec::new()))
+            }
+            ipc::OP_SOCK_SEND => self.sock_send(a as u32, &payload).map(|n| (n as u64, 0, 0, Vec::new())),
+            ipc::OP_SOCK_RECV => self.sock_recv(a as u32, b as usize, c != 0).map(|(st, d, nid, peer)| (st, nid, peer, d)),
+            ipc::OP_SOCK_LISTEN => self.sock_listen(a, c as u16).map(|id| (id as u64, 0, 0, Vec::new())),
+            ipc::OP_SOCK_CLOSE => { self.sock_close(a as u32); Ok((0, 0, 0, Vec::new())) }
+            _ => Err(String::from("unknown request")),
+        };
+        let (status, vals, data) = match r { Ok((x, y, z, d)) => (ipc::ST_OK, (x, y, z), d), Err(e) => (ipc::ST_ERR, (0, 0, 0), e.into_bytes()) };
+        let n = data.len().min(ipc::RESP_MAX);
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), resp, n) };
+        put!(resp_status, status);
+        put!(resp_len, n as u32);
+        put!(resp_a, vals.0);
+        put!(resp_b, vals.1);
+        put!(resp_c, vals.2);
+        fence(Ordering::SeqCst);
+        put!(resp_seq, seq);
+        *done = seq;
+        ring_kernel();
+    }
+}
+
+// ---------------------------------------------------------------- the WireGuard tunnel
+/// The tunnel's side of smoltcp: IP packets (no link layer) queued in both directions.
+struct WgDev { rx: alloc::collections::VecDeque<Vec<u8>>, tx: alloc::collections::VecDeque<Vec<u8>> }
+struct WgRx(Vec<u8>);
+struct WgTx<'a>(&'a mut alloc::collections::VecDeque<Vec<u8>>);
+impl phy::RxToken for WgRx { fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R { f(&self.0) } }
+impl phy::TxToken for WgTx<'_> {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R { let mut b = vec![0u8; len]; let r = f(&mut b); if self.0.len() < 64 { self.0.push_back(b); } r }
+}
+impl phy::Device for WgDev {
+    type RxToken<'b> = WgRx where Self: 'b;
+    type TxToken<'b> = WgTx<'b> where Self: 'b;
+    fn receive(&mut self, _: Instant) -> Option<(WgRx, WgTx<'_>)> { let p = self.rx.pop_front()?; Some((WgRx(p), WgTx(&mut self.tx))) }
+    fn transmit(&mut self, _: Instant) -> Option<WgTx<'_>> { Some(WgTx(&mut self.tx)) }
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut c = DeviceCapabilities::default();
+        c.medium = Medium::Ip;
+        c.max_transmission_unit = ipc::VPN_MTU;
+        c
+    }
+}
+
+/// A WireGuard tunnel to one peer (netd is always the initiator): its own smoltcp interface and sockets, and the
+/// UDP socket on the network that carries it.
+struct Vpn {
+    conf: wgproto::WgConf,
+    tun: wgproto::Tunnel,
+    udp: SocketHandle,
+    iface: Interface,
+    dev: WgDev,
+    sockets: SocketSet<'static>,
+    sent: u64, received: u64, refused: u64, last_error: String,
+    handshake_at: Option<u64>, said_up: bool,
+}
+
+/// 32 bytes from the kernel's generator, for ephemeral keys.
+fn fresh_keys() -> wgproto::Fresh {
+    let mut b = [0u8; 36];
+    let _ = random(&mut b);
+    wgproto::Fresh { ephemeral: b[..32].try_into().unwrap(), index: u32::from_le_bytes(b[32..].try_into().unwrap()) }
+}
+/// The wall clock for handshake timestamps (TAI64N): Unix seconds and the milliseconds of uptime past them.
+fn tai64n() -> (u64, u32) { let (ms, secs) = clock_page().unwrap_or((uptime_ms(), 0)); (secs, (ms % 1000) as u32 * 1_000_000) }
+
+impl Net {
+    fn vpn_request(&mut self, a: u64, b: u64, payload: &[u8]) -> Result<(u64, u64, u64, Vec<u8>), String> {
+        match a {
+            ipc::VPN_UP => {
+                let text = core::str::from_utf8(payload).map_err(|_| String::from("the configuration is not text"))?;
+                let conf = wgproto::parse_conf(text)?;
+                self.vpn_down();
+                let mk = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 32], vec![0u8; 65535]);
+                let udp = self.sockets.add(udp::Socket::new(mk(), mk()));
+                let lp = self.port();
+                self.sockets.get_mut::<udp::Socket>(udp).bind(lp).map_err(|e| format!("bind: {:?}", e))?;
+                let mut dev = WgDev { rx: Default::default(), tx: Default::default() };
+                let mut cfg = Config::new(HardwareAddress::Ip);
+                cfg.random_seed = self.rng;
+                let mut iface = Interface::new(cfg, &mut dev, now());
+                let (addr, len) = conf.address;
+                iface.update_ip_addrs(|x| { let _ = x.push(IpCidr::new(v4(addr), len)); });
+                // Everything the interface sends goes to the tunnel; the allowed networks decide what may.
+                let _ = iface.routes_mut().add_default_ipv4_route(Ipv4Address::from(addr));
+                let tun = wgproto::Tunnel::new(wgproto::Config { private: conf.private, peer_public: conf.peer_public, psk: conf.psk, keepalive_s: conf.keepalive_s }, self.rng as u32);
+                let (ep, port) = conf.endpoint;
+                let line = format!("vpn: up, address {}/{}, peer {}:{}, {} allowed network(s), local UDP port {}", ip_str(&addr), len, ip_str(&ep), port, conf.allowed.len(), lp);
+                self.vpn = Some(Vpn { conf, tun, udp, iface, dev, sockets: SocketSet::new(Vec::new()), sent: 0, received: 0, refused: 0, last_error: String::new(), handshake_at: None, said_up: false });
+                // Start the handshake now rather than with the first packet.
+                let out = { let v = self.vpn.as_mut().unwrap(); v.tun.initiate(uptime_ms(), tai64n(), fresh_keys()) };
+                self.vpn_send(&[out]);
+                self.event(line.clone());
+                Ok((0, 0, 0, line.into_bytes()))
+            }
+            ipc::VPN_DOWN => { let was = self.vpn.is_some(); self.vpn_down(); Ok((was as u64, 0, 0, Vec::new())) }
+            ipc::VPN_STATUS => {
+                let Some(v) = self.vpn.as_ref() else { return Ok((0, 0, 0, b"vpn: down".to_vec())) };
+                let t = uptime_ms();
+                let (ep, port) = v.conf.endpoint;
+                let session = match (v.tun.status(t), v.handshake_at) {
+                    (Some((age, n)), _) => format!("session {} s old, {} message(s) sent on it", age / 1000, n),
+                    (None, Some(h)) => format!("no session (last handshake {} s ago)", (t - h) / 1000),
+                    (None, None) => String::from("no handshake yet"),
+                };
+                let mut l = format!("vpn: up, address {}/{}, peer {}:{}, {}\nvpn: {} packet(s) sent, {} received, {} refused, {} handshake(s) started",
+                    ip_str(&v.conf.address.0), v.conf.address.1, ip_str(&ep), port, session, v.sent, v.received, v.refused, v.tun.handshakes);
+                if !v.last_error.is_empty() { l.push_str(&format!("\nvpn: last problem: {}", v.last_error)); }
+                Ok((v.tun.established() as u64, 0, 0, l.into_bytes()))
+            }
+            ipc::VPN_PING => {
+                if self.vpn.is_none() { return Err(String::from("the VPN is down")); }
+                self.vpn_ping(ipc::arg_addr(b)).map(|ms| (ms, 0, 0, Vec::new())).ok_or_else(|| String::from("no reply through the tunnel"))
+            }
+            _ => Err(String::from("unknown VPN request")),
+        }
+    }
+
+    fn vpn_down(&mut self) {
+        if let Some(v) = self.vpn.take() {
+            self.sockets.remove(v.udp);
+            self.event(format!("vpn: down after {} packet(s) sent and {} received", v.sent, v.received));
+        }
+    }
+
+    fn vpn_send(&mut self, datagrams: &[Vec<u8>]) {
+        let Some(v) = self.vpn.as_ref() else { return };
+        let (ep, port) = v.conf.endpoint;
+        let s = self.sockets.get_mut::<udp::Socket>(v.udp);
+        for d in datagrams { let _ = s.send_slice(d, (v4(ep), port)); }
+    }
+
+    /// Moves traffic between the tunnel's interface and the UDP socket, and runs the protocol's timers.
+    fn vpn_step(&mut self) {
+        let Some(v) = self.vpn.as_mut() else { return };
+        let t = uptime_ms();
+        let (ep, port) = v.conf.endpoint;
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        // Datagrams from the peer (and only from it).
+        loop {
+            let s = self.sockets.get_mut::<udp::Socket>(v.udp);
+            let Ok((d, meta)) = s.recv() else { break };
+            if meta.endpoint.addr != v4(ep) || meta.endpoint.port != port { v.refused += 1; continue; }
+            let was = v.tun.established();
+            match v.tun.receive(d, t) {
+                Ok((got, answer)) => {
+                    out.extend(answer);
+                    if !was && v.tun.established() || d.first() == Some(&wgproto::MSG_RESPONSE) { v.handshake_at = Some(t); }
+                    if let wgproto::Received::Packet(mut p) = got {
+                        // The IP header's length drops the padding; the source must be an allowed network.
+                        let len = if p.len() >= 20 && p[0] >> 4 == 4 { u16::from_be_bytes([p[2], p[3]]) as usize } else { 0 };
+                        let src = if p.len() >= 20 { [p[12], p[13], p[14], p[15]] } else { [0; 4] };
+                        if len >= 20 && len <= p.len() && v.conf.allowed.iter().any(|n| wgproto::in_net(src, *n)) && v.dev.rx.len() < 64 {
+                            p.truncate(len);
+                            v.dev.rx.push_back(p);
+                            v.received += 1;
+                        } else { v.refused += 1; }
+                    }
+                }
+                Err(e) => { v.refused += 1; v.last_error = format!("{:?} message from the peer", e); }
+            }
+        }
+        v.iface.poll(now(), &mut v.dev, &mut v.sockets);
+        // Packets the tunnel's interface sends: only to allowed networks.
+        while let Some(p) = v.dev.tx.pop_front() {
+            let dst = if p.len() >= 20 { [p[16], p[17], p[18], p[19]] } else { [0; 4] };
+            if !v.conf.allowed.iter().any(|n| wgproto::in_net(dst, *n)) { v.refused += 1; continue; }
+            out.extend(v.tun.send(&p, t, tai64n(), fresh_keys));
+            v.sent += 1;
+        }
+        out.extend(v.tun.tick(t, tai64n(), fresh_keys));
+        let up = v.tun.established();
+        let said = core::mem::replace(&mut v.said_up, up);
+        let line = (up && !said).then(|| format!("vpn: handshake with {}:{} complete (WireGuard, wgproto in netd)", ip_str(&ep), port));
+        if !out.is_empty() {
+            let s = self.sockets.get_mut::<udp::Socket>(v.udp);
+            for d in &out { let _ = s.send_slice(d, (v4(ep), port)); }
+            self.iface.poll(now(), &mut Phy(&mut self.rings), &mut self.sockets);
+        }
+        if let Some(l) = line { self.event(l); }
+    }
+
+    /// An ICMP echo through the tunnel: the round trip in ms.
+    fn vpn_ping(&mut self, dst: [u8; 4]) -> Option<u64> {
+        let mk = || icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 4], vec![0u8; 1024]);
+        let ident = 0x5747;
+        let h = self.vpn.as_mut()?.sockets.add(icmp::Socket::new(mk(), mk()));
+        let caps = ChecksumCapabilities::default();
+        let t0 = uptime_ms();
+        let ok = (|| {
+            let v = self.vpn.as_mut()?;
+            let s = v.sockets.get_mut::<icmp::Socket>(h);
+            s.bind(icmp::Endpoint::Ident(ident)).ok()?;
+            let repr = Icmpv4Repr::EchoRequest { ident, seq_no: 1, data: b"AuroraOS ping through WireGuard" };
+            let mut buf = vec![0u8; repr.buffer_len()];
+            repr.emit(&mut Icmpv4Packet::new_unchecked(&mut buf[..]), &caps);
+            s.send_slice(&buf, v4(dst)).ok()?;
+            self.until(3000, |n| {
+                let s = n.vpn.as_mut()?.sockets.get_mut::<icmp::Socket>(h);
+                let (b, from) = s.recv().ok()?;
+                if from != v4(dst) { return None; }
+                let p = Icmpv4Packet::new_checked(b).ok()?;
+                matches!(Icmpv4Repr::parse(&p, &caps).ok()?, Icmpv4Repr::EchoReply { seq_no: 1, .. }).then_some(())
+            })
+        })();
+        if let Some(v) = self.vpn.as_mut() { v.sockets.remove(h); }
+        ok.map(|_| uptime_ms() - t0)
+    }
+}
+
+fn main() -> i32 {
+    // Nothing but the console, memory and messages from here on; anything else ends the process.
+    let _ = restrict(s::ALLOW_CONSOLE | s::ALLOW_MEMORY | s::ALLOW_IPC, true);
+    let stack = map(STACK_BYTES, false) as u64;
+    let top = (stack + STACK_BYTES as u64) & !15;
+    unsafe { core::arch::asm!("mov rsp, {0}", "call {1}", "ud2", in(reg) top, in(reg) run as extern "C" fn() -> !, options(noreturn)) }
+}
+
+extern "C" fn run() -> ! {
+    let mut b: Msg = [0; s::MSG_MAX + 4];
+    // The start message: the adapter's MAC address (6 bytes), then a random seed (8 bytes).
+    let (mac, seed) = loop {
+        let (k, n) = wait_kernel(1000, &mut b);
+        if k == ipc::MSG_START && n >= 15 {
+            let m = &b[4..4 + n];
+            break ([m[1], m[2], m[3], m[4], m[5], m[6]], u64::from_le_bytes(m[7..15].try_into().unwrap()));
+        }
+    };
+    let ctl_bytes = (core::mem::size_of::<Ctl>() + 4095) & !4095;
+    unsafe { CTL = map(ctl_bytes, true) as *mut Ctl };
+    let rx = map(ipc::RING_BYTES, true);
+    let tx = map(ipc::RING_BYTES, true);
+    let req = map(ipc::REQ_MAX, true);
+    let resp = map(ipc::RESP_MAX, true);
+    let fetch = map(ipc::FETCH_MAX, true);
+    let log = map(ipc::LOG_SLOTS * ipc::LOG_BYTES, true);
+    put!(rx_addr, rx as u64);
+    put!(tx_addr, tx as u64);
+    put!(req_addr, req as u64);
+    put!(resp_addr, resp as u64);
+    put!(fetch_addr, fetch as u64);
+    put!(log_addr, log as u64);
+    put!(lease, ipc::NO_LEASE);
+    put!(version, ipc::VERSION);
+    put!(state, ipc::STATE_STARTING);
+    // Taken before the kernel learns where the block is: a request it posts from then on is
+    // answered, even one that arrives while the interface is still being set up.
+    let mut done = get!(req_seq);
+    fence(Ordering::SeqCst);
+    put!(magic, ipc::MAGIC);
+    Line::new().s("netd: ctl ").h(ctl() as u64).say();
+
+    let mut rings = Rings { rx, tx, tx_full: 0, ra: None };
+    let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
+    cfg.random_seed = seed;
+    let iface = Interface::new(cfg, &mut Phy(&mut rings), now());
+    let mut sockets = SocketSet::new(Vec::new());
+    let dhcp = sockets.add(dhcpv4::Socket::new());
+    let mut net = Net { rings, iface, sockets, dhcp, dns: Vec::new(), dns_manual: None, rng: seed | 1, ip: [0; 4], dns_cache: Vec::new(), dns_hits: 0, dns_misses: 0,
+        next_port: 49152 + (seed as u16 & 0x3FFF), serve: None, lines: alloc::collections::VecDeque::new(), fetch_base: fetch, fetch_seq: 0, vpn: None,
+        apps: Vec::new(), next_sock: 1, mac, ll6: ndp::link_local(mac), ip6: None, router6: None, rs_sent: 0, rs_at: 0, ra_seen: false };
+    net.v6_addrs();
+    put!(state, ipc::STATE_READY);
+    loop {
+        net.poll();
+        net.v6_step();
+        net.serve_step();
+        net.request(&mut done, req, resp);
+        net.sock_tidy();
+        net.poll();
+        net.publish();
+        let delay = net.iface.poll_delay(now(), &net.sockets).map_or(IDLE_MS, |d| d.total_millis()).clamp(1, IDLE_MS);
+        // A connection waiting for a file or with data still to send is looked at again soon.
+        let busy = net.serve.as_ref().is_some_and(|s| s.conns.iter().any(|c| c.waiting.is_some() || (c.sent < c.out.len())))
+            || net.apps.iter().any(|a| a.closing.is_some());
+        wait_kernel(if busy { delay.min(5) } else { delay }, &mut b);
+    }
+}

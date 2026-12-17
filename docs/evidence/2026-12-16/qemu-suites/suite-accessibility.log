@@ -1,0 +1,13 @@
+shot keyboard-full-focus
+shot keyboard-full-clear
+shot keyboard-full-zoom-off
+shot keyboard-full-zoom-2x
+  magnifier 2x: 100.0% of sampled pixels match the scaled screen
+shot keyboard-full-zoom-back
+shot keyboard-ps2-focus
+shot keyboard-ps2-clear
+shot keyboard-ps2-zoom-off
+shot keyboard-ps2-zoom-2x
+  magnifier 2x: 100.0% of sampled pixels match the scaled screen
+shot keyboard-ps2-zoom-back
+KEYBOARD ACCESSIBILITY AND CONSOLE ABI SMOKE PASSED

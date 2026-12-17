@@ -1,0 +1,29 @@
+# The system configuration store; posts every change through notifyd and logs it with logd.
+[service]
+name = "configd"
+exec = "configd"
+ready = "notify"
+ready_timeout_ms = 15000
+
+[deps]
+requires = ["notifyd"]
+wants = ["logd"]
+after = ["logd"]
+
+[restart]
+policy = "always"
+max = 5
+
+[activation]
+endpoints = ["config"]
+
+[caps]
+grant = ["ipc:notify", "ipc:log"]
+
+[health]
+interval_s = 15
+timeout_ms = 5000
+
+[limits]
+memory_mb = 16
+calls = ["console", "memory", "ipc"]

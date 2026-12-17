@@ -75,6 +75,20 @@ impl PowerCore {
     pub fn assertions(&self) -> &AssertionTable {
         &self.table
     }
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+    /// Change the policy at run time (settings). A new hook deadline applies from the next sleep notice.
+    pub fn config_mut(&mut self) -> &mut Config {
+        &mut self.cfg
+    }
+    /// Clients registered for lifecycle notices.
+    pub fn hooks(&self) -> usize {
+        self.hooks.len()
+    }
+    pub fn source(&self) -> PowerSource {
+        self.source
+    }
 
     /// Drain the actions produced since the last call.
     pub fn take_actions(&mut self) -> Vec<Action> {

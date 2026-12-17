@@ -244,6 +244,8 @@ pub struct Video {
     pub presented: u64,
     pub dropped: u64,
     pub max_skew_us: u64,
+    /// The picture that was presented latest (index in presentation order).
+    pub latest_frame: usize,
 }
 
 fn first_slice(kind: Kind, b: &[u8]) -> bool {
@@ -251,6 +253,9 @@ fn first_slice(kind: Kind, b: &[u8]) -> bool {
     if kind == Kind::H264 { matches!(h & 31, 1 | 5) && b.get(1).is_some_and(|b| b & 0x80 != 0) }
     else { (h >> 1) <= 31 && b.get(2).is_some_and(|b| b & 0x80 != 0) }
 }
+
+/// Pictures kept decoded ahead (the one waiting to be shown and the next).
+const AHEAD: usize = 2;
 
 impl Video {
     pub fn open(file: &[u8], format: Kind) -> Result<Self> {
@@ -277,7 +282,7 @@ impl Video {
         }
         let codec = Codec::new(kind, shape);
         Ok(Self { kind, has_muted_audio, audio, shape, nals, pts, duration_us, codec, next: 0, eof: false,
-            queue: VecDeque::new(), shown: 0, presented: 0, dropped: 0, max_skew_us: 0 })
+            queue: VecDeque::new(), shown: 0, presented: 0, dropped: 0, max_skew_us: 0, latest_frame: 0 })
     }
 
     pub fn description(&self) -> String {
@@ -294,14 +299,17 @@ impl Video {
         self.presented = 0;
         self.dropped = 0;
         self.max_skew_us = 0;
+        self.latest_frame = 0;
     }
 
     pub fn ready(&self) -> bool { !self.queue.is_empty() }
     pub fn finished(&self) -> bool { self.eof && self.queue.is_empty() }
 
-    /// Keep decoder work per desktop tick bounded, even before first output.
+    /// Keep decoder work per desktop tick bounded, even before first output. One picture is decoded ahead of
+    /// the one waiting to be shown, so a picture that falls due is presented at once instead of waiting for its
+    /// own decode (and the sound refill of the same step).
     pub fn pump(&mut self, file: &[u8]) -> Result<()> {
-        if self.eof || self.ready() { return Ok(()); }
+        if self.eof || self.queue.len() >= AHEAD { return Ok(()); }
         for _ in 0..4 {
             let Some(r) = self.nals.get(self.next) else {
                 match &mut self.codec {
@@ -335,7 +343,7 @@ impl Video {
                 }
             }
             if self.shown + self.queue.len() > self.pts.len() { return Err(bad("extra decoded picture")); }
-            if self.ready() { break; }
+            if self.queue.len() >= AHEAD { break; }
         }
         Ok(())
     }
@@ -353,7 +361,8 @@ impl Video {
         }
         if let Some(p) = latest {
             self.presented += 1;
-            self.max_skew_us = self.max_skew_us.max(clock.saturating_sub(self.pts[self.shown - 1]));
+            let late = clock.saturating_sub(self.pts[self.shown - 1]);
+            if late > self.max_skew_us { self.max_skew_us = late; self.latest_frame = self.shown - 1; }
             p.rgb(self.shape, pixels).map(Some)
         } else { Ok(None) }
     }

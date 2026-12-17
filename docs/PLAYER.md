@@ -1,8 +1,10 @@
 # Tutorial: playing media files in the Player
 
-The Player is AuroraOS's built-in app for sound, video and still pictures. Decoding and
-playback run in the kernel (`kernel/src/player.rs` with the `aurora-media`
-crate), and sound goes out through the Intel HD Audio driver. This page shows
+The Player is AuroraOS's built-in app for sound, video and still pictures. Files are
+parsed and decoded outside the kernel, in the `mediad` program (ring 3, the
+`aurora-media` crate); the kernel (`kernel/src/player.rs`) only moves its sound to
+the Intel HD Audio driver and its pictures to the screen. See
+[the decoder process](#the-decoder-process) below. This page shows
 how to make a file the Player can open, get it onto the machine, play it and
 read what the Player tells you.
 
@@ -163,3 +165,35 @@ picture-to-sound gap (AVI with audio) or presentation delay (native video).
   against FFmpeg reference frames. `ONLY=player BOOT=media ./scripts/qemu-test.sh`
   exercises the desktop Player in QEMU. Native video is not verified on a
   physical PC.
+
+## The decoder process
+
+Every file the Player opens gets its own `mediad` process:
+
+- It runs as the media account (uid 902), which owns no files, with a system-call
+  filter that leaves it the console, memory and messages only. It cannot open files,
+  start programs, use the network or reach devices.
+- The kernel copies the file into a buffer `mediad` mapped for it (at most 32 MiB),
+  then `mediad` parses it and reports the tracks, or the reason it cannot play them.
+- While playing, `mediad` writes 48 kHz stereo sound into a 512 KiB ring and pictures
+  into two slots. On every pass of the desktop loop the kernel moves whole pages of
+  sound to the HD Audio stream, carries out start, pause and stop requests, and copies
+  the newest picture after checking its size. The shared layout is in
+  `abi/mediaipc.rs`.
+- Closing the Player, opening another file or a decoder fault ends the process. If a
+  crafted file breaks a decoder, `mediad` ends and the Player shows "the decoder
+  stopped"; the kernel keeps running.
+
+Timing: `mediad` is built for `userland/x86_64-aurora-user-sse.json`, a variant of the
+user target with SSE2 (the kernel saves each task's SSE state), so AAC, the H.264 SIMD
+kernels and colour conversion use hardware floating point; the other user programs stay
+soft-float. Once the card plays, `mediad` decodes sound one page (21 ms) per step while more
+than 8 pages are queued and up to 4 when fewer are, so a picture that falls due does not
+wait behind a long refill. A picture still reaches the screen only on the kernel's next
+desktop pass. In QEMU the AAC clips stay just under the test's 50 ms presentation-delay
+limit (43 to 46 ms in the last run); passes of 200 ms and more while another window has
+focus make pictures late, and `mediad` and the kernel log such stalls (`one step took`,
+`between two passes`, `the sound position stood still`).
+
+Limits: the kernel still copies every picture (one copy more than before). Opening waits for
+`mediad` to parse the file, as the in-kernel player did.

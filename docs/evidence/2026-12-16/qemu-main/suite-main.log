@@ -1,0 +1,154 @@
+shot 22-signin
+shot 23-signin-wrong
+shot 01-desktop
+shot 02-terminal
+shot 08-processes
+shot 09-isolation
+shot 10-hardware
+shot 11-usb-net
+[limit] DNS (boot1): this host cannot resolve example.com, so the guest's answer is not checked (LOCAL_DNS=1 tests DNS offline)
+shot 13-network
+shot 14-smp
+shot 03-dragged
+shot 04-find
+shot 05-notes
+status: find=false query="report" sel=0 focus=Notes wins=Terminal,Files,Notes user=alice cursor=789,755 locked=false theme=light (250 ms, 1 rect(s), 1024 kpx)
+shot 24-files-dark
+shot 26-files-light
+shot 27-signin-bob
+shot 06-boot2
+shot 12-resized
+shot 07-closed
+qemu exited after power off
+shot 15-legacy-usb
+  ehci: 57 interrupts delivered
+  uhci: 57 interrupts delivered
+qemu exited after Shut Down on the sign-in screen
+monitor during sleep: VM status: paused (suspended)
+[limit] S3 resume (boot4): firmware cold-booted on QEMU 8; resume checks skipped (S3_STRICT=1 to fail)
+http /welcome.txt 200 Welcome to the Public folder. Everyone can read files here; 
+http /Reports/ 200
+http report 200
+http /../home/alice/notes.md 403
+http /%2e%2e/home/alice/notes.md 403
+http /nothing-here.txt 404
+http parallel: [200, 200, 200, 200]
+shot 18-http-server
+shot 17-open-source
+host gzip.decompress: match
+unlock (Argon2id under TCG) took about 1.1 s
+shot 19-security
+shot 25-toast
+shot 20-locked
+shot 21-escrow-lockout
+host aurafs raw: encrypted yes (XChaCha20-Poly1305)  stored 221 bytes | f2f1e48524a2ccd71f42ad97afc99ecfcd94d24a298f533830927e6a7eff67bf6d117b7bae84e41e58dccd63f8b72d6967bd0100f56f33fe3aa4165a2f599e93
+host aurafs cat (no key): aurafs: /home/alice/notes.md: Locked
+host fsck.fat -n (after six boots): target/nvme-part.img: 6 files, 6/122974 clusters
+shot 29-volumes
+shot 30-files-disks
+shot 31-find-disk
+host fsck.fat -n (after AuroraOS edits): target/nvme-part.img: 8 files, 8/122974 clusters
+host mtype: First line from AuroraOS | Second line
+host mdir: Projects, Read me first.txt, notes copy.md, Trip photos, Holiday plan 2027.md, Notes from Aurora.md, Budget 2027.csv
+shot 32-disks-terminal
+shot 33-files-media
+host e2fsck -fn: Linux_Home: 315/16384 files (0.6% non-contiguous), 2370/16384 blocks
+host debugfs cat: Written by AuroraOS on ext4
+host fsck.exfat -n: target/usb-exfat.img: clean. directories 2, files 2
+shot 34-player-video
+host: video 100 presented, 0 dropped, max skew 30 ms, 0 audio underruns
+shot 35-player-audio
+host: wav (1, 2, 48000, 192000) 673992 frames
+host: audio out matches decoded track, SNR 124.4 dB over 3 s
+host: HDA avc.mp4 waveform 61.3 dB against FFmpeg
+host: HDA hevc-aac.mp4 waveform 104.7 dB against FFmpeg
+shot 36-virtio-signin
+host: 36-virtio-signin: 39% of the screen lit
+shot 37-virtio-drivers
+host: 37-virtio-drivers: 59% of the screen lit
+shot 38-virtio-restarted
+host: 38-virtio-restarted: 59% of the screen lit
+[limit] S3 resume (boot10): firmware cold-booted on QEMU 8; resume checks skipped (S3_STRICT=1 to fail)
+host aurafs cat: Welcome to the Public folder.
+Everyone can read files here; each person edits only their own. 
+--- boot 2 serial (filtered) ---
+[info] UEFI Secure Boot state unavailable or inconsistent
+AuroraOS 0.9.0 "Lumen"
+[ ok ] Kernel heap: guarded headers, red zones and poisoning on; self-test caught an overrun, a damaged header and a double free
+[ ok ] Kernel heap: slab caches for blocks up to 512 bytes in 11 size classes
+[ ok ] UEFI GOP 1280x800 BGR
+[ ok ] Heap 128 MiB at 0x33f6d000
+[ ok ] Exited boot services, 871 MiB usable
+[ ok ] Serial COM1 115200 8N1
+[ ok ] GDT + TSS loaded (double-fault stack)
+[ ok ] Paging: own PML4, 512 GiB identity-mapped
+[ ok ] Frames: 819 MiB of free RAM for page tables and programs' memory, apart from the 128 MiB kernel heap
+[ ok ] NX: EFER.NXE on; kernel image W^X, supervisor write protection; 2 AP/S3 trampoline exceptions
+[ ok ] KASLR: kernel image (9320 KiB) moved from 0x3c42a000 to 0xacac000 at boot; the firmware's copy is wiped
+[ ok ] SMEP on, SMAP on, UMIP on: the kernel cannot run or touch user pages directly
+[ ok ] Kernel hardening: random stack cookie, KCFI type checks on indirect calls; CET in this CPU: shadow stack no, IBT no (not enabled)
+[ ok ] ACPI BOCHS rev 2: 2 CPU(s), 1 I/O APIC, tables DSDT FACP APIC HPET MCFG WAET BGRT
+[ ok ] acpi: events on (SCI 9 polled, already in ACPI mode): power button; GPE0 64 bits at 0x620 (0 enabled by the firmware)
+[ ok ] acpi: no thermal zones, no batteries, no AC adapters, no lids, no fans, no power button devices declared in the DSDT/SSDTs
+[info] iommu: no DMAR table; ring-3 drivers can reach all memory by DMA
+[info] no TPM (no TPM2 ACPI table); measurements are logged only
+[ ok ] power: ACPI S3 sleep available (SLP_TYP 1, FACS 0x3fbdd000), wake by RTC alarm
+[ ok ] User paging policy: W^X and complete syscall buffer validation
+[ ok ] IDT loaded, int3 handled (1)
+[ ok ] PIC remapped, PIT timer 100 Hz (10 ticks)
+[ ok ] smp: local APIC timer calibrated, 625230 counts per 10 ms
+[ ok ] smp: cpu1 (APIC 1) online in long mode, LAPIC timer 100 Hz
+[ ok ] smp: cpu1 SMEP on, SMAP on, UMIP on, write protection on, NX on, same as cpu0
+[ ok ] smp: 2 CPU(s) online; user processes run on cpu1+, desktop on cpu0
+[ ok ] RTC 2026-12-15 23:08 (UTC+2)
+[ ok ] random: ChaCha20 DRBG seeded from the CPU generator mixed with the entropy pool (26 events, 0 jitter samples), fast key erasure
+[warn] test serial tracing enabled; do not enter real credentials or data
+[ ok ] crypto: Argon2id PINs, XChaCha20-Poly1305 files, X25519 escrow, Ed25519 programs (key 89ac50315276a3d3)
+[ ok ] PCI: 11 functions on 1 buses
+[ ok ] drivers: 00:1f.2 (ahci) interrupt: MSI vector 0x50, wakes pid 2
+[ ok ] drivers: started ahci for 00:1f.2 AHCI SATA controller as pid 2 (ring 3, built-in signed driver, 23152 bytes)
+[ ok ] drivers: pid 2 registered its storage mailbox (132 KiB DMA)
+[ ok ] ahci 00:1f.2: 2 disk(s), ready after 60 ms
+[ ok ]   sata0: QEMU HARDDISK 504 MiB (served by the ring-3 ahci driver)
+[ ok ]   sata2: QEMU HARDDISK 32 MiB (served by the ring-3 ahci driver)
+[ ok ] drivers: 00:02.0 (nvme) interrupt: MSI-X vector 0x51, wakes pid 3
+[ ok ] drivers: started nvme for 00:02.0 NVMe controller as pid 3 (ring 3, built-in signed driver, 20600 bytes)
+[ ok ] drivers: pid 3 registered its storage mailbox (132 KiB DMA)
+[ ok ] nvme 00:02.0: 1 disk(s), ready after 60 ms
+[ ok ] NVMe nvme0n1: QEMU NVMe Ctrl fw 8.2.2, 64 MiB (512 B LBAs), served by the ring-3 nvme driver
+[ ok ] drivers: 00:07.0 (hda) interrupt: MSI vector 0x52, wakes pid 4
+[ ok ] drivers: started hda for 00:07.0 HD Audio controller as pid 4 (ring 3, built-in signed driver, 39328 bytes)
+[ ok ] drivers: pid 4 registered its sound mailbox (644 KiB DMA)
+[ ok ] audio: HDA 1.0: 4 output / 4 input streams, codec mask 0b0001
+[ ok ] audio: codec 0 (1af4:0022): DAC node 2 -> line out pin node 3
+[ ok ] audio: capture: line in pin node 5 -> ADC node 4
+[ ok ] audio: 48 kHz 16-bit stereo output stream ready on line out (DMA ring 512 KiB, position-buffer clock, ring-3 hda driver, 50 ms)
+[info] pm: HD Audio 00:07.0 has no PCI power management capability; it stays on
+[ ok ] drivers: 00:03.0 (xhci) interrupt: MSI-X vector 0x53, wakes pid 5
+[ ok ] drivers: started xhci for 00:03.0 xHCI USB controller as pid 5 (ring 3, built-in signed driver, 84280 bytes)
+[ ok ] drivers: pid 5 registered its storage mailbox (132 KiB DMA)
+[ ok ] drivers: pid 5 registered its USB mailbox (8 KiB: input reports, device list)
+[ ok ] usb: xHCI 00:03.0: 5 device(s), served by the ring-3 xhci driver (90 ms)
+[ ok ] drivers: 00:04.0 (ehci) interrupt: INTx IRQ 11, wakes pid 6
+[ ok ] drivers: started ehci for 00:04.0 EHCI USB 2.0 controller as pid 6 (ring 3, built-in signed driver, 82448 bytes)
+[ ok ] drivers: pid 6 registered its storage mailbox (132 KiB DMA)
+[ ok ] drivers: pid 6 registered its USB mailbox (8 KiB: input reports, device list)
+[ ok ] usb: EHCI 00:04.0: 1 device(s), served by the ring-3 ehci driver (120 ms)
+[ ok ] drivers: 00:05.0 (uhci) interrupt: INTx IRQ 10, wakes pid 7
+[ ok ] drivers: started uhci for 00:05.0 UHCI USB 1.1 controller as pid 7 (ring 3, built-in signed driver, 82120 bytes)
+[ ok ] drivers: pid 7 registered its storage mailbox (132 KiB DMA)
+[ ok ] drivers: pid 7 registered its USB mailbox (8 KiB: input reports, device list)
+[ ok ] usb: UHCI 00:05.0: 2 device(s), served by the ring-3 uhci driver (700 ms)
+[ ok ] drivers: started ps2 for i8042 i8042 PS/2 keyboard and mouse controller as pid 8 (ring 3, built-in signed driver, 26488 bytes)
+[ ok ] drivers: pid 8 registered its USB mailbox (8 KiB: input reports, device list)
+[ ok ] ps2: i8042 keyboard and mouse on IRQ1/IRQ12, served by the ring-3 ps2 driver (20 ms)
+[ ok ] drivers: started lpt for lpt1 parallel printer port (LPT1) as pid 9 (ring 3, built-in signed driver, 6896 bytes)
+[ ok ] drivers: pid 9 registered its character-device mailbox (12 KiB rings)
+[ ok ] legacy: printer port LPT1 at 0x378, served by the ring-3 lpt driver (20 ms)
+[ ok ] legacy: no serial port COM2 at 0x2f8
+[ ok ] aurafs: mounted "Aurora Disk" v3, mount #2, journal 256 blocks
+[ ok ] Installed 85 user programs in /bin (ring 3, own add
+[limit] DNS (boot1): this host cannot resolve example.com, so the guest's answer is not checked (LOCAL_DNS=1 tests DNS offline)
+[limit] S3 resume (boot4): firmware cold-booted on QEMU 8; resume checks skipped (S3_STRICT=1 to fail)
+[limit] S3 resume (boot10): firmware cold-booted on QEMU 8; resume checks skipped (S3_STRICT=1 to fail)
+FAILURES: ['player: avc.mp4 had 0 underruns or excessive skew (62 ms)']

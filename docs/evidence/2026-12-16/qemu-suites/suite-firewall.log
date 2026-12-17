@@ -1,0 +1,5 @@
+http with deny tcp 80: 0
+http with allow tcp 80: 200
+http after netd restart: 200
+netd requests: 8 average 4045 us, worst 22219 us
+FIREWALL SMOKE PASSED

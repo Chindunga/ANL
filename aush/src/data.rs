@@ -2,12 +2,15 @@
 //! `miniz_oxide` DEFLATE and `crc32fast`, and SHA-256 digests from RustCrypto
 //! `sha2`. Output is byte-compatible with `gzip`/`gunzip`/`sha256sum`.
 use alloc::string::String;
+#[cfg(feature = "formats")]
 use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
 
+#[cfg(feature = "formats")]
 /// Largest file `unpack` will expand (protects the kernel heap).
 pub const MAX_UNPACKED: usize = 32 << 20;
 
+#[cfg(feature = "formats")]
 /// Wraps `data` in a gzip member. `name` goes into the FNAME field.
 pub fn gzip(data: &[u8], name: &str, mtime: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() / 2 + 64);
@@ -22,6 +25,7 @@ pub fn gzip(data: &[u8], name: &str, mtime: u32) -> Vec<u8> {
     out
 }
 
+#[cfg(feature = "formats")]
 /// Unpacks one gzip member, checking the CRC-32 and length trailer.
 /// Returns the data and the stored file name, if any.
 pub fn gunzip(gz: &[u8]) -> Result<(Vec<u8>, Option<String>), &'static str> {
@@ -54,7 +58,7 @@ pub fn gunzip(gz: &[u8]) -> Result<(Vec<u8>, Option<String>), &'static str> {
 
 pub fn sha256_hex(data: &[u8]) -> String { crate::users::hex(&Sha256::digest(data)) }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "formats"))]
 mod tests {
     use super::*;
     #[test]

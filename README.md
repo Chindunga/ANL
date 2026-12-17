@@ -1,4 +1,4 @@
-# AuroraOS 1.0 preview (on 0.9.0 "Lumen")
+# AuroraOS 1.0 preview (after 0.11.0 "Prism")
 
 A Rust operating system that boots on UEFI, takes over the machine and runs its
 own desktop. It has its own microkernel-style core with paging, a preemptive
@@ -51,7 +51,27 @@ seeded by RDRAND, and the kernel turns on NX, SMEP, SMAP and UMIP. 0.7 brought
 in smoltcp (TCP/IP and a small HTTP server for `/public`) and miniz_oxide +
 crc32fast for gzip. See [Security](#security).
 
-Verified on 2026-11-29 with rustc nightly 1.100, QEMU 10.2.1 and OVMF:
+Last checked on 2026-12-14, after a project-wide review, with QEMU 8.2.2 and OVMF
+2024.02 (no KVM). `cargo test` passes 253 host tests (305 on 2026-12-16; the
+measured baseline and its logs are in [BASELINE.md](docs/BASELINE.md)). The ten-boot
+`./scripts/qemu-test.sh` passes apart from three things this machine limits:
+- S3 resume: with this QEMU/OVMF pair the firmware never reaches the waking
+  vector and cold-boots instead, at older commits too. The test records a
+  `[limit]` for QEMU older than 10 and skips the resume checks;
+  `S3_STRICT=1` makes it a failure.
+- The public DNS lookup: the host has no resolver, so only the call is checked;
+  `LOCAL_DNS=1` tests DNS offline.
+- One Player check: an AAC clip's presentation delay was 52 ms against a 50 ms
+  limit (45 to 50 ms in other runs). This is emulation timing, and it is tight
+  on a slower or busier host.
+
+These suites also pass on the final build: `process`, `sysfuzz`, `sessions`,
+`elevation`, `accessibility` (with the magnifier), `attest` (with a developer
+package), `app-permissions`, and boot 10 three times in a row (the driver
+restart that failed about one run in three before the fix in
+[finding 13](docs/SECURITY-REVIEW.md#findings-and-fixes)).
+
+Earlier, on 2026-11-29, with rustc nightly 1.100, QEMU 10.2.1 and OVMF:
 `./scripts/qemu-test.sh` passes (ten boots; the tenth boots from the
 installation media with a virtio GPU and no VGA card, so everything on screen
 is shown by the user-mode `virtio-gpu` driver, which is also ended, restarted,
@@ -66,8 +86,48 @@ attached; the fourth boot sleeps and wakes twice, and every disk, including the 
 open-source components, including HTTP requests from the host; the sixth checks
 encryption at rest, Argon2id unlock, admin escrow, PIN lockout, signed and
 tampered programs, and NX/SMEP/SMAP), and
-`cargo test` passes (75 tests: 22 for the file system layer, 6 for the media
-decoders, and an Argon2id known-answer test against the argon2-cffi reference).
+the host tests include file system and media decoder tests and an Argon2id
+known-answer test against the argon2-cffi reference.
+
+## What's new since 0.11.0 (unreleased)
+
+Everything below runs in QEMU only; the full list is in [CHANGELOG.md](CHANGELOG.md), and
+[docs/GAPS.md](docs/GAPS.md) marks each item present, partial or missing against mature systems.
+
+- **Kernel interface (ABI 1.2 to 1.14):** processes and threads (`spawn`, `wait`, `thread`, `futex`), signals, process groups and
+  sessions, nice values and an admin-only real-time class, `mmap` with demand paging, copy-on-write, shared and file mappings,
+  huge pages and swap, channels, pipes and local sockets, per-process system-call filters (`restrict`) and path limits
+  (`unveil`), a clock page, `setuid` and an admin rights prompt. The [system-call reference](docs/SYSCALLS.md) is generated
+  from the table and checked against the running kernel.
+- **Services:** `initd` is pid 1, with dependencies, restart budgets, on-demand endpoints and timed jobs
+  ([Services](docs/SERVICES.md)). Crash reports go to `/var/log/crash/`.
+- **Drivers out of the kernel:** the AHCI SATA, NVMe, HD Audio, USB (xHCI, EHCI, UHCI) and PS/2 drivers now run in ring 3 (signed programs
+  built into the kernel image, confined by the IOMMU; a hot-plugged NVMe drive gets its own driver process). Disks, USB
+  sticks, keyboard and mouse reports and the sound ring are reached through checked mailboxes, and a driver crash is a
+  restart, not a kernel failure: the disk request that finds its driver gone brings it back and is sent again.
+  [USERSPACE-MIGRATION.md](docs/USERSPACE-MIGRATION.md) has what comes next (the network stack runs in the `netd` service, the parsers for foreign disks in `fsd`, and the sleep and wake policy in the `powerd` daemon; see [POWER.md](docs/POWER.md)).
+- **Storage:** block cache with read-ahead, asynchronous requests and an IO scheduler, access lists, extended attributes and
+  quotas, file locks and change watches, encrypted data disks with key rotation and secure erase, checks for every format,
+  TRIM, SMART, NVMe hot plug, and encrypted incremental backups (`backup`).
+- **Security:** labels and clearances, a forward-secure audit log, a TPM 2.0 driver with measured boot, remote attestation and
+  revocation lists, wider ASLR, stack canaries and KCFI in user programs, stack cookies, KCFI and KASLR in the kernel, kernel
+  heap red zones, media decoding in a sandboxed `mediad` process, VT-d DMA isolation for ring-3 drivers, fuzzing and a
+  [security review](docs/SECURITY-REVIEW.md).
+- **Hardware and power:** ACPI power and sleep buttons, thermal and battery discovery, idle and runtime power states, a
+  stateful firewall (connection tracking, inbound denied by default, rules by port and network both ways, kept across restarts) and a DNS cache.
+- **Apps and desktop:** package updates from signed deltas with rollback, third-party developer signing
+  ([App packages](docs/APP-PACKAGES.md)), a screen magnifier (Super+= / Super+- / Super+0) and fast user switching: a
+  second person signs in while the first person's session keeps running in the background (`sessions`).
+- **Application SDK (ABI 1.23):** third-party graphical apps are built on `appkit` and `aurora-sdk`. These give a
+  lifecycle, input, standard controls, a file dialog, the clipboard, notifications, appearance, sound, the network,
+  and drag and drop from Files with a one-time read ([SDK guide](docs/SDK.md)). There is a template and a sample
+  (`sdkdemo`), and the 1.x interface is pinned by a compatibility test.
+- **Desktop fundamentals:**
+  - A notification centre (click the clock): history, Do Not Disturb, and Reopen for apps that stopped.
+  - An Alt+Tab switcher with live previews.
+  - A clipboard that is emptied on lock and after 10 minutes; the Terminal pastes with Ctrl+V.
+  - Settings > Status shows the network, storage, updates and backups, with what to do about problems.
+  - Background sessions get a smaller CPU share.
 
 ## First-party apps and third-party components
 
@@ -88,7 +148,7 @@ selected `no_std` crates used with default features off:
 | [linked_list_allocator](https://crates.io/crates/linked_list_allocator) | 0.10 | MIT OR Apache-2.0 | kernel heap |
 | [fontdue](https://crates.io/crates/fontdue) | 0.9 | MIT OR Apache-2.0 OR Zlib | font rasterising |
 | [libm](https://crates.io/crates/libm) | 0.2 | MIT | float maths for the renderer |
-| [smoltcp](https://crates.io/crates/smoltcp) | 0.12 | 0BSD | the whole TCP/IP stack: ARP, IPv4, ICMP, UDP, TCP, DHCP and DNS clients (replaces the 0.6 hand-written stack) |
+| [smoltcp](https://crates.io/crates/smoltcp) | 0.12 | 0BSD | the whole TCP/IP stack: ARP, IPv4, ICMP, UDP, TCP, DHCP and DNS clients (replaces the 0.6 hand-written stack); runs in the ring-3 `netd` service, not in the kernel |
 | [argon2](https://crates.io/crates/argon2) (RustCrypto) | 0.5 | MIT OR Apache-2.0 | PIN hashing and key derivation (Argon2id v1.3, 19 MiB, 2 passes) |
 | [chacha20poly1305](https://crates.io/crates/chacha20poly1305), [chacha20](https://crates.io/crates/chacha20) (RustCrypto) | 0.10 / 0.9 | Apache-2.0 OR MIT | XChaCha20-Poly1305 file and key encryption; ChaCha20 DRBG |
 | [hkdf](https://crates.io/crates/hkdf), [sha2](https://crates.io/crates/sha2) (RustCrypto) | 0.12 / 0.10 | MIT OR Apache-2.0 | HKDF-SHA256 key separation; SHA-256 for `sum` and fingerprints |
@@ -123,32 +183,50 @@ and the [1.0 release checklist](docs/RELEASE-1.0.md).
 | Randomness | ChaCha20 generator with fast key erasure, requiring successful CPU RNG samples (`RDSEED` or `RDRAND`) before PCI device or account initialization. Reseeds before exceeding 64 KiB or 256 generation steps and stops rather than falling back to timestamps or deterministic bytes. |
 | Identifier privacy | The e1000 driver uses a new locally administered MAC on each boot. Normal media omits interactive terminal input and output from serial tracing, and storage bring-up no longer logs disk or AuraFS serials. |
 | Kernel | EFER.NXE: heap, stacks, MMIO, the framebuffer and user data/stack pages are no-execute; user code pages are read-only. CR4.SMEP, SMAP and UMIP on every CPU (the kernel reaches user memory only through its identity map). |
+| Kernel hardening | KASLR (the kernel moves itself to a random physical address at boot), a W^X kernel image, random stack cookies and KCFI type checks on indirect calls, and a kernel heap with guarded headers, red zones and poisoning. |
+| User programs | Signed before they load; 21 to 24 bits of address randomisation, stack canaries, KCFI and read-only RELRO. System-call filters (`restrict`), path limits (`unveil`) and sandbox profiles in app manifests. |
+| Packages | Signed by the build key or by a developer whose key the build key certified. A developer may only sign `<id>-...` packages within the permissions of their certificate, must declare a sandbox, and cannot hold a system id such as `aurora`. Revocation lists (generation-numbered, signed) can block a program, a package version or a developer. |
+| Labels and audit | Files take sensitivity labels and accounts a clearance; nothing is read above clearance or copied to a lower level. Sign-ins, account, permission, label, package, backup and volume changes go to an HMAC-chained, forward-secure audit log. |
+| Measured boot | With a TPM 2.0 the kernel measures itself, built-in programs, drivers, the revocation list and every program started; `attest <nonce>` returns a quote that `scripts/attest-verify.py` checks elsewhere. |
+| Isolation of risky code | Media files are parsed and decoded in a `mediad` process per file (ring 3, no files, sockets or devices). Display and Ethernet drivers run in ring 3; with an Intel VT-d IOMMU their devices reach only their own DMA buffers. |
+| Credentials in logs | PINs, passwords and passphrases typed as command arguments are kept out of Terminal echo, history and the diagnostic serial trace, and the PIN fields of the sign-in screen and the admin rights prompt are wiped after use. |
 
 ## Layout
 | Path | What |
 |---|---|
-| `kernel/` | UEFI entry, own page tables, GDT/TSS with ring 3 segments, IDT, PIC + PIT (100 Hz), scheduler and syscalls (`proc.rs`), ELF loader, ACPI, PCI, drivers (`drivers/`: AHCI, NVMe, xHCI, EHCI, UHCI, HD Audio; ATA PIO fallback), media playback (`player.rs`), smoltcp glue and HTTP server (`drivers/stack.rs`), PS/2 input, CMOS RTC, COM1, event loop |
+| `kernel/` | UEFI entry, own page tables, GDT/TSS with ring 3 segments, IDT, PIC + PIT (100 Hz), scheduler and syscalls (`proc.rs`), ELF loader, ACPI, PCI, drivers (`drivers/`: ACPI, PCI, TPM, the kernel side of the ring-3 network driver; ATA PIO fallback in `ata.rs`), the kernel side of ring-3 storage, sound and USB drivers (`ublk.rs`, `usnd.rs`, `uusb.rs`), media playback (`player.rs`), the network proxy and firewall (`drivers/stack.rs`; the smoltcp stack and HTTP server run in the ring-3 `netd` service), PS/2 scancode and packet decoding (`keyboard.rs`, `mouse.rs`; the i8042 itself is served by the ring-3 `ps2` driver through `ups2.rs`), CMOS RTC, COM1, event loop |
 | `userland/` | `aurora_rt` runtime (with `drv`, the user-mode driver interface) and the user programs installed in `/bin` (`hello`, `primes`, `ticker`, `spin`, `crash`) |
 | `userland/src/bin/virtio-gpu.rs`, `userland/drivers/`, `drvpack/` | The user-mode virtio-gpu driver, package metadata, and the package parser and ranking rules |
 | `kernel/src/udrv.rs` | User-mode driver host: installing from the media, device grants, the driver system calls, restarts |
 | `scripts/make-media.sh` | Builds the installation media: GPT + EFI System Partition with the kernel and the drivers |
 | `aurafs/` | AuraFS: `no_std` extent-based file system with ownership "spheres" (Private / Public / System), CRC-checked metadata, write-ahead journal and `check` (fsck). See `docs/AURAFS.md` |
-| `vfs/` | File system layer: one tree over AuraFS and the disks under `/media`, per-disk access rules, MBR/GPT partition scanning, file system detection, and drivers for FAT12/16/32 with long names, exFAT, ext2/3/4, NTFS, ISO 9660 and APFS (`vfs/src/`) |
+| `vfs/` | File system layer: one tree over AuraFS and the disks under `/media`, per-disk access rules, MBR/GPT partition scanning, file system detection, and drivers for FAT12/16/32 with long names, exFAT, ext2/3/4, NTFS, ISO 9660 and APFS (`vfs/src/`; the kernel runs these in the ring-3 `fsd` service, one process per volume, and keeps only AuraFS) |
 | `media/` | `aurora-media`: freestanding WAV, MP3, AVI/MJPEG, H.264/AVC and H.265/HEVC decoding, plus stereo conversion and presentation timing |
 | `aush/` | Aura Shell: the call list, accounts (`/etc/aura/users`), the first-boot FHS seed, and the session that runs commands |
 | `gfx/` | `no_std` renderer and window manager: SDF shapes, blur/glass, shadows, text, icons, windows (drag, edge resize, focus, minimise, maximise, close), Terminal, Files, Notes, Settings, Player, Find |
+| `appkit/`, `userland/sdk/` | The application SDK: controls, input, lifecycle and file dialog (host-tested), and the system side (the app runner, files, clipboard, notifications); see `docs/SDK.md` |
 | `udsp/` | Universal Directory Search Protocol: per-user index; authorisation happens before matching |
 | `tools/preview/` | Runs the real desktop + shell + AuraFS on the host (RAM disk) and writes `target/preview/*.ppm` |
 | `crypto/` | `aurora-crypto`: CSPRNG, AEAD, Argon2id/HKDF, sealed boxes, program signatures (thin wrappers over the crates above) |
 | `tools/aurafs-tool/` | `aurafs` host CLI: `mkfs`, `ls`, `cat`, `get`, `raw` (stored bytes, ciphertext for encrypted files), `tree`, `df` on disk images |
-| `tools/sign/` | `aurora-sign`: signs the user programs with the build key |
-| `docs/` | `DESIGN.md` (Aurora design language), `AURAFS.md` (on-disk format), `PLAYER.md` (Player tutorial), `DRIVERS.md` (user-mode drivers and the installation media), `screenshots/` (real QEMU captures) |
+| `tools/sign/` | `aurora-sign` signs the user programs with the build key; `aurora-revoke` makes revocation lists, `aurora-delta` package deltas, `aurora-dev` developer keys, certificates and signed packages, `aurora-update` signs and checks EFI update manifests |
+| `abi/` | Shared between the kernel and its tools: the system-call table (`syscall.rs`), console ABI, ELF loader and the `mediad` interface |
+| `apppkg/` | App packages: manifests, permissions, signatures, developer certificates, deltas and revocation lists |
+| `tpm2/` | `aurora-tpm2`: TPM 2.0 commands and replies for measured boot and attestation |
+| `boot-selector/` | The A/B boot selector (Secure Boot, TPM NV rollback counter); see `docs/BOOT-RECOVERY.md` |
+| `tools/abidoc/` | Generates `docs/SYSCALLS.md` from the system-call table |
+| `fuzz/` | libFuzzer targets for the parsers, file systems, media, packages, TPM replies, ELF loader and shell (see `docs/SECURITY-REVIEW.md`) |
+| `initd/` | Unified init and service manager core (`no_std`): units, dependency graph, restart policy, endpoints, and the AuroraOS adapter. The program is `userland/src/bin/initd.rs`, the demo units are in `userland/units/`. See `docs/SERVICES.md` |
+| `docs/` | `KERNEL.md` and `SYSCALLS.md` (kernel interface), `SECURITY-BASELINE.md` and `SECURITY-REVIEW.md`, `GAPS.md` (what is missing), `APP-PACKAGES.md`, `SERVICES.md`, `AURAFS.md` (on-disk format), `DRIVERS.md`, `USERSPACE-MIGRATION.md` (moving code out of ring 0), `BOOT-RECOVERY.md`, `ENROLLMENT.md`, `PLAYER.md`, `TASK-MANAGER.md`, `DESIGN.md`, `RELEASE-1.0.md`, `screenshots/` (real QEMU captures) |
 
 ## Setup
     curl -sSf https://sh.rustup.rs | sh -s -- -y
     rustup toolchain install nightly --component rust-src
     rustup target add --toolchain nightly x86_64-unknown-uefi x86_64-unknown-none
     sudo apt-get install qemu-system-x86 ovmf
+    # for scripts/qemu-test.py (host-side checks of the disks, media and TPM):
+    sudo apt-get install dosfstools mtools fdisk e2fsprogs ntfs-3g exfatprogs xorriso \
+        ffmpeg imagemagick tesseract-ocr swtpm swtpm-tools tpm2-tools
 
 ## Run
     cargo test -p aurafs -p aush -p udsp       # file system, shell and isolation tests
@@ -190,7 +268,7 @@ password does not. See [First-boot administrator enrollment](docs/ENROLLMENT.md)
 for the upgrade procedure and what to do if setup cannot continue.
 After sign-in, `enrol <name> <password>` adds standard users with private
 homes. Terminal credential arguments are visible while typing, although
-desktop history and echo omit them. Never enter real credentials or attach
+desktop history, echo and the diagnostic serial trace omit them. Never enter real credentials or attach
 real volumes when running serial-traced diagnostic media.
 
 ## Using the desktop
@@ -206,6 +284,10 @@ real volumes when running serial-traced diagnostic media.
 - Alt+Tab and Alt+Shift+Tab cycle through visible windows in a fixed order.
   Super+Up maximizes or restores the focused window, and Alt+F4 closes it.
   Use the shelf or Task Manager to restore minimized windows.
+- Super+= magnifies the screen (2x, 3x, 4x), Super+- steps back and Super+0
+  turns the magnifier off. The view follows the pointer and keeps the point
+  under it in place, so clicks land where they would unmagnified. It works on
+  the lock screen too ([screenshot](docs/screenshots/qemu-magnifier.png)).
 - Terminal: Tab completes call names, Up/Down recalls history, PageUp/PageDown
   scrolls.
 
@@ -219,6 +301,17 @@ For native console programs, see the [versioned console ABI](docs/NATIVE-CONSOLE
   toward the 0.8 lockout.
 - Super+L, clicking your avatar in the bar, `away` (alias `xlock`), waking from
   sleep, and 5 minutes without input all return to the sign-in screen.
+- Fast user switching: signing in as someone else on the sign-in screen keeps
+  the previous person's session running in the background (their shell,
+  programs, windows and Terminal, and their file key in memory), and gives the
+  new person a desktop of their own. Signing back in returns to the session as
+  it was left; output of background programs lands in their own Terminal.
+  Prompts for permission or admin rights reach only the person they belong to.
+  `sessions` lists who is signed in; the admin ends a background session with
+  `sessions end <user>`. Up to 4 sessions, while 40 MiB of kernel heap stay
+  free (a desktop takes 10-15 MiB); otherwise the old session is signed out
+  of the screen as before. Returning to a session that is already in the
+  background always works. `become` still switches inside one session.
 - Sleep, Restart and Shut Down are available on the sign-in screen without
   signing in, as on most desktops (anyone at the machine can pull the plug).
 - `theme dark` / `theme light` (alias `appearance`) switch Files, Notes and
@@ -307,6 +400,10 @@ held in a sorted table and resolved by binary search; dispatch is a single
 - A fault in a program (page fault, protection fault, invalid opcode, divide)
   ends only that program; the kernel reports it and carries on.
 - `end <pid>` works for the owner or the administrator only.
+- The kernel starts `initd`, the service manager, at boot as pid 1 under the
+  system account. It starts the units built into it in dependency order,
+  restarts them by policy and logs every state change to the kernel log;
+  `services` shows it. See [docs/SERVICES.md](docs/SERVICES.md).
 - System calls use `int 0x80` and reuse the call-list numbers:
 
 | No. | Syscall | Arguments |
@@ -320,7 +417,7 @@ held in a sorted table and resolved by binary search; dispatch is a single
 | `0x67` | read | buffer, capacity: wait for a console line |
 | `0x68` | call | request, reply: run one Aura call (the shell uses this) |
 | `0x69` | cpu | returns the CPU the caller runs on |
-| `0x80`-`0x85`, `0x88` | dev, cfg, map, dma, phys, screen, nic | user-mode drivers only; see [docs/DRIVERS.md](docs/DRIVERS.md) |
+| `0x80`-`0x85`, `0x88`, `0x89` | dev, cfg, map, dma, phys, screen, nic, blk | user-mode drivers only; see [docs/DRIVERS.md](docs/DRIVERS.md) |
 
 ## Hardware support
 Drivers are bound by PCI class at boot. "Verified" means exercised by
@@ -331,17 +428,17 @@ Drivers are bound by PCI class at boot. "Verified" means exercised by
 | Firmware | UEFI boot, GOP framebuffer, ACPI (RSDP, XSDT, MADT, FADT, FACS), ACPI reset and S5 power off | verified (tables parsed; `power` ends the QEMU process via S5; reboot uses the ACPI reset register, untested) |
 | Sleep | ACPI S3 suspend to RAM: FACS waking vector, RTC alarm wake (PM1 RTC_EN), then CPU tables, PIC, local APIC, PCI config, display mode, SATA/NVMe, all USB controllers, e1000 (new DHCP lease) and the APs are brought back | verified (QEMU reports the VM as suspended; it wakes on the RTC alarm; files, the user-mode shell on cpu1, DNS and the desktop work after wake; a daily schedule fired and woke 60 s later) |
 | Bus | PCI configuration space, BARs, bus mastering | verified |
-| SATA | AHCI with DMA, multiple ports | verified (root disk on `sata2`) |
-| NVMe | NVMe 1.x admin + I/O queues, namespace 1 | verified (identify, queues, block 0 probe) |
+| SATA | AHCI with DMA, multiple ports, driver in ring 3 | verified (root disk on `sata2`) |
+| NVMe | NVMe 1.x admin + I/O queues, namespace 1, multi-block reads, driver in ring 3 | verified (identify, queues, block 0 probe, hot plug) |
 | IDE | ATA PIO | fallback for legacy machines |
-| USB | xHCI (USB 2 and 3 ports), EHCI (USB 2 high speed), UHCI (USB 1.1), enumeration, descriptors | verified (all three controllers in one machine) |
+| USB | xHCI (USB 2 and 3 ports), EHCI (USB 2 high speed), UHCI (USB 1.1), enumeration, descriptors; all three drivers in ring 3 | verified (all three controllers in one machine) |
 | USB hubs | hub class: power, reset and enumerate downstream ports, nested hubs; xHCI route strings | verified (hubs on xHCI and UHCI with storage behind them; a keyboard behind a UHCI hub drives the desktop) |
 | USB input | HID boot keyboard and mouse | verified on xHCI, EHCI (mouse) and UHCI (keyboard behind a hub); the test drives the desktop through them |
 | USB storage | Mass storage, bulk-only, SCSI INQUIRY / READ CAPACITY / READ(10) / WRITE(10), unit-attention retry | verified: read on all three controllers, write on xHCI (exFAT stick checked by `fsck.exfat` afterwards) |
 | USB hot plug | xHCI port status change events: a stick plugged in is enumerated and mounted, a stick pulled out is unmounted | verified on an xHCI root port (QEMU `device_add` / `device_del`); not behind hubs, not on EHCI/UHCI |
-| Network | Intel e1000 (82540EM) driver running in ring 3, with smoltcp 0.12 on top: DHCP, ARP, ICMP echo, UDP, DNS (A records), TCP client (HTTP GET) and a TCP server (HTTP/1.0, 6 connections, `/public` only) | verified (`net ping`, `net dns example.com`, `net udp` to a host echo server, `net get` from a host web server; the host fetched files, a folder listing and 4 parallel requests from `net serve`, and `..` escapes were refused with 403) |
-| PS/2 | keyboard and mouse | verified |
-| Audio | Intel HD Audio: CORB/RIRB codec verbs, codec walk (output pin, DAC, optional mixer, amps, EAPD), 48 kHz 16-bit stereo output stream with a 512 KiB cyclic DMA ring, LPIB position as the playback clock | verified in QEMU (`intel-hda` + `hda-duplex`): the card's output, recorded by QEMU's wav backend, matches the decoded track at 124 dB SNR |
+| Network | Intel e1000 (82540EM) driver running in ring 3, with smoltcp 0.12 on top in the ring-3 `netd` service: DHCP, ARP, ICMP echo, UDP, DNS (A records), TCP client (HTTP GET) and a TCP server (HTTP/1.0, 6 connections, `/public` only) | verified (`net ping`, `net dns example.com`, `net udp` to a host echo server, `net get` from a host web server; the host fetched files, a folder listing and 4 parallel requests from `net serve`, and `..` escapes were refused with 403) |
+| PS/2 | keyboard (scancode set 1) and 3-byte mouse on the i8042; the driver runs in ring 3, granted ports 0x60 and 0x64 and woken by IRQ 1 and 12 | verified in QEMU |
+| Audio | Intel HD Audio: CORB/RIRB codec verbs, codec walk (output pin, DAC, optional mixer, amps, EAPD), 48 kHz 16-bit stereo output stream with a 512 KiB cyclic DMA ring, the stream position (DMA position buffer) as the playback clock; the driver runs in ring 3 | verified in QEMU (`intel-hda` + `hda-duplex`): the card's output, recorded by QEMU's wav backend, matches the decoded track at 124 dB SNR |
 | Graphics | any GPU through the UEFI framebuffer; virtio GPU (virtio 1.0, 2D scanout) through the user-mode `virtio-gpu` driver when the firmware gives no framebuffer | framebuffer verified; virtio-gpu verified in QEMU (`-vga none -device virtio-gpu-pci`), including restart and sleep/wake; no native Intel/AMD/NVIDIA driver |
 | CPU | CPUID, ACPI MADT, local APIC timer, AP start-up (INIT/SIPI) | verified with 2 CPUs: cpu0 runs the kernel and desktop, user programs run on cpu1+ |
 
@@ -446,7 +543,7 @@ import helper for formats the Player cannot yet decode.
 
 | Part | What it does |
 |---|---|
-| HD Audio driver (`kernel/src/drivers/hda.rs`) | Ours. Resets the controller, talks to the codec over CORB/RIRB, picks an output pin (speaker, then headphones, then line out) and its DAC, powers and unmutes the path, and runs one 48 kHz 16-bit stereo output stream from a 512 KiB cyclic DMA ring. The ring's position register (LPIB) is the playback clock. |
+| HD Audio driver (`userland/src/bin/hda.rs`, ring 3) | Ours. Resets the controller, talks to the codec over CORB/RIRB, picks an output pin (speaker, then headphones, then line out) and its DAC, powers and unmutes the path, and runs one 48 kHz 16-bit stereo output stream from a 512 KiB cyclic DMA ring. The controller writes the stream position into the shared mailbox (its DMA position buffer); that is the playback clock. |
 | `aurora-media` crate | WAV (8/16/24/32-bit PCM, 32-bit float, WAVE_FORMAT_EXTENSIBLE), MP3 (MPEG-1/2 layer III through `nanomp3`, a Rust port of minimp3), AVI (RIFF and OpenDML) with Motion JPEG video through `zune-jpeg` (missing Huffman tables are filled in, as MJPEG cameras expect) and PCM or MP3 sound; any rate and channel count is converted to 48 kHz stereo. `no_std`, so the kernel uses it as is. |
 | Native AVC / HEVC | Rust software decoding of progressive 4:2:0 AVC and HEVC from regular MP4 or Annex B, including HEVC Main 10. MP4 composition timestamps control presentation. SSE2 accelerates conversion to display RGB on x86-64, not compressed video decoding. The preview is for trusted files up to 24 MiB and 1280 × 736 coded pixels. |
 | MP4 sound | Native AAC-LC at 44.1 or 48 kHz, mono or stereo, decoded on demand using the [freestanding `rusty_aac` port](media/vendor/rusty_aac/README.md). The Player applies common AAC priming and leading-silence edits and sends 48 kHz stereo to HD Audio. |
@@ -520,9 +617,12 @@ The store includes `virtio-gpu` and QEMU's emulated ATI Radeon `radeon-rv100`.
   (`BOOT=media VGA=rv100 ./scripts/run.sh`). Its subsystem match excludes
   physical Radeon cards; this is not physical AMD GPU support.
 
-Limits: only the display drivers are in user mode so far (storage, USB,
-network and audio are still in the kernel); polled, no interrupts; 2D only, no
-3D/virgl, no hardware cursor; no IOMMU, so the device itself is not confined.
+Limits: the display, e1000 network, AHCI and NVMe storage, HD Audio, USB and
+PS/2 drivers are in user mode (see
+[docs/USERSPACE-MIGRATION.md](docs/USERSPACE-MIGRATION.md)); device interrupts
+(MSI, MSI-X or INTx, programmed by the kernel) wake them, but AHCI and NVMe
+still spin while a request is in flight; 2D only, no 3D/virgl, no hardware cursor; without a VT-d IOMMU the
+device itself is not confined.
 Details and the test: [docs/DRIVERS.md](docs/DRIVERS.md).
 
 Physical GPU support is separate from virtio-gpu. The first native bring-up
@@ -553,7 +653,9 @@ live VT-d context and engine ownership can be established and verified.
   run. Restart from the sign-in screen is not automated either.
 - The sign-in screen is a desktop lock, not a separate login process: the
   kernel, the shell process and other users' running programs keep running
-  behind it.
+  behind it. With fast user switching up to 4 sessions run at once while
+  40 MiB of kernel heap stay free; a background session's file key stays in
+  kernel memory until it is ended (`sessions end <user>`, admin only).
 - Verified in QEMU (q35, OVMF, no KVM): everything in the hardware table marked
   verified; user programs in ring 3 with private address spaces; preemption
   between two compute-bound programs and a sleeping one; a crashing program
@@ -581,22 +683,24 @@ live VT-d context and engine ownership can be established and verified.
 - A 4-digit PIN is only 10 000 possibilities. Argon2id makes each guess cost
   19 MiB and real time, and the lockout slows online guessing, but someone
   with the disk image can still try all 10 000 offline (hours, not years).
-  Longer PINs (up to 64 characters) are accepted and strongly preferred. There
-  is no TPM or hardware-bound key yet.
+  Longer PINs (up to 64 characters) are accepted and strongly preferred. A TPM
+  is used for measured boot and attestation, but keys are not sealed to it
+  yet, so nothing binds them to the machine.
 - Keys live in kernel memory while unlocked and are wiped on `lock`, but the
   kernel does not yet protect them from cold-boot or DMA attacks.
-- Program signing uses one build key on the build machine; there is no key
-  rotation, revocation, or UEFI Secure Boot chain for the kernel itself.
-- The kernel image's own 2 MiB pages stay readable, writable and executable
-  (it is not yet split into separate text and data mappings), and the first
-  2 MiB stay executable for the AP and S3 trampolines.
+- Program signing uses one build key on the build machine. Programs, package
+  versions and developers can be revoked with a signed list, and the A/B boot
+  selector needs Secure Boot (tested with OVMF), but the build key itself
+  cannot be rotated and there is no certificate expiry for developers.
+- The kernel image is mapped W^X; only the two low pages for
+  the AP and S3 trampolines are writable and executable.
 - No TLS yet: `net get` and the HTTP server are plain HTTP.
 - The crypto crates are well-reviewed implementations, but this composition of
   them has not had an independent security review.
-- Drivers, file systems and media decoding all run inside the kernel
-  (ring 0), as requested for 1.0. That is faster and simpler, but it is not
-  a pure microkernel: a bug in a decoder or file system driver can take the
-  whole system down. Moving them into user-mode servers is future work.
+- Media decoding runs in a sandboxed ring-3 `mediad` process, and the
+  display, Ethernet, storage (AHCI, NVMe), HD Audio, USB and PS/2 drivers run in ring 3. The
+  file systems still run inside the kernel (ring 0): a bug in one of them can
+  take the whole system down. Moving them into user-mode servers is future work.
 - Linux's GPL drivers, Mesa and FFmpeg are not part of AuroraOS. They are
   written in C against Linux's (or a full libc's) internal interfaces and
   cannot be dropped into a `no_std` Rust kernel; the drivers here are our

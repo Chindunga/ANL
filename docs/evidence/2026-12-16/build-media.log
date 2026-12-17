@@ -1,0 +1,849 @@
+warning: unexpected `cfg` condition value: `profile`
+   --> /home/user/auroraos/media/vendor/rust_h264/src/lib.rs:107:7
+    |
+107 | #[cfg(feature = "profile")]
+    |       ^^^^^^^^^^^^^^^^^^^
+    |
+    = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+    = help: consider adding `profile` as a feature in `Cargo.toml`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+    = note: `#[warn(unexpected_cfgs)]` on by default
+
+warning: unexpected `cfg` condition value: `profile`
+   --> /home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:264:15
+    |
+264 |         #[cfg(feature = "profile")]
+    |               ^^^^^^^^^^^^^^^^^^^
+    |
+    = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+    = help: consider adding `profile` as a feature in `Cargo.toml`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+   --> /home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:365:19
+    |
+365 |             #[cfg(feature = "profile")]
+    |                   ^^^^^^^^^^^^^^^^^^^
+    |
+    = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+    = help: consider adding `profile` as a feature in `Cargo.toml`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+   --> /home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:542:11
+    |
+542 |     #[cfg(feature = "profile")]
+    |           ^^^^^^^^^^^^^^^^^^^
+    |
+    = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+    = help: consider adding `profile` as a feature in `Cargo.toml`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+   --> /home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:867:11
+    |
+867 |     #[cfg(feature = "profile")]
+    |           ^^^^^^^^^^^^^^^^^^^
+    |
+    = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+    = help: consider adding `profile` as a feature in `Cargo.toml`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+    --> /home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:1158:11
+     |
+1158 |     #[cfg(feature = "profile")]
+     |           ^^^^^^^^^^^^^^^^^^^
+     |
+     = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+     = help: consider adding `profile` as a feature in `Cargo.toml`
+     = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+    --> /home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:1160:11
+     |
+1160 |     #[cfg(feature = "profile")]
+     |           ^^^^^^^^^^^^^^^^^^^
+     |
+     = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+     = help: consider adding `profile` as a feature in `Cargo.toml`
+     = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+    --> /home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:1356:11
+     |
+1356 |     #[cfg(feature = "profile")]
+     |           ^^^^^^^^^^^^^^^^^^^
+     |
+     = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+     = help: consider adding `profile` as a feature in `Cargo.toml`
+     = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+    --> /home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:1240:23
+     |
+1240 |                 #[cfg(feature = "profile")]
+     |                       ^^^^^^^^^^^^^^^^^^^
+     |
+     = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+     = help: consider adding `profile` as a feature in `Cargo.toml`
+     = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+    --> /home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:1293:27
+     |
+1293 |                     #[cfg(feature = "profile")]
+     |                           ^^^^^^^^^^^^^^^^^^^
+     |
+     = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+     = help: consider adding `profile` as a feature in `Cargo.toml`
+     = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+    --> /home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:1299:27
+     |
+1299 |                     #[cfg(feature = "profile")]
+     |                           ^^^^^^^^^^^^^^^^^^^
+     |
+     = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+     = help: consider adding `profile` as a feature in `Cargo.toml`
+     = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+    --> /home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:1335:19
+     |
+1335 |             #[cfg(feature = "profile")]
+     |                   ^^^^^^^^^^^^^^^^^^^
+     |
+     = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+     = help: consider adding `profile` as a feature in `Cargo.toml`
+     = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+    --> /home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:1359:15
+     |
+1359 |         #[cfg(feature = "profile")]
+     |               ^^^^^^^^^^^^^^^^^^^
+     |
+     = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+     = help: consider adding `profile` as a feature in `Cargo.toml`
+     = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+    --> /home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:1439:11
+     |
+1439 |     #[cfg(feature = "profile")]
+     |           ^^^^^^^^^^^^^^^^^^^
+     |
+     = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+     = help: consider adding `profile` as a feature in `Cargo.toml`
+     = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+    --> /home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:1574:15
+     |
+1574 |         #[cfg(feature = "profile")]
+     |               ^^^^^^^^^^^^^^^^^^^
+     |
+     = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+     = help: consider adding `profile` as a feature in `Cargo.toml`
+     = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+    --> /home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:1604:19
+     |
+1604 |             #[cfg(feature = "profile")]
+     |                   ^^^^^^^^^^^^^^^^^^^
+     |
+     = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+     = help: consider adding `profile` as a feature in `Cargo.toml`
+     = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+    --> /home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:1779:11
+     |
+1779 |     #[cfg(feature = "profile")]
+     |           ^^^^^^^^^^^^^^^^^^^
+     |
+     = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+     = help: consider adding `profile` as a feature in `Cargo.toml`
+     = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+   --> /home/user/auroraos/media/vendor/rust_h264/src/inter_pred.rs:167:11
+    |
+167 |     #[cfg(feature = "profile")]
+    |           ^^^^^^^^^^^^^^^^^^^
+    |
+    = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+    = help: consider adding `profile` as a feature in `Cargo.toml`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+   --> /home/user/auroraos/media/vendor/rust_h264/src/inter_pred.rs:543:11
+    |
+543 |     #[cfg(feature = "profile")]
+    |           ^^^^^^^^^^^^^^^^^^^
+    |
+    = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+    = help: consider adding `profile` as a feature in `Cargo.toml`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: `rust_h264` (lib) generated 19 warnings
+warning: variable does not need to be mutable
+   --> /home/user/auroraos/media/src/native.rs:173:17
+    |
+173 |         let mut start = 0;
+    |             ----^^^^^
+    |             |
+    |             help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: `aurora-media` (lib) generated 1 warning (run `cargo fix --lib -p aurora-media` to apply 1 suggestion)
+warning: unnecessary `unsafe` block
+   --> src/lib.rs:619:13
+    |
+619 |     let g = unsafe { core::ptr::addr_of_mut!(__stack_chk_guard) };
+    |             ^^^^^^ unnecessary `unsafe` block
+    |
+    = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: direct cast of function item into an integer
+   --> src/lib.rs:204:93
+    |
+204 |     checked(syscall4(sysabi::SYS_SIGACTION, sig, handler as usize as u64, signal_trampoline as usize as u64, 0))
+    |                                                                                             ^^^^^^^^
+    |
+    = note: `#[warn(function_casts_as_integer)]` on by default
+help: first cast to a pointer `as *const ()`
+    |
+204 |     checked(syscall4(sysabi::SYS_SIGACTION, sig, handler as usize as u64, signal_trampoline as *const () as usize as u64, 0))
+    |                                                                                             ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> src/lib.rs:323:55
+    |
+323 |     checked(syscall4(sysabi::SYS_THREAD, thread_start as usize as u64, block, block, 0)).map(|p| p as u32)
+    |                                                       ^^^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+323 |     checked(syscall4(sysabi::SYS_THREAD, thread_start as *const () as usize as u64, block, block, 0)).map(|p| p as u32)
+    |                                                       ++++++++++++
+
+warning: `aurora-userland` (lib) generated 3 warnings (run `cargo fix --lib -p aurora-userland` to apply 2 suggestions)
+warning: unnecessary braces around function argument
+  --> src/bin/threadmem.rs:44:41
+   |
+44 |     ok("the page can be written again", { unsafe { a.write(7); a.read() == 7 } });
+   |                                         ^                                      ^
+   |
+   = note: `#[warn(unused_braces)]` (part of `#[warn(unused)]`) on by default
+help: remove these braces
+   |
+44 -     ok("the page can be written again", { unsafe { a.write(7); a.read() == 7 } });
+44 +     ok("the page can be written again", unsafe { a.write(7); a.read() == 7 });
+   |
+
+warning: `aurora-userland` (bin "threadmem") generated 1 warning (run `cargo fix --bin "threadmem" -p aurora-userland` to apply 1 suggestion)
+warning: constant `MSG_WAKE` is never used
+  --> src/bin/../../../abi/fsipc.rs:30:11
+   |
+30 | pub const MSG_WAKE: u8 = 2;
+   |           ^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `take_entry` is never used
+   --> src/bin/../../../abi/fsipc.rs:130:8
+    |
+130 | pub fn take_entry<'a>(b: &'a [u8], at: &mut usize) -> Option<(&'a [u8], bool, u64, u64)> {
+    |        ^^^^^^^^^^
+
+warning: function `text` is never used
+   --> src/bin/../../../abi/fsipc.rs:140:8
+    |
+140 | pub fn text(b: &[u8]) -> &str {
+    |        ^^^^
+
+warning: `aurora-userland` (bin "fsd") generated 3 warnings
+warning: direct cast of function item into an integer
+  --> src/bin/hello.rs:11:42
+   |
+11 |     Line::new().s("  code at ").hex(main as usize as u64).s(", stack at ").hex(rsp).say();
+   |                                          ^^^^^^^^
+   |
+   = note: `#[warn(function_casts_as_integer)]` on by default
+help: first cast to a pointer `as *const ()`
+   |
+11 |     Line::new().s("  code at ").hex(main as *const () as usize as u64).s(", stack at ").hex(rsp).say();
+   |                                          ++++++++++++
+
+warning: `aurora-userland` (bin "hello") generated 1 warning (run `cargo fix --bin "hello" -p aurora-userland` to apply 1 suggestion)
+warning: unused import: `aurora_userland::sysabi::*`
+ --> src/bin/shmkid.rs:5:5
+  |
+5 | use aurora_userland::sysabi::*;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `aurora-userland` (bin "shmkid") generated 1 warning (run `cargo fix --bin "shmkid" -p aurora-userland` to apply 1 suggestion)
+warning: direct cast of function item into an integer
+  --> src/bin/memtest.rs:14:51
+   |
+14 |     Line::new().s("memtest: layout code=").h(main as usize as u64).s(" stack=").h(&a_local as *const u8 as u64).s(" map=").h(big as ...
+   |                                                   ^^^^^^^^
+   |
+   = note: `#[warn(function_casts_as_integer)]` on by default
+help: first cast to a pointer `as *const ()`
+   |
+14 |     Line::new().s("memtest: layout code=").h(main as *const () as usize as u64).s(" stack=").h(&a_local as *const u8 as u64).s(" map=").h(big as u64).say();
+   |                                                   ++++++++++++
+
+warning: `aurora-userland` (bin "memtest") generated 1 warning (run `cargo fix --bin "memtest" -p aurora-userland` to apply 1 suggestion)
+    Finished `release` profile [optimized] target(s) in 5.29s
+warning: the following packages contain code that will be rejected by a future version of Rust: argon2 v0.5.3, chacha20 v0.9.1, core v0.0.0 (/root/.rustup/toolchains/nightly-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core), curve25519-dalek v4.1.3, poly1305 v0.8.0, sha2 v0.10.9
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 2`
+/home/user/auroraos/media/vendor/rust_h264/src/lib.rs:107:7: warning: unexpected `cfg` condition value: `profile`
+/home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:264:15: warning: unexpected `cfg` condition value: `profile`
+/home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:365:19: warning: unexpected `cfg` condition value: `profile`
+/home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:542:11: warning: unexpected `cfg` condition value: `profile`
+/home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:867:11: warning: unexpected `cfg` condition value: `profile`
+/home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:1158:11: warning: unexpected `cfg` condition value: `profile`
+/home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:1160:11: warning: unexpected `cfg` condition value: `profile`
+/home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:1356:11: warning: unexpected `cfg` condition value: `profile`
+/home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:1240:23: warning: unexpected `cfg` condition value: `profile`
+/home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:1293:27: warning: unexpected `cfg` condition value: `profile`
+/home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:1299:27: warning: unexpected `cfg` condition value: `profile`
+/home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:1335:19: warning: unexpected `cfg` condition value: `profile`
+/home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:1359:15: warning: unexpected `cfg` condition value: `profile`
+/home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:1439:11: warning: unexpected `cfg` condition value: `profile`
+/home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:1574:15: warning: unexpected `cfg` condition value: `profile`
+/home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:1604:19: warning: unexpected `cfg` condition value: `profile`
+/home/user/auroraos/media/vendor/rust_h264/src/decoder.rs:1779:11: warning: unexpected `cfg` condition value: `profile`
+/home/user/auroraos/media/vendor/rust_h264/src/inter_pred.rs:167:11: warning: unexpected `cfg` condition value: `profile`
+/home/user/auroraos/media/vendor/rust_h264/src/inter_pred.rs:543:11: warning: unexpected `cfg` condition value: `profile`
+warning: `rust_h264` (lib) generated 19 warnings
+warning: unnecessary `unsafe` block
+   --> src/lib.rs:619:13
+    |
+619 |     let g = unsafe { core::ptr::addr_of_mut!(__stack_chk_guard) };
+    |             ^^^^^^ unnecessary `unsafe` block
+    |
+    = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: direct cast of function item into an integer
+   --> src/lib.rs:204:93
+    |
+204 |     checked(syscall4(sysabi::SYS_SIGACTION, sig, handler as usize as u64, signal_trampoline as usize as u64, 0))
+    |                                                                                             ^^^^^^^^
+    |
+    = note: `#[warn(function_casts_as_integer)]` on by default
+help: first cast to a pointer `as *const ()`
+    |
+204 |     checked(syscall4(sysabi::SYS_SIGACTION, sig, handler as usize as u64, signal_trampoline as *const () as usize as u64, 0))
+    |                                                                                             ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> src/lib.rs:323:55
+    |
+323 |     checked(syscall4(sysabi::SYS_THREAD, thread_start as usize as u64, block, block, 0)).map(|p| p as u32)
+    |                                                       ^^^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+323 |     checked(syscall4(sysabi::SYS_THREAD, thread_start as *const () as usize as u64, block, block, 0)).map(|p| p as u32)
+    |                                                       ++++++++++++
+
+warning: `aurora-userland` (lib) generated 3 warnings (run `cargo fix --lib -p aurora-userland` to apply 2 suggestions)
+    Finished `release` profile [optimized] target(s) in 2.36s
+aurora-sign: signed 108 program(s) with key 89ac50315276a3d3
+warning: profile package spec `compiler_builtins` in profile `release` did not match any packages
+warning: unexpected `cfg` condition value: `profile`
+   --> media/vendor/rust_h264/src/lib.rs:107:7
+    |
+107 | #[cfg(feature = "profile")]
+    |       ^^^^^^^^^^^^^^^^^^^
+    |
+    = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+    = help: consider adding `profile` as a feature in `Cargo.toml`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+    = note: `#[warn(unexpected_cfgs)]` on by default
+
+warning: unexpected `cfg` condition value: `profile`
+   --> media/vendor/rust_h264/src/decoder.rs:264:15
+    |
+264 |         #[cfg(feature = "profile")]
+    |               ^^^^^^^^^^^^^^^^^^^
+    |
+    = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+    = help: consider adding `profile` as a feature in `Cargo.toml`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+   --> media/vendor/rust_h264/src/decoder.rs:365:19
+    |
+365 |             #[cfg(feature = "profile")]
+    |                   ^^^^^^^^^^^^^^^^^^^
+    |
+    = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+    = help: consider adding `profile` as a feature in `Cargo.toml`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+   --> media/vendor/rust_h264/src/decoder.rs:542:11
+    |
+542 |     #[cfg(feature = "profile")]
+    |           ^^^^^^^^^^^^^^^^^^^
+    |
+    = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+    = help: consider adding `profile` as a feature in `Cargo.toml`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+   --> media/vendor/rust_h264/src/decoder.rs:867:11
+    |
+867 |     #[cfg(feature = "profile")]
+    |           ^^^^^^^^^^^^^^^^^^^
+    |
+    = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+    = help: consider adding `profile` as a feature in `Cargo.toml`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+    --> media/vendor/rust_h264/src/decoder.rs:1158:11
+     |
+1158 |     #[cfg(feature = "profile")]
+     |           ^^^^^^^^^^^^^^^^^^^
+     |
+     = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+     = help: consider adding `profile` as a feature in `Cargo.toml`
+     = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+    --> media/vendor/rust_h264/src/decoder.rs:1160:11
+     |
+1160 |     #[cfg(feature = "profile")]
+     |           ^^^^^^^^^^^^^^^^^^^
+     |
+     = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+     = help: consider adding `profile` as a feature in `Cargo.toml`
+     = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+    --> media/vendor/rust_h264/src/decoder.rs:1356:11
+     |
+1356 |     #[cfg(feature = "profile")]
+     |           ^^^^^^^^^^^^^^^^^^^
+     |
+     = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+     = help: consider adding `profile` as a feature in `Cargo.toml`
+     = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+    --> media/vendor/rust_h264/src/decoder.rs:1240:23
+     |
+1240 |                 #[cfg(feature = "profile")]
+     |                       ^^^^^^^^^^^^^^^^^^^
+     |
+     = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+     = help: consider adding `profile` as a feature in `Cargo.toml`
+     = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+    --> media/vendor/rust_h264/src/decoder.rs:1293:27
+     |
+1293 |                     #[cfg(feature = "profile")]
+     |                           ^^^^^^^^^^^^^^^^^^^
+     |
+     = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+     = help: consider adding `profile` as a feature in `Cargo.toml`
+     = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+    --> media/vendor/rust_h264/src/decoder.rs:1299:27
+     |
+1299 |                     #[cfg(feature = "profile")]
+     |                           ^^^^^^^^^^^^^^^^^^^
+     |
+     = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+     = help: consider adding `profile` as a feature in `Cargo.toml`
+     = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+    --> media/vendor/rust_h264/src/decoder.rs:1335:19
+     |
+1335 |             #[cfg(feature = "profile")]
+     |                   ^^^^^^^^^^^^^^^^^^^
+     |
+     = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+     = help: consider adding `profile` as a feature in `Cargo.toml`
+     = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+    --> media/vendor/rust_h264/src/decoder.rs:1359:15
+     |
+1359 |         #[cfg(feature = "profile")]
+     |               ^^^^^^^^^^^^^^^^^^^
+     |
+     = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+     = help: consider adding `profile` as a feature in `Cargo.toml`
+     = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+    --> media/vendor/rust_h264/src/decoder.rs:1439:11
+     |
+1439 |     #[cfg(feature = "profile")]
+     |           ^^^^^^^^^^^^^^^^^^^
+     |
+     = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+     = help: consider adding `profile` as a feature in `Cargo.toml`
+     = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+    --> media/vendor/rust_h264/src/decoder.rs:1574:15
+     |
+1574 |         #[cfg(feature = "profile")]
+     |               ^^^^^^^^^^^^^^^^^^^
+     |
+     = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+     = help: consider adding `profile` as a feature in `Cargo.toml`
+     = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+    --> media/vendor/rust_h264/src/decoder.rs:1604:19
+     |
+1604 |             #[cfg(feature = "profile")]
+     |                   ^^^^^^^^^^^^^^^^^^^
+     |
+     = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+     = help: consider adding `profile` as a feature in `Cargo.toml`
+     = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+    --> media/vendor/rust_h264/src/decoder.rs:1779:11
+     |
+1779 |     #[cfg(feature = "profile")]
+     |           ^^^^^^^^^^^^^^^^^^^
+     |
+     = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+     = help: consider adding `profile` as a feature in `Cargo.toml`
+     = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+   --> media/vendor/rust_h264/src/inter_pred.rs:167:11
+    |
+167 |     #[cfg(feature = "profile")]
+    |           ^^^^^^^^^^^^^^^^^^^
+    |
+    = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+    = help: consider adding `profile` as a feature in `Cargo.toml`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: unexpected `cfg` condition value: `profile`
+   --> media/vendor/rust_h264/src/inter_pred.rs:543:11
+    |
+543 |     #[cfg(feature = "profile")]
+    |           ^^^^^^^^^^^^^^^^^^^
+    |
+    = note: expected values for `feature` are: `default`, `dev-internals`, `portable-simd`, and `std`
+    = help: consider adding `profile` as a feature in `Cargo.toml`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+
+warning: `rust_h264` (lib) generated 19 warnings
+   Compiling aurora-kernel v1.0.0-pre (/home/user/auroraos/kernel)
+warning: unnecessary braces around block return value
+   --> kernel/src/paging.rs:235:9
+    |
+235 |         { if POOL.lock().1 >= POOL_SIZE { return; } }
+    |         ^                                           ^
+    |
+    = note: `#[warn(unused_braces)]` (part of `#[warn(unused)]`) on by default
+help: remove these braces
+    |
+235 -         { if POOL.lock().1 >= POOL_SIZE { return; } }
+235 +         if POOL.lock().1 >= POOL_SIZE { return; }
+    |
+
+warning: avoid using `.intel_syntax`, Intel syntax is the default
+   --> kernel/src/smp.rs:127:5
+    |
+127 |     .intel_syntax noprefix
+    |     ^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(bad_asm_style)]` on by default
+
+warning: avoid using `.att_syntax`, prefer using `options(att_syntax)` instead
+   --> kernel/src/smp.rs:125:5
+    |
+125 |     .att_syntax
+    |     ^^^^^^^^^^^
+
+warning: unnecessary `unsafe` block
+    --> kernel/src/main.rs:2506:15
+     |
+2506 |     let cet = unsafe { core::arch::x86_64::__cpuid_count(7, 0) };
+     |               ^^^^^^ unnecessary `unsafe` block
+     |
+     = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+    --> kernel/src/main.rs:1691:27
+     |
+1691 | fn has_rdrand() -> bool { unsafe { core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0 } }
+     |                           ^^^^^^ unnecessary `unsafe` block
+
+warning: unnecessary `unsafe` block
+   --> kernel/src/proc.rs:765:5
+    |
+765 |     unsafe { x86_64::registers::model_specific::FsBase::write(x86_64::VirtAddr::new(t.tls)); }
+    |     ^^^^^^ unnecessary `unsafe` block
+
+warning: unnecessary `unsafe` block
+    --> kernel/src/proc.rs:1847:13
+     |
+1847 |             unsafe { x86_64::registers::model_specific::FsBase::write(x86_64::VirtAddr::new(t.tls)); }
+     |             ^^^^^^ unnecessary `unsafe` block
+
+warning: unused variable: `me`
+    --> kernel/src/proc.rs:1854:18
+     |
+1854 | ...   let (me, ok) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid)) };
+     |            ^^ help: if this is intentional, prefix it with an underscore: `_me`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `start_image` is never used
+  --> kernel/src/main.rs:81:4
+   |
+81 | fn start_image(name: &str, image: &[u8], uid: u32, user: &str) -> Result<u32, String> { start_image_as(name, image, uid, user, false) }
+   |    ^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: method `heartbeat` is never used
+  --> kernel/src/drivers/nic.rs:31:12
+   |
+25 | impl UserNic {
+   | ------------ method in this implementation
+...
+31 |     pub fn heartbeat(&self) -> u32 { nic_with(|b| r32(b, O_HEARTBEAT)).unwrap_or(0) }
+   |            ^^^^^^^^^
+
+warning: constant `RING_BYTES` is never used
+  --> kernel/src/drivers/../../../abi/netipc.rs:29:11
+   |
+29 | pub const RING_BYTES: usize = SLOTS * SLOT_BYTES;
+   |           ^^^^^^^^^^
+
+warning: constant `LOG_EVENT` is never used
+  --> kernel/src/drivers/../../../abi/netipc.rs:39:11
+   |
+39 | pub const LOG_EVENT: u8 = 0;
+   |           ^^^^^^^^^
+
+warning: constant `VPN_MTU` is never used
+  --> kernel/src/drivers/../../../abi/netipc.rs:64:11
+   |
+64 | pub const VPN_MTU: usize = 1420;
+   |           ^^^^^^^
+
+warning: constant `ST_ERR` is never used
+  --> kernel/src/drivers/../../../abi/netipc.rs:66:11
+   |
+66 | pub const ST_ERR: u32 = 1;
+   |           ^^^^^^
+
+warning: constant `STATE_STARTING` is never used
+  --> kernel/src/drivers/../../../abi/netipc.rs:68:11
+   |
+68 | pub const STATE_STARTING: u32 = 0;
+   |           ^^^^^^^^^^^^^^
+
+warning: constant `STATE_READY` is never used
+  --> kernel/src/drivers/../../../abi/netipc.rs:69:11
+   |
+69 | pub const STATE_READY: u32 = 1;
+   |           ^^^^^^^^^^^
+
+warning: function `arg_addr` is never used
+   --> kernel/src/drivers/../../../abi/netipc.rs:136:8
+    |
+136 | pub fn arg_addr(v: u64) -> [u8; 4] { (v as u32).to_be_bytes() }
+    |        ^^^^^^^^
+
+warning: variant `ConnectionChanged` is never constructed
+  --> kernel/src/drivers/usb4_auth.rs:43:74
+   |
+43 | pub enum Denied { AdminOnly, NoHost, NoManager, NoRouter, Identity, Dma, ConnectionChanged }
+   |          ------ variant in this enum                                     ^^^^^^^^^^^^^^^^^
+
+warning: field `net_log` is never read
+  --> kernel/src/hw.rs:15:9
+   |
+ 9 | pub struct Hw {
+   |            -- field in this struct
+...
+15 |     pub net_log: Vec<String>,
+   |         ^^^^^^^
+
+warning: function `parse_ip` is never used
+   --> kernel/src/hw.rs:447:4
+    |
+447 | fn parse_ip(s: &str) -> Option<[u8; 4]> {
+    |    ^^^^^^^^
+
+warning: function `running` is never used
+    --> kernel/src/proc.rs:3558:8
+     |
+3558 | pub fn running() -> usize { without_interrupts(|| SCHED.lock().tasks.iter().flatten().filter(|t| t.pid != 0 && !t.idle && t.state ...
+     |        ^^^^^^^
+
+warning: function `stats` is never used
+   --> kernel/src/chan.rs:326:8
+    |
+326 | pub fn stats() -> (usize, usize, usize, usize) {
+    |        ^^^^^
+
+warning: constant `STATE_STARTING` is never used
+  --> kernel/src/../../abi/mediaipc.rs:38:11
+   |
+38 | pub const STATE_STARTING: u32 = 0;
+   |           ^^^^^^^^^^^^^^
+
+warning: function `set_text` is never used
+   --> kernel/src/../../abi/mediaipc.rs:105:8
+    |
+105 | pub fn set_text(b: &mut [u8; TEXT], s: &str) {
+    |        ^^^^^^^^
+
+warning: methods `feed` and `capturing` are never used
+   --> kernel/src/usnd.rs:189:12
+    |
+ 56 | impl Hda {
+    | -------- methods in this implementation
+...
+189 |     pub fn feed(&mut self, src: &mut dyn FnMut(&mut [i16]) -> usize) { self.feed_pages(PAGES - 1, src); }
+    |            ^^^^
+...
+252 |     pub fn capturing(&self) -> bool { self.capturing }
+    |            ^^^^^^^^^
+
+warning: constant `STATE_FAILED` is never used
+  --> kernel/src/../../abi/fsipc.rs:44:11
+   |
+44 | pub const STATE_FAILED: u32 = 2;
+   |           ^^^^^^^^^^^^
+
+warning: function `put_entry` is never used
+   --> kernel/src/../../abi/fsipc.rs:120:8
+    |
+120 | pub fn put_entry(out: &mut alloc::vec::Vec<u8>, name: &str, dir: bool, size: u64, mtime: u64) {
+    |        ^^^^^^^^^
+
+warning: function `set_text` is never used
+   --> kernel/src/../../abi/fsipc.rs:144:8
+    |
+144 | pub fn set_text(b: &mut [u8], s: &str) {
+    |        ^^^^^^^^
+
+warning: function `release` is never used
+   --> kernel/src/iommu.rs:303:8
+    |
+303 | pub fn release(bdf: (u8, u8, u8)) {
+    |        ^^^^^^^
+
+warning: direct cast of function item into an integer
+    --> kernel/src/main.rs:2325:31
+     |
+2325 |         let at = (kernel_main as usize as u64).wrapping_add(new.wrapping_sub(old));
+     |                               ^^^^^^^^
+     |
+     = note: `#[warn(function_casts_as_integer)]` on by default
+help: first cast to a pointer `as *const ()`
+     |
+2325 |         let at = (kernel_main as *const () as usize as u64).wrapping_add(new.wrapping_sub(old));
+     |                               ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> kernel/src/power.rs:232:90
+    |
+232 |     smp::install_trampoline(wake, crate::paging::kernel_root(), top, 0, aurora_s3_resume as usize as u64);
+    |                                                                                          ^^^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+232 |     smp::install_trampoline(wake, crate::paging::kernel_root(), top, 0, aurora_s3_resume as *const () as usize as u64);
+    |                                                                                          ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> kernel/src/smp.rs:278:65
+    |
+278 |         install_trampoline(page, cr3, top, cpu as u64, ap_entry as usize as u64);
+    |                                                                 ^^^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+278 |         install_trampoline(page, cr3, top, cpu as u64, ap_entry as *const () as usize as u64);
+    |                                                                 ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> kernel/src/proc.rs:393:50
+    |
+393 | pub fn timer_entry() -> u64 { aurora_timer_entry as usize as u64 }
+    |                                                  ^^^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+393 | pub fn timer_entry() -> u64 { aurora_timer_entry as *const () as usize as u64 }
+    |                                                  ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> kernel/src/proc.rs:394:60
+    |
+394 | pub fn apic_timer_entry() -> u64 { aurora_apic_timer_entry as usize as u64 }
+    |                                                            ^^^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+394 | pub fn apic_timer_entry() -> u64 { aurora_apic_timer_entry as *const () as usize as u64 }
+    |                                                            ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> kernel/src/proc.rs:395:54
+    |
+395 | pub fn resched_entry() -> u64 { aurora_resched_entry as usize as u64 }
+    |                                                      ^^^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+395 | pub fn resched_entry() -> u64 { aurora_resched_entry as *const () as usize as u64 }
+    |                                                      ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> kernel/src/proc.rs:396:54
+    |
+396 | pub fn syscall_entry() -> u64 { aurora_syscall_entry as usize as u64 }
+    |                                                      ^^^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+396 | pub fn syscall_entry() -> u64 { aurora_syscall_entry as *const () as usize as u64 }
+    |                                                      ++++++++++++
+
+warning: direct cast of function item into an integer
+    --> kernel/src/proc.rs:2270:70
+     |
+2270 |             v.instruction_pointer = x86_64::VirtAddr::new(fault_exit as usize as u64);
+     |                                                                      ^^^^^^^^
+     |
+help: first cast to a pointer `as *const ()`
+     |
+2270 |             v.instruction_pointer = x86_64::VirtAddr::new(fault_exit as *const () as usize as u64);
+     |                                                                      ++++++++++++
+
+warning: `aurora-kernel` (bin "aurora") generated 37 warnings (run `cargo fix --bin "aurora" -p aurora-kernel` to apply 10 suggestions)
+    Finished `release` profile [optimized] target(s) in 22.16s
+make-media: target/aurora-install-test-serial.img (kernel + 10 driver(s): e1000-100e-1.adp e1000-100f-1.adp e1000-10d3-1.adp e1000-10ea-1.adp e1000-153a-1.adp radeon-rv100-1.adp rtl8139-1.adp virtio-gpu-1.adp virtio-net-1000-1.adp virtio-net-1041-1.adp)

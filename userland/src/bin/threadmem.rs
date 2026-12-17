@@ -1,5 +1,7 @@
 //! munmap, mprotect and pageout in a process whose other threads are running flat out on other CPUs.
-//! Two workers increment words in a shared page the whole time; none of their increments may be lost.
+//! Three workers increment words in a shared page the whole time; none of their increments may be lost. Between
+//! page-outs the main thread maps, fills and checks fresh pages, so freed frames are reused at once: a worker that
+//! still wrote through a stale translation after a shootdown would corrupt one of them.
 #![no_std]
 #![no_main]
 use aurora_userland::*;
@@ -10,7 +12,8 @@ static STOP: AtomicU32 = AtomicU32::new(0);
 static DONE: AtomicU32 = AtomicU32::new(0);
 static BAD: AtomicU32 = AtomicU32::new(0);
 static W: AtomicU64 = AtomicU64::new(0);
-static LOOPS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+const WORKERS: u64 = 3;
+static LOOPS: [AtomicU64; WORKERS as usize] = [const { AtomicU64::new(0) }; WORKERS as usize];
 fn ok(what: &str, good: bool) { Line::new().s("threadmem: ").s(what).s(if good { " ok" } else { " BAD" }).say(); }
 fn worker(i: u64) {
     let p = W.load(SeqCst) as *mut u64;
@@ -31,8 +34,8 @@ fn main() -> i32 {
     let b = match mmap_anon(64 * 4096, true, true) { Ok(p) => p, Err(_) => return 1 };
     unsafe { for i in 0..64 { a.add(i * 4096).write(0x5A); } }
     W.store(w as u64, SeqCst);
-    let stacks = match mem_grow(8) { Ok(p) => p, Err(_) => return 1 };
-    for i in 0..2u64 { if thread(worker, i, unsafe { stacks.add(i as usize * 4 * 4096) }, 4 * 4096).is_err() { return 1; } }
+    let stacks = match mem_grow(4 * WORKERS) { Ok(p) => p, Err(_) => return 1 };
+    for i in 0..WORKERS { if thread(worker, i, unsafe { stacks.add(i as usize * 4 * 4096) }, 4 * 4096).is_err() { return 1; } }
     sleep(200);
     let s0 = mem_stat(STAT_SHOOTDOWNS);
     let used = mem_stat(STAT_USED);
@@ -43,14 +46,27 @@ fn main() -> i32 {
     ok("mprotect back to writable", mprotect(a, 64 * 4096, true).is_ok());
     ok("the page can be written again", { unsafe { a.write(7); a.read() == 7 } });
     let mut moved = 0;
-    for _ in 0..30 { moved += pageout_force(w, 4 * 4096).unwrap_or(0); sleep(20); }
+    let mut churn_bad = 0u64;
+    for round in 0..60u64 {
+        moved += pageout_force(w, 4 * 4096).unwrap_or(0);
+        // Fresh pages, likely the frames just taken from the workers' page: fill, wait, check, give back.
+        if let Ok(c) = mmap_anon(16 * 4096, true, false) {
+            let tag = 0xC0DE_0000_0000_0000u64 | round;
+            unsafe { for i in 0..16 * 512 { (c as *mut u64).add(i).write_volatile(tag ^ i as u64); } }
+            sleep(10);
+            unsafe { for i in 0..16 * 512 { if (c as *mut u64).add(i).read_volatile() != tag ^ i as u64 { churn_bad += 1; } } }
+            let _ = munmap(c, 16 * 4096);
+        }
+        sleep(10);
+    }
     Line::new().s("threadmem: ").u(moved).s(" swap-outs of the pages the threads were writing, ").u(mem_stat(STAT_SHOOTDOWNS) - s0).s(" shootdowns").say();
     ok("pageout with running threads", moved > 0);
     ok("shootdowns happened", mem_stat(STAT_SHOOTDOWNS) > s0);
+    ok("reused frames intact", churn_bad == 0);
     STOP.store(1, SeqCst);
-    while DONE.load(SeqCst) < 2 { let d = DONE.load(SeqCst); let _ = futex_wait(&DONE, d, 2000); }
-    Line::new().s("threadmem: workers did ").u(LOOPS[0].load(SeqCst)).s(" and ").u(LOOPS[1].load(SeqCst)).s(" increments").say();
-    ok("no increment lost", BAD.load(SeqCst) == 0 && LOOPS[0].load(SeqCst) > 0);
+    while DONE.load(SeqCst) < WORKERS as u32 { let d = DONE.load(SeqCst); let _ = futex_wait(&DONE, d, 2000); }
+    Line::new().s("threadmem: workers did ").u(LOOPS[0].load(SeqCst)).s(", ").u(LOOPS[1].load(SeqCst)).s(" and ").u(LOOPS[2].load(SeqCst)).s(" increments").say();
+    ok("no increment lost", BAD.load(SeqCst) == 0 && LOOPS.iter().all(|l| l.load(SeqCst) > 0));
     say("threadmem: done\n");
     0
 }

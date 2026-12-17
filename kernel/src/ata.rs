@@ -69,10 +69,15 @@ impl Ata {
 
 impl BlockDevice for Ata {
     fn block_count(&self) -> u64 { self.sectors / PER }
-    fn read_block(&mut self, n: u64, buf: &mut [u8]) -> Result<(), FsError> {
-        self.setup(n * PER, PER as u8, 0x20)?;
+    fn read_block(&mut self, n: u64, buf: &mut [u8]) -> Result<(), FsError> { self.read_blocks(n, &mut buf[..BLOCK]) }
+    fn max_run(&self) -> usize { 16 }
+    /// One READ SECTORS command for up to 16 blocks (128 sectors).
+    fn read_blocks(&mut self, n: u64, buf: &mut [u8]) -> Result<(), FsError> {
+        let blocks = (buf.len() / BLOCK) as u64;
+        if blocks == 0 || blocks > 16 { return Err(FsError::Io); }
+        self.setup(n * PER, (blocks * PER) as u8, 0x20)?;
         let mut data = Port::<u16>::new(self.base);
-        for s in 0..PER as usize {
+        for s in 0..(blocks * PER) as usize {
             self.delay();
             self.wait_drq()?;
             for i in 0..SECT / 2 {

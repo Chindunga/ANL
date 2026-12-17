@@ -75,7 +75,8 @@ impl LockState {
     }
 }
 
-pub struct Toast { pub title: String, pub body: String, pub warn: bool, pub until: u64 }
+/// `since`: when it was first shown (0 until the desktop's next tick), `until`: when it goes.
+pub struct Toast { pub title: String, pub body: String, pub warn: bool, pub since: u64, pub until: u64 }
 
 pub const TOAST_W: f32 = 340.0;
 pub const TOAST_H: f32 = 72.0;
@@ -240,9 +241,11 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock:
     }
 }
 
-/// Glass toast card under the bar on the right. `blurred` covers toast_rect.
-pub fn toast(cv: &mut Canvas, f: &mut Fonts, t: &Toast, accent: Color) {
+/// Glass toast card under the bar on the right, drawn `dx` pixels right of its place while it slides.
+pub fn toast(cv: &mut Canvas, f: &mut Fonts, t: &Toast, accent: Color, dx: f32) {
     let (x, y, w, h) = toast_rect(cv.w as f32);
+    let x = x + dx;
+    if x >= cv.w as f32 { return; }
     cv.shadow(x, y + 4.0, w, h, 16.0, 14.0, BLACK, 0.40);
     cv.glass(x, y, w, h, 16.0, 14, GLASS_TINT, 0.62);
     cv.stroke_rrect(x, y, w, h, 16.0, 1.0, WHITE, 0.12);

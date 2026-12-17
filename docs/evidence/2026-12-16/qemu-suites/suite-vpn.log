@@ -1,0 +1,8 @@
+wgpeer: listening on 127.0.0.1:51820 for 600 s
+wgpeer: datagram from 127.0.0.1:51628
+wgpeer: handshake response sent
+wgpeer: session up with 127.0.0.1:51628
+wgpeer: echo request from 10.9.0.2 inside the tunnel, answered
+wgpeer: echo reply from 10.9.0.2 inside the tunnel (seq 1)
+
+VPN SMOKE PASSED

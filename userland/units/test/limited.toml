@@ -1,0 +1,13 @@
+# Runs with limits set before its first instruction; checks them and stays up, answering health checks.
+[service]
+name = "limited"
+exec = "svctest"
+args = ["limits"]
+
+[limits]
+memory_mb = 8
+calls = ["console", "memory", "ipc"]
+
+[health]
+interval_s = 2
+timeout_ms = 2000

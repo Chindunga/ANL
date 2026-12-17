@@ -1,0 +1,186 @@
+//! Helpers shared by the fuzz targets.
+use vfs::{FsError, Sectors};
+
+/// Sectors backed by fuzzer bytes, padded to whole sectors; out-of-range access is an I/O error, never a panic.
+#[derive(Clone)]
+pub struct Disk(pub std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+impl Disk {
+    pub fn new(data: &[u8]) -> Disk {
+        let mut v = data.to_vec();
+        v.resize(data.len().div_ceil(512).max(1) * 512, 0);
+        Disk(std::rc::Rc::new(std::cell::RefCell::new(v)))
+    }
+}
+
+impl Sectors for Disk {
+    fn sector_count(&self) -> u64 { (self.0.borrow().len() / 512) as u64 }
+    fn read_sectors(&mut self, lba: u64, b: &mut [u8]) -> Result<(), FsError> {
+        let d = self.0.borrow();
+        let o = lba.checked_mul(512).and_then(|o| usize::try_from(o).ok()).ok_or(FsError::Io)?;
+        let src = o.checked_add(b.len()).and_then(|e| d.get(o..e)).ok_or(FsError::Io)?;
+        b.copy_from_slice(src);
+        Ok(())
+    }
+    fn write_sectors(&mut self, lba: u64, b: &[u8]) -> Result<(), FsError> {
+        let mut d = self.0.borrow_mut();
+        let o = lba.checked_mul(512).and_then(|o| usize::try_from(o).ok()).ok_or(FsError::Io)?;
+        let dst = o.checked_add(b.len()).and_then(|e| d.get_mut(o..e)).ok_or(FsError::Io)?;
+        dst.copy_from_slice(b);
+        Ok(())
+    }
+}
+
+/// Walks a volume: lists folders (depth and count limited), stats and reads files, then tries a few writes.
+pub fn exercise(v: &mut dyn vfs::Volume) {
+    let _ = (v.fs_name(), v.label(), v.serial(), v.capacity());
+    let mut todo = vec![String::from("/")];
+    let mut seen = 0;
+    while let Some(dir) = todo.pop() {
+        let Ok(list) = v.list(&dir) else { continue };
+        for e in list.into_iter().take(64) {
+            seen += 1;
+            if seen > 256 { return; }
+            let p = if dir == "/" { format!("/{}", e.name) } else { format!("{}/{}", dir, e.name) };
+            let _ = v.stat(&p);
+            if e.dir { if p.matches('/').count() < 6 { todo.push(p); } } else { let _ = v.read(&p); }
+        }
+    }
+    let _ = v.check();
+    if !v.read_only() {
+        let _ = v.make_dir("/fz");
+        let _ = v.write("/fz/a", b"fuzz", false);
+        let _ = v.write("/fz/a", b"more", true);
+        let _ = v.rename("/fz/a", "/fz/b");
+        let _ = v.remove("/fz/b");
+        let _ = v.sync();
+    }
+}
+
+extern crate alloc;
+/// The kernel's ACPI table parser, built for the host.
+#[path = "../../kernel/src/drivers/acpi_tables.rs"]
+pub mod acpi_tables;
+
+/// The USB host drivers' descriptor parsers (device, configuration, hub, string) and the UVC camera parser.
+#[path = "../../userland/src/usbdesc.rs"]
+pub mod usbdesc;
+#[path = "../../userland/src/uvc.rs"]
+pub mod uvc;
+
+/// Physical memory for the ACPI parser: `data` at `base`; anything outside is not there.
+pub struct Mem<'a> { pub base: u64, pub data: &'a [u8] }
+impl acpi_tables::Phys for Mem<'_> {
+    fn bytes(&self, addr: u64, len: usize) -> Option<&[u8]> {
+        let o = usize::try_from(addr.checked_sub(self.base)?).ok()?;
+        self.data.get(o..o.checked_add(len)?)
+    }
+}
+
+/// Where the ACPI seed image sits in "physical memory".
+pub const ACPI_BASE: u64 = 0x1000;
+
+/// A small but complete set of ACPI tables at [`ACPI_BASE`]: RSDP 2.0, XSDT, FADT (with a reset register),
+/// DSDT (`_S5_` and `_S3_`, a power button and a battery), MADT (2 processors, 1 I/O APIC), TPM2 and DMAR.
+pub fn acpi_seed() -> Vec<u8> {
+    fn table(sig: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut t = Vec::new();
+        t.extend_from_slice(sig);
+        t.extend_from_slice(&((36 + body.len()) as u32).to_le_bytes());
+        t.resize(36, 0);
+        t.extend_from_slice(body);
+        t
+    }
+    let at = |off: usize| ACPI_BASE + off as u64;
+    // Layout: RSDP at 0, XSDT at 64, then the tables one after another.
+    let mut dsdt_body = Vec::new();
+    dsdt_body.extend_from_slice(b"\x08_S5_\x12\x06\x04\x0A\x05\x00\x00\x00");
+    dsdt_body.extend_from_slice(b"\x08_S3_\x12\x06\x04\x0A\x01\x00\x00\x00");
+    dsdt_body.extend_from_slice(&[0x0C, 0x41, 0xD0, 0x0C, 0x0C]); // PNP0C0C
+    dsdt_body.extend_from_slice(b"\x0DPNP0C0A\0");
+    let dsdt = table(b"DSDT", &dsdt_body);
+    let mut madt_body = vec![0u8; 8];
+    madt_body[..4].copy_from_slice(&0xFEE0_0000u32.to_le_bytes());
+    for id in 0..2u8 { madt_body.extend_from_slice(&[0, 8, id, id, 1, 0, 0, 0]); }
+    madt_body.extend_from_slice(&[1, 12, 0, 0, 0, 0, 0xC0, 0xFE, 0, 0, 0, 0]);
+    let madt = table(b"APIC", &madt_body);
+    let mut tpm = vec![0u8; 16];
+    tpm[4..12].copy_from_slice(&0xFED4_0040u64.to_le_bytes());
+    tpm[12..16].copy_from_slice(&7u32.to_le_bytes());
+    let tpm2 = table(b"TPM2", &tpm);
+    let dmar = table(b"DMAR", &[0u8; 12]);
+    let xsdt_at = 64;
+    let n = 4;
+    let fadt_at = xsdt_at + 36 + 8 * n;
+    let fadt_len = 244;
+    let dsdt_at = fadt_at + fadt_len;
+    let madt_at = dsdt_at + dsdt.len();
+    let tpm_at = madt_at + madt.len();
+    let dmar_at = tpm_at + tpm2.len();
+    let mut fadt = vec![0u8; fadt_len - 36];
+    let put = |v: &mut Vec<u8>, o: usize, b: &[u8]| v[o - 36..o - 36 + b.len()].copy_from_slice(b);
+    put(&mut fadt, 40, &(at(dsdt_at) as u32).to_le_bytes());
+    put(&mut fadt, 46, &9u16.to_le_bytes());
+    put(&mut fadt, 64, &0x604u32.to_le_bytes());
+    put(&mut fadt, 112, &(1u32 << 10).to_le_bytes());
+    put(&mut fadt, 116, &[1]);
+    put(&mut fadt, 120, &0xCF9u64.to_le_bytes());
+    put(&mut fadt, 128, &[6]);
+    let fadt = table(b"FACP", &fadt);
+    let mut xsdt_body = Vec::new();
+    for t in [fadt_at, madt_at, tpm_at, dmar_at] { xsdt_body.extend_from_slice(&at(t).to_le_bytes()); }
+    let xsdt = table(b"XSDT", &xsdt_body);
+    let mut img = vec![0u8; dmar_at + dmar.len()];
+    img[..8].copy_from_slice(b"RSD PTR ");
+    img[9..15].copy_from_slice(b"AURORA");
+    img[15] = 2;
+    img[24..32].copy_from_slice(&at(xsdt_at).to_le_bytes());
+    for (o, t) in [(xsdt_at, &xsdt), (fadt_at, &fadt), (dsdt_at, &dsdt), (madt_at, &madt), (tpm_at, &tpm2), (dmar_at, &dmar)] {
+        img[o..o + t.len()].copy_from_slice(t);
+    }
+    img
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acpi_tables::parse;
+
+    #[test]
+    fn acpi_seed_parses() {
+        let img = acpi_seed();
+        let t = parse(&Mem { base: ACPI_BASE, data: &img }, ACPI_BASE, 1 << 16).expect("tables");
+        assert_eq!((t.revision, t.oem.as_str(), t.cpus, t.ioapics), (2, "AURORA", 2, 1));
+        assert_eq!(t.tables, ["DSDT", "FACP", "APIC", "TPM2", "DMAR"]);
+        assert_eq!((t.slp_typ_a, t.slp_typ_s3, t.sci_int, t.pm1a_cnt), (5, Some(1), 9, 0x604));
+        assert_eq!(t.reset, Some((1, 0xCF9, 6)));
+        assert_eq!(t.tpm2, Some((7, 0xFED4_0040)));
+        assert_eq!((t.devices.power_buttons, t.devices.batteries, t.dmars), (1, 1, 1));
+        assert!(t.dmar.is_some());
+    }
+
+    /// Regressions for the pointer-based parser this replaced: a FADT shorter than its fields, a DSDT shorter
+    /// than 8 bytes (its scan length underflowed) or longer than memory, a MADT claiming 4 GiB, an entry
+    /// running off the table. Each must parse without reading outside the image.
+    #[test]
+    fn acpi_corrupt_tables_stay_inside() {
+        let img = acpi_seed();
+        let find = |sig: &[u8]| img.windows(4).rposition(|w| w == sig).unwrap();
+        let mut cases = Vec::new();
+        let mut v = img.clone(); let f = find(b"FACP"); v[f + 4..f + 8].copy_from_slice(&40u32.to_le_bytes()); cases.push(v);
+        let mut v = img.clone(); let d = find(b"DSDT"); v[d + 4..d + 8].copy_from_slice(&4u32.to_le_bytes()); cases.push(v);
+        let mut v = img.clone(); let d = find(b"DSDT"); v[d + 4..d + 8].copy_from_slice(&(3u32 << 20).to_le_bytes()); cases.push(v);
+        let mut v = img.clone(); let m = find(b"APIC"); v[m + 4..m + 8].copy_from_slice(&u32::MAX.to_le_bytes()); cases.push(v);
+        let mut v = img.clone(); let m = find(b"APIC"); let e = m + 44; v[e + 1] = 255; cases.push(v);
+        let mut v = img.clone(); v.truncate(find(b"DMAR") + 20); cases.push(v);
+        for (i, v) in cases.iter().enumerate() {
+            let t = parse(&Mem { base: ACPI_BASE, data: v }, ACPI_BASE, 1 << 16);
+            assert!(t.is_some(), "case {i}: the RSDP and XSDT are intact");
+        }
+        // A DSDT of 4 bytes is not read at all; a FADT of 40 bytes gives zeros for the fields it lacks.
+        let t = parse(&Mem { base: ACPI_BASE, data: &cases[1] }, ACPI_BASE, 1 << 16).unwrap();
+        assert_eq!((t.slp_typ_a, t.tables.contains(&String::from("DSDT"))), (0, false));
+        let t = parse(&Mem { base: ACPI_BASE, data: &cases[0] }, ACPI_BASE, 1 << 16).unwrap();
+        assert_eq!((t.sci_int, t.reset), (0, None));
+    }
+}

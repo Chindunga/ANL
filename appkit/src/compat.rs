@@ -1,0 +1,54 @@
+//! Which system services an SDK app may use, by the kernel's ABI minor version (`SYS_CONSOLE_ABI`). An app
+//! asks [`Features::for_abi`] once and degrades instead of failing: on an older system the clipboard,
+//! notifications and appearance are simply absent.
+
+/// The oldest ABI an SDK app runs on: app windows (`CALL_SURFACE`) came with 1.15.
+pub const MIN_ABI: u32 = 15;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Features {
+    /// Windows with keys, clicks and a close notice (1.15).
+    pub windows: bool,
+    /// Network connections (`CALL_NET_OPEN`, 1.16).
+    pub network: bool,
+    /// The surface contract: generations, strides, resize, presentation notices (1.21).
+    pub surface_contract: bool,
+    /// Pointer press, release and drag, focus notices, clipboard, notifications, appearance, sound (1.22).
+    pub services: bool,
+    /// Files dropped on the window, with one read of each (1.23).
+    pub drop: bool,
+}
+
+impl Features {
+    pub fn for_abi(minor: u32) -> Features {
+        Features { windows: minor >= MIN_ABI, network: minor >= 16, surface_contract: minor >= 21, services: minor >= 22, drop: minor >= 23 }
+    }
+    /// Whether an SDK app can run at all.
+    pub fn runnable(&self) -> bool { self.windows }
+    /// One line for an app's log or About box.
+    pub fn describe(&self) -> &'static str {
+        match (self.windows, self.surface_contract, self.services) {
+            (false, _, _) => "no app windows on this system",
+            (true, false, _) => "windows only (no resize, clipboard or notifications)",
+            (true, true, false) => "windows and resize (no clipboard or notifications)",
+            (true, true, true) => "every SDK 1.0 service",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn features_follow_the_abi() {
+        assert!(!Features::for_abi(14).runnable());
+        let f = Features::for_abi(15);
+        assert!(f.windows && !f.network && !f.services);
+        assert_eq!(Features::for_abi(21).describe(), "windows and resize (no clipboard or notifications)");
+        let f = Features::for_abi(22);
+        assert!(f.windows && f.network && f.surface_contract && f.services && !f.drop);
+        let f = Features::for_abi(23);
+        assert!(f.services && f.drop);
+        assert_eq!(Features::for_abi(40), f, "later systems keep every service");
+    }
+}

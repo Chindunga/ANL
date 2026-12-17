@@ -13,6 +13,13 @@
 //!   aurafs reflink <img> <new> <source-path> <destination-path>
 //!   aurafs backup-keygen <new-key>
 //!   aurafs backup-seal|backup-open <source> <new-output> <key-file>
+//!   aurafs tm-stores <disk>                                   Time Machine stores on a backup disk image
+//!   aurafs tm-list|tm-verify <disk> <store>                   its snapshots; check every snapshot and object
+//!   aurafs tm-restore <disk> <store> <n|latest> <path> <new-dir>   copy files out of snapshot n
+//! The tm- commands recover the encrypted backups AuroraOS writes to another disk (FAT, exFAT, ext or AuraFS,
+//! with or without a partition table) without AuroraOS. They read the store's passphrase from the
+//! AURAFS_BACKUP_PASSPHRASE environment variable, or else from the first line of standard input; they never
+//! write the disk image.
 //! Read commands never write the image back (mount count stays unchanged).
 use aurafs::{AuraFs, Compression, Cred, NodeKind, RamDisk, Sphere, BLOCK};
 use std::{fs::{File, OpenOptions}, io::{Read, Write}, process::exit};
@@ -21,6 +28,53 @@ const BACKUP_MAGIC: &[u8] = b"Aurora AuraFS backup v1\0";
 const MAX_BACKUP_IMAGE: usize = 256 * 1024 * 1024;
 
 fn die(m: impl std::fmt::Display) -> ! { eprintln!("aurafs: {m}"); exit(1) }
+
+/// Every volume on a disk image, read-only: each partition, or the whole disk when it has no table.
+fn volumes(img: &str) -> Vec<Box<dyn vfs::Volume>> {
+    use vfs::{part, MemDisk, Partition, Sectors, Shared};
+    let d = Shared::new(MemDisk(std::fs::read(img).unwrap_or_else(|e| die(format!("{img}: {e}")))));
+    let mut parts: Vec<(u64, u64)> = part::scan(&mut d.clone()).iter().map(|p| (p.start, p.count)).collect();
+    if parts.is_empty() { parts.push((0, d.sector_count())); }
+    let mut out = Vec::new();
+    for (start, count) in parts {
+        let mut dev = Partition { disk: d.clone(), start, count };
+        let kind = part::identify(&mut dev, 0);
+        let mut notes = Vec::new();
+        if let Ok(v) = vfs::open_volumes(dev, kind, true, &mut notes) { out.extend(v); }
+    }
+    out
+}
+
+fn passphrase() -> Vec<u8> {
+    if let Ok(p) = std::env::var("AURAFS_BACKUP_PASSPHRASE") { return p.into_bytes(); }
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap_or_else(|e| die(format!("passphrase: {e}")));
+    line.trim_end_matches(['\r', '\n']).as_bytes().to_vec()
+}
+
+/// The volume holding backup store `name`, and the store opened with the passphrase.
+fn store(img: &str, name: &str) -> (Box<dyn vfs::Volume>, vfs::backup::Store) {
+    let mut vols = volumes(img);
+    let i = vols.iter_mut().position(|v| vfs::backup::stores(&mut **v).iter().any(|s| s == name))
+        .unwrap_or_else(|| die(format!("{img}: no backup store called {name:?} (see tm-stores)")));
+    let mut v = vols.swap_remove(i);
+    let (s, _) = vfs::backup::open(&mut *v, name, &passphrase()).unwrap_or_else(|e| die(format!("store {name:?}: {} (wrong passphrase?)", e.as_str())));
+    (v, s)
+}
+
+fn time(t: u64) -> String {
+    let (d, s) = (t / 86_400, t % 86_400);
+    // Civil date from days since 1970 (Howard Hinnant's algorithm).
+    let z = d as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (day, month) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
+    format!("{year:04}-{month:02}-{day:02} {:02}:{:02} UTC", s / 3600, s % 3600 / 60)
+}
 
 fn open(img: &str) -> AuraFs<RamDisk> {
     let data = std::fs::read(img).unwrap_or_else(|e| die(format!("{img}: {e}")));
@@ -235,8 +289,55 @@ fn main() {
                 save_new(out, &restored.into_device().into_bytes());
             }
         }
+        (Some("tm-stores"), Some(img)) => {
+            for mut v in volumes(img) {
+                for name in vfs::backup::stores(&mut *v) { println!("{}  {} \"{}\"", name, v.fs_name(), v.label()); }
+            }
+        }
+        (Some(cmd @ ("tm-list" | "tm-verify")), Some(img)) if a.len() == 4 => {
+            let (mut v, s) = store(img, &a[3]);
+            if cmd == "tm-list" {
+                let times = s.snapshots(&mut *v).unwrap_or_else(|e| die(e.as_str()));
+                for (i, t) in times.iter().enumerate() {
+                    let items = s.load(&mut *v, *t).unwrap_or_default();
+                    let files = items.iter().filter(|i| !i.dir).count();
+                    let bytes: u64 = items.iter().filter(|i| !i.dir).map(|i| i.size).sum();
+                    println!("{:>3}  {}  {} files, {} bytes", i + 1, time(*t), files, bytes);
+                }
+            } else {
+                let problems = s.verify(&mut *v).unwrap_or_else(|e| die(e.as_str()));
+                if problems.is_empty() { println!("every snapshot and object opens and matches"); }
+                else { for p in &problems { println!("{p}"); } exit(1); }
+            }
+        }
+        (Some("tm-restore"), Some(img)) if a.len() == 7 => {
+            let (mut v, s) = store(img, &a[3]);
+            let times = s.snapshots(&mut *v).unwrap_or_else(|e| die(e.as_str()));
+            let t = match a[4].as_str() {
+                "latest" => *times.last().unwrap_or_else(|| die("the store holds no snapshots")),
+                n => *n.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| times.get(i)).unwrap_or_else(|| die(format!("no snapshot {n} (see tm-list)"))),
+            };
+            let items = s.load(&mut *v, t).unwrap_or_else(|e| die(e.as_str()));
+            let want = a[5].trim_end_matches('/');
+            let dest = std::path::Path::new(&a[6]);
+            if dest.exists() { die(format!("{}: already exists; give a new folder", a[6])); }
+            let mut n = 0;
+            for item in items.iter().filter(|i| i.path == want || i.path.starts_with(&format!("{want}/")) || want.is_empty()) {
+                // Paths come from the store: refuse any that could climb out of the destination.
+                let rel = item.path.trim_start_matches('/');
+                if rel.split('/').any(|c| c.is_empty() || c == "." || c == "..") { die(format!("refusing unsafe path {:?} in the snapshot", item.path)); }
+                let out = dest.join(rel);
+                if item.dir { std::fs::create_dir_all(&out).unwrap_or_else(|e| die(format!("{}: {e}", out.display()))); continue; }
+                if let Some(p) = out.parent() { std::fs::create_dir_all(p).unwrap_or_else(|e| die(format!("{}: {e}", p.display()))); }
+                let data = s.read(&mut *v, item).unwrap_or_else(|e| die(format!("{}: {}", item.path, e.as_str())));
+                std::fs::write(&out, &data).unwrap_or_else(|e| die(format!("{}: {e}", out.display())));
+                n += 1;
+            }
+            if n == 0 && !items.iter().any(|i| i.path == want) { die(format!("{want}: not in snapshot {}", a[4])); }
+            println!("restored {n} file(s) from the snapshot of {} to {}", time(t), dest.display());
+        }
         _ => {
-            eprintln!("usage: aurafs <command> <img> [arguments]\n  mkfs|ls|cat|get|raw|tree|df|check|recover\n  snapshots|snapshot-create|snapshot-delete|snapshot-ls|snapshot-get|snapshot-gc|snapshot-restore|reflink\n  backup-keygen <new-key>\n  backup-seal|backup-open <source> <new-output> <key-file>");
+            eprintln!("usage: aurafs <command> <img> [arguments]\n  mkfs|ls|cat|get|raw|tree|df|check|recover\n  snapshots|snapshot-create|snapshot-delete|snapshot-ls|snapshot-get|snapshot-gc|snapshot-restore|reflink\n  backup-keygen <new-key>\n  backup-seal|backup-open <source> <new-output> <key-file>\n  tm-stores <disk>; tm-list|tm-verify <disk> <store>; tm-restore <disk> <store> <n|latest> <path> <new-dir>");
             exit(2)
         }
     }

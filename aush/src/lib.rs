@@ -9,10 +9,17 @@
 extern crate alloc;
 
 pub mod apps;
+pub mod audit;
+pub mod backup;
 pub mod calls;
 pub mod data;
+pub mod files;
+pub mod health;
+pub mod mac;
+pub mod revoke;
 pub mod seed;
 pub mod users;
+pub mod view;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -39,24 +46,60 @@ pub trait Host {
     fn sys(&self) -> Vec<(String, String)>;
     fn boot_log(&self) -> Vec<String>;
     fn reboot(&mut self) {}
+    /// Sessions running in the background (fast user switching): (uid, user, live processes).
+    fn sessions(&self) -> Vec<(u32, String, usize)> { Vec::new() }
+    /// What a background session's programs use: (bytes mapped, CPU ms, the CPU share divisor it runs at).
+    fn session_usage(&self, _uid: u32) -> (u64, u64, u64) { (0, 0, 1) }
+    /// Ends a background session: its processes, desktop and shell. Returns how many processes ended.
+    fn end_session(&mut self, _uid: u32) -> Result<usize, String> { Err(String::from("no session runs in the background")) }
     fn trace(&mut self, _line: &str) {}
     /// Hardware report for calls 0x70..0x75 (`devices`, `drives`, `usb`, `net`, `cpu`).
     fn hardware(&mut self, _call: u8, _args: &[&str]) -> Vec<String> { alloc::vec![String::from("no hardware access on this host")] }
     fn usb4(&mut self, _caller: &Cred, _args: &[&str]) -> Vec<String> { alloc::vec![String::from("USB4 connection manager unavailable")] }
+    /// Queues `data` for the printer; answers what was queued, or why not.
+    fn print(&mut self, _data: &[u8]) -> Result<String, String> { Err(String::from("no printer on this host")) }
+    /// `print status`: the printer port and its queue.
+    fn printer_status(&mut self) -> Vec<String> { alloc::vec![String::from("no printer on this host")] }
+    /// Starts recording `secs` seconds from the microphone into `path` (already created, empty, by the caller's
+    /// rights); the host writes the WAV file as `caller` when the time is up.
+    fn record(&mut self, _caller: &Cred, _path: &str, _secs: u32) -> Result<String, String> { Err(String::from("no microphone on this host")) }
+    /// `display`: the screen, the boot-time setting and the modes the firmware offers.
+    fn display_status(&mut self) -> Vec<String> { alloc::vec![String::from("no display information on this host")] }
+    /// The modes the firmware offers (width, height).
+    fn display_modes(&self) -> Vec<(u16, u16)> { Vec::new() }
+    /// Where the boot volume is mounted (`/media/...`), if it is.
+    fn boot_volume(&self) -> Option<String> { None }
+    /// `serial ...` for the second serial port; the caller's rights were checked.
+    fn serial(&mut self, _args: &[&str]) -> Vec<String> { alloc::vec![String::from("no second serial port on this host")] }
     fn power_off(&mut self) {}
     /// Requests ACPI S3 sleep with an RTC wake alarm `secs` seconds later.
     fn sleep(&mut self, _secs: u64) -> Result<String, String> { Err(String::from("sleep is not supported on this host")) }
+    /// `power check`: every driver with the power contract suspends and resumes, without a sleep.
+    fn power_check(&mut self) -> Result<String, String> { Err(String::from("no driver power contract on this host")) }
     /// Sleep support and history, for `power status`.
     fn power_status(&self) -> Vec<String> { Vec::new() }
+    /// The power daemon's state, settings, hooks and assertions, for `pmset -g`.
+    fn power_report(&self) -> Vec<String> { Vec::new() }
+    /// Checks a power setting and passes it to the power daemon; returns the key's canonical name.
+    fn power_set(&mut self, _key: &str, _value: u64) -> Result<String, String> { Err(String::from("no power daemon on this host")) }
     /// Starts a user-mode program image; returns its pid.
-    fn spawn(&mut self, _name: &str, _image: &[u8], _uid: u32, _user: &str) -> Result<u32, String> { Err(String::from("this host cannot run programs")) }
+    /// Starts a program; `args` is its argument and environment block (see `sysabi::SPAWN_ARGS`).
+    fn spawn(&mut self, _name: &str, _image: &[u8], _uid: u32, _user: &str, _args: &[u8]) -> Result<u32, String> { Err(String::from("this host cannot run programs")) }
     fn tasks(&self) -> Vec<String> { Vec::new() }
     /// Supervised system services and their state, for `services`.
     fn services(&self) -> Vec<String> { Vec::new() }
+    /// Admin control of the service manager: `start`, `stop` or `restart` a unit, or `reload` initd itself.
+    fn service_control(&mut self, _verb: &str, _unit: &str) -> Result<String, String> { Err(String::from("no service manager on this host")) }
     /// Ends `pid` if `uid` owns it (or `admin`).
     fn end(&mut self, _pid: u32, _uid: u32, _admin: bool) -> Result<String, String> { Err(String::from("no such process")) }
     /// Ed25519 public key that signs the programs in /bin (build key).
     fn signing_key(&self) -> Option<[u8; 32]> { None }
+    /// Measured boot: the TPM's status line and the measurement log (`event <pcr> <digest> <what>`).
+    fn measured_boot(&self) -> (String, Vec<String>) { (String::from("no TPM on this host"), Vec::new()) }
+    /// An attestation report for `nonce` (see `scripts/attest-verify.py`).
+    fn attest(&mut self, _nonce: &[u8]) -> Result<Vec<String>, String> { Err(String::from("there is no TPM on this host")) }
+    /// A new revocation list was installed (already checked); the host enforces it from now on.
+    fn revocation_changed(&mut self, _signed: &[u8]) {}
     /// Where the CSPRNG gets its entropy, for `random`.
     fn entropy_source(&self) -> String { String::from("host counter (not a hardware source)") }
 }
@@ -79,6 +122,9 @@ pub struct Session<D: BlockDevice, H: Host> {
     pub accounts: Vec<Account>,
     pub me: Account,
     pub cwd: String,
+    /// Accounts whose sessions keep running in the background (fast user switching): their file keys stay
+    /// in memory when someone else signs in. Set by the host.
+    pub keep_keys: Vec<u32>,
     index: Index,
     index_dirty: bool,
     fails: u32,
@@ -88,12 +134,36 @@ pub struct Session<D: BlockDevice, H: Host> {
     /// The Terminal runs text commands only. Graphical calls (open, theme, away,
     /// shut) belong to the desktop; diagnostic builds turn this off to script it.
     pub strict_surface: bool,
+    /// The backup service (`backup`).
+    pub backup: backup::State,
+    /// The audit log's writer.
+    pub audit: audit::State,
+    /// Clearances other than public, by uid (`clearance`).
+    pub clearances: alloc::collections::BTreeMap<u32, u8>,
+    /// The installed revocation list (`trust revoke`).
+    pub revocation: Option<apppkg::Revocation>,
 }
 
 /// Daily sleep/wake schedule (`sleep=HH:MM`, `wake=HH:MM`).
 pub const POWER_FILE: &str = "/etc/aura/power";
+/// Power daemon settings (`pmset`): `key=value` lines.
+pub const PMSET_FILE: &str = "/etc/aura/pmset";
+/// The display setting, on the boot volume (the kernel reads it before it chooses the screen mode).
+pub const DISPLAY_CONF: &str = "/aurora/display.conf";
+
+/// `mode 1920x1080` (the first line that starts with `mode`) to (1920, 1080); `mode auto` and anything else is
+/// None. Needs no heap: the kernel calls it before its heap exists.
+pub fn parse_display_mode(text: &str) -> Option<(u16, u16)> {
+    let line = text.lines().map(str::trim).find(|l| l.starts_with("mode"))?;
+    let (w, h) = line.strip_prefix("mode")?.trim().split_once('x')?;
+    let (w, h) = (w.trim().parse::<u16>().ok()?, h.trim().parse::<u16>().ok()?);
+    ((320..=7680).contains(&w) && (200..=4320).contains(&h)).then_some((w, h))
+}
 
 /// "HH:MM" -> minutes after midnight.
+/// An error line for the byte-stream file service: the errno number, then why.
+pub fn err_code(e: sysabi::Errno, why: &str) -> String { format!("{}{} {}", style::ERR, e as i32, why) }
+
 pub fn hhmm(s: &str) -> Option<u32> {
     let (h, m) = s.split_once(':')?;
     let (h, m) = (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?);
@@ -110,6 +180,14 @@ pub fn read_schedule<D: BlockDevice>(fs: &mut AuraFs<D>) -> Option<(u32, u32)> {
         if let Some(v) = l.strip_prefix("wake=") { wk = hhmm(v.trim()); }
     }
     Some((sl?, wk?))
+}
+
+/// A tag value as text when it is printable, else as hex.
+fn show_value(v: &[u8]) -> String {
+    match core::str::from_utf8(v) {
+        Ok(t) if t.chars().all(|c| !c.is_control()) => t.to_string(),
+        _ => v.iter().map(|b| format!("{:02x}", b)).collect(),
+    }
 }
 
 pub fn human(bytes: u64) -> String {
@@ -136,13 +214,33 @@ pub fn tokenize(line: &str) -> Vec<String> {
     out
 }
 
+/// Commands whose arguments hold a PIN, password, passphrase or a WireGuard key: they are kept out of terminal echo,
+/// history and the diagnostic trace.
 pub fn private_command(line: &str) -> Option<&'static str> {
-    match resolve(tokenize(line).first()?)? {
+    let t = tokenize(line);
+    let arg = |i: usize| t.get(i).map(String::as_str);
+    match resolve(t.first()?)? {
         id @ (BECOME | ENROL | REPIN | UNLOCK) => def(id).map(|c| c.name),
+        BACKUP if arg(1) == Some("to") => def(BACKUP).map(|c| c.name),
+        VOLUMES if matches!(arg(1), Some("unlock" | "encrypt")) || (arg(1) == Some("keys") && matches!(arg(3), Some("add" | "remove"))) => def(VOLUMES).map(|c| c.name),
+        // A WireGuard key written into a file (`add /Library/VPN/wg0.conf PrivateKey = ...`).
+        id if t.iter().any(|w| w.starts_with("PrivateKey") || w.starts_with("PresharedKey")) => def(id).map(|c| c.name),
         _ => None,
     }
 }
 
+/// The line as the diagnostic trace may show it: a private command keeps only the word that was typed.
+pub fn trace_line(line: &str) -> String {
+    match private_command(line) {
+        Some(_) => format!("{} [arguments hidden]", tokenize(line).first().map(String::as_str).unwrap_or("")),
+        None => String::from(line),
+    }
+}
+
+/// The WireGuard tunnel's configuration (wg-quick style), read by `net vpn up`, in a private folder of the admin's
+/// (made by `seed::ensure_layout`): only the admin reads or writes it.
+pub const VPN_DIR: &str = "/Library/VPN";
+pub const VPN_CONF: &str = "/Library/VPN/wg0.conf";
 fn err(cmd: &str, e: impl AsRef<str>) -> String { format!("{}{}: {}", style::ERR, cmd, e.as_ref()) }
 
 impl<D: BlockDevice, H: Host> Session<D, H> {
@@ -185,8 +283,14 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         }
         for a in &accounts { if a.vault.is_some() { fs.require_encryption(a.uid); } }
         let me = Account { uid: 65534, name: "guest".into(), admin: false, pin: String::new(), home: "/public".into(), vault: None };
-        Self { fs: Vfs::new(fs), host, accounts, cwd: me.home.clone(), me, index: Index::new(), index_dirty: true,
-            fails: 0, hold_until: 0, enrollment, fixtures: false, strict_surface: true }
+        let mut s = Self { fs: Vfs::new(fs), host, accounts, cwd: me.home.clone(), me, keep_keys: Vec::new(), index: Index::new(), index_dirty: true,
+            fails: 0, hold_until: 0, enrollment, fixtures: false, strict_surface: true, backup: backup::State::default(),
+            audit: audit::State::default(), clearances: alloc::collections::BTreeMap::new(), revocation: None };
+        s.backup_load();
+        s.mac_load();
+        s.revocation_load();
+        s.audit_load();
+        s
     }
 
     fn check_hold(&self) -> Result<(), String> {
@@ -289,6 +393,89 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     }
     pub fn udsp_user(&self) -> User { User::new(&self.me.name, self.me.admin) }
 
+    /// `volumes unlock|lock|encrypt|keys|rekey|erase`: encrypted disks under /media (admin only).
+    fn volume_keys(&mut self, c: &Cred, a: &[&str], r: &mut Run) {
+        let name = "volumes";
+        let now = self.host.epoch();
+        let fail = |r: &mut Run, e: FsError| r.lines.push(err(name, match e {
+            FsError::Denied if !c.admin => "only the admin manages encrypted disks",
+            FsError::Denied => "wrong passphrase",
+            FsError::NotFound => "no such disk (see `volumes`)",
+            FsError::Unsupported => "not an encrypted disk",
+            FsError::Busy => "a key rotation is already running, or that is the last passphrase",
+            FsError::TooLarge => "all 8 passphrase slots are used",
+            FsError::InvalidName => "give a passphrase of at least 8 characters",
+            e => e.as_str(),
+        }));
+        let short = |p: &str| p.chars().count() < 8;
+        match (a[0], a.len()) {
+            ("unlock", 3) => match self.fs.unlock_volume(c, a[1], a[2].as_bytes(), now) {
+                Ok(m) => { self.index_dirty = true; r.lines.push(format!("{}{} unlocked and mounted at /media/{} (admin only until you `grant` it)", style::OK, a[1], m)); }
+                Err(e) => fail(r, e),
+            },
+            ("lock", 2) => match self.fs.lock_volume(c, a[1]) {
+                Ok(src) => {
+                    if self.cwd.starts_with("/media/") { self.cwd = self.me.home.clone(); }
+                    self.index_dirty = true;
+                    r.lines.push(format!("{}synced and locked; its keys left memory (`volumes unlock {} <passphrase>`)", style::OK, src));
+                }
+                Err(e) => fail(r, e),
+            },
+            ("encrypt", 3) | ("encrypt", 4) => {
+                if short(a[2]) { return fail(r, FsError::InvalidName); }
+                match self.fs.encrypt_volume(c, a[1], a[2].as_bytes(), users::cost(), a.get(3).copied().unwrap_or("Encrypted"), now) {
+                    Ok(m) => { self.index_dirty = true; r.lines.push(format!("{}{} is now an encrypted AuraFS disk, mounted at /media/{}", style::OK, a[1], m)); }
+                    Err(e) => fail(r, e),
+                }
+            }
+            ("keys", 4) if a[2] == "add" || a[2] == "remove" => {
+                if !c.admin { return fail(r, FsError::Denied); }
+                if a[2] == "add" && short(a[3]) { return fail(r, FsError::InvalidName); }
+                let Some(i) = self.fs.find_mount(a[1]) else { return fail(r, FsError::NotFound) };
+                let Some(k) = self.fs.mounts[i].vol.crypto() else { return fail(r, FsError::Unsupported) };
+                let res = if a[2] == "add" { k.add_passphrase(a[3].as_bytes(), users::cost()) } else { k.remove_passphrase(a[3].as_bytes()) };
+                let n = k.info().slots;
+                match res {
+                    Ok(slot) => r.lines.push(format!("{}passphrase {} slot {}; {} of 8 slots in use", style::OK, if a[2] == "add" { "added in" } else { "removed from" }, slot, n)),
+                    Err(e) => fail(r, e),
+                }
+            }
+            ("rekey", 2) => {
+                if !c.admin { return fail(r, FsError::Denied); }
+                let Some(i) = self.fs.find_mount(a[1]) else { return fail(r, FsError::NotFound) };
+                let Some(k) = self.fs.mounts[i].vol.crypto() else { return fail(r, FsError::Unsupported) };
+                match k.rekey() {
+                    Ok(()) => r.lines.push(format!("{}rotating the data key of {} blocks; the disk stays in use (`volumes keys {}` shows progress)", style::OK, k.info().blocks, a[1])),
+                    Err(e) => fail(r, e),
+                }
+            }
+            ("keys", 2) => {
+                if !c.admin { return fail(r, FsError::Denied); }
+                let Some(i) = self.fs.find_mount(a[1]) else { return fail(r, FsError::NotFound) };
+                let Some(k) = self.fs.mounts[i].vol.crypto() else { return fail(r, FsError::Unsupported) };
+                let info = k.info();
+                r.lines.push(format!("{}{}", style::HEAD, a[1]));
+                r.lines.push(String::from("  cipher    BEAR wide-block (keyed SHA-256 and XChaCha20), block number as tweak"));
+                r.lines.push(format!("  slots     {} of 8 passphrases (Argon2id), master key wraps the data key", info.slots));
+                r.lines.push(match info.rekey {
+                    Some(p) => format!("  rotation  {} of {} blocks re-encrypted ({}%)", p, info.blocks, p * 100 / info.blocks.max(1)),
+                    None => format!("  rotation  none running; header generation {}", info.generation),
+                });
+            }
+            ("erase", 2) => match self.fs.erase_volume(c, a[1]) {
+                Ok(()) => r.lines.push(format!("{}{}: keys destroyed; its contents can never be read again", style::OK, a[1])),
+                Err(e) => fail(r, e),
+            },
+            _ => r.lines.push(err(name, "usage: volumes [unlock <disk> <passphrase> | lock <name> | encrypt <disk> <passphrase> [label] | keys <name> [add|remove <passphrase>] | rekey <name> | erase <disk>]")),
+        }
+    }
+
+    /// An account by name, or `#<uid>` for a number.
+    fn uid_named(&self, u: &str) -> Option<u32> {
+        if let Some(n) = u.strip_prefix('#') { return n.parse().ok(); }
+        self.accounts.iter().find(|a| a.name == u).map(|a| a.uid)
+    }
+
     fn owner_name(&self, uid: u32) -> String {
         if uid == aurafs::SYSTEM_UID { return String::from("system"); }
         self.accounts.iter().find(|a| a.uid == uid).map(|a| a.name.clone()).unwrap_or_else(|| format!("#{}", uid))
@@ -351,11 +538,36 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     /// Checks `pin` for account `uid`, upgrades old records, and unlocks that
     /// account's files (and, for the admin, every escrowed key). Other keys
     /// are erased first. Returns status lines.
+    /// Checks the admin's PIN or password for an elevation request, without signing anyone in or touching
+    /// file keys. Shares the sign-in attempt counter and pause, so it cannot be used to guess faster.
+    /// Returns the admin account's uid and name.
+    pub fn confirm_admin(&mut self, pin: &str) -> Result<(u32, String), String> {
+        self.check_hold()?;
+        let Some(acc) = self.accounts.iter().find(|a| a.admin).cloned() else { return Err(String::from("no admin account")) };
+        if users::check(&acc, pin).is_none() {
+            self.audit_denial(Some(&acc.name), "elevation refused: wrong admin PIN");
+            return Err(self.failed_attempt("wrong PIN"));
+        }
+        if !self.fixtures && (pin == "admin" || pin == "0000") {
+            return Err(self.failed_attempt("Public admin password retired; restore on a fresh install"));
+        }
+        self.fails = 0;
+        Ok((acc.uid, acc.name))
+    }
+
+    /// Erases every file key in memory except `uid`'s and those of sessions kept in the background.
+    pub fn lock_keys_except(&mut self, uid: u32) {
+        let keep: Vec<(u32, [u8; 32])> = self.keep_keys.iter().chain(core::iter::once(&uid)).filter_map(|u| self.fs.key_of(*u).map(|k| (*u, k))).collect();
+        self.fs.lock_all();
+        for (u, k) in keep { self.fs.unlock(u, k); }
+    }
+
     pub fn sign_in(&mut self, uid: u32, pin: &str) -> Result<Vec<String>, String> {
         self.check_hold()?;
         let Some(i) = self.accounts.iter().position(|a| a.uid == uid) else { return Err(String::from("no such account")) };
         let acc = self.accounts[i].clone();
         let Some(u) = users::check(&acc, pin) else {
+            self.audit_denial(Some(&acc.name), "sign-in refused: wrong PIN");
             return Err(self.failed_attempt("wrong PIN"));
         };
         if acc.admin && !self.fixtures && (pin == "admin" || pin == "0000") {
@@ -382,7 +594,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             }
         };
         if dirty { self.save_accounts().map_err(|e| String::from(e.as_str()))?; }
-        self.fs.lock_all();
+        self.lock_keys_except(uid);
         self.fs.unlock(uid, fk);
         let mut moved = self.fs.encrypt_owned(uid).unwrap_or(0);
         if let Some(xs) = xs {
@@ -392,7 +604,10 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 if let Some(k) = o.escrowed_key(&xs) { self.fs.unlock(o.uid, k); moved += self.fs.encrypt_owned(o.uid).unwrap_or(0); n += 1; }
             }
             notes.push(format!("admin escrow: unlocked {} other account(s)", n));
+            if let Some(b) = self.backup_unseal(&xs) { notes.push(b); }
+            self.audit_unseal(&xs);
         }
+        self.audit(Some(&acc.name), "signed in");
         if moved > 0 { notes.push(format!("encrypted {} file(s) that were still stored as plaintext", moved)); }
         Ok(notes)
     }
@@ -419,8 +634,53 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         };
         let name = def(id).map(|d| d.name).unwrap_or("?");
         let args: Vec<&str> = argv[1..].iter().map(|s| s.as_str()).collect();
-        self.dispatch(id, name, &args, &mut r);
+        self.dispatch_audited(id, name, &args, &mut r);
         r
+    }
+
+    /// `attest [log | <nonce-hex> [to <file>]]`.
+    fn attest_call(&mut self, c: &Cred, a: &[&str], out: &mut Vec<String>) {
+        let name = "attest";
+        match a {
+            [] | ["log"] => {
+                let (status, log) = self.host.measured_boot();
+                out.push(format!("{}Measured boot  -  {}", style::HEAD, status));
+                for p in [9u8, 10] {
+                    let n = log.iter().filter(|l| l.split(' ').nth(1) == Some(&p.to_string())).count();
+                    out.push(format!("  PCR {:<3} {} measurement(s){}", p, n, if p == 9 { " (kernel, built-in programs, drivers, revocation list)" } else { " (programs started)" }));
+                }
+                if a == ["log"] {
+                    for l in log { let f: Vec<&str> = l.splitn(4, ' ').collect(); if f.len() == 4 { out.push(format!("  {:>2}  {}  {}", f[1], &f[2][..16], f[3])); } }
+                } else { out.push(format!("{}  `attest log` lists them; `attest <nonce> to <file>` writes a report for scripts/attest-verify.py", style::DIM)); }
+            }
+            [nonce, rest @ ..] if rest.is_empty() || (rest.len() == 2 && rest[0] == "to") => {
+                let Some(n) = aurora_crypto::unhex(nonce).filter(|n| !n.is_empty() && n.len() <= 32) else { out.push(err(name, "the nonce is 1 to 32 bytes in hex, chosen by the verifier")); return };
+                let report = match self.host.attest(&n) { Ok(r) => r, Err(e) => { out.push(err(name, e)); return; } };
+                match rest {
+                    [] => out.extend(report),
+                    [_, file] => {
+                        let p = self.abs(file);
+                        let body = report.join("\n") + "\n";
+                        match self.fs.write_file(c, &p, body.as_bytes(), false) {
+                            Ok(()) => { self.index_dirty = true; out.push(format!("{}attestation report ({} lines) written to {}", style::OK, report.len(), self.pretty(&p))); }
+                            Err(e) => out.push(err(name, e.as_str())),
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            _ => out.push(err(name, "usage: attest [log | <nonce-hex> [to <file>]]")),
+        }
+    }
+
+    /// `dispatch`, then a record in the audit log for calls that change who can do what.
+    fn dispatch_audited(&mut self, id: u8, name: &str, a: &[&str], r: &mut Run) {
+        let who = self.me.name.clone();
+        self.dispatch(id, name, a, r);
+        if let Some(what) = audit::describe(id, a) {
+            if r.lines.iter().any(|l| l.starts_with(style::ERR)) { self.audit_denial(Some(&who), &format!("{} (failed)", what)); }
+            else { self.audit(Some(&who), &what); }
+        }
     }
 
     /// Runs one already-resolved call for the system-call path: the user-mode
@@ -429,7 +689,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     pub fn call(&mut self, id: u8, args: &[&str]) -> Run {
         let mut r = Run::default();
         match def(id) {
-            Some(d) => self.dispatch(id, d.name, args, &mut r),
+            Some(d) => self.dispatch_audited(id, d.name, args, &mut r),
             None => r.lines.push(err("call", format!("{:#04x} is not in the call list", id))),
         }
         r
@@ -453,24 +713,20 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 return;
             }
         }
+        // Mandatory labels: nobody reads above their clearance, and contents never move to a lower level.
+        if let Some(m) = self.mac_check(&c, id, a) {
+            self.audit_denial(None, &format!("{} refused: {}", name, m));
+            out.push(err(name, m));
+            return;
+        }
         if self.strict_surface && graphical(id) {
             out.push(err(name, format!("this is a desktop action: {}", desktop_hint(id))));
             return;
         }
         match id {
-            SYSCALLS => {
-                let want = a.first().copied();
-                out.push(format!("{}Kernel system calls  -  ABI 1.{}  (int 0x80, number in rax, arguments in rdi rsi rdx r10)", style::HEAD, sysabi::ABI_MINOR));
-                out.push(format!("{}  No.   Name        Arguments              Class    Who     What", style::DIM));
-                let mut n = 0;
-                for c in sysabi::TABLE.iter().filter(|c| want.is_none_or(|w| c.class.label() == w)) {
-                    let who = match c.who { sysabi::Who::Any => "any", sysabi::Who::Driver => "driver", sysabi::Who::Kernel => "kernel" };
-                    out.push(format!("  {:#04x}  {:<11} {:<22} {:<8} {:<7} {}", c.nr, c.name, c.args, c.class.label(), who, c.about));
-                    n += 1;
-                }
-                if n == 0 { out.push(err(name, "classes: process, time, memory, ipc, console, service, driver")); return; }
-                out.push(format!("{}  Calls added in ABI 1.1 return a negative errno on failure (up to -4095); older calls return -1.", style::DIM));
-            }
+            // Formatted by the Aura Shell program in ring 3 from `CALL_LIST` and `CALL_STAT` (ABI 1.12) and the ABI
+            // table it carries; the kernel no longer lays these out.
+            SYSCALLS | LOOK | INFO | TREE => out.push(err(name, "is done by the Aura Shell program; programs use CALL_LIST and CALL_STAT")),
             CALLS_ => {
                 if let Some(w) = a.first() {
                     match resolve(w).and_then(def) {
@@ -492,19 +748,6 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                         let alias = if d.alias.is_empty() { String::from("-") } else { d.alias.to_string() };
                         out.push(format!("  {:#04x}  {:<8}{:<9}{}", d.id, d.name, alias, d.about));
                     }
-                }
-            }
-            LOOK => {
-                let p = self.abs(a.first().copied().unwrap_or("."));
-                let items = fs_try!(self.fs.list(&c, &p));
-                if items.is_empty() { out.push(format!("{}  (empty)", style::DIM)); }
-                for it in items {
-                    let dir = it.kind == NodeKind::Dir;
-                    let size = if dir { String::from("-") } else { human(it.size) };
-                    let owner = self.owner_name(it.owner);
-                    let st = if dir { style::ACCENT.to_string() } else if it.kind == NodeKind::App { style::OK.to_string() } else { String::new() };
-                    let nm = if dir { format!("{}/", it.name) } else { it.name };
-                    out.push(format!("{}{:<8} {:<6} {:>9}  {}", st, it.sphere.as_str(), owner, size, nm));
                 }
             }
             GO => {
@@ -558,36 +801,6 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 let res = if id == MOVE { self.fs.rename(&c, &f, &t) } else { self.fs.copy(&c, &f, &t) };
                 match res { Ok(()) => self.index_dirty = true, Err(e) => out.push(err(name, e.as_str())) }
             }
-            INFO => {
-                if !self.need(a, 1, name, r) { return; }
-                let out = &mut r.lines;
-                let p = self.abs(a[0]);
-                let st = match self.fs.stat(&c, &p) { Ok(s) => s, Err(e) => { out.push(err(name, e.as_str())); return; } };
-                let kind = match st.kind { NodeKind::Dir => "folder", NodeKind::App => "app", _ => "file" };
-                out.push(format!("{}{}", style::HEAD, self.pretty(&p)));
-                out.push(format!("  kind      {}", kind));
-                out.push(format!("  sphere    {}", st.sphere.as_str()));
-                out.push(format!("  owner     {} (uid {})", self.owner_name(st.owner), st.owner));
-                out.push(format!("  size      {}  ({} blocks, {} extents)", human(st.size), st.blocks, st.extents));
-                out.push(format!("  inode     {}", st.ino));
-                out.push(format!("  modified  {}", st.mtime));
-            }
-            TREE => {
-                let p = self.abs(a.first().copied().unwrap_or("."));
-                let mut rows: Vec<(usize, String, bool)> = Vec::new();
-                let depth0 = p.matches('/').count() - (p == "/") as usize;
-                let res = self.fs.walk(&c, &p, &mut |path, it| {
-                    let d = path.matches('/').count() - depth0 - 1;
-                    rows.push((d, it.name.clone(), it.kind == NodeKind::Dir));
-                });
-                let out = &mut r.lines;
-                if let Err(e) = res { out.push(err(name, e.as_str())); return; }
-                out.push(format!("{}{}", style::ACCENT, self.pretty(&p)));
-                for (d, n, dir) in rows.iter().take(200) {
-                    let pad: String = core::iter::repeat("  ").take(*d + 1).collect();
-                    out.push(format!("{}{}{}{}", if *dir { style::ACCENT.to_string() } else { String::new() }, pad, n, if *dir { "/" } else { "" }));
-                }
-            }
             SHARE | SEAL => {
                 if !self.need(a, 1, name, r) { return; }
                 let out = &mut r.lines;
@@ -598,17 +811,97 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     Err(e) => out.push(err(name, e.as_str())),
                 }
             }
+            ALLOW => {
+                if !self.need(a, 2, name, r) { return; }
+                let p = self.abs(a[0]);
+                let Some(uid) = self.uid_named(a[1]) else { r.lines.push(err(name, format!("no account named {}", a[1]))); return; };
+                let rights = match a.get(2).copied().unwrap_or("read") {
+                    "read" | "r" => aurafs::ACL_READ,
+                    "write" | "rw" | "w" | "both" => aurafs::ACL_READ | aurafs::ACL_WRITE,
+                    "none" | "-" | "off" => 0,
+                    x => { r.lines.push(err(name, format!("{}: say read, write or none", x))); return; }
+                };
+                let who = self.owner_name(uid);
+                let out = &mut r.lines;
+                match self.fs.set_acl(&c, &p, uid, rights) {
+                    Ok(()) if rights == 0 => out.push(format!("{}{} no longer has extra access to {}", style::OK, who, self.pretty(&p))),
+                    Ok(()) => out.push(format!("{}{} may now {} {}", style::OK, who, if rights & aurafs::ACL_WRITE != 0 { "read and change" } else { "read" }, self.pretty(&p))),
+                    Err(FsError::Denied) => out.push(err(name, "only the owner (or the admin) can change who may use this")),
+                    Err(FsError::TooLarge) => out.push(err(name, "at most 32 people per file")),
+                    Err(e) => out.push(err(name, e.as_str())),
+                }
+            }
+            TAG => {
+                if !self.need(a, 1, name, r) { return; }
+                let p = self.abs(a[0]);
+                let out = &mut r.lines;
+                match (a.get(1), a.get(2)) {
+                    (None, _) => match self.fs.attrs(&c, &p) {
+                        Ok(at) if at.xattrs.is_empty() => out.push(format!("{}no tags on {}", style::DIM, self.pretty(&p))),
+                        Ok(at) => for (k, v) in at.xattrs {
+                            out.push(format!("{:<24} {}", k, show_value(&v)));
+                        },
+                        Err(e) => out.push(err(name, e.as_str())),
+                    },
+                    (Some(k), None) => match self.fs.xattr_get(&c, &p, k) {
+                        Ok(v) => out.push(show_value(&v)),
+                        Err(e) => out.push(err(name, e.as_str())),
+                    },
+                    (Some(k), Some(_)) => {
+                        let v = a[2..].join(" ");
+                        let value = if v == "-" { None } else { Some(v.as_bytes()) };
+                        match self.fs.xattr_set(&c, &p, k, value) {
+                            Ok(()) => out.push(format!("{}{} {} on {}", style::OK, k, if value.is_none() { "removed" } else { "set" }, self.pretty(&p))),
+                            Err(FsError::InvalidName) => out.push(err(name, "a tag name is 1-64 printable characters, no spaces")),
+                            Err(FsError::Denied) if k.starts_with(aurafs::XATTR_SYSTEM) => out.push(err(name, "system. tags are set by the admin")),
+                            Err(e) => out.push(err(name, e.as_str())),
+                        }
+                    }
+                }
+            }
+            QUOTA => {
+                let rows: Vec<(u32, u64, Option<u64>)> = match a.first() {
+                    None if c.admin => self.fs.quotas().into_iter().map(|(u, used, lim)| (u, used, Some(lim))).collect(),
+                    None => { let (u, l) = self.fs.quota(c.uid); alloc::vec![(c.uid, u, l)] }
+                    Some(who) => {
+                        let Some(uid) = self.uid_named(who) else { r.lines.push(err(name, format!("no account named {}", who))); return; };
+                        if let Some(lim) = a.get(1) {
+                            let blocks = match *lim { "off" | "none" | "0" => 0, x => match x.parse::<u64>() {
+                                Ok(n) => n, Err(_) => { r.lines.push(err(name, "give a number of 4 KiB blocks, or off")); return; } } };
+                            if let Err(e) = self.fs.set_quota(&c, uid, blocks) {
+                                r.lines.push(err(name, if e == FsError::Denied { "only the admin sets quotas" } else { e.as_str() }));
+                                return;
+                            }
+                        } else if uid != c.uid && !c.admin {
+                            r.lines.push(err(name, "you can see your own quota only"));
+                            return;
+                        }
+                        let (u, l) = self.fs.quota(uid);
+                        alloc::vec![(uid, u, l)]
+                    }
+                };
+                let out = &mut r.lines;
+                if rows.is_empty() { out.push(format!("{}no quotas set", style::DIM)); }
+                for (uid, used, lim) in rows {
+                    let who = self.owner_name(uid);
+                    match lim {
+                        Some(l) => out.push(format!("{:<12} {} of {} used ({} of {} blocks)", who, human(used * 4096), human(l * 4096), used, l)),
+                        None => out.push(format!("{:<12} {} used, no limit", who, human(used * 4096))),
+                    }
+                }
+            }
             SEEK => {
                 if !self.need(a, 1, name, r) { return; }
                 let q = a.join(" ");
                 self.ensure_index();
                 let user = self.udsp_user();
-                let hits = self.index.query(&user, &q, 12);
-                let lines: Vec<String> = hits.iter().map(|h| {
+                let found: Vec<(String, String)> = self.index.query(&user, &q, 48).iter().map(|h| {
                     let badge = match &h.entry.vis { Visibility::Private(_) => "private", Visibility::Public => "public", Visibility::System => if h.entry.kind == Kind::App { "app" } else { "system" } };
                     let st = if matches!(h.entry.vis, Visibility::Private(_)) { style::ACCENT.to_string() } else { String::new() };
-                    format!("{}{:<8} {}", st, badge, self.pretty(&h.entry.path))
+                    (h.entry.path.clone(), format!("{}{:<8} {}", st, badge, self.pretty(&h.entry.path)))
                 }).collect();
+                // Results above the caller's clearance are left out, as if they were not there.
+                let lines: Vec<String> = found.into_iter().filter(|(p, _)| self.mac_allows(&c, p, false)).map(|x| x.1).take(12).collect();
                 let out = &mut r.lines;
                 if lines.is_empty() { out.push(format!("{}no results for \"{}\" in places you can access", style::DIM, q)); }
                 else { out.push(format!("{}{} results for \"{}\" (your files + public)", style::DIM, lines.len(), q)); out.extend(lines); }
@@ -637,13 +930,13 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     Some(pin) => match self.sign_in(acc.uid, pin) {
                         Ok(notes) => { for n in notes { out.push(format!("{}  {}", style::DIM, n)); } }
                         Err(e) if !self.me.admin => { out.push(err(name, e)); return; }
-                        Err(_) => { let k = self.fs.key_of(acc.uid); self.fs.lock_all(); if let Some(k) = k { self.fs.unlock(acc.uid, k); } }
+                        Err(_) => { let k = self.fs.key_of(acc.uid); self.lock_keys_except(acc.uid); if let Some(k) = k { self.fs.unlock(acc.uid, k); } }
                     },
                     None if self.me.admin => {
                         // The admin may switch without a PIN, carrying only that
                         // account's escrowed key.
                         let k = self.fs.key_of(acc.uid);
-                        self.fs.lock_all();
+                        self.lock_keys_except(acc.uid);
                         if let Some(k) = k { self.fs.unlock(acc.uid, k); }
                     }
                     None => { out.push(err(name, "a PIN is required")); return; }
@@ -669,20 +962,85 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 }
             }
             LOCK => {
-                self.fs.lock_all();
+                self.lock_keys_except(u32::MAX);
                 out.push(format!("{}locked: file keys erased from memory; `unlock <pin>` to open them again", style::OK));
                 r.effects.push(Effect::UserChanged);
             }
+            SESSIONS => match a {
+                [] => {
+                    let list = self.host.sessions();
+                    out.push(format!("{}{} session(s) signed in", style::HEAD, list.len() + 1));
+                    out.push(format!("  {:<8} at the screen", self.me.name));
+                    for (uid, n, procs) in list {
+                        let name = self.accounts.iter().find(|a| a.uid == uid).map(|a| a.name.clone()).unwrap_or_else(|| uid.to_string());
+                        let _ = n;
+                        let (bytes, ms, div) = self.host.session_usage(uid);
+                        let share = if div > 1 { format!(", 1/{} CPU share", div) } else { String::new() };
+                        out.push(format!("  {:<8} in the background, {} process(es), {} mapped, {} s of CPU{}, files {}", name, procs, human(bytes), ms / 1000, share, if self.fs.is_unlocked(uid) { "unlocked" } else { "locked" }));
+                    }
+                }
+                ["end", who] => {
+                    let Some(acc) = self.accounts.iter().find(|x| x.name == *who).cloned() else { out.push(err(name, "no such account")); return; };
+                    if acc.uid == self.me.uid { out.push(err(name, "that is your own session; use `away` to lock the screen")); return; }
+                    if !self.me.admin { out.push(err(name, "only the admin can end another person's session")); return; }
+                    match self.host.end_session(acc.uid) {
+                        Ok(n) => {
+                            self.fs.lock(acc.uid);
+                            self.keep_keys.retain(|u| *u != acc.uid);
+                            let msg = format!("ended {}'s session: {} process(es) stopped, file key erased", acc.name, n);
+                            self.audit(None, &msg);
+                            out.push(format!("{}{}", style::OK, msg));
+                        }
+                        Err(e) => out.push(err(name, e)),
+                    }
+                }
+                _ => out.push(err(name, "usage: sessions [end <user>]")),
+            },
             AWAY => {
                 out.push(format!("{}screen locked; your files stay unlocked until you sign out or `lock`", style::OK));
                 r.effects.push(Effect::Lock);
             }
             THEME => match a.first().copied() {
-                None => out.push(String::from("usage: theme light|dark")),
+                None => out.push(String::from("usage: theme light|dark | theme effects shadows|blur|animations|all on|off")),
+                Some("effects") => match (a.get(1).copied(), a.get(2).copied()) {
+                    (Some(n @ ("shadows" | "blur" | "animations" | "all")), Some(v @ ("on" | "off"))) => {
+                        out.push(format!("{}effects: {} {}", style::OK, n, v));
+                        r.effects.push(Effect::Visual(String::from(n), v == "on"));
+                    }
+                    _ => out.push(err(name, "usage: theme effects shadows|blur|animations|all on|off")),
+                },
                 Some("light") => { out.push(format!("{}appearance: light", style::OK)); r.effects.push(Effect::Theme(false)); }
                 Some("dark") => { out.push(format!("{}appearance: dark", style::OK)); r.effects.push(Effect::Theme(true)); }
                 Some(_) => out.push(err(name, "use light or dark")),
             },
+            VAULT if a.first() == Some(&"rotate") => {
+                if !self.need(a, 2, name, r) { return; }
+                let out = &mut r.lines;
+                let uid = self.me.uid;
+                if let Err(e) = self.sign_in(uid, a[1]) { out.push(err(name, e)); return; }
+                let Some(old) = self.fs.key_of(uid) else { out.push(err(name, "this account has no file key")); return; };
+                let new = aurora_crypto::rng::bytes::<32>();
+                let files = match self.fs.rekey_owned(uid, new) { Ok(n) => n, Err(e) => { out.push(err(name, e.as_str())); return; } };
+                let kek = self.accounts.iter().find(|x| x.uid == uid).and_then(|x| users::check(x, a[1])).and_then(|u| u.kek);
+                let xs = if self.me.admin { kek.and_then(|k| self.accounts.iter().find(|x| x.uid == uid)?.escrow_secret(&k)) } else { None };
+                let apub = self.admin_public();
+                let saved = self.accounts.clone();
+                if let Some(x) = self.accounts.iter_mut().find(|x| x.uid == uid) {
+                    x.rekey(a[1], Some(new), xs, apub);
+                    if let (false, Some(to)) = (x.admin, apub) { x.set_escrow(&to, &new); }
+                    self.me = x.clone();
+                }
+                match self.save_accounts() {
+                    Ok(()) => out.push(format!("{}new file key: {} file(s) re-encrypted; the old key opens nothing now{}", style::OK, files,
+                        if apub.is_some() && !self.me.admin { "; escrow to the admin renewed" } else { "" })),
+                    Err(e) => {
+                        // The accounts file still holds the old key: put the files back under it.
+                        self.accounts = saved;
+                        let _ = self.fs.rekey_owned(uid, old);
+                        out.push(err(name, format!("could not save the new key ({}); nothing changed", e.as_str())));
+                    }
+                }
+            }
             VAULT => {
                 let st = self.fs.crypto_stats();
                 let c = users::cost();
@@ -699,6 +1057,61 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 out.push(format!("  unlocked  {} of {} account key(s) in memory", st.unlocked, st.owners));
                 out.push(format!("{}  names, sizes and folder structure are not encrypted", style::DIM));
             }
+            BACKUP => self.backup_call(&c, a, &mut r.lines),
+            LABEL => self.label_call(&c, a, &mut r.lines),
+            CLEARANCE => self.clearance_call(&c, a, &mut r.lines),
+            AUDIT => self.audit_call(&c, a, &mut r.lines),
+            ATTEST => self.attest_call(&c, a, &mut r.lines),
+            SHRED => {
+                if !self.need(a, 1, name, r) { return; }
+                let p = self.abs(a[0]);
+                let out = &mut r.lines;
+                if self.fs.mount_of(&p).is_some() { out.push(err(name, "only files on the AuraFS system volume can be shredded")); return; }
+                match self.fs.root.shred(&c, &p) {
+                    Ok(n) => { self.index_dirty = true; out.push(format!("{}{} deleted; {} block(s) overwritten with zeros", style::OK, self.pretty(&p), n)); }
+                    Err(e) => out.push(err(name, e.as_str())),
+                }
+            }
+            DISK if a.first() == Some(&"trim") => {
+                let out = &mut r.lines;
+                if !c.admin { out.push(err(name, "only the admin can trim disks")); return; }
+                let say = |out: &mut Vec<String>, what: &str, res: Result<(u64, u64), FsError>| out.push(match res {
+                    Ok((b, n)) => format!("{}{}: {} free block(s) in {} range(s) discarded", style::OK, what, b, n),
+                    Err(FsError::Unsupported) => format!("{}{}: not trimmed (the drive has no TRIM, or the volume is encrypted or has snapshots)", style::DIM, what),
+                    Err(e) => err(name, &format!("{}: {}", what, e.as_str())),
+                });
+                let res = self.fs.root.trim_free(&c);
+                say(out, "/", res);
+                for m in self.fs.mounts.iter_mut() {
+                    if m.read_only() { continue; }
+                    let res = m.vol.trim();
+                    if res == Err(FsError::Unsupported) && !m.vol.fs_name().starts_with("AuraFS") { continue; }
+                    say(out, &m.point(), res);
+                }
+            }
+            DRIVES if a.first() == Some(&"health") => {
+                let out = &mut r.lines;
+                let show = |out: &mut Vec<String>, what: &str, h: Option<Vec<String>>| match h {
+                    Some(lines) => {
+                        let verdict = lines.first().cloned().unwrap_or_default();
+                        let bad = verdict.starts_with("FAILING");
+                        out.push(format!("{}{}  SMART {}", if bad { style::ERR } else { style::HEAD }, what, verdict));
+                        for l in lines.iter().skip(1) { out.push(format!("  {}", l)); }
+                    }
+                    None => out.push(format!("{}{}  no health report (the drive or its controller gives none)", style::DIM, what)),
+                };
+                let h = self.fs.root.device().health();
+                show(out, "system disk", h);
+                for (dev, d) in self.fs.disks.iter_mut() { let h = d.health(); show(out, dev, h); }
+            }
+            DISK if a.first() == Some(&"scrub") => {
+                let out = &mut r.lines;
+                match self.fs.root.scrub_free(&c) {
+                    Ok(n) => out.push(format!("{}{} free block(s) and the journal overwritten with zeros", style::OK, n)),
+                    Err(FsError::Denied) => out.push(err(name, "only the admin can scrub the disk")),
+                    Err(e) => out.push(err(name, e.as_str())),
+                }
+            }
             RANDOM => {
                 let n = a.first().and_then(|x| x.parse::<usize>().ok()).unwrap_or(32).clamp(1, 256);
                 let mut b = alloc::vec![0u8; n];
@@ -707,6 +1120,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 let (total, reseeds) = aurora_crypto::rng::stats();
                 out.push(format!("{}  ChaCha20 DRBG with fast key erasure; entropy {}; {} bytes served, {} reseeds", style::DIM, self.host.entropy_source(), total, reseeds));
             }
+            TRUST if matches!(a.first(), Some(&"revoke") | Some(&"revocations")) => self.revocation_call(&c, a, &mut r.lines),
             TRUST => {
                 let Some(pk) = self.host.signing_key() else { out.push(err(name, "no signing key on this host")); return; };
                 out.push(format!("{}Program signatures  -  Ed25519, AuroraOS build key {}", style::HEAD, aurora_crypto::sign::fingerprint(&pk)));
@@ -721,6 +1135,8 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                         Ok(img) => {
                             let (v, body) = aurora_crypto::sign::verify_program(&pk, &prog, &img);
                             let t = match v {
+                                aurora_crypto::sign::Check::Valid if self.revocation.as_ref().and_then(|r| r.image(&aurora_crypto::sha256(&[&img]))).is_some() =>
+                                    format!("{}  {:<10} REVOKED  signed, but on the revocation list: will not run", style::ERR, prog),
                                 aurora_crypto::sign::Check::Valid => format!("{}  {:<10} valid    {} bytes, SHA-256 {}", style::OK, prog, body.len(), &data::sha256_hex(body)[..16]),
                                 aurora_crypto::sign::Check::Invalid => format!("{}  {:<10} INVALID  signature does not match: will not run", style::ERR, prog),
                                 aurora_crypto::sign::Check::Unsigned => format!("{}  {:<10} unsigned  will not run", style::ERR, prog),
@@ -777,6 +1193,9 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     Err(e) => out.push(err(name, e.as_str())),
                 }
             }
+            #[cfg(not(feature = "formats"))]
+            PACK | UNPACK | SUM => out.push(err(name, "runs in the Aura Shell program (the Terminal), not in the system service")),
+            #[cfg(feature = "formats")]
             PACK => {
                 if !self.need(a, 1, name, r) { return; }
                 let out = &mut r.lines;
@@ -792,6 +1211,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 out.push(format!("{}{} -> {}  {} -> {} ({}%), DEFLATE by miniz_oxide, CRC-32 {:08x}", style::OK, base, dst.rsplit('/').next().unwrap_or(""), human(data.len() as u64), human(gz.len() as u64), pct, crc32fast::hash(&data)));
                 self.index_dirty = true;
             }
+            #[cfg(feature = "formats")]
             UNPACK => {
                 if !self.need(a, 1, name, r) { return; }
                 let out = &mut r.lines;
@@ -809,6 +1229,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     stored.map(|n| format!(", stored name {}", n)).unwrap_or_default()));
                 self.index_dirty = true;
             }
+            #[cfg(feature = "formats")]
             SUM => {
                 if !self.need(a, 1, name, r) { return; }
                 let out = &mut r.lines;
@@ -854,6 +1275,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 Ok(()) => out.push(format!("{}{} synced", style::OK, match self.fs.visible(&c).len() { 0 => String::from("volume"), n => format!("{} volumes", 1 + n) })),
                 Err(e) => out.push(err(name, e.as_str())),
             },
+            VOLUMES if !a.is_empty() => self.volume_keys(&c, a, r),
             VOLUMES => {
                 let u = self.fs.usage();
                 let bs = aurafs::BLOCK as u64;
@@ -865,6 +1287,10 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     out.push(format!("  {:<20}{:<16}{:<8}{:>10}{:>10}  {}{}  ({})", pt, label, fsn, human(t), human(f), self.access_text(acc), if ro { ", read-only" } else { "" }, src));
                 }
                 if self.fs.visible(&c).is_empty() { out.push(String::from("  no other disks mounted  -  see `drives` for what was found")); }
+                if c.admin {
+                    for (src, _) in &self.fs.locked { out.push(format!("  {:<20}{:<16}{:<8}  locked: `volumes unlock {} <passphrase>`", src, "", "AuraFS encrypted", src)); }
+                    for (src, _) in &self.fs.spare { out.push(format!("{}  {:<20}blank  -  `volumes encrypt {} <passphrase> [label]` makes it an encrypted disk", style::DIM, src, src)); }
+                }
             }
             EJECT => {
                 if !self.need(a, 1, name, r) { return; }
@@ -950,7 +1376,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             PERMIT | REVOKE => self.app_permit(id, name, a, r),
             UNINSTALL => self.app_uninstall(name, a, r),
             APPS_ => self.app_list(r),
-            SERVICES => self.services_report(r),
+            SERVICES => self.services_call(name, a, r),
             RUN => {
                 if !self.need(a, 1, name, r) { return; }
                 let out = &mut r.lines;
@@ -970,12 +1396,21 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     prog = b.m.name.clone();
                     self.ensure_app_data(&prog);
                 }
-                match self.host.spawn(&prog, &image, self.me.uid, &self.me.name) {
+                // The words after the name are its arguments; HOME, USER and PWD its environment.
+                let mut block = Vec::new();
+                for w in &a[1..] { block.extend_from_slice(w.as_bytes()); block.push(0); }
+                block.push(0);
+                for (k, v) in [("HOME", self.me.home.as_str()), ("USER", self.me.name.as_str()), ("PWD", self.cwd.as_str())] {
+                    block.extend_from_slice(k.as_bytes()); block.push(b'='); block.extend_from_slice(v.as_bytes()); block.push(0);
+                }
+                if block.len() > 4096 { out.push(err(name, "arguments too long (4 KiB at most)")); return; }
+                match self.host.spawn(&prog, &image, self.me.uid, &self.me.name, &block) {
                     Ok(pid) => out.push(format!("{}started {} as pid {} ({} bytes, user mode, private address space)", style::OK, prog, pid, image.len())),
                     Err(e) => {
                         if e.contains("refused") {
-                            r.effects.push(Effect::Notify(String::from("Untrusted program blocked"),
-                                format!("{} is not signed by the AuroraOS build key", prog), true));
+                            // Say why: unsigned, altered, or revoked (a program, a package version or its developer).
+                            let why = if e.contains("revoked") { "is revoked" } else if e.contains("invalid") { "was altered after signing" } else { "is not signed by the AuroraOS build key" };
+                            r.effects.push(Effect::Notify(String::from("Untrusted program blocked"), format!("{} {}", prog, why), true));
                         }
                         r.lines.push(err(name, e));
                     }
@@ -1002,9 +1437,71 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 for x in l { out.push(format!("  {:<12}{}", x.name, human(self.fs.stat(&c, &format!("/bin/{}", x.name)).map(|s| s.size).unwrap_or(0)))); }
             }
             NET if a.first() == Some(&"serve") && !self.me.admin => out.push(err(name, "only the admin can open a server port")),
+            NET if a.first() == Some(&"junk") && !self.me.admin => out.push(err(name, "only the admin can inject test frames")),
+            NET if a.first() == Some(&"dns") && a.get(1) == Some(&"server") && a.len() > 2 && !self.me.admin => out.push(err(name, "only the admin can name the DNS server")),
+            NET if a.first() == Some(&"firewall") && a.len() > 1 && !matches!(a[1], "status" | "conns" | "connections") && !self.me.admin => out.push(err(name, "only the admin can change the firewall")),
             USB4 if a.first() == Some(&"authorize") && !c.admin => out.push(err(name, "only the admin can authorize a USB4 PCIe tunnel")),
             USB4 => out.extend(self.host.usb4(&c, a)),
-            DEVICES | DRIVERS | DRIVES | USB | NET | CPU => out.extend(self.host.hardware(id, a)),
+            PRINT => match a {
+                [] => out.push(err(name, "usage: print <file> | status")),
+                ["status"] => out.extend(self.host.printer_status()),
+                [f, ..] => {
+                    let p = self.abs(f);
+                    if !self.mac_allows(&c, &p, false) { self.audit_denial(None, &format!("print refused: {} is above this account's clearance", p)); out.push(err(name, "above your clearance")); return; }
+                    let data = match self.fs.read_file(&c, &p) { Ok(d) => d, Err(e) => { out.push(err(name, e.as_str())); return; } };
+                    match self.host.print(&data) {
+                        Ok(m) => { self.audit(None, &format!("printed {} ({} bytes)", p, data.len())); out.push(format!("{}{}: {}", style::OK, self.pretty(&p), m)); }
+                        Err(e) => out.push(err(name, &e)),
+                    }
+                }
+            },
+            RECORD => {
+                if !self.need(a, 1, name, r) { return; }
+                let out = &mut r.lines;
+                let secs = match a.get(1).map(|s| s.parse::<u32>()) { None => 5, Some(Ok(n)) if (1..=60).contains(&n) => n, _ => { out.push(err(name, "seconds are 1 to 60")); return; } };
+                let p = self.abs(a[0]);
+                if !p.ends_with(".wav") { out.push(err(name, "the file name must end in .wav")); return; }
+                if !self.mac_allows(&c, &p, true) { out.push(err(name, "above your clearance")); return; }
+                // The file is made now, with the caller's rights, so a refusal comes at once and not after recording.
+                if let Err(e) = self.fs.write_file(&c, &p, b"", false) { out.push(err(name, e.as_str())); return; }
+                match self.host.record(&c, &p, secs) {
+                    Ok(m) => { self.index_dirty = true; self.audit(None, &format!("microphone recording started into {} ({} s)", p, secs)); out.push(format!("{}{}", style::OK, m)); }
+                    Err(e) => { let _ = self.fs.remove(&c, &p); out.push(err(name, &e)); }
+                }
+            }
+            DISPLAY => match a {
+                [] | ["status"] => out.extend(self.host.display_status()),
+                ["mode", _] if !c.admin => out.push(err(name, "only the admin can change the screen mode")),
+                ["mode", m] => {
+                    let Some(vol) = self.host.boot_volume() else { out.push(err(name, "the boot volume is not mounted, so the setting cannot be stored")); return };
+                    let path = format!("{}{}", vol, DISPLAY_CONF);
+                    let mount = vol.trim_start_matches("/media/").to_string();
+                    if *m == "auto" {
+                        let _ = self.fs.write_boot_setting(&mount, DISPLAY_CONF, None);
+                        self.audit(None, "screen mode setting removed");
+                        out.push(format!("{}the firmware chooses the screen mode from the next start", style::OK));
+                        return;
+                    }
+                    let Some((w, h)) = parse_display_mode(&format!("mode {}", m)) else { out.push(err(name, "usage: display mode <width>x<height> | auto")); return };
+                    if !self.host.display_modes().contains(&(w, h)) { out.push(err(name, &format!("{}x{} is not offered by the firmware (see `display`)", w, h))); return; }
+                    let body = format!("# AuroraOS screen mode, read at start\nmode {}x{}\n", w, h);
+                    match self.fs.write_boot_setting(&mount, DISPLAY_CONF, Some(body.as_bytes())) {
+                        Ok(()) => { self.audit(None, &format!("screen mode set to {}x{}", w, h)); out.push(format!("{}{}x{} from the next start (stored in {})", style::OK, w, h, path)); }
+                        Err(e) => out.push(err(name, e.as_str())),
+                    }
+                }
+                _ => out.push(err(name, "usage: display [status | mode <width>x<height> | mode auto]")),
+            },
+            SERIAL if !matches!(a.first().copied(), None | Some("status")) && !c.admin => out.push(err(name, "only the admin can use the serial port")),
+            SERIAL => out.extend(self.host.serial(a)),
+            NET if a.first() == Some(&"vpn") && matches!(a.get(1).copied(), Some("up") | Some("down")) && !c.admin => out.push(err(name, "only the admin can start or stop the VPN")),
+            // The configuration (keys included) goes from the file to netd; it is not typed, shown or logged.
+            NET if a == ["vpn", "up"] => match self.fs.read_file(&c, VPN_CONF) {
+                Ok(text) => { let t = String::from_utf8_lossy(&text).into_owned(); out.extend(self.host.hardware(id, &["vpn", "up", &t])); }
+                Err(e) => out.push(err(name, format!("{}: {}", VPN_CONF, e.as_str()))),
+            },
+            IPC if a.first() == Some(&"trace") && !c.admin => out.push(err(name, "only the admin can trace IPC")),
+            DEVICES | DRIVERS | DRIVES | USB | NET | CPU | IPC => out.extend(self.host.hardware(id, a)),
             POWER => match a.first().copied() {
                 None | Some("off") => {
                     let _ = self.fs.sync();
@@ -1054,8 +1551,67 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     }
                 }
                 Some("status") => out.extend(self.host.power_status()),
-                Some(_) => out.push(err(name, "usage: power [off | sleep [s] | schedule ... | status]")),
+                Some("check") => {
+                    if !self.me.admin { out.push(err(name, "only the admin can check the drivers' suspend and resume")); return; }
+                    match self.host.power_check() { Ok(m) => out.push(format!("{}{}", style::OK, m)), Err(e) => out.push(err(name, e)) }
+                }
+                Some(_) => out.push(err(name, "usage: power [off | sleep [s] | schedule ... | status | check]")),
             },
+            PMSET => match a.first().copied() {
+                None | Some("-g") => {
+                    out.push(format!("{}Power management  -  pmset", style::HEAD));
+                    out.extend(self.host.power_report());
+                }
+                Some("sleepnow") => {
+                    let secs = match a.get(1).map(|v| v.parse::<u64>()) {
+                        None => 30, Some(Ok(v)) if (5..=86_400).contains(&v) => v,
+                        _ => { out.push(err(name, "usage: pmset sleepnow [seconds 5..86400]  (default 30)")); return; }
+                    };
+                    let _ = self.fs.sync();
+                    match self.host.sleep(secs) {
+                        Ok(m) => out.push(format!("{}{}", style::OK, m)),
+                        Err(e) => out.push(err(name, e)),
+                    }
+                }
+                Some(key) if a.len() == 2 => {
+                    if !self.me.admin { out.push(err(name, "only the admin can change power settings")); return; }
+                    let Ok(v) = a[1].parse::<u64>() else { out.push(err(name, "the value is a whole number")); return; };
+                    let k = match self.host.power_set(key, v) { Ok(k) => k, Err(e) => { out.push(err(name, &e)); return; } };
+                    // Stored as `key=value` lines, read by the kernel when it starts powerd.
+                    let mut lines: Vec<String> = self.fs.read_file(&Cred::KERNEL, PMSET_FILE).ok()
+                        .map(|b| String::from_utf8_lossy(&b).lines().filter(|l| l.split('=').next() != Some(k.as_str())).map(String::from).collect())
+                        .unwrap_or_default();
+                    lines.push(format!("{}={}", k, v));
+                    let body: String = lines.iter().map(|l| format!("{}\n", l)).collect();
+                    let r = if self.fs.stat(&Cred::KERNEL, PMSET_FILE).is_ok() { self.fs.write_file(&Cred::KERNEL, PMSET_FILE, body.as_bytes(), false) }
+                            else { self.fs.provision_file(PMSET_FILE, 0, aurafs::Sphere::System, aurafs::NodeKind::File, body.as_bytes()).map(|_| ()) };
+                    fs_try!(r);
+                    let _ = self.fs.sync();
+                    out.push(format!("{}{} = {} (powerd told; kept in {})", style::OK, k, v, PMSET_FILE));
+                }
+                Some(_) => out.push(err(name, "usage: pmset [-g] | pmset sleepnow [s] | pmset <setting> <value>  (admin)")),
+            },
+            CHECK if a.first() == Some(&"repair") => {
+                if !c.admin { out.push(err(name, "only the admin can repair volumes")); return; }
+                let report = |out: &mut Vec<String>, what: String, res: Result<Vec<String>, FsError>| match res {
+                    Ok(f) if f.is_empty() => out.push(format!("{}{}: nothing to repair", style::OK, what)),
+                    Ok(f) => {
+                        out.push(format!("{}{}: {} repair(s)", style::HEAD, what, f.len()));
+                        for l in f.iter().take(20) { out.push(if l.starts_with("NOT REPAIRED") { err(name, l) } else { format!("  {}", l) }); }
+                    }
+                    Err(FsError::Unsupported) => out.push(format!("{}{}: this format has a check but no repair", style::DIM, what)),
+                    Err(e) => out.push(err(name, &format!("{}: {}", what, e.as_str()))),
+                };
+                let res = self.fs.root.repair(&c);
+                report(out, String::from("/"), res);
+                for m in self.fs.mounts.iter_mut() {
+                    if m.read_only() { continue; }
+                    let what = format!("{} ({})", m.point(), m.vol.fs_name());
+                    let res = m.vol.repair();
+                    report(out, what, res);
+                }
+                self.index_dirty = true;
+            }
             CHECK => {
                 let rep = fs_try!(self.fs.check());
                 let j = self.fs.journal_stats();
@@ -1112,6 +1668,7 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
     fn list(&mut self, path: &str) -> Result<Vec<Item>, String> {
         let c = self.cred();
         let p = self.abs(path);
+        if !self.mac_allows(&c, &p, false) { return Err(String::from("above your clearance")); }
         self.fs.list(&c, &p).map_err(|e| e.as_str().to_string()).map(|v| v.into_iter().map(|l| Item {
             folder: l.kind == NodeKind::Dir, public: l.sphere == Sphere::Public,
             encrypted: l.sphere == Sphere::Private && l.kind != NodeKind::Dir, system: l.sphere == Sphere::System,
@@ -1163,6 +1720,7 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
     fn read_text(&mut self, path: &str) -> Result<String, String> {
         let c = self.cred();
         let p = self.abs(path);
+        if !self.mac_allows(&c, &p, false) { self.audit_denial(None, &format!("read refused: {} is above this account's clearance", p)); return Err(String::from("above your clearance")); }
         self.fs.read_file(&c, &p).map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| e.as_str().to_string())
     }
 
@@ -1175,14 +1733,16 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
     fn search(&mut self, q: &str, limit: usize) -> Vec<Found> {
         self.ensure_index();
         let u = self.udsp_user();
-        self.index.query(&u, q, limit).into_iter().map(|h| Found {
+        let c = self.cred();
+        let all: Vec<Found> = self.index.query(&u, q, limit * 4).into_iter().map(|h| Found {
             name: h.entry.name.clone(), path: h.entry.path.clone(), kind: h.entry.kind, vis: h.entry.vis.clone(),
-        }).collect()
+        }).collect();
+        all.into_iter().filter(|f| self.mac_allows(&c, &f.path, false)).take(limit).collect()
     }
 
     fn run(&mut self, line: &str) -> Run {
         let p = self.prompt();
-        self.host.trace(&format!("cmd: {}{}", p, line));
+        self.host.trace(&format!("cmd: {}{}", p, trace_line(line)));
         let r = self.exec(line);
         for l in &r.lines {
             let clean: String = l.chars().filter(|c| *c as u32 >= 0x20).collect();
@@ -1230,6 +1790,8 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
             Err(e) => e.as_str().to_string(),
         }
     }
+
+    fn health(&mut self) -> Vec<aurora_gfx::provider::Health> { self.health_rows() }
 
     fn about(&mut self) -> Vec<(String, String)> {
         let mut v = self.host.sys();

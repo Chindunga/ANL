@@ -232,7 +232,8 @@ pub fn controls(cv: &mut Canvas, right: f32, cy: f32, dark: bool) {
 
 // ---------------------------------------------------------------- bar
 
-pub struct BarInfo<'a> { pub app: &'a str, pub clock: &'a str, pub find_open: bool, pub accent: Color, pub user: &'a str, pub admin: bool }
+/// `unread`: notifications arrived since the notification centre was last opened (a dot by the clock).
+pub struct BarInfo<'a> { pub app: &'a str, pub clock: &'a str, pub find_open: bool, pub accent: Color, pub user: &'a str, pub admin: bool, pub unread: bool }
 
 /// Hit regions on the bar (for the window manager).
 pub fn bar_find_pill(w: f32) -> (f32, f32, f32, f32) {
@@ -263,6 +264,10 @@ pub fn bar(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32) {
         tx += f.draw(cv, Face::Regular, T_BODY, tx, base, m, ON_GLASS, 0.82, 0.0) + 18.0;
     }
     f.draw_centered(cv, Face::Semibold, T_BODY, w * 0.5, base, b.clock, ON_GLASS, 1.0);
+    if b.unread {
+        let half = f.measure(Face::Semibold, T_BODY, b.clock, 0.0) * 0.5;
+        cv.fill_circle(w * 0.5 + half + 9.0, cy, 3.5, b.accent, 1.0);
+    }
 
     let mut rx = bar_status_right(w);
     icons::avatar(cv, f, rx - 10.0, cy, 10.5, b.user, b.admin);

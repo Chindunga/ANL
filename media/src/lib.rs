@@ -20,6 +20,7 @@ mod mp4;
 pub mod native;
 pub mod resample;
 pub mod sync;
+pub mod playback;
 pub mod mp4audio;
 pub mod avc_feed;
 pub mod wav;

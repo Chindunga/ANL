@@ -1,0 +1,274 @@
+# Services: initd on AuroraOS
+
+`initd` is the unified init and service manager. The supervisor core is the
+`initd` crate (`no_std` + `alloc`, host-tested); `initd/src/aurora.rs` runs it
+on kernel ABI 1.4, and `userland/src/bin/initd.rs` is the program in `/bin`.
+
+## Boot
+
+The kernel starts initd as the first service process, pid 1, right after the file
+system is mounted and before the packaged user-mode drivers, the shell and sign-in (the
+built-in storage driver starts earlier, because the file system is behind it, but pid 1
+is kept for initd). It
+runs in ring 3 under the system account (`system`, uid 901), and so do the
+services it starts. The boot log shows:
+
+    [ ok ] initd: service manager started as pid 1 (user system, uid 901)
+
+- Nobody can end it: `kill` returns `Perm` for pid 1 (the admin too), `end 1`
+  and the Task Manager refuse, and the out-of-memory policy never picks it.
+- Only the kernel starts it: `run initd` and `spawn("initd")` are refused.
+- If it ends anyway, the kernel ends every process of the system account (its
+  services) and starts initd again, at most 3 times a minute, then leaves the
+  services stopped. The new initd gets a new pid. `services` shows the restarts.
+- Output of initd and its services goes to the kernel log (serial and the boot
+  log), never to the terminal of whoever is signed in.
+- `services` in the terminal lists initd and the processes it started.
+- Users (uid 1000 and up) cannot message the system account, so they cannot
+  reach services or control initd; the admin (uid 0) can message anyone.
+- The native-probe and performance-live diagnostic images do not start it.
+
+![services in the terminal: initd as pid 1 and echod started by it](screenshots/qemu-services.png)
+
+## What it does
+
+- Reads unit files (the strict TOML subset in [`initd/README.md`](../initd/README.md)),
+  checks them, and starts services in dependency order: `requires` (hard),
+  `wants` (soft), `after` (ordering only). Oneshots gate their dependents until
+  they exit cleanly.
+- Restarts by policy (`never`, `on-failure`, `always`) with fixed or
+  exponential backoff and a budget; staying up for `stable_ms` resets it. A crash
+  does not cascade: dependents keep running while a dependency is in backoff.
+  Only a spent budget marks the unit `failed`; its hard dependents are then
+  stopped and marked `blocked`, and they come back when it does.
+- `ready = "notify"` units count as up only after they tell init `ready`.
+- On-demand units stay `idle` until a client asks for one of their endpoints.
+- Timed jobs: a oneshot unit with a `[timer]` section (`first_s`, `every_s`, at most
+  30 days each) waits `first_s` seconds once it may run, then runs again `every_s`
+  seconds after each start (`every_s = 0`: once). It is `waiting (next run at N ms)`
+  between runs. A run still going when the next falls due is not started twice; the
+  next starts as soon as it ends. A failed run does not stop the schedule (the log
+  has its exit code) and does not count against health. `services start <unit>`
+  runs a waiting job at once and `services stop <unit>` ends its schedule. A timed
+  job never counts as finished for a `requires`, so nothing should require one.
+- Calendar jobs: `[timer] at = "HH:MM"` (or `"HH:MM:SS"`) instead of `first_s` and
+  `every_s` runs the oneshot unit every day at that wall-clock time (UTC, the
+  kernel's clock). After a run the next one is the same time the next day (at least
+  a minute later). Without a wall clock the job runs a day after it may first run. A
+  run missed while the machine was off is not caught up.
+- Logs every state change to the console with the uptime, for example
+  `initd: [14390 ms] flaky: running (pid 11) -> failed`.
+
+## How it maps onto the kernel
+
+| initd needs | Aurora ABI 1.4 | Consequence |
+|---|---|---|
+| start a process | `spawn(name)`: a signed program from `/bin`, as a child; `SPAWN_ARGS` (ABI 1.13) for `args` | `exec` is a program name (`"echod"` or `"/bin/echod"`); `args` (non-empty strings, 1024 bytes in all) reach the program's `args` block |
+| limits before the first instruction | `SPAWN_STOPPED` and `limit(pid, kind, value)` (ABI 1.19), then `SIGCONT` | `[limits]`: CPU seconds, memory (heap and mappings), the system-call groups kept; a limit only goes down |
+| unit details | `svc_report` kind `SVC_DETAIL` (ABI 1.19, at most 16 KiB) | `services status <unit>` |
+| at most 24 children | `INIT_MAX_CHILDREN` (other processes: `MAX_CHILDREN`, 8) | one more start fails and counts as a failed start under the restart policy |
+| learn about exits | `wait` flag `WNOTIFY` (ABI 1.5): the kernel sends `exit <pid>` from pid 0 when a child ends; `wait(0, WNOHANG)` collects it | no polling; a 1 s safety wake-up in case a notice was dropped (full queue) |
+| publish state | `svc_report` (0x98, ABI 1.5, initd only): the unit table, at most 2048 bytes | `services` shows it |
+| messages with a trusted sender | `msg_send`/`msg_recv`; the kernel stamps the sender pid | a service cannot report `ready` or ask for a connection as another process |
+| hardware capabilities (`mem:`, `irq:`, `io:`) | none at spawn | refused at load; user-mode drivers stay with the kernel's driver host (`kernel/src/udrv.rs`), which already restarts them |
+| channels for endpoints | none | a grant is an introduction (below) |
+
+The kernel's own draft trait in `initd/src/kernel.rs` (channel pairs, handle
+tables) is kept as the target for a future kernel; nothing uses it on Aurora yet.
+
+## Message protocol (text, at most 120 bytes)
+
+From a supervised service to init (its parent, `parent()`):
+
+| Message | Meaning |
+|---|---|
+| `ready` | a `ready = "notify"` unit is up |
+| `connect <endpoint>` | ask for an endpoint |
+| `pong` | the answer to init's `ping` (units with `[health]`) |
+| `stash <key> [value]` | save (no value: delete) an entry of its restart-safe state |
+| `restore <n>` | ask for entry `n` of its saved state |
+
+From init:
+
+| Message | To | Meaning |
+|---|---|---|
+| `client <endpoint> <pid>` | owner | init admitted this client; sent first |
+| `granted <endpoint> <pid>` | client | talk to this pid |
+| `refused <endpoint> <reason>` | client | `no-such-endpoint`, `unknown-client`, `not-permitted`, `unavailable` or `busy` |
+| `ping` | service | a health check: answer `pong` within the unit's `timeout_ms` |
+| `stash <n> <key> <value>` / `stash-end <count>` | service | the answer to `restore <n>` |
+| `stash-refused <key> <reason>` | service | `bad-key`, `value-too-long` or `full` |
+
+A client needs `ipc:<endpoint>` or `ipc:<owner unit>` in `[caps] grant`.
+Requests wait (up to 64 per endpoint) while the owner is idle, starting or
+restarting, and are refused only when it has failed, is blocked or was stopped.
+
+The kernel lets any process of a user message any other process of that user,
+so the capability decides whom init introduces; the owner enforces it by
+serving only announced clients, as `echod` does.
+
+Processes init does not supervise may send `status`, `start <unit>`,
+`stop <unit>`, `restart <unit>` and `activate <endpoint>`. A service that
+sends one is refused and logged. Only the kernel (pid 0) may send `shutdown`
+and `exit <pid>`.
+
+## Control, logs and shutdown
+
+As the admin, in the terminal:
+
+| Command | What happens |
+|---|---|
+| `services` | initd, its processes, and initd's own unit table with health (restart counts, the last failure, `restart loop`) |
+| `services status <unit>` | anyone: the unit's state, starts and restarts, restart policy, dependencies, health check, limits, endpoints, saved state and its last 8 exits with the reason for each |
+| `services stop <unit>` | the kernel passes `stop <unit>` to initd (from pid 0); the unit ends and stays `stopped` |
+| `services start <unit>` | a stopped, failed, done or blocked unit is started again (an on-demand unit goes back to `idle`) |
+| `services restart <unit>` | stop, then start once the old process is gone |
+| `services reload` | the kernel ends initd and its services and starts initd again; this does not count against the restart limit |
+
+Other users get "only the admin can control services".
+
+Every line from initd and its services, and the kernel's own initd lines,
+also goes to `/var/log/services.log` with the local time. Beyond 64 KiB the
+file moves to `services.log.1`.
+
+`power off` and `restart` first send initd `shutdown`. initd marks every
+unit without a process stopped, then stops running units whose dependents
+have all stopped (dependents first, following `requires`, `wants` and
+`after`), and exits when nothing is left. The kernel waits up to 5 s for that,
+writes the log, syncs the disks, and then turns the machine off or restarts it.
+
+## Supervision
+
+- **Health checks.** `[health] interval_s = N, timeout_ms = M`: init sends a running unit `ping` every N
+  seconds and expects `pong` within M ms. A missed answer ends the process and counts as a failure under the
+  restart policy (`missed a health check` in its history). Services built on `aurora_userland::svc` answer
+  with `svc::answer_ping`. Only long-running units can have one.
+- **Restart loops.** Besides the budget (`max` failures in a row, reset by `stable_ms` of uptime), init counts
+  the restarts within `loop_window_s` (default 300). More than `loop_max` (default 10) marks the unit
+  `failed (restart loop)`, even when every run lasted past `stable_ms` so the budget never ran out. Its hard
+  dependents are then stopped and blocked, as for any failure, and come back with it. `services start <unit>`
+  clears the record.
+- **Limits.** `[limits] cpu_s`, `memory_mb`, `calls`: init starts the program stopped, sets each limit with
+  `limit`, and only then lets it run, so no instruction runs without them. `cpu_s` is CPU time per start (the
+  process ends with code -24 when it is used up); `memory_mb` caps the heap and mappings together (growing
+  past it fails with `NoMem`); `calls` keeps only those system-call groups (`console`, `memory`, `files`,
+  `proc`, `signal`, `ipc`, `socket`, `net`; `ipc` is required, as services talk to init by message). A limit
+  can be lowered later, never raised. notifyd, logd and configd run with 16 MiB and `console`, `memory`, `ipc`.
+- **Crash history.** Each unit keeps its last 8 exits (when, how long it ran, the code and what it means:
+  exited cleanly, exited with a code, crashed or was killed, never reported ready, not ready in time, missed
+  a health check, could not be started) and its start and restart counts. `services` shows the restart count
+  and the last failure; `services status <unit>` all of it; `/var/log/services.log` every state change.
+- **Restart-safe state.** A service keeps what it must not lose in a restart with init: `stash <key> <value>`
+  (up to 16 entries, keys up to 32 characters, values up to 72) and reads it back at start with `restore`
+  (`svc::stash`, `svc::restore`). The entries live in init, outside the service, so a crash cannot corrupt
+  them half-written. configd stashes every changed key and gets the changes back after a restart; clients
+  keep their introductions, since init owns the endpoints. The entries last as long as initd runs (a
+  `services reload` starts afresh).
+
+The rule for dependants: a crashed service's dependents keep running while it is in backoff (init owns the
+endpoints, so their requests wait); a service that has failed (budget spent, restart loop, or never ready)
+stops its hard dependents, which are marked `blocked`, never left half-connected, and start again once it
+is back.
+
+## Per-user services (agentd)
+
+Every person's shell starts `agentd`, the per-user service manager, as that person, at sign-in. It runs the
+units in `~/Library/LaunchAgents` (16 at most) with the same supervisor core as initd: dependencies,
+readiness, health checks, restart policies and loop detection, limits, crash history and saved state.
+Its services are ordinary processes of that person: they can do nothing the person could not. Units
+there are user units whatever their `scope` says; initd refuses `scope = "user"` units and agentd system ones.
+
+There is one agentd per person: it listens on the private name `agentd.<uid>`, which only that person and
+the admin can reach, and a second copy finds the name taken and ends. The kernel lets agentd, a system
+program, read that one folder of the person's Library (programs are otherwise kept out of `~/Library`).
+`agents` talks to it:
+
+| Command | What happens |
+|---|---|
+| `run agents` | the units and their state, health |
+| `run agents status <unit>` | the unit's details, as `services status` shows them |
+| `run agents start\|stop\|restart <unit>` | control one unit |
+| `run agents log` | agentd's own log (kept in memory, 64 lines, so it never fills the terminal) |
+| `run agents reload` | stop every unit, read the folder again, start again |
+| `run agents quit` | stop every unit and end |
+
+## The units
+
+`userland/units/` is built into the program. At each start initd also reads
+the `.toml` files in `/Library/LaunchDaemons` (sorted by name, at most 32
+files of 16 KiB each). The kernel lets initd, and no other process, list and read
+that one folder with an administrator's rights; it cannot write there or read
+anywhere else. A file that does not parse, reuses a unit name, names a program
+that is not in `/bin`, or breaks the dependency graph is skipped with a note in
+the log, and the other units still start. Before setup there is no
+administrator and the folder reads as empty. Strings may be TOML literal
+strings (`'...'`) as well as basic ones. Every image starts `setup`, `echod`, `echoc` and the daemon tree (`notifyd`, `logd`, `configd`); test images
+(`TEST_SERIAL=1`, cargo feature `test-units`) add the failure cases in
+`userland/units/test/`:
+
+| Unit | Program | Shows |
+|---|---|---|
+| `setup` | `hello` | oneshot that gates `echod` |
+| `echod` | `echod` | on-demand, `ready = "notify"`, owns `echo`, answers only admitted clients |
+| `echoc` | `echoc` | has `ipc:echo`: activates `echod`, is introduced, gets `echo: hello` |
+| `nosy` | `echoc` | same program without the capability: refused `not-permitted`, ends `failed` |
+| `flaky` | `crash` | faults on every start: two restarts 300 ms apart, then `failed` |
+| `waiter` | `msgwait` | requires `flaky`: keeps running through the restarts, `blocked` after |
+| `tick` | `hello` | timed job: first run 2 s after boot, then every 4 s |
+| `notifyd` | `notifyd` | owns `notify`: named notifications (`watch`, `post`, `get`); restarted always |
+| `logd` | `logd` | owns `log`: the system log (`log <text>`, `show [n]`), newest 128 lines, copied to the kernel log |
+| `configd` | `configd` | owns `config`: key/value store (`get`, `set`, `keys`); requires `notifyd`, wants `logd`, has `ipc:notify` and `ipc:log`, posts `config.<key>` and logs each change |
+| `daemonc` | `daemonc` | test client with all three grants: watches `config.hostname`, changes it, expects the note from notifyd and the line in logd |
+| `silent` | `svctest silent` | never answers its health check (every 1 s, 500 ms): ended and restarted twice, then failed |
+| `looper` | `crash` | `stable_ms = 0`, so the budget never runs out: restart-loop detection fails it after 3 restarts in 60 s |
+| `limited` | `svctest limits` | 8 MiB, `console memory ipc`: checks that a big mapping, starting a program and raising a limit are refused; stays up, healthy |
+| `cpuhog` | `svctest cpu` | `cpu_s = 1`: spins until the limit ends it (code -24); not restarted |
+| `stasher` | `svctest stash` | counts its runs in its saved state; fails on runs 1 and 2, stays up from run 3 |
+
+## The daemon tree
+
+Modelled on the macOS daemons under launchd, with initd in launchd's place. Some of the system's daemons
+are started by the kernel instead, because they hold a kernel capability and the kernel restarts them
+itself: `netd` (networking, the role of configd's network half and mDNSResponder), `fsd` (foreign volumes),
+`mediad` (media decoding, the role of mediaserverd) and `powerd` (sleep and wake, as on macOS). initd runs
+the rest as uid 901:
+
+| Daemon | macOS counterpart | Endpoint | Protocol |
+|---|---|---|---|
+| `notifyd` | notifyd | `notify` | `watch <name>`, `unwatch <name>`, `post <name> [state]` (watchers get `note <name> <state> <poster pid>`), `get <name>`; at most 64 names, 16 watchers each |
+| `logd` | logd / syslogd | `log` | `log <text>` (the kernel stamps the sender), `show [n]` (answers `line <ms> <pid> <text>` ... `end <kept> <dropped>`) |
+| `configd` | configd | `config` | `get <key>`, `set <key> <value>`, `keys`; every change posted as `config.<key>` and logged |
+
+A daemon answers only the clients init introduced to it (`[caps] grant = ["ipc:<endpoint>"]`); everything
+else is dropped. They share the helpers in `aurora_userland::svc` (readiness, `connect`, the admitted
+clients). Users still cannot message the system account, so these serve services and the admin only.
+
+## Tests
+
+    cargo test -p initd                           # supervisor and Aurora adapter (fake kernel)
+    ONLY=services python3 scripts/qemu-test.py    # pid 1 at boot, all units, run/end refused, `services`, limits,
+                                                  # health checks, restart loops, saved state, `services status`,
+                                                  # agentd and `agents` for a person's own units,
+                                                  # stop/start, the timed job and its period, reload (new pid),
+                                                  # the log file, orderly power off
+
+## Not done
+
+- The kernel still starts the drivers, the shell and the desktop itself; initd
+  supervises system services only.
+- `services reload` exercises the kernel's restart of initd; an unexpected
+  crash of initd takes the same path but has no test of its own.
+- Capability grants at spawn. Units on disk are read only
+  when initd starts (`services reload` picks up changes); initd reads them
+  with a blocking call, so its own start waits for the kernel's call service.
+- The daemon tree is small: configd keeps its store in memory (no file access yet),
+  logd keeps 128 lines and writes no file of its own, and users' programs cannot
+  reach any of them (no per-endpoint rule letting another account in).
+- Timers count from initd's start (uptime), not wall-clock times or calendar
+  expressions; a run missed while the machine was asleep or off is not caught up.
+- Saved state lives in initd (or agentd) memory only: a `services reload`, a crash of initd or signing out
+  loses it. agentd starts with the shell, not with the session, so a person who never opens the shell has
+  no per-user services yet.
+- Health checks are a ping over the mailbox, so they show that the service's message loop runs, not that it
+  does its work correctly.
+- Emulation only, not physical hardware.

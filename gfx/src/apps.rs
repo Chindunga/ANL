@@ -17,18 +17,102 @@ pub const PROMPT: char = '\u{6}';
 pub struct TermState {
     pub lines: Vec<String>,
     pub input: String,
+    /// Where typing goes in `input` (a byte offset on a character boundary).
+    pub cursor: usize,
     pub history: Vec<String>,
     pub hist_pos: usize,
     pub prompt: String,
     pub scroll: usize,
 }
 
+/// Lines the Terminal keeps to scroll back through.
+pub const SCROLLBACK: usize = 2000;
+/// Longest line that can be typed.
+pub const INPUT_MAX: usize = 240;
+
 impl TermState {
-    pub fn push(&mut self, s: String) {
-        self.lines.push(s);
-        let n = self.lines.len();
-        if n > 600 { self.lines.drain(..n - 600); }
+    pub fn new(lines: Vec<String>, prompt: String) -> Self {
+        TermState { lines, input: String::new(), cursor: 0, history: Vec::new(), hist_pos: 0, prompt, scroll: 0 }
     }
+    pub fn push(&mut self, s: String) {
+        self.lines.push(clean_line(&s));
+        let n = self.lines.len();
+        if n > SCROLLBACK { self.lines.drain(..n - SCROLLBACK); }
+    }
+    /// Replaces the typed line; the cursor goes to its end.
+    pub fn set_input(&mut self, s: String) { self.input = s; self.cursor = self.input.len(); }
+    pub fn take_input(&mut self) -> String { self.cursor = 0; core::mem::take(&mut self.input) }
+    fn at(&self) -> usize { let mut c = self.cursor.min(self.input.len()); while !self.input.is_char_boundary(c) { c -= 1; } c }
+    fn prev(&self, i: usize) -> usize { self.input[..i].char_indices().next_back().map_or(0, |(k, _)| k) }
+    fn next(&self, i: usize) -> usize { self.input[i..].chars().next().map_or(i, |c| i + c.len_utf8()) }
+    /// Line editing: true if the key was one of these.
+    pub fn edit(&mut self, k: crate::desktop::Key) -> bool {
+        use crate::desktop::Key;
+        let i = self.at();
+        match k {
+            Key::Char(c) => { if self.input.len() + c.len_utf8() <= INPUT_MAX { self.input.insert(i, c); self.cursor = i + c.len_utf8(); } }
+            Key::Backspace => { if i > 0 { let p = self.prev(i); self.input.replace_range(p..i, ""); self.cursor = p; } }
+            Key::Delete | Key::Ctrl('d') => { if i < self.input.len() { let n = self.next(i); self.input.replace_range(i..n, ""); } }
+            Key::Left | Key::Ctrl('b') => self.cursor = self.prev(i),
+            Key::Right | Key::Ctrl('f') => self.cursor = self.next(i),
+            Key::Home | Key::Ctrl('a') => self.cursor = 0,
+            Key::End | Key::Ctrl('e') => self.cursor = self.input.len(),
+            Key::Escape => { self.input.clear(); self.cursor = 0; }
+            // Cut to the start, to the end, or the word before the cursor.
+            Key::Ctrl('u') => { self.input.replace_range(..i, ""); self.cursor = 0; }
+            Key::Ctrl('k') => self.input.truncate(i),
+            Key::Ctrl('w') => {
+                let head = &self.input[..i];
+                let start = head.trim_end().rfind(' ').map_or(0, |p| p + 1);
+                self.input.replace_range(start..i, "");
+                self.cursor = start;
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// Program output as the Terminal shows it: ANSI colour codes (SGR) become the line's style, other escape
+/// sequences and control characters are dropped, and tabs become spaces.
+pub fn clean_line(s: &str) -> String {
+    let mut chars = s.chars().peekable();
+    let mut out = String::with_capacity(s.len());
+    // A leading style mark of our own stays.
+    if let Some(&c) = chars.peek() { if matches!(c, style::ACCENT | style::DIM | style::ERR | style::OK | style::HEAD | PROMPT) { out.push(c); chars.next(); } }
+    let marked = !out.is_empty();
+    let mut mark: Option<char> = None;
+    let mut col = 0usize;
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => {
+                // Operating-system commands (titles and the like) run to BEL or ESC \\ and are dropped whole.
+                if chars.peek() == Some(&']') {
+                    while let Some(d) = chars.next() { if d == '\u{7}' || (d == '\u{1b}' && chars.next_if_eq(&'\\').is_some()) { break; } }
+                    continue;
+                }
+                if chars.peek() != Some(&'[') { chars.next(); continue; }
+                chars.next();
+                let mut params = String::new();
+                let mut fin = '\0';
+                for d in chars.by_ref() { if ('\u{40}'..='\u{7e}').contains(&d) { fin = d; break; } params.push(d); }
+                if fin != 'm' || mark.is_some() { continue; }
+                for p in params.split(';') {
+                    mark = match p.trim_start_matches('0') {
+                        "1" => Some(style::HEAD), "2" | "90" => Some(style::DIM),
+                        "31" | "91" => Some(style::ERR), "32" | "92" => Some(style::OK),
+                        "33" | "93" | "34" | "94" | "35" | "95" | "36" | "96" => Some(style::ACCENT),
+                        _ => None,
+                    };
+                    if mark.is_some() { break; }
+                }
+            }
+            '\t' => { let n = 8 - col % 8; for _ in 0..n { out.push(' '); } col += n; }
+            c if c.is_control() => {}
+            c => { out.push(c); col += 1; }
+        }
+    }
+    match mark { Some(m) if !marked => { let mut o = String::with_capacity(out.len() + 1); o.push(m); o.push_str(&out); o } _ => out }
 }
 
 fn wrap_mono(line: &str, cols: usize) -> Vec<String> {
@@ -87,8 +171,14 @@ pub fn terminal(cv: &mut Canvas, f: &mut Fonts, t: &TermState, user: &str, accen
             } else {
                 f.draw(cv, Face::Mono, T_MONO, lx, by, part, WHITE, 1.0, 0.0);
             }
-            if k == input_rows.len() - 1 {
-                let cx = lx + f.measure(Face::Mono, T_MONO, part, 0.0) + 1.0;
+            // The caret stands at the cursor: the prompt and the typed characters before it, wrapped like the line.
+            let at = plen + t.input[..t.cursor.min(t.input.len())].chars().count();
+            let c = cols.max(1);
+            let last = input_rows.len() - 1;
+            // At the very end of a full row the caret stays after its last character.
+            let (row, col) = if at / c > last { (last, at - last * c) } else { (at / c, at % c) };
+            if k == row {
+                let cx = lx + col as f32 * adv + 1.0;
                 cv.fill_rect(cx as i32, (by - 12.0) as i32, 8, 15, accent, 0.85);
             }
             by += lh;
@@ -524,6 +614,23 @@ pub(crate) fn wrap_words(f: &mut Fonts, face: Face, size: f32, text: &str, maxw:
     out
 }
 
+/// Another program's window: a title bar, then its surface's pixels (`w` x `h`, row by row).
+pub fn client(cv: &mut Canvas, f: &mut Fonts, title: &str, px: &[u32], w: usize, h: usize, pal: &Pal) {
+    let (cw, ch) = (cv.w as f32, cv.h as f32);
+    cv.fill_rrect(0.0, 0.0, cw, ch, WIN_R, pal.surface, 1.0);
+    let hy = TITLE_H * 0.5;
+    icons::app(cv, icons::AppIcon::Program, 30.0, hy, 26.0);
+    f.draw(cv, Face::Semibold, T_TITLE, 52.0, hy + 5.5, title, pal.ink, 1.0, 0.0);
+    controls(cv, cw - 8.0, hy, pal.dark);
+    let top = TITLE_H as usize;
+    let cols = w.min(cv.w);
+    for y in 0..h.min(cv.h.saturating_sub(top)) {
+        let d = (top + y) * cv.w;
+        cv.px[d..d + cols].copy_from_slice(&px[y * w..y * w + cols]);
+    }
+    cv.stroke_rrect(0.0, 0.0, cw, ch, WIN_R, 1.0, if pal.dark { WHITE } else { BLACK }, 0.10);
+}
+
 pub fn notes(cv: &mut Canvas, f: &mut Fonts, s: &NotesState, user: &str, acc: Color, pal: &Pal) {
     let (w, h) = (cv.w as f32, cv.h as f32);
     cv.fill_rrect(0.0, 0.0, w, h, WIN_R, pal.surface, 1.0);
@@ -568,7 +675,7 @@ pub fn notes(cv: &mut Canvas, f: &mut Fonts, s: &NotesState, user: &str, acc: Co
 // ---------------------------------------------------------------- Settings
 
 #[derive(Default)]
-pub struct SettingsState { pub rows: Vec<(String, String)>, pub page: usize, pub perms: crate::sysui::PermsState, pub look: crate::sysui::LookState }
+pub struct SettingsState { pub rows: Vec<(String, String)>, pub page: usize, pub perms: crate::sysui::PermsState, pub look: crate::sysui::LookState, pub health: Vec<crate::provider::Health> }
 
 pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, admin: bool, acc: Color, pal: &Pal) {
     let (w, h) = (cv.w as f32, cv.h as f32);
@@ -581,6 +688,7 @@ pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, admin: bool, 
     crate::sysui::settings_tabs(cv, f, s.page, acc, pal);
     if s.page == 1 { crate::sysui::permissions(cv, f, &s.perms, admin, acc, pal); return; }
     if s.page == 2 { crate::sysui::appearance(cv, f, &s.look, pal.dark, acc, pal); return; }
+    if s.page == 3 { crate::sysui::status(cv, f, &s.health, acc, pal); return; }
     let top = TITLE_H + 38.0;
 
     // Hero card.
@@ -758,5 +866,49 @@ pub fn player_controls(cv: &mut Canvas, f: &mut Fonts, s: &PlayerState, acc: Col
     f.draw(cv, Face::Semibold, 11.0, w - 24.0 - cw + 10.0, by, &chip, mix(cc, WHITE, 0.35), 1.0, 0.0);
     if !s.video_info.is_empty() {
         f.draw_right(cv, Face::Regular, T_LABEL, w - 24.0, by + 16.0, &s.output, ON_GLASS_DIM, 1.0);
+    }
+}
+
+#[cfg(test)]
+mod term_tests {
+    use super::*;
+    use crate::desktop::Key;
+    extern crate std;
+
+    fn typed(t: &mut TermState, s: &str) { for c in s.chars() { t.edit(Key::Char(c)); } }
+
+    #[test]
+    fn line_editing_moves_the_cursor_and_cuts() {
+        let mut t = TermState::new(Vec::new(), String::from("$ "));
+        typed(&mut t, "look /hme");
+        for _ in 0..2 { t.edit(Key::Left); }
+        typed(&mut t, "o");
+        assert_eq!(t.input, "look /home");
+        t.edit(Key::Home); t.edit(Key::Delete); typed(&mut t, "L");
+        assert_eq!(t.input, "Look /home");
+        t.edit(Key::Ctrl('e')); t.edit(Key::Ctrl('w'));
+        assert_eq!((t.input.as_str(), t.cursor), ("Look ", 5));
+        typed(&mut t, "/tmp é"); t.edit(Key::Left); t.edit(Key::Backspace);
+        assert_eq!(t.input, "Look /tmpé");
+        t.edit(Key::Ctrl('a')); t.edit(Key::Right); t.edit(Key::Ctrl('k'));
+        assert_eq!(t.input, "L");
+        t.edit(Key::Ctrl('u'));
+        assert!(t.input.is_empty() && t.cursor == 0);
+        for _ in 0..300 { t.edit(Key::Char('x')); }
+        assert_eq!(t.input.len(), INPUT_MAX);
+        assert!(!t.edit(Key::Ctrl('z')), "keys the editor does not use are left to the caller");
+    }
+
+    #[test]
+    fn program_colours_become_line_styles_and_escapes_are_dropped() {
+        assert_eq!(clean_line("\u{1b}[31merror: bad\u{1b}[0m"), format!("{}error: bad", style::ERR));
+        assert_eq!(clean_line("\u{1b}[1;32mok\u{1b}[m"), format!("{}ok", style::HEAD));
+        assert_eq!(clean_line("\u{1b}[0;32mok"), format!("{}ok", style::OK));
+        assert_eq!(clean_line("a\tb\u{7}\u{1b}[2Jc\u{1b}]0;title\u{7}d"), "a       bcd");
+        assert_eq!(clean_line(&format!("{}fine", style::DIM)), format!("{}fine", style::DIM));
+        let mut t = TermState::new(Vec::new(), String::new());
+        for i in 0..SCROLLBACK + 50 { t.push(format!("{}", i)); }
+        assert_eq!(t.lines.len(), SCROLLBACK);
+        assert_eq!(t.lines[0], "50");
     }
 }

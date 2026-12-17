@@ -7,6 +7,7 @@
 //! * Multi-extent files (larger than 4 GiB) are joined.
 use crate::util::{le16, le32, parts, read_at, same_name, utf16be};
 use crate::{Entry, FsError, Result, Sectors, Volume};
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -130,6 +131,43 @@ impl<S: Sectors> Iso<S> {
         Ok(out)
     }
 
+    /// Read-only consistency check: the volume fits on the device, every directory record is well formed,
+    /// every extent lies inside the volume, and no folder contains itself.
+    pub fn verify(&mut self) -> Result<Vec<String>> {
+        let mut p: Vec<String> = Vec::new();
+        let dev_bytes = self.dev.sector_count() * crate::SECTOR as u64;
+        if self.blocks * BLOCK > dev_bytes {
+            p.push(format!("the volume says {} KiB but the disk holds {} KiB (a cut-off image?)", self.blocks * BLOCK / 1024, dev_bytes / 1024));
+        }
+        let mut seen = alloc::collections::BTreeSet::new();
+        let mut stack = alloc::vec![(self.root.clone(), String::from("/"))];
+        while let Some((dir, path)) = stack.pop() {
+            if p.len() >= 50 { break; }
+            if !seen.insert(dir.extents[0].0) { p.push(format!("{}: folder appears twice (a loop)", path)); continue; }
+            let mut data = Vec::new();
+            for &(lba, len) in &dir.extents { data.extend(read_at(&mut self.dev, lba as u64 * BLOCK, len as usize)?); }
+            let mut i = 0usize;
+            while i < data.len() {
+                let len = data[i] as usize;
+                if len == 0 { i = (i / BLOCK as usize + 1) * BLOCK as usize; continue; }
+                if len < 34 || i + len > data.len() || (i % BLOCK as usize) + len > BLOCK as usize || 33 + data[i + 32] as usize > len {
+                    p.push(format!("{}: damaged directory record at offset {}", path, i));
+                    break;
+                }
+                i += len;
+            }
+            for r in self.records(&dir)? {
+                let child = if path == "/" { format!("/{}", r.name) } else { format!("{}/{}", path, r.name) };
+                for &(lba, len) in &r.extents {
+                    if lba as u64 + (len as u64).div_ceil(BLOCK) > self.blocks { p.push(format!("{}: data past the end of the volume", child)); }
+                }
+                if r.dir { stack.push((r, child)); }
+            }
+        }
+        p.truncate(50);
+        Ok(p)
+    }
+
     fn locate(&mut self, path: &str) -> Result<Rec> {
         let mut cur = self.root.clone();
         for p in parts(path) {
@@ -179,4 +217,5 @@ impl<S: Sectors> Volume for Iso<S> {
     fn rename(&mut self, _: &str, _: &str) -> Result<()> { Err(FsError::ReadOnly) }
     fn sync(&mut self) -> Result<()> { Ok(()) }
     fn restart(&mut self) -> bool { self.dev.restart() }
+    fn check(&mut self) -> Result<Vec<String>> { self.verify() }
 }

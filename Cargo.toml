@@ -1,14 +1,38 @@
 [workspace]
 resolver = "2"
 exclude = ["userland", "media/vendor/rust_h265", "media/vendor/rusty_aac"]
-members = ["crypto", "apppkg", "udsp", "aurafs", "vfs", "media", "aush", "gfx", "kernel", "drvpack", "tools/preview", "tools/aurafs-tool", "tools/sign", "tools/usb4-linux", "boot-selector", "powerd"]
+members = ["crypto", "tpm2", "apppkg", "udsp", "aurafs", "vfs", "media", "aush", "gfx", "appkit", "kernel", "drvpack", "tools/preview", "tools/aurafs-tool", "tools/sign", "tools/usb4-linux", "tools/abidoc", "tools/wgpeer", "boot-selector", "initd", "powerd", "netproto", "coredump", "wgproto", "acpidev"]
 # Host-buildable crates; the kernel is built separately for x86_64-unknown-uefi.
-default-members = ["crypto", "apppkg", "udsp", "aurafs", "vfs", "media", "aush", "gfx", "drvpack", "tools/preview", "tools/aurafs-tool", "tools/sign", "tools/usb4-linux", "powerd"]
+default-members = ["crypto", "tpm2", "apppkg", "udsp", "aurafs", "vfs", "media", "aush", "gfx", "appkit", "drvpack", "tools/preview", "tools/aurafs-tool", "tools/sign", "tools/usb4-linux", "tools/abidoc", "tools/wgpeer", "initd", "powerd", "netproto", "coredump", "wgproto", "acpidev"]
 
 [profile.release]
 panic = "abort"
 opt-level = 3
 
+# Integer overflow checks are off by default; `OVERFLOW_CHECKS=1 scripts/build-media.sh` turns them on for an
+# audit build (they cost the Player whole pictures under emulation). These crates stay unchecked even then.
+# The kernel's KCFI pass cannot take the checks in the runtime support crate.
+[profile.release.package.compiler_builtins]
+overflow-checks = false
+
+# Video and audio decoders: their inner loops are hot, the code is fuzzed, and they run sandboxed in mediad.
+[profile.release.package.aurora-media]
+overflow-checks = false
+[profile.release.package.rust_h264]
+overflow-checks = false
+[profile.release.package.aurora-hevc]
+overflow-checks = false
+[profile.release.package.aurora-aac]
+overflow-checks = false
+[profile.release.package.nanomp3]
+overflow-checks = false
+[profile.release.package.zune-jpeg]
+overflow-checks = false
+
 [profile.dev]
 panic = "abort"
 opt-level = 1
+
+[patch.crates-io]
+# KCFI off for the firmware calls (kernel/vendor/uefi/UPSTREAM.md).
+uefi = { path = "kernel/vendor/uefi" }

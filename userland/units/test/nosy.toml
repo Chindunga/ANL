@@ -1,0 +1,11 @@
+# The same client program without the capability: init refuses it.
+[service]
+name = "nosy"
+exec = "echoc"
+kind = "oneshot"
+
+[deps]
+after = ["echoc"]
+
+[restart]
+policy = "never"

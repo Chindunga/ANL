@@ -39,6 +39,10 @@ struct Gpu {
     desc: u64, avail: u64, used: u64, qphys: u64, size: u16, next: u16, seen: u16,
     req: u64, req_phys: u64, resp: u64, resp_phys: u64,
     screen: u64, w: u32, h: u32,
+    /// The device configuration (for `num_scanouts`), 0 if the device has none.
+    device: u64,
+    /// Scanouts beyond the first that mirror the desktop.
+    mirrors: u32,
 }
 
 fn fail(what: &str) -> i32 { Line::new().s("[fail] virtio-gpu: ").s(what).say(); 1 }
@@ -166,6 +170,34 @@ impl Gpu {
         Ok(())
     }
 
+    /// Every other scanout the device has shows the same resource (mirrored displays). The area shown is the
+    /// host display's size when it reports one, otherwise the whole desktop. Returns how many it set up.
+    fn mirror(&mut self, info: &mut [(u32, u32, bool); 16]) -> u32 {
+        let n = if self.device != 0 { rd32(self.device + 8).min(16) } else { 1 };
+        let mut done = 0;
+        for i in 1..n {
+            let (hw, hh, _) = info[i as usize];
+            let (w, h) = if hw > 0 && hh > 0 { (hw.min(self.w), hh.min(self.h)) } else { (self.w, self.h) };
+            self.hdr(SET_SCANOUT);
+            self.rect(24, 0, 0, w, h); self.put(40, i); self.put(44, RESOURCE);
+            if self.cmd(48, 24) == OK_NODATA { done += 1; info[i as usize] = (w, h, info[i as usize].2); }
+        }
+        self.mirrors = done;
+        done
+    }
+
+    /// Every display the host reports: (width, height, enabled) for scanouts 0 to 15.
+    fn displays(&mut self) -> [(u32, u32, bool); 16] {
+        let mut out = [(0, 0, false); 16];
+        self.hdr(GET_DISPLAY_INFO);
+        if self.cmd(24, 24 + 16 * 24) != OK_DISPLAY_INFO { return out; }
+        for (i, d) in out.iter_mut().enumerate() {
+            let at = self.resp + 24 + i as u64 * 24;
+            *d = (rd32(at + 8), rd32(at + 12), rd32(at + 16) != 0);
+        }
+        out
+    }
+
     /// Copies one area of the screen buffer to the host and shows it.
     fn update(&mut self, x0: u32, y0: u32, x1: u32, y1: u32) -> bool {
         let (x1, y1) = (x1.min(self.w), y1.min(self.h));
@@ -188,8 +220,18 @@ fn bring_up(g: &mut Gpu, notify0: u64, mul: u32, first: bool) -> Result<(), &'st
     g.setup(mul)?;
     let shown = g.display_info();
     g.scanout()?;
+    let mut info = g.displays();
+    let mirrors = g.mirror(&mut info);
     if !g.update(0, 0, g.w, g.h) { return Err("first frame not accepted"); }
     drv::shown();
+    if mirrors > 0 {
+        let mut l = Line::new();
+        l.s("[ ok ] virtio-gpu: ").u(mirrors as u64 + 1).s(" scanouts; the desktop is mirrored on");
+        for (i, d) in info.iter().enumerate().skip(1).take(mirrors as usize) {
+            l.s(" scanout ").u(i as u64).s(" (").u(d.0 as u64).s("x").u(d.1 as u64).s(if d.2 { ", host display on)" } else { ", no host display)" });
+        }
+        l.say();
+    }
     let mut l = Line::new();
     l.s("[ ok ] virtio-gpu: ");
     if !first { l.s("set up again after wake: "); }
@@ -205,7 +247,7 @@ fn main() -> i32 {
     // Memory decoding and bus mastering; INTx off (polled).
     drv::cfg_write(0x04, (drv::cfg_read(0x04) & 0xFFFF) | 0x2 | 0x4 | 0x400);
     let mut bars = [None; 6];
-    let Some((common, notify, mul, _device)) = find(&mut bars) else { return fail("no virtio 1.0 PCI capabilities") };
+    let Some((common, notify, mul, device)) = find(&mut bars) else { return fail("no virtio 1.0 PCI capabilities") };
     let Some((qva, qphys)) = drv::dma(3) else { return fail("no DMA memory for the queue") };
     let Some((rva, rphys)) = drv::dma(2) else { return fail("no DMA memory for commands") };
     let Some((screen, w, h)) = drv::screen() else { return fail("no screen buffer (the firmware framebuffer is in use)") };
@@ -214,12 +256,13 @@ fn main() -> i32 {
     Line::new().s("[ ok ] virtio-gpu: pid ").u(pid()).s(", device bus ").u(dev.bus as u64).s(" slot ").u(dev.dev as u64).s(" fn ").u(dev.func as u64)
         .s(", virtio 1.0 capabilities in ").u(nbars).s(" BAR(s), control queue polled, cpu").u(cpu()).say();
     let mut g = Gpu { common, notify, desc: qva, avail: qva + 4096, used: qva + 8192, qphys, size: QSIZE, next: 0, seen: 0,
-        req: rva, req_phys: rphys, resp: rva + 4096, resp_phys: rphys + 4096, screen, w, h };
+        req: rva, req_phys: rphys, resp: rva + 4096, resp_phys: rphys + 4096, screen, w, h, device, mirrors: 0 };
     if let Err(e) = bring_up(&mut g, notify, mul, true) { return fail(e); }
     let (mut updates, mut pixels) = (0u64, 0u64);
     let mut reported = false;
     loop {
-        match drv::damage() {
+        // Rectangle by rectangle: a frame that changed a corner and the clock sends two small updates.
+        match drv::damage_next() {
             Damage::Nothing => sleep(10),
             Damage::Reset => {
                 if let Err(e) = bring_up(&mut g, notify, mul, false) { return fail(e); }

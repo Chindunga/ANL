@@ -1,0 +1,11 @@
+# A client allowed to reach the echo service.
+[service]
+name = "echoc"
+exec = "echoc"
+kind = "oneshot"
+
+[deps]
+after = ["setup"]
+
+[caps]
+grant = ["ipc:echo"]

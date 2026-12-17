@@ -1,0 +1,56 @@
+# Risk register and issue classification
+
+Roadmap Phase 0 deliverable. Use this page to classify bugs and security
+issues. The register below lists the risks known on 2026-12-16. Priorities
+P0 to P3 follow [ROADMAP.md](ROADMAP.md) §4.
+
+## Bug severity
+
+| Severity | Meaning | Examples | Release effect |
+|---|---|---|---|
+| **S1 — Critical** | Data loss or corruption, an unbootable system, a kernel panic in normal use, or a security hole of class C1/C2 | Journal replay loses committed files; update leaves no bootable entry | Blocks every gate |
+| **S2 — Major** | A core function fails with no workaround, or the system hangs and needs a reset | Desktop freezes; a driver restart loop; sleep never wakes | Blocks Gate B and later |
+| **S3 — Moderate** | A function fails and a workaround exists, or a test fails intermittently | Player A/V skew over limit on one boot; one file system format refuses a valid image | Must be triaged and documented before a gate |
+| **S4 — Minor** | Cosmetic issues, wording, or a performance regression under 2× | A misaligned label; a stale count in docs | No gate effect |
+
+An intermittent failure takes the severity of its worst outcome. It is not
+lowered for being rare. A flaky test whose cause is not known is at least S3.
+
+## Security classification
+
+| Class | Meaning |
+|---|---|
+| **C1 — Kernel compromise** | Ring 3 or a device gains ring-0 code execution or arbitrary kernel memory access (including DMA outside the IOMMU) |
+| **C2 — Boundary bypass** | A user reads or writes another user's data, an app escapes its manifest, unveil or MAC limits, or an unsigned driver/program runs |
+| **C3 — Secret exposure** | A key, PIN, passphrase or private file content reaches a log, a dump, swap without encryption, or another process |
+| **C4 — Denial of service** | Unprivileged code can hang, panic or exhaust the kernel or a system service |
+| **C5 — Hardening gap** | A mitigation is missing or weaker than documented, with no known exploit |
+
+Report security issues privately to the maintainer, not in public issues.
+Record a fix with a test that fails before it. C1–C3 count as S1 for release
+purposes.
+
+## Risk register
+
+Status labels follow ROADMAP.md §4. "Likelihood" and "Impact" are H/M/L.
+
+| ID | Risk | Pri | L | I | Class | Current mitigation | Next action |
+|---|---|---|---|---|---|---|---|
+| R-01 | No physical hardware validation: real timing, firmware quirks and errata never exercised | P0 | H | H | — | QEMU suites only; [HARDWARE-MATRIX.md](HARDWARE-MATRIX.md) says so | Phase 3 bring-up on one reference PC |
+| R-02 | Image build was not reproducible (two builds of one commit differed) | P0 | L | M | — | `SOURCE_DATE_EPOCH` fixes GPT GUIDs, FAT serials and timestamps; three test-image builds now match, also after recompiling the kernel and userland ([evidence](evidence/2026-12-16/reproducible-build.txt)) | Verify on a second machine and a different checkout path; production images keep random enrollment verifiers by design |
+| R-03 | Kernel memory and SMP correctness: no formal lock order, few concurrency stress tests, `main.rs`/`proc.rs` large | P0 | M | H | C1/C4 | Hardened heap, red zones, overflow-check audit build, sysfuzz; audit started ([KERNEL-INVARIANTS.md](KERNEL-INVARIANTS.md)), shootdown race fixed | Finish the audit, lock-order notes, stress tests |
+| R-04 | DMA isolation only with Intel VT-d; without an IOMMU a ring-3 driver's device can DMA anywhere | P0 | M | H | C1 | VT-d confinement; drivers are signed | Document the no-IOMMU trust model; AMD-Vi later |
+| R-05 | Storage durability under power loss untested beyond journal replay | P0 | M | H | — | AuraFS journal and checksummed inodes; host replay tests | Sprint 2 fault injection and forced-shutdown recovery |
+| R-06 | Update rollback tested only in QEMU; no A/B boot on hardware | P0 | M | H | — | Signed packages, deltas, rollback (QEMU) | Boot-recovery tests on hardware |
+| R-07 | Driver crash or hang under load can stall the kernel's broker paths | P0 | M | M | C4 | Driver restart, watchdog on some paths | Fault-inject driver exits during IO |
+| R-08 | Intermittent test failures: Player A/V skew on boot 1, FAT16/mtools vfs test | P1 | M | L | — | Retried runs; documented | Root-cause after Sprint 2 (#42) |
+| R-09 | S3 resume cannot be verified with the pinned QEMU/OVMF pair | P1 | H | M | — | `[limit]` recorded; `S3_STRICT=1` option | QEMU ≥ 10 or hardware |
+| R-10 | No independent security review; findings are self-review only | P1 | H | H | all | [SECURITY-REVIEW.md](SECURITY-REVIEW.md), fuzzing | External review before Gate D |
+| R-11 | Documentation drift: counts and claims fall behind code | P1 | H | L | — | [BASELINE.md](BASELINE.md) is the measured source | Check counts at each baseline |
+| R-12 | Single maintainer: no second reviewer for any subsystem | P1 | H | M | — | — | Name owner roles ([ARCHITECTURE-MAP.md](ARCHITECTURE-MAP.md)) |
+| R-13 | Overflow checks off in release builds; an arithmetic wrap is silent | P1 | M | M | C4/C5 | Opt-in `OVERFLOW_CHECKS=1` audit build ran 12 suites clean | Run the audit build each baseline |
+| R-14 | Kernel is identity mapped: a leaked kernel pointer reveals the KASLR physical base | P2 | M | M | C5 | KASLR, SMEP/SMAP, UMIP | Higher-half kernel mapping |
+| R-16 | `Space` reached through raw-pointer `&'static` references; exclusion by the SCHED lock only, not checked by the compiler | P1 | M | H | C1 | Invariant S-1 in [KERNEL-INVARIANTS.md](KERNEL-INVARIANTS.md) | Owning handle borrowed from the SCHED guard |
+| R-17 | One user holding many live channels could reach the system-wide limit (256) and block IPC for others | P3 | L | M | C3 | Unreachable channels are collected (KERNEL-INVARIANTS.md §7); 64 handles per process; since 2026-12-16 each account (uid ≥ 1000) may hold at most 128 channels, so 128 stay for the admin and services | QEMU test with several processes of one user at the quota |
+| R-18 | After synchronous reclaim, one process spent 43–75 s of CPU refaulting its pages for a 4 s loop (sync-reclaim suite). Data stayed intact; the cost is CPU and latency | P2 | M | M | — | Suite passes; timing recorded in BASELINE.md | Profile the fault-retry and page-in path under memory pressure |
+| R-15 | Graphics work could displace assurance work | P2 | M | M | — | Roadmap rule 8; staged plan in [GRAPHICS.md](GRAPHICS.md) | Keep graphics a parallel stream |

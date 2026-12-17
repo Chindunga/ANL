@@ -222,3 +222,261 @@ fn dates_round_trip() {
     assert_eq!(slug("  My Stick ", "fat"), "my-stick");
     assert_eq!(slug("", "FAT32"), "fat32");
 }
+
+// ---- the page cache hook and the write check
+
+struct TestCache(std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>, std::sync::Mutex<Vec<String>>);
+impl PageCache for TestCache {
+    fn read(&self, path: &str) -> Option<Vec<u8>> { self.0.lock().unwrap().get(path).cloned() }
+    fn wrote(&self, path: &str, data: &[u8], append: bool) {
+        if let Some(v) = self.0.lock().unwrap().get_mut(path) { if append { v.extend_from_slice(data); } else { *v = data.to_vec(); } }
+    }
+    fn gone(&self, path: &str) { self.1.lock().unwrap().push(String::from(path)); self.0.lock().unwrap().retain(|k, _| k != path && !k.starts_with(&format!("{}/", path))); }
+}
+
+#[test]
+fn page_cache_hook_sees_reads_and_writes() {
+    let mut v = vfs_with_stick();
+    let pc: &'static TestCache = Box::leak(Box::new(TestCache(Default::default(), Default::default())));
+    v.cache = Some(pc);
+    // Not cached: the volume answers.
+    assert_eq!(v.read_file(&ALICE, "/home/alice/diary.txt").unwrap(), b"secret");
+    // Cached (as if mapped and changed): reads return the cache, but only after the file system allowed them.
+    pc.0.lock().unwrap().insert(String::from("/home/alice/diary.txt"), b"mapped".to_vec());
+    assert_eq!(v.read_file(&ALICE, "//home/alice/./diary.txt").unwrap(), b"mapped");
+    assert_eq!(v.read_file(&BOB, "/home/alice/diary.txt"), Err(FsError::Denied));
+    // Writes reach the cache, replaced or appended.
+    v.write_file(&ALICE, "/home/alice/diary.txt", b"new", false).unwrap();
+    v.write_file(&ALICE, "/home/alice/diary.txt", b"+more", true).unwrap();
+    assert_eq!(v.read_file(&ALICE, "/home/alice/diary.txt").unwrap(), b"new+more");
+    // A refused write changes nothing.
+    assert!(v.write_file(&BOB, "/home/alice/diary.txt", b"bob", false).is_err());
+    assert_eq!(pc.read("/home/alice/diary.txt").unwrap(), b"new+more");
+    // Rename and remove drop the names.
+    v.rename(&ALICE, "/home/alice/diary.txt", "/home/alice/old.txt").unwrap();
+    assert!(pc.read("/home/alice/diary.txt").is_none());
+    v.remove(&ALICE, "/home/alice/old.txt").unwrap();
+    assert_eq!(*pc.1.lock().unwrap(), ["/home/alice/diary.txt", "/home/alice/old.txt", "/home/alice/old.txt"]);
+}
+
+#[test]
+fn check_write_matches_write_rules() {
+    let mut v = vfs_with_stick();
+    v.root.provision_file("/etc/aura/conf", ADMIN_UID, Sphere::System, NodeKind::File, b"x").unwrap();
+    assert_eq!(v.check_write(&ALICE, "/home/alice/diary.txt"), Ok(()));
+    assert_eq!(v.check_write(&ADMIN, "/home/alice/diary.txt"), Ok(()));
+    assert!(v.check_write(&BOB, "/home/alice/diary.txt").is_err());
+    assert_eq!(v.check_write(&ALICE, "/etc/aura/conf"), Err(FsError::Denied));
+    assert_eq!(v.check_write(&ALICE, "/home/alice"), Err(FsError::IsDir));
+    assert_eq!(v.check_write(&ALICE, "/home/alice/none"), Err(FsError::NotFound));
+    // Mounts: the mount's own rule (admin-only stick, then read-only).
+    v.write_file(&ADMIN, "/media/stick/a.txt", b"a", false).unwrap();
+    assert_eq!(v.check_write(&ALICE, "/media/stick/a.txt"), Err(FsError::NotFound));
+    assert_eq!(v.check_write(&ADMIN, "/media/stick/a.txt"), Ok(()));
+}
+
+#[test]
+fn encrypted_volume_lifecycle() {
+    use aurora_crypto::kdf::Cost;
+    let cost = Cost { m_kib: 64, t: 1, p: 1 };
+    let disk = Shared::new(MemDisk(std::vec![0u8; 4 << 20]));
+    let mut v = Vfs::new(AuraFs::format(aurafs::RamDisk::new(512), "root", 1, 1).unwrap());
+    let admin = Cred::KERNEL;
+    let alice = Cred { uid: 1000, admin: false };
+    let vol = aura::encrypt(disk.clone(), b"long passphrase", cost, "Vault Disk", 5).unwrap();
+    assert_eq!(vol.fs_name(), "AuraFS encrypted");
+    let name = v.mount(vol, "disk1", false, Access::Admin);
+    v.write_file(&admin, &format!("/media/{}/secret.txt", name), b"top secret contents", false).unwrap();
+    {
+        let raw = disk.0.borrow().0.clone();
+        assert!(!raw.windows(10).any(|w| w == b"top secret") && !raw.windows(9).any(|w| w == b"secret.tx"));
+        let mut s = disk.clone();
+        assert_eq!(part::identify(&mut s, 0), "AuraFS encrypted");
+    }
+    // Key management while mounted, then a rotation that runs in the background.
+    let i = v.find_mount(&name).unwrap();
+    let c = v.mounts[i].vol.crypto().unwrap();
+    assert_eq!(c.add_passphrase(b"second passphrase", cost).unwrap(), 1);
+    c.rekey().unwrap();
+    assert!(c.info().rekey.is_some());
+    v.write_file(&admin, &format!("/media/{}/during.txt", name), b"mid rotation", false).unwrap();
+    let mut passes = 0;
+    while v.maintain() { passes += 1; assert!(passes < 100); }
+    assert!(passes >= 3, "the rotation took several passes: {}", passes);
+    assert_eq!(v.lock_volume(&alice, &name), Err(FsError::Denied));
+    assert_eq!(v.lock_volume(&admin, &name).unwrap(), "disk1");
+    assert!(v.read_file(&admin, &format!("/media/{}/secret.txt", name)).is_err(), "gone while locked");
+    assert_eq!(v.unlock_volume(&admin, "disk1", b"wrong", 6), Err(FsError::Denied));
+    assert_eq!(v.unlock_volume(&alice, "disk1", b"second passphrase", 6), Err(FsError::Denied));
+    let name = v.unlock_volume(&admin, "disk1", b"second passphrase", 6).unwrap();
+    assert_eq!(v.read_file(&admin, &format!("/media/{}/secret.txt", name)).unwrap(), b"top secret contents");
+    assert_eq!(v.read_file(&admin, &format!("/media/{}/during.txt", name)).unwrap(), b"mid rotation");
+    // Crypto-erase: locked, then its keys destroyed.
+    v.lock_volume(&admin, &name).unwrap();
+    v.erase_volume(&admin, "disk1").unwrap();
+    assert!(v.locked.is_empty());
+    let mut s = disk.clone();
+    assert_ne!(part::identify(&mut s, 0), "AuraFS encrypted");
+    assert!(aura::lockbox(disk.clone()).unlock(b"second passphrase", 7).is_err());
+}
+
+/// Damages a FAT image the way crashes and bad tools do, then checks that `repair` leaves a volume that both
+/// Aurora's check and `fsck.fat` call clean, with the undamaged files intact.
+fn repair_case(bits: u32) {
+    let p = image(&format!("repair{}.img", bits), if bits == 32 { 40 } else { 32 }, bits);
+    let big: Vec<u8> = (0..70_000u32).map(|i| (i * 13 % 251) as u8).collect();
+    std::fs::write(tmp("big.bin"), &big).unwrap();
+    sh(&format!("mcopy -i {} {} ::/BIG.BIN", p, tmp("big.bin")));
+    let mut img = std::fs::read(&p).unwrap();
+    let (bps, reserved, nfats) = (u16::from_le_bytes([img[11], img[12]]) as usize, u16::from_le_bytes([img[14], img[15]]) as usize, img[16] as usize);
+    let fatsz = if bits == 32 { u32::from_le_bytes(img[36..40].try_into().unwrap()) as usize } else { u16::from_le_bytes([img[22], img[23]]) as usize };
+    let w = if bits == 32 { 4 } else { 2 };
+    let get = |img: &[u8], c: usize| { let o = reserved * bps + c * w; if w == 4 { u32::from_le_bytes(img[o..o + 4].try_into().unwrap()) & 0x0FFF_FFFF } else { u16::from_le_bytes([img[o], img[o + 1]]) as u32 } };
+    let set = |img: &mut Vec<u8>, c: usize, v: u32| for k in 0..nfats {
+        let o = (reserved + k * fatsz) * bps + c * w;
+        img[o..o + w].copy_from_slice(&v.to_le_bytes()[..w]);
+    };
+    let eoc = if w == 4 { 0x0FFF_FFFF } else { 0xFFFF };
+    // A lost cluster: allocated, but no file owns it.
+    set(&mut img, 3000, eoc);
+    // A chain cut short: BIG.BIN keeps its size but loses its tail (which becomes lost too).
+    let c = (3..2000).find(|&c| get(&img, c) == c as u32 + 1 && get(&img, c + 1) == c as u32 + 2).expect("a contiguous chain");
+    set(&mut img, c, eoc);
+    if bits == 32 {
+        let fsinfo = u16::from_le_bytes([img[48], img[49]]) as usize * bps;
+        img[fsinfo + 488..fsinfo + 492].copy_from_slice(&7u32.to_le_bytes());
+    }
+    let mut fs = Fat::mount(MemDisk(img), false).unwrap();
+    let before = fs.verify().unwrap();
+    assert!(before.iter().any(|l| l.contains("allocated but belongs to no file")), "{:?}", before);
+    let fixed = fs.repair().unwrap();
+    assert!(fixed.iter().any(|l| l.contains("lost cluster")), "{:?}", fixed);
+    assert!(fixed.iter().any(|l| l.contains("BIG.BIN") && l.contains("shortened")), "{:?}", fixed);
+    if bits == 32 { assert!(fixed.iter().any(|l| l.contains("free count")), "{:?}", fixed); }
+    assert_eq!(fs.verify().unwrap(), Vec::<String>::new());
+    assert_eq!(fs.repair().unwrap(), Vec::<String>::new(), "a second repair finds nothing");
+    assert_eq!(fs.read("/README.TXT").unwrap(), b"hello from mtools\n");
+    let short = fs.read("/BIG.BIN").unwrap();
+    assert!(!short.is_empty() && short.len() < big.len() && big.starts_with(&short));
+    std::fs::write(&p, fs.into_device().0).unwrap();
+    sh(&format!("fsck.fat -n {} >/dev/null", p));
+    let _ = std::fs::remove_file(&p);
+}
+
+#[test]
+fn fat16_repair_passes_fsck() { if !have_tools() { return; } repair_case(16); }
+#[test]
+fn fat32_repair_passes_fsck() { if !have_tools() { return; } repair_case(32); }
+
+// ------------------------------------------------------------------ backups
+
+fn backup_source() -> aurafs::AuraFs<aurafs::RamDisk> {
+    use aurafs::{AuraFs, NodeKind, RamDisk, Sphere};
+    let mut fs = AuraFs::format(RamDisk::new(4096), "src", 1, 9).unwrap();
+    fs.provision_dir("/home", 0, Sphere::System).unwrap();
+    fs.provision_dir("/home/alice", 1000, Sphere::Private).unwrap();
+    fs.provision_dir("/public", 0, Sphere::Public).unwrap();
+    fs.provision_dir("/tmp", 0, Sphere::Public).unwrap();
+    fs.unlock(1000, [5; 32]);
+    fs.encrypt_owned(1000).unwrap();
+    let alice = aurafs::Cred { uid: 1000, admin: false };
+    fs.write_file(&alice, "/home/alice/diary.txt", b"day one", false).unwrap();
+    fs.write_file(&alice, "/home/alice/photo.raw", &vec![7u8; 9000], false).unwrap();
+    fs.write_file(&aurafs::Cred::KERNEL, "/public/readme.txt", b"public notes", false).unwrap();
+    fs.write_file(&aurafs::Cred::KERNEL, "/tmp/scratch", b"not backed up", false).unwrap();
+    let _ = NodeKind::File;
+    fs
+}
+
+#[test]
+fn backups_are_incremental_encrypted_and_restorable() {
+    use crate::backup::{self, Store};
+    use aurafs::{Cred, NodeKind};
+    let cost = aurora_crypto::kdf::Cost { m_kib: 8, t: 1, p: 1 };
+    let alice = Cred { uid: 1000, admin: false };
+    let mut src = backup_source();
+    let mut dst = Fat::mount(MemDisk(crate::fat::floppy_image("BACKUP", 1)), false).unwrap();
+    let (store, _) = backup::create(&mut dst, "aurora-test", b"correct horse", cost).unwrap();
+    let skip = ["/tmp"];
+    let r1 = store.backup(&mut src, &mut dst, 1_000_000, &skip).unwrap();
+    assert_eq!((r1.files, r1.new_objects, r1.reused), (3, 3, 0), "{:?}", r1);
+    // Nothing changed: nothing is read or written again.
+    let r2 = store.backup(&mut src, &mut dst, 1_000_100, &skip).unwrap();
+    assert_eq!((r2.files, r2.new_objects, r2.reused), (3, 0, 3), "{:?}", r2);
+    // A change and a copy: one new object; the copy shares the photo's.
+    src.set_clock(5);
+    src.write_file(&alice, "/home/alice/diary.txt", b"day two", false).unwrap();
+    src.write_file(&alice, "/home/alice/copy.raw", &vec![7u8; 9000], false).unwrap();
+    let r3 = store.backup(&mut src, &mut dst, 1_000_200, &skip).unwrap();
+    assert_eq!((r3.files, r3.new_objects), (4, 1), "{:?}", r3);
+    // Alice signs out and changes nothing more: her files cannot be read, their last versions stay.
+    src.set_clock(6);
+    src.write_file(&alice, "/home/alice/diary.txt", b"day three", false).unwrap();
+    src.lock(1000);
+    let r4 = store.backup(&mut src, &mut dst, 1_000_300, &skip).unwrap();
+    assert_eq!((r4.locked_kept, r4.files), (1, 4), "{:?}", r4);
+    // Nothing in the store is readable without the key; /tmp was skipped.
+    let raw = dst.into_device().0;
+    for needle in [&b"day one"[..], b"day two", b"public notes", b"diary.txt", b"not backed up"] {
+        assert!(!raw.windows(needle.len()).any(|w| w == needle), "{:?} in the clear", core::str::from_utf8(needle));
+    }
+    let mut dst = Fat::mount(MemDisk(raw), false).unwrap();
+    // Another machine opens the store with the passphrase alone.
+    assert!(matches!(backup::open(&mut dst, "aurora-test", b"wrong horse"), Err(FsError::Denied)));
+    let (store, _) = backup::open(&mut dst, "aurora-test", b"correct horse").unwrap();
+    assert_eq!(backup::stores(&mut dst), vec![String::from("aurora-test")]);
+    let times = store.snapshots(&mut dst).unwrap();
+    assert_eq!(times, vec![1_000_000, 1_000_100, 1_000_200, 1_000_300]);
+    let first = store.load(&mut dst, times[0]).unwrap();
+    let diary = first.iter().find(|i| i.path == "/home/alice/diary.txt").unwrap();
+    assert_eq!(store.read(&mut dst, diary).unwrap(), b"day one");
+    assert!(first.iter().all(|i| !i.path.starts_with("/tmp")));
+    // Restore Alice's folder as it was in the first snapshot; Bob may not; nothing is overwritten.
+    src.unlock(1000, [5; 32]);
+    let bob = Cred { uid: 1001, admin: false };
+    assert_eq!(store.restore(&mut dst, &first, "/home/alice", &mut src, "/home/alice/restored", &bob), Err(FsError::Denied));
+    assert_eq!(store.restore(&mut dst, &first, "/home/alice", &mut src, "/home/alice", &alice), Err(FsError::Exists));
+    assert_eq!(store.restore(&mut dst, &first, "/home/alice", &mut src, "/home/alice/restored", &alice).unwrap(), 2);
+    assert_eq!(src.read_file(&alice, "/home/alice/restored/diary.txt").unwrap(), b"day one");
+    let st = src.stat(&Cred::KERNEL, "/home/alice/restored/photo.raw").unwrap();
+    assert_eq!((st.owner, st.kind), (1000, NodeKind::File), "restored as Alice's");
+    assert!(!src.device().data.windows(4096).any(|w| w.iter().all(|&b| b == 7)), "restored encrypted, not in the clear");
+    // Thinning a month later keeps one per day, and drops the objects only old snapshots named.
+    let (gone, dropped) = store.thin(&mut dst, 1_000_300 + 40 * 86_400).unwrap();
+    assert_eq!((gone, dropped), (3, 1), "the first diary version goes with the old snapshots");
+    assert_eq!(store.snapshots(&mut dst).unwrap(), vec![1_000_300]);
+    assert_eq!(store.verify(&mut dst).unwrap(), Vec::<String>::new());
+    let keep = Store::keep(&[0, 10 * 86_400, 10 * 86_400 + 5, 50 * 86_400 - 10, 50 * 86_400 - 5], 50 * 86_400);
+    assert_eq!(keep.into_iter().collect::<Vec<_>>(), vec![0, 10 * 86_400 + 5, 50 * 86_400 - 10, 50 * 86_400 - 5]);
+    // A damaged object is found.
+    let last = store.load(&mut dst, 1_000_300).unwrap();
+    let photo = last.iter().find(|i| i.path == "/home/alice/photo.raw").unwrap().clone();
+    let h = aurora_crypto::hex(&photo.id);
+    let at = format!("{}/objects/{}/{}", store.folder, &h[..2], h);
+    let mut blob = dst.read(&at).unwrap();
+    blob[30] ^= 1;
+    dst.write(&at, &blob, false).unwrap();
+    let p = store.verify(&mut dst).unwrap();
+    // The photo and its copy share the object: the first of them is named.
+    assert!(p.iter().any(|l| (l.contains("photo.raw") || l.contains("copy.raw")) && l.contains("damaged")), "{:?}", p);
+}
+
+#[test]
+fn backups_read_again_files_changed_within_the_clock_step() {
+    use crate::backup;
+    let cost = aurora_crypto::kdf::Cost { m_kib: 8, t: 1, p: 1 };
+    let mut src = backup_source();
+    let mut dst = Fat::mount(MemDisk(crate::fat::floppy_image("BACKUP", 2)), false).unwrap();
+    let (store, _) = backup::create(&mut dst, "same-minute", b"correct horse", cost).unwrap();
+    // The file system's clock moves once a minute: the rewrite keeps the size and the time.
+    src.set_clock(2_000_000);
+    src.write_file(&aurafs::Cred::KERNEL, "/public/readme.txt", b"version one", false).unwrap();
+    store.backup(&mut src, &mut dst, 2_000_010, &[]).unwrap();
+    src.write_file(&aurafs::Cred::KERNEL, "/public/readme.txt", b"version two", false).unwrap();
+    let r = store.backup(&mut src, &mut dst, 2_000_040, &[]).unwrap();
+    assert_eq!(r.new_objects, 1, "{:?}", r);
+    let t = store.snapshots(&mut dst).unwrap();
+    let items = store.load(&mut dst, t[1]).unwrap();
+    let it = items.iter().find(|i| i.path == "/public/readme.txt").unwrap();
+    assert_eq!(store.read(&mut dst, it).unwrap(), b"version two");
+}

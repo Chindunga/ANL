@@ -2,8 +2,11 @@
 
 ## What AuroraOS can report
 
-`devices` lists USB4 host interfaces and selected Intel Barlow Ridge
-controllers as detected only. `devices links` reads each boot-enumerated
+`devices` lists USB4 host interfaces (class 0c:03:40, any vendor) and the
+Intel Thunderbolt host interfaces (NHIs) Linux knows by ID, from Falcon Ridge
+(Thunderbolt 2) through Alpine and Titan Ridge (Thunderbolt 3), Maple Ridge and
+the integrated controllers of Ice Lake to Lunar Lake (Thunderbolt 4), to Barlow
+Ridge (Thunderbolt 5), as detected only. `devices links` reads each boot-enumerated
 PCIe device's current Link Status, including negotiated width and speed.
 Identification uses the [Linux Thunderbolt NHI IDs and USB4 class](https://raw.githubusercontent.com/torvalds/linux/master/drivers/thunderbolt/nhi.h).
 Config-space register definitions are cross-checked against the
@@ -15,6 +18,13 @@ OCuLink is a [PCIe cable and connector specification](https://pcisig.com/PCIExpr
 The OS can report the link for a PCIe device that firmware has already
 enumerated, but cannot infer from Link Status alone whether the link crosses
 an OCuLink cable. This is not OCuLink hot-plug or eGPU support.
+
+`devices links` also reads the Slot Capabilities and Slot Status of every root
+and downstream port that implements a slot: slot number, whether it is
+hot-plug capable (and allows surprise removal), and whether a card is present.
+Cabled and external PCIe (OCuLink docks, and the PCIe side of Thunderbolt and
+USB4 tunnels) arrives through such slots; the NVMe hot-plug support (see
+`hotplug.rs`) is what brings a drive up there.
 
 ## USB4 PCIe tunnel authorization
 

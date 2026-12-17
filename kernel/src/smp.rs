@@ -17,27 +17,74 @@ pub const TIMER_VECTOR: u8 = 0x40;
 pub const SPURIOUS_VECTOR: u8 = 0xFF;
 /// Inter-processor interrupt that makes a CPU drop all its cached user translations.
 pub const FLUSH_VECTOR: u8 = 0xFD;
-static FLUSH_ACKS: AtomicU64 = AtomicU64::new(0);
+/// Inter-processor interrupt that makes an idle CPU look for work at once instead of at its next tick.
+pub const RESCHED_VECTOR: u8 = 0xFC;
+pub static RESCHEDS: AtomicU64 = AtomicU64::new(0);
+/// Sends the reschedule interrupt to one application processor.
+pub fn resched(cpu: usize) {
+    if cpu == 0 || cpu >= MAXCPU || !ap_online(cpu) { return; }
+    let id = apic_id_of(cpu);
+    if id == u32::MAX { return; }
+    RESCHEDS.fetch_add(1, Ordering::Relaxed);
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        lapic_write(0x310, id << 24);
+        // Fixed delivery, physical destination, level assert.
+        lapic_write(0x300, 0x4000 | RESCHED_VECTOR as u32);
+    });
+}
+/// Interrupts CPU 0 out of a halt (the kernel's doorbell); it does nothing else there.
+pub fn wake_bsp() {
+    if smp_cpu_is_bsp() { return; }
+    let id = apic_id_of(0);
+    if id == u32::MAX { return; }
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        lapic_write(0x310, id << 24);
+        lapic_write(0x300, 0x4000 | RESCHED_VECTOR as u32);
+    });
+}
+fn smp_cpu_is_bsp() -> bool { cpu() == 0 }
+/// A reschedule interrupt to CPU 0, from any CPU (itself included): CPU 0 looks again at what it should run.
+pub fn resched_bsp() {
+    let id = apic_id_of(0);
+    if id == u32::MAX { return; }
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        lapic_write(0x310, id << 24);
+        lapic_write(0x300, 0x4000 | RESCHED_VECTOR as u32);
+    });
+}
+/// Shootdown generation: raised by each `shootdown` after the page tables changed.
+static FLUSH_GEN: AtomicU64 = AtomicU64::new(0);
+/// The generation each CPU had read before its last full TLB flush. A CPU whose value is at least a shootdown's
+/// generation has dropped every translation older than that shootdown. A plain count of acknowledgements is not
+/// enough: a late answer to a shootdown that timed out would be counted for the next one, which could then free
+/// frames another CPU still has cached.
+static FLUSH_SEEN: [AtomicU64; MAXCPU] = [const { AtomicU64::new(0) }; MAXCPU];
 pub static SHOOTDOWNS: AtomicU64 = AtomicU64::new(0);
+/// Shootdowns that ended without every CPU answering.
+pub static SHOOTDOWN_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
 /// Runs on the CPU that receives the flush interrupt.
 pub fn flush_ipi() {
+    let g = FLUSH_GEN.load(Ordering::SeqCst);
     x86_64::instructions::tlb::flush_all();
-    FLUSH_ACKS.fetch_add(1, Ordering::SeqCst);
+    FLUSH_SEEN[cpu()].fetch_max(g, Ordering::SeqCst);
     eoi();
 }
 /// TLB shootdown: every other online CPU drops its cached translations and acknowledges. Must be called with
 /// interrupts enabled and without holding the scheduler lock (a CPU waiting for that lock could not answer).
 /// Returns false if some CPU did not answer in time.
 pub fn shootdown() -> bool {
+    let g = FLUSH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     x86_64::instructions::tlb::flush_all();
     SHOOTDOWNS.fetch_add(1, Ordering::Relaxed);
-    let others = online().saturating_sub(1) as u64;
-    if others == 0 { return true; }
-    let want = FLUSH_ACKS.load(Ordering::SeqCst) + others;
+    let me = cpu();
+    FLUSH_SEEN[me].fetch_max(g, Ordering::SeqCst);
+    if online() <= 1 { return true; }
+    let answered = || (0..MAXCPU).all(|c| c == me || (c != 0 && !ap_online(c)) || FLUSH_SEEN[c].load(Ordering::SeqCst) >= g);
     // Destination shorthand: all excluding self, fixed delivery, level assert.
     lapic_write(0x300, 0x000C_4000 | FLUSH_VECTOR as u32);
-    for _ in 0..200_000_000u64 { if FLUSH_ACKS.load(Ordering::SeqCst) >= want { return true; } core::hint::spin_loop(); }
+    for _ in 0..200_000_000u64 { if answered() { return true; } core::hint::spin_loop(); }
+    SHOOTDOWN_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
     false
 }
 
@@ -47,6 +94,9 @@ static READY: AtomicBool = AtomicBool::new(false);
 static APIC_IDS: [AtomicU32; MAXCPU] = [const { AtomicU32::new(u32::MAX) }; MAXCPU];
 static ONLINE: AtomicUsize = AtomicUsize::new(1);
 static STARTED: [AtomicBool; MAXCPU] = [const { AtomicBool::new(false) }; MAXCPU];
+/// Protections each CPU reported after it hardened itself (see `arch::guards_in_force`).
+static GUARDS: [core::sync::atomic::AtomicU8; MAXCPU] = [const { core::sync::atomic::AtomicU8::new(0) }; MAXCPU];
+fn on(v: u8, bit: u8) -> &'static str { if v & bit != 0 { "on" } else { "off" } }
 /// LAPIC timer count for one 10 ms slice (divide-by-16).
 pub static TIMER_COUNT: AtomicU32 = AtomicU32::new(0);
 /// Trampoline page (physical, below 1 MiB) for APs and for the S3 waking vector.
@@ -248,6 +298,11 @@ pub fn start_aps() -> Vec<alloc::string::String> {
         while !STARTED[cpu].load(Ordering::SeqCst) && TICKS.load(Ordering::SeqCst) < t + 50 { core::hint::spin_loop(); }
         if STARTED[cpu].load(Ordering::SeqCst) {
             log.push(alloc::format!("[ ok ] smp: cpu{} (APIC {}) online in long mode, LAPIC timer 100 Hz", cpu, id));
+            // Every CPU must enforce what the bootstrap processor enforces.
+            let (g, boot) = (GUARDS[cpu].load(Ordering::SeqCst), crate::arch::guards_in_force());
+            let missing = boot & !g;
+            log.push(alloc::format!("{} smp: cpu{} SMEP {}, SMAP {}, UMIP {}, write protection {}, NX {}{}", if missing == 0 { "[ ok ]" } else { "[warn]" }, cpu,
+                on(g, 1), on(g, 2), on(g, 4), on(g, 8), on(g, 16), if missing == 0 { ", same as cpu0" } else { ", weaker than cpu0" }));
         } else {
             log.push(alloc::format!("[warn] smp: cpu{} (APIC {}) did not answer INIT-SIPI-SIPI", cpu, id));
         }
@@ -265,6 +320,7 @@ pub fn forget_aps() {
 extern "sysv64" fn ap_entry(cpu: u64) -> ! {
     let cpu = cpu as usize;
     assert!(crate::arch::harden_cpu(true).nx && crate::arch::supervisor_write_protected());
+    GUARDS[cpu].store(crate::arch::guards_in_force(), Ordering::SeqCst);
     crate::arch::gdt::init_cpu(cpu);
     crate::arch::idt::load();
     lapic_enable(true);

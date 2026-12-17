@@ -55,6 +55,9 @@ impl Hw {
         w(base, 0x3808, (N * 16) as u32); w(base, 0x3810, 0); w(base, 0x3818, 0);
         w(base, 0x400, 1 << 1 | 1 << 3 | 0x10 << 4 | 0x40 << 12);
         w(base, 0x410, 0x0060_200A);
+        // Interrupts for received frames (RXT0, RXDMT0, RXO) and link changes (LSC); the kernel turns them into
+        // wake-ups. Reading ICR acknowledges them.
+        w(base, 0xD0, 1 << 7 | 1 << 6 | 1 << 4 | 1 << 2);
         self.rx_i = 0; self.tx_i = 0; self.rx_discard = false;
         true
     }
@@ -111,15 +114,23 @@ fn main() -> i32 {
     wr32(mb + O_ACK as u64, epoch);
     wr32(mb + O_READY as u64, 1);
     let (mut idle, mut loops) = (0u32, 0u32);
+    let mut rest = drv::Rest::new(&dev, 1, 50);
+    let mut news = false;
     let m = |o: usize| mb + o as u64;
+    drv::pm_take();
     loop {
+        // Read-to-clear: acknowledges the interrupt (and lowers a legacy line) before the rings are looked at.
+        let icr = r(base, 0xC0);
+        let pm = drv::pm_check(|| wr32(m(O_READY), 0));
         let e = rd32(m(O_EPOCH));
-        if e != epoch {
+        if e != epoch || pm.is_some() {
             epoch = e;
             wr32(m(O_READY), 0);
             if !hw.init(mac, phys) { return 5; }
+            rest.reset();
             wr32(m(O_ACK), e);
             wr32(m(O_READY), 1);
+            if let Some(s) = pm { drv::pm_answer(s, true); }
         }
         let mut work = false;
         // Frames from the kernel to the wire.
@@ -153,14 +164,18 @@ fn main() -> i32 {
             let _ = d;
             hw.rx_done();
             work = true;
+            news = true;
         }
         loops = loops.wrapping_add(1);
-        if loops % 256 == 0 {
+        if icr & (1 << 2) != 0 { news = true; }
+        if loops % 256 == 0 || icr & (1 << 2) != 0 {
             let st = r(base, 8);
             wr32(m(O_LINK), (st >> 1) & 1);
             wr32(m(O_SPEED), match (st >> 6) & 3 { 0 => 10, 1 => 100, _ => 1000 });
             wr32(m(O_HEARTBEAT), rd32(m(O_HEARTBEAT)).wrapping_add(1));
         }
-        if work { idle = 0; } else if idle < 2000 { idle += 1; yield_now(); } else { sleep(1); }
+        // Busy for a while after work (frames come in bursts), then sleep until a frame, a link change or the
+        // kernel wakes the driver.
+        if work { idle = 0; } else if idle < 500 { idle += 1; yield_now(); } else { rest.pass(core::mem::take(&mut news), false); }
     }
 }

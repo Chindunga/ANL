@@ -1,0 +1,184 @@
+//! Network connections for programs (ABI 1.16, `CALL_NET_*`): a TCP request to the host's web server, a UDP
+//! exchange with its echo server, a refused connection, the owner and argument checks, the per-process
+//! limit, listening sockets (a TCP connection and a UDP datagram from the host, through QEMU's forwarded
+//! ports 8082 and 8083), and the system-call filter's network group. Run by the main QEMU test, which provides the host
+//! servers on 10.0.2.2 (HTTP on 8080, UDP echo on 7777).
+//!
+//! `nettest v6`: IPv6 for programs. Addresses in both forms, the addresses that are refused, and names with only
+//! AAAA records (the test points the resolver at the harness's DNS server first). QEMU's user network takes
+//! the connection to `fec0::2` to the host over IPv6, which the test host may not have: the far end's answer is
+//! reported, not judged.
+#![no_std]
+#![no_main]
+use aurora_userland::sysabi::*;
+use aurora_userland::*;
+entry!(main);
+
+fn ok(what: &str, good: bool) { Line::new().s("nettest: ").s(what).s(if good { " ok" } else { " BAD" }).say(); }
+
+/// Receives until the connection leaves `Opening` or `ms` pass.
+fn wait_open(c: NetConn, ms: u64) -> NetState {
+    let t0 = uptime_ms();
+    let mut b = [0u8; 16];
+    loop {
+        match net_recv(c, &mut b[..0]) {
+            Ok((_, NetState::Opening)) if uptime_ms() - t0 < ms => sleep(20),
+            Ok((_, st)) => return st,
+            Err(_) => return NetState::Closed,
+        }
+    }
+}
+
+fn v6() -> i32 {
+    let t0 = uptime_ms();
+    match net_open("tcp", "fec0::2", 8080) {
+        Ok(c) => {
+            ok("an IPv6 address opens a TCP connection", true);
+            let st = wait_open(c, 15_000);
+            Line::new().s("nettest: the IPv6 connection to [fec0::2]:8080 ended ").s(match st { NetState::Open => "open", NetState::Opening => "still opening", _ => "closed" })
+                .s(" after ").u(uptime_ms() - t0).s(" ms").say();
+            ok("the IPv6 connection does not stay opening", st != NetState::Opening);
+            ok("closing the IPv6 connection works", net_close(c).is_ok());
+        }
+        Err(e) => { Line::new().s("nettest: IPv6 open failed: ").s(e.text()).say(); ok("an IPv6 address opens a TCP connection", false); }
+    }
+    match net_open("udp", "[fec0::2]", 7777) {
+        Ok(c) => { ok("an IPv6 address in brackets opens a UDP connection", true); ok("a datagram goes out over IPv6", net_send(c, b"aurora6") == Ok(7)); let _ = net_close(c); }
+        Err(_) => ok("an IPv6 address in brackets opens a UDP connection", false),
+    }
+    ok("the IPv6 loopback address is refused", net_open("tcp", "::1", 80).err() == Some(Errno::Inval));
+    ok("the unspecified IPv6 address is refused", net_open("tcp", "::", 80).err() == Some(Errno::Inval));
+    ok("an IPv6 multicast address is refused", net_open("udp", "ff02::1", 80).err() == Some(Errno::Inval));
+    ok("a name with only AAAA records opens over IPv6", net_open("tcp", "v6only.aurora.invalid", 8080).map(net_close).is_ok());
+    ok("a name with both records opens over IPv4", net_open("udp", "both.aurora.invalid", 7777).map(net_close).is_ok());
+    ok("a missing name is refused with NoEnt", net_open("tcp", "missing.aurora.invalid", 80).err() == Some(Errno::NoEnt));
+    say("nettest: v6 done\n");
+    0
+}
+
+fn main() -> i32 {
+    let mut ab = [0u8; 256];
+    let block = args_into(&mut ab);
+    if arg_block(block).0.next() == Some("v6") { return v6(); }
+    // TCP: an HTTP request to the host web server, read to the end.
+    match net_open("tcp", "10.0.2.2", 8080) {
+        Err(e) => { Line::new().s("nettest: open tcp failed: ").s(e.text()).say(); ok("a TCP connection opens", false); }
+        Ok(c) => {
+            ok("a TCP connection opens", wait_open(c, 5000) == NetState::Open);
+            let req = b"GET /hello.txt HTTP/1.0\r\nHost: 10.0.2.2\r\n\r\n";
+            let mut sent = 0;
+            let t0 = uptime_ms();
+            while sent < req.len() && uptime_ms() - t0 < 5000 {
+                match net_send(c, &req[sent..]) { Ok(0) => sleep(10), Ok(n) => sent += n, Err(_) => break }
+            }
+            ok("the request is sent", sent == req.len());
+            let mut got = [0u8; 8192];
+            let mut n = 0;
+            let mut last = NetState::Open;
+            let t0 = uptime_ms();
+            while uptime_ms() - t0 < 5000 {
+                match net_recv(c, &mut got[n..]) {
+                    Ok((k, st)) => { n += k; last = st; if st == NetState::Eof || st == NetState::Closed || n == got.len() { break; } if k == 0 { sleep(10); } }
+                    Err(_) => break,
+                }
+            }
+            let text = core::str::from_utf8(&got[..n]).unwrap_or("");
+            ok("the answer is an HTTP 200", text.starts_with("HTTP/1.") && text.contains(" 200"));
+            ok("the body arrives", text.contains("Hello from the host web server"));
+            ok("the end of the answer shows as eof", last == NetState::Eof);
+            ok("closing works", net_close(c).is_ok());
+            ok("a closed connection is gone", net_recv(c, &mut got).err() == Some(Errno::BadF));
+        }
+    }
+    // UDP: one datagram to the echo server, its answer back.
+    match net_open("udp", "10.0.2.2", 7777) {
+        Err(e) => { Line::new().s("nettest: open udp failed: ").s(e.text()).say(); ok("a UDP exchange works", false); }
+        Ok(c) => {
+            ok("a datagram is sent", net_send(c, b"aurora") == Ok(6));
+            let mut b = [0u8; 256];
+            let t0 = uptime_ms();
+            let mut answer = 0;
+            while uptime_ms() - t0 < 3000 {
+                match net_recv(c, &mut b) { Ok((0, _)) => sleep(20), Ok((k, _)) => { answer = k; break; } Err(_) => break }
+            }
+            ok("the echo comes back", core::str::from_utf8(&b[..answer]).unwrap_or("").contains("aurora"));
+            let _ = net_close(c);
+        }
+    }
+    // A port nobody listens on: the connection is refused.
+    match net_open("tcp", "10.0.2.2", 1) {
+        Ok(c) => { ok("a refused connection reports closed", wait_open(c, 5000) == NetState::Closed); let _ = net_close(c); }
+        Err(_) => ok("a refused connection reports closed", false),
+    }
+    // Arguments and owners.
+    ok("an unknown protocol is refused", net_open("sctp", "10.0.2.2", 80).err() == Some(Errno::Inval));
+    ok("port 0 is refused", net_open("tcp", "10.0.2.2", 0).err() == Some(Errno::Inval));
+    ok("a bad host name is refused", net_open("tcp", "no spaces allowed", 80).err() == Some(Errno::Inval));
+    let mut b = [0u8; 16];
+    ok("another connection id is not ours", net_recv(NetConn(424242), &mut b).err() == Some(Errno::BadF) && net_close(NetConn(424242)).err() == Some(Errno::BadF));
+    // Listening sockets (ABI 1.17): the test connects from the host through QEMU's forwarded ports.
+    ok("a port below 1024 is the admin's", net_listen("tcp", 80).err() == Some(Errno::Acces));
+    match (net_listen("tcp", 8090), net_listen("udp", 8091)) {
+        (Ok(l), Ok(u)) => {
+            ok("a second listener on the port is refused", net_listen("tcp", 8090).err() == Some(Errno::Exist));
+            ok("a listener sends nothing", net_send(l, b"x").is_err());
+            ok("nothing waits yet", matches!(net_accept(l), Ok(None)));
+            ok("a UDP listener has no sender to answer yet", net_send(u, b"x").is_err());
+            say("nettest: listening on tcp 8090 and udp 8091\n");
+            let t0 = uptime_ms();
+            let mut got = None;
+            while got.is_none() && uptime_ms() - t0 < 30_000 {
+                match net_accept(l) { Ok(Some(x)) => got = Some(x), Ok(None) => sleep(20), Err(_) => break }
+            }
+            match got {
+                None => ok("a connection from the host is accepted", false),
+                Some((c, peer)) => {
+                    ok("a connection from the host is accepted", peer.addr == [10, 0, 2, 2] && peer.port != 0);
+                    let mut line = [0u8; 64];
+                    let mut n = 0;
+                    let t0 = uptime_ms();
+                    while !line[..n].contains(&b'\n') && n < line.len() && uptime_ms() - t0 < 5000 {
+                        match net_recv(c, &mut line[n..]) { Ok((0, NetState::Open)) => sleep(10), Ok((k, NetState::Open)) => n += k, _ => break }
+                    }
+                    let word = line[..n].split(|&b| b == b'\n').next().unwrap_or(&[]);
+                    ok("the host's line arrives", word == b"aurora");
+                    let mut answer = [0u8; 80];
+                    answer[..6].copy_from_slice(b"hello ");
+                    answer[6..6 + word.len()].copy_from_slice(word);
+                    let len = 6 + word.len();
+                    answer[len] = b'\n';
+                    ok("the answer is sent", net_send(c, &answer[..len + 1]) == Ok(len + 1));
+                    let _ = net_close(c);
+                }
+            }
+            let t0 = uptime_ms();
+            let mut d = [0u8; 64];
+            let mut from = None;
+            let mut k = 0;
+            while from.is_none() && uptime_ms() - t0 < 20_000 {
+                match net_recv_from(u, &mut d) { Ok((n, _, Some(p))) if n > 0 => { from = Some(p); k = n; } Ok(_) => sleep(20), Err(_) => break }
+            }
+            ok("a datagram from anyone arrives with its sender", from.is_some_and(|p| p.addr == [10, 0, 2, 2]) && &d[..k] == b"ping");
+            ok("the answer goes to the sender", net_send(u, b"pong") == Ok(4));
+            let _ = net_close(l);
+            let _ = net_close(u);
+            ok("closing a listener frees the port", net_listen("tcp", 8090).map(net_close).is_ok());
+        }
+        _ => ok("listening sockets open", false),
+    }
+    // At most NET_OPEN_MAX connections per process.
+    let mut open = [NetConn(0); NET_OPEN_MAX];
+    let mut k = 0;
+    while k < NET_OPEN_MAX { match net_open("udp", "10.0.2.2", 7777) { Ok(c) => { open[k] = c; k += 1; } Err(_) => break } }
+    ok("a process may hold the most connections", k == NET_OPEN_MAX);
+    ok("one more is refused with Again", net_open("udp", "10.0.2.2", 7777).err() == Some(Errno::Again));
+    for c in &open[..k] { let _ = net_close(*c); }
+    ok("closing makes room again", net_open("udp", "10.0.2.2", 7777).map(|c| net_close(c)).is_ok());
+    // Leave one open: the kernel closes it when this process ends.
+    let _ = net_open("udp", "10.0.2.2", 7777);
+    // Without the network group in its filter, a program cannot open connections.
+    let _ = restrict(ALLOW_ALL & !ALLOW_NET, false);
+    ok("the filter's network group is required", net_open("tcp", "10.0.2.2", 8080).err() == Some(Errno::Perm));
+    say("nettest: done\n");
+    0
+}

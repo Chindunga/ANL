@@ -23,8 +23,10 @@ physical machine's firmware keys or enroll public test keys. For local QA,
 The signature authenticates the EFI executable, not the disk image as a whole.
 In particular, the enrollment verifier is separate and the SHA-256 media
 manifest is not authenticated. The installer does not require Secure Boot to
-be enabled; it reports the mode returned by firmware. Measured boot and
-TPM-backed key protection remain separate work.
+be enabled; it reports the mode returned by firmware. The kernel measures
+what it loads into the TPM and can attest to it (see
+[Measured boot and attestation](SECURITY-BASELINE.md#measured-boot-and-attestation));
+TPM-backed key protection remains separate work.
 
 ## Sign and verify an EFI update manifest offline
 

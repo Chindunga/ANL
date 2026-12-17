@@ -1,0 +1,7 @@
+  code  16 distinct of 16, spread 22.8 bits of pages
+  data  16 distinct of 16, spread 22.8 bits of pages
+  stack 16 distinct of 16, spread 23.9 bits of pages
+  heap  16 distinct of 16, spread 21.9 bits of pages
+  mmap  16 distinct of 16, spread 20.6 bits of pages
+  clock 16 distinct of 16, spread 23.9 bits of pages
+HARDENING SMOKE PASSED

@@ -14,6 +14,8 @@ native-gpu-probe = []
 performance-live = []
 test-serial = []
 test-accounts = ["aush/test-accounts"]
+# Leave the kernel where the firmware loaded it (no KASLR move).
+no-kaslr = []
 
 [dependencies]
 uefi = { version = "0.35", default-features = false }
@@ -21,15 +23,17 @@ x86_64 = { version = "0.15", default-features = false, features = ["instructions
 pic8259 = "0.11"
 spin = "0.9"
 linked_list_allocator = "0.10"
-smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "proto-dns", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4", "socket-dns"] }
 aurora-gfx = { path = "../gfx" }
 udsp = { path = "../udsp" }
 aurafs = { path = "../aurafs" }
 aurora-vfs = { path = "../vfs" }
 aurora-media = { path = "../media" }
 libm = "0.2"
-aush = { path = "../aush" }
+aush = { path = "../aush", default-features = false }
 aurora-crypto = { path = "../crypto" }
+aurora-tpm2 = { path = "../tpm2" }
 apppkg = { path = "../apppkg" }
+netproto = { path = "../netproto" }
 aurora-drvpack = { path = "../drvpack" }
+coredump = { path = "../coredump" }
 lz4_flex = { version = "0.11.6", default-features = false, features = ["safe-encode", "safe-decode", "checked-decode"] }

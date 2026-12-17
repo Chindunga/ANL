@@ -4,6 +4,7 @@
 //! inserted when no DHT segment is present.
 use crate::{Error, Image, Result};
 use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
@@ -50,8 +51,31 @@ fn has_dht(b: &[u8]) -> bool {
     false
 }
 
+/// Whether every frame header uses a sampling layout the decoder handles: one component, or three with
+/// the chroma at 1x1 and the luma at 1 or 2 each way (4:4:4, 4:2:2, 4:4:0, 4:2:0). zune-jpeg 0.4 asserts
+/// (stops the kernel) on some others, such as chroma sampled more finely than luma.
+fn sampling_supported(b: &[u8]) -> bool {
+    // Every frame-header marker anywhere in the file, since the decoder resynchronises on markers after
+    // stray bytes. Entropy-coded data cannot hold one (0xFF there is followed by 0x00 or a restart marker).
+    for o in 0..b.len().saturating_sub(1) {
+        let m = b[o + 1];
+        if b[o] != 0xFF || !matches!(m, 0xC0..=0xCF) || matches!(m, 0xC4 | 0xC8 | 0xCC) { continue; }
+        let Some(seg) = b.get(o + 4..) else { return false };
+        let Some(&n) = seg.get(5) else { return false };
+        let f = |i: usize| seg.get(6 + 3 * i + 1).map(|&x| (x >> 4, x & 15));
+        let ok = match n {
+            1 => f(0).is_some(),
+            3 => matches!(f(0), Some((1..=2, 1..=2))) && f(1) == Some((1, 1)) && f(2) == Some((1, 1)),
+            _ => false,
+        };
+        if !ok { return false; }
+    }
+    true
+}
+
 pub fn decode(b: &[u8]) -> Result<Image> {
     if b.len() < 4 || b[0] != 0xFF || b[1] != 0xD8 { return Err(Error::Format("not a JPEG")); }
+    if !sampling_supported(b) { return Err(Error::Unsupported(String::from("JPEG: this colour sampling layout is not supported"))); }
     let fixed: Vec<u8>;
     let data = if has_dht(b) { b } else {
         let mut v = Vec::with_capacity(b.len() + DHT.len());

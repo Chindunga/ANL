@@ -16,10 +16,19 @@ work=$(mktemp -d target/release-gate.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 
 cargo test --locked --offline
+# The desktop's damage, presented as the kernel presents it, must reproduce its picture exactly.
+cargo run --quiet --release --locked --offline -p aurora-preview -- damage
+# Fuzz-crate regression tests: the kernel's ACPI table parser on a seed image and on corrupt tables.
+cargo test --quiet --locked --offline --manifest-path fuzz/Cargo.toml --lib
 rustc --edition=2024 --test kernel/src/arch/pe.rs -o "$work/pe-tests"
 "$work/pe-tests"
 rustc --edition=2024 --test abi/console.rs -o "$work/console-abi-tests"
 "$work/console-abi-tests"
+rustc --edition=2024 --test kernel/src/drivers/pci_caps.rs -o "$work/pci-caps-tests"
+"$work/pci-caps-tests"
+printf 'extern crate alloc;\n#[path = "%s/userland/src/uvc.rs"]\nmod uvc;\nfn main() {}\n' "$PWD" > "$work/uvc-host.rs"
+rustc --edition=2024 --test "$work/uvc-host.rs" -o "$work/uvc-tests"
+"$work/uvc-tests"
 
 tool() { cargo run --quiet --locked --offline -p aurafs-tool --bin aurafs -- "$@"; }
 tool mkfs "$work/original.img" 8

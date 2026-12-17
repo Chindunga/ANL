@@ -24,6 +24,20 @@ fn session(user: &str) -> Session<RamDisk, MockHost> {
 
 fn text(r: &Run) -> String { r.lines.join("\n") }
 
+/// What the Aura Shell program prints for a line: `look`, `info`, `tree` and `syscalls` are laid out in ring 3
+/// from `CALL_LIST` and `CALL_STAT` answers, the rest comes from the system service.
+fn sh<H: Host>(s: &mut Session<RamDisk, H>, line: &str) -> String {
+    let w: Vec<&str> = line.split_whitespace().collect();
+    let arg = w.get(1).copied().unwrap_or(".");
+    let fail = |e: String| e.split_once(' ').map(|x| String::from(x.1)).unwrap_or(e);
+    match calls::resolve(w[0]).unwrap_or(0xFF) {
+        calls::LOOK => match s.file_list(arg) { Ok((_, b)) => view::look(&view::decode_entries(&b)).join("\n"), Err(e) => fail(e) },
+        calls::INFO => match s.file_stat(arg) { Ok((_, b)) => { let p = s.abs(arg); view::info(&p, &view::decode_facts(&b)).join("\n") } Err(e) => fail(e) },
+        calls::SYSCALLS => view::syscalls(w.get(1).copied()).map(|l| l.join("\n")).unwrap_or_else(|| String::from("classes: process, time, memory, ipc, console, service, driver")),
+        _ => text(&s.exec(line)),
+    }
+}
+
 #[test]
 fn first_boot_authenticates_once_and_persists_only_the_admin() {
     use sha2::{Digest, Sha256};
@@ -68,6 +82,17 @@ fn first_boot_authenticates_once_and_persists_only_the_admin() {
     assert!(text(&s.exec("read /root/audit report.txt")).contains("denied"));
     assert_eq!(private_command("0x34 old new"), Some("repin"));
     assert_eq!(private_command("  \"useradd\" carol secret"), Some("enrol"));
+    assert_eq!(private_command("backup to usb1 correct horse"), Some("backup"));
+    assert_eq!(private_command("backup list"), None);
+    assert_eq!(private_command("volumes unlock usb1 pass"), Some("volumes"));
+    assert_eq!(private_command("volumes keys data add pass"), Some("volumes"));
+    assert_eq!(private_command("volumes keys data"), None);
+    assert_eq!(trace_line("become admin 0000"), "become [arguments hidden]");
+    assert_eq!(trace_line("su admin 0000"), "su [arguments hidden]");
+    assert_eq!(trace_line("ls /home"), "ls /home");
+    assert_eq!(trace_line("add /Library/VPN/wg0.conf PrivateKey = ESESESES="), "add [arguments hidden]");
+    assert_eq!(trace_line("add /Library/VPN/wg0.conf PresharedKey = d3d3="), "add [arguments hidden]");
+    assert_eq!(trace_line("add /Library/VPN/wg0.conf PublicKey = d3d3="), "add /Library/VPN/wg0.conf PublicKey = d3d3=");
 }
 
 #[test]
@@ -143,10 +168,10 @@ fn existing_and_unusable_databases_never_open_enrollment() {
 #[test]
 fn look_shows_only_permitted() {
     let mut s = session("bob");
-    let t = text(&s.exec("look /home"));
+    let t = sh(&mut s, "look /home");
     assert!(t.contains("bob/") && !t.contains("alice"), "{}", t);
     assert!(text(&s.exec("read /home/alice/notes.md")).contains("access denied"));
-    assert!(text(&s.exec("ls ~")).contains("diary.txt"));
+    assert!(sh(&mut s, "ls ~").contains("diary.txt"));
 }
 
 #[test]
@@ -210,8 +235,8 @@ fn enrol_is_admin_only_and_persists() {
     let mut s2 = Session::new(AuraFs::mount(s.fs.into_device(), 3).unwrap(), MockHost, "carol");
     assert_eq!(s2.me.uid, 1002);
     assert_eq!(text(&s2.exec("here")), "/home/carol");
-    assert!(text(&s2.exec("look /home")).contains("carol/"));
-    assert!(!text(&s2.exec("look /home")).contains("alice"));
+    assert!(sh(&mut s2, "look /home").contains("carol/"));
+    assert!(!sh(&mut s2, "look /home").contains("alice"));
 }
 
 #[test]
@@ -318,6 +343,9 @@ fn away_and_theme_emit_effects() {
     assert!(s.exec("xlock").effects.contains(&Effect::Lock));
     assert!(s.exec("theme dark").effects.contains(&Effect::Theme(true)));
     assert!(s.exec("appearance light").effects.contains(&Effect::Theme(false)));
+    assert!(s.exec("theme effects shadows off").effects.contains(&Effect::Visual("shadows".into(), false)));
+    assert!(s.exec("theme effects all on").effects.contains(&Effect::Visual("all".into(), true)));
+    assert!(s.exec("theme effects wobble off").effects.is_empty());
     assert!(text(&s.exec("theme blue")).contains("light or dark"));
 }
 
@@ -352,7 +380,7 @@ fn foreign_disks_are_isolated_until_granted() {
     let mut a = Session::new(AuraFs::mount(dev, 9).unwrap(), MockHost, "alice");
     let travel = s_stick_again();
     a.fs.mount(std::boxed::Box::new(travel), "usb0", false, Access::Admin);
-    assert!(text(&a.exec("look /media")).trim().is_empty() || !text(&a.exec("look /media")).contains("travel"));
+    assert!(sh(&mut a, "look /media").trim().is_empty() || !sh(&mut a, "look /media").contains("travel"));
     { let t = text(&a.exec("read \"/media/travel/Harare trip plan.txt\"")); assert!(t.contains("read:") && !t.contains("day one"), "{}", t); }
     assert!(!text(&a.exec("seek harare")).contains("/media/travel"));
     assert!(text(&a.exec("grant travel everyone")).contains("only the admin"));
@@ -375,10 +403,10 @@ fn granted_disk_is_shared_and_searchable() {
     let mut b = Session::new(AuraFs::mount(dev, 9).unwrap(), MockHost, "bob");
     // The rule was saved under the disk's serial, so it applies on the next mount.
     b.fs.mount(std::boxed::Box::new(s_stick_again()), "usb0", false, Access::Admin);
-    assert!(text(&b.exec("look /media/travel")).contains("Harare trip plan.txt"));
+    assert!(sh(&mut b, "look /media/travel").contains("Harare trip plan.txt"));
     assert!(text(&b.exec("seek harare")).contains("/media/travel/Harare trip plan.txt"));
     b.exec("move \"/media/travel/Harare trip plan.txt\" \"/media/travel/Plan.txt\"");
-    assert!(text(&b.exec("look /media/travel")).contains("Plan.txt"));
+    assert!(sh(&mut b, "look /media/travel").contains("Plan.txt"));
     assert!(text(&b.exec("check")).contains("FAT12 check"));
     let _ = Fat::mount(MemDisk(std::vec![0u8; 512]), true).is_err();
 }
@@ -451,6 +479,12 @@ fn bundles_scopes_and_upgrade_rules() {
     s.exec("revoke demo network");
     assert_eq!(s.app_grants(1000, "demo"), apppkg::Perms::FILES_READ);
     assert!(text(&s.exec("services")).contains("shell      running"));
+    // Controlling initd needs the admin and a known verb; this host has no service manager.
+    assert!(text(&s.exec("services stop echod")).contains("only the admin"));
+    assert!(text(&s.exec("services halt echod")).contains("use: services"));
+    s.exec("become admin 0000");
+    assert!(text(&s.exec("services reload")).contains("no service manager"));
+    s.exec("become alice 1111");
     // Upgrades: older refused; a narrower manifest drops stale grants; new permissions start denied.
     s.exec("become admin 0000");
     put(&mut s, "/tmp/old.aap", &package("0.9.0", "files.read"));
@@ -478,7 +512,60 @@ fn system_folder_is_sealed_even_for_the_admin() {
     }
     assert!(s.fs.stat(&Cred::KERNEL, "/System/Applications/Files.app/Contents/manifest").is_ok());
     // Reading is fine.
-    assert!(!text(&s.exec("look /System/Applications")).contains("System Integrity"));
+    assert!(!sh(&mut s, "look /System/Applications").contains("System Integrity"));
+}
+
+fn package_body(name: &str, version: &str, body: &[u8]) -> Vec<u8> {
+    let m = std::format!("name={name}\nversion={version}\nabi=1\npermissions=files.read\n");
+    aurora_crypto::sign::sign_program(&SEED, name, &apppkg::build(&m, body).unwrap())
+}
+
+#[test]
+fn package_updates_use_deltas_and_roll_back() {
+    let mut s = fresh();
+    let body1: Vec<u8> = (0..60_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let mut body2 = body1.clone();
+    body2[30_000..30_016].copy_from_slice(b"version 1.1 code");
+    let v1 = package_body("viewer", "1.0.0", &body1);
+    let v2 = package_body("viewer", "1.1.0", &body2);
+    put(&mut s, "/System/Library/Packages/viewer.aap", &v1);
+    s.exec("become admin 0000");
+    assert!(text(&s.exec("pkg install viewer --system")).contains("installed viewer 1.0.0"));
+    assert!(text(&s.exec("pkg update")).contains("everything is up to date"));
+    assert!(text(&s.exec("pkg rollback viewer")).contains("no earlier version of viewer is kept"));
+    // Only a delta to 1.1.0 is published: a few hundred bytes instead of the whole package.
+    let d = apppkg::delta::make("viewer", (1, 0, 0), (1, 1, 0), &v1, &v2).unwrap();
+    assert!(d.len() < v2.len() / 20, "delta of {} bytes", d.len());
+    put(&mut s, "/Library/Packages/viewer-1.0.0-1.1.0.aad", &d);
+    s.exec("become alice 1111");
+    assert!(text(&s.exec("pkg update")).contains("viewer 1.0.0 can be updated to 1.1.0 by the admin"));
+    s.exec("become admin 0000");
+    let t = text(&s.exec("pkg update"));
+    assert!(t.contains("updated viewer 1.0.0 -> 1.1.0 from a delta"), "{t}");
+    assert_eq!(s.app_manifest("viewer").unwrap().version, (1, 1, 0));
+    assert_eq!(s.fs.read_file(&Cred::KERNEL, "/Applications/viewer.app/Contents/package").unwrap(), v2);
+    assert!(text(&s.exec("pkg update viewer")).contains("up to date"));
+    // Rollback returns to 1.0.0, and again to 1.1.0.
+    let t = text(&s.exec("pkg rollback viewer"));
+    assert!(t.contains("viewer rolled back from 1.1.0 to 1.0.0"), "{t}");
+    assert_eq!(s.app_manifest("viewer").unwrap().version, (1, 0, 0));
+    assert!(text(&s.exec("pkg rollback viewer")).contains("from 1.0.0 to 1.1.0"));
+    // A delta that makes an unsigned package is refused and the full package is used instead.
+    let mut forged = apppkg::build("name=viewer\nversion=1.2.0\nabi=1\npermissions=files.read,network\n", &body2).unwrap();
+    forged.extend_from_slice(b"unsigned");
+    let bad = apppkg::delta::make("viewer", (1, 1, 0), (1, 2, 0), &v2, &forged).unwrap();
+    put(&mut s, "/Library/Packages/viewer-1.1.0-1.2.0.aad", &bad);
+    let v3 = package_body("viewer", "1.2.0", &body2);
+    put(&mut s, "/Library/Packages/viewer.aap", &v3);
+    let t = text(&s.exec("pkg update"));
+    assert!(t.contains("delta refused (package is not signed by the AuroraOS build key or a certified developer); from the full package"), "{t}");
+    assert_eq!(s.app_manifest("viewer").unwrap().version, (1, 2, 0));
+    // A delta made from bytes other than the installed package is refused too (and nothing newer is left).
+    let other = apppkg::delta::make("viewer", (1, 2, 0), (1, 3, 0), &v1, &package_body("viewer", "1.3.0", &body1)).unwrap();
+    put(&mut s, "/Library/Packages/viewer-1.2.0-1.3.0.aad", &other);
+    let t = text(&s.exec("pkg update"));
+    assert!(t.contains("viewer not updated: delta refused (the delta is for another version of this package); no full package of 1.3.0"), "{t}");
+    assert_eq!(s.app_manifest("viewer").unwrap().version, (1, 2, 0));
 }
 
 #[test]
@@ -528,7 +615,7 @@ fn terminal_is_text_only_and_the_desktop_owns_graphical_calls() {
     assert!(text(&s.exec("open terminal")).contains("shelf, Find or Files"));
     assert!(text(&s.exec("theme dark")).contains("Settings"));
     // Text commands, including the window listing, keep working.
-    assert!(!text(&s.exec("look")).contains("desktop action"));
+    assert!(!sh(&mut s, "look").contains("desktop action"));
     assert!(!text(&s.exec("wins")).contains("desktop action"));
     s.strict_surface = false;
     assert!(s.exec("theme dark").effects.contains(&Effect::Theme(true)));
@@ -537,9 +624,427 @@ fn terminal_is_text_only_and_the_desktop_owns_graphical_calls() {
 #[test]
 fn syscalls_lists_the_kernel_table() {
     let mut s = session("alice");
-    let t = text(&s.exec("syscalls"));
+    let t = sh(&mut s, "syscalls");
     assert!(t.contains("0x72  mem_grow") && t.contains("0x74  msg_send") && t.contains("0x80  dev"), "{}", t);
-    let m = text(&s.exec("syscalls memory"));
+    let m = sh(&mut s, "syscalls memory");
     assert!(m.contains("mem_info") && !m.contains("msg_send"));
-    assert!(text(&s.exec("syscalls bogus")).contains("classes"));
+    assert!(sh(&mut s, "syscalls bogus").contains("classes"));
+}
+
+#[test]
+fn allow_tag_and_quota_through_the_shell() {
+    let mut s = session("alice");
+    s.exec("unlock 1111");
+    s.exec("nest ~/Shared");
+    s.exec("put ~/Shared/plan.txt the plan");
+    let t = text(&s.exec("allow ~/Shared bob write"));
+    assert!(t.contains("bob may now read and change"), "{}", t);
+    assert!(text(&s.exec("allow ~/Shared/plan.txt bob")).contains("bob may now read"));
+    assert!(text(&s.exec("allow ~/Shared nobody")).contains("no account named nobody"));
+    let t = sh(&mut s, "info ~/Shared");
+    assert!(t.contains("allowed   bob (read and change)"), "{}", t);
+    assert!(text(&s.exec("tag ~/Shared/plan.txt user.status draft two")).contains("user.status set"));
+    assert_eq!(text(&s.exec("xattr ~/Shared/plan.txt user.status")), "draft two");
+    assert!(text(&s.exec("tag ~/Shared/plan.txt")).contains("user.status"));
+    assert!(text(&s.exec("tag ~/Shared/plan.txt system.x 1")).contains("set by the admin"));
+    assert!(text(&s.exec("quota alice 10")).contains("only the admin"));
+    let me = text(&s.exec("quota"));
+    assert!(me.contains("no limit"), "{}", me);
+    // Bob walks into the folder, reads the shared file and adds his own.
+    let uid = s.accounts.iter().find(|a| a.name == "bob").unwrap().uid;
+    let bob = Cred::user(uid);
+    assert_eq!(s.fs.read_file(&bob, "/home/alice/Shared/plan.txt").unwrap(), b"the plan\n");
+    assert!(s.fs.write_file(&bob, "/home/alice/Shared/plan.txt", b"x", false).is_err(), "read only on the file");
+    // Bob's own new file is sealed with his key; stand one in for his session.
+    assert_eq!(s.fs.write_file(&bob, "/home/alice/Shared/from-bob.txt", b"hello", false), Err(FsError::Locked));
+    s.fs.unlock(uid, [9u8; 32]);
+    s.fs.write_file(&bob, "/home/alice/Shared/from-bob.txt", b"hello", false).unwrap();
+    assert!(s.fs.read_file(&bob, "/home/alice/notes.md").is_err(), "the rest of the home stays private");
+    // An encrypted file needs its owner's key: shared reads stop while it is locked.
+    s.fs.lock(s.me.uid);
+    assert_eq!(s.fs.read_file(&bob, "/home/alice/Shared/plan.txt"), Err(FsError::Locked));
+    assert!(text(&s.exec("unlock 1111")).contains("unlocked"));
+    assert!(text(&s.exec("allow ~/Shared bob none")).contains("no longer has extra access"));
+    assert!(s.fs.list(&bob, "/home/alice/Shared").is_err(), "the folder is closed again");
+    assert!(s.fs.read_file(&bob, "/home/alice/Shared/plan.txt").is_ok(), "the file keeps its own grant");
+    assert_eq!(s.fs.read_file(&bob, "/home/alice/Shared/nothing-here"), Err(FsError::Denied), "no name probing");
+    s.exec("allow ~/Shared/plan.txt bob none");
+    assert_eq!(s.fs.read_file(&bob, "/home/alice/Shared/plan.txt"), Err(FsError::Denied));
+    // The admin limits bob; the limit holds and shows in the list.
+    s.exec("become admin 0000");
+    let t = text(&s.exec("quota bob 2"));
+    assert!(t.contains("of 8.0 KiB used") || t.contains("of 2 blocks"), "{}", t);
+    assert!(s.fs.write_file(&bob, "/home/bob/big.bin", &[0u8; 3 * 4096], false).is_err());
+    assert!(text(&s.exec("quota")).contains("bob"));
+    assert!(text(&s.exec("edquota bob off")).contains("no limit"));
+    assert!(text(&s.exec("quota")).contains("no quotas set"));
+}
+
+#[test]
+fn vault_rotate_shred_and_scrub() {
+    let mut s = session("alice");
+    assert!(text(&s.exec("unlock 1111")).contains("unlocked"));
+    s.exec("put ~/diary.txt dear diary");
+    let old = s.fs.key_of(s.me.uid).unwrap();
+    assert!(text(&s.exec("vault rotate 9999")).contains("wrong PIN"));
+    let t = text(&s.exec("vault rotate 1111"));
+    assert!(t.contains("re-encrypted") && t.contains("escrow to the admin renewed"), "{}", t);
+    let new = s.fs.key_of(s.me.uid).unwrap();
+    assert_ne!(old, new);
+    assert_eq!(text(&s.exec("read ~/diary.txt")), "dear diary");
+    // The saved vault opens with the PIN and gives the new key, after a fresh mount.
+    let mut s = Session::new(AuraFs::mount(s.fs.root.into_device(), 2).unwrap(), MockHost, "alice");
+    assert!(text(&s.exec("unlock 1111")).contains("unlocked"));
+    assert_eq!(s.fs.key_of(s.me.uid), Some(new));
+    assert_eq!(text(&s.exec("read ~/diary.txt")), "dear diary");
+    // The admin reads it through the renewed escrow.
+    assert!(text(&s.exec("become admin 0000")).contains("signed in as admin"));
+    assert_eq!(text(&s.exec("read /home/alice/diary.txt")), "dear diary");
+    s.exec("put /public/old.txt AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    let t = text(&s.exec("shred /public/old.txt"));
+    assert!(t.contains("1 block(s) overwritten"), "{}", t);
+    assert!(text(&s.exec("read /public/old.txt")).contains("no such"));
+    assert!(text(&s.exec("disk scrub")).contains("free block(s) and the journal overwritten"));
+    assert!(!s.fs.root.device().data.windows(40).any(|w| w == [b'A'; 40]));
+    assert!(text(&s.exec("become alice 1111")).contains("signed in as alice"));
+    assert!(text(&s.exec("disk scrub")).contains("only the admin"));
+}
+
+pub struct ClockHost(pub std::cell::Cell<u64>);
+impl Host for ClockHost {
+    fn uptime_ms(&self) -> u64 { 61_000 }
+    fn epoch(&self) -> u64 { self.0.get() }
+    fn clock_text(&self) -> String { "Monday 14 December 2026, 10:00".into() }
+    fn mem(&self) -> MemInfo { MemInfo { heap_used: 1 << 20, heap_total: 64 << 20, phys: 900 << 20 } }
+    fn sys(&self) -> Vec<(String, String)> { std::vec![("kernel".into(), "test".into())] }
+    fn boot_log(&self) -> Vec<String> { std::vec!["[ ok ] boot".into()] }
+}
+
+#[test]
+fn backups_run_list_restore_and_verify_from_the_shell() {
+    use vfs::{fat::Fat, Access, MemDisk};
+    users::set_cost(aurora_crypto::kdf::Cost { m_kib: 64, t: 1, p: 1 });
+    let mut fs = AuraFs::format(RamDisk::new(4096), "Aurora Disk", 1, 1).unwrap();
+    seed::populate_fixture(&mut fs).unwrap();
+    let mut s = Session::new(fs, ClockHost(std::cell::Cell::new(1_800_000_000)), "admin");
+    s.strict_surface = false;
+    let stick = Fat::mount(MemDisk(vfs::fat::floppy_image("VAULT", 0xBACC_0001)), false).unwrap();
+    let name = s.fs.mount(std::boxed::Box::new(stick), "usb0", false, Access::Admin);
+    s.mounts_changed();
+    assert!(text(&s.exec("backup")).contains("backups are off"));
+    s.exec("put /public/notes.txt first draft");
+    assert!(text(&s.exec(&std::format!("backup to {} short", name))).contains("at least 8"));
+    let t = text(&s.exec(&std::format!("backup to {} correct-horse-battery", name)));
+    assert!(t.contains("new backups") && t.contains("files ("), "{}", t);
+    assert!(s.fs.root.stat(&Cred::KERNEL, backup::CONFIG).is_ok());
+    // Nothing is due yet; an hour later the tick runs one on its own.
+    assert!(s.backup_tick().is_none());
+    s.exec("put /public/notes.txt second draft");
+    s.host.0.set(1_800_000_000 + 3601);
+    let l = s.backup_tick().expect("an hourly backup is due");
+    assert!(l.contains("1 new") || l.contains("new,"), "{}", l);
+    let t = text(&s.exec("backup list"));
+    assert!(t.contains("   1 ") && t.contains("   2 "), "{}", t);
+    { let t = text(&s.exec("backup show 1 /public")); assert!(t.contains("notes.txt"), "{}", t); }
+    let t = text(&s.exec("backup restore /public/notes.txt 1 to /public/old.txt"));
+    assert!(t.contains("1 file(s) from snapshot 1"), "{}", t);
+    assert_eq!(text(&s.exec("read /public/old.txt")), "first draft");
+    assert!(text(&s.exec("backup restore /public/notes.txt 1 to /public/old.txt")).contains("already exists"));
+    assert!(text(&s.exec("backup verify")).contains("every snapshot and object opens"));
+    let st = text(&s.exec("backup"));
+    assert!(st.contains("every     60 minutes") && st.contains("key       open"), "{}", st);
+    // The config survives a restart, with the key closed until the admin signs in.
+    let r = Session::new_locked(AuraFs::mount(s.fs.into_device(), 9).unwrap(), MockHost);
+    assert!(r.backup.configured() && !r.backup.unlocked() && r.backup.every == 60);
+    let mut a = Session::new(AuraFs::mount(r.fs.into_device(), 9).unwrap(), MockHost, "admin");
+    a.strict_surface = false;
+    assert!(text(&a.exec("backup off")).contains("backups off"));
+    assert!(a.fs.root.stat(&Cred::KERNEL, backup::CONFIG).is_err());
+}
+
+#[test]
+fn labels_keep_files_from_accounts_without_clearance() {
+    let mut s = session("admin");
+    s.exec("nest /public/vault");
+    s.exec("put /public/vault/x.txt launch codes");
+    s.exec("put /public/plans.txt plans");
+    assert!(text(&s.exec("label /public/vault confidential")).contains("labelled confidential"));
+    assert!(text(&s.exec("label /public/vault/x.txt")).contains("confidential (from a folder above)"));
+    assert!(text(&s.exec("label /public/vault loud")).contains("a level is"));
+    // The kernel's HTTP server reads labels straight from the volume.
+    assert_eq!(mac::label_on(&mut s.fs.root, "/public/vault/x.txt"), 2);
+    assert_eq!(mac::label_on(&mut s.fs.root, "/public/plans.txt"), 0);
+    assert!(text(&s.exec("become alice 1111")).contains("alice"));
+    let t = text(&s.exec("read /public/vault/x.txt"));
+    assert!(t.contains("is confidential; your clearance is public") && !t.contains("launch"), "{}", t);
+    assert!(sh(&mut s, "look /public/vault").contains("your clearance is public"));
+    assert!(!text(&s.exec("seek x.txt")).contains("/public/vault"));
+    assert!(text(&s.exec("put /public/vault/new.txt x")).contains("your clearance"));
+    assert!(text(&s.exec("label /public/vault public")).contains("only the admin"));
+    assert!(text(&s.exec("clearance alice secret")).contains("only the admin"));
+    assert!(text(&s.exec("tag /public/vault system.label -")).contains("your clearance"));
+    s.exec("put /public/note.txt x");
+    s.fs.xattr_set(&Cred::KERNEL, "/public/note.txt", mac::LABEL, Some(b"public")).unwrap();
+    assert!(text(&s.exec("tag /public/note.txt system.label -")).contains("system. tags are set by the admin"));
+    s.exec("become admin 0000");
+    assert!(text(&s.exec("clearance alice confidential")).contains("alice cleared for confidential"));
+    s.exec("become alice 1111");
+    assert_eq!(text(&s.exec("read /public/vault/x.txt")), "launch codes");
+    let t = text(&s.exec("dup /public/vault/x.txt /public/copy.txt"));
+    assert!(t.contains("may not be copied or moved to") && s.fs.stat(&Cred::KERNEL, "/public/copy.txt").is_err(), "{}", t);
+    assert!(text(&s.exec("move /public/vault/x.txt /public/x.txt")).contains("may not be copied or moved"));
+    s.exec("dup /public/vault/x.txt /public/vault/y.txt");
+    assert!(s.fs.stat(&Cred::KERNEL, "/public/vault/y.txt").is_ok(), "a copy at the same level is fine");
+    s.exec("put /public/mine.txt alice's plans");
+    let t = text(&s.exec("move /public/mine.txt /public/vault/plans.txt"));
+    assert!(s.fs.stat(&Cred::KERNEL, "/public/vault/plans.txt").is_ok(), "raising a file's level is fine: {}", t);
+    assert!(text(&s.exec("clearance")).contains("confidential"));
+    // Bob still sees nothing of it.
+    s.exec("become bob 2222");
+    assert!(text(&s.exec("read /public/vault/plans.txt")).contains("your clearance is public"));
+    // Clearances survive a restart.
+    let dev = s.fs.into_device();
+    let r = Session::new(AuraFs::mount(dev, 9).unwrap(), MockHost, "alice");
+    assert_eq!(r.clearances.get(&1000), Some(&2));
+}
+
+#[test]
+fn audit_log_is_chained_and_tampering_shows() {
+    let mut s = session("admin");
+    s.exec("put /public/a.txt x");
+    s.exec("label /public/a.txt secret");
+    s.exec("become alice 1111");
+    s.exec("read /public/a.txt");
+    s.exec("become admin 0000");
+    s.exec("clearance alice internal");
+    let t = text(&s.exec("audit"));
+    for e in ["audit log started", "/public/a.txt labelled secret", "signed in", "read refused: /public/a.txt is secret", "alice cleared for internal"] {
+        assert!(t.contains(e), "{} missing from\n{}", e, t);
+    }
+    assert!(text(&s.exec("audit verify")).contains("intact and in order"));
+    s.exec("become alice 1111");
+    assert!(text(&s.exec("audit")).contains("only the admin"));
+    s.exec("become admin 0000");
+    let log = String::from_utf8(s.fs.root.read_file(&Cred::KERNEL, audit::LOG).unwrap()).unwrap();
+    let put = |s: &mut Session<RamDisk, MockHost>, t: &str| s.fs.root.write_file(&Cred::KERNEL, audit::LOG, t.as_bytes(), false).unwrap();
+    // A changed record.
+    put(&mut s, &log.replacen("alice cleared for internal", "alice cleared for public", 1));
+    assert!(text(&s.exec("audit verify")).contains("was changed"));
+    // A removed record in the middle.
+    let lines: Vec<&str> = log.lines().collect();
+    let mut cut = lines.clone(); cut.remove(2);
+    put(&mut s, &(cut.join("\n") + "\n"));
+    assert!(text(&s.exec("audit verify")).contains("removed or added"));
+    // The newest records removed.
+    put(&mut s, &(lines[..lines.len() - 2].join("\n") + "\n"));
+    assert!(text(&s.exec("audit verify")).contains("the newest were removed"));
+    put(&mut s, &log);
+    // Whoever steals the current key cannot rewrite an older record: its key is gone.
+    let keyfile = String::from_utf8(s.fs.root.read_file(&Cred::KERNEL, audit::KEY).unwrap()).unwrap();
+    let stolen: [u8; 32] = aurora_crypto::unhex(keyfile.lines().nth(1).unwrap()).unwrap().try_into().unwrap();
+    let r0 = audit::parse(lines[0]).unwrap();
+    let forged = audit::hmac(&stolen, &[&[0u8; 32], std::format!("0\t{}\t{}\tnothing happened", r0.time, r0.user).as_bytes()]);
+    let mut f = lines.clone();
+    let fake = std::format!("0\t{}\t{}\tnothing happened\t{}", r0.time, r0.user, aurora_crypto::hex(&forged));
+    f[0] = &fake;
+    put(&mut s, &(f.join("\n") + "\n"));
+    assert!(text(&s.exec("audit verify")).contains("record 0 was changed"));
+    put(&mut s, &log);
+    // After a restart the writer goes on from where it was, and the chain still checks out.
+    let dev = s.fs.into_device();
+    let mut r = Session::new(AuraFs::mount(dev, 9).unwrap(), MockHost, "admin");
+    r.strict_surface = false;
+    r.exec("become admin 0000");
+    let t = text(&r.exec("audit verify"));
+    assert!(t.contains("intact and in order"), "{}", t);
+}
+
+#[test]
+fn elevation_checks_the_admin_pin_without_signing_in() {
+    let mut s = session("alice");
+    s.exec("become alice 1111");
+    assert_eq!(s.confirm_admin("0000").map(|(u, n)| (u, n)), Ok((0, String::from("admin"))));
+    assert_eq!(s.me.name, "alice", "the session stays alice's");
+    assert!(s.confirm_admin("1111").unwrap_err().contains("wrong PIN"), "alice's own PIN is not the admin's");
+    for _ in 0..4 { let _ = s.confirm_admin("9999"); }
+    let e = s.confirm_admin("0000").unwrap_err();
+    assert!(e.contains("try again"), "{}", e);
+}
+
+#[test]
+fn certified_developer_packages_install_and_stay_with_their_signer() {
+    use apppkg::developer::{certify, sign_package, Cert};
+    let dev: [u8; 32] = [42; 32];
+    let cert = certify(&SEED, &Cert { id: "acme".into(), name: "Acme Software".into(), key: aurora_crypto::sign::public_of(&dev), perms: apppkg::Perms::parse_list("files.read").unwrap() });
+    let dev_pkg = |v: &str| {
+        let m = std::format!("name=acme-notes\nversion={v}\nabi=1\npermissions=files.read\nsandbox=app\n");
+        sign_package(&dev, &cert, "acme-notes", &apppkg::build(&m, b"\x7fELFbody").unwrap())
+    };
+    let mut s = fresh();
+    put(&mut s, "/System/Library/Packages/acme-notes.aap", &dev_pkg("1.0.0"));
+    s.exec("become alice 1111");
+    assert!(text(&s.exec("pkg info acme-notes")).contains("signed by:  Acme Software (developer acme"));
+    let t = text(&s.exec("pkg install acme-notes"));
+    assert!(t.contains("installed acme-notes 1.0.0"), "{t}");
+    // A build-key package of the same name is another signer, and does not replace it.
+    let m = "name=acme-notes\nversion=2.0.0\nabi=1\npermissions=files.read\nsandbox=app\n";
+    let ours = aurora_crypto::sign::sign_program(&SEED, "acme-notes", &apppkg::build(m, b"\x7fELFbody").unwrap());
+    put(&mut s, "/tmp/other.aap", &ours);
+    let t = text(&s.exec("install /tmp/other.aap"));
+    assert!(t.contains("installed from developer acme; this package is signed by AuroraOS"), "{t}");
+    put(&mut s, "/tmp/next.aap", &dev_pkg("1.1.0"));
+    assert!(text(&s.exec("install /tmp/next.aap")).contains("acme-notes 1.1.0"));
+    // A revoked developer can no longer install.
+    s.exec("become admin 0000");
+    let list = aurora_crypto::sign::sign_program(&SEED, apppkg::REVOCATION_NAME, b"aurora-revocation 1\ngeneration 1\ndeveloper acme\n");
+    put(&mut s, "/tmp/revocation", &list);
+    assert!(text(&s.exec("trust revoke /tmp/revocation")).contains("1 developer(s)"));
+    assert!(text(&s.exec("trust revocations")).contains("developer acme"));
+    put(&mut s, "/tmp/again.aap", &dev_pkg("1.2.0"));
+    assert!(text(&s.exec("install /tmp/again.aap")).contains("developer acme is revoked"));
+}
+
+#[test]
+fn background_sessions_keep_their_file_keys() {
+    let mut s = fresh();
+    s.exec("become alice 1111");
+    assert!(s.fs.is_unlocked(1000));
+    // The host keeps alice's session running in the background: bob's sign-in leaves her key in memory.
+    s.keep_keys = std::vec![1000];
+    s.exec("become bob 2222");
+    assert!(s.fs.is_unlocked(1000) && s.fs.is_unlocked(1001));
+    assert!(text(&s.exec("sessions")).contains("1 session(s) signed in"));
+    assert!(text(&s.exec("sessions end alice")).contains("only the admin"));
+    assert!(text(&s.exec("sessions end bob")).contains("your own session"));
+    // `lock` erases the caller's key, not those of the sessions in the background.
+    s.exec("lock");
+    assert!(s.fs.is_unlocked(1000) && !s.fs.is_unlocked(1001));
+    // Without a background session, a sign-in erases the previous person's key as before.
+    s.keep_keys.clear();
+    s.exec("become alice 1111");
+    assert!(!s.fs.is_unlocked(1001));
+    s.exec("become admin 0000");
+    assert!(text(&s.exec("sessions end alice")).contains("no session runs in the background"));
+}
+
+#[test]
+fn byte_stream_files_snapshot_reads_store_writes_on_close_and_keep_labels() {
+    let mut s = session("admin");
+    let mut f = files::Files::default();
+    s.exec("nest /public/vault");
+    s.fs.write_file(&Cred::KERNEL, "/public/bin.dat", &[0u8, 1, 2, 255, 0, 7], false).ok();
+    s.exec("put /public/vault/x.txt launch codes");
+    s.exec("label /public/vault confidential");
+    s.exec("become admin 0000");
+    s.exec("clearance alice confidential");
+    s.exec("become alice 1111");
+    // A binary file round-trips, in chunks, with its zero bytes.
+    let w = s.file_open(&mut f, 7, "/public/out.bin", "w").unwrap();
+    let id = w.split(' ').nth(1).unwrap().to_string();
+    assert!(s.fs.stat(&Cred::KERNEL, "/public/out.bin").is_err(), "nothing is stored before close");
+    assert_eq!(s.file_write(&mut f, 7, &id, &[0, 1, 2]).unwrap(), "ok 3");
+    assert_eq!(s.file_write(&mut f, 7, &id, &[0xFF, 0]).unwrap(), "ok 5");
+    assert!(s.file_write(&mut f, 8, &id, &[1]).is_err(), "another process cannot use the file");
+    assert_eq!(s.file_close(&mut f, 7, &id, false).unwrap(), "ok");
+    let d = s.file_open(&mut f, 7, "/public/dropped.bin", "w").unwrap();
+    let did = d.split(' ').nth(1).unwrap().to_string();
+    s.file_write(&mut f, 7, &did, b"half").unwrap();
+    s.file_close(&mut f, 7, &did, true).unwrap();
+    assert!(s.fs.stat(&Cred::KERNEL, "/public/dropped.bin").is_err(), "a discarded write stores nothing");
+    assert_eq!(s.fs.read_file(&Cred::KERNEL, "/public/out.bin").unwrap(), [0, 1, 2, 0xFF, 0]);
+    let r = s.file_open(&mut f, 7, "/public/out.bin", "r").unwrap();
+    let mut it = r.split(' ').skip(1);
+    let (id, size) = (it.next().unwrap().to_string(), it.next().unwrap());
+    assert_eq!(size, "5");
+    assert_eq!(s.file_read(&mut f, 7, &id, "3", "100").unwrap(), (String::from("ok 2"), std::vec![0xFF, 0]));
+    assert_eq!(s.file_read(&mut f, 7, &id, "9", "100").unwrap().1.len(), 0);
+    assert!(s.file_write(&mut f, 7, &id, b"x").is_err(), "opened for reading");
+    s.file_close(&mut f, 7, &id, false).unwrap();
+    // Reading confidential data raises the process's level: it may not store into a public file afterwards.
+    let r = s.file_open(&mut f, 9, "/public/vault/x.txt", "r").unwrap();
+    let id = r.split(' ').nth(1).unwrap().to_string();
+    assert_eq!(s.file_read(&mut f, 9, &id, "0", "6").unwrap().1, b"launch");
+    let e = s.file_open(&mut f, 9, "/public/leak.txt", "w").unwrap_err();
+    assert!(e.contains("13 ") && e.contains("confidential"), "{}", e);
+    assert!(s.file_open(&mut f, 9, "/public/vault/copy.txt", "w").is_ok(), "same level is fine");
+    // A process that opens first and reads later is checked again at close.
+    let w = s.file_open(&mut f, 10, "/public/late.txt", "w").unwrap();
+    let wid = w.split(' ').nth(1).unwrap().to_string();
+    s.file_open(&mut f, 10, "/public/vault/x.txt", "r").unwrap();
+    s.file_write(&mut f, 10, &wid, b"launch").unwrap();
+    assert!(s.file_close(&mut f, 10, &wid, false).is_err() && s.fs.stat(&Cred::KERNEL, "/public/late.txt").is_err());
+    // Bob cannot open it at all; folders and System are refused; ended processes are forgotten.
+    s.exec("become bob 2222");
+    assert!(s.file_open(&mut f, 11, "/public/vault/x.txt", "r").unwrap_err().contains("clearance"));
+    assert!(s.file_open(&mut f, 11, "/public", "r").is_err());
+    assert!(s.file_open(&mut f, 11, "/System/Applications/x", "w").is_err());
+    assert!(s.file_open(&mut f, 11, "/public/bin.dat", "x").unwrap_err().starts_with(&format!("{}22 ", style::ERR)));
+    for _ in 0..sysabi::FILE_OPEN_MAX { s.file_open(&mut f, 11, "/public/bin.dat", "r").unwrap(); }
+    assert!(s.file_open(&mut f, 11, "/public/bin.dat", "r").unwrap_err().contains("too many"));
+    f.reap(|p| p != 11 && p != 9);
+    assert!(f.open.iter().all(|o| o.pid != 11) && !f.level.contains_key(&9));
+}
+
+#[test]
+fn display_mode_setting_parses_only_sane_sizes() {
+    use crate::parse_display_mode as p;
+    assert_eq!(p("# comment\nmode 1920x1080\n"), Some((1920, 1080)));
+    assert_eq!(p("mode  1024 x 768"), Some((1024, 768)));
+    assert_eq!(p("mode auto"), None);
+    assert_eq!(p("mode 99999x1080"), None);
+    assert_eq!(p("mode 100x100"), None);
+    assert_eq!(p("size 800x600"), None);
+}
+
+fn mk_staged(s: &mut Session<RamDisk, KeyHost>, c: &Cred, dir: &str) {
+    for p in [std::format!("{dir}/.demo.app.staged"), std::format!("{dir}/.demo.app.staged/Contents")] {
+        s.fs.make_dir(c, &p).unwrap();
+    }
+}
+
+/// An install cut off at each point of the swap (power loss) leaves the old version or the new one, never
+/// neither; the next listing finishes or undoes it.
+#[test]
+fn interrupted_installs_are_finished_or_undone() {
+    let alice = Cred { uid: 1000, admin: false };
+    let dir = "/home/alice/Applications";
+    let version = |s: &mut Session<RamDisk, KeyHost>| s.app_manifest("demo").map(|m| m.version_text());
+    let setup = || {
+        let mut s = fresh();
+        put(&mut s, "/tmp/v1.aap", &package("1.0.0", "files.read"));
+        put(&mut s, "/tmp/v2.aap", &package("1.1.0", "files.read"));
+        s.exec("become alice 1111");
+        assert!(text(&s.exec("install /tmp/v1.aap")).contains("installed demo 1.0.0"));
+        s
+    };
+    // Cut while writing the staged copy (no receipt yet): the old version stays, the copy is dropped.
+    let mut s = setup();
+    mk_staged(&mut s, &alice, dir);
+    s.fs.write_file(&alice, &std::format!("{dir}/.demo.app.staged/Contents/manifest"), b"half", false).unwrap();
+    assert_eq!(version(&mut s).as_deref(), Some("1.0.0"));
+    // Leftovers go at the next listing (or install).
+    let _ = s.installed_bundles();
+    assert!(s.fs.stat(&alice, &std::format!("{dir}/.demo.app.staged")).is_err());
+    // Cut after the old bundle was moved aside, before the complete staged one took its place: the new one wins.
+    let mut s = setup();
+    let v2 = package("1.1.0", "files.read");
+    mk_staged(&mut s, &alice, dir);
+    let n = u16::from_le_bytes([v2[4], v2[5]]) as usize;
+    s.fs.write_file(&alice, &std::format!("{dir}/.demo.app.staged/Contents/manifest"), &v2[6..6 + n], false).unwrap();
+    s.fs.write_file(&alice, &std::format!("{dir}/.demo.app.staged/Contents/package"), &v2, false).unwrap();
+    s.fs.write_file(&alice, &std::format!("{dir}/.demo.app.staged/Contents/receipt"), b"name=demo\n", false).unwrap();
+    s.fs.rename(&alice, &std::format!("{dir}/demo.app"), &std::format!("{dir}/.demo.app.old")).unwrap();
+    assert_eq!(version(&mut s).as_deref(), Some("1.1.0"));
+    assert!(s.fs.stat(&alice, &std::format!("{dir}/.demo.app.old")).is_err(), "the kept old copy is dropped once the new one is in place");
+    // Cut with only the old copy aside (no staged bundle): the old version comes back.
+    let mut s = setup();
+    s.fs.rename(&alice, &std::format!("{dir}/demo.app"), &std::format!("{dir}/.demo.app.old")).unwrap();
+    assert_eq!(version(&mut s).as_deref(), Some("1.0.0"));
+    // A normal update leaves no side copies behind and keeps the old version for rollback.
+    let mut s = setup();
+    assert!(text(&s.exec("install /tmp/v2.aap")).contains("installed demo 1.1.0"));
+    let names: Vec<String> = s.fs.list(&alice, dir).unwrap().into_iter().map(|l| l.name).collect();
+    assert_eq!(names, std::vec![String::from("demo.app")], "{names:?}");
+    assert!(text(&s.exec("pkg rollback demo")).contains("1.0.0"));
+    assert_eq!(version(&mut s).as_deref(), Some("1.0.0"));
 }

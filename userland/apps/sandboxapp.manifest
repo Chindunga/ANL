@@ -1,0 +1,8 @@
+name=sandboxapp
+version=1.0.0
+abi=1
+kind=tool
+title=Sandbox Demo
+summary=Sample tool that runs in the app sandbox, to show its limits
+permissions=files.read
+sandbox=app

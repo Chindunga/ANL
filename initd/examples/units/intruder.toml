@@ -1,0 +1,4 @@
+[service]
+name = "intruder"
+exec = "/bin/sleep"
+args = ["3600"]

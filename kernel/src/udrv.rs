@@ -20,6 +20,7 @@ use crate::drivers::pci;
 use crate::paging;
 use crate::proc::{self, DEV_BASE, DMA_BASE, SCREEN_BASE};
 use crate::video::SCREEN;
+use aurora_gfx::damage::Region;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -28,6 +29,8 @@ use x86_64::instructions::interrupts::without_interrupts;
 /// Folder on the installation media and on the installed system.
 pub const MEDIA_DIR: &str = "/aurora/drivers";
 pub const SYSTEM_DIR: &str = "/system/drivers/store";
+/// The admin's DMA policy: a line `iommu=required` keeps driver packages off when no IOMMU confines devices.
+pub const DMA_POLICY_FILE: &str = "/system/drivers/dma-policy";
 const DMA_LIMIT: usize = 16 << 20;
 const MAX_RESTARTS: u32 = 3;
 const NATIVE_PROBE_NAME: &str = "intel-hsw-probe";
@@ -38,6 +41,8 @@ pub const DRIVER_UID: u32 = 900;
 pub struct Entry {
     pub name: String, pub file: String, pub id: aurora_drvpack::Id,
     pub version: u32, pub probe: bool, pub desc: String,
+    /// Signed copy built into the kernel image (storage drivers: the store is on the disk they serve).
+    pub builtin: bool,
 }
 
 /// What a running driver may touch.
@@ -46,13 +51,71 @@ pub struct Grant {
     pub bars: [(u64, u64, bool); 6], pub display: bool,
     /// A network driver: its DMA mailbox (physical = kernel address) once registered.
     pub nic: bool, mailbox: Option<u64>,
+    /// A storage driver (its mailbox, once registered, is the `sysabi::blk` one).
+    pub blk: bool,
+    /// A sound driver (its mailbox is the `sysabi::snd` one).
+    pub snd: bool,
+    /// A USB host driver: `mailbox` is its `blk` one (sticks), `usb_box` the `sysabi::usb` one (input, devices).
+    pub usb: bool, usb_box: Option<u64>,
+    /// The PS/2 driver: no PCI function behind it (bdf `PS2_BDF`), ports 0x60 and 0x64 only, and its
+    /// `usb_box` carries raw controller bytes.
+    pub ps2: bool,
+    /// A legacy character device (printer port or second serial port): no PCI function, eight I/O ports, and
+    /// `usb_box` is its `sysabi::chr` mailbox.
+    pub chr: bool,
+    /// The device interrupt the kernel set up for the driver (see `uirq`).
+    pub irqs: crate::uirq::Armed,
     probe_base: Option<u64>,
 }
-static GRANTS: spin::Mutex<Vec<Grant>> = spin::Mutex::new(Vec::new());
-static VCS: spin::Mutex<crate::intel_media::Broker> = spin::Mutex::new(crate::intel_media::Broker::new());
+/// The made-up address of the i8042 (no PCI function has device 0xFF or function 0xFF).
+pub const PS2_BDF: (u8, u8, u8) = (0xFF, 0xFF, 0xFF);
+/// Made-up addresses of the legacy character devices, and their I/O ports.
+pub const LPT_BDF: (u8, u8, u8) = (0xFF, 0xFE, 0);
+pub const COM2_BDF: (u8, u8, u8) = (0xFF, 0xFD, 0);
+pub const LPT_PORT: u64 = 0x378;
+pub const COM2_PORT: u64 = 0x2F8;
+/// The PS/2 driver's pid, for the IRQ1/IRQ12 handlers (0: none).
+static PS2_PID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// IRQ1 or IRQ12: the controller has a byte. The handler leaves it there and wakes the driver, which
+/// reads it (the edge-triggered line stays quiet until then).
+pub fn ps2_irq() {
+    let pid = PS2_PID.load(core::sync::atomic::Ordering::Relaxed);
+    if pid != 0 { proc::nudge(pid); }
+}
+static GRANTS: crate::klock::Mutex<Vec<Grant>> = crate::klock::Mutex::new(Vec::new());
+static VCS: crate::klock::Mutex<crate::intel_media::Broker> = crate::klock::Mutex::new(crate::intel_media::Broker::new());
 
 /// Called from the syscall gate (scheduler lock held, interrupts off).
 pub fn granted(pid: u32) -> bool { GRANTS.lock().iter().any(|g| g.pid == pid) }
+
+/// A one-line description of what driver `pid` was granted: its device, the BARs it may map or reach by port,
+/// whether its DMA is confined by the IOMMU, and the mailboxes it registered. `None` if it is not a driver.
+pub fn grant_of(pid: u32) -> Option<String> {
+    let line = without_interrupts(|| {
+        let g = GRANTS.lock();
+        let g = g.iter().find(|g| g.pid == pid)?;
+        let dev = if g.ps2 { String::from("i8042") } else if g.chr { format!("io {:#x}", g.bars[0].0) }
+            else { format!("{:02x}:{:02x}.{} {:04x}:{:04x}", g.bus, g.dev, g.func, g.vendor, g.device) };
+        let bars: Vec<String> = g.bars.iter().filter(|b| b.1 > 0).map(|&(base, len, mem)| format!("{}{:#x}+{:#x}", if mem { "mem " } else { "io " }, base, len)).collect();
+        let mut boxes = Vec::new();
+        if g.mailbox.is_some() { boxes.push(if g.nic { "net" } else { "blk" }); }
+        if g.usb_box.is_some() { boxes.push(if g.ps2 { "ps2" } else if g.chr { "chr" } else { "usb" }); }
+        if g.display { boxes.push("screen"); }
+        if g.snd { boxes.push("snd"); }
+        Some((dev, bars, boxes, (g.bus, g.dev, g.func), g.probe_base.is_some(), g.ps2 || g.chr))
+    })?;
+    let (dev, bars, boxes, bdf, probe, legacy) = line;
+    let dma = if probe { "probe, no DMA" } else if legacy { "no DMA" } else if crate::iommu::confines(bdf) { "DMA confined" } else { "DMA not confined" };
+    Some(format!("{} [{}] {}{}", dev, bars.join(" "), dma, if boxes.is_empty() { String::new() } else { format!(", mailbox {}", boxes.join("+")) }))
+}
+
+/// Whether driver `pid` has finished setting up: it registered its mailbox, shows the screen, or is a probe.
+fn serving(pid: u32) -> bool {
+    let owner = without_interrupts(|| SCREEN.lock().owner);
+    without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid
+        && (g.mailbox.is_some() || g.usb_box.is_some() || g.probe_base.is_some() || (g.display && owner == pid))))
+}
 
 pub fn dma_granted(pid: u32) -> bool { GRANTS.lock().iter().any(|g| g.pid == pid && g.probe_base.is_none()) }
 
@@ -60,13 +123,41 @@ pub fn dma_granted(pid: u32) -> bool { GRANTS.lock().iter().any(|g| g.pid == pid
 pub fn cfg(pid: u32, off: u64, val: u64) -> u64 {
     let g = GRANTS.lock();
     let Some(g) = g.iter().find(|g| g.pid == pid) else { return u64::MAX };
-    if g.probe_base.is_some() { return u64::MAX; }
+    if g.probe_base.is_some() || g.ps2 { return u64::MAX; }
     if off >= 256 || off % 4 != 0 { return u64::MAX; }
     if val == u64::MAX { return pci::read32(g.bus, g.dev, g.func, off as u8) as u64; }
+    // The kernel owns the interrupt: a driver could otherwise aim its device's messages anywhere.
+    if g.irqs.protected(off) { return u64::MAX; }
     // Moving a BAR or the expansion ROM could point the device at RAM.
     if (0x10..0x28).contains(&off) || off == 0x30 { return u64::MAX; }
     pci::write32(g.bus, g.dev, g.func, off as u8, val as u32);
     0
+}
+
+/// `pio`: one access to an I/O port inside an I/O BAR of the caller's own device (called from the syscall
+/// gate, scheduler lock held). Anything else, the PCI configuration ports included, is refused.
+pub fn pio(pid: u32, port: u64, op: u64, val: u64) -> u64 {
+    use proc::sysabi::PIO_WRITE;
+    let width = op & !PIO_WRITE;
+    if !matches!(width, 1 | 2 | 4) || op & !(PIO_WRITE | 7) != 0 || port > 0xFFFF || port % width != 0 { return u64::MAX; }
+    let g = GRANTS.lock();
+    let Some(g) = g.iter().find(|g| g.pid == pid && g.probe_base.is_none()) else { return u64::MAX };
+    let inside = g.bars.iter().any(|&(base, len, mem)| !mem && len > 0 && len <= 0x100 && port >= base && port + width <= base + len);
+    if !inside { return u64::MAX; }
+    let p = port as u16;
+    unsafe {
+        use x86_64::instructions::port::Port;
+        if op & PIO_WRITE != 0 {
+            match width { 1 => Port::<u8>::new(p).write(val as u8), 2 => Port::<u16>::new(p).write(val as u16), _ => Port::<u32>::new(p).write(val as u32) }
+            0
+        } else {
+            match width { 1 => Port::<u8>::new(p).read() as u64, 2 => Port::<u16>::new(p).read() as u64, _ => Port::<u32>::new(p).read() as u64 }
+        }
+    }
+}
+
+fn to_device(x0: u32, y0: u32, x1: u32, y1: u32) {
+    crate::video::stats::add(&crate::video::stats::DEVICE, x1.saturating_sub(x0) as u64 * y1.saturating_sub(y0) as u64 * 4);
 }
 
 /// `screen` ops 1 and 2 (op 0 is served by the kernel task).
@@ -76,17 +167,35 @@ pub fn screen(pid: u32, op: u64) -> u64 {
     match op {
         1 => {
             if s.reset { s.reset = false; return 1 << 63; }
+            s.regions.clear();
             match s.damage.take() {
-                Some((x0, y0, x1, y1)) => { s.flushes += 1; (x0 as u64) | (y0 as u64) << 16 | (x1 as u64) << 32 | (y1 as u64) << 48 }
+                Some((x0, y0, x1, y1)) => { s.flushes += 1; to_device(x0, y0, x1, y1); (x0 as u64) | (y0 as u64) << 16 | (x1 as u64) << 32 | (y1 as u64) << 48 }
                 None => 0,
             }
+        }
+        // One damaged rectangle at a time (0: none left). The rectangles together cover what op 1 would report.
+        3 => {
+            if s.reset { s.reset = false; s.regions.clear(); return 1 << 63; }
+            let next = if s.regions.is_full() { Some(Region::new(0, 0, s.w, s.h)) } else { s.regions.rects().first().copied() };
+            let Some(r) = next else {
+                // Damage recorded only as the rectangle (after a wake from sleep).
+                return match s.damage.take() {
+                    Some((x0, y0, x1, y1)) => { s.flushes += 1; to_device(x0, y0, x1, y1); (x0 as u64) | (y0 as u64) << 16 | (x1 as u64) << 32 | (y1 as u64) << 48 }
+                    None => 0,
+                };
+            };
+            if s.regions.is_full() { s.regions.clear(); } else { s.regions.remove_first(); }
+            if s.regions.is_empty() { s.damage = None; }
+            s.flushes += 1;
+            to_device(r.x0, r.y0, r.x1, r.y1);
+            (r.x0 as u64) | (r.y0 as u64) << 16 | (r.x1 as u64) << 32 | (r.y1 as u64) << 48
         }
         2 => { s.owner = pid; 0 }
         _ => u64::MAX,
     }
 }
 
-static NIC_MAC: spin::Mutex<Option<[u8; 6]>> = spin::Mutex::new(None);
+static NIC_MAC: crate::klock::Mutex<Option<[u8; 6]>> = crate::klock::Mutex::new(None);
 static NIC_EPOCH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
 
 /// Runs `f` with the kernel address of the network driver's mailbox, holding the
@@ -94,12 +203,26 @@ static NIC_EPOCH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32:
 pub fn nic_with<R>(f: impl FnOnce(u64) -> R) -> Option<R> {
     without_interrupts(|| {
         let g = GRANTS.lock();
-        let base = g.iter().find_map(|g| g.mailbox)?;
+        let base = g.iter().filter(|g| g.nic).find_map(|g| g.mailbox)?;
         Some(f(base))
     })
 }
 
 /// The boot-scoped MAC address and whether a registered driver reports ready.
+/// The network driver's pid, to wake it when the kernel queues a frame.
+pub fn nic_pid() -> Option<u32> {
+    without_interrupts(|| GRANTS.lock().iter().find(|g| g.nic && g.mailbox.is_some()).map(|g| g.pid))
+}
+
+/// The network driver's package name (`e1000`, `rtl8139`, ...), and how the adapter is called in reports.
+pub fn nic_name() -> (String, &'static str) {
+    let name = without_interrupts(|| LIST.lock().iter().find(|r| r.dev.class == 2).map(|r| r.entry.name.clone())).unwrap_or_else(|| String::from("nic"));
+    let label = match name.split('-').next().unwrap_or("") {
+        "e1000" => "Intel e1000", "rtl8139" => "Realtek RTL8139", "virtio" => "virtio-net", _ => "Ethernet",
+    };
+    (name, label)
+}
+
 pub fn nic_ready() -> Option<[u8; 6]> {
     use proc::sysabi::nic::*;
     let mac = (*NIC_MAC.lock())?;
@@ -155,24 +278,261 @@ fn nic_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
     else { log(format!("[deny] drivers: pid {} sent an invalid network mailbox request", pid)); }
 }
 
+/// Runs `f(mailbox, pid)` for the storage driver of the controller at `bdf`, holding the grant lock with
+/// interrupts off so the memory cannot be freed underneath it. None when no driver has registered one.
+pub fn blk_with<R>(bdf: (u8, u8, u8), f: impl FnOnce(u64, u32) -> R) -> Option<R> {
+    without_interrupts(|| {
+        let g = GRANTS.lock();
+        let g = g.iter().find(|g| g.blk && (g.bus, g.dev, g.func) == bdf)?;
+        Some(f(g.mailbox?, g.pid))
+    })
+}
+
+fn blk_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
+    use proc::sysabi::blk::*;
+    let is_blk = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.blk && g.probe_base.is_none() && g.mailbox.is_none()));
+    let ok = core::cell::Cell::new(false);
+    proc::answer(pid, |sp| {
+        if !is_blk || op != 0 || va % 4096 != 0 || va < DMA_BASE || va + BYTES as u64 > DMA_BASE + sp.dma_bytes as u64 { return (u64::MAX, None); }
+        let Some(base) = sp.translate(va) else { return (u64::MAX, None) };
+        for i in 1..PAGES as u64 {
+            if sp.translate(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
+        }
+        unsafe {
+            core::ptr::write_bytes(base as *mut u8, 0, HEADER_BYTES);
+            core::ptr::write_volatile((base + O_MAGIC as u64) as *mut u32, MAGIC);
+            core::ptr::write_volatile((base + O_EPOCH as u64) as *mut u32, 1);
+        }
+        without_interrupts(|| { if let Some(g) = GRANTS.lock().iter_mut().find(|g| g.pid == pid) { g.mailbox = Some(base); } });
+        ok.set(true);
+        (0, None)
+    });
+    if ok.get() { log(format!("[ ok ] drivers: pid {} registered its storage mailbox ({} KiB DMA)", pid, BYTES / 1024)); }
+    else { log(format!("[deny] drivers: pid {} sent an invalid storage mailbox request", pid)); }
+}
+
+/// Runs `f(mailbox, pid)` for the sound driver, under the grant lock with interrupts off (as `blk_with`).
+pub fn snd_with<R>(f: impl FnOnce(u64, u32) -> R) -> Option<R> {
+    without_interrupts(|| {
+        let g = GRANTS.lock();
+        let g = g.iter().find(|g| g.snd && g.mailbox.is_some())?;
+        Some(f(g.mailbox?, g.pid))
+    })
+}
+
+/// The controller the sound driver serves, if one runs.
+pub fn snd_device() -> Option<(u8, u8, u8)> {
+    without_interrupts(|| GRANTS.lock().iter().find(|g| g.snd).map(|g| (g.bus, g.dev, g.func)))
+}
+
+fn snd_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
+    use proc::sysabi::snd::*;
+    let is_snd = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.snd && g.probe_base.is_none() && g.mailbox.is_none()));
+    let ok = core::cell::Cell::new(false);
+    proc::answer(pid, |sp| {
+        if !is_snd || op != 0 || va % 4096 != 0 || va < DMA_BASE || va + BYTES as u64 > DMA_BASE + sp.dma_bytes as u64 { return (u64::MAX, None); }
+        let Some(base) = sp.translate(va) else { return (u64::MAX, None) };
+        for i in 1..PAGES as u64 {
+            if sp.translate(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
+        }
+        unsafe {
+            core::ptr::write_bytes(base as *mut u8, 0, HEADER_BYTES);
+            core::ptr::write_volatile((base + O_MAGIC as u64) as *mut u32, MAGIC);
+            core::ptr::write_volatile((base + O_EPOCH as u64) as *mut u32, 1);
+        }
+        without_interrupts(|| { if let Some(g) = GRANTS.lock().iter_mut().find(|g| g.pid == pid) { g.mailbox = Some(base); } });
+        ok.set(true);
+        (0, None)
+    });
+    if ok.get() { log(format!("[ ok ] drivers: pid {} registered its sound mailbox ({} KiB DMA)", pid, BYTES / 1024)); }
+    else { log(format!("[deny] drivers: pid {} sent an invalid sound mailbox request", pid)); }
+}
+
+/// Runs `f(usb mailbox, blk mailbox, pid)` for the USB host driver of `bdf`, under the grant lock with interrupts
+/// off (as `blk_with`). None until it has registered both.
+pub fn usb_with<R>(bdf: (u8, u8, u8), f: impl FnOnce(u64, u64, u32) -> R) -> Option<R> {
+    without_interrupts(|| {
+        let g = GRANTS.lock();
+        let g = g.iter().find(|g| g.usb && (g.bus, g.dev, g.func) == bdf)?;
+        Some(f(g.usb_box?, g.mailbox?, g.pid))
+    })
+}
+
+/// After wake from sleep: programs every running driver's device interrupt again (configuration space and
+/// the PIC lost it).
+pub fn rearm_irqs() {
+    let list: Vec<(u32, pci::Dev)> = LIST.lock().iter().filter(|d| d.pid != 0).map(|d| (d.pid, d.dev.clone())).collect();
+    for (pid, dev) in list {
+        let g = without_interrupts(|| GRANTS.lock().iter().find(|g| g.pid == pid && !g.ps2 && !g.chr).map(|g| (g.bars, g.irqs)));
+        if let Some((bars, a)) = g { crate::uirq::rearm(pid, &dev, &bars, &a); }
+    }
+}
+
+/// Runs `f` on the PS/2 driver's input mailbox and its pid.
+pub fn ps2_with<R>(f: impl FnOnce(u64, u32) -> R) -> Option<R> {
+    without_interrupts(|| {
+        let g = GRANTS.lock();
+        let g = g.iter().find(|g| g.ps2)?;
+        Some(f(g.usb_box?, g.pid))
+    })
+}
+
+/// Runs `f` on the mailbox of the character device at `bdf` (`LPT_BDF` or `COM2_BDF`) and its driver's pid.
+pub fn chr_with<R>(bdf: (u8, u8, u8), f: impl FnOnce(u64, u32) -> R) -> Option<R> {
+    without_interrupts(|| {
+        let g = GRANTS.lock();
+        let g = g.iter().find(|g| g.chr && (g.bus, g.dev, g.func) == bdf)?;
+        Some(f(g.usb_box?, g.pid))
+    })
+}
+
+/// `usb` op 1 from a character-device driver: its `sysabi::chr` mailbox.
+fn chr_register(pid: u32, va: u64, log: &mut dyn FnMut(String)) {
+    use proc::sysabi::chr::*;
+    let is_chr = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.chr && g.usb_box.is_none()));
+    let ok = core::cell::Cell::new(false);
+    proc::answer(pid, |sp| {
+        if !is_chr || va % 4096 != 0 || va < DMA_BASE || va + BYTES as u64 > DMA_BASE + sp.dma_bytes as u64 { return (u64::MAX, None); }
+        let Some(base) = sp.translate(va) else { return (u64::MAX, None) };
+        for i in 1..PAGES as u64 {
+            if sp.translate(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
+        }
+        unsafe {
+            core::ptr::write_bytes(base as *mut u8, 0, BYTES);
+            core::ptr::write_volatile((base + O_MAGIC as u64) as *mut u32, MAGIC);
+            core::ptr::write_volatile((base + O_EPOCH as u64) as *mut u32, 1);
+        }
+        without_interrupts(|| { if let Some(g) = GRANTS.lock().iter_mut().find(|g| g.pid == pid) { g.usb_box = Some(base); } });
+        ok.set(true);
+        (0, None)
+    });
+    if ok.get() { log(format!("[ ok ] drivers: pid {} registered its character-device mailbox ({} KiB rings)", pid, (TX_BYTES + RX_BYTES) / 1024)); }
+    else { log(format!("[deny] drivers: pid {} sent an invalid character-device mailbox request", pid)); }
+}
+
+fn usb_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
+    use proc::sysabi::usb::*;
+    if op == proc::sysabi::chr::REGISTER { return chr_register(pid, va, log); }
+    // The storage mailbox comes first, so `usb_with` never sees half a driver.
+    let is_usb = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.probe_base.is_none() && g.usb_box.is_none() && ((g.usb && g.mailbox.is_some()) || g.ps2)));
+    let ok = core::cell::Cell::new(false);
+    proc::answer(pid, |sp| {
+        if !is_usb || op != 0 || va % 4096 != 0 || va < DMA_BASE || va + BYTES as u64 > DMA_BASE + sp.dma_bytes as u64 { return (u64::MAX, None); }
+        let Some(base) = sp.translate(va) else { return (u64::MAX, None) };
+        for i in 1..PAGES as u64 {
+            if sp.translate(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
+        }
+        unsafe {
+            core::ptr::write_bytes(base as *mut u8, 0, BYTES);
+            core::ptr::write_volatile((base + O_MAGIC as u64) as *mut u32, MAGIC);
+            core::ptr::write_volatile((base + O_EPOCH as u64) as *mut u32, 1);
+        }
+        without_interrupts(|| { if let Some(g) = GRANTS.lock().iter_mut().find(|g| g.pid == pid) { g.usb_box = Some(base); } });
+        ok.set(true);
+        (0, None)
+    });
+    if ok.get() { log(format!("[ ok ] drivers: pid {} registered its USB mailbox ({} KiB: input reports, device list)", pid, BYTES / 1024)); }
+    else { log(format!("[deny] drivers: pid {} sent an invalid USB mailbox request", pid)); }
+}
+
+/// What `ended` could do about the device's DMA, which decides when the task's memory may be reused.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DmaStop {
+    /// Not a DMA driver: free at once.
+    NotDma,
+    /// Bus mastering is off (and the IOMMU blocks the device, if there is one). Writes the device had already
+    /// sent may still land for a short while, so the memory waits briefly before it is reused.
+    Stopped,
+    /// The IOMMU did not confirm the block: keep the memory until a later block of the device succeeds.
+    Unsure,
+}
+
 /// A task ended: stop its device's DMA, then forget the grant.
-pub fn ended(pid: u32) {
+pub fn ended(pid: u32) -> DmaStop {
     let g = without_interrupts(|| {
         let mut v = GRANTS.lock();
         v.iter().position(|g| g.pid == pid).map(|i| v.swap_remove(i))
     });
-    if let Some(g) = g.filter(|g| g.probe_base.is_none()) {
-        let c = pci::read32(g.bus, g.dev, g.func, 0x04);
-        pci::write32(g.bus, g.dev, g.func, 0x04, (c & 0xFFFF) & !0x4);
-        if g.display { without_interrupts(|| { let mut s = SCREEN.lock(); if s.owner == pid { s.owner = 0; s.announced = false; } }); }
+    if let Some(g) = g.as_ref().filter(|g| g.ps2) { let _ = PS2_PID.compare_exchange(g.pid, 0, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed); }
+    let Some(g) = g.filter(|g| g.probe_base.is_none() && !g.ps2 && !g.chr) else { return DmaStop::NotDma };
+    crate::uirq::disarm(pid, (g.bus, g.dev, g.func), &g.irqs);
+    let c = pci::read32(g.bus, g.dev, g.func, 0x04);
+    pci::write32(g.bus, g.dev, g.func, 0x04, (c & 0xFFFF) & !0x4);
+    // And with an IOMMU, the device can no longer reach any memory at all, even if it ignored that.
+    let blocked = crate::iommu::block((g.bus, g.dev, g.func));
+    if g.display { without_interrupts(|| { let mut s = SCREEN.lock(); if s.owner == pid { s.owner = 0; s.announced = false; } }); }
+    if blocked { DmaStop::Stopped } else { UNSURE.lock().push((g.bus, g.dev, g.func)); DmaStop::Unsure }
+}
+
+/// Devices whose IOMMU block was not confirmed; `retry_blocks` tries again.
+static UNSURE: crate::klock::Mutex<Vec<(u8, u8, u8)>> = crate::klock::Mutex::new(Vec::new());
+
+/// Tries the unconfirmed IOMMU blocks again; true when none is left (memory held for them may then be freed).
+pub fn retry_blocks() -> bool {
+    let mut u = UNSURE.lock();
+    u.retain(|&bdf| !crate::iommu::block(bdf));
+    u.is_empty()
+}
+
+/// A driver whose device stormed: when its messages start again (0: held for good), and its recent storms.
+struct Storm { pid: u32, until: u64, strikes: u32, first: u64 }
+static STORMS: crate::klock::Mutex<Vec<Storm>> = crate::klock::Mutex::new(Vec::new());
+/// Ticks a stormed device's messages stay off, and how many storms in `STRIKE_TICKS` leave them off for good.
+const HOLD_TICKS: u64 = 10;
+const STRIKES: u32 = 5;
+const STRIKE_TICKS: u64 = 1000;
+
+/// Interrupt storms (kernel loop): a vector over `uirq::STORM_PER_TICK` gets its device's messages stopped for
+/// 100 ms; five storms within 10 s stop them until the driver restarts, and it polls meanwhile.
+pub fn police_irqs(log: &mut dyn FnMut(String)) {
+    let now = crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+    let bits = crate::uirq::take_storms();
+    let grants: Vec<(u32, (u8, u8, u8), crate::uirq::Armed)> = if bits != 0 || !STORMS.lock().is_empty() {
+        without_interrupts(|| GRANTS.lock().iter().map(|g| (g.pid, (g.bus, g.dev, g.func), g.irqs)).collect())
+    } else { return };
+    let mut st = STORMS.lock();
+    st.retain(|e| grants.iter().any(|g| g.0 == e.pid) && !(e.until == u64::MAX && now.saturating_sub(e.first) > STRIKE_TICKS));
+    for i in 0..crate::uirq::COUNT {
+        if bits & (1 << i) == 0 { continue; }
+        let Some(&(pid, bdf, a)) = grants.iter().find(|g| crate::uirq::vector_index(&g.2) == Some(i)) else { continue };
+        let e = match st.iter().position(|e| e.pid == pid) {
+            Some(k) => &mut st[k],
+            None => { st.push(Storm { pid, until: 0, strikes: 0, first: now }); st.last_mut().unwrap() }
+        };
+        if now.saturating_sub(e.first) > STRIKE_TICKS { e.first = now; e.strikes = 0; }
+        e.strikes += 1;
+        crate::uirq::hold(bdf, &a, true);
+        let name = proc::name_of(pid).unwrap_or_default();
+        if e.strikes >= STRIKES {
+            e.until = 0;
+            log(format!("[warn] irq: storm on {} of {} (pid {}): {} storms in 10 s; its messages stay off and the driver polls", a.mode.label(), name, pid, e.strikes));
+        } else {
+            e.until = now + HOLD_TICKS;
+            log(format!("[warn] irq: storm on {} of {} (pid {}): over {} per second; its messages are off for {} ms", a.mode.label(), name, pid, crate::uirq::STORM_PER_TICK * 100, HOLD_TICKS * 10));
+        }
     }
+    for e in st.iter_mut() {
+        if e.until != 0 && now >= e.until {
+            e.until = u64::MAX;
+            if let Some(&(pid, bdf, a)) = grants.iter().find(|g| g.0 == e.pid) {
+                crate::uirq::hold(bdf, &a, false);
+                log(format!("[ ok ] irq: {} of pid {} delivers again", a.mode.label(), pid));
+            }
+        }
+    }
+}
+
+/// Test images: the message vector of the first driver that has one.
+#[cfg(feature = "test-serial")]
+pub fn first_vector() -> Option<u8> {
+    without_interrupts(|| GRANTS.lock().iter().find_map(|g| match g.irqs.mode { crate::uirq::Mode::Msi(v) | crate::uirq::Mode::MsiX(v) => Some(v), _ => None }))
 }
 
 /// Serves the setup requests (`dev`, `map`, `dma`, `screen` op 0).
 pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(String)) {
     for r in proc::take_driver() {
-        let info = without_interrupts(|| GRANTS.lock().iter().find(|g| g.pid == r.pid).map(|g| (g.bus, g.dev, g.func, g.vendor, g.device, g.irq, g.bars, g.display, g.probe_base)));
-        let Some((bus, dev, func, vendor, device, irq, bars, display, probe_base)) = info else { proc::answer(r.pid, |_| (u64::MAX, None)); continue };
+        let info = without_interrupts(|| GRANTS.lock().iter().find(|g| g.pid == r.pid).map(|g| (g.bus, g.dev, g.func, g.vendor, g.device, g.irq, g.bars, g.display, g.probe_base, g.ps2, g.irqs)));
+        let Some((bus, dev, func, vendor, device, irq, bars, display, probe_base, platform, irqs)) = info else { proc::answer(r.pid, |_| (u64::MAX, None)); continue };
         if r.op == proc::SYS_VCS_PROBE {
             // Only the signed live probe may ask, only for the root IGD, and
             // no user buffer, register, GPU address or batch enters this path.
@@ -212,6 +572,9 @@ pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(S
                 b.extend_from_slice(&device.to_le_bytes());
                 b.extend_from_slice(&[bus, dev, func, irq]);
                 for (base, len, mem) in bars { b.extend_from_slice(&base.to_le_bytes()); b.extend_from_slice(&(len | if mem { 0 } else { 1 << 63 }).to_le_bytes()); }
+                // ABI 1.x addition: how the device interrupts (0 polled, 1 MSI, 2 MSI-X, 3 INTx) and the vector or line.
+                let (mode, which) = irqs.mode.code();
+                b.extend_from_slice(&[mode, which, 0, 0, 0, 0, 0, 0]);
                 let (ptr, cap) = (r.a, r.b as usize);
                 b.truncate(cap);
                 let n = b.len() as u64;
@@ -224,14 +587,21 @@ pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(S
                 let (base, len) = (bars[i].0, bars[i].1);
                 let va = DEV_BASE + i as u64 * 0x1000_0000;
                 paging::map_mmio(base, len);
-                proc::answer(r.pid, |sp| { sp.map_device(va, base & !0xFFF, (len + (base & 0xFFF) + 0xFFF) & !0xFFF); (va + (base & 0xFFF), None) });
+                // The MSI-X table and pending bits stay out of the driver's mapping (`uirq::map_runs`).
+                let runs = crate::uirq::map_runs(&irqs, i, len + (base & 0xFFF));
+                proc::answer(r.pid, |sp| { for &(o, n) in &runs { sp.map_device(va + o, (base & !0xFFF) + o, n); } (va + (base & 0xFFF), None) });
             }
             proc::SYS_DMA => {
                 let pages = r.a as usize;
                 proc::answer(r.pid, |sp| {
                     if pages == 0 || sp.dma_bytes + pages * 4096 > DMA_LIMIT { return (0, None); }
                     let va = DMA_BASE + sp.dma_bytes as u64;
-                    match sp.map_dma(va, pages) { Some(_) => (va, None), None => (0, None) }
+                    match sp.map_dma(va, pages) {
+                        // The device's IOMMU domain gets the buffer before the driver learns of it.
+                        // (The i8042 does no DMA: its buffer is shared with the kernel alone.)
+                        Some(p) if platform || crate::iommu::allow((bus, dev, func), p, pages as u64 * 4096, true) => (va, None),
+                        _ => (0, None),
+                    }
                 });
             }
             proc::SYS_SCREEN => {
@@ -243,9 +613,13 @@ pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(S
                 b.extend_from_slice(&h.to_le_bytes());
                 let len = ((w as u64 * h as u64 * 4) + 0xFFF) & !0xFFF;
                 let ptr = r.b;
+                if !crate::iommu::allow((bus, dev, func), phys, len, false) { proc::answer(r.pid, |_| (u64::MAX, None)); continue; }
                 proc::answer(r.pid, |sp| { sp.map_shared(SCREEN_BASE, phys, len); (0, Some((ptr, b))) });
             }
             proc::SYS_NIC => nic_register(r.pid, r.a, r.b, log),
+            proc::SYS_BLK => blk_register(r.pid, r.a, r.b, log),
+            proc::SYS_SND => snd_register(r.pid, r.a, r.b, log),
+            proc::SYS_USB => usb_register(r.pid, r.a, r.b, log),
             _ => proc::answer(r.pid, |_| (u64::MAX, None)),
         }
     }
@@ -253,15 +627,30 @@ pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(S
 
 /// Marker the hardware scan leaves on adapters whose driver runs in ring 3.
 pub const NET_PENDING: &str = "user-mode (starting)";
+/// The same for storage controllers (their driver is built into the kernel image).
+pub const BLK_PENDING: &str = "user-mode storage (starting)";
+/// A sound controller left for the built-in ring-3 driver.
+pub const SND_PENDING: &str = "user-mode sound (starting)";
+/// Markers on USB host controllers whose driver runs in ring 3 (xHCI, EHCI, UHCI).
+pub const USB_PENDING: &str = "user-mode USB (starting)";
+pub const EHCI_PENDING: &str = "user-mode USB 2 (starting)";
+pub const UHCI_PENDING: &str = "user-mode USB 1.1 (starting)";
 
 /// A driver the kernel started.
 pub struct Running { pub entry: Entry, pub image: Vec<u8>, pub slot: String, pub pid: u32, pub restarts: u32, pub dev: pci::Dev }
 
-pub struct Drivers { pub list: Vec<Running>, pub media: Option<String>, pub installed: Vec<String> }
+/// The running drivers. Global so a storage request can bring a dead storage driver back itself:
+/// every disk request runs on the kernel's main loop, which would otherwise wait on its own restart.
+static LIST: crate::klock::Mutex<Vec<Running>> = crate::klock::Mutex::new(Vec::new());
+static TOPOLOGY: crate::klock::Mutex<Option<crate::intel_media::Topology>> = crate::klock::Mutex::new(None);
+
+pub struct Drivers { pub media: Option<String>, pub installed: Vec<String>,
+    /// For serving setup calls while the kernel waits for a storage driver.
+    pub topology: crate::intel_media::Topology }
 
 impl Drivers {
-    pub const fn new() -> Drivers { Drivers { list: Vec::new(), media: None, installed: Vec::new() } }
-    pub fn is_driver(&self, pid: u32) -> bool { self.list.iter().any(|d| d.pid == pid) }
+    pub fn new(topology: crate::intel_media::Topology) -> Drivers { *TOPOLOGY.lock() = Some(topology); Drivers { media: None, installed: Vec::new(), topology } }
+    pub fn is_driver(&self, pid: u32) -> bool { LIST.lock().iter().any(|d| d.pid == pid) }
 
     pub fn start_native_probe(&mut self, image: Option<Vec<u8>>, devices: &mut [pci::Dev],
                               verify: &dyn Fn(&str, &[u8]) -> Result<Vec<u8>, String>,
@@ -291,13 +680,13 @@ impl Drivers {
             Err(e) => { log(format!("[warn] native GPU live probe: {}", e)); return; }
         };
         let grant = Grant { pid, bus: dev.bus, dev: dev.dev, func: dev.func, vendor: dev.vendor, device: dev.device,
-            irq: dev.irq, bars: [(0, 0, false); 6], display: false, nic: false, mailbox: None, probe_base: Some(base) };
+            irq: dev.irq, bars: [(0, 0, false); 6], display: false, nic: false, mailbox: None, blk: false, snd: false, usb: false, usb_box: None, ps2: false, chr: false, irqs: crate::uirq::Armed::NONE, probe_base: Some(base) };
         without_interrupts(|| GRANTS.lock().push(grant));
         self.media = Some(String::from("UEFI boot volume"));
         let entry = Entry { name: NATIVE_PROBE_NAME.into(), file: NATIVE_PROBE_NAME.into(),
             id: aurora_drvpack::Id::Exact(dev.vendor, dev.device), version: 0,
-            probe: true, desc: "Intel Haswell read-only display probe; firmware scanout retained".into() };
-        self.list.push(Running { entry, image, slot: dev.slot(), pid, restarts: 0, dev: dev.clone() });
+            probe: true, desc: "Intel Haswell read-only display probe; firmware scanout retained".into(), builtin: false };
+        LIST.lock().push(Running { entry, image, slot: dev.slot(), pid, restarts: 0, dev: dev.clone() });
         log(format!("[ ok ] native GPU live probe: started {} for {} as pid {} (ring 3)", NATIVE_PROBE_NAME, dev.slot(), pid));
         proc::release(pid);
     }
@@ -306,9 +695,51 @@ impl Drivers {
     fn launch(d: &mut Running) -> Result<u32, String> {
         // Only verified package payloads reach this cache.
         let pid = proc::spawn_held(&d.entry.name, &d.image, DRIVER_UID, "driver")?;
+        crate::devlife::set((d.dev.bus, d.dev.dev, d.dev.func), aurora_drvpack::life::Life::Assigned, &d.entry.name);
+        // A device's interrupt wakes its driver ahead of ordinary programs.
+        proc::mark_service(pid);
+        if (d.dev.bus, d.dev.dev, d.dev.func) == PS2_BDF {
+            // No PCI function, no DMA by the device: the grant is the two controller ports.
+            let mut bars = [(0u64, 0u64, false); 6];
+            bars[0] = (0x60, 1, false);
+            bars[1] = (0x64, 1, false);
+            let g = Grant { pid, bus: PS2_BDF.0, dev: PS2_BDF.1, func: PS2_BDF.2, vendor: 0, device: 0, irq: 1, bars, display: false, nic: false, mailbox: None,
+                blk: false, snd: false, usb: false, usb_box: None, ps2: true, chr: false, irqs: crate::uirq::Armed { mode: crate::uirq::Mode::Intx(1), ..crate::uirq::Armed::NONE }, probe_base: None };
+            without_interrupts(|| GRANTS.lock().push(g));
+            PS2_PID.store(pid, core::sync::atomic::Ordering::Relaxed);
+            proc::release(pid);
+            d.pid = pid;
+            return Ok(pid);
+        }
+        let bdf = (d.dev.bus, d.dev.dev, d.dev.func);
+        if bdf == LPT_BDF || bdf == COM2_BDF {
+            // No PCI function, no DMA by the device, no interrupt (the driver polls): the grant is eight ports.
+            let mut bars = [(0u64, 0u64, false); 6];
+            bars[0] = (if bdf == LPT_BDF { LPT_PORT } else { COM2_PORT }, 8, false);
+            let g = Grant { pid, bus: bdf.0, dev: bdf.1, func: bdf.2, vendor: 0, device: 0, irq: 0, bars, display: false, nic: false, mailbox: None,
+                blk: false, snd: false, usb: false, usb_box: None, ps2: false, chr: true, irqs: crate::uirq::Armed::NONE, probe_base: None };
+            without_interrupts(|| GRANTS.lock().push(g));
+            proc::release(pid);
+            d.pid = pid;
+            return Ok(pid);
+        }
+        // With an IOMMU the device starts in an empty DMA domain; each `dma` buffer is added to it.
+        if crate::iommu::active() {
+            let bdf = (d.dev.bus, d.dev.dev, d.dev.func);
+            match crate::iommu::confine(bdf) {
+                Ok(None) => crate::serial::write_line(&format!("[warn] iommu: {} ({}) is not behind the remapping unit; its DMA is not confined", d.dev.slot(), d.entry.name)),
+                Ok(Some(did)) => crate::serial::write_line(&format!("[ ok ] iommu: {} ({}) confined to DMA domain {} (pid {})", d.dev.slot(), d.entry.name, did, pid)),
+                Err(e) => { let _ = proc::end(pid, 0, true); return Err(format!("the IOMMU could not confine {}: {}", d.dev.slot(), e)); }
+            }
+        }
         d.dev.enable();
         let bars = d.dev.bars();
-        let g = Grant { pid, bus: d.dev.bus, dev: d.dev.dev, func: d.dev.func, vendor: d.dev.vendor, device: d.dev.device, irq: d.dev.irq, bars, display: d.dev.class == 3, nic: d.dev.class == 2, mailbox: None, probe_base: None };
+        let irqs = crate::uirq::arm(pid, &d.dev, &bars);
+        crate::serial::write_line(&format!("[ ok ] drivers: {} ({}) interrupt: {}", d.dev.slot(), d.entry.name,
+            match irqs.mode { crate::uirq::Mode::None => String::from("none available, the driver polls"), m => format!("{}, wakes pid {}", m.label(), pid) }));
+        let g = Grant { pid, bus: d.dev.bus, dev: d.dev.dev, func: d.dev.func, vendor: d.dev.vendor, device: d.dev.device, irq: d.dev.irq, bars, display: d.dev.class == 3, nic: d.dev.class == 2, mailbox: None,
+            blk: (d.dev.class == 1 && matches!(d.dev.subclass, 6 | 8)) || (d.dev.class, d.dev.subclass) == (0x0C, 3),
+            snd: (d.dev.class, d.dev.subclass) == (4, 3), usb: (d.dev.class, d.dev.subclass) == (0x0C, 3), usb_box: None, ps2: false, chr: false, irqs, probe_base: None };
         without_interrupts(|| GRANTS.lock().push(g));
         proc::release(pid);
         d.pid = pid;
@@ -347,7 +778,7 @@ impl Drivers {
                     };
                     log(format!("[ ok ] drivers: selected {} ({}, version {})", e.file, matched, e.version));
                     log(format!("[ ok ] drivers: started {} for {} {} as pid {} (ring 3, user driver, {} bytes)", e.name, r.slot, e.desc, pid, r.image.len()));
-                    self.list.push(r);
+                    LIST.lock().push(r);
                     return;
                 }
                 Err(err) => log(format!("[fail] drivers: {}: {}", e.name, err)),
@@ -368,8 +799,11 @@ impl Drivers {
                 }
             }
             let Some((_, e, elf)) = best else {
-                dev.driver = "no driver package";
                 log(format!("[warn] drivers: no staged package for network adapter {} ({:04x}:{:04x})", dev.slot(), dev.vendor, dev.device));
+                // Unclaimed after all: runtime power management puts it to sleep like any other unclaimed device.
+                dev.driver = "";
+                for l in crate::runtime_pm::suspend_unclaimed(core::slice::from_mut(dev)) { log(l); }
+                if dev.driver.is_empty() { dev.driver = "no driver package"; }
                 continue;
             };
             let mut r = Running { entry: e.clone(), image: elf.clone(), slot: dev.slot(), pid: 0, restarts: 0, dev: dev.clone() };
@@ -378,50 +812,354 @@ impl Drivers {
                     dev.driver = "user-mode driver";
                     log(format!("[ ok ] drivers: selected {} (exact PCI ID, version {})", e.file, e.version));
                     log(format!("[ ok ] drivers: started {} for {} {} as pid {} (ring 3, user driver, {} bytes)", e.name, r.slot, e.desc, pid, r.image.len()));
-                    self.list.push(r);
+                    LIST.lock().push(r);
                 }
                 Err(err) => log(format!("[fail] drivers: {}: {}", e.name, err)),
             }
         }
     }
 
+    /// Storage controllers the hardware scan left for ring 3: one process per controller, from the signed copy
+    /// `elf` built into the kernel. Serves each driver's setup calls until it reports ready (or 10 s pass),
+    /// then returns its disks.
+    pub fn start_block(&mut self, name: &str, elf: &[u8], class: (u8, u8), desc: &str, pci: &mut [pci::Dev],
+                       log: &mut dyn FnMut(String)) -> Vec<crate::ublk::UserBlock> {
+        let mut out = Vec::new();
+        for (bdf, ms) in self.start_builtin(name, elf, class, desc, BLK_PENDING, pci, log, crate::ublk::ready) {
+            let slot = format!("{:02x}:{:02x}.{}", bdf.0, bdf.1, bdf.2);
+            match crate::ublk::discover(bdf) {
+                Some(disks) => {
+                    log(format!("[ ok ] {} {}: {} disk(s), ready after {} ms", name, slot, disks.len(), ms));
+                    out.extend(disks);
+                }
+                None => log(format!("[fail] {} {}: the driver did not report ready", name, slot)),
+            }
+        }
+        out
+    }
+
+    /// Starts the built-in driver `name` for every device of `class` the scan marked `pending`, answers its
+    /// setup calls until `ready` says it is serving (10 s at most), and returns each device with the time it took.
+    pub fn start_builtin(&mut self, name: &str, elf: &[u8], class: (u8, u8), desc: &str, pending: &str, pci: &mut [pci::Dev],
+                         log: &mut dyn FnMut(String), ready: fn((u8, u8, u8)) -> bool) -> Vec<((u8, u8, u8), u64)> {
+        use crate::arch::idt::TICKS;
+        use core::sync::atomic::Ordering::Relaxed;
+        let mut out = Vec::new();
+        let topology = self.topology;
+        for dev in pci.iter_mut().filter(|d| d.driver == pending && (d.class, d.subclass) == class) {
+            let entry = Entry { name: name.into(), file: name.into(), id: aurora_drvpack::Id::Compatible(dev.class, dev.subclass),
+                version: 1, probe: false, desc: String::from(desc), builtin: true };
+            let mut r = Running { entry, image: elf.to_vec(), slot: dev.slot(), pid: 0, restarts: 0, dev: dev.clone() };
+            let pid = match Self::launch(&mut r) {
+                Ok(pid) => pid,
+                Err(e) => { dev.driver = "no driver (start failed)"; log(format!("[fail] drivers: {}: {}", name, e)); continue; }
+            };
+            dev.driver = "user-mode driver";
+            log(format!("[ ok ] drivers: started {} for {} {} as pid {} (ring 3, built-in signed driver, {} bytes)", name, r.slot, r.entry.desc, pid, elf.len()));
+            let bdf = (dev.bus, dev.dev, dev.func);
+            let t0 = TICKS.load(Relaxed);
+            loop {
+                serve(topology, log);
+                if ready(bdf) || !proc::alive(pid) || TICKS.load(Relaxed) > t0 + 1000 { break; }
+                settle();
+            }
+            if !proc::alive(pid) { log(format!("[fail] {} {}: the driver ended while it set the device up", name, r.slot)); }
+            out.push((bdf, (TICKS.load(Relaxed) - t0) * 10));
+            LIST.lock().push(r);
+        }
+        out
+    }
+
+    /// Starts the built-in PS/2 driver for the i8042 (not a PCI function: its grant is ports 0x60 and 0x64).
+    /// Returns its pid and how long it took to report ready, in ms.
+    pub fn start_ps2(&mut self, elf: &[u8], log: &mut dyn FnMut(String), ready: fn() -> bool) -> Option<(u32, u64)> {
+        use crate::arch::idt::TICKS;
+        use core::sync::atomic::Ordering::Relaxed;
+        let dev = pci::Dev { bus: PS2_BDF.0, dev: PS2_BDF.1, func: PS2_BDF.2, vendor: 0, device: 0, class: 0x09, subclass: 0, prog_if: 0, irq: 1, driver: "ps2" };
+        let entry = Entry { name: "ps2".into(), file: "ps2".into(), id: aurora_drvpack::Id::Compatible(0x09, 0), version: 1, probe: false,
+            desc: String::from("i8042 PS/2 keyboard and mouse controller"), builtin: true };
+        let mut r = Running { entry, image: elf.to_vec(), slot: String::from("i8042"), pid: 0, restarts: 0, dev };
+        let pid = match Self::launch(&mut r) {
+            Ok(pid) => pid,
+            Err(e) => { log(format!("[fail] drivers: ps2: {}", e)); return None; }
+        };
+        log(format!("[ ok ] drivers: started ps2 for i8042 {} as pid {} (ring 3, built-in signed driver, {} bytes)", r.entry.desc, pid, elf.len()));
+        let t0 = TICKS.load(Relaxed);
+        let topology = self.topology;
+        loop {
+            serve(topology, log);
+            if ready() || !proc::alive(pid) || TICKS.load(Relaxed) > t0 + 300 { break; }
+            settle();
+        }
+        let ms = (TICKS.load(Relaxed) - t0) * 10;
+        LIST.lock().push(r);
+        Some((pid, ms))
+    }
+
+    /// Starts the built-in driver for a legacy character device (`LPT_BDF` or `COM2_BDF`) and waits for it to
+    /// report ready.
+    pub fn start_chr(&mut self, bdf: (u8, u8, u8), name: &str, elf: &[u8], desc: &str, log: &mut dyn FnMut(String), ready: fn((u8, u8, u8)) -> bool) -> Option<(u32, u64)> {
+        use crate::arch::idt::TICKS;
+        use core::sync::atomic::Ordering::Relaxed;
+        let dev = pci::Dev { bus: bdf.0, dev: bdf.1, func: bdf.2, vendor: 0, device: 0, class: 0x07, subclass: if bdf == LPT_BDF { 1 } else { 0 }, prog_if: 0, irq: 0, driver: "legacy" };
+        let entry = Entry { name: name.into(), file: name.into(), id: aurora_drvpack::Id::Compatible(0x07, dev.subclass), version: 1, probe: false,
+            desc: String::from(desc), builtin: true };
+        let slot = String::from(if bdf == LPT_BDF { "lpt1" } else { "com2" });
+        let mut r = Running { entry, image: elf.to_vec(), slot, pid: 0, restarts: 0, dev };
+        let pid = match Self::launch(&mut r) {
+            Ok(pid) => pid,
+            Err(e) => { log(format!("[fail] drivers: {}: {}", name, e)); return None; }
+        };
+        log(format!("[ ok ] drivers: started {} for {} {} as pid {} (ring 3, built-in signed driver, {} bytes)", name, r.slot, desc, pid, elf.len()));
+        let t0 = TICKS.load(Relaxed);
+        let topology = self.topology;
+        loop {
+            serve(topology, log);
+            if ready(bdf) || !proc::alive(pid) || TICKS.load(Relaxed) > t0 + 300 { break; }
+            settle();
+        }
+        let ms = (TICKS.load(Relaxed) - t0) * 10;
+        LIST.lock().push(r);
+        Some((pid, ms))
+    }
+
+    /// Stops the driver of the device at `bdf` for good (its device was ejected or pulled): no restart.
+    pub fn stop(&mut self, bdf: (u8, u8, u8), log: &mut dyn FnMut(String)) {
+        let d = {
+            let mut list = LIST.lock();
+            let Some(i) = list.iter().position(|d| (d.dev.bus, d.dev.dev, d.dev.func) == bdf) else { return };
+            list.remove(i)
+        };
+        if d.pid != 0 && proc::alive(d.pid) { let _ = proc::end(d.pid, 0, true); }
+        crate::devlife::set(bdf, aurora_drvpack::life::Life::Removed, &d.entry.name);
+        log(format!("[ ok ] drivers: stopped {} for {} (pid {}): its device is gone", d.entry.name, d.slot, d.pid));
+    }
+
     /// Restarts drivers that ended, up to three times each.
     pub fn watch(&mut self, log: &mut dyn FnMut(String)) {
-        for d in self.list.iter_mut() {
-            if d.entry.probe { continue; } // one snapshot; never rebind via the writable path
-            if d.pid == 0 || proc::alive(d.pid) { continue; }
-            let old = d.pid;
-            // Wait until the old task was collected (its grant is gone, DMA off).
-            if granted_now(old) { continue; }
-            d.pid = 0;
-            if d.restarts >= MAX_RESTARTS { log(format!("[fail] drivers: {} (pid {}) ended; not restarted again after {} restarts", d.entry.name, old, d.restarts)); continue; }
-            d.restarts += 1;
-            match Self::launch(d) {
-                Ok(pid) => log(format!("[ ok ] drivers: {} (pid {}) ended; restarted as pid {} (restart {} of {})", d.entry.name, old, pid, d.restarts, MAX_RESTARTS)),
-                Err(e) => log(format!("[fail] drivers: {} restart: {}", d.entry.name, e)),
+        use aurora_drvpack::life::Life;
+        for d in LIST.lock().iter_mut() {
+            if let Some(l) = Self::revive(d) { log(l); }
+            // A driver that registered serves its device: assigned (or back from sleep) becomes active.
+            let bdf = (d.dev.bus, d.dev.dev, d.dev.func);
+            if d.pid != 0 && matches!(crate::devlife::state(bdf), Some(Life::Assigned | Life::Suspended)) && serving(d.pid) && proc::alive(d.pid) {
+                crate::devlife::set(bdf, Life::Active, &d.entry.name);
             }
         }
     }
 
+    /// System sleep: every device a driver serves is suspended (`watch` makes it active again once its driver
+    /// still serves it after the wake).
+    pub fn sleeping(&self) {
+        for d in LIST.lock().iter() {
+            let bdf = (d.dev.bus, d.dev.dev, d.dev.func);
+            if matches!(crate::devlife::state(bdf), Some(aurora_drvpack::life::Life::Active | aurora_drvpack::life::Life::Assigned)) {
+                crate::devlife::set(bdf, aurora_drvpack::life::Life::Suspended, &d.entry.name);
+            }
+        }
+    }
+
+    /// Restarts `d` if it ended and its old task is gone; returns what to log.
+    fn revive(d: &mut Running) -> Option<String> {
+        if d.entry.probe { return None; } // one snapshot; never rebind via the writable path
+        if d.pid == 0 || proc::alive(d.pid) { return None; }
+        let old = d.pid;
+        // Wait until the old task is off every CPU and its grant is gone (DMA off).
+        if granted_now(old) { return None; }
+        d.pid = 0;
+        if d.restarts >= MAX_RESTARTS {
+            crate::devlife::set((d.dev.bus, d.dev.dev, d.dev.func), aurora_drvpack::life::Life::Failed, &d.entry.name);
+            return Some(format!("[fail] drivers: {} (pid {}) ended; not restarted again after {} restarts", d.entry.name, old, d.restarts));
+        }
+        d.restarts += 1;
+        Some(match Self::launch(d) {
+            Ok(pid) => format!("[ ok ] drivers: {} (pid {}) ended; restarted as pid {} (restart {} of {})", d.entry.name, old, pid, d.restarts, MAX_RESTARTS),
+            Err(e) => format!("[fail] drivers: {} restart: {}", d.entry.name, e),
+        })
+    }
+
     pub fn report(&self) -> Vec<String> {
         let mut v = alloc::vec![format!("\u{5}  DRIVER        DEVICE    PID  STATE     RESTARTS  FROM")];
-        for d in &self.list {
+        let list = LIST.lock();
+        for d in list.iter() {
             let active = d.pid != 0 && proc::alive(d.pid);
             let st = if active { "running" } else if d.entry.probe { "exited" } else { "stopped" };
-            let from = if d.entry.probe { "UEFI boot volume:/aurora/drivers" } else { SYSTEM_DIR };
+            let from = if d.entry.probe { "UEFI boot volume:/aurora/drivers" } else if d.entry.builtin { "kernel image" } else { SYSTEM_DIR };
             v.push(format!("  {:<13} {:<9} {:>3}  {:<9} {:>8}  {}/{}", d.entry.name, d.slot, d.pid, st, d.restarts, from, d.entry.file));
             v.push(format!("\u{2}                {}, ring 3, {} bytes, signed", d.entry.desc, d.image.len()));
+            if active {
+                let irq = without_interrupts(|| GRANTS.lock().iter().find(|g| g.pid == d.pid).map(|g| g.irqs));
+                if let Some(a) = irq.filter(|a| a.mode != crate::uirq::Mode::None) {
+                    v.push(format!("\u{2}                interrupt: {}, {} delivered", a.mode.label(), crate::uirq::hits(&a)));
+                }
+            }
         }
-        if self.list.is_empty() { v.push(String::from("\u{2}  no user-mode drivers running")); }
+        if list.is_empty() { v.push(String::from("\u{2}  no user-mode drivers running")); }
         for file in &self.installed { v.push(format!("\u{2}  staged: {}", file)); }
         match &self.media { Some(m) => v.push(format!("\u{2}  installation media: {}{}", m, MEDIA_DIR)), None => v.push(String::from("\u{2}  installation media: not found at boot")) }
         let (owner, flushes) = without_interrupts(|| { let s = SCREEN.lock(); (s.owner, s.flushes) });
         if owner != 0 { v.push(format!("\u{2}  screen shown by pid {} ({} updates)", owner, flushes)); }
+        let (wakes, avg, worst) = proc::wake_latency();
+        v.push(format!("\u{2}  servers: {} wake-up(s), average {} us, worst {} us to run; {} busy CPU(s) preempted; {} doorbell ring(s)",
+            wakes, avg, worst, proc::PREEMPTS.load(core::sync::atomic::Ordering::Relaxed), proc::BELLS.load(core::sync::atomic::Ordering::Relaxed)));
         v
     }
 }
 
+/// A short pause (tens of microseconds) between two passes of a loop that waits for a driver. Each pass takes
+/// the scheduler lock; without the pause the waiting CPU holds it nearly all the time and the driver's own
+/// system calls (`pio`, `cfg`), which need it too, starve.
+fn settle() { for _ in 0..2000 { core::hint::spin_loop(); } }
+
 fn granted_now(pid: u32) -> bool { without_interrupts(|| granted(pid)) }
 
+/// One step of bringing back the storage driver of `bdf` from inside a disk request (the main loop is
+/// the caller, so it cannot do this for it): releases the grant of a driver that ended once its task
+/// is off every CPU, starts the replacement, and answers its setup calls. The caller repeats it until
+/// the new driver reports ready or its own deadline passes.
+/// False when nothing can come back: the driver was stopped or used up its restarts.
+pub fn recover_blk(bdf: (u8, u8, u8)) -> bool {
+    let owner = without_interrupts(|| GRANTS.lock().iter().find(|g| g.blk && (g.bus, g.dev, g.func) == bdf).map(|g| g.pid));
+    if let Some(pid) = owner { if proc::dead_and_off_cpu(pid) { ended(pid); } }
+    if let Some(mut list) = LIST.try_lock() {
+        match list.iter_mut().find(|d| (d.dev.bus, d.dev.dev, d.dev.func) == bdf) {
+            Some(d) => {
+                if let Some(l) = Drivers::revive(d) { crate::serial::write_line(&l); }
+                if d.pid == 0 { return false; }
+            }
+            None => return false,
+        }
+    }
+    let topology = *TOPOLOGY.lock();
+    if let Some(t) = topology { serve(t, &mut |l| crate::serial::write_line(&l)); }
+    true
+}
+
 /// After wake from sleep: display drivers set their device up again.
-pub fn resume() { without_interrupts(|| { let mut s = SCREEN.lock(); s.reset = true; s.damage = Some((0, 0, s.w, s.h)); }) }
+pub fn resume() { without_interrupts(|| { let mut s = SCREEN.lock(); s.reset = true; s.damage = Some((0, 0, s.w, s.h)); s.regions.add_full(); }) }
+
+// ---- The driver power contract (`drv_pm`, ABI 1.20; states and deadlines in `aurora_drvpack::sleep`).
+
+use aurora_drvpack::sleep::{Handshake, Remedy, Step, MAX_DEVICES};
+
+struct Pm { takers: [u32; MAX_DEVICES], round: Option<Handshake>, seq: u32,
+    /// Drivers a round ended: left out of later rounds (their replacements have new pids).
+    ended: [u32; MAX_DEVICES], ended_at: usize,
+    /// Test images: drivers this round's request is hidden from (`fault pmlate`).
+    muted: [u32; MAX_DEVICES] }
+/// A leaf lock: nothing else is taken under it (the system call path holds the scheduler lock).
+static PM: crate::klock::Mutex<Pm> = crate::klock::Mutex::new(Pm { takers: [0; MAX_DEVICES], round: None, seq: 0, ended: [0; MAX_DEVICES], ended_at: 0, muted: [0; MAX_DEVICES] });
+
+fn pm_now() -> u64 { crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed) * 10 }
+
+/// `drv_pm(op, seq, ok)` from driver `pid`. No allocation: it runs on the system-call path.
+pub fn pm_call(pid: u32, op: u64, seq: u64, ok: u64) -> u64 {
+    use proc::sysabi::{DRV_PM_ANSWER, DRV_PM_POLL, DRV_PM_RESUME, DRV_PM_SUSPEND, DRV_PM_TAKE};
+    if !granted(pid) { return u64::MAX; }
+    let mut pm = PM.lock();
+    match op {
+        DRV_PM_TAKE => {
+            if pm.takers.contains(&pid) { return 0; }
+            // A slot of a driver that ended is free again.
+            let free = (0..MAX_DEVICES).find(|&i| pm.takers[i] == 0 || !granted(pm.takers[i]));
+            match free { Some(i) => { pm.takers[i] = pid; 0 } None => proc::sysabi::Errno::NoSpc.ret() }
+        }
+        DRV_PM_POLL => {
+            if pm.muted.contains(&pid) { return 0; }
+            match pm.round.as_ref() {
+                Some(h) if h.entry(pid).is_some_and(|e| e.answer == aurora_drvpack::sleep::Answer::Waiting) =>
+                    ((if h.step == Step::Suspend { DRV_PM_SUSPEND } else { DRV_PM_RESUME }) << 32) | h.seq as u64,
+                _ => 0,
+            }
+        }
+        DRV_PM_ANSWER => {
+            let now = pm_now();
+            let taken = seq <= u32::MAX as u64 && pm.round.as_mut().is_some_and(|h| h.answer(pid, seq as u32, ok == 1, now));
+            if taken { 0 } else { proc::sysabi::Errno::Inval.ret() }
+        }
+        _ => proc::sysabi::Errno::Inval.ret(),
+    }
+}
+
+/// The running drivers that took the contract, and the number that did not: ((pid, name, bdf), without).
+fn pm_members() -> (Vec<(u32, String, (u8, u8, u8))>, usize) {
+    let (takers, ended) = { let pm = PM.lock(); (pm.takers, pm.ended) };
+    let list = LIST.lock();
+    let mut with = Vec::new();
+    let mut without = 0;
+    for d in list.iter().filter(|d| d.pid != 0 && !d.entry.probe && !ended.contains(&d.pid)) {
+        if takers.contains(&d.pid) { with.push((d.pid, d.entry.name.clone(), (d.dev.bus, d.dev.dev, d.dev.func))); } else { without += 1; }
+    }
+    (with, without)
+}
+
+/// Asks every contract driver to take `step`, waits for the answers (at most `timeout_ms`) and contains the
+/// drivers that did not answer: they are ended, and the driver supervisor starts them again (on its next pass,
+/// which comes after the wake when this is a suspend). Returns the closed round and the log lines.
+pub fn pm_round(step: Step, timeout_ms: u64) -> (Handshake, Vec<String>) {
+    use aurora_drvpack::life::Life;
+    let (members, without) = pm_members();
+    let seq = { let mut pm = PM.lock(); pm.seq = pm.seq.wrapping_add(1).max(1); pm.seq };
+    let now = pm_now();
+    let h = Handshake::begin(step, seq, members.iter().map(|m| m.0), now, timeout_ms);
+    let mut muted = [0u32; MAX_DEVICES];
+    for (i, (pid, name, _)) in members.iter().enumerate().take(MAX_DEVICES) {
+        // Test images: a request the driver never sees (`kselftest fault pmlate <driver>`).
+        if crate::faultinj::fail_for(crate::faultinj::Point::PmLate, name.as_bytes()) {
+            crate::serial::write_line(&format!("[warn] power: {} request to {} (pid {}) dropped on purpose", step.name(), name, pid));
+            muted[i] = *pid;
+        }
+    }
+    { let mut pm = PM.lock(); pm.round = Some(h); pm.muted = muted; }
+    // The request is posted; wake the drivers so they ask for it now rather than after their idle sleep.
+    for (pid, _, _) in &members { proc::nudge(*pid); }
+    loop {
+        // `alive` takes the scheduler lock, which the system-call path holds around `PM`: not under `PM`.
+        let dead: Vec<u32> = members.iter().map(|m| m.0).filter(|&p| !proc::alive(p)).collect();
+        let done = {
+            let mut pm = PM.lock();
+            let h = pm.round.as_mut().unwrap();
+            for p in &dead { h.gone(*p); }
+            h.finished(pm_now())
+        };
+        if done { break; }
+        proc::doze();
+    }
+    let mut h = PM.lock().round.take().unwrap();
+    h.close();
+    let mut log = Vec::new();
+    for (pid, name, bdf) in &members {
+        let Some(e) = h.entry(*pid) else { continue };
+        match h.remedy(*pid) {
+            Remedy::None => {
+                crate::devlife::set(*bdf, if step == Step::Suspend { Life::Suspended } else { Life::Active }, name);
+                log.push(format!("[ ok ] power: {} (pid {}) answered the {} in {} ms", name, pid, step.name(), e.ms));
+            }
+            r => {
+                let what = if e.answer == aurora_drvpack::sleep::Answer::Failed { "reported that its device failed the" } else { "did not answer the" };
+                let then = if r == Remedy::StopNowRestartAfterWake { "stopped; it starts again after the wake" } else { "stopped; it starts again now" };
+                log.push(format!("[fail] power: {} (pid {}) {} {} within {} ms; {}", name, pid, what, step.name(), timeout_ms, then));
+                let _ = proc::end(*pid, 0, true);
+                let mut pm = PM.lock();
+                let i = pm.ended_at % MAX_DEVICES;
+                pm.ended[i] = *pid;
+                pm.ended_at += 1;
+            }
+        }
+    }
+    let (ok, failed, late, slowest) = h.summary();
+    log.push(format!("[{}] power: drivers {}: {} of {} answered in time (slowest {} ms), {} failed, {} late; {} without the power contract",
+        if failed + late == 0 { " ok " } else { "warn" }, step.name(), ok, ok + failed + late, slowest, failed, late, without));
+    (h, log)
+}
+
+/// For `drivers`: whether `pid` took the power contract.
+pub fn pm_taken(pid: u32) -> bool { pid != 0 && PM.lock().takers.contains(&pid) }
+
+/// For `power status`: which running drivers take part in suspend and resume.
+pub fn pm_report() -> String {
+    let (with, without) = pm_members();
+    let names: Vec<&str> = with.iter().map(|m| m.1.as_str()).collect();
+    format!("power contract taken by {} driver(s){}{}; {} without (quiesced by the kernel)",
+        names.len(), if names.is_empty() { "" } else { ": " }, names.join(", "), without)
+}

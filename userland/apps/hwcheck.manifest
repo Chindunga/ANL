@@ -1,0 +1,7 @@
+name=hwcheck
+version=1.0.0
+abi=1
+kind=app
+title=Hardware Check
+summary=Checks each hardware category and writes a validation report
+permissions=system.info,network,files.write

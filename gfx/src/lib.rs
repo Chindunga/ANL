@@ -3,7 +3,10 @@ extern crate alloc;
 
 pub mod apps;
 pub mod canvas;
+pub mod centre;
 pub mod chrome;
+pub mod compositor;
+pub mod damage;
 pub mod desktop;
 pub mod icons;
 pub mod lock;
@@ -11,6 +14,12 @@ pub mod provider;
 pub mod sysui;
 pub mod text;
 pub mod theme;
+pub mod wire;
+pub mod remote;
+pub mod surfspec;
+/// The system-call table and constants (for the app-surface protocol, `CALL_SURFACE`).
+#[path = "../../abi/syscall.rs"]
+pub mod sysabi;
 mod task_manager;
 
 pub use canvas::{mix, rgb, Canvas, Color};

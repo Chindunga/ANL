@@ -1,38 +1,13 @@
-//! PS/2 mouse on the i8042 auxiliary port (IRQ12). Raw bytes are queued by
-//! the interrupt handler; the main loop assembles 3-byte packets.
-use spin::Mutex;
-use x86_64::instructions::port::Port;
+//! PS/2 mouse on the i8042 auxiliary port. The ring-3 `ps2` driver passes raw
+//! bytes on (`ups2`); the main loop assembles 3-byte packets.
+use crate::klock::Mutex;
 
 const CAP: usize = 256;
 struct Ring { buf: [u8; CAP], head: usize, tail: usize }
 static RAW: Mutex<Ring> = Mutex::new(Ring { buf: [0; CAP], head: 0, tail: 0 });
 static PKT: Mutex<([u8; 3], usize)> = Mutex::new(([0; 3], 0));
 
-fn wait_write() { let mut n = 0; while unsafe { Port::<u8>::new(0x64).read() } & 2 != 0 && n < 100_000 { n += 1; } }
-fn wait_read() -> bool { let mut n = 0; while unsafe { Port::<u8>::new(0x64).read() } & 1 == 0 { n += 1; if n > 100_000 { return false; } } true }
-fn cmd(c: u8) { wait_write(); unsafe { Port::<u8>::new(0x64).write(c) } }
-fn data_out(v: u8) { wait_write(); unsafe { Port::<u8>::new(0x60).write(v) } }
-fn data_in() -> Option<u8> { if wait_read() { Some(unsafe { Port::<u8>::new(0x60).read() }) } else { None } }
-
-fn aux(v: u8) -> bool { cmd(0xD4); data_out(v); data_in() == Some(0xFA) }
-
-/// Enables the aux port, its interrupt, and streaming. Returns true on ACK.
-pub fn init() -> bool {
-    cmd(0xA8);
-    cmd(0x20);
-    let cfg = data_in().unwrap_or(0x47);
-    cmd(0x60);
-    data_out((cfg | 0x02) & !0x20);
-    let a = aux(0xF6);
-    let b = aux(0xF4);
-    a && b
-}
-
-/// Called from IRQ12 (and from IRQ1 if the controller reports aux data).
-pub fn irq() {
-    let b = unsafe { Port::<u8>::new(0x60).read() };
-    push(b);
-}
+/// One byte from the ring-3 PS/2 driver (see `ups2`).
 pub fn push(b: u8) {
     let mut r = RAW.lock();
     let next = (r.head + 1) % CAP;

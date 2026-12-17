@@ -1,0 +1,5 @@
+[service]
+name = "db"
+exec = "/bin/sh"
+args = ["-c", "sleep 0.5; touch \"$INITD_NOTIFY\"; exec sleep 3600"]
+ready = "notify"

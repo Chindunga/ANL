@@ -68,13 +68,31 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         (m.name == app).then_some(Bundle { path, scope, m })
     }
 
+    /// Who signed the catalog package `app`, or the installed one: "AuroraOS" or a certified developer.
+    fn signed_by(&mut self, app: &str) -> Option<String> {
+        let key = self.host.signing_key()?;
+        let file = match self.find_bundle(app) {
+            Some(b) => { let c = if b.scope == Scope::User { self.cred() } else { Cred::KERNEL }; self.fs.read_file(&c, &format!("{}/Contents/package", b.path)).ok()? }
+            None => { let e = self.catalog().into_iter().find(|e| e.m.name == app)?; let c = self.cred(); self.fs.read_file(&c, &e.file).ok()? }
+        };
+        let p = apppkg::open(&key, &file).ok()?;
+        Some(match &p.developer { Some(d) => format!("{} (developer {}, certified by the AuroraOS build key)", d.display(), d.id), None => String::from("AuroraOS build key") })
+    }
+
     /// The bundle `run <app>` would start: your own, then the system's, then tools.
     pub fn find_bundle(&mut self, app: &str) -> Option<Bundle> {
         if app.is_empty() || app.contains('/') { return None; }
         let (c, home) = (self.cred(), self.me.home.clone());
-        self.read_bundle(&c, &format!("{}/Applications", home), app, Scope::User)
-            .or_else(|| self.read_bundle(&Cred::KERNEL, apppkg::APPS, app, Scope::System))
-            .or_else(|| self.read_bundle(&Cred::KERNEL, apppkg::TOOLS, app, Scope::Tool))
+        let user = format!("{}/Applications", home);
+        let find = |s: &mut Self| s.read_bundle(&c, &user, app, Scope::User)
+            .or_else(|| s.read_bundle(&Cred::KERNEL, apppkg::APPS, app, Scope::System))
+            .or_else(|| s.read_bundle(&Cred::KERNEL, apppkg::TOOLS, app, Scope::Tool));
+        if let Some(b) = find(self) { return Some(b); }
+        // Not there: an install may have been cut off mid-swap. Finish or undo it, then look again.
+        let mut notes = self.recover_installs(&user, &c);
+        notes.extend(self.recover_installs(apppkg::APPS, &Cred::KERNEL));
+        notes.extend(self.recover_installs(apppkg::TOOLS, &Cred::KERNEL));
+        if notes.is_empty() { None } else { find(self) }
     }
 
     /// Every bundle you can run, yours first.
@@ -83,6 +101,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let home = self.me.home.clone();
         for (dir, scope) in [(format!("{}/Applications", home), Scope::User), (apppkg::APPS.to_string(), Scope::System), (apppkg::TOOLS.to_string(), Scope::Tool)] {
             let c = if scope == Scope::User { self.cred() } else { Cred::KERNEL };
+            self.recover_installs(&dir, &c);
             for l in self.fs.list(&c, &dir).unwrap_or_default() {
                 if let Some(app) = l.name.strip_suffix(".app") {
                     if let Some(b) = self.read_bundle(&c, &dir, app, scope) { out.push(b); }
@@ -164,10 +183,42 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         }
     }
 
+    /// Finishes or undoes installs in `dir` that a power cut or crash interrupted. A staged bundle that is
+    /// complete (it has its receipt, written last) becomes the app if the app is missing; any other staged copy
+    /// is dropped. A kept old bundle comes back if the app is missing, and is dropped otherwise. Returns notes.
+    pub fn recover_installs(&mut self, dir: &str, c: &Cred) -> Vec<String> {
+        let mut notes = Vec::new();
+        let names: Vec<String> = self.fs.list(c, dir).unwrap_or_default().into_iter().map(|l| l.name).collect();
+        for (suffix, staged) in [(".staged", true), (".old", false)] {
+            for n in names.iter().filter(|n| n.starts_with('.') && n.ends_with(suffix)) {
+                let bundle_file = &n[1..n.len() - suffix.len()];
+                if !bundle_file.ends_with(".app") { continue; }
+                let (side, bundle) = (format!("{}/{}", dir, n), format!("{}/{}", dir, bundle_file));
+                let missing = self.fs.stat(c, &bundle).is_err();
+                let complete = !staged || self.fs.stat(c, &format!("{}/Contents/receipt", side)).is_ok();
+                if missing && complete && self.fs.rename(c, &side, &bundle).is_ok() {
+                    notes.push(format!("{} {} after an interrupted install", if staged { "finished installing" } else { "restored" }, bundle_file));
+                } else {
+                    let _ = self.fs.remove_tree(c, &side);
+                    notes.push(format!("dropped {} left by an interrupted install", n));
+                }
+            }
+        }
+        notes
+    }
+
     /// Verifies `file` and writes its bundle. Returns the manifest and where it went.
     pub fn install_package(&mut self, file: &[u8], system: bool, source: &str) -> Result<(Manifest, Scope), String> {
+        self.install_package_opts(file, system, source, false)
+    }
+
+    /// Like `install_package`; `rollback` lets an older version replace the installed one. The package being
+    /// replaced (another version) is kept in the new bundle as `Contents/previous`, for `pkg rollback`.
+    fn install_package_opts(&mut self, file: &[u8], system: bool, source: &str, rollback: bool) -> Result<(Manifest, Scope), String> {
         let key = self.host.signing_key().ok_or("no signing key on this host")?;
-        let m = apppkg::open(&key, file).map_err(|e| e.to_string())?.manifest;
+        let pkg = apppkg::open(&key, file).map_err(|e| e.to_string())?;
+        if let Some(why) = self.package_revoked(file, &pkg) { return Err(why); }
+        let (m, signer) = (pkg.manifest.clone(), pkg.signer());
         let scope = if m.kind == Kind::Tool { Scope::Tool } else if system { Scope::System } else { Scope::User };
         if scope != Scope::User && !self.me.admin {
             return Err(String::from(if scope == Scope::Tool { "only the admin can install command-line tools" } else { "only the admin can install for everyone" }));
@@ -175,19 +226,49 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let (dir, c) = self.scope_dir(scope);
         if scope == Scope::User { self.ensure_user_dirs(); }
         let old = self.read_bundle(&c, &dir, &m.name, scope).map(|b| b.m);
-        apppkg::upgrade_ok(old.as_ref(), &m).map_err(|e| e.to_string())?;
+        if !rollback { apppkg::upgrade_ok(old.as_ref(), &m).map_err(|e| e.to_string())?; }
+        // An installed app is only replaced by a package from the same signer.
+        if old.is_some() {
+            let bytes = self.fs.read_file(&c, &format!("{}/{}/Contents/package", dir, apppkg::bundle_name(&m.name))).unwrap_or_default();
+            if let Ok(was) = apppkg::open(&key, &bytes) {
+                if was.signer() != signer { return Err(format!("{} is installed from {}; this package is signed by {}", m.name, was.signer(), signer)); }
+            }
+        }
         let _ = self.mkdirs(&Cred::KERNEL, &dir);
         let bundle = format!("{}/{}", dir, apppkg::bundle_name(&m.name));
-        if self.fs.stat(&c, &bundle).is_ok() { self.fs.remove_tree(&c, &bundle).map_err(|e| e.as_str().to_string())?; }
+        // What to keep for a rollback: the replaced package if it is another version, else what it kept.
+        let previous = match &old {
+            Some(o) if o.version != m.version => self.fs.read_file(&c, &format!("{}/Contents/package", bundle)).ok(),
+            Some(_) => self.fs.read_file(&c, &format!("{}/Contents/previous", bundle)).ok(),
+            None => None,
+        };
+        // The new bundle is written beside the old one and swapped in by renames, so a power cut or a failed
+        // write leaves the old version or the new one, never neither (`recover_installs` finishes the swap).
+        self.recover_installs(&dir, &c);
+        let (staged, kept) = side_paths(&dir, &m.name);
+        let _ = self.fs.remove_tree(&c, &staged);
         let n = u16::from_le_bytes([file[4], file[5]]) as usize;
         let result = (|| -> Result<(), FsError> {
-            self.mkdirs(&c, &format!("{}/Contents/Resources", bundle))?;
-            self.fs.write_file(&c, &format!("{}/Contents/manifest", bundle), &file[6..6 + n], false)?;
-            self.fs.write_file(&c, &format!("{}/Contents/package", bundle), file, false)?;
+            self.mkdirs(&c, &format!("{}/Contents/Resources", staged))?;
+            self.fs.write_file(&c, &format!("{}/Contents/manifest", staged), &file[6..6 + n], false)?;
+            self.fs.write_file(&c, &format!("{}/Contents/package", staged), file, false)?;
+            if let Some(p) = &previous { self.fs.write_file(&c, &format!("{}/Contents/previous", staged), p, false)?; }
             let receipt = format!("name={}\nversion={}\nwhere={:?}\nsource={}\ninstalled-by={}\nat={}\n", m.name, m.version_text(), scope, source, self.me.name, self.host.epoch());
-            self.fs.write_file(&c, &format!("{}/Contents/receipt", bundle), receipt.as_bytes(), false)
+            // The receipt is written last: a staged bundle with one is complete.
+            self.fs.write_file(&c, &format!("{}/Contents/receipt", staged), receipt.as_bytes(), false)
         })();
-        if let Err(e) = result { let _ = self.fs.remove_tree(&c, &bundle); return Err(e.as_str().to_string()); }
+        if let Err(e) = result { let _ = self.fs.remove_tree(&c, &staged); return Err(e.as_str().to_string()); }
+        let swap = (|| -> Result<(), FsError> {
+            if self.fs.stat(&c, &bundle).is_ok() { let _ = self.fs.remove_tree(&c, &kept); self.fs.rename(&c, &bundle, &kept)?; }
+            self.fs.rename(&c, &staged, &bundle)
+        })();
+        if let Err(e) = swap {
+            // Put the old version back if it was moved aside.
+            if self.fs.stat(&c, &bundle).is_err() && self.fs.stat(&c, &kept).is_ok() { let _ = self.fs.rename(&c, &kept, &bundle); }
+            let _ = self.fs.remove_tree(&c, &staged);
+            return Err(e.as_str().to_string());
+        }
+        let _ = self.fs.remove_tree(&c, &kept);
         // A new version keeps only the grants it still asks for; new permissions start denied.
         for (uid, text) in self.all_grants() {
             let kept = apppkg::granted(&text, &m.name).and(m.perms);
@@ -279,6 +360,29 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         r.lines.extend(self.host.services());
     }
 
+    /// `services` lists; `services start|stop|restart <unit>` and `services reload` (admin) control initd.
+    pub fn services_call(&mut self, name: &str, a: &[&str], r: &mut Run) {
+        let (verb, unit) = match a {
+            [] => return self.services_report(r),
+            ["reload"] => ("reload", ""),
+            [v @ ("start" | "stop" | "restart"), u] => (*v, *u),
+            // Anyone may look: state, starts, health, limits and the unit's last exits.
+            ["status", u] => {
+                match self.host.service_control("status", u) {
+                    Ok(m) => r.lines.extend(m.lines().map(String::from)),
+                    Err(e) => r.lines.push(err(name, e)),
+                }
+                return;
+            }
+            _ => { r.lines.push(err(name, "use: services [status <unit> | start|stop|restart <unit> | reload]")); return; }
+        };
+        if !self.me.admin { r.lines.push(err(name, "only the admin can control services")); return; }
+        match self.host.service_control(verb, unit) {
+            Ok(m) => r.lines.push(format!("{}{}", style::OK, m)),
+            Err(e) => r.lines.push(err(name, e)),
+        }
+    }
+
     // ---------------------------------------------------------------- catalogs and `pkg`
 
     /// Verified packages in every catalog: system catalogs and `/media/*/Packages`.
@@ -312,6 +416,92 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             installed: installed.map(|b| (b.m.version_text(), b.scope != Scope::User)),
             update: installed.is_some_and(|b| b.m.version < m.version), source: source.to_string(),
         }
+    }
+
+    /// Package deltas in the catalogs: (header, file).
+    fn deltas(&mut self) -> Vec<(apppkg::delta::Header, String)> {
+        let mut dirs: Vec<String> = apppkg::CATALOGS.iter().map(|s| s.to_string()).collect();
+        for l in self.fs.list(&Cred::KERNEL, "/media").unwrap_or_default() { dirs.push(format!("/media/{}/Packages", l.name)); }
+        let mut out = Vec::new();
+        for d in dirs {
+            for l in self.fs.list(&Cred::KERNEL, &d).unwrap_or_default() {
+                if !l.name.ends_with(".aad") { continue; }
+                let file = format!("{}/{}", d, l.name);
+                let Ok(bytes) = self.fs.read_file(&Cred::KERNEL, &file) else { continue };
+                if let Ok((h, _)) = apppkg::delta::header(&bytes) { out.push((h, file)); }
+            }
+        }
+        out
+    }
+
+    /// Updates installed packages (all you may change, or only `only`) to the newest version in the catalogs.
+    /// A delta from the installed version is used when one reaches that version; the package it makes must
+    /// still be signed by the build key. Returns one line per package.
+    pub fn update_packages(&mut self, only: Option<&str>) -> Result<Vec<String>, String> {
+        let cat = self.catalog();
+        let deltas = self.deltas();
+        let mut lines = Vec::new();
+        let mut seen = Vec::new();
+        for b in self.installed_bundles() {
+            if only.is_some_and(|n| n != b.m.name) || seen.contains(&b.path) { continue; }
+            seen.push(b.path.clone());
+            let full = cat.iter().find(|e| e.m.name == b.m.name && e.m.version > b.m.version);
+            let delta = deltas.iter().filter(|(h, _)| h.name == b.m.name && h.from == b.m.version && h.to > b.m.version).max_by_key(|(h, _)| h.to);
+            let best = full.map(|e| e.m.version).max(delta.map(|(h, _)| h.to));
+            let Some(target) = best else { continue };
+            if b.scope != Scope::User && !self.me.admin {
+                lines.push(format!("{} {} can be updated to {}.{}.{} by the admin", b.m.name, b.m.version_text(), target.0, target.1, target.2));
+                continue;
+            }
+            let c = if b.scope == Scope::User { self.cred() } else { Cred::KERNEL };
+            let installed = self.fs.read_file(&c, &format!("{}/Contents/package", b.path)).map_err(|e| e.as_str().to_string())?;
+            let mut how = String::new();
+            let mut bytes = None;
+            if let Some((h, file)) = delta.filter(|(h, _)| h.to == target) {
+                let d = self.fs.read_file(&Cred::KERNEL, file).map_err(|e| e.as_str().to_string())?;
+                // The package a delta makes must be this app, signed by the build key, before it is used.
+                let key = self.host.signing_key().ok_or("no signing key on this host")?;
+                let made = apppkg::delta::apply(&installed, &d).and_then(|v| match apppkg::open(&key, &v) {
+                    Ok(p) if p.manifest.name == b.m.name && p.manifest.version == h.to => Ok(v),
+                    Ok(_) => Err("the delta makes another package than it names"),
+                    Err(e) => Err(e),
+                });
+                match made {
+                    Ok(v) => { how = format!("from a delta ({} bytes instead of {})", d.len(), h.target_len); bytes = Some(v); }
+                    Err(e) => how = format!("delta refused ({}); ", e),
+                }
+            }
+            let bytes = match bytes {
+                Some(v) => v,
+                None => {
+                    let Some(e) = full.filter(|e| e.m.version == target) else { lines.push(format!("{} not updated: {}no full package of {}.{}.{}", b.m.name, how, target.0, target.1, target.2)); continue };
+                    how.push_str("from the full package");
+                    self.fs.read_file(&Cred::KERNEL, &e.file).map_err(|x| x.as_str().to_string())?
+                }
+            };
+            // Anything the new version needs that is not installed comes first.
+            if let Ok(m) = apppkg::peek(&bytes) {
+                for r in &m.requires {
+                    if self.find_bundle(r).is_none() { self.install_from_catalog(r, b.scope != Scope::User)?; }
+                }
+            }
+            match self.install_package_opts(&bytes, b.scope != Scope::User, "update", false) {
+                Ok((m, _)) => lines.push(format!("updated {} {} -> {} {}", m.name, b.m.version_text(), m.version_text(), how)),
+                Err(e) => lines.push(format!("{} not updated: {}", b.m.name, e)),
+            }
+        }
+        if lines.is_empty() { lines.push(String::from(match only { Some(_) => "it is up to date", None => "everything is up to date" })); }
+        Ok(lines)
+    }
+
+    /// Goes back to the version an update or install replaced (kept in the bundle); doing it again goes forward.
+    pub fn rollback_package(&mut self, app: &str) -> Result<String, String> {
+        let b = self.find_bundle(app).ok_or("no such installed app")?;
+        if b.scope != Scope::User && !self.me.admin { return Err(String::from("only the admin can change apps installed for everyone")); }
+        let c = if b.scope == Scope::User { self.cred() } else { Cred::KERNEL };
+        let prev = self.fs.read_file(&c, &format!("{}/Contents/previous", b.path)).map_err(|_| format!("no earlier version of {} is kept", app))?;
+        let (m, _) = self.install_package_opts(&prev, b.scope != Scope::User, "rollback", true)?;
+        Ok(format!("{} rolled back from {} to {} (`pkg rollback {}` again returns to {})", m.name, b.m.version_text(), m.version_text(), m.name, b.m.version_text()))
     }
 
     pub fn software_rows(&mut self) -> Vec<PkgRow> {
@@ -369,6 +559,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                         r.lines.push(format!("  asks for:   {}", Perms(p.perms).list()));
                         r.lines.push(format!("  needs:      {}", if p.requires.is_empty() { String::from("nothing") } else { p.requires.join(", ") }));
                         r.lines.push(format!("  from:       {}", p.source));
+                        if let Some(by) = self.signed_by(n) { r.lines.push(format!("  signed by:  {}", by)); }
                         r.lines.push(format!("  installed:  {}", p.installed.map_or(String::from("no"), |(v, s)| format!("{} {}", v, if s { "for everyone" } else { "for you" }))));
                     }
                     None => r.lines.push(err(name, "no such package")),
@@ -382,7 +573,15 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 let Some(n) = args.get(1) else { self.need(&[], 1, name, r); return };
                 match self.remove_app(n) { Ok(m) => r.lines.push(format!("{}{}", style::OK, m)), Err(e) => r.lines.push(err(name, e)) }
             }
-            Some(_) => r.lines.push(err(name, "use list, search, info, install or remove")),
+            Some("update") => match self.update_packages(args.get(1).copied()) {
+                Ok(v) => for l in v { r.lines.push(format!("{}{}", style::OK, l)); },
+                Err(e) => r.lines.push(err(name, e)),
+            },
+            Some("rollback") => {
+                let Some(n) = args.get(1) else { self.need(&[], 1, name, r); return };
+                match self.rollback_package(n) { Ok(m) => r.lines.push(format!("{}{}", style::OK, m)), Err(e) => r.lines.push(err(name, e)) }
+            }
+            Some(_) => r.lines.push(err(name, "use list, search, info, install, remove, update or rollback")),
         }
     }
 
@@ -417,4 +616,11 @@ fn where_text(s: Scope) -> &'static str {
 fn pkg_line(p: &PkgRow) -> String {
     let state = match &p.installed { Some((v, s)) => format!("installed {} {}{}", v, if *s { "for everyone" } else { "for you" }, if p.update { ", update available" } else { "" }), None => String::from("not installed") };
     format!("  {:<15} {:<8} {:<5} {}  [{}]", p.name, p.version, if p.tool { "tool" } else { "app" }, p.summary, state)
+}
+
+/// Where an install writes the new bundle (`staged`) and keeps the replaced one (`kept`) for a moment: hidden
+/// names in the same folder, not ending in `.app`, so nothing lists them as apps.
+fn side_paths(dir: &str, app: &str) -> (String, String) {
+    let b = apppkg::bundle_name(app);
+    (format!("{}/.{}.staged", dir, b), format!("{}/.{}.old", dir, b))
 }

@@ -1,0 +1,8 @@
+shot 34-player-video
+host: video 100 presented, 0 dropped, max skew 36 ms, 0 audio underruns
+shot 35-player-audio
+host: wav (1, 2, 48000, 192000) 662658 frames
+host: audio out matches decoded track, SNR 124.4 dB over 3 s
+host: HDA avc.mp4 waveform 6.8 dB against FFmpeg
+host: HDA hevc-aac.mp4 waveform 104.7 dB against FFmpeg
+FAILURES: ['player: avc.mp4 had 0 underruns or excessive skew (67 ms)', 'player: hevc-aac.mp4 presented 10, dropped 8, expected 18 pictures (mediad: one step took 80 ms; mediad: one step took 460 ms; mediad: the sound position stood still for 90 ms)', 'player: hevc-aac.mp4 had 0 underruns or excessive skew (68 ms)', 'audio: HDA avc.mp4 waveform SNR 6.8 dB']

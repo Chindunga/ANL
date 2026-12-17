@@ -76,10 +76,12 @@ pub fn populate_fixture<D: BlockDevice>(fs: &mut AuraFs<D>) -> Result<()> {
 /// the installed ones, `/System/Library/Packages` the catalog shipped with the system.
 pub fn ensure_layout<D: BlockDevice>(fs: &mut AuraFs<D>) -> Result<()> {
     let k = aurafs::Cred::KERNEL;
-    for p in ["/System", "/System/Applications", "/System/Library", "/System/Library/Packages", "/Library", "/Library/Packages",
+    for p in ["/System", "/System/Applications", "/System/Library", "/System/Library/Packages", "/System/Library/Certificates", "/Library", "/Library/Packages", "/Library/LaunchDaemons",
               "/Applications", "/opt", "/opt/aura"] {
         if fs.stat(&k, p).is_err() { fs.provision_dir(p, 0, Sphere::System)?; }
     }
+    // WireGuard configurations hold private keys: a private folder of the admin's, so nobody else reads them.
+    if fs.stat(&k, crate::VPN_DIR).is_err() { fs.provision_dir(crate::VPN_DIR, 0, Sphere::Private)?; }
     for app in crate::apps::BUILT_IN {
         let mut b = String::from("/System/Applications/"); b.push_str(app); b.push_str(".app");
         for d in [b.clone(), b.clone() + "/Contents"] { if fs.stat(&k, &d).is_err() { fs.provision_dir(&d, 0, Sphere::System)?; } }

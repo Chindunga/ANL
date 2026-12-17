@@ -1,0 +1,8 @@
+[package]
+name = "coredump"
+version = "0.1.0"
+edition = "2021"
+description = "ELF core files for crashed AuroraOS programs (no_std + alloc), in the x86-64 Linux layout so gdb and readelf read them"
+license = "MIT OR Apache-2.0"
+
+[dependencies]

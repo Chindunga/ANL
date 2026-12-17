@@ -1,0 +1,4 @@
+target/aurafs-data-vol.img: AuraFS 32 MiB, 7858 of 8192 blocks free
+host aurafs cat: written through fsd
+host aurafs check: target/aurafs-data-vol.img: clean after in-memory replay (0 replayed, 43 directories, 16 files, 335 blocks used)
+AURAFS DATA SMOKE PASSED

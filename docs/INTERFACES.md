@@ -1,0 +1,100 @@
+# Interface inventory
+
+Roadmap Phase 0 deliverable. Each interface below is listed with where it is defined, how it is versioned, who
+uses it, and what tests it. Status as of commit `675281b` plus the main merge, 16 December 2026.
+
+**Stability classes:**
+
+- **Public:** programs built separately from the kernel may depend on it. Changes follow the
+  compatibility rules in [SYSCALLS.md](SYSCALLS.md): calls are added, never renumbered or redefined, and
+  callers check the version.
+- **Internal:** the kernel and one ring-3 service share it, built from the same tree. Each side checks an
+  exact version number. A mismatch refuses the connection; neither side tries to work around it.
+- **On-disk:** persistent formats. Old data must stay readable, or the format must be migrated explicitly.
+
+## 1. Kernel system calls
+
+| Interface | Defined in | Version | Stability | Consumers | Tests |
+|---|---|---|---|---|---|
+| System-call table: 75 calls (29 process, 13 memory, 11 IPC, 13 driver, 4 service, 3 time, 2 console) | `abi/syscall.rs` (`SYSCALLS` table, `since()`, `filter_class()`) | ABI 1.15 (`ABI_MINOR`) | Public, except driver calls (driver grant only) | `userland/src/lib.rs`, aush, every program | `aush` host tests on the table; `aurora-abidoc` (10) generates [SYSCALLS.md](SYSCALLS.md); QEMU `sysfuzz` (`abiconf`: 449 checks, `abiold`: 27 checks of frozen ABI 1.0/1.1 behaviour) and `prism` |
+| Error codes (`Errno`) and the historic `u64::MAX` failure of pre-1.1 calls | `abi/syscall.rs` | with the ABI | Public | as above | as above |
+| Console ABI (`abi`, console read/write) | `abi/console.rs` | reports `ABI_MINOR` | Public | runtime, aush | QEMU `accessibility` (console ABI checks) |
+| ELF loading (static and static-PIE) | `abi/elf.rs` | none (format fixed by ELF) | Public | kernel loader; host fuzzer | `fuzz` target `elf` |
+| Process trace records (`SYS_TRACE`) | `abi/syscall.rs` (`TraceRecord`) | ABI 1.14 | Public | `trace` program | QEMU `process` |
+| Clock page (vDSO-like data page) | `abi/syscall.rs` | ABI 1.7 | Public | runtime `clock_page()` | QEMU `prism` |
+| App surfaces (`CALL_SURFACE`: create, commit with changed rectangles, destroy; input as `SURF_MSG` messages from pid 0) | `abi/syscall.rs`, `kernel/src/surface.rs`, runtime `surface_*` | ABI 1.15 | Public | `surfdemo` | QEMU `display` (`app_surfaces`); `aurora-preview damage` |
+
+**Gaps:** the 1.0 to 1.15 history is recorded in `since()`, but no test runs an old binary against a new
+kernel (roadmap 6.3). Extensible structures (trace records, crash reports) carry no per-structure version.
+
+## 2. Kernel and ring-3 service protocols (internal)
+
+Shared memory plus `msg_send`/doorbell, one control block per service. Lengths and offsets from the service
+are untrusted, and the kernel clips and checks them.
+
+| Interface | Defined in | Version | Peer | Tests |
+|---|---|---|---|---|
+| Desktop control block, commands and outcomes | `abi/deskipc.rs`, `gfx/src/remote.rs` | 4 (2: damage rectangles; 3: program windows; 4: `wake`, when the desktop next needs a tick, and the `Visual` effect) | `desktopd` | `aurora-gfx` round-trip test; QEMU main, sessions, task-manager, accessibility |
+| Desktop session calls (`Provider`, 42 methods) | `gfx/src/provider.rs`, `gfx/src/wire.rs` | with deskipc | kernel answers for `desktopd` | `aurora-gfx` wire tests (mock provider) |
+| File-system service | `abi/fsipc.rs` | 1 | `fsd` (one per foreign volume) | `aurora-vfs` (32); QEMU storage, hotswap |
+| Network service | `abi/netipc.rs` | 1 | `netd` | `netproto` (38), `wgproto` (8); QEMU firewall, vpn, main (DHCP/DNS/HTTP) |
+| Media decoder | `abi/mediaipc.rs` | 1 | `mediad` | `aurora-media` (12); QEMU player, main |
+| Power port | `abi/poweripc.rs` | 1 | `powerd` | `powerd` scenarios (13); QEMU main (sleep/wake) |
+| Service manager messages (`svc`: ready, client, text requests) | `userland/src/lib.rs` (`svc`), `initd/src/aurora.rs` | none (text verbs) | initd, notifyd, logd, configd, echod | `initd` (58); QEMU services |
+
+The IPC contract (limits, byte budgets, timeouts, handle transfer, peer termination, protocol versions and the
+`svc` grammar, version 1, with its `version` request) is [IPC.md](IPC.md). Since ABI 1.18 queued IPC bytes are
+charged to their writer (4 MiB per account, 16 MiB in all).
+
+## 3. Driver interfaces (ring-3 drivers, driver grant required)
+
+| Interface | Defined in | Stability | Consumers | Tests |
+|---|---|---|---|---|
+| Device access: `dev`, `cfg`, `map`, `dma`, `phys`, `pio`, interrupts (`uirq`) | `abi/syscall.rs` (driver class), `kernel/src/udrv.rs`, `kernel/src/uirq.rs` | Internal to signed drivers | every driver in `userland/src/bin` | QEMU per driver; `iommu` |
+| Screen handoff `screen` op 0 (map), 1 (bounding damage), 2 (shown), 3 (damage rectangles one by one) | `kernel/src/udrv.rs`, `userland/src/lib.rs` (`drv::damage`, `drv::damage_next`) | Op 1 kept for older drivers | virtio-gpu (op 3), radeon-rv100 (op 1) | QEMU display, radeon, main |
+| Mailboxes: `nic`, `blk`, `snd`, `usb` (op 0 registers a DMA mailbox) | `kernel/src/udrv.rs`, `kernel/src/ublk.rs`, `usnd.rs`, `uusb.rs`, `drivers/nic.rs` | Internal | e1000, rtl8139, virtio-net; ahci, nvme; hda; xhci, ehci, uhci | QEMU storage, nic-vendors, player, main |
+| Character devices (LPT, COM2) and PS/2 | `kernel/src/uchr.rs`, `ups2.rs` | Internal | lpt, uart, ps2 | QEMU main |
+| Driver packages `.adp` (metadata, PCI match, signature over name and body) | `drvpack/src/lib.rs`, [DRIVERS.md](DRIVERS.md) | On-media format | driver store at boot | `aurora-drvpack` (4); QEMU nic-vendors |
+
+**Gaps:** mailbox layouts are documented only in code comments. No interface states what a driver may still
+touch after its grant is revoked mid-transfer (roadmap 7.2). The device lifecycle states are implicit
+(roadmap 9.1).
+
+## 4. On-disk and on-media formats
+
+| Format | Defined in | Version | Tests |
+|---|---|---|---|
+| AuraFS volume (superblock `AURAFS\0\x01`) | `aurafs/src/lib.rs` | 3; shared volumes 4 | `aurafs` (43), `aurafs-tool`; QEMU aurafs-data, fde, main |
+| AuraFS journal (`AURAJNL1`) and extended attributes (`AXA1`) | `aurafs/src/lib.rs` | 1 | `aurafs` host tests (journal replay) |
+| Full-disk encryption of AuraFS volumes | `aurafs/src/fde.rs`, [AURAFS.md](AURAFS.md) | per volume header | `aurafs`; QEMU fde |
+| Backup store (`/Aurora Backups/<name>`: key, objects, snapshots) | `vfs/src/backup.rs` | implicit | `aurora-vfs`, `aush`; QEMU backup |
+| Application packages (`AAP1`) and deltas (`AAD1`) | `apppkg/src/lib.rs`, `apppkg/src/delta.rs`, [APP-PACKAGES.md](APP-PACKAGES.md) | magic only | `apppkg` (20); QEMU app-permissions; fuzz `packages` |
+| Installation media (GPT, FAT32 ESP, `MANIFEST.txt`, enrollment hashes) | `scripts/make-media.sh` | none | QEMU every boot |
+| Service units (TOML) | `initd/src/unit.rs`, `userland/units/*.toml`, [SERVICES.md](SERVICES.md) | none | `initd` |
+| Crash reports and core dumps (ELF `ET_CORE`) | `kernel/src/proc.rs`, `coredump/src/lib.rs` | none | `coredump` (4, readelf and gdb); QEMU process |
+| WireGuard configuration (wg-quick subset) | `wgproto/src/lib.rs` (`parse_conf`) | n/a | `wgproto`; QEMU vpn |
+| Foreign file systems read and written by `fsd` | `vfs/src` | external formats | `aurora-vfs`; fuzz `fs_image` |
+
+**Gaps:** the backup store, unit files, crash reports and media layout have no format version field. AuraFS
+has no migration test from version 2 or 3 images made by older builds (roadmap 8.1).
+
+## 5. Shell and user-facing command surface
+
+| Interface | Defined in | Stability | Tests |
+|---|---|---|---|
+| Aura Shell commands (`calls` lists them) | `aush/src/lib.rs`, `aush/src/apps.rs` | Unversioned; scripts in QEMU tests depend on output wording | `aush` (53); every QEMU suite |
+| Kernel console commands (`hw.rs`: `cpu`, `net`, `drivers`, ...) | `kernel/src/hw.rs` | Unversioned, diagnostic | QEMU main |
+| Test-log lines the harness matches (`frame:`, `wm:`, `crash|`, ...) | many | Internal to `scripts/qemu-test.py` | the harness itself |
+
+**Gap:** nothing separates diagnostic output from stable output, so rewording a message can break a QEMU check
+(roadmap 14.3).
+
+## 6. Not yet defined
+
+These interfaces the roadmap calls for do not exist yet:
+
+- application SDK: window, surface, input and widget APIs for third-party programs (roadmap 11.2);
+- application surfaces with shared buffers and acquire/submit/release (graphics stage 5);
+- clipboard and drag and drop (roadmap 11.3);
+- an application-facing socket permission model beyond the manifest sandbox (roadmap 10.1);
+- IPv6 and TLS.

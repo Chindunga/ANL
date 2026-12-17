@@ -1,0 +1,233 @@
+# Kernel invariants: locks, interrupts, memory
+
+Roadmap Phase 1 / Sprint 2, "memory-management and SMP audit". This page
+records the rules the kernel relies on but the compiler does not check. Each
+rule names how it was verified. A change that breaks one of these rules is an
+S1 bug (see [RISKS.md](RISKS.md)).
+
+Audit started 2026-12-16. It covers `proc.rs`, `smp.rs`, `paging.rs`,
+`heap.rs`, `udrv.rs`, `uirq.rs`, `arch/idt.rs` and `arch/pic.rs`. Not yet
+audited: `chan.rs`, `shm.rs`, `swap.rs` internals, `video.rs`, the service
+ports.
+
+## 1. Locks
+
+The kernel has 44 `spin::Mutex` statics. None of them is re-entrant, and none
+disables interrupts by itself.
+
+### Lock order
+
+Take locks only in this order (left before right). A lock not listed is a
+leaf: hold no other lock while it is held.
+
+```
+LIST (udrv, kernel task only)
+  └─ SCHED (proc)
+       ├─ GRANTS (udrv)
+       ├─ FRAMES / POOL / RAM (paging)
+       ├─ swap STATE
+       └─ heap INNER, SLABS          (any allocation)
+PICS (pic) – leaf, interrupts off
+```
+
+- **SCHED → GRANTS.** The syscall gate checks grants with SCHED held
+  (`udrv::granted`). Code that holds `GRANTS` must not call into `proc`.
+  Verified by reading `udrv.rs`: every `GRANTS.lock()` is a short closure
+  with no `proc::` call.
+- **LIST → SCHED.** `Drivers::stop`, `watch` (via `revive`) and `report`
+  call `proc::alive`, `proc::end` and `proc::wake_latency` with `LIST` held.
+  This is safe only because `LIST` is used solely by the kernel task and never
+  under SCHED. Verified: all 12 `LIST.lock()` sites are kernel-task paths, and
+  `is_driver` is called only from the main loop (`main.rs`).
+  **Do not take `LIST` from the syscall gate or an interrupt.**
+- **Everything → heap.** Any code may allocate with any lock held. So the
+  heap code must take no other lock and never call out. Verified: `heap.rs`
+  calls nothing outside itself.
+
+### Interrupt context
+
+An interrupt handler may take a lock only with `try_lock`, or a lock that
+everyone else takes with interrupts off.
+
+| Handler | Locks | Rule kept by |
+|---|---|---|
+| keyboard, mouse, PIC lines | `PICS` (eoi), `SCHED.try_lock` (nudge) | `set_mask` callers use `without_interrupts`; `nudge` parks the wake-up when SCHED is busy |
+| MSI vectors (`uirq::vector`) | atomics, `SCHED.try_lock` | — |
+| flush IPI | none | — |
+| reschedule IPI | `SCHED.try_lock` | — |
+| timer tick | SCHED (with interrupts off, in the switch path) | the kernel task never holds SCHED with interrupts on |
+| page fault from ring 3 | SCHED, paging, heap | ring-3 code holds no kernel lock |
+| page fault from ring 0 | none (`NotMine` → panic) | the kernel never touches user virtual addresses (see §2) |
+
+### Lending CPU 0
+
+`doze()` lets user programs run on CPU 0 while the kernel task waits. A
+program on CPU 0 may then take any lock, with interrupts off, in its system
+calls. So **the kernel task must hold no spin lock when it calls `doze()` or
+`lend()`**, or CPU 0 deadlocks: the program spins and the kernel task cannot
+run to release the lock. Verified 2026-12-16 by a scan of every `doze`/`lend`
+call site for live guard bindings: none found. Since 2026-12-16 test images
+(`test-serial`) also check it at run time: `klock::Mutex` counts the spin
+locks each CPU holds, and `doze`/`lend` log `lockcheck:` and count a
+violation if CPU 0 holds any. `cpu` shows the count ("CPU 0 lent with a spin
+lock held N"); the main QEMU run fails if N ≠ 0. Production builds use
+`spin::Mutex` directly, with no count.
+
+**Violation found and fixed (2026-12-16):** `pwrport` started `powerd`, at
+boot and on restart, inside `Port::start` while its caller held the `PORT`
+lock. The start loop dozes until `powerd` names its control block. The
+earlier scan missed this because the guard was bound in the caller. The wait
+now runs in `launch()` with no lock held. `adopt()` takes the lock only to
+record the new process.
+
+## 2. User memory
+
+- The kernel never dereferences a user virtual address. `copy_in`,
+  `copy_out` and `user_bytes` translate each address through the process's
+  page tables and access the physical frame (identity mapped). A missing page
+  makes the call fail with `Fault`; it never page-faults in ring 0.
+- `Space::user_buffer` fills untouched mmap pages and brings swapped pages
+  back before a call uses a buffer. It needs SCHED held. Every caller is in the
+  syscall gate.
+- Byte-at-a-time translation in `copy_in`/`copy_out` is correct but slow.
+  Translating per page is a safe optimisation.
+
+## 3. Address-space aliasing
+
+`Task::sp()` and `sp_mut()` turn the task's `Space` (or a thread's shared
+`Space` pointer) into `&'static` references through raw pointers.
+`Space::user_buffer` casts `&self` to `&mut`. Rust's borrow checker therefore
+does **not** protect a `Space`. The protection is:
+
+- **Invariant S-1:** a `Space` is read or written only with SCHED held,
+  except the kernel task's limbo and deferred-free paths, which run after a
+  TLB shootdown and also take SCHED.
+
+This pattern is undefined behaviour in Rust's model. Today it relies on the
+compiler not reordering across the lock. Removing it means giving `Space` an
+owning handle that is borrowed only from the SCHED guard. That is a refactor
+of about 60 call sites, tracked as risk R-16.
+
+## 4. TLB shootdown
+
+Frames that leave a running address space wait in limbo until a shootdown
+confirms every other CPU has flushed.
+
+- `smp::shootdown` raises a generation number and sends the flush IPI. Each
+  CPU records the generation it read *before* flushing. The caller waits until
+  every online CPU's recorded generation is at least its own.
+- **Fixed 2026-12-16:** the shootdown counted acknowledgements globally. A
+  late answer to a shootdown that had timed out was counted for the next one.
+  That one could then report success, and free limbo frames, before a CPU had
+  flushed. That CPU could then use a stale translation into a reused frame.
+  `cpu` now reports `TLB shootdowns N (M unanswered)`. The main QEMU run fails
+  if M ≠ 0.
+- **Fixed 2026-12-16 (shared memory):** `munmap` of a shared-object region
+  of a multi-threaded process dropped the object reference at once. If that
+  was the last reference to an unlinked object, its frames were freed before
+  the shootdown, while another CPU could still write through its cached
+  translation. The reference is now dropped in `flush_later`, after the
+  shootdown, like private frames (`Space.later_shm`). If the shootdown is not
+  answered, the reference is kept until the process ends, so the frames leak
+  rather than being reused.
+- Callers: only the kernel task (`serve_memory_of`, `serve_swap`). Two
+  shootdowns never overlap. The generation scheme would stay correct if they
+  did.
+
+## 5. Driver memory after the driver ends
+
+- **Invariant D-1:** a driver's DMA buffers (held in its `Space`) are not
+  reused until (a) bus mastering is off, (b) the IOMMU has confirmed the
+  device is blocked, when there is one, and (c) 50 ms have passed for writes
+  already posted. `proc::collect` parks the space in `DMA_QUARANTINE`.
+  `release_quarantine` frees it on the kernel task. See
+  [DMA-POSTURE.md](DMA-POSTURE.md). Added 2026-12-16; before that, the space
+  was freed right after bus mastering was cleared.
+
+## 6. Open items
+
+| Item | Status |
+|---|---|
+| Debug-build lock-held counter to check §1 "lending CPU 0" at run time | Done in test images (`klock.rs`) |
+| Audit `chan.rs`, `shm.rs`, `swap.rs`, `video.rs`, service ports | Done, see §7 |
+| Concurrency stress test: many threads of one process mapping, unmapping and paging out on all CPUs | `threadmem`: 3 workers mapping, filling, checking and unmapping while the main thread pages out (memory suite) |
+| Replace raw-pointer `Space` access (S-1) | Not started (R-16) |
+
+## 7. Object audit (2026-12-16)
+
+| File | Result |
+|---|---|
+| `shm.rs` | One fix: a shared object's last reference was dropped before the TLB shootdown on `munmap` (§4). Names are scoped by uid; the admin may open any by name. Frames are zeroed when allocated. |
+| `chan.rs` | Two fixes. (1) An endpoint sent through its own channel, or a ring of channels each carrying the next one's end, stayed open after its handles were closed. Nothing could read it again, and it counted against the system-wide limit of 256 channels, so one process could use up IPC for everyone. `collect_unreachable` now closes ends that no handle table can reach. It runs when a process ends and before a new channel is refused at the limit. Test: `chantest` makes 300 such channels. (2) `close_end` recursed once per channel queued in the next. A chain of 256 nested the same depth on the kernel stack. It now uses a work list. |
+| `swap.rs` | No defect. Each cluster is sealed with a per-boot key and a random nonce; its id, never reused in a boot, is the associated data, so one cluster cannot stand in for another. Limbo frames are freed only by `flush_later` or when the space ends. |
+| `video.rs` | No defect. Rectangles are clamped to both the canvas and the framebuffer; any magnifier factor ≥ 1 stays in bounds. |
+| `ufs.rs` (fsd port) | One fix: while waiting for an answer the kernel task serves `fsd`'s sector transfers, and each transfer reset the stall timer. A parser looping on a crafted foreign volume could hold the kernel task forever. One request may now move at most 4× the partition plus 32 MiB, within 5 minutes; past that `fsd` is ended (and restarted on the next request). Lengths read from `fsd` are capped (`RESP_MAX`, `FILE_MAX`); transfers are checked against the partition and `IO_MAX`. |
+| `udesk.rs` (desktop port) | No defect. Rectangles from `desktopd` are clamped to the picture and empty ones skipped before copying; presentation clamps again. Picture size is capped by `SCREEN_MAX_SIDE`. |
+| `ublk.rs` (block port) | No defect. Requests are range-checked; waits have timeouts and notice a driver that ended. The `IO` lock is held while spinning on the driver, but nothing under it dozes. |
+| `pwrport.rs` (powerd port) | One fix (§1: start without the lock). The control block is accepted only with the right magic and version. |
+| `usnd.rs`, `uchr.rs`, `player.rs` | No defect. Ring positions from the drivers and `mediad` are taken modulo the ring size; a producer more than one ring ahead is resynchronised; driver log text is reduced to printable ASCII before it is cut, so a cut cannot split a character; Player pictures are capped (`PICTURE_MAX_SIDE`, `PICTURE_MAX_PIXELS`) before the copy; sound is moved only up to the ring size. |
+
+Per-user quota (added 2026-12-16): a channel counts against the user who made
+it (for a socket connection, the connector). An account (uid ≥ 1000) may hold
+at most `USER_CHANNELS` = 128, half the system-wide limit; the admin and the
+system services are held only by that limit. Risk R-17 is reduced; a QEMU test
+at the quota is still missing.
+
+## 8. Crash records
+
+Since 2026-12-16 a kernel panic prints, after the message and source location, one context line: the CPU and
+how many are online, uptime, the kernel image address (KASLR moves it each boot), the task running on that CPU
+(read with `try_lock`, so a panic under the scheduler lock reports "unknown" instead of hanging) and, in test
+images, the spin locks held on that CPU. Example from the `hardening` suite:
+`panic context: cpu 0 of 2, uptime 21590 ms, kernel image at 0x1c2ac000, running pid 0 (kernel), 0 spin lock(s) held`.
+Still missing: a stack trace, and stopping the other CPUs.
+
+## 9. Watchdog
+
+`watchdog.rs`, checked on every CPU 0 timer tick from the start of the kernel loop:
+
+| Condition | Threshold | Report |
+|---|---|---|
+| Kernel task busy: no loop pass and no doze | 5 s | `[warn] watchdog: kernel task busy N ms without a pause in <phase>, at <rip> (image <base> + <offset>)` |
+| Kernel loop waiting: no pass although it dozes | 30 s | `[warn] watchdog: kernel loop waiting N ms in <phase>` |
+| Application CPU without a timer tick | 3 s | `[warn] watchdog: cpu C has had no timer tick for N ms` |
+
+The report runs in the interrupt: no allocation, no locks, written straight to the UART. The end of a
+kernel-task stall is logged (serial and the kernel log) at the next loop pass; the end of a CPU stall at
+the next tick that sees it. The loop phase names one of 13 steps of the main loop. The image offset can be
+looked up in the kernel ELF's symbol table. CPUs being parked for sleep are not checked.
+The watchdog only reports: there is nothing above a stuck kernel task to restart it. Counts are shown by
+the `cpu` command. Tested by `kselftest hang` and `kselftest wedge-cpu` (test images, hardening suite).
+
+## 10. Interrupt storms
+
+A ring-3 driver's device interrupts through one MSI or MSI-X vector, delivered to CPU 0 (`uirq.rs`). The
+handler counts messages per vector per 10 ms tick. At 1000 it flags a storm, and the kernel loop
+(`udrv::police_irqs`, driver-requests phase) stops the device's messages: it clears the MSI enable bit or
+sets the MSI-X function mask, for 100 ms. Five storms within 10 s leave them off until the driver
+restarts. Ring-3 drivers also wake on a timer, so a held device is served more slowly, not dropped. Legacy
+INTx lines need none of this: the handler masks the line until a driver on it sleeps.
+Known gap: a resume from S3 reprograms MSI (`rearm`) and so lifts a permanent hold.
+
+## 11. Fault injection
+
+`faultinj.rs`, test images only: production builds compile every check to `false`. Command:
+`kselftest fault <point> <every> <count> [program]` fails every `every`-th call at a point, `count` times;
+`fault off` stops all points and `fault status` shows the counts and the frames in use.
+
+| Point | Fails | Error path exercised |
+|---|---|---|
+| `frame` | every fallible frame allocation (`paging::try_frame`, `frame_nowait`): program loading, page tables, mmap, shared memory, swap-in | `run` reports the allocation failure; mmap and shm return `NoMem` |
+| `chan` | channel and pipe creation | `NoMem` to the caller |
+| `spawn` | process creation | `run` reports the failure |
+| `pagein` | a user page fault, as if the frame pool were empty (optionally for one program) | retry; after 2 s the program is ended as out of memory |
+
+Page-table frames the kernel needs for itself (`paging::frame`) are not injected: a failure there is a panic
+by design. The `faults` QEMU suite (`ONLY=faults`) checks that each point fails cleanly. It also checks that
+the machine works normally afterwards and that frame use returns to its value before the faults.
+
+Driver-facing: `kselftest freeze <pid>` / `thaw <pid>` stop and continue any process. The faults suite
+freezes the root disk's AHCI driver. The block layer (`ublk.rs`) gives up on a request after 10 s (30 s for
+flush and trim), ends the driver and resends the request to its replacement. The watchdog reports the
+stall meanwhile, because the kernel task waits for its disk by spinning.
+

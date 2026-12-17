@@ -1,327 +1,278 @@
-//! Media playback in the kernel: decoding (aurora-media), the HD Audio
-//! stream, and audio-clocked video presentation.
+//! The Player's kernel side: the sound card and the screen.
 //!
-//! Clock: with a sound card, the clock is the number of 48 kHz sample frames
-//! the HDA stream has consumed (LPIB), so pictures follow what is actually
-//! heard. Without one, the 100 Hz system timer stands in.
-use crate::drivers::hda::Hda;
+//! Files are parsed and decoded outside the kernel, in `mediad` (see `abi/mediaipc.rs` and
+//! `userland/src/bin/mediad.rs`): one process per opened file, under the media account, with a system-call
+//! filter that leaves it the console, memory and messages. The kernel copies the file in, then on every
+//! pass of the desktop loop moves whole pages of sound from `mediad`'s ring to the HD Audio stream, carries
+//! out the stream operations it asks for, and takes the newest picture. A file that breaks a decoder ends
+//! `mediad`, not the kernel: the Player shows an error.
+use crate::usnd::Hda;
+use crate::proc;
+use crate::proc::sysabi;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use media::sync::{samples_to_us, AvSync};
-use media::{Media, RATE};
+use core::mem::offset_of;
+use core::sync::atomic::Ordering;
 
-pub const BARS: usize = 32;
+#[path = "../../abi/mediaipc.rs"]
+pub mod ipc;
+use ipc::Ctl;
+
+pub const BARS: usize = ipc::BARS;
+/// The media account: owns no files, and its processes count against the user memory budget like any other.
+pub const MEDIA_UID: u32 = 902;
+/// Pages `mediad` may map: its heap, the file, the sound ring and two picture slots.
+const MAP_LIMIT_PAGES: u64 = 32768;
+const OPEN_WAIT_MS: u64 = 5_000;
+const PARSE_WAIT_MS: u64 = 60_000;
+
+/// What the event loop hands to the desktop after one step.
+/// `frame`: the newest picture, still in `mediad`'s slot: (address there, width, height). It is copied straight
+/// to where it is shown (see `udesk::Screen::media_tick`), then handed back with [`Playback::release`].
+pub struct Step { pub frame: Option<(u64, usize, usize)>, pub pos_ms: u64, pub levels: Option<[f32; BARS]> }
 
 pub struct Playback {
     pub path: String,
-    file: Vec<u8>,
-    m: Media,
-    sync: Option<AvSync>,
-    cursor: usize,
+    pid: u32,
+    ctl: u64,
     pub playing: bool,
     pub ended: bool,
-    /// Timer clock (no sound card): accumulated microseconds and the tick it resumed at.
-    t_acc_us: u64,
-    t_from_ms: Option<u64>,
-    uses_hda: bool,
-    hda_base: u64,
-    last_levels_ms: u64,
     pub log: Vec<String>,
     pub error: Option<String>,
-    native_started: bool,
     pub audio_failed: bool,
-    frame_buf: Vec<u32>,
-    still_label: Option<String>,
-    /// Start on the first step, i.e. once the Player window is on screen.
-    pub armed: bool,
+    video: String,
+    audio: String,
+    dur_ms: u64,
+    flags: u32,
+    presented: u64,
+    dropped: u64,
+    pos_ms: u64,
+    frame_seen: u32,
+    log_seen: u32,
+    levels_seen: u32,
+    sink_seen: u32,
+    cmd_seq: u32,
+    /// Play/pause presses not yet handed to `mediad`, and whether one is waiting for its answer.
+    toggles: u32,
+    asked: bool,
+    ring_rd: u64,
+    /// When the last step ran and how many slow passes were logged (diagnostics: a long desktop pass delays pictures).
+    last_step: u64,
+    gap_notes: u32,
+    gone: bool,
 }
 
-/// What the event loop hands to the desktop after one step.
-pub struct Step { pub frame: Option<(Vec<u32>, usize, usize)>, pub pos_ms: u64, pub levels: Option<[f32; BARS]> }
+fn now_ms() -> u64 { crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10 }
 
-fn khz(r: u32) -> String { if r % 1000 == 0 { format!("{} kHz", r / 1000) } else { format!("{}.{} kHz", r / 1000, (r % 1000) / 100) } }
-fn chans(c: u16) -> &'static str { match c { 1 => "mono", 2 => "stereo", _ => "multichannel" } }
+/// Waits (letting interrupts and other CPUs run) until `done` or `ms` pass.
+/// The kernel task serves `pid`'s memory requests meanwhile (the desktop loop that normally does is waiting here).
+fn wait_until(pid: u32, ms: u64, mut done: impl FnMut() -> bool) -> bool {
+    let t0 = now_ms();
+    loop {
+        proc::serve_memory_only(pid);
+        if done() { return true; }
+        if now_ms().saturating_sub(t0) > ms { return false; }
+        proc::doze();
+    }
+}
+
+fn read_ctl(pid: u32, at: u64) -> Option<Ctl> {
+    let mut raw = [0u8; core::mem::size_of::<Ctl>()];
+    if !proc::peek(pid, at, &mut raw) { return None; }
+    // Every bit pattern is a valid Ctl: it holds only integers, floats and byte arrays.
+    let c: Ctl = unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const Ctl) };
+    (c.magic == ipc::MAGIC && c.version == ipc::VERSION).then_some(c)
+}
 
 impl Playback {
-    pub fn open(path: &str, file: Vec<u8>) -> Result<Playback, String> {
-        let name = path.rsplit('/').next().unwrap_or(path);
-        let m = Media::open(&file, name).map_err(|e| match e {
-            media::Error::Format(s) => String::from(s),
-            media::Error::Unsupported(s) => format!("not supported: {}", s),
-            media::Error::Truncated => String::from("the file is cut short"),
-        })?;
-        let sync = m.video.as_ref().map(|v| AvSync::new(v.frame_us, v.frames.len()));
-        let still_label = m.still.as_ref().map(|i| format!("{} {}x{}", m.kind.label(), i.w, i.h));
-        Ok(Playback { path: String::from(path), file, m, sync, cursor: 0, playing: false, ended: false,
-            t_acc_us: 0, t_from_ms: None, uses_hda: false, hda_base: 0, last_levels_ms: 0, log: Vec::new(),
-            error: None, native_started: false, audio_failed: false, frame_buf: Vec::new(), still_label, armed: false })
-    }
-
-    pub fn duration_ms(&self) -> u64 { self.m.duration_ms() }
-
-    pub fn video_text(&self) -> String {
-        if let Some(label) = &self.still_label { return label.clone(); }
-        if let Some(video) = &self.m.native_video { return video.description(); }
-        match &self.m.video {
-            Some(v) => {
-                let fps100 = if v.frame_us > 0 { 100_000_000 / v.frame_us } else { 0 };
-                let fps = if fps100 % 100 == 0 { format!("{}", fps100 / 100) } else { format!("{}.{:02}", fps100 / 100, fps100 % 100) };
-                format!("{} {}x{}, {} fps", v.codec_name(), v.width, v.height, fps)
+    /// Starts `mediad` for `file` and waits until it has parsed it.
+    pub fn open(path: &str, file: Vec<u8>, image: &[u8], hda: Option<&mut Hda>) -> Result<Playback, String> {
+        if file.is_empty() { return Err(String::from("the file is empty")); }
+        if file.len() as u64 > ipc::FILE_MAX { return Err(format!("the file is larger than the decoder takes ({} MiB)", ipc::FILE_MAX >> 20)); }
+        let pid = proc::spawn_held("mediad", image, MEDIA_UID, "media").map_err(|e| format!("the decoder did not start: {}", e))?;
+        proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC, None);
+        proc::set_map_limit(pid, MAP_LIMIT_PAGES);
+        // Pictures are due on time: ahead of ordinary programs, never real-time.
+        proc::set_prio(pid, sysabi::PRIO_HIGH);
+        proc::mark_service(pid);
+        proc::release(pid);
+        let mut pb = Playback { path: String::from(path), pid, ctl: 0, playing: false, ended: false, log: Vec::new(), error: None,
+            audio_failed: false, video: String::new(), audio: String::new(), dur_ms: 0, flags: 0, presented: 0, dropped: 0, pos_ms: 0,
+            frame_seen: 0, log_seen: 0, levels_seen: 0, sink_seen: 0, cmd_seq: 0, toggles: 0, asked: false, ring_rd: 0, last_step: 0, gap_notes: 0, gone: false };
+        // The path as mediad names the file in its log lines (the end of it, if it is too long for one message).
+        let name = path.as_bytes();
+        let name = &name[name.len().saturating_sub(sysabi::MSG_MAX - 9)..];
+        let mut msg = Vec::with_capacity(sysabi::MSG_MAX);
+        msg.push(ipc::MSG_OPEN);
+        msg.extend_from_slice(&(file.len() as u64).to_le_bytes());
+        msg.extend_from_slice(name);
+        if !proc::kernel_send(pid, &msg) { return Err(String::from("the decoder did not take the file")); }
+        // mediad names its control block once it has mapped the file buffer.
+        let mut ctl = 0;
+        wait_until(pid, OPEN_WAIT_MS, || {
+            for l in proc::take_lines(pid) {
+                if let Some(h) = l.strip_prefix("mediad: ctl 0x") { ctl = u64::from_str_radix(h.trim(), 16).unwrap_or(0); }
             }
-            None => String::new(),
+            ctl != 0 || !proc::alive(pid)
+        });
+        let c = (ctl != 0).then(|| read_ctl(pid, ctl)).flatten().ok_or_else(|| String::from("the decoder did not answer"))?;
+        if c.state != ipc::STATE_BUFFER || c.file_cap != file.len() as u64 { return Err(String::from("the decoder made no room for the file")); }
+        pb.ctl = ctl;
+        if !proc::poke(pid, c.file_addr, &file) { return Err(String::from("the file could not be handed to the decoder")); }
+        drop(file);
+        pb.put(offset_of!(Ctl, hda_ready), &(hda.as_ref().is_some_and(|h| h.ready()) as u32).to_le_bytes());
+        proc::kernel_send(pid, &[ipc::MSG_GO]);
+        let mut last = None;
+        wait_until(pid, PARSE_WAIT_MS, || {
+            last = read_ctl(pid, ctl);
+            last.as_ref().is_none_or(|c| c.state == ipc::STATE_OPENED || c.state == ipc::STATE_FAILED) || !proc::alive(pid)
+        });
+        let c = last.ok_or_else(|| String::from("the decoder ended while reading the file"))?;
+        match c.state {
+            ipc::STATE_OPENED => {}
+            ipc::STATE_FAILED => return Err(String::from(ipc::text(&c.error))),
+            _ => return Err(String::from(if proc::alive(pid) { "the decoder took too long to read the file" } else { "the decoder ended while reading the file" })),
         }
-    }
-    pub fn audio_text(&self) -> String {
-        if self.audio_failed { return String::from("AAC track could not be decoded"); }
-        if let Some(a) = self.m.native_video.as_ref().and_then(|v| v.audio.as_ref()) {
-            let (rate, ch) = a.source();
-            return format!("AAC-LC {} {}, played at 48 kHz stereo", khz(rate), chans(ch));
-        }
-        if self.m.native_video.as_ref().is_some_and(|v| v.has_muted_audio) {
-            return String::from("MP4 audio track not decoded");
-        }
-        let (rate, ch, codec) = self.m.source;
-        if self.m.audio.is_empty() { return String::from("No sound track"); }
-        let conv = if rate == RATE && ch == 2 { String::new() } else { String::from(", played at 48 kHz stereo") };
-        format!("{} {} {}{}", codec, khz(rate), chans(ch), conv)
+        pb.video = String::from(ipc::text(&c.video_text));
+        pb.audio = String::from(ipc::text(&c.audio_text));
+        pb.dur_ms = c.dur_ms;
+        pb.flags = c.flags;
+        Ok(pb)
     }
 
-    pub fn native_video(&self) -> bool { self.m.native_video.is_some() }
-    pub fn native_audio(&self) -> bool {
-        self.m.native_video.as_ref().is_some_and(|v| v.audio.is_some())
+    pub fn pid(&self) -> u32 { self.pid }
+    pub fn duration_ms(&self) -> u64 { self.dur_ms }
+    pub fn video_text(&self) -> String { self.video.clone() }
+    pub fn audio_text(&self) -> String { if self.audio_failed { String::from("AAC track could not be decoded") } else { self.audio.clone() } }
+    pub fn native_video(&self) -> bool { self.flags & ipc::FLAG_NATIVE_VIDEO != 0 }
+    pub fn native_audio(&self) -> bool { self.flags & ipc::FLAG_NATIVE_AUDIO != 0 }
+
+    fn put(&self, off: usize, bytes: &[u8]) -> bool { proc::poke(self.pid, self.ctl + off as u64, bytes) }
+
+    /// Play or pause (handed to mediad on the next step).
+    pub fn toggle(&mut self, _hda: Option<&mut Hda>, _now_ms: u64) {
+        if self.gone || self.error.is_some() { return; }
+        self.toggles = (self.toggles + 1).min(2);
     }
 
-    /// Starts (or restarts after the end) playback.
-    pub fn start(&mut self, hda: Option<&mut Hda>, now_ms: u64) {
-        if self.ended { self.rewind(); }
-        if self.native_video() {
-            self.playing = true;
-            if self.native_started {
-                match hda {
-                    Some(h) if self.uses_hda => { self.fill_native(h, now_ms); if self.uses_hda { h.start(); } }
-                    _ => { self.uses_hda = false; self.t_from_ms = Some(now_ms); }
-                }
-            }
-            return;
-        }
-        match hda {
-            Some(h) if h.ready() && !self.m.audio.is_empty() => {
-                self.uses_hda = true;
-                self.fill(h);
-                h.start();
-            }
-            _ => {
-                self.uses_hda = false;
-                if !self.native_video() || self.native_started { self.t_from_ms = Some(now_ms); }
-            }
-        }
-        self.playing = true;
-    }
-
-    fn rewind(&mut self) {
-        self.cursor = 0; self.ended = false; self.t_acc_us = 0; self.t_from_ms = None; self.hda_base = 0;
-        if let Some(s) = self.sync.as_mut() { *s = AvSync::new(s.frame_us, s.frames); }
-        if let Some(v) = self.m.native_video.as_mut() {
-            v.rewind();
-            if let Some(a) = v.audio.as_mut() { a.rewind(); }
-            self.native_started = false;
-            self.audio_failed = false;
-            self.uses_hda = false;
-        }
-    }
-
-    pub fn pause(&mut self, hda: Option<&mut Hda>, now_ms: u64) {
-        if !self.playing { return; }
-        if self.uses_hda {
-            if let Some(h) = hda {
-                h.pause();
-                self.hda_base += h.played();
-                h.stop();
-                self.t_acc_us = samples_to_us(self.hda_base);
-                if let Some(a) = self.m.native_video.as_mut().and_then(|v| v.audio.as_mut()) {
-                    if !a.resume_at(self.hda_base) {
-                        self.uses_hda = false;
-                        self.audio_failed = true;
-                    }
-                } else {
-                    self.cursor = (self.hda_base as usize * 2).min(self.m.audio.len());
-                }
-            }
-            self.t_from_ms = None;
-        } else if let Some(t) = self.t_from_ms.take() { self.t_acc_us += now_ms.saturating_sub(t) * 1000; }
-        self.playing = false;
-    }
-
-    pub fn toggle(&mut self, hda: Option<&mut Hda>, now_ms: u64) {
-        if self.still_label.is_some() || self.error.is_some() { return; }
-        if self.armed { self.armed = false; return; }
-        if self.playing { self.pause(hda, now_ms) } else { self.start(hda, now_ms) }
-    }
-
-    /// Stops for good (window closed); the sound card is rewound.
+    /// Stops for good (window closed): the decoder ends and the sound card is rewound.
     pub fn stop(&mut self, hda: Option<&mut Hda>) {
-        if self.uses_hda { if let Some(h) = hda { h.stop(); } }
+        if let Some(h) = hda { if h.running() { h.stop(); } }
+        self.end_decoder();
         self.playing = false;
     }
 
-    fn fill(&mut self, h: &mut Hda) {
-        let a = &self.m.audio;
-        let cur = &mut self.cursor;
-        h.feed(&mut |buf: &mut [i16]| {
-            let n = buf.len().min(a.len().saturating_sub(*cur));
-            buf[..n].copy_from_slice(&a[*cur..*cur + n]);
-            *cur += n;
-            n
-        });
+    fn end_decoder(&mut self) {
+        if !self.gone && proc::alive(self.pid) { let _ = proc::end(self.pid, 0, true); }
+        self.gone = true;
     }
 
-    fn clock_us(&mut self, hda: Option<&mut Hda>, now_ms: u64) -> u64 {
-        if self.uses_hda { return samples_to_us(self.hda_base + hda.map_or(0, |h| h.played())); }
-        self.t_acc_us + self.t_from_ms.map(|t| now_ms.saturating_sub(t) * 1000).unwrap_or(0)
-    }
-
-    fn fill_native(&mut self, h: &mut Hda, now_ms: u64) {
-        let a = self.m.native_video.as_mut().unwrap().audio.as_mut().unwrap();
-        let mut failure = false;
-        h.feed_pages(media::mp4audio::QUEUE_PAGES, &mut |buf| {
-            if failure { return 0; }
-            match a.read(&self.file, buf) {
-                Ok(n) => n,
-                Err(_) => { failure = true; 0 }
-            }
-        });
-        if failure {
-            self.t_acc_us = samples_to_us(self.hda_base + h.played());
-            h.stop();
-            self.uses_hda = false;
-            self.audio_failed = true;
-            self.t_from_ms = Some(now_ms);
-            self.log.push(format!("player: AAC track failed {}; continuing with system timer", self.path));
-        }
-    }
-
-    /// One event-loop step: keeps the DMA ring full, reads the clock and
-    /// decodes the picture that is due.
+    /// One pass of the desktop loop: sound to the card, stream operations, the newest picture, status.
     pub fn step(&mut self, mut hda: Option<&mut Hda>, now_ms: u64) -> Step {
-        if self.still_label.is_some() {
-            self.armed = false;
-            let frame = self.m.still.take().map(|i| (i.px, i.w as usize, i.h as usize));
-            return Step { frame, pos_ms: 0, levels: None };
+        let idle = Step { frame: None, pos_ms: self.pos_ms, levels: None };
+        if self.gone { return idle; }
+        if self.playing && self.last_step != 0 && now_ms - self.last_step > 80 && self.gap_notes < 6 {
+            self.gap_notes += 1;
+            self.log.push(format!("player: {} ms between two passes of the desktop loop", now_ms - self.last_step));
         }
-        if self.armed { self.armed = false; self.start(hda.as_deref_mut(), now_ms); }
-        if self.native_video() { return self.step_native(hda, now_ms); }
-        if self.playing && self.uses_hda { if let Some(h) = hda.as_deref_mut() { self.fill(h); } }
-        let clock = self.clock_us(hda.as_deref_mut(), now_ms);
-        let dur_us = self.duration_ms() * 1000;
+        self.last_step = now_ms;
+        let Some(c) = (if proc::alive(self.pid) { read_ctl(self.pid, self.ctl) } else { None }) else {
+            self.log.push(format!("player: the decoder (pid {}) ended; playback of {} stopped", self.pid, self.path));
+            self.error = Some(String::from("the decoder stopped"));
+            if let Some(h) = hda.as_deref_mut() { if h.running() { h.stop(); } }
+            self.playing = false;
+            self.gone = true;
+            return idle;
+        };
+        // Sound first, so a stream that starts has its first pages.
+        if let Some(h) = hda.as_deref_mut() { self.move_sound(h, c.ring_wr, c.ring_addr); }
+        if c.sink_seq != self.sink_seen {
+            if let Some(h) = hda.as_deref_mut() {
+                match c.sink_op {
+                    ipc::SINK_START => h.start(),
+                    ipc::SINK_PAUSE => h.pause(),
+                    ipc::SINK_STOP => { h.stop(); self.ring_rd = c.ring_wr; }
+                    _ => {}
+                }
+            } else if c.sink_op == ipc::SINK_STOP { self.ring_rd = c.ring_wr; }
+            self.sink_seen = c.sink_seq;
+        }
+        let (played, underruns) = match hda.as_deref_mut() { Some(h) => (h.played(), h.underruns), None => (0, 0) };
+        self.put(offset_of!(Ctl, ring_rd), &self.ring_rd.to_le_bytes());
+        self.put(offset_of!(Ctl, played), &played.to_le_bytes());
+        self.put(offset_of!(Ctl, underruns), &underruns.to_le_bytes());
+        if self.put(offset_of!(Ctl, sink_ack), &self.sink_seen.to_le_bytes()) && c.sink_ack != self.sink_seen {
+            proc::kernel_send(self.pid, &[ipc::MSG_WAKE]);
+        }
+        // The newest picture.
         let mut frame = None;
-        if let (Some(s), Some(v)) = (self.sync.as_mut(), self.m.video.as_ref()) {
-            if let Some(i) = s.due(clock.min(dur_us)) {
-                match v.frame(&self.file, i) {
-                    Ok(img) => {
-                        self.frame_buf.clear();
-                        self.frame_buf.extend_from_slice(&img.px);
-                        frame = Some((core::mem::take(&mut self.frame_buf), img.w as usize, img.h as usize));
-                    }
-                    Err(e) => if self.log.len() < 4 { self.log.push(format!("player: frame {}: {:?}", i, e)); },
-                }
+        if c.frame_seq != self.frame_seen {
+            let (w, h) = (c.frame_w, c.frame_h);
+            let px = w as u64 * h as u64;
+            if w > 0 && h > 0 && w <= ipc::PICTURE_MAX_SIDE && h <= ipc::PICTURE_MAX_SIDE && px <= ipc::PICTURE_MAX_PIXELS {
+                frame = Some((c.slot_addr[(c.frame_seq % 2) as usize], w as usize, h as usize));
             }
+            self.frame_seen = c.frame_seq;
+            // Taken at once unless there is a picture to copy (then once it is copied: `release`).
+            if frame.is_none() { self.release(); }
         }
-        let mut levels = None;
-        if self.m.video.is_none() && now_ms >= self.last_levels_ms + 40 {
-            self.last_levels_ms = now_ms;
-            let mut l = [0f32; BARS];
-            let pos = (clock as u128 * RATE as u128 / 1_000_000) as usize; // frames
-            let win = RATE as usize / 30;
-            for (k, out) in l.iter_mut().enumerate() {
-                let end = pos.saturating_sub((BARS - 1 - k) * win);
-                let start = end.saturating_sub(win);
-                let (a, b) = ((start * 2).min(self.m.audio.len()), (end * 2).min(self.m.audio.len()));
-                if b > a {
-                    let mut acc = 0f64;
-                    for &x in self.m.audio[a..b].iter().step_by(4) { acc += (x as f64) * (x as f64); }
-                    let rms = libm::sqrt(acc / ((b - a) / 4).max(1) as f64) / 32768.0;
-                    *out = ((rms * 3.2) as f32).min(1.0);
-                }
-            }
-            levels = Some(l);
+        // Log lines.
+        if c.log_seq.wrapping_sub(self.log_seen) > ipc::LOGS as u32 { self.log_seen = c.log_seq.wrapping_sub(ipc::LOGS as u32); }
+        while self.log_seen != c.log_seq {
+            self.log.push(String::from(ipc::text(&c.log[self.log_seen as usize % ipc::LOGS])));
+            self.log_seen = self.log_seen.wrapping_add(1);
         }
-        if self.playing && clock >= dur_us {
-            self.ended = true;
-            let stats = self.sync.as_ref().map(|s| format!("{} frames presented, {} dropped, max A/V skew {} ms, ", s.presented, s.dropped, s.max_skew_us / 1000)).unwrap_or_default();
-            let src = match (self.uses_hda, hda.as_deref()) {
-                (true, Some(h)) => format!("HD Audio stream position, {} underruns", h.underruns),
-                _ => String::from("system timer"),
-            };
-            self.log.push(format!("player: finished {}: {}clock {} ms ({})", self.path, stats, clock / 1000, src));
-            self.stop(hda);
+        self.put(offset_of!(Ctl, log_taken), &self.log_seen.to_le_bytes());
+        let levels = (c.levels_seq != self.levels_seen).then(|| { self.levels_seen = c.levels_seq; c.levels });
+        // Commands: one at a time, each answered before the next goes.
+        if self.asked && c.cmd_ack == self.cmd_seq { self.asked = false; }
+        if !self.asked && self.toggles > 0 && c.cmd_ack == self.cmd_seq {
+            self.toggles -= 1;
+            self.cmd_seq = self.cmd_seq.wrapping_add(1);
+            self.put(offset_of!(Ctl, cmd), &ipc::CMD_TOGGLE.to_le_bytes());
+            self.put(offset_of!(Ctl, cmd_seq), &self.cmd_seq.to_le_bytes());
+            proc::kernel_send(self.pid, &[ipc::MSG_WAKE]);
+            self.asked = true;
         }
-        Step { frame, pos_ms: (clock / 1000).min(self.duration_ms()), levels }
+        self.playing = c.playing != 0;
+        self.ended = c.ended != 0;
+        self.presented = c.presented;
+        self.dropped = c.dropped;
+        self.audio_failed = c.audio_failed != 0;
+        self.pos_ms = c.pos_ms;
+        if c.has_error != 0 && self.error.is_none() { self.error = Some(String::from(ipc::text(&c.error))); }
+        Step { frame, pos_ms: c.pos_ms, levels }
     }
 
-    fn step_native(&mut self, mut hda: Option<&mut Hda>, now_ms: u64) -> Step {
-        let mut frame = None;
-        let mut position = 0;
-        let duration = self.duration_ms();
-        if self.playing {
-            let result = (|| {
-                if self.uses_hda { if let Some(h) = hda.as_deref_mut() { self.fill_native(h, now_ms); } }
-                let v = self.m.native_video.as_mut().unwrap();
-                v.pump(&self.file)?;
-                if v.ready() && !self.native_started {
-                    self.native_started = true;
-                    self.t_from_ms = Some(now_ms);
-                    if let Some(h) = hda.as_deref_mut().filter(|h| h.ready() && v.audio.is_some()) {
-                        self.uses_hda = true;
-                        self.fill_native(h, now_ms);
-                        if self.uses_hda { h.start(); }
-                    }
-                }
-                let clock = self.clock_us(hda.as_deref_mut(), now_ms);
-                let v = self.m.native_video.as_mut().unwrap();
-                if v.due(clock) {
-                    frame = v.present(clock, core::mem::take(&mut self.frame_buf))?
-                        .map(|i| (i.px, i.w as usize, i.h as usize));
-                }
-                Ok(clock)
-            })();
-            match result {
-                Err(e) => {
-                    let detail = match e {
-                        media::Error::Format(s) => String::from(s),
-                        media::Error::Unsupported(s) => s,
-                        media::Error::Truncated => String::from("the file is cut short"),
-                    };
-                    self.log.push(format!("player: failed {}: {detail}", self.path));
-                    self.error = Some(detail);
-                    self.stop(hda.as_deref_mut());
-                }
-                Ok(clock) => {
-                    position = clock;
-                    let v = self.m.native_video.as_ref().unwrap();
-                    if v.finished() && clock >= duration * 1000 {
-                        let src = match (self.uses_hda, hda.as_deref()) {
-                            (true, Some(h)) => format!("HD Audio stream position, {} underruns", h.underruns),
-                            _ => String::from("system timer"),
-                        };
-                        self.log.push(format!("player: finished {}: {} frames presented, {} dropped, max presentation delay {} ms, clock {} ms ({})",
-                            self.path, v.presented, v.dropped, v.max_skew_us / 1000, clock / 1000, src));
-                        self.stop(hda.as_deref_mut());
-                        self.ended = true;
-                    }
-                }
-            }
-        } else { position = self.clock_us(hda, now_ms); }
-        let pos_ms = if self.ended { duration } else { (position / 1000).min(duration) };
-        Step { frame, pos_ms, levels: None }
+    /// Moves whole pages from mediad's sound ring to the card, as far as both allow.
+    fn move_sound(&mut self, h: &mut Hda, wr: u64, ring: u64) {
+        if wr < self.ring_rd || wr - self.ring_rd > ipc::RING_BYTES { self.ring_rd = wr; return; }
+        let pages = ((wr - self.ring_rd) / 4096) as usize;
+        if pages == 0 { return; }
+        let (pid, mut rd) = (self.pid, self.ring_rd);
+        let limit = h.queued_pages() + pages;
+        h.feed_pages(limit, &mut |buf: &mut [i16]| {
+            let want = (buf.len() * 2) as u64;
+            let n = want.min(wr - rd);
+            if n == 0 { return 0; }
+            let bytes = unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, n as usize) };
+            // The ring may wrap inside this piece.
+            let at = rd % ipc::RING_BYTES;
+            let first = n.min(ipc::RING_BYTES - at) as usize;
+            if !proc::peek(pid, ring + at, &mut bytes[..first]) { return 0; }
+            if first < n as usize && !proc::peek(pid, ring, &mut bytes[first..]) { return 0; }
+            rd += n;
+            (n / 2) as usize
+        });
+        self.ring_rd = rd;
     }
 
-    pub fn stats(&self) -> (u64, u64) {
-        if self.still_label.is_some() { return (u64::from(self.m.still.is_none()), 0); }
-        if let Some(v) = &self.m.native_video { return (v.presented, v.dropped); }
-        self.sync.as_ref().map(|s| (s.presented, s.dropped)).unwrap_or((0, 0))
-    }
-    pub fn recycle(&mut self, buf: Vec<u32>) {
-        if self.still_label.is_none() { self.frame_buf = buf; }
-    }
+    pub fn stats(&self) -> (u64, u64) { (self.presented, self.dropped) }
+    /// The picture of the last step has been copied: `mediad` may write its slot again.
+    pub fn release(&mut self) { self.put(offset_of!(Ctl, frame_taken), &self.frame_seen.to_le_bytes()); }
+}
+
+impl Drop for Playback {
+    fn drop(&mut self) { self.end_decoder(); }
 }

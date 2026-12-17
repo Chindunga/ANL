@@ -1,0 +1,13 @@
+[package]
+name = "initd"
+version = "0.1.0"
+edition = "2021"
+description = "Unified init and service-management core for a custom Rust OS (no_std + alloc)"
+
+[lib]
+name = "initd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hostinit"
+path = "src/bin/hostinit.rs"

@@ -20,6 +20,8 @@
 extern crate alloc;
 
 pub mod apfs;
+pub mod aura;
+pub mod backup;
 pub mod exfat;
 pub mod ext;
 pub mod fat;
@@ -41,6 +43,9 @@ pub use aurafs::{normalize, AuraFs, BlockDevice, Cred, FsError, Listing, NodeKin
 
 /// Where foreign volumes appear.
 pub const MEDIA: &str = "/media";
+/// The only files the system writes on a boot partition (mounted read-only): the screen-mode setting the kernel
+/// reads before it chooses the mode.
+pub const BOOT_SETTINGS: &[&str] = &["/aurora/display.conf"];
 /// Saved access rules, one line per volume: `<key> everyone|admin|user:<uid>`.
 pub const VOLUMES_FILE: &str = "/etc/aura/volumes";
 
@@ -58,6 +63,10 @@ pub trait Sectors {
     fn flush(&mut self) -> Result<()> { Ok(()) }
     /// Re-initialises the controller after sleep; false if it did not return.
     fn restart(&mut self) -> bool { true }
+    /// Discards sectors `lba..lba + count` (TRIM); see [`BlockDevice::discard`].
+    fn discard_sectors(&mut self, _lba: u64, _count: u64) -> Result<()> { Err(FsError::Unsupported) }
+    /// See [`BlockDevice::health`].
+    fn health(&mut self) -> Option<Vec<String>> { None }
 }
 
 /// 512-byte sector view of a 4 KiB [`BlockDevice`], with a one-block cache.
@@ -105,6 +114,15 @@ impl<B: BlockDevice> Sectors for Blocks<B> {
         Ok(())
     }
     fn flush(&mut self) -> Result<()> { self.inner.flush() }
+    /// Only whole 4 KiB blocks inside the range are discarded.
+    fn discard_sectors(&mut self, lba: u64, count: u64) -> Result<()> {
+        let (first, end) = (lba.div_ceil(PER), (lba + count) / PER);
+        if lba + count > self.sector_count() { return Err(FsError::Io); }
+        if end <= first { return Ok(()); }
+        if self.cached.is_some_and(|b| b >= first && b < end) { self.cached = None; }
+        self.inner.discard(first, end - first)
+    }
+    fn health(&mut self) -> Option<Vec<String>> { self.inner.health() }
 }
 
 /// A disk shared by several partitions (each mount holds a clone).
@@ -117,23 +135,37 @@ impl<S: Sectors> Sectors for Shared<S> {
     fn write_sectors(&mut self, lba: u64, b: &[u8]) -> Result<()> { self.0.borrow_mut().write_sectors(lba, b) }
     fn flush(&mut self) -> Result<()> { self.0.borrow_mut().flush() }
     fn restart(&mut self) -> bool { self.0.borrow_mut().restart() }
+    fn discard_sectors(&mut self, lba: u64, count: u64) -> Result<()> { self.0.borrow_mut().discard_sectors(lba, count) }
+    fn health(&mut self) -> Option<Vec<String>> { self.0.borrow_mut().health() }
 }
 
 /// A partition: sectors `start..start + count` of the disk below.
 #[derive(Clone)]
 pub struct Partition<S: Sectors> { pub disk: S, pub start: u64, pub count: u64 }
+impl<S: Sectors> Partition<S> {
+    /// The disk address of `lba..lba + n` in the partition, if it lies inside it (a partition table on an
+    /// untrusted disk can name any start and size, so every sum is checked).
+    fn at(&self, lba: u64, n: u64) -> Result<u64> {
+        if lba.checked_add(n).is_none_or(|end| end > self.count) { return Err(FsError::Io); }
+        self.start.checked_add(lba).ok_or(FsError::Io)
+    }
+}
 impl<S: Sectors> Sectors for Partition<S> {
     fn sector_count(&self) -> u64 { self.count }
     fn read_sectors(&mut self, lba: u64, b: &mut [u8]) -> Result<()> {
-        if lba + (b.len() / SECTOR) as u64 > self.count { return Err(FsError::Io); }
-        self.disk.read_sectors(self.start + lba, b)
+        let at = self.at(lba, (b.len() / SECTOR) as u64)?;
+        self.disk.read_sectors(at, b)
     }
     fn write_sectors(&mut self, lba: u64, b: &[u8]) -> Result<()> {
-        if lba + (b.len() / SECTOR) as u64 > self.count { return Err(FsError::Io); }
-        self.disk.write_sectors(self.start + lba, b)
+        let at = self.at(lba, (b.len() / SECTOR) as u64)?;
+        self.disk.write_sectors(at, b)
     }
     fn flush(&mut self) -> Result<()> { self.disk.flush() }
     fn restart(&mut self) -> bool { self.disk.restart() }
+    fn discard_sectors(&mut self, lba: u64, count: u64) -> Result<()> {
+        let at = self.at(lba, count)?;
+        self.disk.discard_sectors(at, count)
+    }
 }
 
 /// In-memory sectors (tests, host tools).
@@ -184,6 +216,16 @@ pub trait Volume {
     fn restart(&mut self) -> bool { true }
     /// Consistency check; returns problems found (empty = clean).
     fn check(&mut self) -> Result<Vec<String>> { Ok(Vec::new()) }
+    /// Fixes what [`Volume::check`] finds, where the format allows it; returns what was changed.
+    fn repair(&mut self) -> Result<Vec<String>> { Err(FsError::Unsupported) }
+    /// Discards the free space on the device (TRIM); returns (blocks, ranges).
+    fn trim(&mut self) -> Result<(u64, u64)> { Err(FsError::Unsupported) }
+    /// Background work (a key rotation); true while there is more to do.
+    fn maintain(&mut self) -> bool { false }
+    /// Key management, for an encrypted volume.
+    fn crypto(&mut self) -> Option<&mut dyn aura::Crypto> { None }
+    /// Unmounts an encrypted volume back to its locked state (None for any other volume).
+    fn relock(self: Box<Self>) -> Option<Box<dyn aura::Lockbox>> { None }
 }
 
 /// Who may use a foreign volume. The admin always may.
@@ -239,7 +281,7 @@ pub fn slug(label: &str, fallback: &str) -> String {
 
 /// File systems AuroraOS can open, as named by [`part::identify`].
 pub fn readable(kind: &str) -> bool {
-    matches!(kind, "FAT12" | "FAT16" | "FAT32" | "exFAT" | "ext2" | "ext3" | "ext4" | "NTFS" | "APFS" | "ISO 9660")
+    matches!(kind, "FAT12" | "FAT16" | "FAT32" | "exFAT" | "ext2" | "ext3" | "ext4" | "NTFS" | "APFS" | "ISO 9660" | "AuraFS")
 }
 
 /// Opens the file system `kind` on `dev`. An APFS container gives one
@@ -257,6 +299,7 @@ pub fn open_volumes<S: Sectors + Clone + 'static>(dev: S, kind: &str, ro: bool, 
         }
         "NTFS" => one(Box::new(ntfs::Ntfs::mount(dev)?)),
         "ISO 9660" => one(Box::new(iso::Iso::mount(dev)?)),
+        "AuraFS" => one(Box::new(aura::AuraVol::mount_plain(dev, 0)?)),
         "APFS" => {
             let (vols, skipped) = apfs::open(dev)?;
             for s in skipped { notes.push(format!("APFS volume \"{}\" is encrypted or sealed (not readable)", s)); }
@@ -272,6 +315,31 @@ enum At { Root, Media, Vol(usize, String) }
 pub struct Vfs<D: BlockDevice> {
     pub root: AuraFs<D>,
     pub mounts: Vec<Mount>,
+    /// Encrypted partitions not unlocked yet: (source, e.g. "ahci1p2", and the partition).
+    pub locked: Vec<(String, Box<dyn aura::Lockbox>)>,
+    /// Blank partitions the admin may make encrypted volumes: (source, partition).
+    pub spare: Vec<(String, Box<dyn aura::Blank>)>,
+    /// Whole disks other than the system disk, by device name (for health reports and removal).
+    pub disks: Vec<(String, Box<dyn Sectors>)>,
+    /// The kernel's page cache, if it has one: files held there (because they are mapped) are read from it and
+    /// kept up to date by every write, so `read`, `put` and mappings see the same bytes.
+    pub cache: Option<&'static dyn PageCache>,
+}
+
+/// Whether volume source `s` ("nvme1n1", "nvme1n1p2") lives on disk `disk`.
+fn on_disk(s: &str, disk: &str) -> bool {
+    s == disk || s.strip_prefix(disk).and_then(|r| r.strip_prefix('p')).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Files the page cache holds, by normalised absolute path. The file system still does every permission check:
+/// a read goes to the volume first and only its bytes are replaced from the cache.
+pub trait PageCache {
+    /// The cached contents of `path`, if the cache holds it.
+    fn read(&self, path: &str) -> Option<Vec<u8>>;
+    /// `path` was written (replaced, or `append`ed to) with `data`.
+    fn wrote(&self, path: &str, data: &[u8], append: bool);
+    /// `path`, or everything under it, was removed or renamed: drop it from the cache.
+    fn gone(&self, path: &str);
 }
 
 impl<D: BlockDevice> Deref for Vfs<D> { type Target = AuraFs<D>; fn deref(&self) -> &AuraFs<D> { &self.root } }
@@ -282,7 +350,54 @@ fn dir_listing(name: &str, a: Access) -> Listing {
 }
 
 impl<D: BlockDevice> Vfs<D> {
-    pub fn new(root: AuraFs<D>) -> Self { Self { root, mounts: Vec::new() } }
+    pub fn new(root: AuraFs<D>) -> Self { Self { root, mounts: Vec::new(), locked: Vec::new(), spare: Vec::new(), disks: Vec::new(), cache: None } }
+
+    /// Runs background work of mounted volumes (key rotations). True while some is left.
+    pub fn maintain(&mut self) -> bool {
+        let mut more = false;
+        for m in &mut self.mounts { more |= m.vol.maintain(); }
+        more
+    }
+
+    /// Unlocks the encrypted partition `source` (admin only) and mounts it, admin-only until shared.
+    pub fn unlock_volume(&mut self, c: &Cred, source: &str, pass: &[u8], now: u64) -> Result<String> {
+        if !c.admin { return Err(FsError::Denied); }
+        let i = self.locked.iter().position(|(s, _)| s == source).ok_or(FsError::NotFound)?;
+        let vol = self.locked[i].1.unlock(pass, now)?;
+        let (src, _) = self.locked.remove(i);
+        Ok(self.mount(vol, &src, false, Access::Admin))
+    }
+
+    /// Unmounts encrypted volume `name` and keeps it locked (admin only); its keys leave memory.
+    pub fn lock_volume(&mut self, c: &Cred, name: &str) -> Result<String> {
+        if !c.admin { return Err(FsError::Denied); }
+        let i = self.find_mount(name).ok_or(FsError::NotFound)?;
+        if self.mounts[i].vol.crypto().is_none() { return Err(FsError::Unsupported); }
+        let m = self.mounts.remove(i);
+        let src = m.source.clone();
+        match m.vol.relock() {
+            Some(lb) => { self.locked.push((src.clone(), lb)); Ok(src) }
+            None => Err(FsError::Unsupported),
+        }
+    }
+
+    /// Makes blank partition `source` an encrypted AuraFS volume and mounts it (admin only).
+    pub fn encrypt_volume(&mut self, c: &Cred, source: &str, pass: &[u8], cost: aurora_crypto::kdf::Cost, label: &str, now: u64) -> Result<String> {
+        if !c.admin { return Err(FsError::Denied); }
+        let i = self.spare.iter().position(|(s, _)| s == source).ok_or(FsError::NotFound)?;
+        let vol = self.spare[i].1.encrypt(pass, cost, label, now)?;
+        let (src, _) = self.spare.remove(i);
+        Ok(self.mount(vol, &src, false, Access::Admin))
+    }
+
+    /// Destroys the keys of locked partition `source` (admin only): its contents are gone for good.
+    pub fn erase_volume(&mut self, c: &Cred, source: &str) -> Result<()> {
+        if !c.admin { return Err(FsError::Denied); }
+        let i = self.locked.iter().position(|(s, _)| s == source).ok_or(FsError::NotFound)?;
+        self.locked[i].1.erase()?;
+        self.locked.remove(i);
+        Ok(())
+    }
     /// Syncs every mount and returns the root's device.
     pub fn into_device(mut self) -> D { let _ = self.sync_all(); self.root.into_device() }
 
@@ -329,6 +444,20 @@ impl<D: BlockDevice> Vfs<D> {
         name
     }
 
+    /// Writes (or with None removes) one of `BOOT_SETTINGS` on a mounted boot partition, which is otherwise
+    /// read-only to everyone. The caller has checked that the person asking is the admin.
+    pub fn write_boot_setting(&mut self, mount: &str, path: &str, data: Option<&[u8]>) -> Result<()> {
+        if !BOOT_SETTINGS.contains(&path) { return Err(FsError::Denied); }
+        let i = self.find_mount(mount).ok_or(FsError::NotFound)?;
+        let v = &mut self.mounts[i].vol;
+        if v.read_only() { return Err(FsError::ReadOnly); }
+        match data {
+            Some(d) => v.write(path, d, false)?,
+            None => match v.remove(path) { Ok(()) | Err(FsError::NotFound) => {}, Err(e) => return Err(e) },
+        }
+        v.sync()
+    }
+
     /// Syncs and detaches a volume.
     pub fn eject(&mut self, c: &Cred, name: &str) -> Result<Mount> {
         let i = self.find_mount(name).ok_or(FsError::NotFound)?;
@@ -341,14 +470,26 @@ impl<D: BlockDevice> Vfs<D> {
     /// A disk went away (unplugged): drops every mount from `source` or its
     /// partitions (`source`p1, ...) without syncing. Returns their names.
     pub fn unplug(&mut self, source: &str) -> Vec<String> {
-        let part = format!("{}p", source);
         let mut gone = Vec::new();
         self.mounts.retain(|m| {
-            let hit = m.source == source || (m.source.starts_with(&part) && m.source[part.len()..].bytes().all(|b| b.is_ascii_digit()));
+            let hit = on_disk(&m.source, source);
             if hit { gone.push(m.name.clone()); }
             !hit
         });
+        self.locked.retain(|(s, _)| !on_disk(s, source));
+        self.spare.retain(|(s, _)| !on_disk(s, source));
+        self.disks.retain(|(s, _)| s != source);
         gone
+    }
+
+    /// Orderly removal of disk `source`: every volume on it is synced, then unmounted as by [`Vfs::unplug`].
+    /// Returns the mounts removed and the ones whose sync failed (their last changes may be lost).
+    pub fn eject_disk(&mut self, source: &str) -> (Vec<String>, Vec<String>) {
+        let mut failed = Vec::new();
+        for m in self.mounts.iter_mut().filter(|m| on_disk(&m.source, source)) {
+            if m.vol.sync().is_err() { failed.push(m.name.clone()); }
+        }
+        (self.unplug(source), failed)
     }
 
     fn saved_access(&mut self, key: &str) -> Option<Access> {
@@ -431,11 +572,12 @@ impl<D: BlockDevice> Vfs<D> {
 
     pub fn read_file(&mut self, c: &Cred, path: &str) -> Result<Vec<u8>> {
         let p = normalize("/", path);
-        match self.at(&p) {
+        let disk = match self.at(&p) {
             At::Root => self.root.read_file(c, &p),
             At::Media => Err(FsError::IsDir),
             At::Vol(i, rel) => self.vol_for(c, i, false)?.vol.read(&rel),
-        }
+        }?;
+        Ok(self.cache.and_then(|pc| pc.read(&p)).unwrap_or(disk))
     }
 
     pub fn write_file(&mut self, c: &Cred, path: &str, data: &[u8], append: bool) -> Result<()> {
@@ -444,6 +586,26 @@ impl<D: BlockDevice> Vfs<D> {
             At::Root => self.root.write_file(c, &p, data, append),
             At::Media => Err(FsError::IsDir),
             At::Vol(i, rel) => { if rel == "/" { return Err(FsError::IsDir); } let m = self.vol_for(c, i, true)?; m.vol.write(&rel, data, append)?; m.vol.sync() }
+        }?;
+        if let Some(pc) = self.cache { pc.wrote(&p, data, append); }
+        Ok(())
+    }
+
+    /// Whether `c` may write the existing file `path` (the check `write_file` would make), without writing.
+    pub fn check_write(&mut self, c: &Cred, path: &str) -> Result<()> {
+        let p = normalize("/", path);
+        match self.at(&p) {
+            At::Root => {
+                let st = self.root.stat(c, &p)?;
+                if st.kind == NodeKind::Dir { return Err(FsError::IsDir); }
+                if c.admin || (st.sphere != Sphere::System && st.owner == c.uid) { Ok(()) } else { Err(FsError::Denied) }
+            }
+            At::Media => Err(FsError::IsDir),
+            At::Vol(i, rel) => {
+                if rel == "/" { return Err(FsError::IsDir); }
+                let m = self.vol_for(c, i, true)?;
+                if m.vol.stat(&rel)?.dir { Err(FsError::IsDir) } else { Ok(()) }
+            }
         }
     }
 
@@ -474,11 +636,21 @@ impl<D: BlockDevice> Vfs<D> {
             At::Root => self.root.remove(c, &p),
             At::Media => Err(FsError::Denied),
             At::Vol(i, rel) => { if rel == "/" { return Err(FsError::Busy); } let m = self.vol_for(c, i, true)?; m.vol.remove(&rel)?; m.vol.sync() }
-        }
+        }?;
+        if let Some(pc) = self.cache { pc.gone(&p); }
+        Ok(())
     }
 
     pub fn rename(&mut self, c: &Cred, from: &str, to: &str) -> Result<()> {
         let (f, t) = (normalize("/", from), normalize("/", to));
+        self.rename_inner(c, &f, &t)?;
+        // Both names: the old one no longer holds this file, the new one no longer holds what it held.
+        if let Some(pc) = self.cache { pc.gone(&f); pc.gone(&t); }
+        Ok(())
+    }
+
+    fn rename_inner(&mut self, c: &Cred, f: &str, t: &str) -> Result<()> {
+        let (f, t) = (f.to_string(), t.to_string());
         match (self.at(&f), self.at(&t)) {
             (At::Root, At::Root) => self.root.rename(c, &f, &t),
             (At::Vol(i, a), At::Vol(j, b)) if i == j => {
@@ -543,6 +715,28 @@ impl<D: BlockDevice> Vfs<D> {
         match self.at(&p) { At::Root => self.root.set_sphere(c, &p, s), _ => Err(FsError::Unsupported) }
     }
 
+    /// Access lists, extended attributes and quotas live on the AuraFS root
+    /// volume only; other mounts answer `Unsupported`.
+    pub fn attrs(&mut self, c: &Cred, path: &str) -> Result<aurafs::Attrs> {
+        let p = normalize("/", path);
+        match self.at(&p) { At::Root => self.root.attrs(c, &p), _ => Err(FsError::Unsupported) }
+    }
+    pub fn set_acl(&mut self, c: &Cred, path: &str, uid: u32, rights: u8) -> Result<()> {
+        let p = normalize("/", path);
+        match self.at(&p) { At::Root => self.root.set_acl(c, &p, uid, rights), _ => Err(FsError::Unsupported) }
+    }
+    pub fn xattr_get(&mut self, c: &Cred, path: &str, name: &str) -> Result<Vec<u8>> {
+        let p = normalize("/", path);
+        match self.at(&p) { At::Root => self.root.xattr_get(c, &p, name), _ => Err(FsError::Unsupported) }
+    }
+    pub fn xattr_set(&mut self, c: &Cred, path: &str, name: &str, value: Option<&[u8]>) -> Result<()> {
+        let p = normalize("/", path);
+        match self.at(&p) { At::Root => self.root.xattr_set(c, &p, name, value), _ => Err(FsError::Unsupported) }
+    }
+    pub fn set_quota(&mut self, c: &Cred, uid: u32, blocks: u64) -> Result<()> { self.root.set_quota(c, uid, blocks) }
+    pub fn quota(&self, uid: u32) -> (u64, Option<u64>) { self.root.quota(uid) }
+    pub fn quotas(&self) -> Vec<(u32, u64, u64)> { self.root.quotas() }
+
     /// Depth-first walk of everything `c` may see under `path`, across volumes.
     pub fn walk(&mut self, c: &Cred, path: &str, f: &mut dyn FnMut(&str, &Listing)) -> Result<()> {
         let base = normalize("/", path);
@@ -560,3 +754,5 @@ impl<D: BlockDevice> Vfs<D> {
 mod tests;
 #[cfg(test)]
 mod tests_fs;
+#[cfg(test)]
+mod tests_model;

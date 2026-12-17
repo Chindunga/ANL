@@ -1,0 +1,8 @@
+shot task-manager-before
+shot task-manager-windows
+shot task-manager-processes
+shot task-manager-performance
+shot task-manager-performance
+shot task-manager-performance
+shot task-manager-performance
+TASK MANAGER SMOKE PASSED

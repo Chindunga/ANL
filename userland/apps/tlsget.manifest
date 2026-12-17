@@ -1,0 +1,7 @@
+name=tlsget
+version=1.0.0
+abi=1
+kind=app
+title=TLS Fetch
+summary=Fetches a page over TLS 1.3, checking the server against the system trust store
+permissions=network,files.read

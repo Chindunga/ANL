@@ -1,0 +1,835 @@
+# Roadmap status
+
+Progress against [ROADMAP.md](ROADMAP.md). Status labels follow its §4:
+`Not started`, `In progress`, `Blocked`, `Implemented`, `Host tested`,
+`QEMU tested`, `Hardware validated`, `Independently reviewed`.
+
+Last updated 2026-12-16.
+
+## Phase 0 — Engineering baseline (Sprint 1)
+
+| Work item | Status | Where |
+|---|---|---|
+| Refresh branch, record exact commit | Done | [BASELINE.md](BASELINE.md) |
+| Reconcile divergence with `main` | Done: `main` merged (its one extra commit was identical); `main` can fast-forward | BASELINE.md |
+| Run host tests, keep logs | Done: 305 passed, 0 failed (311 after the Sprint 2–4 additions) | `evidence/2026-12-16/host-tests-*.txt/log` |
+| Run QEMU suite, keep logs | Done | BASELINE.md, `evidence/2026-12-16/` |
+| Interface inventory | Done | [INTERFACES.md](INTERFACES.md) |
+| Stale documentation list | Done (fixed items listed) | BASELINE.md §Documentation discrepancies |
+| Ownership and dependency map | Done; owner roles all proposed (one maintainer) | [ARCHITECTURE-MAP.md](ARCHITECTURE-MAP.md) |
+| Hardware compatibility matrix | Done; QEMU only | [HARDWARE-MATRIX.md](HARDWARE-MATRIX.md) |
+| Bug severity and security classification | Done | [RISKS.md](RISKS.md) |
+| Release evidence requirements | Done | [RELEASE-EVIDENCE.md](RELEASE-EVIDENCE.md) |
+
+Phase 0 exit criteria:
+
+- **Reproducible baseline:** see BASELINE.md §Reproducibility.
+- **Owner per subsystem:** roles named, but none filled (risk R-12).
+- **Verified vs planned:** the matrix and the claim levels exist; README
+  still mixes levels in places.
+- **No release decision on feature presence alone:** RELEASE-EVIDENCE.md.
+
+## Sprint 2 — Kernel and storage assurance
+
+| Work item | Status |
+|---|---|
+| Memory-management and SMP audit | QEMU tested: TLB shootdown race fixed; shared-memory unmap ordering fixed; lock rule checked at run time (`klock`), one violation found and fixed (powerd start); `wait` lost children reaped after 30 s, fixed ([KERNEL-INVARIANTS.md](KERNEL-INVARIANTS.md)) |
+| Concurrency and lifecycle stress tests | QEMU tested: `threadmem` (3 workers, frame reuse under pageout), `synctest` waits, ahci ended mid-write in `power-cut` |
+| Storage fault injection | Host tested: reordered writes, I/O errors, torn sectors (AuraFS) |
+| File system recovery after forced shutdown | QEMU tested: `power-cut` (3 cuts on one disk, files whole or absent; driver restart mid-burst) |
+| Record unresolved invariants and risks | Done for this pass: R-16..R-18, KERNEL-INVARIANTS.md §6–7 |
+
+## Sprint 3 — Security and driver boundaries
+
+| Work item | Status |
+|---|---|
+| Document DMA/IOMMU posture | Done ([DMA-POSTURE.md](DMA-POSTURE.md)); driver memory quarantine added |
+| Audit device grants and shared-buffer lifetime | Done (DMA-POSTURE.md); kernel objects and all service ports audited, 5 fixes (KERNEL-INVARIANTS.md §7) |
+| Test driver crash, revocation, restart | Existing suites (storage, display, nic-vendors); `power-cut` adds a restart mid-write |
+| Parser fuzz targets | 7 targets existed (dns, elf, fs_image, media, packages, shell, tpm2); WireGuard receive/config target added: 236,621 runs in 5 min, no crash (2026-12-16) |
+| Security claims per hardware configuration | Done ([SECURITY-CLAIMS.md](SECURITY-CLAIMS.md)); boot line for missing SMEP/SMAP no longer claims protection it lacks |
+
+## Sprint 4 — Physical validation and recovery
+
+| Work item | Status |
+|---|---|
+| Bring up physical test machines | Blocked: no hardware available to this project yet |
+| Boot, display, input, storage, USB, network, audio tests | Blocked on hardware; QEMU suites cover each class ([HARDWARE-MATRIX.md](HARDWARE-MATRIX.md)) |
+| Recovery and update rollback | Host tested: app installs and updates swap bundles by rename, so a cut leaves the old or new version; recovery finishes or undoes it (`interrupted_installs_are_finished_or_undone`). Before, the old bundle was deleted first. `pkg rollback` covered by existing tests. QEMU test of a power cut mid-update not written yet |
+| Record reproducible failures | Ongoing in [BASELINE.md](BASELINE.md) (player A/V start-up, task-manager graph check) |
+| Reprioritize on evidence | After hardware runs |
+
+## Phase 1 §6.1 — Memory management
+
+Most of this section was covered by the Sprint 2 audit ([KERNEL-INVARIANTS.md](KERNEL-INVARIANTS.md)). Where each item stands:
+
+| Work item | Status |
+|---|---|
+| Physical-page ownership and lifecycle | Audited (Sprint 2); `faults` suite checks no frames are lost after injected failures |
+| Page-table creation, modification, destruction | Audited (Sprint 2): shared-memory unmap ordering fixed |
+| Copy-on-write under concurrent faults and teardown | Not applicable: the kernel has no copy-on-write (`spawn` builds a fresh address space; no `fork`) |
+| TLB shootdown ordering on several CPUs | QEMU tested: race fixed; `spintest` takes pages from programs running on another CPU |
+| Demand paging, swap, reclaim, pressure | QEMU tested: `swaptest`, `swapdisk`, `oomtest`, `threadmem`, `spintest` (memory suite) |
+| Allocation failure at important boundaries | QEMU tested: `kselftest fault` (frames, channels, processes, user page faults) |
+| Huge pages: split, promote, teardown | QEMU tested: `hugetest` |
+| Shared-memory mapping and revocation | QEMU tested: `shmtest`/`shmkid`, `sharetest` |
+| Fragmentation, reclaim and swap telemetry | `mem_stat` counters (reclaimed, swapped, huge, shootdowns, commit); no fragmentation measure yet |
+| Kernel heap hardening, address-space randomization | Done earlier (hardening suite: ASLR, canaries, CFI) |
+
+## Phase 1 §6.2 — Scheduler and process lifecycle
+
+Measured by `schedbench` (process suite, every run prints its numbers). 2-CPU QEMU guest, 2026-12-16:
+
+| Programs spinning 1.5 s | CPU charged in all | Fairness (Jain) | Start and reap |
+|---|---|---|---|
+| 1 | 99% of a CPU | 1.000 | 1.86 s |
+| 2 | 99% | 0.999 | 1.92 s |
+| 4 | 99% | 0.999 | 2.04 s |
+| 8 | 100% | 0.999 | 2.28 s |
+| 16 | 94% | 0.998 | 2.76 s |
+| 32 | 101% | 0.986 | 3.77 s |
+
+Nice 0 against nice 10 on one CPU: 81% to nice 0. Waking from a 10 ms sleep with every CPU busy: median 0 ms late,
+99th percentile 0 ms, worst 10 ms (one timer tick). 100 programs started and reaped: 80 ms each, no user pages or
+kernel heap left behind.
+
+| Work item | Status |
+|---|---|
+| Benchmark at increasing task counts | QEMU tested (`schedbench`, above) |
+| Fairness across priority classes | Nice: `schedbench`, `rttest`; real-time class: `rttest`; priority inheritance: `pitest` |
+| Fairness across users | Mechanism exists (per-account weights, `cpu_shares`; `sharetest`); `schedbench` runs as one user |
+| CPU limits, affinity, migration, starvation | CPU limit: `rttest`/`sharetest`; affinity: `schedbench` pins its nice pair; the starvation guard for real-time tasks: `rttest` |
+| Exit during IPC, I/O, shared memory | Covered by earlier suites (`faults`, `power-cut` ends a driver mid-write, `shmkid`); not a single stress test yet |
+| Process groups, sessions, orphans, zombies | QEMU tested (`sigtest`, `stopkid`; lost children reaped after 30 s) |
+| Per-CPU run queues and load balancing | Not changed: the measurements show even sharing up to 32 programs; one global queue under one lock |
+| Real-time guarantees and limits | Real-time tasks run first but get at most about 95% of a CPU (19 ticks in 20), so normal tasks are never starved (`kernel/src/proc.rs`; `rttest` checks both). No deadline guarantees: 10 ms ticks |
+
+Found and fixed with `schedbench`: a timer tick that found the scheduler lock busy (another CPU held it) was
+not charged to anyone. Two spinners were charged 33 ticks each for 1.5 s of running, under half of the real
+time. CPU limits, fair-share weights and `ps` all read that count. Missed ticks are now charged with the CPU's
+next tick. Also measured: programs got about one CPU of the two. CPU 0 runs the kernel and the desktop, and
+lends itself to programs only while the kernel is idle. During the test the desktop was drawing the
+Terminal's output.
+
+## Phase 1 §6.3 — Syscall and ABI stability
+
+| Work item | Status |
+|---|---|
+| Compatibility and deprecation policy | Done ([ABI-POLICY.md](ABI-POLICY.md)) |
+| Versioned extensible structures | Documented rules (versioned in place, sized by the caller, or fixed) |
+| User-pointer and length validation | `user_buffer` on every pointer argument; `sysfuzz` (random calls in 160 children) |
+| Consistent error semantics | 1.0 calls `u64::MAX`, 1.1+ negative POSIX errno; `wait` now refuses unknown flags like the other flag-taking calls |
+| Generated syscall documentation | Done earlier (`aurora-abidoc` from `abi/syscall.rs`) |
+| Machine-checked conformance tests | `abiconf` (every call's version and filter group, refused numbers, documented errors) |
+| Older clients against newer kernels | `abiold`: ABI 1.0/1.1 numbers and meanings frozen in the program, run in the `sysfuzz` suite. Keeping old binaries built by an older toolchain: not yet |
+
+## Phase 1 §6.4 — Kernel concurrency and failure handling
+
+| Work item | Status |
+|---|---|
+| Lock ordering and interrupt-context rules | Documented ([KERNEL-INVARIANTS.md](KERNEL-INVARIANTS.md) §1) |
+| Development-time lock diagnostics | Test images count spin locks held per CPU; dozing or lending CPU 0 with one held is reported (`lockcheck`), the main suite requires 0 |
+| Blocking while holding critical locks | Audited; the one violation found (power port start) fixed |
+| Interrupt storms and device timeouts | Storms: a message vector over 1000 per 10 ms tick has its device's messages held off for 100 ms, five storms in 10 s leave them off (driver polls); tested with a self-IPI storm on the root disk's AHCI vector (`kselftest storm`, about 260k/s, disk still works). INTx lines were already masked until the driver sleeps. Timeouts: block and file-system request limits (ufs), DMA fault quarantine |
+| Watchdog for stuck paths | Done: CPU 0's timer reports a kernel task busy 5 s, a loop waiting 30 s, or an application CPU without ticks for 3 s, with the loop phase and code address (`kselftest hang`, `kselftest wedge-cpu` in the hardening suite) |
+| Crash records with subsystem context | Done: panic report names CPU, uptime, image base, running task, locks held (hardening suite) |
+| Fault injection | Storage (Sprint 2). Kernel: `kselftest fault` makes frame allocation, channel creation, process creation or user page faults fail on purpose (test images); the `faults` suite runs programs through each and checks clean failure, the out-of-memory end of the one program starved, normal operation afterwards and no lost frames. Driver-facing: a hung storage driver (stopped with `kselftest freeze`) now times out after 10 s (30 s for flush and trim), is ended and restarted, and the request is sent again. Before, it timed out after 30 s and every later request failed as busy (faults suite) |
+
+## Phase 2 §7.5 — Fuzzing programme
+
+| Target (ROADMAP §7.5) | Fuzz target | Status |
+|---|---|---|
+| ACPI tables and AML | `acpi` (RSDP, XSDT/RSDT, FADT, DSDT sleep types, MADT, SSDT, TPM2, DMAR; AML device scan) | New: 814,439 runs in 5 min, no crash (2026-12-16). The kernel now parses through it (`kernel/src/drivers/acpi_tables.rs`) |
+| USB descriptors | `usb` (device, configuration with interfaces and endpoints, hub and string descriptors; CDC MBIM; UVC camera formats) | New: 32,294,607 runs in 5 min, no crash (2026-12-16). The xHCI, EHCI and UHCI drivers now share one parser (`userland/src/usbdesc.rs`) |
+| File-system metadata and repair | `fs_image` | Existing |
+| Package manifests and archives | `packages` | Existing |
+| IPC messages and handle transfer | `deskipc` (the desktop's outcomes and session calls, decoded by the kernel; its commands) | New: 37,643,000 runs in 5 min, no crash. Channel handle transfer: `sysfuzz` (QEMU) |
+| Syscall arguments | `sysfuzz` (QEMU, random calls in 160 children), `abiconf` | Existing |
+| Network packet parsers | `dns`, `wireguard` | Existing |
+| Image and media decoders | `media` | Existing |
+| Boot and configuration metadata | `elf`, `tpm2`; unit files in `packages` | Partly |
+
+The USB parsers already stayed inside their data. The xHCI driver and the EHCI/UHCI core each had their own copy,
+and those two copies have now become one. The endpoint list of one interface is now capped at 30 (the USB limit).
+
+Found while making the ACPI target: the kernel read firmware tables through raw pointers and checked only
+their first 36 bytes. Three reads could go outside a table:
+- The FADT parser read fields up to offset 148 whatever the table's length.
+- The DSDT's length was used before it was checked. A DSDT shorter than 8 bytes made the `_S5_` scan length
+  underflow, and the scan then ran through memory.
+- MADT entries were read up to the table's claimed length (as much as 4 GiB) with no mapped-range check.
+On a machine with broken or hostile firmware each of these faults or hangs the boot. The parser now works on
+slices bounded by each table's length and by the memory the kernel can read. Fields a short table lacks read as
+zero. Regression tests for each case run in the release gate (`fuzz` crate tests).
+
+Not yet: a schedule. Targets run by hand (`cargo fuzz run <target>`), not continuously, and there are no
+coverage trend records.
+
+## Phase 2 §7.2 — Driver and process capabilities (inspection)
+
+`tasks` (alias `ps`) now ends with a **Rights** table: one row for each process, read from what the kernel
+enforces right now.
+
+| Column | Source | Example |
+|---|---|---|
+| CALLS | The process's system-call filter (`restrict`); `(kill)` if a refused call ends it | `no signal,service,driver` |
+| PATHS | Its path limits (veil): how many paths, and whether they are locked | `5 path(s), locked` |
+| APP | The permission bits its app package declared | `0x0003` |
+| DEVICE | A driver's grant: PCI address and ids, the BARs it may map or reach by port, whether its DMA has its own IOMMU domain, the mailboxes it registered | `00:02.0 1af4:1050 [mem 0xfe000000+0x4000] DMA confined, mailbox screen` |
+
+The main suite checks the virtio-gpu driver's row. Not yet: revoking a grant during active I/O, written
+shared-buffer ownership rules, and tests with a deliberately malformed driver.
+
+## Phase 2 §7.3 — Application sandboxing (escape tests)
+
+`sandboxapp` starts as an app with locked path limits (the veil) and no driver, service or signal calls. It
+then tries to get out by each route an app has. Every attempt must be refused where the boundary is enforced,
+and the sandbox suite fails on any `BAD` line.
+
+| Route | Attempt | Boundary that refuses it |
+|---|---|---|
+| Direct file mapping | `mmap_file` of `/etc/aura/users` | Kernel veil check (`Acces`) |
+| Path traversal | `mmap_file("/public/../etc/aura/users")` | Kernel rejects any `..` before the veil (`Inval`) |
+| Widening the limits | `unveil("/")`; `restrict(ALLOW_ALL)` | Locked veil (`Perm`); the filter can only narrow |
+| Delegation through the file service | open, list and stat `/etc`; open through `..` | File service checks the caller's veil and app rights |
+| Delegation through shell calls | read, delete, run, grant | `apppkg::check` (veil first, then permissions) |
+| Signals | `kill` of the parent and of pid 1 | No signal right (`Perm`) |
+| Inheritance by spawn | `escapekid` checks its own limits | The child inherits the veil and filter, locked |
+| Inheritance by exec | `exec` into `escapekid` | Limits survive exec |
+
+Found: none of the routes got through. The one failed check on the first run was the test's own mistake. It
+expected `Acces` for a `..` path, but the kernel refuses such paths earlier, with `Inval`.
+
+Not yet: a written capability model document, revocation tests while a call is in progress, and checks that
+permission prompts describe the capability accurately.
+
+## Phase 3 §8.1 — File-system correctness (model tests)
+
+`aurafs/tests/model.rs` runs random sequences of make-folder, write, append, truncate, remove and rename
+against AuraFS and against a plain in-memory tree. Folders nest three deep, and the four names are shared, so
+operations often collide. After every operation, AuraFS and the model must agree on whether it succeeded.
+Every 16 operations the whole tree is compared, listings and file contents. Every 64 operations the volume is
+unmounted, remounted and checked (`check` must report no errors).
+
+| Test | Disk | What it shows | Result (3,000 seeds × 400 operations) |
+|---|---|---|---|
+| `random_operations_match_the_model` | 16 MiB | Name, nesting and move rules; data survives remount | Pass |
+| `a_full_disk_refuses_cleanly` | 384 KiB | A write refused with `NoSpace` changes nothing; the volume still checks clean and remounts | Pass |
+
+The same model runs against the formats AuroraOS writes on removable media (`vfs/src/tests_model.rs`). Each
+seed starts from an image made by the format's own mkfs. Every 100 operations the volume remounts and runs its
+own `check`. At the end the image goes to the reference checker.
+
+| Format | Reference checker | Result (40 seeds × 300 operations) |
+|---|---|---|
+| FAT32 | `fsck.fat -n` | Pass |
+| exFAT | `fsck.exfat -n` | Pass |
+| ext4 | `e2fsck -fn` | Pass after two fixes |
+
+Found:
+- AuraFS: renaming a path that does not exist onto itself (`rename x x`) reported success. It now returns
+  `NotFound`.
+- ext4: a file deleted before the clock was set got deletion time 1. e2fsck reads a value that small as a link
+  in the orphan list and reported the list as corrupt. The time now falls back to the volume's last write or
+  mount time.
+- ext4 refused `rename x x`, which FAT, exFAT and AuraFS accept. It now accepts it too, so all formats share one
+  contract.
+
+The release gate runs each AuraFS test with 64 seeds and each format with 6 (`AURAFS_MODEL_CASES` and
+`VFS_MODEL_CASES` set more).
+
+Not yet: concurrent access, and crash points inside an operation. Power-cut recovery has its own tests
+(Sprint 2).
+
+## Phase 3 §8.2 — Block layer and device recovery
+
+Disks behind ring-3 drivers (AHCI, NVMe, USB storage) follow one contract (`kernel/src/ublk.rs`):
+- One request at a time per controller. The kernel checks every block range itself.
+- Reads and writes time out after 10 s; flush and trim after 30 s.
+- A driver that crashes or does not answer is ended and restarted, and the request is sent again to its
+  replacement (at most twice). A disk with no working driver after 15 s fails the request with `Io`.
+- A device error comes back to the caller as `Io` ("device error").
+
+| Test (storage suite) | What happens | Result |
+|---|---|---|
+| `kselftest fault blkerr 1 3 nvme0n1` | Writes to the NVMe FAT32 volume fail as device errors | The shell shows `put: device error`. Once the fault is off, writes and reads work and `fsck.fat` finds the image clean |
+| `kselftest fault blkhang 1 1 nvme0n1` | A request is treated as unanswered | The NVMe driver is ended and restarted (restart 1 of 3); the write completes on the replacement |
+| `end <ahci pid>` (existing) | The system disk's driver ends | Restarted; the root disk keeps working |
+| PCIe hot removal (existing, `hotswap`) | An NVMe disk disappears | Its volumes go away; no request is left blocked |
+
+The fault points exist only in test images. They can target one disk by name.
+
+Not yet: request cancellation by the caller, a mixed-workload benchmark of queue behaviour, and a written
+check of each driver's flush ordering against its device's cache.
+
+## Phase 3 §8.3 — Backup and restore (recovery without AuroraOS)
+
+The hourly encrypted backups (`backup`, `vfs/src/backup.rs`) can now be read on another machine.
+`aurafs` (tools/aurafs-tool) opens the backup disk image directly: a partition table or a whole-disk FAT,
+exFAT, ext or AuraFS volume. It reads the passphrase from `AURAFS_BACKUP_PASSPHRASE` or standard input.
+
+| Command | Does |
+|---|---|
+| `aurafs tm-stores <disk>` | Lists the backup stores on the disk |
+| `aurafs tm-list <disk> <store>` | Lists the snapshots with date, file count and size |
+| `aurafs tm-verify <disk> <store>` | Opens every snapshot and authenticates every object; non-zero exit on a problem |
+| `aurafs tm-restore <disk> <store> <n\|latest> <path> <new-dir>` | Copies a file or folder out of a snapshot. Refuses an existing destination and any path that could climb out of it |
+
+The backup suite now checks these on the disk the VM wrote:
+- `tm-list` and `tm-verify` pass.
+- `tm-restore` of snapshot 1 and of `latest` give the old and new file versions.
+- A wrong passphrase is refused.
+- On a copy with one object deleted and another changed by one byte, `tm-verify` reports one as missing and
+  the other as damaged.
+
+Already in place: selective restore inside AuroraOS (`backup restore`), retention by thinning, `backup verify`,
+and opening the store on a second boot. Not yet: a graphical restore UI, a full-system restore onto
+replacement storage, and recovery media.
+
+## Phase 4 §9.1 — Device lifecycle
+
+Every device has one explicit state, kept by the kernel (`kernel/src/devlife.rs`). The states and the moves
+allowed between them are in `aurora_drvpack::life`, with host tests:
+
+| State | Meaning | Entered from |
+|---|---|---|
+| discovered | Enumerated, no driver | Boot enumeration, hot plug, or removed (a new card in the slot) |
+| assigned | A driver was started or restarted and is setting up | discovered, active (driver crash), suspended |
+| active | Its driver registered and serves it | assigned, suspended (after a wake) |
+| suspended | Powered down: system sleep, or D3hot for a device with no driver | discovered, assigned, active |
+| failed | Its driver hit the restart limit (3) | assigned, active, suspended |
+| removed | Ejected or pulled; driver ended, DMA blocked | any state except removed |
+
+Every move is logged (`lifecycle: 00:03.0 e1000: assigned -> active`). A move the table does not allow is still
+recorded, but logged as a warning and counted. `devices` shows each function's state and a summary line
+(`lifecycle: 6 active, 9 discovered, ...; N move(s), 0 not allowed`).
+
+QEMU checks:
+- **Main suite:** no move that the table does not allow. The e1000 becomes active. Devices are suspended and
+  made active again around S3. A virtio-gpu crash goes active → assigned → active.
+- **Hotswap suite:** two rounds of hot-plugged NVMe go discovered → assigned → active → removed; in round 2 the
+  slot also goes removed → discovered.
+
+Not yet: revoking resources while I/O is in progress, a repeated-enumeration stress test, and a test that a
+failed device leaves unrelated ones alone.
+
+## Phase 4 §9.2 — Hardware validation matrix (the validation run)
+
+[HARDWARE-MATRIX.md](HARDWARE-MATRIX.md) lists every device class with its status. It is honest about the
+gap: **no row is physically tested yet**. To make physical validation repeatable, `hwcheck` (an app package
+that declares system.info, network and files.write) runs the roadmap's categories on the machine it boots on. The categories are boot,
+device lifecycle, display, input, storage, USB, network, audio, power/thermal/battery and suspend. Each ends
+PASS, FAIL, ABSENT or MANUAL, and the run saves a report with no serial numbers or addresses. The matrix
+document gives the procedure and the rule for a row to read "Tested (physical)": two recorded runs on named
+hardware.
+
+The main QEMU suite runs `hwcheck` and requires PASS for boot, lifecycle, storage, usb and network, MANUAL for
+display and input, and no FAIL. The current QEMU run gives 6 pass, 0 fail and 4 to check by hand (power passes since §9.3 added acpid and the test SSDT).
+
+The app permission policy changed with it. `display` with no arguments and `power status` now need
+system.info. Before, apps could not make these calls at all. With any other arguments (set a mode, sleep,
+power off) they stay closed to apps; `apppkg` tests cover both.
+
+Not yet: any physical run (it needs the hardware). Update/recovery and Wi-Fi categories will be added once
+those paths can be checked from inside the OS.
+
+## Phase 4 §9.3 — Driver expansion order
+
+The roadmap gives an order, not a list of drivers:
+1. stabilize what exists;
+2. Ethernet and Wi-Fi experience;
+3. battery, thermal, fan, lid and power button;
+4. suspend/resume lifecycle;
+5. Bluetooth;
+6. cameras, printing, touch.
+
+Where each step stands:
+
+| Step | State |
+|---|---|
+| 1. Stabilize storage, USB, display, input, audio | The drivers run in ring 3 with lifecycle states (§9.1), fault injection (§8.2) and the hwcheck run (§9.2). The remaining intermittent failures are the last item of the roadmap work (flaky tests) |
+| 2. Ethernet and Wi-Fi | Ethernet (e1000, rtl8139, virtio-net) in netd. Wi-Fi is unsupported (WIRELESS.md); it needs a driver and a supplicant, after §10.1's network API |
+| 3. Battery, thermal, fan, lid, power button | **Done in this stage**, see below |
+| 4. Suspend/resume lifecycle | S3 with Suspended/Active lifecycle moves (§9.1), powerd's notices; resume is tested only as far as QEMU 8's firmware allows |
+| 5. Bluetooth | Not started (after step 4 holds on hardware) |
+| 6. Camera, printing, touch | Not started; the matrix lists them as unsupported |
+
+Step 3: the firmware's AML now runs in `acpid`.
+- **Isolation.** acpid is a ring-3 process with console, memory and messages only (uid 907). It runs the
+  `acpidev` crate, on the `aml` interpreter from rust-osdev. The kernel copies the DSDT and SSDTs to it and
+  keeps the lines it prints. The interpreter's hardware handler refuses everything. Readings whose methods
+  need hardware are reported as "needs the embedded controller (not read)", never made up. A method that
+  polls hardware forever ends acpid. The kernel ends an acpid that does not answer within 10 s and restarts
+  it up to 3 times.
+- **Readings.** `power status` lists the readings: battery charge, rate, capacity and voltage; AC adapter
+  state; lid state; fans; thermal zones with their passive and critical points. Model and serial strings
+  are never printed.
+- **Actions.** A lid closing, or a battery becoming critical while not charging, asks powerd for sleep. A
+  power-source change is logged.
+- **Tests.** In QEMU, the test images add an SSDT (`scripts/mk-power-ssdt.py`, assembled without iasl) with
+  one of each device. The `acpi` suite checks every reading. acpid loads QEMU's own DSDT too: "loaded 2 of
+  2 table(s), 6 power device(s)". hwcheck's power category now passes in the main suite. The host tests
+  (`cargo test -p acpidev`, 9 tests) cover:
+  - the readings;
+  - a battery behind the EC;
+  - a method that polls hardware forever;
+  - bad and random tables;
+  - the actions;
+  - mAh batteries.
+
+Not yet:
+- embedded-controller access for acpid (a narrow port grant for 0x62/0x66, so laptop batteries read);
+- GPE-driven lid and battery events (they are polled every 30 s);
+- fan control;
+- `_CST` C-states;
+- a fuzz target for the AML path.
+
+## Phase 5 §10.1 — Networking: the application socket API
+
+Programs open their own network connections through the system service (ABI 1.16). Before, only the shell's
+`net` call reached the network, one whole request and answer at a time.
+
+- **The calls.**
+  - `CALL_NET_OPEN` proto host port gives a connection id. A TCP connection may still be opening; its
+    state comes with every receive. `host` may be a name, resolved through netd's DNS cache.
+  - `CALL_NET_SEND` id + bytes answers how many bytes were taken (0 while opening or full).
+  - `CALL_NET_RECV` id max answers the bytes and the state: `opening`, `open`, `eof` or `closed`.
+  - `CALL_NET_CLOSE` id closes it.
+
+  The calls are non-blocking; netd answers each at once. The userland library wraps them as `net_open`,
+  `net_send`, `net_recv` and `net_close` (`NetConn`, `NetState`).
+- **Where things run.** netd (ring 3) keeps the smoltcp sockets and knows only ids. The kernel keeps
+  which process owns each id. Only the owner can send, receive or close (`BadF` otherwise). A process's
+  connections are closed when it ends, and they go with netd if it restarts. Limits: 8 per process, 32 in
+  all (`Again`).
+- **Enforcement** comes from three layers:
+  - The system-call filter has a new group, `ALLOW_NET` (`Perm` without it).
+  - An app must declare and be granted the `network` permission (`Acces` otherwise). It is the same
+    permission as the `net` call, with the same prompts and `permit`/`policy`.
+  - The firewall's outbound rules apply to the frames.
+
+  Opened connections are logged (`[ ok ] net: pid N opened tcp a.b.c.d:port`). Filter refusals are logged
+  as `[deny]`.
+- **Tests.** The main QEMU suite installs the `nettest` app package (declares `network`) and runs it. It
+  checks:
+  - an HTTP request to the host's web server, read to `eof`;
+  - a UDP exchange with the host's echo server;
+  - a refused port reporting `closed`;
+  - bad protocol, port and host name;
+  - another id not being usable;
+  - the per-process limit and that closing frees room;
+  - the filter group;
+  - the kernel closing a connection left open when the program ends.
+
+  The sandbox suite checks that `sandboxapp`, which does not declare `network`, is refused.
+
+### Connection tracking and a stateful firewall
+
+The firewall moved into `netproto::filter`, where it is tested on the host, and the kernel uses it on both sides
+of `netd` as before (KERNEL.md, "Firewall").
+
+- **Connection tracking.** TCP (opening, open, closing), UDP, ICMP echo, ICMP errors about a tracked connection,
+  later fragments, and DHCP answers to a broadcast. At most 2048 connections are kept, each ending after a time
+  without frames. Tracking replaces the old rule that ports 49152 and up were spared: a rule without a port no
+  longer covers the TCP or UDP frames of a tracked connection.
+- **Policies.** There is one policy per direction (`net firewall policy in|out allow|deny`). By default inbound
+  frames pass only as replies, or to a service the system listens on (the HTTP server tells the firewall its
+  port), and outbound frames pass. Policies are saved with the rules. A file from before has no policy lines and
+  loads with the defaults.
+- **Inspection.** `net firewall` shows the policies, the listening services and the counts of tracked
+  connections. `net firewall conns` lists the connections. Both are open to every user.
+- **Fix found along the way.** Resuming from sleep rebuilt the network and lost the rules, which had been loaded
+  only at boot. They are now carried over; the tracked connections are dropped.
+
+Tests:
+- 19 host tests: the default policy, replies, services, rules without ports, lifetimes, the bounded table,
+  broadcasts, ICMP errors, fragments, saving and loading, and every truncation and thousands of corrupted copies of
+  frames, which must not panic.
+- The QEMU firewall suite checks the policy, the listening service, `conns` for ping and HTTP, frames to a stopped
+  server being dropped, and a policy change being logged.
+
+### Listening sockets for programs (ABI 1.17)
+
+`CALL_NET_OPEN` with host `*` listens on a port of every address. No new call number was needed: the listener
+is a connection id like any other, used with the calls that already exist.
+
+- **TCP listeners.** netd keeps four sockets waiting on the port. `CALL_NET_RECV` answers `listening`, or
+  `accepted` with the new connection's id and peer, and puts a fresh socket in the taken one's place. A new
+  connection counts towards the process's limit, and none is taken while the process is at it. A handshake that
+  fails leaves its socket closed, and it listens again.
+- **UDP listeners.** They take datagrams from anyone. Each receive names the sender, and a send answers the last
+  sender.
+- **Rules.**
+  - Ports below 1024 are the admin's.
+  - A port is held by one listener, and the HTTP server counts as one.
+  - While a program listens, its port is a listening service for the firewall, so connections reach it under
+    the default inbound policy.
+  - Ownership, closing when the process ends, and the network permission work as for other connections.
+- **Library.** The userland library adds `net_listen`, `net_accept`, `net_recv_from` and `NetPeer`.
+
+Tests: in the main suite, `nettest` listens on TCP 8090 and UDP 8091, which QEMU forwards from host ports 8082
+and 8083. A thread in the test harness connects once nettest says it is listening: it sends a line and expects
+`hello aurora` back, then sends a datagram and expects `pong`. nettest also checks the admin-only ports, the
+port held by one listener, a listener that sends nothing, an empty accept, a UDP listener with no sender yet,
+and that closing frees the port.
+
+### Malformed frames against the firewall and netd
+
+Test builds have `net junk <count> [raw]` (admin only). It queues damaged frames addressed to this machine as if
+the adapter had received them.
+- **Frame kinds:** TCP SYNs to the server port, TCP segments with data, DHCP- and DNS-like answers with options,
+  records and compression pointers that point anywhere, ICMP echo, IPv4 with options, ARP, fragments and IPv6.
+- **Damage:** flipped bytes, cuts, and random length and header-size fields. Most frames get valid IPv4 and
+  TCP/UDP/ICMP checksums after the damage, so smoltcp parses past its first check.
+- **Paths:** without `raw` the frames go through the firewall; with `raw` they go straight to netd's stack.
+
+The firewall suite sends 4,000 frames through the firewall and 8,000 raw ones. It then checks that netd is the
+same process (it neither ended nor restarted), that nothing in the log failed or panicked, that the HTTP server
+still answers, and that the firewall counted drops. It passes. The firewall's own parser has the host tests above
+(every truncation of each test frame, and corrupted copies).
+
+### IPv6: addresses, ping, and the firewall
+
+- **Addresses.** netd's smoltcp now has IPv6. smoltcp 0.12 has no SLAAC, so netd does that part itself, in
+  `netproto::ndp` (host-tested).
+  - It makes the link-local address from the adapter's MAC (modified EUI-64).
+  - It sends router solicitations, three at most, four seconds apart, until a router answers.
+  - It reads router advertisements, keeping only those valid by RFC 4861: hop limit 255, a link-local source,
+    a correct checksum and sane option lengths. From an autonomous /64 prefix it makes the address, which ends
+    with the prefix's valid lifetime, and it takes the router as the default IPv6 route. Neighbour discovery
+    itself is smoltcp's.
+- **Commands.** `net` shows `inet6` (the address and its router) and `link6`. `net ping6 <address>` pings
+  over IPv6.
+- **Firewall.** It judges IPv6 frames as it does IPv4 ones.
+  - It skips extension headers (eight at most); fragments past the first follow their host.
+  - It tracks ICMPv6 echo, and passes ICMPv6 errors (packet too big included) when they concern a tracked
+    connection.
+  - Neighbour discovery and multicast listener messages pass, like ARP.
+  - Addresses are kept as IPv6, with IPv4 ones mapped. Rules without a network cover both families; networks in
+    rules are IPv4 only.
+- **Tests.**
+  - 7 more host tests for the firewall: the default policy, neighbour discovery, echo and errors, extension
+    headers and fragments, rules, corrupted frames, and address text.
+  - 5 for `ndp`: addresses, advertisements, invalid advertisements and prefixes, the solicitation, and parsing
+    addresses.
+  - The QEMU firewall suite waits for the address from QEMU's `fec0::/64` and checks `net`. It then pings
+    `fec0::2`, sees the echo in `net firewall conns`, sees `deny icmp` drop the replies, and pings again after a
+    reset.
+
+### IPv6 for programs
+
+- **Opening connections.** `CALL_NET_OPEN` takes IPv6 addresses (`fec0::2` or `[fec0::2]`), TCP and UDP.
+  - A name is looked up for A records first. When it has none, its AAAA records are used. This needs an IPv6
+    address of this machine, unless the address asked for is link-local.
+  - The unspecified address, loopback and multicast are refused with `Inval`.
+  - The ABI is unchanged; there is one more form of an argument.
+- **Peers.** Peers on IPv6 (accepted connections, UDP senders) come back as `[address]:port`. The library's
+  `NetPeer` gains `addr6`, and `parse_ip6` needs no heap.
+  - netd passes an IPv6 peer to the kernel as `PEER_V6 | port`, with the address leading the answer's payload.
+  - An IPv6 address goes to netd as the request's payload (`OP_SOCK_OPEN` with b = 0).
+- **Lookups.** `netproto::dns` reads AAAA answers (`query6`, `parse6`; RFC 3596). netd caches A and AAAA
+  answers separately, with their TTLs.
+  - `net dns <name>` shows both kinds (`address`, `address6`).
+  - `net dns` lists each cached entry's type.
+- **Resolver.** `net dns server <a.b.c.d>[:port]` (admin only) names the resolver in place of DHCP's until
+  restart. `net dns server auto` goes back to DHCP's. Either one empties the cache.
+- **Tests.**
+  - 1 more host test: AAAA answers, an A answer to an AAAA question refused, and records of the wrong length
+    skipped.
+  - The QEMU main suite points the resolver at the harness's DNS server (`scripts/testdata/dns-fixture.py`,
+    10.0.2.2:5353). It checks A and AAAA records, an AAAA-only name, a missing name and the cache list.
+  - `nettest v6` opens TCP and UDP to `fec0::2` and checks the kernel's line naming `[fec0::2]:8080`. It checks
+    the refused addresses, that an AAAA-only name opens to `fec0::2`, that a name with both records opens over
+    IPv4, and that a missing name gives `NoEnt`.
+  - The test host has no IPv6, so QEMU's user network cannot carry the TCP connection to the host. The test
+    reports how the connection ended but does not judge it. An IPv6 listener reached from outside is not tested
+    (QEMU's port forwarding here is IPv4).
+
+Not yet for IPv6:
+- resolvers over IPv6, and those routers advertise (RDNSS);
+- DHCPv6;
+- privacy addresses;
+- networks in firewall rules.
+
+### TLS for programs
+
+Programs get TLS 1.3 from a library that runs inside them, not from a system service, so a flaw in TLS stays
+inside the program that uses it. The library is `embedded-tls` 0.19 with its `rustpki` certificate checks. The
+`tlsget` app (`userland/src/bin/tlsget.rs`) shows how a program uses it.
+
+- **Protocol.** TLS 1.3 only, cipher suite `TLS_AES_128_GCM_SHA256`, key exchange on P-256. The connection
+  under it is an ordinary `CALL_NET_*` TCP connection, so the `network` permission, the system-call filter and
+  the firewall govern it as before.
+- **Certificate checks.** None can be turned off.
+  - The trust store is `/System/Library/Certificates`. Every DER or PEM certificate in it counts
+    (`netproto::x509::certificates`). Only the admin writes there.
+  - The client picks the authority whose subject is the issuer of the last certificate the server sent.
+  - It checks the chain's signatures up to that authority, each certificate's dates against the clock, and that
+    the server's certificate names the host the program asked for (SNI is sent too). It also checks the
+    server's signature over the handshake.
+  - An unknown issuer, a wrong name or a bad signature ends the handshake before anything is sent.
+- **Randomness.** Keys come from `CALL_RANDOM`.
+- **Build.** The userland has no SSE, so the AES and GHASH code is forced onto its portable software paths
+  (`aes_force_soft`, `polyval_force_soft` in `userland/.cargo/config.toml`). They are constant-time but slower
+  than hardware AES.
+- **Tests.**
+  - The test certificates are in `scripts/testdata/tls`. The test authority's key was deleted after it signed
+    the server certificate. Only `test-serial` kernels put that authority in the trust store.
+  - The QEMU main suite runs the harness's TLS 1.3 servers on the host. `run tlsget 10.0.2.2 8443
+    aurora-test.invalid /hello.txt` must fetch the page and name the authority that checked the certificate.
+  - A wrong name (`wrong-name.invalid`) must be refused before the request is sent.
+  - A self-signed certificate (port 8444) must be refused as an unknown issuer.
+  - 3 host tests cover `netproto::x509` (names, PEM, DER).
+
+Not yet for TLS: TLS 1.2 servers; RSA certificates; revocation (OCSP, CRLs); client certificates; a system
+trust store with public authorities (release images ship it empty); TLS in system services.
+
+Not yet (rest of §10.1):
+- interface configuration beyond DHCP;
+- Wi-Fi;
+- congestion tests of the stack; a fuzzer run on the host against netd's configuration of smoltcp.
+
+## Phase 5, §10.2: IPC and service contracts
+
+The contract is [IPC.md](IPC.md). What changed:
+
+- **Byte budgets (ABI 1.18).**
+  - Queued channel, pipe and socket bytes are charged to the user who wrote them: 4 MiB per account, 16 MiB
+    in all. A message costs its length plus 64 bytes.
+  - A write past a budget gets `Again`, like a full queue. Reading, closing or the writer's end pays it back.
+  - Before this, the per-channel limits allowed up to 32 MiB of queued data in the 128 MiB kernel heap.
+- **`ipc` command.** It shows the channels, the bytes queued against the budget and its peak, the writes
+  refused, the users holding the most, and the handles moved since boot.
+- **IPC tracing.** `ipc trace <pid>` (admin) logs that process's IPC calls with their results, and audit
+  lines that name each transferred handle by channel end.
+- **Handle transfer.** It was already all-or-nothing (checked under one lock before anything moves). It is now
+  documented, tested from both sides, and counted.
+- **Timeouts and cancellation.** They are written down, and a signal ending a wait with `Intr` is tested.
+- **Service protocol versioning.** Each control-block protocol's `VERSION` is listed with the rules for
+  raising it. The `svc` text protocol has a written grammar and a version: a `version` request answered
+  `svc 1` (1 more initd host test, 59).
+- **Tests.**
+  - `ipctest` and `ipckid` in the QEMU process suite: 20 checks over the budget, handle transfer, deadlines, a
+    signal, and the peer ending with messages queued, with a handle in flight, while blocked in a wait, with a
+    connection not yet accepted, and with bytes in a pipe.
+  - `ipctest trace` checks the trace lines.
+
+Not yet: per-service quotas beyond the account budget (services share the system budget); the mailbox (4
+messages of 120 bytes per process) has no budget, since it is fixed-size; no IPC latency measurements.
+
+## Phase 5, §10.3: Service supervision
+
+The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services"). What changed:
+
+- **Declarative units, dependencies and readiness** were already in place (`requires`, `wants`, `after`,
+  `ready = "notify"`, oneshots gating dependents). They are now written down with the rule for dependants:
+  backoff keeps them running, a failure blocks them, recovery brings them back.
+- **Health checks.** `[health]`: init pings a running unit and restarts it when it misses the answer.
+  notifyd, logd and configd have one.
+- **Restart loops.** More than `loop_max` restarts within `loop_window_s` (default 10 in 300 s) marks the unit
+  `failed (restart loop)`. This catches a service that keeps crashing just after `stable_ms`, which the
+  budget alone never stops. It is reported in `services`, `services status` and the log.
+- **Resource limits (ABI 1.19).** `SPAWN_STOPPED` starts a child stopped. `limit(pid, kind, value)` lowers a
+  child's or the caller's CPU time, memory (heap and mappings) or kept system-call groups. initd sets a unit's
+  `[limits]` before its first instruction. The three daemons run with 16 MiB and `console`, `memory`, `ipc`.
+  Units can now pass `args`.
+- **Per-user service management.** `agentd`, started by each person's shell, runs `~/Library/LaunchAgents` as
+  that person with the same core. It is reached privately through `agentd.<uid>` by the `agents` tool.
+- **Logs and crash history.** Each unit keeps its last 8 exits with reasons, plus start and restart counts.
+  State changes still go to `/var/log/services.log`.
+- **Restart-safe state.** `stash` and `restore` keep up to 16 entries per unit in init, outside the service.
+  configd uses them, so a restarted configd keeps its changes.
+- **Status and diagnostics.** `services status <unit>` is open to anyone. It reads a 16 KiB detail report that
+  initd publishes (`svc_report` kind 1) and shows state, counts, policy, dependencies, health, limits,
+  endpoints, saved state and the last exits. `agents status <unit>` shows the same for a person's own units.
+- **Tests.**
+  - 11 more initd host tests (70).
+  - In the QEMU services suite:
+    - test units `silent` (health), `looper` (loop), `limited` (limits), `cpuhog` (CPU limit) and `stasher`
+      (saved state);
+    - `services status` checks;
+    - configd's restore after a restart;
+    - a person's own unit run by agentd: restarted twice with its state, then shown and stopped with `agents`.
+
+Not yet:
+- no desktop panel for services (the terminal and the Task Manager's process list only);
+- saved state is lost when initd itself restarts;
+- agentd starts with the shell rather than with the session;
+- health checks prove the message loop runs, not that the work is correct.
+
+## Phase 5, §10.4: Power management
+
+The manual is [POWER.md](POWER.md) ("The power-state machine", "The driver power contract", "Thermal
+policy"). What changed:
+
+- **System-wide power-state machine.** The kernel keeps one machine state: running, preparing (powerd's
+  clients), quiescing (drivers), suspended, resuming. The transitions are a pure, host-tested table
+  (`drvpack/src/sleep.rs`); every move is logged and an out-of-order move is flagged. `power status` shows
+  the state and the last 8 cycles.
+- **Driver suspend and resume contract (ABI 1.20, `drv_pm`).** A driver takes the contract, then polls for a
+  request once per loop pass (the kernel wakes it when it posts one) and answers. Suspend: finish the request
+  in hand, stop DMA, leave the device alone. Resume: set the device up from scratch. AHCI, NVMe, HD Audio, xHCI,
+  e1000, RTL8139 and virtio-net take it. Drivers without it are quiesced by the kernel as before.
+- **Coordination through powerd.** Services go down first and come up last. powerd's `WillSleep` hooks finish
+  (or time out) before the drivers are asked to suspend. The drivers resume before the kernel restarts the disks
+  and before `HasPoweredOn` reaches powerd's clients.
+- **Timeouts and recovery.** Each step has a 3 s deadline. A driver that misses its suspend is stopped before
+  the sleep and started again by the driver supervisor after the wake. A driver that misses its resume is
+  stopped and started again. A driver that reports a failure is treated the same way. `power check` runs the
+  whole handshake without sleeping, which gives a way to test it on real hardware without risking a resume.
+- **Battery and power-state reporting.** The battery line adds the time left (or time to full) from the
+  present rate. `power status` adds the machine state, the drivers on the contract and the thermal throttle.
+- **Lid and power-button events.** The power button was already an event (shutdown in order). A GPE now makes
+  acpid read the devices at once, so firmware that signals lid, battery or temperature changes through a GPE is
+  no longer limited to the 30 s poll. Lid close and critical battery still ask for sleep through powerd.
+- **Thermal and fan policy.** The policy runs in acpid. Above a zone's passive point it takes 1 to 6 of every 8
+  ticks from applications, in proportion to how far the zone is towards its critical point, with 3 C of
+  hysteresis. The critical point powers off in order. The kernel only bounds the level and applies it.
+  Drivers, system servers, real-time and high-class tasks are never throttled. Fans are reported, not driven:
+  switching their power resources needs hardware access that acpid does not have.
+- **Tests.**
+  - 5 host tests for the state machine and handshake (`aurora-drvpack`).
+  - 4 more acpidev tests: time left, throttle and hysteresis, critical, and the hot test table.
+  - In the QEMU acpi suite, with a second, hot thermal zone:
+    - the throttle (3 of 8) and its report;
+    - `power check` with every contract driver answering, and the disk still working afterwards;
+    - an injected missed suspend (`fault pmlate`) that is contained: the driver is stopped and restarted, and
+      the cycle shows as contained.
+  - The main suite's S3 run checks the state moves and the drivers' suspend answers before S3.
+
+Not yet:
+- **Repeated sleep and wake on physical hardware.** Not done, so the first acceptance criterion is open.
+  QEMU 8's firmware cold-boots on resume, so the resume half of a real S3 cycle is only exercised by
+  `power check` and by newer QEMU.
+- **Fans and active cooling, P-states and deeper C-states.** These need ACPI methods with hardware access.
+- **Lid events while the embedded controller is unreachable.** On most laptops the lid reads the EC, so these
+  events are still polled readings marked "needs the embedded controller".
+- **Driver contracts for EHCI, UHCI, PS/2, the legacy ports and the display drivers.** These are still
+  quiesced and restarted by the kernel.
+
+## Phase 6, §11.1: Graphics workstream (system-level priorities)
+
+The graphics plan in [GRAPHICS.md](GRAPHICS.md) stays the reference; this is how its stages meet §11.1.
+- **Retained surfaces, with identity, dimensions, stride, format and generation.** Done as the surface
+  contract (ABI 1.21, `gfx/src/surfspec.rs`). Window bodies were already retained canvases (stage 2).
+- **Buffer ownership and acquire/submit/release.** Done: the program owns its buffer except during a
+  submission, the kernel copies only the changed rows process to process, and the buffer is released when
+  the call returns. Nothing is shared, so lifetimes are deterministic.
+- **Bounded damage.** At most 16 rectangles per submission and per frame (stage 1).
+- **Window management and composition split.** Done in stage 3.
+- **Presentation boundary.** Done in stage 4: every step copies only the damage and is counted.
+- **Presentation timing and frame pacing.** 60 Hz pacing (stage 6), plus `SURF_EV_PRESENTED`: programs learn
+  which of their submissions reached the screen and when.
+- **Tests.**
+  - `surfspec` host tests.
+  - `aurora-preview damage` resizes a surface with the damage check on.
+  - The QEMU `display` suite runs `surfdemo`'s 13 contract checks.
+
+Not yet:
+- **Backend independence.** The software `Canvas` is the only renderer. The compositor reaches pixels only
+  through it, but no second backend exists to prove the boundary.
+- **Multi-output.** Extended desktops are not done; outputs are mirrored only.
+- **GPU composition.** Not done; only the cursor uses a hardware plane.
+
+## Phase 6, §11.2: Native application SDK
+
+[SDK.md](SDK.md) is the guide. The SDK is two crates:
+- **`appkit`** (host-tested, `no_std`): lifecycle, input, standard controls, file dialog, appearance and
+  compatibility levels.
+- **`aurora-sdk`** (`userland/sdk`): the runner, plus files, the network, clipboard, notifications and sound.
+
+New system interfaces (ABI 1.22, through `CALL_SURFACE`, served by `desktopd`):
+- Notifications, rate-limited and not shown while the screen is locked.
+- A clipboard only the focused window may read or replace.
+- Appearance.
+- Playing a file the caller may read, checked as `CALL_OPEN` would check it.
+- Pointer press, release and drag events, focus events, and more keys (Shift-Tab, Home, End, Delete,
+  Ctrl+letter).
+
+Status of each work item:
+- **Lifecycle:** Launching, Running, Background, Closing, Ended (`appkit::lifecycle`), driven by the runner
+  from focus and close notices.
+- **Windows and surfaces:** the runner over the 1.21 surface contract.
+- **Input:** keys, pointer and touch. Touch is emulated from the pointer; there is no touch-screen driver.
+- **Controls:**
+  - label, button, text field (clipboard keys), check box and list;
+  - Tab focus order;
+  - drawn by damage.
+- **Files:** `fs::read`, `write`, `list` and `home`, plus the file dialog (open and save) in the app's own
+  window.
+- **Networking:** `aurora_sdk::net`.
+- **Permissions:** `permissions()` and `denied()`. App permissions are still enforced call by call.
+- **Sound and notifications:** `play` (the system player) and `notify`. An app cannot yet hand the player
+  samples of its own.
+- **Clipboard:** `copy` and `paste`.
+- **Appearance:** dark, accent, animations and scale, followed on every focus gain.
+- **Documentation:** SDK.md, the template (`userland/sdk/template`, built with every image) and the sample
+  `sdkdemo`.
+- **Compatibility tests:**
+  - `appkit/tests/api_v1.rs` pins the 1.0 interface, signature by signature.
+  - `compat::Features` maps the ABI to the services offered, with fallbacks on older systems.
+  - The QEMU display suite (`sdk_app`) runs sdkdemo's own checks, then drives it as a person would.
+
+Not yet:
+- multi-line text, menus, scroll bars and images;
+- an accessibility tree (§11.4);
+- bindings for languages other than Rust.
+
+## Phase 6, §11.3: Desktop fundamentals
+
+New system interfaces (ABI 1.23, SDK 1.1): `SURF_EV_DROP` and `SURF_DROP` (drag and drop). Desktop IPC
+gained `AppCrashed` and `DropTake`. The shell gained a `health` provider call for Settings > Status.
+
+Status of each work item:
+- **Clipboard policy:**
+  - Only the focused window may read or replace the clipboard (1.22). It is emptied when the screen locks,
+    when another person signs in, and 10 minutes after it was last set.
+  - The Terminal pastes with Ctrl+V.
+  - `clipboard` and `clipboard clear` in the Terminal. The log records counts only, never the text.
+- **Drag and drop:**
+  - A file dragged from Files onto a program window becomes `SURF_EV_DROP` with a token.
+  - `SURF_DROP` answers the path once and grants one read of that file, for a minute, whatever the app's
+    permissions. Path limits still apply.
+  - Built-in windows take no drops.
+- **Notification centre:**
+  - Opens from the clock. It keeps the last 30 notifications, newest first, and the bar shows an unread dot.
+  - Do Not Disturb keeps notifications quiet, but warnings still show.
+  - Behind the lock screen only warnings are shown.
+  - `notifications [clear | dnd on|off | open | reopen]` in the Terminal.
+- **Window switching:** Alt+Tab goes through built-in and program windows. An overlay shows a tile with a
+  live preview for each window, and highlights the one coming forward.
+- **Crash notifications:**
+  - A program that stops with its window open (a fault, out of memory, or a panic) produces a warning
+    ("… quit unexpectedly").
+  - The notification centre has a Reopen button for it, which runs the program again.
+  - Counted in `display`.
+- **Settings > Status:** network, storage, updates and backups, each with its state and what to do about it
+  (`aush/src/health.rs`, host-tested).
+- **Multi-user sessions:**
+  - A parked session's programs run at a quarter of their account's CPU weight.
+  - `sessions` shows each background session's processes, memory, CPU time and share.
+  - The cap of 4 sessions and the heap reserve still apply.
+
+Verification: host tests (`gfx::centre`, `aush::health`, appkit) and the QEMU display suite
+(`desktop_fundamentals`). The suite covers:
+- Terminal paste;
+- the history, and Do Not Disturb;
+- a file dragged onto `sdkdemo`: one read, then refused;
+- `sdkdemo` stopping itself, the warning, and Reopen;
+- Settings > Status, and the switcher.
+
+The fast-user-switching test checks the background share.
+
+Not yet: dragging between program windows or out of them, text drops, notification actions other than
+Reopen, and memory limits for parked sessions (only their CPU is reduced).
+
+## Coordinated workstream: graphics
+
+| Stage ([GRAPHICS.md](GRAPHICS.md)) | Status |
+|---|---|
+| 1. Damage tracking | QEMU tested |
+| 2. Retained surfaces | Bodies retained; composition clipped to damage; content changes damage only the changed part of a body (QEMU tested). Window moves damage the old and new rectangles. Toasts and typing in Find damage only their area |
+| 3. Compositor/WM split | Done: `compositor.rs` owns surfaces, damage and composition; the WM hands it a scene. Composition redraws each damaged rectangle separately (host-tested equal to a full pass; QEMU checks every 4th clipped composition) |
+| 4. Presentation boundary | Done: each step copies only the damage and is counted (`display`); Player pictures are copied once, process to process (`proc::transfer`), not twice through the kernel; large kernel copies take the scheduler lock 64 KiB at a time (QEMU checked) |
+| 5. App surfaces | Done (ABI 1.15 `CALL_SURFACE`): programs open windows; commits copy only the changed rectangles, process to process, and release the buffer on return; kernel validation; keys, clicks and close as messages (QEMU `display`). ABI 1.21: the surface contract (generation, stride, format, submit/release with sequence numbers, presentation notices, resize; see below). Not yet: shared buffers |
+| 6. Advanced output | Done in part: effects that can each be turned off (`theme effects`), animation scheduling (`desktopd` is ticked only when it asks, deskipc 4), frame pacing at 60 Hz, a sliding toast (preview and QEMU `display`). Not yet: extended displays (mirrored only), GPU composition, refresh rate from EDID |

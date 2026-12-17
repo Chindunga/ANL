@@ -42,12 +42,19 @@ pub enum Effect {
     Notify(String, String, bool),
     /// Appearance: true = dark.
     Theme(bool),
+    /// A visual effect (`shadows`, `blur`, `animations`, `all`) on or off.
+    Visual(String, bool),
 }
 
 #[derive(Default)]
 pub struct Run { pub lines: Vec<String>, pub effects: Vec<Effect> }
 
 /// A disk shown in the Files sidebar.
+/// One line of Settings > Status: an area ("Network"), how it is (`level` 0 fine, 1 needs a look, 2 a
+/// problem), what it is doing, and what the person can do about it (empty when nothing is needed).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Health { pub area: String, pub level: u8, pub state: String, pub fix: String }
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Vol { pub name: String, pub path: String, pub fs: String, pub read_only: bool, pub shared: bool }
 
@@ -134,6 +141,10 @@ pub struct PromptReq { pub app: String, pub perm: u16, pub what: String }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Answer { Deny, Once, Always }
 
+/// A program asking the person at the screen for admin rights (`CALL_ELEVATE`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ElevateReq { pub program: String, pub pid: u32, pub user: String, pub reason: String }
+
 pub trait Provider {
     fn perm_rows(&mut self) -> Vec<PermRow> { Vec::new() }
     /// Allow or take back a permission for the signed-in user.
@@ -148,6 +159,10 @@ pub trait Provider {
     fn package_at(&mut self, _path: &str) -> Result<PkgRow, String> { Err(String::from("not a package")) }
     fn pending_prompt(&mut self) -> Option<PromptReq> { None }
     fn answer_prompt(&mut self, _a: Answer) {}
+    fn pending_elevation(&mut self) -> Option<ElevateReq> { None }
+    /// `Some(pin)` allows with the admin's PIN or password; `None` refuses. An error (a wrong PIN) keeps the
+    /// request waiting unless the provider gave up on it, in which case `pending_elevation` no longer shows it.
+    fn answer_elevation(&mut self, _pin: Option<&str>) -> Result<(), String> { Ok(()) }
 
     fn user_name(&self) -> String;
     fn is_admin(&self) -> bool;
@@ -160,6 +175,16 @@ pub trait Provider {
     fn run(&mut self, line: &str) -> Run;
     /// Whether the arguments must be excluded from terminal echo and history.
     fn private_command(&self, _line: &str) -> Option<&'static str> { None }
+    /// `private_command` as an owned name, for the desktop's message boundary (`wire`).
+    fn private_command_name(&self, line: &str) -> Option<String> { self.private_command(line).map(String::from) }
+    /// Ctrl+C in the Terminal: sends an interrupt to the programs started from it that still run; returns how many.
+    fn interrupt(&mut self) -> usize { 0 }
+    /// Job control in the Terminal: Ctrl+Z stops the programs started from it (`stop`), `fg` and `bg` continue
+    /// them; returns how many.
+    fn job_control(&mut self, _stop: bool) -> usize { 0 }
+    /// Settings > Status: how the network, storage, updates and backups are doing, each with what to do about a
+    /// problem (empty when the host has nothing to say).
+    fn health(&mut self) -> Vec<Health> { Vec::new() }
     /// e.g. "27.4 MiB free on Aurora Disk"
     fn free_text(&mut self) -> String;
     /// Free space on the disk holding `path` (defaults to the root disk).
@@ -187,6 +212,9 @@ pub trait Provider {
     }
     /// Checks a PIN and makes `user` the session user (unlocking their files).
     fn sign_in(&mut self, _user: &str, _pin: &str) -> Result<(), String> { Err(String::from("sign-in is not available")) }
+    /// True right after `sign_in` when the host keeps the previous person's session running and gives the new
+    /// person a desktop of their own (fast user switching): the desktop that took the PIN stays locked.
+    fn switching(&self) -> bool { false }
     /// Sleep, restart or shut down from the sign-in screen.
     fn power(&mut self, _a: Power) -> Result<(), String> { Err(String::from("not available here")) }
     /// Opens a WAV, MP3 or AVI file and starts playing it.

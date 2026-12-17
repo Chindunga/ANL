@@ -1,0 +1,22 @@
+aurora-revoke: generation 2 with 3 entries written to target/revoke2.list
+aurora-dev: developer key 9008ecccb459106f written to target/devkey; send developer.pub to be certified
+aurora-dev: certified developer acme (key 9008ecccb459106f) for packages acme-... declaring at most files.read; written to target/devkey/acme.cert
+aurora-dev: acme-hello 1.0.0 signed by developer acme (11693 bytes) written to target/devkey/acme-hello.aap
+aurora-revoke: generation 1 with 1 entry written to target/revoke1.list
+  signature and nonce: good (tpm2_checkquote)
+  PCR values: match the quoted digest (10 PCRs)
+  PCR 9: the log of 13 event(s) replays to the quoted value
+  PCR 10: the log of 1 event(s) replays to the quoted value
+  attestation key (enrol it with --ak next time): b0ab05b4bb7ef56554b1f73e8d8fdf99cec935d9f0fc768b6820097354ae6a24
+    0 ade289075dcb02db8e285ba52dcf108cc6bfeb5544d194937056e20c473914ab
+    1 6b057d9d98cf9a39b37f5c4dede0ad2f7cab767898a388afdd61502e36500393
+    2 f4fe1579ee538f5deaf151922e82a9098ed637faf9bee277ce65711356fcc4aa
+    3 3d458cfe55cc03ea1f443f1562beec8df51c75e14a9fcf9a7234a13f198e7969
+    4 d8ffe3e3d778ebfb052c7dc82b5750e269d3b01424dffcea676adebf3f93d54a
+    5 a5ceb755d043f32431d63e39f5161464620a3437280494b5850dc1b47cc074e0
+    6 3d458cfe55cc03ea1f443f1562beec8df51c75e14a9fcf9a7234a13f198e7969
+    7 b5710bf57d25623e4019027da116821fa99f5c81e9e38b87671cc574f9281439
+  ATTESTATION VERIFIED
+  after restart:   7 b5710bf57d25623e4019027da116821fa99f5c81e9e38b87671cc574f9281439
+  ATTESTATION VERIFIED
+ATTEST SMOKE PASSED

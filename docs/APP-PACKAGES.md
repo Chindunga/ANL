@@ -53,11 +53,26 @@ summary=Sample app that reads and writes files
 kind=app            (app or tool; default app)
 requires=other,names
 permissions=files.read,files.write
+sandbox=app         (none, app, compute, filter or server; default none)
 ```
 
 `name` is 1 to 15 characters of `a-z`, `0-9` and `-`. `abi` must be `1`. The
 manifest is at most 1 KiB, with no duplicate or unknown keys.
 `aurora-sign <key-dir> <out-dir> app:<manifest>:<elf>` builds a package.
+
+### Sandbox
+
+`sandbox` puts kernel limits on the program before its first instruction. The kernel starts it held, sets the limits, then lets it run.
+
+| Value | System-call groups | Paths |
+|---|---|---|
+| `none` | all | not limited (the permission checks still apply) |
+| `app` | all but drivers, service reports and signals to other processes | the app's own data folders (read and write); the home folder and `/public` read-only with `files.read`, or read and write with `files.write` or `files.share`; the rest of `~/Library` hidden |
+| `compute` | console and memory | none |
+| `filter` | console, memory and messages, channels and pipes | none |
+| `server` | as `filter`, plus local sockets | none |
+
+The paths are locked, so the program cannot widen them. They are the same path limits a program can set on itself with `unveil` (see [Kernel](KERNEL.md#path-limits)). The sample tool `sandboxapp` is packaged with `sandbox=app`.
 
 ## Package manager
 
@@ -69,6 +84,8 @@ Aura Shell.
 | `pkg list`, `pkg search <text>`, `pkg info <name>` | Browse the catalogs and what is installed. |
 | `pkg install <name> [--system]` | Installs the package and what it requires, dependencies first. |
 | `pkg remove <name>` | Removes it; refuses while another installed package needs it. |
+| `pkg update [<name>]` | Updates installed packages (admin only), from a delta when one fits. |
+| `pkg rollback <name>` | Returns to the version the last update replaced (admin only). |
 | `install <file.aap> [--system]` | Installs one package file. |
 | `uninstall <app>` | Same as `pkg remove`. |
 | `apps` | Installed bundles, what they ask for, what you allowed. |
@@ -76,6 +93,59 @@ Aura Shell.
 Any user installs apps for themselves. `--system` (everyone) and tools need the
 admin. An older version is refused. A newer version keeps only the grants it
 still declares, and new permissions start denied.
+
+## Third-party developers
+
+Packages signed by the AuroraOS build key are trusted as before. A developer
+can also sign their own packages, with a key the build key has certified:
+
+    aurora-dev keygen ~/acme-key                     # the developer: developer.key and developer.pub
+    aurora-dev certify target/keys acme developer.pub files.read,network acme.cert Acme Software
+                                                     # whoever holds the build key
+    aurora-dev sign ~/acme-key acme.cert app.manifest app.elf [out.aap] [--root signing.pub]
+                                                     # the developer, for each release
+
+The certificate is a short text signed by the build key: the developer id, a
+display name, the developer's public key and the most permissions their
+packages may declare. It travels inside each package, after the developer's
+signature (`package || certificate || length || "AURADEV1"`). Both the kernel,
+at every launch, and the package manager check that
+
+- the certificate is signed by the build key and the package by the key it names;
+- the package is named `<id>-...`, so a developer cannot ship a package that
+  takes the name of a system package or another developer's. Ids are 2 to 8
+  of `a-z` and `0-9`; ids that would pass for the system's own (`aurora`,
+  `auroraos`, `system`, `sys`, `kernel`, `root`, `admin`, `builtin`, `core`,
+  `initd`) are refused, so `aurora-dev certify` will not sign them and a
+  certificate that names one does not open;
+- it declares no permission beyond the certificate, and declares a sandbox;
+- the developer is not on the revocation list (`developer <id>` entries, made
+  with `aurora-revoke ... developer:<id>`); a revoked developer's packages no
+  longer install or start.
+
+An installed app is only replaced, updated or rolled back by a package from
+the same signer. `pkg info` shows who signed a package, and the kernel log
+names the signer of every app it starts.
+
+## Updates
+
+`pkg update` compares each installed package with the catalogs. For a newer
+version it first looks for a delta, a `.aad` file in a catalog made with
+
+    aurora-delta <old.aap> <new.aap> [out.aad]
+
+A delta names the app, the from and to versions, the SHA-256 of the package it
+applies to and of the package it makes, and a list of copy and insert
+operations. It is used only if the installed package's hash matches, the result
+has the expected length and hash, and the result passes the same signature and
+manifest checks as any package, with the expected name and version. Otherwise
+the update falls back to the full package from the catalog, or reports that it
+has none. Missing requirements are installed first. A small change to a 200 KB
+package gave a 220-byte delta.
+
+The replaced package is kept as `Contents/previous`. `pkg rollback <name>` puts
+it back and keeps the newer one as previous, so running it again returns to the
+update. Rollback skips the downgrade check but not the signature check.
 
 ## Permissions
 
@@ -96,7 +166,7 @@ minus anything the administrator has blocked.
 | `search` | `seek`, `index` |
 | `system.info` | `sys`, `mem`, `log`, `cpu`, `devices`, `drives`, `usb`, `drivers`, `trust`, `progs` |
 | `processes` | `run`, `tasks`, `end` |
-| `network` | `net` |
+| `network` | `net`, and opening network connections and listening (`CALL_NET_OPEN`, ABI 1.16, listening 1.17; sending, receiving and closing need nothing more, only the process that opened a connection can use it) |
 | `desktop` | `open`, `shut`, `wins`, `theme` |
 
 Never available to apps, even if declared: accounts and PINs, power and
@@ -133,14 +203,17 @@ everyone. Opening an `.aap` file shows the same sheet.
 
 ## What this does not do
 
-- Only the AuroraOS build key signs packages. There is no third-party
-  developer enrollment, store or revocation list.
-- Gating covers the shell call interface. Syscalls other than `call` (memory,
-  timers, console output, exit) are not filtered. There is no network, file or
-  memory sandbox beyond per-process address spaces.
+- Developers are certified by hand with `aurora-dev certify`: there is no
+  enrollment service, store or review, and certificates do not expire (they
+  end only through the revocation list). One build key is the only root.
+- Gating covers the shell call interface. A package without `sandbox` keeps
+  every system-call group; one with it is filtered by group and path, not by
+  each call's other arguments. Network access has no sandbox of its own yet.
 - System Integrity is enforced by the running system's call layer only.
 - Software is not on the shelf; open it from Find or `open Software`.
 - Screen reader support is not claimed.
+- Updates run when the admin asks; there is no background check or
+  download from a server. System updates (the EFI slots) have no in-OS writer.
 - Not verified on physical hardware.
 
 ## Tests

@@ -1,0 +1,11 @@
+# Spins until its CPU limit ends it; not restarted.
+[service]
+name = "cpuhog"
+exec = "svctest"
+args = ["cpu"]
+
+[limits]
+cpu_s = 1
+
+[restart]
+policy = "never"

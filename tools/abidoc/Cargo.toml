@@ -1,0 +1,7 @@
+[package]
+name = "aurora-abidoc"
+version = "0.1.0"
+edition = "2021"
+description = "Generates docs/SYSCALLS.md from the system-call table (abi/syscall.rs) and checks the table"
+
+[dependencies]

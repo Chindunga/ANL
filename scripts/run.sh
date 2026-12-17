@@ -20,7 +20,7 @@ else BOOT_ARGS=(-drive if=ide,index=0,format=raw,file="fat:rw:target/esp${SUFFIX
 # Select a display powered by a staged user-mode driver rather than linear GOP.
 VGA_ARGS=()
 case "${VGA:-std}" in
-  virtio) VGA_ARGS=(-vga none -device virtio-gpu-pci) ;;
+  virtio) VGA_ARGS=(-vga none -device virtio-gpu-pci,max_outputs=${VGA_OUTPUTS:-1}) ;;
   rv100) VGA_ARGS=(-vga none -device ati-vga,model=rv100,romfile=) ;;
 esac
 OVMF_CODE=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
@@ -73,19 +73,30 @@ else
             -device usb-ehci,id=ehci -drive file=target/usb-ehci.img,if=none,id=us2,format=raw -device usb-storage,bus=ehci.0,drive=us2
             -device piix3-usb-uhci,id=uhci -device usb-hub,bus=uhci.0,port=1 -drive file=target/usb-uhci.img,if=none,id=us3,format=raw -device usb-storage,bus=uhci.0,port=1.3,drive=us3)
 fi
+# Optional extra disk (tests: a GPT disk with a swap partition).
+EXTRA_DISK_ARGS=()
+[[ -n "${SWAPDISK:-}" ]] && EXTRA_DISK_ARGS=(-drive if=ide,index=3,format=raw,file="$SWAPDISK")
 DISPLAY_ARGS=()
 [[ "${HEADLESS:-0}" == "1" ]] && DISPLAY_ARGS=(-display none)
+# Test runs (TEST_SERIAL=1): an extra SSDT declares a battery, AC adapter, lid, fan, power button and thermal
+# zone with fixed readings, so acpid's AML path is checked (q35 declares none). POWER_SSDT=0 leaves it out;
+# POWER_SSDT_HOT=1 adds a second zone above its passive point (the acpi suite's thermal policy check).
+ACPI_ARGS=()
+if [[ "${TEST_SERIAL:-0}" == "1" && "${POWER_SSDT:-1}" == "1" ]]; then
+  python3 scripts/mk-power-ssdt.py ${POWER_SSDT_HOT:+--hot} target/power-ssdt.aml && ACPI_ARGS=(-acpitable file=target/power-ssdt.aml)
+fi
 # q35: ICH9 AHCI (SATA) for the ESP and root disk, NVMe, xHCI USB 3 with a
-# keyboard, mouse and flash drive, Intel e1000 on QEMU user networking (DHCP),
+# keyboard, mouse and flash drive, Intel e1000 (or NIC=rtl8139) on QEMU user networking (DHCP),
 # and Intel HD Audio (detected only).
-exec qemu-system-x86_64 -machine "${QEMU_MACHINE:-q35}" -cpu ${CPU:-max} -m 1G -smp 2 \
+exec qemu-system-x86_64 -machine "${QEMU_MACHINE:-q35}" -cpu ${CPU:-max} -m 1G -smp "${SMP:-2}" \
   -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
   -drive if=pflash,format=raw,file=target/OVMF_VARS.fd \
   "${BOOT_ARGS[@]}" "${VGA_ARGS[@]}" \
-  -drive if=ide,index=2,format=raw,file="$DISK" \
+  -drive if=ide,index=2,format=raw,file="$DISK"${DISK_OPTS:-} \
+  "${EXTRA_DISK_ARGS[@]}" \
   -drive file="$NVME",if=none,id=nv0,format=raw -device nvme,drive=nv0,serial=AURORA01 \
   "${USB_ARGS[@]}" \
-  -netdev user,id=n0,hostfwd=tcp:127.0.0.1:8081-:80 -device e1000,netdev=n0 ${NETDUMP:+-object filter-dump,id=fd0,netdev=n0,file=$NETDUMP} \
+  -netdev user,id=n0,hostfwd=tcp:127.0.0.1:8081-:80,hostfwd=tcp:127.0.0.1:8082-:8090,hostfwd=udp:127.0.0.1:8083-:8091 -device ${NIC:-e1000},netdev=n0 ${NETDUMP:+-object filter-dump,id=fd0,netdev=n0,file=$NETDUMP} \
   -audiodev "${AUDIODEV:-none,id=snd0}" -device intel-hda -device hda-duplex,audiodev=snd0${HDA_OPTS:-} \
   -serial "${SERIAL:-stdio}" -monitor "${MONITOR:-none}" \
-  "${DISPLAY_ARGS[@]}" "$@"
+  "${ACPI_ARGS[@]}" "${DISPLAY_ARGS[@]}" "$@"

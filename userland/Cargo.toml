@@ -10,11 +10,64 @@ test = false
 
 [dependencies]
 linked_list_allocator = { version = "0.10", default-features = false, features = ["const_mut_refs"] }
+# The init and service-manager core (no_std + alloc); "initcore" so it does not clash with the initd program.
+initcore = { package = "initd", path = "../initd" }
+# Decoders for mediad (media files are parsed outside the kernel).
+media = { package = "aurora-media", path = "../media" }
+# The window manager and built-in apps for desktopd (the desktop runs outside the kernel).
+gfx = { package = "aurora-gfx", path = "../gfx" }
+# The file-system parsers for fsd (disks the system did not make are read outside the kernel).
+vfs = { package = "aurora-vfs", path = "../vfs" }
+aurafs = { path = "../aurafs" }
+# The TCP/IP stack for netd (network packets are parsed outside the kernel).
+# The sleep and wake policy engine for powerd; "powercore" so it does not clash with the powerd program.
+powercore = { package = "powerd", path = "../powerd" }
+# gzip and SHA-256 for the Aura Shell program (archives are parsed in ring 3, never in the kernel).
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+crc32fast = { version = "1", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "medium-ip", "proto-ipv4", "proto-ipv6", "iface-max-addr-count-4", "proto-dhcpv4", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4"] }
+# DNS queries and answers with their TTLs for netd (smoltcp's DNS socket does not pass the TTL on).
+netproto = { path = "../netproto" }
+wgproto = { path = "../wgproto" }
+# Battery, AC adapter, lid, fan and thermal readings from the firmware's AML, for acpid.
+acpidev = { path = "../acpidev" }
+# TLS 1.3 client for programs (tlsget): handshake, records and certificate checks (P-256), no_std. The AES and
+# GHASH code runs in its portable form (`aes_force_soft`, `polyval_force_soft` in .cargo/config.toml): programs
+# are built without SSE.
+embedded-tls = { version = "0.19", default-features = false, features = ["rustpki"] }
+embedded-io = "0.7"
+rand_core = { version = "0.6", default-features = false }
+
+[features]
+# Built into initd only on test images: units that crash, are refused, or get blocked on purpose.
+test-units = []
+
+# The application SDK (`sdk/`, crate `aurora-sdk`) builds on this library; SDK apps are its programs.
+[workspace]
+members = [".", "sdk"]
+default-members = ["."]
 
 [profile.release]
 panic = "abort"
 opt-level = "s"
 lto = true
+
+# Integer overflow checks are off by default; `OVERFLOW_CHECKS=1 scripts/build-media.sh` turns them on for an
+# audit build. These crates stay unchecked even then.
+# Video and audio decoders: their inner loops are hot, the code is fuzzed, and they run sandboxed in mediad.
+[profile.release.package.aurora-media]
+overflow-checks = false
+[profile.release.package.rust_h264]
+overflow-checks = false
+[profile.release.package.aurora-hevc]
+overflow-checks = false
+[profile.release.package.aurora-aac]
+overflow-checks = false
+[profile.release.package.nanomp3]
+overflow-checks = false
+[profile.release.package.zune-jpeg]
+overflow-checks = false
 
 [profile.dev]
 panic = "abort"

@@ -11,3 +11,4 @@ path = "src/main.rs"
 aurafs = { path = "../../aurafs" }
 aush = { path = "../../aush" }
 aurora-crypto = { path = "../../crypto" }
+aurora-vfs = { path = "../../vfs" }

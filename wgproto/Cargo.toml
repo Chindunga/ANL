@@ -1,0 +1,15 @@
+[package]
+name = "wgproto"
+version = "0.1.0"
+edition = "2021"
+description = "WireGuard protocol (initiator side) for AuroraOS netd: Noise IKpsk2 handshake, transport data, replay window and timers; no_std + alloc"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+blake2 = { version = "0.10", default-features = false }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
+zeroize = { version = "1", default-features = false }
+
+[dev-dependencies]
+boringtun = { version = "0.7.1", default-features = false }

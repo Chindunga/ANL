@@ -4,12 +4,21 @@
 //! last mapping of it is gone.
 use crate::paging;
 use crate::proc::sysabi::{self, Errno};
+use alloc::string::String;
 use alloc::vec::Vec;
-use spin::Mutex;
+use crate::klock::Mutex;
 use x86_64::instructions::interrupts::without_interrupts;
 
-struct Obj { id: u32, uid: u32, name: [u8; 24], len: u8, frames: Vec<u64>, refs: u32, unlinked: bool }
+/// `file` is set for a page-cache entry: the pages of a file mapped with `MAP_SHARED` (one entry per file, for
+/// every user). It has no name, cannot be attached by id, and lives while it is mapped. `flen` is the file's
+/// length, `writer` the user of the last writable mapping (whose rights write it back), `cut` marks an entry
+/// whose file was removed, renamed or outgrew it: its mappings keep their pages, nothing else sees them.
+/// `dirty`: a mapping of a file entry wrote to it (the CPU's dirty bit, gathered when each mapping goes or at
+/// `msync`); a writable file mapping that never wrote is not written back.
+struct Obj { id: u32, uid: u32, name: [u8; 24], len: u8, frames: Vec<u64>, refs: u32, unlinked: bool, file: Option<String>, flen: u64, writer: Option<u32>, cut: bool, dirty: bool }
 static OBJECTS: Mutex<Vec<Obj>> = Mutex::new(Vec::new());
+/// Cache entries whose last mapping is gone, waiting for the kernel task to write them back.
+static PENDING: Mutex<Vec<Obj>> = Mutex::new(Vec::new());
 static NEXT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
 
 fn same(o: &Obj, uid: u32, name: &[u8]) -> bool { !o.unlinked && o.uid == uid && &o.name[..o.len as usize] == name }
@@ -27,7 +36,7 @@ pub fn open(uid: u32, name: &[u8], pages: u64, flags: u64) -> Result<u32, Errno>
         }
         if flags & sysabi::SHM_CREATE == 0 { return Err(Errno::NoEnt); }
         if pages == 0 || pages > sysabi::SHM_MAX_PAGES { return Err(Errno::Inval); }
-        if all.len() >= sysabi::SHM_MAX_OBJECTS || all.iter().filter(|o| o.uid == uid && !o.unlinked).count() >= 8 { return Err(Errno::NoMem); }
+        if all.iter().filter(|o| o.file.is_none()).count() >= sysabi::SHM_MAX_OBJECTS || all.iter().filter(|o| o.uid == uid && !o.unlinked).count() >= 8 { return Err(Errno::NoMem); }
         let mut frames = Vec::new();
         frames.try_reserve_exact(pages as usize).map_err(|_| Errno::NoMem)?;
         for _ in 0..pages {
@@ -36,7 +45,7 @@ pub fn open(uid: u32, name: &[u8], pages: u64, flags: u64) -> Result<u32, Errno>
         let id = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let mut n = [0u8; 24];
         n[..name.len()].copy_from_slice(name);
-        all.push(Obj { id, uid, name: n, len: name.len() as u8, frames, refs: 0, unlinked: false });
+        all.push(Obj { id, uid, name: n, len: name.len() as u8, frames, refs: 0, unlinked: false, file: None, flen: 0, writer: None, cut: false, dirty: false });
         Ok(id)
     })
 }
@@ -55,7 +64,7 @@ pub fn unlink(uid: u32, name: &[u8]) -> Result<(), Errno> {
 pub fn attach(id: u32, uid: u32, pages: u64) -> Result<Vec<u64>, Errno> {
     without_interrupts(|| {
         let mut all = OBJECTS.lock();
-        let Some(o) = all.iter_mut().find(|o| o.id == id) else { return Err(Errno::NoEnt) };
+        let Some(o) = all.iter_mut().find(|o| o.id == id && o.file.is_none()) else { return Err(Errno::NoEnt) };
         if uid != 0 && o.uid != uid { return Err(Errno::Acces); }
         if pages == 0 || pages > o.frames.len() as u64 { return Err(Errno::Inval); }
         let mut v = Vec::new();
@@ -67,14 +76,136 @@ pub fn attach(id: u32, uid: u32, pages: u64) -> Result<Vec<u64>, Errno> {
 }
 
 /// Drops a mapping reference; frees the object if it was unlinked and unused.
+/// Records that a mapping wrote to entry `id`.
+pub fn mark_dirty(id: u32) {
+    without_interrupts(|| { if let Some(o) = OBJECTS.lock().iter_mut().find(|o| o.id == id) { o.dirty = true; } })
+}
 pub fn detach(id: u32) {
     without_interrupts(|| {
         let mut all = OBJECTS.lock();
         let Some(i) = all.iter().position(|o| o.id == id) else { return };
         all[i].refs = all[i].refs.saturating_sub(1);
-        if all[i].refs == 0 && all[i].unlinked { free(all.swap_remove(i)); }
+        if all[i].refs == 0 && all[i].unlinked {
+            let o = all.swap_remove(i);
+            // The last mapping of a file that was mapped writable: the kernel task writes it back.
+            if o.file.is_some() && o.writer.is_some() && !o.cut && o.dirty { PENDING.lock().push(o); }
+            else {
+                if o.file.is_some() && o.writer.is_some() && !o.cut { crate::serial::write_line(&alloc::format!("pcache: {} unchanged, not written back", o.file.as_deref().unwrap_or(""))); }
+                free(o);
+            }
+        }
     })
 }
 
+fn live(o: &Obj, path: &str) -> bool { !o.cut && o.file.as_deref() == Some(path) }
+fn bytes(o: &Obj) -> Vec<u8> {
+    let n = (o.flen as usize).min(o.frames.len() * 4096);
+    let mut v = Vec::with_capacity(n);
+    for (k, f) in o.frames.iter().enumerate() {
+        let take = n.saturating_sub(k * 4096).min(4096);
+        if take == 0 { break; }
+        v.extend_from_slice(unsafe { core::slice::from_raw_parts(*f as *const u8, take) });
+    }
+    v
+}
+
+/// Whether the page cache holds the file at `path` (normalised absolute path).
+pub fn file_shared(path: &str) -> bool { without_interrupts(|| OBJECTS.lock().iter().any(|o| live(o, path)) || PENDING.lock().iter().any(|o| live(o, path))) }
+
+/// The page-cache entry of the file at `path` (normalised), made from `data` if there is none yet: its id and up
+/// to `pages` of its frames, with a mapping reference taken. Every process mapping the file shares these pages.
+/// `writer` is the user of a writable mapping (checked for write access by the caller).
+pub fn attach_file(writer: Option<u32>, path: &str, data: &[u8], pages: u64) -> Result<(u32, Vec<u64>), Errno> {
+    without_interrupts(|| {
+        let mut all = OBJECTS.lock();
+        let i = match all.iter().position(|o| live(o, path)) {
+            Some(i) => i,
+            None => {
+                // Unmapped a moment ago and not written back yet: it is still the newest copy.
+                let mut pend = PENDING.lock();
+                if let Some(k) = pend.iter().position(|o| live(o, path)) {
+                    all.push(pend.swap_remove(k));
+                } else {
+                    if all.iter().filter(|o| o.file.is_some()).count() >= sysabi::SHM_MAX_OBJECTS { return Err(Errno::NoMem); }
+                    let need = (data.len() as u64).div_ceil(4096).max(1);
+                    let mut frames = Vec::new();
+                    frames.try_reserve_exact(need as usize).map_err(|_| Errno::NoMem)?;
+                    for k in 0..need as usize {
+                        let Some(f) = paging::try_frame_pub() else { for f in frames { paging::free_frame(f); } return Err(Errno::NoMem) };
+                        let chunk = &data[(k * 4096).min(data.len())..((k + 1) * 4096).min(data.len())];
+                        unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), f as *mut u8, chunk.len()); core::ptr::write_bytes((f as *mut u8).add(chunk.len()), 0, 4096 - chunk.len()); }
+                        frames.push(f);
+                    }
+                    let id = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    all.push(Obj { id, uid: 0, name: [0; 24], len: 0, frames, refs: 0, unlinked: true, file: Some(String::from(path)), flen: data.len() as u64, writer: None, cut: false, dirty: false });
+                }
+                all.len() - 1
+            }
+        };
+        let o = &mut all[i];
+        let n = pages.min(o.frames.len() as u64);
+        let mut v = Vec::new();
+        v.try_reserve_exact(n as usize).map_err(|_| Errno::NoMem)?;
+        v.extend_from_slice(&o.frames[..n as usize]);
+        o.refs += 1;
+        if writer.is_some() { o.writer = writer; }
+        Ok((o.id, v))
+    })
+}
+
+/// Entries to write back: (path, user, contents). Their frames are freed.
+pub fn take_writebacks() -> Vec<(String, u32, Vec<u8>)> {
+    let done: Vec<Obj> = without_interrupts(|| core::mem::take(&mut *PENDING.lock()));
+    done.into_iter().map(|o| { let v = bytes(&o); let r = (o.file.clone().unwrap_or_default(), o.writer.unwrap_or(0), v); free(o); r }).collect()
+}
+
+/// The page cache as the file system sees it (`vfs::PageCache`).
+pub struct Cache;
+pub static CACHE: Cache = Cache;
+fn with_entry<R>(path: &str, f: impl FnOnce(&mut Obj) -> R) -> Option<R> {
+    without_interrupts(|| {
+        let mut all = OBJECTS.lock();
+        if let Some(o) = all.iter_mut().find(|o| live(o, path)) { return Some(f(o)); }
+        let mut pend = PENDING.lock();
+        pend.iter_mut().find(|o| live(o, path)).map(f)
+    })
+}
+impl vfs::PageCache for Cache {
+    fn read(&self, path: &str) -> Option<Vec<u8>> {
+        with_entry(path, |o| if o.flen <= o.frames.len() as u64 * 4096 { Some(bytes(o)) } else { None }).flatten()
+    }
+    fn wrote(&self, path: &str, data: &[u8], append: bool) {
+        with_entry(path, |o| {
+            let start = if append { o.flen as usize } else { 0 };
+            let end = start + data.len();
+            let cap = o.frames.len() * 4096;
+            // Bytes past the new end (a shorter file) read as zero in the mappings.
+            let clear_to = if append { end } else { (o.flen as usize).max(end) };
+            for (k, f) in o.frames.iter().enumerate() {
+                let (lo, hi) = (k * 4096, (k + 1) * 4096);
+                for pos in lo.max(start)..hi.min(clear_to) {
+                    let b = if pos < end { data[pos - start] } else { 0 };
+                    unsafe { *((*f as *mut u8).add(pos - lo)) = b; }
+                }
+            }
+            o.flen = end as u64;
+            // A file that outgrew its pages is read from disk from now on; its mappings keep what they have.
+            if end > cap { o.cut = true; }
+        });
+        // A cut entry waiting for write-back must not overwrite the newer file.
+        without_interrupts(|| { let mut pend = PENDING.lock(); let mut k = 0; while k < pend.len() { if pend[k].cut { free(pend.swap_remove(k)); } else { k += 1; } } });
+    }
+    fn gone(&self, path: &str) {
+        let under = alloc::format!("{}/", path);
+        let hit = |o: &Obj| o.file.as_deref().is_some_and(|f| f == path || f.starts_with(&under));
+        without_interrupts(|| {
+            for o in OBJECTS.lock().iter_mut() { if hit(o) { o.cut = true; } }
+            let mut pend = PENDING.lock();
+            let mut k = 0;
+            while k < pend.len() { if hit(&pend[k]) { free(pend.swap_remove(k)); } else { k += 1; } }
+        });
+    }
+}
+
 /// Pages held by all objects.
-pub fn total_pages() -> u64 { without_interrupts(|| OBJECTS.lock().iter().map(|o| o.frames.len() as u64).sum()) }
+pub fn total_pages() -> u64 { without_interrupts(|| OBJECTS.lock().iter().chain(PENDING.lock().iter()).map(|o| o.frames.len() as u64).sum()) }

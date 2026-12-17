@@ -72,9 +72,9 @@ device grant. A driver may not read the console (`0x67`) or run shell calls
 
 | No. | Call | What it does |
 |---|---|---|
-| `0x80` | dev | Describe the granted device: bus/slot/function, IDs, IRQ line, BAR sizes |
-| `0x81` | cfg | Read or write one 32-bit register in the device's own PCI configuration space. Writes to the BARs (0x10 to 0x27) and the expansion ROM (0x30) are refused, so a driver cannot move the device over RAM |
-| `0x82` | map | Map one of the device's memory BARs into the driver (uncached, not executable). Only the device's own BARs |
+| `0x80` | dev | Describe the granted device: bus/slot/function, IDs, IRQ line, BAR sizes, and (8 more bytes, when the buffer has room) how its interrupt is wired: 0 none, 1 MSI, 2 MSI-X, 3 legacy INTx, then the vector or line |
+| `0x81` | cfg | Read or write one 32-bit register in the device's own PCI configuration space. Writes to the BARs (0x10 to 0x27), the expansion ROM (0x30) and the MSI and MSI-X capabilities are refused, so a driver can neither move the device over RAM nor aim its interrupt messages at another vector or CPU |
+| `0x82` | map | Map one of the device's memory BARs into the driver (uncached, not executable). Only the device's own BARs; the pages holding the MSI-X table and pending bits are left out |
 | `0x83` | dma | Allocate zeroed, physically contiguous memory for the device to read and write (up to 16 MiB per driver), freed when the driver ends |
 | `0x84` | phys | Physical address of the driver's own DMA memory, so it can give it to the device |
 | `0x85` | screen | Display drivers only: map the kernel's screen buffer, ask what changed since last time, and report a frame shown |
@@ -84,6 +84,53 @@ When a driver ends, normally or by a fault, the kernel turns off bus mastering
 on its device before freeing its DMA memory, then starts it again. After three
 restarts it gives up and logs it. `drivers` (alias `lsmod`, call `0x79`) lists
 each driver, its device, pid, state and restart count.
+
+## Suspend and resume (the power contract)
+
+A driver that calls `drv_pm(DRV_PM_TAKE)` (ABI 1.20; `drv::pm_take`) answers the kernel's suspend and resume
+requests itself. It checks once per pass of its main loop (`drv::pm_check`); the kernel wakes it when it posts
+a request. Drivers take no messages, so the request comes through the same call.
+- **Suspend.** Finish the request in hand, start no new DMA, answer, then leave the device alone until the
+  resume.
+- **Resume.** Set the device up from scratch, as if it had lost power, then answer with whether that worked.
+Each step has a 3 s deadline. A driver that misses it, or answers that its device failed, is stopped. The
+supervisor then starts it again: after the wake for a missed suspend, at once for a missed resume. The states,
+the ordering against powerd's clients and `power check` are in [POWER.md](POWER.md). AHCI, NVMe, HD Audio,
+xHCI, e1000, RTL8139 and virtio-net take the contract. The others are quiesced and restarted by the kernel
+(the mailbox epoch) as before.
+
+## Interrupts
+
+A ring-3 driver never runs in interrupt context. The kernel programs the device's interrupt itself when it
+starts the driver (`kernel/src/uirq.rs`), and an interrupt only ends the driver's current `sleep` early
+(`proc::nudge`). A driver works the same with or without one; with one it can sleep longer when idle.
+
+- **MSI** if the device has it: one of 16 vectors (0x50 to 0x5F), fixed delivery to CPU 0, edge-triggered,
+  not shared. **MSI-X** otherwise: entry 0 gets the vector, every other entry is masked. **Legacy INTx** on
+  the PIC as the last resort: the handler masks the (level-triggered, possibly shared) line and wakes every
+  driver on it; the line is unmasked when one of them next sleeps, by which time it has acknowledged its device.
+- The driver cannot reprogram any of this: `cfg` refuses writes to the MSI and MSI-X capabilities, and `map`
+  leaves out the MSI-X table pages. (Without IOMMU interrupt remapping a device can still forge a message by
+  DMA to the interrupt address range; this closes the path through the driver's own system calls.)
+- A wake-up that arrives while the driver is awake is not lost: its next `sleep` returns at once. One the
+  scheduler lock was too busy to deliver from the interrupt is delivered on the next scheduling pass.
+- `drivers` shows each driver's interrupt and how many were delivered. Boot lines:
+  `[ ok ] drivers: 00:03.0 (xhci) interrupt: MSI-X vector 0x53, wakes pid 5`.
+
+Which drivers use them:
+
+| Driver | Interrupt in QEMU | Turned on in the device | Idle behaviour |
+|---|---|---|---|
+| xHCI | MSI-X | IMAN.IE and USBCMD.INTE; IOC on transfer TRBs | sleeps 100 ms once the interrupt has been seen to work, else polls every tick |
+| EHCI, UHCI | INTx | USBINTR; IOC on interrupt-transfer descriptors | the same |
+| e1000 | INTx | IMS: received frames, link changes | sleeps 50 ms once proven; the kernel also wakes it for each frame it queues |
+| AHCI, NVMe | MSI, MSI-X | not turned on | sleep 500 ms; the kernel wakes them for each request |
+| HD Audio | MSI | not turned on | unchanged (100 ms) |
+| PS/2 | IRQ 1, 12 | yes | woken by its interrupts |
+
+"Seen to work" (`drv::Rest`): a sleep that ended before its last timer tick, followed by news from the device.
+Until then the driver keeps polling as before, so a machine whose interrupt routing does not work only loses
+the saving, not input.
 
 ## virtio-gpu
 
@@ -105,6 +152,25 @@ graphics output with no framebuffer. The kernel then draws the desktop into a
 RAM screen buffer and leaves showing it to the driver. With an ordinary VGA
 card or a real PC's firmware framebuffer, the kernel draws straight to the
 framebuffer and the virtio driver is not started.
+
+**Several displays (mirrored).** The driver reads `num_scanouts` from the device configuration and sets the
+same resource on every other scanout, so each display the host has shows the desktop; `RESOURCE_FLUSH`
+updates all of them at once. A scanout whose host display reports a size shows the top-left part of that
+size; one without (QEMU's extra outputs under `-display none`) shows the whole desktop. The boot log names
+them (`[ ok ] virtio-gpu: 2 scanouts; the desktop is mirrored on scanout 1 (...)`). The `boot10` QEMU test
+runs with `max_outputs=2`. Extended desktops (one area per display) are not done: the desktop has one
+screen buffer and one coordinate space.
+
+## Screen size
+
+The kernel lists the modes the firmware's graphics output offers and keeps the one it is in, unless the boot
+volume holds `\aurora\display.conf` with a line `mode <width>x<height>`; a mode the firmware offers is then
+set before the desktop starts (read with the firmware's file protocol, before the kernel has a heap). The
+desktop lays itself out for the size it gets. `display` shows the current size, the setting and the modes
+offered; `display mode 1920x1080` (admin; alias `xrandr`) stores the setting for the next start and
+`display mode auto` removes it. The boot partition stays read-only: the one file the system may write on it
+is this setting (`vfs::BOOT_SETTINGS`). The `display` QEMU suite starts at 1920x1080 and at 1024x768 from
+the setting and stores one with `display mode`.
 
 ## Radeon RV100
 
@@ -144,16 +210,18 @@ Real captures: [sign-in](screenshots/qemu-36-virtio-signin.png),
 
 ## Limits, plainly
 
-- Only the two virtual display drivers and the e1000 Ethernet driver are in user mode. AHCI, NVMe, USB and
-  HD Audio are still in the kernel and still ship inside the kernel image.
+- In user mode: the two virtual display drivers, the e1000 Ethernet driver, the AHCI (SATA) and NVMe
+  storage drivers, the HD Audio driver, the xHCI, EHCI and UHCI USB drivers and the PS/2 keyboard and mouse
+  driver. [USERSPACE-MIGRATION.md](USERSPACE-MIGRATION.md) has what moves next.
 - Selection is boot-time PCI only. No live Plug and Play rebinding, driver
   update service, Windows `.sys` loading, or WDDM/KMDF/UMDF ABI compatibility.
-- The driver polls; there are no interrupts for user-mode drivers yet.
+- Device interrupts wake drivers but do not run driver code (see "Interrupts" below). The AHCI, NVMe and HD Audio
+  drivers still poll inside a request; they do not turn their controllers' interrupts on.
 - 2D only: no 3D (virgl or Venus), no hardware cursor, one scanout, fixed
   1280x800 (the size the firmware set).
-- There is no IOMMU support, so a driver's device could still be told to DMA
-  anywhere. Signing limits which programs may be drivers, and the kernel
-  limits what they can map, but the device itself is not confined.
+- Without a VT-d IOMMU a driver's device could still be told to DMA anywhere.
+  Signing limits which programs may be drivers, and the kernel limits what
+  they can map, but only the IOMMU confines the device itself.
 - It has only been tested on QEMU. Native drivers for Intel, AMD or NVIDIA
   GPUs do not drive the desktop yet. The separate
   [Intel Haswell native bring-up image](NATIVE-GPU.md) probes firmware display
@@ -167,7 +235,8 @@ Real captures: [sign-in](screenshots/qemu-36-virtio-signin.png),
 
 `userland/src/bin/e1000.rs` drives the Intel 8254x family (PCI 8086:100e, 100f,
 10d3, 153a, 10ea; one signed package per ID, all carrying the same program).
-The kernel no longer contains an Ethernet driver; its smoltcp stack talks to the
+The kernel no longer contains an Ethernet driver or a TCP/IP stack; the kernel's network
+code (`drivers/stack.rs`: the firewall and the frame copy to `netd`) talks to the
 program through a 132 KiB mailbox in the driver's DMA memory: a 4 KiB header
 (magic, kernel-chosen MAC, link, speed, reset epoch and acknowledgement,
 producer and consumer indices, heartbeat) and 32 transmit and 32 receive slots
@@ -179,4 +248,256 @@ restarts and S3. After wake the kernel raises the epoch; the driver resets the
 adapter and acknowledges, then DHCP runs again. Frames are polled; there are no
 interrupts. Without an IOMMU a ring-3 driver can still make its device DMA to
 any memory, so this move removes driver code from the kernel but is not DMA
-isolation. Disk, USB, audio and input drivers remain in the kernel.
+isolation. The storage, sound and USB drivers have moved to ring 3 since (below).
+
+## RTL8139 (network, ring 3)
+
+`userland/src/bin/rtl8139.rs` drives the Realtek RTL8139 (PCI 10ec:8139), through the same `nic` mailbox as
+the e1000 driver, so the kernel's network code and `netd` do not know which card is fitted. It uses the
+memory-mapped registers (BAR 1), a 3-page receive ring in WRAP mode and the chip's four transmit slots, and
+resets the receive ring when the chip reports an error. Its DMA buffers must lie below 4 GiB (the chip has
+32-bit addresses); the driver refuses to start otherwise. The kernel now hands every Ethernet controller
+(class 2, subclass 0) to the driver store and picks the package by PCI ID, so a new vendor needs only a
+signed package; a controller without one is reported as `no driver package`. The `net` call names the card
+(`eth0  Realtek RTL8139  link up`). Checked by the `nic-vendors` QEMU suite (DHCP and HTTP). Frames are
+polled, as with the e1000.
+
+## virtio-net (network, ring 3)
+
+`userland/src/bin/virtio-net.rs` drives the virtio network card of most virtual machines (PCI 1af4:1041, and
+the transitional 1af4:1000 through its virtio 1.0 capabilities; a legacy-only device is refused). It uses the
+same `nic` mailbox. Only VERSION_1, MAC and STATUS are negotiated: no checksum or segmentation offloads, no
+merged receive buffers and no control queue, so every frame is one 2 KiB buffer behind the 12-byte virtio-net
+header. Two queues of 32 buffers: all receive buffers are posted at start and posted again once their frame
+has been copied to the mailbox; transmit buffers are reclaimed from the used ring. Without the control queue
+the device does not filter by address, so the kernel's per-boot address works unchanged (a host that filters
+by the address it assigned would drop the replies; such hosts are not covered). Interrupts (MSI-X vector 0,
+or INTx acknowledged by reading the ISR register) only wake the driver. Used-ring entries with an unknown
+descriptor or an impossible length are skipped and their buffer is posted again. Checked by the `nic-vendors`
+QEMU suite (`-device virtio-net-pci`).
+
+## AHCI (storage, ring 3)
+
+`userland/src/bin/ahci.rs` drives AHCI SATA controllers (PCI class 01:06:01).
+It is the first storage driver outside the kernel. Unlike the packaged drivers
+it is built into the kernel image (`BOOT_DRIVERS` in `kernel/src/main.rs`),
+because the driver store and `/bin` are on the disk it serves. It is still
+an ordinary signed program: the kernel checks its signature and the
+revocation list before starting it, measures it into the boot PCR, and never
+installs it in `/bin`, so nobody else can start it.
+
+At boot the hardware scan marks each AHCI controller and starts one driver
+process per controller (uid 900, the driver filter only). With an IOMMU the
+controller starts in an empty DMA domain. The kernel serves the driver's setup
+calls (`dev`, `map` of BAR 5, `dma`, and `blk` to register its mailbox) until it
+reports ready, at most 10 s, then reads its disk table and mounts the root
+volume through it.
+
+The mailbox (`sysabi::blk`, 132 KiB) is a 4 KiB header plus a 128 KiB data
+area:
+
+- the header holds the magic, ready flag, reset epoch and acknowledgement, a
+  heartbeat, a disk table (up to 8 disks: size in 4 KiB blocks, TRIM and SMART
+  flags, port, model, serial), and one request slot (sequence, done, operation,
+  disk, block, count, status, result);
+- operations are read and write (up to 32 blocks), flush, TRIM and SMART health
+  (returned as text lines);
+- the controller moves data directly to or from the data area, so the driver
+  copies nothing.
+
+The kernel posts one request at a time, wakes the driver early from its idle
+sleep, and waits. The driver is not trusted:
+
+- the kernel checks every block range itself and reads only fixed offsets;
+- it touches the mailbox only under the grant lock, so a driver that ends
+  cannot free it mid-copy;
+- health text is filtered to printable ASCII, 64 lines of 160 characters;
+- a driver that crashes or is ended does not fail the file system: the request
+  that finds it gone brings it back itself (every disk request runs on the
+  kernel's main loop, which would otherwise wait on its own restart). It
+  releases the old grant once the task is off every CPU, starts the
+  replacement, answers its setup calls and sends the request again, waiting at
+  most 15 s for the new driver to report ready. This matters because AuraFS
+  treats a failed write during a commit as fatal until the next mount;
+- a driver that stays alive but does not answer within 30 s fails the request
+  with an I/O error instead of stalling the kernel. Restarts stop after three.
+
+After wake from sleep the kernel first restores DMA remapping and the
+application processors that user-mode drivers run on. It then raises the
+mailbox epoch; the driver enables AHCI again, reprograms every port, checks each
+disk with IDENTIFY, and acknowledges.
+
+Limits:
+
+- Requests are polled, one at a time per controller, so there is no command
+  queueing (NCQ).
+- SATA port hot plug is not handled.
+- On a machine with one CPU, the driver runs only when the timer preempts the
+  waiting kernel, so each request costs at least one 10 ms tick.
+- The file systems are still in the kernel, so the kernel still sees every
+  block; what moved out is the code that programs the controller and parses
+  its replies.
+
+## NVMe (storage, ring 3)
+
+`userland/src/bin/nvme.rs` drives NVMe controllers (class 01:08:02) the same way: built into the kernel
+image, one process per controller, the controller confined by the IOMMU, and the same `blk` mailbox. The
+driver sets up the admin queue and one I/O queue pair in its own DMA pages, then identifies the controller
+and namespace 1. It serves:
+
+- reads and writes of up to 32 blocks in one command, through a PRP list over the mailbox's data area,
+  within the controller's largest transfer (MDTS);
+- flush;
+- Dataset Management with Deallocate (TRIM);
+- the SMART / Health log, as text.
+
+The disk table also carries the sector size and firmware revision.
+
+A drive hot-plugged into a PCIe slot gets its own driver process once the kernel has given it a memory
+window. An eject stops that process before the slot's power goes off, and a drive pulled out without an
+eject stops it too, so neither is restarted. After wake from sleep the driver resets the controller and
+sets its queues up again in the same memory.
+
+Limits: namespace 1 only, one I/O queue with one command in flight, polled.
+
+## HD Audio (sound, ring 3)
+
+`userland/src/bin/hda.rs` drives the first Intel HD Audio controller (class 04:03). It is built into the
+kernel image like the storage drivers, started after them, and confined by the IOMMU. It owns the
+controller: reset, the CORB and RIRB verb rings, the codec walk (an output pin, speaker first, then
+headphones, then line out, the DAC that reaches it directly or through one mixer, powered and unmuted at
+0 dB, EAPD on) and one 48 kHz 16-bit stereo output stream.
+
+The kernel and the driver share one mailbox in the driver's DMA memory (`snd`, call 0x8A, layout
+`sysabi::snd`): a header page and the 512 KiB PCM ring the stream plays from. The kernel's media player
+writes sound pages into the ring and posts one command at a time (start, pause, stop, codec id). The
+controller writes its own play position into the header (its DMA position buffer), so the kernel's
+playback clock comes from the device, not from the driver. The kernel reads fixed offsets only, checks
+the stream index, filters the setup log, and touches the ring only under the grant lock.
+
+**Recording.** The driver also sets up a capture path: an ADC (input converter) that a microphone pin
+reaches, or failing that a line-in or other input pin, directly or through one selector or mixer; powered,
+input amplifiers unmuted at 0 dB, pin input enabled. The first input stream captures 48 kHz 16-bit stereo
+into a 128 KiB capture ring after the playback ring, and the controller writes its position into the same
+position buffer, so the kernel reads exactly what is new. `record <file.wav> [seconds]` (1 to 60, default 5;
+alias `arecord`) creates the file at once with the caller's rights, so a refusal comes before any sound is
+taken, then returns: the kernel drains the ring on every main-loop pass and writes the WAV file as the caller
+when the time is up (`[ ok ] audio: recorded N ms (B bytes, peak P) into ...`). Apps may never record, every
+recording is in the audit log, and one recording runs at a time. The controller is kept out of D3hot while
+recording.
+
+A driver that ends is restarted like the others; the next call sees the new process and starts from a
+silent ring. After wake from sleep, or from D3hot, the kernel raises the mailbox epoch and the driver sets
+the controller and codec up again.
+
+Limits: one output and one capture stream, fixed 48 kHz stereo, no volume or input gain control, no
+recording indicator on screen yet (the log and the audit trail only), polled.
+
+## xHCI (USB, ring 3)
+
+`userland/src/bin/xhci.rs` drives the xHCI controller (class 0C:03, interface 30). It is built into the
+kernel image like the storage and sound drivers, started after them, and confined by the IOMMU. Code it
+will share with the EHCI and UHCI drivers (DMA arena, descriptor parsing, the two mailboxes) is in
+`userland/src/usbcore.rs`. It owns the controller: BIOS hand-off, reset, scratchpad, command and event
+rings, port reset, Enable Slot / Address Device, descriptors, Set Configuration, hubs (route strings, up to
+five deep), HID boot keyboards and mice (interrupt-IN endpoints, 16 reports in flight each) and mass
+storage (Bulk-Only Transport, SCSI INQUIRY, READ CAPACITY with unit-attention retry, READ(10), WRITE(10),
+SYNCHRONIZE CACHE). Every address the controller sees is a device address of the driver's DMA memory.
+
+The kernel and the driver share two mailboxes:
+
+- `usb` (call 0x8B, layout `sysabi::usb`): a ring of 64 HID boot reports (keyboard or mouse, 8 bytes each)
+  and the device list as text, which `usb` prints. The kernel turns keyboard reports into key presses and
+  mouse reports into pointer motion; it reads only fixed-size records and printable text.
+- `blk` (call 0x89): each USB stick is one disk of the disk table, served like any other `ublk` disk, so
+  block ranges are checked by the kernel and the block cache sits in front of it. A stick that arrives or
+  leaves (port status change) changes the table and raises its change counter; the kernel mounts the new
+  stick as `usb<slot>` or drops the one that left.
+
+A driver that ends is restarted like the others; a disk request in flight is sent again to the
+replacement, and sticks that are still plugged in keep their mounts. After wake from sleep the kernel
+raises both mailbox epochs and the driver resets the controller and enumerates the bus again.
+
+Limits: one xHCI controller, polled (input is read every 5 ms when the bus is idle), 512-byte-sector sticks
+only, no isochronous transfers.
+
+## EHCI and UHCI (USB 2.0 and 1.1, ring 3)
+
+`userland/src/bin/ehci.rs` and `userland/src/bin/uhci.rs` drive EHCI and UHCI controllers, one process per
+controller, built into the kernel image and started after the xHCI driver. They share the bus code in
+`userland/src/usbbus.rs` (addressing, descriptors, hubs, HID boot keyboards and mice, Bulk-Only mass
+storage) and serve the same `usb` and `blk` mailboxes as the xHCI driver; their sticks are named
+`usb-e<n>-<address>` and `usb-u<n>-<address>`.
+
+EHCI uses its memory BAR: an asynchronous schedule with one work QH for control and bulk transfers and a
+periodic schedule with one interrupt QH per HID device. It drives high-speed devices; full- and low-speed
+ones belong to companion controllers. UHCI is programmed through I/O ports: each access is a `pio` call
+(0x8C), which the kernel allows only for ports inside the controller's own I/O BAR. Its frame list, QHs and
+TDs live in the driver's DMA memory. Both controllers use 32-bit device addresses, so a driver whose DMA
+memory lies above 4 GiB stops with a log line.
+
+Limits: polled; no split transactions (a full- or low-speed device behind a high-speed hub on EHCI is
+listed but not used); no hot plug on EHCI or UHCI.
+
+## USB cameras (detected only)
+
+The USB host drivers read every device's whole configuration descriptor; for one with a video interface
+(`userland/src/uvc.rs`, included by all three) they parse the UVC class descriptors: the video control
+header (UVC version) and, on the video streaming interface, each format (uncompressed YUY2, NV12 and other
+FourCCs, MJPEG, frame-based H.264) with its frame sizes and fastest default rate. `usb` then names the device
+as, for example, `UVC 1.10 camera: YUY2 640x480..1280x720 @30, MJPEG 1920x1080 @15; detected only, no video
+streaming yet`. Streaming needs isochronous (or bulk) video transfers and the UVC probe and commit
+negotiation, which no driver does yet; QEMU has no USB camera to test them against. The parser has host
+tests (well-formed webcam descriptors, broken and truncated ones).
+
+## PS/2 keyboard and mouse (i8042, ring 3)
+
+`userland/src/bin/ps2.rs` is built into the kernel image and started after the USB drivers. The i8042 is
+not a PCI function, so its grant is made by hand (`udrv::start_ps2`, address `PS2_BDF` = ff:ff.255, which no
+PCI function can have): ports 0x60 and 0x64 through `pio`, no configuration space, and DMA memory only for
+the mailbox it shares with the kernel (the controller does no DMA, so the IOMMU is not involved).
+
+- **Set-up.** The driver flushes the controller, turns on both ports' interrupts and translation to
+  scancode set 1, enables the mouse port and sends the mouse F6 (defaults) and F4 (stream). Boot line:
+  `[ ok ] ps2: i8042 keyboard and mouse on IRQ1/IRQ12, served by the ring-3 ps2 driver (N ms)`.
+- **Interrupts as wake-ups.** The kernel's IRQ 1 and 12 handlers no longer read the data port. They add
+  the interrupt's timing to the entropy pool and wake the driver (`proc::nudge`); the byte stays in the
+  controller, and the edge-triggered line stays quiet until the driver has read it. The driver also wakes
+  every 20 ms on its own, so a missed wake-up costs at most that.
+- **Bytes to the kernel.** The driver writes the raw bytes into the input ring of a `sysabi::usb` mailbox
+  (`KIND_PS2`), up to 12 per entry, marked keyboard or mouse from the status register's aux bit. It never
+  overwrites an entry the kernel has not taken: while the ring is full it leaves the bytes in the controller
+  and the devices hold the rest. The kernel (`ups2::poll`, every main-loop pass) feeds them to
+  `keyboard.rs` and `mouse.rs`, which decode scancodes and packets as before.
+- **Crash and resume.** A driver that ends is restarted (up to three times) and sets the controller up
+  again. After S3 the kernel raises the mailbox epoch and wakes the driver, which does the same.
+
+Limits: one controller, one mouse protocol (3-byte packets, no wheel), the US layout table is in the kernel.
+
+## Printer port and second serial port (LPT1, COM2, ring 3)
+
+`userland/src/bin/lpt.rs` and `userland/src/bin/uart.rs` are built into the kernel image and started after
+the PS/2 driver, but only when a chip answers: the printer port's data latch must read back what was
+written, the serial port's scratch register must hold a value. Like the i8042 they are not PCI functions;
+`udrv::start_chr` makes their grants by hand (addresses `LPT_BDF` ff:fe.0 and `COM2_BDF` ff:fd.0): eight I/O
+ports (0x378 or 0x2f8) through `pio`, no interrupt (the drivers poll, every 10 to 20 ms when idle), and DMA
+memory only for the mailbox. COM1 stays the kernel's own log and is not given to any program.
+
+- **Mailbox** (`sysabi::chr`, `usb` op 1): a 4 KiB header (magic, ready, kind, port status, ring indices,
+  reset epoch and acknowledgement, error count, mode), an 8 KiB transmit ring the kernel fills and the
+  driver drains, and a 4 KiB receive ring the other way. The kernel keeps up to 4 MiB per device in its own
+  queue and moves it into the transmit ring as room frees up (`uchr::pump`, every main-loop pass). Indices the
+  driver writes are checked against the ring sizes.
+- **Printer.** The driver resets and selects the printer, then hands each byte over with the classic
+  handshake (wait until not busy, put the byte on the data lines, pulse STROBE). A printer busy for 10 s
+  counts as a stall and the byte is retried. `print <file>` reads the file with the caller's rights and
+  clearance (an app may not print), turns LF into CR LF for plain text and passes anything else (PCL,
+  PostScript, ESC/P) unchanged; `print status` shows ready, busy, offline, error or out of paper.
+- **Serial.** 115200 baud, 8N1, FIFOs on. Received bytes go into the receive ring; when the ring is full they
+  stay in the chip. `serial test` sets the mailbox mode to loopback (the chip's internal loopback, MCR bit 4),
+  sends a pattern, checks it comes back intact and turns loopback off. `serial send` and `serial read` are
+  admin only.
+
+Limits: one printer port, compatibility mode only (no ECP/EPP, no bidirectional status beyond the five
+status lines), no printer languages or spooling across reboots; one extra serial port at a fixed speed, no
+flow control.

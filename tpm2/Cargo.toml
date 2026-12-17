@@ -1,0 +1,7 @@
+[package]
+name = "aurora-tpm2"
+version = "0.9.0"
+edition = "2021"
+description = "AuroraOS TPM 2.0 commands: PCR extend and read, an attestation key, quotes, and the measurement log"
+
+[dependencies]

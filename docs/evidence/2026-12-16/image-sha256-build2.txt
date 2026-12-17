@@ -1,0 +1,1 @@
+c6f77c072077db32fa0fec1d7060b7de9c326181b68aa17d8e8854255c2a3224  target/aurora-install-test-serial.img

@@ -9,3 +9,4 @@ name = "vfs"
 
 [dependencies]
 aurafs = { path = "../aurafs" }
+aurora-crypto = { path = "../crypto" }

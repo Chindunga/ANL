@@ -43,10 +43,11 @@ fn main() {
     if only == "look" { look(&mut d, &mut s); return; }
     if only == "perms" { perms(&mut d, &mut s); return; }
     if only == "disks" { disks(&mut d, &mut s); return; }
+    if only == "damage" { std::process::exit(damage(&mut d, &mut s)); }
     let t = Instant::now();
     d.render();
     println!("first frame {:?}", t.elapsed());
-    save(&d.back, "desktop");
+    save(d.back(), "desktop");
 
     let ev = |d: &mut Desktop, s: &mut Session<RamDisk, Sim>, e: Event| { d.handle(e, s); };
     let click = |d: &mut Desktop, s: &mut Session<RamDisk, Sim>, x: i32, y: i32| {
@@ -61,7 +62,7 @@ fn main() {
     let t = Instant::now();
     d.render();
     println!("terminal frame {:?}", t.elapsed());
-    save(&d.back, "terminal");
+    save(d.back(), "terminal");
     for l in d.trace.drain(..) { println!("  {l}"); }
 
     // Drag the Files window by its header.
@@ -76,17 +77,17 @@ fn main() {
     let t = Instant::now();
     d.render();
     println!("wm frame {:?}", t.elapsed());
-    save(&d.back, "windows");
+    save(d.back(), "windows");
     for l in d.trace.drain(..) { println!("  {l}"); }
 
     // Find as alice.
     d.handle(Event::Key(Key::ToggleFind), &mut s);
     for c in "report".chars() { d.handle(Event::Key(Key::Char(c)), &mut s); }
     d.render();
-    save(&d.back, "find");
+    save(d.back(), "find");
     d.handle(Event::Key(Key::Enter), &mut s);
     d.render();
-    save(&d.back, "notes");
+    save(d.back(), "notes");
     for l in d.trace.drain(..) { println!("  {l}"); }
     // Close Notes, then resize Terminal by its bottom-right corner.
     d.handle(Event::Key(Key::Escape), &mut s);
@@ -101,7 +102,7 @@ fn main() {
     for k in 1..=8 { d.handle(Event::Pointer { x: cx + k * 20, y: cy + k * 10 }, &mut s); }
     d.handle(Event::Button(false), &mut s);
     d.render();
-    save(&d.back, "resized");
+    save(d.back(), "resized");
     for l in d.trace.drain(..) { println!("  {l}"); }
     let t = Instant::now();
     for i in 0..20 { d.handle(Event::Pointer { x: 300 + i * 3, y: 300 }, &mut s); d.update_cursor(); }
@@ -117,28 +118,28 @@ fn lumen(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     let now = |st: &Instant| st.elapsed().as_millis() as u64;
     d.lock("boot", s);
     let t = Instant::now(); d.render(); println!("lock frame {:?}", t.elapsed());
-    save(&d.back, "lock");
+    save(d.back(), "lock");
     typ(d, s, "99");
-    d.render(); save(&d.back, "lock-typing");
-    key(d, s, Key::Enter); d.render(); d.tick(now(&start), s); d.render(); save(&d.back, "lock-wrong");
+    d.render(); save(d.back(), "lock-typing");
+    key(d, s, Key::Enter); d.render(); d.tick(now(&start), s); d.render(); save(d.back(), "lock-wrong");
     flush(d);
-    typ(d, s, "1111"); key(d, s, Key::Enter); d.render(); save(&d.back, "lock-checking");
-    d.tick(now(&start), s); d.render(); save(&d.back, "signed-in");
+    typ(d, s, "1111"); key(d, s, Key::Enter); d.render(); save(d.back(), "lock-checking");
+    d.tick(now(&start), s); d.render(); save(d.back(), "signed-in");
     flush(d);
     // Files home, light.
     let r = d.wins.iter().find(|w| w.app == aurora_gfx::App::Files).unwrap().r;
     d.handle(Event::Pointer { x: (r.x + 300.0) as i32, y: (r.y + 150.0) as i32 }, s);
     d.handle(Event::Button(true), s); d.handle(Event::Button(false), s);
-    d.render(); save(&d.back, "files-light");
+    d.render(); save(d.back(), "files-light");
     flush(d);
-    d.set_theme(true); d.render(); save(&d.back, "files-dark");
+    d.set_theme(true); d.render(); save(d.back(), "files-dark");
     d.set_theme(false);
-    d.navigate("/public", s); d.render(); save(&d.back, "files-public");
-    d.navigate("/home", s); d.render(); save(&d.back, "files-home");
-    d.navigate("/bin", s); d.render(); save(&d.back, "files-bin");
+    d.navigate("/public", s); d.render(); save(d.back(), "files-public");
+    d.navigate("/home", s); d.render(); save(d.back(), "files-home");
+    d.navigate("/bin", s); d.render(); save(d.back(), "files-bin");
     d.notify("Untrusted program blocked", "evil is not signed by the AuroraOS build key", true);
-    d.render(); save(&d.back, "toast");
-    d.set_theme(true); d.navigate("/home/alice/Documents", s); d.render(); save(&d.back, "files-dark-docs");
+    d.render(); save(d.back(), "toast");
+    d.set_theme(true); d.navigate("/home/alice/Documents", s); d.render(); save(d.back(), "files-dark-docs");
     flush(d);
 }
 
@@ -155,7 +156,7 @@ fn disks(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     s.mounts_changed();
     d.navigate("/media/aurora-data", s);
     d.render();
-    save(&d.back, "disks");
+    save(d.back(), "disks");
     for l in d.trace.drain(..) { println!("  {l}"); }
 }
 
@@ -169,18 +170,18 @@ fn perms(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     click(d, s, 380 + 190, 84 + 46 + 18);
     d.settings.perms.rows.push(PermRow { name: "appdemo".into(), title: "App Demo".into(), group: PermGroup::Installed, note: "Only you".into(), version: "1.0".into(), declared: 0b1011, user: 1, allow: 8, deny: 2, running: 1, locked: false });
     d.settings.perms.sel = d.settings.perms.rows.len() - 1;
-    d.render(); save(&d.back, "perms-installed");
+    d.render(); save(d.back(), "perms-installed");
     d.settings.perms.sel = 0;
-    d.render(); save(&d.back, "perms-builtin");
+    d.render(); save(d.back(), "perms-builtin");
     d.ensure_open(aurora_gfx::App::Software, s);
     d.soft.rows.push(PkgRow { name: "appdemo".into(), title: "App Demo".into(), summary: "A small sample app that reads and writes its own notes.".into(), version: "1.0".into(), tool: false, perms: 0b1011, requires: vec![], installed: None, update: false, source: "/System/Library/Packages".into() });
     d.soft.rows.push(PkgRow { name: "hello-tool".into(), title: "Hello Tool".into(), summary: "Command-line greeter.".into(), version: "1.0".into(), tool: true, perms: 0, requires: vec!["appdemo".into()], installed: Some(("1.0".into(), true)), update: false, source: "/System/Library/Packages".into() });
-    d.render(); save(&d.back, "software-list");
+    d.render(); save(d.back(), "software-list");
     d.soft.sel = Some("appdemo".into()); d.set_theme(false);
-    d.render(); save(&d.back, "software-sheet");
+    d.render(); save(d.back(), "software-sheet");
     d.soft.sel = None;
     d.prompt = Some((PromptReq { app: "appdemo".into(), perm: 2, what: "change your files".into() }, 0));
-    d.render(); save(&d.back, "prompt");
+    d.render(); save(d.back(), "prompt");
 }
 
 fn look(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
@@ -189,11 +190,139 @@ fn look(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     };
     d.ensure_open(aurora_gfx::App::Settings, s);
     click(d, s, 380 + 16 + 2 * 118 + 50, 84 + 46 + 18);
-    d.render(); save(&d.back, "look-borealis");
+    d.render(); save(d.back(), "look-borealis");
     for (i, name) in ["bloom", "dusk"].iter().enumerate() {
         d.set_look(i + 1, Some(i * 4));
-        d.render(); save(&d.back, &format!("look-{name}"));
+        d.render(); save(d.back(), &format!("look-{name}"));
     }
     d.set_look(1, None); d.set_theme(true);
-    d.render(); save(&d.back, "look-bloom-dark");
+    d.render(); save(d.back(), "look-bloom-dark");
+}
+
+/// Presents only the damage the desktop reports into a simulated screen, as the kernel does, and checks after
+/// every step that the screen shows exactly the desktop's picture. Exit code 1 on any difference.
+fn damage(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
+    use aurora_gfx::Redraw;
+    d.set_verify(true);
+    d.render();
+    let _ = d.take_damage();
+    let (w, h) = (d.back().w, d.back().h);
+    let mut screen = d.back().px.clone();
+    let (mut frames, mut partial, mut copied, mut bad) = (0u64, 0u64, 0u64, 0u64);
+    let mut step = |d: &mut Desktop, what: &str, r: Redraw| {
+        let rects: Vec<(usize, usize, usize, usize)> = match r {
+            Redraw::None => Vec::new(),
+            Redraw::Cursor => vec![d.update_cursor()],
+            Redraw::Full => {
+                d.render();
+                frames += 1;
+                let v = d.take_damage();
+                if !(v.len() == 1 && v[0].x0 == 0 && v[0].y0 == 0 && v[0].x1 as usize == w && v[0].y1 as usize == h) { partial += 1; }
+                v.iter().map(|r| (r.x0 as usize, r.y0 as usize, r.x1 as usize, r.y1 as usize)).collect()
+            }
+        };
+        for (x0, y0, x1, y1) in rects {
+            for y in y0..y1.min(h) {
+                screen[y * w + x0..y * w + x1.min(w)].copy_from_slice(&d.back().px[y * w + x0..y * w + x1.min(w)]);
+                copied += (x1.min(w) - x0) as u64;
+            }
+        }
+        let diff = screen.iter().zip(d.back().px.iter()).filter(|(a, b)| a != b).count();
+        if diff > 0 { bad += 1; println!("FAIL after {what}: {diff} pixels on the screen differ from the picture"); screen.copy_from_slice(&d.back().px); }
+        for l in d.trace.drain(..) { if l.starts_with("damage:") || l.starts_with("compose:") { println!("  {what}: {l}"); if l.contains("differ from a full") { bad += 1; } } }
+    };
+    let ev = |d: &mut Desktop, s: &mut Session<RamDisk, Sim>, e: Event| d.handle(e, s);
+    for k in 0..5 { let r = d.print(&[format!("process output line {k}")]); step(d, "print", r); }
+    for m in 31..34 { d.set_clock(format!("Sun 29 Nov  08:{m}")); step(d, "clock", Redraw::Full); }
+    for (x, y) in [(200, 300), (210, 310), (700, 400), (701, 402)] { let r = ev(d, s, Event::Pointer { x, y }); step(d, "pointer", r); }
+    let r = ev(d, s, Event::Pointer { x: 200, y: 300 }); step(d, "pointer", r);
+    let r = ev(d, s, Event::Button(true)); step(d, "press", r);
+    let r = ev(d, s, Event::Button(false)); step(d, "release", r);
+    for c in "look".chars() { let r = ev(d, s, Event::Key(Key::Char(c))); step(d, "type", r); }
+    let r = ev(d, s, Event::Key(Key::Enter)); step(d, "enter", r);
+    d.set_clock("Sun 29 Nov  08:40".into());
+    let r = d.print(&["output and a clock change in one frame".into()]); step(d, "print+clock", r);
+    let r = ev(d, s, Event::Key(Key::ToggleFind)); step(d, "find", r);
+    for c in "notes".chars() { let r = ev(d, s, Event::Key(Key::Char(c))); step(d, "find type", r); }
+    d.set_clock("Sun 29 Nov  08:41".into()); step(d, "clock under find", Redraw::Full);
+    let r = ev(d, s, Event::Key(Key::Escape)); step(d, "find close", r);
+    // Drag the Files window by its header, then print while it overlaps Terminal.
+    let r = ev(d, s, Event::Pointer { x: 900, y: 172 }); step(d, "pointer", r);
+    let r = ev(d, s, Event::Button(true)); step(d, "press", r);
+    for k in 1..=6 { let r = ev(d, s, Event::Pointer { x: 900 - k * 40, y: 172 + k * 10 }); step(d, "drag", r); }
+    let r = ev(d, s, Event::Button(false)); step(d, "release", r);
+    let r = d.print(&["output under an overlapping window".into()]); step(d, "print under", r);
+    let mut surf_bad = 0u64;
+    // A program's window (app surface): open, commit all, type into it, commit a small part, close.
+    let (sw, sh) = (200usize, 120usize);
+    let addr = d.surface_new(7, sw, sh, "Surface demo").expect("a surface");
+    let px = unsafe { core::slice::from_raw_parts_mut(addr as *mut u32, sw * sh) };
+    step(d, "surface open", Redraw::Full);
+    for p in px.iter_mut() { *p = 0x2060C0; }
+    let r = d.surface_commit(7); step(d, "surface commit", r);
+    let r = ev(d, s, Event::Key(Key::Char('x'))); step(d, "surface key", r);
+    let evs = core::mem::take(&mut d.surface_events);
+    if evs != vec![(7, aurora_gfx::sysabi::SURF_EV_KEY, 'x' as i32, 0)] { surf_bad += 1; println!("FAIL: surface key gave {evs:?}"); }
+    for y in 10..30 { for x in 10..30 { px[y * sw + x] = 0xFFFFFF; } }
+    let r = d.surface_commit(7); step(d, "surface part", r);
+    // A resize (ABI 1.21: a new generation): a new, cleared buffer; the window follows.
+    let addr2 = d.surface_resize(7, 260, 90).expect("a resized surface");
+    if addr2 == 0 { surf_bad += 1; println!("FAIL: resize gave no buffer"); }
+    step(d, "surface resize", Redraw::Full);
+    let px2 = unsafe { core::slice::from_raw_parts_mut(addr2 as *mut u32, 260 * 90) };
+    for p in px2.iter_mut() { *p = 0x20C060; }
+    let r = d.surface_commit(7); step(d, "surface commit resized", r);
+    if d.surface_resize(7, 5000, 10).is_some() { surf_bad += 1; println!("FAIL: a 5000-pixel resize was taken"); }
+    if d.surface_resize(99, 10, 10).is_some() { surf_bad += 1; println!("FAIL: a resize of no surface was taken"); }
+    let r = ev(d, s, Event::Key(Key::CloseWindow)); step(d, "surface close", r);
+    let evs = core::mem::take(&mut d.surface_events);
+    if evs != vec![(7, aurora_gfx::sysabi::SURF_EV_CLOSED, 0, 0)] { surf_bad += 1; println!("FAIL: surface close gave {evs:?}"); }
+    // Animation scheduling: a toast slides in, and the desktop asks for a frame every FRAME_MS while it moves,
+    // then for nothing until it starts to slide out; with animations off it appears and goes at once.
+    use aurora_gfx::desktop::{ANIM_MS, FRAME_MS, NEVER};
+    use aurora_gfx::lock::TOAST_MS;
+    let mut sched_bad = 0u64;
+    let mut check = |ok: bool, what: String| if !ok { sched_bad += 1; println!("FAIL: {what}"); };
+    d.notify("Saved", "animation check", false);
+    check(d.next_wake() == 0, format!("a new toast asks for a tick at once (asked {})", d.next_wake()));
+    let mut t = 100_000u64;
+    let r = d.tick(t, s); step(d, "toast in", r);
+    let mut slide = 0;
+    while d.next_wake() <= t + FRAME_MS && slide < 60 { t += FRAME_MS; let r = d.tick(t, s); step(d, "toast slide", r); slide += 1; }
+    check((ANIM_MS / FRAME_MS..=ANIM_MS / FRAME_MS + 1).contains(&slide), format!("the toast slid in over {slide} frames"));
+    let wake = d.next_wake();
+    check(wake == 100_000 + TOAST_MS - ANIM_MS, format!("after sliding in, the next tick is when it starts to go (asked {wake})"));
+    t = wake;
+    let mut out = 0;
+    while d.toast.is_some() && out < 60 { let r = d.tick(t, s); step(d, "toast out", r); t += FRAME_MS; out += 1; }
+    check(d.toast.is_none() && (ANIM_MS / FRAME_MS..=ANIM_MS / FRAME_MS + 2).contains(&out), format!("the toast slid out over {out} frames"));
+    println!("animation: toast in over {slide} frames, out over {out}; next tick {}", if d.next_wake() == NEVER { String::from("none") } else { format!("at {}", d.next_wake()) });
+    // Effects off, one by one: each frame is still checked against a full composition.
+    d.set_effect("animations", false); step(d, "animations off", Redraw::Full);
+    d.notify("Saved", "no animation", false);
+    let r = d.tick(t, s); step(d, "toast shown", r);
+    check(d.next_wake() == t + TOAST_MS, format!("without animations the next tick is when the toast goes (asked {})", d.next_wake()));
+    let r = d.tick(t + TOAST_MS, s); step(d, "toast gone", r);
+    check(d.toast.is_none(), String::from("the toast went at once"));
+    let shadowed = d.back().px.clone();
+    d.set_effect("shadows", false); step(d, "shadows off", Redraw::Full);
+    let changed = shadowed.iter().zip(d.back().px.iter()).filter(|(a, b)| a != b).count();
+    check(changed > 1000, format!("turning shadows off changed {changed} pixels"));
+    d.set_effect("blur", false); step(d, "blur off", Redraw::Full);
+    let r = ev(d, s, Event::Key(Key::ToggleFind)); step(d, "find flat", r);
+    for c in "no".chars() { let r = ev(d, s, Event::Key(Key::Char(c))); step(d, "find flat type", r); }
+    let r = ev(d, s, Event::Key(Key::Escape)); step(d, "find flat close", r);
+    let r = d.print(&["output with effects off".into()]); step(d, "print flat", r);
+    check(d.status().contains("fx=shadows:off,blur:off,animations:off"), format!("status shows the effects: {}", d.status()));
+    d.set_effect("all", true); step(d, "effects on", Redraw::Full);
+    let back = shadowed.iter().zip(d.back().px.iter()).filter(|(a, b)| a != b).count();
+    println!("effects: shadows off changed {changed} pixels; all back on: {back} pixels differ from before");
+    d.set_theme(true); step(d, "theme", Redraw::Full);
+    let r = ev(d, s, Event::Key(Key::Lock)); step(d, "lock", r);
+    d.set_clock("Sun 29 Nov  08:42".into()); step(d, "clock locked", Redraw::Full);
+    let r = d.print(&["output while locked".into()]); step(d, "print locked", r);
+    println!("damage: {frames} frames, {partial} with partial damage, {} kpixels copied (whole screen each time: {} kpixels), {} check misses, {bad} bad frames",
+        copied / 1000, frames * (w * h) as u64 / 1000, d.comp.misses);
+    println!("compose: {} kpixels composed in all", d.comp.composed_px / 1000);
+    if bad > 0 || surf_bad > 0 || sched_bad > 0 || d.comp.misses > 0 { 1 } else { 0 }
 }

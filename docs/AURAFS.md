@@ -70,6 +70,7 @@ migration or compatibility with older v2-only writers is provided.
 | 88 | 4 | overflow block (0 = none): u32 count + up to 511 more extents |
 | 92 | 4 | parent directory inode |
 | 96 | 8 | uncompressed file length when flag bit 1 is set (v3) |
+| 108 | 4 | attribute block (0 = none): access list and extended attributes (v3) |
 | 124 | 4 | CRC-32 of bytes 0..124 |
 
 Files are allocated as runs of contiguous blocks (extents). The allocator
@@ -267,6 +268,58 @@ older volumes are encrypted file by file as each owner signs in. Without the
 key, reads and writes return `Locked`. Names, sizes, owners and directory
 records are stored in the clear.
 
+### Rotating a file key, shredding and scrubbing
+`vault rotate <pin>` makes a new file key for the signed-in account and
+rewrites every encrypted file it owns under it (`AuraFs::rekey_owned`): all
+files are decrypted first; if rewriting fails partway, the files already
+done are put back under the old key. The accounts file then holds the new
+key (and, for a non-admin, a renewed escrow copy for the admin).
+
+`shred <file>` removes a file and writes zeros over the blocks it freed
+(`AuraFs::shred`). Earlier copy-on-write copies of the file and freed journal
+blocks are not reached by it; `disk scrub` (admin, `AuraFs::scrub_free`)
+writes zeros over every free data block and the unused journal. Neither is
+available on v4 volumes, where snapshots may still hold the blocks.
+
+### Repair and TRIM
+`AuraFs::repair` (admin, shell `check repair`) fixes, in one journaled change:
+- folder entries that name a free, unreadable or already linked inode;
+- inodes in no folder (moved to `/lost+found/inode-N`, or cleared if unreadable);
+- a block bitmap that disagrees with what the inodes hold.
+
+Blocks claimed by two files are reported only. `AuraFs::trim_free` (shell `disk trim`) passes every free data
+block and the unused journal to `BlockDevice::discard`. Both refuse v4 volumes. See KERNEL.md, "Disk upkeep".
+
+## Full-disk encryption of other disks (`fde`)
+A second disk (or partition) can hold a whole encrypted AuraFS volume.
+`aurafs::fde::Fde` wraps a block device:
+
+- Block 0 holds the header, the last block a copy; the inner volume sees the
+  blocks in between. Header: magic `AURAFDE1`, generation, rotation progress,
+  serial, inner size, 8 passphrase slots (Argon2id salt and cost, wrapped
+  master key), the current and the next data key wrapped by the master key,
+  64 batch checksums and a CRC.
+- Each 4 KiB block is encrypted with a length-preserving wide-block cipher
+  (`aurora_crypto::wide`, BEAR built from keyed SHA-256 and XChaCha20) with
+  the block number as tweak, so one changed bit changes the whole block and
+  equal blocks look different at different places. There is no
+  authentication: a block changed on the disk decrypts to noise, which the
+  AuraFS checksums then catch where they cover it.
+- Key rotation re-encrypts the disk in batches of 64 blocks while it stays
+  mounted (256 blocks per main-loop pass). Before a batch is written, the
+  checksums of its old contents go into the header; after a crash, `unlock`
+  finds the blocks of the interrupted batch that are still under the old key
+  and finishes them.
+- `erase` writes random bytes over both headers, so no passphrase opens the
+  disk again.
+
+Shell (admin): `volumes` lists locked and blank disks; `volumes encrypt
+<disk> <passphrase> [label]`, `volumes unlock <disk> <passphrase>`,
+`volumes lock <name>`, `volumes keys <name> [add|remove <passphrase>]`,
+`volumes rekey <name>`, `volumes erase <disk>`. At boot an encrypted disk is
+listed as locked and not mounted. The system volume itself is not encrypted
+this way: that needs a passphrase prompt before the file system mounts.
+
 ## Access rules (enforced by `AuraFs` itself)
 
 - **Read** if the caller is the admin, or the node is not Private, or the
@@ -276,6 +329,53 @@ records are stored in the clear.
   directory, or the directory is Public.
 - `list()` and `walk()` drop entries the caller cannot read, so Find (UDSP)
   and `look` never reveal other users' file names.
+- **Access lists** add named readers and writers on top of the sphere (see
+  below). Nothing widens a System node for anyone but the admin.
+
+## Access lists, extended attributes and quotas (v3)
+
+A node may point (inode offset 108) to one attribute block:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | magic `AXA1` |
+| 4 | 2 | access-list entries (at most 32) |
+| 6 | 2 | extended attributes |
+| 8 | | entries: `uid u32, rights u8` (1 read, 2 write), then `name_len u8, name, value_len u16, value` |
+| 4092 | 4 | CRC-32 of bytes 0..4092 |
+
+The block is rewritten copy-on-write and published with the inode in the same
+journal transaction; the old block is freed. Attribute blocks are loaded into
+memory at mount (like overflow blocks), counted in `check`, and freed with the
+node. A copy starts without attributes. v4 (shared) volumes answer
+`Unsupported`.
+
+- **Access list:** an entry gives a user read (read a file; walk and list a
+  folder) and optionally write (change a file; add entries to a Private
+  folder). Only the owner or the admin changes the list. A writer does not
+  become the owner, and only the owner removes the node. A node that names the
+  caller also opens the Private folders above it for passing through, not
+  listing: sharing `~/Shared` lets the grantee reach it without seeing the rest
+  of the home. A walk that ends elsewhere under an unreadable folder answers
+  "denied", not "not found", so names there do not leak.
+- **Encryption:** a shared Private file is still sealed with its owner's key.
+  The grantee can read it only while the owner's files are unlocked (the owner
+  is signed in); otherwise the read answers "locked". Files the grantee
+  creates in a shared folder are their own, sealed with their own key.
+- **Extended attributes:** names are 1 to 64 printable characters without
+  spaces, values up to 1024 bytes, all of a node's entries in one 4 KiB block.
+  Reading needs read access, setting needs write access, and names under
+  `system.` are set by the admin only.
+- **Quotas:** a per-user limit in blocks, stored as `system.quota.<uid>` on
+  the root folder. Usage counts data, overflow and attribute blocks of every
+  node the user owns, from the in-memory inode table. Growth past the limit
+  fails with "quota used up" (errno `NoSpc` 28 for programs); shrinking and
+  removing always work, so a user over the limit can clean up.
+
+Shell: `allow <path> <user> [read|write|none]` (alias `setfacl`), `tag <path>
+[name [value|-]]` (alias `xattr`), `quota [user [blocks|off]]` (alias
+`edquota`; the admin sets limits, users see their own). `info` lists a node's
+access list.
 
 ## Standard tree (seeded on first boot)
 

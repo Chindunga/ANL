@@ -1,0 +1,7 @@
+[service]
+name = "client"
+exec = "/bin/sleep"
+args = ["3600"]
+
+[caps]
+grant = ["ipc:print.socket"]

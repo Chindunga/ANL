@@ -63,8 +63,18 @@ pub const UNLOCK: u8 = 0x35;
 pub const LOCK: u8 = 0x36;
 pub const VAULT: u8 = 0x37;
 pub const AWAY: u8 = 0x38;
+pub const SESSIONS: u8 = 0x39;
 pub const TRUST: u8 = 0x64;
 pub const RANDOM: u8 = 0x83;
+pub const ALLOW: u8 = 0x84;
+pub const TAG: u8 = 0x85;
+pub const QUOTA: u8 = 0x86;
+pub const SHRED: u8 = 0x87;
+pub const BACKUP: u8 = 0x88;
+pub const LABEL: u8 = 0x89;
+pub const CLEARANCE: u8 = 0x8A;
+pub const AUDIT: u8 = 0x8B;
+pub const ATTEST: u8 = 0x8C;
 pub const ENROL: u8 = 0x33;
 pub const REPIN: u8 = 0x34;
 pub const SYS: u8 = 0x40;
@@ -91,12 +101,17 @@ pub const DRIVES: u8 = 0x71;
 pub const USB: u8 = 0x72;
 pub const NET: u8 = 0x73;
 pub const POWER: u8 = 0x74;
+pub const PMSET: u8 = 0x7b;
 pub const CPU: u8 = 0x75;
 pub const CHECK: u8 = 0x76;
 pub const EJECT: u8 = 0x77;
 pub const GRANT: u8 = 0x78;
 pub const DRIVERS: u8 = 0x79;
 pub const USB4: u8 = 0x7a;
+pub const PRINT: u8 = 0x7c;
+pub const SERIAL: u8 = 0x7d;
+pub const RECORD: u8 = 0x7e;
+pub const DISPLAY: u8 = 0x7f;
 pub const PACK: u8 = 0x80;
 pub const UNPACK: u8 = 0x81;
 pub const SUM: u8 = 0x82;
@@ -108,20 +123,27 @@ pub const UNINSTALL: u8 = 0x94;
 pub const SERVICES: u8 = 0x95;
 pub const PKG: u8 = 0x96;
 pub const POLICY_: u8 = 0x97;
+pub const IPC: u8 = 0x98;
 
 /// Sorted by `name` (checked by tests) for binary search.
 pub const CALLS: &[CallDef] = &[
     CallDef { id: ADD,     name: "add",     args: "<file> <text>",   about: "append a line of text to a file",         alias: "" },
+    CallDef { id: ALLOW,   name: "allow",   args: "<path> <user> [read|write|none]", about: "let one person read or change a private file or folder", alias: "setfacl" },
     CallDef { id: APPS_, name: "apps", args: "", about: "installed app bundles, their permissions and your grants", alias: "" },
+    CallDef { id: ATTEST,  name: "attest",  args: "[log | <nonce-hex> [to <file>]]", about: "measured boot: the TPM log, or a signed quote for a remote verifier", alias: "" },
+    CallDef { id: AUDIT,   name: "audit",   args: "[<count> | verify]", about: "security events, each sealed to the one before (admin)", alias: "" },
     CallDef { id: AWAY,    name: "away",    args: "",                about: "lock the screen (sign in to return)",     alias: "xlock" },
+    CallDef { id: BACKUP,  name: "backup",  args: "[to|now|list|show|restore|verify|every|off]", about: "hourly encrypted backups to another disk; browse and restore", alias: "tm" },
     CallDef { id: BECOME,  name: "become",  args: "<user> <pin>",    about: "switch to another account",               alias: "su" },
     CallDef { id: CALLS_,  name: "calls",   args: "[command]",       about: "list every call, or explain one",         alias: "help" },
-    CallDef { id: CHECK,   name: "check",   args: "",                about: "verify the volume and its journal",       alias: "fsck" },
+    CallDef { id: CHECK,   name: "check",   args: "[repair]",        about: "verify every volume; repair fixes what it can (admin)", alias: "fsck" },
+    CallDef { id: CLEARANCE, name: "clearance", args: "[<user> [<level>]]", about: "how far up the labels an account may read (admin sets)", alias: "" },
     CallDef { id: CPU,     name: "cpu",     args: "",                about: "processor model, features and cores",     alias: "lscpu" },
     CallDef { id: DEVICES, name: "devices", args: "[links]",         about: "PCI devices, drivers and link inventory",  alias: "lspci" },
-    CallDef { id: DISK,    name: "disk",    args: "",                about: "volume usage and AuraFS details",         alias: "df" },
+    CallDef { id: DISK,    name: "disk",    args: "[scrub|trim]",    about: "volume usage and AuraFS details; scrub overwrites free space, trim discards it (admin)", alias: "df" },
+    CallDef { id: DISPLAY, name: "display", args: "[mode <width>x<height> | mode auto]", about: "screen size, the modes the firmware offers; set the mode for the next start (admin)", alias: "xrandr" },
     CallDef { id: DRIVERS, name: "drivers", args: "",                about: "user-mode drivers, their devices and media", alias: "lsmod" },
-    CallDef { id: DRIVES,  name: "drives",  args: "",                about: "every disk: SATA, NVMe, IDE, USB",        alias: "lsblk" },
+    CallDef { id: DRIVES,  name: "drives",  args: "[health]",        about: "every disk: SATA, NVMe, IDE, USB; health shows SMART", alias: "lsblk" },
     CallDef { id: DROP,    name: "drop",    args: "<path>",          about: "delete a file or an empty folder",        alias: "rm" },
     CallDef { id: DUP,     name: "dup",     args: "<from> <to>",     about: "duplicate a file",                        alias: "cp" },
     CallDef { id: EJECT,   name: "eject",   args: "<volume>",        about: "sync and detach a disk under /media",     alias: "umount" },
@@ -133,6 +155,8 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: INDEX,   name: "index",   args: "",                about: "rebuild the universal search index",      alias: "updatedb" },
     CallDef { id: INFO,    name: "info",    args: "<path>",          about: "sphere, owner, size, extents, times",     alias: "stat" },
     CallDef { id: INSTALL, name: "install", args: "<package.aap> [--system]", about: "install a signed app package as a bundle (for you, or --system as admin)", alias: "" },
+    CallDef { id: IPC,     name: "ipc",     args: "[trace <pid>|off]", about: "IPC: channels, queued bytes against the budget, handles moved; trace one process's IPC to the log (admin)", alias: "" },
+    CallDef { id: LABEL,   name: "label",   args: "<path> [<level>|-]", about: "a file's sensitivity level: public, internal, confidential, secret (admin sets)", alias: "" },
     CallDef { id: LOCK,    name: "lock",    args: "",                about: "lock encrypted files (keys erased from memory)", alias: "" },
     CallDef { id: LOG,     name: "log",     args: "",                about: "kernel boot log",                         alias: "dmesg" },
     CallDef { id: LOOK,    name: "look",    args: "[folder]",        about: "list a folder (only what you may see)",   alias: "ls" },
@@ -140,19 +164,23 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: MEM,     name: "mem",     args: "",                about: "memory in use and available",             alias: "free" },
     CallDef { id: MOVE,    name: "move",    args: "<from> <to>",     about: "move or rename",                          alias: "mv" },
     CallDef { id: NEST,    name: "nest",    args: "<folder>",        about: "create a folder",                         alias: "mkdir" },
-    CallDef { id: NET,     name: "net",     args: "[ping|dns|udp|get|serve ...]", about: "network (smoltcp): lease, ping, DNS, UDP, HTTP GET, HTTP server for /public", alias: "ip" },
+    CallDef { id: NET,     name: "net",     args: "[ping|dns|udp|get|serve|firewall ...]", about: "network (smoltcp): lease, ping, DNS, UDP, HTTP GET, HTTP server for /public, inbound firewall", alias: "ip" },
     CallDef { id: NEW,     name: "new",     args: "<file>",          about: "create an empty file",                    alias: "touch" },
     CallDef { id: OPEN,    name: "open",    args: "<app|path>",      about: "open an app, folder or document",         alias: "xdg-open" },
     CallDef { id: PACK,    name: "pack",    args: "<file>",          about: "gzip-compress a file to <file>.gz",       alias: "gzip" },
     CallDef { id: PEOPLE,  name: "people",  args: "",                about: "list accounts",                           alias: "users" },
     CallDef { id: PERMIT, name: "permit", args: "<app> <permission|all>", about: "allow an app a permission it asked for", alias: "" },
-    CallDef { id: PKG, name: "pkg", args: "<list|search|info|install|remove> [name] [--system]", about: "package manager: signed catalogs, dependencies, bundles", alias: "" },
+    CallDef { id: PKG, name: "pkg", args: "<list|search|info|install|remove|update|rollback> [name] [--system]", about: "package manager: signed catalogs, dependencies, bundles, delta updates, rollback", alias: "" },
+    CallDef { id: PMSET,   name: "pmset",   args: "[-g | sleepnow [s] | <setting> <value>]", about: "power daemon: state, hooks, assertions; idle sleep and other settings (admin)", alias: "" },
     CallDef { id: POLICY_, name: "policy", args: "<app> <allow|block|ask> <permission|all>", about: "admin: system-wide permission policy for an app", alias: "" },
-    CallDef { id: POWER,   name: "power",   args: "[off|sleep [s]|schedule|status]", about: "power off (S5), sleep with RTC wake (S3), daily sleep schedule", alias: "poweroff" },
+    CallDef { id: POWER,   name: "power",   args: "[off|sleep [s]|schedule|status|check]", about: "power off (S5), sleep with RTC wake (S3), daily sleep schedule, driver suspend/resume check", alias: "poweroff" },
+    CallDef { id: PRINT,   name: "print",   args: "<file> | status", about: "send a text file to the printer on the parallel port", alias: "lp" },
     CallDef { id: PROGS,   name: "progs",   args: "",                about: "programs installed in /bin",              alias: "" },
     CallDef { id: PUT,     name: "put",     args: "<file> <text>",   about: "write text to a file (replaces it)",      alias: "" },
+    CallDef { id: QUOTA,   name: "quota",   args: "[user [blocks|off]]", about: "disk blocks each person may use (admin sets)", alias: "edquota" },
     CallDef { id: RANDOM,  name: "random",  args: "[bytes]",         about: "random bytes from the kernel CSPRNG",     alias: "urandom" },
     CallDef { id: READ,    name: "read",    args: "<file>",          about: "print a file",                            alias: "cat" },
+    CallDef { id: RECORD,  name: "record",  args: "<file.wav> [seconds]", about: "record from the microphone (1 to 60 s, default 5) into a WAV file", alias: "arecord" },
     CallDef { id: REPIN,   name: "repin",   args: "<old pin> <new pin>", about: "change your PIN (Argon2id; keys re-wrapped)", alias: "passwd" },
     CallDef { id: RESTART, name: "restart", args: "",                about: "sync disks and reboot",                   alias: "reboot" },
     CallDef { id: REVOKE, name: "revoke", args: "<app> <permission|all>", about: "take back a permission you gave an app", alias: "" },
@@ -160,15 +188,19 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: SAY,     name: "say",     args: "<text>",          about: "print text",                              alias: "echo" },
     CallDef { id: SEAL,    name: "seal",    args: "<path>",          about: "make private (owner only)",               alias: "" },
     CallDef { id: SEEK,    name: "seek",    args: "<query>",         about: "universal search: your files + public",   alias: "find" },
-    CallDef { id: SERVICES, name: "services", args: "", about: "system services and their state", alias: "" },
+    CallDef { id: SERIAL,  name: "serial",  args: "[status | send <text> | read | test]", about: "second serial port (COM2): send, receive, loopback self-test (admin)", alias: "" },
+    CallDef { id: SERVICES, name: "services", args: "[status <unit> | start|stop|restart <unit> | reload]", about: "system services and their state; `status` shows a unit's starts, health, limits and last exits; admin: control initd's units", alias: "" },
+    CallDef { id: SESSIONS, name: "sessions", args: "[end <user>]",  about: "who is signed in, and whose session runs in the background; end one (admin)", alias: "loginctl" },
     CallDef { id: SHARE,   name: "share",   args: "<path>",          about: "make public (everyone may read)",         alias: "" },
+    CallDef { id: SHRED,   name: "shred",   args: "<file>",          about: "delete a file and overwrite the blocks it held", alias: "" },
     CallDef { id: SHUT,    name: "shut",    args: "<app>",           about: "close an app window",                     alias: "xkill" },
     CallDef { id: SUM,     name: "sum",     args: "<file>",          about: "SHA-256 digest of a file",                alias: "sha256sum" },
     CallDef { id: SYNC,    name: "sync",    args: "",                about: "flush the volume to disk",                alias: "" },
     CallDef { id: SYS,     name: "sys",     args: "",                about: "kernel, CPU, display and disk",           alias: "uname" },
     CallDef { id: SYSCALLS, name: "syscalls", args: "[class]",        about: "kernel system-call table: numbers, arguments, errors", alias: "" },
+    CallDef { id: TAG,     name: "tag",     args: "<path> [name [value|-]]", about: "extended attributes: list, read, set or remove (-)", alias: "xattr" },
     CallDef { id: TASKS,   name: "tasks",   args: "",                about: "running processes",                       alias: "ps" },
-    CallDef { id: THEME,   name: "theme",   args: "[light|dark]",    about: "window appearance, light or dark",        alias: "appearance" },
+    CallDef { id: THEME,   name: "theme",   args: "[light|dark | effects <name> on|off]", about: "window appearance: light or dark; shadows, blur, animations",        alias: "appearance" },
     CallDef { id: TIME,    name: "time",    args: "",                about: "local date and time",                     alias: "date" },
     CallDef { id: TREE,    name: "tree",    args: "[folder]",        about: "folder tree",                             alias: "" },
     CallDef { id: TRUST,   name: "trust",   args: "[program]",       about: "check Ed25519 program signatures",        alias: "codesign" },
@@ -178,20 +210,20 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: UP,      name: "up",      args: "",                about: "time since boot",                         alias: "uptime" },
     CallDef { id: USB,     name: "usb",     args: "",                about: "USB controllers and attached devices",    alias: "lsusb" },
     CallDef { id: USB4,    name: "usb4",    args: "[status | authorize <PCI slot> <router UUID>]", about: "USB4 PCIe tunnel authorization", alias: "" },
-    CallDef { id: VAULT,   name: "vault",   args: "",                about: "encryption at rest, keys and escrow",     alias: "fscrypt" },
-    CallDef { id: VOLUMES, name: "volumes", args: "",                about: "every mounted file system: AuraFS and /media", alias: "mount" },
+    CallDef { id: VAULT,   name: "vault",   args: "[rotate <pin>]",  about: "encryption at rest, keys and escrow; rotate replaces your file key", alias: "fscrypt" },
+    CallDef { id: VOLUMES, name: "volumes", args: "[unlock|lock|encrypt|keys|rekey|erase ...]", about: "every mounted file system: AuraFS, /media and encrypted disks", alias: "mount" },
     CallDef { id: WINS,    name: "wins",    args: "",                about: "list open windows",                       alias: "wmctrl" },
     CallDef { id: WIPE,    name: "wipe",    args: "",                about: "clear the terminal",                      alias: "clear" },
 ];
 
 /// Sorted alias table: (alias, call number).
 pub const ALIASES: &[(&str, u8)] = &[
-    ("appearance", THEME), ("cat", READ), ("cd", GO), ("clear", WIPE), ("codesign", TRUST), ("cp", DUP), ("date", TIME), ("df", DISK), ("dmesg", LOG),
-    ("echo", SAY), ("exec", RUN), ("find", SEEK), ("free", MEM), ("fsck", CHECK), ("fscrypt", VAULT), ("gunzip", UNPACK), ("gzip", PACK),
-    ("help", CALLS_), ("ip", NET), ("kill", END), ("login", UNLOCK), ("ls", LOOK), ("lsblk", DRIVES), ("lscpu", CPU), ("lsmod", DRIVERS), ("lspci", DEVICES),
+    ("appearance", THEME), ("arecord", RECORD), ("cat", READ), ("cd", GO), ("clear", WIPE), ("codesign", TRUST), ("cp", DUP), ("date", TIME), ("df", DISK), ("dmesg", LOG),
+    ("echo", SAY), ("edquota", QUOTA), ("exec", RUN), ("find", SEEK), ("free", MEM), ("fsck", CHECK), ("fscrypt", VAULT), ("gunzip", UNPACK), ("gzip", PACK),
+    ("help", CALLS_), ("ip", NET), ("kill", END), ("login", UNLOCK), ("loginctl", SESSIONS), ("lp", PRINT), ("ls", LOOK), ("lsblk", DRIVES), ("lscpu", CPU), ("lsmod", DRIVERS), ("lspci", DEVICES),
     ("lsusb", USB), ("mkdir", NEST), ("mount", VOLUMES), ("mv", MOVE), ("passwd", REPIN), ("poweroff", POWER), ("ps", TASKS), ("pwd", HERE), ("reboot", RESTART),
-    ("rm", DROP), ("sha256sum", SUM), ("stat", INFO), ("su", BECOME), ("touch", NEW), ("umount", EJECT), ("uname", SYS), ("updatedb", INDEX), ("uptime", UP),
-    ("urandom", RANDOM), ("useradd", ENROL), ("users", PEOPLE), ("whoami", ME), ("wmctrl", WINS), ("xdg-open", OPEN), ("xkill", SHUT), ("xlock", AWAY),
+    ("rm", DROP), ("setfacl", ALLOW), ("sha256sum", SUM), ("stat", INFO), ("su", BECOME), ("tm", BACKUP), ("touch", NEW), ("umount", EJECT), ("uname", SYS), ("updatedb", INDEX), ("uptime", UP),
+    ("urandom", RANDOM), ("useradd", ENROL), ("users", PEOPLE), ("whoami", ME), ("wmctrl", WINS), ("xattr", TAG), ("xdg-open", OPEN), ("xkill", SHUT), ("xlock", AWAY), ("xrandr", DISPLAY),
 ];
 
 /// Calls that drive the graphical desktop (windows, appearance, lock). The

@@ -1,0 +1,8 @@
+[package]
+name = "netproto"
+version = "0.1.0"
+edition = "2021"
+description = "Network protocol wire formats for netd (no_std + alloc): DNS queries and answers with their TTLs, the IPv4 firewall with connection tracking"
+license = "MIT OR Apache-2.0"
+
+[dependencies]

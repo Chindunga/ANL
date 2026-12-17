@@ -1,0 +1,109 @@
+[package]
+name = "aurora-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+aurafs = { path = "../aurafs" }
+aurora-vfs = { path = "../vfs" }
+aurora-crypto = { path = "../crypto" }
+aurora-media = { path = "../media" }
+aurora-tpm2 = { path = "../tpm2" }
+aurora-drvpack = { path = "../drvpack" }
+apppkg = { path = "../apppkg" }
+initd = { path = "../initd" }
+aush = { path = "../aush", features = ["test-accounts"] }
+netproto = { path = "../netproto" }
+wgproto = { path = "../wgproto" }
+aurora-gfx = { path = "../gfx" }
+
+# Not part of the main workspace: built with `cargo fuzz` (nightly, sanitizers).
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "fs_image"
+path = "fuzz_targets/fs_image.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "packages"
+path = "fuzz_targets/packages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "media"
+path = "fuzz_targets/media.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tpm2"
+path = "fuzz_targets/tpm2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "elf"
+path = "fuzz_targets/elf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "shell"
+path = "fuzz_targets/shell.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns"
+path = "fuzz_targets/dns.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wireguard"
+path = "fuzz_targets/wireguard.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "acpi"
+path = "fuzz_targets/acpi.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "usb"
+path = "fuzz_targets/usb.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "deskipc"
+path = "fuzz_targets/deskipc.rs"
+test = false
+doc = false
+bench = false

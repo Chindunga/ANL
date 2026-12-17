@@ -1,0 +1,11 @@
+[package]
+name = "aurora-wgpeer"
+version = "0.1.0"
+edition = "2021"
+description = "Host-side WireGuard peer for the QEMU vpn test (boringtun): answers pings inside the tunnel and pings the guest"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+boringtun = { version = "0.7.1", default-features = false }
+x25519-dalek = { version = "2", features = ["static_secrets"] }

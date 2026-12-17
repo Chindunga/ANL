@@ -1,0 +1,83 @@
+# DMA and IOMMU posture
+
+Roadmap Sprint 3, "document DMA/IOMMU posture". This page says what a PCI
+device and its ring-3 driver can reach in each configuration. It also says
+what AuroraOS claims and does not claim. Code: `kernel/src/iommu.rs`,
+`kernel/src/udrv.rs`, `kernel/src/uirq.rs`.
+
+## Configurations
+
+| | Intel VT-d present and covering all PCI (DMAR `INCLUDE_PCI_ALL`) | No IOMMU, or AMD-Vi, or a DMAR without `INCLUDE_PCI_ALL` |
+|---|---|---|
+| Device of a ring-3 driver | Own domain. It reaches only the driver's DMA buffers (and, for display drivers, the screen buffer), mapped IOVA = physical | **Any physical memory.** The device is limited only by the driver's honesty and the device's correctness |
+| Device of an in-kernel driver (ATA PIO, legacy) | Pass-through or identity: all RAM | All RAM |
+| Unbound device | Pass-through: all RAM | All RAM |
+| After its driver ends | Bus mastering off and context entry cleared; further DMA is blocked and logged as a fault | Bus mastering off only |
+| Interrupt remapping | **Not used**: a device can send any MSI it is able to forge | None |
+| Tested | QEMU `intel-iommu` (`iommu` suite) | every other suite |
+
+## What a ring-3 driver is given
+
+- Its own device's memory BARs (mapped uncached) and its own configuration
+  registers. BAR registers are read-only to it, and the MSI/MSI-X capability
+  is protected (`uirq` holes).
+- Physically contiguous DMA memory, at most 16 MiB, from the kernel heap,
+  owned by the driver's address space.
+- Its interrupts, as wake-ups. It is never given another device, port I/O
+  outside its BARs (except named legacy ranges), or the kernel's memory.
+
+## Teardown order
+
+When a driver task ends (exit, crash or `end`):
+
+1. `udrv::ended` disarms its interrupt, clears bus mastering in the command
+   register, and, with VT-d, clears the device's context entry and
+   invalidates the context cache and IOTLB.
+2. The driver's address space, which holds its DMA buffers, goes to a
+   **quarantine** for 50 ms before its frames return to the heap. Writes the
+   device had already posted then land in memory nobody else uses yet.
+   (Added 2026-12-16. Before that, the memory was freed at once.)
+3. If the IOMMU does not confirm the invalidation, the space stays in
+   quarantine until a retried block succeeds. The log says so.
+4. The driver is restarted (at most three times), and the device gets a
+   fresh domain.
+
+## Grant and shared-buffer lifetime (audited 2026-12-16)
+
+| Object | Owner | Freed when | Kernel access rule |
+|---|---|---|---|
+| DMA buffers | driver's `Space` (`dma` list) | only when the `Space` drops, after quarantine; `munmap`, `mprotect` and swap never touch them (outside the mmap range, not in the page list) | — |
+| Storage, network, sound, USB, character mailboxes | inside the driver's DMA buffers; must be page-aligned, physically contiguous and wholly inside them (checked at registration) | with the DMA buffers | only through `blk_with`/`nic_with`/`snd_with`/… under the `GRANTS` lock; `ended` removes the grant first, so no access after the driver ends |
+| Screen buffer (display drivers) | kernel (`SCREEN`) | never while the system runs | `owner` cleared in `ended` |
+| Device BARs | device | — | mapped into the driver only; MSI-X table pages cut out (`uirq::map_runs`) |
+| Named shared memory | `shm` objects, per user | last detach | `Space::drop` detaches |
+
+Result: no path was found where the kernel touches a driver's buffer after it
+could be freed. The one ordering gap, in-flight DMA after bus-master off, is
+covered by the quarantine above.
+
+## Claims
+
+AuroraOS claims, **only with VT-d covering all PCI devices**, that a device
+driven by a ring-3 driver cannot read or write memory outside that driver's
+DMA buffers. This claim is QEMU-tested, not hardware-validated.
+
+AuroraOS does **not** claim:
+
+- protection against a malicious or faulty device without an IOMMU;
+- protection against forged MSIs (no interrupt remapping);
+- protection against DMA by devices of in-kernel drivers or unbound devices
+  (they stay in pass-through);
+- protection before the kernel takes over (firmware and boot-time DMA);
+- isolation of peer-to-peer traffic below a PCIe switch without ACS.
+
+## Gaps and next steps
+
+| Gap | Risk | Next step |
+|---|---|---|
+| No AMD-Vi support | R-04 | Driver for AMD IOMMU |
+| No interrupt remapping | C1 on hostile devices | Enable IR in VT-d |
+| Unbound devices in pass-through | C1 on hostile devices | Default-deny domain for unbound devices |
+| No policy refused a DMA driver when no IOMMU is present | R-04 | **Done 2026-12-16 for driver packages:** `iommu=required` in `/system/drivers/dma-policy` (admin only) keeps network and display packages off without an IOMMU (QEMU tested, `iommu` suite). Built-in storage, USB and sound drivers still start: the machine must boot |
+| Domain page tables of an ended driver are not freed (bounded by 3 restarts per device) | minor leak | Free them after a confirmed block |
+| One remapping unit only | multi-unit platforms unprotected | Parse every DRHD |

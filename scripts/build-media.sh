@@ -11,20 +11,40 @@ if [[ -n "${UEFI_SIGN_KEY:-}${UEFI_SIGN_CERT:-}" ]]; then
   fi
   SIGN=1
 fi
-(cd userland && cargo build --release --locked)
+# Reproducible media (see make-media.sh): test images always, other images with REPRODUCIBLE=1. Normal images
+# still differ per build in their setup and recovery codes, which are secret by design.
+if [[ -z "${SOURCE_DATE_EPOCH:-}" && ( "${TEST_SERIAL:-0}" == 1 || "${REPRODUCIBLE:-0}" == 1 ) ]]; then
+  SOURCE_DATE_EPOCH=$(git log -1 --format=%ct 2>/dev/null || echo 1700000000)
+  export SOURCE_DATE_EPOCH
+fi
+# Audit builds: integer overflow panics instead of wrapping, everywhere but the crates Cargo.toml exempts.
+[[ "${OVERFLOW_CHECKS:-0}" != 1 ]] || export CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true
+# Test images also build the initd units that fail on purpose.
+USERLAND_FEATURES=()
+[[ "${TEST_SERIAL:-0}" != 1 ]] || USERLAND_FEATURES=(--features test-units)
+(cd userland && cargo build --release --locked "${USERLAND_FEATURES[@]}")
+# SDK apps (userland/sdk, roadmap 11.2): built against the application SDK, like a third party's app would be.
+(cd userland && cargo build --release --locked -p aurora-sdk --bin sdkdemo --bin sdkstarter)
 U=userland/target/x86_64-unknown-none/release
+# The media decoder and the desktop again, for the SSE2 variant of the target (hardware floating point; see
+# userland/.cargo/config.toml). With soft float the desktop took over 15 s to draw its wallpaper under emulation.
+# The same features as above: test images check the desktop's damage and composition in desktopd itself.
+(cd userland && cargo build --release --locked "${USERLAND_FEATURES[@]}" --bin mediad --bin desktopd --target x86_64-aurora-user-sse.json -Zjson-target-spec)
+US=userland/target/x86_64-aurora-user-sse/release
 mkdir -p target/packages
 PACKAGES=()
 for meta in userland/drivers/*.adp.meta; do
   package=$(basename "$meta" .meta)
   stem=${package%.adp}
-  bin="$U/${stem%-*}"
-  [[ -f "$bin" ]] || bin="$U/${stem%%-*}" # family packages share one program (e1000-100e-1 uses e1000)
+  # Family packages share one program: e1000-100e-1 uses e1000, virtio-net-1041-1 uses virtio-net.
+  prog=${stem%-*}
+  while [[ ! -f "$U/$prog" && "$prog" == *-* ]]; do prog=${prog%-*}; done
+  bin="$U/$prog"
   cat "$meta" "$bin" > "target/packages/$package"
   PACKAGES+=("target/packages/$package")
 done
 cargo run -q --release --locked -p aurora-sign -- target/keys target/signed \
-  "$U/aush" "$U/hello" "$U/primes" "$U/ticker" "$U/spin" "$U/crash" "$U/sysprobe" "$U/msgwait" "$U/msgsend" "$U/threads" "$U/spawner" "$U/burn" "$U/memtest" "$U/shmtest" "$U/shmkid" "$U/guard" "$U/hog" "$U/filemap" "$U/stackbomb" "$U/oomtest" "$U/hugetest" "$U/swaptest" "$U/hogrand" "$U/swapdisk" "$U/spinhog" "$U/spintest" "$U/threadmem" "$U/blockhog" "$U/blocktest" "$U/readtest" "$U/intel-hsw-probe" "app:userland/apps/appdemo.manifest:$U/appdemo" "app:userland/apps/hello-tool.manifest:$U/hello" "${PACKAGES[@]}"
+  "$U/ahci" "$U/nvme" "$U/hda" "$U/xhci" "$U/ehci" "$U/uhci" "$U/ps2" "$U/lpt" "$U/uart" "$U/netd" "$U/fsd" "$U/powerd" "$U/acpid" "$U/pwrtest" "$U/pwrlate" "$U/notifyd" "$U/logd" "$U/configd" "$U/daemonc" "$U/aush" "$U/hello" "$U/primes" "$U/ticker" "$U/trace" "$U/spin" "$U/crash" "$U/sysprobe" "$U/msgwait" "$U/msgsend" "$U/threads" "$U/spawner" "$U/burn" "$U/memtest" "$U/shmtest" "$U/shmkid" "$U/guard" "$U/hog" "$U/filemap" "$U/stackbomb" "$U/oomtest" "$U/hugetest" "$U/swaptest" "$U/hogrand" "$U/swapdisk" "$U/spinhog" "$U/spintest" "$U/synchog" "$U/synctest" "$U/chantest" "$U/chankid" "$U/socktest" "$U/sockkid" "$U/ipctest" "$U/ipckid" "$U/svctest" "$U/agentd" "$U/agents" "$U/filtertest" "$U/filterkid" "$U/veiltest" "$U/veilkid" "$U/timetest" "$U/timekid" "$U/randtest" "$U/iotest" "$U/aiotest" "$U/locktest" "$U/threadmem" "$U/blockhog" "$U/blocktest" "$U/readtest" "$U/initd" "$U/echod" "$U/echoc" "$U/sigtest" "$U/sigkid" "$U/stopkid" "$U/argv" "$U/pitest" "$U/sharetest" "$U/vmpolicy" "$U/rttest" "$U/rtspin" "$U/execer" "$U/jittest" "$U/jitkid" "$U/lazymap" "$U/sysfuzz" "$U/sysfuzzkid" "$U/hardentest" "$U/smashkid" "$U/cfikid" "$U/relrokid" "$U/aslrkid" "$U/elevtest" "$U/elevkid" "$U/elevfiltkid" "$US/mediad" "$US/desktopd" "$U/abiconf" "$U/abiold" "$U/surfdemo" "$U/sdkdemo" "$U/schedbench" "$U/escapekid" "$U/intel-hsw-probe" "app:userland/apps/appdemo.manifest:$U/appdemo" "app:userland/apps/hello-tool.manifest:$U/hello" "app:userland/apps/sandboxapp.manifest:$U/sandboxapp" "app:userland/apps/hwcheck.manifest:$U/hwcheck" "app:userland/apps/nettest.manifest:$U/nettest" "app:userland/apps/tlsget.manifest:$U/tlsget" "${PACKAGES[@]}"
 K=target
 FLAGS=()
 OUT=target/aurora-install.img
@@ -48,6 +68,11 @@ if [[ "${TEST_SERIAL:-0}" == 1 ]]; then
   FLAGS+=(--features test-serial,test-accounts)
   OUT="${OUT%.img}-test-serial.img"
 fi
+# Extra kernel features for experiments, e.g. KERNEL_FEATURES=no-kaslr.
+[[ -n "${KERNEL_FEATURES:-}" ]] && FLAGS+=(--features "$KERNEL_FEATURES")
+# Hardening: stack cookies in every kernel function with a stack buffer, and KCFI type checks on every
+# indirect call (core and alloc included; firmware calls in kernel/vendor/uefi are exempt).
+RUSTFLAGS="${RUSTFLAGS:-} -Zstack-protector=strong -Zsanitizer=kcfi" \
 cargo build --release --locked -p aurora-kernel --target kernel/x86_64-aurora-uefi.json --target-dir "$K" \
   -Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec "${FLAGS[@]}"
 EFI="$K/x86_64-aurora-uefi/release/aurora.efi"
