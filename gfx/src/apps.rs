@@ -675,7 +675,7 @@ pub fn notes(cv: &mut Canvas, f: &mut Fonts, s: &NotesState, user: &str, acc: Co
 // ---------------------------------------------------------------- Settings
 
 #[derive(Default)]
-pub struct SettingsState { pub rows: Vec<(String, String)>, pub page: usize, pub perms: crate::sysui::PermsState, pub look: crate::sysui::LookState }
+pub struct SettingsState { pub rows: Vec<(String, String)>, pub page: usize, pub perms: crate::sysui::PermsState, pub look: crate::sysui::LookState, pub health: Vec<crate::provider::Health> }
 
 pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, admin: bool, acc: Color, pal: &Pal) {
     let (w, h) = (cv.w as f32, cv.h as f32);
@@ -688,6 +688,7 @@ pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, admin: bool, 
     crate::sysui::settings_tabs(cv, f, s.page, acc, pal);
     if s.page == 1 { crate::sysui::permissions(cv, f, &s.perms, admin, acc, pal); return; }
     if s.page == 2 { crate::sysui::appearance(cv, f, &s.look, pal.dark, acc, pal); return; }
+    if s.page == 3 { crate::sysui::status(cv, f, &s.health, acc, pal); return; }
     let top = TITLE_H + 38.0;
 
     // Hero card.

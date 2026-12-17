@@ -98,7 +98,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     }
 
     /// Index of the mount that holds the store.
-    fn backup_mount(&self) -> Option<usize> {
+    pub(crate) fn backup_mount(&self) -> Option<usize> {
         self.fs.mounts.iter().position(|m| m.vol.serial() == self.backup.serial && m.vol.fs_name() == self.backup.fs_name && !m.read_only())
     }
 

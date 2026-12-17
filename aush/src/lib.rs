@@ -14,6 +14,7 @@ pub mod backup;
 pub mod calls;
 pub mod data;
 pub mod files;
+pub mod health;
 pub mod mac;
 pub mod revoke;
 pub mod seed;
@@ -47,6 +48,8 @@ pub trait Host {
     fn reboot(&mut self) {}
     /// Sessions running in the background (fast user switching): (uid, user, live processes).
     fn sessions(&self) -> Vec<(u32, String, usize)> { Vec::new() }
+    /// What a background session's programs use: (bytes mapped, CPU ms, the CPU share divisor it runs at).
+    fn session_usage(&self, _uid: u32) -> (u64, u64, u64) { (0, 0, 1) }
     /// Ends a background session: its processes, desktop and shell. Returns how many processes ended.
     fn end_session(&mut self, _uid: u32) -> Result<usize, String> { Err(String::from("no session runs in the background")) }
     fn trace(&mut self, _line: &str) {}
@@ -971,7 +974,9 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     for (uid, n, procs) in list {
                         let name = self.accounts.iter().find(|a| a.uid == uid).map(|a| a.name.clone()).unwrap_or_else(|| uid.to_string());
                         let _ = n;
-                        out.push(format!("  {:<8} in the background, {} process(es), files {}", name, procs, if self.fs.is_unlocked(uid) { "unlocked" } else { "locked" }));
+                        let (bytes, ms, div) = self.host.session_usage(uid);
+                        let share = if div > 1 { format!(", 1/{} CPU share", div) } else { String::new() };
+                        out.push(format!("  {:<8} in the background, {} process(es), {} mapped, {} s of CPU{}, files {}", name, procs, human(bytes), ms / 1000, share, if self.fs.is_unlocked(uid) { "unlocked" } else { "locked" }));
                     }
                 }
                 ["end", who] => {
@@ -1785,6 +1790,8 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
             Err(e) => e.as_str().to_string(),
         }
     }
+
+    fn health(&mut self) -> Vec<aurora_gfx::provider::Health> { self.health_rows() }
 
     fn about(&mut self) -> Vec<(String, String)> {
         let mut v = self.host.sys();

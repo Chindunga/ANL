@@ -182,6 +182,13 @@ static TEST_CA: &[u8] = include_bytes!("../../scripts/testdata/tls/test-ca.der")
 static SHELL_PID: AtomicU32 = AtomicU32::new(0);
 /// Sessions kept running in the background (fast user switching): (uid, user, shell pid), for `sessions`.
 static PARKED: crate::klock::Mutex<Vec<(u32, String, u32)>> = crate::klock::Mutex::new(Vec::new());
+
+/// Hands the scheduler the accounts whose sessions are now parked (their programs get a smaller CPU share).
+fn sync_parked() {
+    let uids: Vec<u32> = PARKED.lock().iter().map(|p| p.0).collect();
+    proc::set_parked(&uids);
+    if !uids.is_empty() { serial::write_line(&format!("session: {} session(s) in the background run at 1/{} of their CPU share", uids.len(), proc::PARKED_SHARE_DIV)); }
+}
 /// Background sessions the admin asked to end; the desktop loop drops their desktops.
 static END_SESSIONS: crate::klock::Mutex<Vec<u32>> = crate::klock::Mutex::new(Vec::new());
 /// Most sessions signed in at once, the one at the screen included.
@@ -689,10 +696,15 @@ impl Host for Kernel {
     fn sessions(&self) -> Vec<(u32, String, usize)> {
         PARKED.lock().iter().map(|(uid, name, _)| (*uid, name.clone(), proc::of_uid(*uid).len())).collect()
     }
+    fn session_usage(&self, uid: u32) -> (u64, u64, u64) {
+        let (_, pages, ms) = proc::uid_usage(uid);
+        (pages as u64 * 4096, ms, proc::PARKED_SHARE_DIV)
+    }
     fn end_session(&mut self, uid: u32) -> Result<usize, String> {
         if !PARKED.lock().iter().any(|p| p.0 == uid) { return Err(String::from("that person has no session in the background")); }
         let n = proc::end_uid(uid);
         PARKED.lock().retain(|p| p.0 != uid);
+        sync_parked();
         END_SESSIONS.lock().push(uid);
         serial::write_line(&format!("session: ended uid {} ({} process(es))", uid, n));
         Ok(n)
@@ -1146,6 +1158,7 @@ impl Provider for Console {
     fn volumes(&mut self) -> Vec<aurora_gfx::provider::Vol> { self.s.volumes() }
     fn sphere_note(&mut self, p: &str) -> String { self.s.sphere_note(p) }
     fn about(&mut self) -> Vec<(String, String)> { self.s.about() }
+    fn health(&mut self) -> Vec<aurora_gfx::provider::Health> { self.s.health() }
     fn complete(&self, pre: &str) -> Vec<String> { self.s.complete(pre) }
     fn accounts(&self) -> Vec<aurora_gfx::provider::Person> { self.s.accounts() }
     fn sign_in_mode(&self) -> aurora_gfx::provider::SignInMode { self.s.sign_in_mode() }
@@ -1163,6 +1176,7 @@ impl Provider for Console {
         // reused if that person signs in again.
         self.parked_shells.retain(|p| proc::alive(p.1));
         PARKED.lock().retain(|p| proc::alive(p.2));
+        sync_parked();
         // The keys of background sessions and of the person signed in so far survive the sign-in.
         self.s.keep_keys = self.parked_shells.iter().map(|p| p.0).chain(real.then_some(before)).collect();
         let r = Provider::sign_in(&mut self.s, user, pin);
@@ -1195,6 +1209,7 @@ impl Provider for Console {
             }
             self.s.keep_keys = self.parked_shells.iter().map(|p| p.0).collect();
             *PARKED.lock() = self.parked_shells.iter().map(|(u, pid, _)| (*u, self.s.accounts.iter().find(|a| a.uid == *u).map(|a| a.name.clone()).unwrap_or_default(), *pid)).collect();
+            sync_parked();
             self.switch = Some(before);
             return Ok(());
         }
@@ -1615,6 +1630,14 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
             sysabi::CALL_OPEN | sysabi::CALL_LIST | sysabi::CALL_STAT => apppkg::check(&caller, checked_as(id, &args), &args[..args.len().min(1)], &resolve),
             _ => apppkg::check(&caller, id, &args, &resolve),
         };
+        // A file dropped on the program's window (ABI 1.23) may be read once, whatever its permissions say:
+        // opening it for reading uses the grant up; a stat of it does not.
+        let reads = matches!(id, sysabi::CALL_STAT) || (id == sysabi::CALL_OPEN && open_as(&args) == aush::calls::READ) || id == aush::calls::READ;
+        let verdict = if verdict != apppkg::Verdict::Allow && reads && args.len() >= 1
+            && surface::drop_grant(req.pid, &con.s.abs(args[0]), id != sysabi::CALL_STAT) {
+            serial::write_line(&format!("[ ok ] app {} pid {}: reads {} (dropped on its window, once)", app, req.pid, con.s.abs(args[0])));
+            apppkg::Verdict::Allow
+        } else { verdict };
         if verdict == apppkg::Verdict::Allow && !app.is_empty() {
             // A program's own data folders are made on first use, as the user (the folders above them included).
             let paths: Vec<String> = args.iter().map(|a| con.s.abs(a)).collect();

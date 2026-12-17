@@ -118,10 +118,16 @@ Everything below runs in QEMU only; the full list is in [CHANGELOG.md](CHANGELOG
 - **Apps and desktop:** package updates from signed deltas with rollback, third-party developer signing
   ([App packages](docs/APP-PACKAGES.md)), a screen magnifier (Super+= / Super+- / Super+0) and fast user switching: a
   second person signs in while the first person's session keeps running in the background (`sessions`).
-- **Application SDK (ABI 1.22):** third-party graphical apps are built on `appkit` and `aurora-sdk`. These give a
-  lifecycle, input, standard controls, a file dialog, the clipboard, notifications, appearance, sound and the network
-  ([SDK guide](docs/SDK.md)). There is a template and a sample (`sdkdemo`), and the 1.0 interface is pinned by a
-  compatibility test.
+- **Application SDK (ABI 1.23):** third-party graphical apps are built on `appkit` and `aurora-sdk`. These give a
+  lifecycle, input, standard controls, a file dialog, the clipboard, notifications, appearance, sound, the network,
+  and drag and drop from Files with a one-time read ([SDK guide](docs/SDK.md)). There is a template and a sample
+  (`sdkdemo`), and the 1.x interface is pinned by a compatibility test.
+- **Desktop fundamentals:**
+  - A notification centre (click the clock): history, Do Not Disturb, and Reopen for apps that stopped.
+  - An Alt+Tab switcher with live previews.
+  - A clipboard that is emptied on lock and after 10 minutes; the Terminal pastes with Ctrl+V.
+  - Settings > Status shows the network, storage, updates and backups, with what to do about problems.
+  - Background sessions get a smaller CPU share.
 
 ## First-party apps and third-party components
 

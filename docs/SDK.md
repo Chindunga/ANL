@@ -158,6 +158,27 @@ The file dialog: `cx.open_dialog(tag, Mode::Open | Mode::Save, dir)`.
 
 The clipboard belongs to the window that has the keyboard focus. A window in the background gets `Errno::Acces` for both `copy` and `paste`: it can neither read nor replace what the person copied.
 
+The clipboard is also emptied when the screen locks, when another person signs in, and 10 minutes after it was last set. The Terminal pastes its first line with Ctrl+V. `clipboard` in the Terminal says how much it holds and which window put it there (never what), and `clipboard clear` empties it.
+
+Notifications are kept in the notification centre (click the clock). Do Not Disturb keeps them out of sight there; they are still kept. If an app stops with its window open (a fault, out of memory, or a panic), the person gets a warning, and the notification centre offers to reopen the app.
+
+## Drag and drop
+
+A file dragged out of Files and let go over the app's window arrives as `Event::Drop { token, x, y }` (ABI 1.23):
+
+```rust
+Event::Drop { token, .. } => {
+    if let Ok(path) = cx.take_drop(*token) {
+        let data = fs::read(&path, 64 * 1024);   // allowed once, within a minute
+    }
+}
+```
+
+- `take_drop` answers the path once per token.
+- The app may then open that one file for reading once, within a minute. This works even where its permissions would not reach, because the person chose to hand it over. A second read needs the app's own permissions again.
+- Path limits (`unveil`, sandbox profiles) still apply.
+- Before ABI 1.23 there are no drops: `take_drop` answers `Errno::NoSys`, and `Features::drop` is false.
+
 ## Appearance
 
 - `cx.theme()` returns an `appkit::theme::Theme`: light or dark, the person's accent colour, whether to animate, and the text scale, which follows the magnifier.
@@ -169,9 +190,9 @@ The clipboard belongs to the window that has the keyboard focus. A window in the
 
 | Version | Rule |
 |---|---|
-| SDK version | `appkit::SDK_VERSION` is 1.0. Apps built against 1.x keep compiling and running with every later 1.y. `appkit/tests/api_v1.rs` pins the 1.0 interface, signature by signature, so a breaking change fails there. |
+| SDK version | `appkit::SDK_VERSION` is 1.1 (1.1 added drag and drop). Apps built against 1.x keep compiling and running with every later 1.y. `appkit/tests/api_v1.rs` pins the 1.0 interface, signature by signature, so a breaking change fails there. |
 | Supported systems | ABI 1.15 and later (`appkit::compat::MIN_ABI`). `Features::for_abi(aurora_sdk::abi_minor())` says what a system offers, and the runner checks it. |
-| Older systems | Before 1.21 there is no resize or presentation feedback; the runner falls back to plain commits. Before 1.22 there is no clipboard, notifications, appearance or sound: those calls answer `Errno::NoSys`. |
+| Older systems | Before 1.21 there is no resize or presentation feedback; the runner falls back to plain commits. Before 1.22 there is no clipboard, notifications, appearance or sound: those calls answer `Errno::NoSys`. Before 1.23 there is no drag and drop. |
 | How it is tested | `appkit` has host tests (16, plus the API test). The QEMU display suite (`sdk_app` in `scripts/qemu-test.py`) runs `sdkdemo`, which checks the services itself. The suite then drives it as a person would: typing, clicks, the clipboard keys, a notification, the save dialog, losing and regaining the focus, and closing it. |
 
 ## The sample
@@ -185,6 +206,6 @@ The clipboard belongs to the window that has the keyboard focus. A window in the
 
 - **Rich text and more controls:** multi-line text, menus, scroll bars, sliders and images are not done.
 - **Accessibility:** the controls have no accessibility tree yet. That is roadmap 11.4.
-- **Drag and drop:** transfer between windows is roadmap 11.3.
+- **Drag and drop:** only files from Files into an app. There is no dragging out of an app, and no text drops.
 - **Sound:** an app can play files through the system player, but cannot hand it samples of its own.
 - **Language bindings:** there are none. The SDK is Rust only.

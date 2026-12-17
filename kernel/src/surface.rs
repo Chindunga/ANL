@@ -35,6 +35,8 @@ struct Surf {
     seq: u32,
     shown: u32,
     title: String,
+    /// The program's name (to offer reopening it if it stops).
+    prog: String,
     /// `desktopd` (its pid) and where the surface's pixels are in its memory.
     dpid: u32,
     addr: u64,
@@ -69,6 +71,25 @@ static NOTES: AtomicU64 = AtomicU64::new(0);
 static CLIPS: AtomicU64 = AtomicU64::new(0);
 static LOOKS: AtomicU64 = AtomicU64::new(0);
 static PLAYS: AtomicU64 = AtomicU64::new(0);
+static DROPS: AtomicU64 = AtomicU64::new(0);
+static GRANTS_USED: AtomicU64 = AtomicU64::new(0);
+static CRASHES: AtomicU64 = AtomicU64::new(0);
+
+/// One-time reads granted by drag and drop (ABI 1.23): (pid, absolute path, until, in ms since boot).
+static GRANTS: crate::klock::Mutex<Vec<(u32, String, u64)>> = crate::klock::Mutex::new(Vec::new());
+
+/// Whether process `pid` holds a drop grant for reading `path` (absolute); `take` uses it up. Grants that ran
+/// out go here.
+pub fn drop_grant(pid: u32, path: &str, take: bool) -> bool {
+    let now = crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10;
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut g = GRANTS.lock();
+        g.retain(|x| x.2 > now && proc::alive(x.0));
+        let Some(k) = g.iter().position(|x| x.0 == pid && x.1 == path) else { return false };
+        if take { g.remove(k); GRANTS_USED.fetch_add(1, Ordering::Relaxed); }
+        true
+    })
+}
 fn bump(c: &AtomicU64) { c.fetch_add(1, Ordering::Relaxed); }
 
 /// The answer of a file-style call: an empty header, then the line.
@@ -134,7 +155,7 @@ impl Surfaces {
                 let id = self.next;
                 match desk.surface_new(id, w, h, title, p) {
                     Some(addr) if addr != 0 => {
-                        self.list.push(Surf { id, pid: req.pid, desc: Desc { id, ..desc }, seq: 0, shown: 0, title: String::from(title), dpid, addr, commits: 0, bytes: 0, noted: None, pending: VecDeque::new() });
+                        self.list.push(Surf { id, pid: req.pid, desc: Desc { id, ..desc }, seq: 0, shown: 0, title: String::from(title), prog: proc::name_of(req.pid).unwrap_or_default(), dpid, addr, commits: 0, bytes: 0, noted: None, pending: VecDeque::new() });
                         bump(&CREATED);
                         OPEN.store(self.list.len() as u64, Ordering::Relaxed);
                         crate::serial::write_line(&format!("[ ok ] surface: {} for pid {} ({}x{} \"{}\")", id, req.pid, w, h, title));
@@ -225,6 +246,19 @@ impl Surfaces {
                 if desk.desktop_pid() == Some(s.dpid) { desk.surface_gone(id, p); }
                 answer(&req, Ok(String::from("ok")));
                 Redraw::Full
+            }
+            sysabi::SURF_DROP => {
+                let Some(id) = u32_at(d, 2) else { answer(&req, Err((Errno::Inval, "short request"))); return Redraw::None };
+                if !self.list.iter().any(|s| s.id == id && s.pid == req.pid) { answer(&req, Err((Errno::NoEnt, "no such surface"))); return Redraw::None; }
+                let Some(token) = core::str::from_utf8(&d[6.min(d.len())..]).ok().and_then(|t| t.trim().parse::<u32>().ok()) else { answer(&req, Err((Errno::Inval, "the token is a decimal number"))); return Redraw::None };
+                let reply = desk.surface_service(aurora_gfx::remote::Cmd::DropTake { id, token }, p);
+                if let Some(path) = reply.as_deref().and_then(|r| r.strip_prefix("ok ")) {
+                    let until = crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10 + sysabi::SURF_DROP_GRANT_MS;
+                    x86_64::instructions::interrupts::without_interrupts(|| { let mut g = GRANTS.lock(); if g.len() >= 32 { g.remove(0); } g.push((req.pid, String::from(path), until)); });
+                    crate::serial::write_line(&format!("[ ok ] surface: pid {} may read {} once (dropped on its window)", req.pid, path));
+                }
+                service_answer(&req, reply, &DROPS);
+                Redraw::None
             }
             sysabi::SURF_NOTIFY | sysabi::SURF_CLIP_SET | sysabi::SURF_CLIP_GET | sysabi::SURF_APPEARANCE | sysabi::SURF_PLAY => {
                 let Some(id) = u32_at(d, 2) else { answer(&req, Err((Errno::Inval, "short request"))); return Redraw::None };
@@ -331,7 +365,12 @@ impl Surfaces {
                 proc::kernel_send(pid, &[sysabi::SURF_MSG, id as u8, (id >> 8) as u8, (id >> 16) as u8, (id >> 24) as u8, sysabi::SURF_EV_CLOSED, 0, 0, 0, 0, 0, 0, 0, 0]);
                 self.drop_at(i);
             } else if !proc::alive(pid) {
-                self.drop_at(i);
+                let s = self.drop_at(i);
+                if let Some(why) = proc::crash_reason(pid) {
+                    bump(&CRASHES);
+                    crate::serial::write_line(&format!("[warn] surface: {} (pid {}) stopped with its window open: {}", s.prog, pid, why));
+                    desk.app_crashed(id, &s.prog, &why, p);
+                }
                 desk.surface_gone(id, p);
                 redraw = true;
             } else { i += 1; }
@@ -344,6 +383,6 @@ impl Surfaces {
 /// For `display`: surfaces now, and since start.
 pub fn status() -> String {
     let g = |c: &AtomicU64| c.load(Ordering::Relaxed);
-    format!("app surfaces: {} open, {} created, {} commit(s), {} resize(s), {} presented notice(s), {} refused\napp services: {} notification(s), {} clipboard use(s), {} appearance ask(s), {} play(s)",
-        g(&OPEN), g(&CREATED), g(&COMMITS), g(&RESIZES), g(&PRESENTED), g(&REFUSED), g(&NOTES), g(&CLIPS), g(&LOOKS), g(&PLAYS))
+    format!("app surfaces: {} open, {} created, {} commit(s), {} resize(s), {} presented notice(s), {} refused\napp services: {} notification(s), {} clipboard use(s), {} appearance ask(s), {} play(s), {} drop(s) taken, {} drop read(s), {} crash notice(s)",
+        g(&OPEN), g(&CREATED), g(&COMMITS), g(&RESIZES), g(&PRESENTED), g(&REFUSED), g(&NOTES), g(&CLIPS), g(&LOOKS), g(&PLAYS), g(&DROPS), g(&GRANTS_USED), g(&CRASHES))
 }

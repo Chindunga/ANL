@@ -773,8 +773,55 @@ Status of each work item:
 Not yet:
 - multi-line text, menus, scroll bars and images;
 - an accessibility tree (§11.4);
-- drag and drop (§11.3);
 - bindings for languages other than Rust.
+
+## Phase 6, §11.3: Desktop fundamentals
+
+New system interfaces (ABI 1.23, SDK 1.1): `SURF_EV_DROP` and `SURF_DROP` (drag and drop). Desktop IPC
+gained `AppCrashed` and `DropTake`. The shell gained a `health` provider call for Settings > Status.
+
+Status of each work item:
+- **Clipboard policy:**
+  - Only the focused window may read or replace the clipboard (1.22). It is emptied when the screen locks,
+    when another person signs in, and 10 minutes after it was last set.
+  - The Terminal pastes with Ctrl+V.
+  - `clipboard` and `clipboard clear` in the Terminal. The log records counts only, never the text.
+- **Drag and drop:**
+  - A file dragged from Files onto a program window becomes `SURF_EV_DROP` with a token.
+  - `SURF_DROP` answers the path once and grants one read of that file, for a minute, whatever the app's
+    permissions. Path limits still apply.
+  - Built-in windows take no drops.
+- **Notification centre:**
+  - Opens from the clock. It keeps the last 30 notifications, newest first, and the bar shows an unread dot.
+  - Do Not Disturb keeps notifications quiet, but warnings still show.
+  - Behind the lock screen only warnings are shown.
+  - `notifications [clear | dnd on|off | open | reopen]` in the Terminal.
+- **Window switching:** Alt+Tab goes through built-in and program windows. An overlay shows a tile with a
+  live preview for each window, and highlights the one coming forward.
+- **Crash notifications:**
+  - A program that stops with its window open (a fault, out of memory, or a panic) produces a warning
+    ("… quit unexpectedly").
+  - The notification centre has a Reopen button for it, which runs the program again.
+  - Counted in `display`.
+- **Settings > Status:** network, storage, updates and backups, each with its state and what to do about it
+  (`aush/src/health.rs`, host-tested).
+- **Multi-user sessions:**
+  - A parked session's programs run at a quarter of their account's CPU weight.
+  - `sessions` shows each background session's processes, memory, CPU time and share.
+  - The cap of 4 sessions and the heap reserve still apply.
+
+Verification: host tests (`gfx::centre`, `aush::health`, appkit) and the QEMU display suite
+(`desktop_fundamentals`). The suite covers:
+- Terminal paste;
+- the history, and Do Not Disturb;
+- a file dragged onto `sdkdemo`: one read, then refused;
+- `sdkdemo` stopping itself, the warning, and Reopen;
+- Settings > Status, and the switcher.
+
+The fast-user-switching test checks the background share.
+
+Not yet: dragging between program windows or out of them, text drops, notification actions other than
+Reopen, and memory limits for parked sessions (only their CPU is reduced).
 
 ## Coordinated workstream: graphics
 

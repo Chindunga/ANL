@@ -46,7 +46,7 @@ fn pill(cv: &mut Canvas, f: &mut Fonts, x: f32, y: f32, text: &str, c: Color, pa
 
 // ---------------------------------------------------------------- Settings tabs
 
-pub const SETTINGS_PAGES: [&str; 3] = ["About", "Permissions", "Appearance"];
+pub const SETTINGS_PAGES: [&str; 4] = ["About", "Permissions", "Appearance", "Status"];
 pub fn settings_tab(i: usize) -> Rect { Rect::new(16.0 + i as f32 * 118.0, TITLE_H + 4.0, 110.0, 28.0) }
 
 pub fn settings_tabs(cv: &mut Canvas, f: &mut Fonts, page: usize, acc: Color, pal: &Pal) {
@@ -60,6 +60,43 @@ pub fn settings_tabs(cv: &mut Canvas, f: &mut Fonts, page: usize, acc: Color, pa
             f.draw_centered(cv, Face::Regular, T_BODY, r.x + r.w * 0.5, r.y + 18.5, name, pal.ink2, 1.0);
         }
     }
+}
+
+// ---------------------------------------------------------------- Settings > Status
+
+pub const STATUS_ROW_H: f32 = 74.0;
+
+/// Settings > Status: network, storage, updates and backups, each with a coloured state and, when something
+/// needs doing, what to do.
+pub fn status(cv: &mut Canvas, f: &mut Fonts, rows: &[crate::provider::Health], acc: Color, pal: &Pal) {
+    let w = cv.w as f32;
+    let top = TITLE_H + 44.0;
+    if rows.is_empty() {
+        f.draw(cv, Face::Regular, T_BODY, 24.0, top + 24.0, "No status from the system yet.", pal.ink3, 1.0, 0.0);
+        return;
+    }
+    let worst = rows.iter().map(|r| r.level).max().unwrap_or(0);
+    let summary = match worst { 0 => "Everything is working.", 1 => "Something needs a look.", _ => "Something needs attention." };
+    f.draw(cv, Face::Semibold, T_SECTION, 24.0, top + 18.0, summary, pal.ink, 1.0, 0.0);
+    for (i, r) in rows.iter().enumerate() {
+        let y = top + 34.0 + i as f32 * STATUS_ROW_H;
+        if y + STATUS_ROW_H > cv.h as f32 { break; }
+        cv.fill_rrect(16.0, y, w - 32.0, STATUS_ROW_H - 8.0, 14.0, pal.card, 1.0);
+        let c = match r.level { 0 => GREEN, 1 => AMBER, _ => ROSE };
+        cv.fill_circle(36.0, y + 22.0, 6.0, c, 1.0);
+        f.draw(cv, Face::Semibold, T_BODY, 52.0, y + 27.0, &r.area, pal.ink, 1.0, 0.0);
+        let mut state = r.state.clone();
+        while f.measure(Face::Regular, T_BODY, &state, 0.0) > w - 190.0 && state.chars().count() > 4 { state.pop(); }
+        f.draw(cv, Face::Regular, T_BODY, 150.0, y + 27.0, &state, pal.ink2, 1.0, 0.0);
+        if !r.fix.is_empty() {
+            let mut fix = r.fix.clone();
+            while f.measure(Face::Regular, T_SMALL, &fix, 0.0) > w - 190.0 && fix.chars().count() > 4 { fix.pop(); }
+            f.draw(cv, Face::Regular, T_SMALL, 150.0, y + 50.0, &fix, mix(c, pal.ink, 0.35), 1.0, 0.0);
+        } else {
+            f.draw(cv, Face::Regular, T_SMALL, 150.0, y + 50.0, "Nothing to do", pal.ink3, 1.0, 0.0);
+        }
+    }
+    let _ = acc;
 }
 
 // ---------------------------------------------------------------- Settings > Permissions

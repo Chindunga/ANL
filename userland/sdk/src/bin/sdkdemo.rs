@@ -90,11 +90,24 @@ impl App for Demo {
     fn event(&mut self, cx: &mut Cx, e: &Event) {
         match e {
             Event::Pointer(p) if p.phase != Phase::Move => log(&format!("pointer {:?} {},{}", p.phase, p.x, p.y)),
+            // Ctrl+K stops the demo on purpose, to show crash notices and reopening.
+            Event::Key(aurora_sdk::appkit::event::Key::Ctrl('k')) => panic!("stopped on purpose (Ctrl+K)"),
             Event::Key(k) => log(&format!("key {:?}", k)),
             Event::Focus(on) => { self.focused = *on; log(&format!("focus {}", on)); }
+            // Drag and drop (ABI 1.23): the dropped file may be read once, the token taken once.
+            Event::Drop { token, x, y } => {
+                match cx.take_drop(*token) {
+                    Ok(path) => {
+                        let first = fs::read(&path, 64 * 1024).map(|d| d.len());
+                        let again = fs::read(&path, 64 * 1024).map(|d| d.len());
+                        log(&format!("dropped at {},{}: {} (read {:?}, read again {:?}, token again {:?})", x, y, path, first, again, cx.take_drop(*token).map(|_| ())));
+                        if let Ok(n) = first { let _ = cx.notify("Dropped", &format!("{} byte(s) from {}", n, path.rsplit('/').next().unwrap_or(""))); }
+                    }
+                    Err(e) => log(&format!("drop {}: {:?}", token, e)),
+                }
+            }
             _ => {}
         }
-        let _ = cx;
     }
 
     fn tick(&mut self, cx: &mut Cx, _now: u64) {

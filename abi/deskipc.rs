@@ -23,8 +23,9 @@ pub const MAGIC: u32 = 0x4B53_4544; // "DESK"
 /// 2: `Render` reports the damaged rectangles. 3: program windows (`SurfaceNew`, `SurfaceCommit`,
 /// `SurfaceGone`; the outcome's `surface_addr` and `surface_events`). 4: the outcome's `wake` (when the desktop
 /// next needs a `Tick`) and the `Visual` shell effect. 5: `SurfaceResize` (the outcome's `surface_addr` is the
-/// new buffer).
-pub const VERSION: u32 = 6;
+/// new buffer). 6: application services (`SurfaceNotify`, `ClipSet`, `ClipGet`, `Appearance`, `OpenFile`). 7:
+/// `AppCrashed`, `DropTake`, and the provider's `health` call.
+pub const VERSION: u32 = 7;
 /// Messages from the kernel (the first byte; sender pid 0).
 pub const MSG_HELLO: u8 = 1;
 pub const MSG_WAKE: u8 = 2;

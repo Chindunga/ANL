@@ -457,13 +457,13 @@ System-level priorities are:
 
 ## 11.3 Desktop fundamentals
 ### Work items
-- [ ] Add a policy-controlled clipboard service.
-- [ ] Define drag-and-drop transfer semantics.
-- [ ] Complete notification centre behaviour.
-- [ ] Improve window switching and previews.
-- [ ] Add crash notifications and recovery actions.
-- [ ] Integrate network, storage, update, and backup status into Settings.
-- [ ] Improve multi-user session resource management.
+- [x] Add a policy-controlled clipboard service.
+- [x] Define drag-and-drop transfer semantics.
+- [x] Complete notification centre behaviour.
+- [x] Improve window switching and previews.
+- [x] Add crash notifications and recovery actions.
+- [x] Integrate network, storage, update, and backup status into Settings.
+- [x] Improve multi-user session resource management.
 ### Acceptance criteria
 - Common desktop workflows work consistently across built-in and SDK applications.
 - Clipboard and transfer operations respect application permissions.

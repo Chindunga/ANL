@@ -46,6 +46,11 @@ pub enum Cmd {
     Appearance(u32),
     /// Opens a file the kernel checked the caller may read (in the Player for sound and video).
     OpenFile { id: u32, path: String },
+    /// The program of surface `id` (`prog`, its program name) stopped: `why` (a fault, out of memory, a panic).
+    /// Comes before its `SurfaceGone`; the desktop offers to reopen it.
+    AppCrashed { id: u32, prog: String, why: String },
+    /// ABI 1.23: the program of surface `id` takes the file dropped with `token`; the answer is `ok <path>`.
+    DropTake { id: u32, token: u32 },
 }
 
 /// What one command changed, for the kernel's event loop.
@@ -171,6 +176,8 @@ impl Wire for Cmd {
             Cmd::ClipGet(id) => { w.u8(22); id.put(w); }
             Cmd::Appearance(id) => { w.u8(23); id.put(w); }
             Cmd::OpenFile { id, path } => { w.u8(24); id.put(w); path.put(w); }
+            Cmd::AppCrashed { id, prog, why } => { w.u8(25); id.put(w); prog.put(w); why.put(w); }
+            Cmd::DropTake { id, token } => { w.u8(26); id.put(w); token.put(w); }
         }
     }
     fn get(r: &mut R) -> Option<Self> {
@@ -189,6 +196,8 @@ impl Wire for Cmd {
             21 => Cmd::ClipSet { id: r.get()?, text: r.get()? },
             22 => Cmd::ClipGet(r.get()?), 23 => Cmd::Appearance(r.get()?),
             24 => Cmd::OpenFile { id: r.get()?, path: r.get()? },
+            25 => Cmd::AppCrashed { id: r.get()?, prog: r.get()?, why: r.get()? },
+            26 => Cmd::DropTake { id: r.get()?, token: r.get()? },
             _ => return None,
         })
     }
@@ -242,6 +251,8 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
         Cmd::ClipGet(id) => { o.answer = d.clip_get(id); Redraw::None }
         Cmd::Appearance(id) => { o.answer = d.appearance(id); Redraw::None }
         Cmd::OpenFile { id, path } => { let (a, r) = d.surface_open(id, &path, p); o.answer = a; r }
+        Cmd::AppCrashed { id, prog, why } => { d.app_crashed(id, &prog, &why); Redraw::Full }
+        Cmd::DropTake { id, token } => { o.answer = d.surface_drop(id, token); Redraw::None }
         Cmd::Media { frame, pos_ms, playing, ended, presented, dropped, levels, error, audio_failed } => {
             let px = frame.and_then(|(w, h)| { let n = w as usize * h as usize; (n <= pic.len()).then(|| (&pic[..n], w as usize, h as usize)) });
             let t = MediaTick { frame: px, pos_ms, playing, ended, presented, dropped, levels: levels.as_deref(), error: error.as_deref(), audio_failed };
@@ -290,6 +301,7 @@ mod tests {
             Cmd::SurfaceNew { id: 3, w: 320, h: 200, title: "demo".into() }, Cmd::SurfaceCommit(3), Cmd::SurfaceResize { id: 3, w: 64, h: 48 }, Cmd::SurfaceGone(3), Cmd::Close(App::Client(2)),
             Cmd::SurfaceNotify { id: 3, text: "Saved\nnotes.txt".into() }, Cmd::ClipSet { id: 3, text: "a\nb".into() }, Cmd::ClipGet(3),
             Cmd::Appearance(3), Cmd::OpenFile { id: 3, path: "/public/chime.wav".into() },
+            Cmd::AppCrashed { id: 3, prog: "demo".into(), why: "a page fault".into() }, Cmd::DropTake { id: 3, token: 2 },
         ];
         for c in cmds {
             let mut w = W::new(); c.put(&mut w);

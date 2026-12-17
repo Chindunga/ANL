@@ -175,6 +175,9 @@ struct Sched {
     next_wake: u64, child_wait: bool,
     /// Accounts with a CPU weight other than the default (`cpu_shares`): (uid, weight), uid `u32::MAX` unused.
     shares: [(u32, u32); 16],
+    /// Accounts whose session is parked in the background (fast user switching): their programs get
+    /// 1/`PARKED_SHARE_DIV` of their CPU weight. `u32::MAX`: unused.
+    parked: [u32; 4],
     /// Children that ended and were cleared away before their parent collected them: (parent, pid, code). A
     /// `wait` still finds them, as long as the parent lives.
     exits: Vec<(u32, u32, i64)>,
@@ -185,6 +188,7 @@ static SCHED: crate::klock::Mutex<Sched> = crate::klock::Mutex::new(Sched {
     rt_credit: [100; MAXCPU], vclock: [0; MAXCPU], aged: [u64::MAX; MAXCPU],
     next_wake: 0, child_wait: false,
     shares: [(u32::MAX, 0); 16],
+    parked: [u32::MAX; 4],
     exits: Vec::new(),
 });
 /// Exit records kept per parent at most; a parent that never collects loses the oldest first.
@@ -243,6 +247,29 @@ pub fn panic_context(cpu: usize) -> Option<(u32, [u8; 16])> {
     let t = s.tasks.get(*s.cur.get(cpu)?)?.as_ref()?;
     (!t.idle).then_some((t.pid, t.name))
 }
+/// Why a process stopped, when it did not end on its own: a fault, out of memory, or a panic (exit code 101,
+/// what `aurora_userland`'s panic handler exits with). None for an ordinary exit, an ended-by-request one, or
+/// a process still running. Asked while the process is dead but not yet collected, and for a while after
+/// (`RECENT_CRASHES`).
+pub fn crash_reason(pid: u32) -> Option<String> {
+    let live = without_interrupts(|| {
+        let mut s = SCHED.lock();
+        find(&mut s, pid).map(|t| if t.state == State::Dead { why_stopped(t.code, t.fault.0) } else { None })
+    });
+    match live {
+        Some(r) => r,
+        None => without_interrupts(|| RECENT_CRASHES.lock().iter().find(|c| c.0 == pid).map(|c| c.1.clone())),
+    }
+}
+fn why_stopped(code: i64, fault: u64) -> Option<String> {
+    if fault != 0 {
+        let what = match fault { 14 => "a page fault", 13 => "a general protection fault", 6 => "an invalid instruction", FAULT_DIVIDE => "a divide error", FAULT_CFI => "a control-flow integrity violation", _ => "a fault" };
+        return Some(String::from(what));
+    }
+    match code { c if c == sysabi::EXIT_OOM => Some(String::from("the system ran out of memory")), 101 => Some(String::from("the program panicked")), _ => None }
+}
+/// Crashed processes already collected: (pid, why), the newest last.
+static RECENT_CRASHES: crate::klock::Mutex<Vec<(u32, String)>> = crate::klock::Mutex::new(Vec::new());
 /// The name of task `pid`, if it is alive.
 pub fn name_of(pid: u32) -> Option<String> {
     without_interrupts(|| { let mut s = SCHED.lock(); find(&mut s, pid).map(|t| text(&t.name)) })
@@ -515,6 +542,8 @@ fn tick(cpu: usize, rsp: u64) -> u64 {
     let share = s.tasks[c].as_ref().filter(|t| !t.service && !t.idle && t.pid != 0).map(|t| {
         let busy = s.tasks.iter().flatten().filter(|o| o.uid == t.uid && o.state == State::Ready && !o.service && !o.idle && o.pid != 0).count().max(1) as u64;
         let w = s.shares.iter().find(|e| e.0 == t.uid).map_or(sysabi::SHARES_DEFAULT, |e| e.1 as u64);
+        // A parked session keeps running, at a fraction of its share: the person at the screen comes first.
+        let w = if s.parked.contains(&t.uid) { (w / PARKED_SHARE_DIV).max(1) } else { w };
         (busy, w)
     });
     let (idle, rt) = match s.tasks[c].as_mut() {
@@ -3646,6 +3675,9 @@ pub fn collect() -> Vec<(u32, u32, String)> {
         }
         let ms = (now - t.started) * 10;
         let name = text(&t.name);
+        if let Some(why) = why_stopped(t.code, t.fault.0) {
+            without_interrupts(|| { let mut r = RECENT_CRASHES.lock(); if r.len() >= 16 { r.remove(0); } r.push((t.pid, why)); });
+        }
         let l = if t.code == sysabi::EXIT_OOM {
             let pages = t.space.as_ref().map_or(0, |sp| sp.pages());
             format!("\u{3}{} (pid {}) was ended: the system ran out of memory and this process held the most ({} pages); nothing else was affected", name, t.pid, pages)
@@ -3842,6 +3874,29 @@ pub fn end_uid(uid: u32) -> usize {
 }
 
 /// Live processes of `uid` as (pid, name), lowest pid first.
+/// A parked session's programs run at this fraction of their account's CPU weight.
+pub const PARKED_SHARE_DIV: u64 = 4;
+
+/// The accounts whose sessions are parked in the background (at most 4 are kept).
+pub fn set_parked(uids: &[u32]) {
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        s.parked = [u32::MAX; 4];
+        for (i, u) in uids.iter().take(4).enumerate() { s.parked[i] = *u; }
+    })
+}
+
+/// What an account's programs use now: (processes, pages mapped, CPU ms since each started).
+pub fn uid_usage(uid: u32) -> (usize, usize, u64) {
+    without_interrupts(|| {
+        let s = SCHED.lock();
+        s.tasks.iter().flatten().filter(|t| t.uid == uid && t.pid != 0 && !t.idle && t.state != State::Dead).fold((0, 0, 0), |(n, pg, ms), t| {
+            let own = t.share == 0;
+            (n + own as usize, pg + if own { t.space.as_ref().map_or(0, |sp| sp.pages()) } else { 0 }, ms + t.ticks * 10)
+        })
+    })
+}
+
 pub fn of_uid(uid: u32) -> Vec<(u32, String)> {
     without_interrupts(|| {
         let s = SCHED.lock();

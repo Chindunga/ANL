@@ -99,6 +99,12 @@ impl Cx<'_> {
         if !self.features.services { return Err(Errno::NoSys); }
         service(sysabi::SURF_PLAY, self.surface, path.as_bytes()).map(|_| ())
     }
+    /// The path of a file dropped on the window (`Event::Drop`), once per token. The app may then read that
+    /// file once (`fs::read`), within a minute, even outside what its permissions reach (ABI 1.23).
+    pub fn take_drop(&mut self, token: u32) -> Result<String, Errno> {
+        if !self.features.drop { return Err(Errno::NoSys); }
+        service(sysabi::SURF_DROP, self.surface, alloc::format!("{}", token).as_bytes())
+    }
     /// Asks the system for the current appearance and applies it to the controls.
     pub fn refresh_theme(&mut self) -> Theme {
         if let Some(t) = appearance(self.surface, self.features) { self.theme = t; self.ui.set_theme(t); }

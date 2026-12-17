@@ -50,6 +50,11 @@ pub enum Effect {
 pub struct Run { pub lines: Vec<String>, pub effects: Vec<Effect> }
 
 /// A disk shown in the Files sidebar.
+/// One line of Settings > Status: an area ("Network"), how it is (`level` 0 fine, 1 needs a look, 2 a
+/// problem), what it is doing, and what the person can do about it (empty when nothing is needed).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Health { pub area: String, pub level: u8, pub state: String, pub fix: String }
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Vol { pub name: String, pub path: String, pub fs: String, pub read_only: bool, pub shared: bool }
 
@@ -177,6 +182,9 @@ pub trait Provider {
     /// Job control in the Terminal: Ctrl+Z stops the programs started from it (`stop`), `fg` and `bg` continue
     /// them; returns how many.
     fn job_control(&mut self, _stop: bool) -> usize { 0 }
+    /// Settings > Status: how the network, storage, updates and backups are doing, each with what to do about a
+    /// problem (empty when the host has nothing to say).
+    fn health(&mut self) -> Vec<Health> { Vec::new() }
     /// e.g. "27.4 MiB free on Aurora Disk"
     fn free_text(&mut self) -> String;
     /// Free space on the disk holding `path` (defaults to the root disk).

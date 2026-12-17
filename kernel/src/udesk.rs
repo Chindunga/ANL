@@ -481,6 +481,11 @@ impl Screen {
         if matches!(self, Screen::Local(_)) { return None; }
         self.go(cmd, p).map(|o| o.answer)
     }
+    /// The program of surface `id` stopped (`why`); its notice comes before the window goes.
+    pub fn app_crashed(&mut self, id: u32, prog: &str, why: &str, p: &mut dyn Provider) {
+        if matches!(self, Screen::Local(_)) { return; }
+        self.go(Cmd::AppCrashed { id, prog: String::from(prog), why: String::from(why) }, p);
+    }
     pub fn surface_gone(&mut self, id: u32, p: &mut dyn Provider) {
         if matches!(self, Screen::Local(_)) { return; }
         self.go(Cmd::SurfaceGone(id), p);

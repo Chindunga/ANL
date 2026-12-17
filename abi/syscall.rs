@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 22;
+pub const ABI_MINOR: u32 = 23;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -373,6 +373,12 @@ pub const CALL_STAT: u8 = 0xF9;
 /// buttons held << 8; a press in the content also sends `SURF_EV_CLICK` as before; moves are sent only while
 /// a button pressed in the content is held), `SURF_EV_FOCUS` (a = 1 when the window takes the keyboard
 /// focus, 0 when it loses it).
+///
+/// Drag and drop (ABI 1.23): a file dragged from Files and let go over a program window sends
+/// `SURF_EV_DROP` (a = a token, b = x | y << 16 in the content). `SURF_DROP` id u32, token (decimal text)
+/// answers `ok <path>` once per token, and grants the caller one read of that file: one `CALL_OPEN` for
+/// reading (or `CALL_STAT`), within `SURF_DROP_GRANT_MS`, even where its permissions would not reach. Path
+/// limits still apply. Tokens nobody takes are forgotten (at most `SURF_DROPS_MAX` wait per desktop).
 pub const CALL_SURFACE: u8 = 0xFA;
 pub const SURF_CREATE: u8 = 1;
 pub const SURF_COMMIT: u8 = 2;
@@ -397,6 +403,7 @@ pub const SURF_EV_CLOSED: u8 = 4;
 pub const SURF_EV_PRESENTED: u8 = 5;
 pub const SURF_EV_POINTER: u8 = 6;
 pub const SURF_EV_FOCUS: u8 = 7;
+pub const SURF_EV_DROP: u8 = 8;
 pub const SURF_PTR_DOWN: i32 = 1;
 pub const SURF_PTR_UP: i32 = 2;
 pub const SURF_PTR_MOVE: i32 = 3;
@@ -405,6 +412,9 @@ pub const SURF_CLIP_SET: u8 = 8;
 pub const SURF_CLIP_GET: u8 = 9;
 pub const SURF_APPEARANCE: u8 = 10;
 pub const SURF_PLAY: u8 = 11;
+pub const SURF_DROP: u8 = 12;
+pub const SURF_DROP_GRANT_MS: u64 = 60_000;
+pub const SURF_DROPS_MAX: usize = 8;
 pub const SURF_NOTE_MAX: usize = 160;
 pub const SURF_NOTE_GAP_MS: u64 = 1000;
 pub const SURF_CLIP_MAX: usize = 2048;

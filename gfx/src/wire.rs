@@ -118,6 +118,7 @@ macro_rules! choice {
 record!(Item { name, folder, public, size, encrypted, system });
 record!(Person { name, admin });
 record!(Vol { name, path, fs, read_only, shared });
+record!(Health { area, level, state, fix });
 record!(MediaInfo { title, video, audio, output, dur_ms });
 record!(HardwareSnapshot { cpu_model, pci_functions, usb_devices, audio_ready, ethernet });
 record!(TaskSnapshot { system_cpu, ram_used, ram_total, disk_busy, disk_rates, gpu_busy, hardware, worker_cpu, workers, heap_used, heap_total, processes });
@@ -309,6 +310,7 @@ calls! {
     39 mut task_end(pid: u32 => u32) -> Result<(), String>;
     40 ref private_command_name(line: &str => String) -> Option<String>;
     41 mut job_control(stop: bool => bool) -> usize;
+    42 mut health() -> Vec<Health>;
 }
 
 /// The command words whose arguments the Terminal never echoes or keeps (PINs, passphrases). A private

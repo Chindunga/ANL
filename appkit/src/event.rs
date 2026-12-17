@@ -36,6 +36,9 @@ pub enum Event {
     Presented { seq: u32, at_ms: u32 },
     /// The person closed the window; it is gone.
     Closed,
+    /// A file was dropped on the window at (x, y) (ABI 1.23): take its path, and one read of it, with the
+    /// token (`aurora_sdk::Cx::take_drop`).
+    Drop { token: u32, x: i32, y: i32 },
 }
 
 /// Decodes surface messages. Keep one per window.
@@ -71,6 +74,7 @@ impl Decoder {
             abi::SURF_EV_CLOSED => out.push(Event::Closed),
             abi::SURF_EV_PRESENTED => out.push(Event::Presented { seq: a as u32, at_ms: b as u32 }),
             abi::SURF_EV_FOCUS => out.push(Event::Focus(a != 0)),
+            abi::SURF_EV_DROP => out.push(Event::Drop { token: a as u32, x: (b & 0xFFFF) as i32, y: ((b >> 16) & 0xFFFF) as i32 }),
             _ => {}
         }
         out
@@ -130,6 +134,7 @@ mod tests {
         assert_eq!(ev[1], Event::Touch(Touch { id: 0, x: 7, y: 8, phase: Phase::Move }));
         assert_eq!(d.decode(abi::SURF_EV_POINTER, 7 | (8 << 16), abi::SURF_PTR_MOVE).len(), 1, "a hover is no touch");
         assert_eq!(d.decode(abi::SURF_EV_FOCUS, 1, 0), vec![Event::Focus(true)]);
+        assert_eq!(d.decode(abi::SURF_EV_DROP, 4, 30 | (40 << 16)), vec![Event::Drop { token: 4, x: 30, y: 40 }]);
         assert_eq!(d.decode(abi::SURF_EV_PRESENTED, 3, 900), vec![Event::Presented { seq: 3, at_ms: 900 }]);
     }
 }

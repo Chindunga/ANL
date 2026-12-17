@@ -3413,7 +3413,7 @@ def display_smoke():
                 q.run("display", rf"out: [^\n]*set on the boot volume: {w}x{h} \(applied\)")
                 q.run("display", r"out: [^\n]*modes offered: [^\n]*1024x768")
                 q.shot(f"display-{w}x{h}")
-                if not nxt: app_surfaces(q, require); sdk_app(q, require); advanced_output(q, require)
+                if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); advanced_output(q, require)
                 if nxt:
                     q.run("display mode " + nxt, r"out: [^\n]*only the admin")
                     q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
@@ -3498,7 +3498,7 @@ def sdk_app(q, require):
     require(r"proc: sdkdemo: focus true", n, 30)
     m = require(r"proc: sdkdemo: checks (\d+) passed, (\d+) failed", n, 60)
     if m.group(2) != "0" or int(m.group(1)) < 13: failures.append(f"sdk: the app's own checks: {m.group(1)} passed, {m.group(2)} failed")
-    require(r"proc: sdkdemo: every SDK 1.0 service \(22\)", n, 30)
+    require(r"proc: sdkdemo: every SDK 1.0 service \(2[2-9]\)", n, 30)
     require(r"clipboard: \d+ character\(s\) from surface \d+", n, 30)
     require(r"toast: SDK demo .{1,3} SDK demo: checks running", n, 30)
     time.sleep(1.2)
@@ -3551,6 +3551,86 @@ def sdk_app(q, require):
     require(r'wm: app window "SDK demo" gone|wm: closed app window "SDK demo"', k, 15)
     q.click(100, 300)
     q.run("display", r"out: [^\n]*app services: [1-9]\d* notification\(s\), [1-9]\d* clipboard use\(s\), [1-9]\d* appearance ask\(s\), 0 play\(s\)")
+
+
+def desktop_fundamentals(q, require):
+    """Roadmap 11.3: the clipboard policy and the Terminal's paste, the notification centre (history, Do Not
+    Disturb, a crash notice with a working Reopen), a file dragged from Files onto an SDK app (one read,
+    one token), Settings > Status, the switcher, and background-session limits in the display line."""
+    W = 1024
+    n = q.mark(); q.click(100, 300)
+    q.run("clipboard", r'desk: clipboard: 4 character\(s\) from "SDK demo"')
+    k = q.mark(); q.mon("sendkey ctrl-v", 0.3)
+    require(r"clipboard: pasted into Terminal \(4 character\(s\)\)", k, 10)
+    q.mon("sendkey ctrl-c", 0.3)
+    q.run("notifications", r"desk: notifications: [1-9]\d* kept, do not disturb off")
+    if not re.search(r"desk:\s+\d+\. \S+\s+SDK demo", log()[n:]): failures.append("centre: the SDK demo's notifications are not in the history")
+    # The panel opens from the clock; Do Not Disturb from its header.
+    k = q.mark(); q.click(W // 2, 16)
+    require(r"centre: open \(\d+ notification\(s\), do not disturb off\)", k, 10)
+    q.click(W - 380 - 12 + 380 - 72 - 142 + 67, 40 + 16 + 13)
+    require(r"centre: do not disturb on", k, 10)
+    time.sleep(0.6); q.shot("centre-open")
+    q.click(100, 300)
+    require(r"centre: closed", k, 10)
+    # With Do Not Disturb on, the app's greeting is kept, not shown.
+    k = q.mark(); q.run("run sdkdemo", r"started sdkdemo as pid")
+    m = require(r'wm: open app window "SDK demo" 360x300 at (\d+),(\d+)', k, 30)
+    x0, y0 = map(int, m.groups())
+    require(r"proc: sdkdemo: focus true", k, 30)
+    require(r"toast: kept quiet \(do not disturb\): SDK demo", k, 30)
+    # Drag and drop: a file from Files onto the app, which may then read it once.
+    q.click(100, 300)
+    q.run("nest ~/DropTest"); q.run("put ~/DropTest/drop.txt hello-drop")
+    q.run("shut files"); q.run("open ~/DropTest")
+    time.sleep(1.0)
+    tx, ty = x0 + 40, y0 + 46 + 150
+    if tx >= 470: failures.append(f"dnd: the app window at {x0},{y0} is under Files; no place to drop")
+    # The app's window above the Terminal (Alt+Tab until it is in front), so the drop point shows the app.
+    k = q.mark()
+    for _ in range(8):
+        q.mon("sendkey alt-tab", 0.5); time.sleep(0.5)
+        if re.search(r"switcher: \d+ window\(s\), App in front", log()[k:]): break
+    time.sleep(1.5)
+    k = q.mark(); q.drag(470 + 300, 150 + 130, tx, ty, steps=10)
+    require(r"drag: drop\.txt from Files", k, 10)
+    require(r'drop: drop\.txt on app window "SDK demo" \(token \d+\)', k, 10)
+    require(r"surface: pid \d+ may read /home/\w+/DropTest/drop\.txt once", k, 15)
+    require(r"proc: sdkdemo: dropped at \d+,\d+: /home/\w+/DropTest/drop\.txt \(read Ok\(1[01]\), read again Err\(\w+\), token again Err\(NoEnt\)\)", k, 15)
+    time.sleep(0.5); q.shot("dnd-dropped")
+    # A crash: the app stops itself (Ctrl+K); a warning shows even with Do Not Disturb on, and Reopen works.
+    k = q.mark(); q.mon("sendkey ctrl-k", 0.3)
+    require(r"crash: sdkdemo \(the program panicked\); reopen offered", k, 20)
+    require(r"toast: SDK demo quit unexpectedly", k, 10)
+    require(r'wm: app window "SDK demo" gone', k, 10)
+    time.sleep(1.0)
+    k = q.mark(); q.click(W // 2, 16)
+    require(r"centre: open", k, 10)
+    time.sleep(0.6); q.shot("centre-crash")
+    q.click(W - 380 - 12 + 12 + 356 - 84 + 37, 40 + 58 + 60 - 30 + 12)
+    require(r"centre: reopen sdkdemo", k, 10)
+    m = require(r'surface: (\d+) for pid (\d+) \(360x300 "SDK demo"\)', k, 30)
+    pid = m.group(2)
+    require(r"proc: sdkdemo: lifecycle Running", k, 30)
+    # Settings > Status: network, storage, updates and backups, each with what to do.
+    q.click(100, 300)
+    q.run("shut settings"); q.run("open settings")
+    time.sleep(1.0)
+    k = q.mark(); q.click(380 + 370 + 55, 84 + 50 + 14)
+    require(r"settings: page Status", k, 10)
+    for area in ["Network", "Storage", "Updates", "Backup"]:
+        require(r"status: " + area + r" (ok|look|problem): ", k, 10)
+    time.sleep(0.6); q.shot("settings-status")
+    # The switcher: Alt+Tab shows every window with the one coming forward.
+    k = q.mark(); q.mon("sendkey alt-tab", 0.3)
+    require(r"switcher: \d+ window\(s\), \S[^\n]* in front", k, 10)
+    time.sleep(0.3); q.shot("switcher")
+    time.sleep(1.5)
+    q.click(100, 300)
+    q.run("notifications dnd off", r"desk: do not disturb off")
+    q.run(f"end {pid}")
+    time.sleep(1.0)
+    q.run("display", r"out: [^\n]*app services: [^\n]*[1-9]\d* drop\(s\) taken, [1-9]\d* drop read\(s\), [1-9]\d* crash notice\(s\)")
 
 
 def advanced_output(q, require):
@@ -3955,10 +4035,11 @@ def sessions_smoke():
         n = switch(["right"], "2222", "bob")
         require(r"lock: switching to bob", n)
         require(r"session: started bob", n)
+        require(r"session: 1 session\(s\) in the background run at 1/4 of their CPU share", n)
         require(r"session: bob at the screen, 1 session\(s\) in the background", n)
         q.click(300, 300); time.sleep(0.6)
         q.run("whoami", r"out: [^\n]*bob")
-        q.run("sessions", r"out: [^\n]*alice\s+in the background, 2 process\(es\), files unlocked")
+        q.run("sessions", r"out: [^\n]*alice\s+in the background, 3 process\(es\), [^,]+ mapped, \d+ s of CPU, 1/4 CPU share, files unlocked")
         q.run("read /home/alice/switch.txt", r"out: [^\n]*(denied|locked|no such)")
         q.run("sessions end alice", r"out: [^\n]*only the admin")
         q.shot("sessions-bob")
@@ -3970,13 +4051,13 @@ def sessions_smoke():
         q.run("whoami", r"out: [^\n]*alice")
         q.run("read /home/alice/switch.txt", r"out: written before the switch")
         q.run("tasks", r"out: [^\n]*\b" + spin + r"\b[^\n]*spin")
-        q.run("sessions", r"out: [^\n]*bob\s+in the background, 1 process\(es\)")
+        q.run("sessions", r"out: [^\n]*bob\s+in the background, 2 process\(es\), [^,]+ mapped, \d+ s of CPU, 1/4 CPU share")
         q.shot("sessions-alice-back")
         # alice -> admin: a third session; the admin ends bob's.
         n = switch(["left"], "0000", "admin")
         require(r"session: admin at the screen, 2 session\(s\) in the background", n)
         q.click(300, 300); time.sleep(0.6)
-        q.run("sessions end bob", r"out: [^\n]*ended bob's session: 1 process\(es\) stopped, file key erased")
+        q.run("sessions end bob", r"out: [^\n]*ended bob's session: 2 process\(es\) stopped, file key erased")
         q.run("sessions", r"out: [^\n]*2 session\(s\) signed in")
         q.run("sessions", r"out: [^\n]*alice\s+in the background")
         q.run("audit 5", r"out: [^\n]*ended bob's session")

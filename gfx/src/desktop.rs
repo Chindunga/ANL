@@ -17,9 +17,10 @@ use crate::provider::{PermGroup, PromptReq, Answer, Effect, Found, MediaCtl, Pro
 use crate::task_manager::{self, Layout as TaskLayout, View as TaskView};
 use crate::text::Fonts;
 use crate::icons;
+use crate::centre::{self, Centre, Note};
 use crate::theme::*;
 use crate::sysabi::{Errno, SURF_CLIP_MAX, SURF_EV_CLICK, SURF_EV_CLOSED, SURF_EV_FOCUS, SURF_EV_KEY, SURF_EV_POINTER, SURF_EV_SPECIAL, SURF_PTR_DOWN, SURF_PTR_MOVE, SURF_PTR_UP, SURF_KEY_BACKSPACE, SURF_KEY_DOWN, SURF_KEY_ENTER,
-    SURF_KEY_ESCAPE, SURF_KEY_LEFT, SURF_KEY_RIGHT, SURF_KEY_TAB, SURF_KEY_UP, SURF_KEY_BACKTAB, SURF_KEY_HOME, SURF_KEY_END, SURF_KEY_DELETE, SURF_KEY_CTRL, SURF_MAX, SURF_MAX_SIDE, SURF_TITLE_MAX};
+    SURF_KEY_ESCAPE, SURF_KEY_LEFT, SURF_KEY_RIGHT, SURF_KEY_TAB, SURF_KEY_UP, SURF_KEY_BACKTAB, SURF_KEY_HOME, SURF_KEY_END, SURF_KEY_DELETE, SURF_KEY_CTRL, SURF_EV_DROP, SURF_DROPS_MAX, SURF_MAX, SURF_MAX_SIDE, SURF_TITLE_MAX};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -198,8 +199,20 @@ pub struct Desktop {
     /// press began in (it gets the moves and the release).
     focus_client: Option<u32>,
     press_client: Option<(u32, u8)>,
-    /// The clipboard (ABI 1.22): text put by the focused program window.
+    /// The clipboard (ABI 1.22): text put by the focused program window, which window put it and when. It is
+    /// emptied when the screen locks and after `CLIP_TTL_MS`.
     clipboard: String,
+    clip_from: String,
+    clip_at: u64,
+    /// Notification history, Do Not Disturb and the panel (roadmap 11.3).
+    pub centre: Centre,
+    /// The Alt+Tab overlay: windows in order, the one coming forward, and when it goes.
+    switcher: Option<(Vec<App>, usize, u64)>,
+    /// A file being dragged out of Files: (path, where the press was, whether it moved far enough to be a drag).
+    file_drag: Option<(String, i32, i32, bool)>,
+    /// Files dropped on program windows and not yet taken (ABI 1.23): (surface id, token, path).
+    drops: Vec<(u32, u32, String)>,
+    next_drop: u32,
     pub wins: Vec<Win>,
     pub accent: Color,
     pub clock: String,
@@ -271,6 +284,10 @@ pub const FRAME_MS: u64 = 16;
 pub const NEVER: u64 = u64::MAX;
 
 pub const IDLE_LOCK_MS: u64 = 5 * 60 * 1000;
+/// The clipboard is emptied this long after it was last set.
+pub const CLIP_TTL_MS: u64 = 10 * 60 * 1000;
+/// A press that moves this far (pixels) out of Files becomes a drag.
+const DRAG_START: i32 = 8;
 
 impl Desktop {
     pub fn new(w: usize, h: usize, fonts: Fonts, p: &mut dyn Provider, boot_log: Vec<String>, clock: String) -> Self {
@@ -280,7 +297,7 @@ impl Desktop {
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), focus_client: None, press_client: None, clipboard: String::new(), wall, wins: Vec::new(), wall_kind: 0, accent, clock,
+            w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), switcher: None, file_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
             files: FilesState { path: home.clone(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new() },
             notes: NotesState { path: String::new(), text: String::new(), note: String::new(), scroll: 0 },
@@ -421,6 +438,91 @@ impl Desktop {
 
     /// A change confined to `r`: recompose, and present only `r`.
     fn dirty_region(&mut self, r: Region) { self.comp.recompose(r); }
+    /// Presents a rectangle of the screen again (an overlay drawn over the composed picture changed there).
+    fn present_rect(&mut self, r: Rect) {
+        self.comp.present(Region::from_i32(r.x.max(0.0) as i32, r.y.max(0.0) as i32, (r.x + r.w) as i32, (r.y + r.h) as i32));
+    }
+
+    /// Opens or closes the notification centre.
+    fn set_centre(&mut self, open: bool) {
+        if open == self.centre.open { return; }
+        self.centre.open = open;
+        // The panel shows every notification: a toast over it would hide its header.
+        if open { self.centre.unread = 0; if self.toast.take().is_some() { self.toast_damage(); } }
+        self.present_rect(centre::panel_extent(self.w as f32));
+        self.dirty_region(Region::new(0, 0, self.w as u32, BAR_H as u32));
+        self.trace.push(format!("centre: {} ({} notification(s), do not disturb {})", if open { "open" } else { "closed" }, self.centre.notes.len(), if self.centre.dnd { "on" } else { "off" }));
+    }
+
+    fn set_dnd(&mut self, on: bool) {
+        self.centre.dnd = on;
+        if self.centre.open { self.present_rect(centre::panel_extent(self.w as f32)); }
+        self.trace.push(format!("centre: do not disturb {}", if on { "on" } else { "off" }));
+    }
+
+    /// Starts a program again from its notification (it stopped): as `run` would from the Terminal.
+    fn reopen(&mut self, prog: &str, p: &mut dyn Provider) {
+        self.trace.push(format!("centre: reopen {}", prog));
+        let r = p.run(&format!("run {}", prog));
+        for l in r.lines { self.term.push(l); }
+        for e in r.effects { self.apply(e, p); }
+        self.mark(App::Terminal);
+    }
+
+    /// A press inside the open notification centre.
+    fn centre_click(&mut self, x: f32, y: f32, p: &mut dyn Provider) {
+        let w = self.w as f32;
+        if centre::dnd_rect(w).contains(x, y) { let on = !self.centre.dnd; self.set_dnd(on); return; }
+        if centre::clear_rect(w).contains(x, y) {
+            self.centre.clear();
+            self.present_rect(centre::panel_extent(w));
+            self.trace.push(String::from("centre: cleared"));
+            return;
+        }
+        for i in 0..self.centre.notes.len().min(centre::PANEL_ROWS) {
+            if self.centre.notes[i].reopen.is_some() && centre::reopen_rect(w, i).contains(x, y) {
+                if let Some(prog) = self.centre.take_reopen(i) {
+                    self.set_centre(false);
+                    self.reopen(&prog, p);
+                }
+                return;
+            }
+        }
+    }
+
+    /// The switcher's area for its current windows (nothing when it is hidden).
+    fn switcher_extent(&self) -> Option<Rect> {
+        self.switcher.as_ref().map(|(o, _, _)| centre::switcher_extent(self.w as f32, self.h as f32, o.len()))
+    }
+    fn hide_switcher(&mut self) {
+        if let Some(r) = self.switcher_extent() { self.present_rect(r); }
+        self.switcher = None;
+    }
+
+    /// Desktop commands typed in the Terminal: the notification centre and the clipboard. None: not one of them.
+    fn desktop_command(&mut self, line: &str, p: &mut dyn Provider) -> Option<Vec<String>> {
+        let w: Vec<&str> = line.split_whitespace().collect();
+        let dim = crate::provider::style::DIM;
+        match w.as_slice() {
+            ["notifications"] => Some(self.centre.lines()),
+            ["notifications", "clear"] => { self.centre.clear(); if self.centre.open { self.present_rect(centre::panel_extent(self.w as f32)); } Some(vec![String::from("notifications cleared")]) }
+            ["notifications", "dnd", v @ ("on" | "off")] => { self.set_dnd(*v == "on"); Some(vec![format!("do not disturb {} (warnings still show)", v)]) }
+            ["notifications", "open"] => { self.set_centre(true); Some(Vec::new()) }
+            ["notifications", "reopen"] => match self.centre.latest_reopen().and_then(|i| self.centre.take_reopen(i)) {
+                Some(prog) => { self.reopen(&prog, p); Some(Vec::new()) }
+                None => Some(vec![format!("{}nothing to reopen", dim)]),
+            },
+            ["notifications", ..] => Some(vec![String::from("usage: notifications [clear | dnd on|off | open | reopen]")]),
+            ["clipboard"] => Some(vec![if self.clipboard.is_empty() { format!("clipboard: empty  {}(emptied on lock and after {} min)", dim, CLIP_TTL_MS / 60_000) } else {
+                // How much and from where, never what: it is the person's.
+                let age = self.now.saturating_sub(self.clip_at) / 1000;
+                format!("clipboard: {} character(s) from \"{}\", {} s ago  {}(emptied on lock and after {} min)", self.clipboard.chars().count(), self.clip_from, age, dim, CLIP_TTL_MS / 60_000)
+            }]),
+            ["clipboard", "clear"] => { self.clipboard.clear(); self.trace.push(String::from("clipboard: emptied (by request)")); Some(vec![String::from("clipboard emptied")]) }
+            ["clipboard", ..] => Some(vec![String::from("usage: clipboard [clear]")]),
+            _ => None,
+        }
+    }
 
     /// After an entry point: a full redraw that recorded no damage of its own changed something untracked
     /// (an overlay, the lock screen, the Find panel), so the whole screen is damaged.
@@ -547,6 +649,8 @@ impl Desktop {
         self.trace.push(format!("clipboard: {} character(s) from surface {}", text.chars().count(), id));
         let n = text.chars().count();
         self.clipboard = text;
+        self.clip_from = self.client_title(id).unwrap_or_default();
+        self.clip_at = self.now;
         format!("ok {}", n)
     }
 
@@ -579,6 +683,43 @@ impl Desktop {
         let c = self.clients.remove(k);
         self.trace.push(format!("wm: app window \"{}\" gone (surface {}, {} commits)", c.title, c.id, c.commits));
         if let Some(i) = self.idx(App::Client(c.slot)) { self.remove_window(i); }
+    }
+
+    /// The program of surface `id` stopped (its window closes with `surface_gone` next): a warning, kept in the
+    /// notification centre with a button that starts the program again.
+    pub fn app_crashed(&mut self, id: u32, prog: &str, why: &str) {
+        let title = self.client_title(id).unwrap_or_else(|| String::from(prog));
+        self.trace.push(format!("crash: {} ({}); reopen offered", prog, why));
+        self.notify_with(&format!("{} quit unexpectedly", title), &format!("{} \u{b7} Reopen it from the notifications (click the clock)", why), true, Some(String::from(prog)));
+    }
+
+    /// The program of surface `id` takes the file dropped on its window with `token` (ABI 1.23); once.
+    pub fn surface_drop(&mut self, id: u32, token: u32) -> String {
+        let Some(k) = self.drops.iter().position(|d| d.0 == id && d.1 == token) else { return err(Errno::NoEnt, "no such drop (each is taken once)") };
+        let (_, _, path) = self.drops.remove(k);
+        self.trace.push(format!("drop: surface {} took drop {}", id, token));
+        format!("ok {}", path)
+    }
+
+    /// A file dragged out of Files was let go: over a program window's content it is offered to that program.
+    fn drop_file(&mut self, path: String) {
+        let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
+        let name = path.rsplit('/').next().unwrap_or("").to_string();
+        let Some(i) = (0..self.wins.len()).rev().find(|&i| !self.wins[i].min && self.wins[i].r.contains(x, y)) else {
+            self.trace.push(format!("drop: {} on the desktop (nothing takes it)", name)); return
+        };
+        let App::Client(slot) = self.wins[i].app else { self.trace.push(format!("drop: {} on {} (it takes no drops)", name, self.wins[i].app.name())); return };
+        let Some(c) = self.clients.iter().find(|c| c.slot == slot) else { return };
+        let (id, title) = (c.id, c.title.clone());
+        let Some((cx, cy)) = self.client_point(slot).filter(|&(cx, cy)| cx >= 0 && cy >= 0) else { self.trace.push(format!("drop: {} on the title of \"{}\"", name, title)); return };
+        self.next_drop = self.next_drop.wrapping_add(1).max(1);
+        let token = self.next_drop;
+        if self.drops.len() >= SURF_DROPS_MAX { self.drops.remove(0); }
+        self.drops.push((id, token, path));
+        if i + 1 != self.wins.len() { self.raise(i); }
+        let at = (cx.clamp(0, u16::MAX as i32) as u32 | (cy.clamp(0, u16::MAX as i32) as u32) << 16) as i32;
+        self.surface_events.push((id, SURF_EV_DROP, token as i32, at));
+        self.trace.push(format!("drop: {} on app window \"{}\" (token {})", name, title, token));
     }
 
     /// Brings window `i` to the top. What changes: that window and its shadow (now the focused one), the
@@ -739,7 +880,7 @@ impl Desktop {
         if !(pic || ctl) { return MediaDraw::None; }
         if self.wins[i].min { self.wins[i].dirty = true; return MediaDraw::None; }
         let top = i + 1 == self.wins.len();
-        if !top || self.find_open || self.locked.is_some() || self.comp.needs_compose() || self.drag.is_some() || self.resize.is_some() {
+        if !top || self.find_open || self.centre.open || self.switcher.is_some() || self.locked.is_some() || self.comp.needs_compose() || self.drag.is_some() || self.resize.is_some() {
             self.mark(App::Player);
             return MediaDraw::Full;
         }
@@ -934,6 +1075,10 @@ impl Desktop {
             self.close(App::Software);
             self.prompt = None;
             self.player = PlayerState::default();
+            // Another person: what the last one copied and was told is theirs.
+            self.centre = Centre::default();
+            self.clipboard.clear();
+            self.drops.clear();
             self.term.lines.clear();
             self.term.set_input(String::new());
             self.term.history.clear();
@@ -971,8 +1116,21 @@ impl Desktop {
         self.comp.present(r);
     }
 
-    /// Shows a toast for a few seconds.
-    pub fn notify(&mut self, title: &str, body: &str, warn: bool) {
+    /// Shows a toast for a few seconds (and keeps it in the notification centre).
+    pub fn notify(&mut self, title: &str, body: &str, warn: bool) { self.notify_with(title, body, warn, None) }
+
+    /// `notify` with a recovery action: `reopen` names a program the notification centre can start again.
+    pub fn notify_with(&mut self, title: &str, body: &str, warn: bool, reopen: Option<String>) {
+        let at = self.clock.rsplit(' ').next().unwrap_or("").to_string();
+        let show = self.centre.push(Note { title: title.to_string(), body: body.to_string(), warn, at, reopen });
+        if self.centre.open { self.present_rect(centre::panel_extent(self.w as f32)); }
+        self.dirty_region(Region::new(0, 0, self.w as u32, BAR_H as u32));
+        // Behind the sign-in screen only warnings are shown (anything else would be read by whoever is at the
+        // screen); the rest waits in the notification centre.
+        if !show || (self.locked.is_some() && !warn) {
+            self.trace.push(format!("toast: kept quiet ({}): {}", if show { "screen locked" } else { "do not disturb" }, title));
+            return;
+        }
         self.toast_damage();
         // The clock starts at the next tick (`since` 0), which the desktop asks for at once (`next_wake`): the
         // desktop's own time is only as fresh as its last tick.
@@ -1040,6 +1198,8 @@ impl Desktop {
             else if self.fx.animations { soon(t.until.saturating_sub(ANIM_MS)); }
             else { soon(t.until); }
         }
+        if let Some(s) = &self.switcher { soon(s.2); }
+        if !self.clipboard.is_empty() { soon(self.clip_at.saturating_add(CLIP_TTL_MS)); }
         if let Some(l) = &self.locked {
             if l.pending && l.shown { soon(0); }
             if l.issued.is_some() { soon(l.issued_until); }
@@ -1071,6 +1231,13 @@ impl Desktop {
             people, sel, pin: lock::secret_field(), msg: String::new(), err: false, pending: false, shown: false });
         if self.lock_bg.is_none() { self.lock_bg = Some(lock::backdrop(&self.wall)); }
         self.trace.push(format!("lock: screen locked ({})", why));
+        if !self.clipboard.is_empty() {
+            self.clipboard.clear();
+            self.trace.push(String::from("clipboard: emptied (screen locked)"));
+        }
+        self.centre.open = false;
+        self.switcher = None;
+        self.file_drag = None;
     }
 
     /// Time passes: runs a pending sign-in, expires toasts, locks when idle.
@@ -1178,6 +1345,11 @@ impl Desktop {
             }
         }
         if self.toast.as_ref().map_or(false, |t| t.since != 0 && now_ms >= t.until) { self.toast = None; self.toast_damage(); r = Redraw::Full; }
+        if self.switcher.as_ref().is_some_and(|s| now_ms >= s.2) { self.hide_switcher(); r = Redraw::Full; }
+        if !self.clipboard.is_empty() && now_ms >= self.clip_at.saturating_add(CLIP_TTL_MS) {
+            self.clipboard.clear();
+            self.trace.push(format!("clipboard: emptied ({} min old)", CLIP_TTL_MS / 60_000));
+        }
         if self.toast_animating() { self.toast_damage(); r = Redraw::Full; }
         if self.locked.is_none() && self.idle_ms > 0 && now_ms.saturating_sub(self.last_input) >= self.idle_ms {
             self.lock("idle", p);
@@ -1278,6 +1450,15 @@ impl Desktop {
             self.mark(App::Terminal);
             return;
         }
+        if let Some(out) = self.desktop_command(&line, p) {
+            // Desktop commands answer in the Terminal; the log gets the command and the same lines (none carries
+            // clipboard text), as for the shell's commands.
+            self.trace.push(format!("cmd: {}{}", self.term.prompt, line));
+            for l in out { self.trace.push(format!("desk: {}", l.chars().filter(|c| *c as u32 >= 0x20).collect::<String>())); self.term.push(l); }
+            self.term.scroll = 0;
+            self.mark(App::Terminal);
+            return;
+        }
         let r = p.run(&line);
         for l in r.lines { self.term.push(l); }
         for e in r.effects { self.apply(e, p); }
@@ -1328,6 +1509,14 @@ impl Desktop {
                 // A drag that began in a program window's content goes on being that window's.
                 if let Some((id, slot)) = self.press_client.filter(|_| self.button) {
                     if let Some(pt) = self.client_point(slot) { self.pointer_event(id, SURF_PTR_MOVE, pt); }
+                    return Redraw::Cursor;
+                }
+                if let Some(d) = self.file_drag.as_mut().filter(|_| self.button) {
+                    if !d.3 && ((self.cursor.0 - d.1).abs() > DRAG_START || (self.cursor.1 - d.2).abs() > DRAG_START) {
+                        d.3 = true;
+                        let name = d.0.rsplit('/').next().unwrap_or("").to_string();
+                        self.trace.push(format!("drag: {} from Files", name));
+                    }
                     return Redraw::Cursor;
                 }
                 if let Some((app, edges, r0, px, py)) = self.resize {
@@ -1382,6 +1571,9 @@ impl Desktop {
                     if had_keyboard_focus { self.dirty_all(); return Redraw::Full; }
                     return result;
                 }
+                if let Some((path, _, _, moved)) = self.file_drag.take() {
+                    if moved { self.drop_file(path); return Redraw::Full; }
+                }
                 if let Some((app, _, _, _, _)) = self.resize.take() {
                     if let Some(i) = self.idx(app) {
                         let r = self.wins[i].r;
@@ -1415,9 +1607,15 @@ impl Desktop {
             }
             if !inside(chrome::bar_find_pill(wf)) { self.set_find(false, p); return Redraw::Full; }
         }
+        if self.switcher.is_some() { self.hide_switcher(); }
+        if self.centre.open {
+            if centre::panel_rect(wf).contains(x, y) { self.centre_click(x, y, p); return Redraw::Full; }
+            if !centre::clock_rect(wf).contains(x, y) { self.set_centre(false); return Redraw::Full; }
+        }
         if self.toast.is_some() && inside(lock::toast_rect(wf)) { self.toast = None; self.toast_damage(); return Redraw::Full; }
         // Bar.
         if y < BAR_H {
+            if centre::clock_rect(wf).contains(x, y) { let o = !self.centre.open; self.set_centre(o); return Redraw::Full; }
             if inside(chrome::bar_avatar(wf)) { self.lock("bar", p); return Redraw::Full; }
             if inside(chrome::bar_find_pill(wf)) { let o = !self.find_open; self.set_find(o, p); return Redraw::Full; }
             if inside(chrome::bar_mark()) { self.ensure_open(App::Settings, p); return Redraw::Full; }
@@ -1488,7 +1686,15 @@ impl Desktop {
                 }
                 return Redraw::Full;
             }
-            if app == App::Files { self.files_click(lx, ly, r.w, r.h, p); }
+            if app == App::Files {
+                // A press on a file not yet selected may become a drag (onto a program window).
+                let g = apps::files_layout(&self.files.items, r.w, r.h);
+                let hit = (lx >= RAIL_W).then(|| g.slots.iter().find(|s| s.contains(lx, ly)).map(|s| s.item)).flatten();
+                let candidate = hit.filter(|&i| self.files.sel != Some(i) && !self.files.items[i].folder)
+                    .map(|i| Self::join(&self.files.path, &self.files.items[i].name));
+                self.files_click(lx, ly, r.w, r.h, p);
+                self.file_drag = candidate.map(|path| (path, self.cursor.0, self.cursor.1, false));
+            }
             if app == App::TaskManager { self.task_click(lx, ly, r, p); }
             if app == App::Settings { self.settings_click(lx, ly, r, p); }
             if app == App::Software { self.soft_click(lx, ly, r, p); }
@@ -1564,14 +1770,25 @@ impl Desktop {
             let active = self.focused().and_then(|app| order.iter().position(|&a| a == app));
             let len = order.len();
             let start = active.unwrap_or(if reverse { 0 } else { len - 1 });
+            let mut chosen = None;
             for step in 1..=len {
                 let slot = if reverse { (start + len - step) % len } else { (start + step) % len };
                 if let Some(i) = self.idx(order[slot]).filter(|&i| !self.wins[i].min) {
                     self.keyboard_window = true;
+                    chosen = Some(order[slot]);
                     self.raise(i);
                     break;
                 }
             }
+            // The switcher shows every open window in the same order, the one now in front highlighted.
+            let open: Vec<App> = order.into_iter().filter(|&a| self.idx(a).is_some_and(|i| !self.wins[i].min)).collect();
+            if let Some(r) = self.switcher_extent() { self.present_rect(r); }
+            if open.len() > 1 {
+                let sel = chosen.and_then(|a| open.iter().position(|&o| o == a)).unwrap_or(0);
+                self.trace.push(format!("switcher: {} window(s), {} in front", open.len(), chosen.map(|a| a.name()).unwrap_or("-")));
+                self.switcher = Some((open, sel, self.now + centre::SWITCHER_MS));
+                if let Some(r) = self.switcher_extent() { self.present_rect(r); }
+            } else { self.switcher = None; }
             return Redraw::Full;
         }
         if let Some(slot) = self.shelf_focus {
@@ -1667,6 +1884,14 @@ impl Desktop {
                     }
                     // Ctrl+L: clear the screen (the scrollback goes too).
                     Key::Ctrl('l') => { t.lines.clear(); t.scroll = 0; }
+                    // Ctrl+V: the clipboard's first line onto the command line (the Terminal has the focus).
+                    Key::Ctrl('v') => {
+                        let line: String = self.clipboard.lines().next().unwrap_or("").chars().filter(|c| !c.is_control()).collect();
+                        let n = line.chars().count();
+                        for c in line.chars() { t.edit(Key::Char(c)); }
+                        t.scroll = 0;
+                        self.trace.push(format!("clipboard: pasted into Terminal ({} character(s))", n));
+                    }
                     k => { if !t.edit(k) { return Redraw::None; } if matches!(k, Key::Char(_)) { t.scroll = 0; } }
                 }
                 self.mark_content(App::Terminal);
@@ -1808,12 +2033,21 @@ impl Desktop {
         }
     }
 
+    /// Settings > Status asks the system again each time it is shown.
+    fn refresh_health(&mut self, p: &mut dyn Provider) {
+        self.settings.health = p.health();
+        for h in &self.settings.health {
+            self.trace.push(format!("status: {} {}: {}", h.area, ["ok", "look", "problem"][h.level.min(2) as usize], h.state));
+        }
+    }
+
     fn settings_click(&mut self, lx: f32, ly: f32, r: Rect, p: &mut dyn Provider) {
         for i in 0..sysui::SETTINGS_PAGES.len() {
             if sysui::settings_tab(i).contains(lx, ly) {
                 self.settings.page = i;
                 if i == 1 { self.refresh_perms(p, None); }
                 if i == 2 { self.ensure_thumbs(); }
+                if i == 3 { self.refresh_health(p); }
                 self.trace.push(format!("settings: page {}", sysui::SETTINGS_PAGES[i]));
                 self.mark_content(App::Settings);
                 return;
@@ -1907,6 +2141,7 @@ impl Desktop {
             self.settings.page = if k == Key::Tab { (self.settings.page + 1) % n } else { (self.settings.page + n - 1) % n };
             if self.settings.page == 1 { self.refresh_perms(p, None); }
             if self.settings.page == 2 { self.ensure_thumbs(); }
+            if self.settings.page == 3 { self.refresh_health(p); }
             self.mark_content(App::Settings);
             return Redraw::Full;
         }
@@ -2259,7 +2494,7 @@ impl Desktop {
         };
         let shelf_focus = self.shelf_focus.map(|i| items[i]);
         let app = top.map(|i| self.wins[i].app.name()).unwrap_or("Aurora");
-        let (accent, find_open, admin) = (self.accent, self.find_open, self.admin);
+        let (accent, find_open, admin, unread) = (self.accent, self.find_open, self.admin, self.centre.unread > 0);
         let (clock, user, fonts) = (&self.clock, &self.user, &mut self.fonts);
         self.comp.compose(&scene, &mut |cv: &mut Canvas| {
             if let Some(r) = outline { Self::focus_outline(cv, r, WIN_R); }
@@ -2273,7 +2508,7 @@ impl Desktop {
                 cv.fill_rrect(x - width / 2.0, sy - 31.0, width, 26.0, 6.0, BLACK, 1.0);
                 fonts.draw_centered(cv, face, 15.0, x, sy - 13.0, label, WHITE, 1.0);
             }
-            let info = BarInfo { app, clock, find_open, accent, user, admin };
+            let info = BarInfo { app, clock, find_open, accent, user, admin, unread };
             chrome::bar(cv, fonts, &info, wf);
         });
         self.trace.append(&mut self.comp.trace);
@@ -2336,6 +2571,16 @@ impl Desktop {
             }
             let v = FindView { query: &self.query, sel: self.sel, hits: &self.hits, user: &self.user, admin: self.admin, accent: self.accent };
             chrome::find_panel(&mut self.comp.back, &mut self.fonts, &v, self.backdrop.as_ref().unwrap(), wf);
+        }
+        if self.centre.open { centre::panel(&mut self.comp.back, &mut self.fonts, &self.centre, self.accent, self.w as f32); }
+        if let Some((order, sel, _)) = &self.switcher {
+            let Desktop { comp, fonts, wins, clients, accent, w, h, .. } = self;
+            let tiles: Vec<centre::Tile> = order.iter().filter_map(|app| {
+                let win = wins.iter().find(|x| x.app == *app)?;
+                let title = match app { App::Client(slot) => clients.iter().find(|c| c.slot == *slot).map(|c| c.title.clone()).unwrap_or_default(), a => String::from(a.name()) };
+                Some(centre::Tile { icon: app.icon(), title, pixels: win.body.as_ref() })
+            }).collect();
+            centre::switcher(&mut comp.back, fonts, &tiles, *sel, *accent, *w as f32, *h as f32);
         }
         let pal = self.pal();
         if let Some((req, focus)) = &self.prompt { sysui::permission_prompt(&mut self.comp.back, &mut self.fonts, req, *focus, self.accent, &pal); }
