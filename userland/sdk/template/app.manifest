@@ -1,0 +1,6 @@
+name=starter
+version=1.0.0
+abi=1
+title=Starter
+summary=A first SDK app: a field and a button
+permissions=

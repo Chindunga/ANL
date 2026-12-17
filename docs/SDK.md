@@ -1,0 +1,190 @@
+# The AuroraOS application SDK (1.0)
+
+Roadmap 11.2. This guide covers writing a graphical app for AuroraOS. It uses only documented interfaces, all of them listed in
+[SYSCALLS.md](SYSCALLS.md). Nothing in the SDK reaches into the desktop's internals.
+
+The SDK is two crates:
+
+| Crate | Where | What |
+|---|---|---|
+| `appkit` | `appkit/` | The parts that do not touch the system: the [lifecycle](#lifecycle), [input events](#input), the [standard controls](#controls), the [file dialog](#files) and the [appearance](#appearance). Plain `no_std` Rust, tested on the build machine (`cargo test -p appkit`). |
+| `aurora-sdk` | `userland/sdk/` | The system side. Its runner opens the window and drives `appkit` with what the kernel reports. It also reaches the clipboard, notifications, sound, files and the network. |
+
+## A first app
+
+`userland/sdk/template/app.rs` is a complete app. It is built with every image, so it always compiles.
+
+```rust
+struct Starter;
+impl App for Starter {
+    fn title(&self) -> &str { "Starter" }
+    fn size(&self) -> (u32, u32) { (300, 120) }
+    fn build(&mut self, ui: &mut Ui) {
+        let mut col = Column::new(12, 12, 276, 8);
+        ui.text_field(NAME, col.next(28), "Your name");
+        ui.button(GREET, col.next(28), "Greet");
+        ui.label(OUT, col.next(20), "");
+        ui.focus(Some(NAME));
+    }
+    fn action(&mut self, cx: &mut Cx, a: Action) {
+        if a == Action::Pressed(GREET) || a == Action::Submitted(NAME) {
+            let t = format!("Hello, {}", cx.ui.text(NAME));
+            cx.ui.set_text(OUT, &t);
+        }
+    }
+}
+aurora_sdk::app_heap!();   // memory that grows on demand
+fn main() -> i32 { aurora_sdk::run(&mut Starter) }
+```
+
+An app implements `aurora_sdk::App`, and `aurora_sdk::run` does the rest. Only three methods are required:
+- `title` and `size` describe the window.
+- `build` adds the controls.
+
+Every other method has a default that does nothing:
+- `action` receives what the person did with a control.
+- `event` receives every event before the controls see it.
+- `lifecycle` is told when the app's state changes.
+- `file_chosen` receives the answer from the file dialog.
+- `tick` runs about ten times a second.
+
+When matching on `Event` or `Action`, include a `_` arm. Later 1.x versions may add variants, and the `_` arm keeps your app compiling.
+
+## Build, package, run, debug
+
+1. **Build.**
+   - Put the app in `userland/sdk/src/bin/<name>.rs`, copied from the template.
+   - Run `cd userland && cargo build --release -p aurora-sdk --bin <name>`.
+   - Binaries target `x86_64-unknown-none` as static PIE, with stack canaries, KCFI and CET markings. `userland/.cargo/config.toml` sets this up.
+2. **Package.**
+   - An app package is the binary plus a manifest, like `userland/sdk/template/app.manifest`. The manifest gives its name, version, title and the permissions it asks for (`files.read`, `files.write`, `network`, …).
+   - [APP-PACKAGES.md](APP-PACKAGES.md) covers signing, installation and updates.
+   - For the image, add `"app:<manifest>:$U/<name>"` to the list in `scripts/build-media.sh`.
+3. **Run.**
+   - Type `run <name>` in the Terminal. A packaged app is started by its name.
+   - Its window opens on the desktop of the person at the screen. Only their programs, or root's, may open windows.
+4. **Debug.**
+   - Everything an app prints with `say` / `Line::say` goes to the serial log, prefixed `proc:`.
+   - QEMU runs (`scripts/run.sh`, `scripts/qemu-test.py`) show it live. `sdkdemo` logs every step this way.
+   - `display` in the Terminal shows the app-surface and app-service counters, refusals included.
+   - Logic built on `appkit` (layouts, actions, dialogs) can be unit-tested on the build machine like any Rust crate. `appkit`'s own tests show how.
+
+## Lifecycle
+
+`Launching → Running ⇄ Background → Closing → Ended` (`appkit::lifecycle`).
+- **Running:** the window is on the screen and has the keyboard focus.
+- **Background:** another window has the focus.
+- **Closing:** the person closed the window, or the app called `cx.quit()`. Save what must be saved now; the window is already gone or about to go.
+
+A launch that cannot open a window ends at once. The runner reports each change once, through `App::lifecycle`.
+
+## Input
+
+`appkit::event::Event`:
+
+| Event | Meaning |
+|---|---|
+| `Key(Key)` | Characters, arrows, Enter, Backspace, Escape, Tab, Shift-Tab, Home, End, Delete, and Ctrl+letter. |
+| `Pointer` | Press, release and drag in the content's coordinates, with the buttons held. |
+| `Touch` | Touch points. |
+| `Focus(bool)` | The window took or lost the keyboard focus. |
+| `Presented { seq, at_ms }` | Frame pacing (see GRAPHICS.md, "The surface contract"). |
+| `Closed` | The window was closed. |
+
+Notes:
+- Moves are sent only while a button that was pressed in the window is held. Hover is not reported.
+- There is no touch-screen driver yet. With `Decoder::touch_from_pointer`, the primary button is reported as touch point 0, so a touch-first app also works with a mouse.
+- Systems older than ABI 1.22 send clicks only. The decoder turns each click into a press and a release, so apps need not care.
+
+## Controls
+
+`appkit::ui::Ui` holds the controls. They are created with a `WidgetId` of the app's choosing:
+
+| Control | Behaviour |
+|---|---|
+| `label` | Text. |
+| `button` | Click, Enter or Space give `Action::Pressed`. |
+| `text_field` | One line of text with a caret, Home, End and Delete. Ctrl-C copies, Ctrl-X cuts and Ctrl-V pastes: the runner moves the text to and from the system clipboard. |
+| `check_box` | Gives `Action::Toggled`. |
+| `list` | Rows, scrolled with the selection. Arrows and clicks give `Action::Selected`; Enter, or a click on the selected row, gives `Action::Activated`. |
+
+Other behaviour:
+- **Layout:** `Column` stacks rows (`next`) and splits a row into equal cells (`row`).
+- **Focus:** Tab and Shift-Tab move the keyboard focus through every enabled control except labels. A press moves it too.
+- **Drawing:** `Ui` draws only what changed. The runner submits only those rectangles, under the surface contract (generation, stride, release on return).
+- **Changing content:** `set_text`, `insert`, `set_checked`, `set_items`, `select`, `set_enabled` and `focus` change controls from the app. The read methods are `text`, `checked`, `selected` and `focused`.
+
+## Files
+
+Where an app may write:
+- **Its own folders:** `aurora_sdk::data_dir(app)` (`~/Library/Application Support/<app>`) and `prefs_dir(app)`
+  (`~/Library/Preferences/<app>`) are always open to it, whatever permissions it holds, and are made on
+  first use.
+- **Anywhere else:** the app needs `files.read` or `files.write` in its manifest. The person is asked the
+  first time.
+- **A program without a manifest:** it holds no permissions, so only its own folders are open to it. sdkdemo
+  works this way.
+
+Each call below goes through the file service, under the same checks as everything else: file permissions, labels, the app's permissions and its path limits. A refusal is `Errno::Acces` or `Errno::Perm`; `aurora_sdk::denied(e)` says which errors mean "not allowed".
+
+| Call | Does |
+|---|---|
+| `aurora_sdk::fs::read(path, max)` | Reads a whole file. |
+| `aurora_sdk::fs::write(path, bytes)` | Replaces a file atomically, so readers never see half of it. |
+| `aurora_sdk::fs::list(dir)` | Lists a folder. |
+| `aurora_sdk::home()` | The home folder of the person running the app. |
+| `aurora_sdk::data_dir(app)`, `prefs_dir(app)` | The app's own folders. |
+
+The file dialog: `cx.open_dialog(tag, Mode::Open | Mode::Save, dir)`.
+- It is shown in the app's own window: folders first, an Up button, and a name field when saving.
+- The path chosen, or `None`, arrives in `App::file_chosen(tag, …)`.
+- The dialog lists only what the app itself may list.
+
+## Networking and permissions
+
+- `aurora_sdk::net` holds the connection calls: `net_open` (TCP or UDP, IPv4, IPv6, names), `net_send`, `net_recv`, `net_listen`, `net_accept` and `net_close`.
+- An app needs the `network` permission. The firewall's outbound rules apply.
+- `aurora_sdk::permissions()` reports what the program may do at all (files, network, processes, messages). This comes from its system-call filter.
+- An app's own permissions are checked call by call. The first time an app needs one it does not have, the person at the screen is asked.
+
+## Clipboard, notifications, sound
+
+| Call | Does |
+|---|---|
+| `cx.copy(text)` | Puts text on the clipboard: at most 2048 bytes, newlines kept. |
+| `cx.paste()` | Reads the clipboard. |
+| `cx.notify(title, body)` | Shows a notification with the window's title. At most one a second (`Errno::Again`); none while the screen is locked. |
+| `cx.play(path)` | Plays a sound or video file in the system player. The app must be able to read the file itself; anything else is `Errno::Inval`. |
+
+The clipboard belongs to the window that has the keyboard focus. A window in the background gets `Errno::Acces` for both `copy` and `paste`: it can neither read nor replace what the person copied.
+
+## Appearance
+
+- `cx.theme()` returns an `appkit::theme::Theme`: light or dark, the person's accent colour, whether to animate, and the text scale, which follows the magnifier.
+- The runner applies it to the controls when the window opens, and again each time the window takes the focus.
+- `cx.refresh_theme()` asks the system again at any other time.
+- `Theme::palette` gives the colours for anything the app draws itself.
+
+## Compatibility
+
+| Version | Rule |
+|---|---|
+| SDK version | `appkit::SDK_VERSION` is 1.0. Apps built against 1.x keep compiling and running with every later 1.y. `appkit/tests/api_v1.rs` pins the 1.0 interface, signature by signature, so a breaking change fails there. |
+| Supported systems | ABI 1.15 and later (`appkit::compat::MIN_ABI`). `Features::for_abi(aurora_sdk::abi_minor())` says what a system offers, and the runner checks it. |
+| Older systems | Before 1.21 there is no resize or presentation feedback; the runner falls back to plain commits. Before 1.22 there is no clipboard, notifications, appearance or sound: those calls answer `Errno::NoSys`. |
+| How it is tested | `appkit` has host tests (16, plus the API test). The QEMU display suite (`sdk_app` in `scripts/qemu-test.py`) runs `sdkdemo`, which checks the services itself. The suite then drives it as a person would: typing, clicks, the clipboard keys, a notification, the save dialog, losing and regaining the focus, and closing it. |
+
+## The sample
+
+`userland/sdk/src/bin/sdkdemo.rs` uses every part of the SDK, and the QEMU display suite drives it:
+- a text field;
+- Copy, Paste, Notify, Save… and Open… buttons;
+- a check box and a list.
+
+## Not yet
+
+- **Rich text and more controls:** multi-line text, menus, scroll bars, sliders and images are not done.
+- **Accessibility:** the controls have no accessibility tree yet. That is roadmap 11.4.
+- **Drag and drop:** transfer between windows is roadmap 11.3.
+- **Sound:** an app can play files through the system player, but cannot hand it samples of its own.
+- **Language bindings:** there are none. The SDK is Rust only.

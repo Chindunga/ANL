@@ -12,3 +12,12 @@ test = false
 aurora-userland = { path = ".." }
 appkit = { path = "../../appkit" }
 gfx = { package = "aurora-gfx", path = "../../gfx" }
+
+# The new-app template (docs/SDK.md) is built with every image, so it never stops compiling.
+[[bin]]
+name = "sdkstarter"
+path = "template/app.rs"
+
+[[bin]]
+name = "sdkdemo"
+path = "src/bin/sdkdemo.rs"

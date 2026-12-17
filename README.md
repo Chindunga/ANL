@@ -118,6 +118,10 @@ Everything below runs in QEMU only; the full list is in [CHANGELOG.md](CHANGELOG
 - **Apps and desktop:** package updates from signed deltas with rollback, third-party developer signing
   ([App packages](docs/APP-PACKAGES.md)), a screen magnifier (Super+= / Super+- / Super+0) and fast user switching: a
   second person signs in while the first person's session keeps running in the background (`sessions`).
+- **Application SDK (ABI 1.22):** third-party graphical apps are built on `appkit` and `aurora-sdk`. These give a
+  lifecycle, input, standard controls, a file dialog, the clipboard, notifications, appearance, sound and the network
+  ([SDK guide](docs/SDK.md)). There is a template and a sample (`sdkdemo`), and the 1.0 interface is pinned by a
+  compatibility test.
 
 ## First-party apps and third-party components
 
@@ -194,6 +198,7 @@ and the [1.0 release checklist](docs/RELEASE-1.0.md).
 | `media/` | `aurora-media`: freestanding WAV, MP3, AVI/MJPEG, H.264/AVC and H.265/HEVC decoding, plus stereo conversion and presentation timing |
 | `aush/` | Aura Shell: the call list, accounts (`/etc/aura/users`), the first-boot FHS seed, and the session that runs commands |
 | `gfx/` | `no_std` renderer and window manager: SDF shapes, blur/glass, shadows, text, icons, windows (drag, edge resize, focus, minimise, maximise, close), Terminal, Files, Notes, Settings, Player, Find |
+| `appkit/`, `userland/sdk/` | The application SDK: controls, input, lifecycle and file dialog (host-tested), and the system side (the app runner, files, clipboard, notifications); see `docs/SDK.md` |
 | `udsp/` | Universal Directory Search Protocol: per-user index; authorisation happens before matching |
 | `tools/preview/` | Runs the real desktop + shell + AuraFS on the host (RAM disk) and writes `target/preview/*.ppm` |
 | `crypto/` | `aurora-crypto`: CSPRNG, AEAD, Argon2id/HKDF, sealed boxes, program signatures (thin wrappers over the crates above) |

@@ -731,6 +731,51 @@ Not yet:
 - **Multi-output.** Extended desktops are not done; outputs are mirrored only.
 - **GPU composition.** Not done; only the cursor uses a hardware plane.
 
+## Phase 6, §11.2: Native application SDK
+
+[SDK.md](SDK.md) is the guide. The SDK is two crates:
+- **`appkit`** (host-tested, `no_std`): lifecycle, input, standard controls, file dialog, appearance and
+  compatibility levels.
+- **`aurora-sdk`** (`userland/sdk`): the runner, plus files, the network, clipboard, notifications and sound.
+
+New system interfaces (ABI 1.22, through `CALL_SURFACE`, served by `desktopd`):
+- Notifications, rate-limited and not shown while the screen is locked.
+- A clipboard only the focused window may read or replace.
+- Appearance.
+- Playing a file the caller may read, checked as `CALL_OPEN` would check it.
+- Pointer press, release and drag events, focus events, and more keys (Shift-Tab, Home, End, Delete,
+  Ctrl+letter).
+
+Status of each work item:
+- **Lifecycle:** Launching, Running, Background, Closing, Ended (`appkit::lifecycle`), driven by the runner
+  from focus and close notices.
+- **Windows and surfaces:** the runner over the 1.21 surface contract.
+- **Input:** keys, pointer and touch. Touch is emulated from the pointer; there is no touch-screen driver.
+- **Controls:**
+  - label, button, text field (clipboard keys), check box and list;
+  - Tab focus order;
+  - drawn by damage.
+- **Files:** `fs::read`, `write`, `list` and `home`, plus the file dialog (open and save) in the app's own
+  window.
+- **Networking:** `aurora_sdk::net`.
+- **Permissions:** `permissions()` and `denied()`. App permissions are still enforced call by call.
+- **Sound and notifications:** `play` (the system player) and `notify`. An app cannot yet hand the player
+  samples of its own.
+- **Clipboard:** `copy` and `paste`.
+- **Appearance:** dark, accent, animations and scale, followed on every focus gain.
+- **Documentation:** SDK.md, the template (`userland/sdk/template`, built with every image) and the sample
+  `sdkdemo`.
+- **Compatibility tests:**
+  - `appkit/tests/api_v1.rs` pins the 1.0 interface, signature by signature.
+  - `compat::Features` maps the ABI to the services offered, with fallbacks on older systems.
+  - The QEMU display suite (`sdk_app`) runs sdkdemo's own checks, then drives it as a person would.
+
+Not yet:
+- multi-line text, menus, scroll bars and images;
+- an accessibility tree (§11.4);
+- drag and drop (§11.3);
+- bindings for languages other than Rust.
+
 ## Coordinated workstream: graphics
 
 | Stage ([GRAPHICS.md](GRAPHICS.md)) | Status |

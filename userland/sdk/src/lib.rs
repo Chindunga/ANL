@@ -23,6 +23,18 @@ use appkit::ui::{Action, Ui};
 use gfx::canvas::Canvas;
 use gfx::text::Fonts;
 
+pub use aurora_userland::GrowHeap;
+
+/// The app's memory: a heap that grows on demand (mapped as it is used, up to 32 MiB), so the program image
+/// stays small. Put `aurora_sdk::app_heap!();` at the top level of the app.
+#[macro_export]
+macro_rules! app_heap {
+    () => {
+        #[global_allocator]
+        static SDK_HEAP: $crate::GrowHeap = $crate::GrowHeap::new(512 << 10, 32 << 20);
+    };
+}
+
 static FONT_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular-sub.ttf");
 static FONT_SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/Inter-SemiBold-sub.ttf");
 
@@ -205,11 +217,19 @@ pub mod net { pub use aurora_userland::{net_accept, net_close, net_listen, net_o
 /// The home folder of the person running the app.
 pub fn home() -> String {
     let mut out = [0u8; 512];
-    // Any file call's answer header starts with the current folder, the account name and its home.
-    let n = call(&[sysabi::CALL_STAT, 0, b'/'], &mut out).min(out.len());
+    // Every call's answer starts with the current folder, the account name and its home; the empty probe
+    // (0xFF) needs no permission.
+    let n = call(&[0xFF], &mut out).min(out.len());
     let head = &out[..out[..n].iter().position(|&b| b == 0).unwrap_or(n)];
     String::from_utf8_lossy(head).lines().nth(2).map_or_else(|| String::from("/"), String::from)
 }
+
+/// The app's own data folder (`~/Library/Application Support/<app>`, made on first use). It is always open
+/// to the app, whatever permissions it holds; everything else needs `files.read` or `files.write` in its
+/// manifest. `app` is the app's name (its manifest's `name`, or the program's name).
+pub fn data_dir(app: &str) -> String { alloc::format!("{}/Library/Application Support/{}", home().trim_end_matches('/'), app) }
+/// The app's own settings folder (`~/Library/Preferences/<app>`), open to it in the same way.
+pub fn prefs_dir(app: &str) -> String { alloc::format!("{}/Library/Preferences/{}", home().trim_end_matches('/'), app) }
 
 struct Win { id: u32, generation: u32, w: u32, cv: Canvas }
 

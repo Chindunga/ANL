@@ -439,17 +439,17 @@ System-level priorities are:
 
 ## 11.2 Native application SDK
 ### Work items
-- [ ] Define a stable application lifecycle.
-- [ ] Provide window and surface creation.
-- [ ] Provide keyboard, pointer, and touch input APIs.
-- [ ] Provide standard controls and widgets.
-- [ ] Provide file access and file-dialog APIs.
-- [ ] Provide networking and permission APIs.
-- [ ] Provide audio and notification APIs.
-- [ ] Provide clipboard access.
-- [ ] Provide settings and appearance integration.
-- [ ] Publish SDK documentation, templates, and sample applications.
-- [ ] Add API compatibility tests.
+- [x] Define a stable application lifecycle.
+- [x] Provide window and surface creation.
+- [x] Provide keyboard, pointer, and touch input APIs.
+- [x] Provide standard controls and widgets.
+- [x] Provide file access and file-dialog APIs.
+- [x] Provide networking and permission APIs.
+- [x] Provide audio and notification APIs.
+- [x] Provide clipboard access.
+- [x] Provide settings and appearance integration.
+- [x] Publish SDK documentation, templates, and sample applications.
+- [x] Add API compatibility tests.
 ### Acceptance criteria
 - An independent developer can build, package, run, and debug a graphical application using documented interfaces.
 - SDK compatibility is tested against supported OS releases.

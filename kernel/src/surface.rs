@@ -22,6 +22,7 @@ use aurora_gfx::provider::Provider;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use alloc::collections::VecDeque;
 use core::sync::atomic::{AtomicU64, Ordering};
 use aurora_gfx::surfspec::{Desc, Refusal};
 
@@ -41,10 +42,20 @@ struct Surf {
     bytes: u64,
     /// When its program last posted a notification (ms since boot; `SURF_NOTE_GAP_MS` apart at least).
     noted: Option<u64>,
+    /// Input its program's message queue had no room for yet (`MSG_DEPTH` is small): sent, in order, as soon
+    /// as there is room, so a press is never followed by a lost release. At most `PENDING_MAX`.
+    pending: VecDeque<[u8; sysabi::SURF_MSG_LEN]>,
 }
 
+const PENDING_MAX: usize = 64;
+
 #[derive(Default)]
-pub struct Surfaces { list: Vec<Surf>, next: u32 }
+pub struct Surfaces {
+    list: Vec<Surf>,
+    next: u32,
+    /// Input of closed surfaces not delivered yet (the close notice last): (pid, messages).
+    late: Vec<(u32, VecDeque<[u8; sysabi::SURF_MSG_LEN]>)>,
+}
 
 /// Since start: surfaces made, commits taken, requests refused (shown by `display`), and how many are open.
 static CREATED: AtomicU64 = AtomicU64::new(0);
@@ -123,7 +134,7 @@ impl Surfaces {
                 let id = self.next;
                 match desk.surface_new(id, w, h, title, p) {
                     Some(addr) if addr != 0 => {
-                        self.list.push(Surf { id, pid: req.pid, desc: Desc { id, ..desc }, seq: 0, shown: 0, title: String::from(title), dpid, addr, commits: 0, bytes: 0, noted: None });
+                        self.list.push(Surf { id, pid: req.pid, desc: Desc { id, ..desc }, seq: 0, shown: 0, title: String::from(title), dpid, addr, commits: 0, bytes: 0, noted: None, pending: VecDeque::new() });
                         bump(&CREATED);
                         OPEN.store(self.list.len() as u64, Ordering::Relaxed);
                         crate::serial::write_line(&format!("[ ok ] surface: {} for pid {} ({}x{} \"{}\")", id, req.pid, w, h, title));
@@ -250,6 +261,14 @@ impl Surfaces {
         }
     }
 
+    /// Sends a surface's waiting input while its program's queue has room.
+    fn flush(s: &mut Surf) {
+        while let Some(m) = s.pending.front() {
+            if !proc::kernel_send(s.pid, m) { break; }
+            s.pending.pop_front();
+        }
+    }
+
     fn drop_at(&mut self, k: usize) -> Surf {
         let s = self.list.remove(k);
         OPEN.store(self.list.len() as u64, Ordering::Relaxed);
@@ -284,9 +303,24 @@ impl Surfaces {
             m[5] = kind as u8;
             m[6..10].copy_from_slice(&a.to_le_bytes());
             m[10..14].copy_from_slice(&b.to_le_bytes());
-            proc::kernel_send(self.list[k].pid, &m);
-            if kind as u8 == sysabi::SURF_EV_CLOSED { self.drop_at(k); }
+            let s = &mut self.list[k];
+            if s.pending.len() >= PENDING_MAX {
+                // A program that reads none of its input: the oldest goes.
+                s.pending.pop_front();
+                bump(&REFUSED);
+            }
+            s.pending.push_back(m);
+            Self::flush(s);
+            if kind as u8 == sysabi::SURF_EV_CLOSED {
+                let mut gone = self.drop_at(k);
+                if !gone.pending.is_empty() { self.late.push((gone.pid, core::mem::take(&mut gone.pending))); }
+            }
         }
+        for s in self.list.iter_mut().filter(|s| !s.pending.is_empty()) { Self::flush(s); }
+        self.late.retain_mut(|(pid, q)| {
+            while let Some(m) = q.front() { if !proc::kernel_send(*pid, m) { break; } q.pop_front(); }
+            !q.is_empty() && proc::alive(*pid)
+        });
         if self.list.is_empty() { return false; }
         let dp = desk.desktop_pid();
         let mut i = 0;

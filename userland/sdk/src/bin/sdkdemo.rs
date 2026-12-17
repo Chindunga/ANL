@@ -14,7 +14,7 @@ use aurora_sdk::appkit::ui::{Action, Column, Rect, Ui, ROW_H};
 use aurora_sdk::{fs, App, Cx};
 use aurora_userland::sysabi::Errno;
 use aurora_userland::*;
-heap!(4 << 20);
+aurora_sdk::app_heap!();
 entry!(main);
 
 const FIELD: u16 = 1;
@@ -30,7 +30,7 @@ const STATUS: u16 = 9;
 const SAVE_AS: u32 = 1;
 const OPENED: u32 = 2;
 
-struct Demo { checked: bool, home: String, focused: bool, checked_once: bool }
+struct Demo { checked: bool, data: String, focused: bool, checked_once: bool }
 
 fn log(s: &str) { Line::new().s("sdkdemo: ").s(s).say(); }
 
@@ -46,13 +46,16 @@ impl Demo {
         check("a second notification within a second is refused", cx.notify("SDK demo", "again") == Err(Errno::Again));
         let t = cx.refresh_theme();
         check("appearance", t.scale >= 100);
-        check("a text file is not played", cx.play("/public/welcome.txt") == Err(Errno::Inval));
-        check("a file this program may not read is not played", cx.play("/etc/shadow.mp3").is_err());
-        let path = format!("{}/sdkdemo.txt", self.home.trim_end_matches('/'));
-        check("write a file", fs::write(&path, "written by the SDK\n".as_bytes()).is_ok());
+        // Without a manifest the app holds no file permissions: its own data folder is open to it, the rest is not.
+        let dir = self.data.clone();
+        let path = format!("{}/notes.txt", dir);
+        check("write a file in its data folder", fs::write(&path, "written by the SDK\n".as_bytes()).is_ok());
         check("read it back", fs::read(&path, 4096).as_deref() == Ok(&b"written by the SDK\n"[..]));
-        check("it is listed", fs::list(&self.home).is_ok_and(|l| l.iter().any(|e| e.name == "sdkdemo.txt" && !e.dir)));
-        check("a missing file", fs::read("/no/such/file", 16) == Err(Errno::NoEnt));
+        check("it is listed", fs::list(&dir).is_ok_and(|l| l.iter().any(|e| e.name == "notes.txt" && !e.dir)));
+        check("a missing file", fs::read(&format!("{}/none", dir), 16) == Err(Errno::NoEnt));
+        check("a file outside its permissions is refused", fs::read("/public/welcome.txt", 4096).is_err_and(aurora_sdk::denied));
+        check("a file it may not read is not played", cx.play("/public/welcome.txt") == Err(Errno::Acces));
+        check("a text file is not played", cx.play(&path) == Err(Errno::Inval));
         log(&format!("{} ({}), appearance dark {} scale {}%", cx.features.describe(), aurora_sdk::abi_minor(), t.dark, t.scale));
         log(&format!("checks {} passed, {} failed", ok, bad));
         cx.ui.set_text(STATUS, if bad == 0 { "All SDK checks passed" } else { "Some SDK checks failed" });
@@ -109,8 +112,8 @@ impl App for Demo {
                 let body = if self.checked { body.to_uppercase() } else { body };
                 log(&format!("notify: {}", match cx.notify("From the SDK demo", &body) { Ok(()) => "shown", Err(e) => e.text() }));
             }
-            Action::Pressed(SAVE) => { let h = self.home.clone(); cx.open_dialog(SAVE_AS, Mode::Save, &h); log("save dialog"); }
-            Action::Pressed(OPEN) => { let h = self.home.clone(); cx.open_dialog(OPENED, Mode::Open, &h); log("open dialog"); }
+            Action::Pressed(SAVE) => { let h = self.data.clone(); cx.open_dialog(SAVE_AS, Mode::Save, &h); log("save dialog"); }
+            Action::Pressed(OPEN) => { let h = self.data.clone(); cx.open_dialog(OPENED, Mode::Open, &h); log("open dialog"); }
             Action::Toggled(SHOUT, on) => self.checked = on,
             Action::Selected(LIST, i) | Action::Activated(LIST, i) => cx.ui.set_text(STATUS, &format!("Row {} chosen", i + 1)),
             _ => {}
@@ -139,7 +142,6 @@ impl App for Demo {
 }
 
 fn main() -> i32 {
-    heap_init();
-    let mut demo = Demo { checked: false, home: aurora_sdk::home(), focused: false, checked_once: false };
+    let mut demo = Demo { checked: false, data: aurora_sdk::data_dir("sdkdemo"), focused: false, checked_once: false };
     aurora_sdk::run(&mut demo)
 }

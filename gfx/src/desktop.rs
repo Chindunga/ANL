@@ -1479,9 +1479,11 @@ impl Desktop {
                     let (cx, cy) = (lx as i32, (ly - TITLE_H) as i32);
                     if cx >= 0 && cy >= 0 && (cx as usize) < c.w && (cy as usize) < c.h {
                         let id = c.id;
-                        self.surface_events.push((id, SURF_EV_CLICK, cx, cy));
+                        // The press first: a program that reads it knows to take the click that follows as
+                        // the same press (programs of ABI 1.15 to 1.21 read only the click).
                         self.press_client = Some((id, slot));
                         self.pointer_event(id, SURF_PTR_DOWN, (cx, cy));
+                        self.surface_events.push((id, SURF_EV_CLICK, cx, cy));
                     }
                 }
                 return Redraw::Full;
@@ -1556,12 +1558,15 @@ impl Desktop {
         if let Key::CycleWindow(reverse) = k {
             if self.find_open { self.set_find(false, p); }
             if self.shelf_focus.is_some() { self.set_shelf_focus(None); }
-            let active = self.focused().and_then(|app| App::ALL.iter().position(|&a| a == app));
-            let len = App::ALL.len();
+            // The built-in apps in their shelf order, then program windows in the order they opened.
+            let mut order: Vec<App> = App::ALL.to_vec();
+            order.extend(self.clients.iter().map(|c| App::Client(c.slot)));
+            let active = self.focused().and_then(|app| order.iter().position(|&a| a == app));
+            let len = order.len();
             let start = active.unwrap_or(if reverse { 0 } else { len - 1 });
             for step in 1..=len {
                 let slot = if reverse { (start + len - step) % len } else { (start + step) % len };
-                if let Some(i) = self.idx(App::ALL[slot]).filter(|&i| !self.wins[i].min) {
+                if let Some(i) = self.idx(order[slot]).filter(|&i| !self.wins[i].min) {
                     self.keyboard_window = true;
                     self.raise(i);
                     break;

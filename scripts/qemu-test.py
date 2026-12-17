@@ -3413,7 +3413,7 @@ def display_smoke():
                 q.run("display", rf"out: [^\n]*set on the boot volume: {w}x{h} \(applied\)")
                 q.run("display", r"out: [^\n]*modes offered: [^\n]*1024x768")
                 q.shot(f"display-{w}x{h}")
-                if not nxt: app_surfaces(q, require); advanced_output(q, require)
+                if not nxt: app_surfaces(q, require); sdk_app(q, require); advanced_output(q, require)
                 if nxt:
                     q.run("display mode " + nxt, r"out: [^\n]*only the admin")
                     q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
@@ -3485,6 +3485,72 @@ def app_surfaces(q, require):
     require(rf"\[ ok \] surface: \d+ of pid {pid} gone", k, 15)
     require(r'wm: app window "Surface demo" gone', k, 15)
     q.run("display", r"out: [^\n]*app surfaces: 0 open, 12 created, \d+ commit\(s\), 6 resize\(s\), [1-9]\d* presented notice\(s\), \d+ refused")
+
+
+def sdk_app(q, require):
+    """Roadmap 11.2, the application SDK: sdkdemo (built on appkit and aurora-sdk only) checks the ABI 1.22
+    services itself, then is driven like a person would: typing, clicks on its controls, the clipboard keys,
+    a notification, the save dialog, losing and regaining the focus, and closing it."""
+    n = q.mark(); q.click(100, 300); q.run("run sdkdemo", r"started sdkdemo as pid")
+    m = require(r'wm: open app window "SDK demo" 360x300 at (\d+),(\d+)', n, 30)
+    x0, y0 = map(int, m.groups())
+    require(r"proc: sdkdemo: lifecycle Running", n, 30)
+    require(r"proc: sdkdemo: focus true", n, 30)
+    m = require(r"proc: sdkdemo: checks (\d+) passed, (\d+) failed", n, 60)
+    if m.group(2) != "0" or int(m.group(1)) < 13: failures.append(f"sdk: the app's own checks: {m.group(1)} passed, {m.group(2)} failed")
+    require(r"proc: sdkdemo: every SDK 1.0 service \(22\)", n, 30)
+    require(r"clipboard: \d+ character\(s\) from surface \d+", n, 30)
+    require(r"toast: SDK demo .{1,3} SDK demo: checks running", n, 30)
+    time.sleep(1.2)
+    # Typing reaches the focused text field.
+    k = q.mark()
+    for key in ["h", "i"]: q.mon(f"sendkey {key}", 0.3)
+    require(r"proc: sdkdemo: key Char\('i'\)", k, 15)
+    # Controls by the pointer: Copy, then Paste (the field holds "hihi" after it).
+    k = q.mark(); q.click(x0 + 60, y0 + 65)
+    md = require(r"proc: sdkdemo: pointer Down (\d+),(\d+)", k, 15)
+    if abs(int(md.group(1)) - 60) > 3 or abs(int(md.group(2)) - 65) > 3: failures.append(f"sdk: a press at 60,65 arrived at {md.group(1)},{md.group(2)}")
+    require(r"proc: sdkdemo: pointer Up \d+,\d+", k, 15)
+    require(r"proc: sdkdemo: copy: Ok\(2\)", k, 15)
+    k = q.mark(); q.click(x0 + 260, y0 + 65)
+    require(r"proc: sdkdemo: pasted 2 character\(s\)", k, 15)
+    # The clipboard keys of a text field: Ctrl-X empties it onto the clipboard, Ctrl-V brings it back.
+    k = q.mark(); q.click(x0 + 150, y0 + 27); q.mon("sendkey ctrl-x", 0.3)
+    require(r'proc: sdkdemo: action Copy\("hihi"\)', k, 15)
+    k = q.mark(); q.mon("sendkey ctrl-v", 0.3)
+    require(r"proc: sdkdemo: action Paste\(1\)", k, 15)
+    # A notification, the check box and the list.
+    k = q.mark(); q.click(x0 + 60, y0 + 103)
+    require(r"proc: sdkdemo: notify: shown", k, 15)
+    require(r"toast: SDK demo .{1,3} From the SDK demo: hihi", k, 15)
+    k = q.mark(); q.click(x0 + 20, y0 + 139)
+    require(r"proc: sdkdemo: action Toggled\(7, true\)", k, 15)
+    k = q.mark(); q.click(x0 + 100, y0 + 160 + 24 + 12)
+    require(r"proc: sdkdemo: action Selected\(8, 1\)", k, 15)
+    # The save dialog, in the app's window: type a name, Enter, and the app writes the file.
+    k = q.mark(); q.click(x0 + 179, y0 + 103)
+    require(r"proc: sdkdemo: save dialog", k, 15)
+    time.sleep(0.5)
+    for key in ["s", "a", "v", "e", "d", "dot", "t", "x", "t", "ret"]: q.mon(f"sendkey {key}", 0.25)
+    require(r"proc: sdkdemo: saved 4 byte\(s\) to /home/\w+/Library/Application Support/sdkdemo/saved\.txt \(read back Ok\(4\)\)", k, 20)
+    time.sleep(1.0); q.shot("sdk-app")
+    # Another window takes the focus: the app is in the background, and the clipboard is not its own.
+    k = q.mark(); q.mon("sendkey alt-tab", 0.5)
+    require(r"proc: sdkdemo: lifecycle Background", k, 15)
+    require(r"proc: sdkdemo: background clipboard: Err\(Acces\)", k, 15)
+    # Back to it: Alt-Tab goes through the windows in turn.
+    k = q.mark()
+    for _ in range(3):
+        q.mon("sendkey alt-tab", 0.5)
+        time.sleep(3)
+        if re.search(r"proc: sdkdemo: lifecycle Running", log()[k:]): break
+    require(r"proc: sdkdemo: lifecycle Running", k, 15)
+    # The person closes it.
+    k = q.mark(); q.mon("sendkey alt-f4", 0.3)
+    require(r"proc: sdkdemo: lifecycle Closing", k, 15)
+    require(r'wm: app window "SDK demo" gone|wm: closed app window "SDK demo"', k, 15)
+    q.click(100, 300)
+    q.run("display", r"out: [^\n]*app services: [1-9]\d* notification\(s\), [1-9]\d* clipboard use\(s\), [1-9]\d* appearance ask\(s\), 0 play\(s\)")
 
 
 def advanced_output(q, require):
