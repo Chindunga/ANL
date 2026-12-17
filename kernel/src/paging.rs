@@ -550,9 +550,9 @@ impl Space {
             }
         } else if populate {
             for i in 0..pages {
-                let Some(f) = try_frame() else { let _ = self.munmap(va, pages * 4096); return Err(Errno::NoMem); };
+                let Some(f) = try_frame() else { let _ = self.munmap(va, region_bytes); return Err(Errno::NoMem); };
                 self.pages.push(f);
-                *self.leaf_slot(va + i * 4096, false).ok().flatten().unwrap() = f | P | US | NX() | if write { RW } else { 0 };
+                *self.leaf_slot(va.checked_add(i.checked_mul(4096).ok_or(Errno::Inval)?).ok_or(Errno::Inval)?, false).ok().flatten().unwrap() = f | P | US | NX() | if write { RW } else { 0 };
             }
         }
         Ok(va)
@@ -597,7 +597,8 @@ impl Space {
     }
     pub fn munmap(&mut self, addr: u64, len: u64) -> Result<(), Errno> {
         if addr & 0xFFF != 0 || len == 0 || len > (1 << 38) { return Err(Errno::Inval); }
-        let end = addr + len.div_ceil(4096) * 4096;
+        let rounded = len.div_ceil(4096).checked_mul(4096).ok_or(Errno::Inval)?;
+        let end = addr.checked_add(rounded).ok_or(Errno::Inval)?;
         if !self.range_ok(addr, end) { return Err(Errno::Inval); }
         // Shared pages written through this mapping are noted before their entries go.
         let shared: Vec<(u32, u64, u64)> = self.vmas.iter().filter_map(|v| match v.kind { Kind::Shm(id) if v.start < end && v.end() > addr => Some((id, v.start.max(addr), v.end().min(end))), _ => None }).collect();
@@ -653,7 +654,8 @@ impl Space {
     /// Like `mprotect`, and `exec` makes private anonymous pages executable (and read-only: W^X).
     pub fn protect(&mut self, addr: u64, len: u64, write: bool, exec: bool) -> Result<(), Errno> {
         if addr & 0xFFF != 0 || len == 0 || len > (1 << 38) || (write && exec) { return Err(Errno::Inval); }
-        let end = addr + len.div_ceil(4096) * 4096;
+        let rounded = len.div_ceil(4096).checked_mul(4096).ok_or(Errno::Inval)?;
+        let end = addr.checked_add(rounded).ok_or(Errno::Inval)?;
         if !self.range_ok(addr, end) { return Err(Errno::Inval); }
         if exec {
             let mut p = addr;
@@ -760,15 +762,19 @@ impl Space {
     }
     /// Maps `count` 2 MiB pages of zeroed anonymous memory, 2 MiB aligned, allocated at once.
     pub fn mmap_huge(&mut self, count: u64, write: bool) -> Result<u64, Errno> {
-        let pages = count * sysabi::HUGE_PAGES;
-        if count == 0 || self.mapped + pages > self.map_limit || self.regions() >= sysabi::MMAP_MAX_REGIONS { return Err(Errno::NoMem); }
-        let start = self.find_gap(pages + 2 + sysabi::HUGE_PAGES).ok_or(Errno::NoMem)?;
-        let va = (start + 4096 + HUGE_BYTES - 1) & !(HUGE_BYTES - 1);
+        let pages = count.checked_mul(sysabi::HUGE_PAGES).ok_or(Errno::Inval)?;
+        let mapped = self.mapped.checked_add(pages).ok_or(Errno::NoMem)?;
+        let gap_pages = pages.checked_add(2).and_then(|n| n.checked_add(sysabi::HUGE_PAGES)).ok_or(Errno::Inval)?;
+        if count == 0 || mapped > self.map_limit || self.regions() >= sysabi::MMAP_MAX_REGIONS { return Err(Errno::NoMem); }
+        let start = self.find_gap(gap_pages).ok_or(Errno::NoMem)?;
+        let va = start.checked_add(4096).and_then(|n| n.checked_add(HUGE_BYTES - 1)).ok_or(Errno::Inval)? & !(HUGE_BYTES - 1);
+        let huge_bytes = count.checked_mul(HUGE_BYTES).ok_or(Errno::Inval)?;
+        let region_end = va.checked_add(huge_bytes).ok_or(Errno::Inval)?;
         self.vmas.try_reserve(3).map_err(|_| Errno::NoMem)?;
-        self.huge.try_reserve(count as usize).map_err(|_| Errno::NoMem)?;
-        for i in 0..count { self.pd_slot(va + i * HUGE_BYTES, true).ok_or(Errno::NoMem)?; }
+        self.huge.try_reserve(usize::try_from(count).map_err(|_| Errno::NoMem)?).map_err(|_| Errno::NoMem)?;
+        for i in 0..count { let p = va.checked_add(i.checked_mul(HUGE_BYTES).ok_or(Errno::Inval)?).ok_or(Errno::Inval)?; self.pd_slot(p, true).ok_or(Errno::NoMem)?; }
         let mut got: Vec<u64> = Vec::new();
-        got.try_reserve(count as usize).map_err(|_| Errno::NoMem)?;
+        got.try_reserve(usize::try_from(count).map_err(|_| Errno::NoMem)?).map_err(|_| Errno::NoMem)?;
         for _ in 0..count {
             let f = unsafe { alloc_zeroed(Layout::from_size_align(HUGE_BYTES as usize, HUGE_BYTES as usize).unwrap()) } as u64;
             if f == 0 {
@@ -778,15 +784,15 @@ impl Space {
             got.push(f);
         }
         for (i, f) in got.iter().enumerate() {
-            *self.pd_slot(va + i as u64 * HUGE_BYTES, false).unwrap() = f | P | US | PS | NX() | if write { RW } else { 0 };
+            *self.pd_slot(va.checked_add(u64::try_from(i).map_err(|_| Errno::Inval)?.checked_mul(HUGE_BYTES).ok_or(Errno::Inval)?).ok_or(Errno::Inval)?, false).unwrap() = f | P | US | PS | NX() | if write { RW } else { 0 };
             self.huge.push(*f);
         }
         let mk = |start, pages, kind, write| Vma { start, pages, write, kind, cow: false, exec: false };
         self.vmas.push(mk(va - 4096, 1, Kind::Guard, false));
         self.vmas.push(mk(va, pages, Kind::Huge, write));
-        self.vmas.push(mk(va + pages * 4096, 1, Kind::Guard, false));
+        self.vmas.push(mk(region_end, 1, Kind::Guard, false));
         self.vmas.sort_unstable_by_key(|v| v.start);
-        self.mapped += pages;
+        self.mapped = mapped;
         Ok(va)
     }
     /// Moves one present, owned page into the in-memory swap. Without `raw`, a page that does not shrink by a
@@ -809,7 +815,8 @@ impl Space {
     /// The caller makes sure no other thread of this space is running.
     pub fn pageout(&mut self, addr: u64, len: u64, raw: bool) -> Result<u64, Errno> {
         if addr & 0xFFF != 0 || len == 0 || len > (1 << 38) { return Err(Errno::Inval); }
-        let end = addr + len.div_ceil(4096) * 4096;
+        let rounded = len.div_ceil(4096).checked_mul(4096).ok_or(Errno::Inval)?;
+        let end = addr.checked_add(rounded).ok_or(Errno::Inval)?;
         if !self.range_ok(addr, end) { return Err(Errno::Inval); }
         let mut p = addr;
         let mut moved = 0;
@@ -825,7 +832,8 @@ impl Space {
     /// caller finishes with a shootdown and `finish_limbo`. Pages that do not compress are moved as well.
     pub fn pageout_limbo(&mut self, addr: u64, len: u64) -> Result<u64, Errno> {
         if addr & 0xFFF != 0 || len == 0 || len > (1 << 38) { return Err(Errno::Inval); }
-        let end = addr + len.div_ceil(4096) * 4096;
+        let rounded = len.div_ceil(4096).checked_mul(4096).ok_or(Errno::Inval)?;
+        let end = addr.checked_add(rounded).ok_or(Errno::Inval)?;
         if !self.range_ok(addr, end) { return Err(Errno::Inval); }
         let mut moved = 0;
         let mut p = addr;
@@ -968,7 +976,7 @@ impl Drop for Space {
 }
 
 /// True if the page at `p` overlaps a buffer that the kernel still has to read or write for a blocked program.
-fn pinned(pins: &[(u64, u64)], p: u64) -> bool { pins.iter().any(|&(a, l)| l != 0 && a < p + 4096 && a.saturating_add(l) > p) }
+fn pinned(pins: &[(u64, u64)], p: u64) -> bool { pins.iter().any(|&(a, l)| l != 0 && a < p.saturating_add(4096) && a.saturating_add(l) > p) }
 
 /// Unpacks a swapped page: 4096 bytes are stored as they are, anything shorter is LZ4.
 fn unpack(data: &[u8], out: &mut [u8]) -> bool {
