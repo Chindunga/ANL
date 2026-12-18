@@ -1,0 +1,61 @@
+name: Physical test installer image
+
+on:
+  push:
+    branches:
+      - "claude/hopeful-davinci-68plwu"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-installer:
+    name: Build and validate UEFI USB image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install image tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y dosfstools mtools fdisk
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+          targets: x86_64-unknown-none
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      # Diagnostic media has test accounts and serial tracing, but no private
+      # first-boot setup/recovery codes. Never upload those codes as artifacts.
+      - name: Build diagnostic installer
+        run: TEST_SERIAL=1 bash scripts/build-media.sh
+
+      - name: Validate disk and EFI payload
+        shell: bash
+        run: |
+          set -euo pipefail
+          image=target/aurora-install-test-serial.img
+          test -s "$image"
+          sfdisk --verify "$image"
+          mdir -i "$image@@1M" ::/EFI/BOOT
+          mcopy -i "$image@@1M" ::/EFI/BOOT/BOOTX64.EFI target/BOOTX64.EFI
+          test -s target/BOOTX64.EFI
+          file target/BOOTX64.EFI
+          sha256sum "$image" | tee target/aurora-install-test-serial.img.sha256
+
+      - name: Upload USB image (diagnostic build)
+        uses: actions/upload-artifact@v4
+        with:
+          name: auroraos-physical-test-image
+          path: |
+            target/aurora-install-test-serial.img
+            target/aurora-install-test-serial.img.sha256
+          if-no-files-found: error
+          retention-days: 7
