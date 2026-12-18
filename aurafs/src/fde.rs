@@ -349,9 +349,15 @@ mod tests {
             Cost { m_kib: 64, t: FDE_MAX_ITERATIONS + 1, p: 1 },
         ] {
             assert!(!sane_fde_cost(cost));
-            let slot = Slot { m_kib: cost.m_kib, t: cost.t, salt, wrapped: vec![0; WRAP] };
-            assert!(slot_key(b"password", &slot).is_none());
+            // Parallelism is not stored in the on-disk slot: it is fixed at 1 when
+            // reading a slot. Only reject costs that can actually be represented
+            // by the header here; the public formatter separately rejects p != 1.
+            if cost.p == 1 {
+                let slot = Slot { m_kib: cost.m_kib, t: cost.t, salt, wrapped: vec![0; WRAP] };
+                assert!(slot_key(b"password", &slot).is_none());
+            }
         }
+        assert!(Fde::format(RamDisk::new(8), b"password", Cost { m_kib: 64, t: 1, p: 2 }, 0).is_err());
         assert!(sane_fde_cost(Cost { m_kib: 64, t: 1, p: 1 }));
         assert!(sane_fde_cost(Cost { m_kib: FDE_MAX_MEMORY_KIB, t: FDE_MAX_ITERATIONS, p: 1 }));
     }
