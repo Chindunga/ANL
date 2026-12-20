@@ -139,7 +139,7 @@ fn resolve_scope_path(
 fn first_unit(dmar: &[u8]) -> Option<(u64, u8, Scope)> {
     if dmar.len() < 48 || &dmar[..4] != b"DMAR" { return None; }
     let host_bits = dmar[36].checked_add(1)?;
-    if host_bits < 32 { return None; }
+    if !(32..=64).contains(&host_bits) { return None; }
     let mut o = 48;
     while o + 4 <= dmar.len() {
         let ty = u16::from_le_bytes([dmar[o], dmar[o + 1]]);
