@@ -365,7 +365,7 @@ pub fn confine(bdf: (u8, u8, u8)) -> Result<Option<u16>, String> {
 /// Lets a confined device reach `[phys, phys + len)`.
 pub fn allow(bdf: (u8, u8, u8), phys: u64, len: u64, write: bool) -> bool {
     let g = UNIT.lock();
-    let Some(u) = g.as_ref() else { return true };
+    let Some(u) = g.as_ref() else { return !REQUIRED.load(Ordering::Acquire) };
     let Some(&(_, root, _)) = u.domains.iter().find(|d| d.0 == bdf) else { return !u.covers(bdf) };
     u.map(root, phys, len, write) && u.invalidate()
 }
@@ -385,7 +385,7 @@ pub fn deny(bdf: (u8, u8, u8), phys: u64, len: u64) -> bool {
 /// so their memory must not be reused yet.
 pub fn block(bdf: (u8, u8, u8)) -> bool {
     let mut g = UNIT.lock();
-    let Some(u) = g.as_mut() else { return true };
+    let Some(u) = g.as_mut() else { return !REQUIRED.load(Ordering::Acquire) };
     if !u.domains.iter().any(|d| d.0 == bdf) { return true; }
     let ok = u.set_context(bdf, None);
     if ok { u.domains.retain(|d| d.0 != bdf); }
