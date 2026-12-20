@@ -22,7 +22,10 @@ fn disk(path: &str) -> Shared<MemDisk> { Shared::new(MemDisk(std::fs::read(path)
 fn save(d: &Shared<MemDisk>, path: &str) { std::fs::write(path, &d.0.borrow().0).unwrap(); }
 fn pattern(n: usize, k: u32) -> Vec<u8> { (0..n as u32).map(|i| (i.wrapping_mul(k) % 251) as u8).collect() }
 fn testdata(name: &str) -> String {
-    let out = tmp(name);
+    // Tests run in parallel and several use the same image: give each call its own file,
+    // or one test can read another's half-written copy.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let out = tmp(&format!("{}-{}", name, NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     sh(&format!("gunzip -c {}/testdata/{}.raw.gz > {}", env!("CARGO_MANIFEST_DIR"), name, out));
     out
 }
