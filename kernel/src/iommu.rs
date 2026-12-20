@@ -148,7 +148,7 @@ fn first_unit(dmar: &[u8]) -> Option<(u64, u8, Scope)> {
         if len < 4 || o + len > dmar.len() { return None; }
         if ty == 0 && len >= 16 && u16::from_le_bytes([dmar[o + 6], dmar[o + 7]]) == 0 {
             let base = u64::from_le_bytes(dmar[o + 8..o + 16].try_into().ok()?);
-            if base == 0 || base & 0xFFF != 0 { return None; }
+            if base == 0 || base & 0xFFF != 0 || base >= (1u64 << 52) { return None; }
             let mut sc = Scope { all: dmar[o + 4] & 1 != 0, endpoints: Vec::new(), bridges: Vec::new(), bus_ranges: Vec::new() };
             // Device scopes: type, length, reserved (2), enumeration id, start bus, then
             // (device, function) path elements. Every bridge hop is checked against live PCI
@@ -244,7 +244,7 @@ impl Unit {
     fn unmap(&self, root: u64, phys: u64, len: u64) -> bool {
         if len == 0 { return false; }
         let Some(raw_end) = phys.checked_add(len) else { return false; };
-        if self.host_bits < 64 && raw_end > (1u64 << self.host_bits) { return false; }
+        if raw_end > (1u64 << 52) || (self.host_bits < 64 && raw_end > (1u64 << self.host_bits)) { return false; }
         let Some(end) = raw_end.checked_add(0xFFF).map(|v| v & !0xFFF) else { return false; };
         let mut a = phys & !0xFFF;
         while a < end {
@@ -450,7 +450,7 @@ pub fn faults() -> Vec<String> {
 
 pub fn report() -> Vec<String> {
     let g = UNIT.lock();
-    let Some(u) = g.as_ref() else { return alloc::vec![String::from("  iommu    off")] };
+    let Some(u) = g.as_ref() else { return alloc::vec![String::from(if REQUIRED.load(Ordering::Acquire) { "  iommu    required but unavailable; PCI driver DMA is blocked" } else { "  iommu    off" })] };
     let mut v = alloc::vec![format!("  iommu    VT-d at {:#x}, {} confined device(s), {} blocked DMA access(es) so far", u.base, u.domains.len(), u.faults)];
     for ((b, d, f), _, did) in &u.domains { v.push(format!("           {:02x}:{:02x}.{} in domain {}", b, d, f, did)); }
     v
