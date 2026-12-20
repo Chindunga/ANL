@@ -107,7 +107,7 @@ fn bridge_bus_range(bdf: (u8, u8, u8)) -> Option<(u8, u8)> {
 /// accepted only when every int Option<(u64, u8, Scope)> {
     if dmar.len() < 48 || &dmar[..4] != b"DMAR" { return None; }
     let host_bits = dmar[36].checked_add(1)?;
-    if host_bits < 32 { return None; }
+    if !(32..=64).contains(&host_bits) { return None; }
     let mut o = 48;
     while o + 4 <= dmar.len() {
         let ty = u16::from_le_bytes([dmar[o], dmar[o + 1]]);
@@ -298,7 +298,7 @@ pub fn init(dmar: Option<&[u8]>, ram_top: u64) -> String {
     flush(root, 4096);
     w64(base, RTADDR, root);
     if !u.command(SRTP) { return String::from("[warn] iommu: the unit did not take the root table"); }
-    u.invalidate();
+    if !u.invalidate() { return String::from("[warn] iommu: initial cache invalidation timed out"); }
     if !u.command(TE) { return String::from("[warn] iommu: the unit did not turn translation on"); }
     let covered = if u.scope.all { String::from("every PCI device") } else { format!("{} device(s), {} bridge(s)", u.scope.endpoints.len(), u.scope.bridges.len()) };
     let line = format!("[ ok ] iommu: VT-d {}.{} at {:#x} on ({}-level tables, {}-bit host addresses, covers {}, {}); ring-3 drivers' devices get their own domains",
@@ -351,7 +351,7 @@ pub fn allow(bdf: (u8, u8, u8), phys: u64, len: u64, write: bool) -> bool {
 /// returns true, which means both the leaf entries were cleared and the IOTLB invalidation completed.
 pub fn deny(bdf: (u8, u8, u8), phys: u64, len: u64) -> bool {
     let g = UNIT.lock();
-    let Some(u) = g.as_ref() else { return true };
+    let Some(u) = g.as_ref() else { return !REQUIRED.load(Ordering::Acquire) };
     let Some(&(_, root, _)) = u.domains.iter().find(|d| d.0 == bdf) else { return !u.covers(bdf) };
     u.unmap(root, phys, len) && u.invalidate()
 }
