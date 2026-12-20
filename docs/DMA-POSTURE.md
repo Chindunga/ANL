@@ -47,7 +47,7 @@ When a driver task ends (exit, crash or `end`):
 
 | Object | Owner | Freed when | Kernel access rule |
 |---|---|---|---|
-| DMA buffers | driver's `Space` (`dma` list) | normally when the `Space` drops, after quarantine; a failed grant is unmapped and freed only after its IOMMU leaves are cleared and IOTLB invalidation succeeds; otherwise it stays pinned until teardown | — |
+| DMA buffers | driver's `Space` (`dma` list) | normally when the `Space` drops, after quarantine; a failed grant's IOMMU leaves are revoked when possible, but its backing allocation remains pinned in the `Space` until driver teardown and quarantine (avoids reuse while a sibling CPU may hold a stale user TLB entry) | — |
 | Storage, network, sound, USB, character mailboxes | inside the driver's DMA buffers; must be page-aligned, physically contiguous and wholly inside them (checked at registration) | with the DMA buffers | only through `blk_with`/`nic_with`/`snd_with`/… under the `GRANTS` lock; `ended` removes the grant first, so no access after the driver ends |
 | Screen buffer (display drivers) | kernel (`SCREEN`) | never while the system runs | `owner` cleared in `ended` |
 | Device BARs | device | — | mapped into the driver only; MSI-X table pages cut out (`uirq::map_runs`) |
