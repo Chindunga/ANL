@@ -43,10 +43,12 @@ jobs:
       - name: Install media build tools
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y dosfstools mtools fdisk
+          sudo apt-get install --no-install-recommends -y dosfstools mtools fdisk qemu-system-x86 ovmf
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
       - name: Build and compile hardened UEFI kernel
         env:
           RUSTFLAGS: -Zstack-protector=strong -Zsanitizer=kcfi
         run: TEST_SERIAL=1 bash scripts/build-media.sh
+      - name: Exercise VT-d isolation in QEMU
+        run: ONLY=iommu RUN_BUILD=0 bash scripts/qemu-test.sh
