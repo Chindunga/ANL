@@ -369,6 +369,7 @@ impl Space {
         let len = u64::try_from(size).ok()?;
         let end = va.checked_add(len)?;
         if end > USER_END { return None; }
+        let next_offset = usize::try_from(end - DMA_BASE).ok()?;
         let new_total = self.dma_bytes.checked_add(size)?;
         self.dma.try_reserve(1).ok()?;
         let layout = Layout::from_size_align(size, 4096).ok()?;
@@ -393,7 +394,7 @@ impl Space {
         }
         self.dma.push((p, size, va));
         self.dma_bytes = new_total;
-        self.dma_next = usize::try_from(end - DMA_BASE).ok()?;
+        self.dma_next = next_offset;
         Some(p)
     }
     /// True only when the complete requested range belongs to one live DMA allocation.
