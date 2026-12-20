@@ -937,7 +937,7 @@ fn deliver(s: &mut Sched, i: usize, f: &mut Frame) {
     let sig = ready.trailing_zeros() as u64;
     let h = t.sig_handlers[sig as usize];
     if h <= sysabi::SIG_IGN { t.sig_pending &= !(1 << sig); return; }
-    let Some(sp) = t.sp() else { return };
+    let Some(sp) = t.sp_mut() else { return };
     let size = sysabi::SIGFRAME_BYTES;
     // Below the red zone, 16-byte aligned, with a zero return address under it.
     let Some(base) = f.rsp.checked_sub(128 + size).map(|b| b & !15) else { return };
@@ -1114,7 +1114,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                         f.rax = 0;
                         return rsp;
                     }
-                    let Some(sp) = s.tasks[cur].as_ref().unwrap().sp() else { f.rax = Errno::Fault.ret(); return rsp; };
+                    let Some(sp) = s.tasks[cur].as_mut().unwrap().sp_mut() else { f.rax = Errno::Fault.ret(); return rsp; };
                     let n = (f.r10 as usize / sysabi::TRACE_RECORD).min(sysabi::TRACE_RING + 1);
                     if n == 0 { f.rax = Errno::Inval.ret(); return rsp; }
                     if !sp.user_buffer(f.rdx, (n * sysabi::TRACE_RECORD) as u64, true) { f.rax = Errno::Fault.ret(); return rsp; }
@@ -1144,11 +1144,11 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             rsp
         }
         sysabi::SYS_POWER => {
-            let t = s.tasks[cur].as_ref().unwrap();
+            let t = s.tasks[cur].as_mut().unwrap();
             // The process (its leader's pid) is the client; the kernel and drivers are not clients.
             let (g, admin) = (t.group, t.uid == 0);
             if t.pid == 0 || t.idle || crate::udrv::granted(t.pid) { f.rax = Errno::Perm.ret(); return rsp; }
-            let sp = t.sp().unwrap();
+            let sp = t.sp_mut().unwrap();
             if f.rdi == sysabi::POWER_STATUS {
                 let (ptr, cap) = (f.rsi, f.rdx.min(crate::pwrport::ipc::STATUS_MAX as u64));
                 let mut buf = alloc::vec![0u8; cap as usize];
@@ -1193,13 +1193,13 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             rsp
         }
         sysabi::SYS_UNVEIL => {
-            let t = s.tasks[cur].as_ref().unwrap();
+            let t = s.tasks[cur].as_mut().unwrap();
             let g = t.group;
             let mut v = t.veil.as_deref().cloned().unwrap_or_default();
             let r = if f.rdi == 0 && f.rsi == 0 && f.rdx == 0 { if v.locked { Err(Errno::Perm) } else { v.locked = true; Ok(()) } }
             else if f.rsi == 0 || f.rsi > apppkg::VEIL_PATH_MAX as u64 || f.rdx > u8::MAX as u64 { Err(Errno::Inval) }
             else {
-                let Some(sp) = t.sp() else { f.rax = Errno::Fault.ret(); return rsp; };
+                let Some(sp) = t.sp_mut() else { f.rax = Errno::Fault.ret(); return rsp; };
                 if !sp.user_buffer(f.rdi, f.rsi, false) { f.rax = Errno::Fault.ret(); return rsp; }
                 let Some(b) = user_copy(sp, f.rdi, f.rsi) else { f.rax = Errno::Fault.ret(); return rsp; };
                 match core::str::from_utf8(&b) {
@@ -1221,7 +1221,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
         SYS_SAY => {
             let (ptr, len) = (f.rdi, f.rsi.min(4096));
             let t = s.tasks[cur].as_mut().unwrap();
-            let Some(sp) = t.sp() else { f.rax = u64::MAX; return rsp; };
+            let Some(sp) = t.sp_mut() else { f.rax = u64::MAX; return rsp; };
             if !sp.user_buffer(ptr, len, false) { f.rax = u64::MAX; return rsp; }
             let mut n = 0;
             while n < len {
@@ -1246,11 +1246,11 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
         // The kernel's own ABI version, so a program can never be told an older one than the calls it may use.
         SYS_CONSOLE_ABI => { f.rax = (CONSOLE_ABI.major as u64) << 32 | sysabi::ABI_MINOR as u64; rsp }
         sysabi::SYS_CALL_ASYNC => {
-            let t = s.tasks[cur].as_ref().unwrap();
+            let t = s.tasks[cur].as_mut().unwrap();
             if t.pid == 0 || t.idle || crate::udrv::granted(t.pid) { f.rax = Errno::Perm.ret(); return rsp; }
             let (ptr, len, h, tag) = (f.rdi, f.rsi, f.rdx as u32, f.r10 as u32);
             if len == 0 || len > REQUEST_MAX { f.rax = Errno::Inval.ret(); return rsp; }
-            let Some(sp) = t.sp() else { f.rax = Errno::Fault.ret(); return rsp; };
+            let Some(sp) = t.sp_mut() else { f.rax = Errno::Fault.ret(); return rsp; };
             if !sp.user_buffer(ptr, len, false) { f.rax = Errno::Fault.ret(); return rsp; }
             let g = t.group;
             if !crate::chan::is_message(g, h) { f.rax = (if crate::chan::chan_of(g, h).is_some() { Errno::Inval } else { Errno::BadF }).ret(); return rsp; }
@@ -1282,7 +1282,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             let t = s.tasks[cur].as_mut().unwrap();
             // Drivers get no console and no file system: only their device.
             if t.pid == 0 || crate::udrv::granted(t.pid) { f.rax = u64::MAX; return rsp; }
-            let valid = t.sp().is_some_and(|sp| {
+            let valid = t.sp_mut().is_some_and(|sp| {
                 if f.rax == SYS_READ {
                     f.rsi != 0 && f.rsi <= REPLY_MAX && sp.user_buffer(f.rdi, f.rsi, true)
                 } else {
@@ -1398,7 +1398,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             }
             let mut buf = [0u8; sysabi::MSG_MAX];
             {
-                let sp = s.tasks[cur].as_ref().unwrap().sp().unwrap();
+                let sp = s.tasks[cur].as_mut().unwrap().sp_mut().unwrap();
                 if !sp.user_buffer(ptr, len, false) { f.rax = Errno::Fault.ret(); return rsp; }
                 for i in 0..len as usize { buf[i] = unsafe { *(sp.translate(ptr + i as u64).unwrap() as *const u8) }; }
             }
@@ -1413,7 +1413,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
         sysabi::SYS_MSG_RECV => {
             let t = s.tasks[cur].as_mut().unwrap();
             if t.pid == 0 || t.idle || crate::udrv::granted(t.pid) { f.rax = Errno::Perm.ret(); return rsp; }
-            let Some(sp) = t.sp() else { f.rax = Errno::Fault.ret(); return rsp; };
+            let Some(sp) = t.sp_mut() else { f.rax = Errno::Fault.ret(); return rsp; };
             if !sp.user_buffer(f.rdi, f.rsi.max(1), true) { f.rax = Errno::Fault.ret(); return rsp; }
             if t.mcount == 0 {
                 if f.rdx == 0 { f.rax = Errno::Again.ret(); return rsp; }
@@ -1432,7 +1432,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             let nr = f.rax;
             let (group, ok, pid, uid) = { let t = s.tasks[cur].as_ref().unwrap(); (t.group, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid), t.group, t.uid) };
             if !ok { f.rax = Errno::Perm.ret(); return rsp; }
-            let Some(sp) = s.tasks[cur].as_ref().unwrap().sp() else { f.rax = Errno::Fault.ret(); return rsp; };
+            let Some(sp) = s.tasks[cur].as_mut().unwrap().sp_mut() else { f.rax = Errno::Fault.ret(); return rsp; };
             match nr {
                 sysabi::SYS_CHAN_CREATE | sysabi::SYS_PIPE_CREATE => {
                     if !sp.user_buffer(f.rdi, 8, true) { f.rax = Errno::Fault.ret(); return rsp; }
@@ -1534,10 +1534,10 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             rsp
         }
         sysabi::SYS_GETRANDOM => {
-            let t = s.tasks[cur].as_ref().unwrap();
+            let t = s.tasks[cur].as_mut().unwrap();
             if t.pid == 0 || t.idle || crate::udrv::granted(t.pid) { f.rax = Errno::Perm.ret(); return rsp; }
             if f.rsi == 0 || f.rsi > sysabi::RANDOM_MAX { f.rax = Errno::Inval.ret(); return rsp; }
-            let Some(sp) = t.sp() else { f.rax = Errno::Fault.ret(); return rsp; };
+            let Some(sp) = t.sp_mut() else { f.rax = Errno::Fault.ret(); return rsp; };
             if !sp.user_buffer(f.rdi, f.rsi, true) { f.rax = Errno::Fault.ret(); return rsp; }
             // From the kernel's ChaCha20 generator, seeded from the CPU generator and the entropy pool.
             let mut buf = [0u8; sysabi::RANDOM_MAX as usize];
@@ -1594,7 +1594,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             let Some(l) = leader else { f.rax = 0; return rsp; };
             let n = l.args.len().min(f.rsi as usize);
             if n > 0 {
-                let Some(sp) = t.sp() else { f.rax = Errno::Fault.ret(); return rsp; };
+                let Some(sp) = t.sp_mut() else { f.rax = Errno::Fault.ret(); return rsp; };
                 if !sp.user_buffer(f.rdi, n as u64, true) { f.rax = Errno::Fault.ret(); return rsp; }
                 for (k, b) in l.args[..n].iter().enumerate() { unsafe { *(sp.translate_w(f.rdi + k as u64).unwrap() as *mut u8) = *b; } }
             }
@@ -1642,7 +1642,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
         sysabi::SYS_SIGRETURN => {
             let t = s.tasks[cur].as_mut().unwrap();
             if !t.in_handler || t.share != 0 { f.rax = Errno::Inval.ret(); return rsp; }
-            let Some(sp) = t.sp() else { f.rax = Errno::Fault.ret(); return rsp; };
+            let Some(sp) = t.sp_mut() else { f.rax = Errno::Fault.ret(); return rsp; };
             let (addr, size) = (f.rdi, sysabi::SIGFRAME_BYTES);
             if !sp.user_buffer(addr, size, false) { f.rax = Errno::Fault.ret(); return rsp; }
             let mut raw = [0u8; sysabi::SIGFRAME_BYTES as usize];
@@ -1685,7 +1685,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             rsp
         }
         sysabi::SYS_SVC_REPORT => {
-            let t = s.tasks[cur].as_ref().unwrap();
+            let t = s.tasks[cur].as_mut().unwrap();
             if !is_init(t.pid) || t.share != 0 { f.rax = Errno::Perm.ret(); return rsp; }
             let detail = match f.rdx { sysabi::SVC_TABLE => false, sysabi::SVC_DETAIL => true, _ => { f.rax = Errno::Inval.ret(); return rsp; } };
             if f.rsi as usize > if detail { sysabi::SVC_DETAIL_MAX } else { sysabi::SVC_REPORT_MAX } { f.rax = Errno::TooBig.ret(); return rsp; }
@@ -1901,7 +1901,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             if t.pid == 0 || t.idle || crate::udrv::granted(t.pid) { f.rax = Errno::Perm.ret(); return rsp; }
             let Some((start, len)) = t.sp().and_then(|sp| sp.files.iter().find(|(s, _, _)| *s == f.rdi).map(|(s, n, _)| (*s, *n))) else { f.rax = Errno::Inval.ret(); return rsp; };
             // Pages swapped to disk come back first (a Fault here restarts the call once they are in).
-            if !t.sp().is_some_and(|sp| sp.user_buffer(start, len, false)) { f.rax = Errno::Fault.ret(); return rsp; }
+            if !t.sp_mut().is_some_and(|sp| sp.user_buffer(start, len, false)) { f.rax = Errno::Fault.ret(); return rsp; }
             t.req = (start, len, 0, 0);
             t.svc = 11;
             t.taken = false;
@@ -2025,7 +2025,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             let nr = f.rax;
             let (me, ok) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid)) };
             if !ok { f.rax = Errno::Perm.ret(); return rsp; }
-            let readable = |s: &Sched, ptr: u64, len: u64| s.tasks[cur].as_ref().unwrap().sp().is_some_and(|sp| sp.user_buffer(ptr, len, false));
+            let readable = |s: &mut Sched, ptr: u64, len: u64| s.tasks[cur].as_mut().unwrap().sp_mut().is_some_and(|sp| sp.user_buffer(ptr, len, false));
             let req = match nr {
                 sysabi::SYS_MMAP => {
                     let (hint, len, prot, flags, obj, extra) = (f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9);
@@ -2487,7 +2487,17 @@ mod elf;
 impl elf::Target for Space {
     fn map(&mut self, va: u64, writable: bool, exec: bool) -> Result<(), &'static str> { self.map_user(va, writable, exec) }
     fn write(&mut self, va: u64, data: &[u8]) -> Result<(), &'static str> { copy_in(self, va, data) }
-    fn writable(&self, va: u64, len: u64) -> bool { self.user_buffer(va, len, true) }
+    fn writable(&self, va: u64, len: u64) -> bool {
+        if len == 0 { return true; }
+        let Some(last) = va.checked_add(len - 1) else { return false; };
+        if va < USER_BASE || last >= USER_END { return false; }
+        let mut page = va & !0xFFF;
+        while page <= last {
+            if self.translate_w(page).is_none() { return false; }
+            page += 4096;
+        }
+        true
+    }
     fn seal(&mut self, va: u64, len: u64) { self.seal_readonly(va, len) }
 }
 
