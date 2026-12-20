@@ -258,7 +258,7 @@ fn nic_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
     let is_nic = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.nic && g.probe_base.is_none()));
     let ok = core::cell::Cell::new(false);
     proc::answer(pid, |sp| {
-        if !is_nic || op != 0 || va % 4096 != 0 || va < DMA_BASE || va + BYTES as u64 > DMA_BASE + sp.dma_bytes as u64 { return (u64::MAX, None); }
+        if !is_nic || op != 0 || va % 4096 != 0 || !sp.dma_contains(va, BYTES as u64) { return (u64::MAX, None); }
         let Some(base) = sp.translate(va) else { return (u64::MAX, None) };
         for i in 1..PAGES as u64 {
             if sp.translate(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
@@ -600,7 +600,7 @@ pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(S
                     let Some(size) = pages.checked_mul(4096) else { return (0, None); };
                     let Some(total) = sp.dma_bytes.checked_add(size) else { return (0, None); };
                     if total > DMA_LIMIT { return (0, None); }
-                    let Some(va) = (sp.dma_bytes as u64).checked_add(DMA_BASE) else { return (0, None); };
+                    let Some(va) = (sp.dma_next as u64).checked_add(DMA_BASE) else { return (0, None); };
                     match sp.map_dma(va, pages) {
                         // The device's IOMMU domain gets the buffer before the driver learns of it.
                         // If installation fails, clear any partial IOMMU leaves and invalidate before
