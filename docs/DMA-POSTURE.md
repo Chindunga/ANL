@@ -47,7 +47,7 @@ When a driver task ends (exit, crash or `end`):
 
 | Object | Owner | Freed when | Kernel access rule |
 |---|---|---|---|
-| DMA buffers | driver's `Space` (`dma` list) | only when the `Space` drops, after quarantine; `munmap`, `mprotect` and swap never touch them (outside the mmap range, not in the page list) | — |
+| DMA buffers | driver's `Space` (`dma` list) | normally when the `Space` drops, after quarantine; a failed grant is unmapped and freed only after its IOMMU leaves are cleared and IOTLB invalidation succeeds; otherwise it stays pinned until teardown | — |
 | Storage, network, sound, USB, character mailboxes | inside the driver's DMA buffers; must be page-aligned, physically contiguous and wholly inside them (checked at registration) | with the DMA buffers | only through `blk_with`/`nic_with`/`snd_with`/… under the `GRANTS` lock; `ended` removes the grant first, so no access after the driver ends |
 | Screen buffer (display drivers) | kernel (`SCREEN`) | never while the system runs | `owner` cleared in `ended` |
 | Device BARs | device | — | mapped into the driver only; MSI-X table pages cut out (`uirq::map_runs`) |
@@ -82,4 +82,6 @@ AuroraOS does **not** claim:
 | Unbound devices in pass-through | C1 on hostile devices | Default-deny domain for unbound devices |
 | No policy refused a DMA driver when no IOMMU is present | R-04 | **Done 2026-12-16 for driver packages:** `iommu=required` in `/system/drivers/dma-policy` (admin only) keeps network and display packages off without an IOMMU (QEMU tested, `iommu` suite). Built-in storage, USB and sound drivers still start: the machine must boot |
 | Domain page tables of an ended driver are not freed (bounded by 3 restarts per device) | minor leak | Free them after a confirmed block |
+| PCI bridge ancestry is not resolved | ring-3 drivers behind bridge scopes are refused | Resolve the live PCI topology and validate every path element before admitting them |
+| IOMMU invalidation failure during a failed DMA grant | backing allocation could still be reachable through stale IOTLB state | Keep the allocation pinned; retry/block the device before releasing it (implemented fail-safe) |
 | One remapping unit only | multi-unit platforms unprotected | Parse every DRHD |
