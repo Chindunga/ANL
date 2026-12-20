@@ -603,9 +603,17 @@ pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(S
                     let Some(va) = (sp.dma_bytes as u64).checked_add(DMA_BASE) else { return (0, None); };
                     match sp.map_dma(va, pages) {
                         // The device's IOMMU domain gets the buffer before the driver learns of it.
-                        // (The i8042 does no DMA: its buffer is shared with the kernel alone.)
+                        // If installation fails, clear any partial IOMMU leaves and invalidate before
+                        // releasing the physical pages. If invalidation fails, keep the allocation pinned
+                        // in the address space until the device is stopped and its domain is blocked.
                         Some(p) if platform || crate::iommu::allow((bus, dev, func), p, size as u64, true) => (va, None),
-                        _ => (0, None),
+                        Some(p) => {
+                            if crate::iommu::deny((bus, dev, func), p, size as u64) {
+                                let _ = sp.unmap_dma(va);
+                            }
+                            (0, None)
+                        }
+                        None => (0, None),
                     }
                 });
             }
