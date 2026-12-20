@@ -16,6 +16,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 use crate::klock::Mutex;
 
 const VER: u64 = 0x00;
@@ -53,6 +54,9 @@ struct Unit {
 }
 
 static UNIT: Mutex<Option<Unit>> = Mutex::new(None);
+/// Set when firmware advertises DMAR, even if the table or hardware cannot be initialized.
+/// Drivers must not silently fall back to unrestricted DMA in that case.
+static DMAR_PRESENT: AtomicBool = AtomicBool::new(false);
 /// A present DMAR table makes DMA isolation mandatory. If parsing or hardware setup fails,
 /// ring-3 device drivers remain stopped rather than silently running without an IOMMU.
 static REQUIRED: AtomicBool = AtomicBool::new(false);
