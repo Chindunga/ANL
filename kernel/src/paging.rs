@@ -191,9 +191,12 @@ pub fn image_permissions_match(image: &Image<'_>) -> bool {
 
 /// Identity-maps device memory (uncached), e.g. 64-bit PCI BARs.
 pub fn map_mmio(phys: u64, len: u64) {
+    if len == 0 { return; }
+    let Some(raw_end) = phys.checked_add(len) else { return; };
+    let Some(end) = raw_end.checked_add((2 << 20) - 1).map(|v| v & !((2 << 20) - 1)) else { return; };
     let root = kernel_root();
     let mut a = phys & !((2 << 20) - 1);
-    while a < phys + len {
+    while a < end {
         let pdpt = next(table(root), ((a >> 39) & 511) as usize, 0);
         let pd = next(pdpt, ((a >> 30) & 511) as usize, 0);
         let i = ((a >> 21) & 511) as usize;
@@ -205,7 +208,7 @@ pub fn map_mmio(phys: u64, len: u64) {
 }
 
 /// A process address space: kernel half shared (supervisor-only), user slot private.
-pub struct Space { pub root: u64, pages: Vec<u64>, tables: Vec<u64>, dma: Vec<(u64, usize)>, pub dma_bytes: usize, vmas: Vec<Vma>, pub mapped: u64, pub mmap_base: u64, huge: Vec<u64>, swapped: BTreeMap<u64, Slot>,
+pub struct Space { pub root: u64, pages: Vec<u64>, tables: Vec<u64>, dma: Vec<(u64, usize, u64)>, pub dma_bytes: usize, vmas: Vec<Vma>, pub mapped: u64, pub mmap_base: u64, huge: Vec<u64>, swapped: BTreeMap<u64, Slot>,
     /// While set (other threads may be running), frames and huge pages that leave the space are kept in `later` until a TLB shootdown has been done.
     pub defer: bool, later: Vec<u64>, later_huge: Vec<u64>, later_shm: Vec<u32>,
     /// File mappings that `msync` writes back: start address, length in bytes, path.
@@ -360,13 +363,49 @@ impl Space {
     /// Physically contiguous zeroed memory for device DMA, mapped at `va`.
     /// Returns its physical address; freed with the address space.
     pub fn map_dma(&mut self, va: u64, pages: usize) -> Option<u64> {
-        let size = pages * 4096;
-        let p = unsafe { alloc_zeroed(Layout::from_size_align(size, 4096).ok()?) } as u64;
+        if pages == 0 || va & 0xFFF != 0 { return None; }
+        let size = pages.checked_mul(4096)?;
+        let len = u64::try_from(size).ok()?;
+        let end = va.checked_add(len)?;
+        if va < USER_BASE || end > USER_END { return None; }
+        let new_total = self.dma_bytes.checked_add(size)?;
+        self.dma.try_reserve(1).ok()?;
+        let layout = Layout::from_size_align(size, 4096).ok()?;
+        let p = unsafe { alloc_zeroed(layout) } as u64;
         if p == 0 { return None; }
-        self.dma.push((p, size));
-        self.dma_bytes += size;
-        self.map_shared(va, p, size as u64);
+        let mut mapped = 0usize;
+        while mapped < pages {
+            // `end` was checked above, so every page VA in this loop is representable.
+            let page_va = va + mapped as u64 * 4096;
+            let slot = match self.leaf_slot(page_va, true) {
+                Ok(Some(slot)) if *slot & P == 0 => slot,
+                _ => {
+                    for i in 0..mapped {
+                        if let Ok(Some(slot)) = self.leaf_slot(va + i as u64 * 4096, false) { *slot = 0; }
+                    }
+                    unsafe { alloc::alloc::dealloc(p as *mut u8, layout); }
+                    return None;
+                }
+            };
+            *slot = (p + mapped as u64 * 4096) | P | RW | US | NX();
+            mapped += 1;
+        }
+        self.dma.push((p, size, va));
+        self.dma_bytes = new_total;
         Some(p)
+    }
+    /// Removes a DMA allocation only after its IOMMU mapping has been revoked and invalidated.
+    pub fn unmap_dma(&mut self, va: u64) -> bool {
+        let Some(i) = self.dma.iter().position(|(_, _, mapped_va)| *mapped_va == va) else { return false; };
+        let (p, size, _) = self.dma.swap_remove(i);
+        let layout = Layout::from_size_align(size, 4096).expect("DMA layout was validated at allocation");
+        let pages = size / 4096;
+        for n in 0..pages {
+            if let Ok(Some(slot)) = self.leaf_slot(va + n as u64 * 4096, false) { *slot = 0; }
+        }
+        self.dma_bytes = self.dma_bytes.saturating_sub(size);
+        unsafe { alloc::alloc::dealloc(p as *mut u8, layout); }
+        true
     }
     /// Kernel address of a mapped, user-writable byte.
     pub fn translate_w(&self, va: u64) -> Option<u64> {
@@ -432,7 +471,7 @@ impl Space {
         }
         None
     }
-    pub fn user_buffer(&self, ptr: u64, len: u64, write: bool) -> bool {
+    pub fn user_buffer(&mut self, ptr: u64, len: u64, write: bool) -> bool {
         if len == 0 { return true; }
         let Some(last) = ptr.checked_add(len - 1) else { return false; };
         if ptr < USER_BASE || last >= USER_END { return false; }
@@ -440,24 +479,20 @@ impl Space {
         // can use a fresh buffer. Callers hold the scheduler lock, which serialises this with faults.
         if !self.vmas.is_empty() && (MMAP_START..MMAP_LIMIT).contains(&ptr) {
             // The scheduler lock (held by every caller) serialises this with all other users of the space.
-            #[allow(invalid_reference_casting)]
-            let me = unsafe { &mut *(self as *const Space as *mut Space) };
             let mut p = ptr & !0xFFF;
             // Stop at the first page that cannot be filled: the buffer is refused anyway, and a huge length
             // must not keep every CPU waiting on this lock while millions of pages are tried.
             while p <= last {
-                if !matches!(me.fault_in(p, write, false), Fault::Mapped) { break; }
+                if !matches!(self.fault_in(p, write, false), Fault::Mapped) { break; }
                 p += 4096;
             }
         }
         // Pages swapped out meanwhile come back: from memory now, from disk through the kernel task (the page is
         // then wanted, and the call fails with Fault and restarts once it is in).
         if !self.swapped.is_empty() {
-            #[allow(invalid_reference_casting)]
-            let me = unsafe { &mut *(self as *const Space as *mut Space) };
             let mut p = ptr & !0xFFF;
             while p <= last {
-                if me.swapped.contains_key(&p) && !matches!(me.fault_in(p, write, false), Fault::Mapped) { return false; }
+                if self.swapped.contains_key(&p) && !matches!(self.fault_in(p, write, false), Fault::Mapped) { return false; }
                 p += 4096;
             }
         }
@@ -970,7 +1005,7 @@ impl Drop for Space {
         self.swapped.clear();
         self.flush_later();
         for f in self.pages.drain(..).chain(self.tables.drain(..)) { free_frame(f); }
-        for (p, size) in self.dma.drain(..) { unsafe { alloc::alloc::dealloc(p as *mut u8, Layout::from_size_align(size, 4096).unwrap()) } }
+        for (p, size, _) in self.dma.drain(..) { unsafe { alloc::alloc::dealloc(p as *mut u8, Layout::from_size_align(size, 4096).unwrap()) } }
         free_frame(self.root);
     }
 }
