@@ -59,9 +59,10 @@ covered by the quarantine above.
 
 ## Claims
 
-AuroraOS claims, **only with VT-d covering all PCI devices**, that a device
-driven by a ring-3 driver cannot read or write memory outside that driver's
-DMA buffers. This claim is QEMU-tested, not hardware-validated.
+AuroraOS claims, **only for a ring-3-driven PCI function with proven DMAR coverage**
+(`INCLUDE_PCI_ALL`, a resolved endpoint path, or a validated bridge scope),
+that the device cannot read or write memory outside that driver's DMA buffers.
+This claim is QEMU-tested, not hardware-validated.
 
 AuroraOS does **not** claim:
 
