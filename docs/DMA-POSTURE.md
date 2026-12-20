@@ -7,10 +7,10 @@ what AuroraOS claims and does not claim. Code: `kernel/src/iommu.rs`,
 
 ## Configurations
 
-| | Intel VT-d present and covering the device (DMAR `INCLUDE_PCI_ALL` or a proven endpoint scope) | No IOMMU, AMD-Vi, or device outside a proven DMAR scope |
+| | Intel VT-d present and covering the device (`INCLUDE_PCI_ALL`, a resolved endpoint path, or a validated bridge bus range) | No IOMMU, AMD-Vi, or device outside a proven DMAR scope |
 |---|---|---|
 | Device of a ring-3 driver | Own domain. It reaches only the driver's DMA buffers (and, for display drivers, the screen buffer), mapped IOVA = physical | **Any physical memory** if the driver is allowed to start; the device is limited only by the driver's honesty and the device's correctness |
-| Driver admission | Starts only after the kernel proves DMAR coverage and installs its own domain | With an active VT-d unit but no proven scope, driver start is refused. With no supported IOMMU, existing policy applies; `iommu=required` blocks selected packages |
+| Driver admission | Starts only after the kernel proves DMAR coverage and installs its own domain | With a DMAR table present but no usable VT-d unit, or with no proven device scope, ring-3 driver start is refused. With no DMAR table, existing policy applies; `iommu=required` blocks selected packages |
 | Device of an in-kernel driver (ATA PIO, legacy) | Pass-through or identity: all RAM | All RAM |
 | Unbound device | Pass-through: all RAM | All RAM |
 | After its driver ends | Bus mastering off and context entry cleared; further DMA is blocked and logged as a fault | Bus mastering off only |
@@ -67,7 +67,7 @@ AuroraOS does **not** claim:
 
 - protection against a malicious or faulty device without an IOMMU;
 - protection against forged MSIs (no interrupt remapping);
-- devices behind bridge sub-hierarchies not yet resolved from PCI topology: those devices are deliberately not admitted as ring-3 drivers when VT-d is active;
+- malformed or inconsistent PCI bridge paths: those scopes are not accepted, and ring-3 driver admission remains fail-closed;
 - protection against DMA by devices of in-kernel drivers or unbound devices
   (they stay in pass-through);
 - protection before the kernel takes over (firmware and boot-time DMA);
@@ -82,6 +82,6 @@ AuroraOS does **not** claim:
 | Unbound devices in pass-through | C1 on hostile devices | Default-deny domain for unbound devices |
 | No policy refused a DMA driver when no IOMMU is present | R-04 | **Done 2026-12-16 for driver packages:** `iommu=required` in `/system/drivers/dma-policy` (admin only) keeps network and display packages off without an IOMMU (QEMU tested, `iommu` suite). Built-in storage, USB and sound drivers still start: the machine must boot |
 | Domain page tables of an ended driver are not freed (bounded by 3 restarts per device) | minor leak | Free them after a confirmed block |
-| PCI bridge ancestry is not resolved | ring-3 drivers behind bridge scopes are refused | Resolve the live PCI topology and validate every path element before admitting them |
+| PCI bridge path resolution depends on live firmware bus numbering | malformed or inconsistent paths may prevent a device from starting | Add platform tests for multi-hop and nested bridge scopes; keep unresolved paths fail-closed |
 | IOMMU invalidation failure during a failed DMA grant | backing allocation could still be reachable through stale IOTLB state | Keep the allocation pinned; retry/block the device before releasing it (implemented fail-safe) |
 | One remapping unit only | multi-unit platforms unprotected | Parse every DRHD |
