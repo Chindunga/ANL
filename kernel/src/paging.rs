@@ -191,9 +191,12 @@ pub fn image_permissions_match(image: &Image<'_>) -> bool {
 
 /// Identity-maps device memory (uncached), e.g. 64-bit PCI BARs.
 pub fn map_mmio(phys: u64, len: u64) {
+    if len == 0 { return; }
+    let Some(raw_end) = phys.checked_add(len) else { return; };
+    let Some(end) = raw_end.checked_add((2 << 20) - 1).map(|v| v & !((2 << 20) - 1)) else { return; };
     let root = kernel_root();
     let mut a = phys & !((2 << 20) - 1);
-    while a < phys + len {
+    while a < end {
         let pdpt = next(table(root), ((a >> 39) & 511) as usize, 0);
         let pd = next(pdpt, ((a >> 30) & 511) as usize, 0);
         let i = ((a >> 21) & 511) as usize;
@@ -360,12 +363,16 @@ impl Space {
     /// Physically contiguous zeroed memory for device DMA, mapped at `va`.
     /// Returns its physical address; freed with the address space.
     pub fn map_dma(&mut self, va: u64, pages: usize) -> Option<u64> {
-        let size = pages * 4096;
-        let p = unsafe { alloc_zeroed(Layout::from_size_align(size, 4096).ok()?) } as u64;
+        if pages == 0 { return None; }
+        let size = pages.checked_mul(4096)?;
+        let new_total = self.dma_bytes.checked_add(size)?;
+        self.dma.try_reserve(1).ok()?;
+        let layout = Layout::from_size_align(size, 4096).ok()?;
+        let p = unsafe { alloc_zeroed(layout) } as u64;
         if p == 0 { return None; }
-        self.dma.push((p, size));
-        self.dma_bytes += size;
         self.map_shared(va, p, size as u64);
+        self.dma.push((p, size));
+        self.dma_bytes = new_total;
         Some(p)
     }
     /// Kernel address of a mapped, user-writable byte.
