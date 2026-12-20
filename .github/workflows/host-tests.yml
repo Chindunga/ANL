@@ -40,15 +40,13 @@ jobs:
         uses: dtolnay/rust-toolchain@nightly
         with:
           components: rust-src
+      - name: Install media build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y dosfstools mtools fdisk
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
-      - name: Compile hardened UEFI kernel
+      - name: Build and compile hardened UEFI kernel
         env:
           RUSTFLAGS: -Zstack-protector=strong -Zsanitizer=kcfi
-        run: |
-          cargo check --release --locked -p aurora-kernel \
-            --target kernel/x86_64-aurora-uefi.json \
-            --target-dir target/security-kernel-check \
-            -Zbuild-std=core,alloc \
-            -Zbuild-std-features=compiler-builtins-mem \
-            -Zjson-target-spec
+        run: TEST_SERIAL=1 bash scripts/build-media.sh
