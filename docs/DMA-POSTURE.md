@@ -86,3 +86,6 @@ AuroraOS does **not** claim:
 | IOMMU invalidation failure during a failed DMA grant | backing allocation could still be reachable through stale IOTLB state | Keep the allocation pinned; retry/block the device before releasing it (implemented fail-safe) |
 | Firmware advertises DMAR but VT-d cannot initialize | unrestricted DMA fallback could bypass the advertised protection | Refuse PCI ring-3 driver admission (implemented fail-closed) |
 | One remapping unit only | multi-unit platforms unprotected | Parse every DRHD |
+
+
+DMA allocation addresses use a monotonic per-address-space cursor. Mailbox registration validates the requested span against one live allocation, not merely the aggregate byte count, so a failed grant or reclaimed hole cannot authorize an adjacent or stale buffer.
