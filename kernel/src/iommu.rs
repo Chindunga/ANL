@@ -1,15 +1,14 @@
 //! Intel VT-d DMA remapping: confines the devices of ring-3 drivers to their own DMA memory.
 //!
-//! When the ACPI DMAR table names a remapping unit that covers every PCI device (INCLUDE_PCI_ALL), the kernel
-//! installs a root table in which every device is in pass-through (or, without hardware pass-through, in an
-//! identity domain over all RAM), so the in-kernel drivers work as before. A device the kernel hands to a ring-3
-//! driver moves to a domain of its own that maps nothing; each DMA buffer the driver gets (`dma`) and, for display
-//! drivers, the screen buffer are added to it with I/O virtual address = physical address, so drivers need no
-//! change. When the driver ends, the device's entry is cleared: any DMA it still attempts is blocked and
-//! reported as a fault. Faults are read from the fault recording registers on every pass of the desktop loop.
+//! When the ACPI DMAR table names a remapping unit for segment 0, the kernel installs a root table in which
+//! unconfined devices use pass-through (or, without hardware pass-through, an identity domain over all RAM).
+//! Ring-3 devices are confined only when INCLUDE_PCI_ALL, an explicit endpoint scope, or a validated bridge
+//! sub-hierarchy scope proves that the unit translates their requester IDs. Each confined device gets an empty
+//! domain; its DMA buffers and (for display drivers) the screen buffer are mapped with I/O virtual address =
+//! physical address. When the driver ends, its context entry is cleared and DMA is blocked.
 //!
-//! Limits: one remapping unit (segment 0, INCLUDE_PCI_ALL); no interrupt remapping, no queued invalidation
-//! (register-based invalidation only), no ATS/PASID; in-kernel drivers keep full access.
+//! Limits: one remapping unit for segment 0 (no multi-DRHD routing); no interrupt remapping, no queued
+//! invalidation (register-based invalidation only), no ATS/PASID; in-kernel drivers keep full access.
 use alloc::alloc::{alloc_zeroed, Layout};
 use alloc::format;
 use alloc::string::String;
