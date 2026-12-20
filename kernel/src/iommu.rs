@@ -110,6 +110,7 @@ fn resolve_scope_path(
     if path.is_empty() || path.len() % 2 != 0 || (kind != 1 && kind != 2) { return None; }
     let hops = path.len() / 2;
     let mut bus = start_bus;
+    let mut parent_subordinate: Option<u8> = None;
     for (index, pair) in path.chunks_exact(2).enumerate() {
         let dev = pair[0];
         let func = pair[1];
@@ -118,10 +119,13 @@ fn resolve_scope_path(
         let final_hop = index + 1 == hops;
         if kind == 2 || !final_hop {
             let (secondary, subordinate) = bridge_range(bdf)?;
+            if parent_subordinate.is_some_and(|limit| bus > limit || subordinate > limit) { return None; }
             scope.bridges.push(bdf);
             if kind == 2 && final_hop { scope.bus_ranges.push((secondary, subordinate)); }
+            parent_subordinate = Some(subordinate);
             bus = secondary;
         } else {
+            if parent_subordinate.is_some_and(|limit| bus > limit) { return None; }
             scope.endpoints.push(bdf);
         }
     }
@@ -143,9 +147,8 @@ fn first_unit(dmar: &[u8]) -> Option<(u64, u8, Scope)> {
             if base == 0 || base & 0xFFF != 0 { return None; }
             let mut sc = Scope { all: dmar[o + 4] & 1 != 0, endpoints: Vec::new(), bridges: Vec::new(), bus_ranges: Vec::new() };
             // Device scopes: type, length, reserved (2), enumeration id, start bus, then
-            // (device, function) path elements. We currently accept only a single-hop endpoint.
-            // Multi-hop endpoints and bridge sub-hierarchies are deliberately not inferred: without
-            // resolving the live PCI bridge topology they cannot be proven to belong to this unit.
+            // (device, function) path elements. Every bridge hop is checked against live PCI
+            // primary/secondary/subordinate bus registers before its endpoint or subtree is trusted.
             let mut p = o.checked_add(16)?;
             let end = o.checked_add(len)?;
             while p < end {
@@ -171,7 +174,8 @@ impl Unit {
     /// Whether the unit is proven to translate this device's DMA. Bridge ranges come only from
     /// validated DMAR paths whose live PCI bridge bus registers form a consistent ancestry chain.
     fn covers(&self, bdf: (u8, u8, u8)) -> bool {
-        self.scope.all || self.scope.endpoints.contains(&bdf) || self.scope.bus_ranges.iter().any(|&(first, last)| (first..=last).contains(&bdf.0))
+        self.scope.all || self.scope.endpoints.contains(&bdf) || self.scope.bridges.contains(&bdf)
+            || self.scope.bus_ranges.iter().any(|&(first, last)| (first..=last).contains(&bdf.0))
     }
 
     fn sl_pass(&self) -> bool { self.ecap & (1 << 6) != 0 }
