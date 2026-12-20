@@ -54,6 +54,6 @@ jobs:
       - name: Build and compile hardened UEFI kernel
         env:
           RUSTFLAGS: -Zstack-protector=strong -Zsanitizer=kcfi
-        run: TEST_SERIAL=1 bash scripts/build-media.sh
+        run: TEST_SERIAL=1 bash -x scripts/build-media.sh
       - name: Exercise VT-d isolation in QEMU
         run: ONLY=iommu RUN_BUILD=0 bash scripts/qemu-test.sh
