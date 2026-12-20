@@ -2054,7 +2054,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                 }
                 _ => {
                     if f.rsi == 0 || f.rsi > sysabi::SHM_NAME_MAX { f.rax = Errno::Inval.ret(); return rsp; }
-                    if !readable(&s, f.rdi, f.rsi) { f.rax = Errno::Fault.ret(); return rsp; }
+                    if !readable(&mut s, f.rdi, f.rsi) { f.rax = Errno::Fault.ret(); return rsp; }
                     (f.rdi, f.rsi, f.rdx, f.r10, (0, 0))
                 }
             };
