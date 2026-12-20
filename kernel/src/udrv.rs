@@ -747,6 +747,9 @@ impl Drivers {
                 Ok(Some(did)) => crate::serial::write_line(&format!("[ ok ] iommu: {} ({}) confined to DMA domain {} (pid {})", d.dev.slot(), d.entry.name, did, pid)),
                 Err(e) => { let _ = proc::end(pid, 0, true); return Err(format!("the IOMMU could not confine {}: {}", d.dev.slot(), e)); }
             }
+        } else if crate::iommu::unavailable() {
+            let _ = proc::end(pid, 0, true);
+            return Err(format!("firmware advertises DMAR but VT-d is unavailable; refusing unrestricted DMA for {} ({})", d.dev.slot(), d.entry.name));
         }
         d.dev.enable();
         let bars = d.dev.bars();
