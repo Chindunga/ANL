@@ -258,7 +258,7 @@ fn nic_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
     let is_nic = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.nic && g.probe_base.is_none()));
     let ok = core::cell::Cell::new(false);
     proc::answer(pid, |sp| {
-        if !is_nic || op != 0 || va % 4096 != 0 || va < DMA_BASE || va + BYTES as u64 > DMA_BASE + sp.dma_bytes as u64 { return (u64::MAX, None); }
+        if !is_nic || op != 0 || va % 4096 != 0 || !sp.dma_contains(va, BYTES as u64) { return (u64::MAX, None); }
         let Some(base) = sp.translate(va) else { return (u64::MAX, None) };
         for i in 1..PAGES as u64 {
             if sp.translate(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
@@ -293,7 +293,7 @@ fn blk_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
     let is_blk = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.blk && g.probe_base.is_none() && g.mailbox.is_none()));
     let ok = core::cell::Cell::new(false);
     proc::answer(pid, |sp| {
-        if !is_blk || op != 0 || va % 4096 != 0 || va < DMA_BASE || va + BYTES as u64 > DMA_BASE + sp.dma_bytes as u64 { return (u64::MAX, None); }
+        if !is_blk || op != 0 || va % 4096 != 0 || !sp.dma_contains(va, BYTES as u64) { return (u64::MAX, None); }
         let Some(base) = sp.translate(va) else { return (u64::MAX, None) };
         for i in 1..PAGES as u64 {
             if sp.translate(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
@@ -330,7 +330,7 @@ fn snd_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
     let is_snd = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.snd && g.probe_base.is_none() && g.mailbox.is_none()));
     let ok = core::cell::Cell::new(false);
     proc::answer(pid, |sp| {
-        if !is_snd || op != 0 || va % 4096 != 0 || va < DMA_BASE || va + BYTES as u64 > DMA_BASE + sp.dma_bytes as u64 { return (u64::MAX, None); }
+        if !is_snd || op != 0 || va % 4096 != 0 || !sp.dma_contains(va, BYTES as u64) { return (u64::MAX, None); }
         let Some(base) = sp.translate(va) else { return (u64::MAX, None) };
         for i in 1..PAGES as u64 {
             if sp.translate(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
@@ -392,7 +392,7 @@ fn chr_register(pid: u32, va: u64, log: &mut dyn FnMut(String)) {
     let is_chr = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.chr && g.usb_box.is_none()));
     let ok = core::cell::Cell::new(false);
     proc::answer(pid, |sp| {
-        if !is_chr || va % 4096 != 0 || va < DMA_BASE || va + BYTES as u64 > DMA_BASE + sp.dma_bytes as u64 { return (u64::MAX, None); }
+        if !is_chr || va % 4096 != 0 || !sp.dma_contains(va, BYTES as u64) { return (u64::MAX, None); }
         let Some(base) = sp.translate(va) else { return (u64::MAX, None) };
         for i in 1..PAGES as u64 {
             if sp.translate(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
@@ -417,7 +417,7 @@ fn usb_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
     let is_usb = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.probe_base.is_none() && g.usb_box.is_none() && ((g.usb && g.mailbox.is_some()) || g.ps2)));
     let ok = core::cell::Cell::new(false);
     proc::answer(pid, |sp| {
-        if !is_usb || op != 0 || va % 4096 != 0 || va < DMA_BASE || va + BYTES as u64 > DMA_BASE + sp.dma_bytes as u64 { return (u64::MAX, None); }
+        if !is_usb || op != 0 || va % 4096 != 0 || !sp.dma_contains(va, BYTES as u64) { return (u64::MAX, None); }
         let Some(base) = sp.translate(va) else { return (u64::MAX, None) };
         for i in 1..PAGES as u64 {
             if sp.translate(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
@@ -594,13 +594,26 @@ pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(S
             proc::SYS_DMA => {
                 let pages = r.a as usize;
                 proc::answer(r.pid, |sp| {
-                    if pages == 0 || sp.dma_bytes + pages * 4096 > DMA_LIMIT { return (0, None); }
-                    let va = DMA_BASE + sp.dma_bytes as u64;
+                    // The page count is supplied by an untrusted ring-3 driver. Bound it before
+                    // multiplication, then use checked accounting even though the cap is small.
+                    if pages == 0 || pages > DMA_LIMIT / 4096 { return (0, None); }
+                    let Some(size) = pages.checked_mul(4096) else { return (0, None); };
+                    let Some(total) = sp.dma_bytes.checked_add(size) else { return (0, None); };
+                    if total > DMA_LIMIT { return (0, None); }
+                    let Some(va) = (sp.dma_next as u64).checked_add(DMA_BASE) else { return (0, None); };
                     match sp.map_dma(va, pages) {
                         // The device's IOMMU domain gets the buffer before the driver learns of it.
-                        // (The i8042 does no DMA: its buffer is shared with the kernel alone.)
-                        Some(p) if platform || crate::iommu::allow((bus, dev, func), p, pages as u64 * 4096, true) => (va, None),
-                        _ => (0, None),
+                        // If installation fails, clear any partial IOMMU leaves and invalidate before
+                        // releasing the physical pages. If invalidation fails, keep the allocation pinned
+                        // in the address space until the device is stopped and its domain is blocked.
+                        Some(p) if platform || crate::iommu::allow((bus, dev, func), p, size as u64, true) => (va, None),
+                        Some(p) => {
+                            if crate::iommu::deny((bus, dev, func), p, size as u64) {
+                                let _ = sp.unmap_dma(va);
+                            }
+                            (0, None)
+                        }
+                        None => (0, None),
                     }
                 });
             }
@@ -724,10 +737,13 @@ impl Drivers {
             return Ok(pid);
         }
         // With an IOMMU the device starts in an empty DMA domain; each `dma` buffer is added to it.
-        if crate::iommu::active() {
+        if crate::iommu::required() {
             let bdf = (d.dev.bus, d.dev.dev, d.dev.func);
             match crate::iommu::confine(bdf) {
-                Ok(None) => crate::serial::write_line(&format!("[warn] iommu: {} ({}) is not behind the remapping unit; its DMA is not confined", d.dev.slot(), d.entry.name)),
+                Ok(None) => {
+                    let _ = proc::end(pid, 0, true);
+                    return Err(format!("the IOMMU cannot prove DMA coverage for {} ({})", d.dev.slot(), d.entry.name));
+                },
                 Ok(Some(did)) => crate::serial::write_line(&format!("[ ok ] iommu: {} ({}) confined to DMA domain {} (pid {})", d.dev.slot(), d.entry.name, did, pid)),
                 Err(e) => { let _ = proc::end(pid, 0, true); return Err(format!("the IOMMU could not confine {}: {}", d.dev.slot(), e)); }
             }
