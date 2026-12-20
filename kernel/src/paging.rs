@@ -363,17 +363,48 @@ impl Space {
     /// Physically contiguous zeroed memory for device DMA, mapped at `va`.
     /// Returns its physical address; freed with the address space.
     pub fn map_dma(&mut self, va: u64, pages: usize) -> Option<u64> {
-        if pages == 0 { return None; }
+        if pages == 0 || va & 0xFFF != 0 { return None; }
         let size = pages.checked_mul(4096)?;
+        let len = u64::try_from(size).ok()?;
+        let end = va.checked_add(len)?;
+        if va < USER_BASE || end > USER_END { return None; }
         let new_total = self.dma_bytes.checked_add(size)?;
         self.dma.try_reserve(1).ok()?;
         let layout = Layout::from_size_align(size, 4096).ok()?;
         let p = unsafe { alloc_zeroed(layout) } as u64;
         if p == 0 { return None; }
-        self.map_shared(va, p, size as u64);
+        let mut mapped = 0usize;
+        while mapped < pages {
+            let page_va = va.checked_add((mapped as u64).checked_mul(4096)?)?;
+            let slot = match self.leaf_slot(page_va, true) {
+                Ok(Some(slot)) if *slot & P == 0 => slot,
+                _ => {
+                    for i in 0..mapped {
+                        if let Ok(Some(slot)) = self.leaf_slot(va + i as u64 * 4096, false) { *slot = 0; }
+                    }
+                    unsafe { alloc::alloc::dealloc(p as *mut u8, layout); }
+                    return None;
+                }
+            };
+            *slot = (p + mapped as u64 * 4096) | P | RW | US | NX();
+            mapped += 1;
+        }
         self.dma.push((p, size));
         self.dma_bytes = new_total;
         Some(p)
+    }
+    /// Removes a DMA allocation only after its IOMMU mapping has been revoked and invalidated.
+    pub fn unmap_dma(&mut self, va: u64) -> bool {
+        let Some(i) = self.dma.iter().position(|(p, _)| *p != 0 && va >= USER_BASE) else { return false; };
+        let (p, size) = self.dma.swap_remove(i);
+        let layout = match Layout::from_size_align(size, 4096) { Ok(layout) => layout, Err(_) => return false };
+        let pages = size / 4096;
+        for n in 0..pages {
+            if let Ok(Some(slot)) = self.leaf_slot(va + n as u64 * 4096, false) { *slot = 0; }
+        }
+        self.dma_bytes = self.dma_bytes.saturating_sub(size);
+        unsafe { alloc::alloc::dealloc(p as *mut u8, layout); }
+        true
     }
     /// Kernel address of a mapped, user-writable byte.
     pub fn translate_w(&self, va: u64) -> Option<u64> {
