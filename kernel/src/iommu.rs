@@ -42,6 +42,8 @@ struct Unit {
     /// Identity domain (when the unit has no pass-through).
     identity: u64,
     levels: u8,
+    /// Maximum physical address width advertised by the DMAR host-address-width field.
+    host_bits: u8,
     /// Confined devices: (bus, dev, func) -> second-level root table and domain id.
     domains: Vec<((u8, u8, u8), u64, u16)>,
     scope: Scope,
@@ -80,6 +82,7 @@ struct Scope { all: bool, endpoints: Vec<(u8, u8, u8)>, bridges: Vec<(u8, u8, u8
 fn first_unit(dmar: &[u8]) -> Option<(u64, u8, Scope)> {
     if dmar.len() < 48 || &dmar[..4] != b"DMAR" { return None; }
     let host_bits = dmar[36].checked_add(1)?;
+    if host_bits < 32 { return None; }
     let mut o = 48;
     while o + 4 <= dmar.len() {
         let ty = u16::from_le_bytes([dmar[o], dmar[o + 1]]);
@@ -185,6 +188,7 @@ impl Unit {
     fn unmap(&self, root: u64, phys: u64, len: u64) -> bool {
         if len == 0 { return false; }
         let Some(raw_end) = phys.checked_add(len) else { return false; };
+        if self.host_bits < 64 && raw_end > (1u64 << self.host_bits) { return false; }
         let Some(end) = raw_end.checked_add(0xFFF).map(|v| v & !0xFFF) else { return false; };
         let mut a = phys & !0xFFF;
         while a < end {
@@ -211,6 +215,7 @@ impl Unit {
     fn map(&self, root: u64, phys: u64, len: u64, write: bool) -> bool {
         if len == 0 { return false; }
         let Some(raw_end) = phys.checked_add(len) else { return false; };
+        if self.host_bits < 64 && raw_end > (1u64 << self.host_bits) { return false; }
         let Some(end) = raw_end.checked_add(0xFFF).map(|v| v & !0xFFF) else { return false; };
         let mut a = phys & !0xFFF;
         while a < end {
@@ -254,7 +259,7 @@ pub fn init(dmar: Option<&[u8]>, ram_top: u64) -> String {
     let sagaw = (cap >> 8) & 0x1F;
     let levels = if sagaw & 4 != 0 { 4 } else if sagaw & 2 != 0 { 3 } else { return format!("[warn] iommu: unit at {:#x} supports neither 3- nor 4-level tables (SAGAW {:#x})", base, sagaw) };
     let (Some(root), Some(shared_ctx)) = (page(), page()) else { return String::from("[warn] iommu: no memory for tables") };
-    let mut u = Unit { base, cap, ecap, root, shared_ctx, bus_ctx: [0; 256], identity: 0, levels, domains: Vec::new(), next_did: 2, faults: 0, scope };
+    let mut u = Unit { base, cap, ecap, root, shared_ctx, bus_ctx: [0; 256], identity: 0, levels, host_bits, domains: Vec::new(), next_did: 2, faults: 0, scope };
     if !u.sl_pass() {
         let Some(id) = page() else { return String::from("[warn] iommu: no memory for tables") };
         u.identity = id;
