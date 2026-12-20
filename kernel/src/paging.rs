@@ -470,7 +470,7 @@ impl Space {
         }
         None
     }
-    pub fn user_buffer(&self, ptr: u64, len: u64, write: bool) -> bool {
+    pub fn user_buffer(&mut self, ptr: u64, len: u64, write: bool) -> bool {
         if len == 0 { return true; }
         let Some(last) = ptr.checked_add(len - 1) else { return false; };
         if ptr < USER_BASE || last >= USER_END { return false; }
@@ -478,24 +478,20 @@ impl Space {
         // can use a fresh buffer. Callers hold the scheduler lock, which serialises this with faults.
         if !self.vmas.is_empty() && (MMAP_START..MMAP_LIMIT).contains(&ptr) {
             // The scheduler lock (held by every caller) serialises this with all other users of the space.
-            #[allow(invalid_reference_casting)]
-            let me = unsafe { &mut *(self as *const Space as *mut Space) };
             let mut p = ptr & !0xFFF;
             // Stop at the first page that cannot be filled: the buffer is refused anyway, and a huge length
             // must not keep every CPU waiting on this lock while millions of pages are tried.
             while p <= last {
-                if !matches!(me.fault_in(p, write, false), Fault::Mapped) { break; }
+                if !matches!(self.fault_in(p, write, false), Fault::Mapped) { break; }
                 p += 4096;
             }
         }
         // Pages swapped out meanwhile come back: from memory now, from disk through the kernel task (the page is
         // then wanted, and the call fails with Fault and restarts once it is in).
         if !self.swapped.is_empty() {
-            #[allow(invalid_reference_casting)]
-            let me = unsafe { &mut *(self as *const Space as *mut Space) };
             let mut p = ptr & !0xFFF;
             while p <= last {
-                if me.swapped.contains_key(&p) && !matches!(me.fault_in(p, write, false), Fault::Mapped) { return false; }
+                if self.swapped.contains_key(&p) && !matches!(self.fault_in(p, write, false), Fault::Mapped) { return false; }
                 p += 4096;
             }
         }
