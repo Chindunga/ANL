@@ -594,12 +594,17 @@ pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(S
             proc::SYS_DMA => {
                 let pages = r.a as usize;
                 proc::answer(r.pid, |sp| {
-                    if pages == 0 || sp.dma_bytes + pages * 4096 > DMA_LIMIT { return (0, None); }
-                    let va = DMA_BASE + sp.dma_bytes as u64;
+                    // The page count is supplied by an untrusted ring-3 driver. Bound it before
+                    // multiplication, then use checked accounting even though the cap is small.
+                    if pages == 0 || pages > DMA_LIMIT / 4096 { return (0, None); }
+                    let Some(size) = pages.checked_mul(4096) else { return (0, None); };
+                    let Some(total) = sp.dma_bytes.checked_add(size) else { return (0, None); };
+                    if total > DMA_LIMIT { return (0, None); }
+                    let Some(va) = (sp.dma_bytes as u64).checked_add(DMA_BASE) else { return (0, None); };
                     match sp.map_dma(va, pages) {
                         // The device's IOMMU domain gets the buffer before the driver learns of it.
                         // (The i8042 does no DMA: its buffer is shared with the kernel alone.)
-                        Some(p) if platform || crate::iommu::allow((bus, dev, func), p, pages as u64 * 4096, true) => (va, None),
+                        Some(p) if platform || crate::iommu::allow((bus, dev, func), p, size as u64, true) => (va, None),
                         _ => (0, None),
                     }
                 });
