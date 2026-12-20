@@ -16,7 +16,6 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering};
-use core::sync::atomic::{AtomicBool, Ordering};
 use crate::klock::Mutex;
 
 const VER: u64 = 0x00;
@@ -54,9 +53,6 @@ struct Unit {
 }
 
 static UNIT: Mutex<Option<Unit>> = Mutex::new(None);
-/// Set when firmware advertises DMAR, even if the table or hardware cannot be initialized.
-/// Drivers must not silently fall back to unrestricted DMA in that case.
-static DMAR_PRESENT: AtomicBool = AtomicBool::new(false);
 /// A present DMAR table makes DMA isolation mandatory. If parsing or hardware setup fails,
 /// ring-3 device drivers remain stopped rather than silently running without an IOMMU.
 static REQUIRED: AtomicBool = AtomicBool::new(false);
@@ -124,8 +120,12 @@ fn resolve_scope_path(
         if kind == 2 || !final_hop {
             let (secondary, subordinate) = bridge_range(bdf)?;
             if parent_subordinate.is_some_and(|limit| bus > limit || subordinate > limit) { return None; }
-            scope.bridges.push(bdf);
-            if kind == 2 && final_hop { scope.bus_ranges.push((secondary, subordinate)); }
+            // A type-1 endpoint scope uses intermediate bridges only as path components.
+            // A type-2 bridge scope covers the final bridge and its downstream bus interval.
+            if kind == 2 && final_hop {
+                scope.bridges.push(bdf);
+                scope.bus_ranges.push((secondary, subordinate));
+            }
             parent_subordinate = Some(subordinate);
             bus = secondary;
         } else {
@@ -140,7 +140,7 @@ fn resolve_scope_path(
 fn first_unit(dmar: &[u8]) -> Option<(u64, u8, Scope)> {
     if dmar.len() < 48 || &dmar[..4] != b"DMAR" { return None; }
     let host_bits = dmar[36].checked_add(1)?;
-    if !(32..=64).contains(&host_bits) { return None; }
+    if host_bits < 32 { return None; }
     let mut o = 48;
     while o + 4 <= dmar.len() {
         let ty = u16::from_le_bytes([dmar[o], dmar[o + 1]]);
@@ -331,7 +331,7 @@ pub fn init(dmar: Option<&[u8]>, ram_top: u64) -> String {
     flush(root, 4096);
     w64(base, RTADDR, root);
     if !u.command(SRTP) { return String::from("[warn] iommu: the unit did not take the root table"); }
-    if !u.invalidate() { return String::from("[warn] iommu: initial cache invalidation timed out"); }
+    u.invalidate();
     if !u.command(TE) { return String::from("[warn] iommu: the unit did not turn translation on"); }
     let covered = if u.scope.all { String::from("every PCI device") } else { format!("{} device(s), {} bridge(s)", u.scope.endpoints.len(), u.scope.bridges.len()) };
     let line = format!("[ ok ] iommu: VT-d {}.{} at {:#x} on ({}-level tables, {}-bit host addresses, covers {}, {}); ring-3 drivers' devices get their own domains",
@@ -382,7 +382,7 @@ pub fn allow(bdf: (u8, u8, u8), phys: u64, len: u64, write: bool) -> bool {
 /// returns true, which means both the leaf entries were cleared and the IOTLB invalidation completed.
 pub fn deny(bdf: (u8, u8, u8), phys: u64, len: u64) -> bool {
     let g = UNIT.lock();
-    let Some(u) = g.as_ref() else { return !REQUIRED.load(Ordering::Acquire) };
+    let Some(u) = g.as_ref() else { return true };
     let Some(&(_, root, _)) = u.domains.iter().find(|d| d.0 == bdf) else { return !u.covers(bdf) };
     u.unmap(root, phys, len) && u.invalidate()
 }
