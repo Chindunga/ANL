@@ -732,7 +732,10 @@ impl Drivers {
         if crate::iommu::active() {
             let bdf = (d.dev.bus, d.dev.dev, d.dev.func);
             match crate::iommu::confine(bdf) {
-                Ok(None) => crate::serial::write_line(&format!("[warn] iommu: {} ({}) is not behind the remapping unit; its DMA is not confined", d.dev.slot(), d.entry.name)),
+                Ok(None) => {
+                    let _ = proc::end(pid, 0, true);
+                    return Err(format!("the IOMMU cannot prove DMA coverage for {} ({})", d.dev.slot(), d.entry.name));
+                },
                 Ok(Some(did)) => crate::serial::write_line(&format!("[ ok ] iommu: {} ({}) confined to DMA domain {} (pid {})", d.dev.slot(), d.entry.name, did, pid)),
                 Err(e) => { let _ = proc::end(pid, 0, true); return Err(format!("the IOMMU could not confine {}: {}", d.dev.slot(), e)); }
             }
