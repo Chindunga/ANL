@@ -17,6 +17,9 @@ use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering};
 use crate::klock::Mutex;
+#[path = "iommu_scope.rs"]
+mod scope;
+use scope::{resolve_scope_path, Scope};
 
 const VER: u64 = 0x00;
 const CAP: u64 = 0x08;
@@ -80,7 +83,7 @@ fn wait(mut done: impl FnMut() -> bool) -> bool {
 }
 
 /// Which devices of segment 0 a remapping unit translates.
-struct Scope { all: bool, endpoints: Vec<(u8, u8, u8)>, bridges: Vec<(u8, u8, u8)>, bus_ranges: Vec<(u8, u8)> }
+
 
 
 /// Returns a validated PCI-to-PCI bridge's downstream bus interval.
@@ -101,46 +104,7 @@ fn bridge_bus_range(bdf: (u8, u8, u8)) -> Option<(u8, u8)> {
 }
 
 /// Resolves a DMAR PCI path using live bridge bus-number registers. A path is
-/// accepted only when every intermediate hop is a bridge whose primary bus
-/// matches the bus reached by the preceding hop.
-fn resolve_scope_path(
-    kind: u8,
-    start_bus: u8,
-    path: &[u8],
-    mut bridge_range: impl FnMut((u8, u8, u8)) -> Option<(u8, u8)>,
-    scope: &mut Scope,
-) -> Option<()> {
-    if path.is_empty() || path.len() % 2 != 0 || (kind != 1 && kind != 2) { return None; }
-    let hops = path.len() / 2;
-    let mut bus = start_bus;
-    let mut parent_subordinate: Option<u8> = None;
-    for (index, pair) in path.chunks_exact(2).enumerate() {
-        let dev = pair[0];
-        let func = pair[1];
-        if dev > 31 || func > 7 { return None; }
-        let bdf = (bus, dev, func);
-        let final_hop = index + 1 == hops;
-        if kind == 2 || !final_hop {
-            let (secondary, subordinate) = bridge_range(bdf)?;
-            if parent_subordinate.is_some_and(|limit| bus > limit || subordinate > limit) { return None; }
-            // A type-1 endpoint scope uses intermediate bridges only as path components.
-            // A type-2 bridge scope covers the final bridge and its downstream bus interval.
-            if kind == 2 && final_hop {
-                scope.bridges.push(bdf);
-                scope.bus_ranges.push((secondary, subordinate));
-            }
-            parent_subordinate = Some(subordinate);
-            bus = secondary;
-        } else {
-            if parent_subordinate.is_some_and(|limit| bus > limit) { return None; }
-            scope.endpoints.push(bdf);
-        }
-    }
-    Some(())
-}
-
-/// The first remapping unit of segment 0 in the DMAR table, and what it covers.
-fn first_unit(dmar: &[u8]) -> Option<(u64, u8, Scope)> {
+/// accepted only when every int Option<(u64, u8, Scope)> {
     if dmar.len() < 48 || &dmar[..4] != b"DMAR" { return None; }
     let host_bits = dmar[36].checked_add(1)?;
     if host_bits < 32 { return None; }
