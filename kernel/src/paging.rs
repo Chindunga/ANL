@@ -382,10 +382,22 @@ impl Space {
             let slot = match self.leaf_slot(page_va, true) {
                 Ok(Some(slot)) if *slot & P == 0 => slot,
                 _ => {
+                    let mut rollback_ok = true;
                     for i in 0..mapped {
-                        if let Ok(Some(slot)) = self.leaf_slot(va + i as u64 * 4096, false) { *slot = 0; }
+                        match self.leaf_slot(va + i as u64 * 4096, false) {
+                            Ok(Some(slot)) => *slot = 0,
+                            Ok(None) => {},
+                            Err(_) => rollback_ok = false,
+                        }
                     }
-                    unsafe { alloc::alloc::dealloc(p as *mut u8, layout); }
+                    if rollback_ok {
+                        unsafe { alloc::alloc::dealloc(p as *mut u8, layout); }
+                    } else {
+                        // A corrupt/unwalkable page-table path must never make backing pages reusable.
+                        self.dma.push((p, size, va));
+                        self.dma_bytes = new_total;
+                        self.dma_next = next_offset;
+                    }
                     return None;
                 }
             };
@@ -412,8 +424,18 @@ impl Space {
         let (p, size, _) = self.dma.swap_remove(i);
         let layout = Layout::from_size_align(size, 4096).expect("DMA layout was validated at allocation");
         let pages = size / 4096;
+        let mut cleared = true;
         for n in 0..pages {
-            if let Ok(Some(slot)) = self.leaf_slot(va + n as u64 * 4096, false) { *slot = 0; }
+            match self.leaf_slot(va + n as u64 * 4096, false) {
+                Ok(Some(slot)) => *slot = 0,
+                Ok(None) => {},
+                Err(_) => cleared = false,
+            }
+        }
+        if !cleared {
+            // The IOMMU grant is already revoked, but an uncertain CPU mapping still pins the pages.
+            self.dma.push((p, size, va));
+            return false;
         }
         self.dma_bytes = self.dma_bytes.saturating_sub(size);
         unsafe { alloc::alloc::dealloc(p as *mut u8, layout); }
