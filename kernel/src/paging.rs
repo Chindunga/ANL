@@ -4,6 +4,7 @@
 //! address spaces whose user half (PML4 slot 128, 0x4000_0000_0000) is private.
 use alloc::alloc::{alloc_zeroed, Layout};
 use alloc::vec::Vec;
+use crate::proc::DMA_BASE;
 use core::sync::atomic::{AtomicU64, Ordering};
 use x86_64::instructions::interrupts::without_interrupts;
 use x86_64::registers::control::{Cr3, Cr3Flags};
