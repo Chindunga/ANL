@@ -55,8 +55,9 @@ Current state (2026-12-20): `main` is the unreleased 1.0 preview after the tagge
 at kernel ABI 1.23 and roadmap phases 0 to 6 (see [ROADMAP-STATUS.md](docs/ROADMAP-STATUS.md)). Everything
 past 0.11.0 is verified in QEMU or on the host only; the 1.0 gates (physical-hardware boot, production Secure Boot
 keys, recovery for enrolled accounts, power-loss durability) are still open ([RELEASE-1.0.md](docs/RELEASE-1.0.md)).
-The test figures below were last measured on 2026-12-14 to 2026-12-16, with QEMU 8.2.2 and OVMF
-2024.02 (no KVM), and were not re-run for this update. `cargo test` passed 253 host tests (305 on 2026-12-16; the
+On 2026-12-20, `cargo test` on `main` (commit `7be137b`, nightly rustc 1.103.0, with ffmpeg installed) passed 421 host tests with 0 failures; the
+QEMU figures below were last measured on 2026-12-14 to 2026-12-16 with QEMU 8.2.2 and OVMF
+2024.02 (no KVM) and were not re-run. Earlier, `cargo test` passed 253 host tests (305 on 2026-12-16; the
 measured baseline and its logs are in [BASELINE.md](docs/BASELINE.md)). The ten-boot
 `./scripts/qemu-test.sh` passes apart from three things this machine limits:
 - S3 resume: with this QEMU/OVMF pair the firmware never reaches the waking
