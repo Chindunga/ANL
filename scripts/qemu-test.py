@@ -504,11 +504,12 @@ def boot4():
         q.quit(); return
     wait_for(r"resume: root disk restarted", n, 30)
     wait_for(r"resume: xHCI back, \d+ device", n, 30)
-    wait_for(r"resume: e1000 back, DHCP lease", n, 30)
+    wait_for(r"resume: e1000(?:-[0-9a-f]+)? back, DHCP lease", n, 30)
     wait_for(r"smp: cpu1 \(APIC 1\) online", n, 30)
     wait_for(r"\npower: awake after about \d+ s asleep", n, 30)
     wait_for(r"lock: screen locked \(wake\)", n, 30)
-    signin(q)
+    # The session was elevated to admin before sleep (`become admin`), so the lock screen names the admin.
+    signin(q, pin="0000", who="admin")
     time.sleep(1)
     # After wake: keyboard, disk, user-mode shell on cpu1 and the network all still work.
     q.run("put ~/after-sleep.txt still here after S3")
@@ -522,8 +523,7 @@ def boot4():
     time.sleep(0.5)
     px = open("target/shots/16-after-sleep.ppm", "rb").read()[-1280 * 800 * 3:]
     if len(set(px[i:i + 3] for i in range(0, len(px), 3 * 997))) < 50: failures.append("S3: display is blank after wake")
-    q.run("power schedule sleep 23:00 wake 07:00", r"out: [^\n]*admin")
-    q.run("become admin 0000", r"admin")
+    # Already the admin after the wake sign-in, so the schedule is accepted at once.
     q.run("power schedule sleep 23:00 wake 07:00", r"out: [^\n]*wake   07:00")
     # The schedule itself: sleep at the next minute (guest clock is UTC, shown as UTC+2), wake a minute later.
     t = time.gmtime(time.time() + 2 * 3600 + 60)
@@ -4264,7 +4264,7 @@ if os.environ.get("ONLY") == "local-dns":
         q.type("power sleep 8")
         wait_for(r"power: going to sleep \(ACPI S3\) for 8 s", n, 30)
         resumed = s3_resumed(q, n, 45)
-        if resumed: wait_for(r"resume: e1000 back, DHCP lease 10\.0\.2\.15", n, 45)
+        if resumed: wait_for(r"resume: e1000(?:-[0-9a-f]+)? back, DHCP lease 10\.0\.2\.15", n, 45)
     finally:
         q.quit()
     macs = dhcp_macs(capture)
