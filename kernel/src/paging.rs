@@ -1070,6 +1070,18 @@ pub fn user_policy_self_check() -> bool {
     let code = USER_BASE + 4096;
     let data = code + 4096;
     let end = data + 4096;
+    let dma_first_va = DMA_BASE;
+    let dma_first_ok = match space.map_dma(dma_first_va, 1) {
+        Some(p) => p != 0 && space.dma_contains(dma_first_va, 4096)
+            && space.unmap_dma(dma_first_va) && !space.dma_contains(dma_first_va, 4096),
+        None => false,
+    };
+    let dma_second_va = DMA_BASE + space.dma_next as u64;
+    let dma_second_ok = dma_second_va == dma_first_va + 4096 && match space.map_dma(dma_second_va, 1) {
+        Some(p) => p != 0 && space.dma_contains(dma_second_va, 4096)
+            && space.unmap_dma(dma_second_va) && !space.dma_contains(dma_second_va, 4096),
+        None => false,
+    };
     space.map_user(code, false, true).is_ok()
         && space.map_user(data, true, false).is_ok()
         && space.map_user(code, true, false).is_err()
@@ -1081,4 +1093,5 @@ pub fn user_policy_self_check() -> bool {
         && !space.user_buffer(end - 1, 2, true)
         && !space.user_buffer(u64::MAX - 1, 4, false)
         && !space.user_buffer(data | (1 << 48), 1, false)
+        && dma_first_ok && dma_second_ok
 }
