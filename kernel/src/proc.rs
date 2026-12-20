@@ -1247,7 +1247,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
         // The kernel's own ABI version, so a program can never be told an older one than the calls it may use.
         SYS_CONSOLE_ABI => { f.rax = (CONSOLE_ABI.major as u64) << 32 | sysabi::ABI_MINOR as u64; rsp }
         sysabi::SYS_CALL_ASYNC => {
-            let t = s.tasks[cur].as_ref().unwrap();
+            let t = s.tasks[cur].as_mut().unwrap();
             if t.pid == 0 || t.idle || crate::udrv::granted(t.pid) { f.rax = Errno::Perm.ret(); return rsp; }
             let (ptr, len, h, tag) = (f.rdi, f.rsi, f.rdx as u32, f.r10 as u32);
             if len == 0 || len > REQUEST_MAX { f.rax = Errno::Inval.ret(); return rsp; }
@@ -1414,7 +1414,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
         sysabi::SYS_MSG_RECV => {
             let t = s.tasks[cur].as_mut().unwrap();
             if t.pid == 0 || t.idle || crate::udrv::granted(t.pid) { f.rax = Errno::Perm.ret(); return rsp; }
-            let Some(sp) = t.sp() else { f.rax = Errno::Fault.ret(); return rsp; };
+            let Some(sp) = t.sp_mut() else { f.rax = Errno::Fault.ret(); return rsp; };
             if !sp.user_buffer(f.rdi, f.rsi.max(1), true) { f.rax = Errno::Fault.ret(); return rsp; }
             if t.mcount == 0 {
                 if f.rdx == 0 { f.rax = Errno::Again.ret(); return rsp; }
@@ -1535,7 +1535,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             rsp
         }
         sysabi::SYS_GETRANDOM => {
-            let t = s.tasks[cur].as_ref().unwrap();
+            let t = s.tasks[cur].as_mut().unwrap();
             if t.pid == 0 || t.idle || crate::udrv::granted(t.pid) { f.rax = Errno::Perm.ret(); return rsp; }
             if f.rsi == 0 || f.rsi > sysabi::RANDOM_MAX { f.rax = Errno::Inval.ret(); return rsp; }
             let Some(sp) = t.sp() else { f.rax = Errno::Fault.ret(); return rsp; };
@@ -1589,17 +1589,16 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             rsp
         }
         sysabi::SYS_ARGS => {
-            let t = s.tasks[cur].as_ref().unwrap();
-            // Threads read their process's block.
-            let leader = if t.share != 0 { let g = t.group; s.tasks.iter().flatten().find(|l| l.pid == g && l.share == 0) } else { Some(t) };
-            let Some(l) = leader else { f.rax = 0; return rsp; };
-            let n = l.args.len().min(f.rsi as usize);
+            // Clone the leader's argument block before taking the exclusive address-space borrow.
+            let (share, group, own) = { let t = s.tasks[cur].as_ref().unwrap(); (t.share, t.group, t.args.clone()) };
+            let args = if share != 0 { s.tasks.iter().flatten().find(|l| l.pid == group && l.share == 0).map(|l| l.args.clone()).unwrap_or_default() } else { own };
+            let n = args.len().min(f.rsi as usize);
             if n > 0 {
-                let Some(sp) = t.sp() else { f.rax = Errno::Fault.ret(); return rsp; };
+                let Some(sp) = s.tasks[cur].as_mut().unwrap().sp_mut() else { f.rax = Errno::Fault.ret(); return rsp; };
                 if !sp.user_buffer(f.rdi, n as u64, true) { f.rax = Errno::Fault.ret(); return rsp; }
-                for (k, b) in l.args[..n].iter().enumerate() { unsafe { *(sp.translate_w(f.rdi + k as u64).unwrap() as *mut u8) = *b; } }
+                for (k, b) in args[..n].iter().enumerate() { unsafe { *(sp.translate_w(f.rdi + k as u64).unwrap() as *mut u8) = *b; } }
             }
-            f.rax = l.args.len() as u64;
+            f.rax = args.len() as u64;
             rsp
         }
         sysabi::SYS_SIGMASK => {
@@ -1686,11 +1685,11 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             rsp
         }
         sysabi::SYS_SVC_REPORT => {
-            let t = s.tasks[cur].as_ref().unwrap();
-            if !is_init(t.pid) || t.share != 0 { f.rax = Errno::Perm.ret(); return rsp; }
+            let (pid, share) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.share) };
+            if !is_init(pid) || share != 0 { f.rax = Errno::Perm.ret(); return rsp; }
             let detail = match f.rdx { sysabi::SVC_TABLE => false, sysabi::SVC_DETAIL => true, _ => { f.rax = Errno::Inval.ret(); return rsp; } };
             if f.rsi as usize > if detail { sysabi::SVC_DETAIL_MAX } else { sysabi::SVC_REPORT_MAX } { f.rax = Errno::TooBig.ret(); return rsp; }
-            let Some(sp) = t.sp() else { f.rax = Errno::Fault.ret(); return rsp; };
+            let Some(sp) = s.tasks[cur].as_mut().unwrap().sp_mut() else { f.rax = Errno::Fault.ret(); return rsp; };
             if f.rsi != 0 && !sp.user_buffer(f.rdi, f.rsi, false) { f.rax = Errno::Fault.ret(); return rsp; }
             // Copied a page at a time. The scheduler lock is held, so these spin locks are only ever taken in this order.
             let copy = |dst: &mut [u8]| {
