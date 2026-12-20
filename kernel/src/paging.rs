@@ -375,7 +375,8 @@ impl Space {
         if p == 0 { return None; }
         let mut mapped = 0usize;
         while mapped < pages {
-            let page_va = va.checked_add((mapped as u64).checked_mul(4096)?)?;
+            // `end` was checked above, so every page VA in this loop is representable.
+            let page_va = va + mapped as u64 * 4096;
             let slot = match self.leaf_slot(page_va, true) {
                 Ok(Some(slot)) if *slot & P == 0 => slot,
                 _ => {
@@ -397,7 +398,7 @@ impl Space {
     pub fn unmap_dma(&mut self, va: u64) -> bool {
         let Some(i) = self.dma.iter().position(|(_, _, mapped_va)| *mapped_va == va) else { return false; };
         let (p, size, _) = self.dma.swap_remove(i);
-        let layout = match Layout::from_size_align(size, 4096) { Ok(layout) => layout, Err(_) => return false };
+        let layout = Layout::from_size_align(size, 4096).expect("DMA layout was validated at allocation");
         let pages = size / 4096;
         for n in 0..pages {
             if let Ok(Some(slot)) = self.leaf_slot(va + n as u64 * 4096, false) { *slot = 0; }
