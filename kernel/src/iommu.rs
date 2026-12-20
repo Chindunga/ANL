@@ -15,6 +15,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicBool, Ordering};
 use crate::klock::Mutex;
 
 const VER: u64 = 0x00;
@@ -52,6 +53,9 @@ struct Unit {
 }
 
 static UNIT: Mutex<Option<Unit>> = Mutex::new(None);
+/// A present DMAR table makes DMA isolation mandatory. If parsing or hardware setup fails,
+/// ring-3 device drivers remain stopped rather than silently running without an IOMMU.
+static REQUIRED: AtomicBool = AtomicBool::new(false);
 
 fn r32(b: u64, o: u64) -> u32 { unsafe { read_volatile((b + o) as *const u32) } }
 fn w32(b: u64, o: u64, v: u32) { unsafe { write_volatile((b + o) as *mut u32, v) } }
@@ -286,7 +290,8 @@ impl Unit {
 
 /// Builds the tables and turns remapping on. Returns the boot log line.
 pub fn init(dmar: Option<&[u8]>, ram_top: u64) -> String {
-    let Some(dmar) = dmar else { return String::from("[info] iommu: no DMAR table; ring-3 drivers can reach all memory by DMA") };
+    let Some(dmar) = dmar else { REQUIRED.store(false, Ordering::Release); return String::from("[info] iommu: no DMAR table; ring-3 drivers can reach all memory by DMA") };
+    REQUIRED.store(true, Ordering::Release);
     let Some((base, host_bits, scope)) = first_unit(dmar) else {
         let mut kinds = String::new();
         let mut o = 48;
@@ -337,7 +342,7 @@ pub fn resume() {
     crate::serial::write_line(if ok { "[ ok ] iommu: translation back on after sleep" } else { "[fail] iommu: the unit did not come back after sleep" });
 }
 
-pub fn active() -> bool { UNIT.lock().is_some() }
+pub fn active() -> bool { REQUIRED.load(Ordering::Acquire) }
 /// True if device `bdf` has its own IOMMU domain (its DMA reaches only what was mapped for it).
 pub fn confines(bdf: (u8, u8, u8)) -> bool { UNIT.lock().as_ref().is_some_and(|u| u.domains.iter().any(|(b, _, _)| *b == bdf)) }
 
