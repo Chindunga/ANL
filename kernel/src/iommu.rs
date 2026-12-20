@@ -350,7 +350,9 @@ pub fn resume() {
     crate::serial::write_line(if ok { "[ ok ] iommu: translation back on after sleep" } else { "[fail] iommu: the unit did not come back after sleep" });
 }
 
-pub fn active() -> bool { REQUIRED.load(Ordering::Acquire) }
+pub fn active() -> bool { UNIT.lock().is_some() }
+/// True when firmware supplied a DMAR table but no usable VT-d unit was brought online.
+pub fn unavailable() -> bool { REQUIRED.load(Ordering::Acquire) && UNIT.lock().is_none() }
 /// True if device `bdf` has its own IOMMU domain (its DMA reaches only what was mapped for it).
 pub fn confines(bdf: (u8, u8, u8)) -> bool { UNIT.lock().as_ref().is_some_and(|u| u.domains.iter().any(|(b, _, _)| *b == bdf)) }
 
