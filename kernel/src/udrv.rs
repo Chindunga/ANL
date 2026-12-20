@@ -608,9 +608,10 @@ pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(S
                         // in the address space until the device is stopped and its domain is blocked.
                         Some(p) if platform || crate::iommu::allow((bus, dev, func), p, size as u64, true) => (va, None),
                         Some(p) => {
-                            if crate::iommu::deny((bus, dev, func), p, size as u64) {
-                                let _ = sp.unmap_dma(va);
-                            }
+                            // Revoke any partial IOMMU leaves. Keep the backing allocation in this
+                            // Space even when revocation succeeds: user TLB shootdown is not global yet,
+                            // so pages are released only when the driver is stopped and quarantined.
+                            let _ = crate::iommu::deny((bus, dev, func), p, size as u64);
                             (0, None)
                         }
                         None => (0, None),
