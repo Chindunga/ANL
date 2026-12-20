@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - "claude/**"
+      - "security/dma-fortification-clean-2026-12-20"
   pull_request:
   workflow_dispatch:
 
@@ -28,3 +29,26 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Run host test suite
         run: cargo test
+
+  kernel-check:
+    name: Kernel UEFI compile check
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Install Rust nightly and rust-src
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Compile hardened UEFI kernel
+        env:
+          RUSTFLAGS: -Zstack-protector=strong -Zsanitizer=kcfi
+        run: |
+          cargo check --release --locked -p aurora-kernel \
+            --target kernel/x86_64-aurora-uefi.json \
+            --target-dir target/security-kernel-check \
+            -Zbuild-std=core,alloc \
+            -Zbuild-std-features=compiler-builtins-mem \
+            -Zjson-target-spec
