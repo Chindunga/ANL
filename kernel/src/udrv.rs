@@ -737,7 +737,7 @@ impl Drivers {
             return Ok(pid);
         }
         // With an IOMMU the device starts in an empty DMA domain; each `dma` buffer is added to it.
-        if crate::iommu::active() {
+        if crate::iommu::required() {
             let bdf = (d.dev.bus, d.dev.dev, d.dev.func);
             match crate::iommu::confine(bdf) {
                 Ok(None) => {
