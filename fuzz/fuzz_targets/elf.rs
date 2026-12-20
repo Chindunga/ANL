@@ -29,7 +29,7 @@ impl elf::Target for Space {
         let mut p = va;
         while p < va + len { if let Some(w) = self.pages.get_mut(&p) { *w = false; } p += 4096; }
     }
-    fn writable(&self, va: u64, len: u64) -> bool {
+    fn writable(&mut self, va: u64, len: u64) -> bool {
         let Some(end) = va.checked_add(len) else { return false };
         let mut p = va & !0xFFF;
         while p < end { if self.pages.get(&p) != Some(&true) { return false; } p += 4096; }
