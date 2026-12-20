@@ -396,7 +396,7 @@ impl Space {
                         // A corrupt/unwalkable page-table path must never make backing pages reusable.
                         self.dma.push((p, size, va));
                         self.dma_bytes = new_total;
-                        self.dma_next = next_offset;
+                        self.dma_next = self.dma_next.max(next_offset);
                     }
                     return None;
                 }
