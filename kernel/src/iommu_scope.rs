@@ -76,7 +76,8 @@ mod tests {
         resolve_scope_path(1, 0, &[1, 0, 4, 0, 8, 1],
             |bdf| bridges.get(&bdf).copied(), &mut scope).unwrap();
         assert_eq!(scope.endpoints, vec![(5, 8, 1)]);
-        assert_eq!(scope.bridges, vec![(0, 1, 0), (2, 4, 0)]);
+        // Endpoint scopes isolate the endpoint, not the bridge functions used to reach it.
+        assert!(scope.bridges.is_empty());
     }
 
     #[test]
