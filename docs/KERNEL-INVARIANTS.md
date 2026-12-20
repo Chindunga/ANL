@@ -95,18 +95,19 @@ record the new process.
 ## 3. Address-space aliasing
 
 `Task::sp()` and `sp_mut()` turn the task's `Space` (or a thread's shared
-`Space` pointer) into `&'static` references through raw pointers.
-`Space::user_buffer` casts `&self` to `&mut`. Rust's borrow checker therefore
-does **not** protect a `Space`. The protection is:
+`Space` pointer) into `&'static` references through raw pointers. `user_buffer`
+now takes `&mut self`; its former `&self`-to-`&mut` cast has been removed.
+Rust's borrow checker still does **not** fully protect a `Space`. The remaining
+protection is:
 
 - **Invariant S-1:** a `Space` is read or written only with SCHED held,
   except the kernel task's limbo and deferred-free paths, which run after a
   TLB shootdown and also take SCHED.
 
-This pattern is undefined behaviour in Rust's model. Today it relies on the
-compiler not reordering across the lock. Removing it means giving `Space` an
-owning handle that is borrowed only from the SCHED guard. That is a refactor
-of about 60 call sites, tracked as risk R-16.
+The remaining raw-pointer-to-reference pattern is still not a sound ownership
+model in Rust's aliasing model. Removing it means giving `Space` an owning
+handle that is borrowed only from the SCHED guard. That is a refactor of about
+60 call sites, tracked as risk R-16.
 
 ## 4. TLB shootdown
 
