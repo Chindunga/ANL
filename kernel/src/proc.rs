@@ -1588,17 +1588,21 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             rsp
         }
         sysabi::SYS_ARGS => {
-            let t = s.tasks[cur].as_ref().unwrap();
-            // Threads read their process's block.
-            let leader = if t.share != 0 { let g = t.group; s.tasks.iter().flatten().find(|l| l.pid == g && l.share == 0) } else { Some(t) };
-            let Some(l) = leader else { f.rax = 0; return rsp; };
-            let n = l.args.len().min(f.rsi as usize);
+            let (share, group) = { let t = s.tasks[cur].as_ref().unwrap(); (t.share, t.group) };
+            // Threads read their process's block. Copy it before borrowing the address space mutably.
+            let args = if share != 0 {
+                s.tasks.iter().flatten().find(|l| l.pid == group && l.share == 0).map(|l| l.args.clone())
+            } else {
+                s.tasks[cur].as_ref().map(|t| t.args.clone())
+            };
+            let Some(args) = args else { f.rax = 0; return rsp; };
+            let n = args.len().min(f.rsi as usize);
             if n > 0 {
-                let Some(sp) = t.sp_mut() else { f.rax = Errno::Fault.ret(); return rsp; };
+                let Some(sp) = s.tasks[cur].as_mut().unwrap().sp_mut() else { f.rax = Errno::Fault.ret(); return rsp; };
                 if !sp.user_buffer(f.rdi, n as u64, true) { f.rax = Errno::Fault.ret(); return rsp; }
-                for (k, b) in l.args[..n].iter().enumerate() { unsafe { *(sp.translate_w(f.rdi + k as u64).unwrap() as *mut u8) = *b; } }
+                for (k, b) in args[..n].iter().enumerate() { unsafe { *(sp.translate_w(f.rdi + k as u64).unwrap() as *mut u8) = *b; } }
             }
-            f.rax = l.args.len() as u64;
+            f.rax = args.len() as u64;
             rsp
         }
         sysabi::SYS_SIGMASK => {
