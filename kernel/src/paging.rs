@@ -209,7 +209,7 @@ pub fn map_mmio(phys: u64, len: u64) {
 }
 
 /// A process address space: kernel half shared (supervisor-only), user slot private.
-pub struct Space { pub root: u64, pages: Vec<u64>, tables: Vec<u64>, dma: Vec<(u64, usize, u64)>, pub dma_bytes: usize, vmas: Vec<Vma>, pub mapped: u64, pub mmap_base: u64, huge: Vec<u64>, swapped: BTreeMap<u64, Slot>,
+pub struct Space { pub root: u64, pages: Vec<u64>, tables: Vec<u64>, dma: Vec<(u64, usize, u64)>, pub dma_bytes: usize, pub dma_next: usize, vmas: Vec<Vma>, pub mapped: u64, pub mmap_base: u64, huge: Vec<u64>, swapped: BTreeMap<u64, Slot>,
     /// While set (other threads may be running), frames and huge pages that leave the space are kept in `later` until a TLB shootdown has been done.
     pub defer: bool, later: Vec<u64>, later_huge: Vec<u64>, later_shm: Vec<u32>,
     /// File mappings that `msync` writes back: start address, length in bytes, path.
@@ -272,7 +272,7 @@ impl Space {
         let k = table(kernel_root());
         let r = table(root);
         for i in 0..512 { if i != USER_SLOT { r[i] = k[i] & !US; } }
-        Some(Space { root, pages: Vec::new(), tables: Vec::new(), dma: Vec::new(), dma_bytes: 0, vmas: Vec::new(), mapped: 0, mmap_base: MMAP_START, huge: Vec::new(), swapped: BTreeMap::new(), defer: false, later: Vec::new(), later_huge: Vec::new(), later_shm: Vec::new(), files: Vec::new(), time_page: 0, map_limit: sysabi::MMAP_MAX_PAGES })
+        Some(Space { root, pages: Vec::new(), tables: Vec::new(), dma: Vec::new(), dma_bytes: 0, dma_next: 0, vmas: Vec::new(), mapped: 0, mmap_base: MMAP_START, huge: Vec::new(), swapped: BTreeMap::new(), defer: false, later: Vec::new(), later_huge: Vec::new(), later_shm: Vec::new(), files: Vec::new(), time_page: 0, map_limit: sysabi::MMAP_MAX_PAGES })
     }
     /// Maps a fresh zeroed user page at `va`, returning its kernel-visible
     /// address. Pages are no-execute unless `exec`; a page shared by two
@@ -364,11 +364,11 @@ impl Space {
     /// Physically contiguous zeroed memory for device DMA, mapped at `va`.
     /// Returns its physical address; freed with the address space.
     pub fn map_dma(&mut self, va: u64, pages: usize) -> Option<u64> {
-        if pages == 0 || va & 0xFFF != 0 { return None; }
+        if pages == 0 || va & 0xFFF != 0 || va < DMA_BASE { return None; }
         let size = pages.checked_mul(4096)?;
         let len = u64::try_from(size).ok()?;
         let end = va.checked_add(len)?;
-        if va < USER_BASE || end > USER_END { return None; }
+        if end > USER_END { return None; }
         let new_total = self.dma_bytes.checked_add(size)?;
         self.dma.try_reserve(1).ok()?;
         let layout = Layout::from_size_align(size, 4096).ok()?;
@@ -393,7 +393,17 @@ impl Space {
         }
         self.dma.push((p, size, va));
         self.dma_bytes = new_total;
+        self.dma_next = usize::try_from(end - DMA_BASE).ok()?;
         Some(p)
+    }
+    /// True only when the complete requested range belongs to one live DMA allocation.
+    pub fn dma_contains(&self, va: u64, len: u64) -> bool {
+        if len == 0 { return false; }
+        let Some(end) = va.checked_add(len) else { return false; };
+        self.dma.iter().any(|(_, size, start)| {
+            let Some(allocation_end) = start.checked_add(*size as u64) else { return false; };
+            va >= *start && end <= allocation_end
+        })
     }
     /// Removes a DMA allocation only after its IOMMU mapping has been revoked and invalidated.
     pub fn unmap_dma(&mut self, va: u64) -> bool {
