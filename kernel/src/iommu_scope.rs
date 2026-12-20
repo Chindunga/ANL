@@ -3,17 +3,17 @@ use alloc::vec::Vec;
 
 /// Which devices of segment 0 a remapping unit translates.
 #[derive(Default)]
-pub(super) struct Scope {
-    pub(super) all: bool,
-    pub(super) endpoints: Vec<(u8, u8, u8)>,
-    pub(super) bridges: Vec<(u8, u8, u8)>,
-    pub(super) bus_ranges: Vec<(u8, u8)>,
+pub(crate) struct Scope {
+    pub(crate) all: bool,
+    pub(crate) endpoints: Vec<(u8, u8, u8)>,
+    pub(crate) bridges: Vec<(u8, u8, u8)>,
+    pub(crate) bus_ranges: Vec<(u8, u8)>,
 }
 
 /// Resolves a DMAR PCI path using live bridge bus-number registers. A path is
 /// accepted only when every intermediate hop is a bridge whose primary bus
 /// matches the bus reached by the preceding hop.
-pub(super) fn resolve_scope_path(
+pub(crate) fn resolve_scope_path(
     kind: u8,
     start_bus: u8,
     path: &[u8],
