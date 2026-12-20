@@ -2039,7 +2039,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                     let both = flags & sysabi::MAP_SHM != 0 && flags & sysabi::MAP_FILE != 0;
                     if len == 0 || len > s.tasks[cur].as_ref().and_then(|t| t.sp()).map_or(sysabi::MMAP_MAX_PAGES, |sp| sp.map_limit) * 4096 || prot & !3 != 0 || prot & 1 == 0 || flags & !known != 0 || both
                         || (flags & sysabi::MAP_PRIVATE != 0 && flags & sysabi::MAP_SHM == 0) { f.rax = Errno::Inval.ret(); return rsp; }
-                    if flags & sysabi::MAP_FILE != 0 && (extra == 0 || extra > 255 || !readable(&s, obj, extra)) { f.rax = Errno::Fault.ret(); return rsp; }
+                    if flags & sysabi::MAP_FILE != 0 && (extra == 0 || extra > 255 || !readable(&mut s, obj, extra)) { f.rax = Errno::Fault.ret(); return rsp; }
                     // A memory limit (`limit` LIMIT_MEMORY) counts the heap and every mapping of the process.
                     let t = s.tasks[cur].as_ref().unwrap();
                     let (heap, mem_limit) = s.tasks.iter().flatten().find(|x| x.group == t.group && x.share == 0).map_or((0, 0), |x| (x.heap, x.mem_limit));
@@ -2054,7 +2054,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                 }
                 _ => {
                     if f.rsi == 0 || f.rsi > sysabi::SHM_NAME_MAX { f.rax = Errno::Inval.ret(); return rsp; }
-                    if !readable(&s, f.rdi, f.rsi) { f.rax = Errno::Fault.ret(); return rsp; }
+                    if !readable(&mut s, f.rdi, f.rsi) { f.rax = Errno::Fault.ret(); return rsp; }
                     (f.rdi, f.rsi, f.rdx, f.r10, (0, 0))
                 }
             };
