@@ -1642,7 +1642,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
         sysabi::SYS_SIGRETURN => {
             let t = s.tasks[cur].as_mut().unwrap();
             if !t.in_handler || t.share != 0 { f.rax = Errno::Inval.ret(); return rsp; }
-            let Some(sp) = t.sp() else { f.rax = Errno::Fault.ret(); return rsp; };
+            let Some(sp) = t.sp_mut() else { f.rax = Errno::Fault.ret(); return rsp; };
             let (addr, size) = (f.rdi, sysabi::SIGFRAME_BYTES);
             if !sp.user_buffer(addr, size, false) { f.rax = Errno::Fault.ret(); return rsp; }
             let mut raw = [0u8; sysabi::SIGFRAME_BYTES as usize];
