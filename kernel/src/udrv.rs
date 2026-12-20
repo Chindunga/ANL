@@ -293,7 +293,7 @@ fn blk_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
     let is_blk = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.blk && g.probe_base.is_none() && g.mailbox.is_none()));
     let ok = core::cell::Cell::new(false);
     proc::answer(pid, |sp| {
-        if !is_blk || op != 0 || va % 4096 != 0 || va < DMA_BASE || va + BYTES as u64 > DMA_BASE + sp.dma_bytes as u64 { return (u64::MAX, None); }
+        if !is_blk || op != 0 || va % 4096 != 0 || !sp.dma_contains(va, BYTES as u64) { return (u64::MAX, None); }
         let Some(base) = sp.translate(va) else { return (u64::MAX, None) };
         for i in 1..PAGES as u64 {
             if sp.translate(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
@@ -330,7 +330,7 @@ fn snd_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
     let is_snd = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.snd && g.probe_base.is_none() && g.mailbox.is_none()));
     let ok = core::cell::Cell::new(false);
     proc::answer(pid, |sp| {
-        if !is_snd || op != 0 || va % 4096 != 0 || va < DMA_BASE || va + BYTES as u64 > DMA_BASE + sp.dma_bytes as u64 { return (u64::MAX, None); }
+        if !is_snd || op != 0 || va % 4096 != 0 || !sp.dma_contains(va, BYTES as u64) { return (u64::MAX, None); }
         let Some(base) = sp.translate(va) else { return (u64::MAX, None) };
         for i in 1..PAGES as u64 {
             if sp.translate(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
@@ -392,7 +392,7 @@ fn chr_register(pid: u32, va: u64, log: &mut dyn FnMut(String)) {
     let is_chr = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.chr && g.usb_box.is_none()));
     let ok = core::cell::Cell::new(false);
     proc::answer(pid, |sp| {
-        if !is_chr || va % 4096 != 0 || va < DMA_BASE || va + BYTES as u64 > DMA_BASE + sp.dma_bytes as u64 { return (u64::MAX, None); }
+        if !is_chr || va % 4096 != 0 || !sp.dma_contains(va, BYTES as u64) { return (u64::MAX, None); }
         let Some(base) = sp.translate(va) else { return (u64::MAX, None) };
         for i in 1..PAGES as u64 {
             if sp.translate(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
@@ -417,7 +417,7 @@ fn usb_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
     let is_usb = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.probe_base.is_none() && g.usb_box.is_none() && ((g.usb && g.mailbox.is_some()) || g.ps2)));
     let ok = core::cell::Cell::new(false);
     proc::answer(pid, |sp| {
-        if !is_usb || op != 0 || va % 4096 != 0 || va < DMA_BASE || va + BYTES as u64 > DMA_BASE + sp.dma_bytes as u64 { return (u64::MAX, None); }
+        if !is_usb || op != 0 || va % 4096 != 0 || !sp.dma_contains(va, BYTES as u64) { return (u64::MAX, None); }
         let Some(base) = sp.translate(va) else { return (u64::MAX, None) };
         for i in 1..PAGES as u64 {
             if sp.translate(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
