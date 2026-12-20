@@ -86,7 +86,10 @@ struct Scope { all: bool, endpoints: Vec<(u8, u8, u8)>, bridges: Vec<(u8, u8, u8
 /// Returns a validated PCI-to-PCI bridge's downstream bus interval.
 fn bridge_bus_range(bdf: (u8, u8, u8)) -> Option<(u8, u8)> {
     let class = crate::drivers::pci::read32(bdf.0, bdf.1, bdf.2, 0x08);
-    if (class >> 24) != 0x06 || ((class >> 16) & 0xFF) != 0x04 { return None; }
+    let header = crate::drivers::pci::read32(bdf.0, bdf.1, bdf.2, 0x0C);
+    if (class >> 24) != 0x06 || ((class >> 16) & 0xFF) != 0x04 || ((header >> 16) as u8 & 0x7F) != 1 {
+        return None;
+    }
     let buses = crate::drivers::pci::read32(bdf.0, bdf.1, bdf.2, 0x18);
     let primary = buses as u8;
     let secondary = (buses >> 8) as u8;
@@ -148,7 +151,7 @@ fn first_unit(dmar: &[u8]) -> Option<(u64, u8, Scope)> {
         if len < 4 || o + len > dmar.len() { return None; }
         if ty == 0 && len >= 16 && u16::from_le_bytes([dmar[o + 6], dmar[o + 7]]) == 0 {
             let base = u64::from_le_bytes(dmar[o + 8..o + 16].try_into().ok()?);
-            if base == 0 || base & 0xFFF != 0 { return None; }
+            if base == 0 || base & 0xFFF != 0 || (host_bits < 64 && base >= (1u64 << host_bits)) { return None; }
             let mut sc = Scope { all: dmar[o + 4] & 1 != 0, endpoints: Vec::new(), bridges: Vec::new(), bus_ranges: Vec::new() };
             // Device scopes: type, length, reserved (2), enumeration id, start bus, then
             // (device, function) path elements. Every bridge hop is checked against live PCI
