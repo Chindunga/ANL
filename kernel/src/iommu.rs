@@ -348,8 +348,9 @@ pub fn allow(bdf: (u8, u8, u8), phys: u64, len: u64, write: bool) -> bool {
     u.map(root, phys, len, write) && u.invalidate()
 }
 
-/// Revokes a just-installed DMA range. The caller may release its backing memory only when this
-/// returns true, which means both the leaf entries were cleared and the IOTLB invalidation completed.
+/// Revokes a just-installed DMA range. True means both the leaf entries were cleared and the
+/// IOTLB invalidation completed. Callers may conservatively retain the backing memory longer (the
+/// DMA syscall pins failed-grant allocations until the address space is torn down and quarantined).
 pub fn deny(bdf: (u8, u8, u8), phys: u64, len: u64) -> bool {
     let g = UNIT.lock();
     let Some(u) = g.as_ref() else { return !REQUIRED.load(Ordering::Acquire) };
