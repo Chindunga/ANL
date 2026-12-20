@@ -383,7 +383,11 @@ impl Space {
                     for i in 0..mapped {
                         if let Ok(Some(slot)) = self.leaf_slot(va + i as u64 * 4096, false) { *slot = 0; }
                     }
-                    unsafe { alloc::alloc::dealloc(p as *mut u8, layout); }
+                    // A sibling thread may have observed a transient user translation before rollback.
+                    // Keep the physical pages owned by this Space until teardown/quarantine rather than
+                    // reusing them without a cross-CPU TLB shootdown.
+                    self.dma.push((p, size, va));
+                    self.dma_bytes = new_total;
                     return None;
                 }
             };
@@ -393,19 +397,6 @@ impl Space {
         self.dma.push((p, size, va));
         self.dma_bytes = new_total;
         Some(p)
-    }
-    /// Removes a DMA allocation only after its IOMMU mapping has been revoked and invalidated.
-    pub fn unmap_dma(&mut self, va: u64) -> bool {
-        let Some(i) = self.dma.iter().position(|(_, _, mapped_va)| *mapped_va == va) else { return false; };
-        let (p, size, _) = self.dma.swap_remove(i);
-        let layout = Layout::from_size_align(size, 4096).expect("DMA layout was validated at allocation");
-        let pages = size / 4096;
-        for n in 0..pages {
-            if let Ok(Some(slot)) = self.leaf_slot(va + n as u64 * 4096, false) { *slot = 0; }
-        }
-        self.dma_bytes = self.dma_bytes.saturating_sub(size);
-        unsafe { alloc::alloc::dealloc(p as *mut u8, layout); }
-        true
     }
     /// Kernel address of a mapped, user-writable byte.
     pub fn translate_w(&self, va: u64) -> Option<u64> {
