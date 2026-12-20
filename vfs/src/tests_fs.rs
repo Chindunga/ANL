@@ -7,11 +7,13 @@ use super::*;
 extern crate std;
 use std::process::Command;
 use std::string::String;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::vec::Vec;
 
 fn tool(name: &str) -> bool { Command::new("sh").arg("-c").arg(format!("command -v {} >/dev/null", name)).status().map(|s| s.success()).unwrap_or(false) }
 fn tools(t: &[&str]) -> bool { t.iter().all(|t| tool(t)) }
-fn tmp(name: &str) -> String { format!("{}/aurora-fs-{}-{}", std::env::temp_dir().display(), std::process::id(), name) }
+static TMP_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+fn tmp(name: &str) -> String { format!("{}/aurora-fs-{}-{}-{}", std::env::temp_dir().display(), std::process::id(), TMP_SEQUENCE.fetch_add(1, Ordering::Relaxed), name) }
 fn run(cmd: &str) -> (bool, String) {
     let o = Command::new("sh").arg("-c").arg(cmd).output().unwrap();
     (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
