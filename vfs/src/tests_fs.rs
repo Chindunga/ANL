@@ -7,11 +7,13 @@ use super::*;
 extern crate std;
 use std::process::Command;
 use std::string::String;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::vec::Vec;
 
 fn tool(name: &str) -> bool { Command::new("sh").arg("-c").arg(format!("command -v {} >/dev/null", name)).status().map(|s| s.success()).unwrap_or(false) }
 fn tools(t: &[&str]) -> bool { t.iter().all(|t| tool(t)) }
-fn tmp(name: &str) -> String { format!("{}/aurora-fs-{}-{}", std::env::temp_dir().display(), std::process::id(), name) }
+static TMP_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+fn tmp(name: &str) -> String { format!("{}/aurora-fs-{}-{}-{}", std::env::temp_dir().display(), std::process::id(), TMP_SEQUENCE.fetch_add(1, Ordering::Relaxed), name) }
 fn run(cmd: &str) -> (bool, String) {
     let o = Command::new("sh").arg("-c").arg(cmd).output().unwrap();
     (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
@@ -258,8 +260,9 @@ fn ntfs_made_by_ntfs3g_is_read() {
     let src = tmp("ntfssrc");
     std::fs::write(&src, b"small\n").unwrap();
     let big = pattern(600_000, 11);
-    std::fs::write(tmp("ntfsbig"), &big).unwrap();
-    sh(&format!("ntfscp -q {} {} /a_directory/big.bin", img, tmp("ntfsbig")));
+    let big_path = tmp("ntfsbig");
+    std::fs::write(&big_path, &big).unwrap();
+    sh(&format!("ntfscp -q {} {} /a_directory/big.bin", img, big_path));
     for i in 0..80 { sh(&format!("ntfscp -q {} {} '/a_directory/long file name number {:03}.txt'", img, src, i)); }
     let mut v = ntfs::Ntfs::mount(disk(&img)).unwrap();
     let n = names(&mut v, "/a_directory");

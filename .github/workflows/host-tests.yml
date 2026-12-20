@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - "claude/**"
+      - "security/dma-fortification-final-2026-12-20"
   pull_request:
   workflow_dispatch:
 
@@ -28,3 +29,29 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Run host test suite
         run: cargo test
+
+  kernel-check:
+    name: Kernel UEFI compile check
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Install Rust nightly and rust-src
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - name: Install media build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y dosfstools mtools fdisk qemu-system-x86 ovmf
+      - name: Test DMAR PCI scope resolver
+        run: |
+          mkdir -p target/security-tests
+          rustc --edition=2024 --test kernel/src/iommu_scope.rs -o target/security-tests/iommu-scope
+          target/security-tests/iommu-scope
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Build and compile hardened UEFI kernel
+        run: TEST_SERIAL=1 bash -x scripts/build-media.sh
+      - name: Exercise VT-d isolation in QEMU
+        run: ONLY=iommu RUN_BUILD=0 bash scripts/qemu-test.sh

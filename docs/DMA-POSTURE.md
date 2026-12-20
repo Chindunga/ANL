@@ -7,9 +7,10 @@ what AuroraOS claims and does not claim. Code: `kernel/src/iommu.rs`,
 
 ## Configurations
 
-| | Intel VT-d present and covering all PCI (DMAR `INCLUDE_PCI_ALL`) | No IOMMU, or AMD-Vi, or a DMAR without `INCLUDE_PCI_ALL` |
+| | Intel VT-d present and covering the device (`INCLUDE_PCI_ALL`, a resolved endpoint path, or a validated bridge bus range) | No IOMMU, AMD-Vi, or device outside a proven DMAR scope |
 |---|---|---|
-| Device of a ring-3 driver | Own domain. It reaches only the driver's DMA buffers (and, for display drivers, the screen buffer), mapped IOVA = physical | **Any physical memory.** The device is limited only by the driver's honesty and the device's correctness |
+| Device of a ring-3 driver | Own domain. It reaches only the driver's DMA buffers (and, for display drivers, the screen buffer), mapped IOVA = physical | **Any physical memory** if the driver is allowed to start; the device is limited only by the driver's honesty and the device's correctness |
+| Driver admission | Starts only after the kernel proves DMAR coverage and installs its own domain | With a DMAR table present but no usable VT-d unit, or with no proven device scope, ring-3 driver start is refused. With no DMAR table, existing policy applies; `iommu=required` blocks selected packages |
 | Device of an in-kernel driver (ATA PIO, legacy) | Pass-through or identity: all RAM | All RAM |
 | Unbound device | Pass-through: all RAM | All RAM |
 | After its driver ends | Bus mastering off and context entry cleared; further DMA is blocked and logged as a fault | Bus mastering off only |
@@ -46,7 +47,7 @@ When a driver task ends (exit, crash or `end`):
 
 | Object | Owner | Freed when | Kernel access rule |
 |---|---|---|---|
-| DMA buffers | driver's `Space` (`dma` list) | only when the `Space` drops, after quarantine; `munmap`, `mprotect` and swap never touch them (outside the mmap range, not in the page list) | — |
+| DMA buffers | driver's `Space` (`dma` list) | normally when the `Space` drops, after quarantine; a failed grant's IOMMU leaves are revoked when possible, but its backing allocation remains pinned in the `Space` until driver teardown and quarantine (avoids reuse while a sibling CPU may hold a stale user TLB entry) | — |
 | Storage, network, sound, USB, character mailboxes | inside the driver's DMA buffers; must be page-aligned, physically contiguous and wholly inside them (checked at registration) | with the DMA buffers | only through `blk_with`/`nic_with`/`snd_with`/… under the `GRANTS` lock; `ended` removes the grant first, so no access after the driver ends |
 | Screen buffer (display drivers) | kernel (`SCREEN`) | never while the system runs | `owner` cleared in `ended` |
 | Device BARs | device | — | mapped into the driver only; MSI-X table pages cut out (`uirq::map_runs`) |
@@ -58,14 +59,16 @@ covered by the quarantine above.
 
 ## Claims
 
-AuroraOS claims, **only with VT-d covering all PCI devices**, that a device
-driven by a ring-3 driver cannot read or write memory outside that driver's
-DMA buffers. This claim is QEMU-tested, not hardware-validated.
+AuroraOS claims, **only for a ring-3-driven PCI function with proven DMAR coverage**
+(`INCLUDE_PCI_ALL`, a resolved endpoint path, or a validated bridge scope),
+that the device cannot read or write memory outside that driver's DMA buffers.
+This claim is QEMU-tested, not hardware-validated.
 
 AuroraOS does **not** claim:
 
 - protection against a malicious or faulty device without an IOMMU;
 - protection against forged MSIs (no interrupt remapping);
+- malformed or inconsistent PCI bridge paths: those scopes are not accepted, and ring-3 driver admission remains fail-closed;
 - protection against DMA by devices of in-kernel drivers or unbound devices
   (they stay in pass-through);
 - protection before the kernel takes over (firmware and boot-time DMA);
@@ -80,4 +83,7 @@ AuroraOS does **not** claim:
 | Unbound devices in pass-through | C1 on hostile devices | Default-deny domain for unbound devices |
 | No policy refused a DMA driver when no IOMMU is present | R-04 | **Done 2026-12-16 for driver packages:** `iommu=required` in `/system/drivers/dma-policy` (admin only) keeps network and display packages off without an IOMMU (QEMU tested, `iommu` suite). Built-in storage, USB and sound drivers still start: the machine must boot |
 | Domain page tables of an ended driver are not freed (bounded by 3 restarts per device) | minor leak | Free them after a confirmed block |
+| PCI bridge path resolution depends on live firmware bus numbering | malformed or inconsistent paths may prevent a device from starting | Add platform tests for multi-hop and nested bridge scopes; keep unresolved paths fail-closed |
+| IOMMU invalidation failure during a failed DMA grant | backing allocation could still be reachable through stale IOTLB state | Keep the allocation pinned; retry/block the device before releasing it (implemented fail-safe) |
+| Firmware advertises DMAR but VT-d cannot initialize | unrestricted DMA fallback could bypass the advertised protection | Refuse PCI ring-3 driver admission (implemented fail-closed) |
 | One remapping unit only | multi-unit platforms unprotected | Parse every DRHD |

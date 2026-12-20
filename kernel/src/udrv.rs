@@ -594,13 +594,27 @@ pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(S
             proc::SYS_DMA => {
                 let pages = r.a as usize;
                 proc::answer(r.pid, |sp| {
-                    if pages == 0 || sp.dma_bytes + pages * 4096 > DMA_LIMIT { return (0, None); }
-                    let va = DMA_BASE + sp.dma_bytes as u64;
+                    // The page count is supplied by an untrusted ring-3 driver. Bound it before
+                    // multiplication, then use checked accounting even though the cap is small.
+                    if pages == 0 || pages > DMA_LIMIT / 4096 { return (0, None); }
+                    let Some(size) = pages.checked_mul(4096) else { return (0, None); };
+                    let Some(total) = sp.dma_bytes.checked_add(size) else { return (0, None); };
+                    if total > DMA_LIMIT { return (0, None); }
+                    let Some(va) = (sp.dma_bytes as u64).checked_add(DMA_BASE) else { return (0, None); };
                     match sp.map_dma(va, pages) {
                         // The device's IOMMU domain gets the buffer before the driver learns of it.
-                        // (The i8042 does no DMA: its buffer is shared with the kernel alone.)
-                        Some(p) if platform || crate::iommu::allow((bus, dev, func), p, pages as u64 * 4096, true) => (va, None),
-                        _ => (0, None),
+                        // If installation fails, clear any partial IOMMU leaves and invalidate before
+                        // releasing the physical pages. If invalidation fails, keep the allocation pinned
+                        // in the address space until the device is stopped and its domain is blocked.
+                        Some(p) if platform || crate::iommu::allow((bus, dev, func), p, size as u64, true) => (va, None),
+                        Some(p) => {
+                            // Revoke any partial IOMMU leaves. Keep the backing allocation in this
+                            // Space even when revocation succeeds: user TLB shootdown is not global yet,
+                            // so pages are released only when the driver is stopped and quarantined.
+                            let _ = crate::iommu::deny((bus, dev, func), p, size as u64);
+                            (0, None)
+                        }
+                        None => (0, None),
                     }
                 });
             }
@@ -727,10 +741,16 @@ impl Drivers {
         if crate::iommu::active() {
             let bdf = (d.dev.bus, d.dev.dev, d.dev.func);
             match crate::iommu::confine(bdf) {
-                Ok(None) => crate::serial::write_line(&format!("[warn] iommu: {} ({}) is not behind the remapping unit; its DMA is not confined", d.dev.slot(), d.entry.name)),
+                Ok(None) => {
+                    let _ = proc::end(pid, 0, true);
+                    return Err(format!("the IOMMU cannot prove DMA coverage for {} ({})", d.dev.slot(), d.entry.name));
+                },
                 Ok(Some(did)) => crate::serial::write_line(&format!("[ ok ] iommu: {} ({}) confined to DMA domain {} (pid {})", d.dev.slot(), d.entry.name, did, pid)),
                 Err(e) => { let _ = proc::end(pid, 0, true); return Err(format!("the IOMMU could not confine {}: {}", d.dev.slot(), e)); }
             }
+        } else if crate::iommu::unavailable() {
+            let _ = proc::end(pid, 0, true);
+            return Err(format!("firmware advertises DMAR but VT-d is unavailable; refusing unrestricted DMA for {} ({})", d.dev.slot(), d.entry.name));
         }
         d.dev.enable();
         let bars = d.dev.bars();
