@@ -89,17 +89,25 @@ fn first_unit(dmar: &[u8]) -> Option<(u64, u8, Scope)> {
             let base = u64::from_le_bytes(dmar[o + 8..o + 16].try_into().ok()?);
             if base == 0 || base & 0xFFF != 0 { return None; }
             let mut sc = Scope { all: dmar[o + 4] & 1 != 0, endpoints: Vec::new(), bridges: Vec::new() };
-            // Device scopes: type, length, reserved (2), enumeration id, start bus, then (device, function) hops.
-            let mut p = o + 16;
-            while p + 6 <= o + len {
+            // Device scopes: type, length, reserved (2), enumeration id, start bus, then
+            // (device, function) path elements. We currently accept only a single-hop endpoint.
+            // Multi-hop endpoints and bridge sub-hierarchies are deliberately not inferred: without
+            // resolving the live PCI bridge topology they cannot be proven to belong to this unit.
+            let mut p = o.checked_add(16)?;
+            let end = o.checked_add(len)?;
+            while p < end {
+                if end.checked_sub(p)? < 6 { return None; }
                 let (kind, slen) = (dmar[p], dmar[p + 1] as usize);
-                if slen < 6 || p + slen > o + len { break; }
-                // Only a direct path (one hop) is followed; deeper paths would need the bridges' bus numbers.
-                if slen == 8 {
-                    let d = (dmar[p + 4], dmar[p + 6], dmar[p + 7]);
-                    match kind { 1 => sc.endpoints.push(d), 2 => sc.bridges.push(d), _ => {} }
+                if slen < 6 || (slen - 6) % 2 != 0 { return None; }
+                let next = p.checked_add(slen)?;
+                if next > end { return None; }
+                if kind == 1 && slen == 8 {
+                    // BDF = start bus, device, function. Enumeration ID is NOT the bus number.
+                    sc.endpoints.push((dmar[p + 5], dmar[p + 6], dmar[p + 7]));
+                } else if kind == 2 && slen == 8 {
+                    sc.bridges.push((dmar[p + 5], dmar[p + 6], dmar[p + 7]));
                 }
-                p += slen;
+                p = next;
             }
             return Some((base, host_bits, sc));
         }
@@ -109,10 +117,10 @@ fn first_unit(dmar: &[u8]) -> Option<(u64, u8, Scope)> {
 }
 
 impl Unit {
-    /// Whether the unit translates this device's DMA. Behind a bridge in scope, any device on a bus other
-    /// than 0 is taken as covered (the scope names the bridge, not the bus numbers firmware gave it).
+    /// Whether the unit is proven to translate this device's DMA.
+    /// Bridge sub-hierarchies are not claimed until PCI ancestry is resolved, so they fail closed.
     fn covers(&self, bdf: (u8, u8, u8)) -> bool {
-        self.scope.all || self.scope.endpoints.contains(&bdf) || (!self.scope.bridges.is_empty() && bdf.0 != 0)
+        self.scope.all || self.scope.endpoints.contains(&bdf)
     }
 
     fn sl_pass(&self) -> bool { self.ecap & (1 << 6) != 0 }
@@ -175,8 +183,11 @@ impl Unit {
 
     /// Maps `[phys, phys + len)` at the same I/O address in the second-level table `root`.
     fn map(&self, root: u64, phys: u64, len: u64, write: bool) -> bool {
+        if len == 0 { return false; }
+        let Some(raw_end) = phys.checked_add(len) else { return false; };
+        let Some(end) = raw_end.checked_add(0xFFF).map(|v| v & !0xFFF) else { return false; };
         let mut a = phys & !0xFFF;
-        while a < phys + len {
+        while a < end {
             let mut t = root;
             let shifts: &[u64] = if self.levels == 4 { &[39, 30, 21] } else { &[30, 21] };
             for &sh in shifts {
