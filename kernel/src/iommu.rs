@@ -91,7 +91,7 @@ fn bridge_bus_range(bdf: (u8, u8, u8)) -> Option<(u8, u8)> {
     let primary = buses as u8;
     let secondary = (buses >> 8) as u8;
     let subordinate = (buses >> 16) as u8;
-    if primary != bdf.0 || secondary == 0 || secondary == primary || subordinate < secondary {
+    if primary != bdf.0 || secondary <= primary || subordinate < secondary {
         return None;
     }
     Some((secondary, subordinate))
