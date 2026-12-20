@@ -208,7 +208,7 @@ pub fn map_mmio(phys: u64, len: u64) {
 }
 
 /// A process address space: kernel half shared (supervisor-only), user slot private.
-pub struct Space { pub root: u64, pages: Vec<u64>, tables: Vec<u64>, dma: Vec<(u64, usize)>, pub dma_bytes: usize, vmas: Vec<Vma>, pub mapped: u64, pub mmap_base: u64, huge: Vec<u64>, swapped: BTreeMap<u64, Slot>,
+pub struct Space { pub root: u64, pages: Vec<u64>, tables: Vec<u64>, dma: Vec<(u64, usize, u64)>, pub dma_bytes: usize, vmas: Vec<Vma>, pub mapped: u64, pub mmap_base: u64, huge: Vec<u64>, swapped: BTreeMap<u64, Slot>,
     /// While set (other threads may be running), frames and huge pages that leave the space are kept in `later` until a TLB shootdown has been done.
     pub defer: bool, later: Vec<u64>, later_huge: Vec<u64>, later_shm: Vec<u32>,
     /// File mappings that `msync` writes back: start address, length in bytes, path.
@@ -389,14 +389,14 @@ impl Space {
             *slot = (p + mapped as u64 * 4096) | P | RW | US | NX();
             mapped += 1;
         }
-        self.dma.push((p, size));
+        self.dma.push((p, size, va));
         self.dma_bytes = new_total;
         Some(p)
     }
     /// Removes a DMA allocation only after its IOMMU mapping has been revoked and invalidated.
     pub fn unmap_dma(&mut self, va: u64) -> bool {
-        let Some(i) = self.dma.iter().position(|(p, _)| *p != 0 && va >= USER_BASE) else { return false; };
-        let (p, size) = self.dma.swap_remove(i);
+        let Some(i) = self.dma.iter().position(|(_, _, mapped_va)| *mapped_va == va) else { return false; };
+        let (p, size, _) = self.dma.swap_remove(i);
         let layout = match Layout::from_size_align(size, 4096) { Ok(layout) => layout, Err(_) => return false };
         let pages = size / 4096;
         for n in 0..pages {
@@ -1008,7 +1008,7 @@ impl Drop for Space {
         self.swapped.clear();
         self.flush_later();
         for f in self.pages.drain(..).chain(self.tables.drain(..)) { free_frame(f); }
-        for (p, size) in self.dma.drain(..) { unsafe { alloc::alloc::dealloc(p as *mut u8, Layout::from_size_align(size, 4096).unwrap()) } }
+        for (p, size, _) in self.dma.drain(..) { unsafe { alloc::alloc::dealloc(p as *mut u8, Layout::from_size_align(size, 4096).unwrap()) } }
         free_frame(self.root);
     }
 }
