@@ -44,6 +44,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y dosfstools mtools fdisk qemu-system-x86 ovmf
+      - name: Test DMAR PCI scope resolver
+        run: |
+          mkdir -p target/security-tests
+          rustc --edition=2024 --test kernel/src/iommu_scope.rs -o target/security-tests/iommu-scope
+          target/security-tests/iommu-scope
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
       - name: Build and compile hardened UEFI kernel
