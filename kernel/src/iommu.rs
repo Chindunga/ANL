@@ -103,8 +103,7 @@ fn bridge_bus_range(bdf: (u8, u8, u8)) -> Option<(u8, u8)> {
     Some((secondary, subordinate))
 }
 
-/// Resolves a DMAR PCI path using live bridge bus-number registers. A path is
-/// accepted only when every int Option<(u64, u8, Scope)> {
+fn first_unit(dmar: &[u8]) -> Option<(u64, u8, Scope)> {
     if dmar.len() < 48 || &dmar[..4] != b"DMAR" { return None; }
     let host_bits = dmar[36].checked_add(1)?;
     if !(32..=64).contains(&host_bits) { return None; }
