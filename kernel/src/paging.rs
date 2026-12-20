@@ -193,6 +193,7 @@ pub fn image_permissions_match(image: &Image<'_>) -> bool {
 pub fn map_mmio(phys: u64, len: u64) {
     if len == 0 { return; }
     let Some(raw_end) = phys.checked_add(len) else { return; };
+    if raw_end > (1u64 << 52) { return; }
     let Some(end) = raw_end.checked_add((2 << 20) - 1).map(|v| v & !((2 << 20) - 1)) else { return; };
     let root = kernel_root();
     let mut a = phys & !((2 << 20) - 1);
