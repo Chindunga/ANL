@@ -1689,7 +1689,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             if !is_init(t.pid) || t.share != 0 { f.rax = Errno::Perm.ret(); return rsp; }
             let detail = match f.rdx { sysabi::SVC_TABLE => false, sysabi::SVC_DETAIL => true, _ => { f.rax = Errno::Inval.ret(); return rsp; } };
             if f.rsi as usize > if detail { sysabi::SVC_DETAIL_MAX } else { sysabi::SVC_REPORT_MAX } { f.rax = Errno::TooBig.ret(); return rsp; }
-            let Some(sp) = t.sp() else { f.rax = Errno::Fault.ret(); return rsp; };
+            let Some(sp) = t.sp_mut() else { f.rax = Errno::Fault.ret(); return rsp; };
             if f.rsi != 0 && !sp.user_buffer(f.rdi, f.rsi, false) { f.rax = Errno::Fault.ret(); return rsp; }
             // Copied a page at a time. The scheduler lock is held, so these spin locks are only ever taken in this order.
             let copy = |dst: &mut [u8]| {
@@ -1732,9 +1732,9 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             if f.rdx & !(sysabi::SPAWN_PATH | sysabi::SPAWN_HANDLE | sysabi::SPAWN_ARGS | sysabi::SPAWN_STOPPED) != 0 || (exec && f.rdx & (sysabi::SPAWN_HANDLE | sysabi::SPAWN_STOPPED) != 0) { f.rax = Errno::Inval.ret(); return rsp; }
             let with_args = f.rdx & sysabi::SPAWN_ARGS != 0;
             if with_args && f.r9 > sysabi::ARGS_MAX { f.rax = Errno::TooBig.ret(); return rsp; }
-            if with_args && f.r9 > 0 && !s.tasks[cur].as_ref().unwrap().sp().is_some_and(|sp| sp.user_buffer(f.r8, f.r9, false)) { f.rax = Errno::Fault.ret(); return rsp; }
+            if with_args && f.r9 > 0 && !s.tasks[cur].as_mut().unwrap().sp_mut().is_some_and(|sp| sp.user_buffer(f.r8, f.r9, false)) { f.rax = Errno::Fault.ret(); return rsp; }
             if f.rdx & sysabi::SPAWN_HANDLE != 0 && crate::chan::chan_of(s.tasks[cur].as_ref().unwrap().group, f.r10 as u32).is_none() { f.rax = Errno::BadF.ret(); return rsp; }
-            let (me, ok, bad) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid), t.sp().map_or(true, |sp| f.rsi == 0 || f.rsi > max || !sp.user_buffer(f.rdi, f.rsi, false))) };
+            let (me, ok, bad) = { let t = s.tasks[cur].as_mut().unwrap(); (t.pid, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid), t.sp_mut().map_or(true, |sp| f.rsi == 0 || f.rsi > max || !sp.user_buffer(f.rdi, f.rsi, false))) };
             if !ok { f.rax = Errno::Perm.ret(); return rsp; }
             if bad { f.rax = Errno::Fault.ret(); return rsp; }
             if exec {
@@ -1757,7 +1757,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             switch(&mut s, cpu, rsp)
         }
         sysabi::SYS_WAIT => {
-            let (me, ok, bad) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid), f.rsi != 0 && !t.sp().is_some_and(|sp| sp.user_buffer(f.rsi, 8, true))) };
+            let (me, ok, bad) = { let t = s.tasks[cur].as_mut().unwrap(); (t.pid, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid), f.rsi != 0 && !t.sp_mut().is_some_and(|sp| sp.user_buffer(f.rsi, 8, true))) };
             if !ok { f.rax = Errno::Perm.ret(); return rsp; }
             if f.rdx & !(sysabi::WNOHANG | sysabi::WNOTIFY | sysabi::WUNTRACED | sysabi::WCONTINUED) != 0 { f.rax = Errno::Inval.ret(); return rsp; }
             if f.rdx & sysabi::WNOTIFY != 0 { s.tasks[cur].as_mut().unwrap().notify_exit = true; f.rax = 0; return rsp; }
@@ -1776,7 +1776,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
         }
         sysabi::SYS_THREAD => {
             let (me, group, ok, good) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.group, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid),
-                t.sp().is_some_and(|sp| sp.translate(f.rdi).is_some() && f.rsi >= 64 && sp.user_buffer(f.rsi - 64, 64, true))) };
+                t.sp_mut().is_some_and(|sp| sp.translate(f.rdi).is_some() && f.rsi >= 64 && sp.user_buffer(f.rsi - 64, 64, true))) };
             if !ok { f.rax = Errno::Perm.ret(); return rsp; }
             if !good || f.rsi & 15 != 0 { f.rax = Errno::Fault.ret(); return rsp; }
             if s.tasks.iter().flatten().filter(|c| c.group == group && c.share != 0 && c.state != State::Dead).count() >= sysabi::MAX_THREADS { f.rax = Errno::Again.ret(); return rsp; }
