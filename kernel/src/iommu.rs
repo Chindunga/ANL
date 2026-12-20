@@ -128,8 +128,10 @@ fn bridge_bus_range(bdf: (u8, u8, u8)) -> Option<(u8, u8)> {
                 if slen < 6 || (slen - 6) % 2 != 0 { return None; }
                 let next = p.checked_add(slen)?;
                 if next > end { return None; }
-                if kind == 1 || kind == 2 {
+                if (kind == 1 || kind == 2) && !sc.all {
                     // Resolve the path against live PCI bridge bus registers; never guess from bus != 0.
+                    // INCLUDE_PCI_ALL already proves coverage for every device, so no per-path
+                    // topology lookup is necessary in that case.
                     resolve_scope_path(kind, dmar[p + 5], &dmar[p + 6..next], bridge_bus_range, &mut sc)?;
                 }
                 p = next;
