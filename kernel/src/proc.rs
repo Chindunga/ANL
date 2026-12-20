@@ -1538,7 +1538,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             let t = s.tasks[cur].as_mut().unwrap();
             if t.pid == 0 || t.idle || crate::udrv::granted(t.pid) { f.rax = Errno::Perm.ret(); return rsp; }
             if f.rsi == 0 || f.rsi > sysabi::RANDOM_MAX { f.rax = Errno::Inval.ret(); return rsp; }
-            let Some(sp) = t.sp() else { f.rax = Errno::Fault.ret(); return rsp; };
+            let Some(sp) = t.sp_mut() else { f.rax = Errno::Fault.ret(); return rsp; };
             if !sp.user_buffer(f.rdi, f.rsi, true) { f.rax = Errno::Fault.ret(); return rsp; }
             // From the kernel's ChaCha20 generator, seeded from the CPU generator and the entropy pool.
             let mut buf = [0u8; sysabi::RANDOM_MAX as usize];
