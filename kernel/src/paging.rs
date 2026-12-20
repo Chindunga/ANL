@@ -211,7 +211,7 @@ pub fn map_mmio(phys: u64, len: u64) {
 /// A process address space: kernel half shared (supervisor-only), user slot private.
 pub struct Space { pub root: u64, pages: Vec<u64>, tables: Vec<u64>, dma: Vec<(u64, usize, u64)>, pub dma_bytes: usize, pub dma_next: usize, vmas: Vec<Vma>, pub mapped: u64, pub mmap_base: u64, huge: Vec<u64>, swapped: BTreeMap<u64, Slot>,
     /// While set (other threads may be running), frames and huge pages that leave the space are kept in `later` until a TLB shootdown has been done.
-    pub defer: bool, later: Vec<u64>, later_huge: Vec<u64>, later_shm: Vec<u32>,
+    pub defer: bool, later: Vec<u64>, later_huge: Vec<u64>, later_shm: Vec<u32>, later_dma: Vec<(u64, usize)>,
     /// File mappings that `msync` writes back: start address, length in bytes, path.
     pub files: Vec<(u64, u64, alloc::string::String)>,
     /// Where the clock page is mapped (0: not mapped).
@@ -272,7 +272,7 @@ impl Space {
         let k = table(kernel_root());
         let r = table(root);
         for i in 0..512 { if i != USER_SLOT { r[i] = k[i] & !US; } }
-        Some(Space { root, pages: Vec::new(), tables: Vec::new(), dma: Vec::new(), dma_bytes: 0, dma_next: 0, vmas: Vec::new(), mapped: 0, mmap_base: MMAP_START, huge: Vec::new(), swapped: BTreeMap::new(), defer: false, later: Vec::new(), later_huge: Vec::new(), later_shm: Vec::new(), files: Vec::new(), time_page: 0, map_limit: sysabi::MMAP_MAX_PAGES })
+        Some(Space { root, pages: Vec::new(), tables: Vec::new(), dma: Vec::new(), dma_bytes: 0, dma_next: 0, vmas: Vec::new(), mapped: 0, mmap_base: MMAP_START, huge: Vec::new(), swapped: BTreeMap::new(), defer: false, later: Vec::new(), later_huge: Vec::new(), later_shm: Vec::new(), later_dma: Vec::new(), files: Vec::new(), time_page: 0, map_limit: sysabi::MMAP_MAX_PAGES })
     }
     /// Maps a fresh zeroed user page at `va`, returning its kernel-visible
     /// address. Pages are no-execute unless `exec`; a page shared by two
@@ -421,16 +421,19 @@ impl Space {
     /// Removes a DMA allocation only after its IOMMU mapping has been revoked and invalidated.
     pub fn unmap_dma(&mut self, va: u64) -> bool {
         let Some(i) = self.dma.iter().position(|(_, _, mapped_va)| *mapped_va == va) else { return false; };
+        if self.defer && self.later_dma.try_reserve(1).is_err() { return false; }
         let (p, size, _) = self.dma.swap_remove(i);
         let layout = Layout::from_size_align(size, 4096).expect("DMA layout was validated at allocation");
         let pages = size / 4096;
         let mut cleared = true;
         for n in 0..pages {
-            match self.leaf_slot(va + n as u64 * 4096, false) {
+            let page_va = va + n as u64 * 4096;
+            match self.leaf_slot(page_va, false) {
                 Ok(Some(slot)) => *slot = 0,
                 Ok(None) => {},
                 Err(_) => cleared = false,
             }
+            x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(page_va));
         }
         if !cleared {
             // The IOMMU grant is already revoked, but an uncertain CPU mapping still pins the pages.
@@ -438,7 +441,12 @@ impl Space {
             return false;
         }
         self.dma_bytes = self.dma_bytes.saturating_sub(size);
-        unsafe { alloc::alloc::dealloc(p as *mut u8, layout); }
+        if self.defer {
+            // Other CPUs may still have translations; release the backing pages after their shootdown.
+            self.later_dma.push((p, size));
+        } else {
+            unsafe { alloc::alloc::dealloc(p as *mut u8, layout); }
+        }
         true
     }
     /// Kernel address of a mapped, user-writable byte.
@@ -663,6 +671,7 @@ impl Space {
         // Shared-object references dropped by `munmap`: the object may free its frames now that no CPU maps them.
         for id in self.later_shm.drain(..) { crate::shm::detach(id); }
         for f in self.later_huge.drain(..) { unsafe { alloc::alloc::dealloc(f as *mut u8, Layout::from_size_align(HUGE_BYTES as usize, HUGE_BYTES as usize).unwrap()) } }
+        for (p, size) in self.later_dma.drain(..) { unsafe { alloc::alloc::dealloc(p as *mut u8, Layout::from_size_align(size, 4096).unwrap()) } }
     }
     pub fn munmap(&mut self, addr: u64, len: u64) -> Result<(), Errno> {
         if addr & 0xFFF != 0 || len == 0 || len > (1 << 38) { return Err(Errno::Inval); }
@@ -1040,6 +1049,7 @@ impl Drop for Space {
         self.flush_later();
         for f in self.pages.drain(..).chain(self.tables.drain(..)) { free_frame(f); }
         for (p, size, _) in self.dma.drain(..) { unsafe { alloc::alloc::dealloc(p as *mut u8, Layout::from_size_align(size, 4096).unwrap()) } }
+        for (p, size) in self.later_dma.drain(..) { unsafe { alloc::alloc::dealloc(p as *mut u8, Layout::from_size_align(size, 4096).unwrap()) } }
         free_frame(self.root);
     }
 }
