@@ -260,8 +260,9 @@ fn ntfs_made_by_ntfs3g_is_read() {
     let src = tmp("ntfssrc");
     std::fs::write(&src, b"small\n").unwrap();
     let big = pattern(600_000, 11);
-    std::fs::write(tmp("ntfsbig"), &big).unwrap();
-    sh(&format!("ntfscp -q {} {} /a_directory/big.bin", img, tmp("ntfsbig")));
+    let big_path = tmp("ntfsbig");
+    std::fs::write(&big_path, &big).unwrap();
+    sh(&format!("ntfscp -q {} {} /a_directory/big.bin", img, big_path));
     for i in 0..80 { sh(&format!("ntfscp -q {} {} '/a_directory/long file name number {:03}.txt'", img, src, i)); }
     let mut v = ntfs::Ntfs::mount(disk(&img)).unwrap();
     let n = names(&mut v, "/a_directory");
