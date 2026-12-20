@@ -190,15 +190,18 @@ impl Unit {
         while a < end {
             let mut t = root;
             let shifts: &[u64] = if self.levels == 4 { &[39, 30, 21] } else { &[30, 21] };
+            let mut present = true;
             for &sh in shifts {
                 let e = t + ((a >> sh) & 511) * 8;
                 let v = unsafe { read_volatile(e as *const u64) };
-                if v & 3 == 0 { return false; }
+                if v & 3 == 0 { present = false; break; }
                 t = v & 0x000F_FFFF_FFFF_F000;
             }
-            let e = t + ((a >> 12) & 511) * 8;
-            unsafe { write_volatile(e as *mut u64, 0); }
-            flush(e, 8);
+            if present {
+                let e = t + ((a >> 12) & 511) * 8;
+                unsafe { write_volatile(e as *mut u64, 0); }
+                flush(e, 8);
+            }
             a += 4096;
         }
         true
