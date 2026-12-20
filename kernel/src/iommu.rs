@@ -181,6 +181,29 @@ impl Unit {
         self.invalidate()
     }
 
+    /// Clears leaf mappings for `[phys, phys + len)`. Intermediate tables are retained for reuse.
+    fn unmap(&self, root: u64, phys: u64, len: u64) -> bool {
+        if len == 0 { return false; }
+        let Some(raw_end) = phys.checked_add(len) else { return false; };
+        let Some(end) = raw_end.checked_add(0xFFF).map(|v| v & !0xFFF) else { return false; };
+        let mut a = phys & !0xFFF;
+        while a < end {
+            let mut t = root;
+            let shifts: &[u64] = if self.levels == 4 { &[39, 30, 21] } else { &[30, 21] };
+            for &sh in shifts {
+                let e = t + ((a >> sh) & 511) * 8;
+                let v = unsafe { read_volatile(e as *const u64) };
+                if v & 3 == 0 { return false; }
+                t = v & 0x000F_FFFF_FFFF_F000;
+            }
+            let e = t + ((a >> 12) & 511) * 8;
+            unsafe { write_volatile(e as *mut u64, 0); }
+            flush(e, 8);
+            a += 4096;
+        }
+        true
+    }
+
     /// Maps `[phys, phys + len)` at the same I/O address in the second-level table `root`.
     fn map(&self, root: u64, phys: u64, len: u64, write: bool) -> bool {
         if len == 0 { return false; }
@@ -288,6 +311,15 @@ pub fn allow(bdf: (u8, u8, u8), phys: u64, len: u64, write: bool) -> bool {
     let Some(u) = g.as_ref() else { return true };
     let Some(&(_, root, _)) = u.domains.iter().find(|d| d.0 == bdf) else { return !u.covers(bdf) };
     u.map(root, phys, len, write) && u.invalidate()
+}
+
+/// Revokes a just-installed DMA range. The caller may release its backing memory only when this
+/// returns true, which means both the leaf entries were cleared and the IOTLB invalidation completed.
+pub fn deny(bdf: (u8, u8, u8), phys: u64, len: u64) -> bool {
+    let g = UNIT.lock();
+    let Some(u) = g.as_ref() else { return true };
+    let Some(&(_, root, _)) = u.domains.iter().find(|d| d.0 == bdf) else { return !u.covers(bdf) };
+    u.unmap(root, phys, len) && u.invalidate()
 }
 
 /// Blocks a device's DMA altogether (its driver ended). Its domain's tables are kept; they map only freed
