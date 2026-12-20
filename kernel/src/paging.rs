@@ -361,7 +361,9 @@ impl Space {
         self.time_page = va;
     }
     /// Physically contiguous zeroed memory for device DMA, mapped at `va`.
-    /// Returns its physical address; freed with the address space.
+    /// Returns its physical address; freed with the address space. If page-table installation fails after
+    /// allocation, the pages are still recorded and pinned until Space teardown: no cross-CPU TLB shootdown
+    /// is available at this point, so reusing them could expose a stale translation.
     pub fn map_dma(&mut self, va: u64, pages: usize) -> Option<u64> {
         if pages == 0 || va & 0xFFF != 0 { return None; }
         let size = pages.checked_mul(4096)?;
