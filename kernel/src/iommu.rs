@@ -124,8 +124,12 @@ fn resolve_scope_path(
         if kind == 2 || !final_hop {
             let (secondary, subordinate) = bridge_range(bdf)?;
             if parent_subordinate.is_some_and(|limit| bus > limit || subordinate > limit) { return None; }
-            scope.bridges.push(bdf);
-            if kind == 2 && final_hop { scope.bus_ranges.push((secondary, subordinate)); }
+            // A type-1 endpoint scope uses intermediate bridges only as path components.
+            // A type-2 bridge scope covers the final bridge and its downstream bus interval.
+            if kind == 2 && final_hop {
+                scope.bridges.push(bdf);
+                scope.bus_ranges.push((secondary, subordinate));
+            }
             parent_subordinate = Some(subordinate);
             bus = secondary;
         } else {
