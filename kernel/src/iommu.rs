@@ -82,7 +82,7 @@ struct Scope { all: bool, endpoints: Vec<(u8, u8, u8)>, bridges: Vec<(u8, u8, u8
 /// Returns a validated PCI-to-PCI bridge's downstream bus interval.
 fn bridge_bus_range(bdf: (u8, u8, u8)) -> Option<(u8, u8)> {
     let class = crate::drivers::pci::read32(bdf.0, bdf.1, bdf.2, 0x08);
-    if (class >> 24 != 0x06 || (class >> 16) & 0xFF != 0x04 { return None; }
+    if (class >> 24) != 0x06 || ((class >> 16) & 0xFF) != 0x04 { return None; }
     let buses = crate::drivers::pci::read32(bdf.0, bdf.1, bdf.2, 0x18);
     let primary = buses as u8;
     let secondary = (buses >> 8) as u8;
