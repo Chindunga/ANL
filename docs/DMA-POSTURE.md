@@ -7,9 +7,10 @@ what AuroraOS claims and does not claim. Code: `kernel/src/iommu.rs`,
 
 ## Configurations
 
-| | Intel VT-d present and covering all PCI (DMAR `INCLUDE_PCI_ALL`) | No IOMMU, or AMD-Vi, or a DMAR without `INCLUDE_PCI_ALL` |
+| | Intel VT-d present and covering the device (DMAR `INCLUDE_PCI_ALL` or a proven endpoint scope) | No IOMMU, AMD-Vi, or device outside a proven DMAR scope |
 |---|---|---|
-| Device of a ring-3 driver | Own domain. It reaches only the driver's DMA buffers (and, for display drivers, the screen buffer), mapped IOVA = physical | **Any physical memory.** The device is limited only by the driver's honesty and the device's correctness |
+| Device of a ring-3 driver | Own domain. It reaches only the driver's DMA buffers (and, for display drivers, the screen buffer), mapped IOVA = physical | **Any physical memory** if the driver is allowed to start; the device is limited only by the driver's honesty and the device's correctness |
+| Driver admission | Starts only after the kernel proves DMAR coverage and installs its own domain | With an active VT-d unit but no proven scope, driver start is refused. With no supported IOMMU, existing policy applies; `iommu=required` blocks selected packages |
 | Device of an in-kernel driver (ATA PIO, legacy) | Pass-through or identity: all RAM | All RAM |
 | Unbound device | Pass-through: all RAM | All RAM |
 | After its driver ends | Bus mastering off and context entry cleared; further DMA is blocked and logged as a fault | Bus mastering off only |
@@ -66,6 +67,7 @@ AuroraOS does **not** claim:
 
 - protection against a malicious or faulty device without an IOMMU;
 - protection against forged MSIs (no interrupt remapping);
+- devices behind bridge sub-hierarchies not yet resolved from PCI topology: those devices are deliberately not admitted as ring-3 drivers when VT-d is active;
 - protection against DMA by devices of in-kernel drivers or unbound devices
   (they stay in pass-through);
 - protection before the kernel takes over (firmware and boot-time DMA);
