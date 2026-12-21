@@ -67,6 +67,14 @@ fn kind_name(k: AssertKind) -> &'static str {
         AssertKind::PreventDisplaySleep => "PreventDisplaySleep",
     }
 }
+
+fn platform_bit(k: AssertKind) -> u8 {
+    match k {
+        AssertKind::PreventUserIdleSystemSleep => 1,
+        AssertKind::PreventSystemSleep => 2,
+        AssertKind::PreventDisplaySleep => 4,
+    }
+}
 fn errno(e: PowerError) -> u64 {
     (match e {
         PowerError::NoSuchAssertion | PowerError::NoSuchNode => Errno::NoEnt,
@@ -82,6 +90,9 @@ struct Daemon {
     out: *mut u8,
     status: *mut u8,
     hooks: BTreeSet<u32>,
+    /// Effective assertion kinds requested by live client assertions.
+    /// AuroraOS has no external platform assertion provider yet.
+    platform_mask: u8,
     /// Settings (see `ipc::SETTINGS`).
     idle_min: u64,
     idle_wake: u64,
@@ -246,13 +257,20 @@ impl Daemon {
                     };
                     self.emit(ipc::OUT_NOTIFY, client, 0, p as u64, seq, "");
                 }
-                Action::SetPlatformAssertion { .. } => {}
+                Action::SetPlatformAssertion { kind, on } => {
+                    let bit = platform_bit(kind);
+                    if on { self.platform_mask |= bit; } else { self.platform_mask &= !bit; }
+                    self.dirty = true;
+                }
                 Action::AssertionForceReleased { id, owner, kind } => {
                     Line::new().s("powerd: released ").s(kind_name(kind)).s(" id ").u(id).s(" of pid ").u(owner as u64).s(": held longer than assertionmax").say();
                 }
                 Action::HookTimedOut { client } => {
                     self.timeouts += 1;
                     Line::new().s("powerd: pid ").u(client as u64).s(" did not acknowledge the sleep notice in time; sleeping without it").say();
+                }
+                Action::PolicyUpdated(p) => {
+                    Line::new().s("powerd: policy ").s(match p.mode { powerd::policy::PowerMode::Performance => "performance", powerd::policy::PowerMode::Balanced => "balanced", powerd::policy::PowerMode::PowerSaver => "power-saver" }).s(", thermal ").s(match p.thermal { powerd::policy::ThermalState::Normal => "normal", powerd::policy::ThermalState::Warm => "warm", powerd::policy::ThermalState::Hot => "hot", powerd::policy::ThermalState::Critical => "critical" }).s(", CPU cap ").u(p.cpu_performance_cap as u64).s("%, runtime device PM ").s(if p.runtime_device_pm { "on" } else { "off" }).say();
                 }
                 Action::Anomaly(w) => { Line::new().s("powerd: ").s(w).say(); }
             }
@@ -292,6 +310,32 @@ impl Daemon {
         t.push_str(&format!("hooks      {} client(s){}{}\n", hooks.len(), if hooks.is_empty() { "" } else { ": pid " }, hooks.join(", ")));
         let audit = self.core.audit(now, 0);
         t.push_str(&format!("assertions {} held; idle sleep {}\n", audit.len(), if self.core.blocks_idle_sleep() { "held off" } else { "allowed" }));
+        t.push_str(&format!("platform   assertion requests: idle={}, system={}, display={} (no external provider)\n",
+            self.platform_mask & 1 != 0, self.platform_mask & 2 != 0, self.platform_mask & 4 != 0));
+        let policy = self.core.policy_decision();
+        let source = match self.core.source() { PowerSource::Ac => "AC", PowerSource::Battery => "battery" };
+        let mode = match policy.mode {
+            powercore::policy::PowerMode::Performance => "performance",
+            powercore::policy::PowerMode::Balanced => "balanced",
+            powercore::policy::PowerMode::PowerSaver => "power-saver",
+        };
+        let thermal = match policy.thermal {
+            powercore::policy::ThermalState::Normal => "normal",
+            powercore::policy::ThermalState::Warm => "warm",
+            powercore::policy::ThermalState::Hot => "hot",
+            powercore::policy::ThermalState::Critical => "critical",
+        };
+        let fan = match policy.fan {
+            powercore::policy::FanPolicy::Firmware => "firmware",
+            powercore::policy::FanPolicy::Quiet => "quiet",
+            powercore::policy::FanPolicy::Aggressive => "aggressive",
+            powercore::policy::FanPolicy::Emergency => "emergency",
+        };
+        t.push_str(&format!("policy     requested: {} on {}, thermal {}, CPU cap {}%, runtime PM {}, display idle {} ms, fan {}\\n",
+            mode, source, thermal, policy.cpu_performance_cap,
+            if policy.runtime_device_pm { "on" } else { "off" }, policy.display_idle_ms, fan));
+        t.push_str(&format!("policy     provider: not connected; applied state unknown; low-battery sleep {}, thermal shutdown required {}\\n",
+            policy.request_low_battery_sleep, policy.thermal_shutdown_required));
         for a in audit.iter().take(24) {
             t.push_str(&format!("  pid {}  {}  '{}'  {} s (id {})\n", a.owner, kind_name(a.kind), a.name, a.age_ms / 1000, a.id));
         }
@@ -330,7 +374,7 @@ fn main() -> i32 {
 
     let now = uptime_ms();
     let core = PowerCore::new(Config::default(), now, PowerSource::Ac);
-    let mut d = Daemon { core, out, status, hooks: BTreeSet::new(), idle_min: 0, idle_wake: 0, last_activity: now, asked: false,
+    let mut d = Daemon { core, out, status, hooks: BTreeSet::new(), platform_mask: 0, idle_min: 0, idle_wake: 0, last_activity: now, asked: false,
         schedule: None, minute: u64::MAX, fired: u64::MAX, notice: None, last: String::new(), sleeps: 0, timeouts: 0, dirty: true };
     put!(state, ipc::STATE_READY);
     let mut status_at = 0;

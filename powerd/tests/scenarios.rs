@@ -200,3 +200,27 @@ fn apply_routes_platform_actions_and_returns_client_ones() {
     assert_eq!(m.log, ["allow 1"]);
     assert_eq!(rest, vec![Action::Notify { client: 3, phase: Phase::WillSleep, seq: 1 }]);
 }
+
+#[test]
+fn central_policy_recomputes_on_source_and_telemetry_changes() {
+    let mut c = core();
+    assert_eq!(c.policy_decision().mode, powerd::policy::PowerMode::Balanced);
+    c.on_event(1, PowerEvent::PowerSourceChanged(PowerSource::Battery));
+    assert_eq!(c.policy_decision().mode, powerd::policy::PowerMode::PowerSaver);
+    assert!(c.take_actions().iter().any(|a| matches!(a, Action::PolicyUpdated(p) if p.mode == powerd::policy::PowerMode::PowerSaver)));
+    c.update_policy_telemetry(Some(5), Some(92_000), Some(powerd::policy::PowerMode::Performance));
+    let p = c.policy_decision();
+    assert_eq!(p.mode, powerd::policy::PowerMode::PowerSaver);
+    assert_eq!(p.cpu_performance_cap, 45);
+    assert!(p.request_low_battery_sleep);
+}
+
+#[test]
+fn invalid_policy_config_is_not_activated() {
+    let mut c = core();
+    let before = c.policy_decision();
+    let mut cfg = powerd::policy::PolicyConfig::default();
+    cfg.critical_battery_percent = cfg.low_battery_percent;
+    assert_eq!(c.set_policy_config(cfg), Err(powerd::policy::ConfigError::BatteryThresholdOrder));
+    assert_eq!(c.policy_decision(), before);
+}
