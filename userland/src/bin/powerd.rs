@@ -312,6 +312,30 @@ impl Daemon {
         t.push_str(&format!("assertions {} held; idle sleep {}\n", audit.len(), if self.core.blocks_idle_sleep() { "held off" } else { "allowed" }));
         t.push_str(&format!("platform   assertion requests: idle={}, system={}, display={} (no external provider)\n",
             self.platform_mask & 1 != 0, self.platform_mask & 2 != 0, self.platform_mask & 4 != 0));
+        let policy = self.core.policy_decision();
+        let source = match self.core.source() { PowerSource::Ac => "AC", PowerSource::Battery => "battery" };
+        let mode = match policy.mode {
+            powercore::policy::PowerMode::Performance => "performance",
+            powercore::policy::PowerMode::Balanced => "balanced",
+            powercore::policy::PowerMode::PowerSaver => "power-saver",
+        };
+        let thermal = match policy.thermal {
+            powercore::policy::ThermalState::Normal => "normal",
+            powercore::policy::ThermalState::Warm => "warm",
+            powercore::policy::ThermalState::Hot => "hot",
+            powercore::policy::ThermalState::Critical => "critical",
+        };
+        let fan = match policy.fan {
+            powercore::policy::FanPolicy::Firmware => "firmware",
+            powercore::policy::FanPolicy::Quiet => "quiet",
+            powercore::policy::FanPolicy::Aggressive => "aggressive",
+            powercore::policy::FanPolicy::Emergency => "emergency",
+        };
+        t.push_str(&format!("policy     requested: {} on {}, thermal {}, CPU cap {}%, runtime PM {}, display idle {} ms, fan {}\\n",
+            mode, source, thermal, policy.cpu_performance_cap,
+            if policy.runtime_device_pm { "on" } else { "off" }, policy.display_idle_ms, fan));
+        t.push_str(&format!("policy     provider: not connected; applied state unknown; low-battery sleep {}, thermal shutdown required {}\\n",
+            policy.request_low_battery_sleep, policy.thermal_shutdown_required));
         for a in audit.iter().take(24) {
             t.push_str(&format!("  pid {}  {}  '{}'  {} s (id {})\n", a.owner, kind_name(a.kind), a.name, a.age_ms / 1000, a.id));
         }
