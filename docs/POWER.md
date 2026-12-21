@@ -116,9 +116,10 @@ The policy is acpid's and runs outside the kernel. The kernel only bounds the le
 - **Fans and active cooling.** `_ACx` and fan power resources need hardware access that acpid does not have,
   so fans are reported, not driven.
 
-`power status` shows the policy line from acpid and the throttle the kernel applies. A GPE now makes acpid
-read the devices at once, so lid, battery and temperature changes that the firmware signals that way are
-not limited to the 30 s poll.
+`power status` shows the policy line from acpid and the throttle the kernel applies. A kernel GPE notification
+currently kicks acpid to refresh its device readings early. This is only a refresh hint: the kernel disables the
+unhandled GPE, and acpid does not yet execute the corresponding AML `_Lxx`/`_Exx` event method. Firmware
+changes not noticed through this kick are still found by the 30 s poll.
 
 ## Batteries, AC adapters, lids, fans and thermal zones (`acpid`)
 
@@ -162,12 +163,12 @@ lid/critical-battery actions and mAh batteries.
 - Driver contracts for EHCI, UHCI, PS/2, the legacy ports and the display drivers: these are still quiesced and
   restarted by the kernel around S3.
 - Fans and active cooling, P-states and C-states deeper than C1: these need ACPI methods with hardware access.
-- Dark wakes, `CanSleep` queries from the platform, and the power-domain graph are in the crate but not used:
-  the kernel has no maintenance wake source, and devices are not modelled as a tree yet.
+- Dark wakes and `CanSleep` queries from the platform are in the crate but are not wired to a platform wake
+  source/query path. The power-domain graph is also standalone: devices are not yet modelled as a tree.
 - Display sleep (`PreventDisplaySleep` is kept and reported, but nothing turns the screen off).
 - Batteries and lids: `acpid` reads them (see below), but only when the firmware's AML answers without
   hardware. On most laptops `_BST` and `_LID` read the embedded controller, which acpid cannot reach yet,
-  so those readings show as "needs the embedded controller". Lid and battery changes are polled every 30 s,
-  not delivered as GPE events.
+  so those readings show as "needs the embedded controller". Lid and battery changes are polled every 30 s.
+  A GPE can trigger an early refresh, but AML GPE event methods are not executed yet.
 - Device runtime suspend beyond the kernel's own policy, and hibernate (see [GAPS.md](GAPS.md) section 6).
 - Physical hardware testing. Resume is the risky part and emulation says little about it.
