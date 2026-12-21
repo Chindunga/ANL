@@ -55,6 +55,8 @@ pub struct PowerCore {
     policy_cfg: PolicyConfig,
     policy_input: PolicyInput,
     policy_decision: PolicyDecision,
+    /// The thermal input is the last known one: its readings went stale.
+    thermal_held: bool,
     seq: u64,
     out: Vec<Action>,
 }
@@ -69,8 +71,9 @@ impl PowerCore {
             source,
             platform_mask: 0,
             policy_cfg: PolicyConfig::default(),
-            policy_input: PolicyInput { source, battery_percent: None, temperature_millicelsius: None, requested_mode: None },
-            policy_decision: policy::resolve(&PolicyConfig::default(), PolicyInput { source, battery_percent: None, temperature_millicelsius: None, requested_mode: None }),
+            policy_input: PolicyInput::new(source),
+            policy_decision: policy::resolve(&PolicyConfig::default(), PolicyInput::new(source)),
+            thermal_held: false,
             seq: 0,
             out: Vec::new(),
         }
@@ -112,8 +115,39 @@ impl PowerCore {
         self.policy_input.requested_mode = requested_mode;
         self.recompute_policy();
     }
+    /// Update every telemetry-derived input at once (from `telemetry::Store::summary`). The power source, the
+    /// requested mode, the display assertion and the previous thermal state stay the core's own.
+    pub fn update_telemetry(&mut self, t: &crate::telemetry::Summary) {
+        if let Some(src) = t.source {
+            if src != self.source { self.source = src; self.sync_platform(); }
+        }
+        let i = &mut self.policy_input;
+        i.battery_percent = t.battery_percent;
+        i.battery_critical_flag = t.battery_critical;
+        i.battery_charging = t.battery_charging;
+        // Temperature readings that went stale do not lift a thermal restriction: the last known zone stays
+        // in force (and is reported as held) until a fresh reading comes. Missing from the start is unknown.
+        if t.temp_mc.is_some() || !t.stale {
+            i.temperature_millicelsius = t.temp_mc;
+            i.passive_millicelsius = t.passive_mc;
+            i.critical_trip_millicelsius = t.critical_mc;
+            self.thermal_held = false;
+        } else {
+            self.thermal_held = i.temperature_millicelsius.is_some();
+        }
+        self.recompute_policy();
+    }
+    /// The configuration in force.
+    pub fn policy_config(&self) -> PolicyConfig { self.policy_cfg }
+    /// A user or admin power mode; `None` goes back to the AC/battery default.
+    pub fn set_requested_mode(&mut self, m: Option<policy::PowerMode>) { self.policy_input.requested_mode = m; self.recompute_policy(); }
+    pub fn policy_input(&self) -> PolicyInput { self.policy_input }
+    /// True while the thermal state comes from readings that have gone stale.
+    pub fn thermal_held(&self) -> bool { self.thermal_held }
     fn recompute_policy(&mut self) {
         self.policy_input.source = self.source;
+        self.policy_input.previous_thermal = self.policy_decision.thermal;
+        self.policy_input.display_held = self.platform_mask & AssertKind::PreventDisplaySleep.bit() != 0;
         let next = policy::resolve(&self.policy_cfg, self.policy_input);
         if next != self.policy_decision {
             self.policy_decision = next;
@@ -166,6 +200,7 @@ impl PowerCore {
             }
         }
         self.platform_mask = want;
+        if diff & AssertKind::PreventDisplaySleep.bit() != 0 { self.recompute_policy(); }
     }
 
     // ---- clients ----

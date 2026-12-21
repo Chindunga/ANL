@@ -111,6 +111,8 @@ mod policy_provider_tests {
             fan: FanPolicy::Firmware,
             request_low_battery_sleep: false,
             thermal_shutdown_required: false,
+            battery_warning: false,
+            display_held: false,
         }
     }
 

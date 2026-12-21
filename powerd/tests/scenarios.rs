@@ -105,7 +105,9 @@ fn prevent_system_sleep_only_counts_on_ac() {
     c.create_assertion(0, 5, AssertKind::PreventSystemSleep, "x", None).unwrap();
     assert_eq!(c.take_actions(), vec![Action::SetPlatformAssertion { kind: AssertKind::PreventSystemSleep, on: true }]);
     c.on_event(1, PowerEvent::PowerSourceChanged(PowerSource::Battery));
-    assert_eq!(c.take_actions(), vec![Action::SetPlatformAssertion { kind: AssertKind::PreventSystemSleep, on: false }]);
+    // The source change also re-resolves the system policy (battery mode); only the assertion matters here.
+    let acts: Vec<Action> = c.take_actions().into_iter().filter(|a| !matches!(a, Action::PolicyUpdated(_))).collect();
+    assert_eq!(acts, vec![Action::SetPlatformAssertion { kind: AssertKind::PreventSystemSleep, on: false }]);
     c.on_event(2, PowerEvent::CanSleep { token: t(1) });
     assert_eq!(c.take_actions(), vec![Action::Allow(t(1))]);
 }
@@ -211,7 +213,8 @@ fn central_policy_recomputes_on_source_and_telemetry_changes() {
     c.update_policy_telemetry(Some(5), Some(92_000), Some(powerd::policy::PowerMode::Performance));
     let p = c.policy_decision();
     assert_eq!(p.mode, powerd::policy::PowerMode::PowerSaver);
-    assert_eq!(p.cpu_performance_cap, 45);
+    // 2 C into the default 90..100 C hot range: 75 - 25 * 2 / 10.
+    assert_eq!(p.cpu_performance_cap, 70);
     assert!(p.request_low_battery_sleep);
 }
 
@@ -223,4 +226,37 @@ fn invalid_policy_config_is_not_activated() {
     cfg.critical_battery_percent = cfg.low_battery_percent;
     assert_eq!(c.set_policy_config(cfg), Err(powerd::policy::ConfigError::BatteryThresholdOrder));
     assert_eq!(c.policy_decision(), before);
+}
+
+#[test]
+fn display_assertion_reaches_the_policy() {
+    let mut c = core();
+    assert_ne!(c.policy_decision().display_idle_ms, 0);
+    let id = c.create_assertion(0, 5, AssertKind::PreventDisplaySleep, "video", None).unwrap();
+    assert_eq!(c.policy_decision().display_idle_ms, 0);
+    assert!(c.take_actions().iter().any(|a| matches!(a, Action::PolicyUpdated(p) if p.display_held)));
+    c.release_assertion(5, id).unwrap();
+    assert_ne!(c.policy_decision().display_idle_ms, 0);
+}
+
+#[test]
+fn telemetry_summary_drives_source_and_thermal_policy() {
+    use powerd::telemetry::Summary;
+    let mut c = core();
+    c.update_telemetry(&Summary { source: Some(PowerSource::Battery), battery_percent: Some(75), temp_mc: Some(92_500),
+        passive_mc: Some(85_000), critical_mc: Some(100_000), zone: Some(1), ..Summary::default() });
+    let p = c.policy_decision();
+    assert_eq!(c.source(), PowerSource::Battery);
+    assert_eq!(p.thermal, powerd::policy::ThermalState::Hot);
+    assert_eq!(p.cpu_performance_cap, 63);
+    // Stale telemetry keeps the source and holds the last thermal state (a restriction is not lifted on silence).
+    c.update_telemetry(&Summary { stale: true, ..Summary::default() });
+    assert_eq!(c.source(), PowerSource::Battery);
+    assert_eq!(c.policy_decision().thermal, powerd::policy::ThermalState::Hot);
+    assert!(c.thermal_held());
+    assert_eq!(c.policy_decision().request_low_battery_sleep, false);
+    // A fresh set without zones (no thermal hardware) clears it.
+    c.update_telemetry(&Summary { source: Some(PowerSource::Ac), ..Summary::default() });
+    assert_eq!(c.policy_decision().thermal, powerd::policy::ThermalState::Normal);
+    assert!(!c.thermal_held());
 }

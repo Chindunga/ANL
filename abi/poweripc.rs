@@ -23,7 +23,13 @@
 //! it as a message from pid 0: [`NOTE_TAG`], the phase, then the sequence number (u64).
 
 pub const MAGIC: u32 = 0x4452_5750; // "PWRD"
-pub const VERSION: u32 = 1;
+/// Version 2 adds telemetry ([`EV_TELEMETRY`]), mechanism providers ([`EV_PROVIDER`], [`OUT_POLICY`],
+/// [`EV_PROVIDER_ACK`]), emergency power-off ([`OUT_SHUTDOWN`]), user notices ([`OUT_NOTE`]), device topology
+/// ([`EV_DEVICE`]) and wake sources. A version 1 `powerd` still works: the kernel sends it none of these and
+/// keeps its own safety fallbacks (see `docs/POWER.md`).
+pub const VERSION: u32 = 2;
+/// The oldest `powerd` protocol the kernel accepts.
+pub const MIN_VERSION: u32 = 1;
 
 /// Messages from the kernel (the first byte; sender pid 0).
 pub const MSG_START: u8 = 1;
@@ -90,6 +96,22 @@ pub const EV_SETTING: u32 = 9;
 pub const EV_REQUEST: u32 = 10;
 /// A client ended: client = pid.
 pub const EV_DIED: u32 = 11;
+/// (v2) One validated sensor reading: token = the kernel's reading-set sequence; a = `TELE_*` kind | index << 8
+/// | flags (`TF_*`) << 16; b = when it was sampled (kernel uptime, ms); name = the payload ([`Telemetry`]).
+/// A set ends with a `TELE_END` record whose index is the number of records in the set.
+pub const EV_TELEMETRY: u32 = 12;
+/// (v2) A mechanism provider is available: client = provider id, a = mechanisms it supports (`MECH_*` bits),
+/// b = its protocol version | step size of its CPU cap in tenths of a percent << 16; name = its name.
+pub const EV_PROVIDER: u32 = 13;
+/// (v2) A provider's answer to [`OUT_POLICY`]: client = provider id, token = request id, a = generation,
+/// b = result (`PROV_*`) | applied mechanisms << 8 | unsupported << 16 | failed << 24; name = the observed
+/// state read back after the attempt ([`Observed`]). A mechanism in none of the three masks is unknown.
+pub const EV_PROVIDER_ACK: u32 = 14;
+/// (v2) A provider went away (its process ended, or the kernel withdrew it): client = provider id.
+pub const EV_PROVIDER_LOST: u32 = 15;
+/// (v2) A device in the kernel's topology: client = device id (`segment << 16 | bus << 8 | dev << 3 | func`),
+/// a = parent device id (`DEVICE_ROOT`: on the root complex), b = `DS_*` flags; name = its slot and driver.
+pub const EV_DEVICE: u32 = 16;
 
 // ---- out (powerd to kernel)
 pub const OUT_ALLOW: u32 = 1;
@@ -100,6 +122,13 @@ pub const OUT_SLEEP: u32 = 3;
 pub const OUT_NOTIFY: u32 = 4;
 /// Answer to a request: token = ticket, client = pid, a = 0 or an errno code (positive), b = value.
 pub const OUT_REPLY: u32 = 5;
+/// (v2) Apply a policy generation: client = provider id, token = request id (never reused), a = generation,
+/// b = mechanisms requested (`MECH_*`); text = the requested values ([`Observed`] layout).
+pub const OUT_POLICY: u32 = 6;
+/// (v2) Power off in order now (an emergency): a = `SHUTDOWN_*`, text = why.
+pub const OUT_SHUTDOWN: u32 = 7;
+/// (v2) Show the person a notice (a low battery, a hot machine): a = `NOTE_*` level, text = the notice.
+pub const OUT_NOTE: u32 = 8;
 
 // ---- requests (EV_REQUEST op, the `power` call's op)
 /// argument = kind (`KIND_*`), b = timeout in ms (0: none), name = the assertion's name. Value: its id.
@@ -129,6 +158,230 @@ pub const REASON_REQUESTED: u64 = 5;
 
 pub const WAKE_FULL: u64 = 0;
 pub const WAKE_DARK: u64 = 1;
+/// (v2) `EV_HAS_POWERED_ON` b: what woke the machine, as far as the kernel can tell.
+pub const WAKE_SRC_UNKNOWN: u64 = 0;
+pub const WAKE_SRC_RTC: u64 = 1;
+pub const WAKE_SRC_BUTTON: u64 = 2;
+pub const WAKE_SRC_INPUT: u64 = 3;
+pub const WAKE_SRC_NOT_SLEPT: u64 = 4;
+
+pub fn wake_source_text(w: u64) -> &'static str {
+    match w {
+        WAKE_SRC_RTC => "RTC alarm",
+        WAKE_SRC_BUTTON => "power button",
+        WAKE_SRC_INPUT => "keyboard or pointer",
+        WAKE_SRC_NOT_SLEPT => "the sleep did not happen",
+        _ => "unknown",
+    }
+}
+
+// ---- telemetry (v2)
+pub const TELE_AC: u64 = 1;
+pub const TELE_BATTERY: u64 = 2;
+pub const TELE_THERMAL: u64 = 3;
+pub const TELE_FAN: u64 = 4;
+pub const TELE_LID: u64 = 5;
+pub const TELE_BUTTON: u64 = 6;
+pub const TELE_END: u64 = 7;
+/// The reading was made up for a test (`power inject`, test images only), not read from the firmware.
+pub const TF_INJECTED: u64 = 1;
+/// The device is there but its value could not be read (its methods need the embedded controller, say).
+pub const TF_UNREADABLE: u64 = 2;
+/// Most records in one set; more are dropped by the kernel.
+pub const TELE_SET_MAX: usize = 24;
+/// Telemetry older than this is stale: `powerd` acts on none of it (two refreshes and a margin).
+pub const TELE_FRESH_MS: u64 = 75_000;
+
+pub const BAT_UNKNOWN: u8 = 0;
+pub const BAT_DISCHARGING: u8 = 1;
+pub const BAT_CHARGING: u8 = 2;
+pub const BAT_FULL: u8 = 3;
+pub const BAT_IDLE: u8 = 4;
+/// "Not known" in a u8, u16 or u32 field, and an absent temperature.
+pub const NONE_U8: u8 = 0xFF;
+pub const NONE_U16: u16 = 0xFFFF;
+pub const NONE_U32: u32 = 0xFFFF_FFFF;
+pub const NONE_MC: i32 = i32::MIN;
+/// Temperatures outside this range (milli-degrees Celsius) are not readings.
+pub const MC_MIN: i32 = -40_000;
+pub const MC_MAX: i32 = 200_000;
+
+/// A sensor reading, decoded and checked. Any record that fails the checks decodes to `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Telemetry {
+    Ac { online: bool },
+    /// percent 0..=100; `critical` is the firmware's own flag; health = full charge in percent of design.
+    Battery { percent: u8, state: u8, critical: bool, health: Option<u8>, minutes: Option<u16> },
+    /// Milli-degrees Celsius; the firmware's passive and critical trip points when it gives them.
+    Thermal { temp_mc: i32, passive_mc: Option<i32>, critical_mc: Option<i32> },
+    /// `present` from `_STA`; rpm only where the firmware reports a speed (`_FST`).
+    Fan { present: bool, rpm: Option<u32> },
+    Lid { open: bool },
+    /// 1: power button, 2: sleep button.
+    Button { which: u8 },
+    /// End of a set of `count` records.
+    End { count: u8 },
+}
+
+fn le_i32(b: &[u8], o: usize) -> i32 { i32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) }
+fn le_u32(b: &[u8], o: usize) -> u32 { u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) }
+fn mc_ok(v: i32) -> bool { (MC_MIN..=MC_MAX).contains(&v) }
+fn opt_mc(v: i32) -> Result<Option<i32>, ()> { if v == NONE_MC { Ok(None) } else if mc_ok(v) { Ok(Some(v)) } else { Err(()) } }
+
+impl Telemetry {
+    pub fn kind(&self) -> u64 {
+        match self {
+            Telemetry::Ac { .. } => TELE_AC, Telemetry::Battery { .. } => TELE_BATTERY, Telemetry::Thermal { .. } => TELE_THERMAL,
+            Telemetry::Fan { .. } => TELE_FAN, Telemetry::Lid { .. } => TELE_LID, Telemetry::Button { .. } => TELE_BUTTON,
+            Telemetry::End { .. } => TELE_END,
+        }
+    }
+    /// The 32-byte payload.
+    pub fn encode(&self) -> [u8; NAME] {
+        let mut b = [0u8; NAME];
+        match *self {
+            Telemetry::Ac { online } => b[0] = online as u8,
+            Telemetry::Battery { percent, state, critical, health, minutes } => {
+                b[0] = percent; b[1] = state; b[2] = critical as u8; b[3] = health.unwrap_or(NONE_U8);
+                b[4..6].copy_from_slice(&minutes.unwrap_or(NONE_U16).to_le_bytes());
+            }
+            Telemetry::Thermal { temp_mc, passive_mc, critical_mc } => {
+                b[0..4].copy_from_slice(&temp_mc.to_le_bytes());
+                b[4..8].copy_from_slice(&passive_mc.unwrap_or(NONE_MC).to_le_bytes());
+                b[8..12].copy_from_slice(&critical_mc.unwrap_or(NONE_MC).to_le_bytes());
+            }
+            Telemetry::Fan { present, rpm } => { b[0] = present as u8; b[4..8].copy_from_slice(&rpm.unwrap_or(NONE_U32).to_le_bytes()); }
+            Telemetry::Lid { open } => b[0] = open as u8,
+            Telemetry::Button { which } => b[0] = which,
+            Telemetry::End { count } => b[0] = count,
+        }
+        b
+    }
+    /// Decodes and checks a payload of `kind`. Booleans must be 0 or 1, percentages at most 100,
+    /// temperatures within [`MC_MIN`]..=[`MC_MAX`] with passive below critical; anything else is refused.
+    pub fn decode(kind: u64, b: &[u8; NAME]) -> Option<Telemetry> {
+        let flag = |v: u8| match v { 0 => Some(false), 1 => Some(true), _ => None };
+        Some(match kind {
+            TELE_AC => Telemetry::Ac { online: flag(b[0])? },
+            TELE_BATTERY => {
+                if b[0] > 100 || b[1] > BAT_IDLE || (b[3] != NONE_U8 && b[3] > 150) { return None; }
+                let m = u16::from_le_bytes([b[4], b[5]]);
+                Telemetry::Battery { percent: b[0], state: b[1], critical: flag(b[2])?, health: (b[3] != NONE_U8).then_some(b[3]), minutes: (m != NONE_U16).then_some(m) }
+            }
+            TELE_THERMAL => {
+                let t = le_i32(b, 0);
+                if !mc_ok(t) { return None; }
+                let (p, c) = (opt_mc(le_i32(b, 4)).ok()?, opt_mc(le_i32(b, 8)).ok()?);
+                if let (Some(p), Some(c)) = (p, c) { if p >= c { return None; } }
+                Telemetry::Thermal { temp_mc: t, passive_mc: p, critical_mc: c }
+            }
+            TELE_FAN => { let r = le_u32(b, 4); Telemetry::Fan { present: flag(b[0])?, rpm: (r != NONE_U32 && r <= 100_000).then_some(r) } }
+            TELE_LID => Telemetry::Lid { open: flag(b[0])? },
+            TELE_BUTTON if (1..=2).contains(&b[0]) => Telemetry::Button { which: b[0] },
+            TELE_END if b[0] as usize <= TELE_SET_MAX => Telemetry::End { count: b[0] },
+            _ => return None,
+        })
+    }
+}
+
+// ---- mechanism providers (v2)
+/// CPU performance cap: the most CPU time ordinary applications may use, in percent.
+pub const MECH_CPU_CAP: u64 = 1;
+/// Runtime power management of idle devices (on or off).
+pub const MECH_RUNTIME_PM: u64 = 2;
+/// The display's idle timeout (blanking).
+pub const MECH_DISPLAY: u64 = 4;
+/// Fan control.
+pub const MECH_FAN: u64 = 8;
+/// The kernel's thermal shutdown safety net.
+pub const MECH_THERMAL_SHUTDOWN: u64 = 16;
+pub const MECH_ALL: u64 = 31;
+pub const MECH_NAMES: [(u64, &str); 5] = [(MECH_CPU_CAP, "cpu-cap"), (MECH_RUNTIME_PM, "runtime-pm"), (MECH_DISPLAY, "display"), (MECH_FAN, "fan"), (MECH_THERMAL_SHUTDOWN, "thermal-shutdown")];
+
+pub const PROV_OK: u64 = 0;
+/// Some mechanisms were applied, others not (see the masks).
+pub const PROV_PARTIAL: u64 = 1;
+pub const PROV_UNSUPPORTED: u64 = 2;
+pub const PROV_BUSY: u64 = 3;
+pub const PROV_INVALID: u64 = 4;
+pub const PROV_HARDWARE: u64 = 5;
+/// The operation completed but the state read back does not match the request.
+pub const PROV_VERIFY: u64 = 6;
+/// The request's generation is older than one the provider already applied.
+pub const PROV_STALE: u64 = 7;
+pub const PROVIDER_VERSION: u64 = 1;
+/// How long a provider has to answer a policy request before `powerd` sends it again.
+pub const PROVIDER_DEADLINE_MS: u64 = 3_000;
+/// Attempts before a mechanism is marked failed.
+pub const PROVIDER_TRIES: u32 = 3;
+/// Most providers the kernel announces.
+pub const PROVIDERS_MAX: usize = 8;
+
+pub const FAN_FIRMWARE: u8 = 0;
+pub const FAN_QUIET: u8 = 1;
+pub const FAN_AGGRESSIVE: u8 = 2;
+pub const FAN_EMERGENCY: u8 = 3;
+
+/// Requested or observed mechanism values; `None` is "not requested" or "not observable".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Observed {
+    pub cpu_cap: Option<u8>,
+    pub runtime_pm: Option<bool>,
+    /// 0: never blank.
+    pub display_idle_ms: Option<u32>,
+    pub fan: Option<u8>,
+    pub shutdown_armed: Option<bool>,
+    /// (observed only) the display is blanked right now.
+    pub display_blanked: Option<bool>,
+}
+
+impl Observed {
+    pub fn encode(&self) -> [u8; NAME] {
+        let mut b = [0u8; NAME];
+        b[0] = self.cpu_cap.unwrap_or(NONE_U8);
+        b[1] = self.runtime_pm.map_or(NONE_U8, |v| v as u8);
+        b[2..6].copy_from_slice(&self.display_idle_ms.unwrap_or(NONE_U32).to_le_bytes());
+        b[6] = self.fan.unwrap_or(NONE_U8);
+        b[7] = self.shutdown_armed.map_or(NONE_U8, |v| v as u8);
+        b[8] = self.display_blanked.map_or(NONE_U8, |v| v as u8);
+        b
+    }
+    /// Refuses out-of-range values (a cap above 100, a flag other than 0, 1 or none).
+    pub fn decode(b: &[u8; NAME]) -> Option<Observed> {
+        let flag = |v: u8| match v { 0 => Some(Some(false)), 1 => Some(Some(true)), NONE_U8 => Some(None), _ => None };
+        if b[0] != NONE_U8 && b[0] > 100 { return None; }
+        if b[6] != NONE_U8 && b[6] > FAN_EMERGENCY { return None; }
+        let d = le_u32(b, 2);
+        if d != NONE_U32 && d > 86_400_000 { return None; }
+        Some(Observed {
+            cpu_cap: (b[0] != NONE_U8).then_some(b[0]), runtime_pm: flag(b[1])?, display_idle_ms: (d != NONE_U32).then_some(d),
+            fan: (b[6] != NONE_U8).then_some(b[6]), shutdown_armed: flag(b[7])?, display_blanked: flag(b[8])?,
+        })
+    }
+}
+
+pub const SHUTDOWN_THERMAL: u64 = 1;
+pub const SHUTDOWN_BATTERY: u64 = 2;
+/// The kernel powers off by itself this long after a critical temperature reading if `powerd` has not asked.
+pub const EMERGENCY_DEADLINE_MS: u64 = 15_000;
+
+pub const NOTE_INFO: u64 = 0;
+pub const NOTE_WARN: u64 = 1;
+
+// ---- device topology (v2)
+pub const DEVICE_ROOT: u32 = 0xFFFF_FFFF;
+/// PCI power management (D3hot).
+pub const DS_PM: u64 = 1;
+pub const DS_D1: u64 = 2;
+pub const DS_D2: u64 = 4;
+/// Can signal a wake (PME) from D3hot.
+pub const DS_WAKE: u64 = 8;
+/// Its driver follows the suspend and resume contract (`drv_pm`).
+pub const DS_CONTRACT: u64 = 16;
+/// In D3hot now.
+pub const DS_SUSPENDED: u64 = 32;
+pub const DS_BRIDGE: u64 = 64;
+pub const DEVICES_MAX: usize = 64;
 
 pub const PHASE_WILL_SLEEP: u8 = 1;
 pub const PHASE_WILL_POWER_ON: u8 = 2;
@@ -148,6 +401,11 @@ pub const SETTINGS: &[(&str, u64, u64, &str)] = &[
     ("idlewake", 0, 86_400, "seconds an idle sleep lasts before the RTC alarm (0: until a wake event)"),
     ("hookdeadline", 1, 20, "seconds clients get to acknowledge a sleep notice"),
     ("assertionmax", 0, 86_400, "seconds before a client's assertion is released by force (0: never)"),
+    ("displaysleep", 0, 86_400, "seconds without input before the display is blanked (0: never)"),
+    ("acmode", 0, 2, "power mode on AC: 0 performance, 1 balanced, 2 power saver"),
+    ("batterymode", 0, 2, "power mode on battery: 0 performance, 1 balanced, 2 power saver"),
+    ("lowbattery", 2, 50, "battery percent that shows a warning"),
+    ("criticalbattery", 1, 40, "battery percent that puts the machine to sleep (below lowbattery)"),
 ];
 
 #[repr(C)]
