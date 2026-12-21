@@ -269,6 +269,9 @@ impl Daemon {
                     self.timeouts += 1;
                     Line::new().s("powerd: pid ").u(client as u64).s(" did not acknowledge the sleep notice in time; sleeping without it").say();
                 }
+                Action::PolicyUpdated(p) => {
+                    Line::new().s("powerd: policy ").s(match p.mode { powerd::policy::PowerMode::Performance => "performance", powerd::policy::PowerMode::Balanced => "balanced", powerd::policy::PowerMode::PowerSaver => "power-saver" }).s(", thermal ").s(match p.thermal { powerd::policy::ThermalState::Normal => "normal", powerd::policy::ThermalState::Warm => "warm", powerd::policy::ThermalState::Hot => "hot", powerd::policy::ThermalState::Critical => "critical" }).s(", CPU cap ").u(p.cpu_performance_cap as u64).s("%, runtime device PM ").s(if p.runtime_device_pm { "on" } else { "off" }).say();
+                }
                 Action::Anomaly(w) => { Line::new().s("powerd: ").s(w).say(); }
             }
         }
