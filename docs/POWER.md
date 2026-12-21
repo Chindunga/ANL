@@ -106,20 +106,23 @@ images can drop a request on purpose: `kselftest fault pmlate 1 1 <driver>`.
 
 ## Thermal policy
 
-The policy is acpid's and runs outside the kernel. The kernel only bounds the level and applies it.
-- **Passive cooling.** When a zone is above its passive point (`_PSV`), applications lose 1 to 6 of every 8
-  scheduler ticks. The level is in proportion to how far the zone is towards its critical point, or 15 C above
-  passive when the zone gives no critical point. It comes off only once the zone is 3 C below passive.
+`powerd` decides; see [POWER-POLICY.md](POWER-POLICY.md) for the curve, the hysteresis and the emergency steps.
+`acpid` only reports the zones' temperatures and trip points, and the kernel's `kernel-cpu` provider applies
+the CPU cap `powerd` asks for.
+- **Passive cooling.** Above the passive point (`_PSV`), applications lose between 2 and 4 of every 8 scheduler
+  ticks: 75% of the CPU at the passive point, down to 50% at the critical point.
 - **What is not throttled.** System servers (drivers, file systems, power, desktop), real-time and high-class
   tasks and the kernel keep running, so a hot machine stays responsive and its I/O keeps going.
-- **Critical.** A zone at its critical point (`_CRT`) powers the machine off in order.
-- **Fans and active cooling.** `_ACx` and fan power resources need hardware access that acpid does not have,
-  so fans are reported, not driven.
+- **Critical.** A zone at its critical point (`_CRT`) gets a 25% cap and a notice at once. It gets an ordered
+  power-off after 5 s if it is still critical. The kernel powers off by itself after 15 s if `powerd` does not
+  act.
+- **Fans and active cooling.** `_ACx` and fan power resources need hardware access that acpid does not have.
+  Fans are reported, not driven, and the fan mechanism shows as unsupported.
 
-`power status` shows the policy line from acpid and the throttle the kernel applies. A kernel GPE notification
-currently kicks acpid to refresh its device readings early. This is only a refresh hint: the kernel disables the
-unhandled GPE, and acpid does not yet execute the corresponding AML `_Lxx`/`_Exx` event method. Firmware
-changes not noticed through this kick are still found by the 30 s poll.
+`power status` shows the requested policy (with its generation), each mechanism's applied or unsupported state,
+the providers, the telemetry with its age, and the emergency state. A kernel GPE notification kicks acpid to
+refresh its readings early. This is only a refresh hint: the kernel disables the unhandled GPE, and acpid does
+not execute the AML `_Lxx`/`_Exx` event method. Changes not noticed this way are found by the 30 s poll.
 
 ## Batteries, AC adapters, lids, fans and thermal zones (`acpid`)
 
@@ -144,31 +147,37 @@ ended. It is restarted up to 3 times, a refresh period apart.
 ```
 
 The battery's model, serial number and OEM strings are never printed. The readings are refreshed every
-30 s and right after a wake. acpid compares each reading with the previous one:
+30 s and right after a wake. With them acpid prints one telemetry record per device (`acpid: tele ...`, the
+`Telemetry` layout in `abi/poweripc.rs`) and a counted end record. The kernel validates the set and passes it to
+`powerd`, which decides:
 - the lid closing asks for sleep;
-- a battery becoming critical while not charging asks for sleep;
-- a change of power source is logged.
+- a battery at the low level gives a warning, and at the critical level while discharging asks for sleep;
+- a change of power source switches the policy between the AC and battery modes.
 
-Sleep requests go through `powerd` like any other request. The RTC alarm is set 12 hours ahead, and the
+acpid makes no decisions; an old acpid's `action` lines are ignored and counted as refused. Sleep requests go
+through `powerd` like any other request. The RTC alarm is set 12 hours ahead, and the
 power button wakes the machine sooner.
 
 QEMU's q35 declares none of these devices, so the test images add an SSDT (`scripts/mk-power-ssdt.py`,
 passed with `-acpitable`) with one of each and fixed readings. The `acpi` suite checks every reading, and
 the main suite's `hwcheck` run requires the power category to pass. The host tests in `acpidev` cover the
 embedded-controller case, a method that polls hardware forever, malformed tables and random AML, the
-lid/critical-battery actions and mAh batteries.
+telemetry records (unreadable devices flagged, not invented) and mAh batteries.
 
 ## Not done
 
 - Driver contracts for EHCI, UHCI, PS/2, the legacy ports and the display drivers: these are still quiesced and
   restarted by the kernel around S3.
-- Fans and active cooling, P-states and C-states deeper than C1: these need ACPI methods with hardware access.
-- Dark wakes and `CanSleep` queries from the platform are in the crate but are not wired to a platform wake
-  source/query path. The power-domain graph is also standalone: devices are not yet modelled as a tree.
-- Display sleep (`PreventDisplaySleep` is kept and reported, but nothing turns the screen off).
-- Batteries and lids: `acpid` reads them (see below), but only when the firmware's AML answers without
-  hardware. On most laptops `_BST` and `_LID` read the embedded controller, which acpid cannot reach yet,
-  so those readings show as "needs the embedded controller". Lid and battery changes are polled every 30 s.
-  A GPE can trigger an early refresh, but AML GPE event methods are not executed yet.
-- Device runtime suspend beyond the kernel's own policy, and hibernate (see [GAPS.md](GAPS.md) section 6).
+- Fan control and active cooling, P-states and C-states deeper than C1: these need ACPI methods with hardware
+  access (the embedded controller). The fan mechanism is reported as unsupported.
+- `CanSleep` queries and dark wakes are in the crate but not wired to platform wake sources. The wake source is
+  reported (RTC, power button, input, or unknown) from the PM1 status.
+- The power-domain graph is filled from the kernel's PCI topology (bridges, PCI PM, the driver contract) but is
+  used for reporting only; sleep order is still the kernel's.
+- Display sleep clears the screen buffer; there is no panel power control (DPMS or backlight) on the current
+  display drivers, and the status says so.
+- Batteries and lids: acpid reads them only when the firmware's AML answers without hardware. On most laptops
+  `_BST` and `_LID` read the embedded controller, which acpid cannot reach, so those readings are flagged
+  unreadable and nothing is decided from them. AML GPE event methods are not executed.
+- Hibernate (see [GAPS.md](GAPS.md) section 6).
 - Physical hardware testing. Resume is the risky part and emulation says little about it.

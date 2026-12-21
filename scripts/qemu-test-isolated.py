@@ -3075,9 +3075,24 @@ def acpi_events_smoke():
         n = q.mark(); q.run("power status", r"out: [^\n]*acpi     summary 1 battery, 1 AC adapter, 1 lid, 1 fan, 2 thermal zones, 1 button")
         for pat in [r"acpi     battery BAT0 75% discharging, 9\.0 W, 33750/45000 mWh \(design 48000\), 11\.4 V, about 3 h 45 min left", r"acpi     ac ADP0 offline",
                     r"acpi     thermal TZ01 92\.5 C \(passive 85\.0 C, critical 100\.0 C\)",
-                    # Roadmap 10.4: thermal policy in acpid, the throttle in the kernel (applications only).
-                    r"acpi     policy thermal throttle 3 of 8 for applications \(thermal TZ01 92\.5 C, passive 85\.0 C\); fans reported, not driven",
-                    r"thermal  applications throttled: 3 of every 8 ticks \(acpid's thermal policy\)",
+                    # powerd roadmap: acpid only reports (telemetry); powerd decides from the firmware's trip points
+                    # (TZ01 halfway between passive and critical: CPU cap 63%); the kernel provider applies the
+                    # nearest step not above it (62%, 3 of 8 ticks) and reads it back.
+                    r"acpi     telemetry: \d+ record\(s\) in the last set, set #\d+, 0 refused",
+                    r"cpu      applications may use 62% of the CPU \(3 of 8 ticks withheld",
+                    r"power      power-saver on battery; thermal hot \(92\.5 C, passive 85\.0 C, critical 100\.0 C\); battery 75%",
+                    r"policy     requested \(generation \d+\): CPU cap 63%, runtime PM on, display idle 600 s, fan aggressive",
+                    r"mechanism  cpu-cap +applied by kernel-cpu: 62% \(12\.5% steps\)",
+                    r"mechanism  runtime-pm +applied by kernel-devices: on",
+                    r"mechanism  display +applied by kernel-display: 600 s",
+                    r"mechanism  fan +unsupported: no fan control provider \(firmware-managed\)",
+                    r"mechanism  thermal-shutdown +applied by kernel-cpu: armed",
+                    r"provider   1 kernel-cpu \(cpu-cap, thermal-shutdown\): [1-9]\d* ack\(s\), 0 failure\(s\)",
+                    r"battery 0: 75% discharging, health 93%, 225 min \(\d+ s old\)",
+                    r"thermal 1: 92\.5 C, passive 85\.0 C, critical 100\.0 C \(\d+ s old\)",
+                    r"devices    [1-9]\d* in the power tree \(the kernel's PCI topology\), [1-9]\d* with PCI PM",
+                    r"emergency  thermal none; battery none",
+                    r"fans     firmware-managed: no fan control provider",
                     r"state    running", r"drivers  power contract taken by [1-9]\d* driver\(s\): [^\n]*ahci",
                     r"acpi     lid LID0 open", r"acpi     fan FAN0 present", r"acpi     thermal TZ00 40\.0 C \(passive 85\.0 C, critical 100\.0 C\)"]:
             require(r"out: [^\n]*" + pat, n, 10)
@@ -3087,9 +3102,48 @@ def acpi_events_smoke():
         require(r"out: [^\n]*devices  " + re.escape(m.group(1)) + r" \(class 0200\) in D3hot \(no driver\)", n, 10)
         require(r"out: [^\n]*idle     hlt \(C1\)", n, 10)
         n = q.mark(); q.run("lspci", r"out: [^\n]*" + re.escape(m.group(1)))
-        require(r"\[ ok \] acpi: thermal throttle 3 of 8 for applications \(thermal TZ01 92\.5 C, passive 85\.0 C\)", 0, 10)
-        # Roadmap 10.4: the driver power contract without a sleep. Every contract driver suspends, then resumes.
+        require(r"\[ ok \] power: powerd speaks power protocol 2: it owns the power policy; 3 kernel provider\(s\), [1-9]\d* device\(s\) announced", 0, 10)
+        require(r"powerd: policy power-saver on battery, thermal hot, CPU cap 63%", 0, 10)
+        require(r"\[ ok \] power: provider kernel-cpu applied generation \d+: applications may use 62% of the CPU \(3 of 8 ticks withheld\)", 0, 10)
+        if re.search(r"acpid: action ", log()): failures.append("acpi: acpid still makes decisions (action lines)")
         q.run("become admin 0000", r"admin")
+        # powerd roadmap: telemetry drives the policy end to end. A low battery (injected, flagged as such) gives
+        # one warning; a zone reaching its critical point arms the thermal emergency, and cooling calls it off.
+        n = q.mark(); q.run("power inject battery 0 15", r"out: [^\n]*injected Battery")
+        require(r"powerd: notice: the battery is low; connect the charger", n, 40)
+        require(r"\[warn\] power: the battery is low; connect the charger", n, 10)
+        n = q.mark(); q.run("power status", r"out: [^\n]*INJECTED reading\(s\) \(test\)")
+        require(r"out: [^\n]*battery 0: 15% discharging \(\d+ s old, injected for a test\)", n, 10)
+        n = q.mark(); q.type("power inject thermal 1 101 85 100")
+        require(r"powerd: thermal emergency: thermal zone 1 critical; emergency policy sent, power-off in 5 s", n, 40)
+        require(r"\[ ok \] power: provider kernel-cpu applied generation \d+: applications may use 25% of the CPU \(6 of 8 ticks withheld\)", n, 10)
+        q.type("power inject thermal 1 80 85 100")
+        require(r"powerd: thermal emergency called off: thermal zone 1 below its critical point again", n, 40)
+        if re.search(r"powerd: emergency power-off", log()[n:]): failures.append("powerd: the thermal emergency was not called off in time")
+        n = q.mark(); q.run("power inject clear", r"out: [^\n]*injected readings cleared")
+        require(r"\[ ok \] power: provider kernel-cpu applied generation \d+: applications may use 62% of the CPU \(3 of 8 ticks withheld\)", n, 40)
+        # Display power: blanked after powerd's idle timeout (read back black), woken by input; a
+        # PreventDisplaySleep assertion holds it on.
+        n = q.mark(); q.run("pmset displaysleep 3", r"out: [^\n]*displaysleep = 3")
+        require(r"\[ ok \] power: provider kernel-display applied generation \d+: blank after 3 s", n, 20)
+        require(r"display: blanked after 3 s without input \(screen buffer cleared, read back black; no panel power control on this display\)", n, 20)
+        time.sleep(0.5); q.mon("screendump target/shots/acpi-blanked.ppm", 1.0)  # not q.shot: its pointer move would wake the display
+        raw = open("target/shots/acpi-blanked.ppm", "rb").read()
+        hdr = raw.split(b"\n", 3)
+        w, h = (int(v) for v in hdr[1].split())
+        px = raw[-w * h * 3:]
+        if any(px[i] for i in range(0, len(px), 3 * 1009)): failures.append("display: the screen is not black while blanked")
+        n = q.mark(); q.mon("sendkey shift", 0.3); require(r"display: woke on input", n, 10)
+        n = q.mark(); q.run("run pwrtest display 8", r"started pwrtest as pid")
+        require(r"pwrtest: holding PreventDisplaySleep for 8 s", n, 20)
+        require(r"\[ ok \] power: provider kernel-display applied generation \d+: blank after never", n, 20)
+        time.sleep(5)
+        if re.search(r"display: blanked", log()[n:]): failures.append("display: blanked while PreventDisplaySleep was held")
+        require(r"pwrtest: released PreventDisplaySleep", n, 20)
+        require(r"display: blanked after 3 s without input", n, 20)
+        n = q.mark(); q.mon("sendkey shift", 0.3); require(r"display: woke on input", n, 10)
+        q.run("pmset displaysleep 0", r"out: [^\n]*displaysleep = 0")
+        # Roadmap 10.4: the driver power contract without a sleep. Every contract driver suspends, then resumes.
         n = q.mark(); q.run("power check", r"out: [^\n]*checking the drivers' suspend and resume")
         require(r"\[ ok \] power: driver check: suspend, then resume, without sleeping", n, 20)
         m2 = require(r"\[ ok \] power: drivers suspend: (\d+) of \1 answered in time \(slowest \d+ ms\), 0 failed, 0 late; \d+ without the power contract", n, 20)

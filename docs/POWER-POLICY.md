@@ -1,61 +1,138 @@
 # Powerd system policy
 
-Powerd is the single policy authority for OS-layer power management. Kernel and platform services are mechanism providers: they apply requested transitions and report observed state. They must not maintain competing system-wide policy.
+`powerd` (uid 905) is the only power policy authority. The kernel and `acpid` provide mechanisms and readings.
+They apply what `powerd` asks for, read the result back and report it, and keep no competing policy. The one
+exception is the kernel's fallback and safety net, described below, for when no `powerd` is deciding.
+
+Status: implemented and tested in QEMU (`acpi` suite) and by host tests (`powerd`, `acpidev`). Not tested on
+physical hardware.
+
+## Who does what
+
+| Part | Role | Hardware access |
+|---|---|---|
+| `acpid` (uid 907) | Runs the firmware's AML and reports batteries, AC adapters, lids, fans and thermal zones as telemetry records. It makes no decisions. | None. The AML interpreter refuses every port, memory and PCI access. |
+| Kernel (`acpisvc`) | Checks each telemetry set (record layout, value ranges, count) and passes it to `powerd`. | n/a |
+| `powerd` | Keeps telemetry with its age, resolves the policy, sends generation-tagged requests to the providers, tracks their answers, and runs the thermal and battery emergency steps. | None |
+| Kernel providers (`pwrprov`) | `kernel-cpu` (CPU cap, thermal shutdown net), `kernel-devices` (runtime PM), `kernel-display` (display timeout). They apply each request, read it back and acknowledge what they observed. | Kernel |
 
 ## Policy model
 
-The powerd::policy module is a deterministic, no-I/O resolver. Its configuration is PolicyConfig; inputs are PolicyInput; output is PolicyDecision. Temperatures are integer millidegrees Celsius and durations are milliseconds.
+`powerd::policy` is a deterministic resolver with no I/O. It takes `PolicyConfig` and `PolicyInput` and gives
+`PolicyDecision`. Temperatures are integer millidegrees Celsius, durations milliseconds.
 
-| Setting | Default |
-|---|---:|
-| AC mode | Balanced |
-| Battery mode | PowerSaver |
-| Low battery threshold | 20% |
-| Critical battery threshold | 8% |
-| Warm / hot / critical temperature | 80 / 90 / 100 °C |
-| Display idle timeout | 60 s |
-| Runtime device power management | enabled |
+| Setting (`pmset`) | Default | Range |
+|---|---:|---|
+| `acmode` | Balanced (1) | 0 performance, 1 balanced, 2 power-saver |
+| `batterymode` | PowerSaver (2) | same |
+| `lowbattery` | 20% | 2..50 |
+| `criticalbattery` | 8% | 1..40, below `lowbattery` |
+| `displaysleep` | 600 s | 0 (never) .. 86400 |
+| Warm / hot / critical, without firmware trip points | 80 / 90 / 100 °C | |
+| Runtime device power management | on | |
 
-## Resolution and precedence
+When a thermal zone gives its own trip points (`_PSV`, `_CRT`), they are used: hot starts at the passive point,
+warm 5 °C below it, critical at the critical point. Leaving a state needs the temperature 3 °C below its line
+(hysteresis), so a zone at the edge does not flap.
 
-1. Thermal critical and critical-battery conditions override user/admin performance requests.
-2. Hot thermal state forces PowerSaver and a 45% CPU performance cap.
-3. Warm thermal state caps requested CPU performance at 70%.
-4. Low battery prevents a Performance request from remaining in Performance mode.
-5. Otherwise an explicit requested mode wins; absent that, AC or battery default applies.
+CPU cap for applications (system servers, real-time tasks and the kernel are never limited):
 
-Thermal outputs are provider requests, not claims that hardware has already changed. A provider must report actual CPU, fan, device and display state. Missing telemetry is treated as unknown, never as a fabricated safe reading.
+| State | Cap |
+|---|---|
+| Performance / Balanced mode | 100% |
+| PowerSaver mode | 75% |
+| Warm | 88% at most |
+| Hot | 75% at the passive point, falling to 50% at the critical point |
+| Critical | 25% |
 
-## Safety semantics
+The kernel applies the cap in steps of 1/8 of the scheduler ticks (12.5%). It picks the nearest step that is
+not above the cap: a request for 63% runs at 62%, 3 of 8 ticks withheld. The acknowledgement carries the
+observed value, and `power status` shows both.
 
-- Critical battery sets request_low_battery_sleep; the system coordinator must route that request through the normal forced-sleep path.
-- Critical temperature sets thermal_shutdown_required; a platform safety provider must perform the ordered emergency shutdown.
-- Fan policy is descriptive until a real fan-control provider exists.
-- display_idle_ms and runtime_device_pm are policy targets; they do not imply that display or device providers are already integrated.
-- Configuration must pass PolicyConfig::validate before activation.
+## Precedence
 
-## Integration contract
+1. A critical temperature, or a critical battery while discharging, overrides any requested mode.
+2. Hot and warm cap the CPU as in the table, whatever the mode.
+3. A low battery stops Performance mode.
+4. Otherwise the requested mode applies, or the AC or battery default.
+5. A held `PreventDisplaySleep` assertion sets the display timeout to "never" in the decision.
 
-Powerd resolves policy and owns arbitration. CPU, device, display, ACPI/EC, fan and sleep providers execute actions and return success/failure plus observed state. The daemon should publish requested and actual values separately, retain transition history, and degrade safely when a provider is absent. PowerCore now owns the active policy configuration, telemetry snapshot and resolved decision. Power-source changes and telemetry/configuration updates recompute policy and emit Action::PolicyUpdated when the effective decision changes. The userland daemon consumes and logs that action. This is the provider notification seam; CPU, device, fan, display and emergency-sleep mechanisms still need concrete provider implementations and actual-state acknowledgements.
+## Telemetry
 
+The kernel forwards each `acpid` set as `EV_TELEMETRY` records (protocol 2). Each record has a kind, a device
+index, flags and a 32-byte payload (`abi/poweripc.rs`, `Telemetry`). A set ends with a counted `End` record.
 
-## Provider API (implemented contract; no hardware backend implied)
+- A record that fails validation is refused, and the set is counted as refused. Validation rejects unknown
+  flags, percent > 100, health > 150, passive ≥ critical, rpm > 100000 and temperatures outside −40..200 °C.
+- `powerd` accepts whole sets only. A record whose count does not match, an out-of-order set, more than 24
+  records, or a set sooner than 200 ms after the last one is refused.
+- A reading older than 75 s is stale. A stale reading is shown as `STALE ...; not acted on`. It never starts
+  or calls off an emergency, and a stale temperature keeps the last thermal state rather than lifting a
+  restriction.
+- An unreadable device (its AML needs the embedded controller) is flagged unreadable, not filled with values.
+- `power inject` (admin, test builds only) replaces or adds readings for 10 minutes. Injected readings are
+  marked as injected in every status line.
 
-`powerd::platform::PowerPolicyProvider` is the mechanism boundary. The coordinator supplies a monotonically increasing generation and the resolved `PolicyDecision`. The provider returns a `PolicyApplyReport` containing that generation and optional observed values for CPU cap, runtime device PM, display timeout, fan policy and emergency-shutdown arming.
+## Providers
 
-- `None` means unsupported or unobservable; it is not success.
-- A mismatched generation is rejected as `VerificationFailed`, preventing a stale acknowledgement from being presented as the current result.
-- `Unsupported`, `Busy`, `InvalidRequest`, `HardwareFailure` and `VerificationFailed` remain explicit errors for the coordinator to log and expose.
-- The contract deliberately does not put hardware access in powerd. A kernel or platform service implements the provider using its existing device and firmware interfaces.
+Each provider registers with its mechanisms (`EV_PROVIDER`). For each decision `powerd` makes a new generation
+and sends each provider the values for its mechanisms (`OUT_POLICY`, with a request id that is never reused).
 
-The provider contract and host unit tests are in place. The current AuroraOS userland daemon does not yet instantiate a `PowerPolicyProvider`, publish observed reports, or wire low-battery sleep and thermal emergency requests into their platform actions. Those remain integration work, not completed features.
+- The provider applies, reads back and answers (`EV_PROVIDER_ACK`): a result (`ok`, `partial`, `unsupported`,
+  `busy`, `invalid`, `hardware`, `verify`, `stale`), the applied, unsupported and failed mechanism masks, and
+  the observed values.
+- An answer for an old generation, an unknown request or provider, or with a bad payload is refused.
+- With no answer within 3 s, the request is sent again, up to 3 tries. After that the mechanism is marked
+  `failed`.
+- A mechanism no provider offers is reported as `unsupported`. The fan is unsupported today: there is no fan
+  control provider, and fans stay firmware-managed.
+- An absent answer stays `pending` or `unknown`. It is never shown as applied.
 
-## Current daemon status and migration boundary
+## Emergencies
 
-The daemon status now prints the resolved **requested** profile (source, mode, thermal state, CPU cap, runtime-PM target, display timeout and fan policy) separately from the provider line. Until a provider is connected, applied state is explicitly unknown. The low-battery sleep and thermal-shutdown fields are requests only; this display does not claim that either safety action has run.
+Thermal (a zone at its critical point):
+1. At once: the emergency generation (CPU cap 25%, the kernel's shutdown net armed) and a notice.
+2. After 5 s, still critical: `powerd` asks for an ordered power-off (`OUT_SHUTDOWN`).
+3. If no request comes, the kernel powers off by itself 15 s after the critical reading. A dead or stuck
+   `powerd` therefore cannot leave a hot machine running.
+4. Cooling below critical before step 2 calls the emergency off, and that is logged.
 
-The current kernel-to-powerd ABI (\`abi/poweripc.rs\`) reports AC-versus-battery source but carries no battery percentage, temperature samples, provider capabilities, policy generations or provider acknowledgements. Consequently the daemon cannot yet resolve telemetry-driven policy or truthfully publish mechanism state. Adding those fields requires a versioned ABI extension and a bounded, authenticated provider message path; it must not be inferred from acpid's human-readable status output.
+Battery (at or below the critical level, or flagged critical by the firmware, while discharging):
+1. A warning at the low level, once per crossing.
+2. At the critical level: a sleep request. An assertion cannot hold this off.
+3. Still critical and awake 120 s later, or the sleep could not happen: an ordered power-off.
 
-There is also a legacy ownership conflict to migrate: \`acpid\` currently computes passive thermal throttling and asks the kernel to apply it, while powerd's policy resolver independently defines thermal caps. Until a versioned telemetry/action bridge replaces that path, the legacy acpid thermal behavior remains active and is not represented as powerd-applied state. The migration must first feed structured thermal samples to powerd, then have powerd issue a generation-tagged cap request through a kernel mechanism provider, verify the applied cap, and only then retire the duplicate acpid policy. Critical shutdown must likewise be an acknowledged, ordered platform operation, not a daemon log message or an unverified boolean.
+The reason for an emergency power-off is appended to `/var/log/power-emergency.log` before the power goes, and
+the next boot logs it. Notices are sent as codes with a short subject (`NOTE_*`). The kernel writes the sentence
+itself, so a notice is never cut short and never free text from a daemon.
 
-The next integration milestones are therefore: (1) structured telemetry and provider capability discovery; (2) generation-tagged apply/acknowledgement and observed-state reporting; (3) low-battery sleep routed through the forced-sleep coordinator; (4) thermal emergency shutdown through an ordered and acknowledged platform path; (5) device identity/parent topology and runtime-PM lifecycle integration; and (6) migration of legacy acpid thermal policy without a gap in protection.
+## Display
+
+The `kernel-display` provider applies the timeout. After that long without input, the kernel clears the screen
+buffer and checks that it reads back black. It reports this honestly as "no panel power control on this display".
+Any raw input wakes the display, modifiers included: PS/2 bytes or a USB HID report. Video playback counts as
+activity.
+
+## When powerd is not deciding
+
+At boot before `powerd` adopts the port, after it ends, or with a protocol-1 `powerd`, the kernel runs the same
+resolver with the default configuration on its own telemetry copy (the fallback). It applies the CPU cap,
+runtime PM and display timeout, and asks for sleep on a critical battery or a closed lid. When a protocol-2
+`powerd` adopts the port, the kernel announces its providers, the device tree and the latest telemetry, and
+`powerd` takes over.
+
+## Limits and hardening
+
+- Only the process the kernel started can be the power port.
+- At most 16 policy requests and 2 notices per second are accepted. Extra requests are answered `busy`, which
+  `powerd` retries, and are counted. Extra notices are dropped.
+- Every incoming request is checked (provider id, mechanism mask, payload) before anything is applied.
+- Generations and request ids are seeded per `powerd` start, so a restarted `powerd` cannot have an old answer
+  taken for a new request.
+- Host tests include a 20,000-input random fuzz of the telemetry decoder and a mock provider for the retry,
+  stale-generation and failure paths.
+
+## Not done
+
+See [POWER.md](POWER.md#not-done). In short: no embedded controller access, no AML GPE event methods, no fan
+control, no panel power control, and `CanSleep` and dark wake are not wired to platform wake sources.

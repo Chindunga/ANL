@@ -14,9 +14,11 @@
 //!      its readings, one `acpid: <reading>` line each, and `acpid: done <count>`.
 //!
 //! After that the kernel sends `[MSG_REFRESH]` from time to time (every [`REFRESH_MS`], and after a wake).
-//! Each time `acpid` evaluates the devices again and prints readings and `done` again. An
-//! `acpid: action sleep <why>` line asks the kernel for sleep (the lid closed; a battery became critical
-//! while not charging). An `acpid: action note <text>` line is shown to the user.
+//! Each time `acpid` evaluates the devices again and prints readings and `done` again. With the readings it
+//! prints one `acpid: tele <kind> <index> <flags> <64 hex digits>` line per device (the `Telemetry` layout in
+//! `poweripc.rs`; flags only `TF_UNREADABLE`), then a counted `End` record. The kernel validates each record,
+//! checks the count, and passes the set to `powerd`, which decides. `acpid` makes no decisions: an old acpid's
+//! `acpid: action ...` lines are ignored and counted as refused.
 //!
 //! The kernel ends `acpid` if `done` does not come within [`ANSWER_MS`]. AML in a loop that never ends must
 //! not hold anything up.
