@@ -61,6 +61,9 @@ pub struct Summary {
 
 impl Store {
     pub fn new() -> Self { Self::default() }
+    /// An empty store, for statics.
+    pub const EMPTY: Store = Store { current: Vec::new(), pending: Vec::new(), pending_seq: None, set_at: None, last_seq: 0, sets: 0,
+        rejected: 0, last_reject: None, prev_lid: None, lid_closed_edge: false, buttons: Vec::new() };
 
     /// One record. `seq` is the kernel's set sequence; `now` the receive time.
     pub fn record(&mut self, seq: u64, kind: u64, index: u8, flags: u64, at_ms: u64, payload: &[u8; wire::NAME], now: u64) -> Result<bool, Reject> {

@@ -16,6 +16,7 @@
 //!      possible, or it woke up again), or the sleep could not happen at all: an ordered power-off.
 //! Missing or stale battery readings start nothing and call nothing off.
 use crate::policy::PolicyDecision;
+use crate::wire;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -25,10 +26,20 @@ pub const BATTERY_SLEEP_WAIT_MS: u64 = 120_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
-    Note { warn: bool, text: String },
+    /// A notice: `wire::NOTE_*` code, its number, the subject. [`Step::text`] gives the sentence.
+    Note { code: u64, arg: u64, subject: String },
     Sleep(String),
     Shutdown { thermal: bool, why: String },
     Log(String),
+}
+
+impl Step {
+    /// The sentence of a notice (empty for other steps).
+    pub fn text(&self) -> String {
+        let mut t = String::new();
+        if let Step::Note { code, arg, subject } = self { wire::note_render(*code, *arg, subject, &mut t); }
+        t
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -55,13 +66,13 @@ impl Emergency {
             Thermal::Off if d.thermal_shutdown_required => {
                 self.thermal = Thermal::Armed { since: now };
                 self.events += 1;
-                out.push(Step::Note { warn: true, text: format!("{} is at its critical temperature; shutting down in {} s", zone, THERMAL_GRACE_MS / 1000) });
+                out.push(Step::Note { code: wire::NOTE_THERMAL_CRITICAL, arg: THERMAL_GRACE_MS / 1000, subject: String::from(zone) });
                 out.push(Step::Log(format!("thermal emergency: {} critical; emergency policy sent, power-off in {} s", zone, THERMAL_GRACE_MS / 1000)));
             }
             Thermal::Armed { .. } if !d.thermal_shutdown_required => {
                 self.thermal = Thermal::Off;
                 out.push(Step::Log(format!("thermal emergency called off: {} below its critical point again", zone)));
-                out.push(Step::Note { warn: false, text: format!("{} cooled down; shutdown cancelled", zone) });
+                out.push(Step::Note { code: wire::NOTE_THERMAL_COOLED, arg: 0, subject: String::from(zone) });
             }
             Thermal::Armed { since } if now.saturating_sub(since) >= THERMAL_GRACE_MS => {
                 self.thermal = Thermal::ShutdownSent;
@@ -71,14 +82,14 @@ impl Emergency {
         }
         if d.battery_warning && !self.warned_low && !d.request_low_battery_sleep {
             self.warned_low = true;
-            out.push(Step::Note { warn: true, text: format!("{} is low; connect the charger", battery) });
+            out.push(Step::Note { code: wire::NOTE_BATTERY_LOW, arg: 0, subject: String::from(battery) });
         }
         if !d.battery_warning && !d.request_low_battery_sleep { self.warned_low = false; }
         match self.battery {
             Battery::Off if d.request_low_battery_sleep => {
                 self.battery = Battery::SleepAsked { at: now };
                 self.events += 1;
-                out.push(Step::Note { warn: true, text: format!("{} is critically low; going to sleep", battery) });
+                out.push(Step::Note { code: wire::NOTE_BATTERY_CRITICAL, arg: 0, subject: String::from(battery) });
                 out.push(Step::Sleep(format!("{} critically low", battery)));
             }
             Battery::SleepAsked { .. } if !d.request_low_battery_sleep => {
@@ -132,7 +143,7 @@ mod tests {
         let mut e = Emergency::new();
         let hot = d(Some(101_000), Some(80));
         let s = e.step(0, &hot, "TZ01", "BAT0", false);
-        assert!(s.iter().any(|x| matches!(x, Step::Note { warn: true, .. })));
+        assert!(s.iter().any(|x| matches!(x, Step::Note { code: wire::NOTE_THERMAL_CRITICAL, .. })));
         assert_eq!(shutdowns(&s), 0);
         assert_eq!(shutdowns(&e.step(THERMAL_GRACE_MS - 1, &hot, "TZ01", "BAT0", false)), 0);
         assert_eq!(shutdowns(&e.step(THERMAL_GRACE_MS, &hot, "TZ01", "BAT0", false)), 1);
@@ -148,12 +159,21 @@ mod tests {
     #[test] fn battery_warns_sleeps_then_powers_off() {
         let mut e = Emergency::new();
         let s = e.step(0, &d(None, Some(15)), "TZ01", "BAT0", false);
-        assert!(s.iter().any(|x| matches!(x, Step::Note { text, .. } if text.contains("low"))));
+        assert!(s.iter().any(|x| matches!(x, Step::Note { .. } if x.text() == "BAT0 is low; connect the charger")));
         assert!(e.step(1, &d(None, Some(15)), "TZ01", "BAT0", false).is_empty());
         let s = e.step(2, &d(None, Some(5)), "TZ01", "BAT0", false);
         assert!(s.iter().any(|x| matches!(x, Step::Sleep(_))));
         assert_eq!(shutdowns(&e.step(3, &d(None, Some(5)), "TZ01", "BAT0", false)), 0);
         assert_eq!(shutdowns(&e.step(2 + BATTERY_SLEEP_WAIT_MS, &d(None, Some(5)), "TZ01", "BAT0", false)), 1);
+    }
+    #[test] fn notices_are_rendered_from_codes_only() {
+        let mut t = String::new();
+        assert!(!wire::note_render(99, 0, "the battery", &mut t) && t.is_empty());
+        assert!(!wire::note_render(wire::NOTE_BATTERY_LOW, 0, "", &mut t));
+        assert!(!wire::note_render(wire::NOTE_BATTERY_LOW, 0, "bad\x1b[2J", &mut t));
+        assert!(!wire::note_render(wire::NOTE_THERMAL_CRITICAL, 100_000, "TZ01", &mut t));
+        assert!(wire::note_render(wire::NOTE_THERMAL_CRITICAL, 5, "thermal zone 1", &mut t));
+        assert_eq!(t, "thermal zone 1 is at its critical temperature; shutting down in 5 s");
     }
     #[test] fn a_failed_sleep_powers_off_at_once() {
         let mut e = Emergency::new();

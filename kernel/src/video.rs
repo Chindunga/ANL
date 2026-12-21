@@ -120,6 +120,21 @@ pub fn damage(x0: usize, y0: usize, x1: usize, y1: usize) {
 impl Framebuffer {
     pub fn present(&self, cv: &Canvas) { self.present_rect(cv, 0, 0, cv.w, cv.h) }
 
+    /// Display blanking (the power provider): the whole screen buffer to black.
+    pub fn fill_black(&self) {
+        for y in 0..self.h {
+            let row = unsafe { core::slice::from_raw_parts_mut(self.ptr.add(y * self.stride), self.w) };
+            row.fill(0);
+        }
+        if self.shadow { damage(0, 0, self.w as u32 as usize, self.h); }
+    }
+
+    /// Read-back for blanking: every 97th pixel of the screen buffer is black.
+    pub fn is_black(&self) -> bool {
+        let n = self.h * self.stride;
+        (0..n).step_by(97).all(|i| unsafe { core::ptr::read_volatile(self.ptr.add(i)) } & 0x00FF_FFFF == 0 || i % self.stride >= self.w)
+    }
+
     /// Copies the given rectangles (the damage of one frame). The magnifier redraws the whole screen once.
     pub fn present_rects(&self, cv: &Canvas, rects: &[(usize, usize, usize, usize)]) {
         if ZOOM.load(Ordering::Relaxed) > 1 { return self.present_zoomed(cv, ZOOM.load(Ordering::Relaxed) as usize); }

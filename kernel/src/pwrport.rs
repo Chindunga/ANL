@@ -131,12 +131,27 @@ pub struct Port {
     pub sleeps: u64,
     pub late: u64,
     last: String,
+    /// The protocol the running powerd speaks (1 or 2).
+    version: u32,
+    /// Events waiting for room in powerd's ring, in order.
+    backlog: VecDeque<Event>,
+    /// Rate limits: policy requests and notices in the current window.
+    window_at: u64,
+    policy_in_window: u32,
+    notes_in_window: u32,
+    pub policy_requests: u64,
+    pub policy_refused: u64,
 }
+
+/// Notices powerd asked to show, for the main loop: (warning, text).
+static NOTES: crate::klock::Mutex<Vec<(bool, String)>> = crate::klock::Mutex::new(Vec::new());
+const POLICY_PER_SEC: u32 = 16;
+const NOTES_PER_SEC: u32 = 2;
 
 static PORT: crate::klock::Mutex<Port> = crate::klock::Mutex::new(Port {
     pid: 0, ctl: 0, ev_wr: 0, out_rd: 0, status_seq: 0, restarts: 0, ended_at: 0, token: 0, sleep: None, requested: None,
     input_seen: 0, input_sent_at: 0, minute: u64::MAX, clock_at: 0, schedule: None, schedule_at: 0, clients_at: 0, sleeps: 0, late: 0,
-    last: String::new(),
+    last: String::new(), version: 0, backlog: VecDeque::new(), window_at: 0, policy_in_window: 0, notes_in_window: 0, policy_requests: 0, policy_refused: 0,
 });
 
 fn image() -> Option<&'static [u8]> { crate::PROGRAMS.iter().find(|(n, _)| *n == "powerd").map(|(_, i)| *i) }
@@ -146,7 +161,7 @@ fn read_ctl(pid: u32, at: u64) -> Option<Ctl> {
     if !proc::peek(pid, at, &mut raw) { return None; }
     // Every bit pattern is a valid Ctl: it holds only integers.
     let c: Ctl = unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const Ctl) };
-    (c.magic == ipc::MAGIC && c.version == ipc::VERSION).then_some(c)
+    (c.magic == ipc::MAGIC && (ipc::MIN_VERSION..=ipc::VERSION).contains(&c.version)).then_some(c)
 }
 
 /// Saved settings: `key=value` lines of keys `powerd` knows, values within their limits.
@@ -203,16 +218,65 @@ impl Port {
         self.send(Event { kind, client: 0, token, a, b, name: n })
     }
 
+    /// Sends now if there is room and nothing is waiting, else queues behind what is waiting (order kept).
+    fn post(&mut self, e: Event) {
+        if self.backlog.is_empty() && self.send(e) { return; }
+        if self.backlog.len() < 512 { self.backlog.push_back(e); }
+    }
+
+    fn flush(&mut self) -> bool {
+        let mut sent = false;
+        while let Some(e) = self.backlog.front().copied() {
+            if !self.send(e) { break; }
+            self.backlog.pop_front();
+            sent = true;
+        }
+        sent
+    }
+
+    /// Protocol 2: the providers, the device topology and the last telemetry set, to a powerd that just started.
+    fn announce(&mut self, devices: &[(u32, u32, u64, String)]) {
+        if self.version < 2 { return; }
+        crate::pwrprov::reset_generations();
+        for (id, name, caps, step) in crate::pwrprov::PROVIDERS {
+            let mut n = [0u8; ipc::NAME];
+            ipc::set_name(&mut n, name);
+            self.post(Event { kind: ipc::EV_PROVIDER, client: id, token: 0, a: caps, b: ipc::PROVIDER_VERSION | step << 16, name: n });
+        }
+        for (id, parent, flags, name) in devices.iter().take(ipc::DEVICES_MAX) {
+            let mut n = [0u8; ipc::NAME];
+            ipc::set_name(&mut n, name);
+            self.post(Event { kind: ipc::EV_DEVICE, client: *id, token: 0, a: *parent as u64, b: *flags, name: n });
+        }
+        if let Some((seq, recs, at)) = crate::acpisvc::latest_telemetry() { self.post_telemetry(seq, &recs, at); }
+    }
+
+    fn post_telemetry(&mut self, seq: u64, recs: &[crate::acpisvc::Rec], at: u64) {
+        if self.version < 2 || self.pid == 0 { return; }
+        for r in recs {
+            self.post(Event { kind: ipc::EV_TELEMETRY, client: 0, token: seq, a: r.0 | (r.1 as u64) << 8 | r.2 << 16, b: at, name: r.3 });
+        }
+    }
+
     /// Takes over a `powerd` that `launch` started: sends it the saved settings and the power source.
-    fn adopt(&mut self, settings: Vec<(String, u64)>, pid: u32, ctl: u64) {
+    fn adopt(&mut self, settings: Vec<(String, u64)>, pid: u32, ctl: u64, devices: &[(u32, u32, u64, String)]) {
         self.pid = pid; self.ctl = ctl; self.ev_wr = 0; self.out_rd = 0; self.status_seq = 0;
+        self.version = read_ctl(pid, ctl).map_or(1, |c| c.version);
+        self.backlog.clear();
         // Sent again to the new process: an impossible schedule differs from any real one (or none).
         self.minute = u64::MAX; self.schedule_at = 0; self.clock_at = 0; self.schedule = Some((u64::MAX, u64::MAX));
         for (k, v) in settings { self.event(ipc::EV_SETTING, 0, v, 0, &k); }
         self.event(ipc::EV_SOURCE, 0, 0, 0, "");
+        self.announce(devices);
         self.wake();
         shared(|sh| sh.running = true);
         serial::write_line(&format!("[ ok ] power: sleep and wake policy in powerd (pid {}, uid {}, console/memory/messages only); the kernel keeps ACPI S3 and the devices", pid, POWER_UID));
+        if self.version >= 2 {
+            serial::write_line(&format!("[ ok ] power: powerd speaks power protocol {}: it owns the power policy; {} kernel provider(s), {} device(s) announced",
+                self.version, crate::pwrprov::PROVIDERS.len(), devices.len().min(ipc::DEVICES_MAX)));
+        } else {
+            serial::write_line("[warn] power: powerd speaks power protocol 1 only: the kernel's fallback policy stays in force");
+        }
     }
 
     /// `powerd` ended or broke the protocol: forget it. A sleep waiting on it goes ahead; requests on their way
@@ -234,6 +298,44 @@ impl Port {
         });
         if let Some(sl) = self.sleep.as_mut() { sl.deadline = 0; }
         if self.sleep.is_none() { if let Some((plan, _)) = self.requested.take() { self.sleep = Some(Sleep { token: 0, plan, deadline: 0, since: now_ms() }); } }
+        self.backlog.clear();
+        self.version = 0;
+        // No policy authority now: the kernel's fallback takes over from the last telemetry.
+        crate::pwrprov::fallback_after_loss();
+    }
+
+    /// A policy request from powerd: checked, carried out by the kernel provider, answered.
+    fn policy(&mut self, o: &Out, t: u64) {
+        self.policy_requests += 1;
+        if t.saturating_sub(self.window_at) >= 1000 { self.window_at = t; self.policy_in_window = 0; self.notes_in_window = 0; }
+        self.policy_in_window += 1;
+        let known = crate::pwrprov::PROVIDERS.iter().any(|p| p.0 == o.client);
+        let ack = if !known {
+            self.policy_refused += 1;
+            return;
+        } else if self.policy_in_window > POLICY_PER_SEC {
+            self.policy_refused += 1;
+            crate::pwrprov::Ack { result: ipc::PROV_BUSY, applied: 0, unsupported: 0, failed: 0, observed: ipc::Observed::default() }
+        } else {
+            match ipc::Observed::decode(&o.text) {
+                Some(req) if o.b & !ipc::MECH_ALL == 0 => crate::pwrprov::apply(o.client, o.a, o.b, &req),
+                _ => { self.policy_refused += 1; crate::pwrprov::Ack { result: ipc::PROV_INVALID, applied: 0, unsupported: 0, failed: 0, observed: ipc::Observed::default() } }
+            }
+        };
+        if ack.result == ipc::PROV_OK || ack.result == ipc::PROV_PARTIAL {
+            if let Some(cap) = ack.observed.cpu_cap.filter(|_| ack.applied & ipc::MECH_CPU_CAP != 0) {
+                let steps = crate::proc::throttle();
+                serial::write_line(&format!("[ ok ] power: provider kernel-cpu applied generation {}: applications may use {}% of the CPU ({} of {} ticks withheld)",
+                    o.a, cap, steps, crate::proc::THROTTLE_STEPS));
+            }
+            if let Some(ms) = ack.observed.display_idle_ms.filter(|_| ack.applied & ipc::MECH_DISPLAY != 0) {
+                serial::write_line(&format!("[ ok ] power: provider kernel-display applied generation {}: blank after {}", o.a, if ms == 0 { String::from("never") } else { format!("{} s", ms / 1000) }));
+            }
+        } else {
+            serial::write_line(&format!("[warn] power: provider {} answered generation {}: result {}", o.client, o.a, ack.result));
+        }
+        self.post(Event { kind: ipc::EV_PROVIDER_ACK, client: o.client, token: o.token, a: o.a,
+            b: ack.result | ack.applied << 8 | ack.unsupported << 16 | ack.failed << 24, name: ack.observed.encode() });
     }
 
     /// Starts sleeping: hands `powerd` an ack token. False when there is no `powerd` (sleep directly).
@@ -278,7 +380,7 @@ fn launch() -> Result<(u32, u64), String> {
 /// Starts `powerd` at boot; without it the kernel runs the sleep policy itself.
 pub fn start(s: &mut Sess) {
     match launch() {
-        Ok((pid, ctl)) => { let settings = read_settings(s); PORT.lock().adopt(settings, pid, ctl); }
+        Ok((pid, ctl)) => { let settings = read_settings(s); let devs = crate::pwrprov::topology(&s.host.hw.pci); PORT.lock().adopt(settings, pid, ctl, &devs); }
         Err(e) => serial::write_line(&format!("[warn] power: powerd did not start ({}); the kernel runs the sleep policy itself", e)),
     }
 }
@@ -325,9 +427,10 @@ pub fn poll(s: &mut Sess, last_input_ms: u64) -> Option<Plan> {
             drop(p);
             let r = launch();
             let settings = if r.is_ok() { read_settings(s) } else { Vec::new() };
+            let devs = if r.is_ok() { crate::pwrprov::topology(&s.host.hw.pci) } else { Vec::new() };
             p = PORT.lock();
             match r {
-                Ok((pid, ctl)) => { p.adopt(settings, pid, ctl); serial::write_line(&format!("[ ok ] power: powerd started again (pid {}, restart {} of {})", pid, n, RESTARTS)); }
+                Ok((pid, ctl)) => { p.adopt(settings, pid, ctl, &devs); serial::write_line(&format!("[ ok ] power: powerd started again (pid {}, restart {} of {})", pid, n, RESTARTS)); }
                 Err(e) => { serial::write_line(&format!("[warn] power: powerd did not start again: {}", e)); p.ended_at = t; }
             }
         }
@@ -335,7 +438,7 @@ pub fn poll(s: &mut Sess, last_input_ms: u64) -> Option<Plan> {
         return p.sleep.take().map(|sl| sl.plan);
     }
     for l in proc::take_lines(p.pid) { serial::write_line(&l); }
-    let mut woke = false;
+    let mut woke = p.flush();
     // Client requests. Settings are the kernel's (it stores them); the rest go to powerd.
     let mut reqs = shared(|sh| core::mem::take(&mut sh.queue));
     while let Some(e) = reqs.pop_front() {
@@ -421,6 +524,23 @@ pub fn poll(s: &mut Sess, last_input_ms: u64) -> Option<Plan> {
                 m[2..].copy_from_slice(&o.b.to_le_bytes());
                 proc::kernel_send(o.client, &m);
             }
+            ipc::OUT_POLICY if p.version >= 2 => { p.policy(&o, t); woke = true; }
+            ipc::OUT_SHUTDOWN if p.version >= 2 && (o.a == ipc::SHUTDOWN_THERMAL || o.a == ipc::SHUTDOWN_BATTERY) => {
+                let why = String::from(match ipc::name_text(&o.text) { "" => if o.a == ipc::SHUTDOWN_THERMAL { "critical temperature" } else { "battery critically low" }, w => w });
+                serial::write_line(&format!("[fail] power: powerd asks for an emergency power-off: {}", why));
+                crate::pwrprov::shutdown_requested(format!("{} (powerd)", why));
+            }
+            ipc::OUT_NOTE if p.version >= 2 => {
+                if t.saturating_sub(p.window_at) >= 1000 { p.window_at = t; p.policy_in_window = 0; p.notes_in_window = 0; }
+                p.notes_in_window += 1;
+                let mut text = String::new();
+                if !ipc::note_render(o.a, o.b, ipc::name_text(&o.text), &mut text) {
+                    p.policy_refused += 1;
+                } else if p.notes_in_window <= NOTES_PER_SEC {
+                    let mut q = NOTES.lock();
+                    if q.len() < 8 { q.push((ipc::note_warns(o.a), text)); }
+                }
+            }
             ipc::OUT_REPLY => {
                 let code = o.a.min(4095);
                 let v = if code != 0 { (-(code as i64)) as u64 } else if sysabi::is_error(o.b) { Errno::Inval.ret() } else { o.b };
@@ -435,6 +555,7 @@ pub fn poll(s: &mut Sess, last_input_ms: u64) -> Option<Plan> {
         }
     }
     if n > 0 { let rd = p.out_rd; p.put(offset_of!(Ctl, out_rd), &rd.to_le_bytes()); }
+    if woke { p.wake(); }
     if c.status_seq != p.status_seq {
         p.status_seq = c.status_seq;
         let len = (c.status_len as usize).min(ipc::STATUS_MAX);
@@ -469,15 +590,33 @@ pub fn poll(s: &mut Sess, last_input_ms: u64) -> Option<Plan> {
     }
 }
 
-/// After the wake (or a sleep that did not happen): tells `powerd`.
-pub fn resumed() {
+/// After the wake (or a sleep that did not happen): tells `powerd`, with what woke the machine.
+pub fn resumed(slept: bool) {
     let mut p = PORT.lock();
     if p.pid == 0 { return; }
     p.input_seen = u64::MAX;
-    p.event(ipc::EV_WILL_POWER_ON, 0, 0, 0, "");
-    p.event(ipc::EV_HAS_POWERED_ON, 0, ipc::WAKE_FULL, 0, "");
+    let src = if slept { crate::power::LAST_WAKE.load(Ordering::Relaxed) } else { ipc::WAKE_SRC_NOT_SLEPT };
+    p.post(Event { kind: ipc::EV_WILL_POWER_ON, client: 0, token: 0, a: 0, b: 0, name: [0; ipc::NAME] });
+    p.post(Event { kind: ipc::EV_HAS_POWERED_ON, client: 0, token: 0, a: ipc::WAKE_FULL, b: src, name: [0; ipc::NAME] });
     p.wake();
 }
+
+/// New telemetry (from acpisvc): the kernel's safety net and fallback see it; a protocol-2 powerd gets it.
+/// Returns a sleep reason when the fallback policy (no protocol-2 powerd) wants sleep.
+pub fn telemetry_pass() -> Option<String> {
+    let (seq, recs, at) = crate::acpisvc::take_telemetry()?;
+    let mut p = PORT.lock();
+    let deciding = p.pid != 0 && p.version >= 2;
+    let r = crate::pwrprov::telemetry(seq, &recs, at, !deciding);
+    if deciding { p.post_telemetry(seq, &recs, at); p.wake(); }
+    r
+}
+
+/// Notices powerd asked to show.
+pub fn take_notes() -> Vec<(bool, String)> { core::mem::take(&mut *NOTES.lock()) }
+
+/// True while a protocol-2 powerd owns the policy.
+pub fn deciding() -> bool { let p = PORT.lock(); p.pid != 0 && p.version >= 2 }
 
 /// Lines for `power status` and `pmset -g`.
 pub fn report() -> Vec<String> {
@@ -487,9 +626,10 @@ pub fn report() -> Vec<String> {
         v.push(String::from(if image().is_none() { "  policy   in the kernel (powerd is not installed)" } else { "  policy   in the kernel (powerd is not running)" }));
         return v;
     }
-    v.push(format!("  policy   powerd (pid {}, uid {}); {} sleep(s) through the port, {} past the kernel's {} s deadline{}",
-        p.pid, POWER_UID, p.sleeps, p.late, ipc::SLEEP_DEADLINE_MS / 1000, if p.last.is_empty() { String::new() } else { format!("; last: {}", p.last) }));
+    v.push(format!("  policy   powerd (pid {}, uid {}, power protocol {}); {} sleep(s) through the port, {} past the kernel's {} s deadline{}",
+        p.pid, POWER_UID, p.version, p.sleeps, p.late, ipc::SLEEP_DEADLINE_MS / 1000, if p.last.is_empty() { String::new() } else { format!("; last: {}", p.last) }));
+    v.push(format!("  port     {} policy request(s) from powerd, {} refused; {} event(s) waiting for room", p.policy_requests, p.policy_refused, p.backlog.len()));
     let status = shared(|sh| sh.status.clone());
-    for l in status.lines().take(40) { v.push(format!("  {}", l)); }
+    for l in status.lines().take(80) { v.push(format!("  {}", l)); }
     v
 }

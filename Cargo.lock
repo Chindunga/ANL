@@ -162,6 +162,7 @@ dependencies = [
  "lz4_flex",
  "netproto",
  "pic8259",
+ "powerd",
  "spin",
  "udsp",
  "uefi",

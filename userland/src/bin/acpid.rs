@@ -7,7 +7,7 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
-use acpidev::{Acpi, Action, Readings};
+use acpidev::Acpi;
 use alloc::vec::Vec;
 use aurora_userland::sysabi as s;
 use aurora_userland::*;
@@ -44,28 +44,16 @@ fn tables(blob: &[u8]) -> Vec<&[u8]> {
     out
 }
 
-fn report(acpi: &mut Acpi, prev: &mut Option<Readings>, thermal: &mut acpidev::Thermal) {
+/// Readings for `power status`, then the same readings as telemetry records. acpid decides nothing: the
+/// thermal, battery and lid policy is powerd's (the kernel keeps a safety fallback while powerd is not running).
+fn report(acpi: &mut Acpi) {
     let now = acpi.readings();
-    let mut lines = acpidev::lines(&now);
-    let mut acts = acpidev::actions(prev.as_ref(), &now);
-    let (next, more) = acpidev::thermal(thermal, &now);
-    acts.extend(more);
-    *thermal = next;
-    lines.push(acpidev::thermal_line(thermal, now.zones.len()));
+    let lines = acpidev::lines(&now);
     for l in &lines { say_line(l); }
-    for a in acts {
-        let mut l = Line::new();
-        match a {
-            Action::Sleep(why) => l.s("acpid: action sleep ").s(&why),
-            Action::Note(t) => l.s("acpid: action note ").s(&t),
-            Action::Throttle(n, why) => l.s("acpid: action throttle ").u(n as u64).s(" ").s(&why),
-            Action::Shutdown(why) => l.s("acpid: action shutdown ").s(&why),
-        };
-        l.say();
-    }
+    let tele = acpidev::telemetry(&now);
+    for r in &tele { say_line(&acpidev::tele_line(r)); }
     let mut l = Line::new();
-    l.s("acpid: done ").u(lines.len() as u64).say();
-    *prev = Some(now);
+    l.s("acpid: done ").u((lines.len() + tele.len()) as u64).say();
 }
 
 extern "C" fn serve() -> ! {
@@ -89,13 +77,11 @@ extern "C" fn serve() -> ! {
     for p in &acpi.problems { let mut l = Line::new(); l.s("acpid: problem ").s(p).say(); }
     let mut l = Line::new();
     l.s("acpid: loaded ").u(acpi.loaded as u64).s(" of ").u(list.len() as u64).s(" table(s), ").u(acpi.devices().len() as u64).s(" power device(s)").say();
-    let mut prev = None;
-    let mut thermal = acpidev::Thermal::default();
-    report(&mut acpi, &mut prev, &mut thermal);
+    report(&mut acpi);
     // 3. Refreshes.
     loop {
         if let Ok((0, n)) = msg_recv_wait(&mut b, s::MSG_FOREVER) {
-            if n >= 1 && b[4] == ipc::MSG_REFRESH { report(&mut acpi, &mut prev, &mut thermal); }
+            if n >= 1 && b[4] == ipc::MSG_REFRESH { report(&mut acpi); }
         }
     }
 }

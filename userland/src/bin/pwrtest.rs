@@ -9,6 +9,21 @@ entry!(main);
 fn contains(hay: &[u8], needle: &[u8]) -> bool { hay.windows(needle.len()).any(|w| w == needle) }
 
 fn main() -> i32 {
+    // `pwrtest display <s>`: hold PreventDisplaySleep for that long (the display must stay on), then release.
+    let mut ab = [0u8; 256];
+    let mut args = arg_block(args_into(&mut ab)).0;
+    if args.next() == Some("display") {
+        let secs: u64 = args.next().and_then(|v| v.parse().ok()).unwrap_or(10).min(600);
+        let id = match power_assert(s::POWER_KIND_DISPLAY, 0, "pwrtest display") {
+            Ok(id) => id,
+            Err(e) => { Line::new().s("pwrtest: display assertion BAD: ").s(e.text()).say(); return 1; }
+        };
+        Line::new().s("pwrtest: holding PreventDisplaySleep for ").u(secs).s(" s").say();
+        sleep(secs * 1000);
+        let ok = power_release(id).is_ok();
+        say(if ok { "pwrtest: released PreventDisplaySleep\n" } else { "pwrtest: display release BAD\n" });
+        return 0;
+    }
     let mut st = [0u8; 4096];
     match power_status(&mut st) {
         Ok(n) if contains(&st[..n], b"state ") => say("pwrtest: status from powerd ok\n"),

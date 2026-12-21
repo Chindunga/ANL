@@ -76,6 +76,8 @@ pub trait Host {
     fn sleep(&mut self, _secs: u64) -> Result<String, String> { Err(String::from("sleep is not supported on this host")) }
     /// `power check`: every driver with the power contract suspends and resumes, without a sleep.
     fn power_check(&mut self) -> Result<String, String> { Err(String::from("no driver power contract on this host")) }
+    /// `power inject ...` (test images): a made-up sensor reading for the power policy, flagged as such.
+    fn power_inject(&mut self, _args: &[&str]) -> Result<String, String> { Err(String::from("power inject is not supported on this host")) }
     /// Sleep support and history, for `power status`.
     fn power_status(&self) -> Vec<String> { Vec::new() }
     /// The power daemon's state, settings, hooks and assertions, for `pmset -g`.
@@ -1554,6 +1556,10 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 Some("check") => {
                     if !self.me.admin { out.push(err(name, "only the admin can check the drivers' suspend and resume")); return; }
                     match self.host.power_check() { Ok(m) => out.push(format!("{}{}", style::OK, m)), Err(e) => out.push(err(name, e)) }
+                }
+                Some("inject") => {
+                    if !self.me.admin { out.push(err(name, "only the admin can inject power readings")); return; }
+                    match self.host.power_inject(&a[1..]) { Ok(m) => out.push(format!("{}{}", style::OK, m)), Err(e) => out.push(err(name, &e)) }
                 }
                 Some(_) => out.push(err(name, "usage: power [off | sleep [s] | schedule ... | status | check]")),
             },

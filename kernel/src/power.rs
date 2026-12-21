@@ -243,10 +243,8 @@ pub fn status(acpi: Option<&crate::drivers::acpi::Acpi>) -> Vec<String> {
     }
     v.push(format!("  state    {}", phase().name()));
     v.push(format!("  drivers  {}", crate::udrv::pm_report()));
-    v.push(match crate::proc::throttle() {
-        0 => String::from("  thermal  applications not throttled"),
-        l => format!("  thermal  applications throttled: {} of every {} ticks (acpid's thermal policy)", l, crate::proc::THROTTLE_STEPS),
-    });
+    // The kernel's mechanisms as they are now (read back), whoever asked for them.
+    v.extend(crate::pwrprov::report());
     for l in CYCLES.lock().iter() { v.push(format!("  cycle    {}", l)); }
     v.extend(crate::runtime_pm::report());
     v.extend(crate::iommu::report());
@@ -255,6 +253,9 @@ pub fn status(acpi: Option<&crate::drivers::acpi::Acpi>) -> Vec<String> {
         { let l = LAST.lock(); if l.is_empty() { String::new() } else { format!("; last: {}", l) } }));
     v
 }
+
+/// What woke the machine last (`WAKE_SRC_*` of the power port), for powerd.
+pub static LAST_WAKE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Puts the machine to sleep and brings everything back after the wake.
 /// Returns the lines for the screen, and whether the machine slept (the screen is locked then).
@@ -343,6 +344,7 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, fb: &crate::video::Framebuffer) -> (V
     let vga = !fb.shadow && restore_display(&s.host.hw.pci, fb.w, fb.h, fb.stride);
     let slept = (cmos_secs() + 86_400 - t_sleep) % 86_400;
     let reason = if sts & (1 << 10) != 0 { "RTC alarm" } else if sts & (1 << 8) != 0 { "power button" } else { "wake event" };
+    LAST_WAKE.store(if sts & (1 << 10) != 0 { crate::pwrport::ipc::WAKE_SRC_RTC } else if sts & (1 << 8) != 0 { crate::pwrport::ipc::WAKE_SRC_BUTTON } else { crate::pwrport::ipc::WAKE_SRC_UNKNOWN }, Ordering::Relaxed);
     serial::write_line(&format!("[ ok ] power: resumed from S3 after about {} s (woken by {})", slept, reason));
     // Devices lost power: bring them back.
     let mut log: Vec<String> = Vec::new();

@@ -127,7 +127,9 @@ pub const OUT_REPLY: u32 = 5;
 pub const OUT_POLICY: u32 = 6;
 /// (v2) Power off in order now (an emergency): a = `SHUTDOWN_*`, text = why.
 pub const OUT_SHUTDOWN: u32 = 7;
-/// (v2) Show the person a notice (a low battery, a hot machine): a = `NOTE_*` level, text = the notice.
+/// (v2) Show the person a notice (a low battery, a hot machine): a = `NOTE_*` code, b = its number (seconds
+/// for [`NOTE_THERMAL_CRITICAL`]), text = the subject ("the battery", "TZ01"; printable ASCII). The kernel
+/// writes the sentence itself with [`note_render`], so a notice is never cut short and never free text.
 pub const OUT_NOTE: u32 = 8;
 
 // ---- requests (EV_REQUEST op, the `power` call's op)
@@ -365,8 +367,28 @@ pub const SHUTDOWN_BATTERY: u64 = 2;
 /// The kernel powers off by itself this long after a critical temperature reading if `powerd` has not asked.
 pub const EMERGENCY_DEADLINE_MS: u64 = 15_000;
 
-pub const NOTE_INFO: u64 = 0;
-pub const NOTE_WARN: u64 = 1;
+pub const NOTE_BATTERY_LOW: u64 = 1;
+pub const NOTE_BATTERY_CRITICAL: u64 = 2;
+pub const NOTE_THERMAL_CRITICAL: u64 = 3;
+pub const NOTE_THERMAL_COOLED: u64 = 4;
+
+/// True for the notices shown as warnings.
+pub fn note_warns(code: u64) -> bool { matches!(code, NOTE_BATTERY_LOW | NOTE_BATTERY_CRITICAL | NOTE_THERMAL_CRITICAL) }
+
+/// Writes the sentence for notice `code` about `subject`; false (nothing written) for an unknown code, an
+/// empty subject, a subject that is not printable ASCII, or a number out of range.
+pub fn note_render(code: u64, arg: u64, subject: &str, out: &mut impl core::fmt::Write) -> bool {
+    use core::fmt::Write as _;
+    if subject.is_empty() || !subject.bytes().all(|c| (0x20..0x7f).contains(&c)) { return false; }
+    let r = match code {
+        NOTE_BATTERY_LOW => write!(out, "{} is low; connect the charger", subject),
+        NOTE_BATTERY_CRITICAL => write!(out, "{} is critically low; going to sleep", subject),
+        NOTE_THERMAL_CRITICAL if arg <= 3600 => write!(out, "{} is at its critical temperature; shutting down in {} s", subject, arg),
+        NOTE_THERMAL_COOLED => write!(out, "{} cooled down; shutdown cancelled", subject),
+        _ => return false,
+    };
+    r.is_ok()
+}
 
 // ---- device topology (v2)
 pub const DEVICE_ROOT: u32 = 0xFFFF_FFFF;

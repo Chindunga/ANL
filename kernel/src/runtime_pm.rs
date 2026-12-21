@@ -15,6 +15,12 @@ use crate::klock::Mutex;
 
 pub const HDA_IDLE_MS: u64 = 30_000;
 
+/// powerd's runtime-PM switch (the `kernel-devices` provider). Off: idle devices are not suspended; a
+/// suspended one comes back as before, the next time it is used.
+static ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+pub fn set_enabled(on: bool) { ENABLED.store(on, core::sync::atomic::Ordering::Relaxed); }
+pub fn enabled() -> bool { ENABLED.load(core::sync::atomic::Ordering::Relaxed) }
+
 struct State { suspended: Vec<String>, hda_since: u64, hda_off: bool, hda_pm: Option<(u8, u8, u8, u8)>, hda_cycles: u32 }
 static STATE: Mutex<State> = Mutex::new(State { suspended: Vec::new(), hda_since: 0, hda_off: false, hda_pm: None, hda_cycles: 0 });
 
@@ -84,6 +90,7 @@ pub fn track_hda(d: &Dev) -> String {
 
 /// Called every pass of the desktop loop: `busy` while a stream runs or the Player is open.
 pub fn hda_tick(busy: bool) -> Option<String> {
+    if !enabled() { return None; }
     let mut st = STATE.lock();
     let (bus, dev, func, cap) = st.hda_pm?;
     let now = now_ms();

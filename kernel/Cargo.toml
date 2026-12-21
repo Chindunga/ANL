@@ -35,5 +35,7 @@ aurora-tpm2 = { path = "../tpm2" }
 apppkg = { path = "../apppkg" }
 netproto = { path = "../netproto" }
 aurora-drvpack = { path = "../drvpack" }
+# powerd's policy resolver and telemetry checks: the kernel runs them only as a fallback while powerd is absent.
+powercore = { package = "powerd", path = "../powerd" }
 coredump = { path = "../coredump" }
 lz4_flex = { version = "0.11.6", default-features = false, features = ["safe-encode", "safe-decode", "checked-decode"] }
