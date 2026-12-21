@@ -4405,7 +4405,7 @@ for cat, want in [("boot", "PASS"), ("lifecycle", "PASS"), ("storage", "PASS"), 
     if not re.search(r"hwcheck: " + cat + r"\s+" + want + r"\b", hw): failures.append(f"hwcheck: {cat} is not {want}")
 if not re.search(r"hwcheck: summary\s+\d+ pass, 0 fail", hw): failures.append("hwcheck: a category failed")
 if not re.search(r"hwcheck: report saved to \S+/hwcheck-report.txt", hw): failures.append("hwcheck: the report was not saved")
-q.run("read ~/hwcheck-report.txt", r"out: [^\n]*AuroraOS hardware validation report")
+q.run("read ~/hwcheck-report.txt", r"out: [^\n]*AuroraOS (?:physical )?hardware validation report")
 q.run("wipe")
 q.run("usb", r"out: [^\n]*HID boot keyboard")
 q.run("net", r"out: [^\n]*10\.0\.2\.15")
