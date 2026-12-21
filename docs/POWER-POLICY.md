@@ -37,3 +37,15 @@ Thermal outputs are provider requests, not claims that hardware has already chan
 ## Integration contract
 
 Powerd resolves policy and owns arbitration. CPU, device, display, ACPI/EC, fan and sleep providers execute actions and return success/failure plus observed state. The daemon should publish requested and actual values separately, retain transition history, and degrade safely when a provider is absent. PowerCore now owns the active policy configuration, telemetry snapshot and resolved decision. Power-source changes and telemetry/configuration updates recompute policy and emit Action::PolicyUpdated when the effective decision changes. The userland daemon consumes and logs that action. This is the provider notification seam; CPU, device, fan, display and emergency-sleep mechanisms still need concrete provider implementations and actual-state acknowledgements.
+
+
+## Provider API (implemented contract; no hardware backend implied)
+
+`powerd::platform::PowerPolicyProvider` is the mechanism boundary. The coordinator supplies a monotonically increasing generation and the resolved `PolicyDecision`. The provider returns a `PolicyApplyReport` containing that generation and optional observed values for CPU cap, runtime device PM, display timeout, fan policy and emergency-shutdown arming.
+
+- `None` means unsupported or unobservable; it is not success.
+- A mismatched generation is rejected as `VerificationFailed`, preventing a stale acknowledgement from being presented as the current result.
+- `Unsupported`, `Busy`, `InvalidRequest`, `HardwareFailure` and `VerificationFailed` remain explicit errors for the coordinator to log and expose.
+- The contract deliberately does not put hardware access in powerd. A kernel or platform service implements the provider using its existing device and firmware interfaces.
+
+The provider contract and host unit tests are in place. The current AuroraOS userland daemon does not yet instantiate a `PowerPolicyProvider`, publish observed reports, or wire low-battery sleep and thermal emergency requests into their platform actions. Those remain integration work, not completed features.
