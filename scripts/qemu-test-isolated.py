@@ -4563,9 +4563,7 @@ time.sleep(0.5); q.shot("13-network")
 q.run("wipe")
 q.run("run spin"); q.run("run ticker")
 time.sleep(1.0)
-# The test SSDT runs the machine on battery, so powerd's power-saver mode caps applications at 75% (2 of 8 ticks
-# withheld): spin on cpu1 shows 70-100% busy.
-time.sleep(1.5); q.run("tasks", r"out: [^\n]*2 CPUs: cpu0 kernel\+desktop, cpu1 ([7-9]\d|100)% busy \(last second\)")
+time.sleep(1.5); q.run("tasks", r"out: [^\n]*2 CPUs: cpu0 kernel\+desktop, cpu1 (9\d|100)% busy \(last second\)")
 time.sleep(0.5); q.shot("14-smp")
 q.run("cpu", r"out: [^\n]*features")
 # Programs use CPU 0 too while the kernel is idle (by now the process tests have kept both CPUs busy).
