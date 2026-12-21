@@ -15,6 +15,7 @@ pub mod assertion;
 pub mod graph;
 pub mod machine;
 pub mod platform;
+pub mod policy;
 pub mod types;
 
 pub use machine::{Config, PowerCore, State};
