@@ -67,6 +67,14 @@ fn kind_name(k: AssertKind) -> &'static str {
         AssertKind::PreventDisplaySleep => "PreventDisplaySleep",
     }
 }
+
+fn platform_bit(k: AssertKind) -> u8 {
+    match k {
+        AssertKind::PreventUserIdleSystemSleep => 1,
+        AssertKind::PreventSystemSleep => 2,
+        AssertKind::PreventDisplaySleep => 4,
+    }
+}
 fn errno(e: PowerError) -> u64 {
     (match e {
         PowerError::NoSuchAssertion | PowerError::NoSuchNode => Errno::NoEnt,
@@ -82,6 +90,9 @@ struct Daemon {
     out: *mut u8,
     status: *mut u8,
     hooks: BTreeSet<u32>,
+    /// Effective assertion kinds requested by live client assertions.
+    /// AuroraOS has no external platform assertion provider yet.
+    platform_mask: u8,
     /// Settings (see `ipc::SETTINGS`).
     idle_min: u64,
     idle_wake: u64,
@@ -246,7 +257,11 @@ impl Daemon {
                     };
                     self.emit(ipc::OUT_NOTIFY, client, 0, p as u64, seq, "");
                 }
-                Action::SetPlatformAssertion { .. } => {}
+                Action::SetPlatformAssertion { kind, on } => {
+                    let bit = platform_bit(kind);
+                    if on { self.platform_mask |= bit; } else { self.platform_mask &= !bit; }
+                    self.dirty = true;
+                }
                 Action::AssertionForceReleased { id, owner, kind } => {
                     Line::new().s("powerd: released ").s(kind_name(kind)).s(" id ").u(id).s(" of pid ").u(owner as u64).s(": held longer than assertionmax").say();
                 }
@@ -292,6 +307,8 @@ impl Daemon {
         t.push_str(&format!("hooks      {} client(s){}{}\n", hooks.len(), if hooks.is_empty() { "" } else { ": pid " }, hooks.join(", ")));
         let audit = self.core.audit(now, 0);
         t.push_str(&format!("assertions {} held; idle sleep {}\n", audit.len(), if self.core.blocks_idle_sleep() { "held off" } else { "allowed" }));
+        t.push_str(&format!("platform   assertion requests: idle={}, system={}, display={} (no external provider)\n",
+            self.platform_mask & 1 != 0, self.platform_mask & 2 != 0, self.platform_mask & 4 != 0));
         for a in audit.iter().take(24) {
             t.push_str(&format!("  pid {}  {}  '{}'  {} s (id {})\n", a.owner, kind_name(a.kind), a.name, a.age_ms / 1000, a.id));
         }
@@ -330,7 +347,7 @@ fn main() -> i32 {
 
     let now = uptime_ms();
     let core = PowerCore::new(Config::default(), now, PowerSource::Ac);
-    let mut d = Daemon { core, out, status, hooks: BTreeSet::new(), idle_min: 0, idle_wake: 0, last_activity: now, asked: false,
+    let mut d = Daemon { core, out, status, hooks: BTreeSet::new(), platform_mask: 0, idle_min: 0, idle_wake: 0, last_activity: now, asked: false,
         schedule: None, minute: u64::MAX, fired: u64::MAX, notice: None, last: String::new(), sleeps: 0, timeouts: 0, dirty: true };
     put!(state, ipc::STATE_READY);
     let mut status_at = 0;
