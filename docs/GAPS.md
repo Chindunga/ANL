@@ -1,6 +1,6 @@
 # AuroraOS gap checklist against mature kernels and operating systems
 
-Reference points: Linux, FreeBSD, macOS (XNU), Windows NT, seL4 and Fuchsia for the microkernel side. Status reflects the unreleased work after 0.11.0 (kernel ABI 1.2 to 1.14) under QEMU emulation, as of 2026-12-16. Nothing here is verified on physical hardware.
+Reference points: Linux, FreeBSD, macOS (XNU), Windows NT, seL4 and Fuchsia for the microkernel side. Status reflects the unreleased work after 0.11.0 (kernel ABI 1.2 to 1.23) under QEMU emulation, as of 2026-12-16 (rows not yet re-checked against ABI 1.15 to 1.23 and the 2026-12-20 DMA changes). Nothing here is verified on physical hardware.
 
 Legend: [x] present, [~] partial, [ ] missing.
 

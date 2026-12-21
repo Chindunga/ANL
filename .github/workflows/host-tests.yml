@@ -5,11 +5,16 @@ on:
     branches:
       - main
       - "claude/**"
+      - "security/dma-*"
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: security-validation-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   host-tests:
@@ -18,9 +23,47 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+      - name: Install media test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
       - name: Install Rust nightly
         uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
       - name: Run host test suite
         run: cargo test
+
+  kernel-check:
+    name: Kernel UEFI compile check
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Install Rust nightly and rust-src
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Prepare compile-only embedded payload placeholders
+        run: |
+          mkdir -p target/signed target/keys
+          grep -oE 'target/signed/[^"]+' kernel/src/main.rs | sort -u | while read -r asset; do
+            mkdir -p "$(dirname "$asset")"
+            : > "$asset"
+          done
+          # The compile-only kernel embeds a 32-byte public key; never use this placeholder in an image.
+          head -c 32 /dev/zero > target/keys/signing.pub
+      - name: Compile hardened UEFI kernel
+        env:
+          RUSTFLAGS: -Zstack-protector=strong -Zsanitizer=kcfi
+        run: |
+          cargo check --release --locked -p aurora-kernel \
+            --target kernel/x86_64-aurora-uefi.json \
+            --target-dir target/security-kernel-check \
+            -Zbuild-std=core,alloc \
+            -Zbuild-std-features=compiler-builtins-mem \
+            -Zjson-target-spec

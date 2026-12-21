@@ -8,7 +8,7 @@ pub trait Target {
     /// Copies `data` to mapped memory at `va`.
     fn write(&mut self, va: u64, data: &[u8]) -> Result<(), &'static str>;
     /// Whether `va..va + len` is mapped and writable.
-    fn writable(&self, va: u64, len: u64) -> bool;
+    fn writable(&mut self, va: u64, len: u64) -> bool;
     /// Makes the whole pages in `va..va + len` read-only (RELRO, after relocation).
     fn seal(&mut self, va: u64, len: u64);
 }

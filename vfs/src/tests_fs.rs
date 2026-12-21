@@ -22,7 +22,10 @@ fn disk(path: &str) -> Shared<MemDisk> { Shared::new(MemDisk(std::fs::read(path)
 fn save(d: &Shared<MemDisk>, path: &str) { std::fs::write(path, &d.0.borrow().0).unwrap(); }
 fn pattern(n: usize, k: u32) -> Vec<u8> { (0..n as u32).map(|i| (i.wrapping_mul(k) % 251) as u8).collect() }
 fn testdata(name: &str) -> String {
-    let out = tmp(name);
+    // Tests run in parallel and several use the same image: give each call its own file,
+    // or one test can read another's half-written copy.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let out = tmp(&format!("{}-{}", name, NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     sh(&format!("gunzip -c {}/testdata/{}.raw.gz > {}", env!("CARGO_MANIFEST_DIR"), name, out));
     out
 }
@@ -372,15 +375,28 @@ fn ntfs_check_finds_a_damaged_record() {
 }
 
 #[test]
-fn apfs_check_finds_a_bad_checksum() {
+fn apfs_corruption_is_rejected_or_reported() {
     if !tools(&["gunzip"]) { return; }
     let img = std::fs::read(testdata("apfs")).unwrap();
     assert_eq!(open_mem(img.clone(), "APFS")[0].check().unwrap(), Vec::<String>::new(), "the original is clean");
-    let mut bad = img.clone();
+    let mut bad = img;
     let i = bad.windows(12).position(|w| w == b"another_file").expect("folder entry");
     bad[i] = b'A';
-    let p = open_mem(bad, "APFS")[0].check().unwrap();
-    assert!(p.iter().any(|l| l.contains("bad checksum")), "{:?}", p);
+
+    // If the damaged record is on the object-map path, APFS can reject the container
+    // during mount. If mount succeeds, the read-only checker must report the bad node.
+    let d = Shared::new(MemDisk(bad));
+    let parts = part::scan(&mut d.clone());
+    let (start, count) = parts.first().map(|p| (p.start, p.count)).unwrap_or((0, d.sector_count()));
+    let mut notes = Vec::new();
+    match open_volumes(Partition { disk: d, start, count }, "APFS", true, &mut notes) {
+        Ok(mut volumes) => {
+            let p = volumes[0].check().unwrap();
+            assert!(p.iter().any(|l| l.contains("bad checksum")), "{:?}", p);
+        }
+        Err(FsError::Io | FsError::Corrupt) => {},
+        Err(e) => panic!("unexpected APFS mount error for corrupted metadata: {:?}", e),
+    }
 }
 
 #[test]

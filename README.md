@@ -1,4 +1,4 @@
-# AuroraOS 1.0 preview (after 0.11.0 "Prism")
+# AuroraOS 1.0 preview (development after 0.11.0 "Prism")
 
 A Rust operating system that boots on UEFI, takes over the machine and runs its
 own desktop. It has its own microkernel-style core with paging, a preemptive
@@ -51,8 +51,13 @@ seeded by RDRAND, and the kernel turns on NX, SMEP, SMAP and UMIP. 0.7 brought
 in smoltcp (TCP/IP and a small HTTP server for `/public`) and miniz_oxide +
 crc32fast for gzip. See [Security](#security).
 
-Last checked on 2026-12-14, after a project-wide review, with QEMU 8.2.2 and OVMF
-2024.02 (no KVM). `cargo test` passes 253 host tests (305 on 2026-12-16; the
+Current state (2026-12-20): `main` is the unreleased 1.0 preview after the tagged 0.11.0 "Prism" release,
+at kernel ABI 1.23 and roadmap phases 0 to 6 (see [ROADMAP-STATUS.md](docs/ROADMAP-STATUS.md)). Everything
+past 0.11.0 is verified in QEMU or on the host only; the 1.0 gates (physical-hardware boot, production Secure Boot
+keys, recovery for enrolled accounts, power-loss durability) are still open ([RELEASE-1.0.md](docs/RELEASE-1.0.md)).
+On 2026-12-20, `cargo test` on `main` (commit `7be137b`, nightly rustc 1.103.0, with ffmpeg installed) passed 421 host tests with 0 failures; the
+QEMU figures below were last measured on 2026-12-14 to 2026-12-16 with QEMU 8.2.2 and OVMF
+2024.02 (no KVM) and were not re-run. Earlier, `cargo test` passed 253 host tests (305 on 2026-12-16; the
 measured baseline and its logs are in [BASELINE.md](docs/BASELINE.md)). The ten-boot
 `./scripts/qemu-test.sh` passes apart from three things this machine limits:
 - S3 resume: with this QEMU/OVMF pair the firmware never reaches the waking
@@ -445,9 +450,7 @@ Drivers are bound by PCI class at boot. "Verified" means exercised by
 Not supported yet: OHCI USB controllers, EHCI split transactions (low/full
 speed devices behind a USB 2 hub on EHCI; QEMU and most PCs route those to a
 UHCI/xHCI companion instead), USB isochronous transfers, hibernation (S4),
-Wi-Fi or mobile broadband connectivity, other network cards (Realtek, virtio), IPv6, TLS/HTTPS,
-sockets for user programs (networking is a kernel service reached through
-shell commands), audio input, native GPU drivers (beyond 2D virtio-gpu), and
+Wi-Fi or mobile broadband connectivity, audio input, native GPU drivers (beyond 2D virtio-gpu), and
 interrupt-driven I/O (drivers are polled).
 
 PCI Wi-Fi candidates and USB CDC MBIM interfaces can be inventoried without
@@ -676,7 +679,7 @@ live VT-d context and engine ownership can be established and verified.
   by AuraFS.
 - TCP/IP is smoltcp's, not ours: retransmission, windows and timers are its
   well-tested implementation. The HTTP server on top is ours and deliberately
-  small (GET/HEAD, HTTP/1.0, no keep-alive, no TLS); it reads as an anonymous
+  small (GET/HEAD, HTTP/1.0, no keep-alive, no TLS on the server); it reads as an anonymous
   user, so AuraFS refuses anything Private even if a path check were wrong.
 - Encryption at rest covers file contents only. Names, sizes, owners and the
   folder tree are not encrypted. Public and System files are never encrypted.
@@ -694,7 +697,7 @@ live VT-d context and engine ownership can be established and verified.
   cannot be rotated and there is no certificate expiry for developers.
 - The kernel image is mapped W^X; only the two low pages for
   the AP and S3 trampolines are writable and executable.
-- No TLS yet: `net get` and the HTTP server are plain HTTP.
+- TLS 1.3 is available to programs (client side, certificate checks always on; see [ROADMAP-STATUS.md](docs/ROADMAP-STATUS.md#tls-for-programs)), but `net get` and the built-in HTTP server are still plain HTTP.
 - The crypto crates are well-reviewed implementations, but this composition of
   them has not had an independent security review.
 - Media decoding runs in a sandboxed ring-3 `mediad` process, and the
@@ -710,7 +713,12 @@ live VT-d context and engine ownership can be established and verified.
 - Performance under QEMU without KVM: full frames take roughly 80-420 ms;
   pointer moves only redraw the cursor rectangle.
 
-## 0.11.0 "Prism" (tagged release)
-Kernel ABI 1.1 (see docs/KERNEL.md), a text-only terminal on production images, and a colour-rich desktop with three wallpapers, eight accents and per-app hues. Full notes in [CHANGELOG.md](CHANGELOG.md). Verified in QEMU only, not on physical hardware.
+## Releases
+
+- **Unreleased (1.0 preview, `main`):** kernel ABI 1.2 to 1.23, ring-3 drivers behind VT-d, `initd` as pid 1, program sockets with
+  TLS 1.3 and IPv6, power-state machine, native app SDK and desktop fundamentals. See
+  [What's new since 0.11.0](#whats-new-since-0110-unreleased) and [CHANGELOG.md](CHANGELOG.md).
+- **0.11.0 "Prism" (latest tag):** kernel ABI 1.1 (see docs/KERNEL.md), a text-only terminal on production images, and a
+  colour-rich desktop with three wallpapers, eight accents and per-app hues. Verified in QEMU only, not on physical hardware.
 
 See [docs/GAPS.md](docs/GAPS.md) for what is still missing compared with mature operating systems.
