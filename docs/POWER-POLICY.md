@@ -49,3 +49,13 @@ Powerd resolves policy and owns arbitration. CPU, device, display, ACPI/EC, fan 
 - The contract deliberately does not put hardware access in powerd. A kernel or platform service implements the provider using its existing device and firmware interfaces.
 
 The provider contract and host unit tests are in place. The current AuroraOS userland daemon does not yet instantiate a `PowerPolicyProvider`, publish observed reports, or wire low-battery sleep and thermal emergency requests into their platform actions. Those remain integration work, not completed features.
+
+## Current daemon status and migration boundary
+
+The daemon status now prints the resolved **requested** profile (source, mode, thermal state, CPU cap, runtime-PM target, display timeout and fan policy) separately from the provider line. Until a provider is connected, applied state is explicitly unknown. The low-battery sleep and thermal-shutdown fields are requests only; this display does not claim that either safety action has run.
+
+The current kernel-to-powerd ABI (\`abi/poweripc.rs\`) reports AC-versus-battery source but carries no battery percentage, temperature samples, provider capabilities, policy generations or provider acknowledgements. Consequently the daemon cannot yet resolve telemetry-driven policy or truthfully publish mechanism state. Adding those fields requires a versioned ABI extension and a bounded, authenticated provider message path; it must not be inferred from acpid's human-readable status output.
+
+There is also a legacy ownership conflict to migrate: \`acpid\` currently computes passive thermal throttling and asks the kernel to apply it, while powerd's policy resolver independently defines thermal caps. Until a versioned telemetry/action bridge replaces that path, the legacy acpid thermal behavior remains active and is not represented as powerd-applied state. The migration must first feed structured thermal samples to powerd, then have powerd issue a generation-tagged cap request through a kernel mechanism provider, verify the applied cap, and only then retire the duplicate acpid policy. Critical shutdown must likewise be an acknowledged, ordered platform operation, not a daemon log message or an unverified boolean.
+
+The next integration milestones are therefore: (1) structured telemetry and provider capability discovery; (2) generation-tagged apply/acknowledgement and observed-state reporting; (3) low-battery sleep routed through the forced-sleep coordinator; (4) thermal emergency shutdown through an ordered and acknowledged platform path; (5) device identity/parent topology and runtime-PM lifecycle integration; and (6) migration of legacy acpid thermal policy without a gap in protection.
