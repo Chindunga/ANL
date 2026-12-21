@@ -9,6 +9,7 @@
 //! ```
 use crate::assertion::AssertionTable;
 use crate::types::*;
+use crate::policy::{self, PolicyConfig, PolicyDecision, PolicyInput};
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
@@ -51,6 +52,9 @@ pub struct PowerCore {
     hooks: BTreeSet<ClientId>,
     source: PowerSource,
     platform_mask: u8,
+    policy_cfg: PolicyConfig,
+    policy_input: PolicyInput,
+    policy_decision: PolicyDecision,
     seq: u64,
     out: Vec<Action>,
 }
@@ -64,6 +68,9 @@ impl PowerCore {
             hooks: BTreeSet::new(),
             source,
             platform_mask: 0,
+            policy_cfg: PolicyConfig::default(),
+            policy_input: PolicyInput { source, battery_percent: None, temperature_millicelsius: None, requested_mode: None },
+            policy_decision: policy::resolve(&PolicyConfig::default(), PolicyInput { source, battery_percent: None, temperature_millicelsius: None, requested_mode: None }),
             seq: 0,
             out: Vec::new(),
         }
@@ -88,6 +95,30 @@ impl PowerCore {
     }
     pub fn source(&self) -> PowerSource {
         self.source
+    }
+    /// Current resolved system policy. This is a requested profile, not hardware-confirmed state.
+    pub fn policy_decision(&self) -> PolicyDecision { self.policy_decision }
+    /// Replace policy settings after validation; emits a provider update when accepted.
+    pub fn set_policy_config(&mut self, cfg: PolicyConfig) -> Result<(), policy::ConfigError> {
+        cfg.validate()?;
+        self.policy_cfg = cfg;
+        self.recompute_policy();
+        Ok(())
+    }
+    /// Update telemetry. Unknown values remain unknown; no synthetic readings are substituted.
+    pub fn update_policy_telemetry(&mut self, battery_percent: Option<u8>, temperature_millicelsius: Option<i32>, requested_mode: Option<policy::PowerMode>) {
+        self.policy_input.battery_percent = battery_percent.map(|v| v.min(100));
+        self.policy_input.temperature_millicelsius = temperature_millicelsius;
+        self.policy_input.requested_mode = requested_mode;
+        self.recompute_policy();
+    }
+    fn recompute_policy(&mut self) {
+        self.policy_input.source = self.source;
+        let next = policy::resolve(&self.policy_cfg, self.policy_input);
+        if next != self.policy_decision {
+            self.policy_decision = next;
+            self.out.push(Action::PolicyUpdated(next));
+        }
     }
 
     /// Drain the actions produced since the last call.
@@ -225,6 +256,7 @@ impl PowerCore {
             PowerEvent::PowerSourceChanged(s) => {
                 self.source = s;
                 self.sync_platform();
+                self.recompute_policy();
             }
         }
     }
