@@ -349,7 +349,7 @@ Where each step stands:
 |---|---|
 | 1. Stabilize storage, USB, display, input, audio | The drivers run in ring 3 with lifecycle states (§9.1), fault injection (§8.2) and the hwcheck run (§9.2). The remaining intermittent failures are the last item of the roadmap work (flaky tests) |
 | 2. Ethernet and Wi-Fi | Ethernet (e1000, rtl8139, virtio-net) in netd. Wi-Fi is unsupported (WIRELESS.md); it needs a driver and a supplicant, after §10.1's network API |
-| 3. Battery, thermal, fan, lid, power button | **Done in this stage**, see below |
+| 3. Battery, thermal, fan, lid, power button | Partially implemented: AML readings and sleep actions work when methods need no hardware; EC-backed laptop readings and active fan control remain unavailable |
 | 4. Suspend/resume lifecycle | S3 with Suspended/Active lifecycle moves (§9.1), powerd's notices; resume is tested only as far as QEMU 8's firmware allows |
 | 5. Bluetooth | Not started (after step 4 holds on hardware) |
 | 6. Camera, printing, touch | Not started; the matrix lists them as unsupported |
@@ -379,7 +379,7 @@ Step 3: the firmware's AML now runs in `acpid`.
 
 Not yet:
 - embedded-controller access for acpid (a narrow port grant for 0x62/0x66, so laptop batteries read);
-- GPE-driven lid and battery events (they are polled every 30 s);
+- AML GPE event-method execution (`_Lxx`/`_Exx`) and event-specific lid/battery notifications. The kernel currently disables an unhandled GPE and kicks acpid for an early full refresh; the 30 s poll remains the fallback;
 - fan control;
 - `_CST` C-states;
 - a fuzz target for the AML path.
