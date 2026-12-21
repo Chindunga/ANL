@@ -22,6 +22,7 @@ entry!(main);
 
 const SYS: u8 = 0x40;
 const UP: u8 = 0x42;
+const TIME: u8 = 0x43;
 const SYNC: u8 = 0x46;
 const READ: u8 = 0x13;
 const PUT: u8 = 0x16;
@@ -98,13 +99,15 @@ fn power_verdict(devline: &str, acpi: &[String]) -> (R, String) {
 fn main() -> i32 {
     heap_init();
     let mut r = Report { lines: Vec::new(), counts: [0; 4] };
-    r.info(String::from("AuroraOS hardware validation report (hwcheck 1)"));
+    r.info(String::from("AuroraOS physical hardware validation report (hwcheck 2)"));
+    let (_, clock, _) = call(TIME, &[]);
+    if let Some(l) = clock.first() { r.info(format!("started      {}", l.trim())); }
 
     // Identity: CPU model, firmware tables, the PCI functions by id.
     let (home, cpu, _) = call(CPU, &[]);
     for k in ["model", "vendor", "cores", "hypervisor"] { if let Some(l) = find(&cpu, k) { r.info(format!("machine      {}", l.trim())); } }
     let (_, sys, _) = call(SYS, &[]);
-    if let Some(l) = sys.iter().find(|l| l.contains("AuroraOS")) { r.info(format!("system       {}", l.trim())); }
+    for l in &sys { r.info(format!("system       {}", l.trim())); }
     let (_, devs, _) = call(DEVICES, &[]);
     for l in devs.iter().skip(1) { r.info(format!("pci          {}", l.trim())); }
 
@@ -121,6 +124,7 @@ fn main() -> i32 {
 
     // Display: a mode is set; whether it looks right is for a person.
     let (_, disp, _) = call(DISPLAY, &[]);
+    for l in &disp { r.info(format!("display-info {}", l.trim())); }
     match disp.iter().find(|l| l.trim().split(|c: char| c == ',' || c == ' ').next().is_some_and(|w| w.contains('x') && w.chars().next().is_some_and(|c| c.is_ascii_digit()))) {
         Some(l) => r.add("display", R::Manual, &format!("{}; check the picture is sharp, the right size and not flickering", l.trim())),
         None => r.add("display", R::Fail, "no display mode reported"),
@@ -129,6 +133,7 @@ fn main() -> i32 {
     // Input: a keyboard and a pointer driver serve their devices.
     let (_, usb, _) = call(USB, &[]);
     let (_, drv, _) = call(DRIVERS, &[]);
+    for l in &drv { r.info(format!("driver       {}", l.trim())); }
     let running = |name: &str| drv.iter().any(|l| l.trim_start().starts_with(name) && l.contains("running"));
     let kbd = usb.iter().any(|l| l.contains("keyboard")) || running("ps2");
     let mouse = usb.iter().any(|l| l.contains("mouse")) || running("ps2");
@@ -145,6 +150,7 @@ fn main() -> i32 {
     let (_, _, e4) = call(DROP, &[&path]);
     let same = back.iter().any(|l| l.contains(text));
     let (_, health, _) = call(DRIVES, &["health"]);
+    // Keep only aggregate health in the report; drive serials and other identifiers are deliberately omitted.
     let bad = health.iter().filter(|l| l.contains("SMART failed") || l.contains("critical")).count();
     r.add("storage", if !e1 && !e2 && !e3 && !e4 && same && bad == 0 { R::Pass } else { R::Fail },
         &format!("write/read/sync/remove {}; {} drive(s) report a health problem", if same && !e1 && !e3 && !e4 { "ok" } else { "failed" }, bad));
@@ -182,6 +188,9 @@ fn main() -> i32 {
     if !s3 { r.add("suspend", R::Absent, "ACPI S3 not offered by the firmware"); }
     else { r.add("suspend", R::Manual, "S3 offered; run `power sleep 10`, then `run hwcheck` again: lifecycle must still pass"); }
 
+    r.info(String::from("review        Confirm display sharpness/flicker, keyboard and pointer operation, and audible sound."));
+    if s3 { r.info(String::from("review        If safe, run `power sleep 10`, wake the PC, then run `run hwcheck` again and compare lifecycle.")); }
+    r.info(String::from("review        Keep this report with the matching installer SHA-256 and diagnostic serial log."));
     let c = r.counts;
     r.info(format!("summary      {} pass, {} fail, {} absent, {} to check by hand", c[0], c[1], c[2], c[3]));
     let report = format!("{}/hwcheck-report.txt", home.trim_end_matches('/'));

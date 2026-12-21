@@ -1169,6 +1169,9 @@ pub fn pm_round(step: Step, timeout_ms: u64) -> (Handshake, Vec<String>) {
     (h, log)
 }
 
+/// Whether the driver of the device at `bdf` took the power contract (for powerd's device tree).
+pub fn pm_contract(bdf: (u8, u8, u8)) -> bool { pm_members().0.iter().any(|m| m.2 == bdf) }
+
 /// For `drivers`: whether `pid` took the power contract.
 pub fn pm_taken(pid: u32) -> bool { pid != 0 && PM.lock().takers.contains(&pid) }
 

@@ -21,6 +21,10 @@ use core::ptr::{addr_of, addr_of_mut, read_volatile as rv, write_volatile as wv}
 use core::sync::atomic::{fence, Ordering};
 use ipc::{Ctl, Event, Out};
 use powercore::{Action, AckToken, AssertKind, Config, PowerCore, PowerError, PowerEvent, PowerSource, Phase, SleepReason, State, WakeKind};
+use powercore::emergency::{Emergency, Step};
+use powercore::graph::{NodeId, PowerGraph};
+use powercore::provider::{self as prov, AckOutcome, MechState, Orchestrator, Request};
+use powercore::telemetry::{self as tele, Store};
 entry!(main);
 
 #[global_allocator]
@@ -60,11 +64,21 @@ fn reason_code(r: SleepReason) -> u64 {
         SleepReason::Requested => ipc::REASON_REQUESTED,
     }
 }
+fn secs(ms: u64) -> String { if ms == 0 { String::from("never") } else { format!("{} s", ms / 1000) } }
+
 fn kind_name(k: AssertKind) -> &'static str {
     match k {
         AssertKind::PreventUserIdleSystemSleep => "PreventUserIdleSystemSleep",
         AssertKind::PreventSystemSleep => "PreventSystemSleep",
         AssertKind::PreventDisplaySleep => "PreventDisplaySleep",
+    }
+}
+
+fn platform_bit(k: AssertKind) -> u8 {
+    match k {
+        AssertKind::PreventUserIdleSystemSleep => 1,
+        AssertKind::PreventSystemSleep => 2,
+        AssertKind::PreventDisplaySleep => 4,
     }
 }
 fn errno(e: PowerError) -> u64 {
@@ -82,6 +96,19 @@ struct Daemon {
     out: *mut u8,
     status: *mut u8,
     hooks: BTreeSet<u32>,
+    /// Effective assertion kinds requested by live client assertions. PreventDisplaySleep reaches the display
+    /// provider through the policy (display timeout 0); the others act through the sleep state machine.
+    platform_mask: u8,
+    /// Protocol 2: telemetry, providers, emergencies, the device tree, the last wake.
+    tele: Store,
+    orch: Orchestrator,
+    emerg: Emergency,
+    devices: Vec<(u32, u32, u64, String)>,
+    graph: PowerGraph,
+    nodes: Vec<(u32, NodeId)>,
+    last_wake: u64,
+    sleep_failed: bool,
+    summary_at: u64,
     /// Settings (see `ipc::SETTINGS`).
     idle_min: u64,
     idle_wake: u64,
@@ -138,7 +165,20 @@ impl Daemon {
             "idlewake" => self.idle_wake = v,
             "hookdeadline" => self.core.config_mut().hook_deadline_ms = v * 1000,
             "assertionmax" => self.core.config_mut().assertion_max_age_ms = (v != 0).then_some(v * 1000),
-            _ => {}
+            _ => {
+                let mut cfg = self.core.policy_config();
+                match *k {
+                    "displaysleep" => cfg.display_idle_ms = v * 1000,
+                    "acmode" => if let Some(m) = powercore::policy::PowerMode::from_setting(v) { cfg.ac_mode = m },
+                    "batterymode" => if let Some(m) = powercore::policy::PowerMode::from_setting(v) { cfg.battery_mode = m },
+                    "lowbattery" => cfg.low_battery_percent = v as u8,
+                    "criticalbattery" => cfg.critical_battery_percent = v as u8,
+                    _ => return,
+                }
+                if let Err(e) = self.core.set_policy_config(cfg) {
+                    Line::new().s("powerd: setting ").s(k).s(" refused: ").s(&format!("{:?}", e)).s(" (the policy in force is kept)").say();
+                }
+            }
         }
         self.dirty = true;
     }
@@ -157,6 +197,9 @@ impl Daemon {
             ipc::EV_WILL_POWER_ON => self.core.on_event(now, PowerEvent::WillPowerOn),
             ipc::EV_HAS_POWERED_ON => {
                 let wake = if e.a == ipc::WAKE_DARK { WakeKind::Dark } else { WakeKind::Full };
+                self.last_wake = e.b;
+                if e.b == ipc::WAKE_SRC_NOT_SLEPT { self.sleep_failed = true; } else { self.emerg.woke(now); }
+                Line::new().s("powerd: wake source: ").s(ipc::wake_source_text(e.b)).say();
                 self.core.on_event(now, PowerEvent::HasPoweredOn { wake });
                 self.asked = false;
                 self.last_activity = now;
@@ -189,7 +232,97 @@ impl Daemon {
                 self.core.client_died(now, e.client);
             }
             ipc::EV_REQUEST => self.request(e, now),
+            ipc::EV_TELEMETRY => {
+                let (kind, idx, flags) = (e.a & 0xFF, ((e.a >> 8) & 0xFF) as u8, e.a >> 16);
+                match self.tele.record(e.token, kind, idx, flags, e.b, &e.name, now) {
+                    Ok(true) => self.telemetry_set(now),
+                    Ok(false) => {}
+                    Err(r) => { Line::new().s("powerd: telemetry refused: ").s(&format!("{:?}", r)).say(); }
+                }
+            }
+            ipc::EV_PROVIDER => {
+                let name = String::from(ipc::name_text(&e.name));
+                Line::new().s("powerd: provider ").u(e.client as u64).s(" '").s(&name).s("': ").s(&prov::mech_list(e.a)).say();
+                let reqs = self.orch.register(now, e.client, &name, e.a, e.b & 0xFFFF, e.b >> 16);
+                self.send_requests(reqs);
+            }
+            ipc::EV_PROVIDER_ACK => {
+                let (res, applied, unsup, failed) = (e.b & 0xFF, (e.b >> 8) & 0xFF, (e.b >> 16) & 0xFF, (e.b >> 24) & 0xFF);
+                let out = self.orch.ack(now, e.client, e.token, e.a, res, applied, unsup, failed, &e.name);
+                if out != AckOutcome::Accepted { Line::new().s("powerd: acknowledgement refused (").s(&format!("{:?}", out)).s(") from provider ").u(e.client as u64).say(); }
+                else { Line::new().s("powerd: provider ").u(e.client as u64).s(" generation ").u(e.a).s(": ").s(prov::result_text(res)).say(); }
+            }
+            ipc::EV_PROVIDER_LOST => self.orch.lost(now, e.client),
+            ipc::EV_DEVICE if self.devices.len() < ipc::DEVICES_MAX && !self.devices.iter().any(|d| d.0 == e.client) => {
+                let name = String::from(ipc::name_text(&e.name));
+                let parent = self.nodes.iter().find(|n| n.0 == e.a as u32).map(|n| n.1);
+                // D3hot-capable devices have states 0..=3; others only on (0).
+                if let Ok(id) = self.graph.add(&name, parent, if e.b & ipc::DS_PM != 0 { 3 } else { 0 }) { self.nodes.push((e.client, id)); }
+                self.devices.push((e.client, e.a as u32, e.b, name));
+            }
             _ => {}
+        }
+    }
+
+    /// A whole telemetry set arrived: the policy sees it; a closing lid asks for sleep.
+    fn telemetry_set(&mut self, now: u64) {
+        self.summary_at = now;
+        let sum = self.tele.summary(now, &self.core.policy_config());
+        self.core.update_telemetry(&sum);
+        if self.tele.take_lid_closed() && matches!(self.core.state(), State::Awake { .. }) {
+            Line::new().s("powerd: lid closed: asking for sleep").say();
+            self.ask_sleep(ipc::REASON_LID, self.idle_wake, "lid closed");
+        }
+        for b in self.tele.take_buttons() { Line::new().s("powerd: ").s(if b == 1 { "power" } else { "sleep" }).s(" button event").say(); }
+    }
+
+    fn send_requests(&mut self, reqs: Vec<Request>) {
+        for r in reqs {
+            let mut o = Out { kind: ipc::OUT_POLICY, client: r.provider, token: r.id, a: r.generation, b: r.mechanisms, text: r.values.encode() };
+            o.text = r.values.encode();
+            self.emit_raw(o);
+        }
+    }
+
+    fn emit_raw(&mut self, o: Out) {
+        let t0 = uptime_ms();
+        while get!(out_wr).wrapping_sub(get!(out_rd)) >= ipc::SLOTS as u32 {
+            if uptime_ms().saturating_sub(t0) > 5_000 { bail("the kernel stopped reading answers"); }
+            ring_kernel();
+            sleep(1);
+        }
+        let wr = get!(out_wr);
+        unsafe { wv(self.out.add((wr as usize % ipc::SLOTS) * ipc::OUT_BYTES) as *mut Out, o) };
+        fence(Ordering::SeqCst);
+        put!(out_wr, wr.wrapping_add(1));
+        ring_kernel();
+    }
+
+    /// Provider deadlines, stale telemetry, and the emergency sequences.
+    fn safety(&mut self, now: u64) {
+        let again = self.orch.tick(now);
+        if !again.is_empty() { self.dirty = true; self.send_requests(again); }
+        // Readings age: the policy is re-resolved every few seconds even without new telemetry, so a stale
+        // reading stops counting (and a held thermal state is shown as held).
+        if now.saturating_sub(self.summary_at) >= 5_000 {
+            self.summary_at = now;
+            let sum = self.tele.summary(now, &self.core.policy_config());
+            self.core.update_telemetry(&sum);
+        }
+        let d = self.core.policy_decision();
+        let zone = match self.tele.summary(now, &self.core.policy_config()).zone { Some(z) => format!("thermal zone {}", z), None => String::from("the machine") };
+        let failed = core::mem::take(&mut self.sleep_failed);
+        for st in self.emerg.step(now, &d, &zone, "the battery", failed) {
+            self.dirty = true;
+            match st {
+                Step::Note { code, arg, ref subject } => { Line::new().s("powerd: notice: ").s(&st.text()).say(); self.emit(ipc::OUT_NOTE, 0, 0, code, arg, subject); }
+                Step::Sleep(why) => { Line::new().s("powerd: ").s(&why).s(": asking for sleep").say(); self.ask_sleep(ipc::REASON_BATTERY, 0, "low battery"); }
+                Step::Shutdown { thermal, why } => {
+                    Line::new().s("powerd: emergency power-off: ").s(&why).say();
+                    self.emit(ipc::OUT_SHUTDOWN, 0, 0, if thermal { ipc::SHUTDOWN_THERMAL } else { ipc::SHUTDOWN_BATTERY }, 0, &why);
+                }
+                Step::Log(l) => { Line::new().s("powerd: ").s(&l).say(); }
+            }
         }
     }
 
@@ -246,13 +379,24 @@ impl Daemon {
                     };
                     self.emit(ipc::OUT_NOTIFY, client, 0, p as u64, seq, "");
                 }
-                Action::SetPlatformAssertion { .. } => {}
+                Action::SetPlatformAssertion { kind, on } => {
+                    let bit = platform_bit(kind);
+                    if on { self.platform_mask |= bit; } else { self.platform_mask &= !bit; }
+                    self.dirty = true;
+                }
                 Action::AssertionForceReleased { id, owner, kind } => {
                     Line::new().s("powerd: released ").s(kind_name(kind)).s(" id ").u(id).s(" of pid ").u(owner as u64).s(": held longer than assertionmax").say();
                 }
                 Action::HookTimedOut { client } => {
                     self.timeouts += 1;
                     Line::new().s("powerd: pid ").u(client as u64).s(" did not acknowledge the sleep notice in time; sleeping without it").say();
+                }
+                Action::PolicyUpdated(p) => {
+                    let src = match self.core.source() { PowerSource::Ac => "AC", PowerSource::Battery => "battery" };
+                    Line::new().s("powerd: policy ").s(p.mode.name()).s(" on ").s(src).s(", thermal ").s(p.thermal.name()).s(", CPU cap ").u(p.cpu_performance_cap as u64)
+                        .s("%, runtime device PM ").s(if p.runtime_device_pm { "on" } else { "off" }).s(", display idle ").s(&secs(p.display_idle_ms)).say();
+                    let reqs = self.orch.decide(now, p);
+                    self.send_requests(reqs);
                 }
                 Action::Anomaly(w) => { Line::new().s("powerd: ").s(w).say(); }
             }
@@ -292,6 +436,61 @@ impl Daemon {
         t.push_str(&format!("hooks      {} client(s){}{}\n", hooks.len(), if hooks.is_empty() { "" } else { ": pid " }, hooks.join(", ")));
         let audit = self.core.audit(now, 0);
         t.push_str(&format!("assertions {} held; idle sleep {}\n", audit.len(), if self.core.blocks_idle_sleep() { "held off" } else { "allowed" }));
+        t.push_str(&format!("platform   assertion requests: idle={}, system={}, display={} (display: through the policy to the display provider)\n",
+            self.platform_mask & 1 != 0, self.platform_mask & 2 != 0, self.platform_mask & 4 != 0));
+        let policy = self.core.policy_decision();
+        let source = match self.core.source() { PowerSource::Ac => "AC", PowerSource::Battery => "battery" };
+        let input = self.core.policy_input();
+        let thermal = match input.temperature_millicelsius {
+            Some(tc) => format!("{} ({} C{}{}{})", policy.thermal.name(), tele::mc(tc),
+                input.passive_millicelsius.map_or(String::new(), |p| format!(", passive {} C", tele::mc(p))),
+                input.critical_trip_millicelsius.map_or(String::new(), |c| format!(", critical {} C", tele::mc(c))),
+                if self.core.thermal_held() { "; HELD: readings stale" } else { "" }),
+            None => format!("{} (no temperature reading)", policy.thermal.name()),
+        };
+        t.push_str(&format!("power      {} on {}; thermal {}; battery {}\n", policy.mode.name(), source, thermal,
+            input.battery_percent.map_or(String::from("unknown"), |p| format!("{}%{}", p, if input.battery_charging { " charging" } else { "" }))));
+        t.push_str(&format!("policy     requested (generation {}): CPU cap {}%, runtime PM {}, display idle {}{}, fan {}; low-battery sleep {}, thermal shutdown {}\n",
+            self.orch.requested().map_or(0, |r| r.1), policy.cpu_performance_cap, if policy.runtime_device_pm { "on" } else { "off" }, secs(policy.display_idle_ms),
+            if policy.display_held { " (held by PreventDisplaySleep)" } else { "" }, policy.fan.name(), policy.request_low_battery_sleep, policy.thermal_shutdown_required));
+        for (m, name) in ipc::MECH_NAMES {
+            let st = self.orch.mech_state(m);
+            let detail = match (st, self.orch.observed_by(m)) {
+                (MechState::Applied, Some((p, o))) => {
+                    let v = match m {
+                        ipc::MECH_CPU_CAP => o.cpu_cap.map_or(String::from("?"), |c| format!("{}%{}", c, if p.cap_step > 0 { format!(" ({}.{}% steps)", p.cap_step / 10, p.cap_step % 10) } else { String::new() })),
+                        ipc::MECH_RUNTIME_PM => o.runtime_pm.map_or(String::from("?"), |b| String::from(if b { "on" } else { "off" })),
+                        ipc::MECH_DISPLAY => o.display_idle_ms.map_or(String::from("?"), |d| format!("{}{}", secs(d as u64), if o.display_blanked == Some(true) { ", blanked now" } else { "" })),
+                        ipc::MECH_THERMAL_SHUTDOWN => String::from(if o.shutdown_armed == Some(true) { "armed" } else { "not armed" }),
+                        _ => String::from("?"),
+                    };
+                    format!("applied by {}: {}", p.name, v)
+                }
+                (MechState::Unsupported, _) if m == ipc::MECH_FAN => String::from("unsupported: no fan control provider (firmware-managed)"),
+                (s, _) => String::from(s.name()),
+            };
+            t.push_str(&format!("mechanism  {:<16} {}\n", name, detail));
+        }
+        if self.orch.providers().is_empty() {
+            t.push_str("providers  none connected: applied state unknown\n");
+        }
+        for p in self.orch.providers() {
+            t.push_str(&format!("provider   {} {} ({}): {} ack(s), {} failure(s){}{}\n", p.id, p.name, prov::mech_list(p.caps), p.acks, p.failures,
+                p.last_ack_at.map_or(String::from(", no answer yet"), |a| format!(", last answer {} s ago", now.saturating_sub(a) / 1000)),
+                p.last_error.as_ref().map_or(String::new(), |e| format!("; last problem: {}", e))));
+        }
+        t.push_str(&format!("providers  {} pending, {} answer(s) refused\n", self.orch.pending(), self.orch.refused));
+        for l in self.tele.lines(now) { t.push_str(&l); t.push('\n'); }
+        t.push_str(&self.emerg.status(now)); t.push('\n');
+        if !self.devices.is_empty() {
+            let count = |f: u64| self.devices.iter().filter(|d| d.2 & f != 0).count();
+            let order: Vec<&str> = self.graph.sleep_order().into_iter().filter_map(|n| self.graph.node(n)).filter(|n| n.max_state > 0).take(6).map(|n| n.name.as_str()).collect();
+            t.push_str(&format!("devices    {} in the power tree (the kernel's PCI topology), {} with PCI PM, {} can wake, {} suspended, {} with the driver power contract, {} bridge(s)\n",
+                self.devices.len(), count(ipc::DS_PM), count(ipc::DS_WAKE), count(ipc::DS_SUSPENDED), count(ipc::DS_CONTRACT), count(ipc::DS_BRIDGE)));
+            if !order.is_empty() { t.push_str(&format!("devices    suspend order (children first): {}\n", order.join(", "))); }
+        }
+        t.push_str(&format!("wake       last wake source: {}\n", ipc::wake_source_text(self.last_wake)));
+        for h in self.orch.history.iter().rev().take(8) { t.push_str(&format!("transition {}\n", h)); }
         for a in audit.iter().take(24) {
             t.push_str(&format!("  pid {}  {}  '{}'  {} s (id {})\n", a.owner, kind_name(a.kind), a.name, a.age_ms / 1000, a.id));
         }
@@ -330,7 +529,10 @@ fn main() -> i32 {
 
     let now = uptime_ms();
     let core = PowerCore::new(Config::default(), now, PowerSource::Ac);
-    let mut d = Daemon { core, out, status, hooks: BTreeSet::new(), idle_min: 0, idle_wake: 0, last_activity: now, asked: false,
+    let mut d = Daemon { core, out, status, hooks: BTreeSet::new(), platform_mask: 0,
+        tele: Store::new(), orch: Orchestrator::new(now.max(1)), emerg: Emergency::new(), devices: Vec::new(), graph: PowerGraph::new(), nodes: Vec::new(),
+        last_wake: 0, sleep_failed: false, summary_at: now,
+        idle_min: 0, idle_wake: 0, last_activity: now, asked: false,
         schedule: None, minute: u64::MAX, fired: u64::MAX, notice: None, last: String::new(), sleeps: 0, timeouts: 0, dirty: true };
     put!(state, ipc::STATE_READY);
     let mut status_at = 0;
@@ -349,11 +551,13 @@ fn main() -> i32 {
         }
         d.core.tick(now);
         d.actions(now);
+        d.safety(now);
+        d.actions(now);
         d.idle(now);
         // The status shows ages and countdowns: refresh it every few seconds as well.
         if now >= status_at { status_at = now + 5_000; d.dirty = true; }
         d.publish(now);
-        let next = d.core.next_deadline().map_or(1000, |t| t.saturating_sub(now).clamp(1, 1000));
+        let next = d.core.next_deadline().into_iter().chain(d.orch.next_deadline()).min().map_or(1000, |t| t.saturating_sub(now).clamp(1, 1000));
         let _ = msg_recv_wait(&mut b, next);
     }
 }

@@ -25,6 +25,10 @@ use aml::value::Args;
 use aml::{AmlContext, AmlName, AmlValue, DebugVerbosity, Handler, LevelType};
 use core::sync::atomic::{AtomicU32, Ordering};
 
+#[path = "../../abi/poweripc.rs"]
+#[allow(dead_code)]
+pub mod wire;
+
 /// Hardware accesses after which evaluation stops (a method waiting on hardware that will never answer).
 pub const HARDWARE_LIMIT: u32 = 100_000;
 /// Largest number of AML tables taken.
@@ -106,78 +110,6 @@ pub struct Readings {
     pub zones: Vec<Device<Zone>>,
     pub power_buttons: u32,
     pub sleep_buttons: u32,
-}
-
-/// What the kernel should do about a change between two readings.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum Action {
-    /// Ask for sleep (the lid closed, or a battery reached its critical level while not charging).
-    Sleep(String),
-    /// Tell the user (the power source changed).
-    Note(String),
-    /// Take this many of every [`THROTTLE_STEPS`] ticks from applications (0: none); a thermal zone is above
-    /// its passive cooling point, or back below it.
-    Throttle(u32, String),
-    /// A thermal zone reached its critical temperature: power off in order.
-    Shutdown(String),
-}
-
-/// Thermal policy. Passive cooling takes CPU time from applications in steps of one tick in
-/// `THROTTLE_STEPS`, from 1 at the passive point up to `THROTTLE_MAX` at the critical point (or
-/// `DEFAULT_SPAN` above passive when the zone gives none). A zone comes off throttling only once it is
-/// `HYSTERESIS` below its passive point, so the level does not flap at the line. The critical point means
-/// power off. Active cooling (`_ACx` and fans) needs the fans' power resources switched, which takes hardware
-/// access this daemon does not have: fans are reported, not driven.
-pub const THROTTLE_STEPS: u32 = 8;
-pub const THROTTLE_MAX: u32 = 6;
-/// Tenths of a kelvin.
-pub const HYSTERESIS: u32 = 30;
-pub const DEFAULT_SPAN: u32 = 150;
-
-#[derive(Clone, Default, PartialEq, Eq, Debug)]
-pub struct Thermal { pub level: u32, pub critical: bool, pub why: String }
-
-/// The thermal state after reading `now`, given the state before; and what to do about the change.
-pub fn thermal(before: &Thermal, now: &Readings) -> (Thermal, Vec<Action>) {
-    let mut next = Thermal::default();
-    let mut worst: Option<(u32, String)> = None;
-    for d in &now.zones {
-        let Value::Read(z) = &d.value else { continue };
-        if let Some(c) = z.critical.filter(|&c| c > 0 && z.temp >= c) {
-            next.critical = true;
-            next.why = format!("thermal {} {} C reached critical {} C", d.name, celsius(z.temp), celsius(c));
-        }
-        let Some(p) = z.passive.filter(|&p| p > 0) else { continue };
-        let level = if z.temp >= p {
-            let span = z.critical.filter(|&c| c > p).map_or(DEFAULT_SPAN, |c| c - p);
-            (1 + (z.temp - p) as u64 * (THROTTLE_MAX - 1) as u64 / span as u64).min(THROTTLE_MAX as u64) as u32
-        } else if before.level > 0 && z.temp + HYSTERESIS > p {
-            1
-        } else {
-            0
-        };
-        if level > 0 && worst.as_ref().map_or(true, |w| level > w.0) {
-            worst = Some((level, format!("thermal {} {} C, passive {} C", d.name, celsius(z.temp), celsius(p))));
-        }
-    }
-    let mut out = Vec::new();
-    if let Some((l, why)) = worst { next.level = l; if next.why.is_empty() { next.why = why; } }
-    if next.critical && !before.critical { out.push(Action::Shutdown(next.why.clone())); }
-    if next.level != before.level {
-        let why = if next.level == 0 { String::from("every thermal zone is below its passive point") } else { next.why.clone() };
-        out.push(Action::Throttle(next.level, why));
-    }
-    (next, out)
-}
-
-/// One line for `power status`: the thermal policy's state.
-pub fn thermal_line(t: &Thermal, zones: usize) -> String {
-    if zones == 0 { return String::from("policy no thermal zones; nothing to throttle"); }
-    match (t.critical, t.level) {
-        (true, _) => format!("policy critical: {}; powering off", t.why),
-        (false, 0) => format!("policy thermal normal, applications not throttled; fans reported, not driven (no hardware access)"),
-        (false, l) => format!("policy thermal throttle {} of {} for applications ({}); fans reported, not driven", l, THROTTLE_STEPS, t.why),
-    }
 }
 
 struct NoHardware { touched: Arc<AtomicU32> }
@@ -450,32 +382,63 @@ pub fn lines(r: &Readings) -> Vec<String> {
     out
 }
 
-fn on_line(r: &Readings) -> Option<bool> {
-    let read: Vec<bool> = r.adapters.iter().filter_map(|d| if let Value::Read(v) = d.value { Some(v) } else { None }).collect();
-    if read.is_empty() { None } else { Some(read.iter().any(|&v| v)) }
+/// The readings as power-port telemetry records (`abi/poweripc.rs`), for the kernel to check and pass to
+/// `powerd`, which owns every decision made from them. A device whose methods needed hardware access or
+/// failed is a record flagged unreadable, so it shows as present but unknown rather than as a made-up value.
+/// Ends with the `TELE_END` record. No names, models or serial numbers: the index is the device's position.
+pub fn telemetry(r: &Readings) -> Vec<(u64, u8, u64, [u8; wire::NAME])> {
+    use wire::Telemetry as T;
+    let mut out: Vec<(u64, u8, u64, [u8; wire::NAME])> = Vec::new();
+    let mut push = |t: T, i: usize, flags: u64| { if out.len() < wire::TELE_SET_MAX { out.push((t.kind(), i.min(255) as u8, flags, t.encode())); } };
+    let mc = |dk: u32| ((dk as i64 - 2732) * 100).clamp(wire::MC_MIN as i64, wire::MC_MAX as i64) as i32;
+    for (i, d) in r.adapters.iter().enumerate() {
+        match d.value { Value::Read(online) => push(T::Ac { online }, i, 0), _ => push(T::Ac { online: false }, i, wire::TF_UNREADABLE) }
+    }
+    for (i, d) in r.batteries.iter().enumerate() {
+        match &d.value {
+            Value::Read(b) if b.present => {
+                let percent = b.percent();
+                let state = if b.state & 2 != 0 { wire::BAT_CHARGING } else if b.state & 1 != 0 { wire::BAT_DISCHARGING }
+                    else if percent == Some(100) { wire::BAT_FULL } else { wire::BAT_IDLE };
+                let health = match (b.full, b.design) { (Some(f), Some(d)) if d > 0 => Some((f as u64 * 100 / d as u64).min(150) as u8), _ => None };
+                let minutes = b.minutes_left().filter(|m| !m.1).map(|m| m.0.min(u16::MAX as u32 - 1) as u16);
+                match percent {
+                    Some(p) => push(T::Battery { percent: p as u8, state, critical: b.critical(), health, minutes }, i, 0),
+                    None => push(T::Battery { percent: 0, state: wire::BAT_UNKNOWN, critical: false, health: None, minutes: None }, i, wire::TF_UNREADABLE),
+                }
+            }
+            Value::Read(_) => {}
+            _ => push(T::Battery { percent: 0, state: wire::BAT_UNKNOWN, critical: false, health: None, minutes: None }, i, wire::TF_UNREADABLE),
+        }
+    }
+    for (i, d) in r.zones.iter().enumerate() {
+        match &d.value {
+            Value::Read(z) => {
+                let (p, c) = (z.passive.filter(|&v| v > 0).map(mc), z.critical.filter(|&v| v > 0).map(mc));
+                // Trip points out of order are the firmware's mistake: drop the passive point, keep critical.
+                let p = match (p, c) { (Some(a), Some(b)) if a >= b => None, _ => p };
+                push(T::Thermal { temp_mc: mc(z.temp), passive_mc: p, critical_mc: c }, i, 0)
+            }
+            _ => push(T::Thermal { temp_mc: 0, passive_mc: None, critical_mc: None }, i, wire::TF_UNREADABLE),
+        }
+    }
+    for (i, d) in r.fans.iter().enumerate() {
+        match d.value { Value::Read(present) => push(T::Fan { present, rpm: None }, i, 0), _ => push(T::Fan { present: false, rpm: None }, i, wire::TF_UNREADABLE) }
+    }
+    for (i, d) in r.lids.iter().enumerate() {
+        match d.value { Value::Read(open) => push(T::Lid { open }, i, 0), _ => push(T::Lid { open: true }, i, wire::TF_UNREADABLE) }
+    }
+    let n = out.len().min(wire::TELE_SET_MAX - 1);
+    out.truncate(n);
+    out.push((wire::TELE_END, 0, 0, T::End { count: n as u8 }.encode()));
+    out
 }
 
-/// What changed between two readings that the system should act on. The first reading (`prev` None) only
-/// acts on a battery that is already critical.
-pub fn actions(prev: Option<&Readings>, now: &Readings) -> Vec<Action> {
-    let mut out = Vec::new();
-    let charging = on_line(now) == Some(true);
-    for d in &now.batteries {
-        let Value::Read(b) = &d.value else { continue };
-        let was = prev.and_then(|p| p.batteries.iter().find(|x| x.name == d.name)).map_or(false, |x| matches!(&x.value, Value::Read(o) if o.critical()));
-        if b.present && b.critical() && !was && !charging && b.state & 2 == 0 { out.push(Action::Sleep(format!("battery {} critical", d.name))); }
-    }
-    if let Some(p) = prev {
-        for d in &now.lids {
-            let Value::Read(open) = d.value else { continue };
-            let was = p.lids.iter().find(|x| x.name == d.name).and_then(|x| if let Value::Read(v) = x.value { Some(v) } else { None });
-            if was == Some(true) && !open { out.push(Action::Sleep(format!("lid {} closed", d.name))); }
-        }
-        if let (Some(a), Some(b)) = (on_line(p), on_line(now)) {
-            if a != b { out.push(Action::Note(String::from(if b { "on AC power" } else { "on battery power" }))); }
-        }
-    }
-    out
+/// One `acpid: tele` line: kind, index, flags and the payload in hex.
+pub fn tele_line(rec: &(u64, u8, u64, [u8; wire::NAME])) -> String {
+    let mut s = format!("tele {} {} {} ", rec.0, rec.1, rec.2);
+    for b in rec.3 { s.push_str(&format!("{:02x}", b)); }
+    s
 }
 
 #[cfg(test)]

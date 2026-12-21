@@ -12,10 +12,18 @@ extern crate alloc;
 extern crate std;
 
 pub mod assertion;
+pub mod emergency;
 pub mod graph;
 pub mod machine;
 pub mod platform;
+pub mod policy;
+pub mod provider;
+pub mod telemetry;
 pub mod types;
+/// The kernel's power port protocol (`abi/poweripc.rs`), shared so its payload codecs are host-tested here.
+#[path = "../../abi/poweripc.rs"]
+#[allow(dead_code)]
+pub mod wire;
 
 pub use machine::{Config, PowerCore, State};
 pub use types::*;

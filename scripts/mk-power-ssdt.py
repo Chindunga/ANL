@@ -150,11 +150,14 @@ def power_ssdt(hot=False):
                  method("_BIF", ret(package(integer(0), integer(48000), integer(45000), integer(1), integer(11100),
                                             integer(2400), integer(1200), integer(100), integer(100),
                                             string("AURA-BAT"), string("0001"), string("LION"), string("Aurora")))),
-                 # _BST: discharging (bit 0), 9000 mW, 33750 mWh left (75 % of last full), 11400 mV.
-                 method("_BST", ret(package(integer(1), integer(9000), integer(33750), integer(11400)))))
+                 # _BST: discharging (bit 0) in the acpi suite's image (`hot`), else charging (bit 1); 9000 mW,
+                 # 33750 mWh left (75 % of last full), 11400 mV.
+                 method("_BST", ret(package(integer(1 if hot else 2), integer(9000), integer(33750), integer(11400)))))
+    # On battery only in the acpi suite's image: powerd's battery mode caps applications, which would skew the
+    # scheduler and CPU checks of the other suites.
     ac = device("ADP0",
                 name("_HID", string("ACPI0003")),
-                method("_PSR", ret(integer(0))))
+                method("_PSR", ret(integer(0 if hot else 1))))
     lid = device("LID0",
                  name("_HID", eisa_id("PNP0C0D")),
                  method("_LID", ret(integer(1))))

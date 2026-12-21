@@ -44,6 +44,7 @@ mod uchr;
 mod uirq;
 mod ufs;
 mod pwrport;
+mod pwrprov;
 mod acpisvc;
 mod intel_media;
 mod telemetry;
@@ -923,6 +924,26 @@ impl Host for Kernel {
         Ok(String::from("checking the drivers' suspend and resume (no sleep); see `power status`"))
     }
     fn power_status(&self) -> Vec<String> { power::status(self.hw.acpi.as_ref()) }
+    fn power_inject(&mut self, a: &[&str]) -> Result<String, String> {
+        if !TEST_SERIAL { return Err(String::from("power inject is only in test images")); }
+        use pwrport::ipc::{self as w, Telemetry as T};
+        let num = |i: usize| a.get(i).and_then(|v| v.parse::<i64>().ok());
+        let idx = num(1).unwrap_or(0).clamp(0, 255) as u8;
+        let c = |v: i64| (v * 1000) as i32;
+        let t = match a.first().copied() {
+            Some("clear") => { acpisvc::inject(None); return Ok(String::from("injected readings cleared")); }
+            Some("thermal") => T::Thermal { temp_mc: c(num(2).ok_or("usage: power inject thermal <zone> <C> [passive C] [critical C]")?), passive_mc: num(3).map(c), critical_mc: num(4).map(c) },
+            Some("battery") => T::Battery { percent: num(2).ok_or("usage: power inject battery <n> <percent> [charging]")?.clamp(0, 100) as u8,
+                state: if a.get(3) == Some(&"charging") { w::BAT_CHARGING } else { w::BAT_DISCHARGING }, critical: false, health: None, minutes: None },
+            Some("ac") => T::Ac { online: a.get(2) == Some(&"online") },
+            Some("lid") => T::Lid { open: a.get(2) != Some(&"closed") },
+            _ => return Err(String::from("usage: power inject thermal|battery|ac|lid <index> <value...> | clear")),
+        };
+        let b = t.encode();
+        if T::decode(t.kind(), &b).is_none() { return Err(String::from("that reading is out of range")); }
+        acpisvc::inject(Some((t.kind(), idx, 0, b)));
+        Ok(format!("injected {:?} as device {} (flagged as injected; lasts 10 min or until `power inject clear`)", t, idx))
+    }
     fn power_report(&self) -> Vec<String> { pwrport::report() }
     fn power_set(&mut self, key: &str, value: u64) -> Result<String, String> { pwrport::push_setting(key, value) }
     fn signing_key(&self) -> Option<[u8; 32]> { Some(*SIGNING_PUB) }
@@ -2987,6 +3008,9 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     // 7. Event loop: sleep until an interrupt, then route input.
     let (mut px, mut py) = ((fb.w / 2) as i32, (fb.h / 2) as i32);
     let mut button = false;
+    // When raw input (any key, modifiers included, or pointer motion) last arrived: the display wakes on it
+    // even while blanked, when no frames are drawn and the desktop's own idea of the last input is not current.
+    let mut raw_input_at: u64 = 0;
     let mut last_min = now.minute;
     let mut media_full = false;
     // PCI Express slots that take drives while running.
@@ -2998,6 +3022,12 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     pwrport::start(&mut session.s);
     // Battery, lid and thermal readings: the firmware's AML runs in acpid, never in the kernel.
     acpisvc::start(session.s.host.hw.acpi.as_ref());
+    // An emergency power-off in an earlier boot is reported (power status) until the next one.
+    if let Ok(b) = session.s.fs.read_file(&Cred::KERNEL, pwrprov::EMERGENCY_LOG) {
+        let last = String::from_utf8_lossy(&b).lines().last().map(String::from);
+        if let Some(l) = &last { klog!("[warn] power: the last emergency power-off: {}", l); }
+        pwrprov::previous_emergency(last);
+    }
     // Desktops of sessions running in the background (fast user switching), by uid.
     let mut parked: Vec<(u32, udesk::Screen)> = Vec::new();
     // App windows of programs (`CALL_SURFACE`).
@@ -3011,7 +3041,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         let bump = |r: Redraw, acc: &mut Redraw| {
             *acc = match (*acc, r) { (Redraw::Full, _) | (_, Redraw::Full) => Redraw::Full, (Redraw::Cursor, _) | (_, Redraw::Cursor) => Redraw::Cursor, _ => Redraw::None };
         };
-        ups2::poll();
+        if ups2::poll() > 0 { raw_input_at = arch::idt::TICKS.load(Ordering::Relaxed) * 10; }
         uchr::pump();
         recording_pump(&mut session);
         while let Some(k) = keyboard::pop_key() {
@@ -3021,8 +3051,10 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         // USB HID: keyboard reports become keys, mouse reports join the PS/2 stream.
         let mut usb_motion: Vec<(i32, i32, bool)> = Vec::new();
         let mut usb_keys: Vec<aurora_gfx::Key> = Vec::new();
+        let mut usb_report = false;
         for x in session.s.host.hw.usb.iter_mut() {
             for (role, rep) in x.poll() {
+                usb_report = true;
                 // The legacy-USB test looks for the first report per role on EHCI and UHCI.
                 if x.kind != "xhci" { first_report(x.kind, role); }
                 match role {
@@ -3035,6 +3067,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                 }
             }
         }
+        if usb_report { raw_input_at = arch::idt::TICKS.load(Ordering::Relaxed) * 10; }
         // Hot plug: mount sticks that arrived, drop the ones pulled out.
         if sync_usb_sticks(&mut session.s, rtc::read().epoch(), false) { redraw = Redraw::Full; }
         watchdog::phase(watchdog::NETWORK);
@@ -3166,9 +3199,13 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             };
             acpi_events::note(format!("{} ms: {}", arch::idt::TICKS.load(Ordering::Relaxed) * 10, l));
         }
-        // A thermal zone at its critical temperature (acpid's policy): power off in order.
-        if let Some(why) = acpisvc::take_shutdown() {
-            svclog!("[fail] acpi: {}; shutting down in order", why);
+        // An emergency power-off: powerd's request, the fallback policy's (no powerd), or the kernel's safety
+        // net when a critical temperature was not acted on in time. Recorded for the next boot first.
+        if let Some(why) = pwrprov::take_emergency() {
+            svclog!("[fail] power: emergency: {}; shutting down in order", why);
+            let rec = format!("{} {}\n", rtc::read().iso(), why);
+            let _ = session.s.fs.write_file(&Cred::KERNEL, pwrprov::EMERGENCY_LOG, rec.as_bytes(), true);
+            let _ = session.s.fs.sync();
             Host::power_off(&mut session.s.host);
         }
         // Power off or restart once initd has stopped its units (or the grace time is over).
@@ -3237,11 +3274,18 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         watchdog::phase(watchdog::POWER);
         // Sleep requests go to powerd; it answers with a plan once its clients are ready (or the deadline passed).
         let mut plan = power::due(&mut session.s).and_then(pwrport::request);
-        // acpid asks for sleep when the lid closes or a battery becomes critical; it goes through powerd too.
-        if let Some(why) = acpisvc::poll(session.s.host.hw.acpi.as_ref()) {
+        // acpid only reports. Its telemetry goes to powerd (the policy authority); while no protocol-2 powerd
+        // runs, the kernel's fallback policy acts on it and may ask for sleep (lid closed, battery critical).
+        acpisvc::poll(session.s.host.hw.acpi.as_ref());
+        if let Some(why) = pwrport::telemetry_pass() {
             if plan.is_none() { plan = pwrport::request(power::Plan { secs: LID_SLEEP_SECS, why }); }
         }
         if plan.is_none() { plan = pwrport::poll(&mut session.s, desktop.last_input()); }
+        for (warn, text) in pwrport::take_notes() {
+            svclog!("[{}] power: {}", if warn { "warn" } else { " ok " }, text);
+            desktop.print(&[format!("power: {}", text)], &mut session);
+            redraw = Redraw::Full;
+        }
         if let Some(lines) = power::check_due() {
             let keep: Vec<String> = lines.into_iter().filter(|l| !l.starts_with("[ ok ] power: ") || l.contains("drivers ") || l.contains("check done")).collect();
             desktop.print(&keep, &mut session);
@@ -3250,7 +3294,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             let (lines, slept) = power::sleep_now(&mut session.s, pw, &fb);
             desktop.print(&lines, &mut session);
             if slept { desktop.lock("wake", &mut session); }
-            pwrport::resumed();
+            pwrport::resumed(slept);
             acpisvc::resumed();
             session.resource = telemetry::Recorder::default();
             // The sound card was reset while asleep: a clip starts over from the beginning.
@@ -3419,6 +3463,17 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             let (ox, oy) = video::zoom_origin(zoom.max(1) as usize, fb.w, fb.h, cursor.0.max(0) as usize, cursor.1.max(0) as usize);
             if TEST_SERIAL { serial::write_line(&format!("magnifier: {}x around {},{} shows from {},{}", zoom, cursor.0, cursor.1, ox, oy)); }
             bump(Redraw::Full, &mut redraw);
+        }
+        // Display power (the kernel-display provider): blank after powerd's idle timeout, wake on input. Video
+        // playback counts as activity (the Player holds the display on, as a PreventDisplaySleep would).
+        {
+            let now = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
+            let act = if session.player.as_ref().is_some_and(|p| p.playing) { now } else { desktop.last_input().max(raw_input_at) };
+            if let Some((l, wake)) = pwrprov::display_tick(now, act, &fb) {
+                svclog!("[ ok ] {}", l);
+                if wake { let _ = desktop.render(&mut session); fb.present(desktop.back()); }
+            }
+            if pwrprov::display_blanked() { if redraw != Redraw::None { held_full = true; } redraw = Redraw::None; }
         }
         match redraw {
             Redraw::None => {}

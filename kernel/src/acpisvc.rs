@@ -43,17 +43,93 @@ struct Svc {
     /// Why there are no readings, when there are none.
     why: String,
     /// Sleep requests from acpid not yet taken by the main loop.
-    sleep: Option<String>,
-    /// A thermal zone reached its critical temperature: the machine must power off.
-    shutdown: Option<String>,
+
     /// When a running acpid ended or was ended (0: never ran, or no restart wanted).
     down_at: u64,
+    /// Telemetry records of the answer being received, and of the last complete one (checked by the kernel
+    /// with the power port's decoder; acpid's are never passed on unchecked).
+    tele_pending: Vec<Rec>,
+    tele_acpid: Vec<Rec>,
+    tele_at: u64,
+    tele_seq: u64,
+    tele_new: bool,
+    tele_bad: u64,
+    /// Readings made up for a test (`power inject`, test images only): (record, until when).
+    injected: Vec<(Rec, u64)>,
 }
+
+/// A telemetry record: kind, index, flags, payload.
+pub type Rec = (u64, u8, u64, [u8; crate::pwrport::ipc::NAME]);
+/// Injected readings last this long unless cleared.
+const INJECT_MS: u64 = 600_000;
 
 static SVC: crate::klock::Mutex<Svc> = crate::klock::Mutex::new(Svc {
     pid: 0, phase: Phase::Off, lines: Vec::new(), pending: Vec::new(), problems: Vec::new(), restarts: 0, answers: 0,
-    why: String::new(), sleep: None, shutdown: None, down_at: 0,
+    why: String::new(), down_at: 0,
+    tele_pending: Vec::new(), tele_acpid: Vec::new(), tele_at: 0, tele_seq: 0, tele_new: false, tele_bad: 0, injected: Vec::new(),
 });
+
+/// One `tele <kind> <index> <flags> <hex payload>` line, checked: a record the decoder refuses is dropped.
+fn parse_tele(t: &str) -> Option<Rec> {
+    use crate::pwrport::ipc as w;
+    let mut it = t.split(' ');
+    let kind: u64 = it.next()?.parse().ok()?;
+    let idx: u8 = it.next()?.parse().ok()?;
+    let flags: u64 = it.next()?.parse().ok()?;
+    let hex = it.next()?;
+    if it.next().is_some() || hex.len() != w::NAME * 2 || flags & !(w::TF_UNREADABLE) != 0 || kind == w::TELE_END { return None; }
+    let mut b = [0u8; w::NAME];
+    for (i, v) in b.iter_mut().enumerate() { *v = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?; }
+    w::Telemetry::decode(kind, &b)?;
+    Some((kind, idx, flags, b))
+}
+
+/// The set to pass on: acpid's records with any injected ones in place of (or added to) theirs, ending
+/// with the count record.
+fn merged(s: &Svc) -> Vec<Rec> {
+    use crate::pwrport::ipc as w;
+    let mut v: Vec<Rec> = s.tele_acpid.iter().filter(|r| !s.injected.iter().any(|(i, _)| i.0 == r.0 && i.1 == r.1)).copied().collect();
+    for (r, _) in &s.injected { v.push(*r); }
+    v.truncate(w::TELE_SET_MAX - 1);
+    v.push((w::TELE_END, 0, 0, w::Telemetry::End { count: v.len() as u8 }.encode()));
+    v
+}
+
+/// A new telemetry set since the last call: (sequence, records, sample time).
+pub fn take_telemetry() -> Option<(u64, Vec<Rec>, u64)> {
+    let mut s = SVC.lock();
+    let now = now_ms();
+    let before = s.injected.len();
+    s.injected.retain(|(_, until)| *until > now);
+    if s.injected.len() != before { s.tele_seq += 1; s.tele_new = true; }
+    if !core::mem::take(&mut s.tele_new) { return None; }
+    Some((s.tele_seq, merged(&s), s.tele_at))
+}
+
+/// The last set again (a powerd that just started), under a new sequence number.
+pub fn latest_telemetry() -> Option<(u64, Vec<Rec>, u64)> {
+    let mut s = SVC.lock();
+    if s.tele_seq == 0 { return None; }
+    s.tele_seq += 1;
+    Some((s.tele_seq, merged(&s), s.tele_at))
+}
+
+/// Test images: replace a reading (flagged as injected all the way to powerd's status), or clear them all.
+pub fn inject(rec: Option<Rec>) {
+    let mut s = SVC.lock();
+    let now = now_ms();
+    match rec {
+        Some(mut r) => {
+            r.2 |= crate::pwrport::ipc::TF_INJECTED;
+            s.injected.retain(|(i, _)| !(i.0 == r.0 && i.1 == r.1));
+            s.injected.push((r, now + INJECT_MS));
+        }
+        None => s.injected.clear(),
+    }
+    s.tele_at = now;
+    s.tele_seq += 1;
+    s.tele_new = true;
+}
 
 fn now_ms() -> u64 { crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed) * 10 }
 
@@ -123,26 +199,32 @@ pub fn owns(pid: u32) -> bool { pid != 0 && SVC.lock().pid == pid }
 pub fn line(l: &str) {
     let mut s = SVC.lock();
     let Some(rest) = l.strip_prefix("acpid: ") else { return };
+    if let Some(t) = rest.strip_prefix("tele ") {
+        // acpid closes its set with an End record giving the count; the kernel writes its own End
+        // after merging, so acpid's is only checked against the records that came before it.
+        if t.starts_with(&format!("{} ", crate::pwrport::ipc::TELE_END)) {
+            let count = t.split(' ').nth(3).and_then(|h| u8::from_str_radix(h.get(0..2)?, 16).ok());
+            if count != Some(s.tele_pending.len() as u8) { s.tele_bad += 1; }
+            return;
+        }
+        match parse_tele(t) {
+            Some(r) if s.tele_pending.len() < crate::pwrport::ipc::TELE_SET_MAX - 1 => s.tele_pending.push(r),
+            _ => s.tele_bad += 1,
+        }
+        return;
+    }
     if rest.starts_with("done ") {
+        s.tele_acpid = core::mem::take(&mut s.tele_pending);
+        s.tele_at = now_ms();
+        s.tele_seq += 1;
+        s.tele_new = true;
         s.lines = core::mem::take(&mut s.pending);
         s.answers += 1;
         s.phase = Phase::Idle(now_ms());
         s.why.clear();
-    } else if let Some(why) = rest.strip_prefix("action sleep ") {
-        serial::write_line(&format!("[ ok ] acpi: {} (asking for sleep)", why));
-        s.sleep = Some(String::from(why));
-    } else if let Some(t) = rest.strip_prefix("action throttle ") {
-        // Policy is acpid's; the kernel only bounds the level and applies it to applications.
-        let (n, why) = t.split_once(' ').unwrap_or((t, ""));
-        if let Ok(n) = n.parse::<u32>() {
-            let l = proc::set_throttle(n);
-            serial::write_line(&format!("[ ok ] acpi: thermal throttle {} of {} for applications ({})", l, proc::THROTTLE_STEPS, why));
-        }
-    } else if let Some(why) = rest.strip_prefix("action shutdown ") {
-        serial::write_line(&format!("[fail] acpi: {} (shutting down)", why));
-        s.shutdown = Some(String::from(why));
-    } else if let Some(t) = rest.strip_prefix("action note ") {
-        serial::write_line(&format!("[ ok ] acpi: {}", t));
+    } else if rest.starts_with("action ") {
+        // acpid makes no decisions any more (powerd does); an old acpid's action lines are ignored.
+        s.tele_bad += 1;
     } else if let Some(p) = rest.strip_prefix("problem ") {
         serial::write_line(&format!("[warn] acpi: acpid: {}", p));
         if s.problems.len() < 16 { s.problems.push(String::from(p)); }
@@ -164,8 +246,8 @@ fn stop(s: &mut Svc, why: &str) {
 }
 
 /// Called from the main loop: takes `acpid`'s lines, ends it if it hangs, asks for a refresh when due, and
-/// restarts it after a failure. Returns a reason when `acpid` asks for sleep.
-pub fn poll(acpi: Option<&crate::drivers::acpi::Acpi>) -> Option<String> {
+/// restarts it after a failure. Its telemetry is taken with [`take_telemetry`].
+pub fn poll(acpi: Option<&crate::drivers::acpi::Acpi>) {
     let pid = SVC.lock().pid;
     if pid != 0 { for l in proc::take_lines(pid) { line(&l); } }
     let now = now_ms();
@@ -196,11 +278,7 @@ pub fn poll(acpi: Option<&crate::drivers::acpi::Acpi>) -> Option<String> {
             }
         }
     }
-    SVC.lock().sleep.take()
 }
-
-/// A critical temperature acpid reported, once.
-pub fn take_shutdown() -> Option<String> { SVC.lock().shutdown.take() }
 
 /// After a GPE (the firmware's way to say a lid, battery or temperature changed): read the devices soon rather
 /// than at the next refresh.
@@ -226,5 +304,7 @@ pub fn report() -> Vec<String> {
         for l in &s.lines { v.push(format!("  acpi     {}", l)); }
     }
     for p in &s.problems { v.push(format!("  acpi     problem: {}", p)); }
+    v.push(format!("  acpi     telemetry: {} record(s) in the last set, set #{}, {} refused{}", s.tele_acpid.len(), s.tele_seq, s.tele_bad,
+        if s.injected.is_empty() { String::new() } else { format!("; {} INJECTED reading(s) (test)", s.injected.len()) }));
     v
 }

@@ -4,7 +4,7 @@ Progress against [ROADMAP.md](ROADMAP.md). Status labels follow its §4:
 `Not started`, `In progress`, `Blocked`, `Implemented`, `Host tested`,
 `QEMU tested`, `Hardware validated`, `Independently reviewed`.
 
-Last updated 2026-12-20. Since 2026-12-16: the KDF and `mmap` overflow fixes (2026-12-17 and 2026-12-18), and VT-d DMA scope hardening (PR #9, 2026-12-20; see [DMA-POSTURE.md](DMA-POSTURE.md)). The 1.0 gates stay open: physical-hardware boot, production Secure Boot keys, recovery for enrolled accounts and power-loss durability.
+Last updated 2026-12-21. Since 2026-12-16: the powerd roadmap (powerd owns the power policy; see below), the KDF and `mmap` overflow fixes (2026-12-17 and 2026-12-18), and VT-d DMA scope hardening (PR #9, 2026-12-20; see [DMA-POSTURE.md](DMA-POSTURE.md)). The 1.0 gates stay open: physical-hardware boot, production Secure Boot keys, recovery for enrolled accounts and power-loss durability.
 
 ## Phase 0 — Engineering baseline (Sprint 1)
 
@@ -349,7 +349,7 @@ Where each step stands:
 |---|---|
 | 1. Stabilize storage, USB, display, input, audio | The drivers run in ring 3 with lifecycle states (§9.1), fault injection (§8.2) and the hwcheck run (§9.2). The remaining intermittent failures are the last item of the roadmap work (flaky tests) |
 | 2. Ethernet and Wi-Fi | Ethernet (e1000, rtl8139, virtio-net) in netd. Wi-Fi is unsupported (WIRELESS.md); it needs a driver and a supplicant, after §10.1's network API |
-| 3. Battery, thermal, fan, lid, power button | **Done in this stage**, see below |
+| 3. Battery, thermal, fan, lid, power button | Partially implemented: AML readings and sleep actions work when methods need no hardware; EC-backed laptop readings and active fan control remain unavailable |
 | 4. Suspend/resume lifecycle | S3 with Suspended/Active lifecycle moves (§9.1), powerd's notices; resume is tested only as far as QEMU 8's firmware allows |
 | 5. Bluetooth | Not started (after step 4 holds on hardware) |
 | 6. Camera, printing, touch | Not started; the matrix lists them as unsupported |
@@ -364,8 +364,8 @@ Step 3: the firmware's AML now runs in `acpid`.
 - **Readings.** `power status` lists the readings: battery charge, rate, capacity and voltage; AC adapter
   state; lid state; fans; thermal zones with their passive and critical points. Model and serial strings
   are never printed.
-- **Actions.** A lid closing, or a battery becoming critical while not charging, asks powerd for sleep. A
-  power-source change is logged.
+- **Actions.** Since the powerd roadmap (below), acpid only reports telemetry and powerd decides: a lid
+  closing, or a battery at its critical level while discharging, asks for sleep.
 - **Tests.** In QEMU, the test images add an SSDT (`scripts/mk-power-ssdt.py`, assembled without iasl) with
   one of each device. The `acpi` suite checks every reading. acpid loads QEMU's own DSDT too: "loaded 2 of
   2 table(s), 6 power device(s)". hwcheck's power category now passes in the main suite. The host tests
@@ -379,7 +379,7 @@ Step 3: the firmware's AML now runs in `acpid`.
 
 Not yet:
 - embedded-controller access for acpid (a narrow port grant for 0x62/0x66, so laptop batteries read);
-- GPE-driven lid and battery events (they are polled every 30 s);
+- AML GPE event-method execution (`_Lxx`/`_Exx`) and event-specific lid/battery notifications. The kernel currently disables an unhandled GPE and kicks acpid for an early full refresh; the 30 s poll remains the fallback;
 - fan control;
 - `_CST` C-states;
 - a fuzz target for the AML path.
@@ -682,7 +682,7 @@ policy"). What changed:
 - **Lid and power-button events.** The power button was already an event (shutdown in order). A GPE now makes
   acpid read the devices at once, so firmware that signals lid, battery or temperature changes through a GPE is
   no longer limited to the 30 s poll. Lid close and critical battery still ask for sleep through powerd.
-- **Thermal and fan policy.** The policy runs in acpid. Above a zone's passive point it takes 1 to 6 of every 8
+- **Thermal and fan policy.** (Superseded by the powerd roadmap below: powerd decides, acpid reports.) The policy ran in acpid. Above a zone's passive point it takes 1 to 6 of every 8
   ticks from applications, in proportion to how far the zone is towards its critical point, with 3 C of
   hysteresis. The critical point powers off in order. The kernel only bounds the level and applies it.
   Drivers, system servers, real-time and high-class tasks are never throttled. Fans are reported, not driven:
@@ -706,6 +706,40 @@ Not yet:
   events are still polled readings marked "needs the embedded controller".
 - **Driver contracts for EHCI, UHCI, PS/2, the legacy ports and the display drivers.** These are still
   quiesced and restarted by the kernel.
+
+## Powerd roadmap: one power policy authority
+
+The manual is [POWER-POLICY.md](POWER-POLICY.md). The powerd branch (`powerd/finish-partial-integration`:
+the policy resolver, the provider contract and the status lines) was merged and finished. powerd now owns the
+whole power policy; acpid and the kernel report and apply.
+
+| Phase | State |
+|---|---|
+| 0. Baseline | Done: host tests and the QEMU suites were run before the changes |
+| 1. Versioned IPC | Done: power protocol 2 (`abi/poweripc.rs`). A protocol-1 powerd still works, and the kernel keeps the policy then |
+| 2. Telemetry with freshness | Done: validated records, whole sets, 75 s freshness. Stale readings are never acted on. Unreadable devices are flagged |
+| 3. Provider lifecycle, mock provider | Done: registration, generations, acks with observed state, retries, lost providers. Host-tested with a mock |
+| 4. CPU provider | Done: `kernel-cpu`, 12.5% steps, never above the request, read back |
+| 5. Thermal migration from acpid | Done: acpid's policy and action lines removed; firmware trip points, hysteresis and the hot curve in powerd |
+| 6. Emergency thermal and battery | Done: notice, emergency generation, ordered power-off. The kernel's 15 s safety net and the emergency log. Battery warning, sleep, power-off |
+| 7. Display | Done: timeout from the policy, `PreventDisplaySleep`, blank with read-back, wake on any input. No panel power control (reported) |
+| 8. Device topology and runtime PM | Partly: the PCI tree (bridges, PCI PM, wake capability, the driver contract) reaches powerd's graph; runtime PM on/off is a provider. Per-device runtime PM decisions are still the kernel's |
+| 9. ACPI/EC/GPE | Not done: no embedded controller access and no AML GPE methods. Reported as unreadable or unsupported, never guessed |
+| 10. Fan control | Not done: no provider; the fan mechanism is reported as unsupported (firmware-managed) |
+| 11. Sleep/wake | Partly: the wake source (RTC, button, input) reaches powerd and the status. `CanSleep` and dark wake are not wired to platform sources |
+| 12. Hardening | Done for this scope: only the kernel-started powerd is the port; request, payload and mask validation; rate limits; per-start generation seeds; fallback on powerd loss; fuzzed telemetry decoder. `power inject` is admin-only and in test builds only |
+
+Tests:
+- powerd: 32 unit and 17 scenario tests (policy table, hysteresis, stale hold, telemetry sets, providers, emergencies, notices).
+- acpidev: 11 tests (telemetry records, unreadable devices).
+- The QEMU `acpi` suite at boot: protocol 2, three providers, the policy (power-saver, hot, 63% asked, 62%
+  applied), and every mechanism, provider, telemetry and emergency status line.
+- After `become admin`:
+  - an injected low battery gives the warning notice;
+  - an injected critical zone arms the emergency (25%), and cooling calls it off;
+  - `pmset displaysleep 3` blanks the display, and a screendump checks it is black;
+  - a key wakes it;
+  - `pwrtest display 8` holds blanking off until released.
 
 ## Phase 6, §11.1: Graphics workstream (system-level priorities)
 

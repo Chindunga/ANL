@@ -107,6 +107,8 @@ pub enum Action {
     AssertionForceReleased { id: AssertId, owner: ClientId, kind: AssertKind },
     /// A client missed the pre-sleep deadline and sleep went ahead.
     HookTimedOut { client: ClientId },
+    /// A new central policy decision for mechanism providers to apply.
+    PolicyUpdated(crate::policy::PolicyDecision),
     /// Event arrived in a state where it makes no sense.
     Anomaly(&'static str),
 }
