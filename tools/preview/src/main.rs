@@ -174,8 +174,8 @@ fn perms(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     d.settings.perms.sel = 0;
     d.render(); save(d.back(), "perms-builtin");
     d.ensure_open(aurora_gfx::App::Software, s);
-    d.soft.rows.push(PkgRow { name: "appdemo".into(), title: "App Demo".into(), summary: "A small sample app that reads and writes its own notes.".into(), version: "1.0".into(), tool: false, perms: 0b1011, requires: vec![], installed: None, update: false, source: "/System/Library/Packages".into() });
-    d.soft.rows.push(PkgRow { name: "hello-tool".into(), title: "Hello Tool".into(), summary: "Command-line greeter.".into(), version: "1.0".into(), tool: true, perms: 0, requires: vec!["appdemo".into()], installed: Some(("1.0".into(), true)), update: false, source: "/System/Library/Packages".into() });
+    d.soft.rows.push(PkgRow { name: "appdemo".into(), title: "App Demo".into(), summary: "A small sample app that reads and writes its own notes.".into(), version: "1.0".into(), tool: false, perms: 0b1011, requires: vec![], installed: None, update: false, source: "/System/Library/Packages".into(), signer: "AuroraOS".into() });
+    d.soft.rows.push(PkgRow { name: "hello-tool".into(), title: "Hello Tool".into(), summary: "Command-line greeter.".into(), version: "1.0".into(), tool: true, perms: 0, requires: vec!["appdemo".into()], installed: Some(("1.0".into(), true)), update: false, source: "/System/Library/Packages".into(), signer: "AuroraOS".into() });
     d.render(); save(d.back(), "software-list");
     d.soft.sel = Some("appdemo".into()); d.set_theme(false);
     d.render(); save(d.back(), "software-sheet");

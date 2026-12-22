@@ -2647,7 +2647,7 @@ impl Desktop {
             return;
         }
         for i in 0..sysui::SOFT_TABS.len() {
-            if sysui::soft_tab(i).contains(lx, ly) { self.soft.tab = i; self.soft.top = 0; self.soft.msg.clear(); self.mark_content(App::Software); return; }
+            if sysui::soft_tab(i).contains(lx, ly) { self.soft_tab(i, p); return; }
         }
         let names: Vec<String> = self.soft.visible().iter().map(|r| r.name.clone()).collect();
         for slot in 0..sysui::soft_capacity(h) {
@@ -2663,6 +2663,20 @@ impl Desktop {
         }
     }
 
+    /// Switches the Software tab; the History tab reads the package history afresh.
+    fn soft_tab(&mut self, i: usize, p: &mut dyn Provider) {
+        self.soft.tab = i;
+        self.soft.top = 0;
+        self.soft.msg.clear();
+        if i == sysui::SOFT_HISTORY {
+            let lines = p.pkg_history();
+            self.soft.history = sysui::parse_history(&lines);
+            let failed = self.soft.history.iter().filter(|e| e[4] != "ok").count();
+            self.trace.push(format!("software: history, {} entr{}, {} failed", self.soft.history.len(), if self.soft.history.len() == 1 { "y" } else { "ies" }, failed));
+        }
+        self.mark_content(App::Software);
+    }
+
     fn soft_key(&mut self, k: Key, p: &mut dyn Provider) -> Redraw {
         if self.soft.detail().is_some() {
             match k {
@@ -2672,7 +2686,14 @@ impl Desktop {
             }
         } else {
             match k {
-                Key::Tab | Key::BackTab => { self.soft.tab = 1 - self.soft.tab; self.soft.top = 0; }
+                Key::Tab | Key::BackTab => {
+                    let n = sysui::SOFT_TABS.len();
+                    let t = if k == Key::Tab { (self.soft.tab + 1) % n } else { (self.soft.tab + n - 1) % n };
+                    self.soft_tab(t, p);
+                    return Redraw::Full;
+                }
+                Key::Down if self.soft.tab == sysui::SOFT_HISTORY => self.soft.top = (self.soft.top + 1).min(self.soft.history.len().saturating_sub(1)),
+                Key::Up if self.soft.tab == sysui::SOFT_HISTORY => self.soft.top = self.soft.top.saturating_sub(1),
                 Key::Escape => self.close(App::Software),
                 _ => return Redraw::None,
             }

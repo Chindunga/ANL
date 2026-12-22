@@ -415,7 +415,7 @@ const SEED: [u8; 32] = [9; 32];
 struct KeyHost;
 impl Host for KeyHost {
     fn uptime_ms(&self) -> u64 { 0 }
-    fn clock_text(&self) -> String { String::new() }
+    fn clock_text(&self) -> String { "2026-11-29T14:05:00".into() }
     fn mem(&self) -> MemInfo { MemInfo { heap_used: 0, heap_total: 0, phys: 0 } }
     fn sys(&self) -> Vec<(String, String)> { Vec::new() }
     fn boot_log(&self) -> Vec<String> { Vec::new() }
@@ -581,7 +581,9 @@ fn package_manager_resolves_dependencies_and_policy_overrides_users() {
     assert!(text(&s.exec("pkg search pictures")).contains("viewer"));
     let t = text(&s.exec("pkg install viewer"));
     assert!(t.contains("only the admin can install command-line tools"), "a tool needs the admin: {t}");
-    assert!(s.app_manifest("codec-lib").is_some(), "dependencies that could be installed stay installed");
+    assert!(t.contains("took out again: codec-lib"), "{t}");
+    assert!(s.app_manifest("codec-lib").is_none(), "a failed install takes out the dependencies it added");
+    assert!(text(&s.exec("pkg history")).contains("install  fmt-tool 1.0.0  failed: only the admin"));
     s.exec("become admin 0000");
     let t = text(&s.exec("pkg install viewer --system"));
     assert!(t.contains("installed fmt-tool 1.0.0, viewer 1.0.0") || t.contains("fmt-tool"), "{t}");
@@ -875,7 +877,7 @@ fn elevation_checks_the_admin_pin_without_signing_in() {
 fn certified_developer_packages_install_and_stay_with_their_signer() {
     use apppkg::developer::{certify, sign_package, Cert};
     let dev: [u8; 32] = [42; 32];
-    let cert = certify(&SEED, &Cert { id: "acme".into(), name: "Acme Software".into(), key: aurora_crypto::sign::public_of(&dev), perms: apppkg::Perms::parse_list("files.read").unwrap() });
+    let cert = certify(&SEED, &Cert { id: "acme".into(), name: "Acme Software".into(), key: aurora_crypto::sign::public_of(&dev), perms: apppkg::Perms::parse_list("files.read").unwrap(), expires: None });
     let dev_pkg = |v: &str| {
         let m = std::format!("name=acme-notes\nversion={v}\nabi=1\npermissions=files.read\nsandbox=app\n");
         sign_package(&dev, &cert, "acme-notes", &apppkg::build(&m, b"\x7fELFbody").unwrap())
@@ -902,6 +904,49 @@ fn certified_developer_packages_install_and_stay_with_their_signer() {
     assert!(text(&s.exec("trust revocations")).contains("developer acme"));
     put(&mut s, "/tmp/again.aap", &dev_pkg("1.2.0"));
     assert!(text(&s.exec("install /tmp/again.aap")).contains("developer acme is revoked"));
+}
+
+#[test]
+fn package_inspection_expiry_and_history() {
+    use apppkg::developer::{certify, sign_package, Cert};
+    let dev: [u8; 32] = [43; 32];
+    let cert_until = |d| certify(&SEED, &Cert { id: "zed".into(), name: "Zed Labs".into(), key: aurora_crypto::sign::public_of(&dev), perms: apppkg::Perms::parse_list("files.read").unwrap(), expires: Some(d) });
+    let pkg = |cert: &[u8], v: &str| {
+        let m = std::format!("name=zed-draw\nversion={v}\nabi=1\npermissions=files.read\nsandbox=app\ntitle=Draw\n");
+        sign_package(&dev, cert, "zed-draw", &apppkg::build(&m, b"\x7fELFbody").unwrap())
+    };
+    let mut s = fresh();
+    s.exec("become alice 1111");
+    // The host clock says 29 November 2026.
+    let live = cert_until((2026, 11, 29));
+    put(&mut s, "/tmp/draw.aap", &pkg(&live, "1.0.0"));
+    let t = text(&s.exec("pkg inspect /tmp/draw.aap"));
+    for want in ["Draw 1.0.0", "Zed Labs (developer zed)", "until 2026-11-29", "sandbox     app", "verdict     can be installed", "sha256"] {
+        assert!(t.contains(want), "{want}: {t}");
+    }
+    assert!(text(&s.exec("install /tmp/draw.aap")).contains("zed-draw 1.0.0"));
+    let ended = cert_until((2026, 11, 28));
+    put(&mut s, "/tmp/draw2.aap", &pkg(&ended, "1.1.0"));
+    assert!(text(&s.exec("pkg inspect /tmp/draw2.aap")).contains("refused: the developer's certificate has ended"));
+    let t = text(&s.exec("install /tmp/draw2.aap"));
+    assert!(t.contains("ended on 2026-11-28"), "{t}");
+    assert_eq!(s.app_manifest("zed-draw").unwrap().version, (1, 0, 0), "the installed version keeps working");
+    // A damaged file is described, not installed.
+    let mut bad = pkg(&live, "1.2.0");
+    bad[40] ^= 1;
+    put(&mut s, "/tmp/bad.aap", &bad);
+    assert!(text(&s.exec("pkg inspect /tmp/bad.aap")).contains("not accepted"));
+    s.exec("pkg remove zed-draw");
+    let h = text(&s.exec("pkg history 10"));
+    for want in ["alice  install  zed-draw 1.0.0  ok", "install  zed-draw 1.1.0  failed: the certificate of developer zed ended", "remove  zed-draw 1.0.0  ok"] {
+        assert!(h.contains(want), "{want}: {h}");
+    }
+    let parsed = aurora_gfx::sysui::parse_history(&s.history_lines());
+    assert_eq!(parsed.len(), 3);
+    assert_eq!(parsed[0][2], "remove", "newest first");
+    assert_eq!(parsed[0][0], "2026-11-29 14:05:00");
+    {
+    }
 }
 
 #[test]

@@ -56,8 +56,22 @@ permissions=files.read,files.write
 sandbox=app         (none, app, compute, filter or server; default none)
 ```
 
-`name` is 1 to 15 characters of `a-z`, `0-9` and `-`. `abi` must be `1`. The
-manifest is at most 1 KiB, with no duplicate or unknown keys.
+The manifest schema (version 1) is fixed by `apppkg::parse_manifest`:
+
+| Key | Required | Value |
+|---|---|---|
+| `name` | yes | 1 to 15 of `a-z`, `0-9`, `-`, not starting with `-`. Developer packages: `<id>-...` |
+| `version` | yes | `N.N.N`, each part 0 to 65535. Only a higher version replaces an installed one |
+| `abi` | yes | `1` |
+| `permissions` | yes | comma list of `files.read`, `files.write`, `files.share`, `network`, `search`, ... (`apppkg::Perms::NAMES`) |
+| `kind` | no | `app` (default) or `tool` (tools install for everyone, admin only) |
+| `title` | no | 1 to 32 printable characters |
+| `summary` | no | 1 to 80 printable characters |
+| `requires` | no | up to 8 package names, installed first |
+| `sandbox` | no | `none` (default), `app`, `compute`, `filter`, `server`. Required for developer packages |
+
+The manifest is at most 1 KiB of UTF-8, one `key=value` per line, with no duplicate or unknown keys. A new key
+needs a new `abi` value, so an older system refuses a package it would misread instead of ignoring the key.
 `aurora-sign <key-dir> <out-dir> app:<manifest>:<elf>` builds a package.
 
 ### Sandbox
@@ -86,9 +100,16 @@ Aura Shell.
 | `pkg remove <name>` | Removes it; refuses while another installed package needs it. |
 | `pkg update [<name>]` | Updates installed packages (admin only), from a delta when one fits. |
 | `pkg rollback <name>` | Returns to the version the last update replaced (admin only). |
+| `pkg inspect <file.aap>` | Shows a package file without installing it: name, version, size, SHA-256, signer, certificate (allowed permissions, end date), permissions, sandbox, requirements, and whether this system would take it and why not. |
+| `pkg history [n]` | The last `n` (default 20) installs, updates, rollbacks and removals, with who did them and why one failed (`/var/log/packages.log`, newest 400 kept). |
 | `install <file.aap> [--system]` | Installs one package file. |
 | `uninstall <app>` | Same as `pkg remove`. |
 | `apps` | Installed bundles, what they ask for, what you allowed. |
+
+An install is all or nothing. Each package is written beside the old bundle and swapped in by renames, so a
+power cut leaves the old version or the new one (`recover_installs` finishes or undoes the swap at the next
+start). When a package needs others and one of them fails, the ones this install added are taken out again, so
+the system is as it was. The history records each step.
 
 Any user installs apps for themselves. `--system` (everyone) and tools need the
 admin. An older version is refused. A newer version keeps only the grants it
@@ -121,11 +142,28 @@ at every launch, and the package manager check that
 - it declares no permission beyond the certificate, and declares a sandbox;
 - the developer is not on the revocation list (`developer <id>` entries, made
   with `aurora-revoke ... developer:<id>`); a revoked developer's packages no
-  longer install or start.
+  longer install or start;
+- the key is not revoked (`developer-key <hex>` entries): a lost or replaced key
+  stops counting while the developer keeps their id under a new certificate;
+- for a new install or update, the certificate has not ended
+  (`aurora-dev certify ... --expires YYYY-MM-DD`). Installed apps keep running
+  after the end date, so an expiry never breaks a working machine; a rollback
+  to the version that was installed is still allowed.
 
 An installed app is only replaced, updated or rolled back by a package from
 the same signer. `pkg info` shows who signed a package, and the kernel log
 names the signer of every app it starts.
+
+### Signing keys: rotation and revocation
+
+| Key | Rotation | Revocation |
+|---|---|---|
+| Developer key | `aurora-dev keygen` a new key, get a new certificate for the same id, sign new releases with it. Installed apps update across the change because the signer check compares the developer id, not the key | `developer-key <hex>` (one key), `developer <id>` (every key of that developer) |
+| Developer certificate | Issue a new one before the end date | as above; or let it end |
+| Build key (the root) | Not supported in place: a new build key means a new system image, whose kernel and package manager trust the new key, installed through the A/B update path ([Boot recovery](BOOT-RECOVERY.md)) | A compromised build key cannot be revoked by a list it signs; the response is a new image with a new key, and an EFI revocation entry for images signed with the old one |
+
+The revocation list is itself signed by the build key and carries a generation that only goes up, so an older
+list is refused.
 
 ## Updates
 
@@ -196,16 +234,19 @@ apps and processes use fixed rights and are shown read-only.
 
 ## Software
 
-The Software app has Browse and Installed lists and a detail sheet that shows
+The Software app has Browse, Installed and History lists and a detail sheet that shows
 the permissions an app asks for, what it needs, and where it comes from, with
 Install, Update, Remove and Open. The admin chooses Only for me or For
-everyone. Opening an `.aap` file shows the same sheet.
+everyone. Opening an `.aap` file shows the same sheet. History shows the
+package history newest first, with a red mark and the reason for a failure.
+Tab moves between the three lists; Up and Down scroll the history. The sheet
+names the signer: the AuroraOS build key, or the developer it certified.
 
 ## What this does not do
 
 - Developers are certified by hand with `aurora-dev certify`: there is no
-  enrollment service, store or review, and certificates do not expire (they
-  end only through the revocation list). One build key is the only root.
+  enrollment service, store or review. One build key is the only root, and it
+  cannot be rotated in place.
 - Gating covers the shell call interface. A package without `sandbox` keeps
   every system-call group; one with it is filtered by group and path, not by
   each call's other arguments. Network access has no sandbox of its own yet.

@@ -227,9 +227,22 @@ pub struct SoftState {
     /// Package open in the detail sheet (by name), or a file being installed.
     pub sel: Option<String>, pub file: Option<(String, PkgRow)>,
     pub system: bool, pub msg: String, pub ok: bool,
+    /// The package history (newest first): (when, who, action, what, result), for the History tab.
+    pub history: Vec<[String; 5]>,
 }
 
-pub const SOFT_TABS: [&str; 2] = ["Browse", "Installed"];
+pub const SOFT_TABS: [&str; 3] = ["Browse", "Installed", "History"];
+pub const SOFT_HISTORY: usize = 2;
+
+/// Splits `pkg history` lines ("2026-12-22T05:30:00  alice  install  viewer 1.0.0  ok") for the History tab.
+pub fn parse_history(lines: &[String]) -> Vec<[String; 5]> {
+    let mut out: Vec<[String; 5]> = lines.iter().filter_map(|l| {
+        let f: Vec<&str> = l.trim().splitn(5, "  ").collect();
+        (f.len() == 5 && f[0].len() >= 10 && f[0].as_bytes()[4] == b'-').then(|| [f[0].into(), f[1].into(), f[2].into(), f[3].into(), f[4].into()])
+    }).collect();
+    out.reverse();
+    out
+}
 pub const SOFT_ROW_H: f32 = 60.0;
 pub fn soft_tab(i: usize) -> Rect { Rect::new(16.0 + i as f32 * 106.0, TITLE_H + 4.0, 98.0, 28.0) }
 pub fn soft_capacity(h: f32) -> usize { ((h - TITLE_H - 44.0 - 16.0) / SOFT_ROW_H).max(1.0) as usize }
@@ -243,7 +256,10 @@ pub fn soft_scope(i: usize, h: f32) -> Rect { Rect::new(24.0 + i as f32 * 140.0,
 pub fn soft_open(h: f32) -> Rect { Rect::new(16.0, h - 52.0, 100.0, 36.0) }
 
 impl SoftState {
-    pub fn visible(&self) -> Vec<&PkgRow> { self.rows.iter().filter(|r| self.tab == 0 || r.installed.is_some()).collect() }
+    pub fn visible(&self) -> Vec<&PkgRow> {
+        if self.tab == SOFT_HISTORY { return Vec::new(); }
+        self.rows.iter().filter(|r| self.tab == 0 || r.installed.is_some()).collect()
+    }
     pub fn detail(&self) -> Option<&PkgRow> {
         if let Some((_, r)) = &self.file { return Some(r); }
         let n = self.sel.as_ref()?;
@@ -268,6 +284,29 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
         let r = soft_tab(i);
         if i == s.tab { cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, mix(acc, BLACK, 0.38), 1.0); f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + 18.5, name, WHITE, 1.0); }
         else { cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, pal.card, 1.0); f.draw_centered(cv, Face::Regular, T_BODY, r.x + r.w * 0.5, r.y + 18.5, name, pal.ink2, 1.0); }
+    }
+    if s.tab == SOFT_HISTORY {
+        // Every install, update, rollback and removal, newest first, with why one failed.
+        let row_h = 44.0;
+        let cap = ((h - TITLE_H - 44.0 - 24.0) / row_h).max(1.0) as usize;
+        if s.history.is_empty() { f.draw(cv, Face::Regular, T_BODY, 24.0, TITLE_H + 80.0, "No installs, updates or removals yet.", pal.ink3, 1.0, 0.0); }
+        for (slot, e) in s.history.iter().skip(s.top).take(cap).enumerate() {
+            let y = TITLE_H + 44.0 + slot as f32 * row_h;
+            cv.fill_rrect(16.0, y, w - 32.0, row_h - 6.0, 10.0, pal.card, 1.0);
+            let ok = e[4] == "ok";
+            cv.fill_circle(30.0, y + 19.0, 4.0, if ok { GREEN } else { ROSE }, 1.0);
+            let verb = match e[2].as_str() { "install" => "Installed", "update" => "Updated", "rollback" => "Rolled back", "remove" => "Removed", v => v };
+            let head = if ok { format!("{} {}", verb, e[3]) } else { format!("{} {}: failed", verb, e[3]) };
+            f.draw(cv, Face::Semibold, T_BODY, 44.0, y + 17.0, &head, pal.ink, 1.0, 0.0);
+            f.draw_right(cv, Face::Regular, T_SMALL, w - 28.0, y + 17.0, &format!("{}  ·  {}", e[0], e[1]), pal.ink3, 1.0);
+            if !ok {
+                let mut why = String::from(e[4].trim_start_matches("failed: "));
+                while f.measure(Face::Regular, T_SMALL, &why, 0.0) > w - 80.0 && why.len() > 4 { why.pop(); }
+                f.draw(cv, Face::Regular, T_SMALL, 44.0, y + 33.0, &why, ROSE, 1.0, 0.0);
+            }
+        }
+        if !s.msg.is_empty() { f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 14.0, &s.msg, if s.ok { pal.ink2 } else { ROSE }, 1.0, 0.0); }
+        return;
     }
     let vis = s.visible();
     let cap = soft_capacity(h);
@@ -320,7 +359,7 @@ fn sheet(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, d: &PkgRow, admin: bool,
     f.draw(cv, Face::Regular, T_SMALL, 24.0, y + 8.0, "You are asked again when it first needs each one, and you can change this in Settings, Permissions.", pal.ink3, 1.0, 0.0);
     y += 28.0;
     if !d.requires.is_empty() { f.draw(cv, Face::Regular, T_BODY, 24.0, y + 8.0, &format!("Also installs what it needs: {}", d.requires.join(", ")), pal.ink2, 1.0, 0.0); y += 24.0; }
-    f.draw(cv, Face::Regular, T_SMALL, 24.0, y + 8.0, &format!("Signed with the AuroraOS build key. From {}", d.source), pal.ink3, 1.0, 0.0);
+    f.draw(cv, Face::Regular, T_SMALL, 24.0, y + 8.0, &if d.signer.is_empty() || d.signer == "AuroraOS" { format!("Signed with the AuroraOS build key. From {}", d.source) } else { format!("Signed by {}, certified by AuroraOS. From {}", d.signer, d.source) }, pal.ink3, 1.0, 0.0);
     let y = soft_scope_y(h);
     if d.installed.is_none() || d.update {
         if d.tool { f.draw(cv, Face::Regular, T_BODY, 24.0, y + 14.0, "Tools install for everyone (administrator only).", pal.ink2, 1.0, 0.0); }

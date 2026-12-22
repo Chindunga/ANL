@@ -26,7 +26,7 @@ pub struct Bundle { pub path: String, pub scope: Scope, pub m: Manifest }
 
 /// A package file found in a catalog.
 #[derive(Clone, Debug)]
-pub struct Entry { pub file: String, pub m: Manifest, pub source: String }
+pub struct Entry { pub file: String, pub m: Manifest, pub source: String, pub signer: String }
 
 /// Built-in apps that ship sealed under `/System/Applications`.
 pub const BUILT_IN: [&str; 8] = ["Files", "Terminal", "Find", "Settings", "Notes", "Task Manager", "Player", "Software"];
@@ -69,6 +69,12 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     }
 
     /// Who signed the catalog package `app`, or the installed one: "AuroraOS" or a certified developer.
+    fn bundle_signer(&mut self, b: &Bundle) -> String {
+        let c = if b.scope == Scope::User { self.cred() } else { Cred::KERNEL };
+        let (Some(key), Ok(file)) = (self.host.signing_key(), self.fs.read_file(&c, &format!("{}/Contents/package", b.path))) else { return String::new() };
+        apppkg::open(&key, &file).map(|p| signer_text(&p)).unwrap_or_default()
+    }
+
     fn signed_by(&mut self, app: &str) -> Option<String> {
         let key = self.host.signing_key()?;
         let file = match self.find_bundle(app) {
@@ -212,12 +218,66 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         self.install_package_opts(file, system, source, false)
     }
 
+    /// Adds a line to the package history (`/var/log/packages.log`), keeping the newest `HISTORY_MAX`.
+    pub fn record_history(&mut self, action: &str, what: &str, result: &Result<String, String>) {
+        let clock = self.host.clock_text();
+        let when = clock.split(" (").next().unwrap_or("").replace('T', " ");
+        let line = format!("{}  {}  {}  {}  {}", if when.is_empty() { String::from("-") } else { when }, self.me.name, action, what,
+            match result { Ok(_) => String::from("ok"), Err(e) => format!("failed: {}", e) });
+        let old = self.fs.read_file(&Cred::KERNEL, apppkg::HISTORY).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let mut lines: Vec<&str> = old.lines().collect();
+        lines.push(&line);
+        let start = lines.len().saturating_sub(apppkg::HISTORY_MAX);
+        let mut text = lines[start..].join("\n");
+        text.push('\n');
+        let _ = self.fs.write_file(&Cred::KERNEL, apppkg::HISTORY, text.as_bytes(), false);
+    }
+
+    /// The package history, oldest first.
+    pub fn history_lines(&mut self) -> Vec<String> {
+        let text = self.fs.read_file(&Cred::KERNEL, apppkg::HISTORY).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        text.lines().map(String::from).collect()
+    }
+
+    /// Today, from the host clock (for certificate end dates).
+    fn today(&self) -> Option<apppkg::developer::Date> {
+        let t = self.host.clock_text();
+        apppkg::developer::parse_date(&t).or_else(|| {
+            // "Sunday 29 November 2026, 14:05"
+            const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+            let w: Vec<&str> = t.split(|c: char| c == ' ' || c == ',').filter(|x| !x.is_empty()).collect();
+            let i = w.iter().position(|x| MONTHS.contains(x))?;
+            let m = MONTHS.iter().position(|x| x == &w[i])? as u8 + 1;
+            Some((w.get(i + 1)?.parse().ok()?, m, w.get(i.checked_sub(1)?)?.parse().ok()?))
+        })
+    }
+
     /// Like `install_package`; `rollback` lets an older version replace the installed one. The package being
     /// replaced (another version) is kept in the new bundle as `Contents/previous`, for `pkg rollback`.
+    /// Every attempt, and its result, goes to the package history.
     fn install_package_opts(&mut self, file: &[u8], system: bool, source: &str, rollback: bool) -> Result<(Manifest, Scope), String> {
+        let r = self.install_package_inner(file, system, source, rollback);
+        let action = match source { "update" => "update", "rollback" => "rollback", _ => "install" };
+        let what = match r.as_ref().map(|x| x.0.clone()).ok().or_else(|| apppkg::peek(file).ok()) {
+            Some(m) => format!("{} {}", m.name, m.version_text()),
+            None => String::from("(unreadable package)"),
+        };
+        let shown = r.as_ref().map(|_| String::new()).map_err(|e| e.clone());
+        self.record_history(action, &what, &shown);
+        r
+    }
+
+    fn install_package_inner(&mut self, file: &[u8], system: bool, source: &str, rollback: bool) -> Result<(Manifest, Scope), String> {
         let key = self.host.signing_key().ok_or("no signing key on this host")?;
         let pkg = apppkg::open(&key, file).map_err(|e| e.to_string())?;
         if let Some(why) = self.package_revoked(file, &pkg) { return Err(why); }
+        // An ended certificate stops new installs and updates; going back to what was installed is still allowed.
+        if let (Some(c), Some(today), false) = (&pkg.developer, self.today(), rollback) {
+            if c.expired(today) {
+                return Err(format!("the certificate of developer {} ended on {}; ask them for a package under a new certificate",
+                    c.id, apppkg::developer::date_text(c.expires.unwrap_or_default())));
+            }
+        }
         let (m, signer) = (pkg.manifest.clone(), pkg.signer());
         let scope = if m.kind == Kind::Tool { Scope::Tool } else if system { Scope::System } else { Scope::User };
         if scope != Scope::User && !self.me.admin {
@@ -331,6 +391,13 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     }
 
     pub fn remove_app(&mut self, app: &str) -> Result<String, String> {
+        let what = self.find_bundle(app).map_or_else(|| app.to_string(), |b| format!("{} {}", b.m.name, b.m.version_text()));
+        let r = self.remove_app_inner(app);
+        self.record_history("remove", &what, &r);
+        r
+    }
+
+    fn remove_app_inner(&mut self, app: &str) -> Result<String, String> {
         let b = self.find_bundle(app).ok_or("no such installed app")?;
         if b.scope != Scope::User && !self.me.admin { return Err(String::from("only the admin can remove apps installed for everyone")); }
         let users = self.needed_by(app);
@@ -397,11 +464,12 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 let file = format!("{}/{}", d, l.name);
                 let Ok(bytes) = self.fs.read_file(&Cred::KERNEL, &file) else { continue };
                 let Ok(p) = apppkg::open(&key, &bytes) else { continue };
+                let signer = signer_text(&p);
                 let m = p.manifest;
                 match out.iter_mut().find(|e| e.m.name == m.name) {
                     Some(e) if e.m.version >= m.version => {}
-                    Some(e) => *e = Entry { file, m, source: d.clone() },
-                    None => out.push(Entry { file, m, source: d.clone() }),
+                    Some(e) => *e = Entry { file, m, source: d.clone(), signer },
+                    None => out.push(Entry { file, m, source: d.clone(), signer }),
                 }
             }
         }
@@ -409,12 +477,12 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         out
     }
 
-    fn row_of(m: &Manifest, source: &str, installed: Option<&Bundle>) -> PkgRow {
+    fn row_of(m: &Manifest, source: &str, installed: Option<&Bundle>, signer: &str) -> PkgRow {
         PkgRow {
             name: m.name.clone(), title: if m.title.is_empty() { m.name.clone() } else { m.title.clone() }, summary: m.summary.clone(),
             version: m.version_text(), tool: m.kind == Kind::Tool, perms: m.perms.0, requires: m.requires.clone(),
             installed: installed.map(|b| (b.m.version_text(), b.scope != Scope::User)),
-            update: installed.is_some_and(|b| b.m.version < m.version), source: source.to_string(),
+            update: installed.is_some_and(|b| b.m.version < m.version), source: source.to_string(), signer: signer.to_string(),
         }
     }
 
@@ -507,8 +575,12 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     pub fn software_rows(&mut self) -> Vec<PkgRow> {
         let cat = self.catalog();
         let have = self.installed_bundles();
-        let mut rows: Vec<PkgRow> = cat.iter().map(|e| Self::row_of(&e.m, &e.source, have.iter().find(|b| b.m.name == e.m.name))).collect();
-        for b in &have { if !rows.iter().any(|r| r.name == b.m.name) { rows.push(Self::row_of(&b.m, &b.path, Some(b))); } }
+        let mut rows: Vec<PkgRow> = cat.iter().map(|e| Self::row_of(&e.m, &e.source, have.iter().find(|b| b.m.name == e.m.name), &e.signer)).collect();
+        for b in &have {
+            if rows.iter().any(|r| r.name == b.m.name) { continue; }
+            let signer = self.bundle_signer(b);
+            rows.push(Self::row_of(&b.m, &b.path, Some(b), &signer));
+        }
         rows
     }
 
@@ -519,13 +591,84 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let have: Vec<String> = self.installed_bundles().into_iter().map(|b| b.m.name).collect();
         let order = apppkg::install_order(name, &avail, &have)?;
         let mut done = Vec::new();
+        let mut added: Vec<String> = Vec::new();
         for n in &order {
-            let e = cat.iter().find(|e| &e.m.name == n).ok_or_else(|| format!("{} is not available", n))?;
-            let bytes = self.fs.read_file(&Cred::KERNEL, &e.file).map_err(|x| x.as_str().to_string())?;
-            self.install_package(&bytes, system, &e.source)?;
-            done.push(format!("{} {}", e.m.name, e.m.version_text()));
+            let step = (|| -> Result<Manifest, String> {
+                let e = cat.iter().find(|e| &e.m.name == n).ok_or_else(|| format!("{} is not available", n))?;
+                let bytes = self.fs.read_file(&Cred::KERNEL, &e.file).map_err(|x| x.as_str().to_string())?;
+                Ok(self.install_package(&bytes, system, &e.source)?.0)
+            })();
+            match step {
+                Ok(m) => { done.push(format!("{} {}", m.name, m.version_text())); added.push(m.name); }
+                Err(e) => {
+                    // All or nothing: what this install added for it is taken out again, newest first, so a failed
+                    // install leaves the system as it was.
+                    let mut undone = Vec::new();
+                    for a in added.iter().rev() {
+                        if self.remove_app(a).is_ok() { undone.push(a.clone()); }
+                    }
+                    let note = if undone.is_empty() { String::new() } else { format!(" (took out again: {})", undone.join(", ")) };
+                    return Err(format!("{}: {}{}", n, e, note));
+                }
+            }
         }
         if done.is_empty() { Ok(format!("{} is already installed", name)) } else { Ok(format!("installed {}", done.join(", "))) }
+    }
+
+    /// Everything about a package file, without installing it: what it is, who signed it and under which
+    /// certificate, its digest, what it asks for, and whether this system would take it.
+    pub fn inspect_package(&mut self, path: &str) -> Result<Vec<String>, String> {
+        let p = self.abs(path);
+        let file = self.fs.read_file(&self.cred(), &p).map_err(|e| e.as_str().to_string())?;
+        let mut out = Vec::new();
+        let digest = aurora_crypto::hex(&aurora_crypto::sha256(&[&file]));
+        let key = self.host.signing_key().ok_or("no signing key on this host")?;
+        let pkg = match apppkg::open(&key, &file) {
+            Ok(p) => p,
+            Err(e) => {
+                out.push(format!("{}{}: not accepted: {}", style::HEAD, path, e));
+                if let Ok(m) = apppkg::peek(&file) { out.push(format!("  claims to be {} {}", m.name, m.version_text())); }
+                out.push(format!("  sha256      {}", digest));
+                return Ok(out);
+            }
+        };
+        let m = pkg.manifest.clone();
+        out.push(format!("{}{} {}  ({})", style::HEAD, if m.title.is_empty() { &m.name } else { &m.title }, m.version_text(), if m.kind == Kind::Tool { "command-line tool" } else { "app" }));
+        out.push(format!("  name        {}", m.name));
+        if !m.summary.is_empty() { out.push(format!("  summary     {}", m.summary)); }
+        out.push(format!("  size        {} bytes, program {} bytes", file.len(), pkg.elf.len()));
+        out.push(format!("  sha256      {}", digest));
+        out.push(format!("  abi         {}", m.abi));
+        match &pkg.developer {
+            None => out.push(String::from("  signed by   the AuroraOS build key")),
+            Some(c) => {
+                out.push(format!("  signed by   {} (developer {}), key {}", c.display(), c.id, aurora_crypto::sign::fingerprint(&c.key)));
+                out.push(format!("  certificate packages {}-..., at most: {}{}", c.id, if c.perms == Perms::NONE { String::from("none") } else { c.perms.list() },
+                    c.expires.map_or(String::from(", no end date"), |d| format!(", until {}", apppkg::developer::date_text(d)))));
+            }
+        }
+        out.push(format!("  asks for    {}", if m.perms == Perms::NONE { String::from("nothing") } else { m.perms.list() }));
+        out.push(format!("  sandbox     {}", m.sandbox.name()));
+        out.push(format!("  needs       {}", if m.requires.is_empty() { String::from("nothing") } else { m.requires.join(", ") }));
+        // Would this system take it, and as what?
+        let mut verdict = match self.package_revoked(&file, &pkg) { Some(why) => format!("refused: {}", why), None => String::new() };
+        if verdict.is_empty() {
+            if let (Some(c), Some(today)) = (&pkg.developer, self.today()) {
+                if c.expired(today) { verdict = String::from("refused: the developer's certificate has ended"); }
+            }
+        }
+        if verdict.is_empty() {
+            verdict = match self.find_bundle(&m.name) {
+                None => String::from("can be installed"),
+                Some(b) => match apppkg::upgrade_ok(Some(&b.m), &m) {
+                    Ok(()) if b.m.version == m.version => format!("{} is installed (same version)", b.m.version_text()),
+                    Ok(()) => format!("would update {} to {}", b.m.version_text(), m.version_text()),
+                    Err(e) => format!("refused: {}", e),
+                },
+            };
+        }
+        out.push(format!("  verdict     {}", verdict));
+        Ok(out)
     }
 
     /// Reads a package file for the install sheet. The signature is checked here and again at install.
@@ -533,9 +676,10 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let key = self.host.signing_key().ok_or("no signing key on this host")?;
         let p = self.abs(path);
         let file = self.fs.read_file(&self.cred(), &p).map_err(|e| e.as_str().to_string())?;
-        let m = apppkg::open(&key, &file).map_err(|e| e.to_string())?.manifest;
+        let pkg = apppkg::open(&key, &file).map_err(|e| e.to_string())?;
+        let (m, signer) = (pkg.manifest.clone(), signer_text(&pkg));
         let have = self.find_bundle(&m.name);
-        Ok(Self::row_of(&m, &p, have.as_ref()))
+        Ok(Self::row_of(&m, &p, have.as_ref(), &signer))
     }
 
     pub fn pkg_call(&mut self, name: &str, a: &[&str], r: &mut Run) {
@@ -581,7 +725,18 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 let Some(n) = args.get(1) else { self.need(&[], 1, name, r); return };
                 match self.rollback_package(n) { Ok(m) => r.lines.push(format!("{}{}", style::OK, m)), Err(e) => r.lines.push(err(name, e)) }
             }
-            Some(_) => r.lines.push(err(name, "use list, search, info, install, remove, update or rollback")),
+            Some("inspect") => {
+                let Some(f) = args.get(1) else { self.need(&[], 1, name, r); return };
+                match self.inspect_package(f) { Ok(v) => r.lines.extend(v), Err(e) => r.lines.push(err(name, e)) }
+            }
+            Some("history") => {
+                let n = args.get(1).and_then(|v| v.parse::<usize>().ok()).unwrap_or(20).clamp(1, apppkg::HISTORY_MAX);
+                let text = self.fs.read_file(&Cred::KERNEL, apppkg::HISTORY).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+                let lines: Vec<&str> = text.lines().collect();
+                r.lines.push(format!("{}Package history  -  {} entr{} in {}", style::HEAD, lines.len(), if lines.len() == 1 { "y" } else { "ies" }, apppkg::HISTORY));
+                for l in &lines[lines.len().saturating_sub(n)..] { r.lines.push(format!("  {}", l)); }
+            }
+            Some(_) => r.lines.push(err(name, "use list, search, info, inspect, install, remove, update, rollback or history")),
         }
     }
 
@@ -607,6 +762,11 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
 
     pub fn set_user_permission(&mut self, app: &str, perm: u16, on: bool) -> Result<(), String> { self.grant_user(app, Perms(perm), on).map(|_| ()) }
     pub fn set_system_permission(&mut self, app: &str, perm: u16, state: u8) -> Result<(), String> { self.set_policy_for(app, Perms(perm), state) }
+}
+
+/// Who signed a package, for the Software sheet: "AuroraOS", or "Acme Software (developer acme)".
+fn signer_text(p: &apppkg::Package) -> String {
+    p.developer.as_ref().map_or_else(|| String::from("AuroraOS"), |c| format!("{} (developer {})", c.display(), c.id))
 }
 
 fn where_text(s: Scope) -> &'static str {

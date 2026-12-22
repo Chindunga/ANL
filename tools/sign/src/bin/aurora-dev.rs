@@ -31,7 +31,7 @@ fn read_pub(path: &str) -> [u8; 32] {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: aurora-dev keygen <dev-dir>\n       aurora-dev certify <build-key-dir> <id> <developer.pub> <permissions> <out.cert> [name...]\n       aurora-dev sign <dev-dir> <cert> <manifest> <elf> [out.aap] [--root <signing.pub>]");
+    eprintln!("usage: aurora-dev keygen <dev-dir>\n       aurora-dev certify <build-key-dir> <id> <developer.pub> <permissions> <out.cert> [--expires YYYY-MM-DD] [name...]\n       aurora-dev sign <dev-dir> <cert> <manifest> <elf> [out.aap] [--root <signing.pub>]");
     exit(2)
 }
 
@@ -55,16 +55,27 @@ fn main() {
             println!("aurora-dev: developer key {} written to {}; send developer.pub to be certified", sign::fingerprint(&pk), dir.display());
         }
         Some("certify") if a.len() >= 7 => {
+            let mut a = a.clone();
+            let expires = match a.iter().position(|s| s == "--expires") {
+                Some(i) if i >= 7 => {
+                    let d = a.get(i + 1).and_then(|v| developer::parse_date(v).filter(|_| v.len() == 10)).unwrap_or_else(|| die("--expires needs YYYY-MM-DD"));
+                    a.drain(i..i + 2);
+                    Some(d)
+                }
+                Some(_) => usage(),
+                None => None,
+            };
             let root = read_secret(&Path::new(&a[2]).join("signing.key"));
             let perms = if a[5] == "none" { apppkg::Perms::NONE } else { apppkg::Perms::parse_list(&a[5]).unwrap_or_else(|| die("unknown permission")) };
-            let cert = Cert { id: a[3].clone(), name: a[7..].join(" "), key: read_pub(&a[4]), perms };
+            let cert = Cert { id: a[3].clone(), name: a[7..].join(" "), key: read_pub(&a[4]), perms, expires };
             let text = cert.text();
             Cert::parse(text.as_bytes()).unwrap_or_else(|e| die(e));
             let signed = developer::certify(&root, &cert);
             developer::open_cert(&sign::public_of(&root), &signed).unwrap_or_else(|e| die(e));
             fs::write(&a[6], &signed).unwrap_or_else(|e| die(e));
-            println!("aurora-dev: certified developer {} (key {}) for packages {}-... declaring at most {}; written to {}",
-                cert.id, sign::fingerprint(&cert.key), cert.id, perms.list(), a[6]);
+            println!("aurora-dev: certified developer {} (key {}) for packages {}-... declaring at most {}{}; written to {}",
+                cert.id, sign::fingerprint(&cert.key), cert.id, perms.list(),
+                expires.map_or(String::new(), |d| format!(", until {}", developer::date_text(d))), a[6]);
         }
         Some("sign") if a.len() >= 6 => {
             let mut rest: Vec<&String> = a[6..].iter().collect();

@@ -123,7 +123,7 @@ record!(MediaInfo { title, video, audio, output, dur_ms });
 record!(HardwareSnapshot { cpu_model, pci_functions, usb_devices, audio_ready, ethernet });
 record!(TaskSnapshot { system_cpu, ram_used, ram_total, disk_busy, disk_rates, gpu_busy, hardware, worker_cpu, workers, heap_used, heap_total, processes });
 record!(PermRow { name, title, group, note, version, declared, user, allow, deny, running, locked });
-record!(PkgRow { name, title, summary, version, tool, perms, requires, installed, update, source });
+record!(PkgRow { name, title, summary, version, tool, perms, requires, installed, update, source, signer });
 record!(PromptReq { app, perm, what });
 record!(ElevateReq { program, pid, user, reason });
 record!(Run { lines, effects });
@@ -312,6 +312,7 @@ calls! {
     40 ref private_command_name(line: &str => String) -> Option<String>;
     41 mut job_control(stop: bool => bool) -> usize;
     42 mut health() -> Vec<Health>;
+    43 mut pkg_history() -> Vec<String>;
 }
 
 /// The command words whose arguments the Terminal never echoes or keeps (PINs, passphrases). A private

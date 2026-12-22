@@ -32,6 +32,10 @@ pub const CATALOGS: [&str; 2] = ["/System/Library/Packages", "/Library/Packages"
 pub const GRANTS_DIR: &str = "/etc/aura/grants";
 /// System-wide policy for every user: lines of `<app> allow=<perms> deny=<perms>`.
 pub const POLICY: &str = "/etc/aura/policy";
+/// Every install, update, rollback and removal, with its result: one line each, newest last.
+pub const HISTORY: &str = "/var/log/packages.log";
+/// Most lines kept in the history.
+pub const HISTORY_MAX: usize = 400;
 
 pub fn bundle_name(app: &str) -> String { alloc::format!("{}.app", app) }
 /// The folders that may hold a bundle named `app`, most specific first.
@@ -195,6 +199,8 @@ pub struct Revocation {
     pub packages: Vec<(String, (u16, u16, u16))>,
     /// Developer ids whose certificates no longer count.
     pub developers: Vec<String>,
+    /// Developer keys that no longer count (a lost or replaced key; the id itself stays valid).
+    pub developer_keys: Vec<[u8; 32]>,
 }
 
 impl Revocation {
@@ -218,6 +224,7 @@ impl Revocation {
                     if !valid_name(n) { return Err("bad package name"); }
                     r.packages.push((n.to_string(), parse_version(v).ok_or("bad package version")?));
                 }
+                ["developer-key", k] => r.developer_keys.push(unhex32(k).ok_or("a developer-key entry needs 64 hex digits")?),
                 ["developer", d] => {
                     if !developer::valid_id(d) { return Err("bad developer id"); }
                     r.developers.push(d.to_string());
@@ -237,7 +244,10 @@ impl Revocation {
     pub fn developer(&self, id: &str) -> bool { self.developers.iter().any(|d| d == id) }
     /// Why `pkg` may not be installed or run, if it may not: the version is listed or its developer is.
     pub fn refuses(&self, pkg: &Package) -> Option<String> {
-        if let Some(c) = &pkg.developer { if self.developer(&c.id) { return Some(alloc::format!("developer {} is revoked", c.id)); } }
+        if let Some(c) = &pkg.developer {
+            if self.developer(&c.id) { return Some(alloc::format!("developer {} is revoked", c.id)); }
+            if self.developer_keys.contains(&c.key) { return Some(alloc::format!("this key of developer {} is revoked; a package signed with their new key is needed", c.id)); }
+        }
         let (m, v) = (&pkg.manifest, pkg.manifest.version);
         if self.package(&m.name, v) { return Some(alloc::format!("{} {}.{}.{} is revoked; a later version is needed", m.name, v.0, v.1, v.2)); }
         None

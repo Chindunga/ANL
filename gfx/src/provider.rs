@@ -134,6 +134,8 @@ pub struct PkgRow {
     /// Installed version and whether it is installed for everyone.
     pub installed: Option<(String, bool)>,
     pub update: bool, pub source: String,
+    /// Who signed it: "AuroraOS" or the developer's display name and id.
+    pub signer: String,
 }
 
 /// A held app request waiting for the person at the screen.
@@ -154,6 +156,8 @@ pub trait Provider {
     /// Admin: system-wide policy for every user: 0 ask each user, 1 allow for everyone, 2 block for everyone.
     fn set_system_perm(&mut self, _app: &str, _perm: u16, _state: u8) -> Result<(), String> { Err(String::from("not supported")) }
     fn pkg_rows(&mut self) -> Vec<PkgRow> { Vec::new() }
+    /// The package history, oldest first, as `pkg history` prints it (without styling).
+    fn pkg_history(&mut self) -> Vec<String> { Vec::new() }
     fn pkg_install(&mut self, _name: &str, _system: bool) -> Result<String, String> { Err(String::from("not supported")) }
     fn pkg_install_file(&mut self, _path: &str, _system: bool) -> Result<String, String> { Err(String::from("not supported")) }
     fn pkg_remove(&mut self, _name: &str) -> Result<String, String> { Err(String::from("not supported")) }

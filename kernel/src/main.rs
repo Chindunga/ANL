@@ -1086,6 +1086,7 @@ impl Provider for Console {
     fn set_user_perm(&mut self, app: &str, perm: u16, on: bool) -> Result<(), String> { self.s.set_user_permission(app, perm, on) }
     fn set_system_perm(&mut self, app: &str, perm: u16, state: u8) -> Result<(), String> { self.s.set_system_permission(app, perm, state) }
     fn pkg_rows(&mut self) -> Vec<aurora_gfx::provider::PkgRow> { self.s.software_rows() }
+    fn pkg_history(&mut self) -> Vec<String> { self.s.history_lines() }
     fn pkg_install(&mut self, name: &str, system: bool) -> Result<String, String> { Provider::pkg_install(&mut self.s, name, system) }
     fn pkg_install_file(&mut self, path: &str, system: bool) -> Result<String, String> { Provider::pkg_install_file(&mut self.s, path, system) }
     fn pkg_remove(&mut self, name: &str) -> Result<String, String> { self.s.remove_app(name) }

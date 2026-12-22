@@ -1675,6 +1675,11 @@ def app_permissions_smoke():
         q.run("pkg remove hello-tool", r"out: [^\n]*removed hello-tool")
         q.run("pkg remove appdemo", r"out: [^\n]*removed appdemo")
         q.run("apps", r"out: [^\n]*none installed")
+        # Phase 7: provenance before installing, and a history of what happened.
+        q.run(f"pkg inspect {cat}/appdemo.aap", r"out: [^\n]*verdict     can be installed")
+        q.run(f"pkg inspect {cat}/appdemo.aap", r"out: [^\n]*signed by   the AuroraOS build key")
+        q.run("pkg history", r"out: [^\n]*admin  install  hello-tool [\d.]+  ok")
+        q.run("pkg history", r"out: [^\n]*admin  remove  appdemo [\d.]+  ok")
         q.run("services", r"out: [^\n]*aush[^\n]*running")
         # A person installs for themselves from the Software app.
         q.run("become alice 1111", r"alice"); time.sleep(2)
@@ -1683,6 +1688,10 @@ def app_permissions_smoke():
         n = q.mark(); q.click(630, 205); require(r"software: details appdemo", n)
         n = q.mark(); q.click(850, 576); require(r"software: installed appdemo", n)
         time.sleep(0.5); q.shot("software-installed")
+        n = q.mark()
+        q.mon("sendkey tab", 0.3); q.mon("sendkey tab", 0.3)
+        require(r"software: history, [1-9]\d* entr", n)
+        time.sleep(0.5); q.shot("software-history")
         focus_term()
         q.run("look ~/Applications", r"out: [^\n]*appdemo\.app")
     finally:
