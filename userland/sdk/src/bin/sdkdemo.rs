@@ -56,6 +56,8 @@ impl Demo {
         check("a file outside its permissions is refused", fs::read("/public/welcome.txt", 4096).is_err_and(aurora_sdk::denied));
         check("a file it may not read is not played", cx.play("/public/welcome.txt") == Err(Errno::Acces));
         check("a text file is not played", cx.play(&path) == Err(Errno::Inval));
+        check("a line in its own log", aurora_sdk::log::line("SDK checks ran (showing in ~/Library/Logs)").is_ok());
+        check("an empty line is refused", aurora_sdk::log::line("   ").is_err());
         log(&format!("{} ({}), appearance dark {} scale {}%", cx.features.describe(), aurora_sdk::abi_minor(), t.dark, t.scale));
         log(&format!("checks {} passed, {} failed", ok, bad));
         cx.ui.set_text(STATUS, if bad == 0 { "All SDK checks passed" } else { "Some SDK checks failed" });

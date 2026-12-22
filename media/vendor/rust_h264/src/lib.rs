@@ -67,6 +67,8 @@
 
 #![cfg_attr(feature = "portable-simd", feature(portable_simd))]
 #![cfg_attr(not(feature = "std"), no_std)]
+// Aurora: an upstream function repeats an attribute; harmless.
+#![allow(clippy::duplicated_attributes)]
 
 #[macro_use]
 extern crate alloc;

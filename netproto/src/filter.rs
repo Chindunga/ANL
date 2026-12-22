@@ -167,7 +167,11 @@ fn ipv6(ip: &[u8]) -> Option<(Proto, Addr, Addr, usize, bool)> {
     for _ in 0..8 {
         match nh {
             0 | 43 | 60 => { if ip.len() < off + 2 { first = false; break; } nh = ip[off]; off += (ip[off + 1] as usize + 1) * 8; }
-            44 => { if ip.len() < off + 8 { first = false; break; } if be16(ip, off + 2)? >> 3 != 0 { first = false; } nh = ip[off]; off += 8; }
+            44 => {
+                if ip.len() < off + 8 { first = false; break; }
+                if be16(ip, off + 2)? >> 3 != 0 { first = false; }
+                nh = ip[off]; off += 8;
+            }
             _ => break,
         }
     }

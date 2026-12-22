@@ -1146,7 +1146,7 @@ the running system needs the selector's slot state and the update key in the OS.
 | Reproducible environment | Locked dependencies, `--locked` builds, and CI pinned to one nightly (the guide shows how to use the same one) |
 | Development signing and test installation | Lab build key from `build-media.sh`, `aurora-dev certify/sign`, install in a VM; `aurora-dev inspect` checks a package offline, including on a given day |
 | Sample applications | `sdkdemo`, `appdemo`, `hello-tool`, `sandboxapp` |
-| Debugging and logging | `proc:` serial lines, `pkg history`, crash reports in `/var/log/crash/`; no debugger |
+| Debugging and logging | Done: each app's own log, `~/Library/Logs/<app>.log`, written with `aurora_sdk::log::line` and read with `applog show` (host test; QEMU main, `sdkdemo`); `trace <pid>` / `trace run <app>` for system calls; crash reports and core files in `/var/log/crash/` with `symbolize.py`; `proc:` serial lines, `pkg history`. No interactive debugger (breakpoints, single-step) |
 | Enrollment and certificate lifecycle | Defined: issued by hand with an end date, renewed before it, revoked by id or key. No enrollment service |
 | Repository and distribution policy | Written ([Making and distributing an app](DEVELOPERS.md#repository-and-distribution-rules)) |
 | Third-party application set | No: there are no third-party developers yet |
@@ -1194,7 +1194,7 @@ an AuraFS append reads and rewrites the whole file (see [PERFORMANCE.md](PERFORM
 | Work item | Status |
 |---|---|
 | Build all supported targets | Done: host workspace (`Host tests`), the UEFI kernel with KCFI (`kernel-check`), and the full test image (`Physical test installer image`, `QEMU smoke tests`) |
-| Formatting, linting, static analysis, host tests | Host tests and Clippy's correctness lints fail the build (`lint` job; the workspace is clean of them). Style lints are advisory. rustfmt is not enforced: the code keeps its own dense layout, and formatting it would change about 5,700 places |
+| Formatting, linting, static analysis, host tests | Host tests and Clippy's correctness and suspicious lints fail the build (`lint` job; the workspace is clean of both: the suspicious group found two lines that read like a missing `else`, split now, and three small items). Style lints are advisory. rustfmt is not enforced: the code keeps its own dense layout, and formatting it would change about 5,700 places |
 | QEMU boot and integration tests | Done: `qemu-smoke` boots the image and runs the process and services suites on every push; the main suite (boots 1-10) runs on demand. First run passed on 2026-12-22 |
 | Preserve logs and test artifacts | Done: serial logs, suite output, screenshots and performance numbers kept 14 days; the diagnostic USB image 7 days |
 | Regression tests for every fixed defect | Practice, not a gate: fixes in this log name their test (for example `perfbase` for the request-latency fix) |

@@ -6,6 +6,8 @@
 //! keep their historic `u64::MAX` failure value. Calls added in ABI 1.1 return
 //! a negative errno (two's complement) on failure: see [`is_error`].
 #![allow(dead_code)]
+// Included with `#[path]` by crates that may also allow dead code on the module itself.
+#![allow(clippy::duplicated_attributes)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
 pub const ABI_MINOR: u32 = 24;
@@ -468,7 +470,8 @@ pub const CALL_NET_CLOSE: u8 = 0xFE;
 /// (closed, never opened, or another process's). `n` 0 means the time passed. The program sleeps in the call
 /// meanwhile; the kernel looks again at least every 10 ms. Errors: `Inval` (bad time, want or id list),
 /// `Perm` (the filter lacks `ALLOW_NET`), `Pipe` (no network).
-pub const CALL_NET_WAIT: u8 = 0xFF;
+/// (0xFF is the empty probe every program may send to read its session header, so this call sits below the range.)
+pub const CALL_NET_WAIT: u8 = 0xEF;
 pub const NET_WAIT_MAX_MS: u32 = 60_000;
 pub const NET_OPEN_MAX: usize = 8;
 pub const NET_SOCKS_MAX: usize = 32;

@@ -22,7 +22,7 @@ impl W {
     pub fn u8(&mut self, v: u8) -> &mut Self { self.0.push(v); self }
     pub fn u32(&mut self, v: u32) -> &mut Self { self.0.extend_from_slice(&v.to_le_bytes()); self }
     pub fn u64(&mut self, v: u64) -> &mut Self { self.0.extend_from_slice(&v.to_le_bytes()); self }
-    pub fn put<T: Wire + ?Sized>(&mut self, v: &T) -> &mut Self { v.put(self); self }
+    pub fn put<T: Wire>(&mut self, v: &T) -> &mut Self { v.put(self); self }
 }
 
 impl<'a> R<'a> {

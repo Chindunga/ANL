@@ -3,6 +3,8 @@
 //! from MP4, with [`config::StreamConfig`] derived from `esds`.
 
 #![no_std]
+// Aurora: the vendored decoder keeps its upstream `drop` calls on plain values.
+#![allow(clippy::drop_non_drop)]
 #[macro_use]
 extern crate alloc;
 

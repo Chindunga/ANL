@@ -524,7 +524,7 @@ System-level priorities are:
 - [x] Provide a reproducible developer environment.
 - [x] Add development signing and test installation.
 - [x] Publish sample applications.
-- [ ] Add application debugging and logging tools.
+- [x] Add application debugging and logging tools.
 - [x] Define developer enrollment and certificate lifecycle.
 - [x] Establish repository and distribution policies.
 - [ ] Build a small, high-quality third-party application set.

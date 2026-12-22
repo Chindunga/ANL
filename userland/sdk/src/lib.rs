@@ -220,6 +220,9 @@ pub mod fs {
 /// The network, as in the rest of `aurora_userland` (an app needs the `network` permission).
 pub mod net { pub use aurora_userland::{net_accept, net_close, net_listen, net_open, net_recv, net_recv_from, net_send, net_wait, NetConn, NetPeer, NetReady, NetState}; }
 
+/// The app's own log (`~/Library/Logs/<app>.log`; `applog show <app>` in the Terminal reads it back).
+pub mod log { pub use aurora_userland::{applog as line, APPLOG_LINE_MAX}; }
+
 /// The home folder of the person running the app.
 pub fn home() -> String {
     let mut out = [0u8; 512];

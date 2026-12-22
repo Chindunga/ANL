@@ -57,8 +57,8 @@ jobs:
           components: rust-src, clippy
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
-      - name: Clippy (correctness lints are errors)
-        run: cargo clippy --workspace --exclude aurora-kernel -- -A clippy::all -D clippy::correctness
+      - name: Clippy (correctness and suspicious lints are errors)
+        run: cargo clippy --workspace --exclude aurora-kernel -- -A clippy::all -D clippy::correctness -D clippy::suspicious
 
   kernel-check:
     name: Kernel UEFI compile check

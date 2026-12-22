@@ -1281,3 +1281,37 @@ fn concurrent_file_access_has_defined_results() {
     // Handles belong to their process.
     assert!(s.file_read(&mut f, 99, &r4, "0", "4").is_err());
 }
+
+#[test]
+fn applog_writes_shows_lists_and_rotates() {
+    let mut s = session("alice");
+    assert!(text(&s.exec("unlock 1111")).contains("unlocked"));
+    // From the shell: the log is the shell's own.
+    let r = text(&s.exec("applog first line"));
+    assert!(r.contains("logged"), "{}", r);
+    // As the kernel does for a program, named after the app.
+    s.applog_append("notes", 42, "saved a note\u{7}").unwrap();
+    s.applog_append("notes", 42, "opened settings").unwrap();
+    let show = text(&s.exec("applog show notes"));
+    assert!(show.contains("notes log, newest 2 of 2 line(s)") && show.contains("[42] saved a note") && show.contains("[42] opened settings"), "{}", show);
+    assert!(!show.contains('\u{7}'), "control characters are dropped");
+    assert!(text(&s.exec("applog show notes 1")).contains("newest 1 of 2"));
+    let list = text(&s.exec("applog list"));
+    assert!(list.contains("aush") && list.contains("notes"), "{}", list);
+    assert!(text(&s.exec("applog show nobody")).contains("has logged nothing"));
+    // Names that could leave the folder, and empty lines, are refused.
+    for bad in ["../x", ".hidden", "a/b", ""] { assert!(s.applog_append(bad, 1, "x").is_err(), "{:?}", bad); }
+    assert!(s.applog_append("notes", 1, "   ").is_err());
+    // Lines are cut at the limit; the log moves to .1 past 64 KiB.
+    let long = "y".repeat(1000);
+    for _ in 0..300 { s.applog_append("busy", 7, &long).unwrap(); }
+    let c = s.cred();
+    let cur = s.fs.read_file(&c, "/home/alice/Library/Logs/busy.log").unwrap();
+    let old = s.fs.read_file(&c, "/home/alice/Library/Logs/busy.log.1").unwrap();
+    assert!(cur.len() < Session::<RamDisk, MockHost>::APPLOG_FILE_MAX + 400, "{}", cur.len());
+    assert!(old.len() >= Session::<RamDisk, MockHost>::APPLOG_FILE_MAX);
+    assert!(String::from_utf8_lossy(&cur).lines().all(|l| l.len() < 300), "lines are cut at 240 characters of text");
+    // The log belongs to its person: bob cannot read alice's.
+    let mut bob = Session::new(AuraFs::mount(s.fs.into_device(), 2).unwrap(), MockHost, "bob");
+    assert!(bob.fs.read_file(&bob.cred(), "/home/alice/Library/Logs/notes.log").is_err());
+}

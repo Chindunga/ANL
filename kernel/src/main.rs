@@ -1824,6 +1824,21 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
             if let Some(holder) = con.locks.write_blocked(&p, req.pid) { deny = Some(format!("{} is locked by process {}", p, holder)); }
         }
     }
+    // A program's own log (`applog <text>`): the kernel names the log after the calling app, so an app cannot
+    // write another's. `show` and `list` go on as ordinary calls (reading ~/Library needs files.read).
+    if deny.is_none() && id == aush::calls::APPLOG && !args.is_empty() && !matches!(args[0], "show" | "list") {
+        let app = proc::app_of(req.pid).map(|a| a.0).unwrap_or_default();
+        let words = if args[0] == "line" { &args[1..] } else { &args[..] };
+        let line = match con.s.applog_append(&app, req.pid, &words.join(" ")) {
+            Ok(()) if is_shell => String::from("applog: logged"),
+            Ok(()) => String::from("ok"),
+            Err(e) if is_shell => format!("{}applog: {}", aurora_gfx::provider::style::ERR, e),
+            Err(e) => net_err(proc::sysabi::Errno::Inval, &e),
+        };
+        con.answer_later(&req, &line);
+        if !is_shell { con.s.me = saved.0; con.s.cwd = saved.1; }
+        return Vec::new();
+    }
     // Waiting for connections (ABI 1.24): answered now when one is ready, else held (`net_waits_step`).
     if deny.is_none() && id == sysabi::CALL_NET_WAIT {
         use drivers::stack::ipc as ni;

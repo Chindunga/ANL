@@ -66,6 +66,8 @@ When matching on `Event` or `Action`, include a `_` arm. Later 1.x versions may 
 4. **Debug.**
    - Everything an app prints with `say` / `Line::say` goes to the serial log, prefixed `proc:`.
    - QEMU runs (`scripts/run.sh`, `scripts/qemu-test.py`) show it live. `sdkdemo` logs every step this way.
+   - `aurora_sdk::log::line("…")` adds a line to the app's own log, `~/Library/Logs/<app>.log` of the person running it. The kernel names the log after the calling app, so an app cannot write another's, and adds the time, the uptime and the pid. It needs no permission. Lines are cut at 240 bytes; past 64 KiB the log moves to `<app>.log.1`. In the Terminal, `applog show <app> [n]` shows the newest lines and `applog list` lists the logs. Never log secrets.
+   - `trace <pid>` or `trace run <app>` prints every system call the app makes, the way `strace` does. A crash leaves a report and a core file in `/var/log/crash/`; `scripts/symbolize.py` turns the report's offsets into function names (see [CONTRIBUTING.md](../CONTRIBUTING.md), section 4).
    - `display` in the Terminal shows the app-surface and app-service counters, refusals included.
    - Logic built on `appkit` (layouts, actions, dialogs) can be unit-tested on the build machine like any Rust crate. `appkit`'s own tests show how.
 

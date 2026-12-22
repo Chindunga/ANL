@@ -664,6 +664,22 @@ pub fn net_wait(conns: &[NetConn], read: bool, write: bool, ms: u32, out: &mut [
     }
     Ok(k)
 }
+/// The shell call `applog` (`aush::calls::APPLOG`).
+pub const CALL_APPLOG: u8 = 0x9B;
+/// The longest line `applog` keeps; longer text is cut.
+pub const APPLOG_LINE_MAX: usize = 240;
+/// Adds a line to the program's own log, `~/Library/Logs/<app>.log` of the person running it: the kernel names
+/// the log after the calling app (or program) and adds the time, the uptime and the pid. Needs no permission.
+/// Text past `APPLOG_LINE_MAX` bytes is cut; control characters are dropped. Never log secrets.
+pub fn applog(text: &str) -> Result<(), Errno> {
+    let mut req = [0u8; 8 + APPLOG_LINE_MAX];
+    req[0] = CALL_APPLOG;
+    req[2..6].copy_from_slice(b"line");
+    let mut n = 7;
+    for &b in text.as_bytes().iter().take(APPLOG_LINE_MAX) { req[n] = if b == 0 { b' ' } else { b }; n += 1; }
+    let mut ans = [0u8; 512];
+    net_request(&req[..n], &mut ans).map(|_| ())
+}
 /// Closes a connection (TCP sends FIN).
 pub fn net_close(c: NetConn) -> Result<(), Errno> {
     let mut b = [0u8; 20];

@@ -328,7 +328,7 @@ impl Tunnel {
         match d[0] {
             MSG_RESPONSE => {
                 self.take_response(d, now)?;
-                let first = match self.pending.take() { Some(p) => p, None => Vec::new() };
+                let first = self.pending.take().unwrap_or_default();
                 Ok((Received::Nothing, self.seal_data(&first, now).into_iter().collect()))
             }
             MSG_COOKIE => if d.len() == COOKIE_LEN { Ok((Received::Nothing, Vec::new())) } else { Err(Error::Malformed) },

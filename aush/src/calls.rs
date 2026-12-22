@@ -128,12 +128,14 @@ pub const PKG: u8 = 0x96;
 pub const POLICY_: u8 = 0x97;
 pub const IPC: u8 = 0x98;
 pub const DIAG: u8 = 0x9A;
+pub const APPLOG: u8 = 0x9B;
 
 /// Sorted by `name` (checked by tests) for binary search.
 pub const CALLS: &[CallDef] = &[
     CallDef { id: A11Y,    name: "a11y",    args: "[status|tree | reader on|off | text 100..200 | contrast on|off | motion reduce|full]", about: "accessibility: screen reader, text size, high contrast, reduced motion", alias: "" },
     CallDef { id: ADD,     name: "add",     args: "<file> <text>",   about: "append a line of text to a file",         alias: "" },
     CallDef { id: ALLOW,   name: "allow",   args: "<path> <user> [read|write|none]", about: "let one person read or change a private file or folder", alias: "setfacl" },
+    CallDef { id: APPLOG,  name: "applog",  args: "[line] <text> | show <app> [n] | list", about: "a program's own log in ~/Library/Logs: add a line, show the newest lines, list the logs", alias: "" },
     CallDef { id: APPS_, name: "apps", args: "", about: "installed app bundles, their permissions and your grants", alias: "" },
     CallDef { id: ATTEST,  name: "attest",  args: "[log | <nonce-hex> [to <file>]]", about: "measured boot: the TPM log, or a signed quote for a remote verifier", alias: "" },
     CallDef { id: AUDIT,   name: "audit",   args: "[<count> | verify]", about: "security events, each sealed to the one before (admin)", alias: "" },

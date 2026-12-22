@@ -1944,7 +1944,10 @@ impl Desktop {
                         t.scroll = 0;
                         self.trace.push(format!("clipboard: pasted into Terminal ({} character(s))", n));
                     }
-                    k => { if !t.edit(k) { return Redraw::None; } if matches!(k, Key::Char(_)) { t.scroll = 0; } }
+                    k => {
+                        if !t.edit(k) { return Redraw::None; }
+                        if matches!(k, Key::Char(_)) { t.scroll = 0; }
+                    }
                 }
                 self.mark_content(App::Terminal);
                 Redraw::Full

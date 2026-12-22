@@ -413,6 +413,71 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
 
     pub fn cred(&self) -> Cred { Cred { uid: self.me.uid, admin: self.me.admin } }
 
+    /// The longest line an app may log, and the size at which its log moves to `<app>.log.1`.
+    pub const APPLOG_LINE_MAX: usize = 240;
+    pub const APPLOG_FILE_MAX: usize = 64 * 1024;
+
+    /// A program name fit for a log file name: letters, digits, `-`, `_` and `.`, at most 40, not starting with `.`.
+    pub fn applog_name(app: &str) -> Option<String> {
+        let ok = !app.is_empty() && app.len() <= 40 && !app.starts_with('.') && app.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'));
+        ok.then(|| String::from(app))
+    }
+
+    /// Adds one line to `app`'s log in the signed-in person's `~/Library/Logs` (made on first use), as them: the
+    /// clock, the uptime in ms, the pid, then the text (control characters dropped, at most `APPLOG_LINE_MAX`).
+    /// Beyond `APPLOG_FILE_MAX` the log moves to `<app>.log.1`, replacing the older one.
+    pub fn applog_append(&mut self, app: &str, pid: u32, text: &str) -> Result<(), String> {
+        let app = Self::applog_name(app).ok_or_else(|| String::from("that program name cannot name a log"))?;
+        let text: String = text.chars().filter(|ch| !ch.is_control()).take(Self::APPLOG_LINE_MAX).collect();
+        if text.trim().is_empty() { return Err(String::from("nothing to log")); }
+        let c = self.cred();
+        let lib = format!("{}/Library", self.me.home.trim_end_matches('/'));
+        let dir = format!("{}/Logs", lib);
+        for d in [&lib, &dir] {
+            if !self.fs.exists(&c, d) { self.fs.make_dir(&c, d).map_err(|e| String::from(e.as_str()))?; }
+        }
+        let path = format!("{}/{}.log", dir, app);
+        if self.fs.read_file(&c, &path).map(|d| d.len()).unwrap_or(0) >= Self::APPLOG_FILE_MAX {
+            let old = format!("{}.1", path);
+            if self.fs.exists(&c, &old) { let _ = self.fs.remove(&c, &old); }
+            self.fs.rename(&c, &path, &old).map_err(|e| String::from(e.as_str()))?;
+        }
+        let line = format!("{} {} [{}] {}\n", self.host.clock_text(), self.host.uptime_ms(), pid, text);
+        self.fs.write_file(&c, &path, line.as_bytes(), true).map_err(|e| String::from(e.as_str()))
+    }
+
+    /// `applog [line] <text>` (as the shell; `line` lets a text start with `show` or `list`), `applog show <app> [n]` (the newest n lines, 20 by default), `applog list`.
+    fn applog_call(&mut self, a: &[&str], out: &mut Vec<String>) {
+        let name = "applog";
+        let c = self.cred();
+        let dir = format!("{}/Library/Logs", self.me.home.trim_end_matches('/'));
+        match a {
+            [] => out.push(String::from("usage: applog <text> | show <app> [n] | list")),
+            ["list"] => {
+                let mut logs: Vec<(String, u64)> = self.fs.list(&c, &dir).unwrap_or_default().into_iter()
+                    .filter(|e| e.name.ends_with(".log")).map(|e| (e.name.clone(), e.size)).collect();
+                logs.sort();
+                out.push(format!("{}Program logs in {}", style::HEAD, dir));
+                if logs.is_empty() { out.push(String::from("  none")); }
+                for (n, size) in logs { out.push(format!("  {:<32} {} bytes", n.trim_end_matches(".log"), size)); }
+            }
+            ["show", app, rest @ ..] => {
+                let Some(app) = Self::applog_name(app) else { return out.push(err(name, "that program name cannot name a log")) };
+                let n = rest.first().and_then(|n| n.parse::<usize>().ok()).unwrap_or(20).clamp(1, 500);
+                match self.fs.read_file(&c, &format!("{}/{}.log", dir, app)) {
+                    Err(_) => out.push(format!("applog: {} has logged nothing", app)),
+                    Ok(d) => {
+                        let text = String::from_utf8_lossy(&d);
+                        let lines: Vec<&str> = text.lines().collect();
+                        out.push(format!("{}{} log, newest {} of {} line(s)", style::HEAD, app, n.min(lines.len()), lines.len()));
+                        for l in &lines[lines.len().saturating_sub(n)..] { out.push(format!("  {}", l)); }
+                    }
+                }
+            }
+            ["line", words @ ..] | words => match self.applog_append("aush", 0, &words.join(" ")) { Ok(()) => out.push(String::from("applog: logged")), Err(e) => out.push(err(name, &e)) },
+        }
+    }
+
     /// Call after mounting or ejecting a disk so Find sees the change.
     pub fn mounts_changed(&mut self) { self.index_dirty = true; }
 
@@ -1390,6 +1455,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             }
             LOG => out.extend(self.host.boot_log()),
             DIAG => self.diag_call(&c, a, out),
+            APPLOG => self.applog_call(a, out),
             SYNC => match self.fs.sync_all() {
                 Ok(()) => out.push(format!("{}{} synced", style::OK, match self.fs.visible(&c).len() { 0 => String::from("volume"), n => format!("{} volumes", 1 + n) })),
                 Err(e) => out.push(err(name, e.as_str())),

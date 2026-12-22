@@ -113,6 +113,9 @@ pub fn need(id: u8) -> Need {
     match id {
         // calls, say, here, me, up, time, random, empty probe
         0x00 | 0x49 | 0x12 | 0x30 | 0x42 | 0x43 | 0x83 | 0xFF => Free,
+        // applog: an app adds lines to its own log (the kernel names the log after the app; reading logs back
+        // is `applog show`, which needs files.read like any read of ~/Library)
+        0x9B => Free,
         // look, go, read, info, tree, volumes, disk, sum
         0x10 | 0x11 | 0x13 | 0x1B | 0x1C | 0x1F | 0x44 | 0x82 => Perm(Perms::FILES_READ),
         // new, nest, put, add, drop, move, dup, sync, pack, unpack
@@ -128,7 +131,7 @@ pub fn need(id: u8) -> Need {
         // net, and opening a network connection (CALL_NET_OPEN)
         0x73 | 0xFB => Perm(Perms::NETWORK),
         // sending, receiving and closing on a connection the process opened (the kernel checks the owner)
-        0xFC | 0xFD | 0xFE | 0xFF => Free,
+        0xFC | 0xFD | 0xFE | 0xEF => Free,
         // open, shut, wins, theme
         0x50 | 0x51 | 0x52 | 0x53 => Perm(Perms::DESKTOP),
         _ => Never,
@@ -517,6 +520,7 @@ pub fn check(c: &Caller, id: u8, args: &[&str], resolve: &dyn Fn(&str) -> String
     let need = match (id, args) {
         (0x7f, []) => Need::Perm(Perms::SYSTEM_INFO),
         (0x74, ["status"]) => Need::Perm(Perms::SYSTEM_INFO),
+        (0x9B, ["show", ..] | ["list"]) => Need::Perm(Perms::FILES_READ),
         _ => need(id),
     };
     if need == Need::Never { return Verdict::Forbidden; }
