@@ -10,7 +10,8 @@ Roadmap Phase 0. Statuses:
 - **Unsupported:** no driver.
 
 **No AuroraOS image has been run on a physical PC.** Every "tested" row below
-means tested under QEMU 8.2.2 + OVMF 2024.02 on the q35 machine, without KVM.
+means tested under QEMU + OVMF 2024.02 on the q35 machine, without KVM: QEMU 8.2.2 until 2026-12-21, QEMU
+11.2.0 since 2026-12-22.
 Emulated devices model the register interface but not real timing, errata,
 firmware quirks or power behaviour. The physical-hardware programme in
 [ROADMAP.md](ROADMAP.md) (Phase 3) is not started.

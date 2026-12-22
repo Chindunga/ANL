@@ -354,7 +354,7 @@ Where each step stands:
 | 1. Stabilize storage, USB, display, input, audio | The drivers run in ring 3 with lifecycle states (§9.1), fault injection (§8.2) and the hwcheck run (§9.2). The remaining intermittent failures are the last item of the roadmap work (flaky tests) |
 | 2. Ethernet and Wi-Fi | Ethernet (e1000, rtl8139, virtio-net) in netd. Wi-Fi is unsupported (WIRELESS.md); it needs a driver and a supplicant, after §10.1's network API |
 | 3. Battery, thermal, fan, lid, power button | Partially implemented: AML readings and sleep actions work when methods need no hardware; EC-backed laptop readings and active fan control remain unavailable |
-| 4. Suspend/resume lifecycle | S3 with Suspended/Active lifecycle moves (§9.1), powerd's notices; resume is tested only as far as QEMU 8's firmware allows |
+| 4. Suspend/resume lifecycle | S3 with Suspended/Active lifecycle moves (§9.1), powerd's notices; resume tested in QEMU 11.2.0 (boot 4), not on hardware |
 | 5. Bluetooth | Not started (after step 4 holds on hardware) |
 | 6. Camera, printing, touch | Not started; the matrix lists them as unsupported |
 
@@ -703,8 +703,8 @@ policy"). What changed:
 
 Not yet:
 - **Repeated sleep and wake on physical hardware.** Not done, so the first acceptance criterion is open.
-  QEMU 8's firmware cold-boots on resume, so the resume half of a real S3 cycle is only exercised by
-  `power check` and by newer QEMU.
+  In emulation the whole cycle is tested since the suites moved to QEMU 11.2.0 (2026-12-22): the main suite's
+  boot 4 sleeps, resumes and checks the devices, display and CPUs. QEMU 8.2's firmware cold-booted on resume.
 - **Fans and active cooling, P-states and deeper C-states.** These need ACPI methods with hardware access.
 - **Lid events while the embedded controller is unreachable.** On most laptops the lid reads the EC, so these
   events are still polled readings marked "needs the embedded controller".

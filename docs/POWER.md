@@ -63,8 +63,9 @@ the schedule itself, as it did before.
 
 Tested in QEMU (the S3 part of the main test): a client holds and releases an assertion, the admin-only calls
 are refused to a user, one client acknowledges the sleep notice and one does not, and the sleep goes ahead at
-the 3 s hook deadline. QEMU 8's firmware cold-boots on resume, so the wake notices are only reached on newer
-QEMU builds.
+the 3 s hook deadline. Since 2026-12-22 the suites run on QEMU 11.2.0 (`scripts/build-qemu.sh`), where the
+machine resumes from S3: devices go back to active, the display mode and the second CPU come back, and the
+drivers answer the resume. Ubuntu 24.04's QEMU 8.2 cold-boots on resume instead.
 
 ## The power-state machine (roadmap 10.4)
 

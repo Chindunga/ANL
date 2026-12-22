@@ -57,6 +57,13 @@ def s3_resumed(q, after, timeout=40, wake_after=None):
         failures.append(f"S3 resume ({q.tag}): firmware {what}")
     return False
 
+def hda_untimed():
+    """`use-timer=off` for the HDA codec where QEMU still has it (8.x): audio is moved as the backend asks, not
+    on a timer, so a WAV capture keeps pace with the guest. Newer QEMU (11.2 here) dropped the timer mode and the
+    property with it, and refuse to start if it is given."""
+    out = subprocess.run(["qemu-system-x86_64", "-device", "hda-duplex,help"], capture_output=True, text=True).stdout
+    return ",use-timer=off" if "use-timer" in out else ""
+
 class Qemu:
     key_delay = 0.04
 
@@ -888,7 +895,7 @@ def boot9():
     make_boot9_disk()
     if os.path.exists(WAVOUT): os.remove(WAVOUT)
     q = Qemu("boot9", args=["-drive", f"if=ide,index=3,format=raw,file={MEDIA}"],
-             AUDIODEV=f"wav,id=snd0,path={WAVOUT},out.frequency=48000,out.channels=2,out.format=s16", HDA_OPTS=",use-timer=off")
+             AUDIODEV=f"wav,id=snd0,path={WAVOUT},out.frequency=48000,out.channels=2,out.format=s16", HDA_OPTS=hda_untimed())
     wait_for("First frame presented")
     wait_for(r"audio: codec [^\n]*DAC")
     wait_for(r"audio: 48 kHz 16-bit stereo output stream ready")
@@ -1441,7 +1448,9 @@ def accessibility_smoke():
                 pts = [(x, y) for y in range(5, h, 23) for x in range(7, w, 29)]
                 ok = sum(1 for x, y in pts if pb[(y * w + x) * 3:(y * w + x) * 3 + 3] == pa[(lambda u, v: (v * w + u) * 3)(*mapping(x, y)):(lambda u, v: (v * w + u) * 3 + 3)(*mapping(x, y))])
                 return ok / len(pts)
-            time.sleep(1); q.shot(tag + "-zoom-off")
+            # The window switcher from the last Alt+Tab hides on its own after 1.2 s (centre::SWITCHER_MS); the
+            # reference shot must not include it.
+            time.sleep(2); q.shot(tag + "-zoom-off")
             n = q.mark()
             key("meta_l-equal", r"magnifier: 2x")
             m = re.search(r"magnifier: 2x around (\d+),(\d+) shows from (\d+),(\d+)", log()[n:])

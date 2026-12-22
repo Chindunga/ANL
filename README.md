@@ -229,6 +229,9 @@ and the [1.0 release checklist](docs/RELEASE-1.0.md).
     rustup toolchain install nightly --component rust-src
     rustup target add --toolchain nightly x86_64-unknown-uefi x86_64-unknown-none
     sudo apt-get install qemu-system-x86 ovmf
+    # the suites expect QEMU 11.2.0 (Ubuntu 24.04's 8.2 cannot resume from S3); builds into /opt/qemu-11.2.0:
+    sudo apt-get install ninja-build libglib2.0-dev libpixman-1-dev libslirp-dev libfdt-dev flex bison python3-venv
+    sudo bash scripts/build-qemu.sh && sudo ln -sf /opt/qemu-11.2.0/bin/qemu-system-x86_64 /usr/local/bin/
     # for scripts/qemu-test.py (host-side checks of the disks, media and TPM):
     sudo apt-get install dosfstools mtools fdisk e2fsprogs ntfs-3g exfatprogs xorriso \
         ffmpeg imagemagick tesseract-ocr swtpm swtpm-tools tpm2-tools
