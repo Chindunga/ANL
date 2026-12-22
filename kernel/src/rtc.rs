@@ -51,17 +51,29 @@ impl Time {
         let (y, m, d) = civil_from_days(days);
         Time { year: y, month: m, day: d, hour: mins / 60, minute: mins % 60 }
     }
-    fn weekday(&self) -> &'static str {
-        ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][days_from_civil(self.year, self.month, self.day).rem_euclid(7) as usize]
-    }
     pub fn iso(&self) -> String {
         format!("{:04}-{:02}-{:02} {:02}:{:02}", self.year, self.month, self.day, self.hour, self.minute)
     }
+    /// The top bar's clock, written the way the system locale writes dates (`locale` in the shell).
     pub fn bar(&self) -> String {
-        const M: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-        format!("{} {} {}  {:02}:{:02}", self.weekday(), self.day, M[(self.month - 1).clamp(0, 11) as usize], self.hour, self.minute)
+        let wd = (days_from_civil(self.year, self.month, self.day) + 3).rem_euclid(7) as u32;
+        locale().bar_clock(wd, self.day as u32, self.month as u32, self.hour as u32, self.minute as u32)
     }
 }
+
+/// The system locale (an index into `intl::LOCALES`); English (UK) formats until `locale` changes it.
+static LOCALE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
+pub fn locale() -> aurora_gfx::intl::Locale {
+    use aurora_gfx::intl;
+    match LOCALE.load(core::sync::atomic::Ordering::Relaxed) {
+        usize::MAX => intl::find("en-GB").unwrap_or(intl::DEFAULT),
+        i => intl::LOCALES.get(i).copied().unwrap_or(intl::DEFAULT),
+    }
+}
+static STALE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn set_locale(l: &aurora_gfx::intl::Locale) { LOCALE.store(l.index(), core::sync::atomic::Ordering::Relaxed); STALE.store(true, core::sync::atomic::Ordering::Relaxed); }
+/// True once after the locale changed: the bar clock is written again without waiting for the next minute.
+pub fn clock_stale() -> bool { STALE.swap(false, core::sync::atomic::Ordering::Relaxed) }
 
 impl Time {
     /// Seconds since 1970-01-01 (minute resolution) - AuraFS timestamps.

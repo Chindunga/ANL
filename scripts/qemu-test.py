@@ -1465,8 +1465,102 @@ def accessibility_smoke():
             n = q.mark()
             q.run("run ticker")
             require(r"proc: ticker\[\d+\]: tick 3", n)
+            accessibility_walkthrough(q, tag, key, require, pixels)
         finally:
             q.quit()
+
+
+def accessibility_walkthrough(q, tag, key, require, pixels):
+    """Screen reader, Settings > Appearance and > Accessibility without a pointer, high contrast, text size,
+    keyboard layouts with dead keys, and right-to-left locales (roadmap 11.4)."""
+    def black(name):
+        w, h, px = pixels(name)
+        return sum(1 for i in range(0, len(px), 3 * 97) if px[i:i + 3] == b"\0\0\0") / (len(px) // (3 * 97))
+    n = q.mark()
+    q.run("a11y reader on", r"reader: Screen reader on")
+    q.run("a11y tree", r'a11y: \s*toolbar "Shelf"')
+    tree = log()[n:]
+    for want in (r'a11y: \s*menubar "Bar"', r'a11y: \s*button "Files" \(1/6\)', r'a11y: \s*window "Terminal"',
+                 r'a11y: \s*textfield "Command line" = "\d+ characters" \[focused\]'):
+        if not re.search(want, tree): failures.append(f"{tag}: accessibility tree lacks {want!r}")
+    # The command line can hold a PIN: the tree and the reader give its length, never its text.
+    if re.search(r'a11y: [^\n]*"a11y tree"', tree): failures.append(f"{tag}: the tree shows typed text")
+    key("meta_l-f6", r"reader: Files, button, 1 of 6")
+    key("right", r"reader: Terminal, button, 2 of 6")
+    key("right", r"reader: Find, button, 3 of 6")
+    key("right", r"reader: Settings, button, 4 of 6")
+    key("ret", r"wm: focus Settings")
+    require(r"reader: About, tab, selected, 1 of 5")
+    key("tab", r"reader: Permissions, tab, selected, 2 of 5")
+    key("tab", r"reader: Mode, slider, (Light|Dark), 1 of 3")
+    key("right", r"theme: (dark|light)")
+    key("left", r"theme: (dark|light)")
+    key("down", r"reader: Wallpaper, slider, [^\n]*2 of 3")
+    key("down", r"reader: Accent, slider, [^\n]*3 of 3")
+    key("right", r"look: [^\n]*accent (?!auto)")
+    key("left", r"look: [^\n]*accent auto")
+    key("tab", r"settings: page Status")
+    key("tab", r"reader: Screen reader, check box, checked, 1 of 6")
+    time.sleep(1); q.shot(tag + "-a11y-page")
+    before = black(tag + "-a11y-page")
+    key("down", r"reader: Text size, slider, 100%, 2 of 6")
+    key("right", r"a11y: [^\n]*text 115%")
+    require(r"reader: Text size, slider, 115%, 2 of 6")
+    key("left", r"a11y: [^\n]*text 100%")
+    key("down", r"reader: High contrast, check box, not checked, 3 of 6")
+    key("spc", r"a11y: [^\n]*high contrast on")
+    require(r"reader: High contrast, check box, checked, 3 of 6")
+    time.sleep(1); q.shot(tag + "-contrast")
+    after = black(tag + "-contrast")
+    print(f"  high contrast: black share {before:.1%} -> {after:.1%}")
+    if after < before + 0.05: failures.append(f"{tag}: high contrast did not darken the screen ({before:.1%} -> {after:.1%})")
+    key("spc", r"a11y: [^\n]*high contrast off")
+    key("down", r"reader: Reduce motion, check box, not checked, 4 of 6")
+    key("spc", r"a11y: [^\n]*reduce motion on")
+    key("spc", r"a11y: [^\n]*reduce motion off")
+    key("down", r"reader: Language and formats, slider, English \(UK\), 5 of 6")
+    key("down", r"reader: Keyboard layout, slider, us, 6 of 6")
+    key("right", r"keyboard: layout gb")
+    key("left", r"keyboard: layout us")
+    # Back to the Terminal (it is behind Settings) without the pointer.
+    key("alt-tab", r"wm: focus Terminal")
+    # German layout from the shell: Y and Z swap, [ types u-umlaut, and the acute dead key composes.
+    q.run("keyboard de", r"keyboard: layout de")
+    n = q.mark()
+    for k in ("s", "a", "z", "spc", "y", "bracket_left", "equal", "e", "ret"):
+        q.mon("sendkey " + k, q.key_delay)
+    require("cmd: [^\\n]*say z\u00fc\u00e9", n)
+    for k in ("k", "e", "z", "b", "o", "a", "r", "d", "spc", "u", "s", "ret"):
+        q.mon("sendkey " + k, q.key_delay)
+    require(r"keyboard: layout us", n)
+    # Arabic: shaped, right to left, Arabic-Indic digits; the reader speaks Arabic.
+    time.sleep(1); q.shot(tag + "-latin")
+    q.run("locale ar-EG", r"locale: ar-EG")
+    key("meta_l-f6", "reader: \u0627\u0644\u0645\u0644\u0641\u0627\u062a")
+    time.sleep(1); q.shot(tag + "-arabic")
+    key("esc", r"keyboard: shelf focus cleared")
+    _, _, a = pixels(tag + "-latin"); _, _, b = pixels(tag + "-arabic")
+    bar = 1280 * 3 * 34
+    if a[:bar] == b[:bar]: failures.append(f"{tag}: the bar did not change with the Arabic locale")
+    q.run("locale en-GB", r"locale: en-GB")
+    # Choices are kept per person (~/.aura-prefs) and come back at sign-in; the reader says notifications.
+    q.run("a11y text 130", r"a11y: [^\n]*text 130%")
+    n = q.mark()
+    q.mon("sendkey meta_l-l 160", 0.4)
+    require(r"frame: [^\n]*locked=true", n)
+    signin(q)
+    require(r"a11y: [1-9]\d* saved preference\(s\) for alice", n)
+    require(r"reader: Welcome back, alice", n)
+    q.run("read /home/alice/.aura-prefs", r"out: [^\n]*text 130")
+    # Unicode input method: Ctrl+U, the code, Space.
+    n = q.mark()
+    q.type("say ", enter=False)
+    for k in ("ctrl-u", "2", "0", "a", "c", "spc", "ret"):
+        q.mon("sendkey " + k, q.key_delay)
+    require(r"ime: U\+20AC typed", n)
+    require("cmd: [^\\n]*say \u20ac", n)
+    q.run("a11y text 100", r"a11y: [^\n]*text 100%")
+    q.run("a11y reader off", r"reader: Screen reader off")
 
 
 if os.environ.get("ONLY") == "accessibility":
@@ -3070,7 +3164,11 @@ def acpi_events_smoke():
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
         # Runtime power management: QEMU's igb NIC has PCI power management and no AuroraOS driver, so it sleeps.
         # (QEMU's HD Audio has no PM capability, so the sound card's idle suspend is not exercised here.)
-        m = require(r"\[ ok \] pm: (\S+) \(class 0200\) has no driver: put in D3hot", 0, 10)
+        # Power protocol 3: powerd decides the device's runtime power state; the kernel carries it out.
+        m = require(r"\[ ok \] pm: (\S+) \(class 0200\) has no driver: put in D3hot by powerd", 0, 10)
+        require(r"powerd: device " + re.escape(m.group(1)) + r"[^\n]*: suspend \(D3hot\)", 0, 10)
+        require(r"powerd: device " + re.escape(m.group(1)) + r"[^\n]*: ok, in D3hot", 0, 10)
+        if re.search(r"kernel fallback: no powerd decides|the kernel's fallback rules apply", log()): failures.append("acpi: the kernel's device fallback ran while powerd was deciding")
         require(r"\[info\] pm: HD Audio \S+ has no PCI power management capability; it stays on", 0, 10)
         n = q.mark(); q.run("power status", r"out: [^\n]*acpi     summary 1 battery, 1 AC adapter, 1 lid, 1 fan, 2 thermal zones, 1 button")
         for pat in [r"acpi     battery BAT0 75% discharging, 9\.0 W, 33750/45000 mWh \(design 48000\), 11\.4 V, about 3 h 45 min left", r"acpi     ac ADP0 offline",
@@ -3092,6 +3190,8 @@ def acpi_events_smoke():
                     r"thermal 1: 92\.5 C, passive 85\.0 C, critical 100\.0 C \(\d+ s old\)",
                     r"devices    [1-9]\d* in the power tree \(the kernel's PCI topology\), [1-9]\d* with PCI PM",
                     r"emergency  thermal none; battery none",
+                    r"devpm      " + re.escape(m.group(1)) + r"[^\n]*: suspend \(D3hot\): applied, in D3hot",
+                    r"devpm    device runtime power management: decided by powerd; [1-9]\d* decision\(s\) from powerd, 0 refused",
                     r"fans     firmware-managed: no fan control provider",
                     r"state    running", r"drivers  power contract taken by [1-9]\d* driver\(s\): [^\n]*ahci",
                     r"acpi     lid LID0 open", r"acpi     fan FAN0 present", r"acpi     thermal TZ00 40\.0 C \(passive 85\.0 C, critical 100\.0 C\)"]:
@@ -3102,7 +3202,7 @@ def acpi_events_smoke():
         require(r"out: [^\n]*devices  " + re.escape(m.group(1)) + r" \(class 0200\) in D3hot \(no driver\)", n, 10)
         require(r"out: [^\n]*idle     hlt \(C1\)", n, 10)
         n = q.mark(); q.run("lspci", r"out: [^\n]*" + re.escape(m.group(1)))
-        require(r"\[ ok \] power: powerd speaks power protocol 2: it owns the power policy; 3 kernel provider\(s\), [1-9]\d* device\(s\) announced", 0, 10)
+        require(r"\[ ok \] power: powerd speaks power protocol 3: it owns the power policy and every device's runtime power state; 3 kernel provider\(s\), [1-9]\d* device\(s\) announced", 0, 10)
         require(r"powerd: policy power-saver on battery, thermal hot, CPU cap 63%", 0, 10)
         require(r"\[ ok \] power: provider kernel-cpu applied generation \d+: applications may use 62% of the CPU \(3 of 8 ticks withheld\)", 0, 10)
         if re.search(r"acpid: action ", log()): failures.append("acpi: acpid still makes decisions (action lines)")

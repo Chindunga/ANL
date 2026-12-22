@@ -83,7 +83,10 @@ pub fn bring_up(acpi: Option<Acpi>, probe_only: bool, log: &mut dyn FnMut(String
     }
     if !probe_only {
         crate::devlife::discover(devs.iter().map(|d| (d.bus, d.dev, d.func)));
-        for l in crate::runtime_pm::suspend_unclaimed(&mut devs) { log(l); }
+        // Unclaimed devices wait for powerd's decision (power protocol 3); the kernel's rules run only if no
+        // protocol-3 powerd decides (see runtime_pm::fallback_due).
+        let idle = devs.iter().filter(|d| crate::runtime_pm::is_unclaimed(d.driver) && crate::runtime_pm::pm_cap(d).is_some()).count();
+        if idle > 0 { log(format!("[info] pm: {} device(s) without a driver can sleep; powerd decides (the kernel's rules after {} s without it)", idle, crate::runtime_pm::FALLBACK_AFTER_MS / 1000)); }
     }
     hw.pci = devs;
     (hw, disks)
@@ -548,7 +551,8 @@ pub fn usb_key(usage: u8, mods: u8) -> Option<aurora_gfx::Key> {
     use aurora_gfx::Key;
     let shift = mods & 0x22 != 0;
     let ctrl_or_super = mods & 0x99 != 0;
-    let alt = mods & 0x44 != 0;
+    let alt = if crate::keyboard::altgr_layout() { mods & 0x04 != 0 } else { mods & 0x44 != 0 };
+    let altgr = crate::keyboard::altgr_layout() && mods & 0x40 != 0;
     let super_key = mods & 0x88 != 0;
     Some(match usage {
         0x29 if shift && mods & 0x11 != 0 => Key::TaskManager,
@@ -565,7 +569,11 @@ pub fn usb_key(usage: u8, mods: u8) -> Option<aurora_gfx::Key> {
         0x0F if super_key => Key::Lock,
         0x4A => Key::Home, 0x4D => Key::End, 0x4C => Key::Delete,
         0x4F => Key::Right, 0x50 => Key::Left, 0x51 => Key::Down, 0x52 => Key::Up, 0x4B => Key::PageUp, 0x4E => Key::PageDown,
+        0x2C => Key::Char(' '),
         u => {
+            // Character keys go through the layout (and its dead keys) by position.
+            let code = aurora_gfx::intl::layout::usage_to_set1(u);
+            if code != 0 { return crate::keyboard::typed(code, shift, altgr, mods & 0x11 != 0); }
             let (lo, hi) = crate::uusb::usage_char(u)?;
             if mods & 0x11 != 0 && lo.is_ascii_lowercase() { Key::Ctrl(lo) } else { Key::Char(if shift { hi } else { lo }) }
         }

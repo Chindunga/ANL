@@ -27,7 +27,10 @@ pub const MAGIC: u32 = 0x4452_5750; // "PWRD"
 /// [`EV_PROVIDER_ACK`]), emergency power-off ([`OUT_SHUTDOWN`]), user notices ([`OUT_NOTE`]), device topology
 /// ([`EV_DEVICE`]) and wake sources. A version 1 `powerd` still works: the kernel sends it none of these and
 /// keeps its own safety fallbacks (see `docs/POWER.md`).
-pub const VERSION: u32 = 2;
+/// Version 3 adds per-device runtime power management ([`OUT_DEVICE`], [`EV_DEVICE_ACK`], `DS_UNCLAIMED` and
+/// the class in [`EV_DEVICE`]): powerd decides which device sleeps; below version 3 the kernel's built-in
+/// device rules stay in force.
+pub const VERSION: u32 = 3;
 /// The oldest `powerd` protocol the kernel accepts.
 pub const MIN_VERSION: u32 = 1;
 
@@ -112,6 +115,9 @@ pub const EV_PROVIDER_LOST: u32 = 15;
 /// (v2) A device in the kernel's topology: client = device id (`segment << 16 | bus << 8 | dev << 3 | func`),
 /// a = parent device id (`DEVICE_ROOT`: on the root complex), b = `DS_*` flags; name = its slot and driver.
 pub const EV_DEVICE: u32 = 16;
+/// (v3) The kernel's answer to [`OUT_DEVICE`]: client = device id, token = request id, a = result (`PROV_*`),
+/// b = the device's `DS_*` flags read back after the attempt.
+pub const EV_DEVICE_ACK: u32 = 17;
 
 // ---- out (powerd to kernel)
 pub const OUT_ALLOW: u32 = 1;
@@ -131,6 +137,14 @@ pub const OUT_SHUTDOWN: u32 = 7;
 /// for [`NOTE_THERMAL_CRITICAL`]), text = the subject ("the battery", "TZ01"; printable ASCII). The kernel
 /// writes the sentence itself with [`note_render`], so a notice is never cut short and never free text.
 pub const OUT_NOTE: u32 = 8;
+/// (v3) powerd's decision for one device: client = device id, token = request id (never reused), a = `DEV_*`,
+/// b = for `DEV_IDLE`, ms without use before it is suspended (0: never).
+pub const OUT_DEVICE: u32 = 9;
+pub const DEV_SUSPEND: u64 = 1;
+pub const DEV_RESUME: u64 = 2;
+pub const DEV_IDLE: u64 = 3;
+/// Longest idle timeout powerd may ask for (one day).
+pub const DEV_IDLE_MAX_MS: u64 = 86_400_000;
 
 // ---- requests (EV_REQUEST op, the `power` call's op)
 /// argument = kind (`KIND_*`), b = timeout in ms (0: none), name = the assertion's name. Value: its id.
@@ -403,6 +417,11 @@ pub const DS_CONTRACT: u64 = 16;
 /// In D3hot now.
 pub const DS_SUSPENDED: u64 = 32;
 pub const DS_BRIDGE: u64 = 64;
+/// (v3) No driver claimed it.
+pub const DS_UNCLAIMED: u64 = 128;
+/// (v3) The PCI class and subclass travel in bits 40..48 and 32..40 of the flags.
+pub const fn ds_class_bits(class: u8, subclass: u8) -> u64 { (class as u64) << 40 | (subclass as u64) << 32 }
+pub const fn ds_class(flags: u64) -> (u8, u8) { ((flags >> 40) as u8, (flags >> 32) as u8) }
 pub const DEVICES_MAX: usize = 64;
 
 pub const PHASE_WILL_SLEEP: u8 = 1;

@@ -243,7 +243,7 @@ fn enrol_is_admin_only_and_persists() {
 fn hex_call_numbers_and_unknowns() {
     let mut s = session("alice");
     assert_eq!(text(&s.exec("0x12")), "/home/alice");
-    assert!(text(&s.exec("lok")).contains("did you mean: lock, log, look"));
+    assert!(text(&s.exec("lok")).contains("did you mean: locale, lock, log"));
     let t = text(&s.exec("calls"));
     assert!(t.contains("0x10  look") && t.contains("0x52  wins"), "{}", t);
 }
@@ -1048,3 +1048,31 @@ fn interrupted_installs_are_finished_or_undone() {
     assert!(text(&s.exec("pkg rollback demo")).contains("1.0.0"));
     assert_eq!(version(&mut s).as_deref(), Some("1.0.0"));
 }
+
+#[test]
+fn accessibility_and_language_calls() {
+    let mut s = session("alice");
+    let r = s.exec("a11y reader on");
+    assert!(r.effects.iter().any(|e| matches!(e, Effect::Access(k, v) if k == "reader" && v == "on")));
+    assert!(text(&s.exec("a11y loud")).contains("usage"));
+    let t = text(&s.exec("locale"));
+    assert!(t.contains("ar-EG") && t.contains("he-IL") && t.contains("1.234.567"), "{}", t);
+    let r = s.exec("locale de-DE");
+    assert!(r.effects.iter().any(|e| matches!(e, Effect::Access(k, v) if k == "locale" && v == "de-DE")));
+    assert!(text(&s.exec("locale xx-YY")).contains("no locale"));
+    // The test host has no keyboard: the call says so instead of claiming a layout.
+    assert!(text(&s.exec("keyboard de")).contains("not supported"));
+    assert!(text(&s.exec("keyboard klingon")).contains("no layout"));
+    // Choices are kept in the person's home, one line per key, the last value winning. (Locked home: kept
+    // for the session only, never an error.)
+    assert!(s.exec("a11y text 130").lines.is_empty());
+    assert!(text(&s.exec("unlock 1111")).contains("unlocked"));
+    let _ = s.exec("locale de-DE");
+    let _ = s.exec("a11y text 130");
+    let _ = s.exec("a11y text 115");
+    let _ = s.exec("a11y contrast on");
+    let prefs = text(&s.exec("read /home/alice/.aura-prefs"));
+    assert!(prefs.contains("text 115") && !prefs.contains("text 130") && prefs.contains("contrast on") && prefs.contains("locale de-DE"), "{}", prefs);
+    assert!(text(&s.exec("a11y text 900")).contains("100 to 200"));
+}
+

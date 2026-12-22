@@ -1,0 +1,180 @@
+# Accessibility and localization
+
+This page covers roadmap §11.4: what the desktop exposes to assistive technology, which settings exist, and how
+languages, scripts and keyboard layouts are handled. For each item it says where the code is and what tests it.
+
+## Accessibility tree
+
+`gfx/src/a11y.rs` defines `Node`, which has:
+- a role: desktop, menu bar, toolbar, button, window, search, list, list item, dialog, text field, status, tab,
+  check box or slider;
+- a name, a value and a bounding box;
+- state bits: focused, selected, minimised, checked, not checked;
+- a position ("2 of 6");
+- children.
+
+`Desktop::a11y_tree()` builds the tree from what is on screen:
+- **Lock screen:** a sign-in dialog with the people list and the PIN field.
+- **Bar:** the menu bar, with the clock as a status.
+- **Shelf:** a toolbar of six buttons, each with its position.
+- **Windows:** front window first. They contain:
+  - Files: its list, with the selected item;
+  - Terminal: its command line;
+  - Settings: its tabs, plus the rows of the Appearance or Accessibility page.
+- **Overlays:** Find (search field and results), the permission and administrator prompts, and the current
+  notification.
+
+At most one element is focused. Each window marks its focused element; when nothing in a window is marked, the
+front window itself carries the focus. A modal surface (the shelf in keyboard mode, Find, a prompt or the
+switcher) takes the focus from windows.
+
+**Caret.** The Terminal command line reports its caret position when the caret is not at the end, for example
+"12 characters, caret at 4". Notes reports the line it shows ("line 3 of 40"). Both are positions only, never
+text.
+
+**Secrets.** Secret text fields report only their length ("4 characters"), never the characters. This covers
+the PIN fields and the Terminal command line, since a command such as `become alice 1111` carries a PIN.
+
+`a11y tree` in the Terminal prints the tree and writes it to the log, one `a11y:` line per element:
+
+```
+desktop "AuroraOS"
+  toolbar "Shelf"
+    button "Files" (1/6)
+    button "Terminal" [focused] (2/6)
+  window "Terminal"
+    textfield "Command line" = "0 characters"
+```
+
+## Screen reader
+
+Turn the reader on in Settings > Accessibility or with `a11y reader on`. After every input and every shell
+command, the desktop announces the focused element if it changed. The announcement is the element's name,
+role, value, state and position, in the current locale's language. For example: "Settings, button, 4 of 6",
+or in Arabic "الملفات, زر, ١ من ٦".
+
+Each announcement does two things:
+- it is shown in a caption strip under the bar;
+- it is written to the log as a `reader:` line.
+
+New notifications are announced once, whatever has the focus, including the welcome after sign-in. This
+works like a live region.
+
+There is no speech synthesizer. A speech or braille back end would read the same `reader:` stream; neither
+exists yet.
+
+## Keyboard operation
+
+These parts work without a pointer:
+- **Shelf:** Super+F6 enters it. Then Tab, Shift+Tab, the arrow keys, Home and End move; Enter or Space opens;
+  Escape leaves.
+- **Windows:** Alt+Tab and Alt+Shift+Tab switch, Alt+F4 closes, Super+Up maximises or restores.
+- **Find:** Super+Space opens it.
+- **Escape:** closes Settings, Notes and Files (in Files, the first Escape clears the selection).
+- **Files:** Home and End jump to the first and last item.
+- **Notes:** Home and End go to the first and last line.
+- **Magnifier:** Super+= zooms in, Super+- zooms out, Super+0 turns it off.
+- **Settings:** Tab and Shift+Tab move between its pages.
+  - Permissions: the arrow keys, Page Up and Page Down.
+  - Appearance: Up and Down choose a row (mode, wallpaper or accent); Left and Right change it.
+  - Accessibility: Up and Down choose a row; Left, Right, Space or Enter change it.
+
+The QEMU `accessibility` suite does all of this with keys only, over USB and over PS/2.
+
+## Settings
+
+Settings > Accessibility, or `a11y` in the Terminal:
+
+| Setting | Values | Effect |
+| --- | --- | --- |
+| Screen reader | on, off | Captions and `reader:` lines. |
+| Text size | 100, 115, 130, 150, 200% | Every glyph is scaled (`Fonts::set_scale`). |
+| High contrast | on, off | White on black, a yellow accent, no blur and no shadows. Programs are told to use dark mode. |
+| Reduce motion | reduce, full | Turns animations off. |
+| Language and formats | the six locales below | The same as `locale <tag>`. |
+| Keyboard layout | us, gb, de, fr, dvorak | The same as `keyboard <layout>`. |
+
+Each change goes through the shell, which saves it for the signed-in person in `~/.aura-prefs` (one
+`key value` per line). The settings come back at sign-in. Another person starts from the defaults plus their
+own saved choices. While a person's home is still locked (encrypted and not yet unlocked), a change applies
+for the session but cannot be saved.
+
+The Settings tab names and the Accessibility row labels come from the message catalogs, so they follow the
+language.
+
+**Text size limits.** Built-in windows keep their fixed layouts, so at 150% and 200% long labels can be clipped. Only the glyphs grow, not the rows and buttons around them.
+
+## Locales and message catalogs
+
+The `intl` crate (`aurora-intl`, no_std, host-tested) provides six locales: en-US, en-GB, de-DE, fr-FR, ar-EG and
+he-IL. Each locale defines:
+- decimal and grouping separators;
+- date order and separator;
+- a 12-hour or 24-hour clock;
+- month and weekday names;
+- native digits (Arabic-Indic for ar-EG);
+- text direction;
+- CLDR plural rules (French, Arabic with all six forms, Hebrew, and the default rule).
+
+`intl::catalog` has 29 messages in English, German, French, Arabic and Hebrew. These are the app and place
+names, the spoken role and state names, and the reader messages. A test checks that no catalog has a missing
+entry.
+
+`locale <tag>` changes two things: the desktop language, and the system clock format. The kernel writes the bar
+clock with `Locale::bar_clock`; the default is en-GB, as before. `locale` with no argument lists each locale
+with a sample number and clock.
+
+## Shaping, bidirectional text and fallback fonts
+
+`gfx/src/text.rs` handles text in two ways:
+- **Latin, Greek and Cyrillic** use the fontdue fast path, as before.
+- **Hebrew, Arabic and the bidi controls** take the full path:
+  1. Unicode bidi (`unicode-bidi`) orders the runs.
+  2. Each run is split by font.
+  3. Runs in fallback fonts are shaped with `rustybuzz`, a port of HarfBuzz. Shaping gives Arabic joining forms
+     and ligatures.
+  4. Right-to-left runs are laid out reversed, with mirrored brackets.
+
+desktopd loads two fallback fonts, subset copies of Noto Sans Arabic and Noto Sans Hebrew
+(`assets/fonts/`, SIL Open Font License, see `NOTO-OFL.txt`).
+
+Host tests in `gfx::text` cover:
+- Hebrew in right-to-left order;
+- Arabic joining (shaped glyphs differ from isolated forms);
+- mixed Latin and right-to-left lines;
+- mirrored brackets;
+- running with no fallback fonts;
+- the text scale;
+- a random-input fuzz.
+
+The QEMU suite also takes an Arabic screenshot: with ar-EG, the shelf tooltip and the bar are in Arabic.
+
+**Limitations:**
+- The window layout is not mirrored for right-to-left locales; only text runs are reordered.
+- There are no fonts for Indic or CJK scripts.
+
+## Keyboard layouts and dead keys
+
+`intl::layout` maps set-1 scancode positions to characters for us, gb, de, fr (AZERTY) and dvorak, including
+Shift and AltGr levels. HID usages are mapped to set-1 positions, so USB and PS/2 keyboards share one table.
+
+On every layout except us, the right Alt key is AltGr. Dead keys (acute, grave, circumflex, diaeresis and
+tilde) compose with the next letter. A dead key followed by a letter it does not compose with types both
+characters.
+
+The kernel (`kernel/src/keyboard.rs`) runs a single composer for PS/2 and USB, and `keyboard <layout>` switches
+the layout. The QEMU suite switches to de and types `say` followed by the y, [, = and e keys. The command line
+must then read `say züé`, which checks the Y/Z swap, the ü key and the acute dead key.
+
+## Unicode input method
+
+In the Terminal and in Find, Ctrl+U starts a Unicode entry:
+1. Type up to six hex digits; a small panel shows "U+…".
+2. Press Space or Enter to type the character. Backspace removes a digit; any other key cancels.
+
+For example, Ctrl+U 2 0 A C Space types €. The log records the code point (`ime: U+20AC typed`), not the
+surrounding text.
+
+The keyboard layout is saved with the other preferences and comes back at sign-in.
+
+**Not yet:** conversion input methods for CJK (candidate windows).

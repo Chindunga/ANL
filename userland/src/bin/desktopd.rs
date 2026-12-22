@@ -25,6 +25,16 @@ entry!(main);
 static FONT_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular-sub.ttf");
 static FONT_SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/Inter-SemiBold-sub.ttf");
 static FONT_MONO: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-Regular-sub.ttf");
+// Fallbacks for scripts Inter does not cover, shaped with rustybuzz (see `gfx/src/text.rs`; SIL OFL).
+static FONT_ARABIC: &[u8] = include_bytes!("../../../assets/fonts/NotoSansArabic-sub.ttf");
+static FONT_HEBREW: &[u8] = include_bytes!("../../../assets/fonts/NotoSansHebrew-sub.ttf");
+
+fn fonts() -> Fonts {
+    let mut f = Fonts::new(FONT_REGULAR, FONT_SEMIBOLD, FONT_MONO);
+    f.add_fallback(FONT_ARABIC);
+    f.add_fallback(FONT_HEBREW);
+    f
+}
 
 #[global_allocator]
 static ALLOC: UserHeap = UserHeap::empty();
@@ -124,7 +134,7 @@ extern "C" fn run() -> ! {
         let mut r = R::new(&bytes);
         let o = match Cmd::get(&mut r) {
             Some(c @ Cmd::Init { .. }) => {
-                desk = remote::make(&c, Fonts::new(FONT_REGULAR, FONT_SEMIBOLD, FONT_MONO), &mut p);
+                desk = remote::make(&c, fonts(), &mut p);
                 // Test images check every partial redraw against the previous picture (see `Desktop::render`).
                 if let Some(d) = desk.as_mut() { d.set_verify(cfg!(feature = "test-units")); }
                 desk.as_mut().map(|d| remote::apply(d, Cmd::IdleReset, &mut p, &pic))

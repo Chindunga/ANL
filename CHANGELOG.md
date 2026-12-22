@@ -2,6 +2,13 @@
 
 ## Unreleased (after 0.11.0)
 
+- Accessibility and localization (roadmap §11.4, [details](docs/ACCESSIBILITY.md)):
+  - an accessibility tree and a screen reader (captions and `reader:` log lines);
+  - Settings > Accessibility, with screen reader, text size, high contrast, reduce motion, language and keyboard;
+  - keyboard control of Settings > Appearance;
+  - the `intl` crate: six locales, message catalogs in five languages, and keyboard layouts with dead keys;
+  - Arabic and Hebrew text, shaped with rustybuzz and ordered with Unicode bidi, using Noto fallback fonts;
+  - new shell calls `a11y`, `locale` and `keyboard`.
 - [Gap checklist](docs/GAPS.md) comparing AuroraOS with mature kernels and operating systems.
 - Kernel ABI 1.2: blocking `msg_recv` with timeout and sender wake-up, `getrandom`, `kill`, `mem_shrink`. New test programs `msgwait` and `msgsend`.
 - QEMU `prism` test now covers the new calls: shrink, random bytes, timeout, wake-up and kill. `accessibility` and `app-permissions` tests pass on the new build. The app-permissions test needed a 1.5 second settle after `become admin`, because keys typed during the session change were lost twice in a row. I did not check whether 0.11.0 behaves the same.

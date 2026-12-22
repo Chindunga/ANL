@@ -149,3 +149,26 @@ mod policy_provider_tests {
         assert_eq!(apply_policy(&mut Missing, 1, decision()), Err(ProviderError::Unsupported));
     }
 }
+
+/// How the machine woke, as powerd judges it: the kernel reports what woke it (`source`, `WAKE_SRC_*`); an RTC
+/// alarm powerd set for maintenance (`maintenance_alarm`: an idle or lid sleep with `idlewake`) is a dark wake,
+/// which goes back to sleep unless someone uses the machine. A scheduled wake, a button or input is a full wake.
+pub fn wake_kind(reported: u64, source: u64, maintenance_alarm: bool) -> crate::types::WakeKind {
+    use crate::wire;
+    if reported == wire::WAKE_DARK || (source == wire::WAKE_SRC_RTC && maintenance_alarm) { crate::types::WakeKind::Dark } else { crate::types::WakeKind::Full }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::wake_kind;
+    use crate::types::WakeKind;
+    use crate::wire;
+    #[test]
+    fn only_maintenance_alarms_wake_dark() {
+        assert_eq!(wake_kind(wire::WAKE_FULL, wire::WAKE_SRC_RTC, true), WakeKind::Dark);
+        assert_eq!(wake_kind(wire::WAKE_FULL, wire::WAKE_SRC_RTC, false), WakeKind::Full);
+        assert_eq!(wake_kind(wire::WAKE_FULL, wire::WAKE_SRC_INPUT, true), WakeKind::Full);
+        assert_eq!(wake_kind(wire::WAKE_FULL, wire::WAKE_SRC_BUTTON, true), WakeKind::Full);
+        assert_eq!(wake_kind(wire::WAKE_DARK, wire::WAKE_SRC_UNKNOWN, false), WakeKind::Dark);
+    }
+}

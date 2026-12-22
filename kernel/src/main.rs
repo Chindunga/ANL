@@ -924,6 +924,23 @@ impl Host for Kernel {
         Ok(String::from("checking the drivers' suspend and resume (no sleep); see `power status`"))
     }
     fn power_status(&self) -> Vec<String> { power::status(self.hw.acpi.as_ref()) }
+    fn keyboard(&mut self, name: Option<&str>) -> Result<String, String> {
+        use aurora_gfx::intl::layout::Layout;
+        if let Some(n) = name {
+            let l = Layout::from_name(n).ok_or_else(|| format!("no layout {}", n))?;
+            keyboard::set_layout(l);
+            klog!("[ ok ] keyboard: layout {}", l.name());
+        }
+        Ok(String::from(keyboard::layout().name()))
+    }
+    fn locale(&mut self, tag: Option<&str>) -> Result<String, String> {
+        if let Some(t) = tag {
+            let l = aurora_gfx::intl::find(t).ok_or_else(|| format!("no locale {}", t))?;
+            rtc::set_locale(&l);
+            klog!("[ ok ] locale: {} ({})", l.tag, l.name);
+        }
+        Ok(String::from(rtc::locale().tag))
+    }
     fn power_inject(&mut self, a: &[&str]) -> Result<String, String> {
         if !TEST_SERIAL { return Err(String::from("power inject is only in test images")); }
         use pwrport::ipc::{self as w, Telemetry as T};
@@ -3061,6 +3078,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                     uusb::Role::Keyboard => {
                         for (u, m) in x.new_keys(&rep) {
                             if let Some(k) = hw::usb_key(u, m) { usb_keys.push(k); }
+                            if let Some(k) = keyboard::take_pending() { usb_keys.push(k); }
                         }
                     }
                     uusb::Role::Mouse => usb_motion.push((rep[1] as i8 as i32, rep[2] as i8 as i32, rep[0] & 1 != 0)),
@@ -3132,7 +3150,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         }
         if arch::idt::TICKS.load(Ordering::Relaxed) % 100 == 0 {
             let now = rtc::read().with_offset(TZ_OFFSET_MIN);
-            if now.minute != last_min { last_min = now.minute; desktop.set_clock(now.bar(), &mut session); session.s.fs.set_clock_all(now.epoch()); redraw = Redraw::Full; }
+            if now.minute != last_min || rtc::clock_stale() { last_min = now.minute; desktop.set_clock(now.bar(), &mut session); session.s.fs.set_clock_all(now.epoch()); redraw = Redraw::Full; }
         }
         watchdog::phase(watchdog::SERVICES);
         // User-mode shell: hand it typed lines and serve its calls.
@@ -3179,6 +3197,11 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         {
             let busy = session.player.is_some() || session.s.host.rec.is_some() || session.s.host.hw.hda.as_ref().is_some_and(|h| h.running());
             if let Some(l) = runtime_pm::hda_tick(busy) { serial::write_line(&l); }
+            // No protocol-3 powerd decides device power states: the kernel's built-in rules.
+            if runtime_pm::fallback_due(pwrport::deciding_devices()) {
+                serial::write_line("[warn] pm: no powerd decides device power states: the kernel's fallback rules apply");
+                for l in runtime_pm::suspend_unclaimed(&mut session.s.host.hw.pci) { serial::write_line(&l); }
+            }
         }
         // ACPI events (polled; see acpi_events).
         for ev in acpi_events::poll() {

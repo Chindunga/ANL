@@ -41,6 +41,10 @@ impl TermState {
     }
     /// Replaces the typed line; the cursor goes to its end.
     pub fn set_input(&mut self, s: String) { self.input = s; self.cursor = self.input.len(); }
+    /// How many characters the command line holds.
+    pub fn input_len(&self) -> usize { self.input.chars().count() }
+    /// Where the caret is, in characters from the start of the command line.
+    pub fn caret(&self) -> usize { self.input[..self.at()].chars().count() }
     pub fn take_input(&mut self) -> String { self.cursor = 0; core::mem::take(&mut self.input) }
     fn at(&self) -> usize { let mut c = self.cursor.min(self.input.len()); while !self.input.is_char_boundary(c) { c -= 1; } c }
     fn prev(&self, i: usize) -> usize { self.input[..i].char_indices().next_back().map_or(0, |(k, _)| k) }
@@ -516,7 +520,7 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
         f.draw_right(cv, Face::Regular, T_SMALL, x0 + cw, y + 15.0, &t, pal.ink3, 1.0);
     }
     if let Some(y) = g.files_y {
-        f.draw(cv, Face::Semibold, T_SECTION, x0, y + 16.0, "Files", pal.ink, 1.0, 0.0);
+        f.draw(cv, Face::Semibold, T_SECTION, x0, y + 16.0, crate::theme::tr("Files"), pal.ink, 1.0, 0.0);
         let hy2 = y + 44.0;
         for (label, cx, right) in [("NAME", x0 + 36.0, false), ("KIND", x0 + cw * 0.46, false), ("ACCESS", x0 + cw * 0.64, false), ("SIZE", x0 + cw - 12.0, true)] {
             if right { f.draw_right(cv, Face::Semibold, T_LABEL, cx, hy2, label, pal.ink3, 1.0); }
@@ -638,7 +642,7 @@ pub fn notes(cv: &mut Canvas, f: &mut Fonts, s: &NotesState, user: &str, acc: Co
     cv.stroke_rrect(0.0, 0.0, w, h, WIN_R, 1.0, if pal.dark { WHITE } else { BLACK }, 0.10);
     let hy = TITLE_H * 0.5;
     icons::app(cv, icons::AppIcon::Notes, 30.0, hy, 26.0);
-    let name = if s.path.is_empty() { String::from("Notes") } else { s.path.rsplit('/').next().unwrap_or("").to_string() };
+    let name = if s.path.is_empty() { String::from(crate::theme::tr("Notes")) } else { s.path.rsplit('/').next().unwrap_or("").to_string() };
     f.draw(cv, Face::Semibold, T_TITLE, 52.0, hy + 5.5, &name, pal.ink, 1.0, 0.0);
     controls(cv, w - 8.0, hy, pal.dark);
 
@@ -675,7 +679,9 @@ pub fn notes(cv: &mut Canvas, f: &mut Fonts, s: &NotesState, user: &str, acc: Co
 // ---------------------------------------------------------------- Settings
 
 #[derive(Default)]
-pub struct SettingsState { pub rows: Vec<(String, String)>, pub page: usize, pub perms: crate::sysui::PermsState, pub look: crate::sysui::LookState, pub health: Vec<crate::provider::Health> }
+pub struct SettingsState { pub rows: Vec<(String, String)>, pub page: usize, pub perms: crate::sysui::PermsState, pub look: crate::sysui::LookState, pub health: Vec<crate::provider::Health>,
+    /// Settings > Accessibility: its rows and the one the keyboard is on.
+    pub access: Vec<crate::sysui::AccessRow>, pub access_sel: usize }
 
 pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, admin: bool, acc: Color, pal: &Pal) {
     let (w, h) = (cv.w as f32, cv.h as f32);
@@ -683,12 +689,13 @@ pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, admin: bool, 
     cv.stroke_rrect(0.0, 0.0, w, h, WIN_R, 1.0, if pal.dark { WHITE } else { BLACK }, 0.10);
     let hy = TITLE_H * 0.5;
     icons::app(cv, icons::AppIcon::Settings, 30.0, hy, 25.0);
-    f.draw(cv, Face::Semibold, T_TITLE, 51.0, hy + 5.5, "Settings", pal.ink, 1.0, 0.0);
+    f.draw(cv, Face::Semibold, T_TITLE, 51.0, hy + 5.5, crate::theme::tr("Settings"), pal.ink, 1.0, 0.0);
     controls(cv, w - 8.0, hy, pal.dark);
     crate::sysui::settings_tabs(cv, f, s.page, acc, pal);
     if s.page == 1 { crate::sysui::permissions(cv, f, &s.perms, admin, acc, pal); return; }
     if s.page == 2 { crate::sysui::appearance(cv, f, &s.look, pal.dark, acc, pal); return; }
     if s.page == 3 { crate::sysui::status(cv, f, &s.health, acc, pal); return; }
+    if s.page == 4 { crate::sysui::accessibility(cv, f, &s.access, s.access_sel, acc, pal); return; }
     let top = TITLE_H + 38.0;
 
     // Hero card.
@@ -752,7 +759,7 @@ pub fn player(cv: &mut Canvas, f: &mut Fonts, s: &PlayerState, acc: Color) {
     cv.stroke_rrect(0.0, 0.0, w, h, WIN_R, 1.0, WHITE, 0.08);
     let hy = TITLE_H * 0.5;
     icons::app(cv, icons::AppIcon::Player, 28.0, hy, 25.0);
-    let title = if s.title.is_empty() { "Player" } else { s.title.as_str() };
+    let title = if s.title.is_empty() { crate::theme::tr("Player") } else { s.title.as_str() };
     f.draw(cv, Face::Semibold, T_TITLE, 50.0, hy + 5.5, title, ON_GLASS, 1.0, 0.0);
     controls(cv, w - 8.0, hy, true);
 

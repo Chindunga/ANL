@@ -77,6 +77,10 @@ pub trait Host {
     /// `power check`: every driver with the power contract suspends and resumes, without a sleep.
     fn power_check(&mut self) -> Result<String, String> { Err(String::from("no driver power contract on this host")) }
     /// `power inject ...` (test images): a made-up sensor reading for the power policy, flagged as such.
+    /// The keyboard layout: sets it when `name` is given; answers the layout now in use.
+    fn keyboard(&mut self, _name: Option<&str>) -> Result<String, String> { Err(String::from("keyboard layouts are not supported on this host")) }
+    /// The locale the system clock and console use: sets it when `tag` is given; answers its tag.
+    fn locale(&mut self, _tag: Option<&str>) -> Result<String, String> { Ok(String::from("en-US")) }
     fn power_inject(&mut self, _args: &[&str]) -> Result<String, String> { Err(String::from("power inject is not supported on this host")) }
     /// Sleep support and history, for `power status`.
     fn power_status(&self) -> Vec<String> { Vec::new() }
@@ -383,6 +387,21 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         self.fails = 0;
         self.index_dirty = true;
         Ok(())
+    }
+
+    /// Where a person's accessibility and language choices are kept (one `key value` per line).
+    pub const PREFS: &'static str = ".aura-prefs";
+
+    /// Remembers one accessibility or language choice for the signed-in person (best effort: a full or
+    /// read-only volume leaves the choice for this session only).
+    fn save_pref(&mut self, key: &str, value: &str) {
+        let c = self.cred();
+        let path = format!("{}/{}", self.me.home.trim_end_matches('/'), Self::PREFS);
+        let old = self.fs.read_file(&c, &path).ok().map(|d| String::from_utf8_lossy(&d).into_owned()).unwrap_or_default();
+        let mut text: String = old.lines().filter(|l| l.split(' ').next() != Some(key) && !l.trim().is_empty()).take(32)
+            .map(|l| format!("{}\n", l)).collect();
+        text.push_str(&format!("{} {}\n", key, value));
+        let _ = self.fs.write_file(&c, &path, text.as_bytes(), false);
     }
 
     pub fn cred(&self) -> Cred { Cred { uid: self.me.uid, admin: self.me.admin } }
@@ -1014,6 +1033,64 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 Some("light") => { out.push(format!("{}appearance: light", style::OK)); r.effects.push(Effect::Theme(false)); }
                 Some("dark") => { out.push(format!("{}appearance: dark", style::OK)); r.effects.push(Effect::Theme(true)); }
                 Some(_) => out.push(err(name, "use light or dark")),
+            },
+            A11Y => {
+                let (k, v) = match (a.first().copied(), a.get(1).copied()) {
+                    (None, _) | (Some("status"), _) => ("status", ""),
+                    (Some("tree"), _) => ("tree", ""),
+                    (Some(k @ ("reader" | "contrast")), Some(v @ ("on" | "off"))) => (k, v),
+                    (Some("text"), Some(v)) => ("text", v),
+                    (Some("motion"), Some(v @ ("reduce" | "full"))) => ("motion", v),
+                    _ => { out.push(err(name, "usage: a11y [status|tree] | a11y reader on|off | a11y text 100..200 | a11y contrast on|off | a11y motion reduce|full")); return; }
+                };
+                if k == "text" && !v.trim_end_matches('%').parse::<u16>().is_ok_and(|t| (100..=200).contains(&t)) {
+                    out.push(err(name, "text size is 100 to 200 (percent)")); return;
+                }
+                if !matches!(k, "status" | "tree") { self.save_pref(k, v.trim_end_matches('%')); }
+                r.effects.push(Effect::Access(String::from(k), String::from(v)));
+            }
+            LOCALE => match a.first().copied() {
+                None => {
+                    let cur = self.host.locale(None).unwrap_or_default();
+                    out.push(format!("{}locale: {}", style::OK, cur));
+                    for l in aurora_gfx::intl::LOCALES.iter() {
+                        let sample = l.bar_clock(0, 22, 12, 14, 5);
+                        out.push(format!("  {} {:<6} {:<22} {}  {}", if l.tag == cur { "*" } else { " " }, l.tag, l.name, l.int(1234567), sample));
+                    }
+                }
+                Some(tag) => match aurora_gfx::intl::find(tag) {
+                    None => out.push(err(name, format!("no locale {}; `locale` lists them", tag))),
+                    Some(l) => match self.host.locale(Some(l.tag)) {
+                        Ok(_) => {
+                            self.save_pref("locale", l.tag);
+                            let out = &mut r.lines;
+                            out.push(format!("{}locale: {} ({})", style::OK, l.name, l.tag));
+                            r.effects.push(Effect::Access(String::from("locale"), String::from(l.tag)));
+                        }
+                        Err(e) => out.push(err(name, e)),
+                    },
+                },
+            },
+            KEYBOARD => match a.first().copied() {
+                None => match self.host.keyboard(None) {
+                    Ok(cur) => {
+                        out.push(format!("{}keyboard: {}", style::OK, cur));
+                        for (_, id, label) in aurora_gfx::intl::layout::LAYOUTS.iter() { out.push(format!("  {} {:<7} {}", if *id == cur { "*" } else { " " }, id, label)); }
+                    }
+                    Err(e) => out.push(err(name, e)),
+                },
+                Some(n) => match aurora_gfx::intl::layout::Layout::from_name(n) {
+                    None => out.push(err(name, format!("no layout {}; `keyboard` lists them", n))),
+                    Some(_) => match self.host.keyboard(Some(n)) {
+                        Ok(now) => {
+                            self.save_pref("keyboard", &now);
+                            let out = &mut r.lines;
+                            out.push(format!("{}keyboard: {}", style::OK, now));
+                            r.effects.push(Effect::Access(String::from("keyboard"), now));
+                        }
+                        Err(e) => out.push(err(name, e)),
+                    },
+                },
             },
             VAULT if a.first() == Some(&"rotate") => {
                 if !self.need(a, 2, name, r) { return; }

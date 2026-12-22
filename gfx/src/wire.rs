@@ -164,13 +164,14 @@ impl Wire for Effect {
             Effect::Notify(a, b, c) => { w.u8(8); a.put(w); b.put(w); c.put(w); }
             Effect::Theme(d) => { w.u8(9); d.put(w); }
             Effect::Visual(n, on) => { w.u8(10); n.put(w); on.put(w); }
+            Effect::Access(k, v) => { w.u8(11); k.put(w); v.put(w); }
         }
     }
     fn get(r: &mut R) -> Option<Self> {
         Some(match r.u8()? {
             0 => Effect::OpenApp(r.get()?), 1 => Effect::OpenFolder(r.get()?), 2 => Effect::OpenFile(r.get()?), 3 => Effect::Close(r.get()?),
             4 => Effect::Clear, 5 => Effect::Windows, 6 => Effect::UserChanged, 7 => Effect::Lock,
-            8 => Effect::Notify(r.get()?, r.get()?, r.get()?), 9 => Effect::Theme(r.get()?), 10 => Effect::Visual(r.get()?, r.get()?),
+            8 => Effect::Notify(r.get()?, r.get()?, r.get()?), 9 => Effect::Theme(r.get()?), 10 => Effect::Visual(r.get()?, r.get()?), 11 => Effect::Access(r.get()?, r.get()?),
             _ => return None,
         })
     }

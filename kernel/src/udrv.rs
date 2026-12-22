@@ -817,9 +817,12 @@ impl Drivers {
             let Some((_, e, elf)) = best else {
                 log(format!("[warn] drivers: no staged package for network adapter {} ({:04x}:{:04x})", dev.slot(), dev.vendor, dev.device));
                 // Unclaimed after all: runtime power management puts it to sleep like any other unclaimed device.
-                dev.driver = "";
-                for l in crate::runtime_pm::suspend_unclaimed(core::slice::from_mut(dev)) { log(l); }
-                if dev.driver.is_empty() { dev.driver = "no driver package"; }
+                dev.driver = "no driver package";
+                if !crate::pwrport::device_changed(dev) && crate::runtime_pm::fallback_ran() {
+                    dev.driver = "";
+                    for l in crate::runtime_pm::suspend_unclaimed(core::slice::from_mut(dev)) { log(l); }
+                    if dev.driver.is_empty() { dev.driver = "no driver package"; }
+                }
                 continue;
             };
             let mut r = Running { entry: e.clone(), image: elf.clone(), slot: dev.slot(), pid: 0, restarts: 0, dev: dev.clone() };

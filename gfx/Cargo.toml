@@ -7,6 +7,9 @@ description = "Aurora design language: software renderer, text, icons and deskto
 [dependencies]
 libm = "0.2"
 fontdue = { version = "0.9", default-features = false, features = ["hashbrown"] }
+rustybuzz = { version = "0.20", default-features = false }
+unicode-bidi = { version = "0.3", default-features = false, features = ["hardcoded-data"] }
 udsp = { path = "../udsp" }
+intl = { package = "aurora-intl", path = "../intl" }
 apppkg = { path = "../apppkg" }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }

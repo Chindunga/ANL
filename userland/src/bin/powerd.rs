@@ -23,6 +23,7 @@ use ipc::{Ctl, Event, Out};
 use powercore::{Action, AckToken, AssertKind, Config, PowerCore, PowerError, PowerEvent, PowerSource, Phase, SleepReason, State, WakeKind};
 use powercore::emergency::{Emergency, Step};
 use powercore::graph::{NodeId, PowerGraph};
+use powercore::devpm::DevicePm;
 use powercore::provider::{self as prov, AckOutcome, MechState, Orchestrator, Request};
 use powercore::telemetry::{self as tele, Store};
 entry!(main);
@@ -106,6 +107,13 @@ struct Daemon {
     devices: Vec<(u32, u32, u64, String)>,
     graph: PowerGraph,
     nodes: Vec<(u32, NodeId)>,
+    /// Protocol 3: per-device runtime power management decisions, and the policy's switch for them.
+    devpm: DevicePm,
+    runtime_pm: bool,
+    /// The alarm of the sleep in progress is a maintenance alarm (its wake is dark).
+    maintenance_alarm: bool,
+    /// A dark wake is in progress: the display is asked to stay blank.
+    dark_display: bool,
     last_wake: u64,
     sleep_failed: bool,
     summary_at: u64,
@@ -154,6 +162,8 @@ impl Daemon {
 
     fn ask_sleep(&mut self, r: u64, secs: u64, why: &str) {
         self.asked = true;
+        // An alarm for an idle or lid sleep is for maintenance: that wake is dark. A schedule or request is not.
+        self.maintenance_alarm = secs > 0 && r != ipc::REASON_REQUESTED;
         self.emit(ipc::OUT_SLEEP, 0, 0, r, secs, why);
     }
 
@@ -191,16 +201,27 @@ impl Daemon {
                 let hooks = self.core.hooks();
                 Line::new().s("powerd: sleep notice (").s(if why.is_empty() { ipc::reason_text(e.a) } else { why }).s("), telling ").u(hooks as u64).s(" client(s)").say();
                 self.notice = Some((e.token, now, hooks));
+                if !self.asked { self.maintenance_alarm = false; }
                 self.core.on_event(now, PowerEvent::WillSleep { token: AckToken(e.token), reason: reason(e.a) });
             }
             ipc::EV_CAN_SLEEP => self.core.on_event(now, PowerEvent::CanSleep { token: AckToken(e.token) }),
             ipc::EV_WILL_POWER_ON => self.core.on_event(now, PowerEvent::WillPowerOn),
             ipc::EV_HAS_POWERED_ON => {
-                let wake = if e.a == ipc::WAKE_DARK { WakeKind::Dark } else { WakeKind::Full };
+                let wake = powercore::platform::wake_kind(e.a, e.b, self.maintenance_alarm);
+                self.maintenance_alarm = false;
+                if wake == WakeKind::Dark { Line::new().s("powerd: maintenance wake (dark): back to sleep unless someone uses the machine").say(); }
+                self.dark_display = wake == WakeKind::Dark;
                 self.last_wake = e.b;
                 if e.b == ipc::WAKE_SRC_NOT_SLEPT { self.sleep_failed = true; } else { self.emerg.woke(now); }
                 Line::new().s("powerd: wake source: ").s(ipc::wake_source_text(e.b)).say();
                 self.core.on_event(now, PowerEvent::HasPoweredOn { wake });
+                if self.dark_display {
+                    // Nobody is looking: the display blanks after a second without input.
+                    let mut p = self.core.policy_decision();
+                    p.display_idle_ms = 1000;
+                    let reqs = self.orch.decide(now, p);
+                    self.send_requests(reqs);
+                }
                 self.asked = false;
                 self.last_activity = now;
                 Line::new().s("powerd: awake; told ").u(self.core.hooks() as u64).s(" client(s)").say();
@@ -209,6 +230,13 @@ impl Daemon {
                 self.last_activity = now;
                 self.asked = false;
                 self.core.on_event(now, PowerEvent::UserActivity);
+                if self.dark_display {
+                    // Someone is here: a full wake, with the policy's own display timeout.
+                    self.dark_display = false;
+                    Line::new().s("powerd: input during the maintenance wake: fully awake").say();
+                    let reqs = self.orch.decide(now, self.core.policy_decision());
+                    self.send_requests(reqs);
+                }
             }
             ipc::EV_SOURCE => self.core.on_event(now, PowerEvent::PowerSourceChanged(if e.a == 1 { PowerSource::Battery } else { PowerSource::Ac })),
             ipc::EV_CLOCK => {
@@ -253,12 +281,30 @@ impl Daemon {
                 else { Line::new().s("powerd: provider ").u(e.client as u64).s(" generation ").u(e.a).s(": ").s(prov::result_text(res)).say(); }
             }
             ipc::EV_PROVIDER_LOST => self.orch.lost(now, e.client),
-            ipc::EV_DEVICE if self.devices.len() < ipc::DEVICES_MAX && !self.devices.iter().any(|d| d.0 == e.client) => {
+            ipc::EV_DEVICE => {
                 let name = String::from(ipc::name_text(&e.name));
-                let parent = self.nodes.iter().find(|n| n.0 == e.a as u32).map(|n| n.1);
-                // D3hot-capable devices have states 0..=3; others only on (0).
-                if let Ok(id) = self.graph.add(&name, parent, if e.b & ipc::DS_PM != 0 { 3 } else { 0 }) { self.nodes.push((e.client, id)); }
-                self.devices.push((e.client, e.a as u32, e.b, name));
+                let known = self.devices.iter().position(|d| d.0 == e.client);
+                match known {
+                    // Announced again: its flags changed (a driver went away or came).
+                    Some(i) => self.devices[i].2 = e.b,
+                    None if self.devices.len() < ipc::DEVICES_MAX => {
+                        let parent = self.nodes.iter().find(|n| n.0 == e.a as u32).map(|n| n.1);
+                        // D3hot-capable devices have states 0..=3; others only on (0).
+                        if let Ok(id) = self.graph.add(&name, parent, if e.b & ipc::DS_PM != 0 { 3 } else { 0 }) { self.nodes.push((e.client, id)); }
+                        self.devices.push((e.client, e.a as u32, e.b, name.clone()));
+                    }
+                    None => return,
+                }
+                let battery = self.core.source() == PowerSource::Battery;
+                if let Some(x) = self.devpm.device(now, e.client, e.b, &name, self.runtime_pm, battery) { self.send_devices(alloc::vec![x]); }
+            }
+            ipc::EV_DEVICE_ACK => {
+                if !self.devpm.ack(e.client, e.token, e.a, e.b) { Line::new().s("powerd: device answer refused (nothing pending) for ").h(e.client as u64).say(); }
+                else {
+                    let name = self.devpm.devices().iter().find(|d| d.id == e.client).map(|d| d.name.clone()).unwrap_or_default();
+                    Line::new().s("powerd: device ").s(&name).s(": ").s(powercore::devpm::result_name(e.a)).s(if e.b & ipc::DS_SUSPENDED != 0 { ", in D3hot" } else { ", in D0" }).say();
+                }
+                self.dirty = true;
             }
             _ => {}
         }
@@ -282,6 +328,17 @@ impl Daemon {
             o.text = r.values.encode();
             self.emit_raw(o);
         }
+    }
+
+    /// Protocol 3: device decisions to the kernel.
+    fn send_devices(&mut self, xs: Vec<powercore::devpm::Send>) {
+        for (id, token, act) in xs {
+            let (a, b) = act.wire();
+            let name = self.devpm.devices().iter().find(|d| d.id == id).map(|d| d.name.clone()).unwrap_or_default();
+            Line::new().s("powerd: device ").s(&name).s(": ").s(&act.text()).say();
+            self.emit_raw(Out { kind: ipc::OUT_DEVICE, client: id, token, a, b, text: [0; ipc::NAME] });
+        }
+        self.dirty = true;
     }
 
     fn emit_raw(&mut self, o: Out) {
@@ -397,6 +454,10 @@ impl Daemon {
                         .s("%, runtime device PM ").s(if p.runtime_device_pm { "on" } else { "off" }).s(", display idle ").s(&secs(p.display_idle_ms)).say();
                     let reqs = self.orch.decide(now, p);
                     self.send_requests(reqs);
+                    self.runtime_pm = p.runtime_device_pm;
+                    let battery = self.core.source() == PowerSource::Battery;
+                    let xs = self.devpm.replan(now, self.runtime_pm, battery);
+                    self.send_devices(xs);
                 }
                 Action::Anomaly(w) => { Line::new().s("powerd: ").s(w).say(); }
             }
@@ -489,6 +550,8 @@ impl Daemon {
                 self.devices.len(), count(ipc::DS_PM), count(ipc::DS_WAKE), count(ipc::DS_SUSPENDED), count(ipc::DS_CONTRACT), count(ipc::DS_BRIDGE)));
             if !order.is_empty() { t.push_str(&format!("devices    suspend order (children first): {}\n", order.join(", "))); }
         }
+        for l in self.devpm.lines() { t.push_str(&l); t.push('\n'); }
+        if self.devpm.refused_acks > 0 { t.push_str(&format!("devpm      {} device answer(s) refused\n", self.devpm.refused_acks)); }
         t.push_str(&format!("wake       last wake source: {}\n", ipc::wake_source_text(self.last_wake)));
         for h in self.orch.history.iter().rev().take(8) { t.push_str(&format!("transition {}\n", h)); }
         for a in audit.iter().take(24) {
@@ -530,7 +593,7 @@ fn main() -> i32 {
     let now = uptime_ms();
     let core = PowerCore::new(Config::default(), now, PowerSource::Ac);
     let mut d = Daemon { core, out, status, hooks: BTreeSet::new(), platform_mask: 0,
-        tele: Store::new(), orch: Orchestrator::new(now.max(1)), emerg: Emergency::new(), devices: Vec::new(), graph: PowerGraph::new(), nodes: Vec::new(),
+        tele: Store::new(), orch: Orchestrator::new(now.max(1)), emerg: Emergency::new(), devices: Vec::new(), graph: PowerGraph::new(), nodes: Vec::new(), devpm: DevicePm::new(now), runtime_pm: true, maintenance_alarm: false, dark_display: false,
         last_wake: 0, sleep_failed: false, summary_at: now,
         idle_min: 0, idle_wake: 0, last_activity: now, asked: false,
         schedule: None, minute: u64::MAX, fired: u64::MAX, notice: None, last: String::new(), sleeps: 0, timeouts: 0, dirty: true };
@@ -554,10 +617,12 @@ fn main() -> i32 {
         d.safety(now);
         d.actions(now);
         d.idle(now);
+        let resend = d.devpm.due(now);
+        if !resend.is_empty() { d.send_devices(resend); }
         // The status shows ages and countdowns: refresh it every few seconds as well.
         if now >= status_at { status_at = now + 5_000; d.dirty = true; }
         d.publish(now);
-        let next = d.core.next_deadline().into_iter().chain(d.orch.next_deadline()).min().map_or(1000, |t| t.saturating_sub(now).clamp(1, 1000));
+        let next = d.core.next_deadline().into_iter().chain(d.orch.next_deadline()).chain(d.devpm.next_deadline()).min().map_or(1000, |t| t.saturating_sub(now).clamp(1, 1000));
         let _ = msg_recv_wait(&mut b, next);
     }
 }
