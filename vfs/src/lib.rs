@@ -46,6 +46,8 @@ pub const MEDIA: &str = "/media";
 /// The only files the system writes on a boot partition (mounted read-only): the screen-mode setting the kernel
 /// reads before it chooses the mode.
 pub const BOOT_SETTINGS: &[&str] = &["/aurora/display.conf"];
+/// Where a trial boot proves it ran healthily to the A/B boot selector (see boot-selector, `healthy`).
+pub const BOOT_HEALTH: &str = "/aurora/slots/health";
 /// Saved access rules, one line per volume: `<key> everyone|admin|user:<uid>`.
 pub const VOLUMES_FILE: &str = "/etc/aura/volumes";
 
@@ -456,6 +458,18 @@ impl<D: BlockDevice> Vfs<D> {
             None => match v.remove(path) { Ok(()) | Err(FsError::NotFound) => {}, Err(e) => return Err(e) },
         }
         v.sync()
+    }
+
+    /// Writes the boot selector's trial health proof (`BOOT_HEALTH`) on the read-only boot partition that holds
+    /// the A/B slots. Kernel only: no shell call reaches it. Returns the mount's name.
+    pub fn write_boot_health(&mut self, data: &[u8]) -> Result<String> {
+        let i = self.mounts.iter_mut().position(|m| m.ro && m.vol.stat("/aurora/slots").is_ok_and(|e| e.dir))
+            .ok_or(FsError::NotFound)?;
+        let v = &mut self.mounts[i].vol;
+        if v.read_only() { return Err(FsError::ReadOnly); }
+        v.write(BOOT_HEALTH, data, false)?;
+        v.sync()?;
+        Ok(self.mounts[i].name.clone())
     }
 
     /// Syncs and detaches a volume.

@@ -92,7 +92,7 @@ with tempfile.TemporaryDirectory(prefix="aurora-ab-") as tmp:
         assert data[4:14] == struct.pack(">HQ", 8, 1), data.hex()
         tpm_cmd(0x145, b"\0\0")  # TPM2_Shutdown(CLEAR)
 
-    def vm(want, prompt=False, with_tpm=True, refuses=False):
+    def vm(want, prompt=False, with_tpm=True, refuses=False, serial_want=None):
         serial = work / "serial.log"
         debug = work / "selector.log"
         monitor = work / "monitor"
@@ -117,7 +117,7 @@ with tempfile.TemporaryDirectory(prefix="aurora-ab-") as tmp:
                     "-device", "tpm-tis,tpmdev=tpm0"]
         proc = subprocess.Popen(cmd)
         try:
-            deadline = time.monotonic() + 90
+            deadline = time.monotonic() + (150 if serial_want else 90)
             d = s = ""
             while time.monotonic() < deadline and proc.poll() is None:
                 d = debug.read_text(errors="replace") if debug.exists() else ""
@@ -132,24 +132,26 @@ with tempfile.TemporaryDirectory(prefix="aurora-ab-") as tmp:
                     assert "booting confirmed" not in d and "trial " not in d and "First frame presented" not in s
                     print(want, flush=True)
                     return d, s
-                if want in d and "First frame presented" in s:
+                if want in d and "First frame presented" in s and (serial_want is None or serial_want in s):
                     if args.secure:
                         assert "UEFI Secure Boot reported enabled (user mode)" in s
                     assert "[ ok ] aurafs: formatted" in s or "[ ok ] aurafs: mounted" in s, s
                     print(want, flush=True)
                     return d, s
                 time.sleep(0.05)
+            # AB_SERIAL_DUMP=<file> keeps the whole serial log of a failed boot (the error shows only its tail).
+            if os.environ.get("AB_SERIAL_DUMP"): Path(os.environ["AB_SERIAL_DUMP"]).write_text(s)
             raise RuntimeError(f"{want!r} not observed\nselector:\n{d}\nserial tail:\n{s[-2200:]}")
         finally:
             if proc.poll() is None:
                 proc.terminate()
                 proc.wait(timeout=10)
 
-    def boot(want, prompt=False, state=tpm_state, refuses=False):
+    def boot(want, prompt=False, state=tpm_state, refuses=False, serial_want=None):
         if state is None:
             return vm(want, prompt, False, refuses)
         with emulator(state):
-            return vm(want, prompt, True, refuses)
+            return vm(want, prompt, True, refuses, serial_want)
 
     boot("TPM floor unavailable", state=None, refuses=True)
     empty = work / "empty-tpm"
@@ -191,23 +193,55 @@ with tempfile.TemporaryDirectory(prefix="aurora-ab-") as tmp:
     subprocess.run(["mcopy", "-i", esp, saved, "::/aurora/slots/b.efi"], check=True, env=env)
     boot("booting confirmed B generation 2")
 
-    # Place a generation-3 manifest beside the wrong same-size image.
     a = work / "a.efi"
-    b = work / "bad.efi"
     env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
     esp = f"{media}@@1M"
     subprocess.run(["mcopy", "-i", esp, "::/aurora/slots/a.efi", a], check=True, env=env)
-    altered = bytearray(a.read_bytes())
-    altered[-1] ^= 1
-    b.write_bytes(altered)
-    manifest = work / "new.man"
     seed = work / "lab.seed"
     seed.touch(mode=0o600)
     seed.write_bytes(bytes(32))
-    subprocess.run(["cargo", "run", "-q", "--locked", "--offline", "-p", "aurora-sign",
-                    "--bin", "aurora-update", "--", "sign", seed, "3", a, manifest], check=True)
-    for src, dst in ((manifest, "a.man"), (b, "a.efi")):
+
+    def sign(generation, image, out):
+        subprocess.run(["cargo", "run", "-q", "--locked", "--offline", "-p", "aurora-sign",
+                        "--bin", "aurora-update", "--", "sign", seed, str(generation), image, out], check=True)
+
+    # Automatic confirmation: a generation-3 trial that runs healthily writes its proof, and the next start
+    # confirms it without the C key (the TPM floor moves by exactly one).
+    manifest = work / "gen3.man"
+    sign(3, a, manifest)
+    subprocess.run(["mcopy", "-o", "-i", esp, manifest, "::/aurora/slots/a.man"], check=True, env=env)
+    d, serial = boot("trial A generation 3", serial_want="update: trial boot healthy")
+    assert "health proof written to /media/" in serial, serial[-2000:]
+    d, _ = boot("confirmed A generation 3")
+    assert "trial A generation 3 proved healthy; confirming" in d and "press C" not in d, d
+    d, _ = boot("booting confirmed A generation 3")
+    assert "TPM floor 3" in d and "trial " not in d, d
+
+    # A forged proof does not confirm: a generation-4 trial stopped before it proved itself, then a proof
+    # written by hand. The trial had its one boot; the confirmed slot starts and the floor stays.
+    manifest = work / "gen4.man"
+    sign(4, a, manifest)
+    subprocess.run(["mcopy", "-o", "-i", esp, manifest, "::/aurora/slots/b.man"], check=True, env=env)
+    subprocess.run(["mcopy", "-o", "-i", esp, a, "::/aurora/slots/b.efi"], check=True, env=env)
+    d, serial = boot("trial B generation 4")
+    assert "update: trial boot healthy" not in serial
+    forged = work / "forged"
+    forged.write_bytes(bytes(range(32)))
+    subprocess.run(["mcopy", "-o", "-i", esp, forged, "::/aurora/slots/health"], check=True, env=env)
+    d, _ = boot("booting confirmed A generation 3")
+    assert "proved healthy" not in d and "TPM floor 3" in d, d
+    d, _ = boot("booting confirmed A generation 3")
+    assert "trial B" not in d, d
+
+    # Place a generation-5 manifest beside the wrong same-size image.
+    b = work / "bad.efi"
+    altered = bytearray(a.read_bytes())
+    altered[-1] ^= 1
+    b.write_bytes(altered)
+    manifest = work / "gen5.man"
+    sign(5, a, manifest)
+    for src, dst in ((manifest, "b.man"), (b, "b.efi")):
         subprocess.run(["mcopy", "-o", "-i", esp, src, f"::/aurora/slots/{dst}"], check=True, env=env)
-    d, _ = boot("booting confirmed B generation 2")
-    assert "inactive A rejected: SECURITY_VIOLATION" in d, d
-    print("TPM-backed A/B rollback protection passed in QEMU/OVMF with swtpm")
+    d, _ = boot("booting confirmed A generation 3")
+    assert "inactive B rejected: SECURITY_VIOLATION" in d, d
+    print("TPM-backed A/B rollback protection and automatic trial confirmation passed in QEMU/OVMF with swtpm")

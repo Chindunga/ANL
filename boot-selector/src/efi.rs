@@ -15,6 +15,11 @@ const MAX_IMAGE: usize = 32 * 1024 * 1024;
 const VENDOR: runtime::VariableVendor = runtime::VariableVendor(guid!("b8792d84-9621-4419-8034-d3655b067e9c"));
 const NAME: &CStr16 = cstr16!("AuroraBootState1");
 const MAGIC: &[u8; 8] = b"AURABST1";
+/// The current trial's secret: boot-services access only, so the running system can never read it.
+const NONCE_NAME: &CStr16 = cstr16!("AuroraTrialNonce1");
+/// Where a healthy trial writes SHA-256("aurora-trial-health-v1" || secret) (kernel/src/trial.rs).
+const HEALTH: &CStr16 = cstr16!("\\aurora\\slots\\health");
+const TRIAL_PREFIX: &[u8] = b"aurora-trial-v1 ";
 type EfiResult<T> = Result<T, Status>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -142,6 +147,74 @@ fn start(child: Handle) -> EfiResult<()> {
     boot::start_image(child).map_err(|e| e.status())
 }
 
+/// A fresh trial secret from the TPM's generator, mixed with the firmware's RNG when it has one; none means the
+/// trial is confirmed by hand only.
+fn new_nonce(tpm: &mut Floor) -> Option<[u8; 32]> {
+    use uefi::proto::rng::Rng;
+    let mut n = tpm.random().ok()?;
+    let fw = boot::get_handle_for_protocol::<Rng>().ok()
+        .and_then(|h| boot::open_protocol_exclusive::<Rng>(h).ok())
+        .and_then(|mut rng| { let mut b = [0u8; 32]; rng.get_rng(None, &mut b).ok().map(|_| b) });
+    if let Some(mut b) = fw {
+        n = aurora_crypto::sha256(&[b"aurora-trial-nonce-v1", &n, &b]);
+        b.fill(0);
+    }
+    (n != [0; 32]).then_some(n)
+}
+
+fn esp_root() -> EfiResult<Directory> {
+    let mut fs = boot::get_image_file_system(boot::image_handle()).map_err(|e| e.status())?;
+    fs.open_volume().map_err(|e| e.status())
+}
+
+/// Forgets the trial's secret and any proof: a trial gets one chance to prove itself.
+fn forget_trial() {
+    let _ = runtime::set_variable(NONCE_NAME, &VENDOR, State::attributes(), &[]);
+    if let Ok(mut root) = esp_root() {
+        if let Ok(f) = root.open(HEALTH, FileMode::ReadWrite, FileAttribute::empty()) {
+            if let Some(f) = f.into_regular_file() { let _ = f.delete(); }
+        }
+    }
+}
+
+/// Arms automatic confirmation for the trial about to start: keeps a fresh secret where only boot services can
+/// read it and hands it to the trial image in its load options. Without a secret the trial still runs.
+fn arm_trial(child: Handle, tpm: &mut Floor) {
+    forget_trial();
+    let Some(mut n) = new_nonce(tpm) else {
+        say(format_args!("Aurora A/B: no random source for the trial secret; the trial must be confirmed with C"));
+        return;
+    };
+    if runtime::set_variable(NONCE_NAME, &VENDOR, State::attributes(), &n).is_err() {
+        say(format_args!("Aurora A/B: could not keep the trial secret; the trial must be confirmed with C"));
+        n.fill(0);
+        return;
+    }
+    let mut opt = Vec::with_capacity(TRIAL_PREFIX.len() + 64);
+    opt.extend_from_slice(TRIAL_PREFIX);
+    for b in n { for d in [b >> 4, b & 15] { opt.push(if d < 10 { b'0' + d } else { b'a' + d - 10 }); } }
+    n.fill(0);
+    // The trial kernel reads and wipes the options before it leaves boot services; they must outlive this call.
+    let opt = opt.leak();
+    match boot::open_protocol_exclusive::<LoadedImage>(child) {
+        Ok(mut li) => unsafe { li.set_load_options(opt.as_ptr(), opt.len() as u32); },
+        Err(e) => say(format_args!("Aurora A/B: could not hand the trial its secret ({:?}); the trial must be confirmed with C", e.status())),
+    }
+}
+
+/// True when the trial proved it ran healthily: its proof matches the secret kept for it.
+fn healthy() -> bool {
+    let mut n = [0u8; 32];
+    let Ok((got, attr)) = runtime::get_variable(NONCE_NAME, &VENDOR, &mut n) else { return false };
+    if got.len() != 32 || attr != State::attributes() { return false; }
+    let want = aurora_crypto::sha256(&[b"aurora-trial-health-v1", &n]);
+    n.fill(0);
+    let Ok(mut root) = esp_root() else { return false };
+    let Ok(proof) = read(&mut root, HEALTH, 32) else { return false };
+    // Constant-time compare.
+    proof.len() == 32 && proof.iter().zip(want.iter()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
+}
+
 fn confirmation_requested() -> bool {
     say(format_args!("Aurora A/B: press C to confirm the previously tried image"));
     for _ in 0..30 {
@@ -166,7 +239,9 @@ fn select(key: &[u8; 32]) -> EfiResult<()> {
     let other = state.active.other();
     match verified(other, key) {
         Ok((id, bytes)) if floor.checked_add(1) == Some(id.generation) => {
-            if state.attempted == Some(id) && confirmation_requested() {
+            let auto = state.attempted == Some(id) && healthy();
+            if auto { say(format_args!("Aurora A/B: trial {other:?} generation {} proved healthy; confirming", id.generation)); }
+            if state.attempted == Some(id) && (auto || confirmation_requested()) {
                 // Firmware must authenticate the PE image before the floor moves.
                 let child = prepare(bytes)?;
                 let result = tpm.advance(floor, id.generation).and_then(|_| {
@@ -176,9 +251,12 @@ fn select(key: &[u8; 32]) -> EfiResult<()> {
                     let _ = boot::unload_image(child);
                     return Err(e);
                 }
+                forget_trial();
                 say(format_args!("Aurora A/B: confirmed {other:?} generation {}", id.generation));
                 return start(child);
             }
+            // The trial had its one boot and did not prove itself: a proof written later must not count.
+            if state.attempted == Some(id) { forget_trial(); }
             if state.attempted.is_none_or(|old| id.generation > old.generation) {
                 match prepare(bytes) {
                     Ok(child) => {
@@ -187,8 +265,10 @@ fn select(key: &[u8; 32]) -> EfiResult<()> {
                             let _ = boot::unload_image(child);
                             return Err(e);
                         }
+                        arm_trial(child, &mut tpm);
                         say(format_args!("Aurora A/B: trial {other:?} generation {}", id.generation));
                         let result = start(child);
+                        forget_trial();
                         say(format_args!("Aurora A/B: trial returned {result:?}, trying confirmed slot"));
                     }
                     Err(e) => say(format_args!("Aurora A/B: inactive {other:?} rejected by firmware: {e:?}")),

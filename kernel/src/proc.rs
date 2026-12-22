@@ -286,6 +286,14 @@ pub fn init_service(name: &str) -> Option<u32> {
         s.tasks.iter().flatten().find(|t| init != 0 && t.parent == init && t.uid == SERVICE_UID && t.state != State::Dead && !t.idle && name_is(&t.name, name)).map(|t| t.pid)
     })
 }
+/// The live daemon `name` that initd started under any account (powerd runs under its own), if there is one.
+pub fn init_child(name: &str) -> Option<u32> {
+    without_interrupts(|| {
+        let s = SCHED.lock();
+        let init = init_pid();
+        s.tasks.iter().flatten().find(|t| init != 0 && t.parent == init && t.state != State::Dead && !t.idle && name_is(&t.name, name)).map(|t| t.pid)
+    })
+}
 pub fn mark_service(pid: u32) {
     without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, pid) { t.service = true; t.prio = t.prio.max(sysabi::PRIO_HIGH as u8); } })
 }

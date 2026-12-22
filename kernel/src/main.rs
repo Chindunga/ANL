@@ -9,6 +9,7 @@
 extern crate alloc;
 
 mod arch;
+mod trial;
 mod ata;
 mod drivers;
 mod heap;
@@ -2170,7 +2171,7 @@ impl BlockDevice for Volatile {
 enum Dev { Ata(ata::Ata), User(ublk::UserBlock), Ram(Volatile) }
 macro_rules! each { ($s:expr, $d:ident => $e:expr) => { match $s { Dev::Ata($d) => $e, Dev::User($d) => $e, Dev::Ram($d) => $e } }; }
 /// A disk with the block cache in front of it (none for a RAM volume).
-struct Disk { dev: Dev, cache: Option<aurafs::cache::BlockCache> }
+pub(crate) struct Disk { dev: Dev, cache: Option<aurafs::cache::BlockCache> }
 impl Disk {
     fn new(dev: Dev) -> Disk {
         let cache = if matches!(dev, Dev::Ram(_)) { None } else { Some(aurafs::cache::BlockCache::new(bcache_target())) };
@@ -2959,6 +2960,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         let Ok(loaded) = boot::open_protocol_exclusive::<LoadedImage>(boot::image_handle()) else {
             return Status::LOAD_ERROR;
         };
+        trial::take_nonce(&loaded);
         let (base, size) = loaded.info();
         // After the KASLR move the kernel runs from its copy, not from where the firmware loaded it.
         let (base, size) = if new != 0 { (new as *const core::ffi::c_void, size) } else { (base, size) };
@@ -3379,6 +3381,9 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         let devd = proc::init_service("devd");
         let now_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
         for x in session.s.host.hw.usb.iter_mut() { for l in x.matching(devd, now_ms) { klog!("{}", l); } }
+        if trial::pending() {
+            if let Some(l) = trial::check(&mut session.s.fs, now_ms, FIRST_FRAME_MS.load(Ordering::Relaxed)) { klog!("{}", l); }
+        }
         for x in session.s.host.hw.usb.iter_mut() {
             for (role, rep) in x.poll() {
                 usb_report = true;

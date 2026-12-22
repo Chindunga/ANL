@@ -81,8 +81,29 @@ that generation. It only offers generation `floor + 1` as a trial, so
 release engineers must assign consecutive generations and must never
 sign different payloads at the same generation under the same update key.
 The selector records the trial before launching it without advancing the
-counter. At the next startup, press `C` when prompted only if the trial
-worked. Without confirmation, the previous confirmed slot boots.
+counter.
+
+A trial that works confirms itself. Before starting it, the selector takes
+a fresh 32-byte secret from the TPM's random generator (mixed with the
+firmware RNG when there is one). It keeps the secret in a UEFI variable
+with boot-services access only, which the running system cannot read, and
+hands it to the trial image in its load options. The trial kernel reads
+and wipes it before boot services end. Once the trial has run healthily
+for 30 seconds after its first frame, with the root volume mounted and
+initd's logd, powerd and devd running, the kernel writes
+SHA-256("aurora-trial-health-v1" || secret) to `\aurora\slots\health` on
+the boot partition. No shell call can write that file. At the next startup
+the selector confirms the slot when the proof matches the kept secret
+(`trial ... proved healthy; confirming`).
+
+Without a valid proof, the selector asks for `C` as before: press it only
+if the trial worked. Without confirmation, the previous confirmed slot
+boots. A trial gets one chance to prove itself: after its boot the secret
+and any proof are deleted, so a proof written later, or by hand, does not
+count. Automatic confirmation does not change rollback protection. The
+counter still moves by exactly one generation, and only to a signed image
+the selector itself tried. A forged proof could at most confirm such an
+image, never boot an older one.
 
 On confirmation, firmware must first accept the verified EFI bytes. The
 selector then increments the TPM counter, locks it against writes until
@@ -134,12 +155,14 @@ roll back the entire VM including vTPM state is outside this guarantee.
 Code with TPM access before the lock can raise the counter and prevent
 boot, but cannot lower it through the counter API. This is one index per
 platform; there is no multi-installation namespace, measured boot or key
-sealing, automatic health confirmation, or release-key revocation here.
+sealing, or release-key revocation here. The health proof shows that the
+trial reached a healthy state, not that every feature works.
 
 In a network-isolated, disposable checkout with `swtpm`, test EFI startup with
 `AURORA_GATE_DISPOSABLE=1 bash scripts/test-ab.sh`. The smoke uses two signed
 manifests, OVMF Secure Boot, and a persistent software TPM. The smoke
-tests fallback, manual confirmation, firmware-variable replay, a lower-only
+tests fallback, manual confirmation, automatic confirmation of a healthy
+trial, refusal of a forged health proof, firmware-variable replay, a lower-only
 ESP, and refusal without a usable TPM. It also checks rejection of a
 same-length modified kernel and verifies recovery of the AuraFS primary
 header on the scratch root disk. This does not establish physical TPM,

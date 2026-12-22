@@ -7,6 +7,7 @@ const NV_INCREMENT: u32 = 0x134;
 const NV_WRITE_LOCK: u32 = 0x138;
 const NV_READ: u32 = 0x14e;
 const NV_READ_PUBLIC: u32 = 0x169;
+const GET_RANDOM: u32 = 0x17B;
 const NO_SESSIONS: u16 = 0x8001;
 const SESSIONS: u16 = 0x8002;
 const NV_WRITTEN: u32 = 1 << 29;
@@ -78,6 +79,17 @@ impl Floor {
         let generation = u64::from_be_bytes(data[2..].try_into().unwrap());
         if generation == 0 { return Err(Status::SECURITY_VIOLATION); }
         Ok(generation)
+    }
+
+    /// 32 bytes from the TPM's random number generator (TPM2_GetRandom).
+    pub fn random(&mut self) -> Result<[u8; 32]> {
+        let mut out = [0; 128];
+        let len = self.command(GET_RANDOM, &32u16.to_be_bytes(), false, &mut out)?;
+        if len != 44 || out[10..12] != [0, 32] { return Err(Status::COMPROMISED_DATA); }
+        let mut r = [0u8; 32];
+        r.copy_from_slice(&out[12..44]);
+        out.fill(0);
+        Ok(r)
     }
 
     pub fn current(&mut self) -> Result<u64> {

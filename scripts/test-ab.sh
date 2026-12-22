@@ -18,7 +18,9 @@ head -c 32 /dev/zero > "$w/update.seed"
 update pub "$w/update.seed" "$w/update.pub"
 update sign "$w/update.seed" 1 "$w/kernel.efi" "$w/a.man"
 update sign "$w/update.seed" 2 "$w/kernel.efi" "$w/b.man"
-AURORA_UPDATE_PUB_HEX=$(xxd -p -c 32 "$w/update.pub") AURORA_AB_QEMU_LOG=1 \
+pub_hex=$(od -An -v -tx1 "$w/update.pub" | tr -d ' \n')
+[[ ${#pub_hex} == 64 ]] || { echo "update key: expected 32 bytes in $w/update.pub" >&2; exit 1; }
+AURORA_UPDATE_PUB_HEX=$pub_hex AURORA_AB_QEMU_LOG=1 \
   cargo build --offline --locked -p aurora-boot-selector --release --target kernel/x86_64-aurora-uefi.json \
   -Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec
 sbsign --key "$w/uefi.key" --cert "$cert" --output "$w/selector.efi" \
