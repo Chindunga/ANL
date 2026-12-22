@@ -1,0 +1,7 @@
+[package]
+name = "aurora-intl"
+version = "1.0.0-pre"
+edition = "2021"
+description = "Locales, formatting, message catalogs and keyboard layouts (no_std)"
+
+[dependencies]
