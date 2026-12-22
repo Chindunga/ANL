@@ -3375,6 +3375,10 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         let mut usb_motion: Vec<(i32, i32, bool)> = Vec::new();
         let mut usb_keys: Vec<aurora_gfx::Key> = Vec::new();
         let mut usb_report = false;
+        // USB devices that appear while devd runs: it chooses their driver (checked against the class here).
+        let devd = proc::init_service("devd");
+        let now_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
+        for x in session.s.host.hw.usb.iter_mut() { for l in x.matching(devd, now_ms) { klog!("{}", l); } }
         for x in session.s.host.hw.usb.iter_mut() {
             for (role, rep) in x.poll() {
                 usb_report = true;

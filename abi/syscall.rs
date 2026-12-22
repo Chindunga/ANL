@@ -1043,6 +1043,23 @@ pub mod usb {
     /// The PS/2 (i8042) driver: each input entry holds raw controller bytes instead of a HID report (keyboard:
     /// scancode set 1; mouse: packet bytes), `length` of them (at most 12), and the ring is never overwritten.
     pub const KIND_PS2: u32 = 4;
+    /// Matching by devd (initd's device daemon), for devices that appear while it runs. Kernel-written: 1 while
+    /// devd runs. With 0 the driver matches by itself (at boot, before devd exists).
+    pub const O_DEVD: usize = 52;
+    /// Driver-written: a device to match. The driver fills the fields, then raises `O_ASK_SEQ`, and waits for
+    /// `O_ANS_SEQ` to reach it: vendor << 16 | product, class << 16 | subclass << 8 | protocol of the interface,
+    /// and its port path (ASCII digits and dots, NUL padded).
+    pub const O_ASK_SEQ: usize = 56;
+    pub const O_ASK_IDS: usize = 60;
+    pub const O_ASK_CLASS: usize = 64;
+    pub const O_ASK_PATH: usize = 68;
+    pub const ASK_PATH_BYTES: usize = 32;
+    /// Kernel-written: the answer, devd's checked against the class (or the kernel's own match): ROLE_*.
+    pub const O_ANS_SEQ: usize = 100;
+    pub const O_ANS_ROLE: usize = 104;
+    pub const ROLE_NONE: u8 = 0;
+    pub const ROLE_STORAGE: u8 = 3;
+    pub const ROLE_PRINTER: u8 = 4;
     /// Input reports: `EV_SLOTS` entries of `EV_BYTES`: role (ROLE_*), length, two zero bytes, the boot
     /// protocol report (8 bytes), four zero bytes.
     pub const EV_AT: usize = 256;

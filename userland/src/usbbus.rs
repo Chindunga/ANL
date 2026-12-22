@@ -176,9 +176,8 @@ impl<H: Hc> Bus<H> {
         self.devices[di].ifnum = cfg.ifnum;
         self.ctl(di, setup(0x00, 9, cfg.value as u16, 0, 0), 0).ok_or("SET_CONFIGURATION failed")?;
         if self.devices[di].class == 0 { self.devices[di].class = cls; }
-        let role = match (cls, sub, proto) {
-            (3, 1, 1) => Role::Keyboard, (3, _, _) => Role::Mouse, (8, 6, 0x50) => Role::Storage, _ => Role::Other,
-        };
+        let (path, vendor, product) = (self.devices[di].path.clone(), self.devices[di].vendor, self.devices[di].product);
+        let role = usbcore::choose(&path, vendor, product, cls, sub, proto);
         self.devices[di].role = role;
         let label = class_name(cls, sub, proto);
         self.devices[di].iface = if modem { format!("{} / CDC MBIM modem (detected only)", label) }
@@ -203,7 +202,7 @@ impl<H: Hc> Bus<H> {
                     self.storage_probe(di, buf);
                 }
             }
-            Role::Other => {}
+            Role::Printer | Role::Other => {}
         }
         Ok(())
     }

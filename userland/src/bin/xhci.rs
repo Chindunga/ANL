@@ -375,12 +375,9 @@ impl Xhci {
         let cfg = Config::parse(&c).ok_or("invalid configuration descriptor")?;
         let (modem, config_value, cls, sub, proto, ifnum) = (cfg.modem, cfg.value, cfg.class, cfg.sub, cfg.proto, cfg.ifnum);
         self.control(di, 0x00, 9, config_value as u16, 0, 0, 0).ok_or("Set Configuration failed")?;
-        let role = match (cls, sub, proto) {
-            (3, 1, 1) => Role::Keyboard,
-            (3, _, _) => Role::Mouse,
-            (8, 6, 0x50) => Role::Storage,
-            _ => Role::Other,
-        };
+        // devd chooses while it runs (checked by the kernel against the class); at boot the driver's own match.
+        let (path, vendor, product) = (self.devices[di].path.clone(), self.devices[di].vendor, self.devices[di].product);
+        let role = usbcore::choose(&path, vendor, product, cls, sub, proto);
         self.devices[di].role = role;
         let label = class_name(cls, sub, proto);
         self.devices[di].iface = if modem { format!("{} / CDC MBIM modem (detected only)", label) }
@@ -405,6 +402,15 @@ impl Xhci {
                     self.setup_ep_ctx(di, input, &[(din, 6, bi.mps, 0), (dout, 2, bo.mps, 0)])?;
                     self.devices[di].bulk_in = din; self.devices[di].bulk_out = dout;
                     self.storage_probe(di, buf);
+                }
+            }
+            Role::Printer => {
+                // The bulk pipes a print job would use are set up; there is no print path behind them yet.
+                if let Some(bo) = cfg.bulk_out() {
+                    let dout = (bo.addr & 0xF) * 2;
+                    self.setup_ep_ctx(di, input, &[(dout, 2, bo.mps, 0)])?;
+                    self.devices[di].bulk_out = dout;
+                    self.devices[di].iface = format!("{} (usb-printer: bulk out ready; no print path yet)", self.devices[di].iface);
                 }
             }
             Role::Other => {}

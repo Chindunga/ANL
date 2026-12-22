@@ -128,3 +128,12 @@ the port daemons itself.
      match. Matching at boot stays in the kernel with the broker (BARs, DMA, interrupts): it runs before devd
      exists and serves the disk devd itself is read from. Tested in the hot-swap suite (six rounds, each drive
      bound on devd's answer).
+   - *devd matches USB devices* (done). While devd runs, the USB controller drivers (xhci, ehci, uhci) ask
+     before they set a device up: its port path, vendor and product, and interface class go into the USB
+     mailbox (`sysabi::usb::O_ASK_*`), the kernel sends devd `usb <key> <vendor>:<product> <class>`, and devd
+     answers `bind <key> hid-keyboard | hid-mouse | usb-storage | usb-printer` or `none`. The kernel checks
+     the name against the class (a keyboard driver only for a boot keyboard, storage only for SCSI bulk-only)
+     and writes the role back. Devices found at boot, and again after wake from sleep, are matched by the
+     driver itself. USB storage mounts on arrival; `eject` syncs and detaches a volume before it is pulled.
+     usb-printer sets up the printer's bulk pipe only: there is no print path yet, and QEMU has no USB printer
+     to test one with. Tested in the main suite (boot 8: a stick, a keyboard and a mouse plugged in).

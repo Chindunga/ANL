@@ -41,11 +41,85 @@ pub struct Host {
     changes_pid: u32,
     /// Sticks mounted from this controller: (disk-table index, source name).
     pub sticks: Vec<(u32, String)>,
+    /// A device the driver asked about, and when devd was asked: (sequence, key, ms, class word).
+    asked: Option<(u32, String, u64, u32)>,
+}
+
+/// The role the kernel's own match gives an interface (class, subclass, protocol), and whether `role` fits it:
+/// devd chooses, the kernel only refuses a driver that cannot serve the class.
+pub fn local_role(c: u32) -> u8 {
+    match ((c >> 16) as u8, (c >> 8) as u8, c as u8) {
+        (3, 1, 1) => ROLE_KEYBOARD, (3, _, _) => ROLE_MOUSE, (8, 6, 0x50) => ROLE_STORAGE, (7, 1, _) => ROLE_PRINTER, _ => ROLE_NONE,
+    }
+}
+pub fn role_fits(role: u8, c: u32) -> bool {
+    let (cls, sub, proto) = ((c >> 16) as u8, (c >> 8) as u8, c as u8);
+    match role {
+        ROLE_NONE => true,
+        ROLE_KEYBOARD => (cls, sub, proto) == (3, 1, 1),
+        ROLE_MOUSE => cls == 3,
+        ROLE_STORAGE => (cls, sub, proto) == (8, 6, 0x50),
+        ROLE_PRINTER => (cls, sub) == (7, 1),
+        _ => false,
+    }
+}
+/// devd's driver names for USB roles.
+pub fn role_of(driver: &str) -> Option<u8> {
+    Some(match driver { "hid-keyboard" => ROLE_KEYBOARD, "hid-mouse" => ROLE_MOUSE, "usb-storage" => ROLE_STORAGE, "usb-printer" => ROLE_PRINTER, _ => return None })
+}
+fn role_name(r: u8) -> &'static str {
+    match r { ROLE_KEYBOARD => "hid-keyboard", ROLE_MOUSE => "hid-mouse", ROLE_STORAGE => "usb-storage", ROLE_PRINTER => "usb-printer", _ => "no driver" }
 }
 
 impl Host {
     pub fn new(bdf: (u8, u8, u8), kind: &'static str, prefix: String) -> Host {
-        Host { bdf, kind, prefix, prev: [0; 8], pid: 0, changes: 0, changes_pid: 0, sticks: Vec::new() }
+        Host { bdf, kind, prefix, prev: [0; 8], pid: 0, changes: 0, changes_pid: 0, sticks: Vec::new(), asked: None }
+    }
+
+    /// Matching (see `sysabi::usb::O_ASK_SEQ`): tells the driver whether devd runs, passes its question to devd,
+    /// and answers with devd's choice once checked against the class, or with the kernel's own match when devd
+    /// is not running or silent for `udrv::devd_wait_ms`. Returns log lines.
+    pub fn matching(&mut self, devd: Option<u32>, now_ms: u64) -> Vec<String> {
+        let mut log = Vec::new();
+        let bdf = self.bdf;
+        // Read the question under the driver table's lock; ask devd and decide outside it (sending a message takes
+        // the scheduler's lock, which system calls hold while they look at the driver table).
+        let q = crate::udrv::usb_with(bdf, |u, _, _| {
+            if rd32(u, O_MAGIC) != MAGIC || rd32(u, O_KIND) == KIND_PS2 { return None; }
+            wr32(u, O_DEVD, devd.is_some() as u32);
+            let seq = rd32(u, O_ASK_SEQ);
+            if seq == rd32(u, O_ANS_SEQ) { return None; }
+            let c = rd32(u, O_ASK_CLASS) & 0xFF_FFFF;
+            let ids = rd32(u, O_ASK_IDS);
+            let path: String = (0..ASK_PATH_BYTES).map(|i| rd8(u, O_ASK_PATH + i)).take_while(|b| *b != 0)
+                .filter(|b| b.is_ascii_digit() || *b == b'.').map(|b| b as char).collect();
+            Some((seq, c, ids, path))
+        }).flatten();
+        let Some((seq, c, ids, path)) = q else { self.asked = None; return log };
+        let key = alloc::format!("usb-{:02x}:{:02x}.{}-{}", bdf.0, bdf.1, bdf.2, if path.is_empty() { "?" } else { &path });
+        let role = if self.asked.as_ref().map(|a| a.0) != Some(seq) {
+            let sent = devd.is_some_and(|d| crate::proc::kernel_send(d, alloc::format!("usb {} {:04x}:{:04x} {:06x}", key, ids >> 16, ids & 0xFFFF, c).as_bytes()));
+            if sent { self.asked = Some((seq, key, now_ms, c)); return log; }
+            // No devd (or its mailbox is full): the kernel's own match, now.
+            let r = local_role(c);
+            log.push(alloc::format!("[ ok ] usb: {} ({:04x}:{:04x}, class {:06x}) gets {} (chosen by the kernel; devd {})", key, ids >> 16, ids & 0xFFFF, c, role_name(r), if devd.is_some() { "busy" } else { "is not running" }));
+            r
+        } else {
+            let (role, by) = match crate::udrv::take_match(&key) {
+                Some(Some(d)) => match role_of(&d) {
+                    Some(r) if role_fits(r, c) => (r, "devd"),
+                    _ => { log.push(alloc::format!("[deny] usb: devd named {} for {} (class {:06x}), which that driver does not fit; left without a driver", d, key, c)); (ROLE_NONE, "devd, refused") }
+                },
+                Some(None) => (ROLE_NONE, "devd"),
+                None if now_ms.saturating_sub(self.asked.as_ref().map_or(now_ms, |a| a.2)) < crate::udrv::devd_wait_ms() => return log,
+                None => (local_role(c), "the kernel; devd did not answer"),
+            };
+            log.push(alloc::format!("[ ok ] usb: {} ({:04x}:{:04x}, class {:06x}) gets {} (chosen by {})", key, ids >> 16, ids & 0xFFFF, c, role_name(role), by));
+            role
+        };
+        self.asked = None;
+        crate::udrv::usb_with(bdf, |u, _, _| { wr32(u, O_ANS_ROLE, role as u32); fence(Ordering::SeqCst); wr32(u, O_ANS_SEQ, seq); });
+        log
     }
 
     /// HID reports written since the last call (at most one ring's worth; older ones were overwritten).
@@ -114,6 +188,9 @@ impl Host {
 /// After wake from sleep: the driver sets its controller up again.
 pub fn resume(bdf: (u8, u8, u8)) {
     crate::udrv::usb_with(bdf, |u, b, _| {
+        // The devices found again were there before sleep: the driver matches them itself, without waiting for
+        // an answer the kernel gives only from its loop (it waits for the controller before that runs again).
+        wr32(u, O_DEVD, 0);
         wr32(u, O_EPOCH, rd32(u, O_EPOCH).wrapping_add(1));
         wr32(b, crate::proc::sysabi::blk::O_EPOCH, rd32(b, crate::proc::sysabi::blk::O_EPOCH).wrapping_add(1));
     });

@@ -35,6 +35,31 @@ const HOTPLUG: &[((u8, u8, u8), &str, &str)] = &[((0x01, 0x08, 0x02), "nvme", "N
 
 fn hex2(s: &str) -> Option<u8> { (s.len() == 2).then(|| u8::from_str_radix(s, 16).ok()).flatten() }
 
+/// USB class drivers (class, subclass, protocol; 0xFF matches any): which one serves an interface. The kernel
+/// checks the name devd gives against the class before the controller's driver sets the device up.
+const USB: &[((u8, u8, u8), &str, &str)] = &[
+    ((3, 1, 1), "hid-keyboard", "keyboard"),
+    ((3, 0xFF, 0xFF), "hid-mouse", "pointing device"),
+    ((8, 6, 0x50), "usb-storage", "storage device (SCSI, bulk-only)"),
+    ((7, 1, 0xFF), "usb-printer", "printer"),
+];
+
+/// The answer for a USB device that appeared at `key` (controller and port path).
+fn usb(key: &str, ids: &str, class: &str) {
+    let c = (class.len() == 6).then(|| Some((hex2(&class[0..2])?, hex2(&class[2..4])?, hex2(&class[4..6])?))).flatten();
+    let fits = |m: (u8, u8, u8), c: (u8, u8, u8)| m.0 == c.0 && (m.1 == 0xFF || m.1 == c.1) && (m.2 == 0xFF || m.2 == c.2);
+    match c.and_then(|c| USB.iter().find(|u| fits(u.0, c))) {
+        Some((_, drv, what)) => {
+            Line::new().s("devd: USB ").s(ids).s(" at ").s(key).s(" is a ").s(what).s("; binding ").s(drv).say();
+            Line::new().s("devd: bind ").s(key).s(" ").s(drv).say();
+        }
+        None => {
+            Line::new().s("devd: USB ").s(ids).s(" (class ").s(class).s(") at ").s(key).s(" has no driver").say();
+            Line::new().s("devd: none ").s(key).say();
+        }
+    }
+}
+
 /// The answer for a device that arrived in `slot`.
 fn arrived(slot: &str, ids: &str, class: &str) {
     let c = (class.len() == 6).then(|| Some((hex2(&class[0..2])?, hex2(&class[2..4])?, hex2(&class[4..6])?))).flatten();
@@ -73,6 +98,11 @@ fn main() -> i32 {
         if from != 0 { continue; }
         let Ok(t) = core::str::from_utf8(msg) else { continue };
         let mut w = t.split(' ');
+        if t.starts_with("usb ") {
+            let _ = w.next();
+            if let (Some(key), Some(ids), Some(class)) = (w.next(), w.next(), w.next()) { usb(key, ids, class); }
+            continue;
+        }
         if t.starts_with("arrived ") {
             let _ = w.next();
             if let (Some(slot), Some(ids), Some(class)) = (w.next(), w.next(), w.next()) { arrived(slot, ids, class); }

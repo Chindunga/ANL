@@ -61,7 +61,44 @@ pub fn ascii(b: &[u8]) -> String {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Role { Keyboard, Mouse, Storage, Other }
+pub enum Role { Keyboard, Mouse, Storage, Printer, Other }
+
+/// The driver's own match for an interface (used at boot, and when devd does not run or answer).
+pub fn local_role(cls: u8, sub: u8, proto: u8) -> Role {
+    match (cls, sub, proto) { (3, 1, 1) => Role::Keyboard, (3, _, _) => Role::Mouse, (8, 6, 0x50) => Role::Storage, (7, 1, _) => Role::Printer, _ => Role::Other }
+}
+
+/// The USB mailbox, for `choose` (set when it is registered).
+static USB_MB: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Which role the device at `path` gets. While initd's devd runs, it decides: the question goes to the kernel
+/// in the mailbox, the kernel asks devd and checks its answer against the class. Otherwise (at boot), the
+/// driver's own match. Waits at most 12 s (the kernel answers by itself after 10).
+pub fn choose(path: &str, vendor: u16, product: u16, cls: u8, sub: u8, proto: u8) -> Role {
+    use sysabi::usb as u;
+    let local = local_role(cls, sub, proto);
+    let mb = USB_MB.load(SeqCst);
+    if mb == 0 || rd32(mb + u::O_DEVD as u64) != 1 { return local; }
+    let seq = rd32(mb + u::O_ASK_SEQ as u64).wrapping_add(1);
+    wr32(mb + u::O_ASK_IDS as u64, (vendor as u32) << 16 | product as u32);
+    wr32(mb + u::O_ASK_CLASS as u64, (cls as u32) << 16 | (sub as u32) << 8 | proto as u32);
+    for i in 0..u::ASK_PATH_BYTES {
+        let b = path.as_bytes().get(i).copied().filter(|c| c.is_ascii_digit() || *c == b'.').unwrap_or(0);
+        wr8(mb + (u::O_ASK_PATH + i) as u64, b);
+    }
+    fence(SeqCst);
+    wr32(mb + u::O_ASK_SEQ as u64, seq);
+    let end = aurora_userland::uptime_ms() + 12_000;
+    while rd32(mb + u::O_ANS_SEQ as u64) != seq {
+        if aurora_userland::uptime_ms() >= end { log(&alloc::format!("[warn] usb: {}: no answer about its driver; matched by the driver", path)); return local; }
+        aurora_userland::sleep(5);
+    }
+    fence(SeqCst);
+    match rd32(mb + u::O_ANS_ROLE as u64) as u8 {
+        sysabi::usb::ROLE_KEYBOARD => Role::Keyboard, sysabi::usb::ROLE_MOUSE => Role::Mouse,
+        u::ROLE_STORAGE => Role::Storage, u::ROLE_PRINTER => Role::Printer, _ => Role::Other,
+    }
+}
 
 pub fn class_name(cls: u8, sub: u8, proto: u8) -> &'static str {
     match (cls, sub, proto) {
@@ -98,6 +135,7 @@ impl Boxes {
         if !drv::blk_register(blk) || rd32(blk + sysabi::blk::O_MAGIC as u64) != sysabi::blk::MAGIC { return None; }
         if !drv::usb_register(usb) || rd32(usb + sysabi::usb::O_MAGIC as u64) != sysabi::usb::MAGIC { return None; }
         wr32(usb + sysabi::usb::O_KIND as u64, kind);
+        USB_MB.store(usb, SeqCst);
         Some(Boxes { usb, blk, blk_p, sticks: [None; sysabi::blk::MAX_DISKS], changes: 0 })
     }
 
