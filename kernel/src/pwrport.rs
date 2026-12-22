@@ -212,10 +212,13 @@ impl Port {
         self.put(offset_of!(Ctl, ev_wr), &self.ev_wr.to_le_bytes())
     }
 
+    /// Sends a kernel event, or queues it behind what is waiting when powerd's ring is full: a clock or
+    /// schedule event that was dropped would never come again (powerd would miss a scheduled sleep).
     fn event(&mut self, kind: u32, token: u64, a: u64, b: u64, name: &str) -> bool {
         let mut n = [0u8; ipc::NAME];
         ipc::set_name(&mut n, name);
-        self.send(Event { kind, client: 0, token, a, b, name: n })
+        self.post(Event { kind, client: 0, token, a, b, name: n });
+        true
     }
 
     /// Sends now if there is room and nothing is waiting, else queues behind what is waiting (order kept).

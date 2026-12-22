@@ -535,9 +535,13 @@ def boot4():
     if len(set(px[i:i + 3] for i in range(0, len(px), 3 * 997))) < 50: failures.append("S3: display is blank after wake")
     # Already the admin after the wake sign-in, so the schedule is accepted at once.
     q.run("power schedule sleep 23:00 wake 07:00", r"out: [^\n]*wake   07:00")
-    # The schedule itself: sleep at the next minute (guest clock is UTC, shown as UTC+2), wake a minute later.
-    t = time.gmtime(time.time() + 2 * 3600 + 60)
-    sl = f"{t.tm_hour:02}:{t.tm_min:02}"; t2 = time.gmtime(time.time() + 2 * 3600 + 120); wk = f"{t2.tm_hour:02}:{t2.tm_min:02}"
+    # The schedule itself: sleep in the current minute (guest clock is UTC, shown as UTC+2), wake at the next.
+    # That minute's clock event has already gone to powerd, so this checks that a schedule arriving during its
+    # own sleep minute still fires (the kernel passes a new schedule on within ten seconds). Set it early in a
+    # minute so the minute does not end first.
+    while not 5 <= time.gmtime().tm_sec <= 40: time.sleep(1)
+    t = time.gmtime(time.time() + 2 * 3600)
+    sl = f"{t.tm_hour:02}:{t.tm_min:02}"; t2 = time.gmtime(time.time() + 2 * 3600 + 60); wk = f"{t2.tm_hour:02}:{t2.tm_min:02}"
     n = q.mark(); q.run(f"power schedule sleep {sl} wake {wk}", r"out: [^\n]*wake   " + wk)
     wait_for(r"power: going to sleep \(ACPI S3\) for \d+ s, reason: schedule \(wake " + wk + r"\)", n, 90)
     wait_for(r"power: resumed from S3 after about \d+ s \(woken by RTC alarm\)", n, 150)

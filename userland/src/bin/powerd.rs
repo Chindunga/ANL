@@ -125,6 +125,9 @@ struct Daemon {
     asked: bool,
     schedule: Option<(u64, u64)>,
     minute: u64,
+    /// The current minute since the epoch (from the kernel's clock event), so a schedule that arrives during
+    /// its own sleep minute still fires once.
+    stamp: u64,
     fired: u64,
     /// Sleep notice in progress: (token, when, hooks told); last outcome for the status text.
     notice: Option<(u64, u64, usize)>,
@@ -157,6 +160,19 @@ impl Daemon {
         match r {
             Ok(v) => self.emit(ipc::OUT_REPLY, client, ticket, 0, v, ""),
             Err(code) => self.emit(ipc::OUT_REPLY, client, ticket, code, 0, ""),
+        }
+    }
+
+    /// Sleeps once when the current minute is the schedule's sleep minute.
+    fn check_schedule(&mut self) {
+        let Some((sl, wk)) = self.schedule else { return };
+        if self.minute != sl || self.stamp == u64::MAX || self.fired == self.stamp { return; }
+        self.fired = self.stamp;
+        if self.core.blocks_idle_sleep() {
+            say("powerd: scheduled sleep held off by an assertion\n");
+        } else {
+            let secs = ((wk + 1440 - sl) % 1440) * 60;
+            self.ask_sleep(ipc::REASON_REQUESTED, secs, &format!("schedule (wake {})", hhmm(wk)));
         }
     }
 
@@ -241,19 +257,15 @@ impl Daemon {
             ipc::EV_SOURCE => self.core.on_event(now, PowerEvent::PowerSourceChanged(if e.a == 1 { PowerSource::Battery } else { PowerSource::Ac })),
             ipc::EV_CLOCK => {
                 self.minute = e.a;
-                if let Some((sl, wk)) = self.schedule {
-                    if e.a == sl && self.fired != e.b {
-                        self.fired = e.b;
-                        if self.core.blocks_idle_sleep() {
-                            say("powerd: scheduled sleep held off by an assertion\n");
-                        } else {
-                            let secs = ((wk + 1440 - sl) % 1440) * 60;
-                            self.ask_sleep(ipc::REASON_REQUESTED, secs, &format!("schedule (wake {})", hhmm(wk)));
-                        }
-                    }
-                }
+                self.stamp = e.b;
+                self.check_schedule();
             }
-            ipc::EV_SCHEDULE => self.schedule = (e.a < 1440 && e.b < 1440).then_some((e.a, e.b)),
+            ipc::EV_SCHEDULE => {
+                self.schedule = (e.a < 1440 && e.b < 1440).then_some((e.a, e.b));
+                // The kernel looks for a new schedule every ten seconds: one set just before its sleep minute can
+                // arrive after that minute's clock event, and is checked against the current minute here.
+                self.check_schedule();
+            }
             ipc::EV_SETTING => { let k = String::from(ipc::name_text(&e.name)); self.setting(&k, e.a); }
             ipc::EV_DIED => {
                 self.hooks.remove(&e.client);
@@ -596,7 +608,7 @@ fn main() -> i32 {
         tele: Store::new(), orch: Orchestrator::new(now.max(1)), emerg: Emergency::new(), devices: Vec::new(), graph: PowerGraph::new(), nodes: Vec::new(), devpm: DevicePm::new(now), runtime_pm: true, maintenance_alarm: false, dark_display: false,
         last_wake: 0, sleep_failed: false, summary_at: now,
         idle_min: 0, idle_wake: 0, last_activity: now, asked: false,
-        schedule: None, minute: u64::MAX, fired: u64::MAX, notice: None, last: String::new(), sleeps: 0, timeouts: 0, dirty: true };
+        schedule: None, minute: u64::MAX, stamp: u64::MAX, fired: u64::MAX, notice: None, last: String::new(), sleeps: 0, timeouts: 0, dirty: true };
     put!(state, ipc::STATE_READY);
     let mut status_at = 0;
     loop {
