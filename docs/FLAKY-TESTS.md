@@ -10,7 +10,7 @@ otherwise.
 
 | Test | What fails | Seen | Suspected cause | Status |
 |---|---|---|---|---|
-| Main suite, boot 1, player | `avc.mp4` A/V skew over the limit (62 to 67 ms against 60); `hevc-aac.mp4` start-up stall drops frames | Several runs since 2026-12-16 ([BASELINE.md](BASELINE.md)); passed 2026-12-22 | One `mediad` step of 410 to 460 ms at the start of a clip with sound, under emulation | Open, R-08, task #42 |
+| Main suite, boot 1, player | `avc.mp4` A/V skew over the limit (62 to 67 ms against 60); `hevc-aac.mp4` start-up stall drops frames | Several runs since 2026-12-16 ([BASELINE.md](BASELINE.md)); passed 2026-12-22 on QEMU 8.2. On QEMU 11.2 (2026-12-22): `hevc-aac.mp4` 11 shown, 7 dropped (one `mediad` step of 650 ms) in boot 9, then `avc.mp4` skew 55 ms on the rerun | One `mediad` step of 410 to 460 ms at the start of a clip with sound, under emulation | Open, R-08, task #42 |
 | vfs host test with FAT16 images made by mtools | The image check fails on some runs | Before Sprint 2 | mtools timestamps and layout; builds now use fixed timestamps and `mkfs.fat --invariant` | Open, R-08, task #42 |
 | task-manager, performance graph shot | The CPU trace never reaches the lower band in the sampled columns | Twice on 2026-12-16 | Sampling window against emulator timing; CPU readings themselves match the baseline | Open |
 | process, `schedbench` nice share | Nice 0 gets 74% against nice 10 (limit 75%) | Twice on 2026-12-22; 78 to 81% in passing runs | The weights give 90%. Emulated vCPU timer ticks drift against the shared clock (more ticks charged than the wall time allows), and the first ticks after start-up are uneven | Open |

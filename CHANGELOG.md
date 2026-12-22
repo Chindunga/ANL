@@ -2,6 +2,7 @@
 
 ## Unreleased (after 0.11.0)
 
+- The QEMU suites run on QEMU 11.2.0 (`scripts/build-qemu.sh`, cached in CI) instead of Ubuntu 24.04's 8.2: S3 resume now completes in emulation. Test fixes for it: the HDA `use-timer` option only where QEMU has it, WAV captures with unfinished headers, and a screenshot race the faster emulator exposed.
 - CI (roadmap §14.1): QEMU smoke tests on every push with logs, screenshots and performance numbers kept; Clippy correctness lints fail the build; a [flaky-test register](docs/FLAKY-TESTS.md).
 - Performance (roadmap §13, [PERFORMANCE.md](docs/PERFORMANCE.md)):
   - `perfbase` measures system calls, pipes, messages, page faults, mmap and service calls; the boot log gives the time to the first frame;
