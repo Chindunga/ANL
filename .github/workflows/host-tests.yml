@@ -92,3 +92,23 @@ jobs:
             -Zbuild-std=core,alloc \
             -Zbuild-std-features=compiler-builtins-mem \
             -Zjson-target-spec
+
+  # Roadmap §14.3: stale references in the documentation (ABI versions, system calls, source paths, the tests
+  # security claims name), and interface changes pushed without a docs change.
+  docs:
+    name: Documentation references
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check references
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            python3 scripts/doc-check.py --since "$BEFORE"
+          else
+            python3 scripts/doc-check.py
+          fi

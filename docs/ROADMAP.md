@@ -576,21 +576,21 @@ System-level priorities are:
 - [x] Exportable diagnostic reports.
 
 ## 14.3 Documentation governance
-- [ ] Maintain a canonical architecture overview.
-- [ ] Generate ABI and syscall references from source definitions.
-- [ ] Review docs in every interface-changing change.
-- [ ] Detect stale ABI references automatically.
-- [ ] Keep security claims aligned with actual enforcement.
-- [ ] Label each capability by implementation and verification status.
-- [ ] Record major decisions in architecture decision records.
+- [x] Maintain a canonical architecture overview.
+- [x] Generate ABI and syscall references from source definitions.
+- [x] Review docs in every interface-changing change.
+- [x] Detect stale ABI references automatically.
+- [x] Keep security claims aligned with actual enforcement.
+- [x] Label each capability by implementation and verification status.
+- [x] Record major decisions in architecture decision records.
 
 ## 14.4 Contributor experience
-- [ ] Maintain a contributor guide.
-- [ ] Document cross-compilation and build setup.
-- [ ] Provide a standard QEMU profile.
-- [ ] Document debugging and crash analysis.
-- [ ] Provide subsystem test instructions.
-- [ ] Define code review and security review checklists.
+- [x] Maintain a contributor guide.
+- [x] Document cross-compilation and build setup.
+- [x] Provide a standard QEMU profile.
+- [x] Document debugging and crash analysis.
+- [x] Provide subsystem test instructions.
+- [x] Define code review and security review checklists.
 - [ ] Maintain scoped issues and clear subsystem ownership.
 
 # 15. Release gates

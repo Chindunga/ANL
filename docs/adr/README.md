@@ -1,0 +1,31 @@
+# Architecture decision records
+
+Roadmap §14.3. One file per major decision: the context, the decision, what it costs, and what would make
+us revisit it. Records are not edited after they are accepted; a later decision supersedes an earlier one
+with a new record that links back.
+
+Records 0001 to 0006 were written on 2026-12-22 for decisions made earlier. Their context comes from the
+documents and commits named in each record.
+
+| No. | Decision | Status |
+|---|---|---|
+| [0001](0001-drivers-in-ring-3.md) | Device drivers run as signed ring-3 processes | Accepted |
+| [0002](0002-abi-minor-versions.md) | One system-call ABI, grown by minor versions, generated reference | Accepted |
+| [0003](0003-aurafs-whole-file-units.md) | AuraFS stores a file's content as one sealed or compressed unit | Accepted, revisit (append cost) |
+| [0004](0004-kernel-doorbell.md) | Requests to the kernel task ring a doorbell that skips the idle halt | Accepted |
+| [0005](0005-qemu-from-source.md) | Tests run on a QEMU built from a pinned upstream release | Accepted |
+| [0006](0006-whole-serial-lines.md) | Serial log lines go out whole under a bounded lock | Accepted |
+
+## Template
+
+```
+# NNNN. Title
+
+Status: Proposed | Accepted | Superseded by NNNN
+Date: YYYY-MM-DD
+
+## Context
+## Decision
+## Consequences
+## Revisit when
+```

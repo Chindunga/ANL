@@ -1032,6 +1032,30 @@ an AuraFS append reads and rewrites the whole file (see [PERFORMANCE.md](PERFORM
 
 Found on the way: COM1 output had no lock, so lines from two CPUs could interleave byte by byte (an `ipc trace` line was split by an initd line in the `process` suite). Lines now go out whole.
 
+## §14.3: Documentation governance
+
+| Work item | Status |
+|---|---|
+| Canonical architecture overview | [ARCHITECTURE-MAP.md](ARCHITECTURE-MAP.md) (layers, subsystems, owners) with [INTERFACES.md](INTERFACES.md); `doc-check` keeps the source paths it names valid |
+| ABI and syscall references generated from source | Done earlier: `tools/abidoc` writes [SYSCALLS.md](SYSCALLS.md) from `abi/syscall.rs`; a host test fails when it is stale |
+| Docs reviewed in every interface-changing change | `scripts/doc-check.py --since <commit>` fails a push that changes `abi/` or the shell-call table without a change under `docs/` (CI job `docs`); the pull-request template asks for it |
+| Stale ABI references detected automatically | Done: `doc-check` finds ABI versions newer than the kernel's, `SYS_` names not in `abi/syscall.rs`, and source paths that do not exist, in every document (CI) |
+| Security claims aligned with enforcement | `doc-check` requires every test [SECURITY-CLAIMS.md](SECURITY-CLAIMS.md) names to be a QEMU suite and every command it shows to exist; the review checklist asks for the claims. The page carries its own review date |
+| Capabilities labelled by implementation and verification status | The evidence scale (implemented, host tested, QEMU tested, hardware validated) labels each row of this page, SECURITY-CLAIMS and the hardware matrix |
+| Architecture decision records | Done: [adr/](adr/) with six records of decisions already made (ring-3 drivers, ABI versions, AuraFS whole-file units, the doorbell, QEMU from source, whole serial lines) |
+
+## §14.4: Contributor experience
+
+| Work item | Status |
+|---|---|
+| Contributor guide | Done: [CONTRIBUTING.md](../CONTRIBUTING.md) |
+| Cross-compilation and build setup | Done: its section 1 (targets, toolchain, packages, QEMU build) |
+| Standard QEMU profile | `scripts/run.sh` (q35, 1 GiB, 2 CPUs, SATA, NVMe, USB, e1000, HDA), documented in section 2 |
+| Debugging and crash analysis | Done: section 4 (serial log, `diag`, crash reports with `symbolize.py` and gdb, driver history, tracing) |
+| Subsystem test instructions | Done: section 3 maps each area to its host tests and QEMU suites |
+| Code and security review checklists | Done: [REVIEW-CHECKLIST.md](REVIEW-CHECKLIST.md), repeated in the pull-request template |
+| Scoped issues and subsystem ownership | Open: one maintainer; roles are proposed in ARCHITECTURE-MAP (R-12). The guide says how to scope an issue |
+
 ## Coordinated workstream: graphics
 
 | Stage ([GRAPHICS.md](GRAPHICS.md)) | Status |
