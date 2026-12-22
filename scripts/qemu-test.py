@@ -2058,7 +2058,7 @@ def services_smoke():
     powered_off = False
     try:
         require(r"\[ ok \] initd: service manager started as pid 1 \(user system, uid 901\)")
-        for pat in [r"initd\[1\]: supervising as uid 901", r"initd: 19 units, start order: ", r"setup: running \(pid \d+\) -> done",
+        for pat in [r"initd\[1\]: supervising as uid 901", r"initd: 20 units, start order: ", r"devd\[\d+\]: ready; decides restarts for drivers started after boot", r"setup: running \(pid \d+\) -> done",
                     r"echod: idle -> starting", r"echod\[\d+\]: ready", r"echod: starting \(pid \d+\) -> running",
                     r"echod: init admitted pid \d+", r'echoc\[\d+\]: reply "echo: hello"', r"echoc: running \(pid \d+\) -> done",
                     r"echoc\[\d+\]: refused: not-permitted", r"nosy: running \(pid \d+\) -> failed",
@@ -2485,6 +2485,11 @@ def hostile_driver_smoke():
         for k in (1, 2, 3):
             require(r"drivers: baddrv \(pid \d+\) ended; restarted as pid \d+ \(restart " + str(k) + r" of 3\)", 0, 60)
         require(r"\[fail\] drivers: baddrv \(pid \d+\) ended; not restarted again after 3 restarts", 0, 60)
+        # devd, under initd, decided each restart (backing off) and the end.
+        for k, ms in ((1, 250), (2, 500), (3, 1000)):
+            require(r"devd: baddrv at \S+ ended; restarting it in " + str(ms) + r" ms \(restart " + str(k) + r" of 3\)", 0, 10)
+        require(r"devd: baddrv at \S+ ended after 3 restarts; left stopped", 0, 10)
+        if "devd did not answer" in log(): failures.append("devd did not answer the kernel about baddrv")
         require(r"frame: [^\n]*locked=true", 0, 240)
         q.home()
         signin(q)

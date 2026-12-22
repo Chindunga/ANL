@@ -18,7 +18,7 @@ holds that role yet.
 ```
  ring 3   apps (aush, Files, Notes, Player, Terminal, third-party .app)
           desktopd (compositor + WM)   mediad (sandboxed decoders)
-          initd ── notifyd  logd  configd; port daemons: powerd  netd  acpid
+          initd ── notifyd  logd  configd  devd; port daemons: powerd  netd  acpid
           workers bound to a resource: desktopd (per session)  fsd (per volume)
             mediad (per clip)
             drivers (per device): ahci nvme hda xhci/ehci/uhci ps2 e1000 rtl8139

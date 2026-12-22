@@ -52,7 +52,7 @@ the port daemons itself.
 | Desktop and window management | desktopd, one per signed-in session | the kernel (at most 3 restarts, then its own desktop) | the screen, input, presentation | A worker bound to a session (fast user switching parks one per person, and the first frame is drawn before initd starts); the kernel's fallback desktop duplicates the domain |
 | Foreign volumes | fsd, one per mounted volume | the kernel's mount code (at most 3 restarts each) | the mount table, the block devices | A worker bound to a volume, not a daemon |
 | Media decoding | mediad, one per clip | the kernel's player | the sound card, the clock | A worker bound to a clip |
-| Devices | one ring-3 driver per device | the kernel's driver supervisor (`udrv`, at most 3 restarts) | BARs, DMA, interrupts (brokers) | Workers bound to devices; a device daemon under initd would own matching and restarts |
+| Driver restarts | devd | initd (unit `devd`) | the drivers built into its image (storage: the disk the system lives on), their own budget; matching, BARs, DMA, interrupts (brokers); its own budget for any driver when devd is absent or silent for 10 s | **One authority under initd** for drivers started after boot; the drivers themselves are workers bound to devices |
 
 ### Shared and duplicated domains found
 
@@ -72,8 +72,8 @@ the port daemons itself.
   daemons). It has one owner and no copy; netd never holds a second set of rules.
 - **Desktop.** When desktopd fails three times the kernel draws the desktop itself: two implementations of
   one domain.
-- **Device supervision.** The kernel's driver supervisor restarts drivers with its own budget, separate from
-  initd's restart policies.
+- **Device supervision** (resolved in stage 5 for drivers started after boot). The kernel's driver supervisor
+  restarted every driver with its own budget, apart from initd's policies. devd now decides.
 
 ## Stages
 
@@ -111,8 +111,13 @@ the port daemons itself.
      services suite (the file holds lines from before logd started and from the reload, logd is
      path-limited, no failed write).
    - *Firewall*: stays in ring 0 as the gate in front of netd (above); it already has one owner.
-   - *Devices* (not done). Drivers for the boot disk start before the file system and initd, so the kernel's
-     driver supervisor cannot hand all drivers to a daemon. The plan: a device daemon under initd that
-     decides matching and restarts for the drivers started after boot (sound, USB, network, input), with the
-     kernel keeping the broker (BARs, DMA, interrupts) and the boot-disk drivers. Until then the supervisor's
-     own budget (3 restarts) applies to drivers, apart from initd's policies.
+   - *devd decides driver restarts* (done). When a driver started after boot ends (sound, USB, network,
+     display, input, the test devices), the kernel tells devd (`ended <slot> <driver> <restarts>`) and leaves
+     the device stopped until devd answers with `devd: restart <slot> <n>` or `devd: give-up <slot> <n>`, a
+     line it takes from initd's devd only. devd backs off (250 ms, doubling), allows 3 restarts, and starts the
+     count again after a driver ran 60 s. Drivers for the boot disk start before the file system and initd, so
+     the storage drivers built into the kernel image keep the kernel's budget (3 restarts, at once); so does
+     any driver when devd is not running or does not answer within 10 s, so no device waits for ever.
+     Matching drivers to devices stays in the kernel with the broker (BARs, DMA, interrupts): it runs at boot,
+     before devd exists, and only from signed packages. Tested in the hostile-driver suite (devd's three
+     backed-off restarts and its give-up for a driver that keeps crashing) and the services suite.

@@ -520,7 +520,7 @@ the mailbox it shares with the kernel (the controller does no DMA, so the IOMMU 
   overwrites an entry the kernel has not taken: while the ring is full it leaves the bytes in the controller
   and the devices hold the rest. The kernel (`ups2::poll`, every main-loop pass) feeds them to
   `keyboard.rs` and `mouse.rs`, which decode scancodes and packets as before.
-- **Crash and resume.** A driver that ends is restarted (up to three times) and sets the controller up
+- **Crash and resume.** A driver that ends is restarted (up to three times; devd decides for drivers started after boot, see DAEMONS.md) and sets the controller up
   again. After S3 the kernel raises the mailbox epoch and wakes the driver, which does the same.
 
 Limits: one controller, one mouse protocol (3-byte packets, no wheel), the US layout table is in the kernel.

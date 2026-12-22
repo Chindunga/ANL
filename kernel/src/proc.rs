@@ -2231,6 +2231,17 @@ fn copy_out(sp: &Space, ptr: u64, data: &[u8]) -> bool {
 }
 
 /// A message from the kernel (sender pid 0, which no process can forge). False if `to` is gone or its queue is full.
+/// Like `kernel_send`, but only while `to`'s mailbox keeps `free` slots after it, so the kernel never crowds out
+/// the messages of a server's own clients.
+pub fn kernel_send_leaving(to: u32, data: &[u8], free: usize) -> bool {
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        match s.tasks.iter_mut().flatten().find(|t| t.pid == to && t.pid != 0 && !t.idle && t.state != State::Dead) {
+            Some(t) if (t.mcount as usize) + 1 + free <= sysabi::MSG_DEPTH => queue_message(t, 0, data),
+            _ => false,
+        }
+    })
+}
 pub fn kernel_send(to: u32, data: &[u8]) -> bool {
     without_interrupts(|| {
         let mut s = SCHED.lock();

@@ -417,7 +417,7 @@ fn start_storage(drivers: &mut udrv::Drivers, pci: &mut [drivers::pci::Dev], log
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 98] = [
+static PROGRAMS: [(&str, &[u8]); 99] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -501,6 +501,7 @@ static PROGRAMS: [(&str, &[u8]); 98] = [
     ("notifyd", include_bytes!("../../target/signed/notifyd")),
     ("logd", include_bytes!("../../target/signed/logd")),
     ("configd", include_bytes!("../../target/signed/configd")),
+    ("devd", include_bytes!("../../target/signed/devd")),
     ("daemonc", include_bytes!("../../target/signed/daemonc")),
     ("echoc", include_bytes!("../../target/signed/echoc")),
     ("sigtest", include_bytes!("../../target/signed/sigtest")),
@@ -1515,7 +1516,8 @@ fn relay_service_log(logd: u32) {
             let mut m = [0u8; sysabi::MSG_MAX];
             m[0] = if end < bytes.len() { b'+' } else { b'.' };
             m[1..1 + end - at].copy_from_slice(&bytes[at..end]);
-            if !proc::kernel_send(logd, &m[..1 + end - at]) { SVC_RELAYED.store(at, Ordering::Relaxed); return; }
+            // Two of logd's four mailbox slots stay for its clients (`log` from configd and the rest).
+            if !proc::kernel_send_leaving(logd, &m[..1 + end - at], 2) { SVC_RELAYED.store(at, Ordering::Relaxed); return; }
             at = end;
             if at >= bytes.len() { break; }
         }
@@ -3725,6 +3727,8 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                 if *uid == proc::SERVICE_UID {
                     // configd is the authority for the system's settings: the kernel applies what it says.
                     if let Some(r) = c.strip_prefix("configd: apply ") { if proc::init_service("configd") == Some(*pid) { apply_setting(r); } }
+                    // devd is the authority for restarting drivers started after boot (see udrv.rs).
+                    if let Some(r) = c.strip_prefix("devd: ") { if proc::init_service("devd") == Some(*pid) { udrv::devd_line(r); } }
                     svclog!("{}", c);
                     continue;
                 }

@@ -224,6 +224,7 @@ strings (`'...'`) as well as basic ones. Every image starts `setup`, `echod`, `e
 | `tick` | `hello` | timed job: first run 2 s after boot, then every 4 s |
 | `notifyd` | `notifyd` | owns `notify`: named notifications (`watch`, `post`, `get`); restarted always |
 | `logd` | `logd` | owns `log`: the system log (`log <text>`, `show [n]`, `file`), newest 128 lines, copied to the kernel log; owns `/var/log/services.log` |
+| `devd` | `devd` | decides whether a driver started after boot is restarted when it ends (the kernel asks it; storage drivers built into the kernel stay with the kernel) |
 | `configd` | `configd` | owns `config`: key/value store (`get`, `set`, `keys`); requires `notifyd`, wants `logd`, has `ipc:notify` and `ipc:log`, posts `config.<key>` and logs each change; the authority for `hostname`, `locale` and `timezone`, which the system applies from it |
 | `daemonc` | `daemonc` | test client with all three grants: watches `config.hostname`, changes it, expects the note from notifyd and the line in logd |
 | `silent` | `svctest silent` | never answers its health check (every 1 s, 500 ms): ended and restarted twice, then failed |

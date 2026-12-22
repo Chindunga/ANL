@@ -657,7 +657,28 @@ pub const EHCI_PENDING: &str = "user-mode USB 2 (starting)";
 pub const UHCI_PENDING: &str = "user-mode USB 1.1 (starting)";
 
 /// A driver the kernel started.
-pub struct Running { pub entry: Entry, pub image: Vec<u8>, pub slot: String, pub pid: u32, pub restarts: u32, pub dev: pci::Dev, pub history: History }
+pub struct Running { pub entry: Entry, pub image: Vec<u8>, pub slot: String, pub pid: u32, pub restarts: u32, pub dev: pci::Dev, pub history: History,
+    /// Ended, and devd was asked what to do: (when, the pid that ended).
+    pub waiting: Option<(u64, u32)> }
+
+// ---------------------------------------------------------------- devd
+// devd, under initd, is the authority for restarting drivers started after boot (docs/DAEMONS.md). When one
+// ends, the kernel tells devd (`ended <slot> <driver> <restarts so far>`, a message from pid 0) and waits for its
+// answer, a line `devd: restart <slot> <n>` or `devd: give-up <slot> <n>` from initd's devd. Storage controllers'
+// drivers (the disk the system, initd and devd live on) stay with the kernel's own budget, and so does every
+// driver when devd is not running or does not answer within `DEVD_WAIT_MS`.
+const DEVD_WAIT_MS: u64 = 10_000;
+/// devd's answers, read by the main loop: (slot, restart, restart number).
+static DECISIONS: crate::klock::Mutex<Vec<(String, bool, u32)>> = crate::klock::Mutex::new(Vec::new());
+fn ms() -> u64 { crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed) * 10 }
+/// A line from initd's devd (the caller checked who wrote it).
+pub fn devd_line(l: &str) {
+    let mut w = l.split(' ');
+    let restart = match w.next() { Some("restart") => true, Some("give-up") => false, _ => return };
+    let (Some(slot), Some(n)) = (w.next(), w.next().and_then(|n| n.parse::<u32>().ok())) else { return };
+    let mut q = DECISIONS.lock();
+    if q.len() < 64 { q.push((String::from(slot), restart, n.min(1000))); }
+}
 
 /// The last few things that happened to one driver (roadmap §14.2: driver health and restart history): when, in
 /// seconds of uptime, and what. Bounded, so a driver that fails over and over cannot grow it.
@@ -719,7 +740,7 @@ impl Drivers {
         let entry = Entry { name: NATIVE_PROBE_NAME.into(), file: NATIVE_PROBE_NAME.into(),
             id: aurora_drvpack::Id::Exact(dev.vendor, dev.device), version: 0,
             probe: true, desc: "Intel Haswell read-only display probe; firmware scanout retained".into(), builtin: false };
-        LIST.lock().push(Running { entry, image, slot: dev.slot(), pid, restarts: 0, dev: dev.clone(), history: History::default() });
+        LIST.lock().push(Running { entry, image, slot: dev.slot(), pid, restarts: 0, dev: dev.clone(), history: History::default(), waiting: None });
         log(format!("[ ok ] native GPU live probe: started {} for {} as pid {} (ring 3)", NATIVE_PROBE_NAME, dev.slot(), pid));
         proc::release(pid);
     }
@@ -804,7 +825,7 @@ impl Drivers {
         candidates.sort_unstable_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
         for (_, _, i, e, elf) in candidates {
             let dev = &mut pci[i];
-            let mut r = Running { entry: e.clone(), image: elf.clone(), slot: dev.slot(), pid: 0, restarts: 0, dev: dev.clone(), history: History::default() };
+            let mut r = Running { entry: e.clone(), image: elf.clone(), slot: dev.slot(), pid: 0, restarts: 0, dev: dev.clone(), history: History::default(), waiting: None };
             match Self::launch(&mut r) {
                 Ok(pid) => {
                     dev.driver = "user-mode driver";
@@ -846,7 +867,7 @@ impl Drivers {
                 }
                 continue;
             };
-            let mut r = Running { entry: e.clone(), image: elf.clone(), slot: dev.slot(), pid: 0, restarts: 0, dev: dev.clone(), history: History::default() };
+            let mut r = Running { entry: e.clone(), image: elf.clone(), slot: dev.slot(), pid: 0, restarts: 0, dev: dev.clone(), history: History::default(), waiting: None };
             match Self::launch(&mut r) {
                 Ok(pid) => {
                     dev.driver = "user-mode driver";
@@ -889,7 +910,7 @@ impl Drivers {
         for dev in pci.iter_mut().filter(|d| d.driver == pending && (d.class, d.subclass) == class) {
             let entry = Entry { name: name.into(), file: name.into(), id: aurora_drvpack::Id::Compatible(dev.class, dev.subclass),
                 version: 1, probe: false, desc: String::from(desc), builtin: true };
-            let mut r = Running { entry, image: elf.to_vec(), slot: dev.slot(), pid: 0, restarts: 0, dev: dev.clone(), history: History::default() };
+            let mut r = Running { entry, image: elf.to_vec(), slot: dev.slot(), pid: 0, restarts: 0, dev: dev.clone(), history: History::default(), waiting: None };
             let pid = match Self::launch(&mut r) {
                 Ok(pid) => pid,
                 Err(e) => { dev.driver = "no driver (start failed)"; log(format!("[fail] drivers: {}: {}", name, e)); continue; }
@@ -918,7 +939,7 @@ impl Drivers {
         let dev = pci::Dev { bus: PS2_BDF.0, dev: PS2_BDF.1, func: PS2_BDF.2, vendor: 0, device: 0, class: 0x09, subclass: 0, prog_if: 0, irq: 1, driver: "ps2" };
         let entry = Entry { name: "ps2".into(), file: "ps2".into(), id: aurora_drvpack::Id::Compatible(0x09, 0), version: 1, probe: false,
             desc: String::from("i8042 PS/2 keyboard and mouse controller"), builtin: true };
-        let mut r = Running { entry, image: elf.to_vec(), slot: String::from("i8042"), pid: 0, restarts: 0, dev, history: History::default() };
+        let mut r = Running { entry, image: elf.to_vec(), slot: String::from("i8042"), pid: 0, restarts: 0, dev, history: History::default(), waiting: None };
         let pid = match Self::launch(&mut r) {
             Ok(pid) => pid,
             Err(e) => { log(format!("[fail] drivers: ps2: {}", e)); return None; }
@@ -945,7 +966,7 @@ impl Drivers {
         let entry = Entry { name: name.into(), file: name.into(), id: aurora_drvpack::Id::Compatible(0x07, dev.subclass), version: 1, probe: false,
             desc: String::from(desc), builtin: true };
         let slot = String::from(if bdf == LPT_BDF { "lpt1" } else { "com2" });
-        let mut r = Running { entry, image: elf.to_vec(), slot, pid: 0, restarts: 0, dev, history: History::default() };
+        let mut r = Running { entry, image: elf.to_vec(), slot, pid: 0, restarts: 0, dev, history: History::default(), waiting: None };
         let pid = match Self::launch(&mut r) {
             Ok(pid) => pid,
             Err(e) => { log(format!("[fail] drivers: {}: {}", name, e)); return None; }
@@ -999,13 +1020,64 @@ impl Drivers {
         }
     }
 
-    /// Restarts `d` if it ended and its old task is gone; returns what to log.
+    /// Carries out devd's answer for `d`, or the kernel's own policy when devd does not answer in time.
+    fn decided(d: &mut Running) -> Option<String> {
+        let (asked, old) = d.waiting?;
+        let answer = { let mut q = DECISIONS.lock(); q.iter().position(|x| x.0 == d.slot).map(|i| q.remove(i)) };
+        match answer {
+            Some((_, true, n)) => {
+                d.waiting = None;
+                d.restarts = n;
+                Some(match Self::launch(d) {
+                    Ok(pid) => { d.history.note(format!("pid {} ended; restarted as pid {} (devd)", old, pid)); format!("[ ok ] drivers: {} (pid {}) ended; restarted as pid {} (restart {} of {})", d.entry.name, old, pid, d.restarts, MAX_RESTARTS) }
+                    Err(e) => { d.history.note(format!("pid {} ended; restart failed: {}", old, e)); format!("[fail] drivers: {} restart: {}", d.entry.name, e) }
+                })
+            }
+            Some((_, false, n)) => {
+                d.waiting = None;
+                d.restarts = n;
+                crate::devlife::set((d.dev.bus, d.dev.dev, d.dev.func), aurora_drvpack::life::Life::Failed, &d.entry.name);
+                d.history.note(format!("pid {} ended; given up after {} restarts (devd)", old, n));
+                Some(format!("[fail] drivers: {} (pid {}) ended; not restarted again after {} restarts", d.entry.name, old, n))
+            }
+            None if ms().saturating_sub(asked) < DEVD_WAIT_MS && proc::init_service("devd").is_some() => None,
+            None => {
+                // devd is gone or silent: the kernel's own budget, so a device is never left without a decision.
+                d.waiting = None;
+                d.pid = old;
+                Self::revive_own(d, true).map(|l| format!("{} (devd did not answer)", l))
+            }
+        }
+    }
+
+    /// Restarts `d` if it ended and its old task is gone; returns what to log. Drivers started after boot are
+    /// devd's to restart while it runs.
     fn revive(d: &mut Running) -> Option<String> {
+        if d.waiting.is_some() { return Self::decided(d); }
         if d.entry.probe { return None; } // one snapshot; never rebind via the writable path
         if d.pid == 0 || proc::alive(d.pid) { return None; }
         let old = d.pid;
         // Wait until the old task is off every CPU and its grant is gone (DMA off).
         if granted_now(old) { return None; }
+        // Storage controllers (PCI class 1) serve the disk the system, initd and devd live on: the kernel's.
+        if d.dev.class != 0x01 {
+            if let Some(devd) = proc::init_service("devd") {
+                let m = format!("ended {} {} {}", d.slot, d.entry.name, d.restarts);
+                if proc::kernel_send(devd, m.as_bytes()) {
+                    d.pid = 0;
+                    d.waiting = Some((ms(), old));
+                    d.history.note(format!("pid {} ended; devd asked", old));
+                    return Some(format!("[info] drivers: {} (pid {}) ended; devd decides whether it restarts", d.entry.name, old));
+                }
+            }
+        }
+        Self::revive_own(d, false)
+    }
+
+    /// The kernel's own policy: up to `MAX_RESTARTS`, at once.
+    fn revive_own(d: &mut Running, checked: bool) -> Option<String> {
+        if !checked && (d.pid == 0 || proc::alive(d.pid)) { return None; }
+        let old = d.pid;
         d.pid = 0;
         if d.restarts >= MAX_RESTARTS {
             crate::devlife::set((d.dev.bus, d.dev.dev, d.dev.func), aurora_drvpack::life::Life::Failed, &d.entry.name);
@@ -1024,7 +1096,7 @@ impl Drivers {
         let list = LIST.lock();
         for d in list.iter() {
             let active = d.pid != 0 && proc::alive(d.pid);
-            let st = if active { "running" } else if d.entry.probe { "exited" } else { "stopped" };
+            let st = if active { "running" } else if d.entry.probe { "exited" } else if d.waiting.is_some() { "ended" } else { "stopped" };
             let from = if d.entry.probe { "UEFI boot volume:/aurora/drivers" } else if d.entry.builtin { "kernel image" } else { SYSTEM_DIR };
             v.push(format!("  {:<13} {:<9} {:>3}  {:<9} {:>8}  {}/{}", d.entry.name, d.slot, d.pid, st, d.restarts, from, d.entry.file));
             v.push(format!("\u{2}                {}, ring 3, {} bytes, signed", d.entry.desc, d.image.len()));
