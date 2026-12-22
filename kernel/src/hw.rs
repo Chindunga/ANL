@@ -413,8 +413,9 @@ impl Hw {
                 let path = args.get(3).copied().unwrap_or("/");
                 let ip = match n.resolve(host) { Ok(d) => d.addrs[0], Err(e) => return alloc::vec![format!("{}net get: {}", aurora_gfx::provider::style::ERR, e)] };
                 let req = format!("GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: AuroraOS/0.9\r\nConnection: close\r\n\r\n", path, host);
-                // 10 s for the connection and as long again for the answer: a lossy link needs retransmissions.
-                return match n.tcp_exchange(ip, port, req.as_bytes(), 10_000) {
+                // 20 s for the connection and as long again for the answer: a lossy link needs retransmissions, and
+                // a sender that recovers by its timer alone (about 3 s a loss) can need several in a row.
+                return match n.tcp_exchange(ip, port, req.as_bytes(), 20_000) {
                     Ok((data, hs, total)) => {
                         let text = String::from_utf8_lossy(&data);
                         let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));

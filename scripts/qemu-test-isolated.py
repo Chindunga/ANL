@@ -948,9 +948,14 @@ def boot9():
     m = wait_for(r"player: decoding in mediad \(pid (\d+), uid 902, console/memory/messages only\)", n, 60)
     if m:
         dpid = m.group(1)
+        # One Alt-Tab at a time: wait for the focus it gives before deciding on another (a second one sent before
+        # the first is seen moves the focus past the Terminal).
         for _ in range(4):
-            k = q.mark(); q.mon("sendkey alt-tab", 0.6)
-            if re.search(r"wm: focus Terminal", log()[k:]): break
+            k = q.mark(); q.mon("sendkey alt-tab", 0.3)
+            t0 = time.time()
+            while time.time() - t0 < 5 and not re.search(r"wm: focus \S+", log()[k:]): time.sleep(0.2)
+            seen = re.findall(r"wm: focus (\S+)", log()[k:])
+            if seen and seen[-1] == "Terminal": break
         q.type(f"kill {dpid}")
         wait_for(rf"player: the decoder \(pid {dpid}\) ended; playback of /media/media/clip.avi stopped", n, 30)
         if re.search(r"player: finished /media/media/clip.avi", log()[n:]):
@@ -1329,7 +1334,8 @@ def task_manager_smoke():
         n = q.mark(); q.mon("sendkey meta_l-spc"); require(r"find: open", n)
         q.type("task manager")
         require(r"event: open /System/Applications/Task Manager\.app", n)
-        n = q.mark(); q.click(406, 250); require(r"tasks: processes \(3 visible\)", n)
+        # The kernel, the shell, the person's own service manager (agentd) and spin, in pid order.
+        n = q.mark(); q.click(406, 250); require(r"tasks: processes \(4 visible\)", n)
         # Kernel and shell must not offer End, even when activated by keyboard.
         for key in ["down", "ret", "down", "ret"]:
             q.mon("sendkey " + key, 0.25)
@@ -1344,15 +1350,15 @@ def task_manager_smoke():
         if re.search(r"wm: open Task Manager", log()[n:]):
             raise RuntimeError("Task Manager opened while locked")
         n = q.mark(); q.mon("sendkey ctrl-shift-esc"); require(r"wm: open Task Manager", n)
-        n = q.mark(); q.mon("sendkey tab"); require(r"tasks: processes \(2 visible\)", n)
+        n = q.mark(); q.mon("sendkey tab"); require(r"tasks: processes \(3 visible\)", n)  # kernel, bob's shell and agentd
         n = q.mark(); q.mon("sendkey meta_l-l"); require(r"frame: [^\n]*locked=true", n)
         n = q.mark(); q.mon("sendkey left"); require(r"lock: user alice", n)
         signin(q)
         q.click(1190, 80)  # Dismiss the welcome toast before capturing the UI.
         n = q.mark(); q.mon("sendkey ctrl-shift-esc"); require(r"wm: open Task Manager", n)
-        n = q.mark(); q.mon("sendkey tab"); require(r"tasks: processes \(3 visible\)", n)
+        n = q.mark(); q.mon("sendkey tab"); require(r"tasks: processes \(4 visible\)", n)
         require(r"resources: cpu=Some\((?:[4-9]\d|100)\.\d+\)", n)
-        n = q.mark(); q.click(480, 376); q.click(970, 610)
+        n = q.mark(); q.click(480, 405); q.click(970, 610)  # spin: the fourth row
         require(rf"tasks: confirm pid {spin}\b", n)
         require(r"frame: [^\n]*focus=Task Manager", n)
         q.move(1000, 700)
@@ -3821,7 +3827,7 @@ def firewall_smoke():
         n = q.mark(); q.run("net impair 10", r"out: net impair: 10%")
         # QEMU's TCP, the sender here, recovers most losses by its retransmission timer (about 3 s each early in a
         # connection, before its window allows three duplicate ACKs), so this takes several seconds.
-        q.run("net get 10.0.2.2 8080 /big.bin", r"out: [^\n]*(body \d+ bytes, sha256|net get: )", 25)
+        q.run("net get 10.0.2.2 8080 /big.bin", r"out: [^\n]*(body \d+ bytes, sha256|net get: )", 50)
         m = re.search(r"body (\d+) bytes, sha256 ([0-9a-f]+)", log()[n:])
         if not m or m.group(2) != want: failures.append(f"net: the download under 10% loss was not whole ({m.group(1) + ' bytes' if m else 'no body'})")
         # Congestion: the guest's own TCP (smoltcp, Reno) sends 256 KiB through the same loss; the sink checks every byte.
@@ -3844,7 +3850,7 @@ def firewall_smoke():
         q.run("net", r"out:   stack    smoltcp 0\.12 in netd, pid \d+")
         pid = re.findall(r"in netd, pid (\d+)", log())[-1]
         q.run("net impair 100", r"out: net impair: 100%")
-        t0 = time.time(); q.run("net get 10.0.2.2 8080 /hello.txt", r"out: [^\n]*net get: [^\n]*(timed out|refused|no answer)", 30)
+        t0 = time.time(); q.run("net get 10.0.2.2 8080 /hello.txt", r"out: [^\n]*net get: [^\n]*(timed out|refused|no answer)", 50)
         took = time.time() - t0
         q.run("net impair 0", r"out: net impair: 0%")
         q.run("net get 10.0.2.2 8080 /hello.txt", r"out:   \| Hello from the host web server")

@@ -3868,6 +3868,9 @@ pub fn task_snapshot(uid: u32, admin: bool, shell: u32) -> aurora_gfx::provider:
             }).collect();
         (cpu, workers, rows)
     });
+    // In the order they started (pid), whatever slots the task table reused.
+    let mut processes: alloc::vec::Vec<TaskRow> = processes;
+    processes.sort_by_key(|r| r.pid);
     let (used, total) = crate::heap::stats();
     TaskSnapshot { worker_cpu, workers, heap_used: used as u64, heap_total: total as u64, processes, ..TaskSnapshot::default() }
 }
