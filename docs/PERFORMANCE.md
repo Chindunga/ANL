@@ -101,7 +101,13 @@ interleave, or serving reads of cached blocks without the queue, would shorten t
 
 - Graphics: frame times of the compositor and the time from a surface commit to presentation. The player
   measures presentation delay for video only.
-- Network throughput beyond `nettest`'s correctness checks.
+- Network throughput, beyond one number. The firewall suite's `nettest upload` sends 256 KiB to a host sink:
+  about 4.1 s (65 KB/s) without loss, and about the same with 10% of frames dropped, on a ping of 10 ms or less.
+  The link is not the limit. Frames between the adapter's driver and netd move in a pass of the kernel's main
+  loop. netd rings the kernel's doorbell for frames it sends, but a ring-3 driver may not, so a received frame
+  (the ACKs that pace the sender included) waits for the next pass. A pass takes 10 ms when idle and 100 to
+  170 ms while the desktop draws. Sends of 1460 bytes, one service call each, took 7.3 s. Moving the relay out of
+  the main loop is the fix, and it is not done.
 - Storage throughput (MB/s) for AuraFS reads and writes, and fsync latency.
 - Memory reclaim speed under pressure. The swap suites check correctness, not speed.
 - Any number on real hardware. The [hardware matrix](HARDWARE-MATRIX.md) lists the machines to measure on.

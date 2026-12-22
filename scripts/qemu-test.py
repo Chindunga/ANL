@@ -409,7 +409,8 @@ TLS = "scripts/testdata/tls/"
 tls = [subprocess.Popen([sys.executable, TLS + "serve.py", str(port), TLS + c + ".pem", TLS + c + ".key", "target/www"],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for port, c in [(8443, "server"), (8444, "untrusted")]]
 dns6 = subprocess.Popen([sys.executable, "scripts/testdata/dns-fixture.py"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-import atexit; atexit.register(lambda: [p.kill() for p in [www, echo, dns6] + tls])
+sink = subprocess.Popen([sys.executable, "scripts/testdata/upload-sink.py", "7778"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+import atexit; atexit.register(lambda: [p.kill() for p in [www, echo, dns6, sink] + tls])
 
 if LOCAL_DNS:
     # Opt-in for an isolated network namespace whose resolv.conf lists
@@ -3769,10 +3770,22 @@ def firewall_smoke():
         q.run("net get 10.0.2.2 8080 /big.bin", r"out: [^\n]*(body \d+ bytes, sha256|net get: )", 25)
         m = re.search(r"body (\d+) bytes, sha256 ([0-9a-f]+)", log()[n:])
         if not m or m.group(2) != want: failures.append(f"net: the download under 10% loss was not whole ({m.group(1) + ' bytes' if m else 'no body'})")
+        # Congestion: the guest's own TCP (smoltcp, Reno) sends 256 KiB through the same loss; the sink checks every byte.
+        q.run("pkg install nettest", r"out: [^\n]*installed[^\n]*nettest")
+        q.run("permit nettest all", r"out: [^\n]*nettest may now use")
+        q.run("run nettest upload 262144", r"started nettest as pid")
+        u = require(r"nettest: upload of 262144 bytes sent in (\d+) ms \((\d+) wait\(s\) for room\); the sink: ([^\n]*)", n, 90)
+        if u and not re.match(r"got 262144 in \d+ ms whole", u.group(3)): failures.append(f"net: the upload under 10% loss: {u.group(3)}")
+        elif u: print(f"  congestion: 256 KiB uploaded through 10% loss in {u.group(1)} ms ({u.group(2)} waits for window room), every byte checked")
         n = q.mark(); q.run("net impair 0", r"out: net impair: 0%")
         d = re.search(r"; (\d+) received and (\d+) sent dropped so far", log()[n:])
         if not d or int(d.group(1)) == 0 or int(d.group(2)) == 0: failures.append(f"net impair: frames were not dropped both ways ({d.groups() if d else '?'})")
         else: print(f"  loss: {d.group(1)} received and {d.group(2)} sent frames dropped; the 32 KiB download arrived whole")
+        # The same upload without loss, for comparison.
+        k = q.mark(); q.run("run nettest upload 262144", r"started nettest as pid")
+        b = require(r"nettest: upload of 262144 bytes sent in (\d+) ms \(\d+ wait\(s\) for room\); the sink: ([^\n]*)", k, 60)
+        if not re.match(r"got 262144 in \d+ ms whole", b.group(2)): failures.append(f"net: the upload without loss: {b.group(2)}")
+        else: print(f"  congestion: the same upload without loss took {b.group(1)} ms")
         # Time-outs: with every frame dropped a request gives up within its time; netd keeps running.
         q.run("net", r"out:   stack    smoltcp 0\.12 in netd, pid \d+")
         pid = re.findall(r"in netd, pid (\d+)", log())[-1]
@@ -4024,6 +4037,11 @@ def sdk_app(q, require):
     require(r'wm: app window "SDK demo" gone|wm: closed app window "SDK demo"', k, 15)
     q.click(100, 300)
     q.run("display", r"out: [^\n]*app services: [1-9]\d* notification\(s\), [1-9]\d* clipboard use\(s\), [1-9]\d* appearance ask\(s\), 0 play\(s\)")
+    # Roadmap 12.3: the app's own log, named by the kernel after the app, read back in the Terminal.
+    q.run("applog show sdkdemo", r"out: [^\n]*\[\d+\] SDK checks ran \(showing in ~/Library/Logs\)")
+    q.run("applog line show is plain text here", r"applog: logged")
+    q.run("applog list", r"out: [^\n]*aush\s+\d+ bytes(?:\nout: [^\n]*)*?\nout: [^\n]*sdkdemo\s+\d+ bytes")
+    q.run("applog show ../etc", r"that program name cannot name a log")
 
 
 def desktop_fundamentals(q, require):

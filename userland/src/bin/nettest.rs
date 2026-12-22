@@ -8,6 +8,10 @@
 //! AAAA records (the test points the resolver at the harness's DNS server first). QEMU's user network takes
 //! the connection to `fec0::2` to the host over IPv6, which the test host may not have: the far end's answer is
 //! reported, not judged.
+//!
+//! `nettest upload <bytes>`: a bulk TCP upload to the harness's sink on 10.0.2.2:7778, which checks every byte.
+//! Here the guest's own TCP (smoltcp, Reno) is the sender: under `net impair` loss it has to retransmit and
+//! cut its window. The upload waits for room with `net_wait` instead of a sleep loop.
 #![no_std]
 #![no_main]
 use aurora_userland::sysabi::*;
@@ -58,6 +62,60 @@ fn v6() -> i32 {
 
 /// `nettest wait`: `net_wait` (ABI 1.24) times out, wakes for a datagram, a writable socket, an opening TCP
 /// connection, its answer and its end, and reports ids that are not open; bad arguments are refused.
+/// The upload's byte `i`, as the harness's sink expects it.
+fn pattern(i: usize) -> u8 { (i.wrapping_mul(7) ^ (i >> 8)) as u8 }
+
+fn upload(total: usize) -> i32 {
+    if total == 0 || total > 4 << 20 { Line::new().s("nettest: upload takes 1 byte to 4 MiB").say(); return 1; }
+    let c = match net_open("tcp", "10.0.2.2", 7778) { Ok(c) => c, Err(e) => { Line::new().s("nettest: upload: open failed: ").s(e.text()).say(); return 1; } };
+    if wait_open(c, 10_000) != NetState::Open { Line::new().s("nettest: upload: the sink did not answer").say(); let _ = net_close(c); return 1; }
+    let none = NetReady { conn: NetConn(0), read: false, write: false, gone: false };
+    let mut ready = [none; 1];
+    let mut head = [0u8; 32];
+    let mut b = [0u8; 20];
+    let mut at = b.len();
+    let mut v = total;
+    loop { at -= 1; b[at] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+    let n = &b[at..];
+    head[..7].copy_from_slice(b"UPLOAD ");
+    head[7..7 + n.len()].copy_from_slice(n);
+    head[7 + n.len()] = b'\n';
+    let head = &head[..8 + n.len()];
+    let t0 = uptime_ms();
+    let (mut sent, mut waits) = (0usize, 0u32);
+    // Close to the 8 KiB limit of one service-call request.
+    let mut chunk = [0u8; 8000];
+    let size = head.len() + total;
+    while sent < size && uptime_ms() - t0 < 60_000 {
+        let k = (size - sent).min(chunk.len());
+        for (j, slot) in chunk[..k].iter_mut().enumerate() {
+            let at = sent + j;
+            *slot = if at < head.len() { head[at] } else { pattern(at - head.len()) };
+        }
+        match net_send(c, &chunk[..k]) {
+            Ok(0) => { waits += 1; let _ = net_wait(&[c], false, true, 5000, &mut ready); }
+            Ok(m) => sent += m,
+            Err(e) => { Line::new().s("nettest: upload: send failed: ").s(e.text()).say(); break; }
+        }
+    }
+    // The sink answers once it has every byte.
+    let mut ans = [0u8; 128];
+    let mut got = 0;
+    while got < ans.len() && uptime_ms() - t0 < 70_000 && !ans[..got].contains(&b'\n') {
+        match net_recv(c, &mut ans[got..]) {
+            Ok((0, NetState::Open)) => { let _ = net_wait(&[c], true, false, 5000, &mut ready); }
+            Ok((k, NetState::Open)) => got += k,
+            Ok((k, _)) => { got += k; break; }
+            Err(_) => break,
+        }
+    }
+    let took = uptime_ms() - t0;
+    let line = core::str::from_utf8(&ans[..got]).unwrap_or("").trim();
+    Line::new().s("nettest: upload of ").u(total as u64).s(" bytes sent in ").u(took).s(" ms (").u(waits as u64).s(" wait(s) for room); the sink: ").s(if line.is_empty() { "no answer" } else { line }).say();
+    let _ = net_close(c);
+    if sent == size && line.starts_with("got ") && line.ends_with(" whole") { 0 } else { 1 }
+}
+
 fn wait() -> i32 {
     let none = NetReady { conn: NetConn(0), read: false, write: false, gone: false };
     let mut out = [none; 8];
@@ -112,7 +170,13 @@ fn wait() -> i32 {
 fn main() -> i32 {
     let mut ab = [0u8; 256];
     let block = args_into(&mut ab);
-    match arg_block(block).0.next() { Some("v6") => return v6(), Some("wait") => return wait(), _ => {} }
+    let mut words = arg_block(block).0;
+    match words.next() {
+        Some("v6") => return v6(),
+        Some("wait") => return wait(),
+        Some("upload") => return upload(words.next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(65536)),
+        _ => {}
+    }
     // TCP: an HTTP request to the host web server, read to the end.
     match net_open("tcp", "10.0.2.2", 8080) {
         Err(e) => { Line::new().s("nettest: open tcp failed: ").s(e.text()).say(); ok("a TCP connection opens", false); }

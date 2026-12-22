@@ -2,6 +2,7 @@
 
 ## Unreleased (after 0.11.0)
 
+- Congestion test (roadmap §10.1): `nettest upload` sends 256 KiB through 10% loss to a checking sink, with netd's TCP as the sender. It found the throughput limit: 65 KB/s in QEMU, set by the kernel's frame relay, not the link (PERFORMANCE.md).
 - App logging (roadmap §12.3): `aurora_sdk::log::line` writes to the app's own `~/Library/Logs/<app>.log`, named by the kernel after the calling app, with time, uptime and pid; lines cut at 240 bytes, the file rotated at 64 KiB. `applog show <app> [n]` and `applog list` read the logs back. `CALL_NET_WAIT` moved from 0xFF, the empty probe the SDK's `home()` sends, to 0xEF.
 - ABI 1.24: `CALL_NET_WAIT` / `net_wait` sleeps until a program's connections are readable or writable, or a time passes (roadmap §10.1 socket API).
 - Networking (roadmap §10.1): cut DNS answers are asked again over TCP (RFC 7766) and expired answers are used when no server answers (RFC 8767). `net static`/`net dhcp` (admin) configure eth0, saved to `/System/Library/network.conf`. `net diag` checks link, stack, address, router and resolver. netd gains IPv4 fragmentation and Reno congestion control; test builds have `net impair` for loss, and the firewall suite checks fragments, a whole download under 10% loss, and time-outs.

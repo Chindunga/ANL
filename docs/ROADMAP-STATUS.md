@@ -730,8 +730,13 @@ socket options (time-outs, keep-alive, no-delay) and no half-close.
 - **The netd local-request measure** no longer counts starting the HTTP server, which maps six socket buffers.
   One such request added over 4 ms to an average over 10, and failed the suite's 5 ms check. The 6 read requests
   now average 0.7 ms.
-- **Not yet:** a congestion test proper, meaning a bandwidth-limited link with a queue, showing netd's sender
-  backing off. Reno is enabled, but only exercised through the loss test, where netd mostly receives.
+- **Congestion test.** `nettest upload <bytes>` (test app) sends a pattern to a sink in the harness
+  (`scripts/testdata/upload-sink.py`, port 7778), which checks every byte. Here netd's own TCP is the sender,
+  waiting for room with `net_wait`. Under 10% loss each way, 256 KiB arrived whole in 3.9 s, with 31 sent frames
+  dropped and retransmitted by netd's Reno; without loss the same upload took 4.1 s.
+  - That both take the same time shows the limit is not the link but the frame relay between the adapter's driver
+    and netd, once per pass of the kernel's main loop: see [PERFORMANCE.md](PERFORMANCE.md#not-measured-yet).
+  - Not done: a bandwidth-limited link with a queue, which would show the window shrinking.
 
 Not yet for IPv6:
 - resolvers over IPv6, and those routers advertise (RDNSS);
@@ -773,9 +778,10 @@ Not yet for TLS: TLS 1.2 servers; RSA certificates; revocation (OCSP, CRLs); cli
 trust store with public authorities (release images ship it empty); TLS in system services.
 
 Not yet (rest of §10.1):
-- interface configuration beyond DHCP;
 - Wi-Fi;
-- congestion tests of the stack; a fuzzer run on the host against netd's configuration of smoltcp.
+- a fuzzer run on the host against netd's configuration of smoltcp;
+- throughput: frames move between the adapter's driver and netd once per pass of the kernel's main loop (65 KB/s
+  in QEMU).
 
 ## Phase 5, §10.2: IPC and service contracts
 

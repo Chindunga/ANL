@@ -360,7 +360,7 @@ Avoid expanding the driver catalogue faster than it can be validated.
 - [x] Add network interface configuration and diagnostics.
 - [ ] Complete Wi-Fi management.
 - [x] Evaluate VPN support after the core network API is stable. (WireGuard, `vpn` suite)
-- [ ] Test malformed packets, retransmission, fragmentation, timeouts, and congestion.
+- [x] Test malformed packets, retransmission, fragmentation, timeouts, and congestion.
 ### Acceptance criteria
 - Ordinary applications can use a documented network API.
 - Network access is governed by enforceable application permissions.
