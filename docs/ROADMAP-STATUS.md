@@ -227,6 +227,30 @@ Since 2026-12-22 ([CAPABILITIES.md](CAPABILITIES.md)):
 
 Not yet: a test that revokes while a call is in progress, and destination limits for `network`.
 
+## Phase 2 §7.4 — Encryption, TPM and audit
+
+Written up in [STORAGE-CRYPTO.md](STORAGE-CRYPTO.md) (2026-12-22):
+
+- **Review of metadata integrity and rollback.** Eight findings against an attacker with the disk. The main
+  ones: metadata has CRCs, not keyed MACs (M1); system files such as the accounts file are in the clear (M2:
+  the admin's PIN record or escrow public key can be replaced offline); nothing outside the disk counts volume
+  generations, so the whole disk can be rolled back (M6). Program signatures and encrypted file contents hold.
+- **Authenticated integrity** for encrypted volumes: a design with per-block HMAC tags, a Merkle tree whose root
+  commits with each AuraFS journal commit, and a TPM NV counter against rollback. Not implemented.
+- **System-volume encryption and preboot unlock:** eight requirements. The prompt runs in a minimal signed
+  userspace from the ESP, because every keyboard driver is in ring 3. Unlock is by TPM (PCRs 0, 2, 4, 7, 9
+  and a PIN), passphrase or recovery key, with resealing before an update's reboot. Not implemented.
+- **Key lifecycle:** a table for every key (PIN KEK, file key, escrow pair, FDE master and data keys, audit
+  keys, backup key, build key): how it is generated, derived, rotated, recovered and destroyed.
+- **TPM enrolment and trust:** ownership, EK certificate check, an AK certified by the EK instead of trusted on
+  first use, sealing policy, golden values, clearing. Not implemented.
+- **Audit log under crash and a full disk (tested, aush host tests).** A power cut at each device write of a
+  record never leaves a torn line or a broken chain. On a full disk, events used to be dropped silently. They
+  are now counted, shown by `audit`, and recorded as one record ("N audit record(s) could not be written")
+  once there is room.
+
+Not yet: TPM validation on physical hardware, and an independent security review.
+
 ## Phase 3 §8.1 — File-system correctness (model tests)
 
 `aurafs/tests/model.rs` runs random sequences of make-folder, write, append, truncate, remove and rename

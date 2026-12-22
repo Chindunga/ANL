@@ -48,6 +48,9 @@ pub struct State {
     first: Option<[u8; 32]>,
     /// Denials this minute: (minute, recorded, held back).
     denials: (u64, u32, u32),
+    /// Events that could not be written (the disk full, or a write error) since the last record that was. The
+    /// next record that can be written is preceded by one that says how many, so a gap is never silent.
+    lost: u64,
 }
 
 impl Drop for State {
@@ -96,7 +99,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 while next <= last.n { key = evolve(&key); next += 1; prev = last.tag; }
             }
         }
-        self.audit = State { key: Some(key), next, prev, sealed: sealed.unwrap_or_default(), first: None, denials: (0, 0, 0) };
+        self.audit = State { key: Some(key), next, prev, sealed: sealed.unwrap_or_default(), first: None, denials: (0, 0, 0), lost: 0 };
     }
 
     /// Starts a new log. Its first key is sealed to the admin's escrow key, so there must be one.
@@ -104,7 +107,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let Some(p) = self.admin_public() else { return false };
         if self.fs.root.stat(&Cred::KERNEL, LOG).is_ok() || self.fs.root.stat(&Cred::KERNEL, KEY).is_ok() { return false; }
         let mut k: [u8; 32] = aurora_crypto::rng::bytes();
-        self.audit = State { key: Some(k), next: 0, prev: [0; 32], sealed: sealbox::seal(&p, AAD, &k), first: Some(k), denials: (0, 0, 0) };
+        self.audit = State { key: Some(k), next: 0, prev: [0; 32], sealed: sealbox::seal(&p, AAD, &k), first: Some(k), denials: (0, 0, 0), lost: 0 };
         k.iter_mut().for_each(|b| unsafe { core::ptr::write_volatile(b, 0) });
         if self.audit_save().is_err() { self.audit.key = None; return false; }
         true
@@ -126,22 +129,40 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     /// Records an event. `user` defaults to the signed-in account.
     pub fn audit(&mut self, user: Option<&str>, event: &str) {
         if self.audit.key.is_none() && self.audit_start() { self.audit(Some("kernel"), "audit log started"); }
-        let Some(k) = self.audit.key else { return };
+        if self.audit.key.is_none() { return; }
+        // Events lost before this one are recorded first, as one record with their number.
+        if self.audit.lost > 0 {
+            let lost = self.audit.lost;
+            if !self.audit_write("kernel", &format!("{} audit record(s) could not be written before this one (disk full or write error)", lost)) {
+                self.audit.lost += 1;
+                return;
+            }
+            self.audit.lost = 0;
+        }
         let user = clean(user.unwrap_or(&self.me.name));
-        let event = clean(event);
+        if !self.audit_write(&user, &clean(event)) { self.audit.lost += 1; }
+    }
+
+    /// Appends one record and moves the key on. False if the log could not be written; the chain is unchanged.
+    fn audit_write(&mut self, user: &str, event: &str) -> bool {
+        let Some(k) = self.audit.key else { return false };
         let (n, time) = (self.audit.next, self.host.epoch());
-        let tag = tag_of(&k, &self.audit.prev, n, time, &user, &event);
+        let tag = tag_of(&k, &self.audit.prev, n, time, user, event);
         let line = format!("{}\t{}\t{}\t{}\t{}\n", n, time, user, event, hex(&tag));
         let r = if self.fs.root.stat(&Cred::KERNEL, LOG).is_ok() { self.fs.root.write_file(&Cred::KERNEL, LOG, line.as_bytes(), true) }
             else { self.fs.root.provision_file(LOG, aurafs::SYSTEM_UID, Sphere::Private, NodeKind::File, line.as_bytes()) };
-        if r.is_err() { return; }
+        if r.is_err() { return false; }
         // The old key is gone once the new one is saved.
         self.audit.key = Some(evolve(&k));
         self.audit.next += 1;
         self.audit.prev = tag;
         let _ = self.audit_save();
         let _ = self.fs.root.sync();
+        true
     }
+
+    /// Events not written since the last record that was (shown by `audit` and `sys`).
+    pub fn audit_lost(&self) -> u64 { self.audit.lost }
 
     /// Records a refusal, at most `DENIALS_PER_MINUTE` a minute; the rest are counted in one record.
     pub fn audit_denial(&mut self, user: Option<&str>, event: &str) {
@@ -168,7 +189,10 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     return;
                 };
                 match verify(&log, &first) {
-                    Ok(n) if n == self.audit.next => out.push(format!("{}all {} record(s) are intact and in order", style::OK, n)),
+                    Ok(n) if n == self.audit.next => {
+                        out.push(format!("{}all {} record(s) are intact and in order", style::OK, n));
+                        if self.audit.lost > 0 { out.push(format!("{}{} event(s) since the last record could not be written (disk full or write error)", style::ERR, self.audit.lost)); }
+                    }
                     Ok(n) => out.push(err(name, format!("{} record(s) check out, but {} were written: the newest were removed", n, self.audit.next))),
                     Err(e) => out.push(err(name, e)),
                 }
@@ -183,6 +207,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                         None => out.push(format!("{}  (not a record) {}", style::DIM, l)),
                     }
                 }
+                if self.audit.lost > 0 { out.push(format!("{}{} newer event(s) could not be written (disk full or write error)", style::ERR, self.audit.lost)); }
             }
             _ => out.push(err(name, "usage: audit [<count> | verify]")),
         }

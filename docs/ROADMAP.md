@@ -215,13 +215,13 @@ Do not treat `Implemented` as equivalent to `Hardware validated`.
 
 ## 7.4 Encryption, TPM, and audit
 ### Work items
-- [ ] Design authenticated integrity protection for encrypted storage.
-- [ ] Review metadata integrity and rollback resistance.
-- [ ] Define system-volume encryption and preboot unlock requirements.
-- [ ] Document key generation, derivation, rotation, recovery, and destruction.
+- [x] Design authenticated integrity protection for encrypted storage.
+- [x] Review metadata integrity and rollback resistance.
+- [x] Define system-volume encryption and preboot unlock requirements.
+- [x] Document key generation, derivation, rotation, recovery, and destruction.
 - [ ] Validate TPM measurements on physical hardware.
-- [ ] Define TPM enrollment and trust establishment.
-- [ ] Test audit-log integrity and behaviour under disk-full and crash conditions.
+- [x] Define TPM enrollment and trust establishment.
+- [x] Test audit-log integrity and behaviour under disk-full and crash conditions.
 - [ ] Commission an independent security review before making strong assurance claims.
 ### Acceptance criteria
 - Encryption protects confidentiality and detects unauthorized modification according to the documented design.

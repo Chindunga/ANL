@@ -85,7 +85,8 @@ Security events are recorded in `/var/log/audit.log`: sign-ins (and refused PINs
 - The key changes after every record (`k_{n+1} = SHA-256(… k_n)`), and only the newest key is kept on disk, in `/etc/aura/audit.key`. Someone who reads that key later, whether an intruder, the admin or someone with the disk, cannot forge or change any record written before.
 - The first key is sealed to the admin's escrow key. It opens at the admin's sign-in, and `audit verify` checks every record from it.
 - `audit verify` reports a changed record, records removed or added in the middle, and (by comparing with the writer's own count) the newest records removed.
-- The log starts with the first event after an admin account exists. A record written just before a crash, whose key change was not saved, is stepped past at the next boot.
+- The log starts with the first event after an admin account exists. A record written just before a crash, whose key change was not saved, is stepped past at the next boot. A power cut at any device write of a record leaves the record whole or absent (tested at every write).
+- Events that cannot be written (a full disk, a write error) are counted. `audit` and `audit verify` show the count, and the first record written once there is room says how many were missed. The count is lost if the machine restarts first.
 
 Limits:
 - Someone who holds the current key can add false records after the last true one.

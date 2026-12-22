@@ -1139,3 +1139,91 @@ fn diagnostic_report() {
     assert!(!body.contains("1111"));
     assert!(text(&s.exec("diag to")).contains("usage: diag"));
 }
+
+/// Drops every write after `budget` writes: a power cut in the middle of an operation.
+struct Cut { disk: RamDisk, budget: usize }
+impl BlockDevice for Cut {
+    fn block_count(&self) -> u64 { self.disk.block_count() }
+    fn read_block(&mut self, n: u64, b: &mut [u8]) -> aurafs::Result<()> { self.disk.read_block(n, b) }
+    fn write_block(&mut self, n: u64, b: &[u8]) -> aurafs::Result<()> {
+        if self.budget == 0 { return Ok(()); }
+        self.budget -= 1;
+        self.disk.write_block(n, b)
+    }
+}
+
+/// A session on `bytes` as the admin, signed in (so `audit verify` has the first key).
+fn admin_on(bytes: Vec<u8>) -> Session<RamDisk, MockHost> {
+    let mut r = Session::new(AuraFs::mount(RamDisk { data: bytes }, 9).unwrap(), MockHost, "admin");
+    r.strict_surface = false;
+    r.exec("become admin 0000");
+    r
+}
+
+#[test]
+fn audit_log_survives_a_power_cut_at_every_write() {
+    // A log with a few records, on disk.
+    let mut s = session("admin");
+    s.exec("become admin 0000");
+    s.exec("clearance alice internal");
+    s.audit(None, "before the cut");
+    let base = s.fs.into_device().data;
+    // How many device writes one record takes.
+    let mut probe = Session::new(AuraFs::mount(Cut { disk: RamDisk { data: base.clone() }, budget: usize::MAX }, 9).unwrap(), MockHost, "admin");
+    let before = probe.fs.root.device().budget;
+    probe.audit(Some("admin"), "the record being cut");
+    let writes = before - probe.fs.root.device().budget;
+    assert!(writes >= 3, "writes={}", writes);
+    for k in 0..=writes {
+        let mut cut = Session::new(AuraFs::mount(Cut { disk: RamDisk { data: base.clone() }, budget: k }, 9).unwrap(), MockHost, "admin");
+        cut.audit(Some("admin"), "the record being cut");
+        let bytes = cut.fs.into_device().disk.data;
+        // After the restart: the chain checks out, the record is there or not at all, and the writer goes on.
+        let mut r = admin_on(bytes);
+        let log = String::from_utf8(r.fs.root.read_file(&Cred::KERNEL, audit::LOG).unwrap()).unwrap();
+        assert!(log.lines().all(|l| audit::parse(l).is_some()), "cut after {} writes: a torn line\n{}", k, log);
+        let t = text(&r.exec("audit verify"));
+        assert!(t.contains("intact and in order"), "cut after {} of {} writes: {}", k, writes, t);
+        r.audit(None, "after the restart");
+        let t = text(&r.exec("audit verify"));
+        assert!(t.contains("intact and in order"), "cut after {} writes, then one more record: {}", k, t);
+    }
+}
+
+#[test]
+fn audit_log_counts_what_a_full_disk_kept_out() {
+    let mut s = session("admin");
+    s.exec("become admin 0000");
+    // A log larger than one block, so that rewriting it needs more room than the last free block. (A log that
+    // fits one block keeps going on a full disk: each rewrite frees the block of the one before.)
+    for i in 0..100 { s.audit(None, &std::format!("before the disk filled {}", i)); }
+    // Fill the disk: large files first, then single blocks, until nothing more fits.
+    let mut fill = 0;
+    for size in [1 << 20, 64 << 10, 4 << 10, 512] {
+        loop {
+            match s.fs.root.write_file(&Cred::KERNEL, &std::format!("/public/fill{}", fill), &std::vec![7u8; size], false) {
+                Ok(()) => fill += 1,
+                Err(e) => { assert_eq!(e, aurafs::FsError::NoSpace); break; }
+            }
+        }
+    }
+    assert!(s.fs.root.usage().free_blocks <= 2, "{:?}", s.fs.root.usage());
+    let records = |s: &mut Session<RamDisk, MockHost>| String::from_utf8(s.fs.root.read_file(&Cred::KERNEL, audit::LOG).unwrap()).unwrap().lines().count();
+    let n = records(&mut s);
+    for i in 0..5 { s.audit(None, &std::format!("lost event {}", i)); }
+    assert_eq!(records(&mut s), n, "nothing was written");
+    assert_eq!(s.audit_lost(), 5);
+    let t = text(&s.exec("audit"));
+    assert!(t.contains("newer event(s) could not be written"), "{}", t);
+    // Room again: the gap is recorded first, then the event, and the chain is whole.
+    for i in 0..fill { let _ = s.fs.root.remove(&Cred::KERNEL, &std::format!("/public/fill{}", i)); }
+    s.audit(None, "after space was freed");
+    assert_eq!(s.audit_lost(), 0);
+    let log = String::from_utf8(s.fs.root.read_file(&Cred::KERNEL, audit::LOG).unwrap()).unwrap();
+    let tail: Vec<&str> = log.lines().rev().take(2).collect();
+    assert!(tail[1].contains("audit record(s) could not be written before this one"), "{}", log);
+    assert!(tail[1].contains("\t5 audit record(s)"), "{}", tail[1]);
+    assert!(tail[0].contains("after space was freed"), "{}", log);
+    let t = text(&s.exec("audit verify"));
+    assert!(t.contains("intact and in order"), "{}", t);
+}
