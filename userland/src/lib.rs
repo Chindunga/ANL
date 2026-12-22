@@ -1043,7 +1043,9 @@ pub mod drv {
     #[derive(Clone, Copy, Default)]
     pub struct Dev { pub vendor: u16, pub device: u16, pub bus: u8, pub dev: u8, pub func: u8, pub irq: u8, pub bars: [Bar; 6],
         /// How the kernel wired the device's interrupt (`IRQ_*`): an interrupt wakes the driver from `sleep`.
-        pub irq_mode: u8 }
+        pub irq_mode: u8,
+        /// The IOMMU confines the device's DMA to this driver's own buffers (false on older kernels).
+        pub dma_confined: bool }
     pub const IRQ_NONE: u8 = 0;
     pub const IRQ_MSI: u8 = 1;
     pub const IRQ_MSIX: u8 = 2;
@@ -1087,7 +1089,8 @@ pub mod drv {
         // A kernel without the interrupt bytes answers 104.
         if n != b.len() as u64 && n != (8 + 6 * 16) as u64 { return None; }
         let irq_mode = if n == b.len() as u64 { b[8 + 6 * 16] } else { IRQ_NONE };
-        let mut d = Dev { vendor: u16::from_le_bytes([b[0], b[1]]), device: u16::from_le_bytes([b[2], b[3]]), bus: b[4], dev: b[5], func: b[6], irq: b[7], bars: [Bar::default(); 6], irq_mode };
+        let dma_confined = n == b.len() as u64 && b[8 + 6 * 16 + 2] & 1 != 0;
+        let mut d = Dev { vendor: u16::from_le_bytes([b[0], b[1]]), device: u16::from_le_bytes([b[2], b[3]]), bus: b[4], dev: b[5], func: b[6], irq: b[7], bars: [Bar::default(); 6], irq_mode, dma_confined };
         for i in 0..6 {
             let (base, l) = (u64_at(&b, 8 + i * 16), u64_at(&b, 16 + i * 16));
             d.bars[i] = Bar { base, len: l & !(1 << 63), mem: l >> 63 == 0 && l != 0 };

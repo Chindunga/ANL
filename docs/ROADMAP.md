@@ -178,7 +178,7 @@ Do not treat `Implemented` as equivalent to `Hardware validated`.
 - [x] Evaluate interrupt remapping support. (evaluated: not used yet; the gap is in DMA-POSTURE.md)
 - [x] Define conservative behaviour when DMA isolation is unavailable.
 - [x] Audit DMA mapping creation, revocation, device reset, and reassignment.
-- [ ] Test stale mappings and malicious device behaviour.
+- [x] Test stale mappings and malicious device behaviour.
 ### Acceptance criteria
 - Every supported configuration has a documented DMA security posture.
 - Untrusted devices do not receive unrestricted access contrary to the declared policy.
@@ -188,7 +188,7 @@ Do not treat `Implemented` as equivalent to `Hardware validated`.
 ## 7.2 Driver and process capabilities
 ### Work items
 - [x] Formalize device grants and their scope.
-- [ ] Make grants revocable and safe during active I/O.
+- [x] Make grants revocable and safe during active I/O.
 - [x] Define shared-buffer ownership and lifetime rules.
 - [x] Validate mailbox and shared-memory descriptors.
 - [x] Audit interrupt assignment and teardown.

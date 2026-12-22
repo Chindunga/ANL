@@ -2,6 +2,7 @@
 
 ## Unreleased (after 0.11.0)
 
+- DMA (roadmap §7.1): the hostile-driver suite runs with VT-d and makes the edu device itself write to kernel memory, past its buffer and into the previous driver instance's freed buffer; the IOMMU blocks all three. `dev` gains a flags byte (bit 0: DMA confined).
 - Device lifecycle (roadmap §9.1): `devices <bus:dev.fn>` describes any device the same way (identity, stable id, state, driver, granted resources); the driver startup and shutdown contract and the rules for I/O during revocation are written down in DRIVERS.md; the hot-swap suite plugs the same slot six times and ejects the drive while a test app (`iowriter`, test images only) is writing to it.
 - Backup and restore (roadmap §8.3): `aurafs tm-rebuild` makes a new system disk from a backup snapshot (accounts, key vaults, settings and every user's files, with owners and spheres), tested by booting the rebuilt disk in QEMU; Settings > Backups lists snapshots and offers Back up now and Restore home folder (into a new folder, shown in Files), through a new desktop call (`backup`, 44) limited to status, list, now and restore.
 - Block layer (roadmap §8.2): a `flush-order` QEMU suite traces the commands the AHCI and NVMe devices receive and checks that every write group is followed by a flush and every save ends with one; the block request rules (ordering, flushes, time-outs, cancellation) are written down in KERNEL.md, which had an out-of-date time-out; `perfbase` measures small reads behind a stream of writes (`mixed.*`, 3.1 ms alone, 12.1 ms behind writes).

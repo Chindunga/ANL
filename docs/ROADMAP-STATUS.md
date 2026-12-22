@@ -187,8 +187,15 @@ test images only, bound to QEMU's edu device) tries 19 routes past its grant: mo
 offsets out of range, ports that are not its own (0xcf8, 0x60, COM1), BARs it does not have, registering mailboxes
 of four other driver classes, the screen, 1 GiB of DMA, and physical addresses of its stack and of kernel memory.
 All 19 are refused and its own BAR still works. It then crashes: the kernel restarts it three times, gives up, marks
-the device failed, and the disk, the other drivers (0 restarts) and the desktop carry on. Not yet: revoking a
-grant while the driver has I/O in flight.
+the device failed, and the disk, the other drivers (0 restarts) and the desktop carry on.
+
+Since 2026-12-22:
+- **Revoking a grant with I/O in flight** is covered by §9.1: block requests, removals and restarts are
+  serialized on the kernel task, and the hot-swap suite ejects a drive while an app writes to it.
+- **§7.1, a malicious device and stale mappings.** The hostile-driver suite now runs with VT-d. The device
+  itself (edu's DMA engine) writes to kernel memory, past the driver's buffer, and into the freed buffer of the
+  driver instance before it. All three are blocked and logged (fault reason 0x5), while DMA inside the driver's
+  own page works. Each restart gets a new DMA domain (DMA-POSTURE.md).
 
 ## Phase 2 §7.3 — Application sandboxing (escape tests)
 

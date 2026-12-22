@@ -577,9 +577,11 @@ pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(S
                 b.extend_from_slice(&device.to_le_bytes());
                 b.extend_from_slice(&[bus, dev, func, irq]);
                 for (base, len, mem) in bars { b.extend_from_slice(&base.to_le_bytes()); b.extend_from_slice(&(len | if mem { 0 } else { 1 << 63 }).to_le_bytes()); }
-                // ABI 1.x addition: how the device interrupts (0 polled, 1 MSI, 2 MSI-X, 3 INTx) and the vector or line.
+                // ABI 1.x addition: how the device interrupts (0 polled, 1 MSI, 2 MSI-X, 3 INTx) and the vector or line,
+                // then flags: bit 0 set when the IOMMU confines the device's DMA to the driver's own buffers.
                 let (mode, which) = irqs.mode.code();
-                b.extend_from_slice(&[mode, which, 0, 0, 0, 0, 0, 0]);
+                let flags = u8::from(crate::iommu::confines((bus, dev, func)));
+                b.extend_from_slice(&[mode, which, flags, 0, 0, 0, 0, 0]);
                 let (ptr, cap) = (r.a, r.b as usize);
                 b.truncate(cap);
                 let n = b.len() as u64;

@@ -86,6 +86,19 @@ The `hostile-driver` QEMU suite tests rules 2, 3 and 7 from the driver's side (1
 the kernel restarts the crashing driver three times and then stops, with the other drivers and the disk
 unaffected.
 
+The same suite runs with VT-d and makes the **device** hostile, through the DMA engine of QEMU's `edu`
+device (since 2026-12-22). The driver learns from `dev` (flags bit 0) that the IOMMU confines its device, and only
+then:
+- copies 64 bytes into the device and back out inside its own DMA page. This works;
+- has the device write to kernel memory at 0x100000, and 16 MiB past its own page. The IOMMU blocks both
+  (fault reason 0x5, a write to a page that is not mapped), and the kernel logs
+  `[deny] iommu: blocked DMA write by <device> at <page>`;
+- **stale mapping:** each instance leaves its page's address in the device's destination register. After the
+  crash, the next instance has the device write to that address, the previous driver's freed buffer. The IOMMU
+  blocks it: the restarted driver gets a new domain without the old mappings.
+
+Without an IOMMU the driver skips these writes, since they would land in memory that is not its own.
+
 ## Claims
 
 AuroraOS claims, **only with VT-d covering all PCI devices**, that a device

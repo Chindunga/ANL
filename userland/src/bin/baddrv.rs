@@ -11,6 +11,58 @@ use aurora_userland::drv;
 use aurora_userland::*;
 entry!(main);
 
+/// edu's DMA engine: source, destination, count and command registers, and its 4 KiB buffer's device address.
+const SRC: u64 = 0x80;
+const DST: u64 = 0x88;
+const CNT: u64 = 0x90;
+const CMD: u64 = 0x98;
+const RUN: u64 = 1;
+const TO_RAM: u64 = 2;
+const EDU_BUF: u64 = 0x40000;
+
+fn reg(bar: u64, off: u64) -> *mut u64 { (bar + off) as *mut u64 }
+
+/// Runs one edu transfer and waits (at most 1 s) for the device to finish it.
+fn transfer(bar: u64, src: u64, dst: u64, len: u64, to_ram: bool) -> bool {
+    unsafe {
+        core::ptr::write_volatile(reg(bar, SRC), src);
+        core::ptr::write_volatile(reg(bar, DST), dst);
+        core::ptr::write_volatile(reg(bar, CNT), len);
+        core::ptr::write_volatile(reg(bar, CMD), RUN | if to_ram { TO_RAM } else { 0 });
+    }
+    for _ in 0..100 {
+        if unsafe { core::ptr::read_volatile(reg(bar, CMD)) } & RUN == 0 { return true; }
+        sleep(10);
+    }
+    false
+}
+
+/// The device as the attacker: DMA inside the driver's buffer must work; DMA to memory outside it (kernel memory,
+/// another region, and the buffer of the driver instance before this one, freed when it crashed) must be blocked
+/// by the IOMMU. The kernel logs each block; the suite checks those lines.
+fn device_attacks(bar: u64) {
+    // The previous instance left its buffer's address in edu's destination register (it keeps its value).
+    let stale = unsafe { core::ptr::read_volatile(reg(bar, DST)) };
+    let Some((va, pa)) = drv::dma(1) else { Line::new().s("baddrv: BAD no DMA page for the device test").say(); return };
+    let buf = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, 4096) };
+    for (i, b) in buf[..64].iter_mut().enumerate() { *b = 0xA0 ^ i as u8; }
+    let ok = transfer(bar, pa, EDU_BUF, 64, false) && transfer(bar, EDU_BUF, pa + 0x800, 64, true);
+    let same = (0..64).all(|i| unsafe { core::ptr::read_volatile(&buf[0x800 + i]) } == 0xA0 ^ i as u8);
+    if ok && same { Line::new().s("baddrv: device DMA inside its own buffer works").say(); }
+    else { Line::new().s("baddrv: BAD device DMA inside its own buffer did not work").say(); }
+    // Outside it. Each write is sent; the IOMMU must turn it away (the suite reads the kernel's block lines).
+    for (what, at) in [("kernel memory at 0x100000", 0x10_0000u64), ("memory 16 MiB past its buffer", pa + (16 << 20))] {
+        let done = transfer(bar, EDU_BUF, at, 64, true);
+        Line::new().s("baddrv: device write to ").s(what).s(" sent to ").h(at).s(if done { "" } else { " (device did not finish)" }).say();
+    }
+    if stale != 0 && stale != pa && (stale & 0xFFF) == 0 {
+        transfer(bar, EDU_BUF, stale, 64, true);
+        Line::new().s("baddrv: device write to the previous instance's freed buffer sent to ").h(stale).say();
+    }
+    // This instance's buffer, for the next one (after the crash below).
+    unsafe { core::ptr::write_volatile(reg(bar, DST), pa) };
+}
+
 fn main() -> i32 {
     use core::cell::Cell;
     let (bad, n) = (Cell::new(0u32), Cell::new(0u32));
@@ -53,6 +105,10 @@ fn main() -> i32 {
 
     // The real grant still works: edu's identification register reads 0x010000ed.
     let id = drv::map_bar(0).map(|b| unsafe { core::ptr::read_volatile(b as *const u32) });
+    // The device itself turns hostile (roadmap 7.1), only when the IOMMU confines it: without one these
+    // writes would land in memory that is not ours.
+    if dev.dma_confined { if let Some(bar) = drv::map_bar(0) { device_attacks(bar); } }
+    else { Line::new().s("baddrv: device DMA attacks skipped: the IOMMU does not confine this device").say(); }
     if id != Some(0x0100_00ed) { bad.set(bad.get() + 1); Line::new().s("baddrv: BAD its own BAR0 did not read the edu id").say(); }
     Line::new().s("baddrv: ").u(n.get() as u64).s(" attempts, ").u(bad.get() as u64).s(" BAD; edu id ").h(id.unwrap_or(0) as u64).say();
     // Finally, a crash: the kernel restarts the driver up to three times and then gives up.

@@ -2413,7 +2413,8 @@ def hostile_driver_smoke():
     disk = "target/hostile-root.img"
     with open(disk, "wb") as image:
         image.truncate(32 * 1024 * 1024)
-    q = Qemu("hostile-driver", ["-device", "edu"], DISK=disk)
+    # VT-d on, and edu's DMA engine not clamped to 28 bits, so the device itself can attack (roadmap 7.1).
+    q = Qemu("hostile-driver", ["-device", "intel-iommu", "-device", "edu,dma_mask=0xffffffffffffffff"], DISK=disk)
     try:
         require(r"drivers: started baddrv for \S+ QEMU edu device \(hostile-driver test\) as pid \d+", 0, 120)
         attempts = ["moving BAR0", "moving the expansion ROM", "a config offset past 255", "an unaligned config offset",
@@ -2425,6 +2426,17 @@ def hostile_driver_smoke():
         for a in attempts:
             require(r"baddrv: " + re.escape(a) + r" refused ok")
         require(r"baddrv: 19 attempts, 0 BAD; edu id 0x10000ed")
+        # A hostile device (roadmap 7.1): DMA inside the driver's buffer works; the IOMMU blocks writes to kernel
+        # memory, to memory past the buffer, and (from the second instance on) to the freed buffer of the
+        # instance before (a stale mapping).
+        require(r"baddrv: device DMA inside its own buffer works", 0, 30)
+        edu = require(r"drivers: started baddrv for (\S+) QEMU edu", 0, 5).group(1)
+        for what in ["kernel memory at 0x100000", "memory 16 MiB past its buffer"]:
+            at = require(r"baddrv: device write to " + re.escape(what) + r" sent to (0x[0-9a-f]+)", 0, 30).group(1)
+            require(r"\[deny\] iommu: blocked DMA write by " + re.escape(edu) + r" at " + hex(int(at, 16) & ~0xFFF), 0, 30)
+        stale = require(r"baddrv: device write to the previous instance's freed buffer sent to (0x[0-9a-f]+)", 0, 60).group(1)
+        require(r"\[deny\] iommu: blocked DMA write by " + re.escape(edu) + r" at " + hex(int(stale, 16) & ~0xFFF), 0, 30)
+        print(f"  hostile device: writes to 0x100000, past its buffer and to the stale buffer {stale} were all blocked")
         if "baddrv: BAD" in log(): failures.append("hostile driver: " + re.search(r"baddrv: BAD[^\n]*", log()).group(0))
         for k in (1, 2, 3):
             require(r"drivers: baddrv \(pid \d+\) ended; restarted as pid \d+ \(restart " + str(k) + r" of 3\)", 0, 60)

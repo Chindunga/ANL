@@ -72,7 +72,7 @@ device grant. A driver may not read the console (`0x67`) or run shell calls
 
 | No. | Call | What it does |
 |---|---|---|
-| `0x80` | dev | Describe the granted device: bus/slot/function, IDs, IRQ line, BAR sizes, and (8 more bytes, when the buffer has room) how its interrupt is wired: 0 none, 1 MSI, 2 MSI-X, 3 legacy INTx, then the vector or line |
+| `0x80` | dev | Describe the granted device: bus/slot/function, IDs, IRQ line, BAR sizes, and (8 more bytes, when the buffer has room) how its interrupt is wired: 0 none, 1 MSI, 2 MSI-X, 3 legacy INTx, then the vector or line, then flags (bit 0: the IOMMU confines the device's DMA to this driver's buffers) |
 | `0x81` | cfg | Read or write one 32-bit register in the device's own PCI configuration space. Writes to the BARs (0x10 to 0x27), the expansion ROM (0x30) and the MSI and MSI-X capabilities are refused, so a driver can neither move the device over RAM nor aim its interrupt messages at another vector or CPU |
 | `0x82` | map | Map one of the device's memory BARs into the driver (uncached, not executable). Only the device's own BARs; the pages holding the MSI-X table and pending bits are left out |
 | `0x83` | dma | Allocate zeroed, physically contiguous memory for the device to read and write (up to 16 MiB per driver), freed when the driver ends |
