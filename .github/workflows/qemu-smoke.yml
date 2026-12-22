@@ -1,0 +1,100 @@
+name: QEMU smoke tests
+
+# Roadmap §14.1: boot the built image in QEMU and run the process and services suites on every push, keeping
+# the serial logs, screenshots and performance numbers. The full suite (about 30 minutes locally, longer on a
+# hosted runner) is started by hand (workflow_dispatch with full=true).
+
+on:
+  push:
+    branches:
+      - main
+      - "claude/**"
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      full:
+        description: "Also run the main suite (boots 1-10)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qemu-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+# Pinned: nightly 2026-12-21 fails to build compiler_builtins with -Zsanitizer=kcfi
+# ("symbol '__cfi_' is already defined"). Move the pin forward once a newer nightly builds.
+env:
+  RUSTUP_TOOLCHAIN: nightly-2026-12-20
+
+jobs:
+  qemu-smoke:
+    name: Boot and run QEMU suites
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install image and emulator tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y dosfstools mtools fdisk qemu-system-x86 ovmf python3-pil imagemagick
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-20
+          components: rust-src
+          targets: x86_64-unknown-none
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build the test image
+        run: TEST_SERIAL=1 bash scripts/build-media.sh
+
+      - name: Process suite
+        id: process
+        continue-on-error: true
+        run: ONLY=process RUN_BUILD=0 timeout 2400 python3 scripts/qemu-test.py 2>&1 | tee target/suite-process.log; test "${PIPESTATUS[0]}" = 0
+        shell: bash
+
+      - name: Services suite
+        id: services
+        continue-on-error: true
+        run: ONLY=services RUN_BUILD=0 timeout 2400 python3 scripts/qemu-test.py 2>&1 | tee target/suite-services.log; test "${PIPESTATUS[0]}" = 0
+        shell: bash
+
+      - name: Main suite
+        id: main
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.full }}
+        continue-on-error: true
+        run: RUN_BUILD=0 timeout 5400 python3 scripts/qemu-test.py 2>&1 | tee target/suite-main.log; test "${PIPESTATUS[0]}" = 0
+        shell: bash
+
+      - name: Performance against the baseline
+        if: always()
+        run: test -s target/perf-latest.txt && python3 scripts/perf-compare.py || echo "no performance numbers from this run"
+
+      # Test images sign in with fixed test accounts; the serial logs never carry PINs, passphrases or keys.
+      - name: Keep logs, screenshots and numbers
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-smoke-logs
+          path: |
+            target/suite-*.log
+            target/serial*.log
+            target/perf-latest.txt
+            target/shots/*.ppm
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Result
+        if: always()
+        run: |
+          echo "process: ${{ steps.process.outcome }}, services: ${{ steps.services.outcome }}, main: ${{ steps.main.outcome }}"
+          test "${{ steps.process.outcome }}" = success && test "${{ steps.services.outcome }}" = success && test "${{ steps.main.outcome }}" != failure
