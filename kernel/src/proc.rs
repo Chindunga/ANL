@@ -278,6 +278,14 @@ static RECENT_CRASHES: crate::klock::Mutex<Vec<(u32, String)>> = crate::klock::M
 pub fn name_of(pid: u32) -> Option<String> {
     without_interrupts(|| { let mut s = SCHED.lock(); find(&mut s, pid).map(|t| text(&t.name)) })
 }
+/// The live service `name` that initd started (system account, child of initd), if there is one.
+pub fn init_service(name: &str) -> Option<u32> {
+    without_interrupts(|| {
+        let s = SCHED.lock();
+        let init = init_pid();
+        s.tasks.iter().flatten().find(|t| init != 0 && t.parent == init && t.uid == SERVICE_UID && t.state != State::Dead && !t.idle && name_is(&t.name, name)).map(|t| t.pid)
+    })
+}
 pub fn mark_service(pid: u32) {
     without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, pid) { t.service = true; t.prio = t.prio.max(sysabi::PRIO_HIGH as u8); } })
 }

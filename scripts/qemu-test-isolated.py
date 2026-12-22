@@ -2140,10 +2140,26 @@ def services_smoke():
         n = q.mark(); q.run("services", r"Units \(as initd reports them\)")
         require(r"out:\s+tick\s+(waiting \(next run at \d+ ms\)|running \(pid \d+\))", n)
         require(r"out:\s+echod\s+idle", n); require(r"out:\s+health degraded: cpuhog, flaky, looper, nosy, silent, waiter", n)
-        # configd saved daemonc's change with init: a restarted configd gets it back.
+        # configd is the authority for the system's settings: the kernel applies what it says (daemonc set the
+        # host name), and the shell's `config set` and `locale` go through it.
+        require(r"\[ ok \] config: hostname testbox \(from configd\)")
+        n = q.mark(); q.run("config", r"configd is their authority")
+        require(r"out:\s+hostname\s+testbox", n); require(r"out:\s+timezone\s+UTC\+2", n)
+        n = q.mark(); q.run("config set timezone UTC-5", r"asked configd to set timezone to UTC-5")
+        require(r"configd: apply timezone UTC-5", n); require(r"\[ ok \] config: timezone UTC-5 \(from configd\)", n)
+        n = q.mark(); q.run("config set timezone Mars", r"asked configd")
+        require(r"configd: refused timezone from pid 0: not a value the system can use", n)
+        n = q.mark(); q.run("locale de-DE", r"locale: ")
+        require(r"configd: apply locale de-DE", n)
+        n = q.mark(); q.run("config set colour blue", r"no setting colour")
+        # configd saved the changes with init: a restarted configd gets them back, and the system keeps them.
         n = q.mark(); q.run("services restart configd", r"asked initd to restart configd")
-        require(r"configd: restored 1 changed key\(s\) saved before a restart", n, 30)
-        require(r"configd\[\d+\]: ready", n)
+        require(r"configd: restored 3 changed key\(s\) saved before a restart", n, 30)
+        require(r"configd\[\d+\]: ready", n); require(r"configd: apply timezone UTC-5", n)
+        n = q.mark(); q.run("config", r"configd is their authority")
+        require(r"out:\s+timezone\s+UTC-5", n); require(r"out:\s+locale\s+de-DE", n)
+        q.run("config set timezone UTC+2", r"asked configd"); require(r"config: timezone UTC\+2 \(from configd\)", n)
+        q.run("locale en-GB", r"locale: ")
         # Units on disk: initd reads /Library/LaunchDaemons at each start; a bad file is left out, the rest run.
         if re.search(r"initd: /Library/LaunchDaemons: not read", log()):
             raise RuntimeError("initd could not read the unit folder at boot")
@@ -2172,6 +2188,12 @@ def services_smoke():
         n = q.mark(); q.run("services", r"initd\s+running\s+pid " + new + r", 0 restart")
         n = q.mark(); q.run("read /var/log/services.log", r"stopped for reload")
         require(r"out: \d{4}-\d\d-\d\d \d\d:\d\d \[ ok \] initd: service manager started as pid 1 ", n)
+        # logd owns the file: the kernel handed it these lines (also those from before it started and while it
+        # restarted during the reload), path-limited to the log and the older one.
+        require(r"out: \d{4}-\d\d-\d\d \d\d:\d\d logd: \[\d+ ms\] pid \d+: configd: hostname set by pid \d+", n)
+        require(r"logd\[\d+\]: ready; keeps /var/log/services\.log \(\d+ bytes, path-limited to its two files\)")
+        if re.search(r"logd: could not write", log()):
+            raise RuntimeError("logd could not write the services log")
         time.sleep(0.5); q.shot("services")
         # Roadmap §14.2: an exportable diagnostic report, made of the read-only calls, as plain text.
         n = q.mark(); q.run("diag to diag-report.txt", r"diagnostic report \(19 sections, \d+ lines\) written to")

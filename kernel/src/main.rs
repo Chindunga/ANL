@@ -70,8 +70,19 @@ use uefi::prelude::*;
 use uefi::proto::console::gop::{GraphicsOutput, PixelFormat};
 
 const HEAP_MIB: usize = 128;
-/// Local time offset from the RTC's UTC (Africa/Harare, UTC+2).
-const TZ_OFFSET_MIN: i64 = 120;
+/// Local time offset from the RTC's UTC in minutes: UTC+2 until configd, the authority for the system's
+/// settings, applies its `timezone` (see `apply_setting`).
+static TZ_MIN: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(120);
+pub fn tz_offset_min() -> i64 { TZ_MIN.load(Ordering::Relaxed) }
+fn tz_text(m: i64) -> String {
+    match m { 0 => String::from("UTC"), m if m % 60 == 0 => format!("UTC{:+}", m / 60), m => format!("UTC{}{}:{:02}", if m < 0 { '-' } else { '+' }, m.abs() / 60, m.abs() % 60) }
+}
+/// The host name, as configd last applied it.
+static HOSTNAME: crate::klock::Mutex<String> = crate::klock::Mutex::new(String::new());
+fn hostname() -> String { let h = HOSTNAME.lock().clone(); if h.is_empty() { String::from("aurora") } else { h } }
+/// The settings configd keeps for the system (`hostname`, `locale`, `timezone`).
+const SETTINGS: [&str; 3] = ["hostname", "locale", "timezone"];
+
 const VERSION: &str = "AuroraOS 0.9.0 \"Lumen\"";
 
 /// The desktop's typefaces (for a desktop drawn in the kernel).
@@ -222,9 +233,17 @@ static SHUTDOWN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::ne
 static SHUTDOWN_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// How long power off waits for the services to stop.
 const SHUTDOWN_GRACE_MS: u64 = 5_000;
-/// Lines for /var/log/services.log, written by the main loop.
+/// Lines for /var/log/services.log, each with the local time it was logged. logd owns the file where initd
+/// runs: the main loop hands it these lines (`relay_service_log`), and writes the file itself only in images
+/// without initd and, at power off, for the lines logd was no longer there to take.
 static SVC_LOG: crate::klock::Mutex<Vec<String>> = crate::klock::Mutex::new(Vec::new());
+/// How much of the first queued line logd already has (a line goes to it in several messages).
+static SVC_RELAYED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 const SVC_LOG_PATH: &str = "/var/log/services.log";
+const SVC_LOG_OLD: &str = "/var/log/services.log.1";
+/// initd's logd. The service account has no person behind it; logd may use the services log (and nothing
+/// else) with an administrator's rights, as initd may read its unit folder.
+fn logd_caller(req: &proc::CallReq) -> bool { req.uid == proc::SERVICE_UID && proc::init_service("logd") == Some(req.pid) }
 /// The log is moved to services.log.1 beyond this size.
 const SVC_LOG_MAX: u64 = 64 * 1024;
 
@@ -233,12 +252,14 @@ macro_rules! svclog {
     ($($t:tt)*) => {{
         let line = alloc::format!($($t)*);
         klog!("{}", line);
+        let stamped = alloc::format!("{} {}", rtc::read().with_offset(tz_offset_min()).iso(), line);
         let mut l = SVC_LOG.lock();
-        // Bounded while no volume takes the flush (COM1 keeps everything).
-        if l.len() >= 1024 { l.drain(..256); }
-        l.push(line);
+        // Bounded while nothing takes the lines (COM1 keeps everything).
+        if l.len() >= 1024 { l.drain(..256); SVC_RELAYED.store(0, Ordering::Relaxed); }
+        l.push(stamped);
     }};
 }
+
 
 /// Signed ring-3 drivers built into the kernel image: they serve the disk the driver store and /bin live on, so
 /// they cannot come from there. Never installed into /bin; only the kernel starts them, for their device.
@@ -731,7 +752,7 @@ struct Recording { cred: Cred, path: String, until: u64, secs: u32, data: Vec<u8
 impl Host for Kernel {
     fn uptime_ms(&self) -> u64 { arch::idt::TICKS.load(Ordering::Relaxed) * 10 }
     fn epoch(&self) -> u64 { rtc::read().epoch() }
-    fn clock_text(&self) -> String { rtc::read().with_offset(TZ_OFFSET_MIN).iso() + " (UTC+2)" }
+    fn clock_text(&self) -> String { let m = tz_offset_min(); rtc::read().with_offset(m).iso() + " (" + &tz_text(m) + ")" }
     fn mem(&self) -> MemInfo {
         let (u, t) = heap::stats();
         MemInfo { heap_used: u as u64, heap_total: t as u64, phys: self.phys }
@@ -1007,10 +1028,23 @@ impl Host for Kernel {
     fn locale(&mut self, tag: Option<&str>) -> Result<String, String> {
         if let Some(t) = tag {
             let l = aurora_gfx::intl::find(t).ok_or_else(|| format!("no locale {}", t))?;
+            // Shown at once; configd stores it, and what it applies is what the system keeps.
             rtc::set_locale(&l);
             klog!("[ ok ] locale: {} ({})", l.tag, l.name);
+            if let Some(cd) = proc::init_service("configd") { proc::kernel_send(cd, format!("set locale {}", l.tag).as_bytes()); }
         }
         Ok(String::from(rtc::locale().tag))
+    }
+    fn hostname(&self) -> String { hostname() }
+    fn settings(&self) -> Vec<(String, String)> {
+        alloc::vec![(String::from("hostname"), hostname()), (String::from("locale"), String::from(rtc::locale().tag)), (String::from("timezone"), tz_text(tz_offset_min()))]
+    }
+    fn config_set(&mut self, k: &str, v: &str) -> Result<String, String> {
+        if !SETTINGS.contains(&k) { return Err(format!("no setting {}; `config` lists them", k)); }
+        let Some(cd) = proc::init_service("configd") else { return Err(String::from("configd is not running, so the setting cannot be changed")) };
+        if v.is_empty() || v.len() > 64 || v.bytes().any(|b| !b.is_ascii_graphic()) { return Err(String::from("not a value the system can use")); }
+        if !proc::kernel_send(cd, format!("set {} {}", k, v).as_bytes()) { return Err(String::from("configd is busy; try again")); }
+        Ok(format!("asked configd to set {} to {}", k, v))
     }
     fn power_inject(&mut self, a: &[&str]) -> Result<String, String> {
         if !TEST_SERIAL { return Err(String::from("power inject is only in test images")); }
@@ -1438,7 +1472,7 @@ fn write_crash_reports(s: &mut Sess) {
     let mut names: Vec<String> = fs.list(k, CRASH_DIR).map(|v| v.into_iter().map(|l| l.name).collect()).unwrap_or_default();
     names.sort();
     let mut next = names.last().and_then(|n| n.get(..4)).and_then(|n| n.parse::<u32>().ok()).map_or(1, |n| n + 1);
-    let at = rtc::read().with_offset(TZ_OFFSET_MIN).iso();
+    let at = rtc::read().with_offset(tz_offset_min()).iso();
     for proc::Crash { name, pid, report: text, core } in reports {
         let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
         let stem = format!("{:04}-{}-{}", next % 10000, safe, pid);
@@ -1466,18 +1500,49 @@ fn write_crash_reports(s: &mut Sess) {
     let _ = fs.sync();
 }
 
-/// Appends queued service lines to /var/log/services.log, moving a full log to services.log.1.
-fn flush_service_log(s: &mut Sess) {
+/// Hands queued service lines to logd, the owner of the services log. A line goes in messages of up to
+/// `MSG_MAX` bytes: a `+` before each part that has more to follow, a `.` before the last. When logd's mailbox is
+/// full the rest waits for the next pass, from where it stopped.
+fn relay_service_log(logd: u32) {
+    let mut q = SVC_LOG.lock();
+    let room = sysabi::MSG_MAX - 1;
+    while let Some(line) = q.first() {
+        // At most 4 parts (logd's mailbox): longer lines are cut there.
+        let bytes = &line.as_bytes()[..line.len().min(room * sysabi::MSG_DEPTH)];
+        let mut at = SVC_RELAYED.load(Ordering::Relaxed).min(bytes.len());
+        loop {
+            let end = (at + room).min(bytes.len());
+            let mut m = [0u8; sysabi::MSG_MAX];
+            m[0] = if end < bytes.len() { b'+' } else { b'.' };
+            m[1..1 + end - at].copy_from_slice(&bytes[at..end]);
+            if !proc::kernel_send(logd, &m[..1 + end - at]) { SVC_RELAYED.store(at, Ordering::Relaxed); return; }
+            at = end;
+            if at >= bytes.len() { break; }
+        }
+        q.remove(0);
+        SVC_RELAYED.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Where initd runs, logd owns /var/log/services.log: queued lines go to it, and wait while it is not running
+/// (starting, or restarting). With `last` (power off, after initd stopped logd) and in images without initd,
+/// the kernel appends them itself, moving a full log to services.log.1.
+fn flush_service_log(s: &mut Sess, last: bool) {
+    if proc::init_managed() && !last {
+        if let Some(ld) = proc::init_service("logd") { relay_service_log(ld); }
+        return;
+    }
     let fs = &mut s.fs;
     let lines = core::mem::take(&mut *SVC_LOG.lock());
+    // A line logd had only part of is written whole here (logd keeps no part of a line).
+    SVC_RELAYED.store(0, Ordering::Relaxed);
     if lines.is_empty() { return; }
     let k = &Cred::KERNEL;
-    let at = rtc::read().with_offset(TZ_OFFSET_MIN).iso();
     let mut text = String::new();
-    for l in &lines { text.push_str(&at); text.push(' '); text.push_str(l); text.push('\n'); }
+    for l in &lines { text.push_str(l); text.push('\n'); }
     match fs.stat(k, SVC_LOG_PATH) {
         Ok(st) if st.size > SVC_LOG_MAX => {
-            let old = format!("{}.1", SVC_LOG_PATH);
+            let old = String::from(SVC_LOG_OLD);
             if fs.stat(k, &old).is_ok() { let _ = fs.remove(k, &old); }
             let _ = fs.rename(k, SVC_LOG_PATH, &old);
             let _ = fs.provision_file(SVC_LOG_PATH, 0, aurafs::Sphere::System, aurafs::NodeKind::File, text.as_bytes());
@@ -1678,7 +1743,9 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         let mut it = d[1..].splitn(3, |&b| b == 0);
         let (_, fid, bytes) = (it.next(), it.next().unwrap_or(&[]), it.next().unwrap_or(&[]));
         let fid = String::from_utf8_lossy(fid).into_owned();
-        let Some(acc) = con.s.accounts.iter().find(|a| a.uid == req.uid).cloned() else { proc::answer_call(&req, b"\0\x03call: unknown account"); return Vec::new(); };
+        // logd writes only files it opened, and it can open only the services log (see `logd_file`).
+        let acc = if logd_caller(&req) { con.s.accounts.iter().find(|a| a.admin) } else { con.s.accounts.iter().find(|a| a.uid == req.uid) };
+        let Some(acc) = acc.cloned() else { proc::answer_call(&req, b"\0\x03call: unknown account"); return Vec::new(); };
         let line = con.s.file_write(&mut con.files, req.pid, &fid, bytes).unwrap_or_else(|e| e);
         let body = format!("{}\n{}\n{}\n{}\0{}\n", con.s.cwd, acc.name, acc.home, if acc.admin { 1 } else { 0 }, line);
         proc::answer_call(&req, body.as_bytes());
@@ -1713,7 +1780,13 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         sysabi::CALL_FREAD | sysabi::CALL_CLOSE => true,
         _ => false,
     };
-    let acc = if unit_read { con.s.accounts.iter().find(|a| a.admin) } else { con.s.accounts.iter().find(|a| a.uid == req.uid) };
+    // logd, the owner of the services log, alike: that file and the older one, and its own open files.
+    let logd_file = logd_caller(&req) && match id {
+        sysabi::CALL_OPEN => args.first().is_some_and(|p| *p == SVC_LOG_PATH || *p == SVC_LOG_OLD) && matches!(args.get(1).copied(), Some("r" | "w" | "a")),
+        sysabi::CALL_FREAD | sysabi::CALL_CLOSE => true,
+        _ => false,
+    };
+    let acc = if unit_read || logd_file { con.s.accounts.iter().find(|a| a.admin) } else { con.s.accounts.iter().find(|a| a.uid == req.uid) };
     let Some(acc) = acc.cloned() else {
         // Before setup there is no administrator, and nothing on disk to read.
         if unit_read { proc::answer_call(&req, format!("\0\x03{} {}: no such folder\n", proc::sysabi::Errno::NoEnt as i32, UNIT_DIR).as_bytes()); return Vec::new(); }
@@ -1747,7 +1820,7 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
             }
         }
     }
-    // initd reading its units is checked by `unit_read` above, not as an app. agentd, the per-user service
+    // initd reading its units is checked by `unit_read` above, not as an app, and logd's services log by `logd_file`. agentd, the per-user service
     // manager (a system program, never an app package), may read the person's own ~/Library/LaunchAgents.
     let agent_read = !is_shell && !proc::is_app(req.pid) && proc::app_of(req.pid).is_some_and(|(n, _)| n == "agentd") && {
         let dir = format!("{}/Library/LaunchAgents", con.s.me.home);
@@ -1758,7 +1831,7 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
             _ => false,
         }
     };
-    if !is_shell && !unit_read && !agent_read && deny.is_none() {
+    if !is_shell && !unit_read && !logd_file && !agent_read && deny.is_none() {
         let (app, declared) = proc::app_of(req.pid).unwrap_or_default();
         let (mut effective, blocked) = con.s.app_access(req.uid, &app, declared);
         for (p, m) in con.once.iter() { if *p == req.pid { effective = effective.or(apppkg::Perms(*m)); } }
@@ -3061,7 +3134,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         klog!("[ ok ] smp: {} CPU(s) online; user processes run on cpu1+, desktop on cpu0", smp::online());
     }
 
-    let now = rtc::read().with_offset(TZ_OFFSET_MIN);
+    let now = rtc::read().with_offset(tz_offset_min());
     klog!("[ ok ] RTC {} (UTC+2)", now.iso());
     let cpu_rng = hardware_entropy().is_some();
     if !cpu_rng { entropy::prime(); }
@@ -3352,7 +3425,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             bump(r, &mut redraw);
         }
         if arch::idt::TICKS.load(Ordering::Relaxed) % 100 == 0 {
-            let now = rtc::read().with_offset(TZ_OFFSET_MIN);
+            let now = rtc::read().with_offset(tz_offset_min());
             if now.minute != last_min || rtc::clock_stale() { last_min = now.minute; desktop.set_clock(now.bar(), &mut session); session.s.fs.set_clock_all(now.epoch()); redraw = Redraw::Full; }
         }
         watchdog::phase(watchdog::SERVICES);
@@ -3442,7 +3515,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                 if waited >= SHUTDOWN_GRACE_MS && pid != 0 { svclog!("[warn] initd did not stop within {} ms; going ahead", SHUTDOWN_GRACE_MS); }
                 // initd's last lines, then the log file, then the disks.
                 for (_, uid, l) in proc::collect() { if uid == proc::SERVICE_UID { svclog!("{}", l.chars().filter(|c| *c as u32 >= 0x20).collect::<String>()); } }
-                flush_service_log(&mut session.s);
+                flush_service_log(&mut session.s, true);
                 let _ = session.s.fs.sync_all();
                 if shutting == 1 { session.s.host.power_off_now(); } else { session.s.host.reboot_now(); }
             }
@@ -3649,7 +3722,12 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                 // Drivers and system services write to the kernel log, not to whoever is at the screen.
                 if session.s.host.drivers.is_driver(*pid) { klog!("{}", c); continue; }
                 if acpisvc::owns(*pid) { acpisvc::line(&c); continue; }
-                if *uid == proc::SERVICE_UID { svclog!("{}", c); continue; }
+                if *uid == proc::SERVICE_UID {
+                    // configd is the authority for the system's settings: the kernel applies what it says.
+                    if let Some(r) = c.strip_prefix("configd: apply ") { if proc::init_service("configd") == Some(*pid) { apply_setting(r); } }
+                    svclog!("{}", c);
+                    continue;
+                }
                 if *uid == udesk::DESKTOP_UID { klog!("{}", c); continue; }
                 if TEST_SERIAL { serial::write_line(&format!("{}: {}", if *pid == session.shell { "out" } else { "proc" }, c)); }
             }
@@ -3664,7 +3742,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             let r = desktop.print(&lines, &mut session);
             bump(r, &mut redraw);
         }
-        flush_service_log(&mut session.s);
+        flush_service_log(&mut session.s, false);
         watchdog::phase(watchdog::SESSIONS);
         // Fast user switching: a sign-in parked the previous person's desktop; show the new person's.
         if let Some(from) = session.switch.take() {
@@ -3676,7 +3754,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             let (mut next, fresh) = match parked.iter().position(|(u, _)| *u == to) {
                 Some(i) => (parked.remove(i).1, false),
                 None => {
-                    let clock = rtc::read().with_offset(TZ_OFFSET_MIN).bar();
+                    let clock = rtc::read().with_offset(tz_offset_min()).bar();
                     (udesk::Screen::new(fb.w, fb.h, fonts, &mut session, Vec::new(), clock), true)
                 }
             };
@@ -3813,4 +3891,27 @@ pub(crate) mod heapless_fmt {
             Ok(())
         }
     }
+}
+
+/// Takes a setting from configd's `configd: apply <key> <value>` line. configd checked it; it is checked again.
+fn apply_setting(r: &str) {
+    let Some((k, v)) = r.split_once(' ') else { return };
+    let changed = match k {
+        "hostname" if !v.is_empty() && v.len() <= 32 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') => {
+            let mut h = HOSTNAME.lock();
+            let was = if h.is_empty() { String::from("aurora") } else { h.clone() };
+            *h = String::from(v);
+            was != v
+        }
+        "locale" => match aurora_gfx::intl::find(v) {
+            Some(l) if l.tag == v => { let was = rtc::locale().tag != l.tag; if was { rtc::set_locale(&l); } was }
+            _ => return,
+        },
+        "timezone" => match aurora_gfx::intl::tz_minutes(v) {
+            Some(m) => { let was = TZ_MIN.swap(m as i64, Ordering::Relaxed) != m as i64; if was { rtc::mark_clock_stale(); } was }
+            None => return,
+        },
+        _ => return,
+    };
+    if changed { klog!("[ ok ] config: {} {} (from configd)", k, v); }
 }

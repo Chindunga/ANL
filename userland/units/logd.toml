@@ -1,4 +1,5 @@
-# The system log: services send it lines, it keeps the newest and copies them to the kernel log.
+# The system log: services send it lines, it keeps the newest and copies them to the kernel log. It also owns
+# /var/log/services.log (the kernel hands it the service lines), path-limited to that file and the older one.
 [service]
 name = "logd"
 exec = "logd"
@@ -18,4 +19,4 @@ timeout_ms = 5000
 
 [limits]
 memory_mb = 16
-calls = ["console", "memory", "ipc"]
+calls = ["console", "memory", "ipc", "files"]

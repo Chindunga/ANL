@@ -128,8 +128,14 @@ As the admin, in the terminal:
 Other users get "only the admin can control services".
 
 Every line from initd and its services, and the kernel's own initd lines,
-also goes to `/var/log/services.log` with the local time. Beyond 64 KiB the
-file moves to `services.log.1`.
+also goes to `/var/log/services.log` with the local time it was logged. logd
+owns the file: the kernel hands it the lines (in messages from pid 0) and logd
+appends them, moving a full file (64 KiB) to `services.log.1`. Lines logged
+before logd is up, or while it restarts, wait in the kernel (up to 1024) and
+reach it when it is back. The file service lets initd's logd, and nothing else
+under the service account, open those two files; logd's own path limits allow
+nothing more. At power off, after initd has stopped logd, the kernel writes the
+last lines itself, and images without initd have the kernel write the file.
 
 `power off` and `restart` first send initd `shutdown`. initd marks every
 unit without a process stopped, then stops running units whose dependents
@@ -153,7 +159,8 @@ writes the log, syncs the disks, and then turns the machine off or restarts it.
   process ends with code -24 when it is used up); `memory_mb` caps the heap and mappings together (growing
   past it fails with `NoMem`); `calls` keeps only those system-call groups (`console`, `memory`, `files`,
   `proc`, `signal`, `ipc`, `socket`, `net`; `ipc` is required, as services talk to init by message). A limit
-  can be lowered later, never raised. notifyd, logd and configd run with 16 MiB and `console`, `memory`, `ipc`.
+  can be lowered later, never raised. notifyd, logd and configd run with 16 MiB and `console`, `memory`, `ipc`
+  (logd also `files`, for the services log).
 - **Crash history.** Each unit keeps its last 8 exits (when, how long it ran, the code and what it means:
   exited cleanly, exited with a code, crashed or was killed, never reported ready, not ready in time, missed
   a health check, could not be started) and its start and restart counts. `services` shows the restart count
@@ -216,8 +223,8 @@ strings (`'...'`) as well as basic ones. Every image starts `setup`, `echod`, `e
 | `waiter` | `msgwait` | requires `flaky`: keeps running through the restarts, `blocked` after |
 | `tick` | `hello` | timed job: first run 2 s after boot, then every 4 s |
 | `notifyd` | `notifyd` | owns `notify`: named notifications (`watch`, `post`, `get`); restarted always |
-| `logd` | `logd` | owns `log`: the system log (`log <text>`, `show [n]`), newest 128 lines, copied to the kernel log |
-| `configd` | `configd` | owns `config`: key/value store (`get`, `set`, `keys`); requires `notifyd`, wants `logd`, has `ipc:notify` and `ipc:log`, posts `config.<key>` and logs each change |
+| `logd` | `logd` | owns `log`: the system log (`log <text>`, `show [n]`, `file`), newest 128 lines, copied to the kernel log; owns `/var/log/services.log` |
+| `configd` | `configd` | owns `config`: key/value store (`get`, `set`, `keys`); requires `notifyd`, wants `logd`, has `ipc:notify` and `ipc:log`, posts `config.<key>` and logs each change; the authority for `hostname`, `locale` and `timezone`, which the system applies from it |
 | `daemonc` | `daemonc` | test client with all three grants: watches `config.hostname`, changes it, expects the note from notifyd and the line in logd |
 | `silent` | `svctest silent` | never answers its health check (every 1 s, 500 ms): ended and restarted twice, then failed |
 | `looper` | `crash` | `stable_ms = 0`, so the budget never runs out: restart-loop detection fails it after 3 restarts in 60 s |
@@ -239,8 +246,8 @@ runs the rest as uid 901:
 | Daemon | macOS counterpart | Endpoint | Protocol |
 |---|---|---|---|
 | `notifyd` | notifyd | `notify` | `watch <name>`, `unwatch <name>`, `post <name> [state]` (watchers get `note <name> <state> <poster pid>`), `get <name>`; at most 64 names, 16 watchers each |
-| `logd` | logd / syslogd | `log` | `log <text>` (the kernel stamps the sender), `show [n]` (answers `line <ms> <pid> <text>` ... `end <kept> <dropped>`) |
-| `configd` | configd | `config` | `get <key>`, `set <key> <value>`, `keys`; every change posted as `config.<key>` and logged |
+| `logd` | logd / syslogd | `log` | `log <text>` (the kernel stamps the sender), `show [n]` (answers `line <ms> <pid> <text>` ... `end <kept> <dropped>`), `file` (answers `file <path> <bytes> <lines written> <times moved>`); writes `/var/log/services.log` |
+| `configd` | configd | `config` | `get <key>`, `set <key> <value>`, `keys`; every change posted as `config.<key>` and logged. `hostname`, `locale` and `timezone` are checked and applied by the system (`configd: apply <key> <value>`); the shell's `config set` and `locale` reach it through the kernel |
 
 A daemon answers only the clients init introduced to it (`[caps] grant = ["ipc:<endpoint>"]`); everything
 else is dropped. They share the helpers in `aurora_userland::svc` (readiness, `connect`, the admitted
@@ -264,9 +271,10 @@ clients). Users still cannot message the system account, so these serve services
 - Capability grants at spawn. Units on disk are read only
   when initd starts (`services reload` picks up changes); initd reads them
   with a blocking call, so its own start waits for the kernel's call service.
-- The daemon tree is small: configd keeps its store in memory (no file access yet),
-  logd keeps 128 lines and writes no file of its own, and users' programs cannot
-  reach any of them (no per-endpoint rule letting another account in).
+- The daemon tree is small: configd keeps its store in memory (changes survive a
+  restart of configd, stashed with initd, but not a reboot), logd keeps 128 lines
+  of its clients in memory (the services log is its only file), and users'
+  programs cannot reach any of them (no per-endpoint rule letting another account in).
 - Timers count from initd's start (uptime), not wall-clock times or calendar
   expressions; a run missed while the machine was asleep or off is not caught up.
 - Saved state lives in initd (or agentd) memory only: a `services reload`, a crash of initd or signing out

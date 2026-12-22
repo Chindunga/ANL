@@ -54,7 +54,7 @@ holds that role yet.
 | Program | Source | Responsibility | Talks to | Owner role |
 |---|---|---|---|---|
 | initd | `userland/src/bin/initd.rs`, crate `initd/` | Service tree, restart policy, shutdown order, unit files (`userland/units/`). Every daemon is to run under it, each the sole authority for its domain ([DAEMONS.md](DAEMONS.md)) | kernel (spawn, exit notices), all daemons | Services |
-| notifyd, logd, configd | `userland/src/bin/*.rs` | Notifications, log file, configuration store | initd | Services |
+| notifyd, logd, configd | `userland/src/bin/*.rs` | Notifications; the system log and `/var/log/services.log` (logd, fed by the kernel); the configuration store and the authority for host name, locale and time zone (configd, applied by the kernel) | initd | Services |
 | powerd | `userland/src/bin/powerd.rs`, crate `powerd/` | The sole power authority: sleep/wake state machine, assertions, power domains. Started and restarted by initd (unit `powerd`); only initd may start it | `pwrport`, initd | Hardware enablement |
 | netd | `userland/src/bin/netd.rs`, crates `netproto/`, `wgproto/` | smoltcp stack, DHCP, DNS, HTTP server, WireGuard (the firewall runs in the kernel). Started and restarted by initd (unit `netd`) | `drivers/stack.rs`, NIC drivers, initd | Networking (proposed) |
 | acpid | `userland/src/bin/acpid.rs` | Runs the firmware's AML for battery, AC, lid, fan and thermal readings; reports only (powerd decides). Started and restarted by initd (unit `acpid`) | `acpisvc.rs`, initd | Hardware enablement |

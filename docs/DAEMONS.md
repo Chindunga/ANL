@@ -44,10 +44,10 @@ the port daemons itself.
 | A person's own services | agentd, one per person | that person's shell (`aush`) | — | Started by the shell, not by initd (per-user, as macOS launchd's per-user domain) |
 | Power: sleep, wake, policy, device runtime power | powerd | **initd** (unit `powerd`) | ACPI S3 and the RTC alarm, the providers that carry out powerd's requests, the fallback policy while powerd is absent | **One authority under initd** |
 | Notifications between services | notifyd | initd | — | One authority |
-| Configuration store | configd | initd | — | Shared: see below |
-| System log | logd | initd | the kernel log (serial and boot log), `/var/log/services.log` | Shared: see below |
+| System settings: host name, locale, time zone | configd | initd | a copy of what configd last applied (`config`), the defaults until it is up | **One authority under initd** |
+| System log and the services log file | logd | initd | the kernel log (serial and boot log, the record of last resort); the lines logd has not taken yet | **One authority under initd** (app logs stay with each person: see below) |
 | Networking: stack, DHCP, DNS, HTTP server, WireGuard | netd | **initd** (unit `netd`) | the adapter and the frame relay; the HTTP server's port and the static address, handed to each new netd | **One authority under initd** |
-| Firewall policy and rules | the kernel (`drivers/stack.rs`, `netproto::filter`) | — | everything | Held by the kernel |
+| Firewall policy and rules | the kernel (`drivers/stack.rs`, `netproto::filter`) | — | everything | One authority, in ring 0 by choice (see below) |
 | Battery, AC, lid and thermal readings (AML) | acpid | **initd** (unit `acpid`, restarted on failure) | the tables it hands over; ends an acpid whose AML hangs | **One authority under initd** |
 | Desktop and window management | desktopd, one per signed-in session | the kernel (at most 3 restarts, then its own desktop) | the screen, input, presentation | A worker bound to a session (fast user switching parks one per person, and the first frame is drawn before initd starts); the kernel's fallback desktop duplicates the domain |
 | Foreign volumes | fsd, one per mounted volume | the kernel's mount code (at most 3 restarts each) | the mount table, the block devices | A worker bound to a volume, not a daemon |
@@ -56,17 +56,20 @@ the port daemons itself.
 
 ### Shared and duplicated domains found
 
-- **Configuration.** configd's store starts with `hostname`, `locale` and `timezone`, but nothing reads the
-  system's settings from it. The locale the system uses is the session's (`locale`), the time zone is a
-  kernel constant (UTC+2), and the power settings (`/etc/aura/pmset`), the static address
-  (`/System/Library/network.conf`) and the firewall rules (`/System/Library/firewall.conf`) are files the
-  kernel writes itself. configd's keys are shadow copies until those settings are read from it.
-- **Logging.** Four stores: the kernel log (serial and the boot log), `/var/log/services.log` (written by the
-  kernel for initd), logd's 128 lines in memory, and app logs in `~/Library/Logs` (written by the shell's
-  `applog`). logd should own the system log and the files behind it; the kernel log stays as the record of
-  last resort.
-- **Firewall.** The rules and the connection tracking run in the kernel, beside netd's stack, so the
-  network's policy is split between ring 0 and netd.
+- **Configuration** (resolved in stage 5). configd's store started with `hostname`, `locale` and `timezone`,
+  but nothing read them: the locale was the session's, the time zone a kernel constant (UTC+2), the host name
+  written into the prompt. The power settings (`/etc/aura/pmset`, powerd's), the static address
+  (`/System/Library/network.conf`) and the firewall rules (`/System/Library/firewall.conf`) are each kept by
+  the one party that uses them, so they are not shadowed; they stay where they are.
+- **Logging** (resolved in stage 5 for the system's logs). There were four stores: the kernel log, the
+  services log (written by the kernel for initd), logd's 128 lines in memory, and app logs in
+  `~/Library/Logs`. logd now owns the services log as well as its memory log; the kernel log stays as the
+  record of last resort (it is what a crash or a failed boot leaves). App logs are each person's own files,
+  written for that person's programs, as macOS keeps `~/Library/Logs`; they are not the system's log.
+- **Firewall.** The rules and the connection tracking run in the kernel, in front of netd's stack. Kept there
+  on purpose: the filter judges every frame before netd parses it, so a hostile frame the rules drop never
+  reaches the parser that a compromise would start from (as pf sits in the kernel under macOS's network
+  daemons). It has one owner and no copy; netd never holds a second set of rules.
 - **Desktop.** When desktopd fails three times the kernel draws the desktop itself: two implementations of
   one domain.
 - **Device supervision.** The kernel's driver supervisor restarts drivers with its own budget, separate from
@@ -89,5 +92,27 @@ the port daemons itself.
 4. **desktopd**: not a system daemon but one per session, so it stays with the session code. What remains is
    the kernel's fallback desktop, a second implementation of the domain, to be kept only for images without
    initd.
-5. **Domains with one authority**: settings read from configd (locale, time zone, host name); logd owns the
-   log files; firewall policy in netd; a device daemon for driver matching and restarts.
+5. **Domains with one authority**:
+   - *Settings from configd* (done). configd checks `hostname` (letters, digits, dashes), `locale` (one the
+     system has) and `timezone` (`UTC`, `UTC+H`, `UTC-H:MM`, from -12:00 to +14:00), and after it starts and
+     after every change it writes `configd: apply <key> <value>`. The kernel takes that line from initd's
+     configd only and applies it: the clock's time zone (also powerd's schedule, the services log and the bar
+     clock), the locale, the host name in the prompt. The shell's `config` shows the settings; `config set
+     <key> <value>` (admin) and `locale` hand the change to configd (messages from pid 0, `set` only), so
+     configd stores, stashes, announces (`config.<key>`) and logs it like any other change. A restarted
+     configd applies its stashed values again. Tested in the services suite: daemonc's host name reaches the
+     prompt, a time zone is applied and a bad one refused, `locale` reaches configd, and the three changes
+     survive a restart of configd.
+   - *logd owns the services log* (done). The kernel hands logd the service lines with their local time;
+     logd appends them in bursts and moves a full file to `services.log.1`. The file service lets initd's
+     logd open those two files and nothing else (the service account has no person behind it, as for initd's
+     unit folder), and logd limits itself to them with `unveil`. Lines wait in the kernel while logd starts or
+     restarts; at power off, after initd stopped logd, the kernel writes the last ones. Tested in the
+     services suite (the file holds lines from before logd started and from the reload, logd is
+     path-limited, no failed write).
+   - *Firewall*: stays in ring 0 as the gate in front of netd (above); it already has one owner.
+   - *Devices* (not done). Drivers for the boot disk start before the file system and initd, so the kernel's
+     driver supervisor cannot hand all drivers to a daemon. The plan: a device daemon under initd that
+     decides matching and restarts for the drivers started after boot (sound, USB, network, input), with the
+     kernel keeping the broker (BARs, DMA, interrupts) and the boot-disk drivers. Until then the supervisor's
+     own budget (3 restarts) applies to drivers, apart from initd's policies.

@@ -147,7 +147,7 @@ pub fn request(secs: u64) {
     PENDING.store(secs, Ordering::SeqCst);
 }
 
-fn local_now() -> crate::rtc::Time { crate::rtc::read().with_offset(crate::TZ_OFFSET_MIN) }
+fn local_now() -> crate::rtc::Time { crate::rtc::read().with_offset(crate::tz_offset_min()) }
 
 /// A pending `power sleep`, or the daily schedule reaching its sleep minute.
 pub fn due(s: &mut Sess) -> Option<Plan> {

@@ -522,7 +522,7 @@ pub fn poll(s: &mut Sess, last_input_ms: u64) -> Option<Plan> {
     }
     if t >= p.clock_at {
         p.clock_at = t + 1000;
-        let now = crate::rtc::read().with_offset(crate::TZ_OFFSET_MIN);
+        let now = crate::rtc::read().with_offset(crate::tz_offset_min());
         let minute = (now.hour as u64) * 60 + now.minute as u64;
         if minute != p.minute { p.minute = minute; woke |= p.event(ipc::EV_CLOCK, 0, minute, now.epoch() / 60, ""); }
     }

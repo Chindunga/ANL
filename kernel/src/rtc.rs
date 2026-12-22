@@ -72,6 +72,8 @@ pub fn locale() -> aurora_gfx::intl::Locale {
 }
 static STALE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub fn set_locale(l: &aurora_gfx::intl::Locale) { LOCALE.store(l.index(), core::sync::atomic::Ordering::Relaxed); STALE.store(true, core::sync::atomic::Ordering::Relaxed); }
+/// The time zone changed: the bar clock is written again at once.
+pub fn mark_clock_stale() { STALE.store(true, core::sync::atomic::Ordering::Relaxed); }
 /// True once after the locale changed: the bar clock is written again without waiting for the next minute.
 pub fn clock_stale() -> bool { STALE.swap(false, core::sync::atomic::Ordering::Relaxed) }
 

@@ -89,6 +89,12 @@ pub trait Host {
     /// The locale the system clock and console use: sets it when `tag` is given; answers its tag.
     fn locale(&mut self, _tag: Option<&str>) -> Result<String, String> { Ok(String::from("en-US")) }
     fn power_inject(&mut self, _args: &[&str]) -> Result<String, String> { Err(String::from("power inject is not supported on this host")) }
+    /// The host name, as the system's configuration store (configd) last applied it.
+    fn hostname(&self) -> String { String::from("aurora") }
+    /// The system's settings as configd last applied them: (key, value).
+    fn settings(&self) -> Vec<(String, String)> { Vec::new() }
+    /// Asks configd to change a system setting (the caller checked for an admin).
+    fn config_set(&mut self, _key: &str, _value: &str) -> Result<String, String> { Err(String::from("no configuration store on this host")) }
     /// Sleep support and history, for `power status`.
     fn power_status(&self) -> Vec<String> { Vec::new() }
     /// The power daemon's state, settings, hooks and assertions, for `pmset -g`.
@@ -1175,6 +1181,17 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     },
                 },
             },
+            CONFIG => match a {
+                [] => {
+                    let s = self.host.settings();
+                    if s.is_empty() { out.push(err(name, "no configuration store on this host")); return; }
+                    out.push(format!("{}config: the system's settings (configd is their authority)", style::OK));
+                    for (k, v) in s { out.push(format!("  {:<9} {}", k, v)); }
+                }
+                ["set", k, v] if !self.me.admin => { let _ = (k, v); out.push(err(name, "changing the system's settings needs an admin")); }
+                ["set", k, v] => match self.host.config_set(k, v) { Ok(m) => out.push(format!("{}config: {}", style::OK, m)), Err(e) => out.push(err(name, e)) },
+                _ => out.push(String::from("usage: config [set hostname|locale|timezone <value>]")),
+            },
             KEYBOARD => match a.first().copied() {
                 None => match self.host.keyboard(None) {
                     Ok(cur) => {
@@ -1855,7 +1872,7 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
     fn user_name(&self) -> String { self.me.name.clone() }
     fn is_admin(&self) -> bool { self.me.admin }
     fn home(&self) -> String { self.me.home.clone() }
-    fn prompt(&self) -> String { format!("{}@aurora {} $ ", self.me.name, self.pretty(&self.cwd)) }
+    fn prompt(&self) -> String { format!("{}@{} {} $ ", self.me.name, self.host.hostname(), self.pretty(&self.cwd)) }
 
     fn list(&mut self, path: &str) -> Result<Vec<Item>, String> {
         let c = self.cred();

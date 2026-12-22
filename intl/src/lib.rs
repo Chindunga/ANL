@@ -74,6 +74,19 @@ pub fn find(tag: &str) -> Option<Locale> {
     }).copied()
 }
 
+/// Minutes east of UTC for a time zone written `UTC`, `UTC+H`, `UTC-H` or `UTC+H:MM` (from -12:00 to +14:00), the
+/// form configd stores (`timezone`).
+pub fn tz_minutes(v: &str) -> Option<i32> {
+    let r = v.strip_prefix("UTC")?;
+    if r.is_empty() { return Some(0); }
+    let (sign, r) = match r.as_bytes()[0] { b'+' => (1, &r[1..]), b'-' => (-1, &r[1..]), _ => return None };
+    let (h, m) = r.split_once(':').unwrap_or((r, "0"));
+    if h.is_empty() || h.len() > 2 || m.is_empty() || m.len() > 2 || !h.bytes().chain(m.bytes()).all(|b| b.is_ascii_digit()) { return None; }
+    let (h, m) = (h.parse::<i32>().ok()?, m.parse::<i32>().ok()?);
+    let t = sign * (h * 60 + m);
+    (m < 60 && (-720..=840).contains(&t)).then_some(t)
+}
+
 impl Locale {
     /// Index into [`LOCALES`].
     pub fn index(&self) -> usize { LOCALES.iter().position(|l| l.tag == self.tag).unwrap_or(0) }
@@ -149,6 +162,20 @@ pub fn plural(l: &Locale, n: u64) -> Plural {
         "ar" => match n { 0 => Plural::Zero, 1 => Plural::One, 2 => Plural::Two, _ => match n % 100 { 3..=10 => Plural::Few, 11..=99 => Plural::Many, _ => Plural::Other } },
         "he" => match n { 1 => Plural::One, 2 => Plural::Two, _ => Plural::Other },
         _ => if n == 1 { Plural::One } else { Plural::Other },
+    }
+}
+
+#[cfg(test)]
+mod tz_tests {
+    use super::tz_minutes;
+    #[test]
+    fn zones() {
+        assert_eq!(tz_minutes("UTC"), Some(0));
+        assert_eq!(tz_minutes("UTC+2"), Some(120));
+        assert_eq!(tz_minutes("UTC-5"), Some(-300));
+        assert_eq!(tz_minutes("UTC+5:30"), Some(330));
+        assert_eq!(tz_minutes("UTC+14"), Some(840));
+        for bad in ["", "GMT", "UTC+15", "UTC-13", "UTC+", "UTC+2:60", "UTC+2:", "UTC 2", "UTC+123"] { assert_eq!(tz_minutes(bad), None, "{}", bad); }
     }
 }
 
