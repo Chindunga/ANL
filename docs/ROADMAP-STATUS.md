@@ -1244,7 +1244,7 @@ Found on the way: COM1 output had no lock, so lines from two CPUs could interlea
 | Debugging and crash analysis | Done: section 4 (serial log, `diag`, crash reports with `symbolize.py` and gdb, driver history, tracing) |
 | Subsystem test instructions | Done: section 3 maps each area to its host tests and QEMU suites |
 | Code and security review checklists | Done: [REVIEW-CHECKLIST.md](REVIEW-CHECKLIST.md), repeated in the pull-request template |
-| Scoped issues and subsystem ownership | Open: one maintainer; roles are proposed in ARCHITECTURE-MAP (R-12). The guide says how to scope an issue |
+| Scoped issues and subsystem ownership | Done as far as one maintainer allows: [OWNERS.md](OWNERS.md) maps every path to an area and an owner role; issue forms for bugs (area, severity S1-S4, commit, evidence) and work items (area, roadmap section, what shows it done); `doc-check` fails on an unowned top-level directory or a form whose areas differ from the page. The roles still have one person behind them (R-12) |
 
 ## Coordinated workstream: graphics
 

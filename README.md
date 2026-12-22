@@ -177,6 +177,10 @@ Do not use this image for sensitive data or production systems. See
 [the security baseline and release gates](docs/SECURITY-BASELINE.md)
 and the [1.0 release checklist](docs/RELEASE-1.0.md).
 
+**Reporting a security hole:** not in a public issue. Use the repository's private vulnerability reporting
+(Security tab) where it is switched on; otherwise open an issue that asks the maintainer for a private
+contact, with no details of the hole.
+
 | Area | Current design |
 |---|---|
 | Files at rest | Each account has a random 256-bit file key. Every Private file is stored as XChaCha20-Poly1305 ciphertext (random 192-bit nonce per write), authenticated together with its inode number and owner so blocks cannot be swapped between files. Sharing a file to Public decrypts it; making it private again re-encrypts it. |

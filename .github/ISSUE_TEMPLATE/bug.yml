@@ -1,0 +1,67 @@
+name: Bug report
+description: Something that does not work as documented. One defect per issue.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Areas and owner roles: docs/OWNERS.md. Severity: docs/RISKS.md (Bug severity).
+        Do not report security holes here; see the security section of the README.
+        Never paste PINs, passphrases, keys or disk serial numbers.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Kernel
+        - ABI and IPC
+        - Drivers
+        - Networking
+        - Storage
+        - Graphics
+        - Media
+        - Power
+        - Security
+        - Packages and permissions
+        - Services
+        - Shell
+        - SDK and apps
+        - Userland
+        - Accessibility and localization
+        - Boot and updates
+        - Build and CI
+        - Documentation
+    validations:
+      required: true
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity
+      options:
+        - S1 critical (data loss, unbootable, panic, security hole)
+        - S2 major (no workaround, hang)
+        - S3 moderate (workaround exists, or intermittent)
+        - S4 minor (cosmetic, wording, small slowdown)
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Commit
+      description: git rev-parse HEAD of the build that shows it.
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what should have happened
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: The QEMU suite (ONLY=...) and the lines of its serial log, or the machine from docs/HARDWARE-MATRIX.md and the steps. Is it every run or some runs?
+      render: text
+    validations:
+      required: true

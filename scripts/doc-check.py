@@ -65,6 +65,25 @@ for row in claims.splitlines():
             if t not in suites:
                 findings.append(f"docs/SECURITY-CLAIMS.md: test `{t}` is not a QEMU suite")
 
+# 7. Ownership (roadmap §14.4): every top-level directory has a row in docs/OWNERS.md, and the issue forms offer
+#    exactly the areas that page names.
+import subprocess as _sp
+owners = open("docs/OWNERS.md", encoding="utf-8").read()
+rows = [r.split("|")[1:4] for r in owners.splitlines() if r.startswith("| `")]
+owned = {p.strip("` ").rstrip("/") for r in rows for p in r[0].split(",")}
+areas = {r[1].strip() for r in rows}
+tracked = _sp.run(["git", "ls-files"], capture_output=True, text=True).stdout.split()
+for top in sorted({t.split("/")[0] for t in tracked}):
+    if top not in owned:
+        findings.append(f"docs/OWNERS.md: `{top}` has no area and owner role")
+for form in sorted(glob.glob(".github/ISSUE_TEMPLATE/*.yml")):
+    text = open(form, encoding="utf-8").read()
+    m = re.search(r"label: Area\n\s+options:\n((?:\s+- .*\n)+)", text)
+    if not m: continue
+    offered = {o.strip()[2:] for o in m.group(1).splitlines()}
+    for a in sorted(offered - areas): findings.append(f"{form}: area {a!r} is not in docs/OWNERS.md")
+    for a in sorted(areas - offered): findings.append(f"{form}: does not offer the area {a!r} from docs/OWNERS.md")
+
 # 6. With --since <commit>: a change to an interface definition (system calls, IPC messages, shell calls) comes
 #    with a change under docs/ (roadmap §14.3: review docs in every interface-changing change).
 if "--since" in sys.argv:

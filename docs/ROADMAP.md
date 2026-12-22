@@ -591,7 +591,7 @@ System-level priorities are:
 - [x] Document debugging and crash analysis.
 - [x] Provide subsystem test instructions.
 - [x] Define code review and security review checklists.
-- [ ] Maintain scoped issues and clear subsystem ownership.
+- [x] Maintain scoped issues and clear subsystem ownership.
 
 # 15. Release gates
 

@@ -125,3 +125,7 @@ The project has one maintainer. [docs/ARCHITECTURE-MAP.md](docs/ARCHITECTURE-MAP
 should own each subsystem; open risks are in [docs/RISKS.md](docs/RISKS.md). Scope an issue to one subsystem
 and name it in the title (`storage: ...`, `drivers/nvme: ...`), with the suite or command that shows the
 problem and, for a crash, the symbolized report or a `diag` file.
+
+[docs/OWNERS.md](docs/OWNERS.md) maps every path to an area and an owner role. The issue forms (bug report, work
+item) ask for the area, the severity, the commit and the evidence; `doc-check` keeps the forms and that page in
+step and fails when a new top-level directory has no owner.

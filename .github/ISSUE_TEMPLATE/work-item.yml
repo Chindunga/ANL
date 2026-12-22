@@ -1,0 +1,49 @@
+name: Work item
+description: A piece of roadmap work, scoped so that one change can finish it.
+labels: [work item]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Kernel
+        - ABI and IPC
+        - Drivers
+        - Networking
+        - Storage
+        - Graphics
+        - Media
+        - Power
+        - Security
+        - Packages and permissions
+        - Services
+        - Shell
+        - SDK and apps
+        - Userland
+        - Accessibility and localization
+        - Boot and updates
+        - Build and CI
+        - Documentation
+    validations:
+      required: true
+  - type: input
+    id: roadmap
+    attributes:
+      label: Roadmap section
+      description: For example §10.1 (docs/ROADMAP.md).
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: What is in scope, and what is not
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: What shows it done
+      description: The host test, QEMU suite or measurement that will pass, and the documents to update.
+    validations:
+      required: true
