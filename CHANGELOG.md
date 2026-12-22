@@ -2,6 +2,7 @@
 
 ## Unreleased (after 0.11.0)
 
+- CI (roadmap §14.1): QEMU smoke tests on every push with logs, screenshots and performance numbers kept; Clippy correctness lints fail the build; a [flaky-test register](docs/FLAKY-TESTS.md).
 - Performance (roadmap §13, [PERFORMANCE.md](docs/PERFORMANCE.md)):
   - `perfbase` measures system calls, pipes, messages, page faults, mmap and service calls; the boot log gives the time to the first frame;
   - every process-suite run is compared with a recorded baseline (`scripts/perf-compare.py`);

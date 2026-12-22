@@ -557,13 +557,13 @@ System-level priorities are:
 # 14. Cross-cutting engineering programmes
 
 ## 14.1 Continuous integration
-- [ ] Build all supported targets in CI.
+- [x] Build all supported targets in CI.
 - [ ] Run formatting, linting, static analysis, and host tests.
-- [ ] Run QEMU boot and integration tests.
-- [ ] Preserve logs and test artifacts.
+- [x] Run QEMU boot and integration tests.
+- [x] Preserve logs and test artifacts.
 - [ ] Add regression tests for every fixed defect.
 - [ ] Run extended tests on release candidates.
-- [ ] Track flaky tests separately from product failures.
+- [x] Track flaky tests separately from product failures.
 
 ## 14.2 Observability
 - [ ] Structured kernel and service logs.

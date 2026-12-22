@@ -1005,6 +1005,18 @@ kernel task's next 10 ms timer tick, because they did not ring its doorbell. A s
 to 1.5 ms, and mapping plus unmapping 1 MiB from 20.3 ms to 4.7 ms. `schedbench` was unchanged. Also found:
 an AuraFS append reads and rewrites the whole file (see [PERFORMANCE.md](PERFORMANCE.md#what-the-measurements-changed)).
 
+## §14.1: Continuous integration
+
+| Work item | Status |
+|---|---|
+| Build all supported targets | Done: host workspace (`Host tests`), the UEFI kernel with KCFI (`kernel-check`), and the full test image (`Physical test installer image`, `QEMU smoke tests`) |
+| Formatting, linting, static analysis, host tests | Host tests and Clippy's correctness lints fail the build (`lint` job; the workspace is clean of them). Style lints are advisory. rustfmt is not enforced: the code keeps its own dense layout, and formatting it would change about 5,700 places |
+| QEMU boot and integration tests | Done: `qemu-smoke` boots the image and runs the process and services suites on every push; the main suite (boots 1-10) runs on demand. First run passed on 2026-12-22 |
+| Preserve logs and test artifacts | Done: serial logs, suite output, screenshots and performance numbers kept 14 days; the diagnostic USB image 7 days |
+| Regression tests for every fixed defect | Practice, not a gate: fixes in this log name their test (for example `perfbase` for the request-latency fix) |
+| Extended tests on release candidates | The release gate in [RELEASE-EVIDENCE.md](RELEASE-EVIDENCE.md) lists the suites; the full QEMU set runs locally, the main suite on demand in CI |
+| Flaky tests tracked separately | Done: [FLAKY-TESTS.md](FLAKY-TESTS.md) |
+
 ## Coordinated workstream: graphics
 
 | Stage ([GRAPHICS.md](GRAPHICS.md)) | Status |
