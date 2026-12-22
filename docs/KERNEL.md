@@ -785,7 +785,7 @@ The rules `ublk.rs` keeps (tested by the `flush-order` and `storage` QEMU suites
 | Barriers | AuraFS flushes after the new data, after the journal, after the journal header and after the home blocks (AURAFS.md, "Copy-on-write and journal"). The `flush-order` suite traces the commands QEMU's AHCI device receives while a file is saved: every group of writes is followed by a flush, and the operation ends with one |
 | Time-out | 10 s for a read or write, 30 s for a flush or TRIM (a large cache or range). TRIM of a large range is sent in pieces that each fit |
 | Cancellation | A request cannot be withdrawn from a device. When one times out, the driver is ended (its DMA domain goes with it) and the request is sent again to the replacement, at most twice more; then the caller gets an I/O error. Reads and writes are idempotent, so sending one again is safe |
-| Busy | A request that finds another in flight (a request that timed out still running) fails with an I/O error at once rather than waiting |
+| Busy | A request that finds another being posted fails at once with `Busy` rather than waiting; one that finds an earlier, timed-out request still running in the driver fails with `Io` |
 | Device errors | Passed to the caller as `Io` (`Unsupported` for an operation the device lacks, such as TRIM); the first 16 are logged |
 | One CPU | On a machine with one CPU and interrupts off, a request fails at once: the driver could never run |
 

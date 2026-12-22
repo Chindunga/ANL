@@ -87,23 +87,44 @@ fn own_folder(req: &mut [u8], path: &mut [u8; 200]) -> usize {
     p
 }
 
-/// `perfbase writer`: saves 4000-byte files in the program's folder for 2.5 s; ends with the KB/s stored.
+/// `perfbase writer [<folder> <ms>]`: saves 4000-byte files in the program's folder (or `folder`) for 2.5 s (or
+/// `ms`); ends with the KB/s stored. With a folder it also prints how many saves worked and failed (the hot-swap
+/// suite pulls the drive out from under it).
 #[allow(static_mut_refs)]
-fn writer() -> i32 {
+fn writer(folder: Option<&str>, ms: u64) -> i32 {
     let req = unsafe { &mut REQ };
     let mut path = [0u8; 200];
-    let p = own_folder(req, &mut path);
+    let p = match folder {
+        Some(f) if f.len() < 180 => { path[..f.len()].copy_from_slice(f.as_bytes()); f.len() }
+        _ => own_folder(req, &mut path),
+    };
     let mut text = [0u8; 4000];
     for (i, x) in text.iter_mut().enumerate() { *x = b'a' + (i % 26) as u8; }
-    let mut r = [0u8; 256];
+    let mut r = [0u8; 1024];
     let (t0, mut bytes, mut i) = (uptime_ms(), 0u64, 0u8);
-    while uptime_ms() < t0 + 2500 {
+    let (mut ok, mut failed) = (0u32, 0u32);
+    let mut last = [0u8; 80];
+    let mut last_n = 0;
+    while uptime_ms() < t0 + ms {
         let mut f = path;
         let name = [b'/', b'w', b'0' + i % 4, b'.', b't', b'x', b't'];
         f[p..p + name.len()].copy_from_slice(&name);
-        let _ = call_text(0x16, &[&f[..p + name.len()], &text], req, &mut r);
-        bytes += text.len() as u64;
+        let n = call_text(0x16, &[&f[..p + name.len()], &text], req, &mut r);
+        if r[..n].windows(5).any(|w| w == b"wrote") { ok += 1; bytes += text.len() as u64; }
+        else {
+            failed += 1;
+            // The answer is a header (session lines), a NUL, then the output: its first line, printable ASCII only.
+            last_n = 0;
+            let body = r[..n].iter().position(|&c| c == 0).map_or(&r[..0], |i| &r[i + 1..n]);
+            for &c in body.iter().take_while(|&&c| c != b'\n') { if (0x20..0x7f).contains(&c) && last_n < last.len() { last[last_n] = c; last_n += 1; } }
+            if folder.is_some() && failed > 50 { break; }
+        }
         i = i.wrapping_add(1);
+    }
+    if folder.is_some() {
+        Line::new().s("perfbase writer: ").u(ok as u64).s(" saved, ").u(failed as u64).s(" failed")
+            .s(if last_n > 0 { "; last error: " } else { "" }).s(core::str::from_utf8(&last[..last_n]).unwrap_or("")).say();
+        return if ok > 0 { 0 } else { 1 };
     }
     for k in 0..4u8 {
         let mut f = path;
@@ -197,8 +218,13 @@ fn files(per_us: u64) -> u64 {
 }
 
 fn main() -> i32 {
-    let mut ab = [0u8; 32];
-    if arg_block(args_into(&mut ab)).0.next() == Some("writer") { return writer(); }
+    let mut ab = [0u8; 256];
+    let mut a = arg_block(args_into(&mut ab)).0;
+    if a.next() == Some("writer") {
+        let folder = a.next();
+        let ms = a.next().and_then(|m| m.parse().ok()).unwrap_or(2500);
+        return writer(folder, ms);
+    }
     let per_us = calibrate();
     Line::new().s("perf: tsc ").u(per_us).s(" MHz").say();
     let mut problems = 0;

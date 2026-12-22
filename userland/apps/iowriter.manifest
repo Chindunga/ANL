@@ -1,0 +1,7 @@
+name=iowriter
+version=1.0.0
+abi=1
+kind=app
+title=I/O Writer
+summary=Test app: saves small files into a folder and counts the saves that worked
+permissions=files.write

@@ -144,7 +144,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: CHECK,   name: "check",   args: "[repair]",        about: "verify every volume; repair fixes what it can (admin)", alias: "fsck" },
     CallDef { id: CLEARANCE, name: "clearance", args: "[<user> [<level>]]", about: "how far up the labels an account may read (admin sets)", alias: "" },
     CallDef { id: CPU,     name: "cpu",     args: "",                about: "processor model, features and cores",     alias: "lscpu" },
-    CallDef { id: DEVICES, name: "devices", args: "[links]",         about: "PCI devices, drivers and link inventory",  alias: "lspci" },
+    CallDef { id: DEVICES, name: "devices", args: "[links|<slot>]",  about: "PCI devices, drivers and link inventory",  alias: "lspci" },
     CallDef { id: DIAG,    name: "diag",    args: "[to <file>]",     about: "diagnostic report: system, processes, devices, drivers, disks, services, recent crashes", alias: "" },
     CallDef { id: DISK,    name: "disk",    args: "[scrub|trim]",    about: "volume usage and AuraFS details; scrub overwrites free space, trim discards it (admin)", alias: "df" },
     CallDef { id: DISPLAY, name: "display", args: "[mode <width>x<height> | mode auto]", about: "screen size, the modes the firmware offers; set the mode for the next start (admin)", alias: "xrandr" },

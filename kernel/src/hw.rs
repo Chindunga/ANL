@@ -241,6 +241,42 @@ impl Hw {
         v
     }
 
+    /// One device's description (roadmap 9.1), the same fields for every device: identity (vendor, device,
+    /// subsystem, class, revision) and the stable id built from it, the lifecycle state, the driver and the
+    /// resources it was granted (BARs, DMA confinement, mailboxes, interrupt).
+    pub fn describe(&self, slot: &str) -> Vec<String> {
+        let Some(d) = self.pci.iter().find(|d| d.slot() == slot) else { return alloc::vec![format!("devices: no PCI function {} (see `devices`)", slot)] };
+        let id = d.read(0);
+        if id != (u32::from(d.vendor) | (u32::from(d.device) << 16)) {
+            return alloc::vec![format!("devices: {} is no longer present", slot)];
+        }
+        let sub = d.read(0x2C);
+        let (sv, sd) = (sub as u16, (sub >> 16) as u16);
+        let rev = d.read(0x08) as u8;
+        let bdf = (d.bus, d.dev, d.func);
+        let mut v = alloc::vec![
+            format!("{}{}  {}", aush_head(), d.slot(), trunc(&pci_label(d), 48)),
+            format!("  identity   pci {:04x}:{:04x}  subsystem {:04x}:{:04x}  class {:02x}.{:02x}.{:02x}  rev {:02x}", d.vendor, d.device, sv, sd, d.class, d.subclass, d.prog_if, rev),
+            format!("  stable id  pci-{:04x}-{:04x}-{:04x}-{:04x}@{}", d.vendor, d.device, sv, sd, d.slot()),
+            format!("  state      {}", crate::devlife::state(bdf).map_or("-", |l| l.name())),
+        ];
+        match crate::udrv::driver_of(bdf) {
+            Some(pid) => {
+                v.push(format!("  driver     {} (pid {}, ring 3)", if d.driver.is_empty() { "user-mode driver" } else { d.driver }, pid));
+                if let Some(g) = crate::udrv::grant_of(pid) { v.push(format!("  granted    {}", g)); }
+            }
+            None => {
+                v.push(format!("  driver     {}", if external_host(d).is_some() { "none (detected only)" } else if d.driver.is_empty() { "none" } else { d.driver }));
+                // Sizing a BAR turns decoding off for a moment: never on a display adapter, whose memory may be
+                // the firmware's framebuffer.
+                let bars: Vec<String> = if d.class == 0x03 { Vec::new() } else { d.bars().iter().filter(|b| b.1 > 0).map(|&(base, len, mem)| format!("{}{:#x}+{:#x}", if mem { "mem " } else { "io " }, base, len)).collect() };
+                if !bars.is_empty() { v.push(format!("  resources  {} (not granted to any driver)", bars.join(" "))); }
+            }
+        }
+        if d.irq != 0 && d.irq != 0xFF { v.push(format!("  legacy irq {}", d.irq)); }
+        v
+    }
+
     pub fn links(&self) -> Vec<String> {
         let mut v = alloc::vec![format!("{}PCI Express links (read-only inventory)", aush_head())];
         for d in &self.pci {

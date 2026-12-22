@@ -403,8 +403,27 @@ QEMU checks:
 - **Hotswap suite:** two rounds of hot-plugged NVMe go discovered → assigned → active → removed; in round 2 the
   slot also goes removed → discovered.
 
-Not yet: revoking resources while I/O is in progress, a repeated-enumeration stress test, and a test that a
-failed device leaves unrelated ones alone.
+Since 2026-12-22 (the failed-device isolation item was closed with the hostile-driver suite):
+
+- **Device identity and resources.** `devices <bus:dev.fn>` gives every device the same description: vendor,
+  device, subsystem, class and revision; a stable id `pci-<vendor>-<device>-<subsystem>@<address>`; the
+  lifecycle state; the driver and pid; and the grant (BARs, DMA confinement, mailboxes) or, with no driver, the
+  BARs. A device that has gone answers `no longer present`.
+- **Driver startup and shutdown contract** written down in DRIVERS.md: enumeration → grant (BARs, interrupt,
+  IOMMU domain) → mailbox registration → active; when a driver ends: interrupt disarmed, bus mastering off,
+  IOMMU block, and DMA memory freed only once the task is off every CPU (kept if the block was not confirmed);
+  up to three restarts, then failed; for an ejected device, stop without restart → removed.
+- **Revocation during active I/O.** Block requests, removals and driver restarts all run on the kernel task, one
+  at a time, so a grant is never taken away under a request in a mailbox. The hot-swap suite ejects the drive
+  while an app (`iowriter`, a test package that declares files.write) saves files to it without pause:
+  111 to 131 saves before the eject in three runs, then clean failures ("put: no such file or folder"), no
+  kernel fault, and the root disk still reads and writes.
+- **Repeated enumeration.** The hot-swap suite now plugs and ejects the same slot six times: each round goes
+  discovered → assigned → active → removed with no move the table forbids, and takes 1.3 s from `drive_add` to
+  active every time. The files written in all six rounds are on the drive afterwards, and `fsck.fat` is clean.
+
+Not covered: a surprise removal without the slot's eject request (QEMU's PCIe slots always ask first), and USB
+and Thunderbolt devices.
 
 ## Phase 4 §9.2 — Hardware validation matrix (the validation run)
 

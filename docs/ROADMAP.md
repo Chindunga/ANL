@@ -305,11 +305,11 @@ Do not treat `Implemented` as equivalent to `Hardware validated`.
 ## 9.1 Device lifecycle framework
 ### Work items
 - [x] Define device discovery, assignment, activation, suspension, failure, and removal states.
-- [ ] Standardize device identity and resource descriptions.
-- [ ] Define driver startup and shutdown contracts.
-- [ ] Make resource revocation safe during active I/O.
+- [x] Standardize device identity and resource descriptions.
+- [x] Define driver startup and shutdown contracts.
+- [x] Make resource revocation safe during active I/O.
 - [x] Test driver crash and restart.
-- [ ] Test hotplug and repeated enumeration.
+- [x] Test hotplug and repeated enumeration.
 - [x] Ensure one failed device does not destabilize unrelated devices.
 ### Acceptance criteria
 - Device lifecycle transitions are explicit and observable.

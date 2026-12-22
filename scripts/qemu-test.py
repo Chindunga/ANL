@@ -2761,8 +2761,12 @@ def hotswap_smoke():
         signin(q)
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
         q.run("become admin 0000", r"signed in as admin")
-        for round in (1, 2):
+        # Repeated enumeration (roadmap 9.1): five rounds in and out of the same slot, then a sixth in which
+        # the drive is ejected while a program is still saving files to it.
+        enum_ms = []
+        for round in (1, 2, 3, 4, 5, 6):
             n = q.mark()
+            t_add = time.time()
             q.mon(f"drive_add 0 if=none,file={hot},format=raw,id=hot{round}", 0.3)
             reply = q.mon(f"device_add nvme,drive=hot{round},serial=HOT{round},bus=rp1,id=hotnvme", 1.0)
             # The same id again in round 2 is refused unless the first drive really left the machine.
@@ -2771,24 +2775,51 @@ def hotswap_smoke():
             dev = m.group(1)
             require(r"vfs: mounted FAT16 \"HOTSWAP\" " + dev + r" at /media/hotswap", n, 30)
             # Lifecycle (roadmap 9.1): a new card is discovered (again, in round 2), assigned and active.
-            if round == 2: require(r"lifecycle: \S+ device: removed -> discovered", n, 10)
+            if round >= 2: require(r"lifecycle: \S+ device: removed -> discovered", n, 10)
             require(r"lifecycle: \S+ nvme: discovered -> assigned", n, 10)
-            require(r"lifecycle: \S+ nvme: assigned -> active", n, 30)
+            slot = require(r"lifecycle: (\S+) nvme: assigned -> active", n, 30).group(1)
+            enum_ms.append(int((time.time() - t_add) * 1000))
+            if round == 1:
+                # Device identity and resources (roadmap 9.1): the same description for every device.
+                q.run(f"devices {slot}", r"out:\s+stable id\s+pci-1b36-0010-[0-9a-f]{4}-[0-9a-f]{4}@" + re.escape(slot))
+                q.run(f"devices {slot}", r"out:\s+granted\s+[^\n]*mailbox blk")
+                q.run(f"devices {slot}", r"out:\s+state\s+active")
             q.run("read /media/hotswap/note.txt", r"out: written before the drive went in")
             q.run(f"put /media/hotswap/round{round}.txt written in round {round}", r"out: wrote")
             q.run("drives", r"out: [^\n]*" + dev + r"[^\n]*hot-plugged")
+            if round == 6:
+                # Revocation during active I/O: the writer keeps saving while the slot is ejected. Its saves
+                # must start failing cleanly; the kernel, the root disk and the next round must not notice.
+                # iowriter is a test package (the perfbase binary) that declares files.write, as a real app must.
+                q.run("pkg install iowriter", r"out: [^\n]*installed[^\n]*iowriter")
+                q.run("permit iowriter all", r"out: [^\n]*iowriter may now use")
+                q.run("mkdir /media/hotswap/busy")
+                w = q.mark(); q.run("run iowriter writer /media/hotswap/busy 15000")
+                time.sleep(3)
             n = q.mark()
             q.mon("device_del hotnvme", 0.5)
             require(r"hotplug: " + dev + r" ejected from slot \S+: 1 volume\(s\) synced and unmounted", n, 30)
             require(r"lifecycle: \S+ nvme: active -> removed", n, 10)
+            if round == 1: q.run(f"devices {slot}", r"out: devices: [^\n]*(no longer present|no PCI function)")
+            if round == 6:
+                m = require(r"perfbase writer: (\d+) saved, (\d+) failed[^\n]*", w, 40)
+                print(f"  eject during writes: {m.group(0).split('perfbase writer: ')[-1]}")
+                if int(m.group(1)) == 0: failures.append("round 6: the writer saved nothing before the eject")
+                if int(m.group(2)) == 0: failures.append("round 6: no save failed after the eject")
+                if re.search(r"(?i)panic|page fault in kernel|double fault", log()[w:]): failures.append("round 6: a kernel fault during the eject")
+                q.run("put ~/after-eject.txt the root disk still works", r"out: wrote")
+                q.run("read ~/after-eject.txt", r"out: the root disk still works")
             time.sleep(1)
             q.run("read /media/hotswap/note.txt", r"out: [^\n]*(no such|not found|denied)")
             if re.search(r"\[warn\] hotplug", log()[n:]): failures.append(f"round {round}: a warning during the eject")
             time.sleep(1)
+        print(f"  enumeration, drive_add to active: {enum_ms} ms")
+        bad = len(re.findall(r"\[warn\] lifecycle", log()))
+        if bad: failures.append(f"{bad} lifecycle move(s) the table does not allow")
     finally:
         q.quit()
     env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
-    for r in (1, 2):
+    for r in (1, 2, 3, 4, 5, 6):
         out = subprocess.run(["mtype", "-i", hot, f"::/round{r}.txt"], capture_output=True, text=True, env=env).stdout
         if f"written in round {r}" not in out: failures.append(f"round {r}: the file written before the eject is not on the drive ({out!r})")
     fsck = subprocess.run(["fsck.fat", "-n", hot], capture_output=True, text=True)

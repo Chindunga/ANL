@@ -85,6 +85,57 @@ on its device before freeing its DMA memory, then starts it again. After three
 restarts it gives up and logs it. `drivers` (alias `lsmod`, call `0x79`) lists
 each driver, its device, pid, state and restart count.
 
+## Device identity and resources
+
+`devices <bus:dev.fn>` describes one PCI function. Every device gets the same fields:
+
+| Field | What it holds |
+|---|---|
+| identity | Vendor and device id, subsystem vendor and id, class (class.subclass.interface), revision, all read from configuration space |
+| stable id | `pci-<vendor>-<device>-<subsystem vendor>-<subsystem>@<bus:dev.fn>`. The ids say what the device is, and the address says where it sits. A card moved to another slot keeps the first half |
+| state | The lifecycle state (discovered, assigned, active, suspended, failed, removed; see below) |
+| driver | The driver's name and pid, or none |
+| granted | What the driver was given: the BARs it may map or reach by port, whether the IOMMU confines its DMA, and the mailboxes it registered |
+| resources | For a device without a driver: its BARs (display adapters are left out, since sizing a BAR stops decoding for a moment) |
+
+A device that has left answers `no longer present`. The hot-swap suite checks these fields for the hot-plugged NVMe drive, and checks the answer again after it is ejected.
+
+## Driver startup and shutdown contract
+
+**Startup.** The kernel:
+
+1. finds the function at enumeration or hot plug (state *discovered*) and picks a signed driver for it from the
+   driver store;
+2. sizes the BARs, arms the interrupt (MSI, MSI-X or INTx; `uirq::arm`), confines the function to its own IOMMU
+   domain where there is one, and starts the driver process with a grant for that one function (*assigned*);
+3. the driver sets the device up through `dev`, `cfg`, `map`, `dma` and `phys`, then registers its mailbox
+   (`blk`, `nic`, `snd`, `usb`, or the screen). The supervisor sees the registered driver serving and moves the
+   device to *active*.
+
+A storage driver must answer its first request within the block layer's time-outs (10 s for reads and
+writes, 30 s for flushes; KERNEL.md, "Block requests"). A driver that took the power contract (`drv_pm`) must
+answer each suspend or resume request before the round's deadline, or it is ended and restarted.
+
+**Shutdown.** When a driver ends, by exit, fault, `end`, a missed deadline or a hung request:
+
+1. its grant is taken away (`udrv::ended`): the interrupt is disarmed, bus mastering is turned off in the command
+   register, and the IOMMU blocks the function;
+2. its DMA memory is freed only once the task is off every CPU. If the IOMMU did not confirm the block, the memory
+   is kept until a later block succeeds;
+3. the supervisor starts a new driver (back to *assigned*). After three restarts the device is *failed* and is
+   left off.
+
+When the device itself goes (an eject or a pull), `Drivers::stop` ends the driver without restarting it, and
+the device becomes *removed*. Its volumes are synced and unmounted first when the slot asks to eject.
+
+**I/O during revocation.** Block requests are posted by the kernel task one at a time, and removals and driver
+restarts run on that same task, so a grant is never taken away while a request is in the driver's mailbox. A
+request that is in flight when its driver dies or hangs is resent to the replacement (KERNEL.md). After a
+removal, a later request for the device fails with an I/O error, and the file system above it has already been
+unmounted. The hot-swap suite ejects a drive while an app is saving files to it without pause. The app's saves
+before the eject work, the ones after it fail with an error, and the root disk and the next round of hot plug
+behave as before.
+
 ## Suspend and resume (the power contract)
 
 A driver that calls `drv_pm(DRV_PM_TAKE)` (ABI 1.20; `drv::pm_take`) answers the kernel's suspend and resume

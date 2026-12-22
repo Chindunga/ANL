@@ -89,6 +89,11 @@ static VCS: crate::klock::Mutex<crate::intel_media::Broker> = crate::klock::Mute
 /// Called from the syscall gate (scheduler lock held, interrupts off).
 pub fn granted(pid: u32) -> bool { GRANTS.lock().iter().any(|g| g.pid == pid) }
 
+/// The pid of the driver granted the PCI function `bdf`, if one is.
+pub fn driver_of(bdf: (u8, u8, u8)) -> Option<u32> {
+    without_interrupts(|| GRANTS.lock().iter().find(|g| (g.bus, g.dev, g.func) == bdf && !g.ps2 && !g.chr).map(|g| g.pid))
+}
+
 /// A one-line description of what driver `pid` was granted: its device, the BARs it may map or reach by port,
 /// whether its DMA is confined by the IOMMU, and the mailboxes it registered. `None` if it is not a driver.
 pub fn grant_of(pid: u32) -> Option<String> {

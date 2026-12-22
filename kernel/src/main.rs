@@ -176,6 +176,9 @@ static SAMPLE_SANDBOX: &[u8] = include_bytes!("../../target/signed/sandboxapp.aa
 static SAMPLE_HWCHECK: &[u8] = include_bytes!("../../target/signed/hwcheck.aap");
 static SAMPLE_NETTEST: &[u8] = include_bytes!("../../target/signed/nettest.aap");
 static SAMPLE_TLSGET: &[u8] = include_bytes!("../../target/signed/tlsget.aap");
+/// Test builds: a package that declares files.write (the perfbase binary), for the hot-swap suite's writer.
+#[cfg(feature = "test-serial")]
+static SAMPLE_IOWRITER: &[u8] = include_bytes!("../../target/signed/iowriter.aap");
 /// Test builds trust the test certificate authority (scripts/testdata/tls), whose key is gone, for the TLS checks.
 #[cfg(feature = "test-serial")]
 static TEST_CA: &[u8] = include_bytes!("../../scripts/testdata/tls/test-ca.der");
@@ -862,7 +865,8 @@ impl Host for Kernel {
             aush::calls::DEVICES => match args {
                 [] => self.hw.devices(),
                 ["links"] => self.hw.links(),
-                _ => alloc::vec![String::from("usage: devices [links]")],
+                [slot] if slot.len() == 7 && slot.as_bytes()[2] == b':' && slot.as_bytes()[5] == b'.' => self.hw.describe(slot),
+                _ => alloc::vec![String::from("usage: devices [links | <bus:dev.fn>]")],
             },
             aush::calls::DRIVES => {
                 let mut v = alloc::vec![format!("{}Drives", aurora_gfx::provider::style::HEAD)];
@@ -3005,7 +3009,11 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     let mut installed = 0;
     {
         let _ = aush::seed::ensure_layout(&mut fs);
-        for (n, img) in [("appdemo", SAMPLE_APP), ("hello-tool", SAMPLE_TOOL), ("sandboxapp", SAMPLE_SANDBOX), ("hwcheck", SAMPLE_HWCHECK), ("nettest", SAMPLE_NETTEST), ("tlsget", SAMPLE_TLSGET)] {
+        #[allow(unused_mut)]
+        let mut samples = alloc::vec![("appdemo", SAMPLE_APP), ("hello-tool", SAMPLE_TOOL), ("sandboxapp", SAMPLE_SANDBOX), ("hwcheck", SAMPLE_HWCHECK), ("nettest", SAMPLE_NETTEST), ("tlsget", SAMPLE_TLSGET)];
+        #[cfg(feature = "test-serial")]
+        samples.push(("iowriter", SAMPLE_IOWRITER));
+        for (n, img) in samples {
             let path = format!("/System/Library/Packages/{}.aap", n);
             if fs.stat(&Cred::KERNEL, &path).is_ok() { let _ = fs.write_file(&Cred::KERNEL, &path, img, false); }
             else { let _ = fs.provision_file(&path, 0, aurafs::Sphere::System, aurafs::NodeKind::File, img); }
