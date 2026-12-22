@@ -92,6 +92,9 @@ pub const OPEN: u8 = 0x50;
 pub const SHUT: u8 = 0x51;
 pub const WINS: u8 = 0x52;
 pub const THEME: u8 = 0x53;
+pub const A11Y: u8 = 0x54;
+pub const LOCALE: u8 = 0x55;
+pub const KEYBOARD: u8 = 0x56;
 pub const RUN: u8 = 0x60;
 pub const TASKS: u8 = 0x61;
 pub const END: u8 = 0x62;
@@ -127,6 +130,7 @@ pub const IPC: u8 = 0x98;
 
 /// Sorted by `name` (checked by tests) for binary search.
 pub const CALLS: &[CallDef] = &[
+    CallDef { id: A11Y,    name: "a11y",    args: "[status|tree | reader on|off | text 100..200 | contrast on|off | motion reduce|full]", about: "accessibility: screen reader, text size, high contrast, reduced motion", alias: "" },
     CallDef { id: ADD,     name: "add",     args: "<file> <text>",   about: "append a line of text to a file",         alias: "" },
     CallDef { id: ALLOW,   name: "allow",   args: "<path> <user> [read|write|none]", about: "let one person read or change a private file or folder", alias: "setfacl" },
     CallDef { id: APPS_, name: "apps", args: "", about: "installed app bundles, their permissions and your grants", alias: "" },
@@ -156,7 +160,9 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: INFO,    name: "info",    args: "<path>",          about: "sphere, owner, size, extents, times",     alias: "stat" },
     CallDef { id: INSTALL, name: "install", args: "<package.aap> [--system]", about: "install a signed app package as a bundle (for you, or --system as admin)", alias: "" },
     CallDef { id: IPC,     name: "ipc",     args: "[trace <pid>|off]", about: "IPC: channels, queued bytes against the budget, handles moved; trace one process's IPC to the log (admin)", alias: "" },
+    CallDef { id: KEYBOARD, name: "keyboard", args: "[us|gb|de|fr|dvorak]", about: "keyboard layout (dead keys and AltGr where the layout has them)", alias: "setxkbmap" },
     CallDef { id: LABEL,   name: "label",   args: "<path> [<level>|-]", about: "a file's sensitivity level: public, internal, confidential, secret (admin sets)", alias: "" },
+    CallDef { id: LOCALE,  name: "locale",  args: "[en-US|en-GB|de-DE|fr-FR|ar-EG|he-IL]", about: "language, number, date and time formats", alias: "" },
     CallDef { id: LOCK,    name: "lock",    args: "",                about: "lock encrypted files (keys erased from memory)", alias: "" },
     CallDef { id: LOG,     name: "log",     args: "",                about: "kernel boot log",                         alias: "dmesg" },
     CallDef { id: LOOK,    name: "look",    args: "[folder]",        about: "list a folder (only what you may see)",   alias: "ls" },
@@ -222,13 +228,13 @@ pub const ALIASES: &[(&str, u8)] = &[
     ("echo", SAY), ("edquota", QUOTA), ("exec", RUN), ("find", SEEK), ("free", MEM), ("fsck", CHECK), ("fscrypt", VAULT), ("gunzip", UNPACK), ("gzip", PACK),
     ("help", CALLS_), ("ip", NET), ("kill", END), ("login", UNLOCK), ("loginctl", SESSIONS), ("lp", PRINT), ("ls", LOOK), ("lsblk", DRIVES), ("lscpu", CPU), ("lsmod", DRIVERS), ("lspci", DEVICES),
     ("lsusb", USB), ("mkdir", NEST), ("mount", VOLUMES), ("mv", MOVE), ("passwd", REPIN), ("poweroff", POWER), ("ps", TASKS), ("pwd", HERE), ("reboot", RESTART),
-    ("rm", DROP), ("setfacl", ALLOW), ("sha256sum", SUM), ("stat", INFO), ("su", BECOME), ("tm", BACKUP), ("touch", NEW), ("umount", EJECT), ("uname", SYS), ("updatedb", INDEX), ("uptime", UP),
+    ("rm", DROP), ("setfacl", ALLOW), ("setxkbmap", KEYBOARD), ("sha256sum", SUM), ("stat", INFO), ("su", BECOME), ("tm", BACKUP), ("touch", NEW), ("umount", EJECT), ("uname", SYS), ("updatedb", INDEX), ("uptime", UP),
     ("urandom", RANDOM), ("useradd", ENROL), ("users", PEOPLE), ("whoami", ME), ("wmctrl", WINS), ("xattr", TAG), ("xdg-open", OPEN), ("xkill", SHUT), ("xlock", AWAY), ("xrandr", DISPLAY),
 ];
 
 /// Calls that drive the graphical desktop (windows, appearance, lock). The
 /// Terminal handles text commands; the desktop owns these.
-pub const fn graphical(id: u8) -> bool { matches!(id, OPEN | SHUT | THEME | AWAY) }
+pub const fn graphical(id: u8) -> bool { matches!(id, OPEN | SHUT | THEME | AWAY | A11Y) }
 
 /// Where a graphical call is done on the desktop.
 pub fn desktop_hint(id: u8) -> &'static str {
@@ -236,6 +242,7 @@ pub fn desktop_hint(id: u8) -> &'static str {
         OPEN => "windows open from the desktop: use the shelf, Find or Files",
         SHUT => "close windows with their controls, or end a task in Task Manager",
         THEME => "appearance is set in Settings, under Appearance",
+        A11Y => "accessibility is set in Settings, under Accessibility",
         _ => "lock the screen from the bar menu or press Super+L",
     }
 }

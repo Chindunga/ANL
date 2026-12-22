@@ -317,7 +317,7 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
     cv.fill_rect(0, 0, cv.w as i32, TITLE_H as i32, pal.surface2, 1.0);
     cv.stroke_rrect(0.0, 0.0, l.w, l.h, WIN_R, 1.0, pal.hairline, 1.0);
     icons::app(cv, AppIcon::TaskManager, 31.0, 23.0, 25.0);
-    f.draw(cv, Face::Semibold, T_TITLE, 51.0, 28.0, "Task Manager", pal.ink, 1.0, 0.0);
+    f.draw(cv, Face::Semibold, T_TITLE, 51.0, 28.0, crate::theme::tr("Task Manager"), pal.ink, 1.0, 0.0);
     crate::chrome::controls(cv, l.w - 8.0, 23.0, pal.dark);
     if l.graph { activity(cv, f, &l, s, pal); }
     for tab in View::ALL {

@@ -262,7 +262,38 @@ pub struct Desktop {
     pub idle_ms: u64,
     /// Visual effects, each of which can be turned off (`effects` in the shell).
     pub fx: Fx,
+    /// Accessibility settings (Settings > Accessibility, `a11y` in the shell).
+    pub access: Access,
+    /// The language and formats the desktop uses (`locale` in the shell).
+    pub locale: intl::Locale,
+    /// The keyboard layout the kernel uses, as last reported (`keyboard` in the shell).
+    pub layout: String,
+    /// What the screen reader said last (it speaks again only when this changes).
+    announced: String,
+    /// The screen reader's caption strip (empty when the reader is off).
+    pub caption: String,
 }
+
+/// Accessibility settings. They last for the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Access {
+    /// The screen reader: announces the focused element (caption strip and `reader:` log lines).
+    pub reader: bool,
+    /// Text size in percent (100..=200).
+    pub text: u16,
+    pub contrast: bool,
+    pub reduce_motion: bool,
+}
+impl Default for Access { fn default() -> Self { Access { reader: false, text: 100, contrast: false, reduce_motion: false } } }
+impl Access {
+    pub fn describe(&self) -> String {
+        let s = |on: bool| if on { "on" } else { "off" };
+        format!("screen reader {}, text {}%, high contrast {}, reduce motion {}", s(self.reader), self.text, s(self.contrast), s(self.reduce_motion))
+    }
+}
+
+/// Text sizes offered (percent).
+pub const TEXT_SIZES: [u16; 5] = [100, 115, 130, 150, 200];
 
 /// The desktop's visual effects. Off, each one costs nothing: no shadow maps, no blur passes, no animation
 /// frames.
@@ -308,12 +339,15 @@ impl Desktop {
             cursor: (w as i32 / 2, h as i32 / 2), zoom: 1, sprite, saved, saved_at: None, drag: None, resize: None, button: false,
             backdrop: None, trace: Vec::new(), shelf_focus: None, keyboard_window: false,
             locked: None, lock_bg: None, toast: None, dark: false, now: 0, last_input: 0, idle_ms: IDLE_LOCK_MS, fx: Fx::default(),
+            access: Access::default(), locale: intl::find("en-GB").unwrap_or(intl::DEFAULT), layout: String::from("us"), announced: String::new(), caption: String::new(),
         };
         d.term.push(format!("{}Aura Shell ready. Type `calls` to list every command.", crate::provider::style::DIM));
         let home = d.home.clone();
         d.navigate(&home, p);
         d.wins.push(Win::new(App::Terminal, Rect::new(40.0, 64.0, 600.0, 430.0)));
         d.wins.push(Win::new(App::Files, Rect::new(470.0, 150.0, 770.0, 486.0)));
+        crate::theme::set_locale(&d.locale);
+        d.refresh_access_rows();
         d
     }
 
@@ -356,6 +390,7 @@ impl Desktop {
         let only_prompt = effects.is_empty();
         for e in effects { self.apply(e, p); }
         self.term.prompt = p.prompt();
+        if self.announce() { self.dirty_all(); return Redraw::Full; }
         if !changed { return Redraw::None; }
         // Effects can do anything (lock, open windows, show a note); a new prompt changes only Terminal.
         if only_prompt { self.mark_content(App::Terminal); } else { self.mark(App::Terminal); }
@@ -1044,6 +1079,10 @@ impl Desktop {
             Effect::Notify(t, b, warn) => self.notify(&t, &b, warn),
             Effect::Theme(d) => self.set_theme(d),
             Effect::Visual(n, on) => { self.set_effect(&n, on); }
+            Effect::Access(k, v) => {
+                let lines = self.access_command(&k, &v);
+                for l in lines { self.term.push(l); }
+            }
         }
     }
 
@@ -1145,7 +1184,7 @@ impl Desktop {
         self.trace.push(format!("theme: {}", if dark { "dark" } else { "light" }));
     }
 
-    pub fn pal(&self) -> Pal { if self.dark { DARK } else { LIGHT } }
+    pub fn pal(&self) -> Pal { if self.access.contrast { crate::theme::CONTRAST } else if self.dark { DARK } else { LIGHT } }
 
     /// Turns one effect (`shadows`, `blur`, `animations`, or `all`) on or off. Everything is drawn again.
     pub fn set_effect(&mut self, name: &str, on: bool) -> bool {
@@ -1167,7 +1206,8 @@ impl Desktop {
 
     /// Hands the effect switches to the canvases that draw glass and shadows.
     fn apply_fx(&mut self) {
-        for cv in [&mut self.comp.under, &mut self.comp.back, &mut self.wall] { cv.flat = !self.fx.blur; cv.no_shadows = !self.fx.shadows; }
+        let (flat, plain) = (!self.fx.blur || self.access.contrast, !self.fx.shadows || self.access.contrast);
+        for cv in [&mut self.comp.under, &mut self.comp.back, &mut self.wall] { cv.flat = flat; cv.no_shadows = plain; }
     }
 
     /// How far right of its place the toast is drawn: it slides in when it appears and out before it goes.
@@ -1483,6 +1523,7 @@ impl Desktop {
     pub fn handle(&mut self, ev: Event, p: &mut dyn Provider) -> Redraw {
         let m = self.comp.marks();
         let r = self.handle_inner(ev, p);
+        let r = if self.announce() && r == Redraw::None { Redraw::Full } else { r };
         self.settle(m, r)
     }
 
@@ -2054,6 +2095,12 @@ impl Desktop {
             }
         }
         if self.settings.page == 2 { self.look_click(lx, ly); return; }
+        if self.settings.page == 4 {
+            for i in 0..self.settings.access.len() {
+                if sysui::access_row_rect(r.w, i).contains(lx, ly) { self.settings.access_sel = i; self.access_change(i, 1, p); return; }
+            }
+            return;
+        }
         if self.settings.page != 1 { return; }
         let (w, h) = (r.w, r.h);
         for slot in 0..sysui::perm_capacity(h) {
@@ -2113,6 +2160,7 @@ impl Desktop {
         self.settings.look.wall = wall;
         self.settings.look.accent = accent.filter(|&a| a < PRISM.len());
         self.accent = match self.settings.look.accent { Some(a) => PRISM[a].1, None => chrome::accent_from(&self.wall) };
+        if self.access.contrast { self.accent = crate::theme::CONTRAST_ACCENT; }
         self.restyle_sprite();
         for w in &mut self.wins { w.dirty = true; }
         self.dirty_all();
@@ -2142,6 +2190,22 @@ impl Desktop {
             if self.settings.page == 1 { self.refresh_perms(p, None); }
             if self.settings.page == 2 { self.ensure_thumbs(); }
             if self.settings.page == 3 { self.refresh_health(p); }
+            self.trace.push(format!("settings: page {}", sysui::SETTINGS_PAGES[self.settings.page]));
+            self.mark_content(App::Settings);
+            return Redraw::Full;
+        }
+        if self.settings.page == 2 { return self.look_key(k); }
+        if self.settings.page == 4 {
+            let n = self.settings.access.len();
+            match k {
+                Key::Up => self.settings.access_sel = self.settings.access_sel.saturating_sub(1),
+                Key::Down => self.settings.access_sel = (self.settings.access_sel + 1).min(n.saturating_sub(1)),
+                Key::Home => self.settings.access_sel = 0,
+                Key::End => self.settings.access_sel = n.saturating_sub(1),
+                Key::Right | Key::Enter | Key::Char(' ') => { let i = self.settings.access_sel; self.access_change(i, 1, p); }
+                Key::Left => { let i = self.settings.access_sel; self.access_change(i, -1, p); }
+                _ => return Redraw::None,
+            }
             self.mark_content(App::Settings);
             return Redraw::Full;
         }
@@ -2165,6 +2229,258 @@ impl Desktop {
         ps.msg.clear();
         self.mark_content(App::Settings);
         Redraw::Full
+    }
+
+    /// Appearance from the keyboard: Up and Down choose mode, wallpaper or accent; Left and Right change it.
+    fn look_key(&mut self, k: Key) -> Redraw {
+        let sel = self.settings.look.sel;
+        let step: i32 = match k {
+            Key::Up => { self.settings.look.sel = sel.saturating_sub(1); 0 }
+            Key::Down => { self.settings.look.sel = (sel + 1).min(2); 0 }
+            Key::Left => -1,
+            Key::Right | Key::Enter | Key::Char(' ') => 1,
+            _ => return Redraw::None,
+        };
+        if step != 0 {
+            match sel {
+                0 => self.set_theme(!self.dark),
+                1 => { let n = WALLPAPERS.len() as i32; let w = (self.settings.look.wall as i32 + step).rem_euclid(n) as usize; self.set_look(w, self.settings.look.accent); }
+                _ => {
+                    let n = PRISM.len() as i32 + 1;
+                    let cur = self.settings.look.accent.map_or(0, |a| a as i32 + 1);
+                    let next = (cur + step).rem_euclid(n);
+                    self.set_look(self.settings.look.wall, if next == 0 { None } else { Some(next as usize - 1) });
+                }
+            }
+        } else {
+            self.trace.push(format!("settings: appearance row {}", ["mode", "wallpaper", "accent"][self.settings.look.sel]));
+        }
+        self.mark(App::Settings);
+        Redraw::Full
+    }
+
+    /// Rebuilds the rows of Settings > Accessibility from the current settings.
+    fn refresh_access_rows(&mut self) {
+        let a = self.access;
+        self.settings.access = alloc::vec![
+            (String::from("Screen reader"), String::new(), Some(a.reader)),
+            (String::from("Text size"), format!("{}%", a.text), None),
+            (String::from("High contrast"), String::new(), Some(a.contrast)),
+            (String::from("Reduce motion"), String::new(), Some(a.reduce_motion)),
+            (String::from("Language and formats"), String::from(self.locale.name), None),
+            (String::from("Keyboard layout"), self.layout.clone(), None),
+        ];
+    }
+
+    /// Changes row `i` of Settings > Accessibility by one step (`dir` 1 or -1).
+    fn access_change(&mut self, i: usize, dir: i32, p: &mut dyn Provider) {
+        let a = self.access;
+        let lines = match i {
+            0 => self.access_command("reader", if a.reader { "off" } else { "on" }),
+            1 => {
+                let at = TEXT_SIZES.iter().position(|&t| t == a.text).unwrap_or(0) as i32;
+                let next = TEXT_SIZES[(at + dir).clamp(0, TEXT_SIZES.len() as i32 - 1) as usize];
+                self.access_command("text", &format!("{}", next))
+            }
+            2 => self.access_command("contrast", if a.contrast { "off" } else { "on" }),
+            3 => self.access_command("motion", if a.reduce_motion { "full" } else { "reduce" }),
+            4 => {
+                let n = intl::LOCALES.len() as i32;
+                let next = intl::LOCALES[(self.locale.index() as i32 + dir).rem_euclid(n) as usize].tag;
+                self.run_quiet(&format!("locale {}", next), p);
+                Vec::new()
+            }
+            _ => {
+                let n = intl::layout::LAYOUTS.len() as i32;
+                let at = intl::layout::LAYOUTS.iter().position(|l| l.1 == self.layout).unwrap_or(0) as i32;
+                let next = intl::layout::LAYOUTS[(at + dir).rem_euclid(n) as usize].1;
+                self.run_quiet(&format!("keyboard {}", next), p);
+                Vec::new()
+            }
+        };
+        for l in lines { self.trace.push(l); }
+        self.mark(App::Settings);
+    }
+
+    /// Runs a shell command for a Settings control and applies its effects (its output is not shown).
+    fn run_quiet(&mut self, line: &str, p: &mut dyn Provider) {
+        let r = p.run(line);
+        for e in r.effects { self.apply(e, p); }
+        for l in r.lines { self.trace.push(format!("settings: {}", crate::provider::style::strip(&l))); }
+    }
+
+    /// `a11y`, `locale` and `keyboard` from the shell, and Settings > Accessibility: applies one setting and
+    /// answers with lines for the terminal.
+    pub fn access_command(&mut self, key: &str, value: &str) -> Vec<String> {
+        let ok = crate::provider::style::OK;
+        let mut out = Vec::new();
+        match (key, value) {
+            ("status", _) => {
+                out.push(format!("{}accessibility: {}", ok, self.access.describe()));
+                out.push(format!("  language     {} ({})", self.locale.name, self.locale.tag));
+                out.push(format!("  keyboard     {}", self.layout));
+                out.push(format!("  magnifier    {}x", self.zoom));
+            }
+            ("tree", _) => {
+                let t = self.a11y_tree();
+                for l in t.lines() { out.push(format!("  {}", l)); self.trace.push(format!("a11y: {}", l)); }
+            }
+            ("reader", v @ ("on" | "off")) => {
+                self.access.reader = v == "on";
+                self.announced.clear();
+                let said = intl::msg(&self.locale, if self.access.reader { intl::Msg::ReaderOn } else { intl::Msg::ReaderOff });
+                self.trace.push(format!("reader: {}", said));
+                self.caption = if self.access.reader { String::from(said) } else { String::new() };
+                out.push(format!("{}screen reader {}", ok, v));
+            }
+            ("text", v) => match v.trim_end_matches('%').parse::<u16>() {
+                Ok(t) if (100..=200).contains(&t) => {
+                    self.access.text = t;
+                    self.fonts.set_scale(t as f32 / 100.0);
+                    for w in &mut self.wins { w.dirty = true; }
+                    out.push(format!("{}text size {}%", ok, t));
+                }
+                _ => out.push(String::from("a11y: text size is 100 to 200 (percent)")),
+            },
+            ("contrast", v @ ("on" | "off")) => {
+                self.access.contrast = v == "on";
+                if self.access.contrast { self.accent = crate::theme::CONTRAST_ACCENT; self.restyle_sprite(); }
+                else { let (w, a) = (self.settings.look.wall, self.settings.look.accent); self.set_look(w, a); }
+                self.apply_fx();
+                self.lock_bg = None;
+                self.backdrop = None;
+                for w in &mut self.wins { w.dirty = true; }
+                out.push(format!("{}high contrast {}", ok, v));
+            }
+            ("motion", v @ ("reduce" | "full")) => {
+                self.access.reduce_motion = v == "reduce";
+                self.fx.animations = !self.access.reduce_motion;
+                out.push(format!("{}motion {} (animations {})", ok, v, if self.fx.animations { "on" } else { "off" }));
+            }
+            ("locale", tag) => match intl::find(tag) {
+                Some(l) => {
+                    self.locale = l;
+                    crate::theme::set_locale(&l);
+                    for w in &mut self.wins { w.dirty = true; }
+                    out.push(format!("{}language and formats: {} ({}){}", ok, l.name, l.tag, if l.rtl { ", right to left" } else { "" }));
+                }
+                None => out.push(format!("locale: no locale {}", tag)),
+            },
+            ("keyboard", name) => { self.layout = String::from(name); }
+            _ => out.push(String::from("usage: a11y [status|tree] | a11y reader on|off | a11y text 100..200 | a11y contrast on|off | a11y motion reduce|full")),
+        }
+        if key != "status" && key != "tree" {
+            self.trace.push(format!("a11y: {}", self.access.describe()));
+            self.refresh_access_rows();
+            self.dirty_all();
+            self.mark(App::Settings);
+        }
+        out
+    }
+
+    /// The accessibility tree of what is on the screen now (see `a11y.rs`).
+    pub fn a11y_tree(&self) -> crate::a11y::Node {
+        use crate::a11y::{secret_value, Node, Role, FOCUSED, MINIMIZED, SELECTED, CHECKED, UNCHECKED};
+        let l = self.locale;
+        let (wf, hf) = (self.w as f32, self.h as f32);
+        let full = Rect::new(0.0, 0.0, wf, hf);
+        let mut root = Node::new(Role::Desktop, "AuroraOS", full);
+        if let Some(ls) = &self.locked {
+            let mut d = Node::new(Role::Dialog, intl::msg(&l, intl::Msg::SignIn), full);
+            let mut people = Node::new(Role::List, "People", full);
+            let n = ls.people.len();
+            for (i, person) in ls.people.iter().enumerate() {
+                people = people.child(Node::new(Role::ListItem, person.name.clone(), full).pos(i, n).states(if i == ls.sel { SELECTED } else { 0 }));
+            }
+            d = d.child(people);
+            d = d.child(Node::new(Role::TextField, "PIN", full).value(secret_value(ls.pin.chars().count())).states(FOCUSED));
+            if !ls.msg.is_empty() { d = d.child(Node::new(Role::Status, ls.msg.clone(), full)); }
+            return root.child(d);
+        }
+        root = root.child(Node::new(Role::MenuBar, "Bar", Rect::new(0.0, 0.0, wf, BAR_H))
+            .child(Node::new(Role::Status, "Clock", Rect::new(0.0, 0.0, wf, BAR_H)).value(self.clock.clone())));
+        let (_, _, _, items) = chrome::shelf_layout(wf, hf);
+        let mut shelf = Node::new(Role::Toolbar, "Shelf", Rect::new(0.0, hf - SHELF_H - 12.0, wf, SHELF_H));
+        let n = chrome::SHELF_ITEMS.len();
+        for (i, (it, cx)) in items.iter().enumerate() {
+            let b = Rect::new(cx - SHELF_ICON * 0.5, hf - 12.0 - SHELF_H + 10.0, SHELF_ICON, SHELF_ICON);
+            shelf = shelf.child(Node::new(Role::Button, crate::theme::tr(it.label()), b).pos(i, n).states(if self.shelf_focus == Some(i) { FOCUSED } else { 0 }));
+        }
+        root = root.child(shelf);
+        let modal = self.find_open || self.shelf_focus.is_some() || self.prompt.is_some() || self.elevate.is_some() || self.switcher.is_some();
+        let top = self.focused();
+        for w in self.wins.iter().rev() {
+            let name = match w.app { App::Client(slot) => self.clients.iter().find(|c| c.slot == slot).map(|c| c.title.clone()).unwrap_or_default(), a => String::from(crate::theme::tr(a.name())) };
+            let focused = !modal && top == Some(w.app);
+            let mut win = Node::new(Role::Window, name, w.r).states(if w.min { MINIMIZED } else { 0 });
+            match w.app {
+                App::Terminal => {
+                    // The command line can hold a PIN (`become alice 1111`): its length only.
+                    win = win.child(Node::new(Role::TextField, "Command line", w.r).value(secret_value(self.term.input_len())).states(if focused { FOCUSED } else { 0 }));
+                }
+                App::Files => {
+                    let mut list = Node::new(Role::List, self.files.path.clone(), w.r);
+                    let k = self.files.items.len();
+                    let sel = self.files.sel;
+                    for (i, it) in self.files.items.iter().enumerate().take(200) {
+                        let st = if sel == Some(i) { SELECTED | if focused { FOCUSED } else { 0 } } else { 0 };
+                        list = list.child(Node::new(Role::ListItem, it.name.clone(), w.r).value(if it.folder { "folder" } else { "" }).pos(i, k).states(st));
+                    }
+                    if focused && sel.is_none() { list = list.states(FOCUSED); }
+                    win = win.child(list);
+                }
+                App::Settings => {
+                    let pages = sysui::SETTINGS_PAGES.len();
+                    for (i, pg) in sysui::SETTINGS_PAGES.iter().enumerate() {
+                        let on = i == self.settings.page;
+                        let st = if on { SELECTED } else { 0 } | if on && focused && i != 4 && i != 2 { FOCUSED } else { 0 };
+                        win = win.child(Node::new(Role::Tab, *pg, sysui::settings_tab(i)).pos(i, pages).states(st));
+                    }
+                    if self.settings.page == 2 {
+                        let lk = &self.settings.look;
+                        let vals = [String::from(if self.dark { "Dark" } else { "Light" }), String::from(WALLPAPERS[lk.wall]), String::from(lk.accent.map_or("Auto", |a| PRISM[a].0))];
+                        for (i, (name, v)) in ["Mode", "Wallpaper", "Accent"].iter().zip(vals).enumerate() {
+                            win = win.child(Node::new(Role::Slider, *name, w.r).value(v).pos(i, 3).states(if focused && lk.sel == i { FOCUSED } else { 0 }));
+                        }
+                    }
+                    if self.settings.page == 4 {
+                        let k = self.settings.access.len();
+                        for (i, (label, value, sw)) in self.settings.access.iter().enumerate() {
+                            let mut st = if focused && i == self.settings.access_sel { FOCUSED } else { 0 };
+                            let role = match sw { Some(true) => { st |= CHECKED; Role::CheckBox } Some(false) => { st |= UNCHECKED; Role::CheckBox } None => Role::Slider };
+                            win = win.child(Node::new(role, label.clone(), sysui::access_row_rect(w.r.w, i)).value(value.clone()).pos(i, k).states(st));
+                        }
+                    }
+                }
+                _ => { if focused { win = win.states(FOCUSED); } }
+            }
+            if focused && win.count_focused() == 0 { win = win.states(FOCUSED); }
+            root = root.child(win);
+        }
+        if self.find_open {
+            let mut f = Node::new(Role::Search, intl::msg(&l, intl::Msg::Find), full).value(self.query.clone()).states(if self.hits.is_empty() { FOCUSED } else { 0 });
+            let k = self.hits.len();
+            for (i, h) in self.hits.iter().enumerate() {
+                f = f.child(Node::new(Role::ListItem, h.name.clone(), full).pos(i, k).states(if i == self.sel { SELECTED | FOCUSED } else { 0 }));
+            }
+            root = root.child(f);
+        }
+        if let Some((req, _)) = &self.prompt { root = root.child(Node::new(Role::Dialog, format!("{} asks for {}", req.app, Self::perm_name(req.perm)), full).states(FOCUSED)); }
+        if let Some(e) = &self.elevate { root = root.child(Node::new(Role::Dialog, format!("{} needs administrator rights", e.req.program), full).child(Node::new(Role::TextField, "PIN", full).value(secret_value(e.pin.chars().count())).states(FOCUSED))); }
+        if let Some(t) = &self.toast { root = root.child(Node::new(Role::Status, t.title.clone(), full).value(t.body.clone())); }
+        root
+    }
+
+    /// The screen reader: says the focused element when it changes. True when the caption changed.
+    fn announce(&mut self) -> bool {
+        if !self.access.reader { return false; }
+        let t = self.a11y_tree();
+        let said = t.focused().map(|n| n.announce(&self.locale)).unwrap_or_default();
+        if said.is_empty() || said == self.announced { return false; }
+        self.trace.push(format!("reader: {}", said));
+        self.announced = said.clone();
+        self.caption = said;
+        true
     }
 
     fn soft_done(&mut self, result: Result<String, String>, p: &mut dyn Provider) {
@@ -2493,7 +2809,7 @@ impl Desktop {
             }]
         };
         let shelf_focus = self.shelf_focus.map(|i| items[i]);
-        let app = top.map(|i| self.wins[i].app.name()).unwrap_or("Aurora");
+        let app = top.map(|i| crate::theme::tr(self.wins[i].app.name())).unwrap_or("Aurora");
         let (accent, find_open, admin, unread) = (self.accent, self.find_open, self.admin, self.centre.unread > 0);
         let (clock, user, fonts) = (&self.clock, &self.user, &mut self.fonts);
         self.comp.compose(&scene, &mut |cv: &mut Canvas| {
@@ -2502,7 +2818,7 @@ impl Desktop {
             if let Some((item, x)) = shelf_focus {
                 let side = SHELF_ICON + 8.0;
                 Self::focus_outline(cv, Rect::new(x - side / 2.0, sy + 29.0 - side / 2.0, side, side), 10.0);
-                let label = item.label();
+                let label = crate::theme::tr(item.label());
                 let face = crate::text::Face::Semibold;
                 let width = fonts.measure(face, 15.0, label, 0.0) + 20.0;
                 cv.fill_rrect(x - width / 2.0, sy - 31.0, width, 26.0, 6.0, BLACK, 1.0);
@@ -2532,6 +2848,10 @@ impl Desktop {
             let near = Region::from_i32(t.x0 as i32 - 16, t.y0 as i32 - 16, t.x1 as i32 + 16, t.y1 as i32 + 16);
             if self.comp.damage().rects().iter().any(|r| r.x0 < near.x1 && near.x0 < r.x1 && r.y0 < near.y1 && near.y0 < r.y1) { self.comp.also(t); }
         }
+        if partial && self.access.reader && !self.caption.is_empty() {
+            let r = self.caption_rect();
+            self.comp.also(Region::from_i32(r.x as i32 - 2, r.y as i32 - 2, (r.x + r.w) as i32 + 2, (r.y + r.h) as i32 + 2));
+        }
         if partial {
             // The pointer is drawn again: where it was and where it is now.
             if let Some((ox, oy)) = self.saved_at { self.comp.also(Region::from_i32(ox, oy, ox + sw, oy + sh)); }
@@ -2554,6 +2874,7 @@ impl Desktop {
             lock::render(&mut self.comp.back, &mut self.fonts, self.lock_bg.as_ref().unwrap(), self.locked.as_ref().unwrap(), &self.clock, self.accent);
             let dx = self.toast_dx();
             if let Some(t) = &self.toast { lock::toast(&mut self.comp.back, &mut self.fonts, t, self.accent, dx); }
+            self.draw_caption();
             self.saved_at = None;
             self.draw_cursor();
             return;
@@ -2587,8 +2908,22 @@ impl Desktop {
         if let Some(e) = &self.elevate { if self.locked.is_none() { sysui::elevation_prompt(&mut self.comp.back, &mut self.fonts, e, self.accent, &pal); } }
         let dx = self.toast_dx();
         if let Some(t) = &self.toast { lock::toast(&mut self.comp.back, &mut self.fonts, t, self.accent, dx); }
+        self.draw_caption();
         self.saved_at = None;
         self.draw_cursor();
+    }
+
+    /// Where the screen reader's caption strip goes: under the bar, centred.
+    fn caption_rect(&self) -> Rect { let w = (self.w as f32 - 160.0).min(900.0); Rect::new((self.w as f32 - w) * 0.5, BAR_H + 6.0, w, 40.0) }
+
+    fn draw_caption(&mut self) {
+        if !self.access.reader || self.caption.is_empty() { return; }
+        let r = self.caption_rect();
+        self.comp.back.fill_rrect(r.x, r.y, r.w, r.h, 12.0, BLACK, 0.88);
+        self.comp.back.stroke_rrect(r.x, r.y, r.w, r.h, 12.0, 1.5, if self.access.contrast { crate::theme::CONTRAST_ACCENT } else { WHITE }, 0.6);
+        let mut text = self.caption.clone();
+        while self.fonts.measure(crate::text::Face::Semibold, 17.0, &text, 0.0) > r.w - 32.0 && text.chars().count() > 4 { text.pop(); }
+        self.fonts.draw_centered(&mut self.comp.back, crate::text::Face::Semibold, 17.0, r.x + r.w * 0.5, r.y + 26.0, &text, WHITE, 1.0);
     }
 
     fn sprite_origin(&self) -> (i32, i32) { (self.cursor.0 - self.sprite.hot.0, self.cursor.1 - self.sprite.hot.1) }

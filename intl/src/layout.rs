@@ -118,6 +118,7 @@ pub struct Composer { pending: Option<char> }
 pub enum Out { None, One(char), Two(char, char) }
 
 impl Composer {
+    pub const fn new_const() -> Self { Composer { pending: None } }
     pub fn pending(&self) -> Option<char> { self.pending }
 
     pub fn feed(&mut self, layout: Layout, c: char) -> Out {

@@ -1,6 +1,42 @@
 //! PS/2 keyboard: the ring-3 `ps2` driver passes raw scancodes on (`ups2`); the main loop decodes set 1.
+//!
+//! Characters come from the keyboard layout (`keyboard <layout>` in the shell; `intl::layout`), which USB
+//! keyboards share through [`typed`]. With a layout other than US the right Alt key is AltGr, and dead keys
+//! compose with the next letter (one composer for every keyboard).
 use aurora_gfx::Key;
+use aurora_gfx::intl::layout::{self, Composer, Layout, Out};
+use core::sync::atomic::{AtomicU8, Ordering};
 use crate::klock::Mutex;
+
+static LAYOUT: AtomicU8 = AtomicU8::new(0);
+static COMPOSER: Mutex<Composer> = Mutex::new(Composer::new_const());
+/// A second key from one keystroke (a dead key that did not compose), handed out next.
+static PENDING: Mutex<Option<Key>> = Mutex::new(None);
+
+pub fn layout() -> Layout { Layout::from_id(LAYOUT.load(Ordering::Relaxed)) }
+pub fn set_layout(l: Layout) { LAYOUT.store(l.id(), Ordering::Relaxed); COMPOSER.lock().reset(); }
+/// True when the right Alt key is AltGr (every layout but US).
+pub fn altgr_layout() -> bool { layout() != Layout::Us }
+
+/// The key a character position types (`code` is the set-1 scancode of the position), through the layout
+/// and the dead-key composer. None: nothing yet (a dead key) or no character there.
+pub fn typed(code: u8, shift: bool, altgr: bool, ctrl: bool) -> Option<Key> {
+    let lay = layout();
+    let c = layout::lookup(lay, code, shift, altgr)?;
+    if ctrl && !altgr {
+        let lo = layout::lookup(lay, code, false, false)?;
+        COMPOSER.lock().reset();
+        return lo.is_ascii_lowercase().then_some(Key::Ctrl(lo));
+    }
+    match COMPOSER.lock().feed(lay, c) {
+        Out::None => None,
+        Out::One(x) => Some(Key::Char(x)),
+        Out::Two(a, b) => { *PENDING.lock() = Some(Key::Char(b)); Some(Key::Char(a)) }
+    }
+}
+
+/// The second key of the last keystroke, if it gave two.
+pub fn take_pending() -> Option<Key> { PENDING.lock().take() }
 
 const CAP: usize = 1024;
 struct Ring { buf: [u8; CAP], head: usize, tail: usize }
@@ -26,19 +62,10 @@ fn pop_raw() -> Option<u8> {
     })
 }
 
-/// Set-1 scancode -> (plain, shifted), US layout.
-const KEYS: [(u8, char, char); 47] = [
-    (0x10, 'q', 'Q'), (0x11, 'w', 'W'), (0x12, 'e', 'E'), (0x13, 'r', 'R'), (0x14, 't', 'T'), (0x15, 'y', 'Y'),
-    (0x16, 'u', 'U'), (0x17, 'i', 'I'), (0x18, 'o', 'O'), (0x19, 'p', 'P'), (0x1E, 'a', 'A'), (0x1F, 's', 'S'),
-    (0x20, 'd', 'D'), (0x21, 'f', 'F'), (0x22, 'g', 'G'), (0x23, 'h', 'H'), (0x24, 'j', 'J'), (0x25, 'k', 'K'),
-    (0x26, 'l', 'L'), (0x2C, 'z', 'Z'), (0x2D, 'x', 'X'), (0x2E, 'c', 'C'), (0x2F, 'v', 'V'), (0x30, 'b', 'B'),
-    (0x31, 'n', 'N'), (0x32, 'm', 'M'), (0x02, '1', '!'), (0x03, '2', '@'), (0x04, '3', '#'), (0x05, '4', '$'),
-    (0x06, '5', '%'), (0x07, '6', '^'), (0x08, '7', '&'), (0x09, '8', '*'), (0x0A, '9', '('), (0x0B, '0', ')'),
-    (0x0C, '-', '_'), (0x0D, '=', '+'), (0x1A, '[', '{'), (0x1B, ']', '}'), (0x27, ';', ':'), (0x28, '\'', '"'),
-    (0x29, '`', '~'), (0x2B, '\\', '|'), (0x33, ',', '<'), (0x34, '.', '>'), (0x35, '/', '?'),
-];
+
 
 pub fn pop_key() -> Option<Key> {
+    if let Some(k) = take_pending() { return Some(k); }
     while let Some(sc) = pop_raw() {
         let mut s = STATE.lock();
         if sc == 0xE0 { s.e0 = true; continue; }
@@ -57,7 +84,9 @@ pub fn pop_key() -> Option<Key> {
             continue;
         }
         if release { continue; }
-        let (super_key, ctrl, shift, alt) = (s.bits & 0x88 != 0, s.bits & 0x11 != 0, s.bits & 0x22 != 0, s.bits & 0x44 != 0);
+        let altgr = altgr_layout() && s.bits & 0x40 != 0;
+        let (super_key, ctrl, shift, alt) = (s.bits & 0x88 != 0, s.bits & 0x11 != 0, s.bits & 0x22 != 0, if altgr_layout() { s.bits & 0x04 != 0 } else { s.bits & 0x44 != 0 });
+        drop(s);
         let key = match (ext, code) {
             (false, 0x39) if super_key || ctrl => Key::ToggleFind,
             (false, 0x26) if super_key => Key::Lock,
@@ -84,11 +113,7 @@ pub fn pop_key() -> Option<Key> {
             (true, 0x35) => Key::Char('/'),
             (true, 0x53) => Key::Delete,
             (false, 0x0F) => if shift { Key::BackTab } else { Key::Tab },
-            (false, c) => match KEYS.iter().find(|(k, _, _)| *k == c) {
-                Some((_, lo, _)) if ctrl && lo.is_ascii_lowercase() => Key::Ctrl(*lo),
-                Some((_, lo, hi)) => Key::Char(if shift { *hi } else { *lo }),
-                None => continue,
-            },
+            (false, c) => match typed(c, shift, altgr, ctrl) { Some(k) => k, None => continue },
             _ => continue,
         };
         return Some(key);

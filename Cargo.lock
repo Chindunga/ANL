@@ -133,6 +133,7 @@ name = "aurora-gfx"
 version = "1.0.0-pre"
 dependencies = [
  "apppkg",
+ "aurora-intl",
  "fontdue",
  "libm",
  "rustybuzz",

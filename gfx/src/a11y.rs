@@ -1,0 +1,149 @@
+//! The accessibility tree: what is on the screen, as roles, names, states and positions, for the screen
+//! reader and for tests.
+//!
+//! The desktop builds the tree from its own state ([`crate::desktop::Desktop::a11y_tree`]) whenever it is
+//! asked, so it cannot go out of step with what is drawn. Exactly one node carries [`FOCUSED`]: the one
+//! keyboard input goes to. The screen reader announces that node whenever it changes.
+//!
+//! Secrets never enter the tree: a PIN or password field reports how many characters it holds, not what
+//! they are, and the terminal's command line reports its length (commands can carry a PIN).
+use crate::desktop::Rect;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use intl::{msg, Locale, Msg};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role { Desktop, MenuBar, Toolbar, Button, Window, Search, List, ListItem, Dialog, TextField, Status, Tab, CheckBox, Slider }
+
+impl Role {
+    /// The role's name in English (tree dumps and tests).
+    pub fn id(self) -> &'static str {
+        match self {
+            Role::Desktop => "desktop", Role::MenuBar => "menubar", Role::Toolbar => "toolbar", Role::Button => "button",
+            Role::Window => "window", Role::Search => "search", Role::List => "list", Role::ListItem => "listitem",
+            Role::Dialog => "dialog", Role::TextField => "textfield", Role::Status => "status", Role::Tab => "tab",
+            Role::CheckBox => "checkbox", Role::Slider => "slider",
+        }
+    }
+    /// The role's name in the locale's language, as the screen reader says it.
+    pub fn spoken(self, l: &Locale) -> &'static str {
+        match self {
+            Role::MenuBar => msg(l, Msg::RoleMenuBar), Role::Toolbar => msg(l, Msg::RoleToolbar), Role::Button => msg(l, Msg::RoleButton), Role::Tab => msg(l, Msg::RoleTab),
+            Role::Window => msg(l, Msg::RoleWindow), Role::Search => msg(l, Msg::RoleSearch), Role::List => msg(l, Msg::RoleList),
+            Role::ListItem => msg(l, Msg::RoleListItem), Role::Dialog => msg(l, Msg::RoleDialog), Role::TextField => msg(l, Msg::RoleTextField),
+            Role::Status => msg(l, Msg::RoleStatus), Role::CheckBox => msg(l, Msg::RoleCheckBox), Role::Slider => msg(l, Msg::RoleSlider),
+            Role::Desktop => "",
+        }
+    }
+}
+
+pub const FOCUSED: u8 = 1;
+pub const SELECTED: u8 = 2;
+pub const MINIMIZED: u8 = 4;
+pub const CHECKED: u8 = 8;
+pub const UNCHECKED: u8 = 16;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Node {
+    pub role: Role,
+    pub name: String,
+    pub value: String,
+    pub states: u8,
+    pub bounds: Rect,
+    /// (position, count) within its group, 1-based.
+    pub pos: Option<(u32, u32)>,
+    pub children: Vec<Node>,
+}
+
+impl Node {
+    pub fn new(role: Role, name: impl Into<String>, bounds: Rect) -> Node {
+        Node { role, name: name.into(), value: String::new(), states: 0, bounds, pos: None, children: Vec::new() }
+    }
+    pub fn value(mut self, v: impl Into<String>) -> Node { self.value = v.into(); self }
+    pub fn states(mut self, s: u8) -> Node { self.states |= s; self }
+    pub fn pos(mut self, i: usize, n: usize) -> Node { self.pos = Some((i as u32 + 1, n as u32)); self }
+    pub fn child(mut self, c: Node) -> Node { self.children.push(c); self }
+
+    /// The focused node (depth first; the deepest wins).
+    pub fn focused(&self) -> Option<&Node> {
+        for c in &self.children { if let Some(f) = c.focused() { return Some(f); } }
+        (self.states & FOCUSED != 0).then_some(self)
+    }
+
+    pub fn count_focused(&self) -> usize { (self.states & FOCUSED != 0) as usize + self.children.iter().map(|c| c.count_focused()).sum::<usize>() }
+
+    pub fn find(&self, role: Role, name: &str) -> Option<&Node> {
+        if self.role == role && self.name == name { return Some(self); }
+        self.children.iter().find_map(|c| c.find(role, name))
+    }
+
+    /// One line per node, indented by depth: `role "name" value [states] (i/n)`.
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        self.walk(0, &mut out);
+        out
+    }
+    fn walk(&self, depth: usize, out: &mut Vec<String>) {
+        let mut l = format!("{:w$}{} \"{}\"", "", self.role.id(), self.name, w = depth * 2);
+        if !self.value.is_empty() { l.push_str(&format!(" = \"{}\"", self.value)); }
+        let mut st = Vec::new();
+        if self.states & FOCUSED != 0 { st.push("focused"); }
+        if self.states & SELECTED != 0 { st.push("selected"); }
+        if self.states & MINIMIZED != 0 { st.push("minimized"); }
+        if self.states & CHECKED != 0 { st.push("checked"); }
+        if self.states & UNCHECKED != 0 { st.push("unchecked"); }
+        if !st.is_empty() { l.push_str(&format!(" [{}]", st.join(", "))); }
+        if let Some((i, n)) = self.pos { l.push_str(&format!(" ({}/{})", i, n)); }
+        out.push(l);
+        for c in &self.children { c.walk(depth + 1, out); }
+    }
+
+    /// What the screen reader says for this node: name, role, value, state, position.
+    pub fn announce(&self, l: &Locale) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if !self.name.is_empty() { parts.push(self.name.clone()); }
+        let role = self.role.spoken(l);
+        if !role.is_empty() { parts.push(String::from(role)); }
+        if !self.value.is_empty() { parts.push(self.value.clone()); }
+        if self.states & SELECTED != 0 { parts.push(String::from(msg(l, Msg::Selected))); }
+        if self.states & CHECKED != 0 { parts.push(String::from(msg(l, Msg::Checked))); }
+        if self.states & UNCHECKED != 0 { parts.push(String::from(msg(l, Msg::Unchecked))); }
+        if let Some((i, n)) = self.pos { parts.push(intl::position(l, i as u64, n as u64)); }
+        parts.join(", ")
+    }
+}
+
+/// A secret field's value: how many characters, never the characters.
+pub fn secret_value(chars: usize) -> String { format!("{} characters", chars) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r() -> Rect { Rect::new(0.0, 0.0, 10.0, 10.0) }
+
+    #[test] fn focus_and_announcement() {
+        let t = Node::new(Role::Desktop, "AuroraOS", r())
+            .child(Node::new(Role::Toolbar, "Shelf", r())
+                .child(Node::new(Role::Button, "Files", r()).pos(0, 6))
+                .child(Node::new(Role::Button, "Terminal", r()).pos(1, 6).states(FOCUSED)))
+            .child(Node::new(Role::Window, "Files", r()));
+        assert_eq!(t.count_focused(), 1);
+        let f = t.focused().unwrap();
+        assert_eq!(f.name, "Terminal");
+        assert_eq!(f.announce(&intl::DEFAULT), "Terminal, button, 2 of 6");
+        let de = intl::find("de").unwrap();
+        assert_eq!(f.announce(&de), "Terminal, Schaltfläche, 2 von 6");
+        let lines = t.lines();
+        assert_eq!(lines[3], "    button \"Terminal\" [focused] (2/6)");
+        assert!(t.find(Role::Window, "Files").is_some());
+    }
+
+    #[test] fn states_are_spoken() {
+        let n = Node::new(Role::CheckBox, "High contrast", r()).states(CHECKED | FOCUSED);
+        assert_eq!(n.announce(&intl::DEFAULT), "High contrast, check box, checked");
+        let s = Node::new(Role::TextField, "PIN", r()).value(secret_value(4));
+        assert_eq!(s.announce(&intl::DEFAULT), "PIN, text field, 4 characters");
+    }
+}

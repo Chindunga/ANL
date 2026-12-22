@@ -46,7 +46,7 @@ fn pill(cv: &mut Canvas, f: &mut Fonts, x: f32, y: f32, text: &str, c: Color, pa
 
 // ---------------------------------------------------------------- Settings tabs
 
-pub const SETTINGS_PAGES: [&str; 4] = ["About", "Permissions", "Appearance", "Status"];
+pub const SETTINGS_PAGES: [&str; 5] = ["About", "Permissions", "Appearance", "Status", "Accessibility"];
 pub fn settings_tab(i: usize) -> Rect { Rect::new(16.0 + i as f32 * 118.0, TITLE_H + 4.0, 110.0, 28.0) }
 
 pub fn settings_tabs(cv: &mut Canvas, f: &mut Fonts, page: usize, acc: Color, pal: &Pal) {
@@ -260,7 +260,7 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
     cv.stroke_rrect(0.0, 0.0, w, h, WIN_R, 1.0, if pal.dark { WHITE } else { BLACK }, 0.10);
     let hy = TITLE_H * 0.5;
     icons::app(cv, AppIcon::Software, 30.0, hy, 25.0);
-    f.draw(cv, Face::Semibold, T_TITLE, 51.0, hy + 5.5, "Software", pal.ink, 1.0, 0.0);
+    f.draw(cv, Face::Semibold, T_TITLE, 51.0, hy + 5.5, crate::theme::tr("Software"), pal.ink, 1.0, 0.0);
     controls(cv, w - 8.0, hy, pal.dark);
     if let Some(d) = s.detail() { sheet(cv, f, s, d, admin, acc, pal); return; }
     for (i, name) in SOFT_TABS.iter().enumerate() {
@@ -423,7 +423,8 @@ pub fn elevation_prompt(cv: &mut Canvas, f: &mut Fonts, e: &ElevState, acc: Colo
 
 /// The desktop's look: wallpaper, accent (None follows the wallpaper) and cached thumbnails.
 #[derive(Default)]
-pub struct LookState { pub wall: usize, pub accent: Option<usize>, pub thumbs: Vec<Canvas> }
+pub struct LookState { pub wall: usize, pub accent: Option<usize>, pub thumbs: Vec<Canvas>, /// The row the keyboard is on (0 mode, 1 wallpaper, 2 accent).
+    pub sel: usize }
 
 pub const THUMB_W: f32 = 200.0;
 pub const THUMB_H: f32 = 112.0;
@@ -478,6 +479,9 @@ pub fn appearance(cv: &mut Canvas, f: &mut Fonts, look: &LookState, dark: bool, 
         let sel = if look.accent.map(|a| a + 1) == Some(i) || (look.accent.is_none() && i == 0) { true } else { false };
         if sel { cv.stroke_circle(cx, cy, 19.0, 2.5, pal.ink, 1.0); }
     }
+    // The keyboard's row: a ring round its current choice.
+    let ring = match look.sel { 0 => mode_rect(if dark { 1 } else { 0 }), 1 => wall_rect(look.wall), _ => swatch_rect(look.accent.map_or(0, |a| a + 1)) };
+    cv.stroke_rrect(ring.x - 6.0, ring.y - 6.0, ring.w + 12.0, ring.h + 12.0, 20.0, 2.0, pal.ink, 0.9);
     let name = match look.accent { Some(a) => PRISM[a].0, None => "Auto (from wallpaper)" };
     f.draw(cv, Face::Regular, T_BODY, 16.0 + 9.0 * 44.0 + 6.0, swatch_rect(0).y + 22.0, name, pal.ink2, 1.0, 0.0);
 
@@ -495,4 +499,28 @@ pub fn appearance(cv: &mut Canvas, f: &mut Fonts, look: &LookState, dark: bool, 
 fn sector_color(dx: f32, dy: f32) -> Color {
     let ang = { let v = libm::atan2f(dy, dx) / (2.0 * core::f32::consts::PI) + 0.5; v - libm::floorf(v) };
     PRISM[((ang * 8.0) as usize) % 8].1
+}
+
+// ---------------------------------------------------------------- Accessibility
+
+/// One row of Settings > Accessibility: label, value, and whether it is an on/off switch (Some(on)).
+pub type AccessRow = (String, String, Option<bool>);
+pub const ACCESS_ROW_H: f32 = 46.0;
+pub fn access_row_rect(w: f32, i: usize) -> Rect { Rect::new(16.0, TITLE_H + 44.0 + i as f32 * (ACCESS_ROW_H + 6.0), w - 32.0, ACCESS_ROW_H) }
+
+pub fn accessibility(cv: &mut Canvas, f: &mut Fonts, rows: &[AccessRow], sel: usize, acc: Color, pal: &Pal) {
+    let w = cv.w as f32;
+    for (i, (label, value, sw)) in rows.iter().enumerate() {
+        let r = access_row_rect(w, i);
+        if r.y + r.h > cv.h as f32 - 40.0 { break; }
+        cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, pal.card, 1.0);
+        if i == sel { cv.stroke_rrect(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0, 16.0, 2.5, acc, 1.0); }
+        f.draw(cv, if i == sel { Face::Semibold } else { Face::Regular }, T_BODY, r.x + 16.0, r.y + 28.0, label, pal.ink, 1.0, 0.0);
+        match sw {
+            Some(on) => toggle(cv, Rect::new(r.x + r.w - 62.0, r.y + 11.0, 46.0, 24.0), *on, false, acc, pal),
+            None => { f.draw_right(cv, Face::Semibold, T_BODY, r.x + r.w - 40.0, r.y + 28.0, value, pal.ink2, 1.0);
+                      f.draw_right(cv, Face::Regular, T_BODY, r.x + r.w - 16.0, r.y + 28.0, "\u{2192}", pal.ink3, 1.0); }
+        }
+    }
+    f.draw(cv, Face::Regular, T_SMALL, 16.0, cv.h as f32 - 18.0, "Up and Down choose a row; Left, Right, Space or Enter change it; Tab moves between pages.", pal.ink3, 1.0, 0.0);
 }

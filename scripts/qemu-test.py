@@ -1465,8 +1465,85 @@ def accessibility_smoke():
             n = q.mark()
             q.run("run ticker")
             require(r"proc: ticker\[\d+\]: tick 3", n)
+            accessibility_walkthrough(q, tag, key, require, pixels)
         finally:
             q.quit()
+
+
+def accessibility_walkthrough(q, tag, key, require, pixels):
+    """Screen reader, Settings > Appearance and > Accessibility without a pointer, high contrast, text size,
+    keyboard layouts with dead keys, and right-to-left locales (roadmap 11.4)."""
+    def black(name):
+        w, h, px = pixels(name)
+        return sum(1 for i in range(0, len(px), 3 * 97) if px[i:i + 3] == b"\0\0\0") / (len(px) // (3 * 97))
+    n = q.mark()
+    q.run("a11y reader on", r"reader: Screen reader on")
+    q.run("a11y tree", r'a11y: \s*toolbar "Shelf"')
+    tree = log()[n:]
+    for want in (r'a11y: \s*menubar "Bar"', r'a11y: \s*button "Files" \(1/6\)', r'a11y: \s*window "Terminal"',
+                 r'a11y: \s*textfield "Command line" = "\d+ characters" \[focused\]'):
+        if not re.search(want, tree): failures.append(f"{tag}: accessibility tree lacks {want!r}")
+    # The command line can hold a PIN: the tree and the reader give its length, never its text.
+    if re.search(r'a11y: [^\n]*"a11y tree"', tree): failures.append(f"{tag}: the tree shows typed text")
+    key("meta_l-f6", r"reader: Files, button, 1 of 6")
+    key("right", r"reader: Terminal, button, 2 of 6")
+    key("right", r"reader: Find, button, 3 of 6")
+    key("right", r"reader: Settings, button, 4 of 6")
+    key("ret", r"wm: focus Settings")
+    require(r"reader: About, tab, selected, 1 of 5")
+    key("tab", r"reader: Permissions, tab, selected, 2 of 5")
+    key("tab", r"reader: Mode, slider, (Light|Dark), 1 of 3")
+    key("right", r"theme: (dark|light)")
+    key("left", r"theme: (dark|light)")
+    key("down", r"reader: Wallpaper, slider, [^\n]*2 of 3")
+    key("down", r"reader: Accent, slider, [^\n]*3 of 3")
+    key("right", r"look: [^\n]*accent (?!auto)")
+    key("left", r"look: [^\n]*accent auto")
+    key("tab", r"settings: page Status")
+    key("tab", r"reader: Screen reader, check box, checked, 1 of 6")
+    time.sleep(1); q.shot(tag + "-a11y-page")
+    before = black(tag + "-a11y-page")
+    key("down", r"reader: Text size, slider, 100%, 2 of 6")
+    key("right", r"a11y: [^\n]*text 115%")
+    require(r"reader: Text size, slider, 115%, 2 of 6")
+    key("left", r"a11y: [^\n]*text 100%")
+    key("down", r"reader: High contrast, check box, not checked, 3 of 6")
+    key("spc", r"a11y: [^\n]*high contrast on")
+    require(r"reader: High contrast, check box, checked, 3 of 6")
+    time.sleep(1); q.shot(tag + "-contrast")
+    after = black(tag + "-contrast")
+    print(f"  high contrast: black share {before:.1%} -> {after:.1%}")
+    if after < before + 0.05: failures.append(f"{tag}: high contrast did not darken the screen ({before:.1%} -> {after:.1%})")
+    key("spc", r"a11y: [^\n]*high contrast off")
+    key("down", r"reader: Reduce motion, check box, not checked, 4 of 6")
+    key("spc", r"a11y: [^\n]*reduce motion on")
+    key("spc", r"a11y: [^\n]*reduce motion off")
+    key("down", r"reader: Language and formats, slider, English \(UK\), 5 of 6")
+    key("down", r"reader: Keyboard layout, slider, us, 6 of 6")
+    key("right", r"keyboard: layout gb")
+    key("left", r"keyboard: layout us")
+    # Back to the Terminal (it is behind Settings) without the pointer.
+    key("alt-tab", r"wm: focus Terminal")
+    # German layout from the shell: Y and Z swap, [ types u-umlaut, and the acute dead key composes.
+    q.run("keyboard de", r"keyboard: layout de")
+    n = q.mark()
+    for k in ("s", "a", "z", "spc", "y", "bracket_left", "equal", "e", "ret"):
+        q.mon("sendkey " + k, q.key_delay)
+    require("cmd: say z\u00fc\u00e9", n)
+    for k in ("k", "e", "z", "b", "o", "a", "r", "d", "spc", "u", "s", "ret"):
+        q.mon("sendkey " + k, q.key_delay)
+    require(r"keyboard: layout us", n)
+    # Arabic: shaped, right to left, Arabic-Indic digits; the reader speaks Arabic.
+    time.sleep(1); q.shot(tag + "-latin")
+    q.run("locale ar-EG", r"locale: ar-EG")
+    key("meta_l-f6", "reader: \u0627\u0644\u0645\u0644\u0641\u0627\u062a")
+    time.sleep(1); q.shot(tag + "-arabic")
+    key("esc", r"keyboard: shelf focus cleared")
+    _, _, a = pixels(tag + "-latin"); _, _, b = pixels(tag + "-arabic")
+    bar = 1280 * 3 * 34
+    if a[:bar] == b[:bar]: failures.append(f"{tag}: the bar did not change with the Arabic locale")
+    q.run("locale en-GB", r"locale: en-GB")
+    q.run("a11y reader off", r"reader: Screen reader off")
 
 
 if os.environ.get("ONLY") == "accessibility":

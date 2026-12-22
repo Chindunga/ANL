@@ -83,3 +83,18 @@ pub const PRISM: [(&str, Color); 8] = [
 ];
 /// Wallpapers drawn by the desktop itself (`chrome::wallpaper_kind`).
 pub const WALLPAPERS: [&str; 3] = ["Borealis", "Bloom", "Dusk"];
+
+/// The locale the desktop draws in (an index into `intl::LOCALES`). One desktop runs per process.
+static LOCALE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub fn set_locale(l: &intl::Locale) { LOCALE.store(l.index(), core::sync::atomic::Ordering::Relaxed); }
+pub fn locale() -> intl::Locale { intl::LOCALES.get(LOCALE.load(core::sync::atomic::Ordering::Relaxed)).copied().unwrap_or(intl::DEFAULT) }
+/// A built-in app or place name in the current locale (the English name when the catalog has none).
+pub fn tr(english: &'static str) -> &'static str { intl::catalog::app(&locale(), english).unwrap_or(english) }
+
+/// High-contrast palette: white on black, no tints.
+pub const CONTRAST: Pal = Pal {
+    dark: true, ink: WHITE, ink2: WHITE, ink3: rgb(0xD8, 0xD8, 0xD8),
+    surface: BLACK, surface2: BLACK, rail: BLACK, card: BLACK, hairline: WHITE, hover: rgb(0x30, 0x30, 0x30),
+};
+/// The accent used with high contrast.
+pub const CONTRAST_ACCENT: Color = rgb(0xFF, 0xD4, 0x00);

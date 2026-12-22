@@ -44,6 +44,8 @@ pub enum Effect {
     Theme(bool),
     /// A visual effect (`shadows`, `blur`, `animations`, `all`) on or off.
     Visual(String, bool),
+    /// An accessibility or language setting (`a11y`, `locale`, `keyboard`): key and value.
+    Access(String, String),
 }
 
 #[derive(Default)]
@@ -232,4 +234,6 @@ pub mod style {
     pub const ERR: char = '\u{3}';
     pub const OK: char = '\u{4}';
     pub const HEAD: char = '\u{5}';
+    /// The text without its style marks.
+    pub fn strip(s: &str) -> alloc::string::String { s.chars().filter(|c| !('\u{1}'..='\u{5}').contains(c)).collect() }
 }

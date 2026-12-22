@@ -924,6 +924,23 @@ impl Host for Kernel {
         Ok(String::from("checking the drivers' suspend and resume (no sleep); see `power status`"))
     }
     fn power_status(&self) -> Vec<String> { power::status(self.hw.acpi.as_ref()) }
+    fn keyboard(&mut self, name: Option<&str>) -> Result<String, String> {
+        use aurora_gfx::intl::layout::Layout;
+        if let Some(n) = name {
+            let l = Layout::from_name(n).ok_or_else(|| format!("no layout {}", n))?;
+            keyboard::set_layout(l);
+            klog!("[ ok ] keyboard: layout {}", l.name());
+        }
+        Ok(String::from(keyboard::layout().name()))
+    }
+    fn locale(&mut self, tag: Option<&str>) -> Result<String, String> {
+        if let Some(t) = tag {
+            let l = aurora_gfx::intl::find(t).ok_or_else(|| format!("no locale {}", t))?;
+            rtc::set_locale(&l);
+            klog!("[ ok ] locale: {} ({})", l.tag, l.name);
+        }
+        Ok(String::from(rtc::locale().tag))
+    }
     fn power_inject(&mut self, a: &[&str]) -> Result<String, String> {
         if !TEST_SERIAL { return Err(String::from("power inject is only in test images")); }
         use pwrport::ipc::{self as w, Telemetry as T};
@@ -3061,6 +3078,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                     uusb::Role::Keyboard => {
                         for (u, m) in x.new_keys(&rep) {
                             if let Some(k) = hw::usb_key(u, m) { usb_keys.push(k); }
+                            if let Some(k) = keyboard::take_pending() { usb_keys.push(k); }
                         }
                     }
                     uusb::Role::Mouse => usb_motion.push((rep[1] as i8 as i32, rep[2] as i8 as i32, rep[0] & 1 != 0)),
