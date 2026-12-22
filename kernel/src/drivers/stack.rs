@@ -128,6 +128,41 @@ pub struct Net {
 
 fn image() -> Option<&'static [u8]> { crate::PROGRAMS.iter().find(|(n, _)| *n == "netd").map(|(_, i)| *i) }
 
+/// Creates `netd` held, under its own account (`net`) and sandbox, with its limits. Nothing of it runs yet.
+fn prepare() -> Result<u32, String> {
+    let image = image().ok_or_else(|| String::from("netd is not installed"))?;
+    let pid = proc::spawn_held("netd", image, NET_UID, "net")?;
+    proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC, None);
+    proc::set_map_limit(pid, MAP_LIMIT_PAGES);
+    proc::mark_service(pid);
+    Ok(pid)
+}
+
+/// A `netd` initd started that has not been handed an adapter yet (0: none), and the one serving now.
+static PENDING: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static RUNNING: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// initd starts `netd` (its `netd` unit): the kernel creates it held, under its own account and sandbox. It
+/// waits for its start message until there is an adapter; the main loop hands it the adapter and its control
+/// block. A `netd` that is already running (initd started again after a failure) is the one the new initd
+/// gets: there is only ever one. Runs in the kernel task's spawn job; initd (checked by `proc`) is its parent.
+pub fn spawn_for_init() -> Result<u32, String> {
+    use core::sync::atomic::Ordering::Relaxed;
+    let running = RUNNING.load(Relaxed);
+    if running != 0 && proc::alive(running) {
+        crate::serial::write_line(&format!("[ ok ] net: initd took over the running netd (pid {})", running));
+        return Ok(running);
+    }
+    let pending = PENDING.load(Relaxed);
+    if pending != 0 && proc::alive(pending) { return Ok(pending); }
+    let pid = prepare()?;
+    PENDING.store(pid, Relaxed);
+    Ok(pid)
+}
+
+/// The `netd` serving the network, if any (for `services`).
+pub fn netd_pid() -> u32 { let p = RUNNING.load(core::sync::atomic::Ordering::Relaxed); if p != 0 && proc::alive(p) { p } else { 0 } }
+
 /// Waits (letting interrupts and other CPUs run) until `done` or `ms` pass, serving `pid`'s memory requests
 /// meanwhile (the desktop loop that normally does is waiting here).
 fn wait_until(pid: u32, ms: u64, mut done: impl FnMut() -> bool) -> bool {
@@ -144,21 +179,29 @@ impl Net {
     pub fn new(nic: UserNic) -> Net {
         let mut n = Net { nic, ip: [0; 4], prefix: 0, router: [0; 4], dns_server: [0; 4], server: [0; 4], lease: None, events: Vec::new(), serve: None,
             firewall: Firewall::default(), tx_bad: 0, asked: 0, ask_us: 0, ask_max_us: 0, pid: 0, ctl: 0, rx_wr: 0, tx_rd: 0, log_rd: 0, fetch_ack: 0, req_seq: 0, restarts: 0, ended_at: 0, socks: Vec::new(), listens: Vec::new(), injected: alloc::collections::VecDeque::new(), injected_total: 0, socks_opened: 0, static_v4: None, net_dirty: false, impair: 0, impaired: [0; 2], impair_seen: [0; 2] };
-        if let Err(e) = n.start() { n.events.push(format!("net: the network service did not start: {}", e)); }
+        if let Err(e) = n.start() {
+            // Where initd runs, its netd may not have been started yet: `poll` takes it over when it is.
+            if proc::init_managed() { n.events.push(String::from("net: the adapter waits for netd, which initd starts")); }
+            else { n.events.push(format!("net: the network service did not start: {}", e)); }
+        }
         n
     }
 
     /// The `netd` process, if it runs.
     pub fn service(&self) -> Option<u32> { (self.pid != 0).then_some(self.pid) }
 
-    /// Starts `netd` and waits until it names its control block.
+    /// Starts `netd` and waits until it names its control block. Where initd runs, it takes the `netd` initd
+    /// started instead; until there is one the network waits (`poll` takes it over when it comes).
     fn start(&mut self) -> Result<(), String> {
-        let image = image().ok_or_else(|| String::from("netd is not installed"))?;
-        let pid = proc::spawn_held("netd", image, NET_UID, "net")?;
-        proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC, None);
-        proc::set_map_limit(pid, MAP_LIMIT_PAGES);
-        proc::mark_service(pid);
-        proc::release(pid);
+        let pid = if proc::init_managed() {
+            let p = PENDING.swap(0, core::sync::atomic::Ordering::Relaxed);
+            if p == 0 || !proc::alive(p) { return Err(String::from("waiting for initd to start netd")); }
+            p
+        } else {
+            let p = prepare()?;
+            proc::release(p);
+            p
+        };
         let mut msg = vec![ipc::MSG_START];
         msg.extend_from_slice(&self.nic.mac);
         msg.extend_from_slice(&aurora_crypto::rng::u64().to_le_bytes());
@@ -175,9 +218,10 @@ impl Net {
         let ok = ctl != 0 && read_ctl(pid, ctl).is_some();
         if !ok { if proc::alive(pid) { let _ = proc::end(pid, 0, true); } return Err(String::from("it did not answer")); }
         self.pid = pid; self.ctl = ctl;
+        RUNNING.store(pid, core::sync::atomic::Ordering::Relaxed);
         self.rx_wr = 0; self.tx_rd = 0; self.log_rd = 0; self.fetch_ack = 0; self.req_seq = 0;
         self.ip = [0; 4];
-        crate::serial::write_line(&format!("[ ok ] net: TCP/IP stack in netd (pid {}, uid {}, console/memory/messages only); the kernel keeps the adapter and the firewall", pid, NET_UID));
+        crate::serial::write_line(&format!("[ ok ] net: TCP/IP stack in netd (pid {}, uid {}, console/memory/messages only{}); the kernel keeps the adapter and the firewall", pid, NET_UID, if proc::init_managed() { ", started by initd" } else { "" }));
         Ok(())
     }
 
@@ -203,8 +247,15 @@ impl Net {
         self.socks.clear();
         for (_, p, port) in core::mem::take(&mut self.listens) { self.firewall.listen(p, port, false); }
         self.pid = 0;
+        RUNNING.store(0, core::sync::atomic::Ordering::Relaxed);
         self.ip = [0; 4];
         self.ended_at = now_ms();
+    }
+
+    /// Brings back what the kernel keeps for `netd` across its restarts: the HTTP server and the static address.
+    fn replay(&mut self, port: Option<u16>) {
+        if let Some(p) = port { if let Err(e) = self.start_server(p) { self.events.push(format!("net: the HTTP server did not come back: {}", e)); } }
+        if let Some(s) = self.static_v4 { if let Err(e) = self.ifconfig(Some(s)) { self.events.push(format!("net: the static address did not come back: {}", e)); } }
     }
 
     /// Moves frames between the adapter and `netd`, takes its log lines and its configuration.
@@ -213,14 +264,24 @@ impl Net {
         if self.pid == 0 {
             // Frames that arrive meanwhile go nowhere.
             while self.nic.recv().is_some() {}
+            if proc::init_managed() {
+                // initd restarts netd by its unit's policy; a new one is taken over here.
+                if PENDING.load(core::sync::atomic::Ordering::Relaxed) == 0 { return; }
+                let port = self.serve.as_ref().map(|s| s.port);
+                match self.start() {
+                    Ok(()) => { self.events.push(format!("net: netd (pid {}) started by initd took over the adapter", self.pid)); self.replay(port); }
+                    // Ended by the failed start: initd sees it end and applies its policy.
+                    Err(e) => self.events.push(format!("net: the network service from initd did not start: {}", e)),
+                }
+                return;
+            }
             if self.restarts >= RESTARTS || now_ms().saturating_sub(self.ended_at) < 1000 || image().is_none() { return; }
             self.restarts += 1;
             let port = self.serve.as_ref().map(|s| s.port);
             match self.start() {
                 Ok(()) => {
                     self.events.push(format!("net: network service started again (pid {}, restart {} of {})", self.pid, self.restarts, RESTARTS));
-                    if let Some(p) = port { if let Err(e) = self.start_server(p) { self.events.push(format!("net: the HTTP server did not come back: {}", e)); } }
-                    if let Some(s) = self.static_v4 { if let Err(e) = self.ifconfig(Some(s)) { self.events.push(format!("net: the static address did not come back: {}", e)); } }
+                    self.replay(port);
                 }
                 Err(e) => { self.events.push(format!("net: the network service did not start again: {}", e)); self.ended_at = now_ms(); }
             }

@@ -1,0 +1,15 @@
+# Battery, AC adapter, lid, fan and thermal readings: the sole reader of the firmware's AML (it reports; powerd
+# decides). initd decides when it runs; the kernel gives it its own account (acpi, uid 907), a sandbox without
+# hardware access and copies of the AML tables, and refuses to start it for anyone but initd. Without AML tables
+# the kernel says so and it ends cleanly, which this policy leaves alone; a crash or a hang (the kernel ends an
+# acpid whose AML does not answer) is restarted.
+[service]
+name = "acpid"
+exec = "acpid"
+
+[restart]
+policy = "on-failure"
+max = 3
+backoff = "exponential"
+base_ms = 2000
+stable_ms = 30000

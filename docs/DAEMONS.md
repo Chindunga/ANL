@@ -14,8 +14,9 @@ shared, duplicated, or held by the kernel. [ARCHITECTURE-MAP.md](ARCHITECTURE-MA
 ## Port daemons: how a daemon with a kernel port runs under initd
 
 Some daemons serve a domain the kernel exposes through a port: a control block in the daemon's memory that
-the kernel reads and writes (`pwrport.rs` for powerd). They run under their own account and sandbox, which
-only the kernel can give. Under initd they start like this:
+the kernel reads and writes (`pwrport.rs` for powerd, `drivers/stack.rs` for netd, `acpisvc.rs` for acpid).
+They run under their own account and sandbox, which only the kernel can give. Under initd they start like
+this:
 
 1. initd starts the unit (`exec = "powerd"`), as for any service.
 2. The kernel sees that the program is a port daemon (`proc::INIT_PORTS`). It creates the process held, under
@@ -23,7 +24,9 @@ only the kernel can give. Under initd they start like this:
    memory limit, and makes initd its parent. Nothing else may start it: `run powerd`, a spawn by any other
    process, a start by path and an `exec` into it are all refused (`[deny] run powerd: only initd starts it`).
 3. On its next pass the kernel's main loop hands it the start message and its control block, and logs
-   `power: powerd (pid N, uid 905, ...) started by initd`.
+   `power: powerd (pid N, uid 905, ...) started by initd`. A daemon whose resource is not there yet waits for
+   it: netd waits for its start message until a network adapter is ready, and acpid is told when the firmware
+   has no AML tables and ends cleanly (its unit restarts it only on a failure).
 4. When it ends, initd hears it (it is the parent) and applies the unit's restart policy. The kernel no longer
    restarts it on its own.
 5. If initd itself ends, the kernel ends initd's uid-901 services and starts initd again. A port daemon keeps
@@ -43,10 +46,10 @@ the port daemons itself.
 | Notifications between services | notifyd | initd | — | One authority |
 | Configuration store | configd | initd | — | Shared: see below |
 | System log | logd | initd | the kernel log (serial and boot log), `/var/log/services.log` | Shared: see below |
-| Networking: stack, DHCP, DNS, HTTP server, WireGuard | netd | the kernel (at most 5 restarts) | the adapter and the frame relay | Next stage: under initd |
+| Networking: stack, DHCP, DNS, HTTP server, WireGuard | netd | **initd** (unit `netd`) | the adapter and the frame relay; the HTTP server's port and the static address, handed to each new netd | **One authority under initd** |
 | Firewall policy and rules | the kernel (`drivers/stack.rs`, `netproto::filter`) | — | everything | Held by the kernel |
-| Battery, AC, lid and thermal readings (AML) | acpid | the kernel (at most 3 restarts) | the tables it hands over | Next stages: under initd |
-| Desktop and window management | desktopd | the kernel (at most 3 restarts, then its own desktop) | the screen, input, presentation | Next stages: under initd; the kernel's fallback desktop duplicates the domain |
+| Battery, AC, lid and thermal readings (AML) | acpid | **initd** (unit `acpid`, restarted on failure) | the tables it hands over; ends an acpid whose AML hangs | **One authority under initd** |
+| Desktop and window management | desktopd, one per signed-in session | the kernel (at most 3 restarts, then its own desktop) | the screen, input, presentation | A worker bound to a session (fast user switching parks one per person, and the first frame is drawn before initd starts); the kernel's fallback desktop duplicates the domain |
 | Foreign volumes | fsd, one per mounted volume | the kernel's mount code (at most 3 restarts each) | the mount table, the block devices | A worker bound to a volume, not a daemon |
 | Media decoding | mediad, one per clip | the kernel's player | the sound card, the clock | A worker bound to a clip |
 | Devices | one ring-3 driver per device | the kernel's driver supervisor (`udrv`, at most 3 restarts) | BARs, DMA, interrupts (brokers) | Workers bound to devices; a device daemon under initd would own matching and restarts |
@@ -75,9 +78,16 @@ the port daemons itself.
    kernel's own restarts removed where initd runs. Tested in the main suite (boot 4: started by initd,
    refused to the admin, ended and started again by initd, the new one holds the port) and the services
    suite (the restarted initd takes over the running powerd).
-2. **netd under initd**: netd starts from its unit and waits for the kernel to hand it an adapter; the
-   kernel's five restarts go.
-3. **acpid under initd**: with no AML tables the kernel tells it so and it exits cleanly.
-4. **desktopd under initd**, and the kernel's fallback desktop kept only for images without initd.
+2. **netd under initd** (done): netd starts from its unit and waits for an adapter; a static address read at
+   boot is applied when it arrives. After a wake the running netd stays (only initd starts one): the adapter
+   is reset under it and DHCP starts afresh (`net dhcp` now restarts DHCP too, where before it kept the old
+   socket). The kernel's five restarts go. Tested in the firewall suite (netd ended, started again by initd,
+   the HTTP server back; `run netd` refused; the static address applied at the next boot), the main suite
+   (DHCP after S3) and the services suite (taken over after `services reload`).
+3. **acpid under initd** (done): restarted on failure (a crash, or the kernel ending a hung AML); with no AML
+   tables the kernel tells it so and it ends cleanly. Tested in the acpi suite and the services suite.
+4. **desktopd**: not a system daemon but one per session, so it stays with the session code. What remains is
+   the kernel's fallback desktop, a second implementation of the domain, to be kept only for images without
+   initd.
 5. **Domains with one authority**: settings read from configd (locale, time zone, host name); logd owns the
    log files; firewall policy in netd; a device daemon for driver matching and restarts.

@@ -32,6 +32,8 @@ static UNITS: &[(&str, &str)] = &[
     ("configd.toml", include_str!("../../units/configd.toml")),
     // Daemons that own a kernel port: the sole authority for their domain, supervised here like the rest.
     ("powerd.toml", include_str!("../../units/powerd.toml")),
+    ("netd.toml", include_str!("../../units/netd.toml")),
+    ("acpid.toml", include_str!("../../units/acpid.toml")),
 ];
 /// Failure cases, on test images only (`--features test-units`).
 #[cfg(feature = "test-units")]

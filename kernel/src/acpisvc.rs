@@ -144,16 +144,52 @@ fn blob(tables: &[Vec<u8>]) -> Vec<u8> {
     b
 }
 
-/// Starts `acpid` and hands it the tables. Returns its pid.
-fn launch(tables: &[Vec<u8>]) -> Result<u32, String> {
+/// Creates `acpid` held, under its own account (`acpi`) and sandbox, with its limits. Nothing of it runs yet.
+fn prepare() -> Result<u32, String> {
     let image = image().ok_or_else(|| String::from("acpid is not installed"))?;
-    let data = blob(tables);
-    if data.len() > ipc::MAX_BLOB { return Err(String::from("the AML tables are too large")); }
     let pid = proc::spawn_held("acpid", image, ACPI_UID, "acpi")?;
     proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC, None);
     proc::set_map_limit(pid, MAP_LIMIT_PAGES);
     proc::mark_service(pid);
+    Ok(pid)
+}
+
+/// An `acpid` initd started that has not been handed its tables yet (0: none).
+static PENDING: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// initd starts `acpid` (its `acpid` unit): the kernel creates it held, under its own account and sandbox, and
+/// the main loop hands it the tables on its next pass (or tells it there are none, and it ends). A running
+/// `acpid` (initd started again after a failure) is the one the new initd gets. initd (checked by `proc`) is its
+/// parent and hears when it ends.
+pub fn spawn_for_init() -> Result<u32, String> {
+    use core::sync::atomic::Ordering::Relaxed;
+    let running = SVC.lock().pid;
+    if running != 0 && proc::alive(running) {
+        serial::write_line(&format!("[ ok ] acpi: initd took over the running acpid (pid {})", running));
+        return Ok(running);
+    }
+    let pending = PENDING.load(Relaxed);
+    if pending != 0 && proc::alive(pending) { return Ok(pending); }
+    let pid = prepare()?;
+    PENDING.store(pid, Relaxed);
+    Ok(pid)
+}
+
+/// The running `acpid`, if any (for `services`).
+pub fn acpid_pid() -> u32 { let p = SVC.lock().pid; if p != 0 && proc::alive(p) { p } else { 0 } }
+
+/// Starts `acpid` and hands it the tables. Returns its pid.
+fn launch(tables: &[Vec<u8>]) -> Result<u32, String> {
+    if blob(tables).len() > ipc::MAX_BLOB { return Err(String::from("the AML tables are too large")); }
+    let pid = prepare()?;
     proc::release(pid);
+    handshake(pid, tables)
+}
+
+/// Hands a released `acpid` its tables and waits until it has them.
+fn handshake(pid: u32, tables: &[Vec<u8>]) -> Result<u32, String> {
+    let data = blob(tables);
+    if data.len() > ipc::MAX_BLOB { let _ = proc::end(pid, 0, true); return Err(String::from("the AML tables are too large")); }
     let mut start = alloc::vec![ipc::MSG_START];
     start.extend_from_slice(&(data.len() as u32).to_le_bytes());
     if !proc::kernel_send(pid, &start) { let _ = proc::end(pid, 0, true); return Err(String::from("it did not take the start message")); }
@@ -178,6 +214,11 @@ pub fn start(acpi: Option<&crate::drivers::acpi::Acpi>) {
         SVC.lock().why = String::from("the firmware has no AML tables");
         return;
     };
+    if proc::init_managed() {
+        serial::write_line(&format!("[ ok ] acpi: acpid is started and supervised by initd; {} table(s) wait for it", a.aml.len()));
+        SVC.lock().why = String::from("acpid has not started yet");
+        return;
+    }
     match launch(&a.aml) {
         Ok(pid) => {
             serial::write_line(&format!("[ ok ] acpi: power devices read by acpid (pid {}, uid {}, console/memory/messages only, no hardware access): {} table(s)", pid, ACPI_UID, a.aml.len()));
@@ -248,6 +289,29 @@ fn stop(s: &mut Svc, why: &str) {
 /// Called from the main loop: takes `acpid`'s lines, ends it if it hangs, asks for a refresh when due, and
 /// restarts it after a failure. Its telemetry is taken with [`take_telemetry`].
 pub fn poll(acpi: Option<&crate::drivers::acpi::Acpi>) {
+    if proc::init_managed() {
+        // initd started one: hand it the tables, or tell it there are none (it then ends cleanly).
+        let pending = PENDING.swap(0, core::sync::atomic::Ordering::Relaxed);
+        if pending != 0 && proc::alive(pending) {
+            match acpi.filter(|a| !a.aml.is_empty()) {
+                Some(a) => match handshake(pending, &a.aml) {
+                    Ok(p) => {
+                        serial::write_line(&format!("[ ok ] acpi: power devices read by acpid (pid {}, uid {}, console/memory/messages only, no hardware access): {} table(s), started by initd", p, ACPI_UID, a.aml.len()));
+                        let mut s = SVC.lock();
+                        s.pid = p;
+                        s.phase = Phase::Waiting(now_ms());
+                        s.down_at = 0;
+                    }
+                    // Ended by the failed start: initd sees it end and applies its policy.
+                    Err(e) => serial::write_line(&format!("[warn] acpi: acpid from initd did not start ({})", e)),
+                },
+                None => {
+                    let _ = proc::kernel_send(pending, &[ipc::MSG_START, 0, 0, 0, 0]);
+                    serial::write_line("[ ok ] acpi: the firmware has no AML tables; acpid from initd was told so and ends");
+                }
+            }
+        }
+    }
     let pid = SVC.lock().pid;
     if pid != 0 { for l in proc::take_lines(pid) { line(&l); } }
     let now = now_ms();
@@ -262,7 +326,8 @@ pub fn poll(acpi: Option<&crate::drivers::acpi::Acpi>) {
                 if proc::kernel_send(s.pid, &[ipc::MSG_REFRESH]) { s.phase = Phase::Waiting(now); } else { stop(&mut s, "did not take a refresh"); }
             }
             // It was running and ended: start it again a refresh period later, a limited number of times.
-            Phase::Off if s.down_at != 0 && s.restarts < MAX_RESTARTS && now.saturating_sub(s.down_at) >= ipc::REFRESH_MS => {
+            // Where initd runs it restarts acpid by its unit's policy; the kernel does not.
+            Phase::Off if !proc::init_managed() && s.down_at != 0 && s.restarts < MAX_RESTARTS && now.saturating_sub(s.down_at) >= ipc::REFRESH_MS => {
                 s.restarts += 1;
                 s.down_at = 0;
                 restart = true;

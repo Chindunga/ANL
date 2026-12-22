@@ -2058,7 +2058,7 @@ def services_smoke():
     powered_off = False
     try:
         require(r"\[ ok \] initd: service manager started as pid 1 \(user system, uid 901\)")
-        for pat in [r"initd\[1\]: supervising as uid 901", r"initd: 17 units, start order: ", r"setup: running \(pid \d+\) -> done",
+        for pat in [r"initd\[1\]: supervising as uid 901", r"initd: 19 units, start order: ", r"setup: running \(pid \d+\) -> done",
                     r"echod: idle -> starting", r"echod\[\d+\]: ready", r"echod: starting \(pid \d+\) -> running",
                     r"echod: init admitted pid \d+", r'echoc\[\d+\]: reply "echo: hello"', r"echoc: running \(pid \d+\) -> done",
                     r"echoc\[\d+\]: refused: not-permitted", r"nosy: running \(pid \d+\) -> failed",
@@ -2164,6 +2164,8 @@ def services_smoke():
         new = require(r"initd: service manager started as pid (\d+)", n).group(1)
         # The new initd supervises powerd again: it takes over the running one, or starts a new one.
         require(r"power: (initd took over the running powerd \(pid \d+\)|powerd \(pid \d+, uid 905, console/memory/messages only\) started by initd)", n, 30)
+        require(r"net: (initd took over the running netd \(pid \d+\)|netd \(pid \d+\) started by initd took over the adapter)", n, 30)
+        require(r"acpi: (initd took over the running acpid \(pid \d+\)|power devices read by acpid \(pid \d+[^\n]*started by initd)", n, 30)
         if new == "1":
             raise RuntimeError("reloaded initd reused pid 1")
         require(r"initd\[" + new + r"\]: supervising as uid 901", n); require(r"echoc\[\d+\]: reply \"echo: hello\"", n)
@@ -3436,10 +3438,14 @@ def acpi_events_smoke():
         # Roadmap 9.3: the AML runs in acpid (no hardware access), never in the kernel.
         require(r"\[ ok \] acpi: power devices read by acpid \(pid \d+, uid 907, console/memory/messages only, no hardware access\): 2 table\(s\)", 0, 30)
         require(r"\[ ok \] acpi: acpid loaded [12] of 2 table\(s\), [1-9]\d* power device\(s\)", 0, 30)
+        # acpid runs under initd: started by its unit, the only reader of the AML; nobody else may start it.
+        require(r"acpi: power devices read by acpid \(pid \d+[^\n]*\): 2 table\(s\), started by initd", 0, 30)
         require(r"frame: [^\n]*locked=true", 0, 240)
         q.home()
         signin(q)
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("run acpid", r"acpid is the sole authority for its domain: only initd starts it")
+        q.run("services", r"acpid\s+running\s+pid \d+, started by initd \(port daemon, uid 907\)")
         # Runtime power management: QEMU's igb NIC has PCI power management and no AuroraOS driver, so it sleeps.
         # (QEMU's HD Audio has no PM capability, so the sound card's idle suspend is not exercised here.)
         # Power protocol 3: powerd decides the device's runtime power state; the kernel carries it out.
@@ -3706,7 +3712,11 @@ def firewall_smoke():
         if not m: failures.append("firewall: netd did not report its pid")
         else:
             n = q.mark(); q.run("end " + m.group(1), r"out: [^\n]*ended pid " + m.group(1) + r" \(netd\)")
-            require(r"net: network service started again \(pid \d+, restart 1 of 5\)", n, 30)
+            # initd restarts netd by its unit's policy; the kernel hands the new one the adapter.
+            require(r"initd: \[\d+ ms\] netd: running \(pid " + m.group(1) + r"\) -> ", n, 10)
+            require(r"net: netd \(pid \d+\) started by initd took over the adapter", n, 30)
+            q.run("run netd", r"netd is the sole authority for its domain: only initd starts it")
+            q.run("services", r"netd\s+running\s+pid \d+, started by initd \(port daemon, uid 903\)")
             require(r"dhcp: lease 10\.0\.2\.15", n, 60)
             st = get("/welcome.txt", 15); print("http after netd restart:", st)
             if st != 200: failures.append(f"firewall: HTTP {st} after netd was started again")
@@ -3765,7 +3775,7 @@ def firewall_smoke():
         q.quit()
         # The static address is applied at the next start; `net dhcp` goes back.
         q = Qemu("firewall-static", DISK=disk)
-        require(r"net: eth0 static 10\.0\.2\.20/24 router 10\.0\.2\.2 dns 10\.0\.2\.3 \(from /System/Library/network\.conf\)", 0, 240)
+        require(r"net: eth0 static 10\.0\.2\.20/24 router 10\.0\.2\.2 dns 10\.0\.2\.3 \(from /System/Library/network\.conf(; applied when netd starts)?\)", 0, 240)
         require(r"frame: [^\n]*locked=true", 0, 240)
         q.home(); signin(q)
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)

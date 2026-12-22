@@ -720,6 +720,22 @@ impl Hw {
         while !crate::udrv::nic_acked() && ticks() < end { core::hint::spin_loop(); }
         let driver = crate::udrv::nic_name().0;
         if !crate::udrv::nic_acked() { log(format!("[fail] resume: {} driver did not come back", driver)); self.nic = None; return; }
+        // Where initd supervises netd, the running netd stays (only initd starts one): the adapter was reset
+        // under it, so DHCP starts afresh for a lease on whatever network the machine woke up on.
+        if crate::proc::init_managed() && previous.service().is_some() {
+            // The rules, policies and listening services stay; tracked connections were forgotten above.
+            previous.firewall = firewall;
+            let ok = match previous.static_v4 {
+                Some(st) => { log(format!("[ ok ] resume: {} back, static address {}", driver, st.text())); true }
+                None => previous.ifconfig(None).is_ok() && { previous.ip = [0; 4]; previous.dhcp(5000) },
+            };
+            if previous.static_v4.is_none() {
+                log(if ok { format!("[ ok ] resume: {} back, DHCP lease {}", driver, nic::ip_str(&previous.ip)) } else { format!("[warn] resume: {} back, no DHCP lease", driver) });
+            }
+            previous.events.clear();
+            if let Some(p) = port { log(format!("[ ok ] resume: HTTP server listening again on port {}", p)); }
+            return;
+        }
         let mut n = Net::new(nic::UserNic::new(mac));
         firewall.services.clear();
         n.firewall = firewall;

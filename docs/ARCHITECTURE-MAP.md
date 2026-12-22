@@ -18,9 +18,9 @@ holds that role yet.
 ```
  ring 3   apps (aush, Files, Notes, Player, Terminal, third-party .app)
           desktopd (compositor + WM)   mediad (sandboxed decoders)
-          initd ── notifyd  logd  configd  powerd (port daemon)
-          kernel-started, moving under initd (docs/DAEMONS.md): netd  acpid  desktopd
-          workers bound to a resource: fsd (per volume)  mediad (per clip)
+          initd ── notifyd  logd  configd; port daemons: powerd  netd  acpid
+          workers bound to a resource: desktopd (per session)  fsd (per volume)
+            mediad (per clip)
             drivers (per device): ahci nvme hda xhci/ehci/uhci ps2 e1000 rtl8139
             virtio-net virtio-gpu radeon-rv100 uart lpt intel-hsw-probe
  ─────────────── syscalls (ABI 1.14, 75 calls) / channels / shared memory ───
@@ -56,7 +56,8 @@ holds that role yet.
 | initd | `userland/src/bin/initd.rs`, crate `initd/` | Service tree, restart policy, shutdown order, unit files (`userland/units/`). Every daemon is to run under it, each the sole authority for its domain ([DAEMONS.md](DAEMONS.md)) | kernel (spawn, exit notices), all daemons | Services |
 | notifyd, logd, configd | `userland/src/bin/*.rs` | Notifications, log file, configuration store | initd | Services |
 | powerd | `userland/src/bin/powerd.rs`, crate `powerd/` | The sole power authority: sleep/wake state machine, assertions, power domains. Started and restarted by initd (unit `powerd`); only initd may start it | `pwrport`, initd | Hardware enablement |
-| netd | `userland/src/bin/netd.rs`, crates `netproto/`, `wgproto/` | smoltcp stack, DHCP, DNS, HTTP server, WireGuard, firewall | `drivers/stack.rs`, NIC drivers | Networking (proposed) |
+| netd | `userland/src/bin/netd.rs`, crates `netproto/`, `wgproto/` | smoltcp stack, DHCP, DNS, HTTP server, WireGuard (the firewall runs in the kernel). Started and restarted by initd (unit `netd`) | `drivers/stack.rs`, NIC drivers, initd | Networking (proposed) |
+| acpid | `userland/src/bin/acpid.rs` | Runs the firmware's AML for battery, AC, lid, fan and thermal readings; reports only (powerd decides). Started and restarted by initd (unit `acpid`) | `acpisvc.rs`, initd | Hardware enablement |
 | fsd | `userland/src/bin/fsd.rs`, crate `vfs/` | FAT, exFAT, ext, NTFS, ISO, APFS parsers; encrypted AuraFS volumes | `ufs.rs`, block drivers | Storage |
 | desktopd | `userland/src/bin/desktopd.rs`, crate `gfx/` | Desktop, window manager, renderer, damage | `udesk.rs` | Graphics |
 | mediad | `userland/src/bin/mediad.rs`, crate `media/` | Sandboxed audio and video decoding | `player.rs` | Graphics/media |

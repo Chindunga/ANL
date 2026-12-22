@@ -17,6 +17,7 @@ otherwise.
 | process, `schedbench` scale 16 or 32 | Fairness 787/1000 at scale 16 (one spinner got 2 ticks, another 13); 835/1000 at scale 32 (2 to 10 ticks each) | Once each on 2026-12-22; the rerun gave 987/1000. Again later on 2026-12-22: 897/1000 at scale 16 (4 to 11 ticks each, 100 ticks = 66% of a CPU in the window) | Same as above | Open |
 | process, `schedbench` wake-up latency under load | 99th percentile 80 ms with 4 spinners (limit 50 ms) | Once on 2026-12-22; 0 ms in every other run | Same as above: a vCPU that gets no host time for a while | Open |
 | process, `sharetest` low weight | With user 1000 at weight 128, its spinner got 26 and 16 ticks against 35 and 23 for each admin spinner (the check wants at most half) | Twice in a row on 2026-12-22, then passing (14 against 32, 19 against 43), with and without the change under test (an A/B rebuild) | The weights give about 17 against 44. In every run CPU 1 loses 25 to 45% of its ticks during this race (the equal-weight race just before it gets all 150), so the shares are worked out from what is left. Not explained yet | Open |
+| firewall, download under 10% loss | The 32 KiB download was cut short (31510 bytes) within its 25 s | Once on 2026-12-22, passing on the rerun and in the runs before and after | QEMU's own TCP is the sender and recovers most losses by its retransmission timer (about 3 s each), so an unlucky run of losses can outlast the time allowed | Open |
 
 ## How to check whether a failure is flaky
 

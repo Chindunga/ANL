@@ -64,6 +64,8 @@ extern "C" fn serve() -> ! {
             if n >= 5 && b[4] == ipc::MSG_START { break u32::from_le_bytes([b[5], b[6], b[7], b[8]]) as usize; }
         }
     };
+    // No tables (the firmware has no AML): nothing to read, a clean end (initd does not restart it).
+    if len == 0 { say_line("no AML tables; nothing to read"); exit(0); }
     if len < 4 || len > ipc::MAX_BLOB { say_line("problem the table blob has an impossible size"); exit(1); }
     let buf = match mmap_anon(len, true, true) { Ok(p) => p, Err(_) => { say_line("problem no memory for the tables"); exit(1) } };
     Line::new().s("acpid: buf ").h(buf as u64).say();

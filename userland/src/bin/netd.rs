@@ -377,7 +377,11 @@ impl Net {
         self.iface.update_ip_addrs(|x| x.retain(|c| !matches!(c, IpCidr::Ipv4(_))));
         self.iface.routes_mut().remove_default_ipv4_route();
         let t = if a == 0 {
-            if self.dhcp.is_none() { self.dhcp = Some(self.sockets.add(dhcpv4::Socket::new())); }
+            // Already on DHCP (`net dhcp` again, or the kernel after a wake): start over for a fresh lease.
+            match self.dhcp {
+                None => self.dhcp = Some(self.sockets.add(dhcpv4::Socket::new())),
+                Some(h) => self.sockets.get_mut::<dhcpv4::Socket>(h).reset(),
+            }
             self.ip = [0; 4];
             self.dns.clear();
             put!(ip, [0; 4]);

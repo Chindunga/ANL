@@ -941,6 +941,10 @@ impl Host for Kernel {
         if proc::init_managed() {
             let pp = pwrport::pid();
             if pp != 0 { v.push(format!("    {:<13} running  pid {}, started by initd (port daemon, uid {})", "powerd", pp, pwrport::POWER_UID)); }
+            let np = drivers::stack::netd_pid();
+            if np != 0 { v.push(format!("    {:<13} running  pid {}, started by initd (port daemon, uid {})", "netd", np, drivers::stack::NET_UID)); }
+            let ap = acpisvc::acpid_pid();
+            if ap != 0 { v.push(format!("    {:<13} running  pid {}, started by initd (port daemon, uid {})", "acpid", ap, acpisvc::ACPI_UID)); }
         }
         let table = proc::service_report();
         if !table.is_empty() {
@@ -3284,10 +3288,14 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                 }
                 // The admin's static address, kept from earlier starts.
                 if let Some(cfg) = session.s.fs.read_file(&admin, drivers::stack::NET_FILE).ok().and_then(|t| drivers::stack::StaticV4::load(&String::from_utf8_lossy(&t))) {
-                    match net.ifconfig(Some(cfg)) {
+                    // No netd yet (initd starts it): kept, and applied when it is taken over.
+                    if net.service().is_none() {
+                        net.static_v4 = Some(cfg);
+                        serial::write_line(&format!("[ ok ] net: eth0 {} (from {}; applied when netd starts)", cfg.text(), drivers::stack::NET_FILE));
+                    } else { match net.ifconfig(Some(cfg)) {
                         Ok(_) => serial::write_line(&format!("[ ok ] net: eth0 {} (from {})", cfg.text(), drivers::stack::NET_FILE)),
                         Err(e) => serial::write_line(&format!("[warn] net: the static address in {} was not applied: {}", drivers::stack::NET_FILE, e)),
-                    }
+                    } }
                     net.net_dirty = false;
                 }
                 session.s.host.hw.nic = Some(net);
@@ -3543,6 +3551,16 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                 return Ok(pid);
             }
             // A port daemon, for initd (`proc` let only initd through): its own account, sandbox and port.
+            if name == "acpid" {
+                let pid = acpisvc::spawn_for_init().map_err(|e| { serial::write_line(&format!("[warn] acpi: initd could not start acpid: {}", e)); Errno::NoMem })?;
+                serial::write_line(&format!("proc: spawned acpid pid {} uid {} (by initd)", pid, acpisvc::ACPI_UID));
+                return Ok(pid);
+            }
+            if name == "netd" {
+                let pid = drivers::stack::spawn_for_init().map_err(|e| { serial::write_line(&format!("[warn] net: initd could not start netd: {}", e)); Errno::NoMem })?;
+                serial::write_line(&format!("proc: spawned netd pid {} uid {} (by initd)", pid, drivers::stack::NET_UID));
+                return Ok(pid);
+            }
             if name == "powerd" {
                 let pid = pwrport::spawn_for_init().map_err(|e| { serial::write_line(&format!("[warn] power: initd could not start powerd: {}", e)); Errno::NoMem })?;
                 serial::write_line(&format!("proc: spawned powerd pid {} uid {} (by initd)", pid, pwrport::POWER_UID));

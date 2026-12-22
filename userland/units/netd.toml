@@ -1,0 +1,14 @@
+# Networking: the sole authority for the TCP/IP stack, DHCP, DNS, the HTTP server and WireGuard (the role of
+# macOS configd's network half and mDNSResponder). initd decides when it runs; the kernel gives it its own
+# account (net, uid 903), its sandbox (console, memory, messages) and the network port, hands it the adapter
+# once there is one, and refuses to start it for anyone but initd.
+[service]
+name = "netd"
+exec = "netd"
+
+[restart]
+policy = "always"
+max = 5
+backoff = "exponential"
+base_ms = 1000
+stable_ms = 10000
