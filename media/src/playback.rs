@@ -43,6 +43,10 @@ pub struct Playback {
     t_from_ms: Option<u64>,
     uses_hda: bool,
     hda_base: u64,
+    /// The sound card's position moves in steps (QEMU's HD Audio: about every 50 ms). Between steps the clock
+    /// runs on the system timer from the last step, by at most `HDA_SLEW_MS`, and never goes back:
+    /// (last position in microseconds, when it was first seen, the last clock given out).
+    hda_seen: (u64, u64, u64),
     last_levels_ms: u64,
     pub log: Vec<String>,
     pub error: Option<String>,
@@ -56,6 +60,21 @@ pub struct Playback {
 
 /// What the event loop hands to the desktop after one step.
 pub struct Step { pub frame: Option<(Vec<u32>, usize, usize)>, pub pos_ms: u64, pub levels: Option<[f32; BARS]> }
+
+/// How far the clock may run on the system timer past the sound card's last position step.
+const HDA_SLEW_MS: u64 = 50;
+
+/// A stepped position `pos` (microseconds) read at `now_ms`, smoothed: between steps the clock runs on the
+/// timer from when the step was first seen, by at most `HDA_SLEW_MS` (an underrun or the end of the sound
+/// stops it there), and it never goes back. `seen` is (last position, when first seen, last clock given out).
+fn smooth_clock(seen: &mut (u64, u64, u64), pos: u64, now_ms: u64, playing: bool) -> u64 {
+    let (last, at, given) = *seen;
+    let at = if pos != last { now_ms } else { at };
+    let ahead = if playing { now_ms.saturating_sub(at).min(HDA_SLEW_MS) * 1000 } else { 0 };
+    let clock = (pos + ahead).max(given);
+    *seen = (pos, at, clock);
+    clock
+}
 
 fn khz(r: u32) -> String { if r % 1000 == 0 { format!("{} kHz", r / 1000) } else { format!("{}.{} kHz", r / 1000, (r % 1000) / 100) } }
 fn chans(c: u16) -> &'static str { match c { 1 => "mono", 2 => "stereo", _ => "multichannel" } }
@@ -73,7 +92,7 @@ impl Playback {
         let sync = m.video.as_ref().map(|v| AvSync::new(v.frame_us, v.frames.len()));
         let still_label = m.still.as_ref().map(|i| format!("{} {}x{}", m.kind.label(), i.w, i.h));
         Ok(Playback { path: String::from(path), file, m, sync, cursor: 0, playing: false, ended: false,
-            t_acc_us: 0, t_from_ms: None, uses_hda: false, hda_base: 0, last_levels_ms: 0, log: Vec::new(),
+            t_acc_us: 0, t_from_ms: None, uses_hda: false, hda_base: 0, hda_seen: (0, 0, 0), last_levels_ms: 0, log: Vec::new(),
             error: None, native_started: false, audio_failed: false, frame_buf: Vec::new(), still_label, armed: false })
     }
 
@@ -139,7 +158,7 @@ impl Playback {
     }
 
     fn rewind(&mut self) {
-        self.cursor = 0; self.ended = false; self.t_acc_us = 0; self.t_from_ms = None; self.hda_base = 0;
+        self.cursor = 0; self.ended = false; self.t_acc_us = 0; self.t_from_ms = None; self.hda_base = 0; self.hda_seen = (0, 0, 0);
         if let Some(s) = self.sync.as_mut() { *s = AvSync::new(s.frame_us, s.frames); }
         if let Some(v) = self.m.native_video.as_mut() {
             v.rewind();
@@ -158,6 +177,8 @@ impl Playback {
                 self.hda_base += h.played();
                 h.stop();
                 self.t_acc_us = samples_to_us(self.hda_base);
+                // Paused: the clock is where the sound is, without the timer's share.
+                self.hda_seen = (self.t_acc_us, now_ms, self.t_acc_us);
                 if let Some(a) = self.m.native_video.as_mut().and_then(|v| v.audio.as_mut()) {
                     if !a.resume_at(self.hda_base) {
                         self.uses_hda = false;
@@ -196,9 +217,15 @@ impl Playback {
     }
 
     fn clock_us(&mut self, hda: Option<&mut (dyn Sink + 'static)>, now_ms: u64) -> u64 {
-        if self.uses_hda { return samples_to_us(self.hda_base + hda.map_or(0, |h| h.played())); }
+        if self.uses_hda {
+            let pos = samples_to_us(self.hda_base + hda.map_or(0, |h| h.played()));
+            return self.hda_clock(pos, now_ms);
+        }
         self.t_acc_us + self.t_from_ms.map(|t| now_ms.saturating_sub(t) * 1000).unwrap_or(0)
     }
+
+    /// The sound card's position `pos` (microseconds) at `now_ms`, smoothed between its steps (see `hda_seen`).
+    fn hda_clock(&mut self, pos: u64, now_ms: u64) -> u64 { smooth_clock(&mut self.hda_seen, pos, now_ms, self.playing) }
 
     fn fill_native(&mut self, h: &mut dyn Sink, now_ms: u64) {
         let a = self.m.native_video.as_mut().unwrap().audio.as_mut().unwrap();
@@ -348,5 +375,47 @@ impl Playback {
     }
     pub fn recycle(&mut self, buf: Vec<u32>) {
         if self.still_label.is_none() { self.frame_buf = buf; }
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn a_stepped_sound_position_is_smoothed_by_the_timer() {
+        let mut seen = (0, 0, 0);
+        // Steps of 50 ms, read every 10 ms: the clock moves every read instead of every fifth.
+        let mut last = 0;
+        for t in 0..200u64 {
+            let pos = (t / 50) * 50_000;
+            let c = smooth_clock(&mut seen, pos, t, true);
+            assert!(c >= last, "never back: {} after {}", c, last);
+            assert!(c >= pos && c <= pos + HDA_SLEW_MS * 1000, "within one step of the sound: {} at {}", c, pos);
+            last = c;
+        }
+        // Just before a step the clock is close to the real time (10 ms reads), not 50 ms behind.
+        let mut seen = (0, 0, 0);
+        smooth_clock(&mut seen, 800_000, 800, true);
+        assert_eq!(smooth_clock(&mut seen, 800_000, 845, true), 845_000);
+    }
+
+    #[test]
+    fn a_stalled_or_paused_sound_stops_the_clock() {
+        let mut seen = (0, 0, 0);
+        smooth_clock(&mut seen, 100_000, 100, true);
+        // The sound stops (underrun or its end): at most one step ahead, then still.
+        assert_eq!(smooth_clock(&mut seen, 100_000, 400, true), 150_000);
+        assert_eq!(smooth_clock(&mut seen, 100_000, 900, true), 150_000);
+        // Paused: no timer share, and the clock does not go back.
+        let mut seen = (0, 0, 0);
+        smooth_clock(&mut seen, 200_000, 200, false);
+        assert_eq!(smooth_clock(&mut seen, 200_000, 260, false), 200_000);
+        // The sound catching up after running ahead: the clock waits for it rather than jumping back.
+        let mut seen = (0, 0, 0);
+        smooth_clock(&mut seen, 0, 0, true);
+        assert_eq!(smooth_clock(&mut seen, 0, 40, true), 40_000);
+        assert_eq!(smooth_clock(&mut seen, 30_000, 41, true), 40_000);
+        assert_eq!(smooth_clock(&mut seen, 30_000, 55, true), 44_000);
     }
 }
