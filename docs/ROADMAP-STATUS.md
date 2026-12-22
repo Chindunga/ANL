@@ -4,7 +4,11 @@ Progress against [ROADMAP.md](ROADMAP.md). Status labels follow its §4:
 `Not started`, `In progress`, `Blocked`, `Implemented`, `Host tested`,
 `QEMU tested`, `Hardware validated`, `Independently reviewed`.
 
-Last updated 2026-12-21. Since 2026-12-16: the powerd roadmap (powerd owns the power policy; see below), the KDF and `mmap` overflow fixes (2026-12-17 and 2026-12-18), and VT-d DMA scope hardening (PR #9, 2026-12-20; see [DMA-POSTURE.md](DMA-POSTURE.md)). The 1.0 gates stay open: physical-hardware boot, production Secure Boot keys, recovery for enrolled accounts and power-loss durability.
+Check marks in ROADMAP.md were reconciled with this page on 2026-12-22. An item is checked when this page
+records it as done, documented or tested. Items this page lists as partial, "not yet" or needing physical
+hardware stay open.
+
+Last updated 2026-12-22 (Phase 7 §12 and Phase 8 §13 added). Since 2026-12-16: the powerd roadmap (powerd owns the power policy; see below), the KDF and `mmap` overflow fixes (2026-12-17 and 2026-12-18), and VT-d DMA scope hardening (PR #9, 2026-12-20; see [DMA-POSTURE.md](DMA-POSTURE.md)). The 1.0 gates stay open: physical-hardware boot, production Secure Boot keys, recovery for enrolled accounts and power-loss durability.
 
 ## Phase 0 — Engineering baseline (Sprint 1)
 

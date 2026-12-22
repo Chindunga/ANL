@@ -73,16 +73,16 @@ Do not treat `Implemented` as equivalent to `Hardware validated`.
 **Purpose:** Make the current state measurable before changing major architecture.
 
 ### Work items
-- [ ] Refresh the target branch and record its exact commit.
-- [ ] Reconcile branch divergence with `main` before any release integration.
-- [ ] Run the existing host test suite and preserve logs.
-- [ ] Run the existing QEMU boot suite and preserve logs.
-- [ ] Inventory all kernel, ABI, service, driver, filesystem, desktop, and package interfaces.
-- [ ] Identify stale architecture and security documentation.
-- [ ] Create a subsystem ownership and dependency map.
-- [ ] Create a hardware compatibility matrix with `tested`, `partially tested`, `unsupported`, and `untested` states.
-- [ ] Establish a standard bug severity and security issue classification.
-- [ ] Define release evidence requirements.
+- [x] Refresh the target branch and record its exact commit.
+- [x] Reconcile branch divergence with `main` before any release integration.
+- [x] Run the existing host test suite and preserve logs.
+- [x] Run the existing QEMU boot suite and preserve logs.
+- [x] Inventory all kernel, ABI, service, driver, filesystem, desktop, and package interfaces.
+- [x] Identify stale architecture and security documentation.
+- [x] Create a subsystem ownership and dependency map.
+- [x] Create a hardware compatibility matrix with `tested`, `partially tested`, `unsupported`, and `untested` states.
+- [x] Establish a standard bug severity and security issue classification.
+- [x] Define release evidence requirements.
 
 ### Deliverables
 - Baseline test report.
@@ -105,16 +105,16 @@ Do not treat `Implemented` as equivalent to `Hardware validated`.
 
 ## 6.1 Memory management
 ### Work items
-- [ ] Audit physical-page ownership and lifecycle transitions.
-- [ ] Audit page-table creation, modification, and destruction.
-- [ ] Verify copy-on-write under concurrent faults and process teardown.
-- [ ] Audit TLB shootdown ordering and SMP synchronization.
-- [ ] Stress demand paging, swap, reclaim, and memory pressure.
-- [ ] Test allocation failure at every important allocation boundary.
-- [ ] Validate huge-page splitting, promotion, and teardown.
-- [ ] Test shared-memory mapping and revocation.
-- [ ] Add fragmentation, reclaim, and swap telemetry.
-- [ ] Review kernel heap hardening and address-space randomization.
+- [x] Audit physical-page ownership and lifecycle transitions.
+- [x] Audit page-table creation, modification, and destruction.
+- [x] Verify copy-on-write under concurrent faults and process teardown. (not applicable: the kernel has no copy-on-write; see ROADMAP-STATUS §6.1)
+- [x] Audit TLB shootdown ordering and SMP synchronization.
+- [x] Stress demand paging, swap, reclaim, and memory pressure.
+- [x] Test allocation failure at every important allocation boundary.
+- [x] Validate huge-page splitting, promotion, and teardown.
+- [x] Test shared-memory mapping and revocation.
+- [x] Add fragmentation, reclaim, and swap telemetry.
+- [x] Review kernel heap hardening and address-space randomization.
 ### Acceptance criteria
 - No known page ownership or reference-count invariant violations.
 - Concurrent mapping and teardown tests pass under stress.
@@ -124,13 +124,13 @@ Do not treat `Implemented` as equivalent to `Hardware validated`.
 
 ## 6.2 Scheduler and process lifecycle
 ### Work items
-- [ ] Benchmark current scheduler behaviour at increasing task counts.
-- [ ] Test fairness across users and priority classes.
-- [ ] Test CPU limits, affinity, migration, and starvation scenarios.
+- [x] Benchmark current scheduler behaviour at increasing task counts.
+- [x] Test fairness across users and priority classes.
+- [x] Test CPU limits, affinity, migration, and starvation scenarios.
 - [ ] Audit process exit during IPC, I/O, and shared-memory operations.
-- [ ] Test process groups, sessions, orphaning, and zombie reaping.
-- [ ] Evaluate per-CPU run queues and load balancing using measured results.
-- [ ] Document real-time scheduling guarantees and limitations.
+- [x] Test process groups, sessions, orphaning, and zombie reaping.
+- [x] Evaluate per-CPU run queues and load balancing using measured results. (evaluated: one global queue kept; `schedbench` shows even sharing up to 32 programs)
+- [x] Document real-time scheduling guarantees and limitations.
 ### Acceptance criteria
 - No leaked task, handle, or address-space resources in lifecycle stress tests.
 - Scheduling fairness and latency have repeatable measurements.
@@ -138,13 +138,13 @@ Do not treat `Implemented` as equivalent to `Hardware validated`.
 
 ## 6.3 Syscall and ABI stability
 ### Work items
-- [ ] Define ABI compatibility and deprecation policy.
-- [ ] Version extensible syscall structures.
-- [ ] Audit user-pointer, length, alignment, and nested-structure validation.
-- [ ] Define consistent error semantics.
-- [ ] Generate syscall documentation from a canonical definition.
-- [ ] Build machine-checked syscall conformance tests.
-- [ ] Test older user-space clients against newer kernels.
+- [x] Define ABI compatibility and deprecation policy.
+- [x] Version extensible syscall structures.
+- [x] Audit user-pointer, length, alignment, and nested-structure validation.
+- [x] Define consistent error semantics.
+- [x] Generate syscall documentation from a canonical definition.
+- [x] Build machine-checked syscall conformance tests.
+- [x] Test older user-space clients against newer kernels.
 ### Acceptance criteria
 - Existing syscall meanings are not silently changed.
 - Invalid pointers and malformed structures are rejected safely.
@@ -152,13 +152,13 @@ Do not treat `Implemented` as equivalent to `Hardware validated`.
 
 ## 6.4 Kernel concurrency and failure handling
 ### Work items
-- [ ] Document lock ordering and interrupt-context restrictions.
-- [ ] Add development-time lock-order diagnostics where practical.
-- [ ] Audit blocking operations performed while holding critical locks.
-- [ ] Test interrupt storms and device timeout paths.
-- [ ] Add watchdog coverage for critical stuck paths.
-- [ ] Ensure kernel crash records include useful subsystem context.
-- [ ] Add fault-injection tests for kernel and driver-facing operations.
+- [x] Document lock ordering and interrupt-context restrictions.
+- [x] Add development-time lock-order diagnostics where practical.
+- [x] Audit blocking operations performed while holding critical locks.
+- [x] Test interrupt storms and device timeout paths.
+- [x] Add watchdog coverage for critical stuck paths.
+- [x] Ensure kernel crash records include useful subsystem context.
+- [x] Add fault-injection tests for kernel and driver-facing operations.
 ### Acceptance criteria
 - Locking rules are documented and violations are detectable in development builds.
 - Critical failure paths are tested.
@@ -171,13 +171,13 @@ Do not treat `Implemented` as equivalent to `Hardware validated`.
 
 ## 7.1 DMA and IOMMU policy
 ### Work items
-- [ ] Document DMA threat assumptions for every supported hardware class.
-- [ ] Define the minimum IOMMU requirements for each security profile.
+- [x] Document DMA threat assumptions for every supported hardware class.
+- [x] Define the minimum IOMMU requirements for each security profile.
 - [ ] Validate Intel VT-d behaviour on physical hardware.
 - [ ] Implement and validate AMD-Vi support if AMD platforms are in scope.
-- [ ] Evaluate interrupt remapping support.
-- [ ] Define conservative behaviour when DMA isolation is unavailable.
-- [ ] Audit DMA mapping creation, revocation, device reset, and reassignment.
+- [x] Evaluate interrupt remapping support. (evaluated: not used yet; the gap is in DMA-POSTURE.md)
+- [x] Define conservative behaviour when DMA isolation is unavailable.
+- [x] Audit DMA mapping creation, revocation, device reset, and reassignment.
 - [ ] Test stale mappings and malicious device behaviour.
 ### Acceptance criteria
 - Every supported configuration has a documented DMA security posture.
@@ -187,12 +187,12 @@ Do not treat `Implemented` as equivalent to `Hardware validated`.
 
 ## 7.2 Driver and process capabilities
 ### Work items
-- [ ] Formalize device grants and their scope.
+- [x] Formalize device grants and their scope.
 - [ ] Make grants revocable and safe during active I/O.
 - [ ] Define shared-buffer ownership and lifetime rules.
-- [ ] Validate mailbox and shared-memory descriptors.
-- [ ] Audit interrupt assignment and teardown.
-- [ ] Add capability inspection and audit tooling.
+- [x] Validate mailbox and shared-memory descriptors.
+- [x] Audit interrupt assignment and teardown.
+- [x] Add capability inspection and audit tooling.
 - [ ] Test compromised or malformed user-mode driver behaviour.
 ### Acceptance criteria
 - Driver termination and restart do not leave stale access.
@@ -204,10 +204,10 @@ Do not treat `Implemented` as equivalent to `Hardware validated`.
 - [ ] Define a formal application capability model.
 - [ ] Separate file, network, device, input, display, and privileged capabilities.
 - [ ] Define permission inheritance and revocation.
-- [ ] Audit syscall filters and path restrictions.
-- [ ] Test access through IPC and delegated services.
+- [x] Audit syscall filters and path restrictions.
+- [x] Test access through IPC and delegated services.
 - [ ] Make permission prompts describe the requested capability accurately.
-- [ ] Add automated sandbox escape tests.
+- [x] Add automated sandbox escape tests.
 ### Acceptance criteria
 - Every advertised permission is enforced at a defined boundary.
 - Permission revocation has documented semantics.
@@ -231,15 +231,15 @@ Do not treat `Implemented` as equivalent to `Hardware validated`.
 
 ## 7.5 Fuzzing programme
 ### Targets
-- [ ] ACPI tables and AML.
-- [ ] USB descriptors.
-- [ ] Filesystem metadata and repair paths.
-- [ ] Package manifests and archives.
-- [ ] IPC messages and handle-transfer structures.
-- [ ] Syscall argument structures.
-- [ ] Network packet parsers.
-- [ ] Image and media decoders.
-- [ ] Boot and configuration metadata.
+- [x] ACPI tables and AML.
+- [x] USB descriptors.
+- [x] Filesystem metadata and repair paths.
+- [x] Package manifests and archives.
+- [x] IPC messages and handle-transfer structures.
+- [x] Syscall argument structures.
+- [x] Network packet parsers.
+- [x] Image and media decoders.
+- [x] Boot and configuration metadata.
 ### Acceptance criteria
 - Fuzz targets run continuously or on a defined schedule.
 - Every unique failure becomes a regression test.
@@ -255,11 +255,11 @@ Do not treat `Implemented` as equivalent to `Hardware validated`.
 ### Work items
 - [ ] Publish a filesystem capability matrix.
 - [ ] Define supported installation filesystems separately from removable-media filesystems.
-- [ ] Test metadata ordering and crash consistency.
-- [ ] Add property-based tests for create, rename, truncate, unlink, and directory operations.
+- [x] Test metadata ordering and crash consistency.
+- [x] Add property-based tests for create, rename, truncate, unlink, and directory operations.
 - [ ] Test concurrent access and cache coherency.
-- [ ] Test disk-full and partial-write conditions.
-- [ ] Test corruption detection and repair.
+- [x] Test disk-full and partial-write conditions.
+- [x] Test corruption detection and repair.
 - [ ] Validate snapshots, reflinks, quotas, and ACL behaviour.
 - [ ] Define unsupported feature behaviour consistently.
 ### Acceptance criteria
@@ -270,12 +270,12 @@ Do not treat `Implemented` as equivalent to `Hardware validated`.
 
 ## 8.2 Block layer and device recovery
 ### Work items
-- [ ] Define a uniform block-device contract.
+- [x] Define a uniform block-device contract.
 - [ ] Verify flush, barrier, and ordering semantics.
 - [ ] Add request timeout and cancellation rules.
-- [ ] Test controller reset and device disappearance.
-- [ ] Inject I/O errors and timeouts.
-- [ ] Test hot removal during active operations.
+- [x] Test controller reset and device disappearance.
+- [x] Inject I/O errors and timeouts.
+- [x] Test hot removal during active operations.
 - [ ] Benchmark mixed workloads and queue behaviour.
 ### Acceptance criteria
 - Storage errors propagate correctly to callers.
@@ -284,14 +284,14 @@ Do not treat `Implemented` as equivalent to `Hardware validated`.
 
 ## 8.3 Backup and restore
 ### Work items
-- [ ] Add backup integrity verification.
-- [ ] Define retention and capacity policies.
-- [ ] Support selective file restore.
+- [x] Add backup integrity verification.
+- [x] Define retention and capacity policies.
+- [x] Support selective file restore.
 - [ ] Add full-system recovery workflows.
 - [ ] Build graphical backup and restore UX.
 - [ ] Test restoration to replacement storage.
-- [ ] Build or document recovery media.
-- [ ] Test encrypted backup recovery independently of the installed OS.
+- [x] Build or document recovery media.
+- [x] Test encrypted backup recovery independently of the installed OS.
 ### Acceptance criteria
 - A user can restore selected files and recover a non-booting installation using documented procedures.
 - Backup verification detects damaged or incomplete backups.
@@ -304,11 +304,11 @@ Do not treat `Implemented` as equivalent to `Hardware validated`.
 
 ## 9.1 Device lifecycle framework
 ### Work items
-- [ ] Define device discovery, assignment, activation, suspension, failure, and removal states.
+- [x] Define device discovery, assignment, activation, suspension, failure, and removal states.
 - [ ] Standardize device identity and resource descriptions.
 - [ ] Define driver startup and shutdown contracts.
 - [ ] Make resource revocation safe during active I/O.
-- [ ] Test driver crash and restart.
+- [x] Test driver crash and restart.
 - [ ] Test hotplug and repeated enumeration.
 - [ ] Ensure one failed device does not destabilize unrelated devices.
 ### Acceptance criteria
@@ -352,14 +352,14 @@ Avoid expanding the driver catalogue faster than it can be validated.
 ## 10.1 Networking
 ### Work items
 - [ ] Complete the application-facing socket API.
-- [ ] Define network permissions and capability enforcement.
+- [x] Define network permissions and capability enforcement.
 - [x] Implement IPv6.
 - [ ] Complete DNS resolution and caching behaviour.
 - [x] Integrate a well-reviewed TLS implementation.
 - [x] Add connection tracking and stateful firewall policy.
 - [ ] Add network interface configuration and diagnostics.
 - [ ] Complete Wi-Fi management.
-- [ ] Evaluate VPN support after the core network API is stable.
+- [x] Evaluate VPN support after the core network API is stable. (WireGuard, `vpn` suite)
 - [ ] Test malformed packets, retransmission, fragmentation, timeouts, and congestion.
 ### Acceptance criteria
 - Ordinary applications can use a documented network API.
