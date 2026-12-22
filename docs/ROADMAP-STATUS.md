@@ -993,7 +993,7 @@ suite writes each run to `target/perf-latest.txt` and compares it with `docs/evi
 | Multi-monitor | Not started (one scan-out; see [GRAPHICS.md](GRAPHICS.md)) |
 | GPU-accelerated composition | Not started; the compositor draws in software |
 | Bluetooth, camera, printing, peripherals | Not started beyond the parallel-port printer path and USB storage, keyboard and mouse |
-| Filesystem caching and read-ahead from measurements | Block cache and read-ahead exist and are counted (`iotest`); not yet tuned from these baselines |
+| Filesystem caching and read-ahead from measurements | Block cache and read-ahead exist and are counted (`iotest`). Measured: mapped reads come from memory at 3.5 GB/s; appends rewrite the whole file (about 29 ms per 7000-byte append), which needs a chunked content format to fix |
 | VPN and network isolation | Mechanisms exist: WireGuard (`vpn` suite) and the per-program firewall (`firewall` suite); no new work in Phase 8 |
 | Desktop workflows and customization | §11.3 features only |
 | Localization and app ecosystem | §11.4 and §12 |
@@ -1002,7 +1002,8 @@ suite writes each run to `target/perf-latest.txt` and compares it with `docs/evi
 
 Found and fixed with `perfbase`: memory requests, spawn and every call to the system service waited for the
 kernel task's next 10 ms timer tick, because they did not ring its doorbell. A service call fell from 10.2 ms
-to 1.5 ms, and mapping plus unmapping 1 MiB from 20.3 ms to 4.7 ms. `schedbench` was unchanged.
+to 1.5 ms, and mapping plus unmapping 1 MiB from 20.3 ms to 4.7 ms. `schedbench` was unchanged. Also found:
+an AuraFS append reads and rewrites the whole file (see [PERFORMANCE.md](PERFORMANCE.md#what-the-measurements-changed)).
 
 ## Coordinated workstream: graphics
 

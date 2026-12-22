@@ -10,3 +10,6 @@ fault 24647 ns
 mmap 4727643 ns
 service 1541123 ns
 boot 12380 ms
+# added 2026-12-22 from the next run (same build otherwise):
+file.write 239 KB/s
+file.read 3500000 KB/s

@@ -15,9 +15,11 @@ fn stamp() -> u64 {
     unsafe { core::arch::x86_64::_mm_lfence(); core::arch::x86_64::_rdtsc() }
 }
 
-/// The first interrupt ends CPU 0's idle interval before it can switch tasks.
+/// The first interrupt ends CPU 0's idle interval before it can switch tasks. No halt if the doorbell rang since
+/// the last pass: a request that arrived during the pass is served now, not at the next timer tick.
 pub fn halt() {
     interrupts::disable();
+    if crate::proc::take_bell() { interrupts::enable(); return; }
     IDLE_START.store(stamp(), Relaxed);
     interrupts::enable_and_hlt();
     wake();

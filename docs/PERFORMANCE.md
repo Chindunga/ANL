@@ -7,7 +7,7 @@ the numbers today, and what the measurements already changed.
 
 | Tool | What it measures | Where it runs |
 |---|---|---|
-| `perfbase` | System call, yield, pipe round trip and throughput, message round trip, demand-paging fault, mmap and unmap, one call to the system service | Process suite (`scripts/qemu-test.py`, workflow `process`), or `run perfbase` in a terminal |
+| `perfbase` | System call, yield, pipe round trip and throughput, message round trip, demand-paging fault, mmap and unmap, one call to the system service, file appends and mapped reads in AuraFS | Process suite (`scripts/qemu-test.py`, workflow `process`), or `run perfbase` in a terminal |
 | Boot line | `boot: first frame after N ms of kernel uptime` on the serial log, every boot | Every suite |
 | `schedbench` | Scheduler scale and fairness (1 to 32 programs), nice shares, wake-up latency idle and loaded, start-and-reap cost and leaks | Process suite; numbers in [ROADMAP-STATUS](ROADMAP-STATUS.md#phase-1-62--scheduler-and-process-lifecycle) |
 | `iotest` | Block cache hits, misses and read-ahead use for a file read twice | Storage suites |
@@ -48,6 +48,8 @@ emulation costs. They are not hardware numbers, and are meaningful only next to 
 | `fault` | 24.6 µs per page | First touch of anonymous memory, 2048 pages |
 | `mmap` | 4.7 ms | Map and unmap 1 MiB. Served by the kernel task (see below) |
 | `service` | 1.5 ms | One call to the system service (the session summary) |
+| `file.write` | 239 KB/s | 32 appends of 7000 bytes to a file in the program's own folder (encrypted). See below |
+| `file.read` | 3.5 GB/s | The same file read through a mapping, every page touched: served from memory |
 | `boot` | 12.4 s | Kernel uptime at the first frame (firmware time not included) |
 
 ## What the measurements changed
@@ -66,9 +68,23 @@ Now a request rings the doorbell as it blocks (`ask_kernel` in `kernel/src/proc.
 the request is served, so a program cannot ring the doorbell faster than the kernel answers. `schedbench`
 fairness, nice shares and wake-up latency are unchanged.
 
+The kernel loop also no longer halts while the doorbell is rung: a request that arrived during a pass used to
+wait for the next timer tick, because the loop's halt at the top of each pass did not look at the doorbell.
+
 The time left is one pass of the kernel task's loop. Memory requests come late in the pass, after storage,
 desktop and power work. Serving them earlier in the pass, or moving them off the kernel task, is the next
-step. This is why the `mmap` number is still in milliseconds.
+step. This is why the `mmap` number is still in milliseconds. Serving them at the start of the pass was
+tried and measured. It made no difference, because on average a request waits for the rest of the current
+pass wherever in the pass it is served. Serving memory requests on the calling CPU needs the kernel heap to
+be usable outside the kernel task, which is a larger change.
+
+**Appending to a file rewrites it.** `file.write` shows about 29 ms per 7000-byte append, against 2 ms for a
+bare service call. AuraFS stores a file's content as one unit: one authenticated encryption seal for a private
+file, one compressed stream for a public one. An append reads the whole file and writes it back
+(`write_file_inner` in `aurafs/src/lib.rs`), so n appends cost O(n²) bytes. Making appends cheap needs a chunked
+content format (sealed or compressed per extent), which is an on-disk format change for AuraFS. The system's
+own logs pay this cost too: the service log, boot log, audit log and emergency log are written by appends, so
+each line costs a rewrite of its log.
 
 ## Not measured yet
 

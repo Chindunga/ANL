@@ -2626,6 +2626,9 @@ pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> R
     serve_memory_of(None, spawner, filer)
 }
 
+/// True once if a request or a server rang the kernel's doorbell since the last look.
+pub fn take_bell() -> bool { BELL.swap(false, Ordering::AcqRel) }
+
 /// `serve_memory` for one process only (its requests that need files or new processes are refused): for kernel
 /// code that waits on a program it started, while the desktop loop is not running.
 pub fn serve_memory_only(pid: u32) {
