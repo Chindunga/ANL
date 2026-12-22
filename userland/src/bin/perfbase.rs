@@ -15,6 +15,11 @@
 //! - `service`: one call to the system service (the session summary), the path every file call takes.
 //! - `file.write`: 7000-byte appends to a file in the program's own folder, 32 of them (MB/s, through AuraFS).
 //! - `file.read`: the same 224 KB read back through a file mapping, every page touched (MB/s, from the cache).
+//! - `mixed.*` (roadmap §8.2): a small file read through the system service, 40 times with nothing else running
+//!   (`mixed.read.idle`, the median) and 40 times while a second process (`perfbase writer`) saves 4000-byte
+//!   files as fast as it can (`mixed.read.busy`, the median, and `mixed.read.worst`); `mixed.write` is what the
+//!   writer stored meanwhile. Disk requests are served one at a time, so this shows how long a small read waits
+//!   behind a stream of writes.
 #![no_std]
 #![no_main]
 use aurora_userland::*;
@@ -65,6 +70,85 @@ fn call_text(id: u8, args: &[&[u8]], req: &mut [u8], out: &mut [u8]) -> usize {
 
 static mut REQ: [u8; 8192] = [0; 8192];
 
+/// The program's own folder (`~/Library/Application Support/perfbase`), made if missing; its length in `path`.
+fn own_folder(req: &mut [u8], path: &mut [u8; 200]) -> usize {
+    let mut r = [0u8; 1024];
+    let n = call_text(0x12, &[], req, &mut r);
+    let head = core::str::from_utf8(&r[..n]).unwrap_or("");
+    let h = head.split('\n').nth(2).unwrap_or("/home").as_bytes();
+    let mut home = [0u8; 64];
+    let hl = h.len().min(64);
+    home[..hl].copy_from_slice(&h[..hl]);
+    let mut p = 0;
+    for part in [&home[..hl], b"/Library", b"/Application Support", b"/perfbase"] {
+        path[p..p + part.len()].copy_from_slice(part); p += part.len();
+        let _ = call_text(0x15, &[&path[..p]], req, &mut r);
+    }
+    p
+}
+
+/// `perfbase writer`: saves 4000-byte files in the program's folder for 2.5 s; ends with the KB/s stored.
+#[allow(static_mut_refs)]
+fn writer() -> i32 {
+    let req = unsafe { &mut REQ };
+    let mut path = [0u8; 200];
+    let p = own_folder(req, &mut path);
+    let mut text = [0u8; 4000];
+    for (i, x) in text.iter_mut().enumerate() { *x = b'a' + (i % 26) as u8; }
+    let mut r = [0u8; 256];
+    let (t0, mut bytes, mut i) = (uptime_ms(), 0u64, 0u8);
+    while uptime_ms() < t0 + 2500 {
+        let mut f = path;
+        let name = [b'/', b'w', b'0' + i % 4, b'.', b't', b'x', b't'];
+        f[p..p + name.len()].copy_from_slice(&name);
+        let _ = call_text(0x16, &[&f[..p + name.len()], &text], req, &mut r);
+        bytes += text.len() as u64;
+        i = i.wrapping_add(1);
+    }
+    for k in 0..4u8 {
+        let mut f = path;
+        let name = [b'/', b'w', b'0' + k, b'.', b't', b'x', b't'];
+        f[p..p + name.len()].copy_from_slice(&name);
+        let _ = call_text(0x18, &[&f[..p + name.len()]], req, &mut r);
+    }
+    (bytes / (uptime_ms() - t0).max(1)) as i32
+}
+
+/// The mixed workload: small reads alone, then beside a writer. Problems found: 0 or 1.
+#[allow(static_mut_refs)]
+fn mixed(per_us: u64) -> u64 {
+    let req = unsafe { &mut REQ };
+    let mut path = [0u8; 200];
+    let mut p = own_folder(req, &mut path);
+    let name = b"/small.txt";
+    path[p..p + name.len()].copy_from_slice(name); p += name.len();
+    let mut r = [0u8; 512];
+    let _ = call_text(0x16, &[&path[..p], b"a small file read while others write"], req, &mut r);
+    let mut sample = |req: &mut [u8], v: &mut [u64; 40]| {
+        for x in v.iter_mut() {
+            let c0 = tsc();
+            let _ = call_text(0x13, &[&path[..p]], req, &mut r);
+            *x = (tsc() - c0) * 1000 / per_us;
+            sleep(20);
+        }
+        v.sort_unstable();
+    };
+    let mut idle = [0u64; 40];
+    sample(req, &mut idle);
+    let Ok(kid) = spawn_with_args("perfbase", b"writer\0") else { Line::new().s("perf: mixed: could not start the writer").say(); return 1 };
+    sleep(300);
+    let mut busy = [0u64; 40];
+    sample(req, &mut busy);
+    let rate = wait(kid).map(|x| x.1).unwrap_or(-1);
+    let _ = call_text(0x18, &[&path[..p]], req, &mut r);
+    Line::new().s("perf: mixed.read.idle ").u(idle[20]).s(" ns").say();
+    Line::new().s("perf: mixed.read.busy ").u(busy[20]).s(" ns").say();
+    Line::new().s("perf: mixed.read.worst ").u(busy[39]).s(" ns").say();
+    if rate < 0 { Line::new().s("perf: mixed: the writer failed").say(); return 1; }
+    Line::new().s("perf: mixed.write ").u(rate as u64).s(" KB/s").say();
+    0
+}
+
 /// File write and read throughput in the program's own folder. Problems found: 0 or 1.
 #[allow(static_mut_refs)]
 fn files(per_us: u64) -> u64 {
@@ -113,6 +197,8 @@ fn files(per_us: u64) -> u64 {
 }
 
 fn main() -> i32 {
+    let mut ab = [0u8; 32];
+    if arg_block(args_into(&mut ab)).0.next() == Some("writer") { return writer(); }
     let per_us = calibrate();
     Line::new().s("perf: tsc ").u(per_us).s(" MHz").say();
     let mut problems = 0;
@@ -184,6 +270,7 @@ fn main() -> i32 {
     ns("service", rounds(200, |n| for _ in 0..n { core::hint::black_box(call(&req, &mut out)); }), per_us);
 
     problems += files(per_us);
+    problems += mixed(per_us);
 
     Line::new().s("perfbase: done, ").u(problems).s(" problems").s(if problems == 0 { " ok" } else { "" }).say();
     if problems == 0 { 0 } else { 1 }

@@ -75,9 +75,9 @@ ONLY=<suite> RUN_BUILD=0 python3 scripts/qemu-test.py
 |---|---|
 | Processes, scheduler, IPC, crash reports | `process`, `memory`, `sysfuzz` |
 | Services, initd, diagnostics | `services`, `sessions` |
-| Storage and file systems | `storage`, `aurafs-data`, `power-cut`, `faults`, `fde`, `backup`, `hotswap`, `swap-partition`, `sync-reclaim` |
+| Storage and file systems | `storage`, `aurafs-data`, `power-cut`, `faults`, `fde`, `backup`, `hotswap`, `swap-partition`, `sync-reclaim`, `flush-order` |
 | Display and desktop | `display`, `task-manager`, `accessibility`, `icons`, `prism` |
-| Drivers and devices | `nic-vendors`, `pcie-links`, `iommu`, `radeon`, `acpi` |
+| Drivers and devices | `nic-vendors`, `pcie-links`, `iommu`, `radeon`, `acpi`, `hostile-driver` |
 | Security | `security-smoke`, `hardening`, `sandbox`, `app-permissions`, `elevation`, `acl`, `audit`, `attest`, `secure-boot`, `kaslr`, `entropy` |
 | Networking | `firewall`, `local-dns`, `vpn` |
 | Media | `player` |

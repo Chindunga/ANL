@@ -2331,6 +2331,77 @@ def kaslr_smoke():
     elif any(a % 4096 or a < 16 << 20 for a in seen): failures.append(f"kernel address out of range: {seen}")
 
 
+def flush_order_smoke():
+    """Roadmap §8.2: the write barriers reach the device. QEMU traces the commands the AHCI and NVMe devices receive;
+    while a file is saved on the system volume, every journaled commit must reach the disk as write groups each
+    closed by FLUSH CACHE, and the operation must end with a flush (nothing left only in the device's cache).
+    A sync of the FAT volume on NVMe must send NVMe Flush."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"flush-order workflow did not reach {pat!r}")
+        return m
+    trace = "target/blk-trace.log"
+    if os.path.exists(trace): os.remove(trace)
+    disk = "target/flush-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    q = Qemu("flush-order", ["-trace", "ide_bus_exec_cmd", "-trace", "pci_nvme_flush_ns", "-D", trace], DISK=disk)
+    def events():
+        try:
+            with open(trace, errors="replace") as f: t = f.read()
+        except OSError: return []
+        out = []
+        for m in re.finditer(r"ide_bus_exec_cmd [^\n]*cmd 0x([0-9a-f]{2})|pci_nvme_flush_ns", t):
+            if m.group(1) is None: out.append("N")
+            else:
+                c = int(m.group(1), 16)
+                out.append("F" if c in (0xea, 0xe7) else "W" if c in (0x35, 0xca, 0x61, 0x30, 0x34, 0x3d) else "r" if c in (0x25, 0xc8, 0x60, 0x20, 0x24) else "?")
+        return out
+    def settle(t=6):
+        # Until the trace stops growing (background writes such as logs and the audit log finish too).
+        last, quiet = -1, 0
+        for _ in range(t * 4):
+            n = len(events())
+            quiet = quiet + 1 if n == last else 0
+            if quiet >= 4: return
+            last = n; time.sleep(0.25)
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        settle(10)
+        for i in range(3):
+            before = len(events())
+            n = q.mark(); q.run(f"put ~/barrier{i}.txt saved with barriers {i}", r"out: wrote")
+            settle()
+            ev = [e for e in events()[before:] if e in "WF"]
+            pattern = "".join(ev)
+            # Write groups and the flushes between them: W+ F W+ F ...
+            groups = [g for g in re.split(r"F+", pattern) if g]
+            flushes = len(re.findall(r"F+", pattern))
+            print(f"  put {i}: {pattern.count('W')} write(s), {pattern.count('F')} flush(es), {len(groups)} write group(s): {pattern[:80]}")
+            if not pattern: failures.append(f"put {i}: no device writes traced"); continue
+            if not pattern.endswith("F"): failures.append(f"put {i}: writes left unflushed at the end ({pattern[-20:]})")
+            if flushes < 3: failures.append(f"put {i}: only {flushes} flush point(s); a journaled commit needs at least 3 (data, journal, home)")
+            if flushes < len(groups): failures.append(f"put {i}: {len(groups)} write groups but {flushes} flushes")
+        # The FAT32 volume on NVMe (admin-only until shared): a sync sends NVMe Flush.
+        q.run("become admin 0000", r"admin")
+        before = len(events())
+        q.run("put /media/aurora-data/barrier.txt fat barrier", r"out: wrote")
+        q.run("sync")
+        settle()
+        nv = events()[before:].count("N")
+        print(f"  nvme: {nv} flush(es) after a FAT write and sync")
+        if nv < 1: failures.append("sync of the NVMe FAT volume sent no NVMe Flush")
+        with open(trace, errors="replace") as f:
+            other = sorted({c for c in re.findall(r"ide_bus_exec_cmd [^\n]*cmd 0x([0-9a-f]{2})", f.read())} - {"ea", "e7", "35", "ca", "61", "30", "34", "3d", "25", "c8", "60", "20", "24"})
+        if other: print("  other ATA commands seen (setup, identify, SMART, TRIM):", " ".join("0x" + c for c in other))
+    finally:
+        q.quit()
+
+
 def hostile_driver_smoke():
     """Roadmap §7.2 and §9.1: a hostile ring-3 driver (baddrv, for QEMU's edu device) tries every route past its grant and is
     refused each time; it crashes, is restarted three times and then given up; the other drivers and the disk keep working."""
@@ -4393,6 +4464,11 @@ if os.environ.get("ONLY") == "swap-partition":
 if os.environ.get("ONLY") == "memory":
     memory_smoke()
     print_limits(); print("FAILURES:", failures) if failures else print("MEMORY MODEL SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
+if os.environ.get("ONLY") == "flush-order":
+    flush_order_smoke()
+    print_limits(); print("FAILURES:", failures) if failures else print("FLUSH ORDER SMOKE PASSED")
     sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "hostile-driver":

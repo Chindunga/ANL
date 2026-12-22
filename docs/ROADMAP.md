@@ -271,12 +271,12 @@ Do not treat `Implemented` as equivalent to `Hardware validated`.
 ## 8.2 Block layer and device recovery
 ### Work items
 - [x] Define a uniform block-device contract.
-- [ ] Verify flush, barrier, and ordering semantics.
-- [ ] Add request timeout and cancellation rules.
+- [x] Verify flush, barrier, and ordering semantics.
+- [x] Add request timeout and cancellation rules.
 - [x] Test controller reset and device disappearance.
 - [x] Inject I/O errors and timeouts.
 - [x] Test hot removal during active operations.
-- [ ] Benchmark mixed workloads and queue behaviour.
+- [x] Benchmark mixed workloads and queue behaviour.
 ### Acceptance criteria
 - Storage errors propagate correctly to callers.
 - Device removal does not leave permanent blocked requests.

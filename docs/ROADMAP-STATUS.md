@@ -321,8 +321,22 @@ Disks behind ring-3 drivers (AHCI, NVMe, USB storage) follow one contract (`kern
 
 The fault points exist only in test images. They can target one disk by name.
 
-Not yet: request cancellation by the caller, a mixed-workload benchmark of queue behaviour, and a written
-check of each driver's flush ordering against its device's cache.
+Since 2026-12-22:
+
+- **Flush and ordering, checked at the device.** The `flush-order` suite has QEMU trace the commands the AHCI
+  and NVMe devices receive. While a file is saved, every group of writes reaches the disk followed by FLUSH
+  CACHE EXT, and the save ends with a flush (three saves: 42 to 57 writes, 23 to 32 flushes, no write left
+  unflushed). A sync of the FAT volume on NVMe sends NVMe Flush.
+- **Time-out and cancellation rules written down** (KERNEL.md, "Block requests"): one request outstanding at a
+  time, so the device sees the file system's order; 10 s for reads and writes and 30 s for flush and TRIM; a
+  request that times out ends the driver and goes again to its replacement, at most twice more; a request
+  cannot be withdrawn from a device once posted. KERNEL.md had said a silent driver fails the request after
+  30 s, which was out of date.
+- **Mixed workload** (`perfbase`, `mixed.*`): a small read takes 3.1 ms alone and 12.1 ms (median; 21.9 ms
+  worst) behind a process saving files without pause. Reads have no priority over writes; PERFORMANCE.md
+  says what would shorten the wait.
+
+Not yet: cancellation by the caller (a program cannot withdraw its own request).
 
 ## Phase 3 §8.3 — Backup and restore (recovery without AuroraOS)
 

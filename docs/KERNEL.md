@@ -760,8 +760,25 @@ driver-only call `blk`, 0x89), wakes the driver early from its idle sleep (`proc
   its grant is released once its task is off every CPU (`proc::dead_and_off_cpu`), the replacement is
   started and served, and the request is sent again. The file system never sees the restart. The wait for
   the new driver is 15 s at most, and there are three restarts at most.
-- A driver that stays alive but silent for 30 s fails the request with an I/O error. It never stalls the
-  kernel.
+
+### Block requests: ordering, flushes, time-outs and cancellation
+
+The rules `ublk.rs` keeps (tested by the `flush-order` and `storage` QEMU suites):
+
+| Rule | What happens |
+|---|---|
+| Ordering | One request is outstanding at a time across all user-mode disks (`IO` lock). The next is posted only after the previous one has completed, so the device sees requests in the order the file system issued them. There is no queue to reorder and no write is acknowledged before the device reports it done |
+| Flush | `BlockDevice::flush` is a request of its own (`OP_FLUSH`): AHCI sends FLUSH CACHE EXT (0xEA), NVMe sends Flush (opcode 0) for the namespace. It completes only when the device says its cache is written. No FUA writes are used: durability comes from flushes |
+| Barriers | AuraFS flushes after the new data, after the journal, after the journal header and after the home blocks (AURAFS.md, "Copy-on-write and journal"). The `flush-order` suite traces the commands QEMU's AHCI device receives while a file is saved: every group of writes is followed by a flush, and the operation ends with one |
+| Time-out | 10 s for a read or write, 30 s for a flush or TRIM (a large cache or range). TRIM of a large range is sent in pieces that each fit |
+| Cancellation | A request cannot be withdrawn from a device. When one times out, the driver is ended (its DMA domain goes with it) and the request is sent again to the replacement, at most twice more; then the caller gets an I/O error. Reads and writes are idempotent, so sending one again is safe |
+| Busy | A request that finds another in flight (a request that timed out still running) fails with an I/O error at once rather than waiting |
+| Device errors | Passed to the caller as `Io` (`Unsupported` for an operation the device lacks, such as TRIM); the first 16 are logged |
+| One CPU | On a machine with one CPU and interrupts off, a request fails at once: the driver could never run |
+
+Test images can inject a device error or an unanswered request per disk (`kselftest fault blkerr|blkhang`); the
+`storage` suite checks that the error reaches the caller and that the hung request ends in a driver restart and
+completes.
 
 After S3 the kernel restores DMA remapping and the application processors before it restarts any disk, because
 the driver runs on them. pid 1 stays reserved for initd's first start, even though the storage driver starts first.

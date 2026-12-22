@@ -51,6 +51,10 @@ emulation costs. They are not hardware numbers, and are meaningful only next to 
 | `file.write` | 239 KB/s | 32 appends of 7000 bytes to a file in the program's own folder (encrypted). See below |
 | `file.read` | 3.5 GB/s | The same file read through a mapping, every page touched: served from memory |
 | `boot` | 12.4 s | Kernel uptime at the first frame (firmware time not included) |
+| `mixed.read.idle` | 3.1 ms | A small file read through the system service, nothing else running (median of 40) |
+| `mixed.read.busy` | 12.1 ms | The same read while another process saves 4000-byte files without pause (median of 40) |
+| `mixed.read.worst` | 21.9 ms | The slowest of those 40 |
+| `mixed.write` | 332 KB/s | What the writer stored meanwhile |
 
 ## What the measurements changed
 
@@ -85,6 +89,13 @@ file, one compressed stream for a public one. An append reads the whole file and
 content format (sealed or compressed per extent), which is an on-disk format change for AuraFS. The system's
 own logs pay this cost too: the service log, boot log, audit log and emergency log are written by appends, so
 each line costs a rewrite of its log.
+
+**A small read waits behind writes.** With a second process saving files without pause, a small read takes
+about four times as long (12.1 ms against 3.1 ms) and at worst seven times. The system service handles one
+request at a time, and the block layer one disk request at a time (KERNEL.md, "Block requests"), so a read
+queues behind whatever save is in progress, including that save's flushes. There is no priority between
+readers and writers, and no read can overtake a write. Splitting large saves into steps the service can
+interleave, or serving reads of cached blocks without the queue, would shorten the wait.
 
 ## Not measured yet
 
