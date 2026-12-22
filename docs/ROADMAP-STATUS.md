@@ -289,6 +289,20 @@ The release gate runs each AuraFS test with 64 seeds and each format with 6 (`AU
 Not yet: concurrent access, and crash points inside an operation. Power-cut recovery has its own tests
 (Sprint 2).
 
+
+Since 2026-12-22 ([FILESYSTEMS.md](FILESYSTEMS.md)):
+
+- A capability matrix for the nine formats (AuraFS v3 and v4, FAT, exFAT, ext4, ext2/3, NTFS, ISO 9660, APFS),
+  and which ones are installation targets (AuraFS v3 only) against removable media.
+- One rule for unsupported operations: `ReadOnly` or `Unsupported`, never a silent or partial result; a move
+  across volumes copies and removes. Noted: the file service maps both errors to generic errnos (`Acces`,
+  `Inval`), so programs rely on the message.
+- Concurrent access: aush test `concurrent_file_access_has_defined_results` (snapshot reads, overlapping
+  writers with the last close winning and no mixed bytes, two appenders, removal while open, the shell and
+  the file service seeing the same file).
+- Feature interplay on v4: aurafs test `snapshots_reflinks_quotas_and_acls_together`. Found and documented:
+  v4 volumes refuse access lists, extended attributes and quotas (v3 has them); a reflink is charged in full
+  to each file's owner; blocks kept only by a snapshot are charged to nobody.
 ## Phase 3 §8.2 — Block layer and device recovery
 
 Disks behind ring-3 drivers (AHCI, NVMe, USB storage) follow one contract (`kernel/src/ublk.rs`):

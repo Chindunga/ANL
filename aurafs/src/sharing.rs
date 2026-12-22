@@ -815,6 +815,41 @@ mod tests {
         assert_eq!(fs.usage().free_inodes, fs.count_free_inodes());
     }
 
+    /// How snapshots, reflinks, quotas and access lists meet on a v4 volume (roadmap §8.1). Documented in
+    /// AURAFS.md, "Feature interplay"; this test keeps the documentation honest.
+    #[test]
+    fn snapshots_reflinks_quotas_and_acls_together() {
+        let mut fs = setup(4096, Compression::None);
+        let data = vec![0x33; 40 * BLOCK];
+        fs.write_file(&ALICE, "/public/big", &data, false).unwrap();
+        assert_eq!(fs.quota(ALICE.uid), (40, None));
+        // Access lists, extended attributes and quotas are v3 features: a v4 volume refuses them cleanly.
+        assert_eq!(fs.set_acl(&ALICE, "/public/big", BOB.uid, ACL_READ | ACL_WRITE), Err(FsError::Unsupported));
+        assert_eq!(fs.xattr_set(&ALICE, "/public/big", "user.tag", Some(b"x")), Err(FsError::Unsupported));
+        assert_eq!(fs.set_quota(&ADMIN, ALICE.uid, 50), Err(FsError::Unsupported));
+        assert_eq!(fs.write_file(&BOB, "/public/big", b"bob", true), Err(FsError::Denied), "no access list, so no write for bob");
+        // A reflink shares the blocks but each file is charged in full to its owner.
+        let free = fs.usage().free_blocks;
+        fs.reflink(&ALICE, "/public/big", "/public/clone").unwrap();
+        assert_eq!(fs.quota(ALICE.uid).0, 80);
+        assert!(free - fs.usage().free_blocks < 10, "the clone takes metadata, not 40 more data blocks");
+        // A snapshot keeps removed data on the disk; it is charged to nobody once the file is gone.
+        fs.write_file(&ALICE, "/public/more", &vec![1; 20 * BLOCK], false).unwrap();
+        let id = fs.snapshot_create(&ADMIN).unwrap();
+        let free = fs.usage().free_blocks;
+        fs.remove(&ALICE, "/public/big").unwrap();
+        fs.remove(&ALICE, "/public/clone").unwrap();
+        assert_eq!(fs.quota(ALICE.uid).0, 20);
+        assert!(fs.usage().free_blocks <= free + 4, "the snapshot still holds the blocks");
+        assert_eq!(fs.snapshot_read_file(&ADMIN, id, "/public/big").unwrap(), data);
+        // Restoring brings back the files, their owner and what they are charged.
+        let mut fs = AuraFs::mount(fs.into_device(), 9).unwrap();
+        fs.snapshot_restore_offline(&ADMIN, id).unwrap();
+        assert_eq!(fs.read_file(&ALICE, "/public/big").unwrap(), data);
+        assert_eq!(fs.quota(ALICE.uid).0, 100);
+        clean(&mut fs);
+    }
+
     #[test]
     fn snapshot_lifecycle_reflink_and_inode_reuse() {
         let mut fs = setup(4096, Compression::Zstd);

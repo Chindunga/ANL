@@ -253,15 +253,15 @@ Do not treat `Implemented` as equivalent to `Hardware validated`.
 
 ## 8.1 Filesystem correctness
 ### Work items
-- [ ] Publish a filesystem capability matrix.
-- [ ] Define supported installation filesystems separately from removable-media filesystems.
+- [x] Publish a filesystem capability matrix.
+- [x] Define supported installation filesystems separately from removable-media filesystems.
 - [x] Test metadata ordering and crash consistency.
 - [x] Add property-based tests for create, rename, truncate, unlink, and directory operations.
-- [ ] Test concurrent access and cache coherency.
+- [x] Test concurrent access and cache coherency.
 - [x] Test disk-full and partial-write conditions.
 - [x] Test corruption detection and repair.
-- [ ] Validate snapshots, reflinks, quotas, and ACL behaviour.
-- [ ] Define unsupported feature behaviour consistently.
+- [x] Validate snapshots, reflinks, quotas, and ACL behaviour.
+- [x] Define unsupported feature behaviour consistently.
 ### Acceptance criteria
 - Each supported filesystem has explicit read, write, repair, and recovery claims.
 - Forced shutdown tests produce predictable recovery outcomes.

@@ -257,6 +257,17 @@ inodes and ciphertext; it does not rotate accounts or keys.
   discovery, append-based placement and metadata, and a cleaner that
   resets zones only after their last reference is gone.
 
+### Feature interplay (v4)
+
+Checked by the aurafs test `snapshots_reflinks_quotas_and_acls_together`:
+
+- Access lists, extended attributes and quotas are v3 features. A v4 volume refuses them with `Unsupported`
+  rather than ignoring them.
+- A reflink shares the data blocks, but each file is charged in full to its owner's usage.
+- Blocks a snapshot keeps after the live file is removed are charged to nobody; they come back when the
+  snapshot is deleted and collected.
+- `snapshot_restore_offline` brings back files with their owners, and their usage is charged again.
+
 ## Encryption at rest (0.8)
 Inode flag bit 0 (`F_ENCRYPTED`) marks a file whose extent data is
 `nonce(24) || ciphertext || tag(16)`: XChaCha20-Poly1305 under the owner's

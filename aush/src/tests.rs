@@ -1227,3 +1227,57 @@ fn audit_log_counts_what_a_full_disk_kept_out() {
     let t = text(&s.exec("audit verify"));
     assert!(t.contains("intact and in order"), "{}", t);
 }
+
+/// Concurrent access through the file service (roadmap §8.1): what one process sees while others write.
+#[test]
+fn concurrent_file_access_has_defined_results() {
+    let mut s = session("alice");
+    s.exec("become alice 1111");
+    let mut f = files::Files::default();
+    let id = |r: String| r.split(' ').nth(1).unwrap().to_string();
+    let read_all = |s: &mut Session<RamDisk, MockHost>, f: &mut files::Files, pid: u32, i: &str| s.file_read(f, pid, i, "0", "65536").unwrap().1;
+    s.exec("put /public/shared.txt version 1");
+    // A reader keeps the snapshot it opened, whatever is stored after; a new open sees the new contents.
+    let r1 = id(s.file_open(&mut f, 10, "/public/shared.txt", "r").unwrap());
+    let w = id(s.file_open(&mut f, 11, "/public/shared.txt", "w").unwrap());
+    s.file_write(&mut f, 11, &w, b"version 2, longer").unwrap();
+    assert_eq!(read_all(&mut s, &mut f, 10, &r1), b"version 1\n", "nothing is stored before the writer closes");
+    s.file_close(&mut f, 11, &w, false).unwrap();
+    assert_eq!(read_all(&mut s, &mut f, 10, &r1), b"version 1\n", "an open reader keeps its snapshot");
+    let r2 = id(s.file_open(&mut f, 10, "/public/shared.txt", "r").unwrap());
+    assert_eq!(read_all(&mut s, &mut f, 10, &r2), b"version 2, longer");
+    // Two writers that overlap: each stores its whole contents at close, and the last close wins. Bytes of
+    // the two are never mixed.
+    let a = id(s.file_open(&mut f, 12, "/public/shared.txt", "w").unwrap());
+    let b = id(s.file_open(&mut f, 13, "/public/shared.txt", "w").unwrap());
+    s.file_write(&mut f, 12, &a, b"AAAA").unwrap();
+    s.file_write(&mut f, 13, &b, b"BB").unwrap();
+    s.file_write(&mut f, 12, &a, b"AAAA").unwrap();
+    s.file_close(&mut f, 13, &b, false).unwrap();
+    assert_eq!(s.fs.read_file(&Cred::KERNEL, "/public/shared.txt").unwrap(), b"BB");
+    s.file_close(&mut f, 12, &a, false).unwrap();
+    assert_eq!(s.fs.read_file(&Cred::KERNEL, "/public/shared.txt").unwrap(), b"AAAAAAAA");
+    // Two appenders: both appends are kept, in the order they close.
+    let x = id(s.file_open(&mut f, 14, "/public/shared.txt", "a").unwrap());
+    let y = id(s.file_open(&mut f, 15, "/public/shared.txt", "a").unwrap());
+    s.file_write(&mut f, 14, &x, b"-x").unwrap();
+    s.file_write(&mut f, 15, &y, b"-y").unwrap();
+    s.file_close(&mut f, 15, &y, false).unwrap();
+    s.file_close(&mut f, 14, &x, false).unwrap();
+    assert_eq!(s.fs.read_file(&Cred::KERNEL, "/public/shared.txt").unwrap(), b"AAAAAAAA-y-x");
+    // A file removed while a reader has it open: the reader keeps its snapshot; a writer's close makes it again.
+    let r3 = id(s.file_open(&mut f, 10, "/public/shared.txt", "r").unwrap());
+    let w2 = id(s.file_open(&mut f, 11, "/public/shared.txt", "w").unwrap());
+    s.exec("drop /public/shared.txt");
+    assert!(s.fs.stat(&Cred::KERNEL, "/public/shared.txt").is_err());
+    assert_eq!(read_all(&mut s, &mut f, 10, &r3), b"AAAAAAAA-y-x");
+    s.file_write(&mut f, 11, &w2, b"back").unwrap();
+    s.file_close(&mut f, 11, &w2, false).unwrap();
+    assert_eq!(s.fs.read_file(&Cred::KERNEL, "/public/shared.txt").unwrap(), b"back");
+    // The shell and the file service see the same file system: no stale copy on either side.
+    s.exec("put /public/shared.txt from the shell");
+    let r4 = id(s.file_open(&mut f, 10, "/public/shared.txt", "r").unwrap());
+    assert_eq!(read_all(&mut s, &mut f, 10, &r4), b"from the shell\n");
+    // Handles belong to their process.
+    assert!(s.file_read(&mut f, 99, &r4, "0", "4").is_err());
+}
