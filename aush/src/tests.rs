@@ -1063,4 +1063,11 @@ fn accessibility_and_language_calls() {
     // The test host has no keyboard: the call says so instead of claiming a layout.
     assert!(text(&s.exec("keyboard de")).contains("not supported"));
     assert!(text(&s.exec("keyboard klingon")).contains("no layout"));
+    // Choices are kept in the person's home, one line per key, the last value winning.
+    let _ = s.exec("a11y text 130");
+    let _ = s.exec("a11y text 115");
+    let _ = s.exec("a11y contrast on");
+    let prefs = text(&s.exec("read /home/alice/.aura-prefs"));
+    assert!(prefs.contains("text 115") && !prefs.contains("text 130") && prefs.contains("contrast on") && prefs.contains("locale de-DE"), "{}", prefs);
+    assert!(text(&s.exec("a11y text 900")).contains("100 to 200"));
 }

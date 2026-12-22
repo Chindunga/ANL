@@ -272,6 +272,11 @@ pub struct Desktop {
     announced: String,
     /// The screen reader's caption strip (empty when the reader is off).
     pub caption: String,
+    /// The notification the reader said last.
+    announced_note: String,
+    /// The Unicode input method: the hex digits typed so far (None: not composing), and its caption.
+    ime: Option<String>,
+    ime_caption: String,
 }
 
 /// Accessibility settings. They last for the session.
@@ -339,7 +344,7 @@ impl Desktop {
             cursor: (w as i32 / 2, h as i32 / 2), zoom: 1, sprite, saved, saved_at: None, drag: None, resize: None, button: false,
             backdrop: None, trace: Vec::new(), shelf_focus: None, keyboard_window: false,
             locked: None, lock_bg: None, toast: None, dark: false, now: 0, last_input: 0, idle_ms: IDLE_LOCK_MS, fx: Fx::default(),
-            access: Access::default(), locale: intl::find("en-GB").unwrap_or(intl::DEFAULT), layout: String::from("us"), announced: String::new(), caption: String::new(),
+            access: Access::default(), locale: intl::find("en-GB").unwrap_or(intl::DEFAULT), layout: String::from("us"), announced: String::new(), caption: String::new(), announced_note: String::new(), ime: None, ime_caption: String::new(),
         };
         d.term.push(format!("{}Aura Shell ready. Type `calls` to list every command.", crate::provider::style::DIM));
         let home = d.home.clone();
@@ -1138,6 +1143,7 @@ impl Desktop {
         }
         self.settings.rows = p.about();
         self.refresh_perms(p, None);
+        self.load_prefs(p, !same);
         self.term.prompt = p.prompt();
         for w in &mut self.wins { w.dirty = true; }
         self.dirty_all();
@@ -1784,6 +1790,9 @@ impl Desktop {
 
     fn key(&mut self, k: Key, p: &mut dyn Provider) -> Redraw {
         if k == Key::Lock { self.lock("Super+L", p); return Redraw::Full; }
+        // Unicode input method for the text fields (Terminal, Find): Ctrl+U, a hex code, Space or Enter.
+        let text_field = self.find_open || (self.shelf_focus.is_none() && self.focused() == Some(App::Terminal));
+        let k = match self.ime_key(k, text_field) { Some(k) => k, None => return Redraw::Full };
         if k == Key::FocusShelf {
             if self.find_open { self.set_find(false, p); }
             let slot = self.shelf_focus.is_none().then_some(0);
@@ -1952,6 +1961,10 @@ impl Desktop {
                     (Key::Up, Some(i)) => Some(if i < g.cards { if i >= cols { i - cols } else { i } } else if i == g.cards && g.cards > 0 { ((g.cards - 1) / cols) * cols } else { i.saturating_sub(1) }),
                     (Key::Enter, Some(i)) => { let it = g.slots[i].item; self.open_item(it, p); return Redraw::Full; }
                     (Key::Backspace, _) => { let up = aurafs_parent(&self.files.path); self.navigate(&up, p); return Redraw::Full; }
+                    (Key::Home, _) if n > 0 => Some(0),
+                    (Key::End, _) if n > 0 => Some(n - 1),
+                    (Key::Escape, Some(_)) => None,
+                    (Key::Escape, None) => { self.close(App::Files); return Redraw::Full; }
                     _ => return Redraw::None,
                 };
                 self.files.sel = next.map(|i| g.slots[i].item);
@@ -1970,6 +1983,9 @@ impl Desktop {
                 match k {
                     Key::Down | Key::PageDown => self.notes.scroll += if k == Key::Down { 1 } else { 10 },
                     Key::Up | Key::PageUp => self.notes.scroll = self.notes.scroll.saturating_sub(if k == Key::Up { 1 } else { 10 }),
+                    Key::Home => self.notes.scroll = 0,
+                    Key::End => self.notes.scroll = self.notes.text.lines().count().saturating_sub(1),
+                    Key::Escape => { self.close(App::Notes); return Redraw::Full; }
                     _ => return Redraw::None,
                 }
                 self.mark_content(App::Notes);
@@ -2184,6 +2200,7 @@ impl Desktop {
     }
 
     fn settings_key(&mut self, k: Key, p: &mut dyn Provider) -> Redraw {
+        if k == Key::Escape { self.close(App::Settings); return Redraw::Full; }
         if k == Key::Tab || k == Key::BackTab {
             let n = sysui::SETTINGS_PAGES.len();
             self.settings.page = if k == Key::Tab { (self.settings.page + 1) % n } else { (self.settings.page + n - 1) % n };
@@ -2262,28 +2279,32 @@ impl Desktop {
     /// Rebuilds the rows of Settings > Accessibility from the current settings.
     fn refresh_access_rows(&mut self) {
         let a = self.access;
+        let m = |x: intl::Msg| String::from(intl::msg(&self.locale, x));
+        use intl::Msg::*;
         self.settings.access = alloc::vec![
-            (String::from("Screen reader"), String::new(), Some(a.reader)),
-            (String::from("Text size"), format!("{}%", a.text), None),
-            (String::from("High contrast"), String::new(), Some(a.contrast)),
-            (String::from("Reduce motion"), String::new(), Some(a.reduce_motion)),
-            (String::from("Language and formats"), String::from(self.locale.name), None),
-            (String::from("Keyboard layout"), self.layout.clone(), None),
+            (m(ScreenReader), String::new(), Some(a.reader)),
+            (m(TextSize), format!("{}%", a.text), None),
+            (m(HighContrast), String::new(), Some(a.contrast)),
+            (m(ReduceMotion), String::new(), Some(a.reduce_motion)),
+            (m(LanguageFormats), String::from(self.locale.name), None),
+            (m(KeyboardLayout), self.layout.clone(), None),
         ];
     }
 
     /// Changes row `i` of Settings > Accessibility by one step (`dir` 1 or -1).
     fn access_change(&mut self, i: usize, dir: i32, p: &mut dyn Provider) {
         let a = self.access;
+        // Through the shell, which remembers the choice for this person (`~/.aura-prefs`).
         let lines = match i {
-            0 => self.access_command("reader", if a.reader { "off" } else { "on" }),
+            0 => { self.run_quiet(if a.reader { "a11y reader off" } else { "a11y reader on" }, p); Vec::new() }
             1 => {
                 let at = TEXT_SIZES.iter().position(|&t| t == a.text).unwrap_or(0) as i32;
                 let next = TEXT_SIZES[(at + dir).clamp(0, TEXT_SIZES.len() as i32 - 1) as usize];
-                self.access_command("text", &format!("{}", next))
+                if next != a.text { self.run_quiet(&format!("a11y text {}", next), p); }
+                Vec::new()
             }
-            2 => self.access_command("contrast", if a.contrast { "off" } else { "on" }),
-            3 => self.access_command("motion", if a.reduce_motion { "full" } else { "reduce" }),
+            2 => { self.run_quiet(if a.contrast { "a11y contrast off" } else { "a11y contrast on" }, p); Vec::new() }
+            3 => { self.run_quiet(if a.reduce_motion { "a11y motion full" } else { "a11y motion reduce" }, p); Vec::new() }
             4 => {
                 let n = intl::LOCALES.len() as i32;
                 let next = intl::LOCALES[(self.locale.index() as i32 + dir).rem_euclid(n) as usize].tag;
@@ -2305,7 +2326,13 @@ impl Desktop {
     /// Runs a shell command for a Settings control and applies its effects (its output is not shown).
     fn run_quiet(&mut self, line: &str, p: &mut dyn Provider) {
         let r = p.run(line);
-        for e in r.effects { self.apply(e, p); }
+        for e in r.effects {
+            match e {
+                // From a Settings control: what it says goes to the log, not the Terminal.
+                Effect::Access(k, v) => { for l in self.access_command(&k, &v) { self.trace.push(format!("settings: {}", crate::provider::style::strip(&l))); } }
+                e => self.apply(e, p),
+            }
+        }
         for l in r.lines { self.trace.push(format!("settings: {}", crate::provider::style::strip(&l))); }
     }
 
@@ -2378,6 +2405,45 @@ impl Desktop {
         out
     }
 
+    /// The signed-in person's accessibility and language choices (`~/.aura-prefs`, written by the shell's
+    /// `a11y`, `locale` and `keyboard`). Another person starts from the defaults and their own choices.
+    fn load_prefs(&mut self, p: &mut dyn Provider, other_person: bool) {
+        let path = format!("{}/.aura-prefs", self.home.trim_end_matches('/'));
+        let text = p.read_text(&path).unwrap_or_default();
+        if text.is_empty() && !other_person { return; }
+        let mut want: Vec<(&str, String)> = alloc::vec![("reader", String::from("off")), ("text", String::from("100")), ("contrast", String::from("off")),
+            ("motion", String::from("full")), ("locale", String::from("en-GB")), ("keyboard", String::from("us"))];
+        let mut saved = 0;
+        for l in text.lines().take(32) {
+            let mut it = l.split(' ');
+            let (Some(k), Some(v)) = (it.next(), it.next()) else { continue };
+            let ok = match k {
+                "reader" | "contrast" => matches!(v, "on" | "off"),
+                "motion" => matches!(v, "reduce" | "full"),
+                "text" => v.parse::<u16>().is_ok_and(|t| (100..=200).contains(&t)),
+                "locale" => intl::find(v).is_some(),
+                "keyboard" => intl::layout::Layout::from_name(v).is_some(),
+                _ => false,
+            };
+            if let (true, Some(w)) = (ok, want.iter_mut().find(|w| w.0 == k)) { w.1 = String::from(v); saved += 1; }
+        }
+        let a = self.access;
+        let on = |b: bool| if b { "on" } else { "off" };
+        for (k, v) in want {
+            let now = match k {
+                "reader" => String::from(on(a.reader)), "contrast" => String::from(on(a.contrast)),
+                "motion" => String::from(if a.reduce_motion { "reduce" } else { "full" }), "text" => format!("{}", a.text),
+                "locale" => String::from(self.locale.tag), _ => self.layout.clone(),
+            };
+            if now == v { continue; }
+            match k {
+                "locale" | "keyboard" => self.run_quiet(&format!("{} {}", k, v), p),
+                _ => { let _ = self.access_command(k, &v); }
+            }
+        }
+        self.trace.push(format!("a11y: {} saved preference(s) for {}", saved, self.user));
+    }
+
     /// Every window drawn again (after a palette, text size or language change).
     fn restyle_windows(&mut self) {
         let apps: Vec<App> = self.wins.iter().map(|w| w.app).collect();
@@ -2423,7 +2489,10 @@ impl Desktop {
             match w.app {
                 App::Terminal => {
                     // The command line can hold a PIN (`become alice 1111`): its length only.
-                    win = win.child(Node::new(Role::TextField, "Command line", w.r).value(secret_value(self.term.input_len())).states(if focused { FOCUSED } else { 0 }));
+                    // The caret is tracked as a position, never as the characters around it.
+                    let (len, at) = (self.term.input_len(), self.term.caret());
+                    let v = if at < len { format!("{}, caret at {}", secret_value(len), at) } else { secret_value(len) };
+                    win = win.child(Node::new(Role::TextField, "Command line", w.r).value(v).states(if focused { FOCUSED } else { 0 }));
                 }
                 App::Files => {
                     let mut list = Node::new(Role::List, self.files.path.clone(), w.r);
@@ -2441,7 +2510,8 @@ impl Desktop {
                     for (i, pg) in sysui::SETTINGS_PAGES.iter().enumerate() {
                         let on = i == self.settings.page;
                         let st = if on { SELECTED } else { 0 } | if on && focused && i != 4 && i != 2 { FOCUSED } else { 0 };
-                        win = win.child(Node::new(Role::Tab, *pg, sysui::settings_tab(i)).pos(i, pages).states(st));
+                        let _ = pg;
+                        win = win.child(Node::new(Role::Tab, crate::theme::page_name(i), sysui::settings_tab(i)).pos(i, pages).states(st));
                     }
                     if self.settings.page == 2 {
                         let lk = &self.settings.look;
@@ -2458,6 +2528,11 @@ impl Desktop {
                             win = win.child(Node::new(role, label.clone(), sysui::access_row_rect(w.r.w, i)).value(value.clone()).pos(i, k).states(st));
                         }
                     }
+                }
+                App::Notes => {
+                    let lines = self.notes.text.lines().count();
+                    let name = self.notes.path.rsplit('/').next().unwrap_or("").to_string();
+                    win = win.child(Node::new(Role::TextField, name, w.r).value(format!("line {} of {}", (self.notes.scroll + 1).min(lines.max(1)), lines)).states(if focused { FOCUSED } else { 0 }));
                 }
                 _ => { if focused { win = win.states(FOCUSED); } }
             }
@@ -2478,9 +2553,46 @@ impl Desktop {
         root
     }
 
+    /// The Unicode input method. Returns the key to handle (a composed character, or `k` untouched), or None
+    /// while a code is being typed (or was cancelled).
+    fn ime_key(&mut self, k: Key, text_field: bool) -> Option<Key> {
+        if self.ime.is_none() {
+            if text_field && k == Key::Ctrl('u') { self.ime = Some(String::new()); self.trace.push(String::from("ime: unicode input")); self.caption_ime(); return None; }
+            return Some(k);
+        }
+        let code = self.ime.as_mut().unwrap();
+        match k {
+            Key::Char(c) if c.is_ascii_hexdigit() && code.len() < 6 => { code.push(c.to_ascii_uppercase()); self.caption_ime(); None }
+            Key::Backspace => { code.pop(); self.caption_ime(); None }
+            Key::Char(' ') | Key::Enter => {
+                let code = self.ime.take().unwrap();
+                let ch = u32::from_str_radix(&code, 16).ok().and_then(char::from_u32).filter(|c| !c.is_control());
+                match ch {
+                    Some(c) => { self.trace.push(format!("ime: U+{} typed", code)); Some(Key::Char(c)) }
+                    None => { self.trace.push(format!("ime: U+{} is not a character", code)); None }
+                }
+            }
+            _ => { self.ime = None; self.trace.push(String::from("ime: cancelled")); None }
+        }
+    }
+
+    fn caption_ime(&mut self) {
+        if let Some(c) = &self.ime { self.ime_caption = format!("U+{}", c); }
+        self.dirty_all();
+    }
+
     /// The screen reader: says the focused element when it changes. True when the caption changed.
     fn announce(&mut self) -> bool {
         if !self.access.reader { return false; }
+        // A new notification is said once, whatever has the focus (a live region).
+        let note = self.toast.as_ref().map(|t| format!("{}: {}", t.title, t.body)).unwrap_or_default();
+        if !note.is_empty() && note != self.announced_note {
+            self.announced_note = note.clone();
+            self.trace.push(format!("reader: {}", note));
+            self.caption = note;
+            return true;
+        }
+        if note.is_empty() { self.announced_note.clear(); }
         let t = self.a11y_tree();
         let said = t.focused().map(|n| n.announce(&self.locale)).unwrap_or_default();
         if said.is_empty() || said == self.announced { return false; }
@@ -2855,6 +2967,11 @@ impl Desktop {
             let near = Region::from_i32(t.x0 as i32 - 16, t.y0 as i32 - 16, t.x1 as i32 + 16, t.y1 as i32 + 16);
             if self.comp.damage().rects().iter().any(|r| r.x0 < near.x1 && near.x0 < r.x1 && r.y0 < near.y1 && near.y0 < r.y1) { self.comp.also(t); }
         }
+        if partial && (self.ime.is_some() || !self.ime_caption.is_empty()) {
+            let (x, y) = (self.w as i32 - 222, self.h as i32 - 142);
+            self.comp.also(Region::from_i32(x, y, x + 184, y + 44));
+            if self.ime.is_none() { self.ime_caption.clear(); }
+        }
         if partial && self.access.reader && !self.caption.is_empty() {
             let r = self.caption_rect();
             self.comp.also(Region::from_i32(r.x as i32 - 2, r.y as i32 - 2, (r.x + r.w) as i32 + 2, (r.y + r.h) as i32 + 2));
@@ -2924,6 +3041,12 @@ impl Desktop {
     fn caption_rect(&self) -> Rect { let w = (self.w as f32 - 160.0).min(900.0); Rect::new((self.w as f32 - w) * 0.5, BAR_H + 6.0, w, 40.0) }
 
     fn draw_caption(&mut self) {
+        if self.ime.is_some() {
+            let (x, y) = (self.w as f32 - 220.0, self.h as f32 - 140.0);
+            self.comp.back.fill_rrect(x, y, 180.0, 40.0, 10.0, BLACK, 0.88);
+            let t = self.ime_caption.clone();
+            self.fonts.draw_centered(&mut self.comp.back, crate::text::Face::Semibold, 17.0, x + 90.0, y + 26.0, &t, WHITE, 1.0);
+        }
         if !self.access.reader || self.caption.is_empty() { return; }
         let r = self.caption_rect();
         self.comp.back.fill_rrect(r.x, r.y, r.w, r.h, 12.0, BLACK, 0.88);

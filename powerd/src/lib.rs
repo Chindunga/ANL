@@ -12,6 +12,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod assertion;
+pub mod devpm;
 pub mod emergency;
 pub mod graph;
 pub mod machine;

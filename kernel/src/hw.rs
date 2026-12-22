@@ -83,7 +83,10 @@ pub fn bring_up(acpi: Option<Acpi>, probe_only: bool, log: &mut dyn FnMut(String
     }
     if !probe_only {
         crate::devlife::discover(devs.iter().map(|d| (d.bus, d.dev, d.func)));
-        for l in crate::runtime_pm::suspend_unclaimed(&mut devs) { log(l); }
+        // Unclaimed devices wait for powerd's decision (power protocol 3); the kernel's rules run only if no
+        // protocol-3 powerd decides (see runtime_pm::fallback_due).
+        let idle = devs.iter().filter(|d| crate::runtime_pm::is_unclaimed(d.driver) && crate::runtime_pm::pm_cap(d).is_some()).count();
+        if idle > 0 { log(format!("[info] pm: {} device(s) without a driver can sleep; powerd decides (the kernel's rules after {} s without it)", idle, crate::runtime_pm::FALLBACK_AFTER_MS / 1000)); }
     }
     hw.pci = devs;
     (hw, disks)

@@ -43,6 +43,8 @@ impl TermState {
     pub fn set_input(&mut self, s: String) { self.input = s; self.cursor = self.input.len(); }
     /// How many characters the command line holds.
     pub fn input_len(&self) -> usize { self.input.chars().count() }
+    /// Where the caret is, in characters from the start of the command line.
+    pub fn caret(&self) -> usize { self.input[..self.at()].chars().count() }
     pub fn take_input(&mut self) -> String { self.cursor = 0; core::mem::take(&mut self.input) }
     fn at(&self) -> usize { let mut c = self.cursor.min(self.input.len()); while !self.input.is_char_boundary(c) { c -= 1; } c }
     fn prev(&self, i: usize) -> usize { self.input[..i].char_indices().next_back().map_or(0, |(k, _)| k) }

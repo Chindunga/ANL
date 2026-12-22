@@ -50,7 +50,8 @@ pub const SETTINGS_PAGES: [&str; 5] = ["About", "Permissions", "Appearance", "St
 pub fn settings_tab(i: usize) -> Rect { Rect::new(16.0 + i as f32 * 118.0, TITLE_H + 4.0, 110.0, 28.0) }
 
 pub fn settings_tabs(cv: &mut Canvas, f: &mut Fonts, page: usize, acc: Color, pal: &Pal) {
-    for (i, name) in SETTINGS_PAGES.iter().enumerate() {
+    for i in 0..SETTINGS_PAGES.len() {
+        let name = crate::theme::page_name(i);
         let r = settings_tab(i);
         if i == page {
             cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, mix(acc, BLACK, 0.38), 1.0);
@@ -522,5 +523,7 @@ pub fn accessibility(cv: &mut Canvas, f: &mut Fonts, rows: &[AccessRow], sel: us
                       f.draw_right(cv, Face::Regular, T_BODY, r.x + r.w - 16.0, r.y + 28.0, "\u{2192}", pal.ink3, 1.0); }
         }
     }
-    f.draw(cv, Face::Regular, T_SMALL, 16.0, cv.h as f32 - 18.0, "Up and Down choose a row; Left, Right, Space or Enter change it; Tab moves between pages.", pal.ink3, 1.0, 0.0);
+    if crate::theme::locale().tag.starts_with("en") {
+        f.draw(cv, Face::Regular, T_SMALL, 16.0, cv.h as f32 - 18.0, "Up and Down choose a row; Left, Right, Space or Enter change it; Tab moves between pages.", pal.ink3, 1.0, 0.0);
+    }
 }

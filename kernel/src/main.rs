@@ -3197,6 +3197,11 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         {
             let busy = session.player.is_some() || session.s.host.rec.is_some() || session.s.host.hw.hda.as_ref().is_some_and(|h| h.running());
             if let Some(l) = runtime_pm::hda_tick(busy) { serial::write_line(&l); }
+            // No protocol-3 powerd decides device power states: the kernel's built-in rules.
+            if runtime_pm::fallback_due(pwrport::deciding_devices()) {
+                serial::write_line("[warn] pm: no powerd decides device power states: the kernel's fallback rules apply");
+                for l in runtime_pm::suspend_unclaimed(&mut session.s.host.hw.pci) { serial::write_line(&l); }
+            }
         }
         // ACPI events (polled; see acpi_events).
         for ev in acpi_events::poll() {

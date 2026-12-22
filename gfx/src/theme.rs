@@ -91,6 +91,14 @@ pub fn locale() -> intl::Locale { intl::LOCALES.get(LOCALE.load(core::sync::atom
 /// A built-in app or place name in the current locale (the English name when the catalog has none).
 pub fn tr(english: &'static str) -> &'static str { intl::catalog::app(&locale(), english).unwrap_or(english) }
 
+/// A catalog message in the current locale.
+pub fn msg(m: intl::Msg) -> &'static str { intl::msg(&locale(), m) }
+/// Settings page `i`'s name in the current locale.
+pub fn page_name(i: usize) -> &'static str {
+    use intl::Msg::*;
+    msg([About, Permissions, Appearance, Status, Accessibility].get(i).copied().unwrap_or(About))
+}
+
 /// High-contrast palette: white on black, no tints.
 pub const CONTRAST: Pal = Pal {
     dark: true, ink: WHITE, ink2: WHITE, ink3: rgb(0xD8, 0xD8, 0xD8),

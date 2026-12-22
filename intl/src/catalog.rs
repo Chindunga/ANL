@@ -9,9 +9,11 @@ pub enum Msg {
     RoleWindow, RoleButton, RoleToolbar, RoleSearch, RoleList, RoleListItem, RoleDialog, RoleTextField, RoleMenuBar, RoleStatus,
     Focused, Selected, Checked, Unchecked, ReaderOn, ReaderOff,
     RoleTab, RoleCheckBox, RoleSlider,
+    About, Permissions, Appearance, Status, Accessibility,
+    ScreenReader, TextSize, HighContrast, ReduceMotion, LanguageFormats, KeyboardLayout,
 }
 
-const MSGS: usize = 29;
+const MSGS: usize = 40;
 
 fn index(m: Msg) -> usize { m as usize }
 
@@ -19,26 +21,36 @@ const EN: [&str; MSGS] = [
     "Files", "Terminal", "Notes", "Settings", "Player", "Task Manager", "Software", "Find", "Public folder", "Sign in",
     "window", "button", "toolbar", "search field", "list", "list item", "dialog", "text field", "menu bar", "status",
     "focused", "selected", "checked", "not checked", "Screen reader on", "Screen reader off", "tab", "check box", "slider",
+    "About", "Permissions", "Appearance", "Status", "Accessibility",
+    "Screen reader", "Text size", "High contrast", "Reduce motion", "Language and formats", "Keyboard layout",
 ];
 const DE: [&str; MSGS] = [
     "Dateien", "Terminal", "Notizen", "Einstellungen", "Player", "Task-Manager", "Software", "Suchen", "Öffentlicher Ordner", "Anmelden",
     "Fenster", "Schaltfläche", "Symbolleiste", "Suchfeld", "Liste", "Listeneintrag", "Dialog", "Textfeld", "Menüleiste", "Status",
     "fokussiert", "ausgewählt", "aktiviert", "nicht aktiviert", "Bildschirmleser an", "Bildschirmleser aus", "Registerkarte", "Kontrollkästchen", "Schieberegler",
+    "Info", "Berechtigungen", "Darstellung", "Status", "Bedienungshilfen",
+    "Bildschirmleser", "Textgröße", "Hoher Kontrast", "Bewegung reduzieren", "Sprache und Formate", "Tastaturbelegung",
 ];
 const FR: [&str; MSGS] = [
     "Fichiers", "Terminal", "Notes", "Réglages", "Lecteur", "Gestionnaire des tâches", "Logiciels", "Rechercher", "Dossier public", "Se connecter",
     "fenêtre", "bouton", "barre d’outils", "champ de recherche", "liste", "élément de liste", "boîte de dialogue", "champ de texte", "barre de menus", "état",
     "actif", "sélectionné", "coché", "non coché", "Lecteur d’écran activé", "Lecteur d’écran désactivé", "onglet", "case à cocher", "curseur",
+    "À propos", "Autorisations", "Apparence", "État", "Accessibilité",
+    "Lecteur d’écran", "Taille du texte", "Contraste élevé", "Réduire les animations", "Langue et formats", "Disposition du clavier",
 ];
 const AR: [&str; MSGS] = [
     "الملفات", "الطرفية", "الملاحظات", "الإعدادات", "المشغّل", "مدير المهام", "البرامج", "بحث", "المجلد العام", "تسجيل الدخول",
     "نافذة", "زر", "شريط الأدوات", "حقل البحث", "قائمة", "عنصر قائمة", "مربع حوار", "حقل نص", "شريط القوائم", "الحالة",
     "مركّز", "محدّد", "مُفعّل", "غير مُفعّل", "قارئ الشاشة يعمل", "قارئ الشاشة متوقف", "علامة تبويب", "خانة اختيار", "شريط تمرير",
+    "حول", "الأذونات", "المظهر", "الحالة", "إمكانية الوصول",
+    "قارئ الشاشة", "حجم النص", "تباين عالٍ", "تقليل الحركة", "اللغة والتنسيقات", "تخطيط لوحة المفاتيح",
 ];
 const HE: [&str; MSGS] = [
     "קבצים", "מסוף", "פתקים", "הגדרות", "נגן", "מנהל המשימות", "תוכנות", "חיפוש", "תיקייה ציבורית", "כניסה",
     "חלון", "כפתור", "סרגל כלים", "שדה חיפוש", "רשימה", "פריט ברשימה", "תיבת דו־שיח", "שדה טקסט", "שורת תפריטים", "מצב",
     "במיקוד", "נבחר", "מסומן", "לא מסומן", "קורא המסך פועל", "קורא המסך כבוי", "כרטיסייה", "תיבת סימון", "מחוון",
+    "אודות", "הרשאות", "מראה", "מצב", "נגישות",
+    "קורא מסך", "גודל טקסט", "ניגודיות גבוהה", "הפחתת תנועה", "שפה ותבניות", "פריסת מקלדת",
 ];
 
 fn table(l: &Locale) -> &'static [&'static str; MSGS] {

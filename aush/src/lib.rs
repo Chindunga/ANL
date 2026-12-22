@@ -389,6 +389,21 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         Ok(())
     }
 
+    /// Where a person's accessibility and language choices are kept (one `key value` per line).
+    pub const PREFS: &'static str = ".aura-prefs";
+
+    /// Remembers one accessibility or language choice for the signed-in person (best effort: a full or
+    /// read-only volume leaves the choice for this session only).
+    fn save_pref(&mut self, key: &str, value: &str) {
+        let c = self.cred();
+        let path = format!("{}/{}", self.me.home.trim_end_matches('/'), Self::PREFS);
+        let old = self.fs.read_file(&c, &path).ok().map(|d| String::from_utf8_lossy(&d).into_owned()).unwrap_or_default();
+        let mut text: String = old.lines().filter(|l| l.split(' ').next() != Some(key) && !l.trim().is_empty()).take(32)
+            .map(|l| format!("{}\n", l)).collect();
+        text.push_str(&format!("{} {}\n", key, value));
+        let _ = self.fs.write_file(&c, &path, text.as_bytes(), false);
+    }
+
     pub fn cred(&self) -> Cred { Cred { uid: self.me.uid, admin: self.me.admin } }
 
     /// Call after mounting or ejecting a disk so Find sees the change.
@@ -1028,6 +1043,10 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     (Some("motion"), Some(v @ ("reduce" | "full"))) => ("motion", v),
                     _ => { out.push(err(name, "usage: a11y [status|tree] | a11y reader on|off | a11y text 100..200 | a11y contrast on|off | a11y motion reduce|full")); return; }
                 };
+                if k == "text" && !v.trim_end_matches('%').parse::<u16>().is_ok_and(|t| (100..=200).contains(&t)) {
+                    out.push(err(name, "text size is 100 to 200 (percent)")); return;
+                }
+                if !matches!(k, "status" | "tree") { self.save_pref(k, v.trim_end_matches('%')); }
                 r.effects.push(Effect::Access(String::from(k), String::from(v)));
             }
             LOCALE => match a.first().copied() {
@@ -1043,6 +1062,8 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     None => out.push(err(name, format!("no locale {}; `locale` lists them", tag))),
                     Some(l) => match self.host.locale(Some(l.tag)) {
                         Ok(_) => {
+                            self.save_pref("locale", l.tag);
+                            let out = &mut r.lines;
                             out.push(format!("{}locale: {} ({})", style::OK, l.name, l.tag));
                             r.effects.push(Effect::Access(String::from("locale"), String::from(l.tag)));
                         }
@@ -1062,6 +1083,8 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     None => out.push(err(name, format!("no layout {}; `keyboard` lists them", n))),
                     Some(_) => match self.host.keyboard(Some(n)) {
                         Ok(now) => {
+                            self.save_pref("keyboard", &now);
+                            let out = &mut r.lines;
                             out.push(format!("{}keyboard: {}", style::OK, now));
                             r.effects.push(Effect::Access(String::from("keyboard"), now));
                         }

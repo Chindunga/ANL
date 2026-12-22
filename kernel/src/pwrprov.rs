@@ -288,6 +288,9 @@ pub fn topology(pci: &[crate::drivers::pci::Dev]) -> Vec<(u32, u32, u64, String)
             if d.read(cap + 4) & 3 == 3 { flags |= wire::DS_SUSPENDED; }
         }
         if crate::udrv::pm_contract((d.bus, d.dev, d.func)) { flags |= wire::DS_CONTRACT; }
+        if crate::runtime_pm::is_unclaimed(d.driver) { flags |= wire::DS_UNCLAIMED; }
+        flags |= wire::ds_class_bits(d.class, d.subclass);
+        crate::runtime_pm::register(d, me);
         let name = format!("{} {}", d.slot(), d.driver.split(' ').next().unwrap_or(""));
         out.push((me, parent, flags, name));
     }

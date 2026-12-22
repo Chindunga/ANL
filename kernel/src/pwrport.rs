@@ -271,9 +271,11 @@ impl Port {
         self.wake();
         shared(|sh| sh.running = true);
         serial::write_line(&format!("[ ok ] power: sleep and wake policy in powerd (pid {}, uid {}, console/memory/messages only); the kernel keeps ACPI S3 and the devices", pid, POWER_UID));
+        if self.version < 3 { crate::runtime_pm::authority_lost(); }
         if self.version >= 2 {
-            serial::write_line(&format!("[ ok ] power: powerd speaks power protocol {}: it owns the power policy; {} kernel provider(s), {} device(s) announced",
-                self.version, crate::pwrprov::PROVIDERS.len(), devices.len().min(ipc::DEVICES_MAX)));
+            serial::write_line(&format!("[ ok ] power: powerd speaks power protocol {}: it owns the power policy{}; {} kernel provider(s), {} device(s) announced",
+                self.version, if self.version >= 3 { " and every device's runtime power state" } else { " (device runtime power management stays with the kernel's rules)" },
+                crate::pwrprov::PROVIDERS.len(), devices.len().min(ipc::DEVICES_MAX)));
         } else {
             serial::write_line("[warn] power: powerd speaks power protocol 1 only: the kernel's fallback policy stays in force");
         }
@@ -300,6 +302,7 @@ impl Port {
         if self.sleep.is_none() { if let Some((plan, _)) = self.requested.take() { self.sleep = Some(Sleep { token: 0, plan, deadline: 0, since: now_ms() }); } }
         self.backlog.clear();
         self.version = 0;
+        crate::runtime_pm::authority_lost();
         // No policy authority now: the kernel's fallback takes over from the last telemetry.
         crate::pwrprov::fallback_after_loss();
     }
@@ -525,6 +528,17 @@ pub fn poll(s: &mut Sess, last_input_ms: u64) -> Option<Plan> {
                 proc::kernel_send(o.client, &m);
             }
             ipc::OUT_POLICY if p.version >= 2 => { p.policy(&o, t); woke = true; }
+            ipc::OUT_DEVICE if p.version >= 3 => {
+                if t.saturating_sub(p.window_at) >= 1000 { p.window_at = t; p.policy_in_window = 0; p.notes_in_window = 0; }
+                p.policy_in_window += 1;
+                p.policy_requests += 1;
+                let (res, flags, line) = if p.policy_in_window > POLICY_PER_SEC { p.policy_refused += 1; (ipc::PROV_BUSY, 0, String::new()) }
+                    else { crate::runtime_pm::apply(o.client, o.a, o.b) };
+                if res != ipc::PROV_OK && res != ipc::PROV_UNSUPPORTED { p.policy_refused += 1; }
+                if !line.is_empty() { serial::write_line(&line); }
+                p.post(Event { kind: ipc::EV_DEVICE_ACK, client: o.client, token: o.token, a: res, b: flags, name: [0; ipc::NAME] });
+                woke = true;
+            }
             ipc::OUT_SHUTDOWN if p.version >= 2 && (o.a == ipc::SHUTDOWN_THERMAL || o.a == ipc::SHUTDOWN_BATTERY) => {
                 let why = String::from(match ipc::name_text(&o.text) { "" => if o.a == ipc::SHUTDOWN_THERMAL { "critical temperature" } else { "battery critically low" }, w => w });
                 serial::write_line(&format!("[fail] power: powerd asks for an emergency power-off: {}", why));
@@ -614,6 +628,22 @@ pub fn telemetry_pass() -> Option<String> {
 
 /// Notices powerd asked to show.
 pub fn take_notes() -> Vec<(bool, String)> { core::mem::take(&mut *NOTES.lock()) }
+
+/// True while a protocol-3 powerd decides devices' runtime power states.
+pub fn deciding_devices() -> bool { let p = PORT.lock(); p.pid != 0 && p.version >= 3 }
+
+/// A device's flags changed after the topology was sent (its driver went away): a protocol-3 powerd hears of it
+/// and decides. False when no such powerd runs (the caller applies the fallback rules).
+pub fn device_changed(d: &crate::drivers::pci::Dev) -> bool {
+    let mut p = PORT.lock();
+    if p.pid == 0 || p.version < 3 { return false; }
+    let Some((id, parent, flags, name)) = crate::pwrprov::topology(core::slice::from_ref(d)).into_iter().next() else { return false };
+    let mut n = [0u8; ipc::NAME];
+    ipc::set_name(&mut n, &name);
+    p.post(Event { kind: ipc::EV_DEVICE, client: id, token: 0, a: parent as u64, b: flags, name: n });
+    p.wake();
+    true
+}
 
 /// True while a protocol-2 powerd owns the policy.
 pub fn deciding() -> bool { let p = PORT.lock(); p.pid != 0 && p.version >= 2 }
