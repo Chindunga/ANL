@@ -83,6 +83,8 @@ fn upload(total: usize) -> i32 {
     let head = &head[..8 + n.len()];
     let t0 = uptime_ms();
     let (mut sent, mut waits) = (0usize, 0u32);
+    // Each send call's time as this program sees it (the kernel serving it, netd taking the bytes).
+    let (mut calls, mut call_ms, mut call_max) = (0u64, 0u64, 0u64);
     // Close to the 8 KiB limit of one service-call request.
     let mut chunk = [0u8; 8000];
     let size = head.len() + total;
@@ -92,7 +94,11 @@ fn upload(total: usize) -> i32 {
             let at = sent + j;
             *slot = if at < head.len() { head[at] } else { pattern(at - head.len()) };
         }
-        match net_send(c, &chunk[..k]) {
+        let c0 = uptime_ms();
+        let r = net_send(c, &chunk[..k]);
+        let d = uptime_ms() - c0;
+        calls += 1; call_ms += d; call_max = call_max.max(d);
+        match r {
             Ok(0) => { waits += 1; let _ = net_wait(&[c], false, true, 5000, &mut ready); }
             Ok(m) => sent += m,
             Err(e) => { Line::new().s("nettest: upload: send failed: ").s(e.text()).say(); break; }
@@ -112,6 +118,7 @@ fn upload(total: usize) -> i32 {
     let took = uptime_ms() - t0;
     let line = core::str::from_utf8(&ans[..got]).unwrap_or("").trim();
     Line::new().s("nettest: upload of ").u(total as u64).s(" bytes sent in ").u(took).s(" ms (").u(waits as u64).s(" wait(s) for room); the sink: ").s(if line.is_empty() { "no answer" } else { line }).say();
+    Line::new().s("nettest: ").u(calls).s(" send call(s), average ").u(if calls == 0 { 0 } else { call_ms / calls }).s(" ms, longest ").u(call_max).s(" ms").say();
     let _ = net_close(c);
     if sent == size && line.starts_with("got ") && line.ends_with(" whole") { 0 } else { 1 }
 }

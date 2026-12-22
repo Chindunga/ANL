@@ -129,8 +129,47 @@ impl Canvas {
         }
     }
 
+    /// `shape` for a shape whose coverage is known inside two boxes of pixel centres (x0, y0, x1, y1): exactly 1
+    /// in `solid`, exactly 0 in `empty`. Those pixels skip the distance function, which is most of a large
+    /// rounded rectangle; the result is the same, pixel for pixel. (Under emulation every float operation costs,
+    /// and a window's body is a rounded rectangle filled and outlined on every redraw.)
+    fn shape_known(&mut self, bx: (f32, f32, f32, f32), sdf: impl Fn(f32, f32) -> f32, c: Color, a: f32,
+                   solid: (f32, f32, f32, f32), empty: (f32, f32, f32, f32)) {
+        let (cx0, cy0, cx1, cy1) = self.clip;
+        let y0 = floorf(bx.1).max(cy0 as f32) as i32;
+        let y1 = ceilf(bx.3).min(cy1 as f32) as i32;
+        let x0 = floorf(bx.0).max(cx0 as f32) as i32;
+        let x1 = ceilf(bx.2).min(cx1 as f32) as i32;
+        // Wholly outside the clip (or empty): nothing to draw, and the bounds below would be inverted.
+        if x1 <= x0 || y1 <= y0 { return; }
+        // The columns whose centres lie in [lo, hi], within x0..x1.
+        let cols = |lo: f32, hi: f32| -> (i32, i32) {
+            if hi < lo { return (x0, x0); }
+            let a = (ceilf(lo - 0.5) as i32).clamp(x0, x1);
+            let b = ((floorf(hi - 0.5) as i32) + 1).clamp(a, x1);
+            (a, b)
+        };
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            let (s0, s1) = if fy >= solid.1 && fy <= solid.3 { cols(solid.0, solid.2) } else { (x0, x0) };
+            let (e0, e1) = if fy >= empty.1 && fy <= empty.3 { cols(empty.0, empty.2) } else { (x0, x0) };
+            let mut px = x0;
+            while px < x1 {
+                if px >= s0 && px < s1 { for q in px..s1 { self.blend(q, py, c, a); } px = s1; continue; }
+                if px >= e0 && px < e1 { px = e1; continue; }
+                let fx = px as f32 + 0.5;
+                let cov = (0.5 - sdf(fx, fy)).clamp(0.0, 1.0);
+                if cov > 0.0 { self.blend(px, py, c, a * cov); }
+                px += 1;
+            }
+        }
+    }
+
     pub fn fill_rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Color, a: f32) {
-        self.shape((x, y, x + w, y + h), |px, py| sd_rrect(px, py, x, y, w, h, r), |_, _| c, a);
+        // Fully covered: centres at least half a pixel inside, in the rows clear of the corners (see sd_rrect).
+        let rr = r.min(w * 0.5).min(h * 0.5).max(0.5);
+        let solid = (x + 0.5, y + rr, x + w - 0.5, y + h - rr);
+        self.shape_known((x, y, x + w, y + h), |px, py| sd_rrect(px, py, x, y, w, h, r), c, a, solid, (1.0, 1.0, 0.0, 0.0));
     }
 
     pub fn fill_rrect_vgrad(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, top: Color, bot: Color, a: f32) {
@@ -141,8 +180,10 @@ impl Canvas {
     /// Inner stroke of a rounded rectangle.
     pub fn stroke_rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, sw: f32, c: Color, a: f32) {
         let hw = sw * 0.5;
-        self.shape((x, y, x + w, y + h),
-            |px, py| fabsf(sd_rrect(px, py, x, y, w, h, r) + hw) - hw, |_, _| c, a);
+        // Uncovered: centres deeper inside than the corner radius plus the stroke plus a pixel.
+        let m = r.min(w * 0.5).min(h * 0.5).max(0.0) + sw.max(0.0) + 1.0;
+        let empty = (x + m, y + m, x + w - m, y + h - m);
+        self.shape_known((x, y, x + w, y + h), |px, py| fabsf(sd_rrect(px, py, x, y, w, h, r) + hw) - hw, c, a, (1.0, 1.0, 0.0, 0.0), empty);
     }
 
     pub fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, c: Color, a: f32) {
@@ -363,6 +404,31 @@ pub fn box_blur(buf: &mut [u32], w: usize, h: usize, r: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rounded rectangles that skip the distance function where coverage is known draw exactly what the
+    /// plain per-pixel version draws, at fractional places, sizes, radii, strokes and clips.
+    #[test]
+    fn rrect_shortcuts_match_per_pixel() {
+        let cases = [(0.0, 0.0, 600.0, 430.0, 12.0, 1.0), (3.3, 7.6, 41.2, 19.9, 8.0, 1.5), (10.5, 2.25, 5.0, 60.0, 30.0, 2.0),
+            (-4.0, -3.0, 50.0, 40.0, 0.0, 1.0), (20.7, 11.1, 1.2, 0.8, 4.0, 0.5), (5.0, 5.0, 90.0, 90.0, 45.0, 6.0),
+            // Wholly outside the canvas or the clip, and empty.
+            (200.0, 10.0, 40.0, 30.0, 8.0, 1.0), (-90.0, -80.0, 40.0, 30.0, 8.0, 1.0), (60.0, 60.0, 30.0, 30.0, 6.0, 1.0),
+            (10.0, 10.0, 0.0, 0.0, 4.0, 1.0), (10.0, 10.0, -5.0, 8.0, 4.0, 1.0)];
+        for &(x, y, w, h, r, sw) in &cases {
+            for clip in [None, Some((8, 6, 33, 29))] {
+                let mut a = Canvas::new(120, 100, 0); let mut b = Canvas::new(120, 100, 0);
+                for (i, p) in a.px.iter_mut().enumerate() { *p = (i as u32).wrapping_mul(2654435761) & 0xffffff; }
+                b.px.copy_from_slice(&a.px);
+                if let Some(c) = clip { a.clip = c; b.clip = c; }
+                a.fill_rrect(x, y, w, h, r, 0x3366cc, 0.85);
+                a.stroke_rrect(x, y, w, h, r, sw, 0xffffff, 0.4);
+                b.shape((x, y, x + w, y + h), |px, py| sd_rrect(px, py, x, y, w, h, r), |_, _| 0x3366cc, 0.85);
+                let hw = sw * 0.5;
+                b.shape((x, y, x + w, y + h), |px, py| fabsf(sd_rrect(px, py, x, y, w, h, r) + hw) - hw, |_, _| 0xffffff, 0.4);
+                assert!(a.px == b.px, "differs for {:?} clip {:?}", (x, y, w, h, r, sw), clip);
+            }
+        }
+    }
 
     /// One scene of every drawing operation the compositor uses.
     fn scene(cv: &mut Canvas, base: &Canvas, body: &Canvas, mask: &[u8], shadow: &[u8]) {

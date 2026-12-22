@@ -12,7 +12,10 @@ the numbers today, and what the measurements already changed.
 | `schedbench` | Scheduler scale and fairness (1 to 32 programs), nice shares, wake-up latency idle and loaded, start-and-reap cost and leaks | Process suite; numbers in [ROADMAP-STATUS](ROADMAP-STATUS.md#phase-1-62--scheduler-and-process-lifecycle) |
 | `iotest` | Block cache hits, misses and read-ahead use for a file read twice | Storage suites |
 | Player lines | Frames presented and dropped, presentation delay, A/V skew | Player suite (`boot1`) |
-| `nettest` | TCP, UDP and DNS through the network daemon | Network suites |
+| `nettest` | TCP, UDP and DNS through the network daemon; per send call, its time as the program sees it | Network suites |
+| `cpu` | The kernel loop: passes, the longest, passes over 50 ms, the slowest phases (total and longest stay); service calls taken and the wait from the call to being taken | `cpu` in a terminal; printed by the firewall suite |
+| `net` | Sends on programs' connections and the time netd took for them | `net` in a terminal; printed by the firewall suite |
+| desktopd's slow-frame note | A frame over 40 ms: where its time went (window bodies, composition, the copy, overlays, in millions of cycles) and which bodies were drawn again | Serial log, any suite |
 
 `perfbase` times with the time-stamp counter, calibrated against the kernel's millisecond clock over 300 ms.
 Each measurement repeats the operation thousands of times and reports the median of five rounds. It prints one
@@ -97,17 +100,32 @@ queues behind whatever save is in progress, including that save's flushes. There
 readers and writers, and no read can overtake a write. Splitting large saves into steps the service can
 interleave, or serving reads of cached blocks without the queue, would shorten the wait.
 
+## Frames and the network path (measured 2026-12-22)
+
+Where a frame's time goes, from desktopd's slow-frame note during the firewall suite's upload (the Terminal and
+Files open, the Terminal's caret and output changing):
+
+| Measurement | Before | After |
+|---|---|---|
+| Terminal body drawn again | about 180 Mcycles | about 70 Mcycles |
+| A frame while the Terminal changes | 90 to 130 ms | 50 to 60 ms |
+
+Nearly all of a frame was the Terminal's body: its rounded background and outline went through the per-pixel
+distance function over the whole 600 x 430 window, twice, and every float operation is slow under emulation.
+`fill_rrect` and `stroke_rrect` now skip the pixels whose coverage is known (fully inside the fill, inside the
+outline's ring), pixel for pixel the same (`rrect_shortcuts_match_per_pixel`). What remains is mostly text.
+
+The network upload is not limited by the link. `nettest upload` (256 KiB to a host sink) takes 3.2 to 4.6 s from
+run to run, in 65 send calls of about 4 KiB. netd takes about 5 ms for each; the rest of a call's 50 to 70 ms is
+the wait for the kernel loop to take it (36 to 54 ms on average), because the kernel loop serves service calls
+between its other work, drawing included. Frames between the adapter and netd, and network calls, are now also
+taken between the loop's slow phases, not once a pass; that did not change the upload time measurably. Serving
+network calls outside the kernel loop (programs to netd directly) is the remaining fix, and it is not done.
+
 ## Not measured yet
 
-- Graphics: frame times of the compositor and the time from a surface commit to presentation. The player
-  measures presentation delay for video only.
-- Network throughput, beyond one number. The firewall suite's `nettest upload` sends 256 KiB to a host sink:
-  about 4.1 s (65 KB/s) without loss, and about the same with 10% of frames dropped, on a ping of 10 ms or less.
-  The link is not the limit. Frames between the adapter's driver and netd move in a pass of the kernel's main
-  loop. netd rings the kernel's doorbell for frames it sends, but a ring-3 driver may not, so a received frame
-  (the ACKs that pace the sender included) waits for the next pass. A pass takes 10 ms when idle and 100 to
-  170 ms while the desktop draws. Sends of 1460 bytes, one service call each, took 7.3 s. Moving the relay out of
-  the main loop is the fix, and it is not done.
+- Graphics: the time from a surface commit to presentation. The player measures presentation delay for video
+  only.
 - Storage throughput (MB/s) for AuraFS reads and writes, and fsync latency.
 - Memory reclaim speed under pressure. The swap suites check correctness, not speed.
 - Any number on real hardware. The [hardware matrix](HARDWARE-MATRIX.md) lists the machines to measure on.

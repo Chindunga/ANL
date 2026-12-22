@@ -3322,6 +3322,15 @@ pub fn deliver_line(pid: u32, line: &str) -> bool {
 #[derive(Clone)]
 pub struct CallReq { pub pid: u32, pub uid: u32, pub data: Vec<u8>, pub token: u64 }
 
+/// Synchronous calls taken by the kernel loop, and the ticks they waited from the call to being taken (total, longest).
+pub static CALLS_TAKEN: AtomicU64 = AtomicU64::new(0);
+pub static CALL_WAIT_TICKS: AtomicU64 = AtomicU64::new(0);
+pub static CALL_WAIT_MAX: AtomicU64 = AtomicU64::new(0);
+fn count_wait(now: u64, at: u64) {
+    let w = now.saturating_sub(at);
+    CALLS_TAKEN.fetch_add(1, Ordering::Relaxed); CALL_WAIT_TICKS.fetch_add(w, Ordering::Relaxed); CALL_WAIT_MAX.fetch_max(w, Ordering::Relaxed);
+}
+
 /// Collects the waiting `call` and `call_async` requests (each is taken once), best rank first (the IO scheduler,
 /// `iosched`): class, then nice, then how long it has waited.
 pub fn take_calls() -> Vec<CallReq> {
@@ -3337,6 +3346,7 @@ pub fn take_calls() -> Vec<CallReq> {
                 for i in 0..len { match sp.translate(ptr + i) { Some(a) => data.push(unsafe { *(a as *const u8) }), None => break } }
             }
             t.taken = true;
+            count_wait(now, t.call_at);
             v.push((crate::iosched::rank(t.prio, t.nice, now.saturating_sub(t.call_at)), CallReq { pid: t.pid, uid: t.uid, data, token: 0 }));
         }
         // Asynchronous requests of processes still alive.
@@ -3349,6 +3359,29 @@ pub fn take_calls() -> Vec<CallReq> {
         }
         crate::iosched::order(&mut v);
         v.into_iter().map(|x| x.1).collect()
+    })
+}
+
+/// Collects the waiting synchronous `call` requests whose call number (first byte) `want` accepts, not those of
+/// `skip`. For calls the kernel loop serves between its slow phases as well (the network's), so a program making
+/// one call after another does not wait a whole pass, drawing included, for each.
+pub fn take_calls_of(want: &dyn Fn(u8) -> bool, skip: u32) -> Vec<CallReq> {
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        let mut v = Vec::new();
+        for t in s.tasks.iter_mut().flatten() {
+            if t.state != State::Call || t.taken || t.on != NONE || t.pid == skip { continue; }
+            let (ptr, len) = (t.req.0, t.req.1.min(8192));
+            let Some(sp) = t.sp() else { continue };
+            let Some(first) = sp.translate(ptr).map(|a| unsafe { *(a as *const u8) }) else { continue };
+            if len == 0 || !want(first) { continue; }
+            let mut data = Vec::new();
+            for i in 0..len { match sp.translate(ptr + i) { Some(a) => data.push(unsafe { *(a as *const u8) }), None => break } }
+            t.taken = true;
+            count_wait(TICKS.load(Ordering::Relaxed), t.call_at);
+            v.push(CallReq { pid: t.pid, uid: t.uid, data, token: 0 });
+        }
+        v
     })
 }
 

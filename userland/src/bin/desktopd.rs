@@ -156,7 +156,17 @@ extern "C" fn run() -> ! {
         }
         let took = uptime_ms() - t0;
         // Slow commands are noted in the kernel log (the kind is the command's first byte).
-        if took >= 40 { Line::new().s("desktopd: command ").u(bytes.first().copied().unwrap_or(0) as u64).s(" took ").u(took).s(" ms").say(); }
+        if took >= 40 {
+            let mut l = Line::new();
+            l.s("desktopd: command ").u(bytes.first().copied().unwrap_or(0) as u64).s(" took ").u(took).s(" ms");
+            // A slow frame: where it went (millions of cycles), bodies, composition, copy, the rest.
+            if bytes.first() == Some(&12) { if let Some(d) = desk.as_ref() {
+                let c = d.render_cycles();
+                l.s(" (Mcycles: bodies ").u(c[0] / 1_000_000).s(", compose ").u(c[1] / 1_000_000).s(", copy ").u(c[2] / 1_000_000).s(", overlays ").u(c[3] / 1_000_000).s(")");
+                for b in d.redrawn() { l.s("; ").s(b); }
+            } }
+            l.say();
+        }
         let mut w = W::new();
         match o { Some(o) => { w.u8(1); o.put(&mut w); } None => { w.u8(0); } }
         let len = w.0.len().min(ipc::OUT_MAX);

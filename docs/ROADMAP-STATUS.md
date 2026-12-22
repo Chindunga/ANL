@@ -1179,7 +1179,7 @@ suite writes each run to `target/perf-latest.txt` and compares it with `docs/evi
 | Work item | Status |
 |---|---|
 | Establish performance baselines before optimization | QEMU tested: `perfbase`, the boot line, `schedbench`; baseline recorded 2026-12-22 |
-| Measure boot, syscall, scheduling, reclaim, storage, IPC, graphics, network | Boot, system calls, scheduling, IPC (pipes, messages, service calls) and memory mapping are measured. Storage and network have correctness suites only. Reclaim speed and graphics frame times are not measured yet |
+| Measure boot, syscall, scheduling, reclaim, storage, IPC, graphics, network | Boot, system calls, scheduling, IPC (pipes, messages, service calls) and memory mapping are measured. Graphics: frame times and where they go (desktopd's slow-frame note), and the kernel loop's phases (`cpu`); a Terminal redraw costs 60% less after it ([PERFORMANCE.md](PERFORMANCE.md#frames-and-the-network-path-measured-2026-12-22)). Network: per-call upload times and netd's share. Storage throughput and reclaim speed are not measured yet |
 | Multi-monitor | Not started (one scan-out; see [GRAPHICS.md](GRAPHICS.md)) |
 | GPU-accelerated composition | Not started; the compositor draws in software |
 | Bluetooth, camera, printing, peripherals | Not started beyond the parallel-port printer path and USB storage, keyboard and mouse |

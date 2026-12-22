@@ -143,18 +143,26 @@ pub fn terminal(cv: &mut Canvas, f: &mut Fonts, t: &TermState, user: &str, accen
     let cols = ((w - 36.0) / adv) as usize;
     let lh = 18.0;
     let rows = ((h - TITLE_H - 22.0) / lh) as usize;
-    // Wrap everything, input line last.
+    // Wrap only the lines that can show: from the newest back until the visible rows and the scroll offset are
+    // covered. The history can hold thousands of lines, and wrapping all of them for every frame (a caret move or
+    // one new line) made each redraw of this window cost more the longer the session ran.
     let mut vis: Vec<(char, String)> = Vec::new();
-    for l in &t.lines {
+    let want = rows + t.scroll;
+    let mut tail: Vec<Vec<(char, String)>> = Vec::new();
+    let mut have = 0;
+    for l in t.lines.iter().rev() {
+        if have >= want { break; }
         let mut chars = l.chars();
         let (st, body) = match l.chars().next() {
             Some(c) if (c as u32) < 0x20 => { chars.next(); (c, chars.as_str()) }
             _ => (' ', l.as_str()),
         };
-        for (i, part) in wrap_mono(body, cols).into_iter().enumerate() {
-            vis.push((if i == 0 { st } else if st == PROMPT { ' ' } else { st }, part));
-        }
+        let parts: Vec<(char, String)> = wrap_mono(body, cols).into_iter().enumerate()
+            .map(|(i, part)| (if i == 0 { st } else if st == PROMPT { ' ' } else { st }, part)).collect();
+        have += parts.len();
+        tail.push(parts);
     }
+    for parts in tail.into_iter().rev() { vis.extend(parts); }
     let input_line = format!("{}{}", t.prompt, t.input);
     let input_rows = wrap_mono(&input_line, cols);
     let total = vis.len() + input_rows.len();

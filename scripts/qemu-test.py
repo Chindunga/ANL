@@ -3850,6 +3850,16 @@ def firewall_smoke():
         b = require(r"nettest: upload of 262144 bytes sent in (\d+) ms \(\d+ wait\(s\) for room\); the sink: ([^\n]*)", k, 60)
         if not re.match(r"got 262144 in \d+ ms whole", b.group(2)): failures.append(f"net: the upload without loss: {b.group(2)}")
         else: print(f"  congestion: the same upload without loss took {b.group(1)} ms")
+        k = q.mark(); q.run("cpu", r"out:   kernel loop \d+ passes")
+        time.sleep(1)
+        for pat in (r"service calls \d+ taken[^\n]*", r"kernel loop [^\n]*"):
+            lp = re.search(pat, log()[k:])
+            if lp: print("  " + lp.group(0))
+        for pat in (r"nettest: \d+ send call[^\n]*", ):
+            mm = re.findall(pat, log()); print("  " + mm[-1]) if mm else None
+        k = q.mark(); q.run("net", r"out:   stack    smoltcp")
+        time.sleep(1); mm = re.search(r"sends    [^\n]*", log()[k:])
+        if mm: print("  " + mm.group(0))
         # Time-outs: with every frame dropped a request gives up within its time; netd keeps running.
         q.run("net", r"out:   stack    smoltcp 0\.12 in netd, pid \d+")
         pid = re.findall(r"in netd, pid (\d+)", log())[-1]

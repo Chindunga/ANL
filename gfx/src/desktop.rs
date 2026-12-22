@@ -17,6 +17,8 @@ use crate::provider::{PermGroup, PromptReq, Answer, Effect, Found, MediaCtl, Pro
 use crate::task_manager::{self, Layout as TaskLayout, View as TaskView};
 use crate::text::Fonts;
 use crate::icons;
+/// Cycles for the render breakdown (`Desktop::render_cycles`).
+fn tsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
 use crate::centre::{self, Centre, Note};
 use crate::theme::*;
 use crate::sysabi::{Errno, SURF_CLIP_MAX, SURF_EV_CLICK, SURF_EV_CLOSED, SURF_EV_FOCUS, SURF_EV_KEY, SURF_EV_POINTER, SURF_EV_SPECIAL, SURF_PTR_DOWN, SURF_PTR_MOVE, SURF_PTR_UP, SURF_KEY_BACKSPACE, SURF_KEY_DOWN, SURF_KEY_ENTER,
@@ -184,6 +186,9 @@ const MIN_W: f32 = 380.0;
 const MIN_H: f32 = 260.0;
 
 pub struct Desktop {
+    prof: [u64; 4],
+    /// The window bodies the last `render` drew again, for the same note.
+    redrawn: Vec<String>,
     pub w: usize,
     pub h: usize,
     pub fonts: Fonts,
@@ -333,7 +338,7 @@ impl Desktop {
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), switcher: None, file_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, accent, clock,
+            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), switcher: None, file_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
             files: FilesState { path: home.clone(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new() },
             notes: NotesState { path: String::new(), text: String::new(), note: String::new(), scroll: 0 },
@@ -450,15 +455,18 @@ impl Desktop {
     /// pixels, or the whole window if it had no body of that size yet.
     fn settle_bodies(&mut self) {
         let mut any = false;
+        self.redrawn.clear();
         for i in 0..self.wins.len() {
             if !self.wins[i].diff { continue; }
             self.wins[i].diff = false;
             if self.wins[i].min { continue; }
             any = true;
+            let t0 = tsc();
             let r = self.wins[i].r;
             let (bw, bh) = (r.w as usize, r.h as usize);
             let old = self.wins[i].body.as_ref().filter(|b| (b.w, b.h) == (bw, bh)).map(|b| b.px.clone());
             self.render_body(i);
+            let t1 = tsc();
             let body = self.wins[i].body.as_ref().unwrap();
             let had = old.is_some();
             if let Some((cw, ch)) = self.comp.body_changed(old.as_deref(), body, r.x as i32, r.y as i32) {
@@ -467,6 +475,7 @@ impl Desktop {
                     self.trace.push(format!("compose: {} body changed in {}x{} of {}x{}", self.wins[i].app.name(), cw, ch, bw, bh));
                 }
             }
+            if self.redrawn.len() < 6 { self.redrawn.push(format!("{} {}+{}", self.wins[i].app.name(), (t1 - t0) / 1_000_000, (tsc() - t1) / 1_000_000)); }
         }
         // Nothing changed anywhere and nothing else asked for composition: the frame stays as it is.
         if any { self.comp.drop_compose_if_undamaged(); }
@@ -3067,9 +3076,16 @@ impl Desktop {
     }
 
     /// Full frame into `back` (pointer included). The damage to present is in [`Desktop::take_damage`].
+    /// Where the last `render` spent its time, in TSC cycles: window bodies redrawn, composition, the copy to
+    /// the back buffer, everything after it (overlays, pointer). For desktopd's note on a slow frame.
+    pub fn render_cycles(&self) -> [u64; 4] { self.prof }
+    pub fn redrawn(&self) -> &[String] { &self.redrawn }
+
     pub fn render(&mut self) -> &Canvas {
+        let t0 = tsc();
         // The sign-in screen is drawn whole.
         if self.locked.is_some() { self.comp.present_full(); } else { self.settle_bodies(); }
+        self.prof = [tsc() - t0, 0, 0, 0];
         let partial = self.comp.partial();
         let (sw, sh) = (self.sprite.w as i32, self.sprite.h as i32);
         if partial && self.toast.is_some() {
@@ -3114,8 +3130,17 @@ impl Desktop {
             self.draw_cursor();
             return;
         }
+        let t0 = tsc();
         if self.comp.needs_compose() { self.compose_under(); }
+        let t1 = tsc();
         self.comp.back.blit_from(&self.comp.under);
+        let t2 = tsc();
+        self.prof[1] = t1 - t0; self.prof[2] = t2 - t1;
+        self.render_overlays();
+        self.prof[3] = tsc() - t2;
+    }
+
+    fn render_overlays(&mut self) {
         if self.find_open {
             let wf = self.w as f32;
             if self.backdrop.is_none() {

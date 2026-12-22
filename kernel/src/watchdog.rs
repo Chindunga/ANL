@@ -43,6 +43,38 @@ pub static AP_STALLS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "test-serial")]
 pub static WEDGE_AP: AtomicU64 = AtomicU64::new(0);
 
+/// Time spent in each phase of the kernel loop (TSC cycles): the total, the longest single stay, and the
+/// number of passes. Measured where each phase begins, so a phase includes any doze inside it.
+static PHASE_TSC: AtomicU64 = AtomicU64::new(0);
+static PHASE_TOTAL: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+static PHASE_MAX: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+static PASSES: AtomicU64 = AtomicU64::new(0);
+/// The longest pass of the loop (cycles), and the passes over 50 ms.
+static PASS_MAX: AtomicU64 = AtomicU64::new(0);
+static PASS_AT: AtomicU64 = AtomicU64::new(0);
+pub static SLOW_PASSES: AtomicU64 = AtomicU64::new(0);
+
+fn charge(next: u8) {
+    let t = crate::entropy::tsc();
+    let prev = PHASE.load(Relaxed) as usize;
+    let at = PHASE_TSC.swap(t, Relaxed);
+    if at != 0 && prev < 13 {
+        let d = t.wrapping_sub(at);
+        PHASE_TOTAL[prev].fetch_add(d, Relaxed);
+        PHASE_MAX[prev].fetch_max(d, Relaxed);
+    }
+    PHASE.store(next, Relaxed);
+}
+
+/// The kernel loop's phases, slowest total first: (name, total ms, longest ms), the passes, the longest pass in
+/// ms and the passes over 50 ms. For `cpu` and the performance notes.
+pub fn phase_times() -> (alloc::vec::Vec<(&'static str, u64, u64)>, u64, u64, u64) {
+    let ms = |c: u64| crate::proc::tsc_us(c) / 1000;
+    let mut v: alloc::vec::Vec<(&'static str, u64, u64)> = (0..13).map(|i| (PHASES[i], ms(PHASE_TOTAL[i].load(Relaxed)), ms(PHASE_MAX[i].load(Relaxed)))).collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    (v, PASSES.load(Relaxed), ms(PASS_MAX.load(Relaxed)), SLOW_PASSES.load(Relaxed))
+}
+
 fn now() -> u64 { TICKS.load(Relaxed) }
 fn name(p: u8) -> &'static str { PHASES.get(p as usize).copied().unwrap_or("?") }
 fn phase_name() -> &'static str { name(PHASE.load(Relaxed)) }
@@ -63,9 +95,17 @@ pub fn pass() {
     if SPIN_FIRED.swap(false, Relaxed) { log(alloc::format!("[ ok ] watchdog: kernel task free again after {} ms busy in {}", spun * 10, name(FIRED_PHASE.load(Relaxed)))); }
     if LOOP_FIRED.swap(false, Relaxed) { log(alloc::format!("[ ok ] watchdog: kernel loop ran again after {} ms in {}", waited * 10, name(FIRED_PHASE.load(Relaxed)))); }
     LOOP_AT.store(t, Relaxed); SPIN_AT.store(t, Relaxed);
-    PHASE.store(INPUT, Relaxed);
+    charge(INPUT);
+    let c = crate::entropy::tsc();
+    let at = PASS_AT.swap(c, Relaxed);
+    if at != 0 {
+        let d = c.wrapping_sub(at);
+        PASSES.fetch_add(1, Relaxed);
+        PASS_MAX.fetch_max(d, Relaxed);
+        if crate::proc::tsc_us(d) > 50_000 { SLOW_PASSES.fetch_add(1, Relaxed); }
+    }
 }
-pub fn phase(p: u8) { PHASE.store(p, Relaxed); }
+pub fn phase(p: u8) { charge(p); }
 /// The kernel task gave CPU 0 up for a while (it is waiting, not spinning).
 pub fn dozed() { SPIN_AT.store(now(), Relaxed); }
 /// A timer tick on an application processor.

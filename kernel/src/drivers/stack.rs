@@ -102,6 +102,8 @@ pub struct Net {
     pub tx_bad: u64,
     /// Requests answered by `netd`, and their total and worst round trip (microseconds).
     pub asked: u64, pub ask_us: u64, pub ask_max_us: u64,
+    /// Sends on programs' connections: how many, and the time netd took to take the bytes (total and longest, us).
+    pub sends: u64, pub send_us: u64, pub send_max_us: u64,
     pid: u32,
     ctl: u64,
     rx_wr: u32, tx_rd: u32, log_rd: u32, fetch_ack: u32, req_seq: u32,
@@ -178,7 +180,7 @@ fn wait_until(pid: u32, ms: u64, mut done: impl FnMut() -> bool) -> bool {
 impl Net {
     pub fn new(nic: UserNic) -> Net {
         let mut n = Net { nic, ip: [0; 4], prefix: 0, router: [0; 4], dns_server: [0; 4], server: [0; 4], lease: None, events: Vec::new(), serve: None,
-            firewall: Firewall::default(), tx_bad: 0, asked: 0, ask_us: 0, ask_max_us: 0, pid: 0, ctl: 0, rx_wr: 0, tx_rd: 0, log_rd: 0, fetch_ack: 0, req_seq: 0, restarts: 0, ended_at: 0, socks: Vec::new(), listens: Vec::new(), injected: alloc::collections::VecDeque::new(), injected_total: 0, socks_opened: 0, static_v4: None, net_dirty: false, impair: 0, impaired: [0; 2], impair_seen: [0; 2] };
+            firewall: Firewall::default(), tx_bad: 0, asked: 0, ask_us: 0, ask_max_us: 0, sends: 0, send_us: 0, send_max_us: 0, pid: 0, ctl: 0, rx_wr: 0, tx_rd: 0, log_rd: 0, fetch_ack: 0, req_seq: 0, restarts: 0, ended_at: 0, socks: Vec::new(), listens: Vec::new(), injected: alloc::collections::VecDeque::new(), injected_total: 0, socks_opened: 0, static_v4: None, net_dirty: false, impair: 0, impaired: [0; 2], impair_seen: [0; 2] };
         if let Err(e) = n.start() {
             // Where initd runs, its netd may not have been started yet: `poll` takes it over when it is.
             if proc::init_managed() { n.events.push(String::from("net: the adapter waits for netd, which initd starts")); }
@@ -408,6 +410,10 @@ impl Net {
         if matches!(op, ipc::OP_DNS_LIST | ipc::OP_DNS_FLUSH) {
             let us = proc::tsc_us(unsafe { core::arch::x86_64::_rdtsc() }.saturating_sub(t0));
             self.asked += 1; self.ask_us += us; self.ask_max_us = self.ask_max_us.max(us);
+        }
+        if op == ipc::OP_SOCK_SEND {
+            let us = proc::tsc_us(unsafe { core::arch::x86_64::_rdtsc() }.saturating_sub(t0));
+            self.sends += 1; self.send_us += us; self.send_max_us = self.send_max_us.max(us);
         }
         let len = (a.resp_len as usize).min(ipc::RESP_MAX);
         let mut data = vec![0u8; len];

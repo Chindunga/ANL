@@ -158,10 +158,14 @@ fn main() -> i32 {
             lines.push_back((now, from, String::from(text)));
         } else if t == "show" || t.starts_with("show ") {
             let want = t[4..].trim().parse::<usize>().unwrap_or(16).min(KEEP);
+            // The asker's mailbox holds a few messages: wait for room while it reads, but at most a second for the
+            // whole answer, so one that does not read cannot hold logd up.
+            let until = uptime_ms() + 1000;
+            let put = |parts: &[&str]| { while !svc::send(from, parts) && uptime_ms() < until { sleep(5); } };
             for (ms, p, l) in lines.iter().skip(lines.len().saturating_sub(want)) {
-                svc::send(from, &["line", &format!("{}", ms), &format!("{}", p), l]);
+                put(&["line", &format!("{}", ms), &format!("{}", p), l]);
             }
-            svc::send(from, &["end", &format!("{}", lines.len()), &format!("{}", dropped)]);
+            put(&["end", &format!("{}", lines.len()), &format!("{}", dropped)]);
         } else if t == "file" {
             // The services log as logd keeps it: its size, the lines written since logd started, and how often
             // the file was moved to services.log.1.

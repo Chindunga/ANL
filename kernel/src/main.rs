@@ -2609,6 +2609,18 @@ fn hotplug_driver(class: u8, subclass: u8, prog_if: u8) -> Option<&'static str> 
     match (class, subclass, prog_if) { (0x01, 0x08, 0x02) => Some("nvme"), _ => None }
 }
 
+/// Between the kernel loop's slow phases: moves frames between the adapter and netd, and serves the programs'
+/// waiting network calls (open, send, receive, close), so a program sending call after call, and the ACKs that
+/// pace a TCP sender, do not each wait a whole pass of the loop (100 ms or more while it draws).
+fn net_between(session: &mut Console) {
+    let Some(n) = session.s.host.hw.nic.as_mut() else { return };
+    n.poll();
+    if n.service().is_none() { return; }
+    let net = |c: u8| matches!(c, sysabi::CALL_NET_OPEN | sysabi::CALL_NET_SEND | sysabi::CALL_NET_RECV | sysabi::CALL_NET_CLOSE);
+    for req in proc::take_calls_of(&net, session.shell) { let _ = serve(session, req); }
+    if let Some(n) = session.s.host.hw.nic.as_mut() { n.poll(); }
+}
+
 /// Brings up the NVMe drive that arrived in `slot` with its own ring-3 driver and mounts its volumes.
 fn hotplug_nvme(s: &mut Sess, slot: &mut hotplug::Slot, vendor: u16, device: u16) -> bool {
     if slot.assign_bar0().is_none() {
@@ -3587,6 +3599,9 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             if shell { let r = desktop.shell_effects(fx, &mut session); bump(r, &mut redraw); }
         }
         watchdog::phase(watchdog::STORAGE);
+        // Frames between the adapter and netd move between the slow phases too, not once a pass: a pass that draws
+        // can take 100 ms or more, and the ACKs that pace a TCP sender would wait for it.
+        net_between(&mut session);
         session.prompt_housekeeping(arch::idt::TICKS.load(Ordering::Relaxed) * 10);
         session.files_housekeeping(arch::idt::TICKS.load(Ordering::Relaxed) * 10);
         // Key rotations of encrypted disks, a few hundred blocks a pass.
@@ -3815,6 +3830,9 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         }
         for l in desktop.take_trace() { if TEST_SERIAL { serial::write_line(&l); } }
         watchdog::phase(watchdog::REDRAW);
+        // Frames between the adapter and netd move between the slow phases too, not once a pass: a pass that draws
+        // can take 100 ms or more, and the ACKs that pace a TCP sender would wait for it.
+        net_between(&mut session);
         // The magnifier follows the pointer: while it is on, a pointer move redraws the whole (enlarged) screen.
         let (zoom, cursor) = (desktop.zoom(), desktop.cursor());
         if video::set_view(zoom, cursor.0, cursor.1) {
@@ -3858,6 +3876,9 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             }
         }
         watchdog::phase(watchdog::MEDIA);
+        // Frames between the adapter and netd move between the slow phases too, not once a pass: a pass that draws
+        // can take 100 ms or more, and the ACKs that pace a TCP sender would wait for it.
+        net_between(&mut session);
         // Media (after this pass's frame, so the pointer is already settled):
         // control requests from the Player, then one playback step.
         {

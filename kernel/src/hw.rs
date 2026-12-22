@@ -223,6 +223,11 @@ impl Hw {
         {
             use core::sync::atomic::Ordering::Relaxed;
             v.push(format!("  watchdog {} kernel stall(s), {} long wait(s), {} CPU stall(s)", crate::watchdog::SPINS.load(Relaxed), crate::watchdog::WAITS.load(Relaxed), crate::watchdog::AP_STALLS.load(Relaxed)));
+            let (n, w, m) = (crate::proc::CALLS_TAKEN.load(Relaxed), crate::proc::CALL_WAIT_TICKS.load(Relaxed), crate::proc::CALL_WAIT_MAX.load(Relaxed));
+            v.push(format!("  service calls {} taken, average {} ms from the call to being taken, longest {} ms", n, if n == 0 { 0 } else { w * 10 / n }, m * 10));
+            let (phases, passes, longest, slow) = crate::watchdog::phase_times();
+            v.push(format!("  kernel loop {} passes, longest {} ms, {} over 50 ms; slowest phases: {}", passes, longest, slow,
+                phases.iter().take(4).map(|p| format!("{} {} ms (longest {} ms)", p.0, p.1, p.2)).collect::<Vec<_>>().join(", ")));
         }
         v
     }
@@ -606,6 +611,7 @@ impl Hw {
                 if n.asked == 0 { String::new() } else { format!("; {} local request(s), average {} us, worst {} us", n.asked, n.ask_us / n.asked, n.ask_max_us) }),
             None => String::from("  stack    netd is not running"),
         });
+        if n.sends > 0 { v.push(format!("  sends    {} on programs' connections, average {} us in netd, longest {} us", n.sends, n.send_us / n.sends, n.send_max_us)); }
         v
     }
 }
