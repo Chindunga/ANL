@@ -42,6 +42,24 @@ jobs:
       - name: Run host test suite
         run: cargo test
 
+  # Roadmap §14.1 static analysis. Clippy's correctness lints (code that is almost certainly wrong) fail the
+  # build; its style lints do not, and rustfmt is not enforced: the code keeps its own dense layout.
+  lint:
+    name: Clippy correctness lints
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Install Rust nightly with clippy
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-20
+          components: rust-src, clippy
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Clippy (correctness lints are errors)
+        run: cargo clippy --workspace --exclude aurora-kernel -- -A clippy::all -D clippy::correctness
+
   kernel-check:
     name: Kernel UEFI compile check
     runs-on: ubuntu-24.04
