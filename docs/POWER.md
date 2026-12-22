@@ -170,10 +170,12 @@ telemetry records (unreadable devices flagged, not invented) and mAh batteries.
   restarted by the kernel around S3.
 - Fan control and active cooling, P-states and C-states deeper than C1: these need ACPI methods with hardware
   access (the embedded controller). The fan mechanism is reported as unsupported.
-- `CanSleep` queries and dark wakes are in the crate but not wired to platform wake sources. The wake source is
-  reported (RTC, power button, input, or unknown) from the PM1 status.
-- The power-domain graph is filled from the kernel's PCI topology (bridges, PCI PM, the driver contract) but is
-  used for reporting only; sleep order is still the kernel's.
+- `CanSleep` queries are unused: every idle sleep starts in powerd. Dark wakes are powerd's judgement of an RTC
+  wake from its own maintenance alarm (host-tested, not exercised in QEMU). The wake source comes from the PM1
+  status: RTC, power button, input, or unknown.
+- The power-domain graph is filled from the kernel's PCI topology. Since protocol 3, powerd decides each
+  device's runtime power state, and the kernel applies it ([POWER-POLICY.md](POWER-POLICY.md#devices-protocol-3)).
+  The S3 sleep order is still the kernel's.
 - Display sleep clears the screen buffer; there is no panel power control (DPMS or backlight) on the current
   display drivers, and the status says so.
 - Batteries and lids: acpid reads them only when the firmware's AML answers without hardware. On most laptops
