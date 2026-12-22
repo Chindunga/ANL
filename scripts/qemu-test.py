@@ -1501,8 +1501,8 @@ def accessibility_walkthrough(q, tag, key, require, pixels):
     key("right", r"reader: Find, button, 3 of 6")
     key("right", r"reader: Settings, button, 4 of 6")
     key("ret", r"wm: focus Settings")
-    require(r"reader: About, tab, selected, 1 of 5")
-    key("tab", r"reader: Permissions, tab, selected, 2 of 5")
+    require(r"reader: About, tab, selected, 1 of 6")
+    key("tab", r"reader: Permissions, tab, selected, 2 of 6")
     key("tab", r"reader: Mode, slider, (Light|Dark), 1 of 3")
     key("right", r"theme: (dark|light)")
     key("left", r"theme: (dark|light)")
@@ -2816,11 +2816,13 @@ def backup_smoke():
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
         q.run("backup", r"out: backups are off")
         q.run("backup to aurora-data correct-horse-battery", r"out: [^\n]*only the admin")
+        q.run("put ~/notes.txt a private note", r"out: wrote")
         q.run("become admin 0000", r"signed in as admin")
         q.run("put /public/plan.txt version one", r"out: wrote")
         q.run("backup to aurora-data correct-horse-battery", r"out: [^\n]*new backups on /media/aurora-data")
         require(r"out: [^\n]*backup \d{4}-\d\d-\d\d \d\d:\d\d: \d+ files \(\d+ new")
         q.run("put /public/plan.txt version two", r"out: wrote")
+        q.run("put ~/admin-note.txt kept by the admin", r"out: wrote")
         n = q.mark(); q.run("backup now", r"out: [^\n]*backup [^\n]*files \((\d+) new, (\d+) unchanged\)")
         m = re.search(r"files \((\d+) new, (\d+) unchanged\)", log()[n:])
         print(f"  second backup: {m.group(1)} new object(s), {m.group(2)} unchanged")
@@ -2832,6 +2834,23 @@ def backup_smoke():
         q.run("read /public/plan.txt", r"out: version two")
         q.run("backup verify", r"out: [^\n]*every snapshot and object opens and matches")
         q.run("backup", r"out:\s+key\s+open")
+        # The graphical restore (roadmap 8.3): Settings > Backups lists the snapshots; Restore home folder
+        # copies the admin's home from the newest one into a new folder and shows it in Files.
+        q.run("rm ~/admin-note.txt")
+        q.run("open settings")
+        time.sleep(1.0)
+        n = q.mark(); q.click(380 + 546 + 50, 84 + 50 + 14); require(r"settings: page Backups", n, 10)
+        require(r"backups: 2 snapshot\(s\) shown", n, 20)
+        time.sleep(0.5); q.shot("backup-settings")
+        n = q.mark(); q.click(380 + 346 + 150, 84 + 218 + 17)
+        require(r"backups: restore home from snapshot 2: done", n, 60)
+        require(r"wm: focus Files", n, 10)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n, 10)
+        q.run("shut files"); q.run("shut settings")
+        n = q.mark(); q.run("ls ~", r"out: [^\n]*Restored-")
+        m = re.search(r"(Restored-[0-9A-Za-z.\-]+)", log()[n:])
+        if not m: failures.append("Settings > Backups: no Restored- folder in the home folder")
+        else: q.run(f"read ~/{m.group(1)}/admin-note.txt", r"out: kept by the admin")
         q.run("sync")
         time.sleep(1)
     finally:
@@ -2892,6 +2911,28 @@ def backup_smoke():
             if r.returncode == 0 or "missing from the store" not in r.stdout or "damaged" not in r.stdout:
                 failures.append(f"tm-verify did not report the missing and the damaged object: {r.stdout or r.stderr}")
             else: print("  tm-verify on a damaged copy:", r.stdout.strip().replace("\n", " | "))
+        # Full-system recovery onto replacement storage (roadmap 8.3): a new system volume rebuilt from the
+        # latest snapshot boots, alice signs in with her PIN and finds her private file, and the admin's
+        # files are back.
+        rebuilt = "target/backup-rebuilt.img"
+        if os.path.exists(rebuilt): os.remove(rebuilt)
+        r = tm("tm-rebuild", dest, st, "latest", rebuilt, "32")
+        print("  tm-rebuild:", (r.stdout or r.stderr).strip().replace("\n", " | "))
+        if r.returncode != 0 or not os.path.exists(rebuilt): failures.append(f"tm-rebuild: {r.stdout or r.stderr}")
+        else:
+            q = Qemu("backup3", DISK=rebuilt)
+            try:
+                require(r"frame: [^\n]*locked=true", 0, 240)
+                q.home()
+                signin(q)
+                n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+                q.run("read ~/notes.txt", r"out: a private note")
+                q.run("become admin 0000", r"signed in as admin")
+                q.run("read /public/plan.txt", r"out: version two")
+                q.run("sync")
+                time.sleep(1)
+            finally:
+                q.quit()
 
 
 def sandbox_smoke():

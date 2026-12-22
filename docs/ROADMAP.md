@@ -287,9 +287,9 @@ Do not treat `Implemented` as equivalent to `Hardware validated`.
 - [x] Add backup integrity verification.
 - [x] Define retention and capacity policies.
 - [x] Support selective file restore.
-- [ ] Add full-system recovery workflows.
-- [ ] Build graphical backup and restore UX.
-- [ ] Test restoration to replacement storage.
+- [x] Add full-system recovery workflows.
+- [x] Build graphical backup and restore UX.
+- [x] Test restoration to replacement storage.
 - [x] Build or document recovery media.
 - [x] Test encrypted backup recovery independently of the installed OS.
 ### Acceptance criteria

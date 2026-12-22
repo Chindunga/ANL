@@ -146,6 +146,18 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         Ok((n, times[n - 1]))
     }
 
+    /// Settings > Backups: the state, the list, a backup now or a restore, for the signed-in person. Setting
+    /// up, the schedule and turning backups off stay in the Terminal (they take a passphrase or change policy).
+    pub fn backup_view(&mut self, args: &str) -> Vec<String> {
+        let a: Vec<&str> = args.split_whitespace().collect();
+        let mut out = Vec::new();
+        match a.first().copied() {
+            None | Some("list" | "now" | "restore") => { let c = self.cred(); self.backup_call(&c, &a, &mut out); }
+            _ => out.push(err("backup", "not available here")),
+        }
+        out
+    }
+
     /// `backup [to|now|every|off|list|show|restore|verify]`.
     pub fn backup_call(&mut self, c: &Cred, a: &[&str], out: &mut Vec<String>) {
         let name = "backup";

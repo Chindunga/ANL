@@ -359,8 +359,25 @@ The backup suite now checks these on the disk the VM wrote:
   the other as damaged.
 
 Already in place: selective restore inside AuroraOS (`backup restore`), retention by thinning, `backup verify`,
-and opening the store on a second boot. Not yet: a graphical restore UI, a full-system restore onto
-replacement storage, and recovery media.
+and opening the store on a second boot.
+
+Since 2026-12-22:
+
+- **Full-system recovery onto replacement storage.** `aurafs tm-rebuild <disk> <store> <n|latest> <new-image>
+  [MiB]` formats a new system volume, adds this build's system files, copies in everything in the snapshot with
+  owners and spheres (accounts, key vaults, settings, every user's files), checks it and writes it as a new file.
+  The procedure is in BOOT-RECOVERY.md. The `backup` suite rebuilds a disk from the backup the VM wrote and boots
+  it as the only disk: alice signs in with her old PIN and reads her private file, and the admin reads theirs.
+  Private files sit unencrypted on the new volume until their owner (or the admin, through escrow) signs in;
+  this is documented, with `disk scrub` for the freed blocks.
+- **Graphical backup and restore.** Settings > Backups shows the state and the snapshots the person may see,
+  with Back up now (admin) and Restore home folder. Restore copies the home folder from the selected snapshot into
+  a new `Restored-<date>-<time>` folder and opens it in Files. It goes through a direct desktop call
+  (`Provider::backup`, call 44) limited to status, list, now and restore. Tested in the `backup` suite: the admin
+  deletes a file, restores the home folder from the page, and reads the file in the restored folder.
+  Screenshot: `docs/evidence/backup-settings.png`.
+- **Recovery media**: the installer image with the host tool (BOOT-RECOVERY.md), as before. There is no
+  bootable restore environment that runs `tm-rebuild` without a second machine.
 
 ## Phase 4 §9.1 — Device lifecycle
 

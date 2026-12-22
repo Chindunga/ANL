@@ -633,8 +633,21 @@ Tested in QEMU:
 
 Limits:
 - Whole files only: a changed file is stored again in full.
-- No graphical app yet; the shell commands above are the interface.
 - If the backup disk fills, the run fails and says so; old snapshots are not removed early to make room.
+
+**Settings > Backups** is the graphical side. It shows the state (`backup`) and the snapshots the person may
+see, newest first, with two buttons:
+- **Back up now** (admin).
+- **Restore home folder** copies the signed-in person's home folder, as it was in the selected snapshot, into
+  a new folder `Restored-<date>-<time>` inside it, then opens that folder in Files. Nothing is overwritten. From
+  there the person moves back what they want with Files.
+
+The page asks the session directly (`Provider::backup`, desktop call 44), and only `backup`, `list`, `now` and
+`restore` are accepted there. Setting backups up, the schedule and `off` take a passphrase or change policy,
+so they stay in the Terminal.
+
+**A whole system onto new storage.** `aurafs tm-rebuild` builds a new system volume from a snapshot on another
+machine. [BOOT-RECOVERY.md](BOOT-RECOVERY.md) has the procedure.
 
 Tested: `aush` and `vfs` host tests, and QEMU `backup`. In QEMU, a file was changed between two runs: 2 new objects and 26 unchanged. An older version was restored to a new path. `verify` found every object intact, and the raw disk image held no plaintext. After a restart the key stayed closed until `become admin`, which reopened it without the passphrase, and a restore from the second snapshot gave the newer version.
 

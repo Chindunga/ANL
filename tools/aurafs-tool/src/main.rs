@@ -336,8 +336,56 @@ fn main() {
             if n == 0 && !items.iter().any(|i| i.path == want) { die(format!("{want}: not in snapshot {}", a[4])); }
             println!("restored {n} file(s) from the snapshot of {} to {}", time(t), dest.display());
         }
+        (Some("tm-rebuild"), Some(img)) if a.len() == 6 || a.len() == 7 => {
+            // Full-system recovery onto replacement storage: a new AuraFS volume with the system files of this
+            // build, then everything the snapshot holds (accounts and their key vaults, settings, every
+            // user's files), with the owners and spheres it had.
+            let (mut v, s) = store(img, &a[3]);
+            let times = s.snapshots(&mut *v).unwrap_or_else(|e| die(e.as_str()));
+            let t = match a[4].as_str() {
+                "latest" => *times.last().unwrap_or_else(|| die("the store holds no snapshots")),
+                n => *n.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| times.get(i)).unwrap_or_else(|| die(format!("no snapshot {n} (see tm-list)"))),
+            };
+            let mut items = s.load(&mut *v, t).unwrap_or_else(|e| die(e.as_str()));
+            items.sort_by(|x, y| x.path.cmp(&y.path));
+            let need: u64 = items.iter().filter(|i| !i.dir).map(|i| i.size).sum();
+            let mib: usize = a.get(6).map(|m| m.parse().unwrap_or_else(|_| die("size must be a number of MiB"))).unwrap_or(32);
+            if (need as usize) > mib * 1024 * 1024 / 2 { die(format!("{mib} MiB is too small for {need} bytes of files; give a larger size")); }
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            let disk = RamDisk::new(mib.checked_mul(1024 * 1024 / BLOCK).unwrap_or_else(|| die("image too large")));
+            let mut fs = AuraFs::format_with_compression(disk, "Aurora Disk", now, aurora_crypto::rng::u64(), Compression::None)
+                .unwrap_or_else(|e| die(format!("format: {e:?}")));
+            aush::seed::populate(&mut fs, None).unwrap_or_else(|e| die(format!("seed: {e:?}")));
+            let (mut files, mut dirs, mut private) = (0u32, 0u32, 0u32);
+            for item in items.iter().filter(|i| i.path != "/") {
+                let rel = item.path.trim_start_matches('/');
+                if rel.split('/').any(|c| c.is_empty() || c == "." || c == "..") { die(format!("refusing unsafe path {:?} in the snapshot", item.path)); }
+                if item.dir {
+                    match fs.provision_dir(&item.path, item.owner, item.sphere) {
+                        Ok(()) => dirs += 1,
+                        Err(aurafs::FsError::Exists) => {}
+                        Err(e) => die(format!("{}: {}", item.path, e.as_str())),
+                    }
+                    continue;
+                }
+                let data = s.read(&mut *v, item).unwrap_or_else(|e| die(format!("{}: {}", item.path, e.as_str())));
+                // A file the system seeded (a default setting) gives way to the one in the backup.
+                if fs.stat(k, &item.path).is_ok() { fs.remove(k, &item.path).unwrap_or_else(|e| die(format!("{}: {}", item.path, e.as_str()))); }
+                fs.provision_file(&item.path, item.owner, item.sphere, aurafs::NodeKind::File, &data)
+                    .unwrap_or_else(|e| die(format!("{}: {}", item.path, e.as_str())));
+                files += 1;
+                if item.sphere == aurafs::Sphere::Private { private += 1; }
+            }
+            fs.sync().unwrap_or_else(|e| die(format!("sync: {e:?}")));
+            check(&mut fs, "rebuilt volume");
+            save_new(&a[5], &fs.into_device().into_bytes());
+            println!("rebuilt {} from the snapshot of {}: {files} file(s), {dirs} folder(s)", a[5], time(t));
+            if private > 0 {
+                println!("note: {private} private file(s) are stored unencrypted until their owner signs in (the admin's sign-in seals every escrowed account); keep the image private until then");
+            }
+        }
         _ => {
-            eprintln!("usage: aurafs <command> <img> [arguments]\n  mkfs|ls|cat|get|raw|tree|df|check|recover\n  snapshots|snapshot-create|snapshot-delete|snapshot-ls|snapshot-get|snapshot-gc|snapshot-restore|reflink\n  backup-keygen <new-key>\n  backup-seal|backup-open <source> <new-output> <key-file>\n  tm-stores <disk>; tm-list|tm-verify <disk> <store>; tm-restore <disk> <store> <n|latest> <path> <new-dir>");
+            eprintln!("usage: aurafs <command> <img> [arguments]\n  mkfs|ls|cat|get|raw|tree|df|check|recover\n  snapshots|snapshot-create|snapshot-delete|snapshot-ls|snapshot-get|snapshot-gc|snapshot-restore|reflink\n  backup-keygen <new-key>\n  backup-seal|backup-open <source> <new-output> <key-file>\n  tm-stores <disk>; tm-list|tm-verify <disk> <store>; tm-restore <disk> <store> <n|latest> <path> <new-dir>\n  tm-rebuild <disk> <store> <n|latest> <new-image> [MiB]");
             exit(2)
         }
     }

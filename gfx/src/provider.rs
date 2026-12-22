@@ -191,6 +191,9 @@ pub trait Provider {
     /// Settings > Status: how the network, storage, updates and backups are doing, each with what to do about a
     /// problem (empty when the host has nothing to say).
     fn health(&mut self) -> Vec<Health> { Vec::new() }
+    /// Settings > Backups: `backup` with these arguments (none, `list`, `now`, or `restore ...`), answered at
+    /// once, as the signed-in person; the output lines as the Terminal would show them.
+    fn backup(&mut self, _args: &str) -> Vec<String> { Vec::new() }
     /// e.g. "27.4 MiB free on Aurora Disk"
     fn free_text(&mut self) -> String;
     /// Free space on the disk holding `path` (defaults to the root disk).

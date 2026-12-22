@@ -681,7 +681,9 @@ pub fn notes(cv: &mut Canvas, f: &mut Fonts, s: &NotesState, user: &str, acc: Co
 #[derive(Default)]
 pub struct SettingsState { pub rows: Vec<(String, String)>, pub page: usize, pub perms: crate::sysui::PermsState, pub look: crate::sysui::LookState, pub health: Vec<crate::provider::Health>,
     /// Settings > Accessibility: its rows and the one the keyboard is on.
-    pub access: Vec<crate::sysui::AccessRow>, pub access_sel: usize }
+    pub access: Vec<crate::sysui::AccessRow>, pub access_sel: usize,
+    /// Settings > Backups.
+    pub backups: crate::sysui::BackupsState }
 
 pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, admin: bool, acc: Color, pal: &Pal) {
     let (w, h) = (cv.w as f32, cv.h as f32);
@@ -696,6 +698,7 @@ pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, admin: bool, 
     if s.page == 2 { crate::sysui::appearance(cv, f, &s.look, pal.dark, acc, pal); return; }
     if s.page == 3 { crate::sysui::status(cv, f, &s.health, acc, pal); return; }
     if s.page == 4 { crate::sysui::accessibility(cv, f, &s.access, s.access_sel, acc, pal); return; }
+    if s.page == 5 { crate::sysui::backups(cv, f, &s.backups, admin, acc, pal); return; }
     let top = TITLE_H + 38.0;
 
     // Hero card.
@@ -883,6 +886,18 @@ mod term_tests {
     extern crate std;
 
     fn typed(t: &mut TermState, s: &str) { for c in s.chars() { t.edit(Key::Char(c)); } }
+
+    #[test]
+    fn backup_list_rows_are_read_newest_first() {
+        use crate::sysui::BackupsState;
+        let lines: Vec<String> = ["   #  time                files       size", "   1  2026-12-22 11:29       48     1.2 MiB", "   2  2026-12-22 12:29       50     1.3 MiB", "   3  2026-12-22 13:29 damaged", "  no snapshots yet"]
+            .iter().map(|s| String::from(*s)).collect();
+        let v = BackupsState::parse_list(&lines);
+        assert_eq!(v.len(), 3);
+        assert_eq!((v[0].n, v[0].files.as_str()), (3, "damaged"));
+        assert_eq!((v[1].n, v[1].when.as_str(), v[1].files.as_str(), v[1].size.as_str()), (2, "2026-12-22 12:29", "50", "1.3 MiB"));
+        assert_eq!(v[2].n, 1);
+    }
 
     #[test]
     fn line_editing_moves_the_cursor_and_cuts() {

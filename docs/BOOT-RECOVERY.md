@@ -145,6 +145,43 @@ same-length modified kernel and verifies recovery of the AuraFS primary
 header on the scratch root disk. This does not establish physical TPM,
 firmware, or storage behavior.
 
+## Recover a whole system from a backup onto new storage
+
+When the system disk has failed or the installation no longer boots, the backup disk and its passphrase are
+enough to make a new system disk. On another machine with this repository:
+
+```sh
+export AURAFS_BACKUP_PASSPHRASE='the passphrase given to `backup to`'
+cargo run --locked -p aurafs-tool --bin aurafs -- tm-stores backup-disk.img
+cargo run --locked -p aurafs-tool --bin aurafs -- tm-verify backup-disk.img <store>
+cargo run --locked -p aurafs-tool --bin aurafs -- tm-list backup-disk.img <store>
+cargo run --locked -p aurafs-tool --bin aurafs -- tm-rebuild backup-disk.img <store> latest new-system.img 512
+```
+
+`backup-disk.img` is an image of the backup disk, or the disk device itself, read only. `tm-rebuild` takes a
+snapshot number from `tm-list` or `latest`, and a size in MiB (32 by default). It:
+
+1. formats a new AuraFS volume and puts this build's system files on it (the folders backups skip, such as
+   `/bin` and `/System`);
+2. copies every folder and file of the snapshot onto it with the owner and sphere each had. That includes
+   `/etc`, so the accounts, their PINs and key vaults, the settings and the backup configuration come back;
+3. checks the new volume and writes it to a new file (an existing file is never overwritten).
+
+Write `new-system.img` to the replacement disk's AuraFS partition (or use it as the whole disk in a VM) and
+boot. Each person signs in with the PIN they had. The backup key reopens when the admin signs in, so backups go
+on to the same store.
+
+Limits:
+- Private files are written unencrypted, because the tool has no account keys. Each is sealed again when its
+  owner signs in, and the admin's sign-in seals every account escrowed to the admin. Until then keep the image
+  and the new disk private. The blocks that held the unencrypted copies are freed, not erased: run
+  `disk scrub` as the admin (it overwrites free space) if the disk will leave your hands.
+- Full-disk encryption of the old volume is not carried over. Turn it on again on the new disk.
+- Files changed since the snapshot are lost, like with any restore.
+
+The QEMU `backup` suite does this end to end: it rebuilds a system disk from the backup that the VM wrote,
+boots it, signs alice in with her PIN, reads her private file, and reads the admin's file.
+
 ## Check or recover an AuraFS image offline
 
 Shut down or unmount the source first. Use a private, regular image copy of the

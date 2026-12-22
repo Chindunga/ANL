@@ -2092,6 +2092,48 @@ impl Desktop {
         }
     }
 
+    /// Settings > Backups asks the backup service again each time it is shown.
+    fn refresh_backups(&mut self, p: &mut dyn Provider) {
+        let plain = |r: Vec<String>| -> Vec<String> { r.iter().map(|l| crate::provider::style::strip(l)).collect() };
+        let status = plain(p.backup(""));
+        let list = plain(p.backup("list"));
+        let b = &mut self.settings.backups;
+        b.status = status;
+        b.snaps = sysui::BackupsState::parse_list(&list);
+        b.sel = b.sel.min(b.snaps.len().saturating_sub(1));
+        b.msg = if b.snaps.is_empty() { list.iter().find(|l| l.contains("error") || l.contains("closed") || l.contains("not connected") || l.contains("off")).cloned().unwrap_or_default() } else { String::new() };
+        b.msg_ok = false;
+        self.trace.push(format!("backups: {} snapshot(s) shown", b.snaps.len()));
+        self.mark_content(App::Settings);
+    }
+
+    fn backup_now(&mut self, p: &mut dyn Provider) {
+        if !self.admin { self.settings.backups.msg = String::from("Only the admin runs backups."); self.settings.backups.msg_ok = false; self.mark_content(App::Settings); return; }
+        let lines: Vec<String> = p.backup("now").iter().map(|l| crate::provider::style::strip(l)).collect();
+        let text = lines.join(" ");
+        self.refresh_backups(p);
+        let ok = text.contains("backup ") && !text.contains("error");
+        self.trace.push(format!("backups: back up now: {}", if ok { "done" } else { "failed" }));
+        self.settings.backups.msg = text;
+        self.settings.backups.msg_ok = ok;
+    }
+
+    /// Restores the signed-in person's home folder from the selected snapshot into a new folder inside it, then
+    /// shows that folder in Files. Nothing is overwritten.
+    fn backup_restore_home(&mut self, p: &mut dyn Provider) {
+        let Some(sn) = self.settings.backups.snaps.get(self.settings.backups.sel).cloned() else { return };
+        let stamp: String = sn.when.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else if c == ':' { '.' } else { '-' }).collect();
+        let to = Self::join(&self.home, &format!("Restored-{}", stamp));
+        let lines: Vec<String> = p.backup(&format!("restore {} {} to {}", self.home, sn.n, to)).iter().map(|l| crate::provider::style::strip(l)).collect();
+        let text = lines.join(" ");
+        let ok = text.contains("restored to");
+        self.trace.push(format!("backups: restore home from snapshot {}: {}", sn.n, if ok { "done" } else { "failed" }));
+        self.settings.backups.msg = text;
+        self.settings.backups.msg_ok = ok;
+        self.mark_content(App::Settings);
+        if ok { self.navigate(&to, p); self.ensure_open(App::Files, p); }
+    }
+
     /// Settings > Status asks the system again each time it is shown.
     fn refresh_health(&mut self, p: &mut dyn Provider) {
         self.settings.health = p.health();
@@ -2107,12 +2149,29 @@ impl Desktop {
                 if i == 1 { self.refresh_perms(p, None); }
                 if i == 2 { self.ensure_thumbs(); }
                 if i == 3 { self.refresh_health(p); }
+                if i == 5 { self.refresh_backups(p); }
                 self.trace.push(format!("settings: page {}", sysui::SETTINGS_PAGES[i]));
                 self.mark_content(App::Settings);
                 return;
             }
         }
         if self.settings.page == 2 { self.look_click(lx, ly); return; }
+        if self.settings.page == 5 {
+            let (now, restore) = sysui::backup_buttons(r.w);
+            if now.contains(lx, ly) { self.backup_now(p); return; }
+            if restore.contains(lx, ly) { self.backup_restore_home(p); return; }
+            let first = self.settings.backups.sel.saturating_sub(sysui::snap_capacity(r.h).saturating_sub(1));
+            for slot in 0..sysui::snap_capacity(r.h) {
+                let i = first + slot;
+                if i < self.settings.backups.snaps.len() && sysui::snap_row_rect(r.w, slot).contains(lx, ly) {
+                    self.settings.backups.sel = i;
+                    self.trace.push(format!("backups: snapshot {}", self.settings.backups.snaps[i].n));
+                    self.mark_content(App::Settings);
+                    return;
+                }
+            }
+            return;
+        }
         if self.settings.page == 4 {
             for i in 0..self.settings.access.len() {
                 if sysui::access_row_rect(r.w, i).contains(lx, ly) { self.settings.access_sel = i; self.access_change(i, 1, p); return; }
@@ -2209,11 +2268,26 @@ impl Desktop {
             if self.settings.page == 1 { self.refresh_perms(p, None); }
             if self.settings.page == 2 { self.ensure_thumbs(); }
             if self.settings.page == 3 { self.refresh_health(p); }
+            if self.settings.page == 5 { self.refresh_backups(p); }
             self.trace.push(format!("settings: page {}", sysui::SETTINGS_PAGES[self.settings.page]));
             self.mark_content(App::Settings);
             return Redraw::Full;
         }
         if self.settings.page == 2 { return self.look_key(k); }
+        if self.settings.page == 5 {
+            let b = &mut self.settings.backups;
+            let n = b.snaps.len();
+            match k {
+                Key::Up => b.sel = b.sel.saturating_sub(1),
+                Key::Down => b.sel = (b.sel + 1).min(n.saturating_sub(1)),
+                Key::Home => b.sel = 0,
+                Key::End => b.sel = n.saturating_sub(1),
+                Key::Enter => { self.backup_restore_home(p); return Redraw::Full; }
+                _ => return Redraw::None,
+            }
+            self.mark_content(App::Settings);
+            return Redraw::Full;
+        }
         if self.settings.page == 4 {
             let n = self.settings.access.len();
             match k {
@@ -2511,7 +2585,7 @@ impl Desktop {
                     let pages = sysui::SETTINGS_PAGES.len();
                     for (i, pg) in sysui::SETTINGS_PAGES.iter().enumerate() {
                         let on = i == self.settings.page;
-                        let st = if on { SELECTED } else { 0 } | if on && focused && i != 4 && i != 2 { FOCUSED } else { 0 };
+                        let st = if on { SELECTED } else { 0 } | if on && focused && i != 4 && i != 2 && !(i == 5 && !self.settings.backups.snaps.is_empty()) { FOCUSED } else { 0 };
                         let _ = pg;
                         win = win.child(Node::new(Role::Tab, crate::theme::page_name(i), sysui::settings_tab(i)).pos(i, pages).states(st));
                     }
@@ -2520,6 +2594,17 @@ impl Desktop {
                         let vals = [String::from(if self.dark { "Dark" } else { "Light" }), String::from(WALLPAPERS[lk.wall]), String::from(lk.accent.map_or("Auto", |a| PRISM[a].0))];
                         for (i, (name, v)) in ["Mode", "Wallpaper", "Accent"].iter().zip(vals).enumerate() {
                             win = win.child(Node::new(Role::Slider, *name, w.r).value(v).pos(i, 3).states(if focused && lk.sel == i { FOCUSED } else { 0 }));
+                        }
+                    }
+                    if self.settings.page == 5 {
+                        let b = &self.settings.backups;
+                        let (now, restore) = sysui::backup_buttons(w.r.w);
+                        win = win.child(Node::new(Role::Button, "Back up now", now));
+                        win = win.child(Node::new(Role::Button, "Restore home folder", restore));
+                        let k = b.snaps.len();
+                        for (i, sn) in b.snaps.iter().enumerate() {
+                            let st = if i == b.sel { SELECTED | if focused { FOCUSED } else { 0 } } else { 0 };
+                            win = win.child(Node::new(Role::ListItem, format!("Snapshot {}, {}", sn.n, sn.when), w.r).value(format!("{} files", sn.files)).pos(i, k).states(st));
                         }
                     }
                     if self.settings.page == 4 {

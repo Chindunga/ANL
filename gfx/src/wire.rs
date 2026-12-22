@@ -313,6 +313,7 @@ calls! {
     41 mut job_control(stop: bool => bool) -> usize;
     42 mut health() -> Vec<Health>;
     43 mut pkg_history() -> Vec<String>;
+    44 mut backup(args: &str => String) -> Vec<String>;
 }
 
 /// The command words whose arguments the Terminal never echoes or keeps (PINs, passphrases). A private
