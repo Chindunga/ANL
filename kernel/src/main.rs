@@ -368,7 +368,7 @@ fn start_storage(drivers: &mut udrv::Drivers, pci: &mut [drivers::pci::Dev], log
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 96] = [
+static PROGRAMS: [(&str, &[u8]); 97] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -432,6 +432,7 @@ static PROGRAMS: [(&str, &[u8]); 96] = [
     ("surfdemo", include_bytes!("../../target/signed/surfdemo")),
     ("sdkdemo", include_bytes!("../../target/signed/sdkdemo")),
     ("schedbench", include_bytes!("../../target/signed/schedbench")),
+    ("perfbase", include_bytes!("../../target/signed/perfbase")),
     ("escapekid", include_bytes!("../../target/signed/escapekid")),
     ("timetest", include_bytes!("../../target/signed/timetest")),
     ("timekid", include_bytes!("../../target/signed/timekid")),
@@ -3021,6 +3022,8 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     }
     fb.present(desktop.render(&mut session).0);
     { let (u, _) = heap::stats(); serial::write_line(&format!("[ ok ] First frame presented ({} KiB of kernel heap in use, {} KiB of it block cache)", u / 1024, BC_BLOCKS.load(Ordering::Relaxed) as usize * aurafs::BLOCK / 1024)); }
+    // Boot time for the performance baseline: from the kernel's first timer tick to the first frame.
+    serial::write_line(&format!("[info] boot: first frame after {} ms of kernel uptime", arch::idt::TICKS.load(Ordering::Relaxed) * 10));
     for l in desktop.take_trace() { if TEST_SERIAL { serial::write_line(&l); } }
 
     // 7. Event loop: sleep until an interrupt, then route input.

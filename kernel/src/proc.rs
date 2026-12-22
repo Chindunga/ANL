@@ -311,6 +311,14 @@ fn ready_for_cpu0() -> bool {
 }
 /// The kernel wants CPU 0 back (a doorbell or its tick).
 fn kernel_wants_cpu0() { KDOZE.store(false, Ordering::Release); }
+/// A request the kernel task serves (memory, spawn, file): rings its doorbell so the request is served now, not
+/// at the next timer tick. The caller blocks until then, so a program cannot ring it faster than it is served.
+/// Measured by `perfbase` (mmap and unmap of 1 MiB: 20 ms, two ticks, before this).
+fn ask_kernel() {
+    BELL.store(true, Ordering::Release);
+    kernel_wants_cpu0();
+    smp::wake_bsp();
+}
 /// Account of the service manager and the services it starts ("system").
 pub const SERVICE_UID: u32 = 901;
 /// Pid of the running service manager (initd), 0 when none. Nobody may end it.
@@ -1298,6 +1306,8 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             t.taken = false;
             t.call_at = TICKS.load(Ordering::Relaxed);
             t.state = if f.rax == SYS_READ { State::Input } else { State::Call };
+            // A call is served by the kernel task: wake it (a console read waits for a key anyway).
+            if f.rax == SYS_CALL { ask_kernel(); }
             f.rax = 0;
             switch(&mut s, cpu, rsp)
         }
@@ -1369,6 +1379,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             t.svc = 0;
             t.taken = false;
             t.state = State::Grow;
+            ask_kernel();
             f.rax = 0;
             switch(&mut s, cpu, rsp)
         }
@@ -1722,6 +1733,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             t.svc = 1;
             t.taken = false;
             t.state = State::Grow;
+            ask_kernel();
             f.rax = 0;
             switch(&mut s, cpu, rsp)
         }
@@ -1753,6 +1765,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             t.svc = if exec { 20 } else { 2 };
             t.taken = false;
             t.state = State::Grow;
+            ask_kernel();
             f.rax = 0;
             switch(&mut s, cpu, rsp)
         }
@@ -1786,6 +1799,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             t.svc = 3;
             t.taken = false;
             t.state = State::Grow;
+            ask_kernel();
             f.rax = 0;
             switch(&mut s, cpu, rsp)
         }
@@ -1906,6 +1920,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             t.svc = 11;
             t.taken = false;
             t.state = State::Grow;
+            ask_kernel();
             f.rax = 0;
             switch(&mut s, cpu, rsp)
         }
@@ -2064,6 +2079,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             t.svc = match nr { sysabi::SYS_MMAP => 4, sysabi::SYS_MUNMAP => 5, sysabi::SYS_MPROTECT => 6, sysabi::SYS_SHM_OPEN => 7, sysabi::SYS_PAGEOUT => 10, _ => 8 };
             t.taken = false;
             t.state = State::Grow;
+            ask_kernel();
             f.rax = 0;
             switch(&mut s, cpu, rsp)
         }

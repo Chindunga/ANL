@@ -1,0 +1,80 @@
+# Performance baselines
+
+Roadmap §13: measure before optimizing, and track regressions over time. This page says what is measured, how,
+the numbers today, and what the measurements already changed.
+
+## How to measure
+
+| Tool | What it measures | Where it runs |
+|---|---|---|
+| `perfbase` | System call, yield, pipe round trip and throughput, message round trip, demand-paging fault, mmap and unmap, one call to the system service | Process suite (`scripts/qemu-test.py`, workflow `process`), or `run perfbase` in a terminal |
+| Boot line | `boot: first frame after N ms of kernel uptime` on the serial log, every boot | Every suite |
+| `schedbench` | Scheduler scale and fairness (1 to 32 programs), nice shares, wake-up latency idle and loaded, start-and-reap cost and leaks | Process suite; numbers in [ROADMAP-STATUS](ROADMAP-STATUS.md#phase-1-62--scheduler-and-process-lifecycle) |
+| `iotest` | Block cache hits, misses and read-ahead use for a file read twice | Storage suites |
+| Player lines | Frames presented and dropped, presentation delay, A/V skew | Player suite (`boot1`) |
+| `nettest` | TCP, UDP and DNS through the network daemon | Network suites |
+
+`perfbase` times with the time-stamp counter, calibrated against the kernel's millisecond clock over 300 ms.
+Each measurement repeats the operation thousands of times and reports the median of five rounds. It prints one
+line per measurement, `perf: <key> <value> <unit>`.
+
+The process suite writes these lines (and the boot time) to `target/perf-latest.txt`. It then runs
+`scripts/perf-compare.py` against the recorded baseline, [`docs/evidence/perf-baseline.txt`](evidence/perf-baseline.txt),
+and prints the comparison:
+
+```
+python3 scripts/perf-compare.py                    # target/perf-latest.txt against the baseline
+python3 scripts/perf-compare.py run.txt base.txt   # any two runs
+python3 scripts/perf-compare.py --record           # accept the latest run as the new baseline
+```
+
+A time more than twice its baseline, or a rate under half, is reported as `REGRESSED` and the script exits 1.
+The suite reports this but does not fail on it, because QEMU timing depends on the host: the same build has
+varied by up to 1.6x between runs. A whole 10 ms timer tick added to a path is a 2.5x to 1000x change, so the
+comparison still catches it. Record a new baseline only for an intended change, and say why in the commit.
+
+## Numbers today
+
+Software-emulated (TCG) QEMU, 2 CPUs, 1 GiB, Linux host with 4 CPUs, 2026-12-22. Absolute values are what
+emulation costs. They are not hardware numbers, and are meaningful only next to each other and over time.
+
+| Measurement | Value | Notes |
+|---|---|---|
+| `syscall` | 4.2 µs | The cheapest call through the system-call path (uptime). The time page answers the same question with no call |
+| `yield` | 6.0 µs | Giving up the CPU with nothing else ready |
+| `pipe.rtt` | 21.8 µs | 64 bytes written to a pipe and read back |
+| `pipe.mbps` | 11 MB/s | 16 MiB through a pipe in 16 KiB writes |
+| `msg.rtt` | 12.5 µs | A 64-byte message to oneself and back |
+| `fault` | 24.6 µs per page | First touch of anonymous memory, 2048 pages |
+| `mmap` | 4.7 ms | Map and unmap 1 MiB. Served by the kernel task (see below) |
+| `service` | 1.5 ms | One call to the system service (the session summary) |
+| `boot` | 12.4 s | Kernel uptime at the first frame (firmware time not included) |
+
+## What the measurements changed
+
+**Requests wait for the kernel task's next turn, not for the timer.** Memory requests (mmap, munmap,
+mprotect, heap growth, shared memory), spawn, threads, msync and every call to the system service are served
+by the kernel task on CPU 0. That task dozed until the next 10 ms timer tick unless a server rang its doorbell,
+and these requests did not ring it. Each request therefore waited for a tick:
+
+| Measurement | Before | After |
+|---|---|---|
+| `service` | 10.2 ms | 1.5 ms (6.6x faster) |
+| `mmap` (map plus unmap) | 20.3 ms | 4.7 ms (4.3x) |
+
+Now a request rings the doorbell as it blocks (`ask_kernel` in `kernel/src/proc.rs`). The caller waits until
+the request is served, so a program cannot ring the doorbell faster than the kernel answers. `schedbench`
+fairness, nice shares and wake-up latency are unchanged.
+
+The time left is one pass of the kernel task's loop. Memory requests come late in the pass, after storage,
+desktop and power work. Serving them earlier in the pass, or moving them off the kernel task, is the next
+step. This is why the `mmap` number is still in milliseconds.
+
+## Not measured yet
+
+- Graphics: frame times of the compositor and the time from a surface commit to presentation. The player
+  measures presentation delay for video only.
+- Network throughput beyond `nettest`'s correctness checks.
+- Storage throughput (MB/s) for AuraFS reads and writes, and fsync latency.
+- Memory reclaim speed under pressure. The swap suites check correctness, not speed.
+- Any number on real hardware. The [hardware matrix](HARDWARE-MATRIX.md) lists the machines to measure on.

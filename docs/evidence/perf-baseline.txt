@@ -1,0 +1,12 @@
+# AuroraOS performance baseline: QEMU, 2 CPUs, 1 GiB, written by scripts/perf-compare.py --record
+# host: Linux x86_64, 4 CPUs
+tsc 2101 MHz
+syscall 4222 ns
+yield 5989 ns
+pipe.rtt 21806 ns
+pipe.mbps 11 MB/s
+msg.rtt 12481 ns
+fault 24647 ns
+mmap 4727643 ns
+service 1541123 ns
+boot 12380 ms

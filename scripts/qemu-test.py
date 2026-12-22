@@ -1984,6 +1984,17 @@ def process_smoke():
                     r"schedbench: wake-up late by \(\d+ spinners\)", r"schedbench: lifecycle 100 programs, 100 exited cleanly",
                     r"schedbench: done, 0 problems ok"]:
             require(pat, n)
+        # Performance baselines (roadmap §13), after the scheduler measurements so neither disturbs the other:
+        # printed, kept in target/perf-latest.txt, compared with the baseline by scripts/perf-compare.py.
+        n = q.mark(); q.run("run perfbase"); require(r"perfbase: done, 0 problems ok", n, 120)
+        perf = re.findall(r"perf: ([^\n]*)", log()[n:])
+        boot = re.search(r"boot: first frame after (\d+) ms", log())
+        if boot: perf.append(f"boot {boot.group(1)} ms")
+        for l in perf: print("  perf: " + l)
+        with open(os.path.join("target", "perf-latest.txt"), "w") as fh: fh.write("\n".join(perf) + "\n")
+        # Reported, not enforced: QEMU timing moves with the host (see docs/PERFORMANCE.md).
+        cmp = subprocess.run([sys.executable, "scripts/perf-compare.py"], capture_output=True, text=True)
+        for l in cmp.stdout.splitlines(): print("  " + l)
         time.sleep(0.5); q.shot("process-model")
     finally:
         q.quit()

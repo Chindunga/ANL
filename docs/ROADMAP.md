@@ -539,7 +539,7 @@ System-level priorities are:
 **Purpose:** Improve capability and efficiency after reliability gates are met.
 
 ### Work items
-- [ ] Establish performance baselines before optimization.
+- [x] Establish performance baselines before optimization.
 - [ ] Measure boot time, syscall latency, scheduling, memory reclaim, storage, IPC, graphics, and network performance.
 - [ ] Add extended multi-monitor support.
 - [ ] Evaluate GPU-accelerated composition.

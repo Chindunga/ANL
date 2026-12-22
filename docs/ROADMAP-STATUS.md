@@ -975,6 +975,31 @@ the running system needs the selector's slot state and the update key in the OS.
 - `aurora-dev` run end to end on the host: keygen, certify with an end date, sign, and inspect; the package is
   refused the day after the end date.
 
+## Phase 8, §13: Performance
+
+Baselines first ([PERFORMANCE.md](PERFORMANCE.md)): `perfbase` measures system calls, yield, pipes, messages,
+page faults, mmap and calls to the system service. Every boot logs the time to the first frame. The process
+suite writes each run to `target/perf-latest.txt` and compares it with `docs/evidence/perf-baseline.txt`
+(`scripts/perf-compare.py`).
+
+| Work item | Status |
+|---|---|
+| Establish performance baselines before optimization | QEMU tested: `perfbase`, the boot line, `schedbench`; baseline recorded 2026-12-22 |
+| Measure boot, syscall, scheduling, reclaim, storage, IPC, graphics, network | Boot, system calls, scheduling, IPC (pipes, messages, service calls) and memory mapping are measured. Storage and network have correctness suites only. Reclaim speed and graphics frame times are not measured yet |
+| Multi-monitor | Not started (one scan-out; see [GRAPHICS.md](GRAPHICS.md)) |
+| GPU-accelerated composition | Not started; the compositor draws in software |
+| Bluetooth, camera, printing, peripherals | Not started beyond the parallel-port printer path and USB storage, keyboard and mouse |
+| Filesystem caching and read-ahead from measurements | Block cache and read-ahead exist and are counted (`iotest`); not yet tuned from these baselines |
+| VPN and network isolation | Mechanisms exist: WireGuard (`vpn` suite) and the per-program firewall (`firewall` suite); no new work in Phase 8 |
+| Desktop workflows and customization | §11.3 features only |
+| Localization and app ecosystem | §11.4 and §12 |
+| Power efficiency | powerd phases 8 and 11 (dark wake, device runtime power) |
+| Regressions tracked over time | `perf-compare.py` reports every process-suite run against the baseline (reported, not enforced: QEMU timing varies with the host) |
+
+Found and fixed with `perfbase`: memory requests, spawn and every call to the system service waited for the
+kernel task's next 10 ms timer tick, because they did not ring its doorbell. A service call fell from 10.2 ms
+to 1.5 ms, and mapping plus unmapping 1 MiB from 20.3 ms to 4.7 ms. `schedbench` was unchanged.
+
 ## Coordinated workstream: graphics
 
 | Stage ([GRAPHICS.md](GRAPHICS.md)) | Status |

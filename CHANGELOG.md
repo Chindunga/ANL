@@ -2,6 +2,10 @@
 
 ## Unreleased (after 0.11.0)
 
+- Performance (roadmap §13, [PERFORMANCE.md](docs/PERFORMANCE.md)):
+  - `perfbase` measures system calls, pipes, messages, page faults, mmap and service calls; the boot log gives the time to the first frame;
+  - every process-suite run is compared with a recorded baseline (`scripts/perf-compare.py`);
+  - memory requests, spawn and service calls no longer wait for a timer tick: a service call takes 1.5 ms instead of 10.2 ms, and mmap plus unmap 4.7 ms instead of 20.3 ms.
 - Packages, updates and developers (roadmap §12, [status](docs/ROADMAP-STATUS.md#phase-7-12-packages-updates-and-the-developer-ecosystem)):
   - `pkg inspect <file.aap>`, without installing: digest, signer, certificate, permissions, sandbox, and whether this system would take it;
   - `pkg history` and a History tab in Software: every install, update, rollback and removal, with the reason for a failure;
