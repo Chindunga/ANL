@@ -70,7 +70,10 @@ pub fn locale() -> aurora_gfx::intl::Locale {
         i => intl::LOCALES.get(i).copied().unwrap_or(intl::DEFAULT),
     }
 }
-pub fn set_locale(l: &aurora_gfx::intl::Locale) { LOCALE.store(l.index(), core::sync::atomic::Ordering::Relaxed); }
+static STALE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn set_locale(l: &aurora_gfx::intl::Locale) { LOCALE.store(l.index(), core::sync::atomic::Ordering::Relaxed); STALE.store(true, core::sync::atomic::Ordering::Relaxed); }
+/// True once after the locale changed: the bar clock is written again without waiting for the next minute.
+pub fn clock_stale() -> bool { STALE.swap(false, core::sync::atomic::Ordering::Relaxed) }
 
 impl Time {
     /// Seconds since 1970-01-01 (minute resolution) - AuraFS timestamps.

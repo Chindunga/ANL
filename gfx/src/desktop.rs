@@ -699,7 +699,7 @@ impl Desktop {
     /// The look a program window should follow (ABI 1.22): dark, accent, animations, magnifier zoom.
     pub fn appearance(&self, id: u32) -> String {
         if self.client_title(id).is_none() { return err(Errno::NoEnt, "no such surface"); }
-        format!("ok {} {:#08x} {} {}", self.dark as u8, self.accent & 0x00FF_FFFF, self.fx.animations as u8, self.zoom.max(1) * 100)
+        format!("ok {} {:#08x} {} {}", (self.dark || self.access.contrast) as u8, self.accent & 0x00FF_FFFF, self.fx.animations as u8, self.zoom.max(1) * 100)
     }
 
     /// Plays a sound or video file for the program of surface `id` (ABI 1.22); the kernel checked that the
@@ -2337,7 +2337,7 @@ impl Desktop {
                 Ok(t) if (100..=200).contains(&t) => {
                     self.access.text = t;
                     self.fonts.set_scale(t as f32 / 100.0);
-                    for w in &mut self.wins { w.dirty = true; }
+                    self.restyle_windows();
                     out.push(format!("{}text size {}%", ok, t));
                 }
                 _ => out.push(String::from("a11y: text size is 100 to 200 (percent)")),
@@ -2349,7 +2349,7 @@ impl Desktop {
                 self.apply_fx();
                 self.lock_bg = None;
                 self.backdrop = None;
-                for w in &mut self.wins { w.dirty = true; }
+                self.restyle_windows();
                 out.push(format!("{}high contrast {}", ok, v));
             }
             ("motion", v @ ("reduce" | "full")) => {
@@ -2361,7 +2361,7 @@ impl Desktop {
                 Some(l) => {
                     self.locale = l;
                     crate::theme::set_locale(&l);
-                    for w in &mut self.wins { w.dirty = true; }
+                    self.restyle_windows();
                     out.push(format!("{}language and formats: {} ({}){}", ok, l.name, l.tag, if l.rtl { ", right to left" } else { "" }));
                 }
                 None => out.push(format!("locale: no locale {}", tag)),
@@ -2376,6 +2376,13 @@ impl Desktop {
             self.mark(App::Settings);
         }
         out
+    }
+
+    /// Every window drawn again (after a palette, text size or language change).
+    fn restyle_windows(&mut self) {
+        let apps: Vec<App> = self.wins.iter().map(|w| w.app).collect();
+        for w in &mut self.wins { w.dirty = true; }
+        for a in apps { self.mark(a); }
     }
 
     /// The accessibility tree of what is on the screen now (see `a11y.rs`).
@@ -2707,7 +2714,7 @@ impl Desktop {
     }
 
     fn render_body(&mut self, i: usize) {
-        let pal = if self.dark { DARK } else { LIGHT };
+        let pal = self.pal();
         if self.wins[i].app == App::TaskManager {
             let apps = self.task_windows();
             let Desktop { wins, fonts, term, tasks, accent, .. } = self;

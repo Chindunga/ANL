@@ -3150,7 +3150,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         }
         if arch::idt::TICKS.load(Ordering::Relaxed) % 100 == 0 {
             let now = rtc::read().with_offset(TZ_OFFSET_MIN);
-            if now.minute != last_min { last_min = now.minute; desktop.set_clock(now.bar(), &mut session); session.s.fs.set_clock_all(now.epoch()); redraw = Redraw::Full; }
+            if now.minute != last_min || rtc::clock_stale() { last_min = now.minute; desktop.set_clock(now.bar(), &mut session); session.s.fs.set_clock_all(now.epoch()); redraw = Redraw::Full; }
         }
         watchdog::phase(watchdog::SERVICES);
         // User-mode shell: hand it typed lines and serve its calls.

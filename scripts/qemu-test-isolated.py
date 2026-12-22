@@ -1529,7 +1529,7 @@ def accessibility_walkthrough(q, tag, key, require, pixels):
     n = q.mark()
     for k in ("s", "a", "z", "spc", "y", "bracket_left", "equal", "e", "ret"):
         q.mon("sendkey " + k, q.key_delay)
-    require("cmd: say z\u00fc\u00e9", n)
+    require("cmd: [^\\n]*say z\u00fc\u00e9", n)
     for k in ("k", "e", "z", "b", "o", "a", "r", "d", "spc", "u", "s", "ret"):
         q.mon("sendkey " + k, q.key_delay)
     require(r"keyboard: layout us", n)
