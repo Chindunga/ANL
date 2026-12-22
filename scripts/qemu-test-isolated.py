@@ -559,6 +559,17 @@ def boot4():
     wait_for(r"lock: screen locked \(wake\)", n, 60)
     signin(q, "0000", "admin")
     q.run("power status", r"out: [^\n]*slept    3 time")
+    # initd supervises powerd, the sole power authority: started by its unit, refused to anyone else; when it
+    # ends, initd starts it again by the unit's policy and the kernel hands the new one the power port.
+    m = re.search(r"power: powerd \(pid (\d+), uid 905, console/memory/messages only\) started by initd", log())
+    if not m: failures.append("powerd: not started by initd")
+    else:
+        q.run("services", r"powerd\s+running\s+pid " + m.group(1) + r", started by initd \(port daemon, uid 905\)")
+        q.run("run powerd", r"powerd is the sole authority for its domain: only initd starts it")
+        n = q.mark(); q.run("end " + m.group(1), r"out: [^\n]*ended pid " + m.group(1))
+        wait_for(r"initd: \[\d+ ms\] powerd: running \(pid " + m.group(1) + r"\) -> ", n, 10)
+        m2 = wait_for(r"power: powerd \(pid (\d+), uid 905, console/memory/messages only\) started by initd", n, 30)
+        if m2: q.run("power status", r"out: [^\n]*policy   powerd \(pid " + m2.group(1))
     if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("[fail] in boot4 serial log")
     q.quit()
 
@@ -2047,7 +2058,7 @@ def services_smoke():
     powered_off = False
     try:
         require(r"\[ ok \] initd: service manager started as pid 1 \(user system, uid 901\)")
-        for pat in [r"initd\[1\]: supervising as uid 901", r"initd: 16 units, start order: ", r"setup: running \(pid \d+\) -> done",
+        for pat in [r"initd\[1\]: supervising as uid 901", r"initd: 17 units, start order: ", r"setup: running \(pid \d+\) -> done",
                     r"echod: idle -> starting", r"echod\[\d+\]: ready", r"echod: starting \(pid \d+\) -> running",
                     r"echod: init admitted pid \d+", r'echoc\[\d+\]: reply "echo: hello"', r"echoc: running \(pid \d+\) -> done",
                     r"echoc\[\d+\]: refused: not-permitted", r"nosy: running \(pid \d+\) -> failed",
@@ -2151,6 +2162,8 @@ def services_smoke():
             raise RuntimeError("initd read a file that is not a unit")
         require(r"initd \(pid 1\) stopped for reload", n)
         new = require(r"initd: service manager started as pid (\d+)", n).group(1)
+        # The new initd supervises powerd again: it takes over the running one, or starts a new one.
+        require(r"power: (initd took over the running powerd \(pid \d+\)|powerd \(pid \d+, uid 905, console/memory/messages only\) started by initd)", n, 30)
         if new == "1":
             raise RuntimeError("reloaded initd reused pid 1")
         require(r"initd\[" + new + r"\]: supervising as uid 901", n); require(r"echoc\[\d+\]: reply \"echo: hello\"", n)

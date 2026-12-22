@@ -227,11 +227,13 @@ strings (`'...'`) as well as basic ones. Every image starts `setup`, `echod`, `e
 
 ## The daemon tree
 
-Modelled on the macOS daemons under launchd, with initd in launchd's place. Some of the system's daemons
-are started by the kernel instead, because they hold a kernel capability and the kernel restarts them
-itself: `netd` (networking, the role of configd's network half and mDNSResponder), `fsd` (foreign volumes),
-`mediad` (media decoding, the role of mediaserverd) and `powerd` (sleep and wake, as on macOS). initd runs
-the rest as uid 901:
+Modelled on the macOS daemons under launchd, with initd in launchd's place. The rule is that every daemon
+runs under initd and is the sole authority for its domain; [DAEMONS.md](DAEMONS.md) has the audit and the
+stages. `powerd` (sleep, wake and device power, as on macOS) is a port daemon: initd starts and restarts it
+from its unit, and the kernel gives it its own account, sandbox and the power port, and starts it for nobody
+else. `netd` (networking, the role of configd's network half and mDNSResponder), `acpid` and `desktopd` are
+still started by the kernel and move under initd next; `fsd` (one per foreign volume) and `mediad` (one per
+clip, the role of mediaserverd) are workers bound to a resource. initd runs the rest as uid 901:
 
 | Daemon | macOS counterpart | Endpoint | Protocol |
 |---|---|---|---|

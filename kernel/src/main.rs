@@ -151,6 +151,11 @@ fn start_image_as(name: &str, image: &[u8], uid: u32, user: &str, held: bool) ->
         return Err(if pid != 0 { format!("initd is started by the kernel at boot and is running as pid {}", pid) }
             else { String::from("initd is started by the kernel at boot; it is not running (see `services`)") });
     }
+    // A port daemon is the sole authority for its domain: one copy, started by initd, never by hand.
+    if proc::INIT_PORTS.contains(&name) {
+        serial::write_line(&format!("[deny] run {}: only initd starts it", name));
+        return Err(format!("{} is the sole authority for its domain: only initd starts it (its {} unit; see `services`)", name, name));
+    }
     let pid = start(name, verified(name, image)?)?;
     serial::write_line(&format!("proc: spawned {} pid {} uid {}", name, pid, uid));
     Ok(pid)
@@ -931,6 +936,11 @@ impl Host for Kernel {
         v.push(format!("  initd           {:<8} pid {}, {} restart(s), at most {} per {} s", state, ipid, n, INIT_RESTART_LIMIT, INIT_RESTART_WINDOW_MS / 1000));
         for (pid, name) in proc::of_uid(proc::SERVICE_UID).into_iter().filter(|(p, _)| *p != ipid) {
             v.push(format!("    {:<13} running  pid {}, started by initd", name, pid));
+        }
+        // Port daemons run under their own accounts, still started and supervised by initd.
+        if proc::init_managed() {
+            let pp = pwrport::pid();
+            if pp != 0 { v.push(format!("    {:<13} running  pid {}, started by initd (port daemon, uid {})", "powerd", pp, pwrport::POWER_UID)); }
         }
         let table = proc::service_report();
         if !table.is_empty() {
@@ -3150,6 +3160,8 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     }
     // The service manager is the first process, before drivers and the shell.
     let init_on = !NATIVE_PROBE && !PERFORMANCE_LIVE;
+    // With initd, the port daemons (powerd, ...) are its units: it starts them and the kernel no longer does.
+    proc::set_init_managed(init_on);
     if init_on { start_init(); }
     let mut init_restarts = apppkg::Restarts::new(INIT_RESTART_LIMIT, INIT_RESTART_WINDOW_MS);
     if NATIVE_PROBE {
@@ -3528,6 +3540,12 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                 // A program or package file: signed by the build key, under its own name.
                 let pid = start_image_as(name, image, uid, user, true).map_err(|e| if e.contains("refused") { Errno::Acces } else { Errno::NoMem })?;
                 serial::write_line(&format!("proc: spawned {} pid {} uid {} (from a file, by a program)", name, pid, uid));
+                return Ok(pid);
+            }
+            // A port daemon, for initd (`proc` let only initd through): its own account, sandbox and port.
+            if name == "powerd" {
+                let pid = pwrport::spawn_for_init().map_err(|e| { serial::write_line(&format!("[warn] power: initd could not start powerd: {}", e)); Errno::NoMem })?;
+                serial::write_line(&format!("proc: spawned powerd pid {} uid {} (by initd)", pid, pwrport::POWER_UID));
                 return Ok(pid);
             }
             let Some((_, img)) = PROGRAMS.iter().find(|(n, _)| *n == name) else { return Err(Errno::Srch) };

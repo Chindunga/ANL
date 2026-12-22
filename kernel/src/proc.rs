@@ -332,6 +332,15 @@ static PID1_TAKEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBo
 pub fn set_init(pid: u32) { INIT_PID.store(pid, Ordering::Relaxed); }
 pub fn init_pid() -> u32 { INIT_PID.load(Ordering::Relaxed) }
 fn is_init(pid: u32) -> bool { pid != 0 && pid == init_pid() }
+/// Daemons that own a kernel port (a domain the kernel serves through them). Only initd may start them, by
+/// name: it decides when they run and restarts them by its unit policy; the kernel gives each its account,
+/// sandbox and control block and refuses everyone else (docs/DAEMONS.md).
+pub const INIT_PORTS: &[&str] = &["powerd"];
+/// Whether initd supervises the port daemons in this image (false where no initd runs: then the kernel starts
+/// them itself, as before).
+static INIT_MANAGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn set_init_managed(on: bool) { INIT_MANAGED.store(on, Ordering::Relaxed); }
+pub fn init_managed() -> bool { INIT_MANAGED.load(Ordering::Relaxed) }
 static PARKED: AtomicUsize = AtomicUsize::new(0);
 
 impl Task {
@@ -349,6 +358,8 @@ impl Task {
 }
 
 fn fixed(s: &str) -> [u8; 16] { let mut b = [0u8; 16]; for (i, c) in s.bytes().take(16).enumerate() { b[i] = c; } b }
+/// A task name equals `n` (no allocation).
+fn name_is(b: &[u8; 16], n: &str) -> bool { b[..b.iter().position(|&c| c == 0).unwrap_or(16)] == *n.as_bytes() }
 fn text(b: &[u8; 16]) -> String { String::from_utf8_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(16)]).into_owned() }
 
 fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
@@ -1587,7 +1598,10 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             let sig = match f.rsi & 0xFF { 0 => sysabi::SIGKILL, n => n };
             if sig >= 32 || sysabi::SIG_KNOWN & (1 << sig) == 0 { f.rax = Errno::Inval.ret(); return rsp; }
             // System servers (file systems, media, desktop) are the kernel's own helpers: nobody signals them.
-            let may = |t: &Task| !is_init(t.pid) && !crate::udrv::granted(t.pid) && !t.service && (uid == 0 || t.uid == uid);
+            // initd may signal the port daemons it started (its own children, under their own accounts), to stop
+            // them in order.
+            let init_child = |t: &Task| is_init(me) && t.parent == me && INIT_PORTS.iter().any(|n| name_is(&t.name, n));
+            let may = |t: &Task| !is_init(t.pid) && (init_child(t) || (!crate::udrv::granted(t.pid) && !t.service && (uid == 0 || t.uid == uid)));
             if to_group {
                 // Every process of the group the caller may signal; no allocation on this path.
                 let (mut found, mut sent) = (false, 0);
@@ -2872,7 +2886,9 @@ fn serve_memory_of(only: Option<u32>, spawner: &mut dyn FnMut(&str, Option<&[u8]
             let base = if path { j.name.rsplit('/').next().unwrap_or("") } else { j.name.as_str() };
             let plain = !path || (j.name.starts_with('/') && !j.name.split('/').any(|p| p == ".." || p == ".") && !j.name.contains("//"));
             let ok = plain && !base.is_empty() && base != "aush" && base != "initd" && base.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || (path && c == b'.'));
-            if !ok { Errno::Inval.ret() } else {
+            // A port daemon is started by initd alone, by name, never exec'd into another process.
+            let port = INIT_PORTS.contains(&base);
+            if !ok { Errno::Inval.ret() } else if port && (path || j.kind == 20 || !is_init(j.pid) || !init_managed()) { Errno::Perm.ret() } else {
                 let image = if path {
                     match filer(j.pid, &j.name, j.uid, &j.user, FileOp::Exec) {
                         Ok(b) if b.len() as u64 > sysabi::SPAWN_FILE_MAX => Err(Errno::TooBig),
@@ -2898,7 +2914,9 @@ fn serve_memory_of(only: Option<u32>, spawner: &mut dyn FnMut(&str, Option<&[u8]
                             let app = s.tasks.iter().flatten().find(|p| p.pid == j.pid && p.app).map(|p| (p.declared, p.appname));
                             if let Some(c) = find(&mut s, pid) {
                                 if let Some((declared, name)) = app { c.declared = if c.app { c.declared & declared } else { declared }; c.app = true; c.appname = name; }
-                                c.parent = j.pid; c.prio = j.prio; c.nice = j.nice; c.pgid = pg; c.sid = sd; c.allow = al & c.allow; c.strict = st || c.strict; if vl.is_some() { c.veil = vl; }
+                                // A service the kernel marked (a port daemon) keeps the priority it was given.
+                                if !c.service { c.prio = j.prio; c.nice = j.nice; }
+                                c.parent = j.pid; c.pgid = pg; c.sid = sd; c.allow = al & c.allow; c.strict = st || c.strict; if vl.is_some() { c.veil = vl; }
                                 c.args = core::mem::take(&mut j.data);
                                 // SPAWN_STOPPED: it waits for SIGCONT, so the parent can set its limits first.
                                 if j.req.2 & sysabi::SPAWN_STOPPED != 0 { c.stopped = true; }

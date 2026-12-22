@@ -359,16 +359,46 @@ impl Port {
     }
 }
 
-/// Starts `powerd` at boot.
-/// Starts `powerd` and waits for it to name its control block. Called without the `PORT` lock: the wait dozes,
-/// which lends CPU 0 to programs, so no spin lock may be held (docs/KERNEL-INVARIANTS.md §1).
-fn launch() -> Result<(u32, u64), String> {
+/// Creates `powerd` held, under its own account and sandbox, with its limits. Nothing of it runs yet.
+fn prepare() -> Result<u32, String> {
     let image = image().ok_or_else(|| String::from("powerd is not installed"))?;
     let pid = proc::spawn_held("powerd", image, POWER_UID, "power")?;
     proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC, None);
     proc::set_map_limit(pid, MAP_LIMIT_PAGES);
     proc::mark_service(pid);
+    Ok(pid)
+}
+
+/// A `powerd` initd started that the main loop has not taken over yet (0: none).
+static PENDING: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// initd starts `powerd` (its `powerd` unit): the kernel creates it held, under its own account and sandbox,
+/// and the main loop hands it its control block on the next pass. A `powerd` that is already running (initd
+/// started again after a failure) is the one the new initd gets: there is only ever one. Runs in the kernel
+/// task's spawn job; the caller (initd only, checked by `proc`) becomes its parent and hears when it ends.
+pub fn spawn_for_init() -> Result<u32, String> {
+    let running = PORT.lock().pid;
+    if running != 0 && proc::alive(running) {
+        serial::write_line(&format!("[ ok ] power: initd took over the running powerd (pid {})", running));
+        return Ok(running);
+    }
+    let pending = PENDING.load(Ordering::Relaxed);
+    if pending != 0 && proc::alive(pending) { return Ok(pending); }
+    let pid = prepare()?;
+    PENDING.store(pid, Ordering::Relaxed);
+    Ok(pid)
+}
+
+/// Starts `powerd` and waits for it to name its control block. Called without the `PORT` lock: the wait dozes,
+/// which lends CPU 0 to programs, so no spin lock may be held (docs/KERNEL-INVARIANTS.md §1).
+fn launch() -> Result<(u32, u64), String> {
+    let pid = prepare()?;
     proc::release(pid);
+    handshake(pid)
+}
+
+/// Hands a released `powerd` its start message and waits for its control block.
+fn handshake(pid: u32) -> Result<(u32, u64), String> {
     if !proc::kernel_send(pid, &[ipc::MSG_START]) { let _ = proc::end(pid, 0, true); return Err(String::from("it did not take the start message")); }
     let t0 = now_ms();
     let mut ctl = 0;
@@ -383,8 +413,13 @@ fn launch() -> Result<(u32, u64), String> {
     Ok((pid, ctl))
 }
 
-/// Starts `powerd` at boot; without it the kernel runs the sleep policy itself.
+/// Starts `powerd` at boot; without it the kernel runs the sleep policy itself. Where initd runs, initd starts
+/// it (its `powerd` unit) and the kernel only waits for it.
 pub fn start(s: &mut Sess) {
+    if proc::init_managed() {
+        serial::write_line("[ ok ] power: powerd is started and supervised by initd; the kernel runs the sleep policy until it is up");
+        return;
+    }
     match launch() {
         Ok((pid, ctl)) => { let settings = read_settings(s); let devs = crate::pwrprov::topology(&s.host.hw.pci); PORT.lock().adopt(settings, pid, ctl, &devs); }
         Err(e) => serial::write_line(&format!("[warn] power: powerd did not start ({}); the kernel runs the sleep policy itself", e)),
@@ -392,6 +427,7 @@ pub fn start(s: &mut Sess) {
 }
 
 pub fn running() -> bool { PORT.lock().pid != 0 }
+pub fn pid() -> u32 { PORT.lock().pid }
 
 /// A sleep the kernel was asked for (`power sleep`, the lock screen): passed to `powerd` as a request from the
 /// system. Returns the plan back when there is no `powerd`, to sleep directly.
@@ -425,6 +461,23 @@ pub fn poll(s: &mut Sess, last_input_ms: u64) -> Option<Plan> {
     let mut p = PORT.lock();
     let t = now_ms();
     if p.pid != 0 && !proc::alive(p.pid) { p.lost("ended"); }
+    if p.pid == 0 && proc::init_managed() {
+        // initd started one: take it over (its start message, control block, settings and devices).
+        let pending = PENDING.swap(0, Ordering::Relaxed);
+        if pending != 0 && proc::alive(pending) {
+            drop(p);
+            let r = handshake(pending);
+            let settings = if r.is_ok() { read_settings(s) } else { Vec::new() };
+            let devs = if r.is_ok() { crate::pwrprov::topology(&s.host.hw.pci) } else { Vec::new() };
+            p = PORT.lock();
+            match r {
+                Ok((pid, ctl)) => { p.adopt(settings, pid, ctl, &devs); serial::write_line(&format!("[ ok ] power: powerd (pid {}, uid {}, console/memory/messages only) started by initd", pid, POWER_UID)); }
+                // Ended by the handshake: initd sees it end and applies its restart policy.
+                Err(e) => serial::write_line(&format!("[warn] power: powerd from initd did not start: {}", e)),
+            }
+        }
+        if p.pid == 0 { return p.sleep.take().map(|sl| sl.plan); }
+    }
     if p.pid == 0 {
         if p.restarts < RESTARTS && p.ended_at != 0 && t.saturating_sub(p.ended_at) >= 1000 && image().is_some() {
             p.restarts += 1;

@@ -1,0 +1,13 @@
+# Power: the sole authority for sleep, wake, the power policy and every device's runtime power state (after
+# macOS powerd). initd decides when it runs; the kernel gives it its own account (power, uid 905), its sandbox
+# (console, memory, messages) and the power port, and refuses to start it for anyone but initd.
+[service]
+name = "powerd"
+exec = "powerd"
+
+[restart]
+policy = "always"
+max = 5
+backoff = "exponential"
+base_ms = 1000
+stable_ms = 10000
