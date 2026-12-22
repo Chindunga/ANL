@@ -550,6 +550,25 @@ impl Net {
         Ok((ipc::SOCK_ST_ACCEPTED, id as u64, peer_arg, peer_data))
     }
 
+    /// `ipc::READY_*` for one connection, taking nothing from it.
+    fn sock_ready(&mut self, id: u32) -> u8 {
+        let Ok(i) = self.app(id) else { return ipc::READY_GONE };
+        if let Some((_, backlog)) = self.apps[i].listen.clone() {
+            let taken = backlog.iter().any(|&h| !matches!(self.sockets.get::<tcp::Socket>(h).state(), tcp::State::Listen | tcp::State::SynReceived | tcp::State::Closed));
+            return if taken { ipc::READY_READ } else { 0 };
+        }
+        let h = self.apps[i].h;
+        if self.apps[i].udp.is_some() || self.apps[i].any {
+            let s = self.sockets.get::<udp::Socket>(h);
+            return (if s.can_recv() { ipc::READY_READ } else { 0 }) | (if s.can_send() { ipc::READY_WRITE } else { 0 });
+        }
+        let s = self.sockets.get::<tcp::Socket>(h);
+        let opening = matches!(s.state(), tcp::State::SynSent | tcp::State::SynReceived);
+        // Data, or the end (the peer finished, or the connection failed): a receive reports either.
+        let read = s.can_recv() || (!opening && !s.may_recv());
+        (if read { ipc::READY_READ } else { 0 }) | (if s.can_send() { ipc::READY_WRITE } else { 0 })
+    }
+
     fn app(&self, id: u32) -> Result<usize, String> {
         self.apps.iter().position(|s| s.id == id && s.closing.is_none()).ok_or_else(|| String::from("no such connection"))
     }
@@ -971,6 +990,11 @@ impl Net {
             ipc::OP_SOCK_RECV => self.sock_recv(a as u32, b as usize, c != 0).map(|(st, d, nid, peer)| (st, nid, peer, d)),
             ipc::OP_SOCK_LISTEN => self.sock_listen(a, c as u16).map(|id| (id as u64, 0, 0, Vec::new())),
             ipc::OP_SOCK_CLOSE => { self.sock_close(a as u32); Ok((0, 0, 0, Vec::new())) }
+            ipc::OP_SOCK_POLL => {
+                self.poll();
+                let ids: Vec<u32> = payload.chunks_exact(4).take(64).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                Ok((0, 0, 0, ids.iter().map(|&id| self.sock_ready(id)).collect()))
+            }
             _ => Err(String::from("unknown request")),
         };
         let (status, vals, data) = match r { Ok((x, y, z, d)) => (ipc::ST_OK, (x, y, z), d), Err(e) => (ipc::ST_ERR, (0, 0, 0), e.into_bytes()) };

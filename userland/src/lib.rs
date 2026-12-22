@@ -628,6 +628,42 @@ pub fn net_recv_from(c: NetConn, buf: &mut [u8]) -> Result<(usize, NetState, Opt
     buf[..k].copy_from_slice(&data[..k]);
     Ok((k, state, from))
 }
+/// One connection [`net_wait`] found ready.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NetReady { pub conn: NetConn, pub read: bool, pub write: bool, /** Not open (closed or never opened). */ pub gone: bool }
+/// Sleeps until one of `conns` (at most 8) is ready for what is asked, `read` (a receive would report data, a
+/// datagram, a taken connection, the end or a failure) and/or `write` (a send would take bytes), or `ms` pass
+/// (at most `NET_WAIT_MAX_MS`; 0 only looks). Fills `out` with the ready ones and returns how many: 0 when the
+/// time passed (ABI 1.24, `CALL_NET_WAIT`).
+pub fn net_wait(conns: &[NetConn], read: bool, write: bool, ms: u32, out: &mut [NetReady]) -> Result<usize, Errno> {
+    if conns.is_empty() || conns.len() > sysabi::NET_OPEN_MAX || !(read || write) { return Err(Errno::Inval); }
+    let mut req = [0u8; 160];
+    let mut n = 0;
+    req[n] = sysabi::CALL_NET_WAIT; n += 1;
+    let mut b = [0u8; 20];
+    let want: &[u8] = match (read, write) { (true, true) => b"rw", (true, false) => b"r", _ => b"w" };
+    req[n] = 0; n += 1;
+    let t = dec(ms as u64, &mut b); req[n..n + t.len()].copy_from_slice(t); n += t.len();
+    req[n] = 0; n += 1;
+    req[n..n + want.len()].copy_from_slice(want); n += want.len();
+    for c in conns {
+        let t = dec(c.0 as u64, &mut b);
+        req[n] = 0; n += 1;
+        req[n..n + t.len()].copy_from_slice(t); n += t.len();
+    }
+    let mut ans = [0u8; 512];
+    let (s, e, _) = net_request(&req[..n], &mut ans)?;
+    let mut k = 0;
+    for w in ans[s..e].split(|&b| b == b' ').skip(2) {
+        let Some(colon) = w.iter().position(|&b| b == b':') else { continue };
+        let id = w[..colon].iter().try_fold(0u32, |v, b| b.is_ascii_digit().then(|| v * 10 + (b - b'0') as u32));
+        let (Some(id), Some(slot)) = (id, out.get_mut(k)) else { continue };
+        let f = &w[colon + 1..];
+        *slot = NetReady { conn: NetConn(id), read: f.contains(&b'r'), write: f.contains(&b'w'), gone: f == b"x" };
+        k += 1;
+    }
+    Ok(k)
+}
 /// Closes a connection (TCP sends FIN).
 pub fn net_close(c: NetConn) -> Result<(), Errno> {
     let mut b = [0u8; 20];

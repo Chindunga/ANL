@@ -2,6 +2,7 @@
 
 ## Unreleased (after 0.11.0)
 
+- ABI 1.24: `CALL_NET_WAIT` / `net_wait` sleeps until a program's connections are readable or writable, or a time passes (roadmap §10.1 socket API).
 - Networking (roadmap §10.1): cut DNS answers are asked again over TCP (RFC 7766) and expired answers are used when no server answers (RFC 8767). `net static`/`net dhcp` (admin) configure eth0, saved to `/System/Library/network.conf`. `net diag` checks link, stack, address, router and resolver. netd gains IPv4 fragmentation and Reno congestion control; test builds have `net impair` for loss, and the firewall suite checks fragments, a whole download under 10% loss, and time-outs.
 - DMA (roadmap §7.1): the hostile-driver suite runs with VT-d and makes the edu device itself write to kernel memory, past its buffer and into the previous driver instance's freed buffer; the IOMMU blocks all three. `dev` gains a flags byte (bit 0: DMA confined).
 - Device lifecycle (roadmap §9.1): `devices <bus:dev.fn>` describes any device the same way (identity, stable id, state, driver, granted resources); the driver startup and shutdown contract and the rules for I/O during revocation are written down in DRIVERS.md; the hot-swap suite plugs the same slot six times and ejects the drive while a test app (`iowriter`, test images only) is writing to it.

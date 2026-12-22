@@ -52,7 +52,7 @@ in smoltcp (TCP/IP and a small HTTP server for `/public`) and miniz_oxide +
 crc32fast for gzip. See [Security](#security).
 
 Current state (2026-12-20): `main` is the unreleased 1.0 preview after the tagged 0.11.0 "Prism" release,
-at kernel ABI 1.23 and roadmap phases 0 to 6 (see [ROADMAP-STATUS.md](docs/ROADMAP-STATUS.md)). Everything
+at kernel ABI 1.24 and roadmap phases 0 to 6 (see [ROADMAP-STATUS.md](docs/ROADMAP-STATUS.md)). Everything
 past 0.11.0 is verified in QEMU or on the host only; the 1.0 gates (physical-hardware boot, production Secure Boot
 keys, recovery for enrolled accounts, power-loss durability) are still open ([RELEASE-1.0.md](docs/RELEASE-1.0.md)).
 On 2026-12-20, `cargo test` on `main` (commit `7be137b`, nightly rustc 1.103.0, with ffmpeg installed) passed 421 host tests with 0 failures; the

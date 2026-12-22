@@ -91,6 +91,15 @@ pub const OP_DNS_SERVER: u32 = 17;
 /// `OP_IFCONFIG`: a = the IPv4 address (`addr_arg`) | prefix length << 32, b = the router (0: none), c = the
 /// resolver (0: none). a = 0: back to DHCP. Answer: a line saying what is configured.
 pub const OP_IFCONFIG: u32 = 18;
+/// `OP_SOCK_POLL`: payload = connection ids (u32, little-endian). Answer: one byte per id, `READY_*` bits; nothing
+/// is taken from the connections.
+pub const OP_SOCK_POLL: u32 = 19;
+/// A receive would report something: data, a datagram, a taken connection, the end or a failure.
+pub const READY_READ: u8 = 1;
+/// A send would take bytes now.
+pub const READY_WRITE: u8 = 2;
+/// No such connection (closed or never opened).
+pub const READY_GONE: u8 = 0x80;
 pub const PEER_V6: u64 = 1 << 63;
 pub const SOCK_ST_LISTENING: u64 = 4;
 pub const SOCK_ST_ACCEPTED: u64 = 5;

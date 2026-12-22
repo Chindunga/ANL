@@ -56,10 +56,63 @@ fn v6() -> i32 {
     0
 }
 
+/// `nettest wait`: `net_wait` (ABI 1.24) times out, wakes for a datagram, a writable socket, an opening TCP
+/// connection, its answer and its end, and reports ids that are not open; bad arguments are refused.
+fn wait() -> i32 {
+    let none = NetReady { conn: NetConn(0), read: false, write: false, gone: false };
+    let mut out = [none; 8];
+    match net_open("udp", "10.0.2.2", 7777) {
+        Err(e) => { Line::new().s("nettest: open udp failed: ").s(e.text()).say(); ok("a wait on UDP works", false); }
+        Ok(c) => {
+            ok("looking (0 ms) with nothing to read answers 0 at once", net_wait(&[c], true, false, 0, &mut out) == Ok(0));
+            let t0 = uptime_ms();
+            let r = net_wait(&[c], true, false, 1500, &mut out);
+            let took = uptime_ms() - t0;
+            Line::new().s("nettest: wait with nothing to read took ").u(took).s(" ms").say();
+            ok("a wait with nothing to read times out", r == Ok(0) && (1400..4000).contains(&took));
+            ok("a UDP connection is writable at once", net_wait(&[c], false, true, 1000, &mut out) == Ok(1) && out[0].write && out[0].conn == c);
+            let _ = net_send(c, b"wake");
+            let t0 = uptime_ms();
+            let r = net_wait(&[c], true, false, 5000, &mut out);
+            let took = uptime_ms() - t0;
+            Line::new().s("nettest: wait for the echo took ").u(took).s(" ms").say();
+            ok("a wait wakes when a datagram arrives", r == Ok(1) && out[0].read && took < 2000);
+            let mut b = [0u8; 64];
+            ok("the datagram is there to receive", matches!(net_recv(c, &mut b), Ok((k, _)) if k > 0 && b[..k].ends_with(b"wake")));
+            let _ = net_close(c);
+            ok("a closed connection shows as gone", net_wait(&[c], true, false, 1000, &mut out) == Ok(1) && out[0].gone);
+        }
+    }
+    match net_open("tcp", "10.0.2.2", 8080) {
+        Err(e) => { Line::new().s("nettest: open tcp failed: ").s(e.text()).say(); ok("a wait on TCP works", false); }
+        Ok(c) => {
+            ok("a TCP connection becomes writable once open", net_wait(&[c], false, true, 5000, &mut out) == Ok(1) && out[0].write);
+            let req = b"GET /hello.txt HTTP/1.0\r\nHost: 10.0.2.2\r\n\r\n";
+            ok("the request is sent", net_send(c, req) == Ok(req.len()));
+            let mut got = [0u8; 4096];
+            let (mut n, mut waits, mut end) = (0, 0, false);
+            while !end && waits < 20 {
+                waits += 1;
+                if net_wait(&[c], true, false, 5000, &mut out) != Ok(1) { break; }
+                match net_recv(c, &mut got[n..]) { Ok((k, st)) => { n += k; end = matches!(st, NetState::Eof | NetState::Closed) || n == got.len(); } Err(_) => break }
+            }
+            let text = core::str::from_utf8(&got[..n]).unwrap_or("");
+            Line::new().s("nettest: the answer took ").u(waits).s(" wait(s)").say();
+            ok("waits carry a TCP answer to its end", end && text.contains("Hello from the host web server"));
+            let _ = net_close(c);
+        }
+    }
+    ok("more than 60 s is refused", net_wait(&[NetConn(1)], true, false, 60_001, &mut out) == Err(Errno::Inval));
+    ok("waiting for neither is refused", net_wait(&[NetConn(1)], false, false, 10, &mut out) == Err(Errno::Inval));
+    ok("an id never opened shows as gone", net_wait(&[NetConn(999_999)], true, true, 1000, &mut out) == Ok(1) && out[0].gone);
+    say("nettest: wait done\n");
+    0
+}
+
 fn main() -> i32 {
     let mut ab = [0u8; 256];
     let block = args_into(&mut ab);
-    if arg_block(block).0.next() == Some("v6") { return v6(); }
+    match arg_block(block).0.next() { Some("v6") => return v6(), Some("wait") => return wait(), _ => {} }
     // TCP: an HTTP request to the host web server, read to the end.
     match net_open("tcp", "10.0.2.2", 8080) {
         Err(e) => { Line::new().s("nettest: open tcp failed: ").s(e.text()).say(); ok("a TCP connection opens", false); }

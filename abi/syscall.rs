@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 23;
+pub const ABI_MINOR: u32 = 24;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -461,6 +461,15 @@ pub const CALL_NET_RECV: u8 = 0xFD;
 /// `CALL_NET_CLOSE` id: closes the connection (TCP sends FIN). Answers `ok`. Connections a process left open
 /// are closed when it ends. Only the process that opened a connection can use or close it (`BadF` otherwise).
 pub const CALL_NET_CLOSE: u8 = 0xFE;
+/// `CALL_NET_WAIT` ms, want, id... (ABI 1.24): waits until one of the connections (at most `NET_OPEN_MAX`) is
+/// ready, or `ms` (at most `NET_WAIT_MAX_MS`) pass. `want` is `r` (readable: a receive would report data, a
+/// datagram, a taken connection, the end or a failure), `w` (writable: a send would take bytes) or `rw`.
+/// Answers `ok <n>` and then, for each ready connection, ` <id>:<r|w|rw|x>`; `x` means the id is not open
+/// (closed, never opened, or another process's). `n` 0 means the time passed. The program sleeps in the call
+/// meanwhile; the kernel looks again at least every 10 ms. Errors: `Inval` (bad time, want or id list),
+/// `Perm` (the filter lacks `ALLOW_NET`), `Pipe` (no network).
+pub const CALL_NET_WAIT: u8 = 0xFF;
+pub const NET_WAIT_MAX_MS: u32 = 60_000;
 pub const NET_OPEN_MAX: usize = 8;
 pub const NET_SOCKS_MAX: usize = 32;
 pub const NET_CHUNK_MAX: usize = 16 * 1024;

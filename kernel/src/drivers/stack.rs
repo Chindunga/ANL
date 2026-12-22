@@ -504,6 +504,16 @@ impl Net {
         Ok(())
     }
 
+    /// `ipc::READY_*` for each of `pid`'s connections `ids` (`READY_GONE` for one it does not own).
+    pub fn sock_poll(&mut self, pid: u32, ids: &[u32]) -> Result<Vec<u8>, String> {
+        let mine: Vec<u32> = ids.iter().copied().filter(|id| self.socks.iter().any(|s| *s == (*id, pid))).collect();
+        let ready = if mine.is_empty() { Vec::new() } else {
+            let payload: Vec<u8> = mine.iter().flat_map(|id| id.to_le_bytes()).collect();
+            self.ask(ipc::OP_SOCK_POLL, [0; 3], &payload, 500)?.1
+        };
+        Ok(ids.iter().map(|id| mine.iter().position(|m| m == id).and_then(|k| ready.get(k).copied()).unwrap_or(ipc::READY_GONE)).collect())
+    }
+
     /// Closes the connections of processes that ended.
     pub fn sock_reap(&mut self) {
         let dead: Vec<(u32, u32)> = self.socks.iter().filter(|s| !proc::alive(s.1)).copied().collect();

@@ -351,7 +351,7 @@ Avoid expanding the driver catalogue faster than it can be validated.
 
 ## 10.1 Networking
 ### Work items
-- [ ] Complete the application-facing socket API.
+- [x] Complete the application-facing socket API.
 - [x] Define network permissions and capability enforcement.
 - [x] Implement IPv6.
 - [x] Complete DNS resolution and caching behaviour.

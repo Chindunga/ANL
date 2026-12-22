@@ -218,7 +218,7 @@ pub mod fs {
 }
 
 /// The network, as in the rest of `aurora_userland` (an app needs the `network` permission).
-pub mod net { pub use aurora_userland::{net_accept, net_close, net_listen, net_open, net_recv, net_send, NetConn, NetState}; }
+pub mod net { pub use aurora_userland::{net_accept, net_close, net_listen, net_open, net_recv, net_recv_from, net_send, net_wait, NetConn, NetPeer, NetReady, NetState}; }
 
 /// The home folder of the person running the app.
 pub fn home() -> String {

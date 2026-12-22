@@ -128,7 +128,7 @@ pub fn need(id: u8) -> Need {
         // net, and opening a network connection (CALL_NET_OPEN)
         0x73 | 0xFB => Perm(Perms::NETWORK),
         // sending, receiving and closing on a connection the process opened (the kernel checks the owner)
-        0xFC | 0xFD | 0xFE => Free,
+        0xFC | 0xFD | 0xFE | 0xFF => Free,
         // open, shut, wins, theme
         0x50 | 0x51 | 0x52 | 0x53 => Perm(Perms::DESKTOP),
         _ => Never,

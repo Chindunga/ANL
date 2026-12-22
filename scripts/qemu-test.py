@@ -4976,7 +4976,8 @@ q.run("net dns missing.aurora.invalid", r"out: [^\n]*name not found")
 # A cut UDP answer is asked again over TCP (RFC 7766); with no answer, an expired one is used (RFC 8767).
 n = q.mark()
 q.run("net dns big.aurora.invalid", r"out: [^\n]*40 A record")
-if not re.search(r"dns: the answer for big\.aurora\.invalid was cut over UDP; asked again over TCP", log()[n:]): failures.append("net dns: no TCP retry for a cut answer")
+# netd's event line reaches the log after the command's output.
+if not wait_for(r"dns: the answer for big\.aurora\.invalid was cut over UDP; asked again over TCP", n, 10): failures.append("net dns: no TCP retry for a cut answer")
 q.run("net dns flaky.aurora.invalid", r"out: [^\n]*address  10\.0\.2\.2")
 time.sleep(3)
 n = q.mark()
@@ -4994,6 +4995,16 @@ for pat in ["an IPv6 address opens a TCP connection", "the IPv6 connection does 
 if not re.search(r"\[ ok \] net: pid \d+ opened tcp \[fec0::2\]:8080 \(connection \d+\)", nt): failures.append("nettest v6: no log line for the IPv6 connection")
 if len(re.findall(r"\[ ok \] net: pid \d+ opened tcp \[fec0::2\]:8080", nt)) < 2: failures.append("nettest v6: the AAAA-only name did not open to fec0::2")
 if not re.search(r"\[ ok \] net: pid \d+ opened udp 10\.0\.2\.2:7777", nt): failures.append("nettest v6: the name with both records did not open over IPv4")
+# Waiting for connections (ABI 1.24, net_wait): time-outs, wake-ups for data, writability and the end.
+n = q.mark()
+q.run("run nettest wait"); wait_for(r"nettest: wait done", n, 60)
+nt = log()[n:]
+for pat in ["looking (0 ms) with nothing to read answers 0 at once", "a wait with nothing to read times out", "a UDP connection is writable at once",
+            "a wait wakes when a datagram arrives", "the datagram is there to receive", "a closed connection shows as gone",
+            "a TCP connection becomes writable once open", "the request is sent", "waits carry a TCP answer to its end",
+            "more than 60 s is refused", "waiting for neither is refused", "an id never opened shows as gone"]:
+    if not re.search(r"nettest: " + re.escape(pat) + r" ok", nt): failures.append(f"nettest wait: {pat}")
+for m in re.finditer(r"nettest: (wait with nothing to read took \d+ ms|wait for the echo took \d+ ms|the answer took \d+ wait\(s\))", nt): print("  " + m.group(1))
 q.run("become admin 0000", r"admin"); time.sleep(1.5)
 q.run("net dns server auto", r"out: [^\n]*back to DHCP")
 q.run("become alice 1111", r"alice"); time.sleep(1.5)

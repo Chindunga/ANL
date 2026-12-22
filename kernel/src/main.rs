@@ -1077,7 +1077,26 @@ struct Console { s: Sess, queue: VecDeque<String>, shell: u32, fresh_cwd: bool, 
     /// Shells of sessions running in the background, with the lines typed for them: (uid, pid, queue).
     parked_shells: Vec<(u32, u32, VecDeque<String>)>,
     /// Set by a sign-in that parked the previous person's session (their uid): the desktop loop swaps desktops.
-    switch: Option<u32> }
+    switch: Option<u32>,
+    /// `CALL_NET_WAIT` calls held until a connection is ready or their time passes, and when they were last
+    /// looked at.
+    net_waits: Vec<NetWait>, net_waits_ms: u64 }
+
+/// A held `CALL_NET_WAIT`: the call, its connections, what it waits for (`READY_*`) and its deadline.
+struct NetWait { req: proc::CallReq, ids: Vec<u32>, want: u8, until_ms: u64 }
+
+/// The answer to a `CALL_NET_WAIT` for these readiness bytes, or None when nothing it wants is ready.
+fn net_wait_answer(ids: &[u32], ready: &[u8], want: u8) -> Option<String> {
+    use drivers::stack::ipc as ni;
+    let mut words = Vec::new();
+    for (id, r) in ids.iter().zip(ready) {
+        let got = if *r & ni::READY_GONE != 0 { "x" } else {
+            match (r & want & ni::READY_READ != 0, r & want & ni::READY_WRITE != 0) { (true, true) => "rw", (true, false) => "r", (false, true) => "w", _ => continue }
+        };
+        words.push(format!("{}:{}", id, got));
+    }
+    (!words.is_empty()).then(|| format!("ok {} {}", words.len(), words.join(" ")))
+}
 
 /// A held call waiting for the person's answer. `detail` says exactly what it would do (the file or call, and the
 /// program, when a child runs on an app's behalf), so the prompt names the request, not only the permission.
@@ -1805,6 +1824,33 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
             if let Some(holder) = con.locks.write_blocked(&p, req.pid) { deny = Some(format!("{} is locked by process {}", p, holder)); }
         }
     }
+    // Waiting for connections (ABI 1.24): answered now when one is ready, else held (`net_waits_step`).
+    if deny.is_none() && id == sysabi::CALL_NET_WAIT {
+        use drivers::stack::ipc as ni;
+        let ms = args.first().and_then(|m| m.parse::<u32>().ok()).filter(|m| *m <= sysabi::NET_WAIT_MAX_MS);
+        let want = match args.get(1).copied() { Some("r") => Some(ni::READY_READ), Some("w") => Some(ni::READY_WRITE), Some("rw") => Some(ni::READY_READ | ni::READY_WRITE), _ => None };
+        let ids: Option<Vec<u32>> = args.get(2..).unwrap_or(&[]).iter().map(|t| t.parse::<u32>().ok()).collect();
+        let (Some(ms), Some(want), Some(ids)) = (ms, want, ids.filter(|v| !v.is_empty() && v.len() <= sysabi::NET_OPEN_MAX)) else {
+            con.answer_later(&req, &net_err(proc::sysabi::Errno::Inval, "usage: ms (at most 60000), r|w|rw, then 1 to 8 connection ids"));
+            if !is_shell { con.s.me = saved.0; con.s.cwd = saved.1; }
+            return Vec::new();
+        };
+        let ready = if !net_allowed(req.pid) { Err((proc::sysabi::Errno::Perm, String::from("this program's filter has no network calls"))) }
+            else { match con.s.host.hw.nic.as_mut() { None => Err((proc::sysabi::Errno::Pipe, String::from("no network adapter"))), Some(n) => n.sock_poll(req.pid, &ids).map_err(|e| (proc::sysabi::Errno::Pipe, e)) } };
+        match ready {
+            Err((e, m)) => con.answer_later(&req, &net_err(e, &m)),
+            Ok(r) => match net_wait_answer(&ids, &r, want) {
+                Some(line) => con.answer_later(&req, &line),
+                None if ms == 0 => con.answer_later(&req, "ok 0"),
+                None => {
+                    let until_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10 + ms as u64;
+                    con.net_waits.push(NetWait { req, ids, want, until_ms });
+                }
+            },
+        }
+        if !is_shell { con.s.me = saved.0; con.s.cwd = saved.1; }
+        return Vec::new();
+    }
     let file_call = matches!(id, sysabi::CALL_FLOCK | sysabi::CALL_WATCH | sysabi::CALL_UNWATCH | sysabi::CALL_OPEN | sysabi::CALL_FREAD | sysabi::CALL_CLOSE | sysabi::CALL_LIST | sysabi::CALL_STAT
         | sysabi::CALL_NET_OPEN | sysabi::CALL_NET_RECV | sysabi::CALL_NET_CLOSE);
     // Network connections (ABI 1.16): the answer line, and for a receive the raw bytes after it.
@@ -1937,12 +1983,34 @@ impl Console {
         proc::answer_call(req, body.as_bytes());
     }
 
+    /// Held `CALL_NET_WAIT` calls: looked at again once per 10 ms tick; answered when a connection they want is
+    /// ready or their time passes, dropped when their process ended.
+    fn net_waits_step(&mut self, now_ms: u64) {
+        if self.net_waits.is_empty() || now_ms == self.net_waits_ms { return; }
+        self.net_waits_ms = now_ms;
+        self.net_waits.retain(|w| proc::alive(w.req.pid));
+        let waits = core::mem::take(&mut self.net_waits);
+        for w in waits {
+            let ready = self.s.host.hw.nic.as_mut().map(|n| n.sock_poll(w.req.pid, &w.ids));
+            match ready {
+                Some(Ok(r)) => match net_wait_answer(&w.ids, &r, w.want) {
+                    Some(line) => self.answer_later(&w.req, &line),
+                    None if now_ms >= w.until_ms => self.answer_later(&w.req, "ok 0"),
+                    None => self.net_waits.push(w),
+                },
+                Some(Err(e)) => self.answer_later(&w.req, &net_err(proc::sysabi::Errno::Pipe, &e)),
+                None => self.answer_later(&w.req, &net_err(proc::sysabi::Errno::Pipe, "no network adapter")),
+            }
+        }
+    }
+
     /// Locks of processes that ended, waiting locks granted or timed out, and change notices.
     fn files_housekeeping(&mut self, now_ms: u64) {
         for pid in self.locks.pids() { if !proc::alive(pid) { self.locks.release(pid); } }
         if !self.files.open.is_empty() || !self.files.level.is_empty() { self.files.reap(proc::alive); }
         // Network connections of processes that ended are closed.
         if let Some(n) = self.s.host.hw.nic.as_mut() { if n.socks().iter().any(|x| !proc::alive(x.1)) { n.sock_reap(); } }
+        self.net_waits_step(now_ms);
         let (granted, expired) = self.locks.service(now_ms);
         for r in granted { self.answer_later(&r, "ok"); }
         for (r, e) in expired {
@@ -3078,7 +3146,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         resource: telemetry::Recorder::default(), ram_total, ram_fixed,
         shell_restarts: apppkg::Restarts::new(SHELL_RESTART_LIMIT, SHELL_RESTART_WINDOW_MS),
         pending: VecDeque::new(), once: Vec::new(), refused: Vec::new(),
-        locks: fslock::Locks::default(), watches: fslock::Watches::default(), files: aush::files::Files::default(),
+        locks: fslock::Locks::default(), watches: fslock::Watches::default(), files: aush::files::Files::default(), net_waits: Vec::new(), net_waits_ms: 0,
         elev: VecDeque::new(), elev_refused: Vec::new(), account_ids: Vec::new(), parked_shells: Vec::new(), switch: None };
     if cfg!(feature = "test-accounts") {
         match start_shell(&mut session) {

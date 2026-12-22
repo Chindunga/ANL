@@ -685,6 +685,30 @@ still answers, and that the firewall counted drops. It passes. The firewall's ow
   - refused addresses and refused non-admins;
   - a static address across a restart, then DHCP again.
 
+### Waiting for connections (ABI 1.24, 2026-12-22)
+
+Before this the socket calls only polled, so a program looped on `net_recv` with `sleep`.
+
+- `CALL_NET_WAIT` ms, want, id... sleeps until one of up to 8 of the caller's connections is readable
+  (`r`: a receive would report data, a datagram, a taken connection, the end or a failure) or writable
+  (`w`), or `ms` pass (at most 60 s; 0 only looks). It answers `ok <n>` and `<id>:<r|w|rw|x>` for each ready
+  connection; `x` is an id that is not open.
+- **How it works.** netd answers readiness without taking anything (`OP_SOCK_POLL`). A wait with nothing ready
+  is held by the kernel, as a waiting file lock is, and looked at again every 10 ms tick. The program sleeps in
+  its call meanwhile. A held wait is dropped when its process ends.
+- **Library and SDK.** `net_wait(conns, read, write, ms, out)` gives `NetReady { conn, read, write, gone }`.
+  The SDK's `net` module now also exports `net_recv_from`, `NetPeer` and `net_wait`.
+- **Tests.** `nettest wait` in the main suite checks:
+  - a 0 ms look, and a 1.5 s time-out;
+  - a writable UDP connection;
+  - the wake-up when the echo arrives;
+  - a TCP connection becoming writable once open, and its answer carried to the end by waits;
+  - ids that are closed or were never opened;
+  - bad arguments.
+
+With this, programs have TCP and UDP clients, listeners, IPv4, IPv6, names and blocking waits. There are no
+socket options (time-outs, keep-alive, no-delay) and no half-close.
+
 ### Fragments, loss, retransmission and time-outs (2026-12-22)
 
 - **Fragments.** smoltcp in netd now has IPv4 fragmentation and reassembly: datagrams up to 8 KiB, with 4 being

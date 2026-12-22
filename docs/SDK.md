@@ -142,7 +142,8 @@ The file dialog: `cx.open_dialog(tag, Mode::Open | Mode::Save, dir)`.
 
 ## Networking and permissions
 
-- `aurora_sdk::net` holds the connection calls: `net_open` (TCP or UDP, IPv4, IPv6, names), `net_send`, `net_recv`, `net_listen`, `net_accept` and `net_close`.
+- `aurora_sdk::net` holds the connection calls: `net_open` (TCP or UDP, IPv4, IPv6, names), `net_send`, `net_recv`, `net_recv_from`, `net_listen`, `net_accept` and `net_close`.
+- The calls do not block. `net_wait` (ABI 1.24) sleeps until one of up to 8 connections is readable or writable, or a time passes (at most 60 s; 0 only looks). Use it instead of a loop of `net_recv` and `sleep`: a connection that is not open shows as `gone`.
 - An app needs the `network` permission. The firewall's outbound rules apply.
 - `aurora_sdk::permissions()` reports what the program may do at all (files, network, processes, messages). This comes from its system-call filter.
 - An app's own permissions are checked call by call. The first time an app needs one it does not have, the person at the screen is asked.
