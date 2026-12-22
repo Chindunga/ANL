@@ -716,23 +716,24 @@ whole power policy; acpid and the kernel report and apply.
 | Phase | State |
 |---|---|
 | 0. Baseline | Done: host tests and the QEMU suites were run before the changes |
-| 1. Versioned IPC | Done: power protocol 2 (`abi/poweripc.rs`). A protocol-1 powerd still works, and the kernel keeps the policy then |
+| 1. Versioned IPC | Done: power protocol 3 (`abi/poweripc.rs`). A protocol-1 powerd still works, and the kernel keeps the policy then; a protocol-2 powerd leaves device runtime PM to the kernel's rules |
 | 2. Telemetry with freshness | Done: validated records, whole sets, 75 s freshness. Stale readings are never acted on. Unreadable devices are flagged |
 | 3. Provider lifecycle, mock provider | Done: registration, generations, acks with observed state, retries, lost providers. Host-tested with a mock |
 | 4. CPU provider | Done: `kernel-cpu`, 12.5% steps, never above the request, read back |
 | 5. Thermal migration from acpid | Done: acpid's policy and action lines removed; firmware trip points, hysteresis and the hot curve in powerd |
 | 6. Emergency thermal and battery | Done: notice, emergency generation, ordered power-off. The kernel's 15 s safety net and the emergency log. Battery warning, sleep, power-off |
 | 7. Display | Done: timeout from the policy, `PreventDisplaySleep`, blank with read-back, wake on any input. No panel power control (reported) |
-| 8. Device topology and runtime PM | Partly: the PCI tree (bridges, PCI PM, wake capability, the driver contract) reaches powerd's graph; runtime PM on/off is a provider. Per-device runtime PM decisions are still the kernel's |
+| 8. Device topology and runtime PM | Done (protocol 3): the PCI tree (bridges, PCI PM, wake capability, driver contract, unclaimed, class) reaches powerd. powerd decides each device's state (`OUT_DEVICE`); the kernel applies it, refuses unsafe requests, reads it back and answers (`EV_DEVICE_ACK`). The kernel's own rules are only a fallback when no protocol-3 powerd decides. Idle timeouts exist for the HD Audio controller only |
 | 9. ACPI/EC/GPE | Not done: no embedded controller access and no AML GPE methods. Reported as unreadable or unsupported, never guessed |
 | 10. Fan control | Not done: no provider; the fan mechanism is reported as unsupported (firmware-managed) |
-| 11. Sleep/wake | Partly: the wake source (RTC, button, input) reaches powerd and the status. `CanSleep` and dark wake are not wired to platform sources |
+| 11. Sleep/wake | Mostly: the wake source (RTC, button, input) reaches powerd. powerd decides dark wakes: an RTC wake from its own maintenance alarm (an idle or lid sleep with `idlewake`) is dark. The display is asked to blank after 1 s; input makes it a full wake with the policy's timeout; otherwise powerd sleeps again when the dark-wake window ends. Scheduled and requested sleeps wake fully. `CanSleep` stays unused: every idle sleep starts in powerd, so the kernel never needs to ask. Dark wake is host-tested, not exercised in QEMU |
 | 12. Hardening | Done for this scope: only the kernel-started powerd is the port; request, payload and mask validation; rate limits; per-start generation seeds; fallback on powerd loss; fuzzed telemetry decoder. `power inject` is admin-only and in test builds only |
 
 Tests:
-- powerd: 32 unit and 17 scenario tests (policy table, hysteresis, stale hold, telemetry sets, providers, emergencies, notices).
+- powerd: 36 unit and 17 scenario tests (policy table, hysteresis, stale hold, telemetry sets, providers, emergencies, notices, device decisions).
 - acpidev: 11 tests (telemetry records, unreadable devices).
-- The QEMU `acpi` suite at boot: protocol 2, three providers, the policy (power-saver, hot, 63% asked, 62%
+- The QEMU `acpi` suite at boot: protocol 3 (powerd puts the unclaimed NIC in D3hot, the kernel confirms and the
+  fallback never runs), three providers, the policy (power-saver, hot, 63% asked, 62%
   applied), and every mechanism, provider, telemetry and emergency status line.
 - After `become admin`:
   - an injected low battery gives the warning notice;
@@ -899,12 +900,25 @@ over USB and over PS/2, covers:
 - the gb layout from Settings, and the de layout from the shell, typing `say züé` with the dead acute;
 - Arabic: the reader speaks "الملفات, زر, ١ من ٦", and the shelf tooltip and the bar change.
 
+Second round:
+- choices are saved per person (`~/.aura-prefs`) and restored at sign-in;
+- the Settings tabs and Accessibility rows are translated;
+- the tree reports the Terminal caret position and the Notes line;
+- the reader announces new notifications;
+- Ctrl+U enters a character by its Unicode code in the Terminal and Find;
+- Escape closes Settings, Notes and Files, and Home and End work in Files and Notes.
+
+The QEMU suite locks and signs in again. It checks:
+- that the saved choices are reloaded and that `~/.aura-prefs` holds `text 130`;
+- that the reader says the welcome notification;
+- that Ctrl+U 2 0 A C Space types €.
+
 Not yet:
-- saving these settings per person;
 - mirroring the window layout for right-to-left locales;
-- speech or braille output;
-- CJK and Indic fonts and input methods;
-- translations for program text beyond the catalog (Settings row labels are still English).
+- speech or braille output (the reader writes captions and a `reader:` stream);
+- CJK and Indic fonts, and conversion input methods.
+
+The screen-reader item stays open in the roadmap until there is speech output.
 
 ## Coordinated workstream: graphics
 

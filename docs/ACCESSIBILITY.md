@@ -28,6 +28,10 @@ At most one element is focused. Each window marks its focused element; when noth
 front window itself carries the focus. A modal surface (the shelf in keyboard mode, Find, a prompt or the
 switcher) takes the focus from windows.
 
+**Caret.** The Terminal command line reports its caret position when the caret is not at the end, for example
+"12 characters, caret at 4". Notes reports the line it shows ("line 3 of 40"). Both are positions only, never
+text.
+
 **Secrets.** Secret text fields report only their length ("4 characters"), never the characters. This covers
 the PIN fields and the Terminal command line, since a command such as `become alice 1111` carries a PIN.
 
@@ -53,6 +57,9 @@ Each announcement does two things:
 - it is shown in a caption strip under the bar;
 - it is written to the log as a `reader:` line.
 
+New notifications are announced once, whatever has the focus, including the welcome after sign-in. This
+works like a live region.
+
 There is no speech synthesizer. A speech or braille back end would read the same `reader:` stream; neither
 exists yet.
 
@@ -63,6 +70,9 @@ These parts work without a pointer:
   Escape leaves.
 - **Windows:** Alt+Tab and Alt+Shift+Tab switch, Alt+F4 closes, Super+Up maximises or restores.
 - **Find:** Super+Space opens it.
+- **Escape:** closes Settings, Notes and Files (in Files, the first Escape clears the selection).
+- **Files:** Home and End jump to the first and last item.
+- **Notes:** Home and End go to the first and last line.
 - **Magnifier:** Super+= zooms in, Super+- zooms out, Super+0 turns it off.
 - **Settings:** Tab and Shift+Tab move between its pages.
   - Permissions: the arrow keys, Page Up and Page Down.
@@ -84,7 +94,13 @@ Settings > Accessibility, or `a11y` in the Terminal:
 | Language and formats | the six locales below | The same as `locale <tag>`. |
 | Keyboard layout | us, gb, de, fr, dvorak | The same as `keyboard <layout>`. |
 
-These settings last for the session; they are not saved yet.
+Each change goes through the shell, which saves it for the signed-in person in `~/.aura-prefs` (one
+`key value` per line). The settings come back at sign-in. Another person starts from the defaults plus their
+own saved choices. While a person's home is still locked (encrypted and not yet unlocked), a change applies
+for the session but cannot be saved.
+
+The Settings tab names and the Accessibility row labels come from the message catalogs, so they follow the
+language.
 
 **Text size limits.** Built-in windows keep their fixed layouts, so at 150% and 200% long labels can be clipped. Only the glyphs grow, not the rows and buttons around them.
 
@@ -150,4 +166,15 @@ The kernel (`kernel/src/keyboard.rs`) runs a single composer for PS/2 and USB, a
 the layout. The QEMU suite switches to de and types `say` followed by the y, [, = and e keys. The command line
 must then read `say züé`, which checks the Y/Z swap, the ü key and the acute dead key.
 
-**Not yet:** input methods for scripts that need composition beyond dead keys (CJK), and per-user saved layouts.
+## Unicode input method
+
+In the Terminal and in Find, Ctrl+U starts a Unicode entry:
+1. Type up to six hex digits; a small panel shows "U+…".
+2. Press Space or Enter to type the character. Backspace removes a digit; any other key cancels.
+
+For example, Ctrl+U 2 0 A C Space types €. The log records the code point (`ime: U+20AC typed`), not the
+surrounding text.
+
+The keyboard layout is saved with the other preferences and comes back at sign-in.
+
+**Not yet:** conversion input methods for CJK (candidate windows).

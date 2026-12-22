@@ -113,6 +113,44 @@ buffer and checks that it reads back black. It reports this honestly as "no pane
 Any raw input wakes the display, modifiers included: PS/2 bytes or a USB HID report. Video playback counts as
 activity.
 
+## Devices (protocol 3)
+
+`powerd` also decides each device's runtime power state (`powerd/src/devpm.rs`, host-tested).
+
+**What the kernel sends.** Each PCI device goes to `powerd` as `EV_DEVICE`, with:
+- its parent;
+- `DS_*` flags: PCI PM, wake capability, the driver contract, suspended, bridge;
+- `DS_UNCLAIMED` when no driver took the device;
+- the PCI class.
+
+**What powerd decides:**
+
+| Device | Decision |
+| --- | --- |
+| Unclaimed, with PCI PM | Suspend (D3hot) |
+| Sound controller (class 0403), with PCI PM and a driver | Suspend after 30 s without sound on AC, 10 s on battery |
+| Bridges, displays, host and ISA parts, SMBus | Stay on |
+| Anything, when the policy turns runtime device PM off | Unclaimed devices come back to D0; the sound controller is never suspended |
+
+Decisions go out as `OUT_DEVICE` and are sent again only when they change. An unanswered decision is retried
+after 3 s, up to 3 times. After that it is marked failed.
+
+**What the kernel does.** The kernel (`runtime_pm::apply`) carries out each decision and checks it first. It
+refuses to:
+- suspend or resume a device a driver uses;
+- touch a bridge, display or host part;
+- accept an idle timeout above a day.
+
+It reads the PCI power state back and answers `EV_DEVICE_ACK` with the result and the observed flags. When a
+device loses its driver at run time, the kernel announces it again with new flags, and `powerd` decides.
+
+**Fallback.** The kernel's built-in rules (the old behaviour) run only while no protocol-3 `powerd` decides:
+- none started within 30 s of boot;
+- a protocol 1 or 2 `powerd` adopted the port;
+- `powerd` was lost.
+
+`power status` names the decider: "decided by powerd" or "the kernel's fallback rules".
+
 ## When powerd is not deciding
 
 At boot before `powerd` adopts the port, after it ends, or with a protocol-1 `powerd`, the kernel runs the same
@@ -135,4 +173,7 @@ runtime PM and display timeout, and asks for sleep on a critical battery or a cl
 ## Not done
 
 See [POWER.md](POWER.md#not-done). In short: no embedded controller access, no AML GPE event methods, no fan
-control, no panel power control, and `CanSleep` and dark wake are not wired to platform wake sources.
+control and no panel power control. Dark wake is decided by powerd for its own maintenance alarms;
+`CanSleep` is unused because every idle sleep starts in powerd. Only
+the HD Audio controller has an idle tracker, so idle timeouts for other claimed devices are answered
+`unsupported`.

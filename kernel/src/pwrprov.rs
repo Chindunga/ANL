@@ -291,7 +291,7 @@ pub fn topology(pci: &[crate::drivers::pci::Dev]) -> Vec<(u32, u32, u64, String)
         if crate::runtime_pm::is_unclaimed(d.driver) { flags |= wire::DS_UNCLAIMED; }
         flags |= wire::ds_class_bits(d.class, d.subclass);
         crate::runtime_pm::register(d, me);
-        let name = format!("{} {}", d.slot(), d.driver.split(' ').next().unwrap_or(""));
+        let name = format!("{} {}", d.slot(), if crate::runtime_pm::is_unclaimed(d.driver) { "unclaimed" } else { d.driver.split(' ').next().unwrap_or("") });
         out.push((me, parent, flags, name));
     }
     out

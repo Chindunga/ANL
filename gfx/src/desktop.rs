@@ -1293,6 +1293,8 @@ impl Desktop {
     pub fn tick(&mut self, now_ms: u64, p: &mut dyn Provider) -> Redraw {
         let m = self.comp.marks();
         let r = self.tick_inner(now_ms, p);
+        // A sign-in finished or a notification arrived in this tick: the reader hears of it too.
+        let r = if self.announce() { self.dirty_all(); Redraw::Full } else { r };
         self.settle(m, r)
     }
 
