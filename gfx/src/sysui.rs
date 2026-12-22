@@ -405,11 +405,14 @@ pub fn permission_prompt(cv: &mut Canvas, f: &mut Fonts, req: &PromptReq, focus:
     icons::app(cv, AppIcon::Program, c.x + 52.0, c.y + 56.0, 56.0);
     let head = format!("Allow {} to {}?", req.app, req.what);
     let mut y = c.y + 44.0;
-    for ln in wrap_words(f, Face::Semibold, 18.0, &head, c.w - 128.0) { f.draw(cv, Face::Semibold, 18.0, c.x + 96.0, y, &ln, pal.ink, 1.0, 0.0); y += 24.0; }
+    // The request names what exactly is asked (a file, a call, the program asking); it may take three lines,
+    // and the explanation below gives way to it, so nothing runs into the buttons.
+    let bottom = l.deny.y - 10.0;
+    for ln in wrap_words(f, Face::Semibold, 18.0, &head, c.w - 128.0).into_iter().take(3) { f.draw(cv, Face::Semibold, 18.0, c.x + 96.0, y, &ln, pal.ink, 1.0, 0.0); y += 24.0; }
     y = y.max(c.y + 92.0);
     let name = Perms(req.perm).title();
     let body = format!("{} is an installed app asking for this permission ({}). Always allow remembers your choice for your account; you can change it later in Settings, Permissions.", req.app, name);
-    for ln in wrap_words(f, Face::Regular, T_BODY, &body, c.w - 128.0) { f.draw(cv, Face::Regular, T_BODY, c.x + 96.0, y, &ln, pal.ink2, 1.0, 0.0); y += 19.0; }
+    for ln in wrap_words(f, Face::Regular, T_BODY, &body, c.w - 128.0) { if y > bottom { break; } f.draw(cv, Face::Regular, T_BODY, c.x + 96.0, y, &ln, pal.ink2, 1.0, 0.0); y += 19.0; }
     button(cv, f, l.deny, PROMPT_BUTTONS[0], false, focus == 0, acc, pal);
     button(cv, f, l.once, PROMPT_BUTTONS[1], false, focus == 1, acc, pal);
     button(cv, f, l.always, PROMPT_BUTTONS[2], true, focus == 2, acc, pal);

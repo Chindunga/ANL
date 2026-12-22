@@ -14,6 +14,8 @@ fn check() -> i32 {
     if mmap_file("/etc/aura/users", 4096, false).map(|_| ()) != Err(Errno::Acces) { return 3; }
     if unveil("/", UNVEIL_READ) != Err(Errno::Perm) { return 4; }
     if restrict(ALLOW_ALL, false).map(|a| a & ALLOW_DRIVER != 0).unwrap_or(false) || allowed().0 & ALLOW_DRIVER != 0 { return 5; }
+    // It runs on the app's behalf, with exactly the app's declared permissions (sandboxapp declares files.read).
+    if syscall(SYS_GETID, ID_DECLARED, 0) != 1 { return 6; }
     0
 }
 fn main() -> i32 {

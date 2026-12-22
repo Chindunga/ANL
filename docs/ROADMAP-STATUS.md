@@ -204,14 +204,28 @@ and the sandbox suite fails on any `BAD` line.
 | Delegation through the file service | open, list and stat `/etc`; open through `..` | File service checks the caller's veil and app rights |
 | Delegation through shell calls | read, delete, run, grant | `apppkg::check` (veil first, then permissions) |
 | Signals | `kill` of the parent and of pid 1 | No signal right (`Perm`) |
-| Inheritance by spawn | `escapekid` checks its own limits | The child inherits the veil and filter, locked |
+| Inheritance by spawn | `escapekid` checks its own limits and declared set | The child inherits the veil and filter, locked, and runs as the app with the app's declared permissions (since 2026-12-22) |
 | Inheritance by exec | `exec` into `escapekid` | Limits survive exec |
 
 Found: none of the routes got through. The one failed check on the first run was the test's own mistake. It
 expected `Acces` for a `..` path, but the kernel refuses such paths earlier, with `Inval`.
 
-Not yet: a written capability model document, revocation tests while a call is in progress, and checks that
-permission prompts describe the capability accurately.
+Since 2026-12-22 ([CAPABILITIES.md](CAPABILITIES.md)):
+
+- A capability model with eight classes (files, network, devices, input, display, system information,
+  processes, privileged), each tied to the boundary that enforces it.
+- Inheritance is defined and enforced. Found on the way: a child an app started kept its filter and path
+  limits but not the app's identity. It was checked as an unnamed program with no permissions, under its own
+  program name, so it got a data folder of its own (`~/Library/Application Support/<child>`) outside the app's,
+  could not use what the person had allowed the app, and a prompt for it would have named the wrong program.
+  A child now runs as the app with the app's declared set (the intersection when the child is itself an app);
+  `exec` keeps the app identity.
+- Revocation semantics are written down: the next call for stored grants, policy blocks and Settings (which
+  also ends "Allow this time"); open files and connections are not taken back.
+- Prompts name the exact file or shell call and, for a child, the program that asked. The apps suite checks
+  the file path in the prompt.
+
+Not yet: a test that revokes while a call is in progress, and destination limits for `network`.
 
 ## Phase 3 §8.1 — File-system correctness (model tests)
 

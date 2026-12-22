@@ -115,8 +115,12 @@ struct Task {
     nice: i8, vrun: u64,
     /// Class inherited from threads waiting on priority-inheritance locks this task owns (0 none).
     boost: u8,
-    /// Started from an app package (its declared permissions apply).
+    /// Started from an app package (its declared permissions apply), or started by such a process: a child or an
+    /// `exec` of an app runs on its behalf, with at most its permissions (roadmap §7.3, inheritance).
     app: bool,
+    /// The app a task runs on behalf of: its grants, policy and data folders are looked up under this name (the
+    /// program's own name for an app package; the parent's app for its children). Zero when `app` is false.
+    appname: [u8; 16],
     parent: u32, group: u32, share: usize, prio: u8, wait: u32, cpu_limit: u64, tls: u64, svc: u8, hbase: u64,
     /// Pages of heap and mappings together the process may hold (`limit` `LIMIT_MEMORY`; 0: no limit of its own).
     mem_limit: u64,
@@ -351,7 +355,7 @@ fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
     Task { pid, uid, name: fixed(name), user: fixed(user), ruid: uid, suid: uid, ruser: fixed(user), suser: fixed(user), state: State::Ready, rsp: 0, cr3: paging::kernel_root(), kstack_top: 0,
         kstack: None, space: None, out: [0; OUT], head: 0, tail: 0, ticks: 0, started: TICKS.load(Ordering::Relaxed), code: 0,
         fault: (0, 0, 0), fault_ctx: (0, 0), fault_regs: [0; 15], image: (0, 0, 0), on: NONE, pin: NONE, last: NONE, idle: false, req: (0, 0, 0, 0), taken: false, died: 0, declared: 0,
-        nice: 0, vrun: 0, boost: 0, app: false,
+        nice: 0, vrun: 0, boost: 0, app: false, appname: [0; 16],
         parent: 0, group: pid, share: 0, prio: 1, wait: 0, cpu_limit: 0, tls: 0, svc: 0, hbase: 0, mem_limit: 0, req2: (0, 0), nowait: 0, guard: false, pagein: 0, pwait: (0, 0, 0),
         heap: 0, mbox: [[0; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [0; sysabi::MSG_DEPTH], mhead: 0, mcount: 0,
         notify_exit: false, exit_told: false, stop_note: 0, nudged: false, service: false, woke_tsc: 0, interactive: false,
@@ -2593,7 +2597,9 @@ fn exec_into(caller: u32, new: u32, args: Vec<u8>) -> bool {
         unsafe { core::ptr::copy_nonoverlapping(c.rsp as *const Frame, t.rsp as *mut Frame, 1); }
         let old = core::mem::replace(&mut t.space, c.space.take());
         t.cr3 = c.cr3; t.hbase = c.hbase; t.heap = 0; t.tls = 0;
-        t.name = c.name; t.image = c.image; t.declared = c.declared; t.app = c.app;
+        t.name = c.name; t.image = c.image;
+        // An app that replaces itself stays that app, with no more than it had; a plain program takes on the new one's.
+        if !t.app { t.declared = c.declared; t.app = c.app; t.appname = c.appname; }
         t.fault = (0, 0, 0); t.fault_ctx = (0, 0); t.guard = false; t.pagein = 0; t.pwait = (0, 0, 0); t.nowait = 0;
         t.allow &= c.allow; t.strict |= c.strict;
         if t.veil.is_none() { t.veil = c.veil.take(); }
@@ -2888,7 +2894,10 @@ fn serve_memory_of(only: Option<u32>, spawner: &mut dyn FnMut(&str, Option<&[u8]
                             // A child joins its parent's process group and session,
                             // and keeps its system-call filter, so a restricted process cannot escape it by starting another.
                             let (pg, sd, al, st, vl) = s.tasks.iter().flatten().find(|p| p.pid == j.pid).map_or((pid, pid, sysabi::ALLOW_ALL, false, None), |p| (p.pgid, p.sid, p.allow, p.strict, p.veil.clone()));
+                            // A child of an app runs on the app's behalf: the app's name and permissions, never more.
+                            let app = s.tasks.iter().flatten().find(|p| p.pid == j.pid && p.app).map(|p| (p.declared, p.appname));
                             if let Some(c) = find(&mut s, pid) {
+                                if let Some((declared, name)) = app { c.declared = if c.app { c.declared & declared } else { declared }; c.app = true; c.appname = name; }
                                 c.parent = j.pid; c.prio = j.prio; c.nice = j.nice; c.pgid = pg; c.sid = sd; c.allow = al & c.allow; c.strict = st || c.strict; if vl.is_some() { c.veil = vl; }
                                 c.args = core::mem::take(&mut j.data);
                                 // SPAWN_STOPPED: it waits for SIGCONT, so the parent can set its limits first.
@@ -3466,7 +3475,13 @@ pub fn veil_of(pid: u32) -> Option<alloc::sync::Arc<apppkg::Veil>> {
 
 /// Records the permissions an app package declared; call right after `spawn`.
 pub fn set_declared(pid: u32, declared: u16) {
-    without_interrupts(|| { let mut s = SCHED.lock(); if let Some(t) = find(&mut s, pid) { t.declared = declared; t.app = true; } })
+    without_interrupts(|| {
+        let mut s = SCHED.lock();
+        if let Some(t) = find(&mut s, pid) {
+            // Started by an app: it keeps that app's identity and can only lose permissions.
+            if t.app { t.declared &= declared; } else { t.declared = declared; t.app = true; t.appname = t.name; }
+        }
+    })
 }
 
 /// True if `pid` was started from an app package.
@@ -3474,9 +3489,9 @@ pub fn is_app(pid: u32) -> bool {
     without_interrupts(|| { let mut s = SCHED.lock(); find(&mut s, pid).is_some_and(|t| t.app) })
 }
 
-/// Declared permissions and name of `pid`.
+/// The app `pid` runs on behalf of (its own program name if it is not an app) and its declared permissions.
 pub fn app_of(pid: u32) -> Option<(String, u16)> {
-    without_interrupts(|| { let mut s = SCHED.lock(); find(&mut s, pid).map(|t| (text(&t.name), t.declared)) })
+    without_interrupts(|| { let mut s = SCHED.lock(); find(&mut s, pid).map(|t| (text(if t.app { &t.appname } else { &t.name }), t.declared)) })
 }
 
 /// How much one hold of the scheduler lock copies, at most: a picture or a whole screen is copied in pieces,

@@ -1640,6 +1640,8 @@ def app_permissions_smoke():
         # Run 2: this time for read, always for write; the screen shows the dialog first.
         n = start_app()
         require(r"prompt: show appdemo files\.read", n); time.sleep(1.0); q.shot("app-permission-prompt")
+        # The prompt names what exactly is asked (roadmap 7.3): the file, as an absolute path.
+        require(r"prompt: appdemo asks to read your files \(pid \d+; /[^)]+\)", n)
         q.click(*ONCE); require(r"prompt: answered appdemo files\.read once", n)
         answer(n, "files.write", ALWAYS, "always")
         t = finish_app(n)

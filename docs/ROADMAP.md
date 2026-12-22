@@ -201,12 +201,12 @@ Do not treat `Implemented` as equivalent to `Hardware validated`.
 
 ## 7.3 Application sandboxing
 ### Work items
-- [ ] Define a formal application capability model.
-- [ ] Separate file, network, device, input, display, and privileged capabilities.
-- [ ] Define permission inheritance and revocation.
+- [x] Define a formal application capability model.
+- [x] Separate file, network, device, input, display, and privileged capabilities.
+- [x] Define permission inheritance and revocation.
 - [x] Audit syscall filters and path restrictions.
 - [x] Test access through IPC and delegated services.
-- [ ] Make permission prompts describe the requested capability accurately.
+- [x] Make permission prompts describe the requested capability accurately.
 - [x] Add automated sandbox escape tests.
 ### Acceptance criteria
 - Every advertised permission is enforced at a defined boundary.

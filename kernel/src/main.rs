@@ -1075,7 +1075,9 @@ struct Console { s: Sess, queue: VecDeque<String>, shell: u32, fresh_cwd: bool, 
     /// Set by a sign-in that parked the previous person's session (their uid): the desktop loop swaps desktops.
     switch: Option<u32> }
 
-struct Pending { req: proc::CallReq, perm: apppkg::Perms, app: String, at: u64 }
+/// A held call waiting for the person's answer. `detail` says exactly what it would do (the file or call, and the
+/// program, when a child runs on an app's behalf), so the prompt names the request, not only the permission.
+struct Pending { req: proc::CallReq, perm: apppkg::Perms, app: String, at: u64, detail: String }
 
 impl Console {
     /// What the desktop would find if it asked now for a permission prompt or an elevation request: when this
@@ -1136,7 +1138,16 @@ impl Provider for Console {
         }
         rows
     }
-    fn set_user_perm(&mut self, app: &str, perm: u16, on: bool) -> Result<(), String> { self.s.set_user_permission(app, perm, on) }
+    fn set_user_perm(&mut self, app: &str, perm: u16, on: bool) -> Result<(), String> {
+        self.s.set_user_permission(app, perm, on)?;
+        // Switching a permission off in Settings also ends any "Allow this time" the app's processes hold for it.
+        if !on {
+            let before = self.once.len();
+            self.once.retain(|(pid, m)| !(*m & perm != 0 && proc::app_of(*pid).is_some_and(|(a, _)| a == app)));
+            if self.once.len() != before { serial::write_line(&format!("[ ok ] prompt: {} lost {} for this run too", app, apppkg::Perms(perm).name())); }
+        }
+        Ok(())
+    }
     fn set_system_perm(&mut self, app: &str, perm: u16, state: u8) -> Result<(), String> { self.s.set_system_permission(app, perm, state) }
     fn pkg_rows(&mut self) -> Vec<aurora_gfx::provider::PkgRow> { self.s.software_rows() }
     fn pkg_history(&mut self) -> Vec<String> { self.s.history_lines() }
@@ -1150,7 +1161,8 @@ impl Provider for Console {
         let i = self.pending.iter().position(|p| p.req.uid == me)?;
         if i != 0 { let p = self.pending.remove(i).unwrap(); self.pending.push_front(p); }
         let p = self.pending.front()?;
-        Some(aurora_gfx::provider::PromptReq { app: p.app.clone(), perm: p.perm.0, what: String::from(p.perm.describe()) })
+        let what = if p.detail.is_empty() { String::from(p.perm.describe()) } else { format!("{} ({})", p.perm.describe(), p.detail) };
+        Some(aurora_gfx::provider::PromptReq { app: p.app.clone(), perm: p.perm.0, what })
     }
     fn answer_prompt(&mut self, a: aurora_gfx::provider::Answer) {
         use aurora_gfx::provider::Answer;
@@ -1748,8 +1760,15 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
                 let declined = con.refused.iter().any(|(pid, m)| *pid == req.pid && *m == p.0);
                 // Ask the person at the screen. Only the signed-in user's own apps can ask, and only once per process and permission.
                 if !declined && req.uid == saved.0.uid && saved.0.uid != 65534 {
-                    serial::write_line(&format!("[ ok ] prompt: {} asks to {} (pid {})", app, p.describe(), req.pid));
-                    con.pending.push_back(Pending { req, perm: p, app, at: arch::idt::TICKS.load(Ordering::Relaxed) * 10 });
+                    // What exactly: the first path the call names, else the call; and the program, if it is not the app itself.
+                    let mut detail = if apppkg::file_args(id) > 0 && !args.is_empty() { con.s.abs(args[0]) }
+                        else { aush::calls::def(id).map(|d| format!("`{}`", d.name)).unwrap_or_default() };
+                    if let Some(prog) = proc::name_of(req.pid).filter(|n| *n != app) {
+                        if !detail.is_empty() { detail.push_str(", "); }
+                        detail.push_str(&format!("asked by {}, which it started", prog));
+                    }
+                    serial::write_line(&format!("[ ok ] prompt: {} asks to {} (pid {}; {})", app, p.describe(), req.pid, detail));
+                    con.pending.push_back(Pending { req, perm: p, app, at: arch::idt::TICKS.load(Ordering::Relaxed) * 10, detail });
                     con.s.me = saved.0; con.s.cwd = saved.1;
                     return Vec::new();
                 }

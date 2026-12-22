@@ -220,8 +220,10 @@ but nobody has allowed, the kernel holds the call and the desktop shows a
 modal dialog: Don't allow, Allow this time, Always allow. Escape means Don't
 allow. Always allow stores a per-user grant. Allow this time lasts until the
 process exits. Don't allow is remembered for that process. A prompt that
-nobody answers is refused after 120 seconds, and prompts for a user are
-dropped on sign-out. Calls an app never declared, and calls blocked by the
+nobody answers is refused after 120 seconds; a prompt for a user who is not
+at the screen waits for them and times out the same way. The dialog names
+the exact file or call, and the program that asked when an app's child did.
+Inheritance and revocation are in [CAPABILITIES.md](CAPABILITIES.md). Calls an app never declared, and calls blocked by the
 admin, are refused without a prompt.
 
 ## Settings, Permissions
