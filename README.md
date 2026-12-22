@@ -157,8 +157,8 @@ selected `no_std` crates used with default features off:
 | [argon2](https://crates.io/crates/argon2) (RustCrypto) | 0.5 | MIT OR Apache-2.0 | PIN hashing and key derivation (Argon2id v1.3, 19 MiB, 2 passes) |
 | [chacha20poly1305](https://crates.io/crates/chacha20poly1305), [chacha20](https://crates.io/crates/chacha20) (RustCrypto) | 0.10 / 0.9 | Apache-2.0 OR MIT | XChaCha20-Poly1305 file and key encryption; ChaCha20 DRBG |
 | [hkdf](https://crates.io/crates/hkdf), [sha2](https://crates.io/crates/sha2) (RustCrypto) | 0.12 / 0.10 | MIT OR Apache-2.0 | HKDF-SHA256 key separation; SHA-256 for `sum` and fingerprints |
-| [x25519-dalek](https://crates.io/crates/x25519-dalek) | 2 | BSD-3-Clause | admin key escrow (X25519 sealed boxes) |
-| [ed25519-dalek](https://crates.io/crates/ed25519-dalek) | 2 | BSD-3-Clause | program signatures |
+| [x25519-dalek](https://crates.io/crates/x25519-dalek) | 3 | BSD-3-Clause | admin key escrow (X25519 sealed boxes) |
+| [ed25519-dalek](https://crates.io/crates/ed25519-dalek) | 3 | BSD-3-Clause | program signatures |
 | [zeroize](https://crates.io/crates/zeroize) | 1 | Apache-2.0 OR MIT | wiping key material |
 | [hmac](https://crates.io/crates/hmac), [pbkdf2](https://crates.io/crates/pbkdf2) (RustCrypto) | 0.12 / 0.12 | MIT OR Apache-2.0 | reading PINs saved by 0.7 (PBKDF2), upgraded at first sign-in |
 | [miniz_oxide](https://crates.io/crates/miniz_oxide) | 0.8 | MIT OR Zlib OR Apache-2.0 | DEFLATE for `pack` / `unpack` |

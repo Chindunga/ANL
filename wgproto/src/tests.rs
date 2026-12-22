@@ -21,7 +21,7 @@ struct Pair { ours: Tunnel, theirs: Tunn, now: u64, seq: u32 }
 fn pair(psk: Option<[u8; 32]>) -> Pair {
     let (a, b) = ([0x11u8; 32], [0x22u8; 32]);
     let cfg = Config { private: a, peer_public: public_key(&b), psk: psk.unwrap_or([0; 32]), keepalive_s: 0 };
-    let theirs = Tunn::new(x25519_dalek::StaticSecret::from(b), x25519_dalek::PublicKey::from(public_key(&a)), psk, None, 7, None);
+    let theirs = Tunn::new(boringtun::x25519::StaticSecret::from(b), boringtun::x25519::PublicKey::from(public_key(&a)), psk, None, 7, None);
     Pair { ours: Tunnel::new(cfg, 0x1234), theirs, now: 1_000, seq: 0 }
 }
 impl Pair {

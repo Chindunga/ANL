@@ -2,6 +2,7 @@
 
 ## Unreleased (after 0.11.0)
 
+- Dependency advisories (roadmap §14.1): a CI job runs `cargo audit` on both lockfiles. It found curve25519-dalek 4.1.3 (RUSTSEC-2026-0620, AVX-512 arithmetic); `crypto` and `wgproto` now use ed25519-dalek and x25519-dalek 3 with curve25519-dalek 5.1. Two advisories without a fix are ignored with their reasons: the host-only WireGuard test peer (boringtun) and crypto-bigint in embedded-tls.
 - Ownership and issues (roadmap §14.4): `docs/OWNERS.md` maps every path to an area and an owner role; issue forms for bug reports and work items; `doc-check` enforces both. The README says how to report a security hole.
 - Congestion test (roadmap §10.1): `nettest upload` sends 256 KiB through 10% loss to a checking sink, with netd's TCP as the sender. It found the throughput limit: 65 KB/s in QEMU, set by the kernel's frame relay, not the link (PERFORMANCE.md).
 - App logging (roadmap §12.3): `aurora_sdk::log::line` writes to the app's own `~/Library/Logs/<app>.log`, named by the kernel after the calling app, with time, uptime and pid; lines cut at 240 bytes, the file rotated at 64 KiB. `applog show <app> [n]` and `applog list` read the logs back. `CALL_NET_WAIT` moved from 0xFF, the empty probe the SDK's `home()` sends, to 0xEF.

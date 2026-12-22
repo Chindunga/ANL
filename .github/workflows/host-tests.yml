@@ -60,6 +60,28 @@ jobs:
       - name: Clippy (correctness and suspicious lints are errors)
         run: cargo clippy --workspace --exclude aurora-kernel -- -A clippy::all -D clippy::correctness -D clippy::suspicious
 
+  # Roadmap §14.1: known vulnerabilities in dependencies (RustSec), for the host workspace and the ring-3
+  # programs. Ignored advisories, each with its reason, are in .cargo/audit.toml and userland/.cargo/audit.toml.
+  audit:
+    name: Dependency advisories
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-20
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: Host workspace
+        run: cargo audit
+      - name: Ring-3 programs
+        working-directory: userland
+        run: cargo audit
+
   kernel-check:
     name: Kernel UEFI compile check
     runs-on: ubuntu-24.04
