@@ -2,6 +2,15 @@
 
 ## Unreleased (after 0.11.0)
 
+- Packages, updates and developers (roadmap §12, [status](docs/ROADMAP-STATUS.md#phase-7-12-packages-updates-and-the-developer-ecosystem)):
+  - `pkg inspect <file.aap>`, without installing: digest, signer, certificate, permissions, sandbox, and whether this system would take it;
+  - `pkg history` and a History tab in Software: every install, update, rollback and removal, with the reason for a failure;
+  - all-or-nothing installs: a failed install takes out the dependencies it added;
+  - developer certificate end dates (`aurora-dev certify --expires`) and revocation of one developer key (`developer-key`);
+  - `aurora-dev inspect` checks a package offline;
+  - a manifest schema table, signing-key rotation rules, and a [developer guide](docs/DEVELOPERS.md);
+  - CI is pinned to nightly 2026-12-20; the next nightly fails to build `compiler_builtins` with KCFI.
+- powerd power protocol 3: powerd decides each device's runtime power state, and the kernel's rules are a fallback. powerd also decides dark wakes. [Power policy](docs/POWER-POLICY.md#devices-protocol-3).
 - Accessibility and localization (roadmap §11.4, [details](docs/ACCESSIBILITY.md)):
   - an accessibility tree and a screen reader (captions and `reader:` log lines);
   - Settings > Accessibility, with screen reader, text size, high contrast, reduce motion, language and keyboard;

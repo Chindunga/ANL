@@ -8,6 +8,9 @@
 //!   aurora-dev sign    <dev-dir> <cert> <manifest> <elf> [out.aap] [--root <signing.pub>]
 //!       Run by the developer: builds the package, signs it with the developer key and attaches the
 //!       certificate. With --root the result is checked exactly as AuroraOS will check it.
+//!   aurora-dev inspect <file.aap> [--root <signing.pub>] [--on YYYY-MM-DD]
+//!       Shows what a package holds and who signed it; with --root, whether AuroraOS would accept it (and on
+//!       a given day, for certificate end dates). Exits 1 when it would be refused.
 use apppkg::developer::{self, Cert};
 use aurora_crypto::sign;
 use std::{fs, io::{Read, Write}, path::Path, process::exit};
@@ -31,7 +34,7 @@ fn read_pub(path: &str) -> [u8; 32] {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: aurora-dev keygen <dev-dir>\n       aurora-dev certify <build-key-dir> <id> <developer.pub> <permissions> <out.cert> [--expires YYYY-MM-DD] [name...]\n       aurora-dev sign <dev-dir> <cert> <manifest> <elf> [out.aap] [--root <signing.pub>]");
+    eprintln!("usage: aurora-dev keygen <dev-dir>\n       aurora-dev certify <build-key-dir> <id> <developer.pub> <permissions> <out.cert> [--expires YYYY-MM-DD] [name...]\n       aurora-dev sign <dev-dir> <cert> <manifest> <elf> [out.aap] [--root <signing.pub>]\n       aurora-dev inspect <file.aap> [--root <signing.pub>] [--on YYYY-MM-DD]");
     exit(2)
 }
 
@@ -105,6 +108,50 @@ fn main() {
             let out = rest.first().map(|s| s.to_string()).unwrap_or_else(|| format!("{}.aap", m.name));
             fs::write(&out, &file).unwrap_or_else(|e| die(e));
             println!("aurora-dev: {} {} signed by developer {} ({} bytes) written to {}", m.name, m.version_text(), cert.id, file.len(), out);
+        }
+        Some("inspect") if a.len() >= 3 => {
+            let mut rest: Vec<String> = a[3..].to_vec();
+            let mut opt = |name: &str| -> Option<String> {
+                let i = rest.iter().position(|s| s == name)?;
+                let v = rest.get(i + 1).cloned().unwrap_or_else(|| usage());
+                rest.drain(i..i + 2);
+                Some(v)
+            };
+            let root = opt("--root").map(|p| read_pub(&p));
+            let on = opt("--on").map(|d| developer::parse_date(&d).filter(|_| d.len() == 10).unwrap_or_else(|| die("--on needs YYYY-MM-DD")));
+            if !rest.is_empty() { usage(); }
+            let file = fs::read(&a[2]).unwrap_or_else(|e| die(format!("{}: {}", a[2], e)));
+            println!("file        {} ({} bytes)", a[2], file.len());
+            println!("sha256      {}", aurora_crypto::hex(&aurora_crypto::sha256(&[&file])));
+            let m = apppkg::peek(&file).unwrap_or_else(|e| die(format!("not a package: {}", e)));
+            println!("package     {} {} ({})", m.name, m.version_text(), if m.kind == apppkg::Kind::Tool { "tool" } else { "app" });
+            println!("asks for    {}", if m.perms == apppkg::Perms::NONE { String::from("nothing") } else { m.perms.list() });
+            println!("sandbox     {}", m.sandbox.name());
+            println!("needs       {}", if m.requires.is_empty() { String::from("nothing") } else { m.requires.join(", ") });
+            // The certificate can be read without the build key; whether it is genuine needs --root.
+            let cert = match developer::split(&file) {
+                None => { println!("signer      the AuroraOS build key"); None }
+                Some(Err(e)) => die(e),
+                Some(Ok((_, signed))) => {
+                    let c = Cert::parse(sign::verify_program(&[0; 32], developer::CERT_NAME, signed).1).unwrap_or_else(|e| die(e));
+                    println!("signer      developer {} ({}), key {}", c.id, c.display(), sign::fingerprint(&c.key));
+                    println!("certificate packages {}-..., at most {}, {}", c.id, if c.perms == apppkg::Perms::NONE { String::from("none") } else { c.perms.list() },
+                        c.expires.map_or(String::from("no end date"), |d| format!("until {}", developer::date_text(d))));
+                    Some(c)
+                }
+            };
+            let Some(r) = root else { println!("verdict     not checked (give --root <signing.pub> to check signatures)"); return };
+            let verdict = match apppkg::open(&r, &file) {
+                Err(e) => Err(e.to_string()),
+                Ok(_) => match (&cert, on) {
+                    (Some(c), Some(day)) if c.expired(day) => Err(format!("the certificate ended on {}", developer::date_text(c.expires.unwrap_or_default()))),
+                    _ => Ok(()),
+                },
+            };
+            match verdict {
+                Ok(()) => println!("verdict     accepted by a system that trusts this build key"),
+                Err(e) => { println!("verdict     refused: {}", e); exit(1) }
+            }
         }
         _ => usage(),
     }

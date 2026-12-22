@@ -920,6 +920,61 @@ Not yet:
 
 The screen-reader item stays open in the roadmap until there is speech output.
 
+## Phase 7, §12: Packages, updates and the developer ecosystem
+
+### §12.1 Package system
+
+| Item | State |
+|---|---|
+| Manifest schema | Done: one table of every key, its limits and the rule that a new key needs a new `abi` ([App packages](APP-PACKAGES.md#package-format)) |
+| Signatures, hashes, dependencies, provenance | Done: Ed25519 over the whole package; developer certificate chain; dependency order; `pkg inspect` shows the SHA-256, signer, certificate and verdict |
+| Transactional installation | Done: staged bundle swapped in by renames, recovered after a power cut; a failed install takes out the dependencies it added |
+| Rollback | Done: `pkg rollback`, kept `Contents/previous`, same-signer and signature checks; recovery tests cover interruption |
+| Signing-key rotation and revocation | Defined, and for developers implemented: certificate end dates, revocation by id or by key, the developer moves to a new key and keeps their id. The build key (the root) is rotated only through a new system image ([App packages](APP-PACKAGES.md#signing-keys-rotation-and-revocation)) |
+| Inspection and permission review | Done: `pkg inspect`, `pkg info`, the Software sheet (with the signer), Settings > Permissions |
+| Malformed, conflicting, malicious packages | Done: host tests for every truncation, bit flips, oversized certificate lengths, names that take another's, doubly certified files, revoked and expired signers; a fuzz target (`fuzz/fuzz_targets/packages.rs`) |
+| Graphical Software app | Better: a History tab (newest first, failures in red with the reason), keyboard tabs, and the real signer on the sheet |
+
+### §12.2 System updates and recovery
+
+| Item | State |
+|---|---|
+| Staging before activation | Packages: yes. System image: the A/B selector boots a new image only as a trial in the inactive slot ([Boot recovery](BOOT-RECOVERY.md)) |
+| Known-good bootable state | Yes: the confirmed slot stays until a trial is confirmed; the TPM counter stops older images |
+| Compatibility of kernel, ABI, drivers, services | Partly: packages declare `abi`; programs check `abi_minor()`. There is no system-update compatibility manifest |
+| Automatic rollback | Packages: on a failed write or swap. System image: an unconfirmed trial falls back at the next start; there is no automatic health check |
+| Power loss and disk full during updates | Packages: tested (power-cut recovery and fault injection, §8.1). System image: tested in the A/B smoke only for an interrupted confirmation |
+| Graphical update history and recovery | Packages: done (Software > History, `pkg history`). System image: no |
+| Recovery media and offline repair | Documented ([Boot recovery](BOOT-RECOVERY.md#check-or-recover-an-aurafs-image-offline)) |
+
+Not done: an in-OS writer for system images. The ESP is mounted read-only by design, and writing a slot from
+the running system needs the selector's slot state and the update key in the OS. Neither is designed yet.
+
+### §12.3 Developer ecosystem
+
+| Item | State |
+|---|---|
+| SDK and API documentation | [SDK](SDK.md), and [Making and distributing an app](DEVELOPERS.md) from set-up to distribution |
+| Reproducible environment | Locked dependencies, `--locked` builds, and CI pinned to one nightly (the guide shows how to use the same one) |
+| Development signing and test installation | Lab build key from `build-media.sh`, `aurora-dev certify/sign`, install in a VM; `aurora-dev inspect` checks a package offline, including on a given day |
+| Sample applications | `sdkdemo`, `appdemo`, `hello-tool`, `sandboxapp` |
+| Debugging and logging | `proc:` serial lines, `pkg history`, crash reports in `/var/log/crash/`; no debugger |
+| Enrollment and certificate lifecycle | Defined: issued by hand with an end date, renewed before it, revoked by id or key. No enrollment service |
+| Repository and distribution policy | Written ([Making and distributing an app](DEVELOPERS.md#repository-and-distribution-rules)) |
+| Third-party application set | No: there are no third-party developers yet |
+
+### Evidence
+
+- Host: `apppkg` 23 tests (certificate end dates, key revocation, hostile packages); `aush`
+  `package_inspection_expiry_and_history` and the changed dependency test (a failed install leaves nothing
+  behind). 483 host tests in all.
+- QEMU `app-permissions`:
+  - `pkg inspect` of a catalog package: signer and verdict;
+  - `pkg history` with the admin's install and removal;
+  - the Software History tab reached by keyboard. [Screenshot](screenshots/software-history.png).
+- `aurora-dev` run end to end on the host: keygen, certify with an end date, sign, and inspect; the package is
+  refused the day after the end date.
+
 ## Coordinated workstream: graphics
 
 | Stage ([GRAPHICS.md](GRAPHICS.md)) | Status |

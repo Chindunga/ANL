@@ -491,13 +491,13 @@ System-level priorities are:
 
 ## 12.1 Package system
 ### Work items
-- [ ] Formalize package manifest schema.
-- [ ] Verify signatures, hashes, dependencies, and provenance.
-- [ ] Make installation transactional.
-- [ ] Guarantee rollback behaviour.
-- [ ] Define signing-key rotation and revocation.
-- [ ] Add package inspection and permission review.
-- [ ] Test malformed, conflicting, incomplete, and malicious packages.
+- [x] Formalize package manifest schema.
+- [x] Verify signatures, hashes, dependencies, and provenance.
+- [x] Make installation transactional.
+- [x] Guarantee rollback behaviour.
+- [x] Define signing-key rotation and revocation.
+- [x] Add package inspection and permission review.
+- [x] Test malformed, conflicting, incomplete, and malicious packages.
 - [ ] Polish the graphical Software application.
 ### Acceptance criteria
 - Failed installation leaves the system in a known state.
@@ -507,12 +507,12 @@ System-level priorities are:
 ## 12.2 System updates and recovery
 ### Work items
 - [ ] Stage updates before activation.
-- [ ] Preserve a known-good bootable system state.
+- [x] Preserve a known-good bootable system state.
 - [ ] Verify kernel, ABI, driver, and service compatibility.
 - [ ] Add automatic rollback after failed activation or boot.
 - [ ] Test power loss and disk-full conditions during updates.
 - [ ] Add graphical update history and recovery.
-- [ ] Document recovery media and offline repair.
+- [x] Document recovery media and offline repair.
 ### Acceptance criteria
 - Interrupted updates do not leave the system without a documented recovery route.
 - Rollback restores a bootable, internally consistent state.
@@ -520,13 +520,13 @@ System-level priorities are:
 
 ## 12.3 Developer ecosystem
 ### Work items
-- [ ] Publish native SDK and API documentation.
-- [ ] Provide a reproducible developer environment.
-- [ ] Add development signing and test installation.
-- [ ] Publish sample applications.
+- [x] Publish native SDK and API documentation.
+- [x] Provide a reproducible developer environment.
+- [x] Add development signing and test installation.
+- [x] Publish sample applications.
 - [ ] Add application debugging and logging tools.
-- [ ] Define developer enrollment and certificate lifecycle.
-- [ ] Establish repository and distribution policies.
+- [x] Define developer enrollment and certificate lifecycle.
+- [x] Establish repository and distribution policies.
 - [ ] Build a small, high-quality third-party application set.
 ### Acceptance criteria
 - An external contributor can follow published documentation to create and distribute a test application.
