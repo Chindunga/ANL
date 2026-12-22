@@ -32,7 +32,7 @@ use calls::*;
 /// The calls a diagnostic report (`diag`) is made of, in order (roadmap §14.2). Each only reads; none prints a
 /// secret, a disk serial number or clipboard text. Calls the caller may not make show their refusal.
 pub const DIAG_SECTIONS: &[&str] = &[
-    "sys", "up", "time", "mem", "cpu", "tasks", "devices", "drives health", "volumes", "disk", "services",
+    "sys", "up", "time", "mem", "cpu", "tasks", "devices", "drivers", "drives health", "volumes", "disk", "services",
     "sessions", "ipc", "net", "power status", "pkg history 20", "look /var/log/crash", "log",
 ];
 use udsp::{Index, Kind, User, Visibility};

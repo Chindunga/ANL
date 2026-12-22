@@ -14,7 +14,7 @@ otherwise.
 | vfs host test with FAT16 images made by mtools | The image check fails on some runs | Before Sprint 2 | mtools timestamps and layout; builds now use fixed timestamps and `mkfs.fat --invariant` | Open, R-08, task #42 |
 | task-manager, performance graph shot | The CPU trace never reaches the lower band in the sampled columns | Twice on 2026-12-16 | Sampling window against emulator timing; CPU readings themselves match the baseline | Open |
 | process, `schedbench` nice share | Nice 0 gets 74% against nice 10 (limit 75%) | Twice on 2026-12-22; 78 to 81% in passing runs | The weights give 90%. Emulated vCPU timer ticks drift against the shared clock (more ticks charged than the wall time allows), and the first ticks after start-up are uneven | Open |
-| process, `schedbench` scale 16 | Fairness 787/1000 (one spinner got 2 ticks, another 13) | Once on 2026-12-22 | Same as above | Open |
+| process, `schedbench` scale 16 or 32 | Fairness 787/1000 at scale 16 (one spinner got 2 ticks, another 13); 835/1000 at scale 32 (2 to 10 ticks each) | Once each on 2026-12-22; the rerun gave 987/1000 | Same as above | Open |
 
 ## How to check whether a failure is flaky
 

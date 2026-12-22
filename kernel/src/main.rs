@@ -234,7 +234,7 @@ macro_rules! svclog {
 
 /// Signed ring-3 drivers built into the kernel image: they serve the disk the driver store and /bin live on, so
 /// they cannot come from there. Never installed into /bin; only the kernel starts them, for their device.
-static BOOT_DRIVERS: [(&str, &[u8], (u8, u8), &str); 9] = [
+static BOOT_DRIVERS: [(&str, &[u8], (u8, u8), &str); 10] = [
     ("ahci", include_bytes!("../../target/signed/ahci"), (0x01, 0x06), "AHCI SATA controller"),
     ("nvme", include_bytes!("../../target/signed/nvme"), (0x01, 0x08), "NVMe controller"),
     ("hda", include_bytes!("../../target/signed/hda"), (0x04, 0x03), "HD Audio controller"),
@@ -244,7 +244,27 @@ static BOOT_DRIVERS: [(&str, &[u8], (u8, u8), &str); 9] = [
     ("ps2", include_bytes!("../../target/signed/ps2"), (0x09, 0x00), "i8042 PS/2 keyboard and mouse controller"),
     ("lpt", include_bytes!("../../target/signed/lpt"), (0x07, 0x01), "parallel printer port (LPT1)"),
     ("uart", include_bytes!("../../target/signed/uart"), (0x07, 0x00), "16550 serial port (COM2)"),
+    // Test images only, for QEMU's edu device: a hostile driver that tries to reach past its grant, then crashes.
+    ("baddrv", include_bytes!("../../target/signed/baddrv"), (0xFF, 0xFF), "QEMU edu device (hostile-driver test)"),
 ];
+
+/// The driver mark of a device left for the hostile test driver.
+const HOSTILE_PENDING: &str = "test: hostile driver";
+
+/// Test images only: starts `baddrv` for QEMU's edu test device (1234:11e8) if there is one (roadmap §7.2 and
+/// §9.1; the `hostile-driver` suite). Production images never start it.
+fn start_hostile(drivers: &mut udrv::Drivers, pci: &mut [drivers::pci::Dev], log: &mut dyn FnMut(String)) {
+    if !TEST_SERIAL { return; }
+    let mut class = None;
+    for d in pci.iter_mut().filter(|d| (d.vendor, d.device) == (0x1234, 0x11e8)) { d.driver = HOSTILE_PENDING; class = Some((d.class, d.subclass)); }
+    let Some(class) = class else { return };
+    let Some((name, img, _, desc)) = BOOT_DRIVERS.iter().find(|d| d.0 == "baddrv") else { return };
+    let elf = match verified(name, img) {
+        Ok(elf) => elf,
+        Err(e) => { log(format!("[FAIL] drivers: built-in {} refused: {}", name, e)); return; }
+    };
+    drivers.start_builtin(name, elf, class, desc, HOSTILE_PENDING, pci, log, |_| true);
+}
 
 /// Moves captured sound into the recording under way, and when its time is up writes the WAV file as the
 /// person who asked for it.
@@ -368,7 +388,7 @@ fn start_storage(drivers: &mut udrv::Drivers, pci: &mut [drivers::pci::Dev], log
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 97] = [
+static PROGRAMS: [(&str, &[u8]); 98] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -433,6 +453,7 @@ static PROGRAMS: [(&str, &[u8]); 97] = [
     ("sdkdemo", include_bytes!("../../target/signed/sdkdemo")),
     ("schedbench", include_bytes!("../../target/signed/schedbench")),
     ("perfbase", include_bytes!("../../target/signed/perfbase")),
+    ("exitstorm", include_bytes!("../../target/signed/exitstorm")),
     ("escapekid", include_bytes!("../../target/signed/escapekid")),
     ("timetest", include_bytes!("../../target/signed/timetest")),
     ("timekid", include_bytes!("../../target/signed/timekid")),
@@ -2951,6 +2972,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     start_usb(&mut drivers, &mut hw, &mut |l| klog!("{}", l));
     start_ps2(&mut drivers, &mut |l| klog!("{}", l));
     start_legacy(&mut drivers, &mut |l| klog!("{}", l));
+    start_hostile(&mut drivers, &mut hw.pci, &mut |l| klog!("{}", l));
     let mut drives = Vec::new();
     let (mut fs, disk, others) = if RAM_ONLY {
         let (fs, label) = ram_root(now.epoch(), &mut drives);

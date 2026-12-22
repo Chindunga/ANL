@@ -127,7 +127,7 @@ Do not treat `Implemented` as equivalent to `Hardware validated`.
 - [x] Benchmark current scheduler behaviour at increasing task counts.
 - [x] Test fairness across users and priority classes.
 - [x] Test CPU limits, affinity, migration, and starvation scenarios.
-- [ ] Audit process exit during IPC, I/O, and shared-memory operations.
+- [x] Audit process exit during IPC, I/O, and shared-memory operations.
 - [x] Test process groups, sessions, orphaning, and zombie reaping.
 - [x] Evaluate per-CPU run queues and load balancing using measured results. (evaluated: one global queue kept; `schedbench` shows even sharing up to 32 programs)
 - [x] Document real-time scheduling guarantees and limitations.
@@ -189,11 +189,11 @@ Do not treat `Implemented` as equivalent to `Hardware validated`.
 ### Work items
 - [x] Formalize device grants and their scope.
 - [ ] Make grants revocable and safe during active I/O.
-- [ ] Define shared-buffer ownership and lifetime rules.
+- [x] Define shared-buffer ownership and lifetime rules.
 - [x] Validate mailbox and shared-memory descriptors.
 - [x] Audit interrupt assignment and teardown.
 - [x] Add capability inspection and audit tooling.
-- [ ] Test compromised or malformed user-mode driver behaviour.
+- [x] Test compromised or malformed user-mode driver behaviour.
 ### Acceptance criteria
 - Driver termination and restart do not leave stale access.
 - Grants cannot be broadened through malformed IPC or handle transfer.
@@ -310,7 +310,7 @@ Do not treat `Implemented` as equivalent to `Hardware validated`.
 - [ ] Make resource revocation safe during active I/O.
 - [x] Test driver crash and restart.
 - [ ] Test hotplug and repeated enumeration.
-- [ ] Ensure one failed device does not destabilize unrelated devices.
+- [x] Ensure one failed device does not destabilize unrelated devices.
 ### Acceptance criteria
 - Device lifecycle transitions are explicit and observable.
 - Driver failure is contained within documented limits.

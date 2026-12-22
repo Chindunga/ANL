@@ -57,6 +57,35 @@ Result: no path was found where the kernel touches a driver's buffer after it
 could be freed. The one ordering gap, in-flight DMA after bus-master off, is
 covered by the quarantine above.
 
+## Shared-buffer ownership and lifetime rules
+
+Roadmap §7.2. The rules every buffer shared between the kernel, a driver and a device follows. The table above
+is how today's code meets them; a new kind of shared buffer must meet them too (see
+[REVIEW-CHECKLIST.md](REVIEW-CHECKLIST.md)).
+
+1. **One owner.** Every shared buffer belongs to exactly one address space (a driver's `Space`, or the kernel for
+   the screen). Only the owner's teardown frees it.
+2. **Registration checks containment.** A mailbox the kernel will read or write is accepted only if it is
+   page-aligned, physically contiguous and wholly inside the registering driver's own DMA buffers, and only for
+   the driver class the grant names (network, storage, sound, USB, character). Anything else is refused, and the
+   driver keeps running.
+3. **Kernel access only under the grant.** The kernel touches a driver's buffer only through the accessor for
+   that class, under the `GRANTS` lock, and only while the grant exists.
+4. **Revocation before release.** When a driver ends, its grant is removed first; then bus mastering is turned
+   off; then its DMA buffers stay quarantined until the device is confirmed stopped (or, with VT-d, until the
+   IOMMU leaves are cleared and the IOTLB invalidated). Only then are the frames freed.
+5. **No reuse across drivers.** Frames of an ended driver are never handed to its replacement while
+   quarantined; a restarted driver allocates and registers new buffers.
+6. **Requests survive the driver, not its buffers.** In-flight requests are kept by the kernel and sent again
+   to the restarted driver through its new mailbox.
+7. **Physical addresses are not authority.** `phys` answers only for the caller's own DMA or screen memory;
+   a driver cannot learn or name any other physical address, and configuration writes that would move a BAR or
+   the ROM, or change the interrupt the kernel set up, are refused.
+
+The `hostile-driver` QEMU suite tests rules 2, 3 and 7 from the driver's side (19 refused attempts), and that
+the kernel restarts the crashing driver three times and then stops, with the other drivers and the disk
+unaffected.
+
 ## Claims
 
 AuroraOS claims, **only with VT-d covering all PCI devices**, that a device

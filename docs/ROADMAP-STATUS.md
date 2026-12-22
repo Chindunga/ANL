@@ -103,7 +103,7 @@ kernel heap left behind.
 | Fairness across priority classes | Nice: `schedbench`, `rttest`; real-time class: `rttest`; priority inheritance: `pitest` |
 | Fairness across users | Mechanism exists (per-account weights, `cpu_shares`; `sharetest`); `schedbench` runs as one user |
 | CPU limits, affinity, migration, starvation | CPU limit: `rttest`/`sharetest`; affinity: `schedbench` pins its nice pair; the starvation guard for real-time tasks: `rttest` |
-| Exit during IPC, I/O, shared memory | Covered by earlier suites (`faults`, `power-cut` ends a driver mid-write, `shmkid`); not a single stress test yet |
+| Exit during IPC, I/O, shared memory | Done: `exitstorm` (process suite) ends 48 children at random moments inside a channel with queued bytes and a handle in flight, a blocked pipe write, a shared object being written, and memory growth; user pages, shared pages and free kernel heap all come back (520 and 520 user pages, 28438 and 28437 free heap pages on 2026-12-22). Earlier: `faults`, `power-cut`, `shmkid` |
 | Process groups, sessions, orphans, zombies | QEMU tested (`sigtest`, `stopkid`; lost children reaped after 30 s) |
 | Per-CPU run queues and load balancing | Not changed: the measurements show even sharing up to 32 programs; one global queue under one lock |
 | Real-time guarantees and limits | Real-time tasks run first but get at most about 95% of a CPU (19 ticks in 20), so normal tasks are never starved (`kernel/src/proc.rs`; `rttest` checks both). No deadline guarantees: 10 ms ticks |
@@ -181,8 +181,14 @@ enforces right now.
 | APP | The permission bits its app package declared | `0x0003` |
 | DEVICE | A driver's grant: PCI address and ids, the BARs it may map or reach by port, whether its DMA has its own IOMMU domain, the mailboxes it registered | `00:02.0 1af4:1050 [mem 0xfe000000+0x4000] DMA confined, mailbox screen` |
 
-The main suite checks the virtio-gpu driver's row. Not yet: revoking a grant during active I/O, written
-shared-buffer ownership rules, and tests with a deliberately malformed driver.
+The main suite checks the virtio-gpu driver's row. Since 2026-12-22: written shared-buffer ownership rules
+([DMA-POSTURE.md](DMA-POSTURE.md), seven rules), and the `hostile-driver` suite. A deliberately hostile driver (`baddrv`,
+test images only, bound to QEMU's edu device) tries 19 routes past its grant: moving a BAR or the ROM, config
+offsets out of range, ports that are not its own (0xcf8, 0x60, COM1), BARs it does not have, registering mailboxes
+of four other driver classes, the screen, 1 GiB of DMA, and physical addresses of its stack and of kernel memory.
+All 19 are refused and its own BAR still works. It then crashes: the kernel restarts it three times, gives up, marks
+the device failed, and the disk, the other drivers (0 restarts) and the desktop carry on. Not yet: revoking a
+grant while the driver has I/O in flight.
 
 ## Phase 2 §7.3 — Application sandboxing (escape tests)
 
@@ -1027,8 +1033,8 @@ an AuraFS append reads and rewrites the whole file (see [PERFORMANCE.md](PERFORM
 | Per-process CPU and memory statistics | Done earlier: `tasks` (CPU, CPU ms, pages per process; per-CPU load), the Task Manager |
 | Storage and network I/O statistics | Done: `sys` shows disk bytes and requests since boot and network packets; the Task Manager shows the rates. Not yet: per-process I/O |
 | IPC and scheduler tracing | Done: `ipc trace <pid>` (each IPC call to the log), system-call tracing (ABI 1.14), and a scheduler trace: the last 64 context switches, the latest 12 shown under `tasks` |
-| Driver health and restart history | Done: each user-mode driver keeps its last 8 events (start, restart, give-up, with uptime), shown in `devices`; lifecycle states as before |
-| Exportable diagnostic reports | Done: `diag [to <file>]` gathers 18 read-only calls as plain text, without secrets (host test; QEMU `services`) |
+| Driver health and restart history | Done: each user-mode driver keeps its last 8 events (start, restart, give-up, with uptime), shown in `drivers`; lifecycle states as before |
+| Exportable diagnostic reports | Done: `diag [to <file>]` gathers 19 read-only calls as plain text, without secrets (host test; QEMU `services`) |
 
 Found on the way: COM1 output had no lock, so lines from two CPUs could interleave byte by byte (an `ipc trace` line was split by an initd line in the `process` suite). Lines now go out whole.
 

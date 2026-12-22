@@ -2006,6 +2006,10 @@ def process_smoke():
         # Performance baselines (roadmap §13), after the scheduler measurements so neither disturbs the other:
         # printed, kept in target/perf-latest.txt, compared with the baseline by scripts/perf-compare.py.
         n = q.mark(); q.run("run perfbase"); require(r"perfbase: done, 0 problems ok", n, 120)
+        # Roadmap §6.2: children ended in the middle of IPC, pipe writes, shared memory and memory growth; nothing leaks.
+        n = q.mark(); q.run("run exitstorm"); require(r"exitstorm: done, 48 children ended mid-operation, 0 leaks", n, 180)
+        m = re.search(r"exitstorm: after 48 exits: [^\n]*", log()[n:])
+        if m: print("  " + m.group(0))
         perf = re.findall(r"perf: ([^\n]*)", log()[n:])
         boot = re.search(r"boot: first frame after (\d+) ms", log())
         if boot: perf.append(f"boot {boot.group(1)} ms")
@@ -2146,7 +2150,7 @@ def services_smoke():
         require(r"out: \d{4}-\d\d-\d\d \d\d:\d\d \[ ok \] initd: service manager started as pid 1 ", n)
         time.sleep(0.5); q.shot("services")
         # Roadmap §14.2: an exportable diagnostic report, made of the read-only calls, as plain text.
-        n = q.mark(); q.run("diag to diag-report.txt", r"diagnostic report \(18 sections, \d+ lines\) written to")
+        n = q.mark(); q.run("diag to diag-report.txt", r"diagnostic report \(19 sections, \d+ lines\) written to")
         n = q.mark(); q.run("read diag-report.txt", r"== log")
         wait_for(r"out: \[\s+\d+\.\d\d\] \[ ok \] Desktop ready", n, 30)
         for pat in [r"out: AuroraOS diagnostic report", r"out: == tasks", r"out: == devices", r"out: == services", r"out: == look /var/log/crash",
@@ -2323,6 +2327,52 @@ def kaslr_smoke():
     if len(seen) != 2: failures.append("KASLR line missing")
     elif seen[0] == seen[1]: failures.append(f"kernel at the same address on both boots: {seen[0]:#x}")
     elif any(a % 4096 or a < 16 << 20 for a in seen): failures.append(f"kernel address out of range: {seen}")
+
+
+def hostile_driver_smoke():
+    """Roadmap §7.2 and §9.1: a hostile ring-3 driver (baddrv, for QEMU's edu device) tries every route past its grant and is
+    refused each time; it crashes, is restarted three times and then given up; the other drivers and the disk keep working."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"hostile-driver workflow did not reach {pat!r}")
+        return m
+    disk = "target/hostile-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    q = Qemu("hostile-driver", ["-device", "edu"], DISK=disk)
+    try:
+        require(r"drivers: started baddrv for \S+ QEMU edu device \(hostile-driver test\) as pid \d+", 0, 120)
+        attempts = ["moving BAR0", "moving the expansion ROM", "a config offset past 255", "an unaligned config offset",
+                    "the PCI config address port 0xcf8", "the keyboard controller port 0x60", "writing the COM1 port 0x3f8",
+                    "a port access 3 bytes wide", "mapping an empty BAR", "mapping BAR 9", "registering as a network driver",
+                    "registering as a storage driver", "registering as a sound driver", "registering as a USB controller",
+                    "registering as a character device", "taking the screen", "1 GiB of DMA memory",
+                    "the physical address of its stack", "the physical address of kernel memory"]
+        for a in attempts:
+            require(r"baddrv: " + re.escape(a) + r" refused ok")
+        require(r"baddrv: 19 attempts, 0 BAD; edu id 0x10000ed")
+        if "baddrv: BAD" in log(): failures.append("hostile driver: " + re.search(r"baddrv: BAD[^\n]*", log()).group(0))
+        for k in (1, 2, 3):
+            require(r"drivers: baddrv \(pid \d+\) ended; restarted as pid \d+ \(restart " + str(k) + r" of 3\)", 0, 60)
+        require(r"\[fail\] drivers: baddrv \(pid \d+\) ended; not restarted again after 3 restarts", 0, 60)
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        n = q.mark(); q.run("devices", r"lifecycle: ")
+        require(r"1234:11e8  QEMU Unclassified device failed", n, 10)
+        n = q.mark(); q.run("drivers", r"baddrv")
+        require(r"baddrv\s+\S+\s+0\s+stopped\s+3 ", n, 10)
+        for pat in [r"at \d+s: pid \d+ ended; restarted as pid \d+", r"at \d+s: pid \d+ ended; given up after 3 restarts",
+                    r"ahci\s+\S+\s+\d+\s+running\s+0 ", r"nvme\s+\S+\s+\d+\s+running\s+0 "]:
+            require(pat, n, 10)
+        # The disk and the file system are unaffected.
+        n = q.mark(); q.run("put ~/hostile.txt still here", r"wrote"); q.run("read ~/hostile.txt", r"still here")
+        if re.search(r"(panic|double fault|\[fail\] (ahci|nvme|hda|ps2))", log(), re.I): failures.append("hostile driver: another part failed")
+        time.sleep(0.5); q.shot("hostile-driver")
+    finally:
+        q.quit()
 
 
 def entropy_smoke():
@@ -4341,6 +4391,11 @@ if os.environ.get("ONLY") == "swap-partition":
 if os.environ.get("ONLY") == "memory":
     memory_smoke()
     print_limits(); print("FAILURES:", failures) if failures else print("MEMORY MODEL SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
+if os.environ.get("ONLY") == "hostile-driver":
+    hostile_driver_smoke()
+    print_limits(); print("FAILURES:", failures) if failures else print("HOSTILE DRIVER SMOKE PASSED")
     sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "services":
