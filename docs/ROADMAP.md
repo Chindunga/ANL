@@ -566,14 +566,14 @@ System-level priorities are:
 - [x] Track flaky tests separately from product failures.
 
 ## 14.2 Observability
-- [ ] Structured kernel and service logs.
-- [ ] Boot-time diagnostics.
-- [ ] Crash dumps with symbols.
-- [ ] Per-process CPU and memory statistics.
-- [ ] Storage and network I/O statistics.
-- [ ] IPC and scheduler tracing.
-- [ ] Driver health and restart history.
-- [ ] Exportable diagnostic reports.
+- [x] Structured kernel and service logs.
+- [x] Boot-time diagnostics.
+- [x] Crash dumps with symbols.
+- [x] Per-process CPU and memory statistics.
+- [x] Storage and network I/O statistics.
+- [x] IPC and scheduler tracing.
+- [x] Driver health and restart history.
+- [x] Exportable diagnostic reports.
 
 ## 14.3 Documentation governance
 - [ ] Maintain a canonical architecture overview.

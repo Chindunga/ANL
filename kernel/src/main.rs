@@ -484,10 +484,39 @@ static USB_KEYS_SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::Atomi
 static LOG: crate::klock::Mutex<Vec<String>> = crate::klock::Mutex::new(Vec::new());
 const LOG_MAX: usize = 2048;
 
+/// When each line of LOG was logged, in ms of kernel uptime (0 before the timer starts), kept beside it.
+static LOG_AT: crate::klock::Mutex<Vec<u64>> = crate::klock::Mutex::new(Vec::new());
+/// Uptime of the first frame (boot diagnostics measure up to it); 0 until then.
+static FIRST_FRAME_MS: AtomicU64 = AtomicU64::new(0);
+
 fn log_push(line: String) {
+    let ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
     let mut l = LOG.lock();
-    if l.len() >= LOG_MAX { l.drain(..LOG_MAX / 4); }
+    let mut at = LOG_AT.lock();
+    if l.len() >= LOG_MAX { l.drain(..LOG_MAX / 4); let n = at.len().min(LOG_MAX / 4); at.drain(..n); }
     l.push(line);
+    at.push(ms);
+}
+
+/// Boot diagnostics, then the boot log with each line's uptime. Diagnostics (roadmap §14.2): the time to the first frame and
+/// the longest steps before it, each the gap between a line and the one before it.
+fn boot_log_timed() -> Vec<String> {
+    let l = LOG.lock();
+    let at = LOG_AT.lock();
+    let mut v: Vec<String> = Vec::new();
+    let first = FIRST_FRAME_MS.load(Ordering::Relaxed);
+    if first != 0 {
+        let mut steps: Vec<(u64, &String)> = at.windows(2).zip(l.iter().skip(1))
+            .filter(|(w, _)| w[1] <= first).map(|(w, line)| (w[1] - w[0], line)).collect();
+        steps.sort_by(|a, b| b.0.cmp(&a.0));
+        v.push(format!("{}Boot: first frame after {} ms of kernel uptime; longest steps before it:", aurora_gfx::provider::style::HEAD, first));
+        for (ms, line) in steps.into_iter().take(5).filter(|s| s.0 > 0) {
+            let what: String = line.chars().take(90).collect();
+            v.push(format!("  {:>6} ms  until {}", ms, what));
+        }
+    }
+    v.extend(l.iter().zip(at.iter()).map(|(line, ms)| format!("[{:>5}.{:02}] {}", ms / 1000, ms % 1000 / 10, line)));
+    v
 }
 
 macro_rules! klog {
@@ -685,11 +714,13 @@ impl Host for Kernel {
             ("Processor".into(), self.cpu.clone()),
             ("Display".into(), self.display.clone()),
             ("Disk".into(), self.disk.clone()),
+            ("Disk I/O".into(), { let (r, w, nr, nw) = telemetry::disk_totals(); format!("{} KiB read in {} requests, {} KiB written in {} requests since boot", r >> 10, nr, w >> 10, nw) }),
+            ("Net I/O".into(), self.hw.nic.as_ref().map(|n| format!("{} packets received, {} sent", n.nic.rx_packets, n.nic.tx_packets)).unwrap_or_else(|| String::from("no network"))),
             ("Devices".into(), format!("{} PCI, {} USB, {}", self.hw.pci.len(), self.hw.usb_count(),
                 self.hw.nic.as_ref().map(|n| if n.ip != [0; 4] { format!("eth0 {}", drivers::nic::ip_str(&n.ip)) } else { String::from("eth0 no lease") }).unwrap_or_else(|| String::from("no network")))),
         ]
     }
-    fn boot_log(&self) -> Vec<String> { LOG.lock().clone() }
+    fn boot_log(&self) -> Vec<String> { boot_log_timed() }
     fn reboot(&mut self) {
         if begin_shutdown(2) { return; }
         self.reboot_now();
@@ -3023,7 +3054,8 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     fb.present(desktop.render(&mut session).0);
     { let (u, _) = heap::stats(); serial::write_line(&format!("[ ok ] First frame presented ({} KiB of kernel heap in use, {} KiB of it block cache)", u / 1024, BC_BLOCKS.load(Ordering::Relaxed) as usize * aurafs::BLOCK / 1024)); }
     // Boot time for the performance baseline: from the kernel's first timer tick to the first frame.
-    serial::write_line(&format!("[info] boot: first frame after {} ms of kernel uptime", arch::idt::TICKS.load(Ordering::Relaxed) * 10));
+    FIRST_FRAME_MS.store(arch::idt::TICKS.load(Ordering::Relaxed) * 10, Ordering::Relaxed);
+    serial::write_line(&format!("[info] boot: first frame after {} ms of kernel uptime", FIRST_FRAME_MS.load(Ordering::Relaxed)));
     for l in desktop.take_trace() { if TEST_SERIAL { serial::write_line(&l); } }
 
     // 7. Event loop: sleep until an interrupt, then route input.

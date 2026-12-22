@@ -2,6 +2,7 @@
 
 ## Unreleased (after 0.11.0)
 
+- Observability (roadmap §14.2): `diag [to <file>]` diagnostic reports; boot log with uptimes and the slowest boot steps; disk and network totals in `sys`; a scheduler trace under `tasks`; driver restart history in `devices`; `scripts/symbolize.py` names the functions in a crash report. COM1 lines from different CPUs no longer interleave.
 - The QEMU suites run on QEMU 11.2.0 (`scripts/build-qemu.sh`, cached in CI) instead of Ubuntu 24.04's 8.2: S3 resume now completes in emulation. Test fixes for it: the HDA `use-timer` option only where QEMU has it, WAV captures with unfinished headers, and a screenshot race the faster emulator exposed.
 - CI (roadmap §14.1): QEMU smoke tests on every push with logs, screenshots and performance numbers kept; Clippy correctness lints fail the build; a [flaky-test register](docs/FLAKY-TESTS.md).
 - Performance (roadmap §13, [PERFORMANCE.md](docs/PERFORMANCE.md)):

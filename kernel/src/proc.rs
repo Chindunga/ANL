@@ -159,7 +159,7 @@ const USER_RFLAGS: u64 = 0xCD5;
 
 struct Sched {
     tasks: [Option<Task>; MAX], cur: [usize; MAXCPU], idle: [usize; MAXCPU],
-    next_pid: u32, switches: u64, busy: [u64; MAXCPU], quiet: [u64; MAXCPU],
+    next_pid: u32, switches: u64, trace: [(u64, u8, u32, u32); SWITCH_TRACE], trace_at: usize, busy: [u64; MAXCPU], quiet: [u64; MAXCPU],
     /// Busy percentage per CPU over the last full second (100 ticks).
     load: [u8; MAXCPU],
     load_ready: [bool; MAXCPU],
@@ -184,7 +184,7 @@ struct Sched {
 }
 static SCHED: crate::klock::Mutex<Sched> = crate::klock::Mutex::new(Sched {
     tasks: [const { None }; MAX], cur: [0; MAXCPU], idle: [usize::MAX; MAXCPU],
-    next_pid: 2, switches: 0, busy: [0; MAXCPU], quiet: [0; MAXCPU], load: [0; MAXCPU], load_ready: [false; MAXCPU],
+    next_pid: 2, switches: 0, trace: [(0, 0, 0, 0); SWITCH_TRACE], trace_at: 0, busy: [0; MAXCPU], quiet: [0; MAXCPU], load: [0; MAXCPU], load_ready: [false; MAXCPU],
     rt_credit: [100; MAXCPU], vclock: [0; MAXCPU], aged: [u64::MAX; MAXCPU],
     next_wake: 0, child_wait: false,
     shares: [(u32::MAX, 0); 16],
@@ -853,8 +853,13 @@ fn write_status(s: &mut Sched, me: u32, status: u64, code: i64) {
     }
 }
 
+/// How many context switches the scheduler trace keeps.
+const SWITCH_TRACE: usize = 64;
+
 fn run(s: &mut Sched, cpu: usize, next: usize) -> u64 {
     let prev = s.cur[cpu];
+    let pid_at = |s: &Sched, i: usize| s.tasks.get(i).and_then(|t| t.as_ref()).map(|t| t.pid).unwrap_or(0);
+    let (from, to) = (pid_at(s, prev), pid_at(s, next));
     let t = s.tasks[next].as_mut().unwrap();
     t.on = cpu as u8;
     t.last = cpu as u8;
@@ -864,7 +869,13 @@ fn run(s: &mut Sched, cpu: usize, next: usize) -> u64 {
         unsafe { core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack)) };
     }
     unsafe { x86_64::registers::model_specific::FsBase::write(x86_64::VirtAddr::new(t.tls)); }
-    if next != prev { s.switches += 1; }
+    if next != prev {
+        s.switches += 1;
+        // Scheduler trace (roadmap §14.2): the last switches, as (tick, CPU, from pid, to pid), in a fixed ring.
+        let at = s.trace_at % SWITCH_TRACE;
+        s.trace[at] = (TICKS.load(Ordering::Relaxed), cpu as u8, from, to);
+        s.trace_at = s.trace_at.wrapping_add(1);
+    }
     if t.woke_tsc != 0 {
         let lat = rdtsc().saturating_sub(t.woke_tsc);
         t.woke_tsc = 0;
@@ -3739,6 +3750,12 @@ pub fn list() -> Vec<String> {
         }).collect();
         v.push(format!("\u{2}  {} CPU{}: {}", n, if n == 1 { "" } else { "s" }, loads.join(", ")));
         v.push(format!("\u{2}  {} context switches, 10 ms time slice, uptime {} s", s.switches, now / 100));
+        let n = s.trace_at.min(SWITCH_TRACE);
+        let mut last: Vec<String> = (0..n).map(|i| s.trace[(s.trace_at.wrapping_sub(n) + i) % SWITCH_TRACE])
+            .filter(|e| e.2 != 0 || e.3 != 0)
+            .map(|(t, c, a, b)| format!("{}:cpu{} {}->{}", t, c, a, b)).collect();
+        if last.len() > 12 { last.drain(..last.len() - 12); }
+        if !last.is_empty() { v.push(format!("\u{2}  last switches (tick:cpu from->to pid, 0 = idle): {}", last.join(" "))); }
         v
     })
 }

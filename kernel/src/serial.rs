@@ -24,8 +24,21 @@ fn put(b: u8) {
     }
 }
 
+/// Held while one line goes out, so lines from different CPUs do not interleave byte by byte.
+static LINE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 pub fn write_line(s: &str) {
-    for b in s.bytes() { put(b); }
-    put(b'\r');
-    put(b'\n');
+    use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        // Bounded: a CPU that stopped while holding the line (a panic, a fault in a handler) cannot silence the rest.
+        let mut spins = 0u32;
+        while LINE.compare_exchange_weak(false, true, Acquire, Relaxed).is_err() && spins < 20_000_000 {
+            spins += 1;
+            core::hint::spin_loop();
+        }
+        for b in s.bytes() { put(b); }
+        put(b'\r');
+        put(b'\n');
+        LINE.store(false, Release);
+    });
 }

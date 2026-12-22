@@ -1812,6 +1812,14 @@ def process_smoke():
                     r"crash\| likely return addresses", r"crash: crash \(pid \d+\) stopped by a fault; report in /var/log/crash/\d{4}-crash-\d+\.txt",
                     r"crash\| core      /var/log/crash/\d{4}-crash-\d+\.core \(\d+ KiB, ELF"]:
             if not re.search(pat, log()[n:]): failures.append(f"crash report: {pat}")
+        # Roadmap §14.2: the report's offsets resolve to function names on the host.
+        report = "\n".join(l[len("crash| "):] for l in log()[n:].splitlines() if l.startswith("crash| "))
+        sys.path.insert(0, "scripts"); import symbolize
+        try:
+            _, names = symbolize.symbolize(report)
+            if not any("crash::main" in v for v in names.values()): failures.append(f"crash report: no offset resolved to crash::main ({names})")
+            else: print("host: crash report symbolized:", ", ".join(sorted(set(v.split()[0] for v in names.values()))))
+        except SystemExit as e: failures.append(f"crash report: symbolize: {e}")
         # ABI 1.14: system-call tracing, its rules, and a traced program's calls.
         n = q.mark(); q.run("run trace test", r"trace: done, \d+ failed", timeout=40)
         for pat in [r"trace: tracing initd is refused\n", r"trace: tracing itself is refused\n", r"trace: tracing a missing process is Srch\n",
@@ -2140,7 +2148,11 @@ def services_smoke():
         # Roadmap §14.2: an exportable diagnostic report, made of the read-only calls, as plain text.
         n = q.mark(); q.run("diag to diag-report.txt", r"diagnostic report \(18 sections, \d+ lines\) written to")
         n = q.mark(); q.run("read diag-report.txt", r"== log")
-        for pat in [r"out: AuroraOS diagnostic report", r"out: == tasks", r"out: == devices", r"out: == services", r"out: == look /var/log/crash"]:
+        wait_for(r"out: \[\s+\d+\.\d\d\] \[ ok \] Desktop ready", n, 30)
+        for pat in [r"out: AuroraOS diagnostic report", r"out: == tasks", r"out: == devices", r"out: == services", r"out: == look /var/log/crash",
+                    r"Disk I/O\s+[1-9]\d* KiB read in \d+ requests, \d+ KiB written in [1-9]\d* requests since boot",
+                    r"Net I/O\s+\d+ packets received, \d+ sent", r"last switches \(tick:cpu from->to pid, 0 = idle\): \d+:cpu\d \d+->\d+",
+                    r"out: \[\s+\d+\.\d\d\] \[ ok \] Desktop ready", r"out: Boot: first frame after \d+ ms of kernel uptime; longest steps before it:\nout:\s+\d+ ms  until "]:
             require(pat, n)
         # The admin PIN (0000) is too common a number to search for alone (PCI IDs hold it); look for it beside a
         # word that would introduce one.

@@ -1017,6 +1017,21 @@ an AuraFS append reads and rewrites the whole file (see [PERFORMANCE.md](PERFORM
 | Extended tests on release candidates | The release gate in [RELEASE-EVIDENCE.md](RELEASE-EVIDENCE.md) lists the suites; the full QEMU set runs locally, the main suite on demand in CI |
 | Flaky tests tracked separately | Done: [FLAKY-TESTS.md](FLAKY-TESTS.md) |
 
+## §14.2: Observability
+
+| Work item | Status |
+|---|---|
+| Structured kernel and service logs | Every kernel line has one shape: a level tag (`[ ok ]`, `[info]`, `[warn]`, `[fail]`), the subsystem, then the message; `log` adds each line's uptime. `/var/log/services.log` lines carry the wall-clock time, level and unit. A line format, not key=value records |
+| Boot-time diagnostics | Done: `log` shows when each line was logged and ends with the time to the first frame and the five longest steps before it (QEMU `services`) |
+| Crash dumps with symbols | Done: crash reports and ELF core files (`/var/log/crash`) existed; `scripts/symbolize.py` turns a report's program offsets into function names from the build (QEMU `process` resolves `crash::main`). Source lines need a build with debug information |
+| Per-process CPU and memory statistics | Done earlier: `tasks` (CPU, CPU ms, pages per process; per-CPU load), the Task Manager |
+| Storage and network I/O statistics | Done: `sys` shows disk bytes and requests since boot and network packets; the Task Manager shows the rates. Not yet: per-process I/O |
+| IPC and scheduler tracing | Done: `ipc trace <pid>` (each IPC call to the log), system-call tracing (ABI 1.14), and a scheduler trace: the last 64 context switches, the latest 12 shown under `tasks` |
+| Driver health and restart history | Done: each user-mode driver keeps its last 8 events (start, restart, give-up, with uptime), shown in `devices`; lifecycle states as before |
+| Exportable diagnostic reports | Done: `diag [to <file>]` gathers 18 read-only calls as plain text, without secrets (host test; QEMU `services`) |
+
+Found on the way: COM1 output had no lock, so lines from two CPUs could interleave byte by byte (an `ipc trace` line was split by an initd line in the `process` suite). Lines now go out whole.
+
 ## Coordinated workstream: graphics
 
 | Stage ([GRAPHICS.md](GRAPHICS.md)) | Status |

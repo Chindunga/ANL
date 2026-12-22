@@ -30,6 +30,14 @@ pub fn wake() {
     if start != 0 { IDLE_TSC.fetch_add(stamp().saturating_sub(start), Relaxed); }
 }
 
+static DISK_READ_OPS: AtomicU64 = AtomicU64::new(0);
+static DISK_WRITE_OPS: AtomicU64 = AtomicU64::new(0);
+
+/// Disk traffic since boot (roadmap §14.2): bytes read, bytes written, read requests, write requests.
+pub fn disk_totals() -> (u64, u64, u64, u64) {
+    (DISK_READ_BYTES.load(Relaxed), DISK_WRITE_BYTES.load(Relaxed), DISK_READ_OPS.load(Relaxed), DISK_WRITE_OPS.load(Relaxed))
+}
+
 pub struct BlockIo(Option<u64>);
 impl BlockIo {
     pub fn begin(physical: bool) -> Self {
@@ -39,10 +47,12 @@ impl BlockIo {
     pub fn complete(&self, bytes: usize, write: bool) {
         if self.0.is_none() { return; }
         if write {
+            DISK_WRITE_OPS.fetch_add(1, Relaxed);
             DISK_WRITE_BYTES.fetch_add(bytes as u64, Relaxed);
             #[cfg(feature = "test-serial")]
             DISK_WRITES.fetch_add(1, Relaxed);
         } else {
+            DISK_READ_OPS.fetch_add(1, Relaxed);
             DISK_READ_BYTES.fetch_add(bytes as u64, Relaxed);
         }
     }
