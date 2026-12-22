@@ -887,6 +887,8 @@ def wav_samples(path):
     while i + 8 <= len(b):
         cid, n = b[i:i+4], struct.unpack("<I", b[i+4:i+8])[0]
         if cid == b"fmt ": fmt = struct.unpack("<HHII", b[i+8:i+20])
+        # QEMU 11.2's wav backend leaves the sizes at 0 when QEMU quits: then the data runs to the end of the file.
+        if cid == b"data" and n in (0, 0xFFFFFFFF): n = len(b) - i - 8
         if cid == b"data": return fmt, struct.unpack(f"<{min(n, len(b)-i-8)//2}h", b[i+8:i+8+min(n, len(b)-i-8)//2*2])
         i += 8 + n + (n & 1)
     return fmt, ()
