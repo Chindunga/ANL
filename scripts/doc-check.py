@@ -26,7 +26,7 @@ calls = set(re.findall(r'CallDef \{ id: [A-Z0-9_]+,\s*name: "([^"]+)"', open("au
 PREFIXES = ("kernel/", "userland/", "aush/", "abi/", "scripts/", "tools/", "drivers/", "gfx/", "aurafs/", "docs/", ".github/")
 GONE = re.compile(r"\b(removed|renamed|deleted|was |no longer|replaced|formerly|old )", re.I)
 
-docs = sorted(glob.glob("docs/*.md")) + ["README.md", "CHANGELOG.md"]
+docs = sorted(glob.glob("docs/*.md") + glob.glob("docs/adr/*.md")) + ["README.md", "CHANGELOG.md", "CONTRIBUTING.md"]
 findings = []
 for path in docs:
     if path.endswith(("ROADMAP.md",)):
