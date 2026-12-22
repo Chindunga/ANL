@@ -127,6 +127,7 @@ pub const SERVICES: u8 = 0x95;
 pub const PKG: u8 = 0x96;
 pub const POLICY_: u8 = 0x97;
 pub const IPC: u8 = 0x98;
+pub const DIAG: u8 = 0x9A;
 
 /// Sorted by `name` (checked by tests) for binary search.
 pub const CALLS: &[CallDef] = &[
@@ -144,6 +145,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: CLEARANCE, name: "clearance", args: "[<user> [<level>]]", about: "how far up the labels an account may read (admin sets)", alias: "" },
     CallDef { id: CPU,     name: "cpu",     args: "",                about: "processor model, features and cores",     alias: "lscpu" },
     CallDef { id: DEVICES, name: "devices", args: "[links]",         about: "PCI devices, drivers and link inventory",  alias: "lspci" },
+    CallDef { id: DIAG,    name: "diag",    args: "[to <file>]",     about: "diagnostic report: system, processes, devices, drivers, disks, services, recent crashes", alias: "" },
     CallDef { id: DISK,    name: "disk",    args: "[scrub|trim]",    about: "volume usage and AuraFS details; scrub overwrites free space, trim discards it (admin)", alias: "df" },
     CallDef { id: DISPLAY, name: "display", args: "[mode <width>x<height> | mode auto]", about: "screen size, the modes the firmware offers; set the mode for the next start (admin)", alias: "xrandr" },
     CallDef { id: DRIVERS, name: "drivers", args: "",                about: "user-mode drivers, their devices and media", alias: "lsmod" },

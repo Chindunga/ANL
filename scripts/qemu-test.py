@@ -2137,6 +2137,14 @@ def services_smoke():
         n = q.mark(); q.run("read /var/log/services.log", r"stopped for reload")
         require(r"out: \d{4}-\d\d-\d\d \d\d:\d\d \[ ok \] initd: service manager started as pid 1 ", n)
         time.sleep(0.5); q.shot("services")
+        # Roadmap §14.2: an exportable diagnostic report, made of the read-only calls, as plain text.
+        n = q.mark(); q.run("diag to diag-report.txt", r"diagnostic report \(18 sections, \d+ lines\) written to")
+        n = q.mark(); q.run("read diag-report.txt", r"== log")
+        for pat in [r"out: AuroraOS diagnostic report", r"out: == tasks", r"out: == devices", r"out: == services", r"out: == look /var/log/crash"]:
+            require(pat, n)
+        # The admin PIN (0000) is too common a number to search for alone (PCI IDs hold it); look for it beside a
+        # word that would introduce one.
+        if re.search(r"out: [^\n]*(pin|PIN|passphrase|become admin)[^\n]*\b0000\b", log()[n:]): raise RuntimeError("diagnostic report contains a PIN")
         # Orderly power off: initd stops its units, dependents first, then the machine turns off.
         n = q.mark(); q.run("power off", r"asking initd \(pid " + new + r"\) to stop every service first")
         for pat in [r"initd: shutdown requested", r"initd: shutdown: stopping echod", r"initd: every unit stopped; exiting",

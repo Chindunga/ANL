@@ -650,7 +650,20 @@ pub const EHCI_PENDING: &str = "user-mode USB 2 (starting)";
 pub const UHCI_PENDING: &str = "user-mode USB 1.1 (starting)";
 
 /// A driver the kernel started.
-pub struct Running { pub entry: Entry, pub image: Vec<u8>, pub slot: String, pub pid: u32, pub restarts: u32, pub dev: pci::Dev }
+pub struct Running { pub entry: Entry, pub image: Vec<u8>, pub slot: String, pub pid: u32, pub restarts: u32, pub dev: pci::Dev, pub history: History }
+
+/// The last few things that happened to one driver (roadmap §14.2: driver health and restart history): when, in
+/// seconds of uptime, and what. Bounded, so a driver that fails over and over cannot grow it.
+#[derive(Default)]
+pub struct History(alloc::collections::VecDeque<(u64, String)>);
+impl History {
+    const KEEP: usize = 8;
+    pub fn note(&mut self, what: String) {
+        let s = crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed) / 100;
+        if self.0.len() == Self::KEEP { self.0.pop_front(); }
+        self.0.push_back((s, what));
+    }
+}
 
 /// The running drivers. Global so a storage request can bring a dead storage driver back itself:
 /// every disk request runs on the kernel's main loop, which would otherwise wait on its own restart.
@@ -699,7 +712,7 @@ impl Drivers {
         let entry = Entry { name: NATIVE_PROBE_NAME.into(), file: NATIVE_PROBE_NAME.into(),
             id: aurora_drvpack::Id::Exact(dev.vendor, dev.device), version: 0,
             probe: true, desc: "Intel Haswell read-only display probe; firmware scanout retained".into(), builtin: false };
-        LIST.lock().push(Running { entry, image, slot: dev.slot(), pid, restarts: 0, dev: dev.clone() });
+        LIST.lock().push(Running { entry, image, slot: dev.slot(), pid, restarts: 0, dev: dev.clone(), history: History::default() });
         log(format!("[ ok ] native GPU live probe: started {} for {} as pid {} (ring 3)", NATIVE_PROBE_NAME, dev.slot(), pid));
         proc::release(pid);
     }
@@ -708,6 +721,7 @@ impl Drivers {
     fn launch(d: &mut Running) -> Result<u32, String> {
         // Only verified package payloads reach this cache.
         let pid = proc::spawn_held(&d.entry.name, &d.image, DRIVER_UID, "driver")?;
+        if d.history.0.is_empty() { d.history.note(format!("started as pid {}", pid)); }
         crate::devlife::set((d.dev.bus, d.dev.dev, d.dev.func), aurora_drvpack::life::Life::Assigned, &d.entry.name);
         // A device's interrupt wakes its driver ahead of ordinary programs.
         proc::mark_service(pid);
@@ -783,7 +797,7 @@ impl Drivers {
         candidates.sort_unstable_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
         for (_, _, i, e, elf) in candidates {
             let dev = &mut pci[i];
-            let mut r = Running { entry: e.clone(), image: elf.clone(), slot: dev.slot(), pid: 0, restarts: 0, dev: dev.clone() };
+            let mut r = Running { entry: e.clone(), image: elf.clone(), slot: dev.slot(), pid: 0, restarts: 0, dev: dev.clone(), history: History::default() };
             match Self::launch(&mut r) {
                 Ok(pid) => {
                     dev.driver = "user-mode driver";
@@ -825,7 +839,7 @@ impl Drivers {
                 }
                 continue;
             };
-            let mut r = Running { entry: e.clone(), image: elf.clone(), slot: dev.slot(), pid: 0, restarts: 0, dev: dev.clone() };
+            let mut r = Running { entry: e.clone(), image: elf.clone(), slot: dev.slot(), pid: 0, restarts: 0, dev: dev.clone(), history: History::default() };
             match Self::launch(&mut r) {
                 Ok(pid) => {
                     dev.driver = "user-mode driver";
@@ -868,7 +882,7 @@ impl Drivers {
         for dev in pci.iter_mut().filter(|d| d.driver == pending && (d.class, d.subclass) == class) {
             let entry = Entry { name: name.into(), file: name.into(), id: aurora_drvpack::Id::Compatible(dev.class, dev.subclass),
                 version: 1, probe: false, desc: String::from(desc), builtin: true };
-            let mut r = Running { entry, image: elf.to_vec(), slot: dev.slot(), pid: 0, restarts: 0, dev: dev.clone() };
+            let mut r = Running { entry, image: elf.to_vec(), slot: dev.slot(), pid: 0, restarts: 0, dev: dev.clone(), history: History::default() };
             let pid = match Self::launch(&mut r) {
                 Ok(pid) => pid,
                 Err(e) => { dev.driver = "no driver (start failed)"; log(format!("[fail] drivers: {}: {}", name, e)); continue; }
@@ -897,7 +911,7 @@ impl Drivers {
         let dev = pci::Dev { bus: PS2_BDF.0, dev: PS2_BDF.1, func: PS2_BDF.2, vendor: 0, device: 0, class: 0x09, subclass: 0, prog_if: 0, irq: 1, driver: "ps2" };
         let entry = Entry { name: "ps2".into(), file: "ps2".into(), id: aurora_drvpack::Id::Compatible(0x09, 0), version: 1, probe: false,
             desc: String::from("i8042 PS/2 keyboard and mouse controller"), builtin: true };
-        let mut r = Running { entry, image: elf.to_vec(), slot: String::from("i8042"), pid: 0, restarts: 0, dev };
+        let mut r = Running { entry, image: elf.to_vec(), slot: String::from("i8042"), pid: 0, restarts: 0, dev, history: History::default() };
         let pid = match Self::launch(&mut r) {
             Ok(pid) => pid,
             Err(e) => { log(format!("[fail] drivers: ps2: {}", e)); return None; }
@@ -924,7 +938,7 @@ impl Drivers {
         let entry = Entry { name: name.into(), file: name.into(), id: aurora_drvpack::Id::Compatible(0x07, dev.subclass), version: 1, probe: false,
             desc: String::from(desc), builtin: true };
         let slot = String::from(if bdf == LPT_BDF { "lpt1" } else { "com2" });
-        let mut r = Running { entry, image: elf.to_vec(), slot, pid: 0, restarts: 0, dev };
+        let mut r = Running { entry, image: elf.to_vec(), slot, pid: 0, restarts: 0, dev, history: History::default() };
         let pid = match Self::launch(&mut r) {
             Ok(pid) => pid,
             Err(e) => { log(format!("[fail] drivers: {}: {}", name, e)); return None; }
@@ -988,12 +1002,13 @@ impl Drivers {
         d.pid = 0;
         if d.restarts >= MAX_RESTARTS {
             crate::devlife::set((d.dev.bus, d.dev.dev, d.dev.func), aurora_drvpack::life::Life::Failed, &d.entry.name);
+            d.history.note(format!("pid {} ended; given up after {} restarts", old, d.restarts));
             return Some(format!("[fail] drivers: {} (pid {}) ended; not restarted again after {} restarts", d.entry.name, old, d.restarts));
         }
         d.restarts += 1;
         Some(match Self::launch(d) {
-            Ok(pid) => format!("[ ok ] drivers: {} (pid {}) ended; restarted as pid {} (restart {} of {})", d.entry.name, old, pid, d.restarts, MAX_RESTARTS),
-            Err(e) => format!("[fail] drivers: {} restart: {}", d.entry.name, e),
+            Ok(pid) => { d.history.note(format!("pid {} ended; restarted as pid {}", old, pid)); format!("[ ok ] drivers: {} (pid {}) ended; restarted as pid {} (restart {} of {})", d.entry.name, old, pid, d.restarts, MAX_RESTARTS) }
+            Err(e) => { d.history.note(format!("pid {} ended; restart failed: {}", old, e)); format!("[fail] drivers: {} restart: {}", d.entry.name, e) }
         })
     }
 
@@ -1006,6 +1021,7 @@ impl Drivers {
             let from = if d.entry.probe { "UEFI boot volume:/aurora/drivers" } else if d.entry.builtin { "kernel image" } else { SYSTEM_DIR };
             v.push(format!("  {:<13} {:<9} {:>3}  {:<9} {:>8}  {}/{}", d.entry.name, d.slot, d.pid, st, d.restarts, from, d.entry.file));
             v.push(format!("\u{2}                {}, ring 3, {} bytes, signed", d.entry.desc, d.image.len()));
+            for (t, what) in d.history.0.iter() { v.push(format!("\u{2}                at {}s: {}", t, what)); }
             if active {
                 let irq = without_interrupts(|| GRANTS.lock().iter().find(|g| g.pid == d.pid).map(|g| g.irqs));
                 if let Some(a) = irq.filter(|a| a.mode != crate::uirq::Mode::None) {

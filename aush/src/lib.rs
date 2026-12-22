@@ -28,6 +28,13 @@ use aurafs::{normalize, AuraFs, BlockDevice, Cred, FsError, NodeKind, Sphere};
 use vfs::{Access, Vfs};
 use aurora_gfx::provider::{style, Effect, Found, Item, Person, Power, Provider, Run, SignInMode};
 use calls::*;
+
+/// The calls a diagnostic report (`diag`) is made of, in order (roadmap §14.2). Each only reads; none prints a
+/// secret, a disk serial number or clipboard text. Calls the caller may not make show their refusal.
+pub const DIAG_SECTIONS: &[&str] = &[
+    "sys", "up", "time", "mem", "cpu", "tasks", "devices", "drives health", "volumes", "disk", "services",
+    "sessions", "ipc", "net", "power status", "pkg history 20", "look /var/log/crash", "log",
+];
 use udsp::{Index, Kind, User, Visibility};
 use users::{format_users, parse_users, Account};
 use seed::PendingEnrollment;
@@ -694,6 +701,38 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         }
     }
 
+    /// `diag [to <file>]`: the sections above as plain text, for a bug report. Shown in the terminal, or written
+    /// to a file the caller may write.
+    fn diag_call(&mut self, c: &Cred, a: &[&str], out: &mut Vec<String>) {
+        let name = "diag";
+        let file = match a {
+            [] => None,
+            ["to", f] => Some(self.abs(f)),
+            _ => { out.push(err(name, "usage: diag [to <file>]")); return; }
+        };
+        let mut report = alloc::vec![
+            String::from("AuroraOS diagnostic report"),
+            format!("made {} by {}", self.host.clock_text(), self.me.name),
+            format!("{} sections: {}", DIAG_SECTIONS.len(), DIAG_SECTIONS.join(", ")),
+        ];
+        for s in DIAG_SECTIONS {
+            report.push(String::new());
+            report.push(format!("== {}", s));
+            let run = self.exec(s);
+            report.extend(run.lines.iter().map(|l| style::strip(l)));
+        }
+        match file {
+            None => out.extend(report),
+            Some(p) => {
+                let body = report.join("\n") + "\n";
+                match self.fs.write_file(c, &p, body.as_bytes(), false) {
+                    Ok(()) => { self.index_dirty = true; out.push(format!("{}diagnostic report ({} sections, {} lines) written to {}", style::OK, DIAG_SECTIONS.len(), report.len(), self.pretty(&p))); }
+                    Err(e) => out.push(err(name, e.as_str())),
+                }
+            }
+        }
+    }
+
     /// `dispatch`, then a record in the audit log for calls that change who can do what.
     fn dispatch_audited(&mut self, id: u8, name: &str, a: &[&str], r: &mut Run) {
         let who = self.me.name.clone();
@@ -1350,6 +1389,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 }
             }
             LOG => out.extend(self.host.boot_log()),
+            DIAG => self.diag_call(&c, a, out),
             SYNC => match self.fs.sync_all() {
                 Ok(()) => out.push(format!("{}{} synced", style::OK, match self.fs.visible(&c).len() { 0 => String::from("volume"), n => format!("{} volumes", 1 + n) })),
                 Err(e) => out.push(err(name, e.as_str())),

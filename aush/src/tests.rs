@@ -1121,3 +1121,21 @@ fn accessibility_and_language_calls() {
     assert!(text(&s.exec("a11y text 900")).contains("100 to 200"));
 }
 
+
+#[test]
+fn diagnostic_report() {
+    let mut s = fresh();
+    s.exec("become alice 1111");
+    let shown = text(&s.exec("diag"));
+    assert!(shown.starts_with("AuroraOS diagnostic report"), "{shown}");
+    for sect in crate::DIAG_SECTIONS { assert!(shown.lines().any(|l| l == std::format!("== {sect}")), "{sect} missing: {shown}"); }
+    // Plain text: no style marks.
+    assert!(!shown.chars().any(|c| ('\u{1}'..='\u{5}').contains(&c)));
+    let r = text(&s.exec("diag to /home/alice/report.txt"));
+    assert!(r.contains("written to"), "{r}");
+    let body = std::string::String::from_utf8(s.fs.read_file(&s.cred(), "/home/alice/report.txt").unwrap()).unwrap();
+    assert!(body.contains("== tasks") && body.contains("== log"), "{body}");
+    // A report never contains a PIN.
+    assert!(!body.contains("1111"));
+    assert!(text(&s.exec("diag to")).contains("usage: diag"));
+}
