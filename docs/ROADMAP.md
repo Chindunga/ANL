@@ -471,13 +471,13 @@ System-level priorities are:
 
 ## 11.4 Accessibility and localization
 ### Work items
-- [ ] Define an accessibility tree and semantic roles.
+- [x] Define an accessibility tree and semantic roles.
 - [ ] Add screen-reader integration.
 - [ ] Add focus and caret tracking.
 - [ ] Make system applications fully keyboard-operable.
-- [ ] Add text scaling, contrast, and reduced-motion options.
-- [ ] Add locale-aware formatting and message catalogs.
-- [ ] Add shaping, bidirectional text, and font fallback.
+- [x] Add text scaling, contrast, and reduced-motion options.
+- [x] Add locale-aware formatting and message catalogs.
+- [x] Add shaping, bidirectional text, and font fallback.
 - [ ] Add input methods and keyboard-layout support.
 ### Acceptance criteria
 - Core desktop tasks can be completed without a pointer.

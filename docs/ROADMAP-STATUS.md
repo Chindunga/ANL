@@ -857,6 +857,55 @@ The fast-user-switching test checks the background share.
 Not yet: dragging between program windows or out of them, text drops, notification actions other than
 Reopen, and memory limits for parked sessions (only their CPU is reduced).
 
+## Phase 6, §11.4: Accessibility and localization
+
+Details are in [Accessibility and localization](ACCESSIBILITY.md). New shell calls: `a11y` (0x54), `locale`
+(0x55) and `keyboard` (0x56). New desktop effect: `Access` (wire tag 11). New crate: `intl`.
+
+Status of each work item:
+- **Accessibility tree and roles:** `gfx/src/a11y.rs` defines 14 roles, states and positions.
+  - `Desktop::a11y_tree()` covers the lock screen, the bar, the shelf, windows (Files, Terminal, Settings),
+    Find, the prompts and the current notification.
+  - Secret fields (PINs and the Terminal command line) give only their length.
+  - `a11y tree` prints the tree.
+- **Screen reader:** announces the focused element whenever it changes, in the locale's language. Each
+  announcement goes to a caption strip and to a `reader:` log line. There is no speech output yet.
+- **Focus tracking:** exactly one focused element. Window focus gives way to modal surfaces. The Terminal caret
+  is tracked as the command-line length; caret position within text is not yet.
+- **Keyboard operation:**
+  - Settings > Appearance and Settings > Accessibility now work from the keyboard. The shelf, windows, Find,
+    the magnifier and the Permissions list already did.
+  - The test switches pages, changes the theme and the accent, and goes through every accessibility row, with
+    no pointer, over USB and over PS/2.
+- **Text scaling, contrast, reduced motion:** five text sizes (100–200%), a high-contrast palette (white on
+  black, yellow accent, no blur or shadows), and reduce motion (animations off). These last for the session
+  and are not saved.
+- **Locales and catalogs:** the `intl` crate provides six locales: en-US, en-GB, de-DE, fr-FR, ar-EG and he-IL.
+  - Each has number, date and clock formats, native digits and CLDR plural rules.
+  - The catalogs hold 29 messages in five languages, with no missing entries.
+  - The bar clock follows `locale`.
+- **Shaping, bidi, font fallback:** `rustybuzz` shapes the text and `unicode-bidi` orders the runs.
+  - desktopd adds Noto Sans Arabic and Hebrew fallback fonts.
+  - Host tests cover Hebrew right-to-left order, Arabic joining, mixed lines, mirrored brackets and a fuzz.
+- **Input methods and layouts:** us, gb, de, fr and dvorak, with AltGr and dead keys. PS/2 and USB share one
+  composer. There are no input methods for CJK.
+
+Verification: host tests (`intl`, `gfx::text`, `gfx::a11y`, `aush`). The QEMU `accessibility` suite, keys only,
+over USB and over PS/2, covers:
+- the tree;
+- reader announcements across the shelf, the Settings tabs, Appearance and every Accessibility row;
+- text size, and high contrast (the screen's black share went from 0.7% to 31%);
+- reduce motion;
+- the gb layout from Settings, and the de layout from the shell, typing `say züé` with the dead acute;
+- Arabic: the reader speaks "الملفات, زر, ١ من ٦", and the shelf tooltip and the bar change.
+
+Not yet:
+- saving these settings per person;
+- mirroring the window layout for right-to-left locales;
+- speech or braille output;
+- CJK and Indic fonts and input methods;
+- translations for program text beyond the catalog (Settings row labels are still English).
+
 ## Coordinated workstream: graphics
 
 | Stage ([GRAPHICS.md](GRAPHICS.md)) | Status |

@@ -86,8 +86,7 @@ Settings > Accessibility, or `a11y` in the Terminal:
 
 These settings last for the session; they are not saved yet.
 
-**Text size limits.** Built-in windows keep their layout. Larger text gets more room only where a layout
-measures its text: the shelf tooltip, the caption, Find and the Terminal.
+**Text size limits.** Built-in windows keep their fixed layouts, so at 150% and 200% long labels can be clipped. Only the glyphs grow, not the rows and buttons around them.
 
 ## Locales and message catalogs
 
