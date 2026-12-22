@@ -16,6 +16,11 @@ concurrency:
   group: security-validation-${{ github.ref }}
   cancel-in-progress: true
 
+# Pinned: nightly 2026-12-21 fails to build compiler_builtins with -Zsanitizer=kcfi
+# ("symbol '__cfi_' is already defined"). Move the pin forward once a newer nightly builds.
+env:
+  RUSTUP_TOOLCHAIN: nightly-2026-12-20
+
 jobs:
   host-tests:
     name: Host workspace tests
@@ -28,8 +33,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ffmpeg
       - name: Install Rust nightly
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: nightly-2026-12-20
           components: rust-src
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
@@ -43,8 +49,9 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
       - name: Install Rust nightly and rust-src
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: nightly-2026-12-20
           components: rust-src
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
