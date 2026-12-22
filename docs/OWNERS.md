@@ -34,7 +34,7 @@ a top-level directory has no row here or the forms list an area this page does n
 | `boot-selector/` | Boot and updates | Security |
 | `fuzz/` | Security | Security |
 | `tools/` | Build and CI | Build and release |
-| `scripts/`, `.github/`, `.cargo/` (cargo-audit settings) | Build and CI | Build and release |
+| `scripts/`, `.github/`, `.cargo/` | Build and CI | Build and release |
 | `docs/`, `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md` | Documentation | Documentation |
 | `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.gitignore` | Build and CI | Build and release |
 
