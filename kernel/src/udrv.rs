@@ -671,8 +671,30 @@ const DEVD_WAIT_MS: u64 = 10_000;
 /// devd's answers, read by the main loop: (slot, restart, restart number).
 static DECISIONS: crate::klock::Mutex<Vec<(String, bool, u32)>> = crate::klock::Mutex::new(Vec::new());
 fn ms() -> u64 { crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed) * 10 }
+/// devd's choices for hot-plugged devices: (slot, driver name, or empty for none).
+static MATCHES: crate::klock::Mutex<Vec<(String, String)>> = crate::klock::Mutex::new(Vec::new());
+/// devd's choice for the device that arrived in hot-plug slot `slot`, if it answered: Some(None) is "no driver".
+pub fn take_match(slot: &str) -> Option<Option<String>> {
+    let mut q = MATCHES.lock();
+    let i = q.iter().position(|m| m.0 == slot)?;
+    let (_, d) = q.remove(i);
+    Some((!d.is_empty()).then_some(d))
+}
+pub fn devd_wait_ms() -> u64 { DEVD_WAIT_MS }
 /// A line from initd's devd (the caller checked who wrote it).
 pub fn devd_line(l: &str) {
+    let mut w = l.split(' ');
+    match w.next() {
+        // Matching for a hot-plugged device: `bind <slot> <driver>` or `none <slot>`.
+        Some(m @ ("bind" | "none")) => {
+            let Some(slot) = w.next() else { return };
+            let driver = if m == "bind" { match w.next() { Some(d) if d.len() <= 15 && d.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') => d, _ => return } } else { "" };
+            let mut q = MATCHES.lock();
+            if q.len() < 16 { q.push((String::from(slot), String::from(driver))); }
+            return;
+        }
+        _ => {}
+    }
     let mut w = l.split(' ');
     let restart = match w.next() { Some("restart") => true, Some("give-up") => false, _ => return };
     let (Some(slot), Some(n)) = (w.next(), w.next().and_then(|n| n.parse::<u32>().ok())) else { return };

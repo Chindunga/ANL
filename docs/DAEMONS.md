@@ -52,7 +52,7 @@ the port daemons itself.
 | Desktop and window management | desktopd, one per signed-in session | the kernel (at most 3 restarts, then its own desktop) | the screen, input, presentation | A worker bound to a session (fast user switching parks one per person, and the first frame is drawn before initd starts); the kernel's fallback desktop duplicates the domain |
 | Foreign volumes | fsd, one per mounted volume | the kernel's mount code (at most 3 restarts each) | the mount table, the block devices | A worker bound to a volume, not a daemon |
 | Media decoding | mediad, one per clip | the kernel's player | the sound card, the clock | A worker bound to a clip |
-| Driver restarts | devd | initd (unit `devd`) | the drivers built into its image (storage: the disk the system lives on), their own budget; matching, BARs, DMA, interrupts (brokers); its own budget for any driver when devd is absent or silent for 10 s | **One authority under initd** for drivers started after boot; the drivers themselves are workers bound to devices |
+| Driver restarts; matching of hot-plugged devices | devd | initd (unit `devd`) | the drivers built into its image (storage: the disk the system lives on), their own budget; matching at boot, BARs, DMA, interrupts (brokers); a check of devd's match against the driver's signed identity; its own budget and match when devd is absent or silent for 10 s | **One authority under initd** for drivers started after boot; the drivers themselves are workers bound to devices |
 
 ### Shared and duplicated domains found
 
@@ -118,6 +118,13 @@ the port daemons itself.
      count again after a driver ran 60 s. Drivers for the boot disk start before the file system and initd, so
      the storage drivers built into the kernel image keep the kernel's budget (3 restarts, at once); so does
      any driver when devd is not running or does not answer within 10 s, so no device waits for ever.
-     Matching drivers to devices stays in the kernel with the broker (BARs, DMA, interrupts): it runs at boot,
-     before devd exists, and only from signed packages. Tested in the hostile-driver suite (devd's three
-     backed-off restarts and its give-up for a driver that keeps crashing) and the services suite.
+     Tested in the hostile-driver suite (devd's three backed-off restarts and its give-up for a driver that
+     keeps crashing) and the services suite.
+   - *devd matches hot-plugged devices* (done). When a device arrives in a PCI Express hot-plug slot after boot,
+     the kernel sends devd `arrived <slot> <vendor>:<device> <class><subclass><prog-if>` and waits for
+     `devd: bind <slot> <driver>` or `devd: none <slot>`. Before it binds, the kernel checks the driver devd
+     named against that driver's signed identity: devd chooses, but cannot hand a device to a driver that does
+     not fit it (logged `[deny] hotplug: ...`). Without devd, or after 10 s of silence, the kernel uses its own
+     match. Matching at boot stays in the kernel with the broker (BARs, DMA, interrupts): it runs before devd
+     exists and serves the disk devd itself is read from. Tested in the hot-swap suite (six rounds, each drive
+     bound on devd's answer).

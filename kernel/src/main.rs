@@ -2603,10 +2603,66 @@ static NEXT_NVME: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32:
 /// PCI Express hot plug of NVMe drives (see `hotplug`): brings up and mounts a drive that arrives, syncs and
 /// unmounts one whose eject button was pressed before powering its slot off, drops one pulled out. True when
 /// the mounts changed.
+/// The kernel's own match for a hot-plugged device: the hot-plug driver whose signed identity fits it. Used to
+/// check devd's choice, and alone when devd is not running or does not answer.
+fn hotplug_driver(class: u8, subclass: u8, prog_if: u8) -> Option<&'static str> {
+    match (class, subclass, prog_if) { (0x01, 0x08, 0x02) => Some("nvme"), _ => None }
+}
+
+/// Brings up the NVMe drive that arrived in `slot` with its own ring-3 driver and mounts its volumes.
+fn hotplug_nvme(s: &mut Sess, slot: &mut hotplug::Slot, vendor: u16, device: u16) -> bool {
+    if slot.assign_bar0().is_none() {
+        klog!("[warn] hotplug: slot {}: no room in its memory window for the new NVMe drive", slot.name());
+        return false;
+    }
+    // The drive gets its own ring-3 driver process, confined to it by the IOMMU.
+    let bdf = (slot.sec, 0, 0);
+    s.host.hw.pci.retain(|d| (d.bus, d.dev, d.func) != bdf);
+    s.host.hw.pci.push(drivers::pci::Dev { bus: slot.sec, dev: 0, func: 0, vendor, device,
+        class: 0x01, subclass: 0x08, prog_if: 0x02, irq: 0, driver: udrv::BLK_PENDING });
+    devlife::discover(core::iter::once(bdf));
+    let host = &mut s.host;
+    let Some(n) = start_storage(&mut host.drivers, &mut host.hw.pci, &mut |l| klog!("{}", l)).into_iter().next() else {
+        klog!("[fail] hotplug: the NVMe drive in slot {} did not become ready", slot.name());
+        s.host.drivers.stop(bdf, &mut |l| klog!("{}", l));
+        return false;
+    };
+    let dev = n.name.clone();
+    let desc = format!("{}  {}  {} MiB  NVMe, hot-plugged in slot {}", dev, n.model, n.mib(), slot.name());
+    klog!("[ ok ] hotplug: {}", desc);
+    let sh = vfs::Shared::new(Raw(vfs::Blocks::new(Disk::new(Dev::User(n)))));
+    s.fs.disks.push((dev.clone(), alloc::boxed::Box::new(sh.clone())));
+    let notes = mount_disk(&mut s.fs, sh, &dev, rtc::read().epoch());
+    s.host.hw.drives.push(if notes.is_empty() { desc } else { format!("{}  {}", desc, notes.join(", ")) });
+    slot.disk = Some(dev);
+    true
+}
+
 fn storage_hotplug(s: &mut Sess, slots: &mut [hotplug::Slot]) -> bool {
     use hotplug::Event;
     let mut changed = false;
     for slot in slots.iter_mut() {
+        // devd is the authority for matching devices that arrive after boot (docs/DAEMONS.md): its answer, checked
+        // against the driver's signed identity, or the kernel's own match when it is gone or silent.
+        if let Some((asked, v, d, c, sc, pi)) = slot.asked {
+            let name = slot.name();
+            let choice = match udrv::take_match(&name) {
+                Some(ch) => Some((ch, "devd")),
+                None if proc::init_service("devd").is_some() && arch::idt::TICKS.load(Ordering::Relaxed) * 10 - asked < udrv::devd_wait_ms() => None,
+                None => Some((hotplug_driver(c, sc, pi).map(String::from), if proc::init_service("devd").is_some() { "the kernel; devd did not answer" } else { "the kernel; devd is not running" })),
+            };
+            let Some((choice, by)) = choice else { continue };
+            slot.asked = None;
+            match choice.as_deref() {
+                Some(drv) if hotplug_driver(c, sc, pi) == Some(drv) => {
+                    klog!("[ ok ] hotplug: slot {}: device {:04x}:{:04x} gets {} (chosen by {})", name, v, d, drv, by);
+                    if drv == "nvme" && hotplug_nvme(s, slot, v, d) { changed = true; }
+                }
+                Some(drv) => klog!("[deny] hotplug: slot {}: {} named {} for device {:04x}:{:04x} (class {:02x}{:02x}), which that driver does not fit; left without a driver", name, by, drv, v, d, c, sc),
+                None => klog!("[info] hotplug: slot {}: device {:04x}:{:04x} (class {:02x}{:02x}) arrived; no hot-plug driver for it (chosen by {})", name, v, d, c, sc, by),
+            }
+            continue;
+        }
         let ev = match slot.poll() {
             Some(e) => Some(e),
             None if slot.waiting > 0 && slot.disk.is_none() => { slot.waiting -= 1; Some(Event::Arrived) }
@@ -2621,37 +2677,15 @@ fn storage_hotplug(s: &mut Sess, slots: &mut [hotplug::Slot]) -> bool {
                 match slot.device() {
                     None if slot.waiting == 1 => klog!("[info] hotplug: slot {}: a drive is present but does not answer", slot.name()),
                     None => { if slot.waiting == 0 && slot.present() { slot.waiting = 20; } }
-                    Some((vendor, device, 0x01, 0x08, 0x02)) => {
+                    Some((v, d, c, sc, pi)) => {
                         slot.waiting = 0;
-                        if slot.assign_bar0().is_none() {
-                            klog!("[warn] hotplug: slot {}: no room in its memory window for the new NVMe drive", slot.name());
-                            continue;
-                        }
-                        // The drive gets its own ring-3 driver process, confined to it by the IOMMU.
-                        let bdf = (slot.sec, 0, 0);
-                        s.host.hw.pci.retain(|d| (d.bus, d.dev, d.func) != bdf);
-                        s.host.hw.pci.push(drivers::pci::Dev { bus: slot.sec, dev: 0, func: 0, vendor, device,
-                            class: 0x01, subclass: 0x08, prog_if: 0x02, irq: 0, driver: udrv::BLK_PENDING });
-                        devlife::discover(core::iter::once(bdf));
-                        let host = &mut s.host;
-                        let Some(n) = start_storage(&mut host.drivers, &mut host.hw.pci, &mut |l| klog!("{}", l)).into_iter().next() else {
-                            klog!("[fail] hotplug: the NVMe drive in slot {} did not become ready", slot.name());
-                            s.host.drivers.stop(bdf, &mut |l| klog!("{}", l));
-                            continue;
-                        };
-                        let dev = n.name.clone();
-                        let desc = format!("{}  {}  {} MiB  NVMe, hot-plugged in slot {}", dev, n.model, n.mib(), slot.name());
-                        klog!("[ ok ] hotplug: {}", desc);
-                        let sh = vfs::Shared::new(Raw(vfs::Blocks::new(Disk::new(Dev::User(n)))));
-                        s.fs.disks.push((dev.clone(), alloc::boxed::Box::new(sh.clone())));
-                        let notes = mount_disk(&mut s.fs, sh, &dev, rtc::read().epoch());
-                        s.host.hw.drives.push(if notes.is_empty() { desc } else { format!("{}  {}", desc, notes.join(", ")) });
-                        slot.disk = Some(dev);
-                        changed = true;
-                    }
-                    Some((v, d, c, sc, _)) => {
-                        slot.waiting = 0;
-                        klog!("[info] hotplug: slot {}: device {:04x}:{:04x} (class {:02x}{:02x}) arrived; no hot-plug driver for it", slot.name(), v, d, c, sc);
+                        let now = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
+                        // devd chooses the driver; the next passes carry out its answer (above).
+                        let asked = proc::init_service("devd").is_some_and(|devd| proc::kernel_send(devd, format!("arrived {} {:04x}:{:04x} {:02x}{:02x}{:02x}", slot.name(), v, d, c, sc, pi).as_bytes()));
+                        if asked { klog!("[info] hotplug: slot {}: device {:04x}:{:04x} (class {:02x}{:02x}) arrived; devd chooses its driver", slot.name(), v, d, c, sc); }
+                        // Without devd, the kernel's own match on this same pass.
+                        // Without devd the block above makes the kernel's own match on the next pass.
+                        slot.asked = Some((if asked { now } else { 0 }, v, d, c, sc, pi));
                     }
                 }
             }

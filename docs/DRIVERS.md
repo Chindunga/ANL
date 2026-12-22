@@ -404,7 +404,8 @@ and namespace 1. It serves:
 
 The disk table also carries the sector size and firmware revision.
 
-A drive hot-plugged into a PCIe slot gets its own driver process once the kernel has given it a memory
+Which driver a device hot-plugged after boot gets is devd's choice (see DAEMONS.md), checked by the kernel against
+the driver's signed identity before it binds. A drive hot-plugged into a PCIe slot gets its own driver process once the kernel has given it a memory
 window. An eject stops that process before the slot's power goes off, and a drive pulled out without an
 eject stops it too, so neither is restarted. After wake from sleep the driver resets the controller and
 sets its queues up again in the same memory.

@@ -2840,6 +2840,10 @@ def hotswap_smoke():
             if re.search(r"(?i)error|duplicate|failed", reply): failures.append(f"round {round}: device_add refused: {reply.strip()[-200:]}")
             m = require(r"hotplug: (nvme\d+n1)  [^\n]*hot-plugged in slot", n, 30)
             dev = m.group(1)
+            # devd, under initd, chose the driver; the kernel checked it against the driver's signed identity.
+            require(r"hotplug: slot \S+: device \S+ \(class 0108\) arrived; devd chooses its driver", n, 10)
+            require(r"devd: \S+ in hot-plug slot \S+ is an NVMe drive; binding nvme", n, 10)
+            require(r"hotplug: slot \S+: device \S+ gets nvme \(chosen by devd\)", n, 10)
             require(r"vfs: mounted FAT16 \"HOTSWAP\" " + dev + r" at /media/hotswap", n, 30)
             # Lifecycle (roadmap 9.1): a new card is discovered (again, in round 2), assigned and active.
             if round >= 2: require(r"lifecycle: \S+ device: removed -> discovered", n, 10)

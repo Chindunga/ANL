@@ -30,6 +30,8 @@ pub struct Slot {
     has_power: bool,
     /// Polls left to wait for a drive that is present but does not answer yet (its link is still training).
     pub waiting: u8,
+    /// A device arrived and devd was asked which driver it gets: (when, vendor, device, class, subclass, prog-if).
+    pub asked: Option<(u64, u16, u16, u8, u8, u8)>,
 }
 
 pub enum Event { Arrived, Eject, Gone }
@@ -134,7 +136,7 @@ pub fn slots(devs: &[pci::Dev]) -> Vec<Slot> {
                 let scap = d.read(at + 0x14);
                 if matches!(ty, 4 | 6) && slot_implemented && scap & (1 << 6) != 0 {
                     let sec = (d.read(0x18) >> 8) as u8;
-                    out.push(Slot { bus: d.bus, dev: d.dev, func: d.func, cap: at, sec, disk: None, has_power: scap & (1 << 1) != 0, waiting: 0 });
+                    out.push(Slot { bus: d.bus, dev: d.dev, func: d.func, cap: at, sec, disk: None, has_power: scap & (1 << 1) != 0, waiting: 0, asked: None });
                 }
                 break;
             }

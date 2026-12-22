@@ -5,6 +5,12 @@
 //! for `STABLE_MS` since its last restart starts its count again. The drivers built into the kernel image (the
 //! storage the system lives on) stay with the kernel, and the kernel decides by itself when devd is not running
 //! or does not answer within 10 s.
+//!
+//! devd also matches devices that arrive after boot (PCI Express hot plug): the kernel sends `arrived <slot>
+//! <vendor>:<device> <class><subclass><prog-if>` and devd answers `devd: bind <slot> <driver>` or `devd: none
+//! <slot>`. The kernel checks the driver it names against that driver's signed identity before it binds it, so
+//! devd chooses but cannot hand a device to a driver that does not fit it. Matching at boot stays in the kernel
+//! (it runs before devd exists, and serves the disk devd itself is read from).
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -22,6 +28,27 @@ const STABLE_MS: u64 = 60_000;
 const SLOTS_MAX: usize = 64;
 
 struct Slot { slot: String, count: u32, last: u64 }
+
+/// Hot-plug drivers by device class (class, subclass, prog-if): which installed driver serves a device that
+/// arrives after boot. Matching by class, as the drivers' packages declare (`Id::Compatible`).
+const HOTPLUG: &[((u8, u8, u8), &str, &str)] = &[((0x01, 0x08, 0x02), "nvme", "NVMe drive")];
+
+fn hex2(s: &str) -> Option<u8> { (s.len() == 2).then(|| u8::from_str_radix(s, 16).ok()).flatten() }
+
+/// The answer for a device that arrived in `slot`.
+fn arrived(slot: &str, ids: &str, class: &str) {
+    let c = (class.len() == 6).then(|| Some((hex2(&class[0..2])?, hex2(&class[2..4])?, hex2(&class[4..6])?))).flatten();
+    match c.and_then(|c| HOTPLUG.iter().find(|h| h.0 == c)) {
+        Some((_, drv, what)) => {
+            Line::new().s("devd: ").s(ids).s(" in hot-plug slot ").s(slot).s(" is an ").s(what).s("; binding ").s(drv).say();
+            Line::new().s("devd: bind ").s(slot).s(" ").s(drv).say();
+        }
+        None => {
+            Line::new().s("devd: ").s(ids).s(" (class ").s(class).s(") in hot-plug slot ").s(slot).s(" has no hot-plug driver").say();
+            Line::new().s("devd: none ").s(slot).say();
+        }
+    }
+}
 
 fn main() -> i32 {
     heap_init();
@@ -46,6 +73,11 @@ fn main() -> i32 {
         if from != 0 { continue; }
         let Ok(t) = core::str::from_utf8(msg) else { continue };
         let mut w = t.split(' ');
+        if t.starts_with("arrived ") {
+            let _ = w.next();
+            if let (Some(slot), Some(ids), Some(class)) = (w.next(), w.next(), w.next()) { arrived(slot, ids, class); }
+            continue;
+        }
         let (Some("ended"), Some(slot), Some(name), Some(so_far)) = (w.next(), w.next(), w.next(), w.next().and_then(|n| n.parse::<u32>().ok())) else { continue };
         let now = uptime_ms();
         let i = match slots.iter().position(|s| s.slot == slot) {
