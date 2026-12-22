@@ -1210,6 +1210,52 @@ most an hour), or 10 seconds when the server sends none. 32 names at most (the o
 both. `net dns server <a.b.c.d>[:port]` (admin) names the resolver in place of DHCP's until restart; `auto` goes
 back.
 
+Two more resolver rules (since 2026-12-22):
+- **Cut answers.** An answer with the TC bit set is asked again over TCP, on the same server and port: a 2-byte
+  length, then the message (RFC 7766). netd logs `dns: the answer for NAME was cut over UDP; asked again over
+  TCP`. Every try, over UDP and TCP, shares one budget of 5 s.
+- **Stale answers.** A found name stays in the cache for a day after its TTL ends, but is used only when no server
+  answers. It is then kept for 30 s more, so the next lookups do not wait again, and netd logs
+  `dns: no answer for NAME; using its answer that expired N s ago (RFC 8767)`. Using a stale answer does not
+  lengthen its day. Missing names are never used stale.
+
+### Interface configuration and diagnostics
+
+`net` shows eth0: link, MAC, IPv4 address and where it came from, router, resolver, IPv6, HTTP server, packet
+counts and netd.
+
+- `net static <a.b.c.d/len> [router a.b.c.d] [dns a.b.c.d]` (admin) sets a static IPv4 address in place of
+  DHCP's lease.
+  - The prefix length must be 1 to 30, and the router must be on the address's own network and not the address
+    itself.
+  - netd removes its DHCP client and logs `ifconfig: eth0 static ...`.
+  - The configuration is saved to `/System/Library/network.conf` and applied when the network starts
+    (`net: eth0 static ... (from /System/Library/network.conf)`). It is applied again if netd is restarted.
+- `net dhcp` (admin) starts the DHCP client again and saves `dhcp`.
+- `net diag` checks each layer in turn and names the first that fails:
+  - the link;
+  - netd;
+  - an address;
+  - the router (three pings);
+  - the resolver. A lookup of `aurora-diag.invalid` counts as working if any answer comes back, "not found"
+    included, since `.invalid` names never exist (RFC 6761).
+
+  It also prints the firewall policy and counts, and the packet counts.
+
+Two diagnostics help with the link itself:
+- `net udp <host> <port> fill:N` sends a datagram of N pattern bytes (up to 8000) to try IPv4 fragments: netd
+  fragments and reassembles datagrams up to 8 KiB.
+- `net get` prints the body's SHA-256, to compare a download with the server's copy. It allows 10 s to connect
+  and 10 s for the answer.
+
+Test builds add `net impair <percent>` (admin), which drops that share of frames each way, spread evenly. TCP in
+netd uses Reno congestion control.
+
+The QEMU `firewall` suite checks all of this:
+- `net diag` names the router step while a saved rule blocks ICMP, and passes once the rule is gone;
+- bad static addresses are refused, and non-admins are refused;
+- a static address works and is kept across a restart, and `net dhcp` gets the lease back.
+
 ## Crash reports
 
 When the kernel stops a program for a fault (page fault, protection fault, invalid instruction, divide error or a

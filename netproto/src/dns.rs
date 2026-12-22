@@ -36,6 +36,9 @@ pub enum Error {
     Truncated,
 }
 
+/// Whether `packet` is a response cut short (TC set): ask again over TCP (RFC 7766).
+pub fn truncated(packet: &[u8]) -> bool { packet.len() >= 4 && packet[2] & 0x80 != 0 && packet[2] & 0x02 != 0 }
+
 /// What a lookup found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
@@ -257,6 +260,10 @@ mod tests {
         assert_eq!(parse(&refused, 5, "example.com"), Err(Error::Server(5)));
         refused[2] |= 0x02;
         assert_eq!(parse(&refused, 5, "example.com"), Err(Error::Truncated));
+        assert!(truncated(&refused));
+        refused[2] &= !0x02;
+        assert!(!truncated(&refused));
+        assert!(!truncated(&[0, 1]));
     }
 
     #[test]

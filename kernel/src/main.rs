@@ -3187,6 +3187,14 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                     let n = net.firewall.load_text(&String::from_utf8_lossy(&text));
                     serial::write_line(&format!("[ ok ] firewall: {} rule(s) loaded from {}", n, drivers::stack::FW_FILE));
                 }
+                // The admin's static address, kept from earlier starts.
+                if let Some(cfg) = session.s.fs.read_file(&admin, drivers::stack::NET_FILE).ok().and_then(|t| drivers::stack::StaticV4::load(&String::from_utf8_lossy(&t))) {
+                    match net.ifconfig(Some(cfg)) {
+                        Ok(_) => serial::write_line(&format!("[ ok ] net: eth0 {} (from {})", cfg.text(), drivers::stack::NET_FILE)),
+                        Err(e) => serial::write_line(&format!("[warn] net: the static address in {} was not applied: {}", drivers::stack::NET_FILE, e)),
+                    }
+                    net.net_dirty = false;
+                }
                 session.s.host.hw.nic = Some(net);
             }
         }
@@ -3205,6 +3213,12 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                 let admin = Cred { uid: 0, admin: true };
                 let ok = session.s.fs.write_file(&admin, drivers::stack::FW_FILE, text.as_bytes(), false).is_ok() && session.s.fs.sync_all().is_ok();
                 serial::write_line(&format!("{} firewall: {} rule(s) saved to {}", if ok { "[ ok ]" } else { "[warn]" }, n.firewall.rules.len(), drivers::stack::FW_FILE));
+            }
+            if core::mem::take(&mut n.net_dirty) {
+                let text = n.static_v4.map_or(String::from("dhcp\n"), |s| s.text() + "\n");
+                let admin = Cred { uid: 0, admin: true };
+                let ok = session.s.fs.write_file(&admin, drivers::stack::NET_FILE, text.as_bytes(), false).is_ok() && session.s.fs.sync_all().is_ok();
+                serial::write_line(&format!("{} net: eth0 configuration saved to {} ({})", if ok { "[ ok ]" } else { "[warn]" }, drivers::stack::NET_FILE, text.trim()));
             }
             if let Some(sv) = n.serve.as_mut() { for l in sv.log.drain(..) { serial::write_line(&l); } }
         }

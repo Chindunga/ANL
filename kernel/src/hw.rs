@@ -390,13 +390,19 @@ impl Hw {
                 let (Some(host), Some(port), true) = (args.get(1), args.get(2).and_then(|p| p.parse::<u16>().ok()), args.len() > 3) else {
                     return alloc::vec![String::from("usage: net udp <host> <port> <text>")];
                 };
-                let text = args[3..].join(" ");
+                // `fill:N`: N bytes of a pattern, to try datagrams bigger than one frame (IPv4 fragments).
+                let text = match args[3].strip_prefix("fill:").and_then(|n| n.parse::<usize>().ok()) {
+                    Some(k) if (1..=8000).contains(&k) => (0..k).map(|i| (b'a' + (i % 26) as u8) as char).collect::<String>(),
+                    Some(_) => return alloc::vec![String::from("net udp: fill:N takes 1 to 8000 bytes")],
+                    None => args[3..].join(" "),
+                };
                 let ip = match n.resolve(host) { Ok(d) => d.addrs[0], Err(e) => return alloc::vec![format!("{}net udp: {}", aurora_gfx::provider::style::ERR, e)] };
                 let t0 = arch_ticks();
                 return match n.udp_ask(ip, port, text.as_bytes(), 2000) {
                     Ok(r) => alloc::vec![
                         format!("  sent {} bytes to {}:{}", text.len(), nic::ip_str(&ip), port),
-                        format!("  reply {} bytes in {} ms: {}", r.len(), (arch_ticks() - t0) * 10, trunc(&String::from_utf8_lossy(&r), 200)),
+                        format!("  reply {} bytes in {} ms{}: {}", r.len(), (arch_ticks() - t0) * 10,
+                            if r.len() > text.len() && r.ends_with(text.as_bytes()) { " (ends with what was sent)" } else { "" }, trunc(&String::from_utf8_lossy(&r), 200)),
                     ],
                     Err(e) => alloc::vec![format!("{}net udp: {}", aurora_gfx::provider::style::ERR, e)],
                 };
@@ -407,13 +413,18 @@ impl Hw {
                 let path = args.get(3).copied().unwrap_or("/");
                 let ip = match n.resolve(host) { Ok(d) => d.addrs[0], Err(e) => return alloc::vec![format!("{}net get: {}", aurora_gfx::provider::style::ERR, e)] };
                 let req = format!("GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: AuroraOS/0.9\r\nConnection: close\r\n\r\n", path, host);
-                return match n.tcp_exchange(ip, port, req.as_bytes(), 5000) {
+                // 10 s for the connection and as long again for the answer: a lossy link needs retransmissions.
+                return match n.tcp_exchange(ip, port, req.as_bytes(), 10_000) {
                     Ok((data, hs, total)) => {
                         let text = String::from_utf8_lossy(&data);
                         let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
                         let mut v = alloc::vec![format!("{}http://{}:{}{}  ({})", aush_head(), host, port, path, nic::ip_str(&ip))];
                         v.push(format!("  {}", head.lines().next().unwrap_or("(no status line)")));
                         v.push(format!("{}  tcp: handshake {} ms, {} bytes in {} ms, {} header lines", aush_dim(), hs, data.len(), total, head.lines().count().saturating_sub(1)));
+                        // The body's digest, to compare with the server's copy.
+                        let at = data.windows(4).position(|w| w == b"\r\n\r\n").map_or(data.len(), |p| p + 4);
+                        let digest = aurora_crypto::sha256(&[&data[at..]]);
+                        v.push(format!("  body {} bytes, sha256 {}", data.len() - at, digest.iter().map(|b| format!("{:02x}", b)).collect::<String>()));
                         for l in body.lines().filter(|l| !l.trim().is_empty()).take(12) { v.push(format!("  | {}", trunc(l.trim_end(), 90))); }
                         v
                     }
@@ -449,6 +460,13 @@ impl Hw {
             let k = n.junk(count, raw, seed);
             crate::serial::write_line(&format!("[ ok ] net: {} malformed frame(s) queued{}", k, if raw { " past the firewall" } else { "" }));
             return alloc::vec![format!("net junk: {} malformed frame(s) queued{}", k, if raw { ", straight to netd" } else { ", through the firewall" })];
+        }
+        #[cfg(feature = "test-serial")]
+        if args.first() == Some(&"impair") {
+            let Some(pct) = args.get(1).and_then(|p| p.parse::<u8>().ok()).filter(|p| *p <= 100) else { return alloc::vec![String::from("usage: net impair <percent of frames dropped each way, 0-100>")] };
+            n.impair = pct;
+            crate::serial::write_line(&format!("[ ok ] net: impair {}% (dropped so far: {} received, {} sent)", pct, n.impaired[0], n.impaired[1]));
+            return alloc::vec![format!("net impair: {}% of frames dropped each way; {} received and {} sent dropped so far (of {} and {} while impaired)", pct, n.impaired[0], n.impaired[1], n.impair_seen[0], n.impair_seen[1])];
         }
         if args.first() == Some(&"firewall") {
             use crate::drivers::stack::{parse_policy, parse_rule, rule_words, Firewall};
@@ -519,6 +537,23 @@ impl Hw {
                 }
             };
         }
+        if args.first() == Some(&"static") {
+            let cfg = match crate::drivers::stack::StaticV4::parse(&args[1..]) {
+                Ok(c) => c,
+                Err(e) => return alloc::vec![format!("net static: {}", e), String::from("usage: net static <a.b.c.d/len> [router a.b.c.d] [dns a.b.c.d]   (net dhcp goes back)")],
+            };
+            return match n.ifconfig(Some(cfg)) {
+                Ok(t) => alloc::vec![t, format!("{}  kept in {}; `net dhcp` goes back to DHCP", aush_dim(), crate::drivers::stack::NET_FILE)],
+                Err(e) => alloc::vec![format!("{}net static: {}", aurora_gfx::provider::style::ERR, e)],
+            };
+        }
+        if args.first() == Some(&"dhcp") {
+            return match n.ifconfig(None) {
+                Ok(t) => alloc::vec![t],
+                Err(e) => alloc::vec![format!("{}net dhcp: {}", aurora_gfx::provider::style::ERR, e)],
+            };
+        }
+        if args.first() == Some(&"diag") { return net_diag(n); }
         if args.first() == Some(&"ping6") {
             let Some(addr) = args.get(1).and_then(|a| netproto::ndp::parse_ip6(a)) else { return alloc::vec![String::from("usage: net ping6 <IPv6 address>")] };
             let words = netproto::filter::addr_str(&addr);
@@ -548,11 +583,12 @@ impl Hw {
             format!("  mac      {}", nic::mac_str(&n.nic.mac)),
         ];
         if n.ip != [0; 4] {
-            v.push(format!("  inet     {}/{}  DHCP from {}{}", nic::ip_str(&n.ip), n.prefix, nic::ip_str(&n.server), n.lease.map(|l| format!(", lease {} h", l / 3600)).unwrap_or_default()));
+            if n.static_v4.is_some() { v.push(format!("  inet     {}/{}  static (admin: `net dhcp` goes back)", nic::ip_str(&n.ip), n.prefix)); }
+            else { v.push(format!("  inet     {}/{}  DHCP from {}{}", nic::ip_str(&n.ip), n.prefix, nic::ip_str(&n.server), n.lease.map(|l| format!(", lease {} h", l / 3600)).unwrap_or_default())); }
             v.push(format!("  router   {}", nic::ip_str(&n.router)));
             v.push(format!("  dns      {}", nic::ip_str(&n.dns_server)));
         } else {
-            v.push(String::from("  inet     none (DHCP failed)"));
+            v.push(String::from(if n.static_v4.is_some() { "  inet     none (the static address is being set)" } else { "  inet     none (DHCP failed)" }));
         }
         if let Some((ll, global, router)) = n.v6() {
             if !global.is_empty() { v.push(format!("  inet6    {}/64  SLAAC from router {}", global, if router.is_empty() { "(none)" } else { router.as_str() })); }
@@ -571,6 +607,49 @@ impl Hw {
         });
         v
     }
+}
+
+/// `net diag`: each layer in turn, from the link to name lookups, and where the first problem is.
+fn net_diag(n: &mut crate::drivers::stack::Net) -> Vec<String> {
+    use crate::drivers::nic;
+    let mut v = alloc::vec![format!("{}Network diagnostics for eth0", aush_head())];
+    let mut first: Option<&str> = None;
+    let mut step = |v: &mut Vec<String>, ok: bool, what: &'static str, detail: String| {
+        v.push(format!("  {}  {:<10} {}", if ok { "ok  " } else { "FAIL" }, what, detail));
+        if !ok && first.is_none() { first = Some(what); }
+        ok
+    };
+    let link = n.nic.link_up();
+    step(&mut v, link, "link", format!("{} ({}, {} Mb/s)", if link { "up" } else { "down: check the cable or the virtual adapter" }, crate::udrv::nic_name().1, n.nic.speed()));
+    let svc = n.service();
+    step(&mut v, svc.is_some(), "stack", svc.map_or(String::from("netd is not running"), |p| format!("netd pid {}", p)));
+    let addr = n.ip != [0; 4];
+    step(&mut v, addr, "address", if addr { format!("{}/{} ({})", nic::ip_str(&n.ip), n.prefix, if n.static_v4.is_some() { "static" } else { "DHCP" }) }
+        else { String::from(if n.static_v4.is_some() { "none yet" } else { "no DHCP lease: is a DHCP server on this network?" }) });
+    let router = n.router;
+    if addr && router != [0; 4] {
+        let got = (1..=3u16).find_map(|s| n.ping(router, s));
+        step(&mut v, got.is_some(), "router", match got { Some(ms) => format!("{} answers ping ({} ms)", nic::ip_str(&router), ms), None => format!("{} does not answer ping (3 tries)", nic::ip_str(&router)) });
+    } else {
+        step(&mut v, false, "router", String::from(if addr { "none configured" } else { "skipped: no address" }));
+    }
+    let dns = n.dns_server;
+    if addr && dns != [0; 4] {
+        // Any answer, a missing name included, shows the resolver works; .invalid names never exist (RFC 6761).
+        let r = n.resolve("aurora-diag.invalid");
+        let answered = match &r { Ok(_) => true, Err(e) => e.contains("not found") || e.contains("no IPv4 address") };
+        step(&mut v, answered, "dns", if answered { format!("{} answers lookups", nic::ip_str(&dns)) } else { format!("{}: {}", nic::ip_str(&dns), r.err().unwrap_or_default()) });
+    } else {
+        step(&mut v, false, "dns", String::from(if addr { "no resolver configured" } else { "skipped: no address" }));
+    }
+    let fw = &n.firewall;
+    v.push(format!("  info  firewall   in {}, out {}; {} out blocked, {} in dropped since start", if fw.deny_in { "deny" } else { "allow" }, if fw.deny_out { "deny" } else { "allow" }, fw.blocked, fw.dropped));
+    v.push(format!("  info  packets    {} received, {} sent, {} refused from netd", n.nic.rx_packets, n.nic.tx_packets, n.tx_bad));
+    v.push(match first {
+        None => String::from("net diag: every check passed"),
+        Some(w) => format!("net diag: the first problem is at the {} step", w),
+    });
+    v
 }
 
 fn parse_ip(s: &str) -> Option<[u8; 4]> {

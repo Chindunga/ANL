@@ -354,10 +354,10 @@ Avoid expanding the driver catalogue faster than it can be validated.
 - [ ] Complete the application-facing socket API.
 - [x] Define network permissions and capability enforcement.
 - [x] Implement IPv6.
-- [ ] Complete DNS resolution and caching behaviour.
+- [x] Complete DNS resolution and caching behaviour.
 - [x] Integrate a well-reviewed TLS implementation.
 - [x] Add connection tracking and stateful firewall policy.
-- [ ] Add network interface configuration and diagnostics.
+- [x] Add network interface configuration and diagnostics.
 - [ ] Complete Wi-Fi management.
 - [x] Evaluate VPN support after the core network API is stable. (WireGuard, `vpn` suite)
 - [ ] Test malformed packets, retransmission, fragmentation, timeouts, and congestion.

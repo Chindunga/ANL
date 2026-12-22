@@ -88,6 +88,9 @@ pub const OP_V6: u32 = 16;
 /// `OP_DNS_SERVER`: a = the resolver's IPv4 address (0: back to those DHCP named), b = its port (0: 53).
 /// Answer: a line saying which resolvers are asked. Empties the cache.
 pub const OP_DNS_SERVER: u32 = 17;
+/// `OP_IFCONFIG`: a = the IPv4 address (`addr_arg`) | prefix length << 32, b = the router (0: none), c = the
+/// resolver (0: none). a = 0: back to DHCP. Answer: a line saying what is configured.
+pub const OP_IFCONFIG: u32 = 18;
 pub const PEER_V6: u64 = 1 << 63;
 pub const SOCK_ST_LISTENING: u64 = 4;
 pub const SOCK_ST_ACCEPTED: u64 = 5;

@@ -401,9 +401,10 @@ def host_dns():
 # Host-side peers for the network test (the guest reaches the host as 10.0.2.2).
 os.makedirs("target/www", exist_ok=True)
 open("target/www/hello.txt", "w").write("Hello from the host web server\n")
+open("target/www/big.bin", "wb").write(os.urandom(32 * 1024))   # for the download under packet loss
 www = subprocess.Popen([sys.executable, "-m", "http.server", "8080", "-d", "target/www"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-echo = subprocess.Popen([sys.executable, "-c", "import socket\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\ns.bind(('0.0.0.0',7777))\nwhile True:\n d,a=s.recvfrom(2048); s.sendto(b'echo: '+d,a)"])
+echo = subprocess.Popen([sys.executable, "-c", "import socket\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\ns.bind(('0.0.0.0',7777))\nwhile True:\n d,a=s.recvfrom(65535); s.sendto(b'echo: '+d,a)"])
 TLS = "scripts/testdata/tls/"
 tls = [subprocess.Popen([sys.executable, TLS + "serve.py", str(port), TLS + c + ".pem", TLS + c + ".key", "target/www"],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for port, c in [(8443, "server"), (8444, "untrusted")]]
@@ -448,7 +449,8 @@ def boot3():
     time.sleep(1)
     out = log()[n:]
     for name in ("ehci", "uhci"):
-        m = re.search(name + r"\s+\S+\s+\d+\s+running[^\n]*\n[^\n]*\n[^\n]*interrupt: INTx IRQ \d+, (\d+) delivered", out)
+        # The driver's indented lines (description, history, interrupt) follow its row in any number.
+        m = re.search(name + r"\s+\S+\s+\d+\s+running[^\n]*(?:\nout: {6,}[^\n]*)*?\nout: {6,}interrupt: INTx IRQ \d+, (\d+) delivered", out)
         if not m: failures.append(f"drivers shows no interrupt for {name}")
         elif int(m.group(1)) == 0: failures.append(f"no interrupt reached the {name} driver")
         else: print(f"  {name}: {m.group(1)} interrupts delivered")
@@ -3722,6 +3724,65 @@ def firewall_smoke():
         q.home(); signin(q)
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
         q.run("net firewall", r"out:    1  deny out icmp to 10\.0\.2\.0/24")
+        # Interface configuration and diagnostics (roadmap 10.1). Only the admin changes the interface.
+        n = q.mark(); q.run("net static 10.0.2.20/24 router 10.0.2.2", r"out: [^\n]*only the admin can configure the network interface")
+        q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
+        # The saved rule blocks ICMP to the router: diagnostics name that step.
+        n = q.mark(); q.run("net diag", r"out: net diag: ")
+        for pat in [r"ok    link ", r"ok    stack ", r"ok    address    10\.0\.2\.15/24 \(DHCP\)", r"FAIL  router ", r"ok    dns ", r"net diag: the first problem is at the router step"]:
+            if not wait_for(pat, n, 10): failures.append(f"net diag with ICMP blocked: no {pat!r}")
+        q.run("net firewall reset", r"out: firewall: every rule removed")
+        n = q.mark(); q.run("net diag", r"out: net diag: ")
+        if not wait_for(r"net diag: every check passed", n, 10): failures.append("net diag: not every check passed on a working network")
+        if not re.search(r"ok    router     10\.0\.2\.2 answers ping", log()[n:]): failures.append("net diag: no router ping")
+        # A static address in place of DHCP's lease; bad ones are refused.
+        q.run("net static 10.0.2.20/24 router 10.0.3.1", r"out: net static: the router must be on the address's own network")
+        q.run("net static 10.0.2.20/40", r"out: net static: the prefix length must be 1 to 30")
+        n = q.mark(); q.run("net static 10.0.2.20/24 router 10.0.2.2 dns 10.0.2.3", r"out: ifconfig: eth0 static 10\.0\.2\.20/24, router 10\.0\.2\.2, dns 10\.0\.2\.3")
+        require(r"net: eth0 configuration saved to /System/Library/network\.conf \(static 10\.0\.2\.20/24 router 10\.0\.2\.2 dns 10\.0\.2\.3\)", n, 10)
+        q.run("net", r"out:   inet     10\.0\.2\.20/24  static")
+        n = q.mark(); q.run("net diag", r"out: net diag: ")
+        if not wait_for(r"net diag: every check passed", n, 10): failures.append("net diag: not every check passed with the static address")
+        if not re.search(r"ok    address    10\.0\.2\.20/24 \(static\)", log()[n:]): failures.append("net diag: the static address was not shown")
+        q.quit()
+        # The static address is applied at the next start; `net dhcp` goes back.
+        q = Qemu("firewall-static", DISK=disk)
+        require(r"net: eth0 static 10\.0\.2\.20/24 router 10\.0\.2\.2 dns 10\.0\.2\.3 \(from /System/Library/network\.conf\)", 0, 240)
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home(); signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("net ping 10.0.2.2", r"out:   reply from 10\.0\.2\.2")
+        q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
+        n = q.mark(); q.run("net dhcp", r"out: ifconfig: eth0 back to DHCP")
+        require(r"dhcp: lease 10\.0\.2\.15", n, 60)
+        require(r"net: eth0 configuration saved to /System/Library/network\.conf \(dhcp\)", n, 10)
+        q.run("net", r"out:   inet     10\.0\.2\.15/24  DHCP from")
+        print("  interface: diagnostics found the blocked router, static address kept across a restart, back to DHCP")
+        # Fragments: a datagram bigger than one frame goes out in IPv4 fragments; the echo comes back in fragments.
+        q.run("net udp 10.0.2.2 7777 fill:4000", r"out:   reply 4006 bytes in \d+ ms \(ends with what was sent\)")
+        # Loss (test builds: net impair): every tenth frame dropped each way. TCP retransmits; the download is whole.
+        import hashlib
+        want = hashlib.sha256(open("target/www/big.bin", "rb").read()).hexdigest()
+        n = q.mark(); q.run("net impair 10", r"out: net impair: 10%")
+        # QEMU's TCP, the sender here, recovers most losses by its retransmission timer (about 3 s each early in a
+        # connection, before its window allows three duplicate ACKs), so this takes several seconds.
+        q.run("net get 10.0.2.2 8080 /big.bin", r"out: [^\n]*(body \d+ bytes, sha256|net get: )", 25)
+        m = re.search(r"body (\d+) bytes, sha256 ([0-9a-f]+)", log()[n:])
+        if not m or m.group(2) != want: failures.append(f"net: the download under 10% loss was not whole ({m.group(1) + ' bytes' if m else 'no body'})")
+        n = q.mark(); q.run("net impair 0", r"out: net impair: 0%")
+        d = re.search(r"; (\d+) received and (\d+) sent dropped so far", log()[n:])
+        if not d or int(d.group(1)) == 0 or int(d.group(2)) == 0: failures.append(f"net impair: frames were not dropped both ways ({d.groups() if d else '?'})")
+        else: print(f"  loss: {d.group(1)} received and {d.group(2)} sent frames dropped; the 32 KiB download arrived whole")
+        # Time-outs: with every frame dropped a request gives up within its time; netd keeps running.
+        q.run("net", r"out:   stack    smoltcp 0\.12 in netd, pid \d+")
+        pid = re.findall(r"in netd, pid (\d+)", log())[-1]
+        q.run("net impair 100", r"out: net impair: 100%")
+        t0 = time.time(); q.run("net get 10.0.2.2 8080 /hello.txt", r"out: [^\n]*net get: [^\n]*(timed out|refused|no answer)", 30)
+        took = time.time() - t0
+        q.run("net impair 0", r"out: net impair: 0%")
+        q.run("net get 10.0.2.2 8080 /hello.txt", r"out:   \| Hello from the host web server")
+        q.run("net", r"out:   stack    smoltcp 0\.12 in netd, pid " + pid + r" ")
+        print(f"  time-out: a request with every frame dropped gave up after {took:.1f} s; netd kept running")
     finally:
         import shutil; shutil.copy(SER, "target/serial-firewall.log")
         q.quit()
@@ -4912,6 +4973,15 @@ q.run("net dns both.aurora.invalid", r"out: [^\n]*AAAA record")
 if not re.search(r"address  10\.0\.2\.2", log()[n:]) or not re.search(r"address6 fec0::2", log()[n:]): failures.append("net dns: A and AAAA records of both.aurora.invalid")
 q.run("net dns v6only.aurora.invalid", r"out: [^\n]*address6 fec0::2")
 q.run("net dns missing.aurora.invalid", r"out: [^\n]*name not found")
+# A cut UDP answer is asked again over TCP (RFC 7766); with no answer, an expired one is used (RFC 8767).
+n = q.mark()
+q.run("net dns big.aurora.invalid", r"out: [^\n]*40 A record")
+if not re.search(r"dns: the answer for big\.aurora\.invalid was cut over UDP; asked again over TCP", log()[n:]): failures.append("net dns: no TCP retry for a cut answer")
+q.run("net dns flaky.aurora.invalid", r"out: [^\n]*address  10\.0\.2\.2")
+time.sleep(3)
+n = q.mark()
+q.run("net dns flaky.aurora.invalid", r"out: [^\n]*address  10\.0\.2\.2", 15)   # waits out the silent server (5 s)
+if not wait_for(r"dns: no answer for flaky\.aurora\.invalid; using its answer that expired \d+ s ago", n, 5): failures.append("net dns: an expired answer was not used when the server was silent")
 q.run("net dns", r"out: [^\n]*v6only\.aurora\.invalid\s+AAAA fec0::2")
 n = q.mark()
 q.run("run nettest v6"); wait_for(r"nettest: v6 done", n, 90)

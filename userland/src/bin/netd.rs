@@ -144,8 +144,13 @@ const DNS_TTL_MAX_S: u64 = 86_400;
 const DNS_NEGATIVE_MAX_S: u64 = 3_600;
 const DNS_NEGATIVE_S: u64 = 10;
 const DNS_CACHE: usize = 32;
+/// How long an expired answer may still be used when no server answers, and how long it is then kept (RFC 8767).
+const DNS_STALE_S: u64 = 86_400;
+const DNS_STALE_TTL_S: u64 = 30;
 /// A cached answer: A records (`six` false, addresses mapped) or AAAA records.
-struct Cached { name: String, six: bool, addrs: Vec<netproto::filter::Addr>, until: u64 }
+/// `until`: fresh until then. A found name is kept `DNS_STALE_S` longer (`stale`), to answer with when no server
+/// does (RFC 8767).
+struct Cached { name: String, six: bool, addrs: Vec<netproto::filter::Addr>, until: u64, stale: u64 }
 
 /// An HTTP server connection: its socket, the request so far, the answer and how much of it went out.
 struct Conn { h: SocketHandle, req: Vec<u8>, out: Vec<u8>, sent: usize, closing: bool, peer: String, waiting: Option<(String, String, u32)> }
@@ -162,7 +167,8 @@ struct Net {
     rings: Rings,
     iface: Interface,
     sockets: SocketSet<'static>,
-    dhcp: SocketHandle,
+    /// The DHCP client; None while the admin set a static address.
+    dhcp: Option<SocketHandle>,
     /// The DHCP server's resolver, asked over UDP port 53.
     dns: Vec<[u8; 4]>,
     /// The resolver the admin named (`net dns server`), with its port; it takes the place of DHCP's.
@@ -195,7 +201,8 @@ impl Net {
     fn poll(&mut self) {
         self.iface.poll(now(), &mut Phy(&mut self.rings), &mut self.sockets);
         self.vpn_step();
-        let ev = match self.sockets.get_mut::<dhcpv4::Socket>(self.dhcp).poll() {
+        let Some(dhcp) = self.dhcp else { return };
+        let ev = match self.sockets.get_mut::<dhcpv4::Socket>(dhcp).poll() {
             None => None,
             Some(dhcpv4::Event::Deconfigured) => Some(None),
             Some(dhcpv4::Event::Configured(c)) => {
@@ -251,7 +258,9 @@ impl Net {
         let key = name.to_ascii_lowercase();
         self.dns_cache.retain(|c| c.name != key || c.six != six);
         if self.dns_cache.len() >= DNS_CACHE { self.dns_cache.remove(0); }
-        self.dns_cache.push(Cached { name: key, six, addrs, until: uptime_ms() + secs * 1000 });
+        let until = uptime_ms() + secs * 1000;
+        let stale = if addrs.is_empty() { until } else { until + DNS_STALE_S * 1000 };
+        self.dns_cache.push(Cached { name: key, six, addrs, until, stale });
     }
 
     /// The resolvers asked, with their ports: the admin's, or those DHCP named.
@@ -265,8 +274,8 @@ impl Net {
         if name.is_empty() || name.len() > 253 { return Err(String::from("bad name")); }
         let key = name.to_ascii_lowercase();
         let t = uptime_ms();
-        self.dns_cache.retain(|c| c.until > t);
-        if let Some(c) = self.dns_cache.iter().find(|c| c.name == key && c.six == six) {
+        self.dns_cache.retain(|c| c.stale > t);
+        if let Some(c) = self.dns_cache.iter().find(|c| c.name == key && c.six == six && c.until > t) {
             self.dns_hits += 1;
             if c.addrs.is_empty() { return Err(format!("{}: name not found (cached)", name)); }
             return Ok((c.addrs.clone(), 0, Some((c.until - t) / 1000)));
@@ -277,12 +286,32 @@ impl Net {
         // Two tries of 2.5 s, each with a fresh random id, going round the servers DHCP named; an answer that is not
         // ours counts as no answer.
         let mut last = String::new();
+        // One budget of 5 s for every try, UDP and TCP: the kernel gives up on netd 3 s after that.
+        let end = t + 5000;
         for attempt in 0..2 {
+            let left = end.saturating_sub(uptime_ms());
+            if left < 100 { break; }
             let (server, sport) = servers[attempt % servers.len()];
             self.rng ^= self.rng << 13; self.rng ^= self.rng >> 7; self.rng ^= self.rng << 17;
             let id = (self.rng >> 24) as u16;
             let q = if six { netproto::dns::query6(id, name) } else { netproto::dns::query(id, name) }.map_err(|_| format!("bad name {}", name))?;
-            let reply = match self.udp_ask(server, sport, &q, 2500) { Ok(r) => r, Err(e) => { last = e; continue } };
+            let mut reply = match self.udp_ask(server, sport, &q, left.min(2500)) { Ok(r) => r, Err(e) => { last = e; continue } };
+            // A cut answer (TC) is asked again over TCP, as RFC 7766 says: a 2-byte length, then the message.
+            if netproto::dns::truncated(&reply) {
+                let mut framed = (q.len() as u16).to_be_bytes().to_vec();
+                framed.extend_from_slice(&q);
+                let left = end.saturating_sub(uptime_ms());
+                if left < 100 { last = String::from("no time left for TCP"); break; }
+                match self.tcp_exchange(server, sport, &framed, left) {
+                    Ok((d, _, _)) if d.len() >= 2 && d.len() >= 2 + u16::from_be_bytes([d[0], d[1]]) as usize => {
+                        let n = u16::from_be_bytes([d[0], d[1]]) as usize;
+                        reply = d[2..2 + n].to_vec();
+                        self.event(format!("dns: the answer for {} was cut over UDP; asked again over TCP ({} bytes)", name, n));
+                    }
+                    Ok(_) => { last = String::from("a short answer over TCP"); continue }
+                    Err(e) => { last = format!("over TCP: {}", e); continue }
+                }
+            }
             // Both families read into one shape: addresses (IPv4 ones mapped) or a missing name.
             let answer = if six {
                 netproto::dns::parse6(&reply, id, name).map(|a| match a {
@@ -311,6 +340,17 @@ impl Net {
                 Err(e) => last = format!("unusable DNS answer: {:?}", e),
             }
         }
+        // No server answered: an expired answer is better than none (RFC 8767), kept 30 s more so the next
+        // lookups do not wait again.
+        let now = uptime_ms();
+        if let Some(c) = self.dns_cache.iter().find(|c| c.name == key && c.six == six && !c.addrs.is_empty() && c.stale > now) {
+            let (addrs, age, stale) = (c.addrs.clone(), now.saturating_sub(c.until) / 1000, c.stale);
+            self.event(format!("dns: no answer for {}; using its answer that expired {} s ago (RFC 8767)", name, age));
+            self.remember(name, six, addrs.clone(), DNS_STALE_TTL_S);
+            // The stale window does not grow by being used.
+            if let Some(c) = self.dns_cache.last_mut() { c.stale = stale.max(c.until); }
+            return Ok((addrs, now - t, None));
+        }
         Err(format!("no DNS answer for {} within 5 s ({})", name, last))
     }
 
@@ -332,6 +372,37 @@ impl Net {
     }
 
     /// Opens a TCP connection, sends `req` and reads until the peer closes (at most `ipc::RESP_MAX` bytes kept).
+    /// A static IPv4 address in place of DHCP's lease (a != 0), or DHCP again (a = 0). See `ipc::OP_IFCONFIG`.
+    fn ifconfig(&mut self, a: u64, b: u64, c: u64) -> String {
+        self.iface.update_ip_addrs(|x| x.retain(|c| !matches!(c, IpCidr::Ipv4(_))));
+        self.iface.routes_mut().remove_default_ipv4_route();
+        let t = if a == 0 {
+            if self.dhcp.is_none() { self.dhcp = Some(self.sockets.add(dhcpv4::Socket::new())); }
+            self.ip = [0; 4];
+            self.dns.clear();
+            put!(ip, [0; 4]);
+            String::from("ifconfig: eth0 back to DHCP")
+        } else {
+            if let Some(h) = self.dhcp.take() { self.sockets.remove(h); }
+            let (ip, len, router, dns) = (ipc::arg_addr(a), ((a >> 32) as u8).min(32), ipc::arg_addr(b), ipc::arg_addr(c));
+            self.iface.update_ip_addrs(|x| { let _ = x.push(IpCidr::new(v4(ip), len)); });
+            if router != [0; 4] { let _ = self.iface.routes_mut().add_default_ipv4_route(Ipv4Address::from(router)); }
+            self.ip = ip;
+            self.dns = if dns == [0; 4] { Vec::new() } else { vec![dns] };
+            self.dns_cache.clear();
+            put!(prefix, len as u32);
+            put!(router, router);
+            put!(dns, self.dns_manual.map_or(dns, |m| m.0));
+            put!(server, [0; 4]);
+            put!(lease, ipc::NO_LEASE);
+            fence(Ordering::SeqCst);
+            put!(ip, ip);
+            format!("ifconfig: eth0 static {}/{}, router {}, dns {}", ip_str(&ip), len, ip_str(&router), ip_str(&dns))
+        };
+        self.event(t.clone());
+        t
+    }
+
     fn tcp_exchange(&mut self, dst: [u8; 4], dport: u16, req: &[u8], ms: u64) -> Result<(Vec<u8>, u64, u64), String> {
         let h = self.sockets.add(tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; 65535]), tcp::SocketBuffer::new(vec![0u8; 16384])));
         let lp = self.port();
@@ -868,6 +939,7 @@ impl Net {
                 self.event(t.clone());
                 Ok((0, 0, 0, t.into_bytes()))
             },
+            ipc::OP_IFCONFIG => Ok((0, 0, 0, self.ifconfig(a, b, c).into_bytes())),
             ipc::OP_UDP => self.udp_ask(ipc::arg_addr(a), b as u16, &payload, ms).map(|d| (0, 0, 0, d)),
             ipc::OP_TCP => self.tcp_exchange(ipc::arg_addr(a), b as u16, &payload, ms).map(|(d, hs, total)| (hs, total, 0, d)),
             ipc::OP_PING => self.ping(ipc::arg_addr(a), b as u16).map(|ms| (ms, 0, 0, Vec::new())).ok_or_else(|| String::from("no reply")),
@@ -1152,7 +1224,7 @@ extern "C" fn run() -> ! {
     let iface = Interface::new(cfg, &mut Phy(&mut rings), now());
     let mut sockets = SocketSet::new(Vec::new());
     let dhcp = sockets.add(dhcpv4::Socket::new());
-    let mut net = Net { rings, iface, sockets, dhcp, dns: Vec::new(), dns_manual: None, rng: seed | 1, ip: [0; 4], dns_cache: Vec::new(), dns_hits: 0, dns_misses: 0,
+    let mut net = Net { rings, iface, sockets, dhcp: Some(dhcp), dns: Vec::new(), dns_manual: None, rng: seed | 1, ip: [0; 4], dns_cache: Vec::new(), dns_hits: 0, dns_misses: 0,
         next_port: 49152 + (seed as u16 & 0x3FFF), serve: None, lines: alloc::collections::VecDeque::new(), fetch_base: fetch, fetch_seq: 0, vpn: None,
         apps: Vec::new(), next_sock: 1, mac, ll6: ndp::link_local(mac), ip6: None, router6: None, rs_sent: 0, rs_at: 0, ra_seen: false };
     net.v6_addrs();

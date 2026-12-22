@@ -664,6 +664,51 @@ still answers, and that the firewall counted drops. It passes. The firewall's ow
     reports how the connection ended but does not judge it. An IPv6 listener reached from outside is not tested
     (QEMU's port forwarding here is IPv4).
 
+### DNS completion, interface configuration and diagnostics (2026-12-22)
+
+- **DNS over TCP for cut answers (RFC 7766).** The resolver shares one 5 s budget across UDP and TCP, so netd
+  always answers inside the kernel's limit.
+- **Stale answers when no server answers (RFC 8767).** Expired answers are kept for a day and used for 30 s at a
+  time.
+- **Tests.** The harness's DNS fixture now also serves TCP:
+  - `big.aurora.invalid` has 40 records, cut over UDP;
+  - `flaky.aurora.invalid` has a 2 s TTL and is answered only once.
+
+  The main suite checks the TCP retry and the stale answer. `netproto::dns::truncated` is host-tested.
+- **Interface configuration.** `net static <a.b.c.d/len> [router] [dns]` and `net dhcp` (admin) take effect
+  through `OP_IFCONFIG` in netd. The configuration is saved to `/System/Library/network.conf`, applied at start,
+  and applied again after a netd restart.
+- **Diagnostics.** `net diag` checks the link, netd, the address, the router and the resolver, and names the
+  first step that fails.
+- **Tests.** The `firewall` suite checks:
+  - diagnostics with ICMP blocked and on a working network;
+  - refused addresses and refused non-admins;
+  - a static address across a restart, then DHCP again.
+
+### Fragments, loss, retransmission and time-outs (2026-12-22)
+
+- **Fragments.** smoltcp in netd now has IPv4 fragmentation and reassembly: datagrams up to 8 KiB, with 4 being
+  put back together at once. `net udp <host> <port> fill:N` sends N bytes (at most 8000) and says whether the
+  reply ends with them. The firewall suite sends 4000 bytes to the harness's echo server: they go out in
+  fragments, and the 4006-byte reply comes back in fragments and is reassembled.
+- **Congestion control.** Every TCP socket in netd uses Reno (smoltcp's `socket-tcp-reno`). Before this it had
+  none.
+- **Loss and retransmission.** Test builds have `net impair <percent>` (admin). It drops that share of frames
+  each way between the adapter and netd, spread evenly: at 10%, every tenth frame, so every run sees the same
+  losses. With 10% dropped, the firewall suite downloads 32 KiB over HTTP and compares the body's SHA-256
+  (`net get` now prints it) with the file on the host. 3 received and 2 sent frames were dropped, and the body
+  arrived whole in about 8.7 s.
+  - Most of that time is the sender's, QEMU's TCP. Early in a connection its window is too small for three
+    duplicate ACKs, so it waits for its retransmission timer (about 3 s).
+  - netd ACKs out-of-order segments at once (RFC 5681).
+- **Time-outs.** With every frame dropped, `net get` gives up after its 10 s connection limit (11.9 s in the
+  suite). netd keeps running under the same pid, and the next request works once the drops stop.
+- **The netd local-request measure** no longer counts starting the HTTP server, which maps six socket buffers.
+  One such request added over 4 ms to an average over 10, and failed the suite's 5 ms check. The 6 read requests
+  now average 0.7 ms.
+- **Not yet:** a congestion test proper, meaning a bandwidth-limited link with a queue, showing netd's sender
+  backing off. Reno is enabled, but only exercised through the loss test, where netd mostly receives.
+
 Not yet for IPv6:
 - resolvers over IPv6, and those routers advertise (RDNSS);
 - DHCPv6;

@@ -33,6 +33,42 @@ pub use netproto::filter::{name, parse_policy, parse_rule, rule_words, Firewall,
 
 /// Where the rules are kept.
 pub const FW_FILE: &str = "/System/Library/firewall.conf";
+/// eth0's configuration when the admin set one: `static a.b.c.d/len [router a.b.c.d] [dns a.b.c.d]`.
+pub const NET_FILE: &str = "/System/Library/network.conf";
+
+/// A static IPv4 configuration for eth0, in place of DHCP.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct StaticV4 { pub ip: [u8; 4], pub prefix: u8, pub router: [u8; 4], pub dns: [u8; 4] }
+
+impl StaticV4 {
+    /// Reads `a.b.c.d/len [router a.b.c.d] [dns a.b.c.d]` (the words after `static`).
+    pub fn parse(words: &[&str]) -> Result<StaticV4, &'static str> {
+        let (first, rest) = words.split_first().ok_or("an address is needed: a.b.c.d/len")?;
+        let (a, l) = first.split_once('/').ok_or("give the prefix length: a.b.c.d/len")?;
+        let ip = parse_ip(a).filter(|ip| ip[0] != 0 && ip[0] != 127 && ip[0] < 224).ok_or("not a usable IPv4 address")?;
+        let prefix = l.parse::<u8>().ok().filter(|l| (1..=30).contains(l)).ok_or("the prefix length must be 1 to 30")?;
+        let mut s = StaticV4 { ip, prefix, router: [0; 4], dns: [0; 4] };
+        let mut it = rest.iter();
+        while let Some(k) = it.next() {
+            let v = it.next().and_then(|v| parse_ip(v)).filter(|v| *v != [0; 4]).ok_or("router and dns take an IPv4 address")?;
+            match *k { "router" | "gateway" => s.router = v, "dns" => s.dns = v, _ => return Err("only router and dns may follow the address") }
+        }
+        let mask = u32::MAX << (32 - prefix as u32);
+        if s.router != [0; 4] && u32::from_be_bytes(s.router) & mask != u32::from_be_bytes(ip) & mask { return Err("the router must be on the address's own network"); }
+        if s.router == ip { return Err("the router cannot be this machine's own address"); }
+        Ok(s)
+    }
+    pub fn text(&self) -> String {
+        let mut t = format!("static {}/{}", super::nic::ip_str(&self.ip), self.prefix);
+        if self.router != [0; 4] { t.push_str(&format!(" router {}", super::nic::ip_str(&self.router))); }
+        if self.dns != [0; 4] { t.push_str(&format!(" dns {}", super::nic::ip_str(&self.dns))); }
+        t
+    }
+    /// The saved file's configuration: its first `static` line, or None (DHCP).
+    pub fn load(text: &str) -> Option<StaticV4> {
+        text.lines().find_map(|l| l.trim().strip_prefix("static ").and_then(|w| StaticV4::parse(&w.split_whitespace().collect::<Vec<_>>()).ok()))
+    }
+}
 
 // ---------------------------------------------------------------- netd
 /// The network account: owns no files.
@@ -80,6 +116,14 @@ pub struct Net {
     injected_total: u64,
     /// Connections opened by programs since boot, and refused by the filter or permissions.
     pub socks_opened: u64,
+    /// The admin's static address (None: DHCP); `net_dirty` when it changed and must be saved to `NET_FILE`.
+    pub static_v4: Option<StaticV4>,
+    pub net_dirty: bool,
+    /// Test builds (`net impair`): the share of frames, in percent, dropped each way between the adapter and
+    /// netd (evenly: at 10%, every tenth frame), how many were dropped and how many were seen (received, sent).
+    pub impair: u8,
+    pub impaired: [u64; 2],
+    pub impair_seen: [u64; 2],
 }
 
 fn image() -> Option<&'static [u8]> { crate::PROGRAMS.iter().find(|(n, _)| *n == "netd").map(|(_, i)| *i) }
@@ -99,7 +143,7 @@ fn wait_until(pid: u32, ms: u64, mut done: impl FnMut() -> bool) -> bool {
 impl Net {
     pub fn new(nic: UserNic) -> Net {
         let mut n = Net { nic, ip: [0; 4], prefix: 0, router: [0; 4], dns_server: [0; 4], server: [0; 4], lease: None, events: Vec::new(), serve: None,
-            firewall: Firewall::default(), tx_bad: 0, asked: 0, ask_us: 0, ask_max_us: 0, pid: 0, ctl: 0, rx_wr: 0, tx_rd: 0, log_rd: 0, fetch_ack: 0, req_seq: 0, restarts: 0, ended_at: 0, socks: Vec::new(), listens: Vec::new(), injected: alloc::collections::VecDeque::new(), injected_total: 0, socks_opened: 0 };
+            firewall: Firewall::default(), tx_bad: 0, asked: 0, ask_us: 0, ask_max_us: 0, pid: 0, ctl: 0, rx_wr: 0, tx_rd: 0, log_rd: 0, fetch_ack: 0, req_seq: 0, restarts: 0, ended_at: 0, socks: Vec::new(), listens: Vec::new(), injected: alloc::collections::VecDeque::new(), injected_total: 0, socks_opened: 0, static_v4: None, net_dirty: false, impair: 0, impaired: [0; 2], impair_seen: [0; 2] };
         if let Err(e) = n.start() { n.events.push(format!("net: the network service did not start: {}", e)); }
         n
     }
@@ -137,6 +181,15 @@ impl Net {
         Ok(())
     }
 
+    /// Whether `net impair` drops this frame (`dir` 0 received, 1 sent): spread evenly, so a test sees the
+    /// same losses on every run.
+    fn lose(&mut self, dir: usize) -> bool {
+        if self.impair == 0 { return false; }
+        let k = self.impair_seen[dir];
+        self.impair_seen[dir] += 1;
+        (k + 1) * self.impair as u64 / 100 > k * self.impair as u64 / 100
+    }
+
     fn put(&self, off: usize, bytes: &[u8]) -> bool { proc::poke(self.pid, self.ctl + off as u64, bytes) }
     fn wake(&self) { proc::kernel_send(self.pid, &[ipc::MSG_WAKE]); }
 
@@ -167,6 +220,7 @@ impl Net {
                 Ok(()) => {
                     self.events.push(format!("net: network service started again (pid {}, restart {} of {})", self.pid, self.restarts, RESTARTS));
                     if let Some(p) = port { if let Err(e) = self.start_server(p) { self.events.push(format!("net: the HTTP server did not come back: {}", e)); } }
+                    if let Some(s) = self.static_v4 { if let Err(e) = self.ifconfig(Some(s)) { self.events.push(format!("net: the static address did not come back: {}", e)); } }
                 }
                 Err(e) => { self.events.push(format!("net: the network service did not start again: {}", e)); self.ended_at = now_ms(); }
             }
@@ -185,6 +239,7 @@ impl Net {
                 None => match self.nic.recv() { Some(f) => (f, false), None => break },
             };
             if f.len() < 14 || f.len() > ipc::FRAME_MAX || (!raw && !self.firewall.admit(&f, now_ms())) { continue; }
+            if self.lose(0) { self.impaired[0] += 1; continue; }
             let mut slot = Vec::with_capacity(8 + f.len());
             slot.extend_from_slice(&(f.len() as u32).to_le_bytes());
             slot.extend_from_slice(&[0; 4]);
@@ -207,7 +262,7 @@ impl Net {
             if (14..=ipc::FRAME_MAX).contains(&len) {
                 let mut f = vec![0u8; len];
                 if !proc::peek(self.pid, at + 8, &mut f) { self.tx_bad += 1; }
-                else if self.firewall.release(&f, now_ms()) { self.nic.send(&f); }
+                else if self.firewall.release(&f, now_ms()) { if self.lose(1) { self.impaired[1] += 1; } else { self.nic.send(&f); } }
             } else { self.tx_bad += 1; }
             self.tx_rd = self.tx_rd.wrapping_add(1);
         }
@@ -286,8 +341,10 @@ impl Net {
             if self.pid == pid { self.lost("did not answer a request"); }
             return Err(String::from("the network service did not answer"));
         };
-        // Only requests netd answers from what it holds (no network round trip) measure the path to it.
-        if matches!(op, ipc::OP_DNS_LIST | ipc::OP_DNS_FLUSH | ipc::OP_SERVE | ipc::OP_UNSERVE) {
+        // Only requests netd answers from what it holds (no network round trip, no new memory) measure the path
+        // to it. Starting the HTTP server maps six socket buffers, which takes tens of milliseconds and would hide
+        // the doorbell's effect in an average over a few requests.
+        if matches!(op, ipc::OP_DNS_LIST | ipc::OP_DNS_FLUSH) {
             let us = proc::tsc_us(unsafe { core::arch::x86_64::_rdtsc() }.saturating_sub(t0));
             self.asked += 1; self.ask_us += us; self.ask_max_us = self.ask_max_us.max(us);
         }
@@ -507,6 +564,14 @@ impl Net {
     pub fn dns_server(&mut self, server: Option<([u8; 4], u16)>) -> Result<String, String> {
         let (a, p) = server.map_or((0, 0), |(a, p)| (ipc::addr_arg(a), p as u64));
         let (_, d) = self.ask(ipc::OP_DNS_SERVER, [a, p, 0], &[], 500)?;
+        Ok(String::from_utf8_lossy(&d).chars().filter(|c| !c.is_control()).collect())
+    }
+
+    /// Sets a static IPv4 address (or DHCP again with None) in netd, and remembers it to save and re-apply.
+    pub fn ifconfig(&mut self, cfg: Option<StaticV4>) -> Result<String, String> {
+        let args = cfg.map_or([0; 3], |s| [ipc::addr_arg(s.ip) | (s.prefix as u64) << 32, ipc::addr_arg(s.router), ipc::addr_arg(s.dns)]);
+        let (_, d) = self.ask(ipc::OP_IFCONFIG, args, &[], 500)?;
+        if self.static_v4 != cfg { self.static_v4 = cfg; self.net_dirty = true; }
         Ok(String::from_utf8_lossy(&d).chars().filter(|c| !c.is_control()).collect())
     }
 

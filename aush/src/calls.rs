@@ -172,7 +172,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: MEM,     name: "mem",     args: "",                about: "memory in use and available",             alias: "free" },
     CallDef { id: MOVE,    name: "move",    args: "<from> <to>",     about: "move or rename",                          alias: "mv" },
     CallDef { id: NEST,    name: "nest",    args: "<folder>",        about: "create a folder",                         alias: "mkdir" },
-    CallDef { id: NET,     name: "net",     args: "[ping|dns|udp|get|serve|firewall ...]", about: "network (smoltcp): lease, ping, DNS, UDP, HTTP GET, HTTP server for /public, inbound firewall", alias: "ip" },
+    CallDef { id: NET,     name: "net",     args: "[ping|dns|udp|get|serve|firewall|static|dhcp|diag ...]", about: "network (smoltcp): lease or static address, diagnostics, ping, DNS, UDP, HTTP GET, HTTP server for /public, firewall", alias: "ip" },
     CallDef { id: NEW,     name: "new",     args: "<file>",          about: "create an empty file",                    alias: "touch" },
     CallDef { id: OPEN,    name: "open",    args: "<app|path>",      about: "open an app, folder or document",         alias: "xdg-open" },
     CallDef { id: PACK,    name: "pack",    args: "<file>",          about: "gzip-compress a file to <file>.gz",       alias: "gzip" },
