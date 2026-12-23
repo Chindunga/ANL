@@ -48,7 +48,9 @@ emulation costs. They are not hardware numbers, and are meaningful only next to 
 | `pipe.rtt` | 21.8 µs | 64 bytes written to a pipe and read back |
 | `pipe.mbps` | 11 MB/s | 16 MiB through a pipe in 16 KiB writes |
 | `msg.rtt` | 12.5 µs | A 64-byte message to oneself and back |
-| `fault` | 24.6 µs per page | First touch of anonymous memory, 2048 pages |
+| `fault` | 23 to 36 µs per page | First touch of anonymous memory, 2048 pages |
+| `fault.pooled` | 3 to 16 µs per page | The same for 128 pages after a pause, with the kernel's zeroed frames ready (added 2026-12-23) |
+| `zero` | 1.3 to 1.6 µs per page | Clearing one already-mapped page: what zeroing a frame costs (added 2026-12-23) |
 | `mmap` | 55 to 67 µs | Map and unmap 1 MiB, now on the caller's CPU; 4.7 ms through the kernel task before 2026-12-23 (see below) |
 | `service` | 1.5 ms | One call to the system service (the session summary) |
 | `file.write` | 239 KB/s | 32 appends of 7000 bytes to a file in the program's own folder (encrypted). See below |
@@ -145,6 +147,16 @@ for the kernel task to be scheduled at all. Three changes followed:
   tasks, and 8 MiB took 8 ms.
 
 `mmap` fell to 55 to 67 µs per pair, 60 to 70 times faster.
+
+## First-touch faults (looked at 2026-12-23)
+
+A first touch costs 23 to 36 µs a page over 8 MiB, against 3 to 16 µs for 128 pages with zeroed frames
+ready. Zeroing a page costs 1.3 to 1.6 µs, so it is not the difference. Counted in the kernel: no fault of the
+run was over the memory budget (user pages stood at 639 of 12288), and no fault during the measurement found
+the frame pool empty (260 did earlier in the boot), so neither `make_room` nor fault retries explain it.
+Ringing the kernel task to refill the pool when it fell below half changed nothing measurable and was not
+kept. The spread between identical runs (`fault.pooled` 3 to 16 µs) is as large as the effect, so this is
+left until it can be measured on hardware.
 
 ## Not measured yet
 

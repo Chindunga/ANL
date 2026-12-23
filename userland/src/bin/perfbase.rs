@@ -11,6 +11,8 @@
 //! - `pipe.mbps`: 16 KiB writes and reads through a pipe, 16 MiB in all.
 //! - `msg.rtt`: a 64-byte message sent to oneself and received.
 //! - `fault`: first touch of an anonymous page (demand paging), per page.
+//! - `zero`: clearing one already-mapped page (the cost of each frame the kernel zeroes).
+//! - `fault.pooled`: the same for 128 pages, with the kernel's zeroed frames ready (after a pause).
 //! - `mmap`: mapping and unmapping 1 MiB.
 //! - `service`: one call to the system service (the session summary), the path every file call takes.
 //! - `file.write`: 7000-byte appends to a file in the program's own folder, 32 of them (MB/s, through AuraFS).
@@ -336,9 +338,25 @@ fn main() -> i32 {
             for off in (0..LEN).step_by(4096) { unsafe { core::ptr::write_volatile(p.add(off), 1) }; }
             let t = (tsc() - c0) * 1000 / (LEN as u64 / 4096);
             ns("fault", t, per_us);
+            // Zeroing a page that is already mapped (no fault): what the kernel pays per frame it hands out.
+            let c0 = tsc();
+            unsafe { core::ptr::write_bytes(p, 0, LEN) };
+            ns("zero", (tsc() - c0) * 1000 / (LEN as u64 / 4096), per_us);
             let _ = munmap(p, LEN);
         }
         Err(_) => { problems += 1; Line::new().s("perf: fault: no memory").say(); }
+    }
+    // The same with frames ready: 128 pages (the kernel keeps up to 256 zeroed frames), after a pause that lets
+    // it refill. The difference to `fault` is what refilling costs while a program faults.
+    sleep(100);
+    match mmap_anon(128 * 4096, true, false) {
+        Ok(p) => {
+            let c0 = tsc();
+            for off in (0..128 * 4096).step_by(4096) { unsafe { core::ptr::write_volatile(p.add(off), 1) }; }
+            ns("fault.pooled", (tsc() - c0) * 1000 / 128, per_us);
+            let _ = munmap(p, 128 * 4096);
+        }
+        Err(_) => { problems += 1; Line::new().s("perf: fault.pooled: no memory").say(); }
     }
     ns("mmap", rounds(200, |n| for _ in 0..n {
         if let Ok(p) = mmap_anon(1 << 20, true, false) { let _ = munmap(p, 1 << 20); }
