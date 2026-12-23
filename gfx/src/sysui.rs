@@ -314,7 +314,18 @@ pub struct SoftState {
     pub system: bool, pub msg: String, pub ok: bool,
     /// The package history (newest first): (when, who, action, what, result), for the History tab.
     pub history: Vec<[String; 5]>,
+    /// Typed into the search field: Browse and Installed show the packages whose name, title or summary
+    /// contain it (any case).
+    pub query: String,
+    /// Order of the lists: `SORT_NAME` (A to Z by title) or `SORT_UPDATES` (updates first, then A to Z).
+    pub sort: u8,
 }
+
+pub const SORT_NAME: u8 = 0;
+pub const SORT_UPDATES: u8 = 1;
+pub const SORT_LABELS: [&str; 2] = ["A to Z", "Updates first"];
+/// Longest search text kept.
+pub const SOFT_QUERY_MAX: usize = 40;
 
 pub const SOFT_TABS: [&str; 3] = ["Browse", "Installed", "History"];
 pub const SOFT_HISTORY: usize = 2;
@@ -376,12 +387,29 @@ pub fn soft_go(w: f32, h: f32) -> Rect { Rect::new(w - 16.0 - 120.0, h - 52.0, 1
 pub fn soft_scope_y(h: f32) -> f32 { h - 104.0 }
 pub fn soft_scope(i: usize, h: f32) -> Rect { Rect::new(24.0 + i as f32 * 140.0, soft_scope_y(h), 132.0, 28.0) }
 pub fn soft_open(h: f32) -> Rect { Rect::new(16.0, h - 52.0, 100.0, 36.0) }
+/// The search field and the sort switch, right of the tabs.
+pub fn soft_search(w: f32) -> Rect { Rect::new(w - 16.0 - 104.0 - 8.0 - 170.0, TITLE_H + 4.0, 170.0, 28.0) }
+pub fn soft_sort(w: f32) -> Rect { Rect::new(w - 16.0 - 104.0, TITLE_H + 4.0, 104.0, 28.0) }
+/// "Update all", under the list on the Installed tab while updates are waiting.
+pub fn soft_update_all(w: f32, h: f32) -> Rect { Rect::new(w - 16.0 - 140.0, h - 46.0, 140.0, 32.0) }
 
 impl SoftState {
     pub fn visible(&self) -> Vec<&PkgRow> {
         if self.tab == SOFT_HISTORY { return Vec::new(); }
-        self.rows.iter().filter(|r| self.tab == 0 || r.installed.is_some()).collect()
+        let q = self.query.to_lowercase();
+        let mut v: Vec<&PkgRow> = self.rows.iter()
+            .filter(|r| self.tab == 0 || r.installed.is_some())
+            .filter(|r| q.is_empty() || [&r.name, &r.title, &r.summary].iter().any(|t| t.to_lowercase().contains(&q)))
+            .collect();
+        let pending = |r: &PkgRow| !(r.installed.is_some() && r.update);
+        v.sort_by(|a, b| {
+            let by_name = a.title.to_lowercase().cmp(&b.title.to_lowercase()).then_with(|| a.name.cmp(&b.name));
+            if self.sort == SORT_UPDATES { pending(a).cmp(&pending(b)).then(by_name) } else { by_name }
+        });
+        v
     }
+    /// Installed packages with a newer version in a catalog.
+    pub fn updates(&self) -> usize { self.rows.iter().filter(|r| r.installed.is_some() && r.update).count() }
     pub fn detail(&self) -> Option<&PkgRow> {
         if let Some((_, r)) = &self.file { return Some(r); }
         let n = self.sel.as_ref()?;
@@ -402,10 +430,36 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
     f.draw(cv, Face::Semibold, T_TITLE, 51.0, hy + 5.5, crate::theme::tr("Software"), pal.ink, 1.0, 0.0);
     controls(cv, w - 8.0, hy, pal.dark);
     if let Some(d) = s.detail() { sheet(cv, f, s, d, admin, acc, pal); return; }
+    let updates = s.updates();
     for (i, name) in SOFT_TABS.iter().enumerate() {
         let r = soft_tab(i);
         if i == s.tab { cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, mix(acc, BLACK, 0.38), 1.0); f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + 18.5, name, WHITE, 1.0); }
         else { cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, pal.card, 1.0); f.draw_centered(cv, Face::Regular, T_BODY, r.x + r.w * 0.5, r.y + 18.5, name, pal.ink2, 1.0); }
+        // Updates waiting: a count on the Installed tab.
+        if i == 1 && updates > 0 {
+            let n = if updates > 9 { String::from("9+") } else { format!("{}", updates) };
+            let bw = (f.measure(Face::Semibold, T_SMALL, &n, 0.0) + 10.0).max(18.0);
+            let (bx, by) = (r.x + r.w - bw * 0.5 - 2.0, r.y + 2.0);
+            cv.fill_rrect(bx - bw * 0.5, by - 7.0, bw, 18.0, 9.0, ROSE, 1.0);
+            f.draw_centered(cv, Face::Semibold, T_SMALL, bx, by + 6.0, &n, WHITE, 1.0);
+        }
+    }
+    if s.tab != SOFT_HISTORY {
+        let q = soft_search(w);
+        cv.fill_rrect(q.x, q.y, q.w, q.h, 14.0, pal.card, 1.0);
+        cv.stroke_rrect(q.x, q.y, q.w, q.h, 14.0, 1.0, if s.query.is_empty() { pal.ink3 } else { acc }, if s.query.is_empty() { 0.25 } else { 0.8 });
+        icons::magnifier(cv, q.x + 16.0, q.y + q.h * 0.5, 12.0, pal.ink3, 1.0);
+        if s.query.is_empty() { f.draw(cv, Face::Regular, T_SMALL, q.x + 30.0, q.y + 18.5, "Search", pal.ink3, 1.0, 0.0); }
+        else {
+            let mut t = s.query.clone();
+            while f.measure(Face::Regular, T_SMALL, &t, 0.0) > q.w - 44.0 && !t.is_empty() { t.remove(0); }
+            f.draw(cv, Face::Regular, T_SMALL, q.x + 30.0, q.y + 18.5, &t, pal.ink, 1.0, 0.0);
+            let cx = q.x + 30.0 + f.measure(Face::Regular, T_SMALL, &t, 0.0) + 1.0;
+            cv.fill_rect(cx as i32, (q.y + 7.0) as i32, 1, 15, acc, 1.0);
+        }
+        let o = soft_sort(w);
+        cv.fill_rrect(o.x, o.y, o.w, o.h, 14.0, pal.card, 1.0);
+        f.draw_centered(cv, Face::Regular, T_SMALL, o.x + o.w * 0.5, o.y + 18.5, SORT_LABELS[(s.sort as usize).min(1)], pal.ink2, 1.0);
     }
     if s.tab == SOFT_HISTORY {
         // Every install, update, rollback and removal, newest first, with why one failed.
@@ -433,7 +487,9 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
     let vis = s.visible();
     let cap = soft_capacity(h);
     if vis.is_empty() {
-        f.draw(cv, Face::Regular, T_BODY, 24.0, TITLE_H + 80.0, if s.tab == 0 { "No packages in the catalogs." } else { "Nothing installed yet. Open Browse to install an app." }, pal.ink3, 1.0, 0.0);
+        let none = if !s.query.is_empty() { format!("Nothing matches \u{201c}{}\u{201d}.", s.query) }
+            else if s.tab == 0 { String::from("No packages in the catalogs.") } else { String::from("Nothing installed yet. Open Browse to install an app.") };
+        f.draw(cv, Face::Regular, T_BODY, 24.0, TITLE_H + 80.0, &none, pal.ink3, 1.0, 0.0);
     }
     for slot in 0..cap {
         let Some(r) = vis.get(s.top + slot) else { break };
@@ -447,12 +503,21 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
         let b = soft_row_button(w, slot);
         match (&r.installed, r.update) {
             (None, _) => button(cv, f, b, "Install", true, false, acc, pal),
-            (Some(_), true) => button(cv, f, b, "Update", true, false, acc, pal),
+            (Some((v, _)), true) => {
+                button(cv, f, b, "Update", true, false, acc, pal);
+                // From which version to which.
+                f.draw_right(cv, Face::Regular, T_SMALL, b.x - 10.0, b.y + 18.0, &format!("{} \u{2192} {}", v, r.version), pal.ink3, 1.0);
+            }
             (Some((_, sys)), false) => {
                 f.draw_right(cv, Face::Regular, T_SMALL, b.x + b.w, b.y + 10.0, if *sys { "Everyone" } else { "Only you" }, pal.ink3, 1.0);
                 f.draw_right(cv, Face::Semibold, T_SMALL, b.x + b.w, b.y + 26.0, "Installed", GREEN, 1.0);
             }
         }
+    }
+    if s.tab == 1 && updates > 0 {
+        let b = soft_update_all(w, h);
+        button(cv, f, b, &format!("Update all ({})", updates), true, false, acc, pal);
+        f.draw(cv, Face::Regular, T_SMALL, 24.0, b.y + 20.0, &format!("{} update{} waiting", updates, if updates == 1 { "" } else { "s" }), pal.ink3, 1.0, 0.0);
     }
     if !s.msg.is_empty() { f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 14.0, &s.msg, if s.ok { pal.ink2 } else { ROSE }, 1.0, 0.0); }
 }
@@ -695,6 +760,35 @@ pub fn accessibility(cv: &mut Canvas, f: &mut Fonts, rows: &[AccessRow], sel: us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn software_lists_search_sort_and_count_updates() {
+        let row = |name: &str, title: &str, summary: &str, installed: bool, update: bool| PkgRow {
+            name: name.into(), title: title.into(), summary: summary.into(), version: "1.1".into(), tool: false, perms: 0, requires: alloc::vec![],
+            installed: installed.then(|| (String::from("1.0"), false)), update, source: String::new(), signer: String::new() };
+        let mut s = SoftState::default();
+        s.rows = alloc::vec![row("viewer", "Viewer", "Shows pictures", true, false), row("appdemo", "App Demo", "A sample app", false, false),
+            row("notes2", "Notebook", "Writes notes", true, true), row("zip", "Zipper", "Packs files into a picture archive", true, true)];
+        let names = |s: &SoftState| s.visible().iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(",");
+        // A to Z by title; Installed leaves out what is not installed.
+        assert_eq!(names(&s), "appdemo,notes2,viewer,zip");
+        s.tab = 1;
+        assert_eq!(names(&s), "notes2,viewer,zip");
+        assert_eq!(s.updates(), 2);
+        // Updates first, each group A to Z.
+        s.sort = SORT_UPDATES;
+        assert_eq!(names(&s), "notes2,zip,viewer");
+        // Search: name, title or summary, any case.
+        s.tab = 0;
+        s.query = "PICTURE".into();
+        assert_eq!(names(&s), "zip,viewer");
+        s.query = "demo".into();
+        assert_eq!(names(&s), "appdemo");
+        s.query = "nothing like it".into();
+        assert!(s.visible().is_empty());
+        s.tab = SOFT_HISTORY;
+        assert!(s.visible().is_empty());
+    }
 
     #[test]
     fn system_update_history_reads_as_entries() {

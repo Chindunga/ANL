@@ -178,7 +178,16 @@ fn perms(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     d.ensure_open(aurora_gfx::App::Software, s);
     d.soft.rows.push(PkgRow { name: "appdemo".into(), title: "App Demo".into(), summary: "A small sample app that reads and writes its own notes.".into(), version: "1.0".into(), tool: false, perms: 0b1011, requires: vec![], installed: None, update: false, source: "/System/Library/Packages".into(), signer: "AuroraOS".into() });
     d.soft.rows.push(PkgRow { name: "hello-tool".into(), title: "Hello Tool".into(), summary: "Command-line greeter.".into(), version: "1.0".into(), tool: true, perms: 0, requires: vec!["appdemo".into()], installed: Some(("1.0".into(), true)), update: false, source: "/System/Library/Packages".into(), signer: "AuroraOS".into() });
+    d.soft.rows.push(PkgRow { name: "viewer".into(), title: "Viewer".into(), summary: "Shows pictures and scans.".into(), version: "1.2".into(), tool: false, perms: 0b1, requires: vec![], installed: Some(("1.1".into(), false)), update: true, source: "/System/Library/Packages".into(), signer: "AuroraOS".into() });
     d.render(); save(d.back(), "software-list");
+    // Installed, updates waiting: the count on the tab, the versions and Update all.
+    let at = d.wins.iter().find(|w| w.app == aurora_gfx::App::Software).map(|w| w.r).unwrap();
+    click(d, s, (at.x + 16.0 + 106.0 + 49.0) as i32, (at.y + 46.0 + 18.0) as i32);
+    click(d, s, (at.x + at.w - 16.0 - 52.0) as i32, (at.y + 46.0 + 18.0) as i32);
+    d.render(); save(d.back(), "software-updates");
+    for c in "pict".chars() { d.handle(Event::Key(Key::Char(c)), s); }
+    d.render(); save(d.back(), "software-search");
+    d.handle(Event::Key(Key::Escape), s);
     d.soft.sel = Some("appdemo".into()); d.set_theme(false);
     d.render(); save(d.back(), "software-sheet");
     d.soft.sel = None;

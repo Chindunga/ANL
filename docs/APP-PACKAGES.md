@@ -243,8 +243,17 @@ everyone. Opening an `.aap` file shows the same sheet. History shows the
 package history newest first, with a red mark and the reason for a failure,
 and with it the system updates the boot selector recorded (trials,
 confirmations, fall-backs and recoveries; see [Boot recovery](BOOT-RECOVERY.md)).
-Tab moves between the three lists; Up and Down scroll the history. The sheet
+Tab moves between the three lists; Up and Down scroll them. The sheet
 names the signer: the AuroraOS build key, or the developer it certified.
+
+Typing in Browse or Installed searches: the list keeps the packages whose name,
+title or summary contain the text (any case); Escape or a click on the field
+clears it. The switch beside the field orders the lists A to Z or with updates
+first. The Installed tab carries the number of updates waiting; each such row
+shows the versions it goes from and to, and Update all updates them in one go,
+each where it is installed, and says which failed (host test
+`software_lists_search_sort_and_count_updates`; the preview's `perms` pictures;
+QEMU `app-permissions` searches and sorts).
 
 ## What this does not do
 

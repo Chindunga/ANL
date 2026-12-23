@@ -2946,6 +2946,21 @@ impl Desktop {
         for i in 0..sysui::SOFT_TABS.len() {
             if sysui::soft_tab(i).contains(lx, ly) { self.soft_tab(i, p); return; }
         }
+        if self.soft.tab != sysui::SOFT_HISTORY {
+            if sysui::soft_sort(w).contains(lx, ly) {
+                self.soft.sort = if self.soft.sort == sysui::SORT_NAME { sysui::SORT_UPDATES } else { sysui::SORT_NAME };
+                self.soft.top = 0;
+                self.trace.push(format!("software: sorted {}", sysui::SORT_LABELS[self.soft.sort as usize].to_lowercase()));
+                self.mark_content(App::Software);
+                return;
+            }
+            // The field takes what is typed whenever a list shows; a click on it clears it.
+            if sysui::soft_search(w).contains(lx, ly) {
+                if !self.soft.query.is_empty() { self.soft.query.clear(); self.soft.top = 0; self.trace.push(String::from("software: search cleared")); self.mark_content(App::Software); }
+                return;
+            }
+            if self.soft.tab == 1 && self.soft.updates() > 0 && sysui::soft_update_all(w, h).contains(lx, ly) { self.soft_update_all(p); return; }
+        }
         let names: Vec<String> = self.soft.visible().iter().map(|r| r.name.clone()).collect();
         for slot in 0..sysui::soft_capacity(h) {
             if sysui::soft_row_rect(w, slot).contains(lx, ly) {
@@ -2958,6 +2973,27 @@ impl Desktop {
                 return;
             }
         }
+    }
+
+    /// Updates every installed package a catalog has a newer version of, each where it is installed (for
+    /// everyone or for this person); says how many were updated and which failed.
+    fn soft_update_all(&mut self, p: &mut dyn Provider) {
+        let todo: Vec<(String, bool)> = self.soft.rows.iter().filter(|r| r.update).filter_map(|r| r.installed.as_ref().map(|(_, sys)| (r.name.clone(), *sys || r.tool))).collect();
+        let (mut done, mut failed) = (Vec::new(), Vec::new());
+        for (name, system) in &todo {
+            match p.pkg_install(name, *system) { Ok(_) => done.push(name.clone()), Err(e) => failed.push(format!("{} ({})", name, e)) }
+        }
+        let result = if failed.is_empty() { Ok(format!("updated {} app{}: {}", done.len(), if done.len() == 1 { "" } else { "s" }, done.join(", "))) }
+            else { Err(format!("updated {} of {}; failed: {}", done.len(), todo.len(), failed.join("; "))) };
+        self.soft_done(result, p);
+    }
+
+    /// The search text changed: the list starts again at the top.
+    fn soft_search(&mut self) {
+        self.soft.top = 0;
+        let n = self.soft.visible().len();
+        if self.soft.query.is_empty() { self.trace.push(String::from("software: search cleared")); }
+        else { self.trace.push(format!("software: search \"{}\", {} shown", self.soft.query, n)); }
     }
 
     /// Switches the Software tab; the History tab reads the package history afresh.
@@ -2991,6 +3027,12 @@ impl Desktop {
                 }
                 Key::Down if self.soft.tab == sysui::SOFT_HISTORY => self.soft.top = (self.soft.top + 1).min(self.soft.history.len().saturating_sub(1)),
                 Key::Up if self.soft.tab == sysui::SOFT_HISTORY => self.soft.top = self.soft.top.saturating_sub(1),
+                Key::Down => self.soft.top = (self.soft.top + 1).min(self.soft.visible().len().saturating_sub(1)),
+                Key::Up => self.soft.top = self.soft.top.saturating_sub(1),
+                // Typing searches Browse and Installed.
+                Key::Char(c) if self.soft.tab != sysui::SOFT_HISTORY && !c.is_control() && self.soft.query.chars().count() < sysui::SOFT_QUERY_MAX => { self.soft.query.push(c); self.soft_search(); }
+                Key::Backspace if !self.soft.query.is_empty() => { self.soft.query.pop(); self.soft_search(); }
+                Key::Escape if !self.soft.query.is_empty() => { self.soft.query.clear(); self.soft_search(); }
                 Key::Escape => self.close(App::Software),
                 _ => return Redraw::None,
             }
