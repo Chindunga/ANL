@@ -4638,6 +4638,39 @@ def gpu_compose_smoke():
         print(f"host: gpu: {changed:.1%} of the composed screen changed after typing")
         if changed < 0.005: failures.append(f"gpu: the composed screen did not show what was typed ({changed:.1%} changed)")
     except Exception as e: failures.append(f"gpu: screendumps unreadable ({e})")
+    # GPU layers (stage 3): while the Terminal is dragged it is lifted off the desktop onto a layer the driver
+    # blends over the screen, so its moves copy nothing of the desktop. With the button still held, the screen
+    # (read back from the GPU) must look like the window composed in on the CPU after it is let go.
+    if not re.search(r"layer: the display driver composes GPU layers", log()):
+        failures.append("gpu: the kernel never offered GPU layers to desktopd")
+    n = q.mark()
+    q.move(300, 78); time.sleep(0.4); q.mon("mouse_button 1", 0.4)
+    for i in range(1, 9):
+        q.move(300 + 25 * i, 78 + 15 * i); time.sleep(0.2)
+    time.sleep(1.0)
+    q.mon("screendump target/shots/gpu-layer-held.ppm", 1.5)
+    q.mon("mouse_button 0", 0.4)
+    m = wait_for(r"layer: down after (\d+) move\(s\) and (\d+) paint\(s\) composed by the GPU; (\d+) KiB of the desktop copied from desktopd meanwhile", n, 10)
+    time.sleep(1.0)
+    q.mon("screendump target/shots/gpu-layer-dropped.ppm", 1.5)
+    if not re.search(r"wm: lifted Terminal onto a GPU layer", log()[n:]): failures.append("gpu: the dragged Terminal was not lifted onto a GPU layer")
+    if not re.search(r"virtio-gpu: first GPU layer blended: \d+x\d+ at -?\d+,-?\d+ over the composed screen", log()): failures.append("gpu: the driver never blended the layer")
+    if not m: failures.append("gpu: the layer did not come down after the drag")
+    else:
+        moves, kib = int(m.group(1)), int(m.group(3))
+        print(f"host: gpu layer: {moves} move(s), {m.group(2)} paint(s), {kib} KiB of the desktop copied while it was up")
+        if moves < 4: failures.append(f"gpu: only {moves} layer move(s) during the drag")
+        if kib > 256: failures.append(f"gpu: {kib} KiB of the desktop were copied while only the layer moved")
+    try:
+        from PIL import Image, ImageChops
+        held = Image.open("target/shots/gpu-layer-held.ppm").convert("RGB"); dropped = Image.open("target/shots/gpu-layer-dropped.ppm").convert("RGB")
+        before = Image.open("target/shots/gpu-after.ppm").convert("RGB")
+        def share(a, b): return sum(1 for v in ImageChops.difference(a, b).convert("L").point(lambda v: 255 if v > 24 else 0).getdata() if v) / (a.width * a.height)
+        same, moved = share(held, dropped), share(before, dropped)
+        print(f"host: gpu layer: held vs let go {same:.2%} of pixels differ; the drag changed {moved:.1%}")
+        if moved < 0.05: failures.append(f"gpu: the drag hardly changed the screen ({moved:.1%})")
+        if same > 0.005: failures.append(f"gpu: the screen with the window on a GPU layer differs from the composed one in {same:.2%} of pixels")
+    except Exception as e: failures.append(f"gpu: layer screendumps unreadable ({e})")
     for i in range(30):
         if re.search(r"virtio-gpu: 200 screen updates sent \(\d+ kpixels\); [1-9]\d* composed by the GPU", log()): break
         q.run(f"echo more-{i}", rf"more-{i}")

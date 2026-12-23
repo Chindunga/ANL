@@ -448,6 +448,55 @@ fn damage(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
     for k in 1..=6 { let r = ev(d, s, Event::Pointer { x: 900 - k * 40, y: 172 + k * 10 }); step(d, "drag", r); }
     let r = ev(d, s, Event::Button(false)); step(d, "release", r);
     let r = d.print(&["output under an overlapping window".into()]); step(d, "print under", r);
+    // GPU layers (GPU composition, stage 3): a dragged window is lifted onto a layer that the display driver blends
+    // over the desktop. Moves then damage nothing, and the desktop plus the layer must look like the window
+    // composed in (within 3 per channel: the layer's coverage comes from drawing over black and over white).
+    let mut layer_bad = 0u64;
+    d.layers_ok = true;
+    let r = ev(d, s, Event::Pointer { x: 660, y: 232 }); step(d, "layer pointer", r);
+    let r = ev(d, s, Event::Button(true)); step(d, "layer press", r);
+    let r = ev(d, s, Event::Pointer { x: 650, y: 130 }); step(d, "layer lift", r);
+    if d.layer().is_none() { layer_bad += 1; println!("FAIL: the dragged window was not lifted onto a GPU layer"); }
+    let mut moves = 0;
+    for k in 1..=5i32 {
+        let r = ev(d, s, Event::Pointer { x: 650 - k * 30, y: 130 + k * 4 });
+        if r != Redraw::Full { layer_bad += 1; println!("FAIL: a lifted move asked for {r:?}"); }
+        d.render();
+        let px: u32 = d.take_damage().iter().map(|r| (r.x1 - r.x0) * (r.y1 - r.y0)).sum();
+        if px > 0 { layer_bad += 1; println!("FAIL: a lifted move damaged {px} pixels of the desktop"); }
+        for l in d.trace.drain(..) { if l.contains("differ from a full") { layer_bad += 1; println!("FAIL: {l}"); } }
+        moves += 1;
+    }
+    let shown = match d.layer() {
+        Some(((_, lx, ly, lw, lh), lpx)) => {
+            let mut v = d.back().px.clone();
+            for j in 0..lh as i32 {
+                for i in 0..lw as i32 {
+                    let (x, y) = (lx + i, ly + j);
+                    if x < 0 || y < 0 || x as usize >= w || y as usize >= h { continue; }
+                    let p = lpx[(j * lw as i32 + i) as usize];
+                    let a = p >> 24;
+                    let b = v[y as usize * w + x as usize];
+                    let mut o = 0;
+                    for sh in [0, 8, 16] { o |= (((p >> sh) & 0xFF) + ((b >> sh) & 0xFF) * (255 - a) / 255).min(255) << sh; }
+                    v[y as usize * w + x as usize] = o;
+                }
+            }
+            v
+        }
+        None => { layer_bad += 1; println!("FAIL: the layer went away while the window was dragged"); d.back().px.clone() }
+    };
+    // The same moment without layers: the window composed into the desktop, the pointer drawn over it.
+    d.layers_ok = false;
+    step(d, "layer drop", Redraw::Full);
+    if d.layer().is_some() { layer_bad += 1; println!("FAIL: the layer stayed after layers were turned off"); }
+    let off: Vec<usize> = (0..w * h).filter(|&k| [0, 8, 16].iter().any(|sh| (((shown[k] >> sh) & 0xFF) as i32 - ((d.back().px[k] >> sh) & 0xFF) as i32).abs() > 3)).collect();
+    if !off.is_empty() {
+        layer_bad += 1;
+        println!("FAIL: the desktop plus the GPU layer differs from the composed window in {} pixels, first at {},{}", off.len(), off[0] % w, off[0] / w);
+    }
+    println!("layers: a dragged window on a GPU layer: {moves} moves, no desktop damage; desktop plus layer matches the composed window ({} pixels off)", off.len());
+    let r = ev(d, s, Event::Button(false)); step(d, "layer release", r);
     let mut surf_bad = 0u64;
     // A program's window (app surface): open, commit all, type into it, commit a small part, close.
     let (sw, sh) = (200usize, 120usize);
@@ -520,5 +569,5 @@ fn damage(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
     println!("damage: {frames} frames, {partial} with partial damage, {} kpixels copied (whole screen each time: {} kpixels), {} check misses, {bad} bad frames",
         copied / 1000, frames * (w * h) as u64 / 1000, d.comp.misses);
     println!("compose: {} kpixels composed in all", d.comp.composed_px / 1000);
-    if bad > 0 || surf_bad > 0 || sched_bad > 0 || d.comp.misses > 0 { 1 } else { 0 }
+    if bad > 0 || surf_bad > 0 || sched_bad > 0 || layer_bad > 0 || d.comp.misses > 0 { 1 } else { 0 }
 }

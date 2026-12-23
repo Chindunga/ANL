@@ -18,7 +18,7 @@
 //! starts it again (three times at most).
 use crate::drivers::pci;
 use crate::paging;
-use crate::proc::{self, DEV_BASE, DMA_BASE, SCREEN_BASE};
+use crate::proc::{self, DEV_BASE, DMA_BASE, LAYER_BASE, SCREEN_BASE};
 use crate::video::SCREEN;
 use aurora_gfx::damage::Region;
 use alloc::format;
@@ -242,6 +242,8 @@ pub fn screen(pid: u32, op: u64) -> u64 {
             (r.x0 as u64) | (r.y0 as u64) << 16 | (r.x1 as u64) << 32 | (r.y1 as u64) << 48
         }
         2 => { s.owner = pid; 0 }
+        // The driver composes GPU layers (`video::layer`): desktopd may lift a dragged window onto one.
+        7 => { crate::video::layer::DRIVER.store(pid, core::sync::atomic::Ordering::Relaxed); 0 }
         _ => u64::MAX,
     }
 }
@@ -704,6 +706,19 @@ pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(S
                         None => (0, None),
                     }
                 });
+            }
+            // The GPU layer buffer (`video::layer`): its address and room in pixels.
+            proc::SYS_SCREEN if r.a == 10 => {
+                use crate::video::layer;
+                let (phys, cap) = (layer::BUF.load(core::sync::atomic::Ordering::Relaxed), layer::CAP.load(core::sync::atomic::Ordering::Relaxed));
+                if !display || phys == 0 { proc::answer(r.pid, |_| (u64::MAX, None)); continue; }
+                let len = (4096 + cap * 4 + 0xFFF) & !0xFFF;
+                if !crate::iommu::allow((bus, dev, func), phys, len, false) { proc::answer(r.pid, |_| (u64::MAX, None)); continue; }
+                let mut b = Vec::new();
+                b.extend_from_slice(&LAYER_BASE.to_le_bytes());
+                b.extend_from_slice(&cap.to_le_bytes());
+                let ptr = r.b;
+                proc::answer(r.pid, |sp| { sp.map_shared(LAYER_BASE, phys, len); (0, Some((ptr, b))) });
             }
             proc::SYS_SCREEN => {
                 let (phys, w, h, stride) = without_interrupts(|| { let s = SCREEN.lock(); (s.phys, s.w, s.h, s.stride.max(s.w)) });

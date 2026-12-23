@@ -217,3 +217,112 @@ impl Framebuffer {
         if self.shadow { damage(0, 0, w, h); }
     }
 }
+
+/// GPU layers (docs/GRAPHICS.md, GPU composition stage 3). While a window is dragged, `desktopd` lifts it off the
+/// desktop layer onto a layer of its own (premultiplied B8G8R8A8: the window, its shadow and the pointer). The
+/// kernel keeps that layer in a buffer the display driver maps (screen op 10). The driver says it composes
+/// layers (op 7) and blends the layer over the desktop on the GPU, so a move changes only the layer's place:
+/// nothing under the window is composed, copied or sent to the device again.
+///
+/// The buffer: one header page (u32 words, below), then the pixels, packed rows of the layer's width. The kernel
+/// writes it, the driver reads it: `H_GEN` is odd while the kernel writes, so a driver that reads it even, then
+/// the header (and transfers the pixels), then the same `H_GEN` again, read a consistent layer.
+pub mod layer {
+    use super::{damage, SCREEN};
+    use alloc::format;
+    use alloc::string::String;
+    use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
+    use x86_64::instructions::interrupts::without_interrupts;
+
+    pub const H_GEN: usize = 0;
+    pub const H_ON: usize = 1;
+    pub const H_X: usize = 2;
+    pub const H_Y: usize = 3;
+    pub const H_W: usize = 4;
+    pub const H_H: usize = 5;
+    /// Changes when the pixels do.
+    pub const H_PIX: usize = 6;
+
+    /// The buffer's address (identity mapped, so also its physical address) and its room in pixels; 0 when the
+    /// screen is the firmware's framebuffer.
+    pub static BUF: AtomicU64 = AtomicU64::new(0);
+    pub static CAP: AtomicU64 = AtomicU64::new(0);
+    /// The display driver that composes layers (op 7); it must also be the one showing the screen.
+    pub static DRIVER: AtomicU32 = AtomicU32::new(0);
+    /// Layers put up, moves and paints the GPU composed, and layer pixels copied from `desktopd` (bytes).
+    pub static LIFTS: AtomicU64 = AtomicU64::new(0);
+    pub static MOVES: AtomicU64 = AtomicU64::new(0);
+    pub static PAINTS: AtomicU64 = AtomicU64::new(0);
+    pub static BYTES: AtomicU64 = AtomicU64::new(0);
+
+    /// `pulled_at_up` and `pulled_seen`: what had been copied from `desktopd` when the layer went up, and at the
+    /// last frame it stayed up (the frame that takes it down copies the window back, which is not "meanwhile").
+    struct State { on: bool, seq: u32, x: i32, y: i32, w: u32, h: u32, moves: u32, paints: u32, pulled_at_up: u64, pulled_seen: u64 }
+    static STATE: crate::klock::Mutex<State> = crate::klock::Mutex::new(State { on: false, seq: 0, x: 0, y: 0, w: 0, h: 0, moves: 0, paints: 0, pulled_at_up: 0, pulled_seen: 0 });
+
+    /// May `desktopd` lift windows onto a layer now?
+    pub fn ok() -> bool {
+        let d = DRIVER.load(Relaxed);
+        BUF.load(Relaxed) != 0 && d != 0 && without_interrupts(|| SCREEN.lock().owner) == d && crate::proc::alive(d)
+    }
+
+    fn put(i: usize, v: u32) { unsafe { core::ptr::write_volatile((BUF.load(Relaxed) as *mut u32).add(i), v) } }
+    fn get(i: usize) -> u32 { unsafe { core::ptr::read_volatile((BUF.load(Relaxed) as *const u32).add(i)) } }
+    fn begin() { put(H_GEN, get(H_GEN).wrapping_add(1) | 1); fence(SeqCst); }
+    fn end() { fence(SeqCst); put(H_GEN, get(H_GEN).wrapping_add(1)); }
+
+    /// The screen area the layer covers, for the driver to compose again.
+    fn damage_at(x: i32, y: i32, w: u32, h: u32) {
+        let (sw, sh) = without_interrupts(|| { let s = SCREEN.lock(); (s.w as i32, s.h as i32) });
+        let (x0, y0, x1, y1) = (x.max(0), y.max(0), (x + w as i32).min(sw), (y + h as i32).min(sh));
+        if x0 < x1 && y0 < y1 { damage(x0 as usize, y0 as usize, x1 as usize, y1 as usize); }
+    }
+
+    /// The layer `desktopd` reported after a frame (seq, x, y, w, h; its pixels at `addr` in process `pid`), or
+    /// none. Returns a line for the test log when a layer goes up or comes down.
+    pub fn update(pid: u32, want: Option<(u32, i32, i32, u32, u32)>, addr: u64) -> Option<String> {
+        if BUF.load(Relaxed) == 0 { return None; }
+        let mut st = STATE.lock();
+        let pulled_now = super::stats::get(&super::stats::PULLED);
+        let fits = |w: u32, h: u32| w > 0 && h > 0 && (w as u64) * (h as u64) <= CAP.load(Relaxed);
+        if let Some((seq, x, y, w, h)) = want.filter(|l| ok() && fits(l.3, l.4)) {
+            let old = st.on.then_some((st.x, st.y, st.w, st.h));
+            if !st.on || seq != st.seq || (w, h) != (st.w, st.h) {
+                let n = w as usize * h as usize * 4;
+                let px = unsafe { core::slice::from_raw_parts_mut((BUF.load(Relaxed) + 4096) as *mut u8, n) };
+                begin();
+                let copied = crate::proc::peek(pid, addr, px);
+                if copied {
+                    put(H_X, x as u32); put(H_Y, y as u32); put(H_W, w); put(H_H, h); put(H_PIX, seq); put(H_ON, 1);
+                } else { put(H_ON, 0); }
+                end();
+                if !copied { drop(st); return update(pid, None, 0); }
+                BYTES.fetch_add(n as u64, Relaxed);
+                PAINTS.fetch_add(1, Relaxed);
+                st.paints += 1;
+            } else if (x, y) != (st.x, st.y) {
+                begin(); put(H_X, x as u32); put(H_Y, y as u32); end();
+                MOVES.fetch_add(1, Relaxed);
+                st.moves += 1;
+            } else { st.pulled_seen = pulled_now; return None; }
+            st.pulled_seen = pulled_now;
+            if let Some((ox, oy, ow, oh)) = old { damage_at(ox, oy, ow, oh); }
+            damage_at(x, y, w, h);
+            let up = !st.on;
+            (st.on, st.seq, st.x, st.y, st.w, st.h) = (true, seq, x, y, w, h);
+            if up {
+                LIFTS.fetch_add(1, Relaxed);
+                st.moves = 0; st.paints = 1;
+                st.pulled_at_up = pulled_now;
+                return Some(format!("layer: up, {}x{} at {},{}, composed over the desktop by the display driver (pid {})", w, h, x, y, DRIVER.load(Relaxed)));
+            }
+            return None;
+        }
+        if !st.on { return None; }
+        begin(); put(H_ON, 0); end();
+        st.on = false;
+        damage_at(st.x, st.y, st.w, st.h);
+        let pulled = st.pulled_seen.saturating_sub(st.pulled_at_up);
+        Some(format!("layer: down after {} move(s) and {} paint(s) composed by the GPU; {} KiB of the desktop copied from desktopd meanwhile", st.moves, st.paints, pulled / 1024))
+    }
+}

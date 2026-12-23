@@ -144,12 +144,50 @@ copy path. Without it the GPU still composes opaque layers, with a warning. Two 
 ignores its commands. So every GPU step is checked by reading back.
 
 So far the GPU composes one opaque layer, the screen buffer desktopd composed on the CPU, and the blend path is
-proven but not yet fed. Next stages:
+proven but not yet fed.
 
-1. **Windows as GPU layers**: each window body a texture of its own, composed by the GPU in stacking order.
-   A window that moves is then recomposed by the GPU without desktopd redrawing or copying what lay under it.
-   This needs desktopd to hand its surfaces and their places to the driver (the surface contract, roadmap 11.1).
-   Shadows and the shelf's glass then go through the blend path.
+**A dragged window on a GPU layer (stage 3, 2026-12-23).** While a window is dragged it is lifted off the
+desktop layer onto a layer of its own, and the GPU blends that layer over the screen at each new place. A move
+then composes, copies and sends nothing of what lies under the window. The pieces:
+
+- **desktopd** (`Desktop::update_lift`, `gfx/src/desktop.rs`) lifts the dragged window when the kernel says
+  layers are composed (`GpuLayers`, deskipc version 8). It also needs these to hold:
+  - the window is on top;
+  - nothing is drawn over it: no panel, prompt, toast, caption or focus outline;
+  - there is one output and the magnifier is off;
+  - its visible extent stays clear of the bar and of the shelf's glass, which the chrome draws over windows.
+    That extent is the body plus every shadow pixel above 4 of 255; fainter shadow changes nothing by more
+    than 4 levels.
+
+  The desktop layer is composed without the window, and the layer is painted with the window, its shadow and
+  the pointer. Everything is drawn twice, over black and over white, and the two give each pixel's colour and
+  coverage as premultiplied B8G8R8A8 (`premul_from`). A move changes only the layer's place: the frame reports
+  no rectangles (`Compositor::layer_moved`). Only a pointer move inside the layer, or new content in the
+  window, paints it again. When any condition stops holding, or the button is let go, the window goes back
+  into the desktop layer at its new place.
+- **The kernel** (`video::layer`) keeps the layer in a buffer as large as the screen: a header page
+  (generation, on, place, size, pixel generation), then the pixels. It copies the pixels from desktopd only
+  when they change, and after each frame it damages the layer's old and new place for the driver. The
+  generation is odd while the kernel writes, so the driver reads a consistent layer.
+- **The driver** maps the buffer (`screen` op 10), makes it the memory of a texture, and says it composes layers
+  (op 7). The kernel offers layers only while that driver is the one showing the screen. For each changed
+  rectangle the driver copies the screen buffer into the composed screen, then blends the layer's part of it
+  over that (`compose_layer`). The blend self-test now samples its layer from inside a larger texture, as the
+  driver samples the window from the layer texture.
+
+Checks:
+- **Host** (`aurora-preview damage`): with layers on, a dragged Files window is lifted, and five moves damage
+  nothing. The desktop with the layer blended over it in software is compared with the frame composed with
+  the window in it, within 3 per channel. Result: 0 pixels off.
+- **QEMU** (`gpu-compose`): the Terminal is dragged in 8 steps, and the screen is read back from the GPU with the
+  button still held. It must match the screen after the button is let go, when the window is composed on the CPU
+  (0.00% of pixels differed). The layer must come down having moved at least 4 times, and almost nothing of the
+  desktop may be copied meanwhile (0 KiB in the run).
+
+Next:
+
+1. **Every window on its own layer**, composed by the GPU in stacking order. That needs window bodies as
+   textures and the chrome (bar, shelf glass, overlays) as layers of their own.
 2. A native GPU (the Haswell bring-up in [NATIVE-GPU.md](NATIVE-GPU.md)) would need the same layer interface
    with its own planes or blitter.
 

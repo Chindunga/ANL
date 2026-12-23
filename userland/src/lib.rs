@@ -1202,6 +1202,15 @@ pub mod drv {
     }
     /// Tells the kernel the screen is now on the display.
     pub fn shown() { syscall(SYS_SCREEN, 2, 0); }
+    /// GPU layers: tells the kernel this driver blends the layer over the screen (op 7).
+    pub fn layers_on() -> bool { syscall(SYS_SCREEN, 7, 0) == 0 }
+    /// Maps the GPU layer buffer (op 10): (address, room in pixels). A header page (`video::layer` in the kernel:
+    /// generation, on, x, y, width, height, pixel generation), then the pixels.
+    pub fn layer_buffer() -> Option<(u64, u64)> {
+        let mut b = [0u8; 16];
+        if syscall(SYS_SCREEN, 10, b.as_mut_ptr() as u64) != 0 { return None; }
+        Some((u64_at(&b, 0), u64_at(&b, 8)))
+    }
     /// Display hot plug: reports that a monitor was connected to (with its size) or disconnected from `output`.
     /// For a connected one the kernel asks devd what it shows; `display_answer` gives the answer.
     pub fn display_changed(output: u32, connected: bool, w: u32, h: u32) {

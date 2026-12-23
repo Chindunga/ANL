@@ -57,6 +57,8 @@ pub const SYS_VCS_PROBE: u64 = 0x87;
 pub const DEV_BASE: u64 = USER_BASE + 0x20_0000_0000;
 pub const DMA_BASE: u64 = USER_BASE + 0x30_0000_0000;
 pub const SCREEN_BASE: u64 = USER_BASE + 0x38_0000_0000;
+/// The GPU layer buffer (`video::layer`), mapped for a display driver by `screen` op 10.
+pub const LAYER_BASE: u64 = USER_BASE + 0x3C_0000_0000;
 
 const MAX: usize = 96;
 const NONE: u8 = 0xFF;
@@ -1365,7 +1367,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             f.rax = 0;
             switch(&mut s, cpu, rsp)
         }
-        SYS_DEV | SYS_MAP | SYS_DMA | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE | SYS_NIC | SYS_BLK | SYS_SND | SYS_USB if !(f.rax == SYS_SCREEN && f.rdi != 0 && f.rdi != 6) => {
+        SYS_DEV | SYS_MAP | SYS_DMA | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE | SYS_NIC | SYS_BLK | SYS_SND | SYS_USB if !(f.rax == SYS_SCREEN && f.rdi != 0 && f.rdi != 6 && f.rdi != 10) => {
             // Setup work allocates, so the kernel task does it (it owns the heap).
             let t = s.tasks[cur].as_mut().unwrap();
             if t.pid == 0 || !crate::udrv::granted(t.pid) { f.rax = u64::MAX; return rsp; }

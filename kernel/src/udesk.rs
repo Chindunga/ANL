@@ -86,6 +86,9 @@ pub struct Remote {
     pub media_requests: Vec<MediaCtl>,
     /// Input for program windows, from the outcomes (see `surface.rs`).
     surface_events: Vec<(u32, u32, u32, u32)>,
+    /// The GPU layer the last frame reported (seq, x, y, w, h), and where its pixels are in `desktopd`.
+    layer: Option<(u32, i32, i32, u32, u32)>,
+    layer_addr: u64,
 }
 
 impl Remote {
@@ -105,7 +108,8 @@ impl Remote {
         if smp::online() > 1 { proc::set_pin(pid, 0); }
         proc::release(pid);
         let mut r = Remote { pid, ctl: 0, seq: 0, served: 0, pic_cap: 0, back: Canvas::new(1, 1, Default::default()), fresh: true, cursor: ((w / 2) as i32, (h / 2) as i32), zoom: 1,
-            locked: false, last_input: 0, ticked: 0, slot: 0, wake: 0, ask: 0, status: String::new(), trace: Vec::new(), media_requests: Vec::new(), surface_events: Vec::new() };
+            locked: false, last_input: 0, ticked: 0, slot: 0, wake: 0, ask: 0, status: String::new(), trace: Vec::new(), media_requests: Vec::new(), surface_events: Vec::new(),
+            layer: None, layer_addr: 0 };
         proc::kernel_send(pid, &[ipc::MSG_HELLO]);
         let t0 = now_ms();
         while r.ctl == 0 {
@@ -380,15 +384,22 @@ impl Screen {
     /// the desktop could not say, or the kernel's copy of it is new).
     pub fn render(&mut self, p: &mut dyn Provider) -> (&Canvas, Vec<(usize, usize, usize, usize)>) {
         let mut rects: Vec<(usize, usize, usize, usize)> = Vec::new();
+        let mut layer_only = false;
         if let Screen::Remote(r, _) = self {
             let before = r.pid;
             if let Some(o) = self.go(Cmd::Render, p) {
                 if let Screen::Remote(r, _) = self {
                     // A desktopd started in place of one that failed draws its first picture now.
                     let mut damage = o.damage;
-                    if r.pid != before { damage = r.cmd(Cmd::Render, p).map(|o| o.damage).unwrap_or_default(); r.fresh = true; }
+                    (r.layer, r.layer_addr) = (o.layer, o.layer_addr);
+                    if r.pid != before {
+                        (damage, r.layer) = r.cmd(Cmd::Render, p).map(|o| (o.damage, None)).unwrap_or_default();
+                        r.fresh = true;
+                    }
+                    // Only the GPU layer moved: nothing of the desktop is copied (no rectangles otherwise means all).
+                    layer_only = r.layer.is_some() && damage.is_empty() && !r.fresh;
                     let (w, h) = (r.back.w, r.back.h);
-                    let partial = !r.fresh && !damage.is_empty() && damage.len() <= aurora_gfx::damage::MAX_RECTS;
+                    let partial = !layer_only && !r.fresh && !damage.is_empty() && damage.len() <= aurora_gfx::damage::MAX_RECTS;
                     if partial {
                         for (x0, y0, x1, y1) in damage {
                             let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, (x1 as usize).min(w), (y1 as usize).min(h));
@@ -397,7 +408,7 @@ impl Screen {
                             rects.push((x0, y0, x1, y1));
                         }
                     }
-                    if rects.is_empty() {
+                    if rects.is_empty() && !layer_only {
                         if r.fresh { crate::video::stats::add(&crate::video::stats::FRESH, 1); }
                         if r.pull(0, 0, w, h) { r.fresh = false; }
                         rects.push((0, 0, w, h));
@@ -412,7 +423,7 @@ impl Screen {
                 (d.back(), rects)
             }
             Screen::Remote(r, _) => {
-                if rects.is_empty() { rects.push((0, 0, r.back.w, r.back.h)); }
+                if rects.is_empty() && !layer_only { rects.push((0, 0, r.back.w, r.back.h)); }
                 (&r.back, rects)
             }
         }
@@ -472,6 +483,18 @@ impl Screen {
     pub fn last_input(&self) -> u64 { match self { Screen::Local(d) => d.last_input(), Screen::Remote(r, _) => r.last_input } }
     pub fn locked(&self) -> bool { match self { Screen::Local(d) => d.locked.is_some(), Screen::Remote(r, _) => r.locked } }
     pub fn cursor(&self) -> (i32, i32) { match self { Screen::Local(d) => d.cursor, Screen::Remote(r, _) => r.cursor } }
+    /// Tells `desktopd` whether the display driver composes GPU layers (it lifts dragged windows onto one).
+    pub fn set_layers(&mut self, on: bool, p: &mut dyn Provider) {
+        if let Screen::Remote(..) = self { self.go(Cmd::GpuLayers(on), p); }
+    }
+    /// After a frame is presented: hands the GPU layer the frame reported to the display driver (`video::layer`).
+    /// A line for the test log when a layer goes up or comes down.
+    pub fn sync_layer(&mut self) -> Option<String> {
+        match self {
+            Screen::Remote(r, _) if r.pid != 0 => crate::video::layer::update(r.pid, r.layer, r.layer_addr),
+            _ => crate::video::layer::update(0, None, 0),
+        }
+    }
     pub fn zoom(&self) -> u32 { match self { Screen::Local(d) => d.zoom, Screen::Remote(r, _) => r.zoom } }
     pub fn take_trace(&mut self) -> Vec<String> {
         match self { Screen::Local(d) => core::mem::take(&mut d.trace), Screen::Remote(r, _) => core::mem::take(&mut r.trace) }

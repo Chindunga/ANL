@@ -98,6 +98,13 @@ const VBUF: u32 = 3;
 /// Self-test: the translucent layer (B8G8R8A8, premultiplied) blended over a copy of the base.
 const T_GLASS: u32 = 13;
 const T_BLEND_OUT: u32 = 14;
+/// The GPU layer (a dragged window, `video::layer` in the kernel): a texture as large as the screen, the render
+/// target on the composed screen and the sampler view of the layer.
+const T_LAYER: u32 = 15;
+const S_COMPOSED: u32 = 21;
+const V_LAYER: u32 = 41;
+/// The self-test's translucent layer sits inside a larger texture, sampled from here (as a layer is).
+const GLASS_AT: (u32, u32) = (16, 8);
 /// Pass-through vertex shader and a fragment shader that samples the layer (TGSI text, as virgl takes it).
 const VS_TEXT: &[u8] = b"VERT\nDCL IN[0]\nDCL IN[1]\nDCL OUT[0], POSITION\nDCL OUT[1], GENERIC[0]\n  0: MOV OUT[0], IN[0]\n  1: MOV OUT[1], IN[1]\n  2: END\n";
 const FS_TEXT: &[u8] = b"FRAG\nPROPERTY FS_COLOR0_WRITES_ALL_CBUFS 1\nDCL IN[0], GENERIC[0], LINEAR\nDCL OUT[0], COLOR\nDCL SAMP[0]\nDCL SVIEW[0], 2D, FLOAT\n  0: TEX OUT[0], IN[0], SAMP[0], 2D\n  1: END\n";
@@ -140,6 +147,14 @@ struct Gpu {
     cs: u64,
     /// The draw path is set up and passed its self-test (GPU blending).
     blend: bool,
+    /// Memory for the blend self-test's 64x64 layer (address, physical).
+    glass: (u64, u64),
+    /// The GPU layer buffer as mapped (address, room in pixels), whether its resources are set up, the pixel
+    /// generation on the GPU, and blends done (logged once).
+    layer: (u64, u64),
+    layered: bool,
+    layer_pix: u32,
+    layer_blends: u64,
 }
 
 fn fail(what: &str) -> i32 { Line::new().s("[fail] virtio-gpu: ").s(what).say(); 1 }
@@ -424,6 +439,7 @@ impl Gpu {
         if self.gpu {
             if !self.submit(&[copy_region(COMPOSED, self.h, x0, y0, RESOURCE, self.h, x0, y0, w, h)]) { return false; }
             self.composed += 1;
+            if self.layered && !self.compose_layer(x0, y0, x1, y1) { return false; }
         }
         self.hdr(RESOURCE_FLUSH);
         self.rect(24, x0, y0, w, h); self.put(40, self.shown());
@@ -457,9 +473,13 @@ impl Gpu {
 
     /// A whole-texture transfer between guest memory and the GPU (to the GPU, or back from it).
     fn transfer(&mut self, ty: u32, id: u32, w: u32, h: u32) -> bool {
+        self.transfer_at(ty, id, w, h, 0)
+    }
+    /// The `w` x `h` corner of texture `id`, rows `w` pixels apart from `offset` in its memory.
+    fn transfer_at(&mut self, ty: u32, id: u32, w: u32, h: u32, offset: u64) -> bool {
         self.hdr3d(ty);
         self.put(24, 0); self.put(28, 0); self.put(32, 0); self.put(36, w); self.put(40, h); self.put(44, 1);
-        wr64(self.req + 48, 0);
+        wr64(self.req + 48, offset);
         self.put(56, id); self.put(60, 0); self.put(64, w * 4); self.put(68, 0);
         self.cmd(72, 24) == OK_NODATA
     }
@@ -589,6 +609,14 @@ impl Gpu {
             Ok(()) => self.blend = true,
             Err(e) => Line::new().s("[warn] virtio-gpu: no GPU blending (").s(e).s("); opaque layers only").say(),
         }
+        // GPU layers ride on blending: a dragged window, blended over the screen at its place.
+        self.layered = false;
+        if self.blend {
+            match self.layer_setup() {
+                Ok(()) => self.layered = true,
+                Err(e) => Line::new().s("[warn] virtio-gpu: no GPU layers (").s(e).s(")").say(),
+            }
+        }
         // The whole screen once; from then on only what changes.
         if !self.submit(&[copy_region(COMPOSED, self.h, 0, 0, RESOURCE, self.h, 0, 0, self.stride, self.h)]) { return Err("the first composition was refused"); }
         self.gpu = true;
@@ -630,27 +658,32 @@ impl Gpu {
     /// GPU, read back and compared with the same blend in software (within 2 per channel).
     fn blend_test(&mut self) -> Result<(), &'static str> {
         let (va, pa) = self.test;
-        let (base, glass, out) = (va, va + 4 * 4096, va + 5 * 4096);
-        // The glass layer: 32x32, alpha = 8x, colours premultiplied.
+        let (gva, gpa) = self.glass;
+        if gva == 0 { return Err("no memory for the blend self-test"); }
+        let (base, out) = (va, va + 5 * 4096);
+        // The glass layer: 32x32 inside a 64x64 texture (sampled from GLASS_AT, as a window is from the layer
+        // texture), alpha = 8x, colours premultiplied.
+        unsafe { core::ptr::write_bytes(gva as *mut u8, 0, 4 * 4096) };
+        let glass = |x: u32, y: u32| gva + (((y + GLASS_AT.1) * 64 + x + GLASS_AT.0) * 4) as u64;
         for y in 0..32u32 {
             for x in 0..32u32 {
                 let a = x * 8;
                 let (r, g, b) = (0xE0 * a / 255, (y * 8) * a / 255, 0x30 * a / 255);
-                wr32(glass + ((y * 32 + x) * 4) as u64, a << 24 | r << 16 | g << 8 | b);
+                wr32(glass(x, y), a << 24 | r << 16 | g << 8 | b);
             }
         }
         unsafe { core::ptr::write_bytes(out as *mut u8, 0, 4 * 4096) };
         if !self.draw_setup() { return Err("the draw state was refused"); }
-        if !(self.create_res(T_GLASS, PIPE_TEXTURE_2D, B8G8R8A8_UNORM, 32, 32, BIND_RENDER_TARGET | BIND_SAMPLER_VIEW)
+        if !(self.create_res(T_GLASS, PIPE_TEXTURE_2D, B8G8R8A8_UNORM, 64, 64, BIND_RENDER_TARGET | BIND_SAMPLER_VIEW)
             && self.create_3d(T_BLEND_OUT, 64, 64, BIND_RENDER_TARGET | BIND_SAMPLER_VIEW)) { return Err("the blend test layers could not be made"); }
-        if !(self.backing(T_GLASS, pa + 4 * 4096, 32 * 32 * 4) && self.backing(T_BLEND_OUT, pa + 5 * 4096, 64 * 64 * 4)) { return Err("the blend test layers got no memory"); }
-        if !self.transfer(TRANSFER_TO_HOST_3D, T_GLASS, 32, 32) { return Err("the glass layer did not reach the GPU"); }
+        if !(self.backing(T_GLASS, gpa, 64 * 64 * 4) && self.backing(T_BLEND_OUT, pa + 5 * 4096, 64 * 64 * 4)) { return Err("the blend test layers got no memory"); }
+        if !self.transfer(TRANSFER_TO_HOST_3D, T_GLASS, 64, 64) { return Err("the glass layer did not reach the GPU"); }
         if !self.submit(&[copy_region(T_BLEND_OUT, 64, 0, 0, T_BASE, 64, 0, 0, 64, 64)]) { return Err("the base copy was refused"); }
         self.cs_begin();
         self.surface(20, T_BLEND_OUT, B8G8R8X8_UNORM);
         self.view(40, T_GLASS, B8G8R8A8_UNORM);
         if !self.cs_end() { return Err("the blend test surfaces were refused"); }
-        if !self.blend_layer(20, 64, 64, T_AT.0, T_AT.1, 40, 32, 32, 0, 0, 32, 32) { return Err("the blend draw was refused"); }
+        if !self.blend_layer(20, 64, 64, T_AT.0, T_AT.1, 40, 64, 64, GLASS_AT.0, GLASS_AT.1, 32, 32) { return Err("the blend draw was refused"); }
         if !self.transfer(TRANSFER_FROM_HOST_3D, T_BLEND_OUT, 64, 64) { return Err("the blend result could not be read back"); }
         // The base as the copy self-test left it in guest memory.
         let mut wrong = 0u64;
@@ -660,7 +693,7 @@ impl Gpu {
                 let b = rd32(base + ((y * 64 + x) * 4) as u64);
                 let inside = x >= T_AT.0 && x < T_AT.0 + 32 && y >= T_AT.1 && y < T_AT.1 + 32;
                 let want = if inside {
-                    let g = rd32(glass + (((y - T_AT.1) * 32 + x - T_AT.0) * 4) as u64);
+                    let g = rd32(glass(x - T_AT.0, y - T_AT.1));
                     let a = g >> 24;
                     let mut v = 0;
                     for sh in [0, 8, 16] {
@@ -680,6 +713,66 @@ impl Gpu {
             return Err("the GPU blended the self-test wrongly");
         }
         Ok(())
+    }
+}
+
+impl Gpu {
+    /// GPU layers: maps the kernel's layer buffer (once), makes the layer texture with that buffer as its memory, a
+    /// render target on the composed screen and a sampler view of the layer, then tells the kernel.
+    fn layer_setup(&mut self) -> Result<(), &'static str> {
+        if self.layer.0 == 0 { self.layer = drv::layer_buffer().ok_or("no layer buffer from the kernel")?; }
+        let (va, cap) = self.layer;
+        if cap < self.w as u64 * self.h as u64 { return Err("the layer buffer is smaller than the screen"); }
+        if !self.create_res(T_LAYER, PIPE_TEXTURE_2D, B8G8R8A8_UNORM, self.w, self.h, BIND_SAMPLER_VIEW) { return Err("the layer texture could not be made"); }
+        if !self.backing(T_LAYER, drv::phys(va + 4096), (cap * 4) as u32) { return Err("the layer texture got no memory"); }
+        self.cs_begin();
+        self.surface(S_COMPOSED, COMPOSED, B8G8R8X8_UNORM);
+        self.view(V_LAYER, T_LAYER, B8G8R8A8_UNORM);
+        if !self.cs_end() { return Err("the layer's surfaces were refused"); }
+        self.layer_pix = 0;
+        if !drv::layers_on() { return Err("the kernel did not take GPU layers"); }
+        Ok(())
+    }
+
+    /// The layer as the kernel last wrote it: (generation, x, y, width, height, pixel generation), or None when
+    /// there is none (or the kernel is writing it now).
+    fn layer_hdr(&self) -> Option<(u32, i32, i32, u32, u32, u32)> {
+        let va = self.layer.0;
+        let rd = |i: u64| rd32(va + 4 * i);
+        for _ in 0..1000 {
+            let g = rd(0);
+            if g & 1 == 1 { core::hint::spin_loop(); continue; }
+            let v = (rd(1), rd(2) as i32, rd(3) as i32, rd(4), rd(5), rd(6));
+            if rd(0) != g { continue; }
+            return (v.0 == 1 && v.3 > 0 && v.4 > 0 && v.3 <= self.w && v.4 <= self.h).then_some((g, v.1, v.2, v.3, v.4, v.5));
+        }
+        None
+    }
+
+    /// Blends the layer over the part of the composed screen that was just copied from the screen buffer.
+    fn compose_layer(&mut self, x0: u32, y0: u32, x1: u32, y1: u32) -> bool {
+        for _ in 0..4 {
+            let Some((g, lx, ly, lw, lh, pix)) = self.layer_hdr() else { return true };
+            let ix0 = (x0 as i32).max(lx).max(0);
+            let iy0 = (y0 as i32).max(ly).max(0);
+            let ix1 = (x1 as i32).min(lx + lw as i32).min(self.w as i32);
+            let iy1 = (y1 as i32).min(ly + lh as i32).min(self.h as i32);
+            if ix0 >= ix1 || iy0 >= iy1 { return true; }
+            if pix != self.layer_pix {
+                // New pixels: onto the GPU, then check the kernel did not write meanwhile.
+                if !self.transfer_at(TRANSFER_TO_HOST_3D, T_LAYER, lw, lh, 0) { return false; }
+                if self.layer_hdr().map(|h| h.0) != Some(g) { continue; }
+                self.layer_pix = pix;
+            }
+            let (ix0, iy0, iw, ih) = (ix0 as u32, iy0 as u32, (ix1 - ix0) as u32, (iy1 - iy0) as u32);
+            if !self.blend_layer(S_COMPOSED, self.stride, self.h, ix0, iy0, V_LAYER, self.w, self.h, (ix0 as i32 - lx) as u32, (iy0 as i32 - ly) as u32, iw, ih) { return false; }
+            self.layer_blends += 1;
+            if self.layer_blends == 1 {
+                Line::new().s("[ ok ] virtio-gpu: first GPU layer blended: ").u(lw as u64).s("x").u(lh as u64).s(" at ").i(lx as i64).s(",").i(ly as i64).s(" over the composed screen").say();
+            }
+            return true;
+        }
+        true
     }
 }
 
@@ -737,6 +830,7 @@ fn bring_up(g: &mut Gpu, notify0: u64, mul: u32, first: bool) -> Result<(), &'st
         let mut l = Line::new();
         l.s("[ ok ] virtio-gpu: GPU composition (virgl context 1): self-test of two layers passed, read back pixel for pixel");
         if g.blend { l.s("; GPU blending (shaders, premultiplied alpha) passed its self-test against the software blend"); }
+        if g.layered { l.s("; GPU layers: a dragged window is blended over the screen"); }
         l.s("; set up in ").u(ms).s(" ms").say();
     }
     if first {
@@ -770,7 +864,8 @@ fn main() -> i32 {
     let mut g = Gpu { common, notify, desc: qva, avail: qva + 4096, used: qva + 8192, qphys, size: QSIZE, next: 0, seen: 0,
         req: rva, req_phys: rphys, resp: rva + 4096, resp_phys: rphys + 4096, screen, w, h, stride, device, mirrors: 0,
         on: 0, pending: 0, modes: [(0, 0); 16], ext: 0, ext_x: [0; 16], dark: 0,
-        virgl: false, gpu: false, test: drv::dma(9).unwrap_or((0, 0)), composed: 0, cs: 0, blend: false };
+        virgl: false, gpu: false, test: drv::dma(9).unwrap_or((0, 0)), composed: 0, cs: 0, blend: false,
+        glass: drv::dma(4).unwrap_or((0, 0)), layer: (0, 0), layered: false, layer_pix: 0, layer_blends: 0 };
     if let Err(e) = bring_up(&mut g, notify, mul, true) { return fail(e); }
     let (mut updates, mut pixels) = (0u64, 0u64);
     let mut reported = false;

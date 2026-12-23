@@ -200,6 +200,8 @@ the saving, not input.
 5. With 3D, the GPU composes the screen: the scanouts show a texture only the GPU holds, and each change is
    copied into it on the GPU after step 4's transfer. A self-test read back pixel for pixel comes first; see
    [GRAPHICS.md](GRAPHICS.md#gpu-composition-stage-1-2026-12-23).
+6. With blending, the driver also composes GPU layers: it maps the kernel's layer buffer (`screen` op 10),
+   says so (op 7), and blends a dragged window's layer over each changed rectangle (GRAPHICS.md, stage 3).
 
 On QEMU with `-vga none -device virtio-gpu-pci`, OVMF offers only a "Blt only"
 graphics output with no framebuffer. The kernel then draws the desktop into a

@@ -58,6 +58,8 @@ pub enum Cmd {
     Outputs(Vec<(u32, u32, u8, u8, u8)>),
     /// What the media decoder found in the file the Player is opening (it reads it after the window is up).
     MediaInfo(crate::provider::MediaInfo),
+    /// The display driver can (true) or no longer can compose a lifted window over the desktop (GPU layers).
+    GpuLayers(bool),
 }
 
 /// What one command changed, for the kernel's event loop.
@@ -90,6 +92,10 @@ pub struct Outcome {
     /// The reply to an application service command (`SurfaceNotify`, `ClipSet`, `ClipGet`, `Appearance`,
     /// `OpenFile`): `ok ...`, or `err <errno> <why>`.
     pub answer: String,
+    /// After `Render`: the GPU layer, if a window is lifted onto one (seq, x, y, w, h), and where its
+    /// premultiplied pixels are in `desktopd` (`w` x `h`, packed). A new `seq` means new pixels.
+    pub layer: Option<(u32, i32, i32, u32, u32)>,
+    pub layer_addr: u64,
 }
 
 impl Wire for App {
@@ -188,6 +194,7 @@ impl Wire for Cmd {
             Cmd::Extend { w: ew, h, side } => { w.u8(27); ew.put(w); h.put(w); w.u8(*side); }
             Cmd::Outputs(list) => { w.u8(29); w.u8(list.len().min(crate::compositor::MAX_EXT) as u8); for o in list.iter().take(crate::compositor::MAX_EXT) { o.0.put(w); o.1.put(w); w.u8(o.2); w.u8(o.3); w.u8(o.4); } }
             Cmd::MediaInfo(m) => { w.u8(28); m.put(w); }
+            Cmd::GpuLayers(on) => { w.u8(30); on.put(w); }
         }
     }
     fn get(r: &mut R) -> Option<Self> {
@@ -217,6 +224,7 @@ impl Wire for Cmd {
                 Cmd::Outputs(list)
             }
             28 => Cmd::MediaInfo(r.get()?),
+            30 => Cmd::GpuLayers(r.get()?),
             _ => return None,
         })
     }
@@ -226,13 +234,17 @@ impl Wire for Outcome {
     fn put(&self, w: &mut W) {
         self.redraw.put(w); self.rect.put(w); self.media.put(w); self.cursor.0.put(w); self.cursor.1.put(w); self.zoom.put(w);
         self.locked.put(w); self.last_input.put(w); self.status.put(w); self.trace.put(w); self.media_requests.put(w); self.damage.put(w);
-        self.surface_addr.put(w); self.surface_events.put(w); self.wake.put(w); self.answer.put(w);
+        self.surface_addr.put(w); self.surface_events.put(w); self.wake.put(w); self.answer.put(w); self.layer.put(w); self.layer_addr.put(w);
     }
     fn get(r: &mut R) -> Option<Self> {
         Some(Outcome { redraw: r.get()?, rect: r.get()?, media: r.get()?, cursor: (r.get()?, r.get()?), zoom: r.get()?, locked: r.get()?,
             last_input: r.get()?, status: r.get()?, trace: r.get()?, media_requests: r.get()?, damage: r.get()?,
-            surface_addr: r.get()?, surface_events: r.get()?, wake: r.get()?, answer: r.get()? })
+            surface_addr: r.get()?, surface_events: r.get()?, wake: r.get()?, answer: r.get()?, layer: r.get()?, layer_addr: r.get()? })
     }
+}
+impl Wire for (u32, i32, i32, u32, u32) {
+    fn put(&self, w: &mut W) { self.0.put(w); self.1.put(w); self.2.put(w); self.3.put(w); self.4.put(w); }
+    fn get(r: &mut R) -> Option<Self> { Some((r.get()?, r.get()?, r.get()?, r.get()?, r.get()?)) }
 }
 impl Wire for (u32, u32, u32, u32) {
     fn put(&self, w: &mut W) { self.0.put(w); self.1.put(w); self.2.put(w); self.3.put(w); }
@@ -259,7 +271,13 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
         Cmd::EnsureOpen(a) => { d.ensure_open(a, p); Redraw::Full }
         Cmd::Carry { cursor, zoom } => { d.cursor = cursor; d.zoom = zoom; Redraw::None }
         Cmd::IdleReset => { d.idle_ms = 0; Redraw::None }
-        Cmd::Render => { d.render(); o.damage = d.take_damage().iter().map(|r| r.tuple()).collect(); o.status = d.status(); Redraw::None }
+        Cmd::Render => {
+            d.render();
+            o.damage = d.take_damage().iter().map(|r| r.tuple()).collect();
+            o.status = d.status();
+            if let Some((g, px)) = d.layer() { o.layer = Some(g); o.layer_addr = px.as_ptr() as u64; }
+            Redraw::None
+        }
         Cmd::UpdateCursor => { o.rect = Some(rect32(d.update_cursor())); Redraw::None }
         Cmd::SurfaceNew { id, w, h, title } => { o.surface_addr = d.surface_new(id, w as usize, h as usize, &title).unwrap_or(0); Redraw::Full }
         Cmd::SurfaceCommit(id) => d.surface_commit(id),
@@ -279,6 +297,7 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
             Redraw::Full
         }
         Cmd::MediaInfo(m) => { d.media_info(m); Redraw::Full }
+        Cmd::GpuLayers(on) => { d.layers_ok = on; Redraw::Full }
         Cmd::Media { frame, pos_ms, playing, ended, presented, dropped, levels, error, audio_failed } => {
             let px = frame.and_then(|(w, h)| { let n = w as usize * h as usize; (n <= pic.len()).then(|| (&pic[..n], w as usize, h as usize)) });
             let t = MediaTick { frame: px, pos_ms, playing, ended, presented, dropped, levels: levels.as_deref(), error: error.as_deref(), audio_failed };
@@ -324,7 +343,7 @@ mod tests {
             Cmd::Event(Event::Button(true)), Cmd::Tick(5), Cmd::Print(vec!["a".into()]), Cmd::ShellEffects(vec![Effect::Lock]),
             Cmd::Resume { now_ms: 7, fresh: true }, Cmd::Close(App::Player), Cmd::Carry { cursor: (1, 2), zoom: 3 }, Cmd::Render,
             Cmd::Media { frame: Some((2, 2)), pos_ms: 9, playing: true, ended: false, presented: 1, dropped: 0, levels: Some(vec![0.5]), error: None, audio_failed: false },
-            Cmd::SurfaceNew { id: 3, w: 320, h: 200, title: "demo".into() }, Cmd::SurfaceCommit(3), Cmd::SurfaceResize { id: 3, w: 64, h: 48 }, Cmd::SurfaceGone(3), Cmd::Close(App::Client(2)), Cmd::Extend { w: 1024, h: 768, side: 0 }, Cmd::Extend { w: 800, h: 600, side: 1 }, Cmd::Extend { w: 640, h: 480, side: 3 }, Cmd::Extend { w: 0, h: 0, side: 0 }, Cmd::Outputs(alloc::vec![(1024, 768, 1, 0, 1), (800, 600, 2, 1, 2)]), Cmd::Outputs(Vec::new()), Cmd::MediaInfo(crate::provider::MediaInfo { title: "song.mp3".into(), video: String::new(), audio: "MP3".into(), output: "HD Audio, line out".into(), dur_ms: 5000 }),
+            Cmd::SurfaceNew { id: 3, w: 320, h: 200, title: "demo".into() }, Cmd::SurfaceCommit(3), Cmd::SurfaceResize { id: 3, w: 64, h: 48 }, Cmd::SurfaceGone(3), Cmd::Close(App::Client(2)), Cmd::Extend { w: 1024, h: 768, side: 0 }, Cmd::Extend { w: 800, h: 600, side: 1 }, Cmd::Extend { w: 640, h: 480, side: 3 }, Cmd::Extend { w: 0, h: 0, side: 0 }, Cmd::Outputs(alloc::vec![(1024, 768, 1, 0, 1), (800, 600, 2, 1, 2)]), Cmd::Outputs(Vec::new()), Cmd::MediaInfo(crate::provider::MediaInfo { title: "song.mp3".into(), video: String::new(), audio: "MP3".into(), output: "HD Audio, line out".into(), dur_ms: 5000 }), Cmd::GpuLayers(true), Cmd::GpuLayers(false),
             Cmd::SurfaceNotify { id: 3, text: "Saved\nnotes.txt".into() }, Cmd::ClipSet { id: 3, text: "a\nb".into() }, Cmd::ClipGet(3),
             Cmd::Appearance(3), Cmd::OpenFile { id: 3, path: "/public/chime.wav".into() },
             Cmd::AppCrashed { id: 3, prog: "demo".into(), why: "a page fault".into() }, Cmd::DropTake { id: 3, token: 2 },
@@ -339,7 +358,7 @@ mod tests {
         }
         let o = Outcome { redraw: 2, rect: Some((1, 2, 3, 4)), media: 1, cursor: (5, -6), zoom: 2, locked: true, last_input: 77,
             status: "s".into(), trace: vec!["t".into()], media_requests: vec![MediaCtl::Stop], damage: vec![(0, 0, 8, 8), (9, 9, 10, 10)],
-            surface_addr: 0x1000, surface_events: vec![(3, 1, 'q' as u32, 0), (3, 3, 5, (-1i32) as u32)], wake: 12345, answer: "ok 1".into() };
+            surface_addr: 0x1000, surface_events: vec![(3, 1, 'q' as u32, 0), (3, 3, 5, (-1i32) as u32)], wake: 12345, answer: "ok 1".into(), layer: Some((3, -40, 70, 600, 480)), layer_addr: 0x2000 };
         let mut w = W::new(); o.put(&mut w);
         assert_eq!(Outcome::get(&mut R::new(&w.0)), Some(o));
         assert!(Cmd::get(&mut R::new(&[99])).is_none());

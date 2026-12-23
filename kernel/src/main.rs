@@ -873,6 +873,12 @@ impl Host for Kernel {
         v.push(format!("  copied: {} KiB from desktopd, {} KiB to the screen, {} KiB to the device (the whole screen every frame: {} KiB)",
             kib(&st::PULLED), kib(&st::PRESENTED), kib(&st::DEVICE), frames * (cur_w as u64 * cur_h as u64 * 4) / 1024));
         v.push(format!("  pictures: {} KiB copied once, from the decoder straight to desktopd", proc::COPIED.load(Ordering::Relaxed) / 1024));
+        {
+            use video::layer as ly;
+            v.push(format!("  gpu layers: {}; {} window(s) lifted while dragged, {} move(s) and {} paint(s) composed by the GPU, {} KiB of layer pixels",
+                if ly::ok() { "composed by the display driver" } else { "off (the display driver does not compose them)" },
+                get(&ly::LIFTS), get(&ly::MOVES), get(&ly::PAINTS), get(&ly::BYTES) / 1024));
+        }
         for l in surface::status().lines() { v.push(format!("  {}", l)); }
         use video::pace;
         v.push(format!("  pacing: at most one frame every {} ms; {} frame(s), {} request(s) waited for the next refresh, {} waited longer than two, slowest frame {} ms",
@@ -3418,6 +3424,14 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         let mut s = video::SCREEN.lock();
         s.phys = fb.ptr as u64; s.w = fb.w as u32; s.h = fb.h as u32; s.stride = fb.stride as u32;
         s.regions.resize(fb.w as u32, fb.h as u32);
+        drop(s);
+        // The GPU layer buffer (`video::layer`): a header page and room for a layer as large as the screen.
+        let pages = 1 + (fb.w * fb.h * 4).div_ceil(4096);
+        if let Ok(p) = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages) {
+            unsafe { core::ptr::write_bytes(p.as_ptr(), 0, pages * 4096) };
+            video::layer::BUF.store(p.as_ptr() as u64, Ordering::Relaxed);
+            video::layer::CAP.store((fb.w * fb.h) as u64, Ordering::Relaxed);
+        }
     }
 
     // 2. Kernel heap carved out of loader memory before we own the machine.
@@ -3766,6 +3780,8 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     // App windows of programs (`CALL_SURFACE`).
     let mut surfaces = surface::Surfaces::default();
     let mut held_full = false;
+    // Whether desktopd was last told the display driver composes GPU layers.
+    let mut layers_told = false;
     watchdog::arm();
     loop {
         watchdog::phase(watchdog::IDLE);
@@ -4270,6 +4286,14 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             if TEST_SERIAL { serial::write_line(&format!("magnifier: {}x around {},{} shows from {},{}", zoom, cursor.0, cursor.1, ox, oy)); }
             bump(Redraw::Full, &mut redraw);
         }
+        // GPU layers: desktopd lifts a dragged window onto one only while the display driver composes them.
+        let layers = video::layer::ok();
+        if layers != layers_told {
+            layers_told = layers;
+            desktop.set_layers(layers, &mut session);
+            if TEST_SERIAL { serial::write_line(&format!("layer: the display driver {} GPU layers", if layers { "composes" } else { "no longer composes" })); }
+            bump(Redraw::Full, &mut redraw);
+        }
         // Display power (the kernel-display provider): blank after powerd's idle timeout, wake on input. Video
         // playback counts as activity (the Player holds the display on, as a PreventDisplaySleep would).
         {
@@ -4296,6 +4320,8 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                 let us0 = video::pace::now_us();
                 let (cv, rects) = desktop.render(&mut session);
                 fb.present_rects(cv, &rects);
+                // The GPU layer after the desktop it lies over, so the driver never shows one without the other.
+                if let Some(l) = desktop.sync_layer() { if TEST_SERIAL { serial::write_line(&l); } }
                 let us1 = video::pace::now_us();
                 video::pace::presented(us0, us1);
                 surfaces.presented(arch::idt::TICKS.load(Ordering::Relaxed) * 10);
