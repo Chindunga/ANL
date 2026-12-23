@@ -337,6 +337,8 @@ pub fn system_history_lines(text: &str) -> Vec<String> {
             ("trial", format!("system generation {}", gen(what).unwrap_or_default()), String::from("ok"))
         } else if let Some(i) = what.find(" did not prove its health") {
             ("trial", format!("system generation {}", gen(&what[..i]).unwrap_or_default()), format!("failed: did not prove its health{}", &what[i + 25..]))
+        } else if let Some(i) = what.find(" refused: ") {
+            ("trial", format!("system generation {}", gen(&what[..i]).unwrap_or_default()), format!("failed: not tried, {}", &what[i + 10..]))
         } else if let Some(i) = what.find(" rejected by firmware") {
             ("trial", format!("system generation {}", gen(&what[..i]).unwrap_or_default()), format!("failed: rejected by the firmware {}", what[i + 21..].trim()))
         } else if what.starts_with("recovered ") {
@@ -700,13 +702,16 @@ mod tests {
                     2026-12-20 09:15 confirmed generation 3 in slot A (it proved its health)\n\
                     2026-12-21 10:02 generation 4 in slot B did not prove its health; kept generation 3 in slot A\n\
                     2026-12-21 10:05 trial of generation 5 returned UNSUPPORTED; booting generation 3\n\
+                    2026-12-22 08:00 generation 6 in slot B refused: it serves an older ABI than the installed programs may use\n\
                     ----------- --:-- recovered generation 3 in slot A (boot state missing or stale)\n\
                     garbage\n";
         let l = system_history_lines(text);
         // The recovery has no clock (the firmware gave none) but is kept.
-        assert_eq!(l.len(), 5);
+        assert_eq!(l.len(), 6);
         let mut e = parse_history(&l);
         assert_eq!((e[0][2].as_str(), e[0][3].as_str()), ("recover", "system generation 3"));
+        e.remove(0);
+        assert_eq!((e[0][3].as_str(), e[0][4].as_str()), ("system generation 6", "failed: not tried, it serves an older ABI than the installed programs may use"));
         e.remove(0);
         // Newest first.
         assert_eq!(e[0][2], "trial");

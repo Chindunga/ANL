@@ -2,6 +2,7 @@
 
 ## Unreleased (after 0.11.0)
 
+- System updates: manifests (version 2) sign a compatibility record, the ABI version and the AuraFS formats the kernel mounts, and the boot selector refuses to try an image that would break installed programs or could not mount the current volumes. The refusal shows in the update history. `aurora-update verify` prints the record.
 - Software > History now lists system updates with the packages: the boot selector's trials, confirmations, fall-backs (in red, with the reason) and recoveries, read from the boot partition.
 - Player: opening a file no longer stops the desktop while the decoder reads it. The window shows "Opening..." and fills in the details when `mediad` has read the file (new desktop command `MediaInfo`); opening a 5 s MP3 used to hold the desktop for 820 ms, and a long track could fail with "took too long". The sound (and the clock) starts after the frame that draws the details. `mediad` and the kernel log slow sound-start answers.
 - Media: Motion JPEG whose components all share one sampling factor (every component at 1x2, as ffmpeg writes for some sources; that is 4:4:4) is decoded; it was refused as an unsupported layout, so the Player showed no new picture for the whole of such a clip. The decoder's output matches ffmpeg's (largest difference 3 of 255). The boot 9 test now fails when any frame of its clip does not decode: a refused frame was counted as presented, which hid this.

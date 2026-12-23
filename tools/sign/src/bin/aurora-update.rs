@@ -2,6 +2,16 @@
 use aurora_crypto::{sign, update};
 use std::{fs::{File, OpenOptions}, io::{Read, Write}, process::exit};
 
+/// The console ABI table this tool was built with (the image it signs is built from the same tree).
+#[path = "../../../../abi/syscall.rs"]
+#[allow(dead_code, unused_imports)]
+mod sysabi;
+
+/// What an image built from this tree is compatible with.
+fn this_tree() -> update::Compat {
+    update::Compat { abi_major: 1, abi_minor: sysabi::ABI_MINOR as u16, fs_min: aurafs::OLDEST_VERSION as u16, fs_max: aurafs::SHARED_VERSION as u16 }
+}
+
 fn die(error: impl std::fmt::Display) -> ! { eprintln!("aurora-update: {error}"); exit(1) }
 
 fn read(path: &str, max: usize, private: bool) -> Vec<u8> {
@@ -38,17 +48,33 @@ fn main() {
         ["sign", seed, generation, image, out] => {
             let generation = generation.parse().unwrap_or_else(|_| die("expected a positive integer generation"));
             let payload = read(image, MAX_IMAGE, false);
-            let manifest = update::sign_manifest(&key(seed, true), generation, &payload)
+            let manifest = update::sign_manifest_v2(&key(seed, true), generation, &payload, this_tree())
+                .unwrap_or_else(|e| die(format!("signing failed: {e:?}")));
+            write_new(out, &manifest);
+        }
+        // For tests of the boot selector's check: a manifest with a chosen record, e.g. "1.24" "1-4".
+        ["sign-as", seed, generation, image, out, abi, fs] => {
+            let generation = generation.parse().unwrap_or_else(|_| die("expected a positive integer generation"));
+            let n = |s: &str| s.parse::<u16>().unwrap_or_else(|_| die("expected ABI as MAJOR.MINOR and formats as MIN-MAX"));
+            let (am, an) = abi.split_once('.').unwrap_or_else(|| die("expected ABI as MAJOR.MINOR"));
+            let (f0, f1) = fs.split_once('-').unwrap_or_else(|| die("expected formats as MIN-MAX"));
+            let c = update::Compat { abi_major: n(am), abi_minor: n(an), fs_min: n(f0), fs_max: n(f1) };
+            let payload = read(image, MAX_IMAGE, false);
+            let manifest = update::sign_manifest_v2(&key(seed, true), generation, &payload, c)
                 .unwrap_or_else(|e| die(format!("signing failed: {e:?}")));
             write_new(out, &manifest);
         }
         ["verify", trusted_key, image, manifest] => {
-            let manifest = read(manifest, update::MANIFEST_LEN, false);
+            let manifest = read(manifest, update::MANIFEST_MAX, false);
             let payload = read(image, MAX_IMAGE, false);
             let verified = update::verify_manifest(&key(trusted_key, false), &manifest, &payload)
                 .unwrap_or_else(|e| die(format!("verification failed: {e:?}")));
             println!("verified generation {} (SHA-256 {})", verified.generation(), aurora_crypto::hex(&verified.digest()));
+            match verified.compat() {
+                Some(c) => println!("compatible with ABI {}.{} and AuraFS formats {} to {}", c.abi_major, c.abi_minor, c.fs_min, c.fs_max),
+                None => println!("no compatibility record (version 1 manifest)"),
+            }
         }
-        _ => die("usage: aurora-update pub <seed> <new-pub> | sign <seed> <generation> <efi> <new-manifest> | verify <trusted-pub> <efi> <manifest>"),
+        _ => die("usage: aurora-update pub <seed> <new-pub> | sign <seed> <generation> <efi> <new-manifest> | sign-as <seed> <generation> <efi> <new-manifest> <abi MAJOR.MINOR> <formats MIN-MAX> | verify <trusted-pub> <efi> <manifest>"),
     }
 }

@@ -205,6 +205,7 @@ name = "aurora-sign"
 version = "0.9.0"
 dependencies = [
  "apppkg",
+ "aurafs",
  "aurora-crypto",
 ]
 

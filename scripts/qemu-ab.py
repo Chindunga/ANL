@@ -220,6 +220,17 @@ with tempfile.TemporaryDirectory(prefix="aurora-ab-") as tmp:
     # The selector's update history: the running system reports its newest line.
     assert re.search(r"update: \d+ system update events in /media/\S+/aurora/slots/history; latest: \S+ \S+ confirmed generation 3 in slot A \(it proved its health\)", serial), serial[-2000:]
 
+    # Compatibility (roadmap §12.2): a generation-4 image whose signed record says it cannot mount the current
+    # volume formats is never tried; the refusal is noted once however often the machine starts.
+    manifest = work / "gen4-old.man"
+    subprocess.run(["cargo", "run", "-q", "--locked", "--offline", "-p", "aurora-sign", "--bin", "aurora-update", "--",
+                    "sign-as", seed, "4", a, manifest, "1.1", "1-2"], check=True)
+    subprocess.run(["mcopy", "-o", "-i", esp, manifest, "::/aurora/slots/b.man"], check=True, env=env)
+    subprocess.run(["mcopy", "-o", "-i", esp, a, "::/aurora/slots/b.efi"], check=True, env=env)
+    for _ in range(2):
+        d, _ = boot("booting confirmed A generation 3")
+        assert "inactive B generation 4 refused: it serves an older ABI" in d and "trial B" not in d, d
+
     # A forged proof does not confirm: a generation-4 trial stopped before it proved itself, then a proof
     # written by hand. The trial had its one boot; the confirmed slot starts and the floor stays.
     manifest = work / "gen4.man"
@@ -244,11 +255,12 @@ with tempfile.TemporaryDirectory(prefix="aurora-ab-") as tmp:
             "recovered generation 2 in slot B (boot state missing or stale)",
             "trial of generation 3 in slot A (confirmed: generation 2 in slot B)",
             "confirmed generation 3 in slot A (it proved its health)",
+            "generation 4 in slot B refused: it serves an older ABI than the installed programs may use",
             "trial of generation 4 in slot B (confirmed: generation 3 in slot A)",
             "generation 4 in slot B did not prove its health; kept generation 3 in slot A"]
     it = iter(events)
     assert all(any(e == w for e in it) for w in want), hist  # in this order, other lines between
-    assert events.count(want[-1]) == 1 and events.count(want[1]) == 1, hist
+    assert events.count(want[-1]) == 1 and events.count(want[1]) == 1 and events.count(want[6]) == 1, hist
     print("update history: " + str(len(events)) + " events", flush=True)
 
     # Place a generation-5 manifest beside the wrong same-size image.

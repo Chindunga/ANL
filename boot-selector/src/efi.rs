@@ -2,7 +2,7 @@ extern crate alloc;
 
 use alloc::{vec, vec::Vec};
 use crate::tpm::Floor;
-use aurora_crypto::update::{verify_manifest, Verified, MANIFEST_LEN};
+use aurora_crypto::update::{compatible, verify_header, verify_manifest, Compat, Verified, MANIFEST_MAX};
 use uefi::{boot, cstr16, entry, guid, runtime, system, CStr16, Handle, Status};
 use uefi::proto::{
     console::text::Key,
@@ -132,10 +132,18 @@ fn verified(slot: Slot, key: &[u8; 32]) -> EfiResult<(Identity, Vec<u8>)> {
     let mut fs = boot::get_image_file_system(boot::image_handle()).map_err(|e| e.status())?;
     let mut root = fs.open_volume().map_err(|e| e.status())?;
     let (efi, manifest) = slot.paths();
-    let manifest = read(&mut root, manifest, MANIFEST_LEN)?;
+    let manifest = read(&mut root, manifest, MANIFEST_MAX)?;
     let bytes = read(&mut root, efi, MAX_IMAGE)?;
     let identity = verify_manifest(key, &manifest, &bytes).map_err(|_| Status::SECURITY_VIOLATION)?;
     Ok((identity.into(), bytes))
+}
+
+/// A slot's signed compatibility record (from its manifest alone; None for a version-1 manifest or one
+/// that does not verify, which the full check refuses anyway).
+fn compat_of(slot: Slot, key: &[u8; 32]) -> Option<Compat> {
+    let mut root = esp_root().ok()?;
+    let manifest = read(&mut root, slot.paths().1, MANIFEST_MAX).ok()?;
+    verify_header(key, &manifest).ok()?.1
 }
 
 fn prepare(bytes: Vec<u8>) -> EfiResult<Handle> {
@@ -194,6 +202,14 @@ fn note(args: core::fmt::Arguments<'_>) {
     if let Ok(f) = root.open(HISTORY, FileMode::CreateReadWrite, FileAttribute::empty()) {
         if let Some(mut f) = f.into_regular_file() { let _ = f.write(&out); let _ = f.flush(); }
     }
+}
+
+/// Like `note`, unless the newest line already says this (a refused image stays refused at every start).
+fn note_once(args: core::fmt::Arguments<'_>) {
+    let text = alloc::format!("{args}");
+    let same = esp_root().ok().and_then(|mut r| read(&mut r, HISTORY, 8192).ok())
+        .is_some_and(|old| old.split(|&b| b == b'\n').rfind(|l| !l.is_empty()).is_some_and(|l| l.ends_with(text.as_bytes())));
+    if !same { note(format_args!("{text}")); }
 }
 
 /// Forgets the trial's secret and any proof: a trial gets one chance to prove itself.
@@ -297,7 +313,12 @@ fn select(key: &[u8; 32]) -> EfiResult<()> {
                     id.generation, state.confirmed.generation, state.active));
                 }
             }
-            if state.attempted.is_none_or(|old| id.generation > old.generation) {
+            let fits = compatible(compat_of(state.active, key), compat_of(other, key));
+            if let (Err(why), true) = (fits, state.attempted.is_none_or(|old| id.generation > old.generation)) {
+                // Not tried at all: the trial would run on this system's volumes and programs.
+                say(format_args!("Aurora A/B: inactive {other:?} generation {} refused: {why}", id.generation));
+                note_once(format_args!("generation {} in slot {other:?} refused: {why}", id.generation));
+            } else if state.attempted.is_none_or(|old| id.generation > old.generation) {
                 match prepare(bytes) {
                     Ok(child) => {
                         state.attempted = Some(id);

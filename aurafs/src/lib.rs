@@ -49,6 +49,9 @@ pub const MAGIC: [u8; 8] = *b"AURAFS\0\x01";
 pub const VERSION: u32 = 3;
 /// Opt-in copy-on-write inode trees and persistent extent sharing.
 pub const SHARED_VERSION: u32 = 4;
+/// The oldest format version this build mounts (the newest is `SHARED_VERSION`). System update manifests
+/// carry both, so the boot selector refuses a trial that could not mount the current volumes.
+pub const OLDEST_VERSION: u32 = 1;
 const RECOVERY_BLOCK: u64 = 1;
 pub const JOURNAL_MAGIC: [u8; 8] = *b"AURAJNL1";
 /// Max blocks in one journal transaction (header holds 504 targets).
@@ -444,7 +447,7 @@ impl Super {
         if b[0..8] != MAGIC { return Err(FsError::BadMagic); }
         if rd32(b, 508) != crc32(&b[..508]) { return Err(FsError::Corrupt); }
         let version = rd32(b, 8);
-        if !(1..=SHARED_VERSION).contains(&version) || rd32(b, 12) != BLOCK as u32 { return Err(FsError::BadMagic); }
+        if !(OLDEST_VERSION..=SHARED_VERSION).contains(&version) || rd32(b, 12) != BLOCK as u32 { return Err(FsError::BadMagic); }
         let v2 = version >= 2;
         let mut label = [0u8; 32];
         label.copy_from_slice(&b[72..104]);

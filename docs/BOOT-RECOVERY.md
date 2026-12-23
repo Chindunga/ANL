@@ -45,6 +45,22 @@ Sign the exact EFI bytes to distribute, after Authenticode signing if used.
 The detached manifest binds the generation, payload size, and SHA-256
 digest. The tool does not install an update or change firmware state.
 
+Since 2026-12-23 `sign` writes a version-2 manifest, which also signs a
+compatibility record taken from the tree the tool was built from: the
+console ABI the image serves (1.25 today) and the AuraFS on-disk format
+versions its kernel mounts (1 to 4). `verify` prints it. The selector reads
+version-1 manifests as before, without the check below.
+
+Before it tries a new image, the selector compares the two records. A
+trial runs on the confirmed system's volumes and installed programs, and
+the confirmed system must still run after a fall-back, so the new image
+must serve the same ABI major version and at least the same minor version,
+and must mount every format version the confirmed one mounts. An image
+that does not is never started: the selector says `inactive B generation 4
+refused: <why>`, boots the confirmed slot, and notes the refusal once in
+the update history (Software > History shows it in red). `sign-as` signs a
+chosen record, for testing this.
+
 ## Boot a verified A/B image
 
 The preview selector is a separate EFI executable with a build-time trusted
