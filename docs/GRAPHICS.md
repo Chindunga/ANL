@@ -132,15 +132,25 @@ GPU, and the driver restart and sleep. QEMU is built with virglrenderer and Open
 plus two small patches (`scripts/qemu-patches/`): headless GL without a GPU (Mesa's surfaceless platform, for
 containers and CI runners) and screendumps of a GL scanout.
 
-So far the GPU composes one opaque layer, the screen buffer desktopd composed on the CPU. Next stages:
+**Blending on the GPU (stage 2, 2026-12-23).** virglrenderer 1.0 reads a blit's alpha-blend flag but never acts on
+it, so translucent layers are drawn: a pass-through vertex shader and a fragment shader that samples the layer
+(TGSI text), blend state for premultiplied "over" (`ONE`, `ONE_MINUS_SRC_ALPHA`), no depth, stencil or culling,
+a nearest sampler, and a four-vertex strip written into a vertex buffer with `RESOURCE_INLINE_WRITE`
+(`blend_layer`). Its self-test blends a 32x32 B8G8R8A8 layer (alpha rising left to right, green rising top to
+bottom, so a flip either way shows) over a copy of the base, reads it back and compares every pixel with the same
+blend in software, within 2 per channel. Positions and texture rows are both counted from the bottom, like the
+copy path. Without it the GPU still composes opaque layers, with a warning. Two things learned: virgl refuses
+`FLAG_Y_0_TOP` on a buffer, and QEMU answers OK for a resource virgl refused, after which the whole context
+ignores its commands. So every GPU step is checked by reading back.
 
-1. **Blending on the GPU**: virglrenderer 1.0 ignores a blit's alpha-blend flag, so translucent layers (shadows,
-   the shelf's glass) need draws: shaders, blend state and a vertex buffer, checked by the same kind of self-test
-   against the software blend.
-2. **Windows as GPU layers**: each window body a texture of its own, composed by the GPU in stacking order.
+So far the GPU composes one opaque layer, the screen buffer desktopd composed on the CPU, and the blend path is
+proven but not yet fed. Next stages:
+
+1. **Windows as GPU layers**: each window body a texture of its own, composed by the GPU in stacking order.
    A window that moves is then recomposed by the GPU without desktopd redrawing or copying what lay under it.
    This needs desktopd to hand its surfaces and their places to the driver (the surface contract, roadmap 11.1).
-3. A native GPU (the Haswell bring-up in [NATIVE-GPU.md](NATIVE-GPU.md)) would need the same layer interface
+   Shadows and the shelf's glass then go through the blend path.
+2. A native GPU (the Haswell bring-up in [NATIVE-GPU.md](NATIVE-GPU.md)) would need the same layer interface
    with its own planes or blitter.
 
 ## Plan

@@ -4614,6 +4614,9 @@ def gpu_compose_smoke():
     m = wait_for(r"drivers: started virtio-gpu for (\S+) Virtio GPU[^\n]* as pid (\d+) \(ring 3")
     if not wait_for(r"\[ ok \] virtio-gpu: GPU composition \(virgl context 1\): self-test of two layers passed, read back pixel for pixel"):
         failures.append("gpu: the driver did not compose on the GPU")
+    # Blending on the GPU (shaders, premultiplied alpha): its self-test against the software blend.
+    if not re.search(r"GPU blending \(shaders, premultiplied alpha\) passed its self-test against the software blend", log()):
+        failures.append("gpu: GPU blending did not pass its self-test")
     wait_for(r"virtio-gpu: scanout 0 shows resource 2 \(1280x800 B8G8R8X8\), composed by the GPU from resource 1")
     wait_for(r"\[ ok \] virtio-gpu: 2 scanouts; the desktop is mirrored on scanout 1")
     wait_for("First frame presented")

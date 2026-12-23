@@ -60,6 +60,51 @@ const BIND_SAMPLER_VIEW: u32 = 1 << 3;
 const BIND_SCANOUT: u32 = 1 << 18;
 const FLAG_Y_0_TOP: u32 = 1;
 const VIRGL_CCMD_RESOURCE_COPY_REGION: u32 = 17;
+// The draw path (blending): virgl commands, objects and their handles in our context.
+const B8G8R8A8_UNORM: u32 = 1;
+const R32G32B32A32_FLOAT: u32 = 31;
+const R8_UNORM: u32 = 64;
+const PIPE_BUFFER: u32 = 0;
+const BIND_VERTEX_BUFFER: u32 = 1 << 4;
+const CCMD_CREATE_OBJECT: u32 = 1;
+const CCMD_BIND_OBJECT: u32 = 2;
+const CCMD_SET_VIEWPORT_STATE: u32 = 4;
+const CCMD_SET_FRAMEBUFFER_STATE: u32 = 5;
+const CCMD_SET_VERTEX_BUFFERS: u32 = 6;
+const CCMD_DRAW_VBO: u32 = 8;
+const CCMD_RESOURCE_INLINE_WRITE: u32 = 9;
+const CCMD_SET_SAMPLER_VIEWS: u32 = 10;
+const CCMD_BIND_SAMPLER_STATES: u32 = 18;
+const CCMD_BIND_SHADER: u32 = 31;
+const OBJ_BLEND: u32 = 1;
+const OBJ_RASTERIZER: u32 = 2;
+const OBJ_DSA: u32 = 3;
+const OBJ_SHADER: u32 = 4;
+const OBJ_VERTEX_ELEMENTS: u32 = 5;
+const OBJ_SAMPLER_VIEW: u32 = 6;
+const OBJ_SAMPLER_STATE: u32 = 7;
+const OBJ_SURFACE: u32 = 8;
+const SHADER_VERTEX: u32 = 0;
+const SHADER_FRAGMENT: u32 = 1;
+const H_BLEND: u32 = 1;
+const H_DSA: u32 = 2;
+const H_RAST: u32 = 3;
+const H_VS: u32 = 4;
+const H_FS: u32 = 5;
+const H_VE: u32 = 6;
+const H_SAMPLER: u32 = 7;
+/// The vertex buffer: one quad (4 vertices of position and texture coordinate, 128 bytes).
+const VBUF: u32 = 3;
+/// Self-test: the translucent layer (B8G8R8A8, premultiplied) blended over a copy of the base.
+const T_GLASS: u32 = 13;
+const T_BLEND_OUT: u32 = 14;
+/// Pass-through vertex shader and a fragment shader that samples the layer (TGSI text, as virgl takes it).
+const VS_TEXT: &[u8] = b"VERT\nDCL IN[0]\nDCL IN[1]\nDCL OUT[0], POSITION\nDCL OUT[1], GENERIC[0]\n  0: MOV OUT[0], IN[0]\n  1: MOV OUT[1], IN[1]\n  2: END\n";
+const FS_TEXT: &[u8] = b"FRAG\nPROPERTY FS_COLOR0_WRITES_ALL_CBUFS 1\nDCL IN[0], GENERIC[0], LINEAR\nDCL OUT[0], COLOR\nDCL SAMP[0]\nDCL SVIEW[0], 2D, FLOAT\n  0: TEX OUT[0], IN[0], SAMP[0], 2D\n  1: END\n";
+/// Row order of the draw path, found by the blend self-test (positions and texture rows both counted from the
+/// bottom, like the copy path's coordinates, when true).
+const DRAW_FLIP_POS: bool = true;
+const DRAW_FLIP_TEX: bool = true;
 const QSIZE: u16 = 64;
 
 struct Gpu {
@@ -91,6 +136,10 @@ struct Gpu {
     /// DMA memory for the self-test layers (9 pages), and frames the GPU composed.
     test: (u64, u64),
     composed: u64,
+    /// Where the next word of a virgl command stream goes in the request page.
+    cs: u64,
+    /// The draw path is set up and passed its self-test (GPU blending).
+    blend: bool,
 }
 
 fn fail(what: &str) -> i32 { Line::new().s("[fail] virtio-gpu: ").s(what).say(); 1 }
@@ -387,10 +436,12 @@ impl Gpu {
     fn hdr3d(&self, ty: u32) { self.hdr(ty); self.put(16, CTX); }
 
     /// A 2D texture in the GPU's memory, part of our context.
-    fn create_3d(&mut self, id: u32, w: u32, h: u32, bind: u32) -> bool {
+    fn create_3d(&mut self, id: u32, w: u32, h: u32, bind: u32) -> bool { self.create_res(id, PIPE_TEXTURE_2D, B8G8R8X8_UNORM, w, h, bind) }
+
+    fn create_res(&mut self, id: u32, target: u32, format: u32, w: u32, h: u32, bind: u32) -> bool {
         self.hdr(RESOURCE_CREATE_3D);
-        self.put(24, id); self.put(28, PIPE_TEXTURE_2D); self.put(32, B8G8R8X8_UNORM); self.put(36, bind);
-        self.put(40, w); self.put(44, h); self.put(48, 1); self.put(52, 1); self.put(56, 0); self.put(60, 0); self.put(64, FLAG_Y_0_TOP);
+        self.put(24, id); self.put(28, target); self.put(32, format); self.put(36, bind);
+        self.put(40, w); self.put(44, h); self.put(48, 1); self.put(52, 1); self.put(56, 0); self.put(60, 0); self.put(64, if target == PIPE_BUFFER { 0 } else { FLAG_Y_0_TOP });
         if self.cmd(72, 24) != OK_NODATA { return false; }
         self.hdr3d(CTX_ATTACH_RESOURCE);
         self.put(24, id);
@@ -422,6 +473,100 @@ impl Gpu {
         self.cmd(at as u32, 24) == OK_NODATA
     }
 
+    // A virgl command stream built in the request page, after the SUBMIT_3D header.
+    fn cs_begin(&mut self) { self.hdr3d(SUBMIT_3D); self.cs = 32; }
+    fn w(&mut self, v: u32) { wr32(self.req + self.cs, v); self.cs += 4; }
+    fn wf(&mut self, v: f32) { self.w(v.to_bits()) }
+    fn cs_end(&mut self) -> bool {
+        let n = self.cs;
+        self.put(24, (n - 32) as u32);
+        self.cmd(n as u32, 24) == OK_NODATA
+    }
+    fn op(&mut self, cmd: u32, obj: u32, len: u32) { self.w(cmd | obj << 8 | len << 16) }
+    /// A TGSI shader object: its text, NUL-terminated, in whole words.
+    fn shader(&mut self, handle: u32, ty: u32, text: &[u8]) {
+        let bytes = text.len() as u32 + 1;
+        let words = bytes.div_ceil(4);
+        self.op(CCMD_CREATE_OBJECT, OBJ_SHADER, 5 + words);
+        self.w(handle); self.w(ty); self.w(bytes); self.w(300); self.w(0);
+        for i in 0..words {
+            let mut v = 0u32;
+            for j in 0..4 { let k = (i * 4 + j) as usize; if k < text.len() { v |= (text[k] as u32) << (8 * j); } }
+            self.w(v);
+        }
+    }
+
+    /// The draw path's fixed state: premultiplied "over" blending, no depth or stencil, no culling, the two
+    /// shaders, the vertex layout, a nearest sampler and the vertex buffer.
+    fn draw_setup(&mut self) -> bool {
+        if !self.create_res(VBUF, PIPE_BUFFER, R8_UNORM, 128, 1, BIND_VERTEX_BUFFER) { return false; }
+        self.cs_begin();
+        // Blend: colour = src + dst * (1 - src alpha), for every channel.
+        self.op(CCMD_CREATE_OBJECT, OBJ_BLEND, 11);
+        self.w(H_BLEND); self.w(0); self.w(0);
+        self.w(1 | 1 << 4 | 0x13 << 9 | 1 << 17 | 0x13 << 22 | 0xF << 27);
+        for _ in 0..7 { self.w(0); }
+        self.op(CCMD_CREATE_OBJECT, OBJ_DSA, 5);
+        self.w(H_DSA); self.w(0); self.w(0); self.w(0); self.w(0);
+        self.op(CCMD_CREATE_OBJECT, OBJ_RASTERIZER, 9);
+        self.w(H_RAST); self.w(1 << 1 | 1 << 29); self.wf(1.0); self.w(0); self.w(0); self.wf(1.0); self.w(0); self.w(0); self.w(0);
+        self.op(CCMD_CREATE_OBJECT, OBJ_VERTEX_ELEMENTS, 9);
+        self.w(H_VE);
+        self.w(0); self.w(0); self.w(0); self.w(R32G32B32A32_FLOAT);
+        self.w(16); self.w(0); self.w(0); self.w(R32G32B32A32_FLOAT);
+        self.op(CCMD_CREATE_OBJECT, OBJ_SAMPLER_STATE, 9);
+        self.w(H_SAMPLER); self.w(2 | 2 << 3 | 2 << 6 | 2 << 11); for _ in 0..7 { self.w(0); }
+        for (obj, h) in [(OBJ_BLEND, H_BLEND), (OBJ_DSA, H_DSA), (OBJ_RASTERIZER, H_RAST), (OBJ_VERTEX_ELEMENTS, H_VE)] {
+            self.op(CCMD_BIND_OBJECT, obj, 1); self.w(h);
+        }
+        self.op(CCMD_SET_VERTEX_BUFFERS, 0, 3); self.w(32); self.w(0); self.w(VBUF);
+        self.op(CCMD_BIND_SAMPLER_STATES, 0, 3); self.w(SHADER_FRAGMENT); self.w(0); self.w(H_SAMPLER);
+        if !self.cs_end() { return false; }
+        self.cs_begin();
+        self.shader(H_VS, SHADER_VERTEX, VS_TEXT);
+        self.shader(H_FS, SHADER_FRAGMENT, FS_TEXT);
+        self.op(CCMD_BIND_SHADER, 0, 2); self.w(H_VS); self.w(SHADER_VERTEX);
+        self.op(CCMD_BIND_SHADER, 0, 2); self.w(H_FS); self.w(SHADER_FRAGMENT);
+        self.cs_end()
+    }
+
+    /// A render target (surface) for texture `res` and a sampler view for texture `res`, with our handles for them.
+    fn surface(&mut self, handle: u32, res: u32, format: u32) {
+        self.op(CCMD_CREATE_OBJECT, OBJ_SURFACE, 5); self.w(handle); self.w(res); self.w(format); self.w(0); self.w(0);
+    }
+    fn view(&mut self, handle: u32, res: u32, format: u32) {
+        self.op(CCMD_CREATE_OBJECT, OBJ_SAMPLER_VIEW, 6); self.w(handle); self.w(res); self.w(format); self.w(0); self.w(0); self.w(1 << 3 | 2 << 6 | 3 << 9);
+    }
+
+    /// Blends `w`x`h` pixels of a layer (sampler view `view`, `sw`x`sh`, from (`sx`, `sy`)) over render target
+    /// `surf` (`dw`x`dh`) at (`dx`, `dy`): premultiplied alpha, "over". Screen coordinates, row 0 at the top.
+    #[allow(clippy::too_many_arguments)]
+    fn blend_layer(&mut self, surf: u32, dw: u32, dh: u32, dx: u32, dy: u32, view: u32, sw: u32, sh: u32, sx: u32, sy: u32, w: u32, h: u32) -> bool {
+        let (fdw, fdh, fsw, fsh) = (dw as f32, dh as f32, sw as f32, sh as f32);
+        let x = [2.0 * dx as f32 / fdw - 1.0, 2.0 * (dx + w) as f32 / fdw - 1.0];
+        let mut y = [2.0 * dy as f32 / fdh - 1.0, 2.0 * (dy + h) as f32 / fdh - 1.0];
+        let s = [sx as f32 / fsw, (sx + w) as f32 / fsw];
+        let mut t = [sy as f32 / fsh, (sy + h) as f32 / fsh];
+        if DRAW_FLIP_POS { y = [-y[0], -y[1]]; }
+        if DRAW_FLIP_TEX { t = [1.0 - t[0], 1.0 - t[1]]; }
+        self.cs_begin();
+        self.op(CCMD_SET_FRAMEBUFFER_STATE, 0, 3); self.w(1); self.w(0); self.w(surf);
+        self.op(CCMD_SET_VIEWPORT_STATE, 0, 7); self.w(0);
+        self.wf(fdw / 2.0); self.wf(fdh / 2.0); self.wf(0.5); self.wf(fdw / 2.0); self.wf(fdh / 2.0); self.wf(0.5);
+        self.op(CCMD_SET_SAMPLER_VIEWS, 0, 3); self.w(SHADER_FRAGMENT); self.w(0); self.w(view);
+        // The quad, as a triangle strip: top left, bottom left, top right, bottom right.
+        self.op(CCMD_RESOURCE_INLINE_WRITE, 0, 11 + 32);
+        self.w(VBUF); self.w(0); self.w(0); self.w(0); self.w(0); self.w(0); self.w(0); self.w(0); self.w(128); self.w(1); self.w(1);
+        for (xi, yi) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            self.wf(x[xi]); self.wf(y[yi]); self.wf(0.0); self.wf(1.0);
+            self.wf(s[xi]); self.wf(t[yi]); self.wf(0.0); self.wf(1.0);
+        }
+        self.op(CCMD_DRAW_VBO, 0, 12);
+        self.w(0); self.w(4); self.w(5); self.w(0); self.w(1); self.w(0); self.w(0); self.w(0); self.w(0); self.w(0); self.w(3);
+        self.w(0);
+        self.cs_end()
+    }
+
     /// Sets up GPU composition: our context, the composed screen (with the screen buffer attached as its
     /// layer) and the self-test. On any failure the scanouts show the screen buffer, as without 3D.
     fn compose_setup(&mut self) -> Result<u64, &'static str> {
@@ -438,6 +583,12 @@ impl Gpu {
         if self.cmd(32, 24) != OK_NODATA { return Err("the screen buffer could not join the context"); }
         if !self.create_3d(COMPOSED, self.stride, self.h, BIND_RENDER_TARGET | BIND_SAMPLER_VIEW | BIND_SCANOUT) { return Err("the composed screen could not be made"); }
         self.self_test()?;
+        // Blending (the draw path): its own self-test; without it the GPU still composes opaque layers.
+        self.blend = false;
+        match self.blend_test() {
+            Ok(()) => self.blend = true,
+            Err(e) => Line::new().s("[warn] virtio-gpu: no GPU blending (").s(e).s("); opaque layers only").say(),
+        }
         // The whole screen once; from then on only what changes.
         if !self.submit(&[copy_region(COMPOSED, self.h, 0, 0, RESOURCE, self.h, 0, 0, self.stride, self.h)]) { return Err("the first composition was refused"); }
         self.gpu = true;
@@ -469,6 +620,64 @@ impl Gpu {
         if wrong > 0 {
             Line::new().s("[warn] virtio-gpu: GPU composition self-test: ").u(wrong).s(" of 4096 pixels wrong").say();
             return Err("the GPU composed the self-test wrongly");
+        }
+        Ok(())
+    }
+}
+
+impl Gpu {
+    /// A translucent layer (premultiplied, its alpha rising left to right) blended over a copy of the base on the
+    /// GPU, read back and compared with the same blend in software (within 2 per channel).
+    fn blend_test(&mut self) -> Result<(), &'static str> {
+        let (va, pa) = self.test;
+        let (base, glass, out) = (va, va + 4 * 4096, va + 5 * 4096);
+        // The glass layer: 32x32, alpha = 8x, colours premultiplied.
+        for y in 0..32u32 {
+            for x in 0..32u32 {
+                let a = x * 8;
+                let (r, g, b) = (0xE0 * a / 255, (y * 8) * a / 255, 0x30 * a / 255);
+                wr32(glass + ((y * 32 + x) * 4) as u64, a << 24 | r << 16 | g << 8 | b);
+            }
+        }
+        unsafe { core::ptr::write_bytes(out as *mut u8, 0, 4 * 4096) };
+        if !self.draw_setup() { return Err("the draw state was refused"); }
+        if !(self.create_res(T_GLASS, PIPE_TEXTURE_2D, B8G8R8A8_UNORM, 32, 32, BIND_RENDER_TARGET | BIND_SAMPLER_VIEW)
+            && self.create_3d(T_BLEND_OUT, 64, 64, BIND_RENDER_TARGET | BIND_SAMPLER_VIEW)) { return Err("the blend test layers could not be made"); }
+        if !(self.backing(T_GLASS, pa + 4 * 4096, 32 * 32 * 4) && self.backing(T_BLEND_OUT, pa + 5 * 4096, 64 * 64 * 4)) { return Err("the blend test layers got no memory"); }
+        if !self.transfer(TRANSFER_TO_HOST_3D, T_GLASS, 32, 32) { return Err("the glass layer did not reach the GPU"); }
+        if !self.submit(&[copy_region(T_BLEND_OUT, 64, 0, 0, T_BASE, 64, 0, 0, 64, 64)]) { return Err("the base copy was refused"); }
+        self.cs_begin();
+        self.surface(20, T_BLEND_OUT, B8G8R8X8_UNORM);
+        self.view(40, T_GLASS, B8G8R8A8_UNORM);
+        if !self.cs_end() { return Err("the blend test surfaces were refused"); }
+        if !self.blend_layer(20, 64, 64, T_AT.0, T_AT.1, 40, 32, 32, 0, 0, 32, 32) { return Err("the blend draw was refused"); }
+        if !self.transfer(TRANSFER_FROM_HOST_3D, T_BLEND_OUT, 64, 64) { return Err("the blend result could not be read back"); }
+        // The base as the copy self-test left it in guest memory.
+        let mut wrong = 0u64;
+        let mut first = (0u32, 0u32, 0u32, 0u32);
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let b = rd32(base + ((y * 64 + x) * 4) as u64);
+                let inside = x >= T_AT.0 && x < T_AT.0 + 32 && y >= T_AT.1 && y < T_AT.1 + 32;
+                let want = if inside {
+                    let g = rd32(glass + (((y - T_AT.1) * 32 + x - T_AT.0) * 4) as u64);
+                    let a = g >> 24;
+                    let mut v = 0;
+                    for sh in [0, 8, 16] {
+                        let c = ((g >> sh) & 0xFF) + ((b >> sh) & 0xFF) * (255 - a) / 255;
+                        v |= c.min(255) << sh;
+                    }
+                    v
+                } else { b & 0x00FF_FFFF };
+                let got = rd32(out + ((y * 64 + x) * 4) as u64);
+                let near = [0, 8, 16].iter().all(|sh| (((got >> sh) & 0xFF) as i32 - ((want >> sh) & 0xFF) as i32).abs() <= 2);
+                if !near { if wrong == 0 { first = (x, y, got & 0x00FF_FFFF, want); } wrong += 1; }
+            }
+        }
+        if wrong > 0 {
+            Line::new().s("[warn] virtio-gpu: GPU blend self-test: ").u(wrong).s(" of 4096 pixels off by more than 2; first at ").u(first.0 as u64).s(",").u(first.1 as u64)
+                .s(": got 0x").h(first.2 as u64).s(", want 0x").h(first.3 as u64).say();
+            return Err("the GPU blended the self-test wrongly");
         }
         Ok(())
     }
@@ -525,7 +734,10 @@ fn bring_up(g: &mut Gpu, notify0: u64, mul: u32, first: bool) -> Result<(), &'st
     if let Some((w, h, on)) = shown { l.s("; host display 0 ").u(w as u64).s("x").u(h as u64).s(if on { " enabled" } else { " off" }); }
     l.s("; first frame in ").u(uptime_ms() - t0).s(" ms").say();
     if let Some(ms) = composed {
-        Line::new().s("[ ok ] virtio-gpu: GPU composition (virgl context 1): self-test of two layers passed, read back pixel for pixel; set up in ").u(ms).s(" ms").say();
+        let mut l = Line::new();
+        l.s("[ ok ] virtio-gpu: GPU composition (virgl context 1): self-test of two layers passed, read back pixel for pixel");
+        if g.blend { l.s("; GPU blending (shaders, premultiplied alpha) passed its self-test against the software blend"); }
+        l.s("; set up in ").u(ms).s(" ms").say();
     }
     if first {
         // Monitors connected at start-up: devd decides them as it does monitors plugged in later (they are
@@ -558,7 +770,7 @@ fn main() -> i32 {
     let mut g = Gpu { common, notify, desc: qva, avail: qva + 4096, used: qva + 8192, qphys, size: QSIZE, next: 0, seen: 0,
         req: rva, req_phys: rphys, resp: rva + 4096, resp_phys: rphys + 4096, screen, w, h, stride, device, mirrors: 0,
         on: 0, pending: 0, modes: [(0, 0); 16], ext: 0, ext_x: [0; 16], dark: 0,
-        virgl: false, gpu: false, test: drv::dma(9).unwrap_or((0, 0)), composed: 0 };
+        virgl: false, gpu: false, test: drv::dma(9).unwrap_or((0, 0)), composed: 0, cs: 0, blend: false };
     if let Err(e) = bring_up(&mut g, notify, mul, true) { return fail(e); }
     let (mut updates, mut pixels) = (0u64, 0u64);
     let mut reported = false;
