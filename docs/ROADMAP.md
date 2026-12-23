@@ -506,10 +506,10 @@ System-level priorities are:
 
 ## 12.2 System updates and recovery
 ### Work items
-- [ ] Stage updates before activation.
+- [x] Stage updates before activation.
 - [x] Preserve a known-good bootable system state.
 - [ ] Verify kernel, ABI, driver, and service compatibility.
-- [ ] Add automatic rollback after failed activation or boot.
+- [x] Add automatic rollback after failed activation or boot.
 - [ ] Test power loss and disk-full conditions during updates.
 - [ ] Add graphical update history and recovery.
 - [x] Document recovery media and offline repair.

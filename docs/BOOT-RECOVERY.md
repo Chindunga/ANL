@@ -73,7 +73,7 @@ The output is a new copy; its enrollment verifiers still match the original
 installer's private code files. The final pair is optional. Stage replacement
 EFI and manifest files in the *inactive* slot only, while the ESP is offline.
 Keep the confirmed pair intact. A mismatch or incomplete pair is not booted.
-There is no in-OS update writer or asynchronous health service yet.
+There is no in-OS update writer yet. Health is proved by the trial kernel itself (below).
 
 The TPM counter is the minimum bootable release generation. With no
 matching firmware state, the selector first boots an image at **exactly**

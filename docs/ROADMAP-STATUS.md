@@ -1136,7 +1136,7 @@ The screen-reader item stays open in the roadmap until there is speech output.
 | Staging before activation | Packages: yes. System image: the A/B selector boots a new image only as a trial in the inactive slot ([Boot recovery](BOOT-RECOVERY.md)) |
 | Known-good bootable state | Yes: the confirmed slot stays until a trial is confirmed; the TPM counter stops older images |
 | Compatibility of kernel, ABI, drivers, services | Partly: packages declare `abi`; programs check `abi_minor()`. There is no system-update compatibility manifest |
-| Automatic rollback | Packages: on a failed write or swap. System image: an unconfirmed trial falls back at the next start; there is no automatic health check |
+| Automatic rollback | Packages: on a failed write or swap. System image: yes. A trial that runs healthily for 30 s (root mounted, desktop up, logd, powerd and devd running) writes a proof keyed to a secret only the selector and that boot saw, and confirms itself; one that does not falls back to the confirmed slot at the next start after a 3 s chance to confirm by hand (`kernel/src/trial.rs`, A/B smoke) |
 | Power loss and disk full during updates | Packages: tested (power-cut recovery and fault injection, §8.1). System image: tested in the A/B smoke only for an interrupted confirmation |
 | Graphical update history and recovery | Packages: done (Software > History, `pkg history`). System image: no |
 | Recovery media and offline repair | Documented ([Boot recovery](BOOT-RECOVERY.md#check-or-recover-an-aurafs-image-offline)) |
