@@ -49,12 +49,12 @@ emulation costs. They are not hardware numbers, and are meaningful only next to 
 | `pipe.mbps` | 11 MB/s | 16 MiB through a pipe in 16 KiB writes |
 | `msg.rtt` | 12.5 µs | A 64-byte message to oneself and back |
 | `fault` | 24.6 µs per page | First touch of anonymous memory, 2048 pages |
-| `mmap` | 4.7 ms | Map and unmap 1 MiB. Served by the kernel task (see below) |
+| `mmap` | 55 to 67 µs | Map and unmap 1 MiB, now on the caller's CPU; 4.7 ms through the kernel task before 2026-12-23 (see below) |
 | `service` | 1.5 ms | One call to the system service (the session summary) |
 | `file.write` | 239 KB/s | 32 appends of 7000 bytes to a file in the program's own folder (encrypted). See below |
 | `file.read` | 3.5 GB/s | The same file read through a mapping, every page touched: served from memory |
 | `file.copy` | 4.8 to 5.0 MB/s | That 224 KB file copied whole four times, each copy written and committed to the disk (added 2026-12-23) |
-| `reclaim` | 1.6 µs per page | 8 MiB of touched memory given back with `munmap`, 2.5 GB/s; was 34 µs per page (added 2026-12-23, see below) |
+| `reclaim` | 1.6 to 4 µs per page | 8 MiB of touched memory given back with `munmap`, 1 to 2.5 GB/s; was 34 µs per page (added 2026-12-23, see below) |
 | `boot` | 12.4 s | Kernel uptime at the first frame (firmware time not included) |
 | `mixed.read.idle` | 3.1 ms | A small file read through the system service, nothing else running (median of 40) |
 | `mixed.read.busy` | 12.1 ms | The same read while another process saves 4000-byte files without pause (median of 40) |
@@ -132,8 +132,18 @@ the number, so the search was not the cost. The cost was the wait: `mmap`, `munm
 and page-out are served by the kernel task, once per pass of the desktop loop, and a pass can wait hundreds of
 milliseconds for `desktopd` to draw. While it waits, the loop now also serves every program's memory calls that
 need no file and no new process (`proc::serve_memory_quick`). `reclaim` fell to 1.6 µs a page. `mmap` (a map
-and an unmap of 1 MiB, 200 times while the desktop is idle) stays at about 5.5 ms per pair: there the wait is
-for the kernel task to be scheduled at all, which a system call served on the caller's CPU would remove.
+and an unmap of 1 MiB, 200 times while the desktop is idle) stayed at about 5.5 ms per pair: there the wait was
+for the kernel task to be scheduled at all. Three changes followed:
+
+- When a doorbell ends the kernel task's idle wait (`proc::doze`, `telemetry::halt`), it serves those memory
+  calls before the rest of its pass: 5.5 to 4.0 ms.
+- A lazy anonymous mapping only records a region, so the system call makes it on the caller's CPU.
+- Unmapping or protecting up to 1 MiB in a single-threaded program needs no shootdown (no other CPU holds its
+  translations), so the system call does it too, with a local flush. Larger ranges, and programs with other
+  threads, still go to the kernel task: the work holds the scheduler lock, which every CPU needs to switch
+  tasks, and 8 MiB took 8 ms.
+
+`mmap` fell to 55 to 67 µs per pair, 60 to 70 times faster.
 
 ## Not measured yet
 

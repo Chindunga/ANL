@@ -19,10 +19,13 @@ fn stamp() -> u64 {
 /// the last pass: a request that arrived during the pass is served now, not at the next timer tick.
 pub fn halt() {
     interrupts::disable();
-    if crate::proc::take_bell() { interrupts::enable(); return; }
+    if crate::proc::take_bell() { interrupts::enable(); crate::proc::serve_memory_quick(); return; }
     IDLE_START.store(stamp(), Relaxed);
     interrupts::enable_and_hlt();
     wake();
+    // A program's memory call rang the doorbell: served before the rest of the pass (the pass serves the
+    // requests that need files or new processes, as before).
+    if crate::proc::take_bell() { crate::proc::serve_memory_quick(); }
 }
 
 pub fn wake() {

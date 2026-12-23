@@ -303,7 +303,7 @@ pub fn mark_service(pid: u32) {
 /// waits on a server: the server's answer ends the wait at once instead of at the next timer tick.
 pub fn doze() {
     x86_64::instructions::interrupts::disable();
-    if BELL.swap(false, Ordering::AcqRel) { x86_64::instructions::interrupts::enable(); return; }
+    if BELL.swap(false, Ordering::AcqRel) { x86_64::instructions::interrupts::enable(); serve_memory_quick(); return; }
     // CPU 0 is lent to any ready program while the kernel has nothing to do; the next tick or a doorbell gives it
     // back (`KDOZE` is cleared there and the kernel task outranks everything again).
     if smp::online() > 1 && smp::cpu() == 0 && !PARKING.load(Ordering::Relaxed) {
@@ -315,7 +315,9 @@ pub fn doze() {
     x86_64::instructions::interrupts::enable_and_hlt();
     crate::watchdog::dozed();
     KDOZE.store(false, Ordering::Release);
-    BELL.store(false, Ordering::Release);
+    // A doorbell (a program waiting on a memory call): serve what needs no file or new process now, not after
+    // the rest of the kernel loop's pass (`perfbase` mmap: 5.5 ms a map and unmap before).
+    if BELL.swap(false, Ordering::AcqRel) { serve_memory_quick(); }
 }
 /// Set while the kernel task dozes on CPU 0: user programs may run there meanwhile.
 static KDOZE: AtomicBool = AtomicBool::new(false);
@@ -2128,6 +2130,34 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                     (f.rdi, f.rsi, f.rdx, f.r10, (0, 0))
                 }
             };
+            // A lazy anonymous mapping only records a region (no frame, no file, no TLB flush): made here, on the
+            // caller's CPU, instead of a round trip through the kernel task (`perfbase` mmap: 4 ms a map and unmap).
+            if nr == sysabi::SYS_MMAP && req.2 & (sysabi::MAP_SHM | sysabi::MAP_FILE | sysabi::MAP_HUGE | sysabi::MAP_POPULATE) == 0 {
+                let pages = req.0.div_ceil(4096);
+                f.rax = if committed(&s).saturating_add(pages) > commit_limit() { Errno::NoMem.ret() } else {
+                    match s.tasks[cur].as_mut().unwrap().sp_mut() {
+                        Some(sp) => match sp.mmap_region(pages, req.1 & 2 != 0, paging::Kind::Anon, false, false, Vec::new(), req.4 .1) { Ok(va) => va, Err(e) => e.ret() },
+                        None => Errno::Fault.ret(),
+                    }
+                };
+                return rsp;
+            }
+            // Unmapping or protecting pages of a single-threaded program: no other CPU holds its translations
+            // (switching address spaces drops them), so it is done here with a local flush, as the kernel task
+            // would do it without a shootdown. Up to 1 MiB: this holds the scheduler lock, which every CPU needs to
+            // switch tasks (8 MiB took 8 ms here); larger ranges go to the kernel task.
+            if (nr == sysabi::SYS_MUNMAP || nr == sysabi::SYS_MPROTECT) && req.1 <= 1 << 20 {
+                let g = s.tasks[cur].as_ref().unwrap().group;
+                let alone = s.tasks.iter().flatten().filter(|o| o.group == g && o.state != State::Dead && !o.idle).count() == 1;
+                if alone {
+                    let r = match s.tasks[cur].as_mut().unwrap().sp_mut() {
+                        Some(sp) => { sp.defer = false; if nr == sysabi::SYS_MUNMAP { sp.munmap(req.0, req.1) } else { sp.protect(req.0, req.1, req.2 & sysabi::PROT_WRITE != 0, req.2 & sysabi::PROT_EXEC != 0) } }
+                        None => Err(Errno::Fault),
+                    };
+                    f.rax = match r { Ok(()) => 0, Err(e) => e.ret() };
+                    return rsp;
+                }
+            }
             let t = s.tasks[cur].as_mut().unwrap();
             t.req = (req.0, req.1, req.2, req.3);
             t.req2 = req.4;
