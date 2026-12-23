@@ -61,6 +61,8 @@ impl Remote {
         let t0 = uptime_ms();
         let mut b: Msg = [0; s::MSG_MAX + 4];
         while get!(sink_ack) != seq && uptime_ms() - t0 < 2000 { wait_kernel(10, &mut b); }
+        let took = uptime_ms() - t0;
+        if took > 40 { Line::new().s("mediad: the kernel took ").u(took).s(" ms to answer sound request ").u(op as u64).say(); }
     }
 }
 

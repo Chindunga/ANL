@@ -186,15 +186,21 @@ impl Playback {
             return idle;
         };
         // Sound first, so a stream that starts has its first pages.
+        let t0 = crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
         if let Some(h) = hda.as_deref_mut() { self.move_sound(h, c.ring_wr, c.ring_addr); }
+        let t1 = crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+        if (t1 - t0) * 10 > 40 && self.gap_notes < 6 { self.gap_notes += 1; self.log.push(format!("player: moving sound to the card took {} ms", (t1 - t0) * 10)); }
         if c.sink_seq != self.sink_seen {
             if let Some(h) = hda.as_deref_mut() {
+                let t2 = crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
                 match c.sink_op {
                     ipc::SINK_START => h.start(),
                     ipc::SINK_PAUSE => h.pause(),
                     ipc::SINK_STOP => { h.stop(); self.ring_rd = c.ring_wr; }
                     _ => {}
                 }
+                let t3 = crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+                if (t3 - t2) * 10 > 40 && self.gap_notes < 6 { self.gap_notes += 1; self.log.push(format!("player: sound request {} took {} ms in the driver", c.sink_op, (t3 - t2) * 10)); }
             } else if c.sink_op == ipc::SINK_STOP { self.ring_rd = c.ring_wr; }
             self.sink_seen = c.sink_seq;
         }
