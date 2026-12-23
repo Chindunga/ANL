@@ -216,6 +216,20 @@ The rules are in one pure module, `gfx/src/surfspec.rs`, which the kernel uses a
 
    Not yet: **extended displays**. The virtio-gpu driver shows the desktop on every scanout the host offers,
    mirrored (`userland/src/bin/virtio-gpu.rs`). Extending it would need a desktop larger than the
-   firmware's screen, with per-output placement. **GPU acceleration**: composition stays on the CPU. Only
+   firmware's screen, with per-output placement. The planned design follows the picture's path today:
+   `desktopd` draws into its back canvas (`Desktop::back`, the firmware's size), the kernel pulls the damaged
+   rows into its own copy (`kernel/src/udesk.rs`, `pull`) and writes them to the RAM screen buffer, and the
+   driver copies the damage to resource 1, which scanout 0 shows.
+   1. The kernel allocates the screen buffer, before boot services end, with a row stride of twice the
+      firmware's width, so a second output of up to the same size fits to the right. `fb.w` stays the
+      primary width; only the copy and the driver use the stride.
+   2. The driver backs resource 1 with the whole stride and shows `(0, 0, w, h)` on scanout 0 and
+      `(w, 0, w2, h2)` on an extended output; devd answers `extend` (the default) or `mirror`.
+   3. `desktopd`'s back canvas grows to the total width when an output is added. The desktop keeps two
+      sizes: the primary output, which the menu bar, Dock, notifications and centred sheets use, and the
+      whole desktop, which bounds the pointer, window moves and the wallpaper.
+   4. Tests: the `monitors` suite answers `extend`, checks that output 1 shows wallpaper rather than a copy
+      of output 0, drags a window across the edge and screendumps both outputs. Every other suite keeps
+      the 1280x800 primary output it checks today. **GPU acceleration**: composition stays on the CPU. Only
    the pointer uses a hardware plane (the virtio-gpu cursor). The refresh rate is fixed at 60 Hz and is not
    read from EDID.
