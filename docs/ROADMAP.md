@@ -508,7 +508,7 @@ System-level priorities are:
 ### Work items
 - [x] Stage updates before activation.
 - [x] Preserve a known-good bootable system state.
-- [ ] Verify kernel, ABI, driver, and service compatibility.
+- [x] Verify kernel, ABI, driver, and service compatibility.
 - [x] Add automatic rollback after failed activation or boot.
 - [ ] Test power loss and disk-full conditions during updates.
 - [ ] Add graphical update history and recovery.
