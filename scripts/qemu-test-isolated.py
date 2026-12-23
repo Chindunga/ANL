@@ -4863,6 +4863,158 @@ if os.environ.get("ONLY") == "monitors":
     print_limits(); print("FAILURES:", failures) if failures else print("MONITOR HOT PLUG SMOKE PASSED")
     sys.exit(1 if failures else 0)
 
+class FakeBmc:
+    """A BMC for QEMU's ipmi-bmc-extern, on a Unix socket QEMU connects to (the OpenIPMI "VM" serial protocol):
+    two power-supply bays and three fans whose state the test changes while the guest runs, as a technician
+    pulling and inserting parts would. It answers Get Device ID, Reserve SDR, Get SDR and Get Sensor Reading."""
+    MSG, CMD, ESC = 0xA0, 0xA1, 0xAA
+    def __init__(self, path):
+        import socket, threading
+        self.lock = threading.Lock()
+        # PSU: present, failed, input lost. Fan: raw reading (x50 RPM), None when absent.
+        self.psu = {0x10: [True, False, False], 0x11: [False, False, False]}
+        self.fan = {0x20: 96, 0x21: 100, 0x22: 104}
+        self.sdr = [self.compact(0, 0x10, "PSU1", 1), self.compact(1, 0x11, "PSU2", 2),
+                    self.full(2, 0x20, "FAN1", 1), self.full(3, 0x21, "FAN2", 2), self.full(4, 0x22, "FAN3", 3)]
+        self.asked = 0
+        if os.path.exists(path): os.remove(path)
+        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); self.srv.bind(path); self.srv.listen(1)
+        threading.Thread(target=self.serve, daemon=True).start()
+    @staticmethod
+    def compact(rid, num, name, inst):
+        body = [0x20, 0, num, 0x0A, inst, 0x7F, 0x40, 0x08, 0x6F] + [0] * 17 + [0xC0 | len(name)] + list(name.encode())
+        return [rid & 0xFF, rid >> 8, 0x51, 0x02, len(body)] + body
+    @staticmethod
+    def full(rid, num, name, inst):
+        body = [0x20, 0, num, 0x1D, inst, 0x7F, 0x48, 0x04, 0x01] + [0] * 6 + [0, 18, 0, 0, 50, 0, 0, 0, 0, 0x00] + [0] * 17 + [0xC0 | len(name)] + list(name.encode())
+        return [rid & 0xFF, rid >> 8, 0x51, 0x01, len(body)] + body
+    def serve(self):
+        try:
+            c, _ = self.srv.accept()
+        except OSError:
+            return
+        buf, esc = [], False
+        while True:
+            try: data = c.recv(4096)
+            except OSError: return
+            if not data: return
+            for ch in data:
+                if ch == self.MSG:
+                    if len(buf) >= 4 and sum(buf) & 0xFF == 0:
+                        c.sendall(self.answer(buf[:-1]))
+                    buf = []
+                elif ch == self.CMD: buf = []
+                elif ch == self.ESC: esc = True
+                else:
+                    buf.append(ch & ~0x10 if esc else ch); esc = False
+    def answer(self, m):
+        msg_id, netfn, cmd, data = m[0], m[1] >> 2, m[2], m[3:]
+        cc, out = 0, []
+        with self.lock:
+            self.asked += 1
+            if (netfn, cmd) == (0x06, 0x01): out = [0x20, 0x01, 0x02, 0x10, 0x02, 0x8F, 0x57, 0x01, 0x00, 0x01, 0x00]
+            elif (netfn, cmd) == (0x0A, 0x22): out = [0x01, 0x00]
+            elif (netfn, cmd) == (0x0A, 0x23) and len(data) >= 6:
+                rid, off, cnt = data[2] | data[3] << 8, data[4], data[5]
+                if rid >= len(self.sdr): cc = 0xCB
+                else:
+                    nxt = rid + 1 if rid + 1 < len(self.sdr) else 0xFFFF
+                    out = [nxt & 0xFF, nxt >> 8] + self.sdr[rid][off:off + min(cnt, 16)]
+            elif (netfn, cmd) == (0x04, 0x2D) and data:
+                n = data[0]
+                if n in self.psu:
+                    pres, fail, lost = self.psu[n]
+                    out = [0, 0xC0, (1 if pres else 0) | (2 if fail else 0) | (8 if lost else 0), 0x80]
+                elif n in self.fan:
+                    raw = self.fan[n]
+                    out = [0, 0xE0, 0, 0x80] if raw is None else [raw, 0xC0, 0, 0x80]
+                else: cc = 0xCB
+            else: cc = 0xC1
+        rsp = [msg_id, ((netfn | 1) << 2) | (m[1] & 3), cmd, cc] + out
+        rsp.append(-sum(rsp) & 0xFF)
+        b = bytearray()
+        for x in rsp:
+            if x in (self.MSG, self.CMD, self.ESC): b += bytes([self.ESC, x | 0x10])
+            else: b.append(x)
+        b.append(self.MSG)
+        return bytes(b)
+    def set_psu(self, n, present=None, failed=None, lost=None):
+        with self.lock:
+            s = self.psu[n]
+            if present is not None: s[0] = present
+            if failed is not None: s[1] = failed
+            if lost is not None: s[2] = lost
+    def set_fan(self, n, raw):
+        with self.lock: self.fan[n] = raw
+    def close(self):
+        try: self.srv.close()
+        except OSError: pass
+
+def bmc_smoke():
+    """Redundant power supplies and cooling fans behind a BMC (IPMI over KCS, QEMU's pci-ipmi-kcs with an
+    external BMC played by the test): a power supply put into the empty bay, one losing its input and getting it
+    back, one pulled; a fan stopping, pulled and replaced. devd names the role of each part that arrives."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"BMC workflow did not reach {pat!r}")
+        return m
+    root = "target/bmc-root.img"
+    with open(root, "wb") as image: image.truncate(32 * 1024 * 1024)
+    sock = os.path.abspath("target/bmc.sock")
+    bmc = FakeBmc(sock)
+    q = Qemu("bmc", DISK=root, args=["-chardev", f"socket,id=ipmi0,path={sock},reconnect-ms=1000",
+                                     "-device", "ipmi-bmc-extern,id=bmc0,chardev=ipmi0", "-device", "pci-ipmi-kcs,bmc=bmc0"])
+    try:
+        require(r"drivers: started ipmi for \S+ IPMI KCS system interface \(BMC\) as pid \d+", 0, 240)
+        require(r"ipmi: BMC device 32, firmware 2\.10, IPMI 2\.0, KCS at port", 0, 30)
+        require(r"ipmi: 5 sensor\(s\) in the SDR: 2 power supply, 3 fan", 0, 30)
+        require(r"bmc: \S+: 2 power supply bay\(s\), 3 fan\(s\), served by the ring-3 ipmi driver", 0, 30)
+        require(r"\[warn\] power: 1 of 2 power supplies working; redundancy lost", 0, 10)
+        require(r"\[ ok \] cooling: 3 of 3 fans turning \(FAN1 4800 RPM, FAN2 5000 RPM, FAN3 5200 RPM\)", 0, 10)
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        time.sleep(2)
+        # A second power supply into the empty bay.
+        n = q.mark(); bmc.set_psu(0x11, present=True)
+        require(r"bmc: power supply PSU2 was put in \(working\)", n, 20)
+        require(r"devd: PSU2 put in \(working\): a redundant power supply; binding psu", n, 10)
+        require(r"bmc: power supply PSU2 takes the psu role \(chosen by devd\)", n, 10)
+        require(r"\[ ok \] power: 2 of 2 power supplies working; redundant", n, 10)
+        # PSU1's cord pulled, then put back.
+        n = q.mark(); bmc.set_psu(0x10, lost=True)
+        require(r"\[warn\] bmc: power supply PSU1 has no input power", n, 20)
+        require(r"\[warn\] power: 1 of 2 power supplies working; redundancy lost", n, 10)
+        n = q.mark(); bmc.set_psu(0x10, lost=False)
+        require(r"bmc: power supply PSU1 is working again", n, 20)
+        require(r"\[ ok \] power: 2 of 2 power supplies working; redundant", n, 10)
+        # PSU2 fails, then is pulled out.
+        n = q.mark(); bmc.set_psu(0x11, failed=True)
+        require(r"\[warn\] bmc: power supply PSU2 has failed", n, 20)
+        n = q.mark(); bmc.set_psu(0x11, present=False, failed=False)
+        require(r"\[warn\] bmc: power supply PSU2 was pulled out", n, 20)
+        require(r"\[warn\] power: 1 of 2 power supplies working; redundancy lost", n, 10)
+        # FAN2 stops, is pulled out, and a new one goes in.
+        n = q.mark(); bmc.set_fan(0x21, 0)
+        require(r"\[warn\] bmc: fan FAN2 stopped \(0 RPM\)", n, 20)
+        require(r"\[warn\] cooling: 2 of 3 fans turning \(FAN1 4800 RPM, FAN3 5200 RPM\)", n, 10)
+        n = q.mark(); bmc.set_fan(0x21, None)
+        require(r"\[warn\] bmc: fan FAN2 was pulled out", n, 20)
+        n = q.mark(); bmc.set_fan(0x21, 110)
+        require(r"bmc: fan FAN2 was put in \(working\)", n, 20)
+        require(r"devd: FAN2 put in \(working\): a cooling fan; binding fan", n, 10)
+        require(r"bmc: fan FAN2 takes the fan role \(chosen by devd\)", n, 10)
+        require(r"\[ ok \] cooling: 3 of 3 fans turning \(FAN1 4800 RPM, FAN2 5500 RPM, FAN3 5200 RPM\)", n, 10)
+        print(f"  BMC answered {bmc.asked} IPMI requests")
+        if re.search(r"(?i)panic|page fault in kernel|double fault|\[fail\] ipmi", log()): failures.append("a fault during the BMC test")
+    finally:
+        q.quit()
+        bmc.close()
+
+if os.environ.get("ONLY") == "bmc":
+    bmc_smoke()
+    print_limits(); print("FAILURES:", failures) if failures else print("BMC SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
 if os.environ.get("ONLY") == "sasbay":
     sasbay_smoke()
     print_limits(); print("FAILURES:", failures) if failures else print("SAS BAY SMOKE PASSED")

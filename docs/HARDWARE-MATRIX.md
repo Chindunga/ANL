@@ -28,6 +28,8 @@ firmware quirks or power behaviour. The physical-hardware programme in
 | Intel VT-d IOMMU | Tested (emulated) | `iommu` (`intel-iommu`) | AMD-Vi unsupported |
 | TPM 2.0 (TIS) | Tested (emulated) | `attest`, `fde` (`tpm-tis` + swtpm) | CRB interface unsupported |
 | Display hot plug (HDMI/DisplayPort hot-plug detect) | Tested (emulated) | `monitors` (virtio-gpu output 1 through QEMU's VNC desktop-size requests) | No native Intel/AMD GPU driver, so real connectors are untested |
+| IPMI KCS (BMC): redundant power supplies, fans | Tested (emulated) | `bmc` (`pci-ipmi-kcs` + `ipmi-bmc-extern`, BMC played by the test) | Real BMCs, BT/SSIF interfaces, the System Event Log untested |
+| SFP/SFP+ transceivers | Unsupported | — | No driver for a network card with SFP cages; QEMU emulates none |
 | PCIe hot plug | Tested (emulated) | `hotswap` (NVMe), `sasbay` (MegaRAID and AHCI cards) on `pcie-root-port` | Network and display cards are not hot-plugged |
 | PCIe link inventory | Partially tested | `pcie-links` | Read-only, no link training |
 | USB4 / Thunderbolt / OCuLink | Partially tested | `pcie-links` | Policy and inventory only; no tunnels opened |

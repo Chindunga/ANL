@@ -11,6 +11,7 @@ extern crate alloc;
 mod arch;
 mod trial;
 mod ubay;
+mod usensor;
 mod ata;
 mod drivers;
 mod heap;
@@ -265,11 +266,12 @@ macro_rules! svclog {
 
 /// Signed ring-3 drivers built into the kernel image: they serve the disk the driver store and /bin live on, so
 /// they cannot come from there. Never installed into /bin; only the kernel starts them, for their device.
-static BOOT_DRIVERS: [(&str, &[u8], (u8, u8), &str); 11] = [
+static BOOT_DRIVERS: [(&str, &[u8], (u8, u8), &str); 12] = [
     ("ahci", include_bytes!("../../target/signed/ahci"), (0x01, 0x06), "AHCI SATA controller"),
     ("nvme", include_bytes!("../../target/signed/nvme"), (0x01, 0x08), "NVMe controller"),
     ("megasas", include_bytes!("../../target/signed/megasas"), (0x01, 0x04), "LSI MegaRAID SAS controller"),
     ("hda", include_bytes!("../../target/signed/hda"), (0x04, 0x03), "HD Audio controller"),
+    ("ipmi", include_bytes!("../../target/signed/ipmi"), (0x0C, 0x07), "IPMI KCS system interface (BMC)"),
     ("xhci", include_bytes!("../../target/signed/xhci"), (0x0C, 0x03), "xHCI USB controller"),
     ("ehci", include_bytes!("../../target/signed/ehci"), (0x0C, 0x03), "EHCI USB 2.0 controller"),
     ("uhci", include_bytes!("../../target/signed/uhci"), (0x0C, 0x03), "UHCI USB 1.1 controller"),
@@ -372,6 +374,27 @@ fn start_usb(drivers: &mut udrv::Drivers, hw: &mut hw::Hw, log: &mut dyn FnMut(S
             log(format!("[ ok ] usb: {} {:02x}:{:02x}.{}: {} device(s), served by the ring-3 {} driver ({} ms)", label, bdf.0, bdf.1, bdf.2, h.devices(), name, ms));
             hw.usb.push(h);
         }
+    }
+}
+
+/// Starts the built-in ring-3 platform-management driver for the IPMI system interface the scan left for it,
+/// and watches the BMC's power supplies and fans from then on.
+fn start_bmc(drivers: &mut udrv::Drivers, hw: &mut hw::Hw, log: &mut dyn FnMut(String)) {
+    let Some((name, img, class, desc)) = BOOT_DRIVERS.iter().find(|d| d.0 == "ipmi") else { return };
+    if !hw.pci.iter().any(|d| d.driver == udrv::SENSOR_PENDING) { return; }
+    let elf = match verified(name, img) {
+        Ok(elf) => elf,
+        Err(e) => { log(format!("[FAIL] drivers: built-in {} refused: {}", name, e)); return; }
+    };
+    for (bdf, ms) in drivers.start_builtin(name, elf, *class, desc, udrv::SENSOR_PENDING, &mut hw.pci, log, udrv::sensor_ready) {
+        if !udrv::sensor_ready(bdf) { log(format!("[fail] bmc: the ipmi driver for {:02x}:{:02x}.{} did not report ready", bdf.0, bdf.1, bdf.2)); continue; }
+        let b = usensor::Bmc::new(bdf);
+        let psus = b.parts.iter().filter(|p| p.kind == sysabi::sensor::KIND_PSU).count();
+        log(format!("[ ok ] bmc: {:02x}:{:02x}.{}: {} power supply bay(s), {} fan(s), served by the ring-3 ipmi driver ({} ms)", bdf.0, bdf.1, bdf.2, psus, b.parts.len() - psus, ms));
+        if psus > 0 { log(b.redundancy(sysabi::sensor::KIND_PSU)); }
+        if b.parts.len() > psus { log(b.redundancy(sysabi::sensor::KIND_FAN)); }
+        hw.bmc = Some(b);
+        break;
     }
 }
 
@@ -3392,6 +3415,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     }
     start_sound(&mut drivers, &mut hw, &mut |l| klog!("{}", l));
     start_usb(&mut drivers, &mut hw, &mut |l| klog!("{}", l));
+    start_bmc(&mut drivers, &mut hw, &mut |l| klog!("{}", l));
     start_ps2(&mut drivers, &mut |l| klog!("{}", l));
     start_legacy(&mut drivers, &mut |l| klog!("{}", l));
     start_hostile(&mut drivers, &mut hw.pci, &mut |l| klog!("{}", l));
@@ -3560,6 +3584,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         let now_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
         for x in session.s.host.hw.usb.iter_mut() { for l in x.matching(devd, now_ms) { klog!("{}", l); } }
         sync_displays(devd, now_ms);
+        if let Some(b) = session.s.host.hw.bmc.as_mut() { b.sync(devd, now_ms, &mut |l| klog!("{}", l)); }
         if sync_bays(&mut session.s, rtc::read().epoch(), devd, now_ms) { redraw = Redraw::Full; }
         if trial::pending() {
             if let Some(l) = trial::check(&mut session.s.fs, now_ms, FIRST_FRAME_MS.load(Ordering::Relaxed)) { klog!("{}", l); }

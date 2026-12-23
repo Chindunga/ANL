@@ -1049,6 +1049,8 @@ pub mod drv {
     pub fn usb_register(va: u64) -> bool { syscall(SYS_USB, 0, va) == 0 }
     /// Legacy character devices (printer port, serial port): hands the kernel the `sysabi::chr` mailbox.
     pub fn chr_register(va: u64) -> bool { syscall(SYS_USB, super::sysabi::chr::REGISTER, va) == 0 }
+    /// Platform-management drivers (IPMI): hands the kernel the `sysabi::sensor` mailbox (ABI 1.25).
+    pub fn sensor_register(va: u64) -> bool { syscall(SYS_USB, super::sysabi::sensor::REGISTER, va) == 0 }
     /// Network drivers: hands the kernel the DMA mailbox (`sysabi::nic` layout) it exchanges frames through.
     pub fn nic_register(va: u64) -> bool { syscall(SYS_NIC, 0, va) == 0 }
 

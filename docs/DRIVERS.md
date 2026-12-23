@@ -629,3 +629,45 @@ memory only for the mailbox. COM1 stays the kernel's own log and is not given to
 Limits: one printer port, compatibility mode only (no ECP/EPP, no bidirectional status beyond the five
 status lines), no printer languages or spooling across reboots; one extra serial port at a fixed speed, no
 flow control.
+
+## IPMI (power supplies and fans behind the BMC, ring 3)
+
+`userland/src/bin/ipmi.rs` drives a PCI IPMI system interface in KCS mode (class 0C:07:01), the path a
+server's operating system uses to reach its baseboard management controller (BMC). It is built into the kernel
+image and gets the interface's I/O ports and one page for its sensor mailbox (`sysabi::sensor`, registered
+with `usb` op 2, ABI 1.25).
+
+1. It asks the BMC who it is (Get Device ID).
+2. It walks the BMC's sensor data records (Reserve SDR, then Get SDR in 16-byte pieces, as many BMCs
+   require) and keeps the power-supply sensors (type 08h) and fan sensors (type 04h). Both compact and full
+   records are read, and a fan's reading is converted with the record's M, B and exponents.
+3. Once a second it reads each of those sensors (Get Sensor Reading).
+   - A power supply is *absent* when its presence bit is clear, *failed* when its failure bit is set, and
+     *without input power* when its input-lost bit is set.
+   - A fan is *absent* when its reading is unavailable, and *failed* (stopped) at 0 RPM.
+   - Any change of state, or a fan speed moving by more than a tenth, goes into the table, and the change
+     counter is raised.
+
+The kernel (`kernel/src/usensor.rs`) compares the table with what it knew. It reports a part pulled out,
+failed, or without input power. After each change it reports what is left: "2 of 2 power supplies working;
+redundant", "1 of 2 ...; redundancy lost", or "2 of 3 fans turning". A part put in is offered to devd
+(`part <name> psu|fan <state>`), which answers `bind <name> psu` or `fan` (DAEMONS.md). The kernel checks the
+role against the part. Without devd, or after 10 s of silence, the kernel gives the role itself.
+
+KCS is polled; there are no interrupts or BMC event messages (the System Event Log is not read). Every
+request waits at most 3 s for the BMC. After a failure the interface is put back to idle with the KCS abort
+sequence.
+
+Tested in the `bmc` suite. QEMU's `pci-ipmi-kcs` is connected to `ipmi-bmc-extern`, and the test itself
+plays the BMC on a Unix socket (OpenIPMI's "VM" protocol), with two power-supply bays and three fans. One
+power supply goes into the empty bay, devd gives it the `psu` role, and the server becomes redundant. A
+power supply loses its input and gets it back. One fails and is pulled out. A fan stops, is pulled out, and a
+new one goes in.
+
+Not tested: real BMCs (their SDRs are larger, and some answer only after retries), the BT and SSIF
+interfaces, and ISA KCS without a PCI function. Nothing reaches powerd yet: power-supply redundancy is
+reported, not acted on (no throttling when it is lost).
+
+**SFP and SFP+ transceivers** are not supported. A transceiver's presence and identity (SFF-8472 EEPROM at
+I2C addresses A0h and A2h) are read by the network card it plugs into. None of Aurora's network drivers
+(e1000, RTL8139, virtio-net) drives a card with SFP cages, and QEMU emulates none.

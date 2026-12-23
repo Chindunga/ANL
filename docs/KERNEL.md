@@ -604,6 +604,7 @@ Tested in QEMU:
 - `sasbay`: a disk on QEMU's MegaRAID SAS controller was served at boot. Another disk was plugged in twice with `device_add scsi-hd`: devd chose `sas-disk` each time and the disk was mounted and written. It was ejected and pulled in one round, and pulled while still mounted in the other. The files were on the images afterwards, and `fsck.fat` was clean. Then a MegaRAID card was put into a PCIe hot-plug slot, with a disk added to it after
 it came up (`sasb4`, mounted and written), and ejected with its disk. An AHCI card followed in the same slot
 and was ejected.
+- `bmc`: a BMC played by the test reported power supplies and fans over IPMI. A power supply went into the empty bay (devd gave it the `psu` role, and the server became redundant), lost and regained its input, then failed and was pulled out. A fan stopped, was pulled out and was replaced (role `fan`).
 - `monitors`: a monitor was connected to virtio-gpu's second output twice (1024x768, 800x600) and disconnected each time; devd chose `mirror` and screenshots of that output showed the desktop. A 160x120 monitor was left dark, as devd chose.
 - `hotswap`: an NVMe drive on a `pcie-root-port` was put in, used, ejected with `device_del` and put in again, twice. The files written before each eject were on the image, and `fsck.fat` was clean.
 

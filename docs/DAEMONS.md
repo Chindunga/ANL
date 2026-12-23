@@ -150,3 +150,7 @@ the port daemons itself.
      `display display<N> <W>x<H>`. devd's display table answers `bind display<N> mirror` for a monitor of at
      least 320x200, else `none` (left dark). The kernel accepts only roles it knows (`mirror`). See
      DRIVERS.md, virtio-gpu. Tested in the `monitors` suite.
+   - *devd names the role of server parts put in* (done). When the BMC reports a power supply put into its
+     bay or a fan put into its slot, the kernel sends devd `part <name> psu|fan <state>`. devd's parts table
+     answers `bind <name> psu` or `fan`, and the kernel counts the part toward power redundancy or cooling.
+     See DRIVERS.md, IPMI. Tested in the `bmc` suite. SFP/SFP+ transceivers have no driver (DRIVERS.md).

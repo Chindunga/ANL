@@ -13,6 +13,8 @@ pub struct Hw {
     pub usb: Vec<crate::uusb::Host>,
     /// Storage controllers whose disks can come and go (SATA ports, SAS targets).
     pub bays: Vec<crate::ubay::Bay>,
+    /// The BMC behind an IPMI system interface, read by the ring-3 platform-management driver.
+    pub bmc: Option<crate::usensor::Bmc>,
     pub nic: Option<Net>,
     pub net_log: Vec<String>,
     pub drives: Vec<String>,
@@ -35,7 +37,7 @@ pub fn bring_up(acpi: Option<Acpi>, probe_only: bool, log: &mut dyn FnMut(String
     let mut devs = pci::scan();
     log(format!("[ ok ] PCI: {} functions on {} buses", devs.len(), {
         let mut b: Vec<u8> = devs.iter().map(|d| d.bus).collect(); b.dedup(); b.len() }));
-    let mut hw = Hw { pci: Vec::new(), acpi, usb: Vec::new(), bays: Vec::new(), nic: None, net_log: Vec::new(), drives: Vec::new(), audio: Vec::new(), hda: None, gpu: Vec::new() };
+    let mut hw = Hw { pci: Vec::new(), acpi, usb: Vec::new(), bays: Vec::new(), bmc: None, nic: None, net_log: Vec::new(), drives: Vec::new(), audio: Vec::new(), hda: None, gpu: Vec::new() };
     let disks = Vec::new();
     let mut sound = false;
     let mut usb_pending = false;
@@ -55,6 +57,8 @@ pub fn bring_up(acpi: Option<Acpi>, probe_only: bool, log: &mut dyn FnMut(String
                 d.driver = crate::udrv::BLK_PENDING;
             }
             (0x01, 0x01, _) => { d.driver = "ata-pio"; }
+            // An IPMI system interface (KCS): the BMC's power supplies and fans, read by a ring-3 driver.
+            (0x0C, 0x07, 0x01) => { d.driver = crate::udrv::SENSOR_PENDING; }
             (0x0C, 0x03, 0x30) if !usb_pending => {
                 // Driven by the signed ring-3 xhci driver built into the kernel, started once the other CPUs run.
                 d.driver = crate::udrv::USB_PENDING;

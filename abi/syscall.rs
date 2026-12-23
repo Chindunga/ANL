@@ -10,7 +10,7 @@
 #![allow(clippy::duplicated_attributes)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 24;
+pub const ABI_MINOR: u32 = 25;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -787,8 +787,11 @@ pub const SYS_NIC: u64 = 0x88;
 pub const SYS_BLK: u64 = 0x89;
 /// snd(op, address): sound drivers only. Op 0 registers the driver's DMA mailbox (see `snd`).
 pub const SYS_SND: u64 = 0x8a;
-/// usb(op, address): USB host controller drivers only. Op 0 registers the driver's input and device-list
-/// mailbox (see `usb`); its mass storage goes through a `blk` mailbox registered as well.
+/// usb(op, address): driver mailboxes that are not storage, network or sound. Op 0, from a USB host controller
+/// driver, registers its input and device-list mailbox (see `usb`); its mass storage goes through a `blk`
+/// mailbox registered as well. Op 1 (`chr::REGISTER`), from a legacy character-device driver, registers its
+/// `chr` mailbox. Op 2 (`sensor::REGISTER`, ABI 1.25), from a platform-management driver (IPMI), registers its
+/// `sensor` mailbox.
 pub const SYS_USB: u64 = 0x8b;
 /// pio(port, op, value): drivers only, for the I/O-port BARs of their own device. `op` is the access width in
 /// bytes (1, 2 or 4), plus `PIO_WRITE` to write `value`; a read returns the value, a write 0, and a port the
@@ -878,6 +881,44 @@ pub mod chr {
     pub const LPT_PAPER_OUT: u32 = 1 << 5;
     pub const LPT_ACK_N: u32 = 1 << 6;
     pub const LPT_BUSY_N: u32 = 1 << 7;
+}
+
+/// Layout of the sensor mailbox a platform-management driver (IPMI system interface to the BMC) shares with
+/// the kernel, registered with `usb` op `REGISTER` (ABI 1.25). One page in the driver's DMA memory. The driver
+/// keeps a table of the server's field-replaceable parts it can see (power supplies, fans) with their state,
+/// and raises `O_CHANGES` when anything in it changes; the kernel compares the table with what it knew and
+/// tells devd. Every field is untrusted: kinds and states outside the lists below are ignored, names filtered.
+pub mod sensor {
+    pub const MAGIC: u32 = 0x3153_4E53; // "SNS1"
+    pub const REGISTER: u64 = 2;
+    pub const BYTES: usize = 4096;
+    pub const PAGES: usize = 1;
+    // Kernel-written: MAGIC. Driver-written: READY, COUNT, CHANGES and the table.
+    pub const O_MAGIC: usize = 0;
+    pub const O_READY: usize = 4;
+    pub const O_COUNT: usize = 8;
+    pub const O_CHANGES: usize = 12;
+    pub const TABLE_AT: usize = 64;
+    pub const ENTRY_BYTES: usize = 64;
+    pub const MAX: usize = 48;
+    // One entry: kind (u8), state (u8), sensor number (u8), value (u32 at 4: RPM for a fan, watts for a power
+    // supply, 0 if not read), name (NUL-padded, at 16).
+    pub const E_KIND: usize = 0;
+    pub const E_STATE: usize = 1;
+    pub const E_NUMBER: usize = 2;
+    pub const E_VALUE: usize = 4;
+    pub const E_NAME: usize = 16;
+    pub const NAME_BYTES: usize = 32;
+    pub const KIND_PSU: u8 = 1;
+    pub const KIND_FAN: u8 = 2;
+    /// Not there (pulled out of its bay, or its sensor reports it absent).
+    pub const ST_ABSENT: u8 = 0;
+    /// Present and working.
+    pub const ST_OK: u8 = 1;
+    /// Present but failed (a power supply's failure bit, a fan that stopped).
+    pub const ST_FAILED: u8 = 2;
+    /// A power supply present but without input power (its cord pulled or its feed down).
+    pub const ST_NO_INPUT: u8 = 3;
 }
 
 /// Layout of the mailbox shared between the kernel's file systems and a user-mode
@@ -1204,7 +1245,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_NIC, name: "nic", args: "op, address", class: Class::Driver, who: Who::Driver, about: "register the DMA mailbox of a network driver (op 0)" },
     Sys { nr: SYS_BLK, name: "blk", args: "op, address", class: Class::Driver, who: Who::Driver, about: "register the DMA mailbox of a storage driver (op 0; ABI 1.9)" },
     Sys { nr: SYS_SND, name: "snd", args: "op, address", class: Class::Driver, who: Who::Driver, about: "register the DMA mailbox of a sound driver (op 0; ABI 1.9)" },
-    Sys { nr: SYS_USB, name: "usb", args: "op, address", class: Class::Driver, who: Who::Driver, about: "register the input and device-list mailbox of a USB host controller driver (op 0; ABI 1.9)" },
+    Sys { nr: SYS_USB, name: "usb", args: "op, address", class: Class::Driver, who: Who::Driver, about: "register a driver mailbox: USB host input and device list (op 0; ABI 1.9), character device (op 1), BMC sensors (op 2; ABI 1.25)" },
     Sys { nr: SYS_PIO, name: "pio", args: "port, op, value", class: Class::Driver, who: Who::Driver, about: "read or write one I/O port of the caller's own device (an I/O BAR; ABI 1.9)" },
     Sys { nr: SYS_DRV_PM, name: "drv_pm", args: "op, seq, ok", class: Class::Driver, who: Who::Driver, about: "the driver power contract: 0 take it, 2 poll for a suspend or resume request ((step << 32) | seq, or 0), 1 answer request seq with ok 1 or 0 (ABI 1.20)" },
 ];

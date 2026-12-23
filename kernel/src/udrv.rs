@@ -63,6 +63,8 @@ pub struct Grant {
     /// A legacy character device (printer port or second serial port): no PCI function, eight I/O ports, and
     /// `usb_box` is its `sysabi::chr` mailbox.
     pub chr: bool,
+    /// A platform-management driver (IPMI system interface): `usb_box` is its `sysabi::sensor` mailbox.
+    pub sensor: bool,
     /// The device interrupt the kernel set up for the driver (see `uirq`).
     pub irqs: crate::uirq::Armed,
     probe_base: Option<u64>,
@@ -424,6 +426,40 @@ pub fn chr_with<R>(bdf: (u8, u8, u8), f: impl FnOnce(u64, u32) -> R) -> Option<R
     })
 }
 
+/// Runs `f` on the sensor mailbox of the platform-management driver at `bdf` and its pid.
+pub fn sensor_with<R>(bdf: (u8, u8, u8), f: impl FnOnce(u64, u32) -> R) -> Option<R> {
+    without_interrupts(|| {
+        let g = GRANTS.lock();
+        let g = g.iter().find(|g| g.sensor && (g.bus, g.dev, g.func) == bdf)?;
+        Some(f(g.usb_box?, g.pid))
+    })
+}
+
+/// Whether the platform-management driver at `bdf` registered its mailbox and has read the BMC's sensors.
+pub fn sensor_ready(bdf: (u8, u8, u8)) -> bool {
+    sensor_with(bdf, |b, _| unsafe { core::ptr::read_volatile((b + proc::sysabi::sensor::O_READY as u64) as *const u32) } == 1).unwrap_or(false)
+}
+
+/// `usb` op 2 from a platform-management driver: its `sysabi::sensor` mailbox.
+fn sensor_register(pid: u32, va: u64, log: &mut dyn FnMut(String)) {
+    use proc::sysabi::sensor::*;
+    let is_sensor = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.sensor && g.usb_box.is_none()));
+    let ok = core::cell::Cell::new(false);
+    proc::answer(pid, |sp| {
+        if !is_sensor || va % 4096 != 0 || !sp.dma_contains(va, BYTES as u64) { return (u64::MAX, None); }
+        let Some(base) = sp.translate(va) else { return (u64::MAX, None) };
+        unsafe {
+            core::ptr::write_bytes(base as *mut u8, 0, BYTES);
+            core::ptr::write_volatile((base + O_MAGIC as u64) as *mut u32, MAGIC);
+        }
+        without_interrupts(|| { if let Some(g) = GRANTS.lock().iter_mut().find(|g| g.pid == pid) { g.usb_box = Some(base); } });
+        ok.set(true);
+        (0, None)
+    });
+    if ok.get() { log(format!("[ ok ] drivers: pid {} registered its sensor mailbox (power supplies, fans)", pid)); }
+    else { log(format!("[deny] drivers: pid {} sent an invalid sensor mailbox request", pid)); }
+}
+
 /// `usb` op 1 from a character-device driver: its `sysabi::chr` mailbox.
 fn chr_register(pid: u32, va: u64, log: &mut dyn FnMut(String)) {
     use proc::sysabi::chr::*;
@@ -451,6 +487,7 @@ fn chr_register(pid: u32, va: u64, log: &mut dyn FnMut(String)) {
 fn usb_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
     use proc::sysabi::usb::*;
     if op == proc::sysabi::chr::REGISTER { return chr_register(pid, va, log); }
+    if op == proc::sysabi::sensor::REGISTER { return sensor_register(pid, va, log); }
     // The storage mailbox comes first, so `usb_with` never sees half a driver.
     let is_usb = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.probe_base.is_none() && g.usb_box.is_none() && ((g.usb && g.mailbox.is_some()) || g.ps2)));
     let ok = core::cell::Cell::new(false);
@@ -688,6 +725,8 @@ pub const SND_PENDING: &str = "user-mode sound (starting)";
 pub const USB_PENDING: &str = "user-mode USB (starting)";
 pub const EHCI_PENDING: &str = "user-mode USB 2 (starting)";
 pub const UHCI_PENDING: &str = "user-mode USB 1.1 (starting)";
+/// An IPMI system interface (the BMC) left for the built-in ring-3 platform-management driver.
+pub const SENSOR_PENDING: &str = "user-mode platform management (starting)";
 
 /// A driver the kernel started.
 pub struct Running { pub entry: Entry, pub image: Vec<u8>, pub slot: String, pub pid: u32, pub restarts: u32, pub dev: pci::Dev, pub history: History,
@@ -789,7 +828,7 @@ impl Drivers {
             Err(e) => { log(format!("[warn] native GPU live probe: {}", e)); return; }
         };
         let grant = Grant { pid, bus: dev.bus, dev: dev.dev, func: dev.func, vendor: dev.vendor, device: dev.device,
-            irq: dev.irq, bars: [(0, 0, false); 6], display: false, nic: false, mailbox: None, blk: false, snd: false, usb: false, usb_box: None, ps2: false, chr: false, irqs: crate::uirq::Armed::NONE, probe_base: Some(base) };
+            irq: dev.irq, bars: [(0, 0, false); 6], display: false, nic: false, mailbox: None, blk: false, snd: false, usb: false, usb_box: None, ps2: false, chr: false, sensor: false, irqs: crate::uirq::Armed::NONE, probe_base: Some(base) };
         without_interrupts(|| GRANTS.lock().push(grant));
         self.media = Some(String::from("UEFI boot volume"));
         let entry = Entry { name: NATIVE_PROBE_NAME.into(), file: NATIVE_PROBE_NAME.into(),
@@ -814,7 +853,7 @@ impl Drivers {
             bars[0] = (0x60, 1, false);
             bars[1] = (0x64, 1, false);
             let g = Grant { pid, bus: PS2_BDF.0, dev: PS2_BDF.1, func: PS2_BDF.2, vendor: 0, device: 0, irq: 1, bars, display: false, nic: false, mailbox: None,
-                blk: false, snd: false, usb: false, usb_box: None, ps2: true, chr: false, irqs: crate::uirq::Armed { mode: crate::uirq::Mode::Intx(1), ..crate::uirq::Armed::NONE }, probe_base: None };
+                blk: false, snd: false, usb: false, usb_box: None, ps2: true, chr: false, sensor: false, irqs: crate::uirq::Armed { mode: crate::uirq::Mode::Intx(1), ..crate::uirq::Armed::NONE }, probe_base: None };
             without_interrupts(|| GRANTS.lock().push(g));
             PS2_PID.store(pid, core::sync::atomic::Ordering::Relaxed);
             proc::release(pid);
@@ -827,7 +866,7 @@ impl Drivers {
             let mut bars = [(0u64, 0u64, false); 6];
             bars[0] = (if bdf == LPT_BDF { LPT_PORT } else { COM2_PORT }, 8, false);
             let g = Grant { pid, bus: bdf.0, dev: bdf.1, func: bdf.2, vendor: 0, device: 0, irq: 0, bars, display: false, nic: false, mailbox: None,
-                blk: false, snd: false, usb: false, usb_box: None, ps2: false, chr: true, irqs: crate::uirq::Armed::NONE, probe_base: None };
+                blk: false, snd: false, usb: false, usb_box: None, ps2: false, chr: true, sensor: false, irqs: crate::uirq::Armed::NONE, probe_base: None };
             without_interrupts(|| GRANTS.lock().push(g));
             proc::release(pid);
             d.pid = pid;
@@ -852,7 +891,7 @@ impl Drivers {
             match irqs.mode { crate::uirq::Mode::None => String::from("none available, the driver polls"), m => format!("{}, wakes pid {}", m.label(), pid) }));
         let g = Grant { pid, bus: d.dev.bus, dev: d.dev.dev, func: d.dev.func, vendor: d.dev.vendor, device: d.dev.device, irq: d.dev.irq, bars, display: d.dev.class == 3, nic: d.dev.class == 2, mailbox: None,
             blk: (d.dev.class == 1 && matches!(d.dev.subclass, 4 | 6 | 8)) || (d.dev.class, d.dev.subclass) == (0x0C, 3),
-            snd: (d.dev.class, d.dev.subclass) == (4, 3), usb: (d.dev.class, d.dev.subclass) == (0x0C, 3), usb_box: None, ps2: false, chr: false, irqs, probe_base: None };
+            snd: (d.dev.class, d.dev.subclass) == (4, 3), usb: (d.dev.class, d.dev.subclass) == (0x0C, 3), usb_box: None, ps2: false, chr: false, sensor: (d.dev.class, d.dev.subclass) == (0x0C, 7), irqs, probe_base: None };
         without_interrupts(|| GRANTS.lock().push(g));
         proc::release(pid);
         d.pid = pid;

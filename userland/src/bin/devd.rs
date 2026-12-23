@@ -79,6 +79,25 @@ fn disk(key: &str, bus: &str, mib: &str, model: &str) {
     }
 }
 
+/// Field-replaceable server parts the BMC reports (redundant power supplies, cooling fans): (kind, role, what).
+/// The role is how the kernel counts the part: power supplies toward power redundancy, fans toward cooling.
+const PARTS: &[(&str, &str, &str)] = &[("psu", "psu", "a redundant power supply"), ("fan", "fan", "a cooling fan")];
+
+/// The answer for a part put into a bay or slot: `key` its name ("PSU2"), `kind` psu or fan, `state` as the BMC
+/// reads it (working, failed, without).
+fn part(key: &str, kind: &str, state: &str) {
+    match PARTS.iter().find(|p| p.0 == kind) {
+        Some((_, role, what)) => {
+            Line::new().s("devd: ").s(key).s(" put in (").s(state).s("): ").s(what).s("; binding ").s(role).say();
+            Line::new().s("devd: bind ").s(key).s(" ").s(role).say();
+        }
+        None => {
+            Line::new().s("devd: ").s(key).s(" is a ").s(kind).s(", which has no role").say();
+            Line::new().s("devd: none ").s(key).say();
+        }
+    }
+}
+
 /// What a monitor connected to a display output shows, by its size: (smallest width, smallest height, role,
 /// what it is). The kernel knows one role, "mirror" (the desktop, at the monitor's size or the desktop's,
 /// whichever is smaller); a monitor too small to show anything readable is left dark.
@@ -158,6 +177,11 @@ fn main() -> i32 {
         if t.starts_with("disk ") {
             let _ = w.next();
             if let (Some(key), Some(bus), Some(mib), Some(model)) = (w.next(), w.next(), w.next(), w.next()) { disk(key, bus, mib, model); }
+            continue;
+        }
+        if t.starts_with("part ") {
+            let _ = w.next();
+            if let (Some(key), Some(kind), Some(state)) = (w.next(), w.next(), w.next()) { part(key, kind, state); }
             continue;
         }
         if t.starts_with("display ") {
