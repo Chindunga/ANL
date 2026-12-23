@@ -861,7 +861,8 @@ pub fn abi_query(nr: u64) -> Result<(u32, u32), Errno> { checked(syscall(sysabi:
 pub fn pid() -> u64 { syscall(SYS_PID, 0, 0) }
 pub fn yield_now() { syscall(SYS_YIELD, 0, 0); }
 pub fn sleep(ms: u64) { syscall(SYS_SLEEP, ms, 0); }
-pub fn exit(code: i32) -> ! { syscall(SYS_END, code as u64, 0); loop {} }
+/// Ends this program. The call does not return; the loop asks again rather than spin if it ever did.
+pub fn exit(code: i32) -> ! { loop { syscall(SYS_END, code as u64, 0); } }
 
 /// Small fixed-buffer formatter so programs can print numbers without a heap.
 pub struct Line { buf: [u8; 256], n: usize }
@@ -939,8 +940,7 @@ pub static mut __stack_chk_guard: u64 = 0x2f8a_61c4_d39e_b705;
 #[no_mangle]
 pub extern "C" fn __stack_chk_fail() -> ! {
     syscall(sysabi::SYS_SAY, b"stack smashing detected: the program was stopped\n".as_ptr() as u64, 50);
-    syscall(sysabi::SYS_END, sysabi::EXIT_STACK_SMASH as u64, 0);
-    loop {}
+    loop { syscall(sysabi::SYS_END, sysabi::EXIT_STACK_SMASH as u64, 0); }
 }
 
 /// Calls generated code (a JIT's output) at `code`, which takes nothing and returns an `i32` in `eax`.

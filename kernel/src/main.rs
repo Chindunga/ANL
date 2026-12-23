@@ -4286,13 +4286,14 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                 let us0 = video::pace::now_us();
                 let (cv, rects) = desktop.render(&mut session);
                 fb.present_rects(cv, &rects);
-                video::pace::presented(us0, video::pace::now_us());
+                let us1 = video::pace::now_us();
+                video::pace::presented(us0, us1);
                 surfaces.presented(arch::idt::TICKS.load(Ordering::Relaxed) * 10);
                 let ms = (arch::idt::TICKS.load(Ordering::Relaxed) - t0) * 10;
                 let px: usize = rects.iter().map(|r| (r.2 - r.0) * (r.3 - r.1)).sum();
                 video::stats::add(&video::stats::FRAMES, 1);
                 if px >= fb.w * fb.h { video::stats::add(&video::stats::WHOLE, 1); }
-                if TEST_SERIAL { serial::write_line(&format!("frame: {} ({} ms, {} rect(s), {} kpx)", desktop.status(), ms, rects.len(), px / 1000)); }
+                if TEST_SERIAL { serial::write_line(&format!("frame: {} ({} ms, {} rect(s), {} kpx, {} us)", desktop.status(), ms, rects.len(), px / 1000, us1.saturating_sub(us0))); }
             }
         }
         watchdog::phase(watchdog::MEDIA);

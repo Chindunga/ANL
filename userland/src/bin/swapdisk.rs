@@ -25,7 +25,10 @@ fn main() -> i32 {
     let r0 = mem_stat(STAT_DISK_READS);
     let mut good = true;
     for pg in (0..N).step_by(5) {
-        for w in (0..512).step_by(37) { if w * 8 < MARK.len() { continue; } if unsafe { (p.add(pg * 4096 + w * 8) as *const u64).read_unaligned() } != word(pg, w) { good = false; } }
+        for w in (0..512).step_by(37) {
+            if w * 8 < MARK.len() { continue; }
+            if unsafe { (p.add(pg * 4096 + w * 8) as *const u64).read_unaligned() } != word(pg, w) { good = false; }
+        }
         for (i, b) in MARK.iter().enumerate() { if unsafe { p.add(pg * 4096 + i).read() } != *b { good = false; } }
     }
     ok("contents identical after page-in from disk", good);

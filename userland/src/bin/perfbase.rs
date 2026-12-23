@@ -10,6 +10,9 @@
 //! - `pipe.rtt`: 64 bytes written to a pipe and read back, one process.
 //! - `pipe.mbps`: 16 KiB writes and reads through a pipe, 16 MiB in all.
 //! - `msg.rtt`: a 64-byte message sent to oneself and received.
+//! - `switch`: a 64-byte message to another process (`perfbase pong`) and its answer back: two wake-ups and two
+//!   switches between processes, the scheduler's part of every request to a server.
+//! - `spawn`: starting a program that exits at once (`perfbase exit`) and reaping it, the median of 9.
 //! - `fault`: first touch of an anonymous page (demand paging), per page.
 //! - `zero`: clearing one already-mapped page (the cost of each frame the kernel zeroes).
 //! - `fault.pooled`: the same for 128 pages, with the kernel's zeroed frames ready (after a pause).
@@ -65,6 +68,52 @@ fn rounds(n: u64, mut f: impl FnMut(u64)) -> u64 {
 fn ns(key: &str, milli_ticks: u64, per_us: u64) {
     let v = milli_ticks / per_us; // nanoseconds
     Line::new().s("perf: ").s(key).s(" ").u(v).s(" ns").say();
+}
+
+/// `perfbase pong`: answers every message with the same bytes until it gets "q" (or nothing for 10 s).
+fn pong() -> i32 {
+    let mut buf = [0u8; 132];
+    loop {
+        match msg_recv_wait(&mut buf, 10_000) {
+            Ok((from, n)) => {
+                if n == 1 && buf[4] == b'q' { return 0; }
+                if msg_send(from, &buf[4..4 + n]).is_err() { return 1; }
+            }
+            Err(_) => return 1,
+        }
+    }
+}
+
+/// `switch` and `spawn`: the scheduler's cost of a round trip to another process, and of starting one.
+fn switch(per_us: u64) -> u64 {
+    let mut problems = 0;
+    match spawn_with_args("perfbase", b"pong\0") {
+        Ok(kid) => {
+            let mut buf = [0u8; 132];
+            let mut bad = false;
+            // The first round trip waits for the child to start.
+            if msg_send(kid, &[1u8; 64]).is_err() || msg_recv_wait(&mut buf, 5000).is_err() { bad = true; }
+            if !bad {
+                ns("switch", rounds(1_000, |n| for _ in 0..n {
+                    if msg_send(kid, &[7u8; 64]).is_err() || msg_recv_wait(&mut buf, 1000).map(|x| x.1) != Ok(64) { bad = true; }
+                }), per_us);
+            }
+            let _ = msg_send(kid, b"q");
+            let _ = wait(kid);
+            if bad { problems += 1; Line::new().s("perf: switch: the other process did not answer").say(); }
+        }
+        Err(_) => { problems += 1; Line::new().s("perf: switch: could not start perfbase pong").say(); }
+    }
+    let mut v = [0u64; 9];
+    for x in v.iter_mut() {
+        let c0 = tsc();
+        let ok = spawn_with_args("perfbase", b"exit\0").ok().and_then(|k| wait(k).ok()).is_some_and(|r| r.1 == 0);
+        *x = (tsc() - c0) * 1000;
+        if !ok { problems += 1; Line::new().s("perf: spawn: a start failed").say(); break; }
+    }
+    v.sort_unstable();
+    ns("spawn", v[4], per_us);
+    problems
 }
 
 /// One call to the system service with text arguments; returns the reply length.
@@ -276,10 +325,15 @@ fn files(per_us: u64) -> u64 {
 fn main() -> i32 {
     let mut ab = [0u8; 256];
     let mut a = arg_block(args_into(&mut ab)).0;
-    if a.next() == Some("writer") {
-        let folder = a.next();
-        let ms = a.next().and_then(|m| m.parse().ok()).unwrap_or(2500);
-        return writer(folder, ms);
+    match a.next() {
+        Some("writer") => {
+            let folder = a.next();
+            let ms = a.next().and_then(|m| m.parse().ok()).unwrap_or(2500);
+            return writer(folder, ms);
+        }
+        Some("exit") => return 0,
+        Some("pong") => return pong(),
+        _ => {}
     }
     let per_us = calibrate();
     Line::new().s("perf: tsc ").u(per_us).s(" MHz").say();
@@ -329,6 +383,7 @@ fn main() -> i32 {
         if msg_send(me, &[7u8; 64]).is_err() || msg_recv_wait(&mut buf, 1000).map(|x| x.1) != Ok(64) { bad = true; }
     }), per_us);
     if bad { problems += 1; Line::new().s("perf: msg: a message was lost").say(); }
+    problems += switch(per_us);
 
     // Demand paging: 8 MiB, one write per page.
     const LEN: usize = 8 << 20;

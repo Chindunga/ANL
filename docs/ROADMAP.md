@@ -540,7 +540,7 @@ System-level priorities are:
 
 ### Work items
 - [x] Establish performance baselines before optimization.
-- [ ] Measure boot time, syscall latency, scheduling, memory reclaim, storage, IPC, graphics, and network performance.
+- [x] Measure boot time, syscall latency, scheduling, memory reclaim, storage, IPC, graphics, and network performance.
 - [x] Add extended multi-monitor support.
 - [ ] Evaluate GPU-accelerated composition.
 - [ ] Expand Bluetooth, camera, printing, and peripheral support.
@@ -561,7 +561,7 @@ System-level priorities are:
 - [ ] Run formatting, linting, static analysis, and host tests.
 - [x] Run QEMU boot and integration tests.
 - [x] Preserve logs and test artifacts.
-- [ ] Add regression tests for every fixed defect.
+- [x] Add regression tests for every fixed defect.
 - [ ] Run extended tests on release candidates.
 - [x] Track flaky tests separately from product failures.
 

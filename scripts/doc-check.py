@@ -94,6 +94,27 @@ if "--since" in sys.argv:
     if iface and not any(c.startswith("docs/") for c in changed):
         findings.append(f"interface files changed since {base[:12]} ({', '.join(iface)}) without a change under docs/")
 
+# 7. With --since <commit>: a commit that says it fixes something ("Fix ..." or "Area: fix ...") adds or changes a
+#    test (roadmap §14.1: a regression test for every fixed defect): a host test, a QEMU or A/B suite, the fuzz
+#    crate, the preview tool or the CI workflows. A fix that cannot have one says why in a `No-Test: <reason>` line.
+FIX_SUBJECT = re.compile(r"^([\w./ -]+: )?fix(es)?\b", re.I)
+TEST_PATH = re.compile(r"(^|/)tests?(\.rs|/)|^scripts/(qemu-[\w-]+\.py|test-[\w-]+\.sh)$|^fuzz/|^tools/preview/|^\.github/workflows/")
+def untested_fixes(base):
+    import subprocess
+    out = []
+    log = subprocess.run(["git", "log", "--format=%H%x00%s%x00%b%x01", f"{base}..HEAD"], capture_output=True, text=True).stdout
+    for entry in log.split("\x01"):
+        if not entry.strip(): continue
+        h, subject, body = entry.strip().split("\x00")
+        if not FIX_SUBJECT.search(subject) or re.search(r"^No-Test: \S", body, re.M): continue
+        files = subprocess.run(["git", "show", "--name-only", "--format=", h], capture_output=True, text=True).stdout.split()
+        diff = subprocess.run(["git", "show", "--format=", h], capture_output=True, text=True).stdout
+        if not any(TEST_PATH.search(f) for f in files) and not re.search(r"^\+.*#\[test\]", diff, re.M):
+            out.append(f"{h[:12]} {subject!r} fixes something without a test (add one, or say why in a 'No-Test: <reason>' line)")
+    return out
+if "--since" in sys.argv:
+    findings += untested_fixes(sys.argv[sys.argv.index("--since") + 1])
+
 for f in findings:
     print(f)
 print(f"doc-check: {len(docs)} documents, ABI 1.{minor}, {len(syscalls)} system calls, {len(calls)} shell calls; "

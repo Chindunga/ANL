@@ -7,7 +7,7 @@ pipe.rtt 21806 ns
 pipe.mbps 11 MB/s
 msg.rtt 12481 ns
 fault 24647 ns
-mmap 4727643 ns
+mmap 48909 ns
 service 1541123 ns
 boot 12380 ms
 # added 2026-12-22 from the next run (same build otherwise):
@@ -18,3 +18,17 @@ mixed.read.idle 3076904 ns
 mixed.read.busy 12064770 ns
 mixed.read.worst 21860886 ns
 mixed.write 332 KB/s
+# 2026-12-23: mmap above replaced (served on the caller's CPU since 2026-12-23: 4.7 ms before). Added from the
+# process suite of 2026-12-23, the first run after the collection fix (before it, only `boot` reached
+# perf-latest.txt). `service` is kept at its 2026-12-22 value on purpose: this run measured 5.4 ms, a regression
+# being looked at (docs/PERFORMANCE.md), and recording it would hide it.
+switch 118411 ns
+spawn 129101447 ns
+fault.pooled 4933 ns
+zero 1409 ns
+reclaim 4017 ns
+reclaim.mbps 1019 MB/s
+file.copy 1404 KB/s
+file.sync 32640651 ns
+frame.full 43969000 ns
+frame.part 67233000 ns

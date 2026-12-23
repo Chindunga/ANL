@@ -402,6 +402,7 @@ def host_dns():
 os.makedirs("target/www", exist_ok=True)
 open("target/www/hello.txt", "w").write("Hello from the host web server\n")
 open("target/www/big.bin", "wb").write(os.urandom(32 * 1024))   # for the download under packet loss
+open("target/www/perf.bin", "wb").write(os.urandom(1 << 20))     # for `nettest perf`'s download rate
 www = subprocess.Popen([sys.executable, "-m", "http.server", "8080", "-d", "target/www"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 echo = subprocess.Popen([sys.executable, "-c", "import socket\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\ns.bind(('0.0.0.0',7777))\nwhile True:\n d,a=s.recvfrom(65535); s.sendto(b'echo: '+d,a)"])
@@ -2080,14 +2081,25 @@ def process_smoke():
             require(pat, n)
         # Performance baselines (roadmap §13), after the scheduler measurements so neither disturbs the other:
         # printed, kept in target/perf-latest.txt, compared with the baseline by scripts/perf-compare.py.
-        n = q.mark(); q.run("run perfbase"); require(r"perfbase: done, 0 problems ok", n, 120)
+        pn = q.mark(); q.run("run perfbase"); require(r"perfbase: done, 0 problems ok", pn, 120)
+        # Collected from perfbase's own output: until 2026-12-23 the next step reused its mark, so only the
+        # boot time reached perf-latest.txt and the comparison compared nothing. Too few lines now fail the suite.
+        perf = re.findall(r"perf: ([a-z][\w.]* \d+ [^\s]+)", log()[pn:])
+        if len(perf) < 20: raise RuntimeError(f"perfbase: only {len(perf)} measurement lines")
+        # Where the kernel loop's passes went meanwhile: a service call waits for the loop to reach it.
+        k = q.mark(); q.run("cpu", r"out:   kernel loop \d+ passes")
+        for l in re.findall(r"out:   (kernel loop [^\n]*|service calls [^\n]*)", log()[k:]): print("  cpu: " + l)
         # Roadmap §6.2: children ended in the middle of IPC, pipe writes, shared memory and memory growth; nothing leaks.
         n = q.mark(); q.run("run exitstorm"); require(r"exitstorm: done, 48 children ended mid-operation, 0 leaks", n, 180)
         m = re.search(r"exitstorm: after 48 exits: [^\n]*", log()[n:])
         if m: print("  " + m.group(0))
-        perf = re.findall(r"perf: ([^\n]*)", log()[n:])
         boot = re.search(r"boot: first frame after (\d+) ms", log())
         if boot: perf.append(f"boot {boot.group(1)} ms")
+        # Graphics: the time to draw and present a frame, from the kernel's frame lines over the whole run,
+        # whole-screen frames and partial ones apart (medians, microseconds).
+        frames = [(int(k), int(u)) for k, u in re.findall(r"frame: [^\n]*\(\d+ ms, \d+ rect\(s\), (\d+) kpx, (\d+) us\)", log())]
+        for key, sel in (("frame.full", [u for k, u in frames if k >= 1000]), ("frame.part", [u for k, u in frames if k < 1000])):
+            if len(sel) >= 5: perf.append(f"{key} {sorted(sel)[len(sel) // 2] * 1000} ns")
         for l in perf: print("  perf: " + l)
         with open(os.path.join("target", "perf-latest.txt"), "w") as fh: fh.write("\n".join(perf) + "\n")
         # Reported, not enforced: QEMU timing moves with the host (see docs/PERFORMANCE.md).
@@ -5650,6 +5662,17 @@ if not re.search(r"\[deny\] pid \d+: network call 0xfb outside its system-call f
 if not re.search(r"\[ ok \] net: pid \d+ listening on tcp port 8090 \(connection \d+\)", nt): failures.append("nettest: no log line for the listener")
 if not re.search(r"\[ ok \] net: pid \d+ accepted a connection from 10\.0\.2\.2:\d+ \(connection \d+ on \d+\)", nt): failures.append("nettest: no log line for the accepted connection")
 wait_for(r"\[ ok \] net: closed connection \d+ of ended process \d+", n, 15)
+# Network numbers (roadmap §13): kept in target/perf-main.txt and compared with their own baseline, reported
+# and not enforced like the process suite's.
+n = q.mark(); q.run("run nettest perf")
+if not wait_for(r"nettest: perf done, 0 problems", n, 90): failures.append("nettest perf: " + "; ".join(re.findall(r"perf: net[^\n]*", log()[n:])))
+net_perf = re.findall(r"perf: (net\.[\w.]+ \d+ [^\s]+)", log()[n:])
+for l in net_perf: print("  perf: " + l)
+if net_perf:
+    with open(os.path.join("target", "perf-main.txt"), "w") as fh: fh.write("\n".join(net_perf) + "\n")
+    if os.path.exists("docs/evidence/perf-baseline-main.txt"):
+        cmp = subprocess.run([sys.executable, "scripts/perf-compare.py", "target/perf-main.txt", "docs/evidence/perf-baseline-main.txt"], capture_output=True, text=True)
+        for l in cmp.stdout.splitlines(): print("  " + l)
 q.run("net get 10.0.2.2 8080 /hello.txt", r"out: [^\n]*Hello from the host web server")
 # Roadmap 10.1: TLS 1.3 for programs. tlsget checks the server against the system trust store, which test builds
 # seed with the test certificate authority; a wrong name and an unknown issuer are refused.
@@ -5743,7 +5766,7 @@ if m_lk and m_lk.group(1) != "0":
     failures.append(f"lockcheck: CPU 0 lent {m_lk.group(1)} time(s) with a spin lock held")
 # Damage: by now Terminal has redrawn many times. Some frames must have presented only part of the screen,
 # and desktopd's check (test images) must not have found a change outside what a frame reported.
-partial_frames = [m for m in re.finditer(r"frame: [^\n]*\(\d+ ms, (\d+) rect\(s\), (\d+) kpx\)", log()) if int(m.group(2)) < 1024]
+partial_frames = [m for m in re.finditer(r"frame: [^\n]*\(\d+ ms, (\d+) rect\(s\), (\d+) kpx(?:, \d+ us)?\)", log()) if int(m.group(2)) < 1024]
 if not partial_frames:
     failures.append("damage: no frame presented less than the whole screen")
 for m in re.finditer(r"damage: \d+ pixels changed outside[^\n]*", log()):

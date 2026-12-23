@@ -3225,8 +3225,17 @@ fn core_file(t: &Task) -> Vec<u8> {
     let near = |va: u64| (lo & !0xFFF..hi).contains(&va) || (rsp.saturating_sub(64 << 10)..rsp.saturating_add(1 << 20)).contains(&va);
     let mut keep: Vec<bool> = all.iter().map(|p| near(p.0)).collect();
     let mut n = keep.iter().filter(|&&k| k).count();
-    for k in keep.iter_mut() { if n >= CORE_PAGES { break; } if !*k { *k = true; n += 1; } }
-    if n > CORE_PAGES { let mut extra = n - CORE_PAGES; for k in keep.iter_mut().rev() { if extra == 0 { break; } if *k { *k = false; extra -= 1; } } }
+    for k in keep.iter_mut() {
+        if n >= CORE_PAGES { break; }
+        if !*k { *k = true; n += 1; }
+    }
+    if n > CORE_PAGES {
+        let mut extra = n - CORE_PAGES;
+        for k in keep.iter_mut().rev() {
+            if extra == 0 { break; }
+            if *k { *k = false; extra -= 1; }
+        }
+    }
     let pages = all.iter().zip(&keep).filter(|(_, &k)| k).map(|(&(va, phys, w, x), _)| {
         let mut page = [0u8; 4096];
         unsafe { core::ptr::copy_nonoverlapping(phys as *const u8, page.as_mut_ptr(), 4096) };

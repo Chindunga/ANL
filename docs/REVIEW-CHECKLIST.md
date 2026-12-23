@@ -10,7 +10,8 @@ through the lists and says so in the change.
 - [ ] **Behaviour.** The change does what its description says; the description says what changed for a
       user or a program.
 - [ ] **Tests.** Host tests and the QEMU suites of the touched areas pass. A fixed defect has a test that
-      fails without the fix.
+      fails without the fix. A commit whose subject starts "Fix" needs one, or a `No-Test: <reason>` line
+      (`scripts/doc-check.py --since`, run on every push).
 - [ ] **Errors.** Every failure path returns an error or logs a `[warn]`/`[fail]` line; no `unwrap` on input
       from a process, a device or a disk.
 - [ ] **Bounds.** Buffers, queues, logs and tables that grow with input have a limit, and what happens at the

@@ -59,6 +59,12 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Clippy (correctness and suspicious lints are errors)
         run: cargo clippy --workspace --exclude aurora-kernel -- -A clippy::all -D clippy::correctness -D clippy::suspicious
+      # The ring-3 programs (drivers, daemons, apps) build for their own target; mediad and desktopd for the SSE one.
+      - name: Clippy on the ring-3 programs
+        working-directory: userland
+        run: |
+          cargo clippy --keep-going --release --locked --workspace -- -A clippy::all -D clippy::correctness -D clippy::suspicious
+          cargo clippy --keep-going --release --locked --bin mediad --bin desktopd --target x86_64-aurora-user-sse.json -Zjson-target-spec -- -A clippy::all -D clippy::correctness -D clippy::suspicious
 
   # Roadmap §14.1: known vulnerabilities in dependencies (RustSec), for the host workspace and the ring-3
   # programs. Ignored advisories, each with its reason, are in .cargo/audit.toml and userland/.cargo/audit.toml.
@@ -92,7 +98,7 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-12-20
-          components: rust-src
+          components: rust-src, clippy
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
       - name: Prepare compile-only embedded payload placeholders
@@ -114,6 +120,16 @@ jobs:
             -Zbuild-std=core,alloc \
             -Zbuild-std-features=compiler-builtins-mem \
             -Zjson-target-spec
+      # Roadmap §14.1: the same Clippy gate as the host workspace, on the kernel (test build: its extra code too).
+      - name: Clippy on the kernel (correctness and suspicious lints are errors)
+        run: |
+          cargo clippy --release --locked -p aurora-kernel --features test-serial \
+            --target kernel/x86_64-aurora-uefi.json \
+            --target-dir target/security-kernel-check \
+            -Zbuild-std=core,alloc \
+            -Zbuild-std-features=compiler-builtins-mem \
+            -Zjson-target-spec \
+            -- -A clippy::all -D clippy::correctness -D clippy::suspicious
 
   # Roadmap §14.3: stale references in the documentation (ABI versions, system calls, source paths, the tests
   # security claims name), and interface changes pushed without a docs change.

@@ -12,6 +12,11 @@
 //! `nettest upload <bytes>`: a bulk TCP upload to the harness's sink on 10.0.2.2:7778, which checks every byte.
 //! Here the guest's own TCP (smoltcp, Reno) is the sender: under `net impair` loss it has to retransmit and
 //! cut its window. The upload waits for room with `net_wait` instead of a sleep loop.
+//!
+//! `nettest perf` (roadmap §13): network numbers in `perf: <key> <value> <unit>` lines, against the main test's
+//! host servers through QEMU's user network. `net.udp.rtt`: a 64-byte datagram to the echo server and its answer
+//! back, the median of 40 (timed with the time-stamp counter). `net.http`: a whole small HTTP request (connect,
+//! request, answer, close), the median of 9. `net.tcp.down`: a 1 MiB file read over one TCP connection, KB/s.
 #![no_std]
 #![no_main]
 use aurora_userland::sysabi::*;
@@ -123,6 +128,91 @@ fn upload(total: usize) -> i32 {
     if sent == size && line.starts_with("got ") && line.ends_with(" whole") { 0 } else { 1 }
 }
 
+fn tsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
+
+/// Fetches `path` from the host web server on one connection; returns the bytes received (headers and body)
+/// once the server closes, or None.
+fn http_get(path: &[u8], ready: &mut [NetReady; 1]) -> Option<usize> {
+    let c = net_open("tcp", "10.0.2.2", 8080).ok()?;
+    if wait_open(c, 5000) != NetState::Open { let _ = net_close(c); return None; }
+    let mut req = [0u8; 128];
+    let parts: [&[u8]; 3] = [b"GET ", path, b" HTTP/1.0\r\nHost: 10.0.2.2\r\n\r\n"];
+    let mut n = 0;
+    for p in parts { req[n..n + p.len()].copy_from_slice(p); n += p.len(); }
+    let mut sent = 0;
+    let t0 = uptime_ms();
+    while sent < n && uptime_ms() - t0 < 5000 {
+        match net_send(c, &req[sent..n]) { Ok(0) => { let _ = net_wait(&[c], false, true, 1000, ready); } Ok(k) => sent += k, Err(_) => break }
+    }
+    let mut buf = [0u8; 8000];
+    let mut got = 0usize;
+    let mut done = false;
+    while sent == n && uptime_ms() - t0 < 30_000 {
+        match net_recv(c, &mut buf) {
+            Ok((0, NetState::Open)) => { let _ = net_wait(&[c], true, false, 2000, ready); }
+            Ok((k, NetState::Open)) => got += k,
+            Ok((k, _)) => { got += k; done = true; break; }
+            Err(_) => break,
+        }
+    }
+    let _ = net_close(c);
+    done.then_some(got)
+}
+
+fn perf() -> i32 {
+    let none = NetReady { conn: NetConn(0), read: false, write: false, gone: false };
+    let mut ready = [none; 1];
+    // TSC ticks per microsecond, against the kernel's millisecond clock.
+    let m0 = uptime_ms(); while uptime_ms() == m0 { core::hint::spin_loop(); }
+    let (m1, c1) = (uptime_ms(), tsc());
+    while uptime_ms() < m1 + 300 { core::hint::spin_loop(); }
+    let per_us = ((tsc() - c1) / ((uptime_ms() - m1) * 1000)).max(1);
+    let mut problems = 0;
+    match net_open("udp", "10.0.2.2", 7777) {
+        Ok(c) => {
+            let mut v = [0u64; 40];
+            let mut b = [0u8; 256];
+            let mut lost = 0;
+            for x in v.iter_mut() {
+                let c0 = tsc();
+                let _ = net_send(c, &[0x61u8; 64]);
+                let t0 = uptime_ms();
+                *x = u64::MAX;
+                while uptime_ms() - t0 < 1000 {
+                    match net_recv(c, &mut b) {
+                        Ok((0, _)) => { let _ = net_wait(&[c], true, false, 1000, &mut ready); }
+                        Ok(_) => { *x = (tsc() - c0) / per_us; break; }
+                        Err(_) => break,
+                    }
+                }
+                if *x == u64::MAX { lost += 1; }
+            }
+            v.sort_unstable();
+            Line::new().s("perf: net.udp.rtt ").u(v[20] * 1000).s(" ns").say();
+            if lost > 4 { problems += 1; Line::new().s("perf: net.udp: ").u(lost).s(" of 40 echoes lost").say(); }
+            let _ = net_close(c);
+        }
+        Err(e) => { problems += 1; Line::new().s("perf: net.udp: open failed: ").s(e.text()).say(); }
+    }
+    let mut v = [0u64; 9];
+    for x in v.iter_mut() {
+        let c0 = tsc();
+        *x = if http_get(b"/hello.txt", &mut ready).is_some() { (tsc() - c0) / per_us } else { problems += 1; u64::MAX };
+    }
+    v.sort_unstable();
+    Line::new().s("perf: net.http ").u(v[4] * 1000).s(" ns").say();
+    let t0 = tsc();
+    match http_get(b"/perf.bin", &mut ready) {
+        Some(n) if n >= 1 << 20 => {
+            let us = ((tsc() - t0) / per_us).max(1);
+            Line::new().s("perf: net.tcp.down ").u(n as u64 * 1000 / us).s(" KB/s").say();
+        }
+        got => { problems += 1; Line::new().s("perf: net.tcp.down: got ").u(got.unwrap_or(0) as u64).s(" bytes of 1 MiB").say(); }
+    }
+    Line::new().s("nettest: perf done, ").u(problems).s(" problems").say();
+    if problems == 0 { 0 } else { 1 }
+}
+
 fn wait() -> i32 {
     let none = NetReady { conn: NetConn(0), read: false, write: false, gone: false };
     let mut out = [none; 8];
@@ -182,6 +272,7 @@ fn main() -> i32 {
         Some("v6") => return v6(),
         Some("wait") => return wait(),
         Some("upload") => return upload(words.next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(65536)),
+        Some("perf") => return perf(),
         _ => {}
     }
     // TCP: an HTTP request to the host web server, read to the end.
@@ -202,7 +293,11 @@ fn main() -> i32 {
             let t0 = uptime_ms();
             while uptime_ms() - t0 < 5000 {
                 match net_recv(c, &mut got[n..]) {
-                    Ok((k, st)) => { n += k; last = st; if st == NetState::Eof || st == NetState::Closed || n == got.len() { break; } if k == 0 { sleep(10); } }
+                    Ok((k, st)) => {
+                        n += k; last = st;
+                        if st == NetState::Eof || st == NetState::Closed || n == got.len() { break; }
+                        if k == 0 { sleep(10); }
+                    }
                     Err(_) => break,
                 }
             }

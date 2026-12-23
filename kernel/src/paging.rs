@@ -1015,7 +1015,10 @@ impl Space {
     /// In-memory swapped pages (address, data), at most `max`, for writing to disk.
     pub fn ram_entries(&self, max: usize) -> Vec<(u64, Vec<u8>)> {
         let mut out = Vec::new();
-        for (va, s) in &self.swapped { if out.len() >= max { break; } if let Slot::Ram(d) = s { out.push((*va, d.clone())); } }
+        for (va, s) in &self.swapped {
+            if out.len() >= max { break; }
+            if let Slot::Ram(d) = s { out.push((*va, d.clone())); }
+        }
         out
     }
     /// True if the page at `va` is still the same in-memory entry (`data`).

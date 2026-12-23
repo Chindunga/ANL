@@ -7,8 +7,10 @@ the numbers today, and what the measurements already changed.
 
 | Tool | What it measures | Where it runs |
 |---|---|---|
-| `perfbase` | System call, yield, pipe round trip and throughput, message round trip, demand-paging fault, mmap and unmap, one call to the system service, file appends and mapped reads in AuraFS | Process suite (`scripts/qemu-test.py`, workflow `process`), or `run perfbase` in a terminal |
+| `perfbase` | System call, yield, pipe round trip and throughput, message round trip to itself and to another process (`switch`), starting a program (`spawn`), demand-paging fault, mmap and unmap, one call to the system service, file appends and mapped reads in AuraFS | Process suite (`scripts/qemu-test.py`, workflow `process`), or `run perfbase` in a terminal |
 | Boot line | `boot: first frame after N ms of kernel uptime` on the serial log, every boot | Every suite |
+| Frame lines | Test builds log each frame with the time to draw and present it in microseconds; the process suite takes the medians of whole-screen frames (`frame.full`) and partial ones (`frame.part`) over its run | Process suite |
+| `nettest perf` | `net.udp.rtt` (a datagram to the host's echo server and back, median of 40), `net.http` (a whole small HTTP request, median of 9), `net.tcp.down` (1 MiB over one connection) | Main suite, against QEMU's user network; written to `target/perf-main.txt` and compared with [`docs/evidence/perf-baseline-main.txt`](evidence/perf-baseline-main.txt) |
 | `schedbench` | Scheduler scale and fairness (1 to 32 programs), nice shares, wake-up latency idle and loaded, start-and-reap cost and leaks | Process suite; numbers in [ROADMAP-STATUS](ROADMAP-STATUS.md#phase-1-62--scheduler-and-process-lifecycle) |
 | `iotest` | Block cache hits, misses and read-ahead use for a file read twice | Storage suites |
 | Player lines | Frames presented and dropped, presentation delay, A/V skew | Player suite (`boot1`) |
@@ -59,12 +61,36 @@ emulation costs. They are not hardware numbers, and are meaningful only next to 
 | `file.sync` | 11 ms | `sync` after a 4000-byte save, every volume flushed to its disk, median of 9 (added 2026-12-23) |
 | `reclaim` | 1.6 to 4 µs per page | 8 MiB of touched memory given back with `munmap`, 1 to 2.5 GB/s; was 34 µs per page (added 2026-12-23, see below) |
 | `boot` | 12.4 s | Kernel uptime at the first frame (firmware time not included) |
+| `switch` | 118 µs | A 64-byte message to another process and its answer (added 2026-12-23): two wake-ups and two switches, against 16 µs for a message to oneself |
+| `spawn` | 129 ms | Starting `perfbase exit` (a 57 KiB program) and reaping it, median of 9 (added 2026-12-23). schedbench's 10 KiB child takes 52 ms; where the time goes (loading, the signature check, the address space) is not measured yet |
+| `frame.full` | 44 ms | Drawing and presenting a whole-screen frame, median over the process suite (added 2026-12-23) |
+| `frame.part` | 67 ms | The same for frames that change part of the screen. Slower than whole frames in this suite: most are Terminal redraws, which draw the window body again (see "Frames and the network path") |
+| `net.udp.rtt` | 67 ms | Added 2026-12-23, main suite. Far more than the emulated network needs: see below |
+| `net.http` | 210 ms | A small HTTP request: connect, request, answer, close |
+| `net.tcp.down` | 46 KB/s | 1 MiB over one TCP connection: about 170 ms per 8 KB read |
 | `mixed.read.idle` | 3.1 ms | A small file read through the system service, nothing else running (median of 40) |
 | `mixed.read.busy` | 12.1 ms | The same read while another process saves 4000-byte files without pause (median of 40) |
 | `mixed.read.worst` | 21.9 ms | The slowest of those 40 |
 | `mixed.write` | 332 KB/s | What the writer stored meanwhile |
 
 ## What the measurements changed
+
+**The comparison compared nothing (found 2026-12-23).** The process suite took the `perf:` lines from the log
+after a mark that the next step (`exitstorm`, added later) moved. From then on `target/perf-latest.txt` held only
+the boot time, and `perf-compare.py` reported every other measurement as missing, which nobody read because the
+comparison does not fail the suite. The lines are now taken right after perfbase, and fewer than 20 fail the
+suite. The first run after the fix found a real regression (next paragraph).
+
+**A service call takes 3.5 times as long as on 2026-12-22.** `service` measured 5.4 ms against the 1.5 ms
+baseline; runs earlier on 2026-12-23 gave 3.2 and 3.9 ms. The call measured is `here`, which does no work, so
+the time is the wait for the kernel task's loop to reach the call: a call is served once per pass, and passes
+grew as work moved through the loop. The process suite now prints the loop's statistics (`cpu`) after perfbase
+to show where a pass goes. The baseline keeps 1.5 ms so the comparison goes on reporting it.
+
+**The network path is slow.** A datagram to the host and back takes 67 ms, against well under a millisecond for
+QEMU's user network itself, and a TCP download reads 8 KB per 170 ms. Each step of a program's network call
+(the call to the kernel, the message to netd, netd's answer, the wake-up of the waiting program) waits for a
+pass of the kernel loop or a timer tick. This is the next thing to measure inside, call by call.
 
 **Requests wait for the kernel task's next turn, not for the timer.** Memory requests (mmap, munmap,
 mprotect, heap growth, shared memory), spawn, threads, msync and every call to the system service are served
