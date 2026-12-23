@@ -1759,7 +1759,18 @@ def app_permissions_smoke():
         q.mon("sendkey tab", 0.3); q.mon("sendkey tab", 0.3)
         require(r"software: history, [1-9]\d* entr", n)
         time.sleep(0.5); q.shot("software-history")
+        # Recovery from Software: an update installed from a file keeps the version it replaced, and the
+        # app's sheet rolls back to it.
         focus_term()
+        q.run("install /System/Library/Testing/appdemo-1.1.0.aap", r"out: [^\n]*installed appdemo 1\.1\.0")
+        n = q.mark(); q.run("open Software"); require(r"wm: focus Software|wm: open Software", n)
+        q.click(395, 154); time.sleep(0.5)
+        n = q.mark(); q.click(630, 205); require(r"software: details appdemo", n)
+        time.sleep(0.5); q.shot("software-rollback")
+        n = q.mark(); q.click(536, 576); require(r"software: appdemo rolled back from 1\.1\.0 to 1\.0\.0", n)
+        n = q.mark(); q.click(607, 154); require(r"software: history, [1-9]\d* entr", n)
+        focus_term()
+        q.run("pkg history", r"out: [^\n]*alice  rollback  appdemo 1\.0\.0  ok")
         q.run("look ~/Applications", r"out: [^\n]*appdemo\.app")
     finally:
         q.quit()

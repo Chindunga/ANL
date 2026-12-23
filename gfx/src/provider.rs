@@ -136,6 +136,8 @@ pub struct PkgRow {
     pub update: bool, pub source: String,
     /// Who signed it: "AuroraOS" or the developer's display name and id.
     pub signer: String,
+    /// The earlier version kept with the installed one, which a rollback returns to ("" when none is kept).
+    pub previous: String,
 }
 
 /// A held app request waiting for the person at the screen.
@@ -161,6 +163,8 @@ pub trait Provider {
     fn pkg_install(&mut self, _name: &str, _system: bool) -> Result<String, String> { Err(String::from("not supported")) }
     fn pkg_install_file(&mut self, _path: &str, _system: bool) -> Result<String, String> { Err(String::from("not supported")) }
     fn pkg_remove(&mut self, _name: &str) -> Result<String, String> { Err(String::from("not supported")) }
+    /// Goes back to the version kept with the installed one (`pkg rollback`).
+    fn pkg_rollback(&mut self, _name: &str) -> Result<String, String> { Err(String::from("not supported")) }
     /// Reads a package file for the install sheet (signature is checked again at install).
     fn package_at(&mut self, _path: &str) -> Result<PkgRow, String> { Err(String::from("not a package")) }
     fn pending_prompt(&mut self) -> Option<PromptReq> { None }

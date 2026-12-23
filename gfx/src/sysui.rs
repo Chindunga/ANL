@@ -387,6 +387,8 @@ pub fn soft_go(w: f32, h: f32) -> Rect { Rect::new(w - 16.0 - 120.0, h - 52.0, 1
 pub fn soft_scope_y(h: f32) -> f32 { h - 104.0 }
 pub fn soft_scope(i: usize, h: f32) -> Rect { Rect::new(24.0 + i as f32 * 140.0, soft_scope_y(h), 132.0, 28.0) }
 pub fn soft_open(h: f32) -> Rect { Rect::new(16.0, h - 52.0, 100.0, 36.0) }
+/// "Roll back to <version>" on the sheet of an installed package that keeps an earlier version.
+pub fn soft_rollback(h: f32) -> Rect { Rect::new(126.0, h - 52.0, 160.0, 36.0) }
 /// The search field and the sort switch, right of the tabs.
 pub fn soft_search(w: f32) -> Rect { Rect::new(w - 16.0 - 104.0 - 8.0 - 170.0, TITLE_H + 4.0, 170.0, 28.0) }
 pub fn soft_sort(w: f32) -> Rect { Rect::new(w - 16.0 - 104.0, TITLE_H + 4.0, 104.0, 28.0) }
@@ -562,6 +564,7 @@ fn sheet(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, d: &PkgRow, admin: bool,
         f.draw(cv, Face::Regular, T_BODY, 24.0, y + 14.0, &format!("Installed: version {} {}", v, if *sys { "for everyone" } else { "for you" }), pal.ink2, 1.0, 0.0);
     }
     if d.installed.is_some() && !d.tool { button(cv, f, soft_open(h), "Open", false, false, acc, pal); }
+    if d.installed.is_some() && !d.previous.is_empty() { button(cv, f, soft_rollback(h), &format!("Roll back to {}", d.previous), false, false, acc, pal); }
     button(cv, f, soft_cancel(w, h), "Cancel", false, false, acc, pal);
     let go = match (&d.installed, d.update) { (None, _) => "Install", (Some(_), true) => "Update", (Some(_), false) => "Remove" };
     button(cv, f, soft_go(w, h), go, go != "Remove", false, acc, pal);
@@ -765,7 +768,7 @@ mod tests {
     fn software_lists_search_sort_and_count_updates() {
         let row = |name: &str, title: &str, summary: &str, installed: bool, update: bool| PkgRow {
             name: name.into(), title: title.into(), summary: summary.into(), version: "1.1".into(), tool: false, perms: 0, requires: alloc::vec![],
-            installed: installed.then(|| (String::from("1.0"), false)), update, source: String::new(), signer: String::new() };
+            installed: installed.then(|| (String::from("1.0"), false)), update, source: String::new(), signer: String::new(), previous: String::new() };
         let mut s = SoftState::default();
         s.rows = alloc::vec![row("viewer", "Viewer", "Shows pictures", true, false), row("appdemo", "App Demo", "A sample app", false, false),
             row("notes2", "Notebook", "Writes notes", true, true), row("zip", "Zipper", "Packs files into a picture archive", true, true)];

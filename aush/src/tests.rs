@@ -545,7 +545,16 @@ fn package_updates_use_deltas_and_roll_back() {
     assert_eq!(s.app_manifest("viewer").unwrap().version, (1, 1, 0));
     assert_eq!(s.fs.read_file(&Cred::KERNEL, "/Applications/viewer.app/Contents/package").unwrap(), v2);
     assert!(text(&s.exec("pkg update viewer")).contains("up to date"));
-    // Rollback returns to 1.0.0, and again to 1.1.0.
+    // Software shows the kept version, and its Roll back button does what `pkg rollback` does.
+    let kept = |s: &mut Session<_, _>| s.software_rows().into_iter().find(|r| r.name == "viewer").map(|r| r.previous).unwrap();
+    assert_eq!(kept(&mut s), "1.0.0");
+    let t = aurora_gfx::provider::Provider::pkg_rollback(&mut s, "viewer").unwrap();
+    assert!(t.contains("viewer rolled back from 1.1.0 to 1.0.0"), "{t}");
+    assert_eq!(s.app_manifest("viewer").unwrap().version, (1, 0, 0));
+    assert_eq!(kept(&mut s), "1.1.0");
+    assert!(text(&s.exec("pkg history")).contains("rollback  viewer 1.0.0  ok"));
+    // Rollback from the shell goes forward again, and back once more.
+    assert!(text(&s.exec("pkg rollback viewer")).contains("from 1.0.0 to 1.1.0"));
     let t = text(&s.exec("pkg rollback viewer"));
     assert!(t.contains("viewer rolled back from 1.1.0 to 1.0.0"), "{t}");
     assert_eq!(s.app_manifest("viewer").unwrap().version, (1, 0, 0));

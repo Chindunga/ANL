@@ -58,16 +58,18 @@ fn main() {
     let pk = sign::public_of(&seed);
     fs::write(kd.join("signing.pub"), pk).expect("write public key");
     for p in &a[3..] {
-        // `app:<manifest>:<elf>` builds and signs an app package named after its manifest.
+        // `app:<manifest>:<elf>[:<file>]` builds and signs an app package, written as `<file>.aap` (by default
+        // the manifest's name; another file name keeps a second version of the same app beside the first).
         if let Some(spec) = p.strip_prefix("app:") {
-            let (m, e) = spec.split_once(':').unwrap_or_else(|| { eprintln!("aurora-sign: app:<manifest>:<elf>"); exit(2) });
+            let (m, rest) = spec.split_once(':').unwrap_or_else(|| { eprintln!("aurora-sign: app:<manifest>:<elf>[:<file>]"); exit(2) });
+            let (e, file) = match rest.split_once(':') { Some((e, f)) => (e, Some(f)), None => (rest, None) };
             let manifest = fs::read_to_string(m).unwrap_or_else(|e| { eprintln!("aurora-sign: {}: {}", m, e); exit(1) });
             let elf = fs::read(e).unwrap_or_else(|x| { eprintln!("aurora-sign: {}: {}", e, x); exit(1) });
             let parsed = apppkg::parse_manifest(manifest.as_bytes()).unwrap_or_else(|e| { eprintln!("aurora-sign: {}: {}", m, e); exit(1) });
             let body = apppkg::build(&manifest, &elf).unwrap_or_else(|e| { eprintln!("aurora-sign: {}", e); exit(1) });
             let signed = sign::sign_program(&seed, &parsed.name, &body);
             assert!(apppkg::open(&pk, &signed).is_ok());
-            fs::write(od.join(format!("{}.aap", parsed.name)), &signed).expect("write signed package");
+            fs::write(od.join(format!("{}.aap", file.unwrap_or(&parsed.name))), &signed).expect("write signed package");
             continue;
         }
         let path = Path::new(p);

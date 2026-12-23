@@ -1879,6 +1879,7 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
         self.install_package(&file, system, &p).map(|(m, _)| format!("installed {} {}", m.name, m.version_text()))
     }
     fn pkg_remove(&mut self, name: &str) -> Result<String, String> { self.remove_app(name) }
+    fn pkg_rollback(&mut self, name: &str) -> Result<String, String> { self.rollback_package(name) }
     fn package_at(&mut self, path: &str) -> Result<aurora_gfx::provider::PkgRow, String> { self.package_info(path) }
     fn user_name(&self) -> String { self.me.name.clone() }
     fn is_admin(&self) -> bool { self.me.admin }

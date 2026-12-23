@@ -2933,6 +2933,10 @@ impl Desktop {
                 self.soft.sel = None; self.soft.file = None; self.soft.msg.clear();
                 self.mark_content(App::Software);
             } else if sysui::soft_go(w, h).contains(lx, ly) { self.soft_go(p); }
+            else if d.installed.is_some() && !d.previous.is_empty() && sysui::soft_rollback(h).contains(lx, ly) {
+                let result = p.pkg_rollback(&d.name);
+                self.soft_done(result, p);
+            }
             else if d.installed.is_some() && !d.tool && sysui::soft_open(h).contains(lx, ly) {
                 let path = format!("{}/{}.app", if d.installed.as_ref().is_some_and(|(_, s)| *s) { String::from("/Applications") } else { format!("{}/Applications", self.home) }, d.title);
                 self.launch_bundle(&path, p);
@@ -3006,6 +3010,9 @@ impl Desktop {
             self.soft.history = sysui::parse_history(&lines);
             let failed = self.soft.history.iter().filter(|e| e[4] != "ok").count();
             self.trace.push(format!("software: history, {} entr{}, {} failed", self.soft.history.len(), if self.soft.history.len() == 1 { "y" } else { "ies" }, failed));
+        } else {
+            // What was installed, updated or rolled back elsewhere (the Terminal) since the lists were read.
+            self.soft.rows = p.pkg_rows();
         }
         self.mark_content(App::Software);
     }

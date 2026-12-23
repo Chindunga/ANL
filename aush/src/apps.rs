@@ -488,12 +488,13 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         out
     }
 
-    fn row_of(m: &Manifest, source: &str, installed: Option<&Bundle>, signer: &str) -> PkgRow {
+    fn row_of(m: &Manifest, source: &str, installed: Option<&Bundle>, signer: &str, previous: String) -> PkgRow {
         PkgRow {
             name: m.name.clone(), title: if m.title.is_empty() { m.name.clone() } else { m.title.clone() }, summary: m.summary.clone(),
             version: m.version_text(), tool: m.kind == Kind::Tool, perms: m.perms.0, requires: m.requires.clone(),
             installed: installed.map(|b| (b.m.version_text(), b.scope != Scope::User)),
             update: installed.is_some_and(|b| b.m.version < m.version), source: source.to_string(), signer: signer.to_string(),
+            previous,
         }
     }
 
@@ -586,13 +587,23 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     pub fn software_rows(&mut self) -> Vec<PkgRow> {
         let cat = self.catalog();
         let have = self.installed_bundles();
-        let mut rows: Vec<PkgRow> = cat.iter().map(|e| Self::row_of(&e.m, &e.source, have.iter().find(|b| b.m.name == e.m.name), &e.signer)).collect();
+        let prev: Vec<String> = have.iter().map(|b| self.kept_version(b)).collect();
+        let kept = |name: &str| have.iter().position(|b| b.m.name == name).map(|i| prev[i].clone()).unwrap_or_default();
+        let mut rows: Vec<PkgRow> = cat.iter().map(|e| Self::row_of(&e.m, &e.source, have.iter().find(|b| b.m.name == e.m.name), &e.signer, kept(&e.m.name))).collect();
         for b in &have {
             if rows.iter().any(|r| r.name == b.m.name) { continue; }
             let signer = self.bundle_signer(b);
-            rows.push(Self::row_of(&b.m, &b.path, Some(b), &signer));
+            rows.push(Self::row_of(&b.m, &b.path, Some(b), &signer, kept(&b.m.name)));
         }
         rows
+    }
+
+    /// The version of the package kept in an installed bundle for `pkg rollback` ("" when none is kept, or it
+    /// cannot be read by this person).
+    fn kept_version(&mut self, b: &Bundle) -> String {
+        let c = if b.scope == Scope::User { self.cred() } else { Cred::KERNEL };
+        self.fs.read_file(&c, &format!("{}/Contents/previous", b.path)).ok()
+            .and_then(|p| apppkg::peek(&p).ok()).map(|m| m.version_text()).unwrap_or_default()
     }
 
     /// Installs `name` from the catalogs with everything it needs, dependencies first.
@@ -690,7 +701,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let pkg = apppkg::open(&key, &file).map_err(|e| e.to_string())?;
         let (m, signer) = (pkg.manifest.clone(), signer_text(&pkg));
         let have = self.find_bundle(&m.name);
-        Ok(Self::row_of(&m, &p, have.as_ref(), &signer))
+        Ok(Self::row_of(&m, &p, have.as_ref(), &signer, String::new()))
     }
 
     pub fn pkg_call(&mut self, name: &str, a: &[&str], r: &mut Run) {

@@ -255,6 +255,18 @@ each where it is installed, and says which failed (host test
 `software_lists_search_sort_and_count_updates`; the preview's `perms` pictures;
 QEMU `app-permissions` searches and sorts).
 
+An installed app that keeps the version an update replaced (`Contents/previous`)
+shows Roll back to <version> on its sheet. It does what `pkg rollback` does, for
+the same people (the admin for apps installed for everyone), and is recorded in
+the history as a rollback; a second rollback goes forward again. The rows carry
+the kept version (`PkgRow.previous`) and the sheet calls `Provider::pkg_rollback`
+(desktop call 45). Choosing Browse or Installed reads the lists again, so what was
+installed from the Terminal shows. Tested by the host test `package_updates_use_deltas_and_roll_back`
+(the rows show the kept version and the call rolls back), the preview's
+`software-rollback` picture, and QEMU `app-permissions`: alice installs appdemo
+1.1.0 from a file over the catalog's 1.0.0, rolls back from its sheet, and
+`pkg history` shows `alice  rollback  appdemo 1.0.0  ok`.
+
 ## What this does not do
 
 - Developers are certified by hand with `aurora-dev certify`: there is no

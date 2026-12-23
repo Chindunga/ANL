@@ -176,9 +176,9 @@ fn perms(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     d.settings.perms.sel = 0;
     d.render(); save(d.back(), "perms-builtin");
     d.ensure_open(aurora_gfx::App::Software, s);
-    d.soft.rows.push(PkgRow { name: "appdemo".into(), title: "App Demo".into(), summary: "A small sample app that reads and writes its own notes.".into(), version: "1.0".into(), tool: false, perms: 0b1011, requires: vec![], installed: None, update: false, source: "/System/Library/Packages".into(), signer: "AuroraOS".into() });
-    d.soft.rows.push(PkgRow { name: "hello-tool".into(), title: "Hello Tool".into(), summary: "Command-line greeter.".into(), version: "1.0".into(), tool: true, perms: 0, requires: vec!["appdemo".into()], installed: Some(("1.0".into(), true)), update: false, source: "/System/Library/Packages".into(), signer: "AuroraOS".into() });
-    d.soft.rows.push(PkgRow { name: "viewer".into(), title: "Viewer".into(), summary: "Shows pictures and scans.".into(), version: "1.2".into(), tool: false, perms: 0b1, requires: vec![], installed: Some(("1.1".into(), false)), update: true, source: "/System/Library/Packages".into(), signer: "AuroraOS".into() });
+    d.soft.rows.push(PkgRow { name: "appdemo".into(), title: "App Demo".into(), summary: "A small sample app that reads and writes its own notes.".into(), version: "1.0".into(), tool: false, perms: 0b1011, requires: vec![], installed: None, update: false, source: "/System/Library/Packages".into(), signer: "AuroraOS".into(), previous: String::new() });
+    d.soft.rows.push(PkgRow { name: "hello-tool".into(), title: "Hello Tool".into(), summary: "Command-line greeter.".into(), version: "1.0".into(), tool: true, perms: 0, requires: vec!["appdemo".into()], installed: Some(("1.0".into(), true)), update: false, source: "/System/Library/Packages".into(), signer: "AuroraOS".into(), previous: String::new() });
+    d.soft.rows.push(PkgRow { name: "viewer".into(), title: "Viewer".into(), summary: "Shows pictures and scans.".into(), version: "1.2".into(), tool: false, perms: 0b1, requires: vec![], installed: Some(("1.1".into(), false)), update: true, source: "/System/Library/Packages".into(), signer: "AuroraOS".into(), previous: "1.0".into() });
     d.render(); save(d.back(), "software-list");
     // Installed, updates waiting: the count on the tab, the versions and Update all.
     let at = d.wins.iter().find(|w| w.app == aurora_gfx::App::Software).map(|w| w.r).unwrap();
@@ -190,6 +190,9 @@ fn perms(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     d.handle(Event::Key(Key::Escape), s);
     d.soft.sel = Some("appdemo".into()); d.set_theme(false);
     d.render(); save(d.back(), "software-sheet");
+    // An installed app that keeps the version an update replaced offers to go back to it.
+    d.soft.sel = Some("viewer".into()); d.set_theme(false);
+    d.render(); save(d.back(), "software-rollback");
     d.soft.sel = None;
     d.prompt = Some((PromptReq { app: "appdemo".into(), perm: 2, what: "change your files".into() }, 0));
     d.render(); save(d.back(), "prompt");

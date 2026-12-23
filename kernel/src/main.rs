@@ -199,6 +199,10 @@ static SAMPLE_TLSGET: &[u8] = include_bytes!("../../target/signed/tlsget.aap");
 /// Test builds: a package that declares files.write (the perfbase binary), for the hot-swap suite's writer.
 #[cfg(feature = "test-serial")]
 static SAMPLE_IOWRITER: &[u8] = include_bytes!("../../target/signed/iowriter.aap");
+/// appdemo 1.1.0, outside the catalogs: the app-permissions suite installs it from the file to have an update
+/// that Software can roll back.
+#[cfg(feature = "test-serial")]
+static SAMPLE_APPDEMO_NEXT: &[u8] = include_bytes!("../../target/signed/appdemo-next.aap");
 /// Test builds trust the test certificate authority (scripts/testdata/tls), whose key is gone, for the TLS checks.
 #[cfg(feature = "test-serial")]
 static TEST_CA: &[u8] = include_bytes!("../../scripts/testdata/tls/test-ca.der");
@@ -1270,6 +1274,7 @@ impl Provider for Console {
     fn pkg_install(&mut self, name: &str, system: bool) -> Result<String, String> { Provider::pkg_install(&mut self.s, name, system) }
     fn pkg_install_file(&mut self, path: &str, system: bool) -> Result<String, String> { Provider::pkg_install_file(&mut self.s, path, system) }
     fn pkg_remove(&mut self, name: &str) -> Result<String, String> { self.s.remove_app(name) }
+    fn pkg_rollback(&mut self, name: &str) -> Result<String, String> { self.s.rollback_package(name) }
     fn package_at(&mut self, path: &str) -> Result<aurora_gfx::provider::PkgRow, String> { self.s.package_info(path) }
     fn pending_prompt(&mut self) -> Option<aurora_gfx::provider::PromptReq> {
         // Only the person at the screen answers for their own programs; others wait for their person to return.
@@ -3629,6 +3634,13 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             let path = format!("/System/Library/Packages/{}.aap", n);
             if fs.stat(&Cred::KERNEL, &path).is_ok() { let _ = fs.write_file(&Cred::KERNEL, &path, img, false); }
             else { let _ = fs.provision_file(&path, 0, aurafs::Sphere::System, aurafs::NodeKind::File, img); }
+        }
+        #[cfg(feature = "test-serial")]
+        {
+            if fs.stat(&Cred::KERNEL, "/System/Library/Testing").is_err() { let _ = fs.provision_dir("/System/Library/Testing", 0, aurafs::Sphere::System); }
+            let path = "/System/Library/Testing/appdemo-1.1.0.aap";
+            if fs.stat(&Cred::KERNEL, path).is_ok() { let _ = fs.write_file(&Cred::KERNEL, path, SAMPLE_APPDEMO_NEXT, false); }
+            else { let _ = fs.provision_file(path, 0, aurafs::Sphere::System, aurafs::NodeKind::File, SAMPLE_APPDEMO_NEXT); }
         }
         #[cfg(feature = "test-serial")]
         if fs.stat(&Cred::KERNEL, "/System/Library/Certificates/aurora-test-ca.der").is_err() {

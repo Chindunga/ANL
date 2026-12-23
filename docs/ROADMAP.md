@@ -511,7 +511,7 @@ System-level priorities are:
 - [x] Verify kernel, ABI, driver, and service compatibility.
 - [x] Add automatic rollback after failed activation or boot.
 - [x] Test power loss and disk-full conditions during updates.
-- [ ] Add graphical update history and recovery.
+- [x] Add graphical update history and recovery.
 - [x] Document recovery media and offline repair.
 ### Acceptance criteria
 - Interrupted updates do not leave the system without a documented recovery route.
