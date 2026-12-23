@@ -240,7 +240,9 @@ The Software app has Browse, Installed and History lists and a detail sheet that
 the permissions an app asks for, what it needs, and where it comes from, with
 Install, Update, Remove and Open. The admin chooses Only for me or For
 everyone. Opening an `.aap` file shows the same sheet. History shows the
-package history newest first, with a red mark and the reason for a failure.
+package history newest first, with a red mark and the reason for a failure,
+and with it the system updates the boot selector recorded (trials,
+confirmations, fall-backs and recoveries; see [Boot recovery](BOOT-RECOVERY.md)).
 Tab moves between the three lists; Up and Down scroll the history. The sheet
 names the signer: the AuroraOS build key, or the developer it certified.
 

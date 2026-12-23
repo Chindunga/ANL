@@ -239,6 +239,17 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         text.lines().map(String::from).collect()
     }
 
+    /// Package and system-update history together, oldest first, for Software > History: the boot
+    /// selector's record of trials, confirmations, fall-backs and recoveries (on the read-only boot
+    /// partition, when it is mounted) joins the package lines.
+    pub fn software_history(&mut self) -> Vec<String> {
+        let pkg = self.history_lines();
+        let sys = self.fs.boot_history().ok()
+            .map(|(_, b)| aurora_gfx::sysui::system_history_lines(&String::from_utf8_lossy(&b)))
+            .unwrap_or_default();
+        aurora_gfx::sysui::merge_history(pkg, sys)
+    }
+
     /// Today, from the host clock (for certificate end dates).
     fn today(&self) -> Option<apppkg::developer::Date> {
         let t = self.host.clock_text();

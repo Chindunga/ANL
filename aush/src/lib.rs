@@ -1865,7 +1865,7 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
     fn set_user_perm(&mut self, app: &str, perm: u16, on: bool) -> Result<(), String> { self.set_user_permission(app, perm, on) }
     fn set_system_perm(&mut self, app: &str, perm: u16, state: u8) -> Result<(), String> { self.set_system_permission(app, perm, state) }
     fn pkg_rows(&mut self) -> Vec<aurora_gfx::provider::PkgRow> { self.software_rows() }
-    fn pkg_history(&mut self) -> Vec<String> { self.history_lines() }
+    fn pkg_history(&mut self) -> Vec<String> { self.software_history() }
     fn backup(&mut self, args: &str) -> Vec<String> { self.backup_view(args) }
     fn pkg_install(&mut self, name: &str, system: bool) -> Result<String, String> { self.install_from_catalog(name, system) }
     fn pkg_install_file(&mut self, path: &str, system: bool) -> Result<String, String> {

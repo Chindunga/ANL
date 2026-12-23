@@ -320,6 +320,41 @@ pub const SOFT_TABS: [&str; 3] = ["Browse", "Installed", "History"];
 pub const SOFT_HISTORY: usize = 2;
 
 /// Splits `pkg history` lines ("2026-12-22T05:30:00  alice  install  viewer 1.0.0  ok") for the History tab.
+/// The boot selector's update history (`\\aurora\\slots\\history`: "YYYY-MM-DD HH:MM <what happened>", oldest
+/// first) as package-history lines ("when  who  action  what  result"), so Software shows system updates with
+/// the packages. A trial that did not prove its health, or that the firmware refused, is a failure with its reason.
+pub fn system_history_lines(text: &str) -> Vec<String> {
+    text.lines().filter_map(|l| {
+        let l: String = l.chars().filter(|c| !c.is_control()).collect();
+        let (when, what) = (l.get(..16)?, l.get(17..)?.trim());
+        if what.is_empty() || when.as_bytes().get(4) != Some(&b'-') { return None; }
+        let gen = |s: &str| s.split_whitespace().skip_while(|w| *w != "generation").nth(1).map(String::from);
+        let (action, item, result) = if let Some(r) = what.strip_prefix("confirmed ") {
+            ("update", format!("system {}", gen(r).map_or(String::from("image"), |g| format!("generation {}", g))), String::from("ok"))
+        } else if what.starts_with("trial of ") && what.contains(" returned ") {
+            ("trial", format!("system generation {}", gen(what).unwrap_or_default()), format!("failed: {}", what.split(" returned ").nth(1).unwrap_or("")))
+        } else if what.starts_with("trial of ") {
+            ("trial", format!("system generation {}", gen(what).unwrap_or_default()), String::from("ok"))
+        } else if let Some(i) = what.find(" did not prove its health") {
+            ("trial", format!("system generation {}", gen(&what[..i]).unwrap_or_default()), format!("failed: did not prove its health{}", &what[i + 25..]))
+        } else if let Some(i) = what.find(" rejected by firmware") {
+            ("trial", format!("system generation {}", gen(&what[..i]).unwrap_or_default()), format!("failed: rejected by the firmware {}", what[i + 21..].trim()))
+        } else if what.starts_with("recovered ") {
+            ("recover", format!("system generation {}", gen(what).unwrap_or_default()), String::from("ok"))
+        } else {
+            ("system", String::from(what), String::from("ok"))
+        };
+        Some(format!("{}  boot selector  {}  {}  {}", when, action, item, result))
+    }).collect()
+}
+
+/// Package and system history together, oldest first (by the time at the start of each line; stable).
+pub fn merge_history(mut a: Vec<String>, b: Vec<String>) -> Vec<String> {
+    a.extend(b);
+    a.sort_by(|x, y| x.get(..16).unwrap_or(x).cmp(y.get(..16).unwrap_or(y)));
+    a
+}
+
 pub fn parse_history(lines: &[String]) -> Vec<[String; 5]> {
     let mut out: Vec<[String; 5]> = lines.iter().filter_map(|l| {
         let f: Vec<&str> = l.trim().splitn(5, "  ").collect();
@@ -380,7 +415,7 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
             cv.fill_rrect(16.0, y, w - 32.0, row_h - 6.0, 10.0, pal.card, 1.0);
             let ok = e[4] == "ok";
             cv.fill_circle(30.0, y + 19.0, 4.0, if ok { GREEN } else { ROSE }, 1.0);
-            let verb = match e[2].as_str() { "install" => "Installed", "update" => "Updated", "rollback" => "Rolled back", "remove" => "Removed", v => v };
+            let verb = match e[2].as_str() { "install" => "Installed", "update" => "Updated", "rollback" => "Rolled back", "remove" => "Removed", "trial" => "Tried", "recover" => "Recovered", v => v };
             let head = if ok { format!("{} {}", verb, e[3]) } else { format!("{} {}: failed", verb, e[3]) };
             f.draw(cv, Face::Semibold, T_BODY, 44.0, y + 17.0, &head, pal.ink, 1.0, 0.0);
             f.draw_right(cv, Face::Regular, T_SMALL, w - 28.0, y + 17.0, &format!("{}  ·  {}", e[0], e[1]), pal.ink3, 1.0);
@@ -652,5 +687,37 @@ pub fn accessibility(cv: &mut Canvas, f: &mut Fonts, rows: &[AccessRow], sel: us
     }
     if crate::theme::locale().tag.starts_with("en") {
         f.draw(cv, Face::Regular, T_SMALL, 16.0, cv.h as f32 - 18.0, "Up and Down choose a row; Left, Right, Space or Enter change it; Tab moves between pages.", pal.ink3, 1.0, 0.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_update_history_reads_as_entries() {
+        let text = "2026-12-20 09:14 trial of generation 3 in slot A (confirmed: generation 2 in slot B)\n\
+                    2026-12-20 09:15 confirmed generation 3 in slot A (it proved its health)\n\
+                    2026-12-21 10:02 generation 4 in slot B did not prove its health; kept generation 3 in slot A\n\
+                    2026-12-21 10:05 trial of generation 5 returned UNSUPPORTED; booting generation 3\n\
+                    ----------- --:-- recovered generation 3 in slot A (boot state missing or stale)\n\
+                    garbage\n";
+        let l = system_history_lines(text);
+        // The recovery has no clock (the firmware gave none) but is kept.
+        assert_eq!(l.len(), 5);
+        let mut e = parse_history(&l);
+        assert_eq!((e[0][2].as_str(), e[0][3].as_str()), ("recover", "system generation 3"));
+        e.remove(0);
+        // Newest first.
+        assert_eq!(e[0][2], "trial");
+        assert_eq!(e[0][4], "failed: UNSUPPORTED; booting generation 3");
+        assert_eq!(e[1][3], "system generation 4");
+        assert_eq!(e[1][4], "failed: did not prove its health; kept generation 3 in slot A");
+        assert_eq!((e[2][2].as_str(), e[2][3].as_str(), e[2][4].as_str()), ("update", "system generation 3", "ok"));
+        assert_eq!(e[2][1], "boot selector");
+        let pkg = alloc::vec![String::from("2026-12-20 12:00  alice  install  hello 1.0  ok")];
+        let m = merge_history(pkg, l);
+        // The clockless line sorts first; then 09:14, 09:15, then the package at 12:00.
+        assert_eq!(m[3], "2026-12-20 12:00  alice  install  hello 1.0  ok");
     }
 }

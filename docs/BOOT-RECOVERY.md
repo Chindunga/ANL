@@ -106,6 +106,8 @@ and each recovery of the boot state. A fall-back is noted once, on the
 first start after the trial. The running system logs the newest line at
 its first frame (`update: N system update events in /media/<esp>/...;
 latest: ...`), and the admin can read the whole file under that mount.
+Software > History shows the same events among the package installs and
+updates, with a red mark and the reason for a trial that fell back.
 The file holds status text only, never a secret or a proof. Writing it is
 best effort: a full or damaged boot partition does not stop a boot.
 
