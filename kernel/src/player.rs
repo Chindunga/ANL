@@ -27,6 +27,8 @@ const MAP_LIMIT_PAGES: u64 = 32768;
 const OPEN_WAIT_MS: u64 = 5_000;
 const PARSE_WAIT_MS: u64 = 60_000;
 
+/// Pages of sound the card takes at most.
+const PAGES_ON_CARD: usize = crate::usnd::CARD_PAGES;
 /// A desktop pass this soon after the one before is calm: the next picture can be taken in time.
 const CALM_MS: u64 = 150;
 /// The longest the sound waits for a calm pass after the file turned out readable.
@@ -76,6 +78,8 @@ pub struct Playback {
     started: bool,
     /// Size of the file handed over, in bytes (for the log).
     pub size: usize,
+    /// Notes about the sound ring logged so far (at most four a file).
+    sound_notes: u32,
 }
 
 fn now_ms() -> u64 { crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10 }
@@ -116,7 +120,7 @@ impl Playback {
         let mut pb = Playback { path: String::from(path), pid, ctl: 0, playing: false, ended: false, log: Vec::new(), error: None,
             audio_failed: false, video: String::new(), audio: String::new(), dur_ms: 0, flags: 0, presented: 0, dropped: 0, pos_ms: 0,
             frame_seen: 0, log_seen: 0, levels_seen: 0, sink_seen: 0, cmd_seq: 0, toggles: 0, asked: false, ring_rd: 0, last_step: 0, gap_notes: 0, gone: false,
-            opening: None, opened: false, opened_at: 0, started: false, size: file.len() };
+            opening: None, opened: false, opened_at: 0, started: false, size: file.len(), sound_notes: 0 };
         // The path as mediad names the file in its log lines (the end of it, if it is too long for one message).
         let name = path.as_bytes();
         let name = &name[name.len().saturating_sub(sysabi::MSG_MAX - 9)..];
@@ -187,9 +191,13 @@ impl Playback {
         self.toggles = (self.toggles + 1).min(2);
     }
 
-    /// Stops for good (window closed): the decoder ends and the sound card is rewound.
+    /// Stops for good (window closed): the decoder ends and the sound card is rewound, running or not. Rewinding
+    /// only a running stream left behind the sound written for one that had not started yet (a file closed
+    /// while its start waited for a calm desktop): the next file's sound went after it while the card started
+    /// from the ring's beginning, so the stale part played instead (boot 9's avc.mp4, intermittently,
+    /// 2026-12-23).
     pub fn stop(&mut self, hda: Option<&mut Hda>) {
-        if let Some(h) = hda { if h.running() { h.stop(); } }
+        if let Some(h) = hda { h.stop(); }
         self.end_decoder();
         self.playing = false;
     }
@@ -224,7 +232,7 @@ impl Playback {
         let Some(c) = (if proc::alive(self.pid) { read_ctl(self.pid, self.ctl) } else { None }) else {
             self.log.push(format!("player: the decoder (pid {}) ended; playback of {} stopped", self.pid, self.path));
             self.error = Some(String::from("the decoder stopped"));
-            if let Some(h) = hda.as_deref_mut() { if h.running() { h.stop(); } }
+            if let Some(h) = hda.as_deref_mut() { h.stop(); }
             self.playing = false;
             self.gone = true;
             return idle;
@@ -306,27 +314,47 @@ impl Playback {
         Step { frame, pos_ms: c.pos_ms, levels }
     }
 
-    /// Moves whole pages from mediad's sound ring to the card, as far as both allow.
+    /// Moves whole pages from mediad's sound ring to the card, as far as both allow. The pages are read from
+    /// mediad first and only what was read goes to the card: a read that fails leaves the ring where it was for
+    /// the next pass (and is logged), where it used to be fed to the card as pages of silence that the clock
+    /// counted as played.
     fn move_sound(&mut self, h: &mut Hda, wr: u64, ring: u64) {
-        if wr < self.ring_rd || wr - self.ring_rd > ipc::RING_BYTES { self.ring_rd = wr; return; }
-        let pages = ((wr - self.ring_rd) / 4096) as usize;
+        if wr < self.ring_rd || wr - self.ring_rd > ipc::RING_BYTES {
+            if self.sound_notes < 4 {
+                self.sound_notes += 1;
+                self.log.push(format!("player: the decoder's sound ring moved from {} to {}; skipped to its write position", self.ring_rd, wr));
+            }
+            self.ring_rd = wr;
+            return;
+        }
+        let queued = h.queued_pages();
+        let room = PAGES_ON_CARD.saturating_sub(queued);
+        let pages = (((wr - self.ring_rd) / 4096) as usize).min(room);
         if pages == 0 { return; }
-        let (pid, mut rd) = (self.pid, self.ring_rd);
-        let limit = h.queued_pages() + pages;
-        h.feed_pages(limit, &mut |buf: &mut [i16]| {
-            let want = (buf.len() * 2) as u64;
-            let n = want.min(wr - rd);
-            if n == 0 { return 0; }
-            let bytes = unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, n as usize) };
-            // The ring may wrap inside this piece.
-            let at = rd % ipc::RING_BYTES;
-            let first = n.min(ipc::RING_BYTES - at) as usize;
-            if !proc::peek(pid, ring + at, &mut bytes[..first]) { return 0; }
-            if first < n as usize && !proc::peek(pid, ring, &mut bytes[first..]) { return 0; }
-            rd += n;
-            (n / 2) as usize
+        let mut data = alloc::vec![0u8; pages * 4096];
+        let mut got = 0usize;
+        while got < data.len() {
+            let at = (self.ring_rd + got as u64) % ipc::RING_BYTES;
+            let n = (data.len() - got).min((ipc::RING_BYTES - at) as usize);
+            if !proc::peek(self.pid, ring + at, &mut data[got..got + n]) {
+                if self.sound_notes < 4 {
+                    self.sound_notes += 1;
+                    self.log.push(format!("[warn] player: could not read the decoder's sound ring at {:#x}+{:#x}; trying again", ring, at));
+                }
+                break;
+            }
+            got += n;
+        }
+        let got = got / 4096 * 4096;
+        if got == 0 { return; }
+        let mut off = 0usize;
+        h.feed_pages(queued + got / 4096, &mut |buf: &mut [i16]| {
+            let n = (buf.len() * 2).min(got - off);
+            for (j, v) in buf[..n / 2].iter_mut().enumerate() { *v = i16::from_le_bytes([data[off + 2 * j], data[off + 2 * j + 1]]); }
+            off += n;
+            n / 2
         });
-        self.ring_rd = rd;
+        self.ring_rd += off as u64;
     }
 
     pub fn stats(&self) -> (u64, u64) { (self.presented, self.dropped) }

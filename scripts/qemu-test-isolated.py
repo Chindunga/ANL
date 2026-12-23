@@ -1107,6 +1107,14 @@ def boot9():
         snr = 10 * math.log10(pwr / max(err, 1))
         print(f"host: HDA {name} waveform {snr:.1f} dB against FFmpeg")
         if snr < 30: failures.append(f"audio: HDA {name} waveform SNR {snr:.1f} dB")
+    # A new stream starts with less than one ring of sound written. More means the sound of a file closed
+    # before its stream started was still counted, and the new file's sound went where the card does not
+    # start (avc.mp4 played as silence, 2026-12-23).
+    starts = re.findall(r"sound: start: (\d+) bytes written, 0 played", log())
+    stale = [int(w) for w in starts if int(w) >= 512 * 1024]
+    print(f"host: {len(starts)} sound stream start(s), {len(stale)} after unplayed sound")
+    if not starts: failures.append("audio: no sound stream start was logged")
+    if stale: failures.append(f"audio: a stream started after {stale[0]} bytes of an earlier file's unplayed sound")
 
 # ---------------- boot 10: install media + virtio-gpu shown by the user-mode driver
 INSTALL, ROOT10 = "target/aurora-install-test-serial.img", "target/b10-root.img"

@@ -19,6 +19,8 @@ use core::sync::atomic::{fence, Ordering};
 /// Bytes in the ring (128 pages = 512 KiB = 2.7 s at 48 kHz stereo 16-bit), so a slow frame never starves the card.
 pub const BUF_BYTES: usize = RING_BYTES;
 const PAGES: usize = RING_PAGES;
+/// Pages of sound the card holds at most (one page of the ring stays free).
+pub const CARD_PAGES: usize = PAGES - 1;
 /// How long a command may take (stop resets the stream and clears 512 KiB).
 const COMMAND_TICKS: u64 = 100;
 
@@ -227,8 +229,12 @@ impl Hda {
 
     pub fn start(&mut self) {
         if self.running || !self.output { return; }
-        // The new stream starts at descriptor zero.
-        self.last_lpib = 0;
+        // The card goes on from where its position stands: zero after `stop`, the paused place after `pause`.
+        // `last_lpib` already holds that place (`stop` zeroes it); zeroing it here counted a paused stream's
+        // whole position again as played when it resumed.
+        if crate::TEST_SERIAL {
+            crate::serial::write_line(&alloc::format!("sound: start: {} bytes written, {} played, card at {}", self.written, self.played_bytes, self.lpib().unwrap_or(u32::MAX)));
+        }
         if self.command(OP_START).is_some() { self.running = true; }
     }
     pub fn pause(&mut self) {
@@ -239,6 +245,9 @@ impl Hda {
     }
     /// Stops and rewinds the stream (the next `feed` starts a new clock).
     pub fn stop(&mut self) {
+        if crate::TEST_SERIAL {
+            crate::serial::write_line(&alloc::format!("sound: stop: {} bytes written, {} played, {}", self.written, self.played_bytes, if self.running { "running" } else { "paused" }));
+        }
         self.pause();
         let _ = self.command(OP_STOP);
         self.written = 0; self.played_bytes = 0; self.last_lpib = 0; self.skip = 0; self.underruns = 0;

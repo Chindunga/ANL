@@ -62,6 +62,10 @@ up the device and redraws everything.
   the previous picture. Afterwards it counts pixels that changed outside the reported rectangles. Any such
   pixel is logged (`damage: N pixels changed outside ...`) and the frame falls back to the whole screen.
   The QEMU main test fails on that line. It also fails if no frame presented less than the whole screen.
+  These checks, and the full composition compared with every 4th clipped one, are held off while the Player
+  plays a clip (`compose: frame checks held off while a clip plays`, logged once). They cost a full
+  composition and two copies of the screen, which made the clip's pictures up to 130 ms late in test images
+  and failed the presentation-delay check; the 50 ms limit is unchanged.
 - `cargo run -p aurora-preview -- damage` drives the real desktop on the host: process output, the clock,
   pointer moves, typing, the Find panel, a window drag, a theme change and the lock screen. After each step
   it presents only the reported damage into a simulated screen and compares it with the desktop's picture,

@@ -179,7 +179,11 @@ Every file the Player opens gets its own `mediad` process:
   into two slots. On every pass of the desktop loop the kernel moves whole pages of
   sound to the HD Audio stream, carries out start, pause and stop requests, and copies
   the newest picture after checking its size. The shared layout is in
-  `abi/mediaipc.rs`.
+  `abi/mediaipc.rs`. Sound reaches the card only after it was read from `mediad`: a
+  read that fails leaves the ring where it was and logs a `[warn]` line, so nothing
+  unread is counted as played.
+- Closing the Player rewinds the HD Audio stream whether it was playing or paused, so
+  the next file's sound starts where the card starts.
 - Closing the Player, opening another file or a decoder fault ends the process. If a
   crafted file breaks a decoder, `mediad` ends and the Player shows "the decoder
   stopped"; the kernel keeps running.

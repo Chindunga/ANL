@@ -198,6 +198,11 @@ pub struct Compositor {
     marks: u32,
     needs_compose: bool,
     pub verify: bool,
+    /// Test images: the costly checks (a full composition to compare with every fourth clipped one, and the
+    /// whole screen compared before and after each frame) are held off, while something times the frames.
+    pub checks_held: bool,
+    /// The checks were held off at least once (noted once).
+    pub ever_held: bool,
     pub misses: u64,
     pub clipped: u64,
     checks: u64,
@@ -213,7 +218,7 @@ pub struct Compositor {
 impl Compositor {
     pub fn new(w: usize, h: usize) -> Self {
         Self { fold: None, w, h, under: Canvas::new(w, h, 0), back: Canvas::new(w, h, 0), damage: Damage::new(w as u32, h as u32), marks: 0,
-               needs_compose: true, verify: false, misses: 0, clipped: 0, checks: 0, body_diffs: 0, composed_px: 0, multi: false, whole_from: None, whole_seen: Vec::new(), trace: Vec::new() }
+               needs_compose: true, verify: false, checks_held: false, ever_held: false, misses: 0, clipped: 0, checks: 0, body_diffs: 0, composed_px: 0, multi: false, whole_from: None, whole_seen: Vec::new(), trace: Vec::new() }
     }
 
     // ------------------------------------------------------------ damage
@@ -314,7 +319,7 @@ impl Compositor {
                 self.trace.push(format!("compose: {} separate rectangles, {} of {} pixels", v.len(), area, self.w * self.h));
             }
             // Test images: now and then, the clipped result must equal a full composition.
-            if self.verify && self.clipped % 4 == 1 {
+            if self.verify && !self.checks_held && self.clipped % 4 == 1 {
                 let clipped = self.under.px.clone();
                 self.layers(None, scene, chrome);
                 self.checks += 1;
@@ -368,7 +373,7 @@ impl Compositor {
     // ------------------------------------------------------------ frames
 
     /// Test images: the frame as the screen shows it now, to check the next one against.
-    pub fn snapshot(&self) -> Option<Vec<u32>> { (self.verify && self.partial()).then(|| self.back.px.clone()) }
+    pub fn snapshot(&self) -> Option<Vec<u32>> { (self.verify && !self.checks_held && self.partial()).then(|| self.back.px.clone()) }
 
     /// Every pixel that changed since `before` must lie in a reported region; if not, report it and present
     /// the whole screen.

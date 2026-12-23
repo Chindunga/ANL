@@ -3331,6 +3331,15 @@ impl Desktop {
     pub fn redrawn(&self) -> &[String] { &self.redrawn }
 
     pub fn render(&mut self) -> &Canvas {
+        // Test images check each frame's damage at some cost (a full composition now and then, the screen
+        // compared before and after). While a clip plays, its pictures are timed against its sound, and the
+        // checks would make the frames that show them late; they are held off until it stops.
+        let held = self.player.playing && self.idx(App::Player).is_some();
+        if self.comp.verify && held && !self.comp.checks_held && !self.comp.ever_held {
+            self.comp.ever_held = true;
+            self.trace.push(String::from("compose: frame checks held off while a clip plays (resumed when it stops)"));
+        }
+        self.comp.checks_held = held;
         let t0 = tsc();
         // The sign-in screen is drawn whole.
         if self.locked.is_some() { self.comp.present_full(); } else { self.settle_bodies(); }
