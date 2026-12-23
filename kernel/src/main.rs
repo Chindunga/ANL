@@ -62,6 +62,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use aurafs::{AuraFs, BlockDevice, Cred};
 use aurora_gfx::{Event, Fonts, Redraw};
+use aurora_gfx::compositor::Side;
 use aush::{Host, MemInfo, Session};
 use proc::sysabi;
 use aurora_gfx::provider::{Effect, Found, Item, Provider, Run};
@@ -2916,7 +2917,7 @@ fn sync_displays(devd: Option<u32>, now_ms: u64, primary: (usize, usize), stride
             klog!("[ ok ] display: the monitor on output {} was disconnected; the driver turned the output off", i);
             let mut x = video::EXT.lock();
             if x.1 != 0 && x.0 as usize == i {
-                *x = (0, 0, 0); video::EXT_LEFT.store(false, Ordering::Relaxed);
+                *x = (0, 0, 0); video::EXT_SIDE.store(0, Ordering::Relaxed);
                 drop(x);
                 set_damage_width(primary.0);
                 klog!("[ ok ] display: the desktop is {}x{} again; windows on output {} come back to the primary output", primary.0, primary.1, i);
@@ -2941,19 +2942,19 @@ fn sync_displays(devd: Option<u32>, now_ms: u64, primary: (usize, usize), stride
         let mine = { let x = video::EXT.lock(); x.1 != 0 && x.0 as usize == i };
         let answer = match udrv::take_match(&key) {
             Some(Some(n)) if n == "mirror" => { klog!("[ ok ] display: output {} mirrors the desktop (chosen by devd)", i); 2 }
-            Some(Some(n)) if (n == "extend" || n == "extend-left") && mine => {
-                let left = n == "extend-left";
-                if video::EXT_LEFT.swap(left, Ordering::Relaxed) != left {
+            Some(Some(n)) if Side::from_role(&n).is_some() && mine => {
+                let side = Side::from_role(&n).unwrap_or(Side::Right);
+                if video::EXT_SIDE.swap(side.as_u8(), Ordering::Relaxed) != side.as_u8() {
                     let x = *video::EXT.lock();
-                    klog!("[ ok ] display: output {} now extends the desktop {} of the primary output (chosen by devd)", i, if left { "left" } else { "right" });
+                    klog!("[ ok ] display: output {} now extends the desktop {} the primary output (chosen by devd)", i, side.words());
                     change = Some((x.1, x.2));
                 } else {
                     klog!("[ ok ] display: output {} keeps extending the desktop", i);
                 }
                 4
             }
-            Some(Some(n)) if n == "extend" || n == "extend-left" => {
-                let left = n == "extend-left";
+            Some(Some(n)) if Side::from_role(&n).is_some() => {
+                let side = Side::from_role(&n).unwrap_or(Side::Right);
                 // One extended output: it shows the screen buffer right of the primary one.
                 let (mw, mh) = udrv::DISPLAYS.lock().size[i];
                 let (w2, h2) = ((mw as usize).min(stride.saturating_sub(primary.0)), (mh as usize).min(primary.1));
@@ -2965,9 +2966,9 @@ fn sync_displays(devd: Option<u32>, now_ms: u64, primary: (usize, usize), stride
                 } else {
                     *x = (i as u8, w2 as u32, h2 as u32);
                     drop(x);
-                    video::EXT_LEFT.store(left, Ordering::Relaxed);
+                    video::EXT_SIDE.store(side.as_u8(), Ordering::Relaxed);
                     set_damage_width(primary.0 + w2);
-                    klog!("[ ok ] display: output {} extends the desktop ({}x{} {} of the primary output; chosen by devd)", i, w2, h2, if left { "left" } else { "right" });
+                    klog!("[ ok ] display: output {} extends the desktop ({}x{} {} the primary output; chosen by devd)", i, w2, h2, side.words());
                     change = Some((w2 as u32, h2 as u32));
                     4
                 }
@@ -2979,7 +2980,7 @@ fn sync_displays(devd: Option<u32>, now_ms: u64, primary: (usize, usize), stride
         };
         // An output that extended the desktop and now mirrors or goes dark: the desktop shrinks back.
         if mine && answer != 4 {
-            *video::EXT.lock() = (0, 0, 0); video::EXT_LEFT.store(false, Ordering::Relaxed);
+            *video::EXT.lock() = (0, 0, 0); video::EXT_SIDE.store(0, Ordering::Relaxed);
             set_damage_width(primary.0);
             klog!("[ ok ] display: the desktop is {}x{} again; windows on output {} come back to the primary output", primary.0, primary.1, i);
             change = Some((0, 0));
@@ -3009,17 +3010,17 @@ fn display_call(set: Option<(u32, &str)>) -> Result<Vec<String>, String> {
             for i in 1..16 {
                 if d.role[i] == 0 { continue; }
                 let (w, h) = d.size[i];
-                let side = if video::EXT_LEFT.load(Ordering::Relaxed) { "left" } else { "right" };
-                let at = if d.role[i] == 3 && x.0 as usize == i { format!(", {}x{} {} of output 0", x.1, x.2, side) } else { String::new() };
+                let at = if d.role[i] == 3 && x.0 as usize == i { format!(", {}x{} {} output 0", x.1, x.2, video::ext_side().words()) } else { String::new() };
                 out.push(format!("output {}  {}x{}  {}{}", i, w, h, names[d.role[i] as usize], at));
             }
             Ok(out)
         }
         Some((n, role)) => {
             if n == 0 { return Err(String::from("output 0 is the primary output; it always shows the desktop")); }
-            // `left` and `right` extend the desktop on that side of the primary output; `extend` is right.
-            let role = match role { "right" => "extend", "left" => "extend-left", r => r };
-            if !["extend", "extend-left", "mirror", "dark"].contains(&role) { return Err(format!("{} is not a display role (extend, left, right, mirror, dark)", role)); }
+            // `left`, `right`, `above` and `below` extend the desktop on that side of the primary output;
+            // `extend` is right.
+            let role = match role { "right" => "extend", "left" => "extend-left", "above" => "extend-above", "below" => "extend-below", r => r };
+            if Side::from_role(role).is_none() && !["mirror", "dark"].contains(&role) { return Err(format!("{} is not a display role (extend, left, right, above, below, mirror, dark)", role)); }
             let i = n as usize;
             if i >= 16 || udrv::DISPLAYS.lock().role[i] == 0 { return Err(format!("no monitor on output {}; `display` lists them", n)); }
             let devd = proc::init_service("devd").ok_or_else(|| String::from("devd is not running; it keeps display roles"))?;
@@ -3709,9 +3710,8 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         let now_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
         for x in session.s.host.hw.usb.iter_mut() { for l in x.matching(devd, now_ms) { klog!("{}", l); } }
         if let Some((w2, h2)) = sync_displays(devd, now_ms, (fb.w, fb.h), fb.stride) {
-            desktop.set_extended(w2, h2, video::EXT_LEFT.load(Ordering::Relaxed), &mut session);
-            let (lo, hi) = video::pointer_x_range(fb.w);
-            px = px.clamp(lo, hi - 1);
+            desktop.set_extended(w2, h2, video::ext_side(), &mut session);
+            (px, py) = video::pointer_onto_outputs(px, py, fb.w, fb.h);
             redraw = Redraw::Full;
         }
         if let Some(b) = session.s.host.hw.bmc.as_mut() { b.sync(devd, now_ms, &mut |l| klog!("{}", l)); }
@@ -3801,9 +3801,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         let mut moved = false;
         let mut packets = usb_motion.into_iter();
         while let Some((dx, dy, b)) = mouse::pop_packet().or_else(|| packets.next()) {
-            let (lo, hi) = video::pointer_x_range(fb.w);
-            px = (px + dx).clamp(lo, hi - 1);
-            py = (py + dy).clamp(0, fb.h as i32 - 1);
+            (px, py) = video::pointer_onto_outputs(px + dx, py + dy, fb.w, fb.h);
             moved |= dx != 0 || dy != 0;
             if b != button {
                 let r = desktop.handle(Event::Pointer { x: px, y: py }, &mut session);

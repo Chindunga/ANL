@@ -43,22 +43,80 @@ pub struct Scene<'a> {
     pub glass_from_y: usize,
 }
 
-/// An extended output placed left of the primary one (docs/GRAPHICS.md). Desktop x then runs from `-w2` to
-/// `w`; the canvas keeps the primary output at `0..w` and the extended one at `w..w + w2`, so desktop x below 0
-/// lies `w + w2` further right in the canvas. Windows and the pointer use desktop x; the compositor folds.
+/// Where an extended output stands beside the primary one (docs/GRAPHICS.md). Desktop coordinates keep the
+/// primary output at `0..w` x `0..h`; the extended output's desktop origin follows from the side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side { Right, Left, Above, Below }
+
+impl Side {
+    pub fn from_u8(v: u8) -> Side { match v { 1 => Side::Left, 2 => Side::Above, 3 => Side::Below, _ => Side::Right } }
+    pub fn as_u8(self) -> u8 { match self { Side::Right => 0, Side::Left => 1, Side::Above => 2, Side::Below => 3 } }
+    /// The word devd and `display` use for it ("extend" is right).
+    pub fn role(self) -> &'static str { match self { Side::Right => "extend", Side::Left => "extend-left", Side::Above => "extend-above", Side::Below => "extend-below" } }
+    pub fn from_role(r: &str) -> Option<Side> {
+        match r { "extend" => Some(Side::Right), "extend-left" => Some(Side::Left), "extend-above" => Some(Side::Above), "extend-below" => Some(Side::Below), _ => None }
+    }
+    /// How it reads in a sentence: "right of", "left of", "above", "below".
+    pub fn words(self) -> &'static str { match self { Side::Right => "right of", Side::Left => "left of", Side::Above => "above", Side::Below => "below" } }
+    /// Desktop origin of a `w2` x `h2` output on this side of a `w` x `h` primary output.
+    pub fn origin(self, w: i32, h: i32, w2: i32, h2: i32) -> (i32, i32) {
+        match self { Side::Right => (w, 0), Side::Left => (-w2, 0), Side::Above => (0, -h2), Side::Below => (0, h) }
+    }
+}
+
+/// Moves a desktop point onto the nearest output: the primary `w` x `h` one, or a `w2` x `h2` one on `side`
+/// (none when `w2` is 0). The pointer may cross from one to the other only where they touch.
+pub fn clamp_to_outputs(x: i32, y: i32, w: i32, h: i32, side: Side, w2: i32, h2: i32) -> (i32, i32) {
+    let into = |x0: i32, y0: i32, rw: i32, rh: i32| (x.clamp(x0, x0 + rw - 1), y.clamp(y0, y0 + rh - 1));
+    let p = into(0, 0, w, h);
+    if w2 <= 0 || h2 <= 0 { return p; }
+    let (ex, ey) = side.origin(w, h, w2, h2);
+    let e = into(ex, ey, w2, h2);
+    let d = |q: (i32, i32)| (q.0 - x).abs() as i64 + (q.1 - y).abs() as i64;
+    if d(e) < d(p) { e } else { p }
+}
+
+/// An extended output that is not simply right of the primary one. The canvas keeps the primary output at
+/// `0..w` x `0..h` and the extended one at `w..w + w2` x `0..h2` (as the screen buffer does), so the extended
+/// output's desktop rectangle, from `(ex, ey)`, lies `(w - ex, -ey)` away in the canvas. Windows and the
+/// pointer use desktop coordinates; the compositor folds.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Fold { pub w: i32, pub w2: i32 }
+pub struct Fold { pub w: i32, pub h: i32, pub ex: i32, pub ey: i32, pub w2: i32, pub h2: i32 }
 
 impl Fold {
-    /// Canvas x of desktop x.
-    pub fn x(&self, x: i32) -> i32 { if x < 0 { x + self.w + self.w2 } else { x } }
-    /// The canvas region of a desktop rectangle. One that straddles the primary output's left edge covers
-    /// both parts, so it becomes the whole width (damage may be larger than the change, never smaller).
-    pub fn region(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> Region {
-        if x1 <= 0 { Region::from_i32(x0.max(-self.w2) + self.w + self.w2, y0, x1 + self.w + self.w2, y1) }
-        else if x0 >= 0 { Region::from_i32(x0, y0, x1.min(self.w), y1) }
-        else { Region::from_i32(0, y0, self.w + self.w2, y1) }
+    pub fn new(side: Side, w: i32, h: i32, w2: i32, h2: i32) -> Fold {
+        let (ex, ey) = side.origin(w, h, w2, h2);
+        Fold { w, h, ex, ey, w2, h2 }
     }
+    /// Canvas offset of the extended output's part.
+    pub fn shift(&self) -> (i32, i32) { (self.w - self.ex, -self.ey) }
+    /// Canvas point of a desktop point, if a pixel of an output is there.
+    pub fn point(&self, x: i32, y: i32) -> Option<(i32, i32)> {
+        if x >= 0 && x < self.w && y >= 0 && y < self.h { return Some((x, y)); }
+        let (dx, dy) = self.shift();
+        (x >= self.ex && x < self.ex + self.w2 && y >= self.ey && y < self.ey + self.h2).then_some((x + dx, y + dy))
+    }
+    /// Whether a desktop rectangle reaches the extended output.
+    pub fn reaches_ext(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+        x0 < self.ex + self.w2 && self.ex < x1 && y0 < self.ey + self.h2 && self.ey < y1
+    }
+    /// The canvas region of a desktop rectangle: each output's part, and one box around both when it lies
+    /// across an edge (damage may be larger than the change, never smaller).
+    pub fn region(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> Region {
+        let (dx, dy) = self.shift();
+        let p = meet_i((x0, y0, x1, y1), (0, 0, self.w, self.h));
+        let e = meet_i((x0, y0, x1, y1), (self.ex, self.ey, self.ex + self.w2, self.ey + self.h2)).map(|c| (c.0 + dx, c.1 + dy, c.2 + dx, c.3 + dy));
+        match (p, e) {
+            (Some(a), Some(b)) => Region::from_i32(a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)),
+            (Some(a), None) | (None, Some(a)) => Region::from_i32(a.0, a.1, a.2, a.3),
+            (None, None) => Region::from_i32(0, 0, 0, 0),
+        }
+    }
+}
+
+fn meet_i(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> Option<(i32, i32, i32, i32)> {
+    let c = (a.0.max(b.0), a.1.max(b.1), a.2.min(b.2), a.3.min(b.3));
+    (c.0 < c.2 && c.1 < c.3).then_some(c)
 }
 
 /// A desktop rectangle as a canvas region, with or without a fold.
@@ -72,7 +130,7 @@ fn meet(a: Clip, b: Clip) -> Option<Clip> {
 }
 
 pub struct Compositor {
-    /// Set while an extended output lies left of the primary one.
+    /// Set while an extended output lies left of, above or below the primary one.
     pub fold: Option<Fold>,
     pub w: usize,
     pub h: usize,
@@ -225,17 +283,18 @@ impl Compositor {
                 self.under.blit_masked(l.body, l.mask, l.x, l.y);
             },
             Some(f) => {
-                // The primary output's part of each window, then the part left of it on the extended output.
+                // The primary output's part of each window, then the part on the extended output.
                 let all = clip.unwrap_or((0, 0, self.w, self.h));
-                let (w, w2) = (f.w as usize, f.w2 as usize);
-                let parts = [(meet(all, (0, 0, w, self.h)), 0), (meet(all, (w, 0, w + w2, self.h)), f.w + f.w2)];
-                for (c, dx) in parts {
+                let (w, w2, h2) = (f.w as usize, f.w2 as usize, (f.h2 as usize).min(self.h));
+                let parts = [(meet(all, (0, 0, w, (f.h as usize).min(self.h))), (0, 0)), (meet(all, (w, 0, w + w2, h2)), f.shift())];
+                for (k, (c, (dx, dy))) in parts.into_iter().enumerate() {
                     let Some(c) = c else { continue };
                     self.under.set_clip(Some(c));
                     for l in &scene.windows {
-                        if dx != 0 && l.x - l.margin as i32 >= 0 { continue; }
-                        self.under.shade(l.shadow, l.shadow_w, l.x + dx - l.margin as i32, l.y - l.margin as i32, l.hole);
-                        self.under.blit_masked(l.body, l.mask, l.x + dx, l.y);
+                        let m = l.margin as i32;
+                        if k == 1 && !f.reaches_ext(l.x - m, l.y - m, l.x + l.body.w as i32 + m, l.y + l.body.h as i32 + m + 32) { continue; }
+                        self.under.shade(l.shadow, l.shadow_w, l.x + dx - m, l.y + dy - m, l.hole);
+                        self.under.blit_masked(l.body, l.mask, l.x + dx, l.y + dy);
                     }
                 }
                 self.under.set_clip(clip);
@@ -308,10 +367,11 @@ mod tests {
 
     #[test]
     fn fold_maps_desktop_rectangles_to_the_canvas() {
-        let f = Fold { w: 1280, w2: 1024 };
-        assert_eq!(f.x(-1), 2303);
-        assert_eq!(f.x(-1024), 1280);
-        assert_eq!(f.x(5), 5);
+        let f = Fold::new(Side::Left, 1280, 800, 1024, 768);
+        assert_eq!(f.point(-1, 0), Some((2303, 0)));
+        assert_eq!(f.point(-1024, 5), Some((1280, 5)));
+        assert_eq!(f.point(5, 5), Some((5, 5)));
+        assert_eq!(f.point(-5, 790), None);
         // On the extended output (left of the primary): moved right by both widths.
         assert_eq!(f.region(-300, 10, -100, 20).tuple(), (2004, 10, 2204, 20));
         // On the primary: clipped to it (the canvas right of it belongs to the extended output).
@@ -319,6 +379,28 @@ mod tests {
         // Across the edge: both parts, so the whole width.
         assert_eq!(f.region(-50, 0, 50, 5).tuple(), (0, 0, 2304, 5));
         assert_eq!(desk_region(None, -50, 0, 50, 5).tuple(), (0, 0, 50, 5));
+        // Above: desktop y -768..0 is the canvas right of the primary output.
+        let a = Fold::new(Side::Above, 1280, 800, 1024, 768);
+        assert_eq!(a.point(10, -768), Some((1290, 0)));
+        assert_eq!(a.point(1100, -10), None);
+        assert_eq!(a.region(100, -100, 300, 50).tuple(), (100, 0, 1580, 768));
+        // Below: from desktop y 800.
+        let b = Fold::new(Side::Below, 1280, 800, 1024, 768);
+        assert_eq!(b.point(0, 800), Some((1280, 0)));
+        assert_eq!(b.region(0, 900, 10, 1000).tuple(), (1280, 100, 1290, 200));
+    }
+
+    #[test]
+    fn the_pointer_stays_on_an_output() {
+        assert_eq!(clamp_to_outputs(2000, 5, 1280, 800, Side::Right, 1024, 768), (2000, 5));
+        assert_eq!(clamp_to_outputs(2000, 790, 1280, 800, Side::Right, 1024, 768), (2000, 767));
+        assert_eq!(clamp_to_outputs(2600, 790, 1280, 800, Side::Right, 1024, 768), (2303, 767));
+        assert_eq!(clamp_to_outputs(1290, 799, 1280, 800, Side::Right, 1024, 768), (1279, 799));
+        assert_eq!(clamp_to_outputs(-50, 10, 1280, 800, Side::Above, 1024, 768), (0, 10));
+        assert_eq!(clamp_to_outputs(500, -300, 1280, 800, Side::Above, 1024, 768), (500, -300));
+        assert_eq!(clamp_to_outputs(1200, -300, 1280, 800, Side::Above, 1024, 768), (1023, -300));
+        assert_eq!(clamp_to_outputs(500, 1700, 1280, 800, Side::Below, 1024, 768), (500, 1567));
+        assert_eq!(clamp_to_outputs(500, -3, 1280, 800, Side::Right, 0, 0), (500, 0));
     }
 
     #[test]

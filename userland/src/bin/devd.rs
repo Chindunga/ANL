@@ -24,7 +24,7 @@ mod svcfile;
 /// The display choices, one `display<N> <role>` line each, kept across restarts (the kernel's file service
 /// lets devd, and only it, use this file).
 const CHOICES: &str = "/etc/aura/displays";
-const ROLES: [&str; 4] = ["extend", "extend-left", "mirror", "dark"];
+const ROLES: [&str; 6] = ["extend", "extend-left", "extend-above", "extend-below", "mirror", "dark"];
 
 /// The choices saved before a restart.
 fn load_choices() -> Vec<(String, &'static str)> {
@@ -131,8 +131,9 @@ fn part(key: &str, kind: &str, state: &str) {
 }
 
 /// What a monitor connected to a display output shows, by its size: (smallest width, smallest height, role,
-/// what it is). The kernel knows two roles: "extend" (the desktop grows onto it, right of the primary output;
-/// the default) and "mirror" (the desktop, at the monitor's size or the desktop's, whichever is smaller). The
+/// what it is). The kernel knows these roles: "extend" (the desktop grows onto it, right of the primary output;
+/// the default; "extend-left", "extend-above" and "extend-below" place it on another side, as the user may
+/// choose) and "mirror" (the desktop, at the monitor's size or the desktop's, whichever is smaller). The
 /// kernel mirrors where it cannot extend (an output already extends the desktop, or the screen buffer has no
 /// room). A monitor too small to show anything readable is left dark.
 const DISPLAYS: &[(u32, u32, &str, &str)] = &[(320, 200, "extend", "a monitor")];

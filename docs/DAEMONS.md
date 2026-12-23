@@ -152,8 +152,8 @@ the port daemons itself.
      it mirrors where it cannot extend (an output already extends the desktop). The user's choice for an
      output (`display <n> extend|mirror|dark`, sent as `displayset display<N> <role>`) is kept by devd and
      comes before the table for monitors connected to that output later, except that a monitor too small
-     is still left dark. The roles are `extend` (right of the primary output), `extend-left`, `mirror` and
-     `dark`. devd keeps the choices in `/etc/aura/displays`: the kernel's file service lets devd (and only
+     is still left dark. The roles are `extend` (right of the primary output), `extend-left`, `extend-above`,
+     `extend-below`, `mirror` and `dark`. devd keeps the choices in `/etc/aura/displays`: the kernel's file service lets devd (and only
      it) open that file, and devd path-limits itself to it, as logd does with the services log. Monitors
      found at start-up are offered to devd too. See
      DRIVERS.md, virtio-gpu. Tested in the `monitors` suite.

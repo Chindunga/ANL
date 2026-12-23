@@ -47,13 +47,15 @@ pub static SCREEN: crate::klock::Mutex<Screen> = crate::klock::Mutex::new(Screen
 pub static EXT: crate::klock::Mutex<(u8, u32, u32)> = crate::klock::Mutex::new((0, 0, 0));
 /// Width of the extended display (0: none).
 pub fn ext_w() -> usize { without_interrupts(|| EXT.lock().1 as usize) }
-/// The extended display stands left of the primary one: desktop x then runs from `-width` to the primary's
-/// width (the screen buffer keeps it right of the primary output either way).
-pub static EXT_LEFT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// The pointer's x range on the desktop: from `.0` to `.1` (exclusive).
-pub fn pointer_x_range(primary_w: usize) -> (i32, i32) {
-    let e = ext_w() as i32;
-    if EXT_LEFT.load(Ordering::Relaxed) { (-e, primary_w as i32) } else { (0, primary_w as i32 + e) }
+/// Where the extended display stands beside the primary one (`aurora_gfx::compositor::Side`: 0 right, 1 left,
+/// 2 above, 3 below). Desktop coordinates follow it; the screen buffer keeps it right of the primary output
+/// either way.
+pub static EXT_SIDE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+pub fn ext_side() -> aurora_gfx::compositor::Side { aurora_gfx::compositor::Side::from_u8(EXT_SIDE.load(Ordering::Relaxed)) }
+/// A pointer position moved onto the nearest output (the primary `w` x `h` one or the extended one).
+pub fn pointer_onto_outputs(x: i32, y: i32, w: usize, h: usize) -> (i32, i32) {
+    let (w2, h2) = without_interrupts(|| { let e = EXT.lock(); (e.1, e.2) });
+    aurora_gfx::compositor::clamp_to_outputs(x, y, w as i32, h as i32, ext_side(), w2 as i32, h2 as i32)
 }
 
 /// What each step of presentation copied, for `display` and the tests: frames rendered, frames whose damage

@@ -958,8 +958,8 @@ Not yet:
 - **Backend independence.** The software `Canvas` is the only renderer. The compositor reaches pixels only
   through it, but no second backend exists to prove the boundary.
 - **Multi-output.** A second monitor, connected at start or later, extends the desktop to the right
-  or left (GRAPHICS.md); `display <n> extend|left|right|mirror|dark` switches it, and devd keeps the choice
-  across restarts. A further monitor is mirrored. Not yet: placement above or below, more than one extended
+  left, above or below (GRAPHICS.md); `display <n> extend|left|right|above|below|mirror|dark` switches it,
+  and devd keeps the choice across restarts. A further monitor is mirrored. Not yet: more than one extended
   output.
 - **GPU composition.** Not done; only the cursor uses a hardware plane.
 

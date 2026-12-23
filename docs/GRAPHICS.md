@@ -267,7 +267,20 @@ The rules are in one pure module, `gfx/src/surfspec.rs`, which the kernel uses a
       checked against a full composition, switching sides) and in `monitors` (`display 1 left`, a Terminal
       dragged across the left edge, and a restart that restores the left placement from the file).
 
-   Not yet: an extended output above or below the primary, more than one extended output, per-output
-   scale. **GPU acceleration**: composition stays on the CPU. Only
+   8. Step 5: above and below as well (`display <output> above|below`). The fold is now general
+      (`compositor::Fold`): the extended output's desktop rectangle starts at an origin that follows from the
+      side (`compositor::Side`), and its part of the canvas lies `(w - ex, -ey)` away; a window or the pointer
+      sprite across an edge is drawn in each output's part, clipped to it, and damage is the box around both
+      parts. The pointer is kept on the outputs, moving to the nearest one where they do not touch
+      (`compositor::clamp_to_outputs`, which the kernel's pointer uses too), so it no longer reaches the
+      dead corner beside a smaller extended output. Windows may go up onto an output above (their top may
+      reach `-h2`); the menu bar takes clicks only on the primary output. Changing sides keeps windows on the
+      extended output at the same place on it. Tested in `aurora-preview extend` (above and below: the
+      pointer's limits, a window across the top edge drawn in both parts, moving with the output to below)
+      and in `monitors` (`display 1 above`, the Terminal moving with the output and dragged across the top
+      edge, and the restart restoring the placement above).
+
+   Not yet: more than one extended output, per-output scale, an extended output offset along the edge
+   (it starts at the primary output's top or left edge). **GPU acceleration**: composition stays on the CPU. Only
    the pointer uses a hardware plane (the virtio-gpu cursor). The refresh rate is fixed at 60 Hz and is not
    read from EDID.
