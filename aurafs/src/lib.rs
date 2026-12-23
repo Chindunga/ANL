@@ -2077,6 +2077,32 @@ mod tests {
         fs
     }
 
+    /// Roadmap §12.2, compatibility across a system update: a newer kernel never rewrites the on-disk format of
+    /// a volume it mounts, so the previous generation can still mount the root after a trial falls back. Every
+    /// format version keeps its number through writes, commits and remounts.
+    #[test]
+    fn format_version_survives_use_by_a_newer_kernel() {
+        let mut tested = std::vec::Vec::new();
+        for v in 1..=SHARED_VERSION {
+            let fs = AuraFs::format_version(RamDisk::new(2048), "old", 1, 7, Compression::None, v);
+            let Ok(mut fs) = fs else { continue }; // a version this build can no longer create
+            fs.provision_dir("/home", 0, Sphere::System).unwrap();
+            fs.provision_dir("/home/alice", 1000, Sphere::Private).unwrap();
+            fs.commit().unwrap();
+            let mut fs = AuraFs::mount(fs.into_device(), 2).unwrap();
+            fs.write_file(&ALICE, "/home/alice/a.txt", &[7u8; 9000], false).unwrap();
+            fs.write_file(&ALICE, "/home/alice/a.txt", b"more", true).unwrap();
+            fs.sync().unwrap();
+            let dev = fs.into_device();
+            assert_eq!(u32::from_le_bytes(dev.data[8..12].try_into().unwrap()), v, "format version {v} rewritten");
+            let mut fs = AuraFs::mount(dev, 3).unwrap();
+            assert_eq!(fs.read_file(&ALICE, "/home/alice/a.txt").unwrap().len(), 9004);
+            tested.push(v);
+        }
+        assert!(tested.contains(&VERSION) && tested.contains(&SHARED_VERSION), "{tested:?}");
+        std::println!("format versions kept through use: {tested:?}");
+    }
+
     #[test]
     fn encryption_at_rest() {
         let mut fs = vol();
