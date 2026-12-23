@@ -43,7 +43,37 @@ pub struct Scene<'a> {
     pub glass_from_y: usize,
 }
 
+/// An extended output placed left of the primary one (docs/GRAPHICS.md). Desktop x then runs from `-w2` to
+/// `w`; the canvas keeps the primary output at `0..w` and the extended one at `w..w + w2`, so desktop x below 0
+/// lies `w + w2` further right in the canvas. Windows and the pointer use desktop x; the compositor folds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fold { pub w: i32, pub w2: i32 }
+
+impl Fold {
+    /// Canvas x of desktop x.
+    pub fn x(&self, x: i32) -> i32 { if x < 0 { x + self.w + self.w2 } else { x } }
+    /// The canvas region of a desktop rectangle. One that straddles the primary output's left edge covers
+    /// both parts, so it becomes the whole width (damage may be larger than the change, never smaller).
+    pub fn region(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> Region {
+        if x1 <= 0 { Region::from_i32(x0.max(-self.w2) + self.w + self.w2, y0, x1 + self.w + self.w2, y1) }
+        else if x0 >= 0 { Region::from_i32(x0, y0, x1.min(self.w), y1) }
+        else { Region::from_i32(0, y0, self.w + self.w2, y1) }
+    }
+}
+
+/// A desktop rectangle as a canvas region, with or without a fold.
+pub fn desk_region(fold: Option<Fold>, x0: i32, y0: i32, x1: i32, y1: i32) -> Region {
+    match fold { Some(f) => f.region(x0, y0, x1, y1), None => Region::from_i32(x0, y0, x1, y1) }
+}
+
+fn meet(a: Clip, b: Clip) -> Option<Clip> {
+    let c = (a.0.max(b.0), a.1.max(b.1), a.2.min(b.2), a.3.min(b.3));
+    (c.0 < c.2 && c.1 < c.3).then_some(c)
+}
+
 pub struct Compositor {
+    /// Set while an extended output lies left of the primary one.
+    pub fold: Option<Fold>,
     pub w: usize,
     pub h: usize,
     pub under: Canvas,
@@ -67,7 +97,7 @@ pub struct Compositor {
 
 impl Compositor {
     pub fn new(w: usize, h: usize) -> Self {
-        Self { w, h, under: Canvas::new(w, h, 0), back: Canvas::new(w, h, 0), damage: Damage::new(w as u32, h as u32), marks: 0,
+        Self { fold: None, w, h, under: Canvas::new(w, h, 0), back: Canvas::new(w, h, 0), damage: Damage::new(w as u32, h as u32), marks: 0,
                needs_compose: true, verify: false, misses: 0, clipped: 0, checks: 0, body_diffs: 0, composed_px: 0, multi: false, whole_from: None, whole_seen: Vec::new(), trace: Vec::new() }
     }
 
@@ -189,9 +219,27 @@ impl Compositor {
     fn layers(&mut self, clip: Option<(usize, usize, usize, usize)>, scene: &Scene, chrome: &mut dyn FnMut(&mut Canvas)) {
         self.under.set_clip(clip);
         self.under.blit_from(scene.wallpaper);
-        for l in &scene.windows {
-            self.under.shade(l.shadow, l.shadow_w, l.x - l.margin as i32, l.y - l.margin as i32, l.hole);
-            self.under.blit_masked(l.body, l.mask, l.x, l.y);
+        match self.fold {
+            None => for l in &scene.windows {
+                self.under.shade(l.shadow, l.shadow_w, l.x - l.margin as i32, l.y - l.margin as i32, l.hole);
+                self.under.blit_masked(l.body, l.mask, l.x, l.y);
+            },
+            Some(f) => {
+                // The primary output's part of each window, then the part left of it on the extended output.
+                let all = clip.unwrap_or((0, 0, self.w, self.h));
+                let (w, w2) = (f.w as usize, f.w2 as usize);
+                let parts = [(meet(all, (0, 0, w, self.h)), 0), (meet(all, (w, 0, w + w2, self.h)), f.w + f.w2)];
+                for (c, dx) in parts {
+                    let Some(c) = c else { continue };
+                    self.under.set_clip(Some(c));
+                    for l in &scene.windows {
+                        if dx != 0 && l.x - l.margin as i32 >= 0 { continue; }
+                        self.under.shade(l.shadow, l.shadow_w, l.x + dx - l.margin as i32, l.y - l.margin as i32, l.hole);
+                        self.under.blit_masked(l.body, l.mask, l.x + dx, l.y);
+                    }
+                }
+                self.under.set_clip(clip);
+            }
         }
         chrome(&mut self.under);
         self.under.set_clip(None);
@@ -231,12 +279,12 @@ impl Compositor {
     pub fn body_changed(&mut self, old: Option<&[u32]>, new: &Canvas, x: i32, y: i32) -> Option<(usize, usize)> {
         let (bw, bh) = (new.w, new.h);
         let Some(old) = old else {
-            self.damage.add(Region::from_i32(x, y, x + bw as i32 + 1, y + bh as i32 + 1));
+            self.damage.add(desk_region(self.fold, x, y, x + bw as i32 + 1, y + bh as i32 + 1));
             return Some((bw, bh));
         };
         let (x0, y0, x1, y1) = diff_bounds(old, &new.px, bw, bh)?;
         self.body_diffs += 1;
-        self.damage.add(Region::from_i32(x + x0 as i32, y + y0 as i32, x + x1 as i32, y + y1 as i32));
+        self.damage.add(desk_region(self.fold, x + x0 as i32, y + y0 as i32, x + x1 as i32, y + y1 as i32));
         Some((x1 - x0, y1 - y0))
     }
 }
@@ -257,6 +305,21 @@ pub fn diff_bounds(old: &[u32], new: &[u32], w: usize, h: usize) -> Option<(usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fold_maps_desktop_rectangles_to_the_canvas() {
+        let f = Fold { w: 1280, w2: 1024 };
+        assert_eq!(f.x(-1), 2303);
+        assert_eq!(f.x(-1024), 1280);
+        assert_eq!(f.x(5), 5);
+        // On the extended output (left of the primary): moved right by both widths.
+        assert_eq!(f.region(-300, 10, -100, 20).tuple(), (2004, 10, 2204, 20));
+        // On the primary: clipped to it (the canvas right of it belongs to the extended output).
+        assert_eq!(f.region(1200, 0, 1400, 5).tuple(), (1200, 0, 1280, 5));
+        // Across the edge: both parts, so the whole width.
+        assert_eq!(f.region(-50, 0, 50, 5).tuple(), (0, 0, 2304, 5));
+        assert_eq!(desk_region(None, -50, 0, 50, 5).tuple(), (0, 0, 50, 5));
+    }
 
     #[test]
     fn diff_bounds_finds_the_changed_box() {

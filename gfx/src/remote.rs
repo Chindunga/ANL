@@ -51,8 +51,9 @@ pub enum Cmd {
     AppCrashed { id: u32, prog: String, why: String },
     /// ABI 1.23: the program of surface `id` takes the file dropped with `token`; the answer is `ok <path>`.
     DropTake { id: u32, token: u32 },
-    /// An extended display `w` x `h` right of the primary output, or 0 x 0 when it went away (docs/GRAPHICS.md).
-    Extend { w: u32, h: u32 },
+    /// An extended display `w` x `h` right of the primary output (`left`: left of it), or 0 x 0 when it went
+    /// away (docs/GRAPHICS.md).
+    Extend { w: u32, h: u32, left: bool },
 }
 
 /// What one command changed, for the kernel's event loop.
@@ -180,7 +181,7 @@ impl Wire for Cmd {
             Cmd::OpenFile { id, path } => { w.u8(24); id.put(w); path.put(w); }
             Cmd::AppCrashed { id, prog, why } => { w.u8(25); id.put(w); prog.put(w); why.put(w); }
             Cmd::DropTake { id, token } => { w.u8(26); id.put(w); token.put(w); }
-            Cmd::Extend { w: ew, h } => { w.u8(27); ew.put(w); h.put(w); }
+            Cmd::Extend { w: ew, h, left } => { w.u8(27); ew.put(w); h.put(w); left.put(w); }
         }
     }
     fn get(r: &mut R) -> Option<Self> {
@@ -201,7 +202,7 @@ impl Wire for Cmd {
             24 => Cmd::OpenFile { id: r.get()?, path: r.get()? },
             25 => Cmd::AppCrashed { id: r.get()?, prog: r.get()?, why: r.get()? },
             26 => Cmd::DropTake { id: r.get()?, token: r.get()? },
-            27 => Cmd::Extend { w: r.get()?, h: r.get()? },
+            27 => Cmd::Extend { w: r.get()?, h: r.get()?, left: r.get()? },
             _ => return None,
         })
     }
@@ -257,7 +258,7 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
         Cmd::OpenFile { id, path } => { let (a, r) = d.surface_open(id, &path, p); o.answer = a; r }
         Cmd::AppCrashed { id, prog, why } => { d.app_crashed(id, &prog, &why); Redraw::Full }
         Cmd::DropTake { id, token } => { o.answer = d.surface_drop(id, token); Redraw::None }
-        Cmd::Extend { w, h } => { d.set_extended(w as usize, h as usize); Redraw::Full }
+        Cmd::Extend { w, h, left } => { d.set_extended(w as usize, h as usize, left); Redraw::Full }
         Cmd::Media { frame, pos_ms, playing, ended, presented, dropped, levels, error, audio_failed } => {
             let px = frame.and_then(|(w, h)| { let n = w as usize * h as usize; (n <= pic.len()).then(|| (&pic[..n], w as usize, h as usize)) });
             let t = MediaTick { frame: px, pos_ms, playing, ended, presented, dropped, levels: levels.as_deref(), error: error.as_deref(), audio_failed };
@@ -303,7 +304,7 @@ mod tests {
             Cmd::Event(Event::Button(true)), Cmd::Tick(5), Cmd::Print(vec!["a".into()]), Cmd::ShellEffects(vec![Effect::Lock]),
             Cmd::Resume { now_ms: 7, fresh: true }, Cmd::Close(App::Player), Cmd::Carry { cursor: (1, 2), zoom: 3 }, Cmd::Render,
             Cmd::Media { frame: Some((2, 2)), pos_ms: 9, playing: true, ended: false, presented: 1, dropped: 0, levels: Some(vec![0.5]), error: None, audio_failed: false },
-            Cmd::SurfaceNew { id: 3, w: 320, h: 200, title: "demo".into() }, Cmd::SurfaceCommit(3), Cmd::SurfaceResize { id: 3, w: 64, h: 48 }, Cmd::SurfaceGone(3), Cmd::Close(App::Client(2)), Cmd::Extend { w: 1024, h: 768 }, Cmd::Extend { w: 0, h: 0 },
+            Cmd::SurfaceNew { id: 3, w: 320, h: 200, title: "demo".into() }, Cmd::SurfaceCommit(3), Cmd::SurfaceResize { id: 3, w: 64, h: 48 }, Cmd::SurfaceGone(3), Cmd::Close(App::Client(2)), Cmd::Extend { w: 1024, h: 768, left: false }, Cmd::Extend { w: 800, h: 600, left: true }, Cmd::Extend { w: 0, h: 0, left: false },
             Cmd::SurfaceNotify { id: 3, text: "Saved\nnotes.txt".into() }, Cmd::ClipSet { id: 3, text: "a\nb".into() }, Cmd::ClipGet(3),
             Cmd::Appearance(3), Cmd::OpenFile { id: 3, path: "/public/chime.wav".into() },
             Cmd::AppCrashed { id: 3, prog: "demo".into(), why: "a page fault".into() }, Cmd::DropTake { id: 3, token: 2 },

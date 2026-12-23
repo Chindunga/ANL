@@ -233,11 +233,13 @@ display list changes. The driver checks four times a second, clears the event, a
 - When the extended monitor goes away, the desktop shrinks back to the primary output.
 - A monitor connected at start-up is reported the same way once the first frame is shown. The kernel holds
   it until devd runs (at most 30 s after start, then it mirrors), so devd decides it too.
-- The user can switch an output's role: `display <output> extend|mirror|dark`. The kernel sends devd
+- The user can switch an output's role: `display <output> extend|left|right|mirror|dark` (`left` places
+  the extended output left of the primary one; `extend` and `right` to its right). The kernel sends devd
   `displayset display<N> <role>`; devd keeps the choice for monitors connected to that output later and
   answers at once (`bind display<N> <role>` or `none`). The driver, which checks for new answers about the
   outputs it shows, carries it out. Leaving extend shrinks the desktop back. `display` lists the outputs,
-  their monitors' sizes and what each shows. devd keeps the choices while it runs; they are not stored.
+  their monitors' sizes and what each shows. devd keeps the choices in `/etc/aura/displays`, so they hold
+  after a restart.
 - After a wake from sleep the driver sets an extended output up again and keeps a dark one dark.
 - Output 0, the primary, keeps the desktop whatever happens to its monitor.
 
@@ -248,7 +250,9 @@ outputs with `display`, switches output 1 to mirror with `display 1 mirror` (out
 0), and disconnects it. It connects one at 800x600, which devd mirrors as chosen before, switches it back
 with `display 1 extend`, and disconnects it. After the 160x120 monitor, it connects 1024x768 and restarts
 the machine (`system_reset`): the driver reports the monitor at start, devd extends the desktop, the
-extended output is dark at the sign-in screen and lit after sign-in. Last, a 160x120 monitor that devd leaves dark. Real HDMI
+extended output is dark at the sign-in screen and lit after sign-in. Before that restart it places the
+output left of the primary (`display 1 left`) and drags the Terminal across the left edge; after it, devd
+restores the left placement from its file. Last, a 160x120 monitor that devd leaves dark. Real HDMI
 and DisplayPort hot-plug detect lines (on Intel, AMD or other GPUs) need those GPUs' own drivers, which
 Aurora does not have, so it is not tested on real hardware.
 

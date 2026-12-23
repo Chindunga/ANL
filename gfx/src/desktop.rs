@@ -8,7 +8,7 @@
 use crate::sysui::{self, SoftState};
 use crate::apps::{self, FilesState, NotesState, PlayerState, SettingsState, TermState, PROMPT};
 use crate::canvas::{sd_rrect, Canvas, Color};
-use crate::compositor::{Compositor, Scene, WinLayer};
+use crate::compositor::{desk_region, Compositor, Fold, Scene, WinLayer};
 use crate::damage::Region;
 use crate::chrome::{self, BarInfo, FindView, ShelfItem, Sprite};
 use crate::lock::{self, LockState, Toast};
@@ -92,6 +92,11 @@ pub struct Win {
     /// Only the content changed: before the next frame the body is drawn again and compared with what it was, and
     /// only the pixels that differ are damaged (`settle_bodies`).
     diff: bool,
+}
+
+impl Win {
+    /// The window's pixels as last drawn (None before its first frame).
+    pub fn body(&self) -> Option<&Canvas> { self.body.as_ref() }
 }
 
 impl Win {
@@ -198,6 +203,8 @@ pub struct Desktop {
     /// primary output; `w` and `h` stay the primary's, which the bar, the Dock and centred sheets use, while the
     /// compositor, the pointer and window moves span both.
     ext: (usize, usize),
+    /// The extended output lies left of the primary one (desktop x then runs from `-ext.0` to `w`).
+    ext_left: bool,
     /// The wallpaper across both outputs while one is extended (the primary's part is `wall`).
     wall_full: Option<Canvas>,
     /// Surfaces, damage and composition.
@@ -344,7 +351,7 @@ impl Desktop {
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), switcher: None, file_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, ext: (0, 0), wall_full: None, accent, clock,
+            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), switcher: None, file_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, ext: (0, 0), ext_left: false, wall_full: None, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
             files: FilesState { path: home.clone(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new() },
             notes: NotesState { path: String::new(), text: String::new(), note: String::new(), scroll: 0 },
@@ -441,7 +448,7 @@ impl Desktop {
     fn win_extent(&self, i: usize) -> Region {
         let r = self.wins[i].r;
         let m = SH_M as i32;
-        Region::from_i32(r.x as i32 - m, r.y as i32 - m, (r.x + r.w) as i32 + m, (r.y + r.h) as i32 + m + SH_OFF as i32)
+        desk_region(self.comp.fold, r.x as i32 - m, r.y as i32 - m, (r.x + r.w) as i32 + m, (r.y + r.h) as i32 + m + SH_OFF as i32)
     }
 
     /// Only the content of `app`'s window changed (not its place, size or stacking): the damage is the part of
@@ -594,30 +601,67 @@ impl Desktop {
     /// Width of the whole desktop: the primary output and, right of it, an extended one.
     pub fn total_w(&self) -> usize { self.w + self.ext.0 }
 
+    /// Desktop x the pointer and windows may reach: from `.0` up to (not including) `.1`.
+    pub fn x_range(&self) -> (i32, i32) {
+        if self.ext_left { (-(self.ext.0 as i32), self.w as i32) } else { (0, (self.w + self.ext.0) as i32) }
+    }
+
+    /// Whether the extended output is left of the primary one.
+    pub fn extended_left(&self) -> bool { self.ext_left }
+
     /// Size of the extended output (0 x 0: none).
     pub fn extended(&self) -> (usize, usize) { self.ext }
 
     /// Adds an extended output `w2` x `h2` right of the primary one, or (0 x 0) takes it away. The compositor
     /// and the wallpaper grow to the whole width; windows left on an output that went away come back onto the
     /// primary one, and so does the pointer.
-    pub fn set_extended(&mut self, w2: usize, h2: usize) {
+    pub fn set_extended(&mut self, w2: usize, h2: usize, left: bool) {
         let (w2, h2) = if w2 == 0 || h2 == 0 { (0, 0) } else { (w2, h2.min(self.h)) };
-        if self.ext == (w2, h2) { return; }
+        let left = left && w2 > 0;
+        if self.ext == (w2, h2) && self.ext_left == left { return; }
+        // Windows on the extended output stay on it when it changes side: its desktop x moves by the width of
+        // both outputs (right: `w..w + w2`, left: `-w2..0`).
+        let before: Vec<f32> = self.wins.iter().map(|w| w.r.x).collect();
+        let (was_w2, was_left) = (self.ext.0 as f32, self.ext_left);
+        let span = self.w as f32 + was_w2;
+        for win in self.wins.iter_mut() {
+            if was_left && !left && w2 > 0 && win.r.x + win.r.w / 2.0 < 0.0 { win.r.x += span; }
+            if !was_left && left && win.r.x + win.r.w / 2.0 > self.w as f32 { win.r.x -= span; }
+        }
         self.ext = (w2, h2);
+        self.ext_left = left;
         let verify = self.comp.verify;
         self.comp = Compositor::new(self.w + w2, self.h);
         self.comp.verify = verify;
+        self.comp.fold = left.then_some(Fold { w: self.w as i32, w2: w2 as i32 });
         self.make_wall_full();
         self.apply_fx();
+        let (lo, hi) = self.x_range();
         if w2 == 0 {
             let w = self.w as f32;
             for win in self.wins.iter_mut() {
                 if win.r.x + 80.0 > w { win.r.x = (w - win.r.w).max(0.0); }
+                if win.r.x + win.r.w < 80.0 { win.r.x = 0.0; }
             }
-            self.cursor.0 = self.cursor.0.min(self.w as i32 - 1);
             self.trace.push(format!("wm: extended display gone; desktop is {}x{}", self.w, self.h));
         } else {
-            self.trace.push(format!("wm: desktop extended to {}x{} (second output {}x{} at x={})", self.w + w2, self.h, w2, h2, self.w));
+            let (lo_f, hi_f) = (lo as f32, hi as f32);
+            for win in self.wins.iter_mut() {
+                if win.r.x + 80.0 > hi_f { win.r.x = (hi_f - win.r.w).max(lo_f); }
+                if win.r.x + win.r.w < lo_f + 80.0 { win.r.x = lo_f; }
+            }
+            if left {
+                self.trace.push(format!("wm: desktop extended to {}x{} (second output {}x{} left of the primary, x={}..0)", self.w + w2, self.h, w2, h2, -(w2 as i32)));
+            } else {
+                self.trace.push(format!("wm: desktop extended to {}x{} (second output {}x{} at x={})", self.w + w2, self.h, w2, h2, self.w));
+            }
+        }
+        self.cursor.0 = self.cursor.0.clamp(lo, hi - 1);
+        for win in self.wins.iter_mut() { win.restore = None; }
+        // Windows moved to stay on an output (logged as a move by the user is).
+        for (i, x0) in before.into_iter().enumerate() {
+            let r = self.wins[i].r;
+            if r.x != x0 { self.trace.push(format!("wm: moved {} to {},{}", self.wins[i].app.name(), r.x as i32, r.y as i32)); }
         }
         self.saved_at = None;
         self.comp.recompose_all();
@@ -981,7 +1025,10 @@ impl Desktop {
         if !(pic || ctl) { return MediaDraw::None; }
         if self.wins[i].min { self.wins[i].dirty = true; return MediaDraw::None; }
         let top = i + 1 == self.wins.len();
-        if !top || self.find_open || self.centre.open || self.switcher.is_some() || self.locked.is_some() || self.comp.needs_compose() || self.drag.is_some() || self.resize.is_some() {
+        if !top || self.find_open || self.centre.open || self.switcher.is_some() || self.locked.is_some() || self.comp.needs_compose() || self.drag.is_some() || self.resize.is_some()
+            || (self.comp.fold.is_some() && self.wins[i].r.x < 0.0) {
+            // (A window on an output left of the primary one is composed whole: the quick copy assumes canvas
+            // x is desktop x.)
             self.mark(App::Player);
             return MediaDraw::Full;
         }
@@ -1604,7 +1651,7 @@ impl Desktop {
         if let Event::Key(Key::Zoom(d)) = ev { return self.set_zoom(match d { 0 => 1, d if d > 0 => self.zoom + 1, _ => self.zoom.saturating_sub(1) }); }
         if self.locked.is_some() {
             return match ev {
-                Event::Pointer { x, y } => { self.cursor = (x.clamp(0, self.total_w() as i32 - 1), y.clamp(0, self.h as i32 - 1)); Redraw::Cursor }
+                Event::Pointer { x, y } => { self.cursor = (x.clamp(self.x_range().0, self.x_range().1 - 1), y.clamp(0, self.h as i32 - 1)); Redraw::Cursor }
                 Event::Button(down) => {
                     if down == self.button { return Redraw::None; }
                     self.button = down;
@@ -1617,7 +1664,7 @@ impl Desktop {
         if self.prompt.is_some() { return self.prompt_event(ev, p); }
         match ev {
             Event::Pointer { x, y } => {
-                self.cursor = (x.clamp(0, self.total_w() as i32 - 1), y.clamp(0, self.h as i32 - 1));
+                self.cursor = (x.clamp(self.x_range().0, self.x_range().1 - 1), y.clamp(0, self.h as i32 - 1));
                 // A drag that began in a program window's content goes on being that window's.
                 if let Some((id, slot)) = self.press_client.filter(|_| self.button) {
                     if let Some(pt) = self.client_point(slot) { self.pointer_event(id, SURF_PTR_MOVE, pt); }
@@ -1635,14 +1682,15 @@ impl Desktop {
                     if let Some(i) = self.idx(app) {
                         let (dx, dy) = (self.cursor.0 as f32 - px, self.cursor.1 as f32 - py);
                         let mut r = r0;
-                        if edges & 2 != 0 { r.w = (r0.w + dx).clamp(MIN_W, self.total_w() as f32 - r0.x); }
+                        if edges & 2 != 0 { r.w = (r0.w + dx).clamp(MIN_W, self.x_range().1 as f32 - r0.x); }
                         if edges & 1 != 0 { let w = (r0.w - dx).clamp(MIN_W, r0.x + r0.w); r.x = r0.x + r0.w - w; r.w = w; }
                         if edges & 4 != 0 { r.h = (r0.h + dy).clamp(MIN_H, self.h as f32 - r0.y); }
                         let (r, cur) = (r.snap(), self.wins[i].r);
                         if (r.x, r.y, r.w, r.h) != (cur.x, cur.y, cur.w, cur.h) {
                             self.wins[i].r = r; self.wins[i].restore = None; self.wins[i].dirty = true;
-                            self.dirty_region(win_extent(cur));
-                            self.dirty_region(win_extent(r));
+                            let f = self.comp.fold;
+                            self.dirty_region(win_extent(f, cur));
+                            self.dirty_region(win_extent(f, r));
                             return Redraw::Full;
                         }
                     }
@@ -1651,8 +1699,9 @@ impl Desktop {
                 if let Some((app, ox, oy)) = self.drag {
                     if let Some(i) = self.idx(app) {
                         let top = BAR_H + 4.0;
+                        let (lo, hi) = self.x_range();
                         let wr = &mut self.wins[i].r;
-                        let nx = (self.cursor.0 as f32 - ox).clamp(80.0 - wr.w, (self.w + self.ext.0) as f32 - 80.0);
+                        let nx = (self.cursor.0 as f32 - ox).clamp(lo as f32 + 80.0 - wr.w, hi as f32 - 80.0);
                         let ny = (self.cursor.1 as f32 - oy).clamp(top, self.h as f32 - 60.0);
                         if nx != wr.x || ny != wr.y {
                             let old = *wr;
@@ -1660,8 +1709,9 @@ impl Desktop {
                             let new = *wr;
                             self.wins[i].restore = None;
                             // A move changes only where the window, its shadow and its outline were and are.
-                            self.dirty_region(win_extent(old));
-                            self.dirty_region(win_extent(new));
+                            let f = self.comp.fold;
+                            self.dirty_region(win_extent(f, old));
+                            self.dirty_region(win_extent(f, new));
                             return Redraw::Full;
                         }
                     }
@@ -2101,7 +2151,7 @@ impl Desktop {
     /// The admin rights prompt takes every event while it is up.
     fn elevate_event(&mut self, ev: Event, p: &mut dyn Provider) -> Redraw {
         match ev {
-            Event::Pointer { x, y } => { self.cursor = (x.clamp(0, self.total_w() as i32 - 1), y.clamp(0, self.h as i32 - 1)); Redraw::Cursor }
+            Event::Pointer { x, y } => { self.cursor = (x.clamp(self.x_range().0, self.x_range().1 - 1), y.clamp(0, self.h as i32 - 1)); Redraw::Cursor }
             Event::Button(down) => {
                 if down == self.button { return Redraw::None; }
                 self.button = down;
@@ -2129,7 +2179,7 @@ impl Desktop {
     /// While a prompt is up it takes every event; nothing reaches the windows behind it.
     fn prompt_event(&mut self, ev: Event, p: &mut dyn Provider) -> Redraw {
         match ev {
-            Event::Pointer { x, y } => { self.cursor = (x.clamp(0, self.total_w() as i32 - 1), y.clamp(0, self.h as i32 - 1)); Redraw::Cursor }
+            Event::Pointer { x, y } => { self.cursor = (x.clamp(self.x_range().0, self.x_range().1 - 1), y.clamp(0, self.h as i32 - 1)); Redraw::Cursor }
             Event::Button(down) => {
                 if down == self.button { return Redraw::None; }
                 self.button = down;
@@ -3160,13 +3210,13 @@ impl Desktop {
         }
         if partial {
             // The pointer is drawn again: where it was and where it is now.
-            if let Some((ox, oy)) = self.saved_at { self.comp.also(Region::from_i32(ox, oy, ox + sw, oy + sh)); }
+            if let Some((ox, oy)) = self.saved_at { self.comp.also(desk_region(self.comp.fold, ox, oy, ox + sw, oy + sh)); }
         }
         let before = self.comp.snapshot();
         self.render_frame();
         if partial {
             let (ox, oy) = self.sprite_origin();
-            self.comp.also(Region::from_i32(ox, oy, ox + sw, oy + sh));
+            self.comp.also(desk_region(self.comp.fold, ox, oy, ox + sw, oy + sh));
         }
         if let Some(before) = before { self.comp.check_frame(before); }
         self.trace.append(&mut self.comp.trace);
@@ -3261,29 +3311,54 @@ impl Desktop {
 
     fn sprite_origin(&self) -> (i32, i32) { (self.cursor.0 - self.sprite.hot.0, self.cursor.1 - self.sprite.hot.1) }
 
+    /// Canvas x of desktop x `tx`, if a pixel of an output is there.
+    fn canvas_x(&self, tx: i32) -> Option<usize> {
+        match self.comp.fold {
+            None => (tx >= 0 && (tx as usize) < self.comp.back.w).then_some(tx as usize),
+            Some(f) => (tx >= -f.w2 && tx < f.w).then(|| f.x(tx) as usize),
+        }
+    }
+
     fn draw_cursor(&mut self) {
         let (ox, oy) = self.sprite_origin();
         let (sw, sh) = (self.sprite.w, self.sprite.h);
+        let cw = self.comp.back.w;
         for y in 0..sh {
             for x in 0..sw {
                 let (tx, ty) = (ox + x as i32, oy + y as i32);
-                if tx >= 0 && ty >= 0 && (tx as usize) < self.comp.back.w && (ty as usize) < self.h {
-                    self.saved[y * sw + x] = self.comp.back.px[ty as usize * self.comp.back.w + tx as usize];
+                if let (Some(cx), true) = (self.canvas_x(tx), ty >= 0 && (ty as usize) < self.h) {
+                    self.saved[y * sw + x] = self.comp.back.px[ty as usize * cw + cx];
                 }
             }
         }
         self.saved_at = Some((ox, oy));
-        self.comp.back.draw_sprite(&self.sprite.px, &self.sprite.alpha, sw, ox, oy);
+        match self.comp.fold {
+            None => self.comp.back.draw_sprite(&self.sprite.px, &self.sprite.alpha, sw, ox, oy),
+            Some(f) => {
+                // Each output's part of the sprite (it may sit across the primary output's left edge).
+                let h = self.h;
+                if ox < 0 {
+                    self.comp.back.set_clip(Some((f.w as usize, 0, (f.w + f.w2) as usize, h)));
+                    self.comp.back.draw_sprite(&self.sprite.px, &self.sprite.alpha, sw, ox + f.w + f.w2, oy);
+                }
+                if ox + sw as i32 > 0 {
+                    self.comp.back.set_clip(Some((0, 0, f.w as usize, h)));
+                    self.comp.back.draw_sprite(&self.sprite.px, &self.sprite.alpha, sw, ox, oy);
+                }
+                self.comp.back.set_clip(None);
+            }
+        }
     }
 
     fn restore_cursor(&mut self) {
         let Some((ox, oy)) = self.saved_at.take() else { return };
         let (sw, sh) = (self.sprite.w, self.sprite.h);
+        let cw = self.comp.back.w;
         for y in 0..sh {
             for x in 0..sw {
                 let (tx, ty) = (ox + x as i32, oy + y as i32);
-                if tx >= 0 && ty >= 0 && (tx as usize) < self.comp.back.w && (ty as usize) < self.h {
-                    self.comp.back.px[ty as usize * self.comp.back.w + tx as usize] = self.saved[y * sw + x];
+                if let (Some(cx), true) = (self.canvas_x(tx), ty >= 0 && (ty as usize) < self.h) {
+                    self.comp.back.px[ty as usize * cw + cx] = self.saved[y * sw + x];
                 }
             }
         }
@@ -3298,18 +3373,15 @@ impl Desktop {
         let new = self.saved_at.unwrap();
         let (sw, sh) = (self.sprite.w as i32, self.sprite.h as i32);
         let (a, b) = (old.unwrap_or(new), new);
-        let x0 = a.0.min(b.0).max(0) as usize;
-        let y0 = a.1.min(b.1).max(0) as usize;
-        let x1 = ((a.0.max(b.0) + sw).max(0) as usize).min(self.comp.back.w);
-        let y1 = ((a.1.max(b.1) + sh).max(0) as usize).min(self.h);
-        (x0, y0, x1, y1)
+        let r = desk_region(self.comp.fold, a.0.min(b.0), a.1.min(b.1), a.0.max(b.0) + sw, a.1.max(b.1) + sh);
+        (r.x0 as usize, r.y0 as usize, (r.x1 as usize).min(self.comp.back.w), (r.y1 as usize).min(self.h))
     }
 }
 
 /// Everything a window draws on the screen: its body, its shadow (offset downwards) and its focus outline.
-fn win_extent(r: Rect) -> Region {
+fn win_extent(fold: Option<Fold>, r: Rect) -> Region {
     let m = (SH_M + SH_OFF) as i32 + 4;
-    Region::from_i32(r.x as i32 - m, r.y as i32 - m, (r.x + r.w) as i32 + m + 1, (r.y + r.h) as i32 + m + 1)
+    desk_region(fold, r.x as i32 - m, r.y as i32 - m, (r.x + r.w) as i32 + m + 1, (r.y + r.h) as i32 + m + 1)
 }
 
 fn aurafs_parent(p: &str) -> String {

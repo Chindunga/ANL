@@ -1,5 +1,6 @@
 # The device daemon: decides whether drivers started after boot are restarted when they end (the kernel keeps
-# the storage drivers built into its image, and decides alone when devd does not answer).
+# the storage drivers built into its image, and decides alone when devd does not answer). It also keeps the
+# display choices in /etc/aura/displays, path-limited to that file.
 [service]
 name = "devd"
 exec = "devd"
@@ -16,4 +17,4 @@ timeout_ms = 5000
 
 [limits]
 memory_mb = 16
-calls = ["console", "memory", "ipc"]
+calls = ["console", "memory", "ipc", "files"]

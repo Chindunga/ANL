@@ -212,7 +212,7 @@ fn extend(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
     let misses = |d: &mut Desktop| d.trace.iter().filter(|l| l.contains("differ from a full composition") || l.contains("changed outside")).count();
     d.set_verify(true);
     d.render();
-    d.set_extended(1024, 768);
+    d.set_extended(1024, 768, false);
     d.render();
     check(d.back().w == 2304 && d.back().h == 800 && d.total_w() == 2304, "the picture spans both outputs (2304x800)");
     check(d.back().px[400 * 2304 + 1800] != 0, "the extended output shows the wallpaper");
@@ -229,19 +229,68 @@ fn extend(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
     let ti = d.wins.iter().position(|w| w.app == aurora_gfx::App::Terminal).unwrap();
     check(d.wins[ti].r.x >= 1100.0, &format!("the Terminal moved across the edge (x={})", d.wins[ti].r.x));
     save(d.back(), "extended");
-    d.lock("preview", s);
-    d.render();
-    // Every pixel but the pointer's.
-    let (cx, cy) = (d.cursor.0 as usize, d.cursor.1 as usize);
-    let dark = (0..800usize).step_by(7).all(|y| (1280..2304usize).step_by(13)
-        .all(|x| (x + 4 >= cx && x < cx + 40 && y + 4 >= cy && y < cy + 40) || d.back().px[y * 2304 + x] == 0x0010_1018));
-    check(dark, "while locked, the extended output is dark");
-    save(d.back(), "extended-locked");
-    d.set_extended(0, 0);
+    d.set_extended(0, 0, false);
     d.render();
     let ti = d.wins.iter().position(|w| w.app == aurora_gfx::App::Terminal).unwrap();
     check(d.back().w == 1280 && d.wins[ti].r.x + 80.0 <= 1280.0, "without the output the picture is 1280 wide and the Terminal is back");
     check(d.cursor.0 < 1280, "the pointer is back on the primary output");
+
+    // The same output left of the primary one: desktop x from -1024 to 1280, the canvas unchanged in layout.
+    d.set_extended(1024, 768, true);
+    d.render();
+    check(d.x_range() == (-1024, 1280) && d.back().w == 2304, "left of the primary: the pointer and windows reach x=-1024");
+    d.handle(Event::Pointer { x: -5000, y: 300 }, s);
+    check(d.cursor.0 == -1024, "the pointer stops at the left edge of the extended output");
+    let before: Vec<u32> = d.back().px.clone();
+    let ti = d.wins.iter().position(|w| w.app == aurora_gfx::App::Terminal).unwrap();
+    let r = d.wins[ti].r;
+    let (gx, gy) = ((r.x + 200.0) as i32, (r.y + 14.0) as i32);
+    d.handle(Event::Pointer { x: gx, y: gy }, s);
+    d.handle(Event::Button(true), s);
+    // To x = -140: across the primary output's left edge.
+    let dx = -140 - r.x as i32;
+    for k in 1..=10 { d.handle(Event::Pointer { x: gx + dx * k / 10, y: gy }, s); }
+    d.handle(Event::Button(false), s);
+    d.render();
+    let ti = d.wins.iter().position(|w| w.app == aurora_gfx::App::Terminal).unwrap();
+    let r = d.wins[ti].r;
+    check(r.x < 0.0 && r.x + r.w > 0.0, &format!("the Terminal straddles the edge (x={}..{})", r.x, r.x + r.w));
+    // Its left part is drawn at the right end of the canvas (the extended output's right edge), its right
+    // part on the primary output; the rest of the extended output still shows the wallpaper.
+    let y = (r.y + r.h / 2.0) as usize;
+    let body = d.wins[ti].body().unwrap();
+    // Desktop x -20 is canvas x 2284 (the extended output's right edge); desktop x 20 is canvas x 20.
+    let at = |cx: usize, dx: i32| d.back().px[y * 2304 + cx] == body.px[(y - r.y as usize) * body.w + (dx - r.x as i32) as usize];
+    check(at(2284, -20) && at(20, 20), "both parts of the window are drawn, each on its output");
+    check(d.back().px[y * 2304 + 1290] == before[y * 2304 + 1290], "the extended output's far side keeps its wallpaper");
+    save(d.back(), "extended-left");
+    // Switching sides keeps a window on the extended output there.
+    d.handle(Event::Pointer { x: (r.x + 200.0) as i32, y: gy }, s);
+    d.handle(Event::Button(true), s);
+    for k in 1..=10 { d.handle(Event::Pointer { x: (r.x + 200.0) as i32 - k * 60, y: gy }, s); }
+    d.handle(Event::Button(false), s);
+    let ti = d.wins.iter().position(|w| w.app == aurora_gfx::App::Terminal).unwrap();
+    let left_x = d.wins[ti].r.x;
+    d.set_extended(1024, 768, false);
+    d.render();
+    let ti = d.wins.iter().position(|w| w.app == aurora_gfx::App::Terminal).unwrap();
+    check(left_x + d.wins[ti].r.w / 2.0 < 0.0 && d.wins[ti].r.x == left_x + 2304.0, &format!("moved to the right side, the window stays on the extended output (x {} -> {})", left_x, d.wins[ti].r.x));
+    d.set_extended(0, 0, false);
+    d.render();
+    let ti = d.wins.iter().position(|w| w.app == aurora_gfx::App::Terminal).unwrap();
+    check(d.wins[ti].r.x >= 0.0 && d.wins[ti].r.x + 80.0 <= 1280.0, "taking the output away brings it back");
+    // Locked, with the output on either side: the sign-in screen is on the primary output, the other is dark.
+    for left in [false, true] {
+        d.set_extended(1024, 768, left);
+        d.lock("preview", s);
+        d.render();
+        // Every pixel but the pointer's.
+        let (cx, cy) = (d.cursor.0 as usize, d.cursor.1 as usize);
+        let dark = (0..800usize).step_by(7).all(|y| (1280..2304usize).step_by(13)
+            .all(|x| (x + 4 >= cx && x < cx + 40 && y + 4 >= cy && y < cy + 40) || d.back().px[y * 2304 + x] == 0x0010_1018));
+        check(dark, &format!("while locked, the extended output is dark (left: {left})"));
+        save(d.back(), if left { "extended-locked-left" } else { "extended-locked" });
+    }
     let m = misses(d);
     check(m == 0, &format!("every frame matches a full composition and its damage ({m} misses)"));
     for l in d.trace.drain(..) { if l.contains("extended") || l.contains("differ") || l.contains("outside") { println!("  {l}"); } }

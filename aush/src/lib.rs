@@ -1699,7 +1699,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     Ok(m) => out.push(format!("{}display: {}", style::OK, m)),
                     Err(e) => out.push(err(name, e)),
                 },
-                _ => out.push(err(name, "usage: display [status | mode <width>x<height> | mode auto | <output> extend|mirror|dark]")),
+                _ => out.push(err(name, "usage: display [status | mode <width>x<height> | mode auto | <output> extend|left|right|mirror|dark]")),
             },
             SERIAL if !matches!(a.first().copied(), None | Some("status")) && !c.admin => out.push(err(name, "only the admin can use the serial port")),
             SERIAL => out.extend(self.host.serial(a)),

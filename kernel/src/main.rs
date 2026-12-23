@@ -247,6 +247,15 @@ const SVC_LOG_OLD: &str = "/var/log/services.log.1";
 /// initd's logd. The service account has no person behind it; logd may use the services log (and nothing
 /// else) with an administrator's rights, as initd may read its unit folder.
 fn logd_caller(req: &proc::CallReq) -> bool { req.uid == proc::SERVICE_UID && proc::init_service("logd") == Some(req.pid) }
+/// devd's display choices (`display <n> extend|left|mirror|dark`), kept across restarts.
+const DEVD_DISPLAYS: &str = "/etc/aura/displays";
+/// The files an initd service may use as its own, with an administrator's rights: logd the services log,
+/// devd its display choices. Empty for any other caller.
+fn own_files(req: &proc::CallReq) -> &'static [&'static str] {
+    if logd_caller(req) { &[SVC_LOG_PATH, SVC_LOG_OLD] }
+    else if req.uid == proc::SERVICE_UID && proc::init_service("devd") == Some(req.pid) { &[DEVD_DISPLAYS] }
+    else { &[] }
+}
 /// The log is moved to services.log.1 beyond this size.
 const SVC_LOG_MAX: u64 = 64 * 1024;
 
@@ -1778,8 +1787,8 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         let mut it = d[1..].splitn(3, |&b| b == 0);
         let (_, fid, bytes) = (it.next(), it.next().unwrap_or(&[]), it.next().unwrap_or(&[]));
         let fid = String::from_utf8_lossy(fid).into_owned();
-        // logd writes only files it opened, and it can open only the services log (see `logd_file`).
-        let acc = if logd_caller(&req) { con.s.accounts.iter().find(|a| a.admin) } else { con.s.accounts.iter().find(|a| a.uid == req.uid) };
+        // logd and devd write only files they opened, and they can open only their own (see `own_files`).
+        let acc = if !own_files(&req).is_empty() { con.s.accounts.iter().find(|a| a.admin) } else { con.s.accounts.iter().find(|a| a.uid == req.uid) };
         let Some(acc) = acc.cloned() else { proc::answer_call(&req, b"\0\x03call: unknown account"); return Vec::new(); };
         let line = con.s.file_write(&mut con.files, req.pid, &fid, bytes).unwrap_or_else(|e| e);
         let body = format!("{}\n{}\n{}\n{}\0{}\n", con.s.cwd, acc.name, acc.home, if acc.admin { 1 } else { 0 }, line);
@@ -1815,9 +1824,10 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         sysabi::CALL_FREAD | sysabi::CALL_CLOSE => true,
         _ => false,
     };
-    // logd, the owner of the services log, alike: that file and the older one, and its own open files.
-    let logd_file = logd_caller(&req) && match id {
-        sysabi::CALL_OPEN => args.first().is_some_and(|p| *p == SVC_LOG_PATH || *p == SVC_LOG_OLD) && matches!(args.get(1).copied(), Some("r" | "w" | "a")),
+    // logd, the owner of the services log, alike: that file and the older one, and its own open files; devd
+    // its display choices.
+    let logd_file = !own_files(&req).is_empty() && match id {
+        sysabi::CALL_OPEN => args.first().is_some_and(|p| own_files(&req).contains(p)) && matches!(args.get(1).copied(), Some("r" | "w" | "a")),
         sysabi::CALL_FREAD | sysabi::CALL_CLOSE => true,
         _ => false,
     };
@@ -2906,7 +2916,7 @@ fn sync_displays(devd: Option<u32>, now_ms: u64, primary: (usize, usize), stride
             klog!("[ ok ] display: the monitor on output {} was disconnected; the driver turned the output off", i);
             let mut x = video::EXT.lock();
             if x.1 != 0 && x.0 as usize == i {
-                *x = (0, 0, 0);
+                *x = (0, 0, 0); video::EXT_LEFT.store(false, Ordering::Relaxed);
                 drop(x);
                 set_damage_width(primary.0);
                 klog!("[ ok ] display: the desktop is {}x{} again; windows on output {} come back to the primary output", primary.0, primary.1, i);
@@ -2931,8 +2941,19 @@ fn sync_displays(devd: Option<u32>, now_ms: u64, primary: (usize, usize), stride
         let mine = { let x = video::EXT.lock(); x.1 != 0 && x.0 as usize == i };
         let answer = match udrv::take_match(&key) {
             Some(Some(n)) if n == "mirror" => { klog!("[ ok ] display: output {} mirrors the desktop (chosen by devd)", i); 2 }
-            Some(Some(n)) if n == "extend" && mine => { klog!("[ ok ] display: output {} keeps extending the desktop", i); 4 }
-            Some(Some(n)) if n == "extend" => {
+            Some(Some(n)) if (n == "extend" || n == "extend-left") && mine => {
+                let left = n == "extend-left";
+                if video::EXT_LEFT.swap(left, Ordering::Relaxed) != left {
+                    let x = *video::EXT.lock();
+                    klog!("[ ok ] display: output {} now extends the desktop {} of the primary output (chosen by devd)", i, if left { "left" } else { "right" });
+                    change = Some((x.1, x.2));
+                } else {
+                    klog!("[ ok ] display: output {} keeps extending the desktop", i);
+                }
+                4
+            }
+            Some(Some(n)) if n == "extend" || n == "extend-left" => {
+                let left = n == "extend-left";
                 // One extended output: it shows the screen buffer right of the primary one.
                 let (mw, mh) = udrv::DISPLAYS.lock().size[i];
                 let (w2, h2) = ((mw as usize).min(stride.saturating_sub(primary.0)), (mh as usize).min(primary.1));
@@ -2944,8 +2965,9 @@ fn sync_displays(devd: Option<u32>, now_ms: u64, primary: (usize, usize), stride
                 } else {
                     *x = (i as u8, w2 as u32, h2 as u32);
                     drop(x);
+                    video::EXT_LEFT.store(left, Ordering::Relaxed);
                     set_damage_width(primary.0 + w2);
-                    klog!("[ ok ] display: output {} extends the desktop ({}x{} right of the primary output; chosen by devd)", i, w2, h2);
+                    klog!("[ ok ] display: output {} extends the desktop ({}x{} {} of the primary output; chosen by devd)", i, w2, h2, if left { "left" } else { "right" });
                     change = Some((w2 as u32, h2 as u32));
                     4
                 }
@@ -2957,7 +2979,7 @@ fn sync_displays(devd: Option<u32>, now_ms: u64, primary: (usize, usize), stride
         };
         // An output that extended the desktop and now mirrors or goes dark: the desktop shrinks back.
         if mine && answer != 4 {
-            *video::EXT.lock() = (0, 0, 0);
+            *video::EXT.lock() = (0, 0, 0); video::EXT_LEFT.store(false, Ordering::Relaxed);
             set_damage_width(primary.0);
             klog!("[ ok ] display: the desktop is {}x{} again; windows on output {} come back to the primary output", primary.0, primary.1, i);
             change = Some((0, 0));
@@ -2987,14 +3009,17 @@ fn display_call(set: Option<(u32, &str)>) -> Result<Vec<String>, String> {
             for i in 1..16 {
                 if d.role[i] == 0 { continue; }
                 let (w, h) = d.size[i];
-                let at = if d.role[i] == 3 && x.0 as usize == i { format!(", {}x{} right of output 0", x.1, x.2) } else { String::new() };
+                let side = if video::EXT_LEFT.load(Ordering::Relaxed) { "left" } else { "right" };
+                let at = if d.role[i] == 3 && x.0 as usize == i { format!(", {}x{} {} of output 0", x.1, x.2, side) } else { String::new() };
                 out.push(format!("output {}  {}x{}  {}{}", i, w, h, names[d.role[i] as usize], at));
             }
             Ok(out)
         }
         Some((n, role)) => {
             if n == 0 { return Err(String::from("output 0 is the primary output; it always shows the desktop")); }
-            if !["extend", "mirror", "dark"].contains(&role) { return Err(format!("{} is not a display role (extend, mirror, dark)", role)); }
+            // `left` and `right` extend the desktop on that side of the primary output; `extend` is right.
+            let role = match role { "right" => "extend", "left" => "extend-left", r => r };
+            if !["extend", "extend-left", "mirror", "dark"].contains(&role) { return Err(format!("{} is not a display role (extend, left, right, mirror, dark)", role)); }
             let i = n as usize;
             if i >= 16 || udrv::DISPLAYS.lock().role[i] == 0 { return Err(format!("no monitor on output {}; `display` lists them", n)); }
             let devd = proc::init_service("devd").ok_or_else(|| String::from("devd is not running; it keeps display roles"))?;
@@ -3684,8 +3709,9 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         let now_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
         for x in session.s.host.hw.usb.iter_mut() { for l in x.matching(devd, now_ms) { klog!("{}", l); } }
         if let Some((w2, h2)) = sync_displays(devd, now_ms, (fb.w, fb.h), fb.stride) {
-            desktop.set_extended(w2, h2, &mut session);
-            px = px.min((fb.w + w2 as usize) as i32 - 1);
+            desktop.set_extended(w2, h2, video::EXT_LEFT.load(Ordering::Relaxed), &mut session);
+            let (lo, hi) = video::pointer_x_range(fb.w);
+            px = px.clamp(lo, hi - 1);
             redraw = Redraw::Full;
         }
         if let Some(b) = session.s.host.hw.bmc.as_mut() { b.sync(devd, now_ms, &mut |l| klog!("{}", l)); }
@@ -3775,7 +3801,8 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         let mut moved = false;
         let mut packets = usb_motion.into_iter();
         while let Some((dx, dy, b)) = mouse::pop_packet().or_else(|| packets.next()) {
-            px = (px + dx).clamp(0, (fb.w + video::ext_w()) as i32 - 1);
+            let (lo, hi) = video::pointer_x_range(fb.w);
+            px = (px + dx).clamp(lo, hi - 1);
             py = (py + dy).clamp(0, fb.h as i32 - 1);
             moved |= dx != 0 || dy != 0;
             if b != button {

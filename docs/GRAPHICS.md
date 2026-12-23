@@ -253,7 +253,21 @@ The rules are in one pure module, `gfx/src/surfspec.rs`, which the kernel uses a
       extend|mirror|dark` switches an output's role while it runs; devd keeps the choice for that output.
       Tested in `monitors` (switching both ways, the kept choice, a restart with the monitor connected).
 
-   Not yet: an extended output left of or above the primary, more than one extended output, per-output
-   scale, choices kept across restarts. **GPU acceleration**: composition stays on the CPU. Only
+   7. Step 4: the extended output can stand left of the primary one (`display <output> left`; `right` and
+      `extend` put it back). Desktop x then runs from `-w2` to `w`. The screen buffer, the kernel's copy and
+      the driver keep the extended output right of the primary in memory; only the compositor folds: desktop
+      x below 0 lies `w + w2` further right in the canvas (`compositor::Fold`). A window across the edge is
+      drawn in both parts, each clipped to its output, and its damage becomes the whole width. The pointer
+      sprite is drawn the same way, and a Player window on the left output is composed whole. Bar, Dock and
+      sheets stay on the primary output, at canvas x 0. Changing sides keeps windows on the extended output
+      there (their x moves by the width of both outputs), and the kernel's pointer range follows
+      (`video::pointer_x_range`). devd now keeps the choices in `/etc/aura/displays` (the kernel's file
+      service lets devd, and only it, use that file; devd path-limits itself to it), so they survive a
+      restart. Tested in `aurora-preview extend` (the left placement, a window across the edge, every frame
+      checked against a full composition, switching sides) and in `monitors` (`display 1 left`, a Terminal
+      dragged across the left edge, and a restart that restores the left placement from the file).
+
+   Not yet: an extended output above or below the primary, more than one extended output, per-output
+   scale. **GPU acceleration**: composition stays on the CPU. Only
    the pointer uses a hardware plane (the virtio-gpu cursor). The refresh rate is fixed at 60 Hz and is not
    read from EDID.

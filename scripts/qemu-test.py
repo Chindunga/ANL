@@ -4828,8 +4828,9 @@ def monitors_smoke():
     default the desktop extends onto it, right of the primary output), a window dragged across the edge onto
     it, the role switched to mirror with `display 1 mirror`, the monitor disconnected (the output is turned
     off and the desktop shrinks back), connected again in another mode (devd keeps the choice), switched
-    back with `display 1 extend`, one too small to use, and last a monitor connected while the machine
-    restarts (devd decides it at start-up too)."""
+    back with `display 1 extend`, one too small to use, then the monitor placed left of the primary output
+    (`display 1 left`) with the Terminal dragged across the left edge, and last a restart with the monitor
+    connected (devd decides it at start-up too, restoring the left placement from /etc/aura/displays)."""
     def require(pat, after=0, t=60):
         m = wait_for(pat, after, t)
         if not m:
@@ -4928,17 +4929,47 @@ def monitors_smoke():
         require(r"virtio-gpu: scanout 1 left dark, as devd chose", n, 10)
         n = q.mark(); v.monitor(0, 0)
         require(r"display: the monitor on output 1 was disconnected", n, 20)
-        # A monitor connected while the machine restarts: the driver reports it at start-up, and devd (a new
-        # one, which has no earlier choice) extends the desktop onto it.
+        # The monitor again, then placed left of the primary output: the Terminal dragged across the left edge
+        # shows at the right side of output 1.
         n = q.mark()
         v.monitor(1024, 768)
         require(r"devd: display1 \(1024x768\) connected: a monitor; binding extend \(as chosen before\)", n, 20)
         require(r"wm: desktop extended to 2304x800", n, 10)
+        time.sleep(1)
+        # The test's idea of the pointer drifted where the guest clamped it at an edge: pin it again while the
+        # desktop's leftmost x is still 0.
+        q.home()
+        n = q.mark()
+        q.run("display 1 left", r"out: [^\n]*display: output 1: extend-left asked of devd")
+        require(r"devd: display1 set to extend-left by the user", n, 10)
+        require(r"devd: display choices saved in /etc/aura/displays", n, 10)
+        require(r"display: output 1 now extends the desktop left of the primary output \(chosen by devd\)", n, 10)
+        require(r"wm: desktop extended to 2304x800 \(second output 1024x768 left of the primary, x=-1024\.\.0\)", n, 10)
+        q.run("display", r"out: \s*output 1\s+1024x768\s+extends the desktop, 1024x768 left of output 0")
+        time.sleep(1.5)
+        q.mon("screendump target/shots/monitors-left.ppm gpu0 1", 1.0)
+        n = q.mark()
+        m = re.findall(r"wm: moved Terminal to (-?\d+),(\d+)", log())
+        tx = int(m[-1][0]) if m else 40
+        # To x = -500: across the primary output's left edge, most of it on output 1 (its x 524..1024).
+        q.drag(tx + 300, 78, -200, 78, steps=12)
+        m = require(r"wm: moved Terminal to (-?\d+),(\d+)", n, 10)
+        if not -560 <= int(m.group(1)) <= -440: failures.append(f"monitors: Terminal moved to x={m.group(1)}, not across the left edge to -500")
+        time.sleep(1.5)
+        q.mon("screendump target/shots/monitors-left-window.ppm gpu0 1", 1.0)
+        time.sleep(0.5)
+        share = differs("monitors-left", "monitors-left-window", (624, 120, 1024, 420))
+        print(f"host: the left output changed in {share:.0%} of the area the Terminal moved onto")
+        if share < 0.1: failures.append(f"monitors: the left output did not show the window dragged onto it ({share:.0%} changed)")
+        # A restart with the monitor connected: the driver reports it at start-up, and the new devd restores the
+        # choice from its file, so the desktop extends to the left again.
         n = q.mark()
         q.mon("system_reset", 1.0)
         require(r"virtio-gpu: a display was connected at start to scanout 1 \(1024x768\); asking what it shows", n, 240)
-        require(r"devd: display1 \(1024x768\) connected: a monitor; binding extend(?! \(as)", n, 60)
-        extended(n, 1024, 768)
+        require(r"devd: 1 display choice\(s\) from /etc/aura/displays", n, 60)
+        require(r"devd: display1 \(1024x768\) connected: a monitor; binding extend-left \(as chosen before\)", n, 60)
+        require(r"display: output 1 extends the desktop \(1024x768 left of the primary output; chosen by devd\)", n, 20)
+        require(r"wm: desktop extended to 2304x800 \(second output 1024x768 left of the primary", n, 20)
         require(r"frame: [^\n]*locked=true", n, 60)
         time.sleep(2)
         q.mon("screendump target/shots/monitors-boot.ppm gpu0 1", 1.0)

@@ -355,14 +355,14 @@ impl Screen {
     pub fn ensure_open(&mut self, app: App, p: &mut dyn Provider) {
         match self { Screen::Local(d) => d.ensure_open(app, p), _ => { self.go(Cmd::EnsureOpen(app), p); } }
     }
-    /// An extended display right of the primary output (0 x 0: none; docs/GRAPHICS.md).
-    pub fn set_extended(&mut self, w: u32, h: u32, p: &mut dyn Provider) {
-        match self { Screen::Local(d) => d.set_extended(w as usize, h as usize), _ => { self.go(Cmd::Extend { w, h }, p); } }
+    /// An extended display right (`left`: left) of the primary output (0 x 0: none; docs/GRAPHICS.md).
+    pub fn set_extended(&mut self, w: u32, h: u32, left: bool, p: &mut dyn Provider) {
+        match self { Screen::Local(d) => d.set_extended(w as usize, h as usize, left), _ => { self.go(Cmd::Extend { w, h, left }, p); } }
     }
     /// Pointer and magnifier from the desktop this one replaces, and the extended display it showed on.
     pub fn carry(&mut self, cursor: (i32, i32), zoom: u32, p: &mut dyn Provider) {
         let (_, ew, eh) = without_interrupts(|| *crate::video::EXT.lock());
-        self.set_extended(ew, eh, p);
+        self.set_extended(ew, eh, crate::video::EXT_LEFT.load(core::sync::atomic::Ordering::Relaxed), p);
         match self { Screen::Local(d) => { d.cursor = cursor; d.zoom = zoom; } _ => { self.go(Cmd::Carry { cursor, zoom }, p); } }
     }
     pub fn idle_reset(&mut self, p: &mut dyn Provider) {

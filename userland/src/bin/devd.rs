@@ -18,6 +18,38 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use aurora_userland::*;
 use aurora_userland::svc;
+#[path = "../svcfile.rs"]
+mod svcfile;
+
+/// The display choices, one `display<N> <role>` line each, kept across restarts (the kernel's file service
+/// lets devd, and only it, use this file).
+const CHOICES: &str = "/etc/aura/displays";
+const ROLES: [&str; 4] = ["extend", "extend-left", "mirror", "dark"];
+
+/// The choices saved before a restart.
+fn load_choices() -> Vec<(String, &'static str)> {
+    let mut reply = alloc::vec![0u8; 512 + sysabi::FILE_CHUNK_MAX];
+    let Ok(text) = svcfile::load(CHOICES, &mut reply) else { return Vec::new() };
+    let mut out: Vec<(String, &'static str)> = Vec::new();
+    for l in core::str::from_utf8(&text).unwrap_or("").lines() {
+        let mut w = l.split(' ');
+        let (Some(k), Some(r)) = (w.next(), w.next()) else { continue };
+        let Some(r) = ROLES.into_iter().find(|x| *x == r) else { continue };
+        if k.starts_with("display") && k.len() <= 10 && out.len() < 16 { out.retain(|c| c.0 != k); out.push((String::from(k), r)); }
+    }
+    out
+}
+
+/// Writes the choices (said when it fails; they still hold until devd stops).
+fn save_choices(chosen: &[(String, &'static str)]) {
+    let mut text = String::new();
+    for (k, r) in chosen { text.push_str(k); text.push(' '); text.push_str(r); text.push('\n'); }
+    let mut reply = alloc::vec![0u8; 512 + sysabi::FILE_CHUNK_MAX];
+    match svcfile::store(CHOICES, "w", text.as_bytes(), &mut reply) {
+        Ok(()) => Line::new().s("devd: display choices saved in ").s(CHOICES).say(),
+        Err(e) => Line::new().s("devd: could not save the display choices in ").s(CHOICES).s(": ").s(&e).say(),
+    }
+}
 heap!(64 * 1024);
 entry!(main);
 
@@ -133,13 +165,14 @@ fn display(key: &str, size: &str, chosen: &[(String, &'static str)]) {
 /// The user chose what output `key` shows (`display` shell call, through the kernel): remembered for the
 /// monitors connected to it later, and answered at once for the one there now.
 fn display_set(key: &str, role: &str, chosen: &mut Vec<(String, &'static str)>) {
-    let Some(role) = ["extend", "mirror", "dark"].into_iter().find(|r| *r == role) else {
+    let Some(role) = ROLES.into_iter().find(|r| *r == role) else {
         Line::new().s("devd: ").s(key).s(": ").s(role).s(" is not a display role; nothing changed").say();
         return;
     };
     chosen.retain(|c| c.0 != key);
     chosen.push((String::from(key), role));
     Line::new().s("devd: ").s(key).s(" set to ").s(role).s(" by the user; kept for monitors connected to it").say();
+    save_choices(chosen);
     if role == "dark" { Line::new().s("devd: none ").s(key).say(); } else { Line::new().s("devd: bind ").s(key).s(" ").s(role).say(); }
 }
 
@@ -178,8 +211,13 @@ fn main() -> i32 {
     heap_init();
     let init = parent() as u32;
     let mut slots: Vec<Slot> = Vec::new();
-    // Roles the user chose per display output: (key, role).
-    let mut chosen: Vec<(String, &'static str)> = Vec::new();
+    // Only the display choices: whatever else the service account could reach, devd cannot.
+    if unveil(CHOICES, sysabi::UNVEIL_READ | sysabi::UNVEIL_WRITE).and_then(|_| unveil_lock()).is_err() {
+        say("devd: could not limit its paths; the display choices are not kept\n");
+    }
+    // Roles the user chose per display output: (key, role), as saved before a restart.
+    let mut chosen = load_choices();
+    if !chosen.is_empty() { Line::new().s("devd: ").u(chosen.len() as u64).s(" display choice(s) from ").s(CHOICES).say(); }
     // Restarts waiting for their back-off: (when, slot, number).
     let mut due: Vec<(u64, String, u32)> = Vec::new();
     if !svc::ready() { say("devd: could not reach init\n"); return 1; }

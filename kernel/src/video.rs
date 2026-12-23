@@ -47,6 +47,14 @@ pub static SCREEN: crate::klock::Mutex<Screen> = crate::klock::Mutex::new(Screen
 pub static EXT: crate::klock::Mutex<(u8, u32, u32)> = crate::klock::Mutex::new((0, 0, 0));
 /// Width of the extended display (0: none).
 pub fn ext_w() -> usize { without_interrupts(|| EXT.lock().1 as usize) }
+/// The extended display stands left of the primary one: desktop x then runs from `-width` to the primary's
+/// width (the screen buffer keeps it right of the primary output either way).
+pub static EXT_LEFT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The pointer's x range on the desktop: from `.0` to `.1` (exclusive).
+pub fn pointer_x_range(primary_w: usize) -> (i32, i32) {
+    let e = ext_w() as i32;
+    if EXT_LEFT.load(Ordering::Relaxed) { (-e, primary_w as i32) } else { (0, primary_w as i32 + e) }
+}
 
 /// What each step of presentation copied, for `display` and the tests: frames rendered, frames whose damage
 /// was the whole screen, bytes copied from `desktopd` into the kernel's copy, from that copy to the screen,
