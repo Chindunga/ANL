@@ -51,7 +51,7 @@ charged to their writer (4 MiB per account, 16 MiB in all).
 | Interface | Defined in | Stability | Consumers | Tests |
 |---|---|---|---|---|
 | Device access: `dev`, `cfg`, `map`, `dma`, `phys`, `pio`, interrupts (`uirq`) | `abi/syscall.rs` (driver class), `kernel/src/udrv.rs`, `kernel/src/uirq.rs` | Internal to signed drivers | every driver in `userland/src/bin` | QEMU per driver; `iommu` |
-| Screen handoff `screen` op 0 (map), 1 (bounding damage), 2 (shown), 3 (damage rectangles one by one) | `kernel/src/udrv.rs`, `userland/src/lib.rs` (`drv::damage`, `drv::damage_next`) | Op 1 kept for older drivers | virtio-gpu (op 3), radeon-rv100 (op 1) | QEMU display, radeon, main |
+| Screen handoff `screen` op 0 (map), 1 (bounding damage), 2 (shown), 3 (damage rectangles one by one), 4 (a monitor connected or disconnected), 5 (devd's answer for a new monitor) | `kernel/src/udrv.rs`, `userland/src/lib.rs` (`drv::damage`, `drv::damage_next`, `drv::display_changed`, `drv::display_answer`) | Op 1 kept for older drivers | virtio-gpu (ops 3 to 5), radeon-rv100 (op 1) | QEMU display, radeon, main, `monitors` |
 | Mailboxes: `nic`, `blk`, `snd`, `usb` (op 0 registers a DMA mailbox) | `kernel/src/udrv.rs`, `kernel/src/ublk.rs`, `usnd.rs`, `uusb.rs`, `drivers/nic.rs` | Internal | e1000, rtl8139, virtio-net; ahci, nvme; hda; xhci, ehci, uhci | QEMU storage, nic-vendors, player, main |
 | Character devices (LPT, COM2) and PS/2 | `kernel/src/uchr.rs`, `ups2.rs` | Internal | lpt, uart, ps2 | QEMU main |
 | Driver packages `.adp` (metadata, PCI match, signature over name and body) | `drvpack/src/lib.rs`, [DRIVERS.md](DRIVERS.md) | On-media format | driver store at boot | `aurora-drvpack` (4); QEMU nic-vendors |

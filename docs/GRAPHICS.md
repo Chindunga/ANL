@@ -50,6 +50,8 @@ For display drivers, the kernel keeps both interfaces:
   still uses it.
 - `screen` op 3: the same areas as separate rectangles, one per call, 0 when none are left. virtio-gpu uses
   it, so a frame that changed a corner and the clock sends two small updates instead of one large one.
+- `screen` op 4 and op 5: display hot plug. The driver reports a monitor connected to or disconnected from
+  an output, and reads devd's answer about what a new monitor shows (see DRIVERS.md, virtio-gpu).
 
 Reset semantics are unchanged: after a wake from sleep, either op first reports a reset, and the driver sets
 up the device and redraws everything.

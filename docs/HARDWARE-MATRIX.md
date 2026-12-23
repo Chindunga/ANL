@@ -27,6 +27,7 @@ firmware quirks or power behaviour. The physical-hardware programme in
 | Thermal, battery, AC adapter, lid, fan | Tested (QEMU) | `acpid` (ring 3, AML via `acpidev`) | QEMU declares none; the test SSDT adds one of each with fixed readings. Readings behind the embedded controller are reported as not read |
 | Intel VT-d IOMMU | Tested (emulated) | `iommu` (`intel-iommu`) | AMD-Vi unsupported |
 | TPM 2.0 (TIS) | Tested (emulated) | `attest`, `fde` (`tpm-tis` + swtpm) | CRB interface unsupported |
+| Display hot plug (HDMI/DisplayPort hot-plug detect) | Tested (emulated) | `monitors` (virtio-gpu output 1 through QEMU's VNC desktop-size requests) | No native Intel/AMD GPU driver, so real connectors are untested |
 | PCIe hot plug | Tested (emulated) | `hotswap` (NVMe), `sasbay` (MegaRAID and AHCI cards) on `pcie-root-port` | Network and display cards are not hot-plugged |
 | PCIe link inventory | Partially tested | `pcie-links` | Read-only, no link training |
 | USB4 / Thunderbolt / OCuLink | Partially tested | `pcie-links` | Policy and inventory only; no tunnels opened |

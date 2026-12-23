@@ -4774,6 +4774,95 @@ def sasbay_smoke():
     r = subprocess.run(["fsck.fat", "-n", imgs["hot"]], capture_output=True, text=True)
     print("host fsck.fat -n (hot SAS disk):", (r.stdout + r.stderr).strip().splitlines()[-1] if (r.stdout + r.stderr).strip() else r.returncode)
 
+class VncHead:
+    """A minimal VNC client on one head of the display (QEMU -vnc ...,display=ID,head=N): connecting to and disconnecting a
+    monitor from that output is a desktop-size request (RFB SetDesktopSize), WxH for a monitor, 0x0 for none,
+    which QEMU passes to virtio-gpu as its display event, as HDMI/DisplayPort hot-plug detect would."""
+    def __init__(self, path):
+        import socket, struct
+        self.struct = struct
+        for _ in range(50):
+            try:
+                self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); self.s.connect(path); break
+            except OSError: time.sleep(0.2)
+        self.s.settimeout(5)
+        ver = self.read(12)
+        if not ver.startswith(b"RFB "): raise RuntimeError(f"VNC: not an RFB server: {ver!r}")
+        self.s.sendall(b"RFB 003.008\n")
+        n = self.read(1)[0]; types = self.read(n)
+        if 1 not in types: raise RuntimeError(f"VNC: no 'None' security type offered: {list(types)}")
+        self.s.sendall(bytes([1]))
+        if struct.unpack(">I", self.read(4))[0] != 0: raise RuntimeError("VNC: security handshake refused")
+        self.s.sendall(bytes([1]))  # shared
+        w, h = struct.unpack(">HH", self.read(4)); self.read(16); nl = struct.unpack(">I", self.read(4))[0]; self.read(nl)
+        self.size = (w, h)
+        # Ask for ExtendedDesktopSize (-308) so the server answers resize requests.
+        self.s.sendall(struct.pack(">BxHi", 2, 1, -308))
+    def read(self, n):
+        b = b""
+        while len(b) < n:
+            c = self.s.recv(n - len(b))
+            if not c: raise RuntimeError("VNC: connection closed")
+            b += c
+        return b
+    def monitor(self, w, h):
+        st = self.struct
+        self.s.sendall(st.pack(">BxHHBx", 251, w, h, 1) + st.pack(">IHHHHI", 0, 0, 0, w, h, 0))
+    def close(self):
+        try: self.s.close()
+        except OSError: pass
+
+def monitors_smoke():
+    """Display hot plug on virtio-gpu's second output: a monitor connected (devd chooses what it shows, the
+    driver mirrors the desktop on it), disconnected (the output is turned off), and connected again in
+    another mode."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"monitor hot plug did not reach {pat!r}")
+        return m
+    root = "target/monitors-root.img"
+    if os.path.exists(root): os.remove(root)
+    sock = os.path.abspath("target/vnc-head1.sock")
+    if os.path.exists(sock): os.remove(sock)
+    q = Qemu("monitors", BOOT="media", VGA="virtio", VGA_OUTPUTS="2", DISK=root, args=["-vnc", f"unix:{sock},display=gpu0,head=1"])
+    v = None
+    try:
+        require(r"\[ ok \] virtio-gpu: 2 scanouts; the desktop is mirrored on scanout 1", 0, 240)
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        time.sleep(2)
+        v = VncHead(sock)
+        for rnd, (w, h) in enumerate(((1024, 768), (800, 600)), 1):
+            n = q.mark()
+            v.monitor(w, h)
+            require(rf"virtio-gpu: a display was connected to scanout 1 \({w}x{h}\); asking what it shows", n, 20)
+            require(rf"display: a monitor was connected to output 1 \({w}x{h}\)", n, 10)
+            require(rf"devd: display1 \({w}x{h}\) connected: a monitor; binding mirror", n, 10)
+            require(r"display: output 1 mirrors the desktop \(chosen by devd\)", n, 10)
+            require(rf"virtio-gpu: scanout 1 mirrors the desktop \({w}x{h}\)", n, 10)
+            q.mon(f"screendump target/shots/monitors-{rnd}.ppm gpu0 1", 1.0)  # output 1 itself
+            check_lit(f"monitors-{rnd}")
+            n = q.mark()
+            v.monitor(0, 0)
+            require(r"virtio-gpu: the display on scanout 1 was disconnected; scanout turned off", n, 20)
+            require(r"display: the monitor on output 1 was disconnected; the driver turned the output off", n, 10)
+        # A monitor too small for the desktop: devd leaves it dark.
+        n = q.mark()
+        v.monitor(160, 120)
+        require(r"devd: display1 \(160x120\) connected, too small to show the desktop; left dark", n, 20)
+        require(r"display: devd chose to leave output 1 dark", n, 10)
+        require(r"virtio-gpu: scanout 1 left dark, as devd chose", n, 10)
+        if re.search(r"(?i)panic|page fault in kernel|double fault|\[fail\] virtio-gpu", log()): failures.append("a fault during monitor hot plug")
+    finally:
+        if v: v.close()
+        q.quit()
+
+if os.environ.get("ONLY") == "monitors":
+    os.makedirs("target/shots", exist_ok=True)
+    monitors_smoke()
+    print_limits(); print("FAILURES:", failures) if failures else print("MONITOR HOT PLUG SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
 if os.environ.get("ONLY") == "sasbay":
     sasbay_smoke()
     print_limits(); print("FAILURES:", failures) if failures else print("SAS BAY SMOKE PASSED")

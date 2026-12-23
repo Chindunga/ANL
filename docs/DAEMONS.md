@@ -145,3 +145,8 @@ the port daemons itself.
    - *devd matches controller cards in PCIe slots* (done). devd's hot-plug table also names `ahci` for an
      AHCI card (01:06:01) and `megasas` for an LSI MegaRAID card (01:04, vendor 1000, devices 0060, 0078,
      0079). The card's disks then become a drive bay, matched as above. Tested in the `sasbay` suite.
+   - *devd chooses what a newly connected monitor shows* (done). When the display driver sees a monitor
+     plugged into one of its outputs (HDMI/DisplayPort hot-plug detect), the kernel sends devd
+     `display display<N> <W>x<H>`. devd's display table answers `bind display<N> mirror` for a monitor of at
+     least 320x200, else `none` (left dark). The kernel accepts only roles it knows (`mirror`). See
+     DRIVERS.md, virtio-gpu. Tested in the `monitors` suite.

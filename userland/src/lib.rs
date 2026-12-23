@@ -1189,6 +1189,17 @@ pub mod drv {
     }
     /// Tells the kernel the screen is now on the display.
     pub fn shown() { syscall(SYS_SCREEN, 2, 0); }
+    /// Display hot plug: reports that a monitor was connected to (with its size) or disconnected from `output`.
+    /// For a connected one the kernel asks devd what it shows; `display_answer` gives the answer.
+    pub fn display_changed(output: u32, connected: bool, w: u32, h: u32) {
+        let op = 4 | (output as u64 & 0xFF) << 8 | (connected as u64) << 16 | (w as u64 & 0xFFFF) << 24 | (h as u64 & 0xFFFF) << 40;
+        syscall(SYS_SCREEN, op, 0);
+    }
+    /// devd's answer about the monitor on `output`: None while it is pending, Some(true) to show the desktop,
+    /// Some(false) to leave it dark. Also Some(false) when nothing was asked.
+    pub fn display_answer(output: u32) -> Option<bool> {
+        match syscall(SYS_SCREEN, 5 | (output as u64 & 0xFF) << 8, 0) { 0 => None, 1 => Some(true), _ => Some(false) }
+    }
 
     #[inline(always)] pub fn rd8(a: u64) -> u8 { unsafe { core::ptr::read_volatile(a as *const u8) } }
     #[inline(always)] pub fn rd16(a: u64) -> u16 { unsafe { core::ptr::read_volatile(a as *const u16) } }

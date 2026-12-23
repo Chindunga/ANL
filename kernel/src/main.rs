@@ -2859,6 +2859,44 @@ fn sync_usb_sticks(session: &mut Sess, epoch: u64, boot: bool) -> bool {
     changed
 }
 
+/// Monitors connected to or disconnected from the display driver's outputs (hot-plug detect): devd chooses what a
+/// new monitor shows ("mirror", the only role so far, or nothing); the driver carries the answer out.
+fn sync_displays(devd: Option<u32>, now_ms: u64) {
+    let events = core::mem::take(&mut udrv::DISPLAYS.lock().events);
+    for e in events {
+        let i = e.scanout as usize;
+        if !e.connected {
+            udrv::DISPLAYS.lock().asked[i] = 0;
+            klog!("[ ok ] display: the monitor on output {} was disconnected; the driver turned the output off", i);
+            continue;
+        }
+        klog!("[ ok ] display: a monitor was connected to output {} ({}x{})", i, e.w, e.h);
+        let msg = format!("display display{} {}x{}", i, e.w, e.h);
+        if devd.is_some_and(|p| proc::kernel_send(p, msg.as_bytes())) {
+            klog!("[ ok ] display: output {} offered to devd, which chooses what it shows", i);
+            udrv::DISPLAYS.lock().asked[i] = now_ms.max(1);
+        } else {
+            udrv::DISPLAYS.lock().answer[i] = 2;
+            klog!("[ ok ] display: output {} mirrors the desktop (chosen by the kernel; devd is not running)", i);
+        }
+    }
+    for i in 0..16 {
+        let asked = udrv::DISPLAYS.lock().asked[i];
+        if asked == 0 { continue; }
+        let key = format!("display{}", i);
+        let answer = match udrv::take_match(&key) {
+            Some(Some(n)) if n == "mirror" => { klog!("[ ok ] display: output {} mirrors the desktop (chosen by devd)", i); 2 }
+            Some(Some(n)) => { klog!("[deny] display: devd named {} for output {}, which is not a display role; left dark", n, i); 3 }
+            Some(None) => { klog!("[ ok ] display: devd chose to leave output {} dark", i); 3 }
+            None if now_ms.saturating_sub(asked) < udrv::devd_wait_ms() => continue,
+            None => { klog!("[ ok ] display: output {} mirrors the desktop (chosen by the kernel; devd did not answer)", i); 2 }
+        };
+        let mut d = udrv::DISPLAYS.lock();
+        d.asked[i] = 0;
+        if d.answer[i] == 1 { d.answer[i] = answer; }
+    }
+}
+
 /// Disks that arrived in or left a drive bay (SATA port, SAS target) since the last call: devd chooses for each
 /// new disk (see `ubay`). True when the mounts changed.
 fn sync_bays(session: &mut Sess, epoch: u64, devd: Option<u32>, now_ms: u64) -> bool {
@@ -3521,6 +3559,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         let devd = proc::init_service("devd");
         let now_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
         for x in session.s.host.hw.usb.iter_mut() { for l in x.matching(devd, now_ms) { klog!("{}", l); } }
+        sync_displays(devd, now_ms);
         if sync_bays(&mut session.s, rtc::read().epoch(), devd, now_ms) { redraw = Redraw::Full; }
         if trial::pending() {
             if let Some(l) = trial::check(&mut session.s.fs, now_ms, FIRST_FRAME_MS.load(Ordering::Relaxed)) { klog!("{}", l); }

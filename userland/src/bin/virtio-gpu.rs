@@ -43,6 +43,11 @@ struct Gpu {
     device: u64,
     /// Scanouts beyond the first that mirror the desktop.
     mirrors: u32,
+    /// Outputs whose host display is connected (hot-plug detect), as last read.
+    on: u16,
+    /// Outputs with a newly connected monitor, waiting for devd's answer; their sizes.
+    pending: u16,
+    modes: [(u32, u32); 16],
 }
 
 fn fail(what: &str) -> i32 { Line::new().s("[fail] virtio-gpu: ").s(what).say(); 1 }
@@ -198,6 +203,70 @@ impl Gpu {
         out
     }
 
+    /// Shows the desktop on output `i` at the monitor's size (or the desktop's, whichever is smaller), or
+    /// turns the output off (`show` false: no resource).
+    fn set_output(&mut self, i: u32, show: bool, hw: u32, hh: u32) -> (u32, u32) {
+        let (w, h) = if !show { (0, 0) } else if hw > 0 && hh > 0 { (hw.min(self.w), hh.min(self.h)) } else { (self.w, self.h) };
+        self.hdr(SET_SCANOUT);
+        self.rect(24, 0, 0, w, h); self.put(40, i); self.put(44, if show { RESOURCE } else { 0 });
+        let _ = self.cmd(48, 24);
+        (w, h)
+    }
+
+    /// Display hot plug (HDMI/DisplayPort hot-plug detect, virtio-gpu's display event): reads which host
+    /// displays are connected after the device signalled a change, and acts on the difference. A disconnected
+    /// output is turned off at once; for a connected one the kernel asks devd what it shows. Output 0, the
+    /// primary, keeps the desktop whatever happens to its monitor.
+    fn hot_plug(&mut self) {
+        if self.device == 0 || rd32(self.device) & 1 == 0 { return; }
+        wr32(self.device + 4, 1);
+        let n = rd32(self.device + 8).min(16);
+        let info = self.displays();
+        let mut now = 0u16;
+        for (i, d) in info.iter().enumerate().take(n as usize) { if d.2 { now |= 1 << i; } }
+        for i in 1..n {
+            let bit = 1u16 << i;
+            let (w, h, _) = info[i as usize];
+            if now & bit != 0 && self.on & bit == 0 {
+                Line::new().s("[ ok ] virtio-gpu: a display was connected to scanout ").u(i as u64).s(" (").u(w as u64).s("x").u(h as u64).s("); asking what it shows").say();
+                self.pending |= bit;
+                self.modes[i as usize] = (w, h);
+                drv::display_changed(i, true, w, h);
+            } else if now & bit == 0 && self.on & bit != 0 {
+                self.pending &= !bit;
+                self.set_output(i, false, 0, 0);
+                Line::new().s("[ ok ] virtio-gpu: the display on scanout ").u(i as u64).s(" was disconnected; scanout turned off").say();
+                drv::display_changed(i, false, 0, 0);
+            } else if now & bit != 0 && self.pending & bit == 0 && self.modes[i as usize] != (w, h) && w > 0 && h > 0 {
+                // Same monitor, new mode: follow it.
+                self.modes[i as usize] = (w, h);
+                let (sw, sh) = self.set_output(i, true, w, h);
+                let _ = self.update(0, 0, self.w, self.h);
+                Line::new().s("[ ok ] virtio-gpu: the display on scanout ").u(i as u64).s(" changed mode; showing ").u(sw as u64).s("x").u(sh as u64).say();
+            }
+        }
+        self.on = now;
+    }
+
+    /// Carries out devd's answers for monitors that were connected.
+    fn answers(&mut self) {
+        if self.pending == 0 { return; }
+        for i in 1..16u32 {
+            let bit = 1u16 << i;
+            if self.pending & bit == 0 { continue; }
+            let Some(show) = drv::display_answer(i) else { continue };
+            self.pending &= !bit;
+            let (hw, hh) = self.modes[i as usize];
+            let (w, h) = self.set_output(i, show, hw, hh);
+            if show {
+                let _ = self.update(0, 0, self.w, self.h);
+                Line::new().s("[ ok ] virtio-gpu: scanout ").u(i as u64).s(" mirrors the desktop (").u(w as u64).s("x").u(h as u64).s(")").say();
+            } else {
+                Line::new().s("[ ok ] virtio-gpu: scanout ").u(i as u64).s(" left dark, as devd chose").say();
+            }
+        }
+    }
+
     /// Copies one area of the screen buffer to the host and shows it.
     fn update(&mut self, x0: u32, y0: u32, x1: u32, y1: u32) -> bool {
         let (x1, y1) = (x1.min(self.w), y1.min(self.h));
@@ -221,6 +290,10 @@ fn bring_up(g: &mut Gpu, notify0: u64, mul: u32, first: bool) -> Result<(), &'st
     let shown = g.display_info();
     g.scanout()?;
     let mut info = g.displays();
+    g.on = 0;
+    for (i, d) in info.iter().enumerate() { if d.2 { g.on |= 1 << i; } g.modes[i] = (d.0, d.1); }
+    g.pending = 0;
+    if g.device != 0 { wr32(g.device + 4, rd32(g.device)); }
     let mirrors = g.mirror(&mut info);
     if !g.update(0, 0, g.w, g.h) { return Err("first frame not accepted"); }
     drv::shown();
@@ -256,11 +329,19 @@ fn main() -> i32 {
     Line::new().s("[ ok ] virtio-gpu: pid ").u(pid()).s(", device bus ").u(dev.bus as u64).s(" slot ").u(dev.dev as u64).s(" fn ").u(dev.func as u64)
         .s(", virtio 1.0 capabilities in ").u(nbars).s(" BAR(s), control queue polled, cpu").u(cpu()).say();
     let mut g = Gpu { common, notify, desc: qva, avail: qva + 4096, used: qva + 8192, qphys, size: QSIZE, next: 0, seen: 0,
-        req: rva, req_phys: rphys, resp: rva + 4096, resp_phys: rphys + 4096, screen, w, h, device, mirrors: 0 };
+        req: rva, req_phys: rphys, resp: rva + 4096, resp_phys: rphys + 4096, screen, w, h, device, mirrors: 0,
+        on: 0, pending: 0, modes: [(0, 0); 16] };
     if let Err(e) = bring_up(&mut g, notify, mul, true) { return fail(e); }
     let (mut updates, mut pixels) = (0u64, 0u64);
     let mut reported = false;
+    let mut next_look = 0u64;
     loop {
+        // Display hot plug, four times a second (the control queue is polled; so is the event register).
+        if uptime_ms() >= next_look {
+            next_look = uptime_ms() + 250;
+            g.hot_plug();
+            g.answers();
+        }
         // Rectangle by rectangle: a frame that changed a corner and the clock sends two small updates.
         match drv::damage_next() {
             Damage::Nothing => sleep(10),

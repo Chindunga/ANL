@@ -212,6 +212,27 @@ them (`[ ok ] virtio-gpu: 2 scanouts; the desktop is mirrored on scanout 1 (...)
 runs with `max_outputs=2`. Extended desktops (one area per display) are not done: the desktop has one
 screen buffer and one coordinate space.
 
+**Display hot plug (hot-plug detect).** A monitor plugged into or pulled from an HDMI or DisplayPort
+connector reaches the driver as virtio-gpu's display event: the device raises `events_read` and the host's
+display list changes. The driver checks four times a second, clears the event, and reads the list again.
+
+- An output whose monitor went away is turned off at once (`SET_SCANOUT` with no resource), and the kernel
+  is told.
+- For an output that gained a monitor, the driver reports the monitor's size (`screen` op 4). The kernel
+  sends devd `display display<N> <W>x<H>`, and devd answers `bind display<N> mirror` or `none` (DAEMONS.md).
+  The driver polls for the answer (`screen` op 5). With `mirror` it shows the desktop on the output, at the
+  monitor's size or the desktop's, whichever is smaller. With `none` the output stays dark. Without devd,
+  or after 10 s of silence, the kernel answers `mirror` itself.
+- An output that keeps its monitor but changes mode follows the new size without asking.
+- Output 0, the primary, keeps the desktop whatever happens to its monitor.
+
+Tested in the `monitors` suite. QEMU's VNC server on output 1 (`-vnc ...,display=gpu0,head=1`) sends the
+desktop-size requests that stand in for plugging and pulling. The suite connects a monitor at 1024x768,
+disconnects it, connects it at 800x600, and disconnects it again. Each time devd chooses `mirror`, and a
+screenshot of output 1 itself shows the desktop. Last, a 160x120 monitor that devd leaves dark. Real HDMI
+and DisplayPort hot-plug detect lines (on Intel, AMD or other GPUs) need those GPUs' own drivers, which
+Aurora does not have, so it is not tested on real hardware.
+
 ## Screen size
 
 The kernel lists the modes the firmware's graphics output offers and keeps the one it is in, unless the boot

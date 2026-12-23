@@ -79,6 +79,28 @@ fn disk(key: &str, bus: &str, mib: &str, model: &str) {
     }
 }
 
+/// What a monitor connected to a display output shows, by its size: (smallest width, smallest height, role,
+/// what it is). The kernel knows one role, "mirror" (the desktop, at the monitor's size or the desktop's,
+/// whichever is smaller); a monitor too small to show anything readable is left dark.
+const DISPLAYS: &[(u32, u32, &str, &str)] = &[(320, 200, "mirror", "a monitor")];
+
+/// The answer for a monitor connected to output `key` ("display1"), `size` "WxH".
+fn display(key: &str, size: &str) {
+    let mut it = size.split('x');
+    let w: u32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let h: u32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    match DISPLAYS.iter().find(|d| w >= d.0 && h >= d.1) {
+        Some((_, _, role, what)) => {
+            Line::new().s("devd: ").s(key).s(" (").s(size).s(") connected: ").s(what).s("; binding ").s(role).say();
+            Line::new().s("devd: bind ").s(key).s(" ").s(role).say();
+        }
+        None => {
+            Line::new().s("devd: ").s(key).s(" (").s(size).s(") connected, too small to show the desktop; left dark").say();
+            Line::new().s("devd: none ").s(key).say();
+        }
+    }
+}
+
 /// The answer for a USB device that appeared at `key` (controller and port path).
 fn usb(key: &str, ids: &str, class: &str) {
     let c = (class.len() == 6).then(|| Some((hex2(&class[0..2])?, hex2(&class[2..4])?, hex2(&class[4..6])?))).flatten();
@@ -136,6 +158,11 @@ fn main() -> i32 {
         if t.starts_with("disk ") {
             let _ = w.next();
             if let (Some(key), Some(bus), Some(mib), Some(model)) = (w.next(), w.next(), w.next(), w.next()) { disk(key, bus, mib, model); }
+            continue;
+        }
+        if t.starts_with("display ") {
+            let _ = w.next();
+            if let (Some(key), Some(size)) = (w.next(), w.next()) { display(key, size); }
             continue;
         }
         if t.starts_with("usb ") {

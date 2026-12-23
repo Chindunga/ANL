@@ -166,8 +166,41 @@ fn to_device(x0: u32, y0: u32, x1: u32, y1: u32) {
 }
 
 /// `screen` ops 1 and 2 (op 0 is served by the kernel task).
+/// Displays connected to and disconnected from the display driver's outputs (HDMI/DisplayPort hot-plug detect,
+/// virtio-gpu display events). The driver reports each change (screen op 4); the kernel loop tells devd and,
+/// for a monitor that arrived, carries devd's answer back (op 5): whether the output shows the desktop.
+pub struct DisplayEvent { pub scanout: u8, pub connected: bool, pub w: u16, pub h: u16 }
+pub struct Displays {
+    /// Changes the loop has not handled yet.
+    pub events: Vec<DisplayEvent>,
+    /// Per output: 0 no question, 1 waiting for devd, 2 show the desktop, 3 leave it dark.
+    pub answer: [u8; 16],
+    /// Per output: when devd was asked about its monitor (ms; 0 not asked).
+    pub asked: [u64; 16],
+}
+pub static DISPLAYS: crate::klock::Mutex<Displays> = crate::klock::Mutex::new(Displays { events: Vec::new(), answer: [0; 16], asked: [0; 16] });
+
 pub fn screen(pid: u32, op: u64) -> u64 {
     if !GRANTS.lock().iter().any(|g| g.pid == pid && g.display) { return u64::MAX; }
+    // Display hot plug: op 4 reports a change on an output (bits 8-15 output, bit 16 connected, 24-39 width,
+    // 40-55 height); op 5 asks for the answer about one output (bits 8-15): 0 pending, 1 show, 2 leave dark.
+    match op & 0xFF {
+        4 => {
+            let scanout = (op >> 8) as u8;
+            if scanout >= 16 { return u64::MAX; }
+            let ev = DisplayEvent { scanout, connected: op >> 16 & 1 == 1, w: (op >> 24) as u16, h: (op >> 40) as u16 };
+            let mut d = DISPLAYS.lock();
+            d.answer[scanout as usize] = if ev.connected { 1 } else { 0 };
+            if d.events.len() < 32 { d.events.push(ev); }
+            return 0;
+        }
+        5 => {
+            let scanout = ((op >> 8) as u8).min(15) as usize;
+            let mut d = DISPLAYS.lock();
+            return match d.answer[scanout] { 0 => u64::MAX, 1 => 0, 2 => { d.answer[scanout] = 0; 1 } _ => { d.answer[scanout] = 0; 2 } };
+        }
+        _ => {}
+    }
     let mut s = SCREEN.lock();
     match op {
         1 => {
