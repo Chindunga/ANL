@@ -3764,6 +3764,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     let mut held_full = false;
     watchdog::arm();
     loop {
+        watchdog::phase(watchdog::IDLE);
         telemetry::halt();
         watchdog::pass();
         let mut redraw = if core::mem::take(&mut media_full) || held_full { Redraw::Full } else { Redraw::None };

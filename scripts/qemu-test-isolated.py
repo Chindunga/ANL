@@ -2104,10 +2104,12 @@ def process_smoke():
         boot = re.search(r"boot: first frame after (\d+) ms", log())
         if boot: perf.append(f"boot {boot.group(1)} ms")
         # Graphics: the time to draw and present a frame, from the kernel's frame lines over the whole run,
-        # whole-screen frames and partial ones apart (medians, microseconds).
+        # whole-screen frames and partial ones apart (microseconds). The lower quartile, not the median: a run has
+        # about ten whole-screen frames, half of them drawn while heavy test programs run (130 to 520 ms against
+        # 25 to 75 ms), and the median jumped between the two from run to run.
         frames = [(int(k), int(u)) for k, u in re.findall(r"frame: [^\n]*\(\d+ ms, \d+ rect\(s\), (\d+) kpx, (\d+) us\)", log())]
         for key, sel in (("frame.full", [u for k, u in frames if k >= 1000]), ("frame.part", [u for k, u in frames if k < 1000])):
-            if len(sel) >= 5: perf.append(f"{key} {sorted(sel)[len(sel) // 2] * 1000} ns")
+            if len(sel) >= 5: perf.append(f"{key} {sorted(sel)[len(sel) // 4] * 1000} ns")
         for l in perf: print("  perf: " + l)
         with open(os.path.join("target", "perf-latest.txt"), "w") as fh: fh.write("\n".join(perf) + "\n")
         # Reported, not enforced: QEMU timing moves with the host (see docs/PERFORMANCE.md).

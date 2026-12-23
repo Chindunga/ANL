@@ -236,8 +236,9 @@ impl Hw {
             let (n, w, m) = (crate::proc::CALLS_TAKEN.load(Relaxed), crate::proc::CALL_WAIT_TICKS.load(Relaxed), crate::proc::CALL_WAIT_MAX.load(Relaxed));
             v.push(format!("  service calls {} taken, average {} ms from the call to being taken, longest {} ms", n, if n == 0 { 0 } else { w * 10 / n }, m * 10));
             let (phases, passes, longest, slow) = crate::watchdog::phase_times();
-            v.push(format!("  kernel loop {} passes, longest {} ms, {} over 50 ms; slowest phases: {}", passes, longest, slow,
-                phases.iter().take(4).map(|p| format!("{} {} ms (longest {} ms)", p.0, p.1, p.2)).collect::<Vec<_>>().join(", ")));
+            let idle = phases.iter().find(|p| p.0 == "idle").map_or(0, |p| p.1);
+            v.push(format!("  kernel loop {} passes, longest {} ms, {} over 50 ms (waiting for interrupts included); idle {} ms; slowest phases: {}", passes, longest, slow, idle,
+                phases.iter().filter(|p| p.0 != "idle").take(4).map(|p| format!("{} {} ms (longest {} ms)", p.0, p.1, p.2)).collect::<Vec<_>>().join(", ")));
         }
         v
     }

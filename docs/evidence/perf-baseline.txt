@@ -30,5 +30,5 @@ reclaim 4017 ns
 reclaim.mbps 1019 MB/s
 file.copy 1404 KB/s
 file.sync 32640651 ns
-frame.full 43969000 ns
-frame.part 67233000 ns
+frame.full 43000000 ns
+frame.part 61000000 ns

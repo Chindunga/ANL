@@ -9,13 +9,13 @@ the numbers today, and what the measurements already changed.
 |---|---|---|
 | `perfbase` | System call, yield, pipe round trip and throughput, message round trip to itself and to another process (`switch`), starting a program (`spawn`), demand-paging fault, mmap and unmap, one call to the system service, file appends and mapped reads in AuraFS | Process suite (`scripts/qemu-test.py`, workflow `process`), or `run perfbase` in a terminal |
 | Boot line | `boot: first frame after N ms of kernel uptime` on the serial log, every boot | Every suite |
-| Frame lines | Test builds log each frame with the time to draw and present it in microseconds; the process suite takes the medians of whole-screen frames (`frame.full`) and partial ones (`frame.part`) over its run | Process suite |
+| Frame lines | Test builds log each frame with the time to draw and present it in microseconds; the process suite takes the lower quartiles of whole-screen frames (`frame.full`) and partial ones (`frame.part`) over its run. A run has about ten whole-screen frames, half drawn while heavy test programs run; their median jumped between 51 and 127 ms from one run to the next, the lower quartile stays within 37 to 49 ms | Process suite |
 | `nettest perf` | `net.udp.rtt` (a datagram to the host's echo server and back, median of 40), `net.http` (a whole small HTTP request, median of 9), `net.tcp.down` (1 MiB over one connection) | Main suite, against QEMU's user network; written to `target/perf-main.txt` and compared with [`docs/evidence/perf-baseline-main.txt`](evidence/perf-baseline-main.txt) |
 | `schedbench` | Scheduler scale and fairness (1 to 32 programs), nice shares, wake-up latency idle and loaded, start-and-reap cost and leaks | Process suite; numbers in [ROADMAP-STATUS](ROADMAP-STATUS.md#phase-1-62--scheduler-and-process-lifecycle) |
 | `iotest` | Block cache hits, misses and read-ahead use for a file read twice | Storage suites |
 | Player lines | Frames presented and dropped, presentation delay, A/V skew | Player suite (`boot1`) |
 | `nettest` | TCP, UDP and DNS through the network daemon; per send call, its time as the program sees it | Network suites |
-| `cpu` | The kernel loop: passes, the longest, passes over 50 ms, the slowest phases (total and longest stay); service calls taken and the wait from the call to being taken | `cpu` in a terminal; printed by the firewall suite |
+| `cpu` | The kernel loop: passes, the longest, passes over 50 ms, the time spent waiting for interrupts (`idle`), the slowest phases (total and longest stay); service calls taken and the wait from the call to being taken | `cpu` in a terminal; printed by the firewall and process suites |
 | `net` | Sends on programs' connections and the time netd took for them | `net` in a terminal; printed by the firewall suite |
 | desktopd's slow-frame note | A frame over 40 ms: where its time went (window bodies, composition, the copy, overlays, in millions of cycles) and which bodies were drawn again | Serial log, any suite |
 
@@ -63,8 +63,8 @@ emulation costs. They are not hardware numbers, and are meaningful only next to 
 | `boot` | 12.4 s | Kernel uptime at the first frame (firmware time not included) |
 | `switch` | 118 µs | A 64-byte message to another process and its answer (added 2026-12-23): two wake-ups and two switches, against 16 µs for a message to oneself |
 | `spawn` | 129 ms | Starting `perfbase exit` (a 57 KiB program) and reaping it, median of 9 (added 2026-12-23). schedbench's 10 KiB child takes 52 ms; where the time goes (loading, the signature check, the address space) is not measured yet |
-| `frame.full` | 44 ms | Drawing and presenting a whole-screen frame, median over the process suite (added 2026-12-23) |
-| `frame.part` | 67 ms | The same for frames that change part of the screen. Slower than whole frames in this suite: most are Terminal redraws, which draw the window body again (see "Frames and the network path") |
+| `frame.full` | 43 ms | Drawing and presenting a whole-screen frame, lower quartile over the process suite (added 2026-12-23) |
+| `frame.part` | 61 ms | The same for frames that change part of the screen. Slower than whole frames in this suite: most are Terminal redraws, which draw the window body again (see "Frames and the network path") |
 | `net.udp.rtt` | 67 ms | Added 2026-12-23, main suite. Far more than the emulated network needs: see below |
 | `net.http` | 210 ms | A small HTTP request: connect, request, answer, close |
 | `net.tcp.down` | 46 KB/s | 1 MiB over one TCP connection: about 170 ms per 8 KB read |
@@ -85,7 +85,17 @@ suite. The first run after the fix found a real regression (next paragraph).
 baseline; runs earlier on 2026-12-23 gave 3.2 and 3.9 ms. The call measured is `here`, which does no work, so
 the time is the wait for the kernel task's loop to reach the call: a call is served once per pass, and passes
 grew as work moved through the loop. The process suite now prints the loop's statistics (`cpu`) after perfbase
-to show where a pass goes. The baseline keeps 1.5 ms so the comparison goes on reporting it.
+to show where a pass goes. The baseline keeps 1.5 ms so the comparison goes on reporting it. The first runs
+with the statistics (and idle time counted apart, next paragraph) gave 2.8 ms for `service`; outside idle time
+the loop spent 53 s redrawing, against 7 s serving calls and under 5 s in each other phase, and its longest
+redraw took 370 ms. A call that comes in while the loop draws waits for the drawing to finish: the average
+wait from a call to its being taken was 13 ms, the longest 5 s. Serving calls in the middle of a redraw, or
+on another processor, is what would bring `service` back down.
+
+**The loop's slowest phase was its idle time (found 2026-12-23).** `cpu` named `media` as the loop's slowest
+phase by far (58 s of a process-suite run, against 52 s for redrawing) although nothing played. The wait for
+the next interrupt at the top of each pass was charged to the phase that ran last, which is `media`. That wait
+is now a phase of its own, `idle`, reported apart from the others.
 
 **The network path is slow.** A datagram to the host and back takes 67 ms, against well under a millisecond for
 QEMU's user network itself, and a TCP download reads 8 KB per 170 ms. Each step of a program's network call

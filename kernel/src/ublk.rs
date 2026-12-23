@@ -214,19 +214,38 @@ impl UserBlock {
 
     /// After S3: asks the driver to set its controller up again and waits for it.
     pub fn restart(&mut self) -> bool {
-        let Some(_one) = IO.try_lock() else { return false };
+        // Right after a resume the other processors run again, and one of them may be in the middle of a request:
+        // wait for it (giving up at once used to report the disk as gone). The same 10 s cover the whole restart.
+        let t0 = TICKS.load(Ordering::Relaxed);
+        let deadline = t0 + 1000;
+        let one = loop {
+            if let Some(g) = IO.try_lock() { break g; }
+            if TICKS.load(Ordering::Relaxed) >= deadline {
+                crate::serial::write_line(&alloc::format!("[warn] storage: disk {} not restarted: another request held the disks for 10 s", self.name));
+                return false;
+            }
+            core::hint::spin_loop();
+        };
         let Some((pid, e)) = crate::udrv::blk_with(self.bdf, |b, pid| {
             let e = rd32(b, O_EPOCH).wrapping_add(1);
             wr32(b, O_EPOCH, e);
             (pid, e)
-        }) else { return false };
+        }) else {
+            crate::serial::write_line(&alloc::format!("[warn] storage: disk {} not restarted: its controller has no driver", self.name));
+            return false;
+        };
         crate::proc::nudge(pid);
-        let t0 = TICKS.load(Ordering::Relaxed);
-        while TICKS.load(Ordering::Relaxed) < t0 + 1000 {
+        while TICKS.load(Ordering::Relaxed) < deadline {
             if crate::udrv::blk_with(self.bdf, |b, _| rd32(b, O_ACK) == e).unwrap_or(false) { break; }
             core::hint::spin_loop();
         }
-        crate::udrv::blk_with(self.bdf, |b, _| rd32(b, O_ACK) == e && rd32(b, O_READY) == 1).unwrap_or(false)
+        let (acked, ready) = crate::udrv::blk_with(self.bdf, |b, _| (rd32(b, O_ACK) == e, rd32(b, O_READY) == 1)).unwrap_or((false, false));
+        drop(one);
+        if !(acked && ready) {
+            crate::serial::write_line(&alloc::format!("[warn] storage: disk {} not restarted: driver pid {} {} after {} ms", self.name, pid,
+                if acked { "answered but is not ready" } else { "did not answer" }, (TICKS.load(Ordering::Relaxed) - t0) * 10));
+        }
+        acked && ready
     }
 
     fn check(&self, n: u64, count: u64) -> Result<(), FsError> {
