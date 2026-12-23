@@ -39,6 +39,9 @@ struct Gpu {
     desc: u64, avail: u64, used: u64, qphys: u64, size: u16, next: u16, seen: u16,
     req: u64, req_phys: u64, resp: u64, resp_phys: u64,
     screen: u64, w: u32, h: u32,
+    /// Pixels from one screen-buffer row to the next; resource 1 is this wide, and scanout 0 shows its left
+    /// `w` columns.
+    stride: u32,
     /// The device configuration (for `num_scanouts`), 0 if the device has none.
     device: u64,
     /// Scanouts beyond the first that mirror the desktop.
@@ -161,13 +164,13 @@ impl Gpu {
     /// Resource 1 = the screen buffer itself (no copy in this process).
     fn scanout(&mut self) -> Result<(), &'static str> {
         self.hdr(RESOURCE_CREATE_2D);
-        self.put(24, RESOURCE); self.put(28, B8G8R8X8_UNORM); self.put(32, self.w); self.put(36, self.h);
+        self.put(24, RESOURCE); self.put(28, B8G8R8X8_UNORM); self.put(32, self.stride); self.put(36, self.h);
         if self.cmd(40, 24) != OK_NODATA { return Err("RESOURCE_CREATE_2D refused"); }
         let phys = drv::phys(self.screen);
         if phys == 0 { return Err("no physical address for the screen buffer"); }
         self.hdr(RESOURCE_ATTACH_BACKING);
         self.put(24, RESOURCE); self.put(28, 1);
-        wr64(self.req + 32, phys); self.put(40, self.w * self.h * 4); self.put(44, 0);
+        wr64(self.req + 32, phys); self.put(40, self.stride * self.h * 4); self.put(44, 0);
         if self.cmd(48, 24) != OK_NODATA { return Err("RESOURCE_ATTACH_BACKING refused"); }
         self.hdr(SET_SCANOUT);
         self.rect(24, 0, 0, self.w, self.h); self.put(40, 0); self.put(44, RESOURCE);
@@ -274,7 +277,7 @@ impl Gpu {
         let (w, h) = (x1 - x0, y1 - y0);
         self.hdr(TRANSFER_TO_HOST_2D);
         self.rect(24, x0, y0, w, h);
-        wr64(self.req + 40, (y0 as u64 * self.w as u64 + x0 as u64) * 4);
+        wr64(self.req + 40, (y0 as u64 * self.stride as u64 + x0 as u64) * 4);
         self.put(48, RESOURCE);
         if self.cmd(56, 24) != OK_NODATA { return false; }
         self.hdr(RESOURCE_FLUSH);
@@ -323,13 +326,13 @@ fn main() -> i32 {
     let Some((common, notify, mul, device)) = find(&mut bars) else { return fail("no virtio 1.0 PCI capabilities") };
     let Some((qva, qphys)) = drv::dma(3) else { return fail("no DMA memory for the queue") };
     let Some((rva, rphys)) = drv::dma(2) else { return fail("no DMA memory for commands") };
-    let Some((screen, w, h)) = drv::screen() else { return fail("no screen buffer (the firmware framebuffer is in use)") };
+    let Some((screen, w, h, stride)) = drv::screen_strided() else { return fail("no screen buffer (the firmware framebuffer is in use)") };
     let mut nbars = 0;
     for b in bars.iter() { if b.is_some() { nbars += 1; } }
     Line::new().s("[ ok ] virtio-gpu: pid ").u(pid()).s(", device bus ").u(dev.bus as u64).s(" slot ").u(dev.dev as u64).s(" fn ").u(dev.func as u64)
         .s(", virtio 1.0 capabilities in ").u(nbars).s(" BAR(s), control queue polled, cpu").u(cpu()).say();
     let mut g = Gpu { common, notify, desc: qva, avail: qva + 4096, used: qva + 8192, qphys, size: QSIZE, next: 0, seen: 0,
-        req: rva, req_phys: rphys, resp: rva + 4096, resp_phys: rphys + 4096, screen, w, h, device, mirrors: 0,
+        req: rva, req_phys: rphys, resp: rva + 4096, resp_phys: rphys + 4096, screen, w, h, stride, device, mirrors: 0,
         on: 0, pending: 0, modes: [(0, 0); 16] };
     if let Err(e) = bring_up(&mut g, notify, mul, true) { return fail(e); }
     let (mut updates, mut pixels) = (0u64, 0u64);

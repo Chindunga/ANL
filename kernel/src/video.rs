@@ -37,8 +37,10 @@ pub struct Screen {
     /// Driver pid that showed the buffer, and how many updates it has taken.
     pub owner: u32, pub flushes: u64, pub announced: bool,
     pub phys: u64, pub w: u32, pub h: u32,
+    /// Pixels from one row to the next (at least `w`; wider leaves room for an extended display).
+    pub stride: u32,
 }
-pub static SCREEN: crate::klock::Mutex<Screen> = crate::klock::Mutex::new(Screen { damage: None, regions: Damage::new(0, 0), reset: false, owner: 0, flushes: 0, announced: false, phys: 0, w: 0, h: 0 });
+pub static SCREEN: crate::klock::Mutex<Screen> = crate::klock::Mutex::new(Screen { damage: None, regions: Damage::new(0, 0), reset: false, owner: 0, flushes: 0, announced: false, phys: 0, w: 0, h: 0, stride: 0 });
 
 /// What each step of presentation copied, for `display` and the tests: frames rendered, frames whose damage
 /// was the whole screen, bytes copied from `desktopd` into the kernel's copy, from that copy to the screen,

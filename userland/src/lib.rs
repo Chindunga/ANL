@@ -1169,6 +1169,14 @@ pub mod drv {
         if syscall(SYS_SCREEN, 0, b.as_mut_ptr() as u64) != 0 { return None; }
         Some((u64_at(&b, 0), u32::from_le_bytes([b[8], b[9], b[10], b[11]]), u32::from_le_bytes([b[12], b[13], b[14], b[15]])))
     }
+    /// Maps the screen buffer with its row stride: (address, width, height, stride in pixels). Rows beyond the
+    /// width leave room for an extended display (docs/GRAPHICS.md).
+    pub fn screen_strided() -> Option<(u64, u32, u32, u32)> {
+        let mut b = [0u8; 24];
+        if syscall(SYS_SCREEN, 6, b.as_mut_ptr() as u64) != 0 { return None; }
+        let rd = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+        Some((u64_at(&b, 0), rd(8), rd(12), rd(16).max(rd(8))))
+    }
     pub enum Damage { Nothing, Rect(u32, u32, u32, u32), Reset }
     /// The area the desktop drew since the last call (or Reset after wake from sleep).
     pub fn damage() -> Damage {

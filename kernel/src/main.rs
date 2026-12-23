@@ -2968,11 +2968,13 @@ fn mount_usb_sticks(session: &mut Sess, epoch: u64) {
     sync_usb_sticks(session, epoch, true);
 }
 
-fn ram_framebuffer(w: usize, h: usize) -> video::Framebuffer {
-    let pages = (w * h * 4).div_ceil(4096);
+/// A RAM screen buffer `w` x `h`, rows `stride` pixels apart (wider than `w` leaves room to the right for an
+/// extended display; docs/GRAPHICS.md).
+fn ram_framebuffer(w: usize, h: usize, stride: usize) -> video::Framebuffer {
+    let pages = (stride * h * 4).div_ceil(4096);
     let p = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages).expect("screen buffer");
     unsafe { core::ptr::write_bytes(p.as_ptr(), 0, pages * 4096) };
-    video::Framebuffer { ptr: p.as_ptr() as *mut u32, w, h, stride: w, rgb: false, shadow: true }
+    video::Framebuffer { ptr: p.as_ptr() as *mut u32, w, h, stride, rgb: false, shadow: true }
 }
 
 /// KASLR: where the firmware loaded the kernel, where it runs now, and the image size (all 0 if it did not move).
@@ -3200,7 +3202,8 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         let (w, h) = mi.resolution();
         DISPLAY_MODES.lock().current = (w as u32, h as u32);
         if blt_only {
-            ram_framebuffer(w, h)
+            // Blt-only GOP: the virtio GPU, whose driver can show a second output from the same buffer.
+            ram_framebuffer(w, h, 2 * w)
         } else {
             let rgb = matches!(mi.pixel_format(), PixelFormat::Rgb);
             let ptr = gop.frame_buffer().as_mut_ptr() as *mut u32;
@@ -3213,11 +3216,11 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         }
         // An adapter without a GOP ROM can be initialized by a staged display
         // driver after boot services exit. Without a match, output is serial-only.
-        ram_framebuffer(1280, 800)
+        ram_framebuffer(1280, 800, 1280)
     };
     if fb.shadow {
         let mut s = video::SCREEN.lock();
-        s.phys = fb.ptr as u64; s.w = fb.w as u32; s.h = fb.h as u32;
+        s.phys = fb.ptr as u64; s.w = fb.w as u32; s.h = fb.h as u32; s.stride = fb.stride as u32;
         s.regions.resize(fb.w as u32, fb.h as u32);
     }
 

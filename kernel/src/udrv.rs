@@ -695,13 +695,15 @@ pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(S
                 });
             }
             proc::SYS_SCREEN => {
-                let (phys, w, h) = without_interrupts(|| { let s = SCREEN.lock(); (s.phys, s.w, s.h) });
+                let (phys, w, h, stride) = without_interrupts(|| { let s = SCREEN.lock(); (s.phys, s.w, s.h, s.stride.max(s.w)) });
                 if !display || phys == 0 { proc::answer(r.pid, |_| (u64::MAX, None)); continue; }
                 let mut b = Vec::new();
                 b.extend_from_slice(&SCREEN_BASE.to_le_bytes());
-                b.extend_from_slice(&w.to_le_bytes());
+                // Op 0 (the first interface) knows only packed rows: it is told the stride as the width.
+                b.extend_from_slice(&(if r.a == 6 { w } else { stride }).to_le_bytes());
                 b.extend_from_slice(&h.to_le_bytes());
-                let len = ((w as u64 * h as u64 * 4) + 0xFFF) & !0xFFF;
+                if r.a == 6 { b.extend_from_slice(&stride.to_le_bytes()); b.extend_from_slice(&0u32.to_le_bytes()); }
+                let len = ((stride as u64 * h as u64 * 4) + 0xFFF) & !0xFFF;
                 let ptr = r.b;
                 if !crate::iommu::allow((bus, dev, func), phys, len, false) { proc::answer(r.pid, |_| (u64::MAX, None)); continue; }
                 proc::answer(r.pid, |sp| { sp.map_shared(SCREEN_BASE, phys, len); (0, Some((ptr, b))) });
