@@ -76,14 +76,20 @@ pub const VPN_STATUS: u64 = 3;
 pub const VPN_PING: u64 = 4;
 /// Wi-Fi (`wifiproto` in netd), a = `WIFI_STATUS` (answer: status lines; a = 1 when connected), `WIFI_SCAN` (answer:
 /// one line per network: "ssid<TAB>bssid<TAB>channel<TAB>signal dBm<TAB>security"; a = networks), `WIFI_JOIN`
-/// (payload: the SSID, a zero byte, the passphrase, empty for an open network; answer: the status line) or
-/// `WIFI_LEAVE` (a = 1 if it was connected). The passphrase is never logged or kept past the join: only the PMK
-/// is, in netd's memory, until the station leaves.
+/// (payload: the SSID, a zero byte, the passphrase, empty for an open network; answer: b = 32 and the network's PMK
+/// as the first 32 bytes of the payload on a WPA2 network, so the kernel can remember it, then the status line),
+/// `WIFI_LEAVE` (a = 1 if it was connected; netd joins no remembered network by itself until the next join) or
+/// `WIFI_KNOWN` (payload: the remembered networks, each a length byte, the SSID, then 0 for an open network or 1 and
+/// its 32-byte PMK; netd joins the strongest one in range by itself while not connected). The passphrase is never
+/// logged or kept past the join: only the PMK is, in netd's memory and in the kernel's `WIFI_FILE`.
 pub const OP_WIFI: u32 = 20;
 pub const WIFI_STATUS: u64 = 1;
 pub const WIFI_SCAN: u64 = 2;
 pub const WIFI_JOIN: u64 = 3;
 pub const WIFI_LEAVE: u64 = 4;
+pub const WIFI_KNOWN: u64 = 5;
+/// The most remembered networks.
+pub const WIFI_KNOWN_MAX: usize = 32;
 /// The radio link over the adapter (a simulated medium: QEMU tests and an access point on the host): each 802.11
 /// MPDU travels in an Ethernet frame of this EtherType, broadcast, after a 4-byte air header: version 1, channel,
 /// signal (dBm, signed), 0.

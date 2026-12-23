@@ -34,6 +34,15 @@ tracking therefore apply to Wi-Fi exactly as to Ethernet.
 `net wifi join <name> [<passphrase>]` scans first if the network has not been heard, then waits for the
 handshake. `net wifi leave` sends a deauthentication. Any user may join, as on other desktop systems.
 
+**Remembered networks.** A network joined once is remembered. netd hands the kernel the PMK it derived (in the
+join's answer), and the kernel keeps it in `/etc/aura/wifi`: one line per network, the SSID and PMK in hex, or
+"open". The file is private to the system, like the account and audit-key files; ordinary users are refused
+("access denied by sphere"). The passphrase is never stored. At each start of netd, the kernel tells it the list
+(`WIFI_KNOWN`). netd then decides by itself, as the network's authority: while not connected it scans every 5 s
+and joins the strongest remembered network in range, waiting 30 s after a failure. `net wifi leave` pauses this
+until the next join. `net wifi known` lists the names; `net wifi forget <name>` removes one, and leaves it if it
+is the network in use.
+
 **Secrets.** The join line is kept out of terminal echo, history and the trace ("net [arguments hidden]"). netd
 zeroes the request buffer and its copy of the passphrase, and keeps only the PMK while joined. Keys are zeroed
 when the station leaves or fails. No log line carries a passphrase or a key.
@@ -48,12 +57,15 @@ authenticator. Behind it sit ARP, DHCP, ICMP echo and UDP echo at 10.42.0.1. The
 - ping and UDP echo;
 - `net firewall deny icmp` dropping pings over the radio, then a reset;
 - the station's counters (no frame dropped), and leaving;
-- the passphrase appearing nowhere in the serial log.
+- the passphrase appearing nowhere in the serial log;
+- the network remembered, and the file refused to an ordinary user;
+- a restart with the same disk, after which netd rejoins by itself and DHCP follows;
+- `net wifi forget`, which leaves the network and rewrites the file;
+- the PMK appearing in neither boot's log.
 
 Without python3-cryptography the suite is reported as a limit.
 
-**Next:** a chipset driver (in ring 3, like the Ethernet drivers) behind the same MPDU interface; networks
-remembered by configd with their PMK; a Wi-Fi menu in the desktop; group rekeying; WPA3 (SAE) and protected
+**Next:** a chipset driver (in ring 3, like the Ethernet drivers) behind the same MPDU interface; a Wi-Fi menu in the desktop; group rekeying; WPA3 (SAE) and protected
 management frames.
 
 ## Detection

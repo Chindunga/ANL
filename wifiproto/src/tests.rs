@@ -244,6 +244,14 @@ fn joins_wpa2_and_carries_data_both_ways() {
     let plain = ap.data_from_ds(STA, [0x02, 0, 0, 0, 0, 9], 0x0800, b"plain");
     assert!(sta.on_frame(&plain, -40, 1104).1.is_none());
     assert_eq!(sta.dropped, 3);
+    // A remembered network: joining again with the PMK alone.
+    let pmk = sta.pmk().unwrap();
+    assert_eq!(pmk, keys::pmk(b"correct horse battery", b"AuroraNet").unwrap());
+    let first = sta.join_with(b"AuroraNet", Some(pmk), [0x44; 32], 2000).unwrap();
+    assert_eq!(Header::parse(&first[0]).unwrap().subtype, frame::ST_DEAUTH); // leaves the current association first
+    exchange(&mut sta, &mut ap, first, 2001);
+    assert!(sta.take_events().contains(&Event::Connected));
+    assert!(sta.join_with(b"AuroraNet", None, [0; 32], 2100).is_err());
     // Leaving sends a deauthentication.
     let bye = sta.leave();
     assert_eq!(Header::parse(&bye[0]).unwrap().subtype, frame::ST_DEAUTH);

@@ -467,16 +467,20 @@ impl Hw {
                         Err(m) => e(m),
                     },
                     // The shell keeps this line out of echo, history and the trace; the passphrase is not logged.
-                    ["join", ssid] | ["join", ssid, _] => {
-                        let mut p = Vec::from(ssid.as_bytes());
-                        p.push(0);
-                        if let Some(pass) = args.get(3) { p.extend_from_slice(pass.as_bytes()); }
-                        let r = n.wifi(ipc::WIFI_JOIN, &p);
-                        p.iter_mut().for_each(|b| *b = 0);
-                        match r { Ok((_, t)) => lines(t), Err(m) => e(m) }
+                    ["join", ssid] | ["join", ssid, _] => match n.wifi_join(ssid.as_bytes(), args.get(3).map_or(&b""[..], |p| p.as_bytes())) { Ok(t) => lines(t), Err(m) => e(m) },
+                    ["known"] if n.wifi_known.is_empty() => alloc::vec![String::from("  no remembered networks")],
+                    ["known"] => {
+                        let mut v = alloc::vec![format!("  {} remembered network(s), joined by themselves when in range:", n.wifi_known.len())];
+                        for (s, p) in &n.wifi_known { v.push(format!("  {:<32} {}", String::from_utf8_lossy(s).chars().map(|c| if c.is_control() { '?' } else { c }).collect::<String>(), if p.is_some() { "WPA2-Personal" } else { "open" })); }
+                        v
                     }
+                    ["forget", ssid] => match n.wifi_forget(ssid.as_bytes()) {
+                        Ok(true) => alloc::vec![format!("  wifi: forgot '{}'", ssid)],
+                        Ok(false) => alloc::vec![format!("  wifi: '{}' is not remembered", ssid)],
+                        Err(m) => e(m),
+                    },
                     ["leave"] => match n.wifi(ipc::WIFI_LEAVE, &[]) { Ok((1, _)) => alloc::vec![String::from("  wifi: left the network")], Ok(_) => alloc::vec![String::from("  wifi: not connected")], Err(m) => e(m) },
-                    _ => alloc::vec![String::from("usage: net wifi [status | scan | join <name> [<passphrase>] | leave]")],
+                    _ => alloc::vec![String::from("usage: net wifi [status | scan | join <name> [<passphrase>] | leave | known | forget <name>]")],
                 };
             }
             Some("vpn") => {

@@ -3861,6 +3861,11 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                     } }
                     net.net_dirty = false;
                 }
+                // Remembered Wi-Fi networks: told to netd when it starts.
+                if let Ok(text) = session.s.fs.read_file(&Cred::KERNEL, drivers::stack::WIFI_FILE) {
+                    let n = net.wifi_load(&String::from_utf8_lossy(&text));
+                    serial::write_line(&format!("[ ok ] wifi: {} remembered network(s) loaded from {}", n, drivers::stack::WIFI_FILE));
+                }
                 session.s.host.hw.nic = Some(net);
             }
         }
@@ -3885,6 +3890,15 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                 let admin = Cred { uid: 0, admin: true };
                 let ok = session.s.fs.write_file(&admin, drivers::stack::NET_FILE, text.as_bytes(), false).is_ok() && session.s.fs.sync_all().is_ok();
                 serial::write_line(&format!("{} net: eth0 configuration saved to {} ({})", if ok { "[ ok ]" } else { "[warn]" }, drivers::stack::NET_FILE, text.trim()));
+            }
+            if core::mem::take(&mut n.wifi_dirty) {
+                let text = n.wifi_save();
+                let fs = &mut session.s.fs;
+                // A system file only the kernel reads: made as one the first time.
+                let ok = if fs.stat(&Cred::KERNEL, drivers::stack::WIFI_FILE).is_ok() { fs.write_file(&Cred::KERNEL, drivers::stack::WIFI_FILE, text.as_bytes(), false).is_ok() }
+                         else { fs.provision_file(drivers::stack::WIFI_FILE, aurafs::SYSTEM_UID, aurafs::Sphere::Private, aurafs::NodeKind::File, text.as_bytes()).is_ok() };
+                let ok = ok && fs.sync_all().is_ok();
+                serial::write_line(&format!("{} wifi: {} remembered network(s) saved to {}", if ok { "[ ok ]" } else { "[warn]" }, n.wifi_known.len(), drivers::stack::WIFI_FILE));
             }
             if let Some(sv) = n.serve.as_mut() { for l in sv.log.drain(..) { serial::write_line(&l); } }
         }

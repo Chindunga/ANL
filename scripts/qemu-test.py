@@ -4773,6 +4773,7 @@ def wifi_smoke():
         msg = "Wi-Fi: python3-cryptography is not installed, so the access point cannot run; the suite is skipped"
         limits.append(msg); print("[limit]", msg)
         return
+    import hashlib
     # Test passphrase only: never use it anywhere else.
     passphrase = "correct-horse-battery"
     ap_log = open("target/wifiap.log", "w")
@@ -4806,6 +4807,8 @@ def wifi_smoke():
         # The right one: handshake, keys, then a DHCP lease over the radio (broadcast, so under the group key).
         n = q.mark(); q.run(f"net wifi join AuroraNet {passphrase}", r"out:   wifi: connected to 'AuroraNet' \(WPA2-Personal, CCMP\), bssid 02:a0:ce:00:00:01, channel 6", 20)
         require(r"wifi: joined 'AuroraNet' \(WPA2-Personal: 4-way handshake done, CCMP keys installed; wifiproto in netd\), channel 6, -42 dBm, association id 1", n, 10)
+        require(r"\[ ok \] wifi: 1 remembered network\(s\) saved to /etc/aura/wifi", n, 10)
+        q.run("read /etc/aura/wifi", r"out: [^\n]*(denied|refused|permission|not allowed|no such)")
         if not ap_said(r"handshake complete with [0-9a-f:]{17}: pairwise and group keys installed"): failures.append("wifi: the access point did not finish the handshake")
         require(r"dhcp: lease 10\.42\.0\.23/24 from 10\.42\.0\.1, router 10\.42\.0\.1", n, 30)
         if not ap_said(r"dhcp: ack of 10\.42\.0\.23 to [0-9a-f:]{17} \(broadcast, group key\)"): failures.append("wifi: the access point gave no lease")
@@ -4830,8 +4833,31 @@ def wifi_smoke():
         if not ap_said(r"deauthentication from [0-9a-f:]{17}, reason 3"): failures.append("wifi: the access point saw no deauthentication")
         q.run("net wifi", r"out:   wifi: not connected")
         q.run("net wifi join Nowhere", r"no network of that name in range", 15)
+        # Remembered, but not rejoined by itself after a leave; no one but the kernel reads the file.
+        q.run("net wifi known", r"out:   AuroraNet\s+WPA2-Personal")
+        q.run("net wifi", r"1 remembered \(not joined by itself until the next join\)")
         # The passphrase never reaches the log (the join lines are traced as "[arguments hidden]").
         if passphrase in log() or "wrong-passphrase" in log(): failures.append("wifi: a passphrase appears in the serial log")
+        pmk = hashlib.pbkdf2_hmac("sha1", passphrase.encode(), b"AuroraNet", 4096, 32).hex()
+        if pmk in log(): failures.append("wifi: the PMK appears in the serial log")
+        # A restart: the remembered network is joined by netd on its own, and DHCP follows.
+        q.quit()
+        q = Qemu("wifi-2", DISK=disk, NETDEV=netdev)
+        require(r"\[ ok \] wifi: 1 remembered network\(s\) loaded from /etc/aura/wifi", 0, 240)
+        n = require(r"wifi: joined 'AuroraNet' \(WPA2-Personal: [^\n]*by itself \(a remembered network\)", 0, 120).start()
+        require(r"dhcp: lease 10\.42\.0\.23/24 from 10\.42\.0\.1", n, 30)
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("net ping 10.42.0.1", r"out:   reply from 10\.42\.0\.1: seq 3", 15)
+        # Forgetting the network in use leaves it, and the file is rewritten.
+        n = q.mark(); q.run("net wifi forget AuroraNet", r"out:   wifi: forgot 'AuroraNet'")
+        require(r"wifi: left 'AuroraNet'", n, 10)
+        require(r"\[ ok \] wifi: 0 remembered network\(s\) saved to /etc/aura/wifi", n, 10)
+        q.run("net wifi known", r"out:   no remembered networks")
+        q.run("net wifi forget AuroraNet", r"is not remembered")
+        if pmk in log(): failures.append("wifi: the PMK appears in the serial log after the restart")
     finally:
         q.quit()
         ap.terminate()

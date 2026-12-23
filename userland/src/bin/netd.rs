@@ -1308,6 +1308,21 @@ struct Radio {
     failed: Option<&'static str>,
     air_in: u64, air_out: u64, too_big: u64,
     joined_at: u64,
+    /// Remembered networks (`ipc::WIFI_KNOWN`) and auto-join: the next try, whether a scan for it is under way,
+    /// whether the network being joined was picked by netd, and whether a `leave` paused it.
+    known: Vec<(Vec<u8>, Option<[u8; 32]>)>,
+    auto_at: u64, auto_phase: Auto, auto_join: bool, paused: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Auto { Wait, Scanning, Scanned }
+
+/// While not connected, how often netd looks for a remembered network, and after a failed attempt.
+const AUTO_MS: u64 = 5_000;
+const AUTO_RETRY_MS: u64 = 30_000;
+
+impl Drop for Radio {
+    fn drop(&mut self) { for (_, p) in self.known.iter_mut() { if let Some(k) = p.as_mut() { k.iter_mut().for_each(|b| *b = 0); } } }
 }
 
 fn printable(b: &[u8]) -> String { String::from_utf8_lossy(b).chars().map(|c| if c.is_control() { '?' } else { c }).collect() }
@@ -1354,7 +1369,8 @@ impl Rings {
 impl Net {
     fn radio(&mut self) -> &mut Radio {
         let mac = self.mac;
-        self.rings.radio.get_or_insert_with(|| Radio { sta: wifiproto::sta::Sta::new(mac), ssid: String::new(), failed: None, air_in: 0, air_out: 0, too_big: 0, joined_at: 0 })
+        self.rings.radio.get_or_insert_with(|| Radio { sta: wifiproto::sta::Sta::new(mac), ssid: String::new(), failed: None, air_in: 0, air_out: 0, too_big: 0, joined_at: 0,
+            known: Vec::new(), auto_at: 0, auto_phase: Auto::Wait, auto_join: false, paused: false })
     }
 
     /// The link under the stack changed (joined or left a network): a fresh DHCP lease on the new one.
@@ -1379,18 +1395,24 @@ impl Net {
             let r = self.rings.radio.as_mut().unwrap();
             use wifiproto::sta::Event;
             let line = match e {
+                Event::ScanDone(_) if r.auto_phase == Auto::Scanning => { r.auto_phase = Auto::Scanned; continue; }
                 Event::ScanDone(n) => format!("wifi: scan found {} network(s)", n),
                 Event::Authenticated | Event::Associated(_) => continue,
                 Event::Connected => {
                     r.joined_at = uptime_ms();
                     let b = r.sta.bss.as_ref().unwrap();
                     let how = match b.security { wifiproto::frame::Security::Wpa2Psk => "WPA2-Personal: 4-way handshake done, CCMP keys installed", _ => "open, unencrypted" };
-                    let l = format!("wifi: joined '{}' ({}; wifiproto in netd), channel {}, {} dBm, association id {}", r.ssid, how, b.channel, b.signal, r.sta.aid);
+                    let l = format!("wifi: joined '{}' ({}; wifiproto in netd), channel {}, {} dBm, association id {}{}", r.ssid, how, b.channel, b.signal, r.sta.aid,
+                        if r.auto_join { ", by itself (a remembered network)" } else { "" });
                     self.event(l);
                     self.relink();
                     continue;
                 }
-                Event::Failed(why) => { r.failed = Some(why); format!("wifi: could not join '{}': {}", r.ssid, why) }
+                Event::Failed(why) => {
+                    r.failed = Some(why);
+                    if r.auto_join { r.auto_at = uptime_ms() + AUTO_RETRY_MS; }
+                    format!("wifi: could not join '{}': {}", r.ssid, why)
+                }
                 Event::Disconnected(why, code) => {
                     let l = format!("wifi: left '{}' ({}, reason {}) after {} s, {} data frame(s) sent, {} received, {} dropped", r.ssid, why, code,
                         uptime_ms().saturating_sub(r.joined_at) / 1000, r.sta.tx_data, r.sta.rx_data, r.sta.dropped);
@@ -1400,6 +1422,37 @@ impl Net {
                 }
             };
             self.event(line);
+        }
+        self.wifi_auto();
+    }
+
+    /// Joins the strongest remembered network in range, while not connected (netd decides when, as the network's
+    /// authority): a scan every `AUTO_MS`, then a join with the remembered PMK.
+    fn wifi_auto(&mut self) {
+        let t = uptime_ms();
+        let Some(r) = self.rings.radio.as_mut() else { return };
+        if r.known.is_empty() || r.paused || r.sta.state != wifiproto::sta::State::Idle { r.auto_phase = Auto::Wait; return; }
+        match r.auto_phase {
+            Auto::Wait if t >= r.auto_at && !r.sta.scanning() => {
+                // A scan; its end (ScanDone) brings the pick.
+                r.auto_phase = Auto::Scanning;
+                let out = r.sta.scan(t);
+                self.rings.air_outs(out);
+            }
+            Auto::Scanned => {
+                r.auto_phase = Auto::Wait;
+                r.auto_at = t + AUTO_MS;
+                let pick = r.known.iter().filter_map(|(ssid, pmk)| r.sta.best(ssid).map(|b| (b.signal, ssid.clone(), *pmk))).max_by_key(|x| x.0);
+                let Some((_, ssid, pmk)) = pick else { return };
+                let mut snonce = [0u8; 32];
+                let _ = random(&mut snonce);
+                r.failed = None;
+                match r.sta.join_with(&ssid, pmk, snonce, t) {
+                    Ok(out) => { r.ssid = printable(&ssid); r.auto_join = true; self.rings.air_outs(out); }
+                    Err(why) => { r.auto_at = t + AUTO_RETRY_MS; let l = format!("wifi: remembered network '{}' not joined: {}", printable(&ssid), why); self.event(l); }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1420,7 +1473,8 @@ impl Net {
                     r.sta.tx_data, r.sta.rx_data, r.sta.dropped, r.air_out, r.air_in))
             }
             None => {
-                let mut l = format!("wifi: not connected; {} network(s) heard", r.sta.seen.len());
+                let mut l = format!("wifi: not connected; {} network(s) heard, {} remembered{}", r.sta.seen.len(), r.known.len(),
+                    if r.paused && !r.known.is_empty() { " (not joined by itself until the next join)" } else { "" });
                 if let Some(f) = r.failed { l.push_str(&format!("\nwifi: last attempt: {}", f)); }
                 (0, l)
             }
@@ -1451,6 +1505,9 @@ impl Net {
                 r.failed = None;
                 let was = r.sta.connected().is_some();
                 let out = r.sta.join(ssid, (!pass.is_empty()).then_some(pass), snonce, uptime_ms())?;
+                // A join that starts ends a leave's pause; one refused at once (no such network) does not.
+                r.paused = false;
+                r.auto_join = false;
                 r.ssid = printable(ssid);
                 self.rings.air_outs(out);
                 if was { self.relink(); }
@@ -1462,16 +1519,45 @@ impl Net {
                 let r = self.rings.radio.as_ref().unwrap();
                 if let Some(f) = r.failed { return Err(String::from(f)); }
                 if done.is_none() || r.sta.connected().is_none() { return Err(String::from("no answer from the network")); }
+                // The PMK goes to the kernel, which remembers the network (never the passphrase).
+                let pmk = r.sta.pmk();
                 let (k, t) = self.wifi_status();
-                Ok((k, 0, 0, t.into_bytes()))
+                let mut d = pmk.map_or(Vec::new(), |p| p.to_vec());
+                d.extend_from_slice(t.as_bytes());
+                Ok((k, if pmk.is_some() { 32 } else { 0 }, 0, d))
             }
             ipc::WIFI_LEAVE => {
                 let Some(r) = self.rings.radio.as_mut() else { return Ok((0, 0, 0, Vec::new())) };
                 let was = r.sta.connected().is_some();
+                r.paused = true;
                 let out = r.sta.leave();
                 self.rings.air_outs(out);
                 self.wifi_step();
                 Ok((was as u64, 0, 0, Vec::new()))
+            }
+            ipc::WIFI_KNOWN => {
+                let mut known = Vec::new();
+                let mut at = 0;
+                while at < payload.len() && known.len() < ipc::WIFI_KNOWN_MAX {
+                    let n = payload[at] as usize;
+                    let ssid = payload.get(at + 1..at + 1 + n).ok_or_else(|| String::from("bad list"))?.to_vec();
+                    at += 1 + n;
+                    let pmk = match payload.get(at) {
+                        Some(0) => { at += 1; None }
+                        Some(1) => { let k: [u8; 32] = payload.get(at + 1..at + 33).ok_or_else(|| String::from("bad list"))?.try_into().unwrap(); at += 33; Some(k) }
+                        _ => return Err(String::from("bad list")),
+                    };
+                    if !ssid.is_empty() && ssid.len() <= 32 { known.push((ssid, pmk)); }
+                }
+                let n = known.len();
+                let r = self.radio();
+                let gone = r.sta.connected().is_some_and(|b| !known.iter().any(|(s, _)| *s == b.ssid));
+                r.known = known;
+                r.auto_at = 0;
+                r.auto_phase = Auto::Wait;
+                // Forgetting the network in use leaves it.
+                if gone { let out = r.sta.leave(); r.paused = false; self.rings.air_outs(out); self.wifi_step(); }
+                Ok((n as u64, 0, 0, Vec::new()))
             }
             _ => Err(String::from("unknown Wi-Fi request")),
         }

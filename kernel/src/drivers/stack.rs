@@ -35,6 +35,9 @@ pub use netproto::filter::{name, parse_policy, parse_rule, rule_words, Firewall,
 pub const FW_FILE: &str = "/System/Library/firewall.conf";
 /// eth0's configuration when the admin set one: `static a.b.c.d/len [router a.b.c.d] [dns a.b.c.d]`.
 pub const NET_FILE: &str = "/System/Library/network.conf";
+/// Remembered Wi-Fi networks: one line each, the SSID in hex, a space, then the PMK in hex or "open". A system file
+/// that only the kernel reads (the PMK joins the network as the passphrase would); the passphrase is never stored.
+pub const WIFI_FILE: &str = "/etc/aura/wifi";
 
 /// A static IPv4 configuration for eth0, in place of DHCP.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -123,6 +126,10 @@ pub struct Net {
     /// The admin's static address (None: DHCP); `net_dirty` when it changed and must be saved to `NET_FILE`.
     pub static_v4: Option<StaticV4>,
     pub net_dirty: bool,
+    /// Remembered Wi-Fi networks (SSID, PMK; None for an open one), told to netd at each start; `wifi_dirty` when
+    /// the list changed and must be saved to `WIFI_FILE`.
+    pub wifi_known: Vec<(Vec<u8>, Option<[u8; 32]>)>,
+    pub wifi_dirty: bool,
     /// Test builds (`net impair`): the share of frames, in percent, dropped each way between the adapter and
     /// netd (evenly: at 10%, every tenth frame), how many were dropped and how many were seen (received, sent).
     pub impair: u8,
@@ -182,7 +189,7 @@ fn wait_until(pid: u32, ms: u64, mut done: impl FnMut() -> bool) -> bool {
 impl Net {
     pub fn new(nic: UserNic) -> Net {
         let mut n = Net { nic, ip: [0; 4], prefix: 0, router: [0; 4], dns_server: [0; 4], server: [0; 4], lease: None, events: Vec::new(), serve: None,
-            firewall: Firewall::default(), tx_bad: 0, asked: 0, ask_us: 0, ask_max_us: 0, sends: 0, send_us: 0, send_max_us: 0, pid: 0, ctl: 0, rx_wr: 0, tx_rd: 0, log_rd: 0, fetch_ack: 0, req_seq: 0, restarts: 0, ended_at: 0, socks: Vec::new(), listens: Vec::new(), injected: alloc::collections::VecDeque::new(), injected_total: 0, judged: alloc::collections::VecDeque::new(), socks_opened: 0, static_v4: None, net_dirty: false, impair: 0, impaired: [0; 2], impair_seen: [0; 2] };
+            firewall: Firewall::default(), tx_bad: 0, asked: 0, ask_us: 0, ask_max_us: 0, sends: 0, send_us: 0, send_max_us: 0, pid: 0, ctl: 0, rx_wr: 0, tx_rd: 0, log_rd: 0, fetch_ack: 0, req_seq: 0, restarts: 0, ended_at: 0, socks: Vec::new(), listens: Vec::new(), injected: alloc::collections::VecDeque::new(), injected_total: 0, judged: alloc::collections::VecDeque::new(), socks_opened: 0, static_v4: None, net_dirty: false, wifi_known: Vec::new(), wifi_dirty: false, impair: 0, impaired: [0; 2], impair_seen: [0; 2] };
         if let Err(e) = n.start() {
             // Where initd runs, its netd may not have been started yet: `poll` takes it over when it is.
             if proc::init_managed() { n.events.push(String::from("net: the adapter waits for netd, which initd starts")); }
@@ -259,6 +266,7 @@ impl Net {
 
     /// Brings back what the kernel keeps for `netd` across its restarts: the HTTP server and the static address.
     fn replay(&mut self, port: Option<u16>) {
+        if !self.wifi_known.is_empty() { if let Err(e) = self.wifi_tell() { self.events.push(format!("net: the remembered Wi-Fi networks did not reach netd: {}", e)); } }
         if let Some(p) = port { if let Err(e) = self.start_server(p) { self.events.push(format!("net: the HTTP server did not come back: {}", e)); } }
         if let Some(s) = self.static_v4 { if let Err(e) = self.ifconfig(Some(s)) { self.events.push(format!("net: the static address did not come back: {}", e)); } }
     }
@@ -699,6 +707,66 @@ impl Net {
     /// waits for the handshake, so it may take a few seconds.
     pub fn wifi(&mut self, op: u64, payload: &[u8]) -> Result<(u64, String), String> {
         self.ask(ipc::OP_WIFI, [op, 0, 0], payload, 9000).map(|(v, d)| (v[0], String::from_utf8_lossy(&d).chars().filter(|c| *c == '\n' || *c == '\t' || !c.is_control()).collect()))
+    }
+
+    /// Tells netd the remembered networks; it joins the strongest one in range by itself.
+    pub fn wifi_tell(&mut self) -> Result<u64, String> {
+        let mut p = Vec::new();
+        for (ssid, pmk) in &self.wifi_known {
+            p.push(ssid.len() as u8);
+            p.extend_from_slice(ssid);
+            match pmk { Some(k) => { p.push(1); p.extend_from_slice(k); } None => p.push(0) }
+        }
+        let r = self.ask(ipc::OP_WIFI, [ipc::WIFI_KNOWN, 0, 0], &p, 3000).map(|(v, _)| v[0]);
+        p.iter_mut().for_each(|b| *b = 0);
+        r
+    }
+
+    /// Joins a network; once joined it is remembered (with the PMK netd derived, never the passphrase).
+    pub fn wifi_join(&mut self, ssid: &[u8], pass: &[u8]) -> Result<String, String> {
+        let mut p = Vec::from(ssid);
+        p.push(0);
+        p.extend_from_slice(pass);
+        let r = self.ask(ipc::OP_WIFI, [ipc::WIFI_JOIN, 0, 0], &p, 9000);
+        p.iter_mut().for_each(|b| *b = 0);
+        let (v, mut d) = r?;
+        let pmk = (v[1] == 32 && d.len() >= 32).then(|| { let k: [u8; 32] = d[..32].try_into().unwrap(); d[..32].fill(0); k });
+        let text = String::from_utf8_lossy(&d[if pmk.is_some() { 32 } else { 0 }..]).chars().filter(|c| *c == '\n' || !c.is_control()).collect();
+        let entry = (Vec::from(ssid), pmk);
+        if !self.wifi_known.contains(&entry) {
+            self.wifi_known.retain(|(s, _)| s != ssid);
+            self.wifi_known.insert(0, entry);
+            self.wifi_known.truncate(ipc::WIFI_KNOWN_MAX);
+            self.wifi_dirty = true;
+            let _ = self.wifi_tell();
+        }
+        Ok(text)
+    }
+
+    /// Forgets a remembered network (netd leaves it if it is the one in use). False if it was not remembered.
+    pub fn wifi_forget(&mut self, ssid: &[u8]) -> Result<bool, String> {
+        let before = self.wifi_known.len();
+        self.wifi_known.retain(|(s, _)| s != ssid);
+        if self.wifi_known.len() == before { return Ok(false); }
+        self.wifi_dirty = true;
+        self.wifi_tell().map(|_| true)
+    }
+
+    pub fn wifi_load(&mut self, text: &str) -> usize {
+        let hex = |h: &str| -> Option<Vec<u8>> { (h.len() % 2 == 0).then(|| (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).ok()).collect::<Option<Vec<u8>>>()).flatten() };
+        self.wifi_known.clear();
+        for l in text.lines() {
+            let mut f = l.split_whitespace();
+            let (Some(ssid), Some(k)) = (f.next().and_then(hex), f.next()) else { continue };
+            let pmk = if k == "open" { None } else { match hex(k).and_then(|v| <[u8; 32]>::try_from(v).ok()) { Some(p) => Some(p), None => continue } };
+            if !ssid.is_empty() && ssid.len() <= 32 && self.wifi_known.len() < ipc::WIFI_KNOWN_MAX { self.wifi_known.push((ssid, pmk)); }
+        }
+        self.wifi_known.len()
+    }
+
+    pub fn wifi_save(&self) -> String {
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{:02x}", x)).collect::<String>();
+        self.wifi_known.iter().map(|(s, p)| format!("{} {}\n", hex(s), p.map_or(String::from("open"), |k| hex(&k)))).collect()
     }
 
     pub fn ping(&mut self, dst: [u8; 4], seq: u16) -> Option<u64> {

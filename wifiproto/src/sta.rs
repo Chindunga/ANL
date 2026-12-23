@@ -118,12 +118,26 @@ impl Sta {
     /// Joins the strongest network called `ssid` in the list. WPA2-Personal needs the passphrase; `snonce` is 32
     /// fresh random bytes for the handshake.
     pub fn join(&mut self, ssid: &[u8], passphrase: Option<&[u8]>, snonce: [u8; 32], now: u64) -> Result<Vec<Vec<u8>>, &'static str> {
-        let bss = self.seen.iter().filter(|s| s.bss.ssid == ssid).max_by_key(|s| s.bss.signal).map(|s| s.bss.clone()).ok_or("no network of that name in range (scan first)")?;
-        let pmk = match bss.security {
-            Security::Open => None,
-            Security::Wpa2Psk => Some(keys::pmk(passphrase.ok_or("the network needs a passphrase")?, ssid).ok_or("a passphrase has 8 to 63 printable characters")?),
-            Security::Unsupported => return Err("the network's security is not supported (only open and WPA2-Personal)"),
-        };
+        let wpa = self.best(ssid).ok_or("no network of that name in range (scan first)")?.security == Security::Wpa2Psk;
+        let pmk = if wpa { Some(keys::pmk(passphrase.ok_or("the network needs a passphrase")?, ssid).ok_or("a passphrase has 8 to 63 printable characters")?) } else { None };
+        self.join_with(ssid, pmk, snonce, now)
+    }
+
+    /// The strongest network called `ssid` in the list.
+    pub fn best(&self, ssid: &[u8]) -> Option<&Bss> { self.seen.iter().filter(|s| s.bss.ssid == ssid).max_by_key(|s| s.bss.signal).map(|s| &s.bss) }
+
+    /// The PMK of the network joined or being joined (to remember it); None on an open network.
+    pub fn pmk(&self) -> Option<[u8; 32]> { self.pmk }
+
+    /// Joins with a PMK already derived (a remembered network); None for an open network.
+    pub fn join_with(&mut self, ssid: &[u8], pmk: Option<[u8; 32]>, snonce: [u8; 32], now: u64) -> Result<Vec<Vec<u8>>, &'static str> {
+        let bss = self.best(ssid).cloned().ok_or("no network of that name in range (scan first)")?;
+        match (bss.security, pmk.is_some()) {
+            (Security::Open, false) | (Security::Wpa2Psk, true) => {}
+            (Security::Open, true) => return Err("the network is open now, not WPA2 as remembered"),
+            (Security::Wpa2Psk, false) => return Err("the network needs a passphrase"),
+            (Security::Unsupported, _) => return Err("the network's security is not supported (only open and WPA2-Personal)"),
+        }
         let mut out = self.leave_frames();
         self.reset();
         self.pmk = pmk;
