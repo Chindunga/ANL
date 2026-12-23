@@ -1,0 +1,41 @@
+--- a/ui/console.c
++++ b/ui/console.c
+@@ -1379,6 +1379,15 @@
+     qemu_console_set_surface(s, surface);
+ }
+ 
++/*
++ * The console's surface even while it shows a GL scanout: a GL display that reads its picture back
++ * (egl-headless) keeps it current there.
++ */
++DisplaySurface *qemu_console_readback_surface(QemuConsole *console)
++{
++    return console->surface;
++}
++
+ DisplaySurface *qemu_console_surface(QemuConsole *console)
+ {
+     switch (console->scanout.kind) {
+--- a/ui/ui-qmp-cmds.c
++++ b/ui/ui-qmp-cmds.c
+@@ -358,6 +358,10 @@
+      */
+     surface = qemu_console_surface(con);
+     if (!surface) {
++        /* A GL scanout: the picture a read-back display (egl-headless) copied from it. */
++        surface = qemu_console_readback_surface(con);
++    }
++    if (!surface) {
+         error_setg(errp, "no surface");
+         object_unref(con);
+         return;
+--- a/include/ui/console.h
++++ b/include/ui/console.h
+@@ -383,6 +383,7 @@
+ 
+ void qemu_console_resize(QemuConsole *con, int width, int height);
+ DisplaySurface *qemu_console_surface(QemuConsole *con);
++DisplaySurface *qemu_console_readback_surface(QemuConsole *con);
+ void coroutine_fn qemu_console_co_wait_update(QemuConsole *con);
+ 
+ /* console-gl.c */

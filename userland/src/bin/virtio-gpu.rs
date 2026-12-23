@@ -7,6 +7,12 @@
 //! scanout 0, and from then on copies each drawn area to the host
 //! (TRANSFER_TO_HOST_2D) and flushes it (RESOURCE_FLUSH). The control queue
 //! is polled; no interrupts. After wake from sleep it sets the device up again.
+//!
+//! GPU composition: on a device with 3D (VIRTIO_GPU_F_VIRGL) the screen is a resource only the GPU holds
+//! (resource 2). The GPU composes it from the layers (now the screen buffer, resource 1) with virgl copy
+//! commands in a context of its own, and the scanouts show it. A self-test at start composes two layers on
+//! the GPU and reads the result back; if the device has no 3D or the test fails, the scanouts show resource 1
+//! as before.
 #![no_std]
 #![no_main]
 use aurora_userland::drv::{self, rd16, rd32, rd8, wr16, wr32, wr64, wr8, Damage};
@@ -32,6 +38,28 @@ const OK_NODATA: u32 = 0x1100;
 const OK_DISPLAY_INFO: u32 = 0x1101;
 const B8G8R8X8_UNORM: u32 = 2;
 const RESOURCE: u32 = 1;
+// 3D (virgl): the context commands, the device feature and the resources the GPU composes.
+const F_VIRGL: u32 = 1;
+const CTX_CREATE: u32 = 0x0200;
+const CTX_ATTACH_RESOURCE: u32 = 0x0202;
+const RESOURCE_CREATE_3D: u32 = 0x0204;
+const TRANSFER_TO_HOST_3D: u32 = 0x0205;
+const TRANSFER_FROM_HOST_3D: u32 = 0x0206;
+const SUBMIT_3D: u32 = 0x0207;
+const CTX: u32 = 1;
+/// The composed screen: GPU memory only, what the scanouts show when the GPU composes.
+const COMPOSED: u32 = 2;
+/// Self-test layers: a 64x64 base, a 32x32 layer over it, and the 64x64 result read back.
+const T_BASE: u32 = 10;
+const T_TOP: u32 = 11;
+const T_OUT: u32 = 12;
+const T_AT: (u32, u32) = (20, 24);
+const PIPE_TEXTURE_2D: u32 = 2;
+const BIND_RENDER_TARGET: u32 = 1 << 1;
+const BIND_SAMPLER_VIEW: u32 = 1 << 3;
+const BIND_SCANOUT: u32 = 1 << 18;
+const FLAG_Y_0_TOP: u32 = 1;
+const VIRGL_CCMD_RESOURCE_COPY_REGION: u32 = 17;
 const QSIZE: u16 = 64;
 
 struct Gpu {
@@ -57,6 +85,12 @@ struct Gpu {
     ext_x: [u32; 16],
     /// Outputs devd left dark (they stay dark after a wake).
     dark: u16,
+    /// The device offers 3D, and the GPU composes the screen (the self-test passed).
+    virgl: bool,
+    gpu: bool,
+    /// DMA memory for the self-test layers (9 pages), and frames the GPU composed.
+    test: (u64, u64),
+    composed: u64,
 }
 
 fn fail(what: &str) -> i32 { Line::new().s("[fail] virtio-gpu: ").s(what).say(); 1 }
@@ -102,9 +136,11 @@ impl Gpu {
         while self.status() != 0 { n += 1; if n > 1_000_000 { return Err("device did not reset"); } core::hint::spin_loop(); }
         self.set_status(ACK);
         self.set_status(ACK | DRIVER);
+        wr32(c, 0);
+        self.virgl = rd32(c + 4) & F_VIRGL != 0;
         wr32(c, 1);
         if rd32(c + 4) & 1 == 0 { return Err("not a virtio 1.0 device (no VERSION_1)"); }
-        wr32(c + 8, 0); wr32(c + 0xC, 0);
+        wr32(c + 8, 0); wr32(c + 0xC, if self.virgl { F_VIRGL } else { 0 });
         wr32(c + 8, 1); wr32(c + 0xC, 1);
         self.set_status(ACK | DRIVER | FEATURES_OK);
         if self.status() & FEATURES_OK == 0 { return Err("device refused the features"); }
@@ -179,8 +215,16 @@ impl Gpu {
         wr64(self.req + 32, phys); self.put(40, self.stride * self.h * 4); self.put(44, 0);
         if self.cmd(48, 24) != OK_NODATA { return Err("RESOURCE_ATTACH_BACKING refused"); }
         self.hdr(SET_SCANOUT);
-        self.rect(24, 0, 0, self.w, self.h); self.put(40, 0); self.put(44, RESOURCE);
+        self.rect(24, 0, 0, self.w, self.h); self.put(40, 0); self.put(44, self.shown());
         if self.cmd(48, 24) != OK_NODATA { return Err("SET_SCANOUT refused"); }
+        Ok(())
+    }
+
+    /// Scanout 0 shows the composed screen once the GPU composes it.
+    fn scanout_again(&mut self) -> Result<(), &'static str> {
+        self.hdr(SET_SCANOUT);
+        self.rect(24, 0, 0, self.w, self.h); self.put(40, 0); self.put(44, self.shown());
+        if self.cmd(48, 24) != OK_NODATA { return Err("SET_SCANOUT of the composed screen refused"); }
         Ok(())
     }
 
@@ -193,7 +237,7 @@ impl Gpu {
             let (hw, hh, _) = info[i as usize];
             let (w, h) = if hw > 0 && hh > 0 { (hw.min(self.w), hh.min(self.h)) } else { (self.w, self.h) };
             self.hdr(SET_SCANOUT);
-            self.rect(24, 0, 0, w, h); self.put(40, i); self.put(44, RESOURCE);
+            self.rect(24, 0, 0, w, h); self.put(40, i); self.put(44, self.shown());
             if self.cmd(48, 24) == OK_NODATA { done += 1; info[i as usize] = (w, h, info[i as usize].2); }
         }
         self.mirrors = done;
@@ -311,7 +355,7 @@ impl Gpu {
         let (hw, hh) = self.modes[i as usize];
         let (w, h) = (hw.min(self.stride - x), hh.min(self.h));
         self.hdr(SET_SCANOUT);
-        self.rect(24, x, 0, w, h); self.put(40, i); self.put(44, RESOURCE);
+        self.rect(24, x, 0, w, h); self.put(40, i); self.put(44, self.shown());
         let _ = self.cmd(48, 24);
         (w, h)
     }
@@ -327,10 +371,117 @@ impl Gpu {
         wr64(self.req + 40, (y0 as u64 * self.stride as u64 + x0 as u64) * 4);
         self.put(48, RESOURCE);
         if self.cmd(56, 24) != OK_NODATA { return false; }
+        // The GPU composes the changed area of the screen from its layers.
+        if self.gpu {
+            if !self.submit(&[copy_region(COMPOSED, self.h, x0, y0, RESOURCE, self.h, x0, y0, w, h)]) { return false; }
+            self.composed += 1;
+        }
         self.hdr(RESOURCE_FLUSH);
-        self.rect(24, x0, y0, w, h); self.put(40, RESOURCE);
+        self.rect(24, x0, y0, w, h); self.put(40, self.shown());
         self.cmd(48, 24) == OK_NODATA
     }
+
+    /// The resource the scanouts show: the GPU's composed screen, or the screen buffer itself.
+    fn shown(&self) -> u32 { if self.gpu { COMPOSED } else { RESOURCE } }
+
+    fn hdr3d(&self, ty: u32) { self.hdr(ty); self.put(16, CTX); }
+
+    /// A 2D texture in the GPU's memory, part of our context.
+    fn create_3d(&mut self, id: u32, w: u32, h: u32, bind: u32) -> bool {
+        self.hdr(RESOURCE_CREATE_3D);
+        self.put(24, id); self.put(28, PIPE_TEXTURE_2D); self.put(32, B8G8R8X8_UNORM); self.put(36, bind);
+        self.put(40, w); self.put(44, h); self.put(48, 1); self.put(52, 1); self.put(56, 0); self.put(60, 0); self.put(64, FLAG_Y_0_TOP);
+        if self.cmd(72, 24) != OK_NODATA { return false; }
+        self.hdr3d(CTX_ATTACH_RESOURCE);
+        self.put(24, id);
+        self.cmd(32, 24) == OK_NODATA
+    }
+
+    fn backing(&mut self, id: u32, phys: u64, bytes: u32) -> bool {
+        self.hdr(RESOURCE_ATTACH_BACKING);
+        self.put(24, id); self.put(28, 1);
+        wr64(self.req + 32, phys); self.put(40, bytes); self.put(44, 0);
+        self.cmd(48, 24) == OK_NODATA
+    }
+
+    /// A whole-texture transfer between guest memory and the GPU (to the GPU, or back from it).
+    fn transfer(&mut self, ty: u32, id: u32, w: u32, h: u32) -> bool {
+        self.hdr3d(ty);
+        self.put(24, 0); self.put(28, 0); self.put(32, 0); self.put(36, w); self.put(40, h); self.put(44, 1);
+        wr64(self.req + 48, 0);
+        self.put(56, id); self.put(60, 0); self.put(64, w * 4); self.put(68, 0);
+        self.cmd(72, 24) == OK_NODATA
+    }
+
+    /// Runs virgl commands in our context. The device reports no errors for them: the self-test is the check.
+    fn submit(&mut self, cmds: &[[u32; 14]]) -> bool {
+        self.hdr3d(SUBMIT_3D);
+        let mut at = 32u64;
+        for c in cmds { for v in c { wr32(self.req + at, *v); at += 4; } }
+        self.put(24, (at - 32) as u32);
+        self.cmd(at as u32, 24) == OK_NODATA
+    }
+
+    /// Sets up GPU composition: our context, the composed screen (with the screen buffer attached as its
+    /// layer) and the self-test. On any failure the scanouts show the screen buffer, as without 3D.
+    fn compose_setup(&mut self) -> Result<u64, &'static str> {
+        self.gpu = false;
+        if !self.virgl { return Err("the device has no 3D (virgl)"); }
+        let t0 = uptime_ms();
+        self.hdr3d(CTX_CREATE);
+        let name = b"aurora-compose";
+        self.put(24, name.len() as u32);
+        for (i, b) in name.iter().enumerate() { wr8(self.req + 32 + i as u64, *b); }
+        if self.cmd(96, 24) != OK_NODATA { return Err("CTX_CREATE refused"); }
+        self.hdr3d(CTX_ATTACH_RESOURCE);
+        self.put(24, RESOURCE);
+        if self.cmd(32, 24) != OK_NODATA { return Err("the screen buffer could not join the context"); }
+        if !self.create_3d(COMPOSED, self.stride, self.h, BIND_RENDER_TARGET | BIND_SAMPLER_VIEW | BIND_SCANOUT) { return Err("the composed screen could not be made"); }
+        self.self_test()?;
+        // The whole screen once; from then on only what changes.
+        if !self.submit(&[copy_region(COMPOSED, self.h, 0, 0, RESOURCE, self.h, 0, 0, self.stride, self.h)]) { return Err("the first composition was refused"); }
+        self.gpu = true;
+        Ok(uptime_ms() - t0)
+    }
+
+    /// Two layers composed on the GPU (the top one over part of the base), read back and checked pixel by pixel.
+    fn self_test(&mut self) -> Result<(), &'static str> {
+        let (va, pa) = self.test;
+        if va == 0 { return Err("no memory for the self-test"); }
+        let (base, top, out) = (va, va + 4 * 4096, va + 5 * 4096);
+        for y in 0..64u32 { for x in 0..64u32 { wr32(base + ((y * 64 + x) * 4) as u64, 0xFF00_0000 | (x * 4) << 16 | (y * 4) << 8 | 0x40); } }
+        for y in 0..32u32 { for x in 0..32u32 { wr32(top + ((y * 32 + x) * 4) as u64, 0xFF00_0000 | 0xC0 << 16 | (x * 8) << 8 | (y * 8)); } }
+        unsafe { core::ptr::write_bytes(out as *mut u8, 0, 4 * 4096) };
+        let rt = BIND_RENDER_TARGET | BIND_SAMPLER_VIEW;
+        if !(self.create_3d(T_BASE, 64, 64, rt) && self.create_3d(T_TOP, 32, 32, rt) && self.create_3d(T_OUT, 64, 64, rt)) { return Err("the self-test layers could not be made"); }
+        if !(self.backing(T_BASE, pa, 64 * 64 * 4) && self.backing(T_TOP, pa + 4 * 4096, 32 * 32 * 4) && self.backing(T_OUT, pa + 5 * 4096, 64 * 64 * 4)) { return Err("the self-test layers got no memory"); }
+        if !(self.transfer(TRANSFER_TO_HOST_3D, T_BASE, 64, 64) && self.transfer(TRANSFER_TO_HOST_3D, T_TOP, 32, 32)) { return Err("the self-test layers did not reach the GPU"); }
+        if !self.submit(&[copy_region(T_OUT, 64, 0, 0, T_BASE, 64, 0, 0, 64, 64), copy_region(T_OUT, 64, T_AT.0, T_AT.1, T_TOP, 32, 0, 0, 32, 32)]) { return Err("the self-test composition was refused"); }
+        if !self.transfer(TRANSFER_FROM_HOST_3D, T_OUT, 64, 64) { return Err("the self-test result could not be read back"); }
+        let mut wrong = 0;
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let inside = x >= T_AT.0 && x < T_AT.0 + 32 && y >= T_AT.1 && y < T_AT.1 + 32;
+                let want = if inside { rd32(top + (((y - T_AT.1) * 32 + x - T_AT.0) * 4) as u64) } else { rd32(base + ((y * 64 + x) * 4) as u64) };
+                if (rd32(out + ((y * 64 + x) * 4) as u64) ^ want) & 0x00FF_FFFF != 0 { wrong += 1; }
+            }
+        }
+        if wrong > 0 {
+            Line::new().s("[warn] virtio-gpu: GPU composition self-test: ").u(wrong).s(" of 4096 pixels wrong").say();
+            return Err("the GPU composed the self-test wrongly");
+        }
+        Ok(())
+    }
+}
+
+/// virgl RESOURCE_COPY_REGION: `w`x`h` pixels from (`sx`, `sy`) of `src` (`src_h` rows) to (`dx`, `dy`) of `dst` (`dst_h`
+/// rows), in screen coordinates (row 0 at the top). Our textures are kept row 0 at the top (FLAG_Y_0_TOP), so the
+/// GPU stores them upside down and its copy coordinates count rows from the bottom. Plus a no-op word, so every
+/// command here is 14 words.
+#[allow(clippy::too_many_arguments)]
+fn copy_region(dst: u32, dst_h: u32, dx: u32, dy: u32, src: u32, src_h: u32, sx: u32, sy: u32, w: u32, h: u32) -> [u32; 14] {
+    let (dy, sy) = (dst_h - dy - h, src_h - sy - h);
+    [VIRGL_CCMD_RESOURCE_COPY_REGION | 13 << 16, dst, 0, dx, dy, 0, src, 0, sx, sy, 0, w, h, 1]
 }
 
 fn bring_up(g: &mut Gpu, notify0: u64, mul: u32, first: bool) -> Result<(), &'static str> {
@@ -338,7 +489,13 @@ fn bring_up(g: &mut Gpu, notify0: u64, mul: u32, first: bool) -> Result<(), &'st
     let t0 = uptime_ms();
     g.setup(mul)?;
     let shown = g.display_info();
+    g.gpu = false;
     g.scanout()?;
+    // GPU composition where the device has 3D; the scanouts then show the composed screen.
+    let composed = match g.compose_setup() {
+        Ok(ms) => { g.scanout_again()?; Some(ms) }
+        Err(e) => { if g.virgl { Line::new().s("[warn] virtio-gpu: no GPU composition (").s(e).s("); the screen buffer is shown directly").say(); } None }
+    };
     let mut info = g.displays();
     g.on = 0;
     for (i, d) in info.iter().enumerate() { if d.2 { g.on |= 1 << i; } g.modes[i] = (d.0, d.1); }
@@ -363,9 +520,13 @@ fn bring_up(g: &mut Gpu, notify0: u64, mul: u32, first: bool) -> Result<(), &'st
     let mut l = Line::new();
     l.s("[ ok ] virtio-gpu: ");
     if !first { l.s("set up again after wake: "); }
-    l.s("scanout 0 shows resource 1 (").u(g.w as u64).s("x").u(g.h as u64).s(" B8G8R8X8) backed by the kernel screen buffer");
+    if g.gpu { l.s("scanout 0 shows resource 2 (").u(g.w as u64).s("x").u(g.h as u64).s(" B8G8R8X8), composed by the GPU from resource 1, the kernel screen buffer"); }
+    else { l.s("scanout 0 shows resource 1 (").u(g.w as u64).s("x").u(g.h as u64).s(" B8G8R8X8) backed by the kernel screen buffer"); }
     if let Some((w, h, on)) = shown { l.s("; host display 0 ").u(w as u64).s("x").u(h as u64).s(if on { " enabled" } else { " off" }); }
     l.s("; first frame in ").u(uptime_ms() - t0).s(" ms").say();
+    if let Some(ms) = composed {
+        Line::new().s("[ ok ] virtio-gpu: GPU composition (virgl context 1): self-test of two layers passed, read back pixel for pixel; set up in ").u(ms).s(" ms").say();
+    }
     if first {
         // Monitors connected at start-up: devd decides them as it does monitors plugged in later (they are
         // mirrored until it answers).
@@ -396,7 +557,8 @@ fn main() -> i32 {
         .s(", virtio 1.0 capabilities in ").u(nbars).s(" BAR(s), control queue polled, cpu").u(cpu()).say();
     let mut g = Gpu { common, notify, desc: qva, avail: qva + 4096, used: qva + 8192, qphys, size: QSIZE, next: 0, seen: 0,
         req: rva, req_phys: rphys, resp: rva + 4096, resp_phys: rphys + 4096, screen, w, h, stride, device, mirrors: 0,
-        on: 0, pending: 0, modes: [(0, 0); 16], ext: 0, ext_x: [0; 16], dark: 0 };
+        on: 0, pending: 0, modes: [(0, 0); 16], ext: 0, ext_x: [0; 16], dark: 0,
+        virgl: false, gpu: false, test: drv::dma(9).unwrap_or((0, 0)), composed: 0 };
     if let Err(e) = bring_up(&mut g, notify, mul, true) { return fail(e); }
     let (mut updates, mut pixels) = (0u64, 0u64);
     let mut reported = false;
@@ -420,7 +582,10 @@ fn main() -> i32 {
                 pixels += (x1.saturating_sub(x0) as u64) * (y1.saturating_sub(y0) as u64);
                 if updates == 200 && !reported {
                     reported = true;
-                    Line::new().s("[ ok ] virtio-gpu: 200 screen updates sent (").u(pixels / 1000).s(" kpixels)").say();
+                    let mut l = Line::new();
+                    l.s("[ ok ] virtio-gpu: 200 screen updates sent (").u(pixels / 1000).s(" kpixels)");
+                    if g.gpu { l.s("; ").u(g.composed).s(" composed by the GPU"); }
+                    l.say();
                 }
             }
         }

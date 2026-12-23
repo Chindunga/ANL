@@ -4583,6 +4583,60 @@ if os.environ.get("ONLY") == "nic-vendors":
     nic_vendor_smoke("virtio-net-pci", r"virtio-net-10(?:00|41)")
     print("NIC VENDORS SMOKE " + ("FAILED: " + str(failures) if failures else "PASSED"))
     sys.exit(1 if failures else 0)
+def gpu_compose_smoke():
+    """GPU composition: virtio-gpu with 3D (virgl, the host's OpenGL; Mesa's software renderer without a GPU). The
+    driver composes the screen on the GPU, checks it with a self-test read back pixel for pixel, and the scanouts
+    show the composed screen, through updates, a driver restart and sleep."""
+    root = "target/gpu-root.img"
+    if os.path.exists(root): os.remove(root)
+    q = Qemu("gpu", BOOT="media", VGA="virtio-gl", VGA_OUTPUTS="2", DISK=root)
+    m = wait_for(r"drivers: started virtio-gpu for (\S+) Virtio GPU[^\n]* as pid (\d+) \(ring 3")
+    if not wait_for(r"\[ ok \] virtio-gpu: GPU composition \(virgl context 1\): self-test of two layers passed, read back pixel for pixel"):
+        failures.append("gpu: the driver did not compose on the GPU")
+    wait_for(r"virtio-gpu: scanout 0 shows resource 2 \(1280x800 B8G8R8X8\), composed by the GPU from resource 1")
+    wait_for(r"\[ ok \] virtio-gpu: 2 scanouts; the desktop is mirrored on scanout 1")
+    wait_for("First frame presented")
+    pid = m.group(2) if m else "0"
+    q.home(); time.sleep(1.0)
+    # Screendumps of a GL scanout are what QEMU's headless GL display read back from the GPU's composed screen.
+    q.mon("sendkey shift", 0.5); q.shot("gpu-signin"); check_lit("gpu-signin")
+    signin(q, "1111")
+    n = q.mark(); q.click(300, 300); wait_for(r"wm: focus Terminal", n)
+    q.run("wipe")
+    time.sleep(1.0); q.shot("gpu-before"); check_lit("gpu-before")
+    # What is typed reaches the screen through the GPU: the Terminal area of the composed screen changes.
+    for i in range(6): q.run(f"echo gpu-composed-line-{i}", rf"gpu-composed-line-{i}")
+    time.sleep(1.0); q.shot("gpu-after"); check_lit("gpu-after")
+    try:
+        from PIL import Image, ImageChops
+        a = Image.open("target/shots/gpu-before.ppm").convert("L"); b = Image.open("target/shots/gpu-after.ppm").convert("L")
+        changed = sum(1 for v in ImageChops.difference(a, b).point(lambda v: 255 if v > 24 else 0).resize((160, 100)).getdata() if v) / 16000
+        print(f"host: gpu: {changed:.1%} of the composed screen changed after typing")
+        if changed < 0.005: failures.append(f"gpu: the composed screen did not show what was typed ({changed:.1%} changed)")
+    except Exception as e: failures.append(f"gpu: screendumps unreadable ({e})")
+    for i in range(30):
+        if re.search(r"virtio-gpu: 200 screen updates sent \(\d+ kpixels\); [1-9]\d* composed by the GPU", log()): break
+        q.run(f"echo more-{i}", rf"more-{i}")
+    if not re.search(r"virtio-gpu: 200 screen updates sent \(\d+ kpixels\); [1-9]\d* composed by the GPU", log()):
+        failures.append("gpu: updates were not composed by the GPU")
+    # A driver that ends is started again and composes on the GPU again.
+    n = q.mark(); q.run("become admin 0000", r"admin"); q.run(f"end {pid}", r"ended pid " + pid)
+    wait_for(r"drivers: virtio-gpu \(pid " + pid + r"\) ended; restarted as pid \d+", n, 30)
+    if not wait_for(r"virtio-gpu: GPU composition \(virgl context 1\): self-test", n, 30):
+        failures.append("gpu: the restarted driver did not compose on the GPU")
+    time.sleep(1.0); q.mon("sendkey shift", 0.5); q.shot("gpu-restarted"); check_lit("gpu-restarted")
+    # Sleep and wake: the device is reset, so the GPU context, the composed screen and the self-test are made again.
+    n = q.mark(); q.type("power sleep 6")
+    if s3_resumed(q, n, 90):
+        wait_for(r"virtio-gpu: set up again after wake: scanout 0 shows resource 2", n, 30)
+        time.sleep(2.0); q.mon("sendkey shift", 0.5); q.shot("gpu-after-sleep"); check_lit("gpu-after-sleep")
+    if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("[fail] in the gpu serial log")
+    q.quit()
+
+if os.environ.get("ONLY") == "gpu-compose":
+    gpu_compose_smoke()
+    print("GPU COMPOSE SMOKE " + ("FAILED: " + str(failures) if failures else "PASSED"))
+    sys.exit(1 if failures else 0)
 if os.environ.get("ONLY") == "display":
     display_smoke()
     print("DISPLAY SMOKE " + ("FAILED: " + str(failures) if failures else "PASSED"))

@@ -1,0 +1,47 @@
+--- a/ui/egl-helpers.c
++++ b/ui/egl-helpers.c
+@@ -225,6 +225,8 @@
+ 
+ EGLContext qemu_egl_rn_ctx;
+ 
++static int qemu_egl_init_dpy(EGLNativeDisplayType dpy, EGLenum platform, DisplayGLMode mode);
++
+ #ifdef CONFIG_GBM
+ 
+ int qemu_egl_rn_fd;
+@@ -236,6 +238,21 @@
+     int rc;
+ 
+     qemu_egl_rn_fd = qemu_drm_rendernode_open(rendernode);
++    if (qemu_egl_rn_fd == -1 && !rendernode) {
++        /* No GPU (a container or a CI runner): Mesa's software renderer, with no render node. */
++        qemu_egl_rn_gbm_dev = NULL;
++        if (qemu_egl_init_dpy(EGL_DEFAULT_DISPLAY, EGL_PLATFORM_SURFACELESS_MESA, mode) != 0) {
++            error_report("egl: no drm render node available, and no surfaceless EGL");
++            return -1;
++        }
++        qemu_egl_rn_ctx = qemu_egl_init_ctx();
++        if (!qemu_egl_rn_ctx) {
++            error_report("egl: egl_init_ctx failed (surfaceless)");
++            return -1;
++        }
++        info_report("egl: no drm render node; using surfaceless EGL (software rendering)");
++        return 0;
++    }
+     if (qemu_egl_rn_fd == -1) {
+         error_report("egl: no drm render node available");
+         goto err;
+@@ -589,6 +606,13 @@
+     b = eglChooseConfig(qemu_egl_display,
+                         gles ? conf_att_gles : conf_att_core,
+                         &qemu_egl_config, 1, &n);
++#ifdef EGL_PLATFORM_SURFACELESS_MESA
++    if (platform == EGL_PLATFORM_SURFACELESS_MESA && (b == EGL_FALSE || n != 1)) {
++        /* Surfaceless has no window configs; any config that renders will do. */
++        static const EGLint conf_att_any[] = { EGL_SURFACE_TYPE, 0, EGL_NONE };
++        b = eglChooseConfig(qemu_egl_display, conf_att_any, &qemu_egl_config, 1, &n);
++    }
++#endif
+     if (b == EGL_FALSE || n != 1) {
+         error_report("egl: eglChooseConfig failed (%s mode): %s",
+                      gles ? "gles" : "core", qemu_egl_get_error_string());

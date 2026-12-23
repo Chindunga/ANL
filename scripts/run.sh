@@ -21,6 +21,8 @@ else BOOT_ARGS=(-drive if=ide,index=0,format=raw,file="fat:rw:target/esp${SUFFIX
 VGA_ARGS=()
 case "${VGA:-std}" in
   virtio) VGA_ARGS=(-vga none -device virtio-gpu-pci,max_outputs=${VGA_OUTPUTS:-1},id=gpu0) ;;
+  # virtio-gpu with 3D (virgl): the host renders with OpenGL (Mesa's software renderer where there is no GPU).
+  virtio-gl) VGA_ARGS=(-vga none -device virtio-gpu-gl-pci,max_outputs=${VGA_OUTPUTS:-1},id=gpu0) ;;
   rv100) VGA_ARGS=(-vga none -device ati-vga,model=rv100,romfile=) ;;
 esac
 OVMF_CODE=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
@@ -78,6 +80,8 @@ EXTRA_DISK_ARGS=()
 [[ -n "${SWAPDISK:-}" ]] && EXTRA_DISK_ARGS=(-drive if=ide,index=3,format=raw,file="$SWAPDISK")
 DISPLAY_ARGS=()
 [[ "${HEADLESS:-0}" == "1" ]] && DISPLAY_ARGS=(-display none)
+# A GL device needs a GL display; egl-headless renders off screen (screendump still works).
+[[ "${VGA:-std}" == "virtio-gl" ]] && DISPLAY_ARGS=(-display egl-headless)
 # Test runs (TEST_SERIAL=1): an extra SSDT declares a battery, AC adapter, lid, fan, power button and thermal
 # zone with fixed readings, so acpid's AML path is checked (q35 declares none). POWER_SSDT=0 leaves it out;
 # POWER_SSDT_HOT=1 adds a second zone above its passive point (the acpi suite's thermal policy check).
@@ -88,7 +92,7 @@ fi
 # q35: ICH9 AHCI (SATA) for the ESP and root disk, NVMe, xHCI USB 3 with a
 # keyboard, mouse and flash drive, Intel e1000 (or NIC=rtl8139) on QEMU user networking (DHCP),
 # and Intel HD Audio (detected only).
-exec qemu-system-x86_64 -machine "${QEMU_MACHINE:-q35}" -cpu ${CPU:-max} -m 1G -smp "${SMP:-2}" \
+exec "${QEMU:-qemu-system-x86_64}" -machine "${QEMU_MACHINE:-q35}" -cpu ${CPU:-max} -m 1G -smp "${SMP:-2}" \
   -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
   -drive if=pflash,format=raw,file=target/OVMF_VARS.fd \
   "${BOOT_ARGS[@]}" "${VGA_ARGS[@]}" \

@@ -107,6 +107,42 @@ The rules are in one pure module, `gfx/src/surfspec.rs`, which the kernel uses a
   strides, a padded buffer, waiting for its presented notice, and resize and back, which are then seen in
   the window manager's trace.
 
+## GPU composition (stage 1, 2026-12-23)
+
+On a virtio-gpu with 3D (VIRTIO_GPU_F_VIRGL: QEMU's `virtio-gpu-gl-pci`, rendered by the host's OpenGL), the
+display driver composes the screen on the GPU (`userland/src/bin/virtio-gpu.rs`):
+
+- It creates a virgl context of its own (context 1) and a texture only the GPU holds (resource 2, the size of the
+  screen buffer). The scanouts show resource 2, mirrored and extended outputs included.
+- The screen buffer stays resource 1. For each change the kernel reports, the driver sends that area to resource 1
+  (as before), then has the GPU copy it into resource 2 (virgl `RESOURCE_COPY_REGION`) and flushes resource 2.
+- A self-test runs first: two layers (64x64 and 32x32, the second over part of the first) are composed on the
+  GPU, read back (`TRANSFER_FROM_HOST_3D`) and compared pixel for pixel. virgl reports no errors for its
+  commands, so this is the check. Without 3D, or if the test fails, the scanouts show resource 1 directly, as
+  before, with a warning.
+- Our textures are kept row 0 at the top (`FLAG_Y_0_TOP`, as QEMU makes 2D resources). The GPU stores them
+  upside down, so copy coordinates count rows from the bottom; `copy_region` converts.
+- After a driver restart or a wake from sleep the device has been reset: context, textures and the self-test are
+  made again.
+
+Tested by `ONLY=gpu-compose` (QEMU with `virtio-gpu-gl-pci` and `-display egl-headless`; in CI too). The test
+checks the self-test line, two scanouts showing the composed screen, that typing changes the composed screen
+(screendumps of a GL scanout are what egl-headless read back from the GPU), that updates are composed by the
+GPU, and the driver restart and sleep. QEMU is built with virglrenderer and OpenGL (`scripts/build-qemu.sh`),
+plus two small patches (`scripts/qemu-patches/`): headless GL without a GPU (Mesa's surfaceless platform, for
+containers and CI runners) and screendumps of a GL scanout.
+
+So far the GPU composes one opaque layer, the screen buffer desktopd composed on the CPU. Next stages:
+
+1. **Blending on the GPU**: virglrenderer 1.0 ignores a blit's alpha-blend flag, so translucent layers (shadows,
+   the shelf's glass) need draws: shaders, blend state and a vertex buffer, checked by the same kind of self-test
+   against the software blend.
+2. **Windows as GPU layers**: each window body a texture of its own, composed by the GPU in stacking order.
+   A window that moves is then recomposed by the GPU without desktopd redrawing or copying what lay under it.
+   This needs desktopd to hand its surfaces and their places to the driver (the surface contract, roadmap 11.1).
+3. A native GPU (the Haswell bring-up in [NATIVE-GPU.md](NATIVE-GPU.md)) would need the same layer interface
+   with its own planes or blitter.
+
 ## Plan
 
 1. **Damage tracking**: done as described above. Precise damage also comes from window moves (old plus
@@ -307,6 +343,5 @@ The rules are in one pure module, `gfx/src/surfspec.rs`, which the kernel uses a
       edge, and the restart restoring the placement above).
 
    Not yet: more than one extended output, per-output scale, an extended output offset along the edge
-   (it starts at the primary output's top or left edge). **GPU acceleration**: composition stays on the CPU. Only
-   the pointer uses a hardware plane (the virtio-gpu cursor). The refresh rate is fixed at 60 Hz and is not
-   read from EDID.
+   (it starts at the primary output's top or left edge). **GPU acceleration**: see "GPU composition" below. The
+   refresh rate is fixed at 60 Hz and is not read from EDID.

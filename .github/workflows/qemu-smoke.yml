@@ -42,7 +42,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y dosfstools mtools fdisk ovmf python3-pil imagemagick \
-            ninja-build libglib2.0-dev libpixman-1-dev libslirp-dev libfdt-dev zlib1g-dev flex bison python3-venv pkg-config
+            ninja-build libglib2.0-dev libpixman-1-dev libslirp-dev libfdt-dev zlib1g-dev flex bison python3-venv pkg-config \
+            libvirglrenderer-dev libepoxy-dev libgbm-dev libegl-dev libdrm-dev libgl1-mesa-dri libegl-mesa0
 
       # Ubuntu 24.04's QEMU 8.2 cannot resume from S3 with its firmware; the suites run on QEMU 11.2.0, built once
       # and cached (scripts/build-qemu.sh).
@@ -51,7 +52,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/qemu-11.2.0
-          key: qemu-11.2.0-${{ runner.os }}-${{ hashFiles('scripts/build-qemu.sh') }}
+          key: qemu-11.2.0-${{ runner.os }}-${{ hashFiles('scripts/build-qemu.sh', 'scripts/qemu-patches/*.patch') }}
 
       - name: Build QEMU 11.2.0
         if: steps.qemu-cache.outputs.cache-hit != 'true'
@@ -87,6 +88,12 @@ jobs:
         run: ONLY=services RUN_BUILD=0 timeout 2400 python3 scripts/qemu-test.py 2>&1 | tee target/suite-services.log; test "${PIPESTATUS[0]}" = 0
         shell: bash
 
+      - name: GPU composition suite
+        id: gpu
+        continue-on-error: true
+        run: ONLY=gpu-compose RUN_BUILD=0 timeout 1200 python3 scripts/qemu-test.py 2>&1 | tee target/suite-gpu.log; test "${PIPESTATUS[0]}" = 0
+        shell: bash
+
       - name: Main suite
         id: main
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.full }}
@@ -115,5 +122,5 @@ jobs:
       - name: Result
         if: always()
         run: |
-          echo "process: ${{ steps.process.outcome }}, services: ${{ steps.services.outcome }}, main: ${{ steps.main.outcome }}"
-          test "${{ steps.process.outcome }}" = success && test "${{ steps.services.outcome }}" = success && test "${{ steps.main.outcome }}" != failure
+          echo "process: ${{ steps.process.outcome }}, services: ${{ steps.services.outcome }}, gpu: ${{ steps.gpu.outcome }}, main: ${{ steps.main.outcome }}"
+          test "${{ steps.process.outcome }}" = success && test "${{ steps.services.outcome }}" = success && test "${{ steps.gpu.outcome }}" = success && test "${{ steps.main.outcome }}" != failure

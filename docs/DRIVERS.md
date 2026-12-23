@@ -188,7 +188,7 @@ the saving, not input.
 `userland/src/bin/virtio-gpu.rs`, about 9 KiB once built:
 
 1. Walks the device's virtio PCI capabilities, maps the BAR that holds them,
-   resets the device and accepts only `VIRTIO_F_VERSION_1`.
+   resets the device and accepts `VIRTIO_F_VERSION_1`, plus `VIRTIO_GPU_F_VIRGL` (3D) when offered.
 2. Sets up control queue 0 (64 entries) in DMA memory, polled.
 3. Reads the display size (`GET_DISPLAY_INFO`), creates a 2D resource in
    B8G8R8X8, attaches the kernel's screen buffer as its backing memory, and
@@ -197,6 +197,9 @@ the saving, not input.
    `TRANSFER_TO_HOST_2D` and `RESOURCE_FLUSH` for that rectangle. When the
    kernel says the device must be set up again (after wake from sleep), it
    starts again from step 1.
+5. With 3D, the GPU composes the screen: the scanouts show a texture only the GPU holds, and each change is
+   copied into it on the GPU after step 4's transfer. A self-test read back pixel for pixel comes first; see
+   [GRAPHICS.md](GRAPHICS.md#gpu-composition-stage-1-2026-12-23).
 
 On QEMU with `-vga none -device virtio-gpu-pci`, OVMF offers only a "Blt only"
 graphics output with no framebuffer. The kernel then draws the desktop into a
