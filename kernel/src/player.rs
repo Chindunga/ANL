@@ -61,6 +61,12 @@ pub struct Playback {
     last_step: u64,
     gap_notes: u32,
     gone: bool,
+    /// While `mediad` reads the file: when it was told to (ms). The desktop loop does not wait for it.
+    opening: Option<u64>,
+    /// Set by the step in which the file turned out readable: the caller hands the details to the desktop.
+    opened: bool,
+    /// Size of the file handed over, in bytes (for the log).
+    pub size: usize,
 }
 
 fn now_ms() -> u64 { crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10 }
@@ -86,7 +92,8 @@ fn read_ctl(pid: u32, at: u64) -> Option<Ctl> {
 }
 
 impl Playback {
-    /// Starts `mediad` for `file` and waits until it has parsed it.
+    /// Starts `mediad` for `file` and hands it over. It is read (parsed, and for some formats decoded whole)
+    /// while the desktop goes on: `step` reports when it is ready, or the error.
     pub fn open(path: &str, file: Vec<u8>, image: &[u8], hda: Option<&mut Hda>) -> Result<Playback, String> {
         if file.is_empty() { return Err(String::from("the file is empty")); }
         if file.len() as u64 > ipc::FILE_MAX { return Err(format!("the file is larger than the decoder takes ({} MiB)", ipc::FILE_MAX >> 20)); }
@@ -99,7 +106,8 @@ impl Playback {
         proc::release(pid);
         let mut pb = Playback { path: String::from(path), pid, ctl: 0, playing: false, ended: false, log: Vec::new(), error: None,
             audio_failed: false, video: String::new(), audio: String::new(), dur_ms: 0, flags: 0, presented: 0, dropped: 0, pos_ms: 0,
-            frame_seen: 0, log_seen: 0, levels_seen: 0, sink_seen: 0, cmd_seq: 0, toggles: 0, asked: false, ring_rd: 0, last_step: 0, gap_notes: 0, gone: false };
+            frame_seen: 0, log_seen: 0, levels_seen: 0, sink_seen: 0, cmd_seq: 0, toggles: 0, asked: false, ring_rd: 0, last_step: 0, gap_notes: 0, gone: false,
+            opening: None, opened: false, size: file.len() };
         // The path as mediad names the file in its log lines (the end of it, if it is too long for one message).
         let name = path.as_bytes();
         let name = &name[name.len().saturating_sub(sysabi::MSG_MAX - 9)..];
@@ -123,22 +131,36 @@ impl Playback {
         drop(file);
         pb.put(offset_of!(Ctl, hda_ready), &(hda.as_ref().is_some_and(|h| h.ready()) as u32).to_le_bytes());
         proc::kernel_send(pid, &[ipc::MSG_GO]);
-        let mut last = None;
-        wait_until(pid, PARSE_WAIT_MS, || {
-            last = read_ctl(pid, ctl);
-            last.as_ref().is_none_or(|c| c.state == ipc::STATE_OPENED || c.state == ipc::STATE_FAILED) || !proc::alive(pid)
-        });
-        let c = last.ok_or_else(|| String::from("the decoder ended while reading the file"))?;
-        match c.state {
-            ipc::STATE_OPENED => {}
-            ipc::STATE_FAILED => return Err(String::from(ipc::text(&c.error))),
-            _ => return Err(String::from(if proc::alive(pid) { "the decoder took too long to read the file" } else { "the decoder ended while reading the file" })),
-        }
-        pb.video = String::from(ipc::text(&c.video_text));
-        pb.audio = String::from(ipc::text(&c.audio_text));
-        pb.dur_ms = c.dur_ms;
-        pb.flags = c.flags;
+        pb.opening = Some(now_ms());
         Ok(pb)
+    }
+
+    /// Whether `mediad` is still reading the file.
+    pub fn opening(&self) -> bool { self.opening.is_some() }
+    /// True once, after the step in which the file turned out readable.
+    pub fn take_opened(&mut self) -> bool { core::mem::take(&mut self.opened) }
+
+    /// While opening: None until `mediad` has read the file, then Ok, or the reason it could not.
+    fn poll_open(&mut self) -> Option<Result<(), String>> {
+        let since = self.opening?;
+        let alive = proc::alive(self.pid);
+        if alive { proc::serve_memory_only(self.pid); }
+        let c = if alive { read_ctl(self.pid, self.ctl) } else { None };
+        let r = match c {
+            None => Err(String::from("the decoder ended while reading the file")),
+            Some(c) if c.state == ipc::STATE_OPENED => {
+                self.video = String::from(ipc::text(&c.video_text));
+                self.audio = String::from(ipc::text(&c.audio_text));
+                self.dur_ms = c.dur_ms;
+                self.flags = c.flags;
+                Ok(())
+            }
+            Some(c) if c.state == ipc::STATE_FAILED => Err(String::from(ipc::text(&c.error))),
+            Some(_) if now_ms().saturating_sub(since) > PARSE_WAIT_MS => Err(String::from("the decoder took too long to read the file")),
+            Some(_) => return None,
+        };
+        self.opening = None;
+        Some(r)
     }
 
     pub fn pid(&self) -> u32 { self.pid }
@@ -172,6 +194,18 @@ impl Playback {
     pub fn step(&mut self, mut hda: Option<&mut Hda>, now_ms: u64) -> Step {
         let idle = Step { frame: None, pos_ms: self.pos_ms, levels: None };
         if self.gone { return idle; }
+        if self.opening.is_some() {
+            match self.poll_open() {
+                None => return idle,
+                Some(Ok(())) => { self.opened = true; self.last_step = 0; }
+                Some(Err(e)) => {
+                    self.log.push(format!("player: cannot open {}: {}", self.path, e));
+                    self.error = Some(e);
+                    self.end_decoder();
+                    return idle;
+                }
+            }
+        }
         if self.playing && self.last_step != 0 && now_ms - self.last_step > 80 && self.gap_notes < 6 {
             self.gap_notes += 1;
             self.log.push(format!("player: {} ms between two passes of the desktop loop", now_ms - self.last_step));
@@ -190,7 +224,10 @@ impl Playback {
         if let Some(h) = hda.as_deref_mut() { self.move_sound(h, c.ring_wr, c.ring_addr); }
         let t1 = crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
         if (t1 - t0) * 10 > 40 && self.gap_notes < 6 { self.gap_notes += 1; self.log.push(format!("player: moving sound to the card took {} ms", (t1 - t0) * 10)); }
-        if c.sink_seq != self.sink_seen {
+        // In the step that found the file readable, the desktop has yet to draw its details (a slow frame): the
+        // sound, and with it the clock, starts on the next step, after that frame, so no picture falls due behind it.
+        let hold = self.opened && c.sink_op == ipc::SINK_START;
+        if c.sink_seq != self.sink_seen && !hold {
             if let Some(h) = hda.as_deref_mut() {
                 let t2 = crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
                 match c.sink_op {

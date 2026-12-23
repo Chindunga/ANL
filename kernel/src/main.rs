@@ -1461,19 +1461,26 @@ impl Provider for Console {
             if h.running() { h.stop(); }
         }
         let pb = player::Playback::open(&abs, bytes, image, self.s.host.hw.hda.as_mut())?;
-        let hda = self.s.host.hw.hda.as_mut().filter(|h| h.ready());
-        let output = if pb.native_video() {
-            if hda.is_some() && pb.native_audio() { String::from("Native software video, HD Audio clock") }
-            else if pb.native_audio() { String::from("Native software video, no sound card, timer clock") }
-            else { String::from("Native software video, timer clock") }
-        }
-            else { match &hda { Some(h) => format!("HD Audio, {}", h.pin_kind), None => String::from("No sound card, timer clock") } };
-        let info = aurora_gfx::provider::MediaInfo { title: String::from(abs.rsplit('/').next().unwrap_or("")), video: pb.video_text(), audio: pb.audio_text(), output, dur_ms: pb.duration_ms() };
-        serial::write_line(&format!("[ ok ] player: open {} ({} KiB): video [{}] audio [{}] -> {} , {} ms", abs, size / 1024, info.video, info.audio, info.output, info.dur_ms));
-        serial::write_line(&format!("[ ok ] player: decoding in mediad (pid {}, uid {}, console/memory/messages only)", pb.pid(), player::MEDIA_UID));
+        serial::write_line(&format!("[ ok ] player: decoding in mediad (pid {}, uid {}, console/memory/messages only); it reads {} ({} KiB) while the desktop goes on", pb.pid(), player::MEDIA_UID, abs, size / 1024));
+        // The details follow once mediad has read the file (`media_info_of`, from the event loop).
+        let info = aurora_gfx::provider::MediaInfo { title: String::from(abs.rsplit('/').next().unwrap_or("")), video: String::from("Opening..."), audio: String::new(), output: String::new(), dur_ms: 0 };
         self.player = Some(pb);
         Ok(info)
     }
+}
+
+/// What the Player shows about a file `mediad` has read, and the log line for it.
+fn media_info_of(pb: &player::Playback, hda: Option<&usnd::Hda>) -> aurora_gfx::provider::MediaInfo {
+    let hda = hda.filter(|h| h.ready());
+    let output = if pb.native_video() {
+        if hda.is_some() && pb.native_audio() { String::from("Native software video, HD Audio clock") }
+        else if pb.native_audio() { String::from("Native software video, no sound card, timer clock") }
+        else { String::from("Native software video, timer clock") }
+    }
+        else { match &hda { Some(h) => format!("HD Audio, {}", h.pin_kind), None => String::from("No sound card, timer clock") } };
+    let info = aurora_gfx::provider::MediaInfo { title: String::from(pb.path.rsplit('/').next().unwrap_or("")), video: pb.video_text(), audio: pb.audio_text(), output, dur_ms: pb.duration_ms() };
+    serial::write_line(&format!("[ ok ] player: open {} ({} KiB): video [{}] audio [{}] -> {} , {} ms", pb.path, pb.size / 1024, info.video, info.audio, info.output, info.dur_ms));
+    info
 }
 
 impl Kernel {
@@ -4239,6 +4246,10 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             if let Some(mut pb) = session.player.take() {
                 let st = pb.step(session.s.host.hw.hda.as_mut(), now_ms);
                 for l in pb.log.drain(..) { serial::write_line(&format!("[ ok ] {}", l)); }
+                if pb.take_opened() {
+                    let info = media_info_of(&pb, session.s.host.hw.hda.as_ref());
+                    if desktop.media_info(info, &mut session) != Redraw::None { media_full = true; }
+                }
                 let (presented, dropped) = pb.stats();
                 if st.frame.is_some() && presented % 25 == 1 { serial::write_line(&format!("av: frame {} at clock {} ms, {} dropped", presented - 1, st.pos_ms, dropped)); }
                 let pic = st.frame.map(|(addr, w, h)| udesk::Picture { pid: pb.pid(), addr, w, h });

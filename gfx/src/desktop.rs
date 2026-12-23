@@ -1018,14 +1018,25 @@ impl Desktop {
         self.player = PlayerState { path: path.to_string(), title, ..PlayerState::default() };
         match p.media_open(path) {
             Ok(m) => {
+                // The decoder may still be reading the file: then `media_info` brings the details later.
+                let opening = m.dur_ms == 0 && m.output.is_empty();
                 self.player.video_info = m.video; self.player.audio_info = m.audio;
                 self.player.output = m.output; self.player.dur_ms = m.dur_ms; self.player.playing = true;
-                self.trace.push(format!("player: open {} ({} ms)", path, m.dur_ms));
+                if opening { self.trace.push(format!("player: opening {}", path)); } else { self.trace.push(format!("player: open {} ({} ms)", path, m.dur_ms)); }
             }
             Err(e) => { self.trace.push(format!("player: cannot open {}: {}", path, e)); self.player.error = Some(e); }
         }
         self.mark(App::Player);
         self.ensure_open(App::Player, p);
+    }
+
+    /// What the decoder found in the file being opened: the Player shows it in place of "Opening".
+    pub fn media_info(&mut self, m: crate::provider::MediaInfo) {
+        if self.idx(App::Player).is_none() { return; }
+        self.player.video_info = m.video; self.player.audio_info = m.audio;
+        self.player.output = m.output; self.player.dur_ms = m.dur_ms;
+        self.trace.push(format!("player: open {} ({} ms)", self.player.path, m.dur_ms));
+        self.mark(App::Player);
     }
 
     /// Applies a playback step. Draws only the Player window when it is on

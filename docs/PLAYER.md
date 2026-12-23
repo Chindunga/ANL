@@ -195,5 +195,14 @@ limit (43 to 46 ms in the last run); passes of 200 ms and more while another win
 focus make pictures late, and `mediad` and the kernel log such stalls (`one step took`,
 `between two passes`, `the sound position stood still`).
 
-Limits: the kernel still copies every picture (one copy more than before). Opening waits for
-`mediad` to parse the file, as the in-kernel player did.
+Opening does not wait for `mediad` (since 2026-12-23). The kernel starts it, hands over the file
+and returns; the Player window shows "Opening..." while `mediad` reads the file (an MP3 is decoded
+whole at this point: a 5 s song took 820 ms in QEMU, during which the desktop used to stand still,
+and a long track could pass the 60 s limit). The kernel's event loop checks each pass; once the
+file is read, the details reach the desktop (`Cmd::MediaInfo`), and a file `mediad` cannot read
+shows its error in the window. The kernel answers `mediad`'s "start the sound" one pass later,
+after the frame that draws the details, so the clock does not start while that slow frame is
+being drawn (without this hold the first AAC pictures were 132 ms late). The kernel logs
+`[ ok ] player: open ...` with the details when the file has been read.
+
+Limits: the kernel still copies every picture (one copy more than before).

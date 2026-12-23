@@ -424,6 +424,10 @@ impl Screen {
         }
     }
     pub fn back(&self) -> &Canvas { match self { Screen::Local(d) => d.back(), Screen::Remote(r, _) => &r.back } }
+    /// The details of the file the Player is opening, once `mediad` has read it.
+    pub fn media_info(&mut self, m: aurora_gfx::provider::MediaInfo, p: &mut dyn Provider) -> Redraw {
+        match self { Screen::Local(d) => { d.media_info(m); Redraw::Full } _ => self.go(Cmd::MediaInfo(m), p).map_or(Redraw::None, |o| redraw_of(o.redraw)) }
+    }
     /// One Player step; `pic` is the new picture, if any (`t.frame` is ignored).
     pub fn media_tick(&mut self, t: MediaTick, pic: Option<Picture>, p: &mut dyn Provider) -> MediaDraw {
         if let Screen::Local(d) = self {

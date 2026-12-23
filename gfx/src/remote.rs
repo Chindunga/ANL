@@ -54,6 +54,8 @@ pub enum Cmd {
     /// An extended display `w` x `h` right of the primary output (`side`: 0 right, 1 left, 2 above, 3 below; compositor::Side), or 0 x 0 when it went
     /// away (docs/GRAPHICS.md).
     Extend { w: u32, h: u32, side: u8 },
+    /// What the media decoder found in the file the Player is opening (it reads it after the window is up).
+    MediaInfo(crate::provider::MediaInfo),
 }
 
 /// What one command changed, for the kernel's event loop.
@@ -182,6 +184,7 @@ impl Wire for Cmd {
             Cmd::AppCrashed { id, prog, why } => { w.u8(25); id.put(w); prog.put(w); why.put(w); }
             Cmd::DropTake { id, token } => { w.u8(26); id.put(w); token.put(w); }
             Cmd::Extend { w: ew, h, side } => { w.u8(27); ew.put(w); h.put(w); w.u8(*side); }
+            Cmd::MediaInfo(m) => { w.u8(28); m.put(w); }
         }
     }
     fn get(r: &mut R) -> Option<Self> {
@@ -203,6 +206,7 @@ impl Wire for Cmd {
             25 => Cmd::AppCrashed { id: r.get()?, prog: r.get()?, why: r.get()? },
             26 => Cmd::DropTake { id: r.get()?, token: r.get()? },
             27 => Cmd::Extend { w: r.get()?, h: r.get()?, side: r.u8()? },
+            28 => Cmd::MediaInfo(r.get()?),
             _ => return None,
         })
     }
@@ -259,6 +263,7 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
         Cmd::AppCrashed { id, prog, why } => { d.app_crashed(id, &prog, &why); Redraw::Full }
         Cmd::DropTake { id, token } => { o.answer = d.surface_drop(id, token); Redraw::None }
         Cmd::Extend { w, h, side } => { d.set_extended(w as usize, h as usize, crate::compositor::Side::from_u8(side)); Redraw::Full }
+        Cmd::MediaInfo(m) => { d.media_info(m); Redraw::Full }
         Cmd::Media { frame, pos_ms, playing, ended, presented, dropped, levels, error, audio_failed } => {
             let px = frame.and_then(|(w, h)| { let n = w as usize * h as usize; (n <= pic.len()).then(|| (&pic[..n], w as usize, h as usize)) });
             let t = MediaTick { frame: px, pos_ms, playing, ended, presented, dropped, levels: levels.as_deref(), error: error.as_deref(), audio_failed };
@@ -304,7 +309,7 @@ mod tests {
             Cmd::Event(Event::Button(true)), Cmd::Tick(5), Cmd::Print(vec!["a".into()]), Cmd::ShellEffects(vec![Effect::Lock]),
             Cmd::Resume { now_ms: 7, fresh: true }, Cmd::Close(App::Player), Cmd::Carry { cursor: (1, 2), zoom: 3 }, Cmd::Render,
             Cmd::Media { frame: Some((2, 2)), pos_ms: 9, playing: true, ended: false, presented: 1, dropped: 0, levels: Some(vec![0.5]), error: None, audio_failed: false },
-            Cmd::SurfaceNew { id: 3, w: 320, h: 200, title: "demo".into() }, Cmd::SurfaceCommit(3), Cmd::SurfaceResize { id: 3, w: 64, h: 48 }, Cmd::SurfaceGone(3), Cmd::Close(App::Client(2)), Cmd::Extend { w: 1024, h: 768, side: 0 }, Cmd::Extend { w: 800, h: 600, side: 1 }, Cmd::Extend { w: 640, h: 480, side: 3 }, Cmd::Extend { w: 0, h: 0, side: 0 },
+            Cmd::SurfaceNew { id: 3, w: 320, h: 200, title: "demo".into() }, Cmd::SurfaceCommit(3), Cmd::SurfaceResize { id: 3, w: 64, h: 48 }, Cmd::SurfaceGone(3), Cmd::Close(App::Client(2)), Cmd::Extend { w: 1024, h: 768, side: 0 }, Cmd::Extend { w: 800, h: 600, side: 1 }, Cmd::Extend { w: 640, h: 480, side: 3 }, Cmd::Extend { w: 0, h: 0, side: 0 }, Cmd::MediaInfo(crate::provider::MediaInfo { title: "song.mp3".into(), video: String::new(), audio: "MP3".into(), output: "HD Audio, line out".into(), dur_ms: 5000 }),
             Cmd::SurfaceNotify { id: 3, text: "Saved\nnotes.txt".into() }, Cmd::ClipSet { id: 3, text: "a\nb".into() }, Cmd::ClipGet(3),
             Cmd::Appearance(3), Cmd::OpenFile { id: 3, path: "/public/chime.wav".into() },
             Cmd::AppCrashed { id: 3, prog: "demo".into(), why: "a page fault".into() }, Cmd::DropTake { id: 3, token: 2 },
