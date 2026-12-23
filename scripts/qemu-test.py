@@ -4826,8 +4826,10 @@ class VncHead:
 def monitors_smoke():
     """Display hot plug on virtio-gpu's second output: a monitor connected (devd chooses what it shows; by
     default the desktop extends onto it, right of the primary output), a window dragged across the edge onto
-    it, the monitor disconnected (the output is turned off and the desktop shrinks back), connected again in
-    another mode, and one too small to use."""
+    it, the role switched to mirror with `display 1 mirror`, the monitor disconnected (the output is turned
+    off and the desktop shrinks back), connected again in another mode (devd keeps the choice), switched
+    back with `display 1 extend`, one too small to use, and last a monitor connected while the machine
+    restarts (devd decides it at start-up too)."""
     def require(pat, after=0, t=60):
         m = wait_for(pat, after, t)
         if not m:
@@ -4853,16 +4855,28 @@ def monitors_smoke():
         signin(q)
         time.sleep(1)
         v = VncHead(sock)
+        def extended(n, w, h2):
+            require(rf"display: output 1 extends the desktop \({w}x{h2} right of the primary output; chosen by devd\)", n, 20)
+            require(rf"virtio-gpu: scanout 1 extends the desktop \({w}x{h2} at x=1280 in the screen buffer\)", n, 10)
+            require(rf"wm: desktop extended to {1280 + w}x800 \(second output {w}x{h2} at x=1280\)", n, 10)
         for rnd, (w, h) in enumerate(((1024, 768), (800, 600)), 1):
             h2 = min(h, 800)
             n = q.mark()
             v.monitor(w, h)
             require(rf"virtio-gpu: a display was connected to scanout 1 \({w}x{h}\); asking what it shows", n, 20)
             require(rf"display: a monitor was connected to output 1 \({w}x{h}\)", n, 10)
-            require(rf"devd: display1 \({w}x{h}\) connected: a monitor; binding extend", n, 10)
-            require(rf"display: output 1 extends the desktop \({w}x{h2} right of the primary output; chosen by devd\)", n, 10)
-            require(rf"virtio-gpu: scanout 1 extends the desktop \({w}x{h2} at x=1280 in the screen buffer\)", n, 10)
-            require(rf"wm: desktop extended to {1280 + w}x800 \(second output {w}x{h2} at x=1280\)", n, 10)
+            if rnd == 1:
+                require(rf"devd: display1 \({w}x{h}\) connected: a monitor; binding extend", n, 10)
+                extended(n, w, h2)
+            else:
+                # devd kept the user's choice from round 1.
+                require(rf"devd: display1 \({w}x{h}\) connected: a monitor; binding mirror \(as chosen before\)", n, 10)
+                require(r"display: output 1 mirrors the desktop \(chosen by devd\)", n, 10)
+                require(rf"virtio-gpu: scanout 1 mirrors the desktop \({w}x{h}\)", n, 10)
+                n = q.mark()
+                q.run("display 1 extend", r"out: [^\n]*display: output 1: extend asked of devd")
+                require(r"devd: display1 set to extend by the user", n, 10)
+                extended(n, w, h2)
             time.sleep(1.5)
             q.mon(f"screendump target/shots/monitors-{rnd}.ppm gpu0 1", 1.0)  # output 1 itself
             check_lit(f"monitors-{rnd}")
@@ -4882,18 +4896,59 @@ def monitors_smoke():
                 # The dark Terminal over the night wallpaper: about a quarter of the pixels change clearly; none would
                 # if output 1 had not followed.
                 if share < 0.1: failures.append(f"monitors: output 1 did not show the window dragged onto it ({share:.0%} changed)")
+                # The outputs and their roles, then output 1 switched to mirror.
+                q.run("display", rf"out: \s*output 1\s+{w}x{h}\s+extends the desktop, {w}x{h2} right of output 0")
+                n = q.mark()
+                q.run("display 1 mirror", r"out: [^\n]*display: output 1: mirror asked of devd")
+                require(r"devd: display1 set to mirror by the user; kept for monitors connected to it", n, 10)
+                require(r"display: output 1 mirrors the desktop \(chosen by devd\)", n, 10)
+                require(r"display: the desktop is 1280x800 again", n, 10)
+                require(rf"virtio-gpu: scanout 1 mirrors the desktop \({w}x{h}\)", n, 10)
+                require(r"wm: extended display gone; desktop is 1280x800", n, 10)
+                time.sleep(1.5)
+                q.mon("screendump target/shots/monitors-1-mirror.ppm gpu0 1", 1.0)
+                q.mon("screendump target/shots/monitors-0-mirror.ppm gpu0 0", 1.0)
+                check_lit("monitors-1-mirror")
+                time.sleep(0.5)
+                same = differs("monitors-0-mirror", "monitors-1-mirror", (0, 30, w, h))
+                print(f"host: mirrored output 1 differs from output 0 in {same:.0%} of its area")
+                if same > 0.05: failures.append(f"monitors: output 1 does not mirror output 0 ({same:.0%} differs)")
             n = q.mark()
             v.monitor(0, 0)
             require(r"virtio-gpu: the display on scanout 1 was disconnected; scanout turned off", n, 20)
             require(r"display: the monitor on output 1 was disconnected; the driver turned the output off", n, 10)
-            require(r"display: the desktop is 1280x800 again", n, 10)
-            require(r"wm: extended display gone; desktop is 1280x800", n, 10)
+            if rnd == 2:
+                require(r"display: the desktop is 1280x800 again", n, 10)
+                require(r"wm: extended display gone; desktop is 1280x800", n, 10)
         # A monitor too small for the desktop: devd leaves it dark.
         n = q.mark()
         v.monitor(160, 120)
         require(r"devd: display1 \(160x120\) connected, too small to show the desktop; left dark", n, 20)
         require(r"display: devd chose to leave output 1 dark", n, 10)
         require(r"virtio-gpu: scanout 1 left dark, as devd chose", n, 10)
+        n = q.mark(); v.monitor(0, 0)
+        require(r"display: the monitor on output 1 was disconnected", n, 20)
+        # A monitor connected while the machine restarts: the driver reports it at start-up, and devd (a new
+        # one, which has no earlier choice) extends the desktop onto it.
+        n = q.mark()
+        v.monitor(1024, 768)
+        require(r"devd: display1 \(1024x768\) connected: a monitor; binding extend \(as chosen before\)", n, 20)
+        require(r"wm: desktop extended to 2304x800", n, 10)
+        n = q.mark()
+        q.mon("system_reset", 1.0)
+        require(r"virtio-gpu: a display was connected at start to scanout 1 \(1024x768\); asking what it shows", n, 240)
+        require(r"devd: display1 \(1024x768\) connected: a monitor; binding extend(?! \(as)", n, 60)
+        extended(n, 1024, 768)
+        require(r"frame: [^\n]*locked=true", n, 60)
+        time.sleep(2)
+        q.mon("screendump target/shots/monitors-boot.ppm gpu0 1", 1.0)
+        # Locked: the extended output is dark until someone signs in.
+        if lit("target/shots/monitors-boot.ppm") > 0.05: failures.append("monitors: the extended output shows something while the screen is locked")
+        q.home()
+        signin(q)
+        time.sleep(1.5)
+        q.mon("screendump target/shots/monitors-boot-in.ppm gpu0 1", 1.0)
+        check_lit("monitors-boot-in")
         if re.search(r"(?i)panic|page fault in kernel|double fault|\[fail\] virtio-gpu", log()): failures.append("a fault during monitor hot plug")
     finally:
         if v: v.close()

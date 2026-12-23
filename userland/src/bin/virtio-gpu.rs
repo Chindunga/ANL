@@ -53,6 +53,8 @@ struct Gpu {
     modes: [(u32, u32); 16],
     /// Outputs that extend the desktop (they show the screen buffer right of the primary output).
     ext: u16,
+    /// Outputs devd left dark (they stay dark after a wake).
+    dark: u16,
 }
 
 fn fail(what: &str) -> i32 { Line::new().s("[fail] virtio-gpu: ").s(what).say(); 1 }
@@ -240,6 +242,7 @@ impl Gpu {
             } else if now & bit == 0 && self.on & bit != 0 {
                 self.pending &= !bit;
                 self.ext &= !bit;
+                self.dark &= !bit;
                 self.set_output(i, false, 0, 0);
                 Line::new().s("[ ok ] virtio-gpu: the display on scanout ").u(i as u64).s(" was disconnected; scanout turned off").say();
                 drv::display_changed(i, false, 0, 0);
@@ -254,31 +257,45 @@ impl Gpu {
         self.on = now;
     }
 
-    /// Carries out devd's answers for monitors that were connected.
+    /// Carries out devd's answers: for monitors that were connected, and for outputs whose role the user
+    /// switched (`display <n> extend|mirror|dark`).
     fn answers(&mut self) {
-        if self.pending == 0 { return; }
         for i in 1..16u32 {
             let bit = 1u16 << i;
-            if self.pending & bit == 0 { continue; }
-            let Some(ans) = drv::display_answer(i) else { continue };
-            self.pending &= !bit;
-            let (hw, hh) = self.modes[i as usize];
-            if ans == drv::Show::Extend {
-                let (w, h) = self.extend(i);
-                self.ext |= bit;
-                let _ = self.update(0, 0, self.stride, self.h);
-                Line::new().s("[ ok ] virtio-gpu: scanout ").u(i as u64).s(" extends the desktop (").u(w as u64).s("x").u(h as u64)
-                    .s(" at x=").u(self.w as u64).s(" in the screen buffer)").say();
-                continue;
-            }
-            let show = ans == drv::Show::Mirror;
-            let (w, h) = self.set_output(i, show, hw, hh);
-            if show {
-                let _ = self.update(0, 0, self.stride, self.h);
-                Line::new().s("[ ok ] virtio-gpu: scanout ").u(i as u64).s(" mirrors the desktop (").u(w as u64).s("x").u(h as u64).s(")").say();
-            } else {
-                Line::new().s("[ ok ] virtio-gpu: scanout ").u(i as u64).s(" left dark, as devd chose").say();
-            }
+            let ans = if self.pending & bit != 0 {
+                let Some(a) = drv::display_answer(i) else { continue };
+                self.pending &= !bit;
+                a
+            } else if self.on & bit != 0 {
+                let Some(a) = drv::display_new_answer(i) else { continue };
+                a
+            } else { continue };
+            self.show(i, ans);
+        }
+    }
+
+    /// Output `i` extends the desktop, mirrors it or goes dark.
+    fn show(&mut self, i: u32, ans: drv::Show) {
+        let bit = 1u16 << i;
+        let (hw, hh) = self.modes[i as usize];
+        self.ext &= !bit;
+        self.dark &= !bit;
+        if ans == drv::Show::Extend {
+            let (w, h) = self.extend(i);
+            self.ext |= bit;
+            let _ = self.update(0, 0, self.stride, self.h);
+            Line::new().s("[ ok ] virtio-gpu: scanout ").u(i as u64).s(" extends the desktop (").u(w as u64).s("x").u(h as u64)
+                .s(" at x=").u(self.w as u64).s(" in the screen buffer)").say();
+            return;
+        }
+        let show = ans == drv::Show::Mirror;
+        let (w, h) = self.set_output(i, show, hw, hh);
+        if show {
+            let _ = self.update(0, 0, self.stride, self.h);
+            Line::new().s("[ ok ] virtio-gpu: scanout ").u(i as u64).s(" mirrors the desktop (").u(w as u64).s("x").u(h as u64).s(")").say();
+        } else {
+            self.dark |= bit;
+            Line::new().s("[ ok ] virtio-gpu: scanout ").u(i as u64).s(" left dark, as devd chose").say();
         }
     }
 
@@ -322,8 +339,11 @@ fn bring_up(g: &mut Gpu, notify0: u64, mul: u32, first: bool) -> Result<(), &'st
     g.pending = 0;
     if g.device != 0 { wr32(g.device + 4, rd32(g.device)); }
     let mirrors = g.mirror(&mut info);
-    // After a wake: outputs that extended the desktop do so again.
-    for i in 1..16u32 { if g.ext & (1 << i) != 0 { g.extend(i); } }
+    // After a wake: outputs that extended the desktop do so again, and dark ones stay dark.
+    for i in 1..16u32 {
+        if g.ext & (1 << i) != 0 { g.extend(i); }
+        if g.dark & (1 << i) != 0 { g.set_output(i, false, 0, 0); }
+    }
     if !g.update(0, 0, g.stride, g.h) { return Err("first frame not accepted"); }
     drv::shown();
     if mirrors > 0 {
@@ -340,6 +360,17 @@ fn bring_up(g: &mut Gpu, notify0: u64, mul: u32, first: bool) -> Result<(), &'st
     l.s("scanout 0 shows resource 1 (").u(g.w as u64).s("x").u(g.h as u64).s(" B8G8R8X8) backed by the kernel screen buffer");
     if let Some((w, h, on)) = shown { l.s("; host display 0 ").u(w as u64).s("x").u(h as u64).s(if on { " enabled" } else { " off" }); }
     l.s("; first frame in ").u(uptime_ms() - t0).s(" ms").say();
+    if first {
+        // Monitors connected at start-up: devd decides them as it does monitors plugged in later (they are
+        // mirrored until it answers).
+        for (i, d) in info.iter().enumerate().skip(1) {
+            let (w, h) = g.modes[i];
+            if !d.2 || w == 0 || h == 0 { continue; }
+            Line::new().s("[ ok ] virtio-gpu: a display was connected at start to scanout ").u(i as u64).s(" (").u(w as u64).s("x").u(h as u64).s("); asking what it shows").say();
+            g.pending |= 1 << i;
+            drv::display_changed(i as u32, true, w, h);
+        }
+    }
     Ok(())
 }
 
@@ -359,7 +390,7 @@ fn main() -> i32 {
         .s(", virtio 1.0 capabilities in ").u(nbars).s(" BAR(s), control queue polled, cpu").u(cpu()).say();
     let mut g = Gpu { common, notify, desc: qva, avail: qva + 4096, used: qva + 8192, qphys, size: QSIZE, next: 0, seen: 0,
         req: rva, req_phys: rphys, resp: rva + 4096, resp_phys: rphys + 4096, screen, w, h, stride, device, mirrors: 0,
-        on: 0, pending: 0, modes: [(0, 0); 16], ext: 0 };
+        on: 0, pending: 0, modes: [(0, 0); 16], ext: 0, dark: 0 };
     if let Err(e) = bring_up(&mut g, notify, mul, true) { return fail(e); }
     let (mut updates, mut pixels) = (0u64, 0u64);
     let mut reported = false;

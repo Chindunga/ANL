@@ -1211,6 +1211,11 @@ pub mod drv {
     /// devd's answer about the monitor on `output`: None while it is pending; Mirror shows the desktop, Extend
     /// the screen buffer right of the primary output (docs/GRAPHICS.md), Dark nothing. Also Dark when nothing was
     /// asked.
+    /// A new answer about `output` while it already shows something (the user switched its role with the
+    /// `display` shell call): None when there is none.
+    pub fn display_new_answer(output: u32) -> Option<Show> {
+        match syscall(SYS_SCREEN, 5 | (output as u64 & 0xFF) << 8, 0) { 1 => Some(Show::Mirror), 2 => Some(Show::Dark), 3 => Some(Show::Extend), _ => None }
+    }
     pub fn display_answer(output: u32) -> Option<Show> {
         match syscall(SYS_SCREEN, 5 | (output as u64 & 0xFF) << 8, 0) { 0 => None, 1 => Some(Show::Mirror), 3 => Some(Show::Extend), _ => Some(Show::Dark) }
     }

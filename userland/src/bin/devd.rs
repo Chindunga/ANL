@@ -105,14 +105,22 @@ fn part(key: &str, kind: &str, state: &str) {
 /// room). A monitor too small to show anything readable is left dark.
 const DISPLAYS: &[(u32, u32, &str, &str)] = &[(320, 200, "extend", "a monitor")];
 
-/// The answer for a monitor connected to output `key` ("display1"), `size` "WxH".
-fn display(key: &str, size: &str) {
+/// The answer for a monitor connected to output `key` ("display1"), `size` "WxH". A role the user chose for
+/// that output (`display <n> extend|mirror|dark`, `chosen`) comes before the table's; a monitor too small is
+/// left dark whatever was chosen.
+fn display(key: &str, size: &str, chosen: &[(String, &'static str)]) {
     let mut it = size.split('x');
     let w: u32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
     let h: u32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mine = chosen.iter().find(|c| c.0 == key).map(|c| c.1);
     match DISPLAYS.iter().find(|d| w >= d.0 && h >= d.1) {
+        Some((_, _, _, _)) if mine == Some("dark") => {
+            Line::new().s("devd: ").s(key).s(" (").s(size).s(") connected; left dark, as chosen before").say();
+            Line::new().s("devd: none ").s(key).say();
+        }
         Some((_, _, role, what)) => {
-            Line::new().s("devd: ").s(key).s(" (").s(size).s(") connected: ").s(what).s("; binding ").s(role).say();
+            let (role, why) = match mine { Some(r) => (r, " (as chosen before)"), None => (*role, "") };
+            Line::new().s("devd: ").s(key).s(" (").s(size).s(") connected: ").s(what).s("; binding ").s(role).s(why).say();
             Line::new().s("devd: bind ").s(key).s(" ").s(role).say();
         }
         None => {
@@ -120,6 +128,19 @@ fn display(key: &str, size: &str) {
             Line::new().s("devd: none ").s(key).say();
         }
     }
+}
+
+/// The user chose what output `key` shows (`display` shell call, through the kernel): remembered for the
+/// monitors connected to it later, and answered at once for the one there now.
+fn display_set(key: &str, role: &str, chosen: &mut Vec<(String, &'static str)>) {
+    let Some(role) = ["extend", "mirror", "dark"].into_iter().find(|r| *r == role) else {
+        Line::new().s("devd: ").s(key).s(": ").s(role).s(" is not a display role; nothing changed").say();
+        return;
+    };
+    chosen.retain(|c| c.0 != key);
+    chosen.push((String::from(key), role));
+    Line::new().s("devd: ").s(key).s(" set to ").s(role).s(" by the user; kept for monitors connected to it").say();
+    if role == "dark" { Line::new().s("devd: none ").s(key).say(); } else { Line::new().s("devd: bind ").s(key).s(" ").s(role).say(); }
 }
 
 /// The answer for a USB device that appeared at `key` (controller and port path).
@@ -157,6 +178,8 @@ fn main() -> i32 {
     heap_init();
     let init = parent() as u32;
     let mut slots: Vec<Slot> = Vec::new();
+    // Roles the user chose per display output: (key, role).
+    let mut chosen: Vec<(String, &'static str)> = Vec::new();
     // Restarts waiting for their back-off: (when, slot, number).
     let mut due: Vec<(u64, String, u32)> = Vec::new();
     if !svc::ready() { say("devd: could not reach init\n"); return 1; }
@@ -188,7 +211,12 @@ fn main() -> i32 {
         }
         if t.starts_with("display ") {
             let _ = w.next();
-            if let (Some(key), Some(size)) = (w.next(), w.next()) { display(key, size); }
+            if let (Some(key), Some(size)) = (w.next(), w.next()) { display(key, size, &chosen); }
+            continue;
+        }
+        if t.starts_with("displayset ") {
+            let _ = w.next();
+            if let (Some(key), Some(role)) = (w.next(), w.next()) { display_set(key, role, &mut chosen); }
             continue;
         }
         if t.starts_with("usb ") {

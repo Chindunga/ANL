@@ -180,10 +180,12 @@ pub struct Displays {
     pub answer: [u8; 16],
     /// Per output: the size of the monitor last connected to it.
     pub size: [(u16, u16); 16],
+    /// Per output: what it shows now: 0 no monitor (or not decided yet), 1 mirror, 2 dark, 3 extend.
+    pub role: [u8; 16],
     /// Per output: when devd was asked about its monitor (ms; 0 not asked).
     pub asked: [u64; 16],
 }
-pub static DISPLAYS: crate::klock::Mutex<Displays> = crate::klock::Mutex::new(Displays { events: Vec::new(), answer: [0; 16], size: [(0, 0); 16], asked: [0; 16] });
+pub static DISPLAYS: crate::klock::Mutex<Displays> = crate::klock::Mutex::new(Displays { events: Vec::new(), answer: [0; 16], size: [(0, 0); 16], role: [0; 16], asked: [0; 16] });
 
 pub fn screen(pid: u32, op: u64) -> u64 {
     if !GRANTS.lock().iter().any(|g| g.pid == pid && g.display) { return u64::MAX; }

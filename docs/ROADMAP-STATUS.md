@@ -957,9 +957,9 @@ The graphics plan in [GRAPHICS.md](GRAPHICS.md) stays the reference; this is how
 Not yet:
 - **Backend independence.** The software `Canvas` is the only renderer. The compositor reaches pixels only
   through it, but no second backend exists to prove the boundary.
-- **Multi-output.** One monitor connected after boot extends the desktop to the right (GRAPHICS.md);
-  outputs present at boot, and a second hot-plugged one, are mirrored. Not yet: placement left or above,
-  more than one extended output.
+- **Multi-output.** A second monitor, connected at start or later, extends the desktop to the right
+  (GRAPHICS.md); `display <n> extend|mirror|dark` switches it, and devd keeps the choice. A further monitor
+  is mirrored. Not yet: placement left or above, more than one extended output.
 - **GPU composition.** Not done; only the cursor uses a hardware plane.
 
 ## Phase 6, §11.2: Native application SDK

@@ -74,6 +74,8 @@ pub trait Host {
     fn display_status(&mut self) -> Vec<String> { alloc::vec![String::from("no display information on this host")] }
     /// The modes the firmware offers (width, height).
     fn display_modes(&self) -> Vec<(u16, u16)> { Vec::new() }
+    /// What a monitor on display output `n` shows (`extend`, `mirror`, `dark`); devd keeps the choice.
+    fn display_output(&mut self, _n: u32, _role: &str) -> Result<String, String> { Err(String::from("no display outputs on this host")) }
     /// Where the boot volume is mounted (`/media/...`), if it is.
     fn boot_volume(&self) -> Option<String> { None }
     /// `serial ...` for the second serial port; the caller's rights were checked.
@@ -1693,7 +1695,11 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                         Err(e) => out.push(err(name, e.as_str())),
                     }
                 }
-                _ => out.push(err(name, "usage: display [status | mode <width>x<height> | mode auto]")),
+                [n, role] if n.parse::<u32>().is_ok() => match self.host.display_output(n.parse().unwrap_or(0), role) {
+                    Ok(m) => out.push(format!("{}display: {}", style::OK, m)),
+                    Err(e) => out.push(err(name, e)),
+                },
+                _ => out.push(err(name, "usage: display [status | mode <width>x<height> | mode auto | <output> extend|mirror|dark]")),
             },
             SERIAL if !matches!(a.first().copied(), None | Some("status")) && !c.admin => out.push(err(name, "only the admin can use the serial port")),
             SERIAL => out.extend(self.host.serial(a)),

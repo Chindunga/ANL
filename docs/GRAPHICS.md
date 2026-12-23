@@ -248,7 +248,12 @@ The rules are in one pure module, `gfx/src/surfspec.rs`, which the kernel uses a
       dark. Every other suite keeps the 1280x800 primary output. Monitors present at boot are still
       mirrored by the driver's start-up (`boot10`).
 
+   6. Step 3: monitors connected at start-up are offered to devd as well (the kernel holds them until devd
+      runs), so they extend the desktop by default instead of staying mirrored. `display <output>
+      extend|mirror|dark` switches an output's role while it runs; devd keeps the choice for that output.
+      Tested in `monitors` (switching both ways, the kept choice, a restart with the monitor connected).
+
    Not yet: an extended output left of or above the primary, more than one extended output, per-output
-   scale. **GPU acceleration**: composition stays on the CPU. Only
+   scale, choices kept across restarts. **GPU acceleration**: composition stays on the CPU. Only
    the pointer uses a hardware plane (the virtio-gpu cursor). The refresh rate is fixed at 60 Hz and is not
    read from EDID.

@@ -848,6 +848,7 @@ impl Host for Kernel {
         list.sort_unstable_by_key(|m| (m.0 as u32 * m.1 as u32, m.0));
         let text: Vec<String> = list.iter().map(|(w, h)| format!("{}x{}", w, h)).collect();
         v.push(format!("  modes offered: {}", if text.is_empty() { String::from("none listed") } else { text.join(" ") }));
+        for l in display_call(None).unwrap_or_default() { v.push(format!("  {}", l)); }
         use video::stats::{self as st, get};
         let kib = |c: &core::sync::atomic::AtomicU64| get(c) / 1024;
         let (frames, whole) = (get(&st::FRAMES), get(&st::WHOLE));
@@ -864,6 +865,9 @@ impl Host for Kernel {
         v
     }
     fn display_modes(&self) -> Vec<(u16, u16)> { let d = DISPLAY_MODES.lock(); d.modes[..d.n].to_vec() }
+    fn display_output(&mut self, n: u32, role: &str) -> Result<String, String> {
+        display_call(Some((n, role))).map(|v| v.join("; "))
+    }
     fn boot_volume(&self) -> Option<String> { self.drivers.media.clone() }
     fn print(&mut self, data: &[u8]) -> Result<String, String> {
         if data.is_empty() { return Err(String::from("the file is empty")); }
@@ -2888,10 +2892,17 @@ fn sync_usb_sticks(session: &mut Sess, epoch: u64, boot: bool) -> bool {
 fn sync_displays(devd: Option<u32>, now_ms: u64, primary: (usize, usize), stride: usize) -> Option<(u32, u32)> {
     let mut change = None;
     let events = core::mem::take(&mut udrv::DISPLAYS.lock().events);
+    let mut held = Vec::new();
     for e in events {
         let i = e.scanout as usize;
+        // Monitors found at start-up wait for devd (started by initd after the display driver), so that devd
+        // decides them as it does monitors plugged in later; the driver mirrors them meanwhile.
+        if e.connected && devd.is_none() && now_ms < DISPLAY_BOOT_WAIT_MS { held.push(e); continue; }
         if !e.connected {
-            udrv::DISPLAYS.lock().asked[i] = 0;
+            let mut d = udrv::DISPLAYS.lock();
+            d.asked[i] = 0;
+            d.role[i] = 0;
+            drop(d);
             klog!("[ ok ] display: the monitor on output {} was disconnected; the driver turned the output off", i);
             let mut x = video::EXT.lock();
             if x.1 != 0 && x.0 as usize == i {
@@ -2917,8 +2928,10 @@ fn sync_displays(devd: Option<u32>, now_ms: u64, primary: (usize, usize), stride
         let asked = udrv::DISPLAYS.lock().asked[i];
         if asked == 0 { continue; }
         let key = format!("display{}", i);
+        let mine = { let x = video::EXT.lock(); x.1 != 0 && x.0 as usize == i };
         let answer = match udrv::take_match(&key) {
             Some(Some(n)) if n == "mirror" => { klog!("[ ok ] display: output {} mirrors the desktop (chosen by devd)", i); 2 }
+            Some(Some(n)) if n == "extend" && mine => { klog!("[ ok ] display: output {} keeps extending the desktop", i); 4 }
             Some(Some(n)) if n == "extend" => {
                 // One extended output: it shows the screen buffer right of the primary one.
                 let (mw, mh) = udrv::DISPLAYS.lock().size[i];
@@ -2942,18 +2955,66 @@ fn sync_displays(devd: Option<u32>, now_ms: u64, primary: (usize, usize), stride
             None if now_ms.saturating_sub(asked) < udrv::devd_wait_ms() => continue,
             None => { klog!("[ ok ] display: output {} mirrors the desktop (chosen by the kernel; devd did not answer)", i); 2 }
         };
+        // An output that extended the desktop and now mirrors or goes dark: the desktop shrinks back.
+        if mine && answer != 4 {
+            *video::EXT.lock() = (0, 0, 0);
+            set_damage_width(primary.0);
+            klog!("[ ok ] display: the desktop is {}x{} again; windows on output {} come back to the primary output", primary.0, primary.1, i);
+            change = Some((0, 0));
+        }
         let mut d = udrv::DISPLAYS.lock();
         d.asked[i] = 0;
+        d.role[i] = match answer { 2 => 1, 4 => 3, _ => 2 };
         if d.answer[i] == 1 { d.answer[i] = answer; }
     }
+    udrv::DISPLAYS.lock().events.extend(held);
     change
+}
+
+/// How long after start-up monitors found then wait for devd before the kernel decides them (mirror).
+const DISPLAY_BOOT_WAIT_MS: u64 = 30_000;
+
+/// The `display` shell call: what each output shows, or the user's choice for output `n` (`extend`, `mirror`,
+/// `dark`), which devd, the authority on device roles, keeps and answers; the loop carries the answer out.
+fn display_call(set: Option<(u32, &str)>) -> Result<Vec<String>, String> {
+    let names = ["", "mirrors the desktop", "dark", "extends the desktop"];
+    match set {
+        None => {
+            let (pw, ph) = x86_64::instructions::interrupts::without_interrupts(|| { let s = video::SCREEN.lock(); (s.w, s.h) });
+            let x = *video::EXT.lock();
+            let d = udrv::DISPLAYS.lock();
+            let mut out = alloc::vec![format!("output 0  {}x{}  primary: menu bar, Dock and dialogs", pw, ph)];
+            for i in 1..16 {
+                if d.role[i] == 0 { continue; }
+                let (w, h) = d.size[i];
+                let at = if d.role[i] == 3 && x.0 as usize == i { format!(", {}x{} right of output 0", x.1, x.2) } else { String::new() };
+                out.push(format!("output {}  {}x{}  {}{}", i, w, h, names[d.role[i] as usize], at));
+            }
+            Ok(out)
+        }
+        Some((n, role)) => {
+            if n == 0 { return Err(String::from("output 0 is the primary output; it always shows the desktop")); }
+            if !["extend", "mirror", "dark"].contains(&role) { return Err(format!("{} is not a display role (extend, mirror, dark)", role)); }
+            let i = n as usize;
+            if i >= 16 || udrv::DISPLAYS.lock().role[i] == 0 { return Err(format!("no monitor on output {}; `display` lists them", n)); }
+            let devd = proc::init_service("devd").ok_or_else(|| String::from("devd is not running; it keeps display roles"))?;
+            if !proc::kernel_send(devd, format!("displayset display{} {}", n, role).as_bytes()) { return Err(String::from("devd did not take the message")); }
+            let now_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
+            let mut d = udrv::DISPLAYS.lock();
+            d.asked[i] = now_ms.max(1);
+            d.answer[i] = 1;
+            Ok(alloc::vec![format!("output {}: {} asked of devd; the driver follows its answer", n, role)])
+        }
+    }
 }
 
 /// The driver's damage rectangles cover the primary output and an extended one.
 fn set_damage_width(w: usize) {
-    let mut s = video::SCREEN.lock();
-    let h = s.h;
-    s.regions.resize(w as u32, h);
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut s = video::SCREEN.lock();
+        let h = s.h;
+        s.regions.resize(w as u32, h);
+    });
 }
 
 /// Disks that arrived in or left a drive bay (SATA port, SAS target) since the last call: devd chooses for each
