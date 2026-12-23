@@ -60,8 +60,18 @@ Each announcement does two things:
 New notifications are announced once, whatever has the focus, including the welcome after sign-in. This
 works like a live region.
 
-There is no speech synthesizer. A speech or braille back end would read the same `reader:` stream; neither
-exists yet.
+Speech is being added in stages (2026-12-23). The synthesizer exists: the `speech` crate (`aurora-speech`,
+no_std, host-tested, all written for AuroraOS) turns English text into phonemes and phonemes into 48 kHz
+sound. Words are found in a list of about 150 irregular and common interface words, or else by letter rules;
+numbers up to 999 are said as words and longer ones digit by digit; short all-capital words are spelled out
+("USB"); commas and full stops become pauses, and a question rises at its end. Sound comes from a formant
+synthesizer: a glottal pulse through three resonators for voiced sounds, band-passed noise for fricatives
+and bursts. It sounds robotic. Only English is spoken: words in other scripts are passed over (the caption
+still shows them). `cargo run -p aurora-speech --example say -- out.wav "Files, button, 1 of 6"` writes what
+it says to a file.
+
+Not yet: a service that speaks the `reader:` stream through the sound card (next stage), voices for other
+languages, and braille.
 
 ## Keyboard operation
 

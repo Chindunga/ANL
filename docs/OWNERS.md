@@ -29,6 +29,7 @@ a top-level directory has no row here or the forms list an area this page does n
 | `gfx/`, `assets/` | Graphics | Graphics |
 | `media/` | Media | Graphics |
 | `intl/` | Accessibility and localization | Userland |
+| `speech/` | Accessibility and localization | Userland |
 | `udsp/` | Userland | Userland |
 | `coredump/` | Kernel | Kernel core |
 | `boot-selector/` | Boot and updates | Security |

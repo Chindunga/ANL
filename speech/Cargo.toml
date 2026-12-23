@@ -1,0 +1,11 @@
+[package]
+name = "aurora-speech"
+version = "0.1.0"
+edition = "2021"
+description = "AuroraOS speech: English text to phonemes by letter rules, and phonemes to 48 kHz sound with a formant synthesizer (no_std)"
+
+[lib]
+name = "speech"
+
+[dependencies]
+libm = "0.2"
