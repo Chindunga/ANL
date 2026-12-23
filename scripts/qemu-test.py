@@ -951,6 +951,10 @@ def boot9():
         if pres < 50: failures.append(f"player: only {pres} of 100 frames presented")
         if pres + drop != 100: failures.append(f"player: {pres}+{drop} frames, expected 100")
         if skew > 40: failures.append(f"player: A/V skew {skew} ms is more than one frame")
+    # A frame the decoder refused is still counted as presented (the Player shows the last good one), so the
+    # count alone does not tell: every frame of this clip must decode.
+    bad = re.findall(r"player: frame \d+: ([^\n]*)", log()[n:])
+    if bad: failures.append(f"player: {len(bad)} frame(s) of clip.avi did not decode, first: {bad[0]}")
     n = q.mark(); q.mon("sendkey esc", 0.5); wait_for(r"player: closed", n, 30)
     n = q.mark(); q.type("open /media/media/song.mp3")
     wait_for(r"player: open /media/media/song.mp3 [^\n]*MP3 44.1 kHz stereo", n, 60)

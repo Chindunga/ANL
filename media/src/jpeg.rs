@@ -51,9 +51,11 @@ fn has_dht(b: &[u8]) -> bool {
     false
 }
 
-/// Whether every frame header uses a sampling layout the decoder handles: one component, or three with
-/// the chroma at 1x1 and the luma at 1 or 2 each way (4:4:4, 4:2:2, 4:4:0, 4:2:0). zune-jpeg 0.4 asserts
-/// (stops the kernel) on some others, such as chroma sampled more finely than luma.
+/// Whether every frame header uses a sampling layout the decoder handles: one component, or three whose
+/// two chroma components match and whose luma is sampled 1 or 2 times as finely each way (4:4:4, 4:2:2,
+/// 4:4:0, 4:2:0). The factors count relative to each other: every component at 1x2, as ffmpeg's Motion JPEG
+/// writes for some sources, is 4:4:4. zune-jpeg 0.4 asserts (stops the kernel) on some others, such as
+/// chroma sampled more finely than luma.
 fn sampling_supported(b: &[u8]) -> bool {
     // Every frame-header marker anywhere in the file, since the decoder resynchronises on markers after
     // stray bytes. Entropy-coded data cannot hold one (0xFF there is followed by 0x00 or a restart marker).
@@ -65,7 +67,12 @@ fn sampling_supported(b: &[u8]) -> bool {
         let f = |i: usize| seg.get(6 + 3 * i + 1).map(|&x| (x >> 4, x & 15));
         let ok = match n {
             1 => f(0).is_some(),
-            3 => matches!(f(0), Some((1..=2, 1..=2))) && f(1) == Some((1, 1)) && f(2) == Some((1, 1)),
+            3 => match (f(0), f(1), f(2)) {
+                (Some((yh, yv)), Some(c), Some(c2)) if c == c2 && (1..=2).contains(&c.0) && (1..=2).contains(&c.1) && yh <= 2 && yv <= 2 => {
+                    (yh == c.0 || yh == 2 * c.0) && (yv == c.1 || yv == 2 * c.1)
+                }
+                _ => false,
+            },
             _ => false,
         };
         if !ok { return false; }
@@ -94,4 +101,30 @@ pub fn decode(b: &[u8]) -> Result<Image> {
     if rgb.len() < (w * h * 3) as usize { return Err(Error::Truncated); }
     let px = rgb.chunks_exact(3).take((w * h) as usize).map(|c| (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32).collect();
     Ok(Image { w, h, px })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sampling_supported;
+
+    /// A frame header (SOF0) with three components at these sampling factors (high nibble horizontal).
+    fn sof(f: [u8; 3]) -> [u8; 19] {
+        [0xFF, 0xC0, 0, 17, 8, 0, 240, 1, 64, 3, 1, f[0], 0, 2, f[1], 1, 3, f[2], 1]
+    }
+
+    #[test]
+    fn sampling_layouts() {
+        // 4:4:4, 4:2:2, 4:2:0, 4:4:0.
+        for f in [[0x11, 0x11, 0x11], [0x21, 0x11, 0x11], [0x22, 0x11, 0x11], [0x12, 0x11, 0x11]] { assert!(sampling_supported(&sof(f)), "{:x?}", f); }
+        // Every component at 1x2 (ffmpeg's Motion JPEG for some sources) is 4:4:4; 2x2 everywhere too.
+        assert!(sampling_supported(&sof([0x12, 0x12, 0x12])));
+        assert!(sampling_supported(&sof([0x22, 0x22, 0x22])));
+        // Factors above 2 stay refused, even where the proportions would fit.
+        assert!(!sampling_supported(&sof([0x24, 0x12, 0x12])));
+        // Chroma finer than luma, chroma components that differ, or luma 3 times chroma: refused.
+        assert!(!sampling_supported(&sof([0x11, 0x22, 0x22])));
+        assert!(!sampling_supported(&sof([0x22, 0x11, 0x21])));
+        assert!(!sampling_supported(&sof([0x31, 0x11, 0x11])));
+        assert!(!sampling_supported(&sof([0x22, 0x00, 0x00])));
+    }
 }
