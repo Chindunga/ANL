@@ -11,6 +11,8 @@ pub struct Hw {
     pub acpi: Option<Acpi>,
     /// USB host controllers, each with a ring-3 driver (xHCI, EHCI, UHCI): input reports, device list, sticks.
     pub usb: Vec<crate::uusb::Host>,
+    /// Storage controllers whose disks can come and go (SATA ports, SAS targets).
+    pub bays: Vec<crate::ubay::Bay>,
     pub nic: Option<Net>,
     pub net_log: Vec<String>,
     pub drives: Vec<String>,
@@ -33,7 +35,7 @@ pub fn bring_up(acpi: Option<Acpi>, probe_only: bool, log: &mut dyn FnMut(String
     let mut devs = pci::scan();
     log(format!("[ ok ] PCI: {} functions on {} buses", devs.len(), {
         let mut b: Vec<u8> = devs.iter().map(|d| d.bus).collect(); b.dedup(); b.len() }));
-    let mut hw = Hw { pci: Vec::new(), acpi, usb: Vec::new(), nic: None, net_log: Vec::new(), drives: Vec::new(), audio: Vec::new(), hda: None, gpu: Vec::new() };
+    let mut hw = Hw { pci: Vec::new(), acpi, usb: Vec::new(), bays: Vec::new(), nic: None, net_log: Vec::new(), drives: Vec::new(), audio: Vec::new(), hda: None, gpu: Vec::new() };
     let disks = Vec::new();
     let mut sound = false;
     let mut usb_pending = false;
@@ -46,6 +48,10 @@ pub fn bring_up(acpi: Option<Acpi>, probe_only: bool, log: &mut dyn FnMut(String
             }
             (0x01, 0x08, 0x02) => {
                 // NVMe too: its signed ring-3 driver is built into the kernel and started before the root mounts.
+                d.driver = crate::udrv::BLK_PENDING;
+            }
+            (0x01, 0x04, _) if d.vendor == 0x1000 && matches!(d.device, 0x0060 | 0x0078 | 0x0079) => {
+                // LSI MegaRAID SAS (MFI): the signed ring-3 megasas driver built into the kernel.
                 d.driver = crate::udrv::BLK_PENDING;
             }
             (0x01, 0x01, _) => { d.driver = "ata-pio"; }

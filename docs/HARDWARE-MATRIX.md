@@ -36,7 +36,8 @@ firmware quirks or power behaviour. The physical-hardware programme in
 | Device | Driver (ring) | Status | Evidence |
 |---|---|---|---|
 | NVMe | `nvme` (3) | Tested (emulated) | `storage`, `fde`, `hotswap`, `swap-partition` |
-| AHCI SATA | `ahci` (3) | Tested (emulated) | main boots, `storage` |
+| AHCI SATA | `ahci` (3) | Tested (emulated) | main boots, `storage`; port hot plug untested (QEMU's AHCI cannot hot-plug) |
+| LSI MegaRAID SAS (MFI) | `megasas` (3) | Tested (emulated) | `sasbay` (`megasas-gen2`: boot disk, hot plug, eject, pull); SAS 1078 and real cards untested; no RAID volumes |
 | ATA PIO (IDE) | `ata.rs` (0) | Tested (emulated) | main boots |
 | USB mass storage (BOT) | xHCI/EHCI/UHCI (3) | Tested (emulated) | main boots 4 and 8 |
 | SMART, TRIM | `nvme`, `ahci` | Partially tested | QEMU returns synthetic data |

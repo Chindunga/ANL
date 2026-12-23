@@ -10,6 +10,15 @@
 //! the driver reports the outcome. Polled; no interrupts. When the kernel
 //! raises the mailbox epoch (after wake from sleep) the driver enables the
 //! controller again and reprograms every port.
+//!
+//! Hot plug: about once a second while idle the driver reads every
+//! implemented port's link state (PxSSTS.DET) and change bits (PxSERR.DIAG.X,
+//! PxIS.PCS). A port whose disk lost its link is stopped and its table entry
+//! emptied; a port that gained one is brought up, identified and given a free
+//! entry (the other disks keep theirs). Either raises the mailbox's change
+//! counter, and the kernel drops or mounts the disk's volumes. This needs a
+//! hot-plug-capable port (CAP.SSS / PxCMD.HPCP on real hardware); QEMU's AHCI
+//! cannot hot-plug disks, so this path is untested there.
 #![no_std]
 #![no_main]
 use aurora_userland::drv::{self, rd32, rd8, wr32, wr8};
@@ -48,7 +57,11 @@ struct Port {
     smart: bool,
 }
 
-struct Hba { abar: u64, ports: [Option<Port>; MAX_DISKS], n: usize, bounce: u64, bounce_p: u64 }
+struct Hba { abar: u64, ports: [Option<Port>; MAX_DISKS], n: usize, bounce: u64, bounce_p: u64,
+    /// Port memory, kept per port number once allocated (a disk that comes back reuses it).
+    mem: [Option<(u64, u64)>; 32],
+    /// Ports with a linked device that is not an ATA disk (an optical drive): not probed again until the link drops.
+    skip: u32 }
 
 fn r(a: u64) -> u32 { rd32(a) }
 fn w(a: u64, v: u32) { wr32(a, v) }
@@ -144,11 +157,12 @@ impl Hba {
             if pi & (1 << no) == 0 { continue; }
             let base = a + 0x100 + no as u64 * 0x80;
             if r(base + 0x28) & 0xF != 3 { continue; } // no device with an established link
-            let Some((m, m_p)) = mem() else { break };
+            let Some((m, m_p)) = self.mem[no as usize].or_else(&mut mem) else { break };
+            self.mem[no as usize] = Some((m, m_p));
             let mut p = Port { no, base, mem: m, mem_p: m_p, sectors: 0, trim: false, smart: false };
             // The signature arrives with the device's first register FIS, once FIS receive is on.
-            if !Self::bring_up(&p) || r(base + 0x24) != 0x0000_0101 { stop_port(&p); continue; } // ATA disks only
-            if self.identify(&mut p) { self.ports[self.n] = Some(p); self.n += 1; }
+            if !Self::bring_up(&p) || r(base + 0x24) != 0x0000_0101 { stop_port(&p); self.skip |= 1 << no; continue; } // ATA disks only
+            if self.identify(&mut p) { self.ports[self.n] = Some(p); self.n += 1; } else { self.skip |= 1 << no; }
         }
     }
 
@@ -156,7 +170,7 @@ impl Hba {
     fn restart(&mut self) -> bool {
         self.reset();
         let mut all = true;
-        for i in 0..self.n {
+        for i in 0..MAX_DISKS {
             let Some(mut p) = self.ports[i] else { continue };
             wait(2000, || r(p.base + 0x28) & 0xF == 3);
             let ok = Self::bring_up(&p) && (0..3).any(|_| self.identify(&mut p));
@@ -164,6 +178,40 @@ impl Hba {
             self.ports[i] = Some(p);
         }
         all
+    }
+
+    /// Hot plug: disks that lost their link leave their entry, new links get a free one. True on a change.
+    fn rescan(&mut self) -> bool {
+        let a = self.abar;
+        let pi = r(a + 0x0C);
+        let mut changed = false;
+        for i in 0..MAX_DISKS {
+            let Some(p) = self.ports[i] else { continue };
+            if r(p.base + 0x28) & 0xF != 3 {
+                stop_port(&p);
+                w(p.base + 0x30, 0xFFFF_FFFF); // clear SERR (DIAG.X: the change)
+                w(p.base + 0x10, 0xFFFF_FFFF);
+                self.ports[i] = None;
+                changed = true;
+            }
+        }
+        for no in 0..32u32 {
+            if pi & (1 << no) == 0 || self.ports.iter().flatten().any(|p| p.no == no) { continue; }
+            let base = a + 0x100 + no as u64 * 0x80;
+            if r(base + 0x28) & 0xF != 3 { self.skip &= !(1 << no); continue; }
+            if self.skip & (1 << no) != 0 { continue; }
+            let Some(free) = self.ports.iter().position(|p| p.is_none()) else { break };
+            let Some((m, m_p)) = self.mem[no as usize].or_else(|| drv::dma(1)) else { break };
+            self.mem[no as usize] = Some((m, m_p));
+            let mut p = Port { no, base, mem: m, mem_p: m_p, sectors: 0, trim: false, smart: false };
+            if !Self::bring_up(&p) || r(base + 0x24) != 0x0000_0101 { stop_port(&p); self.skip |= 1 << no; continue; }
+            if self.identify(&mut p) {
+                self.ports[free] = Some(p);
+                self.n = self.n.max(free + 1);
+                changed = true;
+            } else { stop_port(&p); self.skip |= 1 << no; }
+        }
+        changed
     }
 
     fn table(&self, mb: u64) {
@@ -177,12 +225,12 @@ impl Hba {
             wr32(e + D_MAX_BLOCKS as u64, DATA_BLOCKS as u32);
             wr32(e + D_SECTOR as u64, 512);
         }
-        wr32(mb + O_DISKS as u64, self.n as u32);
+        wr32(mb + O_DISKS as u64, MAX_DISKS as u32);
     }
 
     /// Model and serial (IDENTIFY words 27-46 and 10-19, byte-swapped ASCII) into the disk table.
     fn names(&self, mb: u64) {
-        for i in 0..self.n {
+        for i in 0..MAX_DISKS {
             let Some(p) = self.ports[i] else { continue };
             if !issue(&p, 0xEC, 0, 0, 1, false, self.bounce_p, 512) { continue; }
             let e = mb + (DISK_AT + i * DISK_BYTES) as u64;
@@ -309,7 +357,7 @@ fn main() -> i32 {
     let _ = dev;
     let Some((mb, mb_p)) = drv::dma(PAGES) else { return 3 };
     let Some((bounce, bounce_p)) = drv::dma(1) else { return 3 };
-    let mut hba = Hba { abar, ports: [None; MAX_DISKS], n: 0, bounce, bounce_p };
+    let mut hba = Hba { abar, ports: [None; MAX_DISKS], n: 0, bounce, bounce_p, mem: [None; 32], skip: 0 };
     hba.init(|| drv::dma(1));
     if !drv::blk_register(mb) { return 4; }
     if rd32(mb + O_MAGIC as u64) != MAGIC { return 4; }
@@ -322,6 +370,7 @@ fn main() -> i32 {
     fence(SeqCst);
     wr32(m(O_READY), 1);
     let (mut idle, mut loops) = (0u32, 0u32);
+    let mut next_scan = uptime_ms() + 1000;
     // Requests are served one at a time, so between passes nothing is in flight: a suspend only stops serving.
     drv::pm_take();
     loop {
@@ -332,6 +381,7 @@ fn main() -> i32 {
             wr32(m(O_READY), 0);
             let ok = hba.restart();
             hba.table(mb);
+            hba.names(mb);
             wr32(m(O_ACK), e);
             fence(SeqCst);
             if ok { wr32(m(O_READY), 1); }
@@ -347,6 +397,15 @@ fn main() -> i32 {
             fence(SeqCst);
             wr32(m(O_DONE), seq);
             work = true;
+        } else if uptime_ms() >= next_scan && rd32(m(O_READY)) == 1 {
+            // Between requests: disks plugged into or pulled from a port.
+            next_scan = uptime_ms() + 1000;
+            if hba.rescan() {
+                hba.table(mb);
+                hba.names(mb);
+                fence(SeqCst);
+                wr32(m(O_CHANGES), rd32(m(O_CHANGES)).wrapping_add(1));
+            }
         }
         loops = loops.wrapping_add(1);
         if loops % 4096 == 0 { wr32(m(O_HEARTBEAT), rd32(m(O_HEARTBEAT)).wrapping_add(1)); }

@@ -4672,6 +4672,82 @@ if os.environ.get("ONLY") == "backup":
     print_limits(); print("FAILURES:", failures) if failures else print("BACKUP SMOKE PASSED")
     sys.exit(1 if failures else 0)
 
+def sasbay_smoke():
+    """Drive bays on a SAS controller (QEMU's LSI MegaRAID SAS 2108, megasas-gen2): a disk present at boot is
+    served by the ring-3 megasas driver; disks plugged into the controller while running (device_add scsi-hd) are
+    found by the driver's disk-list scan, offered to devd, mounted, then ejected and pulled (device_del), or
+    pulled while still mounted."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"SAS bay workflow did not reach {pat!r}")
+        return m
+    env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
+    imgs = {}
+    for name, label in (("boot", "SASBOOT"), ("hot", "SASHOT")):
+        img = f"target/sasbay-{name}.img"
+        if os.path.exists(img): os.remove(img)
+        subprocess.run(f"truncate -s 32M {img} && mkfs.fat -F 16 -n {label} {img} >/dev/null", shell=True, check=True)
+        with open("target/sasbay-note.txt", "w") as f: f.write(f"on the {name} SAS disk\n")
+        subprocess.run(["mcopy", "-i", img, "target/sasbay-note.txt", "::/note.txt"], check=True, env=env)
+        imgs[name] = img
+    root = "target/sasbay-root.img"
+    with open(root, "wb") as image: image.truncate(32 * 1024 * 1024)
+    q = Qemu("sasbay", DISK=root, args=["-device", "megasas-gen2,id=sas0",
+        "-drive", f"if=none,id=sasboot,format=raw,file={imgs['boot']}",
+        "-device", "scsi-hd,bus=sas0.0,scsi-id=1,drive=sasboot,id=sasdisk1"])
+    try:
+        require(r"drivers: started megasas for \S+ LSI MegaRAID SAS controller as pid \d+", 0, 240)
+        require(r"  sas1: QEMU\s+QEMU HARDDISK\s+32 MiB \(512 B sectors, SAS target 1\), served by the ring-3 megasas driver", 0, 60)
+        require(r"storage: sas bay \S+ watched for disks arriving and leaving \(1 now\)", 0, 60)
+        require(r'vfs: mounted FAT16 "SASBOOT" sas1 at /media/sasboot', 0, 60)
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("become admin 0000", r"signed in as admin")
+        q.run("read /media/sasboot/note.txt", r"out: on the boot SAS disk")
+        q.run("put /media/sasboot/from-aurora.txt written over SAS", r"out: wrote")
+        # A disk plugged in while running: found by the driver's scan, chosen by devd, mounted, used, ejected, pulled.
+        for round in (1, 2):
+            n = q.mark()
+            q.mon(f"drive_add 0 if=none,file={imgs['hot']},format=raw,id=sashot{round}", 0.3)
+            reply = q.mon(f"device_add scsi-hd,bus=sas0.0,scsi-id=3,drive=sashot{round},id=sasdisk3", 1.0)
+            if re.search(r"(?i)error|duplicate|failed", reply): failures.append(f"round {round}: device_add refused: {reply.strip()[-200:]}")
+            require(r"storage: sas3 arrived in its bay: QEMU\s+QEMU HARDDISK\s+\(32 MiB\)", n, 30)
+            require(r"devd: sas3 \(QEMU_+QEMU_HARDDISK[^)]*, 32 MiB\) arrived in a drive bay: a SAS disk; binding sas-disk", n, 10)
+            require(r"storage: sas3 gets sas-disk \(chosen by devd\)", n, 10)
+            require(r'vfs: mounted FAT16 "SASHOT" sas3 at /media/sashot', n, 30)
+            q.run("read /media/sashot/note.txt", r"out: on the hot SAS disk")
+            q.run(f"put /media/sashot/round{round}.txt written in round {round}", r"out: wrote")
+            n = q.mark()
+            if round == 1:
+                # Ejected first: synced, then pulled.
+                q.run("eject sashot", r"out: [^\n]*synced and detached from /media/sashot")
+                q.mon("device_del sasdisk3", 1.0)
+                require(r"storage: sas3 left its bay; nothing was mounted from it", n, 30)
+            else:
+                # Pulled while mounted: its volume is dropped.
+                q.run("sync")
+                q.mon("device_del sasdisk3", 1.0)
+                require(r"storage: sas3 left its bay, /media/sashot removed", n, 30)
+            time.sleep(1)
+            q.run("read /media/sashot/note.txt", r"out: [^\n]*(no such|not found|denied)")
+        q.run("read /media/sasboot/from-aurora.txt", r"out: written over SAS")
+        if re.search(r"(?i)panic|page fault in kernel|double fault|\[fail\]", log()): failures.append("a kernel fault or [fail] line during the SAS bay test")
+    finally:
+        q.quit()
+    for img, want in ((imgs["boot"], "from-aurora.txt"), (imgs["hot"], "round1.txt")):
+        ls = subprocess.run(["mdir", "-i", img, "::/"], capture_output=True, text=True, env=env).stdout
+        if want.split(".")[0].upper() not in ls.upper() and want not in ls: failures.append(f"host: {want} missing from {img}")
+    r = subprocess.run(["fsck.fat", "-n", imgs["hot"]], capture_output=True, text=True)
+    print("host fsck.fat -n (hot SAS disk):", (r.stdout + r.stderr).strip().splitlines()[-1] if (r.stdout + r.stderr).strip() else r.returncode)
+
+if os.environ.get("ONLY") == "sasbay":
+    sasbay_smoke()
+    print_limits(); print("FAILURES:", failures) if failures else print("SAS BAY SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
 if os.environ.get("ONLY") == "hotswap":
     hotswap_smoke()
     print_limits(); print("FAILURES:", failures) if failures else print("HOT SWAP SMOKE PASSED")

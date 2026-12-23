@@ -601,6 +601,7 @@ Tested in QEMU:
   - SMART on SATA and NVMe;
   - `disk trim` on a disk opened with `discard=unmap`: the host image shrank from 2132 to 1108 KiB;
   - a damaged FAT32 volume found by `check` and fixed by `check repair`, after which `fsck.fat` finds nothing.
+- `sasbay`: a disk on QEMU's MegaRAID SAS controller was served at boot. Another disk was plugged in twice with `device_add scsi-hd`: devd chose `sas-disk` each time and the disk was mounted and written. It was ejected and pulled in one round, and pulled while still mounted in the other. The files were on the images afterwards, and `fsck.fat` was clean.
 - `hotswap`: an NVMe drive on a `pcie-root-port` was put in, used, ejected with `device_del` and put in again, twice. The files written before each eject were on the image, and `fsck.fat` was clean.
 
 ### Backups

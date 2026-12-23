@@ -10,6 +10,7 @@ extern crate alloc;
 
 mod arch;
 mod trial;
+mod ubay;
 mod ata;
 mod drivers;
 mod heap;
@@ -264,9 +265,10 @@ macro_rules! svclog {
 
 /// Signed ring-3 drivers built into the kernel image: they serve the disk the driver store and /bin live on, so
 /// they cannot come from there. Never installed into /bin; only the kernel starts them, for their device.
-static BOOT_DRIVERS: [(&str, &[u8], (u8, u8), &str); 10] = [
+static BOOT_DRIVERS: [(&str, &[u8], (u8, u8), &str); 11] = [
     ("ahci", include_bytes!("../../target/signed/ahci"), (0x01, 0x06), "AHCI SATA controller"),
     ("nvme", include_bytes!("../../target/signed/nvme"), (0x01, 0x08), "NVMe controller"),
+    ("megasas", include_bytes!("../../target/signed/megasas"), (0x01, 0x04), "LSI MegaRAID SAS controller"),
     ("hda", include_bytes!("../../target/signed/hda"), (0x04, 0x03), "HD Audio controller"),
     ("xhci", include_bytes!("../../target/signed/xhci"), (0x0C, 0x03), "xHCI USB controller"),
     ("ehci", include_bytes!("../../target/signed/ehci"), (0x0C, 0x03), "EHCI USB 2.0 controller"),
@@ -405,7 +407,10 @@ fn start_storage(drivers: &mut udrv::Drivers, pci: &mut [drivers::pci::Dev], log
             Err(e) => { log(format!("[FAIL] drivers: built-in {} refused: {}", name, e)); continue; }
         };
         for mut d in drivers.start_block(name, elf, class, desc, pci, log) {
-            if name == "nvme" {
+            if name == "megasas" {
+                d.name = format!("sas{}", d.port());
+                log(format!("[ ok ]   {}: {} {} MiB ({} B sectors, SAS target {}), served by the ring-3 megasas driver", d.name, d.model, d.mib(), d.sector, d.port()));
+            } else if name == "nvme" {
                 d.name = format!("nvme{}n1", NEXT_NVME.fetch_add(1, Ordering::Relaxed));
                 log(format!("[ ok ] NVMe {}: {} fw {}, {} MiB ({} B LBAs), served by the ring-3 nvme driver", d.name, d.model, d.firmware, d.mib(), d.sector));
             } else {
@@ -2771,6 +2776,49 @@ fn sync_usb_sticks(session: &mut Sess, epoch: u64, boot: bool) -> bool {
     changed
 }
 
+/// Disks that arrived in or left a drive bay (SATA port, SAS target) since the last call: devd chooses for each
+/// new disk (see `ubay`). True when the mounts changed.
+fn sync_bays(session: &mut Sess, epoch: u64, devd: Option<u32>, now_ms: u64) -> bool {
+    let mut changed = false;
+    for bi in 0..session.host.hw.bays.len() {
+        let (gone, fresh) = session.host.hw.bays[bi].sync();
+        for src in &gone {
+            let names = session.fs.unplug(src);
+            if names.is_empty() { klog!("[ ok ] storage: {} left its bay; nothing was mounted from it", src); }
+            for name in names { klog!("[ ok ] storage: {} left its bay, /media/{} removed", src, name); }
+            session.mounts_changed();
+            changed = true;
+        }
+        let kind = session.host.hw.bays[bi].kind;
+        for d in fresh {
+            let bytes = aurafs::BlockDevice::block_count(&d) * 4096;
+            klog!("[ ok ] storage: {} arrived in its bay: {} ({} MiB)", d.name, d.model, bytes >> 20);
+            let msg = format!("disk {} {} {} {}", d.name, kind, bytes >> 20, d.model.replace(' ', "_"));
+            if devd.is_some_and(|p| proc::kernel_send(p, msg.as_bytes())) {
+                klog!("[ ok ] storage: {} offered to devd, which chooses its driver", d.name);
+                session.host.hw.bays[bi].waiting.push((d, now_ms));
+            } else {
+                klog!("[ ok ] storage: {} gets {} (chosen by the kernel; devd is not running)", d.name, session.host.hw.bays[bi].driver());
+                mount_user_stick(session, d, epoch);
+                changed = true;
+            }
+        }
+        let driver = session.host.hw.bays[bi].driver();
+        for a in session.host.hw.bays[bi].answers(now_ms) {
+            match a {
+                ubay::Arrival::Mount(d, by) => {
+                    klog!("[ ok ] storage: {} gets {} (chosen by {})", d.name, driver, by);
+                    mount_user_stick(session, d, epoch);
+                    changed = true;
+                }
+                ubay::Arrival::Refused(d, n) => klog!("[deny] storage: devd named {} for {}, which is a {} disk; left unmounted", n, d.name, kind),
+                ubay::Arrival::Left(d) => klog!("[ ok ] storage: devd chose no driver for {}; left unmounted", d.name),
+            }
+        }
+    }
+    changed
+}
+
 /// Mounts the sticks found at boot on every USB controller.
 fn mount_usb_sticks(session: &mut Sess, epoch: u64) {
     sync_usb_sticks(session, epoch, true);
@@ -3211,6 +3259,15 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         measure::measure(measure::PCR_BOOT, &all, &format!("built-in drivers: {} signed images", BOOT_DRIVERS.len()));
         let disks = start_storage(&mut drivers, &mut hw.pci, &mut |l| klog!("{}", l));
         for (i, d) in disks.into_iter().enumerate() { probes.insert(i, hw::Probe::User(d)); }
+        // Controllers whose disks can come and go after boot, with the disks they serve now.
+        for d in hw.pci.iter() {
+            let kind = match (d.class, d.subclass) { (0x01, 0x06) => "sata", (0x01, 0x04) => "sas", _ => continue };
+            let bdf = (d.bus, d.dev, d.func);
+            if !ublk::ready(bdf) { continue; }
+            let b = ubay::Bay::new(bdf, kind);
+            klog!("[ ok ] storage: {} bay {:02x}:{:02x}.{} watched for disks arriving and leaving ({} now)", kind, bdf.0, bdf.1, bdf.2, b.disks.len());
+            hw.bays.push(b);
+        }
     }
     start_sound(&mut drivers, &mut hw, &mut |l| klog!("{}", l));
     start_usb(&mut drivers, &mut hw, &mut |l| klog!("{}", l));
@@ -3381,6 +3438,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         let devd = proc::init_service("devd");
         let now_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
         for x in session.s.host.hw.usb.iter_mut() { for l in x.matching(devd, now_ms) { klog!("{}", l); } }
+        if sync_bays(&mut session.s, rtc::read().epoch(), devd, now_ms) { redraw = Redraw::Full; }
         if trial::pending() {
             if let Some(l) = trial::check(&mut session.s.fs, now_ms, FIRST_FRAME_MS.load(Ordering::Relaxed)) { klog!("{}", l); }
         }

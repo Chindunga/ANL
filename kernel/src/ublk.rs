@@ -51,6 +51,7 @@ pub struct UserBlock {
     pub name: String,
 }
 
+pub fn rd32_at(b: u64, o: usize) -> u32 { rd32(b, o) }
 fn rd32(b: u64, o: usize) -> u32 { unsafe { core::ptr::read_volatile((b + o as u64) as *const u32) } }
 fn wr32(b: u64, o: usize, v: u32) { unsafe { core::ptr::write_volatile((b + o as u64) as *mut u32, v) } }
 fn rd64(b: u64, o: usize) -> u64 { rd32(b, o) as u64 | (rd32(b, o + 4) as u64) << 32 }

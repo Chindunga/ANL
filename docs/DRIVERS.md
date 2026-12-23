@@ -382,12 +382,51 @@ Limits:
 
 - Requests are polled, one at a time per controller, so there is no command
   queueing (NCQ).
-- SATA port hot plug is not handled.
+- SATA port hot plug is handled but untested: about once a second while idle
+  the driver reads each port's link state. A disk that lost its link leaves
+  its table entry, a new link gets a free entry (the other disks keep theirs),
+  and the kernel unmounts or mounts it (see "Drive bays" below). It needs a
+  hot-plug-capable port on real hardware. QEMU's AHCI cannot hot-plug disks,
+  so no suite covers it. A port holding something other than an ATA disk is
+  not probed again until its link drops.
 - On a machine with one CPU, the driver runs only when the timer preempts the
   waiting kernel, so each request costs at least one 10 ms tick.
 - The file systems are still in the kernel, so the kernel still sees every
   block; what moved out is the code that programs the controller and parses
   its replies.
+
+## MegaRAID SAS (storage, ring 3)
+
+`userland/src/bin/megasas.rs` drives LSI MegaRAID SAS controllers through their MFI interface (class 01:04,
+vendor 1000, devices 0060 for the SAS 1078 and 0078/0079 for the SAS 2108), built into the kernel image like
+the AHCI and NVMe drivers and served through the same `blk` mailbox. The driver brings the firmware to READY,
+hands it a reply queue (MFI INIT), and sends SCSI commands straight to each physical disk (MFI PD SCSI I/O):
+INQUIRY, READ CAPACITY (16), READ and WRITE (16), and SYNCHRONIZE CACHE. Disks are named `sas<target>`.
+Completion is polled through each frame's status byte; no interrupts.
+
+About once a second while idle the driver reads the controller's physical-disk list (DCMD PD GET LIST) again.
+A disk that appears is set up in a free table entry, and one that is gone leaves its entry empty. The kernel
+then asks devd and mounts the disk, or drops its volumes (see "Drive bays").
+
+Limits: logical drives (RAID volumes) are not served, and firmware with a RAID personality may refuse I/O to
+disks it does not expose to the host (JBOD). The controller's event notices (AEN) are not used; the list is
+polled, because QEMU's model sends none. There is no TRIM (UNMAP) or SMART. Tested in the `sasbay` suite, on
+QEMU's `megasas-gen2`. The SAS 1078 path (BAR 0, outbound message register) and real cards are untested.
+
+## Drive bays (disk hot plug on SATA and SAS)
+
+`kernel/src/ubay.rs` watches every SATA and SAS controller after boot. Its driver raises the mailbox's change
+counter (`blk::O_CHANGES`) when its disk table changes, and the kernel compares the table with the disks it
+knows.
+
+- A disk that left has its volumes dropped. Run `eject <volume>` first: it syncs and detaches the volume,
+  as for a USB stick.
+- A disk that arrived is offered to devd (`disk <name> <bus> <MiB> <model>`). devd answers
+  `bind <name> sata-disk | sas-disk` or `none`. The kernel checks the name against the controller's kind and
+  mounts the disk. Without devd, or after 10 s of silence, the kernel mounts it itself.
+
+The `sasbay` suite covers a disk present at boot, a disk plugged in, ejected and pulled, and a disk pulled
+while still mounted.
 
 ## NVMe (storage, ring 3)
 

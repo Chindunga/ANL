@@ -818,7 +818,7 @@ impl Drivers {
         crate::serial::write_line(&format!("[ ok ] drivers: {} ({}) interrupt: {}", d.dev.slot(), d.entry.name,
             match irqs.mode { crate::uirq::Mode::None => String::from("none available, the driver polls"), m => format!("{}, wakes pid {}", m.label(), pid) }));
         let g = Grant { pid, bus: d.dev.bus, dev: d.dev.dev, func: d.dev.func, vendor: d.dev.vendor, device: d.dev.device, irq: d.dev.irq, bars, display: d.dev.class == 3, nic: d.dev.class == 2, mailbox: None,
-            blk: (d.dev.class == 1 && matches!(d.dev.subclass, 6 | 8)) || (d.dev.class, d.dev.subclass) == (0x0C, 3),
+            blk: (d.dev.class == 1 && matches!(d.dev.subclass, 4 | 6 | 8)) || (d.dev.class, d.dev.subclass) == (0x0C, 3),
             snd: (d.dev.class, d.dev.subclass) == (4, 3), usb: (d.dev.class, d.dev.subclass) == (0x0C, 3), usb_box: None, ps2: false, chr: false, irqs, probe_base: None };
         without_interrupts(|| GRANTS.lock().push(g));
         proc::release(pid);

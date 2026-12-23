@@ -137,3 +137,8 @@ the port daemons itself.
      driver itself. USB storage mounts on arrival; `eject` syncs and detaches a volume before it is pulled.
      usb-printer sets up the printer's bulk pipe only: there is no print path yet, and QEMU has no USB printer
      to test one with. Tested in the main suite (boot 8: a stick, a keyboard and a mouse plugged in).
+   - *devd matches disks in drive bays* (done). When a SATA port or a SAS target gains a disk after boot,
+     the kernel sends devd `disk <name> <bus> <MiB> <model>`, and devd answers `bind <name> sata-disk` or
+     `sas-disk` (or `none`). The kernel checks the name against the controller and mounts the disk. See
+     DRIVERS.md, "Drive bays". Tested on SAS in the `sasbay` suite; SATA hot plug is untested, because QEMU
+     cannot hot-plug AHCI disks.

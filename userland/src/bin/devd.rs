@@ -44,6 +44,24 @@ const USB: &[((u8, u8, u8), &str, &str)] = &[
     ((7, 1, 0xFF), "usb-printer", "printer"),
 ];
 
+/// Disk drivers for drive bays (the bus a disk arrived on): which one serves it. The kernel checks the name
+/// against the controller before it mounts the disk.
+const BAYS: &[(&str, &str, &str)] = &[("sata", "sata-disk", "SATA disk"), ("sas", "sas-disk", "SAS disk")];
+
+/// The answer for a disk that arrived in a drive bay (`key` is its name, e.g. sas3).
+fn disk(key: &str, bus: &str, mib: &str, model: &str) {
+    match BAYS.iter().find(|b| b.0 == bus) {
+        Some((_, drv, what)) => {
+            Line::new().s("devd: ").s(key).s(" (").s(model).s(", ").s(mib).s(" MiB) arrived in a drive bay: a ").s(what).s("; binding ").s(drv).say();
+            Line::new().s("devd: bind ").s(key).s(" ").s(drv).say();
+        }
+        None => {
+            Line::new().s("devd: ").s(key).s(" arrived on bus ").s(bus).s(", which has no disk driver").say();
+            Line::new().s("devd: none ").s(key).say();
+        }
+    }
+}
+
 /// The answer for a USB device that appeared at `key` (controller and port path).
 fn usb(key: &str, ids: &str, class: &str) {
     let c = (class.len() == 6).then(|| Some((hex2(&class[0..2])?, hex2(&class[2..4])?, hex2(&class[4..6])?))).flatten();
@@ -98,6 +116,11 @@ fn main() -> i32 {
         if from != 0 { continue; }
         let Ok(t) = core::str::from_utf8(msg) else { continue };
         let mut w = t.split(' ');
+        if t.starts_with("disk ") {
+            let _ = w.next();
+            if let (Some(key), Some(bus), Some(mib), Some(model)) = (w.next(), w.next(), w.next(), w.next()) { disk(key, bus, mib, model); }
+            continue;
+        }
         if t.starts_with("usb ") {
             let _ = w.next();
             if let (Some(key), Some(ids), Some(class)) = (w.next(), w.next(), w.next()) { usb(key, ids, class); }
