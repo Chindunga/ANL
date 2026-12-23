@@ -336,6 +336,26 @@ fn extend(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
     let ti = d.wins.iter().position(|w| w.app == aurora_gfx::App::Terminal).unwrap();
     let r = d.wins[ti].r;
     check(r.y >= 0.0 && r.y + 60.0 <= 800.0, &format!("taking it away brings the window back (y={})", r.y));
+    // Three extended outputs: one left of the primary, one above it, one right of the one above.
+    {
+        use aurora_gfx::desktop::Out;
+        let outs = [Out { w: 1024, h: 768, side: Side::Left, of: 0 }, Out { w: 800, h: 600, side: Side::Above, of: 0 }, Out { w: 640, h: 480, side: Side::Right, of: 2 }];
+        check(d.set_outputs(&outs).is_ok(), "three extended outputs are accepted");
+        d.render();
+        check(d.back().w == 1280 + 1024 + 800 + 640, &format!("the canvas holds all four outputs side by side ({})", d.back().w));
+        check(d.bounds() == (-1024, -600, 1440, 800), &format!("the desktop spans them all ({:?})", d.bounds()));
+        d.handle(Event::Pointer { x: 1400, y: -300 }, s);
+        check(d.cursor == (1400, -300), &format!("the pointer reaches the third output ({:?})", d.cursor));
+        d.handle(Event::Pointer { x: -500, y: -300 }, s);
+        check(d.cursor.0 >= -1024 && (d.cursor.1 >= 0 || d.cursor.0 >= 0), &format!("the pointer stays off the gap above the left output ({:?})", d.cursor));
+        save(d.back(), "extended-three");
+        let bad_outs = [Out { w: 1024, h: 768, side: Side::Left, of: 0 }, Out { w: 800, h: 600, side: Side::Left, of: 0 }];
+        check(d.set_outputs(&bad_outs).is_err() && d.outputs().len() == 3, "an output that would overlap another is refused, and nothing changes");
+        check(d.set_outputs(&[Out { w: 800, h: 600, side: Side::Right, of: 2 }]).is_err(), "an output beside a later one is refused");
+        d.set_outputs(&[]).unwrap();
+        d.render();
+        check(d.back().w == 1280 && d.wins.iter().all(|w| w.r.x + 80.0 <= 1280.0 && w.r.x + w.r.w >= 80.0), "taking them away brings every window back");
+    }
     // Locked, with the output on either side: the sign-in screen is on the primary output, the other is dark.
     for side in [Side::Right, Side::Left, Side::Above, Side::Below] {
         let left = side == Side::Left;

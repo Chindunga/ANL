@@ -8,7 +8,7 @@
 use crate::sysui::{self, SoftState};
 use crate::apps::{self, FilesState, NotesState, PlayerState, SettingsState, TermState, PROMPT};
 use crate::canvas::{sd_rrect, Canvas, Color};
-use crate::compositor::{clamp_to_outputs, desk_region, Compositor, Fold, Scene, Side, WinLayer};
+use crate::compositor::{clamp_to_parts, desk_region, Compositor, Fold, Part, Scene, Side, WinLayer, MAX_EXT};
 use crate::damage::Region;
 use crate::chrome::{self, BarInfo, FindView, ShelfItem, Sprite};
 use crate::lock::{self, LockState, Toast};
@@ -190,6 +190,34 @@ const CORNER: f32 = 16.0;
 const MIN_W: f32 = 380.0;
 const MIN_H: f32 = 260.0;
 
+/// An extended output: its size, and where it stands: on `side` of output `of` (0 the primary, k the k-th
+/// extended one, which must come earlier in the list).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Out { pub w: usize, pub h: usize, pub side: Side, pub of: u8 }
+
+/// Where `outs` stand beside a primary `w` x `h` output: each one's desktop rectangle, touching the output it is
+/// placed beside, and its canvas column (side by side right of the primary, in list order). Err names the first
+/// output that refers to a later one or would overlap another.
+pub fn place_outputs(w: usize, h: usize, outs: &[Out]) -> Result<Vec<Part>, String> {
+    let mut rects: Vec<(i32, i32, i32, i32)> = vec![(0, 0, w as i32, h as i32)];
+    let mut parts = Vec::new();
+    let mut cx = w as i32;
+    for (k, o) in outs.iter().enumerate() {
+        let n = k + 1;
+        let Some(&(bx, by, bw, bh)) = rects.get(o.of as usize) else { return Err(format!("output {} cannot stand beside output {}, which comes later", n, o.of)) };
+        let (ow, oh) = (o.w as i32, o.h as i32);
+        let (ex, ey) = match o.side { Side::Right => (bx + bw, by), Side::Left => (bx - ow, by), Side::Above => (bx, by - oh), Side::Below => (bx, by + bh) };
+        if let Some(i) = rects.iter().position(|r| ex < r.0 + r.2 && r.0 < ex + ow && ey < r.1 + r.3 && r.1 < ey + oh) {
+            return Err(format!("output {} {} {} would overlap {}", n, o.side.words(), if o.of == 0 { String::from("the primary") } else { format!("output {}", o.of) },
+                if i == 0 { String::from("the primary") } else { format!("output {}", i) }));
+        }
+        rects.push((ex, ey, ow, oh));
+        parts.push(Part { ex, ey, w: ow, h: oh, cx });
+        cx += ow;
+    }
+    Ok(parts)
+}
+
 pub struct Desktop {
     prof: [u64; 4],
     /// The window bodies the last `render` drew again, for the same note.
@@ -199,12 +227,11 @@ pub struct Desktop {
     pub fonts: Fonts,
     wall: Canvas,
     wall_kind: usize,
-    /// Extended display (docs/GRAPHICS.md): the second output's size, 0 x 0 without one. It lies right of the
-    /// primary output; `w` and `h` stay the primary's, which the bar, the Dock and centred sheets use, while the
-    /// compositor, the pointer and window moves span both.
-    ext: (usize, usize),
-    /// The extended output lies left of the primary one (desktop x then runs from `-ext.0` to `w`).
-    ext_side: Side,
+    /// Extended outputs (docs/GRAPHICS.md), as asked, and where they stand: their desktop rectangles and canvas
+    /// columns. `w` and `h` stay the primary's, which the bar, the Dock and centred sheets use, while the
+    /// compositor, the pointer and window moves span every output.
+    outs: Vec<Out>,
+    parts: Vec<Part>,
     /// The wallpaper across both outputs while one is extended (the primary's part is `wall`).
     wall_full: Option<Canvas>,
     /// Surfaces, damage and composition.
@@ -351,7 +378,7 @@ impl Desktop {
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), switcher: None, file_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, ext: (0, 0), ext_side: Side::Right, wall_full: None, accent, clock,
+            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), switcher: None, file_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
             files: FilesState { path: home.clone(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new() },
             notes: NotesState { path: String::new(), text: String::new(), note: String::new(), scroll: 0 },
@@ -598,67 +625,69 @@ impl Desktop {
     /// The frame to present.
     pub fn back(&self) -> &Canvas { &self.comp.back }
 
-    /// Width of the whole desktop: the primary output and, right of it, an extended one.
-    pub fn total_w(&self) -> usize { self.w + self.ext.0 }
+    /// Width of the canvas: the primary output and, right of it, every extended one.
+    pub fn total_w(&self) -> usize { self.w + self.parts.iter().map(|p| p.w as usize).sum::<usize>() }
 
-    /// The desktop's bounds: the box around the primary output and the extended one, (x0, y0, x1, y1).
+    /// The desktop's bounds: the box around every output, (x0, y0, x1, y1).
     pub fn bounds(&self) -> (i32, i32, i32, i32) {
-        let (w, h) = (self.w as i32, self.h as i32);
-        let (w2, h2) = (self.ext.0 as i32, self.ext.1 as i32);
-        if w2 == 0 { return (0, 0, w, h); }
-        let (ex, ey) = self.ext_side.origin(w, h, w2, h2);
-        (ex.min(0), ey.min(0), (ex + w2).max(w), (ey + h2).max(h))
+        self.parts.iter().fold((0, 0, self.w as i32, self.h as i32), |b, p| (b.0.min(p.ex), b.1.min(p.ey), b.2.max(p.ex + p.w), b.3.max(p.ey + p.h)))
     }
 
     /// Desktop x the pointer and windows may reach: from `.0` up to (not including) `.1`.
     pub fn x_range(&self) -> (i32, i32) { let b = self.bounds(); (b.0, b.2) }
 
     /// A desktop point moved onto the nearest output.
-    pub fn onto_outputs(&self, x: i32, y: i32) -> (i32, i32) {
-        clamp_to_outputs(x, y, self.w as i32, self.h as i32, self.ext_side, self.ext.0 as i32, self.ext.1 as i32)
+    pub fn onto_outputs(&self, x: i32, y: i32) -> (i32, i32) { clamp_to_parts(x, y, self.w as i32, self.h as i32, &self.parts) }
+
+    /// Where the first extended output stands.
+    pub fn extended_side(&self) -> Side { self.outs.first().map_or(Side::Right, |o| o.side) }
+    /// Whether the first extended output is left of the primary one.
+    pub fn extended_left(&self) -> bool { self.extended_side() == Side::Left }
+
+    /// Size of the first extended output (0 x 0: none).
+    pub fn extended(&self) -> (usize, usize) { self.outs.first().map_or((0, 0), |o| (o.w, o.h)) }
+    /// The extended outputs, as set.
+    pub fn outputs(&self) -> &[Out] { &self.outs }
+    /// Their desktop rectangles and canvas columns.
+    pub fn output_parts(&self) -> &[Part] { &self.parts }
+
+    /// Adds an extended output `w2` x `h2` on `side` of the primary one, or (0 x 0) takes them away.
+    pub fn set_extended(&mut self, w2: usize, h2: usize, side: Side) {
+        let outs: &[Out] = if w2 == 0 || h2 == 0 { &[] } else { &[Out { w: w2, h: h2, side, of: 0 }] };
+        let _ = self.set_outputs(outs);
     }
 
-    /// Where the extended output stands.
-    pub fn extended_side(&self) -> Side { self.ext_side }
-    /// Whether the extended output is left of the primary one.
-    pub fn extended_left(&self) -> bool { self.ext_side == Side::Left }
-
-    /// Size of the extended output (0 x 0: none).
-    pub fn extended(&self) -> (usize, usize) { self.ext }
-
-    /// Adds an extended output `w2` x `h2` on `side` of the primary one, or (0 x 0) takes it away. The
-    /// compositor and the wallpaper grow to hold it; windows left on an output that went away come back onto
-    /// the primary one, and so does the pointer.
-    pub fn set_extended(&mut self, w2: usize, h2: usize, side: Side) {
-        let (w2, h2) = if w2 == 0 || h2 == 0 { (0, 0) } else { (w2, h2.min(self.h)) };
-        let side = if w2 > 0 { side } else { Side::Right };
-        if self.ext == (w2, h2) && self.ext_side == side { return; }
-        // Windows on the extended output stay on it when it changes side or size: they keep their place
-        // relative to its origin.
+    /// Sets the extended outputs (at most `MAX_EXT`), each on a side of the primary or of an earlier one. The
+    /// compositor and the wallpaper grow to hold them; windows on an output that moves move with it, windows
+    /// left where no output is any more come back onto one, and so does the pointer. A layout in which an
+    /// output would overlap another, or stand beside one that comes later, is refused (nothing changes).
+    pub fn set_outputs(&mut self, outs: &[Out]) -> Result<(), String> {
+        let outs: Vec<Out> = outs.iter().filter(|o| o.w > 0 && o.h > 0).map(|o| Out { h: o.h.min(self.h), ..*o }).collect();
+        if outs.len() > MAX_EXT { return Err(format!("at most {} extended outputs", MAX_EXT)); }
+        let parts = place_outputs(self.w, self.h, &outs)?;
+        if outs == self.outs { return Ok(()); }
+        // Windows on an extended output stay on it when it moves: they keep their place relative to its origin.
         let before: Vec<(f32, f32)> = self.wins.iter().map(|w| (w.r.x, w.r.y)).collect();
         let (w, h) = (self.w as i32, self.h as i32);
-        if self.ext.0 > 0 && w2 > 0 {
-            let (ow2, oh2) = (self.ext.0 as i32, self.ext.1 as i32);
-            let (ox, oy) = self.ext_side.origin(w, h, ow2, oh2);
-            let (nx, ny) = side.origin(w, h, w2 as i32, h2 as i32);
-            for win in self.wins.iter_mut() {
-                let (cx, cy) = ((win.r.x + win.r.w / 2.0) as i32, (win.r.y + 12.0) as i32);
-                let on_primary = cx >= 0 && cx < w && cy >= 0 && cy < h;
-                if !on_primary && cx >= ox && cx < ox + ow2 && cy >= oy && cy < oy + oh2 {
-                    win.r.x += (nx - ox) as f32;
-                    win.r.y += (ny - oy) as f32;
+        for win in self.wins.iter_mut() {
+            let (cx, cy) = ((win.r.x + win.r.w / 2.0) as i32, (win.r.y + 12.0) as i32);
+            if cx >= 0 && cx < w && cy >= 0 && cy < h { continue; }
+            if let Some(k) = self.parts.iter().position(|p| p.reaches(cx, cy, cx + 1, cy + 1)) {
+                if let Some(n) = parts.get(k) {
+                    win.r.x += (n.ex - self.parts[k].ex) as f32;
+                    win.r.y += (n.ey - self.parts[k].ey) as f32;
                 }
             }
         }
-        self.ext = (w2, h2);
-        self.ext_side = side;
+        self.outs = outs;
+        self.parts = parts;
         let verify = self.comp.verify;
-        self.comp = Compositor::new(self.w + w2, self.h);
+        self.comp = Compositor::new(self.total_w(), self.h);
         self.comp.verify = verify;
-        self.comp.fold = (w2 > 0 && side != Side::Right).then(|| Fold::new(side, w, h, w2 as i32, h2 as i32));
+        self.comp.fold = Fold::of(w, h, &self.parts).filter(|f| !f.flat());
         self.make_wall_full();
         self.apply_fx();
-        if w2 == 0 {
+        if self.parts.is_empty() {
             let (wf, hf) = (self.w as f32, self.h as f32);
             for win in self.wins.iter_mut() {
                 if win.r.x + 80.0 > wf { win.r.x = (wf - win.r.w).max(0.0); }
@@ -676,12 +705,28 @@ impl Desktop {
                 if win.r.y < top { win.r.y = top; }
                 if win.r.y + 60.0 > y1 as f32 { win.r.y = (y1 as f32 - win.r.h).max(top); }
             }
+            // A window whose title bar is on no output (the gaps of an L-shaped desktop) goes onto the nearest one.
+            let parts = self.parts.clone();
+            for win in self.wins.iter_mut() {
+                let (cx, cy) = ((win.r.x + win.r.w / 2.0) as i32, (win.r.y + 12.0) as i32);
+                let (nx, ny) = clamp_to_parts(cx, cy, w, h, &parts);
+                win.r.x += (nx - cx) as f32;
+                win.r.y += (ny - cy) as f32;
+            }
             let (bw, bh) = ((x1 - x0) as usize, (y1 - y0) as usize);
-            match side {
-                Side::Left => self.trace.push(format!("wm: desktop extended to {}x{} (second output {}x{} left of the primary, x={}..0)", bw, bh, w2, h2, -(w2 as i32))),
-                Side::Right => self.trace.push(format!("wm: desktop extended to {}x{} (second output {}x{} at x={})", bw, bh, w2, h2, self.w)),
-                Side::Above => self.trace.push(format!("wm: desktop extended to {}x{} (second output {}x{} above the primary, y={}..0)", bw, bh, w2, h2, -(h2 as i32))),
-                Side::Below => self.trace.push(format!("wm: desktop extended to {}x{} (second output {}x{} below the primary, y={}..{})", bw, bh, w2, h2, self.h, self.h + h2)),
+            let o = self.outs[0];
+            let (w2, h2) = (o.w, o.h);
+            if self.outs.len() == 1 {
+                match o.side {
+                    Side::Left => self.trace.push(format!("wm: desktop extended to {}x{} (second output {}x{} left of the primary, x={}..0)", bw, bh, w2, h2, -(w2 as i32))),
+                    Side::Right => self.trace.push(format!("wm: desktop extended to {}x{} (second output {}x{} at x={})", bw, bh, w2, h2, self.w)),
+                    Side::Above => self.trace.push(format!("wm: desktop extended to {}x{} (second output {}x{} above the primary, y={}..0)", bw, bh, w2, h2, -(h2 as i32))),
+                    Side::Below => self.trace.push(format!("wm: desktop extended to {}x{} (second output {}x{} below the primary, y={}..{})", bw, bh, w2, h2, self.h, self.h + h2)),
+                }
+            } else {
+                let list: Vec<String> = self.outs.iter().zip(&self.parts).map(|(o, p)| format!("{}x{} {} {} at {},{}", o.w, o.h, o.side.words(),
+                    if o.of == 0 { String::from("the primary") } else { format!("output {}", o.of) }, p.ex, p.ey)).collect();
+                self.trace.push(format!("wm: desktop extended to {}x{} ({} extended outputs: {})", bw, bh, self.outs.len(), list.join("; ")));
             }
         }
         self.cursor = self.onto_outputs(self.cursor.0, self.cursor.1);
@@ -693,18 +738,25 @@ impl Desktop {
         }
         self.saved_at = None;
         self.comp.recompose_all();
+        Ok(())
     }
 
-    /// The wallpaper across both outputs: the primary's beside the same picture made at the second output's
-    /// size (below its height, the rest of the canvas is never shown).
+    /// The wallpaper across every output: the primary's beside the same picture made at each extended
+    /// output's size, in its canvas column (below an output's height, the canvas is never shown).
     fn make_wall_full(&mut self) {
-        if self.ext.0 == 0 { self.wall_full = None; return; }
-        let right = chrome::wallpaper_kind(self.wall_kind, self.ext.0, self.h);
-        let mut full = Canvas::new(self.w + self.ext.0, self.h, 0);
+        if self.parts.is_empty() { self.wall_full = None; return; }
+        let mut full = Canvas::new(self.total_w(), self.h, 0);
         for y in 0..self.h {
             let row = y * full.w;
             full.px[row..row + self.w].copy_from_slice(&self.wall.px[y * self.w..(y + 1) * self.w]);
-            full.px[row + self.w..row + full.w].copy_from_slice(&right.px[y * right.w..(y + 1) * right.w]);
+        }
+        for p in &self.parts {
+            let (pw, cx) = (p.w as usize, p.cx as usize);
+            let pic = chrome::wallpaper_kind(self.wall_kind, pw, self.h);
+            for y in 0..self.h {
+                let row = y * full.w;
+                full.px[row + cx..row + cx + pw].copy_from_slice(&pic.px[y * pic.w..(y + 1) * pic.w]);
+            }
         }
         self.wall_full = Some(full);
     }
@@ -3267,7 +3319,7 @@ impl Desktop {
         if let Some(l) = self.locked.as_mut() {
             if l.pending { l.shown = true; }
             if self.lock_bg.is_none() { self.lock_bg = Some(lock::backdrop(&self.wall)); }
-            if self.ext.0 == 0 {
+            if self.parts.is_empty() {
                 lock::render(&mut self.comp.back, &mut self.fonts, self.lock_bg.as_ref().unwrap(), self.locked.as_ref().unwrap(), &self.clock, self.accent);
             } else {
                 // The sign-in screen is laid out on the primary output; the extended one goes dark, so no
@@ -3361,7 +3413,8 @@ impl Desktop {
 
     /// The highest a window's top may go: below the menu bar, or onto an extended output above.
     fn top_limit(&self) -> f32 {
-        if self.ext.0 > 0 && self.ext_side == Side::Above { -(self.ext.1 as f32) } else { BAR_H + 4.0 }
+        let y0 = self.bounds().1;
+        if y0 < 0 { y0 as f32 } else { BAR_H + 4.0 }
     }
 
     fn draw_cursor(&mut self) {

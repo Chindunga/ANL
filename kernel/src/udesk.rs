@@ -361,6 +361,17 @@ impl Screen {
     pub fn set_extended(&mut self, w: u32, h: u32, side: aurora_gfx::compositor::Side, p: &mut dyn Provider) {
         match self { Screen::Local(d) => d.set_extended(w as usize, h as usize, side), _ => { self.go(Cmd::Extend { w, h, side: side.as_u8() }, p); } }
     }
+    /// Every extended output: (width, height, side, beside which; 0 the primary). A layout the desktop refuses
+    /// leaves the outputs as they were (it logs why).
+    pub fn set_outputs(&mut self, list: &[(u32, u32, u8, u8)], p: &mut dyn Provider) {
+        match self {
+            Screen::Local(d) => {
+                let outs: Vec<aurora_gfx::desktop::Out> = list.iter().map(|o| aurora_gfx::desktop::Out { w: o.0 as usize, h: o.1 as usize, side: aurora_gfx::compositor::Side::from_u8(o.2), of: o.3 }).collect();
+                if let Err(e) = d.set_outputs(&outs) { d.trace.push(alloc::format!("wm: display layout refused: {}", e)); }
+            }
+            _ => { self.go(Cmd::Outputs(list.to_vec()), p); }
+        }
+    }
     /// Pointer and magnifier from the desktop this one replaces, and the extended display it showed on.
     pub fn carry(&mut self, cursor: (i32, i32), zoom: u32, p: &mut dyn Provider) {
         let (_, ew, eh) = without_interrupts(|| *crate::video::EXT.lock());

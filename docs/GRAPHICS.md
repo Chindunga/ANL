@@ -252,8 +252,12 @@ The rules are in one pure module, `gfx/src/surfspec.rs`, which the kernel uses a
    holds up to three `Part`s, each with its desktop rectangle and its canvas column, and folds windows, the
    pointer sprite and damage for all of them (host test `two_extended_outputs_fold_side_by_side`;
    `clamp_to_parts` keeps the pointer on an output). The desktop, the kernel's scan-out and devd still drive
-   one extended output. Next: the desktop keeps a list of outputs and places each relative to another
-   (step 2); the kernel scans each out from its canvas column and devd keeps a choice per output (step 3);
+   one extended output. Step 2 (done): the desktop keeps a list of up to three outputs (`Desktop::set_outputs`,
+   `desktop::Out`), each on a side of the primary or of an earlier one; `place_outputs` works out where each
+   stands and refuses a layout in which one would overlap another or stand beside a later one, and nothing
+   changes then. Windows on an output that moves go with it; the pointer and windows stay on the outputs
+   (the gaps of an L-shaped desktop included). deskipc `Outputs` (tag 29) carries the list; the preview's
+   `extend` scenario checks three outputs and both refusals. Next: the kernel scans each out from its canvas column and devd keeps a choice per output (step 3);
    the `monitors` suite with three monitors (step 4).
 
    6. Step 3: monitors connected at start-up are offered to devd as well (the kernel holds them until devd
