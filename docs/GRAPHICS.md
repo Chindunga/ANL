@@ -248,6 +248,14 @@ The rules are in one pure module, `gfx/src/surfspec.rs`, which the kernel uses a
       dark. Every other suite keeps the 1280x800 primary output. Monitors present at boot are still
       mirrored by the driver's start-up (`boot10`).
 
+   Toward more than one extended output (2026-12-23, step 1 of the plan below): the compositor's `Fold` now
+   holds up to three `Part`s, each with its desktop rectangle and its canvas column, and folds windows, the
+   pointer sprite and damage for all of them (host test `two_extended_outputs_fold_side_by_side`;
+   `clamp_to_parts` keeps the pointer on an output). The desktop, the kernel's scan-out and devd still drive
+   one extended output. Next: the desktop keeps a list of outputs and places each relative to another
+   (step 2); the kernel scans each out from its canvas column and devd keeps a choice per output (step 3);
+   the `monitors` suite with three monitors (step 4).
+
    6. Step 3: monitors connected at start-up are offered to devd as well (the kernel holds them until devd
       runs), so they extend the desktop by default instead of staying mirrored. `display <output>
       extend|mirror|dark` switches an output's role while it runs; devd keeps the choice for that output.

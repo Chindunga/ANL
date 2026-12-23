@@ -3383,9 +3383,11 @@ impl Desktop {
                 // Each output's part of the sprite (it may sit across the edge between them).
                 let h = self.h;
                 let (sw_i, sh_i) = (sw as i32, sh as i32);
-                if f.reaches_ext(ox, oy, ox + sw_i, oy + sh_i) {
-                    let (dx, dy) = f.shift();
-                    self.comp.back.set_clip(Some((f.w as usize, 0, (f.w + f.w2) as usize, (f.h2 as usize).min(h))));
+                for p in f.parts() {
+                    if !p.reaches(ox, oy, ox + sw_i, oy + sh_i) { continue; }
+                    let (dx, dy) = p.shift();
+                    let c = p.canvas();
+                    self.comp.back.set_clip(Some((c.0 as usize, 0, c.2 as usize, (c.3 as usize).min(h))));
                     self.comp.back.draw_sprite(&self.sprite.px, &self.sprite.alpha, sw, ox + dx, oy + dy);
                 }
                 if ox < f.w && ox + sw_i > 0 && oy < f.h && oy + sh_i > 0 {
