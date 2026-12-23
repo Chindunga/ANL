@@ -27,6 +27,11 @@ const MAP_LIMIT_PAGES: u64 = 32768;
 const OPEN_WAIT_MS: u64 = 5_000;
 const PARSE_WAIT_MS: u64 = 60_000;
 
+/// A desktop pass this soon after the one before is calm: the next picture can be taken in time.
+const CALM_MS: u64 = 150;
+/// The longest the sound waits for a calm pass after the file turned out readable.
+const START_HOLD_MS: u64 = 1500;
+
 /// What the event loop hands to the desktop after one step.
 /// `frame`: the newest picture, still in `mediad`'s slot: (address there, width, height). It is copied straight
 /// to where it is shown (see `udesk::Screen::media_tick`), then handed back with [`Playback::release`].
@@ -65,6 +70,10 @@ pub struct Playback {
     opening: Option<u64>,
     /// Set by the step in which the file turned out readable: the caller hands the details to the desktop.
     opened: bool,
+    /// When the file turned out readable (ms; 0 before): the sound waits for a calm desktop pass after it.
+    opened_at: u64,
+    /// The sound has started (or may start) on its own: no more holding.
+    started: bool,
     /// Size of the file handed over, in bytes (for the log).
     pub size: usize,
 }
@@ -107,7 +116,7 @@ impl Playback {
         let mut pb = Playback { path: String::from(path), pid, ctl: 0, playing: false, ended: false, log: Vec::new(), error: None,
             audio_failed: false, video: String::new(), audio: String::new(), dur_ms: 0, flags: 0, presented: 0, dropped: 0, pos_ms: 0,
             frame_seen: 0, log_seen: 0, levels_seen: 0, sink_seen: 0, cmd_seq: 0, toggles: 0, asked: false, ring_rd: 0, last_step: 0, gap_notes: 0, gone: false,
-            opening: None, opened: false, size: file.len() };
+            opening: None, opened: false, opened_at: 0, started: false, size: file.len() };
         // The path as mediad names the file in its log lines (the end of it, if it is too long for one message).
         let name = path.as_bytes();
         let name = &name[name.len().saturating_sub(sysabi::MSG_MAX - 9)..];
@@ -197,7 +206,7 @@ impl Playback {
         if self.opening.is_some() {
             match self.poll_open() {
                 None => return idle,
-                Some(Ok(())) => { self.opened = true; self.last_step = 0; }
+                Some(Ok(())) => { self.opened = true; self.opened_at = now_ms.max(1); self.last_step = 0; }
                 Some(Err(e)) => {
                     self.log.push(format!("player: cannot open {}: {}", self.path, e));
                     self.error = Some(e);
@@ -206,6 +215,7 @@ impl Playback {
                 }
             }
         }
+        let gap = if self.last_step == 0 { u64::MAX } else { now_ms.saturating_sub(self.last_step) };
         if self.playing && self.last_step != 0 && now_ms - self.last_step > 80 && self.gap_notes < 6 {
             self.gap_notes += 1;
             self.log.push(format!("player: {} ms between two passes of the desktop loop", now_ms - self.last_step));
@@ -224,9 +234,17 @@ impl Playback {
         if let Some(h) = hda.as_deref_mut() { self.move_sound(h, c.ring_wr, c.ring_addr); }
         let t1 = crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
         if (t1 - t0) * 10 > 40 && self.gap_notes < 6 { self.gap_notes += 1; self.log.push(format!("player: moving sound to the card took {} ms", (t1 - t0) * 10)); }
-        // In the step that found the file readable, the desktop has yet to draw its details (a slow frame): the
-        // sound, and with it the clock, starts on the next step, after that frame, so no picture falls due behind it.
-        let hold = self.opened && c.sink_op == ipc::SINK_START;
+        // After the file turned out readable, the desktop draws the Player's details, its window and whatever else
+        // changed (two to four slow frames under emulation). The sound, and with it the clock, starts in the first
+        // calm pass after them (one that came within `CALM_MS` of the one before), so no picture falls due while
+        // the desktop cannot take it; at most `START_HOLD_MS` after opening, however busy the desktop stays.
+        let hold = c.sink_op == ipc::SINK_START && !self.started && self.opened_at != 0
+            && (self.opened || gap > CALM_MS) && now_ms.saturating_sub(self.opened_at) < START_HOLD_MS;
+        if c.sink_op == ipc::SINK_START && c.sink_seq != self.sink_seen && !hold && self.opened_at != 0 && !self.started {
+            self.started = true;
+            let waited = now_ms.saturating_sub(self.opened_at);
+            if waited > 2 * CALM_MS { self.log.push(format!("player: sound started {} ms after opening, once the desktop was calm", waited)); }
+        }
         if c.sink_seq != self.sink_seen && !hold {
             if let Some(h) = hda.as_deref_mut() {
                 let t2 = crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);

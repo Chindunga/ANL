@@ -200,9 +200,13 @@ and returns; the Player window shows "Opening..." while `mediad` reads the file 
 whole at this point: a 5 s song took 820 ms in QEMU, during which the desktop used to stand still,
 and a long track could pass the 60 s limit). The kernel's event loop checks each pass; once the
 file is read, the details reach the desktop (`Cmd::MediaInfo`), and a file `mediad` cannot read
-shows its error in the window. The kernel answers `mediad`'s "start the sound" one pass later,
-after the frame that draws the details, so the clock does not start while that slow frame is
-being drawn (without this hold the first AAC pictures were 132 ms late). The kernel logs
+shows its error in the window. The kernel holds `mediad`'s "start the sound" until the desktop is calm again: the first pass
+that comes within 150 ms of the one before, after the frames that draw the details, the window and
+whatever else changed (two to four slow frames under emulation), and at most 1.5 s after the file
+was read. The clock does not start while the desktop cannot take pictures. Holding for one pass
+only was not enough: with a 210 ms and a 280 ms pass after it, the first AAC pictures were 146 ms
+late (seen in the main suite). A hold longer than 300 ms is logged (`player: sound started N ms
+after opening`). The kernel logs
 `[ ok ] player: open ...` with the details when the file has been read.
 
 Limits: the kernel still copies every picture (one copy more than before).
