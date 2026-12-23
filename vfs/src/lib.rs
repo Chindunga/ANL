@@ -48,6 +48,8 @@ pub const MEDIA: &str = "/media";
 pub const BOOT_SETTINGS: &[&str] = &["/aurora/display.conf"];
 /// Where a trial boot proves it ran healthily to the A/B boot selector (see boot-selector, `healthy`).
 pub const BOOT_HEALTH: &str = "/aurora/slots/health";
+/// The boot selector's update history on the boot partition (one line per decision, newest last).
+pub const BOOT_HISTORY: &str = "/aurora/slots/history";
 /// Saved access rules, one line per volume: `<key> everyone|admin|user:<uid>`.
 pub const VOLUMES_FILE: &str = "/etc/aura/volumes";
 
@@ -470,6 +472,15 @@ impl<D: BlockDevice> Vfs<D> {
         v.write(BOOT_HEALTH, data, false)?;
         v.sync()?;
         Ok(self.mounts[i].name.clone())
+    }
+
+    /// Reads the boot selector's update history (`BOOT_HISTORY`) from the read-only boot partition that holds the
+    /// A/B slots: (mount name, text).
+    pub fn boot_history(&mut self) -> Result<(String, Vec<u8>)> {
+        let i = self.mounts.iter_mut().position(|m| m.ro && m.vol.stat("/aurora/slots").is_ok_and(|e| e.dir))
+            .ok_or(FsError::NotFound)?;
+        let data = self.mounts[i].vol.read(BOOT_HISTORY)?;
+        Ok((self.mounts[i].name.clone(), data))
     }
 
     /// Syncs and detaches a volume.

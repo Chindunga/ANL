@@ -1138,7 +1138,7 @@ The screen-reader item stays open in the roadmap until there is speech output.
 | Compatibility of kernel, ABI, drivers, services | Partly: packages declare `abi`; programs check `abi_minor()`. There is no system-update compatibility manifest |
 | Automatic rollback | Packages: on a failed write or swap. System image: yes. A trial that runs healthily for 30 s (root mounted, desktop up, logd, powerd and devd running) writes a proof keyed to a secret only the selector and that boot saw, and confirms itself; one that does not falls back to the confirmed slot at the next start after a 3 s chance to confirm by hand (`kernel/src/trial.rs`, A/B smoke) |
 | Power loss and disk full during updates | Packages: tested (power-cut recovery and fault injection, §8.1). System image: tested in the A/B smoke only for an interrupted confirmation |
-| Graphical update history and recovery | Packages: done (Software > History, `pkg history`). System image: no |
+| Graphical update history and recovery | Packages: done (Software > History, `pkg history`). System image: the selector records every trial, confirmation, fall-back and recovery in `\aurora\slots\history`; the system logs the newest line at boot and the admin can read the file (A/B smoke). Not yet shown in Software |
 | Recovery media and offline repair | Documented ([Boot recovery](BOOT-RECOVERY.md#check-or-recover-an-aurafs-image-offline)) |
 
 Not done: an in-OS writer for system images. The ESP is mounted read-only by design, and writing a slot from

@@ -96,6 +96,19 @@ the boot partition. No shell call can write that file. At the next startup
 the selector confirms the slot when the proof matches the kept secret
 (`trial ... proved healthy; confirming`).
 
+The selector keeps an update history in `\aurora\slots\history` on the
+boot partition: one line per decision, with the firmware's time, newest
+last, at most 24 lines. It records each trial (`trial of generation 3 in
+slot A`), how it ended (`confirmed ... (it proved its health)`, `confirmed
+... (confirmed by hand)`, `... did not prove its health; kept generation
+2 in slot B`, a trial image that returned or that the firmware rejected)
+and each recovery of the boot state. A fall-back is noted once, on the
+first start after the trial. The running system logs the newest line at
+its first frame (`update: N system update events in /media/<esp>/...;
+latest: ...`), and the admin can read the whole file under that mount.
+The file holds status text only, never a secret or a proof. Writing it is
+best effort: a full or damaged boot partition does not stop a boot.
+
 Without a valid proof, the selector asks for `C` as before: press it only
 if the trial worked. Without confirmation, the previous confirmed slot
 boots. A trial gets one chance to prove itself: after its boot the secret

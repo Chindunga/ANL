@@ -2027,7 +2027,15 @@ def process_smoke():
         for pat in [r"rttest: running as the admin", r"rttest: admin lowered nice to -5", r"rttest: normal ran \d+ ticks, real-time ran \d+ ticks",
                     r"rttest: real-time first ok", r"rttest: real-time limit left the normal task CPU time"]:
             require(pat, n)
+        # CPU time of every process before and after (FLAKY-TESTS: what else ran on CPU 1 during the races).
+        def ps_ms(after):
+            n = q.mark(); q.run("ps", r"context switches"); out = log()[n:]
+            return {m.group(1) + " " + m.group(3): int(m.group(2)) for m in re.finditer(r"out:\s+(\d+)\s+\S+\s+\S+\s+\S+\s+(\d+)\s+\d+\s+(\S+)", out)}
+        ps0 = ps_ms(0)
         n = q.mark(); q.run("run sharetest", r"sharetest: done", timeout=15)
+        ps1 = ps_ms(0)
+        grew = sorted(((v - ps0.get(k, 0), k) for k, v in ps1.items() if v - ps0.get(k, 0) >= 100 and not k.endswith(" ps")), reverse=True)
+        print("  CPU ms during sharetest: " + ", ".join(f"{k} +{d}" for d, k in grew[:8]))
         for pat in [r"sharetest: weight 8 refused", r"sharetest: equal weights: admin spinners ran \d+ ticks each, the user's one \d+",
                     r"sharetest: fair share ok", r"sharetest: user weight 128", r"sharetest: low weight ok", r"sharetest: weight restored"]:
             require(pat, n)

@@ -2,6 +2,7 @@
 """Boot the A/B fixture with fresh QEMU processes sharing UEFI NVRAM."""
 import argparse
 import os
+import re
 from pathlib import Path
 import shutil
 import socket
@@ -214,8 +215,10 @@ with tempfile.TemporaryDirectory(prefix="aurora-ab-") as tmp:
     assert "health proof written to /media/" in serial, serial[-2000:]
     d, _ = boot("confirmed A generation 3")
     assert "trial A generation 3 proved healthy; confirming" in d and "press C" not in d, d
-    d, _ = boot("booting confirmed A generation 3")
+    d, serial = boot("booting confirmed A generation 3", serial_want="confirmed generation 3 in slot A (it proved its health)")
     assert "TPM floor 3" in d and "trial " not in d, d
+    # The selector's update history: the running system reports its newest line.
+    assert re.search(r"update: \d+ system update events in /media/\S+/aurora/slots/history; latest: \S+ \S+ confirmed generation 3 in slot A \(it proved its health\)", serial), serial[-2000:]
 
     # A forged proof does not confirm: a generation-4 trial stopped before it proved itself, then a proof
     # written by hand. The trial had its one boot; the confirmed slot starts and the floor stays.
@@ -232,6 +235,21 @@ with tempfile.TemporaryDirectory(prefix="aurora-ab-") as tmp:
     assert "proved healthy" not in d and "TPM floor 3" in d, d
     d, _ = boot("booting confirmed A generation 3")
     assert "trial B" not in d, d
+    # The history on the ESP, in order: each trial, how it ended, and the one fall-back (noted once).
+    hist = subprocess.run(["mtype", "-i", esp, "::/aurora/slots/history"], check=True, env=env, capture_output=True, text=True).stdout
+    events = [l.split(" ", 2)[2] for l in hist.splitlines() if l.strip()]
+    want = ["trial of generation 2 in slot B (confirmed: generation 1 in slot A)",
+            "generation 2 in slot B did not prove its health; kept generation 1 in slot A",
+            "confirmed generation 2 in slot B (confirmed by hand)",
+            "recovered generation 2 in slot B (boot state missing or stale)",
+            "trial of generation 3 in slot A (confirmed: generation 2 in slot B)",
+            "confirmed generation 3 in slot A (it proved its health)",
+            "trial of generation 4 in slot B (confirmed: generation 3 in slot A)",
+            "generation 4 in slot B did not prove its health; kept generation 3 in slot A"]
+    it = iter(events)
+    assert all(any(e == w for e in it) for w in want), hist  # in this order, other lines between
+    assert events.count(want[-1]) == 1 and events.count(want[1]) == 1, hist
+    print("update history: " + str(len(events)) + " events", flush=True)
 
     # Place a generation-5 manifest beside the wrong same-size image.
     b = work / "bad.efi"

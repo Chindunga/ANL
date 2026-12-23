@@ -3586,6 +3586,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         sync_displays(devd, now_ms);
         if let Some(b) = session.s.host.hw.bmc.as_mut() { b.sync(devd, now_ms, &mut |l| klog!("{}", l)); }
         if sync_bays(&mut session.s, rtc::read().epoch(), devd, now_ms) { redraw = Redraw::Full; }
+        if let Some(l) = trial::history(&mut session.s.fs, FIRST_FRAME_MS.load(Ordering::Relaxed)) { klog!("{}", l); }
         if trial::pending() {
             if let Some(l) = trial::check(&mut session.s.fs, now_ms, FIRST_FRAME_MS.load(Ordering::Relaxed)) { klog!("{}", l); }
         }

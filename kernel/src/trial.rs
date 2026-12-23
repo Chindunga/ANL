@@ -71,3 +71,19 @@ pub fn check(fs: &mut vfs::Vfs<crate::Disk>, now_ms: u64, first_frame_ms: u64) -
         }
     })
 }
+
+/// Set once the boot selector's update history has been read this boot.
+static HISTORY_READ: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// From the kernel loop, once the first frame is up (the boot partition is mounted by then): logs where the
+/// selector's update history is and its newest line, the last decision about this system's version.
+pub fn history(fs: &mut vfs::Vfs<crate::Disk>, first_frame_ms: u64) -> Option<alloc::string::String> {
+    if first_frame_ms == 0 || HISTORY_READ.swap(true, Ordering::Relaxed) { return None; }
+    let (m, text) = fs.boot_history().ok()?;
+    let text = core::str::from_utf8(&text).ok()?;
+    let lines: alloc::vec::Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let last = lines.last()?;
+    // Status text the selector wrote; keep the log line printable and short.
+    let last: alloc::string::String = last.chars().filter(|c| !c.is_control()).take(160).collect();
+    Some(alloc::format!("[info] update: {} system update events in /media/{}/aurora/slots/history; latest: {}", lines.len(), m, last))
+}

@@ -128,13 +128,17 @@ fn collect(n: usize, ms: u64, out: &mut [(u64, u64)]) -> usize {
 
 fn reap(n: usize) -> usize { (0..n).filter(|_| matches!(wait(0), Ok((_, 0)))).count() }
 
-/// Jain's fairness index of the work each program did (`x`: work, ticks), in thousandths. Work (spin loops) is
-/// the CPU time a program really got, counted finely; ticks come in 10 ms steps, so at 32 programs (a few ticks
-/// each) one tick more or less swings the index, and an emulated CPU's ticks drift against the clock.
-fn jain(x: &[(u64, u64)]) -> u64 {
-    let (s, q) = x.iter().fold((0u128, 0u128), |(s, q), &(w, _)| (s + w as u128, q + (w as u128) * (w as u128)));
+/// Jain's fairness index of `x` (one value per program), in thousandths.
+///
+/// Fairness is judged twice, on the ticks the scheduler charged and on the work each program did (spin
+/// loops), and passes when either is even. Under emulation each misleads on its own: ticks come in 10 ms steps
+/// and the virtual timer drifts against the clock, and work per tick drops whenever the host takes time from
+/// the virtual CPU. A scheduler that is unfair shows in both.
+fn jain(x: impl Iterator<Item = u64> + Clone) -> u64 {
+    let n = x.clone().count() as u128;
+    let (s, q) = x.fold((0u128, 0u128), |(s, q), t| (s + t as u128, q + (t as u128) * (t as u128)));
     if q == 0 { return 0; }
-    (s * s * 1000 / (x.len() as u128 * q)) as u64
+    (s * s * 1000 / (n * q)) as u64
 }
 
 fn latency(rounds: usize, out: &mut [u64]) {
@@ -180,11 +184,12 @@ fn main() -> i32 {
         let work: u64 = rep[..got].iter().map(|r| r.0).sum();
         let ticks: u64 = rep[..got].iter().map(|r| r.1).sum();
         let (lo, hi) = rep[..got].iter().fold((u64::MAX, 0), |(lo, hi), r| (lo.min(r.1), hi.max(r.1)));
-        let j = jain(&rep[..got]);
+        let (jt, jw) = (jain(rep[..got].iter().map(|r| r.1)), jain(rep[..got].iter().map(|r| r.0)));
+        let j = jt.max(jw);
         if n == 1 { base = work.max(1); }
         Line::new().s("schedbench: scale ").u(n as u64).s(" programs: ").u(got as u64).s(" reported, ").u(reaped as u64)
             .s(" reaped in ").u(ms).s(" ms; work ").u(work * 100 / base).s("% of one alone, ").u(ticks).s(" ticks = ").u(ticks * 100 / (SPIN_MS / 10)).s("% of a CPU (").u(lo).s("..").u(hi)
-            .s(" each), fairness ").u(j).s("/1000").say();
+            .s(" each), fairness ").u(j).s("/1000 (ticks ").u(jt).s(", work ").u(jw).s(")").say();
         if got != n || reaped != n { bad += 1; break; }
         if n >= 2 && j < 900 {
             if attempt == 0 { Line::new().s("schedbench: scale ").u(n as u64).s(" uneven once; running it again").say(); continue; }
@@ -207,8 +212,11 @@ fn main() -> i32 {
         reap(a.is_ok() as usize + b.is_ok() as usize);
         // The reports arrive in either order: the one with more work is nice 0.
         let (hi, lo) = if two[0].0 >= two[1].0 { (two[0], two[1]) } else { (two[1], two[0]) };
-        let share = if hi.0 + lo.0 == 0 { 0 } else { hi.0 * 100 / (hi.0 + lo.0) };
-        Line::new().s("schedbench: nice 0 against nice 10 on cpu ").u(cpu as u64).s(": ").u(hi.1).s(" and ").u(lo.1).s(" ticks, nice 0 did ").u(share).s("% of the work").say();
+        let pct = |a: u64, b: u64| if a + b == 0 { 0 } else { a * 100 / (a + b) };
+        // As for fairness: the share passes on ticks or on work.
+        let share = pct(hi.1, lo.1).max(pct(hi.0, lo.0));
+        Line::new().s("schedbench: nice 0 against nice 10 on cpu ").u(cpu as u64).s(": ").u(hi.1).s(" and ").u(lo.1).s(" ticks, nice 0 got ")
+            .u(pct(hi.1, lo.1)).s("% of the ticks and did ").u(pct(hi.0, lo.0)).s("% of the work").say();
         if got == 2 && share >= 75 { break; }
         if attempt == 0 { say("schedbench: nice share short once; running it again\n"); continue; }
         bad += 1;

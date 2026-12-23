@@ -20,6 +20,10 @@ const NONCE_NAME: &CStr16 = cstr16!("AuroraTrialNonce1");
 /// Where a healthy trial writes SHA-256("aurora-trial-health-v1" || secret) (kernel/src/trial.rs).
 const HEALTH: &CStr16 = cstr16!("\\aurora\\slots\\health");
 const TRIAL_PREFIX: &[u8] = b"aurora-trial-v1 ";
+/// Update history on the ESP: one line per decision (trial, confirmation, fall-back, recovery), the newest last,
+/// at most `HISTORY_LINES`. Status text only; the running system reads it (the ESP is mounted read-only there).
+const HISTORY: &CStr16 = cstr16!("\\aurora\\slots\\history");
+const HISTORY_LINES: usize = 24;
 type EfiResult<T> = Result<T, Status>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -167,6 +171,31 @@ fn esp_root() -> EfiResult<Directory> {
     fs.open_volume().map_err(|e| e.status())
 }
 
+/// Appends a line to the update history, dropping the oldest beyond `HISTORY_LINES`. Best effort: a full or
+/// read-only ESP must not stop a boot.
+fn note(args: core::fmt::Arguments<'_>) {
+    use core::fmt::Write;
+    let mut line = alloc::string::String::new();
+    match runtime::get_time() {
+        Ok(t) => { let _ = write!(line, "{:04}-{:02}-{:02} {:02}:{:02} ", t.year(), t.month(), t.day(), t.hour(), t.minute()); }
+        Err(_) => line.push_str("----------- --:-- "),
+    }
+    let _ = write!(line, "{args}");
+    let Ok(mut root) = esp_root() else { return };
+    let old = read(&mut root, HISTORY, 8192).unwrap_or_default();
+    let mut lines: Vec<&[u8]> = old.split(|&b| b == b'\n').filter(|l| !l.is_empty()).collect();
+    lines.push(line.as_bytes());
+    let keep = &lines[lines.len().saturating_sub(HISTORY_LINES)..];
+    let mut out = Vec::new();
+    for l in keep { out.extend_from_slice(l); out.push(b'\n'); }
+    if let Ok(f) = root.open(HISTORY, FileMode::ReadWrite, FileAttribute::empty()) {
+        if let Some(f) = f.into_regular_file() { let _ = f.delete(); }
+    }
+    if let Ok(f) = root.open(HISTORY, FileMode::CreateReadWrite, FileAttribute::empty()) {
+        if let Some(mut f) = f.into_regular_file() { let _ = f.write(&out); let _ = f.flush(); }
+    }
+}
+
 /// Forgets the trial's secret and any proof: a trial gets one chance to prove itself.
 fn forget_trial() {
     let _ = runtime::set_variable(NONCE_NAME, &VENDOR, State::attributes(), &[]);
@@ -253,10 +282,21 @@ fn select(key: &[u8; 32]) -> EfiResult<()> {
                 }
                 forget_trial();
                 say(format_args!("Aurora A/B: confirmed {other:?} generation {}", id.generation));
+                note(format_args!("confirmed generation {} in slot {other:?} ({})", id.generation, if auto { "it proved its health" } else { "confirmed by hand" }));
                 return start(child);
             }
             // The trial had its one boot and did not prove itself: a proof written later must not count.
-            if state.attempted == Some(id) { forget_trial(); }
+            if state.attempted == Some(id) {
+                // The secret is still kept only on the first start after the trial: note the fall-back once.
+                let mut n = [0u8; 32];
+                let armed = runtime::get_variable(NONCE_NAME, &VENDOR, &mut n).is_ok_and(|(v, _)| v.len() == 32);
+                n.fill(0);
+                forget_trial();
+                if armed {
+                note(format_args!("generation {} in slot {other:?} did not prove its health; kept generation {} in slot {:?}",
+                    id.generation, state.confirmed.generation, state.active));
+                }
+            }
             if state.attempted.is_none_or(|old| id.generation > old.generation) {
                 match prepare(bytes) {
                     Ok(child) => {
@@ -267,11 +307,17 @@ fn select(key: &[u8; 32]) -> EfiResult<()> {
                         }
                         arm_trial(child, &mut tpm);
                         say(format_args!("Aurora A/B: trial {other:?} generation {}", id.generation));
+                        note(format_args!("trial of generation {} in slot {other:?} (confirmed: generation {} in slot {:?})",
+                            id.generation, state.confirmed.generation, state.active));
                         let result = start(child);
                         forget_trial();
                         say(format_args!("Aurora A/B: trial returned {result:?}, trying confirmed slot"));
+                        note(format_args!("trial of generation {} returned {result:?}; booting generation {}", id.generation, state.confirmed.generation));
                     }
-                    Err(e) => say(format_args!("Aurora A/B: inactive {other:?} rejected by firmware: {e:?}")),
+                    Err(e) => {
+                        say(format_args!("Aurora A/B: inactive {other:?} rejected by firmware: {e:?}"));
+                        note(format_args!("generation {} in slot {other:?} rejected by firmware ({e:?})", id.generation));
+                    }
                 }
             }
         }
@@ -302,6 +348,7 @@ fn recover_at_floor(floor: u64, tpm: &mut Floor, key: &[u8; 32]) -> EfiResult<()
         return Err(e);
     }
     say(format_args!("Aurora A/B: recovered confirmed {:?} at TPM floor {floor}", state.active));
+    note(format_args!("recovered generation {floor} in slot {:?} (boot state missing or stale)", state.active));
     launch_confirmed(state, child)
 }
 
