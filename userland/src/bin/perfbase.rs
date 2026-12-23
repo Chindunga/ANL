@@ -17,6 +17,7 @@
 //! - `file.read`: the same 224 KB read back through a file mapping, every page touched (MB/s, from the cache).
 //! - `file.copy`: that 224 KB file copied four times (each copy read, written whole and committed to the disk;
 //!   the service caps one write at 8 KiB, so a copy is the way to store a larger file in one go), KB/s.
+//! - `file.sync`: `sync` after a 4000-byte save (every volume flushed to its disk), the median of 9.
 //! - `reclaim`: giving back 8 MiB of touched anonymous memory (`munmap`), per page; `reclaim.mbps` the same as a
 //!   rate. The program's used-memory count must drop by all of it, or it is a problem.
 //! - `mixed.*` (roadmap §8.2): a small file read through the system service, 40 times with nothing else running
@@ -254,6 +255,17 @@ fn files(per_us: u64) -> u64 {
     // Removal time is included; it is small next to the write.
     let us = ((tsc() - c0) / per_us).max(1);
     if copied > 0 { Line::new().s("perf: file.copy ").u(copied * 1000 / us).s(" KB/s").say(); }
+    // fsync: a 4000-byte save, then `sync` (every volume flushed to its disk); the median of 9 syncs.
+    let mut v = [0u64; 9];
+    for x in v.iter_mut() {
+        let _ = call_text(0x16, &[&copy[..p + 2], &chunk[..4000]], req, &mut r);
+        let c0 = tsc();
+        let _ = call_text(0x46, &[], req, &mut r);
+        *x = (tsc() - c0) * 1000 / per_us;
+    }
+    let _ = call_text(0x18, &[&copy[..p + 2]], req, &mut r);
+    v.sort_unstable();
+    Line::new().s("perf: file.sync ").u(v[4]).s(" ns").say();
     // Removed again (DROP), so runs do not pile up.
     let _ = call_text(0x18, &[&path[..p]], req, &mut r);
     bad

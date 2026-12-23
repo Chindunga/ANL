@@ -53,7 +53,8 @@ emulation costs. They are not hardware numbers, and are meaningful only next to 
 | `service` | 1.5 ms | One call to the system service (the session summary) |
 | `file.write` | 239 KB/s | 32 appends of 7000 bytes to a file in the program's own folder (encrypted). See below |
 | `file.read` | 3.5 GB/s | The same file read through a mapping, every page touched: served from memory |
-| `file.copy` | 4.8 to 5.0 MB/s | That 224 KB file copied whole four times, each copy written and committed to the disk (added 2026-12-23) |
+| `file.copy` | 2.4 to 5.0 MB/s | That 224 KB file copied whole four times, each copy written and committed to the disk (added 2026-12-23; emulated storage varies about 2x between runs) |
+| `file.sync` | 11 ms | `sync` after a 4000-byte save, every volume flushed to its disk, median of 9 (added 2026-12-23) |
 | `reclaim` | 1.6 to 4 µs per page | 8 MiB of touched memory given back with `munmap`, 1 to 2.5 GB/s; was 34 µs per page (added 2026-12-23, see below) |
 | `boot` | 12.4 s | Kernel uptime at the first frame (firmware time not included) |
 | `mixed.read.idle` | 3.1 ms | A small file read through the system service, nothing else running (median of 40) |
@@ -149,7 +150,7 @@ for the kernel task to be scheduled at all. Three changes followed:
 
 - Graphics: the time from a surface commit to presentation. The player measures presentation delay for video
   only.
-- Storage read throughput from the disk (every read in `perfbase` comes from the block cache), and fsync
-  latency on its own. Writes are measured by `file.copy`.
+- Storage read throughput from the disk: every read in `perfbase` comes from the block cache, and nothing
+  empties it on request. Writes are measured by `file.copy`, flushes by `file.sync`.
 - Reclaim under memory pressure (pages taken from other programs); `reclaim` measures a program freeing its own.
 - Any number on real hardware. The [hardware matrix](HARDWARE-MATRIX.md) lists the machines to measure on.
