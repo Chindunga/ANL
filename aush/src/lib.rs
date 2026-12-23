@@ -1699,7 +1699,12 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     Ok(m) => out.push(format!("{}display: {}", style::OK, m)),
                     Err(e) => out.push(err(name, e)),
                 },
-                _ => out.push(err(name, "usage: display [status | mode <width>x<height> | mode auto | <output> extend|left|right|above|below|mirror|dark]")),
+                // Beside another extended output: `display 2 right of 1`.
+                [n, side, "of", m] if n.parse::<u32>().is_ok() && m.parse::<u32>().is_ok() => match self.host.display_output(n.parse().unwrap_or(0), &format!("{}-of-{}", side, m)) {
+                    Ok(m) => out.push(format!("{}display: {}", style::OK, m)),
+                    Err(e) => out.push(err(name, e)),
+                },
+                _ => out.push(err(name, "usage: display [status | mode <width>x<height> | mode auto | <output> extend|left|right|above|below [of <output>]|mirror|dark]")),
             },
             SERIAL if !matches!(a.first().copied(), None | Some("status")) && !c.admin => out.push(err(name, "only the admin can use the serial port")),
             SERIAL => out.extend(self.host.serial(a)),

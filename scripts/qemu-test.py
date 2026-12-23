@@ -4835,7 +4835,10 @@ def monitors_smoke():
     back with `display 1 extend`, one too small to use, then the monitor placed left of the primary output
     (`display 1 left`) with the Terminal dragged across the left edge, then above it (`display 1 above`) with
     the Terminal dragged down across the top edge, and last a restart with the monitor connected (devd decides
-    it at start-up too, restoring the placement above from /etc/aura/displays)."""
+    it at start-up too, restoring the placement above from /etc/aura/displays). Before the restart, a third
+    output: a monitor on output 2 extends the desktop right of the primary output, is moved right of output 1
+    (`display 2 right of 1`) with the Terminal dragged onto it, takes output 1's place when that monitor is
+    disconnected (shown again from its new column of the screen buffer), and stays when it comes back."""
     def require(pat, after=0, t=60):
         m = wait_for(pat, after, t)
         if not m:
@@ -4851,16 +4854,21 @@ def monitors_smoke():
     root = "target/monitors-root.img"
     if os.path.exists(root): os.remove(root)
     sock = os.path.abspath("target/vnc-head1.sock")
-    if os.path.exists(sock): os.remove(sock)
-    q = Qemu("monitors", BOOT="media", VGA="virtio", VGA_OUTPUTS="2", DISK=root, args=["-vnc", f"unix:{sock},display=gpu0,head=1"])
-    v = None
+    sock2 = os.path.abspath("target/vnc-head2.sock")
+    for f in (sock, sock2):
+        if os.path.exists(f): os.remove(f)
+    q = Qemu("monitors", BOOT="media", VGA="virtio", VGA_OUTPUTS="3", DISK=root,
+             args=["-vnc", f"unix:{sock},display=gpu0,head=1,id=vnc1", "-vnc", f"unix:{sock2},display=gpu0,head=2,id=vnc2"])
+    v = v2 = None
     try:
-        require(r"\[ ok \] virtio-gpu: 2 scanouts; the desktop is mirrored on scanout 1", 0, 240)
+        require(r"\[ ok \] virtio-gpu: 3 scanouts; the desktop is mirrored on scanout 1", 0, 240)
         require(r"frame: [^\n]*locked=true", 0, 240)
         q.home()
         signin(q)
         time.sleep(1)
         v = VncHead(sock)
+        v2 = VncHead(sock2)
+        v2.monitor(0, 0)
         def extended(n, w, h2):
             require(rf"display: output 1 extends the desktop \({w}x{h2} right of the primary output; chosen by devd\)", n, 20)
             require(rf"virtio-gpu: scanout 1 extends the desktop \({w}x{h2} at x=1280 in the screen buffer\)", n, 10)
@@ -4996,12 +5004,75 @@ def monitors_smoke():
         share = differs("monitors-above", "monitors-above-window", box)
         print(f"host: the output above changed in {share:.0%} of the area the Terminal left")
         if share < 0.1: failures.append(f"monitors: the output above did not follow the window dragged off it ({share:.0%} changed)")
+        # A third output: a monitor on output 2 extends the desktop right of the primary output, from the screen
+        # buffer's column after output 1's (1280 + 1024).
+        n = q.mark()
+        v2.monitor(800, 600)
+        require(r"display: a monitor was connected to output 2 \(800x600\)", n, 20)
+        require(r"devd: display2 \(800x600\) connected: a monitor; binding extend", n, 10)
+        require(r"display: output 2 extends the desktop \(800x600 right of the primary output; chosen by devd\)", n, 10)
+        require(r"virtio-gpu: scanout 2 extends the desktop \(800x600 at x=2304 in the screen buffer\)", n, 10)
+        require(r"wm: desktop extended to 2080x1568 \(2 extended outputs: 1024x768 above the primary at 0,-768; 800x600 right of the primary at 1280,0\)", n, 10)
+        time.sleep(1.5)
+        q.mon("screendump target/shots/monitors-three.ppm gpu0 2", 1.0)
+        check_lit("monitors-three")
+        # Right of output 1 (the one above the primary output): the place is beside another extended output.
+        n = q.mark()
+        q.run("display 2 right of 1", r"out: [^\n]*display: output 2: extend-right-1 asked of devd")
+        require(r"devd: display2 set to extend-right-1 by the user", n, 10)
+        require(r"display: output 2 now extends the desktop right of output 1 \(chosen by devd\)", n, 10)
+        require(r"wm: desktop extended to 1824x1568 \(2 extended outputs: 1024x768 above the primary at 0,-768; 800x600 right of output 1 at 1024,-768\)", n, 10)
+        q.run("display", r"out: \s*output 2\s+800x600\s+extends the desktop, 800x600 right of output 1")
+        time.sleep(1.5)
+        q.mon("screendump target/shots/monitors-three-right.ppm gpu0 2", 1.0)
+        check_lit("monitors-three-right")
+        # The Terminal, on output 1 since the last drag, dragged up and right across the edge onto output 2 (x
+        # 1024..1824, y -768..-168), to 1150,-600: the path crosses where the two outputs touch.
+        m = re.findall(r"wm: moved Terminal to (-?\d+),(-?\d+)", log())
+        tx, ty = (int(m[-1][0]), int(m[-1][1])) if m else (0, -200)
+        n = q.mark()
+        q.drag(q.pos[0], q.pos[1], q.pos[0] + (1150 - tx), q.pos[1] + (-600 - ty), steps=12)
+        m = require(r"wm: moved Terminal to (-?\d+),(-?\d+)", n, 10)
+        if not (1050 <= int(m.group(1)) <= 1250 and -700 <= int(m.group(2)) <= -500): failures.append(f"monitors: Terminal moved to {m.group(1)},{m.group(2)}, not onto output 2 (1150,-600)")
+        time.sleep(1.5)
+        q.mon("screendump target/shots/monitors-three-window.ppm gpu0 2", 1.0)
+        time.sleep(0.5)
+        wy = int(m.group(2)) + 768
+        share = differs("monitors-three-right", "monitors-three-window", (140, max(0, wy + 40), 600, min(600, wy + 300)))
+        print(f"host: output 2 changed in {share:.0%} of the area the Terminal moved onto")
+        if share < 0.1: failures.append(f"monitors: output 2 did not show the window dragged onto it ({share:.0%} changed)")
+        # Output 1 disconnected: output 2 takes its place, right of the primary output, and is shown again from
+        # the first column of the screen buffer.
+        n = q.mark()
+        v.monitor(0, 0)
+        require(r"display: the monitor on output 1 was disconnected", n, 20)
+        require(r"display: output 1 no longer extends the desktop; windows on it move onto the other outputs", n, 10)
+        require(r"virtio-gpu: scanout 2 extends the desktop \(800x600 at x=1280 in the screen buffer\)", n, 10)
+        require(r"wm: desktop extended to 2080x800 \(second output 800x600 at x=1280\)", n, 10)
+        # The Terminal went with output 2: from 1150,-600 (126,168 on it) to 1406,168.
+        m = require(r"wm: moved Terminal to (-?\d+),(-?\d+)", n, 10)
+        if not (1356 <= int(m.group(1)) <= 1456 and 118 <= int(m.group(2)) <= 218): failures.append(f"monitors: the Terminal went to {m.group(1)},{m.group(2)}, not with output 2 to 1406,168")
+        time.sleep(1.5)
+        q.mon("screendump target/shots/monitors-three-moved.ppm gpu0 2", 1.0)
+        check_lit("monitors-three-moved")
+        # Output 1 back: above the primary output again (devd's choice), in the column after output 2's.
+        n = q.mark()
+        v.monitor(1024, 768)
+        require(r"devd: display1 \(1024x768\) connected: a monitor; binding extend-above \(as chosen before\)", n, 20)
+        require(r"display: output 1 extends the desktop \(1024x768 above the primary output; chosen by devd\)", n, 10)
+        require(r"virtio-gpu: scanout 1 extends the desktop \(1024x768 at x=2080 in the screen buffer\)", n, 10)
+        require(r"wm: desktop extended to 2080x1568 \(2 extended outputs: 800x600 right of the primary at 1280,0; 1024x768 above the primary at 0,-768\)", n, 10)
+        # Output 2 unplugged before the restart (the restart checks output 1 alone).
+        n = q.mark()
+        v2.monitor(0, 0)
+        require(r"display: the monitor on output 2 was disconnected", n, 20)
+        require(r"wm: desktop extended to 1280x1568 \(second output 1024x768 above the primary", n, 10)
         # A restart with the monitor connected: the driver reports it at start-up, and the new devd restores the
         # choice from its file, so the desktop extends above the primary output again.
         n = q.mark()
         q.mon("system_reset", 1.0)
         require(r"virtio-gpu: a display was connected at start to scanout 1 \(1024x768\); asking what it shows", n, 240)
-        require(r"devd: 1 display choice\(s\) from /etc/aura/displays", n, 60)
+        require(r"devd: 2 display choice\(s\) from /etc/aura/displays", n, 60)
         require(r"devd: display1 \(1024x768\) connected: a monitor; binding extend-above \(as chosen before\)", n, 60)
         require(r"display: output 1 extends the desktop \(1024x768 above the primary output; chosen by devd\)", n, 20)
         require(r"wm: desktop extended to 1280x1568 \(second output 1024x768 above the primary", n, 20)
@@ -5018,6 +5089,7 @@ def monitors_smoke():
         if re.search(r"(?i)panic|page fault in kernel|double fault|\[fail\] virtio-gpu", log()): failures.append("a fault during monitor hot plug")
     finally:
         if v: v.close()
+        if v2: v2.close()
         q.quit()
 
 if os.environ.get("ONLY") == "monitors":

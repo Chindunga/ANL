@@ -1207,17 +1207,22 @@ pub mod drv {
     }
     /// What a newly connected monitor shows, as devd chose (`display_answer`).
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub enum Show { Mirror, Dark, Extend }
+    pub enum Show { Mirror, Dark, Extend(u32) }
+    /// The answer word: Extend carries the x of the output's column in the screen buffer (bits 8-31), right
+    /// of the primary output (docs/GRAPHICS.md).
+    fn show_of(v: u64) -> Option<Show> {
+        if v == u64::MAX { return None; }
+        match v & 0xFF { 1 => Some(Show::Mirror), 2 => Some(Show::Dark), 3 => Some(Show::Extend((v >> 8) as u32 & 0xFF_FFFF)), _ => None }
+    }
     /// devd's answer about the monitor on `output`: None while it is pending; Mirror shows the desktop, Extend
-    /// the screen buffer right of the primary output (docs/GRAPHICS.md), Dark nothing. Also Dark when nothing was
-    /// asked.
+    /// a column of the screen buffer, Dark nothing. Also Dark when nothing was asked.
     /// A new answer about `output` while it already shows something (the user switched its role with the
     /// `display` shell call): None when there is none.
     pub fn display_new_answer(output: u32) -> Option<Show> {
-        match syscall(SYS_SCREEN, 5 | (output as u64 & 0xFF) << 8, 0) { 1 => Some(Show::Mirror), 2 => Some(Show::Dark), 3 => Some(Show::Extend), _ => None }
+        show_of(syscall(SYS_SCREEN, 5 | (output as u64 & 0xFF) << 8, 0))
     }
     pub fn display_answer(output: u32) -> Option<Show> {
-        match syscall(SYS_SCREEN, 5 | (output as u64 & 0xFF) << 8, 0) { 0 => None, 1 => Some(Show::Mirror), 3 => Some(Show::Extend), _ => Some(Show::Dark) }
+        match syscall(SYS_SCREEN, 5 | (output as u64 & 0xFF) << 8, 0) { 0 => None, v => Some(show_of(v).unwrap_or(Show::Dark)) }
     }
 
     #[inline(always)] pub fn rd8(a: u64) -> u8 { unsafe { core::ptr::read_volatile(a as *const u8) } }

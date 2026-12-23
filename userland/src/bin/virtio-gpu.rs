@@ -51,8 +51,10 @@ struct Gpu {
     /// Outputs with a newly connected monitor, waiting for devd's answer; their sizes.
     pending: u16,
     modes: [(u32, u32); 16],
-    /// Outputs that extend the desktop (they show the screen buffer right of the primary output).
+    /// Outputs that extend the desktop (they show the screen buffer right of the primary output), and the x of
+    /// each one's column in it.
     ext: u16,
+    ext_x: [u32; 16],
     /// Outputs devd left dark (they stay dark after a wake).
     dark: u16,
 }
@@ -280,12 +282,15 @@ impl Gpu {
         let (hw, hh) = self.modes[i as usize];
         self.ext &= !bit;
         self.dark &= !bit;
-        if ans == drv::Show::Extend {
-            let (w, h) = self.extend(i);
+        if let drv::Show::Extend(x) = ans {
+            // An older kernel answers without a column: right of the primary output.
+            let x = if x < self.w || x >= self.stride { self.w } else { x };
+            let (w, h) = self.extend(i, x);
             self.ext |= bit;
+            self.ext_x[i as usize] = x;
             let _ = self.update(0, 0, self.stride, self.h);
             Line::new().s("[ ok ] virtio-gpu: scanout ").u(i as u64).s(" extends the desktop (").u(w as u64).s("x").u(h as u64)
-                .s(" at x=").u(self.w as u64).s(" in the screen buffer)").say();
+                .s(" at x=").u(x as u64).s(" in the screen buffer)").say();
             return;
         }
         let show = ans == drv::Show::Mirror;
@@ -299,13 +304,14 @@ impl Gpu {
         }
     }
 
-    /// Output `i` shows the screen buffer right of the primary output: the monitor's size, within the room the
-    /// buffer has (the kernel sized the extended desktop the same way). Returns the size shown.
-    fn extend(&mut self, i: u32) -> (u32, u32) {
+    /// Output `i` shows the screen buffer from column `x` (right of the primary output): the monitor's size,
+    /// within the room the buffer has (the kernel sized the extended desktop the same way). Returns the size
+    /// shown.
+    fn extend(&mut self, i: u32, x: u32) -> (u32, u32) {
         let (hw, hh) = self.modes[i as usize];
-        let (w, h) = (hw.min(self.stride - self.w), hh.min(self.h));
+        let (w, h) = (hw.min(self.stride - x), hh.min(self.h));
         self.hdr(SET_SCANOUT);
-        self.rect(24, self.w, 0, w, h); self.put(40, i); self.put(44, RESOURCE);
+        self.rect(24, x, 0, w, h); self.put(40, i); self.put(44, RESOURCE);
         let _ = self.cmd(48, 24);
         (w, h)
     }
@@ -341,7 +347,7 @@ fn bring_up(g: &mut Gpu, notify0: u64, mul: u32, first: bool) -> Result<(), &'st
     let mirrors = g.mirror(&mut info);
     // After a wake: outputs that extended the desktop do so again, and dark ones stay dark.
     for i in 1..16u32 {
-        if g.ext & (1 << i) != 0 { g.extend(i); }
+        if g.ext & (1 << i) != 0 { g.extend(i, g.ext_x[i as usize]); }
         if g.dark & (1 << i) != 0 { g.set_output(i, false, 0, 0); }
     }
     if !g.update(0, 0, g.stride, g.h) { return Err("first frame not accepted"); }
@@ -390,7 +396,7 @@ fn main() -> i32 {
         .s(", virtio 1.0 capabilities in ").u(nbars).s(" BAR(s), control queue polled, cpu").u(cpu()).say();
     let mut g = Gpu { common, notify, desc: qva, avail: qva + 4096, used: qva + 8192, qphys, size: QSIZE, next: 0, seen: 0,
         req: rva, req_phys: rphys, resp: rva + 4096, resp_phys: rphys + 4096, screen, w, h, stride, device, mirrors: 0,
-        on: 0, pending: 0, modes: [(0, 0); 16], ext: 0, dark: 0 };
+        on: 0, pending: 0, modes: [(0, 0); 16], ext: 0, ext_x: [0; 16], dark: 0 };
     if let Err(e) = bring_up(&mut g, notify, mul, true) { return fail(e); }
     let (mut updates, mut pixels) = (0u64, 0u64);
     let mut reported = false;

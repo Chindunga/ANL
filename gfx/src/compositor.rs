@@ -53,8 +53,26 @@ impl Side {
     pub fn as_u8(self) -> u8 { match self { Side::Right => 0, Side::Left => 1, Side::Above => 2, Side::Below => 3 } }
     /// The word devd and `display` use for it ("extend" is right).
     pub fn role(self) -> &'static str { match self { Side::Right => "extend", Side::Left => "extend-left", Side::Above => "extend-above", Side::Below => "extend-below" } }
-    pub fn from_role(r: &str) -> Option<Side> {
-        match r { "extend" => Some(Side::Right), "extend-left" => Some(Side::Left), "extend-above" => Some(Side::Above), "extend-below" => Some(Side::Below), _ => None }
+    pub fn from_role(r: &str) -> Option<Side> { Side::parse_role(r).map(|p| p.0) }
+    /// A display role that extends the desktop: the side, and the output it stands beside (0 the primary).
+    /// `extend`, `extend-left`, `extend-above` and `extend-below` place an output beside the primary one;
+    /// with `-<n>` (and `extend-right-<n>`) beside output `n` (1 to 15). A role is at most 15 characters.
+    pub fn parse_role(r: &str) -> Option<(Side, u8)> {
+        let base = |b: &str| match b { "extend" | "extend-right" => Some(Side::Right), "extend-left" => Some(Side::Left), "extend-above" => Some(Side::Above), "extend-below" => Some(Side::Below), _ => None };
+        if let Some(i) = r.rfind('-') {
+            let (b, n) = (&r[..i], &r[i + 1..]);
+            if !n.is_empty() && n.len() <= 2 && n.bytes().all(|c| c.is_ascii_digit()) {
+                let n: u8 = n.parse().ok()?;
+                return ((1..16).contains(&n)).then_some(()).and(base(b)).map(|s| (s, n));
+            }
+        }
+        if r == "extend-right" { return None; }
+        base(r).map(|s| (s, 0))
+    }
+    /// The role for this side of output `of` (0 the primary): the inverse of `parse_role`.
+    pub fn role_of(self, of: u8) -> alloc::string::String {
+        let b = match (self, of) { (Side::Right, 0) => "extend", (Side::Right, _) => "extend-right", (Side::Left, _) => "extend-left", (Side::Above, _) => "extend-above", (Side::Below, _) => "extend-below" };
+        if of == 0 { alloc::string::String::from(b) } else { alloc::format!("{}-{}", b, of) }
     }
     /// How it reads in a sentence: "right of", "left of", "above", "below".
     pub fn words(self) -> &'static str { match self { Side::Right => "right of", Side::Left => "left of", Side::Above => "above", Side::Below => "below" } }
@@ -451,6 +469,23 @@ mod tests {
         // Right of the primary, at its own canvas place: nothing to fold.
         assert!(Fold::of(1280, 800, &[Part { ex: 1280, ey: 0, w: 1024, h: 768, cx: 1280 }]).unwrap().flat());
         assert!(Fold::of(1280, 800, &[]).is_none());
+    }
+
+    #[test]
+    fn display_roles_name_a_side_and_an_output() {
+        assert_eq!(Side::parse_role("extend"), Some((Side::Right, 0)));
+        assert_eq!(Side::parse_role("extend-left"), Some((Side::Left, 0)));
+        assert_eq!(Side::parse_role("extend-above-2"), Some((Side::Above, 2)));
+        assert_eq!(Side::parse_role("extend-right-15"), Some((Side::Right, 15)));
+        assert_eq!(Side::parse_role("extend-right"), None);
+        assert_eq!(Side::parse_role("extend-left-0"), None);
+        assert_eq!(Side::parse_role("extend-left-16"), None);
+        assert_eq!(Side::parse_role("mirror"), None);
+        for (s, of) in [(Side::Right, 0), (Side::Left, 0), (Side::Below, 3), (Side::Right, 15), (Side::Above, 1)] {
+            let r = s.role_of(of);
+            assert!(r.len() <= 15, "{r}");
+            assert_eq!(Side::parse_role(&r), Some((s, of)));
+        }
     }
 
     #[test]

@@ -5,6 +5,8 @@ use aurora_gfx::damage::{Damage, Region};
 use aurora_gfx::Canvas;
 use core::sync::atomic::{AtomicU32, Ordering};
 use x86_64::instructions::interrupts::without_interrupts;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 /// Screen magnifier: factor (1 = off) and the pointer it follows, set by the desktop loop before it presents.
 static ZOOM: AtomicU32 = AtomicU32::new(1);
@@ -42,20 +44,34 @@ pub struct Screen {
 }
 pub static SCREEN: crate::klock::Mutex<Screen> = crate::klock::Mutex::new(Screen { damage: None, regions: Damage::new(0, 0), reset: false, owner: 0, flushes: 0, announced: false, phys: 0, w: 0, h: 0, stride: 0 });
 
-/// The extended display (docs/GRAPHICS.md): (output, width, height), width 0 without one. It shows the part of
-/// the RAM screen buffer right of the primary output, so its width is at most `stride - w`.
-pub static EXT: crate::klock::Mutex<(u8, u32, u32)> = crate::klock::Mutex::new((0, 0, 0));
-/// Width of the extended display (0: none).
-pub fn ext_w() -> usize { without_interrupts(|| EXT.lock().1 as usize) }
-/// Where the extended display stands beside the primary one (`aurora_gfx::compositor::Side`: 0 right, 1 left,
-/// 2 above, 3 below). Desktop coordinates follow it; the screen buffer keeps it right of the primary output
-/// either way.
-pub static EXT_SIDE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
-pub fn ext_side() -> aurora_gfx::compositor::Side { aurora_gfx::compositor::Side::from_u8(EXT_SIDE.load(Ordering::Relaxed)) }
-/// A pointer position moved onto the nearest output (the primary `w` x `h` one or the extended one).
+/// An extended output (docs/GRAPHICS.md): the driver output it is on, the size it shows, and where it stands:
+/// on `side` (`aurora_gfx::compositor::Side`) of output `of` (0 the primary).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExtOut { pub out: u8, pub w: u32, pub h: u32, pub side: u8, pub of: u8 }
+/// The extended outputs, in the order the desktop places them (an output after the one it stands beside).
+/// Each shows its own column of the RAM screen buffer right of the primary output, in this order, so together
+/// they are at most `stride - w` wide.
+pub static EXTS: crate::klock::Mutex<Vec<ExtOut>> = crate::klock::Mutex::new(Vec::new());
+pub fn exts() -> Vec<ExtOut> { without_interrupts(|| EXTS.lock().clone()) }
+/// Width of the extended outputs together (0: none).
+pub fn ext_w() -> usize { without_interrupts(|| EXTS.lock().iter().map(|e| e.w as usize).sum()) }
+/// The outputs as the desktop takes them (`Out.of` counts in the list: 1 the first extended output).
+pub fn desk_outs(list: &[ExtOut]) -> Vec<aurora_gfx::desktop::Out> {
+    list.iter().map(|e| aurora_gfx::desktop::Out { w: e.w as usize, h: e.h as usize, side: aurora_gfx::compositor::Side::from_u8(e.side),
+        of: if e.of == 0 { 0 } else { list.iter().position(|x| x.out == e.of).map_or(u8::MAX, |k| k as u8 + 1) }, id: e.out }).collect()
+}
+/// The same for deskipc `Outputs`.
+pub fn desk_list() -> Vec<(u32, u32, u8, u8, u8)> {
+    desk_outs(&exts()).iter().map(|o| (o.w as u32, o.h as u32, o.side.as_u8(), o.of, o.id)).collect()
+}
+/// Where `list` stands beside a primary `w` x `h` output (Err: why it cannot).
+pub fn place(w: usize, h: usize, list: &[ExtOut]) -> Result<Vec<aurora_gfx::compositor::Part>, String> {
+    aurora_gfx::desktop::place_outputs(w, h, &desk_outs(list))
+}
+/// A pointer position moved onto the nearest output.
 pub fn pointer_onto_outputs(x: i32, y: i32, w: usize, h: usize) -> (i32, i32) {
-    let (w2, h2) = without_interrupts(|| { let e = EXT.lock(); (e.1, e.2) });
-    aurora_gfx::compositor::clamp_to_outputs(x, y, w as i32, h as i32, ext_side(), w2 as i32, h2 as i32)
+    let parts = place(w, h, &exts()).unwrap_or_default();
+    aurora_gfx::compositor::clamp_to_parts(x, y, w as i32, h as i32, &parts)
 }
 
 /// What each step of presentation copied, for `display` and the tests: frames rendered, frames whose damage

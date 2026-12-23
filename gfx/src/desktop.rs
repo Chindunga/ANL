@@ -191,9 +191,10 @@ const MIN_W: f32 = 380.0;
 const MIN_H: f32 = 260.0;
 
 /// An extended output: its size, and where it stands: on `side` of output `of` (0 the primary, k the k-th
-/// extended one, which must come earlier in the list).
+/// extended one, which must come earlier in the list). `id` names the output across changes (the kernel's
+/// driver output; 0 when unnamed, and then its place in the list does), so windows on it go where it goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Out { pub w: usize, pub h: usize, pub side: Side, pub of: u8 }
+pub struct Out { pub w: usize, pub h: usize, pub side: Side, pub of: u8, pub id: u8 }
 
 /// Where `outs` stand beside a primary `w` x `h` output: each one's desktop rectangle, touching the output it is
 /// placed beside, and its canvas column (side by side right of the primary, in list order). Err names the first
@@ -653,7 +654,7 @@ impl Desktop {
 
     /// Adds an extended output `w2` x `h2` on `side` of the primary one, or (0 x 0) takes them away.
     pub fn set_extended(&mut self, w2: usize, h2: usize, side: Side) {
-        let outs: &[Out] = if w2 == 0 || h2 == 0 { &[] } else { &[Out { w: w2, h: h2, side, of: 0 }] };
+        let outs: &[Out] = if w2 == 0 || h2 == 0 { &[] } else { &[Out { w: w2, h: h2, side, of: 0, id: 0 }] };
         let _ = self.set_outputs(outs);
     }
 
@@ -673,7 +674,9 @@ impl Desktop {
             let (cx, cy) = ((win.r.x + win.r.w / 2.0) as i32, (win.r.y + 12.0) as i32);
             if cx >= 0 && cx < w && cy >= 0 && cy < h { continue; }
             if let Some(k) = self.parts.iter().position(|p| p.reaches(cx, cy, cx + 1, cy + 1)) {
-                if let Some(n) = parts.get(k) {
+                let id = self.outs.get(k).map_or(0, |o| o.id);
+                let to = if id == 0 { Some(k) } else { outs.iter().position(|o| o.id == id) };
+                if let Some(n) = to.and_then(|t| parts.get(t)) {
                     win.r.x += (n.ex - self.parts[k].ex) as f32;
                     win.r.y += (n.ey - self.parts[k].ey) as f32;
                 }

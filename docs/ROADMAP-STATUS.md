@@ -959,8 +959,9 @@ Not yet:
   through it, but no second backend exists to prove the boundary.
 - **Multi-output.** A second monitor, connected at start or later, extends the desktop to the right
   left, above or below (GRAPHICS.md); `display <n> extend|left|right|above|below|mirror|dark` switches it,
-  and devd keeps the choice across restarts. A further monitor is mirrored. Not yet: more than one extended
-  output.
+  and devd keeps the choice across restarts. Up to three monitors extend the desktop at once, each beside
+  the primary or another one (`display 2 right of 1`); a fourth mirrors (QEMU `monitors`, three outputs).
+  Not yet: offsets along an edge and per-output scale.
 - **GPU composition.** Not done; only the cursor uses a hardware plane.
 
 ## Phase 6, §11.2: Native application SDK
@@ -1183,7 +1184,7 @@ suite writes each run to `target/perf-latest.txt` and compares it with `docs/evi
 |---|---|
 | Establish performance baselines before optimization | QEMU tested: `perfbase`, the boot line, `schedbench`; baseline recorded 2026-12-22 |
 | Measure boot, syscall, scheduling, reclaim, storage, IPC, graphics, network | Boot, system calls, scheduling, IPC (pipes, messages, service calls) and memory mapping are measured. Graphics: frame times and where they go (desktopd's slow-frame note), and the kernel loop's phases (`cpu`); a Terminal redraw costs 60% less after it ([PERFORMANCE.md](PERFORMANCE.md#frames-and-the-network-path-measured-2026-12-22)). Network: per-call upload times and netd's share. Storage: `file.copy` (whole-file writes committed to the disk, 2.4 to 5 MB/s in QEMU) and `file.sync` (11 ms); reads from the disk are not measured, as every read in the benchmark comes from the block cache. Reclaim: `reclaim` (a program freeing 8 MiB, 1.6 µs a page after memory calls stopped waiting for the desktop loop; it was 34 µs) |
-| Multi-monitor | Partly: a second monitor extends the desktop on any side (`display <n> extend\|left\|right\|above\|below`), mirrors it or stays dark, and devd keeps the choice (QEMU `monitors` suite). A third or later monitor mirrors; more than one extended output, per-output scale and offsets along an edge are not done ([GRAPHICS.md](GRAPHICS.md)) |
+| Multi-monitor | Partly: a second monitor extends the desktop on any side (`display <n> extend\|left\|right\|above\|below`), mirrors it or stays dark, and devd keeps the choice (QEMU `monitors` suite). Up to three extended outputs, each beside the primary or another (`display 2 right of 1`); per-output scale and offsets along an edge are not done ([GRAPHICS.md](GRAPHICS.md)) |
 | GPU-accelerated composition | Not started; the compositor draws in software |
 | Bluetooth, camera, printing, peripherals | Not started beyond the parallel-port printer path and USB storage, keyboard and mouse |
 | Filesystem caching and read-ahead from measurements | Block cache and read-ahead exist and are counted (`iotest`). Measured: mapped reads come from memory at 3.5 GB/s; appends rewrite the whole file (about 29 ms per 7000-byte append), which needs a chunked content format to fix |

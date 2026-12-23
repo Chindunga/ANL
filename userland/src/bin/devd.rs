@@ -26,22 +26,31 @@ mod svcfile;
 const CHOICES: &str = "/etc/aura/displays";
 const ROLES: [&str; 6] = ["extend", "extend-left", "extend-above", "extend-below", "mirror", "dark"];
 
+/// A display role: one of `ROLES`, or one that extends the desktop beside another output (`extend-left-2`,
+/// `extend-right-2`: a side, then the output, 1 to 15; at most 15 characters, as the kernel takes driver names).
+fn role_of(r: &str) -> Option<String> {
+    if ROLES.contains(&r) { return Some(String::from(r)); }
+    let (b, n) = r.rsplit_once('-')?;
+    let n: u8 = (n.len() <= 2 && n.bytes().all(|c| c.is_ascii_digit())).then(|| n.parse().ok()).flatten()?;
+    ((1..16).contains(&n) && ["extend-right", "extend-left", "extend-above", "extend-below"].contains(&b)).then(|| String::from(r))
+}
+
 /// The choices saved before a restart.
-fn load_choices() -> Vec<(String, &'static str)> {
+fn load_choices() -> Vec<(String, String)> {
     let mut reply = alloc::vec![0u8; 512 + sysabi::FILE_CHUNK_MAX];
     let Ok(text) = svcfile::load(CHOICES, &mut reply) else { return Vec::new() };
-    let mut out: Vec<(String, &'static str)> = Vec::new();
+    let mut out: Vec<(String, String)> = Vec::new();
     for l in core::str::from_utf8(&text).unwrap_or("").lines() {
         let mut w = l.split(' ');
         let (Some(k), Some(r)) = (w.next(), w.next()) else { continue };
-        let Some(r) = ROLES.into_iter().find(|x| *x == r) else { continue };
+        let Some(r) = role_of(r) else { continue };
         if k.starts_with("display") && k.len() <= 10 && out.len() < 16 { out.retain(|c| c.0 != k); out.push((String::from(k), r)); }
     }
     out
 }
 
 /// Writes the choices (said when it fails; they still hold until devd stops).
-fn save_choices(chosen: &[(String, &'static str)]) {
+fn save_choices(chosen: &[(String, String)]) {
     let mut text = String::new();
     for (k, r) in chosen { text.push_str(k); text.push(' '); text.push_str(r); text.push('\n'); }
     let mut reply = alloc::vec![0u8; 512 + sysabi::FILE_CHUNK_MAX];
@@ -141,11 +150,11 @@ const DISPLAYS: &[(u32, u32, &str, &str)] = &[(320, 200, "extend", "a monitor")]
 /// The answer for a monitor connected to output `key` ("display1"), `size` "WxH". A role the user chose for
 /// that output (`display <n> extend|mirror|dark`, `chosen`) comes before the table's; a monitor too small is
 /// left dark whatever was chosen.
-fn display(key: &str, size: &str, chosen: &[(String, &'static str)]) {
+fn display(key: &str, size: &str, chosen: &[(String, String)]) {
     let mut it = size.split('x');
     let w: u32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
     let h: u32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let mine = chosen.iter().find(|c| c.0 == key).map(|c| c.1);
+    let mine = chosen.iter().find(|c| c.0 == key).map(|c| c.1.as_str());
     match DISPLAYS.iter().find(|d| w >= d.0 && h >= d.1) {
         Some((_, _, _, _)) if mine == Some("dark") => {
             Line::new().s("devd: ").s(key).s(" (").s(size).s(") connected; left dark, as chosen before").say();
@@ -165,16 +174,16 @@ fn display(key: &str, size: &str, chosen: &[(String, &'static str)]) {
 
 /// The user chose what output `key` shows (`display` shell call, through the kernel): remembered for the
 /// monitors connected to it later, and answered at once for the one there now.
-fn display_set(key: &str, role: &str, chosen: &mut Vec<(String, &'static str)>) {
-    let Some(role) = ROLES.into_iter().find(|r| *r == role) else {
+fn display_set(key: &str, role: &str, chosen: &mut Vec<(String, String)>) {
+    let Some(role) = role_of(role) else {
         Line::new().s("devd: ").s(key).s(": ").s(role).s(" is not a display role; nothing changed").say();
         return;
     };
     chosen.retain(|c| c.0 != key);
-    chosen.push((String::from(key), role));
-    Line::new().s("devd: ").s(key).s(" set to ").s(role).s(" by the user; kept for monitors connected to it").say();
+    Line::new().s("devd: ").s(key).s(" set to ").s(&role).s(" by the user; kept for monitors connected to it").say();
+    chosen.push((String::from(key), role.clone()));
     save_choices(chosen);
-    if role == "dark" { Line::new().s("devd: none ").s(key).say(); } else { Line::new().s("devd: bind ").s(key).s(" ").s(role).say(); }
+    if role == "dark" { Line::new().s("devd: none ").s(key).say(); } else { Line::new().s("devd: bind ").s(key).s(" ").s(&role).say(); }
 }
 
 /// The answer for a USB device that appeared at `key` (controller and port path).

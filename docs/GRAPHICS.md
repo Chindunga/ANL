@@ -257,8 +257,18 @@ The rules are in one pure module, `gfx/src/surfspec.rs`, which the kernel uses a
    stands and refuses a layout in which one would overlap another or stand beside a later one, and nothing
    changes then. Windows on an output that moves go with it; the pointer and windows stay on the outputs
    (the gaps of an L-shaped desktop included). deskipc `Outputs` (tag 29) carries the list; the preview's
-   `extend` scenario checks three outputs and both refusals. Next: the kernel scans each out from its canvas column and devd keeps a choice per output (step 3);
-   the `monitors` suite with three monitors (step 4).
+   `extend` scenario checks three outputs and both refusals. Step 3 (done): the kernel keeps
+   a list of up to three extended outputs (`video::EXTS`), each with its own column of the screen buffer
+   (now four primary widths wide); devd's answer to the driver carries the column (screen op 5, bits 8-31),
+   and the virtio-gpu driver scans the output out from it. A role may name another output
+   (`extend-right-1`, from `display 2 right of 1`); where the place asked for is taken, the output stands on
+   the same side of another extended output, and beside the primary when the one it names does not extend
+   the desktop. When an output leaves, those beside it take its place and are shown again from their new
+   columns; one that no longer fits mirrors. Windows go with their output (`desktop::Out.id`). Step 4 (done):
+   the `monitors` suite runs with three outputs: output 2 extends right of the primary, moves right of
+   output 1, takes the Terminal dragged across from output 1, takes output 1's place when it is unplugged
+   (the Terminal going with it), and keeps it when output 1 comes back. Not done: offsets along an edge
+   (outputs line up at a corner) and per-output scale.
 
    6. Step 3: monitors connected at start-up are offered to devd as well (the kernel holds them until devd
       runs), so they extend the desktop by default instead of staying mirrored. `display <output>

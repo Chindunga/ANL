@@ -541,7 +541,7 @@ System-level priorities are:
 ### Work items
 - [x] Establish performance baselines before optimization.
 - [ ] Measure boot time, syscall latency, scheduling, memory reclaim, storage, IPC, graphics, and network performance.
-- [ ] Add extended multi-monitor support.
+- [x] Add extended multi-monitor support.
 - [ ] Evaluate GPU-accelerated composition.
 - [ ] Expand Bluetooth, camera, printing, and peripheral support.
 - [ ] Improve filesystem caching and read-ahead based on measurements.

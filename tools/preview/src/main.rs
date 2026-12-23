@@ -339,7 +339,7 @@ fn extend(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
     // Three extended outputs: one left of the primary, one above it, one right of the one above.
     {
         use aurora_gfx::desktop::Out;
-        let outs = [Out { w: 1024, h: 768, side: Side::Left, of: 0 }, Out { w: 800, h: 600, side: Side::Above, of: 0 }, Out { w: 640, h: 480, side: Side::Right, of: 2 }];
+        let outs = [Out { w: 1024, h: 768, side: Side::Left, of: 0, id: 0 }, Out { w: 800, h: 600, side: Side::Above, of: 0, id: 0 }, Out { w: 640, h: 480, side: Side::Right, of: 2, id: 0 }];
         check(d.set_outputs(&outs).is_ok(), "three extended outputs are accepted");
         d.render();
         check(d.back().w == 1280 + 1024 + 800 + 640, &format!("the canvas holds all four outputs side by side ({})", d.back().w));
@@ -349,9 +349,18 @@ fn extend(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
         d.handle(Event::Pointer { x: -500, y: -300 }, s);
         check(d.cursor.0 >= -1024 && (d.cursor.1 >= 0 || d.cursor.0 >= 0), &format!("the pointer stays off the gap above the left output ({:?})", d.cursor));
         save(d.back(), "extended-three");
-        let bad_outs = [Out { w: 1024, h: 768, side: Side::Left, of: 0 }, Out { w: 800, h: 600, side: Side::Left, of: 0 }];
+        let bad_outs = [Out { w: 1024, h: 768, side: Side::Left, of: 0, id: 0 }, Out { w: 800, h: 600, side: Side::Left, of: 0, id: 0 }];
         check(d.set_outputs(&bad_outs).is_err() && d.outputs().len() == 3, "an output that would overlap another is refused, and nothing changes");
-        check(d.set_outputs(&[Out { w: 800, h: 600, side: Side::Right, of: 2 }]).is_err(), "an output beside a later one is refused");
+        check(d.set_outputs(&[Out { w: 800, h: 600, side: Side::Right, of: 2, id: 0 }]).is_err(), "an output beside a later one is refused");
+        // Named outputs: a window on output B (right of A, which is above the primary) goes with B when A goes.
+        let a = Out { w: 1024, h: 768, side: Side::Above, of: 0, id: 1 };
+        let b = Out { w: 800, h: 600, side: Side::Right, of: 1, id: 2 };
+        d.set_outputs(&[a, b]).unwrap();
+        let ti = d.wins.iter().position(|w| w.app == aurora_gfx::App::Terminal).unwrap();
+        d.wins[ti].r.x = 1150.0; d.wins[ti].r.y = -600.0;
+        d.set_outputs(&[Out { side: Side::Right, of: 0, ..b }]).unwrap();
+        let r = d.wins[ti].r;
+        check((r.x, r.y) == (1406.0, 168.0), &format!("a window on an output that moves goes with it, by name ({},{})", r.x, r.y));
         d.set_outputs(&[]).unwrap();
         d.render();
         check(d.back().w == 1280 && d.wins.iter().all(|w| w.r.x + 80.0 <= 1280.0 && w.r.x + w.r.w >= 80.0), "taking them away brings every window back");

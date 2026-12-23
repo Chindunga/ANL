@@ -184,14 +184,17 @@ pub struct Displays {
     pub role: [u8; 16],
     /// Per output: when devd was asked about its monitor (ms; 0 not asked).
     pub asked: [u64; 16],
+    /// Per output that extends the desktop: the x of its column in the screen buffer (answered with it).
+    pub at: [u32; 16],
 }
-pub static DISPLAYS: crate::klock::Mutex<Displays> = crate::klock::Mutex::new(Displays { events: Vec::new(), answer: [0; 16], size: [(0, 0); 16], role: [0; 16], asked: [0; 16] });
+pub static DISPLAYS: crate::klock::Mutex<Displays> = crate::klock::Mutex::new(Displays { events: Vec::new(), answer: [0; 16], size: [(0, 0); 16], role: [0; 16], asked: [0; 16], at: [0; 16] });
 
 pub fn screen(pid: u32, op: u64) -> u64 {
     if !GRANTS.lock().iter().any(|g| g.pid == pid && g.display) { return u64::MAX; }
     // Display hot plug: op 4 reports a change on an output (bits 8-15 output, bit 16 connected, 24-39 width,
     // 40-55 height); op 5 asks for the answer about one output (bits 8-15): 0 pending, 1 show (mirror), 2 leave
-    // dark, 3 extend the desktop (show the screen buffer right of the primary output).
+    // dark, 3 extend the desktop (show the screen buffer from x = bits 8-31 of the answer: the output's column
+    // right of the primary output).
     match op & 0xFF {
         4 => {
             let scanout = (op >> 8) as u8;
@@ -206,7 +209,7 @@ pub fn screen(pid: u32, op: u64) -> u64 {
         5 => {
             let scanout = ((op >> 8) as u8).min(15) as usize;
             let mut d = DISPLAYS.lock();
-            return match d.answer[scanout] { 0 => u64::MAX, 1 => 0, 2 => { d.answer[scanout] = 0; 1 } 4 => { d.answer[scanout] = 0; 3 } _ => { d.answer[scanout] = 0; 2 } };
+            return match d.answer[scanout] { 0 => u64::MAX, 1 => 0, 2 => { d.answer[scanout] = 0; 1 } 4 => { d.answer[scanout] = 0; 3 | (d.at[scanout] as u64) << 8 } _ => { d.answer[scanout] = 0; 2 } };
         }
         _ => {}
     }
