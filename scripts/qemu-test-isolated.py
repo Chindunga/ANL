@@ -1089,12 +1089,33 @@ def boot9():
         return -1
     a, b = first_loud(pcm), first_loud(e)
     if a < 0 or b < 0 or len(e) < 48000 * 2 * 3: failures.append("audio: no beep found in the card's output"); return
-    off = a - b
+    # The clip beeps once a second, so a beep alone does not say where the clip started: try each beep onset in the
+    # recording (a loud sample after a quiet half second) and keep the best match of the clip's first 3 s. Once,
+    # the first loud sample was not the clip's first beep and the check compared the wrong seconds (-0.0 dB,
+    # 2026-12-23; docs/FLAKY-TESTS.md).
+    onsets, quiet = [], 0
+    for i in range(0, len(pcm), 2):
+        if abs(pcm[i]) > 4000:
+            if quiet >= 24000: onsets.append(i)
+            quiet = 0
+            if len(onsets) >= 12: break
+        else: quiet += 1
+    if a not in onsets: onsets.insert(0, a)
+    # A beep right after other sound has no quiet before it: the seconds before each onset are candidates too.
+    onsets = sorted({o - k * 48000 * 2 for o in onsets for k in range(4) if o - k * 48000 * 2 >= 0})
     seg = slice(b, b + 48000 * 2 * 3)
-    num = sum(v * v for v in e[seg]); den = sum((e[i] - pcm[i + off]) ** 2 for i in range(seg.start, seg.stop)) or 1
+    num = sum(v * v for v in e[seg])
     import math
+    best = (-1e9, a)
+    for at in onsets:
+        off = at - b
+        if off + seg.stop > len(pcm): continue
+        den = sum((e[i] - pcm[i + off]) ** 2 for i in range(seg.start, seg.stop, 7)) * 7 or 1
+        best = max(best, (10 * math.log10(num / den), at))
+    off = best[1] - b
+    den = sum((e[i] - pcm[i + off]) ** 2 for i in range(seg.start, seg.stop)) or 1
     snr = 10 * math.log10(num / den)
-    print(f"host: audio out matches decoded track, SNR {snr:.1f} dB over 3 s")
+    print(f"host: audio out matches decoded track, SNR {snr:.1f} dB over 3 s (clip found at {best[1] / 2 / 48000:.2f} s in the recording, {len(onsets)} beep onset(s) tried)")
     if snr < 40: failures.append(f"audio: card output SNR {snr:.1f} dB")
     for name, mono in (("avc.mp4", True), ("hevc-aac.mp4", False)):
         cmd = ["ffmpeg", "-nostdin", "-v", "error", "-i", f"target/b9src/{name}", "-map", "0:a:0"]
