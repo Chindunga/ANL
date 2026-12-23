@@ -274,4 +274,48 @@ with tempfile.TemporaryDirectory(prefix="aurora-ab-") as tmp:
         subprocess.run(["mcopy", "-o", "-i", esp, src, f"::/aurora/slots/{dst}"], check=True, env=env)
     d, _ = boot("booting confirmed A generation 3")
     assert "inactive B rejected: SECURITY_VIOLATION" in d, d
+
+    # Power cut while an update was being copied (roadmap §12.2): the manifest is in place but only the first
+    # half of the image. The selector refuses it and starts the confirmed slot; so it does with the manifest
+    # and no image at all (cut before the image was begun).
+    half = work / "half.efi"
+    half.write_bytes(a.read_bytes()[: a.stat().st_size // 2])
+    for src, dst in ((manifest, "b.man"), (half, "b.efi")):
+        subprocess.run(["mcopy", "-o", "-i", esp, src, f"::/aurora/slots/{dst}"], check=True, env=env)
+    d, _ = boot("booting confirmed A generation 3")
+    assert "inactive B rejected: " in d and "trial B" not in d, d
+    subprocess.run(["mdel", "-i", esp, "::/aurora/slots/b.efi"], check=True, env=env)
+    d, _ = boot("booting confirmed A generation 3")
+    assert "trial B" not in d and "inactive B rejected" not in d, d
+    print("power cut while copying an update: the confirmed slot starts", flush=True)
+
+    # Generation 4 (tried before, it did not prove itself) confirmed by hand, so a new trial can follow.
+    for src, dst in ((work / "gen4.man", "b.man"), (a, "b.efi")):
+        subprocess.run(["mcopy", "-o", "-i", esp, src, f"::/aurora/slots/{dst}"], check=True, env=env)
+    boot("confirmed B generation 4", prompt=True)
+    # A full boot partition during an update: a generation-5 trial in slot A starts and runs, but neither its
+    # health proof nor the history line can be written. The kernel says so, the next start keeps generation 4,
+    # and the history is still there afterwards (the selector writes it to a new file first).
+    hist_before = subprocess.run(["mtype", "-i", esp, "::/aurora/slots/history"], check=True, env=env, capture_output=True, text=True).stdout
+    manifest = work / "gen5a.man"
+    sign(5, a, manifest)
+    subprocess.run(["mcopy", "-o", "-i", esp, manifest, "::/aurora/slots/a.man"], check=True, env=env)
+    free = int(re.search(r"([\d ]+) bytes free", subprocess.run(["mdir", "-i", esp, "::/"], check=True, env=env, capture_output=True, text=True).stdout).group(1).replace(" ", ""))
+    filler = work / "filler"
+    filler.write_bytes(bytes(free))
+    subprocess.run(["mcopy", "-o", "-i", esp, filler, "::/filler"], check=True, env=env)
+    left = re.search(r"([\d ]+) bytes free", subprocess.run(["mdir", "-i", esp, "::/"], check=True, env=env, capture_output=True, text=True).stdout).group(1).replace(" ", "")
+    print(f"boot partition filled: {free} bytes taken, {left} left", flush=True)
+    d, serial = boot("trial A generation 5", serial_want="health proof could not be written")
+    assert "update history could not be written" in d, d
+    d, _ = boot("booting confirmed B generation 4")
+    assert "TPM floor 4" in d and "trial A" not in d, d
+    hist_full = subprocess.run(["mtype", "-i", esp, "::/aurora/slots/history"], check=True, env=env, capture_output=True, text=True).stdout
+    assert hist_full.strip() and hist_full.splitlines()[0] == hist_before.splitlines()[0], (hist_before, hist_full)
+    subprocess.run(["mdel", "-i", esp, "::/filler"], check=True, env=env)
+    # With room again the machine starts as before, and the history from before the full partition is intact.
+    d, _ = boot("booting confirmed B generation 4")
+    hist = subprocess.run(["mtype", "-i", esp, "::/aurora/slots/history"], check=True, env=env, capture_output=True, text=True).stdout
+    assert "confirmed generation 4 in slot B (confirmed by hand)" in hist, hist
+    print("full boot partition during an update: the trial ran, the history was kept, generation 4 stayed", flush=True)
     print("TPM-backed A/B rollback protection and automatic trial confirmation passed in QEMU/OVMF with swtpm")

@@ -125,7 +125,18 @@ latest: ...`), and the admin can read the whole file under that mount.
 Software > History shows the same events among the package installs and
 updates, with a red mark and the reason for a trial that fell back.
 The file holds status text only, never a secret or a proof. Writing it is
-best effort: a full or damaged boot partition does not stop a boot.
+best effort: a full or damaged boot partition does not stop a boot. The selector
+writes the new history to `history.new` and replaces the old file only once all
+of it is written, so a full boot partition loses the new line (the selector says
+`the update history could not be written`), not the history; a start cut off
+between the two steps leaves `history.new`, which the next note reads.
+
+Power cuts and a full partition during an update are tested in the A/B smoke: a
+manifest beside half an image (the copy was cut) is rejected and the confirmed
+slot starts; a manifest without its image is passed over; a trial on a full boot
+partition runs, cannot write its health proof (the kernel warns, `confirm with C`)
+or the history line, the next start keeps the confirmed generation, and the
+history from before is intact.
 
 Without a valid proof, the selector asks for `C` as before: press it only
 if the trial worked. Without confirmation, the previous confirmed slot

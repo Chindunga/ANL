@@ -498,7 +498,7 @@ System-level priorities are:
 - [x] Define signing-key rotation and revocation.
 - [x] Add package inspection and permission review.
 - [x] Test malformed, conflicting, incomplete, and malicious packages.
-- [ ] Polish the graphical Software application.
+- [x] Polish the graphical Software application.
 ### Acceptance criteria
 - Failed installation leaves the system in a known state.
 - Package provenance and permissions are inspectable.
@@ -510,7 +510,7 @@ System-level priorities are:
 - [x] Preserve a known-good bootable system state.
 - [x] Verify kernel, ABI, driver, and service compatibility.
 - [x] Add automatic rollback after failed activation or boot.
-- [ ] Test power loss and disk-full conditions during updates.
+- [x] Test power loss and disk-full conditions during updates.
 - [ ] Add graphical update history and recovery.
 - [x] Document recovery media and offline repair.
 ### Acceptance criteria

@@ -23,6 +23,8 @@ const TRIAL_PREFIX: &[u8] = b"aurora-trial-v1 ";
 /// Update history on the ESP: one line per decision (trial, confirmation, fall-back, recovery), the newest last,
 /// at most `HISTORY_LINES`. Status text only; the running system reads it (the ESP is mounted read-only there).
 const HISTORY: &CStr16 = cstr16!("\\aurora\\slots\\history");
+/// The new history while it is written: it replaces `HISTORY` only once all of it is on the disk.
+const HISTORY_NEW: &CStr16 = cstr16!("\\aurora\\slots\\history.new");
 const HISTORY_LINES: usize = 24;
 type EfiResult<T> = Result<T, Status>;
 
@@ -190,18 +192,48 @@ fn note(args: core::fmt::Arguments<'_>) {
     }
     let _ = write!(line, "{args}");
     let Ok(mut root) = esp_root() else { return };
-    let old = read(&mut root, HISTORY, 8192).unwrap_or_default();
+    // A start cut off between the two steps below leaves only the new file.
+    let old = read(&mut root, HISTORY, 8192).or_else(|_| read(&mut root, HISTORY_NEW, 8192)).unwrap_or_default();
     let mut lines: Vec<&[u8]> = old.split(|&b| b == b'\n').filter(|l| !l.is_empty()).collect();
     lines.push(line.as_bytes());
     let keep = &lines[lines.len().saturating_sub(HISTORY_LINES)..];
     let mut out = Vec::new();
     for l in keep { out.extend_from_slice(l); out.push(b'\n'); }
-    if let Ok(f) = root.open(HISTORY, FileMode::ReadWrite, FileAttribute::empty()) {
+    // The new history goes to its own file first: on a full ESP that write fails and the old history stays as
+    // it was (without this line) instead of being lost.
+    if !write_whole(&mut root, HISTORY_NEW, &out) {
+        say(format_args!("Aurora A/B: the update history could not be written (the boot partition may be full); kept as it was"));
+        delete(&mut root, HISTORY_NEW);
+        return;
+    }
+    delete(&mut root, HISTORY);
+    if !rename(&mut root, HISTORY_NEW, cstr16!("history")) {
+        say(format_args!("Aurora A/B: the update history is in history.new (it could not be renamed)"));
+    }
+}
+
+fn delete(root: &mut Directory, name: &CStr16) {
+    if let Ok(f) = root.open(name, FileMode::ReadWrite, FileAttribute::empty()) {
         if let Some(f) = f.into_regular_file() { let _ = f.delete(); }
     }
-    if let Ok(f) = root.open(HISTORY, FileMode::CreateReadWrite, FileAttribute::empty()) {
-        if let Some(mut f) = f.into_regular_file() { let _ = f.write(&out); let _ = f.flush(); }
-    }
+}
+
+/// Writes `bytes` as the whole of a new file `name`: true only when all of it was written and flushed.
+fn write_whole(root: &mut Directory, name: &CStr16, bytes: &[u8]) -> bool {
+    delete(root, name);
+    let Ok(f) = root.open(name, FileMode::CreateReadWrite, FileAttribute::empty()) else { return false };
+    let Some(mut f) = f.into_regular_file() else { return false };
+    f.write(bytes).is_ok() && f.flush().is_ok()
+}
+
+/// Gives file `from` the name `to` (in the same directory).
+fn rename(root: &mut Directory, from: &CStr16, to: &CStr16) -> bool {
+    let Ok(f) = root.open(from, FileMode::ReadWrite, FileAttribute::empty()) else { return false };
+    let Some(mut f) = f.into_regular_file() else { return false };
+    let Ok(info) = f.get_boxed_info::<FileInfo>() else { return false };
+    let mut buf = vec![0u8; 256];
+    let Ok(new) = FileInfo::new(&mut buf, info.file_size(), info.physical_size(), *info.create_time(), *info.last_access_time(), *info.modification_time(), info.attribute(), to) else { return false };
+    f.set_info(new).is_ok() && f.flush().is_ok()
 }
 
 /// Like `note`, unless the newest line already says this (a refused image stays refused at every start).
