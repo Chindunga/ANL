@@ -708,9 +708,18 @@ fn switch(s: &mut Sched, cpu: usize, rsp: u64) -> u64 {
         // age the others faster, or the wait bonus would wash out nice shares.
         let age = cpu < MAXCPU && s.aged[cpu] != now;
         if age { s.aged[cpu] = now; }
+        // Waiting is counted per class: when a task runs, the tasks of its class that could have run here stop
+        // waiting too. Within a class the weighted run time alone decides (it cannot starve anyone: the one
+        // that runs falls behind), so nice values and account weights keep their shares; the wait bonus only
+        // lets a lower class through when higher ones keep the CPU. (Counted per task, it let any task run one
+        // tick in nine whatever its weight: a user at weight 128 got 17 ticks against 44 where it should get 6.)
+        let ran = s.tasks[next].as_ref().filter(|t| t.pid != 0 && !t.idle).map(|t| (class(t), class(t) as u64 == sysabi::PRIO_REALTIME));
         for i in 0..MAX {
-            let ok = age && s.tasks[i].as_ref().is_some_and(|t| eligible(t, cpu, user_cpus));
-            if let Some(t) = s.tasks[i].as_mut() { if i == next { t.wait = 0; } else if ok { t.wait = t.wait.saturating_add(1); } }
+            let ok = s.tasks[i].as_ref().is_some_and(|t| eligible(t, cpu, user_cpus));
+            if let Some(t) = s.tasks[i].as_mut() {
+                let same = ran.is_some_and(|(c, rt)| !rt && class(t) == c);
+                if i == next || (ok && same) { t.wait = 0; } else if ok && age { t.wait = t.wait.saturating_add(1); }
+            }
         }
     }
     if next == usize::MAX { next = s.idle[cpu]; }
