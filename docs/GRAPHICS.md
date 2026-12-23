@@ -214,22 +214,41 @@ The rules are in one pure module, `gfx/src/surfspec.rs`, which the kernel uses a
      (`advanced_output`) turns effects off and on from Terminal, checks the status line, the pacing period,
      and that most 20 ms slots needed no tick.
 
-   Not yet: **extended displays**. The virtio-gpu driver shows the desktop on every scanout the host offers,
-   mirrored (`userland/src/bin/virtio-gpu.rs`). Extending it would need a desktop larger than the
-   firmware's screen, with per-output placement. The planned design follows the picture's path today:
-   `desktopd` draws into its back canvas (`Desktop::back`, the firmware's size), the kernel pulls the damaged
-   rows into its own copy (`kernel/src/udesk.rs`, `pull`) and writes them to the RAM screen buffer, and the
-   driver copies the damage to resource 1, which scanout 0 shows.
+   **Extended displays** (done). A monitor plugged into a second output extends the desktop to the right of
+   the primary output: windows and the pointer cross the edge, while the menu bar, the Dock, notifications
+   and centred sheets stay on the primary output. The picture follows the same path as before:
+   `desktopd` draws into its back canvas (`Desktop::back`), the kernel pulls the damaged rows into its own
+   copy (`kernel/src/udesk.rs`, `pull`) and writes them to the RAM screen buffer, and the driver copies the
+   damage to resource 1.
    1. The kernel allocates the screen buffer, before boot services end, with a row stride of twice the
       firmware's width, so a second output of up to the same size fits to the right. `fb.w` stays the
-      primary width; only the copy and the driver use the stride.
-   2. The driver backs resource 1 with the whole stride and shows `(0, 0, w, h)` on scanout 0 and
-      `(w, 0, w2, h2)` on an extended output; devd answers `extend` (the default) or `mirror`.
-   3. `desktopd`'s back canvas grows to the total width when an output is added. The desktop keeps two
-      sizes: the primary output, which the menu bar, Dock, notifications and centred sheets use, and the
-      whole desktop, which bounds the pointer, window moves and the wallpaper.
-   4. Tests: the `monitors` suite answers `extend`, checks that output 1 shows wallpaper rather than a copy
-      of output 0, drags a window across the edge and screendumps both outputs. Every other suite keeps
-      the 1280x800 primary output it checks today. **GPU acceleration**: composition stays on the CPU. Only
+      primary width; only the copy and the driver use the stride (`screen` op 6 reports it).
+   2. When a monitor is connected, devd answers `extend` (the default) or `mirror`. The kernel extends one
+      output at a time, at the monitor's size within the room in the buffer (`width <= stride - w`,
+      `height <= h`), and records it (`video::EXT`). It mirrors a further output, or one with no room. The
+      driver backs resource 1 with the whole stride, shows `(0, 0, w, h)` on scanout 0 and `(w, 0, w2, h2)`
+      on the extended output, and copies damage up to the stride. After a wake it sets the extended output
+      up again.
+   3. The kernel tells the desktop (`Screen::set_extended`; deskipc `Extend`). `desktopd`'s compositor and
+      wallpaper grow to the total width (the wallpaper is drawn again at the second output's size beside
+      the primary's). The desktop keeps two sizes: the primary output (`w`, `h`) for the bar, the Dock and
+      sheets, and the whole desktop (`total_w`) that bounds the pointer, window moves and resizes. The
+      kernel's pointer is bounded the same way. While the screen is locked, the sign-in screen is on the
+      primary output and the extended one is dark, so no window shows there.
+   4. When the extended monitor is pulled, the output is turned off, the desktop shrinks back, and windows
+      that were on the extended output come back onto the primary one, as does the pointer. A desktopd
+      that is restarted, or a session switched to, is told about the extended output.
+   5. Tests: `aurora-preview extend` (in the release gate) extends a 1280x800 desktop by 1024x768, checks
+      the picture's width, the wallpaper there, the pointer's right edge, a Terminal dragged across, the dark
+      extended output while locked, every frame against a full composition, and that taking the output away
+      brings the Terminal and the pointer back. The `monitors` suite signs in, connects a 1024x768 monitor, checks devd's `extend`, the
+      kernel, driver and desktop lines and that output 1 is lit, drags the Terminal 1100 px right across
+      the edge and checks that output 1 shows it (the area it moved onto changed), then pulls the monitor
+      and checks the desktop is 1280x800 again. It repeats at 800x600 and ends with a 160x120 monitor left
+      dark. Every other suite keeps the 1280x800 primary output. Monitors present at boot are still
+      mirrored by the driver's start-up (`boot10`).
+
+   Not yet: an extended output left of or above the primary, more than one extended output, per-output
+   scale. **GPU acceleration**: composition stays on the CPU. Only
    the pointer uses a hardware plane (the virtio-gpu cursor). The refresh rate is fixed at 60 Hz and is not
    read from EDID.

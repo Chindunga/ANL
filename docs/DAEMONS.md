@@ -147,8 +147,9 @@ the port daemons itself.
      0079). The card's disks then become a drive bay, matched as above. Tested in the `sasbay` suite.
    - *devd chooses what a newly connected monitor shows* (done). When the display driver sees a monitor
      plugged into one of its outputs (HDMI/DisplayPort hot-plug detect), the kernel sends devd
-     `display display<N> <W>x<H>`. devd's display table answers `bind display<N> mirror` for a monitor of at
-     least 320x200, else `none` (left dark). The kernel accepts only roles it knows (`mirror`). See
+     `display display<N> <W>x<H>`. devd's display table answers `bind display<N> extend` for a monitor of at
+     least 320x200, else `none` (left dark). The kernel accepts only roles it knows (`extend`, `mirror`);
+     it mirrors where it cannot extend (an output already extends the desktop). See
      DRIVERS.md, virtio-gpu. Tested in the `monitors` suite.
    - *devd names the role of server parts put in* (done). When the BMC reports a power supply put into its
      bay or a fan put into its slot, the kernel sends devd `part <name> psu|fan <state>`. devd's parts table

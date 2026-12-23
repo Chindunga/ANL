@@ -175,17 +175,21 @@ pub struct DisplayEvent { pub scanout: u8, pub connected: bool, pub w: u16, pub 
 pub struct Displays {
     /// Changes the loop has not handled yet.
     pub events: Vec<DisplayEvent>,
-    /// Per output: 0 no question, 1 waiting for devd, 2 show the desktop, 3 leave it dark.
+    /// Per output: 0 no question, 1 waiting for devd, 2 show the desktop (mirror), 3 leave it dark, 4 extend
+    /// the desktop onto it.
     pub answer: [u8; 16],
+    /// Per output: the size of the monitor last connected to it.
+    pub size: [(u16, u16); 16],
     /// Per output: when devd was asked about its monitor (ms; 0 not asked).
     pub asked: [u64; 16],
 }
-pub static DISPLAYS: crate::klock::Mutex<Displays> = crate::klock::Mutex::new(Displays { events: Vec::new(), answer: [0; 16], asked: [0; 16] });
+pub static DISPLAYS: crate::klock::Mutex<Displays> = crate::klock::Mutex::new(Displays { events: Vec::new(), answer: [0; 16], size: [(0, 0); 16], asked: [0; 16] });
 
 pub fn screen(pid: u32, op: u64) -> u64 {
     if !GRANTS.lock().iter().any(|g| g.pid == pid && g.display) { return u64::MAX; }
     // Display hot plug: op 4 reports a change on an output (bits 8-15 output, bit 16 connected, 24-39 width,
-    // 40-55 height); op 5 asks for the answer about one output (bits 8-15): 0 pending, 1 show, 2 leave dark.
+    // 40-55 height); op 5 asks for the answer about one output (bits 8-15): 0 pending, 1 show (mirror), 2 leave
+    // dark, 3 extend the desktop (show the screen buffer right of the primary output).
     match op & 0xFF {
         4 => {
             let scanout = (op >> 8) as u8;
@@ -193,13 +197,14 @@ pub fn screen(pid: u32, op: u64) -> u64 {
             let ev = DisplayEvent { scanout, connected: op >> 16 & 1 == 1, w: (op >> 24) as u16, h: (op >> 40) as u16 };
             let mut d = DISPLAYS.lock();
             d.answer[scanout as usize] = if ev.connected { 1 } else { 0 };
+            if ev.connected { d.size[scanout as usize] = (ev.w, ev.h); }
             if d.events.len() < 32 { d.events.push(ev); }
             return 0;
         }
         5 => {
             let scanout = ((op >> 8) as u8).min(15) as usize;
             let mut d = DISPLAYS.lock();
-            return match d.answer[scanout] { 0 => u64::MAX, 1 => 0, 2 => { d.answer[scanout] = 0; 1 } _ => { d.answer[scanout] = 0; 2 } };
+            return match d.answer[scanout] { 0 => u64::MAX, 1 => 0, 2 => { d.answer[scanout] = 0; 1 } 4 => { d.answer[scanout] = 0; 3 } _ => { d.answer[scanout] = 0; 2 } };
         }
         _ => {}
     }
@@ -216,7 +221,8 @@ pub fn screen(pid: u32, op: u64) -> u64 {
         // One damaged rectangle at a time (0: none left). The rectangles together cover what op 1 would report.
         3 => {
             if s.reset { s.reset = false; s.regions.clear(); return 1 << 63; }
-            let next = if s.regions.is_full() { Some(Region::new(0, 0, s.w, s.h)) } else { s.regions.rects().first().copied() };
+            // Whole: the tracker's width, which spans an extended display too (`regions.resize`).
+            let next = if s.regions.is_full() { let (rw, rh) = s.regions.size(); Some(Region::new(0, 0, rw, rh)) } else { s.regions.rects().first().copied() };
             let Some(r) = next else {
                 // Damage recorded only as the rectangle (after a wake from sleep).
                 return match s.damage.take() {

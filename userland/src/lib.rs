@@ -1205,10 +1205,14 @@ pub mod drv {
         let op = 4 | (output as u64 & 0xFF) << 8 | (connected as u64) << 16 | (w as u64 & 0xFFFF) << 24 | (h as u64 & 0xFFFF) << 40;
         syscall(SYS_SCREEN, op, 0);
     }
-    /// devd's answer about the monitor on `output`: None while it is pending, Some(true) to show the desktop,
-    /// Some(false) to leave it dark. Also Some(false) when nothing was asked.
-    pub fn display_answer(output: u32) -> Option<bool> {
-        match syscall(SYS_SCREEN, 5 | (output as u64 & 0xFF) << 8, 0) { 0 => None, 1 => Some(true), _ => Some(false) }
+    /// What a newly connected monitor shows, as devd chose (`display_answer`).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Show { Mirror, Dark, Extend }
+    /// devd's answer about the monitor on `output`: None while it is pending; Mirror shows the desktop, Extend
+    /// the screen buffer right of the primary output (docs/GRAPHICS.md), Dark nothing. Also Dark when nothing was
+    /// asked.
+    pub fn display_answer(output: u32) -> Option<Show> {
+        match syscall(SYS_SCREEN, 5 | (output as u64 & 0xFF) << 8, 0) { 0 => None, 1 => Some(Show::Mirror), 3 => Some(Show::Extend), _ => Some(Show::Dark) }
     }
 
     #[inline(always)] pub fn rd8(a: u64) -> u8 { unsafe { core::ptr::read_volatile(a as *const u8) } }

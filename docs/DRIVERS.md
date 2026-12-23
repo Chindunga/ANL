@@ -209,8 +209,8 @@ same resource on every other scanout, so each display the host has shows the des
 updates all of them at once. A scanout whose host display reports a size shows the top-left part of that
 size; one without (QEMU's extra outputs under `-display none`) shows the whole desktop. The boot log names
 them (`[ ok ] virtio-gpu: 2 scanouts; the desktop is mirrored on scanout 1 (...)`). The `boot10` QEMU test
-runs with `max_outputs=2`. Extended desktops (one area per display) are not done: the desktop has one
-screen buffer and one coordinate space.
+runs with `max_outputs=2`. Outputs present at boot are mirrored; a monitor connected later extends the
+desktop (below).
 
 **Display hot plug (hot-plug detect).** A monitor plugged into or pulled from an HDMI or DisplayPort
 connector reaches the driver as virtio-gpu's display event: the device raises `events_read` and the host's
@@ -219,17 +219,23 @@ display list changes. The driver checks four times a second, clears the event, a
 - An output whose monitor went away is turned off at once (`SET_SCANOUT` with no resource), and the kernel
   is told.
 - For an output that gained a monitor, the driver reports the monitor's size (`screen` op 4). The kernel
-  sends devd `display display<N> <W>x<H>`, and devd answers `bind display<N> mirror` or `none` (DAEMONS.md).
-  The driver polls for the answer (`screen` op 5). With `mirror` it shows the desktop on the output, at the
-  monitor's size or the desktop's, whichever is smaller. With `none` the output stays dark. Without devd,
-  or after 10 s of silence, the kernel answers `mirror` itself.
-- An output that keeps its monitor but changes mode follows the new size without asking.
+  sends devd `display display<N> <W>x<H>`, and devd answers `bind display<N> extend` (its default),
+  `mirror` or `none` (DAEMONS.md). The driver polls for the answer (`screen` op 5: 1 mirror, 2 dark, 3
+  extend). With `extend` the output shows the screen buffer right of the primary output, at the monitor's
+  size within the room the buffer has (`[ ok ] virtio-gpu: scanout 1 extends the desktop (1024x768 at
+  x=1280 in the screen buffer)`), and the desktop grows onto it (GRAPHICS.md, extended displays). Only one
+  output extends the desktop; for another the kernel answers mirror. With `mirror` it shows the desktop on
+  the output, at the monitor's size or the desktop's, whichever is smaller. With `none` the output stays
+  dark. Without devd, or after 10 s of silence, the kernel answers `mirror` itself.
+- An output that keeps its monitor but changes mode follows the new size without asking (a mirrored one;
+  an extended one keeps the size the desktop was given).
+- When the extended monitor goes away, the desktop shrinks back to the primary output.
 - Output 0, the primary, keeps the desktop whatever happens to its monitor.
 
 Tested in the `monitors` suite. QEMU's VNC server on output 1 (`-vnc ...,display=gpu0,head=1`) sends the
-desktop-size requests that stand in for plugging and pulling. The suite connects a monitor at 1024x768,
-disconnects it, connects it at 800x600, and disconnects it again. Each time devd chooses `mirror`, and a
-screenshot of output 1 itself shows the desktop. Last, a 160x120 monitor that devd leaves dark. Real HDMI
+desktop-size requests that stand in for plugging and pulling. The suite signs in, connects a monitor at 1024x768,
+drags the Terminal across onto it, disconnects it, connects it at 800x600, and disconnects it again. Each
+time devd chooses `extend`, a screenshot of output 1 itself is lit, and after the drag it shows the window. Last, a 160x120 monitor that devd leaves dark. Real HDMI
 and DisplayPort hot-plug detect lines (on Intel, AMD or other GPUs) need those GPUs' own drivers, which
 Aurora does not have, so it is not tested on real hardware.
 

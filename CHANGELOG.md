@@ -2,6 +2,7 @@
 
 ## Unreleased (after 0.11.0)
 
+- Extended displays: a monitor connected to a second output now extends the desktop to its right (devd's new default role `extend`; `mirror` stays). Windows and the pointer cross over; the menu bar, Dock and dialogs stay on the main screen; the sign-in screen leaves the extended output dark. Pulling the monitor brings its windows back. The screen buffer has twice the firmware's row width (`screen` op 6), the driver shows the right half on the extended scanout, and desktopd's compositor grows to the whole width (deskipc `Extend`). The `monitors` suite drags a window across the edge and checks the second output shows it.
 - System update history: the boot selector writes each decision (trial, confirmed by its health proof or by hand, fell back, firmware rejection, recovered boot state) with the firmware time to `\aurora\slots\history` on the boot partition, keeping the last 24. The running system logs the newest line at its first frame. `test-ab.sh` checks the sequence of a whole run.
 - Flaky tests: the FAT host tests shared scratch files between parallel threads (the FAT16/mtools failure, R-08); `schedbench` passes a round that is even on ticks or on work done and reruns an uneven one once; `exitstorm` runs a second storm before calling a heap shortfall a leak; the Task Manager graph shot waits for the graphs to scroll.
 

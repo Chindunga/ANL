@@ -44,6 +44,7 @@ fn main() {
     if only == "perms" { perms(&mut d, &mut s); return; }
     if only == "disks" { disks(&mut d, &mut s); return; }
     if only == "damage" { std::process::exit(damage(&mut d, &mut s)); }
+    if only == "extend" { std::process::exit(extend(&mut d, &mut s)); }
     let t = Instant::now();
     d.render();
     println!("first frame {:?}", t.elapsed());
@@ -201,6 +202,52 @@ fn look(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
 
 /// Presents only the damage the desktop reports into a simulated screen, as the kernel does, and checks after
 /// every step that the screen shows exactly the desktop's picture. Exit code 1 on any difference.
+/// Extended display (docs/GRAPHICS.md): a 1024x768 output right of the primary one. The pointer and a dragged
+/// window cross the edge, the sign-in screen leaves the extended output dark, and taking the output away brings
+/// the window back. Each frame is checked against a full composition. Exit status 1 on a failed check.
+fn extend(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
+    let mut bad = 0;
+    let mut check = |ok: bool, what: &str| { println!("{} {what}", if ok { "ok  " } else { "FAIL" }); if !ok { bad += 1; } };
+    // A frame that differs from a full composition, or changes pixels outside its damage.
+    let misses = |d: &mut Desktop| d.trace.iter().filter(|l| l.contains("differ from a full composition") || l.contains("changed outside")).count();
+    d.set_verify(true);
+    d.render();
+    d.set_extended(1024, 768);
+    d.render();
+    check(d.back().w == 2304 && d.back().h == 800 && d.total_w() == 2304, "the picture spans both outputs (2304x800)");
+    check(d.back().px[400 * 2304 + 1800] != 0, "the extended output shows the wallpaper");
+    d.handle(Event::Pointer { x: 5000, y: 300 }, s);
+    check(d.cursor.0 == 2303, "the pointer stops at the right edge of the extended output");
+    let ti = d.wins.iter().position(|w| w.app == aurora_gfx::App::Terminal).unwrap();
+    let r = d.wins[ti].r;
+    let (gx, gy) = ((r.x + 200.0) as i32, (r.y + 14.0) as i32);
+    d.handle(Event::Pointer { x: gx, y: gy }, s);
+    d.handle(Event::Button(true), s);
+    for k in 1..=10 { d.handle(Event::Pointer { x: gx + k * 110, y: gy }, s); }
+    d.handle(Event::Button(false), s);
+    d.render();
+    let ti = d.wins.iter().position(|w| w.app == aurora_gfx::App::Terminal).unwrap();
+    check(d.wins[ti].r.x >= 1100.0, &format!("the Terminal moved across the edge (x={})", d.wins[ti].r.x));
+    save(d.back(), "extended");
+    d.lock("preview", s);
+    d.render();
+    // Every pixel but the pointer's.
+    let (cx, cy) = (d.cursor.0 as usize, d.cursor.1 as usize);
+    let dark = (0..800usize).step_by(7).all(|y| (1280..2304usize).step_by(13)
+        .all(|x| (x + 4 >= cx && x < cx + 40 && y + 4 >= cy && y < cy + 40) || d.back().px[y * 2304 + x] == 0x0010_1018));
+    check(dark, "while locked, the extended output is dark");
+    save(d.back(), "extended-locked");
+    d.set_extended(0, 0);
+    d.render();
+    let ti = d.wins.iter().position(|w| w.app == aurora_gfx::App::Terminal).unwrap();
+    check(d.back().w == 1280 && d.wins[ti].r.x + 80.0 <= 1280.0, "without the output the picture is 1280 wide and the Terminal is back");
+    check(d.cursor.0 < 1280, "the pointer is back on the primary output");
+    let m = misses(d);
+    check(m == 0, &format!("every frame matches a full composition and its damage ({m} misses)"));
+    for l in d.trace.drain(..) { if l.contains("extended") || l.contains("differ") || l.contains("outside") { println!("  {l}"); } }
+    if bad == 0 { println!("extend: all checks passed"); 0 } else { 1 }
+}
+
 fn damage(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
     use aurora_gfx::Redraw;
     d.set_verify(true);

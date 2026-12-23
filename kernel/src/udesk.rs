@@ -8,6 +8,7 @@
 //! If `desktopd` ends or stops answering, a new one is started with a locked screen (3 times); after that, or
 //! if it cannot start at all, the desktop runs in the kernel as before ([`Screen::Local`]).
 use crate::proc;
+use x86_64::instructions::interrupts::without_interrupts;
 use crate::proc::sysabi;
 use crate::serial;
 use crate::smp;
@@ -289,7 +290,8 @@ impl Screen {
     fn remote(&mut self, cmd: Cmd, p: &mut dyn Provider, fonts: &dyn Fn() -> Fonts) -> Option<Outcome> {
         let Screen::Remote(r, restarts) = self else { return None };
         if let Some(o) = r.cmd(cmd, p) { return Some(o); }
-        let (w, h, cursor, zoom) = (r.back.w.max(1), r.back.h.max(1), r.cursor, r.zoom);
+        // The picture spans an extended display too; the new desktop is made at the primary output's size.
+        let (w, h, cursor, zoom) = (r.back.w.saturating_sub(crate::video::ext_w()).max(1), r.back.h.max(1), r.cursor, r.zoom);
         let n = *restarts + 1;
         r.kill();
         serial::write_line(&format!("[warn] desktop: desktopd ended or stopped answering; {}", if n <= RESTARTS { "starting another (screen locked)" } else { "the desktop now runs in the kernel" }));
@@ -353,8 +355,14 @@ impl Screen {
     pub fn ensure_open(&mut self, app: App, p: &mut dyn Provider) {
         match self { Screen::Local(d) => d.ensure_open(app, p), _ => { self.go(Cmd::EnsureOpen(app), p); } }
     }
-    /// Pointer and magnifier from the desktop this one replaces.
+    /// An extended display right of the primary output (0 x 0: none; docs/GRAPHICS.md).
+    pub fn set_extended(&mut self, w: u32, h: u32, p: &mut dyn Provider) {
+        match self { Screen::Local(d) => d.set_extended(w as usize, h as usize), _ => { self.go(Cmd::Extend { w, h }, p); } }
+    }
+    /// Pointer and magnifier from the desktop this one replaces, and the extended display it showed on.
     pub fn carry(&mut self, cursor: (i32, i32), zoom: u32, p: &mut dyn Provider) {
+        let (_, ew, eh) = without_interrupts(|| *crate::video::EXT.lock());
+        self.set_extended(ew, eh, p);
         match self { Screen::Local(d) => { d.cursor = cursor; d.zoom = zoom; } _ => { self.go(Cmd::Carry { cursor, zoom }, p); } }
     }
     pub fn idle_reset(&mut self, p: &mut dyn Provider) {

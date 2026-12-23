@@ -2883,14 +2883,24 @@ fn sync_usb_sticks(session: &mut Sess, epoch: u64, boot: bool) -> bool {
 }
 
 /// Monitors connected to or disconnected from the display driver's outputs (hot-plug detect): devd chooses what a
-/// new monitor shows ("mirror", the only role so far, or nothing); the driver carries the answer out.
-fn sync_displays(devd: Option<u32>, now_ms: u64) {
+/// new monitor shows ("extend", "mirror" or nothing); the driver carries the answer out. Returns a change of the
+/// extended display for the desktop: its new size, (0, 0) when it went away.
+fn sync_displays(devd: Option<u32>, now_ms: u64, primary: (usize, usize), stride: usize) -> Option<(u32, u32)> {
+    let mut change = None;
     let events = core::mem::take(&mut udrv::DISPLAYS.lock().events);
     for e in events {
         let i = e.scanout as usize;
         if !e.connected {
             udrv::DISPLAYS.lock().asked[i] = 0;
             klog!("[ ok ] display: the monitor on output {} was disconnected; the driver turned the output off", i);
+            let mut x = video::EXT.lock();
+            if x.1 != 0 && x.0 as usize == i {
+                *x = (0, 0, 0);
+                drop(x);
+                set_damage_width(primary.0);
+                klog!("[ ok ] display: the desktop is {}x{} again; windows on output {} come back to the primary output", primary.0, primary.1, i);
+                change = Some((0, 0));
+            }
             continue;
         }
         klog!("[ ok ] display: a monitor was connected to output {} ({}x{})", i, e.w, e.h);
@@ -2909,6 +2919,24 @@ fn sync_displays(devd: Option<u32>, now_ms: u64) {
         let key = format!("display{}", i);
         let answer = match udrv::take_match(&key) {
             Some(Some(n)) if n == "mirror" => { klog!("[ ok ] display: output {} mirrors the desktop (chosen by devd)", i); 2 }
+            Some(Some(n)) if n == "extend" => {
+                // One extended output: it shows the screen buffer right of the primary one.
+                let (mw, mh) = udrv::DISPLAYS.lock().size[i];
+                let (w2, h2) = ((mw as usize).min(stride.saturating_sub(primary.0)), (mh as usize).min(primary.1));
+                let mut x = video::EXT.lock();
+                if x.1 != 0 || w2 < 320 || h2 < 200 {
+                    drop(x);
+                    klog!("[ ok ] display: output {} mirrors the desktop (devd chose extend, but {})", i, if w2 < 320 || h2 < 200 { "the screen buffer has no room for it" } else { "another output is already extended" });
+                    2
+                } else {
+                    *x = (i as u8, w2 as u32, h2 as u32);
+                    drop(x);
+                    set_damage_width(primary.0 + w2);
+                    klog!("[ ok ] display: output {} extends the desktop ({}x{} right of the primary output; chosen by devd)", i, w2, h2);
+                    change = Some((w2 as u32, h2 as u32));
+                    4
+                }
+            }
             Some(Some(n)) => { klog!("[deny] display: devd named {} for output {}, which is not a display role; left dark", n, i); 3 }
             Some(None) => { klog!("[ ok ] display: devd chose to leave output {} dark", i); 3 }
             None if now_ms.saturating_sub(asked) < udrv::devd_wait_ms() => continue,
@@ -2918,6 +2946,14 @@ fn sync_displays(devd: Option<u32>, now_ms: u64) {
         d.asked[i] = 0;
         if d.answer[i] == 1 { d.answer[i] = answer; }
     }
+    change
+}
+
+/// The driver's damage rectangles cover the primary output and an extended one.
+fn set_damage_width(w: usize) {
+    let mut s = video::SCREEN.lock();
+    let h = s.h;
+    s.regions.resize(w as u32, h);
 }
 
 /// Disks that arrived in or left a drive bay (SATA port, SAS target) since the last call: devd chooses for each
@@ -3586,7 +3622,11 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         let devd = proc::init_service("devd");
         let now_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
         for x in session.s.host.hw.usb.iter_mut() { for l in x.matching(devd, now_ms) { klog!("{}", l); } }
-        sync_displays(devd, now_ms);
+        if let Some((w2, h2)) = sync_displays(devd, now_ms, (fb.w, fb.h), fb.stride) {
+            desktop.set_extended(w2, h2, &mut session);
+            px = px.min((fb.w + w2 as usize) as i32 - 1);
+            redraw = Redraw::Full;
+        }
         if let Some(b) = session.s.host.hw.bmc.as_mut() { b.sync(devd, now_ms, &mut |l| klog!("{}", l)); }
         if sync_bays(&mut session.s, rtc::read().epoch(), devd, now_ms) { redraw = Redraw::Full; }
         if let Some(l) = trial::history(&mut session.s.fs, FIRST_FRAME_MS.load(Ordering::Relaxed)) { klog!("{}", l); }
@@ -3674,7 +3714,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         let mut moved = false;
         let mut packets = usb_motion.into_iter();
         while let Some((dx, dy, b)) = mouse::pop_packet().or_else(|| packets.next()) {
-            px = (px + dx).clamp(0, fb.w as i32 - 1);
+            px = (px + dx).clamp(0, (fb.w + video::ext_w()) as i32 - 1);
             py = (py + dy).clamp(0, fb.h as i32 - 1);
             moved |= dx != 0 || dy != 0;
             if b != button {

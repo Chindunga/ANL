@@ -957,7 +957,9 @@ The graphics plan in [GRAPHICS.md](GRAPHICS.md) stays the reference; this is how
 Not yet:
 - **Backend independence.** The software `Canvas` is the only renderer. The compositor reaches pixels only
   through it, but no second backend exists to prove the boundary.
-- **Multi-output.** Extended desktops are not done; outputs are mirrored only.
+- **Multi-output.** One monitor connected after boot extends the desktop to the right (GRAPHICS.md);
+  outputs present at boot, and a second hot-plugged one, are mirrored. Not yet: placement left or above,
+  more than one extended output.
 - **GPU composition.** Not done; only the cursor uses a hardware plane.
 
 ## Phase 6, §11.2: Native application SDK
@@ -1255,4 +1257,4 @@ Found on the way: COM1 output had no lock, so lines from two CPUs could interlea
 | 3. Compositor/WM split | Done: `compositor.rs` owns surfaces, damage and composition; the WM hands it a scene. Composition redraws each damaged rectangle separately (host-tested equal to a full pass; QEMU checks every 4th clipped composition) |
 | 4. Presentation boundary | Done: each step copies only the damage and is counted (`display`); Player pictures are copied once, process to process (`proc::transfer`), not twice through the kernel; large kernel copies take the scheduler lock 64 KiB at a time (QEMU checked) |
 | 5. App surfaces | Done (ABI 1.15 `CALL_SURFACE`): programs open windows; commits copy only the changed rectangles, process to process, and release the buffer on return; kernel validation; keys, clicks and close as messages (QEMU `display`). ABI 1.21: the surface contract (generation, stride, format, submit/release with sequence numbers, presentation notices, resize; see below). Not yet: shared buffers |
-| 6. Advanced output | Done in part: effects that can each be turned off (`theme effects`), animation scheduling (`desktopd` is ticked only when it asks, deskipc 4), frame pacing at 60 Hz, a sliding toast (preview and QEMU `display`). Not yet: extended displays (mirrored only), GPU composition, refresh rate from EDID |
+| 6. Advanced output | Done in part: effects that can each be turned off (`theme effects`), animation scheduling (`desktopd` is ticked only when it asks, deskipc 4), frame pacing at 60 Hz, a sliding toast (preview and QEMU `display`). Extended displays: one hot-plugged output right of the primary (`monitors`). Not yet: more extended outputs or other placements, GPU composition, refresh rate from EDID |

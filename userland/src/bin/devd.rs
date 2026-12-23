@@ -99,9 +99,11 @@ fn part(key: &str, kind: &str, state: &str) {
 }
 
 /// What a monitor connected to a display output shows, by its size: (smallest width, smallest height, role,
-/// what it is). The kernel knows one role, "mirror" (the desktop, at the monitor's size or the desktop's,
-/// whichever is smaller); a monitor too small to show anything readable is left dark.
-const DISPLAYS: &[(u32, u32, &str, &str)] = &[(320, 200, "mirror", "a monitor")];
+/// what it is). The kernel knows two roles: "extend" (the desktop grows onto it, right of the primary output;
+/// the default) and "mirror" (the desktop, at the monitor's size or the desktop's, whichever is smaller). The
+/// kernel mirrors where it cannot extend (an output already extends the desktop, or the screen buffer has no
+/// room). A monitor too small to show anything readable is left dark.
+const DISPLAYS: &[(u32, u32, &str, &str)] = &[(320, 200, "extend", "a monitor")];
 
 /// The answer for a monitor connected to output `key` ("display1"), `size` "WxH".
 fn display(key: &str, size: &str) {

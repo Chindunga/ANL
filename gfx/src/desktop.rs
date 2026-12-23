@@ -194,6 +194,12 @@ pub struct Desktop {
     pub fonts: Fonts,
     wall: Canvas,
     wall_kind: usize,
+    /// Extended display (docs/GRAPHICS.md): the second output's size, 0 x 0 without one. It lies right of the
+    /// primary output; `w` and `h` stay the primary's, which the bar, the Dock and centred sheets use, while the
+    /// compositor, the pointer and window moves span both.
+    ext: (usize, usize),
+    /// The wallpaper across both outputs while one is extended (the primary's part is `wall`).
+    wall_full: Option<Canvas>,
     /// Surfaces, damage and composition.
     pub comp: Compositor,
     /// Windows of other programs (their surfaces), and input for them not yet handed out: (surface id, kind,
@@ -338,7 +344,7 @@ impl Desktop {
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), switcher: None, file_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, accent, clock,
+            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), switcher: None, file_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, ext: (0, 0), wall_full: None, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
             files: FilesState { path: home.clone(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new() },
             notes: NotesState { path: String::new(), text: String::new(), note: String::new(), scroll: 0 },
@@ -584,6 +590,52 @@ impl Desktop {
     pub fn take_damage(&mut self) -> Vec<Region> { self.comp.take_damage() }
     /// The frame to present.
     pub fn back(&self) -> &Canvas { &self.comp.back }
+
+    /// Width of the whole desktop: the primary output and, right of it, an extended one.
+    pub fn total_w(&self) -> usize { self.w + self.ext.0 }
+
+    /// Size of the extended output (0 x 0: none).
+    pub fn extended(&self) -> (usize, usize) { self.ext }
+
+    /// Adds an extended output `w2` x `h2` right of the primary one, or (0 x 0) takes it away. The compositor
+    /// and the wallpaper grow to the whole width; windows left on an output that went away come back onto the
+    /// primary one, and so does the pointer.
+    pub fn set_extended(&mut self, w2: usize, h2: usize) {
+        let (w2, h2) = if w2 == 0 || h2 == 0 { (0, 0) } else { (w2, h2.min(self.h)) };
+        if self.ext == (w2, h2) { return; }
+        self.ext = (w2, h2);
+        let verify = self.comp.verify;
+        self.comp = Compositor::new(self.w + w2, self.h);
+        self.comp.verify = verify;
+        self.make_wall_full();
+        self.apply_fx();
+        if w2 == 0 {
+            let w = self.w as f32;
+            for win in self.wins.iter_mut() {
+                if win.r.x + 80.0 > w { win.r.x = (w - win.r.w).max(0.0); }
+            }
+            self.cursor.0 = self.cursor.0.min(self.w as i32 - 1);
+            self.trace.push(format!("wm: extended display gone; desktop is {}x{}", self.w, self.h));
+        } else {
+            self.trace.push(format!("wm: desktop extended to {}x{} (second output {}x{} at x={})", self.w + w2, self.h, w2, h2, self.w));
+        }
+        self.saved_at = None;
+        self.comp.recompose_all();
+    }
+
+    /// The wallpaper across both outputs: the primary's beside the same picture made at the second output's
+    /// size (below its height, the rest of the canvas is never shown).
+    fn make_wall_full(&mut self) {
+        if self.ext.0 == 0 { self.wall_full = None; return; }
+        let right = chrome::wallpaper_kind(self.wall_kind, self.ext.0, self.h);
+        let mut full = Canvas::new(self.w + self.ext.0, self.h, 0);
+        for y in 0..self.h {
+            let row = y * full.w;
+            full.px[row..row + self.w].copy_from_slice(&self.wall.px[y * self.w..(y + 1) * self.w]);
+            full.px[row + self.w..row + full.w].copy_from_slice(&right.px[y * right.w..(y + 1) * right.w]);
+        }
+        self.wall_full = Some(full);
+    }
     /// Test images: check composition and damage (see `compositor.rs`).
     pub fn set_verify(&mut self, on: bool) { self.comp.verify = on; }
 
@@ -960,12 +1012,13 @@ impl Desktop {
         let (wx, wy) = (win.r.x as i32, win.r.y as i32);
         let bw = body.w as i32;
         let (r0, r1) = (r0 as i32, r1 as i32);
-        let x0 = (wx + 1).max(0); let x1 = (wx + bw - 1).min(self.w as i32);
+        let cw = self.comp.w;
+        let x0 = (wx + 1).max(0); let x1 = (wx + bw - 1).min(cw as i32);
         let y0 = (wy + r0).max(0); let y1 = (wy + r1).min(self.h as i32);
         if x0 >= x1 || y0 >= y1 { return MediaDraw::None; }
         for y in y0..y1 {
             let src = ((y - wy) * bw + (x0 - wx)) as usize;
-            let dst = y as usize * self.w + x0 as usize;
+            let dst = y as usize * cw + x0 as usize;
             let n = (x1 - x0) as usize;
             self.comp.under.px[dst..dst + n].copy_from_slice(&body.px[src..src + n]);
         }
@@ -1223,6 +1276,7 @@ impl Desktop {
     fn apply_fx(&mut self) {
         let (flat, plain) = (!self.fx.blur || self.access.contrast, !self.fx.shadows || self.access.contrast);
         for cv in [&mut self.comp.under, &mut self.comp.back, &mut self.wall] { cv.flat = flat; cv.no_shadows = plain; }
+        if let Some(cv) = self.wall_full.as_mut() { cv.flat = flat; cv.no_shadows = plain; }
     }
 
     /// How far right of its place the toast is drawn: it slides in when it appears and out before it goes.
@@ -1550,7 +1604,7 @@ impl Desktop {
         if let Event::Key(Key::Zoom(d)) = ev { return self.set_zoom(match d { 0 => 1, d if d > 0 => self.zoom + 1, _ => self.zoom.saturating_sub(1) }); }
         if self.locked.is_some() {
             return match ev {
-                Event::Pointer { x, y } => { self.cursor = (x.clamp(0, self.w as i32 - 1), y.clamp(0, self.h as i32 - 1)); Redraw::Cursor }
+                Event::Pointer { x, y } => { self.cursor = (x.clamp(0, self.total_w() as i32 - 1), y.clamp(0, self.h as i32 - 1)); Redraw::Cursor }
                 Event::Button(down) => {
                     if down == self.button { return Redraw::None; }
                     self.button = down;
@@ -1563,7 +1617,7 @@ impl Desktop {
         if self.prompt.is_some() { return self.prompt_event(ev, p); }
         match ev {
             Event::Pointer { x, y } => {
-                self.cursor = (x.clamp(0, self.w as i32 - 1), y.clamp(0, self.h as i32 - 1));
+                self.cursor = (x.clamp(0, self.total_w() as i32 - 1), y.clamp(0, self.h as i32 - 1));
                 // A drag that began in a program window's content goes on being that window's.
                 if let Some((id, slot)) = self.press_client.filter(|_| self.button) {
                     if let Some(pt) = self.client_point(slot) { self.pointer_event(id, SURF_PTR_MOVE, pt); }
@@ -1581,7 +1635,7 @@ impl Desktop {
                     if let Some(i) = self.idx(app) {
                         let (dx, dy) = (self.cursor.0 as f32 - px, self.cursor.1 as f32 - py);
                         let mut r = r0;
-                        if edges & 2 != 0 { r.w = (r0.w + dx).clamp(MIN_W, self.w as f32 - r0.x); }
+                        if edges & 2 != 0 { r.w = (r0.w + dx).clamp(MIN_W, self.total_w() as f32 - r0.x); }
                         if edges & 1 != 0 { let w = (r0.w - dx).clamp(MIN_W, r0.x + r0.w); r.x = r0.x + r0.w - w; r.w = w; }
                         if edges & 4 != 0 { r.h = (r0.h + dy).clamp(MIN_H, self.h as f32 - r0.y); }
                         let (r, cur) = (r.snap(), self.wins[i].r);
@@ -1598,7 +1652,7 @@ impl Desktop {
                     if let Some(i) = self.idx(app) {
                         let top = BAR_H + 4.0;
                         let wr = &mut self.wins[i].r;
-                        let nx = (self.cursor.0 as f32 - ox).clamp(80.0 - wr.w, self.w as f32 - 80.0);
+                        let nx = (self.cursor.0 as f32 - ox).clamp(80.0 - wr.w, (self.w + self.ext.0) as f32 - 80.0);
                         let ny = (self.cursor.1 as f32 - oy).clamp(top, self.h as f32 - 60.0);
                         if nx != wr.x || ny != wr.y {
                             let old = *wr;
@@ -2047,7 +2101,7 @@ impl Desktop {
     /// The admin rights prompt takes every event while it is up.
     fn elevate_event(&mut self, ev: Event, p: &mut dyn Provider) -> Redraw {
         match ev {
-            Event::Pointer { x, y } => { self.cursor = (x.clamp(0, self.w as i32 - 1), y.clamp(0, self.h as i32 - 1)); Redraw::Cursor }
+            Event::Pointer { x, y } => { self.cursor = (x.clamp(0, self.total_w() as i32 - 1), y.clamp(0, self.h as i32 - 1)); Redraw::Cursor }
             Event::Button(down) => {
                 if down == self.button { return Redraw::None; }
                 self.button = down;
@@ -2075,7 +2129,7 @@ impl Desktop {
     /// While a prompt is up it takes every event; nothing reaches the windows behind it.
     fn prompt_event(&mut self, ev: Event, p: &mut dyn Provider) -> Redraw {
         match ev {
-            Event::Pointer { x, y } => { self.cursor = (x.clamp(0, self.w as i32 - 1), y.clamp(0, self.h as i32 - 1)); Redraw::Cursor }
+            Event::Pointer { x, y } => { self.cursor = (x.clamp(0, self.total_w() as i32 - 1), y.clamp(0, self.h as i32 - 1)); Redraw::Cursor }
             Event::Button(down) => {
                 if down == self.button { return Redraw::None; }
                 self.button = down;
@@ -2242,8 +2296,9 @@ impl Desktop {
         let wall = wall.min(WALLPAPERS.len() - 1);
         if self.settings.look.wall != wall || self.wall_kind != wall {
             self.wall = chrome::wallpaper_kind(wall, self.w, self.h);
-            self.apply_fx();
             self.wall_kind = wall;
+            self.make_wall_full();
+            self.apply_fx();
             self.lock_bg = None;
         }
         self.settings.look.wall = wall;
@@ -3035,7 +3090,7 @@ impl Desktop {
                 margin: SH_M, hole: (SH_M + r, SH_M + r, SH_M + bw - r, SH_M + bh - r), x: win.r.x as i32, y: win.r.y as i32,
             }
         }).collect();
-        let scene = Scene { wallpaper: &self.wall, windows, glass_from_y: (sy as usize).saturating_sub(48) };
+        let scene = Scene { wallpaper: self.wall_full.as_ref().unwrap_or(&self.wall), windows, glass_from_y: (sy as usize).saturating_sub(48) };
         // What the chrome shows, worked out before composing (the closure may run twice when checking).
         let outline = top.filter(|_| self.keyboard_window && self.shelf_focus.is_none() && !self.find_open).map(|i| self.wins[i].r);
         let has = |a: App| self.wins.iter().any(|w| w.app == a);
@@ -3122,7 +3177,19 @@ impl Desktop {
         if let Some(l) = self.locked.as_mut() {
             if l.pending { l.shown = true; }
             if self.lock_bg.is_none() { self.lock_bg = Some(lock::backdrop(&self.wall)); }
-            lock::render(&mut self.comp.back, &mut self.fonts, self.lock_bg.as_ref().unwrap(), self.locked.as_ref().unwrap(), &self.clock, self.accent);
+            if self.ext.0 == 0 {
+                lock::render(&mut self.comp.back, &mut self.fonts, self.lock_bg.as_ref().unwrap(), self.locked.as_ref().unwrap(), &self.clock, self.accent);
+            } else {
+                // The sign-in screen is laid out on the primary output; the extended one goes dark, so no
+                // window shows there while the screen is locked.
+                let mut prim = Canvas::new(self.w, self.h, 0);
+                lock::render(&mut prim, &mut self.fonts, self.lock_bg.as_ref().unwrap(), self.locked.as_ref().unwrap(), &self.clock, self.accent);
+                let cw = self.comp.back.w;
+                for y in 0..self.h {
+                    self.comp.back.px[y * cw..y * cw + self.w].copy_from_slice(&prim.px[y * self.w..(y + 1) * self.w]);
+                    for p in self.comp.back.px[y * cw + self.w..(y + 1) * cw].iter_mut() { *p = 0x0010_1018; }
+                }
+            }
             let dx = self.toast_dx();
             if let Some(t) = &self.toast { lock::toast(&mut self.comp.back, &mut self.fonts, t, self.accent, dx); }
             self.draw_caption();
@@ -3200,8 +3267,8 @@ impl Desktop {
         for y in 0..sh {
             for x in 0..sw {
                 let (tx, ty) = (ox + x as i32, oy + y as i32);
-                if tx >= 0 && ty >= 0 && (tx as usize) < self.w && (ty as usize) < self.h {
-                    self.saved[y * sw + x] = self.comp.back.px[ty as usize * self.w + tx as usize];
+                if tx >= 0 && ty >= 0 && (tx as usize) < self.comp.back.w && (ty as usize) < self.h {
+                    self.saved[y * sw + x] = self.comp.back.px[ty as usize * self.comp.back.w + tx as usize];
                 }
             }
         }
@@ -3215,8 +3282,8 @@ impl Desktop {
         for y in 0..sh {
             for x in 0..sw {
                 let (tx, ty) = (ox + x as i32, oy + y as i32);
-                if tx >= 0 && ty >= 0 && (tx as usize) < self.w && (ty as usize) < self.h {
-                    self.comp.back.px[ty as usize * self.w + tx as usize] = self.saved[y * sw + x];
+                if tx >= 0 && ty >= 0 && (tx as usize) < self.comp.back.w && (ty as usize) < self.h {
+                    self.comp.back.px[ty as usize * self.comp.back.w + tx as usize] = self.saved[y * sw + x];
                 }
             }
         }
@@ -3233,7 +3300,7 @@ impl Desktop {
         let (a, b) = (old.unwrap_or(new), new);
         let x0 = a.0.min(b.0).max(0) as usize;
         let y0 = a.1.min(b.1).max(0) as usize;
-        let x1 = ((a.0.max(b.0) + sw).max(0) as usize).min(self.w);
+        let x1 = ((a.0.max(b.0) + sw).max(0) as usize).min(self.comp.back.w);
         let y1 = ((a.1.max(b.1) + sh).max(0) as usize).min(self.h);
         (x0, y0, x1, y1)
     }

@@ -42,6 +42,12 @@ pub struct Screen {
 }
 pub static SCREEN: crate::klock::Mutex<Screen> = crate::klock::Mutex::new(Screen { damage: None, regions: Damage::new(0, 0), reset: false, owner: 0, flushes: 0, announced: false, phys: 0, w: 0, h: 0, stride: 0 });
 
+/// The extended display (docs/GRAPHICS.md): (output, width, height), width 0 without one. It shows the part of
+/// the RAM screen buffer right of the primary output, so its width is at most `stride - w`.
+pub static EXT: crate::klock::Mutex<(u8, u32, u32)> = crate::klock::Mutex::new((0, 0, 0));
+/// Width of the extended display (0: none).
+pub fn ext_w() -> usize { without_interrupts(|| EXT.lock().1 as usize) }
+
 /// What each step of presentation copied, for `display` and the tests: frames rendered, frames whose damage
 /// was the whole screen, bytes copied from `desktopd` into the kernel's copy, from that copy to the screen,
 /// and from a RAM screen to the device (what the display driver was told to send).
@@ -147,7 +153,7 @@ impl Framebuffer {
     pub fn present_rect(&self, cv: &Canvas, x0: usize, y0: usize, x1: usize, y1: usize) {
         let z = ZOOM.load(Ordering::Relaxed) as usize;
         if z > 1 { return self.present_zoomed(cv, z); }
-        let (x1, y1) = (x1.min(self.w).min(cv.w), y1.min(self.h).min(cv.h));
+        let (x1, y1) = ((x1.min((self.w + ext_w()).min(self.stride))).min(cv.w), y1.min(self.h).min(cv.h));
         if x0 >= x1 || y0 >= y1 { return; }
         let w = x1 - x0;
         for y in y0..y1 {

@@ -4824,14 +4824,22 @@ class VncHead:
         except OSError: pass
 
 def monitors_smoke():
-    """Display hot plug on virtio-gpu's second output: a monitor connected (devd chooses what it shows, the
-    driver mirrors the desktop on it), disconnected (the output is turned off), and connected again in
-    another mode."""
+    """Display hot plug on virtio-gpu's second output: a monitor connected (devd chooses what it shows; by
+    default the desktop extends onto it, right of the primary output), a window dragged across the edge onto
+    it, the monitor disconnected (the output is turned off and the desktop shrinks back), connected again in
+    another mode, and one too small to use."""
     def require(pat, after=0, t=60):
         m = wait_for(pat, after, t)
         if not m:
             raise RuntimeError(f"monitor hot plug did not reach {pat!r}")
         return m
+    def differs(a, b, box):
+        """Share of pixels in `box` (x0, y0, x1, y1) that differ clearly between two screendumps."""
+        from PIL import Image, ImageChops
+        ia, ib = Image.open(f"target/shots/{a}.ppm").convert("L").crop(box), Image.open(f"target/shots/{b}.ppm").convert("L").crop(box)
+        d = ImageChops.difference(ia, ib)
+        px = d.get_flattened_data() if hasattr(d, "get_flattened_data") else d.getdata()
+        return sum(1 for v in px if v > 24) / max(1, (box[2] - box[0]) * (box[3] - box[1]))
     root = "target/monitors-root.img"
     if os.path.exists(root): os.remove(root)
     sock = os.path.abspath("target/vnc-head1.sock")
@@ -4841,22 +4849,45 @@ def monitors_smoke():
     try:
         require(r"\[ ok \] virtio-gpu: 2 scanouts; the desktop is mirrored on scanout 1", 0, 240)
         require(r"frame: [^\n]*locked=true", 0, 240)
-        time.sleep(2)
+        q.home()
+        signin(q)
+        time.sleep(1)
         v = VncHead(sock)
         for rnd, (w, h) in enumerate(((1024, 768), (800, 600)), 1):
+            h2 = min(h, 800)
             n = q.mark()
             v.monitor(w, h)
             require(rf"virtio-gpu: a display was connected to scanout 1 \({w}x{h}\); asking what it shows", n, 20)
             require(rf"display: a monitor was connected to output 1 \({w}x{h}\)", n, 10)
-            require(rf"devd: display1 \({w}x{h}\) connected: a monitor; binding mirror", n, 10)
-            require(r"display: output 1 mirrors the desktop \(chosen by devd\)", n, 10)
-            require(rf"virtio-gpu: scanout 1 mirrors the desktop \({w}x{h}\)", n, 10)
+            require(rf"devd: display1 \({w}x{h}\) connected: a monitor; binding extend", n, 10)
+            require(rf"display: output 1 extends the desktop \({w}x{h2} right of the primary output; chosen by devd\)", n, 10)
+            require(rf"virtio-gpu: scanout 1 extends the desktop \({w}x{h2} at x=1280 in the screen buffer\)", n, 10)
+            require(rf"wm: desktop extended to {1280 + w}x800 \(second output {w}x{h2} at x=1280\)", n, 10)
+            time.sleep(1.5)
             q.mon(f"screendump target/shots/monitors-{rnd}.ppm gpu0 1", 1.0)  # output 1 itself
             check_lit(f"monitors-{rnd}")
+            if rnd == 1:
+                # The Terminal's title bar dragged 1100 px right: the window now spans the edge, most of it on
+                # output 1, where the wallpaper was.
+                n = q.mark()
+                q.drag(300, 78, 1400, 78, steps=12)
+                m = require(r"wm: moved Terminal to (\d+),(\d+)", n, 10)
+                if int(m.group(1)) < 1100: failures.append(f"monitors: Terminal moved only to x={m.group(1)}; the pointer did not cross onto output 1")
+                time.sleep(1.5)
+                q.mon("screendump target/shots/monitors-1-window.ppm gpu0 1", 1.0)
+                check_lit("monitors-1-window")
+                time.sleep(0.5)
+                share = differs("monitors-1", "monitors-1-window", (0, 120, 400, 420))
+                print(f"host: output 1 changed in {share:.0%} of the area the Terminal moved onto")
+                # The dark Terminal over the night wallpaper: about a quarter of the pixels change clearly; none would
+                # if output 1 had not followed.
+                if share < 0.1: failures.append(f"monitors: output 1 did not show the window dragged onto it ({share:.0%} changed)")
             n = q.mark()
             v.monitor(0, 0)
             require(r"virtio-gpu: the display on scanout 1 was disconnected; scanout turned off", n, 20)
             require(r"display: the monitor on output 1 was disconnected; the driver turned the output off", n, 10)
+            require(r"display: the desktop is 1280x800 again", n, 10)
+            require(r"wm: extended display gone; desktop is 1280x800", n, 10)
         # A monitor too small for the desktop: devd leaves it dark.
         n = q.mark()
         v.monitor(160, 120)
