@@ -29,9 +29,26 @@ const SLOTS_MAX: usize = 64;
 
 struct Slot { slot: String, count: u32, last: u64 }
 
-/// Hot-plug drivers by device class (class, subclass, prog-if): which installed driver serves a device that
-/// arrives after boot. Matching by class, as the drivers' packages declare (`Id::Compatible`).
-const HOTPLUG: &[((u8, u8, u8), &str, &str)] = &[((0x01, 0x08, 0x02), "nvme", "NVMe drive")];
+/// One hot-plug match: (class, subclass, prog-if; 0xFF matches any prog-if), vendor (0 matches any), devices
+/// (empty matches any), driver, what it is (with its article).
+struct Hot { class: (u8, u8, u8), vendor: u16, devices: &'static [u16], drv: &'static str, what: &'static str }
+
+/// Hot-plug drivers: which installed driver serves a device that arrives in a PCIe hot-plug slot after boot.
+/// Mostly by class, as the drivers' packages declare (`Id::Compatible`); the MegaRAID driver speaks one
+/// vendor's firmware interface, so it also names the cards.
+const HOTPLUG: &[Hot] = &[
+    Hot { class: (0x01, 0x08, 0x02), vendor: 0, devices: &[], drv: "nvme", what: "an NVMe drive" },
+    Hot { class: (0x01, 0x06, 0x01), vendor: 0, devices: &[], drv: "ahci", what: "a SATA (AHCI) controller card" },
+    Hot { class: (0x01, 0x04, 0xFF), vendor: 0x1000, devices: &[0x0060, 0x0078, 0x0079], drv: "megasas", what: "a MegaRAID SAS controller card" },
+];
+
+fn hot_match(ids: &str, c: (u8, u8, u8)) -> Option<&'static Hot> {
+    let mut it = ids.split(':');
+    let v = u16::from_str_radix(it.next()?, 16).ok()?;
+    let d = u16::from_str_radix(it.next()?, 16).ok()?;
+    HOTPLUG.iter().find(|h| h.class.0 == c.0 && h.class.1 == c.1 && (h.class.2 == 0xFF || h.class.2 == c.2)
+        && (h.vendor == 0 || h.vendor == v) && (h.devices.is_empty() || h.devices.contains(&d)))
+}
 
 fn hex2(s: &str) -> Option<u8> { (s.len() == 2).then(|| u8::from_str_radix(s, 16).ok()).flatten() }
 
@@ -81,10 +98,10 @@ fn usb(key: &str, ids: &str, class: &str) {
 /// The answer for a device that arrived in `slot`.
 fn arrived(slot: &str, ids: &str, class: &str) {
     let c = (class.len() == 6).then(|| Some((hex2(&class[0..2])?, hex2(&class[2..4])?, hex2(&class[4..6])?))).flatten();
-    match c.and_then(|c| HOTPLUG.iter().find(|h| h.0 == c)) {
-        Some((_, drv, what)) => {
-            Line::new().s("devd: ").s(ids).s(" in hot-plug slot ").s(slot).s(" is an ").s(what).s("; binding ").s(drv).say();
-            Line::new().s("devd: bind ").s(slot).s(" ").s(drv).say();
+    match c.and_then(|c| hot_match(ids, c)) {
+        Some(h) => {
+            Line::new().s("devd: ").s(ids).s(" in hot-plug slot ").s(slot).s(" is ").s(h.what).s("; binding ").s(h.drv).say();
+            Line::new().s("devd: bind ").s(slot).s(" ").s(h.drv).say();
         }
         None => {
             Line::new().s("devd: ").s(ids).s(" (class ").s(class).s(") in hot-plug slot ").s(slot).s(" has no hot-plug driver").say();

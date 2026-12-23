@@ -15,6 +15,8 @@ pub struct Bay {
     pub bdf: (u8, u8, u8),
     /// "sata" or "sas": the disks' name prefix and devd's word for the bus.
     pub kind: &'static str,
+    /// The disks' name prefix: the kind for the first controller of a kind, then the kind and a letter ("sasb").
+    pub prefix: String,
     changes: u32,
     pid: u32,
     /// Disks known on this controller: (table entry, name).
@@ -29,9 +31,16 @@ pub enum Arrival { Mount(UserBlock, &'static str), Refused(UserBlock, String), L
 impl Bay {
     pub fn new(bdf: (u8, u8, u8), kind: &'static str) -> Self {
         let (changes, pid) = crate::udrv::blk_with(bdf, |b, pid| (crate::ublk::rd32_at(b, O_CHANGES), pid)).unwrap_or((0, 0));
-        let mut b = Bay { bdf, kind, changes, pid, disks: Vec::new(), waiting: Vec::new() };
+        let mut b = Bay { bdf, kind, prefix: String::from(kind), changes, pid, disks: Vec::new(), waiting: Vec::new() };
         b.disks = b.current().into_iter().map(|d| (d.index(), d.name)).collect();
         b
+    }
+
+    /// A controller that was itself hot-plugged: none of its disks is known yet, so the first `sync` reports
+    /// every disk it serves as arrived (and devd chooses for each). `others` is how many bays of this kind exist.
+    pub fn arriving(bdf: (u8, u8, u8), kind: &'static str, others: usize) -> Self {
+        let prefix = if others == 0 { String::from(kind) } else { alloc::format!("{}{}", kind, (b'a' + others.min(25) as u8) as char) };
+        Bay { bdf, kind, prefix, changes: 0, pid: 0, disks: Vec::new(), waiting: Vec::new() }
     }
 
     /// The driver's driver name for devd ("sata-disk", "sas-disk").
@@ -40,7 +49,7 @@ impl Bay {
     /// The disks the driver serves now, named by kind and port.
     pub fn current(&self) -> Vec<UserBlock> {
         let mut v = crate::ublk::discover(self.bdf).unwrap_or_default();
-        for d in v.iter_mut() { d.name = alloc::format!("{}{}", self.kind, d.port()); }
+        for d in v.iter_mut() { d.name = alloc::format!("{}{}", self.prefix, d.port()); }
         v
     }
 

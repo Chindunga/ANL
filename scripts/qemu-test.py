@@ -4684,7 +4684,7 @@ def sasbay_smoke():
         return m
     env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
     imgs = {}
-    for name, label in (("boot", "SASBOOT"), ("hot", "SASHOT")):
+    for name, label in (("boot", "SASBOOT"), ("hot", "SASHOT"), ("card", "SASCARD")):
         img = f"target/sasbay-{name}.img"
         if os.path.exists(img): os.remove(img)
         subprocess.run(f"truncate -s 32M {img} && mkfs.fat -F 16 -n {label} {img} >/dev/null", shell=True, check=True)
@@ -4694,6 +4694,7 @@ def sasbay_smoke():
     root = "target/sasbay-root.img"
     with open(root, "wb") as image: image.truncate(32 * 1024 * 1024)
     q = Qemu("sasbay", DISK=root, args=["-device", "megasas-gen2,id=sas0",
+        "-device", "pcie-root-port,id=rp1,chassis=1,slot=1", "-global", "ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off",
         "-drive", f"if=none,id=sasboot,format=raw,file={imgs['boot']}",
         "-device", "scsi-hd,bus=sas0.0,scsi-id=1,drive=sasboot,id=sasdisk1"])
     try:
@@ -4734,10 +4735,40 @@ def sasbay_smoke():
             time.sleep(1)
             q.run("read /media/sashot/note.txt", r"out: [^\n]*(no such|not found|denied)")
         q.run("read /media/sasboot/from-aurora.txt", r"out: written over SAS")
+        # Whole controller cards in a PCIe hot-plug slot (stage 3): devd chooses the card's driver, its disks
+        # become a drive bay of their own (named sasb<target>, as sas<target> is taken), and the slot's eject
+        # button syncs and unmounts every disk on the card before the slot's power goes off.
+        require(r"hotplug: PCIe slot \S+ \(bus \w+\) watched for drives", 0, 10)
+        n = q.mark()
+        reply = q.mon("device_add megasas-gen2,bus=rp1,id=hpcard", 1.0)
+        if re.search(r"(?i)error|failed", reply): failures.append(f"card: device_add refused: {reply.strip()[-200:]}")
+        require(r"devd: 1000:0079 in hot-plug slot \S+ is a MegaRAID SAS controller card; binding megasas", n, 30)
+        require(r"hotplug: slot \S+: device 1000:0079 gets megasas \(chosen by devd\)", n, 10)
+        require(r"hotplug: SAS controller in slot \S+ is drive bay sas \(disks named sasb<target>\)", n, 30)
+        n = q.mark()
+        q.mon(f"drive_add 0 if=none,file={imgs['card']},format=raw,id=sascard", 0.3)
+        q.mon("device_add scsi-hd,bus=hpcard.0,scsi-id=4,drive=sascard,id=carddisk", 1.0)
+        require(r"devd: sasb4 \([^)]*\) arrived in a drive bay: a SAS disk; binding sas-disk", n, 30)
+        require(r'vfs: mounted FAT16 "SASCARD" sasb4 at /media/sascard', n, 30)
+        q.run("read /media/sascard/note.txt", r"out: on the card SAS disk")
+        q.run("put /media/sascard/card.txt written to a hot-plugged card", r"out: wrote")
+        n = q.mark()
+        q.mon("device_del hpcard", 1.0)
+        require(r"hotplug: megasas card ejected from slot \S+: 1 disk\(s\), 1 volume\(s\) synced and unmounted \(/media/sascard\)", n, 30)
+        time.sleep(2)
+        q.run("read /media/sascard/note.txt", r"out: [^\n]*(no such|not found|denied)")
+        # A SATA controller card with no disks on it, in the same slot.
+        n = q.mark()
+        q.mon("device_add ich9-ahci,bus=rp1,id=hpahci", 1.0)
+        require(r"devd: 8086:2922 in hot-plug slot \S+ is a SATA \(AHCI\) controller card; binding ahci", n, 30)
+        require(r"hotplug: SATA controller in slot \S+ is drive bay sata \(disks named satab<target>\)", n, 30)
+        n = q.mark()
+        q.mon("device_del hpahci", 1.0)
+        require(r"hotplug: ahci card ejected from slot \S+: 0 disk\(s\), 0 volume\(s\) synced and unmounted", n, 30)
         if re.search(r"(?i)panic|page fault in kernel|double fault|\[fail\]", log()): failures.append("a kernel fault or [fail] line during the SAS bay test")
     finally:
         q.quit()
-    for img, want in ((imgs["boot"], "from-aurora.txt"), (imgs["hot"], "round1.txt")):
+    for img, want in ((imgs["boot"], "from-aurora.txt"), (imgs["hot"], "round1.txt"), (imgs["card"], "card.txt")):
         ls = subprocess.run(["mdir", "-i", img, "::/"], capture_output=True, text=True, env=env).stdout
         if want.split(".")[0].upper() not in ls.upper() and want not in ls: failures.append(f"host: {want} missing from {img}")
     r = subprocess.run(["fsck.fat", "-n", imgs["hot"]], capture_output=True, text=True)

@@ -142,3 +142,6 @@ the port daemons itself.
      `sas-disk` (or `none`). The kernel checks the name against the controller and mounts the disk. See
      DRIVERS.md, "Drive bays". Tested on SAS in the `sasbay` suite; SATA hot plug is untested, because QEMU
      cannot hot-plug AHCI disks.
+   - *devd matches controller cards in PCIe slots* (done). devd's hot-plug table also names `ahci` for an
+     AHCI card (01:06:01) and `megasas` for an LSI MegaRAID card (01:04, vendor 1000, devices 0060, 0078,
+     0079). The card's disks then become a drive bay, matched as above. Tested in the `sasbay` suite.

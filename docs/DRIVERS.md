@@ -428,6 +428,22 @@ knows.
 The `sasbay` suite covers a disk present at boot, a disk plugged in, ejected and pulled, and a disk pulled
 while still mounted.
 
+### Controller cards in PCIe hot-plug slots
+
+A SATA (AHCI) or MegaRAID SAS controller card can also arrive in a PCIe hot-plug slot. devd names its driver
+(`ahci` or `megasas`), and the kernel checks the name against the card. Then the kernel places every memory
+BAR the card has in the slot's window. The MegaRAID 2108 uses BARs 1 and 3; AHCI uses BAR 5. It starts the
+driver confined by the IOMMU, as for a card present at boot, and makes the card a drive bay of its own. Each
+disk on the card, at once or later, is offered to devd and mounted.
+
+The card's disks are named after its kind with a letter when a controller of that kind already exists, so
+`sasb4` is target 4 on the second SAS controller. The slot's eject button (QEMU `device_del`) syncs and
+unmounts every disk on the card, stops the driver, and turns off the slot's power. A card pulled without an
+eject has its volumes dropped.
+
+Tested in the `sasbay` suite: a MegaRAID card with a disk added after it, then an AHCI card with no disks,
+each ejected. QEMU's AHCI disks cannot be hot-plugged, so a disk on a hot-plugged AHCI card is untested.
+
 ## NVMe (storage, ring 3)
 
 `userland/src/bin/nvme.rs` drives NVMe controllers (class 01:08:02) the same way: built into the kernel

@@ -2611,8 +2611,67 @@ static NEXT_NVME: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32:
 /// the mounts changed.
 /// The kernel's own match for a hot-plugged device: the hot-plug driver whose signed identity fits it. Used to
 /// check devd's choice, and alone when devd is not running or does not answer.
-fn hotplug_driver(class: u8, subclass: u8, prog_if: u8) -> Option<&'static str> {
-    match (class, subclass, prog_if) { (0x01, 0x08, 0x02) => Some("nvme"), _ => None }
+/// The kernel's own rule for a device in a PCIe hot-plug slot, and the check on devd's choice: NVMe drives, and
+/// storage controller cards whose disks become a drive bay (AHCI SATA, LSI MegaRAID SAS).
+fn hotplug_driver(vendor: u16, device: u16, class: u8, subclass: u8, prog_if: u8) -> Option<&'static str> {
+    match (class, subclass, prog_if) {
+        (0x01, 0x08, 0x02) => Some("nvme"),
+        (0x01, 0x06, 0x01) => Some("ahci"),
+        (0x01, 0x04, _) if vendor == 0x1000 && matches!(device, 0x0060 | 0x0078 | 0x0079) => Some("megasas"),
+        _ => None,
+    }
+}
+
+/// Brings up a storage controller card that arrived in `slot` with its own ring-3 driver. Its disks are a new
+/// drive bay: the next `sync_bays` offers each to devd and mounts it, like a disk plugged into a running controller.
+fn hotplug_card(s: &mut Sess, slot: &mut hotplug::Slot, drv: &'static str, id: (u16, u16, u8, u8, u8)) -> bool {
+    let (vendor, device, class, subclass, prog_if) = id;
+    let what = if drv == "megasas" { "SAS controller" } else { "SATA controller" };
+    let Some(bars) = slot.assign_memory() else {
+        klog!("[warn] hotplug: slot {}: no room in its memory window for the new {}", slot.name(), what);
+        return false;
+    };
+    let bdf = (slot.sec, 0, 0);
+    klog!("[ ok ] hotplug: slot {}: {} {:04x}:{:04x} given {} memory window(s) ({})", slot.name(), what, vendor, device, bars.len(),
+        bars.iter().map(|(i, _, len)| format!("BAR {} {} KiB", i, len >> 10)).collect::<Vec<_>>().join(", "));
+    s.host.hw.pci.retain(|d| (d.bus, d.dev, d.func) != bdf);
+    s.host.hw.pci.push(drivers::pci::Dev { bus: slot.sec, dev: 0, func: 0, vendor, device, class, subclass, prog_if, irq: 0, driver: udrv::BLK_PENDING });
+    devlife::discover(core::iter::once(bdf));
+    let host = &mut s.host;
+    let _ = start_storage(&mut host.drivers, &mut host.hw.pci, &mut |l| klog!("{}", l));
+    if !ublk::ready(bdf) {
+        klog!("[fail] hotplug: the {} in slot {} did not become ready", what, slot.name());
+        s.host.drivers.stop(bdf, &mut |l| klog!("{}", l));
+        return false;
+    }
+    let kind = if drv == "megasas" { "sas" } else { "sata" };
+    let others = s.host.hw.bays.iter().filter(|b| b.kind == kind).count();
+    let b = ubay::Bay::arriving(bdf, kind, others);
+    klog!("[ ok ] hotplug: {} in slot {} is drive bay {} (disks named {}<target>); its disks are offered to devd as they are found",
+        what, slot.name(), kind, b.prefix);
+    s.host.hw.bays.push(b);
+    slot.card = Some(drv);
+    false
+}
+
+/// Takes the drive bay of the controller card in `slot` away: each disk's volumes are synced and unmounted
+/// (`eject`), or dropped (`!eject`, the card was pulled). Returns (disks, volumes).
+fn hotplug_card_gone(s: &mut Sess, slot: &hotplug::Slot, eject: bool) -> (usize, Vec<String>) {
+    let bdf = (slot.sec, 0, 0);
+    let Some(i) = s.host.hw.bays.iter().position(|b| b.bdf == bdf) else { return (0, Vec::new()) };
+    let bay = s.host.hw.bays.remove(i);
+    let mut vols = Vec::new();
+    for (_, name) in &bay.disks {
+        if eject {
+            let (gone, failed) = s.fs.eject_disk(name);
+            for f in &failed { klog!("[warn] hotplug: /media/{} on {} did not sync; its last changes may be lost", f, name); }
+            vols.extend(gone);
+        } else {
+            vols.extend(s.fs.unplug(name));
+        }
+    }
+    if !vols.is_empty() { s.mounts_changed(); }
+    (bay.disks.len(), vols)
 }
 
 /// Between the kernel loop's slow phases: moves frames between the adapter and netd, and serves the programs'
@@ -2667,14 +2726,19 @@ fn storage_hotplug(s: &mut Sess, slots: &mut [hotplug::Slot]) -> bool {
             let choice = match udrv::take_match(&name) {
                 Some(ch) => Some((ch, "devd")),
                 None if proc::init_service("devd").is_some() && arch::idt::TICKS.load(Ordering::Relaxed) * 10 - asked < udrv::devd_wait_ms() => None,
-                None => Some((hotplug_driver(c, sc, pi).map(String::from), if proc::init_service("devd").is_some() { "the kernel; devd did not answer" } else { "the kernel; devd is not running" })),
+                None => Some((hotplug_driver(v, d, c, sc, pi).map(String::from), if proc::init_service("devd").is_some() { "the kernel; devd did not answer" } else { "the kernel; devd is not running" })),
             };
             let Some((choice, by)) = choice else { continue };
             slot.asked = None;
             match choice.as_deref() {
-                Some(drv) if hotplug_driver(c, sc, pi) == Some(drv) => {
+                Some(drv) if hotplug_driver(v, d, c, sc, pi) == Some(drv) => {
                     klog!("[ ok ] hotplug: slot {}: device {:04x}:{:04x} gets {} (chosen by {})", name, v, d, drv, by);
-                    if drv == "nvme" && hotplug_nvme(s, slot, v, d) { changed = true; }
+                    match drv {
+                        "nvme" => if hotplug_nvme(s, slot, v, d) { changed = true; },
+                        "ahci" => { hotplug_card(s, slot, "ahci", (v, d, c, sc, pi)); }
+                        "megasas" => { hotplug_card(s, slot, "megasas", (v, d, c, sc, pi)); }
+                        _ => {}
+                    }
                 }
                 Some(drv) => klog!("[deny] hotplug: slot {}: {} named {} for device {:04x}:{:04x} (class {:02x}{:02x}), which that driver does not fit; left without a driver", name, by, drv, v, d, c, sc),
                 None => klog!("[info] hotplug: slot {}: device {:04x}:{:04x} (class {:02x}{:02x}) arrived; no hot-plug driver for it (chosen by {})", name, v, d, c, sc, by),
@@ -2683,13 +2747,13 @@ fn storage_hotplug(s: &mut Sess, slots: &mut [hotplug::Slot]) -> bool {
         }
         let ev = match slot.poll() {
             Some(e) => Some(e),
-            None if slot.waiting > 0 && slot.disk.is_none() => { slot.waiting -= 1; Some(Event::Arrived) }
+            None if slot.waiting > 0 && slot.disk.is_none() && slot.card.is_none() => { slot.waiting -= 1; Some(Event::Arrived) }
             None => None,
         };
         match ev {
             None => {}
             Some(Event::Arrived) => {
-                if slot.disk.is_some() { continue; }
+                if slot.disk.is_some() || slot.card.is_some() { continue; }
                 // A slot left powered off (by the firmware, or after an eject) shows nothing until it has power.
                 if !slot.powered() { slot.power_on(); slot.waiting = 20; continue; }
                 match slot.device() {
@@ -2706,6 +2770,25 @@ fn storage_hotplug(s: &mut Sess, slots: &mut [hotplug::Slot]) -> bool {
                         slot.asked = Some((if asked { now } else { 0 }, v, d, c, sc, pi));
                     }
                 }
+            }
+            Some(Event::Eject) if slot.card.is_some() => {
+                let drv = slot.card.take().unwrap_or("");
+                slot.removing();
+                let (disks, vols) = hotplug_card_gone(s, slot, true);
+                s.host.drivers.stop((slot.sec, 0, 0), &mut |l| klog!("{}", l));
+                slot.power_off();
+                klog!("[ ok ] hotplug: {} card ejected from slot {}: {} disk(s), {} volume(s) synced and unmounted{}; slot powered off, the card may be pulled",
+                    drv, slot.name(), disks, vols.len(), if vols.is_empty() { String::new() } else { format!(" (/media/{})", vols.join(", /media/")) });
+                changed = true;
+            }
+            Some(Event::Gone) if slot.card.is_some() => {
+                let drv = slot.card.take().unwrap_or("");
+                let (disks, vols) = hotplug_card_gone(s, slot, false);
+                s.host.drivers.stop((slot.sec, 0, 0), &mut |l| klog!("{}", l));
+                klog!("[warn] hotplug: {} card was pulled out of slot {} without an eject; {} disk(s), {} volume(s) dropped, unsynced changes lost", drv, slot.name(), disks, vols.len());
+                slot.waiting = 0;
+                slot.power_on();
+                changed = true;
             }
             Some(Event::Eject) => {
                 let Some(dev) = slot.disk.take() else {

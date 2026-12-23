@@ -27,6 +27,9 @@ pub struct Slot {
     pub sec: u8,
     /// Device name of the drive in the slot that the kernel brought up ("nvme1n1"), if any.
     pub disk: Option<String>,
+    /// The storage controller card in the slot that the kernel brought up ("ahci", "megasas"), if any: its
+    /// disks are a drive bay (`ubay`), keyed by the slot's secondary bus.
+    pub card: Option<&'static str>,
     has_power: bool,
     /// Polls left to wait for a drive that is present but does not answer yet (its link is still training).
     pub waiting: u8,
@@ -87,6 +90,53 @@ impl Slot {
 
     /// Gives BAR 0 of the device in the slot an address inside the port's memory window and turns decoding
     /// and bus mastering on. Returns (address, length).
+    /// Places every memory BAR of the device in the slot (function 0) in the port's memory window, one after the
+    /// other at its natural alignment, and turns on memory decoding and bus mastering (I/O BARs stay off).
+    /// Returns (BAR index, address, length) of each, or None if a BAR does not fit.
+    pub fn assign_memory(&self) -> Option<Vec<(usize, u64, u64)>> {
+        let (b, f) = (self.sec, 0u8);
+        let cmd = pci::read32(b, 0, f, 0x04);
+        pci::write32(b, 0, f, 0x04, cmd & !0x7);
+        // The port's non-prefetchable window, else its prefetchable one.
+        let w = pci::read32(self.bus, self.dev, self.func, 0x20);
+        let (mut base, mut limit) = (((w & 0xFFF0) as u64) << 16, ((w >> 16 & 0xFFF0) as u64) << 16 | 0xF_FFFF);
+        if limit <= base {
+            let p = pci::read32(self.bus, self.dev, self.func, 0x24);
+            let hi_b = pci::read32(self.bus, self.dev, self.func, 0x28) as u64;
+            let hi_l = pci::read32(self.bus, self.dev, self.func, 0x2C) as u64;
+            base = ((p & 0xFFF0) as u64) << 16 | hi_b << 32;
+            limit = ((p >> 16 & 0xFFF0) as u64) << 16 | 0xF_FFFF | hi_l << 32;
+        }
+        if limit <= base { return None; }
+        let mut next = base;
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < 6 {
+            let off = 0x10 + i as u8 * 4;
+            let lo = pci::read32(b, 0, f, off);
+            if lo & 1 != 0 { i += 1; continue; } // I/O space: not used
+            let wide = (lo >> 1) & 3 == 2;
+            pci::write32(b, 0, f, off, 0xFFFF_FFFF);
+            if wide { pci::write32(b, 0, f, off + 4, 0xFFFF_FFFF); }
+            let mask = (pci::read32(b, 0, f, off) & !0xF) as u64 | if wide { (pci::read32(b, 0, f, off + 4) as u64) << 32 } else { 0xFFFF_FFFF_0000_0000 };
+            let len = (!mask).wrapping_add(1);
+            if len == 0 || mask == 0xFFFF_FFFF_0000_0000 { i += if wide { 2 } else { 1 }; continue; } // not implemented
+            if len > 1 << 30 { return None; }
+            let at = (next + len - 1) & !(len - 1);
+            if at + len - 1 > limit || (!wide && at + len > 1 << 32) { return None; }
+            pci::write32(b, 0, f, off, at as u32 | (lo & 0xF));
+            if wide { pci::write32(b, 0, f, off + 4, (at >> 32) as u32); }
+            out.push((i, at, len));
+            next = at + len;
+            i += if wide { 2 } else { 1 };
+        }
+        if out.is_empty() { return None; }
+        pci::write32(b, 0, f, 0x04, (cmd & 0xFFFF & !0x1) | 0x02 | 0x04 | 0x400);
+        let pc = pci::read32(self.bus, self.dev, self.func, 0x04);
+        pci::write32(self.bus, self.dev, self.func, 0x04, (pc & 0xFFFF) | 0x02 | 0x04);
+        Some(out)
+    }
+
     pub fn assign_bar0(&self) -> Option<(u64, u64)> {
         let (b, f) = (self.sec, 0u8);
         let lo = pci::read32(b, 0, f, 0x10);
@@ -136,7 +186,7 @@ pub fn slots(devs: &[pci::Dev]) -> Vec<Slot> {
                 let scap = d.read(at + 0x14);
                 if matches!(ty, 4 | 6) && slot_implemented && scap & (1 << 6) != 0 {
                     let sec = (d.read(0x18) >> 8) as u8;
-                    out.push(Slot { bus: d.bus, dev: d.dev, func: d.func, cap: at, sec, disk: None, has_power: scap & (1 << 1) != 0, waiting: 0, asked: None });
+                    out.push(Slot { bus: d.bus, dev: d.dev, func: d.func, cap: at, sec, disk: None, card: None, has_power: scap & (1 << 1) != 0, waiting: 0, asked: None });
                 }
                 break;
             }
