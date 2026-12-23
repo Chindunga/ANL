@@ -1397,10 +1397,13 @@ def task_manager_smoke():
         require(r"resources: [^\n]+ rates=Some\(\([1-9]\d*, \d+\)\)", 0)
         n = q.mark(); q.mon("sendkey ctrl-shift-esc"); require(r"wm: focus Task Manager", n)
         q.move(1000, 700)
-        for _ in range(8):
+        # The graphs scroll once a second: the CPU trace's drop after End reaches the sampled columns only after a
+        # few samples, so shots back to back could all come too early. Up to 20 shots, 0.75 s apart.
+        for _ in range(20):
             q.shot("task-manager-performance")
             if resource_lines("task-manager-performance"):
                 break
+            time.sleep(0.75)
         else:
             raise RuntimeError("Performance did not render CPU, RAM, disk activity, and both rate traces")
         n = q.mark(); q.click(290, 250); require(r"tasks: windows", n)

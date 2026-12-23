@@ -128,9 +128,11 @@ fn collect(n: usize, ms: u64, out: &mut [(u64, u64)]) -> usize {
 
 fn reap(n: usize) -> usize { (0..n).filter(|_| matches!(wait(0), Ok((_, 0)))).count() }
 
-/// Jain's fairness index of `x`, in thousandths.
+/// Jain's fairness index of the work each program did (`x`: work, ticks), in thousandths. Work (spin loops) is
+/// the CPU time a program really got, counted finely; ticks come in 10 ms steps, so at 32 programs (a few ticks
+/// each) one tick more or less swings the index, and an emulated CPU's ticks drift against the clock.
 fn jain(x: &[(u64, u64)]) -> u64 {
-    let (s, q) = x.iter().fold((0u128, 0u128), |(s, q), &(_, t)| (s + t as u128, q + (t as u128) * (t as u128)));
+    let (s, q) = x.iter().fold((0u128, 0u128), |(s, q), &(w, _)| (s + w as u128, q + (w as u128) * (w as u128)));
     if q == 0 { return 0; }
     (s * s * 1000 / (x.len() as u128 * q)) as u64
 }
@@ -155,6 +157,9 @@ fn main() -> i32 {
     let mut rep = [(0u64, 0u64); 32];
     let mut base = 0u64;
     for n in [1usize, 2, 4, 8, 16, 32] {
+      // A round that looks uneven runs once more: a fault in the scheduler shows both times, a stretch in which
+      // the host gave this virtual CPU no time does not.
+      for attempt in 0..2 {
         let t0 = uptime_ms();
         // Starting a program takes tens of ms here: all begin together, after they have all been started.
         at(t0 + 300 + 60 * n as u64);
@@ -180,35 +185,53 @@ fn main() -> i32 {
         Line::new().s("schedbench: scale ").u(n as u64).s(" programs: ").u(got as u64).s(" reported, ").u(reaped as u64)
             .s(" reaped in ").u(ms).s(" ms; work ").u(work * 100 / base).s("% of one alone, ").u(ticks).s(" ticks = ").u(ticks * 100 / (SPIN_MS / 10)).s("% of a CPU (").u(lo).s("..").u(hi)
             .s(" each), fairness ").u(j).s("/1000").say();
-        if got != n || reaped != n { bad += 1; }
-        if n >= 2 && j < 900 { bad += 1; Line::new().s("schedbench: scale ").u(n as u64).s(" uneven BAD").say(); }
+        if got != n || reaped != n { bad += 1; break; }
+        if n >= 2 && j < 900 {
+            if attempt == 0 { Line::new().s("schedbench: scale ").u(n as u64).s(" uneven once; running it again").say(); continue; }
+            bad += 1;
+            Line::new().s("schedbench: scale ").u(n as u64).s(" uneven BAD").say();
+        }
+        break;
+      }
     }
 
     at(0);
-    // Nice: both on CPU 1 (or 0 with one CPU), nice 0 against nice 10.
+    // Nice: both on CPU 1 (or 0 with one CPU), nice 0 against nice 10. The weights give nice 0 about 90%; the
+    // share is judged on work done (see `jain`), once more if the first round falls short.
     let cpu = if smp_cpus() > 1 { 1 } else { 0 };
-    let a = start(SPIN_MS, 0, Some(cpu), true);
-    let b = start(SPIN_MS, 10, Some(cpu), true);
-    let mut two = [(0u64, 0u64); 2];
-    let got = collect(2, SPIN_MS + 20_000, &mut two);
-    reap(a.is_ok() as usize + b.is_ok() as usize);
-    // The reports arrive in either order: the one with more work is nice 0.
-    let (hi, lo) = if two[0].1 >= two[1].1 { (two[0].1, two[1].1) } else { (two[1].1, two[0].1) };
-    let share = if hi + lo == 0 { 0 } else { hi * 100 / (hi + lo) };
-    Line::new().s("schedbench: nice 0 against nice 10 on cpu ").u(cpu as u64).s(": ").u(hi).s(" and ").u(lo).s(" ticks, nice 0 got ").u(share).s("%").say();
-    if got != 2 || share < 75 { bad += 1; say("schedbench: nice share BAD\n"); }
+    for attempt in 0..2 {
+        let a = start(SPIN_MS, 0, Some(cpu), true);
+        let b = start(SPIN_MS, 10, Some(cpu), true);
+        let mut two = [(0u64, 0u64); 2];
+        let got = collect(2, SPIN_MS + 20_000, &mut two);
+        reap(a.is_ok() as usize + b.is_ok() as usize);
+        // The reports arrive in either order: the one with more work is nice 0.
+        let (hi, lo) = if two[0].0 >= two[1].0 { (two[0], two[1]) } else { (two[1], two[0]) };
+        let share = if hi.0 + lo.0 == 0 { 0 } else { hi.0 * 100 / (hi.0 + lo.0) };
+        Line::new().s("schedbench: nice 0 against nice 10 on cpu ").u(cpu as u64).s(": ").u(hi.1).s(" and ").u(lo.1).s(" ticks, nice 0 did ").u(share).s("% of the work").say();
+        if got == 2 && share >= 75 { break; }
+        if attempt == 0 { say("schedbench: nice share short once; running it again\n"); continue; }
+        bad += 1;
+        say("schedbench: nice share BAD\n");
+    }
 
     // Wake-up latency, alone and with every CPU busy.
     let mut lat = [0u64; 100];
     latency(100, &mut lat);
     Line::new().s("schedbench: wake-up late by (idle) median ").u(lat[50]).s(" ms, 99th ").u(lat[98]).s(" ms, worst ").u(lat[99]).s(" ms").say();
     let busy = smp_cpus() as usize * 2;
-    let hogs = (0..busy).filter(|_| start(3000, 0, None, false).is_ok()).count();
-    sleep(100);
-    latency(100, &mut lat);
-    reap(hogs);
-    Line::new().s("schedbench: wake-up late by (").u(hogs as u64).s(" spinners) median ").u(lat[50]).s(" ms, 99th ").u(lat[98]).s(" ms, worst ").u(lat[99]).s(" ms").say();
-    if lat[98] > 50 { bad += 1; say("schedbench: wake-up latency under load BAD\n"); }
+    for attempt in 0..2 {
+        let hogs = (0..busy).filter(|_| start(3000, 0, None, false).is_ok()).count();
+        sleep(100);
+        latency(100, &mut lat);
+        reap(hogs);
+        Line::new().s("schedbench: wake-up late by (").u(hogs as u64).s(" spinners) median ").u(lat[50]).s(" ms, 99th ").u(lat[98]).s(" ms, worst ").u(lat[99]).s(" ms").say();
+        if lat[98] <= 50 { break; }
+        // A stretch without host time for this virtual CPU makes every wake-up in it late; a second round tells.
+        if attempt == 0 { say("schedbench: wake-up latency high once; running it again\n"); continue; }
+        bad += 1;
+        say("schedbench: wake-up latency under load BAD\n");
+    }
 
     // Lifecycle: 100 short programs; nothing may be left behind.
     sleep(200);

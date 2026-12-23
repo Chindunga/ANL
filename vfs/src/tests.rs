@@ -24,8 +24,12 @@ fn image(name: &str, mib: u32, bits: u32) -> String {
     let p = tmp(name);
     let _ = std::fs::remove_file(&p);
     sh(&format!("truncate -s {}M {} && mkfs.fat -F {} -n TESTVOL {} >/dev/null", mib, p, bits, p));
-    std::fs::write(tmp("seed.txt"), b"hello from mtools\n").unwrap();
-    sh(&format!("mmd -i {p} ::/Photos && mcopy -i {p} {s} ::/README.TXT && mcopy -i {p} {s} '::/Photos/Holiday in Harare 2026.txt'", p = p, s = tmp("seed.txt")));
+    // Scratch files are named after the image: the tests run in parallel threads of one process, so a shared
+    // name let one test rewrite another's seed while mtools was copying it.
+    let seed = format!("{}.seed.txt", p);
+    std::fs::write(&seed, b"hello from mtools\n").unwrap();
+    sh(&format!("mmd -i {p} ::/Photos && mcopy -i {p} {s} ::/README.TXT && mcopy -i {p} {s} '::/Photos/Holiday in Harare 2026.txt'", p = p, s = seed));
+    let _ = std::fs::remove_file(&seed);
     p
 }
 
@@ -70,8 +74,10 @@ fn exercise(path: &str) {
     assert_eq!(sh(&format!("mtype -i {} '::/Aurora Projects/a rather long file name.txt'", path)), "unicode ok: Zürich, 東京\n");
     let dir = sh(&format!("mdir -i {} -b ::/Photos/Old", path));
     assert_eq!(dir.lines().count(), 40, "{}", dir);
-    sh(&format!("mcopy -n -i {} ::/Photos/big.bin {}", path, tmp("big.out")));
-    assert_eq!(std::fs::read(tmp("big.out")).unwrap(), big);
+    let out = format!("{}.big.out", path);
+    sh(&format!("mcopy -n -i {} ::/Photos/big.bin {}", path, out));
+    assert_eq!(std::fs::read(&out).unwrap(), big);
+    let _ = std::fs::remove_file(&out);
     assert!(sh(&format!("mdir -i {} -b ::/", path)).contains("readme.txt"));
     let _ = std::fs::remove_file(path);
 }
