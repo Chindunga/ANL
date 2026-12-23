@@ -49,6 +49,7 @@ mod ufs;
 mod pwrport;
 mod pwrprov;
 mod acpisvc;
+mod speechport;
 mod intel_media;
 mod telemetry;
 mod hotplug;
@@ -460,7 +461,7 @@ fn start_storage(drivers: &mut udrv::Drivers, pci: &mut [drivers::pci::Dev], log
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 99] = [
+static PROGRAMS: [(&str, &[u8]); 100] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -517,6 +518,7 @@ static PROGRAMS: [(&str, &[u8]); 99] = [
     ("fsd", include_bytes!("../../target/signed/fsd")),
     ("powerd", include_bytes!("../../target/signed/powerd")),
     ("acpid", include_bytes!("../../target/signed/acpid")),
+    ("speechd", include_bytes!("../../target/signed/speechd")),
     ("pwrtest", include_bytes!("../../target/signed/pwrtest")),
     ("pwrlate", include_bytes!("../../target/signed/pwrlate")),
     ("abiconf", include_bytes!("../../target/signed/abiconf")),
@@ -1014,6 +1016,8 @@ impl Host for Kernel {
             if np != 0 { v.push(format!("    {:<13} running  pid {}, started by initd (port daemon, uid {})", "netd", np, drivers::stack::NET_UID)); }
             let ap = acpisvc::acpid_pid();
             if ap != 0 { v.push(format!("    {:<13} running  pid {}, started by initd (port daemon, uid {})", "acpid", ap, acpisvc::ACPI_UID)); }
+            let sp = speechport::pid();
+            if sp != 0 { v.push(format!("    {:<13} running  pid {}, started by initd (port daemon, uid {})", "speechd", sp, speechport::SPEECH_UID)); }
         }
         let table = proc::service_report();
         if !table.is_empty() {
@@ -3732,7 +3736,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     // Boot time for the performance baseline: from the kernel's first timer tick to the first frame.
     FIRST_FRAME_MS.store(arch::idt::TICKS.load(Ordering::Relaxed) * 10, Ordering::Relaxed);
     serial::write_line(&format!("[info] boot: first frame after {} ms of kernel uptime", FIRST_FRAME_MS.load(Ordering::Relaxed)));
-    for l in desktop.take_trace() { if TEST_SERIAL { serial::write_line(&l); } }
+    desk_trace(desktop.take_trace());
 
     // 7. Event loop: sleep until an interrupt, then route input.
     let (mut px, mut py) = ((fb.w / 2) as i32, (fb.h / 2) as i32);
@@ -4106,6 +4110,11 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                 serial::write_line(&format!("proc: spawned netd pid {} uid {} (by initd)", pid, drivers::stack::NET_UID));
                 return Ok(pid);
             }
+            if name == "speechd" {
+                let pid = speechport::spawn_for_init().map_err(|e| { serial::write_line(&format!("[warn] speech: initd could not start speechd: {}", e)); Errno::NoMem })?;
+                serial::write_line(&format!("proc: spawned speechd pid {} uid {} (by initd)", pid, speechport::SPEECH_UID));
+                return Ok(pid);
+            }
             if name == "powerd" {
                 let pid = pwrport::spawn_for_init().map_err(|e| { serial::write_line(&format!("[warn] power: initd could not start powerd: {}", e)); Errno::NoMem })?;
                 serial::write_line(&format!("proc: spawned powerd pid {} uid {} (by initd)", pid, pwrport::POWER_UID));
@@ -4209,7 +4218,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             // A background session's programs write to their own person's desktop, which shows it on return.
             let mut lines: Vec<String> = Vec::new();
             for (pid, uid, l) in out {
-                if session.s.host.drivers.is_driver(pid) || uid == proc::SERVICE_UID || uid == udesk::DESKTOP_UID || uid == acpisvc::ACPI_UID { continue; }
+                if session.s.host.drivers.is_driver(pid) || uid == proc::SERVICE_UID || uid == udesk::DESKTOP_UID || uid == acpisvc::ACPI_UID || uid == speechport::SPEECH_UID { continue; }
                 if let Some((_, d)) = parked.iter_mut().find(|(u, _)| *u == uid) { let _ = d.print(&[l], &mut session); continue; }
                 if c.admin || c.uid == uid { lines.push(l); }
             }
@@ -4220,7 +4229,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         watchdog::phase(watchdog::SESSIONS);
         // Fast user switching: a sign-in parked the previous person's desktop; show the new person's.
         if let Some(from) = session.switch.take() {
-            for l in desktop.take_trace() { if TEST_SERIAL { serial::write_line(&l); } }
+            desk_trace(desktop.take_trace());
             let to = session.s.me.uid;
             let now_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
             // Sound and pictures belong to the screen: the previous person's playback stops.
@@ -4249,7 +4258,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             session.parked_shells.retain(|p| p.0 != uid);
             session.s.keep_keys.retain(|u| *u != uid);
         }
-        for l in desktop.take_trace() { if TEST_SERIAL { serial::write_line(&l); } }
+        desk_trace(desktop.take_trace());
         watchdog::phase(watchdog::REDRAW);
         // Frames between the adapter and netd move between the slow phases too, not once a pass: a pass that draws
         // can take 100 ms or more, and the ACKs that pace a TCP sender would wait for it.
@@ -4305,6 +4314,8 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         // control requests from the Player, then one playback step.
         {
             let now_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
+            // The reader's voice first: it gives the card up before the Player's sound goes in.
+            speechport::poll(session.s.host.hw.hda.as_mut(), session.player.is_some());
             for req in desktop.take_media_requests() {
                 let hda = session.s.host.hw.hda.as_mut();
                 match (req, session.player.as_mut()) {
@@ -4376,6 +4387,24 @@ pub(crate) mod heapless_fmt {
             Ok(())
         }
     }
+}
+
+/// The desktop's trace: logged on test images; the screen reader's announcements go to its voice on every image.
+/// Announcements from one step (a command and the focus it leaves, say) are spoken together, in order; the next
+/// step's cut them short, as a reader does when the focus moves on.
+fn desk_trace(lines: Vec<String>) {
+    let mut said: Vec<String> = Vec::new();
+    for l in lines {
+        if let Some(t) = l.strip_prefix("reader: ") {
+            // The same element again (typing: "Command line, text field, 3 characters" after "... 2 characters"):
+            // only its latest state is said.
+            let element = |x: &str| String::from(x.split(", ").next().unwrap_or(""));
+            if said.last().is_some_and(|p| element(p) == element(t)) { said.pop(); }
+            said.push(String::from(t));
+        }
+        if TEST_SERIAL { serial::write_line(&l); }
+    }
+    if !said.is_empty() { speechport::say(&said.join(". ")); }
 }
 
 /// Takes a setting from configd's `configd: apply <key> <value>` line. configd checked it; it is checked again.

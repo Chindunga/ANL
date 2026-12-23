@@ -70,8 +70,18 @@ and bursts. It sounds robotic. Only English is spoken: words in other scripts ar
 still shows them). `cargo run -p aurora-speech --example say -- out.wav "Files, button, 1 of 6"` writes what
 it says to a file.
 
-Not yet: a service that speaks the `reader:` stream through the sound card (next stage), voices for other
-languages, and braille.
+The reader speaks through `speechd` (2026-12-23), a daemon initd starts and restarts (unit `speechd`). The
+kernel gives it its own account (speech, uid 908), the console, memory and messages only, and the speech port
+(`abi/speechipc.rs`, `kernel/src/speechport.rs`). Each `reader:` announcement goes to `speechd` as text;
+`speechd` writes its sound into a ring, and the kernel plays the ring on the HD Audio card. Announcements from
+one step are said together, and of several about the same element only the last ("Command line, text field,
+4 characters", not each count on the way); the next step cuts them short. While the Player plays, speech is
+held off and what was queued is dropped (the Player has the card first). Without `speechd` the reader shows
+captions only. The QEMU media boot turns the reader on and finds the announcement, bit for bit, in what the
+emulated card played (the host makes the same sound with the same crate).
+
+Not yet: voices for other languages, a speaking rate or voice setting, speech mixed over the Player's sound,
+and braille.
 
 ## Keyboard operation
 

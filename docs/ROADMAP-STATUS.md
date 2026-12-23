@@ -1116,7 +1116,8 @@ Not yet:
 - speech or braille output (the reader writes captions and a `reader:` stream);
 - CJK and Indic fonts, and conversion input methods.
 
-The screen-reader item stays open in the roadmap until there is speech output.
+Speech output since 2026-12-23: `speechd` under initd speaks the reader's announcements on the HD Audio card
+(English, formant synthesizer, QEMU tested bit for bit). See [ACCESSIBILITY.md](ACCESSIBILITY.md#screen-reader).
 
 ## Phase 7, §12: Packages, updates and the developer ecosystem
 

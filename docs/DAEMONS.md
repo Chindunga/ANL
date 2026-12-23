@@ -49,6 +49,7 @@ the port daemons itself.
 | Networking: stack, DHCP, DNS, HTTP server, WireGuard | netd | **initd** (unit `netd`) | the adapter and the frame relay; the HTTP server's port and the static address, handed to each new netd | **One authority under initd** |
 | Firewall policy and rules | the kernel (`drivers/stack.rs`, `netproto::filter`) | — | everything | One authority, in ring 0 by choice (see below) |
 | Battery, AC, lid and thermal readings (AML) | acpid | **initd** (unit `acpid`, restarted on failure) | the tables it hands over; ends an acpid whose AML hangs | **One authority under initd** |
+| Speech (the screen reader's voice) | speechd | **initd** (unit `speechd`, restarted always) | the text to say (the reader's announcements) and the HD Audio card, which the Player has first | **One authority under initd** (2026-12-23) |
 | Desktop and window management | desktopd, one per signed-in session | the kernel (at most 3 restarts, then its own desktop) | the screen, input, presentation | A worker bound to a session (fast user switching parks one per person, and the first frame is drawn before initd starts); the kernel's fallback desktop duplicates the domain |
 | Foreign volumes | fsd, one per mounted volume | the kernel's mount code (at most 3 restarts each) | the mount table, the block devices | A worker bound to a volume, not a daemon |
 | Media decoding | mediad, one per clip | the kernel's player | the sound card, the clock | A worker bound to a clip |

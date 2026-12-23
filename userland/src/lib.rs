@@ -21,6 +21,9 @@ pub mod netipc;
 /// The kernel and the desktop process.
 #[path = "../../abi/deskipc.rs"]
 pub mod deskipc;
+/// The kernel and the speech daemon.
+#[path = "../../abi/speechipc.rs"]
+pub mod speechipc;
 use sysabi::Errno;
 
 fn checked(r: u64) -> Result<u64, Errno> {

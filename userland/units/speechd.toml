@@ -1,0 +1,13 @@
+# Speech: the sole authority for the screen reader's voice. initd decides when it runs; the kernel gives it its own
+# account (speech, uid 908), a sandbox of console, memory and messages, and the speech port (the text to say,
+# and a sound ring the kernel plays on the HD Audio card), and refuses to start it for anyone but initd.
+[service]
+name = "speechd"
+exec = "speechd"
+
+[restart]
+policy = "always"
+max = 5
+backoff = "exponential"
+base_ms = 1000
+stable_ms = 10000

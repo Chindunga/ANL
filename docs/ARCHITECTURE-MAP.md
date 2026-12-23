@@ -18,7 +18,7 @@ holds that role yet.
 ```
  ring 3   apps (aush, Files, Notes, Player, Terminal, third-party .app)
           desktopd (compositor + WM)   mediad (sandboxed decoders)
-          initd ── notifyd  logd  configd  devd; port daemons: powerd  netd  acpid
+          initd ── notifyd  logd  configd  devd; port daemons: powerd  netd  acpid  speechd
           workers bound to a resource: desktopd (per session)  fsd (per volume)
             mediad (per clip)
             drivers (per device): ahci nvme hda xhci/ehci/uhci ps2 e1000 rtl8139
@@ -58,6 +58,7 @@ holds that role yet.
 | powerd | `userland/src/bin/powerd.rs`, crate `powerd/` | The sole power authority: sleep/wake state machine, assertions, power domains. Started and restarted by initd (unit `powerd`); only initd may start it | `pwrport`, initd | Hardware enablement |
 | netd | `userland/src/bin/netd.rs`, crates `netproto/`, `wgproto/` | smoltcp stack, DHCP, DNS, HTTP server, WireGuard (the firewall runs in the kernel). Started and restarted by initd (unit `netd`) | `drivers/stack.rs`, NIC drivers, initd | Networking (proposed) |
 | acpid | `userland/src/bin/acpid.rs` | Runs the firmware's AML for battery, AC, lid, fan and thermal readings; reports only (powerd decides). Started and restarted by initd (unit `acpid`) | `acpisvc.rs`, initd | Hardware enablement |
+| speechd | `userland/src/bin/speechd.rs`, crate `speech/` | The screen reader's voice: turns the reader's announcements into sound (English) and hands it to the kernel for the HD Audio card. Started and restarted by initd (unit `speechd`); only initd may start it | `speechport.rs`, initd | Accessibility |
 | fsd | `userland/src/bin/fsd.rs`, crate `vfs/` | FAT, exFAT, ext, NTFS, ISO, APFS parsers; encrypted AuraFS volumes | `ufs.rs`, block drivers | Storage |
 | desktopd | `userland/src/bin/desktopd.rs`, crate `gfx/` | Desktop, window manager, renderer, damage | `udesk.rs` | Graphics |
 | mediad | `userland/src/bin/mediad.rs`, crate `media/` | Sandboxed audio and video decoding | `player.rs` | Graphics/media |

@@ -895,6 +895,7 @@ def boot8():
         if want not in d: failures.append(f"dump.exfat: {want} missing")
 
 MEDIA, WAVOUT = "target/media-fat.img", "target/hda-out.wav"
+SPOKEN = None  # what the reader said in full in boot 9 (for the voice check)
 
 def make_boot9_disk():
     t = "target/b9src"; subprocess.run(["rm", "-rf", t]); os.makedirs(t)
@@ -1055,6 +1056,24 @@ def boot9():
         pulled, shown, _, whole = map(int, mc.groups())
         print(f"presentation: {pulled} KiB pulled, {shown} KiB presented, whole screen each frame would be {whole} KiB")
         if pulled >= whole: failures.append(f"presentation: {pulled} KiB copied from desktopd, no less than the whole screen every frame ({whole} KiB)")
+    # The screen reader's voice: speechd (started by initd) says the announcement on the card; the host finds the
+    # same sound, made by the same synthesizer, in the recording below.
+    n = q.mark()
+    if not re.search(r"\[ ok \] speech: speechd \(pid \d+, uid 908, console/memory/messages only\) started by initd", log()):
+        failures.append("speech: speechd was not started by initd")
+    q.run("a11y reader on", r"reader: Screen reader on")
+    global SPOKEN
+    SPOKEN = None
+    if not wait_for(r"speech: done, \d+ announcement\(s\) and [1-9]\d* pages of sound", n, 30):
+        failures.append("speech: the reader's announcement was not played")
+    else:
+        # What was said in full: the last text passed to speechd before the card stopped.
+        upto = log()[n:]
+        upto = upto[:upto.index("speech: done")]
+        said = re.findall(r"speech: say ([^\n]*)", upto)
+        SPOKEN = said[-1] if said else None
+        if not SPOKEN or "Screen reader on" not in "".join(said): failures.append(f"speech: speechd was not given the announcement ({said})")
+    q.run("a11y reader off", r"a11y: screen reader off")
     if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("[fail] in boot9 serial log")
     q.quit()
     # Host check: what the emulated sound card played, against the decoder's own output.
@@ -1107,6 +1126,32 @@ def boot9():
         snr = 10 * math.log10(pwr / max(err, 1))
         print(f"host: HDA {name} waveform {snr:.1f} dB against FFmpeg")
         if snr < 30: failures.append(f"audio: HDA {name} waveform SNR {snr:.1f} dB")
+    # What the reader said ("Screen reader on" and the focus after it): the synthesizer is deterministic, so the card must have played exactly
+    # what the host's copy of it makes (both channels carry the same voice).
+    subprocess.run(["cargo", "run", "-q", "--release", "-p", "aurora-speech", "--example", "say", "--", "target/b9-speech.wav", SPOKEN or "Screen reader on"], check=True, capture_output=True)
+    _, said = wav_samples("target/b9-speech.wav")
+    voice = list(said)
+    while voice and voice[-1] == 0: voice.pop()
+    if len(voice) < 24000:
+        failures.append("speech: the host synthesizer made no sound")
+    else:
+        # The card plays the sound bit for bit: find 64 samples of its loudest part in the left channel exactly.
+        from array import array
+        top = max(range(64, len(voice) - 64), key=lambda i: abs(voice[i]))
+        pat = array("h", voice[top - 32:top + 32]).tobytes()
+        left = array("h", pcm[0::2]).tobytes()
+        at = left.find(pat)
+        lag = at // 2 - (top - 32) if at >= 0 and at % 2 == 0 else -1
+        if lag < 0 or lag + len(voice) > len(pcm) // 2:
+            failures.append("speech: the reader's voice is not in the recording")
+        else:
+            heard_l = [pcm[(lag + j) * 2] for j in range(len(voice))]
+            heard_r = [pcm[(lag + j) * 2 + 1] for j in range(len(voice))]
+            pwr = sum(x * x for x in voice)
+            err = sum((x - y) ** 2 for x, y in zip(voice, heard_l)) + sum((x - y) ** 2 for x, y in zip(voice, heard_r))
+            snr = 10 * math.log10(2 * pwr / max(err, 1))
+            print(f"host: screen reader voice found at {lag / 48000:.2f} s, {len(voice) / 48:.0f} ms, SNR {snr:.1f} dB against the synthesizer")
+            if snr < 30: failures.append(f"speech: the card played the reader's voice at SNR {snr:.1f} dB")
     # A new stream starts with less than one ring of sound written. More means the sound of a file closed
     # before its stream started was still counted, and the new file's sound went where the card does not
     # start (avc.mp4 played as silence, 2026-12-23).
@@ -2135,7 +2180,7 @@ def services_smoke():
     powered_off = False
     try:
         require(r"\[ ok \] initd: service manager started as pid 1 \(user system, uid 901\)")
-        for pat in [r"initd\[1\]: supervising as uid 901", r"initd: 20 units, start order: ", r"devd\[\d+\]: ready; decides restarts for drivers started after boot", r"setup: running \(pid \d+\) -> done",
+        for pat in [r"initd\[1\]: supervising as uid 901", r"initd: 21 units, start order: ", r"devd\[\d+\]: ready; decides restarts for drivers started after boot", r"setup: running \(pid \d+\) -> done",
                     r"echod: idle -> starting", r"echod\[\d+\]: ready", r"echod: starting \(pid \d+\) -> running",
                     r"echod: init admitted pid \d+", r'echoc\[\d+\]: reply "echo: hello"', r"echoc: running \(pid \d+\) -> done",
                     r"echoc\[\d+\]: refused: not-permitted", r"nosy: running \(pid \d+\) -> failed",
