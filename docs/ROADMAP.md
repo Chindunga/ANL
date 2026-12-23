@@ -472,7 +472,7 @@ System-level priorities are:
 ## 11.4 Accessibility and localization
 ### Work items
 - [x] Define an accessibility tree and semantic roles.
-- [ ] Add screen-reader integration.
+- [x] Add screen-reader integration.
 - [x] Add focus and caret tracking.
 - [x] Make system applications fully keyboard-operable.
 - [x] Add text scaling, contrast, and reduced-motion options.
