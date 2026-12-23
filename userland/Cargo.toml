@@ -34,6 +34,7 @@ smoltcp = { version = "0.12", default-features = false, features = ["alloc", "me
 # DNS queries and answers with their TTLs for netd (smoltcp's DNS socket does not pass the TTL on).
 netproto = { path = "../netproto" }
 wgproto = { path = "../wgproto" }
+wifiproto = { path = "../wifiproto" }
 # Text to speech for speechd (the screen reader's voice).
 speech = { package = "aurora-speech", path = "../speech" }
 # Battery, AC adapter, lid, fan and thermal readings from the firmware's AML, for acpid.

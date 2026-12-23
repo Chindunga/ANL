@@ -448,6 +448,37 @@ impl Hw {
                     Err(e) => alloc::vec![format!("{}net get: {}", aurora_gfx::provider::style::ERR, e)],
                 };
             }
+            Some("wifi") => {
+                use crate::drivers::stack::ipc;
+                let e = |m: String| alloc::vec![format!("{}net wifi: {}", aurora_gfx::provider::style::ERR, m)];
+                let lines = |t: String| t.lines().map(|l| format!("  {}", l)).collect::<Vec<_>>();
+                return match &args[1..] {
+                    [] | ["status"] => match n.wifi(ipc::WIFI_STATUS, &[]) { Ok((_, t)) => lines(t), Err(m) => e(m) },
+                    ["scan"] => match n.wifi(ipc::WIFI_SCAN, &[]) {
+                        Ok((0, _)) => alloc::vec![String::from("  no networks in range")],
+                        Ok((k, t)) => {
+                            let mut v = alloc::vec![format!("  {} network(s):", k), format!("  {:<24} {:<17} {:>4} {:>6}  {}", "NAME", "BSSID", "CH", "SIGNAL", "SECURITY")];
+                            for l in t.lines() {
+                                let f: Vec<&str> = l.split('\t').collect();
+                                if f.len() == 5 { v.push(format!("  {:<24} {:<17} {:>4} {:>6}  {}", trunc(f[0], 24), f[1], f[2], f[3], f[4])); }
+                            }
+                            v
+                        }
+                        Err(m) => e(m),
+                    },
+                    // The shell keeps this line out of echo, history and the trace; the passphrase is not logged.
+                    ["join", ssid] | ["join", ssid, _] => {
+                        let mut p = Vec::from(ssid.as_bytes());
+                        p.push(0);
+                        if let Some(pass) = args.get(3) { p.extend_from_slice(pass.as_bytes()); }
+                        let r = n.wifi(ipc::WIFI_JOIN, &p);
+                        p.iter_mut().for_each(|b| *b = 0);
+                        match r { Ok((_, t)) => lines(t), Err(m) => e(m) }
+                    }
+                    ["leave"] => match n.wifi(ipc::WIFI_LEAVE, &[]) { Ok((1, _)) => alloc::vec![String::from("  wifi: left the network")], Ok(_) => alloc::vec![String::from("  wifi: not connected")], Err(m) => e(m) },
+                    _ => alloc::vec![String::from("usage: net wifi [status | scan | join <name> [<passphrase>] | leave]")],
+                };
+            }
             Some("vpn") => {
                 use crate::drivers::stack::{ipc, parse_ip};
                 let e = |m: String| alloc::vec![format!("{}net vpn: {}", aurora_gfx::provider::style::ERR, m)];

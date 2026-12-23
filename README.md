@@ -457,7 +457,7 @@ Drivers are bound by PCI class at boot. "Verified" means exercised by
 Not supported yet: OHCI USB controllers, EHCI split transactions (low/full
 speed devices behind a USB 2 hub on EHCI; QEMU and most PCs route those to a
 UHCI/xHCI companion instead), USB isochronous transfers, hibernation (S4),
-Wi-Fi or mobile broadband connectivity, audio input, native GPU drivers (beyond 2D virtio-gpu), and
+Wi-Fi radios (a WPA2 station runs in netd, tested over a simulated radio) or mobile broadband connectivity, audio input, native GPU drivers (beyond 2D virtio-gpu), and
 interrupt-driven I/O (drivers are polled).
 
 PCI Wi-Fi candidates and USB CDC MBIM interfaces can be inventoried without

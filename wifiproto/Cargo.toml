@@ -1,0 +1,15 @@
+[package]
+name = "wifiproto"
+version = "0.1.0"
+edition = "2021"
+description = "Wi-Fi (IEEE 802.11) station for AuroraOS netd: frames and information elements, scanning, open-system authentication and association, the WPA2-PSK 4-way handshake and CCMP; no_std + alloc"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+sha1 = { version = "0.10", default-features = false }
+hmac = { version = "0.12", default-features = false }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+aes = { version = "0.8", default-features = false }
+ccm = { version = "0.5", default-features = false, features = ["alloc"] }
+aes-kw = { version = "0.2", default-features = false }
+zeroize = { version = "1", default-features = false }

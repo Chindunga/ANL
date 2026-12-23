@@ -84,6 +84,9 @@ fn first_boot_authenticates_once_and_persists_only_the_admin() {
     assert_eq!(private_command("  \"useradd\" carol secret"), Some("enrol"));
     assert_eq!(private_command("backup to usb1 correct horse"), Some("backup"));
     assert_eq!(private_command("backup list"), None);
+    assert_eq!(private_command("net wifi join AuroraNet \"correct horse\""), Some("net"));
+    assert_eq!(private_command("net wifi scan"), None);
+    assert_eq!(trace_line("net wifi join Home secret123"), "net [arguments hidden]");
     assert_eq!(private_command("volumes unlock usb1 pass"), Some("volumes"));
     assert_eq!(private_command("volumes keys data add pass"), Some("volumes"));
     assert_eq!(private_command("volumes keys data"), None);

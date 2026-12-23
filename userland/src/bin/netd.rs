@@ -75,32 +75,36 @@ fn ip_str(a: &[u8; 4]) -> String { format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]
 
 // ---------------------------------------------------------------- frame rings
 /// `ra` keeps the last IPv6 router advertisement seen: smoltcp passes them by, netd reads them itself.
-struct Rings { rx: *mut u8, tx: *mut u8, tx_full: u64, ra: Option<Vec<u8>> }
+/// `radio` is the Wi-Fi station, once a scan or join has turned it on.
+struct Rings { rx: *mut u8, tx: *mut u8, tx_full: u64, ra: Option<Vec<u8>>, radio: Option<Radio> }
 
 impl Rings {
     fn slot(base: *mut u8, i: u32) -> *mut u8 { unsafe { base.add((i as usize % ipc::SLOTS) * ipc::SLOT_BYTES) } }
-    fn recv(&mut self) -> Option<Vec<u8>> {
+    /// The next frame and its slot flag (`ipc::SLOT_*`).
+    fn recv(&mut self) -> Option<(Vec<u8>, u8)> {
         loop {
             let rd = get!(rx_rd);
             if rd == get!(rx_wr) { return None; }
             fence(Ordering::SeqCst);
             let p = Self::slot(self.rx, rd);
             let len = unsafe { rv(p as *const u32) } as usize;
+            let flag = unsafe { rv(p.add(4)) };
             let frame = (len >= 14 && len <= ipc::FRAME_MAX).then(|| unsafe { core::slice::from_raw_parts(p.add(8), len) }.to_vec());
             fence(Ordering::SeqCst);
             put!(rx_rd, rd.wrapping_add(1));
             if let Some(f) = frame.as_ref() { if f.len() > 54 && f[12..14] == [0x86, 0xdd] && f[20] == 58 && f[54] == 134 { self.ra = Some(f.clone()); } }
-            if frame.is_some() { return frame; }
+            if let Some(f) = frame { return Some((f, flag)); }
         }
     }
     fn room(&self) -> bool { get!(tx_wr).wrapping_sub(get!(tx_rd)) < ipc::SLOTS as u32 }
-    fn send(&mut self, f: &[u8]) {
+    fn send(&mut self, f: &[u8], flag: u8) {
         if !self.room() || f.len() > ipc::FRAME_MAX { self.tx_full += 1; return; }
         let wr = get!(tx_wr);
         let p = Self::slot(self.tx, wr);
         unsafe {
             core::ptr::copy_nonoverlapping(f.as_ptr(), p.add(8), f.len());
             wv(p as *mut u32, f.len() as u32);
+            wv(p.add(4), flag);
         }
         fence(Ordering::SeqCst);
         put!(tx_wr, wr.wrapping_add(1));
@@ -119,19 +123,36 @@ impl phy::TxToken for Tx<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         let mut b = vec![0u8; len];
         let r = f(&mut b);
-        self.0.send(&b);
+        // Over the radio, the firewall judges the frame before it is encrypted (`ipc::SLOT_JUDGE_OUT`).
+        let flag = if self.0.on_air() { ipc::SLOT_JUDGE_OUT } else { ipc::SLOT_WIRE };
+        self.0.send(&b, flag);
         r
     }
 }
 impl phy::Device for Phy<'_> {
     type RxToken<'b> = Rx where Self: 'b;
     type TxToken<'b> = Tx<'b> where Self: 'b;
-    fn receive(&mut self, _: Instant) -> Option<(Rx, Tx<'_>)> { let p = self.0.recv()?; Some((Rx(p), Tx(&mut *self.0))) }
+    fn receive(&mut self, _: Instant) -> Option<(Rx, Tx<'_>)> {
+        loop {
+            let (p, flag) = self.0.recv()?;
+            match flag {
+                // Off the radio, decrypted, and admitted by the firewall.
+                ipc::SLOT_ADMITTED => return Some((Rx(p), Tx(&mut *self.0))),
+                // Let out by the firewall: encrypt and send over the radio.
+                ipc::SLOT_RELEASED => self.0.air_send(&p),
+                ipc::SLOT_WIRE if p[12..14] == ipc::ETH_AIR.to_be_bytes() => self.0.air_in(&p),
+                // While joined to a network the interface follows the radio, not the wire.
+                ipc::SLOT_WIRE if !self.0.on_air() => return Some((Rx(p), Tx(&mut *self.0))),
+                _ => {}
+            }
+        }
+    }
     fn transmit(&mut self, _: Instant) -> Option<Tx<'_>> { if self.0.room() { Some(Tx(&mut *self.0)) } else { None } }
     fn capabilities(&self) -> DeviceCapabilities {
         let mut c = DeviceCapabilities::default();
         c.medium = Medium::Ethernet;
-        c.max_transmission_unit = ipc::FRAME_MAX;
+        // Over the radio a frame grows by the air header, the 802.11 header, LLC/SNAP and CCMP (52 bytes in all).
+        c.max_transmission_unit = if self.0.radio.is_some() { ipc::FRAME_MAX - 52 } else { ipc::FRAME_MAX };
         c.max_burst_size = Some(1);
         c
     }
@@ -201,6 +222,7 @@ impl Net {
     fn poll(&mut self) {
         self.iface.poll(now(), &mut Phy(&mut self.rings), &mut self.sockets);
         self.vpn_step();
+        self.wifi_step();
         let Some(dhcp) = self.dhcp else { return };
         let ev = match self.sockets.get_mut::<dhcpv4::Socket>(dhcp).poll() {
             None => None,
@@ -719,7 +741,7 @@ impl Net {
         }
         if !self.ra_seen && self.rs_sent < 3 && t >= self.rs_at + 4000 {
             let f = ndp::router_solicitation(self.mac, &self.ll6);
-            self.rings.send(&f);
+            self.rings.send(&f, ipc::SLOT_WIRE);
             self.rs_sent += 1;
             self.rs_at = t;
         }
@@ -938,7 +960,9 @@ impl Net {
         fence(Ordering::SeqCst);
         let (op, a, b, c) = (get!(req_op), get!(req_a), get!(req_b), get!(req_c));
         let len = (get!(req_len) as usize).min(ipc::REQ_MAX);
-        let payload = unsafe { core::slice::from_raw_parts(req, len) }.to_vec();
+        let mut payload = unsafe { core::slice::from_raw_parts(req, len) }.to_vec();
+        // A join's passphrase: not left in the shared buffer.
+        if op == ipc::OP_WIFI { unsafe { core::ptr::write_bytes(req as *mut u8, 0, len) } }
         let ms = c.clamp(1, 30_000);
         let r: Result<(u64, u64, u64, Vec<u8>), String> = match op {
             ipc::OP_RESOLVE => match core::str::from_utf8(&payload) {
@@ -985,6 +1009,7 @@ impl Net {
             }
             ipc::OP_DNS_FLUSH => { self.dns_cache.clear(); Ok((0, 0, 0, Vec::new())) }
             ipc::OP_VPN => self.vpn_request(a, b, &payload),
+            ipc::OP_WIFI => { let r = self.wifi_request(a, &payload); payload.iter_mut().for_each(|b| *b = 0); r }
             ipc::OP_SOCK_OPEN => {
                 // An IPv6 address comes as the payload, b = 0.
                 let dst = match <[u8; 16]>::try_from(&payload[..]) { Ok(x) if b == 0 => x, _ => netproto::filter::v4(ipc::arg_addr(b)) };
@@ -1246,7 +1271,7 @@ extern "C" fn run() -> ! {
     put!(magic, ipc::MAGIC);
     Line::new().s("netd: ctl ").h(ctl() as u64).say();
 
-    let mut rings = Rings { rx, tx, tx_full: 0, ra: None };
+    let mut rings = Rings { rx, tx, tx_full: 0, ra: None, radio: None };
     let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
     cfg.random_seed = seed;
     let iface = Interface::new(cfg, &mut Phy(&mut rings), now());
@@ -1270,5 +1295,185 @@ extern "C" fn run() -> ! {
         let busy = net.serve.as_ref().is_some_and(|s| s.conns.iter().any(|c| c.waiting.is_some() || (c.sent < c.out.len())))
             || net.apps.iter().any(|a| a.closing.is_some());
         wait_kernel(if busy { delay.min(5) } else { delay }, &mut b);
+    }
+}
+
+// ---------------------------------------------------------------- Wi-Fi
+/// The Wi-Fi station (wifiproto) and the radio link it uses: 802.11 frames in Ethernet frames of `ipc::ETH_AIR`
+/// over the adapter. netd is the station's only home: scanning, joining, keys and data all happen here.
+struct Radio {
+    sta: wifiproto::sta::Sta,
+    /// The network being joined or joined (for log lines once the station has let go of it).
+    ssid: String,
+    failed: Option<&'static str>,
+    air_in: u64, air_out: u64, too_big: u64,
+    joined_at: u64,
+}
+
+fn printable(b: &[u8]) -> String { String::from_utf8_lossy(b).chars().map(|c| if c.is_control() { '?' } else { c }).collect() }
+fn mac_str(m: &[u8; 6]) -> String { format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5]) }
+
+impl Rings {
+    fn on_air(&self) -> bool { self.radio.as_ref().is_some_and(|r| r.sta.connected().is_some()) }
+
+    /// One 802.11 frame out over the radio link.
+    fn air_out(&mut self, mpdu: &[u8]) {
+        let Some(r) = self.radio.as_mut() else { return };
+        let mac = r.sta.mac;
+        let ch = r.sta.bss.as_ref().map_or(0, |b| b.channel);
+        if 14 + ipc::AIR_HDR + mpdu.len() > ipc::FRAME_MAX { r.too_big += 1; return; }
+        r.air_out += 1;
+        let mut f = Vec::with_capacity(14 + ipc::AIR_HDR + mpdu.len());
+        f.extend_from_slice(&[0xFF; 6]);
+        f.extend_from_slice(&mac);
+        f.extend_from_slice(&ipc::ETH_AIR.to_be_bytes());
+        f.extend_from_slice(&[1, ch, 0, 0]);
+        f.extend_from_slice(mpdu);
+        self.send(&f, ipc::SLOT_WIRE);
+    }
+
+    fn air_outs(&mut self, v: Vec<Vec<u8>>) { for m in v { self.air_out(&m); } }
+
+    /// A frame heard on the radio link: to the station; data for us goes to the firewall before the stack.
+    fn air_in(&mut self, f: &[u8]) {
+        let Some(r) = self.radio.as_mut() else { return };
+        if f.len() < 14 + ipc::AIR_HDR || f[14] != 1 { return; }
+        r.air_in += 1;
+        let (out, eth) = r.sta.on_frame(&f[14 + ipc::AIR_HDR..], f[16] as i8, uptime_ms());
+        self.air_outs(out);
+        if let Some(e) = eth { if e.len() <= ipc::FRAME_MAX { self.send(&e, ipc::SLOT_JUDGE_IN); } }
+    }
+
+    /// An Ethernet frame the firewall let out: encrypted and sent over the radio.
+    fn air_send(&mut self, eth: &[u8]) {
+        let Some(m) = self.radio.as_mut().and_then(|r| r.sta.send_eth(eth)) else { return };
+        self.air_out(&m);
+    }
+}
+
+impl Net {
+    fn radio(&mut self) -> &mut Radio {
+        let mac = self.mac;
+        self.rings.radio.get_or_insert_with(|| Radio { sta: wifiproto::sta::Sta::new(mac), ssid: String::new(), failed: None, air_in: 0, air_out: 0, too_big: 0, joined_at: 0 })
+    }
+
+    /// The link under the stack changed (joined or left a network): a fresh DHCP lease on the new one.
+    fn relink(&mut self) {
+        let Some(h) = self.dhcp else { return };
+        self.iface.update_ip_addrs(|a| a.retain(|c| !matches!(c, IpCidr::Ipv4(_))));
+        self.iface.routes_mut().remove_default_ipv4_route();
+        self.sockets.get_mut::<dhcpv4::Socket>(h).reset();
+        self.ip = [0; 4];
+        self.dns.clear();
+        self.dns_cache.clear();
+        put!(ip, [0; 4]);
+    }
+
+    /// Timers and retries of the station, and what it reports.
+    fn wifi_step(&mut self) {
+        let Some(r) = self.rings.radio.as_mut() else { return };
+        let out = r.sta.tick(uptime_ms());
+        let events = r.sta.take_events();
+        self.rings.air_outs(out);
+        for e in events {
+            let r = self.rings.radio.as_mut().unwrap();
+            use wifiproto::sta::Event;
+            let line = match e {
+                Event::ScanDone(n) => format!("wifi: scan found {} network(s)", n),
+                Event::Authenticated | Event::Associated(_) => continue,
+                Event::Connected => {
+                    r.joined_at = uptime_ms();
+                    let b = r.sta.bss.as_ref().unwrap();
+                    let how = match b.security { wifiproto::frame::Security::Wpa2Psk => "WPA2-Personal: 4-way handshake done, CCMP keys installed", _ => "open, unencrypted" };
+                    let l = format!("wifi: joined '{}' ({}; wifiproto in netd), channel {}, {} dBm, association id {}", r.ssid, how, b.channel, b.signal, r.sta.aid);
+                    self.event(l);
+                    self.relink();
+                    continue;
+                }
+                Event::Failed(why) => { r.failed = Some(why); format!("wifi: could not join '{}': {}", r.ssid, why) }
+                Event::Disconnected(why, code) => {
+                    let l = format!("wifi: left '{}' ({}, reason {}) after {} s, {} data frame(s) sent, {} received, {} dropped", r.ssid, why, code,
+                        uptime_ms().saturating_sub(r.joined_at) / 1000, r.sta.tx_data, r.sta.rx_data, r.sta.dropped);
+                    self.event(l);
+                    self.relink();
+                    continue;
+                }
+            };
+            self.event(line);
+        }
+    }
+
+    fn wifi_scan(&mut self) -> usize {
+        let out = self.radio().sta.scan(uptime_ms());
+        self.rings.air_outs(out);
+        self.until(wifiproto::sta::SCAN_MS + 200, |n| n.rings.radio.as_ref().is_some_and(|r| !r.sta.scanning()).then_some(()));
+        self.rings.radio.as_ref().map_or(0, |r| r.sta.seen.len())
+    }
+
+    fn wifi_status(&mut self) -> (u64, String) {
+        let Some(r) = self.rings.radio.as_ref() else { return (0, String::from("wifi: radio off (no scan or join yet)")) };
+        match r.sta.connected() {
+            Some(b) => {
+                let sec = match b.security { wifiproto::frame::Security::Wpa2Psk => "WPA2-Personal, CCMP", _ => "open" };
+                (1, format!("wifi: connected to '{}' ({}), bssid {}, channel {}, {} dBm, association id {}, {} s\nwifi: {} data frame(s) sent, {} received, {} dropped; {} air frame(s) out, {} in",
+                    printable(&b.ssid), sec, mac_str(&b.bssid), b.channel, b.signal, r.sta.aid, uptime_ms().saturating_sub(r.joined_at) / 1000,
+                    r.sta.tx_data, r.sta.rx_data, r.sta.dropped, r.air_out, r.air_in))
+            }
+            None => {
+                let mut l = format!("wifi: not connected; {} network(s) heard", r.sta.seen.len());
+                if let Some(f) = r.failed { l.push_str(&format!("\nwifi: last attempt: {}", f)); }
+                (0, l)
+            }
+        }
+    }
+
+    fn wifi_request(&mut self, a: u64, payload: &[u8]) -> Result<(u64, u64, u64, Vec<u8>), String> {
+        match a {
+            ipc::WIFI_STATUS => { let (k, t) = self.wifi_status(); Ok((k, 0, 0, t.into_bytes())) }
+            ipc::WIFI_SCAN => {
+                let n = self.wifi_scan();
+                let r = self.rings.radio.as_ref().unwrap();
+                let mut t = String::new();
+                for s in &r.sta.seen {
+                    let b = &s.bss;
+                    t.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", if b.ssid.is_empty() { String::from("(hidden)") } else { printable(&b.ssid) }, mac_str(&b.bssid), b.channel, b.signal, b.security.name()));
+                }
+                Ok((n as u64, 0, 0, t.into_bytes()))
+            }
+            ipc::WIFI_JOIN => {
+                let at = payload.iter().position(|&b| b == 0).ok_or_else(|| String::from("bad request"))?;
+                let (ssid, pass) = (&payload[..at], &payload[at + 1..]);
+                if ssid.is_empty() || ssid.len() > 32 { return Err(String::from("a network name has 1 to 32 bytes")); }
+                if !self.rings.radio.as_ref().is_some_and(|r| r.sta.seen.iter().any(|s| s.bss.ssid == ssid)) { self.wifi_scan(); }
+                let mut snonce = [0u8; 32];
+                let _ = random(&mut snonce);
+                let r = self.radio();
+                r.failed = None;
+                let was = r.sta.connected().is_some();
+                let out = r.sta.join(ssid, (!pass.is_empty()).then_some(pass), snonce, uptime_ms())?;
+                r.ssid = printable(ssid);
+                self.rings.air_outs(out);
+                if was { self.relink(); }
+                // Authentication, association and the handshake: answers come in milliseconds, retries take longer.
+                let done = self.until(wifiproto::sta::HANDSHAKE_MS + 1500, |n| {
+                    let r = n.rings.radio.as_ref()?;
+                    (r.sta.connected().is_some() || r.failed.is_some() || r.sta.state == wifiproto::sta::State::Idle).then_some(())
+                });
+                let r = self.rings.radio.as_ref().unwrap();
+                if let Some(f) = r.failed { return Err(String::from(f)); }
+                if done.is_none() || r.sta.connected().is_none() { return Err(String::from("no answer from the network")); }
+                let (k, t) = self.wifi_status();
+                Ok((k, 0, 0, t.into_bytes()))
+            }
+            ipc::WIFI_LEAVE => {
+                let Some(r) = self.rings.radio.as_mut() else { return Ok((0, 0, 0, Vec::new())) };
+                let was = r.sta.connected().is_some();
+                let out = r.sta.leave();
+                self.rings.air_outs(out);
+                self.wifi_step();
+                Ok((was as u64, 0, 0, Vec::new()))
+            }
+            _ => Err(String::from("unknown Wi-Fi request")),
+        }
     }
 }

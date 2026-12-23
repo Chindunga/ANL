@@ -4759,6 +4759,89 @@ def vpn_smoke():
         peer_log.close()
     print("".join(open("target/wgpeer.log").readlines()[:12]))
 
+def wifi_smoke():
+    """Wi-Fi: netd's station (wifiproto) against an access point written apart from it (scripts/wifiap.py, Python's
+    hashlib/hmac and the cryptography package), over a simulated radio carried by a QEMU dgram netdev."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"wifi workflow did not reach {pat!r}")
+        return m
+    try:
+        import cryptography  # noqa: F401 (the access point needs it)
+    except ImportError:
+        msg = "Wi-Fi: python3-cryptography is not installed, so the access point cannot run; the suite is skipped"
+        limits.append(msg); print("[limit]", msg)
+        return
+    # Test passphrase only: never use it anywhere else.
+    passphrase = "correct-horse-battery"
+    ap_log = open("target/wifiap.log", "w")
+    ap = subprocess.Popen([sys.executable, "-I", "scripts/wifiap.py", "47102", "47101", "900", passphrase], stdout=ap_log, stderr=subprocess.STDOUT, text=True)
+    def ap_said(pat, t=30):
+        end = time.time() + t
+        while time.time() < end:
+            if re.search(pat, open("target/wifiap.log").read()): return True
+            time.sleep(0.5)
+        return False
+    disk = "target/wifi-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    netdev = "dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=47101,remote.type=inet,remote.host=127.0.0.1,remote.port=47102"
+    q = Qemu("wifi", DISK=disk, NETDEV=netdev)
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("net wifi", r"out:   wifi: radio off")
+        # Both networks are heard, the stronger first.
+        n = q.mark(); q.run("net wifi scan", r"out:   2 network\(s\):", 15)
+        require(r"out:   AuroraNet\s+02:a0:ce:00:00:01\s+6\s+-42\s+WPA2-Personal", n, 10)
+        require(r"out:   AuroraCafe\s+02:a0:ce:00:00:02\s+11\s+-67\s+open", n, 10)
+        if not ap_said(r"probe request from [0-9a-f:]{17} \(any network\)"): failures.append("wifi: the access point saw no probe request")
+        # A wrong passphrase: the access point finds message 2's MIC wrong and sends no message 3; the guest gives up.
+        n = q.mark(); q.run("net wifi join AuroraNet wrong-passphrase", r"net wifi: the 4-way handshake did not finish \(wrong passphrase\?\)", 20)
+        require(r"wifi: could not join 'AuroraNet': the 4-way handshake did not finish", n, 10)
+        if not ap_said(r"message 2 failed its MIC check"): failures.append("wifi: the access point did not refuse the wrong passphrase")
+        # The right one: handshake, keys, then a DHCP lease over the radio (broadcast, so under the group key).
+        n = q.mark(); q.run(f"net wifi join AuroraNet {passphrase}", r"out:   wifi: connected to 'AuroraNet' \(WPA2-Personal, CCMP\), bssid 02:a0:ce:00:00:01, channel 6", 20)
+        require(r"wifi: joined 'AuroraNet' \(WPA2-Personal: 4-way handshake done, CCMP keys installed; wifiproto in netd\), channel 6, -42 dBm, association id 1", n, 10)
+        if not ap_said(r"handshake complete with [0-9a-f:]{17}: pairwise and group keys installed"): failures.append("wifi: the access point did not finish the handshake")
+        require(r"dhcp: lease 10\.42\.0\.23/24 from 10\.42\.0\.1, router 10\.42\.0\.1", n, 30)
+        if not ap_said(r"dhcp: ack of 10\.42\.0\.23 to [0-9a-f:]{17} \(broadcast, group key\)"): failures.append("wifi: the access point gave no lease")
+        q.run("net ping 10.42.0.1", r"out:   reply from 10\.42\.0\.1: seq 3", 15)
+        if not ap_said(r"icmp: echo request from 10\.42\.0\.23 answered"): failures.append("wifi: the access point saw no ping")
+        q.run("net udp 10.42.0.1 7 over-the-air", r"out:   reply 12 bytes in \d+ ms[^\n]*: over-the-air", 15)
+        # The firewall still judges what comes over the radio (netd hands it back decrypted).
+        q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
+        n = q.mark(); q.run("net firewall deny icmp", r"out: firewall: deny in icmp")
+        q.run("net ping 10.42.0.1", r"out:   no reply from 10\.42\.0\.1 \(seq 3\)", 15)
+        require(r"\[deny\] firewall: dropped icmp from 10\.42\.0\.1", n, 20)
+        q.run("net firewall reset", r"every rule removed")
+        q.run("net ping 10.42.0.1", r"out:   reply from 10\.42\.0\.1: seq 3", 15)
+        n = q.mark(); q.run("net wifi", r"out:   wifi: connected to 'AuroraNet'")
+        m = require(r"out:   wifi: (\d+) data frame\(s\) sent, (\d+) received, (\d+) dropped", n, 10)
+        sent, got, dropped = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        print(f"wifi: {sent} data frame(s) sent, {got} received, {dropped} dropped")
+        if sent < 8 or got < 6: failures.append(f"wifi: too little data over the radio ({sent} sent, {got} received)")
+        if dropped: failures.append(f"wifi: {dropped} frame(s) dropped by the station (CCMP or replay check)")
+        n = q.mark(); q.run("net wifi leave", r"out:   wifi: left the network")
+        require(r"wifi: left 'AuroraNet' \(left, reason 3\)", n, 10)
+        if not ap_said(r"deauthentication from [0-9a-f:]{17}, reason 3"): failures.append("wifi: the access point saw no deauthentication")
+        q.run("net wifi", r"out:   wifi: not connected")
+        q.run("net wifi join Nowhere", r"no network of that name in range", 15)
+        # The passphrase never reaches the log (the join lines are traced as "[arguments hidden]").
+        if passphrase in log() or "wrong-passphrase" in log(): failures.append("wifi: a passphrase appears in the serial log")
+    finally:
+        q.quit()
+        ap.terminate()
+        ap_log.close()
+    print("".join(open("target/wifiap.log").readlines()[:30]))
+
+if os.environ.get("ONLY") == "wifi":
+    wifi_smoke()
+    print_limits(); print("FAILURES:", failures) if failures else print("WIFI SMOKE PASSED")
+    sys.exit(1 if failures else 0)
 if os.environ.get("ONLY") == "vpn":
     vpn_smoke()
     print_limits(); print("FAILURES:", failures) if failures else print("VPN SMOKE PASSED")

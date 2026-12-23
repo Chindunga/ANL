@@ -75,6 +75,8 @@ else
             -device usb-ehci,id=ehci -drive file=target/usb-ehci.img,if=none,id=us2,format=raw -device usb-storage,bus=ehci.0,drive=us2
             -device piix3-usb-uhci,id=uhci -device usb-hub,bus=uhci.0,port=1 -drive file=target/usb-uhci.img,if=none,id=us3,format=raw -device usb-storage,bus=uhci.0,port=1.3,drive=us3)
 fi
+# NETDEV replaces the adapter's back end (id n0); default: QEMU user networking with the test port forwards. The wifi
+# suite uses a dgram back end to scripts/wifiap.py.
 # Optional extra disk (tests: a GPT disk with a swap partition).
 EXTRA_DISK_ARGS=()
 [[ -n "${SWAPDISK:-}" ]] && EXTRA_DISK_ARGS=(-drive if=ide,index=3,format=raw,file="$SWAPDISK")
@@ -100,7 +102,7 @@ exec "${QEMU:-qemu-system-x86_64}" -machine "${QEMU_MACHINE:-q35}" -cpu ${CPU:-m
   "${EXTRA_DISK_ARGS[@]}" \
   -drive file="$NVME",if=none,id=nv0,format=raw -device nvme,drive=nv0,serial=AURORA01 \
   "${USB_ARGS[@]}" \
-  -netdev user,id=n0,hostfwd=tcp:127.0.0.1:8081-:80,hostfwd=tcp:127.0.0.1:8082-:8090,hostfwd=udp:127.0.0.1:8083-:8091 -device ${NIC:-e1000},netdev=n0 ${NETDUMP:+-object filter-dump,id=fd0,netdev=n0,file=$NETDUMP} \
+  -netdev "${NETDEV:-user,id=n0,hostfwd=tcp:127.0.0.1:8081-:80,hostfwd=tcp:127.0.0.1:8082-:8090,hostfwd=udp:127.0.0.1:8083-:8091}" -device ${NIC:-e1000},netdev=n0 ${NETDUMP:+-object filter-dump,id=fd0,netdev=n0,file=$NETDUMP} \
   -audiodev "${AUDIODEV:-none,id=snd0}" -device intel-hda -device hda-duplex,audiodev=snd0${HDA_OPTS:-} \
   -serial "${SERIAL:-stdio}" -monitor "${MONITOR:-none}" \
   "${ACPI_ARGS[@]}" "${DISPLAY_ARGS[@]}" "$@"

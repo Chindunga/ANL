@@ -16,7 +16,7 @@ a top-level directory has no row here or the forms list an area this page does n
 | `kernel/src/video.rs` | Graphics | Graphics |
 | `kernel/src/power.rs`, `kernel/src/pwrport.rs` | Power | Hardware enablement |
 | `abi/` | ABI and IPC | Kernel core |
-| `userland/src/bin/netd.rs`, `netproto/`, `wgproto/` | Networking | Networking |
+| `userland/src/bin/netd.rs`, `netproto/`, `wgproto/`, `wifiproto/`, `scripts/wifiap.py` | Networking | Networking |
 | `userland/drivers/` | Drivers | Drivers |
 | `userland/` | Userland | Userland |
 | `userland/sdk/`, `appkit/` | SDK and apps | Userland |

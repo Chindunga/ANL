@@ -20,10 +20,24 @@
 //! it names.
 
 pub const MAGIC: u32 = 0x4454_454E; // "NETD"
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
-/// Ethernet frames in each direction: `SLOTS` slots of `SLOT_BYTES`: length (u32), four zero bytes, the frame.
+/// Ethernet frames in each direction: `SLOTS` slots of `SLOT_BYTES`: length (u32), a flag byte (`SLOT_*`), three
+/// zero bytes, the frame.
 pub const FRAME_MAX: usize = 1514;
+/// Slot flags. A frame `netd` reads from a radio link (Wi-Fi) reaches it encrypted, past the firewall's view, so
+/// `netd` hands each decrypted frame back for judging: in the transmit ring with `SLOT_JUDGE_IN`, which the kernel
+/// returns in the receive ring with `SLOT_ADMITTED` if the firewall admits it. Likewise a frame `netd` would send
+/// over the radio goes first with `SLOT_JUDGE_OUT` and comes back with `SLOT_RELEASED` if the firewall lets it out;
+/// `netd` then encrypts and sends it (flag 0). So the firewall's rules and connection tracking cover radio links as
+/// they cover the wire. Frames on the wire carry flag 0 both ways.
+pub const SLOT_WIRE: u8 = 0;
+pub const SLOT_JUDGE_IN: u8 = 1;
+pub const SLOT_JUDGE_OUT: u8 = 2;
+pub const SLOT_ADMITTED: u8 = 3;
+pub const SLOT_RELEASED: u8 = 4;
+/// The most frames waiting to come back from judging; more are dropped.
+pub const JUDGED_MAX: usize = 64;
 pub const SLOTS: usize = 64;
 pub const SLOT_BYTES: usize = 1536;
 pub const RING_BYTES: usize = SLOTS * SLOT_BYTES;
@@ -60,6 +74,21 @@ pub const VPN_UP: u64 = 1;
 pub const VPN_DOWN: u64 = 2;
 pub const VPN_STATUS: u64 = 3;
 pub const VPN_PING: u64 = 4;
+/// Wi-Fi (`wifiproto` in netd), a = `WIFI_STATUS` (answer: status lines; a = 1 when connected), `WIFI_SCAN` (answer:
+/// one line per network: "ssid<TAB>bssid<TAB>channel<TAB>signal dBm<TAB>security"; a = networks), `WIFI_JOIN`
+/// (payload: the SSID, a zero byte, the passphrase, empty for an open network; answer: the status line) or
+/// `WIFI_LEAVE` (a = 1 if it was connected). The passphrase is never logged or kept past the join: only the PMK
+/// is, in netd's memory, until the station leaves.
+pub const OP_WIFI: u32 = 20;
+pub const WIFI_STATUS: u64 = 1;
+pub const WIFI_SCAN: u64 = 2;
+pub const WIFI_JOIN: u64 = 3;
+pub const WIFI_LEAVE: u64 = 4;
+/// The radio link over the adapter (a simulated medium: QEMU tests and an access point on the host): each 802.11
+/// MPDU travels in an Ethernet frame of this EtherType, broadcast, after a 4-byte air header: version 1, channel,
+/// signal (dBm, signed), 0.
+pub const ETH_AIR: u16 = 0x88B5;
+pub const AIR_HDR: usize = 4;
 /// The tunnel's MTU: 1500 less the outer IPv4 (20), UDP (8) and WireGuard (32) headers.
 pub const VPN_MTU: usize = 1420;
 /// Application sockets (`CALL_NET_*`, ABI 1.16). The kernel keeps which process owns each id and checks

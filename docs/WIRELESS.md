@@ -1,4 +1,62 @@
-# Wireless and mobile broadband bring-up
+# Wireless and mobile broadband
+
+## Wi-Fi station (stage 1)
+
+netd, the network's sole authority, runs the Wi-Fi station: the `wifiproto` crate (no_std, host-tested). It works
+on 802.11 MPDUs and knows nothing of radios.
+
+- **Frames:** MAC headers, beacons and probe responses (SSID, channel, RSN element), probe requests, open-system
+  authentication, association, deauthentication, data frames with LLC/SNAP.
+- **Security:** open networks and WPA2-Personal only (RSN with CCMP for group and pairwise traffic, PSK). Others
+  (WEP, WPA/TKIP, enterprise, SAE/WPA3) are listed by a scan but not joined.
+- **Keys:** PBKDF2-HMAC-SHA1 (4096 rounds) from the passphrase and SSID to the PMK; PRF-384 to KCK, KEK and TK.
+  As supplicant it checks message 3's MIC, nonce and RSN element, unwraps the group key (AES key wrap) and installs
+  both keys. CCMP (AES-CCM, 8-byte MIC) protects data. Receive replay counters are kept per key; a frame failing
+  its check, replayed, or unprotected on a WPA2 network is dropped and counted.
+- **Timers:** a scan listens 400 ms. Authentication and association are tried 3 times, 250 ms apart. The
+  handshake must finish within 3 s, which is what a wrong passphrase looks like from the station.
+- **Checks:** the standard's test vectors (802.11 Annex J: PSK, PRF and CCMP; RFC 3394 key wrap), and an
+  authenticator in the crate's tests: join, data both ways under both keys, replay, forgery, a wrong passphrase,
+  open networks, retries.
+
+**The radio link.** No chipset driver yet. The radio is simulated over the network adapter: each MPDU travels
+broadcast in an Ethernet frame of EtherType 0x88B5, behind a 4-byte air header (version 1, channel, signal in
+dBm, 0; `abi/netipc.rs`). While joined, the interface follows the radio, not the wire: smoltcp's frames go out
+over Wi-Fi and wired frames are ignored. Joining or leaving starts a fresh DHCP lease. The MTU is 52 bytes
+smaller over the radio, for the extra headers and CCMP.
+
+**The firewall still decides.** The kernel's firewall sees only encrypted frames on the wire, so netd hands back
+every frame it decrypts (slot flag `SLOT_JUDGE_IN`) and every frame it would encrypt (`SLOT_JUDGE_OUT`). Only what
+the firewall admits or releases comes back to it (`SLOT_ADMITTED`, `SLOT_RELEASED`). Rules and connection
+tracking therefore apply to Wi-Fi exactly as to Ethernet.
+
+**Commands.** `net wifi` shows the status. `net wifi scan` lists the networks heard, strongest first.
+`net wifi join <name> [<passphrase>]` scans first if the network has not been heard, then waits for the
+handshake. `net wifi leave` sends a deauthentication. Any user may join, as on other desktop systems.
+
+**Secrets.** The join line is kept out of terminal echo, history and the trace ("net [arguments hidden]"). netd
+zeroes the request buffer and its copy of the passphrase, and keeps only the PMK while joined. Keys are zeroed
+when the station leaves or fails. No log line carries a passphrase or a key.
+
+**Tests.** `ONLY=wifi` boots with the adapter on a QEMU `dgram` back end to `scripts/wifiap.py`, an access point
+written apart from wifiproto (Python's hashlib and hmac, and the `cryptography` package's AES-CCM and key wrap).
+It beacons two networks (AuroraNet with WPA2 on channel 6, AuroraCafe open on channel 11) and runs the
+authenticator. Behind it sit ARP, DHCP, ICMP echo and UDP echo at 10.42.0.1. The suite covers:
+
+- a scan, and a wrong passphrase refused by the access point;
+- a join, and a DHCP lease sent broadcast under the group key;
+- ping and UDP echo;
+- `net firewall deny icmp` dropping pings over the radio, then a reset;
+- the station's counters (no frame dropped), and leaving;
+- the passphrase appearing nowhere in the serial log.
+
+Without python3-cryptography the suite is reported as a limit.
+
+**Next:** a chipset driver (in ring 3, like the Ethernet drivers) behind the same MPDU interface; networks
+remembered by configd with their PMK; a Wi-Fi menu in the desktop; group rekeying; WPA3 (SAE) and protected
+management frames.
+
+## Detection
 
 The `devices` inventory identifies PCI 802.11 class devices and labels
 selected generic network-class devices as Wi-Fi candidates, not confirmed

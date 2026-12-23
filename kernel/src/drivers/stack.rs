@@ -116,6 +116,8 @@ pub struct Net {
     /// Test builds: frames queued as if received (`net junk`), and whether each skips the firewall.
     injected: alloc::collections::VecDeque<(Vec<u8>, bool)>,
     injected_total: u64,
+    /// Frames from netd's radio link, judged by the firewall, on their way back (`ipc::SLOT_*`).
+    judged: alloc::collections::VecDeque<(Vec<u8>, u8)>,
     /// Connections opened by programs since boot, and refused by the filter or permissions.
     pub socks_opened: u64,
     /// The admin's static address (None: DHCP); `net_dirty` when it changed and must be saved to `NET_FILE`.
@@ -180,7 +182,7 @@ fn wait_until(pid: u32, ms: u64, mut done: impl FnMut() -> bool) -> bool {
 impl Net {
     pub fn new(nic: UserNic) -> Net {
         let mut n = Net { nic, ip: [0; 4], prefix: 0, router: [0; 4], dns_server: [0; 4], server: [0; 4], lease: None, events: Vec::new(), serve: None,
-            firewall: Firewall::default(), tx_bad: 0, asked: 0, ask_us: 0, ask_max_us: 0, sends: 0, send_us: 0, send_max_us: 0, pid: 0, ctl: 0, rx_wr: 0, tx_rd: 0, log_rd: 0, fetch_ack: 0, req_seq: 0, restarts: 0, ended_at: 0, socks: Vec::new(), listens: Vec::new(), injected: alloc::collections::VecDeque::new(), injected_total: 0, socks_opened: 0, static_v4: None, net_dirty: false, impair: 0, impaired: [0; 2], impair_seen: [0; 2] };
+            firewall: Firewall::default(), tx_bad: 0, asked: 0, ask_us: 0, ask_max_us: 0, sends: 0, send_us: 0, send_max_us: 0, pid: 0, ctl: 0, rx_wr: 0, tx_rd: 0, log_rd: 0, fetch_ack: 0, req_seq: 0, restarts: 0, ended_at: 0, socks: Vec::new(), listens: Vec::new(), injected: alloc::collections::VecDeque::new(), injected_total: 0, judged: alloc::collections::VecDeque::new(), socks_opened: 0, static_v4: None, net_dirty: false, impair: 0, impaired: [0; 2], impair_seen: [0; 2] };
         if let Err(e) = n.start() {
             // Where initd runs, its netd may not have been started yet: `poll` takes it over when it is.
             if proc::init_managed() { n.events.push(String::from("net: the adapter waits for netd, which initd starts")); }
@@ -222,6 +224,7 @@ impl Net {
         self.pid = pid; self.ctl = ctl;
         RUNNING.store(pid, core::sync::atomic::Ordering::Relaxed);
         self.rx_wr = 0; self.tx_rd = 0; self.log_rd = 0; self.fetch_ack = 0; self.req_seq = 0;
+        self.judged.clear();
         self.ip = [0; 4];
         crate::serial::write_line(&format!("[ ok ] net: TCP/IP stack in netd (pid {}, uid {}, console/memory/messages only{}); the kernel keeps the adapter and the firewall", pid, NET_UID, if proc::init_managed() { ", started by initd" } else { "" }));
         Ok(())
@@ -294,18 +297,19 @@ impl Net {
         // Wire to netd: every frame the firewall admits, while the ring has room.
         let mut woke = false;
         while self.rx_wr.wrapping_sub(c.rx_rd) < ipc::SLOTS as u32 {
-            let (f, raw) = match self.injected.pop_front() {
-                Some(x) => {
+            let (f, raw, flag) = match (self.judged.pop_front(), self.injected.pop_front()) {
+                (Some((f, flag)), x) => { if let Some(x) = x { self.injected.push_front(x); } (f, true, flag) }
+                (None, Some((f, raw))) => {
                     if self.injected.is_empty() { self.events.push(format!("net: {} injected frame(s) delivered", self.injected_total)); }
-                    x
+                    (f, raw, ipc::SLOT_WIRE)
                 }
-                None => match self.nic.recv() { Some(f) => (f, false), None => break },
+                (None, None) => match self.nic.recv() { Some(f) => (f, false, ipc::SLOT_WIRE), None => break },
             };
             if f.len() < 14 || f.len() > ipc::FRAME_MAX || (!raw && !self.firewall.admit(&f, now_ms())) { continue; }
-            if self.lose(0) { self.impaired[0] += 1; continue; }
+            if flag == ipc::SLOT_WIRE && self.lose(0) { self.impaired[0] += 1; continue; }
             let mut slot = Vec::with_capacity(8 + f.len());
             slot.extend_from_slice(&(f.len() as u32).to_le_bytes());
-            slot.extend_from_slice(&[0; 4]);
+            slot.extend_from_slice(&[flag, 0, 0, 0]);
             slot.extend_from_slice(&f);
             if !proc::poke(self.pid, c.rx_addr + ((self.rx_wr as usize % ipc::SLOTS) * ipc::SLOT_BYTES) as u64, &slot) { self.lost("unmapped its receive ring"); return; }
             self.rx_wr = self.rx_wr.wrapping_add(1);
@@ -319,17 +323,39 @@ impl Net {
         if pending > ipc::SLOTS as u32 { self.lost("broke its transmit ring"); return; }
         for _ in 0..pending {
             let at = c.tx_addr + ((self.tx_rd as usize % ipc::SLOTS) * ipc::SLOT_BYTES) as u64;
-            let mut len = [0u8; 4];
-            if !proc::peek(self.pid, at, &mut len) { self.lost("unmapped its transmit ring"); return; }
-            let len = u32::from_le_bytes(len) as usize;
+            let mut head = [0u8; 5];
+            if !proc::peek(self.pid, at, &mut head) { self.lost("unmapped its transmit ring"); return; }
+            let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
             if (14..=ipc::FRAME_MAX).contains(&len) {
                 let mut f = vec![0u8; len];
                 if !proc::peek(self.pid, at + 8, &mut f) { self.tx_bad += 1; }
-                else if self.firewall.release(&f, now_ms()) { if self.lose(1) { self.impaired[1] += 1; } else { self.nic.send(&f); } }
+                else {
+                    match head[4] {
+                        // From netd's radio link, decrypted: judged as if it came off the wire, and given back.
+                        ipc::SLOT_JUDGE_IN => if self.firewall.admit(&f, now_ms()) && self.judged.len() < ipc::JUDGED_MAX { self.judged.push_back((f, ipc::SLOT_ADMITTED)); },
+                        // To netd's radio link, before encryption: judged as if it were going out on the wire.
+                        ipc::SLOT_JUDGE_OUT => if self.firewall.release(&f, now_ms()) && self.judged.len() < ipc::JUDGED_MAX { self.judged.push_back((f, ipc::SLOT_RELEASED)); },
+                        ipc::SLOT_WIRE => if self.firewall.release(&f, now_ms()) { if self.lose(1) { self.impaired[1] += 1; } else { self.nic.send(&f); } },
+                        _ => self.tx_bad += 1,
+                    }
+                }
             } else { self.tx_bad += 1; }
             self.tx_rd = self.tx_rd.wrapping_add(1);
         }
         if pending > 0 { self.put(offset_of!(Ctl, tx_rd), &self.tx_rd.to_le_bytes()); }
+        // Frames just judged go back at once rather than at the next pass.
+        let mut back = false;
+        while !self.judged.is_empty() && self.rx_wr.wrapping_sub(c.rx_rd) < ipc::SLOTS as u32 {
+            let (f, flag) = self.judged.pop_front().unwrap();
+            let mut slot = Vec::with_capacity(8 + f.len());
+            slot.extend_from_slice(&(f.len() as u32).to_le_bytes());
+            slot.extend_from_slice(&[flag, 0, 0, 0]);
+            slot.extend_from_slice(&f);
+            if !proc::poke(self.pid, c.rx_addr + ((self.rx_wr as usize % ipc::SLOTS) * ipc::SLOT_BYTES) as u64, &slot) { self.lost("unmapped its receive ring"); return; }
+            self.rx_wr = self.rx_wr.wrapping_add(1);
+            back = true;
+        }
+        if back { self.put(offset_of!(Ctl, rx_wr), &self.rx_wr.to_le_bytes()); woke = true; }
         // Log lines: lease changes and HTTP requests.
         let lines = c.log_wr.wrapping_sub(self.log_rd);
         if lines > ipc::LOG_SLOTS as u32 { self.lost("broke its log ring"); return; }
@@ -667,6 +693,12 @@ impl Net {
 /// One request about the WireGuard tunnel (`ipc::VPN_*`): netd's first value and its text.
     pub fn vpn(&mut self, op: u64, addr: [u8; 4], payload: &[u8]) -> Result<(u64, String), String> {
         self.ask(ipc::OP_VPN, [op, ipc::addr_arg(addr), 3000], payload, 3000).map(|(v, d)| (v[0], String::from_utf8_lossy(&d).chars().filter(|c| *c == '\n' || !c.is_control()).collect()))
+    }
+
+    /// One request about Wi-Fi (`ipc::WIFI_*`): netd's first value and its text. A join scans first when it must and
+    /// waits for the handshake, so it may take a few seconds.
+    pub fn wifi(&mut self, op: u64, payload: &[u8]) -> Result<(u64, String), String> {
+        self.ask(ipc::OP_WIFI, [op, 0, 0], payload, 9000).map(|(v, d)| (v[0], String::from_utf8_lossy(&d).chars().filter(|c| *c == '\n' || *c == '\t' || !c.is_control()).collect()))
     }
 
     pub fn ping(&mut self, dst: [u8; 4], seq: u16) -> Option<u64> {
