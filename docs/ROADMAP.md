@@ -429,7 +429,7 @@ System-level priorities are:
 - [x] Separate window management and composition responsibilities within `desktopd`.
 - [x] Strengthen the kernel-to-display presentation boundary.
 - [x] Add presentation timing and frame pacing.
-- [ ] Add multi-output support after the single-output model is stable.
+- [x] Add multi-output support after the single-output model is stable.
 - [ ] Consider GPU acceleration as an optional backend after the software path is dependable.
 ### Acceptance criteria
 - Surface and presentation contracts are documented and tested.

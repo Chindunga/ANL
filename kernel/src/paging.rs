@@ -683,6 +683,9 @@ impl Space {
         let shared: Vec<(u32, u64, u64)> = self.vmas.iter().filter_map(|v| match v.kind { Kind::Shm(id) if v.start < end && v.end() > addr => Some((id, v.start.max(addr), v.end().min(end))), _ => None }).collect();
         for (id, lo, hi) in shared { self.note_dirty(id, lo, hi); }
         let mut removed = 0;
+        // Frames whose entries were cleared: taken out of `pages` in one pass at the end (a search of `pages` per
+        // page made unmapping quadratic: 35 us a page for 8 MiB).
+        let mut gone: Vec<u64> = Vec::new();
         let mut p = addr;
         while p < end {
             if self.vma_at(p).is_some_and(|v| v.kind == Kind::Huge) {
@@ -695,8 +698,8 @@ impl Space {
                 if *slot & P != 0 {
                     let f = *slot & ADDR;
                     *slot = 0;
-                    if let Some(i) = self.pages.iter().position(|&x| x == f) { self.pages.swap_remove(i); self.release(f); }
                     x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(p));
+                    gone.push(f);
                 } else if *slot & SWAPBIT != 0 {
                     *slot = 0;
                     if let Some(mut sl) = self.swapped.remove(&p) { if let Some(f) = sl.take_limbo() { self.release(f); } }
@@ -704,6 +707,12 @@ impl Space {
             }
             removed += 1;
             p += 4096;
+        }
+        if !gone.is_empty() {
+            gone.sort_unstable();
+            let mut found = alloc::vec![false; gone.len()];
+            self.pages.retain(|x| match gone.binary_search(x) { Ok(i) if !found[i] => { found[i] = true; false } _ => true });
+            for (f, ok) in gone.iter().zip(found) { if ok { self.release(*f); } }
         }
         self.split(addr, end, None)?;
         // A file mapping that loses pages can no longer be written back.

@@ -2691,7 +2691,7 @@ pub fn set_boot_unix(now: u64) { BOOT_UNIX.store(now.saturating_sub(TICKS.load(O
 /// start it, or write mapped bytes back.
 pub enum FileOp<'a> { Map, MapWrite, Exec, Write(&'a [u8]) }
 pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> Result<u32, Errno>, filer: &mut dyn FnMut(u32, &str, u32, &str, FileOp) -> Result<Vec<u8>, Errno>) {
-    serve_memory_of(None, spawner, filer)
+    serve_memory_of(None, false, spawner, filer)
 }
 
 /// True once if a request or a server rang the kernel's doorbell since the last look.
@@ -2700,11 +2700,20 @@ pub fn take_bell() -> bool { BELL.swap(false, Ordering::AcqRel) }
 /// `serve_memory` for one process only (its requests that need files or new processes are refused): for kernel
 /// code that waits on a program it started, while the desktop loop is not running.
 pub fn serve_memory_only(pid: u32) {
-    serve_memory_of(Some(pid), &mut |_, _, _, _| Err(Errno::Perm), &mut |_, _, _, _, _| Err(Errno::Perm));
+    serve_memory_of(Some(pid), false, &mut |_, _, _, _| Err(Errno::Perm), &mut |_, _, _, _, _| Err(Errno::Perm));
     flush_kick();
 }
 
-fn serve_memory_of(only: Option<u32>, spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> Result<u32, Errno>, filer: &mut dyn FnMut(u32, &str, u32, &str, FileOp) -> Result<Vec<u8>, Errno>) {
+/// Every process's requests that need no file and no new process (anonymous and shared mappings, unmapping,
+/// protection, heap growth, page-out, shared objects); the rest wait for `serve_memory`. For kernel code that waits
+/// a long time (the desktop loop while `desktopd` draws): a program's `munmap` used to wait for the end of that
+/// pass, 30 to 35 us a page for 8 MiB.
+pub fn serve_memory_quick() {
+    serve_memory_of(None, true, &mut |_, _, _, _| Err(Errno::Perm), &mut |_, _, _, _, _| Err(Errno::Perm));
+    flush_kick();
+}
+
+fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> Result<u32, Errno>, filer: &mut dyn FnMut(u32, &str, u32, &str, FileOp) -> Result<Vec<u8>, Errno>) {
     struct Job { pid: u32, kind: u8, name: String, uid: u32, user: String, req: (u64, u64, u64, u64), group: u32, share: usize, cr3: u64, prio: u8, nice: i8, tname: [u8; 16], data: Vec<u8> }
     paging::pool_refill();
     let mut jobs: Vec<Job> = Vec::new();
@@ -2725,6 +2734,7 @@ fn serve_memory_of(only: Option<u32>, spawner: &mut dyn FnMut(&str, Option<&[u8]
             let Some(t) = s.tasks[i].as_mut() else { continue };
             if t.state != State::Grow || t.taken || t.on != NONE { continue; }
             if only.is_some_and(|p| t.group != p) { continue; }
+            if quick && (matches!(t.svc, 2 | 3 | 11 | 20) || (t.svc == 4 && t.req.2 & sysabi::MAP_FILE != 0)) { continue; }
             t.taken = true;
             let (pid, uid, svc, req, req2) = (t.pid, t.uid, t.svc, t.req, t.req2);
             let pages = req.0;

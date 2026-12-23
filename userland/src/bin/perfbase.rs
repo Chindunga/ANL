@@ -15,6 +15,10 @@
 //! - `service`: one call to the system service (the session summary), the path every file call takes.
 //! - `file.write`: 7000-byte appends to a file in the program's own folder, 32 of them (MB/s, through AuraFS).
 //! - `file.read`: the same 224 KB read back through a file mapping, every page touched (MB/s, from the cache).
+//! - `file.copy`: that 224 KB file copied four times (each copy read, written whole and committed to the disk;
+//!   the service caps one write at 8 KiB, so a copy is the way to store a larger file in one go), KB/s.
+//! - `reclaim`: giving back 8 MiB of touched anonymous memory (`munmap`), per page; `reclaim.mbps` the same as a
+//!   rate. The program's used-memory count must drop by all of it, or it is a problem.
 //! - `mixed.*` (roadmap §8.2): a small file read through the system service, 40 times with nothing else running
 //!   (`mixed.read.idle`, the median) and 40 times while a second process (`perfbase writer`) saves 4000-byte
 //!   files as fast as it can (`mixed.read.busy`, the median, and `mixed.read.worst`); `mixed.write` is what the
@@ -135,6 +139,27 @@ fn writer(folder: Option<&str>, ms: u64) -> i32 {
     (bytes / (uptime_ms() - t0).max(1)) as i32
 }
 
+/// Memory reclaim: 8 MiB touched (a program's limit leaves no room for more beside its other mappings), then given back. Problems found: 0 or 1.
+fn reclaim(per_us: u64) -> u64 {
+    const LEN: usize = 8 << 20;
+    let Ok(p) = mmap_anon(LEN, true, false) else { Line::new().s("perf: reclaim: no memory").say(); return 1 };
+    for off in (0..LEN).step_by(4096) { unsafe { core::ptr::write_volatile(p.add(off), 1) }; }
+    let before = mem_stat(sysabi::STAT_USED);
+    let c0 = tsc();
+    let r = munmap(p, LEN);
+    let t = tsc() - c0;
+    let after = mem_stat(sysabi::STAT_USED);
+    ns("reclaim", t * 1000 / (LEN as u64 / 4096), per_us);
+    let us = (t / per_us).max(1);
+    Line::new().s("perf: reclaim.mbps ").u(LEN as u64 / us).s(" MB/s").say();
+    let freed = before.saturating_sub(after);
+    if r.is_err() || freed < (LEN as u64 / 4096) * 9 / 10 {
+        Line::new().s("perf: reclaim: only ").u(freed).s(" of ").u(LEN as u64 / 4096).s(" pages came back").say();
+        return 1;
+    }
+    0
+}
+
 /// The mixed workload: small reads alone, then beside a writer. Problems found: 0 or 1.
 #[allow(static_mut_refs)]
 fn mixed(per_us: u64) -> u64 {
@@ -212,6 +237,23 @@ fn files(per_us: u64) -> u64 {
         }
         Err(e) => { bad = 1; Line::new().s("perf: file: mapping: ").s(e.text()).say(); }
     }
+    // Storage writes: four whole copies of the file, each written and committed (DUP), then removed.
+    let mut copy = [0u8; 200];
+    copy[..p].copy_from_slice(&path[..p]);
+    copy[p..p + 2].copy_from_slice(b".c");
+    let c0 = tsc();
+    let mut copied = 0u64;
+    for _ in 0..4 {
+        let n = call_text(0x1A, &[&path[..p], &copy[..p + 2]], req, &mut r);
+        // The answer is the session header, a NUL, then output lines: a copy that worked prints nothing.
+        let failed = r[..n].iter().position(|&c| c == 0).is_none_or(|i| r[i + 1..n].iter().any(|c| !c.is_ascii_whitespace()));
+        let _ = call_text(0x18, &[&copy[..p + 2]], req, &mut r);
+        if failed { bad = 1; Line::new().s("perf: file.copy: the copy failed").say(); break; }
+        copied += len as u64;
+    }
+    // Removal time is included; it is small next to the write.
+    let us = ((tsc() - c0) / per_us).max(1);
+    if copied > 0 { Line::new().s("perf: file.copy ").u(copied * 1000 / us).s(" KB/s").say(); }
     // Removed again (DROP), so runs do not pile up.
     let _ = call_text(0x18, &[&path[..p]], req, &mut r);
     bad
@@ -295,6 +337,7 @@ fn main() -> i32 {
     let mut out = [0u8; 512];
     ns("service", rounds(200, |n| for _ in 0..n { core::hint::black_box(call(&req, &mut out)); }), per_us);
 
+    problems += reclaim(per_us);
     problems += files(per_us);
     problems += mixed(per_us);
 

@@ -179,6 +179,8 @@ impl Remote {
             idle += 1;
             if idle % 64 == 0 {
                 proc::serve_memory_only(self.pid);
+                // Other programs' memory calls need not wait for this command to finish.
+                proc::serve_memory_quick();
                 if !proc::alive(self.pid) { self.pid = 0; return None; }
                 if now_ms() - last > STALL_MS {
                     serial::write_line(&format!("[warn] desktop: desktopd (pid {}) did not answer in {} s; ended", self.pid, STALL_MS / 1000));

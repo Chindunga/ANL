@@ -53,6 +53,8 @@ emulation costs. They are not hardware numbers, and are meaningful only next to 
 | `service` | 1.5 ms | One call to the system service (the session summary) |
 | `file.write` | 239 KB/s | 32 appends of 7000 bytes to a file in the program's own folder (encrypted). See below |
 | `file.read` | 3.5 GB/s | The same file read through a mapping, every page touched: served from memory |
+| `file.copy` | 4.8 to 5.0 MB/s | That 224 KB file copied whole four times, each copy written and committed to the disk (added 2026-12-23) |
+| `reclaim` | 1.6 µs per page | 8 MiB of touched memory given back with `munmap`, 2.5 GB/s; was 34 µs per page (added 2026-12-23, see below) |
 | `boot` | 12.4 s | Kernel uptime at the first frame (firmware time not included) |
 | `mixed.read.idle` | 3.1 ms | A small file read through the system service, nothing else running (median of 40) |
 | `mixed.read.busy` | 12.1 ms | The same read while another process saves 4000-byte files without pause (median of 40) |
@@ -122,10 +124,22 @@ between its other work, drawing included. Frames between the adapter and netd, a
 taken between the loop's slow phases, not once a pass; that did not change the upload time measurably. Serving
 network calls outside the kernel loop (programs to netd directly) is the remaining fix, and it is not done.
 
+## Memory calls no longer wait for the desktop (2026-12-23)
+
+The first `reclaim` measurement gave 34 µs a page for 8 MiB, slower than first touching the page. Taking a
+page out of the process's page list was a linear search per page; making it one pass at the end did not move
+the number, so the search was not the cost. The cost was the wait: `mmap`, `munmap`, `mprotect`, heap growth
+and page-out are served by the kernel task, once per pass of the desktop loop, and a pass can wait hundreds of
+milliseconds for `desktopd` to draw. While it waits, the loop now also serves every program's memory calls that
+need no file and no new process (`proc::serve_memory_quick`). `reclaim` fell to 1.6 µs a page. `mmap` (a map
+and an unmap of 1 MiB, 200 times while the desktop is idle) stays at about 5.5 ms per pair: there the wait is
+for the kernel task to be scheduled at all, which a system call served on the caller's CPU would remove.
+
 ## Not measured yet
 
 - Graphics: the time from a surface commit to presentation. The player measures presentation delay for video
   only.
-- Storage throughput (MB/s) for AuraFS reads and writes, and fsync latency.
-- Memory reclaim speed under pressure. The swap suites check correctness, not speed.
+- Storage read throughput from the disk (every read in `perfbase` comes from the block cache), and fsync
+  latency on its own. Writes are measured by `file.copy`.
+- Reclaim under memory pressure (pages taken from other programs); `reclaim` measures a program freeing its own.
 - Any number on real hardware. The [hardware matrix](HARDWARE-MATRIX.md) lists the machines to measure on.
