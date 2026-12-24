@@ -121,15 +121,22 @@ class Qemu:
         n = self.mark(); self.type(line)
         # Commands with a PIN or passphrase are traced as the first word and "[arguments hidden]".
         first = line.split()[0] if line.split() else line
-        wait_for(r"cmd: [^\n]*(?:" + re.escape(line) + "|" + re.escape(first) + r" \[arguments hidden\])", n)
+        try: wait_for(r"cmd: [^\n]*(?:" + re.escape(line) + "|" + re.escape(first) + r" \[arguments hidden\])", n)
+        except RuntimeError as e:
+            raise RuntimeError(f"{e} ({self.keys_dropped()} keyboard event(s) dropped by QEMU so far)") from None
         wait_for(r"frame: ", n)
         if expect:
             t = time.time()
             while not re.search(expect, log()[n:]) and time.time() - t < timeout: time.sleep(0.3)
             if not re.search(expect, log()[n:]):
                 failures.append(f"{line!r}: expected {expect!r}"); print("  MISSING", expect)
+    def keys_dropped(self):
+        """Keyboard events QEMU dropped because the USB keyboard's 16-event queue was full (run.sh traces them)."""
+        try: return open(f"target/qemu-{self.tag}.out", errors="replace").read().count("hid_kbd_queue_full")
+        except OSError: return 0
     def quit(self):
         self.mon("quit", 0.5); self.p.wait(30)
+        if (k := self.keys_dropped()): print(f"  QEMU dropped {k} keyboard event(s) in {self.tag}: its USB keyboard queue was full")
         import shutil; shutil.copy(SER, f"target/serial-{self.tag}.log")
 
 ALICE_PIN = "1111"

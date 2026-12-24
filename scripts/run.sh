@@ -91,6 +91,9 @@ ACPI_ARGS=()
 if [[ "${TEST_SERIAL:-0}" == "1" && "${POWER_SSDT:-1}" == "1" ]]; then
   python3 scripts/mk-power-ssdt.py ${POWER_SSDT_HOT:+--hot} target/power-ssdt.aml && ACPI_ARGS=(-acpitable file=target/power-ssdt.aml)
 fi
+# Test runs: QEMU says when the USB keyboard's own queue (16 events) was full and a key was dropped before the
+# guest could read it (the test runner counts these lines in target/qemu-<tag>.out).
+[[ "${TEST_SERIAL:-0}" == "1" ]] && ACPI_ARGS+=(-trace hid_kbd_queue_full)
 # q35: ICH9 AHCI (SATA) for the ESP and root disk, NVMe, xHCI USB 3 with a
 # keyboard, mouse and flash drive, Intel e1000 (or NIC=rtl8139) on QEMU user networking (DHCP),
 # and Intel HD Audio (detected only).

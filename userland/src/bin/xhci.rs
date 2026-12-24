@@ -392,8 +392,9 @@ impl Xhci {
                     let page = self.dma.page();
                     let dev = &mut self.devices[di];
                     dev.int_ep = dci; dev.int_buf = page; dev.int_len = mp.min(8);
-                    // 16 reports in flight so input buffers in the controller while the driver sleeps.
-                    for k in 0..16u64 { self.queue_int(di, page + k * 64); }
+                    // 64 reports in flight (the whole page) so input waits in the controller while the driver is not
+                    // running; QEMU's keyboard keeps only 16 events of its own, then drops keys.
+                    for k in 0..64u64 { self.queue_int(di, page + k * 64); }
                 }
             }
             Role::Storage => {
