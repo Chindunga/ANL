@@ -9,6 +9,8 @@ use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 pub static RAM_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static DISK_PAGES: AtomicU64 = AtomicU64::new(0);
 pub static DISK_READS: AtomicU64 = AtomicU64::new(0);
+/// Pages brought in from disk before a program asked for them.
+pub static READ_AHEAD: AtomicU64 = AtomicU64::new(0);
 pub static DISK_WRITES: AtomicU64 = AtomicU64::new(0);
 pub static RECLAIMED: AtomicU64 = AtomicU64::new(0);
 /// Pages the disk may hold (12 MiB) and pages written together in one cluster file.
@@ -77,13 +79,17 @@ pub fn encode(id: u32, pages: &[&[u8]]) -> Vec<u8> {
     for p in pages { plain.extend_from_slice(p); }
     aurora_crypto::aead::seal(&key(), &id.to_le_bytes(), &plain)
 }
-/// Opens a cluster blob and returns page number `idx`.
-pub fn decode_one(id: u32, blob: &[u8], idx: u16) -> Option<Vec<u8>> {
+/// Opens a cluster blob and returns its pages (as stored), or None if anything about it is wrong.
+pub fn decode(id: u32, blob: &[u8]) -> Option<Vec<Vec<u8>>> {
     let plain = aurora_crypto::aead::open(&key(), &id.to_le_bytes(), blob)?;
     let n = u16::from_le_bytes([*plain.first()?, *plain.get(1)?]) as usize;
-    if idx as usize >= n { return None; }
-    let len = |i: usize| -> Option<usize> { Some(u16::from_le_bytes([*plain.get(2 + i * 2)?, *plain.get(3 + i * 2)?]) as usize) };
+    if n > CLUSTER_PAGES { return None; }
     let mut off = 2 + n * 2;
-    for i in 0..idx as usize { off += len(i)?; }
-    Some(plain.get(off..off + len(idx as usize)?)?.to_vec())
+    let mut pages = Vec::with_capacity(n);
+    for i in 0..n {
+        let len = u16::from_le_bytes([*plain.get(2 + i * 2)?, *plain.get(3 + i * 2)?]) as usize;
+        pages.push(plain.get(off..off + len)?.to_vec());
+        off += len;
+    }
+    Some(pages)
 }

@@ -17,8 +17,9 @@ fn main() -> i32 {
     let start = uptime_ms();
     let mut n: u64 = 0;
     while uptime_ms() - start < 4000 { unsafe { (p as *mut u64).write_volatile(word(me, 0, 0)); } n += 1; }
+    let t0 = uptime_ms();
     let mut bad = 0u64;
     for pg in 0..N { for w in (0..512usize).step_by(61) { if unsafe { (p.add(pg * 4096 + w * 8) as *const u64).read_unaligned() } != word(me, pg, w) { bad += 1; } } }
-    Line::new().s("synchog: ").u(bad).s(" mismatches after ").u(n).s(" loops").say();
+    Line::new().s("synchog: ").u(bad).s(" mismatches after ").u(n).s(" loops, memory checked in ").u(uptime_ms() - t0).s(" ms").say();
     if bad == 0 { 0 } else { 2 }
 }

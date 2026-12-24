@@ -38,8 +38,8 @@ impl Bmc {
     /// The driver's table: (change counter, driver pid, parts).
     fn read(&self) -> Option<(u32, u32, Vec<Part>)> {
         crate::udrv::sensor_with(self.bdf, |b, pid| {
-            let rd32 = |o: u64| unsafe { core::ptr::read_volatile((b + o) as *const u32) };
-            let rd8 = |o: u64| unsafe { core::ptr::read_volatile((b + o) as *const u8) };
+            let rd32 = |o: u64| crate::drivers::mmio::r32(b + o);
+            let rd8 = |o: u64| crate::drivers::mmio::r8(b + o);
             let n = (rd32(O_COUNT as u64) as usize).min(MAX);
             let mut parts = Vec::new();
             for i in 0..n {

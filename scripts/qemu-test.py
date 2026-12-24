@@ -2519,6 +2519,12 @@ def sync_reclaim_smoke():
                 r"synctest: nobody was ended ok", r"synctest: the running programs' data is intact ok"]:
         if not re.search(pat, text):
             failures.append(f"missing {pat!r}")
+    # A program that waits for its pages sleeps (R-18): 4 s of work and a walk through 12 MiB cost no more than 9 s
+    # of CPU. When a fault on a page on disk spun until the page came, this was 17 to 75 s.
+    used = [int(ms) for ms in re.findall(r"synchog \(pid \d+\) exited with code 0 after \d+ ms, (\d+) ms on CPU", text)]
+    print("  synchog CPU ms:", used, "memory checked in ms:", re.findall(r"memory checked in (\d+) ms", text))
+    if len(used) != 3: failures.append(f"expected 3 synchog exit lines, saw {len(used)}")
+    if any(ms > 9000 for ms in used): failures.append(f"a program spun while its pages came in: {used} ms of CPU")
 
 
 def kaslr_smoke():
@@ -3782,6 +3788,8 @@ def iommu_smoke():
         require(r"kselftest: iommu: \S+ cut off from memory \(its domain is kept\)", n, 30)
         require(r"kselftest: iommu: iommu: blocked DMA (read|write) by \S+ at 0x[0-9a-f]+", n, 30)
         require(r"kselftest: iommu: \d+ blocked access\(es\) while confined; codec id before (0x[0-9a-f]+), after \1: ok", n, 30)
+        # A device without a driver reaches no memory at all; only the firmware's display does.
+        require(r"kselftest: iommu: \d+ device\(s\) blocked, \d+ confined, \d+ open; 0 open without a display, 0 without a driver mastering the bus: ok", n, 30)
         n = q.mark(); q.run("power status")
         time.sleep(2)
         if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("iommu: [fail] in the serial log")
@@ -3793,8 +3801,10 @@ def iommu_smoke():
     finally:
         import shutil; shutil.copy(SER, "target/serial-iommu.log")
         q.quit()
-    q = Qemu("iommu-policy-off", DISK=disk)
+    # An AMD IOMMU, which the kernel cannot use, counts as none, and the log says so.
+    q = Qemu("iommu-policy-off", args=["-device", "amd-iommu"], DISK=disk)
     try:
+        require(r"\[warn\] iommu: this machine has an AMD IOMMU, which AuroraOS cannot use yet", 0, 240)
         require(r"\[warn\] dma policy: iommu=required and no IOMMU confines devices; driver package \S+ not started", 0, 240)
         require(r"frame: [^\n]*locked=true", 0, 240)
         if re.search(r"registered its network mailbox|dhcp: lease", log()):

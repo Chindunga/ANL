@@ -49,6 +49,7 @@ impl RamFrames {
     fn take(&mut self) -> Option<u64> {
         let f = if self.free != 0 {
             let f = self.free;
+            // SAFETY: a free frame of the pool, whose first word links to the next one.
             self.free = unsafe { core::ptr::read_volatile(f as *const u64) };
             self.free_n -= 1;
             f
@@ -64,6 +65,7 @@ impl RamFrames {
         Some(f)
     }
     fn give(&mut self, f: u64) {
+        // SAFETY: the frame is the pool's again; nothing maps it (callers free after the shootdown).
         unsafe { core::ptr::write_volatile(f as *mut u64, self.free) };
         self.free = f;
         self.free_n += 1;
@@ -88,7 +90,46 @@ pub fn add_ram(ranges: &[(u64, u64)]) -> u64 {
 /// (used, total) bytes of the RAM frame pool.
 pub fn ram_frames() -> (u64, u64) { without_interrupts(|| { let r = FRAMES.lock(); (r.used * 4096, r.total * 4096) }) }
 
-fn zero(f: u64) -> u64 { unsafe { core::ptr::write_bytes(f as *mut u8, 0, 4096) }; f }
+/// `size` zeroed bytes of the kernel heap at a multiple of `align`, for memory handed out by address (page frames,
+/// huge pages, DMA buffers, IOMMU tables): physically contiguous, since the heap is identity mapped.
+pub fn alloc_block(size: usize, align: usize) -> Option<u64> {
+    let l = Layout::from_size_align(size, align).ok().filter(|_| size > 0)?;
+    // SAFETY: the layout is valid and its size is not zero.
+    let p = unsafe { alloc_zeroed(l) } as u64;
+    (p != 0).then_some(p)
+}
+/// Gives back a block of `alloc_block` made with the same size and alignment. Every caller takes the address out of
+/// the one list that owned it, after the last mapping of it is gone from the CPUs (`later_*`) and the IOMMU.
+pub fn free_block(p: u64, size: usize, align: usize) {
+    let l = Layout::from_size_align(size, align).expect("a block's layout was checked when it was made");
+    // SAFETY: as above; the heap checks nothing for blocks of this alignment, so the ownership rule is what counts.
+    unsafe { alloc::alloc::dealloc(p as *mut u8, l) }
+}
+
+/// The bytes of a frame that only the caller has a use for now: one just taken from the pool and not mapped yet, or
+/// one unmapped everywhere.
+fn frame_bytes<'a>(f: u64) -> &'a mut [u8] {
+    // SAFETY: frames are identity mapped, page aligned and always initialised; the caller has the only access.
+    unsafe { core::slice::from_raw_parts_mut(f as *mut u8, 4096) }
+}
+/// Copies out of a frame a program may be writing at the same time: the copy may be torn, never a reference.
+pub fn read_frame(f: u64, off: usize, out: &mut [u8]) {
+    assert!(off <= 4096 && out.len() <= 4096 - off);
+    // SAFETY: inside one identity-mapped frame (just checked), which the caller's object keeps allocated.
+    unsafe { core::ptr::copy_nonoverlapping((f as *const u8).add(off), out.as_mut_ptr(), out.len()) }
+}
+/// As `read_frame`, the other way round.
+pub fn write_frame(f: u64, off: usize, data: &[u8]) {
+    assert!(off <= 4096 && data.len() <= 4096 - off);
+    // SAFETY: as `read_frame`.
+    unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), (f as *mut u8).add(off), data.len()) }
+}
+
+fn zero(f: u64) -> u64 {
+    // SAFETY: `f` is a frame just taken from the pool, so nothing else uses it.
+    unsafe { core::ptr::write_bytes(f as *mut u8, 0, 4096) };
+    f
+}
 
 /// A zeroed 4 KiB frame, identity mapped (virt == phys).
 pub fn frame() -> u64 {
@@ -102,9 +143,8 @@ fn try_frame() -> Option<u64> {
 fn any_frame() -> Option<u64> {
     let address = match without_interrupts(|| FRAMES.lock().take()) {
         Some(f) => zero(f),
-        None => unsafe { alloc_zeroed(Layout::from_size_align(4096, 4096).unwrap()) as u64 },
+        None => alloc_block(4096, 4096)?,
     };
-    if address == 0 { return None; }
     TABLE_PAGES.fetch_add(1, Ordering::Relaxed);
     Some(address)
 }
@@ -117,9 +157,19 @@ fn frame_nowait() -> Option<u64> {
 pub fn try_frame_pub() -> Option<u64> { try_frame() }
 pub fn free_frame(f: u64) {
     let pooled = without_interrupts(|| { let mut r = FRAMES.lock(); if r.owns(f) { r.give(f); true } else { false } });
-    if !pooled { unsafe { alloc::alloc::dealloc(f as *mut u8, Layout::from_size_align(4096, 4096).unwrap()) } }
+    if !pooled { free_block(f, 4096, 4096) }
 }
-fn table(a: u64) -> &'static mut [u64; 512] { unsafe { &mut *((a & ADDR) as *mut [u64; 512]) } }
+/// The page table at `a`: a frame of a space's `tables` (or the kernel's), changed only under the lock that owns the
+/// space, one level at a time.
+fn table(a: u64) -> &'static mut [u64; 512] {
+    // SAFETY: table frames are identity mapped, page aligned, and live as long as their space; see above for access.
+    unsafe { &mut *((a & ADDR) as *mut [u64; 512]) }
+}
+/// A page-table entry as an atomic, because the CPUs set its accessed and dirty bits on their own.
+fn entry(slot: &mut u64) -> &core::sync::atomic::AtomicU64 {
+    // SAFETY: an aligned u64 borrowed for as long as the result.
+    unsafe { core::sync::atomic::AtomicU64::from_ptr(slot) }
+}
 
 fn is_ram(a: u64) -> bool { RAM.lock().iter().any(|&(s, e)| a < e && a + (2 << 20) > s) }
 
@@ -163,6 +213,7 @@ pub fn init(ram: Vec<(u64, u64)>, top: u64, image: &Image<'_>, trampolines: &[u6
         }
     }
     KPML4.store(pml4, Ordering::SeqCst);
+    // SAFETY: the new root maps the kernel's code, stack and heap where they are now (built just above).
     unsafe { Cr3::write(PhysFrame::containing_address(PhysAddr::new(pml4)), Cr3Flags::empty()) };
     gib
 }
@@ -238,6 +289,7 @@ const POOL_SIZE: usize = 256;
 const HUGE_BYTES: u64 = 2 << 20;
 const SWAPBIT: u64 = 0x200;
 /// Set by the CPU in a page-table entry when the page is written.
+const ACCESSED: u64 = 1 << 5;
 const DIRTY: u64 = 1 << 6;
 pub static SWAP_INS: AtomicU64 = AtomicU64::new(0);
 /// Zeroed frames kept ready so a page fault never has to allocate.
@@ -375,9 +427,7 @@ impl Space {
         let next_offset = usize::try_from(end - DMA_BASE).ok()?;
         let new_total = self.dma_bytes.checked_add(size)?;
         self.dma.try_reserve(1).ok()?;
-        let layout = Layout::from_size_align(size, 4096).ok()?;
-        let p = unsafe { alloc_zeroed(layout) } as u64;
-        if p == 0 { return None; }
+        let p = alloc_block(size, 4096)?;
         let mut mapped = 0usize;
         while mapped < pages {
             // `end` was checked above, so every page VA in this loop is representable.
@@ -394,7 +444,7 @@ impl Space {
                         }
                     }
                     if rollback_ok {
-                        unsafe { alloc::alloc::dealloc(p as *mut u8, layout); }
+                        free_block(p, size, 4096);
                     } else {
                         // A corrupt/unwalkable page-table path must never make backing pages reusable.
                         self.dma.push((p, size, va));
@@ -426,7 +476,6 @@ impl Space {
         let Some(i) = self.dma.iter().position(|(_, _, mapped_va)| *mapped_va == va) else { return false; };
         if self.defer && self.later_dma.try_reserve(1).is_err() { return false; }
         let (p, size, _) = self.dma.swap_remove(i);
-        let layout = Layout::from_size_align(size, 4096).expect("DMA layout was validated at allocation");
         let pages = size / 4096;
         let mut cleared = true;
         for n in 0..pages {
@@ -448,12 +497,13 @@ impl Space {
             // Other CPUs may still have translations; release the backing pages after their shootdown.
             self.later_dma.push((p, size));
         } else {
-            unsafe { alloc::alloc::dealloc(p as *mut u8, layout); }
+            free_block(p, size, 4096);
         }
         true
     }
-    /// Kernel address of a mapped, user-writable byte.
-    pub fn translate_w(&self, va: u64) -> Option<u64> {
+    /// Kernel address of a mapped, user-writable byte. Private: other code uses the copies below, so no kernel
+    /// address of a program's memory leaves this file except through `word`, `dma_address` and `mailbox`.
+    fn translate_w(&self, va: u64) -> Option<u64> {
         if !(USER_BASE..USER_END).contains(&va) { return None; }
         let mut t = table(self.root);
         for shift in [39u64, 30, 21, 12] {
@@ -504,7 +554,7 @@ impl Space {
         out
     }
     /// Kernel address of a mapped user byte, if mapped and user-accessible.
-    pub fn translate(&self, va: u64) -> Option<u64> {
+    fn translate(&self, va: u64) -> Option<u64> {
         if !(USER_BASE..USER_END).contains(&va) { return None; }
         let mut t = table(self.root);
         for shift in [39u64, 30, 21, 12] {
@@ -516,6 +566,99 @@ impl Space {
         }
         None
     }
+    // Copies between the kernel and a program's memory. Every one translates page by page and checks the user bit
+    // (and for writes the writable bit) at every level; none makes a reference to a program's memory, whose bytes
+    // its other threads may change at any moment. The caller holds the scheduler lock, so no page of the space
+    // is unmapped or freed during a copy.
+
+    /// Copies from the program's memory at `va` into `out`; returns the bytes copied before the first page that is
+    /// not mapped.
+    pub fn read(&self, va: u64, out: &mut [u8]) -> usize {
+        let mut done = 0;
+        while done < out.len() {
+            let Some(at) = va.checked_add(done as u64) else { break };
+            let Some(pa) = self.translate(at) else { break };
+            let n = ((4096 - (at & 0xFFF)) as usize).min(out.len() - done);
+            // SAFETY: `pa` is a present page of this space (kept by the scheduler lock) and `n` stays inside it;
+            // `out` is the kernel's own and cannot overlap a user page.
+            unsafe { core::ptr::copy_nonoverlapping(pa as *const u8, out[done..].as_mut_ptr(), n) };
+            done += n;
+        }
+        done
+    }
+    /// `read` that is all or nothing.
+    pub fn read_all(&self, va: u64, out: &mut [u8]) -> bool { self.read(va, out) == out.len() }
+    /// Up to `len` bytes at `va` as a vector, cut at the first page that is not mapped.
+    pub fn read_vec(&self, va: u64, len: usize) -> Option<Vec<u8>> {
+        let mut v = Vec::new();
+        v.try_reserve_exact(len).ok()?;
+        v.resize(len, 0);
+        let n = self.read(va, &mut v);
+        v.truncate(n);
+        Some(v)
+    }
+    /// Copies `data` into the program's memory at `va`, only where the program itself may write; returns the bytes
+    /// copied before the first page where it may not.
+    pub fn write(&self, va: u64, data: &[u8]) -> usize {
+        let mut done = 0;
+        while done < data.len() {
+            let Some(at) = va.checked_add(done as u64) else { break };
+            let Some(pa) = self.translate_w(at) else { break };
+            let n = ((4096 - (at & 0xFFF)) as usize).min(data.len() - done);
+            // SAFETY: as in `read`, and the page is writable for the program, so it is not shared read-only.
+            unsafe { core::ptr::copy_nonoverlapping(data[done..].as_ptr(), pa as *mut u8, n) };
+            done += n;
+        }
+        done
+    }
+    /// `write` that must reach the end (what fitted before a refused page stays written).
+    pub fn write_all(&self, va: u64, data: &[u8]) -> bool { self.write(va, data) == data.len() }
+    /// Copies at most `len` bytes from `va` of this space to `dst_va` of `dst`, up to the next page end of either;
+    /// returns the bytes copied, 0 when a page is not mapped (or not writable for `dst`).
+    pub fn copy_page_to(&self, va: u64, dst: &Space, dst_va: u64, len: usize) -> usize {
+        let (Some(from), Some(to)) = (self.translate(va), dst.translate_w(dst_va)) else { return 0 };
+        let n = ((4096 - (va & 0xFFF)) as usize).min((4096 - (dst_va & 0xFFF)) as usize).min(len);
+        // SAFETY: both pages are present and kept by the scheduler lock and `n` stays inside both. The two may be
+        // one shared page, so this is the copy that allows overlap.
+        unsafe { core::ptr::copy(from as *const u8, to as *mut u8, n) };
+        n
+    }
+    /// Fills a new program's pages before it first runs. The one copy that does not ask for the writable bit: code
+    /// pages are never mapped writable, and nothing in a new space is shared or chosen by a running program.
+    pub fn load(&mut self, va: u64, data: &[u8]) -> Result<(), &'static str> {
+        let mut done = 0;
+        while done < data.len() {
+            let at = va.checked_add(done as u64).ok_or("segment address overflow")?;
+            let pa = self.translate(at).ok_or("segment not mapped")?;
+            let n = ((4096 - (at & 0xFFF)) as usize).min(data.len() - done);
+            // SAFETY: a present page of this space, which has not run yet, so nothing else uses it; `n` stays inside.
+            unsafe { core::ptr::copy_nonoverlapping(data[done..].as_ptr(), pa as *mut u8, n) };
+            done += n;
+        }
+        Ok(())
+    }
+    /// The aligned 32-bit word at `va` as an atomic, for futexes. With `write` the program must be able to write it.
+    /// The reference lives no longer than the borrow of the space, so no longer than the scheduler lock is held.
+    pub fn word(&self, va: u64, write: bool) -> Option<&core::sync::atomic::AtomicU32> {
+        if va & 3 != 0 { return None; }
+        let pa = if write { self.translate_w(va) } else { self.translate(va) }?;
+        // SAFETY: aligned, inside one present page, which stays while the space is borrowed. The kernel touches the
+        // word only through atomics.
+        Some(unsafe { core::sync::atomic::AtomicU32::from_ptr(pa as *mut u32) })
+    }
+    /// Whether the byte at `va` is mapped for the program.
+    pub fn mapped_at(&self, va: u64) -> bool { self.translate(va).is_some() }
+    /// Physical address of a byte of the program's DMA memory or its device's memory (the caller checks the range).
+    pub fn dma_address(&self, va: u64) -> Option<u64> { self.translate(va) }
+    /// Kernel address of a mailbox a driver offers: `bytes` at `va`, page-aligned, inside one of its DMA buffers,
+    /// writable for it and physically contiguous.
+    pub fn mailbox(&self, va: u64, bytes: usize) -> Option<u64> {
+        if va % 4096 != 0 || bytes == 0 || !self.dma_contains(va, bytes as u64) { return None; }
+        let base = self.translate_w(va)?;
+        (1..bytes.div_ceil(4096) as u64).all(|i| self.translate_w(va + i * 4096) == Some(base + i * 4096)).then_some(base)
+    }
+    /// Makes sure the program's memory at `[ptr, ptr + len)` can be used by a system call (`write`: written), filling
+    /// in and bringing back pages where needed. False: refuse the call.
     pub fn user_buffer(&mut self, ptr: u64, len: u64, write: bool) -> bool {
         if len == 0 { return true; }
         let Some(last) = ptr.checked_add(len - 1) else { return false; };
@@ -535,11 +678,10 @@ impl Space {
         // Pages swapped out meanwhile come back: from memory now, from disk through the kernel task (the page is
         // then wanted, and the call fails with Fault and restarts once it is in).
         if !self.swapped.is_empty() {
-            let mut p = ptr & !0xFFF;
-            while p <= last {
-                if self.swapped.contains_key(&p) && !matches!(self.fault_in(p, write, false), Fault::Mapped) { return false; }
-                p += 4096;
-            }
+            // Only the swapped pages are looked at: stepping through a huge length page by page would keep every
+            // CPU waiting on the scheduler lock.
+            let out: Vec<u64> = self.swapped.range(ptr & !0xFFF..=last).map(|(va, _)| *va).collect();
+            for p in out { if !matches!(self.fault_in(p, write, false), Fault::Mapped) { return false; } }
         }
         let translate = |p| if write { self.translate_w(p) } else { self.translate(p) };
         if translate(ptr).is_none() { return false; }
@@ -675,8 +817,8 @@ impl Space {
         for f in self.later.drain(..) { free_frame(f); }
         // Shared-object references dropped by `munmap`: the object may free its frames now that no CPU maps them.
         for id in self.later_shm.drain(..) { crate::shm::detach(id); }
-        for f in self.later_huge.drain(..) { unsafe { alloc::alloc::dealloc(f as *mut u8, Layout::from_size_align(HUGE_BYTES as usize, HUGE_BYTES as usize).unwrap()) } }
-        for (p, size) in self.later_dma.drain(..) { unsafe { alloc::alloc::dealloc(p as *mut u8, Layout::from_size_align(size, 4096).unwrap()) } }
+        for f in self.later_huge.drain(..) { free_block(f, HUGE_BYTES as usize, HUGE_BYTES as usize) }
+        for (p, size) in self.later_dma.drain(..) { free_block(p, size, 4096) }
     }
     pub fn munmap(&mut self, addr: u64, len: u64) -> Result<(), Errno> {
         if addr & 0xFFF != 0 || len == 0 || len > (1 << 38) { return Err(Errno::Inval); }
@@ -798,7 +940,7 @@ impl Space {
                 let Some(f) = pool_take() else { return Fault::NoFrame };
                 let Some(mut sw) = self.swapped.remove(&va) else { free_frame(f); return Fault::Segv };
                 let Some(data) = sw.take_ram() else { free_frame(f); return Fault::Segv };
-                let out = unsafe { core::slice::from_raw_parts_mut(f as *mut u8, 4096) };
+                let out = frame_bytes(f);
                 if !unpack(&data, out) { free_frame(f); return Fault::Segv; }
                 *slot = f | P | US | user_bits(v.write, v.exec);
                 self.pages.push(f);
@@ -816,7 +958,7 @@ impl Space {
             let old = e & ADDR;
             if v.cow && !self.pages.contains(&old) && self.pages.len() < self.pages.capacity() {
                 let Some(f) = pool_take() else { return Fault::NoFrame };
-                unsafe { core::ptr::copy_nonoverlapping(old as *const u8, f as *mut u8, 4096); }
+                read_frame(old, 0, frame_bytes(f));
                 *slot = f | P | US | RW | NX();
                 self.pages.push(f);
                 FAULTS.fetch_add(1, Ordering::Relaxed);
@@ -850,7 +992,7 @@ impl Space {
         x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(va));
         if let Some(i) = self.huge.iter().position(|&h| h == f) {
             self.huge.swap_remove(i);
-            if self.defer { self.later_huge.push(f); } else { unsafe { alloc::alloc::dealloc(f as *mut u8, Layout::from_size_align(HUGE_BYTES as usize, HUGE_BYTES as usize).unwrap()) } }
+            if self.defer { self.later_huge.push(f); } else { free_block(f, HUGE_BYTES as usize, HUGE_BYTES as usize) }
         }
     }
     /// Maps `count` 2 MiB pages of zeroed anonymous memory, 2 MiB aligned, allocated at once.
@@ -869,11 +1011,10 @@ impl Space {
         let mut got: Vec<u64> = Vec::new();
         got.try_reserve(usize::try_from(count).map_err(|_| Errno::NoMem)?).map_err(|_| Errno::NoMem)?;
         for _ in 0..count {
-            let f = unsafe { alloc_zeroed(Layout::from_size_align(HUGE_BYTES as usize, HUGE_BYTES as usize).unwrap()) } as u64;
-            if f == 0 {
-                for g in got { unsafe { alloc::alloc::dealloc(g as *mut u8, Layout::from_size_align(HUGE_BYTES as usize, HUGE_BYTES as usize).unwrap()) } }
+            let Some(f) = alloc_block(HUGE_BYTES as usize, HUGE_BYTES as usize) else {
+                for g in got { free_block(g, HUGE_BYTES as usize, HUGE_BYTES as usize) }
                 return Err(Errno::NoMem);
-            }
+            };
             got.push(f);
         }
         for (i, f) in got.iter().enumerate() {
@@ -894,7 +1035,7 @@ impl Space {
         let e = *slot;
         let f = e & ADDR;
         if e & P == 0 || !self.pages.contains(&f) { return false; }
-        let page = unsafe { core::slice::from_raw_parts(f as *const u8, 4096) };
+        let page = frame_bytes(f);
         let mut data = lz4_flex::block::compress(page);
         if data.len() > 3072 { if !raw { return false; } data = page.to_vec(); }
         if swap::RAM_BYTES.load(Ordering::Relaxed) + data.len() as u64 > sysabi::SWAP_MAX_BYTES { return false; }
@@ -933,7 +1074,7 @@ impl Space {
         while p < end {
             if self.vma_at(p).is_some_and(|v| v.kind == Kind::Anon) {
                 if let Ok(Some(slot)) = self.leaf_slot(p, false) {
-                    let a = unsafe { core::sync::atomic::AtomicU64::from_ptr(slot as *mut u64) };
+                    let a = entry(slot);
                     let e = a.load(Ordering::SeqCst);
                     if e & P != 0 && self.pages.contains(&(e & ADDR)) {
                         let old = a.swap(SWAPBIT, Ordering::SeqCst);
@@ -978,7 +1119,7 @@ impl Space {
                 let p = start + i * 4096;
                 if pinned(pins, p) { continue; }
                 let Ok(Some(slot)) = self.leaf_slot(p, false) else { continue };
-                let a = unsafe { core::sync::atomic::AtomicU64::from_ptr(slot as *mut u64) };
+                let a = entry(slot);
                 let e = a.load(Ordering::SeqCst);
                 if e & P == 0 || !self.pages.contains(&(e & ADDR)) { continue; }
                 if !any && e & 0x20 != 0 { a.fetch_and(!0x20, Ordering::SeqCst); continue; }
@@ -998,7 +1139,7 @@ impl Space {
         let mut done = 0;
         for va in vas {
             let Some(f) = self.swapped.get_mut(&va).and_then(|s| s.take_limbo()) else { continue };
-            let page = unsafe { core::slice::from_raw_parts(f as *const u8, 4096) };
+            let page = frame_bytes(f);
             let mut data = lz4_flex::block::compress(page);
             if data.len() > 3072 { data = page.to_vec(); }
             if swap::RAM_BYTES.load(Ordering::Relaxed) + data.len() as u64 > sysabi::SWAP_MAX_BYTES || self.pages.try_reserve(1).is_err() {
@@ -1016,6 +1157,11 @@ impl Space {
     /// The disk location of the swapped page at `va`, if it is on disk.
     pub fn disk_slot(&self, va: u64) -> Option<(u32, u16)> {
         match self.swapped.get(&va) { Some(Slot::Disk { cluster, idx }) => Some((*cluster, *idx)), _ => None }
+    }
+    /// The next pages after `va` that lie in cluster `cluster`, nearest first, at most `max`.
+    pub fn cluster_after(&self, va: u64, cluster: u32, max: usize) -> Vec<(u64, u16)> {
+        self.swapped.range(va + 1..).take(2 * swap::CLUSTER_PAGES)
+            .filter_map(|(v, s)| match s { Slot::Disk { cluster: c, idx } if *c == cluster => Some((*v, *idx)), _ => None }).take(max).collect()
     }
     /// In-memory swapped pages (address, data), at most `max`, for writing to disk.
     pub fn ram_entries(&self, max: usize) -> Vec<(u64, Vec<u8>)> {
@@ -1036,10 +1182,11 @@ impl Space {
         let Some(v) = self.vma_at(va) else { return 2 };
         if self.pages.try_reserve(1).is_err() { return 0; }
         let Some(f) = try_frame() else { return 0 };
-        let out = unsafe { core::slice::from_raw_parts_mut(f as *mut u8, 4096) };
+        let out = frame_bytes(f);
         let Some(slot) = self.leaf_slot(va, false).ok().flatten() else { free_frame(f); return 2 };
         if !unpack(data, out) { free_frame(f); self.swapped.remove(&va); return 2; }
-        *slot = f | P | US | user_bits(v.write, v.exec);
+        // Marked as used, so the next reclaim pass does not take it back before the program gets to it.
+        *slot = f | P | US | ACCESSED | user_bits(v.write, v.exec);
         self.pages.push(f);
         self.swapped.remove(&va);
         SWAP_INS.fetch_add(1, Ordering::Relaxed);
@@ -1062,12 +1209,12 @@ impl Space {
 impl Drop for Space {
     fn drop(&mut self) {
         for v in self.vmas.clone() { if let Kind::Shm(id) = v.kind { self.note_dirty(id, v.start, v.end()); crate::shm::detach(id); } }
-        for f in self.huge.drain(..) { unsafe { alloc::alloc::dealloc(f as *mut u8, Layout::from_size_align(HUGE_BYTES as usize, HUGE_BYTES as usize).unwrap()) } }
+        for f in self.huge.drain(..) { free_block(f, HUGE_BYTES as usize, HUGE_BYTES as usize) }
         self.swapped.clear();
         self.flush_later();
         for f in self.pages.drain(..).chain(self.tables.drain(..)) { free_frame(f); }
-        for (p, size, _) in self.dma.drain(..) { unsafe { alloc::alloc::dealloc(p as *mut u8, Layout::from_size_align(size, 4096).unwrap()) } }
-        for (p, size) in self.later_dma.drain(..) { unsafe { alloc::alloc::dealloc(p as *mut u8, Layout::from_size_align(size, 4096).unwrap()) } }
+        for (p, size, _) in self.dma.drain(..) { free_block(p, size, 4096) }
+        for (p, size) in self.later_dma.drain(..) { free_block(p, size, 4096) }
         free_frame(self.root);
     }
 }

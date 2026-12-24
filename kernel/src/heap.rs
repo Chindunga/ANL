@@ -43,12 +43,16 @@ fn cookie(user: usize, size: usize) -> u64 { (user as u64) ^ (size as u64).rotat
 pub enum Damage { None, Freed, Header, RedZone }
 
 /// Checks the block at `user` (allocated with `l`) without freeing it.
+/// # Safety
+/// `user` came from `alloc(l)`; it may have been freed since, if nothing reused it.
 pub unsafe fn verify(user: *mut u8, l: Layout) -> Damage {
     let u = user as usize;
+    // SAFETY: the caller's block has a 16-byte header before it (`GUARDED_ALIGN`: larger alignments never get here).
     let (size, c) = unsafe { (*((u - 16) as *const u64), *((u - 8) as *const u64)) };
     let want = cookie(u, l.size());
     if c == want ^ FREED { return Damage::Freed; }
     if c != want || size != l.size() as u64 { return Damage::Header; }
+    // SAFETY: the header is intact, so the block really is `l.size()` bytes with a red zone after it.
     let red = unsafe { core::slice::from_raw_parts(user.add(l.size()), RED) };
     if red.iter().any(|&b| b != RED_BYTE) { return Damage::RedZone; }
     Damage::None
@@ -73,24 +77,28 @@ unsafe fn slab_alloc(k: usize) -> *mut u8 {
     let mut s = SLABS.lock();
     if s.free[k] == 0 {
         // A new page for this class, cut into slots and threaded onto the free list.
+        // SAFETY: a valid layout of a size that is not zero.
         let page = unsafe { INNER.alloc(Layout::from_size_align(SLAB_PAGE, SLAB_PAGE).unwrap()) };
         if page.is_null() { return page; }
         let c = CLASSES[k];
         let n = SLAB_PAGE / c;
         for i in (0..n).rev() {
             let slot = page as usize + i * c;
+            // SAFETY: slot `i` of the new page, which nobody else knows; slots are at least 48 bytes, 16-aligned.
             unsafe { *(slot as *mut usize) = s.free[k]; }
             s.free[k] = slot;
         }
         s.pages[k] += 1;
     }
     let slot = s.free[k];
+    // SAFETY: a free slot of this class; its first word links to the next one.
     s.free[k] = unsafe { *(slot as *const usize) };
     s.used[k] += 1;
     slot as *mut u8
 }
 unsafe fn slab_free(k: usize, slot: *mut u8) {
     let mut s = SLABS.lock();
+    // SAFETY: the slot was handed out by `slab_alloc(k)` and is the caches' again.
     unsafe { *(slot as *mut usize) = s.free[k]; }
     s.free[k] = slot as usize;
     s.used[k] = s.used[k].saturating_sub(1);
@@ -100,13 +108,19 @@ pub fn slab_stats() -> (u32, u32, usize) {
     x86_64::instructions::interrupts::without_interrupts(|| { let s = SLABS.lock(); (s.pages.iter().sum(), s.used.iter().sum(), CLASSES.len()) })
 }
 
+// SAFETY: blocks come from `INNER` or a slab page, large enough for header, block and red zone (`inner`), aligned
+// to 16 or passed through with their own alignment; both allocators are locked.
 unsafe impl GlobalAlloc for Hardened {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        // SAFETY: the caller's layout, unchanged.
         if l.align() > GUARDED_ALIGN { return unsafe { INNER.alloc(l) }; }
         let Some(il) = inner(l) else { return core::ptr::null_mut() };
+        // SAFETY: `inner` made a valid layout that is not empty, and class `k` holds it.
         let base = match class_of(il.size()) { Some(k) => unsafe { slab_alloc(k) }, None => unsafe { INNER.alloc(il) } };
         if base.is_null() { return base; }
+        // SAFETY: `head` bytes are part of the block just made.
         let user = unsafe { base.add(head(l.align())) };
+        // SAFETY: header, block and red zone all lie in the block just made, whose size `inner` counted.
         unsafe {
             *((user as usize - 16) as *mut u64) = l.size() as u64;
             *((user as usize - 8) as *mut u64) = cookie(user as usize, l.size());
@@ -115,7 +129,9 @@ unsafe impl GlobalAlloc for Hardened {
         user
     }
     unsafe fn dealloc(&self, user: *mut u8, l: Layout) {
+        // SAFETY: the caller's block and layout, passed through as `alloc` did.
         if l.align() > GUARDED_ALIGN { return unsafe { INNER.dealloc(user, l) }; }
+        // SAFETY: a block of `alloc` with the same layout, as the caller promises.
         match unsafe { verify(user, l) } {
             Damage::None => {}
             d => {
@@ -124,6 +140,7 @@ unsafe impl GlobalAlloc for Hardened {
             }
         }
         let Some(il) = inner(l) else { return };
+        // SAFETY: `verify` found the block whole; from here nobody uses it, and it goes back where it came from.
         unsafe {
             *((user as usize - 8) as *mut u64) = cookie(user as usize, l.size()) ^ FREED;
             // A use after free reads the poison pattern instead of stale data (the first POISON_MAX bytes, so
@@ -139,12 +156,16 @@ unsafe impl GlobalAlloc for Hardened {
 pub fn frame_nowait() -> Option<u64> {
     let l = Layout::from_size_align(4096, 4096).unwrap();
     let p = INNER.try_lock()?.allocate_first_fit(l).ok()?.as_ptr();
+    // SAFETY: the 4096 bytes just allocated.
     unsafe { core::ptr::write_bytes(p, 0, 4096) };
     Some(p as u64)
 }
 /// Sets up the heap; `seed` (from the CPU's random generator when it has one) makes the cookies unpredictable.
+/// # Safety
+/// Called once, before anything allocates, with memory only the heap uses from then on.
 pub unsafe fn init(start: *mut u8, size: usize, seed: Option<u64>) {
     if let Some(s) = seed { SECRET.store(s | 1, Ordering::Relaxed); }
+    // SAFETY: the caller's promise.
     unsafe { INNER.lock().init(start, size) };
 }
 
@@ -157,6 +178,8 @@ pub fn stats() -> (usize, usize) {
 /// the kernel: the damage is checked with `verify`, then repaired before the block is freed).
 pub fn self_test() -> bool {
     let l = Layout::from_size_align(40, 8).unwrap();
+    // SAFETY: every write is to this test's own block, its red zone or its header, which it puts back before freeing.
+    // The reads after `dealloc` look at a slot that is still mapped and that nothing takes before the next `alloc`.
     unsafe {
         let p = ALLOC.alloc(l);
         if p.is_null() { return false; }

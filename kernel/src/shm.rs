@@ -104,7 +104,9 @@ fn bytes(o: &Obj) -> Vec<u8> {
     for (k, f) in o.frames.iter().enumerate() {
         let take = n.saturating_sub(k * 4096).min(4096);
         if take == 0 { break; }
-        v.extend_from_slice(unsafe { core::slice::from_raw_parts(*f as *const u8, take) });
+        let at = v.len();
+        v.resize(at + take, 0);
+        paging::read_frame(*f, 0, &mut v[at..]);
     }
     v
 }
@@ -133,7 +135,7 @@ pub fn attach_file(writer: Option<u32>, path: &str, data: &[u8], pages: u64) -> 
                     for k in 0..need as usize {
                         let Some(f) = paging::try_frame_pub() else { for f in frames { paging::free_frame(f); } return Err(Errno::NoMem) };
                         let chunk = &data[(k * 4096).min(data.len())..((k + 1) * 4096).min(data.len())];
-                        unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), f as *mut u8, chunk.len()); core::ptr::write_bytes((f as *mut u8).add(chunk.len()), 0, 4096 - chunk.len()); }
+                        paging::write_frame(f, 0, chunk); // a new frame is zeroed
                         frames.push(f);
                     }
                     let id = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -183,10 +185,10 @@ impl vfs::PageCache for Cache {
             let clear_to = if append { end } else { (o.flen as usize).max(end) };
             for (k, f) in o.frames.iter().enumerate() {
                 let (lo, hi) = (k * 4096, (k + 1) * 4096);
-                for pos in lo.max(start)..hi.min(clear_to) {
-                    let b = if pos < end { data[pos - start] } else { 0 };
-                    unsafe { *((*f as *mut u8).add(pos - lo)) = b; }
-                }
+                let (from, split, to) = (lo.max(start), hi.min(end), hi.min(clear_to));
+                if from < split { paging::write_frame(*f, from - lo, &data[from - start..split - start]); }
+                let zeros = from.max(split.min(to));
+                if zeros < to { paging::write_frame(*f, zeros - lo, &[0u8; 4096][..to - zeros]); }
             }
             o.flen = end as u64;
             // A file that outgrew its pages is read from disk from now on; its mappings keep what they have.

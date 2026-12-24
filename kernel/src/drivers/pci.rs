@@ -2,7 +2,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use alloc::format;
-use x86_64::instructions::port::Port;
+use crate::arch::cpu::{in32, out32};
 
 #[derive(Clone, Debug)]
 pub struct Dev {
@@ -22,13 +22,13 @@ static CFG: crate::klock::Mutex<()> = crate::klock::Mutex::new(());
 pub fn read32(b: u8, d: u8, f: u8, off: u8) -> u32 {
     x86_64::instructions::interrupts::without_interrupts(|| {
         let _g = CFG.lock();
-        unsafe { Port::<u32>::new(0xCF8).write(addr(b, d, f, off)); Port::<u32>::new(0xCFC).read() }
+        out32(0xCF8, addr(b, d, f, off)); in32(0xCFC)
     })
 }
 pub fn write32(b: u8, d: u8, f: u8, off: u8, v: u32) {
     x86_64::instructions::interrupts::without_interrupts(|| {
         let _g = CFG.lock();
-        unsafe { Port::<u32>::new(0xCF8).write(addr(b, d, f, off)); Port::<u32>::new(0xCFC).write(v) }
+        out32(0xCF8, addr(b, d, f, off)); out32(0xCFC, v)
     })
 }
 

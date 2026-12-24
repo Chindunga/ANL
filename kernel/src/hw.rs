@@ -35,6 +35,12 @@ pub fn drivers_hda_kib() -> usize { crate::usnd::BUF_BYTES / 1024 }
 /// the block devices that may hold the root volume.
 pub fn bring_up(acpi: Option<Acpi>, probe_only: bool, log: &mut dyn FnMut(String)) -> (Hw, Vec<Probe>) {
     let mut devs = pci::scan();
+    // Firmware may leave devices able to write memory (a network card set up for a network start, say). None may
+    // until its driver starts (`Dev::enable`): bridges must keep forwarding, and a display may read its picture.
+    for d in devs.iter().filter(|d| !matches!(d.class, 0x03 | 0x06)) {
+        let c = d.read(0x04);
+        if c & 0x4 != 0 { d.write(0x04, (c & 0xFFFF) & !0x4); }
+    }
     log(format!("[ ok ] PCI: {} functions on {} buses", devs.len(), {
         let mut b: Vec<u8> = devs.iter().map(|d| d.bus).collect(); b.dedup(); b.len() }));
     let mut hw = Hw { pci: Vec::new(), acpi, usb: Vec::new(), bays: Vec::new(), bmc: None, nic: None, net_log: Vec::new(), drives: Vec::new(), audio: Vec::new(), hda: None, gpu: Vec::new() };

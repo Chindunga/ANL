@@ -12,16 +12,10 @@ pub(super) fn pagein_wait(t: &mut Task, va: u64, now: u64) -> bool {
 
 /// Copies `len` bytes in from user space (the caller checked the range).
 pub(super) fn user_copy(sp: &Space, ptr: u64, len: u64) -> Option<Vec<u8>> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(len as usize).ok()?;
-    for i in 0..len { v.push(unsafe { *(sp.translate(ptr + i)? as *const u8) }); }
-    Some(v)
+    sp.read_vec(ptr, len as usize).filter(|v| v.len() as u64 == len)
 }
 
-pub(super) fn copy_out(sp: &Space, ptr: u64, data: &[u8]) -> bool {
-    for (i, b) in data.iter().enumerate() { match sp.translate_w(ptr + i as u64) { Some(a) => unsafe { *(a as *mut u8) = *b }, None => return false } }
-    true
-}
+pub(super) fn copy_out(sp: &Space, ptr: u64, data: &[u8]) -> bool { sp.write_all(ptr, data) }
 
 pub(super) static OOM_KILLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -167,7 +161,8 @@ pub(super) fn make_room_wait(s: &mut Sched, me: u32, extra: u64, may_wait: bool)
 }
 
 /// Result of trying to resolve a user page fault without killing the task.
-pub enum Resolved { Handled, NotMine, Oom }
+/// `Wait`: the page is on its way; the task sleeps (`page_wait`) and then makes the access again.
+pub enum Resolved { Handled, Wait, NotMine, Oom }
 
 /// Demand paging and copy-on-write for the mmap area. Never allocates: frames come from a pool the kernel task keeps full.
 pub fn demand_fault(f: &x86_64::structures::idt::InterruptStackFrame, addr: u64, code: x86_64::structures::idt::PageFaultErrorCode) -> Resolved {
@@ -190,7 +185,7 @@ pub fn demand_fault(f: &x86_64::structures::idt::InterruptStackFrame, addr: u64,
             let may_wait = t.nowait == 0 || now <= t.nowait + 200;
             match make_room_wait(s, pid, 1, may_wait) {
                 Room::Ok => {}
-                Room::Wait => { let t = s.tasks[cur].as_mut().unwrap(); if t.nowait == 0 { t.nowait = now.max(1); } return Resolved::Handled; }
+                Room::Wait => { let t = s.tasks[cur].as_mut().unwrap(); if t.nowait == 0 { t.nowait = now.max(1); } return Resolved::Wait; }
                 _ => return Resolved::Oom,
             }
         }
@@ -203,11 +198,11 @@ pub fn demand_fault(f: &x86_64::structures::idt::InterruptStackFrame, addr: u64,
         paging::Fault::NoFrame => {
             let now = TICKS.load(Ordering::Relaxed);
             let t = s.tasks[cur].as_mut().unwrap();
-            let r = if t.nowait == 0 { t.nowait = now.max(1); Resolved::Handled } else if now > t.nowait + 200 { Resolved::Oom } else { Resolved::Handled };
+            let r = if t.nowait == 0 { t.nowait = now.max(1); Resolved::Handled } else if now > t.nowait + 200 { Resolved::Oom } else { Resolved::Wait };
             // The pool ran dry between two desktop passes: take a few frames here, without waiting for any lock,
             // rather than leave the program stalled until the next pass.
             drop(lock);
-            if matches!(r, Resolved::Handled) { paging::pool_refill_nowait(32); }
+            if matches!(r, Resolved::Handled | Resolved::Wait) { paging::pool_refill_nowait(32); }
             r
         }
         paging::Fault::Wait => {
@@ -215,26 +210,11 @@ pub fn demand_fault(f: &x86_64::structures::idt::InterruptStackFrame, addr: u64,
             let _ = crate::swap::take_want();
             let t = s.tasks[cur].as_mut().unwrap();
             t.pagein = addr & !0xFFF;
-            if pagein_wait(t, t.pagein, now) { Resolved::Handled } else { Resolved::NotMine }
+            if pagein_wait(t, t.pagein, now) { Resolved::Wait } else { Resolved::NotMine }
         }
         paging::Fault::Guard => { s.tasks[cur].as_mut().unwrap().guard = true; Resolved::NotMine }
         paging::Fault::Segv => Resolved::NotMine,
     }
-}
-
-/// Fills a program's pages before it first runs. The one place that writes through `translate`: code pages are
-/// never mapped writable, and the space is new, so nothing in it is shared or chosen by a running program.
-pub(super) fn copy_in(sp: &Space, va: u64, data: &[u8]) -> Result<(), &'static str> {
-    let mut i = 0;
-    while i < data.len() {
-        let pos = va.checked_add(i as u64).ok_or("segment address overflow")?;
-        let a = sp.translate(pos).ok_or("segment not mapped")?;
-        let room = (4096 - (pos & 0xFFF)) as usize;
-        let n = room.min(data.len() - i);
-        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr().add(i), a as *mut u8, n) };
-        i += n;
-    }
-    Ok(())
 }
 
 /// Serves the setup calls that allocate (`mem_grow`, `mem_shrink`, `spawn`, `thread`, `mmap`, `munmap`,
@@ -271,9 +251,7 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
     paging::pool_refill();
     let mut jobs: Vec<Job> = Vec::new();
     let user_bytes = |sp: &Space, ptr: u64, len: u64| -> Vec<u8> {
-        let mut v = Vec::new();
-        for i in 0..len { match sp.translate(ptr + i) { Some(a) => v.push(unsafe { *(a as *const u8) }), None => break } }
-        v
+        sp.read_vec(ptr, len as usize).unwrap_or_default()
     };
     let mut pending: Vec<(u32, u64)> = Vec::new();
     without_interrupts(|| {
@@ -307,10 +285,10 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
                     match entry {
                         None => complete(t, &s.spaces, 0, 0, &[], Errno::Inval.ret()),
                         Some((start, len, path)) => {
-                            let mut data = Vec::new();
-                            let whole = data.try_reserve(len as usize).is_ok() && t.sp(&s.spaces).is_some_and(|sp| (0..len).all(|k| match sp.translate(start + k) { Some(a) => { data.push(unsafe { *(a as *const u8) }); true } None => false }));
-                            if !whole { complete(t, &s.spaces, 0, 0, &[], Errno::Again.ret()); }
-                            else { jobs.push(Job { pid, kind: 11, name: path, uid, user: text(&t.user), req, group: t.group, space: None, cr3: 0, prio: 0, nice: 0, tname: t.name, data }); }
+                            match t.sp(&s.spaces).and_then(|sp| user_copy(sp, start, len)) {
+                                None => complete(t, &s.spaces, 0, 0, &[], Errno::Again.ret()),
+                                Some(data) => jobs.push(Job { pid, kind: 11, name: path, uid, user: text(&t.user), req, group: t.group, space: None, cr3: 0, prio: 0, nice: 0, tname: t.name, data }),
+                            }
                         }
                     }
                 }
@@ -462,10 +440,7 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
                         } else {
                             match t.sp_mut(&mut s.spaces).map(|sp| (sp.mmap_region(pages, true, paging::Kind::Anon, false, true, Vec::new(), 0), sp)) {
                                 Some((Ok(va), sp)) => {
-                                    // Page by page: the mapping's frames are not contiguous.
-                                    for (k, chunk) in b[..n].chunks(4096).enumerate() {
-                                        if let Some(a) = sp.translate_w(va + k as u64 * 4096) { unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), a as *mut u8, chunk.len()); } }
-                                    }
+                                    sp.write(va, &b[..n]);
                                     if prot & 2 == 0 { let _ = sp.mprotect(va, pages * 4096, false); }
                                     if j.req.2 & sysabi::MAP_WRITEBACK != 0 && sp.files.try_reserve(1).is_ok() { sp.files.push((va, n as u64, j.name.clone())); }
                                     va
@@ -543,6 +518,9 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
     }
 }
 
+/// Pages brought in with the one a program waits for, when they lie in the same cluster.
+const READAHEAD: usize = 16;
+
 /// What the kernel task asks of the swap area on disk.
 pub enum SwapOp<'a> { Write(u32, &'a [u8]), Read(u32), Delete(u32) }
 
@@ -571,25 +549,46 @@ pub fn serve_swap(swapper: &mut dyn FnMut(SwapOp) -> Result<Vec<u8>, ()>) {
         }
     });
     reqs.sort_by_key(|r| r.2);
-    let mut cache: Option<(u32, Option<Vec<u8>>)> = None;
+    let mut cache: Option<(u32, Option<Vec<Vec<u8>>>)> = None;
     for (pid, va, c, i) in reqs {
         if cache.as_ref().map(|x| x.0) != Some(c) {
             let blob = swapper(SwapOp::Read(c)).ok();
             if blob.is_some() { swap::DISK_READS.fetch_add(1, Ordering::Relaxed); }
-            cache = Some((c, blob));
+            cache = Some((c, blob.and_then(|b| swap::decode(c, &b))));
         }
-        let data = cache.as_ref().and_then(|(_, b)| b.as_ref()).and_then(|b| swap::decode_one(c, b, i));
+        let pages = cache.as_ref().and_then(|(_, p)| p.as_ref());
+        let data = pages.and_then(|p| p.get(i as usize));
         without_interrupts(|| {
             let mut lock = SCHED.lock(); let s = &mut *lock;
+            // Room for pages nobody asked for yet, well below the point where a fault has to take pages itself.
+            let room = sysabi::USER_BUDGET_PAGES.saturating_sub(user_in_use(s) + 2 * READAHEAD as u64) as usize;
             let Some(t) = s.tasks.iter_mut().flatten().find(|t| t.pid == pid && !t.idle) else { return };
-            let r = match (&data, t.sp_mut(&mut s.spaces)) {
-                (Some(d), Some(sp)) => sp.install_page(va, c, i, d),
+            let r = match (data, t.sp_mut(&mut s.spaces)) {
+                (Some(d), Some(sp)) => {
+                    let r = sp.install_page(va, c, i, d);
+                    // The cluster is read and opened as a whole: the program's next pages in it come along, so a
+                    // walk through memory waits once per `READAHEAD` pages, not once per page.
+                    if r == 1 {
+                        for (near, k) in sp.cluster_after(va, c, READAHEAD.min(room)) {
+                            let Some(d) = pages.and_then(|p| p.get(k as usize)) else { break };
+                            if sp.install_page(near, c, k, d) != 1 { break; }
+                            swap::READ_AHEAD.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    r
+                }
                 (None, Some(sp)) => { sp.lose_page(va); 2 }
                 _ => 2,
             };
             if r != 0 { t.pagein = 0; }
         });
     }
+    // Everyone whose page came, or who waited for frames, tries again.
+    without_interrupts(|| {
+        let mut lock = SCHED.lock();
+        for t in lock.tasks.iter_mut().flatten() { if matches!(t.state, State::Paging(_)) && t.pagein == 0 { t.state = State::Ready; woke(); } }
+    });
+    flush_kick();
     // Move in-memory swap to disk.
     if swap::spill_due(now) {
         let mut batch: Vec<(u32, u64, Vec<u8>)> = Vec::new();
@@ -635,16 +634,10 @@ pub fn peek(pid: u32, addr: u64, out: &mut [u8]) -> bool {
             let Some(t) = find(&mut s.tasks, pid) else { return false };
             if t.state == State::Dead { return false; }
             let Some(sp) = t.sp(&s.spaces) else { return false };
-            while done < end {
-                let va = addr.wrapping_add(done as u64);
-                let n = ((4096 - (va & 0xFFF)) as usize).min(end - done);
-                let Some(pa) = sp.translate(va) else { return false };
-                unsafe { core::ptr::copy_nonoverlapping(pa as *const u8, out[done..].as_mut_ptr(), n) };
-                done += n;
-            }
-            true
+            sp.read_all(addr.wrapping_add(done as u64), &mut out[done..end])
         });
         if !ok { return false; }
+        done = end;
     }
     true
 }
@@ -659,16 +652,10 @@ pub fn poke(pid: u32, addr: u64, data: &[u8]) -> bool {
             let Some(t) = find(&mut s.tasks, pid) else { return false };
             if t.state == State::Dead { return false; }
             let Some(sp) = t.sp(&s.spaces) else { return false };
-            while done < end {
-                let va = addr.wrapping_add(done as u64);
-                let n = ((4096 - (va & 0xFFF)) as usize).min(end - done);
-                let Some(pa) = sp.translate_w(va) else { return false };
-                unsafe { core::ptr::copy_nonoverlapping(data[done..].as_ptr(), pa as *mut u8, n) };
-                done += n;
-            }
-            true
+            sp.write_all(addr.wrapping_add(done as u64), &data[done..end])
         });
         if !ok { return false; }
+        done = end;
     }
     true
 }
@@ -682,14 +669,11 @@ pub fn transfer(from: u32, src: u64, to: u32, dst: u64, len: usize) -> bool {
         let end = (done + COPY_CHUNK).min(len);
         let ok = without_interrupts(|| {
             let mut lock = SCHED.lock(); let s = &mut *lock;
+            let Some(from) = find(&mut s.tasks, from).filter(|t| t.state != State::Dead).and_then(|t| t.sp(&s.spaces)) else { return false };
+            let Some(to) = find(&mut s.tasks, to).filter(|t| t.state != State::Dead).and_then(|t| t.sp(&s.spaces)) else { return false };
             while done < end {
-                let (sv, dv) = (src.wrapping_add(done as u64), dst.wrapping_add(done as u64));
-                let n = ((4096 - (sv & 0xFFF)) as usize).min((4096 - (dv & 0xFFF)) as usize).min(end - done);
-                let Some(t) = find(&mut s.tasks, from).filter(|t| t.state != State::Dead) else { return false };
-                let Some(sa) = t.sp(&s.spaces).and_then(|sp| sp.translate(sv)) else { return false };
-                let Some(t) = find(&mut s.tasks, to).filter(|t| t.state != State::Dead) else { return false };
-                let Some(da) = t.sp(&s.spaces).and_then(|sp| sp.translate_w(dv)) else { return false };
-                unsafe { core::ptr::copy_nonoverlapping(sa as *const u8, da as *mut u8, n) };
+                let n = from.copy_page_to(src.wrapping_add(done as u64), to, dst.wrapping_add(done as u64), end - done);
+                if n == 0 { return false; }
                 done += n;
             }
             true

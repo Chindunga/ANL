@@ -2,15 +2,12 @@
 //! Exposes the disk to AuraFS as a 4 KiB `BlockDevice` (8 sectors per block).
 use alloc::string::String;
 use aurafs::{BlockDevice, FsError, BLOCK};
-use x86_64::instructions::port::Port;
+use crate::arch::cpu::{in16, in8 as inb, out16, out8 as outb};
 
 const SECT: usize = 512;
 const PER: u64 = (BLOCK / SECT) as u64;
 
 pub struct Ata { base: u16, ctrl: u16, sectors: u64, pub model: String }
-
-fn inb(p: u16) -> u8 { unsafe { Port::<u8>::new(p).read() } }
-fn outb(p: u16, v: u8) { unsafe { Port::<u8>::new(p).write(v) } }
 
 impl Ata {
     fn status(&self) -> u8 { inb(self.base + 7) }
@@ -42,8 +39,7 @@ impl Ata {
         if inb(base + 4) != 0 || inb(base + 5) != 0 { return None; } // ATAPI / SATA
         a.wait_drq().ok()?;
         let mut id = [0u16; 256];
-        let mut data = Port::<u16>::new(base);
-        for w in id.iter_mut() { *w = unsafe { data.read() }; }
+        for w in id.iter_mut() { *w = in16(base); }
         a.sectors = id[60] as u64 | (id[61] as u64) << 16;
         for w in &id[27..47] {
             for b in [(w >> 8) as u8, *w as u8] { a.model.push(b as char); }
@@ -76,12 +72,11 @@ impl BlockDevice for Ata {
         let blocks = (buf.len() / BLOCK) as u64;
         if blocks == 0 || blocks > 16 { return Err(FsError::Io); }
         self.setup(n * PER, (blocks * PER) as u8, 0x20)?;
-        let mut data = Port::<u16>::new(self.base);
         for s in 0..(blocks * PER) as usize {
             self.delay();
             self.wait_drq()?;
             for i in 0..SECT / 2 {
-                let w = unsafe { data.read() };
+                let w = in16(self.base);
                 let o = s * SECT + i * 2;
                 buf[o] = w as u8; buf[o + 1] = (w >> 8) as u8;
             }
@@ -90,13 +85,12 @@ impl BlockDevice for Ata {
     }
     fn write_block(&mut self, n: u64, buf: &[u8]) -> Result<(), FsError> {
         self.setup(n * PER, PER as u8, 0x30)?;
-        let mut data = Port::<u16>::new(self.base);
         for s in 0..PER as usize {
             self.delay();
             self.wait_drq()?;
             for i in 0..SECT / 2 {
                 let o = s * SECT + i * 2;
-                unsafe { data.write(buf[o] as u16 | (buf[o + 1] as u16) << 8) };
+                out16(self.base, buf[o] as u16 | (buf[o + 1] as u16) << 8);
             }
         }
         self.wait_bsy()?;

@@ -101,8 +101,13 @@ pub struct Frame {
     rip: u64, cs: u64, rflags: u64, rsp: u64, ss: u64,
 }
 
+// SAFETY: `repr(C)`, only integers, and no padding (512 + 20 * 8 = `SIGFRAME_BYTES`, asserted below).
+unsafe impl Plain for Frame {}
+
+/// `Paging`: waits (at most until the tick given) for the kernel task to bring a page in or free frames, then tries
+/// the same access or system call again. It is no wait of the program's own: signals do not cut it short.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum State { Ready, Sleeping(u64), MsgWait(u64), Futex(u64), ChanWait(u64), WaitChild(u32), Input, Call, Driver, Grow, Dead }
+enum State { Ready, Paging(u64), Sleeping(u64), MsgWait(u64), Futex(u64), ChanWait(u64), WaitChild(u32), Input, Call, Driver, Grow, Dead }
 
 struct Task {
     pid: u32, uid: u32, name: [u8; 16], user: [u8; 16],
@@ -325,6 +330,16 @@ impl Task {
     /// The address space this task runs in: its own, or its process's for a thread.
     fn sp<'a>(&self, all: &'a Spaces) -> Option<&'a Space> { all.get(self.space?) }
     fn sp_mut<'a>(&self, all: &'a mut Spaces) -> Option<&'a mut Space> { all.get_mut(self.space?) }
+    /// The registers saved when the task last stopped running. Only for a task that is on no CPU (blocked, or not
+    /// started yet): a running one has no saved frame, and `rsp` is where an older one was.
+    fn frame(&mut self) -> &mut Frame {
+        // SAFETY: `rsp` of a task that is not running points at the frame its kernel stack was left with (`switch`,
+        // `make`). The stack belongs to the task, and the scheduler lock, which every caller holds, keeps the task
+        // from running while it is borrowed.
+        unsafe { &mut *(self.rsp as *mut Frame) }
+    }
+    /// What the system call it is blocked in returns.
+    fn set_return(&mut self, v: u64) { self.frame().rax = v; }
     /// The address space it owns: None for a thread, so sums over all tasks count each space once.
     fn own<'a>(&self, all: &'a Spaces) -> Option<&'a Space> { if self.thread { None } else { self.sp(all) } }
     fn own_mut<'a>(&self, all: &'a mut Spaces) -> Option<&'a mut Space> { if self.thread { None } else { self.sp_mut(all) } }
@@ -371,7 +386,7 @@ fn queue_message(dst: &mut Task, spaces: &Spaces, from: u32, data: &[u8]) -> boo
     if let State::MsgWait(_) = dst.state {
         let (p, c) = (dst.req.0, dst.req.1);
         let r = pop_message(dst, spaces, p, c);
-        unsafe { (*(dst.rsp as *mut Frame)).rax = r; }
+        dst.set_return(r);
         if r == Errno::MsgSize.ret() { /* stays queued; the receiver's buffer was too small */ }
         dst.state = State::Ready; woke();
         if dst.service { dst.woke_tsc = rdtsc(); }
@@ -383,7 +398,7 @@ fn queue_message(dst: &mut Task, spaces: &Spaces, from: u32, data: &[u8]) -> boo
 /// Wakes a task blocked in `chan_wait` by making it issue the call again (it then finds what is ready, or
 /// blocks again until the same deadline).
 fn restart_wait(t: &mut Task) {
-    let f = unsafe { &mut *(t.rsp as *mut Frame) };
+    let f = t.frame();
     f.rax = sysabi::SYS_CHAN_WAIT;
     f.rip -= 2;
     t.state = State::Ready;
@@ -446,10 +461,7 @@ fn pop_message(t: &mut Task, spaces: &Spaces, ptr: u64, cap: u64) -> u64 {
     let n = t.mlen[slot] as usize + 4;
     let Some(sp) = t.sp(spaces) else { return Errno::Fault.ret(); };
     if (cap as usize) < n { return Errno::MsgSize.ret(); }
-    for i in 0..n {
-        let Some(a) = sp.translate_w(ptr + i as u64) else { return Errno::Fault.ret(); };
-        unsafe { *(a as *mut u8) = t.mbox[slot][i]; }
-    }
+    if !sp.write_all(ptr, &t.mbox[slot][..n]) { return Errno::Fault.ret(); }
     t.mhead = ((slot + 1) % sysabi::MSG_DEPTH) as u8;
     t.mcount -= 1;
     n as u64
@@ -457,8 +469,29 @@ fn pop_message(t: &mut Task, spaces: &Spaces, ptr: u64, cap: u64) -> u64 {
 
 // ---------------------------------------------------------------- memory budget and out-of-memory policy
 
+/// Types that any bytes are a valid value of: only integers, floats and arrays of them, no padding that matters.
+/// Control blocks a daemon keeps in its own memory are read as copies of these.
+/// # Safety
+/// Implement it only for a `repr(C)` type like that, with nothing to drop.
+pub unsafe trait Plain: Sized {}
+
+/// A value from bytes of its size (shorter input reads as zero at the end, longer input is cut).
+pub fn plain<T: Plain>(raw: &[u8]) -> T {
+    let mut v = core::mem::MaybeUninit::<T>::zeroed();
+    let n = raw.len().min(core::mem::size_of::<T>());
+    // SAFETY: at most the value's own size is written, and any bytes, zeros included, are a valid `Plain` value.
+    unsafe { core::ptr::copy_nonoverlapping(raw.as_ptr(), v.as_mut_ptr() as *mut u8, n); v.assume_init() }
+}
+
+/// A copy of the control block at `at` in process `pid`; None if that memory is not all there.
+pub fn peek_plain<T: Plain>(pid: u32, at: u64) -> Option<T> {
+    let mut raw = alloc::vec![0u8; core::mem::size_of::<T>()];
+    peek(pid, at, &mut raw).then(|| plain(&raw))
+}
+
 /// Kernel-mode landing pad for a faulting user task: ends it via the gate.
 extern "sysv64" fn fault_exit() -> ! {
+    // SAFETY: the system-call gate, asked to end this task; it does not come back here.
     loop { unsafe { core::arch::asm!("int 0x80", in("rax") SYS_END, in("rdi") -11i64 as u64) }; }
 }
 
@@ -471,6 +504,7 @@ extern "sysv64" fn fault_exit() -> ! {
 static FAULT_REGS: [[AtomicU64; 15]; MAXCPU] = [const { [const { AtomicU64::new(0) }; 15] }; MAXCPU];
 /// Called by the fault stubs with the registers they pushed.
 pub extern "sysv64" fn fault_snapshot(regs: *const [u64; 15]) {
+    // SAFETY: the stub passes the address of the fifteen registers it has just pushed on this stack.
     let regs = unsafe { &*regs };
     let slot = &FAULT_REGS[smp::cpu().min(MAXCPU - 1)];
     for (s, v) in slot.iter().zip(regs) { s.store(*v, Ordering::Relaxed); }
@@ -489,7 +523,7 @@ pub fn user_fault_code(f: &mut x86_64::structures::idt::InterruptStackFrame, kin
         let rip = f.instruction_pointer.as_u64();
         // A control-flow integrity check (KCFI) that failed: `je +2; ud2` before the indirect call.
         let cfi = kind == 6 && t.sp(&s.spaces).is_some_and(|sp| {
-            let at = |a: u64| sp.translate(a).map(|p| unsafe { *(p as *const u8) });
+            let at = |a: u64| { let mut b = [0u8; 1]; sp.read_all(a, &mut b).then_some(b[0]) };
             at(rip.wrapping_sub(2)) == Some(0x74) && at(rip.wrapping_sub(1)) == Some(0x02) && at(rip) == Some(0x0F) && at(rip + 1) == Some(0x0B)
         });
         let (kind, exit) = if cfi { (FAULT_CFI, sysabi::EXIT_CFI) } else { (kind, exit) };
@@ -500,6 +534,7 @@ pub fn user_fault_code(f: &mut x86_64::structures::idt::InterruptStackFrame, kin
         t.kstack_top
     };
     let sel = gdt::selectors();
+    // SAFETY: only a frame from ring 3 gets here; `iretq` then goes to a kernel function on this task's own, empty stack.
     unsafe {
         f.as_mut().update(|v| {
             v.instruction_pointer = x86_64::VirtAddr::new(fault_exit as usize as u64);
@@ -519,7 +554,7 @@ mod elf;
 
 impl elf::Target for Space {
     fn map(&mut self, va: u64, writable: bool, exec: bool) -> Result<(), &'static str> { self.map_user(va, writable, exec) }
-    fn write(&mut self, va: u64, data: &[u8]) -> Result<(), &'static str> { copy_in(self, va, data) }
+    fn write(&mut self, va: u64, data: &[u8]) -> Result<(), &'static str> { self.load(va, data) }
     fn writable(&mut self, va: u64, len: u64) -> bool { self.user_buffer(va, len, true) }
     fn seal(&mut self, va: u64, len: u64) { self.seal_readonly(va, len) }
 }
@@ -553,6 +588,7 @@ fn exec_into(caller: u32, new: u32, args: Vec<u8>) -> bool {
         let mut c = s.tasks[ci].take().unwrap();
         let t = s.tasks[ti].as_mut().unwrap();
         // The saved user frame: the new program's first instruction, stack, flags and clean registers.
+        // SAFETY: neither task runs (one never started, the other is stopped in `Grow`), so each `rsp` is a whole frame on its own kernel stack, and the lock is held.
         unsafe { core::ptr::copy_nonoverlapping(c.rsp as *const Frame, t.rsp as *mut Frame, 1); }
         // Threads cannot share the old space here: `exec` is refused while any live.
         let old = core::mem::replace(&mut t.space, c.space.take()).and_then(|id| s.spaces.take(id));
@@ -591,8 +627,9 @@ pub struct DrvReq { pub pid: u32, pub op: u64, pub a: u64, pub b: u64, pub c: u6
 static BOOT_UNIX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub fn set_boot_unix(now: u64) { BOOT_UNIX.store(now.saturating_sub(TICKS.load(Ordering::Relaxed) / 100), Ordering::Relaxed); update_time_page(TICKS.load(Ordering::Relaxed)); }
 
-/// Starts a thread of process `group` in that process's address space `space`.
-fn make_thread(name: &[u8; 16], uid: u32, user: &str, req: (u64, u64, u64, u64), group: u32, space: Option<SpaceId>, cr3: u64, prio: u8) -> Result<u32, String> {
+/// A kernel stack for a new task, with the frame at its top that starts the task in ring 3 at `rip` (stack `rsp`,
+/// first argument `rdi`, every other register zero). Returns (stack, top, address of the frame).
+fn user_kstack(rip: u64, rsp: u64, rdi: u64) -> Result<(Box<[u8]>, u64, u64), String> {
     let mut stack = Vec::new();
     stack.try_reserve_exact(KSTACK).map_err(|_| String::from("kernel stack allocation failed"))?;
     stack.resize(KSTACK, 0u8);
@@ -600,18 +637,23 @@ fn make_thread(name: &[u8; 16], uid: u32, user: &str, req: (u64, u64, u64, u64),
     let top = (kstack.as_mut_ptr() as u64 + KSTACK as u64) & !0xF;
     let fp = top - core::mem::size_of::<Frame>() as u64;
     let sel = gdt::selectors();
-    unsafe {
-        core::ptr::write_bytes(fp as *mut u8, 0, core::mem::size_of::<Frame>());
-        let f = &mut *(fp as *mut Frame);
-        f.fx[0] = 0x7F; f.fx[1] = 0x03;
-        f.fx[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
-        f.rip = req.0;
-        f.rdi = req.2;
-        f.cs = sel.ucode.0 as u64;
-        f.rflags = 0x202;
-        f.rsp = req.1 - 8;
-        f.ss = sel.udata.0 as u64;
-    }
+    let mut fx = [0u8; 512];
+    fx[0] = 0x7F; fx[1] = 0x03; // FCW 0x037F
+    fx[24..28].copy_from_slice(&0x1F80u32.to_le_bytes()); // MXCSR
+    let f = Frame {
+        fx, r15: 0, r14: 0, r13: 0, r12: 0, r11: 0, r10: 0, r9: 0, r8: 0,
+        rbp: 0, rdi, rsi: 0, rdx: 0, rcx: 0, rbx: 0, rax: 0,
+        rip, cs: sel.ucode.0 as u64, rflags: 0x202, rsp, ss: sel.udata.0 as u64,
+    };
+    const { assert!(core::mem::size_of::<Frame>() % 16 == 0 && KSTACK > 2 * core::mem::size_of::<Frame>()) };
+    // SAFETY: `fp` lies inside `kstack` (the assertion) at a multiple of 16, and nothing else knows the stack yet.
+    unsafe { core::ptr::write(fp as *mut Frame, f) };
+    Ok((kstack, top, fp))
+}
+
+/// Starts a thread of process `group` in that process's address space `space`.
+fn make_thread(name: &[u8; 16], uid: u32, user: &str, req: (u64, u64, u64, u64), group: u32, space: Option<SpaceId>, cr3: u64, prio: u8) -> Result<u32, String> {
+    let (kstack, top, fp) = user_kstack(req.0, req.1 - 8, req.2)?;
     without_interrupts(|| {
         let mut lock = SCHED.lock(); let s = &mut *lock;
         // The process may have ended, or been ended, since it asked.
@@ -735,7 +777,7 @@ fn core_file(t: &Task, sp: Option<&Space>) -> Vec<u8> {
     }
     let pages = all.iter().zip(&keep).filter(|(_, &k)| k).map(|(&(va, phys, w, x), _)| {
         let mut page = [0u8; 4096];
-        unsafe { core::ptr::copy_nonoverlapping(phys as *const u8, page.as_mut_ptr(), 4096) };
+        paging::read_frame(phys, 0, &mut page);
         (va, PF_R | if w { PF_W } else { 0 } | if x { PF_X } else { 0 }, page)
     });
     coredump::write(&proc_, &regs, &coredump::segments(pages))
@@ -768,7 +810,8 @@ fn crash_report(t: &Task, sp: Option<&Space>, what: &str) -> String {
     let Some(sp) = sp else { return r };
     let word = |a: u64| -> Option<u64> {
         if a & 7 != 0 || a & 0xFFF > 0xFF8 { return None; }
-        sp.translate(a).map(|p| unsafe { core::ptr::read_unaligned(p as *const u64) })
+        let mut b = [0u8; 8];
+        sp.read_all(a, &mut b).then(|| u64::from_le_bytes(b))
     };
     let _ = writeln!(r, "stack (from rsp)");
     for i in 0..CRASH_STACK_WORDS {
@@ -809,24 +852,7 @@ fn spawn_as(name: &str, elf: &[u8], uid: u32, user: &str, held: bool) -> Result<
     sp.mmap_base = paging::MMAP_START + rnd(ASLR_MMAP_BITS) * 4096;
     if let Some(tf) = time_frame() { sp.map_time_page(TIME_BASE + rnd(ASLR_TIME_BITS) * 4096, tf); }
     let stack_skew = rnd(8) * 16;
-    let mut stack = Vec::new();
-    stack.try_reserve_exact(KSTACK).map_err(|_| String::from("kernel stack allocation failed"))?;
-    stack.resize(KSTACK, 0u8);
-    let mut kstack = stack.into_boxed_slice();
-    let top = (kstack.as_mut_ptr() as u64 + KSTACK as u64) & !0xF;
-    let fp = top - core::mem::size_of::<Frame>() as u64;
-    let sel = gdt::selectors();
-    unsafe {
-        core::ptr::write_bytes(fp as *mut u8, 0, core::mem::size_of::<Frame>());
-        let f = &mut *(fp as *mut Frame);
-        f.fx[0] = 0x7F; f.fx[1] = 0x03;                 // FCW 0x037F
-        f.fx[24..28].copy_from_slice(&0x1F80u32.to_le_bytes()); // MXCSR
-        f.rip = entry;
-        f.cs = sel.ucode.0 as u64;
-        f.rflags = 0x202;
-        f.rsp = stack_top - stack_skew - 8;
-        f.ss = sel.udata.0 as u64;
-    }
+    let (kstack, top, fp) = user_kstack(entry, stack_top - stack_skew - 8, 0)?;
     let root = sp.root;
     let hbase = (aurora_crypto::rng::u64() & ((1 << ASLR_HEAP_BITS) - 1)) * 4096;
     without_interrupts(|| {
@@ -854,12 +880,8 @@ fn find(tasks: &mut [Option<Task>], pid: u32) -> Option<&mut Task> { tasks.iter_
 fn complete(t: &mut Task, spaces: &Spaces, ptr: u64, cap: u64, data: &[u8], ret: u64) {
     // Ended while the kernel task served it (`end` from another CPU or the desktop): it stays ended.
     if t.state == State::Dead { return; }
-    if let Some(sp) = t.sp(spaces) {
-        for (i, &b) in data.iter().take(cap as usize).enumerate() {
-            match sp.translate_w(ptr + i as u64) { Some(a) => unsafe { *(a as *mut u8) = b }, None => break }
-        }
-    }
-    unsafe { (*(t.rsp as *mut Frame)).rax = ret; }
+    if let Some(sp) = t.sp(spaces) { sp.write(ptr, &data[..data.len().min(cap as usize)]); }
+    t.set_return(ret);
     t.state = State::Ready; woke();
 }
 
@@ -905,11 +927,8 @@ pub fn take_calls() -> Vec<CallReq> {
         let mut v: Vec<(i64, CallReq)> = Vec::new();
         for t in s.tasks.iter_mut().flatten() {
             if t.state != State::Call || t.taken || t.on != NONE { continue; }
-            let mut data = Vec::new();
             let (ptr, len) = (t.req.0, t.req.1.min(8192));
-            if let Some(sp) = t.sp(&s.spaces) {
-                for i in 0..len { match sp.translate(ptr + i) { Some(a) => data.push(unsafe { *(a as *const u8) }), None => break } }
-            }
+            let data = t.sp(&s.spaces).and_then(|sp| sp.read_vec(ptr, len as usize)).unwrap_or_default();
             t.taken = true;
             count_wait(now, t.call_at);
             v.push((crate::iosched::rank(t.prio, t.nice, now.saturating_sub(t.call_at)), CallReq { pid: t.pid, uid: t.uid, data, token: 0 }));
@@ -938,10 +957,9 @@ pub fn take_calls_of(want: &dyn Fn(u8) -> bool, skip: u32) -> Vec<CallReq> {
             if t.state != State::Call || t.taken || t.on != NONE || t.pid == skip { continue; }
             let (ptr, len) = (t.req.0, t.req.1.min(8192));
             let Some(sp) = t.sp(&s.spaces) else { continue };
-            let Some(first) = sp.translate(ptr).map(|a| unsafe { *(a as *const u8) }) else { continue };
-            if len == 0 || !want(first) { continue; }
-            let mut data = Vec::new();
-            for i in 0..len { match sp.translate(ptr + i) { Some(a) => data.push(unsafe { *(a as *const u8) }), None => break } }
+            // Copied before it is looked at: the program's other threads may change the bytes in between.
+            let data = sp.read_vec(ptr, len as usize).unwrap_or_default();
+            if !data.first().is_some_and(|&first| want(first)) { continue; }
             t.taken = true;
             count_wait(TICKS.load(Ordering::Relaxed), t.call_at);
             v.push(CallReq { pid: t.pid, uid: t.uid, data, token: 0 });
@@ -1267,7 +1285,7 @@ pub fn list() -> Vec<String> {
         let mut v = alloc::vec![format!("\u{5}  PID  USER      STATE     CPU  CPU ms  PAGES  NAME"),];
         for t in s.tasks.iter().flatten() {
             if t.idle { continue; }
-            let st = match t.state { _ if t.stopped && t.state != State::Dead => "stopped", State::Ready if t.on != NONE => "running", State::Ready => "ready", State::Sleeping(_) => "sleeping",
+            let st = match t.state { _ if t.stopped && t.state != State::Dead => "stopped", State::Ready if t.on != NONE => "running", State::Ready => "ready", State::Paging(_) => "paging", State::Sleeping(_) => "sleeping",
                 State::Input => "input", State::MsgWait(_) | State::Futex(_) | State::ChanWait(_) | State::WaitChild(_) => "waiting", State::Call => "in call", State::Driver | State::Grow => "setup", State::Dead => "ending" };
             let pages = t.own(&s.spaces).map(|p| p.pages()).unwrap_or(0);
             let cpu = if t.on != NONE { t.on } else { t.last };
@@ -1340,7 +1358,7 @@ pub fn task_snapshot(uid: u32, admin: bool, shell: u32) -> aurora_gfx::provider:
                 pid: t.pid, name: text(&t.name), owner: text(&t.user),
                 state: match t.state {
                     State::Ready if t.on != NONE => "Running", State::Ready => "Ready", State::Sleeping(_) => "Sleeping",
-                    State::Input => "Input", State::MsgWait(_) | State::Futex(_) | State::ChanWait(_) | State::WaitChild(_) => "Waiting", State::Call => "In call", State::Driver | State::Grow => "Setup", State::Dead => "Ending",
+                    State::Input => "Input", State::Paging(_) | State::MsgWait(_) | State::Futex(_) | State::ChanWait(_) | State::WaitChild(_) => "Waiting", State::Call => "In call", State::Driver | State::Grow => "Setup", State::Dead => "Ending",
                 },
                 cpu_ms: t.ticks.saturating_mul(10), pages: t.own(&s.spaces).map(|p| p.pages() as u64).unwrap_or(0),
                 can_end: task_control(t, shell),

@@ -11,11 +11,12 @@ what AuroraOS claims and does not claim. Code: `kernel/src/iommu.rs`,
 |---|---|---|
 | Device of a ring-3 driver | Own domain. It reaches only the driver's DMA buffers (and, for display drivers, the screen buffer), mapped IOVA = physical | **Any physical memory** if the driver is allowed to start; the device is limited only by the driver's honesty and the device's correctness |
 | Driver admission | Starts only after the kernel proves DMAR coverage and installs its own domain | With a DMAR table present but no usable VT-d unit, or with no proven device scope, ring-3 driver start is refused. With no DMAR table, existing policy applies; `iommu=required` blocks selected packages |
-| Device of an in-kernel driver (ATA PIO, legacy) | Pass-through or identity: all RAM | All RAM |
-| Unbound device | Pass-through: all RAM | All RAM |
+| Device of an in-kernel driver (ATA PIO, legacy) | Blocked: these drivers move data with the CPU, and need no DMA | Bus mastering off |
+| Device without a driver | Blocked: no entry in the unit's tables, and bus mastering off | Bus mastering off (the device is trusted to honour the bit) |
+| Display device before its driver starts | Pass-through or identity: all RAM, because the firmware's picture may still be scanned out by DMA. Its own domain once a driver starts | All RAM |
 | After its driver ends | Bus mastering off and context entry cleared; further DMA is blocked and logged as a fault | Bus mastering off only |
 | Interrupt remapping | **Not used**: a device can send any MSI it is able to forge | None |
-| Tested | QEMU `intel-iommu` (`iommu` suite) | every other suite |
+| Tested | QEMU `intel-iommu` (`iommu` suite) | every other suite; an `amd-iommu` machine boots, says that it cannot use the unit, and is treated as one without (`iommu` suite) |
 
 ## What a ring-3 driver is given
 
@@ -56,6 +57,35 @@ When a driver task ends (exit, crash or `end`):
 Result: no path was found where the kernel touches a driver's buffer after it
 could be freed. The one ordering gap, in-flight DMA after bus-master off, is
 covered by the quarantine above.
+
+## Domains, invalidation and failure (reviewed 2026-12-24)
+
+- **Default deny.** The unit is switched on with tables in which nothing is allowed except the display devices
+  named above. The kernel clears the bus-master bit of every other device (bridges excepted) when it scans the
+  bus, and sets it again only when a driver is started for that device.
+- **Order of a change.** An entry is cleared, flushed from the cache, rewritten, and only then marked present, so
+  the unit never reads half of one. Then the context cache and the IOTLB are invalidated, with the write buffer
+  flushed first where the unit asks for it (RWBF). An invalidation waits for an earlier one that is still
+  pending. It counts as done only when the unit says so.
+- **Not confirmed means not finished.** While an ended driver's domain has not been confirmed gone, its memory
+  stays in quarantine and no new domain is made for the device: its next driver does not start. (Before
+  2026-12-24 the restarted driver was given the old domain.)
+- **Table pages** of an ended domain are freed after the confirmation (before, they leaked). Domain numbers stay
+  below what the unit supports (CAP.ND) and are used again only after the confirmation.
+- **After S3** remapping must come back before any driver runs. It is tried twice more; if it still fails, every
+  device's bus mastering is switched off and drivers that need confinement are refused.
+- `kselftest iommu` (test images) reads the unit's own tables back and fails if a device without a driver is open,
+  or masters the bus.
+
+## Configurations that are not supported
+
+| Configuration | What happens |
+|---|---|
+| AMD-Vi (an ACPI IVRS table) | Not used. The boot log says "this machine has an AMD IOMMU, which AuroraOS cannot use yet", and the right-hand column of the table applies |
+| Interrupt remapping | Not used on any machine. A device that masters the bus can write a forged interrupt message; drivers cannot make the kernel do it for them, since the MSI capability is protected |
+| More than one VT-d unit | One is used: the unit that covers all PCI devices if there is one (usual on Intel machines, where integrated graphics has its own), else the first. A device of another unit gets no ring-3 driver, and nothing stops its DMA but its bus-master bit |
+| VT-d present but not usable (no 3- or 4-level tables, failed start) | PCI drivers in ring 3 are refused |
+| Peer-to-peer traffic below a switch without ACS | Not seen by the unit, so not controlled |
 
 ## Shared-buffer ownership and lifetime rules
 
@@ -110,8 +140,8 @@ AuroraOS does **not** claim:
 - protection against a malicious or faulty device without an IOMMU;
 - protection against forged MSIs (no interrupt remapping);
 - malformed or inconsistent PCI bridge paths: those scopes are not accepted, and ring-3 driver admission remains fail-closed;
-- protection against DMA by devices of in-kernel drivers or unbound devices
-  (they stay in pass-through);
+- protection against a display device before its driver starts (it stays in pass-through);
+- that a device without an IOMMU honours a cleared bus-master bit;
 - protection before the kernel takes over (firmware and boot-time DMA);
 - isolation of peer-to-peer traffic below a PCIe switch without ACS.
 
@@ -121,13 +151,12 @@ AuroraOS does **not** claim:
 |---|---|---|
 | No AMD-Vi support | R-04 | Driver for AMD IOMMU |
 | No interrupt remapping | C1 on hostile devices | Enable IR in VT-d |
-| Unbound devices in pass-through | C1 on hostile devices | Default-deny domain for unbound devices |
+| Unbound devices in pass-through | C1 on hostile devices | **Done 2026-12-24:** blocked. What is left is the display device before its driver starts |
 | No policy refused a DMA driver when no IOMMU is present | R-04 | **Done 2026-12-16 for driver packages:** `iommu=required` in `/system/drivers/dma-policy` (admin only) keeps network and display packages off without an IOMMU (QEMU tested, `iommu` suite). Built-in storage, USB and sound drivers still start: the machine must boot |
-| Domain page tables of an ended driver are not freed (bounded by 3 restarts per device) | minor leak | Free them after a confirmed block |
 | PCI bridge path resolution depends on live firmware bus numbering | malformed or inconsistent paths may prevent a device from starting | Add platform tests for multi-hop and nested bridge scopes; keep unresolved paths fail-closed |
 | IOMMU invalidation failure during a failed DMA grant | backing allocation could still be reachable through stale IOTLB state | Keep the allocation pinned; retry/block the device before releasing it (implemented fail-safe) |
 | Firmware advertises DMAR but VT-d cannot initialize | unrestricted DMA fallback could bypass the advertised protection | Refuse PCI ring-3 driver admission (implemented fail-closed) |
-| One remapping unit only | multi-unit platforms unprotected | Parse every DRHD |
+| One remapping unit only | Devices of the other units (usually only integrated graphics) are unprotected | Program every unit. Until 2026-12-24 the *first* unit was taken, so on such a machine storage and network drivers would have been refused |
 
 
 DMA allocation addresses use a monotonic per-address-space cursor. Mailbox registration validates the requested span against one live allocation, not merely the aggregate byte count, so a failed grant or reclaimed hole cannot authorize an adjacent or stale buffer.

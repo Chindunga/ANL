@@ -53,14 +53,13 @@ pub struct UserBlock {
 }
 
 pub fn rd32_at(b: u64, o: usize) -> u32 { rd32(b, o) }
-fn rd32(b: u64, o: usize) -> u32 { unsafe { core::ptr::read_volatile((b + o as u64) as *const u32) } }
-fn wr32(b: u64, o: usize, v: u32) { unsafe { core::ptr::write_volatile((b + o as u64) as *mut u32, v) } }
+use crate::drivers::mmio::{self, rd32, wr32};
 fn rd64(b: u64, o: usize) -> u64 { rd32(b, o) as u64 | (rd32(b, o + 4) as u64) << 32 }
 fn wr64(b: u64, o: usize, v: u64) { wr32(b, o, v as u32); wr32(b, o + 4, (v >> 32) as u32); }
 
 /// Printable ASCII only, trimmed.
 fn text(b: u64, o: usize, len: usize) -> String {
-    let s: String = (0..len).map(|i| unsafe { core::ptr::read_volatile((b + (o + i) as u64) as *const u8) })
+    let s: String = mmio::bytes(b, o, len).into_iter()
         .map(|c| if (0x20..0x7F).contains(&c) { c as char } else { ' ' }).collect();
     String::from(s.trim())
 }
@@ -142,7 +141,7 @@ impl UserBlock {
             wr64(b, O_LBA, lba);
             wr64(b, O_COUNT, count);
             wr32(b, O_STATUS, u32::MAX);
-            if let Some(d) = put { unsafe { core::ptr::copy_nonoverlapping(d.as_ptr(), (b + DATA_AT as u64) as *mut u8, d.len().min(DATA_BYTES)) } }
+            if let Some(d) = put { mmio::put(b, DATA_AT, &d[..d.len().min(DATA_BYTES)]); }
             fence(Ordering::SeqCst);
             let next = seq.wrapping_add(1);
             wr32(b, O_SEQ, next);
@@ -272,9 +271,7 @@ impl BlockDevice for UserBlock {
         if count == 0 || count > self.max || buf.len() % BLOCK != 0 { return Err(FsError::Io); }
         self.check(n, count as u64)?;
         let len = buf.len();
-        self.request(OP_READ, n, count as u64, None, Some(&mut |data, _| unsafe {
-            core::ptr::copy_nonoverlapping(data as *const u8, buf.as_mut_ptr(), len)
-        }))
+        self.request(OP_READ, n, count as u64, None, Some(&mut |data, _| mmio::get(data, 0, &mut buf[..len])))
     }
     fn discard(&mut self, n: u64, count: u64) -> Result<(), FsError> {
         if !self.trim { return Err(FsError::Unsupported); }
@@ -293,7 +290,7 @@ impl BlockDevice for UserBlock {
         let mut lines = Vec::new();
         let r = self.request(OP_SMART, 0, 0, None, Some(&mut |data, len| {
             let len = (len as usize).min(DATA_BYTES).min(16 * 1024);
-            let raw: Vec<u8> = (0..len).map(|i| unsafe { core::ptr::read_volatile((data + i as u64) as *const u8) }).collect();
+            let raw = mmio::bytes(data, 0, len);
             for l in raw.split(|&c| c == b'\n').filter(|l| !l.is_empty()).take(64) {
                 lines.push(l.iter().take(160).map(|&c| if (0x20..0x7F).contains(&c) { c as char } else { '?' }).collect());
             }

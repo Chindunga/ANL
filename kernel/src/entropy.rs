@@ -19,7 +19,7 @@ static READY: AtomicBool = AtomicBool::new(false);
 pub const BOOT_SAMPLES: u64 = 8192;
 
 #[inline]
-pub fn tsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
+pub fn tsc() -> u64 { crate::arch::cpu::rdtsc() }
 
 /// Stirs one event into the pool: the time stamp counter now and `data`. Lock-free.
 #[inline]
@@ -32,8 +32,7 @@ pub fn add(data: u64) {
 /// CPU timing jitter: times `rounds` short memory walks whose duration varies with caches, branch prediction,
 /// the TLB, interrupts and (under emulation) the host, and stirs each duration in.
 pub fn jitter(rounds: u64) {
-    static mut BUF: [u64; 512] = [0; 512];
-    let buf = unsafe { &mut *core::ptr::addr_of_mut!(BUF) };
+    let mut buf = [0u64; 512];
     let mut x = tsc() | 1;
     for r in 0..rounds {
         let t0 = tsc();

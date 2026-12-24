@@ -10,8 +10,10 @@ pub fn init() {
     IDT.call_once(|| {
         let mut idt = InterruptDescriptorTable::new();
         idt.breakpoint.set_handler_fn(breakpoint);
+        // SAFETY: the task segment has a stack at this index (`gdt`).
         unsafe { idt.double_fault.set_handler_fn(double_fault).set_stack_index(super::gdt::DOUBLE_FAULT_IST); }
         // Faults go through stubs that keep a user program's general registers for its crash report first.
+        // SAFETY: each stub has the entry layout its vector needs (`snap!` below: with an error code or without).
         unsafe {
             idt.page_fault.set_handler_addr(x86_64::VirtAddr::new(snap_page_fault as *const () as u64));
             idt.general_protection_fault.set_handler_addr(x86_64::VirtAddr::new(snap_gp_fault as *const () as u64));
@@ -19,10 +21,14 @@ pub fn init() {
             idt.divide_error.set_handler_addr(x86_64::VirtAddr::new(snap_divide_error as *const () as u64));
         }
         // Timer and syscall gate use assembly stubs that can switch tasks.
+        // SAFETY: the stubs save the whole register frame and leave through `iretq` (`proc::scheduler`); only the
+        // system-call gate may be raised from ring 3.
         unsafe {
             idt[super::pic::OFFSET].set_handler_addr(x86_64::VirtAddr::new(crate::proc::timer_entry()));
             idt[0x80].set_handler_addr(x86_64::VirtAddr::new(crate::proc::syscall_entry()))
                 .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
+            // Ring 0 only (a program that raises it gets a protection fault): the page-fault handler's sleep.
+            idt[0x81].set_handler_addr(x86_64::VirtAddr::new(crate::proc::page_wait_entry()));
         }
         idt[super::pic::OFFSET + 1].set_handler_fn(keyboard);
         for v in (super::pic::OFFSET + 2)..(super::pic::OFFSET + 16) { idt[v].set_handler_fn(spurious); }
@@ -30,9 +36,11 @@ pub fn init() {
         crate::uirq::install(&mut idt);
         idt[super::pic::OFFSET + 12].set_handler_fn(mouse);
         // Local APIC: per-CPU scheduler timer on the APs, and the spurious vector.
+        // SAFETY: as the timer's stub above.
         unsafe { idt[crate::smp::TIMER_VECTOR].set_handler_addr(x86_64::VirtAddr::new(crate::proc::apic_timer_entry())); }
         idt[crate::smp::SPURIOUS_VECTOR].set_handler_fn(apic_spurious);
         idt[crate::smp::FLUSH_VECTOR].set_handler_fn(flush_ipi);
+        // SAFETY: as the timer's stub above.
         unsafe { idt[crate::smp::RESCHED_VECTOR].set_handler_addr(x86_64::VirtAddr::new(crate::proc::resched_entry())); }
         idt
     }).load();
@@ -86,6 +94,7 @@ extern "x86-interrupt" fn page_fault(mut f: InterruptStackFrame, e: PageFaultErr
     let addr = x86_64::registers::control::Cr2::read_raw();
     match crate::proc::demand_fault(&f, addr, e) {
         crate::proc::Resolved::Handled => return,
+        crate::proc::Resolved::Wait => { crate::proc::page_wait(); return; }
         crate::proc::Resolved::Oom => { if crate::proc::user_fault_code(&mut f, 14, addr, -23) { return; } }
         crate::proc::Resolved::NotMine => {}
     }
@@ -104,6 +113,7 @@ extern "x86-interrupt" fn invalid_opcode(mut f: InterruptStackFrame) {
     if crate::proc::user_fault(&mut f, 6, 0) { return; }
     let rip = f.instruction_pointer.as_u64();
     // A failed KCFI check in the kernel: `je +2; ud2` right before an indirect call.
+    // SAFETY: the bytes around an instruction the CPU has just fetched in ring 0: mapped kernel code.
     let at = |a: u64| unsafe { core::ptr::read_volatile(a as *const u8) };
     if at(rip - 2) == 0x74 && at(rip - 1) == 0x02 && at(rip) == 0x0F && at(rip + 1) == 0x0B {
         panic!("kernel control-flow integrity violation at {:#x}: an indirect call to a function of the wrong type", rip);

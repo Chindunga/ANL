@@ -51,11 +51,10 @@ fn now_ms() -> u64 { crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10 }
 
 fn image() -> Option<&'static [u8]> { crate::PROGRAMS.iter().find(|(n, _)| *n == "fsd").map(|(_, i)| *i) }
 
+// SAFETY: `repr(C)`, only integers, floats and byte arrays.
+unsafe impl proc::Plain for Ctl {}
 fn read_ctl(pid: u32, at: u64) -> Option<Ctl> {
-    let mut raw = [0u8; core::mem::size_of::<Ctl>()];
-    if !proc::peek(pid, at, &mut raw) { return None; }
-    // Every bit pattern is a valid Ctl: it holds only integers and byte arrays.
-    let c: Ctl = unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const Ctl) };
+    let c: Ctl = proc::peek_plain(pid, at)?;
     (c.magic == ipc::MAGIC && c.version == ipc::VERSION).then_some(c)
 }
 

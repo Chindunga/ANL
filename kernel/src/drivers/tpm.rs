@@ -19,7 +19,7 @@ const STS_DATA: u32 = 0x10;
 /// MMIO reads to wait for a step; each read leaves the CPU, so this is seconds, enough for key generation.
 const PATIENCE: u64 = 20_000_000;
 
-fn w8(a: u64, v: u8) { unsafe { core::ptr::write_volatile(a as *mut u8, v) } }
+use super::mmio::w8;
 
 pub struct Tis { pub vendor: u16, pub device: u16 }
 

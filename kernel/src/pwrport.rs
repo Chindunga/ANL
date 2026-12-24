@@ -158,11 +158,12 @@ static PORT: crate::klock::Mutex<Port> = crate::klock::outer(Port {
 
 fn image() -> Option<&'static [u8]> { crate::PROGRAMS.iter().find(|(n, _)| *n == "powerd").map(|(_, i)| *i) }
 
+// SAFETY: `repr(C)`, only integers, floats and byte arrays.
+unsafe impl proc::Plain for Ctl {}
+// SAFETY: as `Ctl`.
+unsafe impl proc::Plain for Out {}
 fn read_ctl(pid: u32, at: u64) -> Option<Ctl> {
-    let mut raw = [0u8; core::mem::size_of::<Ctl>()];
-    if !proc::peek(pid, at, &mut raw) { return None; }
-    // Every bit pattern is a valid Ctl: it holds only integers.
-    let c: Ctl = unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const Ctl) };
+    let c: Ctl = proc::peek_plain(pid, at)?;
     (c.magic == ipc::MAGIC && (ipc::MIN_VERSION..=ipc::VERSION).contains(&c.version)).then_some(c)
 }
 
@@ -207,6 +208,7 @@ impl Port {
         if self.pid == 0 { return false; }
         let Some(c) = read_ctl(self.pid, self.ctl) else { return false };
         if self.ev_wr.wrapping_sub(c.ev_rd) >= ipc::SLOTS as u32 { return false; }
+        // SAFETY: `Event` is `repr(C)` integers without padding, and `transmute` checks the size.
         let raw: [u8; ipc::EVENT_BYTES] = unsafe { core::mem::transmute(e) };
         if !proc::poke(self.pid, c.ev_addr + ((self.ev_wr as usize % ipc::SLOTS) * ipc::EVENT_BYTES) as u64, &raw) { return false; }
         core::sync::atomic::fence(Ordering::SeqCst);
@@ -558,8 +560,8 @@ pub fn poll(s: &mut Sess, last_input_ms: u64) -> Option<Plan> {
         let mut raw = [0u8; ipc::OUT_BYTES];
         if !proc::peek(p.pid, c.out_addr + ((p.out_rd as usize % ipc::SLOTS) * ipc::OUT_BYTES) as u64, &mut raw) { p.lost("unmapped its answer ring"); return None; }
         p.out_rd = p.out_rd.wrapping_add(1);
-        // Every bit pattern is a valid Out; each field is checked before use.
-        let o: Out = unsafe { core::mem::transmute(raw) };
+        // Each field is checked before use.
+        let o: Out = proc::plain(&raw);
         match o.kind {
             ipc::OUT_ALLOW | ipc::OUT_DENY => {
                 let matches = p.sleep.as_ref().is_some_and(|sl| sl.token == o.token);

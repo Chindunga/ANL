@@ -12,7 +12,9 @@ static DISK_WRITE_BYTES: AtomicU64 = AtomicU64::new(0);
 static DISK_WRITES: AtomicU64 = AtomicU64::new(0);
 
 fn stamp() -> u64 {
-    unsafe { core::arch::x86_64::_mm_lfence(); core::arch::x86_64::_rdtsc() }
+    // SAFETY: a fence, which every x86-64 CPU has.
+    unsafe { core::arch::x86_64::_mm_lfence() };
+    crate::arch::cpu::rdtsc()
 }
 
 /// The first interrupt ends CPU 0's idle interval before it can switch tasks. No halt if the doorbell rang since

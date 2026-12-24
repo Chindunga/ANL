@@ -24,8 +24,7 @@ pub const CARD_PAGES: usize = PAGES - 1;
 /// How long a command may take (stop resets the stream and clears 512 KiB).
 const COMMAND_TICKS: u64 = 100;
 
-fn rd32(b: u64, o: usize) -> u32 { unsafe { core::ptr::read_volatile((b + o as u64) as *const u32) } }
-fn wr32(b: u64, o: usize, v: u32) { unsafe { core::ptr::write_volatile((b + o as u64) as *mut u32, v) } }
+use crate::drivers::mmio::{self, rd32, wr32};
 
 /// The driver reported it is serving (set up, or found nothing to set up).
 pub fn ready() -> bool { crate::udrv::snd_with(|b, _| rd32(b, O_MAGIC) == MAGIC && rd32(b, O_READY) == 1).unwrap_or(false) }
@@ -71,7 +70,7 @@ impl Hda {
             let pin = rd32(b, O_PIN);
             let stream = rd32(b, O_STREAM) as usize;
             let len = (rd32(b, O_LOG_LEN) as usize).min(LOG_BYTES);
-            let text: String = (0..len).map(|i| unsafe { core::ptr::read_volatile((b + (LOG_AT + i) as u64) as *const u8) })
+            let text: String = mmio::bytes(b, LOG_AT, len).into_iter()
                 .map(|c| if c == b'\n' || (0x20..0x7F).contains(&c) { c as char } else { '?' }).collect();
             (pid, pin, stream, rd32(b, O_CODEC), text, rd32(b, O_CAP_PIN), rd32(b, O_CAP_STREAM) as usize)
         });
@@ -198,6 +197,7 @@ impl Hda {
         let free = (pages.min(PAGES - 1) as u64 * 4096).saturating_sub(self.written - self.played_bytes);
         let mut left = (free / 4096) as usize;
         let mut tmp = [0i16; 2048];
+        let mut raw = [0u8; 4096];
         while self.skip > 0 {
             let n = (self.skip as usize / 2).min(tmp.len());
             if src(&mut tmp[..n]) == 0 { self.skip = 0; break; }
@@ -211,7 +211,8 @@ impl Hda {
             let me = self.pid;
             let ok = crate::udrv::snd_with(|b, pid| {
                 if pid != me { return false; }
-                unsafe { core::ptr::copy_nonoverlapping(tmp.as_ptr() as *const u8, (b + (RING_AT + page * 4096) as u64) as *mut u8, 4096) };
+                for (k, s) in tmp.iter().enumerate() { raw[k * 2..k * 2 + 2].copy_from_slice(&s.to_le_bytes()); }
+                mmio::put(b, RING_AT + page * 4096, &raw);
                 true
             }).unwrap_or(false);
             if !ok { return; }
@@ -283,7 +284,7 @@ impl Hda {
             fence(Ordering::SeqCst);
             for i in 0..n {
                 let o = CAP_RING_AT + ((cap_pos + i) % CAP_RING_BYTES as u32) as usize;
-                out.push(unsafe { core::ptr::read_volatile((b + o as u64) as *const u8) });
+                out.push(mmio::rd8(b, o));
             }
             Some(pos)
         }).flatten();

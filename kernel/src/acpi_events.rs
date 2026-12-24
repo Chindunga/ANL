@@ -12,7 +12,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use crate::klock::Mutex;
-use x86_64::instructions::port::Port;
+use crate::arch::cpu::{in16, in8, out16, out8};
 
 const PWRBTN: u16 = 1 << 8;
 const SLPBTN: u16 = 1 << 9;
@@ -25,10 +25,6 @@ struct Regs { sts: u16, gpe: u16, gpe_half: u16, buttons: u16 }
 static REGS: Mutex<Option<Regs>> = Mutex::new(None);
 static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-fn in8(p: u16) -> u8 { unsafe { Port::<u8>::new(p).read() } }
-fn out8(p: u16, v: u8) { unsafe { Port::<u8>::new(p).write(v) } }
-fn in16(p: u16) -> u16 { unsafe { Port::<u16>::new(p).read() } }
-fn out16(p: u16, v: u16) { unsafe { Port::<u16>::new(p).write(v) } }
 
 /// Switches to ACPI mode and enables the fixed button events. Returns the boot log line.
 pub fn init(a: &Acpi) -> String {

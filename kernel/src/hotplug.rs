@@ -88,10 +88,9 @@ impl Slot {
         Some((id as u16, (id >> 16) as u16, (c >> 24) as u8, (c >> 16) as u8, (c >> 8) as u8))
     }
 
-    /// Gives BAR 0 of the device in the slot an address inside the port's memory window and turns decoding
-    /// and bus mastering on. Returns (address, length).
     /// Places every memory BAR of the device in the slot (function 0) in the port's memory window, one after the
-    /// other at its natural alignment, and turns on memory decoding and bus mastering (I/O BARs stay off).
+    /// other at its natural alignment, and turns on memory decoding (I/O BARs stay off; bus mastering
+    /// waits for the driver).
     /// Returns (BAR index, address, length) of each, or None if a BAR does not fit.
     pub fn assign_memory(&self) -> Option<Vec<(usize, u64, u64)>> {
         let (b, f) = (self.sec, 0u8);
@@ -131,12 +130,14 @@ impl Slot {
             i += if wide { 2 } else { 1 };
         }
         if out.is_empty() { return None; }
-        pci::write32(b, 0, f, 0x04, (cmd & 0xFFFF & !0x1) | 0x02 | 0x04 | 0x400);
+        pci::write32(b, 0, f, 0x04, (cmd & 0xFFFF & !0x5) | 0x02 | 0x400);
         let pc = pci::read32(self.bus, self.dev, self.func, 0x04);
         pci::write32(self.bus, self.dev, self.func, 0x04, (pc & 0xFFFF) | 0x02 | 0x04);
         Some(out)
     }
 
+    /// Gives BAR 0 of the device in the slot an address inside the port's memory window and turns decoding on
+    /// (bus mastering waits for the driver). Returns (address, length).
     pub fn assign_bar0(&self) -> Option<(u64, u64)> {
         let (b, f) = (self.sec, 0u8);
         let lo = pci::read32(b, 0, f, 0x10);
@@ -163,7 +164,7 @@ impl Slot {
         if limit <= base || at + len - 1 > limit || (!wide && at + len > 1 << 32) { return None; }
         pci::write32(b, 0, f, 0x10, at as u32 | (lo & 0xF));
         if wide { pci::write32(b, 0, f, 0x14, (at >> 32) as u32); }
-        pci::write32(b, 0, f, 0x04, (cmd & 0xFFFF) | 0x02 | 0x04 | 0x400);
+        pci::write32(b, 0, f, 0x04, (cmd & 0xFFFF & !0x4) | 0x02 | 0x400);
         // The port forwards memory requests and lets the device master.
         let pc = pci::read32(self.bus, self.dev, self.func, 0x04);
         pci::write32(self.bus, self.dev, self.func, 0x04, (pc & 0xFFFF) | 0x02 | 0x04);

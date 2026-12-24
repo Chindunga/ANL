@@ -28,17 +28,17 @@ pub(super) fn pi_boost(s: &mut Sched) {
 pub(super) fn pi_owner_gone(s: &mut Sched, pid: u32) {
     for t in s.tasks.iter_mut().flatten() {
         if matches!(t.state, State::Futex(_)) && t.req.1 == 1 && t.req.2 == pid as u64 && t.on == NONE {
-            unsafe { (*(t.rsp as *mut Frame)).rax = 1; }
+            t.set_return(1);
             t.state = State::Ready; t.cuntil = 0; woke();
         }
     }
 }
 
-/// Kernel address of the futex word at `addr` (4-byte aligned, so it lies in one page). With `write`, the program
-/// itself must be able to write there: a copy-on-write page is copied first, and a read-only one is refused.
-pub(super) fn futex_word(sp: &mut Space, addr: u64, write: bool) -> Option<u64> {
+/// The futex word at `addr` (4-byte aligned, so it lies in one page). With `write`, the program itself must be able
+/// to write there: a copy-on-write page is copied first, and a read-only one is refused.
+fn futex_word(sp: &mut Space, addr: u64, write: bool) -> Option<&AtomicU32> {
     if !sp.user_buffer(addr, 4, write) { return None; }
-    if write { sp.translate_w(addr) } else { sp.translate(addr) }
+    sp.word(addr, write)
 }
 
 /// `SYS_FUTEX`: wait, wake, and the priority-inheritance lock and unlock (ABI 1.13). Returns the stack to run on.
@@ -50,7 +50,7 @@ pub(super) fn sys_futex(s: &mut Sched, cpu: usize, cur: usize, f: &mut Frame, rs
         sysabi::FUTEX_WAIT => {
             if addr & 3 != 0 { f.rax = Errno::Inval.ret(); return rsp; }
             let Some(a) = s.tasks[cur].as_mut().unwrap().sp_mut(&mut s.spaces).and_then(|sp| futex_word(sp, addr, false)) else { f.rax = Errno::Fault.ret(); return rsp; };
-            if unsafe { *(a as *const u32) } != val as u32 || to == 0 { f.rax = Errno::Again.ret(); return rsp; }
+            if a.load(Ordering::SeqCst) != val as u32 || to == 0 { f.rax = Errno::Again.ret(); return rsp; }
             let until = if to == sysabi::WAIT_FOREVER { u64::MAX } else { TICKS.load(Ordering::Relaxed).saturating_add(to.div_ceil(10).max(1)) };
             let t = s.tasks[cur].as_mut().unwrap();
             t.req = (addr, 0, 0, 0);
@@ -64,7 +64,7 @@ pub(super) fn sys_futex(s: &mut Sched, cpu: usize, cur: usize, f: &mut Frame, rs
             for t in s.tasks.iter_mut().flatten() {
                 if left == 0 { break; }
                 if matches!(t.state, State::Futex(_)) && t.cr3 == cr3 && t.req.0 == addr && t.req.1 == 0 && t.on == NONE {
-                    unsafe { (*(t.rsp as *mut Frame)).rax = 0; }
+                    t.set_return(0);
                     t.state = State::Ready; woke();
                     left -= 1; woken += 1;
                 }
@@ -74,10 +74,14 @@ pub(super) fn sys_futex(s: &mut Sched, cpu: usize, cur: usize, f: &mut Frame, rs
         }
         sysabi::FUTEX_LOCK_PI => {
             if addr & 3 != 0 { f.rax = Errno::Inval.ret(); return rsp; }
-            let Some(a) = s.tasks[cur].as_mut().unwrap().sp_mut(&mut s.spaces).and_then(|sp| futex_word(sp, addr, true)) else { f.rax = Errno::Fault.ret(); return rsp; };
-            let w = unsafe { &*(a as *const AtomicU32) };
+            let Some(w) = s.tasks[cur].as_mut().unwrap().sp_mut(&mut s.spaces).and_then(|sp| futex_word(sp, addr, true)) else { f.rax = Errno::Fault.ret(); return rsp; };
             let me = pid as u32 & sysabi::FUTEX_TID_MASK;
+            // The word is the program's: another of its threads could change it without end and keep the kernel here
+            // with the scheduler lock held, so there is a limit.
+            let mut tries = 0;
             let owner = loop {
+                tries += 1;
+                if tries > 64 { f.rax = Errno::Again.ret(); return rsp; }
                 let v = w.load(Ordering::SeqCst);
                 let o = v & sysabi::FUTEX_TID_MASK;
                 if o == me { f.rax = Errno::Inval.ret(); return rsp; }
@@ -101,8 +105,7 @@ pub(super) fn sys_futex(s: &mut Sched, cpu: usize, cur: usize, f: &mut Frame, rs
         }
         sysabi::FUTEX_UNLOCK_PI => {
             if addr & 3 != 0 { f.rax = Errno::Inval.ret(); return rsp; }
-            let Some(a) = s.tasks[cur].as_mut().unwrap().sp_mut(&mut s.spaces).and_then(|sp| futex_word(sp, addr, true)) else { f.rax = Errno::Fault.ret(); return rsp; };
-            let w = unsafe { &*(a as *const AtomicU32) };
+            let Some(w) = s.tasks[cur].as_mut().unwrap().sp_mut(&mut s.spaces).and_then(|sp| futex_word(sp, addr, true)) else { f.rax = Errno::Fault.ret(); return rsp; };
             let me = pid as u32 & sysabi::FUTEX_TID_MASK;
             if w.load(Ordering::SeqCst) & sysabi::FUTEX_TID_MASK != me { f.rax = Errno::Perm.ret(); return rsp; }
             // The waiter of the highest class (then the longest waiting) gets the lock directly.
@@ -117,7 +120,7 @@ pub(super) fn sys_futex(s: &mut Sched, cpu: usize, cur: usize, f: &mut Frame, rs
                     w.store(np & sysabi::FUTEX_TID_MASK | if count > 1 { sysabi::FUTEX_WAITERS } else { 0 }, Ordering::SeqCst);
                     for t in s.tasks.iter_mut().flatten() { if waiting(t) { t.req.2 = np as u64; } }
                     let t = s.tasks[i].as_mut().unwrap();
-                    unsafe { (*(t.rsp as *mut Frame)).rax = 0; }
+                    t.set_return(0);
                     t.state = State::Ready; t.cuntil = 0; woke();
                 }
             }

@@ -8,9 +8,7 @@
 use crate::proc::sysabi::usb::*;
 use core::sync::atomic::{fence, Ordering};
 
-fn rd32(b: u64, o: usize) -> u32 { unsafe { core::ptr::read_volatile((b + o as u64) as *const u32) } }
-fn wr32(b: u64, o: usize, v: u32) { unsafe { core::ptr::write_volatile((b + o as u64) as *mut u32, v) } }
-fn rd8(b: u64, o: usize) -> u8 { unsafe { core::ptr::read_volatile((b + o as u64) as *const u8) } }
+use crate::drivers::mmio::{rd32, wr32, rd8};
 
 /// Whether the driver has registered its mailbox and set the controller up.
 pub fn ready() -> bool {

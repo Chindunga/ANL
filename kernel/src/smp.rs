@@ -103,9 +103,9 @@ pub static TIMER_COUNT: AtomicU32 = AtomicU32::new(0);
 pub static TRAMPOLINE: AtomicU64 = AtomicU64::new(0);
 pub static WAKE_PAGE: AtomicU64 = AtomicU64::new(0);
 
-fn reg(off: u64) -> *mut u32 { (LAPIC.load(Ordering::Relaxed) + off) as *mut u32 }
-pub fn lapic_read(off: u64) -> u32 { unsafe { core::ptr::read_volatile(reg(off)) } }
-pub fn lapic_write(off: u64, v: u32) { unsafe { core::ptr::write_volatile(reg(off), v) } }
+fn reg(off: u64) -> u64 { LAPIC.load(Ordering::Relaxed) + off }
+pub fn lapic_read(off: u64) -> u32 { crate::drivers::mmio::r32(reg(off)) }
+pub fn lapic_write(off: u64, v: u32) { crate::drivers::mmio::w32(reg(off), v) }
 pub fn lapic_id() -> u32 { lapic_read(0x20) >> 24 }
 pub fn eoi() { lapic_write(0xB0, 0); }
 
@@ -197,11 +197,13 @@ unsafe extern "C" {
     static aurora_tramp_data: u8;
 }
 
-fn off(sym: *const u8) -> u64 { sym as u64 - unsafe { &aurora_tramp_start as *const u8 as u64 } }
+fn off(sym: *const u8) -> u64 { sym as u64 - &raw const aurora_tramp_start as u64 }
 
 /// Copies the trampoline to `page` and fills in its parameters.
 /// `cr3` must be below 4 GiB (true for the identity-mapped kernel tables).
 pub fn install_trampoline(page: u64, cr3: u64, stack: u64, arg: u64, entry: u64) {
+    // SAFETY: `page` is a page below 1 MiB that boot set aside for this, identity mapped; the trampoline is shorter
+    // than a page, and its parameters lie inside it.
     unsafe {
         let src = &aurora_tramp_start as *const u8;
         let len = &aurora_tramp_end as *const u8 as u64 - src as u64;

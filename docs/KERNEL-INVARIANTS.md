@@ -106,21 +106,30 @@ record the new process.
 
 ## 2. User memory
 
-- The kernel never dereferences a user virtual address. `copy_in`,
-  `copy_out` and `user_bytes` translate each address through the process's
-  page tables and access the physical frame (identity mapped). A missing page
-  makes the call fail with `Fault`; it never page-faults in ring 0.
+- The kernel never dereferences a user virtual address. All access goes
+  through a few methods of `Space` (`paging.rs`): `read`, `read_all`,
+  `read_vec`, `write`, `write_all`, `word` (a futex word, as an atomic),
+  `mailbox` and `load` (the ELF loader). They translate page by page through
+  the process's page tables and copy to or from the frame (identity mapped). A
+  missing page makes the call fail with `Fault`; it never page-faults in ring
+  0. Since 2026-12-24 `translate` and `translate_w` are private to `paging.rs`,
+  so no other file can turn a user address into a kernel pointer.
+- What is read is a **copy**, and checks are made on the copy: another thread
+  may change the original at any time. Only `word` gives a reference, to an
+  `AtomicU32`.
 - `Space::user_buffer` fills untouched mmap pages and brings swapped pages
   back before a call uses a buffer. It needs SCHED held. Every caller is in the
   syscall gate.
-- Byte-at-a-time translation in `copy_in`/`copy_out` is correct but slow.
-  Translating per page is a safe optimisation.
+- `user_buffer` looks up swapped pages from the list of them, so its cost is
+  bounded by what the process has swapped out and not by the length a program
+  names (before 2026-12-24 a huge length was walked page by page with SCHED
+  held).
 
 - **Invariant U-1:** the kernel writes to user memory only where the program
   itself may write. Every write goes through `user_buffer(.., true)` and then
   `translate_w`, which needs the writable bit at every level; `translate`
   checks only that the page is present and the program's. The one exception is
-  the ELF loader's `copy_in`, which fills a new space before it first runs.
+  the ELF loader's `load`, which fills a new space before it first runs.
 - **Fixed 2026-12-24 (futexes):** `FUTEX_LOCK_PI` and `FUTEX_UNLOCK_PI` used
   `translate` and then wrote the lock word. A program could so change its
   read-only pages, the clock page every process shares, and a shared object it
@@ -134,6 +143,40 @@ record the new process.
   driver's own DMA memory, now use `translate_w` too. Verified by `uaccess`
   (every such call given a read-only page) and `filemap`, in the `uaccess`
   and process suites; both failed on the old kernel.
+
+### A page that is not there yet
+
+A task that touches a page swapped out to disk, or that finds no free frame,
+is put to sleep (`State::Paging`) and tries the same access again when the
+kernel task has brought pages in, or at the latest at the tick it gave. The
+page-fault handler does this with `int 0x81`, a gate only ring 0 may raise: it
+saves a second frame on the task's own kernel stack, and the handler returns
+through it. So **the fault handler must hold no lock when it calls
+`page_wait`**. Signals do not cut this wait short, since it is no wait of the
+program's own. Before 2026-12-24 the handler returned at once and the program
+faulted in a loop until the page came (risk R-18).
+
+### Unsafe code
+
+Since 2026-12-24 every `unsafe` block in the kernel carries a `// SAFETY:`
+comment that says why it is sound, and the kernel does not compile under
+clippy without one (`#![deny(clippy::undocumented_unsafe_blocks)]`; CI, "Host
+tests"). The review went through every block: 266 before, 113 after, because
+shared helpers took over the repeated ones, so that each kind of raw access is
+argued once:
+
+| Helper | For | Contract |
+|---|---|---|
+| `arch::cpu` | time stamp counter, control and model-specific registers, port I/O | Ports come from constants, the firmware's tables or a driver's checked BARs. Writing a register is `unsafe` |
+| `drivers::mmio` | device registers, driver mailboxes, IOMMU tables | Volatile; a value read is a copy. Mailboxes only under the grant lock (§4) |
+| `paging::alloc_block`, `free_block` | page frames, huge pages, DMA buffers, IOMMU tables | The address leaves the one list that owned it before it is freed |
+| `paging::read_frame`, `write_frame` | frames a program may also have mapped | Copies inside one frame, never a reference |
+| `proc::Plain`, `peek_plain` | control blocks in a daemon's memory | Implemented only for `repr(C)` types of integers, floats and arrays |
+| `Framebuffer::row`, `video::pixel_bytes` | pixels | Bounds checked |
+
+Found and changed on the way: boot-time timing samples used a `static mut`
+buffer (now on the stack), and shared-memory pages and network frames were
+read through slices while a program or a driver could write them (now copies).
 
 ## 3. Address-space ownership
 

@@ -66,7 +66,7 @@ fix, wait exit records):
 | power-cut | Passed | 3 power cuts: files whole or absent each time (1/1, 4/0, 4/1 whole/absent); no journal replay needed; ahci restarted mid-burst, all 4 writes complete |
 | acpi | Passed | Unclaimed `igb` in D3hot again |
 | memory | Passed | `threadmem`: 183 shootdowns, 60 swap-outs, reused frames intact, no increment lost |
-| sync-reclaim | Passed after a fix | Root cause of the earlier failure was **not** timing. A child that had ended was reaped 30 s after death while its parent was waiting for another child. The parent's later `wait` for it returned `Srch`. Exit records now keep the code until the parent collects it or ends. Rerun: 3 of 3 `synchog`s intact. The slow refault remains (R-18). |
+| sync-reclaim | Passed after a fix | Root cause of the earlier failure was **not** timing. A child that had ended was reaped 30 s after death while its parent was waiting for another child. The parent's later `wait` for it returned `Srch`. Exit records now keep the code until the parent collects it or ends. Rerun: 3 of 3 `synchog`s intact. The slow refault remained (R-18) until 2026-12-24: the slowest `synchog` then used 17.5 s of CPU, and 4.0 s after the fix (18 s and 5 s from start to end). |
 | storage, iommu, nic-vendors | Passed | |
 | process, services, sessions, sandbox, hardening | Passed | |
 | task-manager | Failed once | Performance graph screenshot check; host was busy with type checks; rerun pending |

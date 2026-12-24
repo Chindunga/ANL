@@ -34,6 +34,7 @@ pub fn init_cpu(cpu: usize) {
     let ucode = g.append(Descriptor::user_code_segment());
     let sel = SEL.call_once(|| Selectors { kcode, kdata, udata, ucode, tss: tss_sel });
     g.load();
+    // SAFETY: the table just loaded holds these selectors, and it and the task segment live for ever (leaked boxes).
     unsafe {
         CS::set_reg(sel.kcode);
         SS::set_reg(sel.kdata);
@@ -51,5 +52,7 @@ pub fn selectors() -> &'static Selectors { SEL.get().expect("gdt") }
 pub fn set_rsp0(cpu: usize, top: u64) {
     let t = TSS[cpu].load(Ordering::Relaxed) as *mut TaskStateSegment;
     if t.is_null() { return; }
+    // SAFETY: `t` is this CPU's task segment (a leaked box); the CPU reads the field only on a switch from ring 3,
+    // and only the CPU itself changes it, with interrupts off.
     unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!((*t).privilege_stack_table[0]), VirtAddr::new(top)) };
 }

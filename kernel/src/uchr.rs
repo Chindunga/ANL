@@ -18,10 +18,7 @@ use core::sync::atomic::{fence, Ordering};
 /// Bytes waiting in the kernel for one device, at most.
 pub const QUEUE_MAX: usize = 4 << 20;
 
-fn rd32(b: u64, o: usize) -> u32 { unsafe { core::ptr::read_volatile((b + o as u64) as *const u32) } }
-fn wr32(b: u64, o: usize, v: u32) { unsafe { core::ptr::write_volatile((b + o as u64) as *mut u32, v) } }
-fn rd8(b: u64, o: usize) -> u8 { unsafe { core::ptr::read_volatile((b + o as u64) as *const u8) } }
-fn wr8(b: u64, o: usize, v: u8) { unsafe { core::ptr::write_volatile((b + o as u64) as *mut u8, v) } }
+use crate::drivers::mmio::{rd32, wr32, rd8, wr8};
 
 struct Dev { queue: VecDeque<u8>, sent: u64, jobs: u32 }
 static DEVS: crate::klock::Mutex<[Dev; 2]> = crate::klock::Mutex::new([Dev { queue: VecDeque::new(), sent: 0, jobs: 0 }, Dev { queue: VecDeque::new(), sent: 0, jobs: 0 }]);
@@ -34,29 +31,21 @@ pub fn ready(bdf: (u8, u8, u8)) -> bool {
 
 /// Whether a chip answers at the printer port: the data latch reads back what was written.
 pub fn lpt_present() -> bool {
-    use x86_64::instructions::port::Port;
-    let mut data = Port::<u8>::new(crate::udrv::LPT_PORT as u16);
-    unsafe {
-        data.write(0xA5);
-        let a = data.read();
-        data.write(0x5A);
-        let b = data.read();
-        data.write(0);
-        a == 0xA5 && b == 0x5A
-    }
+    let port = crate::udrv::LPT_PORT as u16;
+    let kept = echoes(port);
+    crate::arch::cpu::out8(port, 0);
+    kept
 }
 
 /// Whether a 16550-compatible chip answers at COM2: its scratch register holds a value.
 pub fn com2_present() -> bool {
-    use x86_64::instructions::port::Port;
-    let mut scr = Port::<u8>::new(crate::udrv::COM2_PORT as u16 + 7);
-    unsafe {
-        scr.write(0xA5);
-        let a = scr.read();
-        scr.write(0x5A);
-        let b = scr.read();
-        a == 0xA5 && b == 0x5A
-    }
+    echoes(crate::udrv::COM2_PORT as u16 + 7)
+}
+
+/// Whether the byte port `p` holds what is written to it.
+fn echoes(p: u16) -> bool {
+    use crate::arch::cpu::{in8, out8};
+    [0xA5, 0x5A].into_iter().all(|v| { out8(p, v); in8(p) == v })
 }
 
 /// Queues `data` for the device; Err if no driver is ready or the queue would pass `QUEUE_MAX`.

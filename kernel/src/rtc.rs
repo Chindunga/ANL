@@ -1,13 +1,9 @@
 //! CMOS real-time clock.
 use alloc::format;
 use alloc::string::String;
-use x86_64::instructions::port::Port;
+use crate::arch::cpu::cmos as reg;
 
 pub struct Time { pub year: i64, pub month: i64, pub day: i64, pub hour: i64, pub minute: i64 }
-
-fn reg(r: u8) -> u8 {
-    unsafe { Port::<u8>::new(0x70).write(r); Port::<u8>::new(0x71).read() }
-}
 
 pub fn read() -> Time {
     // Wait for any update in progress to finish.

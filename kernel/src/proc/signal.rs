@@ -53,7 +53,7 @@ pub(super) fn set_stopped(s: &mut Sched, group: u32, stop: bool, sig: u64) {
 /// A process waiting in sleep, msg_recv, futex or wait returns `Intr` when a handled signal arrives.
 pub(super) fn interrupt_wait(t: &mut Task) {
     if let State::Sleeping(_) | State::MsgWait(_) | State::Futex(_) | State::ChanWait(_) | State::WaitChild(_) = t.state {
-        unsafe { (*(t.rsp as *mut Frame)).rax = Errno::Intr.ret(); }
+        t.set_return(Errno::Intr.ret());
         t.state = State::Ready; t.cuntil = 0; woke();
     }
 }
@@ -73,9 +73,9 @@ pub(super) fn deliver(s: &mut Sched, i: usize, f: &mut Frame) {
     // Below the red zone, 16-byte aligned, with a zero return address under it.
     let Some(base) = f.rsp.checked_sub(128 + size).map(|b| b & !15) else { return };
     if base < USER_BASE + 8 || !sp.user_buffer(base - 8, size + 8, true) { return; }
+    // SAFETY: `Frame` is `SIGFRAME_BYTES` long (asserted where it is defined) and has no padding.
     let bytes = unsafe { core::slice::from_raw_parts(f as *const Frame as *const u8, size as usize) };
-    for (k, b) in bytes.iter().enumerate() { unsafe { *(sp.translate_w(base + k as u64).unwrap() as *mut u8) = *b; } }
-    for k in 0..8 { unsafe { *(sp.translate_w(base - 8 + k).unwrap() as *mut u8) = 0; } }
+    if !sp.write_all(base - 8, &[0; 8]) || !sp.write_all(base, bytes) { return; }
     t.sig_pending &= !(1 << sig);
     t.in_handler = true;
     f.rip = t.sig_tramp; f.rsp = base - 8; f.rdi = sig; f.rsi = h; f.rdx = base;

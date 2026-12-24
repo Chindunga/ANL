@@ -25,6 +25,7 @@ pub struct Layout {
 
 fn rd<T: Copy>(b: &[u8], o: usize) -> Option<T> {
     if o.checked_add(core::mem::size_of::<T>())? > b.len() { return None; }
+    // SAFETY: inside `b` (just checked); `T` is an integer or a header of integers, for which any bytes are valid.
     Some(unsafe { core::ptr::read_unaligned(b.as_ptr().add(o) as *const T) })
 }
 

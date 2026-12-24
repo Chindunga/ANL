@@ -31,7 +31,7 @@ pub(super) static WAKE_MAX: AtomicU64 = AtomicU64::new(0);
 /// (tick, TSC) when the scheduler first ran, to turn TSC cycles into microseconds.
 pub(super) static TSC_REF: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
 
-pub(super) fn rdtsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
+pub(super) use crate::arch::cpu::rdtsc;
 
 /// TSC cycles per microsecond, measured against the timer since boot (0 until a second has passed).
 pub fn tsc_per_us() -> u64 {
@@ -139,6 +139,7 @@ core::arch::global_asm!(r#"
 .global aurora_apic_timer_entry
 .global aurora_resched_entry
 .global aurora_syscall_entry
+.global aurora_page_wait_entry
 .macro SAVE
     push rax
     push rbx
@@ -196,13 +197,18 @@ aurora_syscall_entry:
     SAVE
     call {syscall}
     RESTORE
-"#, timer = sym timer_rust, apic_timer = sym apic_timer_rust, resched = sym resched_rust, syscall = sym syscall_rust);
+aurora_page_wait_entry:
+    SAVE
+    call {page_wait}
+    RESTORE
+"#, timer = sym timer_rust, apic_timer = sym apic_timer_rust, resched = sym resched_rust, syscall = sym syscall_rust, page_wait = sym page_wait_rust);
 
 unsafe extern "C" {
     fn aurora_timer_entry();
     fn aurora_apic_timer_entry();
     fn aurora_resched_entry();
     fn aurora_syscall_entry();
+    fn aurora_page_wait_entry();
 }
 
 pub fn timer_entry() -> u64 { aurora_timer_entry as usize as u64 }
@@ -212,6 +218,41 @@ pub fn apic_timer_entry() -> u64 { aurora_apic_timer_entry as usize as u64 }
 pub fn resched_entry() -> u64 { aurora_resched_entry as usize as u64 }
 
 pub fn syscall_entry() -> u64 { aurora_syscall_entry as usize as u64 }
+
+pub fn page_wait_entry() -> u64 { aurora_page_wait_entry as usize as u64 }
+
+/// Puts the task that took a page fault to sleep until its page is there (`Resolved::Wait`). Called by the fault
+/// handler, which runs on the task's own kernel stack: the trap saves a ring-0 frame there, the task sleeps on it,
+/// and when it runs again the handler returns and the access is made again. Before, the handler returned at once
+/// and the program faulted in a loop until the page came (R-18: 17 to 75 s of CPU for a 4 s program).
+pub fn page_wait() {
+    // SAFETY: vector 0x81 is the kernel's own gate; it saves and restores every register, and the fault handler
+    // holds no lock here.
+    unsafe { core::arch::asm!("int 0x81") };
+}
+
+pub(super) extern "sysv64" fn page_wait_rust(rsp: u64) -> u64 {
+    let cpu = smp::cpu();
+    let mut lock = SCHED.lock(); let s = &mut *lock;
+    let cur = s.cur[cpu];
+    let Some(t) = s.tasks[cur].as_mut() else { return rsp };
+    // The page may have come between the fault and this trap; the task may have been ended by another CPU.
+    if t.state == State::Ready {
+        if t.pagein == 0 && t.nowait == 0 { return rsp; }
+        sleep_for_page(t);
+    }
+    switch(s, cpu, rsp)
+}
+
+/// Marks `t` as waiting for the kernel task's swap service, and rings for it. The time limit is only a safety net:
+/// `serve_swap` ends the wait.
+pub(super) fn sleep_for_page(t: &mut Task) {
+    t.state = State::Paging(TICKS.load(Ordering::Relaxed) + 2);
+    PAGE_WAITS.fetch_add(1, Ordering::Relaxed);
+    ask_kernel();
+}
+/// Times a task slept for a page instead of faulting in a loop.
+pub static PAGE_WAITS: AtomicU64 = AtomicU64::new(0);
 
 /// The clock page (ABI 1.7): one frame, mapped read-only into every process, rewritten on each tick.
 pub(super) static TIME_FRAME: AtomicU64 = AtomicU64::new(0);
@@ -224,7 +265,6 @@ pub(super) fn time_frame() -> Option<u64> {
     let f = TIME_FRAME.load(Ordering::Acquire);
     if f != 0 { return Some(f); }
     let new = paging::try_frame_pub()?;
-    unsafe { core::ptr::write_bytes(new as *mut u8, 0, 4096); }
     match TIME_FRAME.compare_exchange(0, new, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => { update_time_page(TICKS.load(Ordering::Relaxed)); Some(new) }
         Err(other) => { paging::free_frame(new); Some(other) }
@@ -237,10 +277,12 @@ pub(super) fn update_time_page(ticks: u64) {
     let f = TIME_FRAME.load(Ordering::Acquire);
     if f == 0 { return; }
     let at = |o: usize| (f as usize + o) as *mut u64;
+    // SAFETY: the clock page is never freed once `TIME_FRAME` names it; the offset is inside it and aligned.
     let seq = unsafe { &*(at(OFF_SEQ) as *const AtomicU64) };
     let s0 = seq.load(Ordering::Relaxed);
     seq.store(s0 | 1, Ordering::Relaxed);
     core::sync::atomic::fence(Ordering::Release);
+    // SAFETY: as above; programs only read the page, through the sequence number.
     unsafe {
         core::ptr::write_volatile((f as usize + OFF_MAGIC) as *mut u32, MAGIC);
         core::ptr::write_volatile((f as usize + OFF_VERSION) as *mut u32, VERSION);
@@ -260,6 +302,7 @@ pub(super) extern "sysv64" fn timer_rust(rsp: u64) -> u64 {
     update_time_page(ticks);
     crate::arch::pic::eoi(0);
     // The watchdog looks at the interrupted code only when it is the kernel task's (ring 0, not dozing).
+    // SAFETY: the stub passes the address of the frame it has just saved on this CPU's stack.
     let f = unsafe { &*(rsp as *const Frame) };
     crate::watchdog::check((f.cs & 3 == 0 && !KDOZE.load(Ordering::Relaxed)).then_some(f.rip), PARKING.load(Ordering::Relaxed));
     // Every tick the kernel gets CPU 0 back to run its loop; it lends it again when it dozes.
@@ -394,7 +437,7 @@ pub(super) fn switch(s: &mut Sched, cpu: usize, rsp: u64) -> u64 {
     deliver_parked(s);
     // A task that just blocked registers its timeout; tasks only ever block through here.
     match s.tasks[cur].as_ref().map(|t| t.state) {
-        Some(State::Sleeping(u) | State::MsgWait(u) | State::Futex(u) | State::ChanWait(u)) => s.next_wake = s.next_wake.min(u),
+        Some(State::Paging(u) | State::Sleeping(u) | State::MsgWait(u) | State::Futex(u) | State::ChanWait(u)) => s.next_wake = s.next_wake.min(u),
         Some(State::WaitChild(_)) => s.child_wait = true,
         _ => {}
     }
@@ -402,11 +445,11 @@ pub(super) fn switch(s: &mut Sched, cpu: usize, rsp: u64) -> u64 {
         TIMER_SCANS.fetch_add(1, Ordering::Relaxed);
         let mut next = u64::MAX;
         for t in s.tasks.iter_mut().flatten() {
-            if let State::Sleeping(until) = t.state { if now >= until { t.state = State::Ready; KICK.store(true, Ordering::Relaxed); } }
+            if let State::Sleeping(until) | State::Paging(until) = t.state { if now >= until { t.state = State::Ready; KICK.store(true, Ordering::Relaxed); } }
             if let State::MsgWait(until) | State::Futex(until) | State::ChanWait(until) = t.state {
-                if now >= until { unsafe { (*(t.rsp as *mut Frame)).rax = Errno::Again.ret(); } t.state = State::Ready; t.cuntil = 0; KICK.store(true, Ordering::Relaxed); }
+                if now >= until { t.set_return(Errno::Again.ret()); t.state = State::Ready; t.cuntil = 0; KICK.store(true, Ordering::Relaxed); }
             }
-            if let State::Sleeping(u) | State::MsgWait(u) | State::Futex(u) | State::ChanWait(u) = t.state { next = next.min(u); }
+            if let State::Paging(u) | State::Sleeping(u) | State::MsgWait(u) | State::Futex(u) | State::ChanWait(u) = t.state { next = next.min(u); }
         }
         s.next_wake = next;
         if PI_ACTIVE.load(Ordering::Relaxed) { pi_boost(s); }
@@ -534,7 +577,7 @@ pub(super) fn wake_waiters(s: &mut Sched) {
         let req = s.tasks[i].as_ref().unwrap().req;
         if let Some(r) = collect_child(s, me, target, req.0, req.1) {
             let t = s.tasks[i].as_mut().unwrap();
-            unsafe { (*(t.rsp as *mut Frame)).rax = r; }
+            t.set_return(r);
             t.state = State::Ready;
             woke();
         } else { waiting = true; }
@@ -555,9 +598,11 @@ pub(super) fn run(s: &mut Sched, cpu: usize, next: usize) -> u64 {
     if t.kstack_top != 0 { gdt::set_rsp0(cpu, t.kstack_top); }
     let (cr3, nrsp) = (t.cr3, t.rsp);
     if x86_64::registers::control::Cr3::read_raw().0.start_address().as_u64() != cr3 {
+        // SAFETY: the root of a live space (the scheduler lock is held, and a space outlives its tasks); every root
+        // maps the kernel the same way.
         unsafe { core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack)) };
     }
-    unsafe { x86_64::registers::model_specific::FsBase::write(x86_64::VirtAddr::new(t.tls)); }
+    x86_64::registers::model_specific::FsBase::write(x86_64::VirtAddr::new(t.tls));
     if next != prev {
         s.switches += 1;
         // Scheduler trace (roadmap §14.2): the last switches, as (tick, CPU, from pid, to pid), in a fixed ring.
@@ -574,6 +619,7 @@ pub(super) fn run(s: &mut Sched, cpu: usize, next: usize) -> u64 {
     }
     s.cur[cpu] = next;
     if s.tasks[next].as_ref().is_some_and(|t| t.sig_pending != 0 && t.pid != 0 && !t.idle && !t.thread && t.rsp != 0) {
+        // SAFETY: a stopped task's `rsp` is the whole frame saved on its own kernel stack; the lock is held.
         deliver(s, next, unsafe { &mut *(nrsp as *mut Frame) });
     }
     nrsp

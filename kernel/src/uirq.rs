@@ -156,7 +156,7 @@ fn program_msi(b: u8, d: u8, f: u8, p: u8, v: u8) {
 
 fn program_msix(b: u8, d: u8, f: u8, p: u8, table: u64, n: u64, v: u8) {
     crate::paging::map_mmio(table & !0xFFF, (n * 16 + (table & 0xFFF) + 0xFFF) & !0xFFF);
-    let w = |o: u64, x: u32| unsafe { core::ptr::write_volatile((table + o) as *mut u32, x) };
+    let w = |o: u64, x: u32| crate::drivers::mmio::w32(table + o, x);
     // Function mask on while the table is written.
     let ctl = pci::read32(b, d, f, p) >> 16;
     pci::write32(b, d, f, p, (pci::read32(b, d, f, p) & 0xFFFF) | ((ctl | 0x4000) << 16));

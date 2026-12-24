@@ -4,6 +4,7 @@
 pub mod acpi;
 pub mod acpi_tables;
 pub mod nic;
+pub mod dmar;
 pub mod mmio;
 pub mod pci;
 pub mod pci_caps;

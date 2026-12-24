@@ -13,8 +13,7 @@ use crate::proc::sysabi::nic::*;
 pub fn ip_str(a: &[u8; 4]) -> String { format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]) }
 pub fn mac_str(m: &[u8; 6]) -> String { format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5]) }
 
-fn r32(b: u64, o: usize) -> u32 { unsafe { core::ptr::read_volatile((b + o as u64) as *const u32) } }
-fn w32(b: u64, o: usize, v: u32) { unsafe { core::ptr::write_volatile((b + o as u64) as *mut u32, v) } }
+use super::mmio::{self, rd32 as r32, wr32 as w32};
 
 pub struct UserNic {
     pub mac: [u8; 6],
@@ -36,10 +35,8 @@ impl UserNic {
             if prod.wrapping_sub(cons) >= SLOTS { return false; } // full, or a bogus index: drop
             let slot = b + (TX_AT + (prod % SLOTS) as usize * SLOT_BYTES) as u64;
             let len = pkt.len().min(1514);
-            unsafe {
-                core::ptr::copy_nonoverlapping(pkt.as_ptr(), (slot + 8) as *mut u8, len);
-                core::ptr::write_volatile(slot as *mut u32, len as u32);
-            }
+            mmio::put(slot, 8, &pkt[..len]);
+            w32(slot, 0, len as u32);
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             w32(b, O_TX_PROD, prod.wrapping_add(1));
             true
@@ -58,8 +55,8 @@ impl UserNic {
             if prod.wrapping_sub(cons) > SLOTS { w32(b, O_RX_CONS, prod); return None; } // bogus: resynchronise
             let slot = b + (RX_AT + (cons % SLOTS) as usize * SLOT_BYTES) as u64;
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-            let len = unsafe { core::ptr::read_volatile(slot as *const u32) } as usize;
-            let pkt = (14..=MAX_FRAME).contains(&len).then(|| unsafe { core::slice::from_raw_parts((slot + 8) as *const u8, len) }.to_vec());
+            let len = r32(slot, 0) as usize;
+            let pkt = (14..=MAX_FRAME).contains(&len).then(|| mmio::bytes(slot, 8, len));
             w32(b, O_RX_CONS, cons.wrapping_add(1));
             Some(pkt)
         }).flatten().flatten();

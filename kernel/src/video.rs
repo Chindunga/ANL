@@ -118,7 +118,7 @@ pub mod pace {
     pub fn now_us() -> u64 {
         match crate::proc::tsc_per_us() {
             0 => crate::arch::idt::TICKS.load(Relaxed) * 10_000,
-            r => (unsafe { core::arch::x86_64::_rdtsc() }) / r,
+            r => crate::arch::cpu::rdtsc() / r,
         }
     }
     /// May a frame be presented now? If not, the request is counted as held.
@@ -151,13 +151,28 @@ pub fn damage(x0: usize, y0: usize, x1: usize, y1: usize) {
     })
 }
 
+/// Pixels as the bytes they are, to copy a program's picture into.
+pub fn pixel_bytes(px: &mut [u32]) -> &mut [u8] {
+    // SAFETY: the same memory for the same time; bytes need no alignment, and any four bytes are a pixel.
+    unsafe { core::slice::from_raw_parts_mut(px.as_mut_ptr() as *mut u8, px.len() * 4) }
+}
+
 impl Framebuffer {
+    /// `w` pixels of row `y` from column `x`: the callers clip both to the buffer (`h` rows, `stride` pixels apart).
+    #[allow(clippy::mut_from_ref)]
+    fn row(&self, x: usize, y: usize, w: usize) -> &mut [u32] {
+        assert!(y < self.h && x + w <= self.stride);
+        // SAFETY: inside the framebuffer (just checked), which stays mapped. Presenting is the kernel task's alone,
+        // one row at a time; the display and a display driver only read it.
+        unsafe { core::slice::from_raw_parts_mut(self.ptr.add(y * self.stride + x), w) }
+    }
+
     pub fn present(&self, cv: &Canvas) { self.present_rect(cv, 0, 0, cv.w, cv.h) }
 
     /// Display blanking (the power provider): the whole screen buffer to black.
     pub fn fill_black(&self) {
         for y in 0..self.h {
-            let row = unsafe { core::slice::from_raw_parts_mut(self.ptr.add(y * self.stride), self.w) };
+            let row = self.row(0, y, self.w);
             row.fill(0);
         }
         if self.shadow { damage(0, 0, self.w as u32 as usize, self.h); }
@@ -166,6 +181,7 @@ impl Framebuffer {
     /// Read-back for blanking: every 97th pixel of the screen buffer is black.
     pub fn is_black(&self) -> bool {
         let n = self.h * self.stride;
+        // SAFETY: `i` stays below the buffer's length.
         (0..n).step_by(97).all(|i| unsafe { core::ptr::read_volatile(self.ptr.add(i)) } & 0x00FF_FFFF == 0 || i % self.stride >= self.w)
     }
 
@@ -184,7 +200,7 @@ impl Framebuffer {
         let w = x1 - x0;
         for y in y0..y1 {
             let src = &cv.px[y * cv.w + x0..y * cv.w + x1];
-            let dst = unsafe { core::slice::from_raw_parts_mut(self.ptr.add(y * self.stride + x0), w) };
+            let dst = self.row(x0, y, w);
             if self.rgb {
                 for (d, s) in dst.iter_mut().zip(src) {
                     *d = ((s & 0xFF) << 16) | (s & 0xFF00) | ((s >> 16) & 0xFF);
@@ -206,7 +222,7 @@ impl Framebuffer {
         let (ox, oy) = zoom_origin(z, w, h, f >> 16, f & 0xFFFF);
         for y in 0..h {
             let src = &cv.px[(oy + y / z) * cv.w + ox..];
-            let dst = unsafe { core::slice::from_raw_parts_mut(self.ptr.add(y * self.stride), w) };
+            let dst = self.row(0, y, w);
             for (x, d) in dst.iter_mut().enumerate() {
                 let s = src[x / z];
                 *d = if self.rgb { ((s & 0xFF) << 16) | (s & 0xFF00) | ((s >> 16) & 0xFF) } else { s };
@@ -267,8 +283,8 @@ pub mod layer {
         BUF.load(Relaxed) != 0 && d != 0 && without_interrupts(|| SCREEN.lock().owner) == d && crate::proc::alive(d)
     }
 
-    fn put(i: usize, v: u32) { unsafe { core::ptr::write_volatile((BUF.load(Relaxed) as *mut u32).add(i), v) } }
-    fn get(i: usize) -> u32 { unsafe { core::ptr::read_volatile((BUF.load(Relaxed) as *const u32).add(i)) } }
+    fn put(i: usize, v: u32) { crate::drivers::mmio::w32(BUF.load(Relaxed) + i as u64 * 4, v) }
+    fn get(i: usize) -> u32 { crate::drivers::mmio::r32(BUF.load(Relaxed) + i as u64 * 4) }
     fn begin() { put(H_GEN, get(H_GEN).wrapping_add(1) | 1); fence(SeqCst); }
     fn end() { fence(SeqCst); put(H_GEN, get(H_GEN).wrapping_add(1)); }
 
@@ -290,6 +306,8 @@ pub mod layer {
             let old = st.on.then_some((st.x, st.y, st.w, st.h));
             if !st.on || seq != st.seq || (w, h) != (st.w, st.h) {
                 let n = w as usize * h as usize * 4;
+                // SAFETY: the layer buffer holds a header page and `CAP` pixels, and `fits` checked the size; it is
+                // never freed, and `STATE` makes this the only writer.
                 let px = unsafe { core::slice::from_raw_parts_mut((BUF.load(Relaxed) + 4096) as *mut u8, n) };
                 begin();
                 let copied = crate::proc::peek(pid, addr, px);

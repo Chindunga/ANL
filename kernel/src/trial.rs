@@ -37,6 +37,8 @@ pub fn take_nonce(loaded: &uefi::proto::loaded_image::LoadedImage) {
         _ => false,
     });
     // The buffer is the selector's; wipe the secret in place so no later copy of firmware memory holds it.
+    // SAFETY: the load options are writable boot-services memory of `opt.len()` bytes that nothing else reads, and
+    // `opt` is not used for its contents after this.
     unsafe { core::ptr::write_bytes(opt.as_ptr() as *mut u8, 0, opt.len()); }
     if !ok { return; }
     *NONCE.lock() = Some(n);

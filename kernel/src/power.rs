@@ -19,7 +19,6 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
-use x86_64::instructions::port::Port;
 
 /// Seconds requested by `power sleep` (0 = none pending).
 static PENDING: AtomicU64 = AtomicU64::new(0);
@@ -171,8 +170,7 @@ pub fn due(s: &mut Sess) -> Option<Plan> {
     Some(Plan { secs, why: format!("schedule (wake {:02}:{:02})", wk / 60, wk % 60) })
 }
 
-fn cmos(r: u8) -> u8 { unsafe { Port::<u8>::new(0x70).write(r); Port::<u8>::new(0x71).read() } }
-fn cmos_w(r: u8, v: u8) { unsafe { Port::<u8>::new(0x70).write(r); Port::<u8>::new(0x71).write(v) } }
+use crate::arch::cpu::{cmos, cmos_w, in16, out16, out8};
 
 /// Arms the RTC alarm `secs` from now (hours:minutes:seconds match).
 fn arm_alarm(secs: u64) -> (u8, u8, u8) {
@@ -197,18 +195,15 @@ fn arm_alarm(secs: u64) -> (u8, u8, u8) {
 fn restore_display(pci: &[crate::drivers::pci::Dev], w: usize, h: usize, stride: usize) -> bool {
     let Some(d) = pci.iter().find(|d| d.vendor == 0x1234 && d.device == 0x1111) else { return false };
     let mmio = { let b = d.bar(2); if b != 0 && d.read(0x18) & 1 == 0 { crate::paging::map_mmio(b, 0x1000); Some(b + 0x500) } else { None } };
-    let wr = |i: u16, v: u16| unsafe {
-        match mmio {
-            Some(m) => core::ptr::write_volatile((m + i as u64 * 2) as *mut u16, v),
-            None => { Port::<u16>::new(0x1CE).write(i); Port::<u16>::new(0x1CF).write(v) }
-        }
+    let wr = |i: u16, v: u16| match mmio {
+        // SAFETY: registers 0 to 9 of the DISPI block, inside the page of BAR2 mapped above.
+        Some(m) => unsafe { core::ptr::write_volatile((m + i as u64 * 2) as *mut u16, v) },
+        None => { out16(0x1CE, i); out16(0x1CF, v) }
     };
     wr(4, 0); wr(1, w as u16); wr(2, h as u16); wr(3, 32); wr(6, stride as u16); wr(7, h as u16); wr(8, 0); wr(9, 0); wr(4, 0x41);
-    unsafe {
-        Port::<u8>::new(0x3C2).write(0xC3);   // misc output: colour, RAM enabled
-        let _ = Port::<u8>::new(0x3DA).read(); // reset the attribute flip-flop
-        Port::<u8>::new(0x3C0).write(0x20);   // palette address source: display on
-    }
+    out8(0x3C2, 0xC3); // misc output: colour, RAM enabled
+    let _ = crate::arch::cpu::in8(0x3DA); // reset the attribute flip-flop
+    out8(0x3C0, 0x20); // palette address source: display on
     true
 }
 
@@ -219,9 +214,6 @@ fn cmos_secs() -> u64 {
     let dec = |v: u8| (if bin { v } else { (v >> 4) * 10 + (v & 0xF) }) as u64;
     dec(cmos(0x04) & 0x7F) * 3600 + dec(cmos(0x02)) * 60 + dec(cmos(0x00))
 }
-
-fn rdmsr(m: u32) -> u64 { unsafe { x86_64::registers::model_specific::Msr::new(m).read() } }
-fn wrmsr(m: u32, v: u64) { unsafe { x86_64::registers::model_specific::Msr::new(m).write(v) } }
 
 pub fn status(acpi: Option<&crate::drivers::acpi::Acpi>) -> Vec<String> {
     let mut v = alloc::vec![format!("{}Power", aurora_gfx::provider::style::HEAD)];
@@ -286,16 +278,13 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, fb: &crate::video::Framebuffer) -> (V
     x86_64::instructions::interrupts::disable();
     // PCI config space (header type 0 registers) loses its values in S3.
     let saved: Vec<[u32; 16]> = s.host.hw.pci.iter().map(|d| core::array::from_fn(|i| d.read(i as u8 * 4))).collect();
-    let (cr0, cr4, efer) = unsafe {
-        let (c0, c4): (u64, u64);
-        core::arch::asm!("mov {}, cr0", out(reg) c0); core::arch::asm!("mov {}, cr4", out(reg) c4);
-        (c0, c4, rdmsr(0xC000_0080))
-    };
+    let (cr0, cr4, efer) = { use crate::arch::cpu::*; (cr0(), cr4(), rdmsr(EFER)) };
     let (ah, am, asec) = arm_alarm(plan.secs);
+    out16(evt, 0xFFFF); // clear every PM1 status bit (write 1 to clear)
+    out16(evt + evt_len as u16 / 2, 1 << 10 | 1 << 8); // wake on RTC alarm or power button
+    // SAFETY: the firmware's FACS (checked and mapped when the plan was made): the waking vector at 12, the length
+    // at 4, and the 64-bit vector at 24 only where the table is long enough to have it.
     unsafe {
-        let st = evt; let en = evt + evt_len as u16 / 2;
-        Port::<u16>::new(st).write(0xFFFF);           // clear every PM1 status bit (write 1 to clear)
-        Port::<u16>::new(en).write(1 << 10 | 1 << 8); // wake on RTC alarm or power button
         core::ptr::write_volatile((facs + 12) as *mut u32, wake as u32);
         if core::ptr::read_volatile((facs + 4) as *const u32) >= 32 { core::ptr::write_volatile((facs + 24) as *mut u64, 0); }
     }
@@ -304,12 +293,14 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, fb: &crate::video::Framebuffer) -> (V
     serial::write_line(&format!("[ ok ] power: RTC alarm at {:02}:{:02}:{:02} (CMOS time), waking vector {:#x}", ah, am, asec, wake));
     let t_sleep = cmos_secs();
     enter(Phase::Suspended);
+    // SAFETY: interrupts are off, the other CPUs are parked, and the trampoline above brings the CPU back here.
     let woke = unsafe { aurora_s3_sleep(cnt as u64, ((typ as u64) << 10) | 1 << 13) };
 
     // ---- back from the firmware (or the sleep never happened)
+    // SAFETY: the values this CPU ran with before the sleep, on the same page tables.
     unsafe {
         core::arch::asm!("mov cr4, {}", in(reg) cr4);
-        wrmsr(0xC000_0080, efer);
+        crate::arch::cpu::wrmsr(crate::arch::cpu::EFER, efer);
         core::arch::asm!("mov cr0, {}", in(reg) cr0);
     }
     crate::arch::gdt::init_cpu(0);
@@ -332,8 +323,8 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, fb: &crate::video::Framebuffer) -> (V
         d.write(0x3C, regs[15]);
         d.write(0x04, regs[1] & 0xFFFF);
     }
-    let sts = unsafe { Port::<u16>::new(evt).read() };
-    unsafe { Port::<u16>::new(evt).write(0xFFFF); }
+    let sts = in16(evt);
+    out16(evt, 0xFFFF);
     let _ = cmos(0x0C);
     crate::arch::pic::init(100);
     smp::lapic_enable(false);

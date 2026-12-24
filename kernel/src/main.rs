@@ -2,6 +2,7 @@
 //! (exits boot services), installs its own GDT/IDT, drives the PIC, PIT,
 //! PS/2 input decoding (the i8042 is served from ring 3), CMOS clock, ATA disk (AuraFS) and COM1, and runs
 //! the Aurora desktop with its window manager and Aura Shell.
+#![deny(clippy::undocumented_unsafe_blocks)] // every unsafe block says why it is sound (KERNEL-INVARIANTS section 2)
 #![no_std]
 #![no_main]
 #![feature(abi_x86_interrupt)]
@@ -1179,6 +1180,14 @@ fn iommu_selftest(con: &mut Console) {
     let _ = iommu::faults();
     say(format!("{} blocked access(es) while confined; codec id before {}, after {}: {}", blocked.len(), id(before), id(after),
         if !blocked.is_empty() && before.is_some() && before == after { "ok" } else { "BAD" }));
+    // Every device: only a display controller may be open, and a device without a driver may not even master the bus.
+    let pci = drivers::pci::scan();
+    let all: Vec<_> = pci.iter().map(|d| (d.bus, d.dev, d.func)).collect();
+    let Some((closed, confined, open)) = iommu::posture(&all) else { return };
+    let odd = pci.iter().filter(|d| open.contains(&(d.bus, d.dev, d.func)) && d.class != 3).count();
+    let masters = pci.iter().filter(|d| !matches!(d.class, 3 | 6) && !iommu::confines((d.bus, d.dev, d.func)) && d.read(0x04) & 4 != 0).count();
+    say(format!("{} device(s) blocked, {} confined, {} open; {} open without a display, {} without a driver mastering the bus: {}",
+        closed, confined, open.len(), odd, masters, if odd == 0 && masters == 0 && confined > 0 { "ok" } else { "BAD" }));
 }
 /// The desktop's view of the shell. Commands typed in Terminal go to the
 /// user-mode Aura Shell process (`/bin/aush`); everything else the desktop
@@ -1567,7 +1576,7 @@ impl Kernel {
     fn reboot_now(&mut self) -> ! {
         serial::write_line("[ ok ] restart requested");
         if let Some(a) = &self.hw.acpi { a.reset(); }
-        unsafe { x86_64::instructions::port::Port::<u8>::new(0x64).write(0xFE) };
+        arch::cpu::out8(0x64, 0xFE);
         loop { x86_64::instructions::hlt(); }
     }
 }
@@ -2371,7 +2380,7 @@ pub fn bcache_stats() -> [u64; 6] {
      BC_AHEAD_USED.load(Ordering::Relaxed), BC_BLOCKS.load(Ordering::Relaxed), BC_DEV_READS.load(Ordering::Relaxed)]
 }
 fn onoff(b: bool) -> &'static str { if b { "on" } else { "off (CPU lacks it)" } }
-fn has_rdrand() -> bool { unsafe { core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0 } }
+fn has_rdrand() -> bool { core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0 }
 
 /// Bytes the firmware's RNG protocol gave the entropy pool at boot (0: none).
 static FW_RNG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -2403,6 +2412,7 @@ pub(crate) fn hardware_entropy() -> Option<u64> {
     if max_leaf >= 7 && core::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 18) != 0 {
         for _ in 0..64 {
             let (v, ok): (u64, u8);
+            // SAFETY: the CPU reports the instruction; it only writes the two registers named.
             unsafe { core::arch::asm!("rdseed {0}", "setc {1}", out(reg) v, out(reg_byte) ok) };
             if ok == 1 { return Some(v); }
             core::hint::spin_loop();
@@ -2411,6 +2421,7 @@ pub(crate) fn hardware_entropy() -> Option<u64> {
     if has_rdrand() {
         for _ in 0..10 {
             let (v, ok): (u64, u8);
+            // SAFETY: the CPU reports the instruction; it only writes the two registers named.
             unsafe { core::arch::asm!("rdrand {0}", "setc {1}", out(reg) v, out(reg_byte) ok) };
             if ok == 1 { return Some(v); }
             core::hint::spin_loop();
@@ -3263,6 +3274,7 @@ fn mount_usb_sticks(session: &mut Sess, epoch: u64) {
 fn ram_framebuffer(w: usize, h: usize, stride: usize) -> video::Framebuffer {
     let pages = (stride * h * 4).div_ceil(4096);
     let p = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages).expect("screen buffer");
+    // SAFETY: the pages just allocated.
     unsafe { core::ptr::write_bytes(p.as_ptr(), 0, pages * 4096) };
     video::Framebuffer { ptr: p.as_ptr() as *mut u32, w, h, stride, rgb: false, shadow: true }
 }
@@ -3281,6 +3293,7 @@ fn kaslr_move() -> Option<(u64, u64, u64)> {
         (b as u64, s)
     };
     if base % 4096 != 0 || size < 4096 { return None; }
+    // SAFETY: the firmware loaded the image at `base` with at least one page (checked), and nothing writes its header.
     let header = unsafe { core::slice::from_raw_parts(base as *const u8, 4096) };
     let (rva, rsize) = arch::pe::reloc_dir(header)?;
     let size = size.div_ceil(4096) * 4096;
@@ -3307,11 +3320,13 @@ fn kaslr_move() -> Option<(u64, u64, u64)> {
     if new == 0 || new == base { return None; }
     let pages = (size / 4096) as usize;
     let dst = boot::allocate_pages(AllocateType::Address(new), MemoryType::LOADER_CODE, pages).ok()?;
+    // SAFETY: `dst` is `size` bytes just allocated, and the firmware's image is mapped whole: its size was rounded up to pages, which is how the firmware loads it.
     let copy = unsafe {
         core::ptr::copy_nonoverlapping(base as *const u8, dst.as_ptr(), size as usize);
         core::slice::from_raw_parts_mut(dst.as_ptr(), size as usize)
     };
     if arch::pe::relocate(copy, rva, rsize, new.wrapping_sub(base)).is_none() {
+        // SAFETY: the pages allocated above, and `copy` is not used again.
         unsafe { let _ = boot::free_pages(dst, pages); }
         return None;
     }
@@ -3326,6 +3341,7 @@ pub static mut __security_cookie: u64 = 0x2B99_2DDF_A232_5F0D;
 /// Called before a protected function returns, with the stored value (mixed back with the stack pointer).
 #[no_mangle]
 pub extern "C" fn __security_check_cookie(value: u64) {
+    // SAFETY: an aligned static, written once before any protected function runs.
     if value != unsafe { core::ptr::read_volatile(core::ptr::addr_of!(__security_cookie)) } {
         panic!("kernel stack smashing detected: a stack buffer overran its function's cookie");
     }
@@ -3335,8 +3351,9 @@ pub extern "C" fn __security_check_cookie(value: u64) {
 /// a CPU with neither instruction). Runs before any protected function is on the stack.
 #[inline(never)]
 fn init_stack_cookie() {
-    let tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    let tsc = arch::cpu::rdtsc();
     let r = hardware_entropy().unwrap_or(0) ^ tsc.rotate_left(29) ^ 0x9E37_79B9_7F4A_7C15;
+    // SAFETY: an aligned static; only the boot CPU runs, and no function that saved the old value returns after this.
     unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!(__security_cookie), r | 1) };
 }
 
@@ -3351,6 +3368,7 @@ mod harden_selftest {
         // copy of its own pointer (it sits just above the buffer) and go on writing somewhere else entirely.
         let mut buf = [0u8; 32];
         static FILL: [u8; 256] = [0x41; 256];
+        // SAFETY: deliberately none: a self-test that overruns its own buffer to see the stack cookie stop the kernel.
         unsafe { core::ptr::copy_nonoverlapping(FILL.as_ptr(), black_box(buf.as_mut_ptr()), n.min(FILL.len())) };
         black_box(&buf);
         buf[0]
@@ -3390,6 +3408,7 @@ mod harden_selftest {
             }
             "cfi" => {
                 let right: fn(u64, u64) -> u64 = takes_two;
+                // SAFETY: deliberately none: a self-test that calls through the wrong type to see the CFI check stop the kernel.
                 let wrong: fn(&str) -> u64 = unsafe { core::mem::transmute(black_box(right as *const ())) };
                 black_box(black_box(wrong)("not two numbers"));
             }
@@ -3417,6 +3436,7 @@ fn efi_start() -> Status {
     // page tables are in place (a failure on the way returns through it, so it stays intact until then).
     if let Some((old, new, size)) = if cfg!(feature = "no-kaslr") { None } else { kaslr_move() } {
         let at = (kernel_main as usize as u64).wrapping_add(new.wrapping_sub(old));
+        // SAFETY: `kernel_main` at its place in the relocated copy, with its own type.
         let main: extern "C" fn(u64, u64, u64) -> Status = unsafe { core::mem::transmute(at as usize) };
         return main(old, new, size);
     }
@@ -3450,6 +3470,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         let (base, size) = if new != 0 { (new as *const core::ffi::c_void, size) } else { (base, size) };
         if base.is_null() || base as u64 % 4096 != 0 || size < 4096 { return Status::LOAD_ERROR; }
         // Only borrow the header, not sections containing mutable statics.
+        // SAFETY: the firmware loaded the image at `base` with at least one page (checked), and nothing writes its header.
         let header = unsafe { core::slice::from_raw_parts(base.cast::<u8>(), 4096) };
         let Some(image) = arch::pe::Image::parse(base as u64, header, size) else {
             serial::write_line("[fail] unsupported kernel PE page layout");
@@ -3517,6 +3538,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         // The GPU layer buffer (`video::layer`): a header page and room for a layer as large as the screen.
         let pages = 1 + (fb.w * fb.h * 4).div_ceil(4096);
         if let Ok(p) = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages) {
+            // SAFETY: the pages just allocated.
             unsafe { core::ptr::write_bytes(p.as_ptr(), 0, pages * 4096) };
             video::layer::BUF.store(p.as_ptr() as u64, Ordering::Relaxed);
             video::layer::CAP.store((fb.w * fb.h) as u64, Ordering::Relaxed);
@@ -3527,6 +3549,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     let pages = HEAP_MIB * 1024 * 1024 / 4096;
     let heap = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages)
         .expect("heap pages");
+    // SAFETY: called once, with pages just allocated for the heap alone; nothing has allocated from it yet.
     unsafe { heap::init(heap.as_ptr(), pages * 4096, Some(boot_entropy())) };
 
     klog!("{}", VERSION);
@@ -3554,6 +3577,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     });
 
     // 3. Leave firmware boot services: from here the kernel owns the hardware.
+    // SAFETY: no boot-services pointer or protocol is used after this line.
     let mmap = unsafe { boot::exit_boot_services(None) };
     let usable: u64 = mmap.entries()
         .filter(|d| matches!(d.ty, MemoryType::CONVENTIONAL | MemoryType::BOOT_SERVICES_CODE | MemoryType::BOOT_SERVICES_DATA))
@@ -3599,6 +3623,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     let (k_old, k_new, k_size) = (KASLR[0].load(Ordering::Relaxed), KASLR[1].load(Ordering::Relaxed), KASLR[2].load(Ordering::Relaxed));
     if k_new != 0 {
         // Nothing runs from the firmware's copy any more: fill it with breakpoints so it offers no code to reuse.
+        // SAFETY: the firmware's copy of the image, which nothing runs from or points into since the move.
         unsafe { core::ptr::write_bytes(k_old as *mut u8, 0xCC, k_size as usize) };
         klog!("[ ok ] KASLR: kernel image ({} KiB) moved from {:#x} to {:#x} at boot; the firmware's copy is wiped", k_size / 1024, k_old, k_new);
     } else if cfg!(feature = "no-kaslr") {
@@ -3614,7 +3639,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             (true, false) => "the kernel cannot run user pages, but this CPU lets it touch them",
             (false, false) => "this CPU does not keep the kernel from running or touching user pages",
         });
-    let cet = unsafe { core::arch::x86_64::__cpuid_count(7, 0) };
+    let cet = core::arch::x86_64::__cpuid_count(7, 0);
     let (cet_ss, cet_ibt) = (cet.ecx & (1 << 7) != 0, cet.edx & (1 << 20) != 0);
     klog!("[ ok ] Kernel hardening: random stack cookie, KCFI type checks on indirect calls; CET in this CPU: shadow stack {}, IBT {} (not enabled)",
         if cet_ss { "yes" } else { "no" }, if cet_ibt { "yes" } else { "no" });
@@ -3628,7 +3653,8 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         klog!("{}", acpi_events::init(a));
         klog!("[ ok ] acpi: {}", acpi_events::describe(a));
     }
-    klog!("{}", iommu::init(acpi.as_ref().and_then(|a| a.dmar).map(|(t, n)| unsafe { core::slice::from_raw_parts(t as *const u8, n) }), gib << 30));
+    // SAFETY: `parse` found the DMAR table whole, and ACPI tables stay mapped and unchanged.
+    klog!("{}", iommu::init(acpi.as_ref().and_then(|a| a.dmar).map(|(t, n)| unsafe { core::slice::from_raw_parts(t as *const u8, n) }), acpi.as_ref().is_some_and(|a| a.tables.iter().any(|t| t == "IVRS")), gib << 30));
     let tpm = measure::init(acpi.as_ref().and_then(|a| a.tpm2));
     klog!("{} {}", if measure::present() { "[ ok ]" } else { "[info]" }, tpm);
     measure::measure(measure::PCR_BOOT, VERSION.as_bytes(), &format!("kernel {}", VERSION));

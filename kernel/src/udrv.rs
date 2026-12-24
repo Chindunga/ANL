@@ -16,7 +16,8 @@
 //! It gets no console, no files and no Aura calls. If it ends or crashes,
 //! bus mastering is switched off before its memory is freed, and the kernel
 //! starts it again (three times at most).
-use crate::drivers::pci;
+use crate::arch::cpu;
+use crate::drivers::{mmio, pci};
 use crate::paging;
 use crate::proc::{self, DEV_BASE, DMA_BASE, LAYER_BASE, SCREEN_BASE};
 use crate::video::SCREEN;
@@ -152,14 +153,11 @@ pub fn pio(pid: u32, port: u64, op: u64, val: u64) -> u64 {
     let inside = g.bars.iter().any(|&(base, len, mem)| !mem && len > 0 && len <= 0x100 && port >= base && port + width <= base + len);
     if !inside { return u64::MAX; }
     let p = port as u16;
-    unsafe {
-        use x86_64::instructions::port::Port;
-        if op & PIO_WRITE != 0 {
-            match width { 1 => Port::<u8>::new(p).write(val as u8), 2 => Port::<u16>::new(p).write(val as u16), _ => Port::<u32>::new(p).write(val as u32) }
-            0
-        } else {
-            match width { 1 => Port::<u8>::new(p).read() as u64, 2 => Port::<u16>::new(p).read() as u64, _ => Port::<u32>::new(p).read() as u64 }
-        }
+    if op & PIO_WRITE != 0 {
+        match width { 1 => cpu::out8(p, val as u8), 2 => cpu::out16(p, val as u16), _ => cpu::out32(p, val as u32) }
+        0
+    } else {
+        match width { 1 => cpu::in8(p) as u64, 2 => cpu::in16(p) as u64, _ => cpu::in32(p) as u64 }
     }
 }
 
@@ -279,24 +277,21 @@ pub fn nic_name() -> (String, &'static str) {
 pub fn nic_ready() -> Option<[u8; 6]> {
     use proc::sysabi::nic::*;
     let mac = (*NIC_MAC.lock())?;
-    nic_with(|b| unsafe {
-        let r = |o: usize| core::ptr::read_volatile((b + o as u64) as *const u32);
-        (r(O_MAGIC) == MAGIC && r(O_READY) == 1).then_some(mac)
-    }).flatten()
+    nic_with(|b| (mmio::rd32(b, O_MAGIC) == MAGIC && mmio::rd32(b, O_READY) == 1).then_some(mac)).flatten()
 }
 
 /// After S3: ask the network driver to reset and reprogram its device.
 pub fn nic_reset() {
     use proc::sysabi::nic::*;
     let e = NIC_EPOCH.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
-    nic_with(|b| unsafe { core::ptr::write_volatile((b + O_EPOCH as u64) as *mut u32, e) });
+    nic_with(|b| mmio::wr32(b, O_EPOCH, e));
 }
 
 /// Whether the driver has handled the latest reset request.
 pub fn nic_acked() -> bool {
     use proc::sysabi::nic::*;
     let e = NIC_EPOCH.load(core::sync::atomic::Ordering::Relaxed);
-    nic_with(|b| unsafe { core::ptr::read_volatile((b + O_ACK as u64) as *const u32) == e }).unwrap_or(false)
+    nic_with(|b| mmio::rd32(b, O_ACK) == e).unwrap_or(false)
 }
 
 fn nic_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
@@ -311,18 +306,12 @@ fn nic_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
     let is_nic = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.nic && g.probe_base.is_none()));
     let ok = core::cell::Cell::new(false);
     proc::answer(pid, |sp| {
-        if !is_nic || op != 0 || va % 4096 != 0 || !sp.dma_contains(va, BYTES as u64) { return (u64::MAX, None); }
-        let Some(base) = sp.translate_w(va) else { return (u64::MAX, None) };
-        for i in 1..PAGES as u64 {
-            if sp.translate_w(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
-        }
-        unsafe {
-            let w = |o: usize, v: u32| core::ptr::write_volatile((base + o as u64) as *mut u32, v);
-            core::ptr::write_bytes(base as *mut u8, 0, HEADER_BYTES);
-            w(O_MAGIC, MAGIC);
-            core::ptr::copy_nonoverlapping(mac.as_ptr(), (base + O_MAC as u64) as *mut u8, 6);
-            w(O_EPOCH, epoch);
-        }
+        if !is_nic || op != 0 { return (u64::MAX, None); }
+        let Some(base) = sp.mailbox(va, BYTES) else { return (u64::MAX, None) };
+        mmio::clear(base, HEADER_BYTES);
+        mmio::wr32(base, O_MAGIC, MAGIC);
+        mmio::put(base, O_MAC, &mac);
+        mmio::wr32(base, O_EPOCH, epoch);
         without_interrupts(|| { if let Some(g) = GRANTS.lock().iter_mut().find(|g| g.pid == pid) { g.mailbox = Some(base); } });
         ok.set(true);
         (0, None)
@@ -346,16 +335,11 @@ fn blk_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
     let is_blk = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.blk && g.probe_base.is_none() && g.mailbox.is_none()));
     let ok = core::cell::Cell::new(false);
     proc::answer(pid, |sp| {
-        if !is_blk || op != 0 || va % 4096 != 0 || !sp.dma_contains(va, BYTES as u64) { return (u64::MAX, None); }
-        let Some(base) = sp.translate_w(va) else { return (u64::MAX, None) };
-        for i in 1..PAGES as u64 {
-            if sp.translate_w(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
-        }
-        unsafe {
-            core::ptr::write_bytes(base as *mut u8, 0, HEADER_BYTES);
-            core::ptr::write_volatile((base + O_MAGIC as u64) as *mut u32, MAGIC);
-            core::ptr::write_volatile((base + O_EPOCH as u64) as *mut u32, 1);
-        }
+        if !is_blk || op != 0 { return (u64::MAX, None); }
+        let Some(base) = sp.mailbox(va, BYTES) else { return (u64::MAX, None) };
+        mmio::clear(base, HEADER_BYTES);
+        mmio::wr32(base, O_MAGIC, MAGIC);
+        mmio::wr32(base, O_EPOCH, 1);
         without_interrupts(|| { if let Some(g) = GRANTS.lock().iter_mut().find(|g| g.pid == pid) { g.mailbox = Some(base); } });
         ok.set(true);
         (0, None)
@@ -383,16 +367,11 @@ fn snd_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
     let is_snd = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.snd && g.probe_base.is_none() && g.mailbox.is_none()));
     let ok = core::cell::Cell::new(false);
     proc::answer(pid, |sp| {
-        if !is_snd || op != 0 || va % 4096 != 0 || !sp.dma_contains(va, BYTES as u64) { return (u64::MAX, None); }
-        let Some(base) = sp.translate_w(va) else { return (u64::MAX, None) };
-        for i in 1..PAGES as u64 {
-            if sp.translate_w(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
-        }
-        unsafe {
-            core::ptr::write_bytes(base as *mut u8, 0, HEADER_BYTES);
-            core::ptr::write_volatile((base + O_MAGIC as u64) as *mut u32, MAGIC);
-            core::ptr::write_volatile((base + O_EPOCH as u64) as *mut u32, 1);
-        }
+        if !is_snd || op != 0 { return (u64::MAX, None); }
+        let Some(base) = sp.mailbox(va, BYTES) else { return (u64::MAX, None) };
+        mmio::clear(base, HEADER_BYTES);
+        mmio::wr32(base, O_MAGIC, MAGIC);
+        mmio::wr32(base, O_EPOCH, 1);
         without_interrupts(|| { if let Some(g) = GRANTS.lock().iter_mut().find(|g| g.pid == pid) { g.mailbox = Some(base); } });
         ok.set(true);
         (0, None)
@@ -450,7 +429,7 @@ pub fn sensor_with<R>(bdf: (u8, u8, u8), f: impl FnOnce(u64, u32) -> R) -> Optio
 
 /// Whether the platform-management driver at `bdf` registered its mailbox and has read the BMC's sensors.
 pub fn sensor_ready(bdf: (u8, u8, u8)) -> bool {
-    sensor_with(bdf, |b, _| unsafe { core::ptr::read_volatile((b + proc::sysabi::sensor::O_READY as u64) as *const u32) } == 1).unwrap_or(false)
+    sensor_with(bdf, |b, _| mmio::rd32(b, proc::sysabi::sensor::O_READY) == 1).unwrap_or(false)
 }
 
 /// `usb` op 2 from a platform-management driver: its `sysabi::sensor` mailbox.
@@ -459,12 +438,10 @@ fn sensor_register(pid: u32, va: u64, log: &mut dyn FnMut(String)) {
     let is_sensor = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.sensor && g.usb_box.is_none()));
     let ok = core::cell::Cell::new(false);
     proc::answer(pid, |sp| {
-        if !is_sensor || va % 4096 != 0 || !sp.dma_contains(va, BYTES as u64) { return (u64::MAX, None); }
-        let Some(base) = sp.translate_w(va) else { return (u64::MAX, None) };
-        unsafe {
-            core::ptr::write_bytes(base as *mut u8, 0, BYTES);
-            core::ptr::write_volatile((base + O_MAGIC as u64) as *mut u32, MAGIC);
-        }
+        if !is_sensor { return (u64::MAX, None); }
+        let Some(base) = sp.mailbox(va, BYTES) else { return (u64::MAX, None) };
+        mmio::clear(base, BYTES);
+        mmio::wr32(base, O_MAGIC, MAGIC);
         without_interrupts(|| { if let Some(g) = GRANTS.lock().iter_mut().find(|g| g.pid == pid) { g.usb_box = Some(base); } });
         ok.set(true);
         (0, None)
@@ -479,16 +456,11 @@ fn chr_register(pid: u32, va: u64, log: &mut dyn FnMut(String)) {
     let is_chr = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.chr && g.usb_box.is_none()));
     let ok = core::cell::Cell::new(false);
     proc::answer(pid, |sp| {
-        if !is_chr || va % 4096 != 0 || !sp.dma_contains(va, BYTES as u64) { return (u64::MAX, None); }
-        let Some(base) = sp.translate_w(va) else { return (u64::MAX, None) };
-        for i in 1..PAGES as u64 {
-            if sp.translate_w(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
-        }
-        unsafe {
-            core::ptr::write_bytes(base as *mut u8, 0, BYTES);
-            core::ptr::write_volatile((base + O_MAGIC as u64) as *mut u32, MAGIC);
-            core::ptr::write_volatile((base + O_EPOCH as u64) as *mut u32, 1);
-        }
+        if !is_chr { return (u64::MAX, None); }
+        let Some(base) = sp.mailbox(va, BYTES) else { return (u64::MAX, None) };
+        mmio::clear(base, BYTES);
+        mmio::wr32(base, O_MAGIC, MAGIC);
+        mmio::wr32(base, O_EPOCH, 1);
         without_interrupts(|| { if let Some(g) = GRANTS.lock().iter_mut().find(|g| g.pid == pid) { g.usb_box = Some(base); } });
         ok.set(true);
         (0, None)
@@ -505,16 +477,11 @@ fn usb_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
     let is_usb = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.probe_base.is_none() && g.usb_box.is_none() && ((g.usb && g.mailbox.is_some()) || g.ps2)));
     let ok = core::cell::Cell::new(false);
     proc::answer(pid, |sp| {
-        if !is_usb || op != 0 || va % 4096 != 0 || !sp.dma_contains(va, BYTES as u64) { return (u64::MAX, None); }
-        let Some(base) = sp.translate_w(va) else { return (u64::MAX, None) };
-        for i in 1..PAGES as u64 {
-            if sp.translate_w(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
-        }
-        unsafe {
-            core::ptr::write_bytes(base as *mut u8, 0, BYTES);
-            core::ptr::write_volatile((base + O_MAGIC as u64) as *mut u32, MAGIC);
-            core::ptr::write_volatile((base + O_EPOCH as u64) as *mut u32, 1);
-        }
+        if !is_usb || op != 0 { return (u64::MAX, None); }
+        let Some(base) = sp.mailbox(va, BYTES) else { return (u64::MAX, None) };
+        mmio::clear(base, BYTES);
+        mmio::wr32(base, O_MAGIC, MAGIC);
+        mmio::wr32(base, O_EPOCH, 1);
         without_interrupts(|| { if let Some(g) = GRANTS.lock().iter_mut().find(|g| g.pid == pid) { g.usb_box = Some(base); } });
         ok.set(true);
         (0, None)
@@ -645,7 +612,7 @@ pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(S
                 (Some(base), 0x6001c | 0x6101c |
                     0x70180 | 0x70188 | 0x7019c | 0x701a4 | 0x701ac |
                     0x71180 | 0x71188 | 0x7119c | 0x711a4 | 0x711ac) =>
-                    unsafe { core::ptr::read_volatile((base + r.a) as *const u32) as u64 },
+                    mmio::r32(base + r.a) as u64,
                 _ => u64::MAX,
             };
             proc::answer(r.pid, |_| (value, None));

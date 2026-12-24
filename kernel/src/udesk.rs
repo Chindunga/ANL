@@ -51,11 +51,10 @@ fn now_ms() -> u64 { crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10 }
 
 fn image() -> Option<&'static [u8]> { crate::PROGRAMS.iter().find(|(n, _)| *n == "desktopd").map(|(_, i)| *i) }
 
+// SAFETY: `repr(C)`, only integers, floats and byte arrays.
+unsafe impl proc::Plain for Ctl {}
 fn read_ctl(pid: u32, at: u64) -> Option<Ctl> {
-    let mut raw = [0u8; core::mem::size_of::<Ctl>()];
-    if !proc::peek(pid, at, &mut raw) { return None; }
-    // Every bit pattern is a valid Ctl: it holds only integers.
-    let c: Ctl = unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const Ctl) };
+    let c: Ctl = proc::peek_plain(pid, at)?;
     (c.magic == ipc::MAGIC && c.version == ipc::VERSION).then_some(c)
 }
 
@@ -249,12 +248,12 @@ impl Remote {
         if x0 == 0 && x1 == w {
             // Whole rows: one copy.
             let dst = &mut px[y0 * w..y1 * w];
-            let bytes = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, dst.len() * 4) };
+            let bytes = crate::video::pixel_bytes(dst);
             return proc::peek(self.pid, c.back_addr + (y0 * w * 4) as u64, bytes);
         }
         for y in y0..y1 {
             let dst = &mut px[y * w + x0..y * w + x1];
-            let bytes = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, dst.len() * 4) };
+            let bytes = crate::video::pixel_bytes(dst);
             if !proc::peek(self.pid, c.back_addr + ((y * w + x0) * 4) as u64, bytes) { return false; }
         }
         true
@@ -457,7 +456,7 @@ impl Screen {
             let mut buf = Vec::new();
             if let Some(pc) = pic {
                 buf.resize(pc.w * pc.h, 0u32);
-                let bytes = unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, buf.len() * 4) };
+                let bytes = crate::video::pixel_bytes(&mut buf);
                 if !proc::peek(pc.pid, pc.addr, bytes) { buf.clear(); }
             }
             let t = MediaTick { frame: pic.filter(|_| !buf.is_empty()).map(|pc| (&buf[..], pc.w, pc.h)), ..t };

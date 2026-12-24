@@ -53,9 +53,7 @@ pub(super) fn write_status(s: &mut Sched, me: u32, status: u64, code: i64) {
     let owner = s.tasks.iter_mut().flatten().find(|t| t.pid == me).and_then(|t| t.sp_mut(&mut s.spaces));
     if let Some(sp) = owner {
         if !sp.user_buffer(status, 8, true) { return; }
-        for (k, b) in code.to_le_bytes().iter().enumerate() {
-            if let Some(a) = sp.translate_w(status + k as u64) { unsafe { *(a as *mut u8) = *b; } }
-        }
+        sp.write(status, &code.to_le_bytes());
     }
 }
 
@@ -113,6 +111,8 @@ pub(super) fn trace_ended(group: u32) {
 /// Gate entry. A call whose buffer lies on a page that is swapped out to disk is restarted once the kernel
 /// task has fetched the page, instead of failing.
 pub(super) extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
+    // SAFETY: the stub passes the address of the frame it has just saved on the caller's kernel stack. This task is
+    // on the CPU, so nobody else uses the frame until the call returns.
     let f = unsafe { &mut *(rsp as *mut Frame) };
     let nr = f.rax;
     let _ = crate::swap::take_want();
@@ -144,13 +144,16 @@ pub(super) extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
         let va = crate::swap::take_want();
         if va != 0 {
             let mut lock = SCHED.lock(); let s = &mut *lock;
-            let cur = s.cur[smp::cpu()];
+            let cpu = smp::cpu();
+            let cur = s.cur[cpu];
             let now = TICKS.load(Ordering::Relaxed);
             let t = s.tasks[cur].as_mut().unwrap();
             if pagein_wait(t, va, now) {
                 t.pagein = va;
                 f.rax = nr;
                 f.rip -= 2;
+                // It sleeps until the page is there, then makes the call again.
+                if t.state == State::Ready { sleep_for_page(t); return switch(s, cpu, rsp); }
             }
         }
     }
@@ -158,6 +161,8 @@ pub(super) extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
 }
 
 pub(super) extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
+    // SAFETY: the stub passes the address of the frame it has just saved on the caller's kernel stack. This task is
+    // on the CPU, so nobody else uses the frame until the call returns.
     let f = unsafe { &mut *(rsp as *mut Frame) };
     let cpu = smp::cpu();
     let mut lock = SCHED.lock(); let s = &mut *lock;
@@ -261,15 +266,14 @@ pub(super) extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                 let mut buf = alloc::vec![0u8; cap as usize];
                 let n = crate::pwrport::status_bytes(&mut buf);
                 if n > 0 && !sp.user_buffer(ptr, n as u64, true) { f.rax = Errno::Fault.ret(); return rsp; }
-                for (i, b) in buf[..n].iter().enumerate() { unsafe { *(sp.translate_w(ptr + i as u64).unwrap() as *mut u8) = *b; } }
+                if !sp.write_all(ptr, &buf[..n]) { f.rax = Errno::Fault.ret(); return rsp; }
                 f.rax = n as u64;
                 return rsp;
             }
             let mut name = [0u8; crate::pwrport::ipc::NAME];
             if matches!(f.rdi, sysabi::POWER_ASSERT | sysabi::POWER_SET) {
                 let ptr = f.r10;
-                if !sp.user_buffer(ptr, name.len() as u64, false) { f.rax = Errno::Fault.ret(); return rsp; }
-                for (i, b) in name.iter_mut().enumerate() { *b = unsafe { *(sp.translate(ptr + i as u64).unwrap() as *const u8) }; }
+                if !sp.user_buffer(ptr, name.len() as u64, false) || !sp.read_all(ptr, &mut name) { f.rax = Errno::Fault.ret(); return rsp; }
                 // Always a terminated, printable name.
                 name[crate::pwrport::ipc::NAME - 1] = 0;
                 if crate::pwrport::ipc::name_text(&name).is_empty() && name[0] != 0 { f.rax = Errno::Inval.ret(); return rsp; }
@@ -330,12 +334,13 @@ pub(super) extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             let t = s.tasks[cur].as_mut().unwrap();
             let Some(sp) = t.sp_mut(&mut s.spaces) else { f.rax = u64::MAX; return rsp; };
             if !sp.user_buffer(ptr, len, false) { f.rax = u64::MAX; return rsp; }
+            let mut said = [0u8; 4096];
+            let len = sp.read(ptr, &mut said[..len as usize]) as u64;
             let mut n = 0;
             while n < len {
                 let next = (t.head + 1) % OUT;
                 if next == t.tail { break; }
-                let Some(address) = sp.translate(ptr + n) else { break; };
-                t.out[t.head] = unsafe { *(address as *const u8) };
+                t.out[t.head] = said[n as usize];
                 t.head = next;
                 n += 1;
             }
@@ -428,7 +433,7 @@ pub(super) extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                 SYS_SCREEN => crate::udrv::screen(t.pid, f.rdi),
                 _ => if crate::udrv::dma_granted(t.pid) {
                     let va = f.rdi;
-                    if va >= DMA_BASE && va < USER_BASE + 0x40_0000_0000 { t.sp(&s.spaces).and_then(|sp| sp.translate(va)).unwrap_or(0) } else { 0 }
+                    if va >= DMA_BASE && va < USER_BASE + 0x40_0000_0000 { t.sp(&s.spaces).and_then(|sp| sp.dma_address(va)).unwrap_or(0) } else { 0 }
                 } else { u64::MAX },
             };
             rsp
@@ -509,8 +514,7 @@ pub(super) extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             let mut buf = [0u8; sysabi::MSG_MAX];
             {
                 let sp = s.tasks[cur].as_mut().unwrap().sp_mut(&mut s.spaces).unwrap();
-                if !sp.user_buffer(ptr, len, false) { f.rax = Errno::Fault.ret(); return rsp; }
-                for i in 0..len as usize { buf[i] = unsafe { *(sp.translate(ptr + i as u64).unwrap() as *const u8) }; }
+                if !sp.user_buffer(ptr, len, false) || !sp.read_all(ptr, &mut buf[..len as usize]) { f.rax = Errno::Fault.ret(); return rsp; }
             }
             let Some(dst) = s.tasks.iter_mut().flatten().find(|t| t.pid == to && !t.idle && t.pid != 0) else { f.rax = Errno::Srch.ret(); return rsp; };
             if dst.state == State::Dead { f.rax = Errno::Srch.ret(); return rsp; }
@@ -653,13 +657,9 @@ pub(super) extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             // From the kernel's ChaCha20 generator, seeded from the CPU generator and the entropy pool.
             let mut buf = [0u8; sysabi::RANDOM_MAX as usize];
             aurora_crypto::rng::fill(&mut buf[..f.rsi as usize]);
-            let mut done = 0u64;
-            for &b in &buf[..f.rsi as usize] {
-                unsafe { *(sp.translate_w(f.rdi + done).unwrap() as *mut u8) = b; }
-                done += 1;
-            }
+            let whole = sp.write_all(f.rdi, &buf[..f.rsi as usize]);
             buf.fill(0);
-            f.rax = done;
+            f.rax = if whole { f.rsi } else { Errno::Fault.ret() };
             rsp
         }
         sysabi::SYS_KILL => {
@@ -708,8 +708,7 @@ pub(super) extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             let n = args.len().min(f.rsi as usize);
             if n > 0 {
                 let Some(sp) = s.tasks[cur].as_mut().unwrap().sp_mut(&mut s.spaces) else { f.rax = Errno::Fault.ret(); return rsp; };
-                if !sp.user_buffer(f.rdi, n as u64, true) { f.rax = Errno::Fault.ret(); return rsp; }
-                for (k, b) in args[..n].iter().enumerate() { unsafe { *(sp.translate_w(f.rdi + k as u64).unwrap() as *mut u8) = *b; } }
+                if !sp.user_buffer(f.rdi, n as u64, true) || !sp.write_all(f.rdi, &args[..n]) { f.rax = Errno::Fault.ret(); return rsp; }
             }
             f.rax = args.len() as u64;
             rsp
@@ -759,8 +758,8 @@ pub(super) extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             let (addr, size) = (f.rdi, sysabi::SIGFRAME_BYTES);
             if !sp.user_buffer(addr, size, false) { f.rax = Errno::Fault.ret(); return rsp; }
             let mut raw = [0u8; sysabi::SIGFRAME_BYTES as usize];
-            for (k, b) in raw.iter_mut().enumerate() { *b = unsafe { *(sp.translate(addr + k as u64).unwrap() as *const u8) }; }
-            let mut saved: Frame = unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const Frame) };
+            if !sp.read_all(addr, &mut raw) { f.rax = Errno::Fault.ret(); return rsp; }
+            let mut saved: Frame = plain(&raw);
             // The program wrote this memory: only user addresses and user flags come back from it.
             if !(USER_BASE..USER_END).contains(&saved.rip) || !(USER_BASE..=USER_END).contains(&saved.rsp) { f.rax = Errno::Inval.ret(); return rsp; }
             saved.cs = f.cs; saved.ss = f.ss;
@@ -804,17 +803,8 @@ pub(super) extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             if f.rsi as usize > if detail { sysabi::SVC_DETAIL_MAX } else { sysabi::SVC_REPORT_MAX } { f.rax = Errno::TooBig.ret(); return rsp; }
             let Some(sp) = s.tasks[cur].as_mut().unwrap().sp_mut(&mut s.spaces) else { f.rax = Errno::Fault.ret(); return rsp; };
             if f.rsi != 0 && !sp.user_buffer(f.rdi, f.rsi, false) { f.rax = Errno::Fault.ret(); return rsp; }
-            // Copied a page at a time. The scheduler lock is held, so these spin locks are only ever taken in this order.
-            let copy = |dst: &mut [u8]| {
-                let mut i = 0usize;
-                while i < dst.len() {
-                    let va = f.rdi + i as u64;
-                    let n = ((4096 - (va & 0xfff)) as usize).min(dst.len() - i);
-                    let pa = sp.translate(va).unwrap();
-                    dst[i..i + n].copy_from_slice(unsafe { core::slice::from_raw_parts(pa as *const u8, n) });
-                    i += n;
-                }
-            };
+            // The scheduler lock is held, so these spin locks are only ever taken in this order.
+            let copy = |dst: &mut [u8]| { sp.read(f.rdi, dst); };
             if detail {
                 let mut r = SVC_DETAIL.lock();
                 copy(&mut r.0[..f.rsi as usize]);
@@ -891,7 +881,7 @@ pub(super) extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
         }
         sysabi::SYS_THREAD => {
             let (me, group, ok, good) = { let t = s.tasks[cur].as_mut().unwrap(); (t.pid, t.group, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid),
-                t.sp_mut(&mut s.spaces).is_some_and(|sp| sp.translate(f.rdi).is_some() && f.rsi >= 64 && sp.user_buffer(f.rsi - 64, 64, true))) };
+                t.sp_mut(&mut s.spaces).is_some_and(|sp| sp.mapped_at(f.rdi) && f.rsi >= 64 && sp.user_buffer(f.rsi - 64, 64, true))) };
             if !ok { f.rax = Errno::Perm.ret(); return rsp; }
             if !good || f.rsi & 15 != 0 { f.rax = Errno::Fault.ret(); return rsp; }
             if s.tasks.iter().flatten().filter(|c| c.group == group && c.thread && c.state != State::Dead).count() >= sysabi::MAX_THREADS { f.rax = Errno::Again.ret(); return rsp; }
@@ -1048,7 +1038,7 @@ pub(super) extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             if t.pid == 0 || t.idle || crate::udrv::granted(t.pid) { f.rax = Errno::Perm.ret(); return rsp; }
             if f.rdi != 0 && !(USER_BASE..USER_BASE + (1 << 39)).contains(&f.rdi) { f.rax = Errno::Fault.ret(); return rsp; }
             t.tls = f.rdi;
-            unsafe { x86_64::registers::model_specific::FsBase::write(x86_64::VirtAddr::new(t.tls)); }
+            x86_64::registers::model_specific::FsBase::write(x86_64::VirtAddr::new(t.tls));
             f.rax = 0;
             rsp
         }

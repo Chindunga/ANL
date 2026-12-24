@@ -450,7 +450,7 @@ impl Net {
         self.put(offset_of!(Ctl, req_seq), &self.req_seq.to_le_bytes());
         self.wake();
         let (pid, seq) = (self.pid, self.req_seq);
-        let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+        let t0 = crate::arch::cpu::rdtsc();
         let mut answer = None;
         wait_until(pid, ms + 3000, || {
             self.poll();
@@ -466,11 +466,11 @@ impl Net {
         // to it. Starting the HTTP server maps six socket buffers, which takes tens of milliseconds and would hide
         // the doorbell's effect in an average over a few requests.
         if matches!(op, ipc::OP_DNS_LIST | ipc::OP_DNS_FLUSH) {
-            let us = proc::tsc_us(unsafe { core::arch::x86_64::_rdtsc() }.saturating_sub(t0));
+            let us = proc::tsc_us(crate::arch::cpu::rdtsc().saturating_sub(t0));
             self.asked += 1; self.ask_us += us; self.ask_max_us = self.ask_max_us.max(us);
         }
         if op == ipc::OP_SOCK_SEND {
-            let us = proc::tsc_us(unsafe { core::arch::x86_64::_rdtsc() }.saturating_sub(t0));
+            let us = proc::tsc_us(crate::arch::cpu::rdtsc().saturating_sub(t0));
             self.sends += 1; self.send_us += us; self.send_max_us = self.send_max_us.max(us);
         }
         let len = (a.resp_len as usize).min(ipc::RESP_MAX);
@@ -974,11 +974,10 @@ fn junk_checksums(f: &mut [u8]) {
     f[l4 + at..l4 + at + 2].copy_from_slice(&c.to_be_bytes());
 }
 
+// SAFETY: `repr(C)`, only integers, floats and byte arrays.
+unsafe impl proc::Plain for Ctl {}
 fn read_ctl(pid: u32, at: u64) -> Option<Ctl> {
-    let mut raw = [0u8; core::mem::size_of::<Ctl>()];
-    if !proc::peek(pid, at, &mut raw) { return None; }
-    // Every bit pattern is a valid Ctl: it holds only integers and byte arrays.
-    let c: Ctl = unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const Ctl) };
+    let c: Ctl = proc::peek_plain(pid, at)?;
     (c.magic == ipc::MAGIC && c.version == ipc::VERSION).then_some(c)
 }
 

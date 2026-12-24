@@ -1,7 +1,7 @@
 //! ACPI: finds the RSDP from the UEFI configuration table, walks the XSDT,
 //! counts CPUs from the MADT, and implements S5 power-off and reset from the
 //! FADT (+ the \_S5 package in the DSDT).
-use x86_64::instructions::port::Port;
+use crate::arch::cpu::{out16, out8};
 use crate::intel_media::{self, Topology};
 
 pub use super::acpi_tables::Tables;
@@ -19,6 +19,8 @@ struct Identity { limit: u64 }
 impl super::acpi_tables::Phys for Identity {
     fn bytes(&self, addr: u64, len: usize) -> Option<&[u8]> {
         if addr == 0 || addr.checked_add(len as u64)? > self.limit { return None; }
+        // SAFETY: inside the identity map (just checked); the firmware's tables do not change after boot, and the
+        // kernel never hands their memory out (the memory map marks it reserved or reclaimable, not free).
         Some(unsafe { core::slice::from_raw_parts(addr as *const u8, len) })
     }
 }
@@ -30,6 +32,7 @@ pub fn parse(rsdp: u64, phys_limit: u64) -> Option<Acpi> {
     // malformed one or several mean the description cannot be trusted.
     let intel_media = match (t.dmars, t.dmar) {
         (0, _) => Topology::Absent,
+        // SAFETY: `parse` found the table at `at` whole, `n` bytes long, through the checked view above.
         (1, Some((at, n))) => intel_media::discover(unsafe { core::slice::from_raw_parts(at as *const u8, n) }),
         _ => Topology::Invalid,
     };
@@ -39,13 +42,13 @@ pub fn parse(rsdp: u64, phys_limit: u64) -> Option<Acpi> {
 impl Acpi {
     pub fn power_off(&self) -> ! {
         if self.pm1a_cnt != 0 {
-            unsafe { Port::<u16>::new(self.pm1a_cnt).write((self.slp_typ_a << 10) | (1 << 13)) };
+            out16(self.pm1a_cnt, (self.slp_typ_a << 10) | (1 << 13));
         }
         loop { x86_64::instructions::hlt(); }
     }
     pub fn reset(&self) -> ! {
-        if let Some((1, addr, v)) = self.reset { unsafe { Port::<u8>::new(addr as u16).write(v) }; }
-        unsafe { Port::<u8>::new(0x64).write(0xFE) };
+        if let Some((1, addr, v)) = self.reset { out8(addr as u16, v); }
+        out8(0x64, 0xFE);
         loop { x86_64::instructions::hlt(); }
     }
 }
