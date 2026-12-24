@@ -43,7 +43,7 @@ struct Port {
     found: bool,
     /// The card is playing speech; silence has been queued after the end.
     playing: bool,
-    tail: bool,
+    tail: u64,
     /// Announcements dropped while the Player held the card (logged once each time it starts holding it).
     held_noted: bool,
     /// Announcements passed on, pages played (for `services` and the tests).
@@ -54,7 +54,7 @@ struct Port {
 
 impl Port {
     const fn none(gen: u64) -> Port {
-        Port { pid: 0, gen, ctl: 0, ring: 0, rd: 0, seq: 0, found: true, playing: false, tail: false, held_noted: false, said: 0, pages: 0, first_noted: false }
+        Port { pid: 0, gen, ctl: 0, ring: 0, rd: 0, seq: 0, found: true, playing: false, tail: 0, held_noted: false, said: 0, pages: 0, first_noted: false }
     }
     fn same(&self, o: &Port) -> bool { self.pid == o.pid && self.gen == o.gen }
 }
@@ -202,7 +202,7 @@ fn move_sound(p: &mut Port, hda: Option<&mut Hda>, player: bool) {
             let _ = proc::poke(pid, ctl + offset_of!(ipc::Ctl, ring_rd) as u64, &rd.to_le_bytes());
         }
         // Speech on the card when the Player opened: stopped (and rewound) before the Player's sound goes in.
-        if p.playing { h.stop(); p.playing = false; p.tail = false; }
+        if p.playing { h.stop(); p.playing = false; p.tail = 0; }
         return;
     }
     p.held_noted = false;
@@ -211,7 +211,7 @@ fn move_sound(p: &mut Port, hda: Option<&mut Hda>, player: bool) {
         p.found = true;
         if at >= p.rd && at <= wr { p.rd = at; }
         if p.playing { h.stop(); p.playing = false; }
-        p.tail = false;
+        p.tail = 0;
     }
     if !p.found { return; }
     if wr < p.rd || wr - p.rd > ipc::RING_BYTES { p.rd = wr; }
@@ -239,7 +239,7 @@ fn move_sound(p: &mut Port, hda: Option<&mut Hda>, player: bool) {
         moved = off / 4096;
         p.rd += off as u64;
         p.pages += moved as u64;
-        p.tail = false;
+        p.tail = 0;
     }
     if moved > 0 && !h.running() {
         h.start();
@@ -248,14 +248,14 @@ fn move_sound(p: &mut Port, hda: Option<&mut Hda>, player: bool) {
     }
     // Everything said and handed over: a little silence, then the card stops (and rewinds) once it played it.
     if p.playing && idle == 1 && p.rd == wr {
-        if !p.tail {
+        if p.tail == 0 {
             let q = h.queued_pages();
             h.feed_pages(q + TAIL_PAGES, &mut |_buf: &mut [i16]| 0);
-            p.tail = true;
-        } else if h.queued_pages() == 0 {
+            p.tail = h.end();
+        } else if h.past(p.tail) {
             h.stop();
             p.playing = false;
-            p.tail = false;
+            p.tail = 0;
             if crate::TEST_SERIAL { serial::write_line(&format!("speech: done, {} announcement(s) and {} pages of sound so far", p.said, p.pages)); }
         }
     }

@@ -222,6 +222,15 @@ impl Hda {
         fence(Ordering::SeqCst);
     }
 
+    /// Where the sound fed so far ends, for [`Hda::past`].
+    pub fn end(&self) -> u64 { self.written }
+    /// Whether the card has played up to `end`. `queued_pages` cannot tell: a card that ran on makes the write
+    /// position follow it, so there always seems to be a page left.
+    pub fn past(&mut self, end: u64) -> bool {
+        if self.running { self.track(); }
+        self.played_bytes >= end
+    }
+
     /// Pages queued and not yet played (a page partly played counts as queued).
     pub fn queued_pages(&mut self) -> usize {
         if self.running { self.track(); }

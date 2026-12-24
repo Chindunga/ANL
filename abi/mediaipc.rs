@@ -14,11 +14,11 @@
 //! it is written only once the kernel has taken picture `n - 2` (`frame_taken`). Sound goes through a ring
 //! of whole 4 KiB pages of 48 kHz stereo samples (`ring_wr` and `ring_rd` count bytes since the start).
 //! Sound-card operations (start, pause, stop) are requests (`sink_seq`, `sink_op`) the kernel carries out
-//! and acknowledges (`sink_ack`), with the samples played published in `played`.
+//! and acknowledges (`sink_ack`), with the samples played published in `clock`.
 //! Commands from the Player window (play or pause, close) go the other way (`cmd_seq`, `cmd`, `cmd_ack`).
 
 pub const MAGIC: u32 = 0x4D45_4449; // "MEDI"
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const TEXT: usize = 160;
 pub const LOGS: usize = 4;
 pub const BARS: usize = 32;
@@ -84,7 +84,10 @@ pub struct Ctl {
     pub ring_wr: u64,
     // Written by the kernel.
     pub ring_rd: u64,
-    pub played: u64,
+    /// The card's position: sample frames played, when that was read (the clock page's ms; 0 while the card stands
+    /// still), and both combined with XOR. The kernel reads it once per desktop pass, 100 ms and more apart while the
+    /// desktop draws, so `mediad` counts on from the time. The third value tells a half-written pair.
+    pub clock: [u64; 3],
     pub frame_taken: u32,
     pub sink_ack: u32,
     pub hda_ready: u32,

@@ -49,7 +49,20 @@ fn wait_kernel(ms: u64, buf: &mut Msg) -> (u8, usize) {
 }
 
 /// The sound card in the kernel, reached through the control block.
-struct Remote { base_wr: u64, running: bool }
+/// `told`: the last position given to the player, which never goes back while the card runs.
+struct Remote { base_wr: u64, running: bool, told: u64 }
+
+/// How far the position is counted on from the kernel's last reading, at most.
+const COUNT_ON_MS: u64 = 400;
+
+/// The kernel's last reading of the card's position: (sample frames, when; 0: the card stands still).
+fn reading() -> (u64, u64) {
+    loop {
+        let [played, at, both] = get!(clock);
+        if played ^ at == both { return (played, at); }
+        core::hint::spin_loop();
+    }
+}
 
 impl Remote {
     /// Asks the kernel to start, pause or stop the card and waits until it has.
@@ -68,7 +81,7 @@ impl Remote {
 
 impl Sink for Remote {
     fn ready(&self) -> bool { get!(hda_ready) != 0 }
-    fn start(&mut self) { self.request(ipc::SINK_START); self.running = true; }
+    fn start(&mut self) { self.request(ipc::SINK_START); self.running = true; self.told = 0; }
     fn pause(&mut self) { self.request(ipc::SINK_PAUSE); self.running = false; }
     fn stop(&mut self) {
         self.request(ipc::SINK_STOP);
@@ -76,13 +89,21 @@ impl Sink for Remote {
         // The kernel dropped what was left in the ring.
         self.base_wr = get!(ring_wr);
     }
-    fn played(&mut self) -> u64 { get!(played) }
+    fn played(&mut self) -> u64 {
+        let (played, at) = reading();
+        if at == 0 || !self.running { return played; }
+        // 48 frames a millisecond since then, but never past what the card was given.
+        let on = uptime_ms().saturating_sub(at).min(COUNT_ON_MS) * 48;
+        let given = (get!(ring_wr) - self.base_wr) / 4;
+        self.told = self.told.max((played + on).min(given.max(played)));
+        self.told
+    }
     fn underruns(&self) -> u32 { get!(underruns) }
     fn feed_pages(&mut self, pages: usize, src: &mut dyn FnMut(&mut [i16]) -> usize) {
         let ring = ipc::RING_BYTES;
         let pages = pages.min((ring / 4096) as usize - 1) as u64;
         let wr = get!(ring_wr);
-        let queued = (wr - self.base_wr).saturating_sub(get!(played) * 4);
+        let queued = (wr - self.base_wr).saturating_sub(reading().0 * 4);
         let mut left = (pages * 4096).saturating_sub(queued) / 4096;
         // AAC decoding is slow here (soft float, ~15 ms a page): once the card plays, decode in small pieces so a
         // picture that falls due is not held up behind a long refill. One page per step while the card holds more
@@ -176,7 +197,7 @@ extern "C" fn run() -> ! {
     pb.armed = true;
     fence(Ordering::SeqCst);
     put!(state, ipc::STATE_OPENED);
-    let mut sink = Remote { base_wr: 0, running: false };
+    let mut sink = Remote { base_wr: 0, running: false, told: 0 };
     let mut slots: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
     let mut pending: Option<(Vec<u32>, usize, usize)> = None;
     let mut lines: alloc::collections::VecDeque<alloc::string::String> = alloc::collections::VecDeque::new();
@@ -185,7 +206,7 @@ extern "C" fn run() -> ! {
     let (mut last_played, mut played_at, mut slow_notes) = (0u64, 0u64, 0u32);
     loop {
         let now = uptime_ms();
-        let p = get!(played);
+        let p = reading().0;
         if p != last_played {
             if last_played != 0 && now - played_at > 80 && slow_notes < 6 && pb.playing {
                 slow_notes += 1;

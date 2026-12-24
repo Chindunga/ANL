@@ -64,12 +64,15 @@ pub struct Step { pub frame: Option<(Vec<u32>, usize, usize)>, pub pos_ms: u64, 
 /// How far the clock may run on the system timer past the sound card's last position step.
 const HDA_SLEW_MS: u64 = 50;
 
+/// A sound stream before its first reading: it has no step to run on from yet.
+const NEW: (u64, u64, u64) = (0, u64::MAX, 0);
+
 /// A stepped position `pos` (microseconds) read at `now_ms`, smoothed: between steps the clock runs on the
 /// timer from when the step was first seen, by at most `HDA_SLEW_MS` (an underrun or the end of the sound
 /// stops it there), and it never goes back. `seen` is (last position, when first seen, last clock given out).
 fn smooth_clock(seen: &mut (u64, u64, u64), pos: u64, now_ms: u64, playing: bool) -> u64 {
     let (last, at, given) = *seen;
-    let at = if pos != last { now_ms } else { at };
+    let at = if pos != last || at == u64::MAX { now_ms } else { at };
     let ahead = if playing { now_ms.saturating_sub(at).min(HDA_SLEW_MS) * 1000 } else { 0 };
     let clock = (pos + ahead).max(given);
     *seen = (pos, at, clock);
@@ -92,7 +95,7 @@ impl Playback {
         let sync = m.video.as_ref().map(|v| AvSync::new(v.frame_us, v.frames.len()));
         let still_label = m.still.as_ref().map(|i| format!("{} {}x{}", m.kind.label(), i.w, i.h));
         Ok(Playback { path: String::from(path), file, m, sync, cursor: 0, playing: false, ended: false,
-            t_acc_us: 0, t_from_ms: None, uses_hda: false, hda_base: 0, hda_seen: (0, 0, 0), last_levels_ms: 0, log: Vec::new(),
+            t_acc_us: 0, t_from_ms: None, uses_hda: false, hda_base: 0, hda_seen: NEW, last_levels_ms: 0, log: Vec::new(),
             error: None, native_started: false, audio_failed: false, frame_buf: Vec::new(), still_label, armed: false })
     }
 
@@ -133,6 +136,8 @@ impl Playback {
     /// Starts (or restarts after the end) playback.
     pub fn start(&mut self, hda: Option<&mut (dyn Sink + 'static)>, now_ms: u64) {
         if self.ended { self.rewind(); }
+        // After a pause the clock goes on from the sound's next reading, not from when it stopped.
+        self.hda_seen.1 = NEW.1;
         if self.native_video() {
             self.playing = true;
             if self.native_started {
@@ -158,7 +163,7 @@ impl Playback {
     }
 
     fn rewind(&mut self) {
-        self.cursor = 0; self.ended = false; self.t_acc_us = 0; self.t_from_ms = None; self.hda_base = 0; self.hda_seen = (0, 0, 0);
+        self.cursor = 0; self.ended = false; self.t_acc_us = 0; self.t_from_ms = None; self.hda_base = 0; self.hda_seen = NEW;
         if let Some(s) = self.sync.as_mut() { *s = AvSync::new(s.frame_us, s.frames); }
         if let Some(v) = self.m.native_video.as_mut() {
             v.rewind();
@@ -398,6 +403,16 @@ mod clock_tests {
         let mut seen = (0, 0, 0);
         smooth_clock(&mut seen, 800_000, 800, true);
         assert_eq!(smooth_clock(&mut seen, 800_000, 845, true), 845_000);
+    }
+
+    /// The first reading of a new stream used to be 50 ms ahead (it was "first seen" at time 0), which dropped a
+    /// picture at the start of every film with sound.
+    #[test]
+    fn a_new_sound_stream_starts_at_zero() {
+        let mut seen = NEW;
+        assert_eq!(smooth_clock(&mut seen, 0, 70_000, true), 0);
+        assert_eq!(smooth_clock(&mut seen, 0, 70_020, true), 20_000);
+        assert_eq!(smooth_clock(&mut seen, 30_000, 70_030, true), 30_000);
     }
 
     #[test]
