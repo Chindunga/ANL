@@ -657,7 +657,8 @@ pub(super) fn kick_idle(s: &Sched, cpu: usize, next: usize) {
         let urgent = !run_ia && run_prio as u64 != sysabi::PRIO_REALTIME && ready().any(|t| t.interactive && class(t) >= run_prio);
         // `kselftest lost-ticks`: only CPU 0's step-in (`late_cpus`) makes a pass there, so the test does not depend on
         // which processor the polling drivers happen to sit on.
-        if cfg!(feature = "test-serial") && TICKS.load(Ordering::Relaxed) < DEAF_UNTIL.load(Ordering::Relaxed) { continue; }
+        #[cfg(feature = "test-serial")]
+        if TICKS.load(Ordering::Relaxed) < DEAF_UNTIL.load(Ordering::Relaxed) { continue; }
         if urgent || best.is_some_and(|b| b >= running + 16) { PREEMPTS.fetch_add(1, Ordering::Relaxed); PREEMPT_ASK[c].store(true, Ordering::Release); smp::resched(c); }
     }
     // CPU 0 while the kernel task dozes there: it takes what the idle application processors woken above cannot.
