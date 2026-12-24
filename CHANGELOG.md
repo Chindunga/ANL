@@ -2,6 +2,8 @@
 
 ## Unreleased (after 0.11.0)
 
+- USB keyboards: keys typed while a disk driver hangs (the kernel waits up to 10 s for it) are no longer lost; the kernel keeps 512 reports, was 64.
+- Printing: `print find` looks for printers on the network (DNS-SD over multicast DNS) and `print add <name> <number>` adds one it found. Printers can be named `something.local`; `printd` looks the address up when it prints, so a printer may change its address. Only `printd` may ask the multicast DNS group, and the firewall lets in only answers to a question that was asked.
 - Kernel: the GPU window layer and the interrupt-storm handler no longer break the lock order against the scheduler. `scripts/lock-check.py` finds such places in the source, and CI runs it.
 - Wi-Fi: WPA3 (SAE) uses `p256` 0.14, whose arithmetic has the constant-time fixes of RUSTSEC-2026-0387. The TLS client still waits for an `embedded-tls` that takes it.
 - Kernel: `proc.rs` (4,200 lines) split into the scheduler, the system-call gate, signals, futexes and process memory (`kernel/src/proc/`), with what makes and lists processes left in `proc.rs`. Code moved, not changed; no ABI change.

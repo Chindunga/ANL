@@ -54,6 +54,10 @@ const TCP_RST: u8 = 0x04;
 const TCP_ACK: u8 = 0x10;
 
 const BROADCAST: Addr = v4([255; 4]);
+/// Multicast DNS (RFC 6762): a one-shot question goes to the group, the answers come from each who has one.
+const MDNS: Addr = v4([224, 0, 0, 251]);
+/// Addresses that stand for many machines: the answer comes from another address than the question went to.
+fn is_group(a: &Addr) -> bool { *a == BROADCAST || *a == MDNS }
 
 /// A tracked connection, seen from this machine: protocol, local port (the echo id for ICMP), far address and port.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
@@ -272,9 +276,10 @@ impl Firewall {
 
     fn lookup(&self, k: &Key, out: bool) -> Option<Key> {
         if self.flows.contains_key(k) { return Some(*k); }
-        // A reply to a broadcast (a DHCP offer) comes from the one who answered.
-        if !out { let b = Key { raddr: BROADCAST, ..*k }; if self.flows.contains_key(&b) { return Some(b); } }
-        None
+        // A reply to a broadcast (a DHCP offer) or to the mDNS group comes from the one who answered, from the
+        // port that was asked.
+        if out { return None; }
+        [BROADCAST, MDNS].iter().map(|g| Key { raddr: *g, ..*k }).find(|b| self.flows.contains_key(b))
     }
 
     /// Whether a frame belongs to a tracked connection: the key it was found under, or None for a later fragment
@@ -318,8 +323,8 @@ impl Firewall {
                 (Proto::Udp, _) => UDP_ANSWERED_MS,
                 _ => ICMP_MS,
             };
-            // A broadcast that was answered: track the one who answered from now on.
-            if k.raddr == BROADCAST && !out {
+            // A question to many that was answered: track the one who answered from now on.
+            if is_group(&k.raddr) && !out {
                 let f = *f;
                 let real = Key { raddr: p.src, ..k };
                 if !self.flows.contains_key(&real) { self.flows_seen += 1; }

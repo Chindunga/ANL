@@ -58,6 +58,7 @@ fn v6() -> i32 {
     ok("the IPv6 loopback address is refused", net_open("tcp", "::1", 80).err() == Some(Errno::Inval));
     ok("the unspecified IPv6 address is refused", net_open("tcp", "::", 80).err() == Some(Errno::Inval));
     ok("an IPv6 multicast address is refused", net_open("udp", "ff02::1", 80).err() == Some(Errno::Inval));
+    ok("the multicast DNS group is refused (it is the print service's)", net_open("udp", "224.0.0.251", 5353).err() == Some(Errno::Inval));
     ok("a name with only AAAA records opens over IPv6", net_open("tcp", "v6only.aurora.invalid", 8080).map(net_close).is_ok());
     ok("a name with both records opens over IPv4", net_open("udp", "both.aurora.invalid", 7777).map(net_close).is_ok());
     ok("a missing name is refused with NoEnt", net_open("tcp", "missing.aurora.invalid", 80).err() == Some(Errno::NoEnt));

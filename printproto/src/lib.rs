@@ -5,6 +5,7 @@
 //!   Get-Printer-Attributes requests, and responses read into their status and attributes.
 //! * [`http`]: the HTTP/1.1 POST that carries an IPP request, and the reading of the answer (a length, chunks or
 //!   up to the close).
+//! * [`mdns`]: finding printers on the network, and the address of a `.local` name (DNS-SD over multicast DNS).
 //!
 //! It does no I/O: `printd` sends the bytes on a connection and feeds back what arrives. Checked by the tests
 //! here and in QEMU against a printer written independently in Python (`scripts/ippprinter.py`).
@@ -13,6 +14,7 @@ extern crate alloc;
 
 pub mod http;
 pub mod ipp;
+pub mod mdns;
 pub mod uri;
 
 #[cfg(test)]

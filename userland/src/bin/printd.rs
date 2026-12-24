@@ -3,6 +3,7 @@
 //! initd starts it; the kernel gives it its own account and leaves it the console, memory, messages and network
 //! connections. It keeps the queue of jobs, sends each to its printer with IPP (Print-Job, over HTTP), tries
 //! again while a printer is busy or does not answer, and asks printers what they are (Get-Printer-Attributes).
+//! It finds printers on the network, and the address of a `.local` name each time it is needed, by multicast DNS.
 //! The protocol with the kernel is in `abi/printipc.rs`; the IPP and HTTP in the `printproto` crate.
 #![no_std]
 #![no_main]
@@ -16,7 +17,7 @@ use aurora_userland::sysabi::{self as s};
 use aurora_userland::*;
 use core::ptr::{addr_of, addr_of_mut, read_volatile as rv, write_volatile as wv};
 use core::sync::atomic::{fence, Ordering};
-use printproto::{http, ipp, uri::PrinterUri};
+use printproto::{http, ipp, mdns, uri::PrinterUri};
 entry!(main);
 
 #[global_allocator]
@@ -30,6 +31,13 @@ const RETRY_MS: u64 = 3_000;
 /// The longest a check or a job may take, from the connection to the last byte of the answer.
 const CHECK_MS: u64 = 15_000;
 const JOB_MS: u64 = 60_000;
+/// How long a search for printers listens, and how long a printer's name is looked for before the try fails.
+const FIND_MS: u64 = 3_000;
+const NAME_MS: u64 = 3_000;
+/// Questions of one search: at once, then twice more for answers that were lost or incomplete.
+const ASK_AT_MS: [u64; 3] = [0, 400, 1_300];
+/// An address learned from a name is used this long (RFC 6762 §10: 120 s for host names).
+const NAME_KEPT_MS: u64 = 120_000;
 /// Jobs kept in the status once they are done.
 const DONE_KEPT: usize = 8;
 
@@ -39,6 +47,8 @@ macro_rules! get { ($f:ident) => { { #[allow(unused_unsafe)] let v = unsafe { rv
 macro_rules! put { ($f:ident, $v:expr) => { unsafe { wv(addr_of_mut!((*ctl()).$f), $v) } }; }
 
 fn log(t: &str) { say(t); say("\n"); }
+
+fn dotted(a: [u8; 4]) -> String { format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]) }
 
 fn map(bytes: usize) -> *mut u8 {
     match mmap_anon(bytes, true, true) { Ok(p) => p, Err(_) => { log("printd: out of memory"); exit(1) } }
@@ -66,12 +76,22 @@ enum Work { Print(Job), Check(PrinterUri) }
 /// One request on its way: the connection, what is still to send, what came back.
 struct Xfer { conn: NetConn, out: Vec<u8>, sent: usize, got: Vec<u8>, since: u64, limit: u64, work: Work }
 
+/// A question to the network on its way: printers, or the address of the printer `work` is for.
+struct Search { conn: NetConn, ask: mdns::Finder, since: u64, asked: usize, work: Option<Work> }
+
 struct Printd {
     queue: VecDeque<Job>,
     checks: VecDeque<PrinterUri>,
     done: VecDeque<Done>,
     printers: Vec<(String, String)>,
     xfer: Option<Xfer>,
+    /// A search was asked for and has not started.
+    find: bool,
+    search: Option<Search>,
+    /// What the last search found, once one was made.
+    found: Option<Vec<mdns::Found>>,
+    /// Addresses of `.local` names, each until a time.
+    names: Vec<(String, [u8; 4], u64)>,
     queued_bytes: usize,
     request_id: u32,
 }
@@ -92,6 +112,13 @@ impl Printd {
         }
         for d in self.done.iter().rev() { t.push_str(&format!("  job {}  {}  {}  -> {}  {}\n", d.no, short(&d.name), d.user, d.uri, d.result)); }
         for (u, p) in &self.printers { t.push_str(&format!("  printer {}: {}\n", u, p)); }
+        if let Some(v) = &self.found {
+            if v.is_empty() { t.push_str("  found no printers on the network\n"); }
+            for (i, f) in v.iter().enumerate() {
+                t.push_str(&format!("  found {}: {}  {}{}\n", i + 1, f.name, if f.model.is_empty() { String::new() } else { format!("({})  ", f.model) }, f.uri.text()));
+            }
+        }
+        if self.find || self.search.as_ref().is_some_and(|s| s.work.is_none()) { t.push_str("  looking for printers on the network\n"); }
         let b = t.as_bytes();
         let n = b.len().min(ipc::STATUS_BYTES);
         unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), addr_of_mut!((*ctl()).status) as *mut u8, n) };
@@ -148,6 +175,7 @@ impl Printd {
                     None => log(&format!("[warn] print: job {} is not waiting (sent, done or unknown); nothing canceled", no)),
                 }
             }
+            ipc::POST_FIND => self.find = true,
             _ => {}
         }
         fence(Ordering::SeqCst);
@@ -163,10 +191,16 @@ impl Printd {
 
     /// Starts the next request if none is on its way: a check first, then the first job whose time has come.
     fn start(&mut self, now: u64) {
-        if self.xfer.is_some() { return; }
+        if self.xfer.is_some() || self.search.is_some() { return; }
+        if core::mem::take(&mut self.find) { return self.look(None, now); }
         let work = if let Some(u) = self.checks.pop_front() { Work::Check(u) }
             else if let Some(i) = self.queue.iter().position(|j| j.at_ms <= now) { Work::Print(self.queue.remove(i).unwrap()) }
             else { return };
+        let uri = match &work { Work::Check(u) => u, Work::Print(j) => &j.uri };
+        let host = if mdns::is_local(&uri.host) {
+            self.names.retain(|n| n.2 > now);
+            match self.names.iter().find(|n| n.0.eq_ignore_ascii_case(&uri.host)) { Some(n) => dotted(n.1), None => return self.look(Some(work), now) }
+        } else { uri.host.clone() };
         self.request_id = self.request_id.wrapping_add(1).max(1);
         let id = self.request_id;
         let (uri, body, limit) = match &work {
@@ -174,15 +208,78 @@ impl Printd {
             Work::Print(j) => (j.uri.clone(), ipp::print_job(id, &j.uri.text(), &j.user, &j.name, &j.format, &j.doc), JOB_MS),
         };
         let out = http::post(&uri.host, uri.port, &uri.path, &body);
-        match net_open("tcp", &uri.host, uri.port) {
+        match net_open("tcp", &host, uri.port) {
             Ok(conn) => self.xfer = Some(Xfer { conn, out, sent: 0, got: Vec::new(), since: now, limit, work }),
             Err(e) => self.fail(work, format!("no connection to {}:{} ({})", uri.host, uri.port, e.text()), true, now),
         }
         self.status();
     }
 
+    /// Asks the network: for printers, or for the address of the printer `work` is for.
+    fn look(&mut self, work: Option<Work>, now: u64) {
+        let mut id = [0u8; 2];
+        let _ = random(&mut id);
+        let id = u16::from_le_bytes(id);
+        let ask = match &work {
+            None => mdns::Finder::printers(id),
+            Some(Work::Check(u)) => mdns::Finder::host(id, &u.host),
+            Some(Work::Print(j)) => mdns::Finder::host(id, &j.uri.host),
+        };
+        match net_open("udp", mdns::GROUP, mdns::PORT) {
+            Ok(conn) => self.search = Some(Search { conn, ask, since: now, asked: 0, work }),
+            Err(e) => match work {
+                Some(w) => return self.fail(w, format!("the network cannot be asked for its address ({})", e.text()), true, now),
+                None => { log(&format!("[warn] print: the network cannot be asked for printers ({})", e.text())); self.found = Some(Vec::new()); }
+            },
+        }
+        self.status();
+    }
+
+    /// Moves a search along; true while one is on its way.
+    fn listen(&mut self, now: u64) -> bool {
+        let Some(s) = self.search.as_mut() else { return false };
+        let age = now.saturating_sub(s.since);
+        if s.asked < ASK_AT_MS.len() && age >= ASK_AT_MS[s.asked] {
+            s.asked += 1;
+            if let Some(q) = s.ask.query() { let _ = net_send(s.conn, &q); }
+        }
+        let mut buf = [0u8; 1500];
+        // Bounded: a flood of answers does not keep the queue waiting.
+        for _ in 0..32 {
+            match net_recv(s.conn, &mut buf) { Ok((k, _)) if k > 0 => { s.ask.take(&buf[..k]); } _ => break }
+        }
+        let host = s.work.as_ref().map(|w| match w { Work::Check(u) => u.host.clone(), Work::Print(j) => j.uri.host.clone() });
+        let known = host.as_ref().and_then(|h| s.ask.address(h));
+        if known.is_none() && age < if host.is_some() { NAME_MS } else { FIND_MS } { return true; }
+        let s = self.search.take().unwrap();
+        let _ = net_close(s.conn);
+        for (h, a) in s.ask.addresses() { self.names.retain(|n| n.0 != h); self.names.push((h, a, now + NAME_KEPT_MS)); }
+        while self.names.len() > 2 * mdns::MAX_FOUND { self.names.remove(0); }
+        match (s.work, host) {
+            (Some(w), Some(h)) => match known {
+                // Its turn again, now that the name is known.
+                Some(a) => {
+                    log(&format!("[ ok ] print: {} is at {}", h, dotted(a)));
+                    match w { Work::Check(u) => self.checks.push_front(u), Work::Print(j) => self.queue.push_front(j) }
+                }
+                None => self.fail(w, format!("no machine on the network answers to {}", h), true, now),
+            },
+            _ => {
+                let v = s.ask.found();
+                for (i, f) in v.iter().enumerate() { log(&format!("[ ok ] print: found {}: {} at {}", i + 1, f.name, f.uri.text())); }
+                log(&format!("[ ok ] print: the search found {} printer(s)", v.len()));
+                self.found = Some(v);
+            }
+        }
+        self.status();
+        false
+    }
+
     /// A request that did not get through. `again`: worth another try (no answer, busy).
     fn fail(&mut self, work: Work, why: String, again: bool, now: u64) {
+        // The printer may have another address by now: its name is looked up again for the next try.
+        let host = match &work { Work::Check(u) => u.host.clone(), Work::Print(j) => j.uri.host.clone() };
+        self.names.retain(|n| !n.0.eq_ignore_ascii_case(&host));
         match work {
             Work::Check(u) => {
                 log(&format!("[warn] print: {} did not answer the check: {}", u.text(), why));
@@ -296,7 +393,7 @@ fn main() -> i32 {
     unsafe { CTL = map(ctl_bytes) as *mut Ctl };
     put!(buf_addr, map(ipc::BUF_BYTES as usize) as u64);
     put!(version, ipc::VERSION);
-    let mut d = Printd { queue: VecDeque::new(), checks: VecDeque::new(), done: VecDeque::new(), printers: Vec::new(), xfer: None, queued_bytes: 0, request_id: 0 };
+    let mut d = Printd { queue: VecDeque::new(), checks: VecDeque::new(), done: VecDeque::new(), printers: Vec::new(), xfer: None, find: false, search: None, found: None, names: Vec::new(), queued_bytes: 0, request_id: 0 };
     d.status();
     fence(Ordering::SeqCst);
     put!(magic, ipc::MAGIC);
@@ -308,7 +405,13 @@ fn main() -> i32 {
         let busy = d.step(now);
         // A request on its way: wait for its connection (briefly, so posts are taken too); otherwise for the
         // kernel, or until the next retry is due.
-        if busy {
+        if d.listen(now) {
+            if let Some(s) = d.search.as_ref() {
+                let mut r = [NetReady { conn: s.conn, read: false, write: false, gone: false }; 1];
+                let _ = net_wait(&[s.conn], true, false, 100, &mut r);
+            }
+            let _ = msg_recv(&mut b);
+        } else if busy {
             if let Some(x) = d.xfer.as_ref() {
                 let mut r = [NetReady { conn: x.conn, read: false, write: false, gone: false }; 1];
                 let _ = net_wait(&[x.conn], true, x.sent < x.out.len(), 50, &mut r);
@@ -316,7 +419,7 @@ fn main() -> i32 {
             let _ = msg_recv(&mut b);
         } else {
             let next = d.queue.iter().map(|j| j.at_ms).min().map_or(1000, |t| t.saturating_sub(now).clamp(10, 1000));
-            let _ = msg_recv_wait(&mut b, if d.checks.is_empty() { next } else { 10 });
+            let _ = msg_recv_wait(&mut b, if d.checks.is_empty() && !d.find { next } else { 10 });
         }
     }
 }

@@ -9,7 +9,7 @@ pub const MAX: usize = 16;
 /// A printer's name: letters, digits, `-`, `_` and `.`, at most 32; not a word `print` uses itself.
 pub fn valid_name(n: &str) -> bool {
     !n.is_empty() && n.len() <= 32 && n.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c == b'.')
-        && !matches!(n, "lpt" | "add" | "remove" | "printers" | "status" | "check" | "cancel" | "on")
+        && !matches!(n, "lpt" | "add" | "remove" | "printers" | "status" | "check" | "cancel" | "on" | "find" | "found")
 }
 
 /// Reads the file; lines that do not read are left out.
@@ -34,6 +34,15 @@ pub fn text(list: &[(String, String)]) -> String {
 /// The address written the way `printd` will use it (port 631 left out), or why it is not one.
 pub fn address(u: &str) -> Result<String, &'static str> {
     printproto::uri::PrinterUri::parse(u).map(|p| p.text()).ok_or("not a printer address (ipp://host[:port]/path)")
+}
+
+/// The printers a search found, as the print service lists them (`  found <n>: <name>  <address>`): the number and
+/// the address, which ends the line.
+pub fn found(status: &[String]) -> Vec<(usize, String)> {
+    status.iter().filter_map(|l| {
+        let (n, rest) = l.strip_prefix("  found ")?.split_once(": ")?;
+        Some((n.parse().ok()?, address(rest.rsplit(' ').next()?).ok()?))
+    }).collect()
 }
 
 /// The document format for a file name, from its extension; anything else goes as
@@ -61,6 +70,11 @@ mod tests {
         let v = parse(t);
         assert_eq!(v, [(String::from("office"), String::from("ipp://10.0.2.2:47631/ipp/print")), (String::from("lab"), String::from("ipp://lab.local"))]);
         assert_eq!(parse(&text(&v)), v);
+    }
+    #[test]
+    fn found_printers_are_read_from_the_status() {
+        let s = ["Print service (printd)", "  found 1: Office 2: ipp://x/  (Laser)  ipp://p7.local/ipp/print", "  found no printers", "  found 2: Bad  http://x/", "  found 12: B  ipp://10.0.0.9:8631/"].map(String::from);
+        assert_eq!(found(&s), [(1, String::from("ipp://p7.local/ipp/print")), (12, String::from("ipp://10.0.0.9:8631/"))]);
     }
     #[test]
     fn formats_and_addresses() {

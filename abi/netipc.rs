@@ -145,6 +145,10 @@ pub const fn peer_arg(a: [u8; 4], port: u16) -> u64 { ((u32::from_be_bytes(a) as
 pub const fn arg_peer(v: u64) -> ([u8; 4], u16) { (((v >> 16) as u32).to_be_bytes(), v as u16) }
 pub const SOCK_TCP: u64 = 1;
 pub const SOCK_UDP: u64 = 2;
+/// `OP_SOCK_OPEN` only, no address or port: multicast DNS questions (RFC 6762 §5.1). `OP_SOCK_SEND` goes to
+/// 224.0.0.251:5353, `OP_SOCK_RECV` answers what anyone sends back from port 5353. The kernel opens it for
+/// `printd` alone.
+pub const SOCK_MDNS: u64 = 3;
 pub const SOCK_ST_OPENING: u64 = 0;
 pub const SOCK_ST_OPEN: u64 = 1;
 pub const SOCK_ST_EOF: u64 = 2;

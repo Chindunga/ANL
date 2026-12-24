@@ -908,6 +908,7 @@ impl Host for Kernel {
         Ok(no)
     }
     fn print_check(&mut self, uri: &str) -> Result<(), String> { printport::post(printport::ipc::POST_CHECK, String::from(uri), Vec::new()).map(|_| ()) }
+    fn print_find(&mut self) -> Result<(), String> { printport::post(printport::ipc::POST_FIND, String::new(), Vec::new()).map(|_| ()) }
     fn print_cancel(&mut self, job: u32) -> Result<(), String> { printport::post(printport::ipc::POST_CANCEL, format!("{}", job), Vec::new()).map(|_| ()) }
     fn print_queue(&mut self) -> Vec<String> { printport::status() }
     fn printer_status(&mut self) -> Vec<String> {
@@ -1817,6 +1818,14 @@ fn net_call(s: &mut Sess, pid: u32, id: u8, args: &[&str]) -> (String, Vec<u8>) 
             if a(1) == "*" {
                 return match n.sock_listen(pid, udp, port, s.me.admin) {
                     Ok(sid) => { serial::write_line(&format!("[ ok ] net: pid {} listening on {} port {} (connection {})", pid, a(0), port, sid)); (format!("ok {}", sid), Vec::new()) }
+                    Err((e, m)) => (net_err(e, &m), Vec::new()),
+                };
+            }
+            // Asking everyone on the network (multicast DNS) is `printd`'s, to find printers; for any other
+            // program the group is a bad address, as every multicast address is.
+            if udp && (a(1), port) == ("224.0.0.251", 5353) && pid == printport::pid() {
+                return match n.sock_mdns(pid) {
+                    Ok(sid) => (format!("ok {}", sid), Vec::new()),
                     Err((e, m)) => (net_err(e, &m), Vec::new()),
                 };
             }

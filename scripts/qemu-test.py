@@ -5034,10 +5034,12 @@ def print_smoke():
     shutil.rmtree(jobs, ignore_errors=True)
     plog = open("target/ippprinter.log", "w")
     printer = subprocess.Popen([sys.executable, "-I", "scripts/ippprinter.py", "47631", jobs, "900"], stdout=plog, stderr=subprocess.STDOUT, text=True)
-    def printer_said(pat, t=30):
+    mlog = open("target/mdnsprinters.log", "w")
+    announcer = subprocess.Popen([sys.executable, "-I", "scripts/mdnsprinters.py", "47631", "900"], stdout=mlog, stderr=subprocess.STDOUT, text=True)
+    def printer_said(pat, t=30, by="ippprinter"):
         end = time.time() + t
         while time.time() < end:
-            m = re.search(pat, open("target/ippprinter.log").read())
+            m = re.search(pat, open(f"target/{by}.log").read())
             if m: return m
             time.sleep(0.5)
         return None
@@ -5105,6 +5107,28 @@ def print_smoke():
         require(r"\[ ok \] print: printd \(pid \d+, uid 909, console/memory/messages/network only\) started by initd", n, 40)
         n = q.mark(); q.run("print ~/page.txt", r"out: [^\n]*job \d+ for 'office'")
         require(rf"\[ ok \] print: job \d+ \(\d+ bytes\) sent to {re.escape(P)}/ipp/print", n, 30)
+        # Finding printers (DNS-SD over multicast DNS): one answers whole, one must be asked for the rest; a
+        # forged answer and a name that loops show nowhere.
+        n = q.mark(); q.run("print found", r"out:   nothing yet; `print find` looks for printers")
+        n = q.mark(); q.run("print find", r"out: [^\n]*looking for printers on the network")
+        require(r"\[ ok \] print: the search found 2 printer\(s\)", n, 20)
+        n = q.mark(); q.run("print found", r"out: [^\n]*Printers on the network")
+        require(r"out:   found 1: Attic \(2. floor\)  ipp://attic.local:47631/ipp/busy", n, 5)
+        require(r"out:   found 2: Aurora Test Printer  \(AuroraOS test printer\)  ipp://aurora-printer.local:47631/ipp/print", n, 5)
+        if re.search(r"[Ff]orged", log()): failures.append("print: an answer to another question was believed")
+        if not printer_said(r"mdns: asked _ipp._tcp.local PTR, Attic \(2. floor\)._ipp._tcp.local SRV, [^\n]*TXT", by="mdnsprinters"):
+            failures.append("print: what the answer left out was not asked for")
+        # Added by its number; its name is kept, and found on the network when it is printed to.
+        q.run("print add nine 9", r"out: [^\n]*no printer of that number was found")
+        q.run("print add lobby 2", r"out: [^\n]*printer 'lobby' added: ipp://aurora-printer.local:47631/ipp/print")
+        n = q.mark(); q.run("print ~/page.txt on lobby", r"out: [^\n]*job \d+ for 'lobby'")
+        require(r"\[ ok \] print: job \d+ \(\d+ bytes\) sent to ipp://aurora-printer.local:47631/ipp/print: printer job \d+", n, 30)
+        # A name whose first answer is lost, and one nobody has.
+        n = q.mark(); q.run("print add late ipp://late.local:47631/ipp/print", r"out: [^\n]*printer 'late' added")
+        require(r"\[ ok \] print: late.local is at 10.0.2.2", n, 15)
+        require(r"\[ ok \] print: ipp://late.local:47631/ipp/print is Aurora Test Printer, idle", n, 15)
+        n = q.mark(); q.run("print add ghost ipp://ghost.local/ipp/print", r"out: [^\n]*printer 'ghost' added")
+        require(r"\[warn\] print: ipp://ghost.local/ipp/print did not answer the check: no machine on the network answers to ghost.local", n, 15)
         # The page is never logged by the print service.
         if re.search(r"print[^\n]*" + re.escape(text), "\n".join(l for l in log().splitlines() if not l.startswith("cmd:"))):
             failures.append("print: the page's text appears in a print log line")
@@ -5112,7 +5136,9 @@ def print_smoke():
     finally:
         q.quit()
         printer.terminate()
+        announcer.terminate()
         plog.close()
+        mlog.close()
     print("".join(open("target/ippprinter.log").readlines()[:20]))
 
 if os.environ.get("ONLY") == "uaccess":
@@ -6260,7 +6286,7 @@ q.run("run nettest v6"); wait_for(r"nettest: v6 done", n, 90)
 nt = log()[n:]
 for pat in ["an IPv6 address opens a TCP connection", "the IPv6 connection does not stay opening", "closing the IPv6 connection works",
             "an IPv6 address in brackets opens a UDP connection", "a datagram goes out over IPv6", "the IPv6 loopback address is refused",
-            "the unspecified IPv6 address is refused", "an IPv6 multicast address is refused", "a name with only AAAA records opens over IPv6",
+            "the unspecified IPv6 address is refused", "an IPv6 multicast address is refused", "the multicast DNS group is refused (it is the print service's)", "a name with only AAAA records opens over IPv6",
             "a name with both records opens over IPv4", "a missing name is refused with NoEnt"]:
     if not re.search(r"nettest: " + re.escape(pat) + r" ok", nt): failures.append(f"nettest v6: {pat}")
 if not re.search(r"\[ ok \] net: pid \d+ opened tcp \[fec0::2\]:8080 \(connection \d+\)", nt): failures.append("nettest v6: no log line for the IPv6 connection")

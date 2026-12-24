@@ -562,3 +562,19 @@ fn ipv6_words() {
     let mut mid = [0u8; 16]; mid[1] = 1; mid[15] = 1; mid[6] = 0; mid[7] = 5;
     assert_eq!(addr_str(&mid), "1:0:0:5::1");
 }
+
+#[test]
+fn a_question_to_the_mdns_group_lets_its_answers_in() {
+    let mut fw = Firewall::default();
+    let group = [224, 0, 0, 251];
+    let (me, printer, other) = ([192, 168, 1, 5], [192, 168, 1, 7], [192, 168, 1, 8]);
+    assert!(!fw.admit(&udp(printer, 5353, me, 50000), 0), "nobody asked");
+    assert!(fw.release(&udp(me, 50000, group, 5353), 1));
+    assert!(fw.admit(&udp(printer, 5353, me, 50000), 5), "an answer");
+    assert!(fw.admit(&udp(other, 5353, me, 50000), 6), "another machine's answer");
+    assert!(!fw.admit(&udp(other, 5354, me, 50000), 7), "from another port");
+    assert!(!fw.admit(&udp(other, 5353, me, 50001), 8), "to another port");
+    // Another group's question lets nothing in.
+    assert!(fw.release(&udp(me, 50002, [239, 255, 255, 250], 1900), 9));
+    assert!(!fw.admit(&udp(other, 1900, me, 50002), 10));
+}

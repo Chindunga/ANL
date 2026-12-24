@@ -522,6 +522,20 @@ impl Net {
         Ok((id, netproto::filter::endpoint_str(&addr, port)))
     }
 
+    /// Multicast DNS questions for process `pid` (`ipc::SOCK_MDNS`); the caller checked that it may ask.
+    pub fn sock_mdns(&mut self, pid: u32) -> Result<u32, (sysabi::Errno, String)> {
+        use sysabi::Errno;
+        self.sock_reap();
+        if self.socks.iter().filter(|s| s.1 == pid).count() >= sysabi::NET_OPEN_MAX || self.socks.len() >= sysabi::NET_SOCKS_MAX {
+            return Err((Errno::Again, String::from("too many connections open")));
+        }
+        let (v, _) = self.ask(ipc::OP_SOCK_OPEN, [ipc::SOCK_MDNS, 0, 0], &[], 1000).map_err(|e| (Errno::Pipe, e))?;
+        let id = v[0] as u32;
+        self.socks.push((id, pid));
+        self.socks_opened += 1;
+        Ok(id)
+    }
+
     /// A listening socket for process `pid` on `port` of every address (`CALL_NET_OPEN` with host `*`). Ports
     /// below 1024 are the admin's.
     pub fn sock_listen(&mut self, pid: u32, udp: bool, port: u16, admin: bool) -> Result<u32, (sysabi::Errno, String)> {

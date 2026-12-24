@@ -73,6 +73,8 @@ pub trait Host {
     fn print_net(&mut self, _uri: &str, _job: &str, _user: &str, _format: &str, _data: &[u8]) -> Result<u32, String> { Err(String::from("no print service on this host")) }
     /// Asks the printer at `uri` what it is (the answer shows in `print_queue`).
     fn print_check(&mut self, _uri: &str) -> Result<(), String> { Err(String::from("no print service on this host")) }
+    /// Looks for printers on the network (what it finds shows in `print_queue`).
+    fn print_find(&mut self) -> Result<(), String> { Err(String::from("no print service on this host")) }
     /// Cancels a job still waiting.
     fn print_cancel(&mut self, _job: u32) -> Result<(), String> { Err(String::from("no print service on this host")) }
     /// The print service's jobs and the printers it heard from.
@@ -477,7 +479,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let name = "print";
         let list = self.printers();
         match a {
-            [] => out.push(err(name, "usage: print <file> [on <printer>|lpt] | status | printers | add <name> <ipp://...> | remove <name> | check <name> | cancel <job>")),
+            [] => out.push(err(name, "usage: print <file> [on <printer>|lpt] | status | printers | find | found | add <name> <ipp://...|number found> | remove <name> | check <name> | cancel <job>")),
             ["status"] => {
                 out.extend(self.host.printer_status());
                 out.extend(self.host.print_queue());
@@ -487,10 +489,29 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 if list.is_empty() { out.push(String::from("  none on the network; `print <file>` uses the parallel port (LPT1)")); }
                 for (i, (n, u)) in list.iter().enumerate() { out.push(format!("  {:<16} {}{}", n, u, if i == 0 { "   (default)" } else { "" })); }
             }
+            ["find"] => match self.host.print_find() {
+                Ok(()) => out.push(format!("{}looking for printers on the network; `print found` lists them in a few seconds", style::OK)),
+                Err(e) => out.push(err(name, &e)),
+            },
+            ["found"] => {
+                let q = self.host.print_queue();
+                let mut lines: Vec<String> = q.iter().filter(|l| l.starts_with("  found ") || l.starts_with("  looking ")).cloned().collect();
+                if lines.is_empty() { lines.push(String::from("  nothing yet; `print find` looks for printers")); }
+                else if c.admin && !printers::found(&q).is_empty() { lines.push(String::from("  `print add <name> <number>` adds one")); }
+                out.push(format!("{}Printers on the network", style::HEAD));
+                out.extend(lines);
+            }
             ["add", n, u] => {
                 if !c.admin { out.push(err(name, "only an admin adds printers")); return; }
                 if !printers::valid_name(n) { out.push(err(name, "a printer name is letters, digits, - _ and ., at most 32 (and not a word print uses)")); return; }
-                let u = match printers::address(u) { Ok(u) => u, Err(e) => { out.push(err(name, e)); return; } };
+                let found = match u.parse::<usize>() {
+                    Err(_) => None,
+                    Ok(k) => match printers::found(&self.host.print_queue()).into_iter().find(|f| f.0 == k) {
+                        Some(f) => Some(f.1),
+                        None => { out.push(err(name, "no printer of that number was found (see print found)")); return; }
+                    },
+                };
+                let u = match printers::address(found.as_deref().unwrap_or(u)) { Ok(u) => u, Err(e) => { out.push(err(name, e)); return; } };
                 let mut list = list;
                 if list.iter().any(|p| p.0 == *n) { out.push(err(name, "a printer of that name is already there (remove it first)")); return; }
                 if list.len() >= printers::MAX { out.push(err(name, "the list is full")); return; }

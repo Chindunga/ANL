@@ -19,6 +19,7 @@ apppkg = { path = "../apppkg" }
 initd = { path = "../initd" }
 aush = { path = "../aush", features = ["test-accounts"] }
 netproto = { path = "../netproto" }
+printproto = { path = "../printproto" }
 wgproto = { path = "../wgproto" }
 aurora-gfx = { path = "../gfx" }
 

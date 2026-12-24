@@ -177,6 +177,9 @@ struct Cached { name: String, six: bool, addrs: Vec<netproto::filter::Addr>, unt
 struct Conn { h: SocketHandle, req: Vec<u8>, out: Vec<u8>, sent: usize, closing: bool, peer: String, waiting: Option<(String, String, u32)> }
 struct Server { port: u16, conns: Vec<Conn>, hits: u64 }
 
+/// The multicast DNS group and port.
+const MDNS: ([u8; 4], u16) = ([224, 0, 0, 251], 5353);
+
 /// A program's connection (`CALL_NET_*`): the kernel names it by id and keeps who owns it.
 /// `udp` is the far end of a UDP connection, or for a UDP listener (`any`) the sender of the last datagram.
 /// A TCP listener keeps its waiting sockets in `backlog` (`h` is the first of them).
@@ -468,9 +471,24 @@ impl Net {
         r
     }
 
+    /// Multicast DNS questions (`ipc::SOCK_MDNS`): an ordinary port, so the answers come straight back to it.
+    fn sock_mdns(&mut self) -> Result<u32, String> {
+        if self.ip == [0; 4] { return Err(String::from("no network address yet")); }
+        let lp = self.port();
+        let mk = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 32], vec![0u8; 32768]);
+        let mut s = udp::Socket::new(mk(), mk());
+        s.bind(lp).map_err(|e| format!("bind: {:?}", e))?;
+        // RFC 6762 §11: a hop limit of 255 shows the question comes from the same link.
+        s.set_hop_limit(Some(255));
+        let (id, h) = (self.new_id(), self.sockets.add(s));
+        self.apps.push(AppSock { id, h, udp: Some((v4(MDNS.0), MDNS.1)), any: false, listen: None, closing: None });
+        Ok(id)
+    }
+
     /// Opens a program's connection; TCP starts connecting and the state comes with each receive.
     fn sock_open(&mut self, proto: u64, dst: Addr, port: u16) -> Result<u32, String> {
         if self.apps.len() >= APP_SOCKS { return Err(String::from("too many connections")); }
+        if proto == ipc::SOCK_MDNS { return self.sock_mdns(); }
         if port == 0 { return Err(String::from("bad address or port")); }
         let to = match as_v4(&dst) {
             Some(d) => {
@@ -642,9 +660,11 @@ impl Net {
         match udp {
             Some((addr, port)) => {
                 let s = self.sockets.get_mut::<udp::Socket>(h);
-                // Only datagrams from the host and port the program named.
+                // Only datagrams from the host and port the program named; a question to the mDNS group is
+                // answered by each who has an answer.
+                let group = addr == v4(MDNS.0);
                 while let Ok((b, m)) = s.recv() {
-                    if m.endpoint.addr == addr && m.endpoint.port == port { return Ok((ipc::SOCK_ST_OPEN, b[..b.len().min(max)].to_vec(), 0, 0)); }
+                    if (group || m.endpoint.addr == addr) && m.endpoint.port == port { return Ok((ipc::SOCK_ST_OPEN, b[..b.len().min(max)].to_vec(), 0, 0)); }
                 }
                 Ok((ipc::SOCK_ST_OPEN, Vec::new(), 0, 0))
             }
