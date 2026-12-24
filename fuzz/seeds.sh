@@ -4,7 +4,7 @@
 # shell lines from the tests. Run from the repository root after `scripts/build-media.sh`.
 set -euo pipefail
 C=fuzz/corpus; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-mkdir -p $C/fs_image $C/packages $C/media $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc $C/usb
+mkdir -p $C/fs_image $C/packages $C/media $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc $C/usb $C/net $C/print $C/wifi
 sel() { { printf "\\x$(printf %02x "$1")"; cat "$2"; } > "$3"; }
 # File systems (first byte: 0 scan, 1 FAT12, 2 FAT16, 3 FAT32, 4 exFAT, 5 ext, 6 NTFS, 7 ISO, 8 AuraFS, 9 APFS).
 truncate -s 1M $T/f12; mkfs.fat -F 12 $T/f12 >/dev/null; MTOOLS_SKIP_CHECK=1 mmd -i $T/f12 ::/d; echo hi > $T/hi; MTOOLS_SKIP_CHECK=1 mcopy -i $T/f12 $T/hi ::/d/hi.txt
@@ -104,5 +104,41 @@ open(os.path.join(d, "msc"), "wb").write(b"\x00" + msc)
 open(os.path.join(d, "dev"), "wb").write(b"\x01" + bytes([18,1,0,2,0,0,0,64,0x34,0x12,0x78,0x56,0,1,1,2,3,1]))
 open(os.path.join(d, "hub"), "wb").write(b"\x02" + bytes([9,0x29,4,0,0,50,0,0,0xFF]))
 open(os.path.join(d, "str"), "wb").write(b"\x03" + bytes([10,3]) + "Aura".encode("utf-16-le"))
+PY
+# Frames both ways through the packet filter, a router advertisement, a certificate, saved rules.
+python3 - "$C/net" "$C/print" "$C/wifi" <<'PY'
+import os, struct, sys
+d, pr, w = sys.argv[1:4]
+eth4 = bytes([2,0,0,0,0,1, 2,0,0,0,0,2, 8,0])
+def ip4(proto, src, dst, body): return bytes([0x45,0]) + struct.pack(">H", 20 + len(body)) + bytes([0,1,0x40,0,64,proto,0,0]) + bytes(src) + bytes(dst) + body
+def tcp(sp, dp, fl): return struct.pack(">HHIIBBHHH", sp, dp, 1, 0, 0x50, fl, 1024, 0, 0)
+me, you = (10,0,2,15), (10,0,2,2)
+row = lambda fs: b"".join(struct.pack("<H", len(f) | (0x8000 if out else 0)) + f for out, f in fs)
+syn = eth4 + ip4(6, me, you, tcp(40000, 80, 2)); sa = eth4 + ip4(6, you, me, tcp(80, 40000, 0x12)); fin = eth4 + ip4(6, me, you, tcp(40000, 80, 0x11))
+open(os.path.join(d, "tcp"), "wb").write(row([(1, syn), (0, sa), (1, fin)]))
+udp = eth4 + ip4(17, me, you, struct.pack(">HHHH", 5353, 53, 12, 0) + b"abcd")
+icmp = eth4 + ip4(1, you, me, bytes([3,1,0,0,0,0,0,0]) + ip4(17, me, you, struct.pack(">HHHH", 5353, 53, 12, 0)))
+open(os.path.join(d, "udp"), "wb").write(row([(1, udp), (0, icmp)]))
+ll = bytes.fromhex("fe80000000000000000000fffe000002"); al = bytes.fromhex("ff020000000000000000000000000001")
+ra = bytes([134,0,0,0,64,0,7,8]) + bytes(8) + bytes([3,4,64,0xC0]) + struct.pack(">III", 3600, 1800, 0) + bytes.fromhex("20010db8000000000000000000000000")
+ra6 = bytes([0x33,0x33,0,0,0,1, 2,0,0,0,0,2, 0x86,0xDD, 0x60,0,0,0]) + struct.pack(">H", len(ra)) + bytes([58,255]) + ll + al + ra
+open(os.path.join(d, "advert"), "wb").write(row([(0, ra6)]))
+open(os.path.join(d, "rules"), "wb").write(b"policy in deny\nallow in tcp 80\ndeny out udp 53 to 10.0.0.0/8\nallow in icmp\n")
+if os.path.exists("scripts/testdata/tls/test-ca.der"): open(os.path.join(d, "cert"), "wb").write(open("scripts/testdata/tls/test-ca.der", "rb").read())
+ipp = bytes([1,1,0,0,0,0,0,1, 1]) + b"\x47\x00\x12attributes-charset\x00\x05utf-8" + b"\x02\x21\x00\x06job-id\x00\x04\x00\x00\x00\x07\x23\x00\x09job-state\x00\x04\x00\x00\x00\x09\x03"
+ok = b"HTTP/1.1 200 OK\r\nContent-Type: application/ipp\r\n"
+open(os.path.join(pr, "plain"), "wb").write(b"\x80" + ok + b"Content-Length: %d\r\n\r\n" % len(ipp) + ipp)
+open(os.path.join(pr, "chunked"), "wb").write(b"\xf0" + b"HTTP/1.1 100 Continue\r\n\r\n" + ok + b"Transfer-Encoding: chunked\r\n\r\n%x\r\n" % len(ipp) + ipp + b"\r\n0\r\n\r\n")
+open(os.path.join(pr, "ipp"), "wb").write(b"\xff" + ipp)
+open(os.path.join(pr, "uri"), "wb").write(b"\xffipps://printer.local:631/ipp/print")
+# Wi-Fi: (what, half the length, body) rows: open and WPA2 joins up to the handshake, an SAE commit.
+f = lambda what, body: bytes([what, (len(body) + 1) // 2]) + body + bytes(len(body) % 2)
+auth = f(2, struct.pack("<HHH", 0, 2, 0)); assoc = f(3, struct.pack("<HHH", 0x11, 0, 0xC001))
+key = bytes([1,3,0,95, 2, 0,0x8a, 0,16]) + bytes(7) + b"\x01" + bytes(range(32)) + bytes(16 + 8 + 8 + 16) + bytes([0,0])
+data = f(6, bytes([0xAA,0xAA,3,0,0,0,8,0]) + b"\x45" + bytes(27))
+open(os.path.join(w, "open"), "wb").write(b"\x00" + auth + assoc + data)
+open(os.path.join(w, "wpa2"), "wb").write(b"\x01" + auth + assoc + f(5, key) + data)
+open(os.path.join(w, "sae"), "wb").write(b"\x02" + f(2, struct.pack("<HHHH", 3, 1, 0, 19) + bytes(range(96))) + f(1, b""))
+open(os.path.join(w, "beacon"), "wb").write(b"\x00" + f(7, bytes(8) + bytes([100,0,0x11,0, 0,3]) + b"abc" + bytes([48,20,1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,2,0,0])))
 PY
 ls $C/* | wc -l

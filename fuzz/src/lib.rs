@@ -61,6 +61,9 @@ extern crate alloc;
 /// The kernel's ACPI table parser, built for the host.
 #[path = "../../kernel/src/drivers/acpi_tables.rs"]
 pub mod acpi_tables;
+/// The kernel's choice of a VT-d remapping unit.
+#[path = "../../kernel/src/drivers/dmar.rs"]
+pub mod dmar;
 
 /// The USB host drivers' descriptor parsers (device, configuration, hub, string) and the UVC camera parser.
 #[path = "../../userland/src/usbdesc.rs"]
@@ -145,6 +148,55 @@ pub fn acpi_seed() -> Vec<u8> {
 mod tests {
     use super::*;
     use acpi_tables::parse;
+
+    /// A DMAR table (39-bit addresses) of units: (register base, covers all, scopes as (kind, start bus, path)).
+    fn dmar_table(units: &[(u64, bool, &[(u8, u8, &[u8])])]) -> Vec<u8> {
+        let mut t = vec![0u8; 48];
+        t[..4].copy_from_slice(b"DMAR");
+        t[36] = 38;
+        for (base, all, scopes) in units {
+            let mut u = vec![0, 0, 0, 0, *all as u8, 0, 0, 0];
+            u.extend_from_slice(&base.to_le_bytes());
+            for (kind, bus, path) in *scopes {
+                u.extend_from_slice(&[*kind, 6 + path.len() as u8, 0, 0, 0, *bus]);
+                u.extend_from_slice(path);
+            }
+            let n = (u.len() as u16).to_le_bytes();
+            u[2..4].copy_from_slice(&n);
+            t.extend_from_slice(&u);
+        }
+        t
+    }
+    /// One bridge, 00:1c.0, to buses 2 and 3.
+    fn one_bridge(b: dmar::Bdf) -> Option<(u8, u8)> { (b == (0, 0x1C, 0)).then_some((2, 3)) }
+
+    #[test]
+    fn dmar_takes_the_unit_for_everything_else() {
+        // Integrated graphics first, the rest of the machine last, as real firmware has it.
+        let t = dmar_table(&[(0xFED9_0000, false, &[(1, 0, &[2, 0])]), (0xFED9_1000, true, &[(3, 0, &[0x1F, 0])])]);
+        let (base, bits, s) = dmar::choose(&t, one_bridge).unwrap();
+        assert_eq!((base, bits, s.all, s.elsewhere()), (0xFED9_1000, 39, true, 1));
+        assert!(!s.covers((0, 2, 0)), "the graphics device belongs to the other unit");
+        assert!(s.covers((0, 0x1F, 2)) && s.covers((3, 0, 0)));
+    }
+
+    #[test]
+    fn dmar_without_such_a_unit_takes_the_first() {
+        let t = dmar_table(&[(0xFED9_0000, false, &[(2, 0, &[0x1C, 0])]), (0xFED9_1000, false, &[(1, 0, &[3, 0])])]);
+        let (base, _, s) = dmar::choose(&t, one_bridge).unwrap();
+        assert_eq!(base, 0xFED9_0000);
+        assert!(s.covers((0, 0x1C, 0)) && s.covers((2, 5, 0)) && !s.covers((0, 3, 0)) && !s.covers((4, 0, 0)));
+    }
+
+    #[test]
+    fn dmar_a_path_through_no_bridge_is_refused() {
+        let bad: &[(u8, u8, &[u8])] = &[(1, 0, &[0x1D, 0, 0, 0])];
+        assert!(dmar::choose(&dmar_table(&[(0xFED9_0000, false, bad), (0xFED9_1000, true, &[])]), one_bridge).is_none());
+        assert!(dmar::choose(&dmar_table(&[(0xFED9_0001, true, &[])]), one_bridge).is_none());
+        assert!(dmar::choose(&dmar_table(&[]), one_bridge).is_none());
+        let t = dmar_table(&[(0xFED9_0000, true, &[])]);
+        assert!(dmar::choose(&t[..t.len() - 1], one_bridge).is_none(), "cut short");
+    }
 
     #[test]
     fn acpi_seed_parses() {

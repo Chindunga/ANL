@@ -41,6 +41,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Run host test suite
         run: cargo test
+      # Kernel parsers built for the host (ACPI tables, VT-d units) and the fuzz targets' own helpers.
+      - name: Run the tests of the fuzz crate
+        run: cargo test --locked --manifest-path fuzz/Cargo.toml --lib
 
   # Roadmap §14.1 static analysis. Clippy's correctness lints (code that is almost certainly wrong) fail the
   # build; its style lints do not, and rustfmt is not enforced: the code keeps its own dense layout.

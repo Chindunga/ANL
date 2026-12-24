@@ -1,3 +1,4 @@
+use alloc::format;
 use crate::http::{self, Answer};
 use crate::ipp::{self, Response, Value};
 use crate::uri::PrinterUri;
@@ -151,4 +152,24 @@ fn http_post_and_answers() {
                 b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"] {
         assert_eq!(http::answer(bad, false), Answer::Bad, "{:?}", core::str::from_utf8(bad));
     }
+}
+
+/// A printer is any machine on the network: its answer may be made to break the reader.
+#[test]
+fn http_answers_made_to_break_the_reader() {
+    // A chunk size whose sum with what is already there wraps (it passed the limit and then cut a slice backwards).
+    for size in ["ffffffffffffffff", "fffffffffffffffe", "7fffffffffffffff", "100001"] {
+        let a = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n{size}\r\nx\r\n");
+        assert_eq!(http::answer(a.as_bytes(), false), Answer::Bad, "{size}");
+    }
+    // Interim answers: a few are skipped, an endless row of them is refused (it went one call deeper for each).
+    let real = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    let interim = "HTTP/1.1 100 Continue\r\n\r\n";
+    assert_eq!(http::answer(format!("{}{real}", interim.repeat(3)).as_bytes(), false), Answer::Done(200, b"ok".to_vec()));
+    assert_eq!(http::answer(format!("{}{real}", interim.repeat(70_000)).as_bytes(), false), Answer::Bad);
+    // An answer without an end.
+    let mut a = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+    assert_eq!(http::answer(&a, false), Answer::Partial);
+    a.resize(http::ANSWER_MAX + 1, b'x');
+    assert_eq!(http::answer(&a, false), Answer::Bad);
 }

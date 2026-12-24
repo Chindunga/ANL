@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# A fuzz campaign: every target (or those named), one after another, each for a time.
+#   scripts/fuzz.sh [seconds per target, default 600] [target ...]
+# The corpora in fuzz/corpus grow with it; fuzz/seeds.sh makes the first ones. Logs go to fuzz/target/campaign.
+# Ends with 1 if any target crashed, hung or ran out of memory; the input is then in fuzz/artifacts/<target>.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+secs=${1:-600}; shift || true
+all=$(sed -n 's/^path = "fuzz_targets\/\(.*\)\.rs"$/\1/p' fuzz/Cargo.toml)
+logs=fuzz/target/campaign; mkdir -p "$logs"; bad=0
+cargo fuzz build -O 2>"$logs/build.log" || { tail -20 "$logs/build.log"; exit 1; }
+for t in ${*:-$all}; do
+  max=65536; [ "$t" = fs_image ] && max=4300000
+  mkdir -p "fuzz/corpus/$t" "fuzz/artifacts/$t"
+  nice -n 19 "fuzz/target/x86_64-unknown-linux-gnu/release/$t" "fuzz/corpus/$t" -max_len=$max -max_total_time="$secs" \
+    -timeout=20 -rss_limit_mb=3000 -print_final_stats=1 -artifact_prefix="fuzz/artifacts/$t/" >"$logs/$t.log" 2>&1
+  rc=$?; [ $rc = 0 ] || bad=1
+  runs=$(sed -n 's/^stat::number_of_executed_units: *//p' "$logs/$t.log"); new=$(sed -n 's/^stat::new_units_added: *//p' "$logs/$t.log")
+  echo "$t: $([ $rc = 0 ] && echo clean || echo "FAILED (rc $rc, see $logs/$t.log)"), ${runs:-?} runs, ${new:-?} new inputs, $(grep -o 'cov: [0-9]*' "$logs/$t.log" | tail -1)"
+done
+exit $bad

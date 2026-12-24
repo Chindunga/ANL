@@ -21,6 +21,7 @@ aush = { path = "../aush", features = ["test-accounts"] }
 netproto = { path = "../netproto" }
 printproto = { path = "../printproto" }
 wgproto = { path = "../wgproto" }
+wifiproto = { path = "../wifiproto" }
 aurora-gfx = { path = "../gfx" }
 
 # Not part of the main workspace: built with `cargo fuzz` (nightly, sanitizers).
@@ -105,6 +106,27 @@ doc = false
 [[bin]]
 name = "deskipc"
 path = "fuzz_targets/deskipc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net"
+path = "fuzz_targets/net.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "print"
+path = "fuzz_targets/print.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wifi"
+path = "fuzz_targets/wifi.rs"
 test = false
 doc = false
 bench = false

@@ -1,0 +1,34 @@
+//! Frames from the network, before anything has vouched for them: the packet filter in the kernel's path (every
+//! frame both ways), router advertisements, the names and key in a certificate, and the saved firewall rules.
+//! Input: frames, each after its length (two bytes, little-endian; the top bit says it is ours, going out).
+#![no_main]
+use libfuzzer_sys::fuzz_target;
+use netproto::{filter, ndp, x509};
+
+fuzz_target!(|data: &[u8]| {
+    let mut fw = filter::Firewall::default();
+    let _ = fw.listen(filter::Proto::Tcp, 80, true);
+    let (mut b, mut now) = (data, 0u64);
+    while b.len() >= 2 {
+        let n = u16::from_le_bytes([b[0], b[1]]);
+        let end = 2 + ((n & 0x7FF) as usize).min(b.len() - 2);
+        let f = &b[2..end];
+        // The same frame both ways round must be judged by the same parse.
+        let _ = filter::classify(f);
+        let _ = if n & 0x8000 != 0 { fw.release(f, now) } else { fw.admit(f, now) };
+        if let Some(a) = ndp::parse_advert(f) { let _ = a.slaac([2, 0, 0, 0, 0, 1]); }
+        now += (n >> 11 & 0xF) as u64 * 1000;
+        b = &b[end..];
+    }
+    for (k, f) in fw.flows() { let _ = filter::Firewall::flow_words(k, f, now); }
+    let _ = (x509::names(data), x509::p256_key(data), x509::certificates(data));
+    if let Ok(t) = core::str::from_utf8(data) {
+        let _ = ndp::parse_ip6(t);
+        // Rules that were read are written the way they are read.
+        fw.load_text(t);
+        let saved = fw.save_text();
+        let mut again = filter::Firewall::default();
+        again.load_text(&saved);
+        assert_eq!(again.save_text(), saved);
+    }
+});
