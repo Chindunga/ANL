@@ -781,7 +781,12 @@ impl<D: BlockDevice> AuraFs<D> {
         self.bitmap_dirty.insert(i / BLOCK);
     }
     fn count_free_blocks(&self) -> u32 {
-        (self.sb.data_start..self.sb.total as u32).filter(|&b| !self.bit(b)).count() as u32
+        // Every commit asks: whole bytes at a time, single bits only at the two ends.
+        let (start, end) = (self.sb.data_start, self.sb.total as u32);
+        let (a, z) = (start.next_multiple_of(8).min(end), end / 8 * 8);
+        if a >= z { return (start..end).filter(|&b| !self.bit(b)).count() as u32; }
+        let ends = (start..a).chain(z..end).filter(|&b| !self.bit(b)).count() as u32;
+        ends + self.bitmap[a as usize / 8..z as usize / 8].iter().map(|x| x.count_zeros()).sum::<u32>()
     }
     fn count_free_inodes(&self) -> u32 {
         (2..self.sb.inode_count).filter(|&i| self.itable[i as usize * INODE_SIZE] == 0).count() as u32
@@ -816,6 +821,18 @@ impl<D: BlockDevice> AuraFs<D> {
         }
         for e in &out { for b in e.start..e.start + e.len { self.set_bit(b, true); } }
         Ok(out)
+    }
+
+    /// Allocates `n` blocks that continue a file whose next block would be `goal`, or else come right after it
+    /// (the block at `goal` often holds the tail being replaced), or else lie anywhere.
+    fn alloc_near(&mut self, goal: u32, n: u32) -> Result<Vec<Extent>> {
+        for start in [goal, goal.saturating_add(1)] {
+            let end = u64::from(start) + u64::from(n);
+            if start < self.sb.data_start || end > self.sb.total || (start..end as u32).any(|b| !self.available(b)) { continue; }
+            for b in start..end as u32 { self.set_bit(b, true); }
+            return Ok(vec![Extent { start, len: n }]);
+        }
+        self.alloc_blocks(n)
     }
 
     fn free_extents(&mut self, ex: &[Extent]) {
@@ -1260,13 +1277,65 @@ impl<D: BlockDevice> AuraFs<D> {
             self.charge(n.owner, old, u64::from(need) + (need as usize > DIRECT) as u64)?;
         }
         let ex = self.alloc_blocks(need)?;
+        let old = core::mem::take(&mut n.extents);
+        self.place(ino, n, ex.clone(), &old, &ex, data, data.len() as u64)
+    }
+
+    /// Adds `data` to a plain file (`F_ENCRYPTED` and `F_COMPRESSED` files are one unit and are written whole)
+    /// without touching its full blocks: only a partly filled last block is copied, to a new place, as every
+    /// change here goes to free space. Answers false, having changed nothing, when the file must be written
+    /// whole: it is shared (v4), or so many appends landed apart that one rewrite should join its pieces.
+    fn append_data(&mut self, ino: u32, n: &mut Inode, data: &[u8]) -> Result<bool> {
+        let have = n.extents.iter().map(|e| u64::from(e.len)).sum::<u64>();
+        // A rewrite of `have` blocks comes at most once every `have / 16` pieces, so an append costs a bounded
+        // number of blocks on average whatever the file's size.
+        let pieces = (have / 16).clamp(16, OVERFLOW_MAX as u64) as usize;
+        if self.sharing.is_some() || have != n.size.div_ceil(BLOCK as u64) || n.extents.len() >= pieces { return Ok(false); }
+        let filled = (n.size % BLOCK as u64) as usize;
+        let mut keep = n.extents.clone();
+        let mut old = Vec::new();
+        let mut body = Vec::with_capacity(filled + data.len());
+        if filled != 0 {
+            let last = keep.last_mut().ok_or(FsError::Corrupt)?;
+            last.len -= 1;
+            let tail = Extent { start: last.start + last.len, len: 1 };
+            if last.len == 0 { keep.pop(); }
+            let mut b = vec![0u8; BLOCK];
+            self.fetch(u64::from(tail.start), &mut b)?;
+            body.extend_from_slice(&b[..filled]);
+            old.push(tail);
+        }
+        body.extend_from_slice(data);
+        let need = u32::try_from(body.len().div_ceil(BLOCK)).map_err(|_| FsError::TooLarge)?;
+        let now = have + (n.overflow != 0) as u64;
+        self.charge(n.owner, now, have - old.len() as u64 + u64::from(need) + (n.overflow != 0 || keep.len() + need as usize > DIRECT) as u64)?;
+        let new = match keep.last() {
+            Some(e) => self.alloc_near(e.start + e.len, need)?,
+            None => self.alloc_blocks(need)?,
+        };
+        let mut ex = keep;
+        for e in &new {
+            match ex.last_mut() {
+                Some(l) if l.start + l.len == e.start => l.len += e.len,
+                _ => ex.push(*e),
+            }
+        }
+        let size = n.size + data.len() as u64;
+        self.place(ino, n, ex, &old, &new, &body, size)?;
+        Ok(true)
+    }
+
+    /// Makes `ex` the extents of a file or folder of `size` bytes: `data` goes to the blocks of `new` (part of
+    /// `ex`), and the blocks of `old` and the previous overflow block are freed.
+    #[allow(clippy::too_many_arguments)]
+    fn place(&mut self, ino: u32, n: &mut Inode, ex: Vec<Extent>, old: &[Extent], new: &[Extent], data: &[u8], size: u64) -> Result<()> {
         let overflow = if self.sharing.is_some() {
             n.map = self.stage_extent_map(&ex)?;
             0
         } else {
             if ex.len() > DIRECT + OVERFLOW_MAX { return Err(FsError::TooLarge); }
             let overflow = if ex.len() > DIRECT { self.alloc_blocks(1)?[0].start } else { 0 };
-            self.free_extents(&n.extents);
+            self.free_extents(old);
             if n.overflow != 0 {
                 self.free_extents(&[Extent { start: n.overflow, len: 1 }]);
                 self.ovf.remove(&n.overflow);
@@ -1275,7 +1344,7 @@ impl<D: BlockDevice> AuraFs<D> {
         };
         let mut buf = vec![0u8; BLOCK];
         let mut off = 0usize;
-        for e in &ex {
+        for e in new {
             for b in e.start..e.start + e.len {
                 let take = (data.len() - off).min(BLOCK);
                 buf[..take].copy_from_slice(&data[off..off + take]);
@@ -1294,7 +1363,7 @@ impl<D: BlockDevice> AuraFs<D> {
         }
         n.overflow = overflow;
         n.extents = ex;
-        n.size = data.len() as u64;
+        n.size = size;
         n.mtime = self.clock;
         self.put_inode(ino, n)
     }
@@ -1635,6 +1704,13 @@ impl<D: BlockDevice> AuraFs<D> {
         if n.kind == NodeKind::Dir { return Err(FsError::IsDir); }
         if !Self::can_write(c, &n) { return Err(FsError::Denied); }
         if self.wants_encryption(&n) && !self.keys.contains_key(&n.owner) { return Err(FsError::Locked); }
+        // A plain file that stays plain grows in place. On a volume with compression a rewrite may pack it better.
+        let plain = n.flags & (F_ENCRYPTED | F_COMPRESSED) == 0 && !self.wants_encryption(&n)
+            && (self.sb.compression == Compression::None || n.sphere == Sphere::Private);
+        if append && !made && plain && self.append_data(ino, &mut n, data)? {
+            self.note(ChangeKind::Modify, path, &n, 0);
+            return Ok(());
+        }
         let body = if append { let mut v = self.read_plain(ino, &n)?; v.extend_from_slice(data); v } else { data.to_vec() };
         self.write_plain(ino, &mut n, &body)?;
         if !made { self.note(ChangeKind::Modify, path, &n, 0); }
@@ -2324,6 +2400,76 @@ mod tests {
             outcomes[(fs.exists(&ALICE, "/home/alice/new.bin") as usize) + (n == b"edited") as usize] += 1;
         }
         assert!(outcomes[0] > 0 && outcomes[2] > 0, "{:?}", outcomes);
+    }
+
+    /// A log written line by line: each line costs a few blocks however long the log is, it stays in few pieces,
+    /// and no other file or free block is lost on the way.
+    #[test]
+    fn appends_to_a_plain_file_cost_the_same_at_any_size() {
+        let mut fs = vol();
+        let k = Cred::KERNEL;
+        fs.write_file(&k, "/log", b"", false).unwrap();
+        let free = fs.usage().free_blocks;
+        let dev = PowerCut { disk: fs.into_device(), budget: usize::MAX };
+        let mut fs = AuraFs::mount(dev, 5).unwrap();
+        let (mut want, mut cost) = (Vec::new(), Vec::new());
+        for i in 0..6000usize {
+            let line = std::format!("line {} {}\n", i, "x".repeat(i % 180));
+            let before = fs.device().budget;
+            fs.write_file(&k, "/log", line.as_bytes(), true).unwrap();
+            cost.push(before - fs.device().budget);
+            want.extend_from_slice(line.as_bytes());
+        }
+        assert!(want.len() > 140 * BLOCK, "{}", want.len());
+        assert!(fs.read_file(&k, "/log").unwrap() == want);
+        let st = fs.stat(&k, "/log").unwrap();
+        assert!(st.extents <= 16, "{} pieces", st.extents);
+        let total: usize = cost.iter().sum();
+        assert!(total / cost.len() <= 12, "{} blocks an append", total / cost.len());
+        // Rewrites that join the pieces are rare.
+        assert!(cost.iter().filter(|&&c| c > 20).count() < 60, "{}", cost.iter().filter(|&&c| c > 20).count());
+        fs.device().budget = usize::MAX;
+        let mut fs = AuraFs::mount(fs.into_device().disk, 6).unwrap();
+        assert!(fs.check().unwrap().errors.is_empty());
+        assert!(fs.read_file(&k, "/log").unwrap() == want);
+        assert_eq!(fs.usage().free_blocks + st.blocks, free);
+        // An append of nothing and one of several blocks.
+        fs.write_file(&k, "/log", b"", true).unwrap();
+        let big = std::vec![3u8; 5 * BLOCK + 9];
+        fs.write_file(&k, "/log", &big, true).unwrap();
+        want.extend_from_slice(&big);
+        assert!(fs.read_file(&k, "/log").unwrap() == want);
+        assert!(fs.check().unwrap().errors.is_empty());
+    }
+
+    /// Power fails at every write of a run of appends: the log then holds a whole number of the lines, never less
+    /// than the ones already answered, and never a damaged one.
+    #[test]
+    fn appends_survive_a_power_cut_at_every_write() {
+        let k = Cred::KERNEL;
+        let mut fs = vol();
+        fs.write_file(&k, "/log", &std::vec![b'a'; BLOCK - 40], false).unwrap();
+        let base = fs.into_device().data;
+        let lines: Vec<Vec<u8>> = (0..5u8).map(|i| std::vec![b'0' + i; 30 + i as usize * 1100]).collect();
+        for cut in 0.. {
+            let mut fs = AuraFs::mount(PowerCut { disk: RamDisk::from_bytes(base.clone()), budget: usize::MAX }, 5).unwrap();
+            fs.device().budget = cut;
+            let mut held = std::vec![std::vec![b'a'; BLOCK - 40]];
+            let mut sure = 0;
+            for (i, l) in lines.iter().enumerate() {
+                fs.write_file(&k, "/log", l, true).unwrap();
+                held.push([held[i].as_slice(), l].concat());
+                if fs.device().budget > 0 { sure = i + 1; }
+            }
+            let left = fs.device().budget;
+            let mut fs = AuraFs::mount(fs.into_device().disk, 6).unwrap_or_else(|e| panic!("cut {cut}: {e:?}"));
+            let rep = fs.check().unwrap();
+            assert!(rep.errors.is_empty(), "cut {cut}: {:?}", rep.errors);
+            let got = fs.read_file(&k, "/log").unwrap();
+            let at = held.iter().position(|h| *h == got).unwrap_or_else(|| panic!("cut {cut}: {} bytes match no state", got.len()));
+            assert!(at >= sure, "cut {cut}: {at} of {sure} answered lines");
+            if left > 0 { assert_eq!(at, lines.len()); break; }
+        }
     }
 
     // ------------------------------------------------------------- fault injection (roadmap Sprint 2)
