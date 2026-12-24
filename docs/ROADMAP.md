@@ -542,7 +542,7 @@ System-level priorities are:
 - [x] Establish performance baselines before optimization.
 - [x] Measure boot time, syscall latency, scheduling, memory reclaim, storage, IPC, graphics, and network performance.
 - [x] Add extended multi-monitor support.
-- [ ] Evaluate GPU-accelerated composition.
+- [x] Evaluate GPU-accelerated composition. (Stages 1 to 4 on virtio-gpu with 3D: GPU composition with a self-test, blending, a GPU layer for the dragged window, and a measurement of what is left; see GRAPHICS.md.)
 - [ ] Expand Bluetooth, camera, printing, and peripheral support.
 - [ ] Improve filesystem caching and read-ahead based on measurements.
 - [ ] Evaluate advanced networking such as VPN support and network isolation.
