@@ -9,7 +9,7 @@
 //! * As with FAT, new data goes to new clusters before the directory entry
 //!   points at it; the old clusters are freed afterwards.
 use crate::fat::{epoch_of, fat_time};
-use crate::util::{le16, le32, le64, parts, put16, put32, put64, read_at, same_name, split, utf16le, valid_name, write_at};
+use crate::util::{held, le16, le32, le64, parts, put16, put32, put64, read_at, same_name, split, utf16le, valid_name, write_at};
 use crate::{Entry, FsError, Result, Sectors, Volume};
 use alloc::collections::BTreeSet;
 use alloc::string::String;
@@ -144,7 +144,7 @@ impl<S: Sectors> ExFat<S> {
     fn read_chain(&mut self, ch: Chain) -> Result<Vec<u8>> {
         let cl = self.clusters_of(ch)?;
         let cs = self.csize();
-        let mut out = Vec::with_capacity(cl.len() * cs as usize);
+        let mut out = Vec::with_capacity(held(&self.dev, cl.len() as u64 * cs)?);
         // Read runs of consecutive clusters in one go.
         let mut i = 0;
         while i < cl.len() {

@@ -24,7 +24,7 @@ impl FatKind {
     pub fn name(&self) -> &'static str { match self { FatKind::Fat12 => "FAT12", FatKind::Fat16 => "FAT16", FatKind::Fat32 => "FAT32" } }
 }
 
-use crate::util::{le16, le32};
+use crate::util::{held, le16, le32};
 
 struct Bpb { bps: u32, spc: u32, reserved: u32, nfats: u32, root_entries: u32, total: u32, fat_sz: u32 }
 
@@ -576,11 +576,11 @@ impl<S: Sectors> Fat<S> {
 
     fn read_ent(&mut self, e: &Ent) -> Result<Vec<u8>> {
         let size = e.size as usize;
-        let mut out = Vec::with_capacity(size);
-        if size == 0 { return Ok(out); }
+        if size == 0 { return Ok(Vec::new()); }
         let chain = self.chain(e.clus)?;
         let cb = self.cluster_bytes();
         if chain.len() * cb < size { return Err(FsError::Corrupt); }
+        let mut out = Vec::with_capacity(held(&self.dev, size as u64)?);
         let mut i = 0;
         while i < chain.len() && out.len() < size {
             let mut j = i + 1;

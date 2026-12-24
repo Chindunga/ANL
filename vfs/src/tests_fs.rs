@@ -408,3 +408,31 @@ fn iso9660_check_finds_a_cut_off_image() {
     let p = open_mem(cut, "ISO 9660")[0].check().unwrap();
     assert!(p.iter().any(|l| l.contains("cut-off")), "{:?}", p);
 }
+
+/// Sizes on a disk are the disk's word. Memory is not reserved for more than the disk can hold: `MemDisk` would
+/// refuse the read as well, but only after the buffer for it was made (a 48 KiB image asked for 3.5 GB).
+#[test]
+fn a_size_from_the_disk_is_checked_before_memory_is_reserved() {
+    let mut d = MemDisk(vec![0; 4096]);
+    assert_eq!(crate::util::read_at(&mut d, 0, 4096).unwrap().len(), 4096);
+    assert_eq!(crate::util::read_at(&mut d, 4095, 1).unwrap().len(), 1);
+    // usize::MAX would end the test in the allocator, not with an error.
+    for (off, len) in [(0, 4097), (4096, 1), (1, usize::MAX), (0, usize::MAX), (u64::MAX, 1), (u64::MAX - 5, 1 << 40)] {
+        assert!(matches!(crate::util::read_at(&mut d, off, len), Err(FsError::Io)), "{} {}", off, len);
+    }
+    assert_eq!(crate::util::held(&d, 4096).unwrap(), 4096);
+    assert!(crate::util::held(&d, 4097).is_err() && crate::util::held(&d, u64::MAX).is_err());
+}
+
+/// The root folder of an ISO 9660 image says it is almost 4 GiB long.
+#[test]
+fn iso9660_refuses_a_folder_larger_than_the_disk() {
+    if !tools(&["gunzip"]) { return; }
+    let mut img = std::fs::read(testdata("iso9660")).unwrap();
+    // Primary (16) and any Joliet descriptor: the root record is at 156 and its length at 10 in it.
+    for b in 16..20 {
+        let at = b * 2048;
+        if &img[at + 1..at + 6] == b"CD001" && matches!(img[at], 1 | 2) { img[at + 166..at + 170].copy_from_slice(&0xFFFF_F000u32.to_le_bytes()); }
+    }
+    assert!(open_mem(img, "ISO 9660")[0].list("/").is_err());
+}

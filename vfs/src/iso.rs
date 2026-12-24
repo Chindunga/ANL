@@ -5,7 +5,7 @@
 //! * Rock Ridge names (`NM`) are preferred, then Joliet (UCS-2), then the
 //!   plain 8.3-style names with the `;1` version suffix removed.
 //! * Multi-extent files (larger than 4 GiB) are joined.
-use crate::util::{le16, le32, parts, read_at, same_name, utf16be};
+use crate::util::{held, le16, le32, parts, read_at, same_name, TABLE_MAX, utf16be};
 use crate::{Entry, FsError, Result, Sectors, Volume};
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -93,9 +93,20 @@ impl<S: Sectors> Iso<S> {
         Ok(fs)
     }
 
+    /// Everything `r` holds. Its parts are separate pieces of the disk, so together they fit on it too.
+    fn data(&mut self, r: &Rec) -> Result<Vec<u8>> {
+        held(&self.dev, r.size())?;
+        let mut out = Vec::new();
+        for &(lba, len) in &r.extents { out.extend(read_at(&mut self.dev, lba as u64 * BLOCK, len as usize)?); }
+        Ok(out)
+    }
+    fn folder(&mut self, r: &Rec) -> Result<Vec<u8>> {
+        if r.size() > TABLE_MAX { return Err(FsError::TooLarge); }
+        self.data(r)
+    }
+
     fn records(&mut self, dir: &Rec) -> Result<Vec<Rec>> {
-        let mut data = Vec::new();
-        for &(lba, len) in &dir.extents { data.extend(read_at(&mut self.dev, lba as u64 * BLOCK, len as usize)?); }
+        let data = self.folder(dir)?;
         let mut out: Vec<Rec> = Vec::new();
         let mut i = 0usize;
         let mut first = true;
@@ -144,8 +155,7 @@ impl<S: Sectors> Iso<S> {
         while let Some((dir, path)) = stack.pop() {
             if p.len() >= 50 { break; }
             if !seen.insert(dir.extents[0].0) { p.push(format!("{}: folder appears twice (a loop)", path)); continue; }
-            let mut data = Vec::new();
-            for &(lba, len) in &dir.extents { data.extend(read_at(&mut self.dev, lba as u64 * BLOCK, len as usize)?); }
+            let data = self.folder(&dir)?;
             let mut i = 0usize;
             while i < data.len() {
                 let len = data[i] as usize;
@@ -207,9 +217,7 @@ impl<S: Sectors> Volume for Iso<S> {
     fn read(&mut self, path: &str) -> Result<Vec<u8>> {
         let r = self.locate(path)?;
         if r.dir { return Err(FsError::IsDir); }
-        let mut out = Vec::new();
-        for &(lba, len) in &r.extents { out.extend(read_at(&mut self.dev, lba as u64 * BLOCK, len as usize)?); }
-        Ok(out)
+        self.data(&r)
     }
     fn write(&mut self, _: &str, _: &[u8], _: bool) -> Result<()> { Err(FsError::ReadOnly) }
     fn make_dir(&mut self, _: &str) -> Result<()> { Err(FsError::ReadOnly) }

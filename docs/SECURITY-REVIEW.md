@@ -17,14 +17,47 @@ the kernel runs; nothing is copied into a test double.
 | `packages` | App manifests and packages, developer certificates and developer-signed packages, package deltas (also with the base hash forced to match, so the copy and insert operations are reached), revocation lists, driver package manifests, service unit files, program signatures. | These come from files and downloads. |
 | `tpm2` | Every reply the kernel reads from a TPM, and the attestation structure. | A broken or hostile TPM must not stop the kernel. |
 | `elf` | The kernel's ELF loader (`abi/elf.rs`, shared with the kernel), loading into a model address space. | It loads every program. |
+| `print` | HTTP and IPP answers from a printer. | Any device on the network can say it is a printer. |
+| `net` | The packet filter, router advertisements and certificates. | They arrive from the network. |
+| `wifi` | 802.11 frames as a station receives them, and the WPA handshake. | Anyone in radio range can send them. |
+| `dns`, `wireguard` | DNS answers; WireGuard messages. | They arrive from the network. |
+| `acpi` | ACPI tables and the AML device scan. | Broken firmware must not stop the boot. |
+| `usb` | USB descriptors. | Any device can be plugged in. |
+| `deskipc` | The desktop's messages to the kernel. | The desktop is an ordinary process. |
 | `shell` | Lines typed at the shell, run as an account and as the admin on a fixture disk. | The shell runs inside the kernel. |
+
+### Campaign of 2026-12-24
+
+`scripts/fuzz.sh` ran every target for 10 minutes, on one CPU at the lowest priority. `fs_image` stopped on finding
+14 while it was still loading its seeds, so it ran again for 20 minutes after the fix. No other target crashed, hung
+or ran out of memory.
+
+| Target | Runs | Edges covered |
+|---|---|---|
+| `print` | 13,064,797 | 592 |
+| `net` | 6,609,319 | 1,980 |
+| `wifi` | 4,256,656 | 1,359 |
+| `acpi` | 1,095,766 | 537 |
+| `dns` | 3,147,334 | 642 |
+| `usb` | 20,781,676 | 466 |
+| `deskipc` | 48,718,978 | 1,575 |
+| `tpm2` | 14,223,617 | 467 |
+| `wireguard` | 688,583 | 1,160 |
+| `elf` | 27,603 | 252 |
+| `packages` | 11,013,895 | 2,044 |
+| `shell` | 95,660 | 5,734 |
+| `media` | 471,597 | 16,286 |
+| `fs_image` (after the fix) | 1,186,752 | 5,852 |
+
+`elf` and `shell` run slowly, so their counts are low for the time spent.
 
 Run it (nightly toolchain, from the repository root):
 
 ```
 cargo install cargo-fuzz
 bash fuzz/seeds.sh                      # seed corpora from real images, programs, media and tests
-cd fuzz && cargo +nightly fuzz run -O fs_image corpus/fs_image -- -max_len=4300000
+bash scripts/fuzz.sh 600                # every target, 10 minutes each
+bash scripts/fuzz.sh 3600 fs_image      # or one, for longer
 ```
 
 `seeds.sh` makes the seeds from `mkfs.fat`, `mke2fs`, `sfdisk`, the dfVFS test images in
@@ -85,6 +118,7 @@ Checked by reading the code:
 | 11 | `apppkg/src/developer.rs` | Any well-formed id could be certified, including `aurora` or `system`. | A developer could ship `aurora-...` packages that pass for the system's own. | Reserved ids are refused when a certificate is made or opened. Found by review. |
 | 12 | `kernel/src/main.rs` (fast user switching) | With low heap or 4 sessions running, signing in as someone with a parked session gave them the current shell instead of their own; a parked session whose shell had ended stayed listed and kept its file key. | Two shells for one person, a stale entry that could hide the live one on a later switch, and a file key left in memory. | Returning to a parked session always swaps; ended sessions are dropped at the next sign-in and their keys locked. Found by review. |
 | 13 | `kernel/src/proc/syscall.rs` (`syscall_inner`) | A process ended from another CPU while it ran user code (`end`, a signal to its group, the out-of-memory policy, a filter kill of a sibling thread) could still enter a system call; the call set a new state over `Dead`, and the process ran on when the call completed. | An ended process, including a driver, kept running; the kernel then neither freed nor restarted it. Found by the QEMU `boot10` driver restart check, which failed about one run in three. | A dead task that enters a system call is switched away at once. |
+| 14 | `vfs` (ISO 9660, NTFS, FAT, exFAT, ext) | A size read from the disk was used to reserve memory before it was compared with the disk. | A 48 KiB ISO image asked for 3.5 GB. `fsd` ended, and the volume with it. | `read_at` refuses a range that is not on the disk before it reserves anything; folders and attribute lists stop at 16 MiB; ext inode and descriptor sizes must fit in a block (a larger descriptor divided by zero). Found by `fs_image`; the siblings by reading. |
 
 Since this review, more of these code paths left ring 0. A failure in the FAT, exFAT, ext, NTFS, ISO 9660 or
 APFS parsers (as in finding 2) now ends that volume's `fsd` process, smoltcp runs in `netd`, and JPEG decoding
@@ -100,8 +134,7 @@ answer its notices. The power port's ring records are not fuzzed yet.
 - **Not an independent review:** the same project wrote and reviewed this code.
 - **Fuzzing time:** each target ran for minutes to about half an hour in a container with 4 CPUs. Long campaigns (days, with coverage reports) have not been run.
 - **Not fuzzed:**
-  - ACPI tables (from firmware).
-  - USB descriptors and the USB class drivers (now in the ring-3 USB drivers).
+  - The USB class drivers beyond their descriptors.
   - smoltcp's own packet parsing (an upstream crate; it now runs in the ring-3 `netd` service).
   - AAC and HEVC beyond what the `media` seeds reach.
   - Font files.

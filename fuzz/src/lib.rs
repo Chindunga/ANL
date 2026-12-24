@@ -31,6 +31,9 @@ impl Sectors for Disk {
     }
 }
 
+/// The largest file `fsd` reads (`FILE_MAX` in `abi/fsipc.rs`).
+const READ_MAX: u64 = 24 << 20;
+
 /// Walks a volume: lists folders (depth and count limited), stats and reads files, then tries a few writes.
 pub fn exercise(v: &mut dyn vfs::Volume) {
     let _ = (v.fs_name(), v.label(), v.serial(), v.capacity());
@@ -42,8 +45,9 @@ pub fn exercise(v: &mut dyn vfs::Volume) {
             seen += 1;
             if seen > 256 { return; }
             let p = if dir == "/" { format!("/{}", e.name) } else { format!("{}/{}", dir, e.name) };
-            let _ = v.stat(&p);
-            if e.dir { if p.matches('/').count() < 6 { todo.push(p); } } else { let _ = v.read(&p); }
+            // As `fsd` does: a file may be sparse and say any size, and only up to this much is read.
+            let small = v.stat(&p).is_ok_and(|e| e.size <= READ_MAX);
+            if e.dir { if p.matches('/').count() < 6 { todo.push(p); } } else if small { let _ = v.read(&p); }
         }
     }
     let _ = v.check();

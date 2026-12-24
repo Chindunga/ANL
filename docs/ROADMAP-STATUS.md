@@ -145,11 +145,11 @@ Terminal's output.
 |---|---|---|
 | ACPI tables and AML | `acpi` (RSDP, XSDT/RSDT, FADT, DSDT sleep types, MADT, SSDT, TPM2, DMAR; AML device scan) | New: 814,439 runs in 5 min, no crash (2026-12-16). The kernel now parses through it (`kernel/src/drivers/acpi_tables.rs`) |
 | USB descriptors | `usb` (device, configuration with interfaces and endpoints, hub and string descriptors; CDC MBIM; UVC camera formats) | New: 32,294,607 runs in 5 min, no crash (2026-12-16). The xHCI, EHCI and UHCI drivers now share one parser (`userland/src/usbdesc.rs`) |
-| File-system metadata and repair | `fs_image` | Existing |
+| File-system metadata and repair | `fs_image` | Existing. Found a 3.5 GB allocation from a 48 KiB image (2026-12-24, fixed) |
 | Package manifests and archives | `packages` | Existing |
 | IPC messages and handle transfer | `deskipc` (the desktop's outcomes and session calls, decoded by the kernel; its commands) | New: 37,643,000 runs in 5 min, no crash. Channel handle transfer: `sysfuzz` (QEMU) |
 | Syscall arguments | `sysfuzz` (QEMU, random calls in 160 children), `abiconf` | Existing |
-| Network packet parsers | `dns`, `wireguard` | Existing |
+| Network packet parsers | `dns`, `wireguard`, `net` (packet filter, router advertisements, certificates), `wifi` (802.11 frames), `print` (HTTP and IPP answers) | `net`, `wifi` and `print` are new (2026-12-24) |
 | Image and media decoders | `media` | Existing |
 | Boot and configuration metadata | `elf`, `tpm2`; unit files in `packages` | Partly |
 
@@ -166,8 +166,10 @@ On a machine with broken or hostile firmware each of these faults or hangs the b
 slices bounded by each table's length and by the memory the kernel can read. Fields a short table lacks read as
 zero. Regression tests for each case run in the release gate (`fuzz` crate tests).
 
-Not yet: a schedule. Targets run by hand (`cargo fuzz run <target>`), not continuously, and there are no
-coverage trend records.
+`scripts/fuzz.sh` runs a campaign over every target; the last one is recorded in
+[SECURITY-REVIEW.md](SECURITY-REVIEW.md).
+
+Not yet: a schedule. Campaigns are started by hand, not continuously, and there are no coverage trend records.
 
 ## Phase 2 §7.2 — Driver and process capabilities (inspection)
 

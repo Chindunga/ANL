@@ -10,7 +10,7 @@
 //!   duplicates hidden, metadata files ($MFT, $Bitmap, ...) hidden.
 //! * Not supported (reported as such): compressed and encrypted files.
 //!   Writing is not supported; NTFS volumes are mounted read-only.
-use crate::util::{filetime, le16, le32, le64, parts, read_at, same_name, utf16le};
+use crate::util::{filetime, le16, le32, le64, parts, read_at, same_name, TABLE_MAX, utf16le};
 use crate::{Entry, FsError, Result, Sectors, Volume};
 use alloc::format;
 use alloc::string::String;
@@ -182,7 +182,10 @@ impl<S: Sectors> Ntfs<S> {
         let r = self.record(n)?;
         let mut v = parse_attrs(&r);
         if let Some(list) = v.iter().find(|a| a.ty == T_LIST).cloned() {
-            let data = if list.nonres { self.read_runs(&list.runs, 0, list.size as usize)? } else { list.value.clone() };
+            let data = if list.nonres {
+                if list.size > TABLE_MAX { return Err(FsError::TooLarge); }
+                self.read_runs(&list.runs, 0, list.size as usize)?
+            } else { list.value.clone() };
             let mut exts: Vec<u64> = Vec::new();
             let mut o = 0;
             while o + 26 <= data.len() {
@@ -251,6 +254,7 @@ impl<S: Sectors> Ntfs<S> {
         let ibs = if v.len() >= 12 { le32(v, 8) as usize } else { 0 };
         if let Some(alloc) = a.iter().find(|x| x.ty == T_IALLOC && x.name == "$I30").cloned() {
             let more: Vec<Attr> = a.iter().filter(|x| x.ty == T_IALLOC && x.name == "$I30" && x.start_vcn != alloc.start_vcn).cloned().collect();
+            if alloc.size > TABLE_MAX { return Err(FsError::TooLarge); }
             let data = self.attr_data(&alloc, &more)?;
             let bitmap = a.iter().find(|x| x.ty == T_BITMAP && x.name == "$I30").map(|b| b.value.clone()).unwrap_or_default();
             if ibs >= 512 {

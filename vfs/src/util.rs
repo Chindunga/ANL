@@ -14,8 +14,21 @@ pub fn put16(b: &mut [u8], o: usize, v: u16) { b[o..o + 2].copy_from_slice(&v.to
 pub fn put32(b: &mut [u8], o: usize, v: u32) { b[o..o + 4].copy_from_slice(&v.to_le_bytes()); }
 pub fn put64(b: &mut [u8], o: usize, v: u64) { b[o..o + 8].copy_from_slice(&v.to_le_bytes()); }
 
-/// Reads `len` bytes at byte offset `off` (any alignment).
+/// A folder, an attribute list or another table of the file system itself is refused beyond this. The largest a
+/// real volume needs is a few MiB, and a sparse one can claim any size without having the blocks.
+pub const TABLE_MAX: u64 = 16 << 20;
+
+/// `len` bytes that the disk says something holds, as a size to reserve: never more than the disk itself has.
+pub fn held(d: &dyn Sectors, len: u64) -> Result<usize> {
+    if len > d.sector_count().saturating_mul(SECTOR as u64) { return Err(FsError::Corrupt); }
+    usize::try_from(len).map_err(|_| FsError::TooLarge)
+}
+
+/// Reads `len` bytes at byte offset `off` (any alignment). Both often come from the disk, so a range that is not
+/// on it is refused before any memory is reserved for it.
 pub fn read_at(d: &mut dyn Sectors, off: u64, len: usize) -> Result<Vec<u8>> {
+    let end = off.checked_add(len as u64).ok_or(FsError::Io)?;
+    if end.div_ceil(SECTOR as u64) > d.sector_count() { return Err(FsError::Io); }
     let first = off / SECTOR as u64;
     let skip = (off % SECTOR as u64) as usize;
     let n = (skip + len + SECTOR - 1) / SECTOR;

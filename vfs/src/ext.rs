@@ -137,8 +137,10 @@ impl<S: Sectors> Ext<S> {
         let dsz = if incompat & I_64BIT != 0 { (le16(&sb, 254) as usize).max(32) } else { 32 };
         let blocks = le32(&sb, 4) as u64 | if incompat & I_64BIT != 0 { (le32(&sb, 0x150) as u64) << 32 } else { 0 };
         let first_data = le32(&sb, 20) as u64;
-        if bpg == 0 || ipg == 0 || isz < 128 || blocks <= first_data { return Err(FsError::Corrupt); }
-        if blocks * bs > dev.sector_count() * 512 { return Err(FsError::Corrupt); }
+        if bpg == 0 || ipg == 0 || blocks <= first_data { return Err(FsError::Corrupt); }
+        // An inode and a group descriptor each fit in a block.
+        if isz < 128 || isz as u64 > bs || dsz as u64 > bs { return Err(FsError::Corrupt); }
+        if blocks.checked_mul(bs).is_none_or(|n| n > dev.sector_count() * 512) { return Err(FsError::Corrupt); }
         let groups = ((blocks - first_data + bpg as u64 - 1) / bpg as u64) as u32;
         let csum = ro_compat & R_METADATA_CSUM != 0;
         let seed = if incompat & I_CSUM_SEED != 0 { le32(&sb, 0x270) } else { crc32c(!0, &sb[104..120]) };
