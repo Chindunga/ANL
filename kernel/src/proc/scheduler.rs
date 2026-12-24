@@ -280,6 +280,7 @@ pub(super) extern "sysv64" fn page_wait_rust(rsp: u64) -> u64 {
 pub(super) fn sleep_for_page(t: &mut Task) {
     t.state = State::Paging(TICKS.load(Ordering::Relaxed) + 2);
     PAGE_WAITS.fetch_add(1, Ordering::Relaxed);
+    if t.pagein != 0 { PAGE_WANTED.store(true, Ordering::Release); }
     ask_kernel();
 }
 /// Times a task slept for a page instead of faulting in a loop.

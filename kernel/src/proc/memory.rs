@@ -518,8 +518,15 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
     }
 }
 
-/// Pages brought in with the one a program waits for, when they lie in the same cluster.
-const READAHEAD: usize = 16;
+/// Pages brought in with the one a program waits for, when they lie in the same cluster: all the others. The
+/// cluster is read and opened as a whole anyway.
+const READAHEAD: usize = crate::swap::CLUSTER_PAGES - 1;
+/// After a page came in, how long the kernel task stays for the program's next one, and for how long in all. A
+/// program that walks through its memory asks again within a fraction of the first.
+const NEXT_PAGE_US: u64 = 1000;
+const PAGEINS_US: u64 = 20_000;
+/// A program went to sleep for a page on disk since `serve_pageins` last looked.
+pub(super) static PAGE_WANTED: AtomicBool = AtomicBool::new(false);
 
 /// What the kernel task asks of the swap area on disk.
 pub enum SwapOp<'a> { Write(u32, &'a [u8]), Read(u32), Delete(u32) }
@@ -538,7 +545,55 @@ pub fn serve_swap(swapper: &mut dyn FnMut(SwapOp) -> Result<Vec<u8>, ()>) {
             without_interrupts(|| { let mut lock = SCHED.lock(); let s = &mut *lock; for t in s.tasks.iter_mut().flatten() { if let Some(sp) = t.own_mut(&mut s.spaces) { sp.finish_limbo(); } } swap::LIMBO.store(0, Ordering::Relaxed); });
         }
     }
-    // Pages programs are waiting for.
+    serve_pageins(true, swapper);
+    // Move in-memory swap to disk.
+    if swap::spill_due(now) {
+        let mut batch: Vec<(u32, u64, Vec<u8>)> = Vec::new();
+        without_interrupts(|| {
+            let s = SCHED.lock();
+            for t in s.tasks.iter().flatten() {
+                if t.thread || batch.len() >= swap::CLUSTER_PAGES { continue; }
+                if let Some(sp) = t.own(&s.spaces) { for (va, d) in sp.ram_entries(swap::CLUSTER_PAGES - batch.len()) { batch.push((t.pid, va, d)); } }
+            }
+        });
+        if batch.len() >= 8 {
+            let id = swap::new_cluster();
+            let blob = { let refs: Vec<&[u8]> = batch.iter().map(|b| b.2.as_slice()).collect(); swap::encode(id, &refs) };
+            if swapper(SwapOp::Write(id, &blob)).is_ok() {
+                swap::DISK_WRITES.fetch_add(1, Ordering::Relaxed);
+                without_interrupts(|| {
+                    let mut lock = SCHED.lock(); let s = &mut *lock;
+                    let still: Vec<bool> = batch.iter().map(|(pid, va, d)| s.tasks.iter().flatten().find(|t| t.pid == *pid && !t.idle && !t.thread).and_then(|t| t.own(&s.spaces)).is_some_and(|sp| sp.ram_matches(*va, d))).collect();
+                    swap::register(id, still.iter().filter(|&&b| b).count() as u32);
+                    for (k, (pid, va, _)) in batch.iter().enumerate() {
+                        if !still[k] { continue; }
+                        if let Some(sp) = s.tasks.iter_mut().flatten().find(|t| t.pid == *pid && !t.idle && !t.thread).and_then(|t| t.own_mut(&mut s.spaces)) { sp.mark_disk(*va, id, k as u16); }
+                    }
+                });
+            } else { swap::disk_failed(now); }
+        }
+    }
+    for c in swap::take_dead() { let _ = swapper(SwapOp::Delete(c)); }
+}
+
+/// Fetches the pages programs wait for. Also called between the kernel loop's slow phases (`all` false: only when
+/// one has asked since), so that a program does not wait for a whole pass, drawing included, for each cluster.
+pub fn serve_pageins(all: bool, swapper: &mut dyn FnMut(SwapOp) -> Result<Vec<u8>, ()>) {
+    let t0 = rdtsc();
+    let us = |from: u64| tsc_us(rdtsc().saturating_sub(from));
+    if !PAGE_WANTED.swap(false, Ordering::AcqRel) && !all { return; }
+    // With one processor the program runs only once the kernel task is done.
+    while pageins_once(swapper) && smp::online() > 1 && us(t0) < PAGEINS_US {
+        let since = rdtsc();
+        while !PAGE_WANTED.load(Ordering::Acquire) && us(since) < NEXT_PAGE_US { core::hint::spin_loop(); }
+        if !PAGE_WANTED.swap(false, Ordering::AcqRel) { break; }
+    }
+}
+
+/// One round over the waiting programs; true if a page came in.
+fn pageins_once(swapper: &mut dyn FnMut(SwapOp) -> Result<Vec<u8>, ()>) -> bool {
+    use crate::swap;
+    let mut came = false;
     let mut reqs: Vec<(u32, u64, u32, u16)> = Vec::new();
     without_interrupts(|| {
         let mut lock = SCHED.lock(); let s = &mut *lock;
@@ -581,6 +636,7 @@ pub fn serve_swap(swapper: &mut dyn FnMut(SwapOp) -> Result<Vec<u8>, ()>) {
                 _ => 2,
             };
             if r != 0 { t.pagein = 0; }
+            came |= r == 1;
         });
     }
     // Everyone whose page came, or who waited for frames, tries again.
@@ -589,34 +645,7 @@ pub fn serve_swap(swapper: &mut dyn FnMut(SwapOp) -> Result<Vec<u8>, ()>) {
         for t in lock.tasks.iter_mut().flatten() { if matches!(t.state, State::Paging(_)) && t.pagein == 0 { t.state = State::Ready; woke(); } }
     });
     flush_kick();
-    // Move in-memory swap to disk.
-    if swap::spill_due(now) {
-        let mut batch: Vec<(u32, u64, Vec<u8>)> = Vec::new();
-        without_interrupts(|| {
-            let s = SCHED.lock();
-            for t in s.tasks.iter().flatten() {
-                if t.thread || batch.len() >= swap::CLUSTER_PAGES { continue; }
-                if let Some(sp) = t.own(&s.spaces) { for (va, d) in sp.ram_entries(swap::CLUSTER_PAGES - batch.len()) { batch.push((t.pid, va, d)); } }
-            }
-        });
-        if batch.len() >= 8 {
-            let id = swap::new_cluster();
-            let blob = { let refs: Vec<&[u8]> = batch.iter().map(|b| b.2.as_slice()).collect(); swap::encode(id, &refs) };
-            if swapper(SwapOp::Write(id, &blob)).is_ok() {
-                swap::DISK_WRITES.fetch_add(1, Ordering::Relaxed);
-                without_interrupts(|| {
-                    let mut lock = SCHED.lock(); let s = &mut *lock;
-                    let still: Vec<bool> = batch.iter().map(|(pid, va, d)| s.tasks.iter().flatten().find(|t| t.pid == *pid && !t.idle && !t.thread).and_then(|t| t.own(&s.spaces)).is_some_and(|sp| sp.ram_matches(*va, d))).collect();
-                    swap::register(id, still.iter().filter(|&&b| b).count() as u32);
-                    for (k, (pid, va, _)) in batch.iter().enumerate() {
-                        if !still[k] { continue; }
-                        if let Some(sp) = s.tasks.iter_mut().flatten().find(|t| t.pid == *pid && !t.idle && !t.thread).and_then(|t| t.own_mut(&mut s.spaces)) { sp.mark_disk(*va, id, k as u16); }
-                    }
-                });
-            } else { swap::disk_failed(now); }
-        }
-    }
-    for c in swap::take_dead() { let _ = swapper(SwapOp::Delete(c)); }
+    came
 }
 
 /// How much one hold of the scheduler lock copies, at most: a picture or a whole screen is copied in pieces,

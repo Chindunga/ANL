@@ -111,9 +111,16 @@ fn main() -> i32 {
     let phys = [rx_p, tx_p, rxbuf_p, txbuf_p];
     let mut epoch = rd32(mb + O_EPOCH as u64);
     if !hw.init(mac, phys) { return 5; }
+    // The link before READY: the kernel looks at both together.
+    let tell_link = || {
+        let st = r(base, 8);
+        wr32(mb + O_LINK as u64, (st >> 1) & 1);
+        wr32(mb + O_SPEED as u64, match (st >> 6) & 3 { 0 => 10, 1 => 100, _ => 1000 });
+    };
+    tell_link();
     wr32(mb + O_ACK as u64, epoch);
     wr32(mb + O_READY as u64, 1);
-    let (mut idle, mut loops) = (0u32, 0u32);
+    let (mut idle, mut loops, mut asked) = (0u32, 0u32, 0u32);
     let mut rest = drv::Rest::new(&dev, 1, 50);
     let mut news = false;
     let m = |o: usize| mb + o as u64;
@@ -128,6 +135,8 @@ fn main() -> i32 {
             wr32(m(O_READY), 0);
             if !hw.init(mac, phys) { return 5; }
             rest.reset();
+            asked = 0;
+            tell_link();
             wr32(m(O_ACK), e);
             wr32(m(O_READY), 1);
             if let Some(s) = pm { drv::pm_answer(s, true); }
@@ -169,11 +178,12 @@ fn main() -> i32 {
         loops = loops.wrapping_add(1);
         if icr & (1 << 2) != 0 { news = true; }
         if loops % 256 == 0 || icr & (1 << 2) != 0 {
-            let st = r(base, 8);
-            wr32(m(O_LINK), (st >> 1) & 1);
-            wr32(m(O_SPEED), match (st >> 6) & 3 { 0 => 10, 1 => 100, _ => 1000 });
+            tell_link();
             wr32(m(O_HEARTBEAT), rd32(m(O_HEARTBEAT)).wrapping_add(1));
         }
+        // The adapter can raise an interrupt on request (ICS). Without that the driver looked 100 times a second until
+        // a frame happened to prove that interrupts arrive.
+        if !work && idle == 500 && !rest.proven() && asked < 8 { asked += 1; w(base, 0xC8, 1 << 2); }
         rest.after(work, &mut idle, &mut news);
     }
 }

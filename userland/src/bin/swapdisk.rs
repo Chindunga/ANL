@@ -34,6 +34,18 @@ fn main() -> i32 {
     ok("contents identical after page-in from disk", good);
     Line::new().s("swapdisk: ").u(mem_stat(STAT_DISK_READS) - r0).s(" disk reads, ").u(mem_stat(STAT_DISK_PAGES)).s(" pages still on disk").say();
     ok("disk reads happened", mem_stat(STAT_DISK_READS) > r0);
+    // A walk through all of it: how long a program waits for its memory from disk.
+    let _ = pageout_force(p, N * 4096);
+    let mut waited = 0;
+    while mem_stat(STAT_DISK_PAGES) < (N as u64) / 2 && waited < 600 { sleep(50); waited += 1; }
+    let (on_disk, t0) = (mem_stat(STAT_DISK_PAGES), uptime_ms());
+    let mut good = true;
+    for pg in 0..N { if unsafe { (p.add(pg * 4096 + 4088) as *const u64).read_unaligned() } != word(pg, 511) { good = false; } }
+    Line::new().s("swapdisk: walked ").u(N as u64).s(" pages, ").u(on_disk).s(" of them on disk, in ").u(uptime_ms() - t0).s(" ms").say();
+    ok("the walk found every page intact", good);
+    let _ = pageout_force(p, N * 4096);
+    waited = 0;
+    while mem_stat(STAT_DISK_PAGES) < (N as u64) / 2 && waited < 600 { sleep(50); waited += 1; }
     // A system call that fills a disk-swapped buffer is restarted after the page arrives.
     let buf = unsafe { core::slice::from_raw_parts_mut(p.add(3 * 4096 + 64), 32) };
     ok("system call into a disk-swapped page", random(buf).is_ok());

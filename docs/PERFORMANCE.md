@@ -223,6 +223,10 @@ also fuzzing):
 - What was found and changed: a program waiting for a page on disk used to retry its fault until the page came.
   It burned 17 to 75 s of CPU for 4 s of work. It now sleeps, and up to 16 neighbouring pages come with the page
   it wants. The same work takes 3 to 4 s of CPU (R-18 in [RISKS.md](RISKS.md)). The suite fails above 9 s.
+- **Pages from disk:** the kernel task fetches them between its slow phases, not once per pass, brings in the rest
+  of the 32-page cluster it had to read anyway, and stays up to 1 ms for the program's next request (20 ms in all).
+  `swapdisk` walks 640 pages with 343 to 347 on disk in 140 and 170 ms; before, 270 ms (swap-partition suite, one run
+  before and two after).
 - What remains: the 1100 ms walk. The kernel task reads one cluster at a time, once a pass of its loop, so three
   programs waiting at once share that loop.
 

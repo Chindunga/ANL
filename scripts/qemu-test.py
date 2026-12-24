@@ -4527,7 +4527,7 @@ def aurafs_data_smoke():
         q.run("sync")
         # The desktop runs in desktopd: ending it starts another with the screen locked, and the session goes on.
         d = require(r"desktop: window manager and apps in desktopd \(pid (\d+), uid 906", 0, 5)
-        n = q.mark(); q.run("end " + d.group(1), r"ended pid " + d.group(1) + r" \(desktopd\)")
+        n = q.mark(); q.run("end " + d.group(1), r"ended pid " + d.group(1) + r" \(desktopd\)", timeout=30)  # the answer waits for the new desktop
         require(r"desktop: desktopd ended or stopped answering; starting another \(screen locked\)", n, 30)
         require(r"desktop: window manager and apps in desktopd \(pid (?!" + d.group(1) + r"\b)\d+", n, 30)
         require(r"lock: screen locked \(desktop restarted\)", n, 60)

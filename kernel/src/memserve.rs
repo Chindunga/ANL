@@ -10,6 +10,9 @@ pub(crate) fn pass(s: &mut Sess) {
     proc::serve_swap(&mut |op| swap_area(s, op));
 }
 
+/// Between the kernel loop's slow phases: the pages on disk that programs began to wait for meanwhile.
+pub(crate) fn pageins(s: &mut Sess) { proc::serve_pageins(false, &mut |op| swap_area(s, op)); }
+
 /// Page-cache entries whose last writable mapping went away: write them back with that user's rights (the
 /// write was checked when the mapping was made). The mapped bytes replace the start of the file.
 fn write_back(s: &mut Sess) {

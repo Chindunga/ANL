@@ -3,7 +3,7 @@
 //! The kernel starts it for PCI 10ec:8139. It gets only that device: its register window (BAR 1, memory) and DMA
 //! memory. It exchanges raw Ethernet frames with the kernel's network service through the same mailbox as the
 //! Intel driver (`sysabi::nic`), so the stack above does not know which card it has. The receive side is the
-//! chip's single ring buffer (8 KiB plus room for one frame past its end, `WRAP` set); sending uses the four
+//! chip's single ring buffer (32 KiB plus room for one frame past its end, `WRAP` set); sending uses the four
 //! transmit slots in turn. Interrupts (receive OK, transmit OK, link change) only wake the driver.
 //!
 //! Everything the chip writes into memory is checked before it is used: a frame header with a bad length or
@@ -175,9 +175,12 @@ fn main() -> i32 {
     let m = |o: usize| mb + o as u64;
     let mut epoch = rd32(m(O_EPOCH));
     if !hw.init(mac) { Line::new().s("[fail] rtl8139: the chip did not reset or keep its address").say(); return 5; }
+    // The link before READY: the kernel looks at both together.
+    let tell_link = |hw: &Hw| { let (up, speed) = hw.link(); wr32(m(O_LINK), up as u32); wr32(m(O_SPEED), speed); };
+    tell_link(&hw);
     wr32(m(O_ACK), epoch);
     wr32(m(O_READY), 1);
-    Line::new().s("rtl8139: ready, ring 8 KiB, 4 transmit slots").say();
+    Line::new().s("rtl8139: ready, ring 32 KiB, 4 transmit slots").say();
     let mut rest = drv::Rest::new(&dev, 1, 50);
     let (mut idle, mut loops, mut news) = (0u32, 0u32, false);
     let mut frame = [0u8; MAX_FRAME];
@@ -193,6 +196,7 @@ fn main() -> i32 {
             wr32(m(O_READY), 0);
             if !hw.init(mac) { return 5; }
             rest.reset();
+            tell_link(&hw);
             wr32(m(O_ACK), e);
             wr32(m(O_READY), 1);
             if let Some(s) = pm { drv::pm_answer(s, true); }
@@ -232,9 +236,7 @@ fn main() -> i32 {
         loops = loops.wrapping_add(1);
         if isr & INT_LINK != 0 { news = true; }
         if loops % 256 == 0 || isr & INT_LINK != 0 {
-            let (up, speed) = hw.link();
-            wr32(m(O_LINK), up as u32);
-            wr32(m(O_SPEED), speed);
+            tell_link(&hw);
             wr32(m(O_HEARTBEAT), rd32(m(O_HEARTBEAT)).wrapping_add(1));
         }
         rest.after(work, &mut idle, &mut news);

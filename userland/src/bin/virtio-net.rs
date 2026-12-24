@@ -230,6 +230,9 @@ fn main() -> i32 {
     let m = |o: usize| mb + o as u64;
     let mut epoch = rd32(m(O_EPOCH));
     if let Err(e) = net.setup() { return fail(e); }
+    // The link before READY: the kernel looks at both together.
+    let tell_link = |net: &Net| { wr32(m(O_LINK), net.link() as u32); wr32(m(O_SPEED), 1000); };
+    tell_link(&net);
     wr32(m(O_ACK), epoch);
     wr32(m(O_READY), 1);
     Line::new().s("virtio-net: ready, ").u(net.rx.size as u64).s(" receive and ").u(net.tx.size as u64).s(" transmit buffers, ")
@@ -248,6 +251,7 @@ fn main() -> i32 {
             wr32(m(O_READY), 0);
             if let Err(e) = net.setup() { return fail(e); }
             rest.reset();
+            tell_link(&net);
             wr32(m(O_ACK), epoch);
             wr32(m(O_READY), 1);
             if let Some(s) = pm { drv::pm_answer(s, true); }
@@ -290,9 +294,10 @@ fn main() -> i32 {
         }
         if reposted { net.rx.kick(0); }
         loops = loops.wrapping_add(1);
+        // The device raises no interrupt for its link here, so every pass without work looks.
+        if !work { tell_link(&net); }
         if loops % 256 == 0 {
-            wr32(m(O_LINK), net.link() as u32);
-            wr32(m(O_SPEED), 1000);
+            tell_link(&net);
             wr32(m(O_HEARTBEAT), rd32(m(O_HEARTBEAT)).wrapping_add(1));
             net.reclaim();
         }
