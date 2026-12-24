@@ -955,11 +955,12 @@ pub fn take_calls() -> Vec<CallReq> {
 /// Collects the waiting synchronous `call` requests whose call number (first byte) `want` accepts, not those of
 /// `skip`. For calls the kernel loop serves between its slow phases as well (the network's), so a program making
 /// one call after another does not wait a whole pass, drawing included, for each.
-pub fn take_calls_of(want: &dyn Fn(u8) -> bool, skip: u32) -> Vec<CallReq> {
+pub fn take_calls_of(want: &dyn Fn(u8) -> bool, skip: u32, max: usize) -> Vec<CallReq> {
     without_interrupts(|| {
         let mut lock = SCHED.lock(); let s = &mut *lock;
         let mut v = Vec::new();
         for t in s.tasks.iter_mut().flatten() {
+            if v.len() >= max { break; }
             if t.state != State::Call || t.taken || t.on != NONE || t.pid == skip { continue; }
             let (ptr, len) = (t.req.0, t.req.1.min(8192));
             let Some(sp) = t.sp(&s.spaces) else { continue };

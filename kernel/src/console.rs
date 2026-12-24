@@ -73,6 +73,7 @@ pub(crate) const ELEVATE_TRIES: u8 = 3;
 pub(crate) const PROMPT_TIMEOUT_MS: u64 = 120_000;
 
 impl Provider for Console {
+    fn between(&mut self) { between_draws(self); }
     fn task_snapshot(&mut self) -> aurora_gfx::provider::TaskSnapshot {
         let c = self.s.cred();
         let mut data = proc::task_snapshot(c.uid, c.admin, self.shell);

@@ -85,7 +85,7 @@ the boot time, and `perf-compare.py` reported every other measurement as missing
 comparison does not fail the suite. The lines are now taken right after perfbase, and fewer than 20 fail the
 suite. The first run after the fix found a real regression (next paragraph).
 
-**A service call takes 3.5 times as long as on 2026-12-22.** `service` measured 5.4 ms against the 1.5 ms
+**A service call took 3.5 times as long as on 2026-12-22 (fixed 2026-12-24).** `service` measured 5.4 ms against the 1.5 ms
 baseline; runs earlier on 2026-12-23 gave 3.2 and 3.9 ms. The call measured is `here`, which does no work, so
 the time is the wait for the kernel task's loop to reach the call: a call is served once per pass, and passes
 grew as work moved through the loop. The process suite now prints the loop's statistics (`cpu`) after perfbase
@@ -93,8 +93,13 @@ to show where a pass goes. The baseline keeps 1.5 ms so the comparison goes on r
 with the statistics (and idle time counted apart, next paragraph) gave 2.8 ms for `service`; outside idle time
 the loop spent 53 s redrawing, against 7 s serving calls and under 5 s in each other phase, and its longest
 redraw took 370 ms. A call that comes in while the loop draws waits for the drawing to finish: the average
-wait from a call to its being taken was 13 ms, the longest 5 s. Serving calls in the middle of a redraw, or
-on another processor, is what would bring `service` back down.
+wait from a call to its being taken was 13 ms, the longest 5 s. Since 2026-12-24 calls that
+neither draw nor concern the desktop are served while `desktopd` draws (`between_draws`), one at a time. The process
+suite's first `cpu` then showed an average wait of 40 ms instead of 77 (one run each, start-up included). `service`
+itself stayed near 3 ms. The cause was not the loop: the kernel's request that the program's processor take it up
+again got lost, since that processor found the scheduler's lock taken and gave up ("Requests between processors" in
+[KERNEL.md](KERNEL.md)), and the program went on at its next tick. Waiting for the lock for a moment brought
+`service` to 0.70 to 0.82 ms (suite `perfbase`, three rounds each, 2.8 to 3.0 ms before).
 
 **The loop's slowest phase was its idle time (found 2026-12-23).** `cpu` named `media` as the loop's slowest
 phase by far (58 s of a process-suite run, against 52 s for redrawing) although nothing played. The wait for

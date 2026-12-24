@@ -344,11 +344,29 @@ pub(super) extern "sysv64" fn timer_rust(rsp: u64) -> u64 {
     tick(0, rsp)
 }
 
+/// The scheduler's lock for an interrupt handler, waited for a little (100 us at most). The processor that asks another
+/// for a pass does so from its own, with the lock held, so the other one always found it taken when it was quick:
+/// giving up at once lost the request, and the program there went on running. Never waits for long: the holder may be
+/// waiting for this processor to answer an interrupt.
+fn sched_soon() -> Option<impl core::ops::DerefMut<Target = Sched>> {
+    if let Some(l) = SCHED.try_lock() { return Some(l); }
+    let (t0, most) = (rdtsc(), tsc_per_us() * 100);
+    while rdtsc().saturating_sub(t0) < most {
+        core::hint::spin_loop();
+        if let Some(l) = SCHED.try_lock() { LOCK_WAITS.fetch_add(1, Ordering::Relaxed); return Some(l); }
+    }
+    LOCK_MISSES.fetch_add(1, Ordering::Relaxed);
+    None
+}
+/// Scheduling interrupts that had to wait for the lock, and those that gave up.
+pub static LOCK_WAITS: AtomicU64 = AtomicU64::new(0);
+pub static LOCK_MISSES: AtomicU64 = AtomicU64::new(0);
+
 /// Reschedule interrupt on an idle application processor: pick up the task that was just woken.
 pub(super) extern "sysv64" fn resched_rust(rsp: u64) -> u64 {
     smp::eoi();
     let cpu = smp::cpu();
-    let Some(mut lock) = SCHED.try_lock() else { return rsp };
+    let Some(mut lock) = sched_soon() else { return rsp };
     let s = &mut *lock;
     // CPU 0 is only woken (the kernel's doorbell); an application processor looks for the best task, which may
     // be a woken server that outranks the one it was running.
@@ -451,7 +469,7 @@ fn late_cpus(s: &Sched) {
 
 pub(super) fn tick(cpu: usize, rsp: u64) -> u64 {
     if cpu == 0 { measure_rate(); }
-    let Some(mut lock) = SCHED.try_lock() else { return rsp };
+    let Some(mut lock) = sched_soon() else { return rsp };
     let s = &mut *lock;
     charge(s, cpu);
     if cpu == 0 { late_cpus(s); }
@@ -637,6 +655,9 @@ pub(super) fn kick_idle(s: &Sched, cpu: usize, next: usize) {
         let best = ready().map(|t| score(t, !s.rt_spent[c])).max();
         // The desktop does not wait behind a busy server of its own class (a decoder, say), only behind real time.
         let urgent = !run_ia && run_prio as u64 != sysabi::PRIO_REALTIME && ready().any(|t| t.interactive && class(t) >= run_prio);
+        // `kselftest lost-ticks`: only CPU 0's step-in (`late_cpus`) makes a pass there, so the test does not depend on
+        // which processor the polling drivers happen to sit on.
+        if cfg!(feature = "test-serial") && TICKS.load(Ordering::Relaxed) < DEAF_UNTIL.load(Ordering::Relaxed) { continue; }
         if urgent || best.is_some_and(|b| b >= running + 16) { PREEMPTS.fetch_add(1, Ordering::Relaxed); PREEMPT_ASK[c].store(true, Ordering::Release); smp::resched(c); }
     }
     // CPU 0 while the kernel task dozes there: it takes what the idle application processors woken above cannot.

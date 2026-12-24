@@ -179,7 +179,9 @@ impl Remote {
                 return Some(o);
             }
             idle += 1;
-            if idle % 64 == 0 {
+            // On every wake-up once it dozes: a program that asks for something rings the doorbell.
+            if idle % 64 == 0 || idle > 256 {
+                p.between();
                 proc::serve_memory_only(self.pid);
                 // Other programs' memory calls need not wait for this command to finish.
                 proc::serve_memory_quick();

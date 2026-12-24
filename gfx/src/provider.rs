@@ -152,6 +152,8 @@ pub enum Answer { Deny, Once, Always }
 pub struct ElevateReq { pub program: String, pub pid: u32, pub user: String, pub reason: String }
 
 pub trait Provider {
+    /// The desktop is at work on a command elsewhere (`desktopd`) and has no question: time to serve others.
+    fn between(&mut self) {}
     fn perm_rows(&mut self) -> Vec<PermRow> { Vec::new() }
     /// Allow or take back a permission for the signed-in user.
     fn set_user_perm(&mut self, _app: &str, _perm: u16, _on: bool) -> Result<(), String> { Err(String::from("not supported")) }

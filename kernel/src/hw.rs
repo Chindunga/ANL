@@ -234,6 +234,7 @@ impl Hw {
         if n > 1 {
             use core::sync::atomic::Ordering::Relaxed;
             v.push(format!("  late timers {} (CPU 0 made a pass happen on a CPU that had none for 30 ms)", crate::proc::LATE_CPUS.load(Relaxed)));
+            v.push(format!("  scheduling interrupts that waited for the scheduler's lock {} ({} gave up)", crate::proc::LOCK_WAITS.load(Relaxed), crate::proc::LOCK_MISSES.load(Relaxed)));
             v.push(format!("  TLB shootdowns {} ({} unanswered)", crate::smp::SHOOTDOWNS.load(Relaxed), crate::smp::SHOOTDOWN_TIMEOUTS.load(Relaxed)));
             if cfg!(feature = "test-serial") { v.push(format!("  CPU 0 lent with a spin lock held {}", crate::klock::LEND_WITH_LOCK.load(Relaxed))); v.push(format!("  scheduler lock taken under a leaf lock {}", crate::klock::SCHED_UNDER_LEAF.load(Relaxed))); }
         }
@@ -243,6 +244,7 @@ impl Hw {
             use core::sync::atomic::Ordering::Relaxed;
             v.push(format!("  watchdog {} kernel stall(s), {} long wait(s), {} CPU stall(s)", crate::watchdog::SPINS.load(Relaxed), crate::watchdog::WAITS.load(Relaxed), crate::watchdog::AP_STALLS.load(Relaxed)));
             let (n, w, m) = (crate::proc::CALLS_TAKEN.load(Relaxed), crate::proc::CALL_WAIT_TICKS.load(Relaxed), crate::proc::CALL_WAIT_MAX.load(Relaxed));
+            v.push(format!("  calls served while the desktop drew {}", crate::calls::BETWEEN.load(Relaxed)));
             v.push(format!("  service calls {} taken, average {} ms from the call to being taken, longest {} ms", n, if n == 0 { 0 } else { w * 10 / n }, m * 10));
             let (phases, passes, longest, slow) = crate::watchdog::phase_times();
             let idle = phases.iter().find(|p| p.0 == "idle").map_or(0, |p| p.1);

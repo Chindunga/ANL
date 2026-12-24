@@ -567,6 +567,24 @@ pub(crate) fn http_public(fs: &mut aurafs::AuraFs<Disk>, raw: &str) -> drivers::
     }
 }
 
+/// While `desktopd` works on a command (a redraw takes 100 ms or more): the network, pages from the swap area, and one
+/// waiting call that neither draws nor asks the desktop for anything. A file call used to wait for the whole redraw.
+/// One at a time, so that `desktopd`'s own questions and its finished picture do not wait for a queue. The shell's
+/// calls stay with the main loop: they can change the desktop.
+pub(crate) fn between_draws(con: &mut Console) {
+    use aush::calls as k;
+    net_between(con);
+    memserve::pageins(&mut con.s);
+    let plain = |c: u8| matches!(c, sysabi::CALL_OPEN | sysabi::CALL_FREAD | sysabi::CALL_FWRITE | sysabi::CALL_CLOSE | sysabi::CALL_LIST | sysabi::CALL_STAT
+        | k::HERE | k::LOOK | k::READ | k::INFO | k::PUT | k::ADD);
+    for req in proc::take_calls_of(&plain, con.shell, 1) {
+        BETWEEN.fetch_add(1, Ordering::Relaxed);
+        let _ = serve(con, req);
+    }
+}
+/// Calls served while the desktop worked on a command.
+pub(crate) static BETWEEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// Between the kernel loop's slow phases: moves frames between the adapter and netd, and serves the programs'
 /// waiting network calls (open, send, receive, close), so a program sending call after call, and the ACKs that
 /// pace a TCP sender, do not each wait a whole pass of the loop (100 ms or more while it draws).
@@ -575,7 +593,7 @@ pub(crate) fn net_between(session: &mut Console) {
     n.poll();
     if n.service().is_none() { return; }
     let net = |c: u8| matches!(c, sysabi::CALL_NET_OPEN | sysabi::CALL_NET_SEND | sysabi::CALL_NET_RECV | sysabi::CALL_NET_CLOSE);
-    for req in proc::take_calls_of(&net, session.shell) { let _ = serve(session, req); }
+    for req in proc::take_calls_of(&net, session.shell, usize::MAX) { let _ = serve(session, req); }
     if let Some(n) = session.s.host.hw.nic.as_mut() { n.poll(); }
     session.net_waits_step(arch::idt::TICKS.load(Ordering::Relaxed) * 10);
 }
