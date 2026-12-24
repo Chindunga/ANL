@@ -1,0 +1,82 @@
+//! The kernel task after boot: sleep until an interrupt, then one pass over input, services, calls and the screen.
+//! The order matters (input before calls, calls before the frame that shows their effect); each phase is named to
+//! the watchdog.
+use super::*;
+
+pub(crate) fn run(mut desk: Desk, con: &mut Console, media: intel_media::Topology) -> ! {
+    let mut watch = Watch::new(con);
+    let mut out = Outbox::default();
+    // The power daemon: the sleep and wake policy from here on.
+    pwrport::start(&mut con.s);
+    // Battery, lid and thermal readings: the firmware's AML runs in acpid, never in the kernel.
+    acpisvc::start(con.s.host.hw.acpi.as_ref());
+    // An emergency power-off in an earlier boot is reported (power status) until the next one.
+    if let Ok(b) = con.s.fs.read_file(&Cred::KERNEL, pwrprov::EMERGENCY_LOG) {
+        let last = String::from_utf8_lossy(&b).lines().last().map(String::from);
+        if let Some(l) = &last { klog!("[warn] power: the last emergency power-off: {}", l); }
+        pwrprov::previous_emergency(last);
+    }
+    watchdog::arm();
+    loop {
+        watchdog::phase(watchdog::IDLE);
+        telemetry::halt();
+        watchdog::pass();
+        desk.begin();
+        uchr::pump();
+        recording_pump(con);
+        desk.ps2_keys(con);
+        let devd = proc::init_service("devd");
+        let now_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
+        desk.displays(con, devd, now_ms);
+        if passes::devices(con, devd, now_ms) { desk.repaint(); }
+        let usb = desk.usb_reports(con);
+        // Hot plug: mount sticks that arrived, drop the ones pulled out.
+        if sync_usb_sticks(&mut con.s, rtc::read().epoch(), false) { desk.repaint(); }
+        watchdog::phase(watchdog::NETWORK);
+        passes::network(con);
+        watchdog::phase(watchdog::INPUT);
+        desk.input(con, usb);
+        desk.bar(con);
+        watchdog::phase(watchdog::SERVICES);
+        passes::shell(con, &mut out);
+        desk.deliver(con, &mut out);
+        passes::init(con);
+        passes::hardware_events(con);
+        passes::shutdown(con);
+        if !desk.locked() && !con.queue.is_empty() && proc::waiting_input(con.shell) {
+            let l = con.queue.pop_front().unwrap();
+            proc::deliver_line(con.shell, &l);
+        }
+        watchdog::phase(watchdog::CALLS);
+        desk.calls(con);
+        watchdog::phase(watchdog::STORAGE);
+        // Frames between the adapter and netd move between the slow phases too, not once a pass: a pass that draws
+        // can take 100 ms or more, and the ACKs that pace a TCP sender would wait for it.
+        net_between(con);
+        passes::storage(con, &mut watch, &mut out);
+        desk.deliver(con, &mut out);
+        watchdog::phase(watchdog::DESKTOP);
+        desk.tick(con);
+        watchdog::phase(watchdog::POWER);
+        passes::power(con, desk.framebuffer(), desk.last_input(), &mut out);
+        desk.deliver(con, &mut out);
+        watchdog::phase(watchdog::DRIVERS);
+        udrv::serve(media, &mut |l| klog!("{}", l));
+        udrv::police_irqs(&mut |l| klog!("{}", l));
+        watchdog::phase(watchdog::MEMORY);
+        memserve::pass(&mut con.s);
+        // Programs woken by the requests served above start now on an idle CPU, not at its next tick.
+        proc::flush_kick();
+        watchdog::phase(watchdog::EXITS);
+        passes::exits(con, &mut out);
+        desk.deliver(con, &mut out);
+        watchdog::phase(watchdog::SESSIONS);
+        desk.sessions(con);
+        watchdog::phase(watchdog::REDRAW);
+        net_between(con);
+        desk.draw(con);
+        watchdog::phase(watchdog::MEDIA);
+        net_between(con);
+        desk.media(con);
+    }
+}

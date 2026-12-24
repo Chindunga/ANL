@@ -1,0 +1,121 @@
+//! What the scheduler hands to the kernel task about memory and programs, since it takes the file system: mapped
+//! files, programs starting programs, and pages going to and from the swap area.
+use super::*;
+use proc::{sysabi::Errno, FileOp, SwapOp};
+
+/// The kernel task's part of memory: files mapped by programs, programs started by programs, and the swap area.
+pub(crate) fn pass(s: &mut Sess) {
+    write_back(s);
+    proc::serve_memory(&mut start, &mut |pid, path, uid, _user, op| file(s, pid, path, uid, op));
+    proc::serve_swap(&mut |op| swap_area(s, op));
+}
+
+/// Page-cache entries whose last writable mapping went away: write them back with that user's rights (the
+/// write was checked when the mapping was made). The mapped bytes replace the start of the file.
+fn write_back(s: &mut Sess) {
+    for (path, uid, data) in shm::take_writebacks() {
+        let Some(acc) = s.accounts.iter().find(|a| a.uid == uid).cloned() else { continue };
+        let cred = Cred { uid: acc.uid, admin: acc.admin };
+        let mut out = s.fs.read_file(&cred, &path).unwrap_or_default();
+        if out.len() < data.len() { out.resize(data.len(), 0); }
+        out[..data.len()].copy_from_slice(&data);
+        let ok = s.fs.write_file(&cred, &path, &out, false).is_ok() && s.fs.sync_all().is_ok();
+        if TEST_SERIAL { serial::write_line(&format!("pcache: wrote {} bytes back to {} as uid {}: {}", data.len(), path, uid, if ok { "ok" } else { "failed" })); }
+    }
+}
+
+/// Starts a program for another one (`SYS_SPAWN`): from a file it named, a port daemon for initd, or a built-in one.
+fn start(name: &str, file: Option<&[u8]>, uid: u32, user: &str) -> Result<u32, Errno> {
+    if let Some(image) = file {
+        // A program or package file: signed by the build key, under its own name.
+        let pid = start_image_as(name, image, uid, user, true).map_err(|e| if e.contains("refused") { Errno::Acces } else { Errno::NoMem })?;
+        serial::write_line(&format!("proc: spawned {} pid {} uid {} (from a file, by a program)", name, pid, uid));
+        return Ok(pid);
+    }
+    // A port daemon, for initd (`proc` let only initd through): its own account, sandbox and port.
+    let daemon: Option<(&str, u32, fn() -> Result<u32, String>)> = match name {
+        "acpid" => Some(("acpi", acpisvc::ACPI_UID, acpisvc::spawn_for_init)),
+        "netd" => Some(("net", drivers::stack::NET_UID, drivers::stack::spawn_for_init)),
+        "speechd" => Some(("speech", speechport::SPEECH_UID, speechport::spawn_for_init)),
+        "printd" => Some(("print", printport::PRINT_UID, printport::spawn_for_init)),
+        "powerd" => Some(("power", pwrport::POWER_UID, pwrport::spawn_for_init)),
+        _ => None,
+    };
+    if let Some((tag, uid, spawn)) = daemon {
+        let pid = spawn().map_err(|e| { serial::write_line(&format!("[warn] {}: initd could not start {}: {}", tag, name, e)); Errno::NoMem })?;
+        serial::write_line(&format!("proc: spawned {} pid {} uid {} (by initd)", name, pid, uid));
+        return Ok(pid);
+    }
+    let Some((_, img)) = PROGRAMS.iter().find(|(n, _)| *n == name) else { return Err(Errno::Srch) };
+    let pid = proc::spawn_held(name, verified(name, img).map_err(|_| Errno::Acces)?, uid, user).map_err(|_| Errno::NoMem)?;
+    serial::write_line(&format!("proc: spawned {} pid {} uid {} (by a program)", name, pid, uid));
+    Ok(pid)
+}
+
+/// mmap of a file: the same rules as `read` for an app (its own data folders always), then the file
+/// system's own access check for the user. msync: the rules of `put`, then the file system's write check.
+/// spawn of a file: built-in programs may start any file the user can read; an app still needs the right to read it.
+fn file(s: &mut Sess, pid: u32, path: &str, uid: u32, op: FileOp) -> Result<Vec<u8>, Errno> {
+    let Some(acc) = s.accounts.iter().find(|a| a.uid == uid).cloned() else { return Err(Errno::Acces) };
+    if !path.starts_with('/') || path.contains("..") { return Err(Errno::Inval); }
+    if let Some(v) = proc::veil_of(pid) {
+        let mode = if matches!(op, FileOp::Write(_) | FileOp::MapWrite) { apppkg::VEIL_READ | apppkg::VEIL_WRITE } else { apppkg::VEIL_READ };
+        if !v.allows(&aurafs::normalize("/", path), mode) { serial::write_line(&format!("[deny] pid {}: {} is outside its limits", pid, path)); return Err(Errno::Acces); }
+    }
+    let (app, declared) = proc::app_of(pid).unwrap_or_default();
+    let (effective, blocked) = s.app_access(uid, &app, declared);
+    let caller = apppkg::Caller { app: &app, home: &acc.home, declared: apppkg::Perms(declared), effective, blocked };
+    let resolve = |p: &str| String::from(p);
+    let call = if matches!(op, FileOp::Write(_) | FileOp::MapWrite) { aush::calls::PUT } else { aush::calls::READ };
+    let exempt = matches!(op, FileOp::Exec) && !proc::is_app(pid);
+    if !exempt && apppkg::check(&caller, call, &[path], &resolve) != apppkg::Verdict::Allow { return Err(Errno::Perm); }
+    let cred = Cred { uid: acc.uid, admin: acc.admin };
+    if !s.mac_allows(&cred, path, false) {
+        let saved = core::mem::replace(&mut s.me, acc.clone());
+        s.audit_denial(None, &format!("pid {}: {} is above this account's clearance", pid, path));
+        s.me = saved;
+        return Err(Errno::Acces);
+    }
+    let fs_err = |e: aurafs::FsError| match e { aurafs::FsError::Denied | aurafs::FsError::ReadOnly => Errno::Acces, aurafs::FsError::NotFound => Errno::NoEnt,
+        aurafs::FsError::Quota | aurafs::FsError::NoSpace => Errno::NoSpc, aurafs::FsError::TooLarge => Errno::TooBig, _ => Errno::Inval };
+    let current = s.fs.read_file(&cred, path).map_err(fs_err)?;
+    if matches!(op, FileOp::MapWrite) { s.fs.check_write(&cred, path).map_err(fs_err)?; }
+    let FileOp::Write(data) = op else { return Ok(current) };
+    // The mapped bytes replace the start of the file; anything after them stays.
+    let mut out = current;
+    if out.len() < data.len() { out.resize(data.len(), 0); }
+    out[..data.len()].copy_from_slice(data);
+    s.fs.write_file(&cred, path, &out, false).map_err(fs_err)?;
+    let _ = s.fs.sync_all();
+    Ok(Vec::new())
+}
+
+/// The swap area: sealed cluster files under /var/swap on the root volume, or a swap partition when the kernel claimed
+/// one. Files left from an earlier boot are removed first.
+fn swap_area(s: &mut Sess, op: SwapOp) -> Result<Vec<u8>, ()> {
+    // A swap partition, when the kernel claimed one, takes the place of the files.
+    if let Some(sp) = s.host.swap.as_mut() {
+        return match op {
+            SwapOp::Write(id, data) => sp.write(id, data).map(|_| Vec::new()),
+            SwapOp::Read(id) => sp.read(id),
+            SwapOp::Delete(id) => { sp.delete(id); Ok(Vec::new()) }
+        };
+    }
+    static READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    let fs = &mut s.fs;
+    let kernel = Cred::KERNEL;
+    if !READY.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        let _ = fs.make_dir(&kernel, "/var");
+        let _ = fs.make_dir(&kernel, "/var/swap");
+        if let Ok(old) = fs.list(&kernel, "/var/swap") { for e in old { let _ = fs.remove(&kernel, &format!("/var/swap/{}", e.name)); } }
+    }
+    match op {
+        SwapOp::Write(id, data) => {
+            let u = fs.root.usage();
+            if u.free_blocks * (aurafs::BLOCK as u64) < data.len() as u64 + (6 << 20) { return Err(()); }
+            fs.write_file(&kernel, &format!("/var/swap/c{}", id), data, false).map(|_| Vec::new()).map_err(|_| ())
+        }
+        SwapOp::Read(id) => fs.read_file(&kernel, &format!("/var/swap/c{}", id)).map_err(|_| ()),
+        SwapOp::Delete(id) => fs.remove(&kernel, &format!("/var/swap/c{}", id)).map(|_| Vec::new()).map_err(|_| ()),
+    }
+}

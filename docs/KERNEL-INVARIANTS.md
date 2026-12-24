@@ -39,7 +39,7 @@ PICS (pic) – leaf, interrupts off
   call `proc::alive`, `proc::end` and `proc::wake_latency` with `LIST` held.
   This is safe only because `LIST` is used solely by the kernel task and never
   under SCHED. Verified: all 12 `LIST.lock()` sites are kernel-task paths, and
-  `is_driver` is called only from the main loop (`main.rs`).
+  `is_driver` is called only from the kernel task (`passes.rs`).
   **Do not take `LIST` from the syscall gate or an interrupt.**
 - **pwrport PORT → SCHED.** Power decisions call `proc` with the port held.
   Only the kernel task takes it; the syscall gate's side is `SHARED`, a leaf.

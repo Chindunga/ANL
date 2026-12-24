@@ -1,0 +1,334 @@
+//! The desktop's side of the kernel task: input to `desktopd`, frames from it, app windows, sessions, and media. What the
+//! services have for the screen arrives as [`Word`]s (`passes`).
+use super::*;
+
+pub(crate) struct UsbInput { keys: Vec<aurora_gfx::Key>, motion: Vec<(i32, i32, bool)> }
+
+pub(crate) struct Desk {
+    screen: udesk::Screen,
+    fb: video::Framebuffer,
+    /// What this pass has to draw.
+    redraw: Redraw,
+    /// The pointer and its button.
+    px: i32, py: i32, button: bool,
+    /// When raw input (any key, modifiers included, or pointer motion) last arrived: the display wakes on it even while
+    /// blanked, when no frames are drawn and the desktop's own idea of the last input is not current.
+    raw_input_at: u64,
+    last_min: i64, last_bars: u8, next_bars: u64,
+    /// The next pass draws the whole screen: a media step asked for it, or a frame was held.
+    media_full: bool, held_full: bool,
+    /// Desktops of sessions running in the background (fast user switching), by uid.
+    parked: Vec<(u32, udesk::Screen)>,
+    /// App windows of programs (`CALL_SURFACE`).
+    surfaces: surface::Surfaces,
+    /// Whether desktopd was last told the display driver composes GPU layers.
+    layers_told: bool,
+}
+
+impl Desk {
+    pub(crate) fn new(screen: udesk::Screen, fb: video::Framebuffer, minute: i64) -> Desk {
+        let (px, py) = ((fb.w / 2) as i32, (fb.h / 2) as i32);
+        Desk { screen, fb, redraw: Redraw::None, px, py, button: false, raw_input_at: 0, last_min: minute, last_bars: 0, next_bars: 0,
+            media_full: false, held_full: false, parked: Vec::new(), surfaces: surface::Surfaces::default(), layers_told: false }
+    }
+    pub(crate) fn framebuffer(&self) -> &video::Framebuffer { &self.fb }
+    pub(crate) fn last_input(&self) -> u64 { self.screen.last_input() }
+    pub(crate) fn locked(&self) -> bool { self.screen.locked() }
+    /// Starts a pass: nothing to draw, unless the last one left a whole frame owing.
+    pub(crate) fn begin(&mut self) {
+        self.redraw = if core::mem::take(&mut self.media_full) || self.held_full { Redraw::Full } else { Redraw::None };
+        if ups2::poll() > 0 { self.raw_input_at = arch::idt::TICKS.load(Ordering::Relaxed) * 10; }
+    }
+    fn bump(&mut self, r: Redraw) {
+        self.redraw = match (self.redraw, r) { (Redraw::Full, _) | (_, Redraw::Full) => Redraw::Full, (Redraw::Cursor, _) | (_, Redraw::Cursor) => Redraw::Cursor, _ => Redraw::None };
+    }
+    pub(crate) fn repaint(&mut self) { self.redraw = Redraw::Full; }
+    fn trace(&mut self) { desk_trace(self.screen.take_trace()); }
+
+    /// Shows what the services left for the screen, in order.
+    pub(crate) fn deliver(&mut self, con: &mut Console, out: &mut Outbox) {
+        for w in core::mem::take(&mut out.0) {
+            match w {
+                Word::Print(lines) => { let r = self.screen.print(&lines, con); self.bump(r); }
+                Word::Repaint => self.repaint(),
+                Word::Lock(why) => self.screen.lock(why, con),
+                Word::Output(all) => {
+                    let c = con.s.cred();
+                    // A background session's programs write to their own person's desktop, which shows it on return.
+                    let mut lines: Vec<String> = Vec::new();
+                    for (uid, l) in all {
+                        if let Some((_, d)) = self.parked.iter_mut().find(|(u, _)| *u == uid) { let _ = d.print(&[l], con); continue; }
+                        if c.admin || c.uid == uid { lines.push(l); }
+                    }
+                    let r = self.screen.print(&lines, con);
+                    self.bump(r);
+                }
+            }
+        }
+    }
+
+    /// Displays that came, went or changed place: the desktop is laid out over them again.
+    pub(crate) fn displays(&mut self, con: &mut Console, devd: Option<u32>, now_ms: u64) {
+        if !sync_displays(devd, now_ms, (self.fb.w, self.fb.h), self.fb.stride) { return; }
+        self.screen.set_outputs(&video::desk_list(), con);
+        (self.px, self.py) = video::pointer_onto_outputs(self.px, self.py, self.fb.w, self.fb.h);
+        self.repaint();
+    }
+
+    /// Keys of a PS/2 keyboard typed since the last pass.
+    pub(crate) fn ps2_keys(&mut self, con: &mut Console) {
+        while let Some(k) = keyboard::pop_key() {
+            let r = self.screen.handle(Event::Key(k), con);
+            self.bump(r);
+        }
+    }
+
+    /// USB HID reports: keyboards' become keys, mice's join the PS/2 stream.
+    pub(crate) fn usb_reports(&mut self, con: &mut Console) -> UsbInput {
+        let (mut usb_motion, mut usb_keys): (Vec<(i32, i32, bool)>, Vec<aurora_gfx::Key>) = (Vec::new(), Vec::new());
+        let mut usb_report = false;
+        for x in con.s.host.hw.usb.iter_mut() {
+            for (role, rep) in x.poll() {
+                usb_report = true;
+                // The legacy-USB test looks for the first report per role on EHCI and UHCI.
+                if x.kind != "xhci" { first_report(x.kind, role); }
+                match role {
+                    uusb::Role::Keyboard => {
+                        for (u, m) in x.new_keys(&rep) {
+                            if let Some(k) = hw::usb_key(u, m) { usb_keys.push(k); }
+                            if let Some(k) = keyboard::take_pending() { usb_keys.push(k); }
+                        }
+                    }
+                    uusb::Role::Mouse => usb_motion.push((rep[1] as i8 as i32, rep[2] as i8 as i32, rep[0] & 1 != 0)),
+                }
+            }
+        }
+        if usb_report { self.raw_input_at = arch::idt::TICKS.load(Ordering::Relaxed) * 10; }
+        UsbInput { keys: usb_keys, motion: usb_motion }
+    }
+
+    /// Gives the desktop the USB keys, then the pointer's way: motion is joined, and button edges are delivered at the
+    /// position they happened.
+    pub(crate) fn input(&mut self, con: &mut Console, usb: UsbInput) {
+        if !usb.keys.is_empty() && !USB_KEYS_SEEN.swap(true, Ordering::Relaxed) { serial::write_line("[ ok ] usb: first keystroke received from the USB keyboard"); }
+        for k in usb.keys {
+            let r = self.screen.handle(Event::Key(k), con);
+            self.bump(r);
+        }
+        // Coalesce motion; deliver button edges at the position they happened.
+        let mut moved = false;
+        let mut packets = usb.motion.into_iter();
+        while let Some((dx, dy, b)) = mouse::pop_packet().or_else(|| packets.next()) {
+            (self.px, self.py) = video::pointer_onto_outputs(self.px + dx, self.py + dy, self.fb.w, self.fb.h);
+            moved |= dx != 0 || dy != 0;
+            if b != self.button {
+                let r = self.screen.handle(Event::Pointer { x: self.px, y: self.py }, con);
+                self.bump(r);
+                self.button = b;
+                let r = self.screen.handle(Event::Button(b), con);
+                self.bump(r);
+                moved = false;
+            }
+        }
+        if moved {
+            let r = self.screen.handle(Event::Pointer { x: self.px, y: self.py }, con);
+            self.bump(r);
+        }
+    }
+
+    /// The bar: the clock, and the signal icon.
+    pub(crate) fn bar(&mut self, con: &mut Console) {
+        if arch::idt::TICKS.load(Ordering::Relaxed) % 100 == 0 {
+            let now = rtc::read().with_offset(tz_offset_min());
+            if now.minute != self.last_min || rtc::clock_stale() { self.last_min = now.minute; self.screen.set_clock(now.bar(), con); con.s.fs.set_clock_all(now.epoch()); self.repaint(); }
+        }
+        // The bar's signal icon follows netd's Wi-Fi state (every 3 s: 300 ticks of 10 ms; a cheap status question,
+        // asked only when the radio can be in use).
+        let t = arch::idt::TICKS.load(Ordering::Relaxed);
+        if t >= self.next_bars {
+            self.next_bars = t + 300;
+            let (bars, stale) = con.s.host.hw.nic.as_mut().map_or((0, false), |n| (n.wifi_bars(), core::mem::take(&mut n.wifi_bar_stale)));
+            if bars != self.last_bars || stale { self.last_bars = bars; self.screen.set_net(bars, con); self.repaint(); }
+        }
+    }
+
+    /// Calls programs made since the last pass. App windows are served here, where the desktop is; the rest by `calls`.
+    pub(crate) fn calls(&mut self, con: &mut Console) {
+        // The IO scheduler: requests best rank first, until this pass's time budget is used; the rest wait.
+        proc::retry_async();
+        let pass = arch::idt::TICKS.load(Ordering::Relaxed);
+        let mut reqs = proc::take_calls().into_iter();
+        while let Some(req) = reqs.next() {
+            if arch::idt::TICKS.load(Ordering::Relaxed).saturating_sub(pass) >= iosched::BUDGET_TICKS {
+                proc::untake(req);
+                for r in reqs.by_ref() { proc::untake(r); }
+                break;
+            }
+            // App windows: served here, where the desktop is.
+            if req.data.first() == Some(&sysabi::CALL_SURFACE) && req.token == 0 {
+                let uid = con.s.me.uid;
+                if req.data.get(1) == Some(&sysabi::SURF_PLAY) {
+                    let path = String::from_utf8_lossy(req.data.get(6..).unwrap_or(&[])).into_owned();
+                    if let Err(why) = play_allowed(con, &req, &path) { surface::refuse(&req, sysabi::Errno::Acces, &why); continue; }
+                }
+                let r = self.surfaces.serve(&mut self.screen, con, req, uid);
+                self.bump(r);
+                continue;
+            }
+            let shell = req.pid == con.shell && req.token == 0;
+            let fx = serve(con, req);
+            if shell { let r = self.screen.shell_effects(fx, con); self.bump(r); }
+        }
+    }
+
+    /// The desktop's own clockwork, and app windows whose program ended.
+    pub(crate) fn tick(&mut self, con: &mut Console) {
+        let ask = con.ui_ask();
+        let r = self.screen.tick(arch::idt::TICKS.load(Ordering::Relaxed) * 10, ask, con);
+        self.bump(r);
+        if self.surfaces.tend(&mut self.screen, con) { self.repaint(); }
+    }
+
+    /// Fast user switching, and background sessions the admin ended.
+    pub(crate) fn sessions(&mut self, con: &mut Console) {
+        // Fast user switching: a sign-in parked the previous person's desktop; show the new person's.
+        if let Some(from) = con.switch.take() {
+            desk_trace(self.screen.take_trace());
+            let to = con.s.me.uid;
+            let now_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
+            // Sound and pictures belong to the screen: the previous person's playback stops.
+            if let Some(mut pb) = con.player.take() { pb.stop(con.s.host.hw.hda.as_mut()); serial::write_line(&format!("player: closed {} (session switch)", pb.path)); }
+            let (mut next, fresh) = match self.parked.iter().position(|(u, _)| *u == to) {
+                Some(i) => (self.parked.remove(i).1, false),
+                None => {
+                    let clock = rtc::read().with_offset(tz_offset_min()).bar();
+                    (udesk::Screen::new(self.fb.w, self.fb.h, fonts, con, Vec::new(), clock), true)
+                }
+            };
+            next.carry(self.screen.cursor(), self.screen.zoom(), con);
+            let mut old = core::mem::replace(&mut self.screen, next);
+            old.close(aurora_gfx::App::Player, con);
+            self.parked.push((from, old));
+            self.screen.resume(con, now_ms, fresh);
+            serial::write_line(&format!("session: {} at the screen, {} session(s) in the background ({} KiB heap in use)",
+                con.s.me.name, self.parked.len(), heap::stats().0 / 1024));
+            self.repaint();
+        }
+        // Background sessions the admin ended.
+        let ended: Vec<u32> = core::mem::take(&mut *END_SESSIONS.lock());
+        for uid in ended {
+            for (_, d) in self.parked.iter_mut().filter(|(u, _)| *u == uid) { d.end(); }
+            self.parked.retain(|(u, _)| *u != uid);
+            con.parked_shells.retain(|p| p.0 != uid);
+            con.s.keep_keys.retain(|u| *u != uid);
+        }
+        self.trace();
+    }
+
+    /// Draws what changed, unless the display is blanked or the frame comes too soon after the last (then it is held).
+    pub(crate) fn draw(&mut self, con: &mut Console) {
+        // The magnifier follows the pointer: while it is on, a pointer move redraws the whole (enlarged) screen.
+        let (zoom, cursor) = (self.screen.zoom(), self.screen.cursor());
+        if video::set_view(zoom, cursor.0, cursor.1) {
+            let (ox, oy) = video::zoom_origin(zoom.max(1) as usize, self.fb.w, self.fb.h, cursor.0.max(0) as usize, cursor.1.max(0) as usize);
+            if TEST_SERIAL { serial::write_line(&format!("magnifier: {}x around {},{} shows from {},{}", zoom, cursor.0, cursor.1, ox, oy)); }
+            self.repaint();
+        }
+        // GPU layers: desktopd lifts a dragged window onto one only while the display driver composes them.
+        let layers = video::layer::ok();
+        if layers != self.layers_told {
+            self.layers_told = layers;
+            self.screen.set_layers(layers, con);
+            if TEST_SERIAL { serial::write_line(&format!("layer: the display driver {} GPU layers", if layers { "composes" } else { "no longer composes" })); }
+            self.repaint();
+        }
+        // Display power (the kernel-display provider): blank after powerd's idle timeout, wake on input. Video
+        // playback counts as activity (the Player holds the display on, as a PreventDisplaySleep would).
+        {
+            let now = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
+            let act = if con.player.as_ref().is_some_and(|p| p.playing) { now } else { self.screen.last_input().max(self.raw_input_at) };
+            if let Some((l, wake)) = pwrprov::display_tick(now, act, &self.fb) {
+                svclog!("[ ok ] {}", l);
+                if wake { let _ = self.screen.render(con); self.fb.present(self.screen.back()); }
+            }
+            if pwrprov::display_blanked() { if self.redraw != Redraw::None { self.held_full = true; } self.redraw = Redraw::None; }
+        }
+        match self.redraw {
+            Redraw::None => {}
+            Redraw::Cursor => {
+                let (x0, y0, x1, y1) = self.screen.update_cursor(con);
+                self.fb.present_rect(self.screen.back(), x0, y0, x1, y1);
+            }
+            // Frame pacing: at most one frame per refresh; one asked for sooner waits (`held_full`) and takes
+            // the changes made meanwhile with it.
+            Redraw::Full if !video::pace::due(video::pace::now_us()) => self.held_full = true,
+            Redraw::Full => {
+                self.held_full = false;
+                let t0 = arch::idt::TICKS.load(Ordering::Relaxed);
+                let us0 = video::pace::now_us();
+                let (cv, rects) = self.screen.render(con);
+                self.fb.present_rects(cv, &rects);
+                // The GPU layer after the desktop it lies over, so the driver never shows one without the other.
+                if let Some(l) = self.screen.sync_layer() { if TEST_SERIAL { serial::write_line(&l); } }
+                let us1 = video::pace::now_us();
+                video::pace::presented(us0, us1);
+                self.surfaces.presented(arch::idt::TICKS.load(Ordering::Relaxed) * 10);
+                let ms = (arch::idt::TICKS.load(Ordering::Relaxed) - t0) * 10;
+                let px: usize = rects.iter().map(|r| (r.2 - r.0) * (r.3 - r.1)).sum();
+                video::stats::add(&video::stats::FRAMES, 1);
+                if px >= self.fb.w * self.fb.h { video::stats::add(&video::stats::WHOLE, 1); }
+                if TEST_SERIAL { serial::write_line(&format!("frame: {} ({} ms, {} rect(s), {} kpx, {} us)", self.screen.status(), ms, rects.len(), px / 1000, us1.saturating_sub(us0))); }
+            }
+        }
+    }
+
+    /// Media, after this pass's frame so the pointer is already settled: control requests from the Player, then one playback
+    /// step.
+    pub(crate) fn media(&mut self, con: &mut Console) {
+        {
+            let now_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
+            // The reader's voice first: it gives the card up before the Player's sound goes in.
+            speechport::poll(con.s.host.hw.hda.as_mut(), con.player.is_some());
+            printport::poll();
+            for e in printport::take_ended() {
+                // Told to its owner while they are the one signed in; `print status` keeps it for later.
+                if e.user != con.s.me.name { continue; }
+                // Behind the sign-in screen a warning would show the file's name: there it only waits in the centre.
+                let warn = !e.ok && !self.screen.locked();
+                let note = aurora_gfx::provider::Effect::Notify(String::from(if e.ok { "Printed" } else { "Not printed" }), if e.ok { e.name } else { format!("{}: {}", e.name, e.how) }, warn);
+                let r = self.screen.shell_effects(alloc::vec![note], con);
+                self.bump(r);
+            }
+            for req in self.screen.take_media_requests() {
+                let hda = con.s.host.hw.hda.as_mut();
+                match (req, con.player.as_mut()) {
+                    (aurora_gfx::provider::MediaCtl::Toggle, Some(pb)) => { pb.toggle(hda, now_ms); serial::write_line(&format!("player: {}", if pb.playing { "pause" } else { "play" })); }
+                    (aurora_gfx::provider::MediaCtl::Stop, Some(pb)) => { pb.stop(hda); serial::write_line(&format!("player: closed {}", pb.path)); con.player = None; }
+                    _ => {}
+                }
+            }
+            // The player is taken out while the desktop works on the step: the desktop may call into the session.
+            if let Some(mut pb) = con.player.take() {
+                let st = pb.step(con.s.host.hw.hda.as_mut(), now_ms);
+                for l in pb.log.drain(..) { serial::write_line(&format!("[ ok ] {}", l)); }
+                if pb.take_opened() {
+                    let info = media_info_of(&pb, con.s.host.hw.hda.as_ref());
+                    if self.screen.media_info(info, con) != Redraw::None { self.media_full = true; }
+                }
+                let (presented, dropped) = pb.stats();
+                if st.frame.is_some() && presented % 25 == 1 { serial::write_line(&format!("av: frame {} at clock {} ms, {} dropped", presented - 1, st.pos_ms, dropped)); }
+                let pic = st.frame.map(|(addr, w, h)| udesk::Picture { pid: pb.pid(), addr, w, h });
+                let tick = aurora_gfx::MediaTick { frame: None, pos_ms: st.pos_ms, playing: pb.playing, ended: pb.ended, presented, dropped, levels: st.levels.as_ref().map(|l| &l[..]), error: pb.error.as_deref(), audio_failed: pb.audio_failed };
+                let draw = self.screen.media_tick(tick, pic, con);
+                if st.frame.is_some() { pb.release(); }
+                match draw {
+                    aurora_gfx::MediaDraw::None => {}
+                    aurora_gfx::MediaDraw::Rect(x0, y0, x1, y1) => self.fb.present_rect(self.screen.back(), x0, y0, x1, y1),
+                    aurora_gfx::MediaDraw::Full => self.media_full = true,
+                }
+                // Unless the step itself started another clip.
+                if con.player.is_none() { con.player = Some(pb); } else { pb.stop(con.s.host.hw.hda.as_mut()); }
+            }
+        }
+    }
+}

@@ -381,7 +381,7 @@ QEMU suite (`-device virtio-net-pci`).
 
 `userland/src/bin/ahci.rs` drives AHCI SATA controllers (PCI class 01:06:01).
 It is the first storage driver outside the kernel. Unlike the packaged drivers
-it is built into the kernel image (`BOOT_DRIVERS` in `kernel/src/main.rs`),
+it is built into the kernel image (`BOOT_DRIVERS` in `kernel/src/bootdrv.rs`),
 because the driver store and `/bin` are on the disk it serves. It is still
 an ordinary signed program: the kernel checks its signature and the
 revocation list before starting it, measures it into the boot PCR, and never

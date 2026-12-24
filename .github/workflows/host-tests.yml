@@ -107,7 +107,7 @@ jobs:
       - name: Prepare compile-only embedded payload placeholders
         run: |
           mkdir -p target/signed target/keys
-          grep -oE 'target/signed/[^"]+' kernel/src/main.rs | sort -u | while read -r asset; do
+          grep -ohE 'target/signed/[^"]+' kernel/src/programs.rs kernel/src/bootdrv.rs | sort -u | while read -r asset; do
             mkdir -p "$(dirname "$asset")"
             : > "$asset"
           done

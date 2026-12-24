@@ -13,7 +13,7 @@ accounts and the audit log are in [SECURITY-BASELINE.md](SECURITY-BASELINE.md).
 | Full-disk encryption (`fde`) | Every block of a second disk | Wide-block BEAR (keyed SHA-256 and XChaCha20), block number as tweak | No | `aurafs/src/fde.rs` |
 | Account vault | File keys | XChaCha20-Poly1305 under a key from Argon2id of the PIN; an X25519 sealed-box copy for the admin | Yes | `aush/src/users.rs` |
 | Offline backups (`.aab`) | Whole volume images | Authenticated, with a separate 32-byte key | Yes | `aurafs-tool` |
-| Program images | Code that runs | Ed25519 signatures checked at every start | Yes (signature) | `kernel/src/main.rs` |
+| Program images | Code that runs | Ed25519 signatures checked at every start | Yes (signature) | `kernel/src/programs.rs` |
 
 The system volume itself is not encrypted. Names, sizes, owners, folders and every file that is not Private
 are stored in the clear.

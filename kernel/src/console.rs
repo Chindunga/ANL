@@ -1,0 +1,467 @@
+//! The person's session as the kernel keeps it for the desktop: the shell, held calls and the prompts for them, and
+//! the desktop's view of all that (`Provider`).
+use super::*;
+
+/// Sessions kept running in the background (fast user switching): (uid, user, shell pid), for `sessions`.
+pub(crate) static PARKED: crate::klock::Mutex<Vec<(u32, String, u32)>> = crate::klock::Mutex::new(Vec::new());
+
+/// Hands the scheduler the accounts whose sessions are now parked (their programs get a smaller CPU share).
+pub(crate) fn sync_parked() {
+    let uids: Vec<u32> = PARKED.lock().iter().map(|p| p.0).collect();
+    proc::set_parked(&uids);
+    if !uids.is_empty() { serial::write_line(&format!("session: {} session(s) in the background run at 1/{} of their CPU share", uids.len(), proc::PARKED_SHARE_DIV)); }
+}
+
+/// Background sessions the admin asked to end; the desktop loop drops their desktops.
+pub(crate) static END_SESSIONS: crate::klock::Mutex<Vec<u32>> = crate::klock::Mutex::new(Vec::new());
+
+/// Most sessions signed in at once, the one at the screen included.
+pub(crate) const MAX_SESSIONS: usize = 4;
+
+/// Heap that must be free to keep a session in the background (a new desktop takes up to 15 MiB of it).
+pub(crate) const SESSION_HEAP_RESERVE: usize = 40 << 20;
+
+pub(crate) static APP_DENIALS: AtomicU32 = AtomicU32::new(0);
+
+/// The desktop's view of the shell. Commands typed in Terminal go to the
+/// user-mode Aura Shell process (`/bin/aush`); everything else the desktop
+/// needs (Files, Find, Settings) is answered by the kernel session.
+pub(crate) struct Console { pub(crate) s: Sess, pub(crate) queue: VecDeque<String>, pub(crate) shell: u32, pub(crate) fresh_cwd: bool, pub(crate) player: Option<player::Playback>,
+    pub(crate) resource: telemetry::Recorder, pub(crate) ram_total: u64, pub(crate) ram_fixed: u64, pub(crate) shell_restarts: apppkg::Restarts, pub(crate) init_restarts: apppkg::Restarts,
+    /// App calls held while the person at the screen decides (the app waits in its call).
+    pub(crate) pending: VecDeque<Pending>,
+    /// Per-process answers: allowed until the process ends, and refused.
+    pub(crate) once: Vec<(u32, u16)>, pub(crate) refused: Vec<(u32, u16)>,
+    /// File locks (a waiting lock is a call not answered yet) and change watches.
+    pub(crate) locks: fslock::Locks<proc::CallReq>, pub(crate) watches: fslock::Watches,
+    /// Files programs opened as byte streams (`CALL_OPEN`).
+    pub(crate) files: aush::files::Files,
+    /// Requests for admin rights waiting for the person at the screen, and processes refused once.
+    pub(crate) elev: VecDeque<Elevation>, pub(crate) elev_refused: Vec<u32>, pub(crate) account_ids: Vec<u32>,
+    /// Shells of sessions running in the background, with the lines typed for them: (uid, pid, queue).
+    pub(crate) parked_shells: Vec<(u32, u32, VecDeque<String>)>,
+    /// Set by a sign-in that parked the previous person's session (their uid): the desktop loop swaps desktops.
+    pub(crate) switch: Option<u32>,
+    /// `CALL_NET_WAIT` calls held until a connection is ready or their time passes, and when they were last
+    /// looked at.
+    pub(crate) net_waits: Vec<NetWait>, pub(crate) net_waits_ms: u64 }
+
+/// A held call waiting for the person's answer. `detail` says exactly what it would do (the file or call, and the
+/// program, when a child runs on an app's behalf), so the prompt names the request, not only the permission.
+pub(crate) struct Pending { pub(crate) req: proc::CallReq, pub(crate) perm: apppkg::Perms, pub(crate) app: String, pub(crate) at: u64, pub(crate) detail: String }
+
+impl Console {
+    /// What the desktop would find if it asked now for a permission prompt or an elevation request: when this
+    /// changes, `desktopd` is ticked at once (otherwise only when it asked to be).
+    pub(crate) fn ui_ask(&self) -> u64 {
+        let me = self.s.me.uid;
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ me as u64;
+        let mut mix = |v: u64| { h ^= v; h = h.wrapping_mul(0x100_0000_01b3); };
+        mix(self.pending.len() as u64);
+        if let Some(p) = self.pending.iter().find(|p| p.req.uid == me) { mix(p.req.pid as u64); mix(p.perm.0 as u64); }
+        mix(self.elev.len() as u64);
+        if let Some(e) = self.elev.iter().find(|e| e.req.uid == me) { mix(e.req.pid as u64); }
+        h
+    }
+}
+
+pub(crate) struct Elevation { req: proc::CallReq, program: String, user: String, reason: String, at: u64, tries: u8 }
+
+/// Wrong PINs one elevation request takes before it is refused.
+pub(crate) const ELEVATE_TRIES: u8 = 3;
+
+pub(crate) const PROMPT_TIMEOUT_MS: u64 = 120_000;
+
+impl Provider for Console {
+    fn task_snapshot(&mut self) -> aurora_gfx::provider::TaskSnapshot {
+        let c = self.s.cred();
+        let mut data = proc::task_snapshot(c.uid, c.admin, self.shell);
+        data.ram_total = self.ram_total;
+        data.ram_used = self.ram_fixed.saturating_add(data.heap_used).saturating_add(paging::ram_frames().0).min(self.ram_total);
+        let host = &self.s.host;
+        data.hardware = Some(aurora_gfx::provider::HardwareSnapshot {
+            cpu_model: host.cpu.clone(), pci_functions: host.hw.pci.len(), usb_devices: host.hw.usb_count(),
+            audio_ready: host.hw.hda.as_ref().is_some_and(|h| h.ready()),
+            ethernet: host.hw.nic.as_ref().map(|net| {
+                let nic = &net.nic;
+                (nic.link_up().then(|| nic.speed()), nic.rx_packets, nic.tx_packets)
+            }),
+        });
+        self.resource.update(&mut data);
+        data
+    }
+    fn task_end(&mut self, pid: u32) -> Result<(), String> {
+        let c = self.s.cred();
+        proc::end_from_desktop(pid, c.uid, c.admin, self.shell)
+    }
+    fn private_command(&self, line: &str) -> Option<&'static str> { aush::private_command(line) }
+    fn perm_rows(&mut self) -> Vec<aurora_gfx::provider::PermRow> {
+        use aurora_gfx::provider::{PermGroup, PermRow};
+        let mut rows = self.s.perm_rows();
+        let c = self.s.cred();
+        let snap = proc::task_snapshot(c.uid, c.admin, self.shell);
+        for t in &snap.processes {
+            if let Some(r) = rows.iter_mut().find(|r| r.group == PermGroup::Installed && r.name == t.name) { r.running += 1; continue; }
+            if let Some(r) = rows.iter_mut().find(|r| r.group == PermGroup::BuiltIn && r.name.eq_ignore_ascii_case(&t.name)) { r.running += 1; continue; }
+            if rows.iter().any(|r| r.group == PermGroup::Process && r.name == t.name) {
+                if let Some(r) = rows.iter_mut().find(|r| r.group == PermGroup::Process && r.name == t.name) { r.running += 1; }
+                continue;
+            }
+            let note = if t.name == "aush" || t.owner == "system" { String::from("System service, fixed rights") } else { format!("Program run by {}, signed by the build key", t.owner) };
+            rows.push(PermRow { name: t.name.clone(), title: t.name.clone(), group: PermGroup::Process, note, version: String::new(), declared: 0, user: 0, allow: 0, deny: 0, running: 1, locked: true });
+        }
+        rows
+    }
+    fn set_user_perm(&mut self, app: &str, perm: u16, on: bool) -> Result<(), String> {
+        self.s.set_user_permission(app, perm, on)?;
+        // Switching a permission off in Settings also ends any "Allow this time" the app's processes hold for it.
+        if !on {
+            let before = self.once.len();
+            self.once.retain(|(pid, m)| !(*m & perm != 0 && proc::app_of(*pid).is_some_and(|(a, _)| a == app)));
+            if self.once.len() != before { serial::write_line(&format!("[ ok ] prompt: {} lost {} for this run too", app, apppkg::Perms(perm).name())); }
+        }
+        Ok(())
+    }
+    fn set_system_perm(&mut self, app: &str, perm: u16, state: u8) -> Result<(), String> { self.s.set_system_permission(app, perm, state) }
+    fn pkg_rows(&mut self) -> Vec<aurora_gfx::provider::PkgRow> { self.s.software_rows() }
+    fn pkg_history(&mut self) -> Vec<String> { self.s.software_history() }
+    fn backup(&mut self, args: &str) -> Vec<String> { self.s.backup_view(args) }
+    fn pkg_install(&mut self, name: &str, system: bool) -> Result<String, String> { Provider::pkg_install(&mut self.s, name, system) }
+    fn pkg_install_file(&mut self, path: &str, system: bool) -> Result<String, String> { Provider::pkg_install_file(&mut self.s, path, system) }
+    fn pkg_remove(&mut self, name: &str) -> Result<String, String> { self.s.remove_app(name) }
+    fn pkg_rollback(&mut self, name: &str) -> Result<String, String> { self.s.rollback_package(name) }
+    fn wifi_networks(&mut self) -> Vec<String> {
+        use drivers::stack::ipc as ni;
+        let Some(n) = self.s.host.hw.nic.as_mut() else { return Vec::new() };
+        let Ok((_, t)) = n.wifi(ni::WIFI_SCAN, &[]) else { return Vec::new() };
+        t.lines().filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            if f.len() < 6 || f[0] == "(hidden)" { return None; }
+            let known = n.wifi_known.iter().any(|(s, _)| s == f[0].as_bytes());
+            Some(format!("{}\t{}\t{}\t{}\t{}", f[0], f[3], (f[4] != "open") as u8, f[5], known as u8))
+        }).collect()
+    }
+    fn wifi_join(&mut self, ssid: &str, pass: &str) -> Result<String, String> {
+        let n = self.s.host.hw.nic.as_mut().ok_or_else(|| String::from("no network adapter"))?;
+        n.wifi_join(ssid.as_bytes(), pass.as_bytes())
+    }
+    fn wifi_leave(&mut self) -> bool {
+        self.s.host.hw.nic.as_mut().is_some_and(|n| matches!(n.wifi(drivers::stack::ipc::WIFI_LEAVE, &[]), Ok((1, _))))
+    }
+    fn wifi_known(&mut self) -> Vec<String> {
+        let Some(n) = self.s.host.hw.nic.as_ref() else { return Vec::new() };
+        n.wifi_known.iter().map(|(s, k)| format!("{}\t{}", String::from_utf8_lossy(s).chars().map(|c| if c.is_control() { '?' } else { c }).collect::<String>(), k.name())).collect()
+    }
+    fn wifi_forget(&mut self, ssid: &str) -> Result<String, String> {
+        let n = self.s.host.hw.nic.as_mut().ok_or_else(|| String::from("no network adapter"))?;
+        match n.wifi_forget(ssid.as_bytes())? { true => Ok(format!("Forgot '{}'", ssid)), false => Err(format!("'{}' is not remembered", ssid)) }
+    }
+    fn wifi_status(&mut self) -> String {
+        let Some(n) = self.s.host.hw.nic.as_mut() else { return String::from("No network adapter") };
+        match n.wifi(drivers::stack::ipc::WIFI_STATUS, &[]) {
+            // netd's first line, e.g. "wifi: connected to 'X' (WPA2-Personal, CCMP), bssid ..., channel 6, -42 dBm, ...".
+            // Shown without the BSSID, association id and time: "Connected to 'X' (WPA2-Personal, CCMP), channel 6, -42 dBm".
+            Ok((1, t)) => {
+                let l = t.lines().next().unwrap_or("").trim_start_matches("wifi: ");
+                let l: String = l.split(", ").filter(|p| !p.starts_with("bssid ") && !p.starts_with("association id ") && !p.ends_with(" s")).collect::<Vec<_>>().join(", ");
+                let mut c = l.chars();
+                c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+            }
+            Ok(_) => String::from("Not connected"),
+            Err(e) => e,
+        }
+    }
+    fn printers(&mut self) -> Vec<String> { Provider::printers(&mut self.s) }
+    fn print_file(&mut self, path: &str, printer: &str) -> Result<String, String> { Provider::print_file(&mut self.s, path, printer) }
+    fn package_at(&mut self, path: &str) -> Result<aurora_gfx::provider::PkgRow, String> { self.s.package_info(path) }
+    fn pending_prompt(&mut self) -> Option<aurora_gfx::provider::PromptReq> {
+        // Only the person at the screen answers for their own programs; others wait for their person to return.
+        let me = self.s.me.uid;
+        let i = self.pending.iter().position(|p| p.req.uid == me)?;
+        if i != 0 { let p = self.pending.remove(i).unwrap(); self.pending.push_front(p); }
+        let p = self.pending.front()?;
+        let what = if p.detail.is_empty() { String::from(p.perm.describe()) } else { format!("{} ({})", p.perm.describe(), p.detail) };
+        Some(aurora_gfx::provider::PromptReq { app: p.app.clone(), perm: p.perm.0, what })
+    }
+    fn answer_prompt(&mut self, a: aurora_gfx::provider::Answer) {
+        use aurora_gfx::provider::Answer;
+        if self.pending.front().is_none_or(|p| p.req.uid != self.s.me.uid) { return; }
+        let Some(p) = self.pending.pop_front() else { return };
+        let pid = p.req.pid;
+        match a {
+            Answer::Always => { if let Err(e) = self.s.set_user_permission(&p.app, p.perm.0, true) { serial::write_line(&format!("[fail] prompt: {}", e)); } else { serial::write_line(&format!("[ ok ] prompt: {} may always {}", p.app, p.perm.name())); } }
+            Answer::Once => { self.once.push((pid, p.perm.0)); serial::write_line(&format!("[ ok ] prompt: {} may {} until it exits", p.app, p.perm.name())); }
+            Answer::Deny => { self.refused.push((pid, p.perm.0)); serial::write_line(&format!("[ ok ] prompt: {} refused {}", p.app, p.perm.name())); }
+        }
+        self.replay_pending(p.req);
+    }
+    fn pending_elevation(&mut self) -> Option<aurora_gfx::provider::ElevateReq> {
+        let me = self.s.me.uid;
+        let i = self.elev.iter().position(|e| e.req.uid == me)?;
+        if i != 0 { let e = self.elev.remove(i).unwrap(); self.elev.push_front(e); }
+        let e = self.elev.front()?;
+        Some(aurora_gfx::provider::ElevateReq { program: e.program.clone(), pid: e.req.pid, user: e.user.clone(), reason: e.reason.clone() })
+    }
+    fn answer_elevation(&mut self, pin: Option<&str>) -> Result<(), String> {
+        if self.elev.front().is_none_or(|e| e.req.uid != self.s.me.uid) { return Ok(()); }
+        let Some(e) = self.elev.front_mut() else { return Ok(()) };
+        let (pid, program) = (e.req.pid, e.program.clone());
+        let Some(pin) = pin else {
+            self.refuse_elevation("the person at the screen refused");
+            return Ok(());
+        };
+        // The PIN itself is never logged.
+        match self.s.confirm_admin(pin) {
+            Ok((uid, name)) => {
+                let e = self.elev.pop_front().unwrap();
+                if !proc::elevate(pid, uid, &name) { return Ok(()); }
+                serial::write_line(&format!("[ ok ] elevate: {} (pid {}) now has admin rights (real user {})", program, pid, e.user));
+                self.s.audit(Some(&e.user), &format!("elevation granted: {} (pid {}) runs with {}'s rights: {}", program, pid, name, e.reason));
+                self.answer_later(&e.req, "ok");
+                Ok(())
+            }
+            Err(why) => {
+                e.tries += 1;
+                serial::write_line(&format!("[deny] elevate: {} for {} (pid {}), try {} of {}", why, program, pid, e.tries, ELEVATE_TRIES));
+                if self.elev.front().is_some_and(|e| e.tries >= ELEVATE_TRIES) || why.contains("try again") || why.contains("paused") {
+                    self.refuse_elevation("too many wrong PINs");
+                }
+                Err(why)
+            }
+        }
+    }
+    fn user_name(&self) -> String { self.s.user_name() }
+    fn is_admin(&self) -> bool { self.s.is_admin() }
+    fn home(&self) -> String { Provider::home(&self.s) }
+    fn prompt(&self) -> String { self.s.prompt() }
+    fn list(&mut self, p: &str) -> Result<Vec<Item>, String> { self.s.list(p) }
+    fn read_text(&mut self, p: &str) -> Result<String, String> { self.s.read_text(p) }
+    fn is_dir(&mut self, p: &str) -> Option<bool> { self.s.is_dir(p) }
+    fn search(&mut self, q: &str, n: usize) -> Vec<Found> { self.s.search(q, n) }
+    fn run(&mut self, line: &str) -> Run {
+        if line.trim().is_empty() { return Run::default(); }
+        if TEST_SERIAL { serial::write_line(&format!("cmd: {}{}", self.s.prompt(), aush::trace_line(line))); }
+        #[cfg(feature = "test-serial")]
+        if let Some(what) = line.trim().strip_prefix("kselftest ") {
+            if what == "iommu" { iommu_selftest(self); }
+            else if let Some(a) = what.strip_prefix("fault ") {
+                serial::write_line(&format!("kselftest: {}", faultinj::command(a)));
+                if a.trim() == "status" { let (u, t) = paging::ram_frames(); serial::write_line(&format!("kselftest: fault: frames {} KiB used of {} KiB", u / 1024, t / 1024)); }
+            }
+            else if let Some(a) = what.strip_prefix("freeze ").or(what.strip_prefix("thaw ")) {
+                let stop = what.starts_with("freeze");
+                let ok = a.trim().parse().is_ok_and(|p| proc::freeze(p, stop));
+                serial::write_line(&format!("kselftest: {} pid {}: {}", if stop { "freeze" } else { "thaw" }, a.trim(), if ok { "done" } else { "no such process" }));
+            }
+            else { harden_selftest::run(what); }
+        }
+        if proc::alive(self.shell) {
+            self.queue.push_back(String::from(line));
+            Run::default()
+        } else {
+            // The user-mode shell is being restarted: fall back to the kernel interpreter.
+            self.s.run(line)
+        }
+    }
+    fn interrupt(&mut self) -> usize {
+        self.s.host.jobs.retain(|p| proc::alive(*p));
+        let n = proc::interrupt(&self.s.host.jobs, self.s.me.uid);
+        serial::write_line(&format!("[ ok ] terminal: ctrl-c sent SIGINT to {} program(s)", n));
+        n
+    }
+    fn job_control(&mut self, stop: bool) -> usize {
+        self.s.host.jobs.retain(|p| proc::alive(*p));
+        let sig = if stop { sysabi::SIGTSTP } else { sysabi::SIGCONT };
+        let n = proc::signal_jobs(&self.s.host.jobs, self.s.me.uid, sig);
+        serial::write_line(&format!("[ ok ] terminal: {} sent {} to {} program(s)", if stop { "ctrl-z" } else { "fg" }, if stop { "SIGTSTP" } else { "SIGCONT" }, n));
+        n
+    }
+    fn free_text(&mut self) -> String { self.s.free_text() }
+    fn free_text_at(&mut self, p: &str) -> String { self.s.free_text_at(p) }
+    fn volumes(&mut self) -> Vec<aurora_gfx::provider::Vol> { self.s.volumes() }
+    fn sphere_note(&mut self, p: &str) -> String { self.s.sphere_note(p) }
+    fn about(&mut self) -> Vec<(String, String)> { self.s.about() }
+    fn health(&mut self) -> Vec<aurora_gfx::provider::Health> { self.s.health() }
+    fn complete(&self, pre: &str) -> Vec<String> { self.s.complete(pre) }
+    fn accounts(&self) -> Vec<aurora_gfx::provider::Person> { self.s.accounts() }
+    fn sign_in_mode(&self) -> aurora_gfx::provider::SignInMode { self.s.sign_in_mode() }
+    fn can_reset_setup_code(&self) -> bool { self.s.can_reset_setup_code() }
+    fn reset_setup_code(&mut self, recovery_code: &str) -> Result<aurora_gfx::provider::SetupCode, String> {
+        self.s.reset_setup_code(recovery_code)
+    }
+    fn enroll_admin(&mut self, code: &str, password: &str, confirmation: &str) -> Result<(), String> {
+        self.s.enroll_admin(code, password, confirmation)
+    }
+    fn sign_in(&mut self, user: &str, pin: &str) -> Result<(), String> {
+        let before = self.s.me.uid;
+        let real = before != 65534;
+        // A parked session whose shell has ended is gone (sign-in then locks its file key); its desktop is
+        // reused if that person signs in again.
+        self.parked_shells.retain(|p| proc::alive(p.1));
+        // Two statements: a guard taken inside one lives until its end, and `alive` takes SCHED.
+        let pids: Vec<u32> = PARKED.lock().iter().map(|p| p.2).collect();
+        let ended: Vec<u32> = pids.into_iter().filter(|&p| !proc::alive(p)).collect();
+        PARKED.lock().retain(|p| !ended.contains(&p.2));
+        sync_parked();
+        // The keys of background sessions and of the person signed in so far survive the sign-in.
+        self.s.keep_keys = self.parked_shells.iter().map(|p| p.0).chain(real.then_some(before)).collect();
+        let r = Provider::sign_in(&mut self.s, user, pin);
+        self.s.keep_keys = self.parked_shells.iter().map(|p| p.0).collect();
+        r?;
+        let (uid, name) = (self.s.me.uid, self.s.me.name.clone());
+        // Fast user switching: the previous person's shell and programs keep running, their desktop is kept.
+        // A desktop takes 10 to 15 MiB of kernel heap: keep a session only with room to spare.
+        // Block-cache blocks count as room: the cache is sized from free heap and gives way as it falls.
+        let (used, total) = heap::stats();
+        let free = total.saturating_sub(used) + BC_BLOCKS.load(Ordering::Relaxed) as usize * aurafs::BLOCK;
+        let room = free >= SESSION_HEAP_RESERVE;
+        // Bringing back a parked session swaps one desktop for another: it needs no new room and adds no session.
+        let returning = self.parked_shells.iter().any(|p| p.0 == uid);
+        let park = returning || (room && self.parked_shells.len() + 1 < MAX_SESSIONS);
+        if uid != before && real && !park { serial::write_line(&format!("session: {} KiB of heap free or cached, {} session(s) in the background; the previous session is not kept", free / 1024, self.parked_shells.len())); }
+        if uid != before && real && park && self.shell != u32::MAX && proc::alive(self.shell) {
+            let q = core::mem::take(&mut self.queue);
+            self.parked_shells.push((before, self.shell, q));
+            self.shell = u32::MAX;
+            if let Some(i) = self.parked_shells.iter().position(|p| p.0 == uid) {
+                let (_, pid, q) = self.parked_shells.remove(i);
+                if proc::alive(pid) { self.shell = pid; self.queue = q; SHELL_PID.store(pid, Ordering::Relaxed); }
+            }
+            if self.shell == u32::MAX {
+                self.shell_restarts = apppkg::Restarts::new(SHELL_RESTART_LIMIT, SHELL_RESTART_WINDOW_MS);
+                SHELL_GAVE_UP.store(false, Ordering::Relaxed);
+                start_shell(self);
+                self.fresh_cwd = true;
+            }
+            self.s.keep_keys = self.parked_shells.iter().map(|p| p.0).collect();
+            *PARKED.lock() = self.parked_shells.iter().map(|(u, pid, _)| (*u, self.s.accounts.iter().find(|a| a.uid == *u).map(|a| a.name.clone()).unwrap_or_default(), *pid)).collect();
+            sync_parked();
+            self.switch = Some(before);
+            return Ok(());
+        }
+        // No switch: the previous person's key goes (it was only kept for the sign-in).
+        if uid != before && real && !self.s.keep_keys.contains(&before) { self.s.fs.lock(before); }
+        if uid != before { self.queue.clear(); self.drop_prompts(); }
+        if self.shell != u32::MAX { proc::set_user(self.shell, uid, &name); }
+        else { self.shell_restarts = apppkg::Restarts::new(SHELL_RESTART_LIMIT, SHELL_RESTART_WINDOW_MS); SHELL_GAVE_UP.store(false, Ordering::Relaxed); start_shell(self); }
+        // The shell's next call starts in the new user's home.
+        if uid != before { self.fresh_cwd = true; }
+        Ok(())
+    }
+    fn switching(&self) -> bool { self.switch.is_some() }
+    fn power(&mut self, a: aurora_gfx::provider::Power) -> Result<(), String> { Provider::power(&mut self.s, a) }
+    fn media_open(&mut self, path: &str) -> Result<aurora_gfx::provider::MediaInfo, String> {
+        if let Some(mut old) = self.player.take() { old.stop(self.s.host.hw.hda.as_mut()); }
+        let c = self.s.cred();
+        let abs = self.s.abs(path);
+        let lower = abs.to_ascii_lowercase();
+        if [".mp4", ".mov", ".h264", ".h265", ".hevc"].iter().any(|ext| lower.ends_with(ext)) {
+            let st = self.s.fs.stat(&c, &abs).map_err(|e| String::from(e.as_str()))?;
+            if st.size > media::native::MAX_FILE as u64 { return Err(String::from("native video input exceeds 24 MiB")); }
+        }
+        let bytes = self.s.fs.read_file(&c, &abs).map_err(|e| String::from(e.as_str()))?;
+        let size = bytes.len();
+        let Some((_, image)) = PROGRAMS.iter().find(|(n, _)| *n == "mediad") else { return Err(String::from("the media decoder is not installed")) };
+        if let Some(h) = self.s.host.hw.hda.as_mut() {
+            if let Some(l) = runtime_pm::hda_wake(h) { serial::write_line(&l); }
+            if h.running() { h.stop(); }
+        }
+        let pb = player::Playback::open(&abs, bytes, image, self.s.host.hw.hda.as_mut())?;
+        serial::write_line(&format!("[ ok ] player: decoding in mediad (pid {}, uid {}, console/memory/messages only); it reads {} ({} KiB) while the desktop goes on", pb.pid(), player::MEDIA_UID, abs, size / 1024));
+        // The details follow once mediad has read the file (`media_info_of`, from the event loop).
+        let info = aurora_gfx::provider::MediaInfo { title: String::from(abs.rsplit('/').next().unwrap_or("")), video: String::from("Opening..."), audio: String::new(), output: String::new(), dur_ms: 0 };
+        self.player = Some(pb);
+        Ok(info)
+    }
+}
+
+/// What the Player shows about a file `mediad` has read, and the log line for it.
+pub(crate) fn media_info_of(pb: &player::Playback, hda: Option<&usnd::Hda>) -> aurora_gfx::provider::MediaInfo {
+    let hda = hda.filter(|h| h.ready());
+    let output = if pb.native_video() {
+        if hda.is_some() && pb.native_audio() { String::from("Native software video, HD Audio clock") }
+        else if pb.native_audio() { String::from("Native software video, no sound card, timer clock") }
+        else { String::from("Native software video, timer clock") }
+    }
+        else { match &hda { Some(h) => format!("HD Audio, {}", h.pin_kind), None => String::from("No sound card, timer clock") } };
+    let info = aurora_gfx::provider::MediaInfo { title: String::from(pb.path.rsplit('/').next().unwrap_or("")), video: pb.video_text(), audio: pb.audio_text(), output, dur_ms: pb.duration_ms() };
+    serial::write_line(&format!("[ ok ] player: open {} ({} KiB): video [{}] audio [{}] -> {} , {} ms", pb.path, pb.size / 1024, info.video, info.audio, info.output, info.dur_ms));
+    info
+}
+
+impl Console {
+    /// Re-serves held requests after an answer (or when the person at the screen changes).
+    fn replay_pending(&mut self, first: proc::CallReq) {
+        let mut all = alloc::vec![first];
+        all.extend(self.pending.drain(..).map(|p| p.req));
+        for r in all { if proc::alive(r.pid) { let _ = serve(self, r); } }
+    }
+
+    /// Drops prompts for processes that ended, and refuses prompts nobody answered.
+    pub(crate) fn prompt_housekeeping(&mut self, now_ms: u64) {
+        self.pending.retain(|p| proc::alive(p.req.pid));
+        self.once.retain(|(pid, _)| proc::alive(*pid));
+        self.refused.retain(|(pid, _)| proc::alive(*pid));
+        self.elev.retain(|e| proc::alive(e.req.pid));
+        self.elev_refused.retain(|pid| proc::alive(*pid));
+        if self.elev.front().is_some_and(|e| now_ms.saturating_sub(e.at) > PROMPT_TIMEOUT_MS) { self.refuse_elevation("no answer within 120 s"); }
+        // Accounts `setuid` may switch to.
+        let ids: Vec<u32> = self.s.accounts.iter().map(|a| a.uid).collect();
+        if ids != self.account_ids {
+            let list: Vec<(u32, &str)> = self.s.accounts.iter().map(|a| (a.uid, a.name.as_str())).collect();
+            proc::set_accounts(&list);
+            self.account_ids = ids;
+        }
+        if self.pending.front().is_some_and(|p| now_ms.saturating_sub(p.at) > PROMPT_TIMEOUT_MS) {
+            serial::write_line("[warn] prompt: no answer within 120 s, refused");
+            Provider::answer_prompt(self, aurora_gfx::provider::Answer::Deny);
+        }
+    }
+
+    /// Refuses the elevation request at the front, and any later one from the same process.
+    fn refuse_elevation(&mut self, why: &str) {
+        let Some(e) = self.elev.pop_front() else { return };
+        serial::write_line(&format!("[deny] elevate: {} (pid {}) refused: {}", e.program, e.req.pid, why));
+        self.s.audit_denial(Some(&e.user), &format!("elevation refused: {} (pid {}): {}", e.program, e.req.pid, why));
+        self.elev_refused.push(e.req.pid);
+        self.answer_later(&e.req, &format!("{}{} {}", aurora_gfx::provider::style::ERR, proc::sysabi::Errno::Perm as i32, why));
+    }
+
+    /// `CALL_ELEVATE` from a program: refused at once, or held for the person at the screen.
+    pub(crate) fn ask_elevation(&mut self, req: proc::CallReq, reason: &str, is_shell: bool) {
+        use proc::sysabi::Errno;
+        let program = proc::app_of(req.pid).map(|x| x.0).unwrap_or_default();
+        let no = |con: &mut Console, e: Errno, why: &str| {
+            serial::write_line(&format!("[deny] elevate: {} (pid {}): {}", program, req.pid, why));
+            con.s.audit_denial(None, &format!("elevation refused: {} (pid {}): {}", program, req.pid, why));
+            con.answer_later(&req, &format!("{}{} {}", aurora_gfx::provider::style::ERR, e as i32, why));
+        };
+        let me = self.s.me.uid;
+        if req.uid == 0 { self.answer_later(&req, "ok"); return; }
+        if is_shell { return no(self, Errno::Perm, "the shell signs in with `become admin`"); }
+        if proc::is_app(req.pid) { return no(self, Errno::Perm, "installed apps cannot ask for admin rights"); }
+        if proc::filtered(req.pid) { return no(self, Errno::Perm, "a process with a system-call filter cannot ask for admin rights"); }
+        if proc::veil_of(req.pid).is_some() { return no(self, Errno::Perm, "a process with path limits cannot ask for admin rights"); }
+        if req.uid != me || me == 65534 || proc::ids_of(req.pid).is_none_or(|(r, _, _)| r != me) {
+            return no(self, Errno::Perm, "only the signed-in person's own programs can ask");
+        }
+        if self.elev_refused.contains(&req.pid) { return no(self, Errno::Perm, "already refused once; run the program again to ask"); }
+        if self.elev.iter().any(|e| e.req.pid == req.pid) { return no(self, Errno::Again, "a request of this process is already waiting"); }
+        if self.elev.len() >= 4 { return no(self, Errno::Again, "too many requests waiting"); }
+        let reason: String = reason.chars().filter(|c| !c.is_control()).take(sysabi::ELEVATE_REASON_MAX).collect();
+        let user = self.s.me.name.clone();
+        serial::write_line(&format!("[ ok ] elevate: {} (pid {}) asks for admin rights: {}", program, req.pid, reason));
+        self.s.audit(Some(&user), &format!("elevation asked: {} (pid {}): {}", program, req.pid, reason));
+        self.elev.push_back(Elevation { req, program, user, reason, at: arch::idt::TICKS.load(Ordering::Relaxed) * 10, tries: 0 });
+    }
+
+    /// The signed-in person changed: nobody may answer for the previous user.
+    fn drop_prompts(&mut self) {
+        while !self.elev.is_empty() { self.refuse_elevation("the signed-in person changed"); }
+        if let Some(first) = self.pending.pop_front() {
+            self.refused.extend(self.pending.iter().map(|p| (p.req.pid, p.perm.0)));
+            self.refused.push((first.req.pid, first.perm.0));
+            self.replay_pending(first.req);
+        }
+    }
+}

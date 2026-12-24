@@ -35,7 +35,8 @@ holds that role yet.
 
 | Subsystem | Files | Responsibility | Depends on | Owner role |
 |---|---|---|---|---|
-| Boot and entry | `kernel/src/main.rs`, `arch/` (gdt, idt, pic, pe) | UEFI hand-off, KASLR relocation, kernel main loop, early console | UEFI, `paging`, `heap` | Kernel core (proposed) |
+| Boot and entry | `kernel/src/main.rs` (boot order), `early.rs` (KASLR, stack cookie, entropy), `bootdrv.rs` (built-in drivers), `programs.rs` (built-in programs, signature checks, revocation), `arch/` (gdt, idt, pic, pe) | UEFI hand-off, KASLR relocation, bringing the machine up in order | UEFI, `paging`, `heap` | Kernel core (proposed) |
+| Kernel task | `evloop.rs` (the order of one pass), `passes.rs` (services, network, storage, power, exits), `desk.rs` (input, frames, app windows, sessions, media), `calls.rs` (calls by message), `memserve.rs`, `services.rs` (initd, shell, logs, crash reports), `console.rs`, `host.rs`, `displays.rs`, `rootfs.rs`, `storplug.rs`, `log.rs`, `settings.rs` | Everything the kernel does outside interrupts and system calls, one phase at a time. `passes.rs` does not know the desktop: what a person should see goes into its `Outbox`, which `desk.rs` shows | proc, service ports | Kernel core |
 | Memory | `paging.rs`, `heap.rs`, `swap.rs`, `shm.rs` | Page tables, W^X, hardened heap, compressed and disk swap, named shared memory | boot | Kernel core |
 | Processes and scheduling | `proc.rs` (tasks, spawn, calls, status), `proc/` (`scheduler.rs`, `syscall.rs`, `signal.rs`, `futex.rs`, `memory.rs`), `smp.rs` | Address spaces, threads, signals, nice and real-time classes, wait queues, CPU placement (APs plus CPU 0 when the kernel task dozes) | memory, `arch` | Kernel core |
 | IPC | `chan.rs`, `fslock.rs` | Channels with handles, file locks, change watches | proc | Kernel core |
@@ -96,10 +97,12 @@ holds that role yet.
 
 ## Known structural debts
 
-- `main.rs` holds too many responsibilities: it still contains the kernel
-  shell glue and many test hooks. `proc.rs` was split on 2026-12-24 (see
-  above); its largest part is now the system-call gate, `proc/syscall.rs`.
-  Split candidates are tracked in [RISKS.md](RISKS.md).
+- `proc.rs` and `main.rs` were split on 2026-12-24 (see above). The largest
+  parts left are the system-call gate, `proc/syscall.rs`, and `paging.rs`.
+- The modules split out of `main.rs` share one namespace (`use super::*`):
+  their borders are by subject, not yet by narrow interfaces. `desk.rs` still
+  hands the session (`Console`) to the desktop as its `Provider`, so a desktop
+  command can run a session call.
 - Four legacy drivers stay in ring 0 (ATA PIO, COM1, scancode decoding, the
   Haswell probe). They are small and polling-only, but they are kernel code.
 - No subsystem has a named second maintainer or a code-owners file.
