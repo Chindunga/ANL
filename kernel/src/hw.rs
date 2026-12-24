@@ -471,7 +471,7 @@ impl Hw {
                     ["known"] if n.wifi_known.is_empty() => alloc::vec![String::from("  no remembered networks")],
                     ["known"] => {
                         let mut v = alloc::vec![format!("  {} remembered network(s), joined by themselves when in range:", n.wifi_known.len())];
-                        for (s, p) in &n.wifi_known { v.push(format!("  {:<32} {}", String::from_utf8_lossy(s).chars().map(|c| if c.is_control() { '?' } else { c }).collect::<String>(), if p.is_some() { "WPA2-Personal" } else { "open" })); }
+                        for (s, p) in &n.wifi_known { v.push(format!("  {:<32} {}", String::from_utf8_lossy(s).chars().map(|c| if c.is_control() { '?' } else { c }).collect::<String>(), p.name())); }
                         v
                     }
                     ["forget", ssid] => match n.wifi_forget(ssid.as_bytes()) {

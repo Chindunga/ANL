@@ -35,8 +35,27 @@ pub use netproto::filter::{name, parse_policy, parse_rule, rule_words, Firewall,
 pub const FW_FILE: &str = "/System/Library/firewall.conf";
 /// eth0's configuration when the admin set one: `static a.b.c.d/len [router a.b.c.d] [dns a.b.c.d]`.
 pub const NET_FILE: &str = "/System/Library/network.conf";
-/// Remembered Wi-Fi networks: one line each, the SSID in hex, a space, then the PMK in hex or "open". A system file
-/// that only the kernel reads (the PMK joins the network as the passphrase would); the passphrase is never stored.
+/// What a remembered Wi-Fi network is joined with.
+#[derive(Clone, PartialEq, Eq)]
+pub enum WifiKey {
+    Open,
+    /// WPA2-Personal: the PMK netd derived.
+    Pmk([u8; 32]),
+    /// WPA3-Personal: the passphrase (SAE gives a fresh PMK each time).
+    Pass(Vec<u8>),
+}
+
+impl Drop for WifiKey {
+    fn drop(&mut self) { match self { WifiKey::Pmk(k) => k.fill(0), WifiKey::Pass(w) => w.iter_mut().for_each(|b| *b = 0), WifiKey::Open => {} } }
+}
+
+impl WifiKey {
+    pub fn name(&self) -> &'static str { match self { WifiKey::Open => "open", WifiKey::Pmk(_) => "WPA2-Personal", WifiKey::Pass(_) => "WPA3-Personal" } }
+}
+
+/// Remembered Wi-Fi networks: one line each, the SSID in hex, a space, then the PMK in hex (WPA2), "sae:" and the
+/// passphrase in hex (WPA3, where SAE needs it each time), or "open". A system file that only the kernel reads, in
+/// the private sphere; a WPA2 passphrase is never stored.
 pub const WIFI_FILE: &str = "/etc/aura/wifi";
 
 /// A static IPv4 configuration for eth0, in place of DHCP.
@@ -128,7 +147,7 @@ pub struct Net {
     pub net_dirty: bool,
     /// Remembered Wi-Fi networks (SSID, PMK; None for an open one), told to netd at each start; `wifi_dirty` when
     /// the list changed and must be saved to `WIFI_FILE`.
-    pub wifi_known: Vec<(Vec<u8>, Option<[u8; 32]>)>,
+    pub wifi_known: Vec<(Vec<u8>, WifiKey)>,
     pub wifi_dirty: bool,
     /// Test builds (`net impair`): the share of frames, in percent, dropped each way between the adapter and
     /// netd (evenly: at 10%, every tenth frame), how many were dropped and how many were seen (received, sent).
@@ -712,31 +731,44 @@ impl Net {
     /// Tells netd the remembered networks; it joins the strongest one in range by itself.
     pub fn wifi_tell(&mut self) -> Result<u64, String> {
         let mut p = Vec::new();
-        for (ssid, pmk) in &self.wifi_known {
+        for (ssid, key) in &self.wifi_known {
             p.push(ssid.len() as u8);
             p.extend_from_slice(ssid);
-            match pmk { Some(k) => { p.push(1); p.extend_from_slice(k); } None => p.push(0) }
+            match key {
+                WifiKey::Open => p.push(0),
+                WifiKey::Pmk(k) => { p.push(1); p.extend_from_slice(k); }
+                WifiKey::Pass(w) => { p.push(2); p.push(w.len() as u8); p.extend_from_slice(w); }
+            }
         }
         let r = self.ask(ipc::OP_WIFI, [ipc::WIFI_KNOWN, 0, 0], &p, 3000).map(|(v, _)| v[0]);
         p.iter_mut().for_each(|b| *b = 0);
         r
     }
 
-    /// Joins a network; once joined it is remembered (with the PMK netd derived, never the passphrase).
+    /// Joins a network; once joined it is remembered: a WPA2 network with the PMK netd derived (never the
+    /// passphrase), a WPA3 network with its passphrase (SAE makes a fresh PMK each time, so nothing else joins it).
     pub fn wifi_join(&mut self, ssid: &[u8], pass: &[u8]) -> Result<String, String> {
         let mut p = Vec::from(ssid);
         p.push(0);
-        // No passphrase for a remembered WPA2 network: its PMK goes instead.
+        // No passphrase given for a remembered network: its PMK (WPA2) or its passphrase (WPA3) goes instead.
+        let mut sent: Vec<u8> = Vec::from(pass);
         match self.wifi_known.iter().find(|(s, _)| s == ssid) {
-            Some((_, Some(k))) if pass.is_empty() => { p.push(1); p.extend_from_slice(k); }
+            Some((_, WifiKey::Pmk(k))) if pass.is_empty() => { p.push(1); p.extend_from_slice(k); }
+            Some((_, WifiKey::Pass(w))) if pass.is_empty() => { p.extend_from_slice(w); sent = w.clone(); }
             _ => p.extend_from_slice(pass),
         }
         let r = self.ask(ipc::OP_WIFI, [ipc::WIFI_JOIN, 0, 0], &p, 9000);
         p.iter_mut().for_each(|b| *b = 0);
-        let (v, mut d) = r?;
-        let pmk = (v[1] == 32 && d.len() >= 32).then(|| { let k: [u8; 32] = d[..32].try_into().unwrap(); d[..32].fill(0); k });
-        let text = String::from_utf8_lossy(&d[if pmk.is_some() { 32 } else { 0 }..]).chars().filter(|c| *c == '\n' || !c.is_control()).collect();
-        let entry = (Vec::from(ssid), pmk);
+        let (v, mut d) = match r { Ok(x) => x, Err(e) => { sent.iter_mut().for_each(|b| *b = 0); return Err(e); } };
+        // netd says what to remember: 32 and the PMK (WPA2), 1 for the passphrase sent (WPA3), 0 for nothing (open).
+        let (key, skip) = match v[1] {
+            32 if d.len() >= 32 => { let k: [u8; 32] = d[..32].try_into().unwrap(); d[..32].fill(0); (WifiKey::Pmk(k), 32) }
+            1 => (WifiKey::Pass(core::mem::take(&mut sent)), 0),
+            _ => (WifiKey::Open, 0),
+        };
+        sent.iter_mut().for_each(|b| *b = 0);
+        let text = String::from_utf8_lossy(&d[skip..]).chars().filter(|c| *c == '\n' || !c.is_control()).collect();
+        let entry = (Vec::from(ssid), key);
         if !self.wifi_known.contains(&entry) {
             self.wifi_known.retain(|(s, _)| s != ssid);
             self.wifi_known.insert(0, entry);
@@ -762,15 +794,17 @@ impl Net {
         for l in text.lines() {
             let mut f = l.split_whitespace();
             let (Some(ssid), Some(k)) = (f.next().and_then(hex), f.next()) else { continue };
-            let pmk = if k == "open" { None } else { match hex(k).and_then(|v| <[u8; 32]>::try_from(v).ok()) { Some(p) => Some(p), None => continue } };
-            if !ssid.is_empty() && ssid.len() <= 32 && self.wifi_known.len() < ipc::WIFI_KNOWN_MAX { self.wifi_known.push((ssid, pmk)); }
+            let key = if k == "open" { WifiKey::Open }
+                else if let Some(w) = k.strip_prefix("sae:") { match hex(w).filter(|w| (8..=63).contains(&w.len())) { Some(w) => WifiKey::Pass(w), None => continue } }
+                else { match hex(k).and_then(|v| <[u8; 32]>::try_from(v).ok()) { Some(p) => WifiKey::Pmk(p), None => continue } };
+            if !ssid.is_empty() && ssid.len() <= 32 && self.wifi_known.len() < ipc::WIFI_KNOWN_MAX { self.wifi_known.push((ssid, key)); }
         }
         self.wifi_known.len()
     }
 
     pub fn wifi_save(&self) -> String {
         let hex = |b: &[u8]| b.iter().map(|x| format!("{:02x}", x)).collect::<String>();
-        self.wifi_known.iter().map(|(s, p)| format!("{} {}\n", hex(s), p.map_or(String::from("open"), |k| hex(&k)))).collect()
+        self.wifi_known.iter().map(|(s, k)| format!("{} {}\n", hex(s), match k { WifiKey::Open => String::from("open"), WifiKey::Pmk(p) => hex(p), WifiKey::Pass(w) => format!("sae:{}", hex(w)) })).collect()
     }
 
     pub fn ping(&mut self, dst: [u8; 4], seq: u16) -> Option<u64> {

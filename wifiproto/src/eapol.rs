@@ -4,6 +4,8 @@ use alloc::vec::Vec;
 
 /// Key information bits.
 pub const KI_VER_HMAC_SHA1_AES: u16 = 2;
+/// Key descriptor version 0: the AKM defines the MIC and key wrap (SAE: AES-128-CMAC and AES key wrap).
+pub const KI_VER_AKM: u16 = 0;
 pub const KI_PAIRWISE: u16 = 1 << 3;
 pub const KI_INSTALL: u16 = 1 << 6;
 pub const KI_ACK: u16 = 1 << 7;
@@ -82,6 +84,26 @@ pub fn gtk(data: &[u8]) -> Option<(u8, [u8; 16])> {
             let mut k = [0u8; 16];
             k.copy_from_slice(&body[6..22]);
             return Some((body[4] & 3, k));
+        }
+        at += 2 + n;
+    }
+    None
+}
+
+/// The integrity group key in message 3's key data (protected management frames): (key id, IPN, IGTK) from the
+/// IGTK key data element (OUI 00-0F-AC, type 9).
+pub fn igtk(data: &[u8]) -> Option<(u16, u64, [u8; 16])> {
+    let mut at = 0;
+    while at + 2 <= data.len() {
+        let (id, n) = (data[at], data[at + 1] as usize);
+        if id == 0xDD && n == 0 { break; }
+        let body = data.get(at + 2..at + 2 + n)?;
+        if id == 0xDD && n >= 4 + 2 + 6 + 16 && body[..4] == [0x00, 0x0F, 0xAC, 9] {
+            let keyid = u16::from_le_bytes([body[4], body[5]]);
+            let ipn = u64::from_le_bytes([body[6], body[7], body[8], body[9], body[10], body[11], 0, 0]);
+            let mut k = [0u8; 16];
+            k.copy_from_slice(&body[12..28]);
+            return Some((keyid, ipn, k));
         }
         at += 2 + n;
     }

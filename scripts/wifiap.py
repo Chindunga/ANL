@@ -5,11 +5,16 @@ It speaks to the guest's network adapter over a QEMU `dgram` netdev: each UDP da
 that wire, 802.11 frames travel in Ethernet frames of EtherType 0x88B5 after a 4-byte air header (version 1,
 channel, signal in dBm, 0): see `abi/netipc.rs`.
 
-Two networks beacon:
+Three networks beacon:
   * AuroraNet (WPA2-Personal, CCMP, channel 6): open-system authentication, association, the 4-way handshake as
     authenticator (PBKDF2 PMK, PRF-384 PTK, HMAC-SHA1 MIC, AES key wrap of the group key), then data protected
     with CCMP both ways: pairwise to the station, group (broadcast) with the GTK. Behind it a tiny network at
     10.42.0.1: ARP, a DHCP server (10.42.0.23/24), ICMP echo, and UDP echo on port 7.
+  * AuroraNet6 (WPA3-Personal, channel 1): SAE authentication on P-256 (hunting and pecking; the curve
+    arithmetic is written out here, apart from the guest's), association with management frame protection
+    required, the 4-way handshake with the SHA-256 KDF, AES-CMAC MICs and the integrity group key (IGTK), then the
+    same network as AuroraNet. The first ping it answers is preceded by a forged, unprotected deauthentication,
+    which a WPA3 station must ignore; a protected one from the station is checked with CCMP.
   * AuroraCafe (open, channel 11, weaker): beacons and probe answers only.
 
 Usage: wifiap.py <listen port> <guest port> <seconds> [passphrase]
@@ -19,11 +24,15 @@ import hashlib, hmac, os, socket, struct, sys, time
 
 from cryptography.hazmat.primitives.ciphers.aead import AESCCM
 from cryptography.hazmat.primitives.keywrap import aes_key_wrap, aes_key_unwrap
+from cryptography.hazmat.primitives.cmac import CMAC
+from cryptography.hazmat.primitives.ciphers import algorithms
 
 ETH_AIR = 0x88B5
 BCAST = b"\xff" * 6
 OUI = b"\x00\x0f\xac"
 RSN = struct.pack("<H", 1) + OUI + b"\x04" + struct.pack("<H", 1) + OUI + b"\x04" + struct.pack("<H", 1) + OUI + b"\x02" + b"\x00\x00"
+# WPA3-Personal: SAE, CCMP, management frame protection capable and required, BIP-CMAC-128.
+RSN_SAE = struct.pack("<H", 1) + OUI + b"\x04" + struct.pack("<H", 1) + OUI + b"\x04" + struct.pack("<H", 1) + OUI + b"\x08" + struct.pack("<HH", 0x00C0, 0) + OUI + b"\x06"
 NET = bytes([10, 42, 0, 1])
 LEASE = bytes([10, 42, 0, 23])
 
@@ -44,12 +53,113 @@ def prf(key, label, data, n):
     return out[:n]
 
 
-def ccmp_nonce(a2, pn):
-    return b"\x00" + a2 + pn.to_bytes(6, "big")
+# ---------------------------------------------------------------------- NIST P-256 and SAE (802.11-2020 12.4)
+P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff
+A = P - 3
+B = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b
+N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551
+
+
+def on_curve(pt):
+    x, y = pt
+    return 0 <= x < P and 0 <= y < P and (y * y - (x * x * x + A * x + B)) % P == 0
+
+
+def padd(p1, p2):
+    if p1 is None: return p2
+    if p2 is None: return p1
+    (x1, y1), (x2, y2) = p1, p2
+    if x1 == x2 and (y1 + y2) % P == 0: return None
+    if p1 == p2: l = (3 * x1 * x1 + A) * pow(2 * y1, -1, P) % P
+    else: l = (y2 - y1) * pow(x2 - x1, -1, P) % P
+    x3 = (l * l - x1 - x2) % P
+    return (x3, (l * (x1 - x3) - y1) % P)
+
+
+def pmul(k, pt):
+    r = None
+    while k:
+        if k & 1: r = padd(r, pt)
+        pt, k = padd(pt, pt), k >> 1
+    return r
+
+
+def kdf256(key, label, ctx, nbytes):
+    out, i = b"", 1
+    while len(out) < nbytes:
+        out += hmac.new(key, struct.pack("<H", i) + label + ctx + struct.pack("<H", nbytes * 8), hashlib.sha256).digest()
+        i += 1
+    return out[:nbytes]
+
+
+def sae_pwe(pw, a, b):
+    hi, lo = (a, b) if a > b else (b, a)
+    found = None
+    for counter in range(1, 41):  # all 40 rounds, whatever is found
+        seed = hmac.new(hi + lo, pw + bytes([counter]), hashlib.sha256).digest()
+        x = int.from_bytes(kdf256(seed, b"SAE Hunting and Pecking", P.to_bytes(32, "big"), 32), "big")
+        if x >= P: continue
+        rhs = (x * x * x + A * x + B) % P
+        y = pow(rhs, (P + 1) // 4, P)
+        if y * y % P != rhs: continue
+        if (y & 1) != (seed[-1] & 1): y = P - y
+        if found is None: found = (x, y)
+    return found
+
+
+class Sae:
+    """The access point's side of one SAE exchange."""
+    def __init__(self, pw, own, peer):
+        self.pwe = sae_pwe(pw, own, peer)
+        while True:
+            self.rand, mask = 2 + int.from_bytes(os.urandom(40), "big") % (N - 2), 2 + int.from_bytes(os.urandom(40), "big") % (N - 2)
+            self.scalar = (self.rand + mask) % N
+            if self.scalar > 1: break
+        mx, my = pmul(mask, self.pwe)
+        self.element = (mx, (P - my) % P)
+        self.kck = self.pmk = self.peer = None
+
+    def enc(self, scalar, el):
+        return scalar.to_bytes(32, "big") + el[0].to_bytes(32, "big") + el[1].to_bytes(32, "big")
+
+    def commit(self):
+        return struct.pack("<H", 19) + self.enc(self.scalar, self.element)
+
+    def on_commit(self, f):
+        if len(f) < 98 or struct.unpack("<H", f[:2])[0] != 19: return "another group"
+        s = int.from_bytes(f[2:34], "big")
+        el = (int.from_bytes(f[34:66], "big"), int.from_bytes(f[66:98], "big"))
+        if not 1 < s < N: return "scalar out of range"
+        if not on_curve(el): return "element not on the curve"
+        if s == self.scalar or el == self.element: return "reflected commit"
+        k = pmul(self.rand, padd(pmul(s, self.pwe), el))
+        if k is None: return "no shared secret"
+        keyseed = hmac.new(b"\x00" * 32, k[0].to_bytes(32, "big"), hashlib.sha256).digest()
+        kp = kdf256(keyseed, b"SAE KCK and PMK", ((self.scalar + s) % N).to_bytes(32, "big"), 64)
+        self.kck, self.pmk, self.peer = kp[:32], kp[32:], (s, el)
+        return None
+
+    def confirm_ok(self, f):
+        sc = f[:2]
+        want = hmac.new(self.kck, sc + self.enc(*self.peer) + self.enc(self.scalar, self.element), hashlib.sha256).digest()
+        return len(f) >= 34 and hmac.compare_digest(want, f[2:34])
+
+    def confirm(self):
+        sc = struct.pack("<H", 1)
+        return sc + hmac.new(self.kck, sc + self.enc(self.scalar, self.element) + self.enc(*self.peer), hashlib.sha256).digest()
+
+
+def cmac(key, data):
+    c = CMAC(algorithms.AES(key)); c.update(data); return c.finalize()
+
+
+def ccmp_nonce(a2, pn, mgmt=False):
+    return (b"\x10" if mgmt else b"\x00") + a2 + pn.to_bytes(6, "big")
 
 
 def ccmp_aad(h):
-    fc0 = h[0] & 0x8F
+    # A data frame's subtype is masked; a management frame keeps it.
+    fc0 = h[0] & 0x8F if (h[0] >> 2) & 3 == 2 else h[0]
     fc1 = (h[1] & ~0x38 & 0xFF) | 0x40
     return bytes([fc0, fc1]) + h[4:22] + bytes([h[22] & 0x0F, 0])
 
@@ -58,7 +168,7 @@ def ccmp_seal(tk, keyid, pn, mpdu):
     h = bytearray(mpdu[:24]); h[1] |= 0x40
     p = pn.to_bytes(6, "little")
     hdr = bytes([p[0], p[1], 0, 0x20 | (keyid << 6), p[2], p[3], p[4], p[5]])
-    ct = AESCCM(tk, tag_length=8).encrypt(ccmp_nonce(bytes(h[10:16]), pn), mpdu[24:], ccmp_aad(bytes(h)))
+    ct = AESCCM(tk, tag_length=8).encrypt(ccmp_nonce(bytes(h[10:16]), pn, (h[0] >> 2) & 3 == 0), mpdu[24:], ccmp_aad(bytes(h)))
     return bytes(h) + hdr + ct
 
 
@@ -68,7 +178,7 @@ def ccmp_open(tk, mpdu):
         return None, 0
     pn = int.from_bytes(bytes([hdr[0], hdr[1], hdr[4], hdr[5], hdr[6], hdr[7]]), "little")
     try:
-        pt = AESCCM(tk, tag_length=8).decrypt(ccmp_nonce(mpdu[10:16], pn), mpdu[32:], ccmp_aad(mpdu[:24]))
+        pt = AESCCM(tk, tag_length=8).decrypt(ccmp_nonce(mpdu[10:16], pn, (mpdu[0] >> 2) & 3 == 0), mpdu[32:], ccmp_aad(mpdu[:24]))
     except Exception:
         return None, pn
     return pt, pn
@@ -93,9 +203,11 @@ def udp(src, dst, sport, dport, data):
 
 
 class Bss:
-    def __init__(self, ssid, bssid, channel, signal, psk):
+    def __init__(self, ssid, bssid, channel, signal, psk, sae=None):
         self.ssid, self.bssid, self.channel, self.signal = ssid, bssid, channel, signal
         self.pmk = hashlib.pbkdf2_hmac("sha1", psk, ssid, 4096, 32) if psk else None
+        self.sae_pw = sae
+        self.rsn = RSN_SAE if sae else RSN if psk else None
         self.seq = 0
 
     def hdr(self, subtype, da, flags=0, ty=0, a3=None):
@@ -103,10 +215,10 @@ class Bss:
         return bytes([ty << 2 | subtype << 4, flags]) + b"\x00\x00" + da + self.bssid + (a3 or self.bssid) + struct.pack("<H", self.seq << 4)
 
     def beacon_body(self):
-        cap = 0x0001 | (0x0010 if self.pmk else 0)
+        cap = 0x0001 | (0x0010 if self.rsn else 0)
         b = struct.pack("<QHH", int(time.monotonic() * 1e6), 100, cap)
         b += bytes([0, len(self.ssid)]) + self.ssid + bytes([1, 4, 0x82, 0x84, 0x8B, 0x96, 3, 1, self.channel])
-        if self.pmk: b += bytes([48, len(RSN)]) + RSN
+        if self.rsn: b += bytes([48, len(self.rsn)]) + self.rsn
         return b
 
 
@@ -117,14 +229,18 @@ class Ap:
         self.sock.settimeout(0.02)
         self.guest = ("127.0.0.1", guest)
         self.net = Bss(b"AuroraNet", bytes.fromhex("02a0ce000001"), 6, -42, psk)
+        self.wpa3 = Bss(b"AuroraNet6", bytes.fromhex("02a0ce000003"), 1, -48, None, sae=psk)
         self.cafe = Bss(b"AuroraCafe", bytes.fromhex("02a0ce000002"), 11, -67, None)
+        self.cur = self.net
         self.gtk = os.urandom(16)
+        self.igtk, self.ipn = os.urandom(16), 5
         self.reset()
         self.stats = {"data_in": 0, "data_out": 0, "bad_mic": 0, "replays": 0, "plain_refused": 0}
 
     def reset(self):
         self.sta, self.ptk, self.anonce, self.replay, self.installed = None, None, None, 0, False
-        self.pn, self.gpn, self.rx_pn = 0, 0, -1
+        self.pn, self.gpn, self.rx_pn, self.rx_mgmt_pn = 0, 0, -1, -1
+        self.sae, self.sae_pmk, self.forged = None, None, False
 
     # ------------------------------------------------------------------ the medium
     def air(self, bss, mpdu):
@@ -132,26 +248,30 @@ class Ap:
         self.sock.sendto(f, self.guest)
 
     def beacons(self):
-        for b in (self.net, self.cafe):
+        for b in (self.net, self.wpa3, self.cafe):
             self.air(b, b.hdr(8, BCAST) + b.beacon_body())
 
     # ------------------------------------------------------------------ data to the station
     def to_sta(self, da, sa, ethertype, payload):
-        mpdu = self.net.hdr(0, da, flags=0x02, ty=2, a3=sa) + b"\xaa\xaa\x03\x00\x00\x00" + struct.pack("!H", ethertype) + payload
+        mpdu = self.cur.hdr(0, da, flags=0x02, ty=2, a3=sa) + b"\xaa\xaa\x03\x00\x00\x00" + struct.pack("!H", ethertype) + payload
         if self.installed:
             if da[0] & 1:
                 self.gpn += 1; mpdu = ccmp_seal(self.gtk, 1, self.gpn, mpdu)
             else:
                 self.pn += 1; mpdu = ccmp_seal(self.ptk[32:48], 0, self.pn, mpdu)
             self.stats["data_out"] += 1
-        self.air(self.net, mpdu)
+        self.air(self.cur, mpdu)
 
     def eapol(self, info, replay, nonce, data=b"", mic=True):
         body = struct.pack("!BHHQ", 2, info, 16, replay) + nonce + b"\x00" * 16 + b"\x00" * 8 + b"\x00" * 8 + b"\x00" * 16 + struct.pack("!H", len(data)) + data
         frame = bytearray(struct.pack("!BBH", 2, 3, len(body)) + body)
         if mic:
-            frame[81:97] = hmac.new(self.ptk[:16], bytes(frame), hashlib.sha1).digest()[:16]
-        self.to_sta(self.sta, self.net.bssid, 0x888E, bytes(frame))
+            frame[81:97] = self.mic(self.ptk[:16], bytes(frame))
+        self.to_sta(self.sta, self.cur.bssid, 0x888E, bytes(frame))
+
+    def mic(self, kck, frame):
+        # WPA3 (AKM 8): AES-128-CMAC; WPA2: HMAC-SHA1-128.
+        return cmac(kck, frame) if self.cur.sae_pw else hmac.new(kck, frame, hashlib.sha1).digest()[:16]
 
     # ------------------------------------------------------------------ frames from the station
     def heard(self, f):
@@ -164,35 +284,57 @@ class Ap:
         if ty == 0 and sub == 4:  # probe request
             ssid = b""
             if len(body) >= 2 and body[0] == 0: ssid = body[2:2 + body[1]]
-            for b in (self.net, self.cafe):
+            for b in (self.net, self.wpa3, self.cafe):
                 if ssid in (b"", b.ssid):
                     self.air(b, b.hdr(5, a2) + b.beacon_body())
             say(f"probe request from {mac(a2)}" + (f" for '{ssid.decode(errors='replace')}'" if ssid else " (any network)"))
             return
-        if a1 != self.net.bssid:
+        bss = next((b for b in (self.net, self.wpa3) if b.bssid == a1), None)
+        if bss is None:
             return
         if ty == 0 and sub == 11:  # authentication
             alg, n, st = struct.unpack("<HHH", body[:6])
-            if alg == 0 and n == 1:
-                self.reset(); self.sta = a2
-                self.air(self.net, self.net.hdr(11, a2) + struct.pack("<HHH", 0, 2, 0))
+            if bss is self.net and alg == 0 and n == 1:
+                self.reset(); self.cur = bss; self.sta = a2
+                self.air(bss, bss.hdr(11, a2) + struct.pack("<HHH", 0, 2, 0))
                 say(f"authenticated {mac(a2)} (open system)")
-        elif ty == 0 and sub == 0 and a2 == self.sta:  # association request
+            elif bss is self.wpa3 and alg == 3:
+                self.sae_frame(bss, a2, n, st, body[6:])
+            elif bss is self.wpa3:
+                self.air(bss, bss.hdr(11, a2) + struct.pack("<HHH", alg, 2, 13))
+                say(f"authentication from {mac(a2)} refused: AuroraNet6 takes SAE only")
+            return
+        if bss is not self.cur:
+            return
+        if ty == 0 and sub == 0 and a2 == self.sta:  # association request
             ies, rsn, i = body[4:], None, 0
             while i + 2 <= len(ies):
                 if ies[i] == 48: rsn = ies[i + 2:i + 2 + ies[i + 1]]
                 i += 2 + ies[i + 1]
-            if rsn != RSN:
-                self.air(self.net, self.net.hdr(1, a2) + struct.pack("<HHH", 0x11, 43, 0))
-                say(f"association from {mac(a2)} refused: RSN element does not ask for WPA2-PSK with CCMP")
+            if bss is self.wpa3 and self.sae_pmk is None:
+                self.air(bss, bss.hdr(1, a2) + struct.pack("<HHH", 0x11, 1, 0))
+                say(f"association from {mac(a2)} refused: not authenticated with SAE")
                 return
-            self.air(self.net, self.net.hdr(1, a2) + struct.pack("<HHH", 0x11, 0, 0xC001))
+            if rsn != bss.rsn:
+                self.air(bss, bss.hdr(1, a2) + struct.pack("<HHH", 0x11, 43, 0))
+                say(f"association from {mac(a2)} refused: RSN element does not ask for {'SAE with CCMP and protected management frames' if bss.sae_pw else 'WPA2-PSK with CCMP'}")
+                return
+            self.air(bss, bss.hdr(1, a2) + struct.pack("<HHH", 0x11, 0, 0xC001))
             say(f"associated {mac(a2)}, association id 1")
             self.anonce, self.replay = os.urandom(32), 1
-            self.eapol(0x008A, self.replay, self.anonce, mic=False)
+            self.eapol(0x0088 if bss.sae_pw else 0x008A, self.replay, self.anonce, mic=False)
             say("handshake: message 1 sent")
         elif ty == 0 and sub in (10, 12) and a2 == self.sta:
-            say(f"{'deauthentication' if sub == 12 else 'disassociation'} from {mac(a2)}, reason {struct.unpack('<H', body[:2])[0]}; "
+            prot = ""
+            if self.installed and bss.sae_pw:
+                # Management frame protection: the station's must be protected with the pairwise key.
+                if not flags & 0x40:
+                    say(f"unprotected {'deauthentication' if sub == 12 else 'disassociation'} claiming to be from {mac(a2)} ignored"); return
+                pt, pn = ccmp_open(self.ptk[32:48], m)
+                if pt is None or pn <= self.rx_mgmt_pn:
+                    say("protected management frame failed its CCMP check or was replayed; ignored"); return
+                self.rx_mgmt_pn, body, prot = pn, pt, " (protected)"
+            say(f"{'deauthentication' if sub == 12 else 'disassociation'}{prot} from {mac(a2)}, reason {struct.unpack('<H', body[:2])[0]}; "
                 f"{self.stats['data_in']} data frame(s) in, {self.stats['data_out']} out")
             self.reset()
         elif ty == 2 and flags & 0x01 and a2 == self.sta:
@@ -214,6 +356,28 @@ class Ap:
                 self.stats["data_in"] += 1
                 self.network(a3, et, payload)
 
+    def sae_frame(self, bss, sta, n, status, f):
+        if n == 1 and self.sae and sta == self.sta and self.sae_pmk is None and f == self.sae.peer_commit:
+            # The station sent its commit again (ours was slow to come): send ours again, unchanged (12.4.8.6.4).
+            self.air(bss, bss.hdr(11, sta) + struct.pack("<HHH", 3, 1, 0) + self.sae.commit())
+            say(f"sae: the same commit again from {mac(sta)}; ours sent again")
+        elif n == 1:
+            self.reset(); self.cur = bss; self.sta = sta
+            self.sae = Sae(bss.sae_pw, bss.bssid, sta)
+            self.sae.peer_commit = f
+            why = self.sae.on_commit(f)
+            if why:
+                self.air(bss, bss.hdr(11, sta) + struct.pack("<HHH", 3, 1, 1))
+                say(f"sae: commit from {mac(sta)} refused: {why}"); self.sae = None; return
+            self.air(bss, bss.hdr(11, sta) + struct.pack("<HHH", 3, 1, 0) + self.sae.commit())
+            say(f"sae: commit from {mac(sta)} checked; ours sent")
+        elif n == 2 and self.sae and sta == self.sta:
+            if not self.sae.confirm_ok(f):
+                say(f"sae: confirm from {mac(sta)} did not check (wrong password); no answer"); self.sae = None; return
+            self.air(bss, bss.hdr(11, sta) + struct.pack("<HHH", 3, 2, 0) + self.sae.confirm())
+            self.sae_pmk = self.sae.pmk
+            say(f"sae: authenticated {mac(sta)} (WPA3-Personal; fresh PMK)")
+
     def handshake(self, k):
         info, replay = struct.unpack("!H", k[5:7])[0], struct.unpack("!Q", k[9:17])[0]
         mic, dlen = k[81:97], struct.unpack("!H", k[97:99])[0]
@@ -221,29 +385,34 @@ class Ap:
         if replay != self.replay: say("handshake: stale replay counter"); return
         if dlen:  # message 2
             snonce = k[17:49]
-            a, b = sorted([self.net.bssid, self.sta]); n1, n2 = sorted([self.anonce, snonce])
-            ptk = prf(self.net.pmk, b"Pairwise key expansion", a + b + n1 + n2, 48)
-            if not hmac.compare_digest(hmac.new(ptk[:16], zeroed, hashlib.sha1).digest()[:16], mic):
+            bss = self.cur
+            a, b = sorted([bss.bssid, self.sta]); n1, n2 = sorted([self.anonce, snonce])
+            if bss.sae_pw: ptk = kdf256(self.sae_pmk, b"Pairwise key expansion", a + b + n1 + n2, 48)
+            else: ptk = prf(bss.pmk, b"Pairwise key expansion", a + b + n1 + n2, 48)
+            if not hmac.compare_digest(self.mic(ptk[:16], zeroed), mic):
                 say("handshake: message 2 failed its MIC check (wrong passphrase); no message 3")
                 return
             self.ptk = ptk
-            kd = bytes([48, len(RSN)]) + RSN + bytes([0xDD, 22]) + OUI + bytes([1, 1, 0]) + self.gtk
+            kd = bytes([48, len(bss.rsn)]) + bss.rsn + bytes([0xDD, 22]) + OUI + bytes([1, 1, 0]) + self.gtk
+            if bss.sae_pw:  # the integrity group key for protected management frames: key id 4, the last IPN used
+                kd += bytes([0xDD, 28]) + OUI + bytes([9]) + struct.pack("<H", 4) + self.ipn.to_bytes(6, "little") + self.igtk
             kd += b"\xdd" + b"\x00" * ((8 - (len(kd) + 1) % 8) % 8)
             self.replay += 1
-            self.eapol(0x13CA, self.replay, self.anonce, aes_key_wrap(ptk[16:32], kd))
-            say("handshake: message 2 checked; message 3 sent with the group key")
+            self.eapol(0x13C8 if bss.sae_pw else 0x13CA, self.replay, self.anonce, aes_key_wrap(ptk[16:32], kd))
+            say("handshake: message 2 checked; message 3 sent with the group key" + (" and the integrity group key" if bss.sae_pw else ""))
         else:  # message 4
-            if not hmac.compare_digest(hmac.new(self.ptk[:16], zeroed, hashlib.sha1).digest()[:16], mic):
+            if not hmac.compare_digest(self.mic(self.ptk[:16], zeroed), mic):
                 say("handshake: message 4 failed its MIC check"); return
             self.installed = True
-            say(f"handshake complete with {mac(self.sta)}: pairwise and group keys installed (CCMP)")
+            say(f"handshake complete with {mac(self.sta)} on {self.cur.ssid.decode()}: pairwise and group keys installed (CCMP"
+                + (", protected management frames)" if self.cur.sae_pw else ")"))
 
     # ------------------------------------------------------------------ the network behind the access point
     def network(self, da, et, p):
         sta = self.sta
         if et == 0x0806 and len(p) >= 28 and p[6:8] == b"\x00\x01" and p[24:28] == NET:
-            reply = p[:6] + b"\x00\x02" + self.net.bssid + NET + p[8:14] + p[14:18]
-            self.to_sta(sta, self.net.bssid, 0x0806, reply)
+            reply = p[:6] + b"\x00\x02" + self.cur.bssid + NET + p[8:14] + p[14:18]
+            self.to_sta(sta, self.cur.bssid, 0x0806, reply)
             say(f"arp: told {mac(sta)} that 10.42.0.1 is here")
         elif et == 0x0800 and len(p) >= 20:
             ihl, proto, src, dst = (p[0] & 15) * 4, p[9], p[12:16], p[16:20]
@@ -253,12 +422,18 @@ class Ap:
                 data = t[8:]
                 if dport == 67: self.dhcp(data)
                 elif dport == 7 and dst == NET:
-                    self.to_sta(sta, self.net.bssid, 0x0800, ipv4(NET, src, 17, udp(NET, src, 7, sport, data)))
+                    self.to_sta(sta, self.cur.bssid, 0x0800, ipv4(NET, src, 17, udp(NET, src, 7, sport, data)))
                     say(f"udp echo: {len(data)} byte(s) from {'.'.join(map(str, src))} sent back")
             elif proto == 1 and dst == NET and len(t) >= 8 and t[0] == 8:
+                if self.cur.sae_pw and not self.forged:
+                    # An attacker's deauthentication: unprotected, with the access point's address. A WPA3 station
+                    # must ignore it; the ping answered next shows it did.
+                    self.forged = True
+                    self.air(self.cur, self.cur.hdr(12, sta) + struct.pack("<H", 7))
+                    say(f"sent a forged (unprotected) deauthentication to {mac(sta)}")
                 r = b"\x00\x00\x00\x00" + t[4:]
                 r = r[:2] + struct.pack("!H", csum(r)) + r[4:]
-                self.to_sta(sta, self.net.bssid, 0x0800, ipv4(NET, src, 1, r))
+                self.to_sta(sta, self.cur.bssid, 0x0800, ipv4(NET, src, 1, r))
                 say(f"icmp: echo request from {'.'.join(map(str, src))} answered")
 
     def dhcp(self, d):
@@ -275,12 +450,12 @@ class Ap:
         r += b"\x63\x82\x53\x63" + bytes([53, 1, answer, 54, 4]) + NET + bytes([51, 4]) + struct.pack("!I", 3600)
         r += bytes([1, 4, 255, 255, 255, 0, 3, 4]) + NET + bytes([6, 4]) + NET + b"\xff"
         # Broadcast: the station has no address yet, and this exercises the group key.
-        self.to_sta(BCAST, self.net.bssid, 0x0800, ipv4(NET, b"\xff" * 4, 17, udp(NET, b"\xff" * 4, 67, 68, r)))
+        self.to_sta(BCAST, self.cur.bssid, 0x0800, ipv4(NET, b"\xff" * 4, 17, udp(NET, b"\xff" * 4, 67, 68, r)))
         say(f"dhcp: {'offer' if answer == 2 else 'ack'} of 10.42.0.23 to {mac(chaddr)} (broadcast, group key)")
 
     def run(self, seconds):
         end, next_beacon = time.monotonic() + seconds, 0
-        say(f"up: AuroraNet (WPA2-Personal, channel 6) and AuroraCafe (open, channel 11), guest at udp {self.guest[1]}")
+        say(f"up: AuroraNet (WPA2-Personal, channel 6), AuroraNet6 (WPA3-Personal, channel 1) and AuroraCafe (open, channel 11), guest at udp {self.guest[1]}")
         while time.monotonic() < end:
             now = time.monotonic()
             if now >= next_beacon:

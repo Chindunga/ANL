@@ -72,6 +72,37 @@ pub fn eapol_mic(kck: &[u8; 16], frame: &[u8]) -> [u8; 16] {
     m
 }
 
+/// The pairwise transient key of an SAE (WPA3-Personal) association: the SHA-256 KDF over the same addresses and
+/// nonces, lower first, 384 bits.
+pub fn ptk_sha256(pmk: &[u8; 32], aa: &Mac, spa: &Mac, anonce: &[u8; 32], snonce: &[u8; 32]) -> Ptk {
+    let mut data = [0u8; 76];
+    let (lo, hi) = if aa < spa { (aa, spa) } else { (spa, aa) };
+    data[..6].copy_from_slice(lo);
+    data[6..12].copy_from_slice(hi);
+    let (lo, hi) = if anonce < snonce { (anonce, snonce) } else { (snonce, anonce) };
+    data[12..44].copy_from_slice(lo);
+    data[44..76].copy_from_slice(hi);
+    let mut out = [0u8; 48];
+    crate::sae::kdf_sha256(pmk, b"Pairwise key expansion", &data, &mut out);
+    let mut p = Ptk { kck: [0; 16], kek: [0; 16], tk: [0; 16] };
+    p.kck.copy_from_slice(&out[..16]);
+    p.kek.copy_from_slice(&out[16..32]);
+    p.tk.copy_from_slice(&out[32..48]);
+    out.zeroize();
+    p
+}
+
+/// AES-128-CMAC.
+pub fn cmac(key: &[u8; 16], parts: &[&[u8]]) -> [u8; 16] {
+    let mut m = <cmac::Cmac<Aes128> as cmac::Mac>::new_from_slice(key).expect("16-byte key");
+    for p in parts { cmac::Mac::update(&mut m, p); }
+    cmac::Mac::finalize(m).into_bytes().into()
+}
+
+/// The EAPOL-Key MIC of an SAE association (key descriptor version 0, AKM 8): AES-128-CMAC over the frame, MIC
+/// zeroed.
+pub fn eapol_mic_cmac(kck: &[u8; 16], frame: &[u8]) -> [u8; 16] { cmac(kck, &[frame]) }
+
 /// Constant-time comparison.
 pub fn same(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0 }
 
@@ -98,18 +129,21 @@ pub const CCMP_HDR: usize = 8;
 pub const CCMP_MIC: usize = 8;
 
 /// The CCM nonce: priority 0 (no QoS), the transmitter address, the packet number high byte first.
-fn nonce(a2: &Mac, pn: u64) -> [u8; 13] {
+fn nonce(a2: &Mac, pn: u64, mgmt: bool) -> [u8; 13] {
     let mut n = [0u8; 13];
+    // Protected management frames set the management bit of the nonce flags (802.11w).
+    if mgmt { n[0] = 0x10; }
     n[1..7].copy_from_slice(a2);
     n[7..13].copy_from_slice(&pn.to_be_bytes()[2..8]);
     n
 }
 
-/// The additional authenticated data of a three-address data frame: the frame control with subtype, retry, power
-/// management and more-data masked and protected set; the addresses; the fragment number alone.
+/// The additional authenticated data of a three-address frame: the frame control with retry, power management
+/// and more-data masked and protected set (a data frame's subtype masked too; a management frame keeps its
+/// subtype); the addresses; the fragment number alone.
 fn aad(mpdu: &[u8]) -> [u8; 22] {
     let mut a = [0u8; 22];
-    a[0] = mpdu[0] & 0x8F;
+    a[0] = if (mpdu[0] >> 2) & 3 == T_DATA { mpdu[0] & 0x8F } else { mpdu[0] };
     a[1] = (mpdu[1] & !0x38) | F_PROTECTED;
     a[2..20].copy_from_slice(&mpdu[4..22]);
     a[20] = mpdu[22] & 0x0F;
@@ -118,7 +152,8 @@ fn aad(mpdu: &[u8]) -> [u8; 22] {
 
 /// Protects a data frame (header and plaintext body) with `tk`, packet number `pn` and key id `keyid`.
 pub fn ccmp_encrypt(tk: &[u8; 16], keyid: u8, pn: u64, mpdu: &[u8]) -> Option<Vec<u8>> {
-    if mpdu.len() < HDR_LEN || (mpdu[0] >> 2) & 3 != T_DATA { return None; }
+    let ty = (mpdu.first()? >> 2) & 3;
+    if mpdu.len() < HDR_LEN || (ty != T_DATA && ty != crate::frame::T_MGMT) { return None; }
     let mut out = Vec::with_capacity(mpdu.len() + CCMP_HDR + CCMP_MIC);
     out.extend_from_slice(&mpdu[..HDR_LEN]);
     out[1] |= F_PROTECTED;
@@ -126,7 +161,8 @@ pub fn ccmp_encrypt(tk: &[u8; 16], keyid: u8, pn: u64, mpdu: &[u8]) -> Option<Ve
     out.extend_from_slice(&[p[0], p[1], 0, 0x20 | (keyid & 3) << 6, p[2], p[3], p[4], p[5]]);
     let mut body = mpdu[HDR_LEN..].to_vec();
     let a2: Mac = mpdu[10..16].try_into().ok()?;
-    let tag = Ccmp::new(GenericArray::from_slice(tk)).encrypt_in_place_detached(GenericArray::from_slice(&nonce(&a2, pn)), &aad(&out), &mut body).ok()?;
+    let mgmt = ty == crate::frame::T_MGMT;
+    let tag = Ccmp::new(GenericArray::from_slice(tk)).encrypt_in_place_detached(GenericArray::from_slice(&nonce(&a2, pn, mgmt)), &aad(&out), &mut body).ok()?;
     out.extend_from_slice(&body);
     out.extend_from_slice(&tag);
     Some(out)
@@ -146,7 +182,8 @@ pub fn ccmp_decrypt(tk: &[u8; 16], mpdu: &[u8]) -> Option<Vec<u8>> {
     let a2: Mac = mpdu[10..16].try_into().ok()?;
     let (body, tag) = mpdu[HDR_LEN + CCMP_HDR..].split_at(mpdu.len() - HDR_LEN - CCMP_HDR - CCMP_MIC);
     let mut plain = body.to_vec();
-    Ccmp::new(GenericArray::from_slice(tk)).decrypt_in_place_detached(GenericArray::from_slice(&nonce(&a2, pn)), &aad(mpdu), &mut plain, GenericArray::from_slice(tag)).ok()?;
+    let mgmt = (mpdu[0] >> 2) & 3 == crate::frame::T_MGMT;
+    Ccmp::new(GenericArray::from_slice(tk)).decrypt_in_place_detached(GenericArray::from_slice(&nonce(&a2, pn, mgmt)), &aad(mpdu), &mut plain, GenericArray::from_slice(tag)).ok()?;
     let mut out = Vec::with_capacity(HDR_LEN + plain.len());
     out.extend_from_slice(&mpdu[..HDR_LEN]);
     out[1] &= !F_PROTECTED;
@@ -164,6 +201,42 @@ impl Replay {
         self.last = Some(pn);
         true
     }
+}
+
+/// The management MIC element (MME, id 76) of a group-addressed management frame: key id 4 or 5, a 48-bit
+/// packet number, and the first 8 bytes of AES-128-CMAC over the masked frame control, the addresses and the body
+/// with the MIC zeroed (BIP-CMAC-128). Returns the key id and packet number when the MIC checks with `igtk`.
+pub fn bip_check(igtk: &[u8; 16], keyid: u16, mpdu: &[u8]) -> Option<u64> {
+    if mpdu.len() < HDR_LEN + 18 { return None; }
+    let mme = &mpdu[mpdu.len() - 18..];
+    if mme[0] != 76 || mme[1] != 16 || u16::from_le_bytes([mme[2], mme[3]]) != keyid { return None; }
+    let pn = u64::from_le_bytes([mme[4], mme[5], mme[6], mme[7], mme[8], mme[9], 0, 0]);
+    let mut aad = [0u8; 20];
+    aad[0] = mpdu[0];
+    aad[1] = mpdu[1] & !0x38;
+    aad[2..20].copy_from_slice(&mpdu[4..22]);
+    let mut body = mpdu[24..].to_vec();
+    let n = body.len();
+    body[n - 8..].fill(0);
+    let mic = cmac(igtk, &[&aad, &body]);
+    same(&mic[..8], &mme[10..18]).then_some(pn)
+}
+
+/// Adds the MME to a group-addressed management frame (the access point's side; tests).
+pub fn bip_protect(igtk: &[u8; 16], keyid: u16, pn: u64, mpdu: &[u8]) -> Vec<u8> {
+    let mut f = mpdu.to_vec();
+    f.extend_from_slice(&[76, 16]);
+    f.extend_from_slice(&keyid.to_le_bytes());
+    f.extend_from_slice(&pn.to_le_bytes()[..6]);
+    f.extend_from_slice(&[0; 8]);
+    let mut aad = [0u8; 20];
+    aad[0] = f[0];
+    aad[1] = f[1] & !0x38;
+    aad[2..20].copy_from_slice(&f[4..22]);
+    let mic = cmac(igtk, &[&aad, &f[24..]]);
+    let n = f.len();
+    f[n - 8..].copy_from_slice(&mic[..8]);
+    f
 }
 
 /// True for a data frame header with the protected bit.

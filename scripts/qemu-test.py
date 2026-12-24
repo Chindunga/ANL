@@ -4795,9 +4795,10 @@ def wifi_smoke():
         signin(q)
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
         q.run("net wifi", r"out:   wifi: radio off")
-        # Both networks are heard, the stronger first.
-        n = q.mark(); q.run("net wifi scan", r"out:   2 network\(s\):", 15)
+        # The three networks are heard, the strongest first.
+        n = q.mark(); q.run("net wifi scan", r"out:   3 network\(s\):", 15)
         require(r"out:   AuroraNet\s+02:a0:ce:00:00:01\s+6\s+-42\s+WPA2-Personal", n, 10)
+        require(r"out:   AuroraNet6\s+02:a0:ce:00:00:03\s+1\s+-48\s+WPA3-Personal", n, 10)
         require(r"out:   AuroraCafe\s+02:a0:ce:00:00:02\s+11\s+-67\s+open", n, 10)
         if not ap_said(r"probe request from [0-9a-f:]{17} \(any network\)"): failures.append("wifi: the access point saw no probe request")
         # A wrong passphrase: the access point finds message 2's MIC wrong and sends no message 3; the guest gives up.
@@ -4809,7 +4810,7 @@ def wifi_smoke():
         require(r"wifi: joined 'AuroraNet' \(WPA2-Personal: 4-way handshake done, CCMP keys installed; wifiproto in netd\), channel 6, -42 dBm, association id 1", n, 10)
         require(r"\[ ok \] wifi: 1 remembered network\(s\) saved to /etc/aura/wifi", n, 10)
         q.run("read /etc/aura/wifi", r"out: [^\n]*(denied|refused|permission|not allowed|no such)")
-        if not ap_said(r"handshake complete with [0-9a-f:]{17}: pairwise and group keys installed"): failures.append("wifi: the access point did not finish the handshake")
+        if not ap_said(r"handshake complete with [0-9a-f:]{17} on AuroraNet: pairwise and group keys installed"): failures.append("wifi: the access point did not finish the handshake")
         require(r"dhcp: lease 10\.42\.0\.23/24 from 10\.42\.0\.1, router 10\.42\.0\.1", n, 30)
         if not ap_said(r"dhcp: ack of 10\.42\.0\.23 to [0-9a-f:]{17} \(broadcast, group key\)"): failures.append("wifi: the access point gave no lease")
         q.run("net ping 10.42.0.1", r"out:   reply from 10\.42\.0\.1: seq 3", 15)
@@ -4837,28 +4838,50 @@ def wifi_smoke():
         q.run("net wifi known", r"out:   AuroraNet\s+WPA2-Personal")
         q.run("net wifi", r"1 remembered \(not joined by itself until the next join\)")
         # The desktop's Wi-Fi menu (signal icon on the bar): a remembered network joins with a click, no passphrase.
-        WIFI_ICON, ROW0, ROW2 = (1177, 16), (1100, 107), (1100, 183)
-        n = q.mark(); q.click(*WIFI_ICON); require(r"wifi menu: open, 2 network\(s\)", n, 15)
+        # Rows: AuroraNet, AuroraNet6, AuroraCafe, then Disconnect while connected.
+        WIFI_ICON, ROW0, ROW_DISCONNECT = (1177, 16), (1100, 107), (1100, 221)
+        n = q.mark(); q.click(*WIFI_ICON); require(r"wifi menu: open, 3 network\(s\)", n, 15)
         n = q.mark(); q.click(*ROW0); require(r"wifi menu: joined 'AuroraNet'", n, 20)
         require(r"wifi: joined 'AuroraNet' \(WPA2-Personal: 4-way handshake done", n, 10)
         time.sleep(1); q.shot("wifi-menu-connected")
-        n = q.mark(); q.click(*ROW2); require(r"wifi menu: disconnect \(left the network\)", n, 10)
+        n = q.mark(); q.click(*ROW_DISCONNECT); require(r"wifi menu: disconnect \(left the network\)", n, 10)
         require(r"wifi: left 'AuroraNet'", n, 10)
         n = q.mark(); q.click(600, 500); require(r"wifi menu: closed", n, 10)   # a click outside closes it; the Terminal keeps the keys
         # By keyboard, with the screen reader: rows are said with their state, Down moves, Escape closes.
         q.run("a11y reader on", r"reader: Screen reader on")
-        n = q.mark(); q.click(*WIFI_ICON); require(r"reader: AuroraNet, [^\n]*secure, saved[^\n]*1 of 2", n, 15)
-        n = q.mark(); q.mon("sendkey down", 0.3); require(r"reader: AuroraCafe, [^\n]*open[^\n]*2 of 2", n, 10)
+        n = q.mark(); q.click(*WIFI_ICON); require(r"reader: AuroraNet, [^\n]*secure, saved[^\n]*1 of 3", n, 15)
+        n = q.mark(); q.mon("sendkey down", 0.3); require(r"reader: AuroraNet6, [^\n]*secure[^\n]*2 of 3", n, 10)
         n = q.mark(); q.mon("sendkey esc", 0.3); require(r"wifi menu: closed", n, 10)
         q.run("a11y reader off", r"reader: Screen reader off")
+        # WPA3-Personal: SAE (the passphrase never crosses the air), then protected management frames. A wrong
+        # passphrase: the access point's check of our confirm fails and it stays silent; the guest gives up.
+        n = q.mark(); q.run("net wifi join AuroraNet6 wrong-passphrase", r"net wifi: the SAE exchange did not finish \(wrong passphrase\?\)", 20)
+        if not ap_said(r"sae: confirm from [0-9a-f:]{17} did not check \(wrong password\)"): failures.append("wifi: the access point did not refuse the wrong WPA3 passphrase")
+        n = q.mark(); q.run(f"net wifi join AuroraNet6 {passphrase}", r"out:   wifi: connected to 'AuroraNet6' \(WPA3-Personal, CCMP, protected management frames\), bssid 02:a0:ce:00:00:03, channel 1", 20)
+        require(r"wifi: joined 'AuroraNet6' \(WPA3-Personal: SAE and 4-way handshake done, CCMP keys installed, management frames protected", n, 10)
+        require(r"\[ ok \] wifi: 2 remembered network\(s\) saved to /etc/aura/wifi", n, 10)
+        if not ap_said(r"sae: authenticated [0-9a-f:]{17} \(WPA3-Personal; fresh PMK\)"): failures.append("wifi: the access point did not authenticate the station with SAE")
+        if not ap_said(r"handshake complete with [0-9a-f:]{17} on AuroraNet6: [^\n]*protected management frames"): failures.append("wifi: the WPA3 handshake did not finish at the access point")
+        require(r"dhcp: lease 10\.42\.0\.23/24 from 10\.42\.0\.1", n, 30)
+        # The access point forges an unprotected deauthentication before its first answer: the station ignores it.
+        q.run("net ping 10.42.0.1", r"out:   reply from 10\.42\.0\.1: seq 3", 15)
+        if not ap_said(r"sent a forged \(unprotected\) deauthentication"): failures.append("wifi: the access point sent no forged deauthentication")
+        n = q.mark(); q.run("net wifi", r"out:   wifi: connected to 'AuroraNet6'")
+        m = require(r"out:   wifi: (\d+) data frame\(s\) sent, (\d+) received, (\d+) dropped", n, 10)
+        if int(m.group(3)) < 1: failures.append("wifi: the forged deauthentication was not counted as dropped")
+        if re.search(r"wifi: left 'AuroraNet6'|wifi: [^\n]*AuroraNet6[^\n]*ended the connection", log()[n:]): failures.append("wifi: a forged deauthentication ended the WPA3 connection")
+        q.run("net wifi known", r"out:   AuroraNet6\s+WPA3-Personal")
+        n = q.mark(); q.run("net wifi leave", r"out:   wifi: left the network")
+        if not ap_said(r"deauthentication \(protected\) from [0-9a-f:]{17}, reason 3"): failures.append("wifi: the station's deauthentication on WPA3 was not protected")
         # The passphrase never reaches the log (the join lines are traced as "[arguments hidden]").
         if passphrase in log() or "wrong-passphrase" in log(): failures.append("wifi: a passphrase appears in the serial log")
         pmk = hashlib.pbkdf2_hmac("sha1", passphrase.encode(), b"AuroraNet", 4096, 32).hex()
         if pmk in log(): failures.append("wifi: the PMK appears in the serial log")
+        if passphrase.encode().hex() in log(): failures.append("wifi: the stored WPA3 passphrase (hex) appears in the serial log")
         # A restart: the remembered network is joined by netd on its own, and DHCP follows.
         q.quit()
         q = Qemu("wifi-2", DISK=disk, NETDEV=netdev)
-        require(r"\[ ok \] wifi: 1 remembered network\(s\) loaded from /etc/aura/wifi", 0, 240)
+        require(r"\[ ok \] wifi: 2 remembered network\(s\) loaded from /etc/aura/wifi", 0, 240)
         n = require(r"wifi: joined 'AuroraNet' \(WPA2-Personal: [^\n]*by itself \(a remembered network\)", 0, 120).start()
         require(r"dhcp: lease 10\.42\.0\.23/24 from 10\.42\.0\.1", n, 30)
         require(r"frame: [^\n]*locked=true", 0, 240)
@@ -4866,14 +4889,19 @@ def wifi_smoke():
         signin(q)
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
         q.run("net ping 10.42.0.1", r"out:   reply from 10\.42\.0\.1: seq 3", 15)
-        # Forgetting the network in use leaves it, and the file is rewritten.
+        # Forgetting the network in use leaves it, and the file is rewritten. netd then joins the other remembered
+        # network by itself: WPA3, with its stored passphrase (SAE makes a fresh PMK each time).
         n = q.mark(); q.run("net wifi forget AuroraNet", r"out:   wifi: forgot 'AuroraNet'")
         require(r"wifi: left 'AuroraNet'", n, 10)
+        require(r"\[ ok \] wifi: 1 remembered network\(s\) saved to /etc/aura/wifi", n, 10)
+        require(r"wifi: joined 'AuroraNet6' \(WPA3-Personal: [^\n]*by itself \(a remembered network\)", n, 60)
+        n = q.mark(); q.run("net wifi forget AuroraNet6", r"out:   wifi: forgot 'AuroraNet6'")
+        require(r"wifi: left 'AuroraNet6'", n, 10)
         require(r"\[ ok \] wifi: 0 remembered network\(s\) saved to /etc/aura/wifi", n, 10)
         q.run("net wifi known", r"out:   no remembered networks")
         q.run("net wifi forget AuroraNet", r"is not remembered")
         # A network not remembered: the menu asks for its passphrase (dots on screen), Enter joins.
-        n = q.mark(); q.click(*WIFI_ICON); require(r"wifi menu: open, 2 network\(s\)", n, 15)
+        n = q.mark(); q.click(*WIFI_ICON); require(r"wifi menu: open, 3 network\(s\)", n, 15)
         n = q.mark(); q.click(*ROW0); require(r"wifi menu: asking for the passphrase of 'AuroraNet'", n, 10)
         q.type("wrong-passphrase")
         require(r"wifi menu: could not join 'AuroraNet': the 4-way handshake did not finish", n, 20)

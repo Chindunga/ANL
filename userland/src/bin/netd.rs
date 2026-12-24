@@ -1082,6 +1082,13 @@ fn fresh_keys() -> wgproto::Fresh {
     let _ = random(&mut b);
     wgproto::Fresh { ephemeral: b[..32].try_into().unwrap(), index: u32::from_le_bytes(b[32..].try_into().unwrap()) }
 }
+/// Random bytes for a Wi-Fi join: the handshake's SNonce and, for SAE, 64 secret bytes.
+fn fresh() -> wifiproto::sta::Fresh {
+    let mut f = wifiproto::sta::Fresh { snonce: [0; 32], secret: [0; 64] };
+    let _ = random(&mut f.snonce);
+    let _ = random(&mut f.secret);
+    f
+}
 /// The wall clock for handshake timestamps (TAI64N): Unix seconds and the milliseconds of uptime past them.
 fn tai64n() -> (u64, u32) { let (ms, secs) = clock_page().unwrap_or((uptime_ms(), 0)); (secs, (ms % 1000) as u32 * 1_000_000) }
 
@@ -1310,7 +1317,7 @@ struct Radio {
     joined_at: u64,
     /// Remembered networks (`ipc::WIFI_KNOWN`) and auto-join: the next try, whether a scan for it is under way,
     /// whether the network being joined was picked by netd, and whether a `leave` paused it.
-    known: Vec<(Vec<u8>, Option<[u8; 32]>)>,
+    known: Vec<(Vec<u8>, wifiproto::sta::Cred)>,
     auto_at: u64, auto_phase: Auto, auto_join: bool, paused: bool,
 }
 
@@ -1322,7 +1329,7 @@ const AUTO_MS: u64 = 5_000;
 const AUTO_RETRY_MS: u64 = 30_000;
 
 impl Drop for Radio {
-    fn drop(&mut self) { for (_, p) in self.known.iter_mut() { if let Some(k) = p.as_mut() { k.iter_mut().for_each(|b| *b = 0); } } }
+    fn drop(&mut self) { self.known.clear(); } // each credential zeroes itself
 }
 
 fn printable(b: &[u8]) -> String { String::from_utf8_lossy(b).chars().map(|c| if c.is_control() { '?' } else { c }).collect() }
@@ -1401,7 +1408,9 @@ impl Net {
                 Event::Connected => {
                     r.joined_at = uptime_ms();
                     let b = r.sta.bss.as_ref().unwrap();
-                    let how = match b.security { wifiproto::frame::Security::Wpa2Psk => "WPA2-Personal: 4-way handshake done, CCMP keys installed", _ => "open, unencrypted" };
+                    let how = match b.security { wifiproto::frame::Security::Wpa2Psk => "WPA2-Personal: 4-way handshake done, CCMP keys installed",
+                        wifiproto::frame::Security::Wpa3Sae => "WPA3-Personal: SAE and 4-way handshake done, CCMP keys installed, management frames protected",
+                        _ => "open, unencrypted" };
                     let l = format!("wifi: joined '{}' ({}; wifiproto in netd), channel {}, {} dBm, association id {}{}", r.ssid, how, b.channel, b.signal, r.sta.aid,
                         if r.auto_join { ", by itself (a remembered network)" } else { "" });
                     self.event(l);
@@ -1442,12 +1451,11 @@ impl Net {
             Auto::Scanned => {
                 r.auto_phase = Auto::Wait;
                 r.auto_at = t + AUTO_MS;
-                let pick = r.known.iter().filter_map(|(ssid, pmk)| r.sta.best(ssid).map(|b| (b.signal, ssid.clone(), *pmk))).max_by_key(|x| x.0);
-                let Some((_, ssid, pmk)) = pick else { return };
-                let mut snonce = [0u8; 32];
-                let _ = random(&mut snonce);
+                let pick = r.known.iter().filter_map(|(ssid, c)| r.sta.best(ssid).map(|b| (b.signal, ssid.clone(), c.clone()))).max_by_key(|x| x.0);
+                let Some((_, ssid, cred)) = pick else { return };
+                let f = fresh();
                 r.failed = None;
-                match r.sta.join_with(&ssid, pmk, snonce, t) {
+                match r.sta.join_with(&ssid, cred, &f, t) {
                     Ok(out) => { r.ssid = printable(&ssid); r.auto_join = true; self.rings.air_outs(out); }
                     Err(why) => { r.auto_at = t + AUTO_RETRY_MS; let l = format!("wifi: remembered network '{}' not joined: {}", printable(&ssid), why); self.event(l); }
                 }
@@ -1467,7 +1475,11 @@ impl Net {
         let Some(r) = self.rings.radio.as_ref() else { return (0, String::from("wifi: radio off (no scan or join yet)")) };
         match r.sta.connected() {
             Some(b) => {
-                let sec = match b.security { wifiproto::frame::Security::Wpa2Psk => "WPA2-Personal, CCMP", _ => "open" };
+                let sec = match b.security {
+                    wifiproto::frame::Security::Wpa2Psk => "WPA2-Personal, CCMP",
+                    wifiproto::frame::Security::Wpa3Sae => "WPA3-Personal, CCMP, protected management frames",
+                    _ => "open",
+                };
                 (1, format!("wifi: connected to '{}' ({}), bssid {}, channel {}, {} dBm, association id {}, {} s\nwifi: {} data frame(s) sent, {} received, {} dropped; {} air frame(s) out, {} in",
                     printable(&b.ssid), sec, mac_str(&b.bssid), b.channel, b.signal, r.sta.aid, uptime_ms().saturating_sub(r.joined_at) / 1000,
                     r.sta.tx_data, r.sta.rx_data, r.sta.dropped, r.air_out, r.air_in))
@@ -1501,16 +1513,16 @@ impl Net {
                 let (ssid, pass) = (&payload[..at], &payload[at + 1..]);
                 if ssid.is_empty() || ssid.len() > 32 { return Err(String::from("a network name has 1 to 32 bytes")); }
                 if !self.rings.radio.as_ref().is_some_and(|r| r.sta.seen.iter().any(|s| s.bss.ssid == ssid)) { self.wifi_scan(); }
-                let mut snonce = [0u8; 32];
-                let _ = random(&mut snonce);
+                let f = fresh();
                 let r = self.radio();
                 r.failed = None;
                 let was = r.sta.connected().is_some();
-                // A remembered network comes with its PMK (0x01 and 32 bytes: never a passphrase, which is printable).
+                // A remembered WPA2 network comes with its PMK (0x01 and 32 bytes: never a passphrase, which is
+                // printable); a remembered WPA3 network with its passphrase, as typed.
                 let out = if pass.len() == 33 && pass[0] == 1 {
-                    r.sta.join_with(ssid, Some(pass[1..].try_into().unwrap()), snonce, uptime_ms())?
+                    r.sta.join_with(ssid, wifiproto::sta::Cred::Pmk(pass[1..].try_into().unwrap()), &f, uptime_ms())?
                 } else {
-                    r.sta.join(ssid, (!pass.is_empty()).then_some(pass), snonce, uptime_ms())?
+                    r.sta.join(ssid, (!pass.is_empty()).then_some(pass), &f, uptime_ms())?
                 };
                 // A join that starts ends a leave's pause; one refused at once (no such network) does not.
                 r.paused = false;
@@ -1526,12 +1538,16 @@ impl Net {
                 let r = self.rings.radio.as_ref().unwrap();
                 if let Some(f) = r.failed { return Err(String::from(f)); }
                 if done.is_none() || r.sta.connected().is_none() { return Err(String::from("no answer from the network")); }
-                // The PMK goes to the kernel, which remembers the network (never the passphrase).
-                let pmk = r.sta.pmk();
+                // What the kernel remembers: the PMK of WPA2 (never the passphrase), or, for WPA3, a 1 meaning "the
+                // passphrase you sent" (SAE needs it each time; netd does not send it back).
+                let (what, mut d) = match r.sta.credential() {
+                    Some(wifiproto::sta::Cred::Pmk(k)) => (32, k.to_vec()),
+                    Some(wifiproto::sta::Cred::Sae(_)) => (1, Vec::new()),
+                    _ => (0, Vec::new()),
+                };
                 let (k, t) = self.wifi_status();
-                let mut d = pmk.map_or(Vec::new(), |p| p.to_vec());
                 d.extend_from_slice(t.as_bytes());
-                Ok((k, if pmk.is_some() { 32 } else { 0 }, 0, d))
+                Ok((k, what, 0, d))
             }
             ipc::WIFI_LEAVE => {
                 let Some(r) = self.rings.radio.as_mut() else { return Ok((0, 0, 0, Vec::new())) };
@@ -1549,12 +1565,19 @@ impl Net {
                     let n = payload[at] as usize;
                     let ssid = payload.get(at + 1..at + 1 + n).ok_or_else(|| String::from("bad list"))?.to_vec();
                     at += 1 + n;
-                    let pmk = match payload.get(at) {
-                        Some(0) => { at += 1; None }
-                        Some(1) => { let k: [u8; 32] = payload.get(at + 1..at + 33).ok_or_else(|| String::from("bad list"))?.try_into().unwrap(); at += 33; Some(k) }
+                    use wifiproto::sta::Cred;
+                    let cred = match payload.get(at) {
+                        Some(0) => { at += 1; Cred::Open }
+                        Some(1) => { let k: [u8; 32] = payload.get(at + 1..at + 33).ok_or_else(|| String::from("bad list"))?.try_into().unwrap(); at += 33; Cred::Pmk(k) }
+                        Some(2) => {
+                            let n = *payload.get(at + 1).ok_or_else(|| String::from("bad list"))? as usize;
+                            let w = payload.get(at + 2..at + 2 + n).ok_or_else(|| String::from("bad list"))?.to_vec();
+                            at += 2 + n;
+                            Cred::Sae(w)
+                        }
                         _ => return Err(String::from("bad list")),
                     };
-                    if !ssid.is_empty() && ssid.len() <= 32 { known.push((ssid, pmk)); }
+                    if !ssid.is_empty() && ssid.len() <= 32 { known.push((ssid, cred)); }
                 }
                 let n = known.len();
                 let r = self.radio();

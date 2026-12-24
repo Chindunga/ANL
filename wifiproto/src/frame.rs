@@ -34,6 +34,12 @@ pub const IE_RSN: u8 = 48;
 /// Suite selectors (OUI 00-0F-AC).
 pub const SUITE_CCMP: [u8; 4] = [0x00, 0x0F, 0xAC, 4];
 pub const SUITE_PSK: [u8; 4] = [0x00, 0x0F, 0xAC, 2];
+pub const SUITE_SAE: [u8; 4] = [0x00, 0x0F, 0xAC, 8];
+/// Group management cipher of protected management frames: BIP-CMAC-128.
+pub const SUITE_BIP: [u8; 4] = [0x00, 0x0F, 0xAC, 6];
+/// RSN capabilities: management frame protection capable and required.
+pub const RSN_MFPC: u16 = 0x0080;
+pub const RSN_MFPR: u16 = 0x0040;
 
 /// LLC/SNAP header in front of an EtherType.
 pub const SNAP: [u8; 6] = [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00];
@@ -101,18 +107,37 @@ pub fn rsn_psk_ccmp() -> Vec<u8> {
     v
 }
 
+/// The RSN element a WPA3-Personal station offers and accepts: CCMP, SAE, management frame protection required,
+/// BIP-CMAC-128 for group-addressed management frames.
+pub fn rsn_sae_ccmp() -> Vec<u8> {
+    let mut v = Vec::with_capacity(26);
+    v.extend_from_slice(&1u16.to_le_bytes());
+    v.extend_from_slice(&SUITE_CCMP);
+    v.extend_from_slice(&1u16.to_le_bytes());
+    v.extend_from_slice(&SUITE_CCMP);
+    v.extend_from_slice(&1u16.to_le_bytes());
+    v.extend_from_slice(&SUITE_SAE);
+    v.extend_from_slice(&(RSN_MFPC | RSN_MFPR).to_le_bytes());
+    v.extend_from_slice(&0u16.to_le_bytes()); // no PMKIDs
+    v.extend_from_slice(&SUITE_BIP);
+    v
+}
+
 /// What a network asks of a station.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Security {
     Open,
     /// WPA2-Personal: PSK and CCMP.
     Wpa2Psk,
+    /// WPA3-Personal: SAE, CCMP and protected management frames (offered alone, or with PSK in transition mode,
+    /// where the station takes SAE).
+    Wpa3Sae,
     /// Anything else (WEP, WPA1/TKIP, enterprise, SAE): listed, not joined.
     Unsupported,
 }
 
 impl Security {
-    pub fn name(self) -> &'static str { match self { Security::Open => "open", Security::Wpa2Psk => "WPA2-Personal", Security::Unsupported => "unsupported security" } }
+    pub fn name(self) -> &'static str { match self { Security::Open => "open", Security::Wpa2Psk => "WPA2-Personal", Security::Wpa3Sae => "WPA3-Personal", Security::Unsupported => "unsupported security" } }
 }
 
 /// Reads an RSN element: WPA2-PSK with CCMP for both group and pairwise traffic, or something else.
@@ -125,9 +150,17 @@ pub fn rsn_security(body: &[u8]) -> Security {
     for _ in 0..np { if body.get(at..at + 4) == Some(&SUITE_CCMP[..]) { ccmp = true; } at += 4; }
     let Some(na) = rd16(at) else { return Security::Unsupported };
     at += 2;
-    let mut psk = false;
-    for _ in 0..na { if body.get(at..at + 4) == Some(&SUITE_PSK[..]) { psk = true; } at += 4; }
-    if ccmp && psk && at <= body.len() { Security::Wpa2Psk } else { Security::Unsupported }
+    let (mut psk, mut sae) = (false, false);
+    for _ in 0..na {
+        match body.get(at..at + 4) { Some(s) if s == SUITE_PSK => psk = true, Some(s) if s == SUITE_SAE => sae = true, _ => {} }
+        at += 4;
+    }
+    if !ccmp || at > body.len() { return Security::Unsupported; }
+    // SAE needs management frame protection (capable at least; this station always uses it).
+    let caps = rd16(at).unwrap_or(0);
+    if sae && caps & RSN_MFPC != 0 { return Security::Wpa3Sae; }
+    // A network that requires protected management frames with PSK alone is not one this station joins.
+    if psk && caps & RSN_MFPR == 0 { Security::Wpa2Psk } else { Security::Unsupported }
 }
 
 /// A network seen in a beacon or probe response.
@@ -188,6 +221,16 @@ pub fn auth(da: Mac, sa: Mac, bssid: Mac, seq: u16, n: u16, status: u16) -> Vec<
     v.extend_from_slice(&0u16.to_le_bytes());
     v.extend_from_slice(&n.to_le_bytes());
     v.extend_from_slice(&status.to_le_bytes());
+    v
+}
+
+/// An SAE authentication frame: algorithm 3, transaction 1 (commit) or 2 (confirm), status, then `fields`.
+pub fn auth_sae(da: Mac, sa: Mac, bssid: Mac, seq: u16, n: u16, status: u16, fields: &[u8]) -> Vec<u8> {
+    let mut v = mgmt(ST_AUTH, da, sa, bssid, seq);
+    v.extend_from_slice(&crate::sae::ALG_SAE.to_le_bytes());
+    v.extend_from_slice(&n.to_le_bytes());
+    v.extend_from_slice(&status.to_le_bytes());
+    v.extend_from_slice(fields);
     v
 }
 

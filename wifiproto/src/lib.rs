@@ -18,6 +18,7 @@ extern crate alloc;
 pub mod frame;
 pub mod keys;
 pub mod eapol;
+pub mod sae;
 pub mod sta;
 
 #[cfg(test)]
