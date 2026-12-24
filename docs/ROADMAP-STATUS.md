@@ -1200,7 +1200,7 @@ suite writes each run to `target/perf-latest.txt` and compares it with `docs/evi
 Found and fixed with `perfbase`: memory requests, spawn and every call to the system service waited for the
 kernel task's next 10 ms timer tick, because they did not ring its doorbell. A service call fell from 10.2 ms
 to 1.5 ms, and mapping plus unmapping 1 MiB from 20.3 ms to 4.7 ms. `schedbench` was unchanged. Also found:
-an AuraFS append reads and rewrites the whole file (see [PERFORMANCE.md](PERFORMANCE.md#what-the-measurements-changed)).
+an AuraFS append read and rewrote the whole file, which it no longer does since 2026-12-24 (see [PERFORMANCE.md](PERFORMANCE.md#what-the-measurements-changed)).
 
 ## §14.1: Continuous integration
 

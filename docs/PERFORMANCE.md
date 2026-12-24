@@ -55,7 +55,7 @@ emulation costs. They are not hardware numbers, and are meaningful only next to 
 | `zero` | 1.3 to 1.6 µs per page | Clearing one already-mapped page: what zeroing a frame costs (added 2026-12-23) |
 | `mmap` | 55 to 67 µs | Map and unmap 1 MiB, now on the caller's CPU; 4.7 ms through the kernel task before 2026-12-23 (see below) |
 | `service` | 1.5 ms | One call to the system service (the session summary) |
-| `file.write` | 239 KB/s | 32 appends of 7000 bytes to a file in the program's own folder (encrypted). See below |
+| `file.write` | 553 KB/s | 32 appends of 7000 bytes to a file in the program's own folder (encrypted); 239 KB/s before 2026-12-24. See below |
 | `file.read` | 3.5 GB/s | The same file read through a mapping, every page touched: served from memory |
 | `file.read.cold` | 16 MB/s | A 512 KiB file of random bytes (so not stored compressed) mapped and every page touched right after `sync drop` emptied the block cache (added 2026-12-24; main suite, `perfbase make`/`read`). Read-ahead brings the 128 blocks in with 9 misses and 12 disk requests (printed as `perfbase read:`) |
 | `file.read.warm` | 24 MB/s | The same mapping again, every block cached. The file is in the program's private folder, so this is mostly decryption (XChaCha20-Poly1305 in software, on QEMU's emulated CPU), not the cache: the disk adds about 12 ms of the cold read's 33 |
@@ -130,13 +130,13 @@ tried and measured. It made no difference, because on average a request waits fo
 pass wherever in the pass it is served. Serving memory requests on the calling CPU needs the kernel heap to
 be usable outside the kernel task, which is a larger change.
 
-**Appending to a file rewrites it.** `file.write` shows about 29 ms per 7000-byte append, against 2 ms for a
-bare service call. AuraFS stores a file's content as one unit: one authenticated encryption seal for a private
-file, one compressed stream for a public one. An append reads the whole file and writes it back
-(`write_file_inner` in `aurafs/src/lib.rs`), so n appends cost O(n²) bytes. Making appends cheap needs a chunked
-content format (sealed or compressed per extent), which is an on-disk format change for AuraFS. The system's
-own logs pay this cost too: the service log, boot log, audit log and emergency log are written by appends, so
-each line costs a rewrite of its log.
+**Appending to a file rewrote it (fixed 2026-12-24).** AuraFS stored a file's content as one unit, so an append
+read the whole file and wrote it back, and n appends cost O(n²) bytes: about 29 ms per 7000-byte append in
+`file.write` (239 KB/s). An append now copies the last block only, and private files are sealed block by block
+([ADR 0007](adr/0007-aurafs-sealed-by-block.md)). The same benchmark takes about 13 ms per append (553 KB/s, one run).
+That is for a file of at most 224 KB. The old cost grew with the file and the new one does not: in the host test an
+append to a 600 KB log takes about 10 block writes, where a rewrite takes over 150. The system's own logs gain the
+same way.
 
 **A small read waits behind writes.** With a second process saving files without pause, a small read takes
 about four times as long (12.1 ms against 3.1 ms) and at worst seven times. The system service handles one
