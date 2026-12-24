@@ -21,6 +21,13 @@ def log():
     try: return open(SER, errors="replace").read().replace("\r", "")
     except FileNotFoundError: return ""
 
+def tail_on_crash(kind, value, trace, ordinary=sys.excepthook):
+    """A suite that stops shows the guest's last lines, so a log without the serial file still tells what hung."""
+    ordinary(kind, value, trace)
+    try: print("--- the guest's last lines ---\n" + "\n".join(l[:300] for l in log().splitlines()[-60:]), flush=True)
+    except Exception: pass
+sys.excepthook = tail_on_crash
+
 def wait_for(pat, after=0, timeout=240):
     t = time.time()
     while time.time() - t < timeout:
@@ -2167,6 +2174,9 @@ def process_smoke():
         n = q.mark(); q.run("kselftest lost-ticks", r"timer interrupts of the other processors ignored")
         q.run("run schedbench short"); require(r"schedbench: short round done, 0 problems ok", n, 120)
         q.run("cpu", r"late timers [1-9]\d* ")
+        # Priority inheritance and child waits were served from the timer tick with the heap's lock possibly held by
+        # the kernel task it had stopped: a hang (pitest, CI 2026-12-24).
+        require(r"out:   heap used in a tick that stopped the kernel 0\b", n)
         q.run("kselftest lost-ticks", r"timer interrupts of the other processors taken again")
         for l in re.findall(r"schedbench: [^\n]*", log()[n:]): print("  without timer: " + l)
         # Roadmap 6.2: scheduler measurements (scale, fairness, nice, wake-up latency, lifecycle leaks).
@@ -4102,6 +4112,15 @@ def firewall_smoke():
         q.quit()
 
 
+def net_rate(q, name):
+    """`nettest perf`: no errors, and a download that keeps several frames in flight. One frame per answer, which
+    netd's window once forced, is at most 150 KB/s here; the path carries over 1000."""
+    n = q.mark(); q.run("run nettest perf")
+    if not wait_for(r"nettest: perf done, 0 problems", n, 90): failures.append(f"{name}: nettest perf")
+    for l in re.findall(r"(perf: net\.[^\n]*|nettest: \d+ [^\n]*each|[\w-]+: receive ring reset[^\n]*)", log()[n:]): print(f"  {name}: " + l.strip())
+    m = re.search(r"perf: net\.tcp\.down (\d+) KB/s", log()[n:])
+    if not m or int(m.group(1)) < 300: failures.append(f"{name}: a download at {m.group(1) if m else 'no'} KB/s")
+
 def nic_vendor_smoke(nic="rtl8139", drv=None, legacy=False):
     """Another vendor's network card: the ring-3 driver for it serves the same mailbox, DHCP and TCP work.
     `nic` is QEMU's device name, `drv` the driver package's name (the device name by default). With `legacy`,
@@ -4144,6 +4163,8 @@ def nic_vendor_smoke(nic="rtl8139", drv=None, legacy=False):
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
         names = {"rtl8139": "Realtek RTL8139", "virtio-net-pci": "virtio-net"}
         q.run("net", rf"out: [^\n]*eth0  {names.get(nic, nic)}  link up")
+        q.run("pkg install nettest", r"out: [^\n]*installed[^\n]*nettest"); q.run("permit nettest all", r"out: [^\n]*nettest may now use")
+        net_rate(q, nic)
         q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
         q.run("net serve 80", r"out: [^\n]*http server listening")
         ok = 0
@@ -6173,6 +6194,22 @@ if os.environ.get("ONLY") == "local-dns":
     print_limits(); print("FAILURES:", failures) if failures else print("LOCAL DNS AND S3 MAC PASSED")
     sys.exit(1 if failures else 0)
 
+if os.environ.get("ONLY") == "netperf":
+    # `nettest perf` alone, for work on the network path (the main suite runs it too, among everything else).
+    root = "target/netperf-root.img"
+    with open(root, "wb") as image: image.truncate(32 * 1024 * 1024)
+    q = Qemu("netperf", DISK=root, NETDUMP="target/netperf.pcap")
+    try:
+        wait_for("First frame presented", timeout=90); q.home(); signin(q)
+        n = q.mark(); q.click(300, 300); wait_for(r"wm: focus Terminal", n, 30)
+        q.run("pkg install nettest", r"out: [^\n]*installed[^\n]*nettest"); q.run("permit nettest all", r"out: [^\n]*nettest may now use")
+        for _ in range(2):
+            q.run("cpu"); time.sleep(2); net_rate(q, "e1000")
+        for c in ("net", "cpu"):
+            n = q.mark(); q.run(c); time.sleep(3); print(log()[n:])
+    finally: q.quit()
+    print_limits(); print("FAILURES:", failures) if failures else print("NETPERF PASSED"); sys.exit(1 if failures else 0)
+
 if os.environ.get("ONLY") == "radeon":
     boot_radeon(); print_limits(); print("FAILURES:", failures) if failures else print("RADEON RV100 PASSED"); sys.exit(1 if failures else 0)
 
@@ -6465,6 +6502,9 @@ elif int(m_sd.group(2)) != 0:
 m_lk = re.search(r"out:   CPU 0 lent with a spin lock held (\d+)", log())
 if m_lk and m_lk.group(1) != "0":
     failures.append(f"lockcheck: CPU 0 lent {m_lk.group(1)} time(s) with a spin lock held")
+# Interrupt rule (test images): a tick that stopped the kernel task at work does not touch the heap.
+m_ht = re.findall(r"out:   heap used in a tick that stopped the kernel (\d+)", log())
+if not m_ht or m_ht[-1] != "0": failures.append(f"lockcheck: heap used in a timer tick: {m_ht[-1:] or 'not reported'}")
 # Lock order (test images): SCHED is never waited for with a leaf lock held.
 m_lo = re.search(r"out:   scheduler lock taken under a leaf lock (\d+)", log())
 if not m_lo or m_lo.group(1) != "0":

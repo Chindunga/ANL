@@ -23,7 +23,7 @@ pub fn halt() {
     interrupts::disable();
     if crate::proc::take_bell() { interrupts::enable(); crate::proc::serve_memory_quick(); return; }
     IDLE_START.store(stamp(), Relaxed);
-    interrupts::enable_and_hlt();
+    crate::proc::halted();
     wake();
     // A program's memory call rang the doorbell: served before the rest of the pass (the pass serves the
     // requests that need files or new processes, as before).

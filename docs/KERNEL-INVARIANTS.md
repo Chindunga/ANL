@@ -83,6 +83,16 @@ everyone else takes with interrupts off.
 | page fault from ring 3 | SCHED, paging, heap | ring-3 code holds no kernel lock |
 | page fault from ring 0 | none (`NotMine` → panic) | the kernel never touches user virtual addresses (see §2) |
 
+The tick may stop the kernel task anywhere, also inside the heap's or the frame pool's lock. What runs in it must
+therefore not allocate, free, or touch a program's memory (which may need a frame): it would wait for that lock
+for ever, with interrupts off, and the machine hangs. `switch` keeps the rule with `kernel_at_work`.
+
+**Violation found and fixed (2026-12-24):** two places broke it. `pi_boost` collected the waiters of
+priority-inheritance locks in a `Vec`, and `wake_waiters` wrote a child's exit status to its parent's memory. CI
+hung in `pitest` that way. `pi_boost` now uses no heap, and child waits are left to the next pass when the kernel
+task was stopped at work. Test images count heap use in such a tick (`heap::watch`); `cpu` shows it, and the
+process and main suites fail when it is not 0.
+
 ### Lending CPU 0
 
 `doze()` lets user programs run on CPU 0 while the kernel task waits. A

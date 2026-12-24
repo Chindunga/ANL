@@ -80,12 +80,28 @@ pub fn doze() {
         if ready_for_cpu0() { smp::resched_bsp(); }
     }
     // `sti; hlt` with nothing in between: a doorbell interrupt that arrives now still ends the halt.
-    x86_64::instructions::interrupts::enable_and_hlt();
+    halted();
     crate::watchdog::dozed();
     KDOZE.store(false, Ordering::Release);
     // A doorbell (a program waiting on a memory call): serve what needs no file or new process now, not after
     // the rest of the kernel loop's pass (`perfbase` mmap: 5.5 ms a map and unmap before).
     if BELL.swap(false, Ordering::AcqRel) { serve_memory_quick(); }
+}
+
+/// Set while the kernel task halts CPU 0. It holds no lock then; at any other time it may hold one.
+static HALTED: AtomicBool = AtomicBool::new(false);
+
+/// `sti; hlt` for the kernel task, which must hold no lock.
+pub fn halted() {
+    HALTED.store(true, Ordering::Release);
+    x86_64::instructions::interrupts::enable_and_hlt();
+    HALTED.store(false, Ordering::Release);
+}
+
+/// Whether the interrupt being handled on `cpu` stopped the kernel task at work. It may hold the heap's lock or any
+/// other, so the handler must not allocate, free or touch a program's memory: it would wait for that lock for ever.
+fn kernel_at_work(s: &Sched, cpu: usize) -> bool {
+    cpu == 0 && s.cur[0] == 0 && !HALTED.load(Ordering::Acquire) && !KDOZE.load(Ordering::Acquire) && LEND.load(Ordering::Acquire) == 0
 }
 
 /// Set while the kernel task dozes on CPU 0: user programs may run there meanwhile.
@@ -322,6 +338,8 @@ pub(super) extern "sysv64" fn timer_rust(rsp: u64) -> u64 {
     crate::watchdog::check((f.cs & 3 == 0 && !KDOZE.load(Ordering::Relaxed)).then_some(f.rip), PARKING.load(Ordering::Relaxed));
     // Every tick the kernel gets CPU 0 back to run its loop; it lends it again when it dozes.
     kernel_wants_cpu0();
+    #[cfg(feature = "test-serial")]
+    let _watch = crate::heap::watch(f.cs & 3 == 0 && !HALTED.load(Ordering::Relaxed));
     tick(0, rsp)
 }
 
@@ -524,7 +542,8 @@ pub(super) fn switch(s: &mut Sched, cpu: usize, rsp: u64) -> u64 {
         s.next_wake = next;
         if PI_ACTIVE.load(Ordering::Relaxed) { pi_boost(s); }
     }
-    if s.child_wait { wake_waiters(s); }
+    // Left for the next pass when the kernel task was stopped at work: a wait's answer goes to the program's memory.
+    if s.child_wait && !kernel_at_work(s, cpu) { wake_waiters(s); }
     let user_cpus = smp::online() > 1;
     // Real-time first (until it has used its share of this second), then the highest class; a task that keeps
     // waiting gains ground, so no class starves. Within a score, the least weighted run time goes first (nice).

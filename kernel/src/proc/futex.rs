@@ -11,10 +11,11 @@ pub(super) fn pi_boost(s: &mut Sched) {
     let mut any = false;
     for _ in 0..8 {
         let mut changed = false;
-        let edges: Vec<(u32, u64, u8)> = s.tasks.iter().flatten()
-            .filter(|t| matches!(t.state, State::Futex(_)) && t.req.1 == 1).map(|t| (t.req.2 as u32, t.cr3, class(t))).collect();
-        any |= !edges.is_empty();
-        for (owner, cr3, c) in edges {
+        // No list of them on the heap: this runs in the timer interrupt, which may have stopped the kernel task
+        // inside the allocator.
+        for i in 0..s.tasks.len() {
+            let Some((owner, cr3, c)) = s.tasks[i].as_ref().filter(|t| matches!(t.state, State::Futex(_)) && t.req.1 == 1).map(|t| (t.req.2 as u32, t.cr3, class(t))) else { continue };
+            any = true;
             if let Some(o) = s.tasks.iter_mut().flatten().find(|t| t.pid == owner && t.cr3 == cr3) {
                 if class(o) < c { o.boost = c; changed = true; }
             }

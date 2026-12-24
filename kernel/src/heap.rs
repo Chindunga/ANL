@@ -23,6 +23,25 @@ static INNER: LockedHeap = LockedHeap::empty();
 static SECRET: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
 pub static CAUGHT: AtomicU64 = AtomicU64::new(0);
 
+/// Test images: heap use in a timer interrupt that stopped the kernel task, which may hold the heap's lock. It must
+/// stay 0 (docs/KERNEL-INVARIANTS.md §1); shown by `cpu`.
+#[cfg(feature = "test-serial")]
+pub static IN_TICK: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "test-serial")]
+static WATCH: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Counts heap use on CPU 0 until dropped (with `on`; interrupts are off).
+#[cfg(feature = "test-serial")]
+pub fn watch(on: bool) -> Watch { WATCH.store(on, Ordering::Relaxed); Watch }
+#[cfg(feature = "test-serial")]
+pub struct Watch;
+#[cfg(feature = "test-serial")]
+impl Drop for Watch { fn drop(&mut self) { WATCH.store(false, Ordering::Relaxed); } }
+#[inline]
+fn note_use() {
+    #[cfg(feature = "test-serial")]
+    if WATCH.load(Ordering::Relaxed) && crate::smp::cpu() == 0 { IN_TICK.fetch_add(1, Ordering::Relaxed); }
+}
+
 struct Hardened;
 #[global_allocator]
 static ALLOC: Hardened = Hardened;
@@ -112,6 +131,7 @@ pub fn slab_stats() -> (u32, u32, usize) {
 // to 16 or passed through with their own alignment; both allocators are locked.
 unsafe impl GlobalAlloc for Hardened {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        note_use();
         // SAFETY: the caller's layout, unchanged.
         if l.align() > GUARDED_ALIGN { return unsafe { INNER.alloc(l) }; }
         let Some(il) = inner(l) else { return core::ptr::null_mut() };
@@ -129,6 +149,7 @@ unsafe impl GlobalAlloc for Hardened {
         user
     }
     unsafe fn dealloc(&self, user: *mut u8, l: Layout) {
+        note_use();
         // SAFETY: the caller's block and layout, passed through as `alloc` did.
         if l.align() > GUARDED_ALIGN { return unsafe { INNER.dealloc(user, l) }; }
         // SAFETY: a block of `alloc` with the same layout, as the caller promises.
