@@ -146,7 +146,7 @@ rules; it does not securely erase the old extents.
 cargo run --locked -p aurafs-tool -- mkfs new-volume.img 32 zstd
 ```
 
-Reads, logical sizes, and append semantics do not change. `check` also
+Reads and logical sizes do not change; an append writes the whole file again. `check` also
 decodes compressed files to check their chunk checksums. The current file
 API still processes a whole file per read or mutation; chunks do not yet
 give the caller random or streaming access.
@@ -279,6 +279,30 @@ older volumes are encrypted file by file as each owner signs in. Without the
 key, reads and writes return `Locked`. Names, sizes, owners and directory
 records are stored in the clear.
 
+### Sealed block by block (flag bit 2, `F_CHUNKED`)
+With one seal over the whole file, adding a line means reading, checking and writing all of it. On volumes that
+have superblock byte 137 set to 1, an encrypted file is a run of stored blocks instead (`aurafs/src/sealed.rs`):
+- Each block is `nonce(24) || ciphertext || tag(16)`: 4056 bytes of plaintext in 4096, and fewer in the last. An
+  empty file is one block that holds nothing.
+- The associated data is `"aurafs-c" || inode || owner || block number (u32 LE) || last (1 byte) || tag of the block
+  before` (zeros for the first).
+- The chain of tags keeps what the single seal gave. Blocks cannot be exchanged, repeated, dropped or taken from
+  another version of the file, and the file cannot be cut short. Putting back a whole earlier version still goes
+  unnoticed, as before (M1 in [STORAGE-CRYPTO.md](STORAGE-CRYPTO.md)).
+- An append opens the last block, seals it again with the new data, and leaves the rest alone.
+
+New v3 volumes have it. A volume made earlier keeps the whole-file seal until the admin runs `disk upgrade`, because
+an older kernel (perhaps the one in the other boot slot) reports such files as damaged. After that each file
+changes over when it is next written, and both forms are always read. v4 volumes keep the whole-file seal.
+
+## What an append costs
+A plain file, or one sealed block by block, keeps every block before its last. The last is copied to a new place with
+the new data, next to the file if it can be, and published through the journal. That is about 10 block writes for a
+short line at any file size, most of them the journal's. Appends can leave a file in pieces; beyond 16 (or a
+sixteenth of its blocks, if more) the next append writes it whole and joins them. An append that would
+grow a file into the last 8 free blocks fails as `NoSpace`, since deleting a file needs room too. Compressed
+files, files under the whole-file seal and files on v4 volumes are written whole each time.
+
 ### Rotating a file key, shredding and scrubbing
 `vault rotate <pin>` makes a new file key for the signed-in account and
 rewrites every encrypted file it owns under it (`AuraFs::rekey_owned`): all
@@ -291,6 +315,7 @@ key (and, for a non-admin, a renewed escrow copy for the admin).
 blocks are not reached by it; `disk scrub` (admin, `AuraFs::scrub_free`)
 writes zeros over every free data block and the unused journal. Neither is
 available on v4 volumes, where snapshots may still hold the blocks.
+An append leaves the old copy of the last block behind in the same way.
 
 ### Repair and TRIM
 `AuraFs::repair` (admin, shell `check repair`) fixes, in one journaled change:

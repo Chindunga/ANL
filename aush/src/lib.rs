@@ -1459,6 +1459,20 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 show(out, "system disk", h);
                 for (dev, d) in self.fs.disks.iter_mut() { let h = d.health(); show(out, dev, h); }
             }
+            // An older volume seals each private file as one, so every append rewrites it. The newer form is
+            // opt-in there because an older kernel, such as the one in the other boot slot, cannot read it.
+            DISK if a.first() == Some(&"upgrade") => {
+                let out = &mut r.lines;
+                if self.fs.root.sealed_by_block() { out.push(format!("{}private files are already sealed block by block", style::OK)); return; }
+                match self.fs.root.seal_by_block(&c) {
+                    Ok(()) => {
+                        out.push(format!("{}private files are now sealed block by block, each when it is next written", style::OK));
+                        out.push(format!("{}  older kernels cannot read the files written from now on", style::DIM));
+                    }
+                    Err(FsError::Denied) => out.push(err(name, "only the admin can upgrade the disk")),
+                    Err(e) => out.push(err(name, e.as_str())),
+                }
+            }
             DISK if a.first() == Some(&"scrub") => {
                 let out = &mut r.lines;
                 match self.fs.root.scrub_free(&c) {

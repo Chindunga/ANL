@@ -6,7 +6,7 @@
 //!
 //! Deterministic: each case is a seed, and a failure prints the seed and the operation that diverged.
 //! `AURAFS_MODEL_CASES` sets the number of seeds (default 64).
-use aurafs::{AuraFs, Cred, FsError, NodeKind, RamDisk, BLOCK};
+use aurafs::{AuraFs, Cred, FsError, NodeKind, RamDisk, Sphere, BLOCK};
 use std::collections::BTreeMap;
 
 const ROOT: &str = "/t";
@@ -78,7 +78,9 @@ impl Rng {
     }
 }
 
-const C: Cred = Cred::KERNEL;
+/// The tree belongs to this account. Its files are plain when the tree is public and sealed when it is private.
+const C: Cred = Cred { uid: 1000, admin: false };
+const KEY: [u8; 32] = [3; 32];
 
 fn compare(fs: &mut AuraFs<RamDisk>, m: &Model, seed: u64, step: usize) {
     let mut dirs = vec![ROOT.to_string()];
@@ -97,10 +99,11 @@ fn compare(fs: &mut AuraFs<RamDisk>, m: &Model, seed: u64, step: usize) {
     }
 }
 
-fn run(seed: u64, steps: usize, blocks: usize) -> usize {
+fn run(seed: u64, steps: usize, blocks: usize, sphere: Sphere) -> usize {
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, blocks < 1024);
     let mut fs = AuraFs::format(RamDisk::new(blocks), "model", 1, seed).unwrap();
-    fs.make_dir(&C, ROOT).unwrap();
+    fs.unlock(C.uid, KEY);
+    fs.provision_dir(ROOT, C.uid, sphere).unwrap();
     let mut m = Model::default();
     let mut full = 0;
     for step in 0..steps {
@@ -128,6 +131,7 @@ fn run(seed: u64, steps: usize, blocks: usize) -> usize {
             fs.sync().unwrap();
             let dev = fs.into_device();
             fs = AuraFs::mount(dev, 2 + step as u64).unwrap_or_else(|e| panic!("seed {} step {}: remount: {:?}", seed, step, e));
+            fs.unlock(C.uid, KEY);
             let r = fs.check().unwrap();
             assert!(r.errors.is_empty(), "seed {} step {}: check after remount: {:?}", seed, step, r.errors);
             compare(&mut fs, &m, seed, step);
@@ -140,7 +144,7 @@ fn run(seed: u64, steps: usize, blocks: usize) -> usize {
 #[test]
 fn random_operations_match_the_model() {
     let cases: u64 = std::env::var("AURAFS_MODEL_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
-    for seed in 1..=cases { run(seed, 400, 4096); }
+    for seed in 1..=cases { for s in [Sphere::Public, Sphere::Private] { run(seed, 400, 4096, s); } }
 }
 
 /// The same on a disk small enough to fill (96 blocks of 4 KiB): writes refused for lack of space must leave
@@ -148,6 +152,6 @@ fn random_operations_match_the_model() {
 #[test]
 fn a_full_disk_refuses_cleanly() {
     let cases: u64 = std::env::var("AURAFS_MODEL_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
-    let refused: usize = (1..=cases).map(|seed| run(seed, 400, 96)).sum();
+    let refused: usize = (1..=cases).map(|seed| run(seed, 400, 96, Sphere::Public) + run(seed, 400, 96, Sphere::Private)).sum();
     assert!(refused > 0, "the small disk never filled; the test does not reach the full-disk path");
 }

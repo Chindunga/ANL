@@ -1,6 +1,6 @@
 # 0003. AuraFS stores a file's content as one sealed or compressed unit
 
-Status: Accepted, to be revisited
+Status: Superseded by [0007](0007-aurafs-sealed-by-block.md) for plain and encrypted files; still holds for compressed ones
 Date: 2026-12-22 (see [AURAFS.md](../AURAFS.md) and [PERFORMANCE.md](../PERFORMANCE.md))
 
 ## Context

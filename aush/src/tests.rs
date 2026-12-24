@@ -798,6 +798,8 @@ fn vault_rotate_shred_and_scrub() {
     assert!(!s.fs.root.device().data.windows(40).any(|w| w == [b'A'; 40]));
     assert!(text(&s.exec("become alice 1111")).contains("signed in as alice"));
     assert!(text(&s.exec("disk scrub")).contains("only the admin"));
+    // New volumes have the block-by-block form already.
+    assert!(text(&s.exec("disk upgrade")).contains("already sealed block by block"));
 }
 
 pub struct ClockHost(pub std::cell::Cell<u64>);
@@ -1282,8 +1284,6 @@ fn audit_log_survives_a_power_cut_at_every_write() {
 fn audit_log_counts_what_a_full_disk_kept_out() {
     let mut s = session("admin");
     s.exec("become admin 0000");
-    // A log larger than one block, so that rewriting it needs more room than the last free block. (A log that
-    // fits one block keeps going on a full disk: each rewrite frees the block of the one before.)
     for i in 0..100 { s.audit(None, &std::format!("before the disk filled {}", i)); }
     // Fill the disk: large files first, then single blocks, until nothing more fits.
     let mut fill = 0;
@@ -1297,9 +1297,11 @@ fn audit_log_counts_what_a_full_disk_kept_out() {
     }
     assert!(s.fs.root.usage().free_blocks <= 2, "{:?}", s.fs.root.usage());
     let records = |s: &mut Session<RamDisk, MockHost>| String::from_utf8(s.fs.root.read_file(&Cred::KERNEL, audit::LOG).unwrap()).unwrap().lines().count();
+    // Events go on until the log's last block is full: until then each new copy of it frees the one before.
+    for _ in 0..200 { if s.audit_lost() > 0 { break; } s.audit(None, "lost event 0"); }
     let n = records(&mut s);
-    for i in 0..5 { s.audit(None, &std::format!("lost event {}", i)); }
-    assert_eq!(records(&mut s), n, "nothing was written");
+    for i in 1..5 { s.audit(None, &std::format!("lost event {}", i)); }
+    assert_eq!(records(&mut s), n, "nothing more was written");
     assert_eq!(s.audit_lost(), 5);
     let t = text(&s.exec("audit"));
     assert!(t.contains("newer event(s) could not be written"), "{}", t);

@@ -35,6 +35,7 @@ mod compression;
 pub mod cache;
 pub mod fde;
 pub use compression::Compression;
+mod sealed;
 mod sharing;
 
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -66,6 +67,8 @@ pub const ADMIN_UID: u32 = 0;
 /// with a user key (the kernel must read it before anyone signs in).
 pub const SYSTEM_UID: u32 = 0xFFFF_FFF0;
 pub const NAME_MAX: usize = 255;
+/// Free blocks an append that grows a file leaves alone.
+const APPEND_LEAVES: u64 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FsError {
@@ -414,6 +417,9 @@ struct Super {
     replays: u32,
     version: u32,
     compression: Compression,
+    /// Encrypted files are written sealed block by block (`F_CHUNKED`). A kernel from before that form cannot read
+    /// them, so only a volume made with it, or upgraded by the admin, uses it.
+    chunked: bool,
 }
 
 impl Super {
@@ -442,6 +448,7 @@ impl Super {
         wr64(&mut b, 124, self.journal_seq);
         wr32(&mut b, 132, self.replays);
         b[136] = self.compression as u8;
+        b[137] = self.chunked as u8;
         let c = crc32(&b[..508]);
         wr32(&mut b, 508, c);
         b
@@ -462,6 +469,7 @@ impl Super {
             journal_start: if v2 { rd32(b, 116) } else { 0 }, journal_blocks: if v2 { rd32(b, 120) } else { 0 },
             journal_seq: if v2 { rd64(b, 124) } else { 0 }, replays: if v2 { rd32(b, 132) } else { 0 }, version,
             compression: if version >= 3 { Compression::from_byte(b[136])? } else { Compression::None },
+            chunked: version == VERSION && b[137] & 1 != 0,
         })
     }
 
@@ -554,6 +562,7 @@ pub fn probe_recovery(block1: &[u8], device_blocks: u64) -> bool {
 /// Size of the plaintext (encrypted files carry a nonce and a tag).
 fn plain_size(n: &Inode) -> u64 {
     if n.flags & F_COMPRESSED != 0 { n.logical_size }
+    else if n.flags & F_CHUNKED != 0 { sealed::plain_len(n.size).unwrap_or(0) }
     else if n.flags & F_ENCRYPTED != 0 { n.size.saturating_sub(aurora_crypto::aead::OVERHEAD as u64) }
     else { n.size }
 }
@@ -627,6 +636,8 @@ pub struct AuraFs<D: BlockDevice> {
 /// Inode flag: the content is `XChaCha20-Poly1305(owner key, aad = ino, owner)`.
 pub const F_ENCRYPTED: u16 = 1;
 const F_COMPRESSED: u16 = 2;
+/// With `F_ENCRYPTED`: each block is sealed by itself (`sealed.rs`), not the file as one.
+const F_CHUNKED: u16 = 4;
 
 /// Encryption-at-rest summary for `disk` / `vault`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -679,7 +690,7 @@ impl<D: BlockDevice> AuraFs<D> {
             total, inode_count, bitmap_start, bitmap_blocks, itable_start, itable_blocks, data_start, root: ROOT,
             free_blocks: (total as u32).saturating_sub(data_start), free_inodes: inode_count - 2,
             mounts: 1, created: now, label: lb, serial, state: 1,
-            journal_start, journal_blocks, journal_seq: 0, replays: 0, version, compression,
+            journal_start, journal_blocks, journal_seq: 0, replays: 0, version, compression, chunked: version == VERSION,
         };
         sb.validate_layout(total)?;
         let zero = vec![0u8; BLOCK];
@@ -1181,6 +1192,10 @@ impl<D: BlockDevice> AuraFs<D> {
             || ino_v.size == 0 || ino_v.size.div_ceil(BLOCK as u64) >= ino_v.logical_size.div_ceil(BLOCK as u64)) {
             return Err(FsError::Corrupt);
         }
+        if ino_v.flags & !(F_ENCRYPTED | F_COMPRESSED | F_CHUNKED) != 0 || (ino_v.flags & F_CHUNKED != 0 && (self.sb.version != VERSION || ino_v.flags & F_ENCRYPTED == 0
+            || ino_v.kind != NodeKind::File || sealed::plain_len(ino_v.size).is_none())) {
+            return Err(FsError::Corrupt);
+        }
         if self.sharing.is_some() {
             if count != 0 || overflow != 0 || (ino_v.size == 0) != (ino_v.map == 0)
                 || ino_v.kind == NodeKind::Free || b[1] > Sphere::System as u8
@@ -1281,9 +1296,9 @@ impl<D: BlockDevice> AuraFs<D> {
         self.place(ino, n, ex.clone(), &old, &ex, data, data.len() as u64)
     }
 
-    /// Adds `data` to a plain file (`F_ENCRYPTED` and `F_COMPRESSED` files are one unit and are written whole)
-    /// without touching its full blocks: only a partly filled last block is copied, to a new place, as every
-    /// change here goes to free space. Answers false, having changed nothing, when the file must be written
+    /// Adds `data` to a plain file, or one sealed block by block, without touching the blocks before its last:
+    /// that one, unless it is plain and full, is copied to a new place, as every change here goes to free space.
+    /// (Files that are compressed or sealed as one are written whole.) Answers false, having changed nothing, when the file must be written
     /// whole: it is shared (v4), or so many appends landed apart that one rewrite should join its pieces.
     fn append_data(&mut self, ino: u32, n: &mut Inode, data: &[u8]) -> Result<bool> {
         let have = n.extents.iter().map(|e| u64::from(e.len)).sum::<u64>();
@@ -1292,23 +1307,42 @@ impl<D: BlockDevice> AuraFs<D> {
         let pieces = (have / 16).clamp(16, OVERFLOW_MAX as u64) as usize;
         if self.sharing.is_some() || have != n.size.div_ceil(BLOCK as u64) || n.extents.len() >= pieces { return Ok(false); }
         let filled = (n.size % BLOCK as u64) as usize;
+        let chunked = n.flags & F_CHUNKED != 0;
         let mut keep = n.extents.clone();
         let mut old = Vec::new();
-        let mut body = Vec::with_capacity(filled + data.len());
-        if filled != 0 {
+        let mut body = Vec::new();
+        // A sealed last block is opened even when full: it says that it is the last.
+        if filled != 0 || chunked {
             let last = keep.last_mut().ok_or(FsError::Corrupt)?;
             last.len -= 1;
             let tail = Extent { start: last.start + last.len, len: 1 };
             if last.len == 0 { keep.pop(); }
             let mut b = vec![0u8; BLOCK];
             self.fetch(u64::from(tail.start), &mut b)?;
-            body.extend_from_slice(&b[..filled]);
+            b.truncate(if filled == 0 { BLOCK } else { filled });
             old.push(tail);
+            if chunked {
+                let key = *self.keys.get(&n.owner).ok_or(FsError::Locked)?;
+                let of = sealed::Of { ino, owner: n.owner };
+                let first = u32::try_from(have - 1).map_err(|_| FsError::TooLarge)?;
+                let mut before = sealed::START;
+                if let Some(e) = keep.last() {
+                    let mut p = vec![0u8; BLOCK];
+                    self.fetch(u64::from(e.start + e.len - 1), &mut p)?;
+                    before = sealed::tag_of(&p)?;
+                }
+                let mut plain = sealed::open(&key, of, first, before, &b)?;
+                plain.extend_from_slice(data);
+                body = sealed::seal(&key, of, first, before, &plain)?;
+            } else { body = b; }
         }
-        body.extend_from_slice(data);
+        if !chunked { body.extend_from_slice(data); }
         let need = u32::try_from(body.len().div_ceil(BLOCK)).map_err(|_| FsError::TooLarge)?;
         let now = have + (n.overflow != 0) as u64;
         self.charge(n.owner, now, have - old.len() as u64 + u64::from(need) + (n.overflow != 0 || keep.len() + need as usize > DIRECT) as u64)?;
+        // Removing a file needs free blocks too, for the new copy of its folder. A log that grows line by line must
+        // not take the last ones, or nothing could be deleted to make room. One that fits its last block goes on.
+        if u64::from(need) > old.len() as u64 && u64::from(self.count_free_blocks()) < u64::from(need) + APPEND_LEAVES { return Err(FsError::NoSpace); }
         let new = match keep.last() {
             Some(e) => self.alloc_near(e.start + e.len, need)?,
             None => self.alloc_blocks(need)?,
@@ -1320,7 +1354,7 @@ impl<D: BlockDevice> AuraFs<D> {
                 _ => ex.push(*e),
             }
         }
-        let size = n.size + data.len() as u64;
+        let size = (have - old.len() as u64) * BLOCK as u64 + body.len() as u64;
         self.place(ino, n, ex, &old, &new, &body, size)?;
         Ok(true)
     }
@@ -1565,6 +1599,17 @@ impl<D: BlockDevice> AuraFs<D> {
     fn wants_encryption(&self, n: &Inode) -> bool {
         n.kind == NodeKind::File && n.sphere == Sphere::Private && self.sealed.contains(&n.owner)
     }
+    /// Are encrypted files written so that an append seals only their end?
+    pub fn sealed_by_block(&self) -> bool { self.sb.chunked }
+    /// From now on encrypted files are sealed block by block when they are next written (admin; v3 volumes).
+    /// A kernel from before that form cannot read them any more, so a volume is not changed unasked.
+    pub fn seal_by_block(&mut self, c: &Cred) -> Result<()> {
+        if !c.admin { return Err(FsError::Denied); }
+        if self.sb.version != VERSION { return Err(FsError::Unsupported); }
+        if self.io_failed { return Err(FsError::Io); }
+        self.sb.chunked = true;
+        self.commit()
+    }
     fn aad(ino: u32, owner: u32) -> [u8; 16] {
         let mut a = [0u8; 16];
         a[..8].copy_from_slice(b"aurafs-e");
@@ -1579,13 +1624,19 @@ impl<D: BlockDevice> AuraFs<D> {
         }
         if n.flags & F_ENCRYPTED == 0 { return Ok(raw); }
         let key = self.keys.get(&n.owner).ok_or(FsError::Locked)?;
+        if n.flags & F_CHUNKED != 0 { return sealed::open(key, sealed::Of { ino, owner: n.owner }, 0, sealed::START, &raw); }
         aurora_crypto::aead::open(key, &Self::aad(ino, n.owner), &raw).ok_or(FsError::Corrupt)
     }
     fn write_plain(&mut self, ino: u32, n: &mut Inode, body: &[u8]) -> Result<()> {
-        n.flags &= !F_COMPRESSED;
+        n.flags &= !(F_COMPRESSED | F_CHUNKED);
         n.logical_size = 0;
         if self.wants_encryption(n) {
             let key = *self.keys.get(&n.owner).ok_or(FsError::Locked)?;
+            if self.sb.chunked {
+                let blob = sealed::seal(&key, sealed::Of { ino, owner: n.owner }, 0, sealed::START, body)?;
+                n.flags |= F_ENCRYPTED | F_CHUNKED;
+                return self.write_data(ino, n, &blob);
+            }
             let blob = aurora_crypto::aead::seal(&key, &Self::aad(ino, n.owner), body);
             n.flags |= F_ENCRYPTED;
             self.write_data(ino, n, &blob)
@@ -1707,7 +1758,8 @@ impl<D: BlockDevice> AuraFs<D> {
         // A plain file that stays plain grows in place. On a volume with compression a rewrite may pack it better.
         let plain = n.flags & (F_ENCRYPTED | F_COMPRESSED) == 0 && !self.wants_encryption(&n)
             && (self.sb.compression == Compression::None || n.sphere == Sphere::Private);
-        if append && !made && plain && self.append_data(ino, &mut n, data)? {
+        let sealed = n.flags & F_CHUNKED != 0 && self.sb.chunked && self.wants_encryption(&n);
+        if append && !made && (plain || sealed) && self.append_data(ino, &mut n, data)? {
             self.note(ChangeKind::Modify, path, &n, 0);
             return Ok(());
         }
@@ -2405,24 +2457,32 @@ mod tests {
     /// A log written line by line: each line costs a few blocks however long the log is, it stays in few pieces,
     /// and no other file or free block is lost on the way.
     #[test]
-    fn appends_to_a_plain_file_cost_the_same_at_any_size() {
+    fn appends_cost_the_same_at_any_size() {
+        append_costs(Cred::KERNEL, "/log");
+        append_costs(ALICE, "/home/alice/log");
+    }
+    /// The key of alice, whose files are sealed block by block; the admin's `/log` is plain.
+    const KEY: [u8; 32] = [7; 32];
+    fn append_costs(k: Cred, log: &str) {
         let mut fs = vol();
-        let k = Cred::KERNEL;
-        fs.write_file(&k, "/log", b"", false).unwrap();
-        let free = fs.usage().free_blocks;
+        fs.unlock(1000, KEY);
+        fs.write_file(&k, log, b"", false).unwrap();
+        // A sealed file that holds nothing still has a block.
+        let free = fs.usage().free_blocks + fs.stat(&k, log).unwrap().blocks;
         let dev = PowerCut { disk: fs.into_device(), budget: usize::MAX };
         let mut fs = AuraFs::mount(dev, 5).unwrap();
+        fs.unlock(1000, KEY);
         let (mut want, mut cost) = (Vec::new(), Vec::new());
         for i in 0..6000usize {
             let line = std::format!("line {} {}\n", i, "x".repeat(i % 180));
             let before = fs.device().budget;
-            fs.write_file(&k, "/log", line.as_bytes(), true).unwrap();
+            fs.write_file(&k, log, line.as_bytes(), true).unwrap();
             cost.push(before - fs.device().budget);
             want.extend_from_slice(line.as_bytes());
         }
         assert!(want.len() > 140 * BLOCK, "{}", want.len());
-        assert!(fs.read_file(&k, "/log").unwrap() == want);
-        let st = fs.stat(&k, "/log").unwrap();
+        assert!(fs.read_file(&k, log).unwrap() == want);
+        let st = fs.stat(&k, log).unwrap();
         assert!(st.extents <= 16, "{} pieces", st.extents);
         let total: usize = cost.iter().sum();
         assert!(total / cost.len() <= 12, "{} blocks an append", total / cost.len());
@@ -2430,15 +2490,16 @@ mod tests {
         assert!(cost.iter().filter(|&&c| c > 20).count() < 60, "{}", cost.iter().filter(|&&c| c > 20).count());
         fs.device().budget = usize::MAX;
         let mut fs = AuraFs::mount(fs.into_device().disk, 6).unwrap();
+        fs.unlock(1000, KEY);
         assert!(fs.check().unwrap().errors.is_empty());
-        assert!(fs.read_file(&k, "/log").unwrap() == want);
+        assert!(fs.read_file(&k, log).unwrap() == want);
         assert_eq!(fs.usage().free_blocks + st.blocks, free);
         // An append of nothing and one of several blocks.
-        fs.write_file(&k, "/log", b"", true).unwrap();
+        fs.write_file(&k, log, b"", true).unwrap();
         let big = std::vec![3u8; 5 * BLOCK + 9];
-        fs.write_file(&k, "/log", &big, true).unwrap();
+        fs.write_file(&k, log, &big, true).unwrap();
         want.extend_from_slice(&big);
-        assert!(fs.read_file(&k, "/log").unwrap() == want);
+        assert!(fs.read_file(&k, log).unwrap() == want);
         assert!(fs.check().unwrap().errors.is_empty());
     }
 
@@ -2446,30 +2507,127 @@ mod tests {
     /// than the ones already answered, and never a damaged one.
     #[test]
     fn appends_survive_a_power_cut_at_every_write() {
-        let k = Cred::KERNEL;
+        cut_appends(Cred::KERNEL, "/log");
+        cut_appends(ALICE, "/home/alice/log");
+    }
+    fn cut_appends(k: Cred, log: &str) {
         let mut fs = vol();
-        fs.write_file(&k, "/log", &std::vec![b'a'; BLOCK - 40], false).unwrap();
+        fs.unlock(1000, KEY);
+        fs.write_file(&k, log, &std::vec![b'a'; BLOCK - 40], false).unwrap();
         let base = fs.into_device().data;
         let lines: Vec<Vec<u8>> = (0..5u8).map(|i| std::vec![b'0' + i; 30 + i as usize * 1100]).collect();
         for cut in 0.. {
             let mut fs = AuraFs::mount(PowerCut { disk: RamDisk::from_bytes(base.clone()), budget: usize::MAX }, 5).unwrap();
+            fs.unlock(1000, KEY);
             fs.device().budget = cut;
             let mut held = std::vec![std::vec![b'a'; BLOCK - 40]];
             let mut sure = 0;
             for (i, l) in lines.iter().enumerate() {
-                fs.write_file(&k, "/log", l, true).unwrap();
+                // Once the power is gone the last block may not be there to add to: a sealed one says so.
+                let done = fs.write_file(&k, log, l, true);
+                assert!(done.is_ok() || fs.device().budget == 0, "cut {cut}: {done:?}");
                 held.push([held[i].as_slice(), l].concat());
                 if fs.device().budget > 0 { sure = i + 1; }
             }
             let left = fs.device().budget;
             let mut fs = AuraFs::mount(fs.into_device().disk, 6).unwrap_or_else(|e| panic!("cut {cut}: {e:?}"));
+            fs.unlock(1000, KEY);
             let rep = fs.check().unwrap();
             assert!(rep.errors.is_empty(), "cut {cut}: {:?}", rep.errors);
-            let got = fs.read_file(&k, "/log").unwrap();
+            let got = fs.read_file(&k, log).unwrap();
             let at = held.iter().position(|h| *h == got).unwrap_or_else(|| panic!("cut {cut}: {} bytes match no state", got.len()));
             assert!(at >= sure, "cut {cut}: {at} of {sure} answered lines");
             if left > 0 { assert_eq!(at, lines.len()); break; }
         }
+    }
+
+    /// Appends stop while there is still room to delete something.
+    #[test]
+    fn a_growing_log_leaves_room_to_delete() {
+        let mut fs = vol();
+        let k = Cred::KERNEL;
+        fs.write_file(&k, "/log", b"start", false).unwrap();
+        let end = loop { if let Err(e) = fs.write_file(&k, "/log", &[b'x'; 3000], true) { break e; } };
+        assert_eq!(end, FsError::NoSpace);
+        assert!(fs.usage().free_blocks >= APPEND_LEAVES, "{:?}", fs.usage());
+        fs.remove(&ALICE, "/home/alice/notes.md").unwrap();
+        fs.remove(&k, "/log").unwrap();
+        assert!(fs.check().unwrap().errors.is_empty());
+    }
+
+    /// What one seal over the whole file refused, the chain of sealed blocks refuses too: exchanged, repeated,
+    /// missing and older blocks, and a file cut short, also when each block taken alone is genuine.
+    #[test]
+    fn sealed_blocks_open_only_in_their_place() {
+        let of = sealed::Of { ino: 9, owner: 1000 };
+        let body: Vec<u8> = (0..3 * sealed::BODY + 100).map(|i| (i / 7) as u8).collect();
+        let whole = sealed::seal(&KEY, of, 0, sealed::START, &body).unwrap();
+        let open = |b: &[u8]| sealed::open(&KEY, of, 0, sealed::START, b);
+        assert_eq!(whole.len(), 3 * BLOCK + 100 + 40);
+        assert_eq!(sealed::plain_len(whole.len() as u64), Some(body.len() as u64));
+        assert!(open(&whole).unwrap() == body);
+        let block = |b: &[u8], i: usize| b[i * BLOCK..((i + 1) * BLOCK).min(b.len())].to_vec();
+        let join = |v: &[Vec<u8>]| v.concat();
+        let w: Vec<Vec<u8>> = (0..4).map(|i| block(&whole, i)).collect();
+        assert!(open(&join(&[w[1].clone(), w[0].clone(), w[2].clone(), w[3].clone()])).is_err(), "exchanged");
+        assert!(open(&join(&[w[0].clone(), w[1].clone(), w[1].clone(), w[3].clone()])).is_err(), "repeated");
+        assert!(open(&join(&[w[0].clone(), w[1].clone(), w[3].clone()])).is_err(), "missing");
+        for n in 0..4 { assert!(open(&join(&w[..n])).is_err(), "cut to {n} blocks"); }
+        // The same contents sealed again: no block of one fits into the other.
+        let again = sealed::seal(&KEY, of, 0, sealed::START, &body).unwrap();
+        for i in 0..4 {
+            let mut m = w.clone();
+            m[i] = block(&again, i);
+            assert!(open(&join(&m)).is_err(), "block {i} of another version");
+        }
+        for (ino, owner) in [(8, 1000), (9, 1001)] { assert!(sealed::open(&KEY, sealed::Of { ino, owner }, 0, sealed::START, &whole).is_err()); }
+        for at in [0, 30, BLOCK - 1, BLOCK, whole.len() - 1] { let mut m = whole.clone(); m[at] ^= 1; assert!(open(&m).is_err(), "byte {at}"); }
+        // Lengths no file has.
+        assert_eq!((sealed::plain_len(0), sealed::plain_len(39), sealed::plain_len(40), sealed::plain_len(BLOCK as u64 + 39)), (None, None, Some(0), None));
+        assert!(open(&sealed::seal(&KEY, of, 0, sealed::START, b"").unwrap()).unwrap().is_empty());
+        for n in [1, sealed::BODY - 1, sealed::BODY, sealed::BODY + 1, 2 * sealed::BODY] {
+            let b = sealed::seal(&KEY, of, 0, sealed::START, &body[..n]).unwrap();
+            assert_eq!(sealed::plain_len(b.len() as u64), Some(n as u64));
+            assert!(open(&b).unwrap() == body[..n]);
+        }
+    }
+
+    /// A volume from before the block-by-block form keeps the old one, readable by the kernel before this, until
+    /// the admin says otherwise; then each file changes over when it is next written, and both forms are read.
+    #[test]
+    fn an_older_volume_keeps_the_whole_file_seal_until_upgraded() {
+        let mut fs = vol();
+        fs.sb.chunked = false;
+        fs.commit().unwrap();
+        let mut fs = AuraFs::mount(fs.into_device(), 2).unwrap();
+        assert!(!fs.sealed_by_block());
+        fs.unlock(1000, KEY);
+        let (a, b) = ("/home/alice/a", "/home/alice/b");
+        let body = std::vec![5u8; 9000];
+        for f in [a, b] { fs.write_file(&ALICE, f, &body, false).unwrap(); fs.write_file(&ALICE, f, b"x", true).unwrap(); }
+        let flags = |fs: &mut AuraFs<RamDisk>, p: &str| { let i = fs.stat(&ALICE, p).unwrap().ino; fs.inode(i).unwrap().flags };
+        assert_eq!(flags(&mut fs, a), F_ENCRYPTED);
+        assert_eq!(fs.seal_by_block(&ALICE), Err(FsError::Denied));
+        fs.seal_by_block(&Cred::KERNEL).unwrap();
+        let mut fs = AuraFs::mount(fs.into_device(), 3).unwrap();
+        assert!(fs.sealed_by_block());
+        assert_eq!(fs.stat(&ALICE, a).unwrap().size, 9001);
+        assert_eq!(fs.write_file(&ALICE, a, b"y", true), Err(FsError::Locked));
+        fs.unlock(1000, KEY);
+        fs.write_file(&ALICE, a, b"y", true).unwrap();
+        fs.write_file(&ALICE, a, b"z", true).unwrap();
+        assert_eq!((flags(&mut fs, a), flags(&mut fs, b)), (F_ENCRYPTED | F_CHUNKED, F_ENCRYPTED));
+        assert_eq!(fs.stat(&ALICE, a).unwrap().size, 9003);
+        assert_eq!(fs.read_file(&ALICE, a).unwrap(), [body.as_slice(), b"xyz"].concat());
+        assert_eq!(fs.read_file(&ALICE, b).unwrap(), [body.as_slice(), b"x"].concat());
+        // A new key, and publishing, take either form; a public file has neither flag.
+        fs.rekey_owned(1000, [8; 32]).unwrap();
+        assert_eq!(fs.read_file(&ALICE, a).unwrap().len(), 9003);
+        fs.set_sphere(&ALICE, a, Sphere::Public).unwrap();
+        assert_eq!(flags(&mut fs, a), 0);
+        assert_eq!(fs.read_file(&ALICE, a).unwrap().len(), 9003);
+        assert!(fs.check().unwrap().errors.is_empty());
+        assert_eq!(AuraFs::format_shared(RamDisk::new(2048), "s", 1, 1, Compression::None).unwrap().seal_by_block(&Cred::KERNEL), Err(FsError::Unsupported));
     }
 
     // ------------------------------------------------------------- fault injection (roadmap Sprint 2)

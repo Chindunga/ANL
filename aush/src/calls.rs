@@ -150,7 +150,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: CPU,     name: "cpu",     args: "",                about: "processor model, features and cores",     alias: "lscpu" },
     CallDef { id: DEVICES, name: "devices", args: "[links|<slot>]",  about: "PCI devices, drivers and link inventory",  alias: "lspci" },
     CallDef { id: DIAG,    name: "diag",    args: "[to <file>]",     about: "diagnostic report: system, processes, devices, drivers, disks, services, recent crashes", alias: "" },
-    CallDef { id: DISK,    name: "disk",    args: "[scrub|trim]",    about: "volume usage and AuraFS details; scrub overwrites free space, trim discards it (admin)", alias: "df" },
+    CallDef { id: DISK,    name: "disk",    args: "[scrub|trim|upgrade]", about: "volume usage and AuraFS details; scrub overwrites free space, trim discards it, upgrade seals private files block by block (admin)", alias: "df" },
     CallDef { id: DISPLAY, name: "display", args: "[mode <width>x<height> | mode auto | <output> extend|left|right|above|below [of <output>]|mirror|dark]", about: "screen size, outputs and modes; what each further monitor shows and where; the mode for the next start (admin)", alias: "xrandr" },
     CallDef { id: DRIVERS, name: "drivers", args: "",                about: "user-mode drivers, their devices and media", alias: "lsmod" },
     CallDef { id: DRIVES,  name: "drives",  args: "[health]",        about: "every disk: SATA, NVMe, IDE, USB; health shows SMART", alias: "lsblk" },

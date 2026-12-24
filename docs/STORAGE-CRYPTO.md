@@ -9,7 +9,7 @@ accounts and the audit log are in [SECURITY-BASELINE.md](SECURITY-BASELINE.md).
 
 | Layer | Protects | Cipher | Authenticated | Source |
 |---|---|---|---|---|
-| File encryption (AuraFS `F_ENCRYPTED`) | Contents of Private files of accounts with a key vault | XChaCha20-Poly1305 per file, under the owner's file key; associated data `"aurafs-e"`, inode number, owner | Yes, per file | `aurafs/src/lib.rs` |
+| File encryption (AuraFS `F_ENCRYPTED`) | Contents of Private files of accounts with a key vault | XChaCha20-Poly1305 under the owner's file key, per 4 KiB block with each block tied to the one before (older volumes: per file); associated data: inode number, owner, and for a block its number, whether it is the last, and the tag before it | Yes, for the file as a whole | `aurafs/src/lib.rs`, `sealed.rs` |
 | Full-disk encryption (`fde`) | Every block of a second disk | Wide-block BEAR (keyed SHA-256 and XChaCha20), block number as tweak | No | `aurafs/src/fde.rs` |
 | Account vault | File keys | XChaCha20-Poly1305 under a key from Argon2id of the PIN; an X25519 sealed-box copy for the admin | Yes | `aush/src/users.rs` |
 | Offline backups (`.aab`) | Whole volume images | Authenticated, with a separate 32-byte key | Yes | `aurafs-tool` |

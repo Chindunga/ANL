@@ -2,7 +2,7 @@
 
 ## Unreleased (after 0.11.0)
 
-- AuraFS: an append to a plain file (every system log is one) no longer rewrites the file. It copies the last block and adds to it, so a line costs the same at any length, about 10 block writes with the journal's. Encrypted, compressed and v4 files are still written whole.
+- AuraFS: an append no longer rewrites the file. It copies the last block and adds to it, so a line costs about 10 block writes at any length, most of them the journal's. System logs gain at once. Private files are now sealed block by block, with each block tied to the one before; new disks have this, and `disk upgrade` (admin) turns it on for an existing one. Kernels before this one cannot read files written that way. Compressed files and v4 volumes still write files whole.
 - Disks: a crafted 48 KiB ISO 9660 image could make the file system process ask for 3.5 GB and end. Sizes read from a disk are now checked against the disk before any memory is reserved, in every file system.
 - Services log: after a burst (`services reload` logs some 300 lines) `/var/log/services.log` lagged seconds behind, and a crash then would have lost those lines. The kernel now hands them to `logd` as fast as it reads them.
 - Kernel: page frames, DMA buffers, huge pages, IOMMU domains and device interrupts are owned values that go back by themselves (`owned.rs`). Two faults went with it: after an unconfirmed IOMMU setup no driver could ever start on that device again, and a page that could be neither swapped nor mapped back was lost.

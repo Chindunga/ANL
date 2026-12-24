@@ -11,10 +11,11 @@ documents and commits named in each record.
 |---|---|---|
 | [0001](0001-drivers-in-ring-3.md) | Device drivers run as signed ring-3 processes | Accepted |
 | [0002](0002-abi-minor-versions.md) | One system-call ABI, grown by minor versions, generated reference | Accepted |
-| [0003](0003-aurafs-whole-file-units.md) | AuraFS stores a file's content as one sealed or compressed unit | Accepted, revisit (append cost) |
+| [0003](0003-aurafs-whole-file-units.md) | AuraFS stores a file's content as one sealed or compressed unit | Superseded by 0007 for plain and encrypted files |
 | [0004](0004-kernel-doorbell.md) | Requests to the kernel task ring a doorbell that skips the idle halt | Accepted |
 | [0005](0005-qemu-from-source.md) | Tests run on a QEMU built from a pinned upstream release | Accepted |
 | [0006](0006-whole-serial-lines.md) | Serial log lines go out whole under a bounded lock | Accepted |
+| [0007](0007-aurafs-sealed-by-block.md) | AuraFS seals private files block by block, and appends copy only the last block | Accepted |
 
 ## Template
 
