@@ -1805,6 +1805,19 @@ def app_permissions_smoke():
         t = finish_app(n)
         assert "prompt: show appdemo files.write" not in t and re.search(r"appdemo write: allowed", t), t
         q.run("apps", r"out: [^\n]*allowed: files\.read,files\.write")
+        # A permission taken away while a request waits: the lock the app waited for is not given to it.
+        n = q.mark(); q.run("run appdemo hold"); require(r"appdemo hold: locked", n)
+        holder = re.search(r"started appdemo[^\n]*pid (\d+)", log()[n:]).group(1)
+        n = q.mark(); q.run("run appdemo wait"); require(r"appdemo lock: waiting", n)
+        q.run("revoke appdemo files.read", r"out: [^\n]*appdemo")
+        n = q.mark(); q.run(f"end {holder}"); require(r"appdemo lock: answered 13 ", n)
+        require(r"\[deny\] app appdemo pid \d+: a lock it waited for needs files\.read", n)
+        # The refused request left no lock behind, and with the permission back the same wait succeeds.
+        q.run("permit appdemo files.read", r"out: [^\n]*appdemo")
+        n = q.mark(); q.run("run appdemo hold"); require(r"appdemo hold: locked", n)
+        holder = re.search(r"started appdemo[^\n]*pid (\d+)", log()[n:]).group(1)
+        n = q.mark(); q.run("run appdemo wait"); require(r"appdemo lock: waiting", n)
+        n = q.mark(); q.run(f"end {holder}"); require(r"appdemo lock: answered ok", n)
         # Settings > Permissions.
         n = q.mark(); q.click(20, 16); require(r"wm: open Settings", n)
         n = q.mark(); q.click(380 + 16 + 1 * 93 + 44, 148); require(r"settings: page Permissions", n)

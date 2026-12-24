@@ -61,8 +61,14 @@ Effective permissions are worked out again on every call, so a change applies fr
 | The app or its developer certificate is revoked by a signed revocation list | The next start: it is refused | Running processes are not ended |
 | Nobody answers a prompt | After 120 s | The held call is refused. A prompt for a user who is not at the screen waits for them (fast user switching) and times out the same way |
 
+A request can wait across the change: a lock request (`flock`) waits until the holder lets go. Its permission is
+checked again when its turn comes, and it is refused (`Acces`) if the app may no longer read the file. Otherwise the
+app would get a lock that also keeps the user from changing the file. The `app-permissions` suite does this with
+`appdemo`.
+
 What revocation does not take back:
 
+- Locks the app already holds, until it unlocks or ends.
 - Files the app opened before the change stay open until it closes them. File numbers are checked against the
   process on every read and write, but not against the permission.
 - Network connections it opened stay open until closed.

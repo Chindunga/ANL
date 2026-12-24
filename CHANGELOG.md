@@ -7,6 +7,7 @@
 - Screen reader: the sound card stops after the last word. It ran on silently, sometimes for 30 s, unless its position happened to be read exactly at the end of a page.
 - Kernel: a rare hang is fixed. The timer tick could wait for the heap's lock while the kernel task it had stopped held it, when a program waited for a priority-inheritance lock or for a child. Test images now count heap use in such ticks.
 - Scheduler: a request from one processor for another to switch programs got lost whenever the first still held the scheduler's lock, which was nearly always. The other now waits for it for up to 0.1 ms. Woken programs get their processor at once instead of at its next tick; a call to the system service takes 0.8 ms instead of 3.
+- Permissions: an app that waits for a file lock does not get it if its permission to read files is taken away meanwhile. It did, and the lock then kept the user from changing the file.
 - Programs can withdraw a request to the system service they no longer want, for example one that waits for a file lock (`call_cancel`, ABI 1.26).
 - Tests: the kernel's own unit tests now run in CI (`scripts/kernel-unit-tests.sh`). Those of the file locks, the request order, USB4 and Intel media were run only by hand.
 - Programs: starting one and waiting for it to end takes 6 to 9 ms instead of 90 to 130 (in QEMU). The parent, and whoever reads the program's pipe, used to hear of its end only after the desktop had drawn.

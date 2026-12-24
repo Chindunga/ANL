@@ -235,7 +235,10 @@ Since 2026-12-22 ([CAPABILITIES.md](CAPABILITIES.md)):
 - Prompts name the exact file or shell call and, for a child, the program that asked. The apps suite checks
   the file path in the prompt.
 
-Not yet: a test that revokes while a call is in progress, and destination limits for `network`.
+- Revoking while a request waits (2026-12-24): a file lock an app waited for is refused if its permission went
+  meanwhile. It used to be granted. Tested in the `app-permissions` suite.
+
+Not yet: destination limits for `network`.
 
 ## Phase 2 §7.4 — Encryption, TPM and audit
 

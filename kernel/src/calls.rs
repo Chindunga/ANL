@@ -447,6 +447,18 @@ pub(crate) fn file_service(con: &mut Console, req: &proc::CallReq, id: u8, args:
     }
 }
 
+/// Whether a program that waited for a lock on `path` may still read the file, as when it asked.
+fn lock_allowed(s: &mut Sess, once: &[(u32, u16)], req: &proc::CallReq, path: &str) -> bool {
+    let (app, declared) = proc::app_of(req.pid).unwrap_or_default();
+    let Some(home) = s.accounts.iter().find(|a| a.uid == req.uid).map(|a| a.home.clone()) else { return false };
+    let (mut effective, blocked) = s.app_access(req.uid, &app, declared);
+    for (p, m) in once { if *p == req.pid { effective = effective.or(apppkg::Perms(*m)); } }
+    let caller = apppkg::Caller { app: &app, home: &home, declared: apppkg::Perms(declared), effective, blocked };
+    let ok = apppkg::check(&caller, aush::calls::READ, &[path], &|p: &str| String::from(p)) == apppkg::Verdict::Allow;
+    if !ok { serial::write_line(&format!("[deny] app {} pid {}: a lock it waited for needs files.read", app, req.pid)); }
+    ok
+}
+
 impl Console {
     /// Answers a held file-service request with one line, after the usual header.
     pub(crate) fn answer_later(&self, req: &proc::CallReq, line: &str) {
@@ -488,8 +500,16 @@ impl Console {
         if let Some(n) = self.s.host.hw.nic.as_mut() { if n.socks().iter().any(|x| !proc::alive(x.1)) { n.sock_reap(); } }
         self.net_waits_step(now_ms);
         self.locks.drop_waiters(&proc::still_wanted);
-        let (granted, expired) = self.locks.service(now_ms, &proc::begin);
+        let (s, once, mut lost) = (&mut self.s, &self.once, Vec::new());
+        let (granted, expired) = self.locks.service(now_ms, &mut |r, path| {
+            if !proc::begin(r) { return false; }
+            // Its permission was checked when it asked; it may have been taken away while it waited.
+            let ok = lock_allowed(s, once, r, path);
+            if !ok { lost.push(r.clone()); }
+            ok
+        });
         for r in granted { self.answer_later(&r, "ok"); }
+        for r in lost { self.answer_later(&r, &format!("{}{} the permission to read this file was taken away", aurora_gfx::provider::style::ERR, proc::sysabi::Errno::Acces as i32)); }
         for (r, e) in expired {
             let why = match e { fslock::Refused::Busy(p) => format!("still held by process {} when the timeout passed", p), fslock::Refused::Limit => String::from("too many locks") };
             self.answer_later(&r, &format!("{}{} {}", aurora_gfx::provider::style::ERR, proc::sysabi::Errno::Again as i32, why));
