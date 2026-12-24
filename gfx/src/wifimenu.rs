@@ -35,10 +35,12 @@ pub struct Menu {
     pub asking: Option<usize>,
     pub pass: String,
     pub msg: String,
+    /// The row the keyboard is on (Up and Down; Enter picks it).
+    pub sel: usize,
 }
 
 impl Menu {
-    pub fn new(lines: &[String]) -> Menu { Menu { nets: lines.iter().filter_map(|l| Net::parse(l)).take(ROWS_MAX).collect(), asking: None, pass: String::new(), msg: String::new() } }
+    pub fn new(lines: &[String]) -> Menu { Menu { nets: lines.iter().filter_map(|l| Net::parse(l)).take(ROWS_MAX).collect(), asking: None, pass: String::new(), msg: String::new(), sel: 0 } }
     pub fn connected(&self) -> Option<usize> { self.nets.iter().position(|n| n.connected) }
     /// Rows below the networks: the passphrase field while asking, a "Disconnect" row while connected.
     fn extra(&self) -> usize { self.asking.is_some() as usize + self.connected().is_some() as usize }
@@ -107,6 +109,7 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, m: &Menu, accent: Color, w: f32) {
     }
     for (i, n) in m.nets.iter().enumerate() {
         let r = row_rect(w, m, i);
+        if m.asking.is_none() && i == m.sel && !n.connected { cv.fill_rrect(r.x, r.y, r.w, r.h, 9.0, WHITE, 0.07); }
         if m.asking == Some(i) || n.connected { cv.fill_rrect(r.x, r.y, r.w, r.h, 9.0, if n.connected { accent } else { WHITE }, if n.connected { 0.30 } else { 0.10 }); }
         if n.connected { crate::icons::tick(cv, r.x + 16.0, r.y + r.h * 0.5, 12.0, ON_GLASS, 1.0); }
         let mut name = n.ssid.clone();

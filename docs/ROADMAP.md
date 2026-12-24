@@ -358,7 +358,7 @@ Avoid expanding the driver catalogue faster than it can be validated.
 - [x] Integrate a well-reviewed TLS implementation.
 - [x] Add connection tracking and stateful firewall policy.
 - [x] Add network interface configuration and diagnostics.
-- [ ] Complete Wi-Fi management. (Stage 1: a station in netd, WPA2-Personal and CCMP over a simulated radio, `wifi` suite; open: chipset drivers, saved networks, a desktop control, WPA3.)
+- [ ] Complete Wi-Fi management. (Stage 1: a station in netd, WPA2-Personal and CCMP over a simulated radio, `wifi` suite. Stage 2: remembered networks in `/etc/aura/wifi`, joined by netd on its own. Stage 3: the desktop's Wi-Fi menu. Open: chipset drivers, WPA3, a Settings page.)
 - [x] Evaluate VPN support after the core network API is stable. (WireGuard, `vpn` suite)
 - [x] Test malformed packets, retransmission, fragmentation, timeouts, and congestion.
 ### Acceptance criteria

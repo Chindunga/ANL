@@ -467,7 +467,7 @@ Where each step stands:
 | Step | State |
 |---|---|
 | 1. Stabilize storage, USB, display, input, audio | The drivers run in ring 3 with lifecycle states (§9.1), fault injection (§8.2) and the hwcheck run (§9.2). The remaining intermittent failures are the last item of the roadmap work (flaky tests) |
-| 2. Ethernet and Wi-Fi | Ethernet (e1000, rtl8139, virtio-net) in netd. Wi-Fi: a station with WPA2-Personal in netd (`wifiproto`), tested over a simulated radio against an independent access point (`wifi` suite); no chipset driver yet (WIRELESS.md) |
+| 2. Ethernet and Wi-Fi | Ethernet (e1000, rtl8139, virtio-net) in netd. Wi-Fi: a station with WPA2-Personal in netd (`wifiproto`), tested over a simulated radio against an independent access point (`wifi` suite); remembered networks rejoined on their own; a Wi-Fi menu on the desktop's bar; no chipset driver yet (WIRELESS.md) |
 | 3. Battery, thermal, fan, lid, power button | Partially implemented: AML readings and sleep actions work when methods need no hardware; EC-backed laptop readings and active fan control remain unavailable |
 | 4. Suspend/resume lifecycle | S3 with Suspended/Active lifecycle moves (§9.1), powerd's notices; resume tested in QEMU 11.2.0 (boot 4), not on hardware |
 | 5. Bluetooth | Not started (after step 4 holds on hardware) |

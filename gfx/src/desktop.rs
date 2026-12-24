@@ -633,6 +633,9 @@ impl Desktop {
             (Key::Enter, Some(i)) => { self.wifi_pick(i, p); return Redraw::Full; }
             (Key::Char(c), Some(_)) => { if m.pass.chars().count() < 63 && !c.is_control() { m.pass.push(c); } }
             (Key::Backspace, Some(_)) => { m.pass.pop(); }
+            (Key::Up, None) => { m.sel = m.sel.saturating_sub(1); }
+            (Key::Down, None) => { m.sel = (m.sel + 1).min(m.nets.len().saturating_sub(1)); }
+            (Key::Enter, None) => { let i = m.sel; self.wifi_pick(i, p); return Redraw::Full; }
             (_, Some(_)) => return Redraw::None,
             _ => return Redraw::None,
         }
@@ -2876,6 +2879,24 @@ impl Desktop {
             d = d.child(people);
             d = d.child(Node::new(Role::TextField, "PIN", full).value(secret_value(ls.pin.chars().count())).states(FOCUSED));
             if !ls.msg.is_empty() { d = d.child(Node::new(Role::Status, ls.msg.clone(), full)); }
+            return root.child(d);
+        }
+        // The Wi-Fi menu has the keys while open: its rows, or its passphrase field (how many characters, never which).
+        if let Some(m) = &self.wifi {
+            let mut d = Node::new(Role::Dialog, "Wi-Fi", full);
+            let mut list = Node::new(Role::List, "Networks", full);
+            let k = m.nets.len();
+            for (i, n) in m.nets.iter().enumerate() {
+                let v = format!("{}{}", if n.secure { "secure" } else { "open" }, if n.connected { ", connected" } else if n.known { ", saved" } else { "" });
+                list = list.child(Node::new(Role::ListItem, n.ssid.clone(), full).value(v).pos(i, k).states(if m.asking.is_none() && i == m.sel { SELECTED | FOCUSED } else { 0 }));
+            }
+            if k == 0 { list = list.states(FOCUSED).value("no networks in range"); }
+            d = d.child(list);
+            if let Some(i) = m.asking {
+                let name = format!("Passphrase for {}", m.nets.get(i).map_or("", |n| n.ssid.as_str()));
+                d = d.child(Node::new(Role::TextField, name, full).value(secret_value(m.pass.chars().count())).states(FOCUSED));
+            }
+            if !m.msg.is_empty() { d = d.child(Node::new(Role::Status, m.msg.clone(), full)); }
             return root.child(d);
         }
         root = root.child(Node::new(Role::MenuBar, "Bar", Rect::new(0.0, 0.0, wf, BAR_H))

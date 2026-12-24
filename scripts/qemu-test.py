@@ -4845,6 +4845,12 @@ def wifi_smoke():
         n = q.mark(); q.click(*ROW2); require(r"wifi menu: disconnect \(left the network\)", n, 10)
         require(r"wifi: left 'AuroraNet'", n, 10)
         n = q.mark(); q.click(600, 500); require(r"wifi menu: closed", n, 10)   # a click outside closes it; the Terminal keeps the keys
+        # By keyboard, with the screen reader: rows are said with their state, Down moves, Escape closes.
+        q.run("a11y reader on", r"reader: Screen reader on")
+        n = q.mark(); q.click(*WIFI_ICON); require(r"reader: AuroraNet, [^\n]*secure, saved[^\n]*1 of 2", n, 15)
+        n = q.mark(); q.mon("sendkey down", 0.3); require(r"reader: AuroraCafe, [^\n]*open[^\n]*2 of 2", n, 10)
+        n = q.mark(); q.mon("sendkey esc", 0.3); require(r"wifi menu: closed", n, 10)
+        q.run("a11y reader off", r"reader: Screen reader off")
         # The passphrase never reaches the log (the join lines are traced as "[arguments hidden]").
         if passphrase in log() or "wrong-passphrase" in log(): failures.append("wifi: a passphrase appears in the serial log")
         pmk = hashlib.pbkdf2_hmac("sha1", passphrase.encode(), b"AuroraNet", 4096, 32).hex()
@@ -4873,6 +4879,7 @@ def wifi_smoke():
         require(r"wifi menu: could not join 'AuroraNet': the 4-way handshake did not finish", n, 20)
         n = q.mark(); q.click(*ROW0); require(r"wifi menu: asking for the passphrase of 'AuroraNet'", n, 10)
         q.type(passphrase, enter=False); time.sleep(0.5); q.shot("wifi-menu-passphrase")
+        require(r"wifi menu: asking", n, 1)
         q.mon("sendkey ret", 0.1)
         require(r"wifi menu: joined 'AuroraNet'", n, 20)
         require(r"\[ ok \] wifi: 1 remembered network\(s\) saved to /etc/aura/wifi", n, 10)

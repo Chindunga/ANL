@@ -49,7 +49,9 @@ remembered network, and a tick for the one in use; a Disconnect row follows. A c
 network; for a remembered WPA2 network the kernel sends netd the stored PMK in place of a passphrase. For a new
 WPA2 network the menu shows a passphrase field: typed text appears as dots, Enter joins, Escape steps back. The
 text is zeroed once used, and when the screen locks. The menu only asks; netd decides and does the work. It uses
-desktop calls 46 to 48 (`wifi_networks`, `wifi_join`, `wifi_leave`). Its trace lines (`wifi menu: ...`) name
+desktop calls 46 to 48 (`wifi_networks`, `wifi_join`, `wifi_leave`). It works from the keyboard: Up and Down
+choose a row, Enter joins, Escape closes. The screen reader says each row with its state ("AuroraNet, list item,
+secure, saved, 1 of 2") and the passphrase field by its length only. Its trace lines (`wifi menu: ...`) name
 networks, never what was typed.
 
 **Secrets.** The join line is kept out of terminal echo, history and the trace ("net [arguments hidden]"). netd
