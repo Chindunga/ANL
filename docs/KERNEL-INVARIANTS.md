@@ -127,22 +127,27 @@ record the new process.
   (every such call given a read-only page) and `filemap`, in the `uaccess`
   and process suites; both failed on the old kernel.
 
-## 3. Address-space aliasing
+## 3. Address-space ownership
 
-`Task::sp()` and `sp_mut()` turn the task's `Space` (or a thread's shared
-`Space` pointer) into `&'static` references through raw pointers. `user_buffer`
-now takes `&mut self`; its former `&self`-to-`&mut` cast has been removed.
-Rust's borrow checker still does **not** fully protect a `Space`. The remaining
-protection is:
-
-- **Invariant S-1:** a `Space` is read or written only with SCHED held,
-  except the kernel task's limbo and deferred-free paths, which run after a
-  TLB shootdown and also take SCHED.
-
-The remaining raw-pointer-to-reference pattern is still not a sound ownership
-model in Rust's aliasing model. Removing it means giving `Space` an owning
-handle that is borrowed only from the SCHED guard. That is a refactor of about
-60 call sites, tracked as risk R-16.
+- **Invariant S-1:** a `Space` is read or written only with SCHED held. Since
+  2026-12-24 the compiler checks this. Every process's `Space` lives in a table
+  inside the scheduler's state (`Sched.spaces`), and a task holds a `SpaceId`:
+  a slot number and a generation. `Task::sp` and `sp_mut` borrow the table, so
+  a reference cannot outlive the SCHED guard, and two mutable references to one
+  space cannot exist at once. Before, they made `&'static` references out of
+  raw pointers (risk R-16).
+- A process owns its space. Its threads hold the same `SpaceId` and are marked
+  `thread`; sums over all tasks use `Task::own`, which skips them.
+- A name is dead once its space is gone (the process was collected, or `exec`
+  replaced the space): lookups give None, even after the slot is used again.
+- A space leaves the table only by value (`Spaces::take`), in `collect` and
+  `exec_into`, and is freed or put in DMA quarantine after SCHED is let go.
+- **Fixed on the way:** the crash report of a thread read its process's space
+  after SCHED was let go, and a thread could be started in a process that had
+  been ended since it asked.
+- Physical memory reached through a translated address is still raw memory:
+  the borrow covers the page tables and the books, not the bytes, which user
+  threads on other CPUs may change at any time.
 
 ## 4. TLB shootdown
 
@@ -187,7 +192,7 @@ confirms every other CPU has flushed.
 | Debug-build lock-held counter to check §1 "lending CPU 0" at run time | Done in test images (`klock.rs`) |
 | Audit `chan.rs`, `shm.rs`, `swap.rs`, `video.rs`, service ports | Done, see §7 |
 | Concurrency stress test: many threads of one process mapping, unmapping and paging out on all CPUs | `threadmem`: 3 workers mapping, filling, checking and unmapping while the main thread pages out (memory suite) |
-| Replace raw-pointer `Space` access (S-1) | Not started (R-16) |
+| Replace raw-pointer `Space` access (S-1) | Done 2026-12-24, see §3 (R-16) |
 
 ## 7. Object audit (2026-12-16)
 

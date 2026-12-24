@@ -4986,6 +4986,14 @@ def check_uaccess(q):
     text = log()[n:]
     for w in UACCESS:
         if not re.search(rf"uaccess: {re.escape(w)} ok", text): failures.append(f"uaccess: {w}")
+    # A thread's crash: its stack is in memory its process owns, read through the scheduler's table (S-1).
+    n = q.mark(); q.run("run uaccess thread")
+    if not wait_for(r"crash: uaccess \(pid \d+\) stopped by a fault", n, 60): failures.append("uaccess: no crash report for a thread")
+    wait_for(r"crash\| core      ", n, 20); time.sleep(1); text = log()[n:]
+    for pat in [r"crash\| touching  0x100000", r"crash\| stack \(from rsp\)\ncrash\|   0x[0-9a-f]+: 0x7472656164212121",
+                r"crash\| core      /var/log/crash/\d{4}-uaccess-\d+\.core \(\d+ KiB, ELF"]:
+        if not re.search(pat, text): failures.append(f"uaccess: thread crash report: {pat}")
+    if "BAD" in text: failures.append("uaccess: the process outlived its thread's crash")
     n = q.mark(); q.run("run filemap")
     if not wait_for(r"filemap: done", n, 90): failures.append("filemap: did not finish")
     text = log()[n:]

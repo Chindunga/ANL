@@ -13,8 +13,23 @@ fn set(p: *mut u8, v: u32) { unsafe { (p as *mut u32).write_volatile(v) } }
 fn lock(p: *const u8) -> u64 { syscall4(SYS_FUTEX, p as u64, FUTEX_LOCK_PI, 0, 0) }
 fn unlock(p: *const u8) -> u64 { syscall4(SYS_FUTEX, p as u64, FUTEX_UNLOCK_PI, 0, 0) }
 fn idle(_: u64) {}
+/// A second thread reads kernel memory: the crash report must show its stack, which lies in the process's memory.
+fn fall(_: u64) {
+    unsafe { core::arch::asm!("push r12", "mov rax, qword ptr [0x100000]", "pop r12", in("r12") 0x7472_6561_6421_2121u64, out("rax") _); }
+    say("uaccess: read kernel memory: BAD\n");
+}
+fn crash_in_thread() -> i32 {
+    let Ok(stack) = mmap_anon(16 * 1024, true, false) else { return 1; };
+    if thread(fall, 0, stack, 16 * 1024).is_err() { say("uaccess: thread BAD\n"); }
+    sleep(5000);
+    say("uaccess: the process outlived its thread's crash: BAD\n");
+    1
+}
 
 fn main() -> i32 {
+    let mut b = [0u8; 256];
+    let block = args_into(&mut b);
+    if arg_block(block).0.next() == Some("thread") { return crash_in_thread(); }
     let fault = Errno::Fault.ret();
     let me = pid() as u32 & FUTEX_TID_MASK;
     let Ok(page) = mmap_anon(4096, true, true) else { say("uaccess: mapping BAD\n"); return 1; };

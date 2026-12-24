@@ -41,7 +41,7 @@ Phase 0 exit criteria:
 | Concurrency and lifecycle stress tests | QEMU tested: `threadmem` (3 workers, frame reuse under pageout), `synctest` waits, ahci ended mid-write in `power-cut` |
 | Storage fault injection | Host tested: reordered writes, I/O errors, torn sectors (AuraFS) |
 | File system recovery after forced shutdown | QEMU tested: `power-cut` (3 cuts on one disk, files whole or absent; driver restart mid-burst) |
-| Record unresolved invariants and risks | Done for this pass: R-16..R-18, KERNEL-INVARIANTS.md §6–7 |
+| Record unresolved invariants and risks | Done for this pass: R-16..R-18, KERNEL-INVARIANTS.md §6–7. R-16 closed 2026-12-24: address spaces are borrowed through the scheduler guard |
 
 ## Sprint 3 — Security and driver boundaries
 
