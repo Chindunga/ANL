@@ -22,6 +22,45 @@ fn session(user: &str) -> Session<RamDisk, MockHost> {
     s
 }
 
+/// A machine with a print service that takes everything but empty jobs.
+struct PrintHost(std::vec::Vec<(String, String, String, String)>);
+impl Host for PrintHost {
+    fn uptime_ms(&self) -> u64 { 0 }
+    fn clock_text(&self) -> String { String::new() }
+    fn mem(&self) -> MemInfo { MemInfo { heap_used: 0, heap_total: 0, phys: 0 } }
+    fn sys(&self) -> Vec<(String, String)> { Vec::new() }
+    fn boot_log(&self) -> Vec<String> { Vec::new() }
+    fn print_net(&mut self, uri: &str, job: &str, user: &str, format: &str, _: &[u8]) -> Result<u32, String> {
+        self.0.push((uri.into(), job.into(), user.into(), format.into()));
+        Ok(self.0.len() as u32)
+    }
+}
+
+#[test]
+fn the_print_sheet_lists_printers_and_prints_with_the_persons_rights() {
+    users::set_cost(aurora_crypto::kdf::Cost { m_kib: 64, t: 1, p: 1 });
+    let mut fs = AuraFs::format(RamDisk::new(4096), "Aurora Disk", 1, 1).unwrap();
+    seed::populate_fixture(&mut fs).unwrap();
+    let mut s = Session::new(fs, PrintHost(Vec::new()), "alice");
+    s.strict_surface = false;
+    assert!(Provider::printers(&mut s).is_empty(), "no printers, and no parallel port on this host");
+    s.fs.write_file(&Cred::KERNEL, printers::FILE, b"office\tipp://10.0.0.5/ipp/print\n", false).unwrap();
+    assert_eq!(Provider::printers(&mut s), [String::from("office\tipp://10.0.0.5/ipp/print")]);
+    // A name with spaces and a word `print` uses are only a file here.
+    let c = s.cred();
+    s.fs.write_file(&c, "/public/my status on lpt.txt", b"page", false).unwrap();
+    let r = s.print_file("/public/my status on lpt.txt", "office").unwrap();
+    assert!(r.contains("job 1 for 'office'"), "{r}");
+    assert_eq!(s.host.0, [("ipp://10.0.0.5/ipp/print".into(), "my status on lpt.txt".into(), "alice".into(), "text/plain".into())]);
+    // Another person's private file, a printer that is not there, an empty file.
+    let e = s.print_file("/home/bob/diary.txt", "office").unwrap_err();
+    assert!(!e.starts_with("print") && !e.is_empty(), "{e}");
+    assert_eq!(s.print_file("/public/my status on lpt.txt", "attic").unwrap_err(), "no printer of that name (see print printers)");
+    s.fs.write_file(&c, "/public/empty.txt", b"", false).unwrap();
+    assert_eq!(s.print_file("/public/empty.txt", "office").unwrap_err(), "the file is empty");
+    assert_eq!(s.host.0.len(), 1);
+}
+
 fn text(r: &Run) -> String { r.lines.join("\n") }
 
 /// What the Aura Shell program prints for a line: `look`, `info`, `tree` and `syscalls` are laid out in ring 3

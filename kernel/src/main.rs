@@ -1341,6 +1341,8 @@ impl Provider for Console {
             Err(e) => e,
         }
     }
+    fn printers(&mut self) -> Vec<String> { Provider::printers(&mut self.s) }
+    fn print_file(&mut self, path: &str, printer: &str) -> Result<String, String> { Provider::print_file(&mut self.s, path, printer) }
     fn package_at(&mut self, path: &str) -> Result<aurora_gfx::provider::PkgRow, String> { self.s.package_info(path) }
     fn pending_prompt(&mut self) -> Option<aurora_gfx::provider::PromptReq> {
         // Only the person at the screen answers for their own programs; others wait for their person to return.
@@ -4458,6 +4460,15 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             // The reader's voice first: it gives the card up before the Player's sound goes in.
             speechport::poll(session.s.host.hw.hda.as_mut(), session.player.is_some());
             printport::poll();
+            for e in printport::take_ended() {
+                // Told to its owner while they are the one signed in; `print status` keeps it for later.
+                if e.user != session.s.me.name { continue; }
+                // Behind the sign-in screen a warning would show the file's name: there it only waits in the centre.
+                let warn = !e.ok && !desktop.locked();
+                let note = aurora_gfx::provider::Effect::Notify(String::from(if e.ok { "Printed" } else { "Not printed" }), if e.ok { e.name } else { format!("{}: {}", e.name, e.how) }, warn);
+                let r = desktop.shell_effects(alloc::vec![note], &mut session);
+                bump(r, &mut redraw);
+            }
             for req in desktop.take_media_requests() {
                 let hda = session.s.host.hw.hda.as_mut();
                 match (req, session.player.as_mut()) {

@@ -321,6 +321,8 @@ calls! {
     49 mut wifi_known() -> Vec<String>;
     50 mut wifi_forget(ssid: &str => String) -> Result<String, String>;
     51 mut wifi_status() -> String;
+    52 mut printers() -> Vec<String>;
+    53 mut print_file(path: &str => String, printer: &str => String) -> Result<String, String>;
 }
 
 /// The command words whose arguments the Terminal never echoes or keeps (PINs, passphrases). A private

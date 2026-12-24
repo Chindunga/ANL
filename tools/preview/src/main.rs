@@ -41,6 +41,7 @@ fn main() {
     std::fs::create_dir_all("target/preview").unwrap();
     let only = std::env::args().nth(1).unwrap_or_default();
     if only == "lumen" { lumen(&mut d, &mut s); return; }
+    if only == "print" { print_sheet(&mut d, &mut s); return; }
     if only == "look" { look(&mut d, &mut s); return; }
     if only == "perms" { perms(&mut d, &mut s); return; }
     if only == "disks" { disks(&mut d, &mut s); return; }
@@ -570,4 +571,22 @@ fn damage(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
         copied / 1000, frames * (w * h) as u64 / 1000, d.comp.misses);
     println!("compose: {} kpixels composed in all", d.comp.composed_px / 1000);
     if bad > 0 || surf_bad > 0 || sched_bad > 0 || layer_bad > 0 || d.comp.misses > 0 { 1 } else { 0 }
+}
+
+/// The print sheet over Files: opened with Ctrl+P, moved, and a refusal (this host has no print service).
+fn print_sheet(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
+    let file: String = (0..9).map(|i| format!("printer-{i}\tipp://printer-{i}.local/ipp/print\n")).collect();
+    let key = |d: &mut Desktop, s: &mut Session<RamDisk, Sim>, k: Key| { d.handle(Event::Key(k), s); };
+    d.ensure_open(aurora_gfx::App::Files, s);
+    for k in [Key::End, Key::Ctrl('p')] { key(d, s, k); }
+    d.render(); save(d.back(), "print-none");
+    key(d, s, Key::Escape);
+    s.fs.write_file(&aurafs::Cred::KERNEL, "/etc/aura/printers", file.as_bytes(), false).unwrap();
+    for k in [Key::Ctrl('p'), Key::Down] { key(d, s, k); }
+    d.render(); save(d.back(), "print-sheet");
+    key(d, s, Key::Enter);
+    d.render(); save(d.back(), "print-refused");
+    key(d, s, Key::Escape);
+    d.render(); save(d.back(), "print-closed");
+    for l in d.trace.drain(..) { println!("  {l}"); }
 }

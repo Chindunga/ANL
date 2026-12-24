@@ -362,6 +362,11 @@ fn device_of<'a>(path: &str, devs: &'a [Vol]) -> Option<&'a Vol> {
     devs.iter().filter(|d| d.path != "/").find(|d| path == d.path || path.starts_with(&format!("{}/", d.path)))
 }
 
+impl FilesState {
+    /// The chosen item, if it is a file (a folder does not print).
+    pub fn printable(&self) -> Option<&Item> { self.sel.and_then(|i| self.items.get(i)).filter(|i| !i.folder) }
+}
+
 pub fn files_title(path: &str, home: &str, devs: &[Vol]) -> String {
     if path == home { return String::from("Home"); }
     if path == "/" { return devs.first().map(|d| d.name.clone()).unwrap_or_else(|| String::from("Aurora Disk")); }
@@ -498,13 +503,14 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
     let cs = crumbs(&s.path, home, &s.devices);
     let n = cs.len();
     for (i, ((x, x1, _), (label, _))) in spans.iter().zip(cs.iter()).enumerate() {
-        if *x1 > w - 120.0 { break; }
+        if *x1 > w - if s.printable().is_some() { 188.0 } else { 120.0 } { break; }
         if i + 1 == n { f.draw(cv, Face::Semibold, T_TITLE, *x, hy + 5.5, label, pal.ink, 1.0, 0.0); }
         else {
             f.draw(cv, Face::Regular, T_BODY + 0.5, *x, hy + 5.0, label, pal.ink3, 1.0, 0.0);
             chevron(cv, x1 + CRUMB_GAP * 0.5, hy + 0.5, pal.ink3, true);
         }
     }
+    if s.printable().is_some() { crate::printsheet::draw_title_button(cv, f, w, pal); }
     controls(cv, w - 8.0, hy, pal.dark);
     cv.fill_rect(cx0 as i32, TITLE_H as i32, (w - RAIL_W) as i32, 1, pal.hairline, 1.0);
 
@@ -652,6 +658,7 @@ pub fn notes(cv: &mut Canvas, f: &mut Fonts, s: &NotesState, user: &str, acc: Co
     icons::app(cv, icons::AppIcon::Notes, 30.0, hy, 26.0);
     let name = if s.path.is_empty() { String::from(crate::theme::tr("Notes")) } else { s.path.rsplit('/').next().unwrap_or("").to_string() };
     f.draw(cv, Face::Semibold, T_TITLE, 52.0, hy + 5.5, &name, pal.ink, 1.0, 0.0);
+    if !s.path.is_empty() { crate::printsheet::draw_title_button(cv, f, w, pal); }
     controls(cv, w - 8.0, hy, pal.dark);
 
     let mut y = TITLE_H + 26.0;

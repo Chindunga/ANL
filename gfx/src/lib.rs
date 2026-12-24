@@ -17,6 +17,7 @@ pub mod text;
 pub mod theme;
 pub mod wire;
 pub mod wifimenu;
+pub mod printsheet;
 pub mod remote;
 pub mod surfspec;
 /// The system-call table and constants (for the app-surface protocol, `CALL_SURFACE`).

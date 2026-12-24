@@ -27,6 +27,15 @@ const OUTBOX_MAX: usize = 8;
 
 fn now_ms() -> u64 { crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10 }
 
+/// Jobs whose result is still to come, at most.
+const WATCH_MAX: usize = 32;
+
+/// A job handed over whose end the person who printed it is told about.
+struct Watch { no: u32, user: String, name: String }
+
+/// How a job ended, for its owner.
+pub struct Ended { pub user: String, pub name: String, pub ok: bool, pub how: String }
+
 struct Post { seq: u32, kind: u32, text: String, doc: Vec<u8> }
 
 /// The lock rule: `PORT` is a leaf (docs/KERNEL-INVARIANTS.md §1). `poll` copies what it needs, lets go, calls
@@ -43,9 +52,11 @@ struct Port {
     outbox: VecDeque<Post>,
     gen: u32,
     status: String,
+    watch: Vec<Watch>,
+    ended: Vec<Ended>,
 }
 
-static PORT: crate::klock::Mutex<Port> = crate::klock::Mutex::new(Port { pid: 0, life: 0, ctl: 0, buf: 0, next: 0, written: 0, outbox: VecDeque::new(), gen: 0, status: String::new() });
+static PORT: crate::klock::Mutex<Port> = crate::klock::Mutex::new(Port { pid: 0, life: 0, ctl: 0, buf: 0, next: 0, written: 0, outbox: VecDeque::new(), gen: 0, status: String::new(), watch: Vec::new(), ended: Vec::new() });
 /// A `printd` initd started that the main loop has not taken over yet (0: none).
 static PENDING: AtomicU32 = AtomicU32::new(0);
 
@@ -125,9 +136,32 @@ pub fn post(kind: u32, text: String, doc: Vec<u8>) -> Result<u32, String> {
     if p.outbox.len() >= OUTBOX_MAX { return Err(String::from("the print service is busy; try again in a moment")); }
     p.next = p.next.wrapping_add(1).max(1);
     let seq = p.next;
+    if kind == ipc::POST_PRINT && p.watch.len() < WATCH_MAX {
+        let mut l = text.lines().skip(1);
+        let (name, user) = (l.next().unwrap_or("").into(), l.next().unwrap_or("").into());
+        p.watch.push(Watch { no: seq, user, name });
+    }
     p.outbox.push_back(Post { seq, kind, text, doc });
     Ok(seq)
 }
+
+impl Port {
+    /// Moves the jobs the status shows as over from `watch` to `ended`.
+    fn settle(&mut self) {
+        let Port { watch, ended, status, .. } = self;
+        watch.retain(|w| {
+            let head = format!("  job {}  ", w.no);
+            let Some(l) = status.lines().find(|l| l.starts_with(&head)) else { return true };
+            let Some((_, how)) = l.split_once("  -> ").and_then(|(_, r)| r.split_once("  ")) else { return true };
+            if how.starts_with("sending") || how.starts_with("waiting") { return true; }
+            ended.push(Ended { user: w.user.clone(), name: w.name.clone(), ok: how.starts_with("printed"), how: String::from(how.strip_prefix("failed: ").unwrap_or(how)) });
+            false
+        });
+    }
+}
+
+/// The jobs that ended since the last call.
+pub fn take_ended() -> Vec<Ended> { core::mem::take(&mut PORT.lock().ended) }
 
 /// What `printd` last reported (its status text), and requests still waiting here.
 pub fn status() -> Vec<String> {
@@ -150,7 +184,8 @@ pub fn poll() {
                 {
                     let mut p = PORT.lock();
                     let (next, life) = (p.next, p.life + 1);
-                    *p = Port { pid: pending, life, ctl, buf, next, written: 0, outbox: VecDeque::new(), gen: 0, status: String::new() };
+                    let ended = core::mem::take(&mut p.ended);
+                    *p = Port { pid: pending, life, ctl, buf, next, written: 0, outbox: VecDeque::new(), gen: 0, status: String::new(), watch: Vec::new(), ended };
                 }
                 serial::write_line(&format!("[ ok ] print: printd (pid {}, uid {}, console/memory/messages/network only) started by initd; network printers can be used", pending, PRINT_UID));
             }
@@ -168,7 +203,10 @@ pub fn poll() {
         let Some(mut p) = same() else { return };
         let dropped = p.outbox.len();
         let next = p.next;
-        *p = Port { pid: 0, life, ctl: 0, buf: 0, next, written: 0, outbox: VecDeque::new(), gen: 0, status: String::new() };
+        // The queue went with it: each job not finished did not print.
+        let mut ended = core::mem::take(&mut p.ended);
+        ended.extend(core::mem::take(&mut p.watch).into_iter().map(|w| Ended { user: w.user, name: w.name, ok: false, how: String::from("the print service stopped") }));
+        *p = Port { pid: 0, life, ctl: 0, buf: 0, next, written: 0, outbox: VecDeque::new(), gen: 0, status: String::new(), watch: Vec::new(), ended };
         drop(p);
         serial::write_line(&format!("[warn] print: printd (pid {}) ended; its queue is lost, {} request(s) here dropped; initd decides whether it starts again", pid, dropped));
         return;
@@ -199,7 +237,7 @@ pub fn poll() {
         if proc::peek(pid, ctl + offset_of!(ipc::Ctl, status) as u64, &mut b) {
             // Printable text only: it comes from a process.
             let text = b.iter().map(|&c| if c == b'\n' || (0x20..0x7F).contains(&c) { c as char } else { '?' }).collect();
-            if let Some(mut p) = same() { p.status = text; p.gen = new; }
+            if let Some(mut p) = same() { p.status = text; p.gen = new; p.settle(); }
         }
     }
 }

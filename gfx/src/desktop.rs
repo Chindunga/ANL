@@ -13,6 +13,7 @@ use crate::damage::Region;
 use crate::chrome::{self, BarInfo, FindView, ShelfItem, Sprite};
 use crate::lock::{self, LockState, Toast};
 use crate::wifimenu::{self, Menu as WifiMenu};
+use crate::printsheet::{self, Sheet as PrintSheet};
 use crate::provider::SignInMode;
 use crate::provider::{PermGroup, PromptReq, Answer, Effect, Found, MediaCtl, Provider};
 use crate::task_manager::{self, Layout as TaskLayout, View as TaskView};
@@ -280,6 +281,8 @@ pub struct Desktop {
     net: u8,
     /// The Wi-Fi menu, while open (from the signal icon on the bar).
     pub wifi: Option<WifiMenu>,
+    /// The print sheet, while open (Ctrl+P in Files and Notes). It takes every event until it goes.
+    pub sheet: Option<PrintSheet>,
     /// The Alt+Tab overlay: windows in order, the one coming forward, and when it goes.
     switcher: Option<(Vec<App>, usize, u64)>,
     /// A file being dragged out of Files: (path, where the press was, whether it moved far enough to be a drag).
@@ -411,7 +414,7 @@ impl Desktop {
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, switcher: None, file_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
+            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, switcher: None, file_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
             files: FilesState { path: home.clone(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new() },
             notes: NotesState { path: String::new(), text: String::new(), note: String::new(), scroll: 0 },
@@ -662,6 +665,86 @@ impl Desktop {
             _ => return Redraw::None,
         }
         self.present_rect(ext);
+        Redraw::Full
+    }
+
+    /// Ctrl+P or the Print button: the sheet for the file chosen in Files, or the one open in Notes.
+    fn open_sheet(&mut self, p: &mut dyn Provider) -> Redraw {
+        let path = match self.focused() {
+            Some(App::Files) => self.files.printable().map(|i| Self::join(&self.files.path, &i.name)),
+            Some(App::Notes) if !self.notes.path.is_empty() => Some(self.notes.path.clone()),
+            _ => None,
+        };
+        let Some(path) = path else { return Redraw::None };
+        if self.wifi.is_some() { self.set_wifi(false, p); }
+        if self.centre.open { self.set_centre(false); }
+        let s = PrintSheet::new(&path, &p.printers());
+        self.trace.push(format!("print sheet: open for {}, {} printer(s)", s.name(), s.printers.len()));
+        self.sheet = Some(s);
+        self.present_rect(printsheet::extent(self.w as f32, self.h as f32));
+        Redraw::Full
+    }
+
+    fn close_sheet(&mut self) -> Redraw {
+        if self.sheet.take().is_some() {
+            self.trace.push(String::from("print sheet: closed"));
+            self.present_rect(printsheet::extent(self.w as f32, self.h as f32));
+        }
+        Redraw::Full
+    }
+
+    /// Hands the file to the chosen printer; a refusal stays in the sheet.
+    fn sheet_print(&mut self, p: &mut dyn Provider) -> Redraw {
+        let Some(s) = self.sheet.as_mut() else { return Redraw::None };
+        let Some((printer, _)) = s.printers.get(s.sel).cloned() else { return Redraw::None };
+        match p.print_file(&s.path, &printer) {
+            Ok(_) => {
+                let name = String::from(s.name());
+                self.trace.push(format!("print sheet: {} sent to '{}'", name, printer));
+                self.close_sheet();
+                self.notify("Printing", &format!("{} on {}", name, printer), false);
+            }
+            Err(e) => {
+                self.trace.push(format!("print sheet: refused: {}", e));
+                s.msg = e;
+                self.present_rect(printsheet::extent(self.w as f32, self.h as f32));
+            }
+        }
+        Redraw::Full
+    }
+
+    /// While the sheet is up it takes every event; nothing reaches the windows behind it.
+    fn sheet_event(&mut self, ev: Event, p: &mut dyn Provider) -> Redraw {
+        let (w, h) = (self.w as f32, self.h as f32);
+        match ev {
+            Event::Pointer { x, y } => { self.cursor = self.onto_outputs(x, y); return Redraw::Cursor; }
+            Event::Button(down) => {
+                if down == self.button { return Redraw::None; }
+                self.button = down;
+                if !down { return Redraw::None; }
+                let Some(s) = self.sheet.as_mut() else { return Redraw::None };
+                match printsheet::hit(w, h, s, self.cursor.0 as f32, self.cursor.1 as f32) {
+                    Some(printsheet::Hit::Row(i)) => { s.sel = i; s.msg.clear(); }
+                    Some(printsheet::Hit::Print) => return self.sheet_print(p),
+                    Some(printsheet::Hit::Panel) => return Redraw::None,
+                    Some(printsheet::Hit::Cancel) | None => return self.close_sheet(),
+                }
+            }
+            Event::Key(Key::Lock) => { self.lock("Super+L", p); return Redraw::Full; }
+            Event::Key(k) => {
+                let Some(s) = self.sheet.as_mut() else { return Redraw::None };
+                match k {
+                    Key::Escape => return self.close_sheet(),
+                    Key::Enter => return self.sheet_print(p),
+                    Key::Up | Key::BackTab => s.step(-1),
+                    Key::Down | Key::Tab => s.step(1),
+                    Key::Home => s.step(-(s.sel as isize)),
+                    Key::End => s.step(s.printers.len() as isize),
+                    _ => return Redraw::None,
+                }
+            }
+        }
+        self.present_rect(printsheet::extent(w, h));
         Redraw::Full
     }
 
@@ -1270,7 +1353,7 @@ impl Desktop {
         if !(pic || ctl) { return MediaDraw::None; }
         if self.wins[i].min { self.wins[i].dirty = true; return MediaDraw::None; }
         let top = i + 1 == self.wins.len();
-        if !top || self.find_open || self.centre.open || self.wifi.is_some() || self.switcher.is_some() || self.locked.is_some() || self.comp.needs_compose() || self.drag.is_some() || self.resize.is_some()
+        if !top || self.find_open || self.centre.open || self.wifi.is_some() || self.sheet.is_some() || self.switcher.is_some() || self.locked.is_some() || self.comp.needs_compose() || self.drag.is_some() || self.resize.is_some()
             || self.comp.fold.is_some_and(|f| { let r = self.wins[i].r; f.reaches_ext(r.x as i32, r.y as i32, (r.x + r.w) as i32, (r.y + r.h) as i32) }) {
             // (A window on an extended output left of, above or below the primary one is composed whole: the
             // quick copy assumes the canvas point is the desktop point.)
@@ -1644,6 +1727,7 @@ impl Desktop {
         self.centre.open = false;
         // The menu goes, and a passphrase being typed with it.
         self.wifi = None;
+        self.sheet = None;
         self.switcher = None;
         self.file_drag = None;
     }
@@ -1914,6 +1998,7 @@ impl Desktop {
         }
         if self.elevate.is_some() { return self.elevate_event(ev, p); }
         if self.prompt.is_some() { return self.prompt_event(ev, p); }
+        if self.sheet.is_some() { return self.sheet_event(ev, p); }
         match ev {
             Event::Pointer { x, y } => {
                 self.cursor = self.onto_outputs(x, y);
@@ -2099,6 +2184,8 @@ impl Desktop {
                     self.navigate(&up, p);
                     return Redraw::Full;
                 }
+                let prints = match app { App::Files => self.files.printable().is_some(), App::Notes => !self.notes.path.is_empty(), _ => false };
+                if prints && printsheet::title_button(r.w).contains(lx, ly) { return self.open_sheet(p); }
                 if app == App::Files {
                     let spans = apps::crumb_spans(&mut self.fonts, &self.files.path, &self.home, &self.files.devices);
                     let last = spans.len().saturating_sub(1);
@@ -2292,6 +2379,7 @@ impl Desktop {
             self.surface_events.push((id, ev.0, ev.1, 0));
             return Redraw::None;
         }
+        if k == Key::Ctrl('p') && matches!(self.focused(), Some(App::Files | App::Notes)) { return self.open_sheet(p); }
         match self.focused() {
             Some(App::TaskManager) => self.task_key(k, p),
             Some(App::Settings) => self.settings_key(k, p),
@@ -3004,6 +3092,19 @@ impl Desktop {
             if !ls.msg.is_empty() { d = d.child(Node::new(Role::Status, ls.msg.clone(), full)); }
             return root.child(d);
         }
+        if let Some(s) = self.sheet.as_ref().filter(|_| self.prompt.is_none() && self.elevate.is_none()) {
+            let (cancel, print) = printsheet::buttons(wf, hf);
+            let k = s.printers.len();
+            let mut list = Node::new(Role::List, "Printers", full);
+            for (i, (n, at)) in s.printers.iter().enumerate() {
+                list = list.child(Node::new(Role::ListItem, n.clone(), full).value(at.clone()).pos(i, k).states(if i == s.sel { SELECTED | FOCUSED } else { 0 }));
+            }
+            if k == 0 { list = list.states(FOCUSED).value("no printers yet"); }
+            let mut d = Node::new(Role::Dialog, format!("Print {}", s.name()), full).child(list)
+                .child(Node::new(Role::Button, "Cancel", cancel)).child(Node::new(Role::Button, "Print", print));
+            if !s.msg.is_empty() { d = d.child(Node::new(Role::Status, s.msg.clone(), full)); }
+            return root.child(d);
+        }
         // The Wi-Fi menu has the keys while open: its rows, or its passphrase field (how many characters, never which).
         if let Some(m) = &self.wifi {
             let mut d = Node::new(Role::Dialog, "Wi-Fi", full);
@@ -3602,7 +3703,7 @@ impl Desktop {
     /// (no panel, prompt, toast, caption or focus outline), on one output, magnifier off.
     fn lift_wanted(&mut self) -> Option<usize> {
         if !self.layers_ok || self.locked.is_some() || self.comp.fold.is_some() || self.zoom > 1 || self.find_open || self.centre.open
-            || self.wifi.is_some() || self.switcher.is_some() || self.prompt.is_some() || self.elevate.is_some() || self.toast.is_some() || self.ime.is_some()
+            || self.wifi.is_some() || self.sheet.is_some() || self.switcher.is_some() || self.prompt.is_some() || self.elevate.is_some() || self.toast.is_some() || self.ime.is_some()
             || !self.ime_caption.is_empty() || (self.access.reader && !self.caption.is_empty()) || self.keyboard_window || self.shelf_focus.is_some() {
             return None;
         }
@@ -3823,6 +3924,7 @@ impl Desktop {
         }
         if self.centre.open { centre::panel(&mut self.comp.back, &mut self.fonts, &self.centre, self.accent, self.w as f32); }
         if let Some(m) = &self.wifi { wifimenu::panel(&mut self.comp.back, &mut self.fonts, m, self.accent, self.w as f32); }
+        if let Some(s) = &self.sheet { printsheet::panel(&mut self.comp.back, &mut self.fonts, s, self.accent, self.w as f32, self.h as f32); }
         if let Some((order, sel, _)) = &self.switcher {
             let Desktop { comp, fonts, wins, clients, accent, w, h, .. } = self;
             let tiles: Vec<centre::Tile> = order.iter().filter_map(|app| {

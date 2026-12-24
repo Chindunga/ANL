@@ -543,7 +543,7 @@ System-level priorities are:
 - [x] Measure boot time, syscall latency, scheduling, memory reclaim, storage, IPC, graphics, and network performance.
 - [x] Add extended multi-monitor support.
 - [x] Evaluate GPU-accelerated composition. (Stages 1 to 4 on virtio-gpu with 3D: GPU composition with a self-test, blending, a GPU layer for the dragged window, and a measurement of what is left; see GRAPHICS.md.)
-- [ ] Expand Bluetooth, camera, printing, and peripheral support. (Printing, stage 1: network printers over IPP through `printd`, a port daemon under initd; `print` suite. Stage 2: printers found by DNS-SD, and `.local` names. Open: IPPS, a print dialog, USB printers, Bluetooth and cameras, which QEMU cannot emulate.)
+- [ ] Expand Bluetooth, camera, printing, and peripheral support. (Printing, stage 1: network printers over IPP through `printd`, a port daemon under initd; `print` suite. Stage 2: printers found by DNS-SD, and `.local` names. Stage 3: a print sheet in Files and Notes, and a notice when a job ends. Open: IPPS, USB printers, Bluetooth and cameras, which QEMU cannot emulate.)
 - [ ] Improve filesystem caching and read-ahead based on measurements.
 - [ ] Evaluate advanced networking such as VPN support and network isolation.
 - [ ] Add advanced desktop workflows and customization.

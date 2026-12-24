@@ -5129,6 +5129,20 @@ def print_smoke():
         require(r"\[ ok \] print: ipp://late.local:47631/ipp/print is Aurora Test Printer, idle", n, 15)
         n = q.mark(); q.run("print add ghost ipp://ghost.local/ipp/print", r"out: [^\n]*printer 'ghost' added")
         require(r"\[warn\] print: ipp://ghost.local/ipp/print did not answer the check: no machine on the network answers to ghost.local", n, 15)
+        # The print sheet: Ctrl+P in Notes, a printer picked with the keys; its end comes as a notice.
+        n = q.mark(); q.run("open ~/page.txt"); require(r"frame: [^\n]*focus=Notes", n, 15)
+        n = q.mark(); q.mon("sendkey ctrl-p", 0.3); require(r"print sheet: open for page.txt, [67] printer\(s\)", n, 10)
+        q.shot("print-sheet")
+        n = q.mark(); q.mon("sendkey esc", 0.3); require(r"print sheet: closed", n, 10)
+        n = q.mark(); q.mon("sendkey ctrl-p", 0.3); require(r"print sheet: open for page.txt", n, 10)
+        n = q.mark(); q.mon("sendkey ret", 0.3); require(r"print sheet: page.txt sent to 'office'", n, 10)
+        require(rf"\[ ok \] print: job \d+ \(\d+ bytes\) sent to {re.escape(P)}/ipp/print", n, 30)
+        require(r"toast: Printed: page.txt", n, 15)
+        n = q.mark(); q.mon("sendkey ctrl-p", 0.3); require(r"print sheet: open for page.txt", n, 10)
+        for _ in range(2): q.mon("sendkey down", 0.2)
+        n = q.mark(); q.mon("sendkey ret", 0.3); require(r"print sheet: page.txt sent to 'picky'", n, 10)
+        require(r"toast: Not printed: page.txt: the printer does not take that document format", n, 30)
+        n = q.mark(); q.mon("sendkey esc", 0.3); require(r"frame: [^\n]*focus=(?!Notes)", n, 10)
         # The page is never logged by the print service.
         if re.search(r"print[^\n]*" + re.escape(text), "\n".join(l for l in log().splitlines() if not l.startswith("cmd:"))):
             failures.append("print: the page's text appears in a print log line")

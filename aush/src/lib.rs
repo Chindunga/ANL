@@ -2062,6 +2062,23 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
         self.fs.read_file(&c, &p).map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| e.as_str().to_string())
     }
 
+    fn printers(&mut self) -> Vec<String> {
+        let mut v: Vec<String> = Session::printers(self).into_iter().map(|(n, u)| format!("{}\t{}", n, u)).collect();
+        if self.host.printer_status().len() > 1 { v.push(String::from("lpt\tparallel port (LPT1)")); }
+        v
+    }
+
+    fn print_file(&mut self, path: &str, printer: &str) -> Result<String, String> {
+        let c = self.cred();
+        let mut out = Vec::new();
+        // An absolute path is never one of the words `print` takes itself.
+        let p = self.abs(path);
+        self.print_call(&c, &[&p, "on", printer], &mut out);
+        let line = out.first().cloned().unwrap_or_default();
+        let text = style::strip(&line);
+        if line.starts_with(style::OK) { Ok(text) } else { Err(text.trim_start_matches("print: ").to_string()) }
+    }
+
     fn is_dir(&mut self, path: &str) -> Option<bool> {
         let c = self.cred();
         let p = self.abs(path);

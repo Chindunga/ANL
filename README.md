@@ -311,6 +311,8 @@ For native console programs, see the [versioned console ABI](docs/NATIVE-CONSOLE
   session and the user-mode shell to that account (shell starts in its home)
   and unlocks its encrypted files. A wrong PIN shows an error and counts
   toward the 0.8 lockout.
+- Ctrl+P (or Print in the title bar) prints the file chosen in Files or open in
+  Notes: pick a printer with Up and Down, then Enter.
 - Super+L, clicking your avatar in the bar, `away` (alias `xlock`), waking from
   sleep, and 5 minutes without input all return to the sign-in screen.
 - Fast user switching: signing in as someone else on the sign-in screen keeps

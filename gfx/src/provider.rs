@@ -176,6 +176,10 @@ pub trait Provider {
     fn wifi_forget(&mut self, _ssid: &str) -> Result<String, String> { Err(String::from("no Wi-Fi")) }
     /// One line: the network in use and how ("Connected to ..."), or "Not connected".
     fn wifi_status(&mut self) -> String { String::from("Wi-Fi is not available") }
+    /// The printers files can go to, the default first: "name<TAB>address".
+    fn printers(&mut self) -> Vec<String> { Vec::new() }
+    /// Prints a file, read with the person's rights, on the printer of that name. Answers what was done.
+    fn print_file(&mut self, _path: &str, _printer: &str) -> Result<String, String> { Err(String::from("no print service")) }
     /// Goes back to the version kept with the installed one (`pkg rollback`).
     fn pkg_rollback(&mut self, _name: &str) -> Result<String, String> { Err(String::from("not supported")) }
     /// Reads a package file for the install sheet (signature is checked again at install).
