@@ -348,11 +348,14 @@ fn main() -> i32 {
             if op == "clean" { let _ = call_text(0x18, &[&path[..p]], req, &mut r); return 0; }
             let Some(n) = a.next().and_then(|n| n.parse::<usize>().ok()) else { Line::new().s("usage: perfbase make <KiB> | read <bytes> <key> | clean").say(); return 2 };
             if op == "make" {
+                // Pseudo-random bytes (xorshift): a patterned file would be stored compressed in a few blocks, and
+                // a "cold" read would hardly touch the disk.
                 let mut chunk = [0u8; 7000];
-                for (i, x) in chunk.iter_mut().enumerate() { *x = b'a' + (i % 26) as u8; }
+                let mut x = 0x9E37_79B9_7F4A_7C15u64;
                 let _ = call_text(0x14, &[&path[..p]], req, &mut r);
                 let mut left = n * 1024;
                 while left > 0 {
+                    for b in chunk.iter_mut() { x ^= x << 13; x ^= x >> 7; x ^= x << 17; *b = x as u8; }
                     let k = left.min(chunk.len());
                     let _ = call_text(0x17, &[&path[..p], &chunk[..k]], req, &mut r);
                     left -= k;
@@ -363,6 +366,7 @@ fn main() -> i32 {
             let key = a.next().unwrap_or("file.read.once");
             let Ok(path_s) = core::str::from_utf8(&path[..p]) else { return 1 };
             let per_us = calibrate();
+            let (reads0, misses0) = (mem_stat(sysabi::STAT_BC_DEV_READS), mem_stat(sysabi::STAT_BC_MISSES));
             let c0 = tsc();
             let m = match mmap_file(path_s, n, false) { Ok(m) => m, Err(e) => { Line::new().s("perf: ").s(key).s(": mapping: ").s(e.text()).say(); return 1 } };
             let mut sum = 0u64;
@@ -371,6 +375,8 @@ fn main() -> i32 {
             let _ = munmap(m, n);
             core::hint::black_box(sum);
             Line::new().s("perf: ").s(key).s(" ").u(n as u64 * 1000 / us).s(" KB/s").say();
+            Line::new().s("perfbase read: ").u(mem_stat(sysabi::STAT_BC_MISSES) - misses0).s(" block(s) not cached, ")
+                .u(mem_stat(sysabi::STAT_BC_DEV_READS) - reads0).s(" disk request(s)").say();
             return 0;
         }
         _ => {}

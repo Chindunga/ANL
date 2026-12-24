@@ -2,7 +2,7 @@
 
 ## Unreleased (after 0.11.0)
 
-- Storage: `sync drop` (admin) flushes and then empties the system disk's block cache, so the next reads come from the disk; `BlockDevice::drop_cache`. The main suite measures a 512 KiB file read right after it and again from the cache (`file.read.cold` 16 MB/s, `file.read.warm` 39 MB/s in QEMU): a cold read costs 2.4 times a warm one, and most of either is AuraFS's own work. New `perfbase make`, `read` and `clean`.
+- Storage: `sync drop` (admin) flushes and then empties the system disk's block cache, so the next reads come from the disk; `BlockDevice::drop_cache`. The main suite measures a 512 KiB file read right after it and again from the cache (`file.read.cold` 16 MB/s, `file.read.warm` 24 MB/s in QEMU, random bytes so the file is not stored compressed). Read-ahead fetches the 128 blocks in 12 disk requests; most of the time is decryption. New `perfbase make`, `read` and `clean`; `perfbase read` prints the cache misses and disk requests it caused.
 
 - Settings > Wi-Fi: a seventh tab with the network in use and how (or "Not connected"), Disconnect, and the remembered networks with their security; Forget selected network (or Delete) forgets one. Up, Down, Home and End choose, and the screen reader says each row with its security. Desktop calls 49 to 51 (`wifi_known`, `wifi_forget`, `wifi_status`); new catalog message `WiFi` ("WLAN" in German). The tabs are narrower (89 px) to fit seven; some German page names were already wider than the old tabs and still are. The `wifi` suite drives the page. The bar's signal icon now follows the kernel's 3-second check dependably (it had waited for an exact tick count the loop rarely met).
 

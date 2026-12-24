@@ -2170,6 +2170,7 @@ def process_smoke():
         perf += re.findall(r"perf: (file\.read\.(?:cold|warm) \d+ KB/s)", log()[n:])
         m = re.search(r"synced; (\d+) cached block", log()[n:])
         if m: print(f"  sync drop: {m.group(1)} cached block(s) dropped")
+        for l in re.findall(r"perfbase read: [^\n]*", log()[n:]): print("  " + l)
         # Where the kernel loop's passes went meanwhile: a service call waits for the loop to reach it.
         k = q.mark(); q.run("cpu", r"out:   kernel loop \d+ passes")
         for l in re.findall(r"out:   (kernel loop [^\n]*|service calls [^\n]*)", log()[k:]): print("  cpu: " + l)
