@@ -2468,6 +2468,13 @@ impl BlockDevice for Disk {
         Ok(())
     }
     fn health(&mut self) -> Option<Vec<String>> { self.dev.health() }
+    fn drop_cache(&mut self) -> usize {
+        let Some(c) = self.cache.as_mut() else { return 0 };
+        let len = c.len();
+        c.clear();
+        BC_BLOCKS.fetch_sub(len as u64, Ordering::Relaxed);
+        len
+    }
 }
 
 /// Mounts AuraFS on `d`, or formats it if blank.

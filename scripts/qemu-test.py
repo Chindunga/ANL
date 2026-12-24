@@ -2160,6 +2160,16 @@ def process_smoke():
         # boot time reached perf-latest.txt and the comparison compared nothing. Too few lines now fail the suite.
         perf = re.findall(r"perf: ([a-z][\w.]* \d+ [^\s]+)", log()[pn:])
         if len(perf) < 20: raise RuntimeError(f"perfbase: only {len(perf)} measurement lines")
+        # Reads from the disk itself (roadmap: caching and read-ahead from measurements): a 512 KiB file read right
+        # after `sync drop` empties the block cache, then again from the cache.
+        n = q.mark(); q.run("run perfbase make 512", r"perfbase make: 524288 bytes written", 60)
+        q.run("sync drop", r"out: [^\n]*synced; \d+ cached block\(s\) dropped", 30)
+        for key in ("file.read.cold", "file.read.warm"):
+            q.run(f"run perfbase read 524288 {key}", rf"perf: {key} \d+ KB/s", 60)
+        q.run("run perfbase clean")
+        perf += re.findall(r"perf: (file\.read\.(?:cold|warm) \d+ KB/s)", log()[n:])
+        m = re.search(r"synced; (\d+) cached block", log()[n:])
+        if m: print(f"  sync drop: {m.group(1)} cached block(s) dropped")
         # Where the kernel loop's passes went meanwhile: a service call waits for the loop to reach it.
         k = q.mark(); q.run("cpu", r"out:   kernel loop \d+ passes")
         for l in re.findall(r"out:   (kernel loop [^\n]*|service calls [^\n]*)", log()[k:]): print("  cpu: " + l)

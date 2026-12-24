@@ -207,7 +207,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: SHRED,   name: "shred",   args: "<file>",          about: "delete a file and overwrite the blocks it held", alias: "" },
     CallDef { id: SHUT,    name: "shut",    args: "<app>",           about: "close an app window",                     alias: "xkill" },
     CallDef { id: SUM,     name: "sum",     args: "<file>",          about: "SHA-256 digest of a file",                alias: "sha256sum" },
-    CallDef { id: SYNC,    name: "sync",    args: "",                about: "flush the volume to disk",                alias: "" },
+    CallDef { id: SYNC,    name: "sync",    args: "[drop]",          about: "flush the volume to disk (drop: then empty the block cache; admin)", alias: "" },
     CallDef { id: SYS,     name: "sys",     args: "",                about: "kernel, CPU, display and disk",           alias: "uname" },
     CallDef { id: SYSCALLS, name: "syscalls", args: "[class]",        about: "kernel system-call table: numbers, arguments, errors", alias: "" },
     CallDef { id: TAG,     name: "tag",     args: "<path> [name [value|-]]", about: "extended attributes: list, read, set or remove (-)", alias: "xattr" },

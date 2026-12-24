@@ -2,6 +2,8 @@
 
 ## Unreleased (after 0.11.0)
 
+- Storage: `sync drop` (admin) flushes and then empties the system disk's block cache, so the next reads come from the disk; `BlockDevice::drop_cache`. The main suite measures a 512 KiB file read right after it and again from the cache (`file.read.cold` 16 MB/s, `file.read.warm` 39 MB/s in QEMU): a cold read costs 2.4 times a warm one, and most of either is AuraFS's own work. New `perfbase make`, `read` and `clean`.
+
 - Settings > Wi-Fi: a seventh tab with the network in use and how (or "Not connected"), Disconnect, and the remembered networks with their security; Forget selected network (or Delete) forgets one. Up, Down, Home and End choose, and the screen reader says each row with its security. Desktop calls 49 to 51 (`wifi_known`, `wifi_forget`, `wifi_status`); new catalog message `WiFi` ("WLAN" in German). The tabs are narrower (89 px) to fit seven; some German page names were already wider than the old tabs and still are. The `wifi` suite drives the page. The bar's signal icon now follows the kernel's 3-second check dependably (it had waited for an exact tick count the loop rarely met).
 
 - Wi-Fi: the bar's signal icon shows the state, faint while not connected and one to three lit bars by signal while connected (it was a fixed picture). The kernel asks netd every 3 s, only when the radio can be in use, and tells the desktop of a change (`NetState`, deskipc version 9); only the icon is damaged. The `wifi` suite checks it after a join and a leave; a host test checks the change stays inside the icon.

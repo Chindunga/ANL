@@ -122,6 +122,9 @@ pub trait BlockDevice {
     fn discard(&mut self, _n: u64, _count: u64) -> Result<()> { Err(FsError::Unsupported) }
     /// The drive's own health report (SMART), first line the verdict; None if it gives none.
     fn health(&mut self) -> Option<Vec<String>> { None }
+    /// Empties any cache in front of the device (writes are already through); answers the blocks dropped. For
+    /// measuring reads from the disk itself.
+    fn drop_cache(&mut self) -> usize { 0 }
 }
 
 /// In-memory block device (tests, host tools, previews).
