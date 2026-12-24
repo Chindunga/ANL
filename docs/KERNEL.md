@@ -484,12 +484,19 @@ Limits: NVMe reads one block per command, so read-ahead saves it no requests.
 - **Failures:** an answer whose channel is closed, or whose process ended, is dropped and frees its place. An answer whose channel is full is tried again on each pass.
 - **Filter:** it belongs to the `ALLOW_FILES` group, like `call`.
 
+**`call_cancel(handle, tag)` (0xb5, ABI 1.26):** withdraws the oldest request sent with that handle and tag.
+- **0:** nothing was done for it, nothing will be, and no answer comes. This holds for a request the kernel has not taken yet and for one it holds: a lock wait or a network wait. A withdrawn lock request no longer holds up those queued behind it.
+- **`Again`:** it is being carried out. That cannot be undone, and its answer comes.
+- **`NoEnt`:** it was answered already, or never sent.
+- A request is withdrawn or answered, never both: the kernel marks a held request as begun, under the same lock, just before it takes the file lock for it (`begin`).
+- A blocked `call` cannot be withdrawn; a program that may change its mind uses `call_async`.
+
 **The IO scheduler (`kernel/src/iosched.rs`):** the kernel task serves `call` and `call_async` requests from one queue, best rank first:
 - the scheduling class counts most (real-time, high, normal, low);
 - the nice value orders requests within a class;
 - waiting raises a request by one class per second, so nothing is starved.
 
-A pass stops after 20 ms; the remaining requests keep their age and wait for the next pass, so a flood of requests cannot hold up the desktop. The ordering is host-tested.
+A pass stops after 20 ms; the remaining requests keep their age and wait for the next pass, so a flood of requests cannot hold up the desktop. The ordering is host-tested (`scripts/kernel-unit-tests.sh`).
 
 `mem_stat` selectors 29 to 31 count requests served, requests deferred to the next pass and asynchronous answers delivered.
 
@@ -498,6 +505,7 @@ Program `aiotest` (QEMU `process` test) covers:
 - a blocking call meanwhile;
 - every tag answered once;
 - a 14 KB answer cut to 4,088 bytes;
+- eight requests withdrawn as they are served, each one either withdrawn or answered;
 - bad handles;
 - answers to a closed channel dropped.
 
@@ -528,6 +536,7 @@ Program `locktest` (QEMU `process` test) covers:
 - the five notice kinds and their paths, and the move cookie;
 - nothing sent below a non-recursive watch, nor after the watch ends;
 - `NoEnt`, `BadF` and `Acces`;
+- a lock request that waits without a time limit withdrawn, and the one behind it granted;
 - a second process refused at once, its write refused, its waiting lock granted after the unlock;
 - a timed lock giving up after its timeout;
 - shared locks together, and an exclusive lock elsewhere refusing ours;

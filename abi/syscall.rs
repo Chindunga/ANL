@@ -10,7 +10,7 @@
 #![allow(clippy::duplicated_attributes)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 25;
+pub const ABI_MINOR: u32 = 26;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,6 +189,12 @@ pub const SYS_ABI_QUERY: u64 = 0xa9;
 pub const SYS_CALL_ASYNC: u64 = 0xaa;
 pub const AIO_MAX: usize = 8;
 pub const AIO_REPLY_MAX: usize = CHAN_MSG_MAX - 8;
+/// `call_cancel(handle, tag)` (ABI 1.26): withdraws the oldest `call_async` request the process sent with this
+/// handle and tag. 0: nothing was done for it, nothing will be, and no answer comes. That holds for a request the
+/// system service has not begun, and for one that waits: for a file lock, or for a network connection. `Again`:
+/// it is being carried out, which cannot be undone; its answer comes. `NoEnt`: no such request is outstanding;
+/// it was answered already (the answer may be waiting to be read) or never sent.
+pub const SYS_CALL_CANCEL: u64 = 0xb5;
 /// The `getid` selector for the address of the clock page (0 if the process has none).
 pub const ID_TIME_PAGE: u64 = 10;
 
@@ -523,6 +529,7 @@ pub const fn since(nr: u64) -> Option<u32> {
         SYS_TRACE => 14,
         SYS_LIMIT => 19,
         SYS_DRV_PM => 20,
+        SYS_CALL_CANCEL => 26,
         _ => return None,
     })
 }
@@ -536,7 +543,7 @@ pub const fn needs(nr: u64, a3: u64, a4: u64) -> u32 {
         SYS_SAY | SYS_READ => ALLOW_CONSOLE,
         SYS_MMAP if a4 & MAP_FILE != 0 => ALLOW_FILES,
         SYS_MEM_GROW | SYS_MEM_SHRINK | SYS_SET_TLS | SYS_MMAP | SYS_MUNMAP | SYS_MPROTECT | SYS_SHM_OPEN | SYS_SHM_UNLINK | SYS_PAGEOUT | SYS_OVERCOMMIT => ALLOW_MEMORY,
-        SYS_CALL | SYS_CALL_ASYNC | SYS_MSYNC => ALLOW_FILES,
+        SYS_CALL | SYS_CALL_ASYNC | SYS_CALL_CANCEL | SYS_MSYNC => ALLOW_FILES,
         SYS_SPAWN | SYS_EXEC if a3 & SPAWN_PATH != 0 => ALLOW_PROC | ALLOW_FILES,
         SYS_SPAWN | SYS_EXEC | SYS_THREAD => ALLOW_PROC,
         SYS_KILL | SYS_SIGACTION | SYS_SIGMASK | SYS_SETPGID | SYS_SETSID | SYS_NICE | SYS_SETPRIO | SYS_AFFINITY | SYS_CPU_SHARES | SYS_TRACE => ALLOW_SIGNAL,
@@ -1225,6 +1232,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_SOCK_CONNECT, name: "sock_connect", args: "name, len", class: Class::Ipc, who: Who::Any, about: "connect to a local socket listener: returns the handle of a two-way byte stream whose other end waits for sock_accept; NoEnt, Acces, or Again when 8 are waiting (ABI 1.7)" },
     Sys { nr: SYS_SOCK_ACCEPT, name: "sock_accept", args: "listener, out", class: Class::Ipc, who: Who::Any, about: "take the next connection: returns its handle and writes the connector's pid and uid (u32 each) to out unless it is 0; Again when none; chan_wait on a listener waits for one (ABI 1.7)" },
     Sys { nr: SYS_CALL_ASYNC, name: "call_async", args: "req, len, handle, tag", class: Class::Service, who: Who::Any, about: "hand a request to the system service and go on; the answer comes as a message on the channel of handle: tag, full length, then up to 4088 bytes; at most 8 outstanding (ABI 1.7)" },
+    Sys { nr: SYS_CALL_CANCEL, name: "call_cancel", args: "handle, tag", class: Class::Service, who: Who::Any, about: "withdraw a call_async request that has not begun or that waits for a lock or a connection: no answer comes; Again if it is being carried out, NoEnt if it was answered or never sent (ABI 1.26)" },
     Sys { nr: SYS_ABI_QUERY, name: "abi_query", args: "nr", class: Class::Process, who: Who::Any, about: "the minor ABI version that added call nr, with its filter group in bits 32 and up; NoSys if there is no such call (ABI 1.7)" },
     Sys { nr: SYS_RESTRICT, name: "restrict", args: "allow, flags", class: Class::Process, who: Who::Any, about: "system-call filter: keep only the groups of calls in allow (ALLOW_* bits; the set only shrinks, threads share it, children inherit it); others return Perm, or with RESTRICT_KILL end the process with code -31; returns the set in force (ABI 1.7)" },
     Sys { nr: SYS_UNVEIL, name: "unveil", args: "path, len, mode", class: Class::Process, who: Who::Any, about: "path limits: once a process names a path, files outside the paths it named cannot be reached (UNVEIL_READ, UNVEIL_WRITE, 0 hides; the longest match decides; up to 16); unveil(0, 0, 0) locks them; threads share them, children inherit them (ABI 1.8)" },
@@ -1300,6 +1308,7 @@ mod tests {
         assert_eq!(since(SYS_POWER), Some(10));
         assert_eq!(since(SYS_SIGMASK), Some(13));
         assert_eq!(since(SYS_TRACE), Some(14));
+        assert_eq!(since(SYS_CALL_CANCEL), Some(26));
     }
     #[test]
     fn trace_records_round_trip() {

@@ -44,6 +44,9 @@ jobs:
       # Kernel parsers built for the host (ACPI tables, VT-d units) and the fuzz targets' own helpers.
       - name: Run the tests of the fuzz crate
         run: cargo test --locked --manifest-path fuzz/Cargo.toml --lib
+      # `cargo test` leaves out the kernel: its files that need no hardware are built and tested one by one.
+      - name: Run the kernel's unit tests
+        run: bash scripts/kernel-unit-tests.sh
 
   # Roadmap §14.1 static analysis. Clippy's correctness lints (code that is almost certainly wrong) fail the
   # build; its style lints do not, and rustfmt is not enforced: the code keeps its own dense layout.

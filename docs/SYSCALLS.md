@@ -1,4 +1,4 @@
-# System calls (ABI 1.25)
+# System calls (ABI 1.26)
 
 Generated from `abi/syscall.rs` by `tools/abidoc` (`cargo run -p aurora-abidoc > docs/SYSCALLS.md`); do not edit by hand.
 `cargo test -p aurora-abidoc` fails when this file is out of date.
@@ -89,6 +89,7 @@ a negative errno (two's complement) on failure: see `is_error`.
 | `0xb2` | `overcommit` | `mode, ratio` | memory | any process | `memory` | read (mode 255) or, as the admin, set the commit policy: 0 heuristic (budget x ratio% + swap, default 300), 1 strict (budget + swap), 2 no system-wide limit; returns the previous mode \| ratio << 8 (ABI 1.13) |
 | `0xb3` | `trace` | `op, pid, buf, cap` | process | any process | `signal` | trace the system calls of a process of the same user (admin: any user process): 1 start, 2 stop, 3 read the recorded calls as 48-byte records (tid, nr, three arguments, result, ms; result u64::MAX: it blocked); Srch once it ended and all were read (ABI 1.14) |
 | `0xb4` | `limit` | `pid, kind, value` | process | any process | always allowed | lower a resource limit of the caller (pid 0) or of an own child: 1 CPU seconds from now, 2 memory pages (heap and mappings), 3 system-call groups kept; limits only go down; returns the limit in force (ABI 1.19) |
+| `0xb5` | `call_cancel` | `handle, tag` | service | any process | `files` | withdraw a call_async request that has not begun or that waits for a lock or a connection: no answer comes; Again if it is being carried out, NoEnt if it was answered or never sent (ABI 1.26) |
 
 `mmap` with `MAP_FILE` and `spawn` with `SPAWN_PATH` also need the `files` group.
 
@@ -123,6 +124,7 @@ The doc comments on the call numbers in `abi/syscall.rs`. Calls not listed here 
 - **`overcommit`** (`SYS_OVERCOMMIT`): `overcommit(mode, ratio)` (ABI 1.13): the policy for pages promised to all processes. `OVERCOMMIT_HEURISTIC` (the default) allows the user budget times `ratio` percent plus the swap space; `OVERCOMMIT_STRICT` allows the budget plus the swap space, so every promised page can be backed; `OVERCOMMIT_ALWAYS` sets no system-wide limit (per-process limits still apply). `mode` `OVERCOMMIT_QUERY` changes nothing; changing it needs the admin. Returns the previous mode in the low 8 bits and the previous ratio above them.
 - **`trace`** (`SYS_TRACE`): `trace(op, pid, buf, cap)` (ABI 1.14): system-call tracing. The traced process is one of the caller's own (admin: any user process); initd, drivers and system servers cannot be traced, and neither can the caller's own process. `TRACE_START` starts recording every call its threads make into a kernel ring of `TRACE_RING` records (the oldest go when it is full, and are counted); `TRACE_STOP` ends it; `TRACE_READ` moves recorded calls into `buf` (`cap` bytes) as `TRACE_RECORD`-byte records (see [`TraceRecord`]) and returns how many. Once the process has ended and its last record was read, `TRACE_READ` fails with `Srch`. A trace ends with its tracer. At most `TRACE_MAX` traces run at once (`Again` beyond that).
 - **`limit`** (`SYS_LIMIT`): `limit(pid, kind, value)` (ABI 1.19): lowers a resource limit of the caller (`pid` 0) or of one of its own child processes (a supervisor sets them, typically on a child started with `SPAWN_STOPPED`). A limit can only be lowered: a higher value than the current one is `Perm`. `LIMIT_CPU`: CPU seconds from now (1 to 86400), after which the process ends with `EXIT_CPU_LIMIT`; `LIMIT_MEMORY`: pages of heap and mappings together (at least `LIMIT_MEMORY_MIN`), beyond which growing fails with `NoMem`; `LIMIT_CALLS`: the system-call groups (`ALLOW_*`) the process keeps, as `restrict` would set them. Returns the limit now in force.
+- **`call_cancel`** (`SYS_CALL_CANCEL`): `call_cancel(handle, tag)` (ABI 1.26): withdraws the oldest `call_async` request the process sent with this handle and tag. 0: nothing was done for it, nothing will be, and no answer comes. That holds for a request the system service has not begun, and for one that waits: for a file lock, or for a network connection. `Again`: it is being carried out, which cannot be undone; its answer comes. `NoEnt`: no such request is outstanding; it was answered already (the answer may be waiting to be read) or never sent.
 
 ## Error codes
 

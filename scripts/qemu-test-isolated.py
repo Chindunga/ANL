@@ -2091,7 +2091,7 @@ def process_smoke():
         n = q.mark(); q.run("run aiotest"); wait_for(r"aiotest: done", n, 120)
         for pat in ["eight requests go out without waiting", "a ninth is refused with Again", "a blocking call works meanwhile",
                     "all eight answers came, each tag once", "an answer carries the reply", "a long answer is cut and says its full length",
-                    "an unknown handle is BadF", "a pipe is refused", "answers to a closed channel are dropped and the limit frees", "the counters moved"]:
+                    "each request is either withdrawn or answered", "an unknown handle is BadF", "a pipe is refused", "answers to a closed channel are dropped and the limit frees", "the counters moved"]:
             if not re.search(r"aiotest: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"aiotest: {pat}")
         # File locks and change watches.
         n = q.mark(); q.run("run locktest"); wait_for(r"locktest: done", n, 120)
@@ -2102,7 +2102,9 @@ def process_smoke():
                     "the holder still writes", "unlocking wakes the waiter", "the other process could not lock at once",
                     "its write was refused while the file was locked", "its waiting lock was granted after the unlock", "the waiter ended",
                     "its shared lock went with it", "a timed lock gives up with Again", "shared locks go together",
-                    "another reader takes a shared lock", "an exclusive lock elsewhere refuses ours", "a process's locks go when it ends"]:
+                    "another reader takes a shared lock", "the other process holds the lock", "two lock requests wait",
+                    "a waiting request is withdrawn", "withdrawing it again finds nothing", "an unknown tag finds nothing",
+                    "only the other one is answered", "an answered request cannot be withdrawn", "an exclusive lock elsewhere refuses ours", "a process's locks go when it ends"]:
             if not re.search(r"locktest: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"locktest: {pat}")
         n = q.mark(); q.run("run sigtest", r"sigtest: done")
         for pat in [r"sigtest: USR1 handler ran once", r"sigtest: USR2 ignored, still running", r"sigkid\[\d+\]: group \d+, session \d+, parent \d+",

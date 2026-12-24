@@ -22,12 +22,7 @@ cargo run --quiet --release --locked --offline -p aurora-preview -- damage
 cargo run --quiet --release --locked --offline -p aurora-preview -- extend
 # Fuzz-crate regression tests: the kernel's ACPI table parser on a seed image and on corrupt tables.
 cargo test --quiet --locked --offline --manifest-path fuzz/Cargo.toml --lib
-rustc --edition=2024 --test kernel/src/arch/pe.rs -o "$work/pe-tests"
-"$work/pe-tests"
-rustc --edition=2024 --test abi/console.rs -o "$work/console-abi-tests"
-"$work/console-abi-tests"
-rustc --edition=2024 --test kernel/src/drivers/pci_caps.rs -o "$work/pci-caps-tests"
-"$work/pci-caps-tests"
+bash scripts/kernel-unit-tests.sh
 printf 'extern crate alloc;\n#[path = "%s/userland/src/uvc.rs"]\nmod uvc;\nfn main() {}\n' "$PWD" > "$work/uvc-host.rs"
 rustc --edition=2024 --test "$work/uvc-host.rs" -o "$work/uvc-tests"
 "$work/uvc-tests"

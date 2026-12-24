@@ -88,6 +88,11 @@ fn kid_main() -> i32 {
             send(&[(r == Err(Errno::Again)) as u64, uptime_ms() - t0]);
         }
         b's' => send(&[flock(path, "sh", Some(0)).is_ok() as u64]),
+        // Holds the lock until told to go on.
+        b'h' => {
+            send(&[flock(path, "ex", Some(0)).is_ok() as u64]);
+            let _ = chan_wait(&[0], 20_000);
+        }
         b'x' => {
             send(&[flock(path, "ex", Some(0)).is_ok() as u64]);
             sleep(200);
@@ -169,6 +174,25 @@ fn main() -> i32 {
     let Some((k3, h3)) = kid(b's', fp) else { return 4 };
     ok("another reader takes a shared lock", report(h3)[0] == 1);
     let _ = wait(k3);
+    let _ = flock(fp, "un", None);
+    // Withdrawing a request (ABI 1.26): the kid holds the lock while two requests of ours wait for it.
+    let Some((k5, h5)) = kid(b'h', fp) else { return 6 };
+    ok("the other process holds the lock", report(h5)[0] == 1);
+    let Ok((qa, qb)) = chan_create() else { return 1 };
+    let mut rq = [0u8; 300];
+    let mut k = 0;
+    rq[k] = CALL_FLOCK; k += 1;
+    for a in [fp.as_bytes(), b"ex", b"-1"] { rq[k] = 0; k += 1; rq[k..k + a.len()].copy_from_slice(a); k += a.len(); }
+    ok("two lock requests wait", call_async(&rq[..k], qa, 1).is_ok() && call_async(&rq[..k], qa, 2).is_ok() && chan_wait(&[qb], 300) == Err(Errno::Again));
+    ok("a waiting request is withdrawn", call_cancel(qa, 1).is_ok());
+    ok("withdrawing it again finds nothing", call_cancel(qa, 1) == Err(Errno::NoEnt));
+    ok("an unknown tag finds nothing", call_cancel(qa, 77) == Err(Errno::NoEnt));
+    let _ = chan_write(h5, b"go", &[]);
+    let mut ans = [0u8; 600];
+    let first = if chan_wait(&[qb], 5000).is_ok() { chan_read(qb, &mut ans, &mut []).map(|r| (r.0, ans[0])) } else { Err(Errno::Again) };
+    ok("only the other one is answered", first.is_ok_and(|(n, tag)| tag == 2 && ans[..n].ends_with(b"ok\n")) && chan_wait(&[qb], 300) == Err(Errno::Again));
+    ok("an answered request cannot be withdrawn", call_cancel(qa, 2) == Err(Errno::NoEnt));
+    let _ = wait(k5);
     let _ = flock(fp, "un", None);
     let Some((k4, h4)) = kid(b'x', fp) else { return 5 };
     let _ = report(h4);

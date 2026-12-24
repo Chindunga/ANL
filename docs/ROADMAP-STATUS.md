@@ -346,7 +346,9 @@ Since 2026-12-22:
   worst) behind a process saving files without pause. Reads have no priority over writes; PERFORMANCE.md
   says what would shorten the wait.
 
-Not yet: cancellation by the caller (a program cannot withdraw its own request).
+- **Cancellation by the caller** (2026-12-24, ABI 1.26): `call_cancel` withdraws a request to the system service
+  that has not begun, or that waits for a file lock or a connection (KERNEL.md; `aiotest` and `locktest` in the
+  `process` suite). A request being carried out is finished and answered. A blocked `call` cannot be withdrawn.
 
 ## Phase 3 §8.3 — Backup and restore (recovery without AuroraOS)
 
@@ -965,7 +967,8 @@ Not yet:
   and devd keeps the choice across restarts. Up to three monitors extend the desktop at once, each beside
   the primary or another one (`display 2 right of 1`); a fourth mirrors (QEMU `monitors`, three outputs).
   Not yet: offsets along an edge and per-output scale.
-- **GPU composition.** Not done; only the cursor uses a hardware plane.
+- **GPU composition.** Done on a virtio-gpu with 3D (GRAPHICS.md, "GPU composition"; `gpu-compose` suite). Real
+  GPUs still compose in software; there only the cursor uses a hardware plane.
 
 ## Phase 6, §11.2: Native application SDK
 

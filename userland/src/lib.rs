@@ -435,6 +435,9 @@ pub fn read_line(buf: &mut [u8]) -> usize {
 pub fn call_async(req: &[u8], h: u32, tag: u32) -> Result<(), Errno> {
     checked(syscall4(sysabi::SYS_CALL_ASYNC, req.as_ptr() as u64, req.len() as u64, h as u64, tag as u64)).map(|_| ())
 }
+/// Withdraws a `call_async` request (ABI 1.26). Ok: nothing was done for it and no answer comes. `Again`: it is
+/// being carried out and its answer comes. `NoEnt`: it was answered already, or never sent.
+pub fn call_cancel(h: u32, tag: u32) -> Result<(), Errno> { checked(syscall(sysabi::SYS_CALL_CANCEL, h as u64, tag as u64)).map(|_| ()) }
 /// Sends a file-service request (`id`, then each argument after a zero byte) and reads its status line:
 /// `ok`, or an error line that starts with the errno number (ABI 1.7 file locks and watches).
 pub fn file_request(id: u8, args: &[&[u8]]) -> Result<(), Errno> {

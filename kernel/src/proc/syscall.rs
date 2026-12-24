@@ -374,6 +374,15 @@ pub(super) extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             f.rax = 0;
             rsp
         }
+        sysabi::SYS_CALL_CANCEL => {
+            let g = s.tasks[cur].as_ref().unwrap().group;
+            f.rax = match cancel_async(g, f.rdi as u32, f.rsi as u32) {
+                // Whoever queued behind a withdrawn lock request may have its turn now.
+                Ok(waited) => { if waited { ask_kernel(); } 0 }
+                Err(e) => e.ret(),
+            };
+            rsp
+        }
         sysabi::SYS_ABI_QUERY => {
             f.rax = match sysabi::since(f.rdi) { Some(v) => v as u64 | (sysabi::needs(f.rdi, 0, 0) as u64) << 32, None => Errno::NoSys.ret() };
             rsp

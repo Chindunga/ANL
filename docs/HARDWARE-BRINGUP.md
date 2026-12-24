@@ -108,11 +108,7 @@ QEMU RV100 package.
 ## Reproduce inventory checks
 
 ```sh
-mkdir -p target
-rustc --edition=2021 --test kernel/src/drivers/pci_caps.rs -o target/pci-caps-test
-target/pci-caps-test
-rustc --edition=2021 --test kernel/src/drivers/usb4_auth.rs -o target/usb4-auth-test
-target/usb4-auth-test
+bash scripts/kernel-unit-tests.sh   # with drivers/pci_caps.rs and drivers/usb4_auth.rs among them
 ONLY=pcie-links ./scripts/qemu-test.sh
 ```
 

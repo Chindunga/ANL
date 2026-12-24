@@ -313,6 +313,7 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
                 None if ms == 0 => con.answer_later(&req, "ok 0"),
                 None => {
                     let until_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10 + ms as u64;
+                    proc::now_waits(&req);
                     con.net_waits.push(NetWait { req, ids, want, until_ms });
                 }
             },
@@ -407,6 +408,7 @@ pub(crate) fn file_service(con: &mut Console, req: &proc::CallReq, id: u8, args:
             if let Err(e) = con.s.fs.stat(&cred, &path) { return fs_fail(e); }
             // A process that ended let go of its locks, even before the next housekeeping pass.
             for pid in con.locks.pids() { if !proc::alive(pid) { con.locks.release(pid); } }
+            con.locks.drop_waiters(&proc::still_wanted);
             let Some(timeout) = args.get(2).map_or(Some(0), |t| t.parse::<i64>().ok()) else { return fail(Errno::Inval, "timeout is a number of ms") };
             match con.locks.try_lock(&path, req.pid, exclusive) {
                 Ok(()) => ok,
@@ -416,6 +418,7 @@ pub(crate) fn file_service(con: &mut Console, req: &proc::CallReq, id: u8, args:
                     let now = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
                     let deadline = if timeout < 0 { u64::MAX } else { now.saturating_add(timeout as u64) };
                     con.locks.wait(fslock::Waiter { req: req.clone(), path, pid: req.pid, exclusive, deadline });
+                    proc::now_waits(req);
                     None
                 }
             }
@@ -461,7 +464,7 @@ impl Console {
         let arrived = self.s.host.hw.nic.as_mut().is_some_and(|n| core::mem::take(&mut n.arrived));
         if !arrived && now_ms == self.net_waits_ms { return; }
         self.net_waits_ms = now_ms;
-        self.net_waits.retain(|w| proc::alive(w.req.pid));
+        self.net_waits.retain(|w| proc::alive(w.req.pid) && proc::still_wanted(&w.req));
         let waits = core::mem::take(&mut self.net_waits);
         for w in waits {
             let ready = self.s.host.hw.nic.as_mut().map(|n| n.sock_poll(w.req.pid, &w.ids));
@@ -484,7 +487,8 @@ impl Console {
         // Network connections of processes that ended are closed.
         if let Some(n) = self.s.host.hw.nic.as_mut() { if n.socks().iter().any(|x| !proc::alive(x.1)) { n.sock_reap(); } }
         self.net_waits_step(now_ms);
-        let (granted, expired) = self.locks.service(now_ms);
+        self.locks.drop_waiters(&proc::still_wanted);
+        let (granted, expired) = self.locks.service(now_ms, &proc::begin);
         for r in granted { self.answer_later(&r, "ok"); }
         for (r, e) in expired {
             let why = match e { fslock::Refused::Busy(p) => format!("still held by process {} when the timeout passed", p), fslock::Refused::Limit => String::from("too many locks") };

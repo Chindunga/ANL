@@ -56,6 +56,9 @@ impl<T> Locks<T> {
         self.take(path, pid, exclusive)
     }
 
+    /// Forgets waiting requests nobody wants any more, so that they hold up no one behind them.
+    pub fn drop_waiters(&mut self, wanted: &dyn Fn(&T) -> bool) { self.waiting.retain(|w| wanted(&w.req)); }
+
     pub fn wait(&mut self, w: Waiter<T>) { self.waiting.push_back(w); }
 
     pub fn unlock(&mut self, path: &str, pid: u32) -> bool {
@@ -83,7 +86,8 @@ impl<T> Locks<T> {
     /// Grants waiters in arrival order (a waiter is passed over only while
     /// an earlier one on the same path is still waiting and would conflict),
     /// and gives up on those past their deadline. Returns (granted, timed out).
-    pub fn service(&mut self, now: u64) -> (Vec<T>, Vec<(T, Refused)>) {
+    /// `begin` is asked just before a lock is taken for a waiter: false means the request was withdrawn.
+    pub fn service(&mut self, now: u64, begin: &dyn Fn(&T) -> bool) -> (Vec<T>, Vec<(T, Refused)>) {
         let mut granted = Vec::new();
         let mut expired = Vec::new();
         let mut still: VecDeque<Waiter<T>> = VecDeque::new();
@@ -91,6 +95,7 @@ impl<T> Locks<T> {
             let queued_before = still.iter().any(|e: &Waiter<T>| e.path == w.path && e.pid != w.pid && (w.exclusive || e.exclusive));
             let blocker = self.conflict(&w.path, w.pid, w.exclusive);
             if !queued_before && blocker.is_none() {
+                if !begin(&w.req) { continue; }
                 match self.take(&w.path, w.pid, w.exclusive) {
                     Ok(()) => granted.push(w.req),
                     Err(e) => expired.push((w.req, e)),
@@ -171,27 +176,43 @@ mod tests {
         // A later reader does not jump the queued writer.
         assert_eq!(l.try_lock("/f", 4, false), Err(Refused::Busy(3)));
         l.wait(Waiter { req: 40, path: "/f".into(), pid: 4, exclusive: false, deadline: 100 });
-        assert_eq!(l.service(10), (vec![], vec![]));
+        assert_eq!(l.service(10, &|_| true), (vec![], vec![]));
         assert_eq!(l.write_blocked("/f", 9), None, "shared locks do not stop writers");
         assert!(l.unlock("/f", 1) && l.unlock("/f", 2) && !l.unlock("/f", 2));
-        assert_eq!(l.service(11).0, vec![30]);
+        assert_eq!(l.service(11, &|_| true).0, vec![30]);
         assert_eq!(l.write_blocked("/f", 9), Some(3));
         assert_eq!(l.write_blocked("/f", 3), None, "the holder writes");
-        assert_eq!(l.service(12).0, vec![]);
+        assert_eq!(l.service(12, &|_| true).0, vec![]);
         l.unlock("/f", 3);
-        assert_eq!(l.service(13).0, vec![40]);
+        assert_eq!(l.service(13, &|_| true).0, vec![40]);
         // Conversion, then a deadline passes.
         l.try_lock("/f", 4, true).unwrap();
         l.wait(Waiter { req: 50, path: "/f".into(), pid: 5, exclusive: false, deadline: 20 });
-        let (g, t) = l.service(20);
+        let (g, t) = l.service(20, &|_| true);
         assert!(g.is_empty() && t == vec![(50, Refused::Busy(4))]);
         // Other paths are independent; an ended process lets go of everything.
         l.try_lock("/g", 5, true).unwrap();
         l.wait(Waiter { req: 60, path: "/f".into(), pid: 6, exclusive: true, deadline: 99 });
         l.wait(Waiter { req: 61, path: "/g".into(), pid: 4, exclusive: false, deadline: 99 });
         assert_eq!(l.release(4), vec![61]);
-        assert_eq!(l.service(21).0, vec![60]);
+        assert_eq!(l.service(21, &|_| true).0, vec![60]);
         assert_eq!(l.pids(), vec![5, 6]);
+    }
+
+    #[test]
+    fn a_withdrawn_request_gets_no_lock_and_holds_up_no_one() {
+        let mut l: Locks<u32> = Locks::default();
+        l.try_lock("/f", 1, false).unwrap();
+        l.wait(Waiter { req: 20, path: "/f".into(), pid: 2, exclusive: true, deadline: u64::MAX });
+        l.wait(Waiter { req: 30, path: "/f".into(), pid: 3, exclusive: false, deadline: u64::MAX });
+        assert_eq!(l.service(1, &|_| true).0, vec![], "the reader waits behind the writer");
+        l.drop_waiters(&|r| *r != 20);
+        assert_eq!(l.service(2, &|_| true).0, vec![30]);
+        // Withdrawn between the look at the queue and the grant.
+        l.wait(Waiter { req: 40, path: "/f".into(), pid: 4, exclusive: true, deadline: u64::MAX });
+        l.unlock("/f", 1); l.unlock("/f", 3);
+        assert_eq!(l.service(3, &|r| *r != 40), (vec![], vec![]));
+        assert_eq!((l.held(), l.waiting()), (0, 0));
     }
 
     #[test]

@@ -945,7 +945,7 @@ pub fn take_calls() -> Vec<CallReq> {
         for (token, tgt, data) in queued {
             if !s.tasks.iter().flatten().any(|t| t.pid == tgt.group && t.state != State::Dead) { continue; }
             v.push((crate::iosched::rank(tgt.class, tgt.nice, now.saturating_sub(tgt.at)), CallReq { pid: tgt.group, uid: tgt.uid, data, token }));
-            inflight.insert(token, tgt);
+            inflight.insert(token, InFlight { tgt, waits: false });
         }
         crate::iosched::order(&mut v);
         v.into_iter().map(|x| x.1).collect()
@@ -982,8 +982,10 @@ pub fn untake(req: CallReq) {
         if req.token == 0 {
             let mut lock = SCHED.lock(); let s = &mut *lock;
             if let Some(t) = find(&mut s.tasks, req.pid) { if t.state == State::Call { t.taken = false; } }
-        } else if let Some(tgt) = AIO_INFLIGHT.lock().remove(&req.token) {
-            AIO.lock().push((req.token, tgt, req.data));
+        } else {
+            // Both locks, in this order, so that `cancel_async` never finds the request in neither list.
+            let mut inflight = AIO_INFLIGHT.lock();
+            if let Some(f) = inflight.remove(&req.token) { AIO.lock().push((req.token, f.tgt, req.data)); }
         }
     })
 }
@@ -992,7 +994,7 @@ pub fn untake(req: CallReq) {
 pub fn answer_call(req: &CallReq, data: &[u8]) {
     IO_SERVED.fetch_add(1, Ordering::Relaxed);
     if req.token == 0 { return reply(req.pid, data); }
-    let Some(tgt) = without_interrupts(|| AIO_INFLIGHT.lock().remove(&req.token)) else { return };
+    let Some(InFlight { tgt, .. }) = without_interrupts(|| AIO_INFLIGHT.lock().remove(&req.token)) else { return };
     let n = data.len().min(sysabi::AIO_REPLY_MAX);
     let mut msg = Vec::with_capacity(n + 8);
     msg.extend_from_slice(&tgt.tag.to_le_bytes());
@@ -1045,16 +1047,49 @@ pub fn retry_async() {
 #[derive(Clone, Copy)]
 struct AioTarget { group: u32, uid: u32, handle: u32, tag: u32, at: u64, class: u8, nice: i8 }
 static AIO: crate::klock::Mutex<Vec<(u64, AioTarget, Vec<u8>)>> = crate::klock::Mutex::new(Vec::new());
-static AIO_INFLIGHT: crate::klock::Mutex<alloc::collections::BTreeMap<u64, AioTarget>> = crate::klock::Mutex::new(alloc::collections::BTreeMap::new());
+/// A request the system service has taken. `waits`: nothing has been done for it yet; it waits for a lock or a
+/// connection and may be withdrawn.
+struct InFlight { tgt: AioTarget, waits: bool }
+static AIO_INFLIGHT: crate::klock::Mutex<alloc::collections::BTreeMap<u64, InFlight>> = crate::klock::Mutex::new(alloc::collections::BTreeMap::new());
 static AIO_RETRY: crate::klock::Mutex<Vec<(AioTarget, Vec<u8>)>> = crate::klock::Mutex::new(Vec::new());
 static AIO_TOKEN: AtomicU64 = AtomicU64::new(1);
 pub static IO_SERVED: AtomicU64 = AtomicU64::new(0);
 pub static IO_DEFERRED: AtomicU64 = AtomicU64::new(0);
 pub static AIO_DONE: AtomicU64 = AtomicU64::new(0);
+/// The service holds this request until something happens, and has done nothing for it so far: it may be withdrawn.
+pub fn now_waits(req: &CallReq) {
+    without_interrupts(|| if let Some(f) = AIO_INFLIGHT.lock().get_mut(&req.token) { f.waits = true; });
+}
+/// Whether a held request is still wanted (a `call` always is, while its process lives).
+pub fn still_wanted(req: &CallReq) -> bool { req.token == 0 || without_interrupts(|| AIO_INFLIGHT.lock().contains_key(&req.token)) }
+/// Begins to carry out a held request: from here on it cannot be withdrawn. False if it was.
+pub fn begin(req: &CallReq) -> bool {
+    req.token == 0 || without_interrupts(|| AIO_INFLIGHT.lock().get_mut(&req.token).map(|f| f.waits = false).is_some())
+}
+/// Withdraws the oldest request of `group` sent with this handle and tag (`call_cancel`). Ok(true) if the service
+/// was holding it. Called with the scheduler lock held, under which requests move from one list to the other.
+fn cancel_async(group: u32, handle: u32, tag: u32) -> Result<bool, Errno> {
+    let mine = |t: &AioTarget| t.group == group && t.handle == handle && t.tag == tag;
+    let mut inflight = AIO_INFLIGHT.lock();
+    // Tokens count up, so the first match is the oldest; a request put back has an older one than its followers.
+    let held = inflight.iter().find(|(_, f)| mine(&f.tgt)).map(|(k, f)| (*k, f.waits));
+    let mut queue = AIO.lock();
+    let queued = queue.iter().enumerate().filter(|(_, q)| mine(&q.1)).min_by_key(|(_, q)| q.0).map(|(i, q)| (i, q.0));
+    match (held, queued) {
+        (Some((k, waits)), q) if q.is_none_or(|q| k < q.1) => {
+            if !waits { return Err(Errno::Again); }
+            inflight.remove(&k);
+            Ok(true)
+        }
+        (_, Some((i, _))) => { queue.remove(i); Ok(false) }
+        _ => Err(Errno::NoEnt),
+    }
+}
+
 /// Asynchronous requests of process `group` not answered yet.
 fn aio_outstanding(group: u32) -> usize {
     AIO.lock().iter().filter(|x| x.1.group == group).count()
-        + AIO_INFLIGHT.lock().values().filter(|x| x.group == group).count()
+        + AIO_INFLIGHT.lock().values().filter(|x| x.tgt.group == group).count()
         + AIO_RETRY.lock().iter().filter(|x| x.0.group == group).count()
 }
 

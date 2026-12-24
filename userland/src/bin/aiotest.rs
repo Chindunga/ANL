@@ -69,6 +69,17 @@ fn main() -> i32 {
     let (seen, _, last) = collect(b, 1, &mut buf);
     Line::new().s("aiotest: long answer: full ").u(last.0 as u64).s(" bytes, carried ").u(last.1 as u64).say();
     ok("a long answer is cut and says its full length", sent && seen == 1 << 20 && last.1 == AIO_REPLY_MAX && last.0 as usize > AIO_REPLY_MAX);
+    // Withdrawn before or while they are served (ABI 1.26): each request is answered or withdrawn, never both.
+    let mut withdrawn = 0u32;
+    let mut busy = 0u32;
+    for tag in 1..=8u32 { let _ = call_async(&q[..n], a, tag); }
+    for tag in 1..=8u32 {
+        match call_cancel(a, tag) { Ok(()) => withdrawn |= 1 << tag, Err(Errno::Again) => busy += 1, Err(_) => {} }
+    }
+    let (seen, got, _) = collect(b, 8 - withdrawn.count_ones() as usize, &mut buf);
+    let extra = chan_wait(&[b], 300).is_ok();
+    Line::new().s("aiotest: of 8 requests ").u(withdrawn.count_ones() as u64).s(" withdrawn, ").u(busy as u64).s(" being served, ").u(got as u64).s(" answered").say();
+    ok("each request is either withdrawn or answered", withdrawn != 0 && seen | withdrawn == 0b1_1111_1110 && seen & withdrawn == 0 && !extra);
     // Bad handles.
     ok("an unknown handle is BadF", call_async(&q[..n], 999, 0) == Err(Errno::BadF));
     let Ok((pr, pw)) = pipe() else { return 1 };
