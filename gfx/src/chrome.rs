@@ -30,28 +30,40 @@ pub fn wallpaper(w: usize, h: usize) -> Canvas {
         (0.17, 30.0, 0.0034, 2.3, 22.0, rgb(0x2E, 0xE6, 0xC8), 0.85, 0.80),
         (0.10, 22.0, 0.0058, 4.1, 18.0, rgb(0xA7, 0x8B, 0xFA), 0.70, 0.48),
     ];
+    // What depends on the column alone: each ribbon's height, rays and fade, and the ridge.
+    let cols: Vec<([(f32, f32, f32); 3], f32)> = (0..sw).map(|x| {
+        let fx = x as f32 * 2.0;
+        let mut i = 0.0;
+        let each = ribbons.map(|r| {
+            let yc = r.0 * hf + r.1 * sinf(fx * r.2 + r.3) + r.1 * 0.35 * sinf(fx * r.2 * 2.7 + r.3 * 1.9);
+            let rays = 0.70 + 0.30 * sinf(fx * 0.05 + i * 1.7) * sinf(fx * 0.011 + r.3);
+            i += 1.0;
+            let dx = fx / wf - r.7;
+            (yc, rays, 0.25 + 0.75 * expf(-(dx * dx) / 0.09))
+        });
+        (each, hf * 0.84 + 26.0 * sinf(fx * 0.0055 + 1.0) + 13.0 * sinf(fx * 0.017 + 0.3) + 5.0 * sinf(fx * 0.06))
+    }).collect();
     for y in 0..sh {
-        for x in 0..sw {
-            let (fx, fy) = (x as f32 * 2.0, y as f32 * 2.0);
-            let t = fy / hf;
-            let mut c = mix(rgb(0x04, 0x07, 0x13), rgb(0x12, 0x1A, 0x38), t * t);
+        let fy = y as f32 * 2.0;
+        let t = fy / hf;
+        let sky = mix(rgb(0x04, 0x07, 0x13), rgb(0x12, 0x1A, 0x38), t * t);
+        let rock = mix(rgb(0x05, 0x08, 0x12), rgb(0x02, 0x03, 0x08), t);
+        for (x, (each, ridge)) in cols.iter().enumerate() {
+            let mut c = sky;
             let hash = (x as u32).wrapping_mul(73_856_093) ^ (y as u32).wrapping_mul(19_349_663);
             if hash % 1009 == 0 && t < 0.7 {
                 c = screen(c, WHITE, 0.35 + (hash % 7) as f32 * 0.09);
             }
-            for (i, r) in ribbons.iter().enumerate() {
-                let yc = r.0 * hf + r.1 * sinf(fx * r.2 + r.3) + r.1 * 0.35 * sinf(fx * r.2 * 2.7 + r.3 * 1.9);
+            for (r, (yc, rays, fade)) in ribbons.iter().zip(each) {
                 let d = fy - yc;
-                let rays = 0.70 + 0.30 * sinf(fx * 0.05 + i as f32 * 1.7) * sinf(fx * 0.011 + r.3);
-                let inten = rays * if d > 0.0 { expf(-(d / r.4) * (d / r.4)) } else { expf(d / (r.4 * 4.5)) };
-                let dx = fx / wf - r.7;
-                let fade = 0.25 + 0.75 * expf(-(dx * dx) / 0.09);
-                c = screen(c, r.5, inten * r.6 * fade);
+                let e = if d > 0.0 { -(d / r.4) * (d / r.4) } else { d / (r.4 * 4.5) };
+                // Light under 0.0015 of full moves no channel by half a step.
+                if e < -6.5 { continue; }
+                c = screen(c, r.5, rays * expf(e) * r.6 * fade);
             }
-            let ridge = hf * 0.84 + 26.0 * sinf(fx * 0.0055 + 1.0) + 13.0 * sinf(fx * 0.017 + 0.3) + 5.0 * sinf(fx * 0.06);
             if fy > ridge - 1.5 {
                 let k = ((fy - ridge + 1.5) / 3.0).clamp(0.0, 1.0);
-                c = mix(c, mix(rgb(0x05, 0x08, 0x12), rgb(0x02, 0x03, 0x08), t), k);
+                c = mix(c, rock, k);
             }
             small.px[y * sw + x] = c;
         }
@@ -63,17 +75,15 @@ pub fn wallpaper(w: usize, h: usize) -> Canvas {
 fn upscale2(small: &Canvas, w: usize, h: usize) -> Canvas {
     let (sw, sh) = (small.w, small.h);
     let mut out = Canvas::new(w, h, 0);
-    for y in 0..h {
-        let sy = y as f32 * 0.5;
-        let (y0, ty) = (sy as usize, sy - (sy as usize) as f32);
-        let y1 = (y0 + 1).min(sh - 1);
-        for x in 0..w {
-            let sx = x as f32 * 0.5;
-            let (x0, tx) = (sx as usize, sx - (sx as usize) as f32);
-            let x1 = (x0 + 1).min(sw - 1);
-            let a = mix(small.px[y0 * sw + x0], small.px[y0 * sw + x1], tx);
-            let b = mix(small.px[y1 * sw + x0], small.px[y1 * sw + x1], tx);
-            out.px[y * w + x] = mix(a, b, ty);
+    // Halfway between two colours, rounded up, in each channel: what `mix` gives at 0.5.
+    let half = |a: u32, b: u32| (a | b) - (((a ^ b) >> 1) & 0x7F_7F7F);
+    for (y, row) in out.px.chunks_exact_mut(w.max(1)).enumerate() {
+        let (y0, y1) = (y / 2, (y / 2 + 1).min(sh - 1));
+        let (upper, lower) = (&small.px[y0 * sw..(y0 + 1) * sw], &small.px[y1 * sw..(y1 + 1) * sw]);
+        for (x, px) in row.iter_mut().enumerate() {
+            let (x0, x1) = (x / 2, (x / 2 + 1).min(sw - 1));
+            let across = |r: &[u32]| if x % 2 == 0 { r[x0] } else { half(r[x0], r[x1]) };
+            *px = if y % 2 == 0 { across(upper) } else { half(across(upper), across(lower)) };
         }
     }
     out
@@ -93,15 +103,19 @@ pub fn bloom(w: usize, h: usize) -> Canvas {
         (0.42, 0.11, 0.0042, 4.0, 0.085, rgb(0x0E, 0x8F, 0xC9), rgb(0x8A, 0xF0, 0xF6)),
         (0.24, 0.09, 0.0034, 1.2, 0.060, rgb(0xE2, 0x5F, 0xB8), rgb(0xFF, 0xC4, 0xE6)),
     ];
+    // What depends on the column alone: each ribbon's centre and half thickness.
+    let cols: Vec<[(f32, f32); 4]> = (0..sw).map(|x| {
+        let fx = x as f32 * 2.0;
+        ribbons.map(|r| ((r.0 + r.1 * sinf(fx * r.2 + r.3) + r.1 * 0.4 * sinf(fx * r.2 * 2.3 + r.3 * 1.7)) * hf,
+            r.4 * hf * (0.75 + 0.25 * sinf(fx * r.2 * 1.3 + r.3 * 2.0))))
+    }).collect();
     for y in 0..sh {
-        for x in 0..sw {
+        for (x, each) in cols.iter().enumerate() {
             let (fx, fy) = (x as f32 * 2.0, y as f32 * 2.0);
             let (u, v) = (fx / wf, fy / hf);
             let glow = expf(-(((u - 0.28) * (u - 0.28)) * 5.0 + ((v - 0.18) * (v - 0.18)) * 9.0));
             let mut c = mix(rgb(0xB9, 0xD6, 0xFF), rgb(0xEA, 0xF3, 0xFF), v * 0.4 + glow * 0.6);
-            for r in ribbons.iter() {
-                let yc = (r.0 + r.1 * sinf(fx * r.2 + r.3) + r.1 * 0.4 * sinf(fx * r.2 * 2.3 + r.3 * 1.7)) * hf;
-                let half = r.4 * hf * (0.75 + 0.25 * sinf(fx * r.2 * 1.3 + r.3 * 2.0));
+            for (r, (yc, half)) in ribbons.iter().zip(each) {
                 let d = (fy - yc) / half; // -1 top edge .. +1 bottom edge
                 let edge = 1.0 - smooth(0.92, 1.0, d.abs());
                 if edge <= 0.0 { continue; }
@@ -125,14 +139,22 @@ pub fn dusk(w: usize, h: usize) -> Canvas {
     let (wf, hf) = (w as f32, h as f32);
     let stops = [(0.00, rgb(0x1B, 0x14, 0x4F)), (0.32, rgb(0x6A, 0x2C, 0x91)), (0.52, rgb(0xD0, 0x3F, 0x84)),
                  (0.68, rgb(0xFF, 0x7A, 0x59)), (0.80, rgb(0xFF, 0xC2, 0x6B))];
+    // The heights of the three ridges, column by column.
+    let ridges = [(0.80f32, 0.030f32, 0.0042f32, 0.5f32), (0.87, 0.040, 0.0030, 2.4), (0.94, 0.030, 0.0050, 4.2)];
+    let cols: Vec<[f32; 3]> = (0..sw).map(|x| {
+        let fx = x as f32 * 2.0;
+        ridges.map(|(base, amp, fq, ph)| (base + amp * sinf(fx * fq + ph) + amp * 0.5 * sinf(fx * fq * 2.7 + ph * 1.3)) * hf)
+    }).collect();
     for y in 0..sh {
-        for x in 0..sw {
-            let (fx, fy) = (x as f32 * 2.0, y as f32 * 2.0);
-            let (u, v) = (fx / wf, fy / hf);
-            let mut c = stops[stops.len() - 1].1;
-            for k in 1..stops.len() {
-                if v <= stops[k].0 { c = mix(stops[k - 1].1, stops[k].1, smooth(stops[k - 1].0, stops[k].0, v)); break; }
-            }
+        let fy = y as f32 * 2.0;
+        let v = fy / hf;
+        let mut sky = stops[stops.len() - 1].1;
+        for k in 1..stops.len() {
+            if v <= stops[k].0 { sky = mix(stops[k - 1].1, stops[k].1, smooth(stops[k - 1].0, stops[k].0, v)); break; }
+        }
+        for (x, each) in cols.iter().enumerate() {
+            let u = x as f32 * 2.0 / wf;
+            let mut c = sky;
             let hash = (x as u32).wrapping_mul(73_856_093) ^ (y as u32).wrapping_mul(19_349_663);
             if hash % 1171 == 0 && v < 0.4 { c = screen(c, WHITE, 0.25 + (hash % 5) as f32 * 0.08); }
             let (dx, dy) = ((u - 0.66) * wf / hf, v - 0.70);
@@ -141,8 +163,7 @@ pub fn dusk(w: usize, h: usize) -> Canvas {
             c = screen(c, rgb(0xFF, 0x9A, 0x70), expf(-dist * 5.5) * 0.28);
             if dist < 0.045 { c = mix(c, rgb(0xFF, 0xF4, 0xD6), smooth(0.045, 0.036, dist)); }
             // Three ridges, near ones darker; haze lifts the far ones toward the sky.
-            for (i, (base, amp, fq, ph)) in [(0.80f32, 0.030f32, 0.0042f32, 0.5f32), (0.87, 0.040, 0.0030, 2.4), (0.94, 0.030, 0.0050, 4.2)].iter().enumerate() {
-                let ridge = (base + amp * sinf(fx * fq + ph) + amp * 0.5 * sinf(fx * fq * 2.7 + ph * 1.3)) * hf;
+            for (i, &ridge) in each.iter().enumerate() {
                 let cov = smooth(ridge - 1.6, ridge + 1.6, fy);
                 if cov > 0.0 {
                     let deep = [rgb(0x7A, 0x2F, 0x6E), rgb(0x45, 0x1B, 0x55), rgb(0x1E, 0x0E, 0x3A)][i];
@@ -290,6 +311,157 @@ pub fn bar(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32) {
 #[cfg(test)]
 mod bar_tests {
     use super::*;
+
+    /// The wallpapers are the same, byte for byte, as when every pixel worked out its column's part again (`plain`).
+    #[test]
+    fn wallpapers_match_per_pixel() {
+        for (w, h) in [(1280, 800), (1024, 768), (801, 601), (64, 40)] {
+            for kind in 0..3 {
+                let plain = match kind { 1 => plain::bloom(w, h), 2 => plain::dusk(w, h), _ => plain::wallpaper(w, h) };
+                assert!(wallpaper_kind(kind, w, h).px == plain.px, "wallpaper {} at {}x{}", kind, w, h);
+            }
+        }
+    }
+
+    /// The wallpapers as first written.
+    #[allow(clippy::needless_range_loop)]
+    mod plain {
+        use super::super::*;
+        // "Borealis": night sky, aurora curtains, stars, a mountain ridge.
+        pub fn wallpaper(w: usize, h: usize) -> Canvas {
+            let (sw, sh) = (w / 2 + 1, h / 2 + 1);
+            let mut small = Canvas::new(sw, sh, 0);
+            let (wf, hf) = (w as f32, h as f32);
+            // (base y, amplitude, frequency, phase, thickness, colour, strength, centre x)
+            let ribbons: [(f32, f32, f32, f32, f32, Color, f32, f32); 3] = [
+                (0.66, 34.0, 0.0046, 0.6, 26.0, rgb(0x3B, 0xF7, 0xB4), 1.00, 0.22),
+                (0.17, 30.0, 0.0034, 2.3, 22.0, rgb(0x2E, 0xE6, 0xC8), 0.85, 0.80),
+                (0.10, 22.0, 0.0058, 4.1, 18.0, rgb(0xA7, 0x8B, 0xFA), 0.70, 0.48),
+            ];
+            for y in 0..sh {
+                for x in 0..sw {
+                    let (fx, fy) = (x as f32 * 2.0, y as f32 * 2.0);
+                    let t = fy / hf;
+                    let mut c = mix(rgb(0x04, 0x07, 0x13), rgb(0x12, 0x1A, 0x38), t * t);
+                    let hash = (x as u32).wrapping_mul(73_856_093) ^ (y as u32).wrapping_mul(19_349_663);
+                    if hash % 1009 == 0 && t < 0.7 {
+                        c = screen(c, WHITE, 0.35 + (hash % 7) as f32 * 0.09);
+                    }
+                    for (i, r) in ribbons.iter().enumerate() {
+                        let yc = r.0 * hf + r.1 * sinf(fx * r.2 + r.3) + r.1 * 0.35 * sinf(fx * r.2 * 2.7 + r.3 * 1.9);
+                        let d = fy - yc;
+                        let rays = 0.70 + 0.30 * sinf(fx * 0.05 + i as f32 * 1.7) * sinf(fx * 0.011 + r.3);
+                        let inten = rays * if d > 0.0 { expf(-(d / r.4) * (d / r.4)) } else { expf(d / (r.4 * 4.5)) };
+                        let dx = fx / wf - r.7;
+                        let fade = 0.25 + 0.75 * expf(-(dx * dx) / 0.09);
+                        c = screen(c, r.5, inten * r.6 * fade);
+                    }
+                    let ridge = hf * 0.84 + 26.0 * sinf(fx * 0.0055 + 1.0) + 13.0 * sinf(fx * 0.017 + 0.3) + 5.0 * sinf(fx * 0.06);
+                    if fy > ridge - 1.5 {
+                        let k = ((fy - ridge + 1.5) / 3.0).clamp(0.0, 1.0);
+                        c = mix(c, mix(rgb(0x05, 0x08, 0x12), rgb(0x02, 0x03, 0x08), t), k);
+                    }
+                    small.px[y * sw + x] = c;
+                }
+            }
+            upscale2(&small, w, h)
+        }
+
+        // Bilinear 2x upscale of a half-resolution render.
+        fn upscale2(small: &Canvas, w: usize, h: usize) -> Canvas {
+            let (sw, sh) = (small.w, small.h);
+            let mut out = Canvas::new(w, h, 0);
+            for y in 0..h {
+                let sy = y as f32 * 0.5;
+                let (y0, ty) = (sy as usize, sy - (sy as usize) as f32);
+                let y1 = (y0 + 1).min(sh - 1);
+                for x in 0..w {
+                    let sx = x as f32 * 0.5;
+                    let (x0, tx) = (sx as usize, sx - (sx as usize) as f32);
+                    let x1 = (x0 + 1).min(sw - 1);
+                    let a = mix(small.px[y0 * sw + x0], small.px[y0 * sw + x1], tx);
+                    let b = mix(small.px[y1 * sw + x0], small.px[y1 * sw + x1], tx);
+                    out.px[y * w + x] = mix(a, b, ty);
+                }
+            }
+            out
+        }
+
+
+        // "Bloom": a pale sky with layered silk ribbons in blue, violet and cyan.
+        pub fn bloom(w: usize, h: usize) -> Canvas {
+            let (sw, sh) = (w / 2 + 1, h / 2 + 1);
+            let mut small = Canvas::new(sw, sh, 0);
+            let (wf, hf) = (w as f32, h as f32);
+            // (centre y, amplitude, frequency, phase, half thickness, deep, light)
+            let ribbons: [(f32, f32, f32, f32, f32, Color, Color); 4] = [
+                (0.78, 0.10, 0.0036, 0.4, 0.150, rgb(0x1E, 0x3A, 0xBA), rgb(0x7D, 0xB4, 0xFF)),
+                (0.60, 0.13, 0.0030, 2.1, 0.120, rgb(0x6D, 0x3B, 0xE0), rgb(0xC0, 0xA2, 0xFF)),
+                (0.42, 0.11, 0.0042, 4.0, 0.085, rgb(0x0E, 0x8F, 0xC9), rgb(0x8A, 0xF0, 0xF6)),
+                (0.24, 0.09, 0.0034, 1.2, 0.060, rgb(0xE2, 0x5F, 0xB8), rgb(0xFF, 0xC4, 0xE6)),
+            ];
+            for y in 0..sh {
+                for x in 0..sw {
+                    let (fx, fy) = (x as f32 * 2.0, y as f32 * 2.0);
+                    let (u, v) = (fx / wf, fy / hf);
+                    let glow = expf(-(((u - 0.28) * (u - 0.28)) * 5.0 + ((v - 0.18) * (v - 0.18)) * 9.0));
+                    let mut c = mix(rgb(0xB9, 0xD6, 0xFF), rgb(0xEA, 0xF3, 0xFF), v * 0.4 + glow * 0.6);
+                    for r in ribbons.iter() {
+                        let yc = (r.0 + r.1 * sinf(fx * r.2 + r.3) + r.1 * 0.4 * sinf(fx * r.2 * 2.3 + r.3 * 1.7)) * hf;
+                        let half = r.4 * hf * (0.75 + 0.25 * sinf(fx * r.2 * 1.3 + r.3 * 2.0));
+                        let d = (fy - yc) / half; // -1 top edge .. +1 bottom edge
+                        let edge = 1.0 - smooth(0.92, 1.0, d.abs());
+                        if edge <= 0.0 { continue; }
+                        // Silk shading: light along the top fold, deep in the lower body, a crisp highlight line.
+                        let body = mix(r.6, r.5, smooth(-0.9, 0.9, d));
+                        let fold = 0.5 + 0.5 * sinf(fx * r.2 * 3.1 + d * 2.2 + r.3);
+                        let mut col = mix(body, r.6, fold * 0.28);
+                        col = screen(col, WHITE, expf(-((d + 0.62) * (d + 0.62)) * 40.0) * 0.55);
+                        c = mix(c, col, edge);
+                    }
+                    small.px[y * sw + x] = c;
+                }
+            }
+            upscale2(&small, w, h)
+        }
+
+        // "Dusk": a warm gradient sky, a low sun and three ridges fading into haze.
+        pub fn dusk(w: usize, h: usize) -> Canvas {
+            let (sw, sh) = (w / 2 + 1, h / 2 + 1);
+            let mut small = Canvas::new(sw, sh, 0);
+            let (wf, hf) = (w as f32, h as f32);
+            let stops = [(0.00, rgb(0x1B, 0x14, 0x4F)), (0.32, rgb(0x6A, 0x2C, 0x91)), (0.52, rgb(0xD0, 0x3F, 0x84)),
+                         (0.68, rgb(0xFF, 0x7A, 0x59)), (0.80, rgb(0xFF, 0xC2, 0x6B))];
+            for y in 0..sh {
+                for x in 0..sw {
+                    let (fx, fy) = (x as f32 * 2.0, y as f32 * 2.0);
+                    let (u, v) = (fx / wf, fy / hf);
+                    let mut c = stops[stops.len() - 1].1;
+                    for k in 1..stops.len() {
+                        if v <= stops[k].0 { c = mix(stops[k - 1].1, stops[k].1, smooth(stops[k - 1].0, stops[k].0, v)); break; }
+                    }
+                    let hash = (x as u32).wrapping_mul(73_856_093) ^ (y as u32).wrapping_mul(19_349_663);
+                    if hash % 1171 == 0 && v < 0.4 { c = screen(c, WHITE, 0.25 + (hash % 5) as f32 * 0.08); }
+                    let (dx, dy) = ((u - 0.66) * wf / hf, v - 0.70);
+                    let dist = sqrtf(dx * dx + dy * dy);
+                    c = screen(c, rgb(0xFF, 0xE3, 0xA0), expf(-dist * dist * 55.0) * 0.85);
+                    c = screen(c, rgb(0xFF, 0x9A, 0x70), expf(-dist * 5.5) * 0.28);
+                    if dist < 0.045 { c = mix(c, rgb(0xFF, 0xF4, 0xD6), smooth(0.045, 0.036, dist)); }
+                    // Three ridges, near ones darker; haze lifts the far ones toward the sky.
+                    for (i, (base, amp, fq, ph)) in [(0.80f32, 0.030f32, 0.0042f32, 0.5f32), (0.87, 0.040, 0.0030, 2.4), (0.94, 0.030, 0.0050, 4.2)].iter().enumerate() {
+                        let ridge = (base + amp * sinf(fx * fq + ph) + amp * 0.5 * sinf(fx * fq * 2.7 + ph * 1.3)) * hf;
+                        let cov = smooth(ridge - 1.6, ridge + 1.6, fy);
+                        if cov > 0.0 {
+                            let deep = [rgb(0x7A, 0x2F, 0x6E), rgb(0x45, 0x1B, 0x55), rgb(0x1E, 0x0E, 0x3A)][i];
+                            c = mix(c, mix(deep, rgb(0xFF, 0x8F, 0x6A), (1.0 - smooth(ridge, ridge + 90.0, fy)) * 0.20), cov);
+                        }
+                    }
+                    small.px[y * sw + x] = c;
+                }
+            }
+            upscale2(&small, w, h)
+        }
+    }
 
     #[test]
     fn wifi_state_changes_only_the_signal_icon() {

@@ -371,39 +371,124 @@ impl Canvas {
 /// Separable box blur, in place.
 pub fn box_blur(buf: &mut [u32], w: usize, h: usize, r: usize) {
     if r == 0 || w == 0 || h == 0 { return; }
-    let mut line: Vec<u32> = vec![0; w.max(h)];
-    let pass = |get: &dyn Fn(usize) -> u32, n: usize, out: &mut [u32]| {
-        let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
-        let at = |i: isize| get(i.clamp(0, n as isize - 1) as usize);
-        for i in -(r as isize)..=(r as isize) {
-            let c = at(i);
-            sr += (c >> 16) & 0xFF; sg += (c >> 8) & 0xFF; sb += c & 0xFF;
-        }
-        let d = (2 * r + 1) as u32;
-        for i in 0..n {
-            out[i] = ((sr / d) << 16) | ((sg / d) << 8) | (sb / d);
-            let add = at(i as isize + r as isize + 1);
-            let sub = at(i as isize - r as isize);
-            sr = sr + ((add >> 16) & 0xFF) - ((sub >> 16) & 0xFF);
-            sg = sg + ((add >> 8) & 0xFF) - ((sub >> 8) & 0xFF);
-            sb = sb + (add & 0xFF) - (sub & 0xFF);
-        }
+    let d = (2 * r + 1) as u32;
+    // Division by the window's width as a multiplication: exact for sums up to 255 * d while 255 * d * d < 2^24.
+    if d <= 255 { let m = (1u32 << 24).div_ceil(d); blur_with(buf, w, h, r, |s| (s * m) >> 24) } else { blur_with(buf, w, h, r, |s| s / d) }
+}
+
+#[inline]
+fn channels(c: u32) -> [u32; 3] { [(c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF] }
+
+/// `box_blur` with the division by the window's width given. The columns are done a row at a time, with one running
+/// sum per column: going down each column on its own missed the cache at every pixel.
+fn blur_with(buf: &mut [u32], w: usize, h: usize, r: usize, div: impl Fn(u32) -> u32 + Copy) {
+    let out = |s: [u32; 3]| (div(s[0]) << 16) | (div(s[1]) << 8) | div(s[2]);
+    let step = |s: &mut [u32; 3], add: u32, sub: u32| {
+        let (a, b) = (channels(add), channels(sub));
+        for k in 0..3 { s[k] = s[k] + a[k] - b[k]; }
     };
-    for y in 0..h {
-        let row: Vec<u32> = buf[y * w..(y + 1) * w].to_vec();
-        pass(&|i| row[i], w, &mut line[..w]);
-        buf[y * w..(y + 1) * w].copy_from_slice(&line[..w]);
+    let mut line = vec![0u32; w];
+    for row in buf.chunks_exact_mut(w).take(h) {
+        line.copy_from_slice(row);
+        let at = |i: isize| line[i.clamp(0, w as isize - 1) as usize];
+        let mut s = [0u32; 3];
+        for i in -(r as isize)..=(r as isize) { step(&mut s, at(i), 0); }
+        for (i, px) in row.iter_mut().enumerate() {
+            *px = out(s);
+            step(&mut s, at(i as isize + r as isize + 1), at(i as isize - r as isize));
+        }
     }
-    for x in 0..w {
-        let col: Vec<u32> = (0..h).map(|y| buf[y * w + x]).collect();
-        pass(&|i| col[i], h, &mut line[..h]);
-        for y in 0..h { buf[y * w + x] = line[y]; }
+    let mut sums = vec![[0u32; 3]; w];
+    for i in -(r as isize)..=(r as isize) {
+        let y = i.clamp(0, h as isize - 1) as usize;
+        for (s, &c) in sums.iter_mut().zip(&buf[y * w..(y + 1) * w]) { step(s, c, 0); }
+    }
+    // The rows as they were, from `r` above the current one: they still have to leave the sums.
+    let kept = (r + 1).min(h);
+    let mut ring = vec![0u32; kept * w];
+    for y in 0..h {
+        let slot = y % kept * w;
+        ring[slot..slot + w].copy_from_slice(&buf[y * w..(y + 1) * w]);
+        let gone = y.saturating_sub(r) % kept * w;
+        let (done, rest) = buf.split_at_mut((y + 1) * w);
+        let row = &mut done[y * w..];
+        let next = (y + r + 1).min(h - 1);
+        let add = if next == y { &ring[slot..slot + w] } else { &rest[(next - y - 1) * w..(next - y) * w] };
+        for (((px, s), &a), &b) in row.iter_mut().zip(sums.iter_mut()).zip(add).zip(&ring[gone..gone + w]) {
+            *px = out(*s);
+            step(s, a, b);
+        }
+    }
+}
+
+/// Mixes every pixel of `px` with `b` at `t`, as `mix` does it, by table: the same for each of the 256 values.
+pub fn mix_all(px: &mut [u32], b: Color, t: f32) {
+    let table: Vec<u32> = (0..256u32).map(|v| mix(v * 0x01_0101, b, t)).collect();
+    for p in px.iter_mut() {
+        let [r, g, b] = channels(*p);
+        *p = (table[r as usize] & 0xFF0000) | (table[g as usize] & 0x00FF00) | (table[b as usize] & 0x0000FF);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The blur as first written, a pixel at a time.
+    fn plain_blur(buf: &mut [u32], w: usize, h: usize, r: usize) {
+        if r == 0 || w == 0 || h == 0 { return; }
+        let mut line: Vec<u32> = vec![0; w.max(h)];
+        let pass = |get: &dyn Fn(usize) -> u32, n: usize, out: &mut [u32]| {
+            let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+            let at = |i: isize| get(i.clamp(0, n as isize - 1) as usize);
+            for i in -(r as isize)..=(r as isize) {
+                let c = at(i);
+                sr += (c >> 16) & 0xFF; sg += (c >> 8) & 0xFF; sb += c & 0xFF;
+            }
+            let d = (2 * r + 1) as u32;
+            for i in 0..n {
+                out[i] = ((sr / d) << 16) | ((sg / d) << 8) | (sb / d);
+                let add = at(i as isize + r as isize + 1);
+                let sub = at(i as isize - r as isize);
+                sr = sr + ((add >> 16) & 0xFF) - ((sub >> 16) & 0xFF);
+                sg = sg + ((add >> 8) & 0xFF) - ((sub >> 8) & 0xFF);
+                sb = sb + (add & 0xFF) - (sub & 0xFF);
+            }
+        };
+        for y in 0..h {
+            let row: Vec<u32> = buf[y * w..(y + 1) * w].to_vec();
+            pass(&|i| row[i], w, &mut line[..w]);
+            buf[y * w..(y + 1) * w].copy_from_slice(&line[..w]);
+        }
+        for x in 0..w {
+            let col: Vec<u32> = (0..h).map(|y| buf[y * w + x]).collect();
+            pass(&|i| col[i], h, &mut line[..h]);
+            for y in 0..h { buf[y * w + x] = line[y]; }
+        }
+    }
+
+    /// The faster blur and tint give the same bytes as the plain ones: small and odd sizes, windows wider than the
+    /// picture, and radii on both sides of the exact multiplication.
+    #[test]
+    fn blur_and_tint_match_per_pixel() {
+        let mut x = 0x1234_5678u32;
+        let mut noise = |i: usize| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; if i % 7 == 0 { 0xFF_FFFF } else { x & 0xFF_FFFF } };
+        for (w, h) in [(1, 1), (1, 40), (40, 1), (2, 3), (33, 17), (64, 48), (90, 301)] {
+            for r in [1, 2, 5, 16, 22, 60, 127, 128, 150] {
+                let pic: Vec<u32> = (0..w * h).map(&mut noise).collect();
+                let (mut a, mut b) = (pic.clone(), pic);
+                box_blur(&mut a, w, h, r);
+                plain_blur(&mut b, w, h, r);
+                assert!(a == b, "{}x{} radius {}", w, h, r);
+            }
+        }
+        // Full windows of white: the largest sums.
+        for r in 1..=140 { let mut a = vec![0xFF_FFFFu32; 300]; box_blur(&mut a, 300, 1, r); assert!(a.iter().all(|&c| c == 0xFF_FFFF)); }
+        let mut a: Vec<u32> = (0..5000).map(&mut noise).collect();
+        let b: Vec<u32> = a.iter().map(|&c| mix(c, 0x0B_1020, 0.38)).collect();
+        mix_all(&mut a, 0x0B_1020, 0.38);
+        assert!(a == b);
+    }
 
     /// The rounded rectangles that skip the distance function where coverage is known draw exactly what the
     /// plain per-pixel version draws, at fractional places, sizes, radii, strokes and clips.

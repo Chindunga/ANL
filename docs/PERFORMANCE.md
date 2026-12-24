@@ -116,6 +116,16 @@ and `nic-vendors` (RTL8139, virtio-net) fail when a download falls under 300 KB/
 in the same way, and there it pays: the kernel posts requests back to back. Without it (suite `perfbase`, three
 rounds each) `file.write` fell from 466 to 414 KB/s and `file.copy` from 1680 to 1230 KB/s, so it stays.
 
+**The desktop took 3 to 4 s to start (fixed 2026-12-24).** The kernel waits for `desktopd` meanwhile, so nothing else
+moved either. The wallpaper worked out some 15 sines per pixel that depend on the column alone, and the blur behind the
+sign-in screen went down each column of the picture on its own, missing the cache at every pixel. Both now give the same
+bytes (host tests compare them with the first versions) for less work. From the suites' logs (sessions, prism, process and display after the change):
+
+| Command to `desktopd` | Before | After |
+|---|---|---|
+| Making the desktop | 1.8 to 4.7 s | 0.7 to 1.3 s |
+| Locking the screen for the first time | 1.4 to 2.9 s | 0.3 to 0.5 s |
+
 **Requests wait for the kernel task's next turn, not for the timer.** Memory requests (mmap, munmap,
 mprotect, heap growth, shared memory), spawn, threads, msync and every call to the system service are served
 by the kernel task on CPU 0. That task dozed until the next 10 ms timer tick unless a server rang its doorbell,
@@ -227,8 +237,8 @@ also fuzzing):
   of the 32-page cluster it had to read anyway, and stays up to 1 ms for the program's next request (20 ms in all).
   `swapdisk` walks 640 pages with 343 to 347 on disk in 140 and 170 ms; before, 270 ms (swap-partition suite, one run
   before and two after).
-- What remains: the 1100 ms walk. The kernel task reads one cluster at a time, once a pass of its loop, so three
-  programs waiting at once share that loop.
+- What remains: a walk over 12 MiB whose pages were taken still takes 650 to 840 ms (three runs), since the kernel
+  task reads and opens one cluster at a time for all programs that wait.
 
 ## Not measured yet
 

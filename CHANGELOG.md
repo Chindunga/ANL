@@ -6,6 +6,7 @@
 - Player: films with sound are smooth. The decoder's clock stood still while the desktop drew and then jumped, and it began 50 ms ahead, so each short clip lost two to five pictures at its start and after every slow frame. It now loses none or one.
 - Screen reader: the sound card stops after the last word. It ran on silently, sometimes for 30 s, unless its position happened to be read exactly at the end of a page.
 - Kernel: a rare hang is fixed. The timer tick could wait for the heap's lock while the kernel task it had stopped held it, when a program waited for a priority-inheritance lock or for a child. Test images now count heap use in such ticks.
+- Desktop: starts in about 1 s instead of 3 to 4, and locks the screen for the first time in 0.3 to 0.5 s instead of 1.6 to 2.4 (in QEMU). The wallpapers and the blur look exactly as before.
 - Swap: a program gets its pages back from disk in about half the time (640 pages, 343 of them on disk: 270 to 155 ms in QEMU).
 - Network drivers: the link state is there from the moment a driver is ready, and an idle Intel adapter no longer keeps its driver looking 100 times a second.
 - Interrupt storms: a device whose messages were switched off for good stays off after sleep.

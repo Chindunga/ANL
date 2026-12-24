@@ -4,7 +4,7 @@
 //! wallpaper: a letterspaced greeting, a large clock, a row of account
 //! avatars, a PIN pill and three power buttons. Toasts are small glass cards
 //! that drop in under the bar on the right.
-use crate::canvas::{mix, Canvas, Color};
+use crate::canvas::{mix, mix_all, Canvas, Color};
 use crate::icons;
 use crate::provider::{Person, Power, SetupCode, SignInMode};
 use crate::text::{Face, Fonts};
@@ -90,7 +90,7 @@ pub fn toast_rect(w: f32) -> (f32, f32, f32, f32) {
 pub fn backdrop(wall: &Canvas) -> Canvas {
     let mut out = Canvas::new(wall.w, wall.h, 0);
     out.px = wall.blur_region(0, 0, wall.w, wall.h, 22);
-    for p in out.px.iter_mut() { *p = mix(*p, NIGHT, 0.38); }
+    mix_all(&mut out.px, NIGHT, 0.38);
     out
 }
 
