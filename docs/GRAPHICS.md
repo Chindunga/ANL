@@ -184,6 +184,23 @@ Checks:
   (0.00% of pixels differed). The layer must come down having moved at least 4 times, and almost nothing of the
   desktop may be copied meanwhile (0 KiB in the run).
 
+**Stage 4 (2026-12-24): what is left to gain, measured.** The host damage run and the test images name every
+frame that damages the whole screen, and where it came from. With the stage 3 layer in place, the remaining
+whole-screen frames on the desktop were not composition work the GPU could take: they were redraws nobody
+needed. These now damage only what changes:
+- pressing a window's title bar or edge to start a drag or resize: nothing, unless the press raised the window
+  (it used to recompose the whole screen before every drag);
+- minimising: where the window was, the window that gets the focus, the bar and the shelf;
+- opening a window: its place, the window that loses the focus, the bar and the shelf;
+- a minimised window's content changing: nothing until it shows (a body of a new size on screen still damages
+  the whole screen, since what resized it may not have said where the window was);
+- opening, closing or choosing in Find: see Damage tracking above.
+
+Overlay panels (the notification centre, the Wi-Fi menu) were considered for a layer of their own and left
+out: a change in a panel only presents its rectangle again, without composing anything under it, so a layer
+would copy the same pixels. Whole-screen frames remain for the lock screen, theme and effect changes, and
+sign-in, where everything does change.
+
 Next:
 
 1. **Every window on its own layer**, composed by the GPU in stacking order. That needs window bodies as
@@ -195,8 +212,8 @@ Next:
 
 1. **Damage tracking**: done as described above. Precise damage also comes from window moves (old plus
    new rectangle), toasts (their area when they appear or go, and again when a change under their glass
-   touches them) and typing in the Find panel (the panel's area). Opening and closing Find still damage the
-   whole screen, because the bar changes as well.
+   touches them) and typing in the Find panel (the panel's area). Opening and closing Find damage the panel, the
+   bar, the shelf and the focused window (2026-12-24; it was the whole screen).
 2. **Explicit surfaces**: window bodies become retained surfaces with their own damage. The software
    renderer stays the reference. *Started 2026-12-16:* window bodies were already retained canvases redrawn
    only when marked. Composition of the desktop layer (`compose_under`) is now limited to the bounds of

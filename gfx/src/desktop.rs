@@ -498,8 +498,16 @@ impl Desktop {
             !w.min && w.body.as_ref().is_some_and(|b| (b.w, b.h) == (w.r.w as usize, w.r.h as usize))
         });
         if shown { self.mark_content(app); return; }
-        if let Some(i) = self.idx(app) { self.wins[i].dirty = true; }
-        self.dirty_all();
+        match self.idx(app) {
+            // Minimised: nothing on screen changes; the body is drawn again when it shows.
+            Some(i) if self.wins[i].min => self.wins[i].dirty = true,
+            // Not drawn yet (a new window, whose opening damaged its place): its place.
+            Some(i) if self.wins[i].body.is_none() => { self.wins[i].dirty = true; self.dirty_region(self.win_extent(i)); }
+            // A body of another size: the window was resized somewhere that may not have said where it was, so
+            // the whole screen.
+            Some(i) => { self.wins[i].dirty = true; self.dirty_all(); }
+            None => {}
+        }
     }
 
     /// A window's rectangle with its shadow (and focus outline) around it.
@@ -1076,14 +1084,44 @@ impl Desktop {
             self.mark(App::TaskManager);
         }
         match self.idx(app) {
-            Some(i) => { self.wins[i].min = false; self.raise(i); }
+            Some(i) => {
+                let was_min = self.wins[i].min;
+                self.wins[i].min = false;
+                self.raise(i);
+                if was_min { self.dirty_shelf(); }
+            }
             None => {
+                // What changes: the new window's place, the window that loses the focus (its shadow), the bar
+                // (the focused app's name) and the shelf (which apps run).
+                let before = self.wins.iter().rposition(|w| !w.min);
                 let r = self.default_rect(app);
                 self.wins.push(Win::new(app, r));
                 self.trace.push(format!("wm: open {}", app.name()));
+                let top = self.wins.len() - 1;
+                self.dirty_region(self.win_extent(top));
+                if let Some(b) = before { self.dirty_region(self.win_extent(b)); }
+                self.dirty_region(Region::new(0, 0, self.w as u32, BAR_H as u32));
+                self.dirty_shelf();
             }
         }
-        self.dirty_all();
+    }
+
+    /// The shelf and the glass above it (running apps, minimised windows).
+    fn dirty_shelf(&mut self) {
+        let (_, sy, _, _) = chrome::shelf_layout(self.w as f32, self.h as f32);
+        self.dirty_region(Region::from_i32(0, sy as i32 - 48, self.w as i32, self.h as i32));
+    }
+
+    /// Takes window `i` off the screen onto the shelf: where it was, the window that gets the focus, the bar and
+    /// the shelf change.
+    fn minimise(&mut self, i: usize) {
+        let gone = self.win_extent(i);
+        self.wins[i].min = true;
+        self.trace.push(format!("wm: minimise {}", self.wins[i].app.name()));
+        self.dirty_region(gone);
+        if let Some(top) = self.wins.iter().rposition(|w| !w.min) { self.dirty_region(self.win_extent(top)); }
+        self.dirty_region(Region::new(0, 0, self.w as u32, BAR_H as u32));
+        self.dirty_shelf();
     }
 
     pub fn close(&mut self, app: App) {
@@ -1326,16 +1364,22 @@ impl Desktop {
     /// pill, the shelf's Find item and the focused window's keyboard outline (hidden while Find is open).
     fn set_find(&mut self, open: bool, p: &mut dyn Provider) {
         self.find_open = open;
+        self.find_damage();
+        self.query.clear();
+        self.sel = 0;
+        self.hits = p.search("", chrome::FIND_ROWS);
+        self.trace.push(format!("find: {}", if open { "open" } else { "closed" }));
+    }
+
+    /// What opening or closing Find changes: the panel, the bar (its pill), the shelf (it hides the shelf's
+    /// label) and the focused window (its outline goes while Find has the keys).
+    fn find_damage(&mut self) {
         let (px, py, pw, ph) = chrome::find_rect(self.w as f32, chrome::FIND_ROWS);
         self.comp.present(Region::from_i32(px as i32 - 64, py as i32 - 48, (px + pw) as i32 + 64, (py + ph) as i32 + 80));
         self.dirty_region(Region::new(0, 0, self.w as u32, BAR_H as u32));
         let (_, sy, _, _) = chrome::shelf_layout(self.w as f32, self.h as f32);
         self.dirty_region(Region::from_i32(0, sy as i32 - 48, self.w as i32, self.h as i32));
         if let Some(top) = self.wins.iter().rposition(|w| !w.min) { self.dirty_region(self.win_extent(top)); }
-        self.query.clear();
-        self.sel = 0;
-        self.hits = p.search("", chrome::FIND_ROWS);
-        self.trace.push(format!("find: {}", if open { "open" } else { "closed" }));
     }
 
     fn refresh_hits(&mut self, p: &mut dyn Provider) {
@@ -1346,7 +1390,7 @@ impl Desktop {
     fn activate_find(&mut self, p: &mut dyn Provider) {
         let Some(h) = self.hits.get(self.sel).cloned() else { return };
         self.find_open = false;
-        self.dirty_all();
+        self.find_damage();
         match h.kind {
             Kind::App => match App::from_name(&h.name) {
                 Some(a) => { self.trace.push(format!("event: open {}", h.path)); self.ensure_open(a, p) }
@@ -1357,7 +1401,6 @@ impl Desktop {
             Kind::Document => self.open_file(&h.path, p),
             Kind::Setting => { self.trace.push(format!("event: open {}", h.path)); self.ensure_open(App::Settings, p) }
         }
-        self.dirty_all();
     }
 
     fn apply(&mut self, e: Effect, p: &mut dyn Provider) {
@@ -2012,7 +2055,10 @@ impl Desktop {
         for i in (0..self.wins.len()).rev() {
             if self.wins[i].min || !self.wins[i].r.contains(x, y) { continue; }
             let top = self.wins.len() - 1;
-            if i != top { self.raise(i); }
+            let raised = i != top;
+            if raised { self.raise(i); }
+            // Starting a drag or a resize changes nothing on screen by itself.
+            let held = if raised { Redraw::Full } else { Redraw::None };
             let (app, r) = (self.wins[top].app, self.wins[top].r);
             let (lx, ly) = (x - r.x, y - r.y);
             // Resize grips: left/right/bottom edges and the bottom corners.
@@ -2026,14 +2072,14 @@ impl Desktop {
             if edges != 0 && ly >= TITLE_H {
                 self.resize = Some((app, edges, r, x, y));
                 self.trace.push(format!("wm: resize {}", app.name()));
-                return Redraw::Full;
+                return held;
             }
             if ly < TITLE_H {
                 let right = r.w - 8.0;
                 let hit = |cx: f32| (lx - cx).abs() <= 12.0 && (ly - TITLE_H * 0.5).abs() <= 12.0;
                 if hit(right - 16.0) { self.close(app); return Redraw::Full; }
                 if hit(right - 44.0) { self.toggle_max(top); return Redraw::Full; }
-                if hit(right - 72.0) { self.wins[top].min = true; self.trace.push(format!("wm: minimise {}", app.name())); self.dirty_all(); return Redraw::Full; }
+                if hit(right - 72.0) { self.minimise(top); return Redraw::Full; }
                 if app == App::Files && lx >= RAIL_W + 16.0 && lx < RAIL_W + 46.0 && self.files.path != "/" {
                     let up = aurafs_parent(&self.files.path);
                     self.navigate(&up, p);
@@ -2049,7 +2095,7 @@ impl Desktop {
                 }
                 self.drag = Some((app, lx, ly));
                 self.trace.push(format!("wm: drag {}", app.name()));
-                return Redraw::Full;
+                return held;
             }
             if let App::Client(slot) = app {
                 if let Some(c) = self.clients.iter().find(|c| c.slot == slot) {
