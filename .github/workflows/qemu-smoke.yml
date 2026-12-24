@@ -130,3 +130,66 @@ jobs:
         run: |
           echo "process: ${{ steps.process.outcome }}, services: ${{ steps.services.outcome }}, gpu: ${{ steps.gpu.outcome }}, wifi: ${{ steps.wifi.outcome }}, main: ${{ steps.main.outcome }}"
           test "${{ steps.process.outcome }}" = success && test "${{ steps.services.outcome }}" = success && test "${{ steps.gpu.outcome }}" = success && test "${{ steps.wifi.outcome }}" = success && test "${{ steps.main.outcome }}" != failure
+
+  # The same tests on a kernel and programs built with overflow checks: an arithmetic wrap, silent in a release
+  # build, panics here (risk R-13). A job of its own, so it runs beside the other.
+  overflow-checks:
+    name: Boot and run with overflow checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [uaccess, process, services]
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install image tools and QEMU build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y dosfstools mtools fdisk ovmf python3-pil python3-cryptography imagemagick \
+            ninja-build libglib2.0-dev libpixman-1-dev libslirp-dev libfdt-dev zlib1g-dev flex bison python3-venv pkg-config \
+            libvirglrenderer-dev libepoxy-dev libgbm-dev libegl-dev libdrm-dev libgl1-mesa-dri libegl-mesa0
+
+      - name: Cache QEMU build
+        id: qemu-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/qemu-11.2.0
+          key: qemu-11.2.0-${{ runner.os }}-${{ hashFiles('scripts/build-qemu.sh', 'scripts/qemu-patches/*.patch') }}
+
+      - name: Build QEMU 11.2.0
+        if: steps.qemu-cache.outputs.cache-hit != 'true'
+        run: QEMU_VERSION=11.2.0 PREFIX="$HOME/qemu-11.2.0" bash scripts/build-qemu.sh
+
+      - name: Use QEMU 11.2.0
+        run: echo "$HOME/qemu-11.2.0/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-20
+          components: rust-src
+          targets: x86_64-unknown-none
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build the test image with overflow checks
+        run: OVERFLOW_CHECKS=1 TEST_SERIAL=1 bash scripts/build-media.sh
+
+      - name: Run the ${{ matrix.suite }} suite
+        run: ONLY=${{ matrix.suite }} RUN_BUILD=0 timeout 2400 python3 scripts/qemu-test.py 2>&1 | tee target/suite-overflow-${{ matrix.suite }}.log; test "${PIPESTATUS[0]}" = 0
+        shell: bash
+
+      - name: Keep logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: overflow-${{ matrix.suite }}-logs
+          path: |
+            target/suite-*.log
+            target/serial*.log
+          if-no-files-found: warn
+          retention-days: 14
