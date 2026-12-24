@@ -198,11 +198,29 @@ Ringing the kernel task to refill the pool when it fell below half changed nothi
 kept. The spread between identical runs (`fault.pooled` 3 to 16 µs) is as large as the effect, so this is
 left until it can be measured on hardware.
 
+## Under memory pressure (2026-12-24)
+
+The `sync-reclaim` suite has three programs hold 12 MiB each and write flat out on their own CPUs, while a fourth
+asks for 16 MiB at once. The page budget is 48 MiB. One run in QEMU (5 emulated CPUs on a 4-CPU host that was
+also fuzzing):
+
+| Step | Time |
+|---|---|
+| 16 MiB granted and filled with zeroes, 1461 pages of it taken from the running programs (2 TLB shootdowns) | 20 ms |
+| Each program then reads its 12 MiB again, with what was taken coming back from the swap area | 0, 160 and 1100 ms |
+
+- Nobody was ended, and every page came back intact.
+- What was found and changed: a program waiting for a page on disk used to retry its fault until the page came.
+  It burned 17 to 75 s of CPU for 4 s of work. It now sleeps, and up to 16 neighbouring pages come with the page
+  it wants. The same work takes 3 to 4 s of CPU (R-18 in [RISKS.md](RISKS.md)). The suite fails above 9 s.
+- What remains: the 1100 ms walk. The kernel task reads one cluster at a time, once a pass of its loop, so three
+  programs waiting at once share that loop.
+
 ## Not measured yet
 
 - Graphics: the time from a surface commit to presentation. The player measures presentation delay for video
   only.
 - Storage read throughput from the disk: every read in `perfbase` comes from the block cache, and nothing
   empties it on request. Writes are measured by `file.copy`, flushes by `file.sync`.
-- Reclaim under memory pressure (pages taken from other programs); `reclaim` measures a program freeing its own.
+- How long one page takes to come back from the swap area. The section below gives whole walks only.
 - Any number on real hardware. The [hardware matrix](HARDWARE-MATRIX.md) lists the machines to measure on.
