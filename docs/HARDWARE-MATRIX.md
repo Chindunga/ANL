@@ -25,7 +25,8 @@ firmware quirks or power behaviour. The physical-hardware programme in
 | ACPI tables, power button, GPEs | Tested (emulated) | `acpi` | |
 | ACPI S3 sleep/wake | Partially tested | main boot 4 | With this QEMU/OVMF pair the firmware cold-boots instead of resuming; recorded as `[limit]` |
 | Thermal, battery, AC adapter, lid, fan | Tested (QEMU) | `acpid` (ring 3, AML via `acpidev`) | QEMU declares none; the test SSDT adds one of each with fixed readings. Readings behind the embedded controller are reported as not read |
-| Intel VT-d IOMMU | Tested (emulated) | `iommu` (`intel-iommu`) | AMD-Vi unsupported |
+| Intel VT-d IOMMU | Tested (emulated) | `iommu`, `hostile-driver` (`intel-iommu`) | One unit |
+| AMD-Vi IOMMU | Tested (emulated) | `iommu`, `hostile-driver` (`amd-iommu,dma-remap=on`) | No AMD machine tried |
 | TPM 2.0 (TIS) | Tested (emulated) | `attest`, `fde` (`tpm-tis` + swtpm) | CRB interface unsupported |
 | Display hot plug (HDMI/DisplayPort hot-plug detect) | Tested (emulated) | `monitors` (virtio-gpu output 1 through QEMU's VNC desktop-size requests) | No native Intel/AMD GPU driver, so real connectors are untested |
 | IPMI KCS (BMC): redundant power supplies, fans | Tested (emulated) | `bmc` (`pci-ipmi-kcs` + `ipmi-bmc-extern`, BMC played by the test) | Real BMCs, BT/SSIF interfaces, the System Event Log untested |

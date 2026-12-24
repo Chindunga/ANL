@@ -1,7 +1,7 @@
 //! ACPI tables from the firmware (a broken or hostile firmware must not crash the kernel at boot): the input is
 //! physical memory at `ACPI_BASE` with the RSDP at its start.
 #![no_main]
-use aurora_fuzz::{acpi_tables, dmar, Mem, ACPI_BASE};
+use aurora_fuzz::{acpi_tables, dmar, ivrs, Mem, ACPI_BASE};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -13,4 +13,5 @@ fuzz_target!(|data: &[u8]| {
     if let Some((_, _, s)) = dmar::choose(data, |b| (b.1 % 2 == 0 && b.0 < 0xF0).then_some((b.0 + 1, 0xFF))) {
         let _ = (s.covers((0, 2, 0)), s.elsewhere());
     }
+    if let Some(u) = ivrs::parse(data) { let _ = u.covers((0, 2, 0)); }
 });

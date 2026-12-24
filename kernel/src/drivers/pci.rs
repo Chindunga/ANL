@@ -107,6 +107,10 @@ pub fn scan() -> Vec<Dev> {
     out
 }
 
+/// Whether a function nobody drives must keep its power and its access to memory: bridges forward for others, a display
+/// may still read the firmware's picture, and an AMD IOMMU is a PCI function whose command and event rings are in memory.
+pub fn host_part(class: u8, sub: u8) -> bool { matches!(class, 0x03 | 0x06) || (class, sub) == (0x08, 0x06) }
+
 pub fn class_name(c: u8, s: u8, p: u8) -> &'static str {
     match (c, s, p) {
         (0x01, 0x01, _) => "IDE controller",
@@ -129,6 +133,7 @@ pub fn class_name(c: u8, s: u8, p: u8) -> &'static str {
         (0x06, _, _) => "Bridge",
         (0x07, 0x00, _) => "Serial controller",
         (0x07, _, _) => "Communication controller",
+        (0x08, 0x06, _) => "IOMMU",
         (0x08, _, _) => "System peripheral",
         (0x09, _, _) => "Input controller",
         (0x0C, 0x03, 0x00) => "USB 1.1 controller (UHCI)",

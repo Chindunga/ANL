@@ -1,5 +1,5 @@
 //! ACPI table parsing on byte slices: the RSDP, the XSDT or RSDT, the FADT (with the DSDT's sleep types), the
-//! MADT, SSDTs, TPM2 and DMAR. The firmware's tables are input the kernel does not control: every read is
+//! MADT, SSDTs, TPM2, DMAR and IVRS. The firmware's tables are input the kernel does not control: every read is
 //! bounded by the table's own length and by what [`Phys`] can hand out, so a short, oversized or corrupt table
 //! gives zeros or `None`, never a read outside it. Pure (no kernel state), so the host fuzzes it
 //! (`fuzz/fuzz_targets/acpi.rs`); `acpi.rs` reads physical memory through it.
@@ -58,6 +58,8 @@ pub struct Tables {
     /// The last well-formed DMAR table (address, length), and how many DMAR tables there were.
     pub dmar: Option<(u64, usize)>,
     pub dmars: u32,
+    /// The IVRS table (AMD-Vi), if it is well-formed (address, length).
+    pub ivrs: Option<(u64, usize)>,
     /// Copies of the AML tables (the DSDT first, then the SSDTs, whole), for acpid; at most [`MAX_AML`] bytes.
     pub aml: Vec<Vec<u8>>,
 }
@@ -187,7 +189,7 @@ fn madt(a: &mut Tables, m: &[u8]) {
     }
 }
 
-/// Parses the tables reachable from the RSDP at `rsdp`. `max_dmar` is the largest DMAR table accepted.
+/// Parses the tables reachable from the RSDP at `rsdp`. `max_dmar` is the largest DMAR or IVRS table accepted.
 pub fn parse(p: &dyn Phys, rsdp: u64, max_dmar: usize) -> Option<Tables> {
     let r = p.bytes(rsdp, 20)?;
     if &r[..8] != b"RSD PTR " { return None; }
@@ -209,6 +211,7 @@ pub fn parse(p: &dyn Phys, rsdp: u64, max_dmar: usize) -> Option<Tables> {
                 a.dmars += 1;
                 if let Some(t) = table(p, at, max_dmar).filter(|t| t.len() >= 48) { a.dmar = Some((at, t.len())); }
             }
+            "IVRS" => if let Some(t) = table(p, at, max_dmar) { a.ivrs = Some((at, t.len())) },
             _ => {}
         }
         a.tables.push(s);

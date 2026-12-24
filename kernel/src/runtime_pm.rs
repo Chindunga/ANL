@@ -45,7 +45,7 @@ static STATE: Mutex<State> = Mutex::new(State { suspended: Vec::new(), hda_since
 pub fn is_unclaimed(driver: &str) -> bool { driver.is_empty() || driver.ends_with("unused)") || driver == "no driver package" || driver == "none (D3hot)" }
 
 /// Devices powerd may never suspend: bridges, displays, host and ISA parts, SMBus.
-fn keep_on(class: u8, sub: u8) -> bool { matches!(class, 0x03 | 0x06) || (class, sub) == (0x0C, 0x05) }
+fn keep_on(class: u8, sub: u8) -> bool { crate::drivers::pci::host_part(class, sub) || (class, sub) == (0x0C, 0x05) }
 
 /// The topology was sent to powerd: remember what each device is, to check its decisions.
 pub fn register(d: &Dev, id: u32) {
@@ -162,7 +162,7 @@ pub fn suspend_unclaimed(devs: &mut [Dev]) -> Vec<String> {
     for d in devs.iter_mut() {
         let unclaimed = is_unclaimed(d.driver);
         // Bridges, displays and host/ISA parts keep running: the firmware, the screen and the chipset need them.
-        if !unclaimed || matches!(d.class, 0x03 | 0x06) || (d.class, d.subclass) == (0x0C, 0x05) { continue; }
+        if !unclaimed || keep_on(d.class, d.subclass) { continue; }
         let Some(cap) = pm_cap(d) else {
             out.push(format!("[info] pm: {} (class {:02x}{:02x}) has no driver and no PCI power management; it stays on", d.slot(), d.class, d.subclass));
             continue

@@ -68,6 +68,9 @@ pub mod acpi_tables;
 /// The kernel's choice of a VT-d remapping unit.
 #[path = "../../kernel/src/drivers/dmar.rs"]
 pub mod dmar;
+/// The AMD-Vi units and the devices they translate.
+#[path = "../../kernel/src/drivers/ivrs.rs"]
+pub mod ivrs;
 
 /// The USB host drivers' descriptor parsers (device, configuration, hub, string) and the UVC camera parser.
 #[path = "../../userland/src/usbdesc.rs"]
@@ -172,6 +175,58 @@ mod tests {
         t
     }
     /// One bridge, 00:1c.0, to buses 2 and 3.
+    fn ivrs_table(blocks: &[(u8, u64, u16, &[u8])]) -> Vec<u8> {
+        let mut t = b"IVRS".to_vec();
+        t.resize(36, 0);
+        t.extend_from_slice(&(48u32 << 8 | 1).to_le_bytes());
+        t.resize(48, 0);
+        for (kind, base, segment, entries) in blocks {
+            let head = if *kind == 0x10 { 24 } else { 40 };
+            let mut b = vec![*kind, 0xC1, 0, 0, 2, 0, 0x40, 0];
+            b.extend_from_slice(&base.to_le_bytes());
+            b.extend_from_slice(&segment.to_le_bytes());
+            b.resize(head, 0);
+            b.extend_from_slice(entries);
+            let n = b.len() as u16;
+            b[2..4].copy_from_slice(&n.to_le_bytes());
+            t.extend(b);
+        }
+        t
+    }
+
+    #[test]
+    fn ivrs_ranges_aliases_and_settings() {
+        // 00:01.0 alone, 01:00.0 to 01:1f.7, 02:00.0 to 02:01.0 whose requests carry 00:02.0's number, an I/O APIC.
+        let e = [&[2u8, 8, 0, 0xD7][..], &[3, 0, 1, 0], &[4, 0xFF, 1, 0], &[0x43, 0, 2, 0, 0, 0x10, 0, 0], &[4, 8, 2, 0],
+            &[2, 0x10, 0, 0], &[0x48, 0, 0, 0xD0, 0, 0xA0, 0, 1], &[0, 0, 0, 0]].concat();
+        // The older description of the same unit is passed over, and a unit of another segment.
+        let t = ivrs_table(&[(0x10, 0xFED8_0000, 0, &[1, 0, 0, 0]), (0x11, 0xFED8_0000, 0, &e), (0x11, 0xFED9_0000, 1, &[1, 0, 0, 0])]);
+        let u = ivrs::parse(&t).unwrap();
+        assert_eq!((u.host_bits, u.units.len(), u.units[0].base, u.units[0].flags), (48, 1, 0xFED8_0000, 1));
+        assert!(u.covers((0, 1, 0)) && u.covers((1, 0, 0)) && u.covers((1, 31, 7)));
+        assert!(!u.covers((0, 1, 1)) && !u.covers((3, 0, 0)), "not named");
+        assert!(!u.covers((2, 0, 0)) && !u.covers((2, 1, 0)) && !u.covers((0, 2, 0)), "cannot be told apart");
+        assert_eq!(u.settings, [(8, 8, 0xD7), (0xA0, 0xA0, 0xD0)]);
+        assert!(ivrs::parse(&ivrs_table(&[(0x10, 0xFED8_0000, 0, &[1, 0, 0, 0])])).unwrap().covers((9, 9, 1)));
+    }
+
+    #[test]
+    fn ivrs_malformed_is_refused() {
+        let all: &[u8] = &[1, 0, 0, 0];
+        let good = ivrs_table(&[(0x10, 0xFED8_0000, 0, all)]);
+        assert!(ivrs::parse(&good).is_some());
+        for n in 0..good.len() { assert!(ivrs::parse(&good[..n]).is_none(), "{n}"); }
+        for blocks in [
+            &[][..], &[(0x10, 0xFED8_0000, 1, all)], &[(0x10, 0, 0, all)], &[(0x10, 0xFED8_1000, 0, all)],
+            &[(0x10, 0xFED8_0000, 0, all), (0x10, 0xFED8_0000, 0, all)],
+            // A range that never ends, ends before it starts, ends without a start, or holds another entry.
+            &[(0x10, 0xFED8_0000, 0, &[3, 0, 1, 0])], &[(0x10, 0xFED8_0000, 0, &[3, 0, 1, 0, 4, 0, 0, 0])],
+            &[(0x10, 0xFED8_0000, 0, &[4, 0, 1, 0])], &[(0x10, 0xFED8_0000, 0, &[3, 0, 1, 0, 2, 1, 1, 0, 4, 9, 1, 0])],
+            // Cut short: an eight-byte entry, and an ACPI name.
+            &[(0x10, 0xFED8_0000, 0, &[0x42, 0, 1, 0])], &[(0x40, 0xFED8_0000, 0, &[0xF0, 0, 1, 0])],
+        ] { assert!(ivrs::parse(&ivrs_table(blocks)).is_none(), "{blocks:?}"); }
+    }
+
     fn one_bridge(b: dmar::Bdf) -> Option<(u8, u8)> { (b == (0, 0x1C, 0)).then_some((2, 3)) }
 
     #[test]

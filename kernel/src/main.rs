@@ -377,8 +377,13 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         klog!("{}", acpi_events::init(a));
         klog!("[ ok ] acpi: {}", acpi_events::describe(a));
     }
-    // SAFETY: `parse` found the DMAR table whole, and ACPI tables stay mapped and unchanged.
-    klog!("{}", iommu::init(acpi.as_ref().and_then(|a| a.dmar).map(|(t, n)| unsafe { core::slice::from_raw_parts(t as *const u8, n) }), acpi.as_ref().is_some_and(|a| a.tables.iter().any(|t| t == "IVRS")), gib << 30));
+    // A table that is there but damaged counts as one that says nothing: the hardware exists, so isolation is required.
+    let dma_table = |name: &str, found: fn(&drivers::acpi::Acpi) -> Option<(u64, usize)>| {
+        let a = acpi.as_ref().filter(|a| a.tables.iter().any(|t| t == name))?;
+        // SAFETY: `parse` found the table whole, and ACPI tables stay mapped and unchanged.
+        Some(found(a).map_or(&[][..], |(t, n)| unsafe { core::slice::from_raw_parts(t as *const u8, n) }))
+    };
+    klog!("{}", iommu::init(dma_table("DMAR", |a| a.dmar), dma_table("IVRS", |a| a.ivrs), gib << 30));
     let tpm = measure::init(acpi.as_ref().and_then(|a| a.tpm2));
     klog!("{} {}", if measure::present() { "[ ok ]" } else { "[info]" }, tpm);
     measure::measure(measure::PCR_BOOT, VERSION.as_bytes(), &format!("kernel {}", VERSION));

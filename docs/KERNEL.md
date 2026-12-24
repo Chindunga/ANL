@@ -902,8 +902,10 @@ for segment 0.
   reported, then gives the domain back, lets the driver set the controller up again and
   checks the codec answers as before.
 
-Limits: one remapping unit, Intel only (no AMD-Vi), no interrupt remapping, no queued
-invalidation, no ATS or PASID. Device scopes are followed for one-hop paths only. In-kernel
+AMD-Vi works the same way with its own tables; see [DMA-POSTURE.md](DMA-POSTURE.md).
+
+Limits: one VT-d remapping unit, no interrupt remapping, no queued invalidation for VT-d,
+no ATS or PASID. Device scopes are followed for one-hop paths only. In-kernel
 drivers keep pass-through. The AHCI, NVMe, HD Audio and USB controllers are driven from ring 3, so they
 get their own domains like the other user-mode drivers.
 

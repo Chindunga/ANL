@@ -170,9 +170,8 @@ Fuzzing of the parsers and system calls, and the project's own review with what 
   for the comparison baseline.
 - **Kernel and DMA:** Verify effective page permissions across physical
   aliases and secondary CPUs, and expand fault-path testing. With an Intel
-  VT-d unit each ring-3 driver's device is limited to its own DMA buffers;
-  devices of in-kernel drivers (storage, USB, HD Audio) are not isolated, and
-  AMD-Vi is not supported. AuroraOS's Linux-host USB4
+  VT-d or AMD-Vi unit each ring-3 driver's device is limited to its own DMA
+  buffers. That includes storage, USB and HD Audio. AuroraOS's Linux-host USB4
   tool does not implement native AuroraOS DMA isolation. See
   [Linux kernel self-protection](https://docs.kernel.org/security/self-protection.html)
   for strict memory permissions and related guidance.

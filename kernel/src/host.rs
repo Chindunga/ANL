@@ -419,7 +419,7 @@ pub(crate) fn iommu_selftest(con: &mut Console) {
     let all: Vec<_> = pci.iter().map(|d| (d.bus, d.dev, d.func)).collect();
     let Some((closed, confined, open)) = iommu::posture(&all) else { return };
     let odd = pci.iter().filter(|d| open.contains(&(d.bus, d.dev, d.func)) && d.class != 3).count();
-    let masters = pci.iter().filter(|d| !matches!(d.class, 3 | 6) && !iommu::confines((d.bus, d.dev, d.func)) && d.read(0x04) & 4 != 0).count();
+    let masters = pci.iter().filter(|d| !drivers::pci::host_part(d.class, d.subclass) && !iommu::confines((d.bus, d.dev, d.func)) && d.read(0x04) & 4 != 0).count();
     say(format!("{} device(s) blocked, {} confined, {} open; {} open without a display, {} without a driver mastering the bus: {}",
         closed, confined, open.len(), odd, masters, if odd == 0 && masters == 0 && confined > 0 { "ok" } else { "BAD" }));
 }

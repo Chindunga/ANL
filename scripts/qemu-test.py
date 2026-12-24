@@ -2618,6 +2618,10 @@ def flush_order_smoke():
         q.quit()
 
 
+# QEMU's AMD IOMMU accepts its tables but lets all DMA through untranslated unless told otherwise.
+AMD_REMAP = ",dma-remap=on"
+
+
 def hostile_driver_smoke():
     """Roadmap §7.2 and §9.1: a hostile ring-3 driver (baddrv, for QEMU's edu device) tries every route past its grant and is
     refused each time; it crashes, is restarted three times and then given up; the other drivers and the disk keep working."""
@@ -2626,6 +2630,18 @@ def hostile_driver_smoke():
         if not m:
             raise RuntimeError(f"hostile-driver workflow did not reach {pat!r}")
         return m
+    def device_attacks(unit):
+        # A hostile device (roadmap 7.1): DMA inside the driver's buffer works; the IOMMU blocks writes to kernel
+        # memory, to memory past the buffer, and (from the second instance on) to the freed buffer of the
+        # instance before (a stale mapping).
+        require(r"baddrv: device DMA inside its own buffer works", 0, 30)
+        edu = require(r"drivers: started baddrv for (\S+) QEMU edu", 0, 5).group(1)
+        for what in ["kernel memory at 0x100000", "memory 16 MiB past its buffer"]:
+            at = require(r"baddrv: device write to " + re.escape(what) + r" sent to (0x[0-9a-f]+)", 0, 30).group(1)
+            require(r"\[deny\] iommu: blocked DMA (?:write|access) by " + re.escape(edu) + r" at " + hex(int(at, 16) & ~0xFFF), 0, 30)
+        stale = require(r"baddrv: device write to the previous instance's freed buffer sent to (0x[0-9a-f]+)", 0, 60).group(1)
+        require(r"\[deny\] iommu: blocked DMA (?:write|access) by " + re.escape(edu) + r" at " + hex(int(stale, 16) & ~0xFFF), 0, 30)
+        print(f"  hostile device ({unit}): writes to 0x100000, past its buffer and to the stale buffer {stale} were all blocked")
     disk = "target/hostile-root.img"
     with open(disk, "wb") as image:
         image.truncate(32 * 1024 * 1024)
@@ -2642,17 +2658,7 @@ def hostile_driver_smoke():
         for a in attempts:
             require(r"baddrv: " + re.escape(a) + r" refused ok")
         require(r"baddrv: 19 attempts, 0 BAD; edu id 0x10000ed")
-        # A hostile device (roadmap 7.1): DMA inside the driver's buffer works; the IOMMU blocks writes to kernel
-        # memory, to memory past the buffer, and (from the second instance on) to the freed buffer of the
-        # instance before (a stale mapping).
-        require(r"baddrv: device DMA inside its own buffer works", 0, 30)
-        edu = require(r"drivers: started baddrv for (\S+) QEMU edu", 0, 5).group(1)
-        for what in ["kernel memory at 0x100000", "memory 16 MiB past its buffer"]:
-            at = require(r"baddrv: device write to " + re.escape(what) + r" sent to (0x[0-9a-f]+)", 0, 30).group(1)
-            require(r"\[deny\] iommu: blocked DMA write by " + re.escape(edu) + r" at " + hex(int(at, 16) & ~0xFFF), 0, 30)
-        stale = require(r"baddrv: device write to the previous instance's freed buffer sent to (0x[0-9a-f]+)", 0, 60).group(1)
-        require(r"\[deny\] iommu: blocked DMA write by " + re.escape(edu) + r" at " + hex(int(stale, 16) & ~0xFFF), 0, 30)
-        print(f"  hostile device: writes to 0x100000, past its buffer and to the stale buffer {stale} were all blocked")
+        device_attacks("intel-iommu")
         if "baddrv: BAD" in log(): failures.append("hostile driver: " + re.search(r"baddrv: BAD[^\n]*", log()).group(0))
         for k in (1, 2, 3):
             require(r"drivers: baddrv \(pid \d+\) ended; restarted as pid \d+ \(restart " + str(k) + r" of 3\)", 0, 60)
@@ -2677,6 +2683,15 @@ def hostile_driver_smoke():
         n = q.mark(); q.run("put ~/hostile.txt still here", r"wrote"); q.run("read ~/hostile.txt", r"still here")
         if re.search(r"(panic|double fault|\[fail\] (ahci|nvme|hda|ps2))", log(), re.I): failures.append("hostile driver: another part failed")
         time.sleep(0.5); q.shot("hostile-driver")
+    finally:
+        q.quit()
+    # The same device behind an AMD IOMMU.
+    q = Qemu("hostile-driver-amd", ["-device", "amd-iommu" + AMD_REMAP, "-device", "edu,dma_mask=0xffffffffffffffff"], DISK=disk)
+    try:
+        device_attacks("amd-iommu")
+        require(r"\[fail\] drivers: baddrv \(pid \d+\) ended; not restarted again after 3 restarts", 0, 60)
+        if "baddrv: BAD" in log(): failures.append("hostile driver: " + re.search(r"baddrv: BAD[^\n]*", log()).group(0))
+        require(r"frame: [^\n]*locked=true", 0, 240)
     finally:
         q.quit()
 
@@ -3765,7 +3780,7 @@ def acpi_events_smoke():
 
 
 def iommu_smoke():
-    """VT-d: ring-3 drivers' devices are confined to their DMA buffers; DMA outside a domain is blocked and reported."""
+    """VT-d and AMD-Vi: ring-3 drivers' devices are confined to their DMA buffers; DMA outside a domain is blocked and reported."""
     def require(pat, after=0, t=60):
         m = wait_for(pat, after, t)
         if not m:
@@ -3774,45 +3789,54 @@ def iommu_smoke():
     disk = "target/iommu-root.img"
     with open(disk, "wb") as image:
         image.truncate(32 * 1024 * 1024)
-    q = Qemu("iommu", args=["-device", "intel-iommu"], DISK=disk)
+    # The same on both kinds of unit.
+    for unit, name in (("amd-iommu", r"AMD-Vi, \d+ unit\(s\), the first at 0x[0-9a-f]+,"), ("intel-iommu", r"VT-d \d+\.\d+ at 0x[0-9a-f]+")):
+        q = Qemu("iommu-" + unit, args=["-device", unit + (AMD_REMAP if unit == "amd-iommu" else "")], DISK=disk)
+        try:
+            require(r"\[ ok \] iommu: " + name + r" on \([34]-level tables", 0, 240)
+            require(r"\[ ok \] iommu: \S+ \(e1000[^)]*\) confined to DMA domain \d+ \(pid \d+\)", 0, 120)
+            # The confined driver still works: its mailbox and rings are in its domain.
+            require(r"drivers: pid \d+ registered its network mailbox", 0, 120)
+            require(r"dhcp: lease 10\.0\.2\.15", 0, 120)
+            require(r"frame: [^\n]*locked=true", 0, 240)
+            q.home()
+            signin(q)
+            n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+            n = q.mark(); q.type("kselftest iommu")
+            require(r"kselftest: iommu: \S+ cut off from memory \(its domain is kept\)", n, 30)
+            require(r"kselftest: iommu: iommu: blocked DMA (read|write|access) by \S+ at 0x[0-9a-f]+", n, 30)
+            require(r"kselftest: iommu: \d+ blocked access\(es\) while confined; codec id before (0x[0-9a-f]+), after \1: ok", n, 30)
+            # A device without a driver reaches no memory at all; only the firmware's display does.
+            require(r"kselftest: iommu: \d+ device\(s\) blocked, \d+ confined, \d+ open; 0 open without a display, 0 without a driver mastering the bus: ok", n, 30)
+            n = q.mark(); q.run("power status")
+            # Sleep takes the unit's registers; the same tables must confine the same devices afterwards.
+            n = q.mark(); q.type("power sleep 5")
+            require(r"\[ ok \] iommu: translation back on after sleep", n, 90)
+            require(r"lock: screen locked \(wake\)", n, 60)
+            signin(q)
+            n = q.mark(); q.click(300, 300); q.type("kselftest iommu")
+            require(r"kselftest: iommu: \d+ blocked access\(es\) while confined; codec id before (0x[0-9a-f]+), after \1: ok", n, 30)
+            require(r"kselftest: iommu: \d+ device\(s\) blocked, \d+ confined, \d+ open; 0 open without a display, 0 without a driver mastering the bus: ok", n, 30)
+            if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("iommu: [fail] in the serial log")
+            if re.search(r"\[deny\] iommu: blocked DMA", log()): failures.append("iommu: a device was blocked in normal use")
+            if unit == "amd-iommu": continue
+            # DMA policy: the admin asks for an IOMMU; driver packages then stay off on a machine without one.
+            n = q.mark(); q.run("become admin " + ADMIN_PIN, r"signed in as admin")
+            n = q.mark(); q.run("put /system/drivers/dma-policy iommu=required", r"out: wrote")
+            q.run("sync"); time.sleep(2)
+        finally:
+            import shutil; shutil.copy(SER, f"target/serial-iommu-{unit}.log")
+            q.quit()
+    q = Qemu("iommu-policy-off", DISK=disk)
     try:
-        require(r"\[ ok \] iommu: VT-d \d+\.\d+ at 0x[0-9a-f]+ on \([34]-level tables", 0, 240)
-        require(r"\[ ok \] iommu: \S+ \(e1000[^)]*\) confined to DMA domain \d+ \(pid \d+\)", 0, 120)
-        # The confined driver still works: its mailbox and rings are in its domain.
-        require(r"drivers: pid \d+ registered its network mailbox", 0, 120)
-        require(r"dhcp: lease 10\.0\.2\.15", 0, 120)
-        require(r"frame: [^\n]*locked=true", 0, 240)
-        q.home()
-        signin(q)
-        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
-        n = q.mark(); q.type("kselftest iommu")
-        require(r"kselftest: iommu: \S+ cut off from memory \(its domain is kept\)", n, 30)
-        require(r"kselftest: iommu: iommu: blocked DMA (read|write) by \S+ at 0x[0-9a-f]+", n, 30)
-        require(r"kselftest: iommu: \d+ blocked access\(es\) while confined; codec id before (0x[0-9a-f]+), after \1: ok", n, 30)
-        # A device without a driver reaches no memory at all; only the firmware's display does.
-        require(r"kselftest: iommu: \d+ device\(s\) blocked, \d+ confined, \d+ open; 0 open without a display, 0 without a driver mastering the bus: ok", n, 30)
-        n = q.mark(); q.run("power status")
-        time.sleep(2)
-        if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("iommu: [fail] in the serial log")
-        if re.search(r"\[deny\] iommu: blocked DMA", log()): failures.append("iommu: a device was blocked in normal use")
-        # DMA policy: the admin asks for an IOMMU; driver packages then stay off on a machine without one.
-        n = q.mark(); q.run("become admin " + ADMIN_PIN, r"signed in as admin")
-        n = q.mark(); q.run("put /system/drivers/dma-policy iommu=required", r"out: wrote")
-        q.run("sync"); time.sleep(2)
-    finally:
-        import shutil; shutil.copy(SER, "target/serial-iommu.log")
-        q.quit()
-    # An AMD IOMMU, which the kernel cannot use, counts as none, and the log says so.
-    q = Qemu("iommu-policy-off", args=["-device", "amd-iommu"], DISK=disk)
-    try:
-        require(r"\[warn\] iommu: this machine has an AMD IOMMU, which AuroraOS cannot use yet", 0, 240)
+        require(r"\[info\] iommu: no DMAR or IVRS table", 0, 240)
         require(r"\[warn\] dma policy: iommu=required and no IOMMU confines devices; driver package \S+ not started", 0, 240)
         require(r"frame: [^\n]*locked=true", 0, 240)
         if re.search(r"registered its network mailbox|dhcp: lease", log()):
             failures.append("iommu: a driver package started although the policy requires an IOMMU and none is active")
     finally:
         q.quit()
-    q = Qemu("iommu-policy-on", args=["-device", "intel-iommu"], DISK=disk)
+    q = Qemu("iommu-policy-on", args=["-device", "amd-iommu" + AMD_REMAP], DISK=disk)
     try:
         require(r"\[ ok \] dma policy: iommu=required; driver packages start inside IOMMU domains", 0, 240)
         require(r"\[ ok \] iommu: \S+ \(e1000[^)]*\) confined to DMA domain \d+ \(pid \d+\)", 0, 120)

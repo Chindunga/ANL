@@ -174,7 +174,7 @@ Do not treat `Implemented` as equivalent to `Hardware validated`.
 - [x] Document DMA threat assumptions for every supported hardware class.
 - [x] Define the minimum IOMMU requirements for each security profile.
 - [ ] Validate Intel VT-d behaviour on physical hardware.
-- [ ] Implement and validate AMD-Vi support if AMD platforms are in scope.
+- [ ] Implement and validate AMD-Vi support if AMD platforms are in scope. (Implemented 2026-12-24 and tested in QEMU: `iommu` and `hostile-driver` suites. Open: an AMD machine.)
 - [x] Evaluate interrupt remapping support. (evaluated: not used yet; the gap is in DMA-POSTURE.md)
 - [x] Define conservative behaviour when DMA isolation is unavailable.
 - [x] Audit DMA mapping creation, revocation, device reset, and reassignment.

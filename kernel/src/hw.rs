@@ -36,8 +36,8 @@ pub fn drivers_hda_kib() -> usize { crate::usnd::BUF_BYTES / 1024 }
 pub fn bring_up(acpi: Option<Acpi>, probe_only: bool, log: &mut dyn FnMut(String)) -> (Hw, Vec<Probe>) {
     let mut devs = pci::scan();
     // Firmware may leave devices able to write memory (a network card set up for a network start, say). None may
-    // until its driver starts (`Dev::enable`): bridges must keep forwarding, and a display may read its picture.
-    for d in devs.iter().filter(|d| !matches!(d.class, 0x03 | 0x06)) {
+    // until its driver starts (`Dev::enable`), except what the machine itself needs (`host_part`).
+    for d in devs.iter().filter(|d| !pci::host_part(d.class, d.subclass)) {
         let c = d.read(0x04);
         if c & 0x4 != 0 { d.write(0x04, (c & 0xFFFF) & !0x4); }
     }
