@@ -113,7 +113,8 @@ what took the time: a send waited 9 ms for the kernel and 5 ms in netd, and stil
 
 A held `CALL_NET_WAIT` is also looked at when frames arrive, not only once a tick. The suites `netperf` (e1000)
 and `nic-vendors` (RTL8139, virtio-net) fail when a download falls under 300 KB/s. The disk drivers look 200 times
-in the same way; whether that costs programs time has not been measured yet.
+in the same way, and there it pays: the kernel posts requests back to back. Without it (suite `perfbase`, three
+rounds each) `file.write` fell from 466 to 414 KB/s and `file.copy` from 1680 to 1230 KB/s, so it stays.
 
 **Requests wait for the kernel task's next turn, not for the timer.** Memory requests (mmap, munmap,
 mprotect, heap growth, shared memory), spawn, threads, msync and every call to the system service are served

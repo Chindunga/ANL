@@ -6194,6 +6194,28 @@ if os.environ.get("ONLY") == "local-dns":
     print_limits(); print("FAILURES:", failures) if failures else print("LOCAL DNS AND S3 MAC PASSED")
     sys.exit(1 if failures else 0)
 
+if os.environ.get("ONLY") == "perfbase":
+    # The process suite's `perfbase` numbers alone, three rounds, for comparing two builds of the disk or call path.
+    root = "target/perfbase-root.img"
+    with open(root, "wb") as image: image.truncate(32 * 1024 * 1024)
+    q = Qemu("perfbase", DISK=root)
+    got = {}
+    try:
+        wait_for("First frame presented", timeout=90); q.home(); signin(q)
+        n = q.mark(); q.click(300, 300); wait_for(r"wm: focus Terminal", n, 30)
+        q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5) # for `sync drop`
+        for _ in range(3):
+            n = q.mark(); q.run("run perfbase")
+            if not wait_for(r"perfbase: done, 0 problems ok", n, 120): failures.append("perfbase")
+            q.run("run perfbase make 512", r"perfbase make: 524288 bytes written", 60)
+            q.run("sync drop", r"out: [^\n]*synced; \d+ cached block\(s\) dropped", 30)
+            q.run("run perfbase read 524288 file.read.cold", r"perf: file.read.cold \d+ KB/s", 60)
+            q.run("run perfbase clean"); time.sleep(1)
+            for k, v, u in re.findall(r"perf: ([a-z][\w.]*) (\d+) ([^\s]+)", log()[n:]): got.setdefault(f"{k} ({u})", []).append(int(v))
+    finally: q.quit()
+    for k, v in got.items(): print(f"  {k}: " + " ".join(map(str, v)))
+    print_limits(); print("FAILURES:", failures) if failures else print("PERFBASE PASSED"); sys.exit(1 if failures else 0)
+
 if os.environ.get("ONLY") == "netperf":
     # `nettest perf` alone, for work on the network path (the main suite runs it too, among everything else).
     root = "target/netperf-root.img"
