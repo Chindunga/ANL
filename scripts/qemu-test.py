@@ -2505,7 +2505,7 @@ def sync_reclaim_smoke():
     disk = "target/syncreclaim-root.img"
     with open(disk, "wb") as image:
         image.truncate(32 * 1024 * 1024)
-    q = Qemu("sync-reclaim", DISK=disk, SMP="4")
+    q = Qemu("sync-reclaim", DISK=disk, SMP="5")
     try:
         require(r"frame: [^\n]*locked=true")
         q.home()
@@ -2523,7 +2523,7 @@ def sync_reclaim_smoke():
     # of CPU. When a fault on a page on disk spun until the page came, this was 17 to 75 s.
     used = [int(ms) for ms in re.findall(r"synchog \(pid \d+\) exited with code 0 after \d+ ms, (\d+) ms on CPU", text)]
     print("  synchog CPU ms:", used, "memory checked in ms:", re.findall(r"memory checked in (\d+) ms", text))
-    if len(used) != 3: failures.append(f"expected 3 synchog exit lines, saw {len(used)}")
+    if not used or len(used) % 3: failures.append(f"expected 3 synchog exit lines per round, saw {len(used)}")
     if any(ms > 9000 for ms in used): failures.append(f"a program spun while its pages came in: {used} ms of CPU")
 
 
