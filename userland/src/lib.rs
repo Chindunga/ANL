@@ -1125,6 +1125,18 @@ pub mod drv {
         pub fn proven(&self) -> bool { self.proven }
         /// The controller was set up again (after wake from sleep): prove the interrupt again.
         pub fn reset(&mut self) { self.proven = false; self.early = false; }
+        /// The end of a network driver's pass. `work`: it moved frames; `news`: some came from the adapter, and the
+        /// kernel is told, which would otherwise find them at its next tick. Without work the driver sleeps until a
+        /// frame, a link change or the kernel wakes it. While its interrupt has not proven itself it looks again a
+        /// few hundred times first; doing that always kept a program on the same CPU, which ranks below drivers,
+        /// from running for 40 ms after every frame.
+        pub fn after(&mut self, work: bool, idle: &mut u32, news: &mut bool) {
+            if work {
+                *idle = 0;
+                if *news { super::ring_kernel(); }
+            } else if !self.proven && *idle < 500 { *idle += 1; super::yield_now(); }
+            else { self.pass(core::mem::take(news), false); }
+        }
         /// One pass of the main loop is over. `device`: the device itself had news this pass (input, frames,
         /// port changes), not the kernel. `busy`: there may be more work at once, so do not sleep.
         pub fn pass(&mut self, device: bool, busy: bool) {

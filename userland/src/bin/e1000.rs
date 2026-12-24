@@ -174,8 +174,6 @@ fn main() -> i32 {
             wr32(m(O_SPEED), match (st >> 6) & 3 { 0 => 10, 1 => 100, _ => 1000 });
             wr32(m(O_HEARTBEAT), rd32(m(O_HEARTBEAT)).wrapping_add(1));
         }
-        // Busy for a while after work (frames come in bursts), then sleep until a frame, a link change or the
-        // kernel wakes the driver.
-        if work { idle = 0; } else if idle < 500 { idle += 1; yield_now(); } else { rest.pass(core::mem::take(&mut news), false); }
+        rest.after(work, &mut idle, &mut news);
     }
 }

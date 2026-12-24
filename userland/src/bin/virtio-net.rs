@@ -296,6 +296,6 @@ fn main() -> i32 {
             wr32(m(O_HEARTBEAT), rd32(m(O_HEARTBEAT)).wrapping_add(1));
             net.reclaim();
         }
-        if work { idle = 0; } else if idle < 500 { idle += 1; yield_now(); } else { rest.pass(core::mem::take(&mut news), false); }
+        rest.after(work, &mut idle, &mut news);
     }
 }

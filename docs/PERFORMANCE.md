@@ -69,9 +69,9 @@ emulation costs. They are not hardware numbers, and are meaningful only next to 
 | `spawn` | 129 ms | Starting `perfbase exit` (a 57 KiB program) and reaping it, median of 9 (added 2026-12-23). schedbench's 10 KiB child takes 52 ms; where the time goes (loading, the signature check, the address space) is not measured yet |
 | `frame.full` | 43 ms | Drawing and presenting a whole-screen frame, lower quartile over the process suite (added 2026-12-23) |
 | `frame.part` | 61 ms | The same for frames that change part of the screen. Slower than whole frames in this suite: most are Terminal redraws, which draw the window body again (see "Frames and the network path") |
-| `net.udp.rtt` | 67 ms | Added 2026-12-23, main suite. Far more than the emulated network needs: see below |
-| `net.http` | 210 ms | A small HTTP request: connect, request, answer, close |
-| `net.tcp.down` | 46 KB/s | 1 MiB over one TCP connection: about 170 ms per 8 KB read |
+| `net.udp.rtt` | 5.4 ms | 67 ms until 2026-12-24: see below |
+| `net.http` | 15 ms | A small HTTP request: connect, request, answer, close |
+| `net.tcp.down` | 1100 KB/s | 1 MiB over one TCP connection |
 | `mixed.read.idle` | 3.1 ms | A small file read through the system service, nothing else running (median of 40) |
 | `mixed.read.busy` | 12.1 ms | The same read while another process saves 4000-byte files without pause (median of 40) |
 | `mixed.read.worst` | 21.9 ms | The slowest of those 40 |
@@ -101,10 +101,19 @@ phase by far (58 s of a process-suite run, against 52 s for redrawing) although 
 the next interrupt at the top of each pass was charged to the phase that ran last, which is `media`. That wait
 is now a phase of its own, `idle`, reported apart from the others.
 
-**The network path is slow.** A datagram to the host and back takes 67 ms, against well under a millisecond for
-QEMU's user network itself, and a TCP download reads 8 KB per 170 ms. Each step of a program's network call
-(the call to the kernel, the message to netd, netd's answer, the wake-up of the waiting program) waits for a
-pass of the kernel loop or a timer tick. This is the next thing to measure inside, call by call.
+**The network path was slow (measured inside and fixed 2026-12-24).** A datagram to the host and back took 60 ms
+and a download read 40 KB/s, against well under a millisecond for QEMU's user network itself. The calls were not
+what took the time: a send waited 9 ms for the kernel and 5 ms in netd, and still took 47 ms for the program.
+
+| Cause | Fix | Round trip | Small HTTP request | Download |
+|---|---|---|---|---|
+| | before | 60 ms | 200 ms | 40 KB/s |
+| After each frame a network driver looked for more 500 times, giving way in between. It ranks above programs, so one on the same CPU did not run for 40 ms | A driver whose interrupt has proven itself sleeps at once, and rings the kernel's doorbell for the frames it delivered | 9 ms | 19 ms | 136 KB/s |
+| netd told its TCP stack that the link takes bursts of one frame. The stack cuts the window it offers to that, so each frame waited for the answer to the one before, 10 ms with the stack's delayed answers | Bursts of 16 frames, half of what an adapter's ring holds. The RTL8139's ring grew from 8 to 32 KiB for it | 5 to 10 ms | 10 to 22 ms | 770 to 1280 KB/s |
+
+A held `CALL_NET_WAIT` is also looked at when frames arrive, not only once a tick. The suites `netperf` (e1000)
+and `nic-vendors` (RTL8139, virtio-net) fail when a download falls under 300 KB/s. The disk drivers look 200 times
+in the same way; whether that costs programs time has not been measured yet.
 
 **Requests wait for the kernel task's next turn, not for the timer.** Memory requests (mmap, munmap,
 mprotect, heap growth, shared memory), spawn, threads, msync and every call to the system service are served

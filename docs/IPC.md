@@ -21,7 +21,7 @@ bug.
 Rules for all of them:
 
 - **Who may talk to whom.** A mailbox message goes to a process of the same user; the admin may message
-  anyone. Pid 0 is the kernel's doorbell, for services the kernel started. A channel, pipe or connection is
+  anyone. Pid 0 is the kernel's doorbell, for services the kernel started and drivers. A channel, pipe or connection is
   reached only through a handle. Handles are held per process group (a process and its threads). A local
   socket name is reachable by the listener's user and the admin, or by everyone with `SOCK_PUBLIC`.
 - **Order.** Each queue is first in, first out. Messages on one channel direction arrive in the order they

@@ -48,9 +48,12 @@ const TSD_TOK: u32 = 1 << 15;
 const TSD_TUN: u32 = 1 << 14;
 const TSD_TABT: u32 = 1 << 30;
 
-/// The receive ring: 8 KiB, with 16 bytes and a full frame of slack after it for `WRAP` mode.
-const RX_LEN: usize = 8192;
-const RX_PAGES: usize = 3;
+/// The receive ring: 32 KiB, with 16 bytes and a full frame of slack after it for `WRAP` mode. A TCP peer may send
+/// 16 full frames before it waits (netd's `BURST`): 24 KB.
+const RX_LEN: usize = 32768;
+const RX_PAGES: usize = 9;
+/// Receive: broadcast, multicast and our own address (AB, AM, APM), WRAP, unlimited DMA burst, 32 KiB ring.
+const RCR_ON: u32 = 0x0E | 1 << 7 | 7 << 8 | 2 << 11;
 const TX_SLOTS: usize = 4;
 const TX_BUF: usize = 2048;
 
@@ -83,8 +86,7 @@ impl Hw {
         self.w16(CAPR, 0u16.wrapping_sub(16));
         for i in 0..TX_SLOTS as u64 { self.w32(TSAD + i * 4, (self.tx_p + i * TX_BUF as u64) as u32); }
         self.w8(CR, CR_RE | CR_TE);
-        // Receive: broadcast, multicast and our own address (AB, AM, APM), 8 KiB ring, WRAP, unlimited DMA burst.
-        self.w32(RCR, 0x0E | 1 << 7 | 7 << 8);
+        self.w32(RCR, RCR_ON);
         // Transmit: unlimited DMA burst, standard inter-frame gap.
         self.w32(TCR, 7 << 8 | 3 << 24);
         self.w16(IMR, INT_ROK | INT_RER | INT_TOK | INT_TER | INT_RXOVW | INT_LINK | INT_FOVW);
@@ -122,7 +124,7 @@ impl Hw {
         // Receive OK, no alignment, CRC, runt or long-frame error, and a length that fits.
         if status & 1 == 0 || status & (1 << 1 | 1 << 2 | 1 << 3 | 1 << 4) != 0 || !(18..=MAX_FRAME + 4).contains(&len) { return Some(Err(())); }
         let n = len - 4;
-        // WRAP mode: the frame may run past the 8 KiB mark into the slack, so it is always contiguous here.
+        // WRAP mode: the frame may run past the end of the ring into the slack, so it is always contiguous here.
         for i in 0..n { out[i] = rd8(at + 4 + i as u64); }
         self.rx_off = (self.rx_off + len + 4 + 3) & !3;
         self.rx_off %= RX_LEN;
@@ -140,7 +142,7 @@ impl Hw {
         self.w32(RBSTART, self.rx_p as u32);
         self.w16(CAPR, 0u16.wrapping_sub(16));
         self.w8(CR, CR_RE | CR_TE);
-        self.w32(RCR, 0x0E | 1 << 7 | 7 << 8);
+        self.w32(RCR, RCR_ON);
     }
 
     /// Link up, and the speed in Mb/s.
@@ -235,6 +237,6 @@ fn main() -> i32 {
             wr32(m(O_SPEED), speed);
             wr32(m(O_HEARTBEAT), rd32(m(O_HEARTBEAT)).wrapping_add(1));
         }
-        if work { idle = 0; } else if idle < 500 { idle += 1; yield_now(); } else { rest.pass(core::mem::take(&mut news), false); }
+        rest.after(work, &mut idle, &mut news);
     }
 }

@@ -454,10 +454,12 @@ impl Console {
         proc::answer_call(req, body.as_bytes());
     }
 
-    /// Held `CALL_NET_WAIT` calls: looked at again once per 10 ms tick; answered when a connection they want is
+    /// Held `CALL_NET_WAIT` calls: looked at again when frames came in and once per 10 ms tick; answered when a connection they want is
     /// ready or their time passes, dropped when their process ended.
     fn net_waits_step(&mut self, now_ms: u64) {
-        if self.net_waits.is_empty() || now_ms == self.net_waits_ms { return; }
+        if self.net_waits.is_empty() { return; }
+        let arrived = self.s.host.hw.nic.as_mut().is_some_and(|n| core::mem::take(&mut n.arrived));
+        if !arrived && now_ms == self.net_waits_ms { return; }
         self.net_waits_ms = now_ms;
         self.net_waits.retain(|w| proc::alive(w.req.pid));
         let waits = core::mem::take(&mut self.net_waits);
@@ -575,4 +577,5 @@ pub(crate) fn net_between(session: &mut Console) {
     let net = |c: u8| matches!(c, sysabi::CALL_NET_OPEN | sysabi::CALL_NET_SEND | sysabi::CALL_NET_RECV | sysabi::CALL_NET_CLOSE);
     for req in proc::take_calls_of(&net, session.shell) { let _ = serve(session, req); }
     if let Some(n) = session.s.host.hw.nic.as_mut() { n.poll(); }
+    session.net_waits_step(arch::idt::TICKS.load(Ordering::Relaxed) * 10);
 }

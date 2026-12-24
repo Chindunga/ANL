@@ -1,5 +1,5 @@
-# AuroraOS network baseline: the main QEMU suite's `nettest perf` (QEMU user network), 2026-12-23
+# AuroraOS network baseline: the main QEMU suite's `nettest perf` (QEMU user network), 2026-12-24
 # host: Linux x86_64, 4 CPUs
-net.udp.rtt 67333000 ns
-net.http 209902000 ns
-net.tcp.down 46 KB/s
+net.udp.rtt 5354000 ns
+net.http 15041000 ns
+net.tcp.down 1103 KB/s

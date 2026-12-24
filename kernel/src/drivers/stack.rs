@@ -139,6 +139,8 @@ pub struct Net {
     injected: alloc::collections::VecDeque<(Vec<u8>, bool)>,
     injected_total: u64,
     /// Frames from netd's radio link, judged by the firewall, on their way back (`ipc::SLOT_*`).
+    /// Frames went to `netd` since a held wait last asked it: one of them may be what a program waits for.
+    pub arrived: bool,
     judged: alloc::collections::VecDeque<(Vec<u8>, u8)>,
     /// Connections opened by programs since boot, and refused by the filter or permissions.
     pub socks_opened: u64,
@@ -213,7 +215,7 @@ fn wait_until(pid: u32, ms: u64, mut done: impl FnMut() -> bool) -> bool {
 impl Net {
     pub fn new(nic: UserNic) -> Net {
         let mut n = Net { nic, ip: [0; 4], prefix: 0, router: [0; 4], dns_server: [0; 4], server: [0; 4], lease: None, events: Vec::new(), serve: None,
-            firewall: Firewall::default(), tx_bad: 0, asked: 0, ask_us: 0, ask_max_us: 0, sends: 0, send_us: 0, send_max_us: 0, pid: 0, ctl: 0, rx_wr: 0, tx_rd: 0, log_rd: 0, fetch_ack: 0, req_seq: 0, restarts: 0, ended_at: 0, socks: Vec::new(), listens: Vec::new(), injected: alloc::collections::VecDeque::new(), injected_total: 0, judged: alloc::collections::VecDeque::new(), socks_opened: 0, static_v4: None, net_dirty: false, wifi_known: Vec::new(), wifi_dirty: false, wifi_used: false, wifi_bar_stale: false, impair: 0, impaired: [0; 2], impair_seen: [0; 2] };
+            firewall: Firewall::default(), tx_bad: 0, asked: 0, ask_us: 0, ask_max_us: 0, sends: 0, send_us: 0, send_max_us: 0, pid: 0, ctl: 0, rx_wr: 0, tx_rd: 0, log_rd: 0, fetch_ack: 0, req_seq: 0, restarts: 0, ended_at: 0, socks: Vec::new(), listens: Vec::new(), injected: alloc::collections::VecDeque::new(), injected_total: 0, judged: alloc::collections::VecDeque::new(), arrived: false, socks_opened: 0, static_v4: None, net_dirty: false, wifi_known: Vec::new(), wifi_dirty: false, wifi_used: false, wifi_bar_stale: false, impair: 0, impaired: [0; 2], impair_seen: [0; 2] };
         if let Err(e) = n.start() {
             // Where initd runs, its netd may not have been started yet: `poll` takes it over when it is.
             if proc::init_managed() { n.events.push(String::from("net: the adapter waits for netd, which initd starts")); }
@@ -411,6 +413,7 @@ impl Net {
             self.lease = (c.lease != ipc::NO_LEASE).then_some(c.lease);
         }
         if let Some(s) = self.serve.as_mut() { s.hits = c.serve_hits; }
+        self.arrived |= woke;
         if woke || lines > 0 || pending > 0 { self.wake(); }
     }
 

@@ -493,15 +493,16 @@ pub(super) extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
         }
         sysabi::SYS_MSG_SEND => {
             let (to, ptr, len) = (f.rdi as u32, f.rsi, f.rdx);
-            let (from, uid, ok) = {
+            let (from, uid, ok, driver) = {
                 let t = s.tasks[cur].as_ref().unwrap();
-                (t.pid, t.uid, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid))
+                let driver = crate::udrv::granted(t.pid);
+                (t.pid, t.uid, t.pid != 0 && !t.idle && (!driver || to == 0), driver)
             };
             if !ok { f.rax = Errno::Perm.ret(); return rsp; }
             if len == 0 || len > sysabi::MSG_MAX as u64 { f.rax = Errno::MsgSize.ret(); return rsp; }
             if to == 0 {
-                // The kernel's doorbell: only servers it started may ring it. It carries no data.
-                if !s.tasks[cur].as_ref().unwrap().service { f.rax = Errno::Perm.ret(); return rsp; }
+                // The kernel's doorbell: only servers it started and drivers may ring it. It carries no data.
+                if !driver && !s.tasks[cur].as_ref().unwrap().service { f.rax = Errno::Perm.ret(); return rsp; }
                 BELL.store(true, Ordering::Release);
                 BELLS.fetch_add(1, Ordering::Relaxed);
                 kernel_wants_cpu0();

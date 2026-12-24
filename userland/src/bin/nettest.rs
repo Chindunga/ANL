@@ -173,15 +173,24 @@ fn perf() -> i32 {
         Ok(c) => {
             let mut v = [0u64; 40];
             let mut b = [0u8; 256];
+            // Where the time goes: microseconds in and number of sends, receives and waits.
+            let mut parts = [(0u64, 0u64); 3];
             let mut lost = 0;
             for x in v.iter_mut() {
                 let c0 = tsc();
                 let _ = net_send(c, &[0x61u8; 64]);
+                let mut last = tsc();
+                parts[0].0 += (last - c0) / per_us; parts[0].1 += 1;
                 let t0 = uptime_ms();
                 *x = u64::MAX;
                 while uptime_ms() - t0 < 1000 {
-                    match net_recv(c, &mut b) {
-                        Ok((0, _)) => { let _ = net_wait(&[c], true, false, 1000, &mut ready); }
+                    let r = net_recv(c, &mut b);
+                    let t = tsc(); parts[1].0 += (t - last) / per_us; parts[1].1 += 1; last = t;
+                    match r {
+                        Ok((0, _)) => {
+                            let _ = net_wait(&[c], true, false, 1000, &mut ready);
+                            let t = tsc(); parts[2].0 += (t - last) / per_us; parts[2].1 += 1; last = t;
+                        }
                         Ok(_) => { *x = (tsc() - c0) / per_us; break; }
                         Err(_) => break,
                     }
@@ -190,6 +199,9 @@ fn perf() -> i32 {
             }
             v.sort_unstable();
             Line::new().s("perf: net.udp.rtt ").u(v[20] * 1000).s(" ns").say();
+            for ((us, n), what) in parts.iter().zip(["send", "receive", "wait"]) {
+                Line::new().s("nettest: ").u(*n).s(" ").s(what).s(" calls took ").u(us / (*n).max(1)).s(" us each").say();
+            }
             if lost > 4 { problems += 1; Line::new().s("perf: net.udp: ").u(lost).s(" of 40 echoes lost").say(); }
             let _ = net_close(c);
         }

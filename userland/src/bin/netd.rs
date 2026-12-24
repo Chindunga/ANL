@@ -35,6 +35,8 @@ static ALLOC: GrowHeap = GrowHeap::new(1 << 20, 16 << 20);
 const STACK_BYTES: usize = 512 << 10;
 /// Longest sleep between polls when smoltcp has no timer due sooner.
 const IDLE_MS: u64 = 50;
+/// Frames a peer may send before it waits for an answer, per connection.
+const BURST: usize = 16;
 
 static mut CTL: *mut Ctl = core::ptr::null_mut();
 fn ctl() -> *mut Ctl { unsafe { CTL } }
@@ -153,7 +155,9 @@ impl phy::Device for Phy<'_> {
         c.medium = Medium::Ethernet;
         // Over the radio a frame grows by the air header, the 802.11 header, LLC/SNAP and CCMP (52 bytes in all).
         c.max_transmission_unit = if self.0.radio.is_some() { ipc::FRAME_MAX - 52 } else { ipc::FRAME_MAX };
-        c.max_burst_size = Some(1);
+        // The window a connection offers, in full frames: half of what the adapter's ring and the kernel's mailbox
+        // hold (32). With 1 every transfer sent one frame and waited for its answer.
+        c.max_burst_size = Some(BURST);
         c
     }
 }
