@@ -150,6 +150,9 @@ pub struct Net {
     pub wifi_known: Vec<(Vec<u8>, WifiKey)>,
     /// A join was asked for since boot: the radio may be in use even with nothing remembered.
     wifi_used: bool,
+    /// A Wi-Fi action went through here (join, leave, scan, forget): the desktop may have set its bar icon from it,
+    /// so the next state check tells the desktop even if the state looks unchanged.
+    pub wifi_bar_stale: bool,
     pub wifi_dirty: bool,
     /// Test builds (`net impair`): the share of frames, in percent, dropped each way between the adapter and
     /// netd (evenly: at 10%, every tenth frame), how many were dropped and how many were seen (received, sent).
@@ -210,7 +213,7 @@ fn wait_until(pid: u32, ms: u64, mut done: impl FnMut() -> bool) -> bool {
 impl Net {
     pub fn new(nic: UserNic) -> Net {
         let mut n = Net { nic, ip: [0; 4], prefix: 0, router: [0; 4], dns_server: [0; 4], server: [0; 4], lease: None, events: Vec::new(), serve: None,
-            firewall: Firewall::default(), tx_bad: 0, asked: 0, ask_us: 0, ask_max_us: 0, sends: 0, send_us: 0, send_max_us: 0, pid: 0, ctl: 0, rx_wr: 0, tx_rd: 0, log_rd: 0, fetch_ack: 0, req_seq: 0, restarts: 0, ended_at: 0, socks: Vec::new(), listens: Vec::new(), injected: alloc::collections::VecDeque::new(), injected_total: 0, judged: alloc::collections::VecDeque::new(), socks_opened: 0, static_v4: None, net_dirty: false, wifi_known: Vec::new(), wifi_dirty: false, wifi_used: false, impair: 0, impaired: [0; 2], impair_seen: [0; 2] };
+            firewall: Firewall::default(), tx_bad: 0, asked: 0, ask_us: 0, ask_max_us: 0, sends: 0, send_us: 0, send_max_us: 0, pid: 0, ctl: 0, rx_wr: 0, tx_rd: 0, log_rd: 0, fetch_ack: 0, req_seq: 0, restarts: 0, ended_at: 0, socks: Vec::new(), listens: Vec::new(), injected: alloc::collections::VecDeque::new(), injected_total: 0, judged: alloc::collections::VecDeque::new(), socks_opened: 0, static_v4: None, net_dirty: false, wifi_known: Vec::new(), wifi_dirty: false, wifi_used: false, wifi_bar_stale: false, impair: 0, impaired: [0; 2], impair_seen: [0; 2] };
         if let Err(e) = n.start() {
             // Where initd runs, its netd may not have been started yet: `poll` takes it over when it is.
             if proc::init_managed() { n.events.push(String::from("net: the adapter waits for netd, which initd starts")); }
@@ -727,6 +730,7 @@ impl Net {
     /// One request about Wi-Fi (`ipc::WIFI_*`): netd's first value and its text. A join scans first when it must and
     /// waits for the handshake, so it may take a few seconds.
     pub fn wifi(&mut self, op: u64, payload: &[u8]) -> Result<(u64, String), String> {
+        if op != ipc::WIFI_STATUS { self.wifi_bar_stale = true; }
         self.ask(ipc::OP_WIFI, [op, 0, 0], payload, 9000).map(|(v, d)| (v[0], String::from_utf8_lossy(&d).chars().filter(|c| *c == '\n' || *c == '\t' || !c.is_control()).collect()))
     }
 
@@ -762,6 +766,7 @@ impl Net {
     /// passphrase), a WPA3 network with its passphrase (SAE makes a fresh PMK each time, so nothing else joins it).
     pub fn wifi_join(&mut self, ssid: &[u8], pass: &[u8]) -> Result<String, String> {
         self.wifi_used = true;
+        self.wifi_bar_stale = true;
         let mut p = Vec::from(ssid);
         p.push(0);
         // No passphrase given for a remembered network: its PMK (WPA2) or its passphrase (WPA3) goes instead.
@@ -795,6 +800,7 @@ impl Net {
 
     /// Forgets a remembered network (netd leaves it if it is the one in use). False if it was not remembered.
     pub fn wifi_forget(&mut self, ssid: &[u8]) -> Result<bool, String> {
+        self.wifi_bar_stale = true;
         let before = self.wifi_known.len();
         self.wifi_known.retain(|(s, _)| s != ssid);
         if self.wifi_known.len() == before { return Ok(false); }

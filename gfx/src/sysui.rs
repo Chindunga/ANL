@@ -46,8 +46,8 @@ fn pill(cv: &mut Canvas, f: &mut Fonts, x: f32, y: f32, text: &str, c: Color, pa
 
 // ---------------------------------------------------------------- Settings tabs
 
-pub const SETTINGS_PAGES: [&str; 6] = ["About", "Permissions", "Appearance", "Status", "Accessibility", "Backups"];
-pub fn settings_tab(i: usize) -> Rect { Rect::new(16.0 + i as f32 * 106.0, TITLE_H + 4.0, 100.0, 28.0) }
+pub const SETTINGS_PAGES: [&str; 7] = ["About", "Permissions", "Appearance", "Status", "Accessibility", "Backups", "Wi-Fi"];
+pub fn settings_tab(i: usize) -> Rect { Rect::new(16.0 + i as f32 * 93.0, TITLE_H + 4.0, 89.0, 28.0) }
 
 pub fn settings_tabs(cv: &mut Canvas, f: &mut Fonts, page: usize, acc: Color, pal: &Pal) {
     for i in 0..SETTINGS_PAGES.len() {
@@ -141,6 +141,68 @@ pub fn backup_buttons(w: f32) -> (Rect, Rect) {
 pub fn snap_top() -> f32 { TITLE_H + 44.0 + 128.0 + 48.0 }
 pub fn snap_row_rect(w: f32, i: usize) -> Rect { Rect::new(16.0, snap_top() + 26.0 + i as f32 * SNAP_ROW_H, w - 32.0, SNAP_ROW_H - 2.0) }
 pub fn snap_capacity(h: f32) -> usize { ((h - snap_top() - 26.0 - 40.0) / SNAP_ROW_H).max(1.0) as usize }
+
+// ---------------------------------------------------------------- Settings > Wi-Fi
+
+#[derive(Default)]
+pub struct WifiPage {
+    /// The network in use and how, or "Not connected".
+    pub status: String,
+    /// Remembered networks: (name, "WPA2-Personal" | "WPA3-Personal" | "open").
+    pub known: Vec<(String, String)>,
+    pub sel: usize,
+    pub msg: String,
+    pub msg_ok: bool,
+}
+
+pub const WIFI_ROW_H: f32 = 34.0;
+/// Disconnect and Forget.
+pub fn wifi_buttons(w: f32) -> (Rect, Rect) {
+    let y = TITLE_H + 44.0 + 72.0;
+    let half = (w - 32.0 - 12.0) * 0.5;
+    (Rect::new(16.0, y, half, 34.0), Rect::new(16.0 + half + 12.0, y, half, 34.0))
+}
+pub fn wifi_known_top() -> f32 { TITLE_H + 44.0 + 72.0 + 48.0 }
+pub fn wifi_row_rect(w: f32, i: usize) -> Rect { Rect::new(16.0, wifi_known_top() + 26.0 + i as f32 * WIFI_ROW_H, w - 32.0, WIFI_ROW_H - 2.0) }
+pub fn wifi_capacity(h: f32) -> usize { ((h - wifi_known_top() - 26.0 - 40.0) / WIFI_ROW_H).max(1.0) as usize }
+
+/// Settings > Wi-Fi: the network in use, Disconnect, and the remembered networks (Forget removes the chosen one).
+/// Joining is done from the bar's Wi-Fi menu.
+pub fn wifi(cv: &mut Canvas, f: &mut Fonts, s: &WifiPage, connected: bool, acc: Color, pal: &Pal) {
+    let (w, h) = (cv.w as f32, cv.h as f32);
+    let top = TITLE_H + 44.0;
+    cv.fill_rrect(16.0, top, w - 32.0, 60.0, 14.0, pal.card, 1.0);
+    crate::icons::signal(cv, 30.0, top + 22.0, 16.0, if connected { 3 } else { 0 }, pal.ink, 1.0);
+    let mut t = s.status.clone();
+    while f.measure(Face::Semibold, T_BODY, &t, 0.0) > w - 100.0 && t.chars().count() > 4 { t.pop(); }
+    f.draw(cv, Face::Semibold, T_BODY, 60.0, top + 26.0, &t, pal.ink, 1.0, 0.0);
+    f.draw(cv, Face::Regular, T_SMALL, 60.0, top + 45.0, "Join a network from the signal icon on the bar.", pal.ink3, 1.0, 0.0);
+    let (disc, forget) = wifi_buttons(w);
+    let can_forget = !s.known.is_empty();
+    for (r, label, on) in [(disc, "Disconnect", connected), (forget, "Forget selected network", can_forget)] {
+        cv.fill_rrect(r.x, r.y, r.w, r.h, 12.0, if on { mix(acc, BLACK, 0.30) } else { pal.card }, 1.0);
+        f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + 22.0, label, if on { WHITE } else { pal.ink3 }, 1.0);
+    }
+    let y = wifi_known_top();
+    f.draw(cv, Face::Semibold, T_SECTION, 24.0, y + 16.0, "Remembered networks", pal.ink, 1.0, 0.0);
+    if s.known.is_empty() {
+        f.draw(cv, Face::Regular, T_BODY, 24.0, y + 48.0, "None yet: a network joined once is remembered.", pal.ink3, 1.0, 0.0);
+    }
+    let cap = wifi_capacity(h);
+    let first = s.sel.saturating_sub(cap.saturating_sub(1));
+    for (slot, (i, (name, kind))) in s.known.iter().enumerate().skip(first).take(cap).enumerate() {
+        let r = wifi_row_rect(w, slot);
+        let sel = i == s.sel;
+        cv.fill_rrect(r.x, r.y, r.w, r.h, 10.0, if sel { mix(acc, pal.card, 0.70) } else { pal.card }, 1.0);
+        f.draw(cv, Face::Semibold, T_BODY, r.x + 14.0, r.y + 21.0, name, pal.ink, 1.0, 0.0);
+        f.draw_right(cv, Face::Regular, T_BODY, r.x + r.w - 14.0, r.y + 21.0, kind, pal.ink2, 1.0);
+    }
+    if !s.msg.is_empty() {
+        let mut t = s.msg.clone();
+        while f.measure(Face::Regular, T_SMALL, &t, 0.0) > w - 48.0 && t.chars().count() > 4 { t.pop(); }
+        f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 16.0, &t, if s.msg_ok { GREEN } else { ROSE }, 1.0, 0.0);
+    }
+}
 
 /// Settings > Backups: the state of the backups, two actions, and the snapshots to restore from.
 pub fn backups(cv: &mut Canvas, f: &mut Fonts, s: &BackupsState, admin: bool, acc: Color, pal: &Pal) {

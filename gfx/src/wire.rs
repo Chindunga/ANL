@@ -318,6 +318,9 @@ calls! {
     46 mut wifi_networks() -> Vec<String>;
     47 mut wifi_join(ssid: &str => String, pass: &str => String) -> Result<String, String>;
     48 mut wifi_leave() -> bool;
+    49 mut wifi_known() -> Vec<String>;
+    50 mut wifi_forget(ssid: &str => String) -> Result<String, String>;
+    51 mut wifi_status() -> String;
 }
 
 /// The command words whose arguments the Terminal never echoes or keeps (PINs, passphrases). A private

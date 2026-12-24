@@ -80,11 +80,19 @@ choose a row, Enter joins, Escape closes. The screen reader says each row with i
 secure, saved, 1 of 2") and the passphrase field by its length only. Its trace lines (`wifi menu: ...`) name
 networks, never what was typed.
 
+**Settings > Wi-Fi** (the seventh tab) shows the network in use and how ("Connected to 'AuroraNet' (WPA2-Personal,
+CCMP), channel 6, -42 dBm") or "Not connected", a Disconnect button, and the remembered networks, most recent first,
+each with its security. Forget selected network (or Delete) forgets the chosen one, leaving it if in use; Up, Down,
+Home and End choose. Joining stays in the bar's menu. The page asks again each time it is shown and after each
+action, through desktop calls 49 to 51 (`wifi_known`, `wifi_forget`, `wifi_status`); the screen reader says each
+row with its security. Trace lines start `wifi page:`.
+
 **The bar's signal icon** shows the state: faint bars while not connected, and one to three lit bars by signal
 (-55 dBm and better three, -70 and better two) while connected. Every 3 s the kernel asks netd for the status,
 only when the radio can be in use (a network remembered, or a join since boot), and sends a change to the
-desktop (`NetState`, deskipc version 9), which damages only the icon. The menu updates it at once from what it
-scans. The trace line is `bar: wifi connected, N bar(s)` or `bar: wifi not connected`.
+desktop (`NetState`, deskipc version 9), which damages only the icon. The menu and Settings update it at once
+from what they learn; after any join, leave, scan or forget through the kernel, the next check sends the state
+even if it looks unchanged, so the two never disagree for longer than one check. The trace line is `bar: wifi connected, N bar(s)` or `bar: wifi not connected`.
 
 **Secrets.** The join line is kept out of terminal echo, history and the trace ("net [arguments hidden]"). netd
 zeroes the request buffer and its copy of the passphrase, and keeps only the PMK while joined. Keys are zeroed
@@ -101,6 +109,8 @@ frames, with P-256 written out in Python. Behind it sit ARP, DHCP, ICMP echo and
 - ping and UDP echo;
 - `net firewall deny icmp` dropping pings over the radio, then a reset;
 - the bar's signal icon lit after the join and faint after leaving;
+- Settings > Wi-Fi: the state, Disconnect, the two remembered networks read out with their security, and one
+  forgotten with Delete (the file rewritten);
 - the station's counters (no frame dropped), and leaving;
 - the passphrase appearing nowhere in the serial log;
 - the network remembered, and the file refused to an ordinary user;
@@ -116,8 +126,7 @@ frames, with P-256 written out in Python. Behind it sit ARP, DHCP, ICMP echo and
 
 Without python3-cryptography the suite is reported as a limit.
 
-**Next:** a chipset driver (in ring 3, like the Ethernet drivers) behind the same MPDU interface; Wi-Fi in
-Settings; group rekeying; SAE hash-to-element (H2E) and checks against
+**Next:** a chipset driver (in ring 3, like the Ethernet drivers) behind the same MPDU interface; group rekeying; SAE hash-to-element (H2E) and checks against
 standard SAE vectors.
 
 ## Detection

@@ -243,8 +243,9 @@ pub fn private_command(line: &str) -> Option<&'static str> {
     match resolve(t.first()?)? {
         id @ (BECOME | ENROL | REPIN | UNLOCK) => def(id).map(|c| c.name),
         BACKUP if arg(1) == Some("to") => def(BACKUP).map(|c| c.name),
-        // `net wifi join <name> <passphrase>`.
-        NET if arg(1) == Some("wifi") && arg(2) == Some("join") => def(NET).map(|c| c.name),
+        // `net wifi join <name> <passphrase>`, and any `net wifi` line that is not one of the forms without a secret:
+        // a mistyped join ("net wifi jion X pass", or one whose word was lost) still hides the passphrase.
+        NET if arg(1) == Some("wifi") && !matches!((arg(2), t.len()), (None, 2) | (Some("status" | "scan" | "leave" | "known"), 3) | (Some("forget"), 4)) => def(NET).map(|c| c.name),
         VOLUMES if matches!(arg(1), Some("unlock" | "encrypt")) || (arg(1) == Some("keys") && matches!(arg(3), Some("add" | "remove"))) => def(VOLUMES).map(|c| c.name),
         // A WireGuard key written into a file (`add /Library/VPN/wg0.conf PrivateKey = ...`).
         id if t.iter().any(|w| w.starts_with("PrivateKey") || w.starts_with("PresharedKey")) => def(id).map(|c| c.name),

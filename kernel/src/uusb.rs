@@ -129,7 +129,11 @@ impl Host {
             if rd32(u, O_MAGIC) != MAGIC { return pid; }
             let head = rd32(u, O_EV_HEAD);
             let mut tail = rd32(u, O_EV_TAIL);
-            if head.wrapping_sub(tail) > EV_SLOTS as u32 { tail = head.wrapping_sub(EV_SLOTS as u32); }
+            if head.wrapping_sub(tail) > EV_SLOTS as u32 {
+                // The kernel fell a whole ring behind: the oldest reports were overwritten (keys can be lost).
+                crate::serial::write_line(&alloc::format!("[warn] usb: {} input report(s) overwritten before the kernel read them", head.wrapping_sub(tail) - EV_SLOTS as u32));
+                tail = head.wrapping_sub(EV_SLOTS as u32);
+            }
             fence(Ordering::SeqCst);
             while tail != head {
                 let e = EV_AT + (tail as usize % EV_SLOTS) * EV_BYTES;

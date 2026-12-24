@@ -691,7 +691,9 @@ pub struct SettingsState { pub rows: Vec<(String, String)>, pub page: usize, pub
     /// Settings > Accessibility: its rows and the one the keyboard is on.
     pub access: Vec<crate::sysui::AccessRow>, pub access_sel: usize,
     /// Settings > Backups.
-    pub backups: crate::sysui::BackupsState }
+    pub backups: crate::sysui::BackupsState,
+    /// Settings > Wi-Fi.
+    pub wifi: crate::sysui::WifiPage }
 
 pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, admin: bool, acc: Color, pal: &Pal) {
     let (w, h) = (cv.w as f32, cv.h as f32);
@@ -707,6 +709,7 @@ pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, admin: bool, 
     if s.page == 3 { crate::sysui::status(cv, f, &s.health, acc, pal); return; }
     if s.page == 4 { crate::sysui::accessibility(cv, f, &s.access, s.access_sel, acc, pal); return; }
     if s.page == 5 { crate::sysui::backups(cv, f, &s.backups, admin, acc, pal); return; }
+    if s.page == 6 { crate::sysui::wifi(cv, f, &s.wifi, s.wifi.status.starts_with("Connected"), acc, pal); return; }
     let top = TITLE_H + 38.0;
 
     // Hero card.

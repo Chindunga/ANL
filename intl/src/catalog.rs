@@ -11,10 +11,10 @@ pub enum Msg {
     RoleTab, RoleCheckBox, RoleSlider,
     About, Permissions, Appearance, Status, Accessibility,
     ScreenReader, TextSize, HighContrast, ReduceMotion, LanguageFormats, KeyboardLayout,
-    Backups,
+    Backups, WiFi,
 }
 
-const MSGS: usize = 41;
+const MSGS: usize = 42;
 
 fn index(m: Msg) -> usize { m as usize }
 
@@ -24,7 +24,7 @@ const EN: [&str; MSGS] = [
     "focused", "selected", "checked", "not checked", "Screen reader on", "Screen reader off", "tab", "check box", "slider",
     "About", "Permissions", "Appearance", "Status", "Accessibility",
     "Screen reader", "Text size", "High contrast", "Reduce motion", "Language and formats", "Keyboard layout",
-    "Backups",
+    "Backups", "Wi-Fi",
 ];
 const DE: [&str; MSGS] = [
     "Dateien", "Terminal", "Notizen", "Einstellungen", "Player", "Task-Manager", "Software", "Suchen", "Öffentlicher Ordner", "Anmelden",
@@ -32,7 +32,7 @@ const DE: [&str; MSGS] = [
     "fokussiert", "ausgewählt", "aktiviert", "nicht aktiviert", "Bildschirmleser an", "Bildschirmleser aus", "Registerkarte", "Kontrollkästchen", "Schieberegler",
     "Info", "Berechtigungen", "Darstellung", "Status", "Bedienungshilfen",
     "Bildschirmleser", "Textgröße", "Hoher Kontrast", "Bewegung reduzieren", "Sprache und Formate", "Tastaturbelegung",
-    "Datensicherung",
+    "Datensicherung", "WLAN",
 ];
 const FR: [&str; MSGS] = [
     "Fichiers", "Terminal", "Notes", "Réglages", "Lecteur", "Gestionnaire des tâches", "Logiciels", "Rechercher", "Dossier public", "Se connecter",
@@ -40,7 +40,7 @@ const FR: [&str; MSGS] = [
     "actif", "sélectionné", "coché", "non coché", "Lecteur d’écran activé", "Lecteur d’écran désactivé", "onglet", "case à cocher", "curseur",
     "À propos", "Autorisations", "Apparence", "État", "Accessibilité",
     "Lecteur d’écran", "Taille du texte", "Contraste élevé", "Réduire les animations", "Langue et formats", "Disposition du clavier",
-    "Sauvegardes",
+    "Sauvegardes", "Wi-Fi",
 ];
 const AR: [&str; MSGS] = [
     "الملفات", "الطرفية", "الملاحظات", "الإعدادات", "المشغّل", "مدير المهام", "البرامج", "بحث", "المجلد العام", "تسجيل الدخول",
@@ -48,7 +48,7 @@ const AR: [&str; MSGS] = [
     "مركّز", "محدّد", "مُفعّل", "غير مُفعّل", "قارئ الشاشة يعمل", "قارئ الشاشة متوقف", "علامة تبويب", "خانة اختيار", "شريط تمرير",
     "حول", "الأذونات", "المظهر", "الحالة", "إمكانية الوصول",
     "قارئ الشاشة", "حجم النص", "تباين عالٍ", "تقليل الحركة", "اللغة والتنسيقات", "تخطيط لوحة المفاتيح",
-    "النسخ الاحتياطية",
+    "النسخ الاحتياطية", "واي فاي",
 ];
 const HE: [&str; MSGS] = [
     "קבצים", "מסוף", "פתקים", "הגדרות", "נגן", "מנהל המשימות", "תוכנות", "חיפוש", "תיקייה ציבורית", "כניסה",
@@ -56,7 +56,7 @@ const HE: [&str; MSGS] = [
     "במיקוד", "נבחר", "מסומן", "לא מסומן", "קורא המסך פועל", "קורא המסך כבוי", "כרטיסייה", "תיבת סימון", "מחוון",
     "אודות", "הרשאות", "מראה", "מצב", "נגישות",
     "קורא מסך", "גודל טקסט", "ניגודיות גבוהה", "הפחתת תנועה", "שפה ותבניות", "פריסת מקלדת",
-    "גיבויים",
+    "גיבויים", "Wi-Fi",
 ];
 
 fn table(l: &Locale) -> &'static [&'static str; MSGS] {

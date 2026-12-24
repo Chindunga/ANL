@@ -1303,6 +1303,29 @@ impl Provider for Console {
     fn wifi_leave(&mut self) -> bool {
         self.s.host.hw.nic.as_mut().is_some_and(|n| matches!(n.wifi(drivers::stack::ipc::WIFI_LEAVE, &[]), Ok((1, _))))
     }
+    fn wifi_known(&mut self) -> Vec<String> {
+        let Some(n) = self.s.host.hw.nic.as_ref() else { return Vec::new() };
+        n.wifi_known.iter().map(|(s, k)| format!("{}\t{}", String::from_utf8_lossy(s).chars().map(|c| if c.is_control() { '?' } else { c }).collect::<String>(), k.name())).collect()
+    }
+    fn wifi_forget(&mut self, ssid: &str) -> Result<String, String> {
+        let n = self.s.host.hw.nic.as_mut().ok_or_else(|| String::from("no network adapter"))?;
+        match n.wifi_forget(ssid.as_bytes())? { true => Ok(format!("Forgot '{}'", ssid)), false => Err(format!("'{}' is not remembered", ssid)) }
+    }
+    fn wifi_status(&mut self) -> String {
+        let Some(n) = self.s.host.hw.nic.as_mut() else { return String::from("No network adapter") };
+        match n.wifi(drivers::stack::ipc::WIFI_STATUS, &[]) {
+            // netd's first line, e.g. "wifi: connected to 'X' (WPA2-Personal, CCMP), bssid ..., channel 6, -42 dBm, ...".
+            // Shown without the BSSID, association id and time: "Connected to 'X' (WPA2-Personal, CCMP), channel 6, -42 dBm".
+            Ok((1, t)) => {
+                let l = t.lines().next().unwrap_or("").trim_start_matches("wifi: ");
+                let l: String = l.split(", ").filter(|p| !p.starts_with("bssid ") && !p.starts_with("association id ") && !p.ends_with(" s")).collect::<Vec<_>>().join(", ");
+                let mut c = l.chars();
+                c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+            }
+            Ok(_) => String::from("Not connected"),
+            Err(e) => e,
+        }
+    }
     fn package_at(&mut self, path: &str) -> Result<aurora_gfx::provider::PkgRow, String> { self.s.package_info(path) }
     fn pending_prompt(&mut self) -> Option<aurora_gfx::provider::PromptReq> {
         // Only the person at the screen answers for their own programs; others wait for their person to return.
@@ -3777,7 +3800,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     // even while blanked, when no frames are drawn and the desktop's own idea of the last input is not current.
     let mut raw_input_at: u64 = 0;
     let mut last_min = now.minute;
-    let mut last_bars = 0u8;
+    let (mut last_bars, mut next_bars) = (0u8, 0u64);
     let mut media_full = false;
     // PCI Express slots that take drives while running.
     let mut slots = hotplug::slots(&session.s.host.hw.pci);
@@ -3949,12 +3972,14 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         if arch::idt::TICKS.load(Ordering::Relaxed) % 100 == 0 {
             let now = rtc::read().with_offset(tz_offset_min());
             if now.minute != last_min || rtc::clock_stale() { last_min = now.minute; desktop.set_clock(now.bar(), &mut session); session.s.fs.set_clock_all(now.epoch()); redraw = Redraw::Full; }
-            // The bar's signal icon follows netd's Wi-Fi state (every 3 s; a cheap status question, only when the
-            // radio can be in use).
-            if arch::idt::TICKS.load(Ordering::Relaxed) % 300 == 0 {
-                let bars = session.s.host.hw.nic.as_mut().map_or(0, |n| n.wifi_bars());
-                if bars != last_bars { last_bars = bars; desktop.set_net(bars, &mut session); redraw = Redraw::Full; }
-            }
+        }
+        // The bar's signal icon follows netd's Wi-Fi state (every 3 s: 300 ticks of 10 ms; a cheap status question,
+        // asked only when the radio can be in use).
+        let t = arch::idt::TICKS.load(Ordering::Relaxed);
+        if t >= next_bars {
+            next_bars = t + 300;
+            let (bars, stale) = session.s.host.hw.nic.as_mut().map_or((0, false), |n| (n.wifi_bars(), core::mem::take(&mut n.wifi_bar_stale)));
+            if bars != last_bars || stale { last_bars = bars; desktop.set_net(bars, &mut session); redraw = Redraw::Full; }
         }
         watchdog::phase(watchdog::SERVICES);
         // User-mode shell: hand it typed lines and serve its calls.

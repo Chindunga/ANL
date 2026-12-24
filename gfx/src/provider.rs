@@ -170,6 +170,12 @@ pub trait Provider {
     fn wifi_join(&mut self, _ssid: &str, _pass: &str) -> Result<String, String> { Err(String::from("no Wi-Fi")) }
     /// Leaves the network in use; false if none.
     fn wifi_leave(&mut self) -> bool { false }
+    /// Remembered networks, most recent first: "ssid<TAB>WPA2-Personal|WPA3-Personal|open".
+    fn wifi_known(&mut self) -> Vec<String> { Vec::new() }
+    /// Forgets a remembered network (leaving it if in use). Answers what was done.
+    fn wifi_forget(&mut self, _ssid: &str) -> Result<String, String> { Err(String::from("no Wi-Fi")) }
+    /// One line: the network in use and how ("Connected to ..."), or "Not connected".
+    fn wifi_status(&mut self) -> String { String::from("Wi-Fi is not available") }
     /// Goes back to the version kept with the installed one (`pkg rollback`).
     fn pkg_rollback(&mut self, _name: &str) -> Result<String, String> { Err(String::from("not supported")) }
     /// Reads a package file for the install sheet (signature is checked again at install).

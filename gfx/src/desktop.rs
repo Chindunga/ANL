@@ -2528,6 +2528,37 @@ impl Desktop {
         if ok { self.navigate(&to, p); self.ensure_open(App::Files, p); }
     }
 
+    /// Settings > Wi-Fi asks the kernel again each time it is shown and after each action.
+    fn refresh_wifi_page(&mut self, p: &mut dyn Provider) {
+        let s = &mut self.settings.wifi;
+        s.status = p.wifi_status();
+        s.known = p.wifi_known().iter().filter_map(|l| l.split_once('\t').map(|(a, b)| (String::from(a), String::from(b)))).collect();
+        s.sel = s.sel.min(s.known.len().saturating_sub(1));
+        self.trace.push(format!("wifi page: {}; {} remembered", if s.status.starts_with("Connected") { "connected" } else { "not connected" }, s.known.len()));
+    }
+
+    fn wifi_page_disconnect(&mut self, p: &mut dyn Provider) {
+        let left = p.wifi_leave();
+        self.trace.push(format!("wifi page: disconnect ({})", if left { "left the network" } else { "not connected" }));
+        if left { self.set_net(0); }
+        self.refresh_wifi_page(p);
+        self.settings.wifi.msg = String::from(if left { "Disconnected. Remembered networks are not joined again until the next join." } else { "Not connected." });
+        self.settings.wifi.msg_ok = left;
+        self.mark_content(App::Settings);
+    }
+
+    fn wifi_page_forget(&mut self, p: &mut dyn Provider) {
+        let Some((name, _)) = self.settings.wifi.known.get(self.settings.wifi.sel).cloned() else { return };
+        let r = p.wifi_forget(&name);
+        self.trace.push(format!("wifi page: forget '{}': {}", name, if r.is_ok() { "done" } else { "failed" }));
+        self.refresh_wifi_page(p);
+        let (text, ok) = match r { Ok(t) => (t, true), Err(e) => (e, false) };
+        self.settings.wifi.msg = text;
+        self.settings.wifi.msg_ok = ok;
+        if !self.settings.wifi.status.starts_with("Connected") { self.set_net(0); }
+        self.mark_content(App::Settings);
+    }
+
     /// Settings > Status asks the system again each time it is shown.
     fn refresh_health(&mut self, p: &mut dyn Provider) {
         self.settings.health = p.health();
@@ -2544,12 +2575,29 @@ impl Desktop {
                 if i == 2 { self.ensure_thumbs(); }
                 if i == 3 { self.refresh_health(p); }
                 if i == 5 { self.refresh_backups(p); }
+                if i == 6 { self.refresh_wifi_page(p); }
                 self.trace.push(format!("settings: page {}", sysui::SETTINGS_PAGES[i]));
                 self.mark_content(App::Settings);
                 return;
             }
         }
         if self.settings.page == 2 { self.look_click(lx, ly); return; }
+        if self.settings.page == 6 {
+            let (disc, forget) = sysui::wifi_buttons(r.w);
+            if disc.contains(lx, ly) { self.wifi_page_disconnect(p); return; }
+            if forget.contains(lx, ly) { self.wifi_page_forget(p); return; }
+            let first = self.settings.wifi.sel.saturating_sub(sysui::wifi_capacity(r.h).saturating_sub(1));
+            for slot in 0..sysui::wifi_capacity(r.h) {
+                let i = first + slot;
+                if i < self.settings.wifi.known.len() && sysui::wifi_row_rect(r.w, slot).contains(lx, ly) {
+                    self.settings.wifi.sel = i;
+                    self.trace.push(format!("wifi page: chose '{}'", self.settings.wifi.known[i].0));
+                    self.mark_content(App::Settings);
+                    return;
+                }
+            }
+            return;
+        }
         if self.settings.page == 5 {
             let (now, restore) = sysui::backup_buttons(r.w);
             if now.contains(lx, ly) { self.backup_now(p); return; }
@@ -2664,11 +2712,26 @@ impl Desktop {
             if self.settings.page == 2 { self.ensure_thumbs(); }
             if self.settings.page == 3 { self.refresh_health(p); }
             if self.settings.page == 5 { self.refresh_backups(p); }
+            if self.settings.page == 6 { self.refresh_wifi_page(p); }
             self.trace.push(format!("settings: page {}", sysui::SETTINGS_PAGES[self.settings.page]));
             self.mark_content(App::Settings);
             return Redraw::Full;
         }
         if self.settings.page == 2 { return self.look_key(k); }
+        if self.settings.page == 6 {
+            let n = self.settings.wifi.known.len();
+            let s = &mut self.settings.wifi;
+            match k {
+                Key::Up => s.sel = s.sel.saturating_sub(1),
+                Key::Down => s.sel = (s.sel + 1).min(n.saturating_sub(1)),
+                Key::Home => s.sel = 0,
+                Key::End => s.sel = n.saturating_sub(1),
+                Key::Delete | Key::Backspace => { self.wifi_page_forget(p); return Redraw::Full; }
+                _ => return Redraw::None,
+            }
+            self.mark_content(App::Settings);
+            return Redraw::Full;
+        }
         if self.settings.page == 5 {
             let b = &mut self.settings.backups;
             let n = b.snaps.len();
@@ -2998,7 +3061,7 @@ impl Desktop {
                     let pages = sysui::SETTINGS_PAGES.len();
                     for (i, pg) in sysui::SETTINGS_PAGES.iter().enumerate() {
                         let on = i == self.settings.page;
-                        let st = if on { SELECTED } else { 0 } | if on && focused && i != 4 && i != 2 && !(i == 5 && !self.settings.backups.snaps.is_empty()) { FOCUSED } else { 0 };
+                        let st = if on { SELECTED } else { 0 } | if on && focused && i != 4 && i != 2 && !(i == 5 && !self.settings.backups.snaps.is_empty()) && !(i == 6 && !self.settings.wifi.known.is_empty()) { FOCUSED } else { 0 };
                         let _ = pg;
                         win = win.child(Node::new(Role::Tab, crate::theme::page_name(i), sysui::settings_tab(i)).pos(i, pages).states(st));
                     }
@@ -3007,6 +3070,18 @@ impl Desktop {
                         let vals = [String::from(if self.dark { "Dark" } else { "Light" }), String::from(WALLPAPERS[lk.wall]), String::from(lk.accent.map_or("Auto", |a| PRISM[a].0))];
                         for (i, (name, v)) in ["Mode", "Wallpaper", "Accent"].iter().zip(vals).enumerate() {
                             win = win.child(Node::new(Role::Slider, *name, w.r).value(v).pos(i, 3).states(if focused && lk.sel == i { FOCUSED } else { 0 }));
+                        }
+                    }
+                    if self.settings.page == 6 {
+                        let s = &self.settings.wifi;
+                        let (disc, forget) = sysui::wifi_buttons(w.r.w);
+                        win = win.child(Node::new(Role::Status, s.status.clone(), w.r));
+                        win = win.child(Node::new(Role::Button, "Disconnect", disc));
+                        win = win.child(Node::new(Role::Button, "Forget selected network", forget));
+                        let k = s.known.len();
+                        for (i, (name, kind)) in s.known.iter().enumerate() {
+                            let st = if i == s.sel { SELECTED | if focused { FOCUSED } else { 0 } } else { 0 };
+                            win = win.child(Node::new(Role::ListItem, name.clone(), w.r).value(kind.clone()).pos(i, k).states(st));
                         }
                     }
                     if self.settings.page == 5 {

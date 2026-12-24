@@ -86,6 +86,14 @@ fn first_boot_authenticates_once_and_persists_only_the_admin() {
     assert_eq!(private_command("backup list"), None);
     assert_eq!(private_command("net wifi join AuroraNet \"correct horse\""), Some("net"));
     assert_eq!(private_command("net wifi scan"), None);
+    assert_eq!(private_command("net wifi"), None);
+    assert_eq!(private_command("net wifi forget Home"), None);
+    assert_eq!(private_command("net wifi known"), None);
+    // A join with its word lost or mistyped keeps the passphrase out of echo, history and the trace.
+    assert_eq!(private_command("net wifi  AuroraNet correct-horse-battery"), Some("net"));
+    assert_eq!(private_command("net wifi jion Home secret123"), Some("net"));
+    assert_eq!(private_command("net wifi scan secret123"), Some("net"));
+    assert_eq!(private_command("net status"), None);
     assert_eq!(trace_line("net wifi join Home secret123"), "net [arguments hidden]");
     assert_eq!(private_command("volumes unlock usb1 pass"), Some("volumes"));
     assert_eq!(private_command("volumes keys data add pass"), Some("volumes"));
