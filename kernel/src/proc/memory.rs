@@ -1,0 +1,736 @@
+//! Process memory: the budget, reclaim and out-of-memory policy, page faults, mapping requests, swap, and copies
+//! to and from user memory.
+use super::*;
+
+/// Tracks how long a task has waited for one swapped page; false once it has waited too long.
+pub(super) fn pagein_wait(t: &mut Task, va: u64, now: u64) -> bool {
+    let (a, start, last) = t.pwait;
+    let start = if a != va || now > last + 100 { now } else { start };
+    t.pwait = (va, start, now);
+    now <= start + PAGEIN_TICKS
+}
+
+/// Copies `len` bytes in from user space (the caller checked the range).
+pub(super) fn user_copy(sp: &Space, ptr: u64, len: u64) -> Option<Vec<u8>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len as usize).ok()?;
+    for i in 0..len { v.push(unsafe { *(sp.translate(ptr + i)? as *const u8) }); }
+    Some(v)
+}
+
+pub(super) fn copy_out(sp: &Space, ptr: u64, data: &[u8]) -> bool {
+    for (i, b) in data.iter().enumerate() { match sp.translate_w(ptr + i as u64) { Some(a) => unsafe { *(a as *mut u8) = *b }, None => return false } }
+    true
+}
+
+pub(super) static OOM_KILLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Free kernel heap below which the system counts as out of memory.
+pub(super) const HEAP_RESERVE: usize = 16 << 20;
+
+/// How long a program may wait for a page on disk, in ticks, before it is ended.
+pub(super) const PAGEIN_TICKS: u64 = 1500;
+
+/// Background reclaim starts when user memory passes three quarters of the budget.
+/// Pages taken from programs running on other CPUs while a request waited for room (`mem_stat` 22).
+pub static SYNC_RECLAIMED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub(super) const HIGH_WATER: u64 = sysabi::USER_BUDGET_PAGES / 4 * 3;
+
+/// User pages in use: resident pages of live address spaces plus shared objects.
+/// System servers (`mark_service`: drivers, file systems, media, network, power, desktop) are not counted: each
+/// has its own map limit, and they hold what the kernel held for them before they moved out.
+pub(super) fn user_in_use(s: &Sched) -> u64 {
+    s.tasks.iter().flatten().filter(|t| t.state != State::Dead && !t.service).filter_map(|t| t.own(&s.spaces)).map(|sp| sp.pages() as u64).sum::<u64>() + crate::shm::total_pages()
+}
+
+/// Pages promised to all processes: their mappings (whether touched or not) and grown heaps, plus shared objects.
+/// Commit policy (`overcommit`): mode and ratio in percent.
+pub(super) static OVERCOMMIT: AtomicU64 = AtomicU64::new(sysabi::OVERCOMMIT_HEURISTIC | sysabi::OVERCOMMIT_RATIO_DEFAULT << 8);
+
+/// The most pages all processes may be promised under the current policy and swap space.
+pub(super) fn commit_limit() -> u64 {
+    let p = OVERCOMMIT.load(Ordering::Relaxed);
+    let swap = crate::swap::DISK_CAPACITY.load(Ordering::Relaxed);
+    match p & 0xff {
+        sysabi::OVERCOMMIT_STRICT => sysabi::USER_BUDGET_PAGES + swap,
+        sysabi::OVERCOMMIT_ALWAYS => u64::MAX,
+        _ => sysabi::USER_BUDGET_PAGES * (p >> 8) / 100 + swap,
+    }
+}
+
+pub(super) fn committed(s: &Sched) -> u64 {
+    s.tasks.iter().flatten().filter(|t| t.state != State::Dead && !t.service && t.own(&s.spaces).is_some()).map(|t| t.own(&s.spaces).unwrap().mapped + t.heap).sum::<u64>() + crate::shm::total_pages()
+}
+
+pub(super) fn over_budget(s: &Sched, extra: u64) -> bool {
+    // Pages come from the RAM frame pool first and the heap after it: both count as room.
+    let (used, total) = crate::heap::stats();
+    let (rused, rtotal) = crate::paging::ram_frames();
+    let room = total.saturating_sub(used) + rtotal.saturating_sub(rused) as usize;
+    user_in_use(s) + extra > sysabi::USER_BUDGET_PAGES || room < HEAP_RESERVE + (extra as usize) * 4096
+}
+
+/// The ordinary-user process holding the most memory. The kernel, drivers, system servers (file systems, media, desktop), the admin's processes, the shell and the service manager are never chosen.
+pub(super) fn oom_victim(s: &Sched) -> Option<usize> {
+    let mut best: Option<(usize, u64)> = None;
+    for (i, t) in s.tasks.iter().enumerate() {
+        let Some(t) = t else { continue };
+        let Some(sp) = t.own(&s.spaces) else { continue };
+        if t.state == State::Dead || t.pid == 0 || is_init(t.pid) || t.idle || t.uid == 0 || t.service || text(&t.name) == "aush" || crate::udrv::granted(t.pid) { continue; }
+        let n = sp.pages() as u64;
+        if n > 0 && best.is_none_or(|(_, b)| n >= b) { best = Some((i, n)); }
+    }
+    best.map(|(i, _)| i)
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum Room { Ok, SelfKilled, Refused, Wait }
+
+/// Makes room for `extra` pages by ending the biggest ordinary-user process, instead of refusing the request.
+/// `me` is the pid asking; if it is the one ended the answer is `SelfKilled`.
+/// Swaps out pages of processes that are ready, sleeping or blocked in a call (not the buffers of the call itself). Spaces running on another CPU are only touched when `deferred`: their pages go to limbo and the caller must run a TLB shootdown and `finish_limbo`.
+/// Returns the pages freed.
+pub(super) fn reclaim(s: &mut Sched, want: u64, deferred: bool) -> u64 {
+    let cpu = smp::cpu() as u8;
+    let mut c: Vec<(usize, usize, bool, Vec<(u64, u64)>)> = Vec::new();
+    for (i, t) in s.tasks.iter().enumerate() {
+        let Some(t) = t else { continue };
+        let Some(sp) = t.own(&s.spaces) else { continue };
+        // System servers (file systems, media, desktop) are left alone: the kernel reads and writes their buffers directly.
+        if t.idle || t.pid == 0 || t.service || crate::udrv::granted(t.pid) { continue; }
+        // Programs blocked in a call are fine: the buffers the kernel still has to fill or read stay put (see `pins`).
+        // Service requests in flight (memory setup, drivers) read their buffers at once, so those are left alone.
+        if s.tasks.iter().flatten().any(|o| o.group == t.group && matches!(o.state, State::Grow | State::Driver | State::Dead) && o.pid != 0) { continue; }
+        let busy = (t.on != NONE && t.on != cpu) || s.tasks.iter().flatten().any(|o| o.group == t.group && o.on != NONE && o.on != cpu);
+        if busy && !deferred { continue; }
+        let mut pins: Vec<(u64, u64)> = Vec::new();
+        for o in s.tasks.iter().flatten().filter(|o| o.group == t.group) {
+            match o.state {
+                State::Input => pins.push((o.req.0, o.req.1)),
+                State::Call => { pins.push((o.req.0, o.req.1)); pins.push((o.req.2, o.req.3)); }
+                State::MsgWait(_) => pins.push((o.req.0, o.req.1.max(1))),
+                State::WaitChild(_) => pins.push((o.req.0, 8)),
+                _ => {}
+            }
+        }
+        c.push((i, sp.pages(), busy, pins));
+    }
+    c.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut got = 0;
+    for pass in 0..2 {
+        for (i, _, busy, pins) in c.iter().map(|x| (x.0, x.1, x.2, &x.3)) {
+            if got >= want { break; }
+            if let Some(sp) = s.tasks[i].as_mut().and_then(|t| t.own_mut(&mut s.spaces)) { got += if busy { sp.reclaim_limbo(want - got, pass == 1, pins) } else { sp.reclaim(want - got, pass == 1, pins) }; }
+        }
+        if got >= want { break; }
+    }
+    crate::swap::RECLAIMED.fetch_add(got, Ordering::Relaxed);
+    got
+}
+
+/// Whether a memory request of task `i` may still wait for limbo pages (2 seconds from its first wait).
+pub(super) fn mem_may_wait(s: &mut Sched, i: usize) -> bool {
+    let now = TICKS.load(Ordering::Relaxed);
+    let Some(t) = s.tasks[i].as_mut() else { return false };
+    if t.nowait == 0 { t.nowait = now.max(1); }
+    now <= t.nowait + 200
+}
+
+pub(super) fn make_room(s: &mut Sched, me: u32, extra: u64) -> Room { make_room_wait(s, me, extra, false) }
+
+/// `make_room`, where the caller can try again shortly (`Room::Wait`): pages just taken from programs running on
+/// other CPUs are still in limbo until the kernel task's next TLB shootdown, so their frames are not free yet.
+pub(super) fn make_room_wait(s: &mut Sched, me: u32, extra: u64, may_wait: bool) -> Room {
+    if over_budget(s, extra) {
+        let over = (user_in_use(s) + extra).saturating_sub(sysabi::USER_BUDGET_PAGES);
+        reclaim(s, over.max(1) + 32, false);
+    }
+    if over_budget(s, extra) {
+        // Synchronous reclaim from running programs: their pages go to limbo now (the entries are cleared
+        // atomically, the frames are kept until every CPU has flushed), so nobody has to be ended for them.
+        let over = (user_in_use(s) + extra).saturating_sub(sysabi::USER_BUDGET_PAGES);
+        let got = reclaim(s, over.max(1) + 32, true);
+        SYNC_RECLAIMED.fetch_add(got, Ordering::Relaxed);
+        if over_budget(s, extra) && may_wait && (got > 0 || crate::swap::LIMBO.load(Ordering::Relaxed) > 0) { return Room::Wait; }
+    }
+    for _ in 0..4 {
+        if !over_budget(s, extra) { return Room::Ok; }
+        let Some(i) = oom_victim(s) else { return Room::Refused };
+        let now = TICKS.load(Ordering::Relaxed);
+        let (pid, group) = { let v = s.tasks[i].as_mut().unwrap(); v.state = State::Dead; v.code = sysabi::EXIT_OOM; v.died = now; (v.pid, v.group) };
+        end_group(s, group, sysabi::EXIT_OOM);
+        OOM_KILLS.fetch_add(1, Ordering::Relaxed);
+        if pid == me || s.tasks.iter().flatten().any(|t| t.pid == me && t.group == group) { return Room::SelfKilled; }
+    }
+    if over_budget(s, extra) { Room::Refused } else { Room::Ok }
+}
+
+/// Result of trying to resolve a user page fault without killing the task.
+pub enum Resolved { Handled, NotMine, Oom }
+
+/// Demand paging and copy-on-write for the mmap area. Never allocates: frames come from a pool the kernel task keeps full.
+pub fn demand_fault(f: &x86_64::structures::idt::InterruptStackFrame, addr: u64, code: x86_64::structures::idt::PageFaultErrorCode) -> Resolved {
+    use x86_64::structures::idt::PageFaultErrorCode as E;
+    if f.code_segment.0 & 3 != 3 { return Resolved::NotMine; }
+    let (write, exec, prot) = (code.contains(E::CAUSED_BY_WRITE), code.contains(E::INSTRUCTION_FETCH), code.contains(E::PROTECTION_VIOLATION));
+    if code.contains(E::MALFORMED_TABLE) { return Resolved::NotMine; }
+    let cpu = smp::cpu();
+    let mut lock = SCHED.lock(); let s = &mut *lock;
+    let cur = s.cur[cpu];
+    let (pid, uid) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.uid) };
+    let Some(sp) = s.tasks[cur].as_mut().unwrap().sp_mut(&mut s.spaces) else { return Resolved::NotMine };
+    if !prot && uid != 0 && !exec {
+        // A page about to be filled counts against the system budget first.
+        if sp.is_guard(addr) { s.tasks[cur].as_mut().unwrap().guard = true; return Resolved::NotMine; }
+        if over_budget(s, 1) {
+            // Wait (by retrying the fault) up to 2 seconds for pages taken from running programs to be freed.
+            let now = TICKS.load(Ordering::Relaxed);
+            let t = s.tasks[cur].as_ref().unwrap();
+            let may_wait = t.nowait == 0 || now <= t.nowait + 200;
+            match make_room_wait(s, pid, 1, may_wait) {
+                Room::Ok => {}
+                Room::Wait => { let t = s.tasks[cur].as_mut().unwrap(); if t.nowait == 0 { t.nowait = now.max(1); } return Resolved::Handled; }
+                _ => return Resolved::Oom,
+            }
+        }
+    }
+    let injected = !prot && crate::faultinj::fail_named(crate::faultinj::Point::PageIn, &s.tasks[cur].as_ref().unwrap().name);
+    let Some(sp) = s.tasks[cur].as_mut().unwrap().sp_mut(&mut s.spaces) else { return Resolved::NotMine };
+    match if injected { paging::Fault::NoFrame } else { sp.fault_in(addr, write, exec) } {
+        paging::Fault::Mapped if prot && !write => Resolved::NotMine,
+        paging::Fault::Mapped => { s.tasks[cur].as_mut().unwrap().nowait = 0; Resolved::Handled }
+        paging::Fault::NoFrame => {
+            let now = TICKS.load(Ordering::Relaxed);
+            let t = s.tasks[cur].as_mut().unwrap();
+            let r = if t.nowait == 0 { t.nowait = now.max(1); Resolved::Handled } else if now > t.nowait + 200 { Resolved::Oom } else { Resolved::Handled };
+            // The pool ran dry between two desktop passes: take a few frames here, without waiting for any lock,
+            // rather than leave the program stalled until the next pass.
+            drop(lock);
+            if matches!(r, Resolved::Handled) { paging::pool_refill_nowait(32); }
+            r
+        }
+        paging::Fault::Wait => {
+            let now = TICKS.load(Ordering::Relaxed);
+            let _ = crate::swap::take_want();
+            let t = s.tasks[cur].as_mut().unwrap();
+            t.pagein = addr & !0xFFF;
+            if pagein_wait(t, t.pagein, now) { Resolved::Handled } else { Resolved::NotMine }
+        }
+        paging::Fault::Guard => { s.tasks[cur].as_mut().unwrap().guard = true; Resolved::NotMine }
+        paging::Fault::Segv => Resolved::NotMine,
+    }
+}
+
+/// Fills a program's pages before it first runs. The one place that writes through `translate`: code pages are
+/// never mapped writable, and the space is new, so nothing in it is shared or chosen by a running program.
+pub(super) fn copy_in(sp: &Space, va: u64, data: &[u8]) -> Result<(), &'static str> {
+    let mut i = 0;
+    while i < data.len() {
+        let pos = va.checked_add(i as u64).ok_or("segment address overflow")?;
+        let a = sp.translate(pos).ok_or("segment not mapped")?;
+        let room = (4096 - (pos & 0xFFF)) as usize;
+        let n = room.min(data.len() - i);
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr().add(i), a as *mut u8, n) };
+        i += n;
+    }
+    Ok(())
+}
+
+/// Serves the setup calls that allocate (`mem_grow`, `mem_shrink`, `spawn`, `thread`, `mmap`, `munmap`,
+/// `mprotect`, `shm_open`, `shm_unlink`) for the kernel task, which owns the heap, and keeps the page-fault
+/// frame pool full. `spawner(name, image, uid, user)` starts a signed system program by name, or the signed program or package `image` read from a file (by `filer`, with the caller's rights), for a user; `filer` reads a file for
+/// `mmap` with the caller's rights (or refuses).
+/// What `serve_memory` asks of a file.
+/// What the kernel task asks of a file for a program: map it, map it shared and writable (the write check too),
+/// start it, or write mapped bytes back.
+pub enum FileOp<'a> { Map, MapWrite, Exec, Write(&'a [u8]) }
+
+pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> Result<u32, Errno>, filer: &mut dyn FnMut(u32, &str, u32, &str, FileOp) -> Result<Vec<u8>, Errno>) {
+    serve_memory_of(None, false, spawner, filer)
+}
+
+/// `serve_memory` for one process only (its requests that need files or new processes are refused): for kernel
+/// code that waits on a program it started, while the desktop loop is not running.
+pub fn serve_memory_only(pid: u32) {
+    serve_memory_of(Some(pid), false, &mut |_, _, _, _| Err(Errno::Perm), &mut |_, _, _, _, _| Err(Errno::Perm));
+    flush_kick();
+}
+
+/// Every process's requests that need no file and no new process (anonymous and shared mappings, unmapping,
+/// protection, heap growth, page-out, shared objects); the rest wait for `serve_memory`. For kernel code that waits
+/// a long time (the desktop loop while `desktopd` draws): a program's `munmap` used to wait for the end of that
+/// pass, 30 to 35 us a page for 8 MiB.
+pub fn serve_memory_quick() {
+    serve_memory_of(None, true, &mut |_, _, _, _| Err(Errno::Perm), &mut |_, _, _, _, _| Err(Errno::Perm));
+    flush_kick();
+}
+
+pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> Result<u32, Errno>, filer: &mut dyn FnMut(u32, &str, u32, &str, FileOp) -> Result<Vec<u8>, Errno>) {
+    struct Job { pid: u32, kind: u8, name: String, uid: u32, user: String, req: (u64, u64, u64, u64), group: u32, space: Option<SpaceId>, cr3: u64, prio: u8, nice: i8, tname: [u8; 16], data: Vec<u8> }
+    paging::pool_refill();
+    let mut jobs: Vec<Job> = Vec::new();
+    let user_bytes = |sp: &Space, ptr: u64, len: u64| -> Vec<u8> {
+        let mut v = Vec::new();
+        for i in 0..len { match sp.translate(ptr + i) { Some(a) => v.push(unsafe { *(a as *const u8) }), None => break } }
+        v
+    };
+    let mut pending: Vec<(u32, u64)> = Vec::new();
+    without_interrupts(|| {
+        let mut lock = SCHED.lock(); let s = &mut *lock;
+        for i in 0..MAX {
+            // Does the process have other live threads (which may be running on other CPUs)?
+            let multi = match s.tasks[i].as_ref() {
+                Some(t) if t.state == State::Grow && !t.taken && t.on == NONE => { let g = t.group; s.tasks.iter().flatten().filter(|o| o.group == g && o.state != State::Dead && !o.idle).count() > 1 }
+                _ => false,
+            };
+            let Some(t) = s.tasks[i].as_mut() else { continue };
+            if t.state != State::Grow || t.taken || t.on != NONE { continue; }
+            if only.is_some_and(|p| t.group != p) { continue; }
+            if quick && (matches!(t.svc, 2 | 3 | 11 | 20) || (t.svc == 4 && t.req.2 & sysabi::MAP_FILE != 0)) { continue; }
+            t.taken = true;
+            let (pid, uid, svc, req, req2) = (t.pid, t.uid, t.svc, t.req, t.req2);
+            let pages = req.0;
+            let top = USER_BASE + sysabi::HEAP_OFFSET + t.hbase;
+            match svc {
+                1 => {
+                    let mut freed = 0;
+                    if let Some(sp) = t.sp_mut(&mut s.spaces) {
+                        while freed < pages && sp.unmap_user(top + (t.heap - 1 - freed) * 4096) { freed += 1; }
+                    }
+                    t.heap -= freed;
+                    complete(t, &s.spaces, 0, 0, &[], if freed == pages { 0 } else { Errno::Fault.ret() });
+                }
+                11 => {
+                    // msync: copy the mapping now; the file is written after the lock is dropped.
+                    let entry = t.sp(&s.spaces).and_then(|sp| sp.files.iter().find(|(s, _, _)| *s == req.0).cloned());
+                    match entry {
+                        None => complete(t, &s.spaces, 0, 0, &[], Errno::Inval.ret()),
+                        Some((start, len, path)) => {
+                            let mut data = Vec::new();
+                            let whole = data.try_reserve(len as usize).is_ok() && t.sp(&s.spaces).is_some_and(|sp| (0..len).all(|k| match sp.translate(start + k) { Some(a) => { data.push(unsafe { *(a as *const u8) }); true } None => false }));
+                            if !whole { complete(t, &s.spaces, 0, 0, &[], Errno::Again.ret()); }
+                            else { jobs.push(Job { pid, kind: 11, name: path, uid, user: text(&t.user), req, group: t.group, space: None, cr3: 0, prio: 0, nice: 0, tname: t.name, data }); }
+                        }
+                    }
+                }
+                2 | 3 | 20 => {
+                    let (mut name, mut data) = (Vec::new(), Vec::new());
+                    if t.svc == 2 || t.svc == 20 { if let Some(sp) = t.sp(&s.spaces) { name = user_bytes(sp, t.req.0, t.req.1); if req2.1 > 0 { data = user_bytes(sp, req2.0, req2.1); } } }
+                    jobs.push(Job { pid: t.pid, kind: t.svc, name: String::from_utf8_lossy(&name).into_owned(), uid: t.uid, user: text(&t.user), req: t.req,
+                        group: t.group, space: t.space, cr3: t.cr3, prio: t.prio, nice: t.nice, tname: t.name, data });
+                }
+                4 if req.2 & sysabi::MAP_FILE != 0 => {
+                    let path = t.sp(&s.spaces).map(|sp| user_bytes(sp, req.3, req2.0)).unwrap_or_default();
+                    jobs.push(Job { pid, kind: 9, name: String::from_utf8_lossy(&path).into_owned(), uid, user: text(&t.user), req, group: t.group, space: None, cr3: 0, prio: 0, nice: 0, tname: t.name, data: Vec::new() });
+                }
+                4 => {
+                    // Anonymous pages are only counted when touched (demand paging); shared pages already exist.
+                    let (len, prot, flags, obj) = req;
+                    let pages = len.div_ceil(4096);
+                    let huge = flags & sysabi::MAP_HUGE != 0;
+                    let eager = flags & sysabi::MAP_POPULATE != 0 || huge;
+                    // Global commit accounting: lazy pages count too, so many untouched mappings cannot promise far more than exists.
+                    let may_wait = mem_may_wait(s, i);
+                    let room = if committed(s).saturating_add(pages) > commit_limit() { Room::Refused } else if eager { make_room_wait(s, pid, pages, may_wait) } else { Room::Ok };
+                    let Some(t) = s.tasks[i].as_mut() else { continue };
+                    if t.state == State::Dead { continue; }
+                    // Pages were taken from running programs: try again once the kernel task has freed them.
+                    if room == Room::Wait { t.taken = false; continue; }
+                    t.nowait = 0;
+                    let ret = if room == Room::Refused { Errno::NoMem.ret() } else if room == Room::SelfKilled { continue } else {
+                        let write = prot & 2 != 0;
+                        let r = if huge {
+                            match t.sp_mut(&mut s.spaces) { Some(sp) => sp.mmap_huge(pages / sysabi::HUGE_PAGES, write), None => Err(Errno::Fault) }
+                        } else if flags & sysabi::MAP_SHM != 0 {
+                            match crate::shm::attach(obj as u32, uid, pages) {
+                                Ok(frames) => match t.sp_mut(&mut s.spaces) { Some(sp) => sp.mmap_region(pages, write, paging::Kind::Shm(obj as u32), flags & sysabi::MAP_PRIVATE != 0, false, frames, req2.1), None => Err(Errno::Fault) },
+                                Err(e) => Err(e),
+                            }
+                        } else { match t.sp_mut(&mut s.spaces) { Some(sp) => sp.mmap_region(pages, write, paging::Kind::Anon, false, eager, Vec::new(), req2.1), None => Err(Errno::Fault) } };
+                        match r { Ok(va) => va, Err(e) => e.ret() }
+                    };
+                    complete(t, &s.spaces, 0, 0, &[], ret);
+                }
+                10 => {
+                    if let Some(sp) = t.sp_mut(&mut s.spaces) { sp.defer = multi; }
+                    let r = match t.sp_mut(&mut s.spaces) { Some(sp) => if multi { sp.pageout_limbo(req.0, req.1) } else { sp.pageout(req.0, req.1, req.2 & sysabi::PAGEOUT_FORCE != 0) }, None => Err(Errno::Fault) };
+                    let ret = match r { Ok(n) => n, Err(e) => e.ret() };
+                    if multi { pending.push((pid, ret)); } else { complete(t, &s.spaces, 0, 0, &[], ret); }
+                }
+                5 | 6 => {
+                    if let Some(sp) = t.sp_mut(&mut s.spaces) { sp.defer = multi; }
+                    let r = match t.sp_mut(&mut s.spaces) { Some(sp) => if svc == 5 { sp.munmap(req.0, req.1) } else { sp.protect(req.0, req.1, req.2 & sysabi::PROT_WRITE != 0, req.2 & sysabi::PROT_EXEC != 0) }, None => Err(Errno::Fault) };
+                    let ret = match r { Ok(()) => 0, Err(e) => e.ret() };
+                    // Other threads may hold translations of the changed pages: finish after a TLB shootdown.
+                    if multi { pending.push((pid, ret)); } else { complete(t, &s.spaces, 0, 0, &[], ret); }
+                }
+                7 | 8 => {
+                    let name = t.sp(&s.spaces).map(|sp| user_bytes(sp, req.0, req.1)).unwrap_or_default();
+                    let create = svc == 7 && req.3 & sysabi::SHM_CREATE != 0;
+                    let room = if create { make_room(s, pid, req.2) } else { Room::Ok };
+                    let Some(t) = s.tasks[i].as_mut() else { continue };
+                    if t.state == State::Dead { continue; }
+                    let ret = if room != Room::Ok { Errno::NoMem.ret() } else if svc == 7 {
+                        match crate::shm::open(uid, &name, req.2, req.3) { Ok(id) => id as u64, Err(e) => e.ret() }
+                    } else {
+                        match crate::shm::unlink(uid, &name) { Ok(()) => 0, Err(e) => e.ret() }
+                    };
+                    complete(t, &s.spaces, 0, 0, &[], ret);
+                }
+                _ => {
+                    // mem_grow: refuse only when no process can be ended to make room.
+                    let may_wait = mem_may_wait(s, i);
+                    let room = make_room_wait(s, pid, pages, may_wait);
+                    let Some(t) = s.tasks[i].as_mut() else { continue };
+                    if t.state == State::Dead { continue; }
+                    if room == Room::Wait { t.taken = false; continue; }
+                    t.nowait = 0;
+                    let base = top + t.heap * 4096;
+                    let mut done = 0;
+                    if room == Room::Ok {
+                        if let Some(sp) = t.sp_mut(&mut s.spaces) {
+                            while done < pages && sp.map_user(base + done * 4096, true, false).is_ok() { done += 1; }
+                        }
+                    }
+                    t.heap += done;
+                    let ret = if done == pages { base } else { Errno::NoMem.ret() };
+                    complete(t, &s.spaces, 0, 0, &[], ret);
+                }
+            }
+        }
+    });
+    if !pending.is_empty() {
+        // Every CPU drops its cached translations before the frames are freed and the callers go on.
+        let flushed = smp::shootdown();
+        without_interrupts(|| {
+            let mut lock = SCHED.lock(); let s = &mut *lock;
+            for (pid, ret) in pending {
+                let Some(t) = find(&mut s.tasks, pid) else { continue };
+                if let Some(sp) = t.sp_mut(&mut s.spaces) { if flushed { sp.flush_later(); sp.finish_limbo(); } sp.defer = false; }
+                if t.state == State::Grow { complete(t, &s.spaces, 0, 0, &[], ret); }
+            }
+        });
+    }
+    for mut j in jobs {
+        if j.kind == 11 {
+            let ret = match filer(j.pid, &j.name, j.uid, &j.user, FileOp::Write(&j.data)) { Ok(_) => j.data.len() as u64, Err(e) => e.ret() };
+            without_interrupts(|| { let mut lock = SCHED.lock(); let s = &mut *lock; if let Some(t) = find(&mut s.tasks, j.pid) { if t.state == State::Grow { complete(t, &s.spaces, 0, 0, &[], ret); } } });
+            continue;
+        }
+        if j.kind == 9 {
+            // A writable shared mapping changes the file's cached pages for everyone, so it needs the right to write.
+            let shared_write = j.req.2 & sysabi::MAP_SHARED != 0 && j.req.1 & 2 != 0;
+            let data = filer(j.pid, &j.name, j.uid, &j.user, if shared_write { FileOp::MapWrite } else { FileOp::Map });
+            let key = aurafs::normalize("/", &j.name);
+            without_interrupts(|| {
+                let mut lock = SCHED.lock(); let s = &mut *lock;
+                let Some(i) = s.tasks.iter().position(|t| t.as_ref().is_some_and(|t| t.pid == j.pid && !t.idle && t.state == State::Grow)) else { return };
+                let (len, prot) = (j.req.0, j.req.1);
+                let bytes = match data { Ok(b) if b.is_empty() => Err(Errno::Inval), Ok(b) if b.len() as u64 > sysabi::MAP_FILE_MAX_PAGES * 4096 => Err(Errno::TooBig), Ok(b) => Ok(b), Err(e) => Err(e) };
+                let ret = match bytes {
+                    Err(e) => e.ret(),
+                    Ok(b) => {
+                        let n = (b.len() as u64).min(len) as usize;
+                        let pages = (n as u64).div_ceil(4096);
+                        let shared = j.req.2 & sysabi::MAP_SHARED != 0;
+                        // A shared copy that exists already costs nothing new.
+                        let fresh = !shared || !crate::shm::file_shared(&key);
+                        let need = if shared { (b.len() as u64).div_ceil(4096) } else { pages };
+                        let room = if !fresh { Room::Ok } else if committed(s).saturating_add(need) > commit_limit() { Room::Refused } else { make_room(s, j.pid, need) };
+                        let Some(t) = s.tasks[i].as_mut() else { return };
+                        if t.state == State::Dead { return; }
+                        if room != Room::Ok { Errno::NoMem.ret() } else if shared {
+                            {
+                                match crate::shm::attach_file(if shared_write { Some(j.uid) } else { None }, &key, &b, pages) {
+                                    Err(e) => e.ret(),
+                                    Ok((id, frames)) => {
+                                        let got = frames.len() as u64;
+                                        match t.sp_mut(&mut s.spaces).map(|sp| (sp.mmap_region(got, prot & 2 != 0, paging::Kind::Shm(id), false, false, frames, 0), sp)) {
+                                            Some((Ok(va), sp)) => {
+                                                if !shared_write { sp.hold_readonly(va); }
+                                                let size = (b.len() as u64).min(got * 4096);
+                                                if j.req.2 & sysabi::MAP_WRITEBACK != 0 && sp.files.try_reserve(1).is_ok() { sp.files.push((va, size, j.name.clone())); }
+                                                va
+                                            }
+                                            Some((Err(e), _)) => e.ret(),
+                                            None => { crate::shm::detach(id); Errno::Fault.ret() }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            match t.sp_mut(&mut s.spaces).map(|sp| (sp.mmap_region(pages, true, paging::Kind::Anon, false, true, Vec::new(), 0), sp)) {
+                                Some((Ok(va), sp)) => {
+                                    // Page by page: the mapping's frames are not contiguous.
+                                    for (k, chunk) in b[..n].chunks(4096).enumerate() {
+                                        if let Some(a) = sp.translate_w(va + k as u64 * 4096) { unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), a as *mut u8, chunk.len()); } }
+                                    }
+                                    if prot & 2 == 0 { let _ = sp.mprotect(va, pages * 4096, false); }
+                                    if j.req.2 & sysabi::MAP_WRITEBACK != 0 && sp.files.try_reserve(1).is_ok() { sp.files.push((va, n as u64, j.name.clone())); }
+                                    va
+                                }
+                                Some((Err(e), _)) => e.ret(),
+                                None => Errno::Fault.ret(),
+                            }
+                        }
+                    }
+                };
+                if let Some(t) = s.tasks[i].as_mut() { if t.state == State::Grow { complete(t, &s.spaces, 0, 0, &[], ret); } }
+            });
+            continue;
+        }
+        let ret = if j.kind == 2 || j.kind == 20 {
+            let path = j.req.2 & sysabi::SPAWN_PATH != 0;
+            // A path is absolute and plain; the program's own name (the last part) follows the rules for names.
+            let base = if path { j.name.rsplit('/').next().unwrap_or("") } else { j.name.as_str() };
+            let plain = !path || (j.name.starts_with('/') && !j.name.split('/').any(|p| p == ".." || p == ".") && !j.name.contains("//"));
+            let ok = plain && !base.is_empty() && base != "aush" && base != "initd" && base.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || (path && c == b'.'));
+            // A port daemon is started by initd alone, by name, never exec'd into another process.
+            let port = INIT_PORTS.contains(&base);
+            if !ok { Errno::Inval.ret() } else if port && (path || j.kind == 20 || !is_init(j.pid) || !init_managed()) { Errno::Perm.ret() } else {
+                let image = if path {
+                    match filer(j.pid, &j.name, j.uid, &j.user, FileOp::Exec) {
+                        Ok(b) if b.len() as u64 > sysabi::SPAWN_FILE_MAX => Err(Errno::TooBig),
+                        Ok(b) => Ok(Some(b)),
+                        Err(e) => Err(e),
+                    }
+                } else { Ok(None) };
+                match image.and_then(|img| spawner(base, img.as_deref(), j.uid, &j.user)) {
+                    // exec: the new program's address space and first instruction move into the caller.
+                    Ok(pid) if j.kind == 20 => {
+                        match exec_into(j.pid, pid, core::mem::take(&mut j.data)) {
+                            true => { crate::serial::write_line(&format!("proc: pid {} now runs {}", j.pid, base)); continue; }
+                            false => Errno::Srch.ret(),
+                        }
+                    }
+                    Ok(pid) => {
+                        without_interrupts(|| {
+                            let mut lock = SCHED.lock(); let s = &mut *lock;
+                            // A child joins its parent's process group and session,
+                            // and keeps its system-call filter, so a restricted process cannot escape it by starting another.
+                            let (pg, sd, al, st, vl) = s.tasks.iter().flatten().find(|p| p.pid == j.pid).map_or((pid, pid, sysabi::ALLOW_ALL, false, None), |p| (p.pgid, p.sid, p.allow, p.strict, p.veil.clone()));
+                            // A child of an app runs on the app's behalf: the app's name and permissions, never more.
+                            let app = s.tasks.iter().flatten().find(|p| p.pid == j.pid && p.app).map(|p| (p.declared, p.appname));
+                            if let Some(c) = find(&mut s.tasks, pid) {
+                                if let Some((declared, name)) = app { c.declared = if c.app { c.declared & declared } else { declared }; c.app = true; c.appname = name; }
+                                // A service the kernel marked (a port daemon) keeps the priority it was given.
+                                if !c.service { c.prio = j.prio; c.nice = j.nice; }
+                                c.parent = j.pid; c.pgid = pg; c.sid = sd; c.allow = al & c.allow; c.strict = st || c.strict; if vl.is_some() { c.veil = vl; }
+                                c.args = core::mem::take(&mut j.data);
+                                // SPAWN_STOPPED: it waits for SIGCONT, so the parent can set its limits first.
+                                if j.req.2 & sysabi::SPAWN_STOPPED != 0 { c.stopped = true; }
+                            }
+                        });
+                        // SPAWN_HANDLE: the child's handle 0, given before its first instruction.
+                        if j.req.2 & sysabi::SPAWN_HANDLE != 0 { let _ = crate::chan::give(j.group, j.req.3 as u32, pid); }
+                        // The child was created held, so it starts only now, with all of the above in place.
+                        release(pid);
+                        pid as u64
+                    }
+                    Err(e) => e.ret(),
+                }
+            }
+        } else {
+            match make_thread(&j.tname, j.uid, &j.user, j.req, j.group, j.space, j.cr3, j.prio) {
+                Ok(pid) => {
+                    without_interrupts(|| if let Some(c) = find(&mut SCHED.lock().tasks, pid) { c.nice = j.nice; });
+                    pid as u64
+                }
+                Err(_) => Errno::NoMem.ret() }
+        };
+        without_interrupts(|| { let mut lock = SCHED.lock(); let s = &mut *lock; if let Some(t) = find(&mut s.tasks, j.pid) { if t.state == State::Grow { complete(t, &s.spaces, 0, 0, &[], ret); } } });
+    }
+}
+
+/// What the kernel task asks of the swap area on disk.
+pub enum SwapOp<'a> { Write(u32, &'a [u8]), Read(u32), Delete(u32) }
+
+/// Background memory work for the kernel task: reclaim above the high-water mark, write in-memory swap to
+/// sealed cluster files, fetch disk pages that programs are waiting for, and delete emptied clusters.
+pub fn serve_swap(swapper: &mut dyn FnMut(SwapOp) -> Result<Vec<u8>, ()>) {
+    use crate::swap;
+    let now = TICKS.load(Ordering::Relaxed);
+    // Reclaim in the background, so programs rarely have to do it themselves.
+    without_interrupts(|| { let mut lock = SCHED.lock(); let s = &mut *lock; if user_in_use(s) > HIGH_WATER { reclaim(s, 64, true); } });
+    // Pages taken from running processes: wait until every CPU has dropped its translation, then free them.
+    if swap::LIMBO.load(Ordering::Relaxed) > 0 {
+        // If a CPU does not answer, the pages stay in limbo and the next round tries again.
+        if smp::shootdown() {
+            without_interrupts(|| { let mut lock = SCHED.lock(); let s = &mut *lock; for t in s.tasks.iter_mut().flatten() { if let Some(sp) = t.own_mut(&mut s.spaces) { sp.finish_limbo(); } } swap::LIMBO.store(0, Ordering::Relaxed); });
+        }
+    }
+    // Pages programs are waiting for.
+    let mut reqs: Vec<(u32, u64, u32, u16)> = Vec::new();
+    without_interrupts(|| {
+        let mut lock = SCHED.lock(); let s = &mut *lock;
+        for t in s.tasks.iter_mut().flatten() {
+            if t.pagein == 0 { continue; }
+            let va = t.pagein;
+            match t.sp(&s.spaces).and_then(|sp| sp.disk_slot(va)) { Some((c, i)) => reqs.push((t.pid, va, c, i)), None => t.pagein = 0 }
+        }
+    });
+    reqs.sort_by_key(|r| r.2);
+    let mut cache: Option<(u32, Option<Vec<u8>>)> = None;
+    for (pid, va, c, i) in reqs {
+        if cache.as_ref().map(|x| x.0) != Some(c) {
+            let blob = swapper(SwapOp::Read(c)).ok();
+            if blob.is_some() { swap::DISK_READS.fetch_add(1, Ordering::Relaxed); }
+            cache = Some((c, blob));
+        }
+        let data = cache.as_ref().and_then(|(_, b)| b.as_ref()).and_then(|b| swap::decode_one(c, b, i));
+        without_interrupts(|| {
+            let mut lock = SCHED.lock(); let s = &mut *lock;
+            let Some(t) = s.tasks.iter_mut().flatten().find(|t| t.pid == pid && !t.idle) else { return };
+            let r = match (&data, t.sp_mut(&mut s.spaces)) {
+                (Some(d), Some(sp)) => sp.install_page(va, c, i, d),
+                (None, Some(sp)) => { sp.lose_page(va); 2 }
+                _ => 2,
+            };
+            if r != 0 { t.pagein = 0; }
+        });
+    }
+    // Move in-memory swap to disk.
+    if swap::spill_due(now) {
+        let mut batch: Vec<(u32, u64, Vec<u8>)> = Vec::new();
+        without_interrupts(|| {
+            let s = SCHED.lock();
+            for t in s.tasks.iter().flatten() {
+                if t.thread || batch.len() >= swap::CLUSTER_PAGES { continue; }
+                if let Some(sp) = t.own(&s.spaces) { for (va, d) in sp.ram_entries(swap::CLUSTER_PAGES - batch.len()) { batch.push((t.pid, va, d)); } }
+            }
+        });
+        if batch.len() >= 8 {
+            let id = swap::new_cluster();
+            let blob = { let refs: Vec<&[u8]> = batch.iter().map(|b| b.2.as_slice()).collect(); swap::encode(id, &refs) };
+            if swapper(SwapOp::Write(id, &blob)).is_ok() {
+                swap::DISK_WRITES.fetch_add(1, Ordering::Relaxed);
+                without_interrupts(|| {
+                    let mut lock = SCHED.lock(); let s = &mut *lock;
+                    let still: Vec<bool> = batch.iter().map(|(pid, va, d)| s.tasks.iter().flatten().find(|t| t.pid == *pid && !t.idle && !t.thread).and_then(|t| t.own(&s.spaces)).is_some_and(|sp| sp.ram_matches(*va, d))).collect();
+                    swap::register(id, still.iter().filter(|&&b| b).count() as u32);
+                    for (k, (pid, va, _)) in batch.iter().enumerate() {
+                        if !still[k] { continue; }
+                        if let Some(sp) = s.tasks.iter_mut().flatten().find(|t| t.pid == *pid && !t.idle && !t.thread).and_then(|t| t.own_mut(&mut s.spaces)) { sp.mark_disk(*va, id, k as u16); }
+                    }
+                });
+            } else { swap::disk_failed(now); }
+        }
+    }
+    for c in swap::take_dead() { let _ = swapper(SwapOp::Delete(c)); }
+}
+
+/// How much one hold of the scheduler lock copies, at most: a picture or a whole screen is copied in pieces,
+/// so other CPUs are not kept from scheduling (and this one from its interrupts) for the whole copy.
+pub(super) const COPY_CHUNK: usize = 64 * 1024;
+
+/// Copies `out.len()` bytes at `addr` out of process `pid`'s memory, a page at a time. False if the
+/// process is gone or a page is not mapped.
+pub fn peek(pid: u32, addr: u64, out: &mut [u8]) -> bool {
+    let mut done = 0;
+    while done < out.len() {
+        let end = (done + COPY_CHUNK).min(out.len());
+        let ok = without_interrupts(|| {
+            let mut lock = SCHED.lock(); let s = &mut *lock;
+            let Some(t) = find(&mut s.tasks, pid) else { return false };
+            if t.state == State::Dead { return false; }
+            let Some(sp) = t.sp(&s.spaces) else { return false };
+            while done < end {
+                let va = addr.wrapping_add(done as u64);
+                let n = ((4096 - (va & 0xFFF)) as usize).min(end - done);
+                let Some(pa) = sp.translate(va) else { return false };
+                unsafe { core::ptr::copy_nonoverlapping(pa as *const u8, out[done..].as_mut_ptr(), n) };
+                done += n;
+            }
+            true
+        });
+        if !ok { return false; }
+    }
+    true
+}
+
+/// Copies `data` into process `pid`'s memory at `addr`, a page at a time; every page must be mapped writable.
+pub fn poke(pid: u32, addr: u64, data: &[u8]) -> bool {
+    let mut done = 0;
+    while done < data.len() {
+        let end = (done + COPY_CHUNK).min(data.len());
+        let ok = without_interrupts(|| {
+            let mut lock = SCHED.lock(); let s = &mut *lock;
+            let Some(t) = find(&mut s.tasks, pid) else { return false };
+            if t.state == State::Dead { return false; }
+            let Some(sp) = t.sp(&s.spaces) else { return false };
+            while done < end {
+                let va = addr.wrapping_add(done as u64);
+                let n = ((4096 - (va & 0xFFF)) as usize).min(end - done);
+                let Some(pa) = sp.translate_w(va) else { return false };
+                unsafe { core::ptr::copy_nonoverlapping(data[done..].as_ptr(), pa as *mut u8, n) };
+                done += n;
+            }
+            true
+        });
+        if !ok { return false; }
+    }
+    true
+}
+
+/// Copies `len` bytes from process `from`'s memory at `src` straight into process `to`'s at `dst` (one copy,
+/// no kernel buffer). Every source page must be mapped, every destination page mapped writable.
+pub fn transfer(from: u32, src: u64, to: u32, dst: u64, len: usize) -> bool {
+    if from == to { return false; }
+    let mut done = 0;
+    while done < len {
+        let end = (done + COPY_CHUNK).min(len);
+        let ok = without_interrupts(|| {
+            let mut lock = SCHED.lock(); let s = &mut *lock;
+            while done < end {
+                let (sv, dv) = (src.wrapping_add(done as u64), dst.wrapping_add(done as u64));
+                let n = ((4096 - (sv & 0xFFF)) as usize).min((4096 - (dv & 0xFFF)) as usize).min(end - done);
+                let Some(t) = find(&mut s.tasks, from).filter(|t| t.state != State::Dead) else { return false };
+                let Some(sa) = t.sp(&s.spaces).and_then(|sp| sp.translate(sv)) else { return false };
+                let Some(t) = find(&mut s.tasks, to).filter(|t| t.state != State::Dead) else { return false };
+                let Some(da) = t.sp(&s.spaces).and_then(|sp| sp.translate_w(dv)) else { return false };
+                unsafe { core::ptr::copy_nonoverlapping(sa as *const u8, da as *mut u8, n) };
+                done += n;
+            }
+            true
+        });
+        if !ok { return false; }
+    }
+    COPIED.fetch_add(len as u64, Ordering::Relaxed);
+    true
+}
+
+/// Bytes moved by [`transfer`] (straight process-to-process copies).
+pub static COPIED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Raises the pages a process the kernel started may map (before it runs).
+pub fn set_map_limit(pid: u32, pages: u64) {
+    without_interrupts(|| { let mut lock = SCHED.lock(); let s = &mut *lock; if let Some(t) = find(&mut s.tasks, pid) { if let Some(sp) = t.sp_mut(&mut s.spaces) { sp.map_limit = pages; } } })
+}
+
+/// Output lines `(pid, uid, line)` from processes, plus exit notices for finished
+/// ones (which are then freed once no CPU can still be on their stack).
+/// Address spaces of ended drivers, kept until their devices' in-flight DMA has surely landed: (when parked,
+/// waiting for an unconfirmed IOMMU block, space).
+pub(super) static DMA_QUARANTINE: crate::klock::Mutex<Vec<(u64, bool, Space)>> = crate::klock::Mutex::new(Vec::new());
+
+/// How long a stopped driver's memory waits before reuse (ticks of 10 ms).
+pub(super) const DMA_QUARANTINE_TICKS: u64 = 5;
+
+/// Frees quarantined driver memory whose time is up. Runs on the kernel task, with no lock held.
+pub(super) fn release_quarantine(now: u64) {
+    let mut q = DMA_QUARANTINE.lock();
+    if q.is_empty() { return; }
+    let unsure_clear = !q.iter().any(|e| e.1) || crate::udrv::retry_blocks();
+    // Dropping a Space returns its frames; do it after the lock is let go.
+    let mut free = Vec::new();
+    let mut i = 0;
+    while i < q.len() {
+        if now >= q[i].0 + DMA_QUARANTINE_TICKS && (!q[i].1 || unsure_clear) { free.push(q.swap_remove(i)); } else { i += 1; }
+    }
+    drop(q);
+    drop(free);
+}
+
+/// Driver address spaces waiting in quarantine (for reports and tests).
+pub fn dma_quarantined() -> usize { DMA_QUARANTINE.lock().len() }

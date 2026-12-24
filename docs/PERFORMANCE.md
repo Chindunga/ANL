@@ -116,7 +116,7 @@ and these requests did not ring it. Each request therefore waited for a tick:
 | `service` | 10.2 ms | 1.5 ms (6.6x faster) |
 | `mmap` (map plus unmap) | 20.3 ms | 4.7 ms (4.3x) |
 
-Now a request rings the doorbell as it blocks (`ask_kernel` in `kernel/src/proc.rs`). The caller waits until
+Now a request rings the doorbell as it blocks (`ask_kernel` in `kernel/src/proc/scheduler.rs`). The caller waits until
 the request is served, so a program cannot ring the doorbell faster than the kernel answers. `schedbench`
 fairness, nice shares and wake-up latency are unchanged.
 

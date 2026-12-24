@@ -59,7 +59,7 @@ Limits: no exec of arbitrary files, no fork, no signals, threads cannot grow or 
 | --- | --- | --- | --- |
 | 0x91 | mmap | len, prot, flags, object, extra (hint must be 0) | address or errno |
 | 0x92 | munmap | address, length | 0 or errno |
-| 0x93 | mprotect | address, length, prot | 0 or errno |
+| 0x93 | mprotect | address, length, prot | 0 or errno; `Acces` for write on a shared file mapping opened for reading |
 | 0x94 | shm_open | name, length, pages, flags | object id or errno |
 | 0x95 | shm_unlink | name | 0 or errno |
 | 0x96 | mem_stat | selector (0 used, 1 budget, 2 mapped, 3 regions, 4 OOM kills, 5 faults, 6 shared pages, 7 heap free) | value |
@@ -873,7 +873,7 @@ and 13 to 15) count the interrupt and call `proc::nudge` for the owner (every ow
 send EOI; a PIC line is masked first and `LINE_HELD` remembers it. `SYS_SLEEP` calls `uirq::on_sleep`, which
 unmasks the held lines of the sleeping driver.
 
-Two changes in `proc.rs` make wake-ups reliable enough for long sleeps: a `nudge` that finds the task awake
+Two changes in `proc/scheduler.rs` make wake-ups reliable enough for long sleeps: a `nudge` that finds the task awake
 sets `Task::nudged`, and the next `sleep` returns at once; a `nudge` from an interrupt that cannot take the
 scheduler lock parks the pid (`NUDGE_PARKED`, eight slots), and the next `switch` on any CPU delivers it.
 

@@ -106,7 +106,7 @@ kernel heap left behind.
 | Exit during IPC, I/O, shared memory | Done: `exitstorm` (process suite) ends 48 children at random moments inside a channel with queued bytes and a handle in flight, a blocked pipe write, a shared object being written, and memory growth; user pages, shared pages and free kernel heap all come back (520 and 520 user pages, 28438 and 28437 free heap pages on 2026-12-22). Earlier: `faults`, `power-cut`, `shmkid` |
 | Process groups, sessions, orphans, zombies | QEMU tested (`sigtest`, `stopkid`; lost children reaped after 30 s) |
 | Per-CPU run queues and load balancing | Not changed: the measurements show even sharing up to 32 programs; one global queue under one lock |
-| Real-time guarantees and limits | Real-time tasks run first but get at most about 95% of a CPU (19 ticks in 20), so normal tasks are never starved (`kernel/src/proc.rs`; `rttest` checks both). No deadline guarantees: 10 ms ticks |
+| Real-time guarantees and limits | Real-time tasks run first but get at most about 95% of a CPU (19 ticks in 20), so normal tasks are never starved (`kernel/src/proc/scheduler.rs`; `rttest` checks both). No deadline guarantees: 10 ms ticks |
 
 Found and fixed with `schedbench`: a timer tick that found the scheduler lock busy (another CPU held it) was
 not charged to anyone. Two spinners were charged 33 ticks each for 1.5 s of running, under half of the real

@@ -37,7 +37,7 @@ holds that role yet.
 |---|---|---|---|---|
 | Boot and entry | `kernel/src/main.rs`, `arch/` (gdt, idt, pic, pe) | UEFI hand-off, KASLR relocation, kernel main loop, early console | UEFI, `paging`, `heap` | Kernel core (proposed) |
 | Memory | `paging.rs`, `heap.rs`, `swap.rs`, `shm.rs` | Page tables, W^X, hardened heap, compressed and disk swap, named shared memory | boot | Kernel core |
-| Processes and scheduling | `proc.rs`, `smp.rs` | Address spaces, threads, signals, nice and real-time classes, wait queues, CPU placement (APs plus CPU 0 when the kernel task dozes) | memory, `arch` | Kernel core |
+| Processes and scheduling | `proc.rs` (tasks, spawn, calls, status), `proc/` (`scheduler.rs`, `syscall.rs`, `signal.rs`, `futex.rs`, `memory.rs`), `smp.rs` | Address spaces, threads, signals, nice and real-time classes, wait queues, CPU placement (APs plus CPU 0 when the kernel task dozes) | memory, `arch` | Kernel core |
 | IPC | `chan.rs`, `fslock.rs` | Channels with handles, file locks, change watches | proc | Kernel core |
 | Driver brokers | `udrv.rs`, `uirq.rs`, `ublk.rs`, `uchr.rs`, `uusb.rs`, `usnd.rs`, `ups2.rs`, `drivers/nic.rs` | Give a signed ring-3 driver its BARs, DMA memory and interrupts; forward block, character, USB, sound, input and Ethernet traffic | proc, `iommu`, PCI | Drivers (proposed) |
 | Service ports | `udesk.rs`, `ufs.rs`, `pwrport.rs`, `drivers/stack.rs`, `player.rs` | Kernel side of desktopd, fsd, powerd, netd and the Player; versioned IPC (magic + version checks) | chan, shm | Per-service owner |
@@ -96,9 +96,10 @@ holds that role yet.
 
 ## Known structural debts
 
-- `main.rs` (3156 lines) and `proc.rs` (3587 lines) hold too many
-  responsibilities. `main.rs` still contains the kernel shell glue and many
-  test hooks. Split candidates are tracked in [RISKS.md](RISKS.md).
+- `main.rs` holds too many responsibilities: it still contains the kernel
+  shell glue and many test hooks. `proc.rs` was split on 2026-12-24 (see
+  above); its largest part is now the system-call gate, `proc/syscall.rs`.
+  Split candidates are tracked in [RISKS.md](RISKS.md).
 - Four legacy drivers stay in ring 0 (ATA PIO, COM1, scancode decoding, the
   Haswell probe). They are small and polling-only, but they are kernel code.
 - No subsystem has a named second maintainer or a code-owners file.

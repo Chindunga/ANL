@@ -5,7 +5,8 @@ records the rules the kernel relies on but the compiler does not check. Each
 rule names how it was verified. A change that breaks one of these rules is an
 S1 bug (see [RISKS.md](RISKS.md)).
 
-Audit started 2026-12-16. It covers `proc.rs`, `smp.rs`, `paging.rs`,
+Audit started 2026-12-16. It covers `proc.rs` (since split into
+`proc/`), `smp.rs`, `paging.rs`,
 `heap.rs`, `udrv.rs`, `uirq.rs`, `arch/idt.rs` and `arch/pic.rs`. Not yet
 audited: `chan.rs`, `shm.rs`, `swap.rs` internals, `video.rs`, the service
 ports.

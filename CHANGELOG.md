@@ -2,6 +2,8 @@
 
 ## Unreleased (after 0.11.0)
 
+- Kernel: `proc.rs` (4,200 lines) split into the scheduler, the system-call gate, signals, futexes and process memory (`kernel/src/proc/`), with what makes and lists processes left in `proc.rs`. Code moved, not changed; no ABI change.
+
 - USB: the xHCI driver missed the 3 s deadline of every driver resume and was restarted, since devd began matching USB devices (2026-12-22): it asked who drives each device while the kernel waited for it. As after S3, it now matches known devices itself during a resume.
 
 - Kernel: address spaces are owned by a table in the scheduler and borrowed through its lock, so the compiler now checks what only a rule did (risk R-16 closed). Two errors went with it: a crashed thread's report read its process's memory map without the lock, and a thread could be started in a process already ended. No ABI change.
