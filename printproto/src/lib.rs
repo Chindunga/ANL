@@ -1,0 +1,19 @@
+//! Network printing for AuroraOS: what `printd` uses to talk to a printer over the network.
+//!
+//! * [`uri`]: `ipp://host[:port]/path` printer addresses (port 631 when none is given).
+//! * [`ipp`]: IPP/1.1 messages (RFC 8010 encoding, RFC 8011 operations): Print-Job and
+//!   Get-Printer-Attributes requests, and responses read into their status and attributes.
+//! * [`http`]: the HTTP/1.1 POST that carries an IPP request, and the reading of the answer (a length, chunks or
+//!   up to the close).
+//!
+//! It does no I/O: `printd` sends the bytes on a connection and feeds back what arrives. Checked by the tests
+//! here and in QEMU against a printer written independently in Python (`scripts/ippprinter.py`).
+#![no_std]
+extern crate alloc;
+
+pub mod http;
+pub mod ipp;
+pub mod uri;
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,8 @@
+[package]
+name = "printproto"
+version = "0.1.0"
+edition = "2021"
+description = "Network printing for AuroraOS printd: IPP/1.1 requests and responses (RFC 8010, 8011) over HTTP/1.1, and ipp:// printer addresses; no_std + alloc"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
