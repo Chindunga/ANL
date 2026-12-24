@@ -462,7 +462,7 @@ fn start_storage(drivers: &mut udrv::Drivers, pci: &mut [drivers::pci::Dev], log
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 101] = [
+static PROGRAMS: [(&str, &[u8]); 102] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -556,6 +556,7 @@ static PROGRAMS: [(&str, &[u8]); 101] = [
     ("stopkid", include_bytes!("../../target/signed/stopkid")),
     ("argv", include_bytes!("../../target/signed/argv")),
     ("pitest", include_bytes!("../../target/signed/pitest")),
+    ("uaccess", include_bytes!("../../target/signed/uaccess")),
     ("sharetest", include_bytes!("../../target/signed/sharetest")),
     ("vmpolicy", include_bytes!("../../target/signed/vmpolicy")),
     ("rttest", include_bytes!("../../target/signed/rttest")),
@@ -825,7 +826,8 @@ impl Host for Kernel {
     }
     fn trace(&mut self, line: &str) { if TEST_SERIAL { serial::write_line(line); } }
     fn sessions(&self) -> Vec<(u32, String, usize)> {
-        PARKED.lock().iter().map(|(uid, name, _)| (*uid, name.clone(), proc::of_uid(*uid).len())).collect()
+        let list = PARKED.lock().clone(); // a leaf lock: not held while `proc` takes SCHED
+        list.into_iter().map(|(uid, name, _)| (uid, name, proc::of_uid(uid).len())).collect()
     }
     fn session_usage(&self, uid: u32) -> (u64, u64, u64) {
         let (_, pages, ms) = proc::uid_usage(uid);
@@ -1463,7 +1465,10 @@ impl Provider for Console {
         // A parked session whose shell has ended is gone (sign-in then locks its file key); its desktop is
         // reused if that person signs in again.
         self.parked_shells.retain(|p| proc::alive(p.1));
-        PARKED.lock().retain(|p| proc::alive(p.2));
+        // Two statements: a guard taken inside one lives until its end, and `alive` takes SCHED.
+        let pids: Vec<u32> = PARKED.lock().iter().map(|p| p.2).collect();
+        let ended: Vec<u32> = pids.into_iter().filter(|&p| !proc::alive(p)).collect();
+        PARKED.lock().retain(|p| !ended.contains(&p.2));
         sync_parked();
         // The keys of background sessions and of the person signed in so far survive the sign-in.
         self.s.keep_keys = self.parked_shells.iter().map(|p| p.0).chain(real.then_some(before)).collect();
@@ -1623,7 +1628,15 @@ fn write_crash_reports(s: &mut Sess) {
 /// `MSG_MAX` bytes: a `+` before each part that has more to follow, a `.` before the last. When logd's mailbox is
 /// full the rest waits for the next pass, from where it stopped.
 fn relay_service_log(logd: u32) {
-    let mut q = SVC_LOG.lock();
+    // A leaf lock: the lines are taken out, sent without it, and what logd had no room for goes back in front.
+    let mut q = core::mem::take(&mut *SVC_LOG.lock());
+    send_service_log(logd, &mut q);
+    if q.is_empty() { return; }
+    let mut now = SVC_LOG.lock();
+    q.append(&mut now);
+    *now = q;
+}
+fn send_service_log(logd: u32, q: &mut Vec<String>) {
     let room = sysabi::MSG_MAX - 1;
     while let Some(line) = q.first() {
         // At most 4 parts (logd's mailbox): longer lines are cut there.

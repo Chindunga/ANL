@@ -312,9 +312,9 @@ fn nic_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
     let ok = core::cell::Cell::new(false);
     proc::answer(pid, |sp| {
         if !is_nic || op != 0 || va % 4096 != 0 || !sp.dma_contains(va, BYTES as u64) { return (u64::MAX, None); }
-        let Some(base) = sp.translate(va) else { return (u64::MAX, None) };
+        let Some(base) = sp.translate_w(va) else { return (u64::MAX, None) };
         for i in 1..PAGES as u64 {
-            if sp.translate(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
+            if sp.translate_w(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
         }
         unsafe {
             let w = |o: usize, v: u32| core::ptr::write_volatile((base + o as u64) as *mut u32, v);
@@ -347,9 +347,9 @@ fn blk_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
     let ok = core::cell::Cell::new(false);
     proc::answer(pid, |sp| {
         if !is_blk || op != 0 || va % 4096 != 0 || !sp.dma_contains(va, BYTES as u64) { return (u64::MAX, None); }
-        let Some(base) = sp.translate(va) else { return (u64::MAX, None) };
+        let Some(base) = sp.translate_w(va) else { return (u64::MAX, None) };
         for i in 1..PAGES as u64 {
-            if sp.translate(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
+            if sp.translate_w(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
         }
         unsafe {
             core::ptr::write_bytes(base as *mut u8, 0, HEADER_BYTES);
@@ -384,9 +384,9 @@ fn snd_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
     let ok = core::cell::Cell::new(false);
     proc::answer(pid, |sp| {
         if !is_snd || op != 0 || va % 4096 != 0 || !sp.dma_contains(va, BYTES as u64) { return (u64::MAX, None); }
-        let Some(base) = sp.translate(va) else { return (u64::MAX, None) };
+        let Some(base) = sp.translate_w(va) else { return (u64::MAX, None) };
         for i in 1..PAGES as u64 {
-            if sp.translate(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
+            if sp.translate_w(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
         }
         unsafe {
             core::ptr::write_bytes(base as *mut u8, 0, HEADER_BYTES);
@@ -460,7 +460,7 @@ fn sensor_register(pid: u32, va: u64, log: &mut dyn FnMut(String)) {
     let ok = core::cell::Cell::new(false);
     proc::answer(pid, |sp| {
         if !is_sensor || va % 4096 != 0 || !sp.dma_contains(va, BYTES as u64) { return (u64::MAX, None); }
-        let Some(base) = sp.translate(va) else { return (u64::MAX, None) };
+        let Some(base) = sp.translate_w(va) else { return (u64::MAX, None) };
         unsafe {
             core::ptr::write_bytes(base as *mut u8, 0, BYTES);
             core::ptr::write_volatile((base + O_MAGIC as u64) as *mut u32, MAGIC);
@@ -480,9 +480,9 @@ fn chr_register(pid: u32, va: u64, log: &mut dyn FnMut(String)) {
     let ok = core::cell::Cell::new(false);
     proc::answer(pid, |sp| {
         if !is_chr || va % 4096 != 0 || !sp.dma_contains(va, BYTES as u64) { return (u64::MAX, None); }
-        let Some(base) = sp.translate(va) else { return (u64::MAX, None) };
+        let Some(base) = sp.translate_w(va) else { return (u64::MAX, None) };
         for i in 1..PAGES as u64 {
-            if sp.translate(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
+            if sp.translate_w(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
         }
         unsafe {
             core::ptr::write_bytes(base as *mut u8, 0, BYTES);
@@ -506,9 +506,9 @@ fn usb_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
     let ok = core::cell::Cell::new(false);
     proc::answer(pid, |sp| {
         if !is_usb || op != 0 || va % 4096 != 0 || !sp.dma_contains(va, BYTES as u64) { return (u64::MAX, None); }
-        let Some(base) = sp.translate(va) else { return (u64::MAX, None) };
+        let Some(base) = sp.translate_w(va) else { return (u64::MAX, None) };
         for i in 1..PAGES as u64 {
-            if sp.translate(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
+            if sp.translate_w(va + i * 4096) != Some(base + i * 4096) { return (u64::MAX, None); }
         }
         unsafe {
             core::ptr::write_bytes(base as *mut u8, 0, BYTES);
@@ -817,7 +817,7 @@ impl History {
 
 /// The running drivers. Global so a storage request can bring a dead storage driver back itself:
 /// every disk request runs on the kernel's main loop, which would otherwise wait on its own restart.
-static LIST: crate::klock::Mutex<Vec<Running>> = crate::klock::Mutex::new(Vec::new());
+static LIST: crate::klock::Mutex<Vec<Running>> = crate::klock::outer(Vec::new());
 static TOPOLOGY: crate::klock::Mutex<Option<crate::intel_media::Topology>> = crate::klock::Mutex::new(None);
 
 pub struct Drivers { pub media: Option<String>, pub installed: Vec<String>,
@@ -1346,6 +1346,8 @@ pub fn pm_round(step: Step, timeout_ms: u64) -> (Handshake, Vec<String>) {
             muted[i] = *pid;
         }
     }
+    // Before the request can be seen.
+    if step == Step::Resume { for (_, _, bdf) in &members { crate::uusb::match_alone(*bdf); } }
     { let mut pm = PM.lock(); pm.round = Some(h); pm.muted = muted; }
     // The request is posted; wake the drivers so they ask for it now rather than after their idle sleep.
     for (pid, _, _) in &members { proc::nudge(*pid); }

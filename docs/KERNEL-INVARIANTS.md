@@ -21,7 +21,7 @@ Take locks only in this order (left before right). A lock not listed is a
 leaf: hold no other lock while it is held.
 
 ```
-LIST (udrv, kernel task only)
+LIST (udrv), PORT (pwrport), IO (ublk)   kernel task only
   └─ SCHED (proc)
        ├─ GRANTS (udrv)
        ├─ FRAMES / POOL / RAM (paging)
@@ -40,6 +40,22 @@ PICS (pic) – leaf, interrupts off
   under SCHED. Verified: all 12 `LIST.lock()` sites are kernel-task paths, and
   `is_driver` is called only from the main loop (`main.rs`).
   **Do not take `LIST` from the syscall gate or an interrupt.**
+- **pwrport PORT → SCHED.** Power decisions call `proc` with the port held.
+  Only the kernel task takes it; the syscall gate's side is `SHARED`, a leaf.
+- **ublk IO → SCHED.** A gate, not a data lock: one disk request at a time,
+  held while the driver works. It is only ever tried, so nobody spins on it.
+- **Every other lock is a leaf, and SCHED is never waited for under one.**
+  Copy what is needed, let go, call `proc`, take the lock again, and check
+  that the same process is still there (pid and takeover count) before storing
+  a result. Fixed 2026-12-24: `speechport`, `printport`, `acpisvc`, the
+  service-log relay, drop grants (`surface.rs`) and the parked-session list
+  called `proc` with their own lock held.
+- **Checked at run time** in test images since 2026-12-24: the locks above are
+  made with `klock::outer`, SCHED with `klock::sched`, all others with
+  `Mutex::new`. Waiting for SCHED with a leaf held logs `lockcheck:` with both
+  places, once per pair, and `cpu` counts it ("scheduler lock taken under a
+  leaf lock N"). Every QEMU suite in `qemu-test.py` fails on such a line. The
+  check sees only paths a test runs, and only the order against SCHED.
 - **Everything → heap.** Any code may allocate with any lock held. So the
   heap code must take no other lock and never call out. Verified: `heap.rs`
   calls nothing outside itself.
@@ -91,6 +107,25 @@ record the new process.
   syscall gate.
 - Byte-at-a-time translation in `copy_in`/`copy_out` is correct but slow.
   Translating per page is a safe optimisation.
+
+- **Invariant U-1:** the kernel writes to user memory only where the program
+  itself may write. Every write goes through `user_buffer(.., true)` and then
+  `translate_w`, which needs the writable bit at every level; `translate`
+  checks only that the page is present and the program's. The one exception is
+  the ELF loader's `copy_in`, which fills a new space before it first runs.
+- **Fixed 2026-12-24 (futexes):** `FUTEX_LOCK_PI` and `FUTEX_UNLOCK_PI` used
+  `translate` and then wrote the lock word. A program could so change its
+  read-only pages, the clock page every process shares, and a shared object it
+  had mapped read-only or copy-on-write. `futex_word` now does both steps.
+- **Fixed 2026-12-24 (`mprotect`):** a `MAP_SHARED` file mapping opened for
+  reading could be made writable with `mprotect`, and then written: the pages
+  are the page cache every process sees. Such a region is now marked
+  (`Vma.readonly`) and `mprotect` answers `Acces`.
+- Sweep of 2026-12-24: every other system call that writes a result already
+  used the writable check. The driver mailboxes, whose pages must also be the
+  driver's own DMA memory, now use `translate_w` too. Verified by `uaccess`
+  (every such call given a read-only page) and `filemap`, in the `uaccess`
+  and process suites; both failed on the old kernel.
 
 ## 3. Address-space aliasing
 

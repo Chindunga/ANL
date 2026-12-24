@@ -82,9 +82,12 @@ static GRANTS: crate::klock::Mutex<Vec<(u32, String, u64)>> = crate::klock::Mute
 /// out go here.
 pub fn drop_grant(pid: u32, path: &str, take: bool) -> bool {
     let now = crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10;
+    // GRANTS is a leaf lock, and `alive` takes SCHED: ask first.
+    let pids: Vec<u32> = x86_64::instructions::interrupts::without_interrupts(|| GRANTS.lock().iter().map(|x| x.0).collect());
+    let ended: Vec<u32> = pids.into_iter().filter(|&p| !proc::alive(p)).collect();
     x86_64::instructions::interrupts::without_interrupts(|| {
         let mut g = GRANTS.lock();
-        g.retain(|x| x.2 > now && proc::alive(x.0));
+        g.retain(|x| x.2 > now && !ended.contains(&x.0));
         let Some(k) = g.iter().position(|x| x.0 == pid && x.1 == path) else { return false };
         if take { g.remove(k); GRANTS_USED.fetch_add(1, Ordering::Relaxed); }
         true

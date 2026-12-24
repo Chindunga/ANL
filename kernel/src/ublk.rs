@@ -28,8 +28,9 @@ const LONG_TIMEOUT_TICKS: u64 = 3000;
 const RECOVER_TICKS: u64 = 1500;
 
 enum Attempt { Done(Result<(), FsError>), Lost(u32) }
-/// One request at a time across all user-mode disks (each controller has one request slot).
-static IO: crate::klock::Mutex<()> = crate::klock::Mutex::new(());
+/// One request at a time across all user-mode disks (each controller has one request slot). A gate held while the
+/// driver works, so SCHED is taken under it; it is only ever tried, never waited for (KERNEL-INVARIANTS.md §1).
+static IO: crate::klock::Mutex<()> = crate::klock::outer(());
 /// Failed requests logged so far (the first 16 are).
 static FAILS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 

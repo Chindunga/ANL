@@ -148,7 +148,9 @@ static NOTES: crate::klock::Mutex<Vec<(bool, String)>> = crate::klock::Mutex::ne
 const POLICY_PER_SEC: u32 = 16;
 const NOTES_PER_SEC: u32 = 2;
 
-static PORT: crate::klock::Mutex<Port> = crate::klock::Mutex::new(Port {
+/// Taken by the kernel task only and never under SCHED (the gate's side is `SHARED`), so it may be held across
+/// calls into `proc` (docs/KERNEL-INVARIANTS.md §1).
+static PORT: crate::klock::Mutex<Port> = crate::klock::outer(Port {
     pid: 0, ctl: 0, ev_wr: 0, out_rd: 0, status_seq: 0, restarts: 0, ended_at: 0, token: 0, sleep: None, requested: None,
     input_seen: 0, input_sent_at: 0, minute: u64::MAX, clock_at: 0, schedule: None, schedule_at: 0, clients_at: 0, sleeps: 0, late: 0,
     last: String::new(), version: 0, backlog: VecDeque::new(), window_at: 0, policy_in_window: 0, notes_in_window: 0, policy_requests: 0, policy_refused: 0,

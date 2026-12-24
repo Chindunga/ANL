@@ -189,12 +189,15 @@ impl Host {
     }
 }
 
+/// Before a resume: the devices found again were there before, so the driver matches them itself, without waiting
+/// for an answer the kernel gives only from its loop (it waits for the driver before that runs again). `matching`
+/// tells the driver about devd again on the loop's next pass.
+pub fn match_alone(bdf: (u8, u8, u8)) { let _ = crate::udrv::usb_with(bdf, |u, _, _| wr32(u, O_DEVD, 0)); }
+
 /// After wake from sleep: the driver sets its controller up again.
 pub fn resume(bdf: (u8, u8, u8)) {
     crate::udrv::usb_with(bdf, |u, b, _| {
-        // The devices found again were there before sleep: the driver matches them itself, without waiting for
-        // an answer the kernel gives only from its loop (it waits for the controller before that runs again).
-        wr32(u, O_DEVD, 0);
+        wr32(u, O_DEVD, 0); // as in `match_alone`
         wr32(u, O_EPOCH, rd32(u, O_EPOCH).wrapping_add(1));
         wr32(b, crate::proc::sysabi::blk::O_EPOCH, rd32(b, crate::proc::sysabi::blk::O_EPOCH).wrapping_add(1));
     });

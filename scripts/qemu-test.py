@@ -138,6 +138,8 @@ class Qemu:
         self.mon("quit", 0.5); self.p.wait(30)
         if (k := self.keys_dropped()): print(f"  QEMU dropped {k} keyboard event(s) in {self.tag}: its USB keyboard queue was full")
         import shutil; shutil.copy(SER, f"target/serial-{self.tag}.log")
+        # Test images log every break of the kernel's lock order (KERNEL-INVARIANTS.md §1) once per place.
+        for l in sorted(set(re.findall(r"lockcheck: [^\n]*", log()))): failures.append(f"{self.tag}: {l}")
 
 ALICE_PIN = "1111"
 def signin(q, pin=None, who="alice"):
@@ -2109,6 +2111,8 @@ def process_smoke():
         for pat in [r"pitest: owner class 0 -> 1 while", r"pitest: handed over 1, class after unlock 0",
                     r"pitest: unlock by a non-owner refused", r"pitest: count 3000 of 3000"]:
             require(pat, n)
+        # Writes through a user pointer need a page the program may write (KERNEL-INVARIANTS.md U-1).
+        check_uaccess(q)
         # ABI 1.5: nice values and the real-time class, first as the user, then as the admin.
         n = q.mark(); q.run("run rttest"); require(r"rttest: done", n)
         for pat in [r"rttest: running as a user", r"rttest: nice raised to 5, was 0", r"rttest: nice 20 refused", r"rttest: nice of initd refused",
@@ -4967,6 +4971,44 @@ def wifi_smoke():
         ap_log.close()
     print("".join(open("target/wifiap.log").readlines()[:30]))
 
+UACCESS = ["page made read-only", "read", "msg_recv", "getrandom", "args", "wait", "power status", "chan_create", "pipe_create", "thread stack",
+           "call reply", "chan_read", "the refused message was not lost", "sock_accept", "lock on a read-only page refused",
+           "unlock on a read-only page refused", "wait on a read-only page allowed", "lock on the program's constants refused",
+           "lock on the kernel's clock page refused", "lock through the read-only side refused", "lock through the writable side",
+           "unlock through the read-only side refused", "unlock through the writable side", "lock on a copy-on-write page stays private",
+           "lock on an untouched page"]
+
+
+def check_uaccess(q):
+    """The kernel writes to user memory only where the program may (KERNEL-INVARIANTS.md U-1)."""
+    n = q.mark(); q.run("run uaccess")
+    if not wait_for(r"uaccess: done|uaccess: [^\n]*BAD: ", n, 60): failures.append("uaccess: did not finish")
+    text = log()[n:]
+    for w in UACCESS:
+        if not re.search(rf"uaccess: {re.escape(w)} ok", text): failures.append(f"uaccess: {w}")
+    n = q.mark(); q.run("run filemap")
+    if not wait_for(r"filemap: done", n, 90): failures.append("filemap: did not finish")
+    text = log()[n:]
+    if "filemap: a read-only shared mapping cannot be made writable ok" not in text: failures.append("filemap: a read-only shared mapping was made writable")
+    for bad in re.findall(r"filemap: [^\n]*\bBAD\b", text): failures.append(bad)
+
+
+def uaccess_smoke():
+    disk = "target/uaccess-root.img"
+    with open(disk, "wb") as image: image.truncate(32 * 1024 * 1024)
+    q = Qemu("uaccess", DISK=disk)
+    try:
+        if not wait_for(r"frame: [^\n]*locked=true", 0, 240): raise RuntimeError("uaccess: no lock screen")
+        q.home(); signin(q)
+        n = q.mark(); q.click(300, 300); wait_for(r"wm: focus Terminal", n)
+        check_uaccess(q)
+        n = q.mark(); q.run("run pitest", r"pitest: done|pitest: thread failed")
+        if not re.search(r"pitest: count 3000 of 3000", log()[n:]): failures.append("pitest: count")
+        q.run("cpu", r"out:   scheduler lock taken under a leaf lock 0\b")
+    finally:
+        q.quit()
+
+
 def print_smoke():
     """Network printing: printd (IPP over HTTP, the printproto crate) against a printer written apart from it
     (scripts/ippprinter.py), over QEMU user networking (the host is 10.0.2.2)."""
@@ -5061,6 +5103,10 @@ def print_smoke():
         plog.close()
     print("".join(open("target/ippprinter.log").readlines()[:20]))
 
+if os.environ.get("ONLY") == "uaccess":
+    uaccess_smoke()
+    print("FAILURES:", failures) if failures else print("UACCESS SMOKE PASSED")
+    sys.exit(1 if failures else 0)
 if os.environ.get("ONLY") == "print":
     print_smoke()
     print_limits(); print("FAILURES:", failures) if failures else print("PRINT SMOKE PASSED")
@@ -6240,6 +6286,10 @@ elif int(m_sd.group(2)) != 0:
 m_lk = re.search(r"out:   CPU 0 lent with a spin lock held (\d+)", log())
 if m_lk and m_lk.group(1) != "0":
     failures.append(f"lockcheck: CPU 0 lent {m_lk.group(1)} time(s) with a spin lock held")
+# Lock order (test images): SCHED is never waited for with a leaf lock held.
+m_lo = re.search(r"out:   scheduler lock taken under a leaf lock (\d+)", log())
+if not m_lo or m_lo.group(1) != "0":
+    failures.append(f"lockcheck: SCHED taken under a leaf lock: {re.findall(r'lockcheck: SCHED taken at [^\n]*', log())[:3] or 'not reported'}")
 # Damage: by now Terminal has redrawn many times. Some frames must have presented only part of the screen,
 # and desktopd's check (test images) must not have found a change outside what a frame reported.
 partial_frames = [m for m in re.finditer(r"frame: [^\n]*\(\d+ ms, (\d+) rect\(s\), (\d+) kpx(?:, \d+ us)?\)", log()) if int(m.group(2)) < 1024]

@@ -27,8 +27,13 @@ const CARD_PAGES: usize = crate::usnd::CARD_PAGES;
 
 fn now_ms() -> u64 { crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10 }
 
+/// The lock rule: `PORT` is a leaf (docs/KERNEL-INVARIANTS.md §1). `say` and `poll` copy what they need, let go,
+/// call `proc` (which takes the scheduler lock), and store the result only if the same daemon is still there.
+#[derive(Clone, Copy)]
 struct Port {
     pid: u32,
+    /// Counts takeovers: a result for an earlier `speechd` is dropped, even if the pid were the same.
+    gen: u64,
     ctl: u64,
     ring: u64,
     /// Bytes taken from the ring.
@@ -47,9 +52,14 @@ struct Port {
     first_noted: bool,
 }
 
-static PORT: crate::klock::Mutex<Port> = crate::klock::Mutex::new(Port {
-    pid: 0, ctl: 0, ring: 0, rd: 0, seq: 0, found: true, playing: false, tail: false, held_noted: false, said: 0, pages: 0, first_noted: false,
-});
+impl Port {
+    const fn none(gen: u64) -> Port {
+        Port { pid: 0, gen, ctl: 0, ring: 0, rd: 0, seq: 0, found: true, playing: false, tail: false, held_noted: false, said: 0, pages: 0, first_noted: false }
+    }
+    fn same(&self, o: &Port) -> bool { self.pid == o.pid && self.gen == o.gen }
+}
+
+static PORT: crate::klock::Mutex<Port> = crate::klock::Mutex::new(Port::none(0));
 /// A `speechd` initd started that the main loop has not taken over yet (0: none).
 static PENDING: AtomicU32 = AtomicU32::new(0);
 
@@ -112,9 +122,12 @@ fn handshake(pid: u32) -> Result<(u64, u64), String> {
 
 /// Something for the reader to say. Dropped when `speechd` is not running (the caption still shows it).
 pub fn say(text: &str) {
-    let mut p = PORT.lock();
-    if p.pid == 0 { return; }
-    p.seq = p.seq.wrapping_add(1).max(1);
+    let p = {
+        let mut p = PORT.lock();
+        if p.pid == 0 { return; }
+        p.seq = p.seq.wrapping_add(1).max(1);
+        *p
+    };
     let mut m = alloc::vec::Vec::with_capacity(5 + ipc::TEXT_MAX);
     m.push(ipc::MSG_SAY);
     m.extend_from_slice(&p.seq.to_le_bytes());
@@ -122,12 +135,15 @@ pub fn say(text: &str) {
     let mut end = text.len().min(ipc::TEXT_MAX);
     while !text.is_char_boundary(end) { end -= 1; }
     m.extend_from_slice(&text.as_bytes()[..end]);
-    if proc::kernel_send(p.pid, &m) {
-        p.found = false;
-        p.said += 1;
-        // Test images log what was passed on (the reader's lines are logged there too), for the voice check.
-        if crate::TEST_SERIAL { serial::write_line(&format!("speech: say {}", &text[..end])); }
+    if !proc::kernel_send(p.pid, &m) { return; }
+    {
+        let mut now = PORT.lock();
+        if !now.same(&p) { return; }
+        now.found = false;
+        now.said += 1;
     }
+    // Test images log what was passed on (the reader's lines are logged there too), for the voice check.
+    if crate::TEST_SERIAL { serial::write_line(&format!("speech: say {}", &text[..end])); }
 }
 
 /// One pass of the main loop: takes over a `speechd` initd started, passes its log lines on, and moves its sound
@@ -138,8 +154,7 @@ pub fn poll(hda: Option<&mut Hda>, player: bool) {
         PENDING.store(0, Ordering::Relaxed);
         match handshake(pending) {
             Ok((ctl, ring)) => {
-                let mut p = PORT.lock();
-                *p = Port { pid: pending, ctl, ring, rd: 0, seq: 0, found: true, playing: false, tail: false, held_noted: false, said: 0, pages: 0, first_noted: false };
+                { let mut p = PORT.lock(); *p = Port { pid: pending, ctl, ring, ..Port::none(p.gen + 1) }; }
                 serial::write_line(&format!("[ ok ] speech: speechd (pid {}, uid {}, console/memory/messages only) started by initd; the screen reader speaks", pending, SPEECH_UID));
             }
             Err(e) => {
@@ -148,16 +163,31 @@ pub fn poll(hda: Option<&mut Hda>, player: bool) {
             }
         }
     }
-    let mut p = PORT.lock();
-    if p.pid == 0 { return; }
-    let (pid, ctl) = (p.pid, p.ctl);
+    let old = *PORT.lock();
+    if old.pid == 0 { return; }
+    let pid = old.pid;
     if !proc::alive(pid) {
         serial::write_line(&format!("[warn] speech: speechd (pid {}) ended; initd decides whether it starts again", pid));
-        if p.playing { if let Some(h) = hda { h.stop(); } }
-        *p = Port { pid: 0, ctl: 0, ring: 0, rd: 0, seq: 0, found: true, playing: false, tail: false, held_noted: false, said: 0, pages: 0, first_noted: false };
+        if old.playing { if let Some(h) = hda { h.stop(); } }
+        let mut p = PORT.lock();
+        if p.same(&old) { *p = Port::none(old.gen); }
         return;
     }
     for l in proc::take_lines(pid) { serial::write_line(&l); }
+    let mut p = old;
+    move_sound(&mut p, hda, player);
+    let mut now = PORT.lock();
+    if !now.same(&old) { return; }
+    // What `say` changed meanwhile stays: its announcement has not been looked for yet.
+    if now.seq != old.seq { p.found = now.found; }
+    p.seq = now.seq;
+    p.said = now.said;
+    *now = p;
+}
+
+/// Moves `speechd`'s new sound to the card, on a copy of the port (no lock held).
+fn move_sound(p: &mut Port, hda: Option<&mut Hda>, player: bool) {
+    let (pid, ctl) = (p.pid, p.ctl);
     let (Some(wr), Some(seq), Some(at), Some(idle)) = (get64(pid, ctl, offset_of!(ipc::Ctl, ring_wr)), get32(pid, ctl, offset_of!(ipc::Ctl, say_seq)),
         get64(pid, ctl, offset_of!(ipc::Ctl, say_at)), get32(pid, ctl, offset_of!(ipc::Ctl, idle))) else { return };
     let Some(h) = hda else { p.rd = wr; let rd = p.rd; let _ = proc::poke(pid, ctl + offset_of!(ipc::Ctl, ring_rd) as u64, &rd.to_le_bytes()); return };

@@ -189,7 +189,7 @@ struct Sched {
     /// `wait` still finds them, as long as the parent lives.
     exits: Vec<(u32, u32, i64)>,
 }
-static SCHED: crate::klock::Mutex<Sched> = crate::klock::Mutex::new(Sched {
+static SCHED: crate::klock::Mutex<Sched> = crate::klock::sched(Sched {
     tasks: [const { None }; MAX], cur: [0; MAXCPU], idle: [usize::MAX; MAXCPU],
     next_pid: 2, switches: 0, trace: [(0, 0, 0, 0); SWITCH_TRACE], trace_at: 0, busy: [0; MAXCPU], quiet: [0; MAXCPU], load: [0; MAXCPU], load_ready: [false; MAXCPU],
     rt_credit: [100; MAXCPU], vclock: [0; MAXCPU], aged: [u64::MAX; MAXCPU],
@@ -1869,7 +1869,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             match op {
                 sysabi::FUTEX_WAIT => {
                     if addr & 3 != 0 { f.rax = Errno::Inval.ret(); return rsp; }
-                    let Some(a) = s.tasks[cur].as_ref().unwrap().sp().and_then(|sp| sp.translate(addr)) else { f.rax = Errno::Fault.ret(); return rsp; };
+                    let Some(a) = s.tasks[cur].as_mut().unwrap().sp_mut().and_then(|sp| futex_word(sp, addr, false)) else { f.rax = Errno::Fault.ret(); return rsp; };
                     if unsafe { *(a as *const u32) } != val as u32 || to == 0 { f.rax = Errno::Again.ret(); return rsp; }
                     let until = if to == sysabi::WAIT_FOREVER { u64::MAX } else { TICKS.load(Ordering::Relaxed).saturating_add(to.div_ceil(10).max(1)) };
                     let t = s.tasks[cur].as_mut().unwrap();
@@ -1894,7 +1894,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                 }
                 sysabi::FUTEX_LOCK_PI => {
                     if addr & 3 != 0 { f.rax = Errno::Inval.ret(); return rsp; }
-                    let Some(a) = s.tasks[cur].as_ref().unwrap().sp().and_then(|sp| sp.translate(addr)) else { f.rax = Errno::Fault.ret(); return rsp; };
+                    let Some(a) = s.tasks[cur].as_mut().unwrap().sp_mut().and_then(|sp| futex_word(sp, addr, true)) else { f.rax = Errno::Fault.ret(); return rsp; };
                     let w = unsafe { &*(a as *const AtomicU32) };
                     let me = pid as u32 & sysabi::FUTEX_TID_MASK;
                     let owner = loop {
@@ -1921,7 +1921,7 @@ extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                 }
                 sysabi::FUTEX_UNLOCK_PI => {
                     if addr & 3 != 0 { f.rax = Errno::Inval.ret(); return rsp; }
-                    let Some(a) = s.tasks[cur].as_ref().unwrap().sp().and_then(|sp| sp.translate(addr)) else { f.rax = Errno::Fault.ret(); return rsp; };
+                    let Some(a) = s.tasks[cur].as_mut().unwrap().sp_mut().and_then(|sp| futex_word(sp, addr, true)) else { f.rax = Errno::Fault.ret(); return rsp; };
                     let w = unsafe { &*(a as *const AtomicU32) };
                     let me = pid as u32 & sysabi::FUTEX_TID_MASK;
                     if w.load(Ordering::SeqCst) & sysabi::FUTEX_TID_MASK != me { f.rax = Errno::Perm.ret(); return rsp; }
@@ -2268,6 +2268,12 @@ fn wake_chan(s: &mut Sched, chan: u32) {
         if let State::ChanWait(_) = t.state { if t.cwait.contains(&chan) { restart_wait(t); } }
     }
 }
+/// Kernel address of the futex word at `addr` (4-byte aligned, so it lies in one page). With `write`, the program
+/// itself must be able to write there: a copy-on-write page is copied first, and a read-only one is refused.
+fn futex_word(sp: &mut Space, addr: u64, write: bool) -> Option<u64> {
+    if !sp.user_buffer(addr, 4, write) { return None; }
+    if write { sp.translate_w(addr) } else { sp.translate(addr) }
+}
 /// Copies `len` bytes in from user space (the caller checked the range).
 fn user_copy(sp: &Space, ptr: u64, len: u64) -> Option<Vec<u8>> {
     let mut v = Vec::new();
@@ -2582,6 +2588,8 @@ pub fn user_fault_code(f: &mut x86_64::structures::idt::InterruptStackFrame, kin
 }
 
 // ---------------------------------------------------------------- ELF loader
+/// Fills a program's pages before it first runs. The one place that writes through `translate`: code pages are
+/// never mapped writable, and the space is new, so nothing in it is shared or chosen by a running program.
 fn copy_in(sp: &Space, va: u64, data: &[u8]) -> Result<(), &'static str> {
     let mut i = 0;
     while i < data.len() {
@@ -2928,6 +2936,7 @@ fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn FnMut(&str,
                                         let got = frames.len() as u64;
                                         match t.sp_mut().map(|sp| (sp.mmap_region(got, prot & 2 != 0, paging::Kind::Shm(id), false, false, frames, 0), sp)) {
                                             Some((Ok(va), sp)) => {
+                                                if !shared_write { sp.hold_readonly(va); }
                                                 let size = (b.len() as u64).min(got * 4096);
                                                 if j.req.2 & sysabi::MAP_WRITEBACK != 0 && sp.files.try_reserve(1).is_ok() { sp.files.push((va, size, j.name.clone())); }
                                                 va

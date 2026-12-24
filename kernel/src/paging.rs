@@ -225,7 +225,9 @@ pub struct Space { pub root: u64, pages: Vec<u64>, tables: Vec<u64>, dma: Vec<(u
 pub enum Kind { Anon, Shm(u32), Guard, Huge }
 /// One mapped region: pages are filled on first touch (anonymous), or mapped at once (shared objects).
 #[derive(Clone, Copy, Debug)]
-pub struct Vma { pub start: u64, pub pages: u64, pub write: bool, pub kind: Kind, pub cow: bool, pub exec: bool }
+pub struct Vma { pub start: u64, pub pages: u64, pub write: bool, pub kind: Kind, pub cow: bool, pub exec: bool,
+    /// A shared file its process may only read: `mprotect` cannot make it writable.
+    pub readonly: bool }
 impl Vma { fn end(&self) -> u64 { self.start + self.pages * 4096 } }
 /// Leaf permission bits for a user page: writable or executable, never both (W^X).
 fn user_bits(write: bool, exec: bool) -> u64 { if write { RW | NX() } else if exec { 0 } else { NX() } }
@@ -572,7 +574,7 @@ impl Space {
     pub fn regions(&self) -> usize { self.vmas.iter().filter(|v| v.kind != Kind::Guard).count() }
     /// Marks one unmapped page as a stack guard so a fault there is reported as an overflow.
     pub fn add_guard(&mut self, va: u64) {
-        if self.vmas.try_reserve(1).is_ok() { self.vmas.push(Vma { start: va, pages: 1, write: false, kind: Kind::Guard, cow: false, exec: false }); self.vmas.sort_unstable_by_key(|v| v.start); }
+        if self.vmas.try_reserve(1).is_ok() { self.vmas.push(Vma { start: va, pages: 1, write: false, kind: Kind::Guard, cow: false, exec: false, readonly: false }); self.vmas.sort_unstable_by_key(|v| v.start); }
     }
     pub fn is_guard(&self, va: u64) -> bool { self.vma_at(va).is_some_and(|v| v.kind == Kind::Guard) }
     fn find_gap(&self, total: u64) -> Option<u64> {
@@ -615,7 +617,7 @@ impl Space {
         let Some(reserve_pages) = usize::try_from(new_mapped).ok().and_then(|n| n.checked_add(1)) else { return fail(kind, Errno::NoMem) };
         if self.vmas.try_reserve(3).is_err() || self.pages.try_reserve(reserve_pages).is_err() { return fail(kind, Errno::NoMem); }
         for i in 0..pages { if let Err(e) = self.leaf_slot(va.checked_add(i.checked_mul(4096).ok_or(Errno::Inval)?).ok_or(Errno::Inval)?, true) { return fail(kind, e); } }
-        let mk = |start, pages, kind, write, cow| Vma { start, pages, write, kind, cow, exec: false };
+        let mk = |start, pages, kind, write, cow| Vma { start, pages, write, kind, cow, exec: false, readonly: false };
         self.vmas.push(mk(start, 1, Kind::Guard, false, false));
         self.vmas.push(mk(va, pages, kind, write, cow));
         self.vmas.push(mk(region_end, 1, Kind::Guard, false, false));
@@ -635,6 +637,8 @@ impl Space {
         }
         Ok(va)
     }
+    /// Marks the region starting at `va` as one that can never become writable (its file was opened for reading).
+    pub fn hold_readonly(&mut self, va: u64) { if let Some(v) = self.vmas.iter_mut().find(|v| v.start == va) { v.readonly = true; } }
     /// Checks that `[addr, end)` lies in mmap regions (never guards) and covers shared regions whole.
     fn range_ok(&self, addr: u64, end: u64) -> bool {
         let mut p = addr;
@@ -745,6 +749,7 @@ impl Space {
         let rounded = len.div_ceil(4096).checked_mul(4096).ok_or(Errno::Inval)?;
         let end = addr.checked_add(rounded).ok_or(Errno::Inval)?;
         if !self.range_ok(addr, end) { return Err(Errno::Inval); }
+        if write && self.vmas.iter().any(|v| v.readonly && v.start < end && v.end() > addr) { return Err(Errno::Acces); }
         if exec {
             let mut p = addr;
             while p < end { let v = self.vma_at(p).unwrap(); if v.kind != Kind::Anon || v.cow { return Err(Errno::Inval); } p = v.end().min(end); }
@@ -875,7 +880,7 @@ impl Space {
             *self.pd_slot(va.checked_add(u64::try_from(i).map_err(|_| Errno::Inval)?.checked_mul(HUGE_BYTES).ok_or(Errno::Inval)?).ok_or(Errno::Inval)?, false).unwrap() = f | P | US | PS | NX() | if write { RW } else { 0 };
             self.huge.push(*f);
         }
-        let mk = |start, pages, kind, write| Vma { start, pages, write, kind, cow: false, exec: false };
+        let mk = |start, pages, kind, write| Vma { start, pages, write, kind, cow: false, exec: false, readonly: false };
         self.vmas.push(mk(va - 4096, 1, Kind::Guard, false));
         self.vmas.push(mk(va, pages, Kind::Huge, write));
         self.vmas.push(mk(region_end, 1, Kind::Guard, false));

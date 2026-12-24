@@ -136,6 +136,15 @@ fn main() -> i32 {
             // The last mapping is gone, so the cached copy is gone too: a new mapping reads the file again.
             if let Ok(m2) = mmap_file_shared(path, 4096, false, false) {
                 ok("a new shared mapping reads the file again", (0..8).all(|i| unsafe { m2.add(i).read() } == b"UNMAPPED"[i]) && unsafe { m2.add(64).read() } != b'k');
+                // It was opened for reading only: it cannot be made writable afterwards.
+                let raised = mprotect(m2, 4096, true);
+                ok("a read-only shared mapping cannot be made writable", raised == Err(Errno::Acces));
+                if raised.is_ok() {
+                    unsafe { m2.write_volatile(b'!'); }
+                    let n = call_text(0x13, &[path], &mut back);
+                    ok("the file is safe from a mapping made for reading", !core::str::from_utf8(&back[..n]).unwrap_or("").contains("!NMAPPED"));
+                }
+                ok("protecting it read-only again is allowed", mprotect(m2, 4096, false).is_ok());
                 let _ = munmap(m2, 4096);
             }
             // A writable mapping that is only read is not written back (the kernel logs that it skipped it).

@@ -276,9 +276,12 @@ pub fn line(l: &str) {
     }
 }
 
-fn stop(s: &mut Svc, why: &str) {
-    if s.pid != 0 && proc::alive(s.pid) { let _ = proc::end(s.pid, 0, true); }
+/// Ends `acpid` (pid `pid`) and notes why. `SVC` is a leaf lock: not held while `proc` is called.
+fn stop(pid: u32, why: &str) {
+    if pid != 0 && proc::alive(pid) { let _ = proc::end(pid, 0, true); }
     serial::write_line(&format!("[warn] acpi: acpid {}", why));
+    let mut s = SVC.lock();
+    if s.pid != pid { return; }
     s.pid = 0;
     s.phase = Phase::Off;
     s.pending.clear();
@@ -315,25 +318,34 @@ pub fn poll(acpi: Option<&crate::drivers::acpi::Acpi>) {
     let pid = SVC.lock().pid;
     if pid != 0 { for l in proc::take_lines(pid) { line(&l); } }
     let now = now_ms();
-    let mut restart = false;
-    {
+    // Decided under the lock, done after it: `proc` takes the scheduler lock.
+    enum Act { None, Stop(&'static str), Refresh, Restart }
+    let alive = pid != 0 && proc::alive(pid);
+    let managed = proc::init_managed();
+    let act = {
         let mut s = SVC.lock();
-        match s.phase {
-            Phase::Waiting(_) if !proc::alive(s.pid) => stop(&mut s, "ended"),
-            Phase::Waiting(since) if now.saturating_sub(since) > ipc::ANSWER_MS => stop(&mut s, "did not answer in time (AML stuck?); ended"),
-            Phase::Idle(_) if !proc::alive(s.pid) => stop(&mut s, "ended"),
-            Phase::Idle(at) if now.saturating_sub(at) >= ipc::REFRESH_MS => {
-                if proc::kernel_send(s.pid, &[ipc::MSG_REFRESH]) { s.phase = Phase::Waiting(now); } else { stop(&mut s, "did not take a refresh"); }
-            }
+        if s.pid != pid { Act::None } else { match s.phase {
+            Phase::Waiting(_) | Phase::Idle(_) if !alive => Act::Stop("ended"),
+            Phase::Waiting(since) if now.saturating_sub(since) > ipc::ANSWER_MS => Act::Stop("did not answer in time (AML stuck?); ended"),
+            Phase::Idle(at) if now.saturating_sub(at) >= ipc::REFRESH_MS => Act::Refresh,
             // It was running and ended: start it again a refresh period later, a limited number of times.
             // Where initd runs it restarts acpid by its unit's policy; the kernel does not.
-            Phase::Off if !proc::init_managed() && s.down_at != 0 && s.restarts < MAX_RESTARTS && now.saturating_sub(s.down_at) >= ipc::REFRESH_MS => {
+            Phase::Off if !managed && s.down_at != 0 && s.restarts < MAX_RESTARTS && now.saturating_sub(s.down_at) >= ipc::REFRESH_MS => {
                 s.restarts += 1;
                 s.down_at = 0;
-                restart = true;
+                Act::Restart
             }
-            _ => {}
+            _ => Act::None,
+        } }
+    };
+    let restart = matches!(act, Act::Restart);
+    match act {
+        Act::Stop(why) => stop(pid, why),
+        Act::Refresh => {
+            if proc::kernel_send(pid, &[ipc::MSG_REFRESH]) { let mut s = SVC.lock(); if s.pid == pid { s.phase = Phase::Waiting(now); } }
+            else { stop(pid, "did not take a refresh"); }
         }
+        Act::Restart | Act::None => {}
     }
     if restart {
         if let Some(a) = acpi.filter(|a| !a.aml.is_empty()) {

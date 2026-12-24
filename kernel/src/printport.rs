@@ -29,8 +29,12 @@ fn now_ms() -> u64 { crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10 }
 
 struct Post { seq: u32, kind: u32, text: String, doc: Vec<u8> }
 
+/// The lock rule: `PORT` is a leaf (docs/KERNEL-INVARIANTS.md §1). `poll` copies what it needs, lets go, calls
+/// `proc` (which takes the scheduler lock), and stores the result only if the same daemon is still there.
 struct Port {
     pid: u32,
+    /// Counts takeovers: a result for an earlier `printd` is dropped, even if the pid were the same.
+    life: u64,
     ctl: u64,
     buf: u64,
     /// The last number given to a request, and the last one written to `printd`.
@@ -41,7 +45,7 @@ struct Port {
     status: String,
 }
 
-static PORT: crate::klock::Mutex<Port> = crate::klock::Mutex::new(Port { pid: 0, ctl: 0, buf: 0, next: 0, written: 0, outbox: VecDeque::new(), gen: 0, status: String::new() });
+static PORT: crate::klock::Mutex<Port> = crate::klock::Mutex::new(Port { pid: 0, life: 0, ctl: 0, buf: 0, next: 0, written: 0, outbox: VecDeque::new(), gen: 0, status: String::new() });
 /// A `printd` initd started that the main loop has not taken over yet (0: none).
 static PENDING: AtomicU32 = AtomicU32::new(0);
 
@@ -143,9 +147,11 @@ pub fn poll() {
         PENDING.store(0, Ordering::Relaxed);
         match handshake(pending) {
             Ok((ctl, buf)) => {
-                let mut p = PORT.lock();
-                let next = p.next;
-                *p = Port { pid: pending, ctl, buf, next, written: 0, outbox: VecDeque::new(), gen: 0, status: String::new() };
+                {
+                    let mut p = PORT.lock();
+                    let (next, life) = (p.next, p.life + 1);
+                    *p = Port { pid: pending, life, ctl, buf, next, written: 0, outbox: VecDeque::new(), gen: 0, status: String::new() };
+                }
                 serial::write_line(&format!("[ ok ] print: printd (pid {}, uid {}, console/memory/messages/network only) started by initd; network printers can be used", pending, PRINT_UID));
             }
             Err(e) => {
@@ -154,41 +160,46 @@ pub fn poll() {
             }
         }
     }
-    let mut p = PORT.lock();
-    if p.pid == 0 { return; }
-    let (pid, ctl) = (p.pid, p.ctl);
+    let (pid, life, ctl, buf, written, gen) = { let p = PORT.lock(); (p.pid, p.life, p.ctl, p.buf, p.written, p.gen) };
+    if pid == 0 { return; }
+    // The port as it is now, if it still belongs to the daemon looked at above.
+    let same = || Some(PORT.lock()).filter(|p| p.pid == pid && p.life == life);
     if !proc::alive(pid) {
-        serial::write_line(&format!("[warn] print: printd (pid {}) ended; its queue is lost, {} request(s) here dropped; initd decides whether it starts again", pid, p.outbox.len()));
+        let Some(mut p) = same() else { return };
+        let dropped = p.outbox.len();
         let next = p.next;
-        *p = Port { pid: 0, ctl: 0, buf: 0, next, written: 0, outbox: VecDeque::new(), gen: 0, status: String::new() };
+        *p = Port { pid: 0, life, ctl: 0, buf: 0, next, written: 0, outbox: VecDeque::new(), gen: 0, status: String::new() };
+        drop(p);
+        serial::write_line(&format!("[warn] print: printd (pid {}) ended; its queue is lost, {} request(s) here dropped; initd decides whether it starts again", pid, dropped));
         return;
     }
     for l in proc::take_lines(pid) { serial::write_line(&l); }
     let taken = get32(pid, ctl, offset_of!(ipc::Ctl, taken_seq)).unwrap_or(u32::MAX);
-    if taken == p.written {
-        if let Some(post) = p.outbox.pop_front() {
-            let ok = (post.doc.is_empty() || proc::poke(pid, p.buf, &post.doc))
+    if taken == written {
+        let post = same().and_then(|mut p| p.outbox.pop_front());
+        if let Some(post) = post {
+            let ok = (post.doc.is_empty() || proc::poke(pid, buf, &post.doc))
                 && put32(pid, ctl, offset_of!(ipc::Ctl, post_kind), post.kind)
                 && put32(pid, ctl, offset_of!(ipc::Ctl, post_len), post.doc.len() as u32)
                 && put32(pid, ctl, offset_of!(ipc::Ctl, post_text_len), post.text.len() as u32)
                 && proc::poke(pid, ctl + offset_of!(ipc::Ctl, post_text) as u64, post.text.as_bytes());
             core::sync::atomic::fence(Ordering::SeqCst);
             if ok && put32(pid, ctl, offset_of!(ipc::Ctl, post_seq), post.seq) {
-                p.written = post.seq;
+                if let Some(mut p) = same() { p.written = post.seq; }
                 let _ = proc::kernel_send(pid, &[ipc::MSG_POST]);
             } else {
                 serial::write_line(&format!("[fail] print: request {} could not be handed to printd", post.seq));
             }
         }
     }
-    let gen = get32(pid, ctl, offset_of!(ipc::Ctl, status_gen)).unwrap_or(0);
-    if gen != p.gen {
+    let new = get32(pid, ctl, offset_of!(ipc::Ctl, status_gen)).unwrap_or(0);
+    if new != gen {
         let n = (get32(pid, ctl, offset_of!(ipc::Ctl, status_len)).unwrap_or(0) as usize).min(ipc::STATUS_BYTES);
         let mut b = alloc::vec![0u8; n];
         if proc::peek(pid, ctl + offset_of!(ipc::Ctl, status) as u64, &mut b) {
             // Printable text only: it comes from a process.
-            p.status = b.iter().map(|&c| if c == b'\n' || (0x20..0x7F).contains(&c) { c as char } else { '?' }).collect();
-            p.gen = gen;
+            let text = b.iter().map(|&c| if c == b'\n' || (0x20..0x7F).contains(&c) { c as char } else { '?' }).collect();
+            if let Some(mut p) = same() { p.status = text; p.gen = new; }
         }
     }
 }
