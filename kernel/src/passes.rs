@@ -74,10 +74,13 @@ fn network_up(con: &mut Console) {
         } }
         net.net_dirty = false;
     }
-    // Remembered Wi-Fi networks: told to netd when it starts.
+    // Remembered Wi-Fi networks: told to netd now if it was here before the adapter, else when it is taken over.
     if let Ok(text) = con.s.fs.read_file(&Cred::KERNEL, drivers::stack::WIFI_FILE) {
         let n = net.wifi_load(&String::from_utf8_lossy(&text));
         serial::write_line(&format!("[ ok ] wifi: {} remembered network(s) loaded from {}", n, drivers::stack::WIFI_FILE));
+        if n > 0 && net.service().is_some() {
+            if let Err(e) = net.wifi_tell() { serial::write_line(&format!("[warn] net: the remembered Wi-Fi networks did not reach netd: {}", e)); }
+        }
     }
     con.s.host.hw.nic = Some(net);
 }
