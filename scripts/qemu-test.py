@@ -2351,6 +2351,7 @@ def services_smoke():
             raise RuntimeError("reloaded initd reused pid 1")
         require(r"initd\[" + new + r"\]: supervising as uid 901", n); require(r"echoc\[\d+\]: reply \"echo: hello\"", n)
         n = q.mark(); q.run("services", r"initd\s+running\s+pid " + new + r", 0 restart")
+        time.sleep(1.5)  # logd gathers a burst for 250 ms before it writes
         n = q.mark(); q.run("read /var/log/services.log", r"stopped for reload")
         require(r"out: \d{4}-\d\d-\d\d \d\d:\d\d \[ ok \] initd: service manager started as pid 1 ", n)
         # logd owns the file: the kernel handed it these lines (also those from before it started and while it

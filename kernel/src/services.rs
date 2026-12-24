@@ -123,9 +123,17 @@ pub(crate) fn write_crash_reports(s: &mut Sess) {
 /// `MSG_MAX` bytes: a `+` before each part that has more to follow, a `.` before the last. When logd's mailbox is
 /// full the rest waits for the next pass, from where it stopped.
 pub(crate) fn relay_service_log(logd: u32) {
+    // logd's mailbox takes two messages at a time. After a burst (a reload logs some 300 lines) the file would lag
+    // seconds behind at two a pass, so the kernel task follows logd, which reads on another CPU, for up to 2 ms.
+    let until = video::pace::now_us() + 2_000;
     // A leaf lock: the lines are taken out, sent without it, and what logd had no room for goes back in front.
     let mut q = core::mem::take(&mut *SVC_LOG.lock());
     send_service_log(logd, &mut q);
+    while !q.is_empty() && smp::online() > 1 && video::pace::now_us() < until {
+        proc::flush_kick();
+        for _ in 0..200 { core::hint::spin_loop(); }
+        send_service_log(logd, &mut q);
+    }
     if q.is_empty() { return; }
     let mut now = SVC_LOG.lock();
     q.append(&mut now);

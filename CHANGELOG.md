@@ -2,6 +2,7 @@
 
 ## Unreleased (after 0.11.0)
 
+- Services log: after a burst (`services reload` logs some 300 lines) `/var/log/services.log` lagged seconds behind, and a crash then would have lost those lines. The kernel now hands them to `logd` as fast as it reads them.
 - Kernel: page frames, DMA buffers, huge pages, IOMMU domains and device interrupts are owned values that go back by themselves (`owned.rs`). Two faults went with it: after an unconfirmed IOMMU setup no driver could ever start on that device again, and a page that could be neither swapped nor mapped back was lost.
 - Kernel: `main.rs` (4,600 lines) split. It now holds only the boot order (600 lines); programs, services, displays, storage, calls and the console have their own files. The event loop is one page that names its phases (`evloop.rs`). Services no longer draw: what they have for a person goes into an outbox that the desktop's side shows (`passes.rs`, `desk.rs`). No ABI change.
 - Printing: a hostile printer could crash `printd` with a chunk size that wraps, or with thousands of interim answers, and could fill its memory with an answer that never ends. All three are refused now.
