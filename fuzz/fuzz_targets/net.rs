@@ -22,6 +22,7 @@ fuzz_target!(|data: &[u8]| {
     }
     for (k, f) in fw.flows() { let _ = filter::Firewall::flow_words(k, f, now); }
     let _ = (x509::names(data), x509::p256_key(data), x509::certificates(data));
+    if let Some(k) = x509::rsa_key(data) { let _ = k.verify_pss::<sha2::Sha256>(&[7; 32], &data[data.len().saturating_sub(256)..]); }
     if let Ok(t) = core::str::from_utf8(data) {
         let _ = ndp::parse_ip6(t);
         // Rules that were read are written the way they are read.

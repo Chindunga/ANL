@@ -1006,6 +1006,10 @@ checksum = "63fa2238e662d3d3c1a71168b3278f23422cf9bf76f6943ee6b1c2581d74eb5c"
 [[package]]
 name = "netproto"
 version = "0.1.0"
+dependencies = [
+ "crypto-bigint 0.7.12",
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "num-conv"

@@ -6,4 +6,6 @@ extern crate alloc;
 pub mod dns;
 pub mod filter;
 pub mod ndp;
+#[cfg(any(test, feature = "rsa"))]
+pub mod rsa;
 pub mod x509;

@@ -38,10 +38,8 @@ pub fn names(cert: &[u8]) -> Option<(&[u8], &[u8])> {
     (fields[0].0 == 0x02 && fields[1].0 == 0x30 && issuer.0 == 0x30 && fields[3].0 == 0x30 && subject.0 == 0x30).then_some((issuer.1, subject.1))
 }
 
-/// The public key of a certificate, if it is a P-256 one: the uncompressed point (0x04, x, y).
-pub fn p256_key(cert: &[u8]) -> Option<[u8; 65]> {
-    /// `SEQUENCE { id-ecPublicKey, prime256v1 }` (RFC 5480).
-    const P256: [u8; 21] = [0x30, 0x13, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+/// The contents of a certificate's SubjectPublicKeyInfo.
+fn key_info(cert: &[u8]) -> Option<&[u8]> {
     let (t, _, c) = element(cert)?;
     if t != 0x30 { return None; }
     let (t, _, mut tbs) = element(c)?;
@@ -50,13 +48,35 @@ pub fn p256_key(cert: &[u8]) -> Option<[u8; 65]> {
     // serial, signature algorithm, issuer, validity, subject; the key comes next.
     for _ in 0..5 { let (_, whole, _) = element(tbs)?; tbs = &tbs[whole.len()..]; }
     let (t, _, spki) = element(tbs)?;
-    if t != 0x30 { return None; }
-    let point = spki.strip_prefix(&P256)?;
-    let (t, _, bits) = element(point)?;
-    // A BIT STRING with no unused bits.
+    (t == 0x30).then_some(spki)
+}
+
+/// The bytes of a BIT STRING at the start of `b`, if it has no unused bits.
+fn bit_string(b: &[u8]) -> Option<&[u8]> {
+    let (t, _, bits) = element(b)?;
     if t != 0x03 || bits.first() != Some(&0) { return None; }
-    let key: [u8; 65] = bits[1..].try_into().ok()?;
+    Some(&bits[1..])
+}
+
+/// The public key of a certificate, if it is a P-256 one: the uncompressed point (0x04, x, y).
+pub fn p256_key(cert: &[u8]) -> Option<[u8; 65]> {
+    /// `SEQUENCE { id-ecPublicKey, prime256v1 }` (RFC 5480).
+    const P256: [u8; 21] = [0x30, 0x13, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+    let key: [u8; 65] = bit_string(key_info(cert)?.strip_prefix(&P256)?)?.try_into().ok()?;
     (key[0] == 0x04).then_some(key)
+}
+
+/// The public key of a certificate, if it is an RSA one this system uses (see [`crate::rsa::Key::new`]).
+#[cfg(any(test, feature = "rsa"))]
+pub fn rsa_key(cert: &[u8]) -> Option<crate::rsa::Key> {
+    /// `SEQUENCE { rsaEncryption, NULL }` (RFC 3279).
+    const RSA: [u8; 15] = [0x30, 0x0D, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01, 0x05, 0x00];
+    let (t, _, key) = element(bit_string(key_info(cert)?.strip_prefix(&RSA)?)?)?;
+    let (tn, whole, n) = element(key)?;
+    let (te, _, e) = element(&key[whole.len()..])?;
+    // Two positive INTEGERs.
+    if t != 0x30 || tn != 0x02 || te != 0x02 || n.first()? & 0x80 != 0 || e.first()? & 0x80 != 0 { return None; }
+    crate::rsa::Key::new(n, e)
 }
 
 fn b64(c: u8) -> Option<u32> {
@@ -126,6 +146,11 @@ mod tests {
         let mut d = CA_DER.to_vec();
         d[at + 7] = 6;
         assert_eq!(p256_key(&d), None);
+        // RSA and P-256 are not taken for one another.
+        let r = include_bytes!("../testdata/rsa2048.der");
+        assert!(rsa_key(r).is_some() && p256_key(r).is_none() && rsa_key(CA_DER).is_none());
+        for n in 0..r.len() { assert_eq!(rsa_key(&r[..n]), None); }
+        for i in 0..r.len() { for x in [0, 1, 0x7F, 0x80, 0xFF] { let mut d = r.to_vec(); d[i] = x; let _ = rsa_key(&d); } }
     }
 
     #[test]

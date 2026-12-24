@@ -8,3 +8,5 @@
 - `untrusted.pem` / `untrusted.key`: a self-signed certificate for the same name, served on port 8444, which no
   trust store holds: the client must refuse it.
 - `serve.py`: the host's TLS 1.3 server: `serve.py <port> <cert> <key> <folder>` serves the folder over HTTPS.
+- `printer-rsa.pem` / `printer-rsa.key`: a self-signed RSA certificate (2048 bits) for the encrypted printer of the
+  `print` suite.

@@ -5046,7 +5046,7 @@ def print_smoke():
     plog = open("target/ippprinter.log", "w")
     printer = subprocess.Popen([sys.executable, "-I", "scripts/ippprinter.py", "47631", jobs, "900"], stdout=plog, stderr=subprocess.STDOUT, text=True)
     mlog = open("target/mdnsprinters.log", "w")
-    announcer = subprocess.Popen([sys.executable, "-I", "scripts/mdnsprinters.py", "47631", "900"], stdout=mlog, stderr=subprocess.STDOUT, text=True)
+    announcer = subprocess.Popen([sys.executable, "-I", "scripts/mdnsprinters.py", "47631", "47632", "900"], stdout=mlog, stderr=subprocess.STDOUT, text=True)
     def tls_printer(cert):
         """An ipps:// printer on port 47632 with that certificate (scripts/testdata/tls)."""
         d = "scripts/testdata/tls/"
@@ -5132,12 +5132,13 @@ def print_smoke():
         # forged answer and a name that loops show nowhere.
         n = q.mark(); q.run("print found", r"out:   nothing yet; `print find` looks for printers")
         n = q.mark(); q.run("print find", r"out: [^\n]*looking for printers on the network")
-        require(r"\[ ok \] print: the search found 2 printer\(s\)", n, 20)
+        require(r"\[ ok \] print: the search found 3 printer\(s\)", n, 20)
         n = q.mark(); q.run("print found", r"out: [^\n]*Printers on the network")
         require(r"out:   found 1: Attic \(2. floor\)  ipp://attic.local:47631/ipp/busy", n, 5)
         require(r"out:   found 2: Aurora Test Printer  \(AuroraOS test printer\)  ipp://aurora-printer.local:47631/ipp/print", n, 5)
+        require(r"out:   found 3: Strongroom  \(AuroraOS test printer\)  ipps://strongroom.local:47632/ipp/print", n, 5)
         if re.search(r"[Ff]orged", log()): failures.append("print: an answer to another question was believed")
-        if not printer_said(r"mdns: asked _ipp._tcp.local PTR, Attic \(2. floor\)._ipp._tcp.local SRV, [^\n]*TXT", by="mdnsprinters"):
+        if not printer_said(r"mdns: asked _ipp._tcp.local PTR, _ipps._tcp.local PTR, Attic \(2. floor\)._ipp._tcp.local SRV, [^\n]*TXT", by="mdnsprinters"):
             failures.append("print: what the answer left out was not asked for")
         # Added by its number; its name is kept, and found on the network when it is printed to.
         q.run("print add nine 9", r"out: [^\n]*no printer of that number was found")
@@ -5167,9 +5168,10 @@ def print_smoke():
         # An encrypted printer (ipps://) with a certificate it signed itself: nothing is printed on it before an
         # admin confirms the certificate, and nothing once another certificate answers in its place.
         import base64, hashlib
-        pem = open("scripts/testdata/tls/untrusted.pem").read()
-        der = base64.b64decode("".join(pem.split("-----BEGIN CERTIFICATE-----")[1].split("-----END")[0].split()))
-        cert = hashlib.sha256(der).hexdigest()
+        def fingerprint(name):
+            pem = open(f"scripts/testdata/tls/{name}.pem").read()
+            return hashlib.sha256(base64.b64decode("".join(pem.split("-----BEGIN CERTIFICATE-----")[1].split("-----END")[0].split()))).hexdigest()
+        cert = fingerprint("untrusted")
         S = "ipps://10.0.2.2:47632/ipp/print"
         q.click(300, 300)
         n = q.mark(); q.run(f"print add vault {S}", r"out: [^\n]*printer 'vault' added")
@@ -5191,6 +5193,17 @@ def print_smoke():
         require(rf"\[fail\] print: job \d+ to {re.escape(S)}: its certificate is not the one trusted for it", n, 30)
         n = q.mark(); q.run("print trust vault", r"out:   NOT the one trusted before")
         if open("target/ippsprinter.log").read().count("Print-Job") != before: failures.append("print: a document went to a printer with another certificate")
+        # The printer the search found on _ipps, with an RSA certificate.
+        secure.terminate(); secure.wait(10)
+        secure = tls_printer("printer-rsa"); time.sleep(1)
+        cert = fingerprint("printer-rsa")
+        L = "ipps://strongroom.local:47632/ipp/print"
+        n = q.mark(); q.run("print add strong 3", rf"out: [^\n]*printer 'strong' added: {re.escape(L)}")
+        require(rf"\[ ok \] print: {re.escape(L)}: TLS 1.3, certificate {cert}, not trusted yet", n, 30)
+        q.run(f"print trust strong {cert[:16]}", r"out: [^\n]*printer 'strong' is trusted by its certificate")
+        n = q.mark(); q.run("print ~/page.txt on strong", r"out: [^\n]*job \d+ for 'strong'")
+        m = require(rf"\[ ok \] print: job \d+ \(\d+ bytes\) sent to {re.escape(L)}: printer job (\d+)", n, 30)
+        if open(f"{jobs}-tls/job-{m.group(1)}.bin", "rb").read().rstrip(b"\n") != text.encode(): failures.append("print: the printer with an RSA certificate got something else than the page")
         # Plain HTTP where TLS is expected: refused, no document sent.
         q.run("print add plain ipps://10.0.2.2:47631/ipp/print", r"out: [^\n]*printer 'plain' added")
         require(r"\[warn\] print: ipps://10.0.2.2:47631/ipp/print did not answer the check: ", n, 30)

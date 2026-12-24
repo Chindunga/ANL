@@ -657,8 +657,11 @@ understands.
 - **Limits.** One document is at most 4 MiB, and at most 16 MiB wait in all. A restarted `printd` starts with
   an empty queue: jobs waiting in it are lost (the log names them only by number).
 - **Privacy.** The log names jobs by number, size, format and printer; never their content.
-- **Not done.** Printers found on their own (DNS-SD/mDNS), IPPS (TLS), printing from apps (a print dialog),
-  turning documents into a format a printer takes (a PDF to raster filter), and USB printers (USB printer
+- **Finding printers.** `print find` asks by multicast DNS for `_ipp._tcp` and `_ipps._tcp` (plain and over
+  TLS). A printer that announces both is listed twice, once per address.
+- **Encrypted printers.** `ipps://` is TLS 1.3 only. The printer signs with a P-256 key, or with an RSA key of
+  2048 to 4096 bits (RSA-PSS with SHA-256, 384 or 512; `netproto::rsa`). An admin confirms the certificate once.
+- **Not done.** Printers that offer only TLS 1.2, turning documents into a format a printer takes (a PDF to raster filter), and USB printers (USB printer
   class). The `print` suite tests against `scripts/ippprinter.py`, an IPP printer written apart from
   `printproto`; no physical printer has been tried.
 

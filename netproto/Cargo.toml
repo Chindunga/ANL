@@ -6,3 +6,13 @@ description = "Network protocol wire formats for netd (no_std + alloc): DNS quer
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+# For `rsa` (signatures in TLS to a printer); the kernel, which uses this crate for its firewall, leaves it out.
+crypto-bigint = { version = "0.7", default-features = false, optional = true }
+sha2 = { version = "0.10", default-features = false, optional = true }
+
+[dev-dependencies]
+crypto-bigint = { version = "0.7", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+
+[features]
+rsa = ["dep:crypto-bigint", "dep:sha2"]

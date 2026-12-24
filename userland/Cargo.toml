@@ -32,7 +32,7 @@ smoltcp = { version = "0.12", default-features = false, features = ["alloc", "me
     "proto-ipv4-fragmentation", "fragmentation-buffer-size-8192", "reassembly-buffer-size-8192", "reassembly-buffer-count-4",
     "socket-tcp-reno"] }
 # DNS queries and answers with their TTLs for netd (smoltcp's DNS socket does not pass the TTL on).
-netproto = { path = "../netproto" }
+netproto = { path = "../netproto", features = ["rsa"] }
 wgproto = { path = "../wgproto" }
 wifiproto = { path = "../wifiproto" }
 # IPP and HTTP for printd (network printing).

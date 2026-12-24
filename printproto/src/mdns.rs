@@ -101,7 +101,8 @@ pub struct Found {
     pub uri: PrinterUri,
 }
 
-struct Service { name: Name, at: Option<(Name, u16)>, text: Option<(String, String)> }
+/// `tls`: it was announced for IPP over TLS.
+struct Service { name: Name, tls: bool, at: Option<(Name, u16)>, text: Option<(String, String)> }
 
 /// One search, for printers or for one host.
 pub struct Finder {
@@ -112,18 +113,19 @@ pub struct Finder {
 }
 
 impl Finder {
-    /// A search for the printers that speak IPP. `id` marks the answers.
+    /// A search for the printers that speak IPP, plain or over TLS. `id` marks the answers.
     pub fn printers(id: u16) -> Finder { Finder { id, printers: true, services: Vec::new(), hosts: Vec::new() } }
     /// A search for one host's address (`name.local`).
     pub fn host(id: u16, host: &str) -> Finder { Finder { id, printers: false, services: Vec::new(), hosts: alloc::vec![(Name::of(host), None)] } }
 
-    fn service() -> Name { Name::of("_ipp._tcp.local") }
+    /// The two services (RFC 6763, RFC 7472 and Bonjour Printing); a printer often announces both.
+    fn service(tls: bool) -> Name { Name::of(if tls { "_ipps._tcp.local" } else { "_ipp._tcp.local" }) }
 
     /// The next packet to send: the search itself, and what the answers so far left out. None when nothing is
     /// missing.
     pub fn query(&self) -> Option<Vec<u8>> {
         let mut asks: Vec<(Name, u16)> = Vec::new();
-        if self.printers { asks.push((Self::service(), PTR)); }
+        if self.printers { for tls in [false, true] { asks.push((Self::service(tls), PTR)); } }
         for s in &self.services {
             if s.at.is_none() { asks.push((s.name.clone(), SRV)); }
             if s.text.is_none() { asks.push((s.name.clone(), TXT)); }
@@ -153,8 +155,10 @@ impl Finder {
         // Names first, whatever their order in the packet: each kind is only kept if something asked for it.
         for (name, d) in &records {
             if let Data::Ptr(s) = d {
-                if self.printers && *name == Self::service() && s.0.len() == 4 && !self.services.iter().any(|x| x.name == *s) && self.services.len() < MAX_FOUND {
-                    self.services.push(Service { name: s.clone(), at: None, text: None });
+                let Some(tls) = [false, true].into_iter().find(|t| *name == Self::service(*t)) else { continue };
+                // An instance is named within its service.
+                if self.printers && s.0.len() == 4 && Name(s.0[1..].to_vec()) == *name && !self.services.iter().any(|x| x.name == *s) && self.services.len() < MAX_FOUND {
+                    self.services.push(Service { name: s.clone(), tls, at: None, text: None });
                 }
             }
         }
@@ -189,7 +193,7 @@ impl Finder {
             // The name survives a change of address; a name that cannot be written falls back to the address.
             let h = host.host().or_else(|| ip.map(|a| alloc::format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3])))?;
             if *port == 0 { return None; }
-            let uri = PrinterUri::parse(&alloc::format!("ipp://{}:{}/{}", h, port, path.trim_start_matches('/')))?;
+            let uri = PrinterUri::parse(&alloc::format!("{}://{}:{}/{}", if s.tls { "ipps" } else { "ipp" }, h, port, path.trim_start_matches('/')))?;
             let name = plain(&s.name.0[0], 63);
             Some(Found { name: if name.is_empty() { String::from("a printer") } else { name }, model, uri })
         }).collect();
@@ -289,8 +293,9 @@ mod tests {
     #[test]
     fn the_first_question_is_the_one_rfc_6763_asks() {
         let q = Finder::printers(0x1234).query().unwrap();
-        let mut want = alloc::vec![0x12, 0x34, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        let mut want = alloc::vec![0x12, 0x34, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0];
         want.extend_from_slice(b"\x04_ipp\x04_tcp\x05local\x00\x00\x0c\x00\x01");
+        want.extend_from_slice(b"\x05_ipps\x04_tcp\x05local\x00\x00\x0c\x00\x01");
         assert_eq!(q, want);
     }
 
@@ -315,7 +320,7 @@ mod tests {
         rr(&mut b, &wire(&SVC), PTR, 120, &wire(&["Attic", "_ipp", "_tcp", "local"]));
         assert!(f.take(&b));
         assert!(f.found().is_empty());
-        assert_eq!(u16_at(&f.query().unwrap(), 4), Some(3)); // the search, SRV and TXT
+        assert_eq!(u16_at(&f.query().unwrap(), 4), Some(4)); // the search (two services), SRV and TXT
         let mut b = head(7, 1);
         rr(&mut b, &wire(&["ATTIC", "_ipp", "_tcp", "local"]), SRV, 120, &srv(8631, &["my printer", "local"]));
         assert!(f.take(&b));
@@ -325,6 +330,25 @@ mod tests {
         rr(&mut b, &wire(&["my printer", "local"]), A, 120, &[10, 0, 0, 9]);
         assert!(f.take(&b));
         assert_eq!(f.found()[0].uri.text(), "ipp://10.0.0.9:8631/");
+    }
+
+    #[test]
+    fn a_printer_with_tls_is_told_apart() {
+        const TLS: [&str; 3] = ["_ipps", "_tcp", "local"];
+        let mut f = Finder::printers(7);
+        let mut b = head(7, 6);
+        // The same printer under both services, and an instance of one service listed under the other.
+        for (svc, port) in [(SVC, 631), (TLS, 443)] {
+            let me = ["Office", svc[0], svc[1], svc[2]];
+            rr(&mut b, &wire(&svc), PTR, 120, &wire(&me));
+            rr(&mut b, &wire(&me), SRV, 120, &srv(port, &["p", "local"]));
+        }
+        rr(&mut b, &wire(&SVC), PTR, 120, &wire(&["Sly", "_ipps", "_tcp", "local"]));
+        rr(&mut b, &wire(&["Sly", "_ipps", "_tcp", "local"]), SRV, 120, &srv(1, &["p", "local"]));
+        assert!(f.take(&b));
+        let v: Vec<String> = f.found().iter().map(|p| p.uri.text()).collect();
+        assert_eq!(v, ["ipp://p.local/", "ipps://p.local:443/"]);
+        assert!(f.found().iter().all(|p| p.name == "Office"));
     }
 
     #[test]
