@@ -631,6 +631,37 @@ the mailbox it shares with the kernel (the controller does no DMA, so the IOMMU 
 
 Limits: one controller, one mouse protocol (3-byte packets, no wheel), the US layout table is in the kernel.
 
+## Network printers (printd, IPP)
+
+Printing to a printer on the network goes through `printd`, the print daemon (a port daemon under initd, see
+[DAEMONS.md](DAEMONS.md); protocol in `abi/printipc.rs`). It speaks IPP/1.1 over HTTP (RFC 8010, 8011; the
+`printproto` crate), which nearly every network printer of the last fifteen years and every CUPS server
+understands.
+
+- **Printers.** An admin adds one by name and address: `print add office ipp://10.0.2.2:47631/ipp/print`
+  (port 631 when none is given). The list is `/etc/aura/printers`, one `name<TAB>address` per line, the first
+  the default; `print printers` shows it, `print remove <name>` takes one out. Adding asks the printer what it
+  is (Get-Printer-Attributes): its name, state, whether it accepts jobs and the formats it takes, shown in
+  `print status`; `print check <name>` asks again.
+- **Jobs.** `print <file>` sends to the default printer, `print <file> on <name>` to another, `on lpt` to the
+  parallel port (the only printer when no network printer is listed). The file is read with the asker's rights
+  and clearance, as for the parallel port, and its format comes from its extension (`text/plain`,
+  `application/pdf`, `application/postscript`, `image/png`, `image/jpeg`, PWG and URF raster, otherwise
+  `application/octet-stream` for the printer to recognise). The answer names the job number; the job runs
+  in the background. `print status` lists the jobs waiting and the last eight done, and the printers heard
+  from.
+- **Retries.** A printer that is busy (IPP `server-error-busy`, `service-unavailable`, `not-accepting-jobs`,
+  HTTP 503) or does not answer is tried again, 3 s apart, four times in all; any other refusal (a format it
+  does not take, a bad request) fails the job at once with the printer's reason in words. An admin cancels a
+  job still waiting with `print cancel <job>`.
+- **Limits.** One document is at most 4 MiB, and at most 16 MiB wait in all. A restarted `printd` starts with
+  an empty queue: jobs waiting in it are lost (the log names them only by number).
+- **Privacy.** The log names jobs by number, size, format and printer; never their content.
+- **Not done.** Printers found on their own (DNS-SD/mDNS), IPPS (TLS), printing from apps (a print dialog),
+  turning documents into a format a printer takes (a PDF to raster filter), and USB printers (USB printer
+  class). The `print` suite tests against `scripts/ippprinter.py`, an IPP printer written apart from
+  `printproto`; no physical printer has been tried.
+
 ## Printer port and second serial port (LPT1, COM2, ring 3)
 
 `userland/src/bin/lpt.rs` and `userland/src/bin/uart.rs` are built into the kernel image and started after

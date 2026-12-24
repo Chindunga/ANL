@@ -24,6 +24,8 @@ pub mod deskipc;
 /// The kernel and the speech daemon.
 #[path = "../../abi/speechipc.rs"]
 pub mod speechipc;
+#[path = "../../abi/printipc.rs"]
+pub mod printipc;
 use sysabi::Errno;
 
 fn checked(r: u64) -> Result<u64, Errno> {

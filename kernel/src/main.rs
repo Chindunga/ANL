@@ -50,6 +50,7 @@ mod pwrport;
 mod pwrprov;
 mod acpisvc;
 mod speechport;
+mod printport;
 mod intel_media;
 mod telemetry;
 mod hotplug;
@@ -461,7 +462,7 @@ fn start_storage(drivers: &mut udrv::Drivers, pci: &mut [drivers::pci::Dev], log
 }
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-static PROGRAMS: [(&str, &[u8]); 100] = [
+static PROGRAMS: [(&str, &[u8]); 101] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -519,6 +520,7 @@ static PROGRAMS: [(&str, &[u8]); 100] = [
     ("powerd", include_bytes!("../../target/signed/powerd")),
     ("acpid", include_bytes!("../../target/signed/acpid")),
     ("speechd", include_bytes!("../../target/signed/speechd")),
+    ("printd", include_bytes!("../../target/signed/printd")),
     ("pwrtest", include_bytes!("../../target/signed/pwrtest")),
     ("pwrlate", include_bytes!("../../target/signed/pwrlate")),
     ("abiconf", include_bytes!("../../target/signed/abiconf")),
@@ -898,6 +900,14 @@ impl Host for Kernel {
         serial::write_line(&format!("[ ok ] printer: queued a job of {} bytes for LPT1 ({} bytes waiting)", job.len(), waiting));
         Ok(format!("{} bytes sent to the printer on LPT1 ({} waiting)", job.len(), waiting))
     }
+    fn print_net(&mut self, uri: &str, job: &str, user: &str, format: &str, data: &[u8]) -> Result<u32, String> {
+        let no = printport::post(printport::ipc::POST_PRINT, format!("{}\n{}\n{}\n{}", uri, job, user, format), data.to_vec())?;
+        serial::write_line(&format!("[ ok ] print: job {} ({} bytes, {}) handed to printd for {}", no, data.len(), format, uri));
+        Ok(no)
+    }
+    fn print_check(&mut self, uri: &str) -> Result<(), String> { printport::post(printport::ipc::POST_CHECK, String::from(uri), Vec::new()).map(|_| ()) }
+    fn print_cancel(&mut self, job: u32) -> Result<(), String> { printport::post(printport::ipc::POST_CANCEL, format!("{}", job), Vec::new()).map(|_| ()) }
+    fn print_queue(&mut self) -> Vec<String> { printport::status() }
     fn printer_status(&mut self) -> Vec<String> {
         use proc::sysabi::chr::*;
         let Some(s) = uchr::status(udrv::LPT_BDF) else { return alloc::vec![String::from("no printer port (LPT1) on this machine")] };
@@ -1024,6 +1034,8 @@ impl Host for Kernel {
             if ap != 0 { v.push(format!("    {:<13} running  pid {}, started by initd (port daemon, uid {})", "acpid", ap, acpisvc::ACPI_UID)); }
             let sp = speechport::pid();
             if sp != 0 { v.push(format!("    {:<13} running  pid {}, started by initd (port daemon, uid {})", "speechd", sp, speechport::SPEECH_UID)); }
+            let pp = printport::pid();
+            if pp != 0 { v.push(format!("    {:<13} running  pid {}, started by initd (port daemon, uid {})", "printd", pp, printport::PRINT_UID)); }
         }
         let table = proc::service_report();
         if !table.is_empty() {
@@ -1863,7 +1875,7 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
     if id == sysabi::CALL_NET_SEND {
         let mut it = d[1..].splitn(3, |&b| b == 0);
         let (_, sid, bytes) = (it.next(), it.next().unwrap_or(&[]), it.next().unwrap_or(&[]));
-        let Some(acc) = con.s.accounts.iter().find(|a| a.uid == req.uid).cloned() else { proc::answer_call(&req, b"\0\x03call: unknown account"); return Vec::new(); };
+        let Some(acc) = con.s.accounts.iter().find(|a| a.uid == req.uid).cloned().or_else(|| printport::net_account(req.uid, req.pid, id)) else { proc::answer_call(&req, b"\0\x03call: unknown account"); return Vec::new(); };
         let sid = core::str::from_utf8(sid).ok().and_then(|t| t.parse::<u32>().ok());
         let line = match (net_allowed(req.pid), sid, con.s.host.hw.nic.as_mut()) {
             (false, _, _) => net_err(proc::sysabi::Errno::Perm, "this program's filter has no network calls"),
@@ -1896,7 +1908,8 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         _ => false,
     };
     let acc = if unit_read || logd_file { con.s.accounts.iter().find(|a| a.admin) } else { con.s.accounts.iter().find(|a| a.uid == req.uid) };
-    let Some(acc) = acc.cloned() else {
+    // printd's network calls run under the print account, which has no other calls.
+    let Some(acc) = acc.cloned().or_else(|| printport::net_account(req.uid, req.pid, id)) else {
         // Before setup there is no administrator, and nothing on disk to read.
         if unit_read { proc::answer_call(&req, format!("\0\x03{} {}: no such folder\n", proc::sysabi::Errno::NoEnt as i32, UNIT_DIR).as_bytes()); return Vec::new(); }
         proc::answer_call(&req, b"\0\x03call: unknown account"); return Vec::new();
@@ -1940,7 +1953,9 @@ fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
             _ => false,
         }
     };
-    if !is_shell && !unit_read && !logd_file && !agent_read && deny.is_none() {
+    // printd's network calls are the system's, granted by its sandbox (ALLOW_NET), not an app's permission.
+    let print_net = printport::net_account(req.uid, req.pid, id).is_some();
+    if !is_shell && !unit_read && !logd_file && !agent_read && !print_net && deny.is_none() {
         let (app, declared) = proc::app_of(req.pid).unwrap_or_default();
         let (mut effective, blocked) = con.s.app_access(req.uid, &app, declared);
         for (p, m) in con.once.iter() { if *p == req.pid { effective = effective.or(apppkg::Perms(*m)); } }
@@ -2189,7 +2204,9 @@ fn file_service(con: &mut Console, req: &proc::CallReq, id: u8, args: &[&str]) -
 impl Console {
     /// Answers a held file-service request with one line, after the usual header.
     fn answer_later(&self, req: &proc::CallReq, line: &str) {
-        let Some(acc) = self.s.accounts.iter().find(|a| a.uid == req.uid) else { return };
+        // printd's held network waits are answered under the print account (it has no other calls to hold).
+        let print = printport::net_account(req.uid, req.pid, sysabi::CALL_NET_WAIT);
+        let Some(acc) = self.s.accounts.iter().find(|a| a.uid == req.uid).or(print.as_ref()) else { return };
         let body = format!("{}\n{}\n{}\n{}\0{}\n", acc.home, acc.name, acc.home, if acc.admin { 1 } else { 0 }, line);
         proc::answer_call(req, body.as_bytes());
     }
@@ -4202,6 +4219,11 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                 serial::write_line(&format!("proc: spawned speechd pid {} uid {} (by initd)", pid, speechport::SPEECH_UID));
                 return Ok(pid);
             }
+            if name == "printd" {
+                let pid = printport::spawn_for_init().map_err(|e| { serial::write_line(&format!("[warn] print: initd could not start printd: {}", e)); Errno::NoMem })?;
+                serial::write_line(&format!("proc: spawned printd pid {} uid {} (by initd)", pid, printport::PRINT_UID));
+                return Ok(pid);
+            }
             if name == "powerd" {
                 let pid = pwrport::spawn_for_init().map_err(|e| { serial::write_line(&format!("[warn] power: initd could not start powerd: {}", e)); Errno::NoMem })?;
                 serial::write_line(&format!("proc: spawned powerd pid {} uid {} (by initd)", pid, pwrport::POWER_UID));
@@ -4413,6 +4435,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             let now_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
             // The reader's voice first: it gives the card up before the Player's sound goes in.
             speechport::poll(session.s.host.hw.hda.as_mut(), session.player.is_some());
+            printport::poll();
             for req in desktop.take_media_requests() {
                 let hda = session.s.host.hw.hda.as_mut();
                 match (req, session.player.as_mut()) {

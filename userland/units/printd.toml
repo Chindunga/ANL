@@ -1,0 +1,14 @@
+# Printing: the sole authority for printing to network printers. initd decides when it runs; the kernel gives it
+# its own account (print, uid 909), a sandbox of console, memory, messages and network connections, and the print
+# port (the jobs to send, and its status), and refuses to start it for anyone but initd. It keeps the queue and
+# talks IPP to the printers; the kernel keeps the printer list and reads the files to print.
+[service]
+name = "printd"
+exec = "printd"
+
+[restart]
+policy = "always"
+max = 5
+backoff = "exponential"
+base_ms = 1000
+stable_ms = 10000

@@ -273,6 +273,7 @@ dependencies = [
  "hmac",
  "miniz_oxide",
  "pbkdf2",
+ "printproto",
  "sha2 0.10.9",
  "udsp",
  "zeroize",

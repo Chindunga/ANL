@@ -30,6 +30,7 @@ a top-level directory has no row here or the forms list an area this page does n
 | `media/` | Media | Graphics |
 | `intl/` | Accessibility and localization | Userland |
 | `speech/` | Accessibility and localization | Userland |
+| `printproto/`, `userland/src/bin/printd.rs`, `kernel/src/printport.rs`, `scripts/ippprinter.py` | Drivers | Drivers |
 | `udsp/` | Userland | Userland |
 | `coredump/` | Kernel | Kernel core |
 | `boot-selector/` | Boot and updates | Security |

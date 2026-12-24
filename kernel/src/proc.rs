@@ -356,7 +356,7 @@ fn is_init(pid: u32) -> bool { pid != 0 && pid == init_pid() }
 /// Daemons that own a kernel port (a domain the kernel serves through them). Only initd may start them, by
 /// name: it decides when they run and restarts them by its unit policy; the kernel gives each its account,
 /// sandbox and control block and refuses everyone else (docs/DAEMONS.md).
-pub const INIT_PORTS: &[&str] = &["powerd", "netd", "acpid", "speechd"];
+pub const INIT_PORTS: &[&str] = &["powerd", "netd", "acpid", "speechd", "printd"];
 /// Whether initd supervises the port daemons in this image (false where no initd runs: then the kernel starts
 /// them itself, as before).
 static INIT_MANAGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);

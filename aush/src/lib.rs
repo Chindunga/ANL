@@ -16,6 +16,7 @@ pub mod data;
 pub mod files;
 pub mod health;
 pub mod mac;
+pub mod printers;
 pub mod revoke;
 pub mod seed;
 pub mod users;
@@ -67,6 +68,15 @@ pub trait Host {
     fn print(&mut self, _data: &[u8]) -> Result<String, String> { Err(String::from("no printer on this host")) }
     /// `print status`: the printer port and its queue.
     fn printer_status(&mut self) -> Vec<String> { alloc::vec![String::from("no printer on this host")] }
+    /// Network printing (the print service, `printd`): hands it a job for the printer at `uri`; answers the job
+    /// number.
+    fn print_net(&mut self, _uri: &str, _job: &str, _user: &str, _format: &str, _data: &[u8]) -> Result<u32, String> { Err(String::from("no print service on this host")) }
+    /// Asks the printer at `uri` what it is (the answer shows in `print_queue`).
+    fn print_check(&mut self, _uri: &str) -> Result<(), String> { Err(String::from("no print service on this host")) }
+    /// Cancels a job still waiting.
+    fn print_cancel(&mut self, _job: u32) -> Result<(), String> { Err(String::from("no print service on this host")) }
+    /// The print service's jobs and the printers it heard from.
+    fn print_queue(&mut self) -> Vec<String> { Vec::new() }
     /// Starts recording `secs` seconds from the microphone into `path` (already created, empty, by the caller's
     /// rights); the host writes the WAV file as `caller` when the time is up.
     fn record(&mut self, _caller: &Cred, _path: &str, _secs: u32) -> Result<String, String> { Err(String::from("no microphone on this host")) }
@@ -458,6 +468,94 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     }
 
     /// `applog [line] <text>` (as the shell; `line` lets a text start with `show` or `list`), `applog show <app> [n]` (the newest n lines, 20 by default), `applog list`.
+    fn printers(&mut self) -> Vec<(String, String)> {
+        self.fs.read_file(&Cred::KERNEL, printers::FILE).map(|b| printers::parse(&String::from_utf8_lossy(&b))).unwrap_or_default()
+    }
+
+    /// `print`: files to the parallel port or to a network printer (the print service), and the printer list.
+    fn print_call(&mut self, c: &Cred, a: &[&str], out: &mut Vec<String>) {
+        let name = "print";
+        let list = self.printers();
+        match a {
+            [] => out.push(err(name, "usage: print <file> [on <printer>|lpt] | status | printers | add <name> <ipp://...> | remove <name> | check <name> | cancel <job>")),
+            ["status"] => {
+                out.extend(self.host.printer_status());
+                out.extend(self.host.print_queue());
+            }
+            ["printers"] => {
+                out.push(format!("{}Printers", style::HEAD));
+                if list.is_empty() { out.push(String::from("  none on the network; `print <file>` uses the parallel port (LPT1)")); }
+                for (i, (n, u)) in list.iter().enumerate() { out.push(format!("  {:<16} {}{}", n, u, if i == 0 { "   (default)" } else { "" })); }
+            }
+            ["add", n, u] => {
+                if !c.admin { out.push(err(name, "only an admin adds printers")); return; }
+                if !printers::valid_name(n) { out.push(err(name, "a printer name is letters, digits, - _ and ., at most 32 (and not a word print uses)")); return; }
+                let u = match printers::address(u) { Ok(u) => u, Err(e) => { out.push(err(name, e)); return; } };
+                let mut list = list;
+                if list.iter().any(|p| p.0 == *n) { out.push(err(name, "a printer of that name is already there (remove it first)")); return; }
+                if list.len() >= printers::MAX { out.push(err(name, "the list is full")); return; }
+                list.push((String::from(*n), u.clone()));
+                if let Err(e) = self.fs.write_file(&Cred::KERNEL, printers::FILE, printers::text(&list).as_bytes(), false) { out.push(err(name, e.as_str())); return; }
+                self.audit(None, &format!("printer {} added ({})", n, u));
+                out.push(format!("{}printer '{}' added: {}{}", style::OK, n, u, if list.len() == 1 { " (the default)" } else { "" }));
+                match self.host.print_check(&u) {
+                    Ok(()) => out.push(String::from("  asking it what it is: see print status")),
+                    Err(e) => out.push(format!("  not checked: {}", e)),
+                }
+            }
+            ["remove", n] => {
+                if !c.admin { out.push(err(name, "only an admin removes printers")); return; }
+                let mut list = list;
+                let before = list.len();
+                list.retain(|p| p.0 != *n);
+                if list.len() == before { out.push(err(name, "no printer of that name")); return; }
+                if let Err(e) = self.fs.write_file(&Cred::KERNEL, printers::FILE, printers::text(&list).as_bytes(), false) { out.push(err(name, e.as_str())); return; }
+                self.audit(None, &format!("printer {} removed", n));
+                out.push(format!("{}printer '{}' removed", style::OK, n));
+            }
+            ["check", n] => match list.iter().find(|p| p.0 == *n) {
+                None => out.push(err(name, "no printer of that name (see print printers)")),
+                Some((_, u)) => match self.host.print_check(u) { Ok(()) => out.push(format!("{}asking {} what it is: see print status", style::OK, u)), Err(e) => out.push(err(name, &e)) },
+            },
+            ["cancel", j] => {
+                if !c.admin { out.push(err(name, "only an admin cancels jobs")); return; }
+                match j.parse::<u32>() {
+                    Ok(no) => match self.host.print_cancel(no) { Ok(()) => out.push(format!("{}asked the print service to cancel job {}", style::OK, no)), Err(e) => out.push(err(name, &e)) },
+                    Err(_) => out.push(err(name, "a job is a number (see print status)")),
+                }
+            }
+            [f, rest @ ..] => {
+                let target = match rest {
+                    [] => list.first().cloned(),
+                    ["on", "lpt"] => None,
+                    ["on", p] => match list.iter().find(|x| x.0 == *p) { Some(x) => Some(x.clone()), None => { out.push(err(name, "no printer of that name (see print printers)")); return; } },
+                    _ => { out.push(err(name, "usage: print <file> [on <printer>|lpt]")); return; }
+                };
+                let p = self.abs(f);
+                if !self.mac_allows(c, &p, false) { self.audit_denial(None, &format!("print refused: {} is above this account's clearance", p)); out.push(err(name, "above your clearance")); return; }
+                let data = match self.fs.read_file(c, &p) { Ok(d) => d, Err(e) => { out.push(err(name, e.as_str())); return; } };
+                match target {
+                    None => match self.host.print(&data) {
+                        Ok(m) => { self.audit(None, &format!("printed {} ({} bytes)", p, data.len())); out.push(format!("{}{}: {}", style::OK, self.pretty(&p), m)); }
+                        Err(e) => out.push(err(name, &e)),
+                    },
+                    Some((pn, u)) => {
+                        if data.is_empty() { out.push(err(name, "the file is empty")); return; }
+                        let job = p.rsplit('/').next().unwrap_or("document");
+                        let user = self.me.name.clone();
+                        match self.host.print_net(&u, job, &user, printers::format_of(job), &data) {
+                            Ok(no) => {
+                                self.audit(None, &format!("printed {} ({} bytes) on {} as job {}", p, data.len(), pn, no));
+                                out.push(format!("{}{}: job {} for '{}' ({} bytes, {}); see print status", style::OK, self.pretty(&p), no, pn, data.len(), printers::format_of(job)));
+                            }
+                            Err(e) => out.push(err(name, &e)),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn applog_call(&mut self, a: &[&str], out: &mut Vec<String>) {
         let name = "applog";
         let c = self.cred();
@@ -1657,19 +1755,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             NET if a.first() == Some(&"firewall") && a.len() > 1 && !matches!(a[1], "status" | "conns" | "connections") && !self.me.admin => out.push(err(name, "only the admin can change the firewall")),
             USB4 if a.first() == Some(&"authorize") && !c.admin => out.push(err(name, "only the admin can authorize a USB4 PCIe tunnel")),
             USB4 => out.extend(self.host.usb4(&c, a)),
-            PRINT => match a {
-                [] => out.push(err(name, "usage: print <file> | status")),
-                ["status"] => out.extend(self.host.printer_status()),
-                [f, ..] => {
-                    let p = self.abs(f);
-                    if !self.mac_allows(&c, &p, false) { self.audit_denial(None, &format!("print refused: {} is above this account's clearance", p)); out.push(err(name, "above your clearance")); return; }
-                    let data = match self.fs.read_file(&c, &p) { Ok(d) => d, Err(e) => { out.push(err(name, e.as_str())); return; } };
-                    match self.host.print(&data) {
-                        Ok(m) => { self.audit(None, &format!("printed {} ({} bytes)", p, data.len())); out.push(format!("{}{}: {}", style::OK, self.pretty(&p), m)); }
-                        Err(e) => out.push(err(name, &e)),
-                    }
-                }
-            },
+            PRINT => self.print_call(&c, a, out),
             RECORD => {
                 if !self.need(a, 1, name, r) { return; }
                 let out = &mut r.lines;

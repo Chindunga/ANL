@@ -1,0 +1,194 @@
+//! The print port: the kernel's side of the print daemon (`printd`, see `abi/printipc.rs`).
+//!
+//! `print <file>` to a network printer reads the file with the asker's rights, then hands it to `printd`, which
+//! keeps the queue and talks to the printer. The kernel keeps the list of printers (`/etc/aura/printers`, one
+//! `name<TAB>ipp://...` per line; the first is the default) because `printd` sees no file system. Requests wait
+//! here until `printd` took the one before. initd starts `printd`; without it, network printers cannot be
+//! used and `print` says so (the parallel port still works).
+use crate::proc::{self, sysabi};
+use crate::serial;
+use alloc::collections::VecDeque;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::mem::offset_of;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+#[path = "../../abi/printipc.rs"]
+#[allow(dead_code)]
+pub mod ipc;
+
+pub const PRINT_UID: u32 = 909;
+/// The daemon's heap (24 MiB) and document buffer (4 MiB), with room to spare.
+const MAP_LIMIT_PAGES: u64 = 8192;
+const START_WAIT_MS: u64 = 3_000;
+/// Requests waiting here for `printd`, at most.
+const OUTBOX_MAX: usize = 8;
+
+fn now_ms() -> u64 { crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10 }
+
+struct Post { seq: u32, kind: u32, text: String, doc: Vec<u8> }
+
+struct Port {
+    pid: u32,
+    ctl: u64,
+    buf: u64,
+    /// The last number given to a request, and the last one written to `printd`.
+    next: u32,
+    written: u32,
+    outbox: VecDeque<Post>,
+    gen: u32,
+    status: String,
+}
+
+static PORT: crate::klock::Mutex<Port> = crate::klock::Mutex::new(Port { pid: 0, ctl: 0, buf: 0, next: 0, written: 0, outbox: VecDeque::new(), gen: 0, status: String::new() });
+/// A `printd` initd started that the main loop has not taken over yet (0: none).
+static PENDING: AtomicU32 = AtomicU32::new(0);
+
+fn image() -> Option<&'static [u8]> { crate::PROGRAMS.iter().find(|(n, _)| *n == "printd").map(|(_, i)| *i) }
+
+fn prepare() -> Result<u32, String> {
+    let image = image().ok_or_else(|| String::from("printd is not installed"))?;
+    let pid = proc::spawn_held("printd", image, PRINT_UID, "print")?;
+    // Files for the call itself only: the print account has none, and its calls other than network ones are
+    // refused (see `net_account`).
+    proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC | sysabi::ALLOW_FILES | sysabi::ALLOW_NET, None);
+    proc::set_map_limit(pid, MAP_LIMIT_PAGES);
+    proc::mark_service(pid);
+    Ok(pid)
+}
+
+/// initd starts `printd` (its `printd` unit): created held, under its own account and sandbox; the main loop
+/// hands it its start message on the next pass. A running `printd` is the one a restarted initd gets.
+pub fn spawn_for_init() -> Result<u32, String> {
+    let running = PORT.lock().pid;
+    if running != 0 && proc::alive(running) {
+        serial::write_line(&format!("[ ok ] print: initd took over the running printd (pid {})", running));
+        return Ok(running);
+    }
+    let pending = PENDING.load(Ordering::Relaxed);
+    if pending != 0 && proc::alive(pending) { return Ok(pending); }
+    let pid = prepare()?;
+    PENDING.store(pid, Ordering::Relaxed);
+    Ok(pid)
+}
+
+pub fn pid() -> u32 { PORT.lock().pid }
+
+/// The account `printd`'s network calls run under: it has no other calls (no files, no person behind it).
+pub fn net_account(uid: u32, pid: u32, id: u8) -> Option<aush::users::Account> {
+    let net = matches!(id, sysabi::CALL_NET_OPEN | sysabi::CALL_NET_SEND | sysabi::CALL_NET_RECV | sysabi::CALL_NET_CLOSE | sysabi::CALL_NET_WAIT);
+    (net && uid == PRINT_UID && pid != 0 && pid == self::pid()).then(|| aush::users::Account {
+        uid: PRINT_UID, name: String::from("print"), admin: false, pin: String::new(), home: String::from("/"), vault: None,
+    })
+}
+
+fn get32(pid: u32, ctl: u64, off: usize) -> Option<u32> {
+    let mut b = [0u8; 4];
+    proc::peek(pid, ctl + off as u64, &mut b).then(|| u32::from_le_bytes(b))
+}
+fn get64(pid: u32, ctl: u64, off: usize) -> Option<u64> {
+    let mut b = [0u8; 8];
+    proc::peek(pid, ctl + off as u64, &mut b).then(|| u64::from_le_bytes(b))
+}
+fn put32(pid: u32, ctl: u64, off: usize, v: u32) -> bool { proc::poke(pid, ctl + off as u64, &v.to_le_bytes()) }
+
+/// Sends the start message and waits for the control block. Called without the `PORT` lock (the wait dozes).
+fn handshake(pid: u32) -> Result<(u64, u64), String> {
+    if !proc::kernel_send(pid, &[ipc::MSG_START]) { return Err(String::from("it did not take the start message")); }
+    let t0 = now_ms();
+    let mut ctl = 0;
+    while ctl == 0 && proc::alive(pid) && now_ms().saturating_sub(t0) < START_WAIT_MS {
+        proc::serve_memory_only(pid);
+        for l in proc::take_lines(pid) {
+            match l.strip_prefix("printd: ctl 0x") { Some(h) => ctl = u64::from_str_radix(h.trim(), 16).unwrap_or(0), None => serial::write_line(&l) }
+        }
+        if ctl == 0 { proc::doze(); }
+    }
+    if ctl == 0 { return Err(String::from("it did not answer")); }
+    let ok = get32(pid, ctl, offset_of!(ipc::Ctl, magic)) == Some(ipc::MAGIC) && get32(pid, ctl, offset_of!(ipc::Ctl, version)) == Some(ipc::VERSION);
+    let buf = get64(pid, ctl, offset_of!(ipc::Ctl, buf_addr)).unwrap_or(0);
+    if !ok || buf == 0 { return Err(String::from("its control block is not valid")); }
+    Ok((ctl, buf))
+}
+
+/// Queues a request for `printd`; answers its number (for a print, the job number).
+pub fn post(kind: u32, text: String, doc: Vec<u8>) -> Result<u32, String> {
+    let mut p = PORT.lock();
+    if p.pid == 0 { return Err(String::from("the print service (printd) is not running")); }
+    if doc.len() as u64 > ipc::BUF_BYTES { return Err(format!("the document is larger than {} MiB", ipc::BUF_BYTES >> 20)); }
+    if text.len() > ipc::POST_TEXT { return Err(String::from("the printer address or name is too long")); }
+    if p.outbox.len() >= OUTBOX_MAX { return Err(String::from("the print service is busy; try again in a moment")); }
+    p.next = p.next.wrapping_add(1).max(1);
+    let seq = p.next;
+    p.outbox.push_back(Post { seq, kind, text, doc });
+    Ok(seq)
+}
+
+/// What `printd` last reported (its status text), and requests still waiting here.
+pub fn status() -> Vec<String> {
+    let p = PORT.lock();
+    if p.pid == 0 { return alloc::vec![String::from("Print service (printd): not running")]; }
+    let mut v: Vec<String> = p.status.lines().map(String::from).collect();
+    if v.is_empty() { v.push(String::from("Print service (printd): starting")); }
+    if !p.outbox.is_empty() { v.push(format!("  {} request(s) waiting for printd to take them", p.outbox.len())); }
+    v
+}
+
+/// One pass of the main loop: takes over a `printd` initd started, passes its log lines on, hands it the next
+/// request once it took the one before, and reads its status when it changed.
+pub fn poll() {
+    let pending = PENDING.load(Ordering::Relaxed);
+    if pending != 0 && PORT.lock().pid == 0 {
+        PENDING.store(0, Ordering::Relaxed);
+        match handshake(pending) {
+            Ok((ctl, buf)) => {
+                let mut p = PORT.lock();
+                let next = p.next;
+                *p = Port { pid: pending, ctl, buf, next, written: 0, outbox: VecDeque::new(), gen: 0, status: String::new() };
+                serial::write_line(&format!("[ ok ] print: printd (pid {}, uid {}, console/memory/messages/network only) started by initd; network printers can be used", pending, PRINT_UID));
+            }
+            Err(e) => {
+                serial::write_line(&format!("[warn] print: printd did not start ({}); network printers cannot be used", e));
+                if proc::alive(pending) { let _ = proc::end(pending, 0, true); }
+            }
+        }
+    }
+    let mut p = PORT.lock();
+    if p.pid == 0 { return; }
+    let (pid, ctl) = (p.pid, p.ctl);
+    if !proc::alive(pid) {
+        serial::write_line(&format!("[warn] print: printd (pid {}) ended; its queue is lost, {} request(s) here dropped; initd decides whether it starts again", pid, p.outbox.len()));
+        let next = p.next;
+        *p = Port { pid: 0, ctl: 0, buf: 0, next, written: 0, outbox: VecDeque::new(), gen: 0, status: String::new() };
+        return;
+    }
+    for l in proc::take_lines(pid) { serial::write_line(&l); }
+    let taken = get32(pid, ctl, offset_of!(ipc::Ctl, taken_seq)).unwrap_or(u32::MAX);
+    if taken == p.written {
+        if let Some(post) = p.outbox.pop_front() {
+            let ok = (post.doc.is_empty() || proc::poke(pid, p.buf, &post.doc))
+                && put32(pid, ctl, offset_of!(ipc::Ctl, post_kind), post.kind)
+                && put32(pid, ctl, offset_of!(ipc::Ctl, post_len), post.doc.len() as u32)
+                && put32(pid, ctl, offset_of!(ipc::Ctl, post_text_len), post.text.len() as u32)
+                && proc::poke(pid, ctl + offset_of!(ipc::Ctl, post_text) as u64, post.text.as_bytes());
+            core::sync::atomic::fence(Ordering::SeqCst);
+            if ok && put32(pid, ctl, offset_of!(ipc::Ctl, post_seq), post.seq) {
+                p.written = post.seq;
+                let _ = proc::kernel_send(pid, &[ipc::MSG_POST]);
+            } else {
+                serial::write_line(&format!("[fail] print: request {} could not be handed to printd", post.seq));
+            }
+        }
+    }
+    let gen = get32(pid, ctl, offset_of!(ipc::Ctl, status_gen)).unwrap_or(0);
+    if gen != p.gen {
+        let n = (get32(pid, ctl, offset_of!(ipc::Ctl, status_len)).unwrap_or(0) as usize).min(ipc::STATUS_BYTES);
+        let mut b = alloc::vec![0u8; n];
+        if proc::peek(pid, ctl + offset_of!(ipc::Ctl, status) as u64, &mut b) {
+            // Printable text only: it comes from a process.
+            p.status = b.iter().map(|&c| if c == b'\n' || (0x20..0x7F).contains(&c) { c as char } else { '?' }).collect();
+            p.gen = gen;
+        }
+    }
+}

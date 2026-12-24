@@ -13,6 +13,7 @@ formats = ["dep:miniz_oxide", "dep:crc32fast"]
 
 [dependencies]
 aurafs = { path = "../aurafs" }
+printproto = { path = "../printproto" }
 aurora-vfs = { path = "../vfs" }
 aurora-crypto = { path = "../crypto" }
 apppkg = { path = "../apppkg" }

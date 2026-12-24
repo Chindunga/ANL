@@ -2219,7 +2219,7 @@ def services_smoke():
     powered_off = False
     try:
         require(r"\[ ok \] initd: service manager started as pid 1 \(user system, uid 901\)")
-        for pat in [r"initd\[1\]: supervising as uid 901", r"initd: 21 units, start order: ", r"devd\[\d+\]: ready; decides restarts for drivers started after boot", r"setup: running \(pid \d+\) -> done",
+        for pat in [r"initd\[1\]: supervising as uid 901", r"initd: 22 units, start order: ", r"devd\[\d+\]: ready; decides restarts for drivers started after boot", r"setup: running \(pid \d+\) -> done",
                     r"echod: idle -> starting", r"echod\[\d+\]: ready", r"echod: starting \(pid \d+\) -> running",
                     r"echod: init admitted pid \d+", r'echoc\[\d+\]: reply "echo: hello"', r"echoc: running \(pid \d+\) -> done",
                     r"echoc\[\d+\]: refused: not-permitted", r"nosy: running \(pid \d+\) -> failed",
@@ -4967,6 +4967,104 @@ def wifi_smoke():
         ap_log.close()
     print("".join(open("target/wifiap.log").readlines()[:30]))
 
+def print_smoke():
+    """Network printing: printd (IPP over HTTP, the printproto crate) against a printer written apart from it
+    (scripts/ippprinter.py), over QEMU user networking (the host is 10.0.2.2)."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"print workflow did not reach {pat!r}")
+        return m
+    import shutil
+    jobs = "target/ipp-jobs"
+    shutil.rmtree(jobs, ignore_errors=True)
+    plog = open("target/ippprinter.log", "w")
+    printer = subprocess.Popen([sys.executable, "-I", "scripts/ippprinter.py", "47631", jobs, "900"], stdout=plog, stderr=subprocess.STDOUT, text=True)
+    def printer_said(pat, t=30):
+        end = time.time() + t
+        while time.time() < end:
+            m = re.search(pat, open("target/ippprinter.log").read())
+            if m: return m
+            time.sleep(0.5)
+        return None
+    disk = "target/print-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    q = Qemu("print", DISK=disk)
+    P = "ipp://10.0.2.2:47631"
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        require(r"\[ ok \] print: printd \(pid \d+, uid 909, console/memory/messages/network only\) started by initd", 0, 60)
+        q.run("print printers", r"out:   none on the network")
+        # Only an admin changes the printer list.
+        q.run(f"print add office {P}/ipp/print", r"out: [^\n]*only an admin adds printers")
+        q.run("become admin 0000", r"admin"); time.sleep(1)
+        n = q.mark(); q.run(f"print add office {P}/ipp/print", rf"out: [^\n]*printer 'office' added: {re.escape(P)}/ipp/print \(the default\)")
+        require(rf"\[ ok \] print: {re.escape(P)}/ipp/print is Aurora Test Printer, idle, accepting jobs, takes text/plain, application/pdf, application/octet-stream", n, 30)
+        if not printer_said(r"ipp: Get-Printer-Attributes /ipp/print uri=ipp://10.0.2.2:47631/ipp/print asked=printer-name,printer-state,"):
+            failures.append("print: the printer was not asked for its attributes")
+        q.run(f"print add busy {P}/ipp/busy", r"out: [^\n]*printer 'busy' added")
+        q.run(f"print add picky {P}/ipp/picky", r"out: [^\n]*printer 'picky' added")
+        n = q.mark(); q.run("print add nobody ipp://10.0.2.2:47639/ipp/print", r"out: [^\n]*printer 'nobody' added")
+        require(r"\[warn\] print: ipp://10.0.2.2:47639/ipp/print did not answer the check", n, 40)
+        q.run("print add bad http://10.0.2.2/", r"out: [^\n]*not a printer address")
+        n = q.mark(); q.run("print printers", r"out:   office\s+ipp://10.0.2.2:47631/ipp/print\s+\(default\)")
+        require(r"out:   nobody\s+ipp://10.0.2.2:47639/ipp/print", n, 5)
+        # A page to the default printer: the printer gets the same bytes, with its name, user and format.
+        text = "Printed through printd over IPP"
+        q.run(f"put ~/page.txt {text}", r"out: [^\n]*wrote")
+        n = q.mark(); q.run("print ~/page.txt", r"out: [^\n]*job \d+ for 'office' \(\d+ bytes, text/plain\)")
+        m = require(rf"\[ ok \] print: job (\d+) \((\d+) bytes\) sent to {re.escape(P)}/ipp/print: printer job (\d+), pending", n, 30)
+        pj = printer_said(r"ipp: Print-Job /ipp/print uri=ipp://10.0.2.2:47631/ipp/print user=admin job-name=page.txt format=text/plain version=1.1: job (\d+), (\d+) bytes")
+        if not pj: failures.append("print: the printer did not log the job with its name, user and format")
+        else:
+            body = open(f"{jobs}/job-{pj.group(1)}.bin", "rb").read()
+            if body.rstrip(b"\n") != text.encode(): failures.append(f"print: the printer got {body[:60]!r}, not the page")
+            if pj.group(1) != m.group(3): failures.append("print: the printer's job number was not reported")
+        # A busy printer: printd tries again until it takes the job.
+        n = q.mark(); q.run("print ~/page.txt on busy", r"out: [^\n]*job \d+ for 'busy'")
+        require(rf"\[warn\] print: job \d+ to {re.escape(P)}/ipp/busy: the printer is busy; trying again in 3 s \(try 2 of 4\)", n, 30)
+        require(rf"\[ ok \] print: job \d+ \(\d+ bytes\) sent to {re.escape(P)}/ipp/busy: printer job \d+, pending", n, 60)
+        # A format the printer does not take: failed at once, not tried again.
+        n = q.mark(); q.run("print ~/page.txt on picky", r"out: [^\n]*job \d+ for 'picky'")
+        require(rf"\[fail\] print: job \d+ to {re.escape(P)}/ipp/picky: the printer does not take that document format", n, 30)
+        # A printer that never answers: four tries, then failed.
+        n = q.mark(); q.run("print ~/page.txt on nobody", r"out: [^\n]*job \d+ for 'nobody'")
+        require(r"\[fail\] print: job \d+ to ipp://10.0.2.2:47639/ipp/print: [^\n]*\(after 4 tries\)", n, 120)
+        # A job waiting for its next try can be canceled.
+        n = q.mark(); q.run("print ~/page.txt on nobody", r"out: [^\n]*job (\d+) for 'nobody'")
+        jm = require(r"\[warn\] print: job (\d+) to ipp://10.0.2.2:47639/ipp/print: [^\n]*trying again", n, 40)
+        q.run(f"print cancel {jm.group(1)}", r"out: [^\n]*asked the print service to cancel job")
+        require(rf"\[ ok \] print: job {jm.group(1)} canceled before it was sent", n, 15)
+        n = q.mark(); q.run("print status", r"out: Print service \(printd\)")
+        require(r"out:   job \d+  page.txt  admin  -> ipp://10.0.2.2:47631/ipp/print  printed \(printer job \d+, pending\)", n, 5)
+        require(r"out:   job \d+  page.txt  admin  -> ipp://10.0.2.2:47631/ipp/picky  failed: the printer does not take that document format", n, 5)
+        require(rf"out:   job {jm.group(1)}  page.txt  admin  -> ipp://10.0.2.2:47639/ipp/print  canceled", n, 5)
+        require(r"out:   printer ipp://10.0.2.2:47631/ipp/print: Aurora Test Printer, idle", n, 5)
+        q.run("print remove nobody", r"out: [^\n]*printer 'nobody' removed")
+        q.run("print ~/page.txt on nobody", r"out: [^\n]*no printer of that name")
+        # printd runs under initd: restarted, it comes back and prints again.
+        n = q.mark(); q.run("services restart printd", r"asked initd to restart printd")
+        require(r"\[ ok \] print: printd \(pid \d+, uid 909, console/memory/messages/network only\) started by initd", n, 40)
+        n = q.mark(); q.run("print ~/page.txt", r"out: [^\n]*job \d+ for 'office'")
+        require(rf"\[ ok \] print: job \d+ \(\d+ bytes\) sent to {re.escape(P)}/ipp/print", n, 30)
+        # The page is never logged by the print service.
+        if re.search(r"print[^\n]*" + re.escape(text), "\n".join(l for l in log().splitlines() if not l.startswith("cmd:"))):
+            failures.append("print: the page's text appears in a print log line")
+        q.shot("print")
+    finally:
+        q.quit()
+        printer.terminate()
+        plog.close()
+    print("".join(open("target/ippprinter.log").readlines()[:20]))
+
+if os.environ.get("ONLY") == "print":
+    print_smoke()
+    print_limits(); print("FAILURES:", failures) if failures else print("PRINT SMOKE PASSED")
+    sys.exit(1 if failures else 0)
 if os.environ.get("ONLY") == "wifi":
     wifi_smoke()
     print_limits(); print("FAILURES:", failures) if failures else print("WIFI SMOKE PASSED")
