@@ -1061,7 +1061,7 @@ pub mod snd {
 /// The kernel reads fixed offsets only and checks every index.
 pub mod usb {
     pub const MAGIC: u32 = 0x3142_5355; // "USB1"
-    pub const BYTES: usize = 8192;
+    pub const BYTES: usize = 16384;
     pub const PAGES: usize = BYTES / 4096;
     // Kernel-written: MAGIC, EPOCH, EV_TAIL. Driver-written: the rest.
     pub const O_MAGIC: usize = 0;
@@ -1103,13 +1103,15 @@ pub mod usb {
     pub const ROLE_PRINTER: u8 = 4;
     /// Input reports: `EV_SLOTS` entries of `EV_BYTES`: role (ROLE_*), length, two zero bytes, the boot
     /// protocol report (8 bytes), four zero bytes.
+    /// The kernel's loop can stand still for 10 s (a disk driver that hangs); the ring holds what a person types
+    /// meanwhile: 256 keys, down and up.
     pub const EV_AT: usize = 256;
-    pub const EV_SLOTS: usize = 64;
+    pub const EV_SLOTS: usize = 512;
     pub const EV_BYTES: usize = 16;
     pub const ROLE_KEYBOARD: u8 = 1;
     pub const ROLE_MOUSE: u8 = 2;
     /// The device description: lines of ASCII, as `usb` prints them.
-    pub const DESC_AT: usize = 1280;
+    pub const DESC_AT: usize = EV_AT + EV_SLOTS * EV_BYTES;
     pub const DESC_BYTES: usize = BYTES - DESC_AT;
 }
 

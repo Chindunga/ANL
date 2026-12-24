@@ -4521,6 +4521,9 @@ def faults_smoke():
         else:
             pid = m.group(1)
             n = q.mark(); q.type(f"kselftest freeze {pid}"); require(rf"kselftest: freeze pid {pid}: done", n, 20)
+            # The first write meets the hung disk and the kernel's loop waits for it; what is typed meanwhile (more
+            # than 64 key reports) is not lost.
+            q.type("put ~/stall.txt x"); time.sleep(1.5)
             q.run("put ~/hung.txt written past a hung driver", r"out: wrote", 15)
             q.run("sync")
             require(rf"\[warn\] storage: driver pid {pid} did not answer a request to [^\n]* in 10 s; ending it", n, 60)
@@ -4529,6 +4532,7 @@ def faults_smoke():
             time.sleep(2)
             q.run("read ~/hung.txt", r"out: written past a hung driver", 20)
             q.run("check", r"out: [^\n]*clean: no errors", 60)
+            if re.search(r"usb: \d+ input report\(s\) overwritten", log()[n:]): failures.append("faults: keys typed while the disk hung were lost")
             if re.search(r"storage: no working driver|still busy with a request that timed out", log()[n:]): failures.append("faults: the disk did not recover from a hung driver")
         text = log()
         for bad in ["KERNEL PANIC", "kernel fault", "[fail] exception in kernel", "double fault"]:
