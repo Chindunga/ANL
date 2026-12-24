@@ -8,6 +8,8 @@
 //! Each confined device gets an empty domain; its DMA buffers and (for display drivers) the screen buffer are mapped
 //! with I/O virtual address = physical address. When the driver ends, its entry is cleared and DMA is blocked.
 //!
+//! Where the hardware can, interrupts are held to the same rule: a device raises only the vector it was given.
+//!
 //! This file holds the policy and the domains; the two submodules know the hardware.
 use alloc::format;
 use alloc::string::String;
@@ -26,6 +28,11 @@ type Bdf = (u8, u8, u8);
 const BLOCKED_DID: u16 = 0;
 const OPEN_DID: u16 = 1;
 
+/// Interrupt vectors devices can have at one time.
+const IRQS: usize = crate::uirq::COUNT;
+/// An interrupt message as a device sends it: a 32-bit write of `data` to `address`.
+pub struct Message { pub address: u32, pub data: u32 }
+
 /// What a device reaches: nothing, all memory, or a domain (its table's root, its id).
 #[derive(Clone, Copy)]
 enum Route { Blocked, Open, Domain(u64, u16) }
@@ -43,10 +50,12 @@ impl Hw {
     fn set(&mut self, b: Bdf, r: Route, was: u16) -> bool { match self { Hw::Vtd(u) => u.set(b, r), Hw::Amd(v) => v.set(b, r, was) } }
     /// Drops the cached translations of a domain (VT-d: of all). False if the unit did not confirm it.
     fn invalidate(&mut self, did: u16) -> bool { match self { Hw::Vtd(u) => u.invalidate(), Hw::Amd(v) => v.invalidate(did) } }
+    fn checks_interrupts(&self) -> bool { match self { Hw::Vtd(u) => u.checks_interrupts(), Hw::Amd(_) => true } }
+    fn interrupt(&mut self, b: Bdf, i: usize, to: Option<(u8, u8)>) -> Option<Message> { match self { Hw::Vtd(u) => u.interrupt(b, i, to), Hw::Amd(v) => v.interrupt(b, i, to) } }
     fn resume(&mut self) -> bool { match self { Hw::Vtd(u) => u.resume(), Hw::Amd(v) => v.resume() } }
     fn faults(&mut self) -> Vec<String> { match self { Hw::Vtd(u) => u.faults(), Hw::Amd(v) => v.faults() } }
     #[cfg(feature = "test-serial")]
-    fn route(&self, b: Bdf) -> Route { match self { Hw::Vtd(u) => u.route(b), Hw::Amd(v) => v.route(b) } }
+    fn route(&self, b: Bdf) -> Route { match self { Hw::Vtd(u) => u.route(b), Hw::Amd(v) => v.route(b).0 } }
 }
 
 struct Unit {
@@ -188,23 +197,18 @@ pub fn init(dmar: Option<&[u8]>, ivrs: Option<&[u8]>, ram_top: u64) -> String {
     format!("[ ok ] iommu: {}; a device reaches only its driver's DMA memory, one without a driver none; {} display device(s) {} until a driver starts", line, open.len(), how)
 }
 
-/// After S3 the unit has lost its registers: hand it the same tables again. If it does not come back, nothing
-/// stands between the devices and memory any more: bus mastering of every confined device is turned off, and the
-/// unit counts as failed, so no driver starts or gets DMA memory again (`required`).
-pub fn resume() {
+/// After S3 the unit has lost its registers: hand it the same tables again, while the devices' bus mastering is still off.
+/// Whether they may have it back: if the unit does not return, nothing stands between them and memory any more, so it
+/// stays off, and the unit counts as failed, so no driver starts or gets DMA memory again (`required`).
+pub fn resume() -> bool {
     let mut g = UNIT.lock();
-    let Some(u) = g.as_mut() else { return };
+    let Some(u) = g.as_mut() else { return true };
     let ok = (0..2).any(|_| u.hw.resume());
-    if !ok {
-        for Domain { bdf: (b, d, f), .. } in &u.domains {
-            let c = crate::drivers::pci::read32(*b, *d, *f, 0x04);
-            crate::drivers::pci::write32(*b, *d, *f, 0x04, (c & 0xFFFF) & !0x4);
-        }
-        // Its tables stay allocated: nothing says the unit stopped walking them.
-        core::mem::forget(g.take());
-    }
+    // Its tables stay allocated: nothing says the unit stopped walking them.
+    if !ok { core::mem::forget(g.take()); }
     drop(g);
-    crate::serial::write_line(if ok { "[ ok ] iommu: translation back on after sleep" } else { "[fail] iommu: the unit did not come back after sleep; its devices' DMA is turned off" });
+    crate::serial::write_line(if ok { "[ ok ] iommu: translation back on after sleep" } else { "[fail] iommu: the unit did not come back after sleep; devices keep their DMA turned off" });
+    ok
 }
 
 pub fn active() -> bool { UNIT.lock().is_some() }
@@ -262,6 +266,16 @@ pub fn block(bdf: Bdf) -> bool {
     drop(u.domains.swap_remove(at));
     true
 }
+
+/// Whether devices can raise only the interrupts the kernel gave them (`interrupt`), however they write a message.
+pub fn checks_interrupts() -> bool { UNIT.lock().as_ref().is_some_and(|u| u.hw.checks_interrupts()) }
+
+/// Lets a device raise `vector` on the CPU with APIC id `cpu`, as the `i`th interrupt in use, and returns the message it
+/// must send for that. None if the unit did not take it. Only where interrupts are checked.
+pub fn interrupt(bdf: Bdf, i: usize, vector: u8, cpu: u8) -> Option<Message> { UNIT.lock().as_mut()?.hw.interrupt(bdf, i, Some((vector, cpu))) }
+
+/// Takes the `i`th interrupt back from a device. False if the unit did not confirm it.
+pub fn no_interrupt(bdf: Bdf, i: usize) -> bool { UNIT.lock().as_mut().is_none_or(|u| u.hw.interrupt(bdf, i, None).is_some()) }
 
 /// Cuts a confined device off from all memory (`on`), or gives it its own domain back, keeping the domain's
 /// mappings. For the IOMMU self-test, which checks that a blocked device really is blocked. False when the

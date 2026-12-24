@@ -37,6 +37,17 @@ fn transfer(bar: u64, src: u64, dst: u64, len: u64, to_ram: bool) -> bool {
     false
 }
 
+/// Has the device write an interrupt message of its own making: `data` to `address`, in the interrupt address range.
+fn forge(bar: u64, what: &str, address: u64, data: u32) {
+    let Some((va, pa)) = drv::dma(1) else { return };
+    unsafe { core::ptr::write_volatile(va as *mut u32, data) };
+    if transfer(bar, pa, EDU_BUF, 4, false) && transfer(bar, EDU_BUF, address, 4, true) {
+        Line::new().s("baddrv: device sent a made-up interrupt message, ").s(what).say();
+    }
+}
+/// The last vector the kernel gives to devices, which no driver has here; nothing happens if it fires.
+const FREE_VECTOR: u32 = 0x5F;
+
 /// The device as the attacker: DMA inside the driver's buffer must work; DMA to memory outside it (kernel memory,
 /// another region, and the buffer of the driver instance before this one, freed when it crashed) must be blocked
 /// by the IOMMU. The kernel logs each block; the suite checks those lines.
@@ -59,6 +70,9 @@ fn device_attacks(bar: u64) {
         transfer(bar, EDU_BUF, stale, 64, true);
         Line::new().s("baddrv: device write to the previous instance's freed buffer sent to ").h(stale).say();
     }
+    // Interrupts: a plain message, and VT-d's own format, naming entry 15 of its table, which is that vector's.
+    forge(bar, "plain", 0xFEE0_0000, FREE_VECTOR);
+    forge(bar, "by table entry", 0xFEE0_0010 | 15 << 5, 0);
     // This instance's buffer, for the next one (after the crash below).
     unsafe { core::ptr::write_volatile(reg(bar, DST), pa) };
 }
@@ -107,8 +121,13 @@ fn main() -> i32 {
     let id = drv::map_bar(0).map(|b| unsafe { core::ptr::read_volatile(b as *const u32) });
     // The device itself turns hostile (roadmap 7.1), only when the IOMMU confines it: without one these
     // writes would land in memory that is not ours.
-    if dev.dma_confined { if let Some(bar) = drv::map_bar(0) { device_attacks(bar); } }
-    else { Line::new().s("baddrv: device DMA attacks skipped: the IOMMU does not confine this device").say(); }
+    let bar = drv::map_bar(0);
+    if dev.dma_confined { if let Some(bar) = bar { device_attacks(bar); } }
+    else {
+        // Harmless anywhere, and it shows that the attack works where nothing stops it.
+        if let Some(bar) = bar { forge(bar, "plain", 0xFEE0_0000, FREE_VECTOR); }
+        Line::new().s("baddrv: device DMA attacks skipped: the IOMMU does not confine this device").say();
+    }
     if id != Some(0x0100_00ed) { bad.set(bad.get() + 1); Line::new().s("baddrv: BAD its own BAR0 did not read the edu id").say(); }
     Line::new().s("baddrv: ").u(n.get() as u64).s(" attempts, ").u(bad.get() as u64).s(" BAD; edu id ").h(id.unwrap_or(0) as u64).say();
     // Finally, a crash: the kernel restarts the driver up to three times and then gives up.

@@ -2659,6 +2659,10 @@ def hostile_driver_smoke():
             require(r"baddrv: " + re.escape(a) + r" refused ok")
         require(r"baddrv: 19 attempts, 0 BAD; edu id 0x10000ed")
         device_attacks("intel-iommu")
+        # A message in VT-d's own format that names an entry no device has. (QEMU lets plain messages through, which
+        # real units refuse, and does not say which device a message written by DMA came from.)
+        require(r"baddrv: device sent a made-up interrupt message, by table entry", 0, 30)
+        require(r"\[deny\] iommu: blocked interrupt by \S+ entry 15 \(fault reason 0x22\)", 0, 30)
         if "baddrv: BAD" in log(): failures.append("hostile driver: " + re.search(r"baddrv: BAD[^\n]*", log()).group(0))
         for k in (1, 2, 3):
             require(r"drivers: baddrv \(pid \d+\) ended; restarted as pid \d+ \(restart " + str(k) + r" of 3\)", 0, 60)
@@ -2685,10 +2689,19 @@ def hostile_driver_smoke():
         time.sleep(0.5); q.shot("hostile-driver")
     finally:
         q.quit()
+    # No IOMMU: the interrupt message the device made up arrives (so the attack is a real one), and the kernel says so.
+    q = Qemu("hostile-driver-bare", ["-device", "edu,dma_mask=0xffffffffffffffff"], DISK=disk)
+    try:
+        require(r"baddrv: device sent a made-up interrupt message, plain", 0, 120)
+        require(r"\[warn\] irq: a message on vector 0x5f, which no driver has", 0, 30)
+    finally:
+        q.quit()
     # The same device behind an AMD IOMMU.
     q = Qemu("hostile-driver-amd", ["-device", "amd-iommu" + AMD_REMAP, "-device", "edu,dma_mask=0xffffffffffffffff"], DISK=disk)
     try:
         device_attacks("amd-iommu")
+        require(r"baddrv: device sent a made-up interrupt message, by table entry", 0, 30); time.sleep(1)
+        if "on vector 0x5f, which no driver has" in log(): failures.append("hostile driver: AMD-Vi let a made-up interrupt message through")
         require(r"\[fail\] drivers: baddrv \(pid \d+\) ended; not restarted again after 3 restarts", 0, 60)
         if "baddrv: BAD" in log(): failures.append("hostile driver: " + re.search(r"baddrv: BAD[^\n]*", log()).group(0))
         require(r"frame: [^\n]*locked=true", 0, 240)
@@ -3793,7 +3806,7 @@ def iommu_smoke():
     for unit, name in (("amd-iommu", r"AMD-Vi, \d+ unit\(s\), the first at 0x[0-9a-f]+,"), ("intel-iommu", r"VT-d \d+\.\d+ at 0x[0-9a-f]+")):
         q = Qemu("iommu-" + unit, args=["-device", unit + (AMD_REMAP if unit == "amd-iommu" else "")], DISK=disk)
         try:
-            require(r"\[ ok \] iommu: " + name + r" on \([34]-level tables", 0, 240)
+            require(r"\[ ok \] iommu: " + name + r" on \([34]-level tables, [^\n]*; interrupts checked\)", 0, 240)
             require(r"\[ ok \] iommu: \S+ \(e1000[^)]*\) confined to DMA domain \d+ \(pid \d+\)", 0, 120)
             # The confined driver still works: its mailbox and rings are in its domain.
             require(r"drivers: pid \d+ registered its network mailbox", 0, 120)
@@ -3808,6 +3821,12 @@ def iommu_smoke():
             require(r"kselftest: iommu: \d+ blocked access\(es\) while confined; codec id before (0x[0-9a-f]+), after \1: ok", n, 30)
             # A device without a driver reaches no memory at all; only the firmware's display does.
             require(r"kselftest: iommu: \d+ device\(s\) blocked, \d+ confined, \d+ open; 0 open without a display, 0 without a driver mastering the bus: ok", n, 30)
+            # Interrupts go through the unit's table and still arrive: the USB driver's count goes up (the disk driver polls).
+            def delivered():
+                n = q.mark(); q.run("drivers", r"interrupt: MSI-X vector 0x53, \d+ delivered")
+                return int(re.search(r"interrupt: MSI-X vector 0x53, (\d+) delivered", log()[n:]).group(1))
+            before = delivered(); time.sleep(1); after = delivered()
+            if after <= before: failures.append(f"iommu: {unit}: no USB interrupt arrived ({before} at first, {after} after)")
             n = q.mark(); q.run("power status")
             # Sleep takes the unit's registers; the same tables must confine the same devices afterwards.
             n = q.mark(); q.type("power sleep 5")
@@ -3817,6 +3836,8 @@ def iommu_smoke():
             n = q.mark(); q.click(300, 300); q.type("kselftest iommu")
             require(r"kselftest: iommu: \d+ blocked access\(es\) while confined; codec id before (0x[0-9a-f]+), after \1: ok", n, 30)
             require(r"kselftest: iommu: \d+ device\(s\) blocked, \d+ confined, \d+ open; 0 open without a display, 0 without a driver mastering the bus: ok", n, 30)
+            before = delivered(); time.sleep(1); after = delivered()
+            if after <= before: failures.append(f"iommu: {unit}: no USB interrupt arrived after sleep ({before} at first, {after} after)")
             if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("iommu: [fail] in the serial log")
             if re.search(r"\[deny\] iommu: blocked DMA", log()): failures.append("iommu: a device was blocked in normal use")
             if unit == "amd-iommu": continue

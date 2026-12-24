@@ -16,9 +16,11 @@
 //!   (`on_sleep`), by which time it has dealt with its device.
 //!
 //! `cfg` refuses writes inside the MSI and MSI-X capabilities (`protected`), so a driver cannot aim its
-//! device's messages at another vector or CPU. (Without IOMMU interrupt remapping a device can still forge a
-//! message by DMA to the interrupt address range; this closes the path through configuration space.)
+//! device's messages at another vector or CPU. A device can also write a message itself, by DMA to the interrupt
+//! address range. With an IOMMU that checks interrupts (`iommu::interrupt`) such a message is dropped unless it is
+//! the one the device was given; without, nothing stops it.
 use crate::drivers::pci;
+use crate::iommu::{self, Message};
 use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering::Relaxed};
 use x86_64::instructions::interrupts::without_interrupts;
 
@@ -26,6 +28,8 @@ pub const BASE: u8 = 0x50;
 pub const COUNT: usize = 16;
 /// Owner pid of each message vector (0: free).
 static VEC_PID: [AtomicU32; COUNT] = [const { AtomicU32::new(0) }; COUNT];
+/// Vectors no driver owns that fired: a device made the message up, or sent it after its driver ended.
+static STRAY: AtomicU16 = AtomicU16::new(0);
 static VEC_HITS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 /// Drivers on each PIC line (up to four share one), and the interrupts seen on it.
 static LINE_PID: [[AtomicU32; 4]; 16] = [const { [const { AtomicU32::new(0) }; 4] }; 16];
@@ -97,13 +101,21 @@ fn find_cap(b: u8, d: u8, f: u8, id: u8) -> Option<u8> {
     None
 }
 
-/// The message address for fixed delivery to the bootstrap CPU.
-fn msi_address() -> u32 { 0xFEE0_0000 | (crate::smp::apic_id_of(0) & 0xFF) << 12 }
+/// The message for vector `v`, delivered to the bootstrap CPU. Through the IOMMU where it checks interrupts.
+fn message(dev: (u8, u8, u8), v: u8) -> Option<Message> {
+    let cpu = crate::smp::apic_id_of(0) as u8;
+    if iommu::checks_interrupts() { return iommu::interrupt(dev, (v - BASE) as usize, v, cpu); }
+    Some(Message { address: 0xFEE0_0000 | u32::from(cpu) << 12, data: u32::from(v) })
+}
 
 fn lapic_ready() -> bool { crate::smp::TIMER_COUNT.load(Relaxed) != 0 && crate::smp::apic_id_of(0) != u32::MAX }
 
-fn take_vector(pid: u32) -> Option<u8> {
-    (0..COUNT).find(|&i| VEC_PID[i].compare_exchange(0, pid, Relaxed, Relaxed).is_ok()).map(|i| BASE + i as u8)
+/// A free vector, and the message a device raises it with.
+fn take_vector(pid: u32, dev: (u8, u8, u8)) -> Option<(u8, Message)> {
+    let i = (0..COUNT).find(|&i| VEC_PID[i].compare_exchange(0, pid, Relaxed, Relaxed).is_ok())?;
+    let v = BASE + i as u8;
+    // A vector whose message the IOMMU did not take stays taken: it may still be on its way there.
+    message(dev, v).map(|m| (v, m))
 }
 
 /// Programs the device's interrupt for the driver `pid`. `bars` are the device's BARs.
@@ -119,8 +131,8 @@ fn setup(pid: u32, dev: &pci::Dev, bars: &[(u64, u64, bool); 6]) -> Armed {
     if let Some(p) = msix { a.caps[1] = (p, 12); }
     if lapic_ready() {
         if let Some(p) = msi {
-            if let Some(v) = take_vector(pid) {
-                program_msi(b, d, f, p, v);
+            if let Some((v, m)) = take_vector(pid, (b, d, f)) {
+                program_msi(b, d, f, p, &m);
                 a.mode = Mode::Msi(v);
                 return a;
             }
@@ -133,9 +145,9 @@ fn setup(pid: u32, dev: &pci::Dev, bars: &[(u64, u64, bool); 6]) -> Armed {
             let (pbar, poff) = ((pba & 7) as usize, (pba & !7) as u64);
             let fits = tbar < 6 && bars[tbar].2 && toff + n * 16 <= bars[tbar].1;
             if fits {
-                if let Some(v) = take_vector(pid) {
+                if let Some((v, m)) = take_vector(pid, (b, d, f)) {
                     a.holes = [(tbar as u8, toff, n * 16), (pbar as u8, poff, n.div_ceil(64) * 8)];
-                    program_msix(b, d, f, p, bars[tbar].0 + toff, n, v);
+                    program_msix(b, d, f, p, bars[tbar].0 + toff, n, &m);
                     a.mode = Mode::MsiX(v);
                     return a;
                 }
@@ -157,28 +169,28 @@ fn setup(pid: u32, dev: &pci::Dev, bars: &[(u64, u64, bool); 6]) -> Armed {
     a
 }
 
-fn program_msi(b: u8, d: u8, f: u8, p: u8, v: u8) {
+fn program_msi(b: u8, d: u8, f: u8, p: u8, m: &Message) {
     let ctl = pci::read32(b, d, f, p) >> 16;
     let wide = ctl & 0x80 != 0;
     // Off while it is changed; one message (multiple message enable = 0).
     pci::write32(b, d, f, p, (pci::read32(b, d, f, p) & 0xFFFF) | ((ctl & !0x71) << 16));
-    pci::write32(b, d, f, p + 4, msi_address());
+    pci::write32(b, d, f, p + 4, m.address);
     let data_at = if wide { pci::write32(b, d, f, p + 8, 0); p + 12 } else { p + 8 };
-    pci::write32(b, d, f, data_at, v as u32);
+    pci::write32(b, d, f, data_at, m.data);
     if ctl & 0x100 != 0 { pci::write32(b, d, f, if wide { p + 16 } else { p + 12 }, 0); } // unmask vector 0
     pci::write32(b, d, f, p, (pci::read32(b, d, f, p) & 0xFFFF) | (((ctl & !0x70) | 1) << 16));
 }
 
-fn program_msix(b: u8, d: u8, f: u8, p: u8, table: u64, n: u64, v: u8) {
+fn program_msix(b: u8, d: u8, f: u8, p: u8, table: u64, n: u64, m: &Message) {
     crate::paging::map_mmio(table & !0xFFF, (n * 16 + (table & 0xFFF) + 0xFFF) & !0xFFF);
     let w = |o: u64, x: u32| crate::drivers::mmio::w32(table + o, x);
     // Function mask on while the table is written.
     let ctl = pci::read32(b, d, f, p) >> 16;
     pci::write32(b, d, f, p, (pci::read32(b, d, f, p) & 0xFFFF) | ((ctl | 0x4000) << 16));
     for i in 0..n { w(i * 16 + 12, 1); }
-    w(0, msi_address());
+    w(0, m.address);
     w(4, 0);
-    w(8, v as u32);
+    w(8, m.data);
     w(12, 0);
     pci::write32(b, d, f, p, (pci::read32(b, d, f, p) & 0xFFFF) | (((ctl & !0x4000) | 0x8000) << 16));
 }
@@ -193,7 +205,9 @@ fn disarm(pid: u32, dev: (u8, u8, u8), a: &Armed) {
                 let off = if matches!(a.mode, Mode::Msi(_)) { 1u32 << 16 } else { 0x8000u32 << 16 };
                 pci::write32(b, d, f, p, dw & !off);
             }
-            let _ = VEC_PID[(v - BASE) as usize].compare_exchange(pid, 0, Relaxed, Relaxed);
+            // Another device gets the vector only once this one can no longer raise it.
+            let i = (v - BASE) as usize;
+            if !iommu::checks_interrupts() || iommu::no_interrupt(dev, i) { let _ = VEC_PID[i].compare_exchange(pid, 0, Relaxed, Relaxed); }
         }
         Mode::Intx(l) => {
             for s in &LINE_PID[l as usize] { let _ = s.compare_exchange(pid, 0, Relaxed, Relaxed); }
@@ -211,13 +225,19 @@ fn disarm(pid: u32, dev: (u8, u8, u8), a: &Armed) {
 pub fn rearm(pid: u32, dev: &pci::Dev, bars: &[(u64, u64, bool); 6], a: &Armed) {
     let (b, d, f) = (dev.bus, dev.dev, dev.func);
     match a.mode {
-        Mode::Msi(v) => if let Some(p) = find_cap(b, d, f, 0x05) { program_msi(b, d, f, p, v) },
-        Mode::MsiX(v) => if let Some(p) = find_cap(b, d, f, 0x11) {
-            let t = pci::read32(b, d, f, p + 4);
-            let n = ((pci::read32(b, d, f, p) >> 16) & 0x7FF) as u64 + 1;
-            let tbar = (t & 7) as usize;
-            if tbar < 6 { program_msix(b, d, f, p, bars[tbar].0 + (t & !7) as u64, n, v); }
-        },
+        Mode::Msi(v) | Mode::MsiX(v) => {
+            let Some(m) = message((b, d, f), v) else {
+                return crate::serial::write_line(&alloc::format!("[warn] irq: the IOMMU did not take vector {:#x} back after sleep; pid {} polls its device", v, pid));
+            };
+            if let Mode::Msi(_) = a.mode {
+                if let Some(p) = find_cap(b, d, f, 0x05) { program_msi(b, d, f, p, &m); }
+            } else if let Some(p) = find_cap(b, d, f, 0x11) {
+                let t = pci::read32(b, d, f, p + 4);
+                let n = ((pci::read32(b, d, f, p) >> 16) & 0x7FF) as u64 + 1;
+                let tbar = (t & 7) as usize;
+                if tbar < 6 { program_msix(b, d, f, p, bars[tbar].0 + (t & !7) as u64, n, &m); }
+            }
+        }
         Mode::Intx(l) => {
             let c = pci::read32(b, d, f, 0x04);
             pci::write32(b, d, f, 0x04, (c & 0xFFFF) & !0x400);
@@ -226,7 +246,6 @@ pub fn rearm(pid: u32, dev: &pci::Dev, bars: &[(u64, u64, bool); 6], a: &Armed) 
         }
         Mode::None => {}
     }
-    let _ = pid;
 }
 
 /// The 4 KiB pages of BAR `bar` (of length `len`) the driver may map, as (offset, length) runs.
@@ -268,6 +287,8 @@ static WIN_TICK: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 static WIN_COUNT: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 static STORMS: AtomicU16 = AtomicU16::new(0);
 
+/// Vectors that fired without an owner since the last call, as a bit mask (bit i: vector `BASE + i`).
+pub fn take_strays() -> u16 { STRAY.swap(0, Relaxed) }
 /// Vectors that stormed since the last call, as a bit mask (bit i: vector `BASE + i`).
 pub fn take_storms() -> u16 { STORMS.swap(0, Relaxed) }
 /// The index of `a`'s message vector, if it has one.
@@ -300,7 +321,7 @@ fn vector(i: usize) {
     if WIN_TICK[i].swap(t, Relaxed) != t { WIN_COUNT[i].store(0, Relaxed); }
     if WIN_COUNT[i].fetch_add(1, Relaxed) + 1 == STORM_PER_TICK { STORMS.fetch_or(1 << i, Relaxed); }
     let pid = VEC_PID[i].load(Relaxed);
-    if pid != 0 { crate::proc::nudge(pid); }
+    if pid != 0 { crate::proc::nudge(pid); } else { STRAY.fetch_or(1 << i, Relaxed); }
     crate::smp::eoi();
 }
 

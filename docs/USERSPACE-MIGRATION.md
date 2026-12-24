@@ -29,7 +29,7 @@ IOMMU, the interrupt controllers and timers) now runs in ring 3.
 
 Device interrupts now wake ring-3 drivers (MSI, MSI-X or legacy INTx, programmed by the kernel; see
 [DRIVERS.md](DRIVERS.md#interrupts)). Left for later: interrupt-driven completion waits inside AHCI and NVMe
-requests (they still spin), and IOMMU interrupt remapping.
+requests (they still spin).
 
 ## After the drivers
 

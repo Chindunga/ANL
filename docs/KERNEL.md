@@ -894,8 +894,8 @@ for segment 0.
   reaches nothing.
 - **Faults.** The fault recording registers are read on every pass of the desktop loop:
   `[deny] iommu: blocked DMA read by 00:07.0 at 0x341c9000 (fault reason 0x6)`.
-- **Invalidation** is register based (global context cache, then global IOTLB) after
-  every change. After S3 the root table is set again and translation turned back on.
+- **Invalidation** (global context cache, then global IOTLB) goes through the unit's
+  queue after every change, or through registers on a unit without one. After S3 the root table is set again and translation turned back on.
 - **Test.** `kselftest iommu` (test builds) asks the ring-3 HD Audio driver for the codec
   id, cuts the controller off from all memory (`iommu::hold`, which clears its context
   entry and keeps its domain), asks again and expects the blocked CORB read to be
@@ -904,8 +904,9 @@ for segment 0.
 
 AMD-Vi works the same way with its own tables; see [DMA-POSTURE.md](DMA-POSTURE.md).
 
-Limits: one VT-d remapping unit, no interrupt remapping, no queued invalidation for VT-d,
-no ATS or PASID. Device scopes are followed for one-hop paths only. In-kernel
+Interrupt messages go through the unit as well (`iommu::interrupt`): a device can raise only the vector it was given.
+
+Limits: one VT-d remapping unit, no ATS or PASID. Device scopes are followed for one-hop paths only. In-kernel
 drivers keep pass-through. The AHCI, NVMe, HD Audio and USB controllers are driven from ring 3, so they
 get their own domains like the other user-mode drivers.
 

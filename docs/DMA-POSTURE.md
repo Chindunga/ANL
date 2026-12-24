@@ -15,7 +15,7 @@ what AuroraOS claims and does not claim. Code: `kernel/src/iommu.rs` (policy; `i
 | Device without a driver | Blocked: no entry in the unit's tables, and bus mastering off | Bus mastering off (the device is trusted to honour the bit) |
 | Display device before its driver starts | Pass-through or identity: all RAM, because the firmware's picture may still be scanned out by DMA. Its own domain once a driver starts | All RAM |
 | After its driver ends | Bus mastering off and context entry cleared; further DMA is blocked and logged as a fault | Bus mastering off only |
-| Interrupt remapping | **Not used**: a device can send any MSI it is able to forge | None |
+| Interrupt messages | The unit passes only the one message the kernel gave the device, and drops the rest. Not on a VT-d unit without interrupt remapping; the boot log then says `interrupts not checked` | A device can send any message it is able to forge |
 | Tested | QEMU `intel-iommu` and `amd-iommu,dma-remap=on` (`iommu` and `hostile-driver` suites) | every other suite |
 
 ## What a ring-3 driver is given
@@ -72,8 +72,10 @@ covered by the quarantine above.
   2026-12-24 the restarted driver was given the old domain.)
 - **Table pages** of an ended domain are freed after the confirmation (before, they leaked). Domain numbers stay
   below what the unit supports (CAP.ND) and are used again only after the confirmation.
-- **After S3** remapping must come back before any driver runs. It is tried twice more; if it still fails, every
-  device's bus mastering is switched off and drivers that need confinement are refused.
+- **After S3** the kernel gives devices their settings back with bus mastering off, turns the unit on (two tries),
+  and only then restores bus mastering and the devices' interrupts. If the unit does not come back, bus mastering
+  stays off and drivers that need confinement are refused. (Before 2026-12-24 bus mastering came first, for a moment
+  without a unit in between.)
 - `kselftest iommu` (test images) reads the unit's own tables back and fails if a device without a driver is open,
   or masters the bus.
 
@@ -91,13 +93,33 @@ covered by the quarantine above.
 - **The IOMMU is a PCI function itself.** The kernel leaves its power and bus mastering alone.
 - In QEMU, `amd-iommu` translates nothing unless it is started with `dma-remap=on`.
 
+## Interrupt messages
+
+An interrupt message (MSI) is a write to a special address range, so a device that masters the bus can make one up:
+any vector, on any CPU. The MSI capability is protected from drivers, but that does not bind the device. Since
+2026-12-24 the unit checks these messages too (`iommu::interrupt`, called by `uirq`).
+
+- **VT-d.** A table of 256 entries, of which 16 are used, one for each driver vector. An entry names a vector, a CPU
+  and the device that may use it; a message from another device, or for an empty entry, is dropped. The device's
+  message carries only the entry's number. Messages in the old format, which name a vector directly, are dropped as
+  well. A blocked one is logged: `[deny] iommu: blocked interrupt by <device>, entry N (fault reason 0x22)`.
+- **AMD-Vi.** Each device's entry in the device table points at its own small interrupt table; a device without a
+  vector has none, and all its messages are dropped.
+- **A vector is used again** only after the unit confirmed that the old device lost it.
+- **Legacy INTx** lines are wires to the interrupt controller, not messages, and are not checked.
+- **A message on a vector no driver has** gives `[warn] irq: a message on vector 0x5f, which no driver has`, with
+  or without an IOMMU. A made-up message on a vector in use only wakes that driver early.
+- **What QEMU does not show.** Its VT-d lets old-format messages through, which the specification forbids, and it
+  does not say which device a message written by DMA came from. So the refusal of old-format messages and the
+  check of the sender on VT-d are written from the specification and not tested.
+
 ## Configurations that are not supported
 
 | Configuration | What happens |
 |---|---|
 | AMD-Vi: devices behind a bridge that puts its own number on their requests | They cannot be told apart, so they get no ring-3 driver |
 | AMD-Vi: memory the firmware wants a device to keep reaching (IVMD blocks) | Ignored; such a device is blocked like any other. The same holds for VT-d's RMRR |
-| Interrupt remapping | Not used on any machine. A device that masters the bus can write a forged interrupt message; drivers cannot make the kernel do it for them, since the MSI capability is protected |
+| VT-d without interrupt remapping or without queued invalidation | DMA is confined; interrupt messages are not checked |
 | More than one VT-d unit | One is used: the unit that covers all PCI devices if there is one (usual on Intel machines, where integrated graphics has its own), else the first. A device of another unit gets no ring-3 driver, and nothing stops its DMA but its bus-master bit |
 | VT-d or AMD-Vi present but not usable (a damaged table, no 3- or 4-level tables, failed start) | PCI drivers in ring 3 are refused |
 | Peer-to-peer traffic below a switch without ACS | Not seen by the unit, so not controlled |
@@ -142,7 +164,11 @@ then:
   crash, the next instance has the device write to that address, the previous driver's freed buffer. The IOMMU
   blocks it: the restarted driver gets a new domain without the old mappings.
 
-Without an IOMMU the driver skips these writes, since they would land in memory that is not its own.
+- **made-up interrupts:** the device writes two interrupt messages for vector 0x5F, which no driver has. AMD-Vi drops
+  both. VT-d drops the one that names an empty table entry; the other passes in QEMU (see above).
+
+Without an IOMMU the driver skips the memory writes, since they would land in memory that is not its own. It still
+sends the plain interrupt message, and the suite checks that it arrives: the attack is real where nothing stops it.
 
 ## Claims
 
@@ -153,7 +179,7 @@ DMA buffers. This claim is QEMU-tested, not hardware-validated.
 AuroraOS does **not** claim:
 
 - protection against a malicious or faulty device without an IOMMU;
-- protection against forged MSIs (no interrupt remapping);
+- protection against forged interrupt messages where the boot log does not say `interrupts checked`;
 - malformed or inconsistent PCI bridge paths: those scopes are not accepted, and ring-3 driver admission remains fail-closed;
 - protection against a display device before its driver starts (it stays in pass-through);
 - that a device without an IOMMU honours a cleared bus-master bit;
@@ -165,7 +191,7 @@ AuroraOS does **not** claim:
 | Gap | Risk | Next step |
 |---|---|---|
 | No AMD-Vi support | R-04 | **Done 2026-12-24** in QEMU; not tried on an AMD machine |
-| No interrupt remapping | C1 on hostile devices | Enable it in VT-d and AMD-Vi |
+| No interrupt remapping | C1 on hostile devices | **Done 2026-12-24** in VT-d and AMD-Vi, in QEMU; old-format messages on VT-d need real hardware to test |
 | Unbound devices in pass-through | C1 on hostile devices | **Done 2026-12-24:** blocked. What is left is the display device before its driver starts |
 | No policy refused a DMA driver when no IOMMU is present | R-04 | **Done 2026-12-16 for driver packages:** `iommu=required` in `/system/drivers/dma-policy` (admin only) keeps network and display packages off without an IOMMU (QEMU tested, `iommu` suite). Built-in storage, USB and sound drivers still start: the machine must boot |
 | PCI bridge path resolution depends on live firmware bus numbering | malformed or inconsistent paths may prevent a device from starting | Add platform tests for multi-hop and nested bridge scopes; keep unresolved paths fail-closed |

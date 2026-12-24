@@ -1,11 +1,12 @@
 //! AMD-Vi: the units of the ACPI IVRS table. One device table serves them all, with an entry for every number a device
 //! can have; whoever has no domain of its own points at an empty page table, so its DMA is refused and reported.
 //! Changes are told to every unit through its command buffer, and a completion word in memory confirms them.
-//! Interrupts pass unmapped (no interrupt remapping), and devices may not keep translations of their own (no ATS).
+//! A device's interrupt messages go through a table of its own, or are refused. Devices may not keep translations of
+//! their own (no ATS).
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use super::{flush, page, wait, Bdf, Route, Shape, BLOCKED_DID, OPEN_DID};
+use super::{flush, page, wait, Bdf, Message, Route, Shape, BLOCKED_DID, IRQS, OPEN_DID};
 use crate::drivers::ivrs::{self, Units};
 use crate::drivers::mmio;
 use crate::owned::Block;
@@ -45,6 +46,9 @@ pub struct Vi {
     /// The page table of everything that is blocked: no entry is present.
     empty: u64,
     scope: Units,
+    /// Interrupt tables of 32 entries (128 bytes), one for each vector devices can get, and whose each is.
+    irqs: u64,
+    irq_of: [Option<u16>; IRQS],
     pub shape: Shape,
 }
 
@@ -122,9 +126,10 @@ impl Vi {
             let control = (f & 1) << 1 | (f >> 1 & 3) << 8 | (f >> 3 & 1) << 11 | COHERENT;
             units.push(Unit { base: u.base, control, commands: c.keep(), events: e.keep(), done: d.keep(), tail: 0, seq: 0, waiting: 0 });
         }
-        let (Some(t), Some(empty)) = (Block::new(TABLE, 4096), page()) else { return Err(none()) };
+        let (Some(t), Some(empty), Some(irqs)) = (Block::new(TABLE, 4096), page(), page()) else { return Err(none()) };
         flush(empty.at(), 4096);
-        let mut vi = Vi { units, table: t.keep(), empty: empty.keep(), scope, shape };
+        flush(irqs.at(), 4096);
+        let mut vi = Vi { units, table: t.keep(), empty: empty.keep(), scope, irqs: irqs.keep(), irq_of: [None; IRQS], shape };
         for id in 0..=0xFFFF { vi.write(id, Route::Blocked); }
         for &b in open { vi.write(ivrs::id(b), Route::Open); }
         flush(vi.table, TABLE as u64);
@@ -135,7 +140,7 @@ impl Vi {
                 return Err(format!("[warn] iommu: the unit at {:#x} did not carry out its first commands", vi.units[i].base));
             }
         }
-        let line = format!("AMD-Vi, {} unit(s), the first at {:#x}, on (4-level tables, {}-bit host addresses)", vi.units.len(), vi.units[0].base, vi.shape.host_bits);
+        let line = format!("AMD-Vi, {} unit(s), the first at {:#x}, on (4-level tables, {}-bit host addresses; interrupts checked)", vi.units.len(), vi.units[0].base, vi.shape.host_bits);
         Ok((vi, line))
     }
 
@@ -157,7 +162,9 @@ impl Vi {
         mmio::w64(at, self.empty | 4 << 9 | VALID);
         flush(at, 32);
         mmio::w64(at + 8, mid | u64::from(did));
-        mmio::w64(at + 16, high);
+        // Interrupts: always checked (the valid bit), and refused unless the device has a table.
+        let irq = match self.irq_of.iter().position(|o| *o == Some(id)) { Some(i) => self.irq_table(i) | 5 << 1 | 2 << 60, None => 0 };
+        mmio::w64(at + 16, high | irq | 1);
         mmio::w64(at + 24, 0);
         flush(at, 32);
         mmio::w64(at, low);
@@ -175,6 +182,25 @@ impl Vi {
         ok
     }
 
+    fn irq_table(&self, i: usize) -> u64 { self.irqs + i as u64 * 128 }
+
+    /// Lets a device raise one vector on one CPU through table `i`, or (None) nothing. The message the device sends.
+    pub fn interrupt(&mut self, b: Bdf, i: usize, to: Option<(u8, u8)>) -> Option<Message> {
+        if i >= IRQS { return None; }
+        let (id, t) = (ivrs::id(b), self.irq_table(i));
+        mmio::w32(t, to.map_or(0, |(vector, cpu)| u32::from(vector) << 16 | u32::from(cpu) << 8 | 1));
+        flush(t, 4);
+        self.irq_of[i] = to.map(|_| id);
+        let (route, did) = self.route(b);
+        self.write(id, route);
+        let mut ok = true;
+        // The device's entry and its interrupt table; what it reaches in memory is as before, but was cut for a moment.
+        for u in &mut self.units {
+            ok &= u.put(2 << 60 | u64::from(id), 0) && u.put(5 << 60 | u64::from(id), 0) && u.put(3 << 60 | u64::from(did) << 32, EVERY_PAGE) && u.finish();
+        }
+        ok.then_some(Message { address: 0xFEE0_0000, data: 0 })
+    }
+
     /// Drops every translation of a domain. False if a unit did not confirm it.
     pub fn invalidate(&mut self, did: u16) -> bool {
         let mut ok = true;
@@ -185,13 +211,14 @@ impl Vi {
     /// After S3: the units have lost their registers.
     pub fn resume(&mut self) -> bool { let t = self.table; self.units.iter_mut().all(|u| u.start(t)) }
 
-    #[cfg(feature = "test-serial")]
-    pub fn route(&self, b: Bdf) -> Route {
+    /// What the device table says about a device's memory, and the domain id in it.
+    pub fn route(&self, b: Bdf) -> (Route, u16) {
         let at = self.table + u64::from(ivrs::id(b)) * 32;
-        let low = mmio::r64(at);
-        if low >> 9 & 7 == 0 { Route::Open }
+        let (low, did) = (mmio::r64(at), mmio::r64(at + 8) as u16);
+        let r = if low >> 9 & 7 == 0 { Route::Open }
         else if low & ADDR == self.empty { Route::Blocked }
-        else { Route::Domain(low & ADDR, mmio::r64(at + 8) as u16) }
+        else { Route::Domain(low & ADDR, did) };
+        (r, did)
     }
 
     /// Reads and clears the event logs.

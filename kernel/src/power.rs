@@ -321,7 +321,13 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, fb: &crate::video::Framebuffer) -> (V
     for (d, regs) in s.host.hw.pci.iter().zip(saved.iter()) {
         for i in 4..10u8 { d.write(0x10 + (i - 4) * 4, regs[i as usize]); }
         d.write(0x3C, regs[15]);
-        d.write(0x04, regs[1] & 0xFFFF);
+        // No memory access yet for what a driver runs: the IOMMU that confines it is still off.
+        let hold = if crate::drivers::pci::host_part(d.class, d.subclass) { 0 } else { 4 };
+        d.write(0x04, regs[1] & 0xFFFF & !hold);
+    }
+    // Before the devices' own accesses and interrupts, which go through its tables.
+    if crate::iommu::resume() {
+        for (d, regs) in s.host.hw.pci.iter().zip(saved.iter()) { d.write(0x04, regs[1] & 0xFFFF); }
     }
     let sts = in16(evt);
     out16(evt, 0xFFFF);
@@ -339,8 +345,6 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, fb: &crate::video::Framebuffer) -> (V
     serial::write_line(&format!("[ ok ] power: resumed from S3 after about {} s (woken by {})", slept, reason));
     // Devices lost power: bring them back.
     let mut log: Vec<String> = Vec::new();
-    // DMA remapping first: user-mode drivers (storage, network, display) reach memory only through it.
-    crate::iommu::resume();
     if fb.shadow {
         crate::udrv::resume();
         log.push(String::from("[ ok ] resume: screen buffer kept; display driver asked to set its device up again"));

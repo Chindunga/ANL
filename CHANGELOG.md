@@ -3,6 +3,7 @@
 ## Unreleased (after 0.11.0)
 
 - Kernel, DMA: AMD machines get the isolation Intel ones have. With an AMD IOMMU (AMD-Vi) each driver's device reaches only that driver's memory, and a device without a driver reaches none. A damaged IOMMU table now counts as an IOMMU that failed, so drivers stay off, where before it was treated as a machine without one. Tested in QEMU only.
+- Kernel, DMA: the IOMMU now checks interrupts as well. A device can raise only the interrupt the kernel gave it, on Intel and AMD; before, one that masters the bus could make up any. After sleep, devices get their memory access back only once the IOMMU is on again. Tested in QEMU only.
 - Printing: encrypted printers with an RSA certificate (2048 to 4096 bits) work, and `print find` also lists printers that announce themselves for encrypted printing (`ipps://`).
 - AuraFS: an append no longer rewrites the file. It copies the last block and adds to it, so a line costs about 10 block writes at any length, most of them the journal's. System logs gain at once. Private files are now sealed block by block, with each block tied to the one before; new disks have this, and `disk upgrade` (admin) turns it on for an existing one. Kernels before this one cannot read files written that way. Compressed files and v4 volumes still write files whole.
 - Disks: a crafted 48 KiB ISO 9660 image could make the file system process ask for 3.5 GB and end. Sizes read from a disk are now checked against the disk before any memory is reserved, in every file system.

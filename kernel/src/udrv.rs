@@ -540,6 +540,10 @@ const STRIKE_TICKS: u64 = 1000;
 /// Interrupt storms (kernel loop): a vector over `uirq::STORM_PER_TICK` gets its device's messages stopped for
 /// 100 ms; five storms within 10 s stop them until the driver restarts, and it polls meanwhile.
 pub fn police_irqs(log: &mut dyn FnMut(String)) {
+    let strays = crate::uirq::take_strays();
+    for i in (0..crate::uirq::COUNT).filter(|i| strays & (1 << i) != 0) {
+        log(format!("[warn] irq: a message on vector {:#x}, which no driver has: made up by a device, or late", crate::uirq::BASE as usize + i));
+    }
     let now = crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
     let bits = crate::uirq::take_storms();
     let grants: Vec<(u32, (u8, u8, u8), crate::uirq::Armed)> = if bits != 0 || !STORMS.lock().is_empty() {
