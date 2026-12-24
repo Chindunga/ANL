@@ -11,10 +11,10 @@ use alloc::vec::Vec;
 use hmac::{Hmac, Mac as _};
 use p256::elliptic_curve::ops::Reduce;
 use p256::elliptic_curve::point::{AffineCoordinates, DecompressPoint};
-use p256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
+use p256::elliptic_curve::sec1::{FromSec1Point, ToSec1Point};
 use p256::elliptic_curve::subtle::Choice;
 use p256::elliptic_curve::{Field, PrimeField};
-use p256::{AffinePoint, EncodedPoint, FieldBytes, ProjectivePoint, Scalar, U256};
+use p256::{AffinePoint, FieldBytes, ProjectivePoint, Scalar, Sec1Point};
 use sha2::Sha256;
 use zeroize::Zeroize;
 
@@ -77,10 +77,10 @@ pub fn pwe(password: &[u8], a: &Mac, b: &Mac) -> Option<AffinePoint> {
     found
 }
 
-fn scalar_from(bytes: &[u8; 32]) -> Scalar { <Scalar as Reduce<U256>>::reduce_bytes(&FieldBytes::from(*bytes)) }
+fn scalar_from(bytes: &[u8; 32]) -> Scalar { <Scalar as Reduce<FieldBytes>>::reduce(&FieldBytes::from(*bytes)) }
 
 fn element_bytes(p: &AffinePoint) -> [u8; 64] {
-    let e = p.to_encoded_point(false);
+    let e = p.to_sec1_point(false);
     let mut out = [0u8; 64];
     out[..32].copy_from_slice(e.x().expect("not the identity"));
     out[32..].copy_from_slice(e.y().expect("not the identity"));
@@ -89,14 +89,15 @@ fn element_bytes(p: &AffinePoint) -> [u8; 64] {
 
 /// A peer's element (x then y): on the curve, or refused.
 pub fn element_from(b: &[u8]) -> Option<AffinePoint> {
-    if b.len() != 64 { return None; }
-    let e = EncodedPoint::from_affine_coordinates(FieldBytes::from_slice(&b[..32]), FieldBytes::from_slice(&b[32..]), false);
-    AffinePoint::from_encoded_point(&e).into()
+    let b: &[u8; 64] = b.try_into().ok()?;
+    let (x, y): ([u8; 32], [u8; 32]) = (b[..32].try_into().ok()?, b[32..].try_into().ok()?);
+    let e = Sec1Point::from_affine_coordinates(&x.into(), &y.into(), false);
+    AffinePoint::from_sec1_point(&e).into()
 }
 
 /// A peer's scalar: 1 < s < r, or refused.
 pub fn scalar_check(b: &[u8]) -> Option<Scalar> {
-    let s: Option<Scalar> = Scalar::from_repr(*FieldBytes::from_slice(b.get(..32)?)).into();
+    let s: Option<Scalar> = Scalar::from_repr(<[u8; 32]>::try_from(b.get(..32)?).ok()?.into()).into();
     s.filter(|s| !bool::from(s.is_zero()) && *s != Scalar::ONE)
 }
 

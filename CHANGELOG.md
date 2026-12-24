@@ -2,6 +2,7 @@
 
 ## Unreleased (after 0.11.0)
 
+- Wi-Fi: WPA3 (SAE) uses `p256` 0.14, whose arithmetic has the constant-time fixes of RUSTSEC-2026-0387. The TLS client still waits for an `embedded-tls` that takes it.
 - Kernel: `proc.rs` (4,200 lines) split into the scheduler, the system-call gate, signals, futexes and process memory (`kernel/src/proc/`), with what makes and lists processes left in `proc.rs`. Code moved, not changed; no ABI change.
 
 - USB: the xHCI driver missed the 3 s deadline of every driver resume and was restarted, since devd began matching USB devices (2026-12-22): it asked who drives each device while the kernel waited for it. As after S3, it now matches known devices itself during a resume.

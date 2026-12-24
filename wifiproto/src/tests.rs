@@ -452,9 +452,9 @@ fn wpa3_wrong_password_fails_without_keys() {
 #[test]
 fn sae_matches_the_independent_access_point() {
     // The same values from scripts/wifiap.py, whose curve arithmetic and KDF are written apart from this crate.
-    use p256::elliptic_curve::sec1::ToEncodedPoint;
+    use p256::elliptic_curve::sec1::ToSec1Point;
     let pwe = crate::sae::pwe(b"correct horse battery", &[0x02, 0xA0, 0xCE, 0, 0, 3], &[0x52, 0x54, 0, 0x12, 0x34, 0x56]).unwrap();
-    let e = pwe.to_encoded_point(false);
+    let e = pwe.to_sec1_point(false);
     assert_eq!(e.x().unwrap().to_vec(), hex("646c0e531b280f4b75ed4f06d52593b0261979a6615b85fd74240625c3b780a6"));
     assert_eq!(e.y().unwrap().to_vec(), hex("3a31103d8d093f9bb4f4a3aeb97c3b7bb74c774a4285827c749c3a7b52e57639"));
     let mut out = [0u8; 64];
