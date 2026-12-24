@@ -4809,6 +4809,8 @@ def wifi_smoke():
         n = q.mark(); q.run(f"net wifi join AuroraNet {passphrase}", r"out:   wifi: connected to 'AuroraNet' \(WPA2-Personal, CCMP\), bssid 02:a0:ce:00:00:01, channel 6", 20)
         require(r"wifi: joined 'AuroraNet' \(WPA2-Personal: 4-way handshake done, CCMP keys installed; wifiproto in netd\), channel 6, -42 dBm, association id 1", n, 10)
         require(r"\[ ok \] wifi: 1 remembered network\(s\) saved to /etc/aura/wifi", n, 10)
+        # The bar's signal icon follows (the kernel asks netd every 3 s): -42 dBm is 3 bars.
+        require(r"bar: wifi connected, 3 bar\(s\)", n, 15)
         q.run("read /etc/aura/wifi", r"out: [^\n]*(denied|refused|permission|not allowed|no such)")
         if not ap_said(r"handshake complete with [0-9a-f:]{17} on AuroraNet: pairwise and group keys installed"): failures.append("wifi: the access point did not finish the handshake")
         require(r"dhcp: lease 10\.42\.0\.23/24 from 10\.42\.0\.1, router 10\.42\.0\.1", n, 30)
@@ -4831,6 +4833,7 @@ def wifi_smoke():
         if dropped: failures.append(f"wifi: {dropped} frame(s) dropped by the station (CCMP or replay check)")
         n = q.mark(); q.run("net wifi leave", r"out:   wifi: left the network")
         require(r"wifi: left 'AuroraNet' \(left, reason 3\)", n, 10)
+        require(r"bar: wifi not connected", n, 15)
         if not ap_said(r"deauthentication from [0-9a-f:]{17}, reason 3"): failures.append("wifi: the access point saw no deauthentication")
         q.run("net wifi", r"out:   wifi: not connected")
         q.run("net wifi join Nowhere", r"no network of that name in range", 15)

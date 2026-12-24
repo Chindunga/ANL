@@ -141,7 +141,7 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock:
     icons::aurora_mark(cv, 30.0, 30.0, 10.0);
     f.draw(cv, Face::Semibold, T_BODY, 48.0, 34.5, "AuroraOS", ON_GLASS, 0.9, 0.0);
     icons::battery(cv, w - 50.0, 24.0, 22.0, 12.0, 0.82, ON_GLASS, 0.9);
-    icons::signal(cv, w - 84.0, 23.0, 14.0, ON_GLASS, 0.9);
+    icons::signal(cv, w - 84.0, 23.0, 14.0, 3, ON_GLASS, 0.9);
 
     let (time, date) = split_clock(clock);
     let heading = match l.mode {

@@ -11,14 +11,14 @@ pub fn magnifier(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
     cv.line(cx + s * 0.16, cy + s * 0.16, cx + s * 0.38, cy + s * 0.38, s * 0.13, c, a);
 }
 
-/// Signal bars (network).
-pub fn signal(cv: &mut Canvas, x: f32, y: f32, s: f32, c: Color, a: f32) {
+/// Signal bars (network): `lit` of the 3 bars full, the rest faint; 0 (not connected) shows them all faint.
+pub fn signal(cv: &mut Canvas, x: f32, y: f32, s: f32, lit: u8, c: Color, a: f32) {
     let bw = s * 0.20;
     cv.fill_rrect(x - s * 0.14, y - s * 0.07, s * 1.23, s * 1.14, s * 0.26, c, a * 0.10);
-    for i in 0..3 {
+    for i in 0..3u8 {
         let h = s * (0.29 + 0.22 * i as f32);
         let bx = x + s * 0.12 + i as f32 * s * 0.26;
-        cv.fill_rrect(bx, y + s * 0.85 - h, bw, h, bw * 0.5, c, if i < 2 { a } else { a * 0.62 });
+        cv.fill_rrect(bx, y + s * 0.85 - h, bw, h, bw * 0.5, c, if i < lit { a } else { a * 0.28 });
     }
 }
 

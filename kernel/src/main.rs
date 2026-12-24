@@ -3777,6 +3777,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     // even while blanked, when no frames are drawn and the desktop's own idea of the last input is not current.
     let mut raw_input_at: u64 = 0;
     let mut last_min = now.minute;
+    let mut last_bars = 0u8;
     let mut media_full = false;
     // PCI Express slots that take drives while running.
     let mut slots = hotplug::slots(&session.s.host.hw.pci);
@@ -3948,6 +3949,12 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         if arch::idt::TICKS.load(Ordering::Relaxed) % 100 == 0 {
             let now = rtc::read().with_offset(tz_offset_min());
             if now.minute != last_min || rtc::clock_stale() { last_min = now.minute; desktop.set_clock(now.bar(), &mut session); session.s.fs.set_clock_all(now.epoch()); redraw = Redraw::Full; }
+            // The bar's signal icon follows netd's Wi-Fi state (every 3 s; a cheap status question, only when the
+            // radio can be in use).
+            if arch::idt::TICKS.load(Ordering::Relaxed) % 300 == 0 {
+                let bars = session.s.host.hw.nic.as_mut().map_or(0, |n| n.wifi_bars());
+                if bars != last_bars { last_bars = bars; desktop.set_net(bars, &mut session); redraw = Redraw::Full; }
+            }
         }
         watchdog::phase(watchdog::SERVICES);
         // User-mode shell: hand it typed lines and serve its calls.

@@ -349,6 +349,9 @@ impl Screen {
     pub fn set_clock(&mut self, c: String, p: &mut dyn Provider) {
         match self { Screen::Local(d) => d.set_clock(c), _ => { self.go(Cmd::SetClock(c), p); } }
     }
+    pub fn set_net(&mut self, s: u8, p: &mut dyn Provider) {
+        match self { Screen::Local(d) => d.set_net(s), _ => { self.go(Cmd::NetState(s), p); } }
+    }
     pub fn lock(&mut self, why: &str, p: &mut dyn Provider) {
         match self { Screen::Local(d) => d.lock(why, p), _ => { self.go(Cmd::Lock(String::from(why)), p); } }
     }

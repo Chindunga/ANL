@@ -16,6 +16,8 @@ pub enum Cmd {
     Print(Vec<String>),
     ShellEffects(Vec<Effect>),
     SetClock(String),
+    /// The Wi-Fi state for the bar: 0 not connected, 1 to 3 bars of signal while connected.
+    NetState(u8),
     Lock(String),
     Resume { now_ms: u64, fresh: bool },
     Close(App),
@@ -195,6 +197,7 @@ impl Wire for Cmd {
             Cmd::Outputs(list) => { w.u8(29); w.u8(list.len().min(crate::compositor::MAX_EXT) as u8); for o in list.iter().take(crate::compositor::MAX_EXT) { o.0.put(w); o.1.put(w); w.u8(o.2); w.u8(o.3); w.u8(o.4); } }
             Cmd::MediaInfo(m) => { w.u8(28); m.put(w); }
             Cmd::GpuLayers(on) => { w.u8(30); on.put(w); }
+            Cmd::NetState(s) => { w.u8(31); w.u8(*s); }
         }
     }
     fn get(r: &mut R) -> Option<Self> {
@@ -225,6 +228,7 @@ impl Wire for Cmd {
             }
             28 => Cmd::MediaInfo(r.get()?),
             30 => Cmd::GpuLayers(r.get()?),
+            31 => Cmd::NetState(r.u8()?),
             _ => return None,
         })
     }
@@ -298,6 +302,7 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
         }
         Cmd::MediaInfo(m) => { d.media_info(m); Redraw::Full }
         Cmd::GpuLayers(on) => { d.layers_ok = on; Redraw::Full }
+        Cmd::NetState(s) => { d.set_net(s); Redraw::None }
         Cmd::Media { frame, pos_ms, playing, ended, presented, dropped, levels, error, audio_failed } => {
             let px = frame.and_then(|(w, h)| { let n = w as usize * h as usize; (n <= pic.len()).then(|| (&pic[..n], w as usize, h as usize)) });
             let t = MediaTick { frame: px, pos_ms, playing, ended, presented, dropped, levels: levels.as_deref(), error: error.as_deref(), audio_failed };
@@ -343,7 +348,7 @@ mod tests {
             Cmd::Event(Event::Button(true)), Cmd::Tick(5), Cmd::Print(vec!["a".into()]), Cmd::ShellEffects(vec![Effect::Lock]),
             Cmd::Resume { now_ms: 7, fresh: true }, Cmd::Close(App::Player), Cmd::Carry { cursor: (1, 2), zoom: 3 }, Cmd::Render,
             Cmd::Media { frame: Some((2, 2)), pos_ms: 9, playing: true, ended: false, presented: 1, dropped: 0, levels: Some(vec![0.5]), error: None, audio_failed: false },
-            Cmd::SurfaceNew { id: 3, w: 320, h: 200, title: "demo".into() }, Cmd::SurfaceCommit(3), Cmd::SurfaceResize { id: 3, w: 64, h: 48 }, Cmd::SurfaceGone(3), Cmd::Close(App::Client(2)), Cmd::Extend { w: 1024, h: 768, side: 0 }, Cmd::Extend { w: 800, h: 600, side: 1 }, Cmd::Extend { w: 640, h: 480, side: 3 }, Cmd::Extend { w: 0, h: 0, side: 0 }, Cmd::Outputs(alloc::vec![(1024, 768, 1, 0, 1), (800, 600, 2, 1, 2)]), Cmd::Outputs(Vec::new()), Cmd::MediaInfo(crate::provider::MediaInfo { title: "song.mp3".into(), video: String::new(), audio: "MP3".into(), output: "HD Audio, line out".into(), dur_ms: 5000 }), Cmd::GpuLayers(true), Cmd::GpuLayers(false),
+            Cmd::SurfaceNew { id: 3, w: 320, h: 200, title: "demo".into() }, Cmd::SurfaceCommit(3), Cmd::SurfaceResize { id: 3, w: 64, h: 48 }, Cmd::SurfaceGone(3), Cmd::Close(App::Client(2)), Cmd::Extend { w: 1024, h: 768, side: 0 }, Cmd::Extend { w: 800, h: 600, side: 1 }, Cmd::Extend { w: 640, h: 480, side: 3 }, Cmd::Extend { w: 0, h: 0, side: 0 }, Cmd::Outputs(alloc::vec![(1024, 768, 1, 0, 1), (800, 600, 2, 1, 2)]), Cmd::Outputs(Vec::new()), Cmd::MediaInfo(crate::provider::MediaInfo { title: "song.mp3".into(), video: String::new(), audio: "MP3".into(), output: "HD Audio, line out".into(), dur_ms: 5000 }), Cmd::GpuLayers(true), Cmd::GpuLayers(false), Cmd::NetState(0), Cmd::NetState(3),
             Cmd::SurfaceNotify { id: 3, text: "Saved\nnotes.txt".into() }, Cmd::ClipSet { id: 3, text: "a\nb".into() }, Cmd::ClipGet(3),
             Cmd::Appearance(3), Cmd::OpenFile { id: 3, path: "/public/chime.wav".into() },
             Cmd::AppCrashed { id: 3, prog: "demo".into(), why: "a page fault".into() }, Cmd::DropTake { id: 3, token: 2 },

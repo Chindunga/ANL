@@ -232,8 +232,9 @@ pub fn controls(cv: &mut Canvas, right: f32, cy: f32, dark: bool) {
 
 // ---------------------------------------------------------------- bar
 
-/// `unread`: notifications arrived since the notification centre was last opened (a dot by the clock).
-pub struct BarInfo<'a> { pub app: &'a str, pub clock: &'a str, pub find_open: bool, pub accent: Color, pub user: &'a str, pub admin: bool, pub unread: bool }
+/// `unread`: notifications arrived since the notification centre was last opened (a dot by the clock). `net`: the
+/// Wi-Fi state, 0 not connected (faint bars), 1 to 3 bars lit by signal.
+pub struct BarInfo<'a> { pub app: &'a str, pub clock: &'a str, pub find_open: bool, pub accent: Color, pub user: &'a str, pub admin: bool, pub unread: bool, pub net: u8 }
 
 /// Hit regions on the bar (for the window manager).
 pub fn bar_find_pill(w: f32) -> (f32, f32, f32, f32) {
@@ -245,6 +246,10 @@ pub fn bar_avatar(w: f32) -> (f32, f32, f32, f32) {
     (bar_status_right(w) - 22.0, 0.0, 24.0, BAR_H)
 }
 pub fn bar_mark() -> (f32, f32, f32, f32) { (0.0, 0.0, BAR_PAD_X + 32.0, BAR_H) }
+/// The signal icon (what a change of the Wi-Fi state damages).
+pub fn bar_signal(w: f32) -> (f32, f32, f32, f32) {
+    (bar_status_right(w) - 36.0 - 36.0 - 22.0, 0.0, 26.0, BAR_H)
+}
 fn bar_status_right(w: f32) -> f32 { w - BAR_PAD_X - 14.0 }
 
 fn bar_surface(cv: &mut Canvas) {
@@ -274,7 +279,7 @@ pub fn bar(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32) {
     rx -= 36.0;
     icons::battery(cv, rx - 22.0, cy - 6.0, 22.0, 12.0, 0.82, ON_GLASS, 0.95);
     rx -= 36.0;
-    icons::signal(cv, rx - 16.0, cy - 7.0, 14.0, ON_GLASS, 0.95);
+    icons::signal(cv, rx - 16.0, cy - 7.0, 14.0, b.net, ON_GLASS, 0.95);
     let (px, py, pw, ph) = bar_find_pill(w);
     let (pa, pc) = if b.find_open { (0.30, b.accent) } else { (0.10, WHITE) };
     cv.fill_rrect(px, py, pw, ph, 11.0, pc, pa);
@@ -285,6 +290,32 @@ pub fn bar(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32) {
 #[cfg(test)]
 mod bar_tests {
     use super::*;
+
+    #[test]
+    fn wifi_state_changes_only_the_signal_icon() {
+        static R: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular-sub.ttf");
+        static S: &[u8] = include_bytes!("../../assets/fonts/Inter-SemiBold-sub.ttf");
+        let mut f = Fonts::new(R, S, R);
+        let w = 1280usize;
+        let draw = |f: &mut Fonts, net: u8| {
+            let mut cv = Canvas::new(w, BAR_H as usize, 0x506070);
+            let b = BarInfo { app: "Terminal", clock: "Thu 10:00", find_open: false, accent: WHITE, user: "alice", admin: false, unread: false, net };
+            bar(&mut cv, f, &b, w as f32);
+            cv.px
+        };
+        let (off, full, one) = (draw(&mut f, 0), draw(&mut f, 3), draw(&mut f, 1));
+        let (x, _, iw, _) = bar_signal(w as f32);
+        let mut changed = 0;
+        for (i, (a, b)) in off.iter().zip(full.iter()).enumerate() {
+            if a != b {
+                let px = (i % w) as f32;
+                assert!(px >= x && px < x + iw, "pixel {px} changed outside the signal icon");
+                changed += 1;
+            }
+        }
+        assert!(changed > 20, "connected and not connected look different ({changed} pixels)");
+        assert_ne!(one, full, "the number of bars shows the signal");
+    }
 
     #[test]
     fn bar_paints_top_edge_and_reserves_exactly_its_height() {

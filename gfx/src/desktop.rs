@@ -276,6 +276,8 @@ pub struct Desktop {
     clip_at: u64,
     /// Notification history, Do Not Disturb and the panel (roadmap 11.3).
     pub centre: Centre,
+    /// The Wi-Fi state on the bar's signal icon: 0 not connected, 1 to 3 bars.
+    net: u8,
     /// The Wi-Fi menu, while open (from the signal icon on the bar).
     pub wifi: Option<WifiMenu>,
     /// The Alt+Tab overlay: windows in order, the one coming forward, and when it goes.
@@ -409,7 +411,7 @@ impl Desktop {
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), wifi: None, switcher: None, file_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
+            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, switcher: None, file_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
             files: FilesState { path: home.clone(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new() },
             notes: NotesState { path: String::new(), text: String::new(), note: String::new(), scroll: 0 },
@@ -476,6 +478,16 @@ impl Desktop {
         // Effects can do anything (lock, open windows, show a note); a new prompt changes only Terminal.
         if only_prompt { self.mark_content(App::Terminal); } else { self.mark(App::Terminal); }
         Redraw::Full
+    }
+
+    /// The Wi-Fi state (0 not connected, 1 to 3 bars) changes only the bar's signal icon.
+    pub fn set_net(&mut self, s: u8) {
+        let s = s.min(3);
+        if s == self.net { return; }
+        self.trace.push(format!("bar: wifi {}", if s == 0 { String::from("not connected") } else { format!("connected, {s} bar(s)") }));
+        self.net = s;
+        let (x, y, w, h) = chrome::bar_signal(self.w as f32);
+        self.dirty_region(Region::new(x as u32, y as u32, w as u32, h as u32));
     }
 
     /// The clock text changes only the bar.
@@ -603,6 +615,8 @@ impl Desktop {
     fn wifi_refresh(&mut self, msg: String, p: &mut dyn Provider) {
         let mut m = WifiMenu::new(&p.wifi_networks());
         m.msg = msg;
+        // What the menu just learned shows on the bar at once (the kernel's own check comes every few seconds).
+        self.set_net(m.nets.iter().find(|n| n.connected).map_or(0, |n| n.bars()));
         self.wifi = Some(m);
         self.present_rect(wifimenu::panel_extent(self.w as f32));
     }
@@ -3488,7 +3502,7 @@ impl Desktop {
         };
         let shelf_focus = self.shelf_focus.map(|i| items[i]);
         let app = top.map(|i| crate::theme::tr(self.wins[i].app.name())).unwrap_or("Aurora");
-        let (accent, find_open, admin, unread) = (self.accent, self.find_open, self.admin, self.centre.unread > 0);
+        let (accent, find_open, admin, unread, net) = (self.accent, self.find_open, self.admin, self.centre.unread > 0, self.net);
         let (clock, user, fonts) = (&self.clock, &self.user, &mut self.fonts);
         self.comp.compose(&scene, &mut |cv: &mut Canvas| {
             if let Some(r) = outline { Self::focus_outline(cv, r, WIN_R); }
@@ -3502,7 +3516,7 @@ impl Desktop {
                 cv.fill_rrect(x - width / 2.0, sy - 31.0, width, 26.0, 6.0, BLACK, 1.0);
                 fonts.draw_centered(cv, face, 15.0, x, sy - 13.0, label, WHITE, 1.0);
             }
-            let info = BarInfo { app, clock, find_open, accent, user, admin, unread };
+            let info = BarInfo { app, clock, find_open, accent, user, admin, unread, net };
             chrome::bar(cv, fonts, &info, wf);
         });
         self.trace.append(&mut self.comp.trace);
