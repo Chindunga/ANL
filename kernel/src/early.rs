@@ -152,6 +152,7 @@ pub(crate) mod harden_selftest {
     fn takes_two(a: u64, b: u64) -> u64 { a ^ b }
     pub fn run(what: &str) {
         crate::serial::write_line(&alloc::format!("kselftest: {}", what));
+        let (what, arg) = what.trim().split_once(' ').unwrap_or((what, ""));
         match what {
             "stack" => { black_box(overrun(black_box(128))); }
             // The watchdog: the kernel task spins 7 s with interrupts on; then CPU 1 spins 4 s with them off.
@@ -164,9 +165,11 @@ pub(crate) mod harden_selftest {
             // An interrupt storm: self-IPIs on the first driver's message vector, until the kernel sees it.
             "storm" => {
                 use core::sync::atomic::Ordering::Relaxed;
-                let Some(v) = crate::udrv::first_vector() else { crate::serial::write_line("kselftest: storm needs a driver with MSI"); return };
+                let Some((v, on)) = crate::udrv::first_vector() else { crate::serial::write_line("kselftest: storm needs a driver with MSI"); return };
                 let ticks = &crate::arch::idt::TICKS;
-                let until = ticks.load(Relaxed) + 200;
+                crate::serial::write_line(&alloc::format!("kselftest: the device of vector {:#x} may {}", v, if on { "send" } else { "not send" }));
+                if arg == "state" { return; }
+                let until = ticks.load(Relaxed) + if arg == "brief" { 5 } else { 200 };
                 let mut sent = 0u64;
                 while ticks.load(Relaxed) < until {
                     crate::smp::lapic_write(0x300, v as u32 | 1 << 18);

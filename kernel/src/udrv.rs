@@ -396,7 +396,10 @@ pub fn rearm_irqs() {
     let list: Vec<(u32, pci::Dev)> = LIST.lock().iter().filter(|d| d.pid != 0).map(|d| (d.pid, d.dev.clone())).collect();
     for (pid, dev) in list {
         let g = without_interrupts(|| GRANTS.lock().iter().find(|g| g.pid == pid && !g.ps2 && !g.chr).map(|g| (g.bars, g.irqs.armed())));
-        if let Some((bars, a)) = g { crate::uirq::rearm(pid, &dev, &bars, &a); }
+        let Some((bars, a)) = g else { continue };
+        crate::uirq::rearm(pid, &dev, &bars, &a);
+        // Setting the messages up again also switched them on: a stormed device's stay off, for good or for now.
+        if STORMS.lock().iter().any(|e| e.pid == pid && e.until != u64::MAX) { crate::uirq::hold((dev.bus, dev.dev, dev.func), &a, true); }
     }
 }
 
@@ -583,10 +586,13 @@ pub fn police_irqs(log: &mut dyn FnMut(String)) {
     }
 }
 
-/// Test images: the message vector of the first driver that has one.
+/// Test images: the message vector of the first driver that has one, and whether its device may send now.
 #[cfg(feature = "test-serial")]
-pub fn first_vector() -> Option<u8> {
-    without_interrupts(|| GRANTS.lock().iter().find_map(|g| match g.irqs.mode { crate::uirq::Mode::Msi(v) | crate::uirq::Mode::MsiX(v) => Some(v), _ => None }))
+pub fn first_vector() -> Option<(u8, bool)> {
+    without_interrupts(|| GRANTS.lock().iter().find_map(|g| match g.irqs.mode {
+        crate::uirq::Mode::Msi(v) | crate::uirq::Mode::MsiX(v) => Some((v, crate::uirq::sending((g.bus, g.dev, g.func), &g.irqs.armed()))),
+        _ => None,
+    }))
 }
 
 /// Serves the setup requests (`dev`, `map`, `dma`, `screen` op 0).

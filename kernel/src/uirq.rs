@@ -312,6 +312,18 @@ pub fn hold(dev: (u8, u8, u8), a: &Armed, on: bool) {
     }
 }
 
+/// Test images: whether the device may send its messages now.
+#[cfg(feature = "test-serial")]
+pub fn sending(dev: (u8, u8, u8), a: &Armed) -> bool {
+    let (b, d, f) = dev;
+    let dword = |cap| find_cap(b, d, f, cap).map_or(0, |p| pci::read32(b, d, f, p));
+    match a.mode {
+        Mode::Msi(_) => dword(0x05) & 1 << 16 != 0,
+        Mode::MsiX(_) => dword(0x11) >> 30 == 0b10, // enabled, and the function mask off
+        _ => false,
+    }
+}
+
 /// A message vector fired.
 fn vector(i: usize) {
     crate::telemetry::wake();

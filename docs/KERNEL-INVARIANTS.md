@@ -336,7 +336,8 @@ handler counts messages per vector per 10 ms tick. At 1000 it flags a storm, and
 sets the MSI-X function mask, for 100 ms. Five storms within 10 s leave them off until the driver
 restarts. Ring-3 drivers also wake on a timer, so a held device is served more slowly, not dropped. Legacy
 INTx lines need none of this: the handler masks the line until a driver on it sleeps.
-Known gap: a resume from S3 reprograms MSI (`rearm`) and so lifts a permanent hold.
+A resume from S3 sets the messages up again (`rearm_irqs`), which switches them on; a held device's are
+switched off again right after, so a hold outlasts sleep (checked by the hardening suite).
 
 ## 12. Fault injection
 

@@ -3591,6 +3591,19 @@ def hardening_smoke():
         q.run("put ~/storm.txt disk still works", r"out: wrote", 15)
         q.run("read ~/storm.txt", r"out: disk still works", 15)
         q.run("cpu", r"out:   watchdog 1 kernel stall\(s\), \d+ long wait\(s\), 1 CPU stall\(s\)", 10)
+        # Five storms within 10 s: the device's messages stay off, also after sleep, which sets them up again.
+        q.run("kselftest storm state", r"kselftest: the device of vector 0x[0-9a-f]+ may send")
+        n = q.mark()
+        for _ in range(6):
+            k = q.mark(); q.type("kselftest storm brief"); wait_for(r"kselftest: storm of \d+ messages", k, 20)
+            if re.search(r"5 storms in 10 s", log()[n:]): break
+        if not wait_for(r"\[warn\] irq: storm on MSI[^\n]*: 5 storms in 10 s; its messages stay off and the driver polls", n, 10): failures.append("a device that stormed five times was not held for good")
+        q.run("kselftest storm state", r"kselftest: the device of vector 0x[0-9a-f]+ may not send")
+        n = q.mark(); q.type("power sleep 5")
+        if s3_resumed(q, n):
+            require(r"lock: screen locked \(wake\)", n, 60); signin(q); q.click(300, 300)
+            q.run("kselftest storm state", r"kselftest: the device of vector 0x[0-9a-f]+ may not send")
+            q.run("read ~/storm.txt", r"out: disk still works", 15)
         q.run("run hello", r"proc: hello from user mode")
         # The kernel's own checks: each self-test must stop the machine with its named panic.
         n = q.mark(); q.type("kselftest stack")
