@@ -22,7 +22,7 @@ Take locks only in this order (left before right). A lock not listed is a
 leaf: hold no other lock while it is held.
 
 ```
-LIST (udrv), PORT (pwrport), IO (ublk)   kernel task only
+LIST (udrv), PORT (pwrport), IO (ublk), layer STATE (video)   kernel task only
   └─ SCHED (proc)
        ├─ GRANTS (udrv)
        ├─ FRAMES / POOL / RAM (paging)
@@ -45,18 +45,25 @@ PICS (pic) – leaf, interrupts off
   Only the kernel task takes it; the syscall gate's side is `SHARED`, a leaf.
 - **ublk IO → SCHED.** A gate, not a data lock: one disk request at a time,
   held while the driver works. It is only ever tried, so nobody spins on it.
+- **video layer STATE → SCHED.** Held while the window's pixels are copied out
+  of `desktopd`. Only the kernel task's frame path takes it.
 - **Every other lock is a leaf, and SCHED is never waited for under one.**
   Copy what is needed, let go, call `proc`, take the lock again, and check
   that the same process is still there (pid and takeover count) before storing
   a result. Fixed 2026-12-24: `speechport`, `printport`, `acpisvc`, the
-  service-log relay, drop grants (`surface.rs`) and the parked-session list
-  called `proc` with their own lock held.
+  service-log relay, drop grants (`surface.rs`), the parked-session list
+  and the interrupt-storm list (`udrv.rs`) called `proc` with their own lock
+  held.
 - **Checked at run time** in test images since 2026-12-24: the locks above are
   made with `klock::outer`, SCHED with `klock::sched`, all others with
   `Mutex::new`. Waiting for SCHED with a leaf held logs `lockcheck:` with both
   places, once per pair, and `cpu` counts it ("scheduler lock taken under a
   leaf lock N"). Every QEMU suite in `qemu-test.py` fails on such a line. The
   check sees only paths a test runs, and only the order against SCHED.
+- **Checked in the source** by `scripts/lock-check.py` (CI, "Host tests"): it
+  lists every call to a function that takes SCHED made while a leaf's guard
+  lives. It reads text, so it does not follow method calls or function
+  pointers; the two checks cover each other's gaps.
 - **Everything → heap.** Any code may allocate with any lock held. So the
   heap code must take no other lock and never call out. Verified: `heap.rs`
   calls nothing outside itself.

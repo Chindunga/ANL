@@ -258,7 +258,8 @@ pub mod layer {
     /// `pulled_at_up` and `pulled_seen`: what had been copied from `desktopd` when the layer went up, and at the
     /// last frame it stayed up (the frame that takes it down copies the window back, which is not "meanwhile").
     struct State { on: bool, seq: u32, x: i32, y: i32, w: u32, h: u32, moves: u32, paints: u32, pulled_at_up: u64, pulled_seen: u64 }
-    static STATE: crate::klock::Mutex<State> = crate::klock::Mutex::new(State { on: false, seq: 0, x: 0, y: 0, w: 0, h: 0, moves: 0, paints: 0, pulled_at_up: 0, pulled_seen: 0 });
+    /// Comes before SCHED: `update` holds it while it copies the window's pixels out of `desktopd`.
+    static STATE: crate::klock::Mutex<State> = crate::klock::outer(State { on: false, seq: 0, x: 0, y: 0, w: 0, h: 0, moves: 0, paints: 0, pulled_at_up: 0, pulled_seen: 0 });
 
     /// May `desktopd` lift windows onto a layer now?
     pub fn ok() -> bool {

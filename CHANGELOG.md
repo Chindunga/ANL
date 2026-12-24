@@ -2,6 +2,7 @@
 
 ## Unreleased (after 0.11.0)
 
+- Kernel: the GPU window layer and the interrupt-storm handler no longer break the lock order against the scheduler. `scripts/lock-check.py` finds such places in the source, and CI runs it.
 - Wi-Fi: WPA3 (SAE) uses `p256` 0.14, whose arithmetic has the constant-time fixes of RUSTSEC-2026-0387. The TLS client still waits for an `embedded-tls` that takes it.
 - Kernel: `proc.rs` (4,200 lines) split into the scheduler, the system-call gate, signals, futexes and process memory (`kernel/src/proc/`), with what makes and lists processes left in `proc.rs`. Code moved, not changed; no ABI change.
 

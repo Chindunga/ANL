@@ -62,6 +62,7 @@ cargo test -p aush               # the shell call layer
 cargo test -p aurafs -p vfs      # file systems
 cargo test -p aurora-abidoc      # docs/SYSCALLS.md is current
 python3 scripts/doc-check.py     # no stale references in the docs
+python3 scripts/lock-check.py    # the lock order in the kernel source
 ```
 
 Then the QEMU suite for the area you changed. Build the test image once, then run suites without rebuilding:

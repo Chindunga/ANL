@@ -10,7 +10,7 @@
 //! generation, only to a signed image the selector itself tried, so rollback protection is unchanged.
 
 use core::sync::atomic::{AtomicU8, Ordering};
-use spin::Mutex;
+use crate::klock::Mutex;
 
 const PREFIX: &[u8] = b"aurora-trial-v1 ";
 /// Healthy running time after the first frame before the proof is written (also in `take_nonce`'s line).

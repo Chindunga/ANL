@@ -6051,6 +6051,11 @@ if os.environ.get("ONLY") == "boot3":
         if os.path.exists(f): os.remove(f)
     boot3(); print_limits(); print("FAILURES:", failures) if failures else print("BOOT3 PASSED"); sys.exit(1 if failures else 0)
 
+# Every suite above ends the script; a name that got here is not one, and the main run would hide the mistake.
+if os.environ.get("ONLY"):
+    names = sorted(set(re.findall(r'environ\.get\("ONLY"\) == "([a-z0-9-]+)"', open(__file__).read())))
+    sys.exit(f"no suite is called {os.environ['ONLY']!r}; there are: {', '.join(names)}")
+
 for f in (DISK, NVME, USB):
     if os.path.exists(f): os.remove(f)
 

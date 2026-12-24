@@ -578,6 +578,8 @@ pub fn police_irqs(log: &mut dyn FnMut(String)) {
     let grants: Vec<(u32, (u8, u8, u8), crate::uirq::Armed)> = if bits != 0 || !STORMS.lock().is_empty() {
         without_interrupts(|| GRANTS.lock().iter().map(|g| (g.pid, (g.bus, g.dev, g.func), g.irqs)).collect())
     } else { return };
+    // Looked up before STORMS is taken: a leaf lock, never held while SCHED is waited for.
+    let names: Vec<(u32, String)> = if bits != 0 { grants.iter().map(|g| (g.0, proc::name_of(g.0).unwrap_or_default())).collect() } else { Vec::new() };
     let mut st = STORMS.lock();
     st.retain(|e| grants.iter().any(|g| g.0 == e.pid) && !(e.until == u64::MAX && now.saturating_sub(e.first) > STRIKE_TICKS));
     for i in 0..crate::uirq::COUNT {
@@ -590,7 +592,7 @@ pub fn police_irqs(log: &mut dyn FnMut(String)) {
         if now.saturating_sub(e.first) > STRIKE_TICKS { e.first = now; e.strikes = 0; }
         e.strikes += 1;
         crate::uirq::hold(bdf, &a, true);
-        let name = proc::name_of(pid).unwrap_or_default();
+        let name = names.iter().find(|n| n.0 == pid).map_or("", |n| n.1.as_str());
         if e.strikes >= STRIKES {
             e.until = 0;
             log(format!("[warn] irq: storm on {} of {} (pid {}): {} storms in 10 s; its messages stay off and the driver polls", a.mode.label(), name, pid, e.strikes));
