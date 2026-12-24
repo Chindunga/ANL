@@ -1,12 +1,15 @@
 //! Synchronous reclaim: three `synchog`s hold 12 MiB each while running flat out on CPUs 1 to 3, and this program
-//! then asks for 16 MiB at once (MAP_POPULATE). The request cannot wait for the background step, so the kernel
+//! then asks for more than is left at once (MAP_POPULATE). The request cannot wait for the background step, so the kernel
 //! takes pages from the running programs on the spot (TLB shootdown) instead of ending anyone. Needs 4 CPUs.
 #![no_std]
 #![no_main]
 use aurora_userland::*;
 use aurora_userland::sysabi::*;
 entry!(main);
-const PAGES: usize = 4096;
+/// Pages each request goes over what is left.
+const OVER: u64 = 1500;
+/// Requests at most: a `synchog` that is off its CPU at that moment is quiet, and its pages serve the request alone.
+const TRIES: usize = 5;
 fn ok(what: &str, good: bool) { Line::new().s("synctest: ").s(what).s(if good { " ok" } else { " BAD" }).say(); }
 fn main() -> i32 {
     let (s0, k0, sd0) = (mem_stat(STAT_SYNC_RECLAIMED), mem_stat(STAT_OOM_KILLS), mem_stat(STAT_SHOOTDOWNS));
@@ -20,14 +23,17 @@ fn main() -> i32 {
     while ready < n { match msg_recv_wait(&mut buf, 60000) { Ok((_, 5)) if &buf[4..9] == b"ready" => ready += 1, Ok(_) => {}, Err(_) => break } }
     ok("the running programs hold their memory", n == 3 && ready == 3);
     let in_use = mem_stat(STAT_USED);
-    let t0 = uptime_ms();
-    let got = mmap_anon(PAGES * 4096, true, true);
-    let ms = uptime_ms() - t0;
-    let mut intact = got.is_ok();
-    if let Ok(p) = got {
-        for pg in (0..PAGES).step_by(7) { unsafe { p.add(pg * 4096).write(pg as u8 | 1); } }
-        for pg in (0..PAGES).step_by(7) { if unsafe { p.add(pg * 4096).read() } != pg as u8 | 1 { intact = false; } }
-        let _ = munmap(p, PAGES * 4096);
+    let (mut pages, mut ms, mut tries, mut intact) = (0, 0, 0, true);
+    while tries < TRIES && intact && mem_stat(STAT_SYNC_RECLAIMED) == s0 {
+        tries += 1;
+        pages = (mem_stat(STAT_BUDGET).saturating_sub(mem_stat(STAT_USED)) + OVER) as usize;
+        let t0 = uptime_ms();
+        let got = mmap_anon(pages * 4096, true, true);
+        ms = uptime_ms() - t0;
+        let Ok(p) = got else { intact = false; break };
+        for pg in (0..pages).step_by(7) { unsafe { p.add(pg * 4096).write(pg as u8 | 1); } }
+        for pg in (0..pages).step_by(7) { if unsafe { p.add(pg * 4096).read() } != pg as u8 | 1 { intact = false; } }
+        let _ = munmap(p, pages * 4096);
     }
     let mut clean = 0;
     for kid in kids.iter().take(n) {
@@ -39,8 +45,8 @@ fn main() -> i32 {
         l.say();
     }
     let (sync, kills, sd) = (mem_stat(STAT_SYNC_RECLAIMED) - s0, mem_stat(STAT_OOM_KILLS) - k0, mem_stat(STAT_SHOOTDOWNS) - sd0);
-    Line::new().s("synctest: ").u(in_use).s(" pages in use before; 16 MiB granted in ").u(ms).s(" ms; ").u(sync).s(" pages taken synchronously from running programs, ").u(sd).s(" shootdowns, ").u(kills).s(" kills; ").u(clean).s(" of 3 synchogs intact").say();
-    ok("the request was granted", got.is_ok() && intact);
+    Line::new().s("synctest: ").u(in_use).s(" pages in use before; ").u(pages as u64).s(" pages granted in ").u(ms).s(" ms (request ").u(tries as u64).s("); ").u(sync).s(" pages taken synchronously from running programs, ").u(sd).s(" shootdowns, ").u(kills).s(" kills; ").u(clean).s(" of 3 synchogs intact").say();
+    ok("the request was granted", tries > 0 && intact);
     ok("pages were taken from the running programs", sync > 0);
     ok("nobody was ended", kills == 0);
     ok("the running programs' data is intact", clean == 3);

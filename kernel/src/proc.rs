@@ -833,7 +833,7 @@ fn crash_report(t: &Task, sp: Option<&Space>, what: &str) -> String {
 }
 
 fn spawn_as(name: &str, elf: &[u8], uid: u32, user: &str, held: bool) -> Result<u32, String> {
-    if crate::faultinj::fail(crate::faultinj::Point::Spawn) { return Err(String::from("process creation failed (injected fault)")); }
+    if crate::faultinj::fail_for(crate::faultinj::Point::Spawn, name.as_bytes()) { return Err(String::from("process creation failed (injected fault)")); }
     let mut sp = Space::new().ok_or_else(|| String::from("address space allocation failed"))?;
     // Address-space layout randomisation. Each region moves by a random number of pages inside its own
     // window of the 512 GiB user half (offsets from USER_BASE), so regions never overlap:

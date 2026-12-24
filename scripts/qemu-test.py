@@ -4502,9 +4502,9 @@ def faults_smoke():
         if re.search(r"memtest: done", log()[n:]): failures.append("faults: memtest finished although none of its page faults could be served")
         n = q.mark(); q.type("kselftest fault off"); require(r"kselftest: fault: all points off", n, 20)
         q.run("run hello", r"proc: hello from user mode", 15)
-        # Process creation: the next one fails.
-        n = q.mark(); q.type("kselftest fault spawn 1 1"); require(r"kselftest: fault: spawn fails every 1", n, 20)
-        n = q.mark(); q.run("run hello")
+        # Process creation: the next one fails. For memtest only: initd's `tick` unit starts `hello` every 4 s.
+        n = q.mark(); q.type("kselftest fault spawn 1 1 memtest"); require(r"kselftest: fault: spawn fails every 1", n, 20)
+        n = q.mark(); q.run("run memtest")
         if not wait_for(r"process creation failed \(injected fault\)", n, 20): failures.append("faults: an injected spawn failure was not reported")
         n = q.mark(); q.type("kselftest fault status")
         m = require(r"kselftest: fault: frame (\d+) failed of (\d+) calls[^\n]*chan (\d+) failed[^\n]*spawn (\d+) failed[^\n]*pagein (\d+) failed", n, 20)

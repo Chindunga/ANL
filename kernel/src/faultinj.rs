@@ -3,7 +3,7 @@
 //!
 //! A point fails every `every`-th call until it has failed `count` times. Points:
 //! `frame` (user memory, page tables of programs, shared memory: every fallible frame allocation),
-//! `chan` (channel and pipe creation), `spawn` (process creation), `pagein` (a user page fault finds no
+//! `chan` (channel and pipe creation), `spawn` (process creation; optionally only of one program), `pagein` (a user page fault finds no
 //! frame; optionally only for programs whose name starts with a given word), `blkerr` (a request to a disk
 //! served by a user-mode driver comes back as a device error), `blkhang` (such a request is treated as unanswered:
 //! the driver is ended and the request sent again to its replacement); the block points can name a disk
