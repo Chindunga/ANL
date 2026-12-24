@@ -6,9 +6,12 @@ use proc::{sysabi::Errno, FileOp, SwapOp};
 /// The kernel task's part of memory: files mapped by programs, programs started by programs, and the swap area.
 pub(crate) fn pass(s: &mut Sess) {
     write_back(s);
-    proc::serve_memory(&mut start, &mut |pid, path, uid, _user, op| file(s, pid, path, uid, op));
+    programs(s);
     proc::serve_swap(&mut |op| swap_area(s, op));
 }
+
+/// Programs starting programs, and what else takes the file system or time (`proc::serve_memory`).
+pub(crate) fn programs(s: &mut Sess) { proc::serve_memory(&mut start, &mut |pid, path, uid, _user, op| file(s, pid, path, uid, op)); }
 
 /// Between the kernel loop's slow phases: the pages on disk that programs began to wait for meanwhile.
 pub(crate) fn pageins(s: &mut Sess) { proc::serve_pageins(false, &mut |op| swap_area(s, op)); }

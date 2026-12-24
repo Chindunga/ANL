@@ -1165,7 +1165,7 @@ pub(super) extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             t.died = TICKS.load(Ordering::Relaxed);
             if t.fault.0 == 0 { t.code = f.rdi as i32 as i64; }
             // The process ending (or any thread faulting) takes its threads with it.
-            if !t.thread || t.fault.0 != 0 { let (g, c) = (t.group, t.code); end_group(s, g, c); }
+            if !t.thread || t.fault.0 != 0 { let (g, c) = (t.group, t.code); end_group(s, g, c); note_exit(); }
             switch(s, cpu, rsp)
         }
         _ => { f.rax = u64::MAX; rsp }

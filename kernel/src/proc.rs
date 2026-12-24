@@ -1183,40 +1183,58 @@ pub fn alive(pid: u32) -> bool {
     without_interrupts(|| { let mut lock = SCHED.lock(); let s = &mut *lock; find(&mut s.tasks, pid).map(|t| t.state != State::Dead).unwrap_or(false) })
 }
 
+/// A process ended since `settle_exits` last looked.
+static EXITED: AtomicBool = AtomicBool::new(false);
+/// Tells the kernel task that a process ended, so that its parent and the other ends of its pipes hear at once.
+fn note_exit() { EXITED.store(true, Ordering::Release); ask_kernel(); }
+
+/// What others wait for when a process ends, apart from clearing it away (`collect`). Also called while the desktop
+/// draws: a `wait` used to take as long as the redraw that the child's last line had caused (80 to 250 ms).
+pub fn settle_exits() {
+    if !EXITED.swap(false, Ordering::AcqRel) { return; }
+    without_interrupts(|| { let mut lock = SCHED.lock(); settle(&mut lock); });
+    flush_kick();
+}
+
+/// Closes the handles of ended processes and tells their parents.
+fn settle(s: &mut Sched) {
+    let mut ended: Vec<u32> = Vec::new();
+    // An ended process's handles close at once, so the other ends see Pipe; then its parent's `wait` may
+    // return, before any SIGCHLD could end that wait with Intr.
+    for t in s.tasks.iter_mut().flatten() {
+        if t.state == State::Dead && !t.thread && !t.idle && !t.hclosed { t.hclosed = true; ended.push(t.group); }
+    }
+    for g in ended { for c in crate::chan::close_all(g) { wake_chan(s, c); } }
+    if s.child_wait { wake_waiters(s); }
+    // Parents that asked (WNOTIFY) hear about each child that ended, once.
+    let mut notices: Vec<(u32, u32)> = Vec::new();
+    for t in s.tasks.iter_mut().flatten() {
+        if t.state == State::Dead && !t.exit_told && !t.idle && !t.thread {
+            t.exit_told = true;
+            if t.parent != 0 && t.parent != u32::MAX { notices.push((t.parent, t.pid)); }
+        }
+    }
+    for (parent, child) in notices {
+        if let Some(p) = s.tasks.iter_mut().flatten().find(|p| p.pid == parent && p.state != State::Dead && !p.idle) {
+            if p.notify_exit { let _ = queue_message(p, &s.spaces, 0, format!("exit {}", child).as_bytes()); }
+            // SIGCHLD runs a handler if the parent set one (the default is to ignore it).
+            if p.sig_handlers[sysabi::SIGCHLD as usize] > sysabi::SIG_IGN { p.sig_pending |= 1 << sysabi::SIGCHLD; interrupt_wait(p); }
+        }
+    }
+}
+
 pub fn collect() -> Vec<(u32, u32, String)> {
     release_quarantine(TICKS.load(Ordering::Relaxed));
     let mut lines = Vec::new();
     // Each with the address space it owned (None for a thread), freed or parked after the lock is let go.
     let mut dead: Vec<(Task, Option<Space>)> = Vec::new();
-    let mut ended: Vec<u32> = Vec::new();
     let now = TICKS.load(Ordering::Relaxed);
     without_interrupts(|| {
         let mut lock = SCHED.lock(); let s = &mut *lock;
         // Parents still alive (their zombie children wait to be collected) and processes that still own threads.
         let alive: Vec<u32> = s.tasks.iter().flatten().filter(|t| t.state != State::Dead && !t.idle).map(|t| t.pid).collect();
         let holders: Vec<u32> = s.tasks.iter().flatten().filter(|t| t.thread).map(|t| t.group).collect();
-        // An ended process's handles close at once, so the other ends see Pipe; then its parent's `wait` may
-        // return, before any SIGCHLD could end that wait with Intr.
-        for t in s.tasks.iter_mut().flatten() {
-            if t.state == State::Dead && !t.thread && !t.idle && !t.hclosed { t.hclosed = true; ended.push(t.group); }
-        }
-        for g in core::mem::take(&mut ended) { for c in crate::chan::close_all(g) { wake_chan(s, c); } }
-        if s.child_wait { wake_waiters(s); }
-        // Parents that asked (WNOTIFY) hear about each child that ended, once.
-        let mut notices: Vec<(u32, u32)> = Vec::new();
-        for t in s.tasks.iter_mut().flatten() {
-            if t.state == State::Dead && !t.exit_told && !t.idle && !t.thread {
-                t.exit_told = true;
-                if t.parent != 0 && t.parent != u32::MAX { notices.push((t.parent, t.pid)); }
-            }
-        }
-        for (parent, child) in notices {
-            if let Some(p) = s.tasks.iter_mut().flatten().find(|p| p.pid == parent && p.state != State::Dead && !p.idle) {
-                if p.notify_exit { let _ = queue_message(p, &s.spaces, 0, format!("exit {}", child).as_bytes()); }
-                // SIGCHLD runs a handler if the parent set one (the default is to ignore it).
-                if p.sig_handlers[sysabi::SIGCHLD as usize] > sysabi::SIG_IGN { p.sig_pending |= 1 << sysabi::SIGCHLD; interrupt_wait(p); }
-            }
-        }
+        settle(s);
         for i in 1..MAX {
             let Some(t) = s.tasks[i].as_mut() else { continue };
             if t.idle { continue; }

@@ -54,7 +54,7 @@ emulation costs. They are not hardware numbers, and are meaningful only next to 
 | `fault.pooled` | 3 to 16 µs per page | The same for 128 pages after a pause, with the kernel's zeroed frames ready (added 2026-12-23) |
 | `zero` | 1.3 to 1.6 µs per page | Clearing one already-mapped page: what zeroing a frame costs (added 2026-12-23) |
 | `mmap` | 55 to 67 µs | Map and unmap 1 MiB, now on the caller's CPU; 4.7 ms through the kernel task before 2026-12-23 (see below) |
-| `service` | 1.5 ms | One call to the system service (the session summary) |
+| `service` | 1.0 ms | One call to the system service (the session summary) |
 | `file.write` | 553 KB/s | 32 appends of 7000 bytes to a file in the program's own folder (encrypted); 239 KB/s before 2026-12-24. See below |
 | `file.read` | 3.5 GB/s | The same file read through a mapping, every page touched: served from memory |
 | `file.read.cold` | 16 MB/s | A 512 KiB file of random bytes (so not stored compressed) mapped and every page touched right after `sync drop` emptied the block cache (added 2026-12-24; main suite, `perfbase make`/`read`). Read-ahead brings the 128 blocks in with 9 misses and 12 disk requests (printed as `perfbase read:`) |
@@ -66,7 +66,7 @@ emulation costs. They are not hardware numbers, and are meaningful only next to 
 | `reclaim` | 1.6 to 4 µs per page | 8 MiB of touched memory given back with `munmap`, 1 to 2.5 GB/s; was 34 µs per page (added 2026-12-23, see below) |
 | `boot` | 12.4 s | Kernel uptime at the first frame (firmware time not included) |
 | `switch` | 118 µs | A 64-byte message to another process and its answer (added 2026-12-23): two wake-ups and two switches, against 16 µs for a message to oneself |
-| `spawn` | 129 ms | Starting `perfbase exit` (a 57 KiB program) and reaping it, median of 9 (added 2026-12-23). schedbench's 10 KiB child takes 52 ms; where the time goes (loading, the signature check, the address space) is not measured yet |
+| `spawn` | 9.9 ms | Starting `perfbase exit` (a 57 KiB program) and reaping it, median of 9 (added 2026-12-23). 129 ms until 2026-12-24, see below |
 | `frame.full` | 43 ms | Drawing and presenting a whole-screen frame, lower quartile over the process suite (added 2026-12-23) |
 | `frame.part` | 61 ms | The same for frames that change part of the screen. Slower than whole frames in this suite: most are Terminal redraws, which draw the window body again (see "Frames and the network path") |
 | `net.udp.rtt` | 5.4 ms | 67 ms until 2026-12-24: see below |
@@ -89,7 +89,7 @@ suite. The first run after the fix found a real regression (next paragraph).
 baseline; runs earlier on 2026-12-23 gave 3.2 and 3.9 ms. The call measured is `here`, which does no work, so
 the time is the wait for the kernel task's loop to reach the call: a call is served once per pass, and passes
 grew as work moved through the loop. The process suite now prints the loop's statistics (`cpu`) after perfbase
-to show where a pass goes. The baseline keeps 1.5 ms so the comparison goes on reporting it. The first runs
+to show where a pass goes. The baseline kept 1.5 ms so the comparison went on reporting it. The first runs
 with the statistics (and idle time counted apart, next paragraph) gave 2.8 ms for `service`; outside idle time
 the loop spent 53 s redrawing, against 7 s serving calls and under 5 s in each other phase, and its longest
 redraw took 370 ms. A call that comes in while the loop draws waits for the drawing to finish: the average
@@ -120,6 +120,13 @@ A held `CALL_NET_WAIT` is also looked at when frames arrive, not only once a tic
 and `nic-vendors` (RTL8139, virtio-net) fail when a download falls under 300 KB/s. The disk drivers look 200 times
 in the same way, and there it pays: the kernel posts requests back to back. Without it (suite `perfbase`, three
 rounds each) `file.write` fell from 466 to 414 KB/s and `file.copy` from 1680 to 1230 KB/s, so it stays.
+
+**Starting a program took 90 to 130 ms, nearly all of it waiting for its end (fixed 2026-12-24).** `spawn` starts a
+program that ends at once and waits for it. Timed apart: checking the signature 2 ms, making the process 1.4 ms, the
+whole start call 5 to 9 ms, and `wait` 80 to 250 ms. An ended program's handles were closed and its parent woken only
+where the kernel loop clears programs away, after the redraw that the previous program's last line had caused. That
+step is now separate (`settle_exits`), an exit rings the kernel's doorbell for it, and it is also done while
+`desktopd` draws. `spawn` measures 5.9 to 8.8 ms (suite `perfbase`, three rounds).
 
 **The desktop took 3 to 4 s to start (fixed 2026-12-24).** The kernel waits for `desktopd` meanwhile, so nothing else
 moved either. The wallpaper worked out some 15 sines per pixel that depend on the column alone, and the blur behind the

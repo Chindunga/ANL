@@ -567,14 +567,17 @@ pub(crate) fn http_public(fs: &mut aurafs::AuraFs<Disk>, raw: &str) -> drivers::
     }
 }
 
-/// While `desktopd` works on a command (a redraw takes 100 ms or more): the network, pages from the swap area, and one
-/// waiting call that neither draws nor asks the desktop for anything. A file call used to wait for the whole redraw.
+/// While `desktopd` works on a command (a redraw takes 100 ms or more): the network, pages from the swap area, programs that
+/// start programs or map files, parents that wait for a child that ended, and one waiting call that neither draws nor
+/// asks the desktop for anything. A file call used to wait for the whole redraw.
 /// One at a time, so that `desktopd`'s own questions and its finished picture do not wait for a queue. The shell's
 /// calls stay with the main loop: they can change the desktop.
 pub(crate) fn between_draws(con: &mut Console) {
     use aush::calls as k;
     net_between(con);
     memserve::pageins(&mut con.s);
+    memserve::programs(&mut con.s);
+    proc::settle_exits();
     let plain = |c: u8| matches!(c, sysabi::CALL_OPEN | sysabi::CALL_FREAD | sysabi::CALL_FWRITE | sysabi::CALL_CLOSE | sysabi::CALL_LIST | sysabi::CALL_STAT
         | k::HERE | k::LOOK | k::READ | k::INFO | k::PUT | k::ADD);
     for req in proc::take_calls_of(&plain, con.shell, 1) {

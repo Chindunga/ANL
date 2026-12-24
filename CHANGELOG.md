@@ -7,7 +7,8 @@
 - Screen reader: the sound card stops after the last word. It ran on silently, sometimes for 30 s, unless its position happened to be read exactly at the end of a page.
 - Kernel: a rare hang is fixed. The timer tick could wait for the heap's lock while the kernel task it had stopped held it, when a program waited for a priority-inheritance lock or for a child. Test images now count heap use in such ticks.
 - Scheduler: a request from one processor for another to switch programs got lost whenever the first still held the scheduler's lock, which was nearly always. The other now waits for it for up to 0.1 ms. Woken programs get their processor at once instead of at its next tick; a call to the system service takes 0.8 ms instead of 3.
-- File calls are served while the desktop draws, not after it.
+- Programs: starting one and waiting for it to end takes 6 to 9 ms instead of 90 to 130 (in QEMU). The parent, and whoever reads the program's pipe, used to hear of its end only after the desktop had drawn.
+- File calls and program starts are served while the desktop draws, not after it.
 - Desktop: starts in about 1 s instead of 3 to 4, and locks the screen for the first time in 0.3 to 0.5 s instead of 1.6 to 2.4 (in QEMU). The wallpapers and the blur look exactly as before.
 - Swap: a program gets its pages back from disk in about half the time (640 pages, 343 of them on disk: 270 to 155 ms in QEMU).
 - Network drivers: the link state is there from the moment a driver is ready, and an idle Intel adapter no longer keeps its driver looking 100 times a second.
