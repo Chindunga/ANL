@@ -28,18 +28,29 @@ pub(super) static WAKE_SUM: AtomicU64 = AtomicU64::new(0);
 
 pub(super) static WAKE_MAX: AtomicU64 = AtomicU64::new(0);
 
-/// (tick, TSC) when the scheduler first ran, to turn TSC cycles into microseconds.
-pub(super) static TSC_REF: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
-
 pub(super) use crate::arch::cpu::rdtsc;
 
-/// TSC cycles per microsecond, measured against the timer since boot (0 until a second has passed).
-pub fn tsc_per_us() -> u64 {
-    let (t0, c0) = (TSC_REF.0.load(Ordering::Relaxed), TSC_REF.1.load(Ordering::Relaxed));
-    let t = TICKS.load(Ordering::Relaxed);
-    if c0 == 0 || t < t0 + 100 { return 0; }
-    rdtsc().saturating_sub(c0) / ((t - t0) * 10_000)
+/// TSC cycles per clock tick (0 until a second has passed), and the (tick, TSC) its present measurement began at.
+static CYCLES_PER_TICK: AtomicU64 = AtomicU64::new(0);
+static RATE_FROM: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
+
+/// CPU 0's tick: measures the TSC against the clock, a second at a time. A sleep restarts the TSC, and a crowded
+/// host stretches single seconds, so each measurement moves the rate by an eighth.
+fn measure_rate() {
+    let (t, c) = (TICKS.load(Ordering::Relaxed), rdtsc());
+    let (t0, c0) = (RATE_FROM.0.load(Ordering::Relaxed), RATE_FROM.1.load(Ordering::Relaxed));
+    let whole = c0 != 0 && c > c0 && t > t0;
+    if whole && t - t0 < 100 { return; }
+    if whole {
+        let (new, old) = ((c - c0) / (t - t0), CYCLES_PER_TICK.load(Ordering::Relaxed));
+        CYCLES_PER_TICK.store(if old == 0 { new } else { (old * 7 + new) / 8 }, Ordering::Relaxed);
+    }
+    RATE_FROM.0.store(t, Ordering::Relaxed);
+    RATE_FROM.1.store(c, Ordering::Relaxed);
 }
+
+/// TSC cycles per microsecond (0 until a second has passed).
+pub fn tsc_per_us() -> u64 { CYCLES_PER_TICK.load(Ordering::Relaxed) / 10_000 }
 
 /// Cycles as microseconds (0 while the TSC rate is not known yet).
 pub fn tsc_us(cycles: u64) -> u64 { match tsc_per_us() { 0 => 0, r => cycles / r } }
@@ -80,13 +91,15 @@ pub fn doze() {
 /// Set while the kernel task dozes on CPU 0: user programs may run there meanwhile.
 pub(super) static KDOZE: AtomicBool = AtomicBool::new(false);
 
-/// CPU 0 handed to programs while the kernel dozed (ticks), for `mem_stat`-style reports.
-pub static CPU0_LENT_TICKS: AtomicU64 = AtomicU64::new(0);
+/// CPU time programs had on CPU 0 while the kernel dozed, in parts of a tick (`TICK`), for reports.
+pub static CPU0_LENT: AtomicU64 = AtomicU64::new(0);
 
-/// Timer ticks a CPU took while the scheduler lock was busy (another CPU held it): charged with its next tick,
-/// so a program's CPU time, its CPU limit and its fair share do not depend on lock contention. Before, those
-/// ticks were lost: two spinners on a 2-CPU guest were charged under half the time they ran (`schedbench`).
-pub(super) static MISSED: [AtomicU64; MAXCPU] = [const { AtomicU64::new(0) }; MAXCPU];
+/// Test images: application processors ignore their timer until this tick (`kselftest lost-ticks`).
+#[cfg(feature = "test-serial")]
+pub static DEAF_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// Times CPU 0 stepped in for another CPU's timer (`late_cpus`).
+pub static LATE_CPUS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a program could use CPU 0 now (called with interrupts off, on CPU 0).
 pub(super) fn ready_for_cpu0() -> bool {
@@ -132,6 +145,8 @@ pub fn register_idle(cpu: usize) {
     s.busy[cpu] = 0;
     s.quiet[cpu] = 0;
     s.load_ready[cpu] = false;
+    s.charged[cpu] = TICKS.load(Ordering::Relaxed);
+    s.charged_tsc[cpu] = rdtsc();
 }
 
 core::arch::global_asm!(r#"
@@ -332,45 +347,99 @@ pub(super) extern "sysv64" fn apic_timer_rust(rsp: u64) -> u64 {
     smp::eoi();
     let cpu = smp::cpu();
     crate::watchdog::ap_tick(cpu);
+    #[cfg(feature = "test-serial")]
+    if TICKS.load(Ordering::Relaxed) < DEAF_UNTIL.load(Ordering::Relaxed) { return rsp; }
     tick(cpu, rsp)
 }
 
-pub(super) fn tick(cpu: usize, rsp: u64) -> u64 {
-    if cpu == 0 && TSC_REF.1.load(Ordering::Relaxed) == 0 { TSC_REF.0.store(TICKS.load(Ordering::Relaxed), Ordering::Relaxed); TSC_REF.1.store(rdtsc(), Ordering::Relaxed); }
-    let Some(mut lock) = SCHED.try_lock() else { MISSED[cpu].fetch_add(1, Ordering::Relaxed); return rsp };
-    let s = &mut *lock;
-    let n = 1 + MISSED[cpu].swap(0, Ordering::Relaxed);
+/// CPU time is charged in parts of a tick: a million or so (2^20) make one.
+pub const TICK: u64 = 1 << 20;
+
+/// Charges the task on `cpu` for the time since this CPU was last charged, and counts it as busy or idle.
+///
+/// By the time that passed, not by this CPU's timer interrupts: some of those never arrive. They fall together when
+/// the scheduler lock is busy or a hypervisor runs the CPU late (a guest on a crowded host took 1 in 50), and a
+/// local timer can stop in deep idle states. Charged on every pass, so each task pays for exactly what it ran.
+pub(super) fn charge(s: &mut Sched, cpu: usize) {
+    let (now, tsc) = (TICKS.load(Ordering::Relaxed), rdtsc());
+    let ticks = now.saturating_sub(core::mem::replace(&mut s.charged[cpu], now));
+    let cycles = tsc.saturating_sub(core::mem::replace(&mut s.charged_tsc[cpu], tsc));
+    let n = match CYCLES_PER_TICK.load(Ordering::Relaxed) {
+        0 => ticks.min(100) * TICK,
+        rate => cycles.min(rate * 100) * TICK / rate,
+    };
+    if n == 0 { return; }
     let c = s.cur[cpu];
-    if cpu == 0 && c != 0 && s.tasks[c].as_ref().is_some_and(|t| t.pid != 0) { CPU0_LENT_TICKS.fetch_add(n, Ordering::Relaxed); }
+    if cpu == 0 && c != 0 && s.tasks[c].as_ref().is_some_and(|t| t.pid != 0) { CPU0_LENT.fetch_add(n, Ordering::Relaxed); }
     // Fair share between accounts: a user program's weighted run time grows with the number of busy programs of
     // its account and shrinks with the account's weight.
-    let share = s.tasks[c].as_ref().filter(|t| !t.service && !t.idle && t.pid != 0).map(|t| {
-        let busy = s.tasks.iter().flatten().filter(|o| o.uid == t.uid && o.state == State::Ready && !o.service && !o.idle && o.pid != 0).count().max(1) as u64;
-        let w = s.shares.iter().find(|e| e.0 == t.uid).map_or(sysabi::SHARES_DEFAULT, |e| e.1 as u64);
+    // Counted once per tick for the account the CPU runs: a walk over every task on each pass would cost more than
+    // the pass.
+    let share = s.tasks[c].as_ref().filter(|t| !t.service && !t.idle && t.pid != 0).map(|t| t.uid).map(|uid| {
+        let (at, of, busy, w) = s.share_now[cpu];
+        if (at, of) == (now, uid) { return (busy, w); }
+        let busy = s.tasks.iter().flatten().filter(|o| o.uid == uid && o.state == State::Ready && !o.service && !o.idle && o.pid != 0).count().max(1) as u64;
+        let w = s.shares.iter().find(|e| e.0 == uid).map_or(sysabi::SHARES_DEFAULT, |e| e.1 as u64);
         // A parked session keeps running, at a fraction of its share: the person at the screen comes first.
-        let w = if s.parked.contains(&t.uid) { (w / PARKED_SHARE_DIV).max(1) } else { w };
+        let w = if s.parked.contains(&uid) { (w / PARKED_SHARE_DIV).max(1) } else { w };
+        s.share_now[cpu] = (now, uid, busy, w);
         (busy, w)
     });
     let (idle, rt) = match s.tasks[c].as_mut() {
         Some(t) => {
-            t.ticks += n;
-            let step = vrun_step(t.nice) * n;
-            t.vrun = t.vrun.saturating_add(share.map_or(step, |(busy, w)| step * busy * sysabi::SHARES_DEFAULT / w));
-            let rt = class(t) as u64 == sysabi::PRIO_REALTIME;
-            if t.cpu_limit != 0 && t.ticks >= t.cpu_limit && t.state != State::Dead && !t.idle && t.pid != 0 {
-                t.state = State::Dead; t.code = sysabi::EXIT_CPU_LIMIT; t.died = TICKS.load(Ordering::Relaxed);
-            }
-            (t.idle, rt)
+            t.part += n;
+            t.ticks += t.part / TICK;
+            t.part %= TICK;
+            let step = vrun_step(t.nice) * n / 1024;
+            t.vrun = t.vrun.saturating_add(share.map_or(step, |(busy, w)| step.saturating_mul(busy * sysabi::SHARES_DEFAULT) / w));
+            (t.idle, class(t) as u64 == sysabi::PRIO_REALTIME)
         }
         None => (true, false),
     };
-    s.rt_credit[cpu] = (s.rt_credit[cpu] + sysabi::RT_SHARE as i64 - if rt { 100 } else { 0 }).clamp(0, 100);
-    if idle { s.quiet[cpu] += 1 } else { s.busy[cpu] += 1 }
+    s.rt_credit[cpu] = (s.rt_credit[cpu] + n as i64 * (sysabi::RT_SHARE as i64 - if rt { 100 } else { 0 })).clamp(0, RT_FULL);
+    // Spent: the others get a whole tick, not the sliver after which some credit is back.
+    if s.rt_credit[cpu] == 0 { s.rt_spent[cpu] = true; } else if s.rt_credit[cpu] >= TICK as i64 * sysabi::RT_SHARE as i64 { s.rt_spent[cpu] = false; }
+    if idle { s.quiet[cpu] += n } else { s.busy[cpu] += n }
     // busy/quiet form a one-second window: publish it, then start the next one.
-    if s.busy[cpu] + s.quiet[cpu] >= 100 {
+    if s.busy[cpu] + s.quiet[cpu] >= 100 * TICK {
         s.load[cpu] = (s.busy[cpu] * 100 / (s.busy[cpu] + s.quiet[cpu])) as u8;
         s.load_ready[cpu] = true;
         s.busy[cpu] = 0; s.quiet[cpu] = 0;
+    }
+}
+
+/// Real-time credit when full: one tick, in hundredths of a part.
+pub(super) const RT_FULL: i64 = 100 * TICK as i64;
+
+/// A CPU without a scheduling pass for this many ticks has lost its timer, or nearly.
+const LATE_TICKS: u64 = 3;
+
+/// CPU 0's tick stands in for the timer of a processor that runs one task while others wait for it: without a pass
+/// there, that task would keep the CPU for good.
+fn late_cpus(s: &Sched) {
+    if PARKING.load(Ordering::Relaxed) { return; }
+    let now = TICKS.load(Ordering::Relaxed);
+    let online = smp::online().min(MAXCPU);
+    for c in 1..online {
+        if s.idle[c] == usize::MAX || s.cur[c] == s.idle[c] || now.saturating_sub(s.charged[c]) < LATE_TICKS { continue; }
+        if s.tasks.iter().enumerate().any(|(i, t)| i != s.cur[c] && t.as_ref().is_some_and(|t| t.on == NONE && eligible(t, c, online > 1))) {
+            LATE_CPUS.fetch_add(1, Ordering::Relaxed);
+            PREEMPT_ASK[c].store(true, Ordering::Release);
+            smp::resched(c);
+        }
+    }
+}
+
+pub(super) fn tick(cpu: usize, rsp: u64) -> u64 {
+    if cpu == 0 { measure_rate(); }
+    let Some(mut lock) = SCHED.try_lock() else { return rsp };
+    let s = &mut *lock;
+    charge(s, cpu);
+    if cpu == 0 { late_cpus(s); }
+    if let Some(t) = s.tasks[s.cur[cpu]].as_mut() {
+        if t.cpu_limit != 0 && t.ticks >= t.cpu_limit && t.state != State::Dead && !t.idle && t.pid != 0 {
+            t.state = State::Dead; t.code = sysabi::EXIT_CPU_LIMIT; t.died = TICKS.load(Ordering::Relaxed);
+        }
     }
     if cpu != 0 && PARKING.load(Ordering::Relaxed) {
         // Sleep is pending: hand the current task back and fall into the idle loop.
@@ -430,6 +499,7 @@ pub(super) fn park_switch(s: &mut Sched, cpu: usize, rsp: u64, next: usize) -> u
 
 /// Saves `rsp` for the task on `cpu` and picks the next runnable one.
 pub(super) fn switch(s: &mut Sched, cpu: usize, rsp: u64) -> u64 {
+    charge(s, cpu);
     let now = TICKS.load(Ordering::Relaxed);
     let cur = s.cur[cpu];
     if let Some(t) = s.tasks[cur].as_mut() { t.rsp = rsp; t.on = NONE; }
@@ -458,7 +528,7 @@ pub(super) fn switch(s: &mut Sched, cpu: usize, rsp: u64) -> u64 {
     let user_cpus = smp::online() > 1;
     // Real-time first (until it has used its share of this second), then the highest class; a task that keeps
     // waiting gains ground, so no class starves. Within a score, the least weighted run time goes first (nice).
-    let rt_ok = s.rt_credit[cpu] > 0;
+    let rt_ok = !s.rt_spent[cpu];
     let mut floor = u64::MAX;
     for t in s.tasks.iter().flatten() { if eligible(t, cpu, user_cpus) { floor = floor.min(t.vrun); } }
     if floor != u64::MAX { s.vclock[cpu] = s.vclock[cpu].max(floor); }
@@ -501,7 +571,7 @@ pub(super) fn switch(s: &mut Sched, cpu: usize, rsp: u64) -> u64 {
     run(s, cpu, next)
 }
 
-/// Weighted run time added per tick: nice 0 adds 1024, each step of nice changes the share by about a quarter.
+/// Weighted run time added per 1024 parts of a tick: nice 0 adds 1024, each step of nice changes the share by about a quarter.
 pub(super) const NICE_WEIGHT: [u32; 40] = [
     88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916,
     9548, 7620, 6100, 4904, 3906, 3121, 2501, 1991, 1586, 1277,
@@ -509,7 +579,7 @@ pub(super) const NICE_WEIGHT: [u32; 40] = [
     110, 87, 70, 56, 45, 36, 29, 23, 18, 15,
 ];
 
-pub(super) const VRUN_SLACK: u64 = 4 * 1024;
+pub(super) const VRUN_SLACK: u64 = 4 * TICK;
 
 pub(super) fn vrun_step(nice: i8) -> u64 { (1024u64 * 1024) / NICE_WEIGHT[(nice as i32 + 20).clamp(0, 39) as usize] as u64 }
 
@@ -542,9 +612,9 @@ pub(super) fn kick_idle(s: &Sched, cpu: usize, next: usize) {
             continue;
         }
         // A busy CPU is interrupted when a ready server is a whole class above the task it runs.
-        let Some((running, run_prio, run_ia)) = s.tasks[s.cur[c]].as_ref().map(|t| (score(t, s.rt_credit[c] > 0), class(t), t.interactive)) else { continue };
+        let Some((running, run_prio, run_ia)) = s.tasks[s.cur[c]].as_ref().map(|t| (score(t, !s.rt_spent[c]), class(t), t.interactive)) else { continue };
         let ready = || s.tasks.iter().enumerate().filter(|(i, _)| *i != next).filter_map(|(_, t)| t.as_ref()).filter(|t| t.service && eligible(t, c, user_cpus));
-        let best = ready().map(|t| score(t, s.rt_credit[c] > 0)).max();
+        let best = ready().map(|t| score(t, !s.rt_spent[c])).max();
         // The desktop does not wait behind a busy server of its own class (a decoder, say), only behind real time.
         let urgent = !run_ia && run_prio as u64 != sysabi::PRIO_REALTIME && ready().any(|t| t.interactive && class(t) >= run_prio);
         if urgent || best.is_some_and(|b| b >= running + 16) { PREEMPTS.fetch_add(1, Ordering::Relaxed); PREEMPT_ASK[c].store(true, Ordering::Release); smp::resched(c); }

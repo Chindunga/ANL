@@ -7,6 +7,8 @@
 //!   how late it woke (median, 99th percentile, worst).
 //! - **Lifecycle**: 100 programs started and reaped; the free memory and the kernel heap afterwards.
 //!
+//! `schedbench short` measures only 1 to 8 programs and how evenly they share.
+//!
 //! A child is the same program with arguments: `kid <ms> <nice> <cpu or -> <report to pid, 0: none>`. A program
 //! may have at most `MAX_CHILDREN` children, so more spinners are started through `fan <count> <ms> <root>`
 //! children, each starting up to that many and reaping them.
@@ -131,9 +133,9 @@ fn reap(n: usize) -> usize { (0..n).filter(|_| matches!(wait(0), Ok((_, 0)))).co
 /// Jain's fairness index of `x` (one value per program), in thousandths.
 ///
 /// Fairness is judged twice, on the ticks the scheduler charged and on the work each program did (spin
-/// loops), and passes when either is even. Under emulation each misleads on its own: ticks come in 10 ms steps
-/// and the virtual timer drifts against the clock, and work per tick drops whenever the host takes time from
-/// the virtual CPU. A scheduler that is unfair shows in both.
+/// loops). One must be even and the other not far off. Under emulation each misleads a little on its own: a short
+/// run is a handful of whole ticks, and work per tick drops whenever the host takes time from the virtual CPU. A
+/// scheduler that starves a program shows in both, one that charges it wrongly in one of them.
 fn jain(x: impl Iterator<Item = u64> + Clone) -> u64 {
     let n = x.clone().count() as u128;
     let (s, q) = x.fold((0u128, 0u128), |(s, q), t| (s + t as u128, q + (t as u128) * (t as u128)));
@@ -155,12 +157,14 @@ fn main() -> i32 {
     let block: &'static [u8] = unsafe { core::mem::transmute::<&[u8], &'static [u8]>(args_into(&mut ab)) };
     let (mut args, _) = arg_block(block);
     match args.next() { Some("kid") => return kid(args), Some("fan") => return fan(args), _ => {} }
+    // `schedbench short`: only how evenly 2 to 8 programs share, for the kernel's lost-timer test.
+    let short = { let (mut a, _) = arg_block(block); a.next() == Some("short") };
     let mut bad = 0;
 
     // Scale.
     let mut rep = [(0u64, 0u64); 32];
     let mut base = 0u64;
-    for n in [1usize, 2, 4, 8, 16, 32] {
+    for n in [1usize, 2, 4, 8, 16, 32].into_iter().take(if short { 4 } else { 6 }) {
       // A round that looks uneven runs once more: a fault in the scheduler shows both times, a stretch in which
       // the host gave this virtual CPU no time does not.
       for attempt in 0..2 {
@@ -191,7 +195,7 @@ fn main() -> i32 {
             .s(" reaped in ").u(ms).s(" ms; work ").u(work * 100 / base).s("% of one alone, ").u(ticks).s(" ticks = ").u(ticks * 100 / (SPIN_MS / 10)).s("% of a CPU (").u(lo).s("..").u(hi)
             .s(" each), fairness ").u(j).s("/1000 (ticks ").u(jt).s(", work ").u(jw).s(")").say();
         if got != n || reaped != n { bad += 1; break; }
-        if n >= 2 && j < 900 {
+        if n >= 2 && (j < 900 || jt.min(jw) < 600) {
             if attempt == 0 { Line::new().s("schedbench: scale ").u(n as u64).s(" uneven once; running it again").say(); continue; }
             bad += 1;
             Line::new().s("schedbench: scale ").u(n as u64).s(" uneven BAD").say();
@@ -201,6 +205,7 @@ fn main() -> i32 {
     }
 
     at(0);
+    if short { Line::new().s("schedbench: short round done, ").u(bad).s(if bad == 0 { " problems ok" } else { " problems BAD" }).say(); return 0; }
     // Nice: both on CPU 1 (or 0 with one CPU), nice 0 against nice 10. The weights give nice 0 about 90%; the
     // share is judged on work done (see `jain`), once more if the first round falls short.
     let cpu = if smp_cpus() > 1 { 1 } else { 0 };

@@ -119,7 +119,8 @@ struct Task {
     /// The address space it runs in: a process owns it, its threads name the same one (`thread` is set for them).
     space: Option<SpaceId>, thread: bool,
     out: [u8; OUT], head: usize, tail: usize,
-    ticks: u64, started: u64, code: i64, fault: (u64, u64, u64),
+    /// CPU time in whole ticks, and what is left over in parts of one (`scheduler::TICK`).
+    ticks: u64, part: u64, started: u64, code: i64, fault: (u64, u64, u64),
     /// User stack pointer and flags at a fault, and the program image: load bias and its executable span.
     fault_ctx: (u64, u64), image: (u64, u64, u64),
     /// General registers at the fault, for the crash report (see `FAULT_REGS`).
@@ -189,12 +190,17 @@ struct Sched {
     load: [u8; MAXCPU],
     load_ready: [bool; MAXCPU],
     /// Ticks real-time tasks ran in the current one-second window, and the weighted run time floor, per CPU.
-    /// Real-time credit per CPU in hundredths of a tick: every tick adds `RT_SHARE`, a real-time tick costs 100,
-    /// capped at 100 and floored at 0. Real-time tasks run first only while it is above 0, so over any stretch
+    /// Real-time credit per CPU in hundredths of a part of a tick (`TICK`): each part adds `RT_SHARE`, a real-time one
+    /// costs 100, capped at a tick's worth and floored at 0. Real-time tasks run first until it is spent, and again
+    /// once a tick's share is back (`rt_spent`), so over any stretch
     /// they get at most about 95% of the CPU (19 ticks in 20), wherever a second starts.
-    rt_credit: [i64; MAXCPU], vclock: [u64; MAXCPU],
+    rt_credit: [i64; MAXCPU], rt_spent: [bool; MAXCPU], vclock: [u64; MAXCPU],
     /// The tick in which each CPU last aged its waiting tasks (once per tick, however often it switches).
     aged: [u64; MAXCPU],
+    /// When each CPU's running task was last charged (`charge`), its last scheduling pass: the tick, and the TSC.
+    charged: [u64; MAXCPU], charged_tsc: [u64; MAXCPU],
+    /// For the account each CPU ran last: the tick it was counted in, its uid, its busy programs and its weight.
+    share_now: [(u64, u32, u64, u64); MAXCPU],
     /// Earliest timeout of a sleeping or waiting task (the per-tick scan only runs once it has passed), and
     /// whether some task waits for a child.
     next_wake: u64, child_wait: bool,
@@ -210,7 +216,7 @@ struct Sched {
 static SCHED: crate::klock::Mutex<Sched> = crate::klock::sched(Sched {
     tasks: [const { None }; MAX], spaces: Spaces::new(), cur: [0; MAXCPU], idle: [usize::MAX; MAXCPU],
     next_pid: 2, switches: 0, trace: [(0, 0, 0, 0); SWITCH_TRACE], trace_at: 0, busy: [0; MAXCPU], quiet: [0; MAXCPU], load: [0; MAXCPU], load_ready: [false; MAXCPU],
-    rt_credit: [100; MAXCPU], vclock: [0; MAXCPU], aged: [u64::MAX; MAXCPU],
+    rt_credit: [RT_FULL; MAXCPU], rt_spent: [false; MAXCPU], vclock: [0; MAXCPU], aged: [u64::MAX; MAXCPU], charged: [0; MAXCPU], charged_tsc: [0; MAXCPU], share_now: [(u64::MAX, 0, 1, 1); MAXCPU],
     next_wake: 0, child_wait: false,
     shares: [(u32::MAX, 0); 16],
     parked: [u32::MAX; 4],
@@ -352,7 +358,7 @@ fn text(b: &[u8; 16]) -> String { String::from_utf8_lossy(&b[..b.iter().position
 
 fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
     Task { pid, uid, name: fixed(name), user: fixed(user), ruid: uid, suid: uid, ruser: fixed(user), suser: fixed(user), state: State::Ready, rsp: 0, cr3: paging::kernel_root(), kstack_top: 0,
-        kstack: None, space: None, thread: false, out: [0; OUT], head: 0, tail: 0, ticks: 0, started: TICKS.load(Ordering::Relaxed), code: 0,
+        kstack: None, space: None, thread: false, out: [0; OUT], head: 0, tail: 0, ticks: 0, part: 0, started: TICKS.load(Ordering::Relaxed), code: 0,
         fault: (0, 0, 0), fault_ctx: (0, 0), fault_regs: [0; 15], image: (0, 0, 0), on: NONE, pin: NONE, last: NONE, idle: false, req: (0, 0, 0, 0), taken: false, died: 0, declared: 0,
         nice: 0, vrun: 0, boost: 0, app: false, appname: [0; 16],
         parent: 0, group: pid, prio: 1, wait: 0, cpu_limit: 0, tls: 0, svc: 0, hbase: 0, mem_limit: 0, req2: (0, 0), nowait: 0, guard: false, pagein: 0, pwait: (0, 0, 0),

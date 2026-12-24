@@ -181,6 +181,16 @@ pub(crate) mod harden_selftest {
                 crate::watchdog::WEDGE_AP.store(400, core::sync::atomic::Ordering::Relaxed);
                 return;
             }
+            // The other processors take no timer interrupts for 40 s, or until the next call: programs there must
+            // still take turns.
+            "lost-ticks" => {
+                use core::sync::atomic::Ordering::Relaxed;
+                let now = crate::arch::idt::TICKS.load(Relaxed);
+                let on = crate::proc::DEAF_UNTIL.load(Relaxed) <= now;
+                crate::proc::DEAF_UNTIL.store(if on { now + 4000 } else { 0 }, Relaxed);
+                crate::serial::write_line(if on { "kselftest: timer interrupts of the other processors ignored for 40 s" } else { "kselftest: timer interrupts of the other processors taken again" });
+                return;
+            }
             "cfi" => {
                 let right: fn(u64, u64) -> u64 = takes_two;
                 // SAFETY: deliberately none: a self-test that calls through the wrong type to see the CFI check stop the kernel.

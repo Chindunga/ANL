@@ -1076,6 +1076,12 @@ def boot9():
     if not wait_for(r"speech: done, \d+ announcement\(s\) and [1-9]\d* pages of sound", n, 30):
         failures.append("speech: the reader's announcement was not played")
     else:
+        # The card stops soon after the last word (it used to run on for up to 30 s, unless it happened to be read
+        # exactly at the end of a page).
+        end = re.search(r"sound: stop: \d+ bytes written, (\d+) played, running\n(?:[^\n]*\n)*?[^\n]*speech: done, \d+ announcement\(s\) and (\d+) pages", log()[n:])
+        extra = (int(end.group(1)) - int(end.group(2)) * 4096) / 192000 if end else None
+        print(f"speech: the card ran {extra:.2f} s past the last word" if end else "speech: no stop line")
+        if extra is None or extra > 2: failures.append(f"speech: the card ran on after the last word ({extra} s)")
         # What was said in full: the last text passed to speechd before the card stopped.
         upto = log()[n:]
         upto = upto[:upto.index("speech: done")]
@@ -2157,6 +2163,12 @@ def process_smoke():
             raise RuntimeError("CPU share test reported a failure")
         if re.search(r"rttest: [^\n]*BAD", log()):
             raise RuntimeError("scheduling test reported a failure")
+        # The other CPU's timer goes silent: programs there still share it evenly, because CPU 0's clock steps in.
+        n = q.mark(); q.run("kselftest lost-ticks", r"timer interrupts of the other processors ignored")
+        q.run("run schedbench short"); require(r"schedbench: short round done, 0 problems ok", n, 120)
+        q.run("cpu", r"late timers [1-9]\d* ")
+        q.run("kselftest lost-ticks", r"timer interrupts of the other processors taken again")
+        for l in re.findall(r"schedbench: [^\n]*", log()[n:]): print("  without timer: " + l)
         # Roadmap 6.2: scheduler measurements (scale, fairness, nice, wake-up latency, lifecycle leaks).
         n = q.mark(); q.run("run schedbench"); require(r"schedbench: done", n, 300)
         for l in re.findall(r"schedbench: [^\n]*", log()[n:]): print("  " + l)

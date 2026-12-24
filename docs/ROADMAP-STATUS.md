@@ -110,8 +110,9 @@ kernel heap left behind.
 
 Found and fixed with `schedbench`: a timer tick that found the scheduler lock busy (another CPU held it) was
 not charged to anyone. Two spinners were charged 33 ticks each for 1.5 s of running, under half of the real
-time. CPU limits, fair-share weights and `ps` all read that count. Missed ticks are now charged with the CPU's
-next tick. Also measured: programs got about one CPU of the two. CPU 0 runs the kernel and the desktop, and
+time. CPU limits, fair-share weights and `ps` all read that count. Missed ticks were then charged with the CPU's
+next tick; since 2026-12-24 programs are charged for the time they ran instead
+([KERNEL.md](KERNEL.md#how-cpu-time-is-charged)). Also measured: programs got about one CPU of the two. CPU 0 runs the kernel and the desktop, and
 lends itself to programs only while the kernel is idle. During the test the desktop was drawing the
 Terminal's output.
 

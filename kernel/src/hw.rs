@@ -227,12 +227,13 @@ impl Hw {
             v.push(format!("  hypervisor {}", s.trim()));
         }
         let n = crate::smp::online();
-        let lent = crate::proc::CPU0_LENT_TICKS.load(core::sync::atomic::Ordering::Relaxed);
+        let lent = crate::proc::CPU0_LENT.load(core::sync::atomic::Ordering::Relaxed) / crate::proc::TICK;
         v.push(if n > 1 {
             format!("  scheduler {} CPUs run programs; CPU 0 also runs them while the kernel is idle ({} ms so far)", n, lent * 10)
         } else { String::from("  scheduler 1 CPU (the kernel and programs share it)") });
         if n > 1 {
             use core::sync::atomic::Ordering::Relaxed;
+            v.push(format!("  late timers {} (CPU 0 made a pass happen on a CPU that had none for 30 ms)", crate::proc::LATE_CPUS.load(Relaxed)));
             v.push(format!("  TLB shootdowns {} ({} unanswered)", crate::smp::SHOOTDOWNS.load(Relaxed), crate::smp::SHOOTDOWN_TIMEOUTS.load(Relaxed)));
             if cfg!(feature = "test-serial") { v.push(format!("  CPU 0 lent with a spin lock held {}", crate::klock::LEND_WITH_LOCK.load(Relaxed))); v.push(format!("  scheduler lock taken under a leaf lock {}", crate::klock::SCHED_UNDER_LEAF.load(Relaxed))); }
         }
