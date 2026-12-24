@@ -43,6 +43,15 @@ and joins the strongest remembered network in range, waiting 30 s after a failur
 until the next join. `net wifi known` lists the names; `net wifi forget <name>` removes one, and leaves it if it
 is the network in use.
 
+**The Wi-Fi menu.** The signal icon on the desktop's bar opens it (`gfx/src/wifimenu.rs`). On opening it scans,
+then lists the networks heard, strongest first. Each row shows signal bars, a lock for WPA2, "saved" for a
+remembered network, and a tick for the one in use; a Disconnect row follows. A click joins an open or remembered
+network; for a remembered WPA2 network the kernel sends netd the stored PMK in place of a passphrase. For a new
+WPA2 network the menu shows a passphrase field: typed text appears as dots, Enter joins, Escape steps back. The
+text is zeroed once used, and when the screen locks. The menu only asks; netd decides and does the work. It uses
+desktop calls 46 to 48 (`wifi_networks`, `wifi_join`, `wifi_leave`). Its trace lines (`wifi menu: ...`) name
+networks, never what was typed.
+
 **Secrets.** The join line is kept out of terminal echo, history and the trace ("net [arguments hidden]"). netd
 zeroes the request buffer and its copy of the passphrase, and keeps only the PMK while joined. Keys are zeroed
 when the station leaves or fails. No log line carries a passphrase or a key.
@@ -61,11 +70,13 @@ authenticator. Behind it sit ARP, DHCP, ICMP echo and UDP echo at 10.42.0.1. The
 - the network remembered, and the file refused to an ordinary user;
 - a restart with the same disk, after which netd rejoins by itself and DHCP follows;
 - `net wifi forget`, which leaves the network and rewrites the file;
-- the PMK appearing in neither boot's log.
+- the PMK appearing in neither boot's log;
+- the desktop menu: a remembered network joined with a click, Disconnect, a new network's passphrase typed in the
+  menu (a wrong one first), and nothing typed reaching the log.
 
 Without python3-cryptography the suite is reported as a limit.
 
-**Next:** a chipset driver (in ring 3, like the Ethernet drivers) behind the same MPDU interface; a Wi-Fi menu in the desktop; group rekeying; WPA3 (SAE) and protected
+**Next:** a chipset driver (in ring 3, like the Ethernet drivers) behind the same MPDU interface; Wi-Fi in Settings, with a signal icon that shows the state; group rekeying; WPA3 (SAE) and protected
 management frames.
 
 ## Detection

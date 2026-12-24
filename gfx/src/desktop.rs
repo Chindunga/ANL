@@ -12,6 +12,7 @@ use crate::compositor::{clamp_to_parts, desk_region, Compositor, Fold, Part, Sce
 use crate::damage::Region;
 use crate::chrome::{self, BarInfo, FindView, ShelfItem, Sprite};
 use crate::lock::{self, LockState, Toast};
+use crate::wifimenu::{self, Menu as WifiMenu};
 use crate::provider::SignInMode;
 use crate::provider::{PermGroup, PromptReq, Answer, Effect, Found, MediaCtl, Provider};
 use crate::task_manager::{self, Layout as TaskLayout, View as TaskView};
@@ -275,6 +276,8 @@ pub struct Desktop {
     clip_at: u64,
     /// Notification history, Do Not Disturb and the panel (roadmap 11.3).
     pub centre: Centre,
+    /// The Wi-Fi menu, while open (from the signal icon on the bar).
+    pub wifi: Option<WifiMenu>,
     /// The Alt+Tab overlay: windows in order, the one coming forward, and when it goes.
     switcher: Option<(Vec<App>, usize, u64)>,
     /// A file being dragged out of Files: (path, where the press was, whether it moved far enough to be a drag).
@@ -406,7 +409,7 @@ impl Desktop {
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), switcher: None, file_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
+            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), wifi: None, switcher: None, file_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
             files: FilesState { path: home.clone(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new() },
             notes: NotesState { path: String::new(), text: String::new(), note: String::new(), scroll: 0 },
@@ -569,6 +572,72 @@ impl Desktop {
         self.present_rect(centre::panel_extent(self.w as f32));
         self.dirty_region(Region::new(0, 0, self.w as u32, BAR_H as u32));
         self.trace.push(format!("centre: {} ({} notification(s), do not disturb {})", if open { "open" } else { "closed" }, self.centre.notes.len(), if self.centre.dnd { "on" } else { "off" }));
+    }
+
+    /// Opens (with a fresh scan) or closes the Wi-Fi menu.
+    fn set_wifi(&mut self, open: bool, p: &mut dyn Provider) {
+        if open == self.wifi.is_some() { return; }
+        let ext = wifimenu::panel_extent(self.w as f32);
+        self.present_rect(ext);
+        if open {
+            if self.centre.open { self.set_centre(false); }
+            let m = WifiMenu::new(&p.wifi_networks());
+            self.trace.push(format!("wifi menu: open, {} network(s){}", m.nets.len(), m.connected().map(|i| format!(", connected to '{}'", m.nets[i].ssid)).unwrap_or_default()));
+            self.wifi = Some(m);
+        } else {
+            self.wifi = None;
+            self.trace.push(String::from("wifi menu: closed"));
+        }
+        self.present_rect(ext);
+    }
+
+    /// The list again (after a join or leave), with a line under it.
+    fn wifi_refresh(&mut self, msg: String, p: &mut dyn Provider) {
+        let mut m = WifiMenu::new(&p.wifi_networks());
+        m.msg = msg;
+        self.wifi = Some(m);
+        self.present_rect(wifimenu::panel_extent(self.w as f32));
+    }
+
+    /// A click on network `i`: joins it, or asks for its passphrase first (WPA2, not remembered).
+    fn wifi_pick(&mut self, i: usize, p: &mut dyn Provider) {
+        let Some(m) = self.wifi.as_mut() else { return };
+        let Some(n) = m.nets.get(i).cloned() else { return };
+        if n.connected { return; }
+        if n.secure && !n.known && m.asking != Some(i) {
+            m.asking = Some(i);
+            m.clear_pass();
+            m.msg = String::from("Type the passphrase, then press Enter");
+            self.trace.push(format!("wifi menu: asking for the passphrase of '{}'", n.ssid));
+            self.present_rect(wifimenu::panel_extent(self.w as f32));
+            return;
+        }
+        let pass = core::mem::take(&mut m.pass);
+        m.asking = None;
+        let r = p.wifi_join(&n.ssid, &pass);
+        let mut bytes = pass.into_bytes();
+        bytes.iter_mut().for_each(|b| *b = 0);
+        match r {
+            Ok(_) => { self.trace.push(format!("wifi menu: joined '{}'", n.ssid)); self.wifi_refresh(format!("Connected to {}", n.ssid), p); }
+            Err(e) => { self.trace.push(format!("wifi menu: could not join '{}': {}", n.ssid, e)); self.wifi_refresh(e, p); }
+        }
+    }
+
+    /// Keys while the menu is open: the passphrase field takes text; Escape steps back.
+    fn wifi_key(&mut self, k: Key, p: &mut dyn Provider) -> Redraw {
+        let Some(m) = self.wifi.as_mut() else { return Redraw::None };
+        let ext = wifimenu::panel_extent(self.w as f32);
+        match (k, m.asking) {
+            (Key::Escape, Some(_)) => { m.asking = None; m.clear_pass(); m.msg.clear(); }
+            (Key::Escape, None) => { self.set_wifi(false, p); return Redraw::Full; }
+            (Key::Enter, Some(i)) => { self.wifi_pick(i, p); return Redraw::Full; }
+            (Key::Char(c), Some(_)) => { if m.pass.chars().count() < 63 && !c.is_control() { m.pass.push(c); } }
+            (Key::Backspace, Some(_)) => { m.pass.pop(); }
+            (_, Some(_)) => return Redraw::None,
+            _ => return Redraw::None,
+        }
+        self.present_rect(ext);
+        Redraw::Full
     }
 
     fn set_dnd(&mut self, on: bool) {
@@ -1146,7 +1215,7 @@ impl Desktop {
         if !(pic || ctl) { return MediaDraw::None; }
         if self.wins[i].min { self.wins[i].dirty = true; return MediaDraw::None; }
         let top = i + 1 == self.wins.len();
-        if !top || self.find_open || self.centre.open || self.switcher.is_some() || self.locked.is_some() || self.comp.needs_compose() || self.drag.is_some() || self.resize.is_some()
+        if !top || self.find_open || self.centre.open || self.wifi.is_some() || self.switcher.is_some() || self.locked.is_some() || self.comp.needs_compose() || self.drag.is_some() || self.resize.is_some()
             || self.comp.fold.is_some_and(|f| { let r = self.wins[i].r; f.reaches_ext(r.x as i32, r.y as i32, (r.x + r.w) as i32, (r.y + r.h) as i32) }) {
             // (A window on an extended output left of, above or below the primary one is composed whole: the
             // quick copy assumes the canvas point is the desktop point.)
@@ -1513,6 +1582,8 @@ impl Desktop {
             self.trace.push(String::from("clipboard: emptied (screen locked)"));
         }
         self.centre.open = false;
+        // The menu goes, and a passphrase being typed with it.
+        self.wifi = None;
         self.switcher = None;
         self.file_drag = None;
     }
@@ -1901,11 +1972,27 @@ impl Desktop {
             if centre::panel_rect(wf).contains(x, y) { self.centre_click(x, y, p); return Redraw::Full; }
             if !centre::clock_rect(wf).contains(x, y) { self.set_centre(false); return Redraw::Full; }
         }
+        if let Some(m) = self.wifi.as_ref() {
+            if wifimenu::panel_rect(wf, m).contains(x, y) {
+                match wifimenu::hit(wf, m, x, y) {
+                    Some(wifimenu::Hit::Net(i)) => self.wifi_pick(i, p),
+                    Some(wifimenu::Hit::Disconnect) => {
+                        let was = p.wifi_leave();
+                        self.trace.push(format!("wifi menu: disconnect ({})", if was { "left the network" } else { "was not connected" }));
+                        self.wifi_refresh(String::from("Disconnected"), p);
+                    }
+                    _ => {}
+                }
+                return Redraw::Full;
+            }
+            if !wifimenu::icon_rect(wf).contains(x, y) { self.set_wifi(false, p); return Redraw::Full; }
+        }
         if self.toast.is_some() && inside(lock::toast_rect(wf)) { self.toast = None; self.toast_damage(); return Redraw::Full; }
         // Bar (on the primary output; an extended output above it has none).
         if y >= 0.0 && y < BAR_H && x >= 0.0 && x < wf {
             if centre::clock_rect(wf).contains(x, y) { let o = !self.centre.open; self.set_centre(o); return Redraw::Full; }
             if inside(chrome::bar_avatar(wf)) { self.lock("bar", p); return Redraw::Full; }
+            if wifimenu::icon_rect(wf).contains(x, y) { let o = self.wifi.is_none(); self.set_wifi(o, p); return Redraw::Full; }
             if inside(chrome::bar_find_pill(wf)) { let o = !self.find_open; self.set_find(o, p); return Redraw::Full; }
             if inside(chrome::bar_mark()) { self.ensure_open(App::Settings, p); return Redraw::Full; }
             return Redraw::None;
@@ -2032,6 +2119,7 @@ impl Desktop {
 
     fn key(&mut self, k: Key, p: &mut dyn Provider) -> Redraw {
         if k == Key::Lock { self.lock("Super+L", p); return Redraw::Full; }
+        if self.wifi.is_some() { let r = self.wifi_key(k, p); if r != Redraw::None || self.wifi.as_ref().is_some_and(|m| m.asking.is_some()) { return r; } }
         // Unicode input method for the text fields (Terminal, Find): Ctrl+U, a hex code, Space or Enter.
         let text_field = self.find_open || (self.shelf_focus.is_none() && self.focused() == Some(App::Terminal));
         let k = match self.ime_key(k, text_field) { Some(k) => k, None => return Redraw::Full };
@@ -3358,7 +3446,7 @@ impl Desktop {
     /// (no panel, prompt, toast, caption or focus outline), on one output, magnifier off.
     fn lift_wanted(&mut self) -> Option<usize> {
         if !self.layers_ok || self.locked.is_some() || self.comp.fold.is_some() || self.zoom > 1 || self.find_open || self.centre.open
-            || self.switcher.is_some() || self.prompt.is_some() || self.elevate.is_some() || self.toast.is_some() || self.ime.is_some()
+            || self.wifi.is_some() || self.switcher.is_some() || self.prompt.is_some() || self.elevate.is_some() || self.toast.is_some() || self.ime.is_some()
             || !self.ime_caption.is_empty() || (self.access.reader && !self.caption.is_empty()) || self.keyboard_window || self.shelf_focus.is_some() {
             return None;
         }
@@ -3578,6 +3666,7 @@ impl Desktop {
             chrome::find_panel(&mut self.comp.back, &mut self.fonts, &v, self.backdrop.as_ref().unwrap(), wf);
         }
         if self.centre.open { centre::panel(&mut self.comp.back, &mut self.fonts, &self.centre, self.accent, self.w as f32); }
+        if let Some(m) = &self.wifi { wifimenu::panel(&mut self.comp.back, &mut self.fonts, m, self.accent, self.w as f32); }
         if let Some((order, sel, _)) = &self.switcher {
             let Desktop { comp, fonts, wins, clients, accent, w, h, .. } = self;
             let tiles: Vec<centre::Tile> = order.iter().filter_map(|app| {

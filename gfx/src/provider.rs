@@ -163,6 +163,13 @@ pub trait Provider {
     fn pkg_install(&mut self, _name: &str, _system: bool) -> Result<String, String> { Err(String::from("not supported")) }
     fn pkg_install_file(&mut self, _path: &str, _system: bool) -> Result<String, String> { Err(String::from("not supported")) }
     fn pkg_remove(&mut self, _name: &str) -> Result<String, String> { Err(String::from("not supported")) }
+    /// Wi-Fi networks heard, strongest first: "ssid<TAB>signal dBm<TAB>secure 0|1<TAB>connected 0|1<TAB>remembered 0|1".
+    /// Scans first, so it may take half a second.
+    fn wifi_networks(&mut self) -> Vec<String> { Vec::new() }
+    /// Joins a network; an empty passphrase for an open or remembered one. Answers the status line.
+    fn wifi_join(&mut self, _ssid: &str, _pass: &str) -> Result<String, String> { Err(String::from("no Wi-Fi")) }
+    /// Leaves the network in use; false if none.
+    fn wifi_leave(&mut self) -> bool { false }
     /// Goes back to the version kept with the installed one (`pkg rollback`).
     fn pkg_rollback(&mut self, _name: &str) -> Result<String, String> { Err(String::from("not supported")) }
     /// Reads a package file for the install sheet (signature is checked again at install).

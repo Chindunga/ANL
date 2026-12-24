@@ -76,7 +76,8 @@ pub const VPN_STATUS: u64 = 3;
 pub const VPN_PING: u64 = 4;
 /// Wi-Fi (`wifiproto` in netd), a = `WIFI_STATUS` (answer: status lines; a = 1 when connected), `WIFI_SCAN` (answer:
 /// one line per network: "ssid<TAB>bssid<TAB>channel<TAB>signal dBm<TAB>security"; a = networks), `WIFI_JOIN`
-/// (payload: the SSID, a zero byte, the passphrase, empty for an open network; answer: b = 32 and the network's PMK
+/// (payload: the SSID, a zero byte, then the passphrase, nothing for an open network, or 0x01 and the 32-byte PMK of a
+/// remembered one; scan lines end with a sixth field, 1 for the network in use; answer: b = 32 and the network's PMK
 /// as the first 32 bytes of the payload on a WPA2 network, so the kernel can remember it, then the status line),
 /// `WIFI_LEAVE` (a = 1 if it was connected; netd joins no remembered network by itself until the next join) or
 /// `WIFI_KNOWN` (payload: the remembered networks, each a length byte, the SSID, then 0 for an open network or 1 and

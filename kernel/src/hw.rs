@@ -460,7 +460,7 @@ impl Hw {
                             let mut v = alloc::vec![format!("  {} network(s):", k), format!("  {:<24} {:<17} {:>4} {:>6}  {}", "NAME", "BSSID", "CH", "SIGNAL", "SECURITY")];
                             for l in t.lines() {
                                 let f: Vec<&str> = l.split('\t').collect();
-                                if f.len() == 5 { v.push(format!("  {:<24} {:<17} {:>4} {:>6}  {}", trunc(f[0], 24), f[1], f[2], f[3], f[4])); }
+                                if f.len() >= 5 { v.push(format!("  {:<24} {:<17} {:>4} {:>6}  {}", trunc(f[0], 24), f[1], f[2], f[3], f[4])); }
                             }
                             v
                         }

@@ -315,6 +315,9 @@ calls! {
     43 mut pkg_history() -> Vec<String>;
     44 mut backup(args: &str => String) -> Vec<String>;
     45 mut pkg_rollback(name: &str => String) -> Result<String, String>;
+    46 mut wifi_networks() -> Vec<String>;
+    47 mut wifi_join(ssid: &str => String, pass: &str => String) -> Result<String, String>;
+    48 mut wifi_leave() -> bool;
 }
 
 /// The command words whose arguments the Terminal never echoes or keeps (PINs, passphrases). A private

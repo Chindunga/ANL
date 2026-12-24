@@ -1285,6 +1285,24 @@ impl Provider for Console {
     fn pkg_install_file(&mut self, path: &str, system: bool) -> Result<String, String> { Provider::pkg_install_file(&mut self.s, path, system) }
     fn pkg_remove(&mut self, name: &str) -> Result<String, String> { self.s.remove_app(name) }
     fn pkg_rollback(&mut self, name: &str) -> Result<String, String> { self.s.rollback_package(name) }
+    fn wifi_networks(&mut self) -> Vec<String> {
+        use drivers::stack::ipc as ni;
+        let Some(n) = self.s.host.hw.nic.as_mut() else { return Vec::new() };
+        let Ok((_, t)) = n.wifi(ni::WIFI_SCAN, &[]) else { return Vec::new() };
+        t.lines().filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            if f.len() < 6 || f[0] == "(hidden)" { return None; }
+            let known = n.wifi_known.iter().any(|(s, _)| s == f[0].as_bytes());
+            Some(format!("{}\t{}\t{}\t{}\t{}", f[0], f[3], (f[4] != "open") as u8, f[5], known as u8))
+        }).collect()
+    }
+    fn wifi_join(&mut self, ssid: &str, pass: &str) -> Result<String, String> {
+        let n = self.s.host.hw.nic.as_mut().ok_or_else(|| String::from("no network adapter"))?;
+        n.wifi_join(ssid.as_bytes(), pass.as_bytes())
+    }
+    fn wifi_leave(&mut self) -> bool {
+        self.s.host.hw.nic.as_mut().is_some_and(|n| matches!(n.wifi(drivers::stack::ipc::WIFI_LEAVE, &[]), Ok((1, _))))
+    }
     fn package_at(&mut self, path: &str) -> Result<aurora_gfx::provider::PkgRow, String> { self.s.package_info(path) }
     fn pending_prompt(&mut self) -> Option<aurora_gfx::provider::PromptReq> {
         // Only the person at the screen answers for their own programs; others wait for their person to return.

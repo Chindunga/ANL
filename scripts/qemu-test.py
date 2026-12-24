@@ -4836,6 +4836,15 @@ def wifi_smoke():
         # Remembered, but not rejoined by itself after a leave; no one but the kernel reads the file.
         q.run("net wifi known", r"out:   AuroraNet\s+WPA2-Personal")
         q.run("net wifi", r"1 remembered \(not joined by itself until the next join\)")
+        # The desktop's Wi-Fi menu (signal icon on the bar): a remembered network joins with a click, no passphrase.
+        WIFI_ICON, ROW0, ROW2 = (1177, 16), (1100, 107), (1100, 183)
+        n = q.mark(); q.click(*WIFI_ICON); require(r"wifi menu: open, 2 network\(s\)", n, 15)
+        n = q.mark(); q.click(*ROW0); require(r"wifi menu: joined 'AuroraNet'", n, 20)
+        require(r"wifi: joined 'AuroraNet' \(WPA2-Personal: 4-way handshake done", n, 10)
+        time.sleep(1); q.shot("wifi-menu-connected")
+        n = q.mark(); q.click(*ROW2); require(r"wifi menu: disconnect \(left the network\)", n, 10)
+        require(r"wifi: left 'AuroraNet'", n, 10)
+        n = q.mark(); q.click(600, 500); require(r"wifi menu: closed", n, 10)   # a click outside closes it; the Terminal keeps the keys
         # The passphrase never reaches the log (the join lines are traced as "[arguments hidden]").
         if passphrase in log() or "wrong-passphrase" in log(): failures.append("wifi: a passphrase appears in the serial log")
         pmk = hashlib.pbkdf2_hmac("sha1", passphrase.encode(), b"AuroraNet", 4096, 32).hex()
@@ -4857,6 +4866,18 @@ def wifi_smoke():
         require(r"\[ ok \] wifi: 0 remembered network\(s\) saved to /etc/aura/wifi", n, 10)
         q.run("net wifi known", r"out:   no remembered networks")
         q.run("net wifi forget AuroraNet", r"is not remembered")
+        # A network not remembered: the menu asks for its passphrase (dots on screen), Enter joins.
+        n = q.mark(); q.click(*WIFI_ICON); require(r"wifi menu: open, 2 network\(s\)", n, 15)
+        n = q.mark(); q.click(*ROW0); require(r"wifi menu: asking for the passphrase of 'AuroraNet'", n, 10)
+        q.type("wrong-passphrase")
+        require(r"wifi menu: could not join 'AuroraNet': the 4-way handshake did not finish", n, 20)
+        n = q.mark(); q.click(*ROW0); require(r"wifi menu: asking for the passphrase of 'AuroraNet'", n, 10)
+        q.type(passphrase, enter=False); time.sleep(0.5); q.shot("wifi-menu-passphrase")
+        q.mon("sendkey ret", 0.1)
+        require(r"wifi menu: joined 'AuroraNet'", n, 20)
+        require(r"\[ ok \] wifi: 1 remembered network\(s\) saved to /etc/aura/wifi", n, 10)
+        n = q.mark(); q.mon("sendkey esc", 0.3); require(r"wifi menu: closed", n, 10)
+        if passphrase in log() or "wrong-passphrase" in log(): failures.append("wifi: a passphrase typed in the menu appears in the serial log")
         if pmk in log(): failures.append("wifi: the PMK appears in the serial log after the restart")
     finally:
         q.quit()

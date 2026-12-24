@@ -1488,9 +1488,11 @@ impl Net {
                 let n = self.wifi_scan();
                 let r = self.rings.radio.as_ref().unwrap();
                 let mut t = String::new();
+                let now = r.sta.connected().map(|b| b.bssid);
                 for s in &r.sta.seen {
                     let b = &s.bss;
-                    t.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", if b.ssid.is_empty() { String::from("(hidden)") } else { printable(&b.ssid) }, mac_str(&b.bssid), b.channel, b.signal, b.security.name()));
+                    t.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\n", if b.ssid.is_empty() { String::from("(hidden)") } else { printable(&b.ssid) }, mac_str(&b.bssid), b.channel, b.signal, b.security.name(),
+                        (now == Some(b.bssid)) as u8));
                 }
                 Ok((n as u64, 0, 0, t.into_bytes()))
             }
@@ -1504,7 +1506,12 @@ impl Net {
                 let r = self.radio();
                 r.failed = None;
                 let was = r.sta.connected().is_some();
-                let out = r.sta.join(ssid, (!pass.is_empty()).then_some(pass), snonce, uptime_ms())?;
+                // A remembered network comes with its PMK (0x01 and 32 bytes: never a passphrase, which is printable).
+                let out = if pass.len() == 33 && pass[0] == 1 {
+                    r.sta.join_with(ssid, Some(pass[1..].try_into().unwrap()), snonce, uptime_ms())?
+                } else {
+                    r.sta.join(ssid, (!pass.is_empty()).then_some(pass), snonce, uptime_ms())?
+                };
                 // A join that starts ends a leave's pause; one refused at once (no such network) does not.
                 r.paused = false;
                 r.auto_join = false;

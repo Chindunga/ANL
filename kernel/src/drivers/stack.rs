@@ -726,7 +726,11 @@ impl Net {
     pub fn wifi_join(&mut self, ssid: &[u8], pass: &[u8]) -> Result<String, String> {
         let mut p = Vec::from(ssid);
         p.push(0);
-        p.extend_from_slice(pass);
+        // No passphrase for a remembered WPA2 network: its PMK goes instead.
+        match self.wifi_known.iter().find(|(s, _)| s == ssid) {
+            Some((_, Some(k))) if pass.is_empty() => { p.push(1); p.extend_from_slice(k); }
+            _ => p.extend_from_slice(pass),
+        }
         let r = self.ask(ipc::OP_WIFI, [ipc::WIFI_JOIN, 0, 0], &p, 9000);
         p.iter_mut().for_each(|b| *b = 0);
         let (v, mut d) = r?;
