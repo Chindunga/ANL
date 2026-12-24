@@ -2,6 +2,7 @@
 
 ## Unreleased (after 0.11.0)
 
+- Kernel: page frames, DMA buffers, huge pages, IOMMU domains and device interrupts are owned values that go back by themselves (`owned.rs`). Two faults went with it: after an unconfirmed IOMMU setup no driver could ever start on that device again, and a page that could be neither swapped nor mapped back was lost.
 - Kernel: `main.rs` (4,600 lines) split. It now holds only the boot order (600 lines); programs, services, displays, storage, calls and the console have their own files. The event loop is one page that names its phases (`evloop.rs`). Services no longer draw: what they have for a person goes into an outbox that the desktop's side shows (`passes.rs`, `desk.rs`). No ABI change.
 - Printing: a hostile printer could crash `printd` with a chunk size that wraps, or with thousands of interim answers, and could fill its memory with an answer that never ends. All three are refused now.
 - Kernel, DMA: on machines with several VT-d units the kernel uses the one that covers all PCI devices, not the first in the table, which is usually only the integrated graphics'. Drivers for storage and network would have been refused there.

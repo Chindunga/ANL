@@ -6,9 +6,6 @@ use super::*;
 /// (made by `tools/sign`, see scripts/run.sh).
 pub(crate) static SIGNING_PUB: &[u8; 32] = include_bytes!("../../target/keys/signing.pub");
 
-/// Starts a signed program image or a signed app package for a user (the shell's `run` and `spawn` by path).
-pub(crate) fn start_image(name: &str, image: &[u8], uid: u32, user: &str) -> Result<u32, String> { start_image_as(name, image, uid, user, false) }
-
 /// The installed revocation list (`/etc/aura/revocation`): read at boot, replaced by `trust revoke`.
 pub(crate) static REVOKED: crate::klock::Mutex<Option<apppkg::Revocation>> = crate::klock::Mutex::new(None);
 
@@ -35,7 +32,8 @@ pub(crate) fn revoked(name: &str, image: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// `start_image`; with `held` the process waits for `proc::release` before its first instruction.
+/// Starts a signed program image or a signed app package for a user (the shell's `run` and `spawn` by path); with
+/// `held` the process waits for `proc::release` before its first instruction.
 pub(crate) fn start_image_as(name: &str, image: &[u8], uid: u32, user: &str, held: bool) -> Result<u32, String> {
     measure::program(name, image);
     revoked(name, image)?;

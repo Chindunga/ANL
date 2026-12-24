@@ -1045,7 +1045,7 @@ pub(super) extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
 
         sysabi::SYS_MMAP | sysabi::SYS_MUNMAP | sysabi::SYS_MPROTECT | sysabi::SYS_SHM_OPEN | sysabi::SYS_SHM_UNLINK | sysabi::SYS_PAGEOUT => {
             let nr = f.rax;
-            let (me, ok) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid)) };
+            let ok = { let t = s.tasks[cur].as_ref().unwrap(); t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid) };
             if !ok { f.rax = Errno::Perm.ret(); return rsp; }
             let readable = |s: &mut Sched, ptr: u64, len: u64| s.tasks[cur].as_mut().unwrap().sp_mut(&mut s.spaces).is_some_and(|sp| sp.user_buffer(ptr, len, false));
             let req = match nr {

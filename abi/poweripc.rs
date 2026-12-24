@@ -392,7 +392,6 @@ pub fn note_warns(code: u64) -> bool { matches!(code, NOTE_BATTERY_LOW | NOTE_BA
 /// Writes the sentence for notice `code` about `subject`; false (nothing written) for an unknown code, an
 /// empty subject, a subject that is not printable ASCII, or a number out of range.
 pub fn note_render(code: u64, arg: u64, subject: &str, out: &mut impl core::fmt::Write) -> bool {
-    use core::fmt::Write as _;
     if subject.is_empty() || !subject.bytes().all(|c| (0x20..0x7f).contains(&c)) { return false; }
     let r = match code {
         NOTE_BATTERY_LOW => write!(out, "{} is low; connect the charger", subject),

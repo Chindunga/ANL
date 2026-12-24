@@ -47,6 +47,7 @@ mod chan;
 mod entropy;
 mod iosched;
 mod fslock;
+mod owned;
 mod swap;
 mod keyboard;
 mod mouse;

@@ -41,14 +41,14 @@ Phase 0 exit criteria:
 | Concurrency and lifecycle stress tests | QEMU tested: `threadmem` (3 workers, frame reuse under pageout), `synctest` waits, ahci ended mid-write in `power-cut` |
 | Storage fault injection | Host tested: reordered writes, I/O errors, torn sectors (AuraFS) |
 | File system recovery after forced shutdown | QEMU tested: `power-cut` (3 cuts on one disk, files whole or absent; driver restart mid-burst) |
-| Record unresolved invariants and risks | Done for this pass: R-16..R-18, KERNEL-INVARIANTS.md §6–7. R-16 closed 2026-12-24: address spaces are borrowed through the scheduler guard |
+| Record unresolved invariants and risks | Done for this pass: R-16..R-18, KERNEL-INVARIANTS.md §7–8. R-16 closed 2026-12-24: address spaces are borrowed through the scheduler guard |
 
 ## Sprint 3 — Security and driver boundaries
 
 | Work item | Status |
 |---|---|
 | Document DMA/IOMMU posture | Done ([DMA-POSTURE.md](DMA-POSTURE.md)); driver memory quarantine added |
-| Audit device grants and shared-buffer lifetime | Done (DMA-POSTURE.md); kernel objects and all service ports audited, 5 fixes (KERNEL-INVARIANTS.md §7) |
+| Audit device grants and shared-buffer lifetime | Done (DMA-POSTURE.md); kernel objects and all service ports audited, 5 fixes (KERNEL-INVARIANTS.md §8) |
 | Test driver crash, revocation, restart | Existing suites (storage, display, nic-vendors); `power-cut` adds a restart mid-write |
 | Parser fuzz targets | 7 targets existed (dns, elf, fs_image, media, packages, shell, tpm2); WireGuard receive/config target added: 236,621 runs in 5 min, no crash (2026-12-16) |
 | Security claims per hardware configuration | Done ([SECURITY-CLAIMS.md](SECURITY-CLAIMS.md)); boot line for missing SMEP/SMAP no longer claims protection it lacks |

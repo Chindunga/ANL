@@ -73,6 +73,18 @@ impl Armed {
     }
 }
 
+/// A driver's device interrupt: the vector or line taken for it. Dropping it stops the device's messages and gives
+/// the vector or line back, so a grant cannot end and leave an interrupt armed.
+pub struct Irq { pid: u32, dev: Option<(u8, u8, u8)>, armed: Armed }
+impl Irq {
+    /// For a driver with no interrupt of its own here (`armed` only describes it: the i8042's fixed lines).
+    pub fn none(armed: Armed) -> Irq { Irq { pid: 0, dev: None, armed } }
+    /// A copy of what was set up, for those who look at it without owning it.
+    pub fn armed(&self) -> Armed { self.armed }
+}
+impl core::ops::Deref for Irq { type Target = Armed; fn deref(&self) -> &Armed { &self.armed } }
+impl Drop for Irq { fn drop(&mut self) { if let Some(dev) = self.dev { disarm(self.pid, dev, &self.armed); } } }
+
 fn find_cap(b: u8, d: u8, f: u8, id: u8) -> Option<u8> {
     if pci::read32(b, d, f, 0x04) & (1 << 20) == 0 { return None; }
     let mut p = (pci::read32(b, d, f, 0x34) & 0xFC) as u8;
@@ -95,7 +107,10 @@ fn take_vector(pid: u32) -> Option<u8> {
 }
 
 /// Programs the device's interrupt for the driver `pid`. `bars` are the device's BARs.
-pub fn arm(pid: u32, dev: &pci::Dev, bars: &[(u64, u64, bool); 6]) -> Armed {
+pub fn arm(pid: u32, dev: &pci::Dev, bars: &[(u64, u64, bool); 6]) -> Irq {
+    Irq { pid, dev: Some((dev.bus, dev.dev, dev.func)), armed: setup(pid, dev, bars) }
+}
+fn setup(pid: u32, dev: &pci::Dev, bars: &[(u64, u64, bool); 6]) -> Armed {
     let (b, d, f) = (dev.bus, dev.dev, dev.func);
     let mut a = Armed::NONE;
     let msi = find_cap(b, d, f, 0x05);
@@ -169,7 +184,7 @@ fn program_msix(b: u8, d: u8, f: u8, p: u8, table: u64, n: u64, v: u8) {
 }
 
 /// The driver `pid` ended: its vector or line goes back, and its device sends no more messages.
-pub fn disarm(pid: u32, dev: (u8, u8, u8), a: &Armed) {
+fn disarm(pid: u32, dev: (u8, u8, u8), a: &Armed) {
     match a.mode {
         Mode::Msi(v) | Mode::MsiX(v) => {
             let (b, d, f) = dev;

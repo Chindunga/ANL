@@ -8,7 +8,6 @@
 //! If `desktopd` ends or stops answering, a new one is started with a locked screen (3 times); after that, or
 //! if it cannot start at all, the desktop runs in the kernel as before ([`Screen::Local`]).
 use crate::proc;
-use x86_64::instructions::interrupts::without_interrupts;
 use crate::proc::sysabi;
 use crate::serial;
 use crate::smp;

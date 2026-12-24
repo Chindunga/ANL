@@ -236,16 +236,43 @@ confirms every other CPU has flushed.
   [DMA-POSTURE.md](DMA-POSTURE.md). Added 2026-12-16; before that, the space
   was freed right after bus mastering was cleared.
 
-## 6. Open items
+## 6. Resources with an owner
+
+Since 2026-12-24 kernel memory handed out by address, IOMMU domains and device
+interrupts are values that give the resource back when they are dropped. An
+early return cannot leak one, and nothing can give one back twice.
+
+| Handle | Resource | Held by | When it may be dropped |
+|---|---|---|---|
+| `owned::Frame` | A 4 KiB frame | `Space` (pages, tables, root), a shared object, a limbo swap slot, the page-fault pool | No CPU maps it: after the shootdown (`Space.later`, `finish_limbo`), or when the whole space is gone |
+| `owned::Block` | Contiguous bytes: a huge page, a DMA buffer, an IOMMU table | `Space` (`huge`, `dma`, `later_blocks`), `iommu::Tables` | As above. For DMA also D-1 (§5) |
+| `iommu::Domain` | A domain id and its tables | The unit's list | Only in `block`, after the unit confirmed the invalidation. If the unit is lost, its domains are kept for good on purpose |
+| `uirq::Irq` | An MSI or MSI-X vector, or an INTx line | The driver's `Grant` | When the grant ends; the device's messages are stopped first |
+| `proc::SpaceId`, `swap::Slot`, `player::Playback` | An address space's name, a swapped page, a clip's process and sound | See §3, `swap.rs`, `player.rs` | |
+
+- `keep` gives a handle up on purpose. It is used for the kernel's own page
+  tables, the clock page and the IOMMU's root and context tables.
+- `free_frame` and `free_block` are called by the two `Drop`s only.
+- **Fixed on the way:** if the IOMMU did not confirm a driver's *new* domain,
+  nothing took that domain down later, and every later driver start on the
+  device was refused. `launch` now tries again first (`retry_blocks`).
+- **Fixed on the way:** if a limbo page could be neither swapped nor mapped
+  again, its frame was lost.
+- Not handles yet: references to shared objects (counted per region in
+  `Space.vmas`), channel ends (by pid and handle number in `chan.rs`), and
+  file locks. They are given back in one place each, when a process is
+  collected.
+
+## 7. Open items
 
 | Item | Status |
 |---|---|
 | Debug-build lock-held counter to check §1 "lending CPU 0" at run time | Done in test images (`klock.rs`) |
-| Audit `chan.rs`, `shm.rs`, `swap.rs`, `video.rs`, service ports | Done, see §7 |
+| Audit `chan.rs`, `shm.rs`, `swap.rs`, `video.rs`, service ports | Done, see §8 |
 | Concurrency stress test: many threads of one process mapping, unmapping and paging out on all CPUs | `threadmem`: 3 workers mapping, filling, checking and unmapping while the main thread pages out (memory suite) |
 | Replace raw-pointer `Space` access (S-1) | Done 2026-12-24, see §3 (R-16) |
 
-## 7. Object audit (2026-12-16)
+## 8. Object audit (2026-12-16)
 
 | File | Result |
 |---|---|
@@ -265,7 +292,7 @@ at most `USER_CHANNELS` = 128, half the system-wide limit; the admin and the
 system services are held only by that limit. Risk R-17 is reduced; a QEMU test
 at the quota is still missing.
 
-## 8. Crash records
+## 9. Crash records
 
 Since 2026-12-16 a kernel panic prints, after the message and source location, one context line: the CPU and
 how many are online, uptime, the kernel image address (KASLR moves it each boot), the task running on that CPU
@@ -274,7 +301,7 @@ images, the spin locks held on that CPU. Example from the `hardening` suite:
 `panic context: cpu 0 of 2, uptime 21590 ms, kernel image at 0x1c2ac000, running pid 0 (kernel), 0 spin lock(s) held`.
 Still missing: a stack trace, and stopping the other CPUs.
 
-## 9. Watchdog
+## 10. Watchdog
 
 `watchdog.rs`, checked on every CPU 0 timer tick from the start of the kernel loop:
 
@@ -291,7 +318,7 @@ looked up in the kernel ELF's symbol table. CPUs being parked for sleep are not 
 The watchdog only reports: there is nothing above a stuck kernel task to restart it. Counts are shown by
 the `cpu` command. Tested by `kselftest hang` and `kselftest wedge-cpu` (test images, hardening suite).
 
-## 10. Interrupt storms
+## 11. Interrupt storms
 
 A ring-3 driver's device interrupts through one MSI or MSI-X vector, delivered to CPU 0 (`uirq.rs`). The
 handler counts messages per vector per 10 ms tick. At 1000 it flags a storm, and the kernel loop
@@ -301,7 +328,7 @@ restarts. Ring-3 drivers also wake on a timer, so a held device is served more s
 INTx lines need none of this: the handler masks the line until a driver on it sleeps.
 Known gap: a resume from S3 reprograms MSI (`rearm`) and so lifts a permanent hold.
 
-## 11. Fault injection
+## 12. Fault injection
 
 `faultinj.rs`, test images only: production builds compile every check to `false`. Command:
 `kselftest fault <point> <every> <count> [program]` fails every `every`-th call at a point, `count` times;

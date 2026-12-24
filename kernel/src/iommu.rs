@@ -18,6 +18,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::drivers::dmar::{self, Scope};
 use crate::drivers::mmio;
 use crate::klock::Mutex;
+use crate::owned::Block;
 
 const VER: u64 = 0x00;
 const CAP: u64 = 0x08;
@@ -43,11 +44,9 @@ struct Unit {
     bus_ctx: [u64; 256],
     /// Identity domain (when the unit has no pass-through).
     identity: u64,
-    levels: u8,
-    /// Maximum physical address width advertised by the DMAR host-address-width field.
-    host_bits: u8,
-    /// Confined devices: (bus, dev, func) -> second-level root table and domain id.
-    domains: Vec<((u8, u8, u8), u64, u16)>,
+    shape: Shape,
+    /// Confined devices.
+    domains: Vec<Domain>,
     scope: Scope,
     faults: u64,
 }
@@ -62,10 +61,27 @@ fn w32(b: u64, o: u64, v: u32) { mmio::w32(b + o, v) }
 fn r64(b: u64, o: u64) -> u64 { mmio::r64(b + o) }
 fn w64(b: u64, o: u64, v: u64) { mmio::w64(b + o, v) }
 
-/// Frees a table page made by `page`.
-fn free_page(p: u64) { crate::paging::free_block(p, 4096, 4096) }
+/// A zeroed page for a table the unit walks.
+fn page() -> Option<Block> { Block::new(4096, 4096) }
 
-fn page() -> Option<u64> { crate::paging::alloc_block(4096, 4096) }
+/// The second-level tables of one address space the unit walks: the first is the root. Dropping it frees them, so
+/// that happens only once the unit can no longer walk them.
+struct Tables { pages: Vec<Block>, shape: Shape }
+impl Tables {
+    fn new(shape: Shape) -> Option<Tables> { let p = page()?; flush(p.at(), 4096); Some(Tables { pages: alloc::vec![p], shape }) }
+    fn root(&self) -> u64 { self.pages[0].at() }
+}
+/// How the unit's tables are shaped.
+#[derive(Clone, Copy)]
+struct Shape {
+    levels: u8,
+    /// Maximum physical address width advertised by the DMAR host-address-width field.
+    host_bits: u8,
+}
+
+/// A device with a DMA domain of its own. It leaves the unit's list, and its tables are freed, only in `block`: after
+/// its context entry was cleared and the unit confirmed the invalidation.
+struct Domain { bdf: (u8, u8, u8), did: u16, tables: Tables }
 
 /// The tables live in ordinary write-back memory; a unit that does not snoop needs them flushed.
 fn flush(addr: u64, len: u64) {
@@ -114,7 +130,7 @@ impl Unit {
     /// The lowest domain id no confined device uses. An id is free again only after its context entry was cleared
     /// and the global invalidation confirmed, so no translation tagged with it is left.
     fn free_did(&self) -> Option<u16> {
-        (2..self.domain_ids().min(1 << 16)).map(|d| d as u16).find(|d| !self.domains.iter().any(|x| x.2 == *d))
+        (2..self.domain_ids().min(1 << 16)).map(|d| d as u16).find(|d| !self.domains.iter().any(|x| x.did == *d))
     }
 
     /// Global context-cache and IOTLB invalidation (register based). False if the unit did not confirm it.
@@ -134,21 +150,7 @@ impl Unit {
         wait(|| r64(self.base, iro + 8) & (1 << 63) == 0)
     }
 
-    /// Frees a domain's table pages (not the memory they map). Only once the unit can no longer walk them.
-    fn free_tables(&self, root: u64) {
-        fn walk(t: u64, level: u8) {
-            if level > 1 {
-                for i in 0..512u64 {
-                    let v = mmio::r64(t + i * 8);
-                    if v & 3 != 0 { walk(v & 0x000F_FFFF_FFFF_F000, level - 1); }
-                }
-            }
-            free_page(t);
-        }
-        walk(root, self.levels);
-    }
-
-    fn aw(&self) -> u64 { if self.levels == 4 { 2 } else { 1 } }
+    fn aw(&self) -> u64 { if self.shape.levels == 4 { 2 } else { 1 } }
 
     /// A context entry: pass-through (or the identity domain), or a confined domain.
     fn entry(&self, slpt: Option<(u64, u16)>) -> (u64, u64) {
@@ -161,7 +163,7 @@ impl Unit {
 
     fn ctx_for_bus(&mut self, bus: u8) -> Option<u64> {
         if self.bus_ctx[bus as usize] == 0 {
-            let t = page()?;
+            let t = page()?.keep(); // context tables are kept for good
             for i in 0..512 { mmio::w64(t + i * 8, mmio::r64(self.shared_ctx + i * 8)); }
             flush(t, 4096);
             self.bus_ctx[bus as usize] = t;
@@ -188,16 +190,19 @@ impl Unit {
         true
     }
 
+}
+
+impl Tables {
     /// Clears leaf mappings for `[phys, phys + len)`. Intermediate tables are retained for reuse.
-    fn unmap(&self, root: u64, phys: u64, len: u64) -> bool {
+    fn unmap(&self, phys: u64, len: u64) -> bool {
         if len == 0 { return false; }
         let Some(raw_end) = phys.checked_add(len) else { return false; };
-        if raw_end > (1u64 << 52) || (self.host_bits < 64 && raw_end > (1u64 << self.host_bits)) { return false; }
+        if raw_end > (1u64 << 52) || (self.shape.host_bits < 64 && raw_end > (1u64 << self.shape.host_bits)) { return false; }
         let Some(end) = raw_end.checked_add(0xFFF).map(|v| v & !0xFFF) else { return false; };
         let mut a = phys & !0xFFF;
         while a < end {
-            let mut t = root;
-            let shifts: &[u64] = if self.levels == 4 { &[39, 30, 21] } else { &[30, 21] };
+            let mut t = self.root();
+            let shifts: &[u64] = if self.shape.levels == 4 { &[39, 30, 21] } else { &[30, 21] };
             let mut present = true;
             for &sh in shifts {
                 let e = t + ((a >> sh) & 511) * 8;
@@ -215,24 +220,26 @@ impl Unit {
         true
     }
 
-    /// Maps `[phys, phys + len)` at the same I/O address in the second-level table `root`.
-    fn map(&self, root: u64, phys: u64, len: u64, write: bool) -> bool {
+    /// Maps `[phys, phys + len)` at the same I/O address.
+    fn map(&mut self, phys: u64, len: u64, write: bool) -> bool {
         if len == 0 { return false; }
         let Some(raw_end) = phys.checked_add(len) else { return false; };
-        if self.host_bits < 64 && raw_end > (1u64 << self.host_bits) { return false; }
+        if self.shape.host_bits < 64 && raw_end > (1u64 << self.shape.host_bits) { return false; }
         let Some(end) = raw_end.checked_add(0xFFF).map(|v| v & !0xFFF) else { return false; };
         let mut a = phys & !0xFFF;
         while a < end {
-            let mut t = root;
-            let shifts: &[u64] = if self.levels == 4 { &[39, 30, 21] } else { &[30, 21] };
+            let mut t = self.root();
+            let shifts: &[u64] = if self.shape.levels == 4 { &[39, 30, 21] } else { &[30, 21] };
             for &sh in shifts {
                 let e = t + ((a >> sh) & 511) * 8;
                 let v = mmio::r64(e);
                 t = if v & 3 != 0 { v & 0x000F_FFFF_FFFF_F000 } else {
                     let Some(n) = page() else { return false };
-                    mmio::w64(e, n | 3);
+                    let at = n.at();
+                    mmio::w64(e, at | 3);
                     flush(e, 8);
-                    n
+                    self.pages.push(n);
+                    at
                 };
             }
             let e = t + ((a >> 12) & 511) * 8;
@@ -265,11 +272,14 @@ pub fn init(table: Option<&[u8]>, amd: bool, ram_top: u64) -> String {
     let sagaw = (cap >> 8) & 0x1F;
     let levels = if sagaw & 4 != 0 { 4 } else if sagaw & 2 != 0 { 3 } else { return format!("[warn] iommu: unit at {:#x} supports neither 3- nor 4-level tables (SAGAW {:#x})", base, sagaw) };
     let (Some(root), Some(shared_ctx)) = (page(), page()) else { return String::from("[warn] iommu: no memory for tables") };
-    let mut u = Unit { base, cap, ecap, root, shared_ctx, bus_ctx: [0; 256], identity: 0, levels, host_bits, domains: Vec::new(), faults: 0, scope };
+    let (root, shared_ctx) = (root.keep(), shared_ctx.keep());
+    let mut u = Unit { base, cap, ecap, root, shared_ctx, bus_ctx: [0; 256], identity: 0, shape: Shape { levels, host_bits }, domains: Vec::new(), faults: 0, scope };
     if !u.sl_pass() {
-        let Some(id) = page() else { return String::from("[warn] iommu: no memory for tables") };
-        u.identity = id;
-        if !u.map(id, 0, ram_top, true) { return String::from("[warn] iommu: no memory for the identity domain"); }
+        let Some(mut id) = Tables::new(u.shape) else { return String::from("[warn] iommu: no memory for tables") };
+        let mapped = id.map(0, ram_top, true);
+        u.identity = id.root();
+        core::mem::forget(id); // kept for good: the unit may walk it whatever happens below
+        if !mapped { return String::from("[warn] iommu: no memory for the identity domain"); }
     }
     // `shared_ctx` stays empty: a device without an entry of its own is blocked.
     for b in 0..256u64 { mmio::w64(root + b * 16, shared_ctx | 1); }
@@ -300,11 +310,12 @@ pub fn resume() {
     let Some(u) = g.as_ref() else { return };
     let ok = (0..2).any(|_| { w64(u.base, RTADDR, u.root); u.command(SRTP) && u.invalidate() && u.command(TE) });
     if !ok {
-        for ((b, d, f), _, _) in &u.domains {
+        for Domain { bdf: (b, d, f), .. } in &u.domains {
             let c = crate::drivers::pci::read32(*b, *d, *f, 0x04);
             crate::drivers::pci::write32(*b, *d, *f, 0x04, (c & 0xFFFF) & !0x4);
         }
-        *g = None;
+        // Its tables stay allocated: nothing says the unit stopped walking them.
+        core::mem::forget(g.take());
     }
     drop(g);
     crate::serial::write_line(if ok { "[ ok ] iommu: translation back on after sleep" } else { "[fail] iommu: the unit did not come back after sleep; its devices' DMA is turned off" });
@@ -314,7 +325,7 @@ pub fn active() -> bool { UNIT.lock().is_some() }
 /// Whether firmware requires DMA remapping, including when advertised VT-d failed to initialize.
 pub fn required() -> bool { REQUIRED.load(Ordering::Acquire) }
 /// True if device `bdf` has its own IOMMU domain (its DMA reaches only what was mapped for it).
-pub fn confines(bdf: (u8, u8, u8)) -> bool { UNIT.lock().as_ref().is_some_and(|u| u.domains.iter().any(|(b, _, _)| *b == bdf)) }
+pub fn confines(bdf: (u8, u8, u8)) -> bool { UNIT.lock().as_ref().is_some_and(|u| u.domains.iter().any(|d| d.bdf == bdf)) }
 
 /// Confines a device to an empty domain (call before its driver gets any DMA memory). None if the unit does
 /// not translate that device's DMA.
@@ -324,26 +335,23 @@ pub fn confine(bdf: (u8, u8, u8)) -> Result<Option<u16>, String> {
     if !u.covers(bdf) { return Ok(None); }
     // The domain of a driver that ended is still there when the unit did not confirm its end (`block`). It maps the
     // old driver's memory, and the next successful `block` removes it: never a new driver's domain.
-    if u.domains.iter().any(|d| d.0 == bdf) { return Err(String::from("its previous driver's domain is not confirmed closed yet")); }
+    if u.domains.iter().any(|d| d.bdf == bdf) { return Err(String::from("its previous driver's domain is not confirmed closed yet")); }
     let did = u.free_did().ok_or_else(|| format!("all {} DMA domains are in use", u.domain_ids()))?;
-    let root = page().ok_or_else(|| String::from("no memory"))?;
-    flush(root, 4096);
-    let e = u.entry(Some((root, did)));
-    if !u.set_context(bdf, Some(e)) {
-        // The entry may or may not be in use, so its (empty) table and id stay taken; `block` may clear it later.
-        u.domains.push((bdf, root, did));
-        return Err(String::from("invalidation timed out"));
-    }
-    u.domains.push((bdf, root, did));
+    let tables = Tables::new(u.shape).ok_or_else(|| String::from("no memory"))?;
+    let e = u.entry(Some((tables.root(), did)));
+    let ok = u.set_context(bdf, Some(e));
+    // If not, the entry may or may not be in use, so its (empty) table and id stay taken; `block` may clear it later.
+    u.domains.push(Domain { bdf, did, tables });
+    if !ok { return Err(String::from("invalidation timed out")); }
     Ok(Some(did))
 }
 
 /// Lets a confined device reach `[phys, phys + len)`.
 pub fn allow(bdf: (u8, u8, u8), phys: u64, len: u64, write: bool) -> bool {
-    let g = UNIT.lock();
-    let Some(u) = g.as_ref() else { return !REQUIRED.load(Ordering::Acquire) };
-    let Some(&(_, root, _)) = u.domains.iter().find(|d| d.0 == bdf) else { return !u.covers(bdf) };
-    u.map(root, phys, len, write) && u.invalidate()
+    let mut g = UNIT.lock();
+    let Some(u) = g.as_mut() else { return !REQUIRED.load(Ordering::Acquire) };
+    let Some(d) = u.domains.iter_mut().find(|d| d.bdf == bdf) else { return !u.covers(bdf) };
+    d.tables.map(phys, len, write) && u.invalidate()
 }
 
 /// Revokes a just-installed DMA range. The caller may release its backing memory only when this
@@ -351,8 +359,8 @@ pub fn allow(bdf: (u8, u8, u8), phys: u64, len: u64, write: bool) -> bool {
 pub fn deny(bdf: (u8, u8, u8), phys: u64, len: u64) -> bool {
     let g = UNIT.lock();
     let Some(u) = g.as_ref() else { return true };
-    let Some(&(_, root, _)) = u.domains.iter().find(|d| d.0 == bdf) else { return !u.covers(bdf) };
-    u.unmap(root, phys, len) && u.invalidate()
+    let Some(d) = u.domains.iter().find(|d| d.bdf == bdf) else { return !u.covers(bdf) };
+    d.tables.unmap(phys, len) && u.invalidate()
 }
 
 /// Blocks a device's DMA altogether (its driver ended) and frees its domain's tables once that is confirmed.
@@ -361,10 +369,9 @@ pub fn deny(bdf: (u8, u8, u8), phys: u64, len: u64) -> bool {
 pub fn block(bdf: (u8, u8, u8)) -> bool {
     let mut g = UNIT.lock();
     let Some(u) = g.as_mut() else { return !REQUIRED.load(Ordering::Acquire) };
-    let Some(at) = u.domains.iter().position(|d| d.0 == bdf) else { return true };
+    let Some(at) = u.domains.iter().position(|d| d.bdf == bdf) else { return true };
     if !u.set_context(bdf, None) { return false; }
-    let (_, root, _) = u.domains.swap_remove(at);
-    u.free_tables(root);
+    drop(u.domains.swap_remove(at));
     true
 }
 
@@ -374,7 +381,7 @@ pub fn block(bdf: (u8, u8, u8)) -> bool {
 pub fn hold(bdf: (u8, u8, u8), on: bool) -> bool {
     let mut g = UNIT.lock();
     let Some(u) = g.as_mut() else { return false };
-    let Some(&(_, root, did)) = u.domains.iter().find(|d| d.0 == bdf) else { return false };
+    let Some((root, did)) = u.domains.iter().find(|d| d.bdf == bdf).map(|d| (d.tables.root(), d.did)) else { return false };
     let e = if on { None } else { Some(u.entry(Some((root, did)))) };
     u.set_context(bdf, e)
 }
@@ -389,7 +396,7 @@ pub fn posture(devs: &[(u8, u8, u8)]) -> Option<(usize, usize, Vec<(u8, u8, u8)>
         let ctx = mmio::r64(u.root + bdf.0 as u64 * 16) & !0xFFF;
         let lo = mmio::r64(ctx + ((bdf.1 as u64) << 3 | bdf.2 as u64) * 16);
         if lo & 1 == 0 { blocked += 1; }
-        else if u.domains.iter().any(|d| d.0 == bdf && d.1 == lo & !0xFFF) { confined += 1; }
+        else if u.domains.iter().any(|d| d.bdf == bdf && d.tables.root() == lo & !0xFFF) { confined += 1; }
         else { open.push(bdf); }
     }
     Some((blocked, confined, open))
@@ -425,6 +432,6 @@ pub fn report() -> Vec<String> {
     let g = UNIT.lock();
     let Some(u) = g.as_ref() else { return alloc::vec![String::from(if REQUIRED.load(Ordering::Acquire) { "  iommu    required but unavailable; PCI driver DMA is blocked" } else { "  iommu    off" })] };
     let mut v = alloc::vec![format!("  iommu    VT-d at {:#x}, {} confined device(s), {} blocked DMA access(es) so far", u.base, u.domains.len(), u.faults)];
-    for ((b, d, f), _, did) in &u.domains { v.push(format!("           {:02x}:{:02x}.{} in domain {}", b, d, f, did)); }
+    for Domain { bdf: (b, d, f), did, .. } in &u.domains { v.push(format!("           {:02x}:{:02x}.{} in domain {}", b, d, f, did)); }
     v
 }

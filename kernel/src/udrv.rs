@@ -67,7 +67,7 @@ pub struct Grant {
     /// A platform-management driver (IPMI system interface): `usb_box` is its `sysabi::sensor` mailbox.
     pub sensor: bool,
     /// The device interrupt the kernel set up for the driver (see `uirq`).
-    pub irqs: crate::uirq::Armed,
+    pub irqs: crate::uirq::Irq,
     probe_base: Option<u64>,
 }
 /// The made-up address of the i8042 (no PCI function has device 0xFF or function 0xFF).
@@ -395,7 +395,7 @@ pub fn usb_with<R>(bdf: (u8, u8, u8), f: impl FnOnce(u64, u64, u32) -> R) -> Opt
 pub fn rearm_irqs() {
     let list: Vec<(u32, pci::Dev)> = LIST.lock().iter().filter(|d| d.pid != 0).map(|d| (d.pid, d.dev.clone())).collect();
     for (pid, dev) in list {
-        let g = without_interrupts(|| GRANTS.lock().iter().find(|g| g.pid == pid && !g.ps2 && !g.chr).map(|g| (g.bars, g.irqs)));
+        let g = without_interrupts(|| GRANTS.lock().iter().find(|g| g.pid == pid && !g.ps2 && !g.chr).map(|g| (g.bars, g.irqs.armed())));
         if let Some((bars, a)) = g { crate::uirq::rearm(pid, &dev, &bars, &a); }
     }
 }
@@ -510,7 +510,7 @@ pub fn ended(pid: u32) -> DmaStop {
     });
     if let Some(g) = g.as_ref().filter(|g| g.ps2) { let _ = PS2_PID.compare_exchange(g.pid, 0, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed); }
     let Some(g) = g.filter(|g| g.probe_base.is_none() && !g.ps2 && !g.chr) else { return DmaStop::NotDma };
-    crate::uirq::disarm(pid, (g.bus, g.dev, g.func), &g.irqs);
+    drop(g.irqs); // its messages stop, and the vector or line is free again
     let c = pci::read32(g.bus, g.dev, g.func, 0x04);
     pci::write32(g.bus, g.dev, g.func, 0x04, (c & 0xFFFF) & !0x4);
     // And with an IOMMU, the device can no longer reach any memory at all, even if it ignored that.
@@ -543,7 +543,7 @@ pub fn police_irqs(log: &mut dyn FnMut(String)) {
     let now = crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
     let bits = crate::uirq::take_storms();
     let grants: Vec<(u32, (u8, u8, u8), crate::uirq::Armed)> = if bits != 0 || !STORMS.lock().is_empty() {
-        without_interrupts(|| GRANTS.lock().iter().map(|g| (g.pid, (g.bus, g.dev, g.func), g.irqs)).collect())
+        without_interrupts(|| GRANTS.lock().iter().map(|g| (g.pid, (g.bus, g.dev, g.func), g.irqs.armed())).collect())
     } else { return };
     // Looked up before STORMS is taken: a leaf lock, never held while SCHED is waited for.
     let names: Vec<(u32, String)> = if bits != 0 { grants.iter().map(|g| (g.0, proc::name_of(g.0).unwrap_or_default())).collect() } else { Vec::new() };
@@ -588,7 +588,7 @@ pub fn first_vector() -> Option<u8> {
 /// Serves the setup requests (`dev`, `map`, `dma`, `screen` op 0).
 pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(String)) {
     for r in proc::take_driver() {
-        let info = without_interrupts(|| GRANTS.lock().iter().find(|g| g.pid == r.pid).map(|g| (g.bus, g.dev, g.func, g.vendor, g.device, g.irq, g.bars, g.display, g.probe_base, g.ps2, g.irqs)));
+        let info = without_interrupts(|| GRANTS.lock().iter().find(|g| g.pid == r.pid).map(|g| (g.bus, g.dev, g.func, g.vendor, g.device, g.irq, g.bars, g.display, g.probe_base, g.ps2, g.irqs.armed())));
         let Some((bus, dev, func, vendor, device, irq, bars, display, probe_base, platform, irqs)) = info else { proc::answer(r.pid, |_| (u64::MAX, None)); continue };
         if r.op == proc::SYS_VCS_PROBE {
             // Only the signed live probe may ask, only for the root IGD, and
@@ -825,7 +825,7 @@ impl Drivers {
             Err(e) => { log(format!("[warn] native GPU live probe: {}", e)); return; }
         };
         let grant = Grant { pid, bus: dev.bus, dev: dev.dev, func: dev.func, vendor: dev.vendor, device: dev.device,
-            irq: dev.irq, bars: [(0, 0, false); 6], display: false, nic: false, mailbox: None, blk: false, snd: false, usb: false, usb_box: None, ps2: false, chr: false, sensor: false, irqs: crate::uirq::Armed::NONE, probe_base: Some(base) };
+            irq: dev.irq, bars: [(0, 0, false); 6], display: false, nic: false, mailbox: None, blk: false, snd: false, usb: false, usb_box: None, ps2: false, chr: false, sensor: false, irqs: crate::uirq::Irq::none(crate::uirq::Armed::NONE), probe_base: Some(base) };
         without_interrupts(|| GRANTS.lock().push(grant));
         self.media = Some(String::from("UEFI boot volume"));
         let entry = Entry { name: NATIVE_PROBE_NAME.into(), file: NATIVE_PROBE_NAME.into(),
@@ -850,7 +850,7 @@ impl Drivers {
             bars[0] = (0x60, 1, false);
             bars[1] = (0x64, 1, false);
             let g = Grant { pid, bus: PS2_BDF.0, dev: PS2_BDF.1, func: PS2_BDF.2, vendor: 0, device: 0, irq: 1, bars, display: false, nic: false, mailbox: None,
-                blk: false, snd: false, usb: false, usb_box: None, ps2: true, chr: false, sensor: false, irqs: crate::uirq::Armed { mode: crate::uirq::Mode::Intx(1), ..crate::uirq::Armed::NONE }, probe_base: None };
+                blk: false, snd: false, usb: false, usb_box: None, ps2: true, chr: false, sensor: false, irqs: crate::uirq::Irq::none(crate::uirq::Armed { mode: crate::uirq::Mode::Intx(1), ..crate::uirq::Armed::NONE }), probe_base: None };
             without_interrupts(|| GRANTS.lock().push(g));
             PS2_PID.store(pid, core::sync::atomic::Ordering::Relaxed);
             proc::release(pid);
@@ -863,7 +863,7 @@ impl Drivers {
             let mut bars = [(0u64, 0u64, false); 6];
             bars[0] = (if bdf == LPT_BDF { LPT_PORT } else { COM2_PORT }, 8, false);
             let g = Grant { pid, bus: bdf.0, dev: bdf.1, func: bdf.2, vendor: 0, device: 0, irq: 0, bars, display: false, nic: false, mailbox: None,
-                blk: false, snd: false, usb: false, usb_box: None, ps2: false, chr: true, sensor: false, irqs: crate::uirq::Armed::NONE, probe_base: None };
+                blk: false, snd: false, usb: false, usb_box: None, ps2: false, chr: true, sensor: false, irqs: crate::uirq::Irq::none(crate::uirq::Armed::NONE), probe_base: None };
             without_interrupts(|| GRANTS.lock().push(g));
             proc::release(pid);
             d.pid = pid;
@@ -872,13 +872,19 @@ impl Drivers {
         // With an IOMMU the device starts in an empty DMA domain; each `dma` buffer is added to it.
         if crate::iommu::required() {
             let bdf = (d.dev.bus, d.dev.dev, d.dev.func);
+            retry_blocks(); // an unconfirmed domain of an earlier driver would stand in the way
             match crate::iommu::confine(bdf) {
                 Ok(None) => {
                     let _ = proc::end(pid, 0, true);
                     return Err(format!("the IOMMU cannot prove DMA coverage for {} ({})", d.dev.slot(), d.entry.name));
                 },
                 Ok(Some(did)) => crate::serial::write_line(&format!("[ ok ] iommu: {} ({}) confined to DMA domain {} (pid {})", d.dev.slot(), d.entry.name, did, pid)),
-                Err(e) => { let _ = proc::end(pid, 0, true); return Err(format!("the IOMMU could not confine {}: {}", d.dev.slot(), e)); }
+                Err(e) => {
+                    let _ = proc::end(pid, 0, true);
+                    // A domain the unit did not confirm is taken down later, or no driver could ever start here.
+                    if crate::iommu::confines(bdf) { let mut u = UNSURE.lock(); if !u.contains(&bdf) { u.push(bdf); } }
+                    return Err(format!("the IOMMU could not confine {}: {}", d.dev.slot(), e));
+                }
             }
         }
         d.dev.enable();
@@ -1193,7 +1199,7 @@ impl Drivers {
             v.push(format!("\u{2}                {}, ring 3, {} bytes, signed", d.entry.desc, d.image.len()));
             for (t, what) in d.history.0.iter() { v.push(format!("\u{2}                at {}s: {}", t, what)); }
             if active {
-                let irq = without_interrupts(|| GRANTS.lock().iter().find(|g| g.pid == d.pid).map(|g| g.irqs));
+                let irq = without_interrupts(|| GRANTS.lock().iter().find(|g| g.pid == d.pid).map(|g| g.irqs.armed()));
                 if let Some(a) = irq.filter(|a| a.mode != crate::uirq::Mode::None) {
                     v.push(format!("\u{2}                interrupt: {}, {} delivered", a.mode.label(), crate::uirq::hits(&a)));
                 }

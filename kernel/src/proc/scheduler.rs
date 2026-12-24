@@ -264,10 +264,10 @@ pub const TIME_BASE: u64 = paging::USER_BASE + 0x3C_0000_0000;
 pub(super) fn time_frame() -> Option<u64> {
     let f = TIME_FRAME.load(Ordering::Acquire);
     if f != 0 { return Some(f); }
-    let new = paging::try_frame_pub()?;
-    match TIME_FRAME.compare_exchange(0, new, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => { update_time_page(TICKS.load(Ordering::Relaxed)); Some(new) }
-        Err(other) => { paging::free_frame(new); Some(other) }
+    let new = crate::owned::Frame::new()?;
+    match TIME_FRAME.compare_exchange(0, new.at(), Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => { update_time_page(TICKS.load(Ordering::Relaxed)); Some(new.keep()) }
+        Err(other) => Some(other),
     }
 }
 

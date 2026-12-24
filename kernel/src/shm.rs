@@ -2,6 +2,7 @@
 //! same uid) can open it by name, and names are scoped by uid, so two users can reuse a name without
 //! seeing each other. Pages are zeroed 4 KiB frames; an object lives until it is unlinked and the
 //! last mapping of it is gone.
+use crate::owned::Frame;
 use crate::paging;
 use crate::proc::sysabi::{self, Errno};
 use alloc::string::String;
@@ -15,14 +16,13 @@ use x86_64::instructions::interrupts::without_interrupts;
 /// whose file was removed, renamed or outgrew it: its mappings keep their pages, nothing else sees them.
 /// `dirty`: a mapping of a file entry wrote to it (the CPU's dirty bit, gathered when each mapping goes or at
 /// `msync`); a writable file mapping that never wrote is not written back.
-struct Obj { id: u32, uid: u32, name: [u8; 24], len: u8, frames: Vec<u64>, refs: u32, unlinked: bool, file: Option<String>, flen: u64, writer: Option<u32>, cut: bool, dirty: bool }
+struct Obj { id: u32, uid: u32, name: [u8; 24], len: u8, frames: Vec<Frame>, refs: u32, unlinked: bool, file: Option<String>, flen: u64, writer: Option<u32>, cut: bool, dirty: bool }
 static OBJECTS: Mutex<Vec<Obj>> = Mutex::new(Vec::new());
 /// Cache entries whose last mapping is gone, waiting for the kernel task to write them back.
 static PENDING: Mutex<Vec<Obj>> = Mutex::new(Vec::new());
 static NEXT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
 
 fn same(o: &Obj, uid: u32, name: &[u8]) -> bool { !o.unlinked && o.uid == uid && &o.name[..o.len as usize] == name }
-fn free(o: Obj) { for f in o.frames { paging::free_frame(f); } }
 
 /// Opens or creates the object `name` for `uid`. Returns its id.
 pub fn open(uid: u32, name: &[u8], pages: u64, flags: u64) -> Result<u32, Errno> {
@@ -39,9 +39,7 @@ pub fn open(uid: u32, name: &[u8], pages: u64, flags: u64) -> Result<u32, Errno>
         if all.iter().filter(|o| o.file.is_none()).count() >= sysabi::SHM_MAX_OBJECTS || all.iter().filter(|o| o.uid == uid && !o.unlinked).count() >= 8 { return Err(Errno::NoMem); }
         let mut frames = Vec::new();
         frames.try_reserve_exact(pages as usize).map_err(|_| Errno::NoMem)?;
-        for _ in 0..pages {
-            match paging::try_frame_pub() { Some(f) => frames.push(f), None => { for f in frames { paging::free_frame(f); } return Err(Errno::NoMem); } }
-        }
+        for _ in 0..pages { frames.push(Frame::new().ok_or(Errno::NoMem)?); }
         let id = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let mut n = [0u8; 24];
         n[..name.len()].copy_from_slice(name);
@@ -55,7 +53,7 @@ pub fn unlink(uid: u32, name: &[u8]) -> Result<(), Errno> {
         let mut all = OBJECTS.lock();
         let Some(i) = all.iter().position(|o| same(o, uid, name)) else { return Err(Errno::NoEnt) };
         all[i].unlinked = true;
-        if all[i].refs == 0 { free(all.swap_remove(i)); }
+        if all[i].refs == 0 { all.swap_remove(i); }
         Ok(())
     })
 }
@@ -69,7 +67,7 @@ pub fn attach(id: u32, uid: u32, pages: u64) -> Result<Vec<u64>, Errno> {
         if pages == 0 || pages > o.frames.len() as u64 { return Err(Errno::Inval); }
         let mut v = Vec::new();
         v.try_reserve_exact(pages as usize).map_err(|_| Errno::NoMem)?;
-        v.extend_from_slice(&o.frames[..pages as usize]);
+        v.extend(o.frames[..pages as usize].iter().map(Frame::at));
         o.refs += 1;
         Ok(v)
     })
@@ -89,10 +87,7 @@ pub fn detach(id: u32) {
             let o = all.swap_remove(i);
             // The last mapping of a file that was mapped writable: the kernel task writes it back.
             if o.file.is_some() && o.writer.is_some() && !o.cut && o.dirty { PENDING.lock().push(o); }
-            else {
-                if o.file.is_some() && o.writer.is_some() && !o.cut { crate::serial::write_line(&alloc::format!("pcache: {} unchanged, not written back", o.file.as_deref().unwrap_or(""))); }
-                free(o);
-            }
+            else if o.file.is_some() && o.writer.is_some() && !o.cut { crate::serial::write_line(&alloc::format!("pcache: {} unchanged, not written back", o.file.as_deref().unwrap_or(""))); }
         }
     })
 }
@@ -106,7 +101,7 @@ fn bytes(o: &Obj) -> Vec<u8> {
         if take == 0 { break; }
         let at = v.len();
         v.resize(at + take, 0);
-        paging::read_frame(*f, 0, &mut v[at..]);
+        paging::read_frame(f.at(), 0, &mut v[at..]);
     }
     v
 }
@@ -133,9 +128,9 @@ pub fn attach_file(writer: Option<u32>, path: &str, data: &[u8], pages: u64) -> 
                     let mut frames = Vec::new();
                     frames.try_reserve_exact(need as usize).map_err(|_| Errno::NoMem)?;
                     for k in 0..need as usize {
-                        let Some(f) = paging::try_frame_pub() else { for f in frames { paging::free_frame(f); } return Err(Errno::NoMem) };
+                        let f = Frame::new().ok_or(Errno::NoMem)?;
                         let chunk = &data[(k * 4096).min(data.len())..((k + 1) * 4096).min(data.len())];
-                        paging::write_frame(f, 0, chunk); // a new frame is zeroed
+                        paging::write_frame(f.at(), 0, chunk); // a new frame is zeroed
                         frames.push(f);
                     }
                     let id = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -148,7 +143,7 @@ pub fn attach_file(writer: Option<u32>, path: &str, data: &[u8], pages: u64) -> 
         let n = pages.min(o.frames.len() as u64);
         let mut v = Vec::new();
         v.try_reserve_exact(n as usize).map_err(|_| Errno::NoMem)?;
-        v.extend_from_slice(&o.frames[..n as usize]);
+        v.extend(o.frames[..n as usize].iter().map(Frame::at));
         o.refs += 1;
         if writer.is_some() { o.writer = writer; }
         Ok((o.id, v))
@@ -158,7 +153,7 @@ pub fn attach_file(writer: Option<u32>, path: &str, data: &[u8], pages: u64) -> 
 /// Entries to write back: (path, user, contents). Their frames are freed.
 pub fn take_writebacks() -> Vec<(String, u32, Vec<u8>)> {
     let done: Vec<Obj> = without_interrupts(|| core::mem::take(&mut *PENDING.lock()));
-    done.into_iter().map(|o| { let v = bytes(&o); let r = (o.file.clone().unwrap_or_default(), o.writer.unwrap_or(0), v); free(o); r }).collect()
+    done.into_iter().map(|o| { let v = bytes(&o); (o.file.unwrap_or_default(), o.writer.unwrap_or(0), v) }).collect()
 }
 
 /// The page cache as the file system sees it (`vfs::PageCache`).
@@ -186,16 +181,16 @@ impl vfs::PageCache for Cache {
             for (k, f) in o.frames.iter().enumerate() {
                 let (lo, hi) = (k * 4096, (k + 1) * 4096);
                 let (from, split, to) = (lo.max(start), hi.min(end), hi.min(clear_to));
-                if from < split { paging::write_frame(*f, from - lo, &data[from - start..split - start]); }
+                if from < split { paging::write_frame(f.at(), from - lo, &data[from - start..split - start]); }
                 let zeros = from.max(split.min(to));
-                if zeros < to { paging::write_frame(*f, zeros - lo, &[0u8; 4096][..to - zeros]); }
+                if zeros < to { paging::write_frame(f.at(), zeros - lo, &[0u8; 4096][..to - zeros]); }
             }
             o.flen = end as u64;
             // A file that outgrew its pages is read from disk from now on; its mappings keep what they have.
             if end > cap { o.cut = true; }
         });
         // A cut entry waiting for write-back must not overwrite the newer file.
-        without_interrupts(|| { let mut pend = PENDING.lock(); let mut k = 0; while k < pend.len() { if pend[k].cut { free(pend.swap_remove(k)); } else { k += 1; } } });
+        without_interrupts(|| { let mut pend = PENDING.lock(); let mut k = 0; while k < pend.len() { if pend[k].cut { pend.swap_remove(k); } else { k += 1; } } });
     }
     fn gone(&self, path: &str) {
         let under = alloc::format!("{}/", path);
@@ -204,7 +199,7 @@ impl vfs::PageCache for Cache {
             for o in OBJECTS.lock().iter_mut() { if hit(o) { o.cut = true; } }
             let mut pend = PENDING.lock();
             let mut k = 0;
-            while k < pend.len() { if hit(&pend[k]) { free(pend.swap_remove(k)); } else { k += 1; } }
+            while k < pend.len() { if hit(&pend[k]) { pend.swap_remove(k); } else { k += 1; } }
         });
     }
 }
