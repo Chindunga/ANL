@@ -15,17 +15,19 @@
 //! A request: the kernel writes the document (for a print) into the buffer, then `post_kind`, `post_len` and
 //! `post_text`, then `post_seq` (one more than before), and sends `[MSG_POST]`. `printd` copies what it needs
 //! and sets `taken_seq` to `post_seq`; the kernel posts nothing new before that. `post_text` is lines:
-//!   * [`POST_PRINT`]: the printer's `ipp://` address, the job's name, the user, the document format;
-//!   * [`POST_CHECK`]: the printer's address (asks it for its name, state and formats);
+//!   * [`POST_PRINT`]: the printer's `ipp://` address, the job's name, the user, the document format, the certificate
+//!     trusted for an `ipps://` printer (SHA-256, hex; empty for `ipp://`);
+//!   * [`POST_CHECK`]: the printer's address, then the certificate trusted for it if there is one (asks it for its name, state and formats);
 //!   * [`POST_CANCEL`]: the job number (a job still waiting; one being sent is finished);
 //!   * [`POST_FIND`]: nothing (looks for printers on the network; what it finds goes into `status`).
 //!
 //! `printd` writes what it knows as text into `status` (jobs waiting and done, the printers it has heard from,
-//! and those the last search found: `found <n>: <name>  <model>  <address>`), then moves `status_gen`. It logs one line per job (number, printer, result), never the document.
+//! and those the last search found: `found <n>: <name>  <model>  <address>`,
+//! and the certificates `ipps://` printers showed: `certificate <address> <SHA-256, hex>`), then moves `status_gen`. It logs one line per job (number, printer, result), never the document.
 pub const MSG_START: u8 = 1;
 pub const MSG_POST: u8 = 2;
 pub const MAGIC: u32 = 0x5052_4e31; // "PRN1"
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 pub const POST_PRINT: u32 = 1;
 pub const POST_CHECK: u32 = 2;

@@ -3,6 +3,7 @@
 ## Unreleased (after 0.11.0)
 
 - USB keyboards: keys typed while a disk driver hangs (the kernel waits up to 10 s for it) are no longer lost; the kernel keeps 512 reports, was 64.
+- Printing: encrypted printing (IPPS). `print add <name> ipps://...` adds the printer, `print trust <name>` shows its certificate's SHA-256, and an admin confirms it by typing the first 16 digits or more. Until then nothing is printed on it, and afterwards `printd` sends documents only to that certificate, over TLS 1.3. Printers with RSA certificates or only TLS 1.2 are refused with the reason.
 - Printing: a print sheet. Ctrl+P, or Print in the title bar, prints the file chosen in Files or open in Notes on a printer picked from the list. The file is read with the person's own rights, as with `print`. When a job ends, its owner gets a notice that it printed, or why it did not (also for `print` in the Terminal). A notice about a failed job is kept off the sign-in screen, because it names the file.
 - Printing: `print find` looks for printers on the network (DNS-SD over multicast DNS) and `print add <name> <number>` adds one it found. Printers can be named `something.local`; `printd` looks the address up when it prints, so a printer may change its address. Only `printd` may ask the multicast DNS group, and the firewall lets in only answers to a question that was asked.
 - Kernel: the GPU window layer and the interrupt-storm handler no longer break the lock order against the scheduler. `scripts/lock-check.py` finds such places in the source, and CI runs it.

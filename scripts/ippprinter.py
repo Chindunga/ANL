@@ -2,7 +2,9 @@
 """A network printer for the `print` test suite: IPP/1.1 over HTTP (RFC 8010, 8011), written apart from the
 guest's `printproto` so the two check each other.
 
-    ippprinter.py <port> <folder> [seconds]
+    ippprinter.py <port> <folder> [seconds] [<certificate> <key>]
+
+With a certificate it is an ipps:// printer: TLS 1.3 from the first byte (RFC 7472).
 
 Printers, by path:
   /ipp/print   "Aurora Test Printer": takes text/plain, application/pdf and application/octet-stream.
@@ -11,7 +13,7 @@ Printers, by path:
 Each document printed is saved as <folder>/job-<n>.bin. One line is printed per request: the operation, the
 path, the attributes that matter, and for a print the size and SHA-256 of the document (never its text).
 """
-import hashlib, os, struct, sys, threading
+import hashlib, os, ssl, struct, sys, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PRINTERS = {
@@ -113,6 +115,11 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     os.makedirs(sys.argv[2], exist_ok=True)
     srv = ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler)
+    if len(sys.argv) > 5:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        ctx.load_cert_chain(sys.argv[4], sys.argv[5])
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
     if len(sys.argv) > 3: threading.Timer(float(sys.argv[3]), srv.shutdown).start()
     print(f"ipp: listening on 127.0.0.1:{sys.argv[1]}", flush=True)
     srv.serve_forever()

@@ -70,9 +70,9 @@ pub trait Host {
     fn printer_status(&mut self) -> Vec<String> { alloc::vec![String::from("no printer on this host")] }
     /// Network printing (the print service, `printd`): hands it a job for the printer at `uri`; answers the job
     /// number.
-    fn print_net(&mut self, _uri: &str, _job: &str, _user: &str, _format: &str, _data: &[u8]) -> Result<u32, String> { Err(String::from("no print service on this host")) }
+    fn print_net(&mut self, _uri: &str, _job: &str, _user: &str, _format: &str, _pin: &str, _data: &[u8]) -> Result<u32, String> { Err(String::from("no print service on this host")) }
     /// Asks the printer at `uri` what it is (the answer shows in `print_queue`).
-    fn print_check(&mut self, _uri: &str) -> Result<(), String> { Err(String::from("no print service on this host")) }
+    fn print_check(&mut self, _uri: &str, _pin: &str) -> Result<(), String> { Err(String::from("no print service on this host")) }
     /// Looks for printers on the network (what it finds shows in `print_queue`).
     fn print_find(&mut self) -> Result<(), String> { Err(String::from("no print service on this host")) }
     /// Cancels a job still waiting.
@@ -470,7 +470,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     }
 
     /// `applog [line] <text>` (as the shell; `line` lets a text start with `show` or `list`), `applog show <app> [n]` (the newest n lines, 20 by default), `applog list`.
-    fn printers(&mut self) -> Vec<(String, String)> {
+    fn printers(&mut self) -> Vec<printers::Printer> {
         self.fs.read_file(&Cred::KERNEL, printers::FILE).map(|b| printers::parse(&String::from_utf8_lossy(&b))).unwrap_or_default()
     }
 
@@ -479,7 +479,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let name = "print";
         let list = self.printers();
         match a {
-            [] => out.push(err(name, "usage: print <file> [on <printer>|lpt] | status | printers | find | found | add <name> <ipp://...|number found> | remove <name> | check <name> | cancel <job>")),
+            [] => out.push(err(name, "usage: print <file> [on <printer>|lpt] | status | printers | find | found | add <name> <ipp[s]://...|number found> | trust <name> [<fingerprint>] | remove <name> | check <name> | cancel <job>")),
             ["status"] => {
                 out.extend(self.host.printer_status());
                 out.extend(self.host.print_queue());
@@ -487,7 +487,9 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             ["printers"] => {
                 out.push(format!("{}Printers", style::HEAD));
                 if list.is_empty() { out.push(String::from("  none on the network; `print <file>` uses the parallel port (LPT1)")); }
-                for (i, (n, u)) in list.iter().enumerate() { out.push(format!("  {:<16} {}{}", n, u, if i == 0 { "   (default)" } else { "" })); }
+                for (i, p) in list.iter().enumerate() {
+                    out.push(format!("  {:<16} {}{}{}", p.name, p.uri, if i == 0 { "   (default)" } else { "" }, if !p.tls() { "" } else if p.pin.is_empty() { "   (not trusted yet)" } else { "   (encrypted)" }));
+                }
             }
             ["find"] => match self.host.print_find() {
                 Ok(()) => out.push(format!("{}looking for printers on the network; `print found` lists them in a few seconds", style::OK)),
@@ -513,30 +515,58 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 };
                 let u = match printers::address(found.as_deref().unwrap_or(u)) { Ok(u) => u, Err(e) => { out.push(err(name, e)); return; } };
                 let mut list = list;
-                if list.iter().any(|p| p.0 == *n) { out.push(err(name, "a printer of that name is already there (remove it first)")); return; }
+                if list.iter().any(|p| p.name == *n) { out.push(err(name, "a printer of that name is already there (remove it first)")); return; }
                 if list.len() >= printers::MAX { out.push(err(name, "the list is full")); return; }
-                list.push((String::from(*n), u.clone()));
+                list.push(printers::Printer { name: String::from(*n), uri: u.clone(), pin: String::new() });
                 if let Err(e) = self.fs.write_file(&Cred::KERNEL, printers::FILE, printers::text(&list).as_bytes(), false) { out.push(err(name, e.as_str())); return; }
                 self.audit(None, &format!("printer {} added ({})", n, u));
                 out.push(format!("{}printer '{}' added: {}{}", style::OK, n, u, if list.len() == 1 { " (the default)" } else { "" }));
-                match self.host.print_check(&u) {
+                match self.host.print_check(&u, "") {
+                    Ok(()) if u.starts_with("ipps://") => out.push(format!("  nothing is printed on it until its certificate is trusted: print trust {}", n)),
                     Ok(()) => out.push(String::from("  asking it what it is: see print status")),
                     Err(e) => out.push(format!("  not checked: {}", e)),
                 }
+            }
+            ["trust", n, typed @ ..] if typed.len() <= 1 => {
+                let mut list = list;
+                let Some(p) = list.iter_mut().find(|p| p.name == *n) else { out.push(err(name, "no printer of that name (see print printers)")); return; };
+                if !p.tls() { out.push(err(name, "only an ipps:// printer has a certificate")); return; }
+                let Some(cert) = printers::certificate(&self.host.print_queue(), &p.uri) else {
+                    match self.host.print_check(&p.uri, "") {
+                        Ok(()) => out.push(err(name, "it has not shown a certificate yet; asking it now, try again in a few seconds")),
+                        Err(e) => out.push(err(name, &e)),
+                    }
+                    return;
+                };
+                let Some(typed) = typed.first() else {
+                    out.push(format!("{}Certificate of '{}'", style::HEAD, n));
+                    out.push(format!("  SHA-256 {}", printers::grouped(&cert)));
+                    out.push(String::from(if p.pin == cert { "  this is the one trusted" } else if p.pin.is_empty() { "  not trusted yet" } else { "  NOT the one trusted before: it was replaced, or something else answers at its address" }));
+                    if p.pin != cert { out.push(format!("  compare it with the printer's own (its settings page or panel), then: print trust {} <its first 16 digits or more>", n)); }
+                    return;
+                };
+                if !c.admin { out.push(err(name, "only an admin trusts a printer")); return; }
+                if !printers::confirms(typed, &cert) { out.push(err(name, "that is not the start of the certificate it shows (16 digits or more; see print trust)")); return; }
+                p.pin = cert.clone();
+                let uri = p.uri.clone();
+                if let Err(e) = self.fs.write_file(&Cred::KERNEL, printers::FILE, printers::text(&list).as_bytes(), false) { out.push(err(name, e.as_str())); return; }
+                self.audit(None, &format!("printer {} trusted (certificate {})", n, cert));
+                out.push(format!("{}printer '{}' is trusted by its certificate; documents go to it encrypted", style::OK, n));
+                let _ = self.host.print_check(&uri, &cert);
             }
             ["remove", n] => {
                 if !c.admin { out.push(err(name, "only an admin removes printers")); return; }
                 let mut list = list;
                 let before = list.len();
-                list.retain(|p| p.0 != *n);
+                list.retain(|p| p.name != *n);
                 if list.len() == before { out.push(err(name, "no printer of that name")); return; }
                 if let Err(e) = self.fs.write_file(&Cred::KERNEL, printers::FILE, printers::text(&list).as_bytes(), false) { out.push(err(name, e.as_str())); return; }
                 self.audit(None, &format!("printer {} removed", n));
                 out.push(format!("{}printer '{}' removed", style::OK, n));
             }
-            ["check", n] => match list.iter().find(|p| p.0 == *n) {
+            ["check", n] => match list.iter().find(|p| p.name == *n) {
                 None => out.push(err(name, "no printer of that name (see print printers)")),
-                Some((_, u)) => match self.host.print_check(u) { Ok(()) => out.push(format!("{}asking {} what it is: see print status", style::OK, u)), Err(e) => out.push(err(name, &e)) },
+                Some(p) => match self.host.print_check(&p.uri, &p.pin) { Ok(()) => out.push(format!("{}asking {} what it is: see print status", style::OK, p.uri)), Err(e) => out.push(err(name, &e)) },
             },
             ["cancel", j] => {
                 if !c.admin { out.push(err(name, "only an admin cancels jobs")); return; }
@@ -549,7 +579,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 let target = match rest {
                     [] => list.first().cloned(),
                     ["on", "lpt"] => None,
-                    ["on", p] => match list.iter().find(|x| x.0 == *p) { Some(x) => Some(x.clone()), None => { out.push(err(name, "no printer of that name (see print printers)")); return; } },
+                    ["on", p] => match list.iter().find(|x| x.name == *p) { Some(x) => Some(x.clone()), None => { out.push(err(name, "no printer of that name (see print printers)")); return; } },
                     _ => { out.push(err(name, "usage: print <file> [on <printer>|lpt]")); return; }
                 };
                 let p = self.abs(f);
@@ -560,11 +590,12 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                         Ok(m) => { self.audit(None, &format!("printed {} ({} bytes)", p, data.len())); out.push(format!("{}{}: {}", style::OK, self.pretty(&p), m)); }
                         Err(e) => out.push(err(name, &e)),
                     },
-                    Some((pn, u)) => {
+                    Some(printers::Printer { name: pn, uri: u, pin }) => {
+                        if u.starts_with("ipps://") && pin.is_empty() { out.push(err(name, format!("'{}' is not trusted yet (an admin: print trust {})", pn, pn))); return; }
                         if data.is_empty() { out.push(err(name, "the file is empty")); return; }
                         let job = p.rsplit('/').next().unwrap_or("document");
                         let user = self.me.name.clone();
-                        match self.host.print_net(&u, job, &user, printers::format_of(job), &data) {
+                        match self.host.print_net(&u, job, &user, printers::format_of(job), &pin, &data) {
                             Ok(no) => {
                                 self.audit(None, &format!("printed {} ({} bytes) on {} as job {}", p, data.len(), pn, no));
                                 out.push(format!("{}{}: job {} for '{}' ({} bytes, {}); see print status", style::OK, self.pretty(&p), no, pn, data.len(), printers::format_of(job)));
@@ -2063,7 +2094,7 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
     }
 
     fn printers(&mut self) -> Vec<String> {
-        let mut v: Vec<String> = Session::printers(self).into_iter().map(|(n, u)| format!("{}\t{}", n, u)).collect();
+        let mut v: Vec<String> = Session::printers(self).into_iter().map(|p| format!("{}\t{}", p.name, p.uri)).collect();
         if self.host.printer_status().len() > 1 { v.push(String::from("lpt\tparallel port (LPT1)")); }
         v
     }

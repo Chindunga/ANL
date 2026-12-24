@@ -46,6 +46,8 @@ acpidev = { path = "../acpidev" }
 # are built without SSE.
 embedded-tls = { version = "0.19", default-features = false, features = ["rustpki"] }
 embedded-io = "0.7"
+# The signature check for pinned certificates (`pintls`: printers over IPPS); the version embedded-tls uses.
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 rand_core = { version = "0.6", default-features = false }
 
 [features]

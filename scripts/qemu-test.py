@@ -5036,6 +5036,16 @@ def print_smoke():
     printer = subprocess.Popen([sys.executable, "-I", "scripts/ippprinter.py", "47631", jobs, "900"], stdout=plog, stderr=subprocess.STDOUT, text=True)
     mlog = open("target/mdnsprinters.log", "w")
     announcer = subprocess.Popen([sys.executable, "-I", "scripts/mdnsprinters.py", "47631", "900"], stdout=mlog, stderr=subprocess.STDOUT, text=True)
+    def tls_printer(cert):
+        """An ipps:// printer on port 47632 with that certificate (scripts/testdata/tls)."""
+        d = "scripts/testdata/tls/"
+        log = open("target/ippsprinter.log", "a")
+        p = subprocess.Popen([sys.executable, "-I", "scripts/ippprinter.py", "47632", jobs + "-tls", "900", d + cert + ".pem", d + cert + ".key"], stdout=log, stderr=subprocess.STDOUT, text=True)
+        log.close()
+        return p
+    open("target/ippsprinter.log", "w").close()
+    shutil.rmtree(jobs + "-tls", ignore_errors=True)
+    secure = tls_printer("untrusted")
     def printer_said(pat, t=30, by="ippprinter"):
         end = time.time() + t
         while time.time() < end:
@@ -5143,6 +5153,36 @@ def print_smoke():
         n = q.mark(); q.mon("sendkey ret", 0.3); require(r"print sheet: page.txt sent to 'picky'", n, 10)
         require(r"toast: Not printed: page.txt: the printer does not take that document format", n, 30)
         n = q.mark(); q.mon("sendkey esc", 0.3); require(r"frame: [^\n]*focus=(?!Notes)", n, 10)
+        # An encrypted printer (ipps://) with a certificate it signed itself: nothing is printed on it before an
+        # admin confirms the certificate, and nothing once another certificate answers in its place.
+        import base64, hashlib
+        pem = open("scripts/testdata/tls/untrusted.pem").read()
+        der = base64.b64decode("".join(pem.split("-----BEGIN CERTIFICATE-----")[1].split("-----END")[0].split()))
+        cert = hashlib.sha256(der).hexdigest()
+        S = "ipps://10.0.2.2:47632/ipp/print"
+        q.click(300, 300)
+        n = q.mark(); q.run(f"print add vault {S}", r"out: [^\n]*printer 'vault' added")
+        require(rf"\[ ok \] print: {re.escape(S)}: TLS 1.3, certificate {cert}, not trusted yet", n, 30)
+        require(rf"\[ ok \] print: {re.escape(S)} is Aurora Test Printer, idle", n, 10)
+        q.run("print ~/page.txt on vault", r"out: [^\n]*'vault' is not trusted yet")
+        n = q.mark(); q.run("print trust vault", r"out:   SHA-256 " + " ".join(cert[i:i + 4] for i in range(0, 64, 4)))
+        require(r"out:   not trusted yet", n, 5)
+        q.run("print trust vault 0000000000000000", r"out: [^\n]*not the start of the certificate it shows")
+        n = q.mark(); q.run(f"print trust vault {cert[:16]}", r"out: [^\n]*printer 'vault' is trusted by its certificate")
+        require(rf"\[ ok \] print: {re.escape(S)}: TLS 1.3, certificate {cert} \(the trusted one\)", n, 30)
+        n = q.mark(); q.run("print ~/page.txt on vault", r"out: [^\n]*job \d+ for 'vault'")
+        m = require(rf"\[ ok \] print: job \d+ \(\d+ bytes\) sent to {re.escape(S)}: printer job (\d+)", n, 30)
+        if open(f"{jobs}-tls/job-{m.group(1)}.bin", "rb").read().rstrip(b"\n") != text.encode(): failures.append("print: the ipps printer got something else than the page")
+        secure.terminate(); secure.wait(10)
+        before = open("target/ippsprinter.log").read().count("Print-Job")
+        secure = tls_printer("server"); time.sleep(1)
+        n = q.mark(); q.run("print ~/page.txt on vault", r"out: [^\n]*job \d+ for 'vault'")
+        require(rf"\[fail\] print: job \d+ to {re.escape(S)}: its certificate is not the one trusted for it", n, 30)
+        n = q.mark(); q.run("print trust vault", r"out:   NOT the one trusted before")
+        if open("target/ippsprinter.log").read().count("Print-Job") != before: failures.append("print: a document went to a printer with another certificate")
+        # Plain HTTP where TLS is expected: refused, no document sent.
+        q.run("print add plain ipps://10.0.2.2:47631/ipp/print", r"out: [^\n]*printer 'plain' added")
+        require(r"\[warn\] print: ipps://10.0.2.2:47631/ipp/print did not answer the check: ", n, 30)
         # The page is never logged by the print service.
         if re.search(r"print[^\n]*" + re.escape(text), "\n".join(l for l in log().splitlines() if not l.startswith("cmd:"))):
             failures.append("print: the page's text appears in a print log line")
@@ -5150,6 +5190,7 @@ def print_smoke():
     finally:
         q.quit()
         printer.terminate()
+        secure.terminate()
         announcer.terminate()
         plog.close()
         mlog.close()

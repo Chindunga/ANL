@@ -23,17 +23,20 @@ fn session(user: &str) -> Session<RamDisk, MockHost> {
 }
 
 /// A machine with a print service that takes everything but empty jobs.
-struct PrintHost(std::vec::Vec<(String, String, String, String)>);
+struct PrintHost { jobs: std::vec::Vec<(String, String, String, String)>, pins: std::vec::Vec<String>, checks: std::vec::Vec<(String, String)>, status: std::vec::Vec<String> }
 impl Host for PrintHost {
     fn uptime_ms(&self) -> u64 { 0 }
     fn clock_text(&self) -> String { String::new() }
     fn mem(&self) -> MemInfo { MemInfo { heap_used: 0, heap_total: 0, phys: 0 } }
     fn sys(&self) -> Vec<(String, String)> { Vec::new() }
     fn boot_log(&self) -> Vec<String> { Vec::new() }
-    fn print_net(&mut self, uri: &str, job: &str, user: &str, format: &str, _: &[u8]) -> Result<u32, String> {
-        self.0.push((uri.into(), job.into(), user.into(), format.into()));
-        Ok(self.0.len() as u32)
+    fn print_net(&mut self, uri: &str, job: &str, user: &str, format: &str, pin: &str, _: &[u8]) -> Result<u32, String> {
+        self.jobs.push((uri.into(), job.into(), user.into(), format.into()));
+        self.pins.push(pin.into());
+        Ok(self.jobs.len() as u32)
     }
+    fn print_check(&mut self, uri: &str, pin: &str) -> Result<(), String> { self.checks.push((uri.into(), pin.into())); Ok(()) }
+    fn print_queue(&mut self) -> Vec<String> { self.status.clone() }
 }
 
 #[test]
@@ -41,7 +44,7 @@ fn the_print_sheet_lists_printers_and_prints_with_the_persons_rights() {
     users::set_cost(aurora_crypto::kdf::Cost { m_kib: 64, t: 1, p: 1 });
     let mut fs = AuraFs::format(RamDisk::new(4096), "Aurora Disk", 1, 1).unwrap();
     seed::populate_fixture(&mut fs).unwrap();
-    let mut s = Session::new(fs, PrintHost(Vec::new()), "alice");
+    let mut s = Session::new(fs, PrintHost { jobs: Vec::new(), pins: Vec::new(), checks: Vec::new(), status: Vec::new() }, "alice");
     s.strict_surface = false;
     assert!(Provider::printers(&mut s).is_empty(), "no printers, and no parallel port on this host");
     s.fs.write_file(&Cred::KERNEL, printers::FILE, b"office\tipp://10.0.0.5/ipp/print\n", false).unwrap();
@@ -51,14 +54,40 @@ fn the_print_sheet_lists_printers_and_prints_with_the_persons_rights() {
     s.fs.write_file(&c, "/public/my status on lpt.txt", b"page", false).unwrap();
     let r = s.print_file("/public/my status on lpt.txt", "office").unwrap();
     assert!(r.contains("job 1 for 'office'"), "{r}");
-    assert_eq!(s.host.0, [("ipp://10.0.0.5/ipp/print".into(), "my status on lpt.txt".into(), "alice".into(), "text/plain".into())]);
+    assert_eq!(s.host.jobs, [("ipp://10.0.0.5/ipp/print".into(), "my status on lpt.txt".into(), "alice".into(), "text/plain".into())]);
     // Another person's private file, a printer that is not there, an empty file.
     let e = s.print_file("/home/bob/diary.txt", "office").unwrap_err();
     assert!(!e.starts_with("print") && !e.is_empty(), "{e}");
     assert_eq!(s.print_file("/public/my status on lpt.txt", "attic").unwrap_err(), "no printer of that name (see print printers)");
     s.fs.write_file(&c, "/public/empty.txt", b"", false).unwrap();
     assert_eq!(s.print_file("/public/empty.txt", "office").unwrap_err(), "the file is empty");
-    assert_eq!(s.host.0.len(), 1);
+    assert_eq!(s.host.jobs.len(), 1);
+
+    // An encrypted printer: nothing goes to it before its certificate is trusted, by an admin who typed it.
+    let mut print = |s: &mut Session<RamDisk, PrintHost>, admin: bool, a: &[&str]| {
+        let c = Cred { admin, ..s.cred() };
+        let mut out = Vec::new();
+        s.print_call(&c, a, &mut out);
+        out.join("\n")
+    };
+    let pin = "0123456789abcdef".repeat(4);
+    assert!(print(&mut s, true, &["add", "vault", "ipps://10.0.0.6/ipp/print"]).contains("until its certificate is trusted"));
+    assert_eq!(s.host.checks, [("ipps://10.0.0.6/ipp/print".into(), String::new())]);
+    assert!(s.print_file("/public/my status on lpt.txt", "vault").unwrap_err().contains("not trusted yet"));
+    assert!(print(&mut s, true, &["trust", "vault"]).contains("not shown a certificate yet"));
+    assert!(print(&mut s, true, &["trust", "office"]).contains("only an ipps:// printer"));
+    s.host.status = std::vec![format!("  certificate ipps://10.0.0.6/ipp/print {pin}")];
+    assert!(print(&mut s, false, &["trust", "vault"]).contains("0123 4567 89ab cdef"));
+    assert!(print(&mut s, false, &["trust", "vault", &pin]).contains("only an admin"));
+    assert!(print(&mut s, true, &["trust", "vault", "0123"]).contains("not the start"));
+    assert!(print(&mut s, true, &["trust", "vault", "01:23:45:67:89:ab:cd:ef"]).contains("is trusted"));
+    s.print_file("/public/my status on lpt.txt", "vault").unwrap();
+    assert_eq!(s.host.pins, [String::new(), pin.clone()]);
+    // Another certificate at its address is told apart; the trusted one stays what jobs ask for.
+    s.host.status = std::vec![format!("  certificate ipps://10.0.0.6/ipp/print {}", "f".repeat(64))];
+    assert!(print(&mut s, true, &["trust", "vault"]).contains("NOT the one trusted before"));
+    s.print_file("/public/my status on lpt.txt", "vault").unwrap();
+    assert_eq!(s.host.pins[2], pin);
 }
 
 fn text(r: &Run) -> String { r.lines.join("\n") }

@@ -3,6 +3,7 @@
 //! initd starts it; the kernel gives it its own account and leaves it the console, memory, messages and network
 //! connections. It keeps the queue of jobs, sends each to its printer with IPP (Print-Job, over HTTP), tries
 //! again while a printer is busy or does not answer, and asks printers what they are (Get-Printer-Attributes).
+//! An `ipps://` printer is spoken to over TLS 1.3 and must show the certificate an admin trusted for it (`pintls`).
 //! It finds printers on the network, and the address of a `.local` name each time it is needed, by multicast DNS.
 //! The protocol with the kernel is in `abi/printipc.rs`; the IPP and HTTP in the `printproto` crate.
 #![no_std]
@@ -19,6 +20,8 @@ use core::ptr::{addr_of, addr_of_mut, read_volatile as rv, write_volatile as wv}
 use core::sync::atomic::{fence, Ordering};
 use printproto::{http, ipp, mdns, uri::PrinterUri};
 entry!(main);
+#[path = "../pintls.rs"]
+mod pintls;
 
 #[global_allocator]
 static ALLOC: UserHeap = UserHeap::empty();
@@ -60,6 +63,8 @@ struct Job {
     name: String,
     user: String,
     format: String,
+    /// The certificate an `ipps://` printer must show.
+    pin: Option<[u8; 32]>,
     doc: Vec<u8>,
     tries: u32,
     /// Not before this time (a retry).
@@ -71,7 +76,22 @@ struct Job {
 /// A job that is done, in the status.
 struct Done { no: u32, name: String, user: String, uri: String, result: String }
 
-enum Work { Print(Job), Check(PrinterUri) }
+enum Work { Print(Job), Check(Check) }
+
+/// A printer to be asked what it is, and the certificate trusted for it.
+struct Check { uri: PrinterUri, pin: Option<[u8; 32]> }
+
+impl Work {
+    fn to(&self) -> &PrinterUri { match self { Work::Check(c) => &c.uri, Work::Print(j) => &j.uri } }
+}
+
+fn hex(b: &[u8; 32]) -> String { b.iter().map(|x| format!("{:02x}", x)).collect() }
+fn unhex(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 || !s.is_ascii() { return None; }
+    let mut b = [0u8; 32];
+    for (i, x) in b.iter_mut().enumerate() { *x = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?; }
+    Some(b)
+}
 
 /// One request on its way: the connection, what is still to send, what came back.
 struct Xfer { conn: NetConn, out: Vec<u8>, sent: usize, got: Vec<u8>, since: u64, limit: u64, work: Work }
@@ -81,9 +101,11 @@ struct Search { conn: NetConn, ask: mdns::Finder, since: u64, asked: usize, work
 
 struct Printd {
     queue: VecDeque<Job>,
-    checks: VecDeque<PrinterUri>,
+    checks: VecDeque<Check>,
     done: VecDeque<Done>,
     printers: Vec<(String, String)>,
+    /// The certificates `ipps://` printers showed last, by address.
+    certs: Vec<(String, String)>,
     xfer: Option<Xfer>,
     /// A search was asked for and has not started.
     find: bool,
@@ -112,6 +134,7 @@ impl Printd {
         }
         for d in self.done.iter().rev() { t.push_str(&format!("  job {}  {}  {}  -> {}  {}\n", d.no, short(&d.name), d.user, d.uri, d.result)); }
         for (u, p) in &self.printers { t.push_str(&format!("  printer {}: {}\n", u, p)); }
+        for (u, c) in &self.certs { t.push_str(&format!("  certificate {} {}\n", u, c)); }
         if let Some(v) = &self.found {
             if v.is_empty() { t.push_str("  found no printers on the network\n"); }
             for (i, f) in v.iter().enumerate() {
@@ -148,6 +171,7 @@ impl Printd {
         match kind {
             ipc::POST_PRINT => {
                 let (name, user, format) = (lines.next().unwrap_or("document"), lines.next().unwrap_or(""), lines.next().unwrap_or("application/octet-stream"));
+                let pin = lines.next().and_then(unhex);
                 put!(jobs, get!(jobs).wrapping_add(1));
                 match PrinterUri::parse(first) {
                     None => { log(&format!("[fail] print: job {}: {:?} is not an ipp:// printer address", seq, first)); self.failed_now(seq, name, user, first, "not a printer address"); }
@@ -160,12 +184,12 @@ impl Printd {
                         let doc = unsafe { core::slice::from_raw_parts(buf, len) }.to_vec();
                         self.queued_bytes += doc.len();
                         log(&format!("[ ok ] print: job {} ({} bytes, {}) queued for {}", seq, doc.len(), format, uri.text()));
-                        self.queue.push_back(Job { no: seq, uri, name: name.into(), user: user.into(), format: format.into(), doc, tries: 0, at_ms: 0, last: String::new() });
+                        self.queue.push_back(Job { no: seq, uri, name: name.into(), user: user.into(), format: format.into(), pin, doc, tries: 0, at_ms: 0, last: String::new() });
                     }
                 }
             }
             ipc::POST_CHECK => match PrinterUri::parse(first) {
-                Some(u) => self.checks.push_back(u),
+                Some(uri) => self.checks.push_back(Check { uri, pin: lines.next().and_then(unhex) }),
                 None => log(&format!("[fail] print: {:?} is not an ipp:// printer address", first)),
             },
             ipc::POST_CANCEL => {
@@ -196,7 +220,7 @@ impl Printd {
         let work = if let Some(u) = self.checks.pop_front() { Work::Check(u) }
             else if let Some(i) = self.queue.iter().position(|j| j.at_ms <= now) { Work::Print(self.queue.remove(i).unwrap()) }
             else { return };
-        let uri = match &work { Work::Check(u) => u, Work::Print(j) => &j.uri };
+        let uri = work.to();
         let host = if mdns::is_local(&uri.host) {
             self.names.retain(|n| n.2 > now);
             match self.names.iter().find(|n| n.0.eq_ignore_ascii_case(&uri.host)) { Some(n) => dotted(n.1), None => return self.look(Some(work), now) }
@@ -204,15 +228,48 @@ impl Printd {
         self.request_id = self.request_id.wrapping_add(1).max(1);
         let id = self.request_id;
         let (uri, body, limit) = match &work {
-            Work::Check(u) => (u.clone(), ipp::get_printer_attributes(id, &u.text(), "print"), CHECK_MS),
+            Work::Check(c) => (c.uri.clone(), ipp::get_printer_attributes(id, &c.uri.text(), "print"), CHECK_MS),
             Work::Print(j) => (j.uri.clone(), ipp::print_job(id, &j.uri.text(), &j.user, &j.name, &j.format, &j.doc), JOB_MS),
         };
         let out = http::post(&uri.host, uri.port, &uri.path, &body);
         match net_open("tcp", &host, uri.port) {
+            Ok(conn) if uri.tls => return self.over_tls(conn, &uri, out, now + limit, work),
             Ok(conn) => self.xfer = Some(Xfer { conn, out, sent: 0, got: Vec::new(), since: now, limit, work }),
             Err(e) => self.fail(work, format!("no connection to {}:{} ({})", uri.host, uri.port, e.text()), true, now),
         }
         self.status();
+    }
+
+    /// A request to an `ipps://` printer, whole: the queue waits for it (for `until` at most). A document goes only
+    /// to the certificate trusted for that printer.
+    fn over_tls(&mut self, conn: NetConn, uri: &PrinterUri, out: Vec<u8>, until: u64, work: Work) {
+        let pin = match &work { Work::Print(j) => j.pin, Work::Check(c) => c.pin };
+        let now = uptime_ms();
+        if pin.is_none() && matches!(work, Work::Print(_)) {
+            let _ = net_close(conn);
+            return self.fail(work, String::from("no certificate is trusted for this printer"), false, now);
+        }
+        let mut seen = None;
+        let r = pintls::exchange(conn, &uri.host, pin, &out, until, &mut seen, |got, closed| match http::answer(got, closed) {
+            http::Answer::Partial => None,
+            a => Some(a),
+        });
+        let _ = net_close(conn);
+        if let Some(s) = seen {
+            let (u, s) = (uri.text(), hex(&s));
+            self.certs.retain(|c| c.0 != u);
+            self.certs.push((u, s));
+            if self.certs.len() > 8 { self.certs.remove(0); }
+        }
+        let now = uptime_ms();
+        match r {
+            Ok(http::Answer::Done(code, body)) => {
+                if let Some(s) = seen { log(&format!("[ ok ] print: {}: TLS 1.3, certificate {}{}", uri.text(), hex(&s), if pin.is_some() { " (the trusted one)" } else { ", not trusted yet" })); }
+                self.answered(work, code, body, now)
+            }
+            Ok(_) => self.fail(work, String::from("the printer's answer is not HTTP"), false, now),
+            Err(f) => self.fail(work, f.why, f.again, now),
+        }
     }
 
     /// Asks the network: for printers, or for the address of the printer `work` is for.
@@ -222,8 +279,7 @@ impl Printd {
         let id = u16::from_le_bytes(id);
         let ask = match &work {
             None => mdns::Finder::printers(id),
-            Some(Work::Check(u)) => mdns::Finder::host(id, &u.host),
-            Some(Work::Print(j)) => mdns::Finder::host(id, &j.uri.host),
+            Some(w) => mdns::Finder::host(id, &w.to().host),
         };
         match net_open("udp", mdns::GROUP, mdns::PORT) {
             Ok(conn) => self.search = Some(Search { conn, ask, since: now, asked: 0, work }),
@@ -248,7 +304,7 @@ impl Printd {
         for _ in 0..32 {
             match net_recv(s.conn, &mut buf) { Ok((k, _)) if k > 0 => { s.ask.take(&buf[..k]); } _ => break }
         }
-        let host = s.work.as_ref().map(|w| match w { Work::Check(u) => u.host.clone(), Work::Print(j) => j.uri.host.clone() });
+        let host = s.work.as_ref().map(|w| w.to().host.clone());
         let known = host.as_ref().and_then(|h| s.ask.address(h));
         if known.is_none() && age < if host.is_some() { NAME_MS } else { FIND_MS } { return true; }
         let s = self.search.take().unwrap();
@@ -278,10 +334,10 @@ impl Printd {
     /// A request that did not get through. `again`: worth another try (no answer, busy).
     fn fail(&mut self, work: Work, why: String, again: bool, now: u64) {
         // The printer may have another address by now: its name is looked up again for the next try.
-        let host = match &work { Work::Check(u) => u.host.clone(), Work::Print(j) => j.uri.host.clone() };
+        let host = work.to().host.clone();
         self.names.retain(|n| !n.0.eq_ignore_ascii_case(&host));
         match work {
-            Work::Check(u) => {
+            Work::Check(Check { uri: u, .. }) => {
                 log(&format!("[warn] print: {} did not answer the check: {}", u.text(), why));
                 self.heard(u.text(), format!("not answering ({})", why));
             }
@@ -310,7 +366,7 @@ impl Printd {
         if code != 200 { return self.fail(work, format!("the printer answered HTTP {}", code), code == 503, now); }
         let Some(r) = ipp::Response::parse(&body) else { return self.fail(work, String::from("the printer's answer is not IPP"), false, now) };
         match work {
-            Work::Check(u) => {
+            Work::Check(Check { uri: u, .. }) => {
                 if !r.ok() { log(&format!("[warn] print: {}: {}", u.text(), ipp::status_text(r.status))); self.heard(u.text(), ipp::status_text(r.status)); return self.status(); }
                 let name = r.text("printer-name").unwrap_or("a printer");
                 let state = r.int("printer-state").map_or("in an unknown state", ipp::printer_state);
@@ -381,7 +437,10 @@ impl Printd {
     }
 }
 
-fn main() -> i32 {
+/// The TLS handshake needs more stack than a program starts with.
+fn main() -> i32 { run_on_stack(512 * 1024, serve) }
+
+extern "C" fn serve() -> ! {
     let _ = restrict(s::ALLOW_CONSOLE | s::ALLOW_MEMORY | s::ALLOW_IPC | s::ALLOW_FILES | s::ALLOW_NET, true);
     let heap = map(HEAP_BYTES);
     unsafe { ALLOC.init(heap, HEAP_BYTES) };
@@ -393,7 +452,7 @@ fn main() -> i32 {
     unsafe { CTL = map(ctl_bytes) as *mut Ctl };
     put!(buf_addr, map(ipc::BUF_BYTES as usize) as u64);
     put!(version, ipc::VERSION);
-    let mut d = Printd { queue: VecDeque::new(), checks: VecDeque::new(), done: VecDeque::new(), printers: Vec::new(), xfer: None, find: false, search: None, found: None, names: Vec::new(), queued_bytes: 0, request_id: 0 };
+    let mut d = Printd { queue: VecDeque::new(), checks: VecDeque::new(), done: VecDeque::new(), printers: Vec::new(), certs: Vec::new(), xfer: None, find: false, search: None, found: None, names: Vec::new(), queued_bytes: 0, request_id: 0 };
     d.status();
     fence(Ordering::SeqCst);
     put!(magic, ipc::MAGIC);

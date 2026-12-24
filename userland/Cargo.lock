@@ -204,6 +204,7 @@ dependencies = [
  "linked_list_allocator",
  "miniz_oxide",
  "netproto",
+ "p256 0.13.2",
  "powerd",
  "printproto",
  "rand_core 0.6.4",

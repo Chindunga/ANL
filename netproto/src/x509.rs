@@ -38,6 +38,27 @@ pub fn names(cert: &[u8]) -> Option<(&[u8], &[u8])> {
     (fields[0].0 == 0x02 && fields[1].0 == 0x30 && issuer.0 == 0x30 && fields[3].0 == 0x30 && subject.0 == 0x30).then_some((issuer.1, subject.1))
 }
 
+/// The public key of a certificate, if it is a P-256 one: the uncompressed point (0x04, x, y).
+pub fn p256_key(cert: &[u8]) -> Option<[u8; 65]> {
+    /// `SEQUENCE { id-ecPublicKey, prime256v1 }` (RFC 5480).
+    const P256: [u8; 21] = [0x30, 0x13, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+    let (t, _, c) = element(cert)?;
+    if t != 0x30 { return None; }
+    let (t, _, mut tbs) = element(c)?;
+    if t != 0x30 { return None; }
+    if tbs.first() == Some(&0xa0) { let (_, whole, _) = element(tbs)?; tbs = &tbs[whole.len()..]; }
+    // serial, signature algorithm, issuer, validity, subject; the key comes next.
+    for _ in 0..5 { let (_, whole, _) = element(tbs)?; tbs = &tbs[whole.len()..]; }
+    let (t, _, spki) = element(tbs)?;
+    if t != 0x30 { return None; }
+    let point = spki.strip_prefix(&P256)?;
+    let (t, _, bits) = element(point)?;
+    // A BIT STRING with no unused bits.
+    if t != 0x03 || bits.first() != Some(&0) { return None; }
+    let key: [u8; 65] = bits[1..].try_into().ok()?;
+    (key[0] == 0x04).then_some(key)
+}
+
 fn b64(c: u8) -> Option<u32> {
     Some(match c { b'A'..=b'Z' => c - b'A', b'a'..=b'z' => c - b'a' + 26, b'0'..=b'9' => c - b'0' + 52, b'+' => 62, b'/' => 63, _ => return None } as u32)
 }
@@ -95,8 +116,21 @@ mod tests {
     }
 
     #[test]
+    fn the_key_of_a_certificate() {
+        let k = p256_key(CA_DER).unwrap();
+        let s = p256_key(&certificates(SERVER_PEM)[0]).unwrap();
+        assert!(k[0] == 4 && s[0] == 4 && k != s);
+        assert!(CA_DER.windows(65).any(|w| w == k));
+        // Another curve in its place is not a P-256 key.
+        let at = CA_DER.windows(8).position(|w| w == [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]).unwrap();
+        let mut d = CA_DER.to_vec();
+        d[at + 7] = 6;
+        assert_eq!(p256_key(&d), None);
+    }
+
+    #[test]
     fn damaged_certificates() {
-        for n in 0..CA_DER.len() { let _ = names(&CA_DER[..n]); }
+        for n in 0..CA_DER.len() { let _ = names(&CA_DER[..n]); assert_eq!(p256_key(&CA_DER[..n]), None); }
         let mut x: u32 = 9;
         for i in 0..CA_DER.len() {
             for _ in 0..16 {
@@ -104,6 +138,7 @@ mod tests {
                 let mut d = CA_DER.to_vec();
                 d[i] = x as u8;
                 let _ = names(&d);
+                let _ = p256_key(&d);
                 let _ = certificates(&d);
             }
         }

@@ -186,7 +186,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: PMSET,   name: "pmset",   args: "[-g | sleepnow [s] | <setting> <value>]", about: "power daemon: state, hooks, assertions; idle sleep and other settings (admin)", alias: "" },
     CallDef { id: POLICY_, name: "policy", args: "<app> <allow|block|ask> <permission|all>", about: "admin: system-wide permission policy for an app", alias: "" },
     CallDef { id: POWER,   name: "power",   args: "[off|sleep [s]|schedule|status|check]", about: "power off (S5), sleep with RTC wake (S3), daily sleep schedule, driver suspend/resume check", alias: "poweroff" },
-    CallDef { id: PRINT,   name: "print",   args: "<file> [on <printer>|lpt] | status | printers | find | found | add|remove|check <name> | cancel <job>", about: "send a text file to the printer on the parallel port", alias: "lp" },
+    CallDef { id: PRINT,   name: "print",   args: "<file> [on <printer>|lpt] | status | printers | find | found | add|trust|remove|check <name> | cancel <job>", about: "send a text file to the printer on the parallel port", alias: "lp" },
     CallDef { id: PROGS,   name: "progs",   args: "",                about: "programs installed in /bin",              alias: "" },
     CallDef { id: PUT,     name: "put",     args: "<file> <text>",   about: "write text to a file (replaces it)",      alias: "" },
     CallDef { id: QUOTA,   name: "quota",   args: "[user [blocks|off]]", about: "disk blocks each person may use (admin sets)", alias: "edquota" },
