@@ -900,7 +900,8 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
   outlast the machine's restarts. The clock page carries the time zone (ABI 1.32): calendar jobs go by it, wait at
   start until it is known, and are moved when it changes. Apps have it with SDK 1.6 (`aurora_sdk::time`).
   Zones have names and summer time: `intl::zones`, 1 rule for each of the names in the IANA database, written by
-  `scripts/gen-zones.py` and checked against Python's `zoneinfo`.
+  `scripts/gen-zones.py` and checked against Python's `zoneinfo`. Settings > Region has them in a list to search, with
+  the language, the keyboard and the computer's name.
 - **Status and diagnostics.** `services status <unit>` is open to anyone. It reads a 16 KiB detail report that
   initd publishes (`svc_report` kind 1) and shows state, counts, policy, dependencies, health, limits,
   endpoints, saved state and the last exits. `agents status <unit>` shows the same for a person's own units.
@@ -1155,7 +1156,7 @@ Status of each work item:
   and are not saved.
 - **Locales and catalogs:** the `intl` crate provides six locales: en-US, en-GB, de-DE, fr-FR, ar-EG and he-IL.
   - Each has number, date and clock formats, native digits and CLDR plural rules.
-  - The catalogs hold 49 messages in five languages, with no missing entries.
+  - The catalogs hold 56 messages in five languages, with no missing entries.
   - The bar clock follows `locale`.
 - **Shaping, bidi, font fallback:** `rustybuzz` shapes the text and `unicode-bidi` orders the runs.
   - desktopd adds Noto Sans Arabic and Hebrew fallback fonts.

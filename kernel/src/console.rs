@@ -152,6 +152,8 @@ impl Provider for Console {
     fn pkg_rows(&mut self) -> Vec<aurora_gfx::provider::PkgRow> { self.s.software_rows() }
     fn pkg_history(&mut self) -> Vec<String> { self.s.software_history() }
     fn backup(&mut self, args: &str) -> Vec<String> { self.s.backup_view(args) }
+    fn config(&mut self) -> Vec<(String, String)> { Provider::config(&mut self.s) }
+    fn config_set(&mut self, key: &str, value: &str) -> Result<String, String> { Provider::config_set(&mut self.s, key, value) }
     fn pkg_install(&mut self, name: &str, system: bool) -> Result<String, String> { Provider::pkg_install(&mut self.s, name, system) }
     fn pkg_install_file(&mut self, path: &str, system: bool) -> Result<String, String> { Provider::pkg_install_file(&mut self.s, path, system) }
     fn pkg_remove(&mut self, name: &str) -> Result<String, String> { self.s.remove_app(name) }

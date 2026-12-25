@@ -97,7 +97,7 @@ fn every_control_of_every_window() {
     check(&mut d, p, "Player");
     d.close(App::Player);
     d.ensure_open(App::Settings, p);
-    for page in ["About", "Permissions", "Appearance", "Status", "Accessibility", "Backups", "Wi-Fi"] {
+    for page in ["About", "Permissions", "Appearance", "Status", "Accessibility", "Backups", "Wi-Fi", "Region"] {
         assert!(window(&d, App::Settings).children.iter().any(|n| n.role == Role::Tab && n.name == page && n.states & SELECTED != 0));
         check(&mut d, p, page);
         key(&mut d, p, Key::SwitchTab(false));
@@ -358,4 +358,81 @@ fn held_keys() {
     held(&mut d, p, Key::Down, 3);
     held(&mut d, p, Key::Enter, 6);
     assert_eq!(p.asked, ["Sleep"]);
+}
+
+#[test]
+fn settings_region() {
+    use aurora_gfx::region as page;
+    let p = &mut Full::default();
+    let mut d = start(p);
+    d.ensure_open(App::Settings, p);
+    let r = d.wins.iter().find(|w| w.app == App::Settings).expect("open").r;
+    let mut now = 1000;
+    let press = |d: &mut Desktop, p: &mut Full, b: aurora_gfx::desktop::Rect| { click(d, p, r.x + b.x + b.w * 0.5, r.y + b.y + b.h * 0.5); d.render(); };
+    let typed = |d: &mut Desktop, p: &mut Full, t: &str| for c in t.chars() { key(d, p, Key::Char(c)); };
+    let value = |d: &Desktop, name: &str| window(d, App::Settings).children.iter().find(|n| n.name == name && n.role != Role::List).map(|n| n.value.clone()).expect("there");
+    press(&mut d, p, aurora_gfx::sysui::settings_tab(r.w, page::PAGE));
+    // The zone in use is where the keyboard is, and it is said what its clocks do.
+    assert_eq!((on(&d).name, on(&d).states & SELECTED != 0), ("Europe/Berlin".into(), true));
+    assert_eq!(value(&d, "Time zone"), "Europe/Berlin, UTC+1 now, UTC+2 from 28/03/2027");
+    assert_eq!(d.settings.region.example(), "25/12/2026  \u{b7}  18:20  \u{b7}  123,456.78");
+
+    // Typing finds a zone, and Enter takes it: asked for once, waited for, and then said.
+    typed(&mut d, p, "new y");
+    assert_eq!((on(&d).name, on(&d).value), ("Search".into(), "new y".into()));
+    key(&mut d, p, Key::Enter);
+    assert_eq!(p.asked, ["set timezone America/New_York"]);
+    assert!(d.next_wake() <= now);
+    d.tick(now, p);
+    d.render();
+    assert_eq!(value(&d, "Time zone"), "America/New York, UTC-5 now, UTC-4 from 14/03/2027".replace("New York", "New_York"));
+    let w = window(&d, App::Settings);
+    assert!(w.children.iter().any(|n| n.role == Role::Status && n.name == "The time zone is America/New York now."), "{:#?}", w.lines());
+    assert!(d.settings.region.query.is_empty() && d.settings.region.asked.is_none());
+    // The same one again is not asked for.
+    key(&mut d, p, Key::Enter);
+    assert_eq!(p.asked.len(), 1);
+
+    // One that is in no list, by its distance from UTC. Words that fit nothing do nothing.
+    typed(&mut d, p, "utc-9:30");
+    assert_eq!(d.settings.region.shown, [("UTC-9:30".to_string(), -570)]);
+    typed(&mut d, p, "x");
+    assert!(d.settings.region.shown.is_empty());
+    key(&mut d, p, Key::Enter);
+    assert_eq!(p.asked.len(), 1);
+    key(&mut d, p, Key::Escape);
+    assert!(d.settings.region.shown.len() > 300 && d.focused() == Some(App::Settings));
+
+    // The name: only letters, digits and dashes; Rename can be used once there is another one.
+    press(&mut d, p, page::name_rect(r.w));
+    assert_eq!((on(&d).name, on(&d).value), ("Computer name".into(), "aurora".into()));
+    press(&mut d, p, page::rename_rect(r.w));
+    assert_eq!(p.asked.len(), 1);
+    press(&mut d, p, page::name_rect(r.w));
+    typed(&mut d, p, "- desk_\u{e9}2");
+    assert_eq!(on(&d).value, "aurora-desk2");
+    typed(&mut d, p, &"x".repeat(40));
+    assert_eq!(on(&d).value.len(), page::NAME_MAX);
+    key(&mut d, p, Key::Escape);
+    assert_eq!(on(&d).value, "aurora");
+    for _ in 0..7 { key(&mut d, p, Key::Backspace); }
+    key(&mut d, p, Key::Enter);
+    assert_eq!(p.asked.len(), 1, "no name at all is none");
+    typed(&mut d, p, "den");
+    press(&mut d, p, page::rename_rect(r.w));
+    assert_eq!(p.asked[1..], ["set hostname den"]);
+    // The settings service does not do it: it is said after a while, and what was typed is still there.
+    p.config.pop();
+    for _ in 0..40 { now += 200; d.tick(now, p); }
+    d.render();
+    assert_eq!((value(&d, "Computer name").as_str(), d.settings.region.ok, d.settings.region.asked.is_none()), ("den", false, true));
+    assert!(d.settings.region.msg.contains("did not take"));
+
+    // A zone by a click, and the wheel.
+    let first = d.settings.region.shown[d.settings.region.top + 2].0.clone();
+    press(&mut d, p, page::row_rect(r.w, 2));
+    assert_eq!(p.asked.last().unwrap(), &format!("set timezone {first}"));
+    let top = d.settings.region.top;
+    d.handle(Event::Wheel(2), p);
+    assert!(d.settings.region.top > top);
 }

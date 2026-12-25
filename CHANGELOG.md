@@ -10,6 +10,7 @@
 - Backup: a changed file could be missed. Files on the system disk were dated with the time the machine was started, not the time they were written, and a backup takes a file with the same date and size for unchanged. So a file changed without changing its size, while the machine stayed on, could be in the backup in its old version. All earlier versions have this fault. Files now have the right date, and the first backup after the update reads every file again.
 - Clock: programs had the time up to 59 seconds late, and it stood still while the machine slept. The clock is now set to the second at the start and after a sleep, and compared with the machine's own once a minute.
 - Time zones by name, with summer time: `config set timezone Europe/Berlin`; `config zones berlin` finds them. Clocks, file dates, calendar jobs and the power schedule follow the change. A calendar job in the hour that comes twice runs once.
+- Settings > Region is new: the language with an example of its dates and numbers, the keyboard, the time zone and the computer's name. A part of a city's name finds its time zone. An administrator can change the time zone and the name. The Settings window is a little wider.
 - Files on FAT and exFAT disks have the same date here as on other systems. They were off by the time zone.
 - Files: `info` shows when a file was changed as a date; it was a number.
 - Services: calendar jobs run at the time in the machine's time zone, not in UTC, and follow it when it changes.

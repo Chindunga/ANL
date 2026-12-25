@@ -3,7 +3,7 @@ use aurora_gfx::provider::{Answer, ElevateReq, Found, HardwareSnapshot, Health, 
 
 /// A system with something of everything. What the desktop asks of it is in `asked`.
 #[derive(Default)]
-pub struct Full { pub ran: usize, pub asked: Vec<String>, pub question: Option<PromptReq>, pub rights: Option<ElevateReq> }
+pub struct Full { pub ran: usize, pub asked: Vec<String>, pub question: Option<PromptReq>, pub rights: Option<ElevateReq>, pub config: Vec<(String, String)> }
 
 impl Full {
     fn ask(&mut self, what: impl Into<String>) -> Result<String, String> { let what = what.into(); self.asked.push(what.clone()); Ok(format!("done: {what}")) }
@@ -48,6 +48,11 @@ impl Provider for Full {
     fn wifi_known(&mut self) -> Vec<String> { vec!["Home\tWPA3-Personal".into(), "Cafe\topen".into()] }
     fn wifi_forget(&mut self, n: &str) -> Result<String, String> { self.ask(format!("forget {n}")) }
     fn wifi_status(&mut self) -> String { "Connected to Home".into() }
+    fn config(&mut self) -> Vec<(String, String)> {
+        let kept = |k: &str, was: &str| self.config.iter().rev().find(|c| c.0 == k).map_or(was.into(), |c| c.1.clone());
+        vec![("hostname".into(), kept("hostname", "aurora")), ("locale".into(), "en-GB".into()), ("timezone".into(), kept("timezone", "Europe/Berlin")), ("now".into(), "1798219200".into())]
+    }
+    fn config_set(&mut self, k: &str, v: &str) -> Result<String, String> { self.config.push((k.into(), v.into())); self.ask(format!("set {k} {v}")) }
     fn printers(&mut self) -> Vec<String> { vec!["Office\t10.0.2.9".into()] }
     fn health(&mut self) -> Vec<Health> { vec![Health { area: "Network".into(), level: 0, state: "Connected".into(), fix: String::new() }, Health { area: "Storage".into(), level: 1, state: "Nearly full".into(), fix: "Delete something".into() }] }
     fn backup(&mut self, a: &str) -> Vec<String> {

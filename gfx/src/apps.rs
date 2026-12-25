@@ -290,17 +290,18 @@ pub fn term_track(w: f32, h: f32) -> Rect { bar_track(w, TITLE_H, h - 8.0) }
 pub fn files_track(w: f32, h: f32) -> Rect { bar_track(w, TITLE_H, h - FOOT) }
 pub fn notes_track(w: f32, h: f32) -> Rect { bar_track(w, TITLE_H + NOTES_HEAD, h - 8.0) }
 
-pub fn terminal(cv: &mut Canvas, f: &mut Fonts, t: &TermState, user: &str, accent: Color) {
+/// The title is the prompt's first word: who works on which computer.
+pub fn terminal(cv: &mut Canvas, f: &mut Fonts, t: &TermState, accent: Color) {
     let (w, h) = (cv.w as f32, cv.h as f32);
     cv.fill_rrect(0.0, 0.0, w, h, WIN_R, TERM_BG, 1.0);
     cv.fill_rect(0, 0, w as i32, TITLE_H as i32, TERM_BAR, 1.0);
     cv.fill_rect(0, TITLE_H as i32, w as i32, 1, WHITE, 0.06);
     cv.stroke_rrect(0.0, 0.0, w, h, WIN_R, 1.0, WHITE, 0.08);
-    let title = format!("{}@aurora", user);
-    let tw = f.measure(Face::Semibold, T_BODY, &title, 0.0);
+    let title = t.prompt.split(' ').next().unwrap_or("");
+    let tw = f.measure(Face::Semibold, T_BODY, title, 0.0);
     cv.fill_rrect(14.0, 9.0, tw + 44.0, 28.0, 14.0, WHITE, 0.07);
     icons::app(cv, icons::AppIcon::Terminal, 28.0, 23.0, 18.0);
-    f.draw(cv, Face::Semibold, T_BODY, 42.0, 27.5, &title, ON_GLASS, 1.0, 0.0);
+    f.draw(cv, Face::Semibold, T_BODY, 42.0, 27.5, title, ON_GLASS, 1.0, 0.0);
     f.draw(cv, Face::Regular, T_SMALL, tw + 72.0, 27.0, "Aura Shell", ON_GLASS_DIM, 1.0, 0.0);
     controls(cv, w - 8.0, TITLE_H * 0.5, true);
 
@@ -870,12 +871,14 @@ pub struct SettingsState { pub rows: Vec<(String, String)>, pub page: usize, pub
     /// Settings > Backups.
     pub backups: crate::sysui::BackupsState,
     /// Settings > Wi-Fi.
-    pub wifi: crate::sysui::WifiPage }
+    pub wifi: crate::sysui::WifiPage,
+    /// Settings > Region.
+    pub region: crate::region::RegionState }
 
 /// A row of Settings > About.
 pub fn about_row_rect(w: f32, i: usize) -> Rect { Rect::new(20.0, TITLE_H + 156.0 + i as f32 * 34.0, w - 40.0, 34.0) }
 
-pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, admin: bool, acc: Color, pal: &Pal) {
+pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, layout: &str, admin: bool, acc: Color, pal: &Pal) {
     let (w, h) = (cv.w as f32, cv.h as f32);
     cv.fill_rrect(0.0, 0.0, w, h, WIN_R, pal.surface2, 1.0);
     cv.stroke_rrect(0.0, 0.0, w, h, WIN_R, 1.0, if pal.dark { WHITE } else { BLACK }, 0.10);
@@ -890,6 +893,7 @@ pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, admin: bool, 
     if s.page == 4 { crate::sysui::accessibility(cv, f, &s.access, s.access_sel, acc, pal); return; }
     if s.page == 5 { crate::sysui::backups(cv, f, &s.backups, admin, acc, pal); return; }
     if s.page == 6 { crate::sysui::wifi(cv, f, &s.wifi, s.wifi.status.starts_with("Connected"), acc, pal); return; }
+    if s.page == crate::region::PAGE { crate::region::draw(cv, f, &s.region, layout, admin, acc, pal); return; }
     let top = TITLE_H + 38.0;
 
     // Hero card.

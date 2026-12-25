@@ -8,23 +8,24 @@ use crate::a11y::{Live, Node, Role, CHECKED, DISABLED, FOCUSED, OWN_VALUE, SELEC
 
 /// The tabs across the top of a window, and what a window is about: where the keyboard is until it is moved.
 const TABS: u8 = 0;
-const MAIN: u8 = 1;
+pub(super) const MAIN: u8 = 1;
 /// Other controls of a window, in no order. Settings > Permissions counts its switches from the last one.
-const SEARCH: u8 = 2;
+pub(super) const SEARCH: u8 = 2;
 const SORT: u8 = 3;
 const PLACES: u8 = 4;
 const UP: u8 = 5;
 const PATH: u8 = 6;
 const PRINT: u8 = 7;
 const EDIT: u8 = 8;
-const FIRST: u8 = 9;
-const SECOND: u8 = 10;
+pub(super) const FIRST: u8 = 9;
+pub(super) const SECOND: u8 = 10;
 const THIRD: u8 = 11;
 const NEXT: u8 = 12;
 const PREVIOUS: u8 = 13;
 const ABOUT: u8 = 14;
 const SCOPE: u8 = 15;
 const BACK: u8 = 16;
+pub(super) const NAME: u8 = 17;
 const SWITCHES: u8 = 32;
 
 /// Where the keyboard is in a window: a control, the item of it, and whether to outline it.
@@ -157,7 +158,7 @@ impl Desktop {
         let s = &self.settings;
         let below = Rect::new(12.0, TITLE_H + 38.0, w - 24.0, h - TITLE_H - 46.0);
         let foot = Rect::new(16.0, h - 32.0, w - 32.0, 24.0);
-        v.push(tabs((0..sysui::SETTINGS_PAGES.len()).map(crate::theme::page_name), sysui::SETTINGS_PAGES.len(), s.page, sysui::settings_tab));
+        v.push(tabs((0..sysui::SETTINGS_PAGES.len()).map(crate::theme::page_name), sysui::SETTINGS_PAGES.len(), s.page, |i| sysui::settings_tab(w, i)));
         let list = |name: &str| Node::new(Role::List, name, below);
         match s.page {
             0 => {
@@ -227,6 +228,25 @@ impl Desktop {
                 });
                 if n > 0 { v.push(Control::new(MAIN, Kind::Own, rows)); }
                 if !b.msg.is_empty() { v.push(Control::message(&b.msg, foot)); }
+            }
+            crate::region::PAGE => {
+                use crate::region;
+                let (k, l) = (&s.region, &self.locale);
+                let m = |x: intl::Msg| intl::msg(l, x);
+                v.push(Control::new(FIRST, Kind::Own, Node::new(Role::Slider, m(intl::Msg::LanguageFormats), region::language_rect(w)).value(l.name)));
+                v.push(Control::new(SECOND, Kind::Own, Node::new(Role::Slider, m(intl::Msg::KeyboardLayout), region::keyboard_rect(w)).value(self.layout.clone())));
+                v.push(Control::new(NAME, Kind::Own, Node::new(Role::TextField, m(intl::Msg::ComputerName), region::name_rect(w)).value(k.name.clone().unwrap_or_else(|| k.hostname.clone()))));
+                v.push(Control::button(THIRD, "Rename", region::rename_rect(w), self.admin && k.new_name().is_some()));
+                v.push(Control::new(0, Kind::Said, Node::new(Role::Status, m(intl::Msg::TimeZone), region::zone_rect(w)).value(format!("{}, {}", k.zone, k.about_zone()))));
+                v.push(Control::new(SEARCH, Kind::Own, Node::new(Role::TextField, "Search", region::search_rect(w)).value(k.query.clone())));
+                let (n, cap) = (k.shown.len(), region::capacity(h));
+                let rows = k.shown.iter().enumerate().fold(list(m(intl::Msg::TimeZone)), |t, (j, (name, min))| {
+                    let place = if (k.top..k.top + cap).contains(&j) { region::row_rect(w, j - k.top) } else { below };
+                    let used = if *name == k.zone { SELECTED } else { 0 };
+                    t.child(row(name.replace('_', " "), place, j, n, false).value(intl::tz_text(*min)).states(used | if j == k.at { FOCUSED } else { 0 }))
+                });
+                v.push(Control::new(MAIN, Kind::Own, if n == 0 { rows.value("No time zone has that in its name.") } else { rows }));
+                if !k.msg.is_empty() { v.push(Control::message(&k.msg, foot)); }
             }
             _ => {
                 let k = &s.wifi;

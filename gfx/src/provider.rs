@@ -253,6 +253,10 @@ pub trait Provider {
     /// Settings > Backups: `backup` with these arguments (none, `list`, `now`, or `restore ...`), answered at
     /// once, as the signed-in person; the output lines as the Terminal would show them.
     fn backup(&mut self, _args: &str) -> Vec<String> { Vec::new() }
+    /// Settings > Region: `hostname`, `locale` and `timezone` as the system has them, and `now`, in seconds since 1970.
+    fn config(&mut self) -> Vec<(String, String)> { Vec::new() }
+    /// Asks the settings service to change one of them. What it takes shows in [`Provider::config`] a moment later.
+    fn config_set(&mut self, _key: &str, _value: &str) -> Result<String, String> { Err(String::from("The system's settings cannot be changed here")) }
     /// e.g. "27.4 MiB free on Aurora Disk"
     fn free_text(&mut self) -> String;
     /// Free space on the disk holding `path` (defaults to the root disk).

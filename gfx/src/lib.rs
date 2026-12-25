@@ -13,6 +13,7 @@ pub mod icons;
 pub mod lock;
 pub mod menubar;
 pub mod provider;
+pub mod region;
 pub mod sysui;
 pub mod text;
 pub mod theme;

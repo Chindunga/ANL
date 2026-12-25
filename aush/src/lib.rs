@@ -1358,8 +1358,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     out.push(format!("{}config: the system's settings (configd is their authority)", style::OK));
                     for (k, v) in s { out.push(format!("  {:<9} {}", k, v)); }
                 }
-                ["set", k, v] if !self.me.admin => { let _ = (k, v); out.push(err(name, "changing the system's settings needs an admin")); }
-                ["set", k, v] => match self.host.config_set(k, v) { Ok(m) => out.push(format!("{}config: {}", style::OK, m)), Err(e) => out.push(err(name, e)) },
+                ["set", k, v] => match self.config_set(k, v) { Ok(m) => out.push(format!("{}config: {}", style::OK, m)), Err(e) => out.push(err(name, e)) },
                 ["zones", find @ ..] if find.len() <= 1 => {
                     // `new york` is `New_York` in the list, and people type no underscore.
                     let want = find.first().map_or(String::new(), |f| f.to_lowercase().replace(' ', "_"));
@@ -2076,6 +2075,16 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
     fn pkg_rows(&mut self) -> Vec<aurora_gfx::provider::PkgRow> { self.software_rows() }
     fn pkg_history(&mut self) -> Vec<String> { self.software_history() }
     fn backup(&mut self, args: &str) -> Vec<String> { self.backup_view(args) }
+    fn config(&mut self) -> Vec<(String, String)> {
+        let mut v = self.host.settings();
+        if !v.is_empty() { v.push((String::from("now"), format!("{}", self.host.epoch()))); }
+        v
+    }
+    /// Also what `config set` does.
+    fn config_set(&mut self, key: &str, value: &str) -> Result<String, String> {
+        if !self.me.admin { return Err(String::from("changing the system's settings needs an admin")); }
+        self.host.config_set(key, value)
+    }
     fn pkg_install(&mut self, name: &str, system: bool) -> Result<String, String> { self.install_from_catalog(name, system) }
     fn pkg_install_file(&mut self, path: &str, system: bool) -> Result<String, String> {
         let p = self.abs(path);

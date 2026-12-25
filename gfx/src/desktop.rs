@@ -33,6 +33,7 @@ use udsp::Kind;
 
 mod controls;
 mod menus;
+mod region;
 mod select;
 mod zoom;
 
@@ -559,7 +560,7 @@ impl Desktop {
             App::Terminal => Rect::new(40.0, 64.0, 600.0, 430.0),
             App::Files => Rect::new(470.0, 150.0, 770.0, 486.0),
             App::Notes => Rect::new(330.0, 96.0, 560.0, 480.0),
-            App::Settings => Rect::new(380.0, 84.0, 680.0, 560.0),
+            App::Settings => Rect::new(380.0, 84.0, 776.0, 560.0),
             App::Software => Rect::new(330.0, 90.0, 640.0, 520.0),
             App::Player => Rect::new(300.0, 70.0, 680.0, 540.0),
             App::Client(slot) => {
@@ -2020,6 +2021,7 @@ impl Desktop {
         if let Some(s) = &self.switcher { soon(s.2); }
         for a in self.clients.iter().filter_map(|c| c.asked) { soon(a.2 + SURF_SIZE_WAIT_MS); }
         if let Some(at) = self.notes_edited { soon(at); }
+        if let Some(a) = &self.settings.region.asked { soon(a.3); }
         if !self.clipboard.is_empty() { soon(self.clip_at.saturating_add(CLIP_TTL_MS)); }
         if let Some(l) = &self.locked {
             if l.pending && l.shown { soon(0); }
@@ -2082,6 +2084,7 @@ impl Desktop {
         self.now = now_ms;
         let mut r = Redraw::None;
         if self.notes_edited.is_some_and(|at| now_ms >= at) { r = self.reread_notes(p); }
+        if self.region_tick(now_ms, p) { r = Redraw::Full; }
         if let Some(l) = self.locked.as_mut() {
             if l.issued.is_some() && now_ms >= l.issued_until {
                 l.toggle_reset();
@@ -2524,6 +2527,7 @@ impl Desktop {
                 let pages = self.tasks.count(self.wins.len()).div_ceil(l.capacity);
                 (none, pages as f32, 1.0, self.tasks.page as f32)
             }
+            App::Settings if self.settings.page == crate::region::PAGE => (none, self.settings.region.shown.len() as f32, crate::region::capacity(r.h) as f32, self.settings.region.top as f32),
             App::Settings if self.settings.page == 1 => (none, self.settings.perms.rows.len() as f32, sysui::perm_capacity(r.h) as f32, self.settings.perms.top as f32),
             _ => return None,
         })
@@ -2539,6 +2543,7 @@ impl Desktop {
             App::Terminal => self.term.scroll = (total - shown - at).max(0.0) as usize,
             App::Notes => self.notes.scroll = at as usize,
             App::Software => self.soft.top = at as usize,
+            App::Settings if self.settings.page == crate::region::PAGE => self.settings.region.top = at as usize,
             App::Settings => self.settings.perms.top = at as usize,
             App::TaskManager if self.tasks.detail.is_some() => self.tasks.detail_top = at as usize,
             App::TaskManager => if at != was { let l = TaskLayout::new(self.wins[i].r.w, self.wins[i].r.h, self.tasks.view.rows()); self.task_page(&l, total as usize * l.capacity, at > was); },
@@ -2705,6 +2710,8 @@ impl Desktop {
                 return Redraw::Full;
             }
             if self.bar_press(top, lx, ly) { return Redraw::Full; }
+            // What is pressed may take the keyboard after this.
+            self.control_reset(app);
             if app == App::Terminal { self.term_press(lx, ly, r); }
             if app == App::Files {
                 // A press on a file not yet selected may become a drag (onto a program window).
@@ -2716,7 +2723,6 @@ impl Desktop {
                 self.file_drag = candidate.map(|path| (path, self.cursor.0, self.cursor.1, false));
             }
             if app != App::Files { self.body_press(app, lx, ly, r, p); }
-            self.control_reset(app);
             return Redraw::Full;
         }
         Redraw::None
@@ -3232,6 +3238,7 @@ impl Desktop {
             3 => self.refresh_health(p),
             5 => self.refresh_backups(p),
             6 => self.refresh_wifi_page(p),
+            crate::region::PAGE => self.open_region(p),
             _ => {}
         }
         self.trace.push(format!("settings: page {}", sysui::SETTINGS_PAGES[i]));
@@ -3240,12 +3247,13 @@ impl Desktop {
 
     fn settings_click(&mut self, lx: f32, ly: f32, r: Rect, p: &mut dyn Provider) {
         for i in 0..sysui::SETTINGS_PAGES.len() {
-            if sysui::settings_tab(i).contains(lx, ly) {
+            if sysui::settings_tab(r.w, i).contains(lx, ly) {
                 self.settings_page(i, p);
                 return;
             }
         }
         if self.settings.page == 2 { self.look_click(lx, ly); return; }
+        if self.settings.page == crate::region::PAGE { self.region_click(lx, ly, r, p); return; }
         if self.settings.page == 6 {
             let (disc, forget) = sysui::wifi_buttons(r.w);
             if disc.contains(lx, ly) { self.wifi_page_disconnect(p); return; }
@@ -3368,6 +3376,11 @@ impl Desktop {
     }
 
     fn settings_key(&mut self, k: Key, p: &mut dyn Provider) -> Redraw {
+        if self.settings.page == crate::region::PAGE {
+            let at = self.wins.last().and_then(|w| w.at.id).unwrap_or(controls::MAIN);
+            let r = self.region_key(at, k, p);
+            if r != Redraw::None || k != Key::Escape { return r; }
+        }
         if k == Key::Escape { self.close(App::Settings); return Redraw::Full; }
         if self.settings.page == 2 { return self.look_key(k); }
         if self.settings.page == 6 {
@@ -3495,22 +3508,24 @@ impl Desktop {
             3 => { self.run_quiet(if a.contrast { "a11y contrast off" } else { "a11y contrast on" }, p); Vec::new() }
             4 => { self.run_quiet(if a.reduce_motion { "a11y motion full" } else { "a11y motion reduce" }, p); Vec::new() }
             7 => { let n = a.repeat.saturating_add_signed(dir as isize).min(REPEATS.len() - 1); if n != a.repeat { self.run_quiet(&format!("a11y repeat {}", REPEATS[n]), p); } Vec::new() }
-            5 => {
-                let n = intl::LOCALES.len() as i32;
-                let next = intl::LOCALES[(self.locale.index() as i32 + dir).rem_euclid(n) as usize].tag;
-                self.run_quiet(&format!("locale {}", next), p);
-                Vec::new()
-            }
-            _ => {
-                let n = intl::layout::LAYOUTS.len() as i32;
-                let at = intl::layout::LAYOUTS.iter().position(|l| l.1 == self.layout).unwrap_or(0) as i32;
-                let next = intl::layout::LAYOUTS[(at + dir).rem_euclid(n) as usize].1;
-                self.run_quiet(&format!("keyboard {}", next), p);
-                Vec::new()
-            }
+            5 => { self.next_locale(dir, p); Vec::new() }
+            _ => { self.next_layout(dir, p); Vec::new() }
         };
         for l in lines { self.trace.push(l); }
         self.mark(App::Settings);
+    }
+
+    /// The language after or before (`dir` 1 or -1) the one in use, from Settings.
+    fn next_locale(&mut self, dir: i32, p: &mut dyn Provider) {
+        let n = intl::LOCALES.len() as i32;
+        let next = intl::LOCALES[(self.locale.index() as i32 + dir).rem_euclid(n) as usize].tag;
+        self.run_quiet(&format!("locale {}", next), p);
+    }
+    fn next_layout(&mut self, dir: i32, p: &mut dyn Provider) {
+        let n = intl::layout::LAYOUTS.len() as i32;
+        let at = intl::layout::LAYOUTS.iter().position(|l| l.1 == self.layout).unwrap_or(0) as i32;
+        let next = intl::layout::LAYOUTS[(at + dir).rem_euclid(n) as usize].1;
+        self.run_quiet(&format!("keyboard {}", next), p);
     }
 
     /// Runs a shell command for a Settings control and applies its effects (its output is not shown).
@@ -4280,7 +4295,7 @@ impl Desktop {
             win.gen = win.gen.wrapping_add(1);
             return;
         }
-        let Desktop { wins, fonts, term, files, notes, settings, soft, player, user, admin, home, accent, .. } = self;
+        let Desktop { wins, fonts, term, files, notes, settings, soft, player, user, admin, home, accent, layout, .. } = self;
         let win = &mut wins[i];
         let (bw, bh) = (win.r.w as usize, win.r.h as usize);
         if win.body.as_ref().map(|b| (b.w, b.h)) != Some((bw, bh)) {
@@ -4292,10 +4307,10 @@ impl Desktop {
         // would come out a little different each time (and the whole edge would count as changed).
         cv.px.fill(0);
         match win.app {
-            App::Terminal => apps::terminal(cv, fonts, term, user, *accent),
+            App::Terminal => apps::terminal(cv, fonts, term, *accent),
             App::Files => apps::files(cv, fonts, files, user, *admin, home, *accent, &pal),
             App::Notes => apps::notes(cv, fonts, notes, user, *accent, &pal),
-            App::Settings => apps::settings(cv, fonts, settings, *admin, *accent, &pal),
+            App::Settings => apps::settings(cv, fonts, settings, layout, *admin, *accent, &pal),
             App::Software => sysui::software(cv, fonts, soft, *admin, *accent, &pal),
             App::Player => apps::player(cv, fonts, player, *accent),
             App::TaskManager => unreachable!("separate compositor pass"),

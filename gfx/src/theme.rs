@@ -96,7 +96,7 @@ pub fn msg(m: intl::Msg) -> &'static str { intl::msg(&locale(), m) }
 /// Settings page `i`'s name in the current locale.
 pub fn page_name(i: usize) -> &'static str {
     use intl::Msg::*;
-    msg([About, Permissions, Appearance, Status, Accessibility, Backups, WiFi].get(i).copied().unwrap_or(About))
+    msg([About, Permissions, Appearance, Status, Accessibility, Backups, WiFi, Region].get(i).copied().unwrap_or(About))
 }
 
 /// High-contrast palette: white on black, no tints.

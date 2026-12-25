@@ -64,6 +64,22 @@ impl Zone {
     pub fn offset(&self, unix: i64) -> i32 { self.at(unix).0 }
 }
 
+/// A moment on a clock: `month` and `day` count from 1, `weekday` from 0 for Monday.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Civil { pub year: i32, pub month: u32, pub day: u32, pub weekday: u32, pub hour: u32, pub minute: u32 }
+
+/// What a clock `offset` minutes ahead of UTC shows at `unix` seconds since 1970.
+pub fn civil(unix: i64, offset: i32) -> Civil {
+    let t = unix.clamp(-62_000_000_000, 253_000_000_000) + i64::from(offset) * 60;
+    let (days, second) = (t.div_euclid(86_400), t.rem_euclid(86_400));
+    // Not later than the year it is in, and then forward.
+    let mut year = 1969 + if days < 0 { days.div_euclid(365) } else { days / 366 };
+    while month_start(year + 1, 1) <= days { year += 1; }
+    let month = (2..=12).take_while(|&m| month_start(year, m) <= days).last().unwrap_or(1);
+    let u = |v: i64| v as u32;
+    Civil { year: year as i32, month: u32::from(month), day: u(days - month_start(year, month) + 1), weekday: u((days + 3).rem_euclid(7)), hour: u(second / 3600), minute: u(second / 60 % 60) }
+}
+
 /// The zone for a name of the database (`Europe/Berlin`) or a distance from UTC ([`super::tz_minutes`]).
 pub fn find(name: &str) -> Option<Zone> {
     if let Some(m) = super::tz_minutes(name) { return Some(Zone::fixed(m)); }
@@ -96,6 +112,25 @@ mod tests {
             n += 1;
         }
         assert!(n > 500, "{n}");
+    }
+
+    #[test]
+    fn moments_on_a_clock() {
+        let c = |t, o| { let c = civil(t, o); (c.year, c.month, c.day, c.weekday, c.hour, c.minute) };
+        assert_eq!(c(0, 0), (1970, 1, 1, 3, 0, 0));
+        assert_eq!(c(0, -60), (1969, 12, 31, 2, 23, 0));
+        // Friday, 25 December 2026, 17:20 UTC, and the last minute of a leap February by a clock ahead of UTC.
+        assert_eq!(c(1_798_219_200, 60), (2026, 12, 25, 4, 18, 20));
+        assert_eq!(c(1_835_481_540, 330), (2028, 3, 1, 2, 5, 29));
+        assert_eq!(c(1_835_481_540, 0), (2028, 2, 29, 1, 23, 59));
+        // Day by day over all of it there is: each is the day after the one before.
+        let mut was = c(-62_000_000_000, 0);
+        for d in 1..=3_645_833 {
+            let now = c(-62_000_000_000 + d * 86_400, 0);
+            assert!(now.3 == (was.3 + 1) % 7 && (now.0, now.1, now.2) > (was.0, was.1, was.2) && (now.2 == was.2 + 1 || now.2 == 1 && was.2 >= 28), "{was:?} {now:?}");
+            was = now;
+        }
+        for t in [i64::MIN, i64::MAX] { let _ = civil(t, 840); }
     }
 
     #[test]

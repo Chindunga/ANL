@@ -102,7 +102,7 @@ the port daemons itself.
      after every change it writes `configd: apply <key> <value>`. The kernel takes that line from initd's
      configd only and applies it: the clock's time zone (also powerd's schedule, the services log and the bar
      clock), the locale, the host name in the prompt. The shell's `config` shows the settings; `config set
-     <key> <value>` (admin) and `locale` hand the change to configd (messages from pid 0, `set` only), so
+     <key> <value>` (admin), Settings > Region and `locale` hand the change to configd (messages from pid 0, `set` only), so
      configd stores, stashes, announces (`config.<key>`) and logs it like any other change. A restarted
      configd applies its stashed values again. Since 2026-12-25 it also keeps what is not at its default in
      `/etc/aura/settings`, the one file it may use, so settings outlast the machine's restarts. Programs find

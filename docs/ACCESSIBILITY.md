@@ -171,6 +171,11 @@ Each change goes through the shell, which saves it for the signed-in person in `
 own saved choices. While a person's home is still locked (encrypted and not yet unlocked), a change applies
 for the session but cannot be saved.
 
+Settings > Region has the language and the keyboard as well, and the system's time zone and name, which an administrator
+can change. The language shows how it writes a date, a time and a number. Typing finds a time zone by a part of its name,
+and Enter takes it; the page then says whether the system has it. Its layout is in `gfx/src/region.rs`. The host test
+`settings_region` and the services suite go through it.
+
 The Settings tab names and the Accessibility row labels come from the message catalogs, so they follow the
 language.
 
@@ -207,7 +212,7 @@ he-IL. Each locale defines:
 - text direction;
 - CLDR plural rules (French, Arabic with all six forms, Hebrew, and the default rule).
 
-`intl::catalog` has 49 messages in English, German, French, Arabic and Hebrew. These are the app and place
+`intl::catalog` has 56 messages in English, German, French, Arabic and Hebrew. These are the app and place
 names, the spoken role and state names, and the reader messages. A test checks that no catalog has a missing
 entry.
 

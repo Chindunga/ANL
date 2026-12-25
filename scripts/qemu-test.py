@@ -2013,7 +2013,7 @@ def app_permissions_smoke():
         n = q.mark(); q.click(500, 515); require(r"settings: permissions of edit", n)
         n = q.mark(); q.click(500, 555); require(r"settings: permissions of appdemo", n)
         time.sleep(0.5); q.shot("settings-permissions")
-        n = q.mark(); q.click(1007, 342); require(r"permission: appdemo files\.read off", n)
+        n = q.mark(); q.click(1103, 342); require(r"permission: appdemo files\.read off", n)
         time.sleep(0.5); q.shot("settings-permission-off")
         # The next run asks again, because the setting was switched off.
         focus_term()
@@ -2714,6 +2714,19 @@ def services_smoke():
         q.run("config zones Atlantis", r"no time zone with atlantis in its name")
         q.run("config set timezone Europe/Berlin", r"asked configd"); require(r"config: timezone Europe/Berlin \(from configd\)", n)
         q.run("config", r"out:\s+timezone\s+Europe/Berlin"); q.run("time", r"out: 2026-12-30 13:\d\d \(Europe/Berlin, UTC\+1\)")
+        # Settings > Region: a zone is found by a part of its name, and Enter makes it the system's; then the computer's name.
+        n = q.mark(); q.run("open settings"); require(r"wm: open Settings", n); time.sleep(0.5)
+        n = q.mark(); q.click(380 + 16 + 7 * 93 + 44, 84 + 50 + 14); require(r"settings: page Region", n, 10)
+        time.sleep(0.6); q.shot("settings-region")
+        q.type("kolk", enter=False); time.sleep(0.3); q.mon("sendkey ret")
+        require(r"\[ ok \] config: timezone Asia/Kolkata \(from configd\)", n, 10); require(r"region: timezone Asia/Kolkata: done", n, 10)
+        n = q.mark(); q.type("berlin", enter=False); time.sleep(0.3); q.mon("sendkey ret")
+        require(r"region: timezone Europe/Berlin: done", n, 10)
+        n = q.mark(); q.click(380 + 100, 84 + 94 + 178 + 19); q.type("-lab", enter=False); time.sleep(0.3); q.mon("sendkey ret")
+        require(r"\[ ok \] config: hostname testbox-lab \(from configd\)", n, 10); require(r"region: hostname testbox-lab: done", n, 10)
+        time.sleep(0.6); q.shot("settings-region-done")
+        n = q.mark(); q.click(100, 300); require(r"wm: focus Terminal", n)
+        q.run("shut settings"); q.run("config", r"out:\s+hostname\s+testbox-lab")
         # Files are dated by the clock now, not by the machine's start.
         for _ in range(70):
             k = q.mark(); q.run("time", r"out: 2026-12-30 \d\d:\d\d"); at = re.search(r"out: (2026-12-30 \d\d:\d\d)", log()[k:]).group(1)

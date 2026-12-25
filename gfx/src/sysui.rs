@@ -45,20 +45,22 @@ fn pill(cv: &mut Canvas, f: &mut Fonts, x: f32, y: f32, text: &str, c: Color, pa
 
 // ---------------------------------------------------------------- Settings tabs
 
-pub const SETTINGS_PAGES: [&str; 7] = ["About", "Permissions", "Appearance", "Status", "Accessibility", "Backups", "Wi-Fi"];
-pub fn settings_tab(i: usize) -> Rect { Rect::new(16.0 + i as f32 * 93.0, TITLE_H + 4.0, 89.0, 28.0) }
+pub const SETTINGS_PAGES: [&str; 8] = ["About", "Permissions", "Appearance", "Status", "Accessibility", "Backups", "Wi-Fi", "Region"];
+/// Narrower when the window is.
+pub fn settings_tab(w: f32, i: usize) -> Rect {
+    let step = ((w - 28.0) / SETTINGS_PAGES.len() as f32).min(93.0);
+    Rect::new(16.0 + i as f32 * step, TITLE_H + 4.0, step - 4.0, 28.0)
+}
 
 pub fn settings_tabs(cv: &mut Canvas, f: &mut Fonts, page: usize, acc: Color, pal: &Pal) {
     for i in 0..SETTINGS_PAGES.len() {
         let name = crate::theme::page_name(i);
-        let r = settings_tab(i);
-        if i == page {
-            cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, mix(acc, BLACK, 0.38), 1.0);
-            f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + 18.5, name, WHITE, 1.0);
-        } else {
-            cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, pal.card, 1.0);
-            f.draw_centered(cv, Face::Regular, T_BODY, r.x + r.w * 0.5, r.y + 18.5, name, pal.ink2, 1.0);
-        }
+        let r = settings_tab(cv.w as f32, i);
+        let (face, ink) = if i == page { (Face::Semibold, WHITE) } else { (Face::Regular, pal.ink2) };
+        // A long word is written smaller.
+        let size = T_BODY * ((r.w - 8.0) / f.measure(face, T_BODY, name, 0.0).max(1.0)).min(1.0);
+        cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, if i == page { mix(acc, BLACK, 0.38) } else { pal.card }, 1.0);
+        f.draw_centered(cv, face, size, r.x + r.w * 0.5, r.y + 18.5, name, ink, 1.0);
     }
 }
 

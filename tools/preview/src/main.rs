@@ -16,6 +16,8 @@ impl Host for Sim {
         vec![("Kernel".into(), "AuroraOS 0.9.0 \"Lumen\" (host preview)".into()), ("Display".into(), "1280x800".into())]
     }
     fn boot_log(&self) -> Vec<String> { vec!["[ ok ] host preview".into()] }
+    fn epoch(&self) -> u64 { 1_798_219_200 }
+    fn settings(&self) -> Vec<(String, String)> { [("hostname", "aurora"), ("locale", "en-GB"), ("timezone", "Europe/Berlin")].map(|(k, v)| (k.into(), v.into())).into() }
 }
 
 fn save(cv: &aurora_gfx::Canvas, name: &str) {
@@ -47,6 +49,7 @@ fn main() {
     if only == "lumen" { lumen(&mut d, &mut s); return; }
     if only == "print" { print_sheet(&mut d, &mut s); return; }
     if only == "menus" { menus(&mut d, &mut s); return; }
+    if only == "region" { region(&mut d, &mut s); return; }
     if only == "look" { look(&mut d, &mut s); return; }
     if only == "perms" { perms(&mut d, &mut s); return; }
     if only == "disks" { disks(&mut d, &mut s); return; }
@@ -116,6 +119,29 @@ fn main() {
     let t = Instant::now();
     for i in 0..20 { d.handle(Event::Pointer { x: 300 + i * 3, y: 300 }, &mut s); d.update_cursor(); }
     println!("20 cursor moves {:?}", t.elapsed());
+}
+
+/// Settings > Region, in English, while something is typed, and in Arabic.
+fn region(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
+    use aurora_gfx::region as page;
+    d.ensure_open(aurora_gfx::App::Settings, s);
+    let r = d.wins.iter().find(|w| w.app == aurora_gfx::App::Settings).unwrap().r;
+    let at = |b: aurora_gfx::desktop::Rect| ((r.x + b.x + b.w * 0.5) as i32, (r.y + b.y + b.h * 0.5) as i32);
+    let mut show = |d: &mut Desktop, click_at: Option<(i32, i32)>, keys: &str, name: &str| {
+        if let Some((x, y)) = click_at { for e in [Event::Pointer { x, y }, Event::Button(true), Event::Button(false)] { d.handle(e, s); } }
+        for c in keys.chars() { d.handle(Event::Key(Key::Char(c)), s); }
+        d.render();
+        save(d.back(), name);
+    };
+    show(d, Some(at(aurora_gfx::sysui::settings_tab(r.w, page::PAGE))), "", "region");
+    show(d, None, "new y", "region-search");
+    show(d, Some(at(page::name_rect(r.w))), "-desk", "region-name");
+    for tag in ["ar", "de"] {
+        let l = aurora_gfx::intl::find(tag).unwrap();
+        d.locale = l;
+        aurora_gfx::theme::set_locale(&l);
+        show(d, Some(at(aurora_gfx::sysui::settings_tab(r.w, page::PAGE))), "", &format!("region-{tag}"));
+    }
 }
 
 /// The bar's menus, in English and in German, and the list of keys.

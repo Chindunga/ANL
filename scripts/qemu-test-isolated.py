@@ -1993,7 +1993,7 @@ def app_permissions_smoke():
         n = q.mark(); q.click(500, 515); require(r"settings: permissions of edit", n)
         n = q.mark(); q.click(500, 555); require(r"settings: permissions of appdemo", n)
         time.sleep(0.5); q.shot("settings-permissions")
-        n = q.mark(); q.click(1007, 342); require(r"permission: appdemo files\.read off", n)
+        n = q.mark(); q.click(1103, 342); require(r"permission: appdemo files\.read off", n)
         time.sleep(0.5); q.shot("settings-permission-off")
         # The next run asks again, because the setting was switched off.
         focus_term()

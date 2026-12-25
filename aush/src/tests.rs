@@ -878,6 +878,13 @@ fn time_zones_are_found_by_a_part_of_their_name() {
     assert!(t.contains("UTC+5:30") && !t.contains("from"), "{}", t);
     assert!(text(&s.exec("config zones atlantis")).contains("no time zone with atlantis"));
     assert!(text(&s.exec("config zones")).lines().count() > 300);
+    // Settings > Region asks for the same as `config set`, and only an administrator gets it.
+    use aurora_gfx::provider::Provider;
+    let admin = s.config_set("timezone", "Europe/Berlin").unwrap_err();
+    assert!(!admin.contains("needs an admin"), "{admin}");
+    s.exec("become alice 1111");
+    assert!(s.config_set("timezone", "Europe/Berlin").unwrap_err().contains("needs an admin"));
+    assert!(text(&s.exec("config set hostname mine")).contains("needs an admin"));
 }
 
 #[test]
