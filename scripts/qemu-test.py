@@ -1219,7 +1219,9 @@ def boot9():
         start, end = 4800, 28800
         def places(lo, hi):
             taps = [(i * 2, expected[i * 2] // 256) for i in range(lo, hi, 313)]
-            return nlargest(16, range(max(0, a // 2 + 48000 * 3), len(pcm) // 2 - end, 8), key=lambda i: sum(pcm[i * 2 + j] * x for j, x in taps))
+            # Every second place: a chirp that is four samples off matches nothing, and in steps of eight the right place
+            # fell between two tries in some recordings.
+            return nlargest(48, range(max(0, a // 2 + 48000 * 3), len(pcm) // 2 - end, 2), key=lambda i: sum(pcm[i * 2 + j] * x for j, x in taps))
         second = places((start + end) // 2, end)
         coarse = set(places(start, (start + end) // 2) + second + [i + 2048 for i in second])
         if not coarse:
@@ -1227,9 +1229,13 @@ def boot9():
             continue
         # A sparse dot product can favor a louder one-sample shift. Refine
         # with a stereo error metric before judging waveform fidelity.
-        lag = min((i + d for i in coarse for d in range(-7, 8)
-                   if 0 <= i + d < len(pcm) // 2 - end), key=lambda i: min(sound_errors(expected, pcm, i * 2, start * 2, end * 2, 37)))
+        near = {k: sound_errors(expected, pcm, k * 2, start * 2, end * 2, 37)
+                for k in {i + d for i in coarse for d in range(-2, 3)} if 0 <= k < len(pcm) // 2 - end}
         pwr = sum(x*x for x in expected[start * 2:end * 2])
+        # The place that fits as it is, if there is one. A lost buffer is allowed for only after that: a place 2048 frames
+        # late, with the gap right at its start, fits just as well and was taken for the right one once (2026-12-25).
+        lag = min(near, key=lambda k: near[k][0])
+        if near[lag][0] * 37 * 1000 > pwr: lag = min(near, key=lambda k: min(near[k]))
         err, cost = sound_errors(expected, pcm, lag * 2, start * 2, end * 2)
         snr, gap = (10 * math.log10(pwr / max(x, 1)) for x in (err, cost))
         print(f"host: HDA {name} waveform {snr:.1f} dB against FFmpeg")
