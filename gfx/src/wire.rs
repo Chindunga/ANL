@@ -139,10 +139,10 @@ impl Wire for TaskRow {
     fn put(&self, w: &mut W) {
         self.pid.put(w); self.name.put(w); self.owner.put(w);
         w.u8(STATES.iter().position(|s| *s == self.state).unwrap_or(1) as u8);
-        self.cpu_ms.put(w); self.pages.put(w); self.can_end.put(w);
+        self.cpu_ms.put(w); self.pages.put(w); self.files.put(w); self.net.put(w); self.can_end.put(w);
     }
     fn get(r: &mut R) -> Option<Self> {
-        Some(TaskRow { pid: r.get()?, name: r.get()?, owner: r.get()?, state: STATES.get(r.u8()? as usize)?, cpu_ms: r.get()?, pages: r.get()?, can_end: r.get()? })
+        Some(TaskRow { pid: r.get()?, name: r.get()?, owner: r.get()?, state: STATES.get(r.u8()? as usize)?, cpu_ms: r.get()?, pages: r.get()?, files: r.get()?, net: r.get()?, can_end: r.get()? })
     }
 }
 impl Wire for Visibility {
@@ -357,7 +357,7 @@ mod tests {
         fn sign_in(&mut self, u: &str, pin: &str) -> Result<(), String> { if u == "alice" && pin == "1234" { Ok(()) } else { Err("wrong PIN".into()) } }
         fn answer_elevation(&mut self, pin: Option<&str>) -> Result<(), String> { if pin.is_some() { Ok(()) } else { Err("refused".into()) } }
         fn task_snapshot(&mut self) -> TaskSnapshot {
-            TaskSnapshot { system_cpu: Some(0.5), ram_used: 7, processes: vec![TaskRow { pid: 3, name: "aush".into(), owner: "alice".into(), state: "Sleeping", cpu_ms: 10, pages: 4, can_end: false }], ..TaskSnapshot::default() }
+            TaskSnapshot { system_cpu: Some(0.5), ram_used: 7, processes: vec![TaskRow { pid: 3, name: "aush".into(), owner: "alice".into(), state: "Sleeping", cpu_ms: 10, pages: 4, files: 9, net: 1 << 40, can_end: false }], ..TaskSnapshot::default() }
         }
     }
     use alloc::format;

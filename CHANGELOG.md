@@ -14,6 +14,8 @@
 - Services: what a service saves with initd, for example changed settings, also survives a restart of initd (`services reload`; ABI 1.27).
 - IPv6: DNS servers that routers advertise are used, connections come from a temporary address that changes daily instead of one that shows the adapter's MAC, firewall rules take IPv6 networks, an address another machine has is not used, and Wi-Fi networks have IPv6 (the question for routers went out of the wired port).
 - Extended displays: a monitor can stand part-way along its neighbour's edge (`display 2 right by 200`), so the pointer crosses where the real screens meet.
+- IPv6: with two routers on a network the machine has addresses from both, and when one leaves the other takes over.
+- `tasks io` and the Task Manager show how many bytes each process moved through files and the network.
 - Programs can finish sending on a TCP connection and still receive, and set its time-out, keep-alive and no-delay (`net_set`, ABI 1.28).
 - Fuzzing: a target for that bytecode, and a weekly run of every target.
 - AuraFS: the journal has a second checksum. The first did not notice changed inodes, so a drive that ignores a flush could have replayed a mixed journal.

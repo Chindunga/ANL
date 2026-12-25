@@ -3952,6 +3952,21 @@ def ipv6_smoke():
         require(r"\[deny\] firewall: blocked icmp to 2001:db8:1::53", n, 20)
         q.run("net firewall deny in tcp from 2001:db8::/129", r"out: [^\n]*the address is a\.b\.c\.d or an IPv6 one")
         q.run("net firewall reset", r"every rule removed")
+        # A second router with its own network: addresses in both, and connections to each come from its own.
+        n = q.mark(); link.advertise(second=True)
+        require(r"ipv6: router fe80::67 advertised", n, 20)
+        require(r"ipv6: address 2001:db8:5:0:[0-9a-f:]+/64 from the router's prefix", n, 20)
+        other = require(r"ipv6: connections from here use the temporary address (2001:db8:5:[0-9a-f:]+)", n, 20).group(1)
+        n = q.mark(); q.run("net", r"out:   private6 " + re.escape(other) + r"/64")
+        for pat in [r"out:   inet6    2001:db8:1:0:[^\n]*SLAAC from router fe80::66", r"out:   inet6    2001:db8:5:0:", r"out:   private6 " + re.escape(temp)]: require(pat, n, 10)
+        link.pings.clear()
+        q.run("net ping6 2001:db8:5::9", r"out:   reply from 2001:db8:5::9")
+        q.run("net ping6 2001:db8:1::53", r"out:   reply from 2001:db8:1::53")
+        if set(link.pings) != {other, temp}: failures.append(f"ipv6: pings into two networks came from {link.pings}, not {other} and {temp}")
+        # The first router leaves; the second one is used, and the first one's network stays reachable.
+        n = q.mark(); link.advertise(life=0)
+        require(r"ipv6: router fe80::66 is gone; fe80::67 is used now", n, 20)
+        q.run("net ping6 2001:db8:1::53", r"out:   reply from 2001:db8:1::53")
         # The router takes its DNS server back.
         n = q.mark(); link.dns_life = 0; link.advertise()
         require(r"ipv6: DNS servers from the router: none", n, 20)
@@ -4407,6 +4422,9 @@ def sdk_app(q, require):
     k = q.mark(); q.mon("sendkey alt-tab", 0.5)
     require(r"proc: sdkdemo: lifecycle Background", k, 15)
     require(r"proc: sdkdemo: background clipboard: Err\(Acces\)", k, 15)
+    # The bytes it wrote and read back are counted.
+    q.click(100, 300)
+    q.run("tasks io", r"out: \s+\d+\s+\w+\s+[1-9][\d.]* \w+\s+[1-9][\d.]* \w+\s+0 B\s+0 B\s+sdkdemo")
     # Back to it: Alt-Tab goes through the windows in turn.
     k = q.mark()
     for _ in range(3):
@@ -6111,7 +6129,9 @@ for pat in ["looking (0 ms) with nothing to read answers 0 at once", "a wait wit
 for m in re.finditer(r"nettest: (wait with nothing to read took \d+ ms|wait for the echo took \d+ ms|the answer took \d+ wait\(s\))", nt): print("  " + m.group(1))
 # Socket options and the half-close (ABI 1.28).
 n = q.mark()
-q.run("run nettest options"); wait_for(r"nettest: options done", n, 60)
+q.run("run nettest options"); wait_for(r"nettest: small pieces are sent", n, 30)
+q.run("tasks io", r"out: \s+\d+\s+alice\s+0 B\s+0 B\s+0 B\s+16 B\s+nettest")
+wait_for(r"nettest: options done", n, 60)
 nt = log()[n:]
 for pat in ["no delay, keep-alive and a time-out are taken", "a time-out of 0 and one past the limit are refused", "small pieces are sent",
             "a quiet connection stays open past its time-out", "finishing is taken", "nothing can be sent after it", "the answer to the end arrives",

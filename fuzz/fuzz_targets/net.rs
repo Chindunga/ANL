@@ -17,7 +17,10 @@ fuzz_target!(|data: &[u8]| {
         let _ = filter::classify(f);
         let _ = if n & 0x8000 != 0 { fw.release(f, now) } else { fw.admit(f, now) };
         let _ = ndp::claimed(f, [2, 0, 0, 0, 0, 1]);
-        if let Some(a) = ndp::parse_advert(f) { let _ = a.slaac([2, 0, 0, 0, 0, 1]); }
+        if let Some(a) = ndp::parse_advert(f) {
+            let mut n = ndp::Nets::default();
+            for t in [0, 5, 7_200_000, 90_000_000] { n.note(&a, [2, 0, 0, 0, 0, 1], t); let _ = n.step(t, true, || Some([t as u8; 16])); assert!(n.addrs().count() <= 6); }
+        }
         now += (n >> 11 & 0xF) as u64 * 1000;
         b = &b[end..];
     }

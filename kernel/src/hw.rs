@@ -653,9 +653,9 @@ impl Hw {
             v.push(String::from(if n.static_v4.is_some() { "  inet     none (the static address is being set)" } else { "  inet     none (DHCP failed)" }));
         }
         if let Some(six) = n.v6() {
-            if !six.address.is_empty() { v.push(format!("  inet6    {}/64  SLAAC from router {}", six.address, if six.router.is_empty() { "(none)" } else { six.router.as_str() })); }
-            else { v.push(String::from("  inet6    no address from a router yet")); }
-            if !six.temporary.is_empty() { v.push(format!("  private6 {}/64  temporary, for connections from here", six.temporary)); }
+            for a in six.address.split(", ").filter(|a| !a.is_empty()) { v.push(format!("  inet6    {}/64  SLAAC from router {}", a, if six.router.is_empty() { "(none)" } else { six.router.as_str() })); }
+            if six.address.is_empty() { v.push(String::from("  inet6    no address from a router yet")); }
+            for (k, a) in six.temporary.split(", ").filter(|a| !a.is_empty()).enumerate() { v.push(format!("  private6 {}/64  temporary{}", a, if k == 0 { ", for connections from here" } else { "" })); }
             v.push(format!("  link6    {}/64", six.link));
             if !six.resolvers.is_empty() { v.push(format!("  dns6     {}", six.resolvers)); }
         }

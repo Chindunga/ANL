@@ -9,6 +9,10 @@ MAC = bytes.fromhex("5254006666aa")
 LINK = ipaddress.IPv6Address("fe80::66").packed
 DNS = ipaddress.IPv6Address("2001:db8:1::53").packed
 PREFIX = ipaddress.IPv6Address("2001:db8:1::").packed
+# A second router, with a network of its own (`advertise(second=True)`), and a machine in it.
+LINK2 = ipaddress.IPv6Address("fe80::67").packed
+PREFIX2 = ipaddress.IPv6Address("2001:db8:5::").packed
+HOST2 = ipaddress.IPv6Address("2001:db8:5::9").packed
 NAMES = {(b"\x04host\x02v6\x04test\x00", 1): bytes([192, 0, 2, 7]), (b"\x04host\x02v6\x04test\x00", 28): ipaddress.IPv6Address("2001:db8:7::7").packed}
 
 
@@ -40,11 +44,11 @@ class Link:
         try: self.s.sendto(f, self.there)
         except OSError: pass
 
-    def advertise(self):
-        b = struct.pack(">BBHBBHII", 134, 0, 0, 64, 0, 1800, 0, 0) + b"\x01\x01" + MAC
-        b += struct.pack(">BBBBIII", 3, 4, 64, 0xC0, 86400, 14400, 0) + PREFIX
-        b += struct.pack(">BBHI", 25, 3, 0, self.dns_life) + DNS
-        self.send(bytes.fromhex("333300000001"), LINK, ipaddress.IPv6Address("ff02::1").packed, 58, b, 2)
+    def advertise(self, second=False, life=1800):
+        b = struct.pack(">BBHBBHII", 134, 0, 0, 64, 0, life, 0, 0) + b"\x01\x01" + MAC
+        b += struct.pack(">BBBBIII", 3, 4, 64, 0xC0, 86400, 14400, 0) + (PREFIX2 if second else PREFIX)
+        if not second: b += struct.pack(">BBHI", 25, 3, 0, self.dns_life) + DNS
+        self.send(bytes.fromhex("333300000001"), LINK2 if second else LINK, ipaddress.IPv6Address("ff02::1").packed, 58, b, 2)
 
     def loop(self):
         while not self.stop:
@@ -60,9 +64,9 @@ class Link:
                 if self.taken is None and b[19:21] != b"\xff\xfe":
                     self.taken = self.asked[-1]
                     self.send(bytes.fromhex("333300000001"), b[8:24], ipaddress.IPv6Address("ff02::1").packed, 58, struct.pack(">BBHI", 136, 0, 0, 0x20000000) + b[8:24], 2)
-            elif proto == 58 and b[0] == 135 and b[8:24] in (LINK, DNS):
+            elif proto == 58 and b[0] == 135 and b[8:24] in (LINK, DNS, LINK2, HOST2):
                 self.send(mac, b[8:24], src, 58, struct.pack(">BBHI", 136, 0, 0, 0xE0000000) + b[8:24] + b"\x02\x01" + MAC, 2)
-            elif proto == 58 and b[0] == 128 and dst in (LINK, DNS):
+            elif proto == 58 and b[0] == 128 and dst in (LINK, DNS, HOST2):
                 self.pings.append(str(ipaddress.IPv6Address(src)))
                 self.send(mac, dst, src, 58, b"\x81\0\0\0" + b[4:], 2)
             elif proto == 17 and dst == DNS and len(b) > 24: self.dns(mac, src, b)

@@ -147,12 +147,9 @@ pub struct Advert {
 }
 
 impl Advert {
-    /// The address to make from the advertisement: the first autonomous /64 prefix with a valid lifetime that is
-    /// not link-local, and its valid lifetime in seconds.
-    pub fn slaac(&self, mac: [u8; 6]) -> Option<([u8; 16], u32)> {
-        self.prefixes.iter().find(|p| p.autonomous && p.len == 64 && p.valid_s > 0 && p.preferred_s <= p.valid_s && !is_link_local(&p.prefix) && p.prefix[0] != 0xff)
-            .map(|p| (with_prefix(&p.prefix, mac), p.valid_s))
-    }
+    /// The prefixes to make addresses from: autonomous /64s that are not link-local or a group. One with a valid
+    /// lifetime of 0 is being withdrawn.
+    pub fn slaac(&self) -> impl Iterator<Item = &Prefix> { self.prefixes.iter().filter(|p| p.autonomous && p.len == 64 && p.preferred_s <= p.valid_s && !is_link_local(&p.prefix) && p.prefix[0] != 0xff) }
 }
 
 /// DNS servers from advertisements used at most.
@@ -186,6 +183,8 @@ pub struct Temporary { /** Newest first: the address, when it stops being used f
 /// How long a temporary address is used for new connections, and how long it lasts.
 pub const TEMP_PREFERRED_MS: u64 = 24 * 3600 * 1000;
 pub const TEMP_VALID_MS: u64 = 2 * TEMP_PREFERRED_MS;
+/// How many a prefix has at most: the one in use and the one before it.
+const TEMP_MAX: usize = 2;
 /// Up to this much is taken from the first, so that machines started together do not change together.
 const TEMP_SPREAD_MS: u64 = 600_000;
 
@@ -211,9 +210,75 @@ impl Temporary {
         if a[8..] == [0; 8] || a[8..13] == [2, 0, 0x5e, 0xff, 0xfe] || (a[8..15] == [0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff] && a[15] >= 0x80) || a == l { return changed; }
         let spread = u32::from_be_bytes([r[8], r[9], r[10], r[11]]) as u64 % TEMP_SPREAD_MS;
         self.list.insert(0, (a, now + TEMP_PREFERRED_MS - spread, now + TEMP_VALID_MS));
-        self.list.truncate(3);
+        self.list.truncate(TEMP_MAX);
         true
     }
+}
+
+/// An IPv6 network this machine has addresses in: a prefix a router advertised.
+struct Net6 { /** The address made from the adapter's MAC. */ lasting: [u8; 16], /** The router that said so last. */ from: [u8; 16], valid: u64, preferred: u64, temp: Temporary }
+
+/// The IPv6 networks and routers of the link (RFC 4861 6.3.4, RFC 4862 5.5.3), from every router's advertisements.
+#[derive(Default)]
+pub struct Nets { list: Vec<Net6>, /** Default routers and when each stops being one, the one in use first. */ routers: Vec<([u8; 16], u64)> }
+
+/// Networks at most, so that an interface with 8 addresses holds them all: each has a lasting address and up to
+/// `TEMP_MAX` temporary ones, beside the link-local and the IPv4 address.
+pub const NETS_MAX: usize = 2;
+const ROUTERS_MAX: usize = 4;
+/// An advertisement cannot end an address sooner than this (RFC 4862 5.5.3 e): anyone on the link can send one.
+const VALID_LEFT_MS: u64 = 2 * 3600 * 1000;
+
+impl Nets {
+    /// Takes an advertisement in.
+    pub fn note(&mut self, a: &Advert, mac: [u8; 6], now: u64) {
+        let until = now + a.lifetime_s as u64 * 1000;
+        match self.routers.iter().position(|r| r.0 == a.router) {
+            Some(i) if a.lifetime_s == 0 => { self.routers.remove(i); }
+            Some(i) => self.routers[i].1 = until,
+            None if a.lifetime_s > 0 && self.routers.len() < ROUTERS_MAX => self.routers.push((a.router, until)),
+            None => {}
+        }
+        for p in a.slaac() {
+            let lasting = with_prefix(&p.prefix, mac);
+            let (valid, preferred) = (now + p.valid_s as u64 * 1000, now + p.preferred_s as u64 * 1000);
+            let room = self.list.len() < NETS_MAX;
+            match self.list.iter_mut().find(|n| n.lasting == lasting) {
+                Some(n) => {
+                    if valid > now + VALID_LEFT_MS || valid > n.valid { n.valid = valid; } else { n.valid = n.valid.min(now + VALID_LEFT_MS); }
+                    (n.preferred, n.from) = (preferred, a.router);
+                }
+                None if p.valid_s > 0 && room => self.list.push(Net6 { lasting, from: a.router, valid, preferred, temp: Temporary::default() }),
+                None => {}
+            }
+        }
+    }
+
+    /// Ends what is over and brings the temporary addresses up to date (`temporary`: whether new ones may be
+    /// made). The networks of the router in use come first, those not for new connections last. Answers the
+    /// lasting addresses that ended.
+    pub fn step(&mut self, now: u64, temporary: bool, mut random: impl FnMut() -> Option<[u8; 16]>) -> Vec<[u8; 16]> {
+        self.routers.retain(|r| r.1 > now);
+        let ended = self.list.iter().filter(|n| n.valid <= now).map(|n| n.lasting).collect();
+        self.list.retain(|n| n.valid > now);
+        let router = self.router();
+        self.list.sort_by_key(|n| (n.preferred <= now, Some(n.from) != router));
+        for n in self.list.iter_mut() {
+            let (lasting, new) = (n.lasting, temporary && n.preferred > now);
+            n.temp.step(now, Some(lasting), || if new { random() } else { None });
+        }
+        ended
+    }
+
+    /// The default router in use: the first that is still one, so it changes only when that one goes.
+    pub fn router(&self) -> Option<[u8; 16]> { self.routers.first().map(|r| r.0) }
+    pub fn routers(&self) -> impl Iterator<Item = [u8; 16]> + '_ { self.routers.iter().map(|r| r.0) }
+    /// Every address, in the order new connections should take them.
+    pub fn addrs(&self) -> impl Iterator<Item = [u8; 16]> + '_ { self.list.iter().flat_map(|n| n.temp.addrs().chain([n.lasting])) }
+    pub fn lasting(&self) -> impl Iterator<Item = [u8; 16]> + '_ { self.list.iter().map(|n| n.lasting) }
+    pub fn temporary(&self) -> impl Iterator<Item = [u8; 16]> + '_ { self.list.iter().flat_map(|n| n.temp.addrs()) }
+    /// Another machine has temporary address `a`.
+    pub fn drop(&mut self, a: &[u8; 16]) { for n in self.list.iter_mut() { n.temp.drop(a); } }
 }
 
 fn be16(b: &[u8], at: usize) -> Option<u16> { Some(u16::from_be_bytes([*b.get(at)?, *b.get(at + 1)?])) }
@@ -329,7 +394,7 @@ mod tests {
         assert_eq!(a.mtu, Some(1500));
         assert_eq!(a.dns, alloc::vec![(parse_ip6("fec0::3").unwrap(), 3600)]);
         assert_eq!(a.router_mac, Some([0x52, 0x55, 0x0a, 0, 2, 2]));
-        let (addr, valid) = a.slaac(MAC).unwrap();
+        let (addr, valid) = a.slaac().map(|p| (with_prefix(&p.prefix, MAC), p.valid_s)).next().unwrap();
         assert_eq!(addr_str(&addr), "fec0::5054:ff:fe12:3456");
         assert_eq!(valid, 86400);
     }
@@ -354,12 +419,12 @@ mod tests {
     fn prefixes_not_to_use() {
         // Not autonomous, not /64, link-local, multicast, preferred past valid: no address.
         for (len, flags, pfx, valid, pref) in [(64u8, 0x80u8, "2001:db8::", 100u32, 50u32), (48, 0xc0, "2001:db8::", 100, 50), (64, 0xc0, "fe80::", 100, 50),
-                                               (64, 0xc0, "ff02::", 100, 50), (64, 0xc0, "2001:db8::", 100, 200), (64, 0xc0, "2001:db8::", 0, 0)] {
+                                               (64, 0xc0, "ff02::", 100, 50), (64, 0xc0, "2001:db8::", 100, 200)] {
             let mut o = alloc::vec![3u8, 4, len, flags];
             o.extend_from_slice(&valid.to_be_bytes()); o.extend_from_slice(&pref.to_be_bytes()); o.extend_from_slice(&[0; 4]);
             o.extend_from_slice(&parse_ip6(pfx).unwrap());
             let a = parse_advert(&advert(&o, 255, router_ll())).unwrap();
-            assert!(a.slaac(MAC).is_none(), "{} /{} {:x}", pfx, len, flags);
+            assert!(a.slaac().next().is_none(), "{} /{} {:x}", pfx, len, flags);
         }
     }
 
@@ -440,6 +505,46 @@ mod tests {
         for bad in [[0u8; 16], [2, 0, 0x5e, 0xff, 0xfe, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0], [0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x80, 0, 0, 0, 0, 0, 0, 0, 0]] {
             assert!(!Temporary::default().step(0, Some(lasting), || Some(bad)));
         }
+    }
+
+    #[test]
+    fn two_routers_and_their_networks() {
+        let (r1, r2) = ([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        let pfx = |n: u8| { let mut p = [0u8; 16]; p[..4].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8]); p[5] = n; p };
+        let ad = |router, lifetime_s, n: u8, valid_s, preferred_s| Advert { router, lifetime_s, prefixes: alloc::vec![Prefix { prefix: pfx(n), len: 64, on_link: true, autonomous: true, valid_s, preferred_s }], ..Advert::default() };
+        let mut seed = 7u8;
+        let mut rnd = || { seed += 1; Some([seed; 16]) };
+        let (l1, l2) = (with_prefix(&pfx(1), MAC), with_prefix(&pfx(2), MAC));
+        let mut n = Nets::default();
+        n.note(&ad(r1, 1800, 1, 86400, 14400), MAC, 0);
+        n.note(&ad(r2, 1800, 2, 86400, 14400), MAC, 10);
+        n.note(&ad(r2, 1800, 3, 86400, 14400), MAC, 10);
+        assert!(n.step(20, true, &mut rnd).is_empty());
+        // Both networks, a third has no room; the first router's come first, temporary before lasting.
+        assert_eq!((n.router(), n.lasting().collect::<Vec<_>>()), (Some(r1), alloc::vec![l1, l2]));
+        let all: Vec<_> = n.addrs().collect();
+        assert_eq!((all.len(), all[1], all[3]), (4, l1, l2));
+        assert!(all[0][..8] == l1[..8] && all[2][..8] == l2[..8]);
+        // The first router leaves: the second takes over and its network goes first; the addresses stay.
+        n.note(&Advert { router: r1, ..Advert::default() }, MAC, 1000);
+        n.step(1000, true, &mut rnd);
+        assert_eq!((n.router(), n.lasting().collect::<Vec<_>>(), n.addrs().count()), (Some(r2), alloc::vec![l2, l1], 4));
+        // Back again, it waits its turn; the second runs out in silence.
+        n.note(&ad(r1, 9000, 1, 86400, 14400), MAC, 2000);
+        n.step(2000, true, &mut rnd);
+        assert_eq!(n.router(), Some(r2));
+        n.step(1_801_000, true, &mut rnd);
+        assert_eq!(n.router(), Some(r1));
+        // A network withdrawn: not for new connections at once, gone after two hours and not sooner.
+        let t = 2_000_000;
+        n.note(&ad(r1, 9000, 1, 0, 0), MAC, t);
+        assert!(n.step(t, true, &mut rnd).is_empty());
+        assert_eq!(n.lasting().collect::<Vec<_>>(), [l2, l1]);
+        n.note(&ad(r1, 9000, 1, 0, 0), MAC, t + VALID_LEFT_MS - 1);
+        assert!(n.step(t + VALID_LEFT_MS - 1, true, &mut rnd).is_empty());
+        assert_eq!(n.step(t + VALID_LEFT_MS, true, &mut rnd), [l1]);
+        // A change every day never holds more than an interface does.
+        for day in 0..9u64 { n.note(&ad(r1, 9000, 1, u32::MAX, u32::MAX), MAC, day * TEMP_PREFERRED_MS); n.note(&ad(r2, 9000, 2, u32::MAX, u32::MAX), MAC, day * TEMP_PREFERRED_MS); n.step(day * TEMP_PREFERRED_MS, true, &mut rnd); assert!(n.addrs().count() <= 6); }
     }
 
     #[test]

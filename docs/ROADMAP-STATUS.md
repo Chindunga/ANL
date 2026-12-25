@@ -785,12 +785,14 @@ receiving goes on (a half-close). A send after the end is refused; before, it an
 - **Duplicate addresses** (RFC 4862): each address of the router's prefix is used only after no other machine on the
   link answered for a second that it has it. A taken temporary address is replaced (three tries). A claim on an
   address already in use changes nothing. The link-local address is not checked.
-- Tested in the `ipv6` suite against a router the test plays itself (`scripts/v6link.py`), which checks where the
+- **Several routers and networks:** an address, lasting and temporary, in each of up to two networks routers advertise
+  (what an interface has room for). The first router stays in use until it leaves or falls silent, then the next
+  takes over. Its networks come first for new connections. An advertisement cannot end an address sooner than two
+  hours ahead, since anyone on the link can send one.
+- Tested in the `ipv6` suite against routers the test plays itself (`scripts/v6link.py`), which checks where the
   questions and pings came from and claims the first temporary address.
 
-Not yet for IPv6:
-- DHCPv6;
-- prefixes from more than one router at a time.
+Not yet for IPv6: DHCPv6.
 
 ### TLS for programs
 
@@ -1267,7 +1269,7 @@ an AuraFS append read and rewrote the whole file, which it no longer does since 
 | Boot-time diagnostics | Done: `log` shows when each line was logged and ends with the time to the first frame and the five longest steps before it (QEMU `services`) |
 | Crash dumps with symbols | Done: crash reports and ELF core files (`/var/log/crash`) existed; `scripts/symbolize.py` turns a report's program offsets into function names from the build (QEMU `process` resolves `crash::main`). Source lines need a build with debug information |
 | Per-process CPU and memory statistics | Done earlier: `tasks` (CPU, CPU ms, pages per process; per-CPU load), the Task Manager |
-| Storage and network I/O statistics | Done: `sys` shows disk bytes and requests since boot and network packets; the Task Manager shows the rates. Not yet: per-process I/O |
+| Storage and network I/O statistics | Done: `sys` shows disk bytes and requests since boot and network packets; the Task Manager shows the rates. Per process (2026-12-25): `tasks io` and the Task Manager show the bytes each moved through open files and connections (a person sees their own, the admin all); what a shell call reads for a program is not counted |
 | IPC and scheduler tracing | Done: `ipc trace <pid>` (each IPC call to the log), system-call tracing (ABI 1.14), and a scheduler trace: the last 64 context switches, the latest 12 shown under `tasks` |
 | Driver health and restart history | Done: each user-mode driver keeps its last 8 events (start, restart, give-up, with uptime), shown in `drivers`; lifecycle states as before |
 | Exportable diagnostic reports | Done: `diag [to <file>]` gathers 19 read-only calls as plain text, without secrets (host test; QEMU `services`) |

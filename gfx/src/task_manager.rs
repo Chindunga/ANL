@@ -183,11 +183,12 @@ fn plot(cv: &mut Canvas, history: &[Sample], area: Rect, metric: usize, scale: f
     }
 }
 
-fn rate_label(value: u64) -> String {
-    if value >= 1024 * 1024 * 1024 { format!("{:.1} GiB/s", value as f32 / 1073741824.0) }
-    else if value >= 1024 * 1024 { format!("{:.1} MiB/s", value as f32 / 1048576.0) }
-    else if value >= 1024 { format!("{:.1} KiB/s", value as f32 / 1024.0) }
-    else { format!("{} B/s", value) }
+fn rate_label(value: u64) -> String { format!("{}/s", size_label(value)) }
+fn size_label(value: u64) -> String {
+    if value >= 1024 * 1024 * 1024 { format!("{:.1} GiB", value as f32 / 1073741824.0) }
+    else if value >= 1024 * 1024 { format!("{:.1} MiB", value as f32 / 1048576.0) }
+    else if value >= 1024 { format!("{:.1} KiB", value as f32 / 1024.0) }
+    else { format!("{} B", value) }
 }
 
 fn rate_scale(history: &[Sample]) -> f32 {
@@ -338,10 +339,14 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
     let start = page * l.capacity;
     if processes {
         let wide = l.w >= 650.0;
-        let cols = if wide { [0.0, 0.31, 0.44, 0.63, 0.80, 0.93] } else { [0.0, 0.37, 0.0, 0.54, 0.77, 0.0] };
-        for (i, label) in ["PROCESS", "PID", "OWNER", "STATE", "CPU MS", "PAGES"].into_iter().enumerate() {
-            if !wide && (i == 2 || i == 5) { continue; }
-            text(f, cv, PAD + 9.0 + (l.w - PAD * 2.0 - 18.0) * cols[i], l.start + 15.0, label, pal.ink2);
+        let full = l.w >= 820.0;
+        // Which columns show, by width, and where.
+        let cols: [Option<f32>; 8] = if full { [0.0, 0.20, 0.28, 0.42, 0.54, 0.65, 0.74, 0.87].map(Some) }
+            else if wide { [Some(0.0), Some(0.31), Some(0.44), Some(0.63), Some(0.80), Some(0.93), None, None] }
+            else { [Some(0.0), Some(0.37), None, Some(0.54), Some(0.77), None, None, None] };
+        for (i, label) in ["PROCESS", "PID", "OWNER", "STATE", "CPU MS", "PAGES", "FILES", "NETWORK"].into_iter().enumerate() {
+            let Some(at) = cols[i] else { continue };
+            text(f, cv, PAD + 9.0 + (l.w - PAD * 2.0 - 18.0) * at, l.start + 15.0, label, pal.ink2);
         }
         for (i, p) in s.snapshot.processes.iter().skip(start).take(l.capacity).enumerate() {
             let r = l.row(i);
@@ -349,9 +354,9 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
             cv.fill_rrect(r.x, r.y, r.w, r.h - 2.0, 7.0, if selected { tint } else { pal.surface2 }, 1.0);
             let name: String = p.name.chars().take(if wide { 16 } else { 13 }).collect();
             let owner: String = p.owner.chars().take(13).collect();
-            for (j, word) in [name, format!("{}", p.pid), owner, String::from(p.state), format!("{}", p.cpu_ms), format!("{}", p.pages)].into_iter().enumerate() {
-                if !wide && (j == 2 || j == 5) { continue; }
-                text(f, cv, r.x + 9.0 + (r.w - 18.0) * cols[j], r.y + 17.0, &word, pal.ink);
+            for (j, word) in [name, format!("{}", p.pid), owner, String::from(p.state), format!("{}", p.cpu_ms), format!("{}", p.pages), size_label(p.files), size_label(p.net)].into_iter().enumerate() {
+                let Some(at) = cols[j] else { continue };
+                text(f, cv, r.x + 9.0 + (r.w - 18.0) * at, r.y + 17.0, &word, pal.ink);
             }
         }
         let can_end = s.snapshot.processes.iter().any(|p| s.selected == Some(p.pid) && p.can_end);
@@ -421,7 +426,7 @@ mod tests {
         s.selected = Some(7);
         s.confirm = Some(7);
         let row = TaskRow { pid: 7, name: String::from("spin"), owner: String::from("alice"),
-            state: "Ready", cpu_ms: 0, pages: 1, can_end: true };
+            state: "Ready", cpu_ms: 0, pages: 1, files: 0, net: 0, can_end: true };
         s.sample(TaskSnapshot { processes: alloc::vec![row], ..TaskSnapshot::default() }, 0);
         assert_eq!(s.confirm, Some(7));
         for i in 1..=80 { s.sample(TaskSnapshot::default(), i * 1000); }

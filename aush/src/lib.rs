@@ -119,6 +119,8 @@ pub trait Host {
     /// Starts a program; `args` is its argument and environment block (see `sysabi::SPAWN_ARGS`).
     fn spawn(&mut self, _name: &str, _image: &[u8], _uid: u32, _user: &str, _args: &[u8]) -> Result<u32, String> { Err(String::from("this host cannot run programs")) }
     fn tasks(&self) -> Vec<String> { Vec::new() }
+    /// Bytes each process moved through open files and connections: the caller's own, or every one for the admin.
+    fn tasks_io(&self, _uid: u32, _admin: bool) -> Vec<String> { Vec::new() }
     /// Supervised system services and their state, for `services`.
     fn services(&self) -> Vec<String> { Vec::new() }
     /// Admin control of the service manager: `start`, `stop` or `restart` a unit, or `reload` initd itself.
@@ -1795,7 +1797,11 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 }
             }
             TASKS => {
-                let t = self.host.tasks();
+                let t = match a.first().copied() {
+                    None => self.host.tasks(),
+                    Some("io") => self.host.tasks_io(self.me.uid, self.me.admin),
+                    _ => { out.push(err(name, "usage: tasks [io]")); return; }
+                };
                 if t.is_empty() { out.push(err(name, "no scheduler on this host")); } else { out.extend(t); }
             }
             END => {

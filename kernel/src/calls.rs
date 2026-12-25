@@ -63,7 +63,9 @@ pub(crate) fn net_call(s: &mut Sess, pid: u32, id: u8, args: &[&str]) -> (String
         }
         sysabi::CALL_NET_RECV => {
             let (Some(sid), Some(max)) = (num(a(0)), num(a(1))) else { return (net_err(Errno::Inval, "bad connection id or size"), Vec::new()) };
-            match n.sock_recv(pid, sid, max as usize) {
+            let got = n.sock_recv(pid, sid, max as usize);
+            if let Ok((_, d, _)) = &got { proc::add_io(pid, proc::Io::NetIn, d.len()); }
+            match got {
                 // A connection taken by a listener: its id and peer are the answer's bytes.
                 Ok(("accepted", _, Some(x))) => (format!("ok {} accepted", x.len()), x.into_bytes()),
                 Ok((st, d, Some(from))) => (format!("ok {} {} {}", d.len(), st, from), d),
@@ -128,7 +130,9 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         // logd and devd write only files they opened, and they can open only their own (see `own_files`).
         let acc = if !own_files(&req).is_empty() { con.s.accounts.iter().find(|a| a.admin) } else { con.s.accounts.iter().find(|a| a.uid == req.uid) };
         let Some(acc) = acc.cloned() else { proc::answer_call(&req, b"\0\x03call: unknown account"); return Vec::new(); };
-        let line = con.s.file_write(&mut con.files, req.pid, &fid, bytes).unwrap_or_else(|e| e);
+        let done = con.s.file_write(&mut con.files, req.pid, &fid, bytes);
+        if done.is_ok() { proc::add_io(req.pid, proc::Io::FileWrite, bytes.len()); }
+        let line = done.unwrap_or_else(|e| e);
         let body = format!("{}\n{}\n{}\n{}\0{}\n", con.s.cwd, acc.name, acc.home, if acc.admin { 1 } else { 0 }, line);
         proc::answer_call(&req, body.as_bytes());
         return Vec::new();
@@ -143,7 +147,7 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
             (false, _, _) => net_err(proc::sysabi::Errno::Perm, "this program's filter has no network calls"),
             (_, None, _) => net_err(proc::sysabi::Errno::Inval, "bad connection id"),
             (_, _, None) => net_err(proc::sysabi::Errno::Pipe, "no network adapter"),
-            (true, Some(sid), Some(n)) => match n.sock_send(req.pid, sid, bytes) { Ok(k) => format!("ok {}", k), Err((e, m)) => net_err(e, &m) },
+            (true, Some(sid), Some(n)) => match n.sock_send(req.pid, sid, bytes) { Ok(k) => { proc::add_io(req.pid, proc::Io::NetOut, k); format!("ok {}", k) } Err((e, m)) => net_err(e, &m) },
         };
         let body = format!("{}\n{}\n{}\n{}\0{}\n", con.s.cwd, acc.name, acc.home, if acc.admin { 1 } else { 0 }, line);
         proc::answer_call(&req, body.as_bytes());
@@ -368,7 +372,11 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         let a = |i: usize| args.get(i).copied().unwrap_or("");
         let (line, bytes) = match id {
             sysabi::CALL_OPEN => (con.s.file_open(&mut con.files, req.pid, a(0), a(1)).unwrap_or_else(|e| e), Vec::new()),
-            sysabi::CALL_FREAD => con.s.file_read(&mut con.files, req.pid, a(0), a(1), a(2)).unwrap_or_else(|e| (e, Vec::new())),
+            sysabi::CALL_FREAD => {
+                let got = con.s.file_read(&mut con.files, req.pid, a(0), a(1), a(2)).unwrap_or_else(|e| (e, Vec::new()));
+                proc::add_io(req.pid, proc::Io::FileRead, got.1.len());
+                got
+            }
             sysabi::CALL_LIST => con.s.file_list(a(0)).unwrap_or_else(|e| (e, Vec::new())),
             sysabi::CALL_STAT => con.s.file_stat(a(0)).unwrap_or_else(|e| (e, Vec::new())),
             _ => {

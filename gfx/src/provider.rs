@@ -82,6 +82,9 @@ pub struct TaskRow {
     pub state: &'static str,
     pub cpu_ms: u64,
     pub pages: u64,
+    /// Bytes read and written through open files, and moved over network connections.
+    pub files: u64,
+    pub net: u64,
     pub can_end: bool,
 }
 

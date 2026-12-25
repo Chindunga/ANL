@@ -178,6 +178,8 @@ struct Task {
     reach: Vec<Reach>,
     /// When the pending `call` was made (ticks), for the IO scheduler.
     call_at: u64,
+    /// Bytes a process moved with its data calls (`Io`); on the group leader.
+    io: [u64; 4],
 }
 
 /// What a signal frame on the user stack holds: the whole saved frame.
@@ -360,7 +362,7 @@ fn text(b: &[u8; 16]) -> String { String::from_utf8_lossy(&b[..b.iter().position
 
 fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
     Task { pid, uid, name: fixed(name), user: fixed(user), ruid: uid, suid: uid, ruser: fixed(user), suser: fixed(user), state: State::Ready, rsp: 0, cr3: paging::kernel_root(), kstack_top: 0,
-        kstack: None, space: None, thread: false, out: [0; OUT], head: 0, tail: 0, ticks: 0, part: 0, started: TICKS.load(Ordering::Relaxed), code: 0,
+        kstack: None, space: None, thread: false, out: [0; OUT], head: 0, tail: 0, ticks: 0, part: 0, io: [0; 4], started: TICKS.load(Ordering::Relaxed), code: 0,
         fault: (0, 0, 0), fault_ctx: (0, 0), fault_regs: [0; 15], image: (0, 0, 0), on: NONE, pin: NONE, last: NONE, idle: false, req: (0, 0, 0, 0), taken: false, died: 0, declared: 0,
         nice: 0, vrun: 0, boost: 0, app: false, appname: [0; 16],
         parent: 0, group: pid, prio: 1, wait: 0, cpu_limit: 0, tls: 0, svc: 0, hbase: 0, mem_limit: 0, req2: (0, 0), nowait: 0, guard: false, pagein: 0, pwait: (0, 0, 0),
@@ -1010,6 +1012,36 @@ pub fn answer_call(req: &CallReq, data: &[u8]) {
     if !deliver_async(&tgt, &msg) { without_interrupts(|| AIO_RETRY.lock().push((tgt, msg))); }
 }
 
+/// What a process moved with its data calls: open files (`CALL_FREAD`, `CALL_FWRITE`) and network connections.
+#[derive(Clone, Copy)]
+pub enum Io { FileRead = 0, FileWrite = 1, NetIn = 2, NetOut = 3 }
+/// Counts `n` bytes for the process `pid` belongs to.
+pub fn add_io(pid: u32, kind: Io, n: usize) {
+    if n == 0 { return; }
+    without_interrupts(|| {
+        let mut lock = SCHED.lock();
+        let s = &mut *lock;
+        let Some(group) = find(&mut s.tasks, pid).map(|t| t.group) else { return };
+        if let Some(t) = find(&mut s.tasks, group) { let c = &mut t.io[kind as usize]; *c = c.saturating_add(n as u64); }
+    });
+}
+/// `tasks io`: who moved how much, the most first; a person sees their own processes, the admin every one.
+pub fn io_list(uid: u32, admin: bool) -> Vec<String> {
+    let mut rows: Vec<(u32, [u8; 16], [u8; 16], [u64; 4])> = without_interrupts(|| {
+        let s = SCHED.lock();
+        s.tasks.iter().flatten().filter(|t| !t.idle && !t.thread && t.state != State::Dead && (admin || t.uid == uid) && t.io != [0; 4])
+            .map(|t| (t.pid, t.user, t.name, t.io)).collect()
+    });
+    rows.sort_by_key(|r| core::cmp::Reverse(r.3.iter().fold(0u64, |a, b| a.saturating_add(*b))));
+    let mut v = alloc::vec![String::from("\u{5}  PID  USER       FILE READ  FILE WRITE  NET IN     NET OUT    NAME")];
+    if rows.is_empty() { v.push(String::from("\u{2}  no process moved bytes through an open file or a connection")); }
+    let h = |n: u64| aush::human(n);
+    for (pid, user, name, io) in rows {
+        v.push(format!("  {:>3}  {:<9}  {:<9}  {:<10}  {:<9}  {:<9}  {}", pid, text(&user), h(io[0]), h(io[1]), h(io[2]), h(io[3]), text(&name)));
+    }
+    v
+}
+
 /// The handle group of a live process.
 pub fn group_of(pid: u32) -> Option<u32> {
     without_interrupts(|| { let mut lock = SCHED.lock(); let s = &mut *lock; find(&mut s.tasks, pid).filter(|t| t.state != State::Dead).map(|t| t.group) })
@@ -1444,6 +1476,7 @@ pub fn task_snapshot(uid: u32, admin: bool, shell: u32) -> aurora_gfx::provider:
                     State::Input => "Input", State::Paging(_) | State::MsgWait(_) | State::Futex(_) | State::ChanWait(_) | State::WaitChild(_) => "Waiting", State::Call => "In call", State::Driver | State::Grow => "Setup", State::Dead => "Ending",
                 },
                 cpu_ms: t.ticks.saturating_mul(10), pages: t.own(&s.spaces).map(|p| p.pages() as u64).unwrap_or(0),
+                files: t.io[0].saturating_add(t.io[1]), net: t.io[2].saturating_add(t.io[3]),
                 can_end: task_control(t, shell),
             }).collect();
         (cpu, workers, rows)

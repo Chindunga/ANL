@@ -81,7 +81,7 @@ fn ip_str(a: &[u8; 4]) -> String { format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]
 /// `ra` keeps the last IPv6 router advertisement seen, `claims` the last neighbour messages: smoltcp passes them by,
 /// netd reads them itself.
 /// `radio` is the Wi-Fi station, once a scan or join has turned it on.
-struct Rings { rx: *mut u8, tx: *mut u8, tx_full: u64, ra: Option<Vec<u8>>, claims: Vec<Vec<u8>>, radio: Option<Radio> }
+struct Rings { rx: *mut u8, tx: *mut u8, tx_full: u64, /** Router advertisements not read yet. */ ra: Vec<Vec<u8>>, claims: Vec<Vec<u8>>, radio: Option<Radio> }
 
 impl Rings {
     fn slot(base: *mut u8, i: u32) -> *mut u8 { unsafe { base.add((i as usize % ipc::SLOTS) * ipc::SLOT_BYTES) } }
@@ -101,7 +101,7 @@ impl Rings {
             let ours = flag == ipc::SLOT_ADMITTED || (flag == ipc::SLOT_WIRE && !self.on_air());
             if let Some(f) = frame.as_ref().filter(|f| ours && f.len() > 54 && f[12..14] == [0x86, 0xdd] && f[20] == 58) {
                 match f[54] {
-                    134 => self.ra = Some(f.clone()),
+                    134 if self.ra.len() < 8 => self.ra.push(f.clone()),
                     135 | 136 if self.claims.len() < 32 => self.claims.push(f.clone()),
                     _ => {}
                 }
@@ -227,13 +227,11 @@ struct Net {
     vpn: Option<Vpn>,
     apps: Vec<AppSock>,
     next_sock: u32,
-    /// IPv6: the adapter's MAC, the link-local address, the address made from a router's prefix (and when it
-    /// ends), the default router, and the router solicitations sent.
+    /// IPv6: the adapter's MAC, the link-local address, the networks and routers of the link with this machine's
+    /// addresses, the router the default route goes to, and the router solicitations sent.
     mac: [u8; 6],
     ll6: [u8; 16],
-    ip6: Option<([u8; 16], u64)>,
-    /// The addresses connections of this machine come from (RFC 8981).
-    temp6: ndp::Temporary,
+    nets6: ndp::Nets,
     /// Which of these another machine does not have (RFC 4862 duplicate address detection).
     checks6: ndp::Checks,
     router6: Option<[u8; 16]>,
@@ -777,12 +775,14 @@ impl Net {
     }
 
     // ------------------------------------------------------------ IPv6 (SLAAC; smoltcp does neighbour discovery)
-    /// The addresses of the router's prefix that may be used, the one for new connections first.
-    fn usable6(&self) -> impl Iterator<Item = Addr> + '_ { self.temp6.addrs().chain(self.ip6.map(|x| x.0)).filter(|a| self.checks6.usable(a)) }
+    /// The addresses made from the routers' prefixes that may be used, the one for new connections first.
+    fn usable6(&self) -> impl Iterator<Item = Addr> + '_ { self.nets6.addrs().filter(|a| self.checks6.usable(a)) }
 
+    /// Gives the interface the addresses in use, if they changed.
     fn v6_addrs(&mut self) {
         // smoltcp takes the first of equally good addresses for a new connection: the newest temporary one.
         let six: Vec<Addr> = self.usable6().chain([self.ll6]).collect();
+        if self.iface.ip_addrs().iter().filter_map(|c| match c.address() { IpAddress::Ipv6(a) => Some(a.octets()), _ => None }).eq(six.iter().copied()) { return; }
         self.iface.update_ip_addrs(|a| {
             a.retain(|c| matches!(c, IpCidr::Ipv4(_)));
             for x in six { let _ = a.push(IpCidr::new(IpAddress::Ipv6(Ipv6Address::from(x)), 64)); }
@@ -793,22 +793,14 @@ impl Net {
     /// the end of the address's valid lifetime.
     fn v6_step(&mut self) {
         let t = uptime_ms();
-        if let Some(f) = self.rings.ra.take() {
-            if let Some(a) = ndp::parse_advert(&f) {
-                if !self.ra_seen { self.event(format!("ipv6: router {} advertised (lifetime {} s)", addr_str(&a.router), a.lifetime_s)); }
-                self.ra_seen = true;
-                if let Some((addr, valid)) = a.slaac(self.mac) {
-                    self.ip6 = Some((addr, t + valid as u64 * 1000));
-                }
-                if ndp::note_dns(&mut self.dns6, &a, t) { self.dns6_changed(); }
-                if a.lifetime_s > 0 && self.router6 != Some(a.router) {
-                    let _ = self.iface.routes_mut().add_default_ipv6_route(Ipv6Address::from(a.router));
-                    self.router6 = Some(a.router);
-                } else if a.lifetime_s == 0 && self.router6 == Some(a.router) {
-                    self.iface.routes_mut().remove_default_ipv6_route();
-                    self.router6 = None;
-                }
+        for f in core::mem::take(&mut self.rings.ra) {
+            let Some(a) = ndp::parse_advert(&f) else { continue };
+            if !self.ra_seen || (a.lifetime_s > 0 && !self.nets6.routers().any(|r| r == a.router)) {
+                self.event(format!("ipv6: router {} advertised (lifetime {} s)", addr_str(&a.router), a.lifetime_s));
             }
+            self.ra_seen = true;
+            self.nets6.note(&a, self.mac, t);
+            if ndp::note_dns(&mut self.dns6, &a, t) { self.dns6_changed(); }
         }
         if !self.ra_seen && self.rs_sent < 3 && t >= self.rs_at + 4000 {
             let f = ndp::router_solicitation(self.mac, &self.ll6);
@@ -816,27 +808,34 @@ impl Net {
             self.rs_sent += 1;
             self.rs_at = t;
         }
-        if let Some((a, until)) = self.ip6 { if t > until { self.ip6 = None; self.event(format!("ipv6: address {} expired", addr_str(&a))); } }
         if ndp::note_dns(&mut self.dns6, &ndp::Advert::default(), t) { self.dns6_changed(); }
         // After three that others had, none is made until the next network (RFC 8981 3.4).
-        if self.checks6.taken() < 3 { self.temp6.step(t, self.ip6.map(|x| x.0), || { let mut r = [0u8; 16]; random(&mut r).ok().map(|_| r) }); }
+        let ended = self.nets6.step(t, self.checks6.taken() < 3, || { let mut r = [0u8; 16]; random(&mut r).ok().map(|_| r) });
+        for a in ended { self.event(format!("ipv6: address {} expired", addr_str(&a))); }
+        if self.router6 != self.nets6.router() {
+            let old = core::mem::replace(&mut self.router6, self.nets6.router());
+            match self.router6 {
+                Some(r) => {
+                    let _ = self.iface.routes_mut().add_default_ipv6_route(Ipv6Address::from(r));
+                    if let Some(o) = old { self.event(format!("ipv6: router {} is gone; {} is used now", addr_str(&o), addr_str(&r))); }
+                }
+                None => { self.iface.routes_mut().remove_default_ipv6_route(); self.event(String::from("ipv6: no router any more")); }
+            }
+        }
         // Each address is used once no other machine on the link says it has it.
-        let had = self.usable6().count();
-        let all: Vec<Addr> = self.temp6.addrs().chain(self.ip6.map(|x| x.0)).collect();
+        let all: Vec<Addr> = self.nets6.addrs().collect();
         for a in self.checks6.want(&all, t) { let f = ndp::probe(self.mac, &a); self.rings.send_link(&f); }
-        let mut changed = self.usable6().count() != had;
         for f in core::mem::take(&mut self.rings.claims) {
             if let Some(ndp::Checked::Taken(a)) = ndp::claimed(&f, self.mac).and_then(|a| self.checks6.claim(&a)) {
-                self.temp6.drop(&a);
+                self.nets6.drop(&a);
                 self.event(format!("ipv6: another machine has the address {}; it is not used here", addr_str(&a)));
             }
         }
         while let Some(ndp::Checked::Free(a)) = self.checks6.free(t) {
-            changed = true;
-            if self.ip6.is_some_and(|x| x.0 == a) { self.event(format!("ipv6: address {}/64 from the router's prefix", addr_str(&a))); }
+            if self.nets6.lasting().any(|x| x == a) { self.event(format!("ipv6: address {}/64 from the router's prefix", addr_str(&a))); }
             else { self.event(format!("ipv6: connections from here use the temporary address {}", addr_str(&a))); }
         }
-        if changed || self.iface.ip_addrs().iter().filter(|c| matches!(c, IpCidr::Ipv6(_))).count() != self.usable6().count() + 1 { self.v6_addrs(); }
+        self.v6_addrs();
     }
 
     fn dns6_changed(&mut self) {
@@ -846,17 +845,21 @@ impl Net {
 
     /// The IPv6 state for `net` (`ipc::OP_V6`).
     fn v6_text(&self) -> Vec<u8> {
+        let list = |l: Vec<Addr>| l.iter().map(addr_str).collect::<Vec<_>>().join(", ");
         let mut t = format!("{}\n", addr_str(&self.ll6));
-        t.push_str(&format!("{}\n", self.ip6.filter(|x| self.checks6.usable(&x.0)).map(|x| addr_str(&x.0)).unwrap_or_default()));
+        t.push_str(&format!("{}\n", list(self.nets6.lasting().filter(|a| self.checks6.usable(a)).collect())));
         t.push_str(&format!("{}\n", self.router6.map(|r| addr_str(&r)).unwrap_or_default()));
-        t.push_str(&format!("{}\n", self.temp6.addrs().find(|a| self.checks6.usable(a)).map(|a| addr_str(&a)).unwrap_or_default()));
+        t.push_str(&format!("{}\n", list(self.nets6.temporary().filter(|a| self.checks6.usable(a)).collect())));
         t.push_str(&format!("{}\n", self.resolvers().iter().filter(|r| as_v4(&r.0).is_none()).map(|r| addr_str(&r.0)).collect::<Vec<_>>().join(", ")));
         t.push_str(&format!("{}\n", self.dns_from.map(|a| addr_str(&a)).unwrap_or_default()));
         t.into_bytes()
     }
 
     fn ping6(&mut self, dst: [u8; 16], seq: u16) -> Option<u64> {
-        let src = if ndp::is_link_local(&dst) { self.ll6 } else { self.usable6().next()? };
+        let src = if ndp::is_link_local(&dst) { self.ll6 } else {
+            // The address in the destination's own network, else the first.
+            self.usable6().find(|a| a[..8] == dst[..8]).or_else(|| self.usable6().next())?
+        };
         let (s6, d6) = (Ipv6Address::from(src), Ipv6Address::from(dst));
         let mk = || icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 4], vec![0u8; 1024]);
         let h = self.sockets.add(icmp::Socket::new(mk(), mk()));
@@ -1378,7 +1381,7 @@ extern "C" fn run() -> ! {
     put!(magic, ipc::MAGIC);
     Line::new().s("netd: ctl ").h(ctl() as u64).say();
 
-    let mut rings = Rings { rx, tx, tx_full: 0, ra: None, claims: Vec::new(), radio: None };
+    let mut rings = Rings { rx, tx, tx_full: 0, ra: Vec::new(), claims: Vec::new(), radio: None };
     let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
     cfg.random_seed = seed;
     let iface = Interface::new(cfg, &mut Phy(&mut rings), now());
@@ -1386,7 +1389,7 @@ extern "C" fn run() -> ! {
     let dhcp = sockets.add(dhcpv4::Socket::new());
     let mut net = Net { rings, iface, sockets, dhcp: Some(dhcp), dns: Vec::new(), dns_manual: None, dns6: Vec::new(), dns_from: None, rng: seed | 1, ip: [0; 4], dns_cache: Vec::new(), dns_hits: 0, dns_misses: 0,
         next_port: 49152 + (seed as u16 & 0x3FFF), serve: None, lines: alloc::collections::VecDeque::new(), fetch_base: fetch, fetch_seq: 0, vpn: None,
-        apps: Vec::new(), next_sock: 1, mac, ll6: ndp::link_local(mac), ip6: None, temp6: ndp::Temporary::default(), checks6: ndp::Checks::default(), router6: None, rs_sent: 0, rs_at: 0, ra_seen: false };
+        apps: Vec::new(), next_sock: 1, mac, ll6: ndp::link_local(mac), nets6: ndp::Nets::default(), checks6: ndp::Checks::default(), router6: None, rs_sent: 0, rs_at: 0, ra_seen: false };
     net.v6_addrs();
     put!(state, ipc::STATE_READY);
     loop {
@@ -1483,11 +1486,11 @@ impl Net {
     /// The link under the stack changed (joined or left a network): a fresh DHCP lease and IPv6 addresses on the
     /// new one.
     fn relink(&mut self) {
-        (self.ip6, self.router6, self.ra_seen, self.rs_sent, self.rs_at) = (None, None, false, 0, 0);
+        (self.router6, self.ra_seen, self.rs_sent, self.rs_at) = (None, false, 0, 0);
         self.dns6.clear();
-        self.temp6 = ndp::Temporary::default();
+        self.nets6 = ndp::Nets::default();
         self.checks6 = ndp::Checks::default();
-        self.rings.ra = None;
+        self.rings.ra.clear();
         self.rings.claims.clear();
         self.iface.routes_mut().remove_default_ipv6_route();
         self.v6_addrs();

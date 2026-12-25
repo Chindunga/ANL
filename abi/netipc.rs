@@ -124,9 +124,9 @@ pub const SET_KEEPALIVE: u64 = 3;
 pub const SET_TIMEOUT: u64 = 4;
 /// `OP_PING6`: payload = the IPv6 address (16 bytes), b = sequence number. Answer: a = milliseconds.
 pub const OP_PING6: u32 = 15;
-/// `OP_V6`: answer a = 1 with an address made from a router's prefix; payload = link-local address, that
-/// address, the default router, the temporary address new connections come from, the IPv6 resolvers (`, ` between
-/// them) and the resolver that answered last, one a line (empty when there is none).
+/// `OP_V6`: answer a = 1 with an address made from a router's prefix; payload = link-local address, those
+/// addresses, the default router, the temporary addresses (the one for new connections first), the IPv6 resolvers
+/// (`, ` between several) and the resolver that answered last, one a line (empty when there is none).
 pub const OP_V6: u32 = 16;
 /// `OP_DNS_SERVER`: a = the resolver's IPv4 address (0: back to those DHCP named), or the payload its IPv6 one (16 bytes), b = its port (0: 53).
 /// Answer: a line saying which resolvers are asked. Empties the cache.

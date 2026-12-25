@@ -247,6 +247,7 @@ impl Host for Kernel {
         if self.jobs.len() < 64 { self.jobs.push(pid); }
         Ok(pid)
     }
+    fn tasks_io(&self, uid: u32, admin: bool) -> Vec<String> { proc::io_list(uid, admin) }
     fn tasks(&self) -> Vec<String> {
         let mut v = proc::list();
         v.push(format!("{}Rights (what the kernel lets each process do)", aurora_gfx::provider::style::HEAD));

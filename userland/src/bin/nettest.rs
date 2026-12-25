@@ -82,10 +82,7 @@ fn upload(total: usize) -> i32 {
     let mut ready = [none; 1];
     let mut head = [0u8; 32];
     let mut b = [0u8; 20];
-    let mut at = b.len();
-    let mut v = total;
-    loop { at -= 1; b[at] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
-    let n = &b[at..];
+    let n = dec_of(total, &mut b);
     head[..7].copy_from_slice(b"UPLOAD ");
     head[7..7 + n.len()].copy_from_slice(n);
     head[7 + n.len()] = b'\n';
@@ -280,6 +277,12 @@ fn wait() -> i32 {
     0
 }
 
+fn dec_of(mut v: usize, b: &mut [u8; 20]) -> &[u8] {
+    let mut at = b.len();
+    loop { at -= 1; b[at] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+    &b[at..]
+}
+
 /// Options and the half-close (ABI 1.28). The sink answers `UPLOAD end` once it sees the end of what is sent, so an
 /// answer shows that the end went out and that receiving went on after it.
 fn options() -> i32 {
@@ -292,7 +295,8 @@ fn options() -> i32 {
             let sent = [&b"UPLOAD end\n"[..], &[pattern(0), pattern(1), pattern(2)], &[pattern(3), pattern(4)]].iter().all(|p| net_send(c, p) == Ok(p.len()));
             ok("small pieces are sent", sent);
             // Longer than the time-out with nothing to say: the far end answers the keep-alives, and the connection stays.
-            sleep(5000);
+            // (The test asks `tasks io` meanwhile: 16 bytes sent.)
+            sleep(8000);
             let mut b = [0u8; 128];
             ok("a quiet connection stays open past its time-out", net_recv(c, &mut b) == Ok((0, NetState::Open)));
             ok("finishing is taken", net_set(c, NetSet::Finish).is_ok());
@@ -309,14 +313,14 @@ fn options() -> i32 {
             ok("a closed connection takes no options", net_set(c, NetSet::NoDelay(true)) == Err(Errno::BadF));
         }
     }
-    // Nobody answers at this address (it is for documentation): the time-out set here ends the attempt, not the 10 s.
-    if let Ok(c) = net_open("tcp", "192.0.2.1", 9) {
+    // No machine has this address: the time-out set here ends the attempt, not the 10 s.
+    if let Ok(c) = net_open("tcp", "10.0.2.99", 9) {
         let t0 = uptime_ms();
         let set = net_set(c, NetSet::Timeout(1)).is_ok();
         while uptime_ms() - t0 < 9000 && matches!(net_recv(c, &mut [0; 8]), Ok((_, NetState::Opening))) { sleep(50); }
         let took = uptime_ms() - t0;
         Line::new().s("nettest: an attempt without an answer ended after ").u(took).s(" ms").say();
-        ok("a shorter time-out ends an attempt", set && took < 8000);
+        ok("a shorter time-out ends an attempt", set && (900..8000).contains(&took));
         let _ = net_close(c);
     }
     if let Ok(c) = net_open("udp", "10.0.2.2", 7777) { ok("a UDP connection takes no options", net_set(c, NetSet::NoDelay(true)) == Err(Errno::Inval)); let _ = net_close(c); }

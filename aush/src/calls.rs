@@ -211,7 +211,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: SYS,     name: "sys",     args: "",                about: "kernel, CPU, display and disk",           alias: "uname" },
     CallDef { id: SYSCALLS, name: "syscalls", args: "[class]",        about: "kernel system-call table: numbers, arguments, errors", alias: "" },
     CallDef { id: TAG,     name: "tag",     args: "<path> [name [value|-]]", about: "extended attributes: list, read, set or remove (-)", alias: "xattr" },
-    CallDef { id: TASKS,   name: "tasks",   args: "",                about: "running processes",                       alias: "ps" },
+    CallDef { id: TASKS,   name: "tasks",   args: "[io]",            about: "running processes, or the bytes each moved", alias: "ps" },
     CallDef { id: THEME,   name: "theme",   args: "[light|dark | effects <name> on|off]", about: "window appearance: light or dark; shadows, blur, animations",        alias: "appearance" },
     CallDef { id: TIME,    name: "time",    args: "",                about: "local date and time",                     alias: "date" },
     CallDef { id: TREE,    name: "tree",    args: "[folder]",        about: "folder tree",                             alias: "" },
