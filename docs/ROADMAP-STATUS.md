@@ -320,7 +320,9 @@ Found:
   flushes hid this; a drive that ignores one would not. Journal headers now also hold a CRC-32C (AURAFS.md).
 - One of the five flushes of every save was not needed. The new data and the staged journal blocks now share one.
 
-Not yet: concurrent access.
+Several programs at once (2026-12-25, `fsrace` in the QEMU `storage` suite): four copies of one program replace, read, move
+and remove the same four files and add to one log. A reader sees one whole write or none, every record added is in the
+log once and in order, and the volume checks clean afterwards. No fault found.
 
 
 Since 2026-12-22 ([FILESYSTEMS.md](FILESYSTEMS.md)):

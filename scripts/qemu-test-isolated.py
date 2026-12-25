@@ -2965,6 +2965,10 @@ def storage_smoke():
         print(f"  trim: {m.group(1)} blocks discarded; image holds {before // 1024} KiB before, {after // 1024} KiB after")
         if before - after < 512 * 1024: failures.append(f"trim gave back only {(before - after) // 1024} KiB of the image")
         if re.search(r"out: /media/aurora-data", log()[n:]): failures.append("a FAT volume was offered for trim")
+        # Four programs at once on the same files, while the desktop works; then the volume is checked.
+        n = q.mark(); q.run("run fsrace"); require(r"fsrace: done", n, 240)
+        for pat in ["four copies worked in one folder without an error", "they read files the others had written", "every record added is in the log once, whole and in order", "each file left is one whole write"]:
+            if not re.search(r"fsrace: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"fsrace: {pat}: " + "; ".join(re.findall(r"fsrace: copy [^\n]*", log()[n:])[:3]))
         q.run("check", r"out: [^\n]*clean: no errors")
         q.run("put ~/after-trim.txt still writable", r"out: wrote")
         q.run("read ~/after-trim.txt", r"out: still writable")

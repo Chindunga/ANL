@@ -2,6 +2,7 @@
 
 ## Unreleased (after 0.11.0)
 
+- Storage: a test of several programs working on the same files at once (`fsrace`).
 - Network: DHCPv6 for addresses and DNS servers, where an IPv6 router says a server gives them out. `net` shows the address.
 - Network: downloads are two to three times as fast (3.3 to 5.5 MB/s in QEMU): `net_recv` takes 16 KB a call when the program's buffer has room for it, not 4.
 - Network: a receive whose answer buffer is smaller than what arrived takes only what fits. The rest was dropped from the middle of the connection. `NET_RECV_ROOM` in the ABI.
