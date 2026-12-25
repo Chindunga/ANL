@@ -6,7 +6,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use aurafs::BlockDevice;
-use aurora_gfx::{intl::zones::Zone, provider::Health};
+use aurora_gfx::{intl::zones::Zone, provider::{Health, UpdateNote}};
 
 /// Less free space than this share of the disk (percent) needs a look, less than `FULL_PCT` is a problem.
 const LOW_PCT: u64 = 15;
@@ -43,8 +43,9 @@ pub fn storage(free: u64, total: u64) -> Health {
 }
 
 /// Installed apps with a newer version in the catalogue.
-pub fn updates(pending: &[String], installed: usize) -> Health {
+pub fn updates(pending: &[String], installed: usize, server: Option<UpdateNote>) -> Health {
     match pending.len() {
+        0 if server.as_ref().is_some_and(|s| s.trouble) => { let s = server.unwrap_or_default(); row("Updates", 1, format!("{}: {}", s.server, s.state), "Run `pkg check` to have the server asked again") }
         0 => row("Updates", 0, format!("{} installed app(s) up to date", installed), ""),
         n => row("Updates", 1, format!("{} update(s) ready: {}", n, pending.join(", ")), "Open Software and choose Update, or run `pkg update`"),
     }
@@ -75,7 +76,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         alloc::vec![
             network(&net),
             storage(u.free_blocks * bs, u.blocks * bs),
-            updates(&pending, installed),
+            updates(&pending, installed, self.update_note()),
             backups(configured, unlocked, connected, every, last, self.host.epoch(), self.host.zone()),
         ]
     }
@@ -112,8 +113,10 @@ mod tests {
 
     #[test]
     fn updates_and_backups_explain_what_to_do() {
-        assert_eq!(updates(&[], 3).level, 0);
-        let u = updates(&[String::from("notes")], 3);
+        assert_eq!(updates(&[], 3, None).level, 0);
+        let gone = |trouble| Some(UpdateNote { server: "here".into(), state: "no answer".into(), trouble });
+        assert_eq!((updates(&[], 3, gone(false)).level, updates(&[], 3, gone(true)).state.as_str()), (0, "here: no answer"));
+        let u = updates(&[String::from("notes")], 3, gone(true));
         assert!(u.state.contains("notes") && u.fix.contains("pkg update"));
         assert!(backups(false, false, false, 0, 0, 0, Zone::fixed(0)).fix.contains("backup to"));
         assert_eq!(backups(true, true, false, 60, 100, 200, Zone::fixed(0)).level, 2);

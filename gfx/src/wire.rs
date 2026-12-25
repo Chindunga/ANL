@@ -124,7 +124,8 @@ record!(HardwareSnapshot { cpu_model, pci_functions, usb_devices, audio_ready, e
 record!(TaskSnapshot { system_cpu, ram_used, ram_total, disk_busy, disk_rates, gpu_busy, hardware, worker_cpu, workers, heap_used, heap_total, processes });
 record!(ServiceRow { name, state, note, own });
 record!(PermRow { name, title, group, note, version, declared, user, allow, deny, running, locked });
-record!(PkgRow { name, title, summary, version, tool, perms, requires, installed, update, source, signer, previous });
+record!(PkgRow { name, title, summary, version, tool, perms, requires, installed, update, source, signer, previous, away, coming });
+record!(UpdateNote { server, state, trouble });
 record!(PromptReq { app, perm, what });
 record!(ElevateReq { program, pid, user, reason });
 record!(Run { lines, effects });
@@ -330,6 +331,8 @@ calls! {
     57 mut start_app(app: &str => String, file: &str => String) -> Result<(), String>;
     58 mut config() -> Vec<(String, String)>;
     59 mut config_set(key: &str => String, value: &str => String) -> Result<String, String>;
+    60 mut update_note() -> Option<UpdateNote>;
+    61 mut updates_check() -> Result<(), String>;
 }
 
 /// The command words whose arguments the Terminal never echoes or keeps (PINs, passphrases). A private

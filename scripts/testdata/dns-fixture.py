@@ -4,6 +4,7 @@
 - big.aurora.invalid has 40 A records: over UDP the answer is cut (TC set, no records), over TCP it is whole
   (RFC 7766).
 - peer.aurora.invalid is 10.0.2.2, the WireGuard peer of the `vpn` suite.
+- aurora-test.invalid is 10.0.2.2, the name in the test certificates (`updates` suite).
 - flaky.aurora.invalid has A 10.0.2.2 with a TTL of 2 s, answered once; later questions for it get no answer,
   so the resolver must use its expired answer (RFC 8767).
 Every other name is missing (NXDOMAIN).
@@ -17,6 +18,7 @@ RECORDS = {
     ("big.aurora.invalid", 1): [bytes([10, 0, 2, 2])] + [bytes([10, 0, 3, i]) for i in range(1, 40)],
     ("flaky.aurora.invalid", 1): [bytes([10, 0, 2, 2])],
     ("peer.aurora.invalid", 1): [bytes([10, 0, 2, 2])],
+    ("aurora-test.invalid", 1): [bytes([10, 0, 2, 2])],
 }
 TTL = {"flaky.aurora.invalid": 2}
 KNOWN = {name for name, _ in RECORDS}

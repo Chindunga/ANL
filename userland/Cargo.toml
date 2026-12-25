@@ -35,6 +35,8 @@ smoltcp = { version = "0.12", default-features = false, features = ["alloc", "me
 netproto = { path = "../netproto", features = ["rsa"] }
 wgproto = { path = "../wgproto" }
 wifiproto = { path = "../wifiproto" }
+# The signed list of updates, for updaterd.
+apppkg = { path = "../apppkg" }
 # IPP and HTTP for printd (network printing).
 printproto = { path = "../printproto" }
 # Text to speech for speechd (the screen reader's voice).

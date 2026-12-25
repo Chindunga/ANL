@@ -39,6 +39,7 @@ are untrusted, and the kernel clips and checks them.
 | File-system service | `abi/fsipc.rs` | 1 | `fsd` (one per foreign volume) | `aurora-vfs` (32); QEMU storage, hotswap |
 | Network service | `abi/netipc.rs` | 4 | `netd` | `netproto` (host), `wgproto` (18), `wifiproto` (14); QEMU firewall, vpn, wifi, ipv6 (also multicast DNS), main (DHCP/DNS/HTTP) |
 | Media decoder | `abi/mediaipc.rs` | 1 | `mediad` | `aurora-media` (12); QEMU player, main |
+| Update port | `abi/updateipc.rs` | 1 | `updaterd` | `apppkg` (list and facts), fuzz target `updates`; QEMU `updates` |
 | Power port | `abi/poweripc.rs` | 1 | `powerd` | `powerd` scenarios (13); QEMU main (sleep/wake) |
 | Service manager messages (`svc`: ready, client, text requests) | `userland/src/lib.rs` (`svc`), `initd/src/aurora.rs` | none (text verbs) | initd, notifyd, logd, configd, echod | `initd` (58); QEMU services |
 

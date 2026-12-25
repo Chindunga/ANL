@@ -40,6 +40,7 @@ static UNITS: &[(&str, &str)] = &[
     ("speechd.toml", include_str!("../../units/speechd.toml")),
     ("printd.toml", include_str!("../../units/printd.toml")),
     ("timed.toml", include_str!("../../units/timed.toml")),
+    ("updaterd.toml", include_str!("../../units/updaterd.toml")),
     // The authority for restarting drivers started after boot (the kernel asks it).
     ("devd.toml", include_str!("../../units/devd.toml")),
 ];

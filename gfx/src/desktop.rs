@@ -533,6 +533,8 @@ pub const NEVER: u64 = u64::MAX;
 pub const IDLE_LOCK_MS: u64 = 5 * 60 * 1000;
 /// The clipboard is emptied this long after it was last set.
 pub const CLIP_TTL_MS: u64 = 10 * 60 * 1000;
+/// How often an open Software window looks at what the update server brought.
+const SOFT_LOOK_MS: u64 = 1_000;
 /// A press that moves this far (pixels) out of Files becomes a drag.
 const DRAG_START: i32 = 8;
 
@@ -1452,7 +1454,7 @@ impl Desktop {
         if app == App::Settings { self.settings.rows = p.about(); self.refresh_perms(p, None); self.mark(App::Settings); }
         if app == App::Software {
             if self.idx(app).is_none() { self.soft = SoftState::default(); }
-            self.soft.rows = p.pkg_rows();
+            self.soft_read(p);
             self.mark(App::Software);
         }
         if app == App::TaskManager {
@@ -2078,6 +2080,7 @@ impl Desktop {
         let mut r = Redraw::None;
         if self.notes_edited.is_some_and(|at| now_ms >= at) { r = self.reread_notes(p); }
         if self.region_tick(now_ms, p) { r = Redraw::Full; }
+        if self.soft_tick(now_ms, p) { r = Redraw::Full; }
         if let Some(l) = self.locked.as_mut() {
             if l.issued.is_some() && now_ms >= l.issued_until {
                 l.toggle_reset();
@@ -2510,7 +2513,7 @@ impl Desktop {
             App::Notes => { let (total, last) = apps::notes_extent(&mut self.fonts, &self.notes, r.w, r.h); (apps::notes_track(r.w, r.h), total as f32, (total - last) as f32, self.notes.scroll.min(last) as f32) }
             // These say themselves that there is more above or below.
             App::Software if self.soft.sel.is_none() => {
-                let (n, shown) = if self.soft.tab == sysui::SOFT_HISTORY { (self.soft.history.len(), sysui::soft_history_capacity(r.h)) } else { (self.soft.visible().len(), sysui::soft_capacity(r.h)) };
+                let (n, shown) = if self.soft.tab == sysui::SOFT_HISTORY { (self.soft.history.len(), sysui::soft_history_capacity(r.h)) } else { (self.soft.visible().len(), self.soft.capacity(r.h)) };
                 (none, n as f32, shown as f32, self.soft.top as f32)
             }
             App::TaskManager => {
@@ -3932,7 +3935,7 @@ impl Desktop {
         }
         self.soft.sel = None;
         self.soft.file = None;
-        self.soft.rows = p.pkg_rows();
+        self.soft_read(p);
         self.refresh_perms(p, None);
         self.mark(App::Software);
         self.mark(App::Settings);
@@ -3941,6 +3944,7 @@ impl Desktop {
 
     fn soft_go(&mut self, p: &mut dyn Provider) {
         let Some(d) = self.soft.detail().cloned() else { return };
+        if d.coming { return; }
         let file = self.soft.file.as_ref().map(|(path, _)| path.clone());
         let system = d.tool || (self.admin && self.soft.system) || d.installed.as_ref().is_some_and(|(_, s)| *s);
         let result = match (&d.installed, d.update) {
@@ -3987,10 +3991,19 @@ impl Desktop {
                 if !self.soft.query.is_empty() { self.soft.query.clear(); (self.soft.top, self.soft.at) = (0, 0); self.trace.push(String::from("software: search cleared")); self.mark_content(App::Software); }
                 return;
             }
+            if self.soft.tab == 1 && self.soft.server.is_some() && sysui::soft_check(h).contains(lx, ly) {
+                match p.updates_check() {
+                    Ok(()) => { self.trace.push(String::from("software: the update server is asked")); self.soft.msg.clear(); }
+                    Err(e) => { self.trace.push(format!("software: not asked: {}", e)); self.soft.msg = e; self.soft.ok = false; }
+                }
+                self.soft.look = self.now;
+                self.mark_content(App::Software);
+                return;
+            }
             if self.soft.tab == 1 && self.soft.updates() > 0 && sysui::soft_update_all(w, h).contains(lx, ly) { self.soft_update_all(p); return; }
         }
         let names: Vec<String> = self.soft.visible().iter().map(|r| r.name.clone()).collect();
-        for slot in 0..sysui::soft_capacity(h) {
+        for slot in 0..self.soft.capacity(h) {
             if sysui::soft_row_rect(w, slot).contains(lx, ly) {
                 if let Some(n) = names.get(self.soft.top + slot) { self.soft.at = self.soft.top + slot; self.soft_open(n.clone()); }
                 return;
@@ -4040,9 +4053,30 @@ impl Desktop {
             self.trace.push(format!("software: history, {} entr{}, {} failed", self.soft.history.len(), if self.soft.history.len() == 1 { "y" } else { "ies" }, failed));
         } else {
             // What was installed, updated or rolled back elsewhere (the Terminal) since the lists were read.
-            self.soft.rows = p.pkg_rows();
+            self.soft_read(p);
         }
         self.mark_content(App::Software);
+    }
+
+    /// Reads the lists, and what is known of the update server, afresh.
+    fn soft_read(&mut self, p: &mut dyn Provider) {
+        self.soft.rows = p.pkg_rows();
+        self.soft.server = p.update_note();
+        self.soft.look = self.now + SOFT_LOOK_MS;
+    }
+
+    /// While Software is open and an update server is set: what it brought shows by itself.
+    fn soft_tick(&mut self, now: u64, p: &mut dyn Provider) -> bool {
+        if now < self.soft.look || self.locked.is_some() || !self.idx(App::Software).is_some_and(|i| !self.wins[i].min) { return false; }
+        self.soft.look = now + SOFT_LOOK_MS;
+        let note = p.update_note();
+        if note == self.soft.server { return false; }
+        if let Some(n) = &note { self.trace.push(format!("software: {}, {}", n.server, n.state)); }
+        self.soft.server = note;
+        self.soft.rows = p.pkg_rows();
+        self.soft.at = self.soft.at.min(self.soft.visible().len().saturating_sub(1));
+        self.mark_content(App::Software);
+        true
     }
 
     fn soft_key(&mut self, k: Key, p: &mut dyn Provider) -> Redraw {

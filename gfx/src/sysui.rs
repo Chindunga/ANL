@@ -5,7 +5,7 @@ use crate::canvas::{mix, Canvas, Color};
 use crate::chrome::controls;
 use crate::desktop::Rect;
 use crate::icons::{self, AppIcon};
-use crate::provider::{ElevateReq, PermGroup, PermRow, PkgRow, PromptReq};
+use crate::provider::{ElevateReq, PermGroup, PermRow, PkgRow, PromptReq, UpdateNote};
 use crate::text::{Face, Fonts};
 use crate::theme::*;
 use alloc::format;
@@ -403,6 +403,8 @@ pub struct SoftState {
     pub at: usize,
     /// What the sheet says, for the reader: each part and where it is.
     pub about: Vec<(String, Rect)>,
+    /// The update server, if one is set, and when to look at it again.
+    pub server: Option<UpdateNote>, pub look: u64,
 }
 
 pub const SORT_NAME: u8 = 0;
@@ -465,7 +467,6 @@ pub fn soft_tab(i: usize) -> Rect { Rect::new(16.0 + i as f32 * 106.0, TITLE_H +
 const SOFT_HISTORY_H: f32 = 44.0;
 pub fn soft_history_capacity(h: f32) -> usize { ((h - TITLE_H - 44.0 - 24.0) / SOFT_HISTORY_H).max(1.0) as usize }
 pub fn soft_history_rect(w: f32, slot: usize) -> Rect { Rect::new(16.0, TITLE_H + 44.0 + slot as f32 * SOFT_HISTORY_H, w - 32.0, SOFT_HISTORY_H - 6.0) }
-pub fn soft_capacity(h: f32) -> usize { ((h - TITLE_H - 44.0 - 16.0) / SOFT_ROW_H).max(1.0) as usize }
 pub fn soft_row_rect(w: f32, slot: usize) -> Rect { Rect::new(16.0, TITLE_H + 44.0 + slot as f32 * SOFT_ROW_H, w - 32.0, SOFT_ROW_H - 6.0) }
 pub fn soft_row_button(w: f32, slot: usize) -> Rect { let r = soft_row_rect(w, slot); Rect::new(r.x + r.w - 104.0, r.y + (r.h - 28.0) * 0.5, 92.0, 28.0) }
 pub fn soft_back(_w: f32) -> Rect { Rect::new(16.0, TITLE_H + 6.0, 74.0, 28.0) }
@@ -479,6 +480,8 @@ pub fn soft_rollback(h: f32) -> Rect { Rect::new(126.0, h - 52.0, 160.0, 36.0) }
 /// The search field and the sort switch, right of the tabs.
 pub fn soft_search(w: f32) -> Rect { Rect::new(w - 16.0 - 104.0 - 8.0 - 170.0, TITLE_H + 4.0, 170.0, 28.0) }
 pub fn soft_sort(w: f32) -> Rect { Rect::new(w - 16.0 - 104.0, TITLE_H + 4.0, 104.0, 28.0) }
+/// "Check now", under the list on the Installed tab when an update server is set.
+pub fn soft_check(h: f32) -> Rect { Rect::new(16.0, h - 46.0, 108.0, 32.0) }
 /// "Update all", under the list on the Installed tab while updates are waiting.
 pub fn soft_update_all(w: f32, h: f32) -> Rect { Rect::new(w - 16.0 - 140.0, h - 46.0, 140.0, 32.0) }
 
@@ -497,6 +500,21 @@ impl SoftState {
         });
         v
     }
+    /// Rows that fit; on the Installed tab what stands under the list needs its place.
+    pub fn capacity(&self, h: f32) -> usize {
+        let under = if self.tab == 1 && (self.updates() > 0 || self.server.is_some()) { 52.0 } else { 16.0 };
+        ((h - TITLE_H - 44.0 - under) / SOFT_ROW_H).max(1.0) as usize
+    }
+    /// What the line under the list of installed programs says: updates that wait, then the server.
+    pub fn under(&self) -> String {
+        let n = self.updates();
+        let waiting = if n > 0 { format!("{} update{} waiting", n, if n == 1 { "" } else { "s" }) } else { String::new() };
+        match &self.server {
+            None => waiting,
+            Some(s) if waiting.is_empty() => format!("{}  \u{b7}  {}", s.server, s.state),
+            Some(s) => format!("{}  \u{b7}  {}", waiting, s.state),
+        }
+    }
     /// Installed packages with a newer version in a catalog.
     pub fn updates(&self) -> usize { self.rows.iter().filter(|r| r.installed.is_some() && r.update).count() }
     pub fn detail(&self) -> Option<&PkgRow> {
@@ -506,9 +524,14 @@ impl SoftState {
     }
 }
 
+/// An amount as people read it, for the lists.
+fn bytes(n: u64) -> String { if n < 1 << 20 { format!("{} KiB", n.div_ceil(1024)) } else { format!("{}.{} MiB", n >> 20, ((n & 0xF_FFFF) * 10) >> 20) } }
+
 /// What a list says of a package besides its name.
 pub fn row_note(r: &PkgRow) -> String {
     let state = match &r.installed {
+        None if r.coming => String::from("on its way from the server"),
+        None if r.away > 0 => String::from("not installed, on the server"),
         None => String::from("not installed"),
         Some((v, _)) if r.update => format!("update from {} to {}", v, r.version),
         Some((_, everyone)) => String::from(if *everyone { "installed for everyone" } else { "installed for you" }),
@@ -530,7 +553,7 @@ pub fn history_line(e: &[String; 5]) -> (String, bool) {
 }
 
 pub fn row_action(r: &PkgRow) -> &'static str {
-    match &r.installed { None => "Install", Some(_) if r.update => "Update", Some(_) => "Details" }
+    match &r.installed { None if r.coming => "Details", None => "Install", Some(_) if r.update => "Update", Some(_) => "Details" }
 }
 
 pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc: Color, pal: &Pal) {
@@ -595,7 +618,7 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
         return;
     }
     let vis = s.visible();
-    let cap = soft_capacity(h);
+    let cap = s.capacity(h);
     if vis.is_empty() {
         f.draw(cv, Face::Regular, T_BODY, 24.0, TITLE_H + 80.0, &none_shown(s), pal.ink3, 1.0, 0.0);
     }
@@ -610,7 +633,11 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
         f.draw(cv, Face::Regular, T_SMALL, rr.x + 60.0, rr.y + 42.0, &sm, pal.ink3, 1.0, 0.0);
         let b = soft_row_button(w, slot);
         match (&r.installed, r.update) {
-            (None, _) => button(cv, f, b, "Install", true, false, acc, pal),
+            (None, _) if r.coming => { f.draw_right(cv, Face::Semibold, T_SMALL, b.x + b.w, b.y + 18.0, "On its way", pal.ink2, 1.0); }
+            (None, _) => {
+                button(cv, f, b, "Install", true, false, acc, pal);
+                if r.away > 0 { f.draw_right(cv, Face::Regular, T_SMALL, b.x - 10.0, b.y + 18.0, &bytes(r.away), pal.ink3, 1.0); }
+            }
             (Some((v, _)), true) => {
                 button(cv, f, b, "Update", true, false, acc, pal);
                 // From which version to which.
@@ -622,12 +649,19 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
             }
         }
     }
-    if s.tab == 1 && updates > 0 {
-        let b = soft_update_all(w, h);
-        button(cv, f, b, &format!("Update all ({})", updates), true, false, acc, pal);
-        f.draw(cv, Face::Regular, T_SMALL, 24.0, b.y + 20.0, &format!("{} update{} waiting", updates, if updates == 1 { "" } else { "s" }), pal.ink3, 1.0, 0.0);
-    }
-    if !s.msg.is_empty() { f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 14.0, &s.msg, if s.ok { pal.ink2 } else { ROSE }, 1.0, 0.0); }
+    if s.tab == 1 && (updates > 0 || s.server.is_some()) {
+        let (all, check) = (soft_update_all(w, h), soft_check(h));
+        let (x, end) = (if s.server.is_some() { check.x + check.w + 12.0 } else { 24.0 }, if updates > 0 { all.x - 10.0 } else { w - 20.0 });
+        if updates > 0 { button(cv, f, all, &format!("Update all ({})", updates), true, false, acc, pal); }
+        if s.server.is_some() { button(cv, f, check, "Check now", false, false, acc, pal); }
+        // What an action did is said here too, in place of the server.
+        let (mut t, c) = if s.msg.is_empty() { (s.under(), if s.server.as_ref().is_some_and(|n| n.trouble) { ROSE } else { pal.ink3 }) } else { (s.msg.clone(), if s.ok { pal.ink2 } else { ROSE }) };
+        if f.measure(Face::Regular, T_SMALL, &t, 0.0) > end - x {
+            while f.measure(Face::Regular, T_SMALL, &t, 0.0) > end - x - 10.0 && t.pop().is_some() {}
+            t.push('\u{2026}');
+        }
+        f.draw(cv, Face::Regular, T_SMALL, x, all.y + 20.0, &t, c, 1.0, 0.0);
+    } else if !s.msg.is_empty() { f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 14.0, &s.msg, if s.ok { pal.ink2 } else { ROSE }, 1.0, 0.0); }
 }
 
 const SHEET_TOP: f32 = TITLE_H + 52.0;
@@ -672,7 +706,8 @@ fn sheet_text(f: &mut Fonts, d: &PkgRow, w: f32) -> (Vec<SheetLine>, Vec<(String
     small(String::from("You are asked again when it first needs each one, and you can change this in Settings, Permissions."), y + 8.0, T_SMALL, 2);
     y += 28.0;
     if !d.requires.is_empty() { small(format!("Also installs what it needs: {}", d.requires.join(", ")), y + 8.0, T_BODY, 1); y += 24.0; }
-    small(if d.signer.is_empty() || d.signer == "AuroraOS" { format!("Signed with the AuroraOS build key. From {}", d.source) } else { format!("Signed by {}, certified by AuroraOS. From {}", d.signer, d.source) }, y + 8.0, T_SMALL, 2);
+    if d.away > 0 { small(format!("{} are fetched from the server first; it is installed when it is here.", bytes(d.away)), y + 8.0, T_BODY, 1); y += 24.0; }
+    small(if d.away > 0 { format!("AuroraOS lists it; its own signature is checked when it is here. From {}", d.source) } else if d.signer.is_empty() || d.signer == "AuroraOS" { format!("Signed with the AuroraOS build key. From {}", d.source) } else { format!("Signed by {}, certified by AuroraOS. From {}", d.signer, d.source) }, y + 8.0, T_SMALL, 2);
     (lines, said)
 }
 
@@ -680,7 +715,7 @@ fn sheet_text(f: &mut Fonts, d: &PkgRow, w: f32) -> (Vec<SheetLine>, Vec<(String
 pub fn sheet_about(f: &mut Fonts, d: &PkgRow, w: f32) -> Vec<(String, Rect)> { sheet_text(f, d, w).1 }
 
 /// What the sheet's main button does.
-pub fn sheet_action(d: &PkgRow) -> &'static str { match (&d.installed, d.update) { (None, _) => "Install", (Some(_), true) => "Update", (Some(_), false) => "Remove" } }
+pub fn sheet_action(d: &PkgRow) -> &'static str { match (&d.installed, d.update) { (None, _) if d.coming => "On its way", (None, _) => "Install", (Some(_), true) => "Update", (Some(_), false) => "Remove" } }
 
 fn sheet(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, d: &PkgRow, admin: bool, acc: Color, pal: &Pal) {
     let (w, h) = (cv.w as f32, cv.h as f32);
@@ -916,7 +951,7 @@ mod tests {
     fn software_lists_search_sort_and_count_updates() {
         let row = |name: &str, title: &str, summary: &str, installed: bool, update: bool| PkgRow {
             name: name.into(), title: title.into(), summary: summary.into(), version: "1.1".into(), tool: false, perms: 0, requires: alloc::vec![],
-            installed: installed.then(|| (String::from("1.0"), false)), update, source: String::new(), signer: String::new(), previous: String::new() };
+            installed: installed.then(|| (String::from("1.0"), false)), update, ..PkgRow::default() };
         let mut s = SoftState::default();
         s.rows = alloc::vec![row("viewer", "Viewer", "Shows pictures", true, false), row("appdemo", "App Demo", "A sample app", false, false),
             row("notes2", "Notebook", "Writes notes", true, true), row("zip", "Zipper", "Packs files into a picture archive", true, true)];
@@ -926,6 +961,17 @@ mod tests {
         s.tab = 1;
         assert_eq!(names(&s), "notes2,viewer,zip");
         assert_eq!(s.updates(), 2);
+        // What stands under the list, and the place it takes.
+        let bare = SoftState { tab: 1, ..SoftState::default() };
+        assert_eq!((s.under().as_str(), bare.under().as_str()), ("2 updates waiting", ""));
+        assert!(s.capacity(500.0) < bare.capacity(500.0));
+        s.server = Some(UpdateNote { server: "here".into(), state: "asked 5 min ago".into(), trouble: false });
+        assert_eq!(s.under(), "2 updates waiting  \u{b7}  asked 5 min ago");
+        assert_eq!(SoftState { tab: 1, server: s.server.clone(), ..SoftState::default() }.under(), "here  \u{b7}  asked 5 min ago");
+        let far = PkgRow { away: 3 << 20, ..PkgRow::default() };
+        assert_eq!((row_note(&far).as_str(), sheet_action(&far)), ("not installed, on the server, ", "Install"));
+        let coming = PkgRow { coming: true, ..far };
+        assert_eq!((row_note(&coming).as_str(), sheet_action(&coming)), ("on its way from the server, ", "On its way"));
         // Updates first, each group A to Z.
         s.sort = SORT_UPDATES;
         assert_eq!(names(&s), "notes2,zip,viewer");

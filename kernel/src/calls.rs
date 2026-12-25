@@ -27,13 +27,14 @@ fn net_detail(host: &str, port: &str) -> String {
     if host == "*" { format!("take connections on port {}", plain(port, 5)) } else { format!("{} port {}", plain(host, 60), plain(port, 5)) }
 }
 
-/// The account the network calls of `printd` and `timed` run under. They have no other calls: no files, and no person
+/// The account the network calls of `printd`, `timed` and `updaterd` run under. They have no other calls: no files, and no person
 /// behind them.
 fn net_service(uid: u32, pid: u32, id: u8) -> Option<aush::users::Account> {
     let net = matches!(id, sysabi::CALL_NET_OPEN | sysabi::CALL_NET_SEND | sysabi::CALL_NET_RECV | sysabi::CALL_NET_CLOSE | sysabi::CALL_NET_WAIT | sysabi::CALL_NET_SET);
     let name = match uid {
         printport::PRINT_UID if pid == printport::pid() => "print",
         timeport::TIME_UID if pid == timeport::pid() => "time",
+        updateport::UPDATE_UID if pid == updateport::pid() => "update",
         _ => return None,
     };
     (net && pid != 0).then(|| aush::users::Account { uid, name: String::from(name), admin: false, pin: String::new(), home: String::from("/"), vault: None })
@@ -189,7 +190,7 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         _ => false,
     };
     let acc = if unit_read || logd_file { con.s.accounts.iter().find(|a| a.admin) } else { con.s.accounts.iter().find(|a| a.uid == req.uid) };
-    // printd's and timed's network calls run under their own accounts, which have no other calls.
+    // The network calls of printd, timed and updaterd run under their own accounts, which have no other calls.
     let Some(acc) = acc.cloned().or_else(|| net_service(req.uid, req.pid, id)) else {
         // Before setup there is no administrator, and nothing on disk to read.
         if unit_read { proc::answer_call(&req, format!("\0\x03{} {}: no such folder\n", proc::sysabi::Errno::NoEnt as i32, UNIT_DIR).as_bytes()); return Vec::new(); }
@@ -245,7 +246,7 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
             _ => false,
         }
     };
-    // printd's and timed's network calls are the system's, granted by their sandbox (ALLOW_NET), not an app's permission.
+    // The network calls of printd, timed and updaterd are the system's, granted by their sandbox (ALLOW_NET), not an app's permission.
     let service_net = net_service(req.uid, req.pid, id).is_some();
     if !is_shell && !unit_read && !logd_file && !agent_read && !service_net && deny.is_none() {
         let (app, declared) = proc::app_of(req.pid).unwrap_or_default();
@@ -518,7 +519,7 @@ fn lock_allowed(s: &mut Sess, once: &[(u32, u16)], req: &proc::CallReq, path: &s
 impl Console {
     /// Answers a held file-service request with one line, after the usual header.
     pub(crate) fn answer_later(&self, req: &proc::CallReq, line: &str) {
-        // The held network waits of printd and timed are answered under their own accounts (they have no other calls to hold).
+        // The held network waits of printd, timed and updaterd are answered under their own accounts (they have no other calls to hold).
         let service = net_service(req.uid, req.pid, sysabi::CALL_NET_WAIT);
         let Some(acc) = self.s.accounts.iter().find(|a| a.uid == req.uid).or(service.as_ref()) else { return };
         let body = format!("{}\n{}\n{}\n{}\0{}\n", acc.home, acc.name, acc.home, if acc.admin { 1 } else { 0 }, line);

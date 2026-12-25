@@ -76,7 +76,7 @@ pub fn populate_fixture<D: BlockDevice>(fs: &mut AuraFs<D>) -> Result<()> {
 /// the installed ones, `/System/Library/Packages` the catalog shipped with the system.
 pub fn ensure_layout<D: BlockDevice>(fs: &mut AuraFs<D>) -> Result<()> {
     let k = aurafs::Cred::KERNEL;
-    for p in ["/System", "/System/Applications", "/System/Library", "/System/Library/Packages", "/System/Library/Certificates", "/Library", "/Library/Packages", "/Library/LaunchDaemons",
+    for p in ["/System", "/System/Applications", "/System/Library", "/System/Library/Packages", "/System/Library/Certificates", "/Library", "/Library/Packages", "/Library/Updates", "/Library/LaunchDaemons",
               "/Applications", "/opt", "/opt/aura"] {
         if fs.stat(&k, p).is_err() { fs.provision_dir(p, 0, Sphere::System)?; }
     }

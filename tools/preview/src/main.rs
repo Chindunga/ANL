@@ -219,7 +219,7 @@ fn disks(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
 
 /// Permissions page, Software and the prompt with made-up rows (layout check only).
 fn perms(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
-    use aurora_gfx::provider::{PermGroup, PermRow, PkgRow, PromptReq};
+    use aurora_gfx::provider::{PermGroup, PermRow, PkgRow, PromptReq, UpdateNote};
     d.ensure_open(aurora_gfx::App::Settings, s);
     let click = |d: &mut Desktop, s: &mut Session<RamDisk, Sim>, x: i32, y: i32| {
         d.handle(Event::Pointer { x, y }, s); d.handle(Event::Button(true), s); d.handle(Event::Button(false), s);
@@ -231,9 +231,9 @@ fn perms(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     d.settings.perms.sel = 0;
     d.render(); save(d.back(), "perms-builtin");
     d.ensure_open(aurora_gfx::App::Software, s);
-    d.soft.rows.push(PkgRow { name: "appdemo".into(), title: "App Demo".into(), summary: "A small sample app that reads and writes its own notes.".into(), version: "1.0".into(), tool: false, perms: 0b1011, requires: vec![], installed: None, update: false, source: "/System/Library/Packages".into(), signer: "AuroraOS".into(), previous: String::new() });
-    d.soft.rows.push(PkgRow { name: "hello-tool".into(), title: "Hello Tool".into(), summary: "Command-line greeter.".into(), version: "1.0".into(), tool: true, perms: 0, requires: vec!["appdemo".into()], installed: Some(("1.0".into(), true)), update: false, source: "/System/Library/Packages".into(), signer: "AuroraOS".into(), previous: String::new() });
-    d.soft.rows.push(PkgRow { name: "viewer".into(), title: "Viewer".into(), summary: "Shows pictures and scans.".into(), version: "1.2".into(), tool: false, perms: 0b1, requires: vec![], installed: Some(("1.1".into(), false)), update: true, source: "/System/Library/Packages".into(), signer: "AuroraOS".into(), previous: "1.0".into() });
+    d.soft.rows.push(PkgRow { name: "appdemo".into(), title: "App Demo".into(), summary: "A small sample app that reads and writes its own notes.".into(), version: "1.0".into(), tool: false, perms: 0b1011, requires: vec![], installed: None, update: false, source: "/System/Library/Packages".into(), signer: "AuroraOS".into(), previous: String::new(), ..Default::default() });
+    d.soft.rows.push(PkgRow { name: "hello-tool".into(), title: "Hello Tool".into(), summary: "Command-line greeter.".into(), version: "1.0".into(), tool: true, perms: 0, requires: vec!["appdemo".into()], installed: Some(("1.0".into(), true)), update: false, source: "/System/Library/Packages".into(), signer: "AuroraOS".into(), previous: String::new(), ..Default::default() });
+    d.soft.rows.push(PkgRow { name: "viewer".into(), title: "Viewer".into(), summary: "Shows pictures and scans.".into(), version: "1.2".into(), tool: false, perms: 0b1, requires: vec![], installed: Some(("1.1".into(), false)), update: true, source: "/System/Library/Packages".into(), signer: "AuroraOS".into(), previous: "1.0".into(), ..Default::default() });
     d.render(); save(d.back(), "software-list");
     // Installed, updates waiting: the count on the tab, the versions and Update all.
     let at = d.wins.iter().find(|w| w.app == aurora_gfx::App::Software).map(|w| w.r).unwrap();
@@ -242,6 +242,18 @@ fn perms(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     d.render(); save(d.back(), "software-updates");
     for c in "pict".chars() { d.handle(Event::Key(Key::Char(c)), s); }
     d.render(); save(d.back(), "software-search");
+    d.handle(Event::Key(Key::Escape), s);
+    // An update server: what it says of itself under the list, a program that is only there, and one on its way.
+    d.soft.server = Some(UpdateNote { server: "updates.example.org".into(), state: "asked 12 min ago".into(), trouble: false });
+    d.soft.query.clear(); d.soft.look = u64::MAX; d.set_theme(false);
+    d.render(); save(d.back(), "software-server");
+    d.soft.server = Some(UpdateNote { state: "the server did not answer in time; it is asked again in a while".into(), trouble: true, ..d.soft.server.clone().unwrap() });
+    d.soft.rows.push(PkgRow { name: "paint".into(), title: "Paint".into(), summary: "Draws and colours pictures.".into(), version: "2.0".into(), source: "updates.example.org".into(), away: 1_700_000, ..Default::default() });
+    d.soft.rows.push(PkgRow { name: "tunes".into(), title: "Tunes".into(), summary: "Plays music.".into(), version: "1.4".into(), source: "updates.example.org".into(), away: 900_000, coming: true, ..Default::default() });
+    d.set_theme(false); d.render(); save(d.back(), "software-server-trouble");
+    d.soft.tab = 0; d.set_theme(false); d.render(); save(d.back(), "software-server-browse");
+    d.soft.sel = Some("paint".into()); d.set_theme(false); d.render(); save(d.back(), "software-server-sheet");
+    d.soft.sel = None; d.soft.server = None; d.soft.rows.truncate(3); d.soft.tab = 1;
     d.handle(Event::Key(Key::Escape), s);
     d.soft.sel = Some("appdemo".into()); d.set_theme(false);
     d.render(); save(d.back(), "software-sheet");

@@ -911,6 +911,14 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
   of its own (`scripts/ntpserver.py`, written apart), also a silent, a forging, a busy, a lost and a lying one.
   Open: answers are not signed, so who controls the network can still set the clock wrong within these limits (NTS,
   RFC 8915, would prevent it); the server that DHCP names (option 42) is not used.
+- **Updates from a server (2026-12-25).** `updaterd` is a new daemon under initd and the sole authority for new versions of
+  programs. It asks the server an administrator named (`update-server`, none at first) once a day for a signed list with a
+  number and a last day (`apppkg::updates`), and fetches what is newer than what is here, as a delta if there is one, what
+  people asked for, and the revocation list. The kernel checks every signature again and keeps the files
+  (`/Library/Updates`); people install them, after a notification, from Software or with `pkg update`. HTTP is `netproto::http`
+  (redirects, `Range`, chunks), TLS that of programs and printers. `aurora-index` makes the list for any web server. The
+  `updates` suite has a server of its own that misbehaves in nine ways; the `updates` fuzz target is new. See
+  [App packages](APP-PACKAGES.md#updates-from-a-server). Open: system images (the EFI slots) are not among what is fetched.
 - **The name on the network (2026-12-25).** `discoverable` is a setting of configd's, off at first. With it on, the
   kernel gives netd the name (`OP_NAME`) and opens UDP port 5353 in the firewall. netd tells the DHCP server and keeps
   `<name>.local` with `netproto::mdns` (10 host tests, one with several machines on one link; the `dns` fuzz target).

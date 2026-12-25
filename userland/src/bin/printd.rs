@@ -22,6 +22,9 @@ use printproto::{http, ipp, mdns, uri::PrinterUri};
 entry!(main);
 #[path = "../pintls.rs"]
 mod pintls;
+#[path = "../tls.rs"]
+#[allow(dead_code)]
+mod tls;
 
 #[global_allocator]
 static ALLOC: UserHeap = UserHeap::empty();

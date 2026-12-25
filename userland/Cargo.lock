@@ -177,6 +177,7 @@ name = "aurora-userland"
 version = "0.9.0"
 dependencies = [
  "acpidev",
+ "apppkg",
  "aurafs",
  "aurora-gfx",
  "aurora-media",

@@ -18,6 +18,7 @@ use alloc::vec::Vec;
 pub mod reach;
 pub mod delta;
 pub mod developer;
+pub mod updates;
 
 pub const MAGIC: &[u8; 4] = b"AAP1";
 pub const MAX_MANIFEST: usize = 1024;
@@ -28,7 +29,7 @@ pub const SYSTEM_APPS: &str = "/System/Applications";
 pub const APPS: &str = "/Applications";
 pub const TOOLS: &str = "/opt/aura";
 /// Where the package manager looks for packages it can install.
-pub const CATALOGS: [&str; 2] = ["/System/Library/Packages", "/Library/Packages"];
+pub const CATALOGS: [&str; 3] = ["/System/Library/Packages", "/Library/Packages", "/Library/Updates"];
 /// Per-user grants: `/etc/aura/grants/<uid>`, lines of `<app> <perm>,<perm>`.
 pub const GRANTS_DIR: &str = "/etc/aura/grants";
 /// System-wide policy for every user: lines of `<app> allow=<perms> deny=<perms>`.

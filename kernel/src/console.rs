@@ -151,6 +151,8 @@ impl Provider for Console {
     fn set_system_perm(&mut self, app: &str, perm: u16, state: u8) -> Result<(), String> { self.s.set_system_permission(app, perm, state) }
     fn pkg_rows(&mut self) -> Vec<aurora_gfx::provider::PkgRow> { self.s.software_rows() }
     fn pkg_history(&mut self) -> Vec<String> { self.s.software_history() }
+    fn update_note(&mut self) -> Option<aurora_gfx::provider::UpdateNote> { self.s.update_note() }
+    fn updates_check(&mut self) -> Result<(), String> { updateport::check() }
     fn backup(&mut self, args: &str) -> Vec<String> { self.s.backup_view(args) }
     fn config(&mut self) -> Vec<(String, String)> { Provider::config(&mut self.s) }
     fn config_set(&mut self, key: &str, value: &str) -> Result<String, String> { Provider::config_set(&mut self.s, key, value) }

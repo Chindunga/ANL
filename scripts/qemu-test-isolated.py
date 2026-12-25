@@ -172,7 +172,7 @@ class Qemu:
         # Test images log every break of the kernel's lock order (KERNEL-INVARIANTS.md §1) once per place.
         for l in sorted(set(re.findall(r"lockcheck: [^\n]*", log()))): failures.append(f"{self.tag}: {l}")
         # What a daemon with a kernel port writes is the port's: here it went where any program's lines go.
-        for d in sorted(set(re.findall(r"^proc: (powerd|netd|acpid|speechd|printd|timed): ", log(), re.M))): failures.append(f"{self.tag}: a line of {d}'s missed its port")
+        for d in sorted(set(re.findall(r"^proc: (powerd|netd|acpid|speechd|printd|timed|updaterd): ", log(), re.M))): failures.append(f"{self.tag}: a line of {d}'s missed its port")
         # They also compare every frame with the last one, and samples of them with a full composition: a pixel that
         # changed and was not reported stays wrong on the display until something else draws over it.
         wrong = re.findall(r"damage: \d+ pixels changed outside[^\n]*|compose: \d+ pixels differ from a full composition[^\n]*", log())
@@ -367,17 +367,18 @@ def account_smoke():
             q.mon("sendkey tab")
             q.type(recovery)
             no_shell()
-            q.mon(f"screendump {shot}", 1.0)
+            # The code comes after the recovery code was checked, which takes a while on a busy computer.
+            for i in range(4): time.sleep(2 * i); q.mon(f"screendump {shot}{i}", 1.0)
             q.mon("sendkey ret")
         finally:
             q.quit()
         record = read_db().split()
         assert len(record) == 3 and record[0] == "aurora-enrollment-v2"
         assert record[1] != verifier.hex() and record[2] == recovery_verifier.hex()
-        width, height = map(int, subprocess.check_output(["identify", "-format", "%w %h", shot]).split())
+        width, height = map(int, subprocess.check_output(["identify", "-format", "%w %h", shot + "0"]).split())
         replacement = None
-        for threshold in ("38%", "53%", "65%"):
-            crop = subprocess.check_output(["convert", shot, "-crop", f"510x36+{width // 2 - 255}+{height // 2 + 116}",
+        for i, threshold in [(i, t) for i in range(4) for t in ("38%", "53%", "65%")]:
+            crop = subprocess.check_output(["convert", f"{shot}{i}", "-crop", f"510x36+{width // 2 - 255}+{height // 2 + 116}",
                                             "+repage", "-colorspace", "gray", "-negate", "-resize", "300%",
                                             "-threshold", threshold, "png:-"])
             for psm in ("7", "8", "13"):
@@ -2490,14 +2491,14 @@ def services_smoke():
     powered_off = False
     try:
         require(r"\[ ok \] initd: service manager started as pid 1 \(user system, uid 901\)")
-        for pat in [r"initd\[1\]: supervising as uid 901", r"initd: 23 units, start order: ", r"devd\[\d+\]: ready; decides restarts for drivers started after boot", r"setup: running \(pid \d+\) -> done",
+        for pat in [r"initd\[1\]: supervising as uid 901", r"initd: 24 units, start order: ", r"devd\[\d+\]: ready; decides restarts for drivers started after boot", r"setup: running \(pid \d+\) -> done",
                     r"echod: idle -> starting", r"echod\[\d+\]: ready", r"echod: starting \(pid \d+\) -> running",
                     r"echod: init admitted pid \d+", r'echoc\[\d+\]: reply "echo: hello"', r"echoc: running \(pid \d+\) -> done",
                     r"echoc\[\d+\]: refused: not-permitted", r"nosy: running \(pid \d+\) -> failed",
                     r"flaky: running \(pid \d+\) -> backoff", r"flaky: \S+ [^\n]*-> failed", r"waiter: [^\n]*-> blocked",
                     # The timed job: waits 2 s, runs, waits for the next run 4 s after the last start, runs again.
                     # The daemon tree: notifyd and logd first, configd after them, then the client that checks it.
-                    r"notifyd\[\d+\]: ready", r"logd\[\d+\]: ready", r"configd\[\d+\]: ready, 6 keys; notifyd connected, logd connected",
+                    r"notifyd\[\d+\]: ready", r"logd\[\d+\]: ready", r"configd\[\d+\]: ready, 7 keys; notifyd connected, logd connected",
                     r"daemonc: watching config.hostname ok", r"daemonc: hostname starts as aurora ok", r"daemonc: configd took the change ok",
                     r"daemonc: notifyd told the watcher ok", r"daemonc: hostname reads back ok", r"daemonc: a malformed request is refused ok",
                     r"logd: \[\d+ ms\] pid \d+: configd: hostname set by pid \d+", r"daemonc: logd has configd's change and this line ok",
@@ -2611,6 +2612,7 @@ def services_smoke():
         require(r"configd: apply timezone UTC-5", n); require(r"\[ ok \] config: timezone UTC-5 \(from configd\)", n)
         n = q.mark(); q.run("config set timezone Mars", r"asked configd")
         require(r"configd: refused timezone from pid 0: not a value the system can use", n)
+        require(r"out: [^\n]*timezone not changed: that is not a value the system can use", n, 10)
         n = q.mark(); q.run("locale de-DE", r"locale: ")
         require(r"configd: apply locale de-DE", n)
         n = q.mark(); q.run("config set colour blue", r"no setting colour")

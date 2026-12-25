@@ -106,6 +106,8 @@ Everything below runs in QEMU only; the full list is in [CHANGELOG.md](CHANGELOG
   from the table and checked against the running kernel.
 - **Services:** `initd` is pid 1, with dependencies, restart budgets, on-demand endpoints and timed jobs
   ([Services](docs/SERVICES.md)). Crash reports go to `/var/log/crash/`.
+- **Updates:** a server that an administrator names is asked once a day for a signed list. What is newer is fetched, as deltas
+  where possible, and installed when a person says so ([App packages](docs/APP-PACKAGES.md#updates-from-a-server)).
 - **Drivers out of the kernel:** the AHCI SATA, NVMe, HD Audio, USB (xHCI, EHCI, UHCI) and PS/2 drivers now run in ring 3 (signed programs
   built into the kernel image, confined by the IOMMU; a hot-plugged NVMe drive gets its own driver process). Disks, USB
   sticks, keyboard and mouse reports and the sound ring are reached through checked mailboxes, and a driver crash is a

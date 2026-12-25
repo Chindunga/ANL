@@ -4,7 +4,7 @@
 # shell lines from the tests. Run from the repository root after `scripts/build-media.sh`.
 set -euo pipefail
 C=fuzz/corpus; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-mkdir -p $C/fs_image $C/packages $C/media $C/aac $C/hevc $C/text $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc $C/usb $C/usbbus $C/power $C/net $C/print $C/wifi $C/aml $C/stack
+mkdir -p $C/fs_image $C/packages $C/media $C/aac $C/hevc $C/text $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc $C/usb $C/usbbus $C/power $C/net $C/print $C/wifi $C/aml $C/stack $C/updates
 sel() { { printf "\\x$(printf %02x "$1")"; cat "$2"; } > "$3"; }
 # File systems (first byte: 0 scan, 1 FAT12, 2 FAT16, 3 FAT32, 4 exFAT, 5 ext, 6 NTFS, 7 ISO, 8 AuraFS, 9 APFS).
 truncate -s 1M $T/f12; mkfs.fat -F 12 $T/f12 >/dev/null; MTOOLS_SKIP_CHECK=1 mmd -i $T/f12 ::/d; echo hi > $T/hi; MTOOLS_SKIP_CHECK=1 mcopy -i $T/f12 $T/hi ::/d/hi.txt
@@ -23,6 +23,20 @@ cp initd/examples/units/*.toml $C/packages/
 for f in target/signed/*.adp; do { basename "$f"; head -c 600 "$f"; } > $C/packages/$(basename "$f").drv; done
 printf 'aurora-revocation 1\ngeneration 3\nimage 0000000000000000000000000000000000000000000000000000000000000000 test\npackage demo 1.2.3\n' > $C/packages/revocation
 head -c 4096 target/signed/hello > $C/packages/hello
+# What an update server sends (first byte: 0 addresses, 1 an HTTP answer, 2 a list, 3 what the kernel tells the daemon).
+mkdir -p $T/www; cp target/signed/appdemo.aap target/signed/appdemo-next.aap target/signed/hello-tool.aap $T/www/
+cargo run -q --release -p aurora-sign --bin aurora-index -- target/keys $T/www --deltas >/dev/null
+python3 - "$T/www/list" "$C/updates" <<'PY'
+import sys
+signed, out = open(sys.argv[1], "rb").read(), sys.argv[2]
+def seed(name, kind, body): open(f"{out}/{name}", "wb").write(bytes([kind]) + body)
+seed("list-signed", 2, signed); seed("list", 2, signed[:-72])
+seed("address", 0, b"https://updates.example:444/aurora/list\nhttps://cdn.example/x?y"); seed("address-beside", 0, b"http://[fe80::1]/list\nfiles/viewer-1.1.0.aap")
+seed("ok", 1, b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"); seed("part", 1, b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-4/5\r\nContent-Length: 2\r\n\r\nlo")
+seed("chunks", 1, b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhel\r\n2\r\nlo\r\n0\r\nX: y\r\n\r\n")
+seed("moved", 1, b"HTTP/1.0 302 Found\r\nLocation: /there\r\n\r\n")
+seed("facts", 3, b"server https://updates.example/list\nkey " + b"07" * 32 + b"\nseen 4\nchecked 1798000000\nrevoked 2\nhave viewer 1.0.0\nkept viewer-1.0.0-1.1.0.aad\nasked paint\n")
+PY
 # Programs.
 for p in hello aiotest sigtest memtest; do cp userland/target/x86_64-unknown-none/release/$p $C/elf/$p; done
 # Media.

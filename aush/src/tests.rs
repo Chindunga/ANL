@@ -1552,3 +1552,187 @@ fn a_long_file_is_opened_without_reading_it() {
     let e = s.file_read(&mut f, 9, &id(&r), "0", "10").unwrap_err();
     assert!(e.contains("can no longer be read"), "{e}");
 }
+
+/// A machine that has a server for updates.
+#[derive(Default)]
+struct UpdateHost { server: Option<String>, day: u8, revoked: u32 }
+impl Host for UpdateHost {
+    fn uptime_ms(&self) -> u64 { 0 }
+    fn clock_text(&self) -> String { std::format!("2026-12-{:02}T14:05:00", self.day) }
+    fn epoch(&self) -> u64 { 1_798_000_000 }
+    fn mem(&self) -> MemInfo { MemInfo { heap_used: 0, heap_total: 0, phys: 0 } }
+    fn sys(&self) -> Vec<(String, String)> { Vec::new() }
+    fn boot_log(&self) -> Vec<String> { Vec::new() }
+    fn signing_key(&self) -> Option<[u8; 32]> { Some(aurora_crypto::sign::public_of(&SEED)) }
+    fn update_server(&self) -> Option<String> { self.server.clone() }
+    fn updates_ready(&mut self) -> Result<(), String> { self.server.as_ref().map(|_| ()).ok_or(String::from("no server is set")) }
+    fn updates_status(&self) -> crate::updates::Doing { crate::updates::Doing { running: true, up: true, ..Default::default() } }
+    fn revocation_changed(&mut self, _: &[u8]) { self.revoked += 1; }
+}
+
+/// What a server has: files by name, and a signed list of them.
+struct Shelf { files: Vec<(String, Vec<u8>)>, list: Vec<u8> }
+fn shelf(generation: u64, packages: &[&[u8]], deltas: &[&[u8]], revoked: Option<(u64, Vec<u8>)>) -> Shelf {
+    use apppkg::updates::*;
+    let item = |b: &[u8], what| Item { size: b.len() as u64, sha256: aurora_crypto::sha256(&[b]), path: String::from("x"), what };
+    let mut items = Vec::new();
+    let mut files = Vec::new();
+    for p in packages { items.push(item(p, What::Package(apppkg::peek(p).unwrap()))); files.push(p.to_vec()); }
+    for d in deltas { let h = apppkg::delta::header(d).unwrap().0; items.push(item(d, What::Delta { name: h.name, from: h.from, to: h.to })); files.push(d.to_vec()); }
+    if let Some((g, b)) = revoked { items.push(item(&b, What::Revoked(g))); files.push(b); }
+    let list = List { generation, made: (2026, 12, 25), until: (2026, 12, 30), items };
+    let at = |i: &Item| files[list.items.iter().position(|x| x == i).unwrap()].clone();
+    let text = list.text(&|i| { let b = at(i); String::from_utf8(b[6..6 + u16::from_le_bytes([b[4], b[5]]) as usize].to_vec()).unwrap() });
+    Shelf { files: list.items.iter().map(|i| (i.file(), at(i))).collect(), list: sign(&SEED, None, &text) }
+}
+impl Shelf { fn get(&self, name: &str) -> &[u8] { &self.files.iter().find(|f| f.0 == name).unwrap_or_else(|| panic!("{name}")).1 } }
+
+fn with_updates(server: Option<&str>) -> Session<RamDisk, UpdateHost> {
+    users::set_cost(aurora_crypto::kdf::Cost { m_kib: 64, t: 1, p: 1 });
+    let mut fs = AuraFs::format(RamDisk::new(8192), "Aurora Disk", 1, 1).unwrap();
+    seed::populate_fixture(&mut fs).unwrap();
+    seed::ensure_layout(&mut fs).unwrap();
+    let mut s = Session::new(fs, UpdateHost { server: server.map(String::from), day: 25, revoked: 0 }, "alice");
+    s.exec("unlock 1111");
+    s
+}
+
+/// What `updaterd` would do: takes the list, and everything it finds wanted. Answers what was refused.
+fn fetch(s: &mut Session<RamDisk, UpdateHost>, from: &Shelf) -> Vec<String> {
+    let mut wrong = Vec::new();
+    if let Err(e) = s.take_update("list", &from.list) { return std::vec![e]; }
+    let list = s.update_list().unwrap().clone();
+    let facts = s.update_facts();
+    for i in list.wanted(&facts) { if let Err(e) = s.take_update(&i.file(), from.get(&i.file())) { wrong.push(e); } }
+    wrong
+}
+
+#[test]
+fn updates_from_a_server_are_kept_and_installed_by_a_person() {
+    let mut s = with_updates(Some("http://here/list"));
+    let body: Vec<u8> = (0..60_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let mut body2 = body.clone();
+    body2[30_000..30_016].copy_from_slice(b"version 1.1 code");
+    let (v1, v2) = (package_body("viewer", "1.0.0", &body), package_body("viewer", "1.1.0", &body2));
+    s.fs.write_file(&Cred::KERNEL, "/tmp/viewer.aap", &v1, false).unwrap();
+    let t = text(&s.exec("install /tmp/viewer.aap"));
+    assert!(t.contains("installed viewer 1.0.0"), "{t}");
+    assert!(s.updates_changed() && !s.updates_changed());
+    let f = s.update_facts();
+    assert_eq!((f.server.as_str(), f.seen, f.checked, f.have, f.kept.len()), ("http://here/list", 0, 0, std::vec![("viewer".to_string(), (1, 0, 0))], 0));
+    let delta = apppkg::delta::make("viewer", (1, 0, 0), (1, 1, 0), &v1, &v2).unwrap();
+    let there = shelf(5, &[&v2, &package_named("paint", "1.0.0", "files.read", "")], &[&delta], None);
+    // Without the list nothing is taken, nor anything it does not name.
+    assert!(s.take_update("viewer-1.1.0.aap", &v2).unwrap_err().contains("does not name"));
+    assert_eq!(fetch(&mut s, &there), [""; 0]);
+    assert!(s.fs.stat(&Cred::KERNEL, "/Library/Updates/viewer-1.0.0-1.1.0.aad").is_ok(), "the delta was enough");
+    assert!(s.take_update("viewer-1.1.0.aap", &v1).unwrap_err().contains("does not name"));
+    assert_eq!(s.app_manifest("viewer").unwrap().version, (1, 0, 0), "nothing is installed by itself");
+    let f = s.update_facts();
+    assert_eq!((f.seen, f.checked, f.kept), (5, 1_798_000_000, std::vec!["viewer-1.0.0-1.1.0.aad".to_string()]));
+    // The delta alone is an update that waits, and Software installs it.
+    let r = s.software_rows().into_iter().find(|r| r.name == "viewer").unwrap();
+    assert_eq!((r.update, r.version.as_str(), r.installed), (true, "1.1.0", Some(("1.0.0".to_string(), false))));
+    assert_eq!(s.updates_waiting(), [("viewer".to_string(), "1.1.0".to_string())]);
+    let t = Provider::pkg_install(&mut s, "viewer", false).unwrap();
+    assert!(t.contains("updated viewer 1.0.0 -> 1.1.0 from a delta"), "{t}");
+    assert!(s.updates_waiting().is_empty() && text(&s.exec("pkg update")).contains("everything is up to date"));
+    // An older list from the same server, one that is over, and one that is not signed.
+    let old = shelf(4, &[&v1], &[], None);
+    assert!(s.take_update("list", &old.list).unwrap_err().contains("number 5 was there before"));
+    assert!(s.take_update("list", &there.list[..there.list.len() - 1]).is_err());
+    s.host.day = 31;
+    assert!(s.take_update("list", &there.list).unwrap_err().contains("counted until 2026-12-30"));
+    assert!(s.update_facts().seen == 5 && s.update_list().is_none());
+    s.host.day = 25;
+    // Another server has its own count.
+    s.host.server = Some(String::from("http://there/list"));
+    assert_eq!((s.update_facts().seen, s.updates_checked()), (0, 0));
+    assert!(s.update_list().is_none());
+    assert!(s.take_update("list", &old.list).is_ok());
+}
+
+#[test]
+fn what_a_new_version_replaces_is_dropped() {
+    let mut s = with_updates(Some("http://here/list"));
+    let v = |n: &str| package_named("viewer", n, "files.read", "");
+    s.fs.write_file(&Cred::KERNEL, "/tmp/viewer.aap", &v("1.0.0"), false).unwrap();
+    s.exec("install /tmp/viewer.aap");
+    let names = |s: &mut Session<RamDisk, UpdateHost>| -> Vec<String> { let mut v: Vec<String> = s.fs.list(&Cred::KERNEL, "/Library/Updates").unwrap().into_iter().map(|l| l.name).filter(|n| n.contains(".aa")).collect(); v.sort(); v };
+    assert_eq!(fetch(&mut s, &shelf(1, &[&v("1.1.0")], &[], None)), [""; 0]);
+    assert_eq!(names(&mut s), ["viewer-1.1.0.aap"]);
+    assert_eq!(fetch(&mut s, &shelf(2, &[&v("1.1.0"), &v("1.2.0")], &[], None)), [""; 0]);
+    assert_eq!(names(&mut s), ["viewer-1.2.0.aap"]);
+    assert_eq!(s.updates_waiting(), [("viewer".to_string(), "1.2.0".to_string())]);
+    // A delta that does not lead there from what is installed, one whose package was altered, and a package not
+    // signed by the build key, though the list names them all.
+    let d = apppkg::delta::make("viewer", (1, 0, 0), (1, 3, 0), &v("1.1.0"), &v("1.3.0")).unwrap();
+    let mut forged = v("1.3.0"); let n = forged.len(); forged[n - 1] ^= 1;
+    let bent = apppkg::delta::make("viewer", (1, 0, 0), (1, 3, 0), &v("1.0.0"), &forged).unwrap();
+    for (file, bytes, why) in [("viewer-1.0.0-1.3.0.aad", &d, "for another version"), ("viewer-1.0.0-1.3.0.aad", &bent, "signature"), ("viewer-1.3.0.aap", &forged, "signature")] {
+        let there = if file.ends_with(".aad") { shelf(3, &[], &[bytes], None) } else { shelf(3, &[bytes], &[], None) };
+        s.take_update("list", &there.list).unwrap();
+        let e = s.take_update(file, bytes).unwrap_err();
+        assert!(e.contains(why) || e.contains("signed"), "{file}: {e}");
+    }
+    assert_eq!(names(&mut s), ["viewer-1.2.0.aap"]);
+}
+
+#[test]
+fn a_program_only_the_server_has_is_fetched_and_installed() {
+    let mut s = with_updates(None);
+    let there = shelf(1, &[&package_named("paint", "1.0.0", "files.read", "requires=colours\n"), &package_named("colours", "2.0.0", "files.read", ""), &package_named("greet", "1.0.0", "files.read", "kind=tool\n"), &package_named("lost", "1.0.0", "files.read", "requires=nowhere\n")], &[], None);
+    assert!(text(&s.exec("pkg install paint")).contains("paint"), "no server");
+    assert!(!s.updates_changed());
+    s.host.server = Some(String::from("http://here/list"));
+    s.updates_changed();
+    assert_eq!(fetch(&mut s, &there), [""; 0]);
+    // Software lists what the server has, but not what cannot be installed.
+    let rows = |s: &mut Session<RamDisk, UpdateHost>| -> Vec<(String, bool, bool)> { s.software_rows().into_iter().map(|r| (r.name, r.away > 0, r.coming)).collect() };
+    assert_eq!(rows(&mut s), [("colours".to_string(), true, false), ("greet".to_string(), true, false), ("paint".to_string(), true, false)]);
+    let (paint, colours) = (there.get("paint-1.0.0.aap").len(), there.get("colours-2.0.0.aap").len());
+    let row = s.software_rows().pop().unwrap();
+    assert_eq!((row.away as usize, row.source.as_str()), (paint + colours, "here"));
+    assert_eq!(s.update_note().unwrap(), aurora_gfx::provider::UpdateNote { server: "here".into(), state: "asked just now".into(), trouble: false });
+    let t = text(&s.exec("pkg install paint"));
+    assert!(t.contains("paint 1.0.0 is being fetched") && s.updates_changed(), "{t}");
+    assert_eq!(rows(&mut s)[2], ("paint".to_string(), true, true));
+    assert!(text(&s.exec("pkg install paint --system")).contains("only the admin can install for everyone"));
+    assert!(text(&s.exec("pkg install greet")).contains("only the admin can install command-line tools"));
+    let t = text(&s.exec("pkg install lost"));
+    assert!(t.contains("lost is not available"), "{t}");
+    assert!(text(&s.exec("pkg install viewer")).contains("viewer"));
+    assert_eq!(s.update_facts().asked, ["paint"]);
+    assert_eq!(fetch(&mut s, &there), [""; 0]);
+    let notes = s.finish_asked("");
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].0 == "Installed" && notes[0].1.contains("colours 2.0.0, paint 1.0.0") && !notes[0].2, "{notes:?}");
+    assert_eq!((s.app_manifest("paint").unwrap().version, s.update_facts().asked.len()), ((1, 0, 0), 0));
+    // One that did not come.
+    s.exec("become admin 0000");
+    assert!(text(&s.exec("pkg install greet")).contains("is being fetched"));
+    let notes = s.finish_asked("greet 1.0.0: it does not answer");
+    assert!(notes[0].0 == "greet not installed" && notes[0].1.contains("does not answer") && notes[0].2, "{notes:?}");
+    // Asked for by somebody who is not there now: kept for them.
+    assert!(text(&s.exec("pkg install greet")).contains("is being fetched"));
+    s.exec("become alice 1111");
+    assert!(s.finish_asked("").is_empty());
+    assert_eq!(s.update_facts().asked, ["greet"]);
+}
+
+#[test]
+fn a_revocation_list_comes_with_the_updates() {
+    let mut s = with_updates(Some("http://here/list"));
+    let v = |n: &str| package_named("viewer", n, "files.read", "");
+    s.fs.write_file(&Cred::KERNEL, "/tmp/viewer.aap", &v("1.0.0"), false).unwrap();
+    s.exec("install /tmp/viewer.aap");
+    let signed = |g: u64| aurora_crypto::sign::sign_program(&SEED, apppkg::REVOCATION_NAME, std::format!("aurora-revocation 1\ngeneration {g}\npackage viewer 1.1.0\n").as_bytes());
+    // The revoked version is not kept, though the server still has it.
+    let wrong = fetch(&mut s, &shelf(1, &[&v("1.1.0")], &[], Some((3, signed(3)))));
+    assert!(wrong.len() == 1 && wrong[0].contains("viewer 1.1.0 is revoked"), "{wrong:?}");
+    assert_eq!((s.revocation.as_ref().unwrap().generation, s.host.revoked, s.update_facts().revoked), (3, 1, 3));
+    // An older one under a higher number in the list does not go in.
+    let there = shelf(2, &[], &[], Some((9, signed(2))));
+    s.take_update("list", &there.list).unwrap();
+    assert!(s.take_update("revoked", there.get("revoked")).unwrap_err().contains("only move forward"));
+}

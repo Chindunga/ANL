@@ -28,6 +28,9 @@ pub struct Bundle { pub path: String, pub scope: Scope, pub m: Manifest }
 #[derive(Clone, Debug)]
 pub struct Entry { pub file: String, pub m: Manifest, pub source: String, pub signer: String }
 
+/// A newer version, its package, and a delta to it.
+type Newer<'a> = (apppkg::updates::Version, Option<&'a Entry>, Option<&'a (apppkg::delta::Header, String)>);
+
 /// Built-in apps that ship sealed under `/System/Applications`.
 pub const BUILT_IN: [&str; 8] = ["Files", "Terminal", "Find", "Settings", "Notes", "Task Manager", "Player", "Software"];
 
@@ -278,7 +281,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     }
 
     /// Today, from the host clock (for certificate end dates).
-    fn today(&self) -> Option<apppkg::developer::Date> {
+    pub(crate) fn today(&self) -> Option<apppkg::developer::Date> {
         let t = self.host.clock_text();
         apppkg::developer::parse_date(&t).or_else(|| {
             // "Sunday 29 November 2026, 14:05"
@@ -302,6 +305,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         };
         let shown = r.as_ref().map(|_| String::new()).map_err(|e| e.clone());
         self.record_history(action, &what, &shown);
+        self.updates.changed |= r.is_ok();
         r
     }
 
@@ -434,6 +438,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let what = self.find_bundle(app).map_or_else(|| app.to_string(), |b| format!("{} {}", b.m.name, b.m.version_text()));
         let r = self.remove_app_inner(app);
         self.record_history("remove", &what, &r);
+        self.updates.changed |= r.is_ok();
         r
     }
 
@@ -518,18 +523,18 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         out
     }
 
-    fn row_of(m: &Manifest, source: &str, installed: Option<&Bundle>, signer: &str, previous: String) -> PkgRow {
+    pub(crate) fn row_of(m: &Manifest, source: &str, installed: Option<&Bundle>, signer: &str, previous: String) -> PkgRow {
         PkgRow {
             name: m.name.clone(), title: if m.title.is_empty() { m.name.clone() } else { m.title.clone() }, summary: m.summary.clone(),
             version: m.version_text(), tool: m.kind == Kind::Tool, perms: m.perms.0, requires: m.requires.clone(),
             installed: installed.map(|b| (b.m.version_text(), b.scope != Scope::User)),
             update: installed.is_some_and(|b| b.m.version < m.version), source: source.to_string(), signer: signer.to_string(),
-            previous,
+            previous, away: 0, coming: false,
         }
     }
 
     /// Package deltas in the catalogs: (header, file).
-    fn deltas(&mut self) -> Vec<(apppkg::delta::Header, String)> {
+    pub(crate) fn deltas(&mut self) -> Vec<(apppkg::delta::Header, String)> {
         let mut dirs: Vec<String> = apppkg::CATALOGS.iter().map(|s| s.to_string()).collect();
         for l in self.fs.list(&Cred::KERNEL, "/media").unwrap_or_default() { dirs.push(format!("/media/{}/Packages", l.name)); }
         let mut out = Vec::new();
@@ -544,6 +549,20 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         out
     }
 
+    /// The way to a newer version of an installed package, if a catalog has one: the version, the whole package, and a delta
+    /// from the installed one.
+    fn newer<'a>(b: &Bundle, cat: &'a [Entry], deltas: &'a [(apppkg::delta::Header, String)]) -> Option<Newer<'a>> {
+        let full = cat.iter().find(|e| e.m.name == b.m.name && e.m.version > b.m.version);
+        let delta = deltas.iter().filter(|(h, _)| h.name == b.m.name && h.from == b.m.version && h.to > b.m.version).max_by_key(|(h, _)| h.to);
+        full.map(|e| e.m.version).max(delta.map(|(h, _)| h.to)).map(|v| (v, full, delta))
+    }
+
+    /// Whether `name` is installed and a catalog has a newer version.
+    pub(crate) fn update_waits(&mut self, name: &str) -> bool {
+        let (cat, deltas) = (self.catalog(), self.deltas());
+        self.installed_bundles().iter().any(|b| b.m.name == name && Self::newer(b, &cat, &deltas).is_some())
+    }
+
     /// Updates installed packages (all you may change, or only `only`) to the newest version in the catalogs.
     /// A delta from the installed version is used when one reaches that version; the package it makes must
     /// still be signed by the build key. Returns one line per package.
@@ -555,10 +574,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         for b in self.installed_bundles() {
             if only.is_some_and(|n| n != b.m.name) || seen.contains(&b.path) { continue; }
             seen.push(b.path.clone());
-            let full = cat.iter().find(|e| e.m.name == b.m.name && e.m.version > b.m.version);
-            let delta = deltas.iter().filter(|(h, _)| h.name == b.m.name && h.from == b.m.version && h.to > b.m.version).max_by_key(|(h, _)| h.to);
-            let best = full.map(|e| e.m.version).max(delta.map(|(h, _)| h.to));
-            let Some(target) = best else { continue };
+            let Some((target, full, delta)) = Self::newer(&b, &cat, &deltas) else { continue };
             if b.scope != Scope::User && !self.me.admin {
                 lines.push(format!("{} {} can be updated to {}.{}.{} by the admin", b.m.name, b.m.version_text(), target.0, target.1, target.2));
                 continue;
@@ -590,11 +606,9 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 }
             };
             // Anything the new version needs that is not installed comes first.
-            if let Ok(m) = apppkg::peek(&bytes) {
-                for r in &m.requires {
-                    if self.find_bundle(r).is_none() { self.install_from_catalog(r, b.scope != Scope::User)?; }
-                }
-            }
+            let needs = apppkg::peek(&bytes).map(|m| m.requires).unwrap_or_default();
+            let missing = needs.iter().find_map(|r| if self.find_bundle(r).is_some() { None } else { self.install_from_catalog(r, b.scope != Scope::User).err() });
+            if let Some(why) = missing { lines.push(format!("{} not updated: {}", b.m.name, why)); continue; }
             match self.install_package_opts(&bytes, b.scope != Scope::User, "update", false) {
                 Ok((m, _)) => lines.push(format!("updated {} {} -> {} {}", m.name, b.m.version_text(), m.version_text(), how)),
                 Err(e) => lines.push(format!("{} not updated: {}", b.m.name, e)),
@@ -626,6 +640,17 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             let signer = self.bundle_signer(b);
             rows.push(Self::row_of(&b.m, &b.path, Some(b), &signer, kept(&b.m.name)));
         }
+        // A delta alone leads to a newer version too. What that one says of itself is in the update server's list.
+        let deltas = self.deltas();
+        for b in &have {
+            let Some((to, None, _)) = Self::newer(b, &cat, &deltas) else { continue };
+            let listed = self.update_list().and_then(|l| l.newest(&b.m.name)).filter(|i| i.version() == to).and_then(|i| if let apppkg::updates::What::Package(m) = &i.what { Some(m.clone()) } else { None });
+            let Some(r) = rows.iter_mut().find(|r| r.name == b.m.name) else { continue };
+            if let Some(m) = listed { *r = Self::row_of(&m, &r.source, Some(b), &r.signer, r.previous.clone()); }
+            (r.version, r.update) = (apppkg::updates::version_text(to), true);
+        }
+        let more = self.rows_on_server(&rows);
+        rows.extend(more);
         rows
     }
 
@@ -757,7 +782,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                         r.lines.push(format!("  {}", p.summary));
                         r.lines.push(format!("  asks for:   {}", Perms(p.perms).list()));
                         r.lines.push(format!("  needs:      {}", if p.requires.is_empty() { String::from("nothing") } else { p.requires.join(", ") }));
-                        r.lines.push(format!("  from:       {}", p.source));
+                        r.lines.push(format!("  from:       {}", if p.away > 0 { format!("{}, {} to fetch", p.source, human(p.away)) } else { p.source.clone() }));
                         if let Some(by) = self.signed_by(n) { r.lines.push(format!("  signed by:  {}", by)); }
                         r.lines.push(format!("  installed:  {}", p.installed.map_or(String::from("no"), |(v, s)| format!("{} {}", v, if s { "for everyone" } else { "for you" }))));
                     }
@@ -766,7 +791,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             }
             Some("install") => {
                 let Some(n) = args.get(1) else { self.need(&[], 1, name, r); return };
-                match self.install_from_catalog(n, system) { Ok(m) => r.lines.push(format!("{}{}", style::OK, m)), Err(e) => r.lines.push(err(name, e)) }
+                match self.install_or_fetch(n, system) { Ok(m) => r.lines.push(format!("{}{}", style::OK, m)), Err(e) => r.lines.push(err(name, e)) }
             }
             Some("remove") => {
                 let Some(n) = args.get(1) else { self.need(&[], 1, name, r); return };
@@ -776,6 +801,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 Ok(v) => for l in v { r.lines.push(format!("{}{}", style::OK, l)); },
                 Err(e) => r.lines.push(err(name, e)),
             },
+            Some("check") => self.check_call(name, r),
             Some("rollback") => {
                 let Some(n) = args.get(1) else { self.need(&[], 1, name, r); return };
                 match self.rollback_package(n) { Ok(m) => r.lines.push(format!("{}{}", style::OK, m)), Err(e) => r.lines.push(err(name, e)) }
@@ -791,7 +817,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 r.lines.push(format!("{}Package history  -  {} entr{} in {}", style::HEAD, lines.len(), if lines.len() == 1 { "y" } else { "ies" }, apppkg::HISTORY));
                 for l in &lines[lines.len().saturating_sub(n)..] { r.lines.push(format!("  {}", l)); }
             }
-            Some(_) => r.lines.push(err(name, "use list, search, info, inspect, install, remove, update, rollback or history")),
+            Some(_) => r.lines.push(err(name, "use list, search, info, inspect, install, remove, check, update, rollback or history")),
         }
     }
 
@@ -831,7 +857,7 @@ fn where_text(s: Scope) -> &'static str {
 }
 
 fn pkg_line(p: &PkgRow) -> String {
-    let state = match &p.installed { Some((v, s)) => format!("installed {} {}{}", v, if *s { "for everyone" } else { "for you" }, if p.update { ", update available" } else { "" }), None => String::from("not installed") };
+    let state = match &p.installed { Some((v, s)) => format!("installed {} {}{}", v, if *s { "for everyone" } else { "for you" }, if p.update { ", update available" } else { "" }), None if p.coming => String::from("on its way from the server"), None if p.away > 0 => format!("on the server, {}", human(p.away)), None => String::from("not installed") };
     format!("  {:<15} {:<8} {:<5} {}  [{}]", p.name, p.version, if p.tool { "tool" } else { "app" }, p.summary, state)
 }
 

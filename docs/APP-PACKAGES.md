@@ -23,6 +23,7 @@ Name.app/Contents/Resources/   bundle resources
 | `~/Library/Application Support/<app>` and `~/Library/Preferences/<app>` | An app's data and settings | The user; only that app's bundle may reach its own folders |
 | `/opt/aura` | Command-line tools and their dependencies | Admin |
 | `/Library/Packages` | Extra catalogs added by the admin | Admin |
+| `/Library/Updates` | What `updaterd` fetched from the update server, a catalog like the others | Nobody (the kernel keeps it) |
 
 AuroraOS uses `/opt/aura` where macOS package managers use `/opt/homebrew` or
 `/usr/local`. Uninstalling removes the bundle and its grants but keeps the
@@ -116,6 +117,7 @@ Aura Shell.
 | `pkg install <name> [--system]` | Installs the package and what it requires, dependencies first. |
 | `pkg remove <name>` | Removes it; refuses while another installed package needs it. |
 | `pkg update [<name>]` | Updates installed packages (admin only), from a delta when one fits. |
+| `pkg check` | Says where updates come from, when the server was asked and is asked next, and asks it now (admin). |
 | `pkg rollback <name>` | Returns to the version the last update replaced (admin only). |
 | `pkg inspect <file.aap>` | Shows a package file without installing it: name, version, size, SHA-256, signer, certificate (allowed permissions, end date), permissions, sandbox, requirements, and whether this system would take it and why not. |
 | `pkg history [n]` | The last `n` (default 20) installs, updates, rollbacks and removals, with who did them and why one failed (`/var/log/packages.log`, newest 400 kept). |
@@ -252,6 +254,61 @@ app shows one switch per declared permission for the current user and, for the
 admin, an Ask / Allowed / Blocked chip per permission for everyone. Built-in
 apps and processes use fixed rights and are shown read-only.
 
+## Updates from a server
+
+An administrator names a server's list once:
+
+    config set update-server https://updates.example/aurora/list
+
+`none`, the default, means that nobody is asked and nothing runs. From then on
+`updaterd`, a daemon under initd, asks once a day (`apppkg::updates::Pace`: up
+to an eighth of a day later, so that many computers do not ask together; after
+a failure again in 5 minutes, then twice as late each time, up to 6 hours).
+`pkg check` and Check now in Software ask at once.
+
+It fetches the newest version of what is installed here, as a delta if the list
+has a fitting one, and a newer revocation list, which is put to work at once.
+Nothing is installed without a person: a notification says that updates are
+ready, and `pkg update` or Software installs them. Programs that are only on the
+server are in `pkg list`, `pkg search` and Software with the size to
+fetch. Installing one fetches it with what it requires, then installs it
+for the person who asked, who gets a notification.
+
+**The server** is any web server with a folder of files. `aurora-index` (in
+`tools/sign`) writes the list:
+
+    aurora-index <key-dir> <folder> [--days <n>] [--deltas]
+
+The folder holds signed packages, deltas and, as `revoked`, a revocation list.
+`--deltas` makes the missing deltas from every older version in the folder to the
+newest. The list has a number that counts up, the day it was made and the last day it counts
+(14 days, or `--days`): it has to be made anew before that, even if nothing
+changed. A computer that is shown an older list than before, or one that is over,
+says so and does not take it for "nothing new".
+
+**Trust.** The list is signed, with the build key, or with a key of its own that
+the build key certified until a day (`aurora-index certify`), so that the build
+key need not be where lists are made. That key can offer packages and
+hide them, never make one: each file must have the size and SHA-256 the
+list says and pass the same signature check as a package from anywhere else.
+`updaterd` has its own account (`update`, uid 911), no file system and no other
+rights than the network; the kernel checks the signatures again and keeps only
+what the list names. With `https` the server's certificate is checked against
+the trust store as well. Plain `http` works too: what is installed is as
+safe, but others on the way see what is fetched, and can hold it back. The server learns the
+address of the computer and which files it asks for; the request names the system
+(`AuroraOS-updaterd/1`) and nothing of the computer.
+
+A transfer that breaks is taken up where it stopped (`Range`), four times; a file that
+is not what the list says is dropped. A server can send the asker on to another
+place, five times at most and never from `https` to `http`.
+
+`abi/updateipc.rs` has the protocol between daemon and kernel, `apppkg/src/updates.rs` the
+list's format. Tests: `apppkg`, `netproto::http` and `aush` host tests, the
+`updates` fuzz target, and the QEMU suite `updates` with a server that cuts
+transfers, sends altered files, old, expired, unsigned and forged lists, loops and
+wrong certificates (`scripts/updateserver.py`).
+
 ## Software
 
 The Software app has Browse, Installed and History lists and a detail sheet that shows
@@ -271,7 +328,8 @@ first. The Installed tab carries the number of updates waiting; each such row
 shows the versions it goes from and to, and Update all updates them in one go,
 each where it is installed, and says which failed (host test
 `software_lists_search_sort_and_count_updates`; the preview's `perms` pictures;
-QEMU `app-permissions` searches and sorts).
+QEMU `app-permissions` searches and sorts). With an update server, the line at
+the bottom of Installed says when it was asked and what went wrong, and Check now asks it.
 
 An installed app that keeps the version an update replaced (`Contents/previous`)
 shows Roll back to <version> on its sheet. It does what `pkg rollback` does, for
@@ -296,8 +354,8 @@ installed from the Terminal shows. Tested by the host test `package_updates_use_
 - System Integrity is enforced by the running system's call layer only.
 - Software is not on the shelf; open it from Find or `open Software`.
 - Screen reader support is not claimed.
-- Updates run when the admin asks; there is no background check or
-  download from a server. System updates (the EFI slots) have no in-OS writer.
+- Updates are fetched on their own and installed when a person says so. System
+  updates (the EFI slots) have no in-OS writer.
 - Not verified on physical hardware.
 
 ## Tests

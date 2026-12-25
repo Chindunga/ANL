@@ -122,6 +122,10 @@ jobs:
         id: clock
         continue-on-error: true
         run: ONLY=clock RUN_BUILD=0 timeout 1200 python3 scripts/qemu-test.py 2>&1 | tee target/suite-clock.log; test "${PIPESTATUS[0]}" = 0
+      - name: Updates smoke (a server that behaves and one that does not)
+        id: updates
+        continue-on-error: true
+        run: ONLY=updates RUN_BUILD=0 timeout 1200 python3 scripts/qemu-test.py 2>&1 | tee target/suite-updates.log; test "${PIPESTATUS[0]}" = 0
         shell: bash
 
       - name: Main suite
@@ -152,8 +156,8 @@ jobs:
       - name: Result
         if: always()
         run: |
-          echo "process: ${{ steps.process.outcome }}, services: ${{ steps.services.outcome }}, gpu: ${{ steps.gpu.outcome }}, wifi: ${{ steps.wifi.outcome }}, ec: ${{ steps.ec.outcome }}, usb: ${{ steps.usb.outcome }}, ipv6: ${{ steps.ipv6.outcome }}, clock: ${{ steps.clock.outcome }}, main: ${{ steps.main.outcome }}"
-          test "${{ steps.process.outcome }}" = success && test "${{ steps.services.outcome }}" = success && test "${{ steps.gpu.outcome }}" = success && test "${{ steps.wifi.outcome }}" = success && test "${{ steps.ec.outcome }}" = success && test "${{ steps.usb.outcome }}" = success && test "${{ steps.ipv6.outcome }}" = success && test "${{ steps.clock.outcome }}" = success && test "${{ steps.main.outcome }}" != failure
+          echo "process: ${{ steps.process.outcome }}, services: ${{ steps.services.outcome }}, gpu: ${{ steps.gpu.outcome }}, wifi: ${{ steps.wifi.outcome }}, ec: ${{ steps.ec.outcome }}, usb: ${{ steps.usb.outcome }}, ipv6: ${{ steps.ipv6.outcome }}, clock: ${{ steps.clock.outcome }}, updates: ${{ steps.updates.outcome }}, main: ${{ steps.main.outcome }}"
+          test "${{ steps.process.outcome }}" = success && test "${{ steps.services.outcome }}" = success && test "${{ steps.gpu.outcome }}" = success && test "${{ steps.wifi.outcome }}" = success && test "${{ steps.ec.outcome }}" = success && test "${{ steps.usb.outcome }}" = success && test "${{ steps.ipv6.outcome }}" = success && test "${{ steps.clock.outcome }}" = success && test "${{ steps.updates.outcome }}" = success && test "${{ steps.main.outcome }}" != failure
 
   # The same tests on a kernel and programs built with overflow checks: an arithmetic wrap, silent in a release
   # build, panics here (risk R-13). A job of its own, so it runs beside the other.

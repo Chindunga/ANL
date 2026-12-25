@@ -19,7 +19,7 @@ holds that role yet.
  ring 3   apps (aush, Files, Notes, Player, Terminal, third-party .app)
           desktopd (compositor + WM)   mediad (sandboxed decoders)
           initd ── notifyd  logd  configd  devd; port daemons: powerd  netd  acpid  speechd
-            printd  timed
+            printd  timed  updaterd
           workers bound to a resource: desktopd (per session)  fsd (per volume)
             mediad (per clip)
             drivers (per device): ahci nvme hda xhci/ehci/uhci ps2 e1000 rtl8139
@@ -63,6 +63,7 @@ holds that role yet.
 | speechd | `userland/src/bin/speechd.rs`, crate `speech/` | The screen reader's voice: turns the reader's announcements into sound (English) and hands it to the kernel for the HD Audio card. Started and restarted by initd (unit `speechd`); only initd may start it | `speechport.rs`, initd | Accessibility |
 | printd | `userland/src/bin/printd.rs`, crate `printproto/` | Printing to network printers: the queue, IPP and IPPS, finding printers. Started and restarted by initd (unit `printd`); only initd may start it | `printport.rs`, netd, initd | Drivers |
 | timed | `userland/src/bin/timed.rs`, `netproto::ntp` | The time of day: asks a server on the network (NTP) if an administrator wants that, or takes the time an administrator sets. Started and restarted by initd (unit `timed`); only initd may start it | `timeport.rs`, netd, configd's settings, initd | Networking |
+| updaterd | `userland/src/bin/updaterd.rs`, `apppkg::updates`, `netproto::http` | New versions of programs: asks the server an administrator named for its signed list and fetches what is newer than what is here. Installs nothing. Started and restarted by initd (unit `updaterd`); only initd may start it | `updateport.rs`, netd, configd's settings, initd | Packages and permissions |
 | fsd | `userland/src/bin/fsd.rs`, crate `vfs/` | FAT, exFAT, ext, NTFS, ISO, APFS parsers; encrypted AuraFS volumes | `ufs.rs`, block drivers | Storage |
 | desktopd | `userland/src/bin/desktopd.rs`, crate `gfx/` | Desktop, window manager, renderer, damage | `udesk.rs` | Graphics |
 | mediad | `userland/src/bin/mediad.rs`, crate `media/` | Sandboxed audio and video decoding | `player.rs` | Graphics/media |

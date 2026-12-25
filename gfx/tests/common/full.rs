@@ -1,5 +1,5 @@
 //! A system for the tests of the desktop's windows.
-use aurora_gfx::provider::{Answer, ElevateReq, Found, HardwareSnapshot, Health, Item, MediaInfo, PermGroup, PermRow, PkgRow, Person, Power, PromptReq, Provider, Run, ServiceRow, TaskRow, TaskSnapshot, Vol};
+use aurora_gfx::provider::{Answer, ElevateReq, Found, HardwareSnapshot, Health, Item, MediaInfo, PermGroup, PermRow, PkgRow, Person, Power, PromptReq, Provider, Run, ServiceRow, TaskRow, UpdateNote, TaskSnapshot, Vol};
 
 /// A system with something of everything. What the desktop asks of it is in `asked`.
 #[derive(Default)]
@@ -37,10 +37,16 @@ impl Provider for Full {
     fn set_system_perm(&mut self, a: &str, p: u16, s: u8) -> Result<(), String> { self.ask(format!("everyone {a} {p} {s}")).map(|_| ()) }
     fn pkg_rows(&mut self) -> Vec<PkgRow> {
         let row = |name: &str, installed: Option<(String, bool)>, update| PkgRow { name: name.into(), title: name.into(), summary: format!("The {name} app"), version: "2.0".into(), perms: 3, installed, update, previous: if update { "0.9".into() } else { String::new() }, ..PkgRow::default() };
-        vec![row("paint", Some(("1.0".into(), true)), true), row("sketch", None, false), row("tunes", Some(("2.0".into(), false)), false)]
+        vec![row("paint", Some(("1.0".into(), true)), true), row("sketch", None, false), row("tunes", Some(("2.0".into(), false)), false),
+            PkgRow { away: 70_000, coming: self.config.iter().any(|c| c.0 == "coming"), ..row("voice", None, false) }]
     }
     fn pkg_history(&mut self) -> Vec<String> { vec!["2026-12-22T05:30:00  alice  install  paint 1.0  ok".into(), "2026-12-23T05:30:00  alice  update  tunes 2.0  failed: no room".into()] }
     fn pkg_install(&mut self, n: &str, everyone: bool) -> Result<String, String> { self.ask(format!("install {n} {everyone}")) }
+    fn update_note(&mut self) -> Option<UpdateNote> {
+        let asked = self.config.iter().any(|c| c.0 == "checked");
+        Some(UpdateNote { server: "updates.example".into(), state: if asked { "asking for the list" } else { "asked 5 min ago" }.into(), trouble: false })
+    }
+    fn updates_check(&mut self) -> Result<(), String> { self.config.push(("checked".into(), String::new())); self.ask(String::from("check")).map(|_| ()) }
     fn pkg_remove(&mut self, n: &str) -> Result<String, String> { self.ask(format!("remove {n}")) }
     fn pkg_rollback(&mut self, n: &str) -> Result<String, String> { self.ask(format!("rollback {n}")) }
     fn wifi_networks(&mut self) -> Vec<String> { vec!["Home\t-40\t1\t1\t1".into(), "Cafe\t-60\t0\t0\t0".into()] }

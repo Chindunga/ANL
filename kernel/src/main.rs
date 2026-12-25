@@ -80,6 +80,7 @@ mod acpisvc;
 mod speechport;
 mod printport;
 mod timeport;
+mod updateport;
 mod intel_media;
 mod telemetry;
 mod hotplug;

@@ -139,6 +139,7 @@ pub(crate) fn network(con: &mut Console) {
         if let Some(sv) = n.serve.as_mut() { for l in sv.log.drain(..) { serial::write_line(&l); } }
     }
     timeport::poll(&mut con.s);
+    updateport::poll(&mut con.s);
 }
 
 /// Starts the person's shell again if it ended (with a limit).
@@ -316,14 +317,22 @@ pub(crate) fn exits(con: &mut Console, out: &mut Outbox) {
             if acpisvc::owns(*pid) { acpisvc::line(&c); continue; }
             if *uid == proc::SERVICE_UID {
                 // configd is the authority for the system's settings: the kernel applies what it says.
-                if let Some(r) = c.strip_prefix("configd: apply ") { if proc::init_service("configd") == Some(*pid) { apply_setting(r); } }
+                if proc::init_service("configd") == Some(*pid) {
+                    if let Some(r) = c.strip_prefix("configd: apply ") { apply_setting(r); }
+                    // It says no to `config set`: whoever typed that is at the screen, and reads why.
+                    if let Some((k, _)) = c.strip_prefix("configd: refused ").and_then(|r| r.split_once(" from pid 0: ")) {
+                        let said = format!("config: {} not changed: that is not a value the system can use", k);
+                        if TEST_SERIAL { serial::write_line(&format!("out: {}", said)); }
+                        out.output(alloc::vec![(con.s.me.uid, format!("{}{}", aurora_gfx::provider::style::ERR, said))]);
+                    }
+                }
                 // devd is the authority for restarting drivers started after boot (see udrv.rs).
                 if let Some(r) = c.strip_prefix("devd: ") { if proc::init_service("devd") == Some(*pid) { udrv::devd_line(r); } }
                 svclog!("{}", c);
                 continue;
             }
             // The last words of a daemon with a kernel port (while it runs, its port reads them).
-            let daemon = [drivers::stack::NET_UID, pwrport::POWER_UID, acpisvc::ACPI_UID, speechport::SPEECH_UID, printport::PRINT_UID, timeport::TIME_UID].contains(uid);
+            let daemon = [drivers::stack::NET_UID, pwrport::POWER_UID, acpisvc::ACPI_UID, speechport::SPEECH_UID, printport::PRINT_UID, timeport::TIME_UID, updateport::UPDATE_UID].contains(uid);
             if *uid == udesk::DESKTOP_UID || daemon { klog!("{}", c); continue; }
             if TEST_SERIAL { serial::write_line(&format!("{}: {}", if *pid == con.shell { "out" } else { "proc" }, c)); }
         }

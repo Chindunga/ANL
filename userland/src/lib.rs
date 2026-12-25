@@ -28,6 +28,8 @@ pub mod speechipc;
 pub mod printipc;
 #[path = "../../abi/timeipc.rs"]
 pub mod timeipc;
+#[path = "../../abi/updateipc.rs"]
+pub mod updateipc;
 use sysabi::Errno;
 
 fn checked(r: u64) -> Result<u64, Errno> {

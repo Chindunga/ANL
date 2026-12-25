@@ -174,6 +174,15 @@ fn what_a_key_does_on_a_control() {
     key(&mut d, p, Key::Enter);
     assert!(on(&d).value.starts_with("tunes"));
     key(&mut d, p, Key::Escape);
+    // The update server under the list of what is installed: asked now, and what it does shows by itself.
+    p.asked.clear();
+    tab_to(&mut d, p, "Browse");
+    key(&mut d, p, Key::Right);
+    tab_to(&mut d, p, "Check now");
+    assert_eq!(on(&d).value, "updates.example, asked 5 min ago");
+    key(&mut d, p, Key::Enter);
+    d.tick(5_000, p);
+    assert_eq!((p.asked.as_slice(), on(&d).value.as_str()), (&["check".to_string()][..], "updates.example, asking for the list"));
     // Task Manager: end a process, asked twice.
     p.asked.clear();
     key(&mut d, p, Key::TaskManager);

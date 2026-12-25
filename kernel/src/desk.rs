@@ -325,6 +325,12 @@ impl Desk {
                 let r = self.screen.shell_effects(alloc::vec![note], con);
                 self.bump(r);
             }
+            for (title, text, warn) in updateport::take_notes() {
+                // Behind the sign-in screen it only waits in the centre.
+                let note = aurora_gfx::provider::Effect::Notify(title, text, warn && !self.screen.locked());
+                let r = self.screen.shell_effects(alloc::vec![note], con);
+                self.bump(r);
+            }
             for req in self.screen.take_media_requests() {
                 let hda = con.s.host.hw.hda.as_mut();
                 match (req, con.player.as_mut()) {

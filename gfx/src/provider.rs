@@ -172,7 +172,14 @@ pub struct PkgRow {
     pub signer: String,
     /// The earlier version kept with the installed one, which a rollback returns to ("" when none is kept).
     pub previous: String,
+    /// Bytes that have to come from the update server before it can be installed (0: it is here), and whether they were
+    /// asked for already.
+    pub away: u64, pub coming: bool,
 }
+
+/// The update server, for the Software window: which one, what is known of it, and whether something is wrong.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UpdateNote { pub server: String, pub state: String, pub trouble: bool }
 
 /// A held app request waiting for the person at the screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -196,6 +203,10 @@ pub trait Provider {
     fn pkg_rows(&mut self) -> Vec<PkgRow> { Vec::new() }
     /// The package history, oldest first, as `pkg history` prints it (without styling).
     fn pkg_history(&mut self) -> Vec<String> { Vec::new() }
+    /// The update server, if one is set.
+    fn update_note(&mut self) -> Option<UpdateNote> { None }
+    /// Has the update server asked now.
+    fn updates_check(&mut self) -> Result<(), String> { Err(String::from("not supported")) }
     fn pkg_install(&mut self, _name: &str, _system: bool) -> Result<String, String> { Err(String::from("not supported")) }
     fn pkg_install_file(&mut self, _path: &str, _system: bool) -> Result<String, String> { Err(String::from("not supported")) }
     fn pkg_remove(&mut self, _name: &str) -> Result<String, String> { Err(String::from("not supported")) }

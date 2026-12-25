@@ -1,0 +1,14 @@
+# New versions of programs: the sole authority for updates. initd decides when it runs; the kernel gives it its own
+# account (update, uid 911), a sandbox of console, memory, messages and network connections, and the update port (what is
+# installed here, and the files it brings), and refuses to start it for anyone but initd. It asks the server an
+# administrator named, and nobody while none is; the kernel checks the signatures and keeps the files.
+[service]
+name = "updaterd"
+exec = "updaterd"
+
+[restart]
+policy = "always"
+max = 5
+backoff = "exponential"
+base_ms = 1000
+stable_ms = 10000

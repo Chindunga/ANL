@@ -21,6 +21,7 @@ the kernel runs; nothing is copied into a test double.
 | `tpm2` | Every reply the kernel reads from a TPM, and the attestation structure. | A broken or hostile TPM must not stop the kernel. |
 | `elf` | The kernel's ELF loader (`abi/elf.rs`, shared with the kernel), loading into a model address space. | It loads every program. |
 | `print` | HTTP and IPP answers from a printer. | Any device on the network can say it is a printer. |
+| `updates` | What an update server sends: addresses, HTTP answers cut anywhere, the list before and after its signature is checked; the facts the kernel writes for `updaterd`. | The server, or whoever answers in its place, may be hostile. |
 | `net` | The packet filter, router advertisements, DHCPv6 answers and certificates. | They arrive from the network. |
 | `stack` | netd's TCP/IP stack: smoltcp with netd's features, sizes and sockets. Raw frames, TCP segments that follow its sequence numbers, DHCP and UDP datagrams, time passing and what programs do. Everything it sends must be whole, and it must come to rest. | Every frame the firewall lets in reaches it. |
 | `wifi` | 802.11 frames as a station receives them, and the WPA handshake. | Anyone in radio range can send them. |

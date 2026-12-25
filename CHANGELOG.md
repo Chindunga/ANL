@@ -2,6 +2,9 @@
 
 ## Unreleased (after 0.11.0)
 
+- Updates come from a server. An administrator names it once, `config set update-server https://…/list`; none is asked before that. Once a day the computer looks at the server's signed list, fetches new versions of the programs that are installed, mostly only what changed, and says that they are ready. Software or `pkg update` installs them. Programs that are only on the server can be installed from Software and with `pkg install`. `pkg check` and Check now ask at once. `aurora-index` makes the list for a folder on any web server.
+- Terminal: a line in the middle of a long output is no longer broken in two. It was, wherever a program had written 8 KiB faster than the desktop took them.
+- Settings: `config set` says so in the Terminal when a value cannot be used. That was only in the log.
 - Security: crash reports in `/var/log/crash/` hold what the program had in memory, up to 4 MiB of it, and every account on the computer could read them. This was so in all earlier versions. They are now private to the account whose program it was, and encrypted. Reports from earlier versions become readable for administrators only at the first start.
 - Stability: when something goes wrong in the kernel itself, the screen says so and the computer starts again after 30 seconds. It used to freeze with the last picture until someone turned it off. A report is kept over the restart and written to `/var/log/crash/`, and the next person to sign in is told. After three times in a row it stays stopped, and says so.
 - Stability: a rare crash of the whole system is fixed ("general protection fault"), on computers with more than one processor and mostly seconds after the start. Two processors could use the same kernel stack for a moment. All earlier versions have this fault. If the kernel does stop, all processors stop now, so that nothing goes on to write files.

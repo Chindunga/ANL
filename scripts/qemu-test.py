@@ -186,7 +186,7 @@ class Qemu:
         # Test images log every break of the kernel's lock order (KERNEL-INVARIANTS.md §1) once per place.
         for l in sorted(set(re.findall(r"lockcheck: [^\n]*", log()))): failures.append(f"{self.tag}: {l}")
         # What a daemon with a kernel port writes is the port's: here it went where any program's lines go.
-        for d in sorted(set(re.findall(r"^proc: (powerd|netd|acpid|speechd|printd|timed): ", log(), re.M))): failures.append(f"{self.tag}: a line of {d}'s missed its port")
+        for d in sorted(set(re.findall(r"^proc: (powerd|netd|acpid|speechd|printd|timed|updaterd): ", log(), re.M))): failures.append(f"{self.tag}: a line of {d}'s missed its port")
         # They also compare every frame with the last one, and samples of them with a full composition: a pixel that
         # changed and was not reported stays wrong on the display until something else draws over it.
         wrong = re.findall(r"damage: \d+ pixels changed outside[^\n]*|compose: \d+ pixels differ from a full composition[^\n]*", log())
@@ -381,17 +381,18 @@ def account_smoke():
             q.mon("sendkey tab")
             q.type(recovery)
             no_shell()
-            q.mon(f"screendump {shot}", 1.0)
+            # The code comes after the recovery code was checked, which takes a while on a busy computer.
+            for i in range(4): time.sleep(2 * i); q.mon(f"screendump {shot}{i}", 1.0)
             q.mon("sendkey ret")
         finally:
             q.quit()
         record = read_db().split()
         assert len(record) == 3 and record[0] == "aurora-enrollment-v2"
         assert record[1] != verifier.hex() and record[2] == recovery_verifier.hex()
-        width, height = map(int, subprocess.check_output(["identify", "-format", "%w %h", shot]).split())
+        width, height = map(int, subprocess.check_output(["identify", "-format", "%w %h", shot + "0"]).split())
         replacement = None
-        for threshold in ("38%", "53%", "65%"):
-            crop = subprocess.check_output(["convert", shot, "-crop", f"510x36+{width // 2 - 255}+{height // 2 + 116}",
+        for i, threshold in [(i, t) for i in range(4) for t in ("38%", "53%", "65%")]:
+            crop = subprocess.check_output(["convert", f"{shot}{i}", "-crop", f"510x36+{width // 2 - 255}+{height // 2 + 116}",
                                             "+repage", "-colorspace", "gray", "-negate", "-resize", "300%",
                                             "-threshold", threshold, "png:-"])
             for psm in ("7", "8", "13"):
@@ -2517,14 +2518,14 @@ def services_smoke():
     powered_off = False
     try:
         require(r"\[ ok \] initd: service manager started as pid 1 \(user system, uid 901\)")
-        for pat in [r"initd\[1\]: supervising as uid 901", r"initd: 23 units, start order: ", r"devd\[\d+\]: ready; decides restarts for drivers started after boot", r"setup: running \(pid \d+\) -> done",
+        for pat in [r"initd\[1\]: supervising as uid 901", r"initd: 24 units, start order: ", r"devd\[\d+\]: ready; decides restarts for drivers started after boot", r"setup: running \(pid \d+\) -> done",
                     r"echod: idle -> starting", r"echod\[\d+\]: ready", r"echod: starting \(pid \d+\) -> running",
                     r"echod: init admitted pid \d+", r'echoc\[\d+\]: reply "echo: hello"', r"echoc: running \(pid \d+\) -> done",
                     r"echoc\[\d+\]: refused: not-permitted", r"nosy: running \(pid \d+\) -> failed",
                     r"flaky: running \(pid \d+\) -> backoff", r"flaky: \S+ [^\n]*-> failed", r"waiter: [^\n]*-> blocked",
                     # The timed job: waits 2 s, runs, waits for the next run 4 s after the last start, runs again.
                     # The daemon tree: notifyd and logd first, configd after them, then the client that checks it.
-                    r"notifyd\[\d+\]: ready", r"logd\[\d+\]: ready", r"configd\[\d+\]: ready, 6 keys; notifyd connected, logd connected",
+                    r"notifyd\[\d+\]: ready", r"logd\[\d+\]: ready", r"configd\[\d+\]: ready, 7 keys; notifyd connected, logd connected",
                     r"daemonc: watching config.hostname ok", r"daemonc: hostname starts as aurora ok", r"daemonc: configd took the change ok",
                     r"daemonc: notifyd told the watcher ok", r"daemonc: hostname reads back ok", r"daemonc: a malformed request is refused ok",
                     r"logd: \[\d+ ms\] pid \d+: configd: hostname set by pid \d+", r"daemonc: logd has configd's change and this line ok",
@@ -2638,6 +2639,7 @@ def services_smoke():
         require(r"configd: apply timezone UTC-5", n); require(r"\[ ok \] config: timezone UTC-5 \(from configd\)", n)
         n = q.mark(); q.run("config set timezone Mars", r"asked configd")
         require(r"configd: refused timezone from pid 0: not a value the system can use", n)
+        require(r"out: [^\n]*timezone not changed: that is not a value the system can use", n, 10)
         n = q.mark(); q.run("locale de-DE", r"locale: ")
         require(r"configd: apply locale de-DE", n)
         n = q.mark(); q.run("config set colour blue", r"no setting colour")
@@ -6138,6 +6140,148 @@ def uaccess_smoke():
         q.quit()
 
 
+def updates_smoke():
+    """New versions from a server (scripts/updateserver.py): the signed list, a delta, a program somebody asks for, transfers
+    that break, servers and lists that are wrong, HTTPS, a revocation list, and what a restart keeps."""
+    sys.path.insert(0, "scripts"); import updateserver
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m: raise RuntimeError(f"updates workflow did not reach {pat!r}")
+        return m
+    folder, made = "target/updates-www", "target/updates-made"
+    for d in (folder, made): shutil.rmtree(d, ignore_errors=True); os.makedirs(d)
+    tool = lambda name, *a: subprocess.run(["cargo", "run", "-q", "--release", "-p", "aurora-sign", "--bin", name, "--", *a], check=True, capture_output=True, text=True).stdout
+    U = "userland/target/x86_64-unknown-none/release/"
+    def package(name, version, elf="hello", to=folder, **more):
+        """Builds and signs a package and puts it into the folder."""
+        about = {"title": name.capitalize(), "summary": f"The {name} program", "permissions": "files.read", **more}
+        text = f"name={name}\nversion={version}\nabi=1\n" + "".join(f"{k}={v}\n" for k, v in about.items())
+        open(f"{made}/{name}.manifest", "w").write(text)
+        tool("aurora-sign", "target/keys", made, f"app:{made}/{name}.manifest:{U}{elf}:{name}-{version}")
+        shutil.move(f"{made}/{name}-{version}.aap", f"{to}/{name}-{version}.aap")
+    def index(*more): return tool("aurora-index", "target/keys", folder, *more)
+    shutil.copy("target/signed/appdemo.aap", folder + "/appdemo-1.0.0.aap")
+    package("appdemo", "1.2.0", "appdemo", title="App Demo", summary="Sample app that reads and writes files, to show permission prompts", permissions="files.read,files.write")
+    package("paint", "1.0.0", "edit", requires="colours"); package("colours", "2.0.0")
+    print(index("--deltas").strip())
+    if not os.path.exists(folder + "/appdemo-1.0.0-1.2.0.aad"): raise RuntimeError("no delta was made")
+    disk = "target/updates-root.img"
+    with open(disk, "wb") as image: image.truncate(32 * 1024 * 1024)
+    server = updateserver.Server(folder); secure = updateserver.Server(folder, TLS + "server"); liar = updateserver.Server(folder, TLS + "untrusted")
+    at = f"10.0.2.2:{server.port}"
+    paths = lambda s=server: [p for p, _ in s.asked]
+    q = Qemu("updates", DISK=disk)
+    def setting(v, n=None):
+        n = q.mark(); q.run(f"config set update-server {v}", r"out: [^\n]*asked configd to set update-server"); require(r"config: update-server " + re.escape(v), n, 20)
+        return n
+    def check(said, t=60):
+        """Has the server asked, and waits for what comes of it."""
+        time.sleep(6); n = q.mark(); q.run("pkg check", r"out: [^\n]*the server is asked"); return require(said, n, t)
+    try:
+        require(r"\[ ok \] updates: updaterd \(pid \d+, uid 911, console/memory/messages/network only\) started by initd", 0, 240)
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home(); signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("pkg check", r"out: [^\n]*no server for updates is set")
+        q.run(f"config set update-server http://{at}/list", r"out: [^\n]*needs an admin")
+        q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
+        n = q.mark(); q.run("config set update-server ftp://10.0.2.2/list", r"out: [^\n]*update-server not changed: that is not a value the system can use")
+        q.run("pkg install appdemo --system", r"out: [^\n]*installed appdemo 1\.0\.0")
+        if server.asked: failures.append("updates: a server was asked before one was set")
+        # The list and what is new for this computer: here the delta. The person is told, nothing is installed.
+        n = setting(f"http://{at}/list")
+        require(rf"\[ ok \] updates: list 1 from http://{re.escape(at)}/list, 4 packages", n, 60)
+        require(r"\[ ok \] updates: appdemo 1\.2\.0 is here", n, 60)
+        require(r"\[ ok \] updates: 1 can be installed", n, 20)
+        if paths() != ["/list", "/appdemo-1.0.0-1.2.0.aad"]: failures.append(f"updates: asked for {paths()}")
+        told = {"Host": at, "User-Agent": "AuroraOS-updaterd/1", "Accept": "*/*", "Accept-Encoding": "identity", "Connection": "close"}
+        if any(h != told for _, h in server.asked): failures.append(f"updates: a question tells more than it must: {server.asked}")
+        q.shot("updates-ready")
+        q.run("pkg list", r"out:   appdemo +1\.2\.0 +app +[^\n]*installed 1\.0\.0 for everyone, update available")
+        q.run("pkg list", r"out:   paint +1\.0\.0 +app +[^\n]*\[on the server, [\d.]+ [KM]iB\]")
+        q.run("pkg info paint", rf"out:   from:       {re.escape(at)}, [\d.]+ [KM]iB to fetch")
+        q.run("pkg update", r"out: [^\n]*updated appdemo 1\.0\.0 -> 1\.2\.0 from a delta")
+        q.run("pkg check", r"out:   state    asked just now|out:   state    asked \d+ min ago")
+        # A program only the server has, and what it needs. The transfer breaks: it goes on where it was.
+        server.mode = "cut"; server.asked.clear()
+        n = q.mark(); q.run("pkg install paint", r"out: [^\n]*paint 1\.0\.0 is being fetched \([\d.]+ [KM]iB\)")
+        require(r"\[ ok \] updates: paint 1\.0\.0 is here", n, 60); require(r"toast: Installed: installed colours 2\.0\.0, paint 1\.0\.0", n, 60)
+        q.run("pkg list", r"out:   paint +1\.0\.0 +app +[^\n]*installed 1\.0\.0 for you", 30)
+        half = os.path.getsize(folder + "/paint-1.0.0.aap") // 2
+        if [h.get("Range") for p, h in server.asked if p == "/paint-1.0.0.aap"] != [None, f"bytes={half}-"]: failures.append(f"updates: a broken transfer went on like this: {server.asked}")
+        q.run("pkg history 5", r"out: [^\n]*admin +install +paint 1\.0\.0 +ok")
+        # A server that cannot go on in the middle starts at the front, and one that sends the asker on.
+        server.mode = "front"; server.cut.clear(); server.asked.clear()
+        package("brush", "1.0.0"); index()
+        check(r"\[ ok \] updates: list 2 ")
+        n = q.mark(); q.run("pkg install brush", r"out: [^\n]*brush 1\.0\.0 is being fetched"); require(r"\[ ok \] updates: brush 1\.0\.0 is here", n, 60)
+        if paths().count("/brush-1.0.0.aap") != 2: failures.append(f"updates: asked for {paths()}")
+        server.mode = "moved"; server.asked.clear(); package("ruler", "1.0.0"); index()
+        check(r"\[ ok \] updates: list 3 ")
+        n = q.mark(); q.run("pkg install ruler", r"out: [^\n]*ruler 1\.0\.0 is being fetched"); require(r"\[ ok \] updates: ruler 1\.0\.0 is here", n, 60)
+        if paths()[:2] != ["/list", "/moved/list"]: failures.append(f"updates: asked for {paths()}")
+        # What is altered on the way is not kept, nor what is not there; the person who asked is told.
+        for name, mode, why in [("chisel", "bent", "the file there is not the one the list names"), ("hammer", "gone", "it does not have the file")]:
+            server.mode = "good"; package(name, "1.0.0"); index(); check(r"\[ ok \] updates: list \d+ ")
+            server.mode = mode
+            n = q.mark(); q.run(f"pkg install {name}", rf"out: [^\n]*{name} 1\.0\.0 is being fetched")
+            require(rf"\[warn\] updates: {name} 1\.0\.0: {why}", n, 60)
+            q.run(f"pkg list", rf"out:   {name} +1\.0\.0 +app +[^\n]*\[on the server")
+        q.shot("updates-not-installed")
+        # Servers that are wrong: what is wrong is said, and nothing here changes.
+        server.mode = "busy"; check(r"\[warn\] updates: it answers with error 503")
+        server.mode = "loop"; server.asked.clear(); check(r"\[warn\] updates: [^\n]*it sends from one place to the next")
+        if len(server.asked) > 6: failures.append(f"updates: {len(server.asked)} questions to a server that sends one on for ever")
+        server.mode = "good"
+        good = open(folder + "/list", "rb").read()
+        def lists(body, said):
+            open(folder + "/list", "wb").write(body); check(r"\[warn\] updates: [^\n]*" + said)
+        lists(good[:-1] + bytes([good[-1] ^ 1]), "signature is wrong"); lists(b"<html>Sign in to the hotel's network</html>", "not signed|damaged")
+        lists(good.replace(b"generation ", b"generation 9"), "signature is wrong")
+        os.remove(folder + "/list"); index(); old = open(folder + "/list", "rb").read()
+        lists(old, r"its list is number 1, and number \d+ was there before")
+        open(folder + "/list", "wb").write(good)
+        # A list that is over: this computer's clock goes on a month.
+        then = time.gmtime(time.time() + 40 * 86400)
+        q.run("clock set " + time.strftime("%Y-%m-%d %H:%M", then), r"out: [^\n]*clock: set to")
+        check(r"\[warn\] updates: its list counted until \d{4}-\d\d-\d\d; there may be updates that it does not name")
+        q.run("clock set " + time.strftime("%Y-%m-%d %H:%M", time.gmtime(time.time() + 7200)), r"out: [^\n]*clock: set to")
+        # HTTPS: the certificate has to be right, and the name.
+        q.run("net dns server 10.0.2.2:5353", r"out: ")
+        n = setting(f"https://aurora-test.invalid:{liar.port}/list"); require(r"\[warn\] updates: [^\n]*certificate", n, 60)
+        n = setting(f"https://10.0.2.2:{secure.port}/list"); require(r"\[warn\] updates: [^\n]*name", n, 60)
+        if paths(liar) or paths(secure): failures.append("updates: something was asked for without a good certificate")
+        # Another server has a count of its own; a list signed by a key the build key vouches for; a revocation list.
+        tool("aurora-dev", "keygen", made + "/lists"); os.rename(made + "/lists/developer.key", made + "/lists/signing.key") if os.path.exists(made + "/lists/developer.key") else None
+        tool("aurora-index", "certify", "target/keys", made + "/lists/developer.pub", time.strftime("%Y-%m-%d", time.gmtime(time.time() + 90 * 86400)), made + "/lists/cert")
+        tool("aurora-revoke", "target/keys", folder + "/revoked", "1", "package:brush:1.0.0")
+        os.remove(folder + "/list"); print(tool("aurora-index", "target/keys", folder, "--with", made + "/lists", made + "/lists/cert").strip())
+        n = setting(f"https://aurora-test.invalid:{secure.port}/list")
+        require(rf"\[ ok \] updates: list 1 from https://aurora-test\.invalid:{secure.port}/list, ", n, 60)
+        require(r"\[ ok \] updates: revocation list generation 1 installed", n, 60)
+        q.run("trust revocations", r"out: [^\n]*package  brush up to 1\.0\.0")
+        # The daemon ends and starts again; the server was asked today and is not asked anew.
+        secure.asked.clear(); n = q.mark(); q.run("services restart updaterd", r"out: ")
+        require(r"\[ ok \] updates: updaterd \(pid \d+, uid 911", n, 60); time.sleep(5)
+        q.run("pkg check", r"out: [^\n]*the server is asked"); time.sleep(3)
+        n = q.mark(); q.run("open Software", r"frame:"); time.sleep(1.5); q.shot("updates-software")
+        # Installed says when the server was asked; Check now asks it again.
+        n = q.mark(); q.click(330 + 170, 90 + 62); time.sleep(5); q.click(330 + 70, 90 + 490)
+        require(r"software: the update server is asked", n, 10); require(r"\[ ok \] updates: list 1 from https", n, 30)
+        time.sleep(1.5); q.shot("updates-installed")
+        # A restart keeps the setting, the list and what was fetched; the server hears nothing until tomorrow.
+        n = q.mark(); q.click(100, 300); require(r"wm: focus Terminal", n)
+        secure.asked.clear(); n = q.mark(); q.type("restart"); require(r"\[ ok \] restart requested", n, 60)
+        n = q.mark(); require(r"frame: [^\n]*locked=true", n, 240)
+        q.home(); signin(q); n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        time.sleep(10)
+        if secure.asked: failures.append(f"updates: asked again after a restart: {paths(secure)}")
+        q.run("pkg list", r"out:   chisel +1\.0\.0 +app +[^\n]*\[on the server")
+    finally:
+        q.quit()
+        for s in (server, secure, liar): s.close()
+
+
 def clock_smoke():
     """The clock: the machine starts with a wrong one, an administrator sets it by hand, then a server on the network does
     (scripts/ntpserver.py), and servers that are wrong do not. The clock chip and the files follow."""
@@ -6425,6 +6569,10 @@ def print_smoke():
 if os.environ.get("ONLY") == "uaccess":
     uaccess_smoke()
     print("FAILURES:", failures) if failures else print("UACCESS SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+if os.environ.get("ONLY") == "updates":
+    updates_smoke()
+    print_limits(); print("FAILURES:", failures) if failures else print("UPDATES SMOKE PASSED")
     sys.exit(1 if failures else 0)
 if os.environ.get("ONLY") == "clock":
     clock_smoke()

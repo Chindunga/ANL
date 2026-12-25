@@ -19,6 +19,7 @@ pub mod mac;
 pub mod printers;
 pub mod revoke;
 pub mod seed;
+pub mod updates;
 pub mod users;
 pub mod view;
 
@@ -119,6 +120,12 @@ pub trait Host {
     fn clock_set(&mut self, _unix: u64, _who: &str) -> Result<(), String> { Err(String::from("the clock of this host cannot be set")) }
     /// Asks the server on the network for the time now.
     fn clock_sync(&mut self) -> Result<(), String> { Err(String::from("the clock of this host cannot be set")) }
+    /// The server that new versions come from, if an administrator set one; whether the daemon that asks it can work now;
+    /// having it asked at once; and what is known, for people.
+    fn update_server(&self) -> Option<String> { None }
+    fn updates_ready(&mut self) -> Result<(), String> { Err(String::from("this host fetches nothing")) }
+    fn updates_check(&mut self) -> Result<(), String> { self.updates_ready() }
+    fn updates_status(&self) -> updates::Doing { updates::Doing::default() }
     /// Sleep support and history, for `power status`.
     fn power_status(&self) -> Vec<String> { Vec::new() }
     /// The power daemon's state, settings, hooks and assertions, for `pmset -g`.
@@ -187,6 +194,8 @@ pub struct Session<D: BlockDevice, H: Host> {
     pub clearances: alloc::collections::BTreeMap<u32, u8>,
     /// The installed revocation list (`trust revoke`).
     pub revocation: Option<apppkg::Revocation>,
+    /// New versions from a server (`updaterd`).
+    pub updates: updates::State,
 }
 
 /// Daily sleep/wake schedule (`sleep=HH:MM`, `wake=HH:MM`).
@@ -333,7 +342,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let me = Account { uid: 65534, name: "guest".into(), admin: false, pin: String::new(), home: "/public".into(), vault: None };
         let mut s = Self { fs: Vfs::new(fs), host, accounts, cwd: me.home.clone(), me, keep_keys: Vec::new(), index: Index::new(), index_dirty: true,
             fails: 0, hold_until: 0, enrollment, fixtures: false, strict_surface: true, backup: backup::State::default(),
-            audit: audit::State::default(), clearances: alloc::collections::BTreeMap::new(), revocation: None };
+            audit: audit::State::default(), clearances: alloc::collections::BTreeMap::new(), revocation: None, updates: updates::State::default() };
         s.backup_load();
         s.mac_load();
         s.revocation_load();
@@ -1379,7 +1388,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                         out.push(format!("  {:<30} {}{}", n, aurora_gfx::intl::tz_text(m), then));
                     }
                 }
-                _ => out.push(String::from("usage: config [set hostname|locale|timezone|discoverable|network-time|time-server <value>] | zones [part of a name]")),
+                _ => out.push(String::from("usage: config [set hostname|locale|timezone|discoverable|network-time|time-server|update-server <value>] | zones [part of a name]")),
             },
             KEYBOARD => match a.first().copied() {
                 None => match self.host.keyboard(None) {
@@ -2108,6 +2117,8 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
     fn set_system_perm(&mut self, app: &str, perm: u16, state: u8) -> Result<(), String> { self.set_system_permission(app, perm, state) }
     fn pkg_rows(&mut self) -> Vec<aurora_gfx::provider::PkgRow> { self.software_rows() }
     fn pkg_history(&mut self) -> Vec<String> { self.software_history() }
+    fn update_note(&mut self) -> Option<aurora_gfx::provider::UpdateNote> { Session::update_note(self) }
+    fn updates_check(&mut self) -> Result<(), String> { self.host.updates_check() }
     fn backup(&mut self, args: &str) -> Vec<String> { self.backup_view(args) }
     fn config(&mut self) -> Vec<(String, String)> {
         let mut v = self.host.settings();
@@ -2119,7 +2130,11 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
         if !self.me.admin { return Err(String::from("changing the system's settings needs an admin")); }
         self.host.config_set(key, value)
     }
-    fn pkg_install(&mut self, name: &str, system: bool) -> Result<String, String> { self.install_from_catalog(name, system) }
+    fn pkg_install(&mut self, name: &str, system: bool) -> Result<String, String> {
+        if !self.update_waits(name) { return self.install_or_fetch(name, system); }
+        let t = self.update_packages(Some(name))?.join("; ");
+        if t.starts_with("updated ") { Ok(t) } else { Err(t) }
+    }
     fn pkg_install_file(&mut self, path: &str, system: bool) -> Result<String, String> {
         let p = self.abs(path);
         let file = self.fs.read_file(&self.cred(), &p).map_err(|e| e.as_str().to_string())?;

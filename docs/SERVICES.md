@@ -272,10 +272,11 @@ strings (`'...'`) as well as basic ones. Every image starts `setup`, `echod`, `e
 
 Modelled on the macOS daemons under launchd, with initd in launchd's place. The rule is that every daemon
 runs under initd and is the sole authority for its domain; [DAEMONS.md](DAEMONS.md) has the audit and the
-stages. Six are port daemons: `powerd` (sleep, wake and device power, as on macOS), `netd` (networking,
+stages. Seven are port daemons: `powerd` (sleep, wake and device power, as on macOS), `netd` (networking,
 the role of configd's network half and mDNSResponder), `acpid` (the firmware's AML: battery, lid and
 thermal readings), `speechd` (the screen reader's voice, the role of the speech synthesis server), `printd` (network
-printers, the role of cupsd) and `timed` (the time of day, as on macOS). initd starts and restarts them from their units; the kernel gives each its own account,
+printers, the role of cupsd), `timed` (the time of day, as on macOS) and `updaterd` (new versions of programs from a
+server, the role of softwareupdated). initd starts and restarts them from their units; the kernel gives each its own account,
 sandbox and port, and starts them for nobody else. `desktopd` (one per signed-in session), `fsd` (one per
 foreign volume) and `mediad` (one per clip, the role of mediaserverd) are workers bound to a resource. initd
 runs the rest as uid 901:

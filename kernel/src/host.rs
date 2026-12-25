@@ -280,6 +280,8 @@ impl Host for Kernel {
             if pp != 0 { v.push(format!("    {:<13} running  pid {}, started by initd (port daemon, uid {})", "printd", pp, printport::PRINT_UID)); }
             let tp = timeport::pid();
             if tp != 0 { v.push(format!("    {:<13} running  pid {}, started by initd (port daemon, uid {})", "timed", tp, timeport::TIME_UID)); }
+            let up = updateport::pid();
+            if up != 0 { v.push(format!("    {:<13} running  pid {}, started by initd (port daemon, uid {})", "updaterd", up, updateport::UPDATE_UID)); }
         }
         let table = proc::service_report();
         if !table.is_empty() {
@@ -354,7 +356,8 @@ impl Host for Kernel {
     fn settings(&self) -> Vec<(String, String)> {
         let mut v = alloc::vec![(String::from("hostname"), hostname()), (String::from("locale"), String::from(rtc::locale().tag)), (String::from("timezone"), settings::zone().0),
             (String::from("discoverable"), String::from(if settings::discoverable() { "on" } else { "off" })),
-            (String::from("network-time"), String::from(if settings::time_server().is_some() { "on" } else { "off" })), (String::from("time-server"), settings::time_server_name())];
+            (String::from("network-time"), String::from(if settings::time_server().is_some() { "on" } else { "off" })), (String::from("time-server"), settings::time_server_name()),
+            (String::from("update-server"), settings::update_server().unwrap_or_else(|| String::from("none")))];
         // Not settings: what set the clock last, what is wrong with the server, and what others find this computer by.
         if let Some(t) = timeport::set_text() { v.push((String::from("clock-set"), t)); }
         let trouble = timeport::trouble();
@@ -365,10 +368,14 @@ impl Host for Kernel {
     fn clock_status(&self) -> Vec<String> { timeport::status() }
     fn clock_set(&mut self, unix: u64, who: &str) -> Result<(), String> { timeport::set_by_hand(unix, who) }
     fn clock_sync(&mut self) -> Result<(), String> { timeport::ask() }
+    fn update_server(&self) -> Option<String> { settings::update_server() }
+    fn updates_ready(&mut self) -> Result<(), String> { updateport::ready() }
+    fn updates_check(&mut self) -> Result<(), String> { updateport::check() }
+    fn updates_status(&self) -> aush::updates::Doing { updateport::status() }
     fn config_set(&mut self, k: &str, v: &str) -> Result<String, String> {
         if !SETTINGS.contains(&k) { return Err(format!("no setting {}; `config` lists them", k)); }
         let Some(cd) = proc::init_service("configd") else { return Err(String::from("configd is not running, so the setting cannot be changed")) };
-        if v.is_empty() || v.len() > 64 || v.bytes().any(|b| !b.is_ascii_graphic()) { return Err(String::from("not a value the system can use")); }
+        if v.is_empty() || v.len() > settings::VALUE_MAX || v.bytes().any(|b| !b.is_ascii_graphic()) { return Err(String::from("not a value the system can use")); }
         if !proc::kernel_send(cd, format!("set {} {}", k, v).as_bytes()) { return Err(String::from("configd is busy; try again")); }
         Ok(format!("asked configd to set {} to {}", k, v))
     }

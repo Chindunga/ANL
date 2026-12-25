@@ -6,6 +6,7 @@
 //!
 //! P-256 and RSA certificates (2048 to 4096 bits, PSS signatures: TLS 1.3 has no other for RSA). embedded-tls does the
 //! handshake and records; the signature is checked here.
+use crate::tls::{Rng, Stream};
 use aurora_userland::*;
 use alloc::boxed::Box;
 use alloc::format;
@@ -22,58 +23,6 @@ pub struct Failure {
     /// Trying again may help (no answer, a lost connection); not when the certificate or the TLS is wrong.
     pub again: bool,
 }
-
-/// The connection as embedded-io, given up at a time.
-struct Stream { conn: NetConn, until: u64 }
-#[derive(Debug)]
-struct IoErr;
-impl core::fmt::Display for IoErr { fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result { f.write_str("network error") } }
-impl core::error::Error for IoErr {}
-impl embedded_io::Error for IoErr { fn kind(&self) -> embedded_io::ErrorKind { embedded_io::ErrorKind::Other } }
-impl embedded_io::ErrorType for Stream { type Error = IoErr; }
-impl Stream {
-    /// Waits for the connection to have something (or room); false once the time is up.
-    fn wait(&self, read: bool) -> bool {
-        let left = self.until.saturating_sub(uptime_ms());
-        if left == 0 { return false; }
-        let mut r = [NetReady { conn: self.conn, read: false, write: false, gone: false }; 1];
-        if net_wait(&[self.conn], read, !read, left.min(100) as u32, &mut r).is_err() { sleep(5); }
-        true
-    }
-}
-impl embedded_io::Read for Stream {
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoErr> {
-        loop {
-            match net_recv(self.conn, buf) {
-                Ok((0, NetState::Open | NetState::Opening)) => if !self.wait(true) { return Err(IoErr) },
-                Ok((k, _)) => return Ok(k),
-                Err(_) => return Err(IoErr),
-            }
-        }
-    }
-}
-impl embedded_io::Write for Stream {
-    fn write(&mut self, buf: &[u8]) -> Result<usize, IoErr> {
-        loop {
-            match net_send(self.conn, buf) {
-                Ok(0) => if !self.wait(false) { return Err(IoErr) },
-                Ok(k) => return Ok(k),
-                Err(_) => return Err(IoErr),
-            }
-        }
-    }
-    fn flush(&mut self) -> Result<(), IoErr> { Ok(()) }
-}
-
-struct Rng;
-impl rand_core::RngCore for Rng {
-    fn next_u32(&mut self) -> u32 { let mut b = [0u8; 4]; self.fill_bytes(&mut b); u32::from_le_bytes(b) }
-    fn next_u64(&mut self) -> u64 { let mut b = [0u8; 8]; self.fill_bytes(&mut b); u64::from_le_bytes(b) }
-    // Without randomness there is no key exchange: the program ends rather than go on with guessable keys.
-    fn fill_bytes(&mut self, d: &mut [u8]) { for c in d.chunks_mut(256) { if random(c).is_err() { exit(70); } } }
-    fn try_fill_bytes(&mut self, d: &mut [u8]) -> Result<(), rand_core::Error> { self.fill_bytes(d); Ok(()) }
-}
-impl rand_core::CryptoRng for Rng {}
 
 /// The public key in the certificate shown.
 enum Key { P256([u8; 65]), Rsa(Box<rsa::Key>) }
@@ -140,7 +89,7 @@ pub fn exchange<T>(conn: NetConn, name: &str, pin: Option<[u8; 32]>, out: &[u8],
     // An IP address is not a server name (RFC 6066 §3).
     let mut config = TlsConfig::new().enable_rsa_signatures();
     if !name.bytes().all(|c| c.is_ascii_digit() || c == b'.') { config = config.with_server_name(name); }
-    let mut tls: TlsConnection<'_, Stream, Aes128GcmSha256> = TlsConnection::new(Stream { conn, until }, &mut rbuf, &mut wbuf);
+    let mut tls: TlsConnection<'_, Stream, Aes128GcmSha256> = TlsConnection::new(Stream::new(conn, until), &mut rbuf, &mut wbuf);
     let mut provider = Provider { rng: Rng, pinned: Pinned { pin, seen, key: None, hash: None, why: None, proved: false } };
     let opened = tls.open(TlsContext::new(&config, &mut provider));
     if let Some(why) = provider.pinned.why { return Err(Failure { why: String::from(why), again: false }); }

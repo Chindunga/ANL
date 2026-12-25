@@ -303,13 +303,14 @@ impl Desktop {
                 v.push(Control::new(SEARCH, Kind::Own, Node::new(Role::TextField, "Search", sysui::soft_search(w)).value(s.query.clone())));
                 v.push(Control::new(SORT, Kind::Button, Node::new(Role::Button, "Sort", sysui::soft_sort(w)).value(sysui::SORT_LABELS[(s.sort as usize).min(1)])));
                 let shown = s.visible();
-                let (n, cap) = (shown.len(), sysui::soft_capacity(h));
+                let (n, cap) = (shown.len(), s.capacity(h));
                 let list = shown.iter().enumerate().fold(Node::new(Role::List, sysui::SOFT_TABS[s.tab], below), |l, (k, r)| {
                     let place = if (s.top..s.top + cap).contains(&k) { sysui::soft_row_rect(w, k - s.top) } else { below };
                     l.child(row(r.title.clone(), place, k, n, false).value(sysui::row_note(r)).states(if k == s.at { FOCUSED } else { 0 }))
                 });
                 v.push(Control::new(MAIN, Kind::Own, if n == 0 { list.value(sysui::none_shown(s)) } else { list }));
                 if s.tab == 1 && s.updates() > 0 { v.push(Control::button(FIRST, format!("Update all ({})", s.updates()), sysui::soft_update_all(w, h), true)); }
+                if s.tab == 1 { if let Some(n) = &s.server { v.push(Control::new(SECOND, Kind::Button, Node::new(Role::Button, "Check now", sysui::soft_check(h)).value(format!("{}, {}", n.server, n.state)))); } }
             }
         }
         if !s.msg.is_empty() { v.push(Control::message(&s.msg, foot)); }

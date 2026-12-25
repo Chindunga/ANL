@@ -63,8 +63,13 @@ pub(crate) fn time_server_name() -> String { TIME_SERVER.lock().clone() }
 /// The server to ask for the time, if one is to be asked.
 pub(crate) fn time_server() -> Option<String> { NETWORK_TIME.load(Ordering::Relaxed).then(time_server_name).filter(|s| !s.is_empty()) }
 
-/// The settings configd keeps for the system.
-pub(crate) const SETTINGS: [&str; 6] = ["hostname", "locale", "timezone", "discoverable", "network-time", "time-server"];
+/// Where the list of updates is (a web address), if new versions come from a server.
+static UPDATE_SERVER: crate::klock::Mutex<String> = crate::klock::Mutex::new(String::new());
+pub(crate) fn update_server() -> Option<String> { Some(UPDATE_SERVER.lock().clone()).filter(|s| !s.is_empty()) }
+
+/// The settings configd keeps for the system, and the longest value.
+pub(crate) const SETTINGS: [&str; 7] = ["hostname", "locale", "timezone", "discoverable", "network-time", "time-server", "update-server"];
+pub(crate) const VALUE_MAX: usize = 96;
 
 /// Takes a setting from configd's `configd: apply <key> <value>` line. configd checked it; it is checked again.
 pub(crate) fn apply_setting(r: &str) {
@@ -86,6 +91,11 @@ pub(crate) fn apply_setting(r: &str) {
         "time-server" if netproto::ntp::server(v).is_some() && v.len() <= 64 => {
             let was = core::mem::replace(&mut *TIME_SERVER.lock(), String::from(v));
             !was.is_empty() && was != v
+        }
+        "update-server" if v == "none" || (v.len() <= VALUE_MAX && netproto::http::Url::parse(v).is_some()) => {
+            let new = String::from(if v == "none" { "" } else { v });
+            let was = core::mem::replace(&mut *UPDATE_SERVER.lock(), new.clone());
+            was != new
         }
         "locale" => match aurora_gfx::intl::find(v) {
             Some(l) if l.tag == v => { let was = rtc::locale().tag != l.tag; if was { rtc::set_locale(&l); } was }

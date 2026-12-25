@@ -7,6 +7,7 @@ pub mod dhcp6;
 pub mod dns;
 pub mod filter;
 pub mod mdns;
+pub mod http;
 pub mod ndp;
 pub mod ntp;
 #[cfg(any(test, feature = "rsa"))]

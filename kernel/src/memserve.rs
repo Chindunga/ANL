@@ -49,6 +49,7 @@ fn start(name: &str, file: Option<&[u8]>, uid: u32, user: &str) -> Result<u32, E
         "speechd" => Some(("speech", speechport::SPEECH_UID, speechport::spawn_for_init)),
         "printd" => Some(("print", printport::PRINT_UID, printport::spawn_for_init)),
         "timed" => Some(("time", timeport::TIME_UID, timeport::spawn_for_init)),
+        "updaterd" => Some(("update", updateport::UPDATE_UID, updateport::spawn_for_init)),
         "powerd" => Some(("power", pwrport::POWER_UID, pwrport::spawn_for_init)),
         _ => None,
     };
