@@ -6217,6 +6217,7 @@ def clock_smoke():
         n = q.mark(); q.run("config set network-time on", r"config: network-time on"); time.sleep(6)
         q.run("open Settings", r"frame:"); time.sleep(1)
         q.click(380 + 717, 84 + 64); time.sleep(1.5); q.shot("settings-clock")
+        n = q.mark(); q.click(100, 300); require(r"wm: focus Terminal", n)
         n = q.mark(); q.type("restart"); require(r"\[ ok \] restart requested", n, 60)
         n = q.mark(); require(r"frame: [^\n]*locked=true", n, 240)
         m = require(r"\[ ok \] clock: set ([^\n]*) (?:forward|back) by " + re.escape(at) + r", to within \d+ ms", n, 60)
