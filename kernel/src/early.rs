@@ -155,6 +155,8 @@ pub(crate) mod harden_selftest {
         let (what, arg) = what.trim().split_once(' ').unwrap_or((what, ""));
         match what {
             "stack" => { black_box(overrun(black_box(128))); }
+            // A panic whose report goes wrong half way: the rest of it must still be done.
+            "stop-broken" => { crate::stop::BROKEN.store(true, core::sync::atomic::Ordering::Relaxed); panic!("asked to by a self-test"); }
             // The watchdog: the kernel task spins 7 s with interrupts on; then CPU 1 spins 4 s with them off.
             "hang" => {
                 let until = crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed) + 700;

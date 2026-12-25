@@ -22,6 +22,8 @@ mod calls;
 mod agents;
 mod pressure;
 mod logkeep;
+mod stop;
+mod stoprec;
 mod rootfs;
 mod storplug;
 mod early;
@@ -122,6 +124,8 @@ const VERSION: &str = "AuroraOS 0.9.0 \"Lumen\"";
 pub(crate) fn fonts() -> Fonts { Fonts::new(FONT_REGULAR, FONT_SEMIBOLD, FONT_MONO) }
 static FONT_REGULAR: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular-sub.ttf");
 static FONT_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/Inter-SemiBold-sub.ttf");
+static FONT_ARABIC: &[u8] = include_bytes!("../../assets/fonts/NotoSansArabic-sub.ttf");
+static FONT_HEBREW: &[u8] = include_bytes!("../../assets/fonts/NotoSansHebrew-sub.ttf");
 static FONT_MONO: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regular-sub.ttf");
 
 /// Logs the first HID report each legacy controller delivers per device role.
@@ -162,6 +166,8 @@ fn efi_start() -> Status {
     serial::write_line("");
     // Firmware randomness (EFI_RNG_PROTOCOL), when there is one, goes into the entropy pool first.
     FW_RNG.store(firmware_entropy(), Ordering::Relaxed);
+    // The places for a report of the end of this run, which may still hold the last one's (`stop.rs`).
+    stop::reserve();
     // Continue in a copy of the kernel at a random address; the firmware's copy is wiped once the kernel's own
     // page tables are in place (a failure on the way returns through it, so it stays intact until then).
     if let Some((old, new, size)) = if cfg!(feature = "no-kaslr") { None } else { kaslr_move() } {
@@ -283,6 +289,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     unsafe { heap::init(heap.as_ptr(), pages * 4096, Some(boot_entropy())) };
 
     klog!("{}", VERSION);
+    for l in stop::look_back() { klog!("{}", l); }
     let heap_ok = heap::self_test();
     klog!("{} Kernel heap: guarded headers, red zones and poisoning on; self-test {}", if heap_ok { "[ ok ]" } else { "[FAIL]" }, if heap_ok { "caught an overrun, a damaged header and a double free" } else { "did not catch the damage" });
     klog!("[ ok ] Kernel heap: slab caches for blocks up to 512 bytes in {} size classes", heap::slab_stats().2);
@@ -374,6 +381,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     klog!("[ ok ] Kernel hardening: random stack cookie, KCFI type checks on indirect calls; CET in this CPU: shadow stack {}, IBT {} (not enabled)",
         if cet_ss { "yes" } else { "no" }, if cet_ibt { "yes" } else { "no" });
     if !fb.shadow { paging::map_mmio(fb.ptr as u64, (fb.stride * fb.h * 4) as u64); }
+    stop::init(&fb, &image);
     let acpi = rsdp.and_then(|r| drivers::acpi::parse(r, gib << 30));
     match &acpi {
         Some(a) => klog!("[ ok ] ACPI {} rev {}: {} CPU(s), {} I/O APIC, tables {}", a.oem, a.revision, a.cpus, a.ioapics, a.tables.join(" ")),

@@ -112,6 +112,9 @@ the boot partition. No shell call can write that file. At the next startup
 the selector confirms the slot when the proof matches the kept secret
 (`trial ... proved healthy; confirming`).
 
+A trial whose kernel stops with a fault starts the computer again by itself after 30 seconds ([Kernel](KERNEL.md),
+"When the kernel stops"). There is no proof then, so the selector goes back to the confirmed slot with nobody there.
+
 The selector keeps an update history in `\aurora\slots\history` on the
 boot partition: one line per decision, with the firmware's time, newest
 last, at most 24 lines. It records each trial (`trial of generation 3 in

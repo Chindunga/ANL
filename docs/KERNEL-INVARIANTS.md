@@ -326,7 +326,14 @@ how many are online, uptime, the kernel image address (KASLR moves it each boot)
 (read with `try_lock`, so a panic under the scheduler lock reports "unknown" instead of hanging) and, in test
 images, the spin locks held on that CPU. Example from the `hardening` suite:
 `panic context: cpu 0 of 2, uptime 21590 ms, kernel image at 0x1c2ac000, running pid 0 (kernel), 0 spin lock(s) held`.
-Still missing: a stack trace, and stopping the other CPUs.
+Since 2026-12-24 the other CPUs are halted, and since 2026-12-25 the report also holds the stack and the end of the
+log, is kept over the restart, and the computer starts again by itself (KERNEL.md, "When the kernel stops").
+
+What runs in a panic (`log.rs`, `stop.rs`, `stoprec.rs`, `arch::cpu::restart`):
+
+- does not allocate, and takes a lock only with `try_lock`: the heap or the lock's owner may be what is broken;
+- does not count on any step to succeed. The steps are numbered; a second panic goes on with the next one;
+- writes only to the pages `stop::reserve` took, to the framebuffer, to COM1 and to the reset ports.
 
 ## 10. Watchdog
 

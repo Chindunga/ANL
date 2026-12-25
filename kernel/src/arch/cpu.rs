@@ -30,6 +30,38 @@ fn out<T: PortWrite>(p: u16, v: T) {
 #[inline] pub fn out16(p: u16, v: u16) { out(p, v) }
 #[inline] pub fn out32(p: u16, v: u32) { out(p, v) }
 
+/// The stack pointer.
+#[inline(always)]
+pub fn rsp() -> u64 {
+    let sp: u64;
+    // SAFETY: reads a register.
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags)) };
+    sp
+}
+
+/// The port and value that reset this machine, as its firmware's tables say (`1 << 24 | port << 8 | value`), or 0.
+static RESET: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub fn set_reset(port: u16, value: u8) { RESET.store(1 << 24 | (port as u32) << 8 | value as u32, core::sync::atomic::Ordering::Relaxed); }
+
+/// Starts the computer again: the way its firmware names, then the ways that work on nearly every PC, one after another. It
+/// takes no lock and allocates nothing (the panic ends here too).
+pub fn restart() -> ! {
+    x86_64::instructions::interrupts::disable();
+    // SAFETY: writes the caches back to memory, which is all it does: the report of a panic is read there after the restart.
+    unsafe { core::arch::asm!("wbinvd", options(nostack)) };
+    let pause = || { let t = rdtsc(); while rdtsc().wrapping_sub(t) < 300_000_000 { core::hint::spin_loop(); } };
+    let r = RESET.load(core::sync::atomic::Ordering::Relaxed);
+    if r != 0 { out8((r >> 8) as u16, r as u8); pause(); }
+    // The chipset's reset register: a reset of the whole machine, with its memory kept.
+    out8(0xCF9, 2); out8(0xCF9, 6); pause();
+    // The keyboard controller's line to the processor's reset.
+    out8(0x64, 0xFE); pause();
+    // A fault with no table to handle it: the processor gives up, and the board resets it.
+    let none = [0u8; 10];
+    // SAFETY: nothing runs after this, with interrupts off.
+    unsafe { core::arch::asm!("lidt [{}]", "int3", in(reg) none.as_ptr(), options(noreturn)) }
+}
+
 /// One register of the CMOS clock.
 pub fn cmos(r: u8) -> u8 { out8(0x70, r); in8(0x71) }
 pub fn cmos_w(r: u8, v: u8) { out8(0x70, r); out8(0x71, v) }

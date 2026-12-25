@@ -3874,28 +3874,72 @@ def hardening_smoke():
         q.run("read ~/storm.txt", r"out: disk still works", 15)
         q.run("cpu", r"out:   watchdog 1 kernel stall\(s\), \d+ long wait\(s\), 1 CPU stall\(s\)", 10)
         q.run("run hello", r"proc: hello from user mode")
-        # The kernel's own checks: each self-test must stop the machine with its named panic.
+        # The kernel's own checks: each self-test must stop the machine with its named panic. Then the screen says so, the
+        # report stays in memory over the restart, and the computer starts again on its own (docs/KERNEL.md).
         n = q.mark(); q.type("kselftest stack")
         if not wait_for(r"KERNEL PANIC[\s\S]*kernel stack smashing detected|kernel stack smashing detected[\s\S]*KERNEL PANIC", n, 30):
             failures.append("kernel stack cookie did not stop an overrun")
         if re.search(r"kselftest: the kernel carried on", log()[n:]): failures.append("kernel carried on after a stack overrun")
-        # All of it stops, not only the processor that found out.
-        if not wait_for(r"panic: every processor is stopped", n, 10): failures.append("a panic did not stop the other processors")
         # The panic report names where it happened and what was running.
         if not wait_for(r"panic context: cpu \d+ of \d+, uptime \d+ ms, kernel image at 0x[0-9a-f]+, (running pid \d+ \([^)]*\)|running task unknown)[^\n]*, \d+ spin lock\(s\) held", n, 10):
             failures.append("kernel panic report has no context line")
-    finally:
-        q.quit()
-    q = Qemu("hardening-cfi", DISK=disk)
-    try:
-        require(r"frame: [^\n]*locked=true", 0, 240)
-        q.home()
-        signin(q)
-        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        # All of it stops, not only the processor that found out.
+        if not wait_for(r"panic: every processor is stopped", n, 10): failures.append("a panic did not stop the other processors")
+        require(r"panic: the computer starts again in 30 s \(1 in a row; report kept\)", n, 20)
+        m = q.mark(); q.shot("kernel-stopped")
+        if log()[m:].strip(): failures.append("something went on after a panic: " + log()[m:][:200])
+        with open("target/shots/kernel-stopped.ppm", "rb") as f: px = f.read()[-1280 * 800 * 3:]
+        colours = {px[i:i + 3] for i in range(0, len(px), 3)}
+        if px[:3] != b"\x10\x14\x1c" or b"\xff\xff\xff" not in colours: failures.append("the screen of a stopped kernel does not show its words")
+        def started_again(n, run, why, number):
+            """The next start knows of the last one's end, writes its report and tells who signs in."""
+            require(r"\[warn\] stop: the system stopped because of a problem \d+ s after its start and was started again \(" + str(run) + r" in a row\)", n, 120)
+            require(r"\[warn\] stop: panicked at [^\n]*" + why, n)
+            require(r"frame: [^\n]*locked=true", n, 240)
+            path = f"/var/log/crash/{number:04}-kernel.txt"
+            require(r"\[warn\] stop: the report of the system's stop is in " + re.escape(path), n, 30)
+            if "was told of the restart" in log()[n:]: failures.append("the restart was told of before anyone signed in")
+            q.home(); signin(q)
+            require(r"stop: alice was told of the restart", n, 20)
+            require(r"toast: The computer had to start again: [^\n]*" + re.escape(path), n, 20)
+            k = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", k)
+            q.run("become admin 0000", r"admin"); time.sleep(1.5)   # keys typed while the session changes are lost
+            return path
+        path = started_again(m, 1, "kernel stack smashing detected", 1)
+        q.shot("kernel-restarted")
+        n = q.mark(); q.run(f"read {path}", r"out: written ", 15); text = log()[n:]
+        for what in [r"out: AuroraOS kernel report", r"out: reason +panicked at kernel/src/early\.rs:\d+", r"out: kernel stack smashing detected", r"out: cpu \d of 2, uptime \d+ ms",
+                     r"out: AuroraOS \d+\.\d+\.\d+", r"out: stack +\+0x[0-9a-f]+", r"out: the end of the log", r"out: \[ *\d+\.\d\d\] kselftest: stack|out: \[ *\d+\.\d\d\] "]:
+            if not re.search(what, text): failures.append(f"the kernel's report lacks {what!r}")
+        sys.path.insert(0, "scripts"); import symbolize
+        try:
+            _, names = symbolize.symbolize("\n".join(re.findall(r"out: ([^\n]*)", text[text.index("out: AuroraOS kernel report"):])))
+            print("  the stack in the kernel's report:", ", ".join(list(names.values())[:6]))
+            if not any("harden_selftest" in v or "__security_check_cookie" in v for v in names.values()): failures.append(f"the kernel's report does not lead to the overrun: {list(names.values())}")
+        except (SystemExit, ValueError) as e: failures.append(f"the kernel's report could not be read: {e}")
+        # The second in a row, the third, whose report goes wrong half way, and then it stays stopped.
+        q.run("put /var/log/crash/0000-old-7.core once open to everyone", r"out: wrote", 10)
         n = q.mark(); q.type("kselftest cfi")
         if not wait_for(r"kernel control-flow integrity violation", n, 30):
             failures.append("kernel KCFI did not stop a wrongly typed call")
         if re.search(r"kselftest: the kernel carried on", log()[n:]): failures.append("kernel carried on after a wrongly typed call")
+        require(r"panic: the computer starts again in 30 s \(2 in a row; report kept\)", n, 20)
+        n = q.mark(); started_again(n, 2, "kernel control-flow integrity violation", 2)
+        # Crash files of earlier versions, which every account could read, are closed at the first start.
+        if not wait_for(r"\[ ok \] crash: 1 report\(s\) of earlier versions are now for administrators only", n, 20): failures.append("an old crash file was left open")
+        n = q.mark(); q.type("kselftest stop-broken")
+        require(r"panic: another one while it was reported; the next step", n, 30)
+        require(r"panic: stopped 3 times in a row; it stays stopped", n, 20)
+        time.sleep(1); q.shot("kernel-stays")
+        m = q.mark(); time.sleep(35)
+        if log()[m:].strip(): failures.append("the kernel went on after the third stop: " + log()[m:][:200])
+        # A person turns it off and on (here the memory keeps the report); a restart that was asked for is not a stop.
+        q.mon("system_reset")
+        started_again(m, 3, "asked to by a self-test", 3)
+        n = q.mark(); q.type("restart")
+        require(r"\[ ok \] restart requested", n, 60)
+        n = q.mark(); require(r"frame: [^\n]*locked=true", n, 240)
+        if "stop: " in log()[n:]: failures.append("an ordinary restart was reported as a stop")
     finally:
         q.quit()
 

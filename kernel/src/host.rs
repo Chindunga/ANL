@@ -438,9 +438,7 @@ impl Kernel {
     }
     pub(crate) fn reboot_now(&mut self) -> ! {
         serial::write_line("[ ok ] restart requested");
-        if let Some(a) = &self.hw.acpi { a.reset(); }
-        arch::cpu::out8(0x64, 0xFE);
-        loop { x86_64::instructions::hlt(); }
+        arch::cpu::restart()
     }
 }
 

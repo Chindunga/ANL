@@ -1,7 +1,7 @@
 //! ACPI: finds the RSDP from the UEFI configuration table, walks the XSDT,
 //! counts CPUs from the MADT, and implements S5 power-off and reset from the
 //! FADT (+ the \_S5 package in the DSDT).
-use crate::arch::cpu::{out16, out8};
+use crate::arch::cpu::out16;
 use crate::intel_media::{self, Topology};
 
 pub use super::acpi_tables::Tables;
@@ -36,6 +36,8 @@ pub fn parse(rsdp: u64, phys_limit: u64) -> Option<Acpi> {
         (1, Some((at, n))) => intel_media::discover(unsafe { core::slice::from_raw_parts(at as *const u8, n) }),
         _ => Topology::Invalid,
     };
+    // In I/O space, as on every PC seen so far; `restart` has other ways too.
+    if let Some((1, port @ 1..=0xFFFF, v)) = t.reset { crate::arch::cpu::set_reset(port as u16, v); }
     Some(Acpi { t, intel_media })
 }
 
@@ -44,11 +46,6 @@ impl Acpi {
         if self.pm1a_cnt != 0 {
             out16(self.pm1a_cnt, (self.slp_typ_a << 10) | (1 << 13));
         }
-        loop { x86_64::instructions::hlt(); }
-    }
-    pub fn reset(&self) -> ! {
-        if let Some((1, addr, v)) = self.reset { out8(addr as u16, v); }
-        out8(0x64, 0xFE);
         loop { x86_64::instructions::hlt(); }
     }
 }

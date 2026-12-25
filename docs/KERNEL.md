@@ -272,7 +272,7 @@ The kernel is built with the same two checks (see `scripts/build-media.sh`):
 - **Stack cookies.** `-Zstack-protector=strong` on the UEFI target uses the MSVC scheme: a function with a stack buffer stores `__security_cookie` XORed with its stack pointer and calls `__security_check_cookie` before returning. The cookie is drawn from RDRAND or RDSEED and the time-stamp counter in `efi_main`, before any protected function runs (`efi_main` holds no buffer; the rest of start-up is in `efi_start`). A mismatch stops the kernel with "kernel stack smashing detected".
 - **KCFI.** Every indirect call in the kernel and its crates checks the target's type hash. A failed check executes `ud2`; the invalid-opcode handler recognises the sequence in kernel mode and stops the kernel with "kernel control-flow integrity violation". The `uefi` crate is vendored in `kernel/vendor/uefi` only to turn KCFI off for it: calls into firmware go through function pointers the firmware provides, which carry no hashes. The custom target lists `kcfi` in `supported-sanitizers`.
 
-The kernel image holds about 2,700 cookie checks and 500 KCFI checks. Test images take two hidden shell commands, `kselftest stack` (overruns a stack buffer) and `kselftest cfi` (calls a function through a pointer of the wrong type); the QEMU `hardening` test runs each in its own boot and expects the named panic. A panic on one processor stops all of them, with an interrupt that cannot be held off (`smp::stop_others`): before, the others went on with whatever state had been left behind. At boot the kernel logs that both checks are on and whether the CPU offers CET.
+The kernel image holds about 2,700 cookie checks and 500 KCFI checks. Test images take two hidden shell commands, `kselftest stack` (overruns a stack buffer) and `kselftest cfi` (calls a function through a pointer of the wrong type); the QEMU `hardening` test runs each and expects the named panic. A panic on one processor stops all of them, with an interrupt that cannot be held off (`smp::stop_others`): before, the others went on with whatever state had been left behind. At boot the kernel logs that both checks are on and whether the CPU offers CET.
 
 Limits:
 - **No shadow stack.** Return addresses have only the canary or cookie. LLVM's software shadow call stack exists only for AArch64 and RISC-V. The hardware one, CET shadow stacks, is not in QEMU's emulation (8.2), and this build has no KVM to pass a real CPU's through, so it could not be tested and is not enabled. The kernel reports CET support at boot, and user binaries are already marked CET-ready.
@@ -1353,6 +1353,43 @@ The QEMU `firewall` suite checks all of this:
 - `net diag` names the router step while a saved rule blocks ICMP, and passes once the rule is gone;
 - bad static addresses are refused, and non-admins are refused;
 - a static address works and is kept across a restart, and `net dhcp` gets the lease back.
+
+## When the kernel stops
+
+A fault in the kernel, a failed check or a damaged heap ends in a panic. From there on the kernel's data may be half
+changed, so nothing goes on to write files from it. What happens then (`kernel/src/stop.rs`):
+
+1. The panicking processor halts the others (`smp::stop_others`) and writes the reason and the context to COM1.
+2. It writes a report into memory: the reason, the version, the return addresses on its stack as offsets into the
+   kernel image, and the end of the kernel log (about 15 KiB in all). Three copies stand at fixed places (48, 192 and
+   768 MiB) that the kernel takes from the firmware at each start. A checksum tells a whole record from whatever else
+   memory holds.
+3. The screen says that the computer had to stop, in the system's language, with the reason below for whoever takes a
+   picture. The words are drawn in advance, when all is well, because a panic cannot allocate.
+4. After 30 seconds the computer starts again: through the reset register the ACPI tables name, the chipset's (port
+   CF9), the keyboard controller, or a fault no table handles, whichever works first. Restarts that a person asks for
+   go the same way.
+
+If the report itself goes wrong, the next step is taken, so a damaged log or stack does not keep the screen or the
+restart from happening. After the third stop in a row, each less than ten minutes after its start, the computer stays
+stopped and the screen says to hold the power button.
+
+The next start logs that the last run ended this way (`[warn] stop: ...`), writes the report to
+`/var/log/crash/NNNN-kernel.txt` once the root volume is mounted, and tells the first person who signs in. The copies
+in memory are wiped as soon as they are read. `python3 scripts/symbolize.py <report>` names the functions of the
+stack, from the `aurora.efi` and `aurora.pdb` of the same build.
+
+An update that stops its kernel is undone by this: a new version starts once as a trial, and the restart finds no
+proof of its health, so the selector goes back to the version before ([Boot recovery](BOOT-RECOVERY.md)).
+
+Limits:
+
+- The report survives only if the firmware leaves memory as it is over a restart. QEMU does. Most PCs are expected to,
+  but none has been tried, and one that loses it also cannot count how often it stopped in a row.
+- With a virtio GPU nothing can be shown: only its driver, a program, can send it a picture. The computer starts again
+  after 5 seconds there.
+- A processor that hangs without a fault is reported by the watchdog but does not restart the computer.
+- Every account can read the report, like the kernel log whose end it holds.
 
 ## Crash reports
 

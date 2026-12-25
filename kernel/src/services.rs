@@ -153,7 +153,7 @@ pub(crate) fn close_old_crash_files(s: &mut Sess) {
     }
     if n > 0 { let _ = fs.sync(); klog!("[ ok ] crash: {} report(s) of earlier versions are now for administrators only", n); }
 }
-/// What the name of the kernel's own reports ends in: they hold nothing of a program's memory, and every account can
+/// What the name of the kernel's own reports ends in (`stop.rs`): they hold nothing of a program's memory, and every account can
 /// read them, like the kernel log.
 const KERNEL_REPORT: &str = "-kernel.txt";
 
@@ -173,6 +173,22 @@ fn crash_trim(s: &mut Sess, mut names: Vec<String>) {
     names.sort();
     while names.len() > CRASH_KEEP { let old = names.remove(0); let _ = s.fs.remove(&Cred::KERNEL, &format!("{}/{}", CRASH_DIR, old)); }
     let _ = s.fs.sync();
+}
+
+/// The report the kernel left when it had to stop (`stop.rs`), as NNNN-kernel.txt; its path.
+pub(crate) fn write_kernel_report(s: &mut Sess, text: &str) -> Option<String> {
+    let (mut names, next) = crash_dir(s);
+    let file = format!("{:04}{}", next % 10000, KERNEL_REPORT);
+    let path = format!("{}/{}", CRASH_DIR, file);
+    let body = format!("{}written   {}\n", text, rtc::local().iso());
+    let r = s.fs.provision_file(&path, 0, aurafs::Sphere::System, aurafs::NodeKind::File, body.as_bytes());
+    match r {
+        Ok(()) => klog!("[warn] stop: the report of the system's stop is in {}", path),
+        Err(e) => { klog!("[warn] stop: the report of the system's stop could not be written ({:?})", e); return None; }
+    }
+    names.push(file);
+    crash_trim(s, names);
+    Some(path)
 }
 
 /// Hands queued service lines to logd, the owner of the services log. A line goes in messages of up to

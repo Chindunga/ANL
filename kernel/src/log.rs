@@ -75,6 +75,7 @@ macro_rules! klog {
 #[panic_handler]
 pub(crate) fn panic(info: &core::panic::PanicInfo) -> ! {
     x86_64::instructions::interrupts::disable();
+    stop::enter();
     serial::write_line("[fail] KERNEL PANIC");
     let mut s = heapless_fmt::Buf::new();
     let _ = core::fmt::write(&mut s, format_args!("{}", info));
@@ -95,7 +96,7 @@ pub(crate) fn panic(info: &core::panic::PanicInfo) -> ! {
     serial::write_line(c.as_str());
     smp::stop_others();
     serial::write_line("panic: every processor is stopped");
-    loop { x86_64::instructions::hlt(); }
+    stop::stop(s.as_str(), c.as_str())
 }
 
 /// Allocation-free formatting for the panic path.
