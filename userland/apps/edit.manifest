@@ -1,0 +1,6 @@
+name=edit
+version=1.0.0
+abi=1
+title=Text Editor
+summary=Opens, changes and saves plain text files
+permissions=files.read,files.write

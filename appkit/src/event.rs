@@ -69,6 +69,9 @@ pub enum Event {
     /// The mouse wheel turned over the window at (x, y), so many steps down, or up for less than 0 (ABI 1.29). The
     /// controls take it by themselves.
     Scroll { x: i32, y: i32, by: i32 },
+    /// The person gave the window's content this size (ABI 1.31); the runner has made it so and tells the app with
+    /// `App::resized`.
+    Size { w: u32, h: u32 },
 }
 
 /// Decodes surface messages. Keep one per window.
@@ -109,6 +112,7 @@ impl Decoder {
             abi::SURF_EV_FOCUS => out.push(Event::Focus(a != 0)),
             abi::SURF_EV_DROP => out.push(Event::Drop { token: a as u32, x: (b & 0xFFFF) as i32, y: ((b >> 16) & 0xFFFF) as i32 }),
             abi::SURF_EV_SCROLL => out.push(Event::Scroll { x: (a & 0xFFFF) as i32, y: ((a >> 16) & 0xFFFF) as i32, by: b }),
+            abi::SURF_EV_SIZE => out.push(Event::Size { w: a as u32 & 0xFFFF, h: a as u32 >> 16 }),
             _ => {}
         }
         out

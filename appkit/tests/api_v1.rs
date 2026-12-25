@@ -88,6 +88,24 @@ fn the_1_3_interface() {
     let _ = (Key::PageUp, Key::PageDown);
 }
 
+/// What 1.4 added.
+#[test]
+fn the_1_4_interface() {
+    assert!(appkit::SDK_VERSION >= (1, 4));
+    let _: [fn(&mut Ui, WidgetId) -> bool; 2] = [Ui::undo, Ui::redo];
+    let _: fn(&Ui, WidgetId) -> (bool, bool) = Ui::can_undo;
+    let _: fn(&mut Ui, WidgetId, &str, bool) -> bool = Ui::find;
+    let _: fn(&Ui, WidgetId) -> Option<usize> = Ui::caret;
+    let _: fn(&mut Ui, WidgetId, bool) = Ui::set_visible;
+    let _: fn(&Ui, WidgetId) -> bool = Ui::visible;
+    let _: fn(&mut Ui, WidgetId, Rect) = Ui::set_rect;
+    let _: fn(&mut Ui, WidgetId, bool) = Ui::set_tabs;
+    let _: fn(&mut Ui, WidgetId, &str) = Ui::set_about;
+    let _: fn(&FileDialog, &mut Ui, u32, u32) = FileDialog::fit;
+    assert!(matches!(Decoder::new().decode(10, 640 | 480 << 16, 0)[..], [Event::Size { w: 640, h: 480 }]));
+    assert!(appkit::compat::Features::for_abi(31).sizes);
+}
+
 #[test]
 fn the_guide_example() {
     // docs/SDK.md, "A first app": a field, a button, and what pressing it does.

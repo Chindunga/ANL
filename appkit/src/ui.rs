@@ -127,6 +127,15 @@ pub struct Ui {
     pub(crate) goal: Option<f32>,
     /// The other end of what is selected in the text control that has the keyboard, in characters; the caret is one end.
     pub(crate) anchor: Option<usize>,
+    /// Where a place starts that `find` marked in a control without the keyboard; it ends at that control's caret.
+    pub(crate) found: Option<(WidgetId, usize)>,
+    pub(crate) history: Vec<crate::edit::History>,
+    /// Controls that do not show now.
+    hidden: Vec<WidgetId>,
+    /// What the screen reader says before the name of a control.
+    pub(crate) about: Vec<(WidgetId, String)>,
+    /// Text areas where Tab is typed.
+    tabs: Vec<WidgetId>,
     /// The scroll bar being dragged: its control, and where in the handle it was taken.
     pub(crate) drag: Option<(usize, i32)>,
     pub(crate) popup: Option<Popup>,
@@ -136,7 +145,7 @@ pub struct Ui {
 
 impl Ui {
     pub fn new(w: u32, h: u32, theme: Theme) -> Ui {
-        let mut u = Ui { widgets: Vec::new(), focus: None, pressed: None, damage: Vec::new(), widths: Widths::new(theme.px(TEXT)), theme, w: w as i32, h: h as i32, goal: None, anchor: None, drag: None, popup: None, pointed: None };
+        let mut u = Ui { widgets: Vec::new(), focus: None, pressed: None, damage: Vec::new(), widths: Widths::new(theme.px(TEXT)), theme, w: w as i32, h: h as i32, goal: None, anchor: None, history: Vec::new(), hidden: Vec::new(), found: None, about: Vec::new(), tabs: Vec::new(), drag: None, popup: None, pointed: None };
         u.invalidate_all();
         u
     }
@@ -158,7 +167,7 @@ impl Ui {
     pub fn text_view(&mut self, id: WidgetId, r: Rect, text: &str) -> WidgetId { self.add(id, Kind::TextArea { text: String::from(text), caret: 0, top: 0, editable: false }, r, "") }
 
     /// Removes every control (for a new screen in the same window).
-    pub fn clear(&mut self) { self.widgets.clear(); self.focus = None; self.anchor = None; self.pressed = None; self.drag = None; self.popup = None; self.invalidate_all(); }
+    pub fn clear(&mut self) { self.widgets.clear(); self.history.clear(); self.hidden.clear(); self.found = None; self.about.clear(); self.tabs.clear(); self.focus = None; self.anchor = None; self.pressed = None; self.drag = None; self.popup = None; self.invalidate_all(); }
 
     pub(crate) fn idx(&self, id: WidgetId) -> Option<usize> { self.widgets.iter().position(|w| w.id == id) }
     pub fn widget(&self, id: WidgetId) -> Option<&Widget> { self.idx(id).map(|i| &self.widgets[i]) }
@@ -168,6 +177,18 @@ impl Ui {
     pub fn size(&self) -> (u32, u32) { (self.w as u32, self.h as u32) }
     pub fn resize(&mut self, w: u32, h: u32) { self.w = w as i32; self.h = h as i32; self.popup = None; self.invalidate_all(); }
     pub fn set_theme(&mut self, t: Theme) { if t != self.theme { self.theme = t; self.invalidate_all(); } }
+
+    /// Puts a control in another place, as when the window has a new size (1.4). A picture keeps the size it was given.
+    pub fn set_rect(&mut self, id: WidgetId, r: Rect) {
+        let Some(i) = self.idx(id).filter(|&i| self.widgets[i].rect != r) else { return };
+        self.touch(i);
+        self.widgets[i].rect = r;
+        self.close_popup();
+        self.drag = None;
+        self.goal = None;
+        self.reveal(i);
+        self.touch(i);
+    }
 
     /// The height of a list's row: [`ROW_H`], more with larger text.
     pub fn row_h(&self) -> i32 { (self.theme.px(ROW_H as f32) as i32).max(ROW_H) }
@@ -184,7 +205,8 @@ impl Ui {
             Kind::TextArea { text, caret, top, .. } => { *text = String::from(s); (*caret, *top) = (0, 0); }
             _ => self.widgets[i].text = String::from(s),
         }
-        if self.focus == Some(i) { self.anchor = None; }
+        self.history.retain(|h| !h.is_of(id));
+        self.unselect(i);
         self.touch(i);
     }
     /// What a control is called: a label's text, a button's caption, a text's or choice's placeholder. The screen reader
@@ -192,6 +214,13 @@ impl Ui {
     pub fn set_caption(&mut self, id: WidgetId, s: &str) {
         let Some(i) = self.idx(id) else { return };
         if self.widgets[i].text != s { self.widgets[i].text = String::from(s); self.touch(i); }
+    }
+    /// What the screen reader says before a control's name, such as the question a button answers; empty for nothing
+    /// (1.4). It is said and never logged.
+    pub fn set_about(&mut self, id: WidgetId, s: &str) {
+        self.about.retain(|a| a.0 != id);
+        if !s.is_empty() { self.about.push((id, String::from(s))); }
+        if let Some(i) = self.idx(id) { self.touch(i); }
     }
     /// Inserts text at a text field's or area's caret, in place of what is selected there (a paste). In a field, newlines
     /// become spaces.
@@ -202,7 +231,7 @@ impl Ui {
             Kind::TextArea { text, caret, editable: true, .. } => (byte_at(text, *caret), true),
             _ => return false,
         };
-        let clean: String = if many { s.replace("\r\n", "\n").chars().map(|c| if c == '\r' { '\n' } else if c == '\t' { ' ' } else { c }).collect() }
+        let clean: String = if many { s.replace("\r\n", "\n").chars().map(|c| if c == '\r' { '\n' } else { c }).collect() }
             else { s.chars().map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c }).collect() };
         self.replace(i, self.selected_bytes(i).unwrap_or((at, at)), &clean);
         true
@@ -247,12 +276,31 @@ impl Ui {
         self.touch(i);
     }
 
+    /// Shows a control or takes it out of sight; controls that share a place take turns there (1.4).
+    pub fn set_visible(&mut self, id: WidgetId, on: bool) {
+        let Some(i) = self.idx(id) else { return };
+        if on != self.hidden.contains(&id) { return; }
+        if on { self.hidden.retain(|h| *h != id); } else { self.hidden.push(id); }
+        if !on && self.focus == Some(i) { (self.focus, self.anchor) = (None, None); }
+        if !on { self.close_popup(); self.drag = None; }
+        self.touch(i);
+    }
+    /// Tab types a tab in this text area instead of going on to the next control (1.4). Shift-Tab still leaves it, so
+    /// that the keyboard reaches everything.
+    pub fn set_tabs(&mut self, id: WidgetId, on: bool) { self.tabs.retain(|t| *t != id); if on { self.tabs.push(id); } }
+    pub fn visible(&self, id: WidgetId) -> bool { !self.hidden.contains(&id) }
+    /// Shown and not switched off: it takes clicks and shortcuts.
+    pub(crate) fn live(&self, i: usize) -> bool { self.widgets[i].enabled && self.visible(self.widgets[i].id) }
+    fn can_focus(&self, i: usize) -> bool { self.widgets[i].focusable() && self.visible(self.widgets[i].id) }
+
     pub fn focused(&self) -> Option<WidgetId> { self.focus.map(|i| self.widgets[i].id) }
     /// Gives the keyboard focus to a control (None: to none).
     pub fn focus(&mut self, id: Option<WidgetId>) -> bool {
-        let to = match id { Some(id) => match self.idx(id) { Some(i) if self.widgets[i].focusable() => Some(i), _ => return false }, None => None };
+        let to = match id { Some(id) => match self.idx(id) { Some(i) if self.can_focus(i) => Some(i), _ => return false }, None => None };
         if to == self.focus { return false; }
         (self.goal, self.anchor) = (None, None);
+        // A place that was found there is the selection now.
+        if let Some(f) = self.found.filter(|f| Some(f.0) == id) { (self.anchor, self.found) = (Some(f.1), None); }
         self.close_popup();
         if let Some(o) = self.focus { self.touch(o); }
         self.focus = to;
@@ -265,7 +313,7 @@ impl Ui {
         let start = self.focus.unwrap_or(if back { 0 } else { n - 1 });
         for k in 1..=n {
             let i = if back { (start + n * 2 - k) % n } else { (start + k) % n };
-            if self.widgets[i].focusable() {
+            if self.can_focus(i) {
                 let id = self.widgets[i].id;
                 if self.focus(Some(id)) { out.push(Action::Focused(id)); }
                 return;
@@ -293,8 +341,9 @@ impl Ui {
         let k = if text { k } else { k.plain() };
         // A menu's shortcut, unless it is one of the clipboard keys in a text.
         if let Key::Ctrl(c) = k {
-            if !(text && matches!(c, 'a' | 'c' | 'x' | 'v')) { if let Some(a) = self.shortcut(c) { out.push(a); return; } }
+            if !(text && matches!(c, 'a' | 'c' | 'x' | 'v' | 'z' | 'y')) { if let Some(a) = self.shortcut(c) { out.push(a); return; } }
         }
+        if k == Key::Tab { if let Some(id) = self.focused().filter(|id| self.tabs.contains(id)) { self.insert(id, "\t"); out.push(Action::Edited(id)); return; } }
         match k {
             Key::Tab => return self.move_focus(false, out),
             Key::BackTab => return self.move_focus(true, out),
@@ -398,7 +447,7 @@ impl Ui {
     fn pointer(&mut self, x: i32, y: i32, phase: Phase, out: &mut Vec<Action>) {
         if self.popup.is_some() && self.popup_pointer(x, y, phase, out) { return; }
         if self.drag.is_some() { return self.drag_to(y, phase); }
-        let hit = self.widgets.iter().position(|w| w.enabled && w.rect.contains(x, y));
+        let hit = (0..self.widgets.len()).find(|&i| self.live(i) && self.widgets[i].rect.contains(x, y));
         match phase {
             Phase::Down => {
                 let Some(i) = hit else { return };
@@ -461,7 +510,7 @@ impl Ui {
             cv.set_clip(Some((r.x as usize, r.y as usize, (r.x + r.w) as usize, (r.y + r.h) as usize)));
             cv.fill_rect(r.x, r.y, r.w, r.h, pal.bg, 1.0);
             for i in 0..self.widgets.len() {
-                if self.widgets[i].rect.grow(3).intersects(r) { self.draw_widget(i, cv, fonts); }
+                if self.widgets[i].rect.grow(3).intersects(r) && self.visible(self.widgets[i].id) { self.draw_widget(i, cv, fonts); }
             }
             if self.popup.as_ref().is_some_and(|p| p.area().intersects(r)) { self.draw_popup(cv, fonts); }
         }
@@ -485,6 +534,16 @@ impl Ui {
         if new { for i in 0..self.widgets.len() { self.reveal(i); } }
     }
 
+    /// How far `s` reaches from the start of its line: measured as it is drawn, with its tabs at their stops.
+    fn span(&self, fonts: &mut Fonts, size: f32, s: &str) -> f32 {
+        let mut x = 0.0;
+        for (n, part) in s.split('\t').enumerate() {
+            if n > 0 { x += self.widths.next('\t', x); }
+            x += fonts.measure(Face::Regular, size, part, 0.0);
+        }
+        x
+    }
+
     fn draw_widget(&self, i: usize, cv: &mut Canvas, fonts: &mut Fonts) {
         let w = &self.widgets[i];
         let pal = self.theme.palette();
@@ -497,12 +556,17 @@ impl Ui {
         // A menu bar marks the menu the keyboard is on instead.
         if focused && !matches!(w.kind, Kind::MenuBar { .. }) { cv.stroke_rrect(x - 2.0, y - 2.0, ww + 4.0, hh + 4.0, 8.0, 2.0, pal.focus, 1.0); }
         match &w.kind {
-            Kind::Label => { fonts.draw(cv, Face::Regular, size, x, mid, &w.text, fg, 1.0, 0.0); }
+            // No text runs out of its control: what is outside would stay when the text changes.
+            Kind::Label => {
+                let t = fonts.fit(Face::Regular, size, &w.text, ww, "\u{2026}");
+                fonts.draw(cv, Face::Regular, size, x, mid, &t, fg, 1.0, 0.0);
+            }
             Kind::Button => {
                 let bg = if pressed { pal.accent } else { pal.field };
                 cv.fill_rrect(x, y, ww, hh, 6.0, bg, 1.0);
                 cv.stroke_rrect(x, y, ww, hh, 6.0, 1.0, pal.border, 1.0);
-                fonts.draw_centered(cv, Face::Semibold, size, x + ww * 0.5, mid, &w.text, if pressed { pal.on_accent } else { fg }, 1.0);
+                let t = fonts.fit(Face::Semibold, size, &w.text, ww - 8.0, "\u{2026}");
+                fonts.draw_centered(cv, Face::Semibold, size, x + ww * 0.5, mid, &t, if pressed { pal.on_accent } else { fg }, 1.0);
             }
             Kind::CheckBox { checked } => {
                 let b = self.theme.px(18.0);
@@ -513,7 +577,8 @@ impl Ui {
                     cv.line(x + b * 0.22, by + b * 0.52, x + b * 0.42, by + b * 0.72, 2.0, pal.on_accent, 1.0);
                     cv.line(x + b * 0.42, by + b * 0.72, x + b * 0.78, by + b * 0.3, 2.0, pal.on_accent, 1.0);
                 }
-                fonts.draw(cv, Face::Regular, size, x + b + 8.0, mid, &w.text, fg, 1.0, 0.0);
+                let t = fonts.fit(Face::Regular, size, &w.text, ww - b - 8.0, "\u{2026}");
+                fonts.draw(cv, Face::Regular, size, x + b + 8.0, mid, &t, fg, 1.0, 0.0);
             }
             Kind::TextField { text, caret } => {
                 cv.fill_rrect(x, y, ww, hh, 6.0, pal.field, 1.0);
@@ -563,17 +628,22 @@ impl Ui {
                 let sel = self.selected_bytes(i);
                 for (k, l) in ls.iter().enumerate().skip(*top).take(rows) {
                     if let Some((a, b)) = sel.filter(|s| s.0 <= l.1 && s.1 > l.0) {
-                        let x0 = left + fonts.measure(Face::Regular, size, &text[l.0..a.max(l.0)], 0.0);
+                        let x0 = left + self.span(fonts, size, &text[l.0..a.max(l.0)]);
                         // A line that ends within it is marked a little past its end, so that empty ones show too.
-                        let x1 = left + fonts.measure(Face::Regular, size, &text[l.0..b.min(l.1)], 0.0) + if b > l.1 { size * 0.4 } else { 0.0 };
+                        let x1 = left + self.span(fonts, size, &text[l.0..b.min(l.1)]) + if b > l.1 { size * 0.4 } else { 0.0 };
                         cv.fill_rect(x0 as i32, w.rect.y + AREA_TOP + (k - top) as i32 * line_h, x1 as i32 - x0 as i32, line_h, pal.accent, MARK);
                     }
-                    fonts.draw(cv, Face::Regular, size, left, base(k), &text[l.0..l.1], fg, 1.0, 0.0);
+                    let mut at = 0;
+                    for part in text[l.0..l.1].split('\t') {
+                        let x = left + self.span(fonts, size, &text[l.0..l.0 + at]);
+                        fonts.draw(cv, Face::Regular, size, x, base(k), part, fg, 1.0, 0.0);
+                        at += part.len() + 1;
+                    }
                 }
                 let at = byte_at(text, *caret);
                 let l = area::line_of(&ls, at);
                 if focused && *editable && (*top..*top + rows).contains(&l) {
-                    let cx = left + fonts.measure(Face::Regular, size, &text[ls[l].0..at], 0.0);
+                    let cx = left + self.span(fonts, size, &text[ls[l].0..at]);
                     cv.fill_rect(cx as i32, w.rect.y + AREA_TOP + (l - top) as i32 * line_h + 1, 2, line_h - 2, pal.accent, 1.0);
                 }
                 cv.set_clip(Some(clip));
@@ -763,7 +833,7 @@ mod tests {
         assert_eq!(key(&mut u, Key::Enter), vec![Action::Edited(1)]);
         // A paste keeps its lines, and the caret stays in view.
         u.insert(1, "a\r\nb\rc\td\n\n\n");
-        assert_eq!(u.text(1), "one\na\nb\nc d\n\n\ntwo three four five six seven");
+        assert_eq!(u.text(1), "one\na\nb\nc\td\n\n\ntwo three four five six seven");
         assert_eq!(caret(&u, 1), (14, 4));
         assert_eq!(key(&mut u, Key::Ctrl('v')), vec![Action::Paste(1)]);
         assert!(key(&mut u, Key::Escape).is_empty());
@@ -825,6 +895,170 @@ mod tests {
         u.focus(Some(5));
         assert_eq!(key(&mut u, Key::Select(Way::Down)), vec![Action::Selected(5, 0)]);
         assert_eq!(key(&mut u, Key::PageDown), vec![Action::Selected(5, 2)]);
+    }
+
+    #[test]
+    fn changes_are_undone() {
+        use crate::event::Way;
+        let mut u = Ui::new(320, 200, Theme::default());
+        u.text_area(1, Rect::new(10, 10, 226, 72), "");
+        u.focus(Some(1));
+        let typed = |u: &mut Ui, s: &str| for c in s.chars() { key(u, if c == '\n' { Key::Enter } else { Key::Char(c) }); };
+        assert!(key(&mut u, Key::Ctrl('z')).is_empty() && u.can_undo(1) == (false, false));
+        typed(&mut u, "one two\nthree");
+        // Word by word, and back again.
+        let steps = ["one two\n", "one two", "one ", ""];
+        for t in steps { assert_eq!(key(&mut u, Key::Ctrl('z')), vec![Action::Edited(1)]); assert_eq!(u.text(1), t); }
+        assert_eq!((u.can_undo(1), u.undo(1)), ((false, true), false));
+        for t in ["one ", "one two", "one two\n", "one two\nthree"] { assert!(u.redo(1)); assert_eq!(u.text(1), t); }
+        assert_eq!(caret(&u, 1).0, 13);
+        // Characters deleted one by one come back together, on either side of the caret.
+        for _ in 0..3 { key(&mut u, Key::Backspace); }
+        key(&mut u, Key::Home);
+        for _ in 0..2 { key(&mut u, Key::Delete); }
+        assert_eq!(u.text(1), "one two\n");
+        u.undo(1);
+        assert_eq!((u.text(1), caret(&u, 1).0), ("one two\nth", 10));
+        u.undo(1);
+        assert_eq!(u.text(1), "one two\nthree");
+        // What was selected and replaced, and a paste. A new change forgets what was undone.
+        u.select_text(1, 0, 3);
+        typed(&mut u, "é");
+        u.insert(1, "\nmany\nlines");
+        u.undo(1);
+        assert_eq!(u.text(1), "é two\nthree");
+        u.undo(1);
+        assert_eq!(u.text(1), "one two\nthree");
+        u.select_text(1, 0, 0);
+        typed(&mut u, "x");
+        assert_eq!(u.can_undo(1), (true, false));
+        // Typing in another place is another change.
+        key(&mut u, Key::Select(Way::Right));
+        key(&mut u, Key::Right);
+        typed(&mut u, "y");
+        assert!(u.undo(1) && u.text(1) == "xone two\nthree");
+        // A text put there by the app cannot be undone, and not everything is kept.
+        u.set_text(1, "");
+        assert_eq!(u.can_undo(1), (false, false));
+        for n in 0..600 { u.insert(1, if n % 2 == 0 { "ab" } else { "cd" }); }
+        while u.undo(1) {}
+        assert_eq!(u.text(1).len(), 200);
+        for _ in 0..3 { u.insert(1, &"z".repeat(500_000)); }
+        let mut n = 0;
+        while u.undo(1) { n += 1; }
+        assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn tabs_are_typed_where_wanted() {
+        let (mut u, mut fonts) = (Ui::new(320, 100, Theme::default()), fonts());
+        u.button(2, Rect::new(10, 70, 80, 24), "OK");
+        u.text_area(1, Rect::new(10, 10, 226, 52), "");
+        u.focus(Some(1));
+        key(&mut u, Key::Tab);
+        assert_eq!((u.focused(), u.text(1)), (Some(2), ""));
+        u.focus(Some(1));
+        u.set_tabs(1, true);
+        key(&mut u, Key::Char('a'));
+        assert_eq!(key(&mut u, Key::Tab), vec![Action::Edited(1)]);
+        u.insert(1, "b\tc");
+        assert_eq!((u.focused(), u.text(1)), (Some(1), "a\tb\tc"));
+        // What follows a tab stands at the stop, whatever came before.
+        let mut cv = Canvas::new(320, 100, 0);
+        u.draw(&mut cv, &mut fonts, 16);
+        let at = |s: &str| u.widths.sum(s);
+        assert!(at("a\t") == at("ii\t") && at("a\tb\t") == 2.0 * at("\t") && at("a\t") > at("a"));
+        key(&mut u, Key::BackTab);
+        assert_eq!(u.focused(), Some(2));
+    }
+
+    #[test]
+    fn text_is_found() {
+        let mut u = ui();
+        u.set_text(1, "Ä cat, a Cat and a cät");
+        u.select_text(1, 0, 0);
+        assert!(u.find(1, "cat", false) && u.selection(1) == Some((2, 5)));
+        assert!(u.find(1, "CAT", false) && u.selected_text(1) == "Cat");
+        assert!(u.find(1, "cat", false) && u.selection(1) == Some((2, 5)), "from the start again");
+        assert!(u.find(1, "cat", true) && u.selected_text(1) == "Cat");
+        assert!(u.find(1, "ä", true) && u.selection(1) == Some((0, 1)));
+        assert!(u.find(1, "ä", true) && u.selected_text(1) == "ä");
+        assert!(!u.find(1, "dog", false) && !u.find(1, "", false) && !u.find(1, &"long".repeat(20), true));
+        assert_eq!(u.selected_text(1), "ä", "and stays where it is");
+        assert_eq!(u.caret(1), Some(21));
+    }
+
+    #[test]
+    fn texts_stay_inside_their_controls() {
+        let (mut u, mut fonts) = (Ui::new(300, 60, Theme::default()), fonts());
+        u.label(1, Rect::new(10, 10, 100, 20), "");
+        u.button(2, Rect::new(150, 10, 60, 28), "");
+        u.check_box(3, Rect::new(10, 36, 100, 20), "", false);
+        let mut cv = Canvas::new(300, 60, 0);
+        u.draw(&mut cv, &mut fonts, 16);
+        let empty = cv.px.clone();
+        for id in [1, 2, 3] { u.set_caption(id, "A text that is much longer than there is room for"); }
+        // Drawn whole, as after a change of size; a change of text draws only its control again.
+        u.invalidate_all();
+        u.draw(&mut cv, &mut fonts, 16);
+        assert!(cv.px != empty);
+        for id in [1, 2, 3] { u.set_caption(id, ""); }
+        u.draw(&mut cv, &mut fonts, 16);
+        assert!(cv.px == empty);
+    }
+
+    #[test]
+    fn a_search_field_keeps_the_keyboard() {
+        let (mut u, mut fonts) = (Ui::new(320, 100, Theme::default()), fonts());
+        u.text_area(1, Rect::new(10, 10, 300, 40), "");
+        u.text_field(2, Rect::new(10, 60, 100, 28), "Find");
+        u.set_text(1, "one two one");
+        u.focus(Some(2));
+        let mut cv = Canvas::new(320, 100, 0);
+        u.draw(&mut cv, &mut fonts, 16);
+        let before = cv.px.clone();
+        assert!(u.find(1, "one", false) && u.selection(1) == Some((0, 3)));
+        u.draw(&mut cv, &mut fonts, 16);
+        assert!(cv.px != before, "it is marked");
+        assert!(u.find(1, "one", false) && u.selection(1) == Some((8, 11)));
+        assert_eq!(key(&mut u, Key::Char('x')), vec![Action::Edited(2)]);
+        assert_eq!((u.focused(), u.text(1), u.text(2)), (Some(2), "one two one", "x"));
+        // The text gets the keyboard, and what is typed takes the place of what was found.
+        u.focus(Some(1));
+        assert_eq!(u.selected_text(1), "one");
+        key(&mut u, Key::Char('3'));
+        assert_eq!(u.text(1), "one two 3");
+        // A mark goes with the text it was in, and when the text is changed under it.
+        u.focus(Some(2));
+        assert!(u.find(1, "two", true) && u.insert(1, "2") && u.selection(1).is_none());
+        assert_eq!(u.text(1), "one 2 3");
+        assert!(u.find(1, "one", true));
+        u.set_text(1, "");
+        assert_eq!((u.selection(1), u.find(1, "one", false)), (None, false));
+    }
+
+    #[test]
+    fn controls_share_a_place() {
+        let (mut u, mut fonts) = (Ui::new(200, 60, Theme::default()), fonts());
+        let mut cv = Canvas::new(200, 60, 0);
+        let r = Rect::new(10, 10, 100, 28);
+        u.button(1, r, "One");
+        u.button(2, r, "Two");
+        u.set_visible(2, false);
+        u.draw(&mut cv, &mut fonts, 16);
+        let one = cv.px.clone();
+        assert_eq!(click(&mut u, 20, 20), vec![Action::Focused(1), Action::Pressed(1)]);
+        u.set_visible(1, false);
+        assert_eq!((u.focused(), u.visible(1), u.access().len()), (None, false, 0));
+        assert!(click(&mut u, 20, 20).is_empty() && key(&mut u, Key::Tab).is_empty() && !u.focus(Some(1)));
+        u.set_visible(2, true);
+        u.draw(&mut cv, &mut fonts, 16);
+        assert!(cv.px != one);
+        assert_eq!(click(&mut u, 20, 20), vec![Action::Focused(2), Action::Pressed(2)]);
+        u.set_visible(2, false);
+        u.set_visible(1, true);
+        u.draw(&mut cv, &mut fonts, 16);
+        assert!(cv.px == one);
     }
 
     #[test]

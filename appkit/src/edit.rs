@@ -10,6 +10,43 @@ use alloc::vec::Vec;
 pub(crate) fn text_of(k: &Kind) -> Option<(&str, usize)> {
     match k { Kind::TextField { text, caret } | Kind::TextArea { text, caret, .. } => Some((text, *caret)), _ => None }
 }
+/// One change of a text: at byte `at`, `old` gave way to `new`.
+struct Change { at: usize, old: String, new: String }
+
+/// What was done to one control's text, to take it back (1.4).
+pub(crate) struct History {
+    id: WidgetId,
+    done: Vec<Change>,
+    undone: Vec<Change>,
+    /// The next change is one of its own: the caret was moved since the last.
+    apart: bool,
+}
+/// The most changes kept for a control, and the most bytes in them.
+const CHANGES_MAX: usize = 500;
+const HISTORY_MAX: usize = 1 << 20;
+
+impl History {
+    pub(crate) fn is_of(&self, id: WidgetId) -> bool { self.id == id }
+    /// Notes a change. Typing goes together a word at a time, and so do characters deleted one by one.
+    fn add(&mut self, c: Change) {
+        self.undone.clear();
+        let one = |s: &str| s.chars().count() == 1 && s != "\n";
+        // A new line, a paste and a cut stand by themselves.
+        let apart = core::mem::replace(&mut self.apart, !one(&c.new) && !one(&c.old));
+        if let Some(last) = self.done.last_mut().filter(|_| !apart) {
+            let word = !last.new.ends_with(' ') || c.new == " ";
+            if last.old.is_empty() && c.old.is_empty() && one(&c.new) && word && c.at == last.at + last.new.len() { last.new.push_str(&c.new); return; }
+            if last.new.is_empty() && c.new.is_empty() && one(&c.old) {
+                if c.at == last.at { last.old.push_str(&c.old); return; }
+                if c.at + c.old.len() == last.at { last.old.insert_str(0, &c.old); last.at = c.at; return; }
+            }
+        }
+        self.done.push(c);
+        let mut size: usize = self.done.iter().map(|c| c.old.len() + c.new.len()).sum();
+        while self.done.len() > CHANGES_MAX || size > HISTORY_MAX { let c = self.done.remove(0); size -= c.old.len() + c.new.len(); }
+    }
+}
+
 fn before(text: &str, at: usize) -> usize { at - text[..at].chars().next_back().map_or(0, char::len_utf8) }
 fn after(text: &str, at: usize) -> usize { at + text[at..].chars().next().map_or(0, char::len_utf8) }
 
@@ -27,8 +64,9 @@ impl Ui {
     pub fn select_text(&mut self, id: WidgetId, from: usize, to: usize) -> bool {
         let Some(i) = self.idx(id) else { return false };
         let Some(len) = text_of(&self.widgets[i].kind).map(|t| t.0.chars().count()) else { return false };
-        if !self.widgets[i].focusable() { return false; }
+        if !self.widgets[i].focusable() || !self.visible(id) { return false; }
         self.focus(Some(id));
+        self.part(i);
         self.anchor = Some(from.min(len));
         self.set_caret(i, to.min(len));
         self.follow(i);
@@ -37,8 +75,9 @@ impl Ui {
     }
 
     fn selected_in(&self, i: usize) -> Option<(usize, usize)> {
-        if self.focus != Some(i) { return None; }
-        let (a, (_, c)) = (self.anchor?, text_of(&self.widgets[i].kind)?);
+        // Without the keyboard only a place that was found is marked.
+        let from = if self.focus == Some(i) { self.anchor } else { self.found.filter(|f| f.0 == self.widgets[i].id).map(|f| f.1) };
+        let (a, (_, c)) = (from?, text_of(&self.widgets[i].kind)?);
         (a != c).then_some((a.min(c), a.max(c)))
     }
     pub(crate) fn selected_bytes(&self, i: usize) -> Option<(usize, usize)> {
@@ -56,11 +95,78 @@ impl Ui {
     /// Puts `s` in place of bytes `a` to `b`, and the caret after it.
     pub(crate) fn replace(&mut self, i: usize, (a, b): (usize, usize), s: &str) {
         let (Kind::TextField { text, caret } | Kind::TextArea { text, caret, .. }) = &mut self.widgets[i].kind else { return };
+        let change = Change { at: a, old: String::from(&text[a..b]), new: String::from(s) };
         text.replace_range(a..b, s);
         *caret = text[..a + s.len()].chars().count();
-        if self.focus == Some(i) { self.anchor = None; }
+        let id = self.widgets[i].id;
+        match self.history.iter_mut().find(|h| h.id == id) {
+            Some(h) => h.add(change),
+            None => self.history.push(History { id, done: alloc::vec![change], undone: Vec::new(), apart: false }),
+        }
+        self.unselect(i);
         self.reveal(i);
         self.touch(i);
+    }
+
+    /// Takes back the last change of a text field or area (Ctrl-Z does the same). False when there is none (1.4).
+    pub fn undo(&mut self, id: WidgetId) -> bool { self.step(id, false) }
+    /// Makes the change again that was taken back last (Ctrl-Y).
+    pub fn redo(&mut self, id: WidgetId) -> bool { self.step(id, true) }
+    /// Whether there is something to undo, and to redo.
+    pub fn can_undo(&self, id: WidgetId) -> (bool, bool) { self.history.iter().find(|h| h.id == id).map_or((false, false), |h| (!h.done.is_empty(), !h.undone.is_empty())) }
+
+    fn step(&mut self, id: WidgetId, again: bool) -> bool {
+        let (Some(i), Some(h)) = (self.idx(id), self.history.iter_mut().find(|h| h.id == id)) else { return false };
+        let Some(c) = (if again { h.undone.pop() } else { h.done.pop() }) else { return false };
+        let (Kind::TextField { text, caret } | Kind::TextArea { text, caret, .. }) = &mut self.widgets[i].kind else { return false };
+        let (was, now) = if again { (&c.old, &c.new) } else { (&c.new, &c.old) };
+        text.replace_range(c.at..c.at + was.len(), now);
+        *caret = text[..c.at + now.len()].chars().count();
+        h.apart = true;
+        if again { h.done.push(c); } else { h.undone.push(c); }
+        self.unselect(i);
+        self.reveal(i);
+        self.touch(i);
+        true
+    }
+
+    /// Selects the next place (with `back` the one before) where a text field or area has `what`, large or small letters
+    /// alike, and goes on from the other end when there is none. False when it is nowhere (1.4). The keyboard stays where
+    /// it is, in a search field for example: the place is marked then, and is the selection once the text gets the keys.
+    pub fn find(&mut self, id: WidgetId, what: &str, back: bool) -> bool {
+        let Some(i) = self.idx(id) else { return false };
+        let Some((text, caret)) = text_of(&self.widgets[i].kind) else { return false };
+        if what.is_empty() { return false; }
+        // Characters, so that one that is longer in small letters still counts as one.
+        let low = |s: &str| s.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect::<Vec<char>>();
+        let (hay, pin) = (low(text), low(what));
+        let (from, to) = self.selected_in(i).unwrap_or((caret, caret));
+        let last = match hay.len().checked_sub(pin.len()) { Some(l) => l, None => return false };
+        let fits = |&at: &usize| hay[at..at + pin.len()] == pin[..];
+        let found = if back { (0..from.min(last + 1)).rev().find(fits).or_else(|| (0..=last).rev().find(fits)) } else { (to..=last).find(fits).or_else(|| (0..=last).find(fits)) };
+        let Some(at) = found else { return false };
+        if self.focus == Some(i) { return self.select_text(id, at, at + pin.len()); }
+        self.part(i);
+        self.found = Some((id, at));
+        self.set_caret(i, at + pin.len());
+        self.follow(i);
+        self.touch(i);
+        true
+    }
+
+    /// Where the caret of a text field or area is, in characters (1.4).
+    pub fn caret(&self, id: WidgetId) -> Option<usize> { text_of(&self.widget(id)?.kind).map(|t| t.1) }
+
+    /// Nothing in this control is selected or marked any more.
+    pub(crate) fn unselect(&mut self, i: usize) {
+        if self.focus == Some(i) { self.anchor = None; }
+        self.found = self.found.filter(|f| f.0 != self.widgets[i].id);
+    }
+
+    /// The caret was put somewhere: what is typed there is undone by itself.
+    fn part(&mut self, i: usize) {
+        let id = self.widgets[i].id;
+        if let Some(h) = self.history.iter_mut().find(|h| h.id == id) { h.apart = true; }
     }
 
     /// A key in a text field or area; true if something changed.
@@ -91,6 +197,10 @@ impl Ui {
                 return true;
             }
             _ if !editable => return false,
+            Key::Ctrl('z') | Key::Ctrl('y') => {
+                if self.step(id, k == Key::Ctrl('y')) { out.push(Action::Edited(id)); }
+                return false;
+            }
             Key::Enter if field => { out.push(Action::Submitted(id)); return false; }
             Key::Ctrl('v') => { out.push(Action::Paste(id)); return false; }
             Key::Ctrl('x') => { out.push(Action::Copy(String::from(&text[whole.0..whole.1]))); (whole, "") }
@@ -137,6 +247,7 @@ impl Ui {
         };
         let to_char = text[..to].chars().count();
         self.goal = keep;
+        self.part(i);
         self.anchor = if extend { Some(self.anchor.unwrap_or(caret)) } else { None };
         self.set_caret(i, to_char);
         self.follow(i);
@@ -156,6 +267,7 @@ impl Ui {
         if extend && to == caret { return; }
         if !extend { self.anchor = Some(to); }
         self.goal = None;
+        self.part(i);
         self.set_caret(i, to);
         if extend { self.follow(i); }
         self.touch(i);

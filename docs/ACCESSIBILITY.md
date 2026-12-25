@@ -103,6 +103,7 @@ These parts work without a pointer:
   Escape leaves.
 - **Windows:** Alt+Tab and Alt+Shift+Tab switch, Alt+F4 closes, Super+Up maximises or restores.
 - **Find:** Super+Space opens it.
+- **Edit:** Ctrl+E in Notes opens its document in the [Text Editor](TEXT-EDITOR.md).
 - **Print:** Ctrl+P in Files (for the chosen file) and Notes. Up, Down, Home and End choose the printer, Enter
   prints, Escape closes; the screen reader reads each printer with its address.
 - **Escape:** closes Settings, Notes and Files (in Files, the first Escape clears the selection).

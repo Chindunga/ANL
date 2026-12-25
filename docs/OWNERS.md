@@ -19,7 +19,7 @@ a top-level directory has no row here or the forms list an area this page does n
 | `userland/src/bin/netd.rs`, `netproto/`, `wgproto/`, `wifiproto/`, `scripts/wifiap.py` | Networking | Networking |
 | `userland/drivers/` | Drivers | Drivers |
 | `userland/` | Userland | Userland |
-| `userland/sdk/`, `appkit/` | SDK and apps | Userland |
+| `userland/sdk/`, `appkit/`, `textedit/` | SDK and apps | Userland |
 | `aush/` | Shell | Userland |
 | `apppkg/` | Packages and permissions | Security |
 | `initd/` | Services | Services |

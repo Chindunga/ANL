@@ -1781,7 +1781,7 @@ def accessible_app(q, tag, key, require):
     for want in (r'a11y: \s*menu "Edit" \(2/2\)', r'a11y: \s*textfield "Write something" = "1 character', r'a11y: \s*choice "Cover" = "\u2026"', r'a11y: \s*image "\u2026"'):
         if not re.search(want, tree): failures.append(f"{tag}: the tree of a program's window lacks {want!r}")
     if "Forest" in tree: failures.append(f"{tag}: the tree shows what was chosen in a program's window")
-    key("alt-tab", r"reader: File, menu, 1 of 2")
+    key("alt-shift-tab", r"reader: File, menu, 1 of 2")
     key("ctrl-q", r'wm: app window "Pad" gone')
 
 
@@ -1881,7 +1881,9 @@ def app_permissions_smoke():
         # Settings > Permissions.
         n = q.mark(); q.click(20, 16); require(r"wm: open Settings", n)
         n = q.mark(); q.click(380 + 16 + 1 * 93 + 44, 148); require(r"settings: page Permissions", n)
-        n = q.mark(); q.click(500, 515); require(r"settings: permissions of appdemo", n)
+        # After the built-in apps, the Text Editor, which comes with the system too, then what was installed.
+        n = q.mark(); q.click(500, 515); require(r"settings: permissions of edit", n)
+        n = q.mark(); q.click(500, 555); require(r"settings: permissions of appdemo", n)
         time.sleep(0.5); q.shot("settings-permissions")
         n = q.mark(); q.click(1007, 342); require(r"permission: appdemo files\.read off", n)
         time.sleep(0.5); q.shot("settings-permission-off")
@@ -4274,7 +4276,7 @@ def ipv6_smoke():
         link.times = (1000, 1600, 3000, 3000)
         require(r"ipv6: address 2001:db8:9::101/128 from the DHCPv6 server", n, 60)
         q.run("become admin 0000", r"admin")
-        for cmd, then in [("services restart netd", r"netd: ctl "), ("power", r"power off requested")]:
+        for cmd, then in [("services restart netd", r"net: netd \(pid \d+\) started by initd took over the adapter"), ("power", r"power off requested")]:
             n = q.mark(); link.dhcp.clear(); q.type(cmd)
             require(r"dhcp6: 2001:db8:9::101 given back", n, 20)
             require(then, n, 30)
@@ -4627,7 +4629,7 @@ def display_smoke():
                 q.run("display", rf"out: [^\n]*set on the boot volume: {w}x{h} \(applied\)")
                 q.run("display", r"out: [^\n]*modes offered: [^\n]*1024x768")
                 q.shot(f"display-{w}x{h}")
-                if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); wheel_desktop(q, require); advanced_output(q, require)
+                if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); text_editor(q, require); wheel_desktop(q, require); advanced_output(q, require)
                 if nxt:
                     q.run("display mode " + nxt, r"out: [^\n]*only the admin")
                     q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
@@ -4830,6 +4832,59 @@ def sdk_pad(q, require):
     k = q.mark(); q.mon("sendkey ctrl-q", 0.3)
     require(r"proc: sdkpad: quit", k, 15)
     require(r'wm: app window "Pad" gone|wm: closed app window "Pad"', k, 15)
+    q.click(100, 300)
+
+
+def text_editor(q, require):
+    """The Text Editor, sealed with the system: a file made, changed, undone, saved, searched and resized; text that was not
+    saved comes back after the program is killed; another program's change is asked about; Notes follows what is saved."""
+    def keys(*ks):
+        for k in ks: q.mon(f"sendkey {k}", 0.25)
+    def edit(name, line):
+        n = q.mark(); q.click(100, 300); q.run(line, r"started edit as pid \d+")
+        pid = re.search(r"started edit as pid (\d+)", log()[n:]).group(1)
+        m = require(rf'wm: open app window "{re.escape(name)}" 640x440 at (-?\d+),(-?\d+)', n, 30)
+        return (int(m.group(1)), int(m.group(2)), pid, n)
+    q.click(100, 300); q.run("permit edit all", r"out: [^\n]*edit may now use: files\.read,files\.write")
+    q.run("apps", r"out: [^\n]*edit +\d+\.\d+\.\d+ +part of the system")
+    q.run("uninstall edit", r"out: [^\n]*edit is part of the system")
+    x0, y0, pid, n = edit("letter.txt", "run edit letter.txt")
+    require(r"proc: edit: opened \(0 bytes\)", n, 30); time.sleep(0.8)
+    keys(*"hello", "tab", *"world", "ret")
+    require(r"proc: edit: edited", n, 15)
+    require(r"proc: edit: draft kept \(12 bytes\)", n, 15)
+    k = q.mark(); keys("ctrl-s"); require(r"proc: edit: saved \(12 bytes\)", k, 15); require(r"proc: edit: draft gone", k, 15)
+    k = q.mark(); keys("ctrl-z"); require(r"proc: edit: edited", k, 15); keys("ctrl-y"); require(r"proc: edit: as saved", k, 15)
+    # Its corner is dragged; the program draws at the new size. Then it fills what it can of the desktop, and goes back.
+    k = q.mark(); q.drag(x0 + 638, y0 + 438, x0 + 698, y0 + 478)
+    require(r"proc: edit: window 700x480", k, 15); require(r'wm: app window "letter\.txt" resized to 700x480', k, 15)
+    time.sleep(0.8); q.shot("text-editor")
+    # Found without regard to capitals, round the end of the text, and not found.
+    k = q.mark(); keys("ctrl-f", "shift-w", "o", "r", "ret"); require(r"proc: edit: found", k, 15)
+    keys("q", "ret"); require(r"proc: edit: not found", k, 15); time.sleep(0.5); q.shot("text-editor-find"); keys("esc")
+    # Killed with something not saved: it is there again, and Undo shows the saved text.
+    k = q.mark(); keys("end", "x"); require(r"proc: edit: draft kept \(13 bytes\)", k, 15)
+    k = q.mark(); q.click(100, 300); q.run(f"end {pid}", r"out: "); require(r'wm: app window "letter\.txt \(edited\)" gone', k, 15)
+    x0, y0, pid, n = edit("letter.txt", "run edit letter.txt")
+    require(r"proc: edit: opened \(12 bytes\)", n, 30); require(r"proc: edit: draft back \(13 bytes\)", n, 30); time.sleep(0.5)
+    k = q.mark(); keys("ctrl-z"); require(r"proc: edit: as saved", k, 15); require(r"proc: edit: draft gone", k, 15)
+    # Another program changes the file: saving asks. No leaves it, Yes saves over it.
+    q.click(100, 300); q.run("put letter.txt other", r"out: ")
+    k = q.mark(); q.click(x0 + 560, y0 + 300); keys("y", "ctrl-s"); require(r"proc: edit: asked", k, 15); time.sleep(0.5); q.shot("text-editor-ask")
+    keys("ret"); require(r"proc: edit: answer no", k, 15)
+    k = q.mark(); keys("ctrl-s"); require(r"proc: edit: asked", k, 15); keys("tab", "ret"); require(r"proc: edit: answer yes", k, 15); require(r"proc: edit: saved \(13 bytes\)", k, 15)
+    k = q.mark(); keys("ctrl-w"); require(r'wm: app window "letter\.txt" gone', k, 15)
+    q.click(100, 300); q.run("read letter.txt", r"out: hello")
+    # Notes: its document in the editor, and what is saved shows.
+    k = q.mark(); q.mon("sendkey ctrl-spc", 0.6); require(r"find: open", k, 15)
+    q.type("notes.md"); require(r"event: open /home/alice/notes\.md", k, 15); time.sleep(0.8)
+    k = q.mark(); keys("ctrl-e"); require(r"event: start edit: ok", k, 15); require(r"proc: edit: opened \(\d+ bytes\)", k, 30); time.sleep(0.8)
+    k = q.mark(); keys("shift-n", "ctrl-s"); require(r"proc: edit: saved \(\d+ bytes\)", k, 15); require(r"notes: read again", k, 15)
+    time.sleep(0.8); q.shot("text-editor-notes")
+    k = q.mark(); keys("ctrl-w"); require(r'wm: app window "notes\.md" gone', k, 15)
+    keys("esc"); require(r"wm: close Notes", k, 15)
+    # Nothing of what was typed is in the log.
+    if re.search(r"proc: edit: [^\n]*(?:hello|world)", log()): failures.append("text editor: the log has some of the text")
     q.click(100, 300)
 
 

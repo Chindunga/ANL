@@ -24,7 +24,7 @@ fn tsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
 use crate::centre::{self, Centre, Note};
 use crate::theme::*;
 use crate::sysabi::{Errno, SURF_CLIP_MAX, SURF_EV_CLICK, SURF_EV_CLOSED, SURF_EV_FOCUS, SURF_EV_KEY, SURF_EV_POINTER, SURF_EV_SCROLL, SURF_EV_SPECIAL, SURF_PTR_DOWN, SURF_PTR_MOVE, SURF_PTR_UP, SURF_KEY_BACKSPACE, SURF_KEY_DOWN, SURF_KEY_ENTER,
-    SURF_KEY_ESCAPE, SURF_KEY_LEFT, SURF_KEY_RIGHT, SURF_KEY_TAB, SURF_KEY_UP, SURF_KEY_BACKTAB, SURF_KEY_HOME, SURF_KEY_END, SURF_KEY_DELETE, SURF_KEY_CTRL, SURF_KEY_PAGE_UP, SURF_KEY_PAGE_DOWN, SURF_MOD_SHIFT, SURF_EV_DROP, SURF_DROPS_MAX, SURF_MAX, SURF_MAX_SIDE, SURF_TITLE_MAX};
+    SURF_KEY_ESCAPE, SURF_KEY_LEFT, SURF_KEY_RIGHT, SURF_KEY_TAB, SURF_KEY_UP, SURF_KEY_BACKTAB, SURF_KEY_HOME, SURF_KEY_END, SURF_KEY_DELETE, SURF_KEY_CTRL, SURF_KEY_PAGE_UP, SURF_KEY_PAGE_DOWN, SURF_MOD_SHIFT, SURF_EV_DROP, SURF_EV_SIZE, SURF_SIZE_WAIT_MS, SURF_DROPS_MAX, SURF_MAX, SURF_MAX_SIDE, SURF_TITLE_MAX};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -72,6 +72,11 @@ impl Key {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event { Key(Key), Pointer { x: i32, y: i32 }, Button(bool), /** The wheel turned: so many steps down, or up for less than 0. */ Wheel(i32) }
+
+/// The app that changes text files, as `run` knows it.
+const EDITOR: &str = "edit";
+/// How long after an app's last new picture Notes reads its document again.
+const NOTES_WAIT_MS: u64 = 700;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// `Client(slot)`: a window of another program, showing its surface (see [`Desktop::surface_new`]).
@@ -159,11 +164,21 @@ pub struct Lift {
     paints: u32,
 }
 
+/// The title a program gives its window, fit to show.
+fn clean_title(t: &str) -> String {
+    let t: String = t.chars().filter(|c| !c.is_control()).take(SURF_TITLE_MAX).collect();
+    if t.trim().is_empty() { String::from("Untitled") } else { t }
+}
+
 /// Another program's window: its title, and the pixels of its surface as last committed. `px` never moves
 /// (the kernel copies commits straight into it).
 struct Client { slot: u8, id: u32, title: String, w: usize, h: usize, px: Vec<u32>, commits: u64,
     /// What its program says is in it (`SURF_ACCESS`), in the window's content.
-    access: Vec<crate::a11y::Node> }
+    access: Vec<crate::a11y::Node>,
+    /// The least and the most the person may make it (`SURF_LIMITS`); none: its size is fixed.
+    limits: Option<((usize, usize), (usize, usize))>,
+    /// The size its program was asked for (`SURF_EV_SIZE`) and has not taken yet, and when it was asked.
+    asked: Option<(usize, usize, u64)> }
 
 /// One step of playback, from the kernel to the Player window.
 pub struct MediaTick<'a> {
@@ -242,6 +257,8 @@ const EDGE: f32 = 6.0;
 const CORNER: f32 = 16.0;
 const MIN_W: f32 = 380.0;
 const MIN_H: f32 = 260.0;
+/// The least a program's window may be made, whatever it says: its title bar has three buttons.
+const CLIENT_MIN: (u32, u32) = (160, 60);
 
 /// An extended output: its size, and where it stands: on `side` of output `of` (0 the primary, k the k-th
 /// extended one, which must come earlier in the list). `id` names the output across changes (the kernel's
@@ -335,6 +352,8 @@ pub struct Desktop {
     pub term: TermState,
     pub files: FilesState,
     pub notes: NotesState,
+    /// The document in Notes is open in the editor too: when to read it again.
+    notes_edited: Option<u64>,
     pub settings: SettingsState,
     pub soft: SoftState,
     /// Held app request being asked about, and which button has keyboard focus.
@@ -459,6 +478,7 @@ impl Desktop {
             term: TermState::new(boot_log, p.prompt()),
             files: FilesState { path: home.clone(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new(), scroll: 0.0 },
             notes: NotesState { path: String::new(), text: String::new(), note: String::new(), scroll: 0 },
+            notes_edited: None,
             settings: SettingsState::default(), soft: SoftState::default(), prompt: None, elevate: None,
             player: PlayerState::default(), tasks: task_manager::State::default(), media_requests: Vec::new(),
             find_open: false, query: String::new(), sel: 0, hits: Vec::new(),
@@ -1019,11 +1039,10 @@ impl Desktop {
         if self.clients.len() >= SURF_MAX || w == 0 || h == 0 || w > SURF_MAX_SIDE as usize || h > SURF_MAX_SIDE as usize { return None; }
         if self.clients.iter().any(|c| c.id == id) { return None; }
         let slot = (0..SURF_MAX as u8).find(|s| !self.clients.iter().any(|c| c.slot == *s))?;
-        let title: String = title.chars().filter(|c| !c.is_control()).take(SURF_TITLE_MAX).collect();
-        let title = if title.trim().is_empty() { String::from("Untitled") } else { title };
+        let title = clean_title(title);
         let px = alloc::vec![0x00F4_F4F4u32; w * h];
         let addr = px.as_ptr() as u64;
-        self.clients.push(Client { slot, id, title: title.clone(), w, h, px, commits: 0, access: Vec::new() });
+        self.clients.push(Client { slot, id, title: title.clone(), w, h, px, commits: 0, access: Vec::new(), limits: None, asked: None });
         let app = App::Client(slot);
         let r = self.default_rect(app);
         let before = self.wins.iter().rposition(|w| !w.min);
@@ -1041,6 +1060,7 @@ impl Desktop {
         let Some(c) = self.clients.iter_mut().find(|c| c.id == id) else { return Redraw::None };
         c.commits += 1;
         let (slot, n, title) = (c.slot, c.commits, c.title.clone());
+        self.notes_may_change();
         if n == 1 { self.trace.push(format!("surface: \"{}\" first commit", title)); }
         self.mark(App::Client(slot));
         Redraw::Full
@@ -1051,11 +1071,23 @@ impl Desktop {
     /// out of range (nothing changes).
     pub fn surface_resize(&mut self, id: u32, w: usize, h: usize) -> Option<u64> {
         if !crate::surfspec::size_ok(w as u32, h as u32) { return None; }
+        let blank = self.pal().surface & 0x00FF_FFFF;
         let c = self.clients.iter_mut().find(|c| c.id == id)?;
+        let mut px = alloc::vec![blank; w * h];
+        // What the window shows until the program draws it again.
+        let cols = w.min(c.w);
+        for y in 0..h.min(c.h) { px[y * w..y * w + cols].copy_from_slice(&c.px[y * c.w..y * c.w + cols]); }
+        let asked = c.asked.take().is_some_and(|(aw, ah, _)| (aw, ah) == (w, h));
         c.w = w; c.h = h;
-        c.px = alloc::vec![0x00F4_F4F4u32; w * h];
+        c.px = px;
         let (addr, slot, title) = (c.px.as_ptr() as u64, c.slot, c.title.clone());
         let app = App::Client(slot);
+        if asked || self.resize.is_some_and(|r| r.0 == app) {
+            // As the person wanted: the window stays as it is. It may have gone on to another size meanwhile.
+            if let Some(i) = self.idx(app) { self.wins[i].dirty = true; self.dirty_region(self.win_extent(i)); }
+            self.ask_size(slot);
+            return Some(addr);
+        }
         if let Some(i) = self.idx(app) {
             let before = self.win_extent(i);
             let r = self.wins[i].r;
@@ -1068,6 +1100,73 @@ impl Desktop {
         }
         self.trace.push(format!("wm: app window \"{}\" resized to {}x{} (surface {})", title, w, h, id));
         Some(addr)
+    }
+
+    /// The least and the most the person may make the content of surface `id` (ABI 1.31); all 0: its size is fixed.
+    pub fn surface_limits(&mut self, id: u32, min: (u32, u32), max: (u32, u32)) -> String {
+        let Some(c) = self.clients.iter_mut().find(|c| c.id == id) else { return err(Errno::NoEnt, "no such surface") };
+        let of = |(w, h): (u32, u32)| (w as usize, h as usize);
+        c.limits = if (min, max) == ((0, 0), (0, 0)) { None } else {
+            let ok = crate::surfspec::size_ok(min.0, min.1) && crate::surfspec::size_ok(max.0, max.1) && min.0 <= max.0 && min.1 <= max.1;
+            if !ok { return err(Errno::Inval, "the least size, then the most, 1 to 1024 pixels a side"); }
+            // Room for the title bar's buttons.
+            Some((of((min.0.max(CLIENT_MIN.0).min(max.0), min.1.max(CLIENT_MIN.1).min(max.1))), of(max)))
+        };
+        String::from("ok")
+    }
+
+    /// A new title for the window of surface `id` (ABI 1.31).
+    pub fn surface_title(&mut self, id: u32, title: &str) -> (String, Redraw) {
+        let Some(c) = self.clients.iter_mut().find(|c| c.id == id) else { return (err(Errno::NoEnt, "no such surface"), Redraw::None) };
+        let title = clean_title(title);
+        if c.title == title { return (String::from("ok"), Redraw::None); }
+        c.title = title;
+        let slot = c.slot;
+        self.mark(App::Client(slot));
+        // The bar shows the name of the window in front.
+        self.dirty_region(Region::new(0, 0, self.w as u32, BAR_H as u32));
+        if self.announce() { self.dirty_all(); }
+        (String::from("ok"), Redraw::Full)
+    }
+
+    /// The least and the most a window may be made, title bar included. None: its size is fixed.
+    fn size_range(&self, app: App) -> Option<((f32, f32), (f32, f32))> {
+        let App::Client(slot) = app else { return Some(((MIN_W, MIN_H), (f32::MAX, f32::MAX))) };
+        let ((w0, h0), (w1, h1)) = self.clients.iter().find(|c| c.slot == slot)?.limits?;
+        Some(((w0 as f32, h0 as f32 + TITLE_H), (w1 as f32, h1 as f32 + TITLE_H)))
+    }
+
+    /// Asks a program to fill its window, whose size the person changed: one size at a time, the last one when the
+    /// one before it was answered.
+    fn ask_size(&mut self, slot: u8) {
+        let Some(i) = self.idx(App::Client(slot)) else { return };
+        let (w, h) = (self.wins[i].r.w as usize, (self.wins[i].r.h - TITLE_H) as usize);
+        let now = self.now;
+        let Some(c) = self.clients.iter_mut().find(|c| c.slot == slot) else { return };
+        if c.asked.is_some() || (w, h) == (c.w, c.h) { return; }
+        c.asked = Some((w, h, now));
+        self.surface_events.push((c.id, SURF_EV_SIZE, (w | h << 16) as i32, 0));
+    }
+
+    /// Programs that did not take the size they were asked for: their windows go back to the size they have. True
+    /// if one did.
+    fn unanswered_sizes(&mut self) -> bool {
+        let now = self.now;
+        let late: Vec<(u8, usize, usize)> = self.clients.iter_mut().filter(|c| c.asked.is_some_and(|a| now >= a.2 + SURF_SIZE_WAIT_MS)).map(|c| { c.asked = None; (c.slot, c.w, c.h) }).collect();
+        for &(slot, w, h) in &late {
+            let app = App::Client(slot);
+            if self.resize.is_some_and(|r| r.0 == app) { self.ask_size(slot); continue; }
+            let Some(i) = self.idx(app) else { continue };
+            self.trace.push(format!("wm: app window {} stays {}x{} (its program took no other size)", slot, w, h));
+            let before = self.win_extent(i);
+            let r = self.wins[i].r;
+            self.wins[i].r = Rect::new(r.x, r.y, w as f32, h as f32 + TITLE_H).snap();
+            self.wins[i].restore = None;
+            self.wins[i].dirty = true;
+            self.dirty_region(before);
+            self.dirty_region(self.win_extent(i));
+        }
+        !late.is_empty()
     }
 
     /// The program window with the keyboard focus (none while the screen is locked).
@@ -1165,6 +1264,7 @@ impl Desktop {
     pub fn surface_gone(&mut self, id: u32) {
         let Some(k) = self.clients.iter().position(|c| c.id == id) else { return };
         let c = self.clients.remove(k);
+        self.notes_may_change();
         self.trace.push(format!("wm: app window \"{}\" gone (surface {}, {} commits)", c.title, c.id, c.commits));
         if let Some(i) = self.idx(App::Client(c.slot)) { self.remove_window(i); }
     }
@@ -1305,20 +1405,25 @@ impl Desktop {
     }
 
     fn toggle_max(&mut self, i: usize) {
-        // A program's surface has the size it asked for.
-        if matches!(self.wins[i].app, App::Client(_)) { return; }
+        let app = self.wins[i].app;
+        let Some((_, most)) = self.size_range(app) else { return };
         let top = BAR_H + WINDOW_MARGIN;
-        let full = Rect::new(WINDOW_MARGIN, top, self.w as f32 - 2.0 * WINDOW_MARGIN,
-                             self.h as f32 - top - SHELF_H - 24.0);
+        let (w, h) = (self.w as f32 - 2.0 * WINDOW_MARGIN, self.h as f32 - top - SHELF_H - 24.0);
+        let mut full = Rect::new(WINDOW_MARGIN, top, w.min(most.0), h.min(most.1));
+        // One that does not fill the desktop stands in the middle of it.
+        full.x += ((w - full.w) * 0.5).max(0.0);
+        let full = full.snap();
         let w = &mut self.wins[i];
         match w.restore.take() {
             Some(r) => w.r = r,
             None => { w.restore = Some(w.r); w.r = full; }
         }
         w.dirty = true;
+        let slot = if let App::Client(slot) = app { Some(slot) } else { None };
         let msg = format!("wm: {} {} {}x{}", if w.restore.is_some() { "maximise" } else { "restore" }, w.app.name(), w.r.w, w.r.h);
         self.trace.push(msg);
         self.dirty_all();
+        if let Some(slot) = slot { self.ask_size(slot); }
     }
 
     pub fn navigate(&mut self, path: &str, p: &mut dyn Provider) {
@@ -1486,9 +1591,41 @@ impl Desktop {
         let name = file.strip_suffix(".app").unwrap_or(file).to_string();
         self.trace.push(format!("event: open {}", path));
         if let Some(a) = App::from_name(&name) { self.ensure_open(a, p); return; }
+        // An app that comes with the system needs no Terminal.
+        if path.strip_suffix(&file).is_some_and(|d| d.trim_end_matches('/') == apppkg::SYSTEM_APPS) { self.start_app(&name, "", p); return; }
         self.term.set_input(format!("run {}", name));
         self.ensure_open(App::Terminal, p);
         self.run_command(p);
+    }
+
+    /// Starts an app that comes with the system, for `file` unless that is empty.
+    fn start_app(&mut self, name: &str, file: &str, p: &mut dyn Provider) -> bool {
+        let r = p.start_app(name, file);
+        self.trace.push(format!("event: start {}: {}", name, r.as_ref().map_or_else(|e| e.as_str(), |_| "ok")));
+        if let Err(e) = &r { self.notify(&format!("{} did not start", name), e, true); }
+        r.is_ok()
+    }
+
+    /// Ctrl+E or the Edit button: the document in Notes, in the Text Editor. Notes follows what is saved.
+    fn edit_notes(&mut self, p: &mut dyn Provider) -> Redraw {
+        if self.notes.path.is_empty() { return Redraw::None; }
+        let path = self.notes.path.clone();
+        if self.start_app(EDITOR, &path, p) { self.notes_edited = Some(NEVER); }
+        Redraw::Full
+    }
+    /// Another program showed something new, or went: if the document in Notes is being edited, it is read again soon.
+    fn notes_may_change(&mut self) { if let Some(at) = &mut self.notes_edited { *at = self.now + NOTES_WAIT_MS; } }
+    fn reread_notes(&mut self, p: &mut dyn Provider) -> Redraw {
+        if self.idx(App::Notes).is_none() || self.clients.is_empty() { self.notes_edited = None; } else { self.notes_edited = Some(NEVER); }
+        match p.read_text(&self.notes.path) {
+            Ok(t) if t != self.notes.text => {
+                self.notes.text = t;
+                self.trace.push(String::from("notes: read again"));
+                self.mark(App::Notes);
+                Redraw::Full
+            }
+            _ => Redraw::None,
+        }
     }
 
     /// Reads a package file and shows the install sheet in Software.
@@ -1741,6 +1878,8 @@ impl Desktop {
             else { soon(t.until); }
         }
         if let Some(s) = &self.switcher { soon(s.2); }
+        for a in self.clients.iter().filter_map(|c| c.asked) { soon(a.2 + SURF_SIZE_WAIT_MS); }
+        if let Some(at) = self.notes_edited { soon(at); }
         if !self.clipboard.is_empty() { soon(self.clip_at.saturating_add(CLIP_TTL_MS)); }
         if let Some(l) = &self.locked {
             if l.pending && l.shown { soon(0); }
@@ -1800,6 +1939,7 @@ impl Desktop {
     fn tick_inner(&mut self, now_ms: u64, p: &mut dyn Provider) -> Redraw {
         self.now = now_ms;
         let mut r = Redraw::None;
+        if self.notes_edited.is_some_and(|at| now_ms >= at) { r = self.reread_notes(p); }
         if let Some(l) = self.locked.as_mut() {
             if l.issued.is_some() && now_ms >= l.issued_until {
                 l.toggle_reset();
@@ -1892,6 +2032,7 @@ impl Desktop {
             }
         }
         if self.toast.as_ref().map_or(false, |t| t.since != 0 && now_ms >= t.until) { self.toast = None; self.toast_damage(); r = Redraw::Full; }
+        if self.unanswered_sizes() { r = Redraw::Full; }
         if self.switcher.as_ref().is_some_and(|s| now_ms >= s.2) { self.hide_switcher(); r = Redraw::Full; }
         if !self.clipboard.is_empty() && now_ms >= self.clip_at.saturating_add(CLIP_TTL_MS) {
             self.clipboard.clear();
@@ -2077,15 +2218,17 @@ impl Desktop {
                         let (dx, dy) = (self.cursor.0 as f32 - px, self.cursor.1 as f32 - py);
                         let mut r = r0;
                         let b = self.bounds();
-                        if edges & 2 != 0 { r.w = (r0.w + dx).clamp(MIN_W, (b.2 as f32 - r0.x).max(MIN_W)); }
-                        if edges & 1 != 0 { let w = (r0.w - dx).clamp(MIN_W, r0.x + r0.w); r.x = r0.x + r0.w - w; r.w = w; }
-                        if edges & 4 != 0 { r.h = (r0.h + dy).clamp(MIN_H, (b.3 as f32 - r0.y).max(MIN_H)); }
+                        let (least, most) = self.size_range(app).unwrap_or(((r0.w, r0.h), (r0.w, r0.h)));
+                        if edges & 2 != 0 { r.w = (r0.w + dx).clamp(least.0, (b.2 as f32 - r0.x).min(most.0).max(least.0)); }
+                        if edges & 1 != 0 { let w = (r0.w - dx).clamp(least.0, (r0.x + r0.w).min(most.0).max(least.0)); r.x = r0.x + r0.w - w; r.w = w; }
+                        if edges & 4 != 0 { r.h = (r0.h + dy).clamp(least.1, (b.3 as f32 - r0.y).min(most.1).max(least.1)); }
                         let (r, cur) = (r.snap(), self.wins[i].r);
                         if (r.x, r.y, r.w, r.h) != (cur.x, cur.y, cur.w, cur.h) {
                             self.wins[i].r = r; self.wins[i].restore = None; self.wins[i].dirty = true;
                             let f = self.comp.fold;
                             self.dirty_region(win_extent(f, cur));
                             self.dirty_region(win_extent(f, r));
+                            if let App::Client(slot) = app { self.ask_size(slot); }
                             return Redraw::Full;
                         }
                     }
@@ -2329,7 +2472,7 @@ impl Desktop {
             if ly >= r.h - EDGE { edges |= 4; }
             if ly >= r.h - CORNER && lx < CORNER { edges |= 1 | 4; }
             if ly >= r.h - CORNER && lx >= r.w - CORNER { edges |= 2 | 4; }
-            if matches!(app, App::Client(_)) { edges = 0; }
+            if self.size_range(app).is_none() { edges = 0; }
             if edges != 0 && ly >= TITLE_H {
                 self.resize = Some((app, edges, r, x, y));
                 self.trace.push(format!("wm: resize {}", app.name()));
@@ -2348,6 +2491,7 @@ impl Desktop {
                 }
                 let prints = match app { App::Files => self.files.printable().is_some(), App::Notes => !self.notes.path.is_empty(), _ => false };
                 if prints && printsheet::title_button(r.w).contains(lx, ly) { return self.open_sheet(p); }
+                if app == App::Notes && !self.notes.path.is_empty() && printsheet::edit_button(r.w).contains(lx, ly) { return self.edit_notes(p); }
                 if app == App::Files {
                     let spans = apps::crumb_spans(&mut self.fonts, &self.files.path, &self.home, &self.files.devices);
                     let last = spans.len().saturating_sub(1);
@@ -2543,6 +2687,7 @@ impl Desktop {
             return Redraw::None;
         }
         if k == Key::Ctrl('p') && matches!(self.focused(), Some(App::Files | App::Notes)) { return self.open_sheet(p); }
+        if k == Key::Ctrl('e') && self.focused() == Some(App::Notes) { return self.edit_notes(p); }
         match self.focused() {
             Some(App::TaskManager) => self.task_key(k, p),
             Some(App::Settings) => self.settings_key(k, p),
@@ -3916,7 +4061,10 @@ impl Desktop {
             }]
         };
         let shelf_focus = self.shelf_focus.map(|i| items[i]);
-        let app = top.map(|i| crate::theme::tr(self.wins[i].app.name())).unwrap_or("Aurora");
+        // A program's window goes by its title.
+        let front = top.and_then(|i| match self.wins[i].app { App::Client(slot) => self.clients.iter().find(|c| c.slot == slot), _ => None }).map(|c| c.title.clone());
+        let front = front.map(|t| self.fonts.fit(crate::text::Face::Semibold, crate::theme::T_BODY, &t, 180.0, "\u{2026}"));
+        let app = front.as_deref().unwrap_or_else(|| top.map_or("Aurora", |i| crate::theme::tr(self.wins[i].app.name())));
         let (accent, find_open, admin, unread, net) = (self.accent, self.find_open, self.admin, self.centre.unread > 0, self.net);
         let (clock, user, fonts) = (&self.clock, &self.user, &mut self.fonts);
         self.comp.compose(&scene, &mut |cv: &mut Canvas| {

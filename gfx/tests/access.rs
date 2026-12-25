@@ -2,32 +2,14 @@
 //! placed, and what is the person's own content kept out of the log.
 use aurora_gfx::a11y::{encode, Node, Role, CHECKED, FOCUSED, OWN_NAME, SELECTED, UNLOGGED};
 use aurora_gfx::desktop::Rect;
-use aurora_gfx::provider::{Found, Item, Provider, Run};
-use aurora_gfx::{App, Desktop, Event, Fonts, Key};
-
-struct System;
-impl Provider for System {
-    fn user_name(&self) -> String { "alice".into() }
-    fn is_admin(&self) -> bool { false }
-    fn home(&self) -> String { "/home/alice".into() }
-    fn prompt(&self) -> String { "$".into() }
-    fn list(&mut self, _: &str) -> Result<Vec<Item>, String> { Ok(Vec::new()) }
-    fn read_text(&mut self, _: &str) -> Result<String, String> { Err("no".into()) }
-    fn is_dir(&mut self, _: &str) -> Option<bool> { None }
-    fn search(&mut self, _: &str, _: usize) -> Vec<Found> { Vec::new() }
-    fn run(&mut self, _: &str) -> Run { Run::default() }
-    fn free_text(&mut self) -> String { String::new() }
-    fn sphere_note(&mut self, _: &str) -> String { String::new() }
-    fn about(&mut self) -> Vec<(String, String)> { Vec::new() }
-    fn complete(&self, _: &str) -> Vec<String> { Vec::new() }
-}
+use aurora_gfx::{App, Event, Key};
+mod common;
+use common::{desktop, System};
 
 #[test]
 fn the_reader_says_what_is_in_a_programs_window() {
-    let fonts = Fonts::new(include_bytes!("../../assets/fonts/Inter-Regular-sub.ttf"), include_bytes!("../../assets/fonts/Inter-SemiBold-sub.ttf"),
-        include_bytes!("../../assets/fonts/JetBrainsMono-Regular-sub.ttf"));
     let p = &mut System;
-    let mut d = Desktop::new(1280, 800, fonts, p, Vec::new(), "08:30".into());
+    let mut d = desktop();
     d.surface_new(7, 300, 200, "Letters").expect("a window");
     let at = Rect::new(20.0, 30.0, 100.0, 24.0);
     let window = |keep: u8, letter: u8| encode(&[

@@ -327,6 +327,7 @@ calls! {
     54 mut services() -> Vec<ServiceRow>;
     55 mut service_control(verb: &str => String, name: &str => String, own: bool => bool) -> Result<String, String>;
     56 mut service_detail(name: &str => String, own: bool => bool) -> Vec<String>;
+    57 mut start_app(app: &str => String, file: &str => String) -> Result<(), String>;
 }
 
 /// The command words whose arguments the Terminal never echoes or keeps (PINs, passphrases). A private

@@ -109,10 +109,13 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, s: &Sheet, accent: Color, w: f32, h
 
 /// The Print button in a window's title bar (Files with a file chosen, Notes with a file open).
 pub fn title_button(w: f32) -> Rect { Rect::new(w - 176.0, TITLE_H * 0.5 - 13.0, 58.0, 26.0) }
-pub fn draw_title_button(cv: &mut Canvas, f: &mut Fonts, w: f32, pal: &Pal) {
-    let r = title_button(w);
+pub fn draw_title_button(cv: &mut Canvas, f: &mut Fonts, w: f32, pal: &Pal) { title_bar_button(cv, f, title_button(w), "Print", pal) }
+/// The Edit button beside it (Notes with a file open).
+pub fn edit_button(w: f32) -> Rect { let r = title_button(w); Rect::new(r.x - r.w - 8.0, r.y, r.w, r.h) }
+pub fn draw_edit_button(cv: &mut Canvas, f: &mut Fonts, w: f32, pal: &Pal) { title_bar_button(cv, f, edit_button(w), "Edit", pal) }
+fn title_bar_button(cv: &mut Canvas, f: &mut Fonts, r: Rect, name: &str, pal: &Pal) {
     cv.fill_rrect(r.x, r.y, r.w, r.h, 9.0, pal.ink, 0.07);
-    f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + 17.5, "Print", pal.ink2, 1.0);
+    f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + 17.5, name, pal.ink2, 1.0);
 }
 
 #[cfg(test)]

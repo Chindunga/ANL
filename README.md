@@ -213,7 +213,7 @@ contact, with no details of the hole.
 | `media/` | `aurora-media`: freestanding WAV, MP3, AVI/MJPEG, H.264/AVC and H.265/HEVC decoding, plus stereo conversion and presentation timing |
 | `aush/` | Aura Shell: the call list, accounts (`/etc/aura/users`), the first-boot FHS seed, and the session that runs commands |
 | `gfx/` | `no_std` renderer and window manager: SDF shapes, blur/glass, shadows, text, icons, windows (drag, edge resize, focus, minimise, maximise, close), Terminal, Files, Notes, Settings, Player, Find |
-| `appkit/`, `userland/sdk/` | The application SDK: controls, input, lifecycle and file dialog (host-tested), and the system side (the app runner, files, clipboard, notifications); see `docs/SDK.md` |
+| `appkit/`, `userland/sdk/`, `textedit/` | The application SDK: controls, input, lifecycle and file dialog (host-tested), and the system side (the app runner, files, clipboard, notifications); see `docs/SDK.md`. The Text Editor is built with it (`docs/TEXT-EDITOR.md`) |
 | `udsp/` | Universal Directory Search Protocol: per-user index; authorisation happens before matching |
 | `tools/preview/` | Runs the real desktop + shell + AuraFS on the host (RAM disk) and writes `target/preview/*.ppm` |
 | `crypto/` | `aurora-crypto`: CSPRNG, AEAD, Argon2id/HKDF, sealed boxes, program signatures (thin wrappers over the crates above) |
@@ -313,6 +313,8 @@ For native console programs, see the [versioned console ABI](docs/NATIVE-CONSOLE
   session and the user-mode shell to that account (shell starts in its home)
   and unlocks its encrypted files. A wrong PIN shows an error and counts
   toward the 0.8 lockout.
+- Ctrl+E (or Edit in the title bar) opens the document in Notes in the [Text Editor](docs/TEXT-EDITOR.md), which can
+  also be started from Files, Find, or with `run edit <file>`.
 - Ctrl+P (or Print in the title bar) prints the file chosen in Files or open in
   Notes: pick a printer with Up and Down, then Enter.
 - Super+L, clicking your avatar in the bar, `away` (alias `xlock`), waking from

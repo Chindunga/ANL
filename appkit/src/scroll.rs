@@ -20,7 +20,7 @@ impl Ui {
     pub(crate) fn wheel(&mut self, x: i32, y: i32, by: i32) {
         let by = by.clamp(-100, 100) as isize * 3;
         if self.popup.is_some() { return self.scroll_popup(by); }
-        let at = self.widgets.iter().rposition(|w| w.enabled && w.rect.contains(x, y));
+        let at = (0..self.widgets.len()).rev().find(|&i| self.live(i) && self.widgets[i].rect.contains(x, y));
         if let Some(id) = at.map(|i| self.widgets[i].id) { self.scroll(id, by); }
     }
 

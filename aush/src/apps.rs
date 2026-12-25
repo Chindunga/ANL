@@ -10,7 +10,7 @@
 //! ```
 //!
 //! Bundles live in `/Applications` (everyone), `~/Applications` (one user),
-//! `/opt/aura` (command-line tools) and `/System/Applications` (built in, sealed).
+//! `/opt/aura` (command-line tools) and `/System/Applications` (built in, sealed; [`SEALED`] are bundles too).
 //! An app keeps its data apart from the bundle in `~/Library/Application Support/<app>`
 //! and `~/Library/Preferences/<app>`. Grant, policy and receipt files are written with
 //! the kernel's credentials after an explicit check, so an app can never edit them.
@@ -19,7 +19,7 @@ use apppkg::{Avail, Kind, Manifest, Perms};
 use aurora_gfx::provider::{PermGroup, PermRow, PkgRow};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Scope { User, System, Tool }
+pub enum Scope { User, System, Tool, /** Part of the system, under `/System/Applications`. */ Sealed }
 
 #[derive(Clone, Debug)]
 pub struct Bundle { pub path: String, pub scope: Scope, pub m: Manifest }
@@ -30,6 +30,10 @@ pub struct Entry { pub file: String, pub m: Manifest, pub source: String, pub si
 
 /// Built-in apps that ship sealed under `/System/Applications`.
 pub const BUILT_IN: [&str; 8] = ["Files", "Terminal", "Find", "Settings", "Notes", "Task Manager", "Player", "Software"];
+
+/// Programs of their own that come sealed with the system: the name `run` knows, and what they are called. Each asks
+/// for its permissions like an installed app. They are renewed with the system, never installed, changed or removed.
+pub const SEALED: [(&str, &str); 1] = [("edit", "Text Editor")];
 
 fn lib_dirs(home: &str) -> [String; 3] {
     [format!("{}/Library", home), format!("{}/Library/Application Support", home), format!("{}/Library/Preferences", home)]
@@ -85,9 +89,31 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         Some(match &p.developer { Some(d) => format!("{} (developer {}, certified by the AuroraOS build key)", d.display(), d.id), None => String::from("AuroraOS build key") })
     }
 
-    /// The bundle `run <app>` would start: your own, then the system's, then tools.
+    /// The program sealed with the system that goes by this name, or is called that.
+    fn sealed_bundle(&mut self, app: &str) -> Option<Bundle> {
+        let (name, title) = SEALED.iter().find(|(n, t)| *n == app || t.eq_ignore_ascii_case(app))?;
+        let path = format!("{}/{}.app", apppkg::SYSTEM_APPS, title);
+        let file = self.fs.read_file(&Cred::KERNEL, &format!("{}/Contents/package", path)).ok()?;
+        let m = apppkg::open(&self.host.signing_key()?, &file).ok()?.manifest;
+        (m.name == *name).then_some(Bundle { path, scope: Scope::Sealed, m })
+    }
+    fn sealed_bundles(&mut self) -> Vec<Bundle> { SEALED.iter().filter_map(|(n, _)| self.sealed_bundle(n)).collect() }
+
+    /// Starts an app with a window, for `file` if that is not empty. Answers why it did not start.
+    pub fn start_app(&mut self, app: &str, file: &str) -> Result<(), String> {
+        let args = [app, file];
+        let r = self.call(RUN, if file.is_empty() { &args[..1] } else { &args });
+        match r.lines.last() {
+            Some(l) if l.starts_with(style::OK) => Ok(()),
+            Some(l) => Err(style::strip(l).trim_start_matches("run: ").to_string()),
+            None => Err(String::from("it did not start")),
+        }
+    }
+
+    /// The bundle `run <app>` would start: one of the system's own, then yours, then those for everyone, then tools.
     pub fn find_bundle(&mut self, app: &str) -> Option<Bundle> {
         if app.is_empty() || app.contains('/') { return None; }
+        if let Some(b) = self.sealed_bundle(app) { return Some(b); }
         let (c, home) = (self.cred(), self.me.home.clone());
         let user = format!("{}/Applications", home);
         let find = |s: &mut Self| s.read_bundle(&c, &user, app, Scope::User)
@@ -186,6 +212,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             Scope::User => (format!("{}/Applications", self.me.home), self.cred()),
             Scope::System => (apppkg::APPS.to_string(), Cred::KERNEL),
             Scope::Tool => (apppkg::TOOLS.to_string(), Cred::KERNEL),
+            Scope::Sealed => (apppkg::SYSTEM_APPS.to_string(), Cred::KERNEL),
         }
     }
 
@@ -282,6 +309,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let key = self.host.signing_key().ok_or("no signing key on this host")?;
         let pkg = apppkg::open(&key, file).map_err(|e| e.to_string())?;
         if let Some(why) = self.package_revoked(file, &pkg) { return Err(why); }
+        if SEALED.iter().any(|(n, _)| *n == pkg.manifest.name) { return Err(format!("{} is part of the system and is renewed with it", pkg.manifest.name)); }
         // An ended certificate stops new installs and updates; going back to what was installed is still allowed.
         if let (Some(c), Some(today), false) = (&pkg.developer, self.today(), rollback) {
             if c.expired(today) {
@@ -365,14 +393,15 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     pub fn app_list(&mut self, r: &mut Run) {
         let uid = self.me.uid;
         r.lines.push(format!("{}Installed apps  -  permissions you have allowed", style::HEAD));
-        let list = self.installed_bundles();
-        for b in &list {
+        let own = self.installed_bundles();
+        if own.is_empty() { r.lines.push(format!("{}  none installed", style::DIM)); }
+        let sealed = self.sealed_bundles();
+        for b in own.iter().chain(&sealed) {
             let (eff, blocked) = self.app_access(uid, &b.m.name, b.m.perms.0);
             r.lines.push(format!("  {:<15} {:<8} {}  {}", b.m.name, b.m.version_text(), where_text(b.scope), b.path));
             r.lines.push(format!("  {:<15} {:<8} asks: {}", "", "", b.m.perms.list()));
             r.lines.push(format!("  {:<15} {:<8} allowed: {}{}", "", "", eff.list(), if blocked.0 != 0 { format!("   blocked for everyone: {}", blocked.list()) } else { String::new() }));
         }
-        if list.is_empty() { r.lines.push(format!("{}  none installed", style::DIM)); }
         r.lines.push(format!("{}Built in: {}", style::DIM, BUILT_IN.join(", ")));
     }
 
@@ -410,6 +439,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
 
     fn remove_app_inner(&mut self, app: &str) -> Result<String, String> {
         let b = self.find_bundle(app).ok_or("no such installed app")?;
+        if b.scope == Scope::Sealed { return Err(format!("{} is part of the system", app)); }
         if b.scope != Scope::User && !self.me.admin { return Err(String::from("only the admin can remove apps installed for everyone")); }
         let users = self.needed_by(app);
         if !users.is_empty() { return Err(format!("{} is needed by {}", app, users.join(", "))); }
@@ -577,6 +607,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     /// Goes back to the version an update or install replaced (kept in the bundle); doing it again goes forward.
     pub fn rollback_package(&mut self, app: &str) -> Result<String, String> {
         let b = self.find_bundle(app).ok_or("no such installed app")?;
+        if b.scope == Scope::Sealed { return Err(format!("{} is part of the system", app)); }
         if b.scope != Scope::User && !self.me.admin { return Err(String::from("only the admin can change apps installed for everyone")); }
         let c = if b.scope == Scope::User { self.cred() } else { Cred::KERNEL };
         let prev = self.fs.read_file(&c, &format!("{}/Contents/previous", b.path)).map_err(|_| format!("no earlier version of {} is kept", app))?;
@@ -772,12 +803,14 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             name: n.to_string(), title: n.to_string(), group: PermGroup::BuiltIn, note: String::from("Built in, sealed"), version: String::new(),
             declared: 0, user: 0, allow: 0, deny: 0, running: 0, locked: true,
         }).collect();
-        for b in self.installed_bundles() {
+        let mut all = self.sealed_bundles();
+        all.extend(self.installed_bundles());
+        for b in all {
             let (allow, deny) = self.app_policy(&b.m.name);
             let user = self.app_grants(uid, &b.m.name).and(b.m.perms);
             rows.push(PermRow {
                 name: b.m.name.clone(), title: if b.m.title.is_empty() { b.m.name.clone() } else { b.m.title.clone() }, group: PermGroup::Installed,
-                note: String::from(match b.scope { Scope::User => "Only you", Scope::System => "Everyone", Scope::Tool => "Tool, everyone" }),
+                note: String::from(match b.scope { Scope::User => "Only you", Scope::System => "Everyone", Scope::Tool => "Tool, everyone", Scope::Sealed => "Part of the system" }),
                 version: b.m.version_text(), declared: b.m.perms.0, user: user.0, allow: allow.0, deny: deny.0, running: 0, locked: false,
             });
         }
@@ -794,7 +827,7 @@ fn signer_text(p: &apppkg::Package) -> String {
 }
 
 fn where_text(s: Scope) -> &'static str {
-    match s { Scope::User => "for you (~/Applications)", Scope::System => "for everyone (/Applications)", Scope::Tool => "as a tool (/opt/aura)" }
+    match s { Scope::User => "for you (~/Applications)", Scope::System => "for everyone (/Applications)", Scope::Tool => "as a tool (/opt/aura)", Scope::Sealed => "part of the system" }
 }
 
 fn pkg_line(p: &PkgRow) -> String {

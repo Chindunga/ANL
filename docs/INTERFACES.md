@@ -22,7 +22,7 @@ uses it, and what tests it. Status as of commit `675281b` plus the main merge, 1
 | ELF loading (static and static-PIE) | `abi/elf.rs` | none (format fixed by ELF) | Public | kernel loader; host fuzzer | `fuzz` target `elf` |
 | Process trace records (`SYS_TRACE`) | `abi/syscall.rs` (`TraceRecord`) | ABI 1.14 | Public | `trace` program | QEMU `process` |
 | Clock page (vDSO-like data page) | `abi/syscall.rs` | ABI 1.7 | Public | runtime `clock_page()` | QEMU `prism` |
-| App surfaces (`CALL_SURFACE`: create, commit with changed rectangles, destroy; input as `SURF_MSG` messages from pid 0) | `abi/syscall.rs`, `kernel/src/surface.rs`, runtime `surface_*` | ABI 1.15 | Public | `surfdemo` | QEMU `display` (`app_surfaces`); `aurora-preview damage` |
+| App surfaces (`CALL_SURFACE`: create, commit with changed rectangles, destroy; input as `SURF_MSG` messages from pid 0; since 1.31 sizes the person chooses, and titles) | `abi/syscall.rs`, `kernel/src/surface.rs`, runtime `surface_*` | ABI 1.15 | Public | `surfdemo` | QEMU `display` (`app_surfaces`); `aurora-preview damage` |
 
 **Gaps:** the 1.0 to 1.15 history is recorded in `since()`, but no test runs an old binary against a new
 kernel (roadmap 6.3). Extensible structures (trace records, crash reports) carry no per-structure version.

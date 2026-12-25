@@ -44,6 +44,8 @@ struct Surf {
     bytes: u64,
     /// When its program last posted a notification (ms since boot; `SURF_NOTE_GAP_MS` apart at least).
     noted: Option<u64>,
+    /// When a new size was last logged.
+    sized: u64,
     /// Input its program's message queue had no room for yet (`MSG_DEPTH` is small): sent, in order, as soon
     /// as there is room, so a press is never followed by a lost release. At most `PENDING_MAX`.
     pending: VecDeque<[u8; sysabi::SURF_MSG_LEN]>,
@@ -73,6 +75,8 @@ static LOOKS: AtomicU64 = AtomicU64::new(0);
 static PLAYS: AtomicU64 = AtomicU64::new(0);
 static DROPS: AtomicU64 = AtomicU64::new(0);
 static ACCESS: AtomicU64 = AtomicU64::new(0);
+/// Sizes a window may have and new titles, told by programs (ABI 1.31).
+static TOLD: AtomicU64 = AtomicU64::new(0);
 static GRANTS_USED: AtomicU64 = AtomicU64::new(0);
 static CRASHES: AtomicU64 = AtomicU64::new(0);
 
@@ -159,7 +163,7 @@ impl Surfaces {
                 let id = self.next;
                 match desk.surface_new(id, w, h, title, p) {
                     Some(addr) if addr != 0 => {
-                        self.list.push(Surf { id, pid: req.pid, desc: Desc { id, ..desc }, seq: 0, shown: 0, title: String::from(title), prog: proc::name_of(req.pid).unwrap_or_default(), dpid, addr, commits: 0, bytes: 0, noted: None, pending: VecDeque::new() });
+                        self.list.push(Surf { id, pid: req.pid, desc: Desc { id, ..desc }, seq: 0, shown: 0, title: String::from(title), prog: proc::name_of(req.pid).unwrap_or_default(), dpid, addr, commits: 0, bytes: 0, noted: None, sized: 0, pending: VecDeque::new() });
                         bump(&CREATED);
                         OPEN.store(self.list.len() as u64, Ordering::Relaxed);
                         crate::serial::write_line(&format!("[ ok ] surface: {} for pid {} ({}x{} \"{}\")", id, req.pid, w, h, title));
@@ -229,7 +233,11 @@ impl Surfaces {
                         s.desc = desc;
                         s.addr = addr;
                         bump(&RESIZES);
-                        crate::serial::write_line(&format!("[ ok ] surface: {} of pid {} resized to {}x{} (generation {})", id, req.pid, w, h, desc.generation));
+                        // Dragging an edge makes many of them.
+                        let now = crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10;
+                        let say = now >= s.sized + 500 || s.sized == 0;
+                        if say { s.sized = now; }
+                        if say { crate::serial::write_line(&format!("[ ok ] surface: {} of pid {} resized to {}x{} (generation {})", id, req.pid, w, h, desc.generation)); }
                         answer(&req, Ok(format!("ok {}", desc.generation)));
                         Redraw::Full
                     }
@@ -301,9 +309,26 @@ impl Surfaces {
                 let text = &d[6.min(d.len())..];
                 if text.len() > sysabi::SURF_ACCESS_MAX { bump(&REFUSED); answer(&req, Err((Errno::TooBig, "a description is at most 4096 bytes"))); return Redraw::None; }
                 let Ok(text) = core::str::from_utf8(text) else { answer(&req, Err((Errno::Inval, "text is not UTF-8"))); return Redraw::None };
-                let (reply, r) = desk.surface_access(id, String::from(text), p);
+                let (reply, r) = desk.surface_told(aurora_gfx::remote::Cmd::SurfaceAccess { id, text: String::from(text) }, p);
                 service_answer(&req, reply, &ACCESS);
                 r
+            }
+            sysabi::SURF_LIMITS | sysabi::SURF_RETITLE => {
+                let Some(id) = u32_at(d, 2) else { answer(&req, Err((Errno::Inval, "short request"))); return Redraw::None };
+                if !self.list.iter().any(|s| s.id == id && s.pid == req.pid) { answer(&req, Err((Errno::NoEnt, "no such surface"))); return Redraw::None; }
+                use aurora_gfx::remote::Cmd;
+                if op == sysabi::SURF_RETITLE {
+                    let raw = &d[6..];
+                    if raw.len() > sysabi::SURF_TITLE_MAX { bump(&REFUSED); answer(&req, Err((Errno::Inval, "title too long"))); return Redraw::None; }
+                    let Ok(title) = core::str::from_utf8(raw) else { answer(&req, Err((Errno::Inval, "title is not UTF-8"))); return Redraw::None };
+                    let (reply, r) = desk.surface_told(Cmd::SurfaceTitle { id, title: String::from(title) }, p);
+                    service_answer(&req, reply, &TOLD);
+                    return r;
+                }
+                let (Some(w0), Some(h0), Some(w1), Some(h1)) = (u16_at(d, 6), u16_at(d, 8), u16_at(d, 10), u16_at(d, 12)) else { answer(&req, Err((Errno::Inval, "short request"))); return Redraw::None };
+                let reply = desk.surface_service(Cmd::SurfaceLimits { id, min: (w0, h0), max: (w1, h1) }, p);
+                service_answer(&req, reply, &TOLD);
+                Redraw::None
             }
             _ => { answer(&req, Err((Errno::Inval, "unknown surface operation"))); Redraw::None }
         }
@@ -397,6 +422,6 @@ impl Surfaces {
 /// For `display`: surfaces now, and since start.
 pub fn status() -> String {
     let g = |c: &AtomicU64| c.load(Ordering::Relaxed);
-    format!("app surfaces: {} open, {} created, {} commit(s), {} resize(s), {} presented notice(s), {} refused\napp services: {} notification(s), {} clipboard use(s), {} appearance ask(s), {} play(s), {} drop(s) taken, {} drop read(s), {} crash notice(s), {} description(s) for the reader",
-        g(&OPEN), g(&CREATED), g(&COMMITS), g(&RESIZES), g(&PRESENTED), g(&REFUSED), g(&NOTES), g(&CLIPS), g(&LOOKS), g(&PLAYS), g(&DROPS), g(&GRANTS_USED), g(&CRASHES), g(&ACCESS))
+    format!("app surfaces: {} open, {} created, {} commit(s), {} resize(s), {} presented notice(s), {} refused\napp services: {} notification(s), {} clipboard use(s), {} appearance ask(s), {} play(s), {} drop(s) taken, {} drop read(s), {} crash notice(s), {} description(s) for the reader, {} title(s) and size limit(s)",
+        g(&OPEN), g(&CREATED), g(&COMMITS), g(&RESIZES), g(&PRESENTED), g(&REFUSED), g(&NOTES), g(&CLIPS), g(&LOOKS), g(&PLAYS), g(&DROPS), g(&GRANTS_USED), g(&CRASHES), g(&ACCESS), g(&TOLD))
 }

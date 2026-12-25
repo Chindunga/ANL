@@ -94,6 +94,9 @@ pub(crate) fn verified<'a>(name: &str, image: &'a [u8]) -> Result<&'a [u8], Stri
     }
 }
 
+/// Programs of their own that come sealed with the system, under `/System/Applications` (`aush::apps::SEALED`).
+pub(crate) static SEALED_APPS: &[(&str, &[u8])] = &[("Text Editor", include_bytes!("../../target/signed/edit.aap"))];
+
 /// Sample packages (signed with the build key) in the system catalog,
 /// `/System/Library/Packages`. They are offered, not installed: `pkg install appdemo`
 /// or the Software app installs them as bundles.

@@ -42,11 +42,14 @@ An app implements `aurora_sdk::App`, and `aurora_sdk::run` does the rest. Only t
 - `build` adds the controls.
 
 Every other method has a default that does nothing:
+- `size_limits` (1.4) lets the person resize the window, between a least and a most size; `resized` then lays the controls out again.
 - `action` receives what the person did with a control.
 - `event` receives every event before the controls see it.
 - `lifecycle` is told when the app's state changes.
 - `file_chosen` receives the answer from the file dialog.
 - `tick` runs about ten times a second.
+
+`cx.set_title` (1.4) gives the window another title, such as the name of the file it shows. `aurora_sdk::args()` and `started_in()` (1.4) are the words after `run <app>` and the folder it was started from.
 
 When matching on `Event` or `Action`, include a `_` arm. Later 1.x versions may add variants, and the `_` arm keeps your app compiling.
 
@@ -92,6 +95,7 @@ A launch that cannot open a window ends at once. The runner reports each change 
 | `Scroll { x, y, by }` | The mouse wheel, `by` steps down or, for less than 0, up. The controls take it by themselves; an app that draws its own content reads it here. |
 | `Focus(bool)` | The window took or lost the keyboard focus. |
 | `Presented { seq, at_ms }` | Frame pacing (see GRAPHICS.md, "The surface contract"). |
+| `Size { w, h }` (1.4, ABI 1.31) | The person made the window larger or smaller. The runner takes the new size and calls `App::resized`. |
 | `Closed` | The window was closed. |
 
 Notes:
@@ -107,7 +111,7 @@ Notes:
 |---|---|
 | `label` | Text. |
 | `button` | Click, Enter or Space give `Action::Pressed`. |
-| `text_field` | One line of text with a caret, Home, End and Delete. Ctrl-C copies, Ctrl-X cuts and Ctrl-V pastes: the runner moves the text to and from the system clipboard. With nothing selected, copying and cutting take all of it. |
+| `text_field` | One line of text with a caret, Home, End and Delete. Ctrl-C copies, Ctrl-X cuts and Ctrl-V pastes: the runner moves the text to and from the system clipboard. With nothing selected, copying and cutting take all of it. Every change the person makes gives `Action::Edited`, a paste too (`Paste`, then `Edited`; before 1.4 `Paste` alone). |
 | `check_box` | Gives `Action::Toggled`. |
 | `list` | Rows, scrolled with the selection. Arrows, paging keys and clicks give `Action::Selected`; Enter, or a click on the selected row, gives `Action::Activated`. |
 | `text_area` (1.2) | Several lines of text, broken between words. Enter starts a new line, Up and Down keep to their column, and the clipboard keys work as in a field. |
@@ -122,10 +126,15 @@ Other behaviour:
 - **Selecting text (1.3):** the keys that move the caret select with Shift held (ABI 1.30 and later), Ctrl-A selects everything, and so does dragging over the text, on any system with pointer input (ABI 1.22). That works in `text_field`, `text_area` and `text_view`. Typing, pasting and `insert` replace what is selected; `insert(id, "")` takes it out. An app reads it with `selection` (from and to, in characters) and `selected_text`, and sets it with `select_text`. Only the control with the keyboard has a selection, and it ends when the focus moves on.
 - **The screen reader (1.3, ABI 1.30):** it follows the keyboard through the controls without the app doing anything: "Save, button", "Cover, choice, Forest", "Open..., menu item, 2 of 4". It takes the name of a control from its caption or placeholder, and from an image's text. `set_caption` names a list or a `text_view`, which show none. What is typed is never told, only how much. See [Accessibility](ACCESSIBILITY.md).
 - **Page Up and Page Down (1.3, ABI 1.30):** they move a list or text by what shows, less one line.
+- **Undo and Redo (1.4):** Ctrl-Z and Ctrl-Y in text fields and areas, and `undo`, `redo` and `can_undo` for a menu. Typing is undone a word at a time; a paste, a cut and a new line each stand alone. `set_text` starts anew: what was undone before it is forgotten. At most 500 changes and 1 MiB are kept for each control.
+- **Finding (1.4):** `find(id, text, back)` selects the next place in a text, or the one before, and goes on from the other end. Small and capital letters are the same. The keyboard stays where it is: from a search field the place is only marked, and becomes the selection when the text gets the keys.
+- **Tabs (1.4):** a tab goes to the next stop, every four characters. `set_tabs(id, true)` lets the Tab key type one in a text area; Shift-Tab still leaves it.
+- **Changing the layout (1.4):** `set_rect` moves a control, and `set_visible` hides it from the screen, the keyboard and the screen reader.
+- **Questions (1.4):** `set_about(id, text)` is said before the name of a control by the screen reader: "Replace letter.txt? Cancel, button".
 - **What opens (1.2):** an open menu or choice lies over the other controls and takes every key and click. Escape, Tab or a press beside it closes it.
 - **Focus:** Tab and Shift-Tab move the keyboard focus through every enabled control except labels and images. A press moves it too, except on a menu, so that a menu works on the control in use.
 - **Drawing:** `Ui` draws only what changed. The runner submits only those rectangles, under the surface contract (generation, stride, release on return).
-- **Changing content:** `set_text`, `insert`, `set_checked`, `set_items`, `select`, `set_enabled` and `focus` change controls from the app. The read methods are `text`, `checked`, `selected`, `selection`, `selected_text` and `focused`.
+- **Changing content:** `set_text`, `insert`, `set_checked`, `set_items`, `select`, `set_enabled` and `focus` change controls from the app. The read methods are `text`, `checked`, `selected`, `selection`, `selected_text`, `caret` and `focused`.
 
 ## Files
 
@@ -145,6 +154,8 @@ Each call below goes through the file service, under the same checks as everythi
 | `aurora_sdk::fs::read(path, max)` | Reads a whole file. |
 | `aurora_sdk::fs::write(path, bytes)` | Replaces a file atomically, so readers never see half of it. |
 | `aurora_sdk::fs::list(dir)` | Lists a folder. |
+| `aurora_sdk::fs::exists(path)` (1.4) | Whether there is something there that the app may see. |
+| `aurora_sdk::fs::remove(path)` (1.4) | Deletes a file or an empty folder. |
 | `aurora_sdk::home()` | The home folder of the person running the app. |
 | `aurora_sdk::data_dir(app)`, `prefs_dir(app)` | The app's own folders. |
 
@@ -166,7 +177,7 @@ The file dialog: `cx.open_dialog(tag, Mode::Open | Mode::Save, dir)`.
 
 | Call | Does |
 |---|---|
-| `cx.copy(text)` | Puts text on the clipboard: at most 2048 bytes, newlines kept. |
+| `cx.copy(text)` | Puts text on the clipboard: at most 16 KiB (2048 bytes before ABI 1.31), newlines kept. More is `Errno::Inval`, and Ctrl-X then leaves the text as it is. |
 | `cx.paste()` | Reads the clipboard. |
 | `cx.notify(title, body)` | Shows a notification with the window's title. At most one a second (`Errno::Again`); none while the screen is locked. |
 | `cx.play(path)` | Plays a sound or video file in the system player. The app must be able to read the file itself; anything else is `Errno::Inval`. |
@@ -205,10 +216,10 @@ Event::Drop { token, .. } => {
 
 | Version | Rule |
 |---|---|
-| SDK version | `appkit::SDK_VERSION` is 1.3 (1.1 added drag and drop; 1.2 text areas, menus, choices, images and scroll bars; 1.3 selecting text, Page Up and Page Down, and the screen reader). Apps built against 1.x keep compiling and running with every later 1.y. `appkit/tests/api_v1.rs` pins the 1.0 interface, signature by signature, so a breaking change fails there. |
+| SDK version | `appkit::SDK_VERSION` is 1.4 (1.1 added drag and drop; 1.2 text areas, menus, choices, images and scroll bars; 1.3 selecting text, Page Up and Page Down, and the screen reader; 1.4 undo, finding, tabs, and windows that change their size and title). Apps built against 1.x keep compiling and running with every later 1.y. `appkit/tests/api_v1.rs` pins the 1.0 interface, signature by signature, so a breaking change fails there. |
 | Supported systems | ABI 1.15 and later (`appkit::compat::MIN_ABI`). `Features::for_abi(aurora_sdk::abi_minor())` says what a system offers, and the runner checks it. |
-| Older systems | Before 1.21 there is no resize or presentation feedback; the runner falls back to plain commits. Before 1.22 there is no clipboard, notifications, appearance or sound: those calls answer `Errno::NoSys`. Before 1.23 there is no drag and drop, before 1.29 no mouse wheel, and before 1.30 no Page Up and Page Down, while the arrow keys come without Shift and the screen reader knows only the window's title. |
-| How it is tested | `appkit` has host tests (29, plus the API tests). The QEMU display suite (`sdk_app` in `scripts/qemu-test.py`) runs `sdkdemo`, which checks the services itself. The suite then drives it as a person would: typing, clicks, the clipboard keys, a notification, the save dialog, losing and regaining the focus, and closing it. It drives `sdkpad` as well (`sdk_pad`), and the accessibility suite does with the screen reader on (`accessible_app`). |
+| Older systems | Before 1.21 there is no resize or presentation feedback; the runner falls back to plain commits. Before 1.22 there is no clipboard, notifications, appearance or sound: those calls answer `Errno::NoSys`. Before 1.23 there is no drag and drop, before 1.29 no mouse wheel, and before 1.30 no Page Up and Page Down, while the arrow keys come without Shift and the screen reader knows only the window's title. Before 1.31 windows keep their size and title. |
+| How it is tested | `appkit` has host tests (36, plus the API tests). The QEMU display suite (`sdk_app` in `scripts/qemu-test.py`) runs `sdkdemo`, which checks the services itself. The suite then drives it as a person would: typing, clicks, the clipboard keys, a notification, the save dialog, losing and regaining the focus, and closing it. It drives `sdkpad` as well (`sdk_pad`), and the accessibility suite does with the screen reader on (`accessible_app`). |
 
 ## The samples
 
@@ -219,6 +230,8 @@ Event::Drop { token, .. } => {
 
 `userland/sdk/src/bin/sdkpad.rs` is a small notepad with what 1.2 and 1.3 added: menus with shortcuts, a text area
 with parts of it cut, copied and pasted, a choice and a picture. It keeps its text in its own folder.
+
+`userland/sdk/src/bin/edit.rs` is the system's [Text Editor](TEXT-EDITOR.md), a whole app with what 1.4 added.
 
 ## Not yet
 

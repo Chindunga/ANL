@@ -99,9 +99,18 @@ The rules are in one pure module, `gfx/src/surfspec.rs`, which the kernel uses a
   next frame reports the latest number again.
 - **Resize.** The desktop gives the surface a new, cleared buffer and the window keeps its place at the new
   size. The old and new extents are damaged; nothing else is.
+- **Sizes the person chooses (ABI 1.31).** A program says between which sizes its window may be (`SURF_LIMITS`). Until it does, the
+  window stays as it is.
+  - Dragging an edge or a corner, or filling the desktop, changes the window's frame at once and sends the program
+    `SURF_EV_SIZE`. It answers with `SURF_RESIZE` and a picture. Only one size is asked for at a time: the next
+    goes out when the last is answered, so a slow program is never behind by more than one.
+  - A new buffer begins with the old picture at the top left, so there is no blank window while the program draws.
+  - A program that does not answer within a second gets its window back at the size it has.
+  - `SURF_RETITLE` changes the title.
 
 `SURF_COMMIT` (ABI 1.15) is the special case: current generation, packed stride. Tests:
 - host: `surfspec` (sizes, generations, stride and format refusals, clipping, row spans inside both buffers);
+- host: `gfx/tests/sizes.rs` (dragging, limits, one size at a time, no answer, filling the desktop, titles);
 - preview: `aurora-preview damage` resizes a surface with the damage check on;
 - QEMU: `display` runs `surfdemo`'s 13 contract checks. These cover description, stale generation, bad
   strides, a padded buffer, waiting for its presented notice, and resize and back, which are then seen in

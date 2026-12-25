@@ -594,6 +594,59 @@ fn system_folder_is_sealed_even_for_the_admin() {
     assert!(!sh(&mut s, "look /System/Applications").contains("System Integrity"));
 }
 
+/// The host, able to start programs: it keeps what it started.
+struct RunHost(std::rc::Rc<core::cell::RefCell<Vec<(String, Vec<String>)>>>);
+impl Host for RunHost {
+    fn uptime_ms(&self) -> u64 { 0 }
+    fn clock_text(&self) -> String { "2026-11-29T14:05:00".into() }
+    fn mem(&self) -> MemInfo { MemInfo { heap_used: 0, heap_total: 0, phys: 0 } }
+    fn sys(&self) -> Vec<(String, String)> { Vec::new() }
+    fn boot_log(&self) -> Vec<String> { Vec::new() }
+    fn signing_key(&self) -> Option<[u8; 32]> { Some(aurora_crypto::sign::public_of(&SEED)) }
+    fn spawn(&mut self, name: &str, _image: &[u8], _uid: u32, _user: &str, args: &[u8]) -> Result<u32, String> {
+        let words = args.split(|b| *b == 0).take_while(|w| !w.is_empty()).map(|w| String::from_utf8(w.to_vec()).unwrap()).collect();
+        self.0.borrow_mut().push((name.into(), words));
+        Ok(7)
+    }
+}
+
+#[test]
+fn apps_that_come_with_the_system() {
+    users::set_cost(aurora_crypto::kdf::Cost { m_kib: 64, t: 1, p: 1 });
+    let mut fs = AuraFs::format(RamDisk::new(4096), "Aurora Disk", 1, 1).unwrap();
+    seed::populate_fixture(&mut fs).unwrap();
+    let editor = |v: &str| package_named("edit", v, "files.read,files.write", "title=Text Editor\n");
+    assert!(seed::seal_app(&mut fs, "Text Editor", &editor("1.0.0")).unwrap());
+    // Written again only when it is another one, or was damaged.
+    assert!(!seed::seal_app(&mut fs, "Text Editor", &editor("1.0.0")).unwrap());
+    fs.write_file(&Cred::KERNEL, "/System/Applications/Text Editor.app/Contents/manifest", b"x", false).unwrap();
+    assert!(seed::seal_app(&mut fs, "Text Editor", &editor("1.0.0")).unwrap());
+    assert!(seed::seal_app(&mut fs, "Text Editor", &editor("1.1.0")).unwrap());
+    let ran = std::rc::Rc::new(core::cell::RefCell::new(Vec::new()));
+    let mut s = Session::new(fs, RunHost(ran.clone()), "alice");
+    s.exec("become alice 1111");
+    s.strict_surface = false;
+    // It is started by its name, its title, its bundle, and by the desktop for a file, whatever the file is called.
+    for line in ["run edit letter.txt", "run \"Text Editor\"", "open text editor", "open \"/System/Applications/Text Editor.app\""] { let t = text(&s.exec(line)); assert!(t.contains("started edit as pid 7"), "{line}: {t}"); }
+    let odd = "/home/alice/a \"b\" ; c.txt";
+    assert_eq!(Provider::start_app(&mut s, "edit", odd), Ok(()));
+    let ran = ran.take();
+    assert!(ran.iter().all(|r| r.0 == "edit"));
+    assert_eq!(ran.into_iter().map(|r| r.1).collect::<Vec<_>>(), [std::vec!["letter.txt".to_string()], std::vec![], std::vec![], std::vec![], std::vec![odd.to_string()]]);
+    assert_eq!(Provider::start_app(&mut s, "nothing", "").unwrap_err(), "no such file or folder");
+    // Shown and given permissions like any other app, but not to be changed, not even by the admin.
+    let row = s.permission_rows().into_iter().find(|r| r.name == "edit").unwrap();
+    assert_eq!((row.title.as_str(), row.note.as_str(), row.locked, row.version.as_str()), ("Text Editor", "Part of the system", false, "1.1.0"));
+    assert!(text(&s.exec("permit edit files.read")).contains("edit may now use: files.read"));
+    assert_eq!(s.app_grants(1000, "edit"), apppkg::Perms::FILES_READ);
+    assert!(text(&s.exec("apps")).contains("part of the system"));
+    s.exec("become admin 0000");
+    s.fs.write_file(&Cred::KERNEL, "/tmp/edit.aap", &editor("9.0.0"), false).unwrap();
+    for line in ["install /tmp/edit.aap", "install /tmp/edit.aap --system", "uninstall edit", "pkg rollback edit"] { let t = text(&s.exec(line)); assert!(t.contains("part of the system"), "{line}: {t}"); }
+    assert_eq!(s.app_manifest("edit").unwrap().version, (1, 1, 0));
+    assert!(s.software_rows().is_empty());
+}
+
 fn package_body(name: &str, version: &str, body: &[u8]) -> Vec<u8> {
     let m = std::format!("name={name}\nversion={version}\nabi=1\npermissions=files.read\n");
     aurora_crypto::sign::sign_program(&SEED, name, &apppkg::build(&m, body).unwrap())

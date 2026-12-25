@@ -17,7 +17,11 @@ impl Ui {
     pub fn access(&self) -> Vec<Node> {
         // An open menu or list of choices has every key.
         let open = self.popup.as_ref().map(|p| p.owner);
-        (0..self.widgets.len()).map(|i| self.describe(i, self.focus == Some(i) && open.is_none(), open == Some(i))).collect()
+        (0..self.widgets.len()).filter(|&i| self.visible(self.widgets[i].id)).map(|i| {
+            let mut n = self.describe(i, self.focus == Some(i) && open.is_none(), open == Some(i));
+            if let Some((_, about)) = self.about.iter().find(|a| a.0 == self.widgets[i].id) { n.name = format!("{} {}", about, n.name); n.states |= OWN_NAME; }
+            n
+        }).collect()
     }
     /// The same as the system takes it (`SURF_ACCESS`).
     pub fn access_text(&self) -> String { a11y::encode(&self.access()) }
@@ -102,6 +106,16 @@ mod tests {
         t.iter().find_map(Node::focused).map(|n| (n.announce(&intl::DEFAULT), n.announce_logged(&intl::DEFAULT))).unwrap_or_default()
     }
     fn both(s: &str) -> (String, String) { (s.into(), s.into()) }
+
+    #[test]
+    fn a_button_says_what_it_answers() {
+        let mut u = Ui::new(200, 100, crate::theme::Theme::default());
+        u.button(1, Rect::new(0, 0, 80, 28), "Cancel");
+        u.set_about(1, "Replace a.txt?");
+        assert_eq!((u.access()[0].name.as_str(), u.access()[0].states & OWN_NAME), ("Replace a.txt? Cancel", OWN_NAME));
+        u.set_about(1, "");
+        assert_eq!((u.access()[0].name.as_str(), u.access()[0].states & OWN_NAME), ("Cancel", 0));
+    }
 
     #[test]
     fn each_control_is_said() {

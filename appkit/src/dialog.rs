@@ -84,19 +84,34 @@ impl FileDialog {
     /// Lays the dialog out in `ui` (cleared first), `w` x `h`.
     pub fn build(&self, ui: &mut Ui, w: u32, h: u32) {
         ui.clear();
+        let [up, path, list, name, cancel, ok] = self.places(w, h);
+        ui.button(UP, up, "Up");
+        ui.label(PATH, path, &self.dir);
+        ui.list(LIST, list, self.rows());
+        let save = self.mode == Mode::Save;
+        if save { ui.text_field(NAME, name, "File name"); }
+        ui.button(CANCEL, cancel, "Cancel");
+        ui.button(OK, ok, if save { "Save" } else { "Open" });
+        ui.focus(Some(if save { NAME } else { LIST }));
+    }
+
+    /// Fits the dialog to a window that has another size now (1.4); what was typed and chosen stays.
+    pub fn fit(&self, ui: &mut Ui, w: u32, h: u32) {
+        ui.resize(w, h);
+        for (id, r) in [UP, PATH, LIST, NAME, CANCEL, OK].into_iter().zip(self.places(w, h)) { ui.set_rect(id, r); }
+    }
+
+    /// Where Up, the path, the list, the name, Cancel and the button that chooses go.
+    fn places(&self, w: u32, h: u32) -> [Rect; 6] {
         let (w, h) = (w as i32, h as i32);
         let mut c = Column::new(12, 10, w - 24, 8);
         let top = c.row(26, 4);
-        ui.button(UP, top[0], "Up");
-        ui.label(PATH, Rect::new(top[1].x, top[1].y, w - 24 - top[0].w - 8, 26), &self.dir);
+        let path = Rect::new(top[1].x, top[1].y, w - 24 - top[0].w - 8, 26);
         let rows = ((h - c.y - 2 * (28 + 8) - 10) / ROW_H).max(2);
-        ui.list(LIST, c.next(rows * ROW_H), self.rows());
-        let save = self.mode == Mode::Save;
-        if save { ui.text_field(NAME, c.next(28), "File name"); }
+        let list = c.next(rows * ROW_H);
+        let name = if self.mode == Mode::Save { c.next(28) } else { list };
         let b = c.row(28, 2);
-        ui.button(CANCEL, b[0], "Cancel");
-        ui.button(OK, b[1], if save { "Save" } else { "Open" });
-        ui.focus(Some(if save { NAME } else { LIST }));
+        [top[0], path, list, name, b[0], b[1]]
     }
 
     /// An action from the dialog's controls.

@@ -162,6 +162,7 @@ dependencies = [
  "appkit",
  "aurora-gfx",
  "aurora-userland",
+ "textedit",
 ]
 
 [[package]]
@@ -1340,6 +1341,10 @@ dependencies = [
  "quote",
  "unicode-ident",
 ]
+
+[[package]]
+name = "textedit"
+version = "1.0.0"
 
 [[package]]
 name = "thiserror"

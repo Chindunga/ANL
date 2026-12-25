@@ -1,0 +1,8 @@
+[package]
+name = "textedit"
+version = "1.0.0"
+edition = "2021"
+description = "What the Text Editor knows about documents: how a file is read and written back, drafts, places in a text"
+
+[lib]
+path = "src/lib.rs"

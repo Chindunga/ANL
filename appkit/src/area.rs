@@ -7,13 +7,26 @@ use gfx::text::{Face, Fonts};
 /// The width of each character seen, in pixels at one text size.
 pub(crate) struct Widths { ascii: [f32; 128], more: BTreeMap<char, f32>, size: f32 }
 
+/// The distance between tab stops, in widths of an n.
+const TAB: f32 = 4.0;
+
 impl Widths {
     /// Until the first drawing: half the text size each.
     pub fn new(size: f32) -> Widths { Widths { ascii: [size * 0.5; 128], more: BTreeMap::new(), size: 0.0 } }
     pub fn of(&self, c: char) -> f32 {
         if (c as usize) < 128 { self.ascii[c as usize] } else { self.more.get(&c).copied().unwrap_or(self.ascii[b'n' as usize]) }
     }
-    pub fn sum(&self, s: &str) -> f32 { s.chars().map(|c| self.of(c)).sum() }
+    /// The width of `c` when it stands `at` pixels from the start of its line: a tab goes on to the next stop, every
+    /// `TAB` widths of an n, and is never narrower than a space.
+    pub fn next(&self, c: char, at: f32) -> f32 {
+        if c != '\t' { return self.of(c); }
+        let (stop, least) = (TAB * self.of('n'), self.of(' '));
+        let mut w = stop - at % stop;
+        if w < least { w += stop; }
+        w
+    }
+    /// The width of `s` from the start of a line.
+    pub fn sum(&self, s: &str) -> f32 { s.chars().fold(0.0, |at, c| at + self.next(c, at)) }
     /// Measures what `s` has that was not seen before at this size; true if there was anything.
     pub fn learn(&mut self, fonts: &mut Fonts, size: f32, s: &str) -> bool {
         let mut one = [0u8; 4];
@@ -40,15 +53,16 @@ pub(crate) fn lines(text: &str, max: f32, widths: &Widths) -> Vec<(usize, usize)
     let (mut start, mut w, mut space) = (0usize, 0f32, None);
     for (i, c) in text.char_indices() {
         if c == '\n' { out.push((start, i)); (start, w, space) = (i + 1, 0.0, None); continue; }
-        let cw = widths.of(c);
+        let mut cw = widths.next(c, w);
         while c != ' ' && w + cw > max && i > start {
             let at = space.take().unwrap_or(i);
             out.push((start, at));
             start = at;
             w = widths.sum(&text[at..i]);
+            cw = widths.next(c, w);
         }
         w += cw;
-        if c == ' ' { space = Some(i + 1); }
+        if c == ' ' || c == '\t' { space = Some(i + 1); }
     }
     out.push((start, text.len()));
     out
@@ -68,7 +82,7 @@ pub(crate) fn at_x(text: &str, lines: &[(usize, usize)], n: usize, x: f32, width
     let (s, e) = (lines[n].0, end_of(text, lines, n));
     let mut at = 0.0;
     for (i, c) in text[s..e].char_indices() {
-        let w = widths.of(c);
+        let w = widths.next(c, at);
         if x < at + w * 0.5 { return s + i; }
         at += w;
     }
@@ -95,6 +109,16 @@ mod tests {
         assert_eq!(broken("ab     cd", 30.0), vec!["ab     ", "cd"], "spaces hang over the edge");
         assert_eq!(broken("héé wörld", 40.0), vec!["héé ", "wörl", "d"]);
         assert_eq!(broken("abc", 1.0), vec!["a", "b", "c"], "a line holds at least one character");
+    }
+
+    #[test]
+    fn tabs_go_to_the_next_stop() {
+        let w = widths();
+        assert_eq!([w.sum("\t"), w.sum("ab\t"), w.sum("abc\tx"), w.sum("abcd\t"), w.sum("\t\t")], [40.0, 40.0, 50.0, 80.0, 80.0]);
+        assert_eq!(broken("a\tbc\td", 80.0), vec!["a\tbc\t", "d"]);
+        assert_eq!(broken("a\tbcdef", 80.0), vec!["a\t", "bcdef"]);
+        let l = lines("a\tb", 500.0, &w);
+        assert_eq!([0.0, 14.0, 24.0, 26.0, 44.0, 46.0].map(|x| at_x("a\tb", &l, 0, x, &w)), [0, 1, 1, 2, 2, 3]);
     }
 
     #[test]

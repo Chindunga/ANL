@@ -10,7 +10,7 @@
 #![allow(clippy::duplicated_attributes)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 30;
+pub const ABI_MINOR: u32 = 31;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -412,6 +412,13 @@ pub const CALL_STAT: u8 = 0xF9;
 /// 2 selected, 8 checked, 16 not checked, 32 cannot be used, 64 the name and 128 the value is the person's content (it is
 /// said and never logged). `i` of `n` is its place among its kind (0 0: none). The reader says the control that has
 /// the keyboard whenever what it would say changes. A password's value is its length, never its characters.
+///
+/// Windows of any size (ABI 1.31): `SURF_LIMITS` id u32, then the least w and h and the most w and h of the content,
+/// u16 each: the person may change the window's size between them (all 0: no longer; a new window's size is fixed).
+/// When they do, `SURF_EV_SIZE` (a = w | h << 16) asks the program to fill the window. It answers with `SURF_RESIZE`
+/// to that size and a submission; the next event comes only then. A program that has not answered after
+/// `SURF_SIZE_WAIT_MS` gets its window back at the size it had. `SURF_RETITLE` id u32, title: a new title for the
+/// window, as for `SURF_CREATE`.
 pub const CALL_SURFACE: u8 = 0xFA;
 pub const SURF_CREATE: u8 = 1;
 pub const SURF_COMMIT: u8 = 2;
@@ -438,6 +445,7 @@ pub const SURF_EV_POINTER: u8 = 6;
 pub const SURF_EV_FOCUS: u8 = 7;
 pub const SURF_EV_DROP: u8 = 8;
 pub const SURF_EV_SCROLL: u8 = 9;
+pub const SURF_EV_SIZE: u8 = 10;
 pub const SURF_PTR_DOWN: i32 = 1;
 pub const SURF_PTR_UP: i32 = 2;
 pub const SURF_PTR_MOVE: i32 = 3;
@@ -448,13 +456,17 @@ pub const SURF_APPEARANCE: u8 = 10;
 pub const SURF_PLAY: u8 = 11;
 pub const SURF_DROP: u8 = 12;
 pub const SURF_ACCESS: u8 = 13;
+pub const SURF_LIMITS: u8 = 14;
+pub const SURF_RETITLE: u8 = 15;
+pub const SURF_SIZE_WAIT_MS: u64 = 1000;
 /// Longest description `SURF_ACCESS` takes, in bytes.
 pub const SURF_ACCESS_MAX: usize = 4096;
 pub const SURF_DROP_GRANT_MS: u64 = 60_000;
 pub const SURF_DROPS_MAX: usize = 8;
 pub const SURF_NOTE_MAX: usize = 160;
 pub const SURF_NOTE_GAP_MS: u64 = 1000;
-pub const SURF_CLIP_MAX: usize = 2048;
+/// 2048 before ABI 1.31.
+pub const SURF_CLIP_MAX: usize = 16 * 1024;
 pub const SURF_KEY_ENTER: i32 = 1;
 pub const SURF_KEY_BACKSPACE: i32 = 2;
 pub const SURF_KEY_ESCAPE: i32 = 3;

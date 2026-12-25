@@ -15,6 +15,9 @@
 - Tests: a `usb` suite with sticks that make every third command fail in one of five ways, on all three kinds of controller (a patch to QEMU adds the faults).
 - Performance: rounded rectangles fill the middle of each row at once. On the build machine Files is drawn in 1.7 ms instead of 5.8, with the same pixels.
 - Accessibility: the screen reader follows the keyboard through the controls of program windows: buttons, fields, lists, choices and menus. Apps built with the SDK need no change. What a person typed or keeps in a program is never logged.
+- Text Editor: a new app for plain text files, with undo, finding, tabs and a window that can be resized. What was not saved is kept and comes back, also after a crash. Edit in Notes, or Ctrl+E, opens the document there.
+- Apps: a paste tells the app that its text changed, so Save works after one. Labels and buttons no longer draw outside their place.
+- Apps: SDK 1.4 has undo and redo, finding, tabs, and controls that move and hide. Program windows can be resized and filled, and change their title (ABI 1.31). The clipboard takes 16 KiB, not 2.
 - Apps: SDK 1.3 selects part of a text, with Shift and the arrow keys, Home, End, Page Up and Page Down, or by dragging over it. Typing and pasting replace what is selected. Program windows get Shift and the paging keys since ABI 1.30.
 - Apps: SDK 1.2 has text areas, menus with shortcuts, choices, pictures and scroll bars. A click in a text field puts the caret where it was made. `run sdkpad` shows them.
 - Storage: a test of several programs working on the same files at once (`fsrace`).

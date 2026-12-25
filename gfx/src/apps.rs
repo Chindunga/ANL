@@ -703,7 +703,7 @@ pub fn notes(cv: &mut Canvas, f: &mut Fonts, s: &NotesState, user: &str, acc: Co
     icons::app(cv, icons::AppIcon::Notes, 30.0, hy, 26.0);
     let name = if s.path.is_empty() { String::from(crate::theme::tr("Notes")) } else { s.path.rsplit('/').next().unwrap_or("").to_string() };
     f.draw(cv, Face::Semibold, T_TITLE, 52.0, hy + 5.5, &name, pal.ink, 1.0, 0.0);
-    if !s.path.is_empty() { crate::printsheet::draw_title_button(cv, f, w, pal); }
+    if !s.path.is_empty() { crate::printsheet::draw_title_button(cv, f, w, pal); crate::printsheet::draw_edit_button(cv, f, w, pal); }
     controls(cv, w - 8.0, hy, pal.dark);
 
     let mut y = TITLE_H + 26.0;

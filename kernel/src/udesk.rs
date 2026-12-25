@@ -527,10 +527,11 @@ impl Screen {
         if matches!(self, Screen::Local(_)) { return None; }
         self.go(cmd, p).map(|o| o.answer)
     }
-    /// A program's description of its window (ABI 1.30): the reply, and whether the reader said something about it.
-    pub fn surface_access(&mut self, id: u32, text: String, p: &mut dyn Provider) -> (Option<String>, Redraw) {
+    /// What a program says about its window (its controls, ABI 1.30; its title, ABI 1.31): the reply, and whether the
+    /// screen changed or the reader said something about it.
+    pub fn surface_told(&mut self, cmd: Cmd, p: &mut dyn Provider) -> (Option<String>, Redraw) {
         if matches!(self, Screen::Local(_)) { return (None, Redraw::None); }
-        self.go(Cmd::SurfaceAccess { id, text }, p).map_or((None, Redraw::None), |o| (Some(o.answer), redraw_of(o.redraw)))
+        self.go(cmd, p).map_or((None, Redraw::None), |o| (Some(o.answer), redraw_of(o.redraw)))
     }
     /// The program of surface `id` stopped (`why`); its notice comes before the window goes.
     pub fn app_crashed(&mut self, id: u32, prog: &str, why: &str, p: &mut dyn Provider) {

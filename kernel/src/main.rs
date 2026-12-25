@@ -500,6 +500,13 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             if fs.stat(&Cred::KERNEL, &path).is_ok() { let _ = fs.write_file(&Cred::KERNEL, &path, img, false); }
             else { let _ = fs.provision_file(&path, 0, aurafs::Sphere::System, aurafs::NodeKind::File, img); }
         }
+        for (title, img) in SEALED_APPS {
+            match aush::seed::seal_app(&mut fs, title, img) {
+                Ok(true) => klog!("[ ok ] {} put in /System/Applications", title),
+                Ok(false) => {}
+                Err(e) => klog!("[warn] {} not put in /System/Applications: {}", title, e.as_str()),
+            }
+        }
         #[cfg(feature = "test-serial")]
         {
             if fs.stat(&Cred::KERNEL, "/System/Library/Testing").is_err() { let _ = fs.provision_dir("/System/Library/Testing", 0, aurafs::Sphere::System); }

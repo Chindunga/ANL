@@ -12,11 +12,12 @@ extern crate alloc;
 use aurora_userland::sysabi::{self, Errno};
 use aurora_userland::*;
 use alloc::string::String;
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 pub use appkit;
 use appkit::compat::Features;
-use appkit::dialog::{FileDialog, Mode, Step};
-use appkit::event::{Decoder, Event};
+use appkit::dialog::{FileDialog, Mode, Step, CANCEL};
+use appkit::event::{Decoder, Event, Key};
 use appkit::lifecycle::{Change, Lifecycle, State};
 use appkit::theme::Theme;
 use appkit::ui::{Action, Ui};
@@ -43,6 +44,12 @@ pub trait App {
     fn title(&self) -> &str;
     /// The content's size in pixels (at most 1024 each way).
     fn size(&self) -> (u32, u32);
+    /// The least and the most the person may make the window's content, (width, height) each, at most 1024 (1.4,
+    /// ABI 1.31). None: its size is fixed.
+    fn size_limits(&self) -> Option<((u32, u32), (u32, u32))> { None }
+    /// The content has another size now: put the controls where they go (`Ui::set_rect`), or lay them out again with
+    /// `Ui::clear` and `build`. Everything is drawn again after it (1.4).
+    fn resized(&mut self, _ui: &mut Ui, _w: u32, _h: u32) {}
     /// Adds the controls (called once the window exists, and again after a file dialog closes only if the
     /// app calls `cx.rebuild()`).
     fn build(&mut self, ui: &mut Ui);
@@ -77,6 +84,11 @@ impl Cx<'_> {
     /// Lays the controls out again (`App::build` on an empty `Ui`).
     pub fn rebuild(&mut self) { self.rebuild = true; }
     pub fn theme(&self) -> Theme { self.theme }
+    /// Another title for the window, such as the name of what is open in it (1.4, ABI 1.31).
+    pub fn set_title(&mut self, title: &str) -> Result<(), Errno> {
+        if !self.features.sizes { return Err(Errno::NoSys); }
+        surface_retitle(self.surface, title)
+    }
     /// A notification: `title` and `body`, shown with the window's title. At most one a second.
     pub fn notify(&mut self, title: &str, body: &str) -> Result<(), Errno> {
         if !self.features.services { return Err(Errno::NoSys); }
@@ -209,6 +221,25 @@ pub mod fs {
         res.and(c)
     }
 
+    /// Whether there is something at `path` (1.4). What may not be seen is not there.
+    pub fn exists(path: &str) -> bool {
+        let mut reply = alloc::vec![0u8; 1024];
+        file_call(sysabi::CALL_STAT, &[b"", path.as_bytes()], &mut reply).is_ok()
+    }
+
+    /// Deletes a file or an empty folder (1.4).
+    pub fn remove(path: &str) -> Result<(), Errno> {
+        let mut req = alloc::vec![DROP, 0];
+        req.extend_from_slice(path.as_bytes());
+        let mut reply = [0u8; 512];
+        let n = call_result(&req, &mut reply)?.min(reply.len());
+        // The shell's call: it says nothing when it is done, and why when it is not.
+        let at = reply[..n].iter().position(|&b| b == 0).map_or(n, |z| z + 1);
+        if reply[at..n].iter().all(|b| b.is_ascii_whitespace()) { Ok(()) } else if exists(path) { Err(Errno::Acces) } else { Err(Errno::NoEnt) }
+    }
+    /// The shell's `drop` (docs/SYSCALLS.md).
+    const DROP: u8 = 0x18;
+
     /// A folder's entries.
     pub fn list(path: &str) -> Result<Vec<Entry>, Errno> {
         let mut reply = alloc::vec![0u8; 512 + sysabi::FILE_CHUNK_MAX];
@@ -231,6 +262,19 @@ pub fn home() -> String {
     let n = call(&[0xFF], &mut out).min(out.len());
     let head = &out[..out[..n].iter().position(|&b| b == 0).unwrap_or(n)];
     String::from_utf8_lossy(head).lines().nth(2).map_or_else(|| String::from("/"), String::from)
+}
+
+/// The words the app was started with: `run <app> <words>` in the Terminal, or the file it is to open (1.4).
+pub fn args() -> Vec<String> {
+    let mut buf = alloc::vec![0u8; 4096];
+    let words = arg_block(args_into(&mut buf)).0.map(String::from).collect();
+    words
+}
+/// The folder the app was started from (1.4).
+pub fn started_in() -> String {
+    let mut buf = alloc::vec![0u8; 4096];
+    let dir = arg_block(args_into(&mut buf)).1.filter_map(|e| e.strip_prefix("PWD=")).next().map(String::from);
+    dir.unwrap_or_else(home)
 }
 
 /// The app's own data folder (`~/Library/Application Support/<app>`, made on first use). It is always open
@@ -279,7 +323,7 @@ fn submit(win: &mut Win, rects: &[(u16, u16, u16, u16)], f: Features) -> bool {
 pub fn run<A: App>(app: &mut A) -> i32 {
     let features = Features::for_abi(abi_minor());
     if !features.runnable() { say("sdk: this system has no app windows\n"); return 1; }
-    let (w, h) = app.size();
+    let (mut w, mut h) = app.size();
     let id = match surface_create(w, h, app.title()) {
         Ok(id) => id,
         Err(e) => { Line::new().s("sdk: no window: ").s(e.text()).say(); return 1; }
@@ -290,11 +334,15 @@ pub fn run<A: App>(app: &mut A) -> i32 {
     let mut win = Win { id, generation: 1, w, cv: Canvas::new(w as usize, h as usize, theme.palette().bg) };
     let mut ui = Ui::new(w, h, theme);
     app.build(&mut ui);
+    if let Some((least, most)) = app.size_limits().filter(|_| features.sizes) {
+        if let Err(e) = surface_limits(id, least, most) { Line::new().s("sdk: size limits: ").s(e.text()).say(); }
+    }
     let mut decoder = Decoder::new();
     // The app's own controls while a file dialog has the window.
     let mut parked: Option<(Ui, FileDialog, u32)> = None;
     let mut cx_state = (theme, false, false, None::<(u32, Mode, String)>);
-    macro_rules! cx { () => { Cx { ui: &mut ui, features, surface: id, theme: cx_state.0, quit: false, rebuild: false, dialog: None } } }
+    // While a file dialog has the window, the app still has its own controls.
+    macro_rules! cx { () => { Cx { ui: if let Some(p) = parked.as_mut() { &mut p.0 } else { &mut ui }, features, surface: id, theme: cx_state.0, quit: false, rebuild: false, dialog: None } } }
     macro_rules! after { ($cx:expr) => {{ let mut c = $cx; cx_state = (c.theme, c.quit, c.rebuild, c.dialog.take()); }} }
     life.apply(Change::Shown);
     { let mut c = cx!(); app.lifecycle(&mut c, State::Running); after!(c); }
@@ -352,14 +400,32 @@ pub fn run<A: App>(app: &mut A) -> i32 {
                     after!(c);
                     continue;
                 }
+                Event::Size { w: nw, h: nh } => {
+                    // Not taken: the desktop gives the window its size back.
+                    let Ok(generation) = surface_resize(id, nw, nh) else { continue };
+                    (w, h) = (nw, nh);
+                    // Room for the new picture before it is asked for.
+                    win.cv = Canvas::new(0, 0, 0);
+                    win = Win { id, generation, w, cv: Canvas::new(w as usize, h as usize, ui.theme.palette().bg) };
+                    let own = match parked.as_mut() { Some((own, dlg, _)) => { dlg.fit(&mut ui, w, h); own } None => &mut ui };
+                    own.resize(w, h);
+                    app.resized(own, w, h);
+                    continue;
+                }
                 _ => {}
             }
-            { let mut c = cx!(); app.event(&mut c, &e); after!(c); }
-            for act in ui.event(&e) {
-                // The standard clipboard keys of text fields.
+            // Keys and clicks in a file dialog are the dialog's.
+            if parked.is_none() || matches!(e, Event::Drop { .. } | Event::Presented { .. }) { let mut c = cx!(); app.event(&mut c, &e); after!(c); }
+            let mut acts = VecDeque::from(ui.event(&e));
+            if parked.is_some() && acts.is_empty() && e == Event::Key(Key::Escape) { acts.push_back(Action::Pressed(CANCEL)); }
+            // What the clipboard did not take is not cut.
+            let mut uncut = false;
+            while let Some(act) = acts.pop_front() {
+                if matches!(act, Action::Edited(id) if core::mem::take(&mut uncut) && ui.undo(id)) { continue; }
+                // The standard clipboard keys of text fields. A paste changes the text like any other key.
                 match &act {
-                    Action::Copy(t) => { let mut c = cx!(); let _ = c.copy(t); }
-                    Action::Paste(f) => { let got = { let mut c = cx!(); c.paste() }; if let Ok(t) = got { ui.insert(*f, &t); } }
+                    Action::Copy(t) => { let mut c = cx!(); uncut = c.copy(t).is_err(); }
+                    Action::Paste(f) => { let got = { let mut c = cx!(); c.paste() }; if got.is_ok_and(|t| ui.insert(*f, &t)) { acts.push_front(Action::Edited(*f)); } }
                     _ => {}
                 }
                 if let Some((_, dlg, tag)) = parked.as_mut() {

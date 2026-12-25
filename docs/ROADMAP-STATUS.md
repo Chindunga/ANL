@@ -1059,13 +1059,16 @@ Status of each work item:
 - **Appearance:** dark, accent, animations and scale, followed on every focus gain.
 - **Screen reader (2026-12-25, SDK 1.3, ABI 1.30):** the runner describes the controls to the desktop, whose tree has them
   ([ACCESSIBILITY.md](ACCESSIBILITY.md#accessibility-tree)).
+- **Undo, finding, tabs, sizes and titles (2026-12-25, SDK 1.4, ABI 1.31):** the window follows the pointer and the
+  program is asked for one size at a time ([GRAPHICS.md](GRAPHICS.md), "The surface contract").
+- **A real app:** the [Text Editor](TEXT-EDITOR.md), sealed with the system. Unsaved text survives a crash.
 - **Documentation:** SDK.md, the template (`userland/sdk/template`, built with every image) and the samples
   `sdkdemo` and `sdkpad`.
 - **Compatibility tests:**
-  - `appkit/tests/api_v1.rs` pins the 1.0, 1.2 and 1.3 interfaces, signature by signature.
+  - `appkit/tests/api_v1.rs` pins the 1.0 and 1.2 to 1.4 interfaces, signature by signature.
   - `compat::Features` maps the ABI to the services offered, with fallbacks on older systems.
   - The QEMU display suite (`sdk_app`) runs sdkdemo's own checks, then drives it as a person would, and
-    sdkpad after it (`sdk_pad`).
+    sdkpad after it (`sdk_pad`) and the Text Editor (`text_editor`).
 
 Not yet:
 - text in several styles;

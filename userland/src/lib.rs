@@ -794,6 +794,25 @@ pub fn surface_resize(id: u32, w: u32, h: u32) -> Result<u32, Errno> {
     req[8..10].copy_from_slice(&(h.min(u16::MAX as u32) as u16).to_le_bytes());
     surface_request(&req)
 }
+/// The person may give the window of surface `id` a size from `min` to `max` (ABI 1.31, see `sysabi::SURF_LIMITS`);
+/// (0, 0) for both: no longer.
+pub fn surface_limits(id: u32, min: (u32, u32), max: (u32, u32)) -> Result<(), Errno> {
+    let mut req = [0u8; 14];
+    req[0] = sysabi::CALL_SURFACE; req[1] = sysabi::SURF_LIMITS;
+    req[2..6].copy_from_slice(&id.to_le_bytes());
+    for (i, v) in [min.0, min.1, max.0, max.1].iter().enumerate() { req[6 + i * 2..8 + i * 2].copy_from_slice(&(*v.min(&(u16::MAX as u32)) as u16).to_le_bytes()); }
+    surface_request(&req).map(|_| ())
+}
+/// Another title for the window of surface `id` (ABI 1.31; at most `SURF_TITLE_MAX` bytes, cut there).
+pub fn surface_retitle(id: u32, title: &str) -> Result<(), Errno> {
+    let mut req = [0u8; 6 + sysabi::SURF_TITLE_MAX];
+    let mut n = title.len().min(sysabi::SURF_TITLE_MAX);
+    while !title.is_char_boundary(n) { n -= 1; }
+    req[0] = sysabi::CALL_SURFACE; req[1] = sysabi::SURF_RETITLE;
+    req[2..6].copy_from_slice(&id.to_le_bytes());
+    req[6..6 + n].copy_from_slice(&title.as_bytes()[..n]);
+    surface_request(&req[..6 + n]).map(|_| ())
+}
 /// Submits the buffer at `addr` (`stride` bytes a row, XRGB8888) for `generation` of surface `id`, with the
 /// parts that changed (empty: all). Acquire, submit, release: the buffer is the caller's again when this returns.
 /// Returns the submission's sequence number; `Err(Again)` if the surface has another generation now.

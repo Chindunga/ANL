@@ -64,7 +64,8 @@ impl Ui {
 
     /// The enabled item with this shortcut.
     pub(crate) fn shortcut(&self, c: char) -> Option<Action> {
-        self.widgets.iter().filter(|w| w.enabled).find_map(|w| {
+        (0..self.widgets.len()).filter(|&i| self.live(i)).find_map(|i| {
+            let w = &self.widgets[i];
             let Kind::MenuBar { menus, .. } = &w.kind else { return None };
             menus.iter().enumerate().find_map(|(m, menu)| menu.items.iter().position(|t| t.can() && shortcut_key(t.parts().1) == Some(c)).map(|k| Action::Menu(w.id, m, k)))
         })
