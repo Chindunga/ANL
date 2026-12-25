@@ -1,5 +1,5 @@
 //! A system for the tests of the desktop's windows.
-use aurora_gfx::provider::{Answer, ElevateReq, Found, HardwareSnapshot, Health, Item, PermGroup, PermRow, PkgRow, Person, Power, PromptReq, Provider, Run, ServiceRow, TaskRow, TaskSnapshot, Vol};
+use aurora_gfx::provider::{Answer, ElevateReq, Found, HardwareSnapshot, Health, Item, MediaInfo, PermGroup, PermRow, PkgRow, Person, Power, PromptReq, Provider, Run, ServiceRow, TaskRow, TaskSnapshot, Vol};
 
 /// A system with something of everything. What the desktop asks of it is in `asked`.
 #[derive(Default)]
@@ -27,6 +27,7 @@ impl Provider for Full {
     fn complete(&self, _: &str) -> Vec<String> { Vec::new() }
     fn accounts(&self) -> Vec<Person> { vec![Person { name: "alice".into(), admin: true }, Person { name: "bob".into(), admin: false }] }
     fn power(&mut self, a: Power) -> Result<(), String> { self.ask(format!("{a:?}")).map(|_| ()) }
+    fn media_open(&mut self, _: &str) -> Result<MediaInfo, String> { Ok(MediaInfo { audio: "MP3".into(), output: "line out".into(), dur_ms: 5000, ..Default::default() }) }
     fn volumes(&mut self) -> Vec<Vol> { [("Aurora Disk", "/"), ("Stick", "/media/stick")].map(|(n, p)| Vol { name: n.into(), path: p.into(), fs: "AuraFS".into(), read_only: false, shared: false }).into() }
     fn perm_rows(&mut self) -> Vec<PermRow> {
         let row = |name: &str, group, locked| PermRow { name: name.into(), title: name.into(), group, note: "Everyone".into(), version: "1.0".into(), declared: 7, user: 1, allow: 2, deny: 0, running: 1, locked };

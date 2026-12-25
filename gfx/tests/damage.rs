@@ -2,7 +2,7 @@
 //! region the desktop hands over, and what it composes in parts is what it would compose whole. Otherwise a screen
 //! would keep pieces of what was there before.
 use aurora_gfx::compositor::Side;
-use aurora_gfx::desktop::{Out, Way};
+use aurora_gfx::desktop::{MediaDraw, MediaTick, Out, Way};
 use aurora_gfx::provider::{ElevateReq, PromptReq};
 use aurora_gfx::{App, Desktop, Event, Key};
 mod common;
@@ -30,7 +30,7 @@ const KEYS: [Key; 34] = [
 /// Does one thing, and says what.
 fn act(d: &mut Desktop, p: &mut Full, dice: &mut Dice, now: &mut u64) -> String {
     let (w, h) = (d.total_w(), 800);
-    match dice.roll(40) {
+    match dice.roll(44) {
         0..=13 => { let k = KEYS[dice.roll(KEYS.len())]; d.handle(Event::Key(k), p); format!("{k:?}") }
         14..=17 => { let (x, y) = (dice.roll(w) as i32, dice.roll(h) as i32); d.handle(Event::Pointer { x, y }, p); format!("pointer {x},{y}") }
         18..=22 => {
@@ -65,6 +65,23 @@ fn act(d: &mut Desktop, p: &mut Full, dice: &mut Dice, now: &mut u64) -> String 
         37 => {
             let (k, v) = [("text", "100"), ("text", "130"), ("contrast", "on"), ("contrast", "off"), ("reader", "on"), ("reader", "off"), ("motion", "reduce"), ("motion", "full"), ("zoom", "2"), ("zoom", "1"), ("locale", "de-DE"), ("locale", "en-US"), ("locale", "ar-EG")][dice.roll(13)];
             d.access_command(k, v); format!("{k} {v}")
+        }
+        40 => { d.open_media("/public/song.mp3", p); "play".into() }
+        41..=43 => {
+            // Every part of what the Player does by itself: a picture, a level meter, the time.
+            let pic = vec![0x40_80_C0; 64 * 36];
+            let levels = vec![0.5; 16];
+            let kind = dice.roll(3);
+            let t = MediaTick {
+                frame: (kind == 1).then_some((&pic[..], 64, 36)), levels: (kind == 2).then_some(&levels[..]), pos_ms: *now % 5000, playing: dice.roll(4) == 0,
+                ended: false, presented: 0, dropped: 0, error: None, audio_failed: false,
+            };
+            let before = d.back().px.clone();
+            let r = d.media_tick(t);
+            // It goes to the display at once, if nothing else is to be drawn first.
+            let out = |i: usize| match r { MediaDraw::Rect(x0, y0, x1, y1) => !(x0..x1).contains(&(i % d.back().w)) || !(y0..y1).contains(&(i / d.back().w)), _ => true };
+            assert!(before.iter().zip(&d.back().px).enumerate().all(|(i, (a, b))| a == b || !out(i)), "{r:?}");
+            format!("playback {kind}")
         }
         38 => match dice.roll(3) {
             0 => { p.question = Some(PromptReq { app: "paint".into(), perm: 1, what: "/home/alice/x".into() }); "asks".into() }

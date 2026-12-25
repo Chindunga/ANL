@@ -1636,7 +1636,7 @@ impl Desktop {
         if !(pic || ctl) { return MediaDraw::None; }
         if self.wins[i].min { self.wins[i].dirty = true; return MediaDraw::None; }
         let top = i + 1 == self.wins.len();
-        if !top || self.find_open || self.centre.open || self.wifi.is_some() || self.menu.is_some() || self.keys_list.is_some() || self.sheet.is_some() || self.switcher.is_some() || self.locked.is_some() || self.comp.needs_compose() || self.drag.is_some() || self.resize.is_some()
+        if !top || self.covered() || self.under_chrome(self.wins[i].r) || self.outline() != self.outline_drawn || self.comp.needs_compose() || self.drag.is_some() || self.resize.is_some()
             || self.comp.fold.is_some_and(|f| { let r = self.wins[i].r; f.reaches_ext(r.x as i32, r.y as i32, (r.x + r.w) as i32, (r.y + r.h) as i32) }) {
             // (A window on an extended output left of, above or below the primary one is composed whole: the
             // quick copy assumes the canvas point is the desktop point.)
@@ -1647,6 +1647,7 @@ impl Desktop {
         // picture is due, the controls when the time or state changed.
         let (bw, bh) = (self.wins[i].r.w as usize, self.wins[i].r.h as usize);
         let fresh = self.wins[i].body.as_ref().map(|b| (b.w, b.h)) == Some((bw, bh)) && !self.wins[i].dirty;
+        if !fresh && self.outline_drawn.is_some() { self.mark(App::Player); return MediaDraw::Full; }
         let (mut r0, mut r1) = (f32::MAX, 0f32);
         if !fresh {
             self.render_body(i);
@@ -1671,7 +1672,9 @@ impl Desktop {
         let bw = body.w as i32;
         let (r0, r1) = (r0 as i32, r1 as i32);
         let cw = self.comp.w;
-        let x0 = (wx + 1).max(0); let x1 = (wx + bw - 1).min(cw as i32);
+        // Beside the outline of the keyboard, which is drawn over the window's edge: nothing changes there.
+        let edge = if self.outline_drawn.is_some() && fresh { 5 } else { 1 };
+        let x0 = (wx + edge).max(0); let x1 = (wx + bw - edge).min(cw as i32);
         let y0 = (wy + r0).max(0); let y1 = (wy + r1).min(self.h as i32);
         if x0 >= x1 || y0 >= y1 { return MediaDraw::None; }
         for y in y0..y1 {
@@ -1680,6 +1683,7 @@ impl Desktop {
             let n = (x1 - x0) as usize;
             self.comp.under.px[dst..dst + n].copy_from_slice(&body.px[src..src + n]);
         }
+        let pointer = self.saved_at;
         self.restore_cursor();
         let (mut x0, mut y0, mut x1, mut y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
         self.comp.back.copy_rect_from(&self.comp.under, x0, y0, x1, y1);
@@ -1694,6 +1698,13 @@ impl Desktop {
             }
         }
         self.draw_cursor();
+        // The pointer moved, and no frame showed it yet: from where it was to where it is.
+        if let (Some(a), Some(b)) = (pointer, self.saved_at) {
+            if a != b {
+                let r = desk_region(self.comp.fold, a.0.min(b.0), a.1.min(b.1), a.0.max(b.0) + self.sprite.w as i32, a.1.max(b.1) + self.sprite.h as i32);
+                x0 = x0.min(r.x0 as usize); y0 = y0.min(r.y0 as usize); x1 = x1.max((r.x1 as usize).min(self.comp.back.w)); y1 = y1.max((r.y1 as usize).min(self.h));
+            }
+        }
         MediaDraw::Rect(x0, y0, x1, y1)
     }
 
@@ -4379,12 +4390,24 @@ impl Desktop {
         self.backdrop = None;
     }
 
+    /// Something is drawn over the windows (a panel, a menu, a question, a caption), besides a toast.
+    fn covered(&self) -> bool {
+        self.locked.is_some() || self.find_open || self.centre.open || self.wifi.is_some() || self.menu.is_some() || self.keys_list.is_some() || self.sheet.is_some()
+            || self.switcher.is_some() || self.prompt.is_some() || self.elevate.is_some() || self.ime.is_some() || !self.ime_caption.is_empty()
+            || (self.access.reader && !self.caption.is_empty())
+    }
+    /// The bar, or the shelf (its shadow, or the name over what has the keyboard there), is drawn over a window at `r`.
+    fn under_chrome(&self, r: Rect) -> bool {
+        let (sx, sy, sw, _) = chrome::shelf_layout(self.w as f32, self.h as f32);
+        // Of the window's last rows only the corners change, and never by themselves.
+        let low = r.y + r.h - WIN_R - 1.0;
+        r.y + TITLE_H < BAR_H + 2.0 || (low > sy - if self.shelf_focus.is_some() { 32.0 } else { 24.0 } && r.x < sx + sw + 28.0 && sx - 28.0 < r.x + r.w)
+    }
+
     /// The window that may go onto a GPU layer now: the one being dragged, on top, with nothing drawn over it
     /// (no panel, prompt, toast, caption or focus outline), on one output, magnifier off.
     fn lift_wanted(&mut self) -> Option<usize> {
-        if !self.layers_ok || self.locked.is_some() || self.comp.fold.is_some() || self.zoom > 1 || self.find_open || self.centre.open
-            || self.wifi.is_some() || self.menu.is_some() || self.keys_list.is_some() || self.sheet.is_some() || self.switcher.is_some() || self.prompt.is_some() || self.elevate.is_some() || self.toast.is_some() || self.ime.is_some()
-            || !self.ime_caption.is_empty() || (self.access.reader && !self.caption.is_empty()) || self.keyboard_window || self.shelf_focus.is_some() {
+        if !self.layers_ok || self.comp.fold.is_some() || self.zoom > 1 || self.covered() || self.toast.is_some() || self.keyboard_window || self.shelf_focus.is_some() {
             return None;
         }
         let (app, _, _) = self.drag?;
@@ -4536,7 +4559,8 @@ impl Desktop {
         let (sw, sh) = (self.sprite.w as i32, self.sprite.h as i32);
         // The switcher shows every window small: whatever changed in one changed there too.
         if let (true, Some(r)) = (partial, self.switcher_extent()) { let r = self.on_screen(r); self.comp.also(r); }
-        // The glass of the Find panel and of a toast blurs what lies under it: a change there changes all of it.
+        // The glass of the shelf, of the Find panel and of a toast blurs what lies under it: a change there changes all of it.
+        if partial { let (x, y, w, _) = chrome::shelf_layout(self.w as f32, self.h as f32); self.under_glass(Rect::new(x, y, w, SHELF_H), false); }
         if partial && self.find_open { let (x, y, w, h) = chrome::find_rect(self.w as f32, chrome::FIND_ROWS); self.under_glass(Rect::new(x, y, w, h), false); }
         if partial && self.toast.is_some() { self.under_glass(lock::toast_extent(self.w as f32), self.toast_at != self.toast_dx()); }
         if partial && (self.ime.is_some() || !self.ime_caption.is_empty()) {
