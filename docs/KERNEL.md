@@ -956,7 +956,9 @@ the sign-in screen, the current session is parked rather than ended:
   over;
 - permission prompts and admin rights requests are shown only to the session they belong to (`req.uid` must be the person
   at the screen); a background session's requests wait;
-- the Player is stopped and its window closed on the session that leaves the screen.
+- the Player is stopped and its window closed on the session that leaves the screen;
+- when memory runs short, the pages of background sessions are swapped out first, and a background program counts four
+  times its size when one has to be ended (`pressure.rs`).
 
 At most 4 sessions run at once, and a new session is parked only while 40 MiB of kernel heap stay free; otherwise the new
 person takes over the shell as before fast user switching, and the previous person's file key is locked (their programs

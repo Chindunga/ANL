@@ -2,6 +2,9 @@
 
 ## Unreleased (after 0.11.0)
 
+- Sessions: programs of someone who is not at the screen give up their memory first. When the person at the screen ran out, their own programs were swapped out as readily.
+- Kernel log: the first 512 lines, which tell how the machine started, are kept when the log is full. They were dropped first, so `log` and `diag` on a machine that had been up for a while, or was slow, no longer showed the boot.
+- Fuzzing: a target for netd's TCP/IP stack (smoltcp as netd configures it), clean in 1.75 million runs.
 - Task Manager: a Services tab lists the system services with their state, restarts and why each last ended. The admin restarts one there, after confirming.
 - Files: a program that reads while another saves waits about 30 % less (6.3 ms instead of 8.8 in QEMU). Reads that arrive during a write come right after it, not after the rest of the kernel's pass and its frame.
 - Services: initd now starts and supervises each person's own service manager, `agentd`, so a crash no longer leaves their services stopped until the next sign-in. Someone who takes over another person's shell gets theirs too, and signing out ends it with everything it started.

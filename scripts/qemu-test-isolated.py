@@ -5065,6 +5065,8 @@ def sessions_smoke():
         spin = re.search(r"proc: spin\[(\d+)\]", log()[n:]).group(1)
         q.mon("sendkey meta_l-equal", 0.4)   # the magnifier setting goes with the screen, not the session
         q.mon("sendkey meta_l-0", 0.4)
+        n = q.mark(); q.run("run blockhog", r"started blockhog as pid")
+        hog = require(r"blockhog\[(\d+)\]: holding 3000 pages", n).group(1)
         # alice -> bob: alice's session is parked, bob gets a new one.
         n = switch(["right"], "2222", "bob")
         require(r"lock: switching to bob", n)
@@ -5073,10 +5075,17 @@ def sessions_smoke():
         require(r"session: bob at the screen, 1 session\(s\) in the background", n)
         q.click(300, 300); time.sleep(0.6)
         q.run("whoami", r"out: [^\n]*bob")
-        q.run("sessions", r"out: [^\n]*alice\s+in the background, 3 process\(es\), [^,]+ mapped, \d+ s of CPU, 1/4 CPU share, files unlocked")
+        q.run("sessions", r"out: [^\n]*alice\s+in the background, 4 process\(es\), 1[2-9]\.\d MiB mapped, \d+ s of CPU, 1/4 CPU share, files unlocked")
         q.run("read /home/alice/switch.txt", r"out: [^\n]*(denied|locked|no such)")
         q.run("sessions end alice", r"out: [^\n]*only the admin")
         q.shot("sessions-bob")
+        # Bob needs more memory than there is: alice's idle program gives way first, and is not ended for it.
+        n = q.mark(); q.run("run oomtest"); require(r"oomtest: hog: [^\n]* finished", n, 120)
+        n = q.mark(); q.run("sessions", r"alice\s+in the background")
+        left = require(r"alice\s+in the background, 4 process\(es\), ([\d.]+) (KiB|MiB) mapped", n)
+        if left.group(2) == "MiB" and float(left.group(1)) > 4:
+            raise RuntimeError(f"alice's idle session kept {left.group(0)} while the one at the screen ran out")
+        require(r"oomtest: done", 0, 240)
         # bob -> alice: her desktop, shell and spin are where she left them.
         n = switch(["left"], ALICE_PIN, "alice")
         require(r"session: resumed alice", n)

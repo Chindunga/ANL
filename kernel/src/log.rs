@@ -15,14 +15,17 @@ macro_rules! svclog {
     }};
 }
 
-/// Boot log shown in Terminal and mirrored to COM1. Bounded: once it holds
-/// LOG_MAX lines the oldest quarter is dropped (COM1 keeps the full record).
+/// Boot log shown in Terminal and mirrored to COM1. Bounded: once it holds LOG_MAX lines a quarter is dropped, the
+/// oldest after those of the start (`logkeep`; COM1 keeps the full record).
 pub(crate) static LOG: crate::klock::Mutex<Vec<String>> = crate::klock::Mutex::new(Vec::new());
 
 pub(crate) const LOG_MAX: usize = 2048;
 
 /// When each line of LOG was logged, in ms of kernel uptime (0 before the timer starts), kept beside it.
 pub(crate) static LOG_AT: crate::klock::Mutex<Vec<u64>> = crate::klock::Mutex::new(Vec::new());
+
+/// Lines dropped from LOG, after its first `logkeep::KEEP`.
+pub(crate) static LOG_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Uptime of the first frame (boot diagnostics measure up to it); 0 until then.
 pub(crate) static FIRST_FRAME_MS: AtomicU64 = AtomicU64::new(0);
@@ -31,7 +34,9 @@ pub(crate) fn log_push(line: String) {
     let ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
     let mut l = LOG.lock();
     let mut at = LOG_AT.lock();
-    if l.len() >= LOG_MAX { l.drain(..LOG_MAX / 4); let n = at.len().min(LOG_MAX / 4); at.drain(..n); }
+    // Both have a line for a line, so the same go.
+    LOG_DROPPED.fetch_add(logkeep::trim(&mut l, LOG_MAX) as u64, Ordering::Relaxed);
+    logkeep::trim(&mut at, LOG_MAX);
     l.push(line);
     at.push(ms);
 }
@@ -54,6 +59,8 @@ pub(crate) fn boot_log_timed() -> Vec<String> {
         }
     }
     v.extend(l.iter().zip(at.iter()).map(|(line, ms)| format!("[{:>5}.{:02}] {}", ms / 1000, ms % 1000 / 10, line)));
+    let gone = LOG_DROPPED.load(Ordering::Relaxed);
+    if gone > 0 { v.insert(v.len() - l.len() + logkeep::KEEP.min(l.len()), format!("  ({} lines left out here: the log was full)", gone)); }
     v
 }
 

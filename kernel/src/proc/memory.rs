@@ -65,14 +65,15 @@ pub(super) fn over_budget(s: &Sched, extra: u64) -> bool {
     user_in_use(s) + extra > sysabi::USER_BUDGET_PAGES || room < HEAP_RESERVE + (extra as usize) * 4096
 }
 
-/// The ordinary-user process holding the most memory. The kernel, drivers, system servers (file systems, media, desktop), the admin's processes, the shell and the service manager are never chosen.
+/// The ordinary-user process holding the most memory, where that of a session in the background counts for more
+/// (`pressure`). The kernel, drivers, system servers (file systems, media, desktop), the admin's processes, the shell and the service manager are never chosen.
 pub(super) fn oom_victim(s: &Sched) -> Option<usize> {
     let mut best: Option<(usize, u64)> = None;
     for (i, t) in s.tasks.iter().enumerate() {
         let Some(t) = t else { continue };
         let Some(sp) = t.own(&s.spaces) else { continue };
         if t.state == State::Dead || t.pid == 0 || is_init(t.pid) || t.idle || t.uid == 0 || t.service || text(&t.name) == "aush" || crate::udrv::granted(t.pid) { continue; }
-        let n = sp.pages() as u64;
+        let n = crate::pressure::end_weight(s.parked.contains(&t.uid), sp.pages() as u64);
         if n > 0 && best.is_none_or(|(_, b)| n >= b) { best = Some((i, n)); }
     }
     best.map(|(i, _)| i)
@@ -87,7 +88,7 @@ pub(super) enum Room { Ok, SelfKilled, Refused, Wait }
 /// Returns the pages freed.
 pub(super) fn reclaim(s: &mut Sched, want: u64, deferred: bool) -> u64 {
     let cpu = smp::cpu() as u8;
-    let mut c: Vec<(usize, usize, bool, Vec<(u64, u64)>)> = Vec::new();
+    let mut c: Vec<(bool, usize, (usize, bool, Vec<(u64, u64)>))> = Vec::new();
     for (i, t) in s.tasks.iter().enumerate() {
         let Some(t) = t else { continue };
         let Some(sp) = t.own(&s.spaces) else { continue };
@@ -108,12 +109,12 @@ pub(super) fn reclaim(s: &mut Sched, want: u64, deferred: bool) -> u64 {
                 _ => {}
             }
         }
-        c.push((i, sp.pages(), busy, pins));
+        c.push((s.parked.contains(&t.uid), sp.pages(), (i, busy, pins)));
     }
-    c.sort_by(|a, b| b.1.cmp(&a.1));
+    crate::pressure::swap_order(&mut c);
     let mut got = 0;
     for pass in 0..2 {
-        for (i, _, busy, pins) in c.iter().map(|x| (x.0, x.1, x.2, &x.3)) {
+        for (i, _, busy, pins) in c.iter().map(|x| (x.2.0, x.1, x.2.1, &x.2.2)) {
             if got >= want { break; }
             if let Some(sp) = s.tasks[i].as_mut().and_then(|t| t.own_mut(&mut s.spaces)) { got += if busy { sp.reclaim_limbo(want - got, pass == 1, pins) } else { sp.reclaim(want - got, pass == 1, pins) }; }
         }

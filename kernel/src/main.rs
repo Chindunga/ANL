@@ -20,6 +20,8 @@ mod host;
 mod console;
 mod calls;
 mod agents;
+mod pressure;
+mod logkeep;
 mod rootfs;
 mod storplug;
 mod early;

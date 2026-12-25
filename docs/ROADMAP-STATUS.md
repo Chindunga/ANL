@@ -150,7 +150,7 @@ Terminal's output.
 | Package manifests and archives | `packages` | Existing |
 | IPC messages and handle transfer | `deskipc` (the desktop's outcomes and session calls, decoded by the kernel; its commands) | New: 37,643,000 runs in 5 min, no crash. Channel handle transfer: `sysfuzz` (QEMU) |
 | Syscall arguments | `sysfuzz` (QEMU, random calls in 160 children), `abiconf` | Existing |
-| Network packet parsers | `dns`, `wireguard`, `net` (packet filter, router advertisements, certificates), `wifi` (802.11 frames), `print` (HTTP and IPP answers) | `net`, `wifi` and `print` are new (2026-12-24) |
+| Network packet parsers | `dns`, `wireguard`, `net` (packet filter, router advertisements, certificates), `wifi` (802.11 frames), `print` (HTTP and IPP answers), `stack` (smoltcp as netd sets it up) | `stack` is new (2026-12-25); `net`, `wifi` and `print` are new (2026-12-24) |
 | Image and media decoders | `media` | Existing |
 | Boot and configuration metadata | `elf`, `tpm2`; unit files in `packages` | Partly |
 
@@ -829,7 +829,6 @@ trust store with public authorities (release images ship it empty); TLS in syste
 
 Not yet (rest of §10.1):
 - a Wi-Fi driver for a real chip (the station itself runs over a simulated radio);
-- a fuzzer run on the host against netd's configuration of smoltcp;
 - throughput: about 1.1 MB/s over one TCP connection in QEMU (`net.tcp.down`), since frames move between the
   adapter's driver and netd only at a few points of the kernel's main loop.
 
@@ -1089,6 +1088,8 @@ Status of each work item:
   (`aush/src/health.rs`, host-tested).
 - **Multi-user sessions:**
   - A parked session's programs run at a quarter of their account's CPU weight.
+  - When memory runs short, its pages are swapped out before those of the session at the screen, and a program of
+    its counts four times its size when one has to be ended (`kernel/src/pressure.rs`).
   - `sessions` shows each background session's processes, memory, CPU time and share.
   - The cap of 4 sessions and the heap reserve still apply.
 
