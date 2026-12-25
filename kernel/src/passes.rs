@@ -322,11 +322,13 @@ pub(crate) fn exits(con: &mut Console, out: &mut Outbox) {
                 svclog!("{}", c);
                 continue;
             }
-            if *uid == udesk::DESKTOP_UID { klog!("{}", c); continue; }
+            // The last words of a daemon with a kernel port (while it runs, its port reads them).
+            let daemon = [drivers::stack::NET_UID, pwrport::POWER_UID, acpisvc::ACPI_UID, speechport::SPEECH_UID, printport::PRINT_UID, timeport::TIME_UID].contains(uid);
+            if *uid == udesk::DESKTOP_UID || daemon { klog!("{}", c); continue; }
             if TEST_SERIAL { serial::write_line(&format!("{}: {}", if *pid == con.shell { "out" } else { "proc" }, c)); }
         }
         out.output(lines.into_iter().filter(|&(pid, uid, _)| {
-            !(con.s.host.drivers.is_driver(pid) || uid == proc::SERVICE_UID || uid == udesk::DESKTOP_UID || uid == acpisvc::ACPI_UID || uid == speechport::SPEECH_UID)
+            !(con.s.host.drivers.is_driver(pid) || proc::system_account(uid))
         }).map(|(_, uid, l)| (uid, l)).collect());
     }
     flush_service_log(&mut con.s, false);

@@ -28,6 +28,8 @@ this:
    `power: powerd (pid N, uid 905, ...) started by initd`. A daemon whose resource is not there yet waits for
    it: netd waits for its start message until a network adapter is ready, and acpid is told when the firmware
    has no AML tables and ends cleanly (its unit restarts it only on a failure).
+   What a port daemon writes waits for its port (`proc::mark_port`); what any daemon writes is for the log and
+   never appears in a Terminal, an administrator's neither.
 4. When it ends, initd hears it (it is the parent) and applies the unit's restart policy. The kernel no longer
    restarts it on its own.
 5. If initd itself ends, the kernel ends initd's uid-901 services and starts initd again. A port daemon keeps

@@ -160,6 +160,8 @@ struct Task {
     /// A server the kernel started (driver, netd, fsd, mediad, a system daemon): its wake-ups preempt ordinary
     /// work, and it may ring the kernel's doorbell. When it was last made ready by a message or a nudge (TSC).
     service: bool, woke_tsc: u64,
+    /// A kernel port reads its lines (`take_lines`): `collect` leaves them alone while it runs.
+    port: bool,
     /// A server someone is waiting on to see something (the desktop): it also preempts its own class.
     interactive: bool,
     /// Signals (on the process leader): pending bits, handlers (0 default, 1 ignore, else an address), the
@@ -292,6 +294,15 @@ pub fn mark_service(pid: u32) {
     without_interrupts(|| { let mut lock = SCHED.lock(); let s = &mut *lock; if let Some(t) = find(&mut s.tasks, pid) { t.service = true; t.prio = t.prio.max(sysabi::PRIO_HIGH as u8); } })
 }
 
+/// A daemon with a kernel port (`INIT_PORTS`): a service whose lines wait for the port's next pass. Without this a line
+/// written between that pass and `collect` went to the log as any program's, and the port never saw it.
+pub fn mark_port(pid: u32) {
+    mark_service(pid);
+    without_interrupts(|| { let mut lock = SCHED.lock(); let s = &mut *lock; if let Some(t) = find(&mut s.tasks, pid) { t.port = true; } })
+}
+/// Accounts of the system's own programs: what they write is for the log, not for whoever is at the screen.
+pub fn system_account(uid: u32) -> bool { (crate::udrv::DRIVER_UID..crate::chan::FIRST_USER_UID).contains(&uid) }
+
 /// Account of the service manager and the services it starts ("system").
 pub const SERVICE_UID: u32 = 901;
 /// Pid of the running service manager (initd), 0 when none. Nobody may end it.
@@ -369,7 +380,7 @@ fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
         nice: 0, vrun: 0, boost: 0, app: false, appname: [0; 16], agent: false,
         parent: 0, group: pid, prio: 1, wait: 0, cpu_limit: 0, tls: 0, svc: 0, hbase: 0, mem_limit: 0, req2: (0, 0), nowait: 0, guard: false, pagein: 0, pwait: (0, 0, 0),
         heap: 0, mbox: [[0; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [0; sysabi::MSG_DEPTH], mhead: 0, mcount: 0,
-        notify_exit: false, exit_told: false, stop_note: 0, nudged: false, service: false, woke_tsc: 0, interactive: false,
+        notify_exit: false, exit_told: false, stop_note: 0, nudged: false, service: false, woke_tsc: 0, port: false, interactive: false,
         sig_pending: 0, sig_handlers: [0; 32], sig_tramp: 0, in_handler: false, pgid: pid, sid: pid,
         sig_mask: 0, stopped: false, args: Vec::new(),
         cwait: [0; sysabi::WAIT_MAX], cmail: false, cuntil: 0, hclosed: false, allow: sysabi::ALLOW_ALL, strict: false, veil: None, reach: Vec::new(), call_at: 0 }
@@ -1376,7 +1387,7 @@ pub fn collect() -> Vec<(u32, u32, String)> {
         for i in 1..MAX {
             let Some(t) = s.tasks[i].as_mut() else { continue };
             if t.idle { continue; }
-            if t.head != t.tail {
+            if t.head != t.tail && !(t.port && t.state != State::Dead) {
                 let mut buf = Vec::new();
                 while t.tail != t.head { buf.push(t.out[t.tail]); t.tail = (t.tail + 1) % OUT; }
                 for l in String::from_utf8_lossy(&buf).split('\n').filter(|l| !l.is_empty()) { lines.push((t.pid, t.uid, String::from(l))); }

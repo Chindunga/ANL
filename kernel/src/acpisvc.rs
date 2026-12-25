@@ -218,7 +218,7 @@ fn prepare() -> Result<u32, String> {
     // itself when there is none.
     proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC | sysabi::ALLOW_DRIVER, None);
     proc::set_map_limit(pid, MAP_LIMIT_PAGES);
-    proc::mark_service(pid);
+    proc::mark_port(pid);
     Ok(pid)
 }
 

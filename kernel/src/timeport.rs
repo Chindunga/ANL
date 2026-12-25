@@ -68,7 +68,7 @@ pub fn spawn_for_init() -> Result<u32, String> {
     // Files for the call itself only: the time account has none (see `calls::net_service`).
     proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC | sysabi::ALLOW_FILES | sysabi::ALLOW_NET, None);
     proc::set_map_limit(pid, MAP_LIMIT_PAGES);
-    proc::mark_service(pid);
+    proc::mark_port(pid);
     PID.store(pid, Ordering::Relaxed);
     Ok(pid)
 }

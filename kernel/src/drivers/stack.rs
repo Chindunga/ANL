@@ -192,7 +192,7 @@ fn prepare() -> Result<u32, String> {
     let pid = proc::spawn_held("netd", image, NET_UID, "net")?;
     proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC, None);
     proc::set_map_limit(pid, MAP_LIMIT_PAGES);
-    proc::mark_service(pid);
+    proc::mark_port(pid);
     Ok(pid)
 }
 

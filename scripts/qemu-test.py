@@ -185,6 +185,8 @@ class Qemu:
         import shutil; shutil.copy(SER, f"target/serial-{self.tag}.log")
         # Test images log every break of the kernel's lock order (KERNEL-INVARIANTS.md §1) once per place.
         for l in sorted(set(re.findall(r"lockcheck: [^\n]*", log()))): failures.append(f"{self.tag}: {l}")
+        # What a daemon with a kernel port writes is the port's: here it went where any program's lines go.
+        for d in sorted(set(re.findall(r"^proc: (powerd|netd|acpid|speechd|printd|timed): ", log(), re.M))): failures.append(f"{self.tag}: a line of {d}'s missed its port")
         # They also compare every frame with the last one, and samples of them with a full composition: a pixel that
         # changed and was not reported stays wrong on the display until something else draws over it.
         wrong = re.findall(r"damage: \d+ pixels changed outside[^\n]*|compose: \d+ pixels differ from a full composition[^\n]*", log())
